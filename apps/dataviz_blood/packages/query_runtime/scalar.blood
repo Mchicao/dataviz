@@ -1,0 +1,267 @@
+namespace dv.query_runtime
+
+
+pub enum Scalar {
+    Null
+    Bool(bool)
+    Int(std.bigint.BigInt)
+    Float(f64)
+    Decimal(Decimal)
+    String(str)
+    Date(i64)
+    DateTime(Moment)
+    Time(Moment)
+    Sequence(bool, Vec<Scalar>)
+}
+
+pub enum Error {
+    Invalid(str)
+    Resource(str)
+    Unknown(str)
+    Unsupported(str)
+    Evaluation(str)
+}
+
+priv fn integer(n: i64) -> Scalar { .Int(std.bigint.BigInt.from_i64(n)) }
+
+priv fn int_operand(x: Scalar) -> Option<std.bigint.BigInt> {
+    match x {
+        .Bool(b) => .Some(std.bigint.BigInt.from_u64(if b { 1 } else { 0 })),
+        .Int(i) => .Some(i.clone()),
+        _ => .None,
+    }
+}
+
+priv fn exact(x: Scalar) -> Option<rational.Rational> {
+    match x {
+        .Decimal(d) => .Some(decimal_rational(d)),
+        .Float(f) => rational.Rational.from_f64(f),
+        _ => .Some(rational.Rational.from_bigint(int_operand(x)?)),
+    }
+}
+
+priv fn truth(x: Scalar) -> bool {
+    match x {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => !n.is_zero(),
+        .Float(n) => n != 0.0,
+        .Decimal(d) => !d.coeff.is_zero(),
+        .String(s) => !s.is_empty(),
+        .Sequence(_, v) => !v.is_empty(),
+        _ => true,
+    }
+}
+
+pub fn heap_bytes(x: Scalar) -> u64 {
+    match x {
+        .Int(n) => (n.bit_len() + 7) / 8,
+        .Decimal(d) => (d.coeff.bit_len() + 7) / 8,
+        .String(s) => s.len(),
+        .Sequence(_, items) => {
+            let bytes = items.len() * 40
+            for item in items { bytes += heap_bytes(item) }
+            bytes
+        }
+        _ => 0,
+    }
+}
+
+pub fn canonical_key(x: Scalar) -> str {
+    match x {
+        .Null => "n",
+        .String(s) => "s$s",
+        .Date(d) => "d$d",
+        .DateTime(t) => {
+            let tag = if t.offset.is_some() { "u" } else { "l" }
+            "$tag${absolute_seconds(t)}:${t.nanos}"
+        }
+        .Time(t) => "t${t.seconds}:${t.nanos}",
+        .Sequence(tuple, items) => {
+            let out = if tuple { "p" } else { "a" }
+            for item in items {
+                let key = canonical_key(item)
+                out.push("${key.len()}:$key")
+            }
+            out
+        }
+        .Int(n) => "i${n.to_str()}",
+        .Bool(b) => if b { "i1" } else { "i0" },
+        _ => {
+            let q = exact(x) ?? rational.Rational.zero()
+            "i${q.to_str()}"
+        }
+    }
+}
+
+pub fn key_heap_bytes(x: Scalar) -> u64 {
+    match x {
+        .Float(_) | .Decimal(_) | .Bool(_) => {
+            let q = exact(x) ?? rational.Rational.zero()
+            (q.num().bit_len() + 7) / 8
+        }
+        .Sequence(_, items) => {
+            let bytes = items.len() * 48
+            for item in items { bytes += key_heap_bytes(item) }
+            bytes
+        }
+        _ => heap_bytes(x),
+    }
+}
+
+pub fn compare(a: Scalar, b: Scalar) -> Option<Ordering> {
+    match (a, b) {
+        (.String(x), .String(y)) => .Some(x.cmp(y)),
+        (.Date(x), .Date(y)) => .Some(x.cmp(y)),
+        (.Time(x), .Time(y)) | (.DateTime(x), .DateTime(y)) => {
+            if x.offset.is_some() != y.offset.is_some() { return .None }
+            let s = absolute_seconds(x).cmp(absolute_seconds(y))
+            .Some(if s is .Equal { x.nanos.cmp(y.nanos) } else { s })
+        }
+        (.Int(x), .Int(y)) => .Some(x.cmp(y)),
+        _ => .Some(exact(a)?.cmp(exact(b)?)),
+    }
+}
+
+pub fn equal(a: Scalar, b: Scalar) -> bool {
+    if a is .Null { return b is .Null }
+    if a is .Sequence(_, _) { return canonical_key(a) == canonical_key(b) }
+    compare(a, b) is .Some(.Equal)
+}
+
+priv fn as_text(x: Scalar, wire: bool) -> str fails { ScalarError } {
+    match x {
+        .Null => "None",
+        .Bool(b) => if b { "True" } else { "False" },
+        .String(s) => s.clone(),
+        .Int(n) => n.to_str(),
+        .Float(f) => dv.pycompat.float_repr(f),
+        .Decimal(d) => decimal_text(d),
+        .Date(d) => format_day(d),
+        .DateTime(t) => {
+            let sep = if wire { "T" } else { " " }
+            "${format_day(t.days)}$sep${format_clock(t, false)}"
+        }
+        .Time(t) => format_clock(t, true),
+        .Sequence(_, _) => fail .Unsupported,
+    }
+}
+
+priv fn python_text(x: Scalar) -> str fails { Error } {
+    as_text(x, false) catch { _ => fail .Unsupported("sequence values are not supported natively") }
+}
+
+priv fn finite_float(raw: str) -> Option<f64> {
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if !digit(c) && !(c is '+' | '-' | '.' | 'e' | 'E') { return .None }
+    }
+    let f = dv.pycompat.parse_float(raw)?
+    if f.is_finite() { .Some(f) } else { .None }
+}
+
+pub fn parse_scalar(kind: str, raw: str, maximum: u64) -> Scalar fails { ScalarError } {
+    if raw.len() > std.num.min(maximum, 1048576) { fail .Bounds }
+    match kind {
+        "int" => {
+            let skip = sign_length(raw)
+            let len = raw.len() - skip
+            if len == 0 || len > 1024 { fail .Bounds }
+            if skip > 1 || raw.byte(skip) == '_' { fail .Invalid }
+            let n = std.bigint.BigInt.parse(raw[skip..].clone().replace("_", "")) catch { std.Malformed { .. } => fail .Invalid }
+            .Int(signed(n, raw.starts_with("-")))
+        }
+        "float" => {
+            let .Some(f) = finite_float(raw) else { fail .Invalid }
+            .Float(f)
+        }
+        "decimal" => .Decimal(parse_decimal(raw)?),
+        "string" => .String(raw.clone()),
+        "date" => {
+            let .Some(d) = date_iso(raw, true) else { fail .Invalid }
+            .Date(d)
+        }
+        "datetime" | "timestamp" => {
+            let .Some(t) = datetime_iso(raw, true) else { fail .Invalid }
+            .DateTime(t)
+        }
+        "time" => {
+            let .Some(t) = parse_clock(raw, false, false) else { fail .Invalid }
+            .Time(t)
+        }
+        _ => fail .Invalid,
+    }
+}
+
+pub fn parse_tagged(value: std.json.Value, maximum: u64, sequences: bool) -> Scalar fails { ScalarError } {
+    let .Some(tag) = value.get_view("type") else { fail .Invalid }
+    let .Some(kind) = tag.as_str() else { fail .Invalid }
+    if kind == "null" && value.len() == 1 { return .Null }
+    if value.len() != 2 || kind == "null" { fail .Invalid }
+    let .Some(inner) = value.get_view("value") else { fail .Invalid }
+    if kind == "bool" {
+        let .Some(b) = inner.as_bool() else { fail .Invalid }
+        return .Bool(b)
+    }
+    if sequences && (kind == "list" || kind == "tuple") {
+        let .List { items } = inner else { fail .Invalid }
+        if items.len() > 4096 { fail .Bounds }
+        let out: Vec<Scalar> = []
+        for item in items.view_of() { out.push(parse_tagged(item, maximum, false)?) }
+        return .Sequence(kind == "tuple", out)
+    }
+    let .Some(raw) = inner.as_str() else { fail .Invalid }
+    parse_scalar(kind, raw, maximum)?
+}
+
+pub fn wire_text(x: Scalar) -> str fails { ScalarError } {
+    if x is .Float(f) && !f.is_finite() { fail .Invalid }
+    let value = as_text(x, true)?
+    if value.len() > 1048576 || (x is .Int(_) && value.len() - sign_length(value) > 1024) { fail .Bounds }
+    value
+}
+
+pub fn encode_scalar(x: Scalar) -> std.json.Value fails { ScalarError } {
+    let kind = match x {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .String(_) => "string",
+        .Float(_) => "float",
+        .Decimal(_) => "decimal",
+        .Time(_) => "time",
+        .Date(_) => "date",
+        .DateTime(_) => "datetime",
+        .Sequence(tuple, _) => if tuple { "tuple" } else { "list" },
+    }
+    let out = std.json.object()
+    out.push("type", .Str(kind))
+    match x {
+        .Null => {}
+        .Bool(b) => out.push("value", .Bool(b)),
+        .Sequence(_, values) => {
+            let items = std.buf.new<std.json.Value>()
+            for item in values { items.push(encode_scalar(item)?) }
+            out.push("value", .List { items })
+        }
+        _ => out.push("value", .Str(wire_text(x)?)),
+    }
+    out.finish()
+}
+
+test "timestamp keys comparisons and encoded values preserve nanoseconds" {
+    let day = parse_scalar("timestamp", "2017-11-08T00:00:00", 64)?
+    assert encode_scalar(day)?.get("value")?.as_str() == Option.Some("2017-11-08T00:00:00")
+    let offsets: Vec<str> = ["", "+00:00"]
+    for suffix in offsets {
+        let raw = "2017-11-08T00:00:00.000000001$suffix"
+        let a = parse_scalar("timestamp", raw, 64)?
+        let b = parse_scalar("timestamp", "2017-11-08T00:00:00.000000002$suffix", 64)?
+        assert canonical_key(a) != canonical_key(b)
+        assert compare(a, b) is .Some(.Less)
+        assert encode_scalar(a)?.get("value")?.as_str() == Option.Some(raw.clone())
+        assert python_text(a)? == raw.replace("T", " ")
+    }
+    assert (try parse_scalar("timestamp", "not a timestamp", 64)).is_err()
+    assert (try parse_scalar("timestamp", "2017-11-08T00:00:00.0000000001", 64)).is_err()
+}

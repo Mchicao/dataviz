@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SignInPanel, useAuth } from '../auth/AuthProvider';
 import { InvitationAccept, takeInviteToken } from '../workspaces/InvitationAccept';
-import type { WorkspaceApi } from '../workspaces/api';
+import type { AuthController } from '../auth/controller';
+import { workspaceApi } from './workspaceApi';
 
 const INVITE_TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
 
@@ -14,7 +15,8 @@ export function pastedInviteToken(input: string, origin: string): string | null 
   return INVITE_TOKEN.test(value) ? value : null;
 }
 
-export function InvitationPage({ api, locale }: { api: WorkspaceApi; locale: 'en' | 'es' }) {
+export function InvitationPage({ controller, apiBase, locale }: { controller: AuthController; apiBase: string; locale: 'en' | 'es' }) {
+  const api = useMemo(() => workspaceApi(controller, apiBase), [controller, apiBase]);
   const { snapshot } = useAuth();
   const initial = useRef<string | null | undefined>(undefined);
   const [token, setToken] = useState<string | null>(null);

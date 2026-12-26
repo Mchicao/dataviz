@@ -1,0 +1,251 @@
+namespace dv.service_catalog
+
+pub struct WorkspaceService {
+    priv accept_url_base: Option<str>
+    priv max_pending: i64
+}
+
+pub fn WorkspaceService.new() -> WorkspaceService { WorkspaceService { accept_url_base: .None, max_pending: MAX_PENDING_INVITATIONS } }
+
+pub fn WorkspaceService.with_accept_url_base(service: WorkspaceService, base: Option<str>) -> WorkspaceService fails { dv.service_core.ServiceError } {
+    let checked: Option<str> = match base {
+        .Some(raw) => .Some(validate_accept_url_base(raw)?)
+        .None => .None
+    }
+    WorkspaceService { accept_url_base: checked, max_pending: service.max_pending }
+}
+
+pub fn WorkspaceService.with_max_pending_invitations(service: WorkspaceService, max_pending: i64) -> WorkspaceService {
+    WorkspaceService { accept_url_base: service.accept_url_base.clone(), max_pending }
+}
+
+priv struct ManagedTarget {
+    scope: MembershipScope
+    resource_id: str
+}
+
+priv fn own_workspace(principal: dv.service_core.Principal, workspace_id: str) fails { dv.service_core.ServiceError } {
+    if workspace_id != principal.tenant_id { fail workspace_not_found_error() }
+}
+
+priv fn workspace_resource(principal: dv.service_core.Principal, project_id: Option<str>) -> ResourceRef {
+    ResourceRef.new(principal.tenant_id, principal.tenant_id, project_id)
+}
+
+priv fn manage_target(principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>) -> ManagedTarget needs { WorkspaceAuthorizer } fails { dv.service_core.ServiceError } {
+    own_workspace(principal, workspace_id)?
+    if project_id is .Some(id) { let _ = validate_workspace_identifier(id, 200)? }
+    WorkspaceAuthorizer.authorize(principal, .Manage, workspace_resource(principal, project_id))?
+    match project_id {
+        .Some(id) => ManagedTarget { scope: .Project, resource_id: id.clone() }
+        .None => ManagedTarget { scope: .Organization, resource_id: principal.tenant_id.clone() }
+    }
+}
+
+priv fn capabilities(granted: [dv.service_core.Permission]) -> Capabilities {
+    Capabilities {
+        read: holds(granted, .Read), edit: holds(granted, .Author), request_publish: holds(granted, .RequestPublish),
+        publish: holds(granted, .Publish), manage: holds(granted, .Manage),
+    }
+}
+
+priv fn joined(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let out = first.clone()
+    for item in second { out.push(item.clone()) }
+    out
+}
+
+priv fn published_state(row: ProjectRow) -> Option<PublishedState> {
+    let .Some(version_number) = row.published_version else { return .None }
+    let .Some(version_id) = row.published_version_id else { return .None }
+    .Some(PublishedState { version_number, version_id: version_id.clone(), published_at: row.published_at })
+}
+
+priv fn draft_state(row: ProjectRow) -> Option<DraftState> {
+    let .Some(version_id) = row.head_version_id else { return .None }
+    let .Some(version_number) = row.head_version_number else { return .None }
+    let .Some(updated_at) = row.head_created_at else { return .None }
+    .Some(DraftState {
+        version_number, version_id: version_id.clone(), updated_at, has_unpublished_changes: row.published_version != Option.Some(version_number),
+    })
+}
+
+priv fn build_entry(row: ProjectRow, overview: WorkspaceOverview) -> Option<ProjectEntry> {
+    let roles = joined(overview.roles, row.project_roles)
+    let caps = capabilities(effective_permissions(roles, joined(overview.permissions, row.project_permissions)))
+    let published = published_state(row)
+    if !caps.read || (published.is_none() && !caps.edit) { return .None }
+    let draft: Option<DraftState> = if caps.edit { draft_state(row) } else { .None }
+    .Some(ProjectEntry {
+        id: row.id.clone(), name: row.name.clone(), description: row.description.clone(), created_at: row.created_at, role: top_role(roles),
+        capabilities: caps, published, draft,
+    })
+}
+
+pub fn WorkspaceService.list_workspaces(service: WorkspaceService, principal: dv.service_core.Principal) -> Vec<WorkspaceView> needs { WorkspaceRepository } fails { dv.service_core.ServiceError } {
+    let .Some(overview) = WorkspaceRepository.overview(principal.tenant_id, principal.id)? else { return [] }
+    if !overview.has_grant { return [] }
+    let granted = effective_permissions(overview.roles, overview.permissions)
+    [WorkspaceView {
+        id: overview.id.clone(), name: overview.name.clone(), role: top_role(overview.roles), capabilities: capabilities(granted),
+        can_create_project: holds(granted, .Write),
+    }]
+}
+
+pub fn WorkspaceService.list_projects(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, limit: i64, cursor: Option<str>) -> ProjectPage needs { WorkspaceRepository } fails { dv.service_core.ServiceError } {
+    own_workspace(principal, workspace_id)?
+    let size = validate_page_size(limit)?
+    let after = project_cursor(cursor)?
+    let page = ProjectPage { workspace_id: principal.tenant_id.clone(), items: [], next_cursor: .None }
+    let .Some(overview) = WorkspaceRepository.overview(principal.tenant_id, principal.id)? else { return page }
+    if !overview.has_grant { return page }
+    let rows = WorkspaceRepository.list_projects(principal.tenant_id, principal.id, size, after, .None)?
+    for row in rows {
+        if build_entry(row, overview) is .Some(entry) { page.items.push(entry.clone()) }
+    }
+    if rows.len().to_i64() == size && !rows.is_empty() {
+        let last = rows[rows.len() - 1]
+        page.next_cursor = .Some(encode_cursor(json_strings([last.name.clone(), last.id.clone()]))?)
+    }
+    page
+}
+
+pub fn WorkspaceService.create_project(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, name: str, description: Option<str>, idempotency_key: str) -> CreatedProject needs { WorkspaceRepository, WorkspaceAuthorizer, std.sys.Clock, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    own_workspace(principal, workspace_id)?
+    let tenant_id = principal.tenant_id.clone()
+    let wanted = validate_project_create(tenant_id, principal.id, name, description, idempotency_key)?
+    WorkspaceAuthorizer.authorize(principal, .Write, workspace_resource(principal, .None))?
+    let documents = blank_project_triple(wanted.project_id, wanted.name)?
+    let row = WorkspaceRepository.create_project(tenant_id, principal.id, CreateProject {
+        project_id: wanted.project_id.clone(), name: wanted.name.clone(), description: wanted.description.clone(), version_id: random_id("ver_")?,
+        documents, now: dv.service_core.Moment.now(),
+    })?
+    if !row.created && (row.name != wanted.name || row.description != wanted.description) { fail project_conflict_error() }
+    std.Log.info("workspace_project_created", [
+        .Str("tenant", tenant_id), .Str("project", wanted.project_id), .Str("actor", principal.id), .Bool("replayed", !row.created),
+    ])
+    let page = WorkspaceRepository.list_projects(tenant_id, principal.id, 1, .None, .Some(wanted.project_id.clone()))?
+    let found = WorkspaceRepository.overview(tenant_id, principal.id)?
+    let .Some(overview) = found else { fail dv.service_core.ServiceError.access_denied() }
+    if page.is_empty() { fail dv.service_core.ServiceError.access_denied() }
+    let project = build_entry(page[0], overview) ?? fail dv.service_core.ServiceError.access_denied()
+    CreatedProject { project, replayed: !row.created }
+}
+
+pub fn WorkspaceService.list_members(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, limit: i64, cursor: Option<str>) -> MemberPage needs { WorkspaceRepository, WorkspaceAuthorizer } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    let size = validate_page_size(limit)?
+    let after = member_cursor(cursor)?
+    let rows = WorkspaceRepository.list_members(principal.tenant_id, target.scope.text(), target.resource_id, size, after)?
+    let page = MemberPage { workspace_id: principal.tenant_id.clone(), project_id: project_id.clone(), items: [], next_cursor: .None }
+    if rows.len().to_i64() == size && !rows.is_empty() {
+        page.next_cursor = .Some(encode_cursor(json_text(rows[rows.len() - 1].principal_id))?)
+    }
+    for row in rows {
+        page.items.push(Member {
+            principal_id: row.principal_id.clone(), role: row.role.clone(), permissions: row.permissions.items.clone(), granted_at: row.granted_at,
+            is_self: row.principal_id == principal.id,
+        })
+    }
+    page
+}
+
+pub fn WorkspaceService.set_member_role(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, member_id: str, role: str, expected_role: Option<str>) -> MemberChange needs { WorkspaceRepository, WorkspaceAuthorizer, std.Log } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    validate_membership_change(member_id, true, .Some(role.clone()), expected_role)?
+    let previous_role = WorkspaceRepository.set_member_role(principal.tenant_id, SetMemberRole {
+        scope: target.scope.text(), resource_id: target.resource_id.clone(), principal_id: member_id.clone(), role: role.clone(),
+        expected_role: expected_role.clone(), actor_id: principal.id.clone(),
+    })?
+    std.Log.info("workspace_member_role_set", [
+        .Str("tenant", principal.tenant_id), .Str("scope", target.scope.text()), .Str("resource", target.resource_id), .Str("member", member_id),
+        .Str("role", role), .Str("actor", principal.id),
+    ])
+    MemberChange {
+        principal_id: member_id.clone(), scope: target.scope, resource_id: target.resource_id.clone(), previous_role, role: .Some(role.clone()),
+        retains_workspace_access: true,
+    }
+}
+
+pub fn WorkspaceService.remove_member(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, member_id: str, expected_role: Option<str>) -> MemberChange needs { WorkspaceRepository, WorkspaceAuthorizer, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    validate_membership_change(member_id, false, .None, expected_role)?
+    let removed = WorkspaceRepository.remove_member(principal.tenant_id, RemoveMember {
+        scope: target.scope.text(), resource_id: target.resource_id.clone(), principal_id: member_id.clone(), expected_role: expected_role.clone(),
+        actor_id: principal.id.clone(), now: dv.service_core.Moment.now(),
+    })?
+    std.Log.info("workspace_member_removed", [
+        .Str("tenant", principal.tenant_id), .Str("scope", target.scope.text()), .Str("resource", target.resource_id), .Str("member", member_id),
+        .Str("actor", principal.id),
+    ])
+    MemberChange {
+        principal_id: member_id.clone(), scope: target.scope, resource_id: target.resource_id.clone(), previous_role: removed.previous_role.clone(),
+        role: .None, retains_workspace_access: removed.retains_workspace_access,
+    }
+}
+
+priv fn delivered(principal: dv.service_core.Principal, view: InvitationView, accept_url: Option<str>) -> str needs { InvitationDelivery, std.Log } {
+    let outcome: Result<str, dv.service_core.ServiceError> = try InvitationDelivery.deliver(view, accept_url)
+    match outcome {
+        .Ok(status) => status.clone()
+        .Err(_) => {
+            std.Log.warn("workspace_invitation_delivery_failed", [.Str("tenant", principal.tenant_id), .Str("invitation", view.id)])
+            "failed"
+        }
+    }
+}
+
+pub fn WorkspaceService.create_invitation(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, request: CreateInvitationRequest) -> IssuedInvitation needs { WorkspaceRepository, WorkspaceAuthorizer, InvitationDelivery, std.sys.Clock, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    let label = validate_invitation_create(request)?
+    let now = dv.service_core.Moment.now()
+    let token = std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
+    let expires = std.time.add(now.at, std.time.Duration { ns: request.ttl_hours * 3600000000000 }) catch { _ => fail internal("invitation expiry overflow") }
+    let view = InvitationView {
+        id: random_id("inv_")?, scope: target.scope, resource_id: target.resource_id.clone(), role: request.role.clone(), label: label.clone(),
+        invitee_principal_id: request.invitee_principal_id.clone(), created_by: principal.id.clone(), created_at: now,
+        expires_at: dv.service_core.Moment { at: expires },
+    }
+    WorkspaceRepository.create_invitation(principal.tenant_id, NewInvitation {
+        id: view.id.clone(), scope: target.scope.text(), resource_id: target.resource_id.clone(), role: request.role.clone(),
+        token_sha256: std.enc.hex_str(std.crypto.sha256(token)), invitee_principal_id: request.invitee_principal_id.clone(), label,
+        created_by: principal.id.clone(), created_at: now, expires_at: view.expires_at,
+    }, service.max_pending, now)?
+    let accept_url: Option<str> = match service.accept_url_base {
+        .Some(base) => .Some("$base#invite=$token")
+        .None => .None
+    }
+    let delivery = delivered(principal, view, accept_url)
+    std.Log.info("workspace_invitation_created", [
+        .Str("tenant", principal.tenant_id), .Str("invitation", view.id), .Str("scope", target.scope.text()), .Str("resource", target.resource_id),
+        .Str("role", request.role), .Str("actor", principal.id), .Str("delivery", delivery),
+    ])
+    IssuedInvitation { invitation: view, token, accept_url, delivery }
+}
+
+pub fn WorkspaceService.list_invitations(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, limit: i64) -> Vec<InvitationView> needs { WorkspaceRepository, WorkspaceAuthorizer, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    let size = validate_page_size(limit)?
+    WorkspaceRepository.list_invitations(principal.tenant_id, target.scope.text(), target.resource_id, dv.service_core.Moment.now(), size)?
+}
+
+pub fn WorkspaceService.revoke_invitation(service: WorkspaceService, principal: dv.service_core.Principal, workspace_id: str, project_id: Option<str>, invitation_id: str) needs { WorkspaceRepository, WorkspaceAuthorizer, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let target = manage_target(principal, workspace_id, project_id)?
+    validate_invitation_id(invitation_id)?
+    WorkspaceRepository.revoke_invitation(principal.tenant_id, target.scope.text(), target.resource_id, invitation_id, principal.id, dv.service_core.Moment.now())?
+    std.Log.info("workspace_invitation_revoked", [
+        .Str("tenant", principal.tenant_id), .Str("invitation", invitation_id), .Str("actor", principal.id),
+    ])
+}
+
+pub fn WorkspaceService.accept_invitation(service: WorkspaceService, principal: dv.service_core.Principal, token: str) -> AcceptedInvitation needs { WorkspaceRepository, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let token_sha256 = validate_invitation_token(token)?
+    let accepted = WorkspaceRepository.accept_invitation(principal.tenant_id, token_sha256, principal.id, dv.service_core.Moment.now())?
+    let scope = MembershipScope.parse(accepted.scope) ?? fail internal("invalid accepted invitation scope")
+    std.Log.info("workspace_invitation_accepted", [
+        .Str("tenant", principal.tenant_id), .Str("scope", scope.text()), .Str("resource", accepted.resource_id), .Str("principal", principal.id),
+        .Str("role", accepted.role),
+    ])
+    let project_id: Option<str> = if scope == .Project { .Some(accepted.resource_id.clone()) } else { .None }
+    AcceptedInvitation { workspace_id: principal.tenant_id.clone(), scope, project_id, role: accepted.role.clone() }
+}

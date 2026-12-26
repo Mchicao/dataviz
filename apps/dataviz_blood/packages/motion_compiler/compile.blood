@@ -1,0 +1,185 @@
+namespace dv.motion_compiler
+
+pub const HARD_MAX_INPUT_BYTES: u64 = 8388608
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 16777216
+
+priv const REQUEST_KEYS: [str; 4] = ["protocol", "font_family", "spec", "snapshot_json"]
+
+priv struct CompiledMotion {
+    cargo_toml: str
+    rust_source: str
+    captions_vtt: str
+    manifest: std.json.Value
+}
+
+priv fn bar_element(start: f64, accent: str, width: u64, value: f64, maximum: f64) -> str fails { MotionError } {
+    let scaled = width.to_f64() * 0.8 * (value / maximum)
+    if !std.f64.is_finite(scaled) { fail MotionError.Unsupported }
+    let target = fmt6(std.f64.max(0.5, scaled))
+    let out = "<rect x={Self::WIDTH as f32 * 0.1} y={Self::HEIGHT as f32 * 0.61}\n                height=\"32\" rx=\"8\" fill="
+    out.push(rust_string(accent))
+    out.push("\n                width={frame.animate(fframes::timeline!(\n                    at ")
+    out.push("${fmt6(start + 0.2)} => ${fmt6(start + 1.2)}, animate 0.5_f32 => ${target}_f32, Easing::EaseInOut,\n")
+    out.push("                ))} />")
+    out
+}
+
+priv struct TextLine {
+    name: str
+    content: str
+    size: u64
+    position: str
+    color: str
+}
+
+priv fn push_fitted(mut out: str, line: TextLine, font: str) {
+    let name = line.name.clone()
+    let size = line.size
+    let literal = rust_string(line.content)
+    out.push("            let $name = frame.text_fit(ctx, FontQuery { family: $font, size: $size, weight: 500, ..Default::default() },\n")
+    out.push("                $literal, (Self::WIDTH as f32 * 0.8) as usize, TextOverflow::Ellipsis)\n")
+    out.push("                .map(|text| text.into_owned()).unwrap_or_else(|| $literal.to_owned());\n")
+}
+
+priv fn push_text_element(mut out: str, line: TextLine, font: str) {
+    out.push("                        <text x={Self::WIDTH as f32 * 0.1} y={Self::HEIGHT as f32 * ${line.position}}\n")
+    out.push("                            font-family=$font font-weight=\"500\" font-size=\"${line.size}\" fill=${rust_string(line.color)}>\n")
+    out.push("                            {${line.name}}\n                        </text>\n")
+}
+
+priv fn push_scene(mut out: str, scene: Scene, cell: CellValue, start: f64, end: f64, font: str, spec: Spec) fails { MotionError } {
+    let family = rust_string(font)
+    out.push("\n        if frame.seconds() >= ${fmt6(start)} && frame.seconds() < ${fmt6(end)} {\n")
+    let title = TextLine { name: "title", content: scene.title.clone(), size: 64, position: "0.28", color: spec.foreground.clone() }
+    let number = TextLine { name: "number", content: cell.text.clone(), size: 112, position: "0.50", color: spec.accent.clone() }
+    let annotation = TextLine { name: "annotation", content: scene.annotation.clone(), size: 32, position: "0.78", color: spec.foreground.clone() }
+    push_fitted(mut out, title, family)
+    push_fitted(mut out, number, family)
+    push_fitted(mut out, annotation, family)
+    out.push("            return fframes::svgr!(\n")
+    out.push("                <svg xmlns=\"http://www.w3.org/2000/svg\" width={Self::WIDTH} height={Self::HEIGHT}>\n")
+    out.push("                    <rect width={Self::WIDTH} height={Self::HEIGHT} fill=${rust_string(spec.background)} />\n")
+    out.push("                    <g opacity={frame.animate(fframes::timeline!(\n")
+    out.push("                        at ${fmt6(start)} => ${fmt6(start + 0.4)}, animate 0.25_f32 => 1.0_f32, Easing::EaseOut,\n")
+    out.push("                    ))}>\n")
+    push_text_element(mut out, title, family)
+    push_text_element(mut out, number, family)
+    out.push("                        ")
+    if scene.kind == "bar" {
+        out.push(bar_element(start, spec.accent, spec.width, cell.float, scene.bar_maximum ?? 1.0)?)
+    }
+    out.push("\n")
+    push_text_element(mut out, annotation, family)
+    out.push("                    </g>\n                </svg>\n            );\n        }")
+}
+
+priv fn cargo_toml() -> str {
+    let version = "{ version = \"=$FFRAMES_VERSION\""
+    let out = "[package]\nname = \"dataviz-motion\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\n"
+    out.push("fframes = $version, features = [\"compile-time-svgtree\", \"cli\"] }\n")
+    out.push("fframes_skia_renderer = $version, features = [\"vulkan\"] }\n")
+    out.push("fframes_native_player = $version, default-features = false, features = [\"vulkan\", \"audio\"] }\n\n")
+    out.push("[target.'cfg(not(windows))'.dependencies]\n")
+    out.push("fframes = $version, features = [\"h264\", \"libav-agree-gpl\"] }\n\n[workspace]\n")
+    out
+}
+
+priv fn rust_source(spec: Spec, blocks: str, duration: f64) -> str {
+    let out = "use fframes::{AudioMap, AudioTrack, AudioTimestamp, Color, Duration, FFramesContext, FontQuery, Frame, Svgr, Video, RenderOptions, StaticMediaProvider, TextOverflow, include_media_dir, animation::Easing};\n"
+    out.push("use fframes_skia_renderer::{SkiaFFramesRenderer, SkiaPipelineConfig, vulkan::SkiaVulkanCtx};\n")
+    out.push("include_media_dir!(pub struct MotionMedia, \"media\");\n")
+    out.push("#[derive(Debug)]\nstruct MotionVideo;\nimpl Video for MotionVideo {\n")
+    out.push("    const FPS: usize = ${spec.fps};\n")
+    out.push("    const WIDTH: usize = ${spec.width};\n")
+    out.push("    const HEIGHT: usize = ${spec.height};\n")
+    out.push("    const BACKGROUND_COLOR: Color = Color::BLACK;\n")
+    out.push("    fn duration(&self) -> Duration<'_> { Duration::Seconds(${fmt6(duration)}) }\n")
+    out.push("    fn audio(&self) -> AudioMap<'_> { AudioMap::none() }\n")
+    out.push("    fn render_frame<'a>(&'a self, mut frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {\n        ")
+    out.push(blocks)
+    out.push("\n        Svgr::empty()\n    }\n}\n")
+    out.push("fn main() -> std::process::ExitCode {\n")
+    out.push("    let media = match MotionMedia::prepare() { Ok(media) => media, Err(error) => { eprintln!(\"{error}\"); return std::process::ExitCode::FAILURE; } };\n")
+    out.push("    let gpu = match SkiaVulkanCtx::new(${spec.width}, ${spec.height}) { Ok(gpu) => gpu, Err(error) => { eprintln!(\"{error}\"); return std::process::ExitCode::FAILURE; } };\n")
+    out.push("    let backend = match SkiaFFramesRenderer::new_vulkan(&gpu, SkiaPipelineConfig::default()) { Ok(backend) => backend, Err(error) => { eprintln!(\"{error}\"); return std::process::ExitCode::FAILURE; } };\n")
+    out.push("    fframes::cli::new(&MotionVideo, RenderOptions { media: Some(&media), ..Default::default() })\n        .backend(backend).preview(fframes_native_player::cli_preview).run()\n}\n")
+    out
+}
+
+priv fn cue_time(seconds: f64) -> str fails { MotionError } {
+    let .Some(content) = vtt_time(seconds) else { fail MotionError.Invalid }
+    content
+}
+
+priv fn compile(spec_value: SpecInput, snapshot_json: str, font_family: str) -> CompiledMotion fails { MotionError } {
+    check(is_reference(font_family))?
+    let spec = parse_spec(spec_value)?
+    check(std.text.to_hex(std.slice.to_vec(std.crypto.sha256(snapshot_json)[..])) == spec.snapshot_hash)?
+    let snapshot = read_snapshot(snapshot_json)?
+    check_snapshot(snapshot)?
+    check(snapshot.snapshot_id == spec.snapshot_id)?
+    let blocks = ""
+    let captions: Vec<str> = ["WEBVTT", ""]
+    let start = 0.0
+    for scene in spec.scenes {
+        let cell = cell_value(snapshot, scene)?
+        if scene.kind == "bar" { check(!(cell.float < 0.0 || cell.float > (scene.bar_maximum ?? 1.0)))? }
+        let end = start + scene.duration
+        push_scene(mut blocks, scene, cell, start, end, font_family, spec)?
+        captions.push(scene.scene_id.clone())
+        captions.push("${cue_time(start)?} --> ${cue_time(end)?}")
+        captions.push(vtt_cue(scene.title, cell.text, scene.annotation))
+        captions.push("")
+        start = end
+    }
+    CompiledMotion {
+        cargo_toml: cargo_toml(),
+        rust_source: rust_source(spec, blocks, start),
+        captions_vtt: std.text.join(captions, "\n"),
+        manifest: build_manifest(spec, snapshot, start),
+    }
+}
+
+priv fn encoded(move out: Members) -> std.bytes.Bytes {
+    let content = object(move out).encode()
+    let bytes = std.bytes.Bytes.with_capacity(content.len())
+    bytes.push_str(content)
+    bytes
+}
+
+priv fn response(status: str) -> Members {
+    let out = members()
+    put(mut out, "protocol", std.json.Value.from_u64(1))
+    put_text(mut out, "status", status)
+    out
+}
+
+priv fn execute(input: [u8], max_input: u64, max_output: u64) -> std.bytes.Bytes fails { MotionError } {
+    if input.len() > max_input { fail MotionError.Bounds }
+    let request = parse_json(input)?
+    record(request, REQUEST_KEYS)?
+    let protocol = token(request, REQUEST_KEYS, "protocol")?
+    let font_family = text(request, REQUEST_KEYS, "font_family")?
+    let spec = read_spec(field(request, REQUEST_KEYS, "spec")?)?
+    let snapshot_json = text(request, REQUEST_KEYS, "snapshot_json")?
+    check(protocol == "1")?
+    let compiled = compile(spec, snapshot_json, font_family)?
+    let out = response("ok")
+    put_text(mut out, "cargo_toml", compiled.cargo_toml)
+    put_text(mut out, "rust_source", compiled.rust_source)
+    put_text(mut out, "captions_vtt", compiled.captions_vtt)
+    put(mut out, "manifest", move compiled.manifest)
+    let bytes = encoded(move out)
+    if bytes.len() > max_output { fail MotionError.Bounds }
+    bytes
+}
+
+pub fn run_with_budgets(input: [u8], max_input: u64, max_output: u64) -> std.bytes.Bytes {
+    try { execute(input, max_input, max_output)? } catch {
+        MotionError.Invalid => encoded(response("invalid")),
+        MotionError.Unsupported => encoded(response("unsupported")),
+        MotionError.Bounds => encoded(response("bounds")),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { run_with_budgets(input, HARD_MAX_INPUT_BYTES, HARD_MAX_OUTPUT_BYTES) }

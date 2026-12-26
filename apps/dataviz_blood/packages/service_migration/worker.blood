@@ -1,0 +1,228 @@
+namespace dv.service_migration
+
+pub struct VersionMaterialization {
+    pub render_plan: std.json.Value
+    pub runtime_results: std.json.Value
+    pub datasets: std.BTreeMap<str, MaterializedDataset>
+    pub semantic_model: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub credential_scan: std.json.Value
+    pub sources: Vec<dv.store_platform.EntitySource>
+}
+
+pub struct VersionJobCompletion {
+    pub images: std.BTreeMap<str, Vec<u8>>
+    pub result: std.json.Value
+    pub materialization: VersionMaterialization
+}
+
+pub enum JobCompletion {
+    Result { value: std.json.Value }
+    Version { completion: VersionJobCompletion }
+    EnterpriseRefresh { prepared: std.json.Value }
+}
+
+pub struct JobRun {
+    pub job: dv.store_platform.Job
+    pub lease_token: str
+    pub input: std.json.Value
+    pub resume: Option<std.json.Value>
+    pub dataset_dir: str
+}
+
+pub service CheckpointWriter {
+    fn checkpoint(run: JobRun, payload: std.json.Value) fails { LeaseLost, dv.service_core.ServiceError };
+}
+
+pub service JobHandler {
+    fn handle(run: JobRun) -> JobCompletion fails { LeaseLost, dv.service_core.ServiceError };
+}
+
+pub service EnterpriseRefresh {
+    fn handle(run: JobRun) -> JobCompletion fails { LeaseLost, dv.service_core.ServiceError };
+    fn commit(run: JobRun, prepared: std.json.Value) -> bool fails { dv.service_core.ServiceError };
+}
+
+pub layer EnterpriseRefresh.Absent: EnterpriseRefresh {
+    fn handle(run: JobRun) -> JobCompletion fails { LeaseLost, dv.service_core.ServiceError } {
+        let _ = run
+        fail unsupported_job_type()
+    }
+
+    fn commit(run: JobRun, prepared: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        let _ = run.lease_token.len() + prepared.len()
+        fail unsupported_job_type()
+    }
+}
+
+pub shareable service DurableJobStore {
+    fn recover_expired_jobs(tenant_id: str) -> dv.store_platform.Recovered fails { dv.service_core.ServiceError };
+    fn claim_job(tenant_id: str, lease_seconds: u32) -> Option<dv.store_platform.Claim> fails { dv.service_core.ServiceError };
+    fn get_job_input(tenant_id: str, job_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn get_job_checkpoint(tenant_id: str, job_id: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError };
+    fn heartbeat_job(tenant_id: str, job_id: str, lease_token: str, lease_seconds: u32) -> bool fails { dv.service_core.ServiceError };
+    fn checkpoint_job(tenant_id: str, job_id: str, lease_token: str, checkpoint: std.json.Value) -> bool fails { dv.service_core.ServiceError };
+    fn complete_job(tenant_id: str, job_id: str, lease_token: str, result: std.json.Value) -> bool fails { dv.service_core.ServiceError };
+    fn complete_version_job(job: dv.store_platform.Job, lease_token: str, completion: VersionJobCompletion) -> bool fails { dv.service_core.ServiceError };
+    fn fail_job(tenant_id: str, job_id: str, lease_token: str, failure: JobFailureRecord) -> bool fails { dv.service_core.ServiceError };
+}
+
+pub struct JobFailureRecord {
+    pub code: str
+    pub message: str
+    pub retryable: bool
+}
+
+pub shareable service LeaseWatch {
+    fn mark_lost(lease_token: str);
+    fn is_lost(lease_token: str) -> bool;
+    fn forget(lease_token: str);
+}
+
+pub layer LeaseWatch.Memory: LeaseWatch {
+    let lost: std.sync.Mutex<std.BTreeMap<str, ()>> = std.sync.Mutex.new<std.BTreeMap<str, ()>>(std.BTreeMap.new<str, ()>())
+
+    fn mark_lost(lease_token: str) { lost.with { mut held => held.insert(lease_token.clone(), ()) } }
+
+    fn is_lost(lease_token: str) -> bool { lost.with { mut held => held.contains(lease_token) } }
+
+    fn forget(lease_token: str) { lost.with { mut held => let _ = held.remove(lease_token) } }
+}
+
+pub layer CheckpointWriter.Leased: CheckpointWriter needs { DurableJobStore, LeaseWatch, WorkerShutdown } {
+    fn checkpoint(run: JobRun, payload: std.json.Value) fails { LeaseLost, dv.service_core.ServiceError } {
+        if WorkerShutdown.requested() { fail LeaseLost { message: "The worker is stopping" } }
+        if !LeaseWatch.is_lost(run.lease_token) && DurableJobStore.checkpoint_job(run.job.tenant_id, run.job.id, run.lease_token, payload)? { return }
+        LeaseWatch.mark_lost(run.lease_token)
+        fail LeaseLost { message: "Job lease was lost while checkpointing" }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct WorkerIntervals {
+    pub lease_seconds: u32 = DEFAULT_LEASE_SECONDS
+    pub heartbeat_seconds: u32 = DEFAULT_HEARTBEAT_SECONDS
+}
+
+priv fn check_intervals(intervals: WorkerIntervals) fails { Misconfigured } {
+    if intervals.heartbeat_seconds == 0 || intervals.heartbeat_seconds >= intervals.lease_seconds {
+        fail misconfigured("heartbeat_seconds must be within the lease interval")
+    }
+}
+
+priv fn keep_lease(job: dv.store_platform.Job, lease_token: str, intervals: WorkerIntervals, stopped: std.sync.WaitFlag) needs { DurableJobStore, LeaseWatch, std.Log, std.sys.Random } {
+    let interval = intervals.heartbeat_seconds.to_u64() * 1000000000
+    while !stopped.wait_timeout(interval) {
+        match (try DurableJobStore.heartbeat_job(job.tenant_id, job.id, lease_token, intervals.lease_seconds)) {
+            .Ok(true) => {}
+            .Ok(false) => {
+                LeaseWatch.mark_lost(lease_token)
+                return
+            }
+            .Err(error) => {
+                dv.store_platform.log_internal(error)
+                std.Log.warn("job_heartbeat_failed", [.Str("tenant", job.tenant_id), .Str("job", job.id), .Str("error_code", error.code)])
+            }
+        }
+    }
+}
+
+priv fn complete_run(run: JobRun, completion: JobCompletion) -> bool needs { DurableJobStore, EnterpriseRefresh } fails { dv.service_core.ServiceError } {
+    match completion {
+        .EnterpriseRefresh { prepared } => EnterpriseRefresh.commit(run, prepared)?,
+        .Version { completion: version } => DurableJobStore.complete_version_job(run.job, run.lease_token, version)?,
+        .Result { value } => DurableJobStore.complete_job(run.job.tenant_id, run.job.id, run.lease_token, value)?,
+    }
+}
+
+priv fn execute_claim(claim: dv.store_platform.Claim) needs { DurableJobStore, EnterpriseRefresh, JobHandler, LeaseWatch, WorkerShutdown, std.sys.Env, std.sys.Fs, std.sys.Random } fails { LeaseLost, dv.service_core.ServiceError } {
+    let job = claim.job.clone()
+    let input = DurableJobStore.get_job_input(job.tenant_id, job.id)?
+    let resume = DurableJobStore.get_job_checkpoint(job.tenant_id, job.id)?
+    let dataset_dir = temporary_directory("dataviz-datasets-")?
+    defer discard_directory(dataset_dir)
+    let run = JobRun { job, lease_token: claim.lease_token.clone(), input, resume, dataset_dir: dataset_dir.clone() }
+    let completion = JobHandler.handle(run)?
+    if WorkerShutdown.requested() { fail LeaseLost { message: "The worker is stopping" } }
+    if LeaseWatch.is_lost(claim.lease_token) || !complete_run(run, completion)? {
+        fail LeaseLost { message: "Job lease was lost before completion" }
+    }
+}
+
+priv fn correlation_id() -> str needs { std.sys.Random } {
+    if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { std.Uuid.nil().text() }
+}
+
+priv fn settle_failure(claim: dv.store_platform.Claim, error: dv.service_core.ServiceError) needs { DurableJobStore, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let job = claim.job.clone()
+    let failure = JobFailureRecord { code: error.code.clone(), message: error.message.clone(), retryable: false }
+    if is_unexpected(error) {
+        failure = JobFailureRecord { code: "INTERNAL_JOB_ERROR", message: "The job failed unexpectedly.", retryable: true }
+        let correlation = correlation_id()
+        std.Log.error("internal_error", [.Str("correlation_id", correlation), .Str("error", error.detail)])
+        std.Log.error("job_failed", [.Str("tenant", job.tenant_id), .Str("job", job.id), .Str("correlation_id", correlation)])
+    } else {
+        let fields: [std.log.Field; 5] = [
+            .Str("tenant", job.tenant_id), .Str("job", job.id), .Str("job_type", job.job_type), .Str("error_code", error.code), .Uint("status", error.status.to_u64()),
+        ]
+        if error.status >= 500 { std.Log.error("job_failed_sanitized", fields) } else { std.Log.warn("job_failed_sanitized", fields) }
+    }
+    let _ = DurableJobStore.fail_job(job.tenant_id, job.id, claim.lease_token, failure)?
+}
+
+pub enum JobFailure {
+    Lost { message: str }
+    Service { error: dv.service_core.ServiceError }
+}
+
+pub service ClaimRunner {
+    fn run(claim: dv.store_platform.Claim) fails { JobFailure };
+}
+
+pub layer ClaimRunner.InProcess: ClaimRunner needs { DurableJobStore, EnterpriseRefresh, JobHandler, LeaseWatch, WorkerShutdown, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    fn run(claim: dv.store_platform.Claim) fails { JobFailure } {
+        execute_claim(claim) catch {
+            LeaseLost { message } => fail JobFailure.Lost { message: message.clone() },
+            error => fail JobFailure.Service { error: error.clone() },
+        }
+    }
+}
+
+priv fn run_claim(claim: dv.store_platform.Claim) needs { ClaimRunner, DurableJobStore, WorkerShutdown, std.Log, std.sys.Random } fails { JobFailure } {
+    let outcome = try ClaimRunner.run(claim)
+    if outcome is .Err(_) && WorkerShutdown.requested() { return }
+    match outcome {
+        .Ok(_) => {}
+        .Err(.Lost { message }) => {
+            std.Log.warn("job_lease_lost", [.Str("tenant", claim.job.tenant_id), .Str("job", claim.job.id)])
+            fail JobFailure.Lost { message: message.clone() }
+        }
+        .Err(.Service { error }) => {
+            settle_failure(claim, error) catch { problem => fail JobFailure.Service { error: problem.clone() } }
+        }
+    }
+}
+
+pub fn run_once(tenant_id: str, intervals: WorkerIntervals) -> Option<dv.store_platform.Job>
+    needs { ClaimRunner, DurableJobStore, LeaseWatch, WorkerShutdown, std.Log, std.sys.Random, std.tasks.Tasks }
+    fails { LeaseLost, dv.service_core.ServiceError } {
+    let _ = DurableJobStore.recover_expired_jobs(tenant_id)?
+    let .Some(claim) = DurableJobStore.claim_job(tenant_id, intervals.lease_seconds)? else { return .None }
+    let stopped = std.sync.WaitFlag.new()
+    let settled = scope {
+        let heartbeat = fork { keep_lease(claim.job, claim.lease_token, intervals, stopped) }
+        let outcome = try run_claim(claim)
+        stopped.notify_all()
+        heartbeat.join_ok()
+        outcome
+    }
+    std.sync.WaitFlag.close(move stopped)
+    LeaseWatch.forget(claim.lease_token)
+    match settled {
+        .Ok(_) => {}
+        .Err(.Lost { message }) => { fail LeaseLost { message: message.clone() } }
+        .Err(.Service { error }) => { fail error.clone() }
+    }
+    .Some(claim.job.clone())
+}

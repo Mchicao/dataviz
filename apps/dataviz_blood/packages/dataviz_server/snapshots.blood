@@ -1,0 +1,107 @@
+namespace dv.dataviz_server
+
+pub bundle SnapshotHost = { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc, std.tasks.Tasks, std.Log }
+pub bundle QueryHost = { SnapshotHost, dv.service_query.QueryEngine, dv.service_query.ForecastRunner }
+
+priv fn stored_snapshot(snapshot: dv.service_query.PreparedSnapshot) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+    let manifest = dv.store_platform.DatasetManifest.from_value(snapshot.manifest.to_value())?
+    if manifest.sha256()? != snapshot.manifest_sha256 { fail dv.store_platform.runtime_materialization("Dataset manifest digest mismatch.") }
+    dv.store_platform.PreparedSnapshot {
+        manifest, manifest_sha256: snapshot.manifest_sha256.clone(), manifest_key: snapshot.manifest_key.clone(), dataset_name: snapshot.dataset_name.clone(),
+    }
+}
+
+priv fn candidates(uploaded: std.BTreeMap<str, std.time.Timestamp>) -> Vec<dv.store_platform.SnapshotCandidate> {
+    let found: Vec<dv.store_platform.SnapshotCandidate> = []
+    uploaded.for_each { key, at => found.push(dv.store_platform.SnapshotCandidate { key: key.clone(), uploaded: at }) }
+    found
+}
+
+priv fn reachable_keys(keys: [str]) -> std.BTreeSet<str> {
+    let found = std.BTreeSet.new<str>()
+    for key in keys { let _ = found.insert(key.clone()) }
+    found
+}
+
+pub layer SnapshotStorage.Live(options: dv.service_query.SnapshotOptions): dv.store_platform.SnapshotStorage needs { SnapshotHost } {
+    fn available() -> bool { true }
+    fn prepare(tenant_id: str, datasource: str, dataset: std.json.Value) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+        if field(dataset, "pending_parquet").as_str().is_some() { fail dv.service_core.ServiceError.bad_request("Invalid dataset reference") }
+        let data = dv.service_query.decode_dataset(dataset, datasource)?
+        stored_snapshot(dv.service_query.prepare_snapshot(options, tenant_id, datasource, data, .None)?)?
+    }
+    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let parsed = dv.service_query.DatasetManifest.from_value(manifest.to_value())?
+        dv.service_query.load_snapshot(options, tenant_id, parsed, dataset_name, manifest_sha256, true, std.u64.MAX)?.to_value()?
+    }
+    fn normalize_dataset(datasource: str, dataset: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_query.decode_dataset(dataset, datasource)?.to_value()?
+    }
+    fn assert_publication_unfenced(tenant_id: str) fails { dv.service_core.ServiceError } { dv.service_query.assert_publication_unfenced(tenant_id)? }
+    fn scan_unreachable(tenant_id: str, reachable: [str], cutoff: std.time.Timestamp) -> dv.store_platform.SnapshotScan fails { dv.service_core.ServiceError } {
+        let scan = dv.service_query.scan_unreachable(options, tenant_id, reachable_keys(reachable), cutoff, std.time.Duration { ns: 0 })?
+        dv.store_platform.SnapshotScan { candidates: candidates(scan.candidates), observed: [] }
+    }
+    fn begin_collection(tenant_id: str) -> str fails { dv.service_core.ServiceError } { dv.service_query.begin_collection(tenant_id)? }
+    fn collect_unreachable(tenant_id: str, reachable: [str], cutoff: std.time.Timestamp, fence: str, scan: Option<dv.store_platform.SnapshotScan>, before_delete: () -> Result<(), dv.service_core.ServiceError>) -> i64 fails { dv.service_core.ServiceError } {
+        let keys = reachable_keys(reachable)
+        let current = dv.service_query.scan_unreachable(options, tenant_id, keys, cutoff, std.time.Duration { ns: 0 })?
+        if scan is .Some(old) {
+            let changed = dv.store_platform.runtime_materialization("Dataset collection candidates changed.")
+            if old.candidates.len() != current.candidates.len() { fail changed }
+            for item in old.candidates {
+                if current.candidates.get_cloned(item.key) != .Some(item.uploaded) { fail changed }
+            }
+        }
+        let count = dv.service_query.collect_unreachable(options, tenant_id, keys, fence, current, before_delete)?
+        if count > 9223372036854775807 { fail dv.service_core.ServiceError.internal("collection count overflow") }
+        count.to_i64()
+    }
+    fn finish_collection(tenant_id: str, owner: str) fails { dv.service_core.ServiceError } { dv.service_query.finish_collection(tenant_id, owner)? }
+    fn abort_collection(tenant_id: str, owner: str) { dv.service_query.abort_collection(tenant_id, owner) }
+}
+
+pub layer ImageObjects.Live: dv.store_platform.ImageObjects needs { dv.service_query.ObjectBackend } {
+    fn available() -> bool { true }
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.put_if_absent(key, data)? }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.get(key)? }
+    fn delete(key: str) fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.delete(key)? }
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.exists(key)? }
+    fn list_uploaded(prefix: str) -> Vec<dv.store_platform.SnapshotCandidate> fails { dv.service_core.ServiceError } { candidates(dv.service_query.ObjectBackend.list_uploaded(prefix)?) }
+}
+
+pub layer TenantCache.Live(options: dv.service_query.SnapshotOptions): dv.store_platform.TenantCache needs { SnapshotHost, dv.service_query.QueryEngine } {
+    fn evict_tenant(tenant_id: str) fails { dv.service_core.ServiceError } {
+        dv.service_query.QueryEngine.evict_tenant(tenant_id)
+        dv.service_query.evict_snapshots(options, tenant_id)?
+    }
+    fn close() { dv.service_query.QueryEngine.close() }
+}
+
+priv fn typed_dataset(move data: dv.service_query.Dataset) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+    for row in mut data.rows {
+        for cell in mut row {
+            if cell is .Timestamp(stamp) {
+                let scalar = dv.query_runtime.parse_scalar("timestamp", stamp, 1048576) catch { _ => fail dv.service_core.ServiceError.bad_request("Invalid dataset scalar encoding") }
+                cell = .Scalar(scalar)
+            }
+        }
+    }
+    data
+}
+
+pub layer RuntimeResults.Live: dv.store_platform.RuntimeResults needs { dv.service_query.QueryEngine, dv.service_query.ForecastRunner, std.Log, std.sys.Clock } {
+    fn available() -> bool { true }
+    fn materialize_runtime_results(render_plan: std.json.Value, semantic_model: std.json.Value, datasets: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let raw = dv.service_query.deserialize_datasets(datasets)?
+        let tables = std.BTreeMap.new<str, dv.service_query.Dataset>()
+        raw.for_each { name, data => tables.insert(name.clone(), typed_dataset(data.clone())?) }
+        let plan = dv.service_query.RenderPlan.from_value(render_plan) catch { _ => fail materialization_failed() }
+        let model = query_model(semantic_model)?
+        let limits = dv.service_query.QueryEngine.limits()
+        let parameters = std.BTreeMap.new<str, std.json.Value>()
+        provide { dv.service_query.VisualQueryRunner.Memory(model, tables, parameters, limits) } {
+            dv.service_query.materialize_runtime_results(plan, model, .None, dv.service_query.MaterializationOptions.new())?
+        }
+    }
+}

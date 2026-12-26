@@ -1,0 +1,125 @@
+namespace dv.powerbi_ir_compiler
+
+priv enum Fail {
+    Py { class: str, message: str }
+    Reject { reason: str }
+}
+
+@derive(Copy)
+priv struct Work {
+    remaining: u64
+}
+
+priv struct Tables {
+    fold: std.BTreeMap<u32, str>
+    lower: std.BTreeMap<u32, str>
+    escapes: std.BTreeMap<u32, str>
+    digits: std.BTreeMap<u32, str>
+}
+
+priv fn rejected(reason: str) -> Fail { .Reject(reason.clone()) }
+
+priv fn value_error(message: str) -> Fail { .Py { class: "ValueError", message: message.clone() } }
+
+priv fn dax_error(code: str) -> Fail { .Py { class: "DaxEngineError", message: code.clone() } }
+
+priv fn tick(mut work: Work) fails { Fail } {
+    if work.remaining == 0 { fail rejected("work_budget") }
+    work.remaining -= 1
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn number_value(move text: str) -> std.json.Value { .Number { value: std.json.Number { text } } }
+
+priv fn push_ascii_lower(mut out: str, c: u32) {
+    out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+}
+
+priv fn casefold(tables: Tables, value: str) -> str fails { Fail } {
+    let out = ""
+    for c in value.chars() {
+        if c < 128 {
+            push_ascii_lower(mut out, c)
+        } else {
+            let .Some(mapped) = tables.fold.get_view(c) else { fail rejected("casefold_table_miss") }
+            out.push(mapped)
+        }
+    }
+    out
+}
+
+priv fn lower(tables: Tables, value: str) -> str fails { Fail } {
+    let out = ""
+    for c in value.chars() {
+        if c < 128 {
+            push_ascii_lower(mut out, c)
+        } else if c == 0x3a3 {
+            fail rejected("final_sigma_lower")
+        } else {
+            let .Some(mapped) = tables.lower.get_view(c) else { fail rejected("lower_table_miss") }
+            out.push(mapped)
+        }
+    }
+    out
+}
+
+priv fn repr(tables: Tables, value: str) -> str {
+    let quote: u32 = if value.contains("'") && !value.contains("\"") { '"' } else { '\'' }
+    let out = ""
+    out.push_scalar(quote)
+    for c in value.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == quote {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if tables.escapes.get_view(c) is .Some(escaped) {
+            out.push(escaped)
+        } else if c < 32 || c == 127 {
+            out.push("\\x")
+            out.push_hex_u64(c.to_u64(), 2)
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push_scalar(quote)
+    out
+}
+
+priv fn is_digit(tables: Tables, c: u32) -> bool {
+    (c >= '0' && c <= '9') || tables.digits.contains(c)
+}
+
+priv fn is_float_text(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("E") }
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { value: number } => {
+            if is_float_text(number.text) { return (std.num.parse_f64(number.text) ?? 1.0) != 0.0 }
+            for i in 0..number.text.len() {
+                if number.text.byte(i) != '0' && number.text.byte(i) != '-' { return true }
+            }
+            false
+        }
+        .Str { .. } | .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+priv fn py_str(value: std.json.Value) -> str fails { Fail } {
+    match value {
+        .Null => "None",
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Str { value: text } => text.clone(),
+        .Number { value: number } => number.text.clone(),
+        .List { .. } | .Object { .. } => fail rejected("unsupported_str_value"),
+    }
+}

@@ -1,0 +1,70 @@
+namespace dv.pbir_importer
+
+priv const REPORT: str = "{\"artifacts\":[{\"report\":{\"path\":\"Demo.Report\"}}]}"
+
+priv fn place_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work/demo/Demo.Report/definition")?
+    std.sys.Fs.make_dir_all("/work/demo/Demo.SemanticModel/definition/tables")?
+    std.sys.Fs.write("/work/demo/Demo.pbip", std.slice.to_vec<u8>(REPORT))?
+    std.sys.Fs.write("/work/demo/Demo.Report/definition.pbir", std.slice.to_vec<u8>("{\"datasetReference\":{\"byPath\":{\"path\":\"../Demo.SemanticModel\"}}}"))?
+    std.sys.Fs.write("/work/demo/Demo.SemanticModel/definition/tables/Sales.tmdl", std.slice.to_vec<u8>("table Sales\n\tcolumn Amount\n\t\tdataType: double\n"))?
+}
+
+priv fn outcome(limits: InputLimits) -> str needs { std.sys.Fs } {
+    let ast = import_source_ast_with_limits("/work/demo", "/work", limits) catch {
+        error => return if error is .Refused(message) { "${rejection_code(error)}: $message" } else { rejection_code(error) }
+    }
+    "ok ${text_of(get(get(ast, "provenance"), "artifact_path"))}"
+}
+
+priv fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+test "a small project is imported with its place in the workspace" {
+    provide { std.sys.MemFs } {
+        place_project()?
+        assert outcome(InputLimits {}) == "ok demo"
+    }
+}
+
+test "a link anywhere in the project refuses the import without following it" {
+    for place in ["/work/demo/link", "/work/demo/Demo.Report/link.json", "/work/demo/Demo.SemanticModel/definition/tables/More.tmdl"] {
+        for target in ["/work/demo/Demo.Report", "/outside/secret.txt", "/missing"] {
+            provide { std.sys.MemFs } {
+                place_project()?
+                std.sys.Fs.make_dir_all("/outside")?
+                std.sys.Fs.write("/outside/secret.txt", std.slice.to_vec<u8>("secret"))?
+                std.sys.Fs.symlink(target, place)?
+                assert outcome(InputLimits {}) == "unsafe_entry: Symlinked/reparse artifacts are outside this experimental import scope"
+            }
+        }
+    }
+}
+
+test "a report path that leaves the project is refused" {
+    for path in ["../other", "/outside", "C:/outside", "Demo.Report/../../other", "."] {
+        provide { std.sys.MemFs } {
+            place_project()?
+            std.sys.Fs.make_dir_all("/work/other")?
+            std.sys.Fs.make_dir_all("/outside")?
+            std.sys.Fs.write("/work/demo/Demo.pbip", std.slice.to_vec<u8>(REPORT.replace("Demo.Report", path)))?
+            assert outcome(InputLimits {}) == "unsafe_entry: PBIP report reference escapes project root: $path"
+        }
+    }
+}
+
+test "files that are not parsed still count against every limit" {
+    provide { std.sys.MemFs } {
+        place_project()?
+        std.sys.Fs.make_dir_all("/work/demo/notes/deep/deeper/deepest/last")?
+        std.sys.Fs.write("/work/demo/notes/ignored.bin", Vec.filled(5000, 0u8))?
+        let known = InputLimits {}
+        assert outcome(known) == "ok demo"
+        assert outcome(InputLimits { max_file_bytes: 5000, ..known }) == "ok demo"
+        assert outcome(InputLimits { max_file_bytes: 4999, ..known }).starts_with("input_limit: File byte limit exceeded")
+        assert outcome(InputLimits { max_total_bytes: 5001, ..known }) == "input_limit: Project byte limit exceeded"
+        assert outcome(InputLimits { max_depth: 5, ..known }) == "ok demo"
+        assert outcome(InputLimits { max_depth: 4, ..known }) == "input_limit: Directory depth limit exceeded"
+        assert outcome(InputLimits { max_entries: 14, ..known }) == "ok demo"
+        assert outcome(InputLimits { max_entries: 13, ..known }) == "input_limit: Project entry limit exceeded"
+    }
+}

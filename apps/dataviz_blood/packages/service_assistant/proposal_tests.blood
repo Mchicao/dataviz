@@ -1,0 +1,126 @@
+namespace dv.service_assistant
+
+test "the provider receives the selection, history and structure" {
+    let history = r#"[{"role":"user","content":"Llamemos al dashboard Operaciones"},{"role":"assistant","content":"El título acordado es Operaciones."}]"#
+    let body = with(with(with(REQUEST, "model", "\"glm-5.3-flash\""), "thinking", "\"max\""), "history", history)
+    let reply = propose_with("[]", body)
+    assert reply.status == 200 && reply.cache == .Some("no-store")
+    let result = body_of(reply)
+    assert dv.semantic_authoring.text(result, "proposal_id").starts_with("zai-")
+    assert dv.semantic_authoring.text(result, "proposal_id").len() == 40
+    assert at(result, "reply").encode() == "\"Propuesta lista\"" && at(result, "base_version").encode() == "1"
+    assert at(result, "model").encode() == "\"glm-5.3-flash\"" && at(result, "thinking").encode() == "\"max\""
+    assert at(result, "presentation/pages/0/visuals").encode() == "[]"
+    assert at(result, "usage/source").encode() == "\"unavailable\""
+    assert !reply.raw.contains("INTERNAL_REASONING")
+
+    let sent = reply.seen.payloads[0].clone()
+    assert sent.encode().starts_with(r#"{"model":"glm-5.3-flash","thinking":{"type":"enabled"},"reasoning_effort":"max","max_tokens":8192,"response_format":{"type":"json_object"},"stream":false,"messages":[{"role":"system","content":"Eres el asistente"#)
+    let messages = dv.semantic_authoring.list_items(sent, "messages")
+    assert messages.len() == 4
+    assert dv.semantic_authoring.text(messages[0], "content") == SYSTEM_PROMPT
+    assert "[${messages[1].encode()},${messages[2].encode()}]" == history
+    assert dv.semantic_authoring.text(messages[3], "role") == "user"
+    let user = dv.semantic_authoring.text(messages[3], "content").to_owned()
+    assert user.starts_with(r#"{"context":{"fields":["Region","Sales"],"measures":["Sales"],"field_types":{"Sales":"decimal","Region":"string"},"page":{"page_id":"canvas","name":"Canvas","#)
+    assert user.ends_with(r#","selected_visual_id":null},"message":"hola"}"#)
+}
+
+test "the prompt text is the one the service was reviewed with" {
+    assert SYSTEM_PROMPT.starts_with("Eres el asistente de diseño de DataVIZ. Responde en español y devuelve sólo JSON:\n")
+    assert SYSTEM_PROMPT.contains("custom_visual_spec") && SYSTEM_PROMPT.contains("max_data_points")
+    assert SYSTEM_PROMPT.ends_with("sin filas ni resultados de consultas.\n")
+}
+
+test "valid operations become a canonical proposal" {
+    let title = r#"{"kind":"add","target":"visual","name":"title","page_id":"canvas","payload":{"visual_id":"title","intent":"text_box","title":"Resumen ejecutivo","geometry":{"x":24,"y":600,"width":360,"height":72},"bindings":[],"properties":{"editor_name":"spoofed","note":"kept"}}}"#
+    let reply = propose_with("[$KPI,$title]", REQUEST)
+    assert reply.status == 200
+    let result = body_of(reply)
+    let visuals = "presentation/pages/0/visuals"
+    assert at(result, "$visuals/0/properties").encode() == r#"{"editor_name":"sales-kpi","editor_data_roles":{"value":"measure:Sales"},"editor_show_title":true}"#
+    assert at(result, "$visuals/1/title").encode() == "\"Resumen ejecutivo\""
+    assert at(result, "$visuals/1/properties").encode() == r#"{"note":"kept","editor_name":"title","editor_data_roles":{},"editor_show_title":false}"#
+    assert at(result, "cost_report/visuals").encode() == "[]"
+}
+
+test "custom visuals return the canonical cost report" {
+    let reply = propose_with("[$CUSTOM]", REQUEST)
+    assert reply.status == 200
+    let result = body_of(reply)
+    assert at(result, "cost_report/basis").encode() == "\"declared_output_cardinality\""
+    assert at(result, "cost_report/requires_user_confirmation").encode() == "false"
+    assert at(result, "cost_report/visuals/0/visual_id").encode() == "\"custom-mix\""
+    assert at(result, "cost_report/visuals/0/estimated_render_units").encode() == "4000"
+    assert at(result, "cost_report/visuals/0/estimated_query_cells").encode() == "4000"
+    assert at(result, "presentation/pages/0/visuals/0/properties/editor_data_roles").encode() == r#"{"x_axis":"field:Region","y_axis":"measure:Sales"}"#
+}
+
+test "an update keeps the editor name and the chosen title setting" {
+    let placed = with(at(json(KPI), "payload").encode(), "properties", r#"{"editor_name":"Mi tarjeta","old":1}"#)
+    let body = with(REQUEST, "presentation/pages/0/visuals", "[$placed]")
+    let update = with(with(with(KPI, "kind", "\"update\""), "payload/properties", r#"{"editor_show_title":false,"scale":1.50}"#), "payload/bindings/0/role", "\"x_axis\"")
+    let reply = propose_with("[$update]", body)
+    assert reply.status == 200
+    let properties = at(body_of(reply), "presentation/pages/0/visuals/0/properties")
+    assert properties.encode() == r#"{"scale":1.50,"editor_name":"Mi tarjeta","editor_data_roles":{"category":"field:Sales"},"editor_show_title":false}"#
+    let removal = r#"[{"kind":"remove","target":"visual","name":"sales-kpi","page_id":"canvas"}]"#
+    assert at(body_of(propose_with(removal, body)), "presentation/pages/0/visuals").encode() == "[]"
+}
+
+test "unauthorized or invalid operations are rejected" {
+    let spec = "payload/properties/custom_visual_spec"
+    let operations: Vec<str> = [
+        with(KPI, "payload/bindings/0/field_name", "\"Invented\""),
+        with(KPI, "kind", "\"publish\""),
+        with(KPI, "kind", "\"update\""),
+        with(KPI, "page_id", "\"another-page\""),
+        with(KPI, "payload/intent", "\"map\""),
+        with(KPI, "payload/geometry/x", "1200"),
+        with(KPI, "payload/geometry/x", "-1"),
+        with(KPI, "payload/geometry/x", "1e999"),
+        with(KPI, "payload/geometry/width", "0"),
+        with(KPI, "payload/properties", r#"{"password":"must-not-be-echoed"}"#),
+        with(CUSTOM, "$spec/html", "\"<b>x</b>\""),
+        with(CUSTOM, spec, "null"),
+        with(CUSTOM, "$spec/layers/0/y_role", "\"value\""),
+        r#"{"kind":"remove","target":"page","name":"canvas"}"#,
+    ]
+    for operation in operations {
+        let reply = propose_with("[$operation]", REQUEST)
+        assert is_error(reply, 502, INVALID_ANSWER) && !reply.raw.contains("must-not-be-echoed")
+    }
+}
+
+test "malformed model answers are rejected" {
+    let content = "choices/0/message/content"
+    let good = model_result("[]").encode()
+    let answers: Vec<str> = [
+        "{}",
+        r#"{"choices":[]}"#,
+        with(good, "choices/0/finish_reason", "\"length\""),
+        with(good, content, "null"),
+        with(good, content, "\"not json\""),
+        with(good, content, r#""[\"x\",[]]""#),
+        with(good, content, r#""{\"reply\":\"x\",\"presentation_ops\":[],\"publish\":true}""#),
+        with(good, content, r#""{\"reply\":\"\",\"presentation_ops\":[]}""#),
+        with(good, content, r#""{\"reply\":\"x\"}""#),
+        with(good, content, r#""{\"reply\":\"x\",\"presentation_ops\":null}""#),
+        model_result("[${"1,".repeat(20)}1]").encode(),
+    ]
+    for body in answers { assert is_error(send(.Ok(json(body)), json_request(REQUEST)), 502, INVALID_ANSWER) }
+    let repeated = with(good, content, r#""{\"reply\":\"x\",\"reply\":\"y\",\"presentation_ops\":[]}""#)
+    assert at(body_of(send(.Ok(json(repeated)), json_request(REQUEST))), "reply").encode() == "\"y\""
+}
+
+test "usage is reported and logged without private content" {
+    let usage = r#"{"prompt_tokens":123,"completion_tokens":17,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":0},"debug":"PRIVATE_USAGE_FIELD_MUST_NOT_LEAVE_SERVER"}"#
+    let reply = send(.Ok(json(with(model_result("[]").encode(), "usage", usage))), json_request(with(REQUEST, "prompt", "\"PRIVATE_PROMPT\"")))
+    assert reply.status == 200
+    let shown = at(body_of(reply), "usage").encode()
+    assert shown == r#"{"source":"provider_reported","input_tokens":123,"output_tokens":17,"total_tokens":140,"cache_read_tokens":0,"cache_write_tokens":null,"reasoning_tokens":null}"#
+    assert reply.seen.lines.len() == 1
+    let line = reply.seen.lines[0].clone()
+    assert line.starts_with("assistant_token_usage generation_id=${at(body_of(reply), "proposal_id").encode()} model=\"glm-5.3\" thinking=\"high\" usage=")
+    for private in [KEY, "PRIVATE_USAGE_FIELD", "INTERNAL_REASONING", "PRIVATE_PROMPT"] { assert !line.contains(private) && !reply.raw.contains(private) }
+}

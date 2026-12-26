@@ -1,0 +1,172 @@
+namespace dv.dataviz_mcp
+
+priv struct StepOutcome {
+    value: std.json.Value
+    failed: bool
+}
+
+priv fn failure_value(problem: ToolFailure) -> std.json.Value {
+    let out = Record.new()
+    out.put("code", text(problem.code))
+    out.put("message", text(problem.message))
+    single("error", out.finish())
+}
+
+priv fn summary_keys(name: str, action: str) -> Vec<str> {
+    match "$name $action" {
+        "workspace_explorer list" => ["id", "name", "role", "can_create_project"],
+        "workspace_explorer projects" => ["id", "name", "role", "draft", "published"],
+        "refresh_monitor list" =>
+            ["id", "profile_id", "enabled", "interval_seconds", "next_due_at", "last_success_at", "last_failure_at"],
+        "refresh_monitor runs" =>
+            ["id", "status", "scheduled_for", "finished_at", "source_rows", "draft_version_id", "error_code"],
+        _ => [],
+    }
+}
+
+priv fn keep_keys(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    for key in keys_of(value) {
+        if keys.contains(key) { out.put(key, member(value, key)) }
+    }
+    out.finish()
+}
+
+pub fn summarize_step(name: str, arguments: std.json.Value, result: std.json.Value) -> std.json.Value {
+    if !result.is_object() { return result.clone() }
+    if name == "runtime_state_get" {
+        let out = Record.from_value(result)
+        let _ = out.swap_remove("plan")
+        let _ = out.swap_remove("materialization_token")
+        out.put("version_id", member(arguments, "version_id"))
+        return out.finish()
+    }
+    let keys = summary_keys(name, text_member(arguments, "action") ?? "")
+    if keys.is_empty() || !member(result, "items").is_array() { return result.clone() }
+    let items: Vec<std.json.Value> = []
+    for entry in items_of(member(result, "items")) {
+        items.push(if entry.is_object() { keep_keys(entry, keys) } else { entry.clone() })
+    }
+    with_member(result, "items", list(items))
+}
+
+priv fn checked_step(index: u64, step: Step, result: std.json.Value, token: str) -> std.json.Value fails { ToolFailure } {
+    assert_output_safe(result, token)?
+    if !sdk_result_fits(result) {
+        fail at_step(index, failure("MCP_RESPONSE_TOO_LARGE", "Reduce the requested page size."))
+    }
+    for key in step.pick ?? [] {
+        if !has(result, key) {
+            fail at_step(index, invalid_argument("Unknown pick key. Omit pick to see available fields."))
+        }
+    }
+    result.clone()
+}
+
+priv fn read_step(toolbox: Toolbox, index: u64, step: Step, token: str, keep_going: bool) -> StepOutcome
+    needs { Backend } fails { ToolFailure } {
+    match (try dispatch_tool(toolbox, step.name, step.arguments, token)) {
+        .Ok(result) => StepOutcome { value: checked_step(index, step, result, token)?, failed: false },
+        .Err(problem) => {
+            let located = at_step(index, problem.with_usage(tool_usage(step.name)))
+            if !keep_going { fail located }
+            StepOutcome { value: failure_value(located), failed: true }
+        }
+    }
+}
+
+priv fn read_paired(toolbox: Toolbox, index: u64, step: Step, token: str, keep_going: bool, first: std.sync.Atomic<u64>) -> StepOutcome
+    needs { Backend } fails { ToolFailure } {
+    read_step(toolbox, index, step, token, keep_going) catch {
+        problem => {
+            let _ = first.compare_exchange(0, index + 1, .SeqCst, .SeqCst)
+            fail problem
+        }
+    }
+}
+
+priv fn read_pair(toolbox: Toolbox, index: u64, pair: Vec<Step>, token: str, keep_going: bool) -> Vec<StepOutcome>
+    needs { Backend, std.tasks.Tasks } fails { ToolFailure } {
+    let first = std.sync.Atomic.new<u64>(0)
+    scope {
+        let left = fork { try read_paired(toolbox, index, pair[0], token, keep_going, first) }
+        let right = fork { try read_paired(toolbox, index + 1, pair[1], token, keep_going, first) }
+        let left_result = left.join_ok()
+        let right_result = right.join_ok()
+        if first.load(.SeqCst) == index + 2 && right_result is .Err(problem) { fail problem.clone() }
+        [left_result?, right_result?]
+    }
+}
+
+priv fn failed_source(sources: Vec<u64>, failed: Vec<bool>) -> Option<u64> {
+    for index in sources {
+        if failed[index] { return .Some(index) }
+    }
+    .None
+}
+
+priv fn resolved_step(plan: ChainPlan, index: u64, results: Vec<std.json.Value>) -> Step fails { ToolFailure } {
+    let out = plan.steps[index].clone()
+    out.arguments = resolve_arguments(out.arguments, results, plan.aliases) catch { problem => fail at_step(index, problem) }
+    out
+}
+
+priv fn projected(fields: std.json.Value, results: Vec<std.json.Value>, failed: Vec<bool>, aliases: std.BTreeMap<str, u64>) -> std.json.Value
+    fails { ToolFailure } {
+    let out = Record.new()
+    for key in keys_of(fields) {
+        let path = text_member(fields, key) ?? ""
+        let found = look_up(path, results, aliases)
+        if parse_reference(path, aliases) is .Some(source) && failed[source.index] {
+            found = .Some(results[source.index].clone())
+        }
+        let .Some(value) = found else { fail invalid_argument("Missing return path. Omit return to inspect results.") }
+        out.put(key, value)
+    }
+    out.finish()
+}
+
+pub fn run_chain(toolbox: Toolbox, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend, std.tasks.Tasks } fails { ToolFailure } {
+    let plan = plan_chain(args)?
+    let steps: Vec<Step> = []
+    let results: Vec<std.json.Value> = []
+    let failed: Vec<bool> = []
+    while results.len() < plan.steps.len() {
+        let i = results.len()
+        if failed_source(plan.sources[i], failed) is .Some(source) {
+            results.push(failure_value(failure("MCP_DEPENDENCY_FAILED", "Step $i: depends on failed step $source.")))
+            failed.push(true)
+            steps.push(plan.steps[i].clone())
+            continue
+        }
+        let step = resolved_step(plan, i, results)?
+        let paired = plan.parallel && i + 1 < plan.steps.len() && !plan.dependent[i + 1]
+            && failed_source(plan.sources[i + 1], failed).is_none()
+        if paired {
+            let next = resolved_step(plan, i + 1, results)?
+            let pair: Vec<Step> = [step, next]
+            for outcome in read_pair(toolbox, i, pair, token, plan.keep_going)? {
+                results.push(outcome.value.clone())
+                failed.push(outcome.failed)
+            }
+            for read in pair { steps.push(read.clone()) }
+        } else {
+            let outcome = read_step(toolbox, i, step, token, plan.keep_going)?
+            results.push(outcome.value)
+            failed.push(outcome.failed)
+            steps.push(step)
+        }
+    }
+    if plan.projection is .Some(fields) { return projected(fields, results, failed, plan.aliases)? }
+    let summarizes = toolbox.mode is .Adaptive || toolbox.mode is .Code
+    for i in 0..steps.len() {
+        if failed[i] { continue }
+        if steps[i].pick is .Some(keys) && results[i].is_object() {
+            results[i] = keep_keys(results[i], keys)
+        } else if summarizes {
+            results[i] = summarize_step(steps[i].name, steps[i].arguments, results[i])
+        }
+    }
+    single("results", list(results))
+}

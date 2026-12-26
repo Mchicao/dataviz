@@ -1,0 +1,171 @@
+namespace dv.service_pbix
+
+priv struct HierarchyColumns {
+    columns: std.BTreeMap<(str, str, str), Option<str>>
+}
+
+priv struct BoundQuery {
+    state: std.json.Value
+    changed: bool
+}
+
+priv fn level_key(table: str, hierarchy: str, level: str) -> (str, str, str) { (table.clone(), hierarchy.clone(), level.clone()) }
+
+priv fn build_hierarchy_column_map(model: Option<dv.service_migration.SourceNode>) -> HierarchyColumns {
+    let out = HierarchyColumns { columns: std.BTreeMap.new<(str, str, str), Option<str>>() }
+    let .Some(root) = model else { return out }
+    for table in root.children {
+        if table.origin_tag != "table" { continue }
+        for hierarchy in table.children {
+            if hierarchy.origin_tag != "hierarchy" { continue }
+            let .Some(levels) = list_field(hierarchy.attributes, "levels") else { continue }
+            let .Some(columns) = list_field(hierarchy.attributes, "level_columns") else { continue }
+            if levels.len() != columns.len() { continue }
+            for i in 0..levels.len() {
+                let .Some(level) = levels[i].as_str() else { continue }
+                let key = level_key(table.name, hierarchy.name, level)
+                let column = columns[i].as_str() ?? ""
+                let known = out.columns.contains(key)
+                out.columns.insert(key, if column.is_empty() || known { .None } else { .Some(column) })
+            }
+        }
+    }
+    out
+}
+
+priv fn resolved_level(levels: HierarchyColumns, path: Vec<str>) -> Option<str> {
+    if path.len() != 3 { return .None }
+    levels.columns.get_cloned(level_key(path[0], path[1], path[2])) ?? .None
+}
+
+priv fn column_expression(entity: str, column: str) -> std.json.Value {
+    let body = std.json.object()
+    put(mut body, "Expression", single_member("SourceRef", single_member("Entity", .Str { value: entity.clone() })))
+    put_text(mut body, "Property", column)
+    single_member("Column", body.finish())
+}
+
+priv fn bound_projection(item: std.json.Value, levels: HierarchyColumns) -> Option<std.json.Value> fails { PbixModelError } {
+    let field = field_of(item, "field")
+    let aggregation = field_of(field, "Aggregation")
+    let argument = field_of(aggregation, "Expression")
+    if !has_exactly(argument, ["HierarchyLevel"]) { return .None }
+    let path = pbir_hierarchy_level(field_of(argument, "HierarchyLevel"))?
+    let column = resolved_level(levels, path) ?? fail invalid("Unresolved PBIR hierarchy aggregate")
+    let bound = with_member(aggregation, "Expression", column_expression(path[0], column))
+    .Some(with_member(item, "field", with_member(field, "Aggregation", bound)))
+}
+
+priv fn bound_state(state: std.json.Value, levels: HierarchyColumns) -> BoundQuery fails { PbixModelError } {
+    let .Object { keys, values } = state else { return BoundQuery { state: state.clone(), changed: false } }
+    let out = std.json.object()
+    let changed = false
+    for i in 0..keys.len() {
+        let bucket = values.get(i).clone()
+        if bucket.get_view("projections") is .Some(.List { items }) {
+            let projections = std.buf.new<std.json.Value>()
+            let replaced = false
+            for at in 0..items.len() {
+                if bound_projection(items.get(at), levels)? is .Some(bound) {
+                    projections.push(bound)
+                    replaced = true
+                } else {
+                    projections.push(items.get(at).clone())
+                }
+            }
+            if replaced {
+                put(mut out, keys.get(i), with_member(bucket, "projections", .List { items: projections }))
+                changed = true
+                continue
+            }
+        }
+        put(mut out, keys.get(i), bucket)
+    }
+    BoundQuery { state: out.finish(), changed }
+}
+
+priv struct ReportBinding {
+    levels: HierarchyColumns
+    known: Option<std.BTreeSet<(str, str)>>
+    calculations: Vec<str>
+}
+
+priv fn model_fields(model: dv.service_migration.SourceNode) -> std.BTreeSet<(str, str)> {
+    let out = std.BTreeSet.new<(str, str)>()
+    for table in model.children {
+        if table.origin_tag != "table" { continue }
+        for field in table.children { out.insert(name_pair(table.name, field.name)) }
+    }
+    out
+}
+
+priv fn visual_calculation(item: std.json.Value) -> Option<std.json.Value> {
+    let found = field_of(field_of(item, "field"), "NativeVisualCalculation")
+    if found.is_object() { .Some(found) } else { .None }
+}
+
+priv fn without_calculations(raw: std.json.Value, mut names: Vec<str>) -> std.json.Value {
+    let visual = field_of(raw, "visual")
+    let query = field_of(visual, "query")
+    let .Object { keys, values } = field_of(query, "queryState") else { return raw.clone() }
+    let state = std.json.object()
+    let before = names.len()
+    for i in 0..keys.len() {
+        let bucket = values.get(i).clone()
+        if list_field(bucket, "projections") is .Some(items) {
+            let kept: Vec<std.json.Value> = []
+            for item in items {
+                if visual_calculation(item) is .Some(found) { names.push(text_field(found, "Name") ?? "") } else { kept.push(item.clone()) }
+            }
+            if kept.len() < items.len() { bucket = with_member(bucket, "projections", json_list(kept, |item| item.clone())) }
+        }
+        put(mut state, keys.get(i), bucket)
+    }
+    let out = query.clone()
+    if names.len() > before { out = with_member(out, "queryState", state.finish()) }
+    let sorted_by_one = false
+    for item in list_field(field_of(query, "sortDefinition"), "sort") ?? [] { sorted_by_one = sorted_by_one || visual_calculation(item).is_some() }
+    if sorted_by_one { out = with_member(out, "sortDefinition", .Null) }
+    if names.len() == before && !sorted_by_one { return raw.clone() }
+    with_member(raw, "visual", with_member(visual, "query", out))
+}
+
+priv fn without_query(raw: std.json.Value) -> std.json.Value {
+    let visual = field_of(raw, "visual")
+    let out = with_entry(raw, "pbix_bindings", .List { items: std.buf.new<std.json.Value>() })
+    if visual.get_view("query") is .Some(query) {
+        out = with_entry(with_member(out, "visual", with_member(visual, "query", .Null)), "original_query", query.to_owned())
+    }
+    out
+}
+
+priv fn bound_visual(raw: std.json.Value, levels: HierarchyColumns, known: Option<std.BTreeSet<(str, str)>>) -> std.json.Value fails { PbixModelError } {
+    let out = raw.clone()
+    let visual = field_of(raw, "visual")
+    let query = field_of(visual, "query")
+    let bound = bound_state(field_of(query, "queryState"), levels)?
+    if bound.changed {
+        out = with_member(raw, "visual", with_member(visual, "query", with_member(query, "queryState", bound.state)))
+        out = with_entry(out, "original_query", query)
+    }
+    if pbir_projection_config(out, known)? is .Some(config) { out = with_entry(out, "config", config) }
+    out
+}
+
+priv fn bind_node(mut node: dv.service_migration.SourceNode, mut binding: ReportBinding) {
+    if is_visual(node) {
+        let raw = without_calculations(node.raw_payload.clone() ?? empty_object(), mut binding.calculations)
+        node.raw_payload = .Some(bound_visual(raw, binding.levels, binding.known) catch { _ => without_query(raw) })
+        return
+    }
+    for i in 0..node.children.len() { bind_node(mut node.children[i], mut binding) }
+}
+
+pub fn bind_embedded_report(mut root: dv.service_migration.SourceNode, model: Option<dv.service_migration.SourceNode>) -> Vec<str> {
+    if root.children.is_empty() || root.children[0].origin_tag != "report" { return [] }
+    let known: Option<std.BTreeSet<(str, str)>> = .None
+    if model is .Some(found) { known = .Some(model_fields(found)) }
+    let binding = ReportBinding { levels: build_hierarchy_column_map(model), known, calculations: [] }
+    for i in 0..root.children.len() { bind_node(mut root.children[i], mut binding) }
+    binding.calculations
+}

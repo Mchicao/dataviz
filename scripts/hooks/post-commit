@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+output=$root/rust/target/debug
+limit_gib=${DATAVIZ_DEBUG_LIMIT_GIB:-40}
+measured=$(git rev-parse --git-path dataviz-debug-measured)
+
+[[ -d $output ]] || exit 0
+[[ -z $(find "$measured" -mmin -1440 2>/dev/null) ]] || exit 0
+used_gib=$(du -s --block-size=1G "$output" | cut -f1)
+touch "$measured"
+(( used_gib > limit_gib )) || exit 0
+
+if command -v tasklist >/dev/null; then
+  running=$(tasklist //FO CSV //NH | grep -ciE '^"(cargo|rustc|cargo-nextest)\.exe"' || true)
+else
+  running=$(pgrep -cx 'cargo|rustc|cargo-nextest' || true)
+fi
+if (( running )); then
+  echo "post-commit: rust/target/debug holds ${used_gib} GiB; run 'cargo clean --profile dev' when no build is running" >&2
+  exit 0
+fi
+
+echo "post-commit: rust/target/debug holds ${used_gib} GiB (limit ${limit_gib}); cleaning it" >&2
+cd "$root/rust"
+cargo clean --locked --offline --profile dev

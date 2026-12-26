@@ -1,0 +1,216 @@
+namespace dv.service_powerquery
+
+test "sorting is stable in UTC order, duplicates go and indexes may step down" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let query = r#"let Input = #table(2, {
+        {"2025-01-01T00:00:00.000000002Z", "later"},
+        {null, "missing"},
+        {"2025-01-01T00:00:00.000000001Z", "first"},
+        {"2025-01-01T00:00:00.000000001+00:00", "duplicate"}
+    }),
+    Typed = Table.TransformColumnTypes(Input, {{"Column1", type datetimezone}}),
+    Ordered = Table.Sort(Typed, {{"Column1", Order.Ascending}}),
+    Unique = Table.Distinct(Ordered, {"Column1"})
+    in Table.RemoveColumns(Table.AddIndexColumn(Unique, "index", 1, -2), "Column1")"#
+        assert evaluated(mut e, query)? == "text:missing|int:1\ntext:first|int:-1\ntext:later|int:-3"
+        assert failure(mut e, r#"Table.TransformColumnTypes(#table(1, {{"1"}}), {{"Column1", Int64.Type}}, "es-AR")"#) == "m_unsupported"
+    }
+}
+
+test "operators follow M null and logical rules" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        for (expression, expected) in [
+            ("\"a\" & \"b\"", "text:ab"),
+            ("\"a\" & null", "null"),
+            ("1 = 1.0", "bool:true"),
+            ("1 <> null", "bool:true"),
+            ("2 >= 1.5", "bool:true"),
+            ("false and Missing", "bool:false"),
+            ("true or Missing", "bool:true"),
+            ("not (true and false)", "bool:true"),
+            ("Number.IntegerDivide(-7, 2)", "int:-3"),
+            ("Number.IntegerDivide(null, 2)", "null"),
+            ("Table.RowCount(#table(1, {{1}, {2}}))", "int:2"),
+            ("[a = 5][a]", "int:5"),
+            ("let a = 1, b = a in b", "int:1"),
+        ] { assert (expression.clone(), evaluated(mut e, single(expression))?) == (expression.clone(), expected.clone()) }
+        for (expression, reason) in [
+            ("1 and true", "m_invalid"),
+            ("\"a\" & 1", "m_unsupported"),
+            ("\"a\" < \"b\"", "m_unsupported"),
+            ("Number.IntegerDivide(1, 0)", "m_invalid"),
+            ("9007199254740993", "m_invalid"),
+            ("DateTimeZone.UtcNow()", "excel_evaluation_time_required"),
+            ("let a = b, b = a in a", "m_invalid"),
+            ("[a = 5][b]", "m_invalid"),
+            ("Missing", "m_unsupported"),
+            ("Table.Unknown(1)", "m_unsupported"),
+            ("Number.IntegerDivide(1)", "m_unsupported"),
+        ] { assert (expression.clone(), failure(mut e, single(expression))) == (expression.clone(), reason.clone()) }
+    }
+}
+
+test "dates move by whole days only" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let base = r#"Table.AddColumn(Table.TransformColumnTypes(#table(1, {{"2024-02-28"}}), {{"Column1", type date}}), "Next", each Date.AddDays([Column1], "#
+        assert evaluated(mut e, "${base}2))")? == "date:2024-02-28|date:2024-03-01"
+        assert evaluated(mut e, "${base}null))")? == "date:2024-02-28|null"
+        assert failure(mut e, "${base}0.5))") == "m_unsupported"
+        assert failure(mut e, "${base}9007199254740992))") == "m_invalid"
+    }
+}
+
+test "table functions keep, rename, expand and transform columns" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let base = "#table(2, {{1, \"x\"}, {2, \"y\"}})"
+        let renamed = e.evaluate("Table.RenameColumns($base, {{\"Column1\", \"Id\"}, {\"Id\", \"Key\"}})")?
+        assert renamed.columns == ["Key", "Column2"]
+        for (source, expected) in [
+            ("Table.SelectColumns($base, {\"Column2\", \"Column1\"})", "text:x|int:1\ntext:y|int:2"),
+            ("Table.RemoveColumns($base, \"Column1\")", "text:x\ntext:y"),
+            ("Table.SelectRows($base, each [Column1] > 1)", "int:2|text:y"),
+            ("Table.TransformColumns($base, {{\"Column2\", each _ & \"!\", type text}})", "int:1|text:x!\nint:2|text:y!"),
+            ("let k = 2 in Table.AddColumn($base, \"C\", each let n = [Column1] in n = k)", "int:1|text:x|bool:false\nint:2|text:y|bool:true"),
+        ] { assert (source.clone(), evaluated(mut e, source)?) == (source.clone(), expected.clone()) }
+        for (source, reason) in [
+            ("Table.RenameColumns($base, {{\"Column1\", \"Column2\"}})", "m_invalid"),
+            ("Table.SelectColumns($base, {\"Column1\", \"Column1\"})", "m_invalid"),
+            ("Table.SelectColumns($base, \"Absent\")", "m_invalid"),
+            ("Table.AddColumn($base, \"Column1\", each 1)", "m_invalid"),
+            ("Table.AddColumn($base, \"C\", each 1, type text)", "m_invalid"),
+            ("Table.Distinct($base)", "m_unsupported"),
+            ("Table.Sort($base, {{\"Column1\", Order.Ascending}})", "m_unsupported"),
+            ("Table.PromoteHeaders($base, [Other=true])", "m_unsupported"),
+            ("#table(0, {})", "m_unsupported"),
+            ("#table(257, {})", "m_unsupported"),
+            ("#table(2, {{1}})", "m_invalid"),
+            ("1", "m_invalid"),
+        ] { assert (source.clone(), failure(mut e, source)) == (source.clone(), reason.clone()) }
+    }
+}
+
+test "headers keep their old name unless the cell can name a column" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let base = "#table(4, {{\"A\", 7, true, null}, {1, 2, 3, 4}})"
+        let plain = e.evaluate("Table.PromoteHeaders($base)")?
+        assert plain.columns == ["A", "7", "Column3", "Column4"]
+        let every = e.evaluate("Table.PromoteHeaders($base, [PromoteAllScalars=true, Culture=\"en-US\"])")?
+        assert every.columns == ["A", "7", "true", "Column4"]
+        assert failure(mut e, "Table.PromoteHeaders(#table(2, {{\"A\", \"A\"}}))") == "m_invalid"
+    }
+}
+
+priv fn limited(rows: u64, cells: u64, deadline: u64) -> Evaluator {
+    Evaluator.new(no_inputs(), .None, EvaluatorConfig {
+        deadline,
+        max_source_bytes: 1,
+        max_rows: rows,
+        max_cells: cells,
+        evaluation_time: .None,
+        shared_queries: no_queries(),
+    })
+}
+
+test "budgets stop large tables, repeated work and expired deadlines" {
+    provide { std.sys.Clock.Live } {
+        let later = std.sys.Clock.now() + 60000000000
+        let rows = limited(1, 100, later)
+        assert failure(mut rows, "#table(1, {{1}, {2}})") == "hydration_budget"
+        let cells = limited(100, 3, later)
+        assert failure(mut cells, "#table(2, {{1, 2}, {3, 4}})") == "hydration_budget"
+        let expired = limited(100, 100, 0)
+        assert failure(mut expired, "#table(1, {{1}})") == "hydration_deadline"
+        let worked = limited(100, 100, later)
+        worked.work_cells = MAX_WORK_CELLS
+        assert failure(mut worked, "#table(1, {{1}})") == "hydration_budget"
+    }
+}
+
+test "shared queries are cached, protected from cycles and limited in depth" {
+    provide { std.sys.Clock.Live } {
+        let shared = no_queries()
+        shared.insert("Base", "#table(1, {{1}})")
+        shared.insert("Loop", "Other")
+        shared.insert("Other", "Loop")
+        shared.insert("Q0", "Base")
+        for i in 1..40 { shared.insert("Q$i", "Q${i - 1}") }
+        let e = evaluator_of(no_inputs(), .None, shared)
+        assert e.uses_shared_query("Table.Buffer(Base)")?
+        assert !e.uses_shared_query("Table.Buffer(Absent)")?
+        assert !e.uses_shared_query("(((")?
+        assert evaluated(mut e, "Table.Buffer(Base)")? == "int:1"
+        assert failure(mut e, "Loop") == "m_cyclic_query"
+        assert failure(mut e, "Q39") == "m_budget"
+        assert evaluated(mut e, "Q20")? == "int:1"
+        assert evaluated(mut e, "Q39")? == "int:1"
+    }
+}
+
+test "memoized bindings keep their closures after a row function ends" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let source = r#"let Rows = #table(1, {{1}, {2}, {3}}),
+        Late = let limit = 2 in Table.SelectRows(Rows, each [Column1] >= limit)
+        in Table.AddColumn(Rows, "N", each let k = Table.RowCount(Late) in Number.IntegerDivide(k, 1))"#
+        assert evaluated(mut e, source)? == "int:1|int:2\nint:2|int:2\nint:3|int:2"
+    }
+}
+
+priv fn chained(count: u64, link: str) -> str {
+    let lines: Vec<str> = ["a0 = #table(1, {{1}})"]
+    for i in 1..count { lines.push("a$i = ${link.replace("?", "a${i - 1}")}") }
+    "let ${std.text.join(lines, ", ")} in a${count - 1}"
+}
+
+test "long chains of bindings evaluate and deep nesting is refused before it exhausts the stack" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        assert evaluated(mut e, chained(900, "?"))? == "int:1"
+        assert evaluated(mut e, chained(450, "Table.Buffer(?)"))? == "int:1"
+        assert evaluated(mut e, chained(2000, "?"))? == "int:1"
+        assert evaluated(mut e, chained(800, "Table.SelectRows(?, each true)"))? == "int:1"
+        assert evaluated(mut e, chained(60, "Table.Buffer(let x = ? in x)"))? == "int:1"
+        assert failure(mut e, chained(2000, "Table.Buffer(let x = ? in x)")) == "m_budget"
+        assert evaluated(mut e, "#table(1, {{1}})")? == "int:1"
+    }
+}
+
+test "the deepest value a source can build is copied and released" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        let opened = "{".repeat(300)
+        let closed = "}".repeat(300)
+        let lines: Vec<str> = ["a0 = 1"]
+        let names: Vec<str> = []
+        for i in 1..19 {
+            lines.push("a$i = ${opened}a${i - 1}$closed")
+            names.push("a$i")
+        }
+        let source = "let ${std.text.join(lines, ", ")}, s = {${std.text.join(names, ", ")}} in "
+        assert failure(mut e, "${source}s") == "m_invalid"
+        assert evaluated(mut e, "${source}Table.SelectRows(#table(1, {{1}}), each Table.RowCount(Table.FromList(s, Splitter.SplitByNothing(), null, null, ExtraValues.Error)) = 18)")? == "int:1"
+    }
+}
+
+priv fn deepest_outcomes() -> str needs { std.sys.Clock } {
+    let e = plain_evaluator()
+    let out = ""
+    for link in ["Table.Buffer(let x = ? in x)", "Table.SelectRows(let x = ? in x, each Table.RowCount(let y = #table(1, {{1}}) in y) = 1)", "Table.AddColumn(let x = ? in x, \"b\", each 1)"] {
+        out.push("${failure(mut e, chained(700, link))} ")
+    }
+    out
+}
+
+test "the depth limit also holds on the stack of a pool task" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        scope {
+            let task = fork { deepest_outcomes() }
+            assert task.join_ok() == "m_budget m_budget m_budget "
+        }
+    }
+}

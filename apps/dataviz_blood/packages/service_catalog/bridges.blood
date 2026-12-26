@@ -1,0 +1,215 @@
+namespace dv.service_catalog
+
+priv const DOMAIN_PROTOCOL: str = "dataviz.service_domain_core.v1"
+priv const GOVERNANCE_PROTOCOL: str = "dataviz.service_governance_publication.v1"
+priv const CREDENTIALS_PROTOCOL: str = "dataviz.service_connector_credentials.v1"
+
+priv fn internal(detail: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(detail) }
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn json_optional(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(found) => json_text(found)
+        .None => .Null
+    }
+}
+
+priv fn json_flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+priv fn json_strings(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(json_text(item)) }
+    .List { items: out }
+}
+
+priv fn json_moment(value: dv.service_core.Moment) -> std.json.Value { json_text(dv.service_core.isoformat(value.at)) }
+
+priv fn json_optional_moment(value: Option<dv.service_core.Moment>) -> std.json.Value {
+    match value {
+        .Some(found) => json_moment(found)
+        .None => .Null
+    }
+}
+
+priv fn read_json(bytes: [u8]) -> std.json.Value fails { dv.json.ParseError } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: std.u64.MAX, max_string: std.u64.MAX, max_number_len: std.u64.MAX }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    dv.json.parse_with(bytes, limits, policy)?
+}
+
+priv fn member_text(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn request(protocol: str, op: str, fields: [(str, std.json.Value)]) -> str {
+    let out = std.json.object()
+    out.push("protocol", json_text(protocol))
+    out.push("op", json_text(op))
+    for field in fields { out.push(field.0, field.1) }
+    out.finish().encode()
+}
+
+priv fn response(raw: [u8], protocol: str, owner: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let parsed = read_json(raw) catch { _ => fail internal("invalid $owner response") }
+    if !parsed.is_object() { fail internal("invalid $owner response shape") }
+    if (member_text(parsed, "protocol") ?? "") != protocol { fail internal("invalid $owner protocol") }
+    parsed
+}
+
+priv fn call_domain_core(op: str, fields: [(str, std.json.Value)]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let raw = dv.service_domain_core.run(request(DOMAIN_PROTOCOL, op, fields))
+    let answer = response(raw, DOMAIN_PROTOCOL, "domain core")?
+    let status = member_text(answer, "status") ?? ""
+    if status == "ok" && answer.len() == 3 {
+        let .Some(result) = answer.get_view("result") else { fail internal("missing domain core result") }
+        return result.to_owned()
+    }
+    if status == "error" && answer.len() == 4 {
+        let .Some(class) = member_text(answer, "class") else { fail internal("invalid domain core error class") }
+        let .Some(message) = member_text(answer, "message") else { fail internal("invalid domain core error message") }
+        fail match class {
+            "ValueError" => dv.service_core.ServiceError.bad_request(message)
+            "LastOwnerError" => last_owner_error()
+            "InvitationInvalidError" => invitation_invalid_error()
+            _ => internal("unexpected domain core error class: $class")
+        }
+    }
+    fail internal("domain core rejected $op: ${member_text(answer, "reason") ?? "rejected"}")
+}
+
+priv fn domain_text(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    value.as_str() ?? fail internal("domain core expected string result")
+}
+
+priv fn domain_integer(value: std.json.Value) -> i64 fails { dv.service_core.ServiceError } {
+    dv.store_platform.exact_integer(value) ?? fail internal("domain core expected integer result")
+}
+
+priv fn domain_unit(value: std.json.Value) fails { dv.service_core.ServiceError } {
+    if !value.is_null() { fail internal("domain core expected null result") }
+}
+
+priv fn domain_object(move value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !value.is_object() { fail internal("domain core expected object result") }
+    value
+}
+
+priv fn governance_sha256(label: str, payload: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let fields: Vec<(str, std.json.Value)> = [("label", json_text(label)), ("payload", payload.clone())]
+    let raw = dv.service_governance_publication.run(request(GOVERNANCE_PROTOCOL, "canonical_sha256", fields))
+    let answer = response(raw, GOVERNANCE_PROTOCOL, "governance publication")?
+    let status = member_text(answer, "status") ?? ""
+    if status == "ok" && answer.len() == 3 {
+        return member_text(answer, "result") ?? fail internal("governance publication expected string digest")
+    }
+    if status == "error" && answer.len() == 4 {
+        fail dv.service_core.ServiceError.bad_request(member_text(answer, "message") ?? "Invalid publication payload.")
+    }
+    fail internal("governance publication rejected: ${member_text(answer, "reason") ?? "rejected"}")
+}
+
+priv fn first_validation_message(answer: std.json.Value) -> str {
+    let fallback = "Invalid connector credential payload."
+    let .Some(errors) = answer.get_view("errors") else { return fallback }
+    let .Some(first) = errors.at_view(0) else { return fallback }
+    member_text(first, "msg") ?? fallback
+}
+
+priv fn call_credentials(op: str, fields: [(str, std.json.Value)]) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+    let raw = dv.service_connector_credentials.run(request(CREDENTIALS_PROTOCOL, op, fields))
+    let answer = response(raw, CREDENTIALS_PROTOCOL, "connector credentials")?
+    let members = answer.len()
+    match member_text(answer, "status") ?? "" {
+        "ok" if members == 3 => {
+            if answer.get_view("result") is .Some(result) && result.is_object() { return .Some(result.to_owned()) }
+            fail internal("connector credentials expected object result")
+        }
+        "value_error" if members == 4 => {
+            fail dv.service_core.ServiceError.bad_request(member_text(answer, "message") ?? fail internal("invalid connector credentials message"))
+        }
+        "sanitized_service_error" if members == 6 => {
+            let status = integer_member(answer, "status_code") ?? -1
+            if status < 0 || status > 65535 { fail internal("invalid connector credentials status") }
+            let code = member_text(answer, "error_code") ?? fail internal("invalid connector credentials code")
+            let message = member_text(answer, "message") ?? fail internal("invalid connector credentials message")
+            fail dv.service_core.ServiceError.new(message, status.to_u16(), code)
+        }
+        "credential_decryption_error" if members == 3 => .None
+        "validation_error" if members == 4 => {
+            fail dv.service_core.ServiceError.new(first_validation_message(answer), 400, "INVALID_CONNECTOR_CREDENTIAL")
+        }
+        _ => fail internal("connector credentials rejected $op: ${member_text(answer, "reason") ?? "rejected"}")
+    }
+}
+
+priv fn credentials_result(op: str, fields: [(str, std.json.Value)]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    call_credentials(op, fields)? ?? fail internal("unexpected decryption error")
+}
+
+priv fn integer_member(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    dv.store_platform.exact_integer(found)
+}
+
+priv fn required_text(value: std.json.Value, key: str, detail: str) -> str fails { dv.service_core.ServiceError } {
+    member_text(value, key) ?? fail internal(detail)
+}
+
+priv fn json_str_repr(text: str) -> str {
+    let quote: u8 = if text.contains("'") && !text.contains("\"") { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else {
+            if c == quote { out.push_byte('\\') }
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(quote)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_prefixed_hex_id(value: str, prefix: str, digits: u64) -> bool {
+    if !value.starts_with(prefix) || value.len() != prefix.len() + digits { return false }
+    for i in prefix.len()..value.len() {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(count)? } catch { _ => fail internal("the system random source failed") }
+    std.slice.to_vec(bytes)
+}
+
+priv fn random_id(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = try { std.Uuid.v4()? } catch { _ => fail internal("the system random source failed") }
+    "$prefix${std.text.replace(std.text.show(id), "-", "")}"
+}
+
+priv fn settle<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> T fails { dv.service_core.ServiceError } {
+    match move outcome {
+        .Ok(value) => move value
+        .Err(problem) => fail problem
+    }
+}

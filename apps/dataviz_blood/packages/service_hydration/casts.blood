@@ -1,0 +1,335 @@
+namespace dv.service_hydration
+
+priv const ERA_DAYS: i64 = 146097
+
+priv fn real_text(value: f64) -> str {
+    if std.f64.is_nan(value) { return "NaN" }
+    let text = dv.pycompat.float_repr(value)
+    let found: Option<u64> = try text.find("e")
+    let .Some(split) = found else { return text }
+    let mantissa = text[0..split].clone()
+    let power = text[split + 1..].clone()
+    let sign = if power.starts_with("-") { "-" } else { "" }
+    let start: u64 = 1
+    while start < power.len() - 1 && power.byte(start) == '0' { start += 1 }
+    let digits = power[start..].clone()
+    if sign == "-" && digits == "5" {
+        let minus = if mantissa.starts_with("-") { "-" } else { "" }
+        return "${minus}0.0000${mantissa.replace("-", "").replace(".", "")}"
+    }
+    "${mantissa}e$sign$digits"
+}
+
+priv fn text_of(column: ColumnData, row: u64) -> Option<str> fails { PackagedDataError } {
+    match column {
+        .Null { .. } => .None
+        .Bool { values } => match values[row] {
+            .Some(value) => .Some(if value { "true" } else { "false" })
+            .None => .None
+        }
+        .Int64 { values } => match values[row] {
+            .Some(value) => .Some("$value")
+            .None => .None
+        }
+        .Float64 { values } => match values[row] {
+            .Some(value) => .Some(real_text(value))
+            .None => .None
+        }
+        .Utf8 { values } => values[row].clone()
+        .Date32 { values } => {
+            let .Some(value) = values[row] else { return .None }
+            if !is_chrono_day(value.to_i64()) { fail failed_filter("Cast error: Failed to convert $value to temporal for Date32") }
+            .Some(day_text(value.to_i64()))
+        }
+        .TimestampMicros { values } => {
+            let .Some(value) = values[row] else { return .None }
+            let text = moment_text(value)
+            if text.is_empty() { fail failed_filter("Cast error: Failed to convert $value to datetime for Timestamp(µs)") }
+            .Some("${text.replace(" ", "T")}${fraction_text(value)}")
+        }
+        .Decimal { values, scale, .. } => match values[row] {
+            .Some(value) => .Some(value.text(scale))
+            .None => .None
+        }
+        .Binary { values } => match values[row] {
+            .Some(value) => try std.text.from_utf8_slice(value)
+            .None => .None
+        }
+        .TimeMicros { values } => {
+            let .Some(value) = values[row] else { return .None }
+            if value < 0 || value >= DAY_MICROS { fail failed_filter("Cast error: Failed to convert $value to temporal for Time64(µs)") }
+            .Some("${time_text(value / 1000000)}${fraction_text(value)}")
+        }
+        .ZonedMicros { values, zone } => {
+            let .Some(value) = values[row] else { return .None }
+            let offset = zone_offset(zone)?
+            let text = moment_text(std.i64.saturating_add(value, offset * 1000000))
+            if moment_text(value).is_empty() || text.is_empty() { fail failed_filter("Cast error: Failed to convert $value to datetime for ${zoned_name(zone)}") }
+            .Some("${text.replace(" ", "T")}${fraction_text(value)}${offset_text(offset)}")
+        }
+        .Interval { values } => match values[row] {
+            .Some(value) => .Some(value.text())
+            .None => .None
+        }
+    }
+}
+
+fn CalendarSpan.text(span: CalendarSpan) -> str {
+    let parts: Vec<str> = []
+    if span.months != 0 { parts.push("${span.months} mons") }
+    if span.days != 0 { parts.push("${span.days} days") }
+    let seconds = span.nanos / 1000000000
+    let nanos = span.nanos % 1000000000
+    if seconds / 3600 != 0 { parts.push("${seconds / 3600} hours") }
+    if seconds / 60 % 60 != 0 { parts.push("${seconds / 60 % 60} mins") }
+    if seconds % 60 != 0 || nanos != 0 {
+        let sign = if span.nanos < 0 { "-" } else { "" }
+        let fraction = "${std.i64.abs(nanos)}"
+        parts.push("$sign${std.i64.abs(seconds % 60)}.${"0".repeat(9 - fraction.len())}$fraction secs")
+    }
+    if parts.is_empty() { "0 secs" } else { std.text.join(parts, " ") }
+}
+
+priv fn zoned_name(zone: str) -> str { "Timestamp(µs, ${dv.json.debug_quoted(zone)})" }
+
+priv fn zone_offset(zone: str) -> i64 fails { PackagedDataError } {
+    let .Some(offset) = read_offset(zone) else {
+        fail failed_filter("Parser error: Invalid timezone \"$zone\": only offset based timezones supported without chrono-tz feature")
+    }
+    offset
+}
+
+priv fn offset_text(offset: i64) -> str {
+    if offset == 0 { return "Z" }
+    let size = if offset < 0 { 0 - offset } else { offset }
+    "${if offset < 0 { "-" } else { "+" }}${two(size / 3600)}:${two(size / 60 % 60)}"
+}
+
+priv fn flag(value: bool) -> Option<i64> { .Some(if value { 1 } else { 0 }) }
+
+priv fn bool_of(column: ColumnData, row: u64) -> Option<i64> {
+    match column {
+        .Bool { values } => flag(values[row]?)
+        .Int64 { values } => flag(values[row]? != 0)
+        .Float64 { values } => flag(values[row]? != 0.0)
+        .Utf8 { values } => {
+            let .Some(value) = values[row] else { return .None }
+            match std.text.trim(dv.pycompat.lower(value)) {
+                "t" | "tr" | "tru" | "true" | "y" | "ye" | "yes" | "on" | "1" => .Some(1)
+                "f" | "fa" | "fal" | "fals" | "false" | "n" | "no" | "of" | "off" | "0" => .Some(0)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn whole_of(column: ColumnData, row: u64) -> Option<i64> {
+    let .Int64 { values } = column else { return .None }
+    values[row]
+}
+
+priv fn read_real(text: str) -> Option<f64> {
+    let direct: Option<f64> = try std.num.parse_f64(text)
+    if direct.is_some() { return direct }
+    try std.num.parse_f64(trim_ascii(text))
+}
+
+priv fn real_of(column: ColumnData, row: u64) -> Option<f64> {
+    match column {
+        .Bool { values } => .Some(if values[row]? { 1.0 } else { 0.0 })
+        .Int64 { values } | .TimestampMicros { values } | .ZonedMicros { values, .. } => {
+            let value = values[row]?
+            .Some(value.to_f64())
+        }
+        .Float64 { values } => values[row]
+        .Utf8 { values } => match values[row] {
+            .Some(value) => read_real(value)
+            .None => .None
+        }
+        .Decimal { values, scale, .. } => match values[row] {
+            .Some(value) => try std.num.parse_f64(value.text(scale))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn day_of(column: ColumnData, row: u64) -> Option<i64> {
+    match column {
+        .Date32 { values } => {
+            let value = values[row]?
+            .Some(value.to_i64())
+        }
+        .Int64 { values } => fits_day(values[row]?)
+        .Utf8 { values } => match values[row] {
+            .Some(value) => {
+                let direct = read_day(value)
+                if direct.is_some() { direct } else { read_day(trim_ascii(value)) }
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn fits_day(value: i64) -> Option<i64> { if value >= -2147483648 && value <= 2147483647 { .Some(value) } else { .None } }
+
+priv fn whole_part(text: str) -> Option<i64> {
+    let point: Option<u64> = try text.find(".")
+    try std.num.parse_i64(text[0..point ?? text.len()])
+}
+
+priv fn micros_at(column: ColumnData, row: u64) -> Option<i64> {
+    match column {
+        .TimestampMicros { values } | .Int64 { values } | .ZonedMicros { values, .. } => values[row]
+        .Float64 { values } => {
+            let value = values[row]?
+            if !(value > -9223372036854777856.0 && value < 9223372036854775808.0) { return .None }
+            .Some(value.to_i64())
+        }
+        .Date32 { values } => {
+            let value = values[row]?
+            try std.i64.checked_mul(value.to_i64(), DAY_MICROS)
+        }
+        .Decimal { values, scale, .. } => match values[row] {
+            .Some(value) => whole_part(value.text(scale))
+            .None => .None
+        }
+        .Utf8 { values } => match values[row] {
+            .Some(value) => read_micros(value)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn is_ascii_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 }
+
+priv fn trim_ascii(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && is_ascii_space(text.byte(from)) { from += 1 }
+    while to > from && is_ascii_space(text.byte(to - 1)) { to -= 1 }
+    text[from..to].clone()
+}
+
+priv fn digit_at(text: str, at: u64) -> Option<i64> {
+    if at >= text.len() || !std.text.is_ascii_digit(text.byte(at)) { return .None }
+    .Some((text.byte(at) - '0').to_i64())
+}
+
+priv fn pair_at(text: str, at: u64) -> Option<i64> { .Some(digit_at(text, at)? * 10 + digit_at(text, at + 1)?) }
+
+priv fn is_byte(text: str, at: u64, wanted: u8) -> bool { at < text.len() && text.byte(at) == wanted }
+
+priv fn digit_mask(text: str) -> u64 {
+    let mask: u64 = 0
+    for i in 0..std.num.min(text.len(), 10) {
+        if digit_at(text, i).is_some() { mask = mask | (1u64 << i) }
+    }
+    mask
+}
+
+priv fn read_day(text: str) -> Option<i64> {
+    if text.starts_with("+") || text.starts_with("-") { return read_signed_day(text) }
+    if text.len() > 10 {
+        let seconds = read_seconds(text)?
+        return .Some(floor_div(seconds.seconds, 86400))
+    }
+    let mask = digit_mask(text)
+    if !is_byte(text, 4, '-') {
+        if mask != 0xff || text.len() != 8 { return .None }
+        return day_number(pair_at(text, 0)? * 100 + pair_at(text, 2)?, pair_at(text, 4)?, pair_at(text, 6)?)
+    }
+    let year = pair_at(text, 0)? * 100 + pair_at(text, 2)?
+    match mask {
+        0x36f if is_byte(text, 7, '-') => day_number(year, pair_at(text, 5)?, pair_at(text, 8)?)
+        0x16f if is_byte(text, 7, '-') => day_number(year, pair_at(text, 5)?, digit_at(text, 8)?)
+        0x1af if is_byte(text, 6, '-') => day_number(year, digit_at(text, 5)?, pair_at(text, 7)?)
+        0xaf if is_byte(text, 6, '-') => day_number(year, digit_at(text, 5)?, digit_at(text, 7)?)
+        _ => .None
+    }
+}
+
+priv fn read_signed_day(text: str) -> Option<i64> {
+    let found: Option<u64> = try text[1..].find("-")
+    let hyphen = found?
+    if hyphen < 4 { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(text[0..hyphen + 1])
+    let year = fits_day(parsed?)?
+    let rest = text[hyphen + 2..]
+    let dash: Option<u64> = try rest.find("-")
+    let split = dash?
+    let month: Option<u64> = try std.num.parse_u64(rest[0..split])
+    let day: Option<u64> = try std.num.parse_u64(rest[split + 1..])
+    if month? > 12 || day? > 31 { return .None }
+    let era = floor_div(year, 400)
+    let in_era = day_number(year - era * 400, month?.to_i64(), day?.to_i64())?
+    fits_day(era * ERA_DAYS + in_era)
+}
+
+priv fn clock_parts(hour: i64, minute: i64, second: i64, nanos: i64) -> Option<TimeParts> {
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let leap = second == 60
+    .Some(TimeParts {
+        seconds: hour * 3600 + minute * 60 + (if leap { 59 } else { second }),
+        nanos: if leap { nanos + 1000000000 } else { nanos },
+    })
+}
+
+priv fn read_seconds(text: str) -> Option<TimeParts> {
+    if text.len() < 10 { return .None }
+    if !is_byte(text, 4, '-') || !is_byte(text, 7, '-') { return .None }
+    let day = day_number(pair_at(text, 0)? * 100 + pair_at(text, 2)?, pair_at(text, 5)?, pair_at(text, 8)?)?
+    let seconds = day * 86400
+    if text.len() == 10 { return .Some(TimeParts { seconds, nanos: 0 }) }
+    if !is_byte(text, 10, 'T') && !is_byte(text, 10, 't') && !is_byte(text, 10, ' ') { return .None }
+    let time = TimeParts { seconds: 0, nanos: 0 }
+    let at: u64 = 19
+    if is_byte(text, 13, ':') && is_byte(text, 16, ':') {
+        let nanos: i64 = 0
+        if is_byte(text, 19, '.') {
+            at = 20
+            let scale: i64 = 100000000
+            while digit_at(text, at) is .Some(digit) {
+                nanos += digit * scale
+                scale = scale / 10
+                at += 1
+            }
+            if at == 20 { return .None }
+        }
+        time = clock_parts(pair_at(text, 11)?, pair_at(text, 14)?, pair_at(text, 17)?, nanos)?
+    } else {
+        time = clock_parts(pair_at(text, 11)?, pair_at(text, 13)?, pair_at(text, 15)?, 0)?
+        if digit_at(text, 17).is_some() || digit_at(text, 18).is_some() { return .None }
+        at = 17
+    }
+    time.seconds += seconds
+    if at >= text.len() || (at == text.len() - 1 && (text.byte(at) == 'z' || text.byte(at) == 'Z')) { return .Some(time) }
+    time.seconds -= read_offset(std.text.trim_start(text[at..]))?
+    .Some(time)
+}
+
+priv fn read_offset(text: str) -> Option<i64> {
+    let hours = pair_at(text, 1)?
+    let minutes: i64 = 0
+    match text.len() {
+        6 if text.byte(3) == ':' => minutes = pair_at(text, 4)?
+        5 => minutes = pair_at(text, 3)?
+        3 => {}
+        _ => return .None
+    }
+    let size = hours * 3600 + minutes * 60
+    if size >= 86400 { return .None }
+    match text.byte(0) {
+        '+' => .Some(size)
+        '-' => .Some(0 - size)
+        _ => .None
+    }
+}
+
+priv fn read_micros(text: str) -> Option<i64> {
+    let time = read_seconds(text)?
+    .Some(time.seconds * 1000000 + time.nanos / 1000)
+}

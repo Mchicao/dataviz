@@ -1,0 +1,234 @@
+namespace dv.pbir_importer
+
+priv const EXTERNAL: [str; 24] = [
+    "AnalysisServices.Database", "AnalysisServices.Databases", "File.Contents", "Folder.Contents", "Folder.Files",
+    "IBM.Db2.Database", "MySQL.Database", "Odbc.DataSource", "Odbc.Query", "OleDb.DataSource", "OleDb.Query",
+    "Oracle.Database", "PostgreSQL.Database", "Salesforce.Data", "SharePoint.Contents", "SharePoint.Files",
+    "SharePoint.Tables", "Snowflake.Databases", "Sql.Database", "Sql.Databases", "Teradata.Database",
+    "Value.NativeQuery", "Web.Contents", "WebAction.Request",
+]
+
+priv const SENSITIVE: [str; 12] = [
+    "password", "passwd", "pwd=", "secret", "token", "api_key", "apikey", "authorization", "credential", "sig=",
+    "signature", "://",
+]
+
+priv const NON_CONNECTION_KINDS: [str; 6] = ["m", "calculated", "calculationgroup", "entity", "policyrange", ""]
+
+priv struct Call {
+    function: str
+    end: u64
+}
+
+priv fn reject_sensitive(text: str) fails { Error } {
+    let low = std.text.ascii_lower_str(text)
+    for word in SENSITIVE {
+        if low.contains(word) {
+            fail .Refused("Potential credential or URL input rejected: sanitizer parity is outside this experimental slice")
+        }
+    }
+}
+
+priv fn text_literal(m: str, start: u64) -> Option<u64> {
+    if start >= m.len() || m.byte(start) != '"' { return .None }
+    let at = start + 1
+    let fallback: Option<u64> = .None
+    while at < m.len() {
+        if m.byte(at) != '"' {
+            at += 1
+            continue
+        }
+        let first = at
+        while at < m.len() && m.byte(at) == '"' { at += 1 }
+        if (at - first) % 2 == 1 { return .Some(at - start) }
+        fallback = .Some(at - 1 - start)
+    }
+    fallback
+}
+
+priv fn starts_at(m: str, at: u64, part: str) -> bool {
+    if at + part.len() > m.len() { return false }
+    for i in 0..part.len() { if m.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+priv fn ends_line(m: str, at: u64) -> bool {
+    (m.byte(at) is '\r' | '\n') || starts_at(m, at, "\u{85}") || starts_at(m, at, "\u{2028}") || starts_at(m, at, "\u{2029}")
+}
+
+priv fn comment(m: str, start: u64) -> Option<u64> {
+    if !starts_at(m, start, "/") { return .None }
+    let at = start + 2
+    if starts_at(m, start, "//") {
+        while at < m.len() && !ends_line(m, at) { at += 1 }
+        return .Some(at - start)
+    }
+    if !starts_at(m, start, "/*") { return .None }
+    while at < m.len() {
+        if starts_at(m, at, "*/") { return .Some(at + 2 - start) }
+        at += 1
+    }
+    .Some(m.len() - start)
+}
+
+priv fn trivia(m: str, start: u64) -> u64 {
+    let at = start
+    while at < m.len() {
+        let point = std.text.decode_char(m, at)
+        if dv.pycompat.is_space(point.c) {
+            at += point.len
+        } else if comment(m, at) is .Some(length) {
+            at += length
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn call_at(m: str, start: u64) -> Option<Call> {
+    for function in EXTERNAL {
+        if starts_at(m, start, function) {
+            let open = trivia(m, start + function.len())
+            if starts_at(m, open, "(") { return .Some(Call { function: function.clone(), end: open + 1 }) }
+        }
+    }
+    .None
+}
+
+priv fn is_separate(m: str, at: u64) -> bool fails { Error } {
+    if at == 0 { return true }
+    let before = m.byte(at - 1)
+    if before >= 128 { fail .Refused("Non-ASCII M identifier boundary is outside the Rust import") }
+    if ascii_letter(before) || digit(before) || before == '_' { return false }
+    before != '.' || (at >= 2 && m.byte(at - 2) == '.')
+}
+
+priv fn connection_calls(m: str) -> Vec<Call> fails { Error } {
+    let calls: Vec<Call> = []
+    let at: u64 = 0
+    while at < m.len() {
+        let c = m.byte(at)
+        if c == '"' {
+            at += text_literal(m, at) ?? 1
+        } else if c == '/' {
+            at += comment(m, at) ?? 1
+        } else if c >= 'A' && c <= 'Z' && call_at(m, at) is .Some(call) {
+            let separate = is_separate(m, at)?
+            at = call.end
+            if separate { calls.push(call.clone()) }
+        } else {
+            at += 1
+        }
+    }
+    calls
+}
+
+priv fn string_arguments(calls: Vec<Call>, function: str, m: str, count: u64) -> Vec<str> {
+    let values: Vec<str> = []
+    for call in calls {
+        if call.function != function { continue }
+        let at = call.end
+        while values.len() < count {
+            let start = trivia(m, at)
+            let .Some(length) = text_literal(m, start) else { break }
+            let separator = trivia(m, start + length)
+            let more = starts_at(m, separator, ",")
+            if !more && !starts_at(m, separator, ")") { break }
+            values.push(m[start + 1..start + length - 1].clone().replace("\"\"", "\""))
+            if !more { break }
+            at = separator + 1
+        }
+        break
+    }
+    values
+}
+
+priv fn connection_ref(calls: Vec<Call>, function: str, m: str) -> std.json.Value {
+    if function == "Sql.Database" || function == "PostgreSQL.Database" {
+        let args = string_arguments(calls, function, m, 2)
+        if args.is_empty() { return .Null }
+        let out: Vec<(str, std.json.Value)> = [("server", .Str(args[0].clone()))]
+        if args.len() > 1 { out.push(("database", .Str(args[1].clone()))) }
+        return obj(out)
+    }
+    let label = match function {
+        "Web.Contents" | "WebAction.Request" | "SharePoint.Contents" | "SharePoint.Files" => "url",
+        "File.Contents" => "path",
+        _ => "ref",
+    }
+    let args = string_arguments(calls, function, m, 1)
+    if args.is_empty() { .Null } else { obj([(label, .Str(args[0].clone()))]) }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+priv fn file_connector(calls: Vec<Call>, m: str) -> Option<str> fails { Error } {
+    let args = string_arguments(calls, "File.Contents", m, 1)
+    if args.is_empty() { return .None }
+    let file = ""
+    for part in args[0].replace("\\", "/").split("/") {
+        if !part.is_empty() && part != "." { file = part.clone() }
+    }
+    let ending = suffix(file)
+    if !is_ascii(ending) { fail .Refused("Non-ASCII file suffix is outside the Rust import") }
+    match std.text.ascii_lower_str(ending) {
+        ".csv" => .Some("csv"),
+        ".parquet" => .Some("parquet"),
+        _ => .None,
+    }
+}
+
+priv fn connector(calls: Vec<Call>, functions: Vec<str>, m: str) -> Option<str> fails { Error } {
+    for function in functions {
+        match function {
+            "Sql.Database" | "Sql.Databases" => return .Some("sqlserver"),
+            "PostgreSQL.Database" => return .Some("postgresql"),
+            "Web.Contents" | "WebAction.Request" => return .Some("http"),
+            "File.Contents" => return file_connector(calls, m)?,
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn is_connection_kind(kind: str) -> bool {
+    for known in NON_CONNECTION_KINDS { if known == kind { return false } }
+    true
+}
+
+priv fn classify(name: str, table: str, source_kind: str, m: str) -> Vec<(str, std.json.Value)> fails { Error } {
+    reject_sensitive(m)?
+    let kind = dv.pycompat.strip(source_kind)
+    let lower = dv.pycompat.lower(kind)
+    let calls: Vec<Call> = if lower == "m" { connection_calls(m)? } else { [] }
+    let functions: Vec<str> = []
+    for call in calls { if !holds(functions, call.function) { functions.push(call.function.clone()) } }
+    let needed = (!kind.is_empty() && is_connection_kind(lower)) || !functions.is_empty()
+    let found = connector(calls, functions, m)?
+    let reference = std.json.Value.Null
+    for function in functions {
+        if function != "Value.NativeQuery" {
+            reference = connection_ref(calls, function, m)
+            break
+        }
+    }
+    let recognized = found.is_some()
+    let version: Option<str> = if recognized { .Some("1.2.0") } else { .None }
+    let review: Option<str> = if !needed { .None } else if recognized { .Some("credentials_not_available") } else { .Some("unsupported_source_type") }
+    let cause: Option<str> = if needed { .Some("credentials_not_available") } else { .None }
+    let support = if !needed { "not_applicable" } else if recognized { "recognized" } else { "unsupported" }
+    let state = if !needed { "declared" } else if recognized { "pending_connection" } else { "unsupported" }
+    [
+        ("datasource", .Str("$table/$name")), ("element", .Str("partition")), ("table", .Str(table.clone())),
+        ("kind", .Str(kind)), ("requires_connection", flag_json(needed)), ("connection_functions", strings(functions)),
+        ("native_query", flag_json(holds(functions, "Value.NativeQuery"))), ("connection_ref", reference),
+        ("connector_id", text_or(found)), ("connector_contract_version", text_or(version)),
+        ("source_support", .Str(support)), ("connection_state", .Str(state)), ("manual_review_required", flag_json(needed)),
+        ("manual_review_cause", text_or(review)), ("status", .Str(if needed { "pending_credentials" } else { "declared" })),
+        ("cause", text_or(cause)),
+    ]
+}

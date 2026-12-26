@@ -1,0 +1,183 @@
+namespace dv.service_sources
+
+priv fn tds_problem(problem: dv.sqlserver.Error) -> dv.service_core.ServiceError {
+    match problem {
+        .Server(code) => match code {
+            18452 | 18456 | 18486 | 18487 | 18488 => login_failed(),
+            229 | 230 | 916 => source_forbidden(),
+            207 | 208 | 911 | 4060 => source_changed(),
+            1222 => too_slow(),
+            _ => rejected_query(),
+        }
+        .Timeout => too_slow(),
+        .Cancelled => budget_error("The load was cancelled."),
+        .Limit => too_large(),
+        _ => source_read_error("The connection with the database was lost."),
+    }
+}
+
+priv fn tds_connect(source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login) -> dv.sqlserver.Connection
+    needs { dv.sqlserver.Host } fails { dv.service_core.ServiceError } {
+    let address = std.sys.SocketAddr.from_ip(endpoint.address, source.server.port)
+    let host = if source.server.host == "." { "localhost" } else { source.server.host.clone() }
+    let server = dv.sqlserver.Server { address, host, database: source.server.database.clone(), verify: endpoint.encrypted }
+    dv.sqlserver.connect(server, login.username, login.password) catch {
+        problem => fail if problem is .Server(_) { tds_problem(problem) } else { unreachable_source() }
+    }
+}
+
+priv fn tds_type(name: str, scale: u8) -> NativeType {
+    let end = name.find("(") ?? name.len()
+    match name[..end].trim() {
+        "tinyint" | "smallint" | "int" | "bigint" => .Integer,
+        "bit" => .Boolean,
+        "decimal" | "numeric" => .Numeric(.Some(scale.to_u16())),
+        "money" | "smallmoney" => .Numeric(.Some(4)),
+        "float" | "real" => .Float,
+        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" => .Text,
+        "uniqueidentifier" | "xml" => .Named,
+        "date" => .Date,
+        "datetime" | "smalldatetime" | "datetime2" => .Timestamp,
+        "datetimeoffset" => .ZonedTimestamp,
+        _ => .Unsupported,
+    }
+}
+
+priv fn tds_never() -> bool { false }
+
+priv fn describe_tds(mut conn: dv.sqlserver.Connection, source: dv.store_platform.ExternalSource, statement: Statement, expires: u64) -> Projected
+    needs { dv.sqlserver.Io } fails { dv.service_core.ServiceError } {
+    let probe = statement.probe()?
+    conn.describe(probe, expires) catch { problem => fail tds_problem(problem) }
+    let found: Vec<NativeType> = []
+    loop {
+        let next = conn.next(tds_never) catch { problem => fail tds_problem(problem) }
+        let .Some(values) = next else { break }
+        if !conn.first_result() { continue }
+        if conn.index("is_hidden") is .Some(i) && values[i] is .Bit(hidden) && hidden { continue }
+        let .Some(type_index) = conn.index("system_type_name") else { fail tds_problem(.Protocol) }
+        let .Some(scale_index) = conn.index("scale") else { fail tds_problem(.Protocol) }
+        let scale: u8 = match values[scale_index] {
+            .Null => 0,
+            .Tiny(n) => n,
+            _ => fail tds_problem(.Protocol),
+        }
+        let kind: NativeType = match values[type_index] {
+            .Null => .Unsupported,
+            .Text(name) => tds_type(name, scale),
+            _ => fail tds_problem(.Protocol),
+        }
+        if found.len() >= source.columns.len() { fail source_read_error("The database returned other columns.") }
+        found.push(kind)
+    }
+    projections(source, statement, found)?
+}
+
+priv fn tds_unexpected() -> dv.service_core.ServiceError { source_read_error("The database returned an unexpected value.") }
+
+priv fn tds_column(rows: Vec<Vec<dv.sqlserver.Value>>, index: u64, physical: PhysicalType) -> ColumnData fails { dv.service_core.ServiceError } {
+    let text: Vec<Option<str>> = []
+    let integer: Vec<Option<i64>> = []
+    let real: Vec<Option<f64>> = []
+    let bits: Vec<Option<bool>> = []
+    let days: Vec<Option<i32>> = []
+    for row in rows {
+        if index >= row.len() { fail tds_unexpected() }
+        match (physical, row[index]) {
+            (.String, .Text(v)) => text.push(.Some(v.clone())),
+            (.String, .Null) => text.push(.None),
+            (.Int64, .Big(v)) | (.Timestamp, .Timestamp(v)) => integer.push(.Some(v)),
+            (.Int64, .Null) | (.Timestamp, .Null) => integer.push(.None),
+            (.Float64, .Float(v)) => real.push(.Some(v)),
+            (.Float64, .Null) => real.push(.None),
+            (.Boolean, .Bit(v)) => bits.push(.Some(v)),
+            (.Boolean, .Null) => bits.push(.None),
+            (.Date, .Date(v)) => days.push(.Some(v)),
+            (.Date, .Null) => days.push(.None),
+            _ => fail tds_unexpected(),
+        }
+    }
+    match physical {
+        .String => .String(text),
+        .Int64 => .Int64(integer),
+        .Timestamp => .Timestamp(integer),
+        .Float64 => .Float64(real),
+        .Boolean => .Boolean(bits),
+        .Date => .Date(days),
+        .Decimal => fail tds_unexpected(),
+    }
+}
+
+priv fn load_tds(mut conn: dv.sqlserver.Connection, entity: str, source: dv.store_platform.ExternalSource, limits: LoadLimits, expires: u64, cancelled: || -> bool) -> LoadedTable
+    needs { dv.sqlserver.Io } fails { dv.service_core.ServiceError } {
+    let statement = Statement.new(source)
+    let projected = describe_tds(mut conn, source, statement, expires)?
+    let schema: Vec<PhysicalField> = [projected_field(column) for column in projected.columns]
+    validate_schema_fields(schema)?
+    let select = statement.select(projected.columns, std.u64.saturating_add(limits.max_rows, 1))?
+    conn.select(select, expires, limits.max_bytes) catch { problem => fail tds_problem(problem) }
+    let batches: Vec<Batch> = []
+    let page: Vec<Vec<dv.sqlserver.Value>> = []
+    let meter = new_meter(limits)
+    loop {
+        let next = conn.next(cancelled) catch { problem => fail tds_problem(problem) }
+        let finished = next.is_none()
+        match move next {
+            .Some(values) => {
+                let text_bytes: u64 = 0
+                for value in values { if value is .Text(text) { text_bytes += text.len() } }
+                let full = page_is_full(mut meter, schema.len(), text_bytes)?
+                page.push(values)
+                if !full { continue }
+            }
+            .None => (),
+        }
+        if cancelled() { fail tds_problem(.Cancelled) }
+        if !page.is_empty() {
+            let data: Vec<ColumnData> = []
+            for i in 0..schema.len() { data.push(tds_column(page, i, schema[i].physical_type)?) }
+            batches.push(Batch.new(data)?)
+            page.clear()
+        }
+        if finished { break }
+    }
+    LoadedTable { table: TypedTable.from_batches(entity, schema, batches)?, skipped: projected.skipped }
+}
+
+priv fn check_tds(mut conn: dv.sqlserver.Connection, source: dv.store_platform.ExternalSource, expires: u64) -> Vec<SkippedColumn>
+    needs { dv.sqlserver.Io } fails { dv.service_core.ServiceError } {
+    let statement = Statement.new(source)
+    let projected = describe_tds(mut conn, source, statement, expires)?
+    let select = statement.select(projected.columns, 1)?
+    conn.select(select, expires, std.u64.MAX) catch { problem => fail tds_problem(problem) }
+    loop {
+        let next = conn.next(tds_never) catch { problem => fail tds_problem(problem) }
+        if next.is_none() { break }
+    }
+    projected.skipped
+}
+
+pub layer SqlServerReader.Live: SqlServerReader needs { dv.sqlserver.Host } {
+    fn check(source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login, limits: LoadLimits) -> Vec<SkippedColumn> fails { dv.service_core.ServiceError } {
+        let expires = after_millis(limits.max_millis)
+        let conn = tds_connect(source, endpoint, login)?
+        defer conn.close()
+        let outcome: Result<Vec<SkippedColumn>, dv.service_core.ServiceError> = try check_tds(mut conn, source, expires)
+        if outcome is .Err(problem) && problem.code == "TABULAR_BUDGET_EXCEEDED" { conn.attention() }
+        match move outcome {
+            .Ok(skipped) => skipped,
+            .Err(problem) => fail problem,
+        }
+    }
+    fn load(entity: str, source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login, limits: LoadLimits, cancelled: || -> bool) -> LoadedTable fails { dv.service_core.ServiceError } {
+        let expires = after_millis(limits.max_millis)
+        let conn = tds_connect(source, endpoint, login)?
+        defer conn.close()
+        let outcome: Result<LoadedTable, dv.service_core.ServiceError> = try load_tds(mut conn, entity, source, limits, expires, cancelled)
+        if outcome is .Err(problem) && problem.code == "TABULAR_BUDGET_EXCEEDED" { conn.attention() }
+        match move outcome {
+            .Ok(loaded) => loaded,
+            .Err(problem) => fail problem,
+        }
+    }
+}

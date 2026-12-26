@@ -1,0 +1,115 @@
+namespace dv.service_powerquery
+
+priv const BATCH_ROWS: u64 = 8192
+
+priv struct WrittenTable {
+    dataset: MaterializedDataset
+    metadata: ParquetDatasetMeta
+}
+
+priv struct FileDigest {
+    state: std.crypto.Sha256
+    bytes: u64
+}
+
+priv fn file_kind(kind: ColumnKind) -> dv.parquet_writer.Kind {
+    match kind {
+        .Missing => .Null,
+        .Int64 => .Int64,
+        .Float64 => .Float64,
+        .Boolean => .Boolean,
+        .Date => .Date,
+        .Timestamp => .Timestamp { unit: .Nanos, timezone: .None },
+        .TimestampUtc => .Timestamp { unit: .Nanos, timezone: .Some("UTC") },
+        .Text => .Text,
+    }
+}
+
+priv fn write_refused(problem: dv.parquet_writer.WriteError) -> dv.service_core.ServiceError {
+    match problem {
+        .InvalidOptions => internal("invalid parquet options"),
+        .InvalidSchema => internal("invalid parquet schema"),
+        .InvalidColumn { column } => internal("invalid parquet column $column"),
+        .InvalidValue { column } => internal("invalid parquet value in column $column"),
+        .PageTooLarge { column } => internal("parquet page too large in column $column"),
+        .RowWidth => internal("parquet columns have different lengths"),
+    }
+}
+
+priv fn push_cell(mut writer: dv.parquet_writer.ParquetWriter, column: u64, cell: Cell) fails { dv.parquet_writer.WriteError } {
+    match cell {
+        .Missing => { writer.push_null(column)? }
+        .Whole { value } => { writer.push_whole(column, value)? }
+        .Real { value } => { writer.push_real(column, value)? }
+        .Flag { value } => { writer.push_boolean(column, value)? }
+        .Text { value } => { writer.push_text(column, value)? }
+    }
+}
+
+priv fn save_parts(fd: std.os.Fd, parts: Vec<std.bytes.Bytes>, mut digest: FileDigest) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    for part in parts {
+        std.sys.Fs.write_all(fd, part.view_of()) catch { error => fail internal("$error") }
+        digest.state.update(part.view_of())
+        digest.bytes += part.len()
+    }
+}
+
+priv fn write_rows(fd: std.os.Fd, table: BoundTable, kinds: Vec<ColumnKind>, mut digest: FileDigest) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if kinds.is_empty() && !table.rows.is_empty() { fail internal("a table with rows must have at least one column") }
+    let columns = [dv.parquet_writer.Column { name: table.columns[i].clone(), kind: file_kind(kinds[i]), nullable: true } for i in 0..kinds.len()]
+    let writer = dv.parquet_writer.ParquetWriter.new(columns, dv.parquet_writer.Options { codec: .Snappy }) catch { problem => fail write_refused(problem) }
+    let at: u64 = 0
+    while at < table.rows.len() {
+        let rows = writer.room(std.num.min<u64>(table.rows.len() - at, BATCH_ROWS)) catch { problem => fail write_refused(problem) }
+        for column in 0..kinds.len() {
+            for row in at..at + rows {
+                let cell = cell_of(kinds[column], table.rows[row][column])?
+                push_cell(mut writer, column, cell) catch { problem => fail write_refused(problem) }
+            }
+        }
+        writer.end_rows(rows) catch { problem => fail write_refused(problem) }
+        save_parts(fd, writer.take(), mut digest)?
+        at += rows
+    }
+    let parts = writer.finish() catch { problem => fail write_refused(problem) }
+    save_parts(fd, parts, mut digest)?
+}
+
+priv fn write_staged(staged: str, table: BoundTable, kinds: Vec<ColumnKind>, mut digest: FileDigest) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let fd = std.sys.Fs.open(staged, .CreateNew) catch { error => fail internal("$error") }
+    defer std.sys.Fs.close_quiet(move fd)
+    write_rows(fd, table, kinds, mut digest)?
+}
+
+priv fn write_bound_table(output_dir: str, index: u64, table: BoundTable) -> WrittenTable needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.make_dir_all(output_dir) catch { error => fail internal("$error") }
+    let kinds: Vec<ColumnKind> = []
+    let schema: Vec<DatasetColumn> = []
+    for i in 0..table.columns.len() {
+        kinds.push(column_kind(table, i))
+        schema.push(DatasetColumn { name: table.columns[i].clone(), data_type: kinds[i].data_type(), nullable: true })
+    }
+    let filename = dataset_parquet_filename(table.name, index)
+    let path = std.path.join(output_dir, filename)
+    let (process, seed) = std.sys.Fs.temp_seed(filename)
+    let staged = std.path.join(output_dir, ".$filename.$process.$seed.tmp")
+    let digest = FileDigest { state: std.crypto.Sha256.new(), bytes: 0 }
+    try {
+        write_staged(staged, table, kinds, mut digest)?
+        std.sys.Fs.rename(staged, path) catch { error => fail internal("$error") }
+    } catch {
+        problem => {
+            let _ = try std.sys.Fs.remove(staged)
+            fail problem
+        }
+    }
+    WrittenTable {
+        dataset: MaterializedDataset { name: table.name.clone(), parquet_path: path, schema, row_count: table.rows.len(), aliases: table.aliases.clone() },
+        metadata: ParquetDatasetMeta {
+            file_sha256: std.enc.hex_32(digest.state.finish()),
+            file_bytes: digest.bytes,
+            column_types: table.types.clone(),
+            whole_day_columns: table.whole_day_columns.to_vec_cloned(),
+        },
+    }
+}

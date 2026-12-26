@@ -1,0 +1,208 @@
+namespace dv.knowledge_projection
+
+priv const FIELD_KEYS: [str; 8] = [
+    "name", "data_type", "is_key", "nullable", "hidden", "description", "source_column", "expression",
+]
+priv const RELATIONSHIP_KEYS: [str; 10] = [
+    "name", "from_entity", "from_fields", "to_entity", "to_fields", "cardinality", "cross_filter", "active",
+    "description", "join_key_mode",
+]
+priv const JOIN_KEY_MODES: [str; 2] = ["exact", "date_part"]
+priv const METRIC_KEYS: [str; 7] = [
+    "name", "expression", "entity", "data_type", "format_string", "description", "hidden",
+]
+
+priv struct Projection {
+    tables: Vec<std.json.Value>
+    columns: Vec<std.json.Value>
+    metric_assets: Vec<std.json.Value>
+    entities: Vec<std.json.Value>
+    metric_entries: Vec<std.json.Value>
+}
+
+priv fn claim(mut seen: std.BTreeMap<str, bool>, name: str, kind: str, place: str) fails { ProjectionError } {
+    if seen.contains(name) { fail rejected("duplicate_$kind", "duplicate $kind name in $place") }
+    seen.insert(name.clone(), true)
+}
+
+priv fn plan_field(field: std.json.Value, name: str, move place: FieldPlace, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
+    let path = "entities/${place.entity}/fields/$name"
+    check_path(path)?
+    let description = description_of(field)?
+    if present(field, "expression") is .Some(expression) {
+        check_expression(expression, place.max_ast_depth, mut tracker)?
+    }
+    let natural_key = "${place.scope.semantic_asset_id}:$path"
+    reserve_output(mut tracker, natural_key.len() + name.len() + path.len() * 2 + length_of(description))?
+    reserve_memory(mut tracker, length_of(description))?
+    let content = AssetText { kind: "column", natural_key, name: name.clone(), description, fingerprint: place.fingerprint }
+    out.columns.push(keyed_asset(place.scope, content))
+    out.entities.push(semantic_entity(place.scope, path, "column", .None))
+}
+
+priv struct FieldPlace {
+    scope: view Scope
+    entity: view str
+    fingerprint: str
+    max_ast_depth: u64
+}
+
+priv fn plan_entity(entity: std.json.Value, name: str, scope: Scope, mut out: Projection, mut tracker: Tracker) -> Vec<str> fails { ProjectionError } {
+    let path = "entities/$name"
+    check_path(path)?
+    let description = description_of(entity)?
+    let grain = grain_label(entity)?
+    let hashes = entity_sha256(entity, mut tracker)?
+    let natural_key = "${scope.semantic_asset_id}:$path"
+    let extra = length_of(description) + length_of(grain)
+    reserve_output(mut tracker, natural_key.len() + name.len() + path.len() + extra)?
+    reserve_memory(mut tracker, extra)?
+    let content = AssetText { kind: "table", natural_key, name: name.clone(), description, fingerprint: hashes.entity }
+    out.tables.push(keyed_asset(scope, content))
+    out.entities.push(semantic_entity(scope, path, "table", grain))
+    hashes.fields
+}
+
+priv fn plan_entities(entities: std.json.Value, scope: Scope, max_ast_depth: u64, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
+    let .List { items } = entities else { return }
+    let seen = std.BTreeMap.new<str, bool>()
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        let entity = items.get(i)
+        let name = display_name(entity, "invalid_entity_name")?
+        claim(mut seen, name, "entity", "semantic model")?
+        let hashes = plan_entity(entity, name, scope, mut out, mut tracker)?
+        let .Some(fields) = entity.get_view("fields") else { continue }
+        let seen_fields = std.BTreeMap.new<str, bool>()
+        for at in 0..fields.len() {
+            let .Some(field) = fields.at_view(at) else { break }
+            tick(mut tracker)?
+            check_object(field, "invalid_field")?
+            check_keys(field, FIELD_KEYS, "unknown_field_property")?
+            let field_name = display_name(field, "invalid_field_name")?
+            claim(mut seen_fields, field_name, "field", "entity")?
+            let place = FieldPlace { scope, entity: name, fingerprint: hashes[at].clone(), max_ast_depth }
+            plan_field(field, field_name, move place, mut out, mut tracker)?
+        }
+    }
+}
+
+priv fn plan_relationships(relationships: std.json.Value, scope: Scope, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
+    let .List { items } = relationships else { return }
+    let seen = std.BTreeMap.new<str, bool>()
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        let relationship = items.get(i)
+        check_object(relationship, "invalid_relationship")?
+        check_keys(relationship, RELATIONSHIP_KEYS, "unknown_relationship_field")?
+        if relationship.get_view("join_key_mode") is .Some(mode) && !contains_name(JOIN_KEY_MODES, mode.as_str() ?? "") {
+            fail invalid("invalid_relationship", "relationship join_key_mode is not supported")
+        }
+        let name = display_name(relationship, "invalid_relationship_name")?
+        claim(mut seen, name, "relationship", "semantic model")?
+        let path = "relationships/$name"
+        check_path(path)?
+        reserve_output(mut tracker, path.len())?
+        out.entities.push(semantic_entity(scope, path, "relationship", .None))
+    }
+}
+
+priv fn plan_metrics(metrics: std.json.Value, scope: Scope, max_ast_depth: u64, mut out: Projection, mut tracker: Tracker) fails { ProjectionError } {
+    let .List { items } = metrics else { return }
+    let seen = std.BTreeMap.new<str, bool>()
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        let metric = items.get(i)
+        check_object(metric, "invalid_metric")?
+        check_keys(metric, METRIC_KEYS, "unknown_metric_field")?
+        let name = display_name(metric, "invalid_metric_name")?
+        claim(mut seen, name, "metric", "semantic model")?
+        let .Some(expression) = metric.get_view("expression") else {
+            fail invalid("invalid_metric", "metric expression is required")
+        }
+        check_expression(expression, max_ast_depth, mut tracker)?
+        let path = "metrics/$name"
+        check_path(path)?
+        let description = description_of(metric)?
+        let natural_key = "${scope.semantic_asset_id}:$path"
+        let fingerprint = canonical_sha256(metric, mut tracker)?
+        reserve_output(mut tracker, natural_key.len() + name.len() + path.len() + length_of(description))?
+        reserve_memory(mut tracker, length_of(description))?
+        let content = AssetText { kind: "metric", natural_key, name, description, fingerprint }
+        out.metric_assets.push(keyed_asset(scope, content))
+        out.metric_entries.push(metric_entry(scope, path, content))
+    }
+}
+
+priv fn reserve_plan(model: Model, total_fields: u64, mut tracker: Tracker) fails { ProjectionError } {
+    let assets = 1 + model.entities.len() + total_fields + model.metrics.len()
+    let entities = model.entities.len() + total_fields + model.relationships.len()
+    reserve_output(mut tracker, 256 + assets * 320 + entities * 240 + model.metrics.len() * 400)?
+    reserve_memory(mut tracker, assets * 480 + entities * 320 + model.metrics.len() * 480 + total_fields * 48)?
+}
+
+priv fn list_of(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+pub fn plan_projection(root: std.json.Value, budget: Budget, stats: PrescanStats) -> std.json.Value fails { ProjectionError } {
+    let tracker = new_tracker(budget, stats)?
+    let request = read_request(root)?
+    let .Some(semantic) = root.get_view("semantic_model") else {
+        fail invalid("missing_semantic", "semantic_model is required")
+    }
+    let model = read_model(semantic, budget)?
+    let total_fields = count_fields(model.entities, budget.max_fields, mut tracker)?
+    check_parameters(semantic, budget.max_ast_depth, mut tracker)?
+    check_model_filters(semantic, budget.max_ast_depth, mut tracker)?
+    check_rls_intents(semantic, budget.max_ast_depth, mut tracker)?
+    let documents = read_documents(root, semantic, request.version_id, mut tracker)?
+    reserve_plan(model, total_fields, mut tracker)?
+    let ir_checksum = documents_sha256(documents, mut tracker)?
+    if request.expected_ir_version is .Some(expected) && expected != ir_checksum {
+        fail rejected("checksum_mismatch", "canonical version checksum does not match its durable three-IR content")
+    }
+    let scope = request.scope
+    scope.semantic_asset_id = request.asset_override ?? stable_uuid(scope.tenant_id, "semantic_model", ir_checksum)
+    scope.ir_checksum = ir_checksum.clone()
+    reserve_output(mut tracker, model.name.len() + length_of(model.description))?
+    let content = AssetText {
+        kind: "semantic_model", natural_key: "semantic:$ir_checksum", name: model.name,
+        description: model.description, fingerprint: ir_checksum.clone(),
+    }
+    let out = Projection { tables: [], columns: [], metric_assets: [], entities: [], metric_entries: [] }
+    plan_entities(model.entities, scope, budget.max_ast_depth, mut out, mut tracker)?
+    plan_relationships(model.relationships, scope, mut out, mut tracker)?
+    plan_metrics(model.metrics, scope, budget.max_ast_depth, mut out, mut tracker)?
+    let response = std.json.object()
+    response.push("protocol", std.json.Value.from_u64(PROTOCOL))
+    response.push("status", text("ok"))
+    response.push("ir_checksum", text(ir_checksum))
+    response.push("semantic_asset", asset(scope, scope.semantic_asset_id, content))
+    response.push("tables", list_of(move out.tables))
+    response.push("columns", list_of(move out.columns))
+    response.push("metric_assets", list_of(move out.metric_assets))
+    response.push("semantic_entities", list_of(move out.entities))
+    response.push("metric_entries", list_of(move out.metric_entries))
+    response.finish()
+}
+
+priv fn answer(input: [u8], budget: Budget) -> std.bytes.Bytes fails { ProjectionError } {
+    let stats = prescan(input, budget)?
+    let root = parse_strict_json(input)?
+    let encoded = bytes_of(plan_projection(root, budget, stats)?)
+    if encoded.len() > budget.max_output_bytes { fail bounds("output_bytes", "response exceeds max_output_bytes") }
+    encoded
+}
+
+pub fn handle_request(input: [u8], budget: Budget) -> std.bytes.Bytes {
+    let result = try answer(input, budget)
+    match move result {
+        .Ok(encoded) => encoded,
+        .Err(error) => error_response(error),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { handle_request(input, Budget {}) }

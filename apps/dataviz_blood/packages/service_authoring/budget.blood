@@ -1,0 +1,197 @@
+namespace dv.service_authoring
+
+pub const MCP_RESULT_MAX_BYTES: u64 = 65536
+pub const MCP_RESULT_RESERVE_BYTES: u64 = 4096
+pub const MAX_WIRE_RESULT_BYTES: u64 = 61440
+pub const MAX_DISCOVERY_ITEMS_BYTES: u64 = 60000
+priv const RESULT_ENVELOPE: str = r#"{"content": [{"type": "text", "text": }], "structuredContent": , "isError": false}"#
+
+priv fn utf8_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+priv fn escaped_unicode_len(c: u32) -> u64 { if c < 0x10000 { 6 } else { 12 } }
+
+priv fn quoted_len(content: str, ascii: bool) -> u64 {
+    let total = 2u64
+    for c in content.chars() {
+        total += if c == '"' || c == '\\' || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+            2
+        } else if c < 32 {
+            6
+        } else if ascii && c >= 0x7F {
+            escaped_unicode_len(c)
+        } else {
+            utf8_len(c)
+        }
+    }
+    total
+}
+
+priv fn separators(amount: u64) -> u64 { if amount == 0 { 2 } else { amount * 2 } }
+
+priv fn json_len(value: std.json.Value, ascii: bool) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool { value: flag } => if flag { 4 } else { 5 },
+        .Str { value: content } => quoted_len(content, ascii),
+        .Number { value: number } => dv.pycompat.number_text(number.text).len(),
+        .List { items } => {
+            let total = separators(items.len())
+            for i in 0..items.len() { total += json_len(items.get(i), ascii) }
+            total
+        }
+        .Object { keys, values } => {
+            let total = separators(keys.len())
+            for i in 0..keys.len() { total += quoted_len(keys.get(i), ascii) + 2 + json_len(values.get(i), ascii) }
+            total
+        }
+    }
+}
+
+priv fn twice_quoted_len(content: str) -> u64 {
+    let total = 4u64
+    for c in content.chars() {
+        total += if c == '"' || c == '\\' {
+            4
+        } else if c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+            3
+        } else if c < 32 {
+            7
+        } else if c >= 0x7F {
+            escaped_unicode_len(c)
+        } else {
+            1
+        }
+    }
+    total
+}
+
+priv fn pretty_block_len(amount: u64, depth: u64) -> u64 {
+    if amount == 0 { return 2 }
+    2 + amount * (2 + 2 * (depth + 1)) + (amount - 1) + 2 + 2 * depth
+}
+
+priv fn quoted_pretty_len(value: std.json.Value, depth: u64) -> u64 {
+    match value {
+        .Null => 4,
+        .Bool { value: flag } => if flag { 4 } else { 5 },
+        .Str { value: content } => twice_quoted_len(content),
+        .Number { value: number } => number.text.len(),
+        .List { items } => {
+            let total = pretty_block_len(items.len(), depth)
+            for i in 0..items.len() { total += quoted_pretty_len(items.get(i), depth + 1) }
+            total
+        }
+        .Object { keys, values } => {
+            let total = pretty_block_len(keys.len(), depth)
+            for i in 0..keys.len() { total += twice_quoted_len(keys.get(i)) + 2 + quoted_pretty_len(values.get(i), depth + 1) }
+            total
+        }
+    }
+}
+
+pub fn sdk_result_fits(value: std.json.Value) -> bool {
+    let size = RESULT_ENVELOPE.len() + json_len(value, true)
+    size <= MAX_WIRE_RESULT_BYTES && size + 2 + quoted_pretty_len(value, 0) <= MAX_WIRE_RESULT_BYTES
+}
+
+priv fn largest_fit(most: u64, build: |u64| -> Result<std.json.Value, dv.service_core.ServiceError>) -> u64 fails { dv.service_core.ServiceError } {
+    let lower = 0u64
+    let upper = most
+    while lower < upper {
+        let middle = lower + (upper - lower + 1) / 2
+        let candidate = build(middle)?
+        if sdk_result_fits(candidate) { lower = middle } else { upper = middle - 1 }
+    }
+    lower
+}
+
+pub fn filter_unsafe_knowledge_items(payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(items) = rows(dv.semantic_authoring.member(payload, "items")) else { return payload.clone() }
+    let redacted = 0u64
+    let safe: Vec<std.json.Value> = []
+    for item in items {
+        match (try assert_output_safe(item)) {
+            .Ok(_) => safe.push(item.clone())
+            .Err(problem) => {
+                if problem.code != "MCP_OUTPUT_BLOCKED" { fail problem.clone() }
+                redacted += 1
+            }
+        }
+    }
+    let out = dv.semantic_authoring.with_member(payload, "items", dv.semantic_authoring.list_value(safe))
+    if redacted > 0 { dv.semantic_authoring.with_member(out, "redacted_count", dv.semantic_authoring.count(redacted)) } else { out }
+}
+
+priv fn single(base: std.json.Value, item: std.json.Value) -> std.json.Value {
+    dv.semantic_authoring.with_member(base, "items", dv.semantic_authoring.list_value([item.clone()]))
+}
+
+priv fn trimmed_item(base: std.json.Value, item: std.json.Value) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+    let first = item.clone()
+    for key in ["context_before", "context_after"] {
+        if first.get_view(key).is_some() { first = dv.semantic_authoring.with_member(first, key, .Null) }
+    }
+    let whole_item = single(base, first)
+    if sdk_result_fits(whole_item) { return .Some(whole_item) }
+    for key in ["snippet", "text"] {
+        let content = dv.semantic_authoring.text(first, key).to_owned()
+        if content.is_empty() { continue }
+        let size = largest_fit(char_count(content), |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> {
+            .Ok(single(base, shortened(first, key, content, n)))
+        })?
+        if size > 0 { return .Some(single(base, shortened(first, key, content, size))) }
+    }
+    .None
+}
+
+priv fn shortened(item: std.json.Value, key: str, content: str, size: u64) -> std.json.Value {
+    dv.semantic_authoring.with_member(item, key, dv.semantic_authoring.string(first_chars(content, size)))
+}
+
+pub fn trim_knowledge_search_budget(payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if sdk_result_fits(payload) { return payload.clone() }
+    let .Some(items) = rows(dv.semantic_authoring.member(payload, "items")) else { return payload.clone() }
+    let base = dv.semantic_authoring.with_member(payload, "items", .Null)
+    base = dv.semantic_authoring.with_member(base, "truncated", boolean(true))
+    base = dv.semantic_authoring.with_member(base, "truncated_by_budget", boolean(true))
+    let size = largest_fit(items.len(), |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> {
+        .Ok(dv.semantic_authoring.with_member(base, "items", leading(items, n)))
+    })?
+    if size > 0 { return dv.semantic_authoring.with_member(base, "items", leading(items, size)) }
+    if items.len() > 0 && items[0].is_object() {
+        if trimmed_item(base, items[0])? is .Some(found) { return found }
+    }
+    dv.semantic_authoring.with_member(base, "items", dv.semantic_authoring.list_value([]))
+}
+
+priv fn window(base: std.json.Value, content: str, start: i64, size: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if start > 0 && size.to_i64() > std.i64.MAX - start { fail invalid() }
+    let end = start + size.to_i64()
+    let out = dv.semantic_authoring.with_member(base, "text", dv.semantic_authoring.string(first_chars(content, size)))
+    out = dv.semantic_authoring.with_member(out, "char_end", whole(end))
+    out = dv.semantic_authoring.with_member(out, "next_char_start", whole(end))
+    out = dv.semantic_authoring.with_member(out, "truncated_by_budget", boolean(true))
+    for key in ["has_more", "truncated"] {
+        if base.get_view(key).is_some() { out = dv.semantic_authoring.with_member(out, key, boolean(true)) }
+    }
+    out
+}
+
+pub fn trim_document_window_budget(payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if sdk_result_fits(payload) { return payload.clone() }
+    let .Some(content) = dv.semantic_authoring.member(payload, "text").as_str() else { return payload.clone() }
+    let base = dv.semantic_authoring.with_member(payload, "text", .Null)
+    let start = as_whole(dv.semantic_authoring.member(payload, "char_start")) ?? 0
+    if !sdk_result_fits(window(base, content, start, 0)?) {
+        if rows(dv.semantic_authoring.member(base, "chunks")) is .Some(chunks) {
+            let size = largest_fit(chunks.len(), |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> {
+                try window(dv.semantic_authoring.with_member(base, "chunks", leading(chunks, n)), content, start, 0)
+            })?
+            base = dv.semantic_authoring.with_member(base, "chunks", leading(chunks, size))
+        }
+    }
+    let size = largest_fit(char_count(content), |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> {
+        try window(base, content, start, n)
+    })?
+    window(base, content, start, size)?
+}

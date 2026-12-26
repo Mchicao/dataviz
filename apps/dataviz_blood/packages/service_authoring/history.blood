@@ -1,0 +1,147 @@
+namespace dv.service_authoring
+
+priv const MAX_CURSOR_BYTES: u64 = 4096
+
+priv fn identifier(value: str) -> str fails { dv.service_core.ServiceError } {
+    let cleaned = dv.pycompat.strip(value)
+    if cleaned.is_empty() || cleaned.contains("\u{0}") { fail invalid() }
+    cleaned
+}
+
+priv fn history_page(page: std.json.Value, tenant_id: str, size: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let all = list_argument(dv.semantic_authoring.member(page, "versions"))?
+    if size > all.len() { fail invalid() }
+    let more = is_true(dv.semantic_authoring.member(page, "has_more")) || size < all.len()
+    let cursor: std.json.Value = .Null
+    if more && size > 0 {
+        let anchor = dv.semantic_authoring.member(page, "anchor")
+        let args = dv.semantic_authoring.Record.new()
+        args.put("tenant_id", dv.semantic_authoring.string(tenant_id))
+        args.put("project_id", dv.semantic_authoring.member(page, "project_id"))
+        args.put("anchor_id", dv.semantic_authoring.member(anchor, "id"))
+        args.put("anchor_number", dv.semantic_authoring.member(anchor, "version_number"))
+        args.put("before_number", dv.semantic_authoring.member(all[size - 1], "version_number"))
+        cursor = domain("authoring_encode_cursor", args)?
+    }
+    let out = dv.semantic_authoring.with_member(page, "versions", leading(all, size))
+    out = dv.semantic_authoring.with_member(out, "has_more", boolean(more))
+    dv.semantic_authoring.with_member(out, "next_cursor", cursor)
+}
+
+pub fn McpSession.authorize_read_delivery(session: McpSession, project: str, version: Option<str>) needs { Clock, Authorization } fails { dv.service_core.ServiceError } {
+    check_active(session) catch { _ => fail dv.service_core.ServiceError.access_denied() }
+    session.principal.authorize([.Read], session.principal.tenant_id)?
+    let resource = resource_of(session, identifier(project)?)?
+    if version is .Some(id) { resource.version_id = .Some(identifier(id)?) }
+    Authorization.authorize(session.principal, .Read, resource)?
+    check_active(session) catch { _ => fail dv.service_core.ServiceError.access_denied() }
+}
+
+priv fn list_versions(session: McpSession, project: str) -> std.json.Value needs { Access } fails { dv.service_core.ServiceError } {
+    let resource = charge_and_authorize(session, project, .Read)?
+    let state = McpStore.get_authoring_history_summaries(resource.tenant_id, resource.project_id)?
+    let versions: Vec<std.json.Value> = []
+    for row in list_argument(dv.semantic_authoring.member(state, "history"))? {
+        if !row.is_object() { continue }
+        let item = dv.semantic_authoring.Record.new()
+        for key in ["id", "version_number", "checksum", "parent_version_id", "created_by", "message", "created_at"] {
+            item.put(key, dv.semantic_authoring.member(row, key))
+        }
+        versions.push(item.finish())
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("project_id", dv.semantic_authoring.string(resource.project_id))
+    out.put("published_version", dv.semantic_authoring.member(state, "published_version"))
+    out.put("versions", dv.semantic_authoring.list_value(versions))
+    session.authorize_read_delivery(resource.project_id, .None)?
+    out.finish()
+}
+
+priv fn cursor_selector(args: std.json.Value, tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let cursor = dv.semantic_authoring.member(args, "cursor")
+    if cursor.is_null() { return .Null }
+    let token = required_text(cursor)?
+    if token.len() > MAX_CURSOR_BYTES { fail invalid() }
+    let request = dv.semantic_authoring.Record.new()
+    request.put("tenant_id", dv.semantic_authoring.string(tenant_id))
+    request.put("project_id", dv.semantic_authoring.string(project_id))
+    request.put("value", dv.semantic_authoring.string(token))
+    domain("authoring_decode_cursor", request)?
+}
+
+priv fn anchored_rows(tenant_id: str, project_id: str, context: std.json.Value, selector: std.json.Value, limit: u64) -> Vec<std.json.Value> needs { McpStore } fails { dv.service_core.ServiceError } {
+    if context.get_view("anchor").is_none() { fail invalid() }
+    let anchor = dv.semantic_authoring.member(context, "anchor")
+    if anchor.is_null() { return [] }
+    let .Some(number) = as_whole(dv.semantic_authoring.member(anchor, "version_number")) else { fail invalid() }
+    McpStore.list_authoring_version_metadata(tenant_id, project_id, number, as_whole(dv.semantic_authoring.member(selector, "before_number")), limit)?
+}
+
+priv fn put_context(context: std.json.Value, mut out: dv.semantic_authoring.Record) fails { dv.service_core.ServiceError } {
+    let .Object { keys, values } = context else { fail invalid() }
+    for i in 0..keys.len() {
+        if keys.get(i) == "schema_version" || keys.get(i) == "project_id" { fail invalid() }
+        out.put(keys.get(i), values.get(i).clone())
+    }
+}
+
+priv fn list_versions_page(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Access } fails { dv.service_core.ServiceError } {
+    let project_id = identifier(project)?
+    let limit = number_argument(args, "limit", 50, 1, 100)?
+    let tenant_id = session.principal.tenant_id.clone()
+    let selector = cursor_selector(args, tenant_id, project_id)?
+    session.authorize_read_delivery(project_id, .None)?
+    McpStore.consume_api_request(tenant_id, session.principal.id)?
+    let context = McpStore.get_authoring_history_context(
+        tenant_id, project_id, dv.semantic_authoring.member(selector, "anchor_id").as_str(),
+        as_whole(dv.semantic_authoring.member(selector, "anchor_number")),
+    )?
+    let found = anchored_rows(tenant_id, project_id, context, selector, limit)?
+    let size = std.num.min(found.len(), limit)
+    let draft = dv.semantic_authoring.Record.new()
+    draft.put("schema_version", dv.semantic_authoring.string("1.0"))
+    draft.put("project_id", dv.semantic_authoring.string(project_id))
+    put_context(context, mut draft)?
+    let listed = dv.semantic_authoring.with_member(draft.finish(), "versions", leading(found, size))
+    let page = history_page(dv.semantic_authoring.with_member(listed, "has_more", boolean(found.len() > limit)), tenant_id, size)?
+    session.authorize_read_delivery(project_id, .None)?
+    let result = fit_history(page, tenant_id, size)?
+    session.authorize_read_delivery(project_id, .None)?
+    result
+}
+
+priv fn fit_history(page: std.json.Value, tenant_id: str, most: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    assert_output_safe(page)?
+    if sdk_result_fits(page) { return page.clone() }
+    let size = largest_fit(most, |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> { try history_page(page, tenant_id, n) })?
+    if size == 0 { fail history_too_large() }
+    history_page(page, tenant_id, size)?
+}
+
+priv fn version_detail(tenant_id: str, project_id: str, version_id: str) -> std.json.Value needs { McpStore } fails { dv.service_core.ServiceError } {
+    match (try McpStore.get_authoring_version_detail(tenant_id, project_id, version_id)) {
+        .Ok(detail) => detail.clone(),
+        .Err(problem) => {
+            if problem.code == "PUBLICATION_CONFLICT" || problem.code == "IDEMPOTENCY_CONFLICT" { fail version_invalid() }
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn get_authoring_version(session: McpSession, project: str, version: str) -> std.json.Value needs { Access } fails { dv.service_core.ServiceError } {
+    let project_id = identifier(project)?
+    let version_id = identifier(version)?
+    session.authorize_read_delivery(project_id, .Some(version_id.clone()))?
+    McpStore.consume_api_request(session.principal.tenant_id, session.principal.id)?
+    let detail = version_detail(session.principal.tenant_id, project_id, version_id)?
+    let out = dv.semantic_authoring.Record.new()
+    out.put("schema_version", dv.semantic_authoring.string("1.0"))
+    out.put("project_id", dv.semantic_authoring.string(project_id))
+    out.put("version", detail.clone())
+    let result = out.finish()
+    session.authorize_read_delivery(project_id, .Some(version_id.clone()))?
+    assert_output_safe(result)?
+    if !sdk_result_fits(result) { fail version_too_large() }
+    session.authorize_read_delivery(project_id, .Some(text_argument(detail, "id")?))?
+    result
+}

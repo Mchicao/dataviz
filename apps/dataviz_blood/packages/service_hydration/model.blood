@@ -1,0 +1,105 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+pub enum PackagedErrorKind {
+    SizeLimit
+    Other
+}
+
+@derive(Eq)
+pub struct PackagedDataError {
+    pub message: str
+    pub kind: PackagedErrorKind
+}
+
+pub fn PackagedDataError.new(message: str) -> PackagedDataError { PackagedDataError { message: message.clone(), kind: .Other } }
+
+priv fn size_limit(message: str) -> PackagedDataError { PackagedDataError { message: message.clone(), kind: .SizeLimit } }
+
+pub fn PackagedDataError.service(e: PackagedDataError) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(e.message, 400, "PACKAGED_DATA_ERROR")
+}
+
+@derive(Eq)
+pub struct DatasetColumn {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool
+}
+
+priv const REPEATED_ROWS: str = "repeated rows"
+priv const UNMATCHED_ROWS: str = "unmatched rows"
+
+priv fn left_out_rows(table: str, rows: str) -> str { "[${table.replace("]", "]]")}].[$rows]" }
+
+@derive(Eq)
+pub struct MaterializedDataset {
+    pub name: str
+    pub parquet_path: str
+    pub schema: Vec<DatasetColumn>
+    pub row_count: u64
+    pub aliases: std.BTreeMap<str, str>
+    pub omitted_columns: Vec<str> = []
+}
+
+pub struct MaterializeOptions {
+    pub output_dir: str
+    pub max_rows: u64 = 50000000
+    pub max_cells: Option<u64> = .None
+    pub skip_oversized: bool = false
+    pub hyperd_path: Option<str> = .None
+    pub row_filters: std.BTreeMap<str, Vec<dv.store_platform.RowFilter>>
+    pub spill_above: u64 = 20000000
+}
+
+pub fn MaterializeOptions.new(output_dir: str) -> MaterializeOptions {
+    MaterializeOptions {
+        output_dir: output_dir.clone(),
+        row_filters: std.BTreeMap.new<str, Vec<dv.store_platform.RowFilter>>(),
+    }
+}
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes {
+        out.push_byte(std.enc.hex_digit_lower((byte >> 4).to_u64()) & 127)
+        out.push_byte(std.enc.hex_digit_lower((byte & 15).to_u64()) & 127)
+    }
+    out
+}
+
+pub fn dataset_parquet_filename(name: str, index: u64) -> str {
+    let digest = std.crypto.sha256(name)
+    "dataset_${index}_${hex_text(digest[0..8])}.parquet"
+}
+
+priv fn hex_number(value: u64, upper: bool) -> str {
+    let out = ""
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let digit = (value >> shift) & 15
+        if digit == 0 && out.is_empty() && shift > 0 { continue }
+        out.push_byte((if upper { std.enc.hex_digit_upper(digit) } else { std.enc.hex_digit_lower(digit) }) & 127)
+    }
+    out
+}
+
+priv fn io_code(kind: std.sys.IoKind) -> Option<i32> {
+    match kind {
+        .NotFound => .Some(2)
+        .Denied => .Some(13)
+        .Exists => .Some(17)
+        .NotDir => .Some(20)
+        .IsDir => .Some(21)
+        .Invalid => .Some(22)
+        .NotEmpty => .Some(39)
+        .Other { code } => .Some(code)
+        _ => .None
+    }
+}
+
+priv fn io_text(problem: std.sys.IoError) -> str {
+    let text = problem.kind.message()
+    if io_code(problem.kind) is .Some(code) { "$text (os error $code)" } else { text }
+}

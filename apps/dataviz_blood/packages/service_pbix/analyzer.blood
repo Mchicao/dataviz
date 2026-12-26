@@ -1,0 +1,74 @@
+namespace dv.service_pbix
+
+priv fn value_error() -> PbixModelError { invalid("ValueError") }
+
+priv fn call_pbi_analyzer(op: str, move payload: std.json.Value) -> std.json.Value fails { PbixModelError } {
+    let request = std.json.object()
+    put_text(mut request, "protocol", dv.core_pbi_analyzers.PROTOCOL)
+    put_text(mut request, "op", op)
+    put(mut request, "payload", payload)
+    let encoded = request.finish().encode()
+    if encoded.len() > dv.core_pbi_analyzers.MAX_REQUEST_BYTES { fail PbixModelError.budget("output_limit") }
+    let answer = dv.core_pbi_analyzers.run(encoded).to_str() catch { _ => fail PbixModelError.failed("protocol") }
+    let response = parse_document(answer) catch { _ => fail PbixModelError.failed("protocol") }
+    if text_field(response, "protocol") != .Some(dv.core_pbi_analyzers.PROTOCOL.clone()) { fail PbixModelError.failed("protocol") }
+    match text_field(response, "status") ?? "" {
+        "ok" => if response.get_view("result") is .Some(result) { result.to_owned() } else { fail PbixModelError.failed("protocol") }
+        "rejected" => {
+            let reason = text_field(response, "reason") ?? "invalid_payload"
+            if reason == "budget_exceeded" { fail PbixModelError.budget("output_limit") }
+            fail invalid(reason)
+        }
+        "error" => fail invalid(text_field(response, "message") ?? "ValueError")
+        _ => fail PbixModelError.failed("protocol")
+    }
+}
+
+priv fn project_legacy_layout(name: str, layout: str) -> dv.service_migration.SourceNode fails { PbixModelError } {
+    let payload = std.json.object()
+    put_text(mut payload, "name", name)
+    put_text(mut payload, "layout_json", layout)
+    node_from_value(call_pbi_analyzer("pbix_report_layout", payload.finish())?) ?? fail invalid("Missing projected report layout")
+}
+
+pub struct PartialReport {
+    pub name: str
+    pub layout: Option<std.json.Value>
+    pub layout_meta: std.json.Value
+    pub unsupported: Vec<std.json.Value>
+    pub model_present: bool
+}
+
+pub struct PartialTree {
+    pub root: dv.service_migration.SourceNode
+    pub metadata: std.json.Value
+}
+
+priv fn partial_node_ids(stem: str, name: str) -> std.json.Value {
+    let out = std.json.object()
+    if name != stem {
+        put_text(mut out, "report_layout", stable_node_id(POWER_BI_ORIGIN, ["pbix", stem.clone(), "report_layout"]))
+        put_text(mut out, "data_model", stable_node_id(POWER_BI_ORIGIN, ["pbix", stem.clone(), "data_model"]))
+    }
+    out.finish()
+}
+
+priv fn build_partial_ast(stem: str, report: PartialReport) -> PartialTree fails { PbixModelError } {
+    let payload = std.json.object()
+    put_text(mut payload, "name", report.name)
+    put(mut payload, "node_ids", partial_node_ids(stem, report.name))
+    put(mut payload, "sanitized_layout", report.layout.clone() ?? .Null)
+    put(mut payload, "layout_meta", report.layout_meta.clone())
+    put(mut payload, "unsupported", json_list(report.unsupported, |item| item.clone()))
+    put_bool(mut payload, "data_model_member_present", report.model_present)
+    let result = call_pbi_analyzer("pbix_partial_build_ast", payload.finish())?
+    let .Some(raw_root) = result.get_view("root") else { fail value_error() }
+    let root = node_from_value(raw_root) ?? fail value_error()
+    let .Some(metadata) = result.get_view("metadata") else { fail value_error() }
+    if !metadata.is_object() { fail value_error() }
+    PartialTree { root, metadata: metadata.to_owned() }
+}
+
+priv fn build_tom_model_node(stem: str, model: std.json.Value) -> dv.service_migration.SourceNode fails { PbixModelError } {
+    dv.service_migration.tom_model_node(model, "pbix", stem) catch { _ => fail value_error() }
+}

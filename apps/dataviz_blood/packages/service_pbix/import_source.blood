@@ -1,0 +1,69 @@
+namespace dv.service_pbix
+
+pub struct PbixImportOptions {
+    pub workspace_root: Option<str> = .None
+    pub max_archive_files: u64 = MAX_ARCHIVE_FILES
+    pub max_expanded_bytes: u64 = MAX_ARCHIVE_EXPANDED_BYTES
+    pub limits: HydrationLimits = HydrationLimits {}
+}
+
+pub struct PbixImportOutput {
+    pub ast: dv.service_migration.SourceAst
+    pub scan: CredentialScanReport
+    pub hydration: PbixModelHydration
+}
+
+pub struct ImportedReport {
+    pub ast: dv.service_migration.SourceAst
+    pub scan: CredentialScanReport
+}
+
+priv fn invalid_path() -> PbixModelError { invalid("invalid_path") }
+
+priv fn path_file_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    path[start..end].clone()
+}
+
+priv fn path_stem(path: str) -> str {
+    let name = path_file_name(path)
+    if name.is_empty() || name == ".." { return "model" }
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) != '.' { end -= 1 }
+    if end <= 1 { name } else { name[0..end - 1].clone() }
+}
+
+priv fn load_archive(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PbixModelError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail invalid_path() }
+    if info.len > MAX_ARCHIVE_BYTES { fail PbixModelError.budget("output_limit") }
+    std.sys.Fs.read_regular_bounded(path, MAX_ARCHIVE_BYTES) catch { _ => fail invalid_path() }
+}
+
+priv fn relative_to_root(path: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(source) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(base) = try std.sys.Fs.resolve(root) else { return .None }
+    dv.service_migration.posix_relative(source, base)
+}
+
+pub fn sanitize_path(path: str, workspace_root: Option<str>) -> str needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    if name.is_empty() || name == ".." { name = "artifact.pbix" }
+    let candidate = name.clone()
+    if workspace_root is .Some(root) && relative_to_root(path, root) is .Some(relative) { candidate = relative.replace("\\", "/") }
+    let parts: Vec<str> = []
+    for part in candidate.split("/") {
+        if !part.is_empty() && part != "." && part != ".." { parts.push(part.clone()) }
+    }
+    if parts.is_empty() { name } else { std.text.join(parts, "/") }
+}
+
+priv fn power_bi_ast(
+    move root: dv.service_migration.SourceNode, artifact_path: str, artifact_hash: str, move metadata: std.json.Value,
+) -> dv.service_migration.SourceAst {
+    dv.service_migration.SourceAst {
+        origin_kind: POWER_BI_ORIGIN, root, provenance: .Some(dv.service_migration.Provenance.new(artifact_path, artifact_hash, POWER_BI_ORIGIN)), metadata,
+    }
+}

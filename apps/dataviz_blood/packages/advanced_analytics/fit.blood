@@ -1,0 +1,127 @@
+namespace dv.advanced_analytics
+
+priv struct Fit {
+    beta: Vec<f64>
+    covariance: Option<Matrix>
+    aliased: Vec<bool>
+    deviance: f64
+    null_deviance: f64
+    iterations: u64
+    converged: bool
+    observations: f64
+}
+
+priv struct Step {
+    information: Matrix
+    score: Vec<f64>
+    deviance: f64
+}
+
+priv fn sigmoid(eta: f64) -> f64 { std.f64.clamp(1.0 / (1.0 + exp(-eta)), 1e-15, 1.0 - 1e-15) }
+
+priv fn x_log_ratio(x: f64, y: f64) -> f64 { if x <= 0.0 { 0.0 } else { x * ln(x / y) } }
+
+priv fn cell_deviance(sample: Sample, mu: f64) -> f64 {
+    let misses = sample.n - sample.hits
+    2.0 * (x_log_ratio(sample.hits, sample.n * mu) + x_log_ratio(misses, sample.n * (1.0 - mu)))
+}
+
+priv fn cell_columns(problem: Problem, design: Design, cell: Cell) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for factor in 0..cell.levels.len() {
+        if design.columns[factor][model_level(problem, factor, cell.levels[factor])] is .Some(column) { out.push(column) }
+    }
+    out
+}
+
+priv fn accumulate(problem: Problem, design: Design, columns: Vec<Vec<u64>>, beta: Vec<f64>) -> Step {
+    let out = Step { information: zeros(design.width), score: [0.0 for _ in 0..design.width], deviance: 0.0 }
+    for i in 0..problem.cells.len() {
+        if !design.included[i] { continue }
+        let sample = problem.cells[i].sample
+        let eta = -0.0
+        for column in columns[i] { eta += beta[column] }
+        let mu = sigmoid(eta)
+        let weight = sample.n * mu * (1.0 - mu)
+        let working = eta + (sample.hits - sample.n * mu) / weight
+        out.deviance += cell_deviance(sample, mu)
+        for a in columns[i] {
+            out.score[a] += weight * working
+            for b in columns[i] { out.information.add(a, b, weight) }
+        }
+    }
+    out
+}
+
+priv fn has_diverged(beta: Vec<f64>) -> bool {
+    for value in beta {
+        if !std.f64.is_finite(value) || std.f64.abs(value) > 30.0 { return true }
+    }
+    false
+}
+
+priv fn fit_model(problem: Problem, design: Design) -> Option<Fit> {
+    let total = empty_sample()
+    for i in 0..problem.cells.len() {
+        if design.included[i] { grow(mut total, problem.cells[i].sample.n, problem.cells[i].sample.hits) }
+    }
+    if total.n <= 0.0 || total.hits <= 0.0 || total.hits >= total.n { return .None }
+    let rate = total.hits / total.n
+    let null_deviance = -0.0
+    let columns: Vec<Vec<u64>> = []
+    for i in 0..problem.cells.len() {
+        if design.included[i] { null_deviance += cell_deviance(problem.cells[i].sample, rate) }
+        columns.push(cell_columns(problem, design, problem.cells[i]))
+    }
+    let beta: Vec<f64> = [0.0 for _ in 0..design.width]
+    beta[0] = ln(rate / (1.0 - rate))
+    let step = accumulate(problem, design, columns, beta)
+    let aliased: Vec<bool> = []
+    let converged = false
+    let iterations: u64 = 0
+    while iterations < 100 && !converged {
+        iterations += 1
+        let factor = cholesky(step.information)
+        beta = cholesky_solve(factor, step.score)
+        aliased = factor.aliased
+        let next = accumulate(problem, design, columns, beta)
+        let change = std.f64.abs(next.deviance - step.deviance) / (std.f64.abs(next.deviance) + 0.1)
+        step = next
+        if has_diverged(beta) { break }
+        converged = change < 1e-13
+    }
+    let covariance: Option<Matrix> = .None
+    if converged {
+        let factor = cholesky(step.information)
+        covariance = .Some(cholesky_inverse(factor))
+        aliased = factor.aliased
+    }
+    let observations = total.n
+    .Some(Fit { beta, covariance, aliased, deviance: step.deviance, null_deviance, iterations, converged, observations })
+}
+
+priv fn parameter_count(fit: Fit) -> u64 {
+    let out: u64 = 0
+    for dropped in fit.aliased {
+        if !dropped { out += 1 }
+    }
+    out
+}
+
+priv fn fit_json(fit: Fit) -> std.json.Value {
+    let parameters = parameter_count(fit)
+    let statistic = std.f64.max(fit.null_deviance - fit.deviance, 0.0)
+    let df = (std.num.max(parameters, 1) - 1).to_f64()
+    let out = std.json.object()
+    out.push("family", text("binomial_logit"))
+    out.push("converged", flag(fit.converged))
+    out.push("iterations", whole(fit.iterations))
+    out.push("observations", number(fit.observations))
+    out.push("parameters", whole(parameters))
+    out.push("deviance", number(fit.deviance))
+    out.push("null_deviance", number(fit.null_deviance))
+    out.push("lr_statistic", number(statistic))
+    out.push("lr_df", number(df))
+    out.push("lr_p_value", if fit.converged { number(chi2_sf(statistic, df)) } else { .Null })
+    out.finish()
+}

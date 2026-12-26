@@ -1,0 +1,143 @@
+namespace dv.dax_parser.project_table
+
+priv const REFUSED: str = "{\"error\":\"unsupported\"}"
+priv const EDGE_ROWS: str = r##"[["a","2026-01-01","2026-01-02",10],["b","2026-01-02",null,null],["b","2026-01-02",null,null]]"##
+priv const EDGE_COLUMNS: str = r##"["Code","Opened","Closed","Elapsed"]"##
+priv const EDGES: str = r##"UNION(
+ SELECTCOLUMNS(VALUES('Job log'),"key",[Code] & "-A","when",'Job log'[Opened],"span",BLANK()),
+ SELECTCOLUMNS(FILTER(VALUES('Job log'),NOT(ISBLANK([Closed]))),
+ "renamed",[Code] & "-B","when",[Closed],"span",[Elapsed]))"##
+priv const SUMMARY: str = r##"VAR _jobs = ADDCOLUMNS(FILTER(Tasks,[Id]=[Group]),
+ "Type",SWITCH(TRUE,[Phase]="Job" && [Kind]="Click","Click",
+ [Phase]="Job" && [Kind]="Open","Open","Other"))
+ RETURN SELECTCOLUMNS(_jobs,"Key",[Group],"Type",[Type],
+ "Label",[Code] & " " & SWITCH([Type],
+ "Click","Selection: " & IF(LEFT([Title],4)="Run_",RIGHT([Title],LEN([Title])-4),[Title]),
+ "Open","Open: " & [Title],[Type]),
+ "Sort",[Id]+IF([Kind]="Click",0,0.1))"##
+priv const TASKS: str = r##"{"table":"Tasks","columns":["Id","Group","Phase","Kind","Code","Title","Begin","Finish"],"rows":[[1,1,"Job","Click","001","Run_Sales",10,70],[2,1,"Engine","Read",null,null,20,30],[3,3,"Job","Open","003","Summary",80,null],[4,1,"Engine","Read",null,null,35,45],[5,3,"Engine","Read",null,null,85,90],[6,6,"Job","Other","006","",100,125],[7,1,"UI","Draw",null,null,50,60]]}"##
+
+priv fn quoted(text: str) -> str { dv.dax_parser.serde.text_value(text).encode() }
+
+priv fn answer(input: str) -> str fails { std.Malformed } { respond(std.bytes.of_str(input)).to_str()? }
+
+priv fn edges_with(expression: str, columns: str, rows: str, max_rows: str) -> str fails { std.Malformed } {
+    answer("{\"expression\":${quoted(expression)},\"source\":{\"table\":\"Job log\",\"columns\":$columns,\"rows\":$rows},\"max_rows\":$max_rows,\"calculated\":[],\"relationship\":null}")?
+}
+
+priv fn scoped(phase: str, kind: str) -> str {
+    "CALCULATE(MAX(Tasks[Finish])-MIN(Tasks[Begin]), KEEPFILTERS(FILTER(Tasks,[Phase]=\"$phase\" && [Kind]=\"$kind\")))"
+}
+
+priv fn summary_columns() -> Vec<(str, str)> {
+    [
+        ("Remaining", "[Full]-[Fetch]-COALESCE([Draw],0)"),
+        ("Fetch", scoped("Engine", "Read")),
+        ("Full", "CALCULATE(VAR _a=MAX(Tasks[Finish]) VAR _b=MIN(Tasks[Begin]) RETURN IF(ISBLANK(_a),BLANK(),_a-_b),KEEPFILTERS(FILTER(Tasks,[Id]=[Group])))"),
+        ("Draw", scoped("UI", "Draw")),
+        ("Wait", scoped("IO", "Wait")),
+    ]
+}
+
+priv fn summary(calculated: Vec<(str, str)>, relationship: str) -> str fails { std.Malformed } {
+    let items: Vec<str> = []
+    for (name, expression) in calculated { items.push("{\"name\":${quoted(name)},\"expression\":${quoted(expression)}}") }
+    answer("{\"expression\":${quoted(SUMMARY)},\"source\":$TASKS,\"max_rows\":3,\"calculated\":[${std.text.join(items, ",")}],\"relationship\":$relationship}")?
+}
+
+priv fn cell(expression: str, value: str) -> str fails { std.Malformed } {
+    let response = edges_with("SELECTCOLUMNS('Job log',\"k\",$expression)", "[\"X\"]", "[[$value]]", "1")?
+    if response == REFUSED { return "refused" }
+    let prefix = "{\"columns\":[\"k\"],\"rows\":[["
+    assert response.starts_with(prefix)
+    response[prefix.len()..response.len() - 3].clone()
+}
+
+test "positional union preserves duplicates dates and branch order" {
+    assert edges_with(EDGES, EDGE_COLUMNS, EDGE_ROWS, "4")? == r##"{"columns":["key","when","span"],"rows":[["a-A","2026-01-01",null],["b-A","2026-01-02",null],["b-A","2026-01-02",null],["a-B","2026-01-02",10]]}"##
+}
+
+test "large unused text is bounded independently of projected values" {
+    let expected = edges_with(EDGES, EDGE_COLUMNS, EDGE_ROWS, "4")?
+    let columns = r##"["Code","Opened","Closed","Elapsed","Detail"]"##
+    for (size, projected, accepted) in [(65536u64, false, true), (65537u64, false, false), (5772u64, true, false)] {
+        let full = quoted("x".repeat(65536))
+        let first = quoted("x".repeat(size))
+        let rows = "[[\"a\",\"2026-01-01\",\"2026-01-02\",10,$first],[\"b\",\"2026-01-02\",null,null,$full],[\"b\",\"2026-01-02\",null,null,$full]]"
+        let expression = if projected { "SELECTCOLUMNS('Job log',\"text\",[Detail])" } else { EDGES.clone() }
+        let wanted = if accepted { expected.clone() } else { REFUSED.clone() }
+        assert edges_with(expression, columns, rows, "4")? == wanted
+    }
+}
+
+test "grouped ranges are scoped and dependencies can appear later" {
+    assert summary(summary_columns(), "[\"Key\",\"Group\"]")? == r##"{"columns":["Key","Type","Label","Sort","Remaining","Fetch","Full","Draw","Wait"],"rows":[[1,"Click","001 Selection: Sales",1.0,25.0,25.0,60.0,10.0,null],[3,"Open","003 Open: Summary",3.1,-5.0,5.0,null,null,null],[6,"Other","006 Other",6.1,25.0,null,25.0,null,null]]}"##
+}
+
+test "bad bindings cycles and unscoped aggregates are refused" {
+    for relationship in ["null", "[\"Missing\",\"Group\"]", "[\"Key\",\"Missing\"]", "[\"Key\"]", "[\"Key\",\"Group\",\"Id\"]", "[\"Key\",\"Code\"]"] {
+        assert summary(summary_columns(), relationship)? == REFUSED
+    }
+    for (index, expression) in [
+        (0u64, "[Remaining]-1"),
+        (1u64, "CALCULATE(MAX(Tasks[Finish])-MIN(Tasks[Begin]))"),
+        (0u64, "[Label]"),
+        (2u64, "CALCULATE(VAR _a=MAX(Tasks[Finish]) VAR _A=MIN(Tasks[Begin]) RETURN IF(ISBLANK(_a),BLANK(),_a-_a),KEEPFILTERS(FILTER(Tasks,[Id]=[Group])))"),
+    ] {
+        let calculated = summary_columns()
+        calculated[index] = (calculated[index].0.clone(), expression.clone())
+        assert summary(calculated, "[\"Key\",\"Group\"]")? == REFUSED
+    }
+    let repeated = summary_columns()
+    repeated[4] = ("key", "[Sort]")
+    assert summary(repeated, "[\"Key\",\"Group\"]")? == REFUSED
+    assert summary([], "[\"Key\",\"Group\"]")? == REFUSED
+}
+
+test "text keys that match no event leave blank aggregates" {
+    assert summary(summary_columns(), "[\"Type\",\"Group\"]")?.contains("[1,\"Click\",\"001 Selection: Sales\",1.0,0.0,null,null,null,null]")
+}
+
+test "truncation invalid rows and unknown syntax are refused without data" {
+    assert edges_with(EDGES, EDGE_COLUMNS, EDGE_ROWS, "3")? == REFUSED
+    assert edges_with(EDGES, EDGE_COLUMNS, "[[1]]", "3")? == REFUSED
+    for expression in [
+        r##"SELECTCOLUMNS('Job log',"k",Other[Code])"##,
+        r##"SELECTCOLUMNS('Job log',"k",UNKNOWN([Code]))"##,
+        r##"SELECTCOLUMNS('Job log',"k",[Code],"K",[Opened])"##,
+        r##"SELECTCOLUMNS('Job log',"k",[Code]) + 1"##,
+        r##"UNION(SELECTCOLUMNS('Job log',"k",[Code]),SELECTCOLUMNS('Job log',"a",[Code],"b",[Closed]))"##,
+        r##"UNION(SELECTCOLUMNS('Job log',"k",[Code]))"##,
+        "",
+    ] {
+        assert edges_with(expression, EDGE_COLUMNS, "[]", "3")? == REFUSED
+    }
+    assert edges_with(r##"SELECTCOLUMNS('Job log',"k",[Code])"##, EDGE_COLUMNS, "[]", "3")? == "{\"columns\":[\"k\"],\"rows\":[]}"
+}
+
+test "request limits follow the contract" {
+    let plain = r##"SELECTCOLUMNS('Job log',"k",[X])"##
+    for (columns, rows, max_rows) in [
+        ("[]", "[]", "1"),
+        ("[\"X\",\"x\"]", "[]", "1"),
+        ("[\" X\"]", "[]", "1"),
+        ("[\"X\"]", "[]", "0"),
+        ("[\"X\"]", "[]", "-1"),
+        ("[\"X\"]", "[[[1]]]", "1"),
+        ("[\"X\"]", "[[{}]]", "1"),
+        ("[\"X\"]", "[[1e999]]", "1"),
+        ("[\"X\"]", "[[${"1".repeat(65)}]]", "1"),
+    ] {
+        assert edges_with(plain, columns, rows, max_rows)? == REFUSED
+    }
+    assert cell("[X]", "1".repeat(64))? == "1".repeat(64)
+    assert respond(std.bytes.of_str(" ".repeat(BYTES + 1))).to_str()? == REFUSED
+}
+
+test "row conditions must be logical" {
+    assert cell("IF([X]=1,\"y\",\"n\")", "1.0")? == "\"y\""
+    assert cell("IF([X],1,2)", "true")? == "1"
+    assert cell("IF([X],1,2)", "1")? == "refused"
+    assert edges_with(r##"SELECTCOLUMNS(FILTER('Job log',[X]),"k",[X])"##, "[\"X\"]", "[[true],[false]]", "2")? == "{\"columns\":[\"k\"],\"rows\":[[true]]}"
+    assert edges_with(r##"SELECTCOLUMNS(FILTER('Job log',[X]),"k",[X])"##, "[\"X\"]", "[[1]]", "2")? == REFUSED
+}

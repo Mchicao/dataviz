@@ -6,7 +6,7 @@ export function DemoNav({ current, embedded = false }: { current: DemoRoute; emb
   const t = DEMO_TEXTS[lang];
 
   return (
-    <nav className={`demo-nav${embedded ? ' demo-nav--embedded' : ''}`} aria-label="Demos de DataVIZ">
+    <nav className={`demo-nav${embedded ? ' demo-nav--embedded' : ''}`} aria-label={lang === 'en' ? 'DataVIZ demos' : 'Demos de DataVIZ'}>
       {!embedded && <a className="demo-brand" href="https://dataviz.matiaschicao.cl/">DataVIZ</a>}
       <div className="demo-nav-right">
         <div className="demo-nav-links">

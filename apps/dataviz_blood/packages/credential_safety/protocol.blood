@@ -1,0 +1,181 @@
+namespace dv.credential_safety
+
+priv const PROTOCOL: str = "dataviz.credential_safety.v1"
+priv const MAX_BYTES: u64 = 16777216
+priv const MAX_TEXT_BYTES: u64 = 4194304
+priv const MAX_FILE_BYTES: u64 = 4194304
+priv const MAX_TOTAL_BYTES: u64 = 8388608
+priv const MAX_FILES: u64 = 4096
+
+pub struct Failure {
+    pub code: str
+    pub message: str
+}
+
+priv fn invalid(message: str) -> Failure { Failure { code: "invalid_input", message: message.clone() } }
+
+priv fn budget(message: str) -> Failure { Failure { code: "budget", message: message.clone() } }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn finding_value(entry: Finding) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text(entry.kind))
+    out.push("severity", text(entry.severity))
+    out.push("source", text(entry.source))
+    match entry.line {
+        .Some(line) => out.push("line", std.json.Value.from_u64(line)),
+        .None => out.push("line", .Null),
+    }
+    out.push("message", text(entry.message))
+    out.finish()
+}
+
+priv fn report_value(report: Report) -> std.json.Value {
+    let findings = std.buf.new<std.json.Value>()
+    for entry in report.findings { findings.push(finding_value(entry)) }
+    let out = std.json.object()
+    out.push("findings", .List { items: findings })
+    out.push("scanned_files", std.json.Value.from_u64(report.scanned_files))
+    out.push("redactions", std.json.Value.from_u64(report.redactions))
+    out.push("skipped_files", std.json.Value.from_u64(report.skipped_files))
+    out.finish()
+}
+
+priv fn check_keys(request: std.json.Value, expected: Vec<str>) fails { Failure } {
+    let message = "credential safety request shape is invalid"
+    if request.len() != expected.len() { fail invalid(message) }
+    for key in expected {
+        if request.get_view(key).is_none() { fail invalid(message) }
+    }
+}
+
+priv fn string(request: std.json.Value, key: str) -> str fails { Failure } {
+    let message = "credential safety request field is invalid"
+    let .Some(value) = request.get_view(key) else { fail invalid(message) }
+    let .Some(found) = value.as_str() else { fail invalid(message) }
+    found
+}
+
+priv fn bounded_text(request: std.json.Value, limit: u64) -> str fails { Failure } {
+    let found = string(request, "text")?
+    if found.len() > limit { fail budget("credential safety text budget exceeded") }
+    found
+}
+
+priv fn decode_files(request: std.json.Value) -> Vec<SourceFile> fails { Failure } {
+    let shape = "credential safety files must be a list"
+    let .Some(entries) = request.get_view("files") else { fail invalid(shape) }
+    let .List { items } = entries else { fail invalid(shape) }
+    if items.len() > MAX_FILES { fail budget("credential safety file count budget exceeded") }
+    let files: Vec<SourceFile> = []
+    let total: u64 = 0
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if !entry.is_object() { fail invalid("credential safety file entry is invalid") }
+        check_keys(entry, ["source", "raw_b64"])?
+        let source = string(entry, "source")?
+        let encoded = string(entry, "raw_b64")?
+        if encoded.len() > MAX_FILE_BYTES / 3 * 4 + 8 { fail budget("credential safety file budget exceeded") }
+        let raw = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) catch {
+            std.Malformed { .. } => fail invalid("credential safety file payload is not base64"),
+        }
+        if raw.len() > MAX_FILE_BYTES { fail budget("credential safety file budget exceeded") }
+        total += raw.len()
+        if total > MAX_TOTAL_BYTES { fail budget("credential safety total byte budget exceeded") }
+        files.push(SourceFile { source, raw })
+    }
+    files
+}
+
+pub fn scanner() -> Scanner fails { Failure } { Scanner { patterns: patterns()? } }
+
+pub fn hash_safe_text(text: str) -> str { std.text.to_hex(std.crypto.sha256(text).to_vec()) }
+
+priv fn patterns() -> Patterns fails { Failure } {
+    compile_patterns() catch {
+        regex.Refused { .. } => fail Failure { code: "internal", message: "credential patterns are unavailable" },
+    }
+}
+
+priv fn text_operation(request: std.json.Value) -> std.json.Value fails { Failure } {
+    check_keys(request, ["protocol", "op", "text", "source"])?
+    let content = bounded_text(request, MAX_TEXT_BYTES)?
+    let safe = sanitize(content, string(request, "source")?, patterns()?)
+    let out = std.json.object()
+    out.push("text", text(safe.text))
+    out.push("report", report_value(safe.report))
+    out.finish()
+}
+
+priv fn sanitize_nodes(request: std.json.Value, with_nodes: bool) -> std.json.Value fails { Failure } {
+    check_keys(request, ["protocol", "op", "source", "nodes"])?
+    let shape = "credential safety nodes must be a list"
+    let .Some(nodes) = request.get_view("nodes") else { fail invalid(shape) }
+    let .List { .. } = nodes else { fail invalid(shape) }
+    let walk = walk_nodes(nodes, string(request, "source")?, patterns()?)?
+    let report = Report { findings: unique(walk.findings), scanned_files: 0, redactions: walk.redactions, skipped_files: 0 }
+    let out = std.json.object()
+    if with_nodes { out.push("nodes", .List { items: walk.output }) }
+    out.push("report", report_value(report))
+    out.finish()
+}
+
+priv fn scan_artifact(request: std.json.Value) -> std.json.Value fails { Failure } {
+    check_keys(request, ["protocol", "op", "files"])?
+    let files = decode_files(request)?
+    let out = std.json.object()
+    out.push("report", report_value(scan_all(files, patterns()?)))
+    out.finish()
+}
+
+priv fn hash_operation(request: std.json.Value) -> std.json.Value fails { Failure } {
+    check_keys(request, ["protocol", "op", "text"])?
+    let content = bounded_text(request, MAX_BYTES)?
+    let out = std.json.object()
+    out.push("digest", text(hash_safe_text(content)))
+    out.finish()
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Failure } {
+    if input.len() > MAX_BYTES { fail budget("credential safety request budget exceeded") }
+    let .Some(request) = parse_request(input) else { fail invalid("credential safety request is not valid JSON") }
+    if !request.is_object() { fail invalid("credential safety request must be an object") }
+    let protocol = if request.get_view("protocol") is .Some(value) { value.as_str() ?? "" } else { "" }
+    if protocol != PROTOCOL { fail invalid("credential safety protocol mismatch") }
+    match string(request, "op")? {
+        "sanitize_text" => text_operation(request)?,
+        "sanitize_json_value" => sanitize_nodes(request, true)?,
+        "report_from_json" => sanitize_nodes(request, false)?,
+        "scan_artifact" => scan_artifact(request)?,
+        "hash_safe_text" => hash_operation(request)?,
+        _ => fail invalid("credential safety operation is unsupported"),
+    }
+}
+
+priv fn answer(input: [u8]) -> std.json.Value {
+    let result = dispatch(input) catch {
+        Failure { code, message } => {
+            let out = envelope("error")
+            out.push("code", text(code))
+            out.push("message", text(message))
+            return out.finish()
+        }
+    }
+    let out = envelope("ok")
+    out.push("result", result)
+    out.finish()
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(answer(input).encode())
+    out
+}

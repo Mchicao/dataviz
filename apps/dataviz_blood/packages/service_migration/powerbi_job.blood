@@ -1,0 +1,217 @@
+namespace dv.service_migration
+
+priv const REPLACED_SECURITY_NOTE: str = "source security role "
+
+@derive(Copy, Eq)
+pub struct PowerBiLimits {
+    pub max_source_bytes: u64 = 1073741824
+    pub max_archive_files: u64 = 20000
+    pub max_expanded_bytes: u64 = 2147483648
+    pub hydration: HydrationLimits = HydrationLimits {}
+}
+
+pub fn PowerBiLimits.validate(limits: PowerBiLimits) fails { dv.service_core.ServiceError } {
+    if limits.max_source_bytes == 0 || limits.max_archive_files == 0 || limits.max_expanded_bytes == 0 {
+        fail dv.service_core.ServiceError.bad_request("Power BI migration limits must be positive")
+    }
+}
+
+priv fn import_uploaded(source: str, extension: str, workspace: str, output_dir: str, limits: PowerBiLimits) -> ImportedSource
+    needs { ArchiveReader, ArtifactPaths, PbixImporter, ProjectReader, SourceDiagnosis, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    let archive = ArchiveLimits { max_files: limits.max_archive_files, max_expanded_bytes: limits.max_expanded_bytes }
+    if extension != ".pbix" { return import_power_bi_source(source, extension, workspace, archive)? }
+    let import = PbixImporter.import_pbix_with_security(source, workspace, archive, limits.hydration, output_dir) catch {
+        failure => fail pbix_failure(failure)
+    }
+    ImportedSource { import, model_cache: .None }
+}
+
+priv fn hydration_error(failure: HydrationFailure) -> dv.service_core.ServiceError {
+    match failure {
+        .DecoderUnavailable => embedded_m_decoder_failed(),
+        .Service { error } => error.clone(),
+    }
+}
+
+priv fn hydrate(document: SourceAst, model_cache: Option<str>, output_dir: str, limits: HydrationLimits) -> PowerBiHydration needs { PowerBiDatasetHydrator } fails { dv.service_core.ServiceError } {
+    let hydration = PowerBiDatasetHydrator.hydrate_powerbi_datasets(document, limits, output_dir) catch { failure => fail hydration_error(failure) }
+    PowerBiDatasetHydrator.hydrate_pbip_model_cache(document, model_cache, hydration, limits, output_dir) catch { failure => fail hydration_error(failure) }
+}
+
+priv fn with_page_titles(plan: std.json.Value, presentation: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let titles = empty_object()
+    for page in items_of(presentation, "pages") {
+        let title = text_of(page, "display_name")
+        if title.is_empty() { title = text_of(page, "name") }
+        titles = with_member(titles, text_of(page, "page_id"), json_text(title))
+    }
+    let metadata = if has_member(plan, "metadata") { member(plan, "metadata") } else { empty_object() }
+    if !plan.is_object() || !metadata.is_object() { fail internal("render plan metadata must be an object") }
+    let extended = with_member(with_member(metadata, "origin", json_text("power_bi")), "page_titles", move titles)
+    with_member(plan, "metadata", move extended)
+}
+
+priv struct ReportRuntime {
+    render_plan: std.json.Value
+    results: std.json.Value
+    serving: std.json.Value
+    datasets: std.BTreeMap<str, MaterializedDataset>
+}
+
+priv fn lacks_decoder(hydration: PowerBiHydration) -> bool {
+    for found in hydration.sources {
+        if found.state.reason == .Some("decoder_not_configured") { return true }
+    }
+    false
+}
+
+priv fn report_runtime(compilation: PowerBiCompilation, hydration: PowerBiHydration, vertipaq: bool) -> ReportRuntime
+    needs { RuntimeResultsMaterializer, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { dv.service_core.ServiceError } {
+    let outcome = if hydration.datasets.is_empty() {
+        let results = unmaterialized_runtime(compilation.render_plan, compilation.semantic_model, lacks_decoder(hydration))
+        RuntimeOutcome { render_plan: compilation.render_plan.clone(), results }
+    } else {
+        hydrated_runtime(compilation, hydration)?
+    }
+    ReportRuntime {
+        render_plan: outcome.render_plan.clone(),
+        results: outcome.results.clone(),
+        serving: powerbi_serving(hydration, outcome.results, vertipaq),
+        datasets: hydration.datasets.clone(),
+    }
+}
+
+priv fn left_out_notes(metadata: std.json.Value) -> Vec<str> {
+    let kinds: Vec<(str, str, str)> = [
+        ("calculation_groups", "calculation groups", "Measures that use them are unavailable, and slicers or filters on them do not change the other visuals."),
+        ("visual_calculations", "visual calculations", "Their visuals show the other fields."),
+    ]
+    let out: Vec<str> = []
+    for (key, what, effect) in kinds {
+        let names = [name.as_str() ?? "" for name in items_of(metadata, key)]
+        if !names.is_empty() { out.push("Not migrated from Power BI: $what (${listed_names(names)}${and_more(names)}). $effect") }
+    }
+    out
+}
+
+priv fn import_diagnostics(notes: Vec<str>, left_out: Vec<str>, results: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for note in left_out { out.push(warning("POWER_BI_IMPORT_NOTE", note)) }
+    for note in notes {
+        if !note.starts_with(REPLACED_SECURITY_NOTE) { out.push(warning("POWER_BI_IMPORT_NOTE", note)) }
+    }
+    for found in items_of(results, "diagnostics") { out.push(found.clone()) }
+    out
+}
+
+priv fn staged_step(count: u64) -> std.json.Value { with_member(step("staged"), "artifact_count", json_count(count)) }
+
+priv fn resumed_cache(run: JobRun) -> std.json.Value {
+    let out = Members.new()
+    out.push("kind", json_text("idempotency_result"))
+    out.push("resumed", json_flag(run.resume.is_some()))
+    out.finish()
+}
+
+pub fn handle_powerbi(run: JobRun, limits: PowerBiLimits) -> JobCompletion
+    needs {
+        ArchiveReader, ArtifactPaths, CheckpointWriter, DaxLowering, ObjectStore, PbixImporter, PowerBiDatasetHydrator, PowerBiRenderPlanCompiler,
+        ProjectReader, RuntimeResultsMaterializer, SourceDiagnosis, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random
+    }
+    fails { LeaseLost, dv.service_core.ServiceError } {
+    limits.validate()?
+    let job = run.job.clone()
+    let key = validate_migration_source(job.tenant_id, job.project_id, member(run.input, "source_key"), member(run.input, "source_actor_id"))?
+    let source_name = input_text(run.input, "source_name")
+    let extension = powerbi_suffix(source_name)?
+    let workspace = temporary_directory("dataviz-job-")?
+    defer discard_directory(workspace)
+    let source = join_path(workspace, "source$extension")
+    download_source(key, source, limits.max_source_bytes)?
+    let imported = import_uploaded(source, extension, workspace, run.dataset_dir, limits)?
+    let document = imported.import.source_ast.clone()
+    document.name_after(source_name)
+    let layout_only = text_of(document.metadata, "mode") == "layout_only"
+    CheckpointWriter.checkpoint(run, step("source_ast"))?
+    let images = resolve_images(mut document, source)?
+    let compilation = PowerBiRenderPlanCompiler.compile_native(document, compile_powerbi_ast(document)?)?
+    CheckpointWriter.checkpoint(run, step("neutral_ir"))?
+    let security_plan = powerbi_security_plan(document, compilation.semantic_model)
+    if document.has_untranslated_security() && security_plan.is_empty() && !layout_only { fail source_security_policy_unsupported() }
+    let runtime = if layout_only {
+        let served = layout_only_runtime(compilation.render_plan)?
+        ReportRuntime {
+            render_plan: compilation.render_plan.clone(),
+            results: served.results.clone(),
+            serving: served.serving.clone(),
+            datasets: std.BTreeMap.new<str, MaterializedDataset>(),
+        }
+    } else {
+        let hydration = imported.import.hydration.clone() ?? hydrate(document, imported.model_cache, run.dataset_dir, limits.hydration)?
+        report_runtime(compilation, hydration, extension == ".pbix")?
+    }
+    let secured = apply_security(security_plan, compilation.semantic_model)?
+    let results = if secured.outcome.is_active() { withhold_results(runtime.results)? } else { runtime.results.clone() }
+    results = report_diagnostics(results, secured.outcome.diagnostics)?
+    let sources = powerbi_sources(document, secured.model)
+    let render_plan = if extension == ".pbix" { with_page_titles(runtime.render_plan, compilation.presentation_ir)? } else { runtime.render_plan.clone() }
+    CheckpointWriter.checkpoint(run, step("runtime_results"))?
+    let diagnostics = import_diagnostics(compilation.notes, left_out_notes(document.metadata), results)
+    let diagnostic_count = diagnostics.len()
+    let warnings = lasting(diagnostics)
+    let credential_scan = imported.import.credential_report.to_value()
+    let files: Vec<StagedFile> = [
+        StagedFile { path: "neutral/source_ast.json", content: document.to_json()? },
+        StagedFile { path: "neutral/semantic_model.json", content: sorted_json(secured.model, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/presentation_ir.json", content: sorted_json(compilation.presentation_ir, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/interaction_ir.json", content: sorted_json(compilation.interaction_ir, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/render_plan.json", content: sorted_json(render_plan, ASCII_JSON)? },
+        StagedFile { path: "neutral/runtime_results.json", content: sorted_json(results, ASCII_JSON)? },
+        StagedFile { path: "neutral/migration_diagnostics.json", content: sorted_json(json_list(move diagnostics), ASCII_JSON)? },
+        StagedFile { path: "neutral/security_scan.json", content: sorted_json(credential_scan, ASCII_JSON)? },
+    ]
+    let keys = stage_artifacts(job, files)?
+    CheckpointWriter.checkpoint(run, staged_step(keys.len()))?
+    let materialized = text_of(runtime.serving, "mode") == "extract"
+    let export_status = if materialized { "not_generated" } else if layout_only { "not_generated_layout_only" } else { "not_generated_external_data" }
+    let result = Members.new()
+    result.push("artifact_keys", json_texts(keys))
+    result.push("runtime_materialized", json_flag(materialized))
+    result.push("serving", runtime.serving.clone())
+    result.push("diagnostic_count", json_count(diagnostic_count))
+    result.push("export_status", json_text(export_status))
+    result.push("security", secured.outcome.summary())
+    result.push("sources", source_summary(sources))
+    result.push("warnings", move warnings)
+    result.push("cache", resumed_cache(run))
+    result.push("credential_scan", credential_scan.clone())
+    let materialization = VersionMaterialization {
+        render_plan,
+        runtime_results: results,
+        datasets: runtime.datasets.clone(),
+        semantic_model: secured.model.clone(),
+        presentation_ir: compilation.presentation_ir.clone(),
+        interaction_ir: compilation.interaction_ir.clone(),
+        credential_scan,
+        sources,
+    }
+    let completion = VersionJobCompletion { images: referenced_images(images, compilation.presentation_ir), result: result.finish(), materialization }
+    JobCompletion.Version { completion }
+}
+
+test "calculations that were left out are named" {
+    assert left_out_notes(empty_object()).is_empty()
+    let found = left_out_notes(parse_json(r#"{"calculation_groups":["Time"],"visual_calculations":["Moving average"]}"#)?)
+    assert found == [
+        "Not migrated from Power BI: calculation groups (Time). Measures that use them are unavailable, and slicers or filters on them do not change the other visuals.",
+        "Not migrated from Power BI: visual calculations (Moving average). Their visuals show the other fields.",
+    ]
+}
+
+test "page titles extend the plan metadata" {
+    let presentation = parse_json(r#"{"pages":[{"page_id":"p1","name":"one","display_name":"First"},{"page_id":"p2","name":"two","display_name":""}]}"#)?
+    let plan = with_page_titles(parse_json(r#"{"metadata":{"kept":1}}"#)?, presentation)?
+    assert plan.encode() == r#"{"metadata":{"kept":1,"origin":"power_bi","page_titles":{"p1":"First","p2":"two"}}}"#
+}

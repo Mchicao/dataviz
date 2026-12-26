@@ -8,7 +8,7 @@ pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_JSON_NODES: usize = 1_500_000;
 pub const MAX_STRING: usize = 1024 * 1024;
 pub const MAX_ENTRIES: usize = 100_000;
-pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 524_288_000;
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 1_073_741_824;
 pub const DEFAULT_MAX_MEMBERS: usize = 10_000;
 pub const DEFAULT_MAX_TWB_BYTES: i64 = 67_108_864;
 pub const DEFAULT_MAX_FILE_BYTES: i64 = 524_288_000;
@@ -775,5 +775,5 @@ pub fn run(input: &[u8]) -> Vec<u8> {
         Ok(value) => value,
         Err(reason) => envelope("rejected", json!({"reason": reason})),
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
+    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }

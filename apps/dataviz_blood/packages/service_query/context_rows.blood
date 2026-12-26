@@ -1,0 +1,203 @@
+namespace dv.service_query
+
+priv struct Sorted {
+    key: str
+    other: Option<str>
+    raw: str
+    direction: str
+}
+
+priv fn ctx_rows(mut c: Compiler, table: Expression, terms: Vec<Term>) -> RowSet fails { dv.service_core.ServiceError } {
+    if table.kind == "field_ref" { return domain(mut c, [table.clone()], "", false, terms)? }
+    if table.kind != "modify" { fail unsupported() }
+    let n = table.children.len()
+    if table.name == "outer_context" && n == 1 {
+        let outer = step_outside(mut c)?
+        let rows = ctx_rows(mut c, table.children[0], outer.1)?
+        c.frame = .Some(outer.0)
+        return rows
+    }
+    if table.name == "table_values" && n > 0 { return table_values(mut c, table, terms)? }
+    if table.name == "filter_values" && n == 2 {
+        let rows = ctx_rows(mut c, table.children[0], terms)?
+        let opened = open_frame(mut c, rows, terms)?
+        let check = ctx_render(mut c, table.children[1], opened.1)?
+        close_frame(mut c)
+        let alias = opened.0
+        return RowSet { sql: "SELECT r$alias.* FROM (${rows.sql}) r$alias WHERE $check", keys: rows.keys.clone(), given: rows.given }
+    }
+    if table.name == "top_values" && n > 2 { return top_values(mut c, table, terms)? }
+    fail unsupported()
+}
+
+priv fn table_values(mut c: Compiler, table: Expression, terms: Vec<Term>) -> RowSet fails { dv.service_core.ServiceError } {
+    let shape = table.op.clone()
+    let known = shape is "" | "all" | "selected"
+    if table.entity.is_empty() {
+        if table.distinct {
+            shape = match shape {
+                "" => "distinct",
+                "all" => "all_distinct",
+                _ => fail unsupported(),
+            }
+        } else if !known { fail unsupported() }
+        return domain(mut c, table.children, shape, false, terms)?
+    }
+    if table.entity == c.plan.owners[0] && known { return domain(mut c, table.children, shape, true, terms)? }
+    if shape != "" { fail unsupported() }
+    for field in table.children {
+        if !(alias_owner(c.plan, field.name) is .Some(owner) && c.plan.owners[owner] == table.entity) { fail unsupported() }
+    }
+    domain(mut c, table.children, "distinct", false, terms)?
+}
+
+priv fn top_values(mut c: Compiler, table: Expression, terms: Vec<Term>) -> RowSet fails { dv.service_core.ServiceError } {
+    let count = ctx_render(mut c, table.children[1], terms)?
+    let rows = ctx_rows(mut c, table.children[0], terms)?
+    let opened = open_frame(mut c, rows, terms)?
+    let alias = opened.0
+    let columns: Vec<str> = ["r$alias.*"]
+    let sorts: Vec<str> = []
+    let peers: Vec<str> = []
+    for i in 0..table.children.len() - 2 {
+        let order = sorted_by(mut c, table.children[i + 2], opened.1)?
+        if order.other.is_some() { fail unsupported() }
+        columns.push("${order.key} AS o$i,${order.raw} AS p$i")
+        sorts.push("o$i${order.direction}")
+        peers.push("o$i")
+    }
+    close_frame(mut c)
+    let rank = "rank() OVER (ORDER BY ${joined(sorts, ",")})"
+    let over = "OVER (PARTITION BY ${joined(peers, ",")})"
+    let mixed: Vec<str> = []
+    for i in 0..sorts.len() { mixed.push("count(p$i) $over BETWEEN 1 AND count(*) $over-1") }
+    let names: Vec<str> = []
+    for i in 0..rows.keys.len() { names.push("x$i") }
+    RowSet {
+        sql: "SELECT ${joined(names, ",")} FROM (SELECT ${joined(columns, ",")} FROM (${rows.sql}) r$alias) QUALIFY CASE WHEN $rank>coalesce($count,0) THEN FALSE WHEN $rank+count(*) $over-1>coalesce($count,0) AND (${joined(mixed, " OR ")}) THEN error('Tied rows mix blanks and zeros') ELSE TRUE END",
+        keys: rows.keys.clone(), given: rows.given,
+    }
+}
+
+priv fn domain_owner(plan: Plan, owners: [u64], base: bool) -> Option<u64> fails { dv.service_core.ServiceError } {
+    let within = true
+    let plain = true
+    for owner in owners {
+        let detached = plan.detached.contains(owner)
+        within = within && !detached
+        plain = plain && !detached && !is_standalone(plan.steps, owner)
+    }
+    if plain || (base && within) { return .None }
+    if owners.len() != 1 || base { fail unsupported() }
+    .Some(owners[0])
+}
+
+priv fn domain(mut c: Compiler, fields: Vec<Expression>, shape: str, base: bool, terms: Vec<Term>) -> RowSet fails { dv.service_core.ServiceError } {
+    let keys: Vec<str> = []
+    for field in fields {
+        if field.kind != "field_ref" { fail unsupported() }
+        keys.push(field.name.clone())
+    }
+    if shape == "selected" && c.frame.is_some() { fail unsupported() }
+    let given = match shape {
+        "all" | "all_distinct" => [],
+        "selected" => c.filtered.clone(),
+        _ => terms.clone(),
+    }
+    let owners: Vec<u64> = []
+    for key in keys {
+        let .Some(owner) = alias_owner(c.plan, key) else { fail unsupported() }
+        if !owners.contains(owner) { owners.push(owner) }
+    }
+    let chosen = domain_owner(c.plan, owners, base)?
+    let columns: Vec<str> = []
+    let missing: Vec<str> = []
+    for i in 0..keys.len() {
+        let column = ident(keys[i])?
+        columns.push("$column AS x$i")
+        missing.push("$column IS NULL")
+    }
+    let shown = joined(columns, ",")
+    let where = conditions(c.plan, given, chosen)?
+    let sql = match chosen {
+        .None => "SELECT DISTINCT $shown FROM __secured$where",
+        .Some(owner) => if c.plan.detached.contains(owner) || shape is "distinct" | "all_distinct" {
+            "SELECT DISTINCT $shown FROM dimension_$owner$where"
+        } else {
+            let link = if where.is_empty() { " WHERE " } else { " AND " }
+            "SELECT $shown FROM dimension_$owner$where UNION SELECT $shown FROM __secured$where$link${joined(missing, " AND ")}"
+        },
+    }
+    RowSet { sql, keys, given: !(shape is "all" | "all_distinct" | "selected") }
+}
+
+priv fn compared(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let value = ctx_render(mut c, e, terms)?
+    let .Some(kind) = kind_of(c.sql, e) else { fail unsupported() }
+    match kind {
+        .Float64 => steady(value),
+        .Int64 | .Decimal => value,
+        _ => fail unsupported(),
+    }
+}
+
+priv fn score(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } { "coalesce(${compared(mut c, e, terms)?},0)" }
+
+priv fn sorted_by(mut c: Compiler, order: Expression, terms: Vec<Term>) -> Sorted fails { dv.service_core.ServiceError } {
+    let descending = order.kind == "modify" && order.name == "descending" && order.children.len() == 1
+    let value = if descending { order.children[0].clone() } else { order.clone() }
+    let direction = if descending { " DESC" } else { "" }
+    let raw = ctx_render(mut c, value, terms)?
+    let .Some(kind) = kind_of(c.sql, value) else { fail unsupported() }
+    let other: Option<str> = .None
+    let key = match kind {
+        .String => {
+            let pair = collated(mut c.b, "coalesce($raw,'')")?
+            other = .Some(pair.1.clone())
+            pair.0.clone()
+        }
+        .Boolean => "coalesce($raw,FALSE)",
+        .Date | .Timestamp => "coalesce($raw,CAST('1899-12-30' AS DATE))",
+        _ => score(mut c, value, terms)?,
+    }
+    Sorted { key, other, raw, direction }
+}
+
+priv fn aggregated_text(separator: str, sorts: [str]) -> str {
+    let order = if sorts.is_empty() { "" } else { " ORDER BY ${joined(sorts, ",")}" }
+    "string_agg(t,'$separator'$order)"
+}
+
+priv fn join_values(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let .Some(given) = words_at(e, 2) else { fail unsupported() }
+    if given.contains("\0") { fail unsupported() }
+    let separator = given.replace("'", "''")
+    let rows = ctx_rows(mut c, e.children[1], terms)?
+    let opened = open_frame(mut c, rows, terms)?
+    let columns: Vec<str> = ["coalesce(${ctx_render(mut c, e.children[0], opened.1)?},'') AS t"]
+    let keys: Vec<str> = []
+    let sorts: Vec<str> = []
+    let others: Vec<str> = []
+    let undefined: Vec<str> = []
+    let differs = false
+    for i in 0..e.children.len() - 3 {
+        let order = sorted_by(mut c, e.children[i + 3], opened.1)?
+        columns.push("${order.key} AS o$i")
+        keys.push("k$i:=o$i")
+        sorts.push("o$i${order.direction}")
+        if order.other is .Some(other) {
+            columns.push("$other AS u$i")
+            others.push("u$i${order.direction}")
+            undefined.push("count(o$i)<count(*)")
+            differs = true
+        } else {
+            others.push("o$i${order.direction}")
+        }
+    }
+    close_frame(mut c)
+    let whole = aggregated_text(separator, sorts)
+    undefined.push(if keys.is_empty() { "count(*)>1" } else { "count(*)>count(DISTINCT struct_pack(${joined(keys, ",")}))" })
+    if differs { undefined.push("$whole IS DISTINCT FROM ${aggregated_text(separator, others)}") }
+    let packed = lift(mut c, "(SELECT struct_pack(t:=$whole,tied:=${joined(undefined, " OR ")}) FROM (SELECT ${joined(columns, ",")} FROM (${rows.sql}) r${opened.0}))")
+    "list_extract(list_transform([$packed],lambda v: CASE WHEN v.tied THEN error('Concatenated values have no defined order') ELSE v.t END),1)"
+}

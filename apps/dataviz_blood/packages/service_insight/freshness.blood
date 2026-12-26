@@ -1,0 +1,105 @@
+namespace dv.service_insight
+
+pub const SOURCE_VALIDITY_SECONDS: i64 = 86400
+
+@derive(Eq)
+pub struct SourceObservation {
+    pub version_id: str
+    pub datasource: str
+    pub checked_at: Instant
+    pub valid_until: Instant
+    pub source_updated_at: Option<Instant> = .None
+}
+
+pub fn SourceObservation.materialized(version_id: str, datasource: str, checked_at: Instant) -> SourceObservation {
+    SourceObservation {
+        version_id: version_id.clone(), datasource: datasource.clone(), checked_at, valid_until: checked_at.plus_seconds(SOURCE_VALIDITY_SECONDS),
+    }
+}
+
+pub fn SourceObservation.validate(observation: SourceObservation) fails { dv.service_core.ServiceError } {
+    if !observation.checked_at.is_before(observation.valid_until) { fail bad_request("La vigencia debe seguir a la comprobación del origen.") }
+    if observation.source_updated_at is .Some(updated) && observation.checked_at.is_before(updated) {
+        fail bad_request("El origen no puede declarar una actualización futura.")
+    }
+}
+
+pub fn SourceObservation.order_key(observation: SourceObservation) -> str { compact_stamp(observation.checked_at) }
+
+priv fn SourceObservation.to_value(observation: SourceObservation) -> std.json.Value {
+    let out = Record.new()
+    out.put("version_id", text_value(observation.version_id))
+    out.put("datasource", text_value(observation.datasource))
+    out.put("checked_at", zulu_value(observation.checked_at))
+    out.put("valid_until", zulu_value(observation.valid_until))
+    out.put("source_updated_at", optional_zulu(observation.source_updated_at))
+    out.finish()
+}
+
+priv fn observation_from(value: std.json.Value) -> SourceObservation fails { Shape } {
+    let start = Instant { seconds: 0, nanos: 0 }
+    let out = SourceObservation { version_id: "", datasource: "", checked_at: start, valid_until: start }
+    each_member(value, "SourceObservation", ["version_id", "datasource", "checked_at", "valid_until", "?source_updated_at"], true, { index, entry =>
+        match index {
+            0 => out.version_id = string_from(entry)?,
+            1 => out.datasource = string_from(entry)?,
+            2 => out.checked_at = instant_from(entry)?,
+            3 => out.valid_until = instant_from(entry)?,
+            _ => out.source_updated_at = optional_instant_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn stored_observation(bytes: [u8]) -> SourceObservation fails { dv.service_core.ServiceError } {
+    let broken = "Stored source observation is invalid."
+    let value = read_json(bytes) catch { _ => fail bad_request(broken) }
+    if is_repeated_struct(std.text.from_utf8_lossy(bytes)) { fail bad_request(broken) }
+    let out = observation_from(value) catch { Shape { .. } => fail bad_request(broken) }
+    out.validate()?
+    out
+}
+
+pub fn evaluate_freshness(observation: Option<SourceObservation>, now: Instant) -> FreshnessStatus {
+    let .Some(found) = observation else { return .Unknown }
+    if now.is_before(found.valid_until) { .Fresh } else { .Stale }
+}
+
+pub fn observation_name(datasource: str) -> str { "source-observation-${text_sha256(datasource)}.json" }
+
+pub fn record_observation(principal: dv.service_core.Principal, project_id: str, observation: SourceObservation) needs { Objects } fails { dv.service_core.ServiceError } {
+    observation.validate()?
+    let resource = version_resource(principal.tenant_id, project_id, observation.version_id)
+    let name = "${observation_name(observation.datasource)}-${observation.order_key()}"
+    let _ = put_artifact(principal, resource, name, std.bytes.of_str(observation.to_value().encode())) catch {
+        problem => {
+            if problem.status != 409 || problem.code != "ARTIFACT_IMMUTABLE" { fail problem }
+            let existing = stored_observation(get_artifact(principal, resource, name)?)?
+            if existing != observation { fail problem }
+            name
+        }
+    }
+}
+
+priv fn foreign_observation() -> dv.service_core.ServiceError { bad_request("Atestación ajena a la versión o al datasource.") }
+
+pub fn read_observation(principal: dv.service_core.Principal, project_id: str, version_id: str, datasource: str) -> Option<SourceObservation>
+    needs { Objects } fails { dv.service_core.ServiceError } {
+    let resource = version_resource(principal.tenant_id, project_id, version_id)
+    let base = observation_name(datasource)
+    let latest = latest_artifact(principal, resource, "$base-")?
+    let raw = get_artifact(principal, resource, latest ?? base) catch {
+        problem => if problem.status == 404 && latest.is_none() { return .None } else { fail problem }
+    }
+    let observation = stored_observation(raw)?
+    if observation.version_id != version_id || observation.datasource != datasource { fail foreign_observation() }
+    let .Some(latest_name) = latest else { return .Some(observation) }
+    if latest_name != "$base-${observation.order_key()}" { fail foreign_observation() }
+    let legacy_raw = get_artifact(principal, resource, base) catch {
+        problem => if problem.status == 404 { return .Some(observation) } else { fail problem }
+    }
+    let legacy = stored_observation(legacy_raw)?
+    if legacy.version_id != version_id || legacy.datasource != datasource { fail foreign_observation() }
+    if !legacy.checked_at.is_before(observation.checked_at) { return .Some(legacy) }
+    .Some(observation)
+}

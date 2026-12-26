@@ -1,0 +1,332 @@
+namespace dv.dataviz_worker
+
+priv const SECONDARY_DIMENSION: str = "dimension"
+priv const SECONDARY_MEASURE: str = "measure"
+priv const UNPLACED_LINK: str = "link"
+priv const UNLINKED: str = "unlinked"
+
+priv struct Sheet {
+    primary: str
+    is_disaggregated: bool
+    blended: std.BTreeSet<str>
+    dimensions: Vec<Placement>
+    measures: std.BTreeSet<str>
+    unavailable: Option<str>
+}
+
+priv struct AddedColumn {
+    owner: str
+    node: dv.service_migration.SourceNode
+}
+
+priv struct Lowering {
+    linker: Linker
+    blended: std.BTreeMap<str, std.BTreeSet<str>>
+    used: std.BTreeSet<str>
+    metrics: Vec<std.json.Value>
+    columns: Vec<AddedColumn>
+    made: std.BTreeMap<str, Option<str>>
+}
+
+priv struct Body {
+    expression: std.json.Value
+    data_type: str
+}
+
+priv fn Sheet.secondary(sheet: Sheet, reference: str) -> Option<Pill> {
+    let pill = pill_of(reference)?
+    if pill.source == sheet.primary || pill.source == "Parameters" { return .None }
+    .Some(pill)
+}
+
+priv fn Sheet.refuse(mut sheet: Sheet, reason: str) { if sheet.unavailable.is_none() { sheet.unavailable = .Some(reason.clone()) } }
+
+priv fn number_type(data_type: str) -> Option<str> {
+    if data_type == "integer" { return .Some("integer") }
+    if among(TEXT_TYPES, data_type) { .None } else { .Some("decimal") }
+}
+
+priv fn own_body(metric: std.json.Value) -> Option<Body> {
+    .Some(Body { expression: expression_of("measure_ref", text(metric, "name"), "", []), data_type: number_type(text(metric, "data_type"))? })
+}
+
+priv fn summarized(model: std.json.Value, pill: Pill, operation: str) -> Option<Body> {
+    if field_of(model, pill.source, pill.name) is .Some(found) {
+        let data_type = text(found, "data_type")
+        return .Some(Body { expression: expression_of("agg", operation, "", [column_ref(pill.source, pill.name, data_type)]), data_type })
+    }
+    let metric = metric_of(model, pill.source, pill.name)?
+    let body = field(metric, "expression")
+    let children = items(body, "children")
+    if is_kind(body, "agg") && children.len() == 1 && is_row_level(model, pill.source, children[0], 0) {
+        let renamed = with(body, "name", quoted(operation))
+        let owned = edit_fields(renamed, { read => with(read, "entity", quoted(pill.source)) })
+        return .Some(Body { expression: owned, data_type: text(metric, "data_type") })
+    }
+    if operation == "sum" { own_body(metric) } else { .None }
+}
+
+priv fn pill_body(model: std.json.Value, pill: Pill) -> Option<Body> {
+    if pill.prefixes.len() != 1 { return .None }
+    let prefix = pill.prefixes[0].clone()
+    let body = if prefix == "usr" {
+        own_body(metric_of(model, pill.source, pill.name)?)?
+    } else {
+        let operation = operation_of(prefix)?
+        let found = summarized(model, pill, operation)?
+        let data_type = match operation {
+            "count" | "count_distinct" => "integer",
+            "avg" | "median" => "decimal",
+            _ => number_type(found.data_type)?,
+        }
+        Body { expression: found.expression.clone(), data_type }
+    }
+    if is_aggregated(model, pill.source, body.expression, 0) { .Some(body) } else { .None }
+}
+
+priv fn Lowering.metric(mut l: Lowering, primary: str, reference: str, pill: Pill) -> Option<str> {
+    let key = "$primary\u{0}$reference"
+    if l.made.get_cloned(key) is .Some(known) { return known.clone() }
+    let made = l.build(primary, pill)
+    l.made.insert(key, made.clone())
+    made
+}
+
+priv fn Lowering.fresh_name(mut l: Lowering, base: str) -> str {
+    let name = base.clone()
+    let index: u64 = 1
+    while !l.used.insert(name.clone()) {
+        index += 1
+        name = "$base $index"
+    }
+    name
+}
+
+priv fn Lowering.is_taken(l: Lowering, primary: str, title: str) -> bool {
+    for known in columns_of(l.linker.document, primary) {
+        if known.title == title || known.name == title { return true }
+    }
+    for added in l.columns {
+        if added.owner == primary && is_text(added.node.attributes, "caption", title) { return true }
+    }
+    false
+}
+
+priv fn source_label(document: dv.service_migration.SourceAst, name: str) -> Option<str> {
+    for source in document.root.children {
+        if !is_blendable(source) || source.name != name { continue }
+        let caption = trimmed(filled_text(source.attributes, "caption"))
+        return .Some(if caption.is_empty() { source.name.clone() } else { caption })
+    }
+    .None
+}
+
+priv fn Lowering.build(mut l: Lowering, primary: str, pill: Pill) -> Option<str> {
+    let body = pill_body(l.linker.model, pill)?
+    let label = source_label(l.linker.document, pill.source)?
+    let found: Option<Column> = .None
+    for column in columns_of(l.linker.document, pill.source) {
+        if found.is_none() && column.name == pill.name { found = .Some(column.clone()) }
+    }
+    let column = found?
+    let prefix = pill.prefixes[0].clone()
+    let detail = if prefix is "usr" | "sum" { label } else { "$label, ${operation_of(prefix) ?? prefix}" }
+    let base = "${column.title} ($detail)"
+    for mark in ["[", "]", ":", "."] { base = std.text.replace(base, mark, " ") }
+    let name = l.fresh_name(base)
+    let is_taken = l.is_taken(primary, column.title)
+    let title = if is_taken { name.clone() } else { column.title.clone() }
+    let children: Vec<std.json.Value> = [body.expression.clone()]
+    for condition in link_conditions(mut l.linker, primary, pill.source) { children.push(condition.clone()) }
+    l.metrics.push(object([
+        ("name", quoted(name)),
+        ("expression", expression_of("modify", "blend", pill.source, children)),
+        ("entity", quoted(primary)),
+        ("data_type", quoted(body.data_type)),
+        ("format_string", quoted("")),
+        ("description", quoted(if is_taken { "" } else { title })),
+        ("hidden", flag(false)),
+    ]))
+    let entities = std.BTreeSet.new<str>()
+    entities.insert(pill.source.clone())
+    l.blended.insert(name.clone(), entities)
+    let origin = l.linker.document.root.children[column.source].children[column.at].clone()
+    let attributes = record()
+    put(mut attributes, "caption", quoted(title))
+    put(mut attributes, "role", quoted("measure"))
+    put(mut attributes, "datatype", quoted("real"))
+    let is_count = operation_of(prefix) is .Some(operation) && operation.starts_with("count")
+    if !is_count && has(origin.attributes, "default-format") { put(mut attributes, "default-format", field(origin.attributes, "default-format")) }
+    l.columns.push(AddedColumn {
+        owner: primary.clone(),
+        node: dv.service_migration.SourceNode {
+            node_id: "${origin.node_id}:$name",
+            kind: "field",
+            origin_kind: origin.origin_kind.clone(),
+            origin_tag: "column",
+            name: "[$name]",
+            attributes: finished(move attributes),
+            raw_payload: .None,
+            children: [],
+        },
+    })
+    .Some(name)
+}
+
+priv fn Lowering.note(l: Lowering, reference: str, mut sheet: Sheet) {
+    let .Some(metric) = metric_of(l.linker.model, sheet.primary, logical_field_name(reference)) else { return }
+    let .Some(entities) = l.blended.get_cloned(text(metric, "name")) else { return }
+    for entity in entities.to_vec_cloned() { sheet.blended.insert(entity.clone()) }
+}
+
+priv fn Lowering.lower(mut l: Lowering, reference: str, mut sheet: Sheet) -> Option<str> {
+    let .Some(pill) = sheet.secondary(reference) else {
+        l.note(reference, mut sheet)
+        return .None
+    }
+    if !is_measure_pill(pill) || sheet.is_disaggregated { return .None }
+    let name = l.metric(sheet.primary, reference, pill)?
+    sheet.blended.insert(pill.source.clone())
+    .Some("usr:$name:qk")
+}
+
+priv fn Lowering.place(mut l: Lowering, pills: std.json.Value, mut sheet: Sheet, is_grouped: bool) -> std.json.Value {
+    if !pills.is_array() { return pills.clone() }
+    let out: Vec<std.json.Value> = []
+    for item in elements(pills) {
+        let .Some(reference) = item.as_str() else {
+            out.push(item.clone())
+            continue
+        }
+        if l.lower(reference, mut sheet) is .Some(name) {
+            sheet.measures.insert(reference.clone())
+            out.push(quoted(name))
+            continue
+        }
+        out.push(item.clone())
+        if sheet.secondary(reference) is .Some(pill) {
+            sheet.refuse(if is_measure_pill(pill) { SECONDARY_MEASURE } else { SECONDARY_DIMENSION })
+        } else if is_grouped && split_first(reference, ":") is .Some(parts) && (parts.0 == "none" || parts.0 == "yr") {
+            sheet.dimensions.push(Placement { prefix: parts.0.clone(), name: logical_field_name(reference) })
+        }
+    }
+    listed(move out)
+}
+
+priv fn Lowering.list_measures(mut l: Lowering, pills: std.json.Value, mut sheet: Sheet) -> std.json.Value {
+    if !pills.is_array() { return pills.clone() }
+    let out: Vec<std.json.Value> = []
+    for item in elements(pills) {
+        let reference = item.as_str() ?? ""
+        if sheet.measures.contains(reference) && sheet.secondary(reference) is .Some(pill)
+            && metric_of(l.linker.model, pill.source, pill.name).is_none() { continue }
+        out.push(if l.lower(reference, mut sheet) is .Some(name) { quoted("[${sheet.primary}].[$name]") } else { item.clone() })
+    }
+    listed(move out)
+}
+
+priv fn Lowering.renamed(l: Lowering, owner: std.json.Value, key: str, primary: str) -> std.json.Value {
+    if !has(owner, key) { return owner.clone() }
+    if (l.made.get_cloned("$primary\u{0}${text(owner, key)}") ?? .None) is .Some(name) { return with(owner, key, quoted("[$primary].[usr:$name:qk]")) }
+    owner.clone()
+}
+
+priv fn Lowering.place_shelves(mut l: Lowering, mut node: dv.service_migration.SourceNode, mut sheet: Sheet) {
+    for key in ["rows", "columns", "unread_pills"] {
+        if !has(node.attributes, key) { continue }
+        node.attributes = with(node.attributes, key, l.place(field(node.attributes, key), mut sheet, key != "unread_pills"))
+    }
+    let encodings = field(node.attributes, "encodings")
+    if encodings.is_object() {
+        for key in names_of(encodings) { encodings = with(encodings, key, l.place(field(encodings, key), mut sheet, true)) }
+        node.attributes = with(node.attributes, "encodings", encodings)
+    }
+    if has(node.attributes, "measure_values") {
+        node.attributes = with(node.attributes, "measure_values", l.list_measures(field(node.attributes, "measure_values"), mut sheet))
+    }
+}
+
+priv fn Lowering.name_filters(mut l: Lowering, mut node: dv.service_migration.SourceNode, mut sheet: Sheet) {
+    for i in 0..node.children.len() {
+        if node.children[i].kind != "filter" || logical_field_name(node.children[i].name) != "Measure Names" { continue }
+        let attributes = node.children[i].attributes.clone()
+        node.children[i].attributes = mapped(attributes, "values", { item =>
+            let reference = item.as_str() ?? ""
+            if l.lower(reference, mut sheet) is .Some(name) {
+                quoted("[${sheet.primary}].[$name]")
+            } else {
+                if sheet.secondary(reference).is_some() { sheet.refuse(SECONDARY_MEASURE) }
+                item.clone()
+            }
+        })
+    }
+    node.attributes = mapped(node.attributes, "sorts", { sort =>
+        if l.lower(text(sort, "using"), mut sheet) is .Some(name) { with(sort, "using", quoted("[${sheet.primary}].[$name]")) } else { sort.clone() }
+    })
+}
+
+priv fn Lowering.sheet(mut l: Lowering, mut node: dv.service_migration.SourceNode) {
+    if !has(node.attributes, "blend") { return }
+    let blend = field(node.attributes, "blend")
+    let sheet = Sheet {
+        primary: text(blend, "primary"), is_disaggregated: node.has_truthy("disaggregated"), blended: std.BTreeSet.new<str>(), dimensions: [],
+        measures: std.BTreeSet.new<str>(), unavailable: .None,
+    }
+    l.place_shelves(mut node, mut sheet)
+    l.name_filters(mut node, mut sheet)
+    node.attributes = mapped(node.attributes, "formats", { format => l.renamed(format, "field", sheet.primary) })
+    for i in 0..node.children.len() {
+        if node.children[i].kind != "visual" { continue }
+        for axis in ["x-axis-name", "y-axis-name"] { node.children[i].attributes = l.renamed(node.children[i].attributes, axis, sheet.primary) }
+    }
+    for item in items(blend, "unplaced") {
+        let .Some(link) = pill_of(item.as_str() ?? "") else { continue }
+        if sheet.blended.contains(link.source) && !is_active_link(mut l.linker, sheet.primary, link, sheet.dimensions) { sheet.refuse(UNPLACED_LINK) }
+    }
+    for source in sheet.blended.to_vec_cloned() {
+        if !is_exact_link(mut l.linker, sheet.primary, source, sheet.dimensions) { sheet.refuse(UNLINKED) }
+    }
+    let sources: Vec<std.json.Value> = [quoted(sheet.primary)]
+    for item in items(node.attributes, "datasources") {
+        if item.as_str() == .Some("Parameters") { sources.push(item.clone()) }
+    }
+    node.attributes = with(node.attributes, "datasources", listed(sources))
+    node.attributes = with(node.attributes, "blended_sources", texts(sheet.blended.to_vec_cloned()))
+    if sheet.unavailable is .Some(reason) { node.attributes = with(node.attributes, "blend_unavailable", quoted(reason)) }
+}
+
+priv struct LoweredSheets {
+    document: dv.service_migration.SourceAst
+    model: std.json.Value
+}
+
+priv fn lower_sheets(document: dv.service_migration.SourceAst, model: std.json.Value) -> LoweredSheets {
+    let out = LoweredSheets { document: document.clone(), model: model.clone() }
+    let is_blended = false
+    for node in document.root.children { is_blended = is_blended || has(node.attributes, "blend") }
+    if !is_blended { return out }
+    let used = std.BTreeSet.new<str>()
+    each(model, "metrics", { item => let _ = used.insert(text(item, "name")) })
+    each(model, "parameters", { item => let _ = used.insert(text(item, "name")) })
+    each(model, "entities", { entity => each(entity, "fields", { item => let _ = used.insert(text(item, "name")) }) })
+    let l = Lowering {
+        linker: linker(document, model), blended: blended_metrics(model), used, metrics: [], columns: [],
+        made: std.BTreeMap.new<str, Option<str>>(),
+    }
+    for i in 0..out.document.root.children.len() {
+        if out.document.root.children[i].kind == "page" { l.sheet(mut out.document.root.children[i]) }
+    }
+    if field(model, "metrics").is_array() {
+        let metrics = items(model, "metrics")
+        for metric in l.metrics { metrics.push(metric.clone()) }
+        out.model = with(model, "metrics", listed(metrics))
+    }
+    for added in l.columns {
+        for i in 0..out.document.root.children.len() {
+            if out.document.root.children[i].kind != "datasource" || out.document.root.children[i].name != added.owner { continue }
+            out.document.root.children[i].children.push(added.node.clone())
+            break
+        }
+    }
+    out
+}

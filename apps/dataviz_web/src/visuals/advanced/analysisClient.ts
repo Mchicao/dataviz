@@ -9,13 +9,16 @@ export interface AnalysisTarget {
   readonly authToken?: string;
   readonly fetchImpl?: RuntimeFetch;
   readonly materializationToken?: string;
+  readonly authorDetails?: boolean;
 }
 
 export interface FieldRef { readonly name: string; readonly entity?: string }
 
 export type AnalysisRequest =
-  | { operation: 'key_influencers'; query: unknown; outcome: string; factors: string[]; count: string; target: AnalysisScalar;
-    alpha?: number; min_group?: number; max_depth?: number }
+  | ({ operation: 'key_influencers'; query: unknown; outcome: string; factors: string[]; count: string; min_group?: number } & (
+      | { target: AnalysisScalar; direction?: never; alpha?: number; max_depth?: number }
+      | { target: null; direction: 'increase' | 'decrease'; alpha?: never; max_depth?: never }
+    ))
   | { operation: 'decomposition'; query: unknown; value: string; mode: 'high' | 'low';
     candidates: { alias: string; field: FieldRef }[]; path: { field: FieldRef; value: AnalysisScalar }[] }
   | { operation: 'ask'; question: string; datasource: string; context?: QuestionContext | null };
@@ -23,15 +26,17 @@ export type AnalysisRequest =
 export type RequestAnalysis = (request: AnalysisRequest, signal: AbortSignal) => Promise<Record<string, unknown>>;
 
 export class AnalysisRequestError extends Error {
+  readonly detail?: string;
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  constructor(message: string, status?: number, detail?: string) {
     super(message);
     this.name = 'AnalysisRequestError';
     this.status = status;
+    this.detail = detail;
   }
 }
 
-export function analysisEndpointForRuntime(runtimeEndpoint: string): string {
+function analysisEndpointForRuntime(runtimeEndpoint: string): string {
   return runtimeEndpoint.replace(/\/runtime(?:[?#].*)?$/, '/analysis');
 }
 
@@ -48,7 +53,7 @@ export function requestAnalysis(target: AnalysisTarget, request: AnalysisRequest
     method: 'POST',
     signal,
     trustedApiBaseUrl: target.baseUrl,
-  }).pipe(Effect.mapError((error) => new AnalysisRequestError(error.message, error.status)))).then((body) => {
+  }).pipe(Effect.mapError((error) => new AnalysisRequestError(error.message, error.status, target.authorDetails ? error.errorDetail : undefined)))).then((body) => {
     if (!body || typeof body !== 'object' || Array.isArray(body) || (body as Record<string, unknown>).operation !== request.operation) {
       throw new AnalysisRequestError('invalid analysis response');
     }

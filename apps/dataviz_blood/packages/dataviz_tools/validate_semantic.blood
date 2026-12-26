@@ -1,0 +1,148 @@
+namespace dv.dataviz_tools
+
+priv const ORACLE_LABEL: str = "Semantic oracle"
+priv const ORACLE_FILE_BYTES: u64 = 16777216
+priv const ORACLE_PROTOCOL: str = "dataviz.semantic_oracle.v1"
+
+priv fn oracle_path_of(raw: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let absolute = lexical_absolute(raw)?
+    check_no_linked_ancestors(absolute, ORACLE_LABEL)?
+    canonical_path(absolute) catch { problem => fail io_failure(raw, problem) }
+}
+
+priv fn inside(root: str, candidate: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let .Some(parts) = strip_prefix(candidate, root) else { fail message("$ORACLE_LABEL input escapes its root directory.") }
+    let current = root.clone()
+    for part in parts {
+        current = join(current, part)
+        if is_link(current) { fail message("$ORACLE_LABEL input must not traverse links.") }
+    }
+    current
+}
+
+priv fn oracle_text_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(path, ORACLE_FILE_BYTES, ORACLE_LABEL)?
+    decode_utf8_strip_bom(raw.view_of(), ORACLE_LABEL)?
+}
+
+priv fn call_oracle(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let response = answer(dv.semantic_oracle.run(std.bytes.of_str(request.encode())), ORACLE_LABEL)?
+    if accepted(response) { return response }
+    let reason = reason_text(response)
+    if text_of(response, "class") is .Some(class) { fail raised(class, reason) }
+    fail message("$ORACLE_LABEL rejected: $reason")
+}
+
+priv fn semantic_data_dir(root: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let found: Vec<str> = []
+    for model in semantic_model_dirs(root)? {
+        let data = join(model, "Data")
+        if is_dir(data) { found.push(data) }
+    }
+    if found.len() != 1 {
+        fail raised("ValueError", "Se esperaba exactamente una carpeta *.SemanticModel/Data; se encontraron ${found.len()}")
+    }
+    found[0].clone()
+}
+
+priv struct TableSources {
+    files: Vec<str>
+    paths: Vec<str>
+    orders: Vec<std.json.Value>
+}
+
+priv fn TableSources.add(mut it: TableSources, tables_dir: str, name: str) needs { std.sys.Fs } fails { Failure } {
+    let candidates: Vec<str> = [join(tables_dir, "$name.tmdl")]
+    if is_dir(tables_dir) {
+        let extra: Vec<str> = []
+        for path in listed(tables_dir)? {
+            if extension(path) == .Some("tmdl") { extra.push(path.clone()) }
+        }
+        sort_paths(mut extra)
+        for path in extra { candidates.push(path.clone()) }
+    }
+    let seen: Vec<str> = []
+    let order: Vec<std.json.Value> = []
+    for raw in candidates {
+        let path = from_components(components(raw))
+        if seen.contains(path) { continue }
+        seen.push(path.clone())
+        if !is_file(path) { continue }
+        let position = it.paths.len()
+        for i in 0..it.paths.len() {
+            if it.paths[i] == path { position = i }
+        }
+        if position == it.paths.len() {
+            it.files.push(oracle_text_file(inside(tables_dir, path)?)?)
+            it.paths.push(path)
+        }
+        order.push(whole(position))
+    }
+    it.orders.push(list(order))
+}
+
+priv fn oracle_plan(oracle: str, manifest: std.json.Value) -> std.json.Value fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text(ORACLE_PROTOCOL))
+    request.push("op", text("plan"))
+    request.push("oracle", text(oracle))
+    request.push("manifest", manifest)
+    call_oracle(request.finish())?
+}
+
+priv fn count_executions(plan: std.json.Value) -> u64 fails { Failure } {
+    let planned = member(plan, "executions")
+    if !planned.is_array() { fail message("$ORACLE_LABEL plan missing executions.") }
+    let pending: u64 = 0
+    for item in items_of(planned) {
+        if !item.is_null() { pending += 1 }
+    }
+    if pending > 0 {
+        fail message("validate-semantic cannot execute $pending generated Python measure(s) from PythonMeasures/measures.py without the Python/pandas runtime; use scripts/validate_semantic_oracle.py.")
+    }
+    planned.len()
+}
+
+pub fn validate_semantic(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-semantic",
+        description: "Evalua medidas Python generadas contra resultados semanticos fijados.",
+        args: [
+            required_arg(["--oracle"], "Semantic oracle JSON path."),
+            required_arg(["--migration-root"], "Migration root directory."),
+            value_arg(["--report"], "Optional JSON report output path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let oracle_path = oracle_path_of(matches.text("--oracle"))?
+    let root = oracle_path_of(matches.text("--migration-root"))?
+    let oracle = oracle_text_file(oracle_path)?
+    let manifest: Result<str, Failure> = try {
+        oracle_text_file(inside(root, join(root, "PythonMeasures/measures.manifest.json"))?)?
+    }
+    let shown: std.json.Value = if manifest is .Ok(found) { text(found) } else { .Null }
+    let plan = oracle_plan(oracle, shown)?
+    let _ = manifest?
+    let executions = count_executions(plan)?
+    let data = inside(root, semantic_data_dir(root)?)?
+    let tables_dir = inside(root, join(parent(data) ?? "", "definition/tables"))?
+    let sources = TableSources { files: [], paths: [], orders: [] }
+    for table in items_of(member(plan, "daxTables")) { sources.add(tables_dir, table.as_str() ?? "")? }
+    let nulls: Vec<std.json.Value> = []
+    for _ in 0..executions { nulls.push(.Null) }
+    let request = std.json.object()
+    request.push("protocol", text(ORACLE_PROTOCOL))
+    request.push("op", text("report"))
+    request.push("oracle", text(oracle))
+    request.push("manifest", shown)
+    request.push("executions", list(nulls))
+    request.push("tables", list(sources.orders))
+    request.push("files", texts(sources.files))
+    request.push("oraclePath", text(oracle_path))
+    request.push("migrationRoot", text(root))
+    let response = call_oracle(request.finish())?
+    if !has(response, "report") { fail message("$ORACLE_LABEL response missing report.") }
+    let report = member(response, "report")
+    publish(report, matches.get("--report"))?
+    if member(report, "success").as_bool() == .Some(true) { 0 } else { 1 }
+}

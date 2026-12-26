@@ -1,0 +1,354 @@
+namespace dv.powerbi_compiler
+
+priv struct SortKey {
+    reference: str
+    direction: str
+    measure: Option<str>
+}
+
+priv struct PresBinding {
+    binding_id: str
+    field_name: str
+    role: str
+    format_string: Option<str>
+    sort_order: Option<str>
+    aggregation: Option<str>
+}
+
+priv struct PresVisual {
+    visual_id: str
+    intent: str
+    title: str
+    geometry: Geometry
+    bindings: Vec<PresBinding>
+    hidden_sorts: std.json.Value
+    properties: std.json.Value
+}
+
+priv struct RoleRef {
+    role: str
+    reference: str
+    aggregate: Option<str>
+}
+
+priv struct Geometry {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    z_index: str
+    hidden: bool
+}
+
+priv struct Spec {
+    name: str
+    kind: str
+    page: str
+    title: str
+    roles: Vec<RoleRef>
+    geometry: Geometry
+    revealed: bool
+    format_string: Option<str>
+}
+
+priv fn add_role(mut roles: Vec<RoleRef>, role: str, reference: str, aggregate: Option<str>) {
+    let key = role.clone()
+    let index: u64 = 1
+    while has_role(roles, key) {
+        index += 1
+        key = "${role}_$index"
+    }
+    roles.push(RoleRef { role: key, reference: reference.clone(), aggregate: aggregate.clone() })
+}
+
+priv fn has_role(roles: Vec<RoleRef>, role: str) -> bool {
+    for entry in roles { if entry.role == role { return true } }
+    false
+}
+
+priv fn geometry_members(geometry: Geometry) -> Members {
+    let out = members()
+    put(mut out, "x", float_json(geometry.x))
+    put(mut out, "y", float_json(geometry.y))
+    put(mut out, "width", float_json(geometry.width))
+    put(mut out, "height", float_json(geometry.height))
+    put(mut out, "z_index", number_json(geometry.z_index))
+    put_text(mut out, "layout_mode", "tiled")
+    out
+}
+
+priv fn presented_geometry(geometry: Geometry) -> std.json.Value {
+    let out = geometry_members(geometry)
+    put(mut out, "padding", list_json([float_json(0.0), float_json(0.0), float_json(0.0), float_json(0.0)]))
+    finish(move out)
+}
+
+priv fn position_number(source: std.json.Value, key: str) -> f64 fails { Fail } { as_float(at(source, [key.clone()]))? ?? 0.0 }
+
+priv fn placed_geometry(geometry: Geometry) -> std.json.Value {
+    let out = geometry_members(geometry)
+    if geometry.hidden { put_text(mut out, "visibility", "hidden") }
+    finish(move out)
+}
+
+priv fn is_undrawn(spec: Spec) -> bool { spec.geometry.hidden && !spec.revealed && spec.kind != "slicer" }
+
+priv fn read_geometry(raw: std.json.Value, hidden: bool) -> Geometry fails { Fail } {
+    let source = raw.clone()
+    let container = at(source, ["visual_container"])
+    if container.is_object() { source = container }
+    let position = at(source, ["position"])
+    if position.is_object() { source = position }
+    let depth: f64 = 0.0
+    for key in ["z", "zIndex", "tabOrder"] {
+        if has(source, key) {
+            depth = position_number(source, key)?
+            break
+        }
+    }
+    let truncated = std.f64.trunc(depth)
+    let z_index = if truncated <= 0.0 { "0" } else { trunc_int_text(truncated) }
+    let x = position_number(source, "x")?
+    let y = position_number(source, "y")?
+    let width = position_number(source, "width")?
+    Geometry { x, y, width, height: position_number(source, "height")?, z_index, hidden }
+}
+
+priv fn theme() -> std.json.Value {
+    let out = members()
+    put_text(mut out, "font_family", "Segoe UI, sans-serif")
+    put(mut out, "font_size_pt", float_json(10.0))
+    put_text(mut out, "primary_color", "#111827")
+    put_text(mut out, "background_color", "#FFFFFF")
+    put_text(mut out, "card_background_color", "#FFFFFF")
+    put_text(mut out, "text_color", "#1F2937")
+    put(mut out, "color_palette", text_list(["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"]))
+    put_text(mut out, "border_color", "#E5E7EB")
+    put(mut out, "border_width_px", float_json(0.0))
+    put(mut out, "border_radius_px", float_json(0.0))
+    put(mut out, "shadow_enabled", bool_json(false))
+    finish(move out)
+}
+
+priv fn accessibility() -> std.json.Value {
+    let out = members()
+    put_text(mut out, "alt_text", "")
+    put_text(mut out, "aria_label", "")
+    put(mut out, "tab_index", count_json(0))
+    put_text(mut out, "screen_reader_summary", "")
+    put(mut out, "high_contrast_aware", bool_json(true))
+    finish(move out)
+}
+
+priv fn first_format(bindings: Vec<PresBinding>) -> Option<str> {
+    for role in ["value", "y_axis", "label"] {
+        for binding in bindings {
+            if binding.role == role && binding.format_string.is_some() { return binding.format_string.clone() }
+        }
+    }
+    .None
+}
+
+priv fn visual_format(bindings: Vec<PresBinding>, kind: str, metric_names: std.BTreeMap<str, ()>) -> Option<str> {
+    if kind == "key_influencers" {
+        for binding in bindings { if binding.role == "value" { return binding.format_string.clone() } }
+        return .None
+    }
+    if kind == "card" || kind == "kpi" || kind == "decomposition_tree" { return first_format(bindings) }
+    if !shares_format(kind) { return .None }
+    let formats = std.BTreeMap.new<str, ()>()
+    let quantities = std.BTreeMap.new<(str, str), ()>()
+    let formatted = std.BTreeMap.new<(str, str), ()>()
+    for binding in bindings {
+        let aggregation = (binding.aggregation ?? "").clone()
+        let counted = aggregation == "count" || aggregation == "count_distinct"
+        let quantity = match aggregation {
+            "count" | "count_distinct" | "sum" | "avg" | "min" | "max" | "median" => true,
+            "" => metric_names.contains(binding.field_name),
+            _ => false,
+        }
+        if !quantity { continue }
+        let key = (binding.field_name.clone(), aggregation)
+        quantities.insert(key.clone(), ())
+        if !counted {
+            if binding.format_string is .Some(format) {
+                formats.insert(format.clone(), ())
+                formatted.insert(key, ())
+            }
+        }
+    }
+    if formats.len() != 1 || quantities.len() != formatted.len() { return .None }
+    .Some(formats.keys_cloned()[0].clone())
+}
+
+priv fn pbix_direction(item: std.json.Value) -> Option<str> {
+    let .Some(direction) = text_at(item, ["direction"]) else { return .None }
+    if direction == "asc" || direction == "desc" { .Some(direction) } else { .None }
+}
+
+priv fn role_base(role: str) -> str {
+    let .Some(parts) = rsplit_once(role, "_") else { return role.clone() }
+    if is_digits(parts.1) { parts.0.clone() } else { role.clone() }
+}
+
+priv fn stacks_measures(roles: Vec<RoleRef>, axis: str) -> bool {
+    let count: u64 = 0
+    for entry in roles {
+        if role_base(entry.role) == axis && (entry.reference.starts_with("measure:") || entry.aggregate.is_some()) { count += 1 }
+    }
+    count > 1
+}
+
+priv fn key_on(keys: Vec<SortKey>, reference: str) -> Option<SortKey> {
+    for key in keys { if key.reference == reference { return .Some(key.clone()) } }
+    .None
+}
+
+priv fn add_trend_sort(mut keys: Vec<SortKey>, roles: Vec<RoleRef>, measure: str, direction: str) {
+    for entry in roles {
+        if entry.role != "x_axis" || !entry.reference.starts_with("field:") { continue }
+        if key_on(keys, entry.reference).is_none() {
+            keys.push(SortKey { reference: entry.reference.clone(), direction: direction.clone(), measure: .Some("measure:$measure") })
+        }
+        return
+    }
+}
+
+priv fn pbix_sort_keys(order: std.json.Value, roles: Vec<RoleRef>) -> Option<Vec<SortKey>> {
+    if !order.is_array() { return .None }
+    let items = items_of(order)
+    let keys: Vec<SortKey> = []
+    for item in items {
+        let .Some(direction) = pbix_direction(item) else { return .None }
+        if text_at(item, ["measure"]) is .Some(measure) {
+            add_trend_sort(mut keys, roles, measure, direction)
+            continue
+        }
+        let .Some(index) = u64_of(at(item, ["index"])) else { return .None }
+        if index >= roles.len() { return .None }
+        let reference = roles[index].reference.clone()
+        for entry in roles { if entry.reference == reference && entry.aggregate != roles[index].aggregate { return .None } }
+        if key_on(keys, reference) is .Some(key) {
+            if key.measure.is_some() { continue }
+            return .None
+        }
+        keys.push(SortKey { reference, direction, measure: .None })
+    }
+    .Some(keys)
+}
+
+priv fn field_role(role: str) -> Option<str> {
+    if is_field_role(role) { return .Some(role.clone()) }
+    let .Some(parts) = rsplit_once(role, "_") else { return .None }
+    if is_digits(parts.1) && is_field_role(parts.0) { .Some(parts.0.clone()) } else { .None }
+}
+
+priv fn sort_position(keys: Vec<SortKey>, reference: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..keys.len() { if keys[i].reference == reference { found = .Some(i) } }
+    found
+}
+
+priv fn is_grouping(entry: RoleRef) -> bool { entry.reference.starts_with("field:") && entry.aggregate.is_none() }
+
+priv fn ranks(index: Index, entry: RoleRef) -> bool { is_grouping(entry) && index.sortable.contains(entry.reference) }
+
+priv fn orders_axes(spec: Spec, index: Index) -> bool {
+    if spec.kind == "matrix" { return true }
+    for entry in spec.roles { if ranks(index, entry) { return true } }
+    false
+}
+
+priv fn presentation_visual(spec: Spec, pbir_type: str, sort_keys: Vec<SortKey>, index: Index) -> PresVisual fails { Fail } {
+    let ranked: Vec<(u64, PresBinding)> = []
+    let hidden_sorts = members()
+    let used = std.BTreeMap.new<str, ()>()
+    let placed = std.BTreeMap.new<str, ()>()
+    for key in sort_keys { placed.insert(key.reference.clone(), ()) }
+    let arranged = !is_ai_visual(pbir_type)
+    let by_axis = arranged && sort_keys.is_empty() && orders_axes(spec, index)
+    for i in 0..spec.roles.len() {
+        let role = spec.roles[i].role.clone()
+        let reference = spec.roles[i].reference.clone()
+        let aggregation = spec.roles[i].aggregate.clone()
+        let .Some(neutral) = field_role(role) else { continue }
+        let field_name = after_colon(reference)
+        if field_name.is_empty() { fail value_error("field_name must be a non-empty string") }
+        let priority = sort_keys.len()
+        let sort_order: Option<str> = .None
+        let measure: Option<str> = .None
+        if !used.contains(reference) {
+            if sort_position(sort_keys, reference) is .Some(position) {
+                priority = position
+                sort_order = .Some(sort_keys[position].direction.clone())
+                measure = sort_keys[position].measure.clone()
+                used.insert(reference.clone(), ())
+            }
+        }
+        let binding_id = "${spec.name}::${role}_$i"
+        let on_axis = neutral == "x_axis" || neutral == "y_axis" || neutral == "row"
+        let documented = sort_keys.is_empty() && (role == "x_axis" || role == "column") && aggregation.is_none() && index.sort_columns.contains(reference)
+        let trailing = arranged && ranks(index, spec.roles[i]) || by_axis && on_axis && is_grouping(spec.roles[i])
+        if (documented || trailing) && !placed.contains(reference) {
+            placed.insert(reference.clone(), ())
+            sort_order = .Some("asc")
+            if !on_axis { priority += 1 }
+        }
+        if measure is .Some(target) {
+            put_text(mut hidden_sorts, binding_id, target)
+        } else if aggregation.is_none() {
+            if index.sort_columns.get_cloned(reference) is .Some(target) {
+                if sort_order.is_some() { put_text(mut hidden_sorts, binding_id, target) }
+            }
+        }
+        let format = index.metric_formats.get_cloned(reference) ?? ""
+        let format_string: Option<str> = if format.is_empty() { .None } else { .Some(format) }
+        ranked.push((priority, PresBinding { binding_id, field_name, role: neutral, format_string, sort_order, aggregation }))
+    }
+    let bindings: Vec<PresBinding> = []
+    for priority in 0..sort_keys.len() + 2 {
+        for entry in ranked { if entry.0 == priority { bindings.push(entry.1.clone()) } }
+    }
+    let hidden = finish(move hidden_sorts)
+    let properties = members()
+    if !pbir_type.is_empty() { put_text(mut properties, "pbir_visual_type", pbir_type) }
+    if hidden.len() > 0 { put(mut properties, "sort_by_columns", hidden.clone()) }
+    PresVisual {
+        visual_id: spec.name.clone(),
+        intent: intent_of(spec.kind) ?? "custom_visual",
+        title: spec.title.clone(),
+        geometry: spec.geometry.clone(),
+        bindings,
+        hidden_sorts: hidden,
+        properties: finish(move properties),
+    }
+}
+
+priv fn presentation_visual_json(visual: PresVisual, reason: Option<str>) -> std.json.Value {
+    let bindings: Vec<std.json.Value> = []
+    for binding in visual.bindings {
+        let entry = members()
+        put_text(mut entry, "binding_id", binding.binding_id)
+        put_text(mut entry, "field_name", binding.field_name)
+        put_text(mut entry, "role", binding.role)
+        put_option(mut entry, "aggregation", binding.aggregation)
+        put_option(mut entry, "format_string", binding.format_string)
+        put(mut entry, "display_name", .Null)
+        put_option(mut entry, "sort_order", binding.sort_order)
+        bindings.push(finish(move entry))
+    }
+    let properties = visual.properties.clone()
+    if reason is .Some(text) { set_member(mut properties, "query_unavailable_reason", text_json(text)) }
+    let out = members()
+    put_text(mut out, "visual_id", visual.visual_id)
+    put_text(mut out, "intent", visual.intent)
+    put_text(mut out, "title", visual.title)
+    put_text(mut out, "subtitle", "")
+    put(mut out, "geometry", presented_geometry(visual.geometry))
+    put(mut out, "bindings", list_json(move bindings))
+    put(mut out, "style", theme())
+    put(mut out, "accessibility", accessibility())
+    put(mut out, "is_visible", bool_json(!visual.geometry.hidden))
+    put(mut out, "properties", properties)
+    finish(move out)
+}

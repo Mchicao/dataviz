@@ -1,0 +1,39 @@
+namespace dv.semantic_authoring
+
+priv const EMPTY: str = "{}"
+
+priv fn reviewed(semantic: str, presentation: str) -> Vec<Advice> fails { std.json.Bad } {
+    review(std.json.Value.parse(semantic)?, std.json.Value.parse(presentation)?, std.json.Value.parse(EMPTY)?)
+}
+
+priv fn advice_codes(advice: Vec<Advice>) -> Vec<str> { [item.code.clone() for item in advice] }
+
+test "a blank or tidy model gets no advice" {
+    assert reviewed(EMPTY, EMPTY)?.is_empty()
+    let tidy = r#"{"entities":[{"name":"Sales","fields":[{"name":"Amount","data_type":"decimal","hidden":true},{"name":"OrderId","data_type":"integer","is_key":true,"description":"Order."},{"name":"Fiscal Year","data_type":"integer","description":"Starts in July."}]}],"metrics":[{"name":"Revenue","description":"Net of returns.","expression":{"kind":"agg","children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]}}]}"#
+    assert reviewed(tidy, r#"{"pages":[{"visuals":[{"bindings":[{"field_name":"Sales.Fiscal Year"}]}]}]}"#)?.is_empty()
+}
+
+test "each rule names what to fix" {
+    let semantic = r#"{"entities":[{"name":"Sales","fields":[{"name":"Amount","data_type":"decimal","description":"Net."},{"name":"Day","data_type":"date","description":"Order day."},{"name":"Calculation_102907","description":"Old","data_type":"string","hidden":true},{"name":"Raw","data_type":"string","description":"Raw."}]},{"name":"Returns","fields":[{"name":"Returned","data_type":"datetime","description":"Return time."},{"name":"Reason","data_type":"string"}]}],"metrics":[{"name":"Revenue","expression":{"kind":"raw","text":"SUM([Raw])"}},{"name":"Internal","hidden":true}]}"#
+    let advice = reviewed(semantic, r#"{"fields":["Sales.Amount","Day","Returned","Returns.Reason"]}"#)?
+    assert advice_codes(advice) == [
+        "ADVICE_UNUSED_COLUMNS", "ADVICE_NUMERIC_COLUMNS", "ADVICE_DATE_TABLE", "ADVICE_COLUMN_DESCRIPTIONS",
+        "ADVICE_MEASURE_DESCRIPTIONS",
+    ]
+    assert advice[0].message == "Columns that no visual, measure, filter or relationship uses (1): Sales.Old. Hide or remove them."
+    assert advice[1].message.contains("(1): Sales.Amount.")
+    assert advice[2].message.contains("(2): Sales, Returns.")
+    assert advice[3].message.contains("(1): Returns.Reason.")
+    assert advice[4].message.contains("(1): Revenue.")
+}
+
+test "a shared calendar settles the dates and long lists are shortened" {
+    let wide = std.text.join(["{\"name\":\"c$i\",\"data_type\":\"string\"}" for i in 0..8], ",")
+    let dated = "[{\"name\":\"Day\",\"data_type\":\"date\"}]"
+    let entities = "[{\"name\":\"Sales\",\"fields\":$dated},{\"name\":\"Returns\",\"fields\":$dated},{\"name\":\"Calendar\",\"fields\":[{\"name\":\"Date\",\"data_type\":\"date\",\"is_key\":true}]},{\"name\":\"Wide\",\"fields\":[$wide]}]"
+    let links = std.text.join(["{\"from_entity\":\"$table\",\"from_fields\":[\"Day\"],\"to_entity\":\"Calendar\",\"to_fields\":[\"Date\"]}" for table in ["Sales", "Returns"]], ",")
+    let advice = reviewed("{\"entities\":$entities,\"relationships\":[$links]}", EMPTY)?
+    assert advice_codes(advice) == ["ADVICE_UNUSED_COLUMNS", "ADVICE_COLUMN_DESCRIPTIONS"]
+    assert advice[0].message.contains("(8): Wide.c0, Wide.c1, Wide.c2, Wide.c3, Wide.c4 and 3 more.")
+}

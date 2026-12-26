@@ -1,0 +1,166 @@
+namespace dv.service_sources
+
+pub struct SaveScheduleParams {
+    pub project_id: str
+    pub profile_id: str
+    pub interval_seconds: i64
+    pub next_due_at: Option<dv.service_core.Moment>
+    pub enabled: bool
+    pub missed_run_policy: MissedRunPolicy
+    pub max_attempts: i64
+}
+
+pub fn save_refresh_schedule(principal: dv.service_core.Principal, params: SaveScheduleParams) -> TabularRefreshSchedule
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let now = dv.service_core.Moment.now()
+    authorize_tabular_refresh(principal, params.project_id, now)?
+    let profile = SourceDirectory.resolve(principal.tenant_id, params.project_id, principal.id, params.profile_id)?
+    if TabularRefreshRepository.project_head(principal.tenant_id, params.project_id)?.is_none() { fail dv.service_core.ServiceError.not_found("Project", params.project_id) }
+    let schedule = TabularRefreshSchedule {
+        tenant_id: principal.tenant_id.clone(),
+        id: uuid_v5_url("${principal.tenant_id}:${params.project_id}:${params.profile_id}"),
+        project_id: params.project_id.clone(),
+        profile_id: params.profile_id.clone(),
+        expected_source_id: profile.source_id()?,
+        principal_id: principal.id.clone(),
+        generation: simple_uuid()?,
+        interval_seconds: params.interval_seconds,
+        missed_run_policy: params.missed_run_policy,
+        max_attempts: params.max_attempts,
+        next_due_at: params.next_due_at ?? now,
+        enabled: params.enabled,
+        last_success_at: .None,
+        last_success_run_id: .None,
+        last_success_version_id: .None,
+        last_success_rows: .None,
+        last_failure_at: .None,
+        last_failure_code: .None,
+        last_failure_message: .None,
+        created_at: now,
+    }
+    schedule.validate()?
+    TabularRefreshRepository.upsert_schedule(schedule)?
+    schedule
+}
+
+pub fn get_refresh_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> needs { TabularRefreshRepository } fails { dv.service_core.ServiceError } {
+    TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
+}
+
+pub fn list_refresh_schedules(tenant_id: str, project_id: Option<str>) -> Vec<TabularRefreshSchedule> needs { TabularRefreshRepository } fails { dv.service_core.ServiceError } {
+    TabularRefreshRepository.list_schedules(tenant_id, project_id, 50)?
+}
+
+pub fn cancel_refresh_schedule(tenant_id: str, schedule_id: str, now: Option<dv.service_core.Moment>) -> Option<TabularRefreshSchedule>
+    needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let moment = now ?? dv.service_core.Moment.now()
+    let current = TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
+    while true {
+        let .Some(schedule) = current else { return .None }
+        if !schedule.enabled { break }
+        if TabularRefreshRepository.disable_schedule(tenant_id, schedule_id, schedule.generation, simple_uuid()?)? { break }
+        current = TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
+    }
+    for run in TabularRefreshRepository.list_runs(tenant_id, .Some(schedule_id.clone()), 200)? {
+        if run.status == .Pending || run.status == .Running { let _ = TabularRefreshRepository.cancel_run(tenant_id, run.id, moment)? }
+    }
+    TabularRefreshRepository.get_schedule(tenant_id, schedule_id)?
+}
+
+priv fn planned_run(tenant_id: str, schedule: TabularRefreshSchedule, plan: RefreshTickPlan, now: dv.service_core.Moment) -> TabularRefreshRun {
+    let run = TabularRefreshRun {
+        tenant_id: tenant_id.clone(),
+        id: refresh_run_id(tenant_id, schedule.id, plan.slot),
+        schedule_id: schedule.id.clone(),
+        project_id: schedule.project_id.clone(),
+        profile_id: schedule.profile_id.clone(),
+        generation: schedule.generation.clone(),
+        scheduled_for: plan.slot,
+        status: .Pending,
+        attempt: 0,
+        max_attempts: schedule.max_attempts,
+        next_attempt_at: now,
+        cancel_requested: false,
+        draft_version_id: .None,
+        source_rows: .None,
+        error_code: .None,
+        error_message: .None,
+        created_at: now,
+        started_at: .None,
+        finished_at: .None,
+    }
+    if plan.skip {
+        run.status = .Skipped
+        run.error_code = .Some("MISSED_WINDOW_SKIPPED")
+        run.error_message = .Some("Missed cadence window skipped by policy.")
+        run.finished_at = .Some(now)
+    }
+    run
+}
+
+pub fn enqueue_due_refreshes(tenant_id: str, as_of: Option<dv.service_core.Moment>, limit: u64) -> Vec<str>
+    needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    let now = as_of ?? dv.service_core.Moment.now()
+    let created: Vec<str> = []
+    for schedule in TabularRefreshRepository.due_schedules(tenant_id, now, limit)? {
+        let plan = plan_refresh_tick(schedule.next_due_at, schedule.interval_seconds, schedule.missed_run_policy, now)?
+        let run = planned_run(tenant_id, schedule, plan, now)
+        let stored: Result<InsertRunOutcome, dv.service_core.ServiceError> = try TabularRefreshRepository.insert_run(run)
+        if stored is .Err(problem) { dv.store_platform.log_internal(problem) }
+        let .Ok(outcome) = stored else { continue }
+        if outcome == .Coalesced { continue }
+        TabularRefreshRepository.advance_next_due(tenant_id, schedule.id, plan.next_due_at, schedule.generation, schedule.next_due_at)?
+        if outcome == .Inserted && !plan.skip { created.push(run.id.clone()) }
+    }
+    created
+}
+
+pub struct TabularRefreshPoller {
+    runner: TabularRefreshRunner
+    runs_per_poll: u64
+    enqueue_limit: u64
+}
+
+@derive(Copy, Eq)
+pub struct PollCounts {
+    pub enqueued: u64
+    pub executed: u64
+}
+
+pub fn TabularRefreshPoller.new(move runner: TabularRefreshRunner, runs_per_poll: u64, enqueue_limit: u64) -> TabularRefreshPoller fails { dv.service_core.ServiceError } {
+    if runs_per_poll < 1 || runs_per_poll > 5 { fail refused("runs_per_poll must stay within 1..5") }
+    if enqueue_limit < 1 || enqueue_limit > 100 { fail refused("enqueue_limit must stay within 1..100") }
+    TabularRefreshPoller { runner, runs_per_poll, enqueue_limit }
+}
+
+pub fn TabularRefreshPoller.poll(poller: TabularRefreshPoller, tenant_id: str) -> PollCounts
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, PrincipalResolver, TabularImportExecutor, std.sys.Clock, std.sys.Random, sql.Db, std.Log } {
+    let enqueued: u64 = 0
+    let ticked: Result<Vec<str>, dv.service_core.ServiceError> = try enqueue_due_refreshes(tenant_id, .None, poller.enqueue_limit)
+    match ticked {
+        .Ok(ids) => { enqueued = ids.len() }
+        .Err(problem) => {
+            dv.store_platform.log_internal(problem)
+            std.Log.error("tabular_refresh_tick_failed", [.Str("tenant_id", tenant_id), .Str("code", problem.code)])
+        }
+    }
+    let executed: u64 = 0
+    while executed < poller.runs_per_poll {
+        let ran: Result<Option<TabularRefreshRun>, dv.service_core.ServiceError> = try poller.runner.run_once(tenant_id)
+        match ran {
+            .Ok(found) => {
+                if found.is_none() { break }
+                executed += 1
+            }
+            .Err(problem) => {
+                dv.store_platform.log_internal(problem)
+                std.Log.error("tabular_refresh_poll_failed", [.Str("tenant_id", tenant_id), .Str("code", problem.code)])
+                break
+            }
+        }
+    }
+    if enqueued > 0 || executed > 0 {
+        std.Log.info("tabular_refresh_poll", [.Str("tenant_id", tenant_id), .Int("enqueued", enqueued.to_i64()), .Int("executed", executed.to_i64())])
+    }
+    PollCounts { enqueued, executed }
+}

@@ -1,0 +1,301 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_LOAD_MS: u64 = 150000
+
+priv const MAX_AUTH_PROBE_BYTES: u64 = 65536
+
+pub enum Payload {
+    Empty
+    Json { value: std.json.Value }
+    Csv { content: str }
+    File { data: Vec<u8> }
+}
+
+pub struct BackendCall {
+    pub method: str
+    pub token: str
+    pub segments: Vec<str>
+    pub query: Vec<(str, str)>
+    pub payload: Payload
+    pub idempotency_key: Option<str>
+    pub min_timeout_ms: u64
+    pub byte_limit: Option<u64>
+}
+
+impl std.Show for BackendCall {
+    fn show(x: Self, mut s: str) { s.push("BackendCall { method: ${x.method}, .. }") }
+}
+
+pub struct BackendReply {
+    pub status: u16
+    pub retry_after: Option<str>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum BackendFault {
+    Timeout
+    Unreachable
+    Transport
+    Redirect
+    TooLarge
+}
+
+pub service Backend {
+    fn send(call: BackendCall) -> BackendReply fails { BackendFault };
+    fn call_local(_name: str, _args: std.json.Value) -> LocalReply { .Refused { reason: "MCP_TOOL_NOT_ALLOWED" } }
+}
+
+@derive(Eq, Show)
+pub enum HttpAuthError {
+    InvalidToken
+    AccessDenied
+    RateLimited { retry_after: Option<str> }
+    ServiceUnavailable
+}
+
+pub fn backend_call(method: str, token: str, segments: Vec<str>) -> BackendCall {
+    BackendCall {
+        method: method.clone(),
+        token: token.clone(),
+        segments: segments.clone(),
+        query: [],
+        payload: .Empty,
+        idempotency_key: .None,
+        min_timeout_ms: 0,
+        byte_limit: .None,
+    }
+}
+
+priv fn fault_failure(fault: BackendFault) -> ToolFailure {
+    match fault {
+        .Timeout => failure("MCP_TIMEOUT", "Backend request timed out."),
+        .Unreachable => failure("MCP_SERVICE_UNAVAILABLE", "Backend service is unreachable."),
+        .Transport => failure("MCP_SERVICE_UNAVAILABLE", "Backend transport request failed."),
+        .Redirect => failure("MCP_SERVICE_UNAVAILABLE", "Backend returned a prohibited redirect."),
+        .TooLarge => failure("MCP_RESPONSE_TOO_LARGE", "Backend response exceeded byte budget."),
+    }
+}
+
+priv fn exchange(call: BackendCall) -> (u16, Option<std.json.Value>) needs { Backend } fails { ToolFailure } {
+    let reply = Backend.send(call) catch { problem => fail fault_failure(problem) }
+    let parsed: Option<std.json.Value> = if reply.body.is_empty() { .None } else { parse_json(reply.body.view_of()) }
+    (reply.status, parsed)
+}
+
+priv fn is_success(status: u16) -> bool { status >= 200 && status < 300 }
+
+pub fn fetch_unchecked(call: BackendCall) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let (status, parsed) = exchange(call)?
+    if !is_success(status) { fail map_http_error(status, parsed) }
+    let .Some(value) = parsed else { fail failure("MCP_INTERNAL_ERROR", "Backend returned an invalid JSON payload.") }
+    value
+}
+
+pub fn checked(value: std.json.Value, token: str) -> std.json.Value fails { ToolFailure } {
+    let redacted = redact_secret_descriptions(value, token)
+    assert_output_safe(redacted, token)?
+    redacted
+}
+
+pub fn fetch(call: BackendCall) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    checked(fetch_unchecked(call)?, call.token)?
+}
+
+pub fn get_json(token: str, segments: Vec<str>) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    fetch(backend_call("GET", token, segments))?
+}
+
+pub fn get_query(token: str, segments: Vec<str>, query: Vec<(str, str)>) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let call = backend_call("GET", token, segments)
+    call.query = query.clone()
+    fetch(call)?
+}
+
+pub fn get_raw(token: str, segments: Vec<str>) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    fetch_unchecked(backend_call("GET", token, segments))?
+}
+
+pub fn post_empty(token: str, segments: Vec<str>) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    fetch(backend_call("POST", token, segments))?
+}
+
+pub fn post_json(token: str, segments: Vec<str>, body: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let call = backend_call("POST", token, segments)
+    call.payload = .Json { value: body.clone() }
+    fetch(call)?
+}
+
+pub fn upload(token: str, segments: Vec<str>, name: str, move data: Vec<u8>) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let call = backend_call("POST", token, segments)
+    call.query = [("name", name.clone())]
+    call.payload = .File { data: move data }
+    fetch(call)?
+}
+
+priv fn is_idempotency_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 255 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b <= 0x20 || b >= 0x7f { return false }
+    }
+    true
+}
+
+pub fn submit_call(call: BackendCall, key: str) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    if !is_idempotency_key(key) { fail invalid_argument("Expected a printable idempotency key without spaces.") }
+    let sent = BackendCall {
+        method: call.method.clone(),
+        token: call.token.clone(),
+        segments: call.segments.clone(),
+        query: call.query.clone(),
+        payload: call.payload.clone(),
+        idempotency_key: .Some(key.clone()),
+        min_timeout_ms: call.min_timeout_ms,
+        byte_limit: call.byte_limit,
+    }
+    fetch(sent)?
+}
+
+pub fn submit(token: str, segments: Vec<str>, body: std.json.Value, key: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let call = backend_call("POST", token, segments)
+    call.payload = .Json { value: body.clone() }
+    submit_call(call, key)?
+}
+
+pub fn probe_status(token: str, segments: Vec<str>) -> u16 needs { Backend } fails { ToolFailure } {
+    let (status, _) = exchange(backend_call("GET", token, segments))?
+    status
+}
+
+pub fn verify_http_token(token: str) needs { Backend } fails { HttpAuthError } {
+    let call = backend_call("GET", token, ["api", "connectors"])
+    call.byte_limit = .Some(MAX_AUTH_PROBE_BYTES)
+    let reply = Backend.send(call) catch { _ => fail HttpAuthError.ServiceUnavailable }
+    match reply.status {
+        200 => {}
+        401 => fail HttpAuthError.InvalidToken,
+        403 => fail HttpAuthError.AccessDenied,
+        429 => {
+            let wait: Option<str> = match reply.retry_after {
+                .Some(raw) => sanitize_retry_after(raw),
+                .None => .None,
+            }
+            fail HttpAuthError.RateLimited { retry_after: wait }
+        }
+        _ => fail HttpAuthError.ServiceUnavailable,
+    }
+}
+
+pub fn sanitize_retry_after(raw: str) -> Option<str> {
+    let content = trimmed(raw)
+    let digits = if content.starts_with("+") { content[1..].clone() } else { content.clone() }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try std.text.parse_u64(digits)
+    let .Some(seconds) = parsed else { return .None }
+    if seconds > 3600 { return .None }
+    .Some("$seconds")
+}
+
+priv fn is_step_code(code: str) -> bool {
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if !(std.text.is_ascii_lower(b) || b == '_') { return false }
+    }
+    true
+}
+
+priv fn is_ascii(content: str) -> bool {
+    for i in 0..content.len() {
+        if content.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn failed_step(body: std.json.Value) -> Option<str> {
+    let .Some(step) = u64_member(body, "step_index") else { return .None }
+    let .Some(code) = text_member(body, "error") else { return .None }
+    if !is_step_code(code) { return .None }
+    let hint = match code {
+        "conversion_failed" =>
+            " A value does not fit the target type; dates must be YYYY-MM-DD, so replace partial values first.",
+        "invalid_step" => " Compare its fields with action=operations.",
+        _ => "",
+    }
+    let raw = text_member(body, "message") ?? ""
+    let reason = if raw.is_empty() || raw.len() > 160 || !is_ascii(raw) { "" } else { " $raw" }
+    .Some("steps[$step]: $code.$reason$hint")
+}
+
+priv fn safe_backend_detail(body: std.json.Value) -> Option<str> {
+    if failed_step(body) is .Some(step) { return .Some(step) }
+    let key = if has(body, "message") { "message" } else { "detail" }
+    let .Some(raw) = text_member(body, key) else { return .None }
+    let content = trimmed(raw)
+    if content.is_empty() || contains_sensitive_text(content) { return .None }
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        if b < 0x20 || b == 0x7f { return .None }
+    }
+    .Some(take_chars(content, 480))
+}
+
+priv fn with_detail(problem: ToolFailure, body: std.json.Value) -> ToolFailure {
+    let out = problem.clone()
+    if safe_backend_detail(body) is .Some(detail) { out.message = "${problem.message} Detail: $detail" }
+    out
+}
+
+pub fn map_http_error(status: u16, parsed: Option<std.json.Value>) -> ToolFailure {
+    let body: std.json.Value = match parsed {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+    let code = text_member(body, "error") ?? ""
+    match status {
+        401 => failure("MCP_AUTH_EXPIRED", "Authentication has expired or was rejected."),
+        403 => if code == "DATA_ROLE_REQUIRED" {
+            failure("DATA_ROLE_REQUIRED", "The rows are hidden because the viewer has no data role.")
+        } else {
+            access_denied()
+        },
+        404 => unavailable(),
+        409 => if code == "AUTHORING_VERSION_INVALID" {
+            failure("AUTHORING_VERSION_INVALID", "The requested version has no valid canonical snapshot.")
+        } else {
+            with_detail(
+                backend_failure("MCP_STATE_CONFLICT", "The request conflicts with the current durable state.", code),
+                body,
+            )
+        },
+        429 => failure("MCP_RATE_LIMITED", "Backend request rate limit exceeded."),
+        413 => failure("MCP_RESPONSE_TOO_LARGE", "Request or response exceeds budget."),
+        415 => backend_failure(
+            "MCP_INVALID_ARGUMENT",
+            "Unsupported file type. Upload twb, twbx, pbix, pbit or zip; for CSV use manage_data_sources action=create.",
+            code,
+        ),
+        400 => with_detail(
+            backend_failure("MCP_INVALID_ARGUMENT", "The backend rejected the request. Do not retry it unchanged.", code),
+            body,
+        ),
+        503 => match code {
+            "ANALYSIS_UNAVAILABLE" => failure("MCP_ANALYSIS_UNAVAILABLE", "Analysis is not configured."),
+            "ANALYSIS_AGENT_UNAVAILABLE" => failure(
+                "MCP_AGENT_UNAVAILABLE",
+                "Analysis agent is not configured. Use analysis_context and analysis_query instead.",
+            ),
+            "ENTERPRISE_KNOWLEDGE_UNAVAILABLE" => failure("MCP_KNOWLEDGE_UNAVAILABLE", "Knowledge search is not configured."),
+            "AUTHORING_READ_UNAVAILABLE" => failure("MCP_RESOURCE_UNAVAILABLE", "Bounded authoring reads are unavailable."),
+            _ => failure("MCP_SERVICE_UNAVAILABLE", "Backend service is temporarily unavailable."),
+        },
+        _ => backend_failure("MCP_INTERNAL_ERROR", "The MCP tool backend request failed.", code),
+    }
+}

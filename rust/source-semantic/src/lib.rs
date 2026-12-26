@@ -7,10 +7,11 @@ use std::fmt;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub const MAX_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_NODES: usize = 40_000;
-pub const MAX_DEPTH: usize = 48;
-pub const MAX_STRING: usize = 16_384;
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_NODES: usize = 4_000_000;
+pub const MAX_DEPTH: usize = 120;
+pub const MAX_NESTING: usize = 48;
+pub const MAX_STRING: usize = 262_144;
 const PROTOCOL: &str = "dataviz.source_semantic.v1";
 struct Pairs<'a>(Vec<(String, &'a RawValue)>);
 
@@ -153,7 +154,7 @@ fn array<'a>(value: &'a Value, key: &str, cap: usize) -> Result<&'a [Value]> {
     Ok(items)
 }
 fn tagged(value: &Value, depth: usize) -> Result<()> {
-    if depth > 24 {
+    if depth > MAX_NESTING {
         return Err("scalar depth".into());
     }
     let pair = value.as_array().ok_or("tagged scalar")?;
@@ -210,7 +211,7 @@ fn tagged(value: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 fn expression(value: &Value, depth: usize) -> Result<()> {
-    if depth > 24 {
+    if depth > MAX_NESTING {
         return Err("expression depth".into());
     }
     shape(
@@ -253,12 +254,12 @@ fn expression(value: &Value, depth: usize) -> Result<()> {
     {
         return Err("expression kind".into());
     }
-    for child in array(value, "children", 4096)? {
+    for child in array(value, "children", 65_536)? {
         expression(child, depth + 1)?;
     }
     let kind = text(value, "kind")?;
     let name = text(value, "name")?;
-    let count = array(value, "children", 4096)?.len();
+    let count = array(value, "children", 65_536)?.len();
     let tag = value["value"][0].as_str().ok_or("value tag")?;
     if ![
         "string", "integer", "decimal", "boolean", "date", "datetime", "time", "binary", "variant",
@@ -302,6 +303,7 @@ fn expression(value: &Value, depth: usize) -> Result<()> {
             "quarter",
             "date_add",
             "date_diff",
+            "date_trunc",
             "today",
             "now",
             "cast",
@@ -366,19 +368,60 @@ fn scalar(value: &Value, nullable: bool) -> bool {
         ["boolean", "integer", "decimal", "string"].contains(&tag) || (nullable && tag == "null")
     })
 }
-fn raw_set(value: &Value, depth: usize) -> Result<bool> {
+#[derive(Clone, Copy, PartialEq)]
+enum SetRule {
+    Listed,
+    AllButListed,
+    Everything,
+    Computed,
+}
+
+struct SetDefinition {
+    target: String,
+    members: Value,
+    rule: SetRule,
+}
+
+fn set_functions(value: &Value, depth: usize, found: &mut Vec<String>) -> Result<()> {
     if value.is_null() {
-        return Ok(false);
+        return Ok(());
     }
-    if depth > 24 {
+    if depth > MAX_NESTING {
         return Err("set depth".into());
     }
     shape(value, &["function", "children"])?;
-    let mut dynamic = text(value, "function")?.eq_ignore_ascii_case("end");
-    for child in array(value, "children", 4096)? {
-        dynamic |= raw_set(child, depth + 1)?;
+    let function = text(value, "function")?.to_lowercase();
+    if !function.is_empty() {
+        found.push(function);
     }
-    Ok(dynamic)
+    for child in array(value, "children", 65_536)? {
+        set_functions(child, depth + 1, found)?;
+    }
+    Ok(())
+}
+
+fn set_rule(value: &Value) -> Result<SetRule> {
+    let mut functions = Vec::new();
+    set_functions(value, 0, &mut functions)?;
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let listed = |rest: &[&str]| {
+        rest.iter()
+            .all(|function| matches!(*function, "member" | "union" | "empty-level"))
+    };
+    Ok(match functions.as_slice() {
+        ["level-members"] => SetRule::Everything,
+        ["except", "level-members", rest @ ..] if !rest.is_empty() && listed(rest) => {
+            SetRule::AllButListed
+        }
+        functions
+            if functions
+                .iter()
+                .any(|function| matches!(*function, "end" | "filter" | "except")) =>
+        {
+            SetRule::Computed
+        }
+        _ => SetRule::Listed,
+    })
 }
 fn validate(request: &Value) -> Result<()> {
     shape(request, &["protocol", "name", "datasources"])?;
@@ -388,12 +431,12 @@ fn validate(request: &Value) -> Result<()> {
     text(request, "name")?;
     let mut count = 0;
     let mut indices = HashSet::new();
-    for ds in array(request, "datasources", 128)? {
+    for ds in array(request, "datasources", 1024)? {
         shape(ds, &["name", "children"])?;
         text(ds, "name")?;
-        for child in array(ds, "children", 4096)? {
+        for child in array(ds, "children", 65_536)? {
             count += 1;
-            if count > 4096 {
+            if count > 262_144 {
                 return Err("source item bound".into());
             }
             shape(
@@ -431,7 +474,7 @@ fn validate(request: &Value) -> Result<()> {
             }
             tagged(&child["members"], 0)?;
             tagged(&child["default"], 0)?;
-            raw_set(&child["raw_set"], 0)?;
+            set_rule(&child["raw_set"])?;
             if !child["proof"].is_null() {
                 expression(&child["proof"], 0)?;
             }
@@ -449,7 +492,7 @@ impl Budget {
         Self {
             bytes: 0,
             nodes: 0,
-            deadline: Instant::now() + Duration::from_secs(3),
+            deadline: Instant::now() + Duration::from_secs(60),
         }
     }
     fn charge(&mut self, bytes: usize, nodes: usize) -> Result<()> {
@@ -465,7 +508,7 @@ impl Budget {
             .nodes
             .saturating_mul(512)
             .saturating_add(self.bytes.saturating_mul(8))
-            > 32 * 1024 * 1024
+            > 1536 * 1024 * 1024
         {
             return Err("output memory estimate".into());
         }
@@ -542,16 +585,28 @@ struct Types {
 }
 fn resolve_sets(
     value: &Value,
-    sets: &HashMap<String, (String, Value)>,
+    sets: &HashMap<String, SetDefinition>,
     budget: &mut Budget,
 ) -> Result<Value> {
     if text(value, "kind")? == "field_ref"
-        && let Some((target, members)) = sets.get(text(value, "name")?)
+        && text(value, "entity")?.is_empty()
+        && let Some(set) = sets.get(text(value, "name")?)
     {
-        budget.charge(512 + target.len() * 6, 8)?;
+        budget.charge(1024 + set.target.len() * 6, 16)?;
+        if set.rule == SetRule::Everything {
+            let mut result = expr("literal", "");
+            result["value"] = json!(["boolean", true]);
+            return Ok(result);
+        }
         let mut result = expr("set_membership", text(value, "name")?);
-        result["entity"] = json!(target);
-        result["value"] = budget.copy(members)?;
+        result["entity"] = json!(set.target);
+        result["value"] = budget.copy(&set.members)?;
+        if set.rule == SetRule::AllButListed {
+            let mut inverse = expr("unary", "");
+            inverse["op"] = json!("not");
+            inverse["children"] = json!([result]);
+            return Ok(inverse);
+        }
         return Ok(result);
     }
     budget.charge(32, 1)?;
@@ -564,24 +619,86 @@ fn resolve_sets(
     }
     let mut result = Value::Object(object);
     let mut children = Vec::new();
-    for child in array(value, "children", 4096)? {
+    for child in array(value, "children", 65_536)? {
         budget.charge(8, 0)?;
-        children.push(resolve_sets(child, sets, budget)?);
+        let resolved = resolve_sets(child, sets, budget)?;
+        let splits_nothing = text(value, "kind")? == "lod"
+            && !children.is_empty()
+            && text(&resolved, "kind")? == "literal";
+        if !splits_nothing {
+            children.push(resolved);
+        }
     }
     result["children"] = Value::Array(children);
     Ok(result)
 }
-fn finish(value: &mut Value, current: &str, types: &Types) -> Result<()> {
+fn allocate_metric_name(entity: &str, source: &str, used: &HashSet<String>) -> String {
+    if !used.contains(source) {
+        return source.to_owned();
+    }
+    let base = if entity.is_empty() {
+        source.to_owned()
+    } else {
+        format!("{entity}.{source}")
+    };
+    if !used.contains(&base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+struct MetricScope<'a> {
+    current: &'a str,
+    source: &'a str,
+    entity: Option<&'a HashMap<String, String>>,
+    metrics: &'a HashMap<String, HashMap<String, String>>,
+}
+fn finish_foreign(value: &mut Value, scope: &MetricScope<'_>, types: &Types) -> Result<()> {
+    let name = text(value, "name")?;
+    let entity = text(value, "entity")?;
+    let known = |items: &HashMap<String, HashMap<String, String>>| {
+        items.get(entity).and_then(|items| items.get(name)).cloned()
+    };
+    if let Some(data_type) = known(&types.entities) {
+        value["data_type"] = json!(data_type);
+    } else if let Some(target) = known(scope.metrics) {
+        let data_type = types.metrics.get(&target).cloned();
+        *value = expr("measure_ref", &target);
+        value["data_type"] = json!(data_type.as_deref().unwrap_or("unknown"));
+    }
+    Ok(())
+}
+fn finish(value: &mut Value, scope: &MetricScope<'_>, types: &Types) -> Result<()> {
     for child in value["children"]
         .as_array_mut()
         .ok_or("expression children")?
     {
-        finish(child, current, types)?;
+        finish(child, scope, types)?;
+    }
+    if text(value, "kind")? == "field_ref" && !text(value, "entity")?.is_empty() {
+        return finish_foreign(value, scope, types);
     }
     let name = text(value, "name")?.to_owned();
-    if text(value, "kind")? == "field_ref" && name != current && types.metrics.contains_key(&name) {
-        *value = expr("measure_ref", &name);
+    if text(value, "kind")? == "field_ref"
+        && name != scope.current
+        && (scope.source.is_empty() || name != scope.source)
+    {
+        let target = scope
+            .entity
+            .and_then(|metrics| metrics.get(&name))
+            .map(String::as_str)
+            .or_else(|| types.metrics.contains_key(&name).then_some(name.as_str()));
+        if let Some(target) = target.filter(|target| *target != scope.current) {
+            *value = expr("measure_ref", target);
+        }
     }
+    let name = text(value, "name")?.to_owned();
     if text(value, "data_type")? != "unknown" {
         return Ok(());
     }
@@ -634,14 +751,23 @@ fn finish(value: &mut Value, current: &str, types: &Types) -> Result<()> {
     value["data_type"] = json!(resolved);
     Ok(())
 }
+fn metric_exists(
+    metrics: &HashMap<String, HashMap<String, String>>,
+    entity: &str,
+    name: &str,
+) -> bool {
+    metrics
+        .get(entity)
+        .is_some_and(|items| items.contains_key(name))
+}
 pub fn compile(request: &Value) -> Result<Value> {
     validate(request)?;
     let mut budget = Budget::new();
     budget.charge(2048 + text(request, "name")?.len() * 6, 40)?;
     let mut field_types = HashMap::new();
     let mut sets = HashMap::new();
-    for ds in array(request, "datasources", 128)? {
-        for child in array(ds, "children", 4096)? {
+    for ds in array(request, "datasources", 1024)? {
+        for child in array(ds, "children", 65_536)? {
             let name = clean(text(child, "name")?).to_owned();
             if text(child, "kind")? == "field" {
                 field_types.insert(name.clone(), datatype(text(child, "datatype")?));
@@ -650,26 +776,35 @@ pub fn compile(request: &Value) -> Result<Value> {
                 && child["is_set"] == true
                 && child["security"] == false
             {
-                let members = if raw_set(&child["raw_set"], 0)? {
-                    json!(["null", null])
-                } else {
-                    budget.copy(&child["members"])?
+                let rule = set_rule(&child["raw_set"])?;
+                let members = match rule {
+                    SetRule::Computed | SetRule::Everything => json!(["null", null]),
+                    _ => budget.copy(&child["members"])?,
                 };
-                sets.insert(name, (text(child, "target")?.to_owned(), members));
+                sets.insert(
+                    name,
+                    SetDefinition {
+                        target: text(child, "target")?.to_owned(),
+                        members,
+                        rule,
+                    },
+                );
             }
         }
     }
     let mut entities = Vec::new();
     let mut metrics = Vec::new();
     let mut parameters = Vec::new();
-    let mut seen_metrics = HashSet::new();
+    let mut metric_sources = Vec::new();
+    let mut used_metric_names = HashSet::new();
+    let mut metrics_by_entity: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut seen_parameters = HashSet::new();
-    for ds in array(request, "datasources", 128)? {
+    for ds in array(request, "datasources", 1024)? {
         let entity = clean(text(ds, "name")?);
         budget.charge(512 + entity.len() * 6, 12)?;
         let mut fields = Vec::new();
         let mut has_calc = false;
-        for child in array(ds, "children", 4096)? {
+        for child in array(ds, "children", 65_536)? {
             let name = clean(text(child, "name")?);
             budget.charge(1024 + name.len() * 24 + entity.len() * 6, 40)?;
             let kind = text(child, "kind")?;
@@ -686,7 +821,7 @@ pub fn compile(request: &Value) -> Result<Value> {
                         continue;
                     }
                     fields.push(json!({"name":name,"data_type":dt,"is_key":false,"nullable":true,"hidden":false,"description":"","source_column":name,"expression":null}));
-                    if role != "measure" || seen_metrics.contains(name) {
+                    if role != "measure" || metric_exists(&metrics_by_entity, entity, name) {
                         continue;
                     }
                     expression = aggregate(
@@ -695,7 +830,9 @@ pub fn compile(request: &Value) -> Result<Value> {
                     );
                 }
                 "calculation" => {
-                    if seen_metrics.contains(name) || child["supported"] == false {
+                    if metric_exists(&metrics_by_entity, entity, name)
+                        || child["supported"] == false
+                    {
                         continue;
                     }
                     if child["failed"] == true {
@@ -719,10 +856,10 @@ pub fn compile(request: &Value) -> Result<Value> {
                     }
                     let is_set = child["is_set"] == true;
                     let (parameter_type, default) = if is_set {
-                        let (target, members) = sets.get(name).ok_or("missing set")?;
+                        let set = sets.get(name).ok_or("missing set")?;
                         (
-                            *field_types.get(target).unwrap_or(&"unknown"),
-                            budget.copy(members)?,
+                            *field_types.get(&set.target).unwrap_or(&"unknown"),
+                            budget.copy(&set.members)?,
                         )
                     } else {
                         (dt, budget.copy(&child["default"])?)
@@ -732,8 +869,15 @@ pub fn compile(request: &Value) -> Result<Value> {
                 }
                 _ => return Err("source kind".into()),
             }
-            seen_metrics.insert(name.to_owned());
-            metrics.push(json!({"name":name,"expression":expression,"entity":entity,"data_type":dt,"format_string":"","description":"","hidden":false}));
+            let export_name = allocate_metric_name(entity, name, &used_metric_names);
+            budget.charge(export_name.len() * 6, 0)?;
+            used_metric_names.insert(export_name.clone());
+            metrics_by_entity
+                .entry(entity.to_owned())
+                .or_default()
+                .insert(name.to_owned(), export_name.clone());
+            metric_sources.push(name.to_owned());
+            metrics.push(json!({"name":export_name,"expression":expression,"entity":entity,"data_type":dt,"format_string":"","description":"","hidden":false}));
         }
         if !fields.is_empty() || has_calc {
             entities.push(
@@ -771,14 +915,28 @@ pub fn compile(request: &Value) -> Result<Value> {
             text(item, "data_type")?.to_owned(),
         );
     }
-    for item in &mut metrics {
+    for (item, source) in metrics.iter_mut().zip(&metric_sources) {
         let name = text(item, "name")?.to_owned();
-        finish(&mut item["expression"], &name, &types)?;
+        let owner = text(item, "entity")?.to_owned();
+        let scope = MetricScope {
+            current: &name,
+            source,
+            entity: metrics_by_entity.get(&owner),
+            metrics: &metrics_by_entity,
+        };
+        finish(&mut item["expression"], &scope, &types)?;
     }
     for entity in &mut entities {
+        let owner = text(entity, "name")?.to_owned();
+        let scope = MetricScope {
+            current: "",
+            source: "",
+            entity: metrics_by_entity.get(&owner),
+            metrics: &metrics_by_entity,
+        };
         for field in entity["fields"].as_array_mut().ok_or("fields")? {
             if !field["expression"].is_null() {
-                finish(&mut field["expression"], "", &types)?;
+                finish(&mut field["expression"], &scope, &types)?;
             }
         }
     }
@@ -799,13 +957,91 @@ impl Write for Writer {
         Ok(())
     }
 }
-pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
-    let result = parse(input).and_then(|request| compile(&request));
+pub fn execute(input: &[u8]) -> Result<Vec<u8>> {
+    let output = compile(&parse(input)?)?;
     let mut writer = Writer(Vec::new());
-    if let Ok(output) = result
-        && serde_json::to_writer(&mut writer, &output).is_ok()
-    {
-        return writer.0;
+    serde_json::to_writer(&mut writer, &output)?;
+    Ok(writer.0)
+}
+pub fn execute_bytes(input: &[u8]) -> Vec<u8> {
+    execute(input).unwrap_or_else(|_| {
+        br#"{"protocol":"dataviz.source_semantic.v1","status":"error"}"#.to_vec()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(function: &str, children: Value) -> Value {
+        json!({"function": function, "children": children})
     }
-    br#"{"protocol":"dataviz.source_semantic.v1","status":"error"}"#.to_vec()
+
+    fn membership(raw_set: Value) -> (Value, Value) {
+        let child = |index: usize, kind: &str, name: &str| {
+            json!({"index": index, "kind": kind, "name": name, "datatype": "string",
+                "role": "dimension", "aggregation": "sum", "is_set": false, "security": false,
+                "target": "", "members": ["null", null], "raw_set": null,
+                "default": ["null", null], "supported": true, "failed": false, "proof": null})
+        };
+        let mut set = child(2, "parameter", "[Chosen]");
+        set["is_set"] = json!(true);
+        set["target"] = json!("Region");
+        set["members"] = json!(["tuple", [["string", "North"]]]);
+        set["raw_set"] = group("", json!([raw_set]));
+        let mut flag = child(3, "calculation", "[Flag]");
+        flag["proof"] = expr("field_ref", "Chosen");
+        let request = json!({"protocol": PROTOCOL, "name": "Book", "datasources": [
+            {"name": "[ds]", "children": [child(1, "field", "[Region]"), set, flag]},
+        ]});
+        let response: Value =
+            serde_json::from_slice(&execute_bytes(&serde_json::to_vec(&request).unwrap())).unwrap();
+        assert_eq!(response["status"], "ok", "{:?}", compile(&request));
+        let model = &response["model"];
+        let fields = model["entities"][0]["fields"].as_array().unwrap();
+        let flag = fields.iter().find(|field| field["name"] == "Flag").unwrap();
+        (
+            flag["expression"].clone(),
+            model["parameters"][0]["default_value"].clone(),
+        )
+    }
+
+    #[test]
+    fn sets_keep_the_rule_that_picks_their_members() {
+        let all = || group("level-members", json!([]));
+        let member = || group("member", json!([]));
+        let listed = json!(["tuple", [["string", "North"]]]);
+        let null = json!(["null", null]);
+
+        let (expression, default) = membership(member());
+        assert_eq!(expression["kind"], "set_membership");
+        assert_eq!((&expression["value"], &default), (&listed, &listed));
+
+        let (expression, default) = membership(all());
+        assert_eq!(expression["kind"], "literal");
+        assert_eq!(expression["value"], json!(["boolean", true]));
+        assert_eq!(default, null);
+
+        let excluded = group("union", json!([member(), member()]));
+        let (expression, default) = membership(group("except", json!([all(), excluded])));
+        assert_eq!(expression["op"], "not");
+        assert_eq!(expression["children"][0]["value"], listed);
+        assert_eq!(default, listed);
+
+        let nothing = group("empty-level", json!([]));
+        let (expression, _) = membership(group("except", json!([all(), nothing.clone()])));
+        assert_eq!(expression["op"], "not");
+        let (expression, _) = membership(nothing);
+        assert_eq!(expression["kind"], "set_membership");
+
+        for computed in [
+            group("end", json!([group("order", json!([all()]))])),
+            group("filter", json!([all()])),
+            group("except", json!([group("filter", json!([all()])), member()])),
+        ] {
+            let (expression, default) = membership(computed);
+            assert_eq!(expression["kind"], "set_membership");
+            assert_eq!((&expression["value"], &default), (&null, &null));
+        }
+    }
 }

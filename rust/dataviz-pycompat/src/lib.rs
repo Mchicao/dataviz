@@ -1,4 +1,5 @@
 mod casefold;
+mod printable;
 mod tables;
 mod unicode;
 mod unicode_tables;
@@ -24,6 +25,14 @@ fn find_range(table: &[u32], width: usize, code: u32) -> Option<usize> {
         }
     }
     None
+}
+
+pub fn is_printable(c: char) -> bool {
+    let code = c as u32;
+    let index = printable::NON_PRINTABLE.partition_point(|&(_, end)| end < code);
+    printable::NON_PRINTABLE
+        .get(index)
+        .is_none_or(|&(start, _)| code < start)
 }
 
 pub fn is_space(c: char) -> bool {

@@ -1,0 +1,147 @@
+namespace dv.parquet_writer
+
+priv const BOUND_BYTES: u64 = 64
+
+struct Bounds {
+    exact: Option<(dv.wide.Wide, dv.wide.Wide)>
+    real: Option<(f64, f64)>
+    nan: Option<(f64, f64)>
+    seen: bool
+    low: Vec<u8>
+    high: Vec<u8>
+}
+
+struct Limit {
+    bytes: Vec<u8>
+    exact: bool
+}
+
+fn Bounds.new() -> Bounds { Bounds { exact: .None, real: .None, nan: .None, seen: false, low: [], high: [] } }
+
+priv fn wide_less(a: dv.wide.Wide, b: dv.wide.Wide) -> bool { a.high < b.high || (a.high == b.high && a.low < b.low) }
+
+fn Bounds.add_exact(mut bounds: Bounds, value: dv.wide.Wide) {
+    let (low, high) = bounds.exact ?? (value, value)
+    bounds.exact = .Some((if wide_less(value, low) { value } else { low }, if wide_less(high, value) { value } else { high }))
+}
+
+priv fn total_key(value: f64) -> i64 {
+    let bits = value.to_bits()
+    (bits ^ ((bits.cast_signed() >> 63).cast_unsigned() >> 1)).cast_signed()
+}
+
+priv fn widened(range: Option<(f64, f64)>, value: f64) -> Option<(f64, f64)> {
+    let (low, high) = range ?? (value, value)
+    .Some((if total_key(value) < total_key(low) { value } else { low }, if total_key(value) > total_key(high) { value } else { high }))
+}
+
+fn Bounds.add_real(mut bounds: Bounds, value: f64) {
+    if std.f64.is_nan(value) { bounds.nan = widened(bounds.nan, value) } else { bounds.real = widened(bounds.real, value) }
+}
+
+fn Bounds.add_raw(mut bounds: Bounds, value: [u8]) {
+    if !bounds.seen || std.slice.cmp(value, bounds.low.view_of()) is .Less { bounds.low = std.slice.to_vec(value) }
+    if !bounds.seen || std.slice.cmp(value, bounds.high.view_of()) is .Greater { bounds.high = std.slice.to_vec(value) }
+    bounds.seen = true
+}
+
+priv fn Bounds.reals(bounds: Bounds) -> Option<(f64, f64)> { if bounds.real.is_some() { bounds.real } else { bounds.nan } }
+
+fn Bounds.merge(mut bounds: Bounds, other: Bounds) {
+    if other.exact is .Some((low, high)) {
+        bounds.add_exact(low)
+        bounds.add_exact(high)
+    }
+    if other.reals() is .Some((low, high)) {
+        bounds.add_real(low)
+        bounds.add_real(high)
+    }
+    if other.seen {
+        bounds.add_raw(other.low.view_of())
+        bounds.add_raw(other.high.view_of())
+    }
+}
+
+fn Bounds.exceeds(bounds: Bounds, other: Bounds) -> bool {
+    if bounds.exact is .Some((low, high)) && other.exact is .Some((next_low, next_high)) { return wide_less(next_low, low) || wide_less(next_high, high) }
+    if bounds.reals() is .Some((low, high)) && other.reals() is .Some((next_low, next_high)) {
+        return total_key(low) > total_key(next_low) || total_key(high) > total_key(next_high)
+    }
+    if !bounds.seen || !other.seen { return false }
+    std.slice.cmp(bounds.low.view_of(), other.low.view_of()) is .Greater || std.slice.cmp(bounds.high.view_of(), other.high.view_of()) is .Greater
+}
+
+priv fn exact_bytes(value: dv.wide.Wide, shape: Shape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match shape {
+        .Boolean => { out.push_byte((value.low & 1).to_u8()) }
+        .Narrow => { push_word(mut out, value.low, true) }
+        .Fixed { width } => { push_fixed(mut out, value, width) }
+        .Word | .Real | .Raw => { push_word(mut out, value.low, false) }
+    }
+    std.slice.to_vec(out.view_of())
+}
+
+priv fn starts_character(byte: u8) -> bool { byte & 0xc0 != 0x80 }
+
+priv fn cut_point(value: [u8], text: bool) -> u64 {
+    let at = BOUND_BYTES
+    while text && at > 0 && !starts_character(value[at]) { at -= 1 }
+    at
+}
+
+priv fn next_character(value: [u8]) -> Option<Vec<u8>> {
+    let end = value.len
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && !starts_character(value[start]) { start -= 1 }
+        let found = std.text.from_utf8_slice(value[start..end]) ?? ""
+        let code: u32 = 0
+        for character in found.chars() { code = character + 1 }
+        if code != 0 && code != 0xd800 && code <= 0x10ffff {
+            let next = std.bytes.Bytes.new()
+            let _ = next.push_scalar(code)
+            if next.len() == end - start {
+                let out = std.slice.to_vec(value[0..start])
+                out.push_bytes(next.view_of())
+                return .Some(out)
+            }
+        }
+        end = start
+    }
+    .None
+}
+
+priv fn next_bytes(value: [u8]) -> Option<Vec<u8>> {
+    let end = value.len
+    while end > 0 && value[end - 1] == 255 { end -= 1 }
+    if end == 0 { return .None }
+    let out = std.slice.to_vec(value)
+    out[end - 1] += 1
+    for i in end..out.len() { out[i] = 0 }
+    .Some(out)
+}
+
+priv fn low_limit(value: Vec<u8>, text: bool) -> Limit {
+    if value.len() <= BOUND_BYTES { return Limit { bytes: value.clone(), exact: true } }
+    Limit { bytes: std.slice.to_vec(value.view_of()[0..cut_point(value.view_of(), text)]), exact: false }
+}
+
+priv fn high_limit(value: Vec<u8>, text: bool) -> Limit {
+    if value.len() > BOUND_BYTES {
+        let head = value.view_of()[0..cut_point(value.view_of(), text)]
+        let raised = if text { next_character(head) } else { next_bytes(head) }
+        if raised is .Some(found) { return Limit { bytes: found.clone(), exact: false } }
+    }
+    Limit { bytes: value.clone(), exact: true }
+}
+
+priv fn exact_limit(bytes: Vec<u8>) -> Limit { Limit { bytes: bytes.clone(), exact: true } }
+
+priv fn real_bytes(value: f64) -> Vec<u8> { exact_bytes(dv.wide.Wide { low: value.to_bits(), high: 0 }, .Real) }
+
+fn Bounds.limits(bounds: Bounds, shape: Shape, text: bool) -> Option<(Limit, Limit)> {
+    if bounds.exact is .Some((low, high)) { return .Some((exact_limit(exact_bytes(low, shape)), exact_limit(exact_bytes(high, shape)))) }
+    if bounds.reals() is .Some((low, high)) { return .Some((exact_limit(real_bytes(low)), exact_limit(real_bytes(high)))) }
+    if bounds.seen { .Some((low_limit(bounds.low, text), high_limit(bounds.high, text))) } else { .None }
+}

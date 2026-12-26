@@ -1,0 +1,531 @@
+namespace dv.service_migration
+
+priv const SOURCE_ALIAS: str = "source"
+priv const MAX_READ_STEPS: u64 = 50000
+priv const MAX_READ_DEPTH: u64 = 128
+priv const M_CHANGES: str = "its query changes columns with a calculation"
+priv const M_FILTERS: str = "its query filters rows with a calculation"
+
+priv struct RemoteColumn {
+    name: str
+    types: Vec<dv.store_platform.ColumnType>
+}
+
+priv struct Shaped {
+    server: dv.store_platform.SourceServer
+    relation: dv.store_platform.Relation
+    columns: std.BTreeMap<str, RemoteColumn>
+    gone: std.BTreeMap<str, ()>
+    only: Option<std.BTreeMap<str, ()>>
+    filters: Vec<dv.store_platform.RowFilter>
+}
+
+priv fn new_shaped(server: dv.store_platform.SourceServer, relation: dv.store_platform.Relation) -> Shaped {
+    Shaped {
+        server: server.clone(),
+        relation: relation.clone(),
+        columns: std.BTreeMap.new<str, RemoteColumn>(),
+        gone: std.BTreeMap.new<str, ()>(),
+        only: .None,
+        filters: [],
+    }
+}
+
+priv fn shaped_column(table: Shaped, name: str) -> Option<RemoteColumn> {
+    if table.only is .Some(only) && !only.contains(name) { return .None }
+    if table.columns.get_cloned(name) is .Some(found) { return .Some(found.clone()) }
+    if table.gone.contains(name) { return .None }
+    .Some(RemoteColumn { name: name.clone(), types: [] })
+}
+
+priv fn known_column(table: Shaped, name: str) -> RemoteColumn fails { Unsupported } {
+    shaped_column(table, name) ?? fail unsupported("its query uses the column \"$name\" after removing it")
+}
+
+priv fn remove_column(mut table: Shaped, name: str) {
+    let _ = table.columns.remove(name)
+    table.gone.insert(name.clone(), ())
+    let only = table.only.clone()
+    if only is .Some(kept) {
+        let next = kept.clone()
+        let _ = next.remove(name)
+        table.only = .Some(next)
+    }
+}
+
+priv fn add_column(mut table: Shaped, name: str, column: RemoteColumn) {
+    let only = table.only.clone()
+    if only is .Some(kept) {
+        let next = kept.clone()
+        next.insert(name.clone(), ())
+        table.only = .Some(next)
+    }
+    table.columns.insert(name.clone(), column.clone())
+}
+
+priv enum Found {
+    Plain(Expr)
+    Server { connector: dv.store_platform.SourceConnector, address: str }
+    Database(dv.store_platform.SourceServer)
+    Schema { server: dv.store_platform.SourceServer, name: str }
+    Table(Shaped)
+    NavigationRow(Vec<Found>)
+}
+
+priv struct NameScope {
+    names: std.BTreeMap<str, Expr>
+    parent: Option<u64>
+}
+
+priv struct MReader {
+    steps: u64
+    depth: u64
+    scopes: Vec<NameScope>
+}
+
+priv struct ScopedExpr {
+    value: Expr
+    scope: u64
+}
+
+priv fn record_text(record: Expr, name: str) -> Option<str> {
+    let .Record(fields) = record else { return .None }
+    for field in fields {
+        if !std.text.eq_ignore_ascii_case(field.name, name) { continue }
+        if field.value is .Text(content) { return .Some(content.clone()) }
+        return .None
+    }
+    .None
+}
+
+priv fn names_in(value: Expr) -> Vec<str> fails { Unsupported } {
+    let items: Vec<Expr> = if value is .List(items) { items.clone() } else { [value.clone()] }
+    let out: Vec<str> = []
+    for item in items {
+        let .Text(name) = item else { fail unsupported("its query chooses columns with a calculation") }
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn change_pair(value: Expr) -> NamedExpr fails { Unsupported } {
+    let .List(items) = value else { fail unsupported(M_CHANGES) }
+    if items.len() != 2 { fail unsupported(M_CHANGES) }
+    let .Text(name) = items[0] else { fail unsupported(M_CHANGES) }
+    NamedExpr { name: name.clone(), value: items[1].clone() }
+}
+
+priv fn change_pairs(value: Expr) -> Vec<NamedExpr> fails { Unsupported } {
+    let .List(items) = value else { fail unsupported(M_CHANGES) }
+    if items.len() > 0 && items[0] is .Text(_) { return [change_pair(value)?] }
+    let out: Vec<NamedExpr> = []
+    for item in items { out.push(change_pair(item)?) }
+    out
+}
+
+priv fn declared_type(value: Expr) -> Option<dv.store_platform.ColumnType> fails { Unsupported } {
+    let name = match value {
+        .Type(name) => name.clone(),
+        .Name(name) => name.clone(),
+        _ => fail unsupported("its query changes a column to a type that is not supported"),
+    }
+    match name {
+        "any" => .None,
+        "text" | "Text.Type" => .Some(.Text),
+        "Int64.Type" | "Int32.Type" => .Some(.Integer),
+        "number" | "Number.Type" | "Decimal.Type" | "Double.Type" | "Percentage.Type" => .Some(.Decimal),
+        "Currency.Type" => .Some(.Currency),
+        "logical" | "Logical.Type" => .Some(.Boolean),
+        "date" | "Date.Type" => .Some(.Date),
+        "datetime" | "DateTime.Type" => .Some(.DateTime),
+        _ => fail unsupported("its query changes a column to \"$name\", which is not supported"),
+    }
+}
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = std.text.show(value)
+    if digits.len() >= width { return digits }
+    "${std.text.repeat("0", width - digits.len())}$digits"
+}
+
+priv fn calendar_number(value: Expr) -> Option<u64> {
+    let .Number(raw) = value else { return .None }
+    if raw.is_empty() || raw.len() > 40 { return .None }
+    let out: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return .None }
+        out = out * 10 + (c - '0').to_u64()
+        if out > 4294967295 { return .None }
+    }
+    .Some(out)
+}
+
+priv fn calendar(parts: Vec<Expr>) -> Option<str> {
+    let n: Vec<u64> = []
+    for part in parts {
+        let .Some(value) = calendar_number(part) else { return .None }
+        n.push(value)
+    }
+    if n.len() != 3 && n.len() != 6 { return .None }
+    let date = "${padded(n[0], 4)}-${padded(n[1], 2)}-${padded(n[2], 2)}"
+    if n.len() == 3 { return .Some(date) }
+    .Some("$date ${padded(n[3], 2)}:${padded(n[4], 2)}:${padded(n[5], 2)}")
+}
+
+priv fn lookup_name(reader: MReader, scope: u64, name: str) -> Option<ScopedExpr> {
+    let current: Option<u64> = .Some(scope)
+    while current is .Some(at) {
+        if reader.scopes[at].names.get_cloned(name) is .Some(found) { return .Some(ScopedExpr { value: found.clone(), scope: at }) }
+        current = reader.scopes[at].parent
+    }
+    .None
+}
+
+priv fn plain_value(mut reader: MReader, value: Expr, scope: u64) -> Expr fails { Unsupported } {
+    if read_m(mut reader, value, scope)? is .Plain(found) { return found.clone() }
+    fail unsupported("its query uses a table where a value was expected")
+}
+
+priv fn fixed_text(mut reader: MReader, arguments: Vec<Expr>, at: u64, scope: u64) -> str fails { Unsupported } {
+    if at < arguments.len() && plain_value(mut reader, arguments[at], scope)? is .Text(content) { return content.clone() }
+    fail unsupported("its server or database is not a fixed text")
+}
+
+priv fn table_argument(mut reader: MReader, arguments: Vec<Expr>, scope: u64) -> Shaped fails { Unsupported } {
+    if arguments.len() > 0 && read_m(mut reader, arguments[0], scope)? is .Table(table) { return table.clone() }
+    fail unsupported("its query transforms something other than a table")
+}
+
+priv fn read_m(mut reader: MReader, value: Expr, scope: u64) -> Found fails { Unsupported } {
+    reader.steps += 1
+    reader.depth += 1
+    if reader.steps > MAX_READ_STEPS || reader.depth > MAX_READ_DEPTH { fail unsupported("its query is too complex") }
+    let found = evaluate_m(mut reader, value, scope)?
+    reader.depth -= 1
+    found
+}
+
+priv fn evaluate_m(mut reader: MReader, value: Expr, scope: u64) -> Found fails { Unsupported } {
+    match value {
+        .Let { steps, result } => {
+            let names = std.BTreeMap.new<str, Expr>()
+            for step in steps { names.insert(step.name.clone(), step.value.clone()) }
+            reader.scopes.push(NameScope { names, parent: .Some(scope) })
+            let inner = reader.scopes.len() - 1
+            read_m(mut reader, result[0], inner)?
+        }
+        .Name(name) => {
+            if name == "RangeStart" || name == "RangeEnd" { fail unsupported("it uses incremental refresh") }
+            let .Some(found) = lookup_name(reader, scope, name) else { return .Plain(value.clone()) }
+            read_m(mut reader, found.value, found.scope)?
+        }
+        .List(items) => {
+            let out: Vec<Expr> = []
+            for item in items { out.push(plain_value(mut reader, item, scope)?) }
+            .Plain(.List(out))
+        }
+        .Record(fields) => {
+            let out: Vec<NamedExpr> = []
+            for field in fields { out.push(NamedExpr { name: field.name.clone(), value: plain_value(mut reader, field.value, scope)? }) }
+            .Plain(.Record(out))
+        }
+        .Binary { operator, sides } => {
+            if operator != "&" { fail unsupported(M_CALCULATES) }
+            let left = plain_value(mut reader, sides[0], scope)?
+            let right = plain_value(mut reader, sides[1], scope)?
+            if left is .Text(a) && right is .Text(b) { return .Plain(.Text("$a$b")) }
+            fail unsupported(M_CALCULATES)
+        }
+        .Item { owner, key } => {
+            let wanted = plain_value(mut reader, key[0], scope)?
+            navigate(read_m(mut reader, owner[0], scope)?, wanted)?
+        }
+        .Field { owner, name } => {
+            if read_m(mut reader, owner[0], scope)? is .NavigationRow(row) && name == "Data" { return row[0].clone() }
+            fail unsupported("its query reads a value from inside another table")
+        }
+        .Call { function, arguments } => {
+            let .Name(name) = function[0] else { fail unsupported("its query defines a function") }
+            call_m(mut reader, name, arguments, scope)?
+        }
+        .Each(_) | .Row(_) => fail unsupported(M_CALCULATES),
+        .Null | .Bool(_) | .Number(_) | .Text(_) | .Type(_) => .Plain(value.clone()),
+    }
+}
+
+priv fn table_found(server: dv.store_platform.SourceServer, schema: str, name: str) -> Found {
+    .Table(new_shaped(server, .Table { schema: schema.clone(), name: name.clone(), alias: SOURCE_ALIAS }))
+}
+
+priv fn navigate(owner: Found, key: Expr) -> Found fails { Unsupported } {
+    let schema = record_text(key, "Schema")
+    let item = record_text(key, "Item")
+    let target = if item.is_some() { item } else { record_text(key, "Name") }
+    let found: Option<Found> = match owner {
+        .Server { connector, address } => {
+            if schema.is_none() && target is .Some(database) {
+                .Some(.Database(source_server(connector, address, "", database, "")?))
+            } else {
+                .None
+            }
+        }
+        .Database(server) => {
+            if schema is .Some(owner_schema) {
+                if target is .Some(name) {
+                    .Some(table_found(server, owner_schema, name))
+                } else {
+                    .Some(.Schema { server: server.clone(), name: owner_schema.clone() })
+                }
+            } else if target is .Some(name) {
+                .Some(.Schema { server: server.clone(), name: name.clone() })
+            } else {
+                .None
+            }
+        }
+        .Schema { server, name: opened } => {
+            if target is .Some(name) && (schema ?? opened) == opened { .Some(table_found(server, opened, name)) } else { .None }
+        }
+        .Plain(_) | .Table(_) | .NavigationRow(_) => .None,
+    }
+    let .Some(row) = found else { fail unsupported("its query opens the table in a way that is not supported") }
+    .NavigationRow([row.clone()])
+}
+
+priv fn query_found(server: dv.store_platform.SourceServer, statement: str) -> Found fails { Unsupported } {
+    .Table(new_shaped(server, .Query { sql: custom_sql(statement)?, alias: SOURCE_ALIAS }))
+}
+
+priv fn open_database(mut reader: MReader, connector: dv.store_platform.SourceConnector, arguments: Vec<Expr>, scope: u64) -> Found fails { Unsupported } {
+    let address = fixed_text(mut reader, arguments, 0, scope)?
+    let database = fixed_text(mut reader, arguments, 1, scope)?
+    let server = source_server(connector, address, "", database, "")?
+    if arguments.len() > 2 {
+        let options = plain_value(mut reader, arguments[2], scope)?
+        if record_text(options, "Query") is .Some(statement) { return query_found(server, statement)? }
+    }
+    .Database(server)
+}
+
+priv fn connector_of(name: str) -> Option<dv.store_platform.SourceConnector> {
+    match name {
+        "Sql.Database" => .Some(.SqlServer),
+        "PostgreSQL.Database" => .Some(.Postgres),
+        "MySQL.Database" => .Some(.MySql),
+        "AmazonRedshift.Database" => .Some(.Redshift),
+        _ => .None,
+    }
+}
+
+priv fn refused_call(name: str) -> Unsupported {
+    let dot = std.text.find_byte_in(name, 0, name.len(), '.')
+    if dot < name.len() && among(["Table", "List", "Text", "Date", "Number", "Record"], name[0..dot].clone()) {
+        return unsupported("its query uses $name, which is not supported")
+    }
+    unsupported("$name is not available as a connection")
+}
+
+priv fn call_m(mut reader: MReader, name: str, arguments: Vec<Expr>, scope: u64) -> Found fails { Unsupported } {
+    if connector_of(name) is .Some(connector) { return open_database(mut reader, connector, arguments, scope)? }
+    match name {
+        "Sql.Databases" => .Server { connector: .SqlServer, address: fixed_text(mut reader, arguments, 0, scope)? },
+        "Value.NativeQuery" => native_query(mut reader, arguments, scope)?,
+        "#date" | "#datetime" => {
+            let parts: Vec<Expr> = []
+            for part in arguments { parts.push(plain_value(mut reader, part, scope)?) }
+            .Plain(.Call { function: [.Name(name.clone())], arguments: parts })
+        }
+        "Table.Buffer" | "Table.StopFolding" | "Table.ReorderColumns" => .Table(table_argument(mut reader, arguments, scope)?),
+        "Table.SelectColumns" | "Table.RemoveColumns" | "Table.RenameColumns" | "Table.TransformColumnTypes" | "Table.SelectRows" => {
+            shape_table(mut reader, name, arguments, scope)?
+        }
+        _ => fail refused_call(name),
+    }
+}
+
+priv fn shape_table(mut reader: MReader, name: str, arguments: Vec<Expr>, scope: u64) -> Found fails { Unsupported } {
+    let table = table_argument(mut reader, arguments, scope)?
+    if arguments.len() < 2 { fail unsupported(M_SYNTAX) }
+    if name == "Table.SelectRows" {
+        let .Each(condition) = arguments[1] else { fail unsupported("its query filters rows with a function") }
+        table.filters.push(row_filter(mut reader, condition[0], table, scope)?)
+        return .Table(table)
+    }
+    let change = plain_value(mut reader, arguments[1], scope)?
+    match name {
+        "Table.SelectColumns" => {
+            let only = std.BTreeMap.new<str, ()>()
+            for column in names_in(change)? {
+                let _ = known_column(table, column)?
+                only.insert(column.clone(), ())
+            }
+            table.only = .Some(only)
+        }
+        "Table.RemoveColumns" => {
+            for column in names_in(change)? { remove_column(mut table, column) }
+        }
+        "Table.RenameColumns" => {
+            let names: Vec<str> = []
+            let columns: Vec<RemoteColumn> = []
+            for pair in change_pairs(change)? {
+                let .Text(renamed) = pair.value else { fail unsupported(M_CHANGES) }
+                names.push(renamed.clone())
+                columns.push(known_column(table, pair.name)?)
+                remove_column(mut table, pair.name)
+            }
+            for i in 0..names.len() { add_column(mut table, names[i], columns[i]) }
+        }
+        _ => {
+            for pair in change_pairs(change)? {
+                let column = known_column(table, pair.name)?
+                if declared_type(pair.value)? is .Some(declared) { column.types.push(declared) }
+                add_column(mut table, pair.name, column)
+            }
+        }
+    }
+    .Table(table)
+}
+
+priv fn native_query(mut reader: MReader, arguments: Vec<Expr>, scope: u64) -> Found fails { Unsupported } {
+    let other = "its query sends SQL to something other than a database"
+    if arguments.is_empty() { fail unsupported(other) }
+    let .Database(server) = read_m(mut reader, arguments[0], scope)? else { fail unsupported(other) }
+    if arguments.len() > 2 {
+        let empty = match plain_value(mut reader, arguments[2], scope)? {
+            .Null => true,
+            .Record(fields) => fields.is_empty(),
+            .List(items) => items.is_empty(),
+            _ => false,
+        }
+        if !empty { fail unsupported("its SQL uses parameters") }
+    }
+    query_found(server, fixed_text(mut reader, arguments, 1, scope)?)?
+}
+
+priv fn comparison_of(operator: str, mirrored: bool) -> dv.store_platform.Comparison fails { Unsupported } {
+    match operator {
+        "=" => .Eq,
+        "<>" => .Ne,
+        "<" => if mirrored { .Gt } else { .Lt },
+        "<=" => if mirrored { .Ge } else { .Le },
+        ">" => if mirrored { .Lt } else { .Gt },
+        ">=" => if mirrored { .Le } else { .Ge },
+        _ => fail unsupported(M_FILTERS),
+    }
+}
+
+priv fn literal_of(value: Expr) -> dv.store_platform.SourceLiteral fails { Unsupported } {
+    match value {
+        .Null => .Null,
+        .Bool(flag) => .Boolean(flag),
+        .Number(raw) => .Number(raw.clone()),
+        .Text(content) => .Text(content.clone()),
+        .Call { function, arguments } => {
+            let .Some(found) = calendar(arguments) else { fail unsupported("its query filters rows with an invalid date") }
+            if arguments.len() == 6 { return .DateTime(found.clone()) }
+            if function[0] is .Name(called) && called == "#date" { return .Date(found.clone()) }
+            fail unsupported("its query filters rows with an invalid date")
+        }
+        _ => fail unsupported(M_FILTERS),
+    }
+}
+
+priv fn same_kind(kind: dv.store_platform.ColumnType, literal: dv.store_platform.SourceLiteral) -> bool {
+    match literal {
+        .Text(_) => kind == dv.store_platform.ColumnType.Text,
+        .Number(_) => kind == dv.store_platform.ColumnType.Integer || kind == dv.store_platform.ColumnType.Decimal,
+        .Boolean(_) => kind == dv.store_platform.ColumnType.Boolean,
+        .DateTime(_) => kind == dv.store_platform.ColumnType.DateTime,
+        .Null | .Date(_) => false,
+    }
+}
+
+priv fn row_filter(mut reader: MReader, condition: Expr, table: Shaped, scope: u64) -> dv.store_platform.RowFilter fails { Unsupported } {
+    let .Binary { operator, sides } = condition else { fail unsupported(M_FILTERS) }
+    if operator == "and" || operator == "or" {
+        let left = row_filter(mut reader, sides[0], table, scope)?
+        let right = row_filter(mut reader, sides[1], table, scope)?
+        return if operator == "and" { .All { items: [left, right] } } else { .Any { items: [left, right] } }
+    }
+    let mirrored = !(sides[0] is .Row(_))
+    let column = match if mirrored { sides[1].clone() } else { sides[0].clone() } {
+        .Row(name) => name.clone(),
+        _ => fail unsupported(M_FILTERS),
+    }
+    let comparison = comparison_of(operator, mirrored)?
+    let literal = literal_of(plain_value(mut reader, if mirrored { sides[0].clone() } else { sides[1].clone() }, scope)?)?
+    let found = known_column(table, column)?
+    if literal != dv.store_platform.SourceLiteral.Null {
+        for kind in found.types {
+            if !same_kind(kind, literal) { fail unsupported("its query filters a column after changing its type") }
+        }
+    }
+    .Compare { column: column_ref(SOURCE_ALIAS, found.name), comparison, literal }
+}
+
+priv struct Partition {
+    kind: str
+    expression: str
+}
+
+priv fn partitions_of(table: SourceNode) -> Vec<Partition> {
+    let found: Vec<Partition> = []
+    for child in table.children {
+        if child.origin_tag != "partition" { continue }
+        found.push(Partition { kind: text_of(child.attributes, "source_kind"), expression: text_of(child.attributes, "source_expression") })
+    }
+    if !found.is_empty() { return found }
+    if table.raw_payload is .Some(raw) {
+        for partition in items_of(raw, "partitions") {
+            let source = member(partition, "source")
+            found.push(Partition { kind: text_of(source, "type"), expression: joined_lines(member(source, "expression")) ?? "" })
+        }
+    }
+    found
+}
+
+priv fn read_partition(entity: std.json.Value, expression: str, shared: std.BTreeMap<str, Expr>) -> dv.store_platform.ExternalSource fails { Unsupported } {
+    let reader = MReader { steps: 0, depth: 0, scopes: [NameScope { names: shared.clone(), parent: .None }] }
+    let .Table(table) = read_m(mut reader, parse_m(expression)?, 0)? else { fail unsupported("its query does not end in a database table") }
+    let locations = std.BTreeMap.new<str, Located>()
+    for wanted in wanted_columns(entity) {
+        if shaped_column(table, wanted.name) is .Some(found) {
+            locations.insert(wanted.name.clone(), Located { source: column_ref(SOURCE_ALIAS, found.name), types: found.types.clone() })
+        }
+    }
+    bind_columns(entity, Dataset { server: table.server.clone(), relation: table.relation.clone(), filters: table.filters.clone() }, locations)?
+}
+
+priv fn shared_expressions(node: SourceNode, mut shared: std.BTreeMap<str, Expr>) {
+    if node.origin_tag == "expression" && joined_lines(member(node.attributes, "expression")) is .Some(expression) {
+        if (try parse_m(expression)) is .Ok(parsed) { shared.insert(node.name.clone(), parsed.clone()) }
+    }
+    for child in node.children { shared_expressions(child, mut shared) }
+}
+
+priv fn table_sources(node: SourceNode, entities: Vec<std.json.Value>, shared: std.BTreeMap<str, Expr>, mut out: Vec<dv.store_platform.EntitySource>) {
+    if node.kind == "datasource" && node.origin_tag == "table" {
+        for entity in entities {
+            if text_of(entity, "name") != node.name { continue }
+            let partitions = partitions_of(node)
+            if partitions.len() > 1 {
+                out.push(refused_source(node.name, "it is divided into several partitions"))
+            } else if partitions.len() == 1 && std.text.eq_ignore_ascii_case(partitions[0].kind, "m") {
+                match (try read_partition(entity, partitions[0].expression, shared)) {
+                    .Ok(found) => out.push(ready_source(node.name, found)),
+                    .Err(refused) => out.push(refused_source(node.name, refused.reason)),
+                }
+            }
+            break
+        }
+    }
+    for child in node.children { table_sources(child, entities, shared, mut out) }
+}
+
+pub fn powerbi_sources(source: SourceAst, semantic_model: std.json.Value) -> Vec<dv.store_platform.EntitySource> {
+    let shared = std.BTreeMap.new<str, Expr>()
+    shared_expressions(source.root, mut shared)
+    let out: Vec<dv.store_platform.EntitySource> = []
+    table_sources(source.root, items_of(semantic_model, "entities"), shared, mut out)
+    out
+}

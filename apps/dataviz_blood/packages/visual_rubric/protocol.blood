@@ -1,0 +1,113 @@
+namespace dv.visual_rubric
+
+priv const PROTOCOL: str = "dataviz.visual_rubric.v1"
+priv const MAX_BYTES: u64 = 16777216
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_STRING: u64 = 4194304
+priv const MAX_ITEMS: u64 = 262144
+priv const MAX_INT_DIGITS: u64 = 4300
+
+priv fn envelope(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", string(PROTOCOL))
+    out.push("status", string(status))
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn text_field(request: std.json.Value, key: str, reason: str) -> str fails { dv.visual_similarity.Rejected } {
+    let .Some(text) = field(request, key)?.as_str() else { fail rejected(reason) }
+    text
+}
+
+priv fn object_or_null(request: std.json.Value, key: str, reason: str) -> view std.json.Value from request fails { dv.visual_similarity.Rejected } {
+    let value = field(request, key)?
+    if !value.is_null() && !value.is_object() { fail rejected(reason) }
+    value
+}
+
+priv fn visuals_field(request: std.json.Value) -> view std.json.Value from request fails { dv.visual_similarity.Rejected } {
+    let value = field(request, "visuals")?
+    if !value.is_array() { fail rejected("visuals_not_array") }
+    value
+}
+
+priv fn require_size(request: std.json.Value, size: u64) fails { dv.visual_similarity.Rejected } {
+    if request.len() != size { fail rejected("unexpected_field") }
+}
+
+priv fn present(value: std.json.Value) -> Option<view std.json.Value> from value {
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+priv fn dispatch(request: std.json.Value, mut work: Work) -> std.json.Value fails { dv.visual_similarity.Rejected } {
+    if !request.is_object() { fail rejected("request_not_object") }
+    if text_field(request, "protocol", "protocol_not_string")? != PROTOCOL { fail rejected("protocol_mismatch") }
+    let op = text_field(request, "op", "op_not_string")?
+    if op == "evaluate_case" {
+        require_size(request, 5)?
+        let case_id = text_field(request, "case_id", "case_id_not_string")?
+        let payload = object_or_null(request, "payload", "payload_not_object")?
+        let reference = object_or_null(request, "reference_payload", "reference_payload_not_object")?
+        return evaluate_case(case_id, payload, reference, mut work)?
+    }
+    if op == "score_layout" {
+        require_size(request, 3)?
+        return score_json(score_layout(visuals_field(request)?, mut work)?)
+    }
+    if op == "score_density" {
+        require_size(request, 4)?
+        let visuals = visuals_field(request)?
+        let results = object_or_null(request, "results_visuals", "results_visuals_not_object")?
+        return score_json(score_density(visuals, present(results), mut work)?)
+    }
+    if op == "score_titles" {
+        require_size(request, 3)?
+        return score_json(score_titles(visuals_field(request)?, mut work)?)
+    }
+    if op == "score_color" {
+        require_size(request, 3)?
+        return score_json(score_color(visuals_field(request)?, mut work)?)
+    }
+    if op == "score_interaction" {
+        require_size(request, 4)?
+        let visuals = visuals_field(request)?
+        let interactions = field(request, "interactions")?
+        if !interactions.is_null() && !interactions.is_array() { fail rejected("interactions_not_array") }
+        return score_json(score_interaction(visuals, interactions, mut work)?)
+    }
+    if op == "score_fidelity" {
+        require_size(request, 4)?
+        let reference = object_or_null(request, "reference_payload", "reference_payload_not_object")?
+        let actual = object_or_null(request, "actual_payload", "actual_payload_not_object")?
+        return score_json(score_fidelity(reference, actual, mut work)?)
+    }
+    fail rejected("unknown_op")
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { dv.visual_similarity.Rejected } {
+    if input.len() > MAX_BYTES { fail rejected("input_budget") }
+    let limits = dv.visual_similarity.StrictLimits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING,
+        max_items: MAX_ITEMS,
+        max_int_digits: MAX_INT_DIGITS,
+    }
+    let work = new_work()
+    let request = dv.visual_similarity.parse_strict(input, limits)?
+    envelope("ok", "result", dispatch(request, mut work)?)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { execute(input)? } catch {
+        dv.visual_similarity.Rejected { reason } => envelope("rejected", "reason", string(reason)),
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_BYTES)
+}

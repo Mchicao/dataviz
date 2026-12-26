@@ -1,0 +1,178 @@
+namespace dv.service_authoring
+
+priv struct Search {
+    search: str
+    target: Option<str>
+    entity: Option<str>
+    limit: u64
+    offset: u64
+    version_id: Option<str>
+}
+
+priv struct Listed {
+    target: str
+    entity: str
+    item: std.json.Value
+}
+
+priv fn parse_search(args: std.json.Value) -> Search fails { dv.service_core.ServiceError } {
+    let search = present_text(args, "search")?
+    let target = optional_argument(args, "target")?
+    let known = match target {
+        .None => true,
+        .Some(name) => name == "entity" || name == "field" || name == "metric",
+    }
+    if char_count(search) > 200 || !known { fail invalid() }
+    let entity = optional_bounded(args, "entity", 512)?
+    let version_id: Option<str> = .None
+    if optional_argument(args, "version_id")? is .Some(raw) {
+        let cleaned = dv.pycompat.strip(raw)
+        if cleaned.is_empty() { fail invalid() }
+        version_id = .Some(cleaned)
+    }
+    Search {
+        search: dv.pycompat.strip(search), target, entity, limit: number_argument(args, "limit", 50, 1, 100)?,
+        offset: number_argument(args, "offset", 0, 0, std.u64.MAX)?, version_id,
+    }
+}
+
+priv fn candidates(model: dv.semantic_authoring.SemanticModel) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for entity in model.section(.Entity) {
+        out.push(Listed { target: "entity", entity: dv.semantic_authoring.text(entity, "name").to_owned(), item: entity.clone() })
+    }
+    for entity in model.section(.Entity) {
+        let owner = dv.semantic_authoring.text(entity, "name").to_owned()
+        for field in dv.semantic_authoring.entries(entity, "fields", []) {
+            out.push(Listed { target: "field", entity: owner.clone(), item: field.clone() })
+        }
+    }
+    for metric in model.section(.Metric) {
+        out.push(Listed { target: "metric", entity: dv.semantic_authoring.text(metric, "entity").to_owned(), item: metric.clone() })
+    }
+    out
+}
+
+priv fn is_wanted(search: Search, needle: str, listed: Listed) -> bool {
+    if search.target is .Some(target) && target != listed.target { return false }
+    if search.entity is .Some(entity) && entity != listed.entity { return false }
+    needle.is_empty()
+        || dv.pycompat.casefold(dv.semantic_authoring.text(listed.item, "name").to_owned()).contains(needle)
+        || dv.pycompat.casefold(listed.entity).contains(needle)
+        || dv.pycompat.casefold(dv.semantic_authoring.text(listed.item, "description").to_owned()).contains(needle)
+}
+
+priv fn summary_of(listed: Listed) -> std.json.Value {
+    let description = dv.semantic_authoring.text(listed.item, "description").to_owned()
+    let out = dv.semantic_authoring.Record.new()
+    out.put("target", dv.semantic_authoring.string(listed.target))
+    out.put("name", dv.semantic_authoring.string(dv.semantic_authoring.text(listed.item, "name").to_owned()))
+    out.put("entity", dv.semantic_authoring.string(listed.entity))
+    out.put("hidden", dv.semantic_authoring.member(listed.item, "hidden"))
+    out.put("description", dv.semantic_authoring.string(first_chars(description, 256)))
+    out.put("description_truncated", boolean(char_count(description) > 256))
+    if listed.target == "entity" {
+        out.put("field_count", row_count(listed.item, "fields"))
+    } else {
+        out.put("data_type", dv.semantic_authoring.member(listed.item, "data_type"))
+    }
+    out.finish()
+}
+
+priv fn next_offset(next: u64, total: u64) -> std.json.Value { if next < total { dv.semantic_authoring.count(next) } else { .Null } }
+
+priv fn collect(search: Search, head: Head) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let needle = dv.pycompat.casefold(search.search)
+    let total = 0u64
+    let used = 0u64
+    let truncated = false
+    let items: Vec<std.json.Value> = []
+    for listed in candidates(head.semantic) {
+        if !is_wanted(search, needle, listed) { continue }
+        total += 1
+        if total <= search.offset || items.len() == search.limit || truncated { continue }
+        let summary = summary_of(listed)
+        used += json_len(summary, false) + 2
+        if used > MAX_DISCOVERY_ITEMS_BYTES {
+            if items.is_empty() { fail identity_too_large() }
+            truncated = true
+            continue
+        }
+        items.push(summary)
+    }
+    let next = saturating_add(search.offset, items.len())
+    let out = dv.semantic_authoring.Record.new()
+    out.put("project_id", dv.semantic_authoring.string(head.project_id))
+    out.put("version_id", dv.semantic_authoring.string(head.version_id))
+    out.put("version_number", whole(head.version_number))
+    out.put("checksum", dv.semantic_authoring.string(head.checksum))
+    out.put("search", dv.semantic_authoring.string(search.search))
+    out.put("target", optional_text(search.target))
+    out.put("entity", optional_text(search.entity))
+    out.put("limit", dv.semantic_authoring.count(search.limit))
+    out.put("offset", dv.semantic_authoring.count(search.offset))
+    out.put("total", dv.semantic_authoring.count(total))
+    out.put("items", dv.semantic_authoring.list_value(items))
+    out.put("has_more", boolean(next < total))
+    out.put("next_offset", next_offset(next, total))
+    out.put("truncated_by_budget", boolean(truncated))
+    out.finish()
+}
+
+priv struct Discovered {
+    base: std.json.Value
+    items: Vec<std.json.Value>
+    offset: u64
+    total: u64
+    truncated: bool
+}
+
+priv fn discovery_page(found: Discovered, size: u64) -> std.json.Value {
+    let next = saturating_add(found.offset, size)
+    let out = dv.semantic_authoring.with_member(found.base, "items", leading(found.items, size))
+    out = dv.semantic_authoring.with_member(out, "has_more", boolean(next < found.total))
+    out = dv.semantic_authoring.with_member(out, "next_offset", next_offset(next, found.total))
+    dv.semantic_authoring.with_member(out, "truncated_by_budget", boolean(size < found.items.len() || found.truncated))
+}
+
+priv fn fit_discovery(result: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if sdk_result_fits(result) { return result.clone() }
+    let found = Discovered {
+        base: dv.semantic_authoring.with_member(result, "items", .Null),
+        items: list_argument(dv.semantic_authoring.member(result, "items"))?,
+        offset: number_argument(result, "offset", 0, 0, std.u64.MAX)?,
+        total: number_argument(result, "total", 0, 0, std.u64.MAX)?,
+        truncated: is_true(dv.semantic_authoring.member(result, "truncated_by_budget")),
+    }
+    let size = largest_fit(found.items.len(), |n: u64| -> Result<std.json.Value, dv.service_core.ServiceError> { .Ok(discovery_page(found, n)) })?
+    if size == 0 { fail discovery_too_large() }
+    discovery_page(found, size)
+}
+
+priv fn search_semantic_elements(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    let search = parse_search(args)?
+    let head = load_head(session, project, .Read)?
+    if search.version_id is .Some(id) && id != head.version_id {
+        if !version_belongs(session, search.version_id, head.project_id)? { fail missing() }
+        fail conflict()
+    }
+    let result = collect(search, head)?
+    check_active(session)?
+    let resource = authorize(session, head.project_id, .Read)?
+    resource.version_id = .Some(head.version_id.clone())
+    Authorization.authorize(session.principal, .Read, resource)?
+    fit_discovery(result)?
+}
+
+priv fn search_visual_capabilities(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Access } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let _ = charge_and_authorize(session, project, .Read)?
+    let query = optional_argument(args, "query")?
+    let category = optional_argument(args, "category")?
+    let intent = optional_argument(args, "intent")?
+    let limit = number_argument(args, "limit", 15, 1, std.u64.MAX)?
+    let result = dv.custom_visual.search_visual_capabilities(query, category, intent, limit) catch { _ => fail invalid() }
+    check_active(session)?
+    let _ = authorize(session, project, .Read)?
+    result
+}

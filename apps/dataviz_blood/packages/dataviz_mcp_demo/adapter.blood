@@ -1,0 +1,148 @@
+namespace dv.dataviz_mcp_demo
+
+priv const MAX_ARGUMENT_BYTES: u64 = 1048576
+priv const MAX_REPLY_BYTES: u64 = 16777216
+priv const RPC_OVERHEAD_BYTES: u64 = 12
+priv const UNAVAILABLE: str = "MCP_DEMO_UNAVAILABLE"
+priv const INVALID_ARGUMENT: str = "MCP_INVALID_ARGUMENT"
+
+@derive(Eq, Show)
+pub struct Refusal {
+    pub code: str
+}
+
+priv fn refused(code: str) -> Refusal { Refusal { code: code.clone() } }
+
+pub service AuditLog {
+    fn write(line: str) fails { Refusal }
+}
+
+pub layer AuditLog.Off: AuditLog {
+    fn write(line: str) fails { Refusal } {}
+}
+
+pub layer AuditLog.File(path: str): AuditLog needs { std.sys.Fs } {
+    let turn: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn write(line: str) fails { Refusal } {
+        let outcome: Result<(), std.sys.IoError> = .Ok(())
+        turn.with { mut written =>
+            outcome = try append_line(path, line)
+            written += 1
+        }
+        if outcome is .Err(_) { fail refused(UNAVAILABLE) }
+    }
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let outcome: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(file, std.bytes.of_str("$line\n"))
+    std.sys.Fs.close_quiet(move file)
+    outcome?
+}
+
+priv fn parent_directory(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+pub fn create_audit_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_directory(path)
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    std.sys.Fs.close_quiet(move file)
+}
+
+priv fn utc_text(at: std.time.Timestamp) -> str {
+    let nanos = std.i64.rem_floor(at.ns, 1000000000).to_u64()
+    let base = std.time.format_civil(std.time.utc(at), "%Y-%m-%dT%H:%M:%S")
+    let fraction = if nanos == 0 {
+        ""
+    } else if nanos % 1000000 == 0 {
+        ".${padded(nanos / 1000000, 3)}"
+    } else if nanos % 1000 == 0 {
+        ".${padded(nanos / 1000, 6)}"
+    } else {
+        ".${padded(nanos, 9)}"
+    }
+    "$base$fraction+00:00"
+}
+
+priv fn is_public_code(code: str) -> bool {
+    if !code.starts_with("MCP_") || code.len() > 80 { return false }
+    for i in 0..code.len() {
+        if !(std.text.is_ascii_upper(code.byte(i)) || code.byte(i) == '_') { return false }
+    }
+    true
+}
+
+priv fn public_code(name: str, code: str) -> str {
+    if code == "MCP_REQUEST_REJECTED" && (name == "analysis_query" || name == "analysis_propose_dashboard") { return "MCP_INTERNAL_ERROR" }
+    if is_public_code(code) { code.clone() } else { UNAVAILABLE }
+}
+
+pub bundle DemoHost = { DemoWorld, AuditLog, dv.service_authoring.Tools, std.sys.Clock }
+
+priv fn dispatch(name: str, args: std.json.Value) -> std.json.Value needs { DemoHost } fails { Refusal } {
+    let project = dv.dataviz_mcp.text_member(args, "project_id") ?? fail refused(INVALID_ARGUMENT)
+    let rest = std.json.object()
+    for key in dv.dataviz_mcp.keys_of(args) {
+        if key != "project_id" { rest.push(key, dv.dataviz_mcp.member(args, key)) }
+    }
+    let session = dv.service_authoring.open_session(DemoWorld.principal(), .ExternalAgent)
+    let found = session.call(project, name, rest.finish()) catch { problem => fail refused(public_code(name, problem.code)) }
+    if name == "analysis_context" && DemoWorld.fingerprint() is .Some(fingerprint) {
+        found = dv.dataviz_mcp.with_member(found, "demo_content_fingerprint", fingerprint.clone())
+    }
+    if found.encode().len() + RPC_OVERHEAD_BYTES > MAX_REPLY_BYTES { fail refused(UNAVAILABLE) }
+    found
+}
+
+priv fn write_audit(name: str, healthcare: bool, code: Option<str>) needs { AuditLog, std.sys.Clock } fails { Refusal } {
+    let record = dv.dataviz_mcp.Record.new()
+    record.put("timestamp_utc", dv.dataviz_mcp.text(utc_text(std.time.Timestamp { ns: std.time.wall_ns() })))
+    record.put("tool", dv.dataviz_mcp.text(name))
+    if healthcare {
+        record.put("kind", dv.dataviz_mcp.text("synthetic"))
+        record.put("outcome", dv.dataviz_mcp.text(code ?? "ok"))
+    } else if code is .Some(refusal) {
+        record.put("error_code", dv.dataviz_mcp.text(refusal))
+    }
+    AuditLog.write(record.finish().encode())?
+}
+
+pub fn invoke(name: str, args: std.json.Value) -> std.json.Value needs { DemoHost } fails { Refusal } {
+    let healthcare = DemoWorld.project() == HEALTHCARE_PROJECT
+    if !is_offered(name, healthcare) { fail refused("MCP_TOOL_NOT_ALLOWED") }
+    let request = dv.dataviz_mcp.Record.new()
+    request.put("name", dv.dataviz_mcp.text(name))
+    request.put("arguments", args.clone())
+    let outcome: Result<std.json.Value, Refusal> = .Err(refused(INVALID_ARGUMENT))
+    if request.finish().encode().len() <= MAX_ARGUMENT_BYTES { outcome = try dispatch(name, args) }
+    let code: Option<str> = if outcome is .Err(refusal) { .Some(refusal.code.clone()) } else { .None }
+    write_audit(name, healthcare, code)?
+    outcome?
+}
+
+priv fn has_known_keys(tool: dv.dataviz_mcp.Tool, args: std.json.Value) -> bool {
+    let fields = dv.dataviz_mcp.member(tool.input_schema, "properties")
+    for key in dv.dataviz_mcp.keys_of(args) {
+        if !dv.dataviz_mcp.has(fields, key) { return false }
+    }
+    true
+}
+
+pub layer DemoBackend(tools: Vec<dv.dataviz_mcp.Tool>): dv.dataviz_mcp.Backend needs { DemoHost } {
+    fn send(call: dv.dataviz_mcp.BackendCall) -> dv.dataviz_mcp.BackendReply fails { dv.dataviz_mcp.BackendFault } { fail dv.dataviz_mcp.BackendFault.Unreachable }
+    fn call_local(name: str, args: std.json.Value) -> dv.dataviz_mcp.LocalReply {
+        if dv.dataviz_mcp.find_tool(tools, name) is .Some(tool) && !has_known_keys(tool, args) { return .Refused { reason: INVALID_ARGUMENT } }
+        let outcome: Result<std.json.Value, Refusal> = try invoke(name, args)
+        match outcome {
+            .Ok(payload) => .Structured { payload: payload.clone() },
+            .Err(refusal) => .Refused { reason: refusal.code.clone() },
+        }
+    }
+}

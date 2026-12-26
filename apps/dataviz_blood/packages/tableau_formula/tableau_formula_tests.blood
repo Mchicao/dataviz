@@ -1,0 +1,237 @@
+namespace dv.tableau_formula
+
+priv fn request(formula: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text_value(PROTOCOL))
+    out.push("formula", text_value(formula))
+    out
+}
+
+priv fn reply(input: str) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    std.json.Value.parse(run(input).to_str()?)?
+}
+
+priv fn string_of(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "<missing>" }
+    found.as_str() ?? "<not text>"
+}
+
+priv fn shown(node: std.json.Value) -> str {
+    let kind = string_of(node, "kind")
+    let name = string_of(node, "name")
+    let parts: Vec<str> = []
+    if node.get_view("children") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { parts.push(shown(child)) }
+        }
+    }
+    let inner = std.text.join(parts, ",")
+    if kind == "literal" {
+        let value = if node.get_view("value") is .Some(found) { found.encode() } else { "<missing>" }
+        let data_type = string_of(node, "data_type")
+        return if data_type == "unknown" { value } else { "$data_type:$value".replace("\"", "") }
+    }
+    match kind {
+        "field_ref" => name,
+        "conditional" => "if($inner)",
+        "binary" | "unary" => "${string_of(node, "op")}($inner)",
+        _ => "$name($inner)",
+    }
+}
+
+priv fn code(input: str) -> str fails { std.Malformed, std.json.Bad } {
+    let answer = reply(input)?
+    if string_of(answer, "status") == "ok" { "ok" } else { string_of(answer, "code") }
+}
+
+priv fn parsed(formula: str) -> str fails { std.Malformed, std.json.Bad } {
+    let answer = reply(request(formula).finish().encode())?
+    if answer.get_view("expression") is .Some(expression) { shown(expression) } else { string_of(answer, "code") }
+}
+
+priv fn check(formula: str, expected: str) fails { std.Malformed, std.json.Bad } {
+    let actual = parsed(formula)?
+    assert "$formula => $actual" == "$formula => $expected"
+}
+
+test "dates texts and row extremes have neutral shapes" {
+    check("[d] >= #2018-05-01#", "ge(d,date:2018-05-01)")?
+    check("DATEDIFF('day',[d],TODAY())", "date_diff(date_trunc(d,\"day\"),date_trunc(today(),\"day\"))")?
+    check("DATEDIFF('month',[a],[b])", "add(mul(sub(year(b),year(a)),12),sub(month(b),month(a)))")?
+    check("DATEADD('quarter',2,[d])", "date_add(d,\"months\",mul(2,3))")?
+    check("DATEPART('hour',[d])", "hour(d)")?
+    check("STARTSWITH([t],'ab')", "eq(substring(t,0,2),\"ab\")")?
+    check("RIGHT([t],3)", "substring(t,sub(length(t),3),3)")?
+    check("MID([t],2,4)", "substring(t,1,4)")?
+    check("'n: ' + STR([n])", "concat(\"n: \",to_string(n))")?
+    check("[a] + [b]", "add(a,b)")?
+    check("1 + IF [a] THEN 2 ELSE 3 END", "add(1,if(a,2,3))")?
+    check("MAX([a],[b])", "if(ge(a,b),a,if(lt(a,b),b,null))")?
+    check("MAX([a])", "max(a)")?
+    check("[a] == 1", "eq(a,1)")?
+    check("NOT [a] = 1 AND [b]", "and(not(eq(a,1)),b)")?
+    check("[a] = NOT [b]", "eq(a,not(b))")?
+    check("NOT [a] IN ('x', 'y', 'z')", "not(or(or(eq(a,\"x\"),eq(a,\"y\")),eq(a,\"z\")))")?
+    check("DATE([d])", "date_trunc(d,\"day\")")?
+    check("{MAX([a])}", "fixed(max(a))")?
+    check("{FIXED [b] : MAX([a])}", "fixed(max(a),b)")?
+    check("{FIXED : MAX([a])}", "fixed(max(a))")?
+    check("{ FIXED [b], MONTH([d]), YEAR([d]) : MAX([a]) }", "fixed(max(a),b,month(d),year(d))")?
+    let refused = [
+        "#soon#", "SUM([a],[b])", "DATEDIFF('day',[a])", "#2018-05-01", "[a] IN ()", "[a] IN ('x', NULL)",
+        "DATE('soon')", "[a] /* open",
+    ]
+    for formula in refused { check(formula, "unsupported")? }
+}
+
+test "comments never reach into texts or names" {
+    check("/* a ] ' */ [a] /* b\n// c */ + 1 // d", "add(a,1)")?
+    check("[a]/*x*/AND/*y*/[b]", "and(a,b)")?
+    check("[p] + '://' + \"/*\"", "concat(concat(p,\"://\"),\"/*\")")?
+    check("'it\\'s // ' + [a]", "concat(\"it's // \",a)")?
+    check("-[Gap // (copy)]", "neg(Gap // (copy))")?
+    check("[[IN]] Deals /* 1] + 1", "add(IN]] Deals /* 1,1)")?
+    check("'año' // ñ\n", "\"año\"")?
+}
+
+test "fields without brackets are read unless the word means something else" {
+    check("SUM(Sales)", "sum(Sales)")?
+    check("sum( Sales ) / SUM([Sales])", "div(sum(Sales),sum(Sales))")?
+    check("SUM(Año)", "sum(Año)")?
+    check("Índice + Total_2", "add(Índice,Total_2)")?
+    check("{FIXED Región, Category : SUM(Sales)}", "fixed(sum(Sales),Región,Category)")?
+    check("IF Category = 'x' THEN Sales END", "if(eq(Category,\"x\"),Sales,null)")?
+    check("Order + Island", "add(Order,Island)")?
+    check("Yearly", "Yearly")?
+    check("[a] IN (Null_Text)", "eq(a,Null_Text)")?
+    let refused = [
+        "SUM(Sum)",
+        "MAX(Date)",
+        "SUM(year)",
+        "SUM(Index)",
+        "SUM(Rank_Dense)",
+        "SUM(End)",
+        "IF [a] THEN END",
+        "SUM(Sales Amount)",
+        "SUM(Sales.Amount)",
+        "SUM(2Sales)",
+        "[a] ORÓrden",
+        "SUM(An\u{303}o)",
+        "SUM(Año(1))",
+        "Sales [a]",
+    ]
+    for formula in refused { check(formula, "unsupported")? }
+}
+
+test "remaining date and text functions" {
+    check("DATEPART('weekday',[d])", "add(date_diff(date_trunc(d,\"week_sunday\"),date_trunc(d,\"day\")),1)")?
+    check("DATEDIFF('week',[a],[b])", "to_integer(div(date_diff(date_trunc(a,\"week_sunday\"),date_trunc(b,\"week_sunday\")),7))")?
+    check("DATEDIFF('quarter',[a],[b])", "add(mul(sub(year(b),year(a)),4),sub(quarter(b),quarter(a)))")?
+    check("DATEDIFF('hour',[a],[b])", "unsupported")?
+    check("DATEDIFF('day',[a],[b],'monday')", "unsupported")?
+    check("DATEADD('year',2,[d])", "date_add(d,\"months\",mul(2,12))")?
+    check("DATEADD('Week',-1,[d])", "date_add(d,\"weeks\",-1)")?
+    check("DATETRUNC('week',[d],'Monday')", "date_trunc(d,\"week_monday\")")?
+    check("DATETRUNC('iso-week',[d])", "date_trunc(d,\"week_monday\")")?
+    check("DATETRUNC('month',[d],'monday')", "unsupported")?
+    check("MID([t],3)", "substring(t,2,1073741824)")?
+    check("MID([t],0)", "unsupported")?
+    check("ENDSWITH([t],'é')", "eq(substring(t,sub(length(t),1),1),\"é\")")?
+    check("REPLACE([t],'a.b$','\\')", "unsupported")?
+    check("REPLACE([t],'a.b$','c')", "regexp_replace(t,\"a\\\\.b\\\\$$\",\"c\")")?
+    check("# 2018-05-01 01:02:03 #", "timestamp:2018-05-01 01:02:03")?
+}
+
+test "conditions keep three valued logic" {
+    check("IIF([a]=1,2,3)", "if(or(eq(a,null),eq(1,null)),null,if(eq(a,1),2,3))")?
+    check("IIF([a]=NULL,2,3)", "if(eq(a,null),2,3)")?
+    check("IIF([a],2,3,4)", "if(eq(a,null),4,if(a,2,3))")?
+    check("CASE [a] WHEN 1 THEN 'x' WHEN 2 THEN 'y' END", "if(eq(a,1),\"x\",if(eq(a,2),\"y\",null))")?
+}
+
+test "numbers comments and errors" {
+    check("1.e2", "100.0")?
+    check(".5", "0.5")?
+    check("-0.0", "-0.0")?
+    check("1e", "unsupported")?
+    check("1e999", "exhausted")?
+    check("9223372036854775808", "exhausted")?
+    check("\u{a0}[a] // note\n+ 1", "add(a,1)")?
+    check("// only", "unsupported")?
+    assert code("[")? == "invalid"
+    assert code("{\"protocol\":\"\\ud800\"}")? == "invalid"
+    assert code("{\"protocol\":\"dataviz.tableau_formula.v1\",\"formula\":\"1\",\"formula\":\"2\"}")? == "ok"
+    assert code("{\"protocol\":\"dataviz.tableau_formula.v1\",\"formula\":\"1\",\"other\":1}")? == "unsupported"
+    assert code(std.text.repeat("[", 127).clone())? == "invalid"
+    assert code("${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}")? == "unsupported"
+    assert code("${std.text.repeat("[", 128)}${std.text.repeat("]", 128)}")? == "invalid"
+}
+
+test "every budget refuses instead of growing" {
+    check(std.text.repeat("1", 65537), "exhausted")?
+    check("${std.text.repeat("(", 90)}1${std.text.repeat(")", 90)}", "1")?
+    check("${std.text.repeat("(", 101)}1${std.text.repeat(")", 101)}", "exhausted")?
+    check("'${std.text.repeat("a", 16383)}'", "exhausted")?
+    check("[${std.text.repeat("a", 16385)}]", "exhausted")?
+    check("1${std.text.repeat("+1", 600)}", "exhausted")?
+    let nested = "[a]"
+    for i in 0..12u64 { nested = "MAX($nested,1)" }
+    check(nested, "exhausted")?
+    let siblings = "[a]"
+    for i in 0..8u64 { siblings = "MAX($siblings,1)" }
+    let list: Vec<str> = []
+    for i in 0..500u64 { list.push(siblings.clone()) }
+    check("ROUND(${std.text.join(list, ",")})", "exhausted")?
+}
+
+priv fn chain(arms: u64) -> str {
+    let parts: Vec<str> = []
+    for arm in 0..arms { parts.push("IF [f] = $arm THEN 'g$arm'") }
+    "${std.text.join(parts, " ELSE")} ELSE [f] END"
+}
+
+test "long chains stay shallow and keep their order" {
+    let short = reply(request(chain(3)).finish().encode())?.get("expression")?
+    assert string_of(short, "kind") == "conditional"
+    let long = reply(request(chain(200)).finish().encode())?.get("expression")?
+    assert string_of(long, "name") == "coalesce"
+    let options = long.get("children")?
+    assert options.len() == 201
+    assert shown(options.at(199)?) == "if(eq(f,199),\"g199\",null)"
+    assert shown(options.at(200)?) == "f"
+}
+
+priv fn with_sources(sources: str) -> str fails { std.json.Bad } {
+    let out = request("SUM([x]) / SUM([Targets].[Goal])")
+    out.push("sources", std.json.Value.parse(sources)?)
+    out.finish().encode()
+}
+
+test "fields of another source need that source to be known" {
+    let expression = reply(with_sources("[\"Targets\"]")?)?.get("expression")?
+    assert shown(expression) == "div(sum(x),sum(Goal))"
+    let operands = expression.get("children")?
+    assert string_of(operands.at(0)?.get("children")?.at(0)?, "entity") == ""
+    assert string_of(operands.at(1)?.get("children")?.at(0)?, "entity") == "Targets"
+    for sources in ["[\"Other\"]", "[]", "[1]", "{}"] { assert code(with_sources(sources)?)? == "unsupported" }
+}
+
+test "node sizes equal the encoded text" {
+    let formula = "IIF([a]='\"é\\n',SUM([b])/2.5,{FIXED [c],[d]:MAX([e])})"
+    let root = parse_formula(formula, std.BTreeMap.new<str, ()>())?
+    assert root.bytes == to_json(root).encode().len()
+    assert root.bytes == exact_bytes(root)
+}
+
+test "work stops at the four second deadline" {
+    let late = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: 0, sources: std.BTreeMap.new<str, ()>() }
+    let now = std.perf.now_ns()
+    assert now >= DEADLINE_NS
+    assert try {
+        spend(mut late)?
+        false
+    } catch { _ => true }
+    let fresh = Parser { text: "1", pos: 0, nest: 0, work: 0, started_ns: now, sources: std.BTreeMap.new<str, ()>() }
+    spend(mut fresh)?
+    assert fresh.work == 1
+}

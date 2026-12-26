@@ -1,0 +1,341 @@
+namespace dv.service_motion
+
+priv const ENGINE: str = "engine"
+priv const ENGINE_BINARY: str = "dataviz-motion"
+priv const TERMINATE_TIMEOUT_NS: u64 = 10000000000
+priv const CANCEL_POLL_MS: i64 = 5
+priv const CANCELLED_JOB: str = "job cancelado"
+priv const NOT_PREPARED: str = "el job no está preparado; use retry o regenerate"
+
+priv fn lossy(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text }
+}
+
+priv fn probe_json(bytes: [u8]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    parse_document(bytes) ?? fail invalid("Expecting value")
+}
+
+priv fn attempts_of(result: JsonFields) -> i64 { py_int(result.get("attempts")) ?? 0 }
+
+priv fn command_failure(problem: RunError) -> dv.service_core.ServiceError {
+    match problem {
+        .Cancelled => unavailable(CANCELLED_JOB),
+        .TimedOut => unavailable("FFrames excedió el tiempo de ejecución"),
+        .OutputLimit => unavailable("FFrames excedió el límite de salida"),
+        .Io { problem: cause } => from_io(cause),
+    }
+}
+
+priv fn probe_failure(problem: RunError) -> dv.service_core.ServiceError {
+    match problem {
+        .Io { problem: cause } => from_io(cause),
+        .Cancelled | .TimedOut | .OutputLimit => internal("ffprobe did not finish within its budget"),
+    }
+}
+
+priv fn run_command(worker: MotionWorker, job_id: str, program: str, arguments: Vec<str>, timeout_ms: u64) -> CompletedProcess
+    needs { MotionState, SnapshotAuthorizer, MotionClock, JobRunner, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job = validated_job(worker, job_id)?
+    let command = JobCommand {
+        job_id: job_id.clone(),
+        directory: job.prepared.directory.clone(),
+        program: program.clone(),
+        arguments: arguments.clone(),
+        environment: worker.build_environment.clone(),
+        own_group: true,
+        timeout_ms,
+        max_output_bytes: worker.max_output_bytes,
+    }
+    let cancelled = false
+    MotionState.edit { mut held =>
+        cancelled = job_status(held, job_id) == "cancelled"
+        if !cancelled { held.running.insert(job_id.clone(), ()) }
+    }
+    if cancelled { fail unavailable(CANCELLED_JOB) }
+    defer MotionState.edit { mut held => let _ = held.running.remove(job_id) }
+    let completed = JobRunner.run(command) catch { problem => fail command_failure(problem) }
+    if is_cancelled(job_id) { fail unavailable(CANCELLED_JOB) }
+    completed
+}
+
+pub fn MotionWorker.claim(worker: MotionWorker, job_id: str)
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let _ = validated_job(worker, job_id)?
+    begin(job_id, true)?
+}
+
+priv fn begin(job_id: str, claim: bool) needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let known = false
+    let ready = false
+    let attempts: i64 = 0
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) {
+            known = true
+            ready = status_of(held.jobs[at].result) == "prepared" && !held.claimed.contains(job_id)
+            if ready {
+                attempts = attempts_of(held.jobs[at].result)
+                held.jobs[at].result.set("attempts", int_json(if attempts < std.i64.MAX { attempts + 1 } else { attempts }))
+                held.jobs[at].result.set("status", text_json("building"))
+                if claim { held.claimed.insert(job_id.clone(), ()) }
+            }
+        }
+    }
+    if !known { fail invalid(MISSING_JOB) }
+    if !ready { fail invalid(NOT_PREPARED) }
+    let stored: Result<(), dv.service_core.ServiceError> = try persist(job_id)
+    if move stored is .Err(problem) {
+        MotionState.edit { mut held =>
+            let _ = held.claimed.remove(job_id)
+            if position_of(held, job_id) is .Some(at) && status_of(held.jobs[at].result) == "building" {
+                held.jobs[at].result.set("attempts", int_json(attempts))
+                held.jobs[at].result.set("status", text_json("prepared"))
+            }
+        }
+        fail problem
+    }
+}
+
+pub fn MotionWorker.release_claim(worker: MotionWorker, job_id: str)
+    needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let building = false
+    MotionState.edit { mut held =>
+        if held.claimed.contains(job_id) {
+            let _ = held.claimed.remove(job_id)
+            if position_of(held, job_id) is .Some(at) && status_of(held.jobs[at].result) == "building" {
+                building = true
+                let attempts = attempts_of(held.jobs[at].result)
+                held.jobs[at].result.set("attempts", int_json(if attempts > std.i64.MIN { attempts - 1 } else { attempts }))
+                held.jobs[at].result.set("status", text_json("prepared"))
+            }
+        }
+    }
+    if building { persist(job_id)? }
+}
+
+priv fn transition(job_id: str, status: str) needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let known = false
+    let cancelled = false
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) {
+            known = true
+            cancelled = status_of(held.jobs[at].result) == "cancelled"
+            if !cancelled { held.jobs[at].result.set("status", text_json(status)) }
+        }
+    }
+    if !known { fail invalid(MISSING_JOB) }
+    if cancelled { fail unavailable(CANCELLED_JOB) }
+    persist(job_id)?
+}
+
+priv fn authorize_execution(worker: MotionWorker, job_id: str, render: bool)
+    needs { MotionState, SnapshotAuthorizer, RenderApproval, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let _ = validated_job(worker, job_id)?
+    if render && !RenderApproval.approve_render(job_id) { fail denied("render requiere aprobación humana del job") }
+}
+
+priv fn record_failure(job_id: str, problem: dv.service_core.ServiceError)
+    needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let failed = false
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) && status_of(held.jobs[at].result) != "cancelled" {
+            failed = true
+            held.jobs[at].result.set("status", text_json("failed"))
+            held.jobs[at].result.set("error", text_json(worker_error(problem)))
+            held.jobs[at].result.set("render_verified", bool_json(false))
+        }
+    }
+    if failed { persist(job_id)? }
+}
+
+priv fn is_running(job_id: str) -> bool needs { MotionState } {
+    let running = false
+    MotionState.edit { mut held => running = held.running.contains(job_id) }
+    running
+}
+
+priv fn await_termination(job_id: str) needs { MotionState, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let started = std.sys.Clock.now()
+    while is_running(job_id) {
+        if std.sys.Clock.now() - started >= TERMINATE_TIMEOUT_NS { fail internal("process termination deadline exceeded") }
+        std.sys.Clock.sleep(std.time.millis(CANCEL_POLL_MS))
+    }
+}
+
+pub fn MotionWorker.cancel(worker: MotionWorker, job_id: str) -> std.json.Value
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Clock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let _ = validated_job(worker, job_id)?
+    let known = false
+    let finished = false
+    let changed = false
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) {
+            known = true
+            let status = status_of(held.jobs[at].result)
+            finished = status == "completed" || status == "failed" || status == "interrupted"
+            changed = !finished && status != "cancelled"
+            if changed {
+                held.jobs[at].result.set("status", text_json("cancelled"))
+                held.jobs[at].result.set("render_verified", bool_json(false))
+            }
+        }
+    }
+    if !known { fail invalid(MISSING_JOB) }
+    if finished { fail invalid("el job ya terminó; no se puede cancelar") }
+    if changed { persist(job_id)? }
+    await_termination(job_id)?
+    worker.metadata(job_id)?
+}
+
+pub fn MotionWorker.execute(worker: MotionWorker, job_id: str, render: bool) -> std.json.Value
+    needs { MotionState, SnapshotAuthorizer, RenderApproval, MotionClock, JobRunner, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    let busy = false
+    let claimed = false
+    MotionState.edit { mut held =>
+        busy = held.executing.contains(job_id)
+        if !busy {
+            held.executing.insert(job_id.clone(), ())
+            claimed = held.claimed.contains(job_id)
+            let _ = held.claimed.remove(job_id)
+        }
+    }
+    if busy { fail invalid("el job ya está en ejecución") }
+    defer MotionState.edit { mut held => let _ = held.executing.remove(job_id) }
+    if !claimed {
+        authorize_execution(worker, job_id, render)?
+        begin(job_id, false)?
+    }
+    let outcome: Result<std.json.Value, dv.service_core.ServiceError> = try run_job(worker, job_id, render, claimed)
+    match move outcome {
+        .Ok(metadata) => metadata,
+        .Err(problem) => {
+            if !std.tasks.scope_cancelled() { record_failure(job_id, problem)? }
+            fail problem
+        }
+    }
+}
+
+priv fn run_job(worker: MotionWorker, job_id: str, render: bool, claimed: bool) -> std.json.Value
+    needs { MotionState, SnapshotAuthorizer, RenderApproval, MotionClock, JobRunner, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    if claimed { authorize_execution(worker, job_id, render)? }
+    let job = validated_job(worker, job_id)?
+    let binary = build_engine(worker, job)?
+    let _ = validated_job(worker, job_id)?
+    let result = inspect_bundle(worker, job, binary)?
+    if render { render_job(worker, job, binary, mut result)? }
+    complete(job_id, result)?
+    worker.metadata(job_id)?
+}
+
+priv fn complete(job_id: str, result: JsonFields) needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let known = false
+    let cancelled = false
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) {
+            known = true
+            cancelled = status_of(held.jobs[at].result) == "cancelled"
+            if !cancelled {
+                for entry in result.entries { held.jobs[at].result.set(entry.key, entry.value) }
+                held.jobs[at].result.set("status", text_json("completed"))
+            }
+        }
+    }
+    if !known { fail invalid(MISSING_JOB) }
+    if cancelled { fail unavailable(CANCELLED_JOB) }
+    persist(job_id)?
+}
+
+priv fn build_engine(worker: MotionWorker, job: Job) -> str
+    needs { MotionState, SnapshotAuthorizer, MotionClock, JobRunner, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job_id = job.prepared.job_id.clone()
+    let directory = job.prepared.directory.clone()
+    let cargo = which("cargo", worker.program_directories) ?? fail unavailable("cargo no disponible")
+    if !is_file(join_path(directory, "Cargo.lock")) {
+        fail unavailable("falta Cargo.lock revisado; no se resolverán dependencias online")
+    }
+    let target = worker.target_directory.clone()
+    let binary = join_path(directory, ENGINE)
+    MotionState.lock_build()
+    defer MotionState.unlock_build()
+    let arguments: Vec<str> = ["build", "--release", "--locked", "--offline", "--target-dir", target.clone()]
+    let build = run_command(worker, job_id, cargo, arguments, worker.timeouts.build_ms)?
+    write_text(join_path(directory, "build.log"), lossy(build.stderr))?
+    if build.returncode != 0 { fail unavailable("FFrames no pudo compilar offline/locked; revisar dependencias locales") }
+    let compiled = join_path(target, "release/$ENGINE_BINARY")
+    if !is_file(compiled) || !is_within(resolve(compiled), resolve(target)) {
+        fail unavailable("FFrames no produjo el binario esperado")
+    }
+    copy_executable(compiled, binary)?
+    let digest = file_hash(binary)?
+    let known = false
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) {
+            known = true
+            held.jobs[at].hashes.insert(ENGINE.clone(), digest.clone())
+        }
+    }
+    if !known { fail invalid(MISSING_JOB) }
+    persist(job_id)?
+    binary
+}
+
+priv fn inspect_bundle(worker: MotionWorker, job: Job, binary: str) -> JsonFields
+    needs { MotionState, SnapshotAuthorizer, MotionClock, JobRunner, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job_id = job.prepared.job_id.clone()
+    transition(job_id, "inspecting")?
+    let inspection = run_command(worker, job_id, binary, ["inspect", "--fail-on", "warning", "--json"], worker.timeouts.inspect_ms)?
+    if inspection.returncode != 0 { fail unavailable("inspect no aprobó el bundle; el vídeo no se renderizó") }
+    check_snapshot(job.snapshot)?
+    write_text(join_path(job.prepared.directory, "inspection.json"), lossy(inspection.stdout))?
+    let result = JsonFields.new()
+    result.set("job_id", text_json(job_id))
+    result.set("engine", text_json("fframes"))
+    result.set("inspection_passed", bool_json(true))
+    result.set("render_verified", bool_json(false))
+    result
+}
+
+priv fn probe_output(worker: MotionWorker, output: str) -> std.json.Value
+    needs { JobRunner, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let probe = which("ffprobe", worker.program_directories)
+        ?? fail unavailable("MP4 generado pero ffprobe no disponible para verificarlo")
+    let command = JobCommand {
+        job_id: "",
+        directory: "",
+        program: probe,
+        arguments: ["-v", "error", "-show_entries", "stream=codec_type,width,height,nb_frames,duration", "-of", "json", output.clone()],
+        environment: .None,
+        own_group: false,
+        timeout_ms: worker.timeouts.probe_ms,
+        max_output_bytes: OUTPUT_LIMIT,
+    }
+    let checked = JobRunner.run(command) catch { problem => fail probe_failure(problem) }
+    if checked.returncode != 0 { fail unavailable("ffprobe no pudo verificar MP4") }
+    probe_json(checked.stdout)?
+}
+
+priv fn render_job(worker: MotionWorker, job: Job, binary: str, mut result: JsonFields)
+    needs { MotionState, SnapshotAuthorizer, RenderApproval, MotionClock, JobRunner, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    let job_id = job.prepared.job_id.clone()
+    let directory = job.prepared.directory.clone()
+    if !RenderApproval.approve_render(job_id) { fail denied("aprobación revocada") }
+    transition(job_id, "rendering")?
+    let process = run_command(worker, job_id, binary, ["render", "-o", "out.mp4"], worker.timeouts.render_ms)?
+    check_snapshot(job.snapshot)?
+    let output = join_path(directory, "out.mp4")
+    let length: u64 = if followed_stat(output) is .Some(found) { found.len } else { 0 }
+    if process.returncode != 0 || !is_file(output) || length == 0 { fail unavailable("FFrames no produjo un MP4 verificable") }
+    let report = probe_output(worker, output)?
+    let metadata = worker.metadata(job_id)?
+    verify_video(metadata, report)?
+    result.set("render_verified", bool_json(true))
+    result.set("output", text_json("out.mp4"))
+    result.set("output_sha256", text_json(file_hash(output)?))
+    result.set("probe", report)
+    let document = result.to_json()
+    if !is_closed(document) { fail internal("render report is not closed JSON") }
+    write_text(join_path(directory, "render.json"), render(document, REPORT))?
+}

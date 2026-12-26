@@ -1,0 +1,353 @@
+namespace dv.service_hydration
+
+@derive(Eq, Ord)
+pub struct ColumnReference {
+    pub table: str
+    pub field: str
+}
+
+@derive(Eq, Ord)
+priv enum JoinKey {
+    Whole { value: i64 }
+    Text { value: str }
+}
+
+priv struct Joined {
+    table: TypedTable
+    references: std.BTreeMap<ColumnReference, str>
+}
+
+priv fn packaged(message: str) -> PackagedDataError { PackagedDataError.new(message) }
+
+@overflow(wrap)
+priv fn float_key(value: f64) -> Option<JoinKey> {
+    if std.f64.is_nan(value) { return .None }
+    let zero: f64 = 0.0
+    .Some(.Whole { value: (if value == 0.0 { zero } else { value }).to_bits().cast_signed() })
+}
+
+priv fn is_int(column: ColumnData) -> bool { column is .Int64 { .. } }
+
+priv fn is_float(column: ColumnData) -> bool { column is .Float64 { .. } }
+
+priv fn are_comparable(left: ColumnData, right: ColumnData) -> bool {
+    left.data_type() == right.data_type() || (is_int(left) && is_float(right)) || (is_float(left) && is_int(right))
+}
+
+priv fn key_at(column: ColumnData, index: u64, as_float: bool) -> Option<JoinKey> {
+    match column {
+        .Null { .. } => .None
+        .Bool { values } => {
+            let value = values[index]?
+            .Some(.Whole { value: if value { 1 } else { 0 } })
+        }
+        .Int64 { values } => {
+            let value = values[index]?
+            if as_float { float_key(value.to_f64()) } else { .Some(.Whole { value }) }
+        }
+        .Float64 { values } => float_key(values[index]?)
+        .Utf8 { values } => match values[index] {
+            .Some(value) => .Some(.Text { value: value.clone() })
+            .None => .None
+        }
+        .Date32 { values } => {
+            let value = values[index]?
+            .Some(.Whole { value: value.to_i64() })
+        }
+        .TimestampMicros { values } => {
+            let value = values[index]?
+            .Some(.Whole { value })
+        }
+        .Decimal { values, .. } => match values[index] {
+            .Some(value) => .Some(.Text { value: value.text(0) })
+            .None => .None
+        }
+        .Binary { values } => match values[index] {
+            .Some(value) => .Some(.Text { value: hex_text(value) })
+            .None => .None
+        }
+        .TimeMicros { values } | .ZonedMicros { values, .. } => {
+            let value = values[index]?
+            .Some(.Whole { value })
+        }
+        .Interval { values } => match values[index] {
+            .Some(value) => .Some(.Text { value: value.text() })
+            .None => .None
+        }
+    }
+}
+
+pub fn normalized_relation_name(value: str) -> str { dv.pycompat.casefold(trim_dollars(value)) }
+
+priv fn trim_dollars(value: str) -> str {
+    let end = value.len()
+    while end > 0 && value.byte(end - 1) == '$' { end -= 1 }
+    value[0..end].clone()
+}
+
+pub fn resolve_federation_column(references: std.BTreeMap<ColumnReference, str>, table: str, field: str) -> Option<str> {
+    let wanted_table = normalized_relation_name(table)
+    let wanted_field = dv.pycompat.casefold(field)
+    let found: Option<str> = .None
+    for (key, column) in references.entries_cloned() {
+        if normalized_relation_name(key.table) != wanted_table || dv.pycompat.casefold(key.field) != wanted_field { continue }
+        if found.is_some() { return .None }
+        found = .Some(column.clone())
+    }
+    found
+}
+
+pub fn column_origin_label(references: std.BTreeMap<ColumnReference, str>, column: str) -> str {
+    let labels = std.BTreeSet.new<str>()
+    for (key, mapped) in references.entries_cloned() {
+        if mapped == column { labels.insert(trim_dollars(key.table)) }
+    }
+    if labels.len() != 1 { return "right" }
+    labels.to_vec_cloned()[0].clone()
+}
+
+pub fn unique_join_column_name(base: str, label: str, occupied: std.BTreeSet<str>) -> str {
+    let candidate = "$base ($label)"
+    let suffix: u64 = 2
+    while occupied.contains(candidate) {
+        candidate = "$base ($label) $suffix"
+        suffix += 1
+    }
+    candidate
+}
+
+priv struct KeyCounts {
+    counts: std.BTreeMap<JoinKey, u64>
+    nulls: u64
+}
+
+priv fn count_keys(column: ColumnData, as_float: bool) -> KeyCounts {
+    let counts = std.BTreeMap.new<JoinKey, u64>()
+    let nulls: u64 = 0
+    for i in 0..column.len() {
+        match key_at(column, i, as_float) {
+            .Some(key) => {
+                let seen = counts.get_cloned(key) ?? 0
+                counts.insert(move key, seen + 1)
+            }
+            .None => nulls += 1
+        }
+    }
+    KeyCounts { counts, nulls }
+}
+
+priv fn unmatched(side: KeyCounts, other: KeyCounts, comparable: bool) -> u64 {
+    let out = side.nulls
+    for (key, count) in side.counts.entries_cloned() {
+        if !comparable || !other.counts.contains(key) { out += count }
+    }
+    out
+}
+
+pub fn estimate_join_rows(left: ColumnData, right: ColumnData, how: str) -> u64 {
+    let comparable = are_comparable(left, right)
+    let as_float = is_float(left) || is_float(right)
+    let left_side = count_keys(left, as_float)
+    let right_side = count_keys(right, as_float)
+    let total: u64 = 0
+    if comparable {
+        for (key, count) in left_side.counts.entries_cloned() {
+            if right_side.counts.get_cloned(key) is .Some(other) {
+                total = std.u64.saturating_add(total, std.u64.saturating_mul(count, other))
+            }
+        }
+    }
+    if how == "left" || how == "outer" { total = std.u64.saturating_add(total, unmatched(left_side, right_side, comparable)) }
+    if how == "right" || how == "outer" { total = std.u64.saturating_add(total, unmatched(right_side, left_side, comparable)) }
+    total
+}
+
+pub fn relation_leaves(spec: Option<std.json.Value>) -> Vec<str> {
+    let .Some(map) = spec else { return [] }
+    let kind = view_text(map, "kind") ?? ""
+    if kind == "table" { return [view_text(map, "name") ?? ""] }
+    if kind != "join" { return [] }
+    let out = relation_leaves(object_at(map, "left"))
+    out.append_cloned(relation_leaves(object_at(map, "right")))
+    out
+}
+
+priv fn object_at(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = value.get_view(key)?
+    if found.is_object() { .Some(found.to_owned()) } else { .None }
+}
+
+pub fn federate_tables(frames: std.BTreeMap<str, TypedTable>, federation: Option<std.json.Value>, max_rows: Option<u64>) -> TypedTable fails { PackagedDataError } {
+    let joined = federate_state(frames, federation, max_rows)?
+    joined.table
+}
+
+priv fn alone(name: str, table: TypedTable, max_rows: Option<u64>) -> Joined fails { PackagedDataError } {
+    if max_rows is .Some(limit) && table.row_count > limit { fail size_limit("Datasource exceeds the row limit") }
+    let references = std.BTreeMap.new<ColumnReference, str>()
+    for column in table.columns { references.insert(ColumnReference { table: name.clone(), field: column.clone() }, column.clone()) }
+    Joined { table: table.clone(), references }
+}
+
+priv fn named_table(frames: std.BTreeMap<str, TypedTable>, spec: std.json.Value, max_rows: Option<u64>) -> Joined fails { PackagedDataError } {
+    let requested = trim_dollars(view_text(spec, "name") ?? "")
+    let wanted = dv.pycompat.casefold(requested)
+    let entries = frames.entries_cloned()
+    for (name, table) in entries {
+        if normalized_relation_name(name) == wanted { return alone(requested, table, max_rows)? }
+    }
+    if entries.len() != 1 { fail packaged("Federation table alias is absent from a multi-sheet workbook") }
+    for (_, table) in entries { return alone(requested, table, max_rows)? }
+    fail packaged("The workbook contains no data tables")
+}
+
+priv fn join_kind(spec: std.json.Value) -> str fails { PackagedDataError } {
+    let join = view_text(spec, "join") ?? "inner"
+    match join {
+        "inner" | "cross" => "inner"
+        "left" => "left"
+        "right" => "right"
+        "full" => "outer"
+        _ => fail packaged("Unsupported federation join: '$join'")
+    }
+}
+
+priv fn federate_state(frames: std.BTreeMap<str, TypedTable>, federation: Option<std.json.Value>, max_rows: Option<u64>) -> Joined fails { PackagedDataError } {
+    if frames.is_empty() { fail packaged("The workbook contains no data tables") }
+    let .Some(spec) = federation else {
+        for (name, table) in frames.entries_cloned() { return alone(name, table, max_rows)? }
+        fail packaged("The workbook contains no data tables")
+    }
+    let kind = view_text(spec, "kind") ?? ""
+    if kind == "table" { return named_table(frames, spec, max_rows)? }
+    if kind != "join" { fail packaged("Unsupported federation node") }
+    let left = federate_state(frames, object_at(spec, "left"), max_rows)?
+    let right = federate_state(frames, object_at(spec, "right"), max_rows)?
+    join_tables(left, right, spec, max_rows)?
+}
+
+priv struct RenamedSide {
+    columns: Vec<str>
+    names: std.BTreeMap<str, str>
+}
+
+priv fn rename_right(left: Joined, right: Joined) -> RenamedSide {
+    let occupied = name_set(left.table.columns)
+    let names = std.BTreeMap.new<str, str>()
+    let columns: Vec<str> = []
+    for column in right.table.columns {
+        let target = column.clone()
+        if occupied.contains(target) {
+            target = unique_join_column_name(column, column_origin_label(right.references, column), occupied)
+        }
+        names.insert(column.clone(), target.clone())
+        occupied.insert(target.clone())
+        columns.push(move target)
+    }
+    RenamedSide { columns, names }
+}
+
+priv fn join_tables(left: Joined, right: Joined, spec: std.json.Value, max_rows: Option<u64>) -> Joined fails { PackagedDataError } {
+    let absent = "Federation join key is absent or ambiguous in packaged data"
+    let left_name = resolve_federation_column(left.references, view_text(spec, "left_table") ?? "", view_text(spec, "left_field") ?? "")
+    let right_name = resolve_federation_column(right.references, view_text(spec, "right_table") ?? "", view_text(spec, "right_field") ?? "")
+    let is_cross = view_text(spec, "join") == .Some("cross")
+    if !is_cross && (left_name.is_none() || right_name.is_none()) { fail packaged(absent) }
+    let renamed = rename_right(left, right)
+    let how = join_kind(spec)?
+    let left_names = name_set(left.table.columns)
+    for column in renamed.columns {
+        if left_names.contains(column) { fail packaged("Federation join produced ambiguous output columns") }
+    }
+    let rows = if is_cross {
+        cross_indices(left.table.row_count, right.table.row_count, max_rows)?
+    } else {
+        let .Some(left_at) = left.table.column_index(left_name ?? "") else { fail packaged(absent) }
+        let .Some(right_at) = right.table.column_index(right_name ?? "") else { fail packaged(absent) }
+        if max_rows is .Some(limit) && estimate_join_rows(left.table.data[left_at], right.table.data[right_at], how) > limit {
+            fail size_limit("Federation join exceeds the row limit")
+        }
+        join_indices(left.table.data[left_at], right.table.data[right_at], left.table.row_count, right.table.row_count, how)
+    }
+    if max_rows is .Some(limit) && rows.left.len() > limit { fail size_limit("Federation join exceeds the row limit") }
+    let columns = left.table.columns.clone()
+    columns.append_cloned(renamed.columns)
+    let data: Vec<ColumnData> = []
+    for column in left.table.data { data.push(column.gather(rows.left)) }
+    for column in right.table.data { data.push(column.gather(rows.right)) }
+    let references = left.references.clone()
+    for (key, column) in right.references.entries_cloned() {
+        let target = renamed.names.get_cloned(column) ?? column.clone()
+        if references.get_cloned(key) is .Some(existing) && existing != target {
+            fail packaged("Federation relation reference is ambiguous")
+        }
+        references.insert(key.clone(), move target)
+    }
+    Joined { table: TypedTable.new(move columns, move data, rows.left.len()), references }
+}
+
+priv struct RowPairs {
+    left: Vec<Option<u64>>
+    right: Vec<Option<u64>>
+}
+
+priv fn RowPairs.add(mut pairs: RowPairs, left: Option<u64>, right: Option<u64>) {
+    pairs.left.push(left)
+    pairs.right.push(right)
+}
+
+priv fn cross_indices(left_rows: u64, right_rows: u64, max_rows: Option<u64>) -> RowPairs fails { PackagedDataError } {
+    let rows = std.u64.saturating_mul(left_rows, right_rows)
+    if max_rows is .Some(limit) && rows > limit { fail size_limit("Federation join exceeds the row limit") }
+    let out = RowPairs { left: [], right: [] }
+    for row in 0..rows { out.add(.Some(row / right_rows), .Some(row % right_rows)) }
+    out
+}
+
+priv fn join_indices(left: ColumnData, right: ColumnData, left_rows: u64, right_rows: u64, how: str) -> RowPairs {
+    let comparable = are_comparable(left, right)
+    let as_float = is_float(left) || is_float(right)
+    let keeps_left = how == "left" || how == "outer"
+    let keeps_right = how == "right" || how == "outer"
+    let groups = std.BTreeMap.new<JoinKey, u64>()
+    let members: Vec<Vec<u64>> = []
+    let right_nulls: Vec<u64> = []
+    let matched: Vec<bool> = []
+    for r in 0..right_rows {
+        match key_at(right, r, as_float) {
+            .Some(key) => match groups.get_cloned(key) {
+                .Some(group) => members[group].push(r)
+                .None => {
+                    groups.insert(move key, members.len())
+                    members.push([r])
+                }
+            }
+            .None => right_nulls.push(r)
+        }
+        matched.push(false)
+    }
+    let out = RowPairs { left: [], right: [] }
+    let left_nulls: Vec<u64> = []
+    for l in 0..left_rows {
+        let .Some(key) = key_at(left, l, as_float) else {
+            left_nulls.push(l)
+            continue
+        }
+        if comparable && groups.get_cloned(key) is .Some(group) {
+            for r in members[group] {
+                out.add(.Some(l), .Some(r))
+                matched[r] = true
+            }
+        } else if keeps_left {
+            out.add(.Some(l), .None)
+        }
+    }
+    if keeps_right {
+        for r in 0..right_rows {
+            if !matched[r] && !right.is_null(r) { out.add(.None, .Some(r)) }
+        }
+    }
+    if keeps_left { for l in left_nulls { out.add(.Some(l), .None) } }
+    if keeps_right { for r in right_nulls { out.add(.None, .Some(r)) } }
+    out
+}

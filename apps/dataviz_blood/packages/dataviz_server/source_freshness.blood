@@ -1,0 +1,29 @@
+namespace dv.dataviz_server
+
+priv const FRESHNESS_RECORDER: str = "dataviz://source-freshness"
+
+priv fn freshness_recorder(tenant_id: str, expires_at: dv.service_insight.Instant) -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: FRESHNESS_RECORDER, tenant_id: tenant_id.clone(), issuer: FRESHNESS_RECORDER, audiences: [], scopes: [], roles: [], email: .None,
+        expires_at: std.time.Timestamp { ns: expires_at.seconds * 1000000000 },
+    }
+}
+
+priv fn record_fresh_sources(tenant_id: str, project_id: str, version_id: str, datasources: Vec<str>, observed_at: dv.service_insight.Instant)
+    needs { dv.service_query.ObjectBackend, std.sys.Clock, std.Log } {
+    let checked_at = dv.service_insight.Instant.earlier(observed_at, dv.service_insight.Instant.now())
+    provide { InsightObjects } {
+        for datasource in datasources {
+            let seen = dv.service_insight.SourceObservation.materialized(version_id, datasource, checked_at)
+            if (try dv.service_insight.record_observation(freshness_recorder(tenant_id, seen.valid_until), project_id, seen)) is .Err(problem) {
+                std.Log.warn("source_freshness_not_recorded", [.Str("tenant", tenant_id), .Str("version", version_id), .Str("error_code", problem.code)])
+            }
+        }
+    }
+}
+
+pub layer SourceFreshness.Artifacts: dv.service_sources.SourceFreshness needs { dv.service_query.ObjectBackend, std.sys.Clock, std.Log } {
+    fn materialized(tenant_id: str, project_id: str, version: dv.service_core.Version, datasources: Vec<str>) {
+        record_fresh_sources(tenant_id, project_id, version.id, datasources, dv.service_insight.Instant.of(version.created_at.at))
+    }
+}

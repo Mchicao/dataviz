@@ -1,0 +1,93 @@
+namespace dv.dataviz_tools
+
+priv const INTEGER_LIMIT: f64 = 18446744073709551616.0
+
+pub struct Blocked {
+    pub reason: str
+}
+
+pub fn blocked(reason: str) -> Blocked { Blocked { reason: reason.clone() } }
+
+priv struct CalendarMonth {
+    year: i64
+    month: i64
+}
+
+priv fn date_number(raw: str, mut at: u64, width: u64) -> Option<i64> {
+    let start = at
+    let value: i64 = 0
+    while at < raw.len() && at - start < width && raw.byte(at) >= '0' && raw.byte(at) <= '9' {
+        value = value * 10 + (raw.byte(at) - '0').to_i64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(value) }
+}
+
+priv fn skip_spaces(raw: str, mut at: u64) {
+    let rest = raw[at..].clone()
+    at += rest.len() - dv.pbip_exporter.trim_start(rest).len()
+}
+
+priv fn date_part(raw: str, mut at: u64) -> Option<i64> {
+    if at >= raw.len() || raw.byte(at) != '-' { return .None }
+    at += 1
+    skip_spaces(raw, mut at)
+    date_number(raw, mut at, 2)
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        _ => 31,
+    }
+}
+
+priv fn calendar_month(raw: str) -> Option<CalendarMonth> {
+    let at: u64 = 0
+    skip_spaces(raw, mut at)
+    if at >= raw.len() { return .None }
+    let sign = raw.byte(at)
+    let signed = sign == '-' || sign == '+'
+    if signed { at += 1 }
+    let .Some(digits) = date_number(raw, mut at, if signed { 10 } else { 4 }) else { return .None }
+    let year = if sign == '-' { 0 - digits } else { digits }
+    let .Some(month) = date_part(raw, mut at) else { return .None }
+    let .Some(day) = date_part(raw, mut at) else { return .None }
+    if at != raw.len() || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    .Some(CalendarMonth { year, month })
+}
+
+priv fn padded_number(value: i64, width: u64) -> str {
+    let digits = "${if value < 0 { 0 - value } else { value }}"
+    let sign = if value < 0 { "-" } else { "" }
+    let zeros = ""
+    while sign.len() + zeros.len() + digits.len() < width { zeros = "${zeros}0" }
+    "$sign$zeros$digits"
+}
+
+pub fn number_key(value: std.json.Value) -> Option<str> {
+    let .Number { value: held } = value else { return .None }
+    if whole_u64(value) is .Some(exact) { return .Some("$exact") }
+    if rust_int(held.text) is .Some(exact) { return .Some("$exact") }
+    let .Some(number) = value.as_f64() else { return .None }
+    if number == 0.0 { return .Some("0") }
+    if std.f64.fract(number) == 0.0 && std.f64.abs(number) < INTEGER_LIMIT { return .Some(fixed_text(number, 0)) }
+    .Some(dv.pycompat.json_float(number))
+}
+
+pub fn group_key(value: std.json.Value, period: str) -> str fails { Blocked } {
+    if value.is_object() || value.is_array() { fail blocked("non-scalar grouping key") }
+    if value is .Str { value: raw } && raw.len() >= 10 && raw.is_char_boundary(10) {
+        let day = raw[..10].clone()
+        if calendar_month(day) is .Some(date) {
+            if period == "month" { return "\"${padded_number(date.year, 4)}-${padded_number(date.month, 2)}-01\"" }
+            if period == "year" { return "\"${padded_number(date.year, 4)}-01-01\"" }
+            let rest = raw[10..]
+            if rest == " 00:00:00" || rest == "T00:00:00" || rest == "T00:00:00Z" { return "\"$day\"" }
+            return value.encode()
+        }
+    }
+    if !period.is_empty() { fail blocked("invalid forecast date") }
+    number_key(value) ?? value.encode()
+}

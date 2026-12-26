@@ -1,0 +1,173 @@
+namespace dv.service_motion
+
+pub const OUTPUT_LIMIT: u64 = 16777216
+
+priv const NANOS_PER_MILLI: u64 = 1000000
+priv const POLL_NS: u64 = 20000000
+priv const EXECUTE_BITS: u16 = 73
+
+pub struct JobCommand {
+    pub job_id: str
+    pub directory: str
+    pub program: str
+    pub arguments: Vec<str>
+    pub environment: Option<Vec<str>>
+    pub own_group: bool
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+}
+
+pub struct CompletedProcess {
+    pub returncode: i32
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+pub enum RunError {
+    Cancelled
+    TimedOut
+    OutputLimit
+    Io { problem: std.sys.IoError }
+}
+
+pub shareable service JobRunner {
+    fn run(command: JobCommand) -> CompletedProcess fails { RunError };
+}
+
+pub layer ProcessRunner: JobRunner needs { MotionState, std.sys.Process, std.sys.Clock } {
+    fn run(command: JobCommand) -> CompletedProcess fails { RunError } { run_child(command)? }
+}
+
+priv fn io_failure(problem: std.sys.IoError) -> RunError {
+    RunError.Io { problem: std.sys.IoError { kind: problem.kind, path: problem.path.clone() } }
+}
+
+priv fn inherited_environment() -> std.BTreeMap<str, str> needs { std.sys.Env } {
+    let out = std.BTreeMap.new<str, str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let key: Option<str> = try std.text.from_utf8_slice(entry.key.view_of())
+        let value: Option<str> = try std.text.from_utf8_slice(entry.value.view_of())
+        if key is .Some(name) && value is .Some(text) { out.insert(name.clone(), text.clone()) }
+    }
+    out
+}
+
+priv fn child_environment(own: std.BTreeMap<str, str>, inherit: bool) -> Option<Vec<str>> needs { std.sys.Env } {
+    if inherit && own.len() == 0 { return .None }
+    let entries = if inherit { inherited_environment() } else { std.BTreeMap.new<str, str>() }
+    for (key, value) in own.entries_cloned() { entries.insert(key.clone(), value.clone()) }
+    .Some(["$key=$value" for (key, value) in entries.entries_cloned()])
+}
+
+priv fn search_directories(own: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let out = own.clone()
+    for root in std.text.split(std.sys.Env.var("PATH") ?? ":/bin:/usr/bin", ":") { out.push(root.clone()) }
+    out
+}
+
+priv fn exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 0 - number.to_i32(),
+        .Unknown => 1,
+    }
+}
+
+priv fn time_slice(command: JobCommand, started: u64) -> u64 needs { MotionState, std.sys.Clock } fails { RunError } {
+    if std.tasks.scope_cancelled() { fail RunError.Cancelled }
+    if !command.job_id.is_empty() && is_cancelled(command.job_id) { fail RunError.Cancelled }
+    let elapsed = std.sys.Clock.now() - started
+    let total = command.timeout_ms * NANOS_PER_MILLI
+    if elapsed >= total { fail RunError.TimedOut }
+    std.num.min<u64>(total - elapsed, POLL_NS)
+}
+
+priv fn still_open(outcome: Result<u64, std.sys.IoError>) -> bool fails { RunError } {
+    match outcome {
+        .Ok(read) => read > 0,
+        .Err(problem) => {
+            if problem.kind != std.sys.IoKind.TimedOut { fail io_failure(problem) }
+            true
+        }
+    }
+}
+
+priv fn collect(mut child: std.sys.IoChild, command: JobCommand) -> CompletedProcess
+    needs { MotionState, std.sys.Clock } fails { RunError } {
+    let started = std.sys.Clock.now()
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_open = true
+    let stderr_open = true
+    while stdout_open || stderr_open {
+        let slice = time_slice(command, started)?
+        let wait = if stdout_open { 0u64 } else { slice }
+        if stdout_open {
+            let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut stdout, slice)
+            stdout_open = still_open(read)?
+        }
+        if stderr_open {
+            let read: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut stderr, wait)
+            stderr_open = still_open(read)?
+        }
+        if stdout.len() > command.max_output_bytes || stderr.len() > command.max_output_bytes { fail RunError.OutputLimit }
+    }
+    while true {
+        let slice = time_slice(command, started)?
+        let exit = child.wait_within(slice) catch { problem => fail io_failure(problem) }
+        if exit is .Some(status) {
+            return CompletedProcess {
+                returncode: exit_code(status),
+                stdout: std.slice.to_vec(stdout.view_of()),
+                stderr: std.slice.to_vec(stderr.view_of()),
+            }
+        }
+    }
+    fail RunError.TimedOut
+}
+
+priv fn run_child(command: JobCommand) -> CompletedProcess
+    needs { MotionState, std.sys.Process, std.sys.Clock } fails { RunError } {
+    let launch = std.sys.Command {
+        program: command.program.clone(),
+        args: command.arguments.clone(),
+        cwd: command.directory.clone(),
+        env: command.environment.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: command.own_group,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(launch, options) catch { problem => fail io_failure(problem) }
+    let outcome: Result<CompletedProcess, RunError> = try collect(mut child, command)
+    match move outcome {
+        .Ok(completed) => {
+            let _ = child.close_exit() catch { problem => fail io_failure(problem) }
+            completed
+        }
+        .Err(problem) => {
+            child.abort()
+            fail problem
+        }
+    }
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(found) = followed_stat(path) else { return false }
+    found.kind == std.sys.FileKind.File && (found.mode == 0 || found.mode & EXECUTE_BITS != 0)
+}
+
+priv fn which(program: str, directories: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if program.contains("/") { return if is_executable(program) { .Some(program.clone()) } else { .None } }
+    for root in directories {
+        let candidate = join_path(root, program)
+        if is_executable(candidate) { return .Some(candidate) }
+    }
+    .None
+}

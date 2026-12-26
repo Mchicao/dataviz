@@ -1,0 +1,309 @@
+namespace dv.service_insight
+
+@derive(Eq)
+pub struct KnowledgeAsset {
+    pub schema_version: str = "1.0.0"
+    pub asset_id: str
+    pub tenant_id: str
+    pub asset_kind: AssetKind
+    pub natural_key: str
+    pub display_name: str
+    pub description: Option<str> = .None
+    pub content_fingerprint: str
+    pub origin_kind: str
+    pub first_seen_at: Instant
+    pub last_seen_at: Instant
+    pub state: AssetState = .Active
+    pub created_by: str
+}
+
+@derive(Eq)
+pub struct SemanticEntity {
+    pub schema_version: str = "1.0.0"
+    pub entity_id: str
+    pub tenant_id: str
+    pub ir_version: str
+    pub node_path: str
+    pub entity_type: SemanticEntityType
+    pub grain: Option<str> = .None
+    pub created_at: Instant
+    pub created_by: str
+}
+
+pub struct MetricRegistryEntry {
+    pub schema_version: str = "1.0.0"
+    pub metric_id: str
+    pub tenant_id: str
+    pub asset_id: str
+    pub ir_version: str
+    pub node_path: str
+    pub metric_checksum: str
+    pub owner: str
+    pub certification: MetricCertification = .Uncertified
+    pub certified_by: Option<str> = .None
+    pub certified_at: Option<Instant> = .None
+    pub grain: Option<str> = .None
+    pub default_filter_context: Option<std.json.Value> = .None
+    pub created_at: Instant
+    pub created_by: str
+}
+
+@derive(Eq)
+pub struct BusinessRule {
+    pub schema_version: str = "1.0.0"
+    pub rule_id: str
+    pub tenant_id: str
+    pub ir_version: str
+    pub node_path: str
+    pub statement: str
+    pub references_rls: bool = false
+    pub owner: str
+    pub created_at: Instant
+    pub created_by: str
+}
+
+priv const EPOCH: Instant = Instant { seconds: 0, nanos: 0 }
+
+pub fn publication_version_checksum(semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let content = Record.new()
+    content.put("semantic", semantic.clone())
+    content.put("presentation", presentation.clone())
+    content.put("interaction", interaction.clone())
+    canonical_sha256(content.finish())?
+}
+
+pub fn node_checksum(node: std.json.Value) -> str fails { dv.service_core.ServiceError } { canonical_sha256(node)? }
+
+priv fn check_schema(version: str) fails { dv.service_core.ServiceError } {
+    if version != KNOWLEDGE_SCHEMA_VERSION { fail bad_request("unsupported schema_version") }
+}
+
+priv fn check_ir_version(value: str) fails { dv.service_core.ServiceError } {
+    if !is_sha256_hex(value) { fail bad_request("ir_version must be a 64-char lowercase SHA-256 hex") }
+}
+
+priv fn check_node_path(value: str) fails { dv.service_core.ServiceError } {
+    if !is_valid_node_path(value) { fail bad_request("node_path is invalid") }
+}
+
+pub fn KnowledgeAsset.check_identity(asset: KnowledgeAsset) fails { dv.service_core.ServiceError } {
+    if asset.last_seen_at.is_before(asset.first_seen_at) { fail bad_request("last_seen_at must not precede first_seen_at") }
+    let parts = split_key(asset.natural_key) ?? KeyParts { prefix: asset.natural_key.clone(), rest: "" }
+    match asset.asset_kind {
+        .SourceArtifact => {
+            if parts.prefix != asset.origin_kind { fail bad_request("source_artifact natural key prefix must equal origin_kind") }
+            if parts.rest != asset.content_fingerprint { fail bad_request("source_artifact natural key hash must equal content_fingerprint") }
+        },
+        .SemanticModel | .Dashboard | .Insight => if parts.rest != asset.content_fingerprint { fail bad_request("natural key hash must equal content_fingerprint") },
+        _ => {},
+    }
+}
+
+pub fn KnowledgeAsset.validate(asset: KnowledgeAsset) fails { dv.service_core.ServiceError } {
+    check_schema(asset.schema_version)?
+    check_tenant(asset.tenant_id)?
+    if !is_uuid_lower(asset.asset_id) { fail bad_request("asset_id must be a lowercase UUID string") }
+    if is_blank(asset.display_name) || asset.display_name.char_count() > 512 { fail bad_request("display_name must be a non-empty string (<= 512 chars)") }
+    if has_control(asset.display_name) { fail bad_request("display_name must not contain control characters") }
+    check_scalar_metadata(asset.display_name, "display_name")?
+    if asset.description is .Some(description) {
+        if description.char_count() > 4000 { fail bad_request("description must be a string (<= 4000 chars)") }
+        check_scalar_metadata(description, "description")?
+    }
+    if !is_sha256_hex(asset.content_fingerprint) { fail bad_request("content_fingerprint must be a 64-char lowercase SHA-256 hex") }
+    check_principal(asset.created_by)?
+    validate_natural_key(asset.asset_kind, asset.natural_key)?
+    asset.check_identity()?
+}
+
+pub fn KnowledgeAsset.to_value(asset: KnowledgeAsset) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(asset.schema_version))
+    out.put("asset_id", text_value(asset.asset_id))
+    out.put("tenant_id", text_value(asset.tenant_id))
+    out.put("asset_kind", text_value(asset.asset_kind.text()))
+    out.put("natural_key", text_value(asset.natural_key))
+    out.put("display_name", text_value(asset.display_name))
+    out.put("description", optional_value(asset.description))
+    out.put("content_fingerprint", text_value(asset.content_fingerprint))
+    out.put("origin_kind", text_value(asset.origin_kind))
+    out.put("first_seen_at", zulu_value(asset.first_seen_at))
+    out.put("last_seen_at", zulu_value(asset.last_seen_at))
+    out.put("state", text_value(asset.state.text()))
+    out.put("created_by", text_value(asset.created_by))
+    out.finish()
+}
+
+priv fn asset_from(value: std.json.Value) -> KnowledgeAsset fails { Shape } {
+    let out = KnowledgeAsset {
+        asset_id: "", tenant_id: "", asset_kind: .Table, natural_key: "", display_name: "", content_fingerprint: "", origin_kind: "",
+        first_seen_at: EPOCH, last_seen_at: EPOCH, created_by: "",
+    }
+    let known = [
+        "?schema_version", "asset_id", "tenant_id", "asset_kind", "natural_key", "display_name", "?description", "content_fingerprint", "origin_kind",
+        "first_seen_at", "last_seen_at", "?state", "created_by",
+    ]
+    each_member(value, "KnowledgeAsset", known, true, { index, entry =>
+        match index {
+            0 => out.schema_version = string_from(entry)?,
+            1 => out.asset_id = string_from(entry)?,
+            2 => out.tenant_id = string_from(entry)?,
+            3 => out.asset_kind = asset_kind_at(variant_from(entry, ASSET_KINDS)?),
+            4 => out.natural_key = string_from(entry)?,
+            5 => out.display_name = string_from(entry)?,
+            6 => out.description = optional_string_from(entry)?,
+            7 => out.content_fingerprint = string_from(entry)?,
+            8 => out.origin_kind = string_from(entry)?,
+            9 => out.first_seen_at = instant_from(entry)?,
+            10 => out.last_seen_at = instant_from(entry)?,
+            11 => out.state = asset_state_at(variant_from(entry, ASSET_STATES)?),
+            _ => out.created_by = string_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub fn SemanticEntity.validate(entity: SemanticEntity) fails { dv.service_core.ServiceError } {
+    check_schema(entity.schema_version)?
+    check_tenant(entity.tenant_id)?
+    if !is_uuid_lower(entity.entity_id) { fail bad_request("entity_id must be a lowercase UUID string") }
+    check_ir_version(entity.ir_version)?
+    check_node_path(entity.node_path)?
+    check_principal(entity.created_by)?
+}
+
+pub fn SemanticEntity.to_value(entity: SemanticEntity) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(entity.schema_version))
+    out.put("entity_id", text_value(entity.entity_id))
+    out.put("tenant_id", text_value(entity.tenant_id))
+    out.put("ir_version", text_value(entity.ir_version))
+    out.put("node_path", text_value(entity.node_path))
+    out.put("entity_type", text_value(entity.entity_type.text()))
+    out.put("grain", optional_value(entity.grain))
+    out.put("created_at", zulu_value(entity.created_at))
+    out.put("created_by", text_value(entity.created_by))
+    out.finish()
+}
+
+priv fn entity_from(value: std.json.Value) -> SemanticEntity fails { Shape } {
+    let out = SemanticEntity { entity_id: "", tenant_id: "", ir_version: "", node_path: "", entity_type: .Table, created_at: EPOCH, created_by: "" }
+    let known = ["?schema_version", "entity_id", "tenant_id", "ir_version", "node_path", "entity_type", "?grain", "created_at", "created_by"]
+    each_member(value, "SemanticEntity", known, true, { index, entry =>
+        match index {
+            0 => out.schema_version = string_from(entry)?,
+            1 => out.entity_id = string_from(entry)?,
+            2 => out.tenant_id = string_from(entry)?,
+            3 => out.ir_version = string_from(entry)?,
+            4 => out.node_path = string_from(entry)?,
+            5 => out.entity_type = entity_type_at(variant_from(entry, ENTITY_TYPES)?),
+            6 => out.grain = optional_string_from(entry)?,
+            7 => out.created_at = instant_from(entry)?,
+            _ => out.created_by = string_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv struct Certificate {
+    certified: bool
+    by: Option<str>
+    at: Option<Instant>
+    author: str
+}
+
+priv fn check_certificate(given: Certificate, plural: str, self_certified: str) fails { dv.service_core.ServiceError } {
+    if !given.certified {
+        if given.by.is_some() || given.at.is_some() { fail bad_request("certified_by/certified_at are only valid when certification is 'certified'") }
+        return ()
+    }
+    let incomplete = bad_request("certified $plural require certified_by and certified_at")
+    let reviewer = given.by ?? fail incomplete
+    if given.at.is_none() { fail incomplete }
+    if reviewer == given.author { fail bad_request(self_certified) }
+    if is_agent_principal(reviewer) { fail bad_request("agent principals cannot certify $plural") }
+}
+
+pub fn MetricRegistryEntry.validate(metric: MetricRegistryEntry) fails { dv.service_core.ServiceError } {
+    check_schema(metric.schema_version)?
+    check_tenant(metric.tenant_id)?
+    if !is_uuid_lower(metric.metric_id) || !is_uuid_lower(metric.asset_id) { fail bad_request("metric_id/asset_id must be lowercase UUID strings") }
+    if !is_sha256_hex(metric.ir_version) || !is_sha256_hex(metric.metric_checksum) {
+        fail bad_request("ir_version/metric_checksum must be 64-char lowercase SHA-256 hex")
+    }
+    check_node_path(metric.node_path)?
+    check_principal(metric.owner)?
+    check_principal(metric.created_by)?
+    if metric.certified_by is .Some(reviewer) { check_principal(reviewer)? }
+    if metric.default_filter_context is .Some(context) { check_secret_free_node(context, "default_filter_context")? }
+    let certificate = Certificate {
+        certified: metric.certification == .Certified, by: metric.certified_by.clone(), at: metric.certified_at, author: metric.created_by.clone(),
+    }
+    check_certificate(certificate, "metrics", "certification cannot self-certify: certified_by must differ from created_by")?
+}
+
+pub fn MetricRegistryEntry.to_value(metric: MetricRegistryEntry) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(metric.schema_version))
+    out.put("metric_id", text_value(metric.metric_id))
+    out.put("tenant_id", text_value(metric.tenant_id))
+    out.put("asset_id", text_value(metric.asset_id))
+    out.put("ir_version", text_value(metric.ir_version))
+    out.put("node_path", text_value(metric.node_path))
+    out.put("metric_checksum", text_value(metric.metric_checksum))
+    out.put("owner", text_value(metric.owner))
+    out.put("certification", text_value(metric.certification.text()))
+    out.put("certified_by", optional_value(metric.certified_by))
+    out.put("certified_at", optional_zulu(metric.certified_at))
+    out.put("grain", optional_value(metric.grain))
+    out.put("default_filter_context", metric.default_filter_context.clone() ?? .Null)
+    out.put("created_at", zulu_value(metric.created_at))
+    out.put("created_by", text_value(metric.created_by))
+    out.finish()
+}
+
+priv fn metric_from(value: std.json.Value) -> MetricRegistryEntry fails { Shape } {
+    let out = MetricRegistryEntry {
+        metric_id: "", tenant_id: "", asset_id: "", ir_version: "", node_path: "", metric_checksum: "", owner: "", created_at: EPOCH, created_by: "",
+    }
+    let known = [
+        "?schema_version", "metric_id", "tenant_id", "asset_id", "ir_version", "node_path", "metric_checksum", "owner", "?certification", "?certified_by",
+        "?certified_at", "?grain", "?default_filter_context", "created_at", "created_by",
+    ]
+    each_member(value, "MetricRegistryEntry", known, true, { index, entry =>
+        match index {
+            0 => out.schema_version = string_from(entry)?,
+            1 => out.metric_id = string_from(entry)?,
+            2 => out.tenant_id = string_from(entry)?,
+            3 => out.asset_id = string_from(entry)?,
+            4 => out.ir_version = string_from(entry)?,
+            5 => out.node_path = string_from(entry)?,
+            6 => out.metric_checksum = string_from(entry)?,
+            7 => out.owner = string_from(entry)?,
+            8 => out.certification = metric_certification_at(variant_from(entry, METRIC_CERTIFICATIONS)?),
+            9 => out.certified_by = optional_string_from(entry)?,
+            10 => out.certified_at = optional_instant_from(entry)?,
+            11 => out.grain = optional_string_from(entry)?,
+            12 => out.default_filter_context = if entry.is_null() { .None } else { .Some(object_from(entry)?) },
+            13 => out.created_at = instant_from(entry)?,
+            _ => out.created_by = string_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub fn BusinessRule.validate(rule: BusinessRule) fails { dv.service_core.ServiceError } {
+    check_schema(rule.schema_version)?
+    check_tenant(rule.tenant_id)?
+    if !is_uuid_lower(rule.rule_id) { fail bad_request("rule_id must be a lowercase UUID string") }
+    check_ir_version(rule.ir_version)?
+    check_node_path(rule.node_path)?
+    check_statement(rule.statement)?
+    check_principal(rule.owner)?
+    check_principal(rule.created_by)?
+}
+
+priv fn check_statement(statement: str) fails { dv.service_core.ServiceError } {
+    if is_blank(statement) || statement.char_count() > 2000 { fail bad_request("statement must be a non-empty string (<= 2000 chars)") }
+    check_scalar_metadata(statement, "statement")?
+}

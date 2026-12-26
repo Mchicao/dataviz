@@ -1,0 +1,326 @@
+namespace dv.service_connectors_check
+
+priv const DAY_NS: i64 = 86400000000000
+priv const CHUNK_BYTES: u64 = 16384
+priv const RESERVE_BYTES: u64 = 256
+
+priv struct CheckFailed {
+    what: str
+}
+
+priv fn failed(what: str) -> CheckFailed { CheckFailed { what: what.clone() } }
+
+priv struct Authority {
+    root: Vec<u8>
+    chain_pem: Vec<u8>
+    key_pem: Vec<u8>
+    host: str
+}
+
+priv fn secret_key() -> [u8; 32] needs { std.sys.Random } fails { CheckFailed } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail failed("no random bytes") }
+    if bytes.len() != 32 { fail failed("too few random bytes") }
+    tls.array32(bytes.view_of())
+}
+
+priv fn authority(host: str) -> Authority needs { std.sys.Random, std.sys.Clock } fails { CheckFailed } {
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - DAY_NS },
+        not_after: std.time.Timestamp { ns: now.ns + DAY_NS },
+    }
+    let root_key = secret_key()?
+    let leaf_key = secret_key()?
+    let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "Loopback check", key: root_key, serial: [1; 16], validity }) catch {
+        _ => fail failed("cannot create the test authority")
+    }
+    let leaf = tls.cert_leaf_p256(host, validity, root.view_of(), root_key, leaf_key, [2; 16]) catch {
+        _ => fail failed("cannot create the test certificate")
+    }
+    let key_pem = tls.p256_pkcs8_pem(leaf_key) catch { _ => fail failed("cannot encode the test key") }
+    Authority { root, chain_pem: tls.cert_pem(leaf.view_of()), key_pem, host: host.clone() }
+}
+
+priv fn server_for(identity: Authority) -> tls.TlsServer fails { CheckFailed } {
+    let served = tls.ServerIdentity.from_pem(identity.chain_pem.view_of(), identity.key_pem.view_of(), [identity.host.clone()]) catch {
+        _ => fail failed("the test certificate does not load")
+    }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [served], fallback: .Some(0), alpn: ["http/1.1"] }) catch {
+        _ => fail failed("the test server does not start")
+    }
+}
+
+priv enum Reply {
+    Whole { text: str }
+    Sized { status: str, head: str, fill: u64, tail: str }
+    Drip { head: str }
+}
+
+priv linear struct Link {
+    fd: std.os.Fd
+    session: tls.Session
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net } {
+    let Link { fd, session, .. } = move link
+    session.abort()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, tx.view_of())
+    tx.clear()
+    sent.is_ok()
+}
+
+priv fn write_all(mut link: Link, data: [u8]) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let end = std.num.min<u64>(sent + CHUNK_BYTES, data.len())
+        link.tx.reserve(tls.sealed_len(end - sent) + RESERVE_BYTES)
+        if link.session.seal(data[sent..end], mut link.tx).is_err() { return false }
+        if !flush(link.fd, mut link.tx) { return false }
+        sent = end
+    }
+    true
+}
+
+priv fn send_reply(mut link: Link, reply: Reply) needs { std.sys.Net, std.sys.Clock } {
+    match reply {
+        .Whole { text } => { let _ = write_all(mut link, text) }
+        .Sized { status, head, fill, tail } => {
+            let length = head.len() + fill + tail.len()
+            let body = "HTTP/1.1 $status\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$head"
+            body.push(std.text.repeat("a", fill))
+            body.push(tail)
+            let _ = write_all(mut link, body)
+        }
+        .Drip { head } => {
+            let alive = write_all(mut link, head)
+            for _ in 0..100 {
+                if !alive { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+                alive = write_all(mut link, " ")
+            }
+        }
+    }
+}
+
+priv fn is_complete(request: str) -> bool {
+    let head: Option<u64> = try request.find("\r\n\r\n")
+    let .Some(end) = head else { return false }
+    let lower = std.text.lower(request[0..end])
+    let label = "content-length: "
+    let marker: Option<u64> = try lower.find(label)
+    let .Some(at) = marker else { return true }
+    let expected: u64 = 0
+    for i in at + label.len()..lower.len() {
+        let b = lower.byte(i)
+        if b < '0' || b > '9' { break }
+        expected = expected * 10 + (b - '0').to_u64()
+    }
+    request.len() >= end + 4 + expected
+}
+
+priv fn receive(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, CHUNK_BYTES)
+    if read is .Ok(count) { count > 0 } else { false }
+}
+
+priv fn read_request(mut link: Link) -> str needs { std.sys.Net } {
+    let received = std.bytes.Bytes.new()
+    while !is_complete(std.text.from_utf8_lossy(received.view_of())) {
+        let opened: Result<tls.Opened, tls.Error> = try link.session.open(mut link.rx, mut received, mut link.tx)
+        let .Ok(step) = opened else { break }
+        if step is .PeerClosed { break }
+        if step is .NeedMore && !receive(link.fd, mut link.rx) { break }
+    }
+    std.text.from_utf8_lossy(received.view_of())
+}
+
+priv fn shake(server: tls.TlsServer, move fd: std.os.Fd) -> Option<Link> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop (current: tls.ServerHandshake = server.handshake([7; 32])) {
+        let step: Result<tls.ServerProgress, tls.Error> = try current.step(mut rx, mut tx)
+        let delivered = flush(fd, mut tx)
+        match move step {
+            .Ok(.Established { session, .. }) => break .Some(Link { fd, session, rx, tx }),
+            .Ok(.NeedMore { hs }) => {
+                if delivered && receive(fd, mut rx) { continue(hs) }
+                let _ = hs.abort()
+                std.sys.Net.close(move fd) ?? ()
+                break .None
+            }
+            .Err(_) => {
+                std.sys.Net.close(move fd) ?? ()
+                break .None
+            }
+        }
+    }
+}
+
+priv fn serve_once(listener: std.os.Fd, identity: Authority, reply: Reply) -> str needs { std.sys.Net, std.sys.Clock } {
+    let loaded: Option<tls.TlsServer> = try server_for(identity)
+    let .Some(server) = move loaded else { return "" }
+    defer server.close()
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else { return "" }
+    answer_on(server, move fd, reply)
+}
+
+priv fn answer_on(server: tls.TlsServer, move fd: std.os.Fd, reply: Reply) -> str needs { std.sys.Net, std.sys.Clock } {
+    let opened = shake(server, move fd)
+    let .Some(link) = move opened else { return "" }
+    let request = read_request(mut link)
+    send_reply(mut link, reply)
+    close_link(move link)
+    request
+}
+
+priv struct Tunneled {
+    asked: str
+    request: str
+}
+
+priv fn tunnel_once(listener: std.os.Fd, identity: Authority, reply: Reply) -> Tunneled needs { std.sys.Net, std.sys.Clock } {
+    let nothing = Tunneled { asked: "", request: "" }
+    let loaded: Option<tls.TlsServer> = try server_for(identity)
+    let .Some(server) = move loaded else { return nothing }
+    defer server.close()
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else { return nothing }
+    let head = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(head.view_of()).contains("\r\n\r\n") {
+        if !receive(fd, mut head) {
+            std.sys.Net.close(move fd) ?? ()
+            return nothing
+        }
+    }
+    for part in ["HTTP/1.1 200 Connection ", "established\r\nVia: check\r\n\r\n"] {
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(part))
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    Tunneled { asked: std.text.from_utf8_lossy(head.view_of()), request: answer_on(server, move fd, reply) }
+}
+
+priv struct CoverPlan {
+    version: dv.openssl.FixtureProtocol
+    tunnel: str
+    inner: Reply
+    turns: u64
+}
+
+priv struct Covered {
+    asked: str
+    request: str
+}
+
+priv fn send_sealed(fd: std.os.Fd, mut cover: dv.openssl.Session, data: [u8]) -> bool needs { std.sys.Net, dv.openssl.Sys } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let end = std.num.min<u64>(sent + CHUNK_BYTES, data.len())
+        let tx = std.bytes.Bytes.new()
+        if (try cover.send(data[sent..end], mut tx)).is_err() || !flush(fd, mut tx) { return false }
+        sent = end
+    }
+    true
+}
+
+priv fn read_sealed(fd: std.os.Fd, mut cover: dv.openssl.Session, mut plain: std.bytes.Bytes) -> bool needs { std.sys.Net, dv.openssl.Sys } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let before = plain.len()
+    while plain.len() == before {
+        let ready = cover.receive(rx.view_of(), mut plain, mut tx) catch { _ => return false }
+        rx.clear()
+        if !tx.is_empty() && !flush(fd, mut tx) { return false }
+        if !ready && !receive(fd, mut rx) { return false }
+    }
+    true
+}
+
+priv fn open_guard(fd: std.os.Fd, mut cover: dv.openssl.Session) -> bool needs { std.sys.Net, dv.openssl.Sys } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop {
+        if !receive(fd, mut rx) { return false }
+        let ready = cover.step(rx.view_of(), mut tx) catch { _ => return false }
+        rx.clear()
+        if !tx.is_empty() && !flush(fd, mut tx) { return false }
+        if ready { return true }
+    }
+}
+
+priv fn cover_once(listener: std.os.Fd, guard: Authority, identity: Authority, plan: CoverPlan) -> Covered needs { std.sys.Net, std.sys.Clock, dv.openssl.Sys, std.tasks.Tasks } {
+    let nothing = Covered { asked: "", request: "" }
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+    let .Some(fd) = move accepted else { return nothing }
+    defer std.sys.Net.close(move fd) ?? ()
+    let cover = dv.openssl.fixture_server(guard.chain_pem.view_of(), guard.key_pem.view_of(), plan.version) catch { _ => return nothing }
+    defer cover.close()
+    if !open_guard(fd, mut cover) { return nothing }
+    let asked = std.bytes.Bytes.new()
+    for _ in 0..std.num.max<u64>(plan.turns, 1) {
+        let turn = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(turn.view_of()).contains("\r\n\r\n") { if !read_sealed(fd, mut cover, mut turn) { return nothing } }
+        asked.push_bytes(turn.view_of())
+        if plan.turns > 0 && !send_sealed(fd, mut cover, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")) { return nothing }
+    }
+    let first = std.text.from_utf8_lossy(asked.view_of())
+    if plan.turns > 0 { return Covered { asked: first, request: "" } }
+    let _ = send_sealed(fd, mut cover, std.bytes.of_str(plan.tunnel))
+    if !plan.tunnel.starts_with("HTTP/1.1 200") { return Covered { asked: first, request: "" } }
+    Covered { asked: first, request: relay(fd, mut cover, identity, plan.inner) }
+}
+
+priv fn relay(fd: std.os.Fd, mut cover: dv.openssl.Session, identity: Authority, reply: Reply) -> str needs { std.sys.Net, std.sys.Clock, dv.openssl.Sys } {
+    let loaded: Option<tls.TlsServer> = try server_for(identity)
+    let .Some(server) = move loaded else { return "" }
+    defer server.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let shaken: Option<tls.Session> = loop (current: tls.ServerHandshake = server.handshake([7; 32])) {
+        let step: Result<tls.ServerProgress, tls.Error> = try current.step(mut rx, mut tx)
+        let delivered = send_sealed(fd, mut cover, tx.view_of())
+        tx.clear()
+        match move step {
+            .Ok(.Established { session, .. }) => break .Some(session),
+            .Ok(.NeedMore { hs }) => {
+                if delivered && read_sealed(fd, mut cover, mut rx) { continue(hs) }
+                let _ = hs.abort()
+                break .None
+            }
+            .Err(_) => break .None,
+        }
+    }
+    let .Some(session) = move shaken else { return "" }
+    let received = std.bytes.Bytes.new()
+    let complete = false
+    while !complete {
+        let opened: Result<tls.Opened, tls.Error> = try session.open(mut rx, mut received, mut tx)
+        let .Ok(step) = opened else { break }
+        if step is .PeerClosed { break }
+        if step is .NeedMore {
+            complete = is_complete(std.text.from_utf8_lossy(received.view_of()))
+            if !complete && !read_sealed(fd, mut cover, mut rx) { break }
+        }
+    }
+    let text = match reply {
+        .Whole { text } => text.clone(),
+        .Sized { status, head, fill, tail } => "HTTP/1.1 $status\r\nContent-Length: ${head.len() + fill + tail.len()}\r\nConnection: close\r\n\r\n$head${"a".repeat(fill)}$tail",
+        .Drip { head } => head.clone(),
+    }
+    let sent: u64 = 0
+    while sent < text.len() {
+        let end = std.num.min<u64>(sent + CHUNK_BYTES, text.len())
+        tx.clear()
+        tx.reserve(tls.sealed_len(end - sent) + RESERVE_BYTES)
+        if session.seal(text[sent..end], mut tx).is_err() || !send_sealed(fd, mut cover, tx.view_of()) { break }
+        sent = end
+    }
+    session.abort()
+    std.text.from_utf8_lossy(received.view_of())
+}

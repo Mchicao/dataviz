@@ -1,0 +1,208 @@
+namespace dv.render_plan
+
+priv const FIELDS: str = "{\"name\":\"region\",\"hidden\":false,\"expression\":null}"
+priv const AMOUNT: str = ",{\"name\":\"amount\",\"hidden\":false,\"expression\":null}"
+priv const V2_LAYERS: str = """
+    [{"mark":"bar","x_role":"row","y_role":"value","series_role":"series","position":"stack"},
+     {"mark":"rect","x_role":"row","y_role":"value","y2_role":"comparison_metric","axis":"right"},
+     {"mark":"rule","value":0,"label":"Target"},
+     {"mark":"rect","y_min":-2.5,"y_max":0}]
+    """
+
+priv fn json(source: str) -> std.json.Value fails { Failure } {
+    std.json.decode_value_bytes(std.bytes.of_str(source).view_of(), MAX_DEPTH) catch { std.json.Bad { .. } => fail failure("invalid test JSON") }
+}
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split("/") {
+        let digits = !step.is_empty() && step[0..1] >= "0" && step[0..1] <= "9"
+        if digits {
+            let index = step.parse_u64() catch { std.Malformed | std.Overflow => return text_json("<bad index>") }
+            let .Some(next) = current.at_view(index) else { return text_json("<missing>") }
+            current = next.to_owned()
+        } else {
+            let .Some(next) = current.get_view(step) else { return text_json("<missing>") }
+            current = next.to_owned()
+        }
+    }
+    current
+}
+
+priv fn shows(value: std.json.Value, path: str, expected: str) -> bool fails { Failure } {
+    equal(at(value, path), json(expected)?)
+}
+
+priv fn refused(source: str) -> bool fails { Failure } {
+    let value = json(source)?
+    let failed = false
+    compile(value) catch { Failure { .. } => { failed = true; .Null } }
+    failed
+}
+
+priv fn compiled(source: str) -> std.json.Value fails { Failure } { compile(json(source)?)? }
+
+struct Synthetic {
+    entities: str
+    metrics: str = ""
+    filters: str = ""
+    presentation: str = "null"
+    interaction: str = "null"
+}
+
+priv fn source_of(s: Synthetic) -> str {
+    "{\"protocol\":\"dataviz.render_plan.v1\",\"model\":{\"schema_version\":\"2.0.0\",\"name\":\"synthetic\",\"entities\":[${s.entities}],\"metrics\":[${s.metrics}],\"parameters\":[],\"filters\":[${s.filters}]},\"presentation\":${s.presentation},\"interaction\":${s.interaction},\"casefold\":{},\"repr_escapes\":{}}"
+}
+
+priv fn entity(name: str, fields: str) -> str { "{\"name\":\"$name\",\"hidden\":false,\"fields\":[$fields]}" }
+
+priv fn page(intent: str, properties: str, bindings: str) -> str {
+    "{\"pages\":[{\"page_id\":\"summary\",\"name\":\"Summary\",\"display_name\":\"Summary\",\"visuals\":[{\"visual_id\":\"regions\",\"intent\":\"$intent\",\"title\":\"Regions\",\"is_visible\":true,\"geometry\":{\"x\":0.0,\"y\":0.0,\"width\":400.0,\"height\":300.0,\"z_index\":0,\"layout_mode\":\"tiled\"},\"properties\":$properties,\"bindings\":[$bindings]}]}]}"
+}
+
+priv fn plain() -> str { source_of(Synthetic { entities: entity("sales", FIELDS) }) }
+
+priv fn snapshot(intent: str, properties: str, field: str) -> str {
+    let binding = "{\"field_name\":\"$field\",\"role\":\"row\",\"aggregation\":null,\"sort_order\":\"desc\",\"format_string\":null}"
+    source_of(Synthetic { entities: entity("sales", FIELDS), presentation: page(intent, properties, binding) })
+}
+
+priv fn node(kind: str, name: str, owner: str, op: str, children: str) -> str {
+    "{\"kind\":\"$kind\",\"name\":\"$name\",\"entity\":\"$owner\",\"value\":null,\"data_type\":\"unknown\",\"op\":\"$op\",\"distinct\":false,\"children\":[$children]}"
+}
+
+priv fn total() -> str { node("agg", "sum", "", "", node("field_ref", "amount", "sales", "", "")) }
+
+priv fn metric(name: str, format: str, expression: str) -> str {
+    "{\"name\":\"$name\",\"entity\":\"sales\",\"hidden\":false,\"format_string\":\"$format\",\"expression\":$expression}"
+}
+
+priv fn formatted_with(intent: str, bindings: str, metrics: str) -> Synthetic {
+    Synthetic { entities: entity("sales", "$FIELDS$AMOUNT"), metrics: metrics.clone(), presentation: page(intent, "{}", bindings) }
+}
+
+priv fn formatted(intent: str, bindings: str) -> Synthetic {
+    let metrics: Vec<str> = []
+    for name in ["revenue", "cost", "margin", "units"] { metrics.push(metric(name, "", total())) }
+    formatted_with(intent, bindings, std.text.join(metrics, ","))
+}
+
+priv fn bind(field: str, role: str, aggregation: str, format: str) -> str {
+    let shown = if aggregation.is_empty() { "null" } else { "\"$aggregation\"" }
+    "{\"binding_id\":\"${role}_$field\",\"field_name\":\"$field\",\"role\":\"$role\",\"aggregation\":$shown,\"sort_order\":null,\"format_string\":\"$format\"}"
+}
+
+priv fn format_of(intent: str, bindings: Vec<str>) -> str fails { Failure } {
+    let output = compiled(source_of(formatted(intent, std.text.join(bindings, ","))))?
+    let visual = at(output, "visuals/0")
+    let .Some(found) = visual.get_view("format_string") else { return "<none>" }
+    found.as_str() ?? "<not text>"
+}
+
+test "semantic table is computed" {
+    let output = compiled(plain())?
+    assert shows(output, "visuals/0/data_roles", "{\"region\":\"entity:sales.region\"}")?
+    assert shows(output, "visuals/0/name", "\"table_sales\"")?
+    assert shows(output, "schema_version", "\"2.1.0\"")?
+}
+
+test "hidden entity is not rendered" {
+    let output = compiled(plain().replace("\"name\":\"sales\",\"hidden\":false", "\"name\":\"sales\",\"hidden\":true"))?
+    assert shows(output, "visuals", "[]")?
+}
+
+test "duplicate keys are rejected at every depth" {
+    for input in ["{\"x\":1,\"x\":2}", "{\"a\":{\"x\":1,\"x\":1}}", "{\"x\":1,\"\\u0078\":2}"] {
+        assert unparsed(input)
+    }
+    assert !unparsed("{\"x\":1,\"y\":{\"x\":1}}")
+}
+
+priv fn unparsed(input: str) -> bool {
+    let failed = false
+    parse(std.bytes.of_str(input).view_of()) catch { Failure { .. } => { failed = true; .Null } }
+    failed
+}
+
+test "integers floats and booleans remain distinct" {
+    let parsed = parse(std.bytes.of_str("[true,1,1.0,1234567890123456789012345678901234567890]").view_of())?
+    assert parsed.encode() == "[true,1,1.0,1234567890123456789012345678901234567890]"
+    assert !equal(at(parsed, "1"), at(parsed, "2"))
+    assert !equal(at(parsed, "0"), at(parsed, "1"))
+}
+
+test "unknown and wrong types fail closed" {
+    assert refused(plain().replace("\"parameters\":[]", "\"parameters\":[],\"extra\":true"))?
+    assert refused(plain().replace("\"name\":\"sales\",\"hidden\":false", "\"name\":\"sales\",\"hidden\":0"))?
+    assert !refused(plain())?
+}
+
+test "closed custom spec is normalized" {
+    let source = "{\"schema_version\":\"1.0.0\",\"max_data_points\":10,\"layers\":[{\"mark\":\"line\",\"x_role\":\"x_axis\",\"y_role\":\"value\",\"color\":null}]}"
+    let spec = custom_spec(json(source)?)?
+    assert equal(spec.normalized, json(source.replace(",\"color\":null", ""))?)
+    let failed = false
+    custom_spec(json(source.replace("\"color\":null", "\"javascript\":\"no\""))?) catch { Failure { .. } => { failed = true; spec.clone() } }
+    assert failed
+}
+
+test "depth and byte limits reject before parse" {
+    assert unparsed(" ".repeat(MAX_BYTES + 1))
+    assert unparsed("${"[".repeat(121)}0${"]".repeat(121)}")
+    assert !unparsed("${"[".repeat(120)}0${"]".repeat(120)}")
+}
+
+test "worker errors are status only" {
+    let output = run(std.bytes.of_str("invalid private text").view_of()).to_str()?
+    assert equal(json(output)?, json("{\"protocol\":\"dataviz.render_plan.v1\",\"status\":\"error\"}")?)
+}
+
+test "snapshot query is computed from bindings" {
+    let output = compiled(snapshot("table", "{}", "region"))?
+    let query = at(output, "visuals/0/query")
+    assert shows(query, "from_datasource", "\"sales\"")?
+    assert shows(query, "select/0/alias", "\"region\"")?
+    assert shows(query, "select/0/expression/entity", "\"sales\"")?
+    assert shows(query, "sort_by/0/direction", "\"desc\"")?
+    assert equal(at(query, "group_by"), json("[${at(query, "select/0/expression").encode()}]")?)
+}
+
+test "unavailable query keeps bindings and exact reason" {
+    let output = compiled(snapshot("table", "{}", "missing"))?
+    assert at(output, "visuals/0/query").is_null()
+    assert shows(output, "visuals/0/data_roles", "{\"row\":\"field:missing\"}")?
+    assert shows(output, "metadata/diagnostics/0/reason", "\"Executable query unavailable: field 'missing' is missing or ambiguous\"")?
+}
+
+priv fn v2_spec(version: str, axes: str, palette: str, role: str) -> str {
+    "{\"schema_version\":\"$version\",\"max_data_points\":25,\"layers\":$V2_LAYERS,\"axes\":$axes,\"palette\":\"$palette\",\"selection\":{\"role\":\"$role\"}}"
+}
+
+priv const LEFT_AXIS: str = "{\"left\":{\"title\":\"Sales\",\"format\":\"currency\"}}"
+
+test "custom v2 spec is normalized and bounds the query limit" {
+    let spec = v2_spec("2.0.0", LEFT_AXIS, "diverging", "series")
+    for (limit, expected) in [
+        ("", "25"), (",\"query_limit\":7", "7"), (",\"query_limit\":0", "0"), (",\"query_limit\":40", "25"),
+        (",\"query_limit\":1234567890123456789012345678901234567890", "25"),
+    ] {
+        let output = compiled(snapshot("custom_visual", "{\"custom_visual_spec\":$spec$limit}", "region"))?
+        let visual = at(output, "visuals/0")
+        assert shows(visual, "query/limit", expected)?
+        assert shows(visual, "custom_spec/layers/0/axis", "\"left\"")?
+        assert shows(visual, "custom_spec/layers/2/value", "0")?
+        assert shows(visual, "custom_spec/palette", "\"diverging\"")?
+        assert shows(visual, "custom_spec/selection", "{\"role\":\"series\"}")?
+    }
+    let output = compiled(snapshot("table", "{}", "region"))?
+    assert at(output, "visuals/0/query/limit").is_null()
+}
+
+test "custom v2 spec rejections fail closed" {
+    for spec in [
+        v2_spec("2.0.0", LEFT_AXIS, "neon", "series"), v2_spec("2.0.0", LEFT_AXIS, "diverging", "size"),
+        v2_spec("2.0.0", "{\"top\":{}}", "diverging", "series"), v2_spec("1.0.0", LEFT_AXIS, "diverging", "series"),
+    ] {
+        assert refused(snapshot("custom_visual", "{\"custom_visual_spec\":$spec}", "region"))?
+    }
+}

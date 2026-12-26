@@ -1,0 +1,54 @@
+namespace dv.dax_result_comparator
+
+priv fn visual(e: str, t: str, a: str) -> str fails { std.Malformed } {
+    let input = """
+    {"protocol":"$PROTOCOL","op":"compare_visual","visual_id":"V","measure":"M",
+    "expected_value":$e,"tolerance":$t,"dax_value":$a}
+    """
+    run(input).to_str()?
+}
+
+test "integer differences and limits retain more than 53 bits" {
+    assert visual("9007199254740993", "0", "9007199254740992")?.contains("mismatch")
+    assert visual("-9223372036854775808", "2", "9223372036854775807")?.contains("\"match\"")
+    assert visual("9223372036854775808", "0", "0")?.contains("invalid_int_scalar")
+    assert visual("0", "9007199254740992.0", "9007199254740993")?.contains("mismatch")
+    assert visual("0", "1e309", "1")?.contains("json_bad_number")
+}
+
+test "nonfinite values, booleans and negative zero keep Python text" {
+    let nan = r#"{"$nonfinite":"nan"}"#
+    let inf = r#"{"$nonfinite":"inf"}"#
+    assert visual("true", "false", nan)?.contains("expected=True dax=nan")
+    assert visual("-0.0", "0", inf)?.contains("expected=-0.0 dax=inf")
+    assert visual("-0", "0", "1")?.contains("expected=0 dax=1")
+    assert visual("1", nan, "1")?.contains("mismatch")
+    assert visual("1", inf, "3")?.contains("\"match\"")
+}
+
+test "query measure fallback and invalid tolerance are lazy" {
+    let request = """
+    {"protocol":"$PROTOCOL","op":"compare_corpus",
+    "oracles":[{"visual_id":"V","tolerance":null}],
+    "queries":[{"visual_id":"V","measure":null},{"visual_id":"V","measure":"last"}],
+    "results":{"V":2}}
+    """
+    let answer = run(request).to_str()?
+    assert answer.contains("last") && answer.contains("missing expected_value")
+    assert run(request.replace("\"last\"", "null")).to_str()?.contains("invalid_query_measure")
+    assert run(request.replace("\"tolerance\"", "\"expected_value\":1,\"tolerance\"")).to_str()?.contains("invalid_tolerance")
+}
+
+test "the first invalid token wins even before duplicate detection" {
+    assert run(r#"{"v":1e309,"v":2}"#).to_str()?.contains("json_bad_number")
+    assert run(r#"{"v":1,"v":2,"x":1e309}"#).to_str()?.contains("json_duplicate_key")
+    assert run("9".repeat(4301)).to_str()?.contains("json_number_budget")
+    assert run("9".repeat(4300)).to_str()?.contains("request_must_be_object")
+}
+
+test "work exhaustion and deadline checks reject" {
+    let work = Work { remaining: 257, deadline: 0 }
+    assert (try tick(mut work)).is_err()
+    work.remaining = 0
+    assert (try tick(mut work)).is_err()
+}

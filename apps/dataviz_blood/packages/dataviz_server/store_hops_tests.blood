@@ -1,0 +1,141 @@
+namespace dv.dataviz_server
+
+priv fn hop_reply(status: u16, location: str, body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if !location.is_empty() { headers.set("location", location)? }
+    headers.set("etag", "\"tag\"")?
+    headers.set("content-length", "${body.len()}")?
+    http.StubReply.Ok { status, headers, body: std.slice.to_vec(std.bytes.of_str(body)) }
+}
+
+priv fn hop_route(url: str, move reply: http.StubReply) -> http.StubRoute {
+    http.StubRoute { method: .None, matcher: http.StubMatch.Url { url: url.clone() }, reply }
+}
+
+priv fn signed_request(method: http.Method, url: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("authorization", "synthetic")?
+    headers.set("x-amz-date", "20260101T000000Z")?
+    headers.set("content-type", "application/octet-stream")?
+    let body = if method is .Get | .Head { http.ClientBody.Empty } else { http.ClientBody.Text { data: "payload" } }
+    http.ClientRequest { method, url: url.clone(), headers, body, timeout: http.ClientTimeout { connect_ms: 5000, headers_ms: 0, total_ms: 30000, idle_ms: 0 } }
+}
+
+priv struct Followed {
+    outcome: Result<u16, http.ClientError>
+    sent: Vec<http.ClientRequest>
+}
+
+priv fn followed(method: http.Method, status: u16, location: str) -> Followed needs { http.Client, http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let start = "https://store.test/bucket/key"
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    http.ClientStubCtrl.add_route(hop_route(start, hop_reply(status, location, "")?))
+    http.ClientStubCtrl.set_default_reply(.Some(hop_reply(200, "", "data")?))
+    let request = signed_request(method, start)?
+    let outcome: Result<u16, http.ClientError> = try opened_status(request)
+    Followed { outcome, sent: http.ClientStubCtrl.requests() }
+}
+
+priv fn opened_status(request: http.ClientRequest) -> u16 needs { http.Client } fails { http.ClientError } {
+    let response = http.Client.open(request)?
+    let status = response.status
+    response.close_quiet()
+    status
+}
+
+test "a redirected read keeps its signature on the same host only" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Client.StoreHops(false) } {
+        let near = followed(.Get, 307, "/bucket/other?x=1#part")?
+        assert near.outcome == .Ok(200) && near.sent.len() == 2
+        assert near.sent[1].url == "https://store.test/bucket/other?x=1#part"
+        assert near.sent[1].headers.get("authorization") == .Some("synthetic")
+        assert near.sent[1].headers.get("referer") == .Some("https://store.test/bucket/key")
+        for place in ["https://other.test/key", "https://store.test:8443/key"] {
+            let far = followed(.Get, 302, place)?
+            assert far.outcome == .Ok(200) && far.sent[1].headers.get("authorization").is_none()
+            assert far.sent[1].headers.get("x-amz-date") == .Some("20260101T000000Z")
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "uploads are not replayed and posts change shape like the native client" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Client.StoreHops(false) } {
+        let kept: Vec<u16> = [301, 302, 307, 308]
+        for status in kept {
+            let put = followed(.Put, status, "https://other.test/key")?
+            assert put.outcome == .Ok(status) && put.sent.len() == 1
+        }
+        let seen = followed(.Put, 303, "/next")?
+        assert seen.outcome == .Ok(200) && seen.sent[1].method is .Get && seen.sent[1].body is .Empty
+        let emptied: Vec<u16> = [301, 302, 303]
+        for status in emptied {
+            let post = followed(.Post, status, "/next")?
+            assert post.outcome == .Ok(200) && post.sent[1].method is .Get && post.sent[1].body is .Empty && post.sent[1].headers.get("content-type").is_none()
+        }
+        let repeated: Vec<u16> = [307, 308]
+        for status in repeated {
+            let post = followed(.Post, status, "/next")?
+            assert post.outcome == .Ok(200) && post.sent[1].method is .Post && post.sent[1].body == http.ClientBody.Text { data: "payload" }
+        }
+        assert followed(.Head, 303, "/next")?.sent[1].method is .Head
+        assert followed(.Delete, 302, "/next")?.sent[1].method is .Delete
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "unsafe, broken and endless redirects are refused" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Client.StoreHops(false) } {
+        let plain = followed(.Get, 302, "http://store.test/key")?
+        assert plain.outcome is .Err(_) && plain.sent.len() == 1
+        assert followed(.Get, 302, "")?.outcome == .Ok(302)
+        assert followed(.Get, 302, "https://[bad")?.outcome == .Ok(302)
+        assert followed(.Get, 304, "/next")?.outcome == .Ok(304)
+        let endless = followed(.Get, 302, "https://store.test/bucket/key")?
+        assert endless.outcome is .Err(problem) && problem is .Request { kind, .. } && kind is .TooManyRedirects { .. }
+        assert endless.sent.len() == 11
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()), Client.StoreHops(true) } {
+        let plain = followed(.Get, 302, "http://store.test/key")?
+        assert plain.outcome == .Ok(200) && plain.sent[1].headers.get("referer").is_none() && plain.sent[1].headers.get("authorization").is_none()
+        assert followed(.Get, 302, "ftp://store.test/key")?.outcome is .Err(_)
+    }
+}
+
+priv fn answer_loopback(listener: std.os.Fd) -> str needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = (try std.sys.Net.accept(listener)).ok()
+    let .Some(fd) = move accepted else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let received = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(received.view_of()).contains("\r\n\r\n") {
+        let read = (try std.sys.Net.recv_upto(fd, mut received, 4096)).ok() ?? 0
+        if read == 0 { break }
+    }
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"))
+    std.text.from_utf8_lossy(received.view_of())
+}
+
+priv fn release_loopback(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.close_quiet(std.sys.Net.connect(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port }, .None)?)
+}
+
+test "an IPv6 endpoint is reached and signed with its brackets" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs } {
+        let listener = std.sys.Net.listen(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let settings = S3Settings { endpoint_url: "http://[0:0::1]:$port", bucket: "bucket", access_key_id: "test", secret_access_key: "synthetic", allow_http: true }
+        let objects = settings.options()?
+        let client = objects.client()
+        scope {
+            let server = fork { answer_loopback(listener) }
+            let data = provide { http.DnsLookup, dv.service_connectors.DualStack, http.Client.Reactor(client), Client.StoreHops(true), dv.service_query.ObjectBackend.S3(objects) } { try dv.service_query.ObjectBackend.get("key") }
+            if data is .Err(_) { let _ = try release_loopback(port) }
+            let request = std.text.lower(server.join_ok())
+            assert data is .Ok(found) && std.text.from_utf8_lossy(found) == "data"
+            assert request.contains("get /bucket/key http/1.1\r\n") && request.contains("host: [::1]:$port\r\n")
+        }
+    }
+}

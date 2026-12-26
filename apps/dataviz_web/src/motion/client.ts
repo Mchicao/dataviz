@@ -3,6 +3,7 @@ import { Schema } from 'effect';
 import { projectEndpoint, requestProjectJson } from '../analysis/client';
 import type { AnalysisConnection, AnalysisSnapshot } from '../analysis/client';
 import { HttpRequestError } from '../runtime/http';
+import type { RuntimeFetch } from '../runtime/http';
 import { validateLegacyAuthTarget } from '../security/apiOrigin';
 
 const SceneSchema = Schema.Struct({
@@ -11,7 +12,7 @@ const SceneSchema = Schema.Struct({
   binding: Schema.Struct({ row: Schema.Finite, column: Schema.NonEmptyString, evidence_id: Schema.NonEmptyString }),
   bar_maximum: Schema.NullOr(Schema.Finite),
 });
-export const MotionSpecSchema = Schema.Struct({
+const MotionSpecSchema = Schema.Struct({
   schema_version: Schema.Literal('1.0.0'), motion_id: Schema.NonEmptyString, snapshot_id: Schema.NonEmptyString,
   snapshot_hash: Schema.String, title: Schema.NonEmptyString, format: Schema.Literals(['landscape', 'portrait', 'square']),
   fps: Schema.Literals([24, 30, 60]), background: Schema.String, foreground: Schema.String, accent: Schema.String,
@@ -21,9 +22,9 @@ export const MotionSpecSchema = Schema.Struct({
 export type MotionSpec = Schema.Schema.Type<typeof MotionSpecSchema>;
 export type MotionScene = Schema.Schema.Type<typeof SceneSchema>;
 
-export const MotionJobSchema = Schema.Struct({
+const MotionJobSchema = Schema.Struct({
   job_id: Schema.NonEmptyString, status: Schema.Literals(['prepared', 'queued', 'building', 'inspecting', 'rendering', 'completed', 'failed', 'cancelled', 'interrupted']),
-  snapshot_id: Schema.NonEmptyString, spec_hash: Schema.String,
+  snapshot_id: Schema.NonEmptyString, spec_hash: Schema.String, snapshot_hash: Schema.optional(Schema.String),
   error: Schema.optional(Schema.NullOr(Schema.String)),
   output_url: Schema.optional(Schema.NullOr(Schema.String)),
 });
@@ -39,7 +40,7 @@ export function validateMotionSpec(spec: MotionSpec, snapshot: AnalysisSnapshot)
     const value = snapshot.rows[scene.binding.row]?.[scene.binding.column];
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(scene.scene_id) || ids.has(scene.scene_id) || !scene.title.trim() || scene.title.length > 80 || scene.annotation.length > 160
       || !Number.isFinite(scene.duration_seconds) || scene.duration_seconds < 2 || scene.duration_seconds > 12
-      || !Number.isInteger(scene.binding.row) || !snapshot.evidence.some((evidence) => evidence.evidence_id === scene.binding.evidence_id)
+      || !Number.isInteger(scene.binding.row) || !snapshot.columns.includes(scene.binding.column) || !snapshot.evidence.some((evidence) => evidence.evidence_id === scene.binding.evidence_id)
       || typeof value !== 'number' || !Number.isFinite(value)
       || (scene.kind === 'bar' && (scene.bar_maximum === null || !Number.isFinite(scene.bar_maximum) || scene.bar_maximum <= 0 || value < 0 || value > scene.bar_maximum))
       || (scene.kind === 'metric' && scene.bar_maximum !== null)) {throw new Error('Cada escena necesita una celda numérica autorizada, título, duración de 2 a 12 segundos y escala válida.');}
@@ -61,6 +62,19 @@ function checkedJob(job: MotionJob, snapshotId: string): MotionJob {
   return job;
 }
 
+export async function reviewMotion(connection: AnalysisConnection, snapshot: AnalysisSnapshot, jobId: string, signal?: AbortSignal) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(jobId)) {throw new Error('Revisa el ID del trabajo de video.');}
+  const { spec, job } = await requestProjectJson(connection, `/motion/${encodeURIComponent(jobId)}/review`,
+    Schema.Struct({ spec: MotionSpecSchema, job: MotionJobSchema }), undefined, signal);
+  validateMotionSpec(spec, snapshot);
+  checkedJob(job, snapshot.snapshot_id);
+  if (snapshot.project_id !== connection.projectId || (connection.versionId && snapshot.version_ref !== connection.versionId)
+    || job.job_id !== jobId || job.status !== 'prepared' || (job.snapshot_hash !== undefined && job.snapshot_hash !== spec.snapshot_hash)) {
+    throw new Error('El trabajo no está preparado para este análisis.');
+  }
+  return { spec, job };
+}
+
 export async function prepareMotion(connection: AnalysisConnection, snapshot: AnalysisSnapshot, spec: MotionSpec, signal?: AbortSignal): Promise<MotionJob> {
   validateMotionSpec(spec, snapshot);
   return checkedJob(await requestProjectJson(connection, '/motion', MotionJobSchema, { snapshot_id: snapshot.snapshot_id, spec }, signal), snapshot.snapshot_id);
@@ -78,7 +92,7 @@ export async function changeMotionJob(connection: AnalysisConnection, job: Motio
   return result;
 }
 
-export async function fetchMotionArtifact(connection: AnalysisConnection, job: MotionJob, asset: 'video' | 'captions', signal?: AbortSignal, fetchImpl: typeof fetch = fetch): Promise<Blob> {
+export async function fetchMotionArtifact(connection: AnalysisConnection, job: MotionJob, asset: 'video' | 'captions', signal?: AbortSignal, fetchImpl: RuntimeFetch = connection.fetchImpl ?? fetch): Promise<Blob> {
   if (job.status !== 'completed') {throw new Error('Espera a que termine la generación del video.');}
   const endpoint = `${projectEndpoint(connection)}/motion/${encodeURIComponent(job.job_id)}/${asset}`;
   try {
@@ -87,6 +101,6 @@ export async function fetchMotionArtifact(connection: AnalysisConnection, job: M
     throw new HttpRequestError({ cause: error, endpoint, kind: 'config', message: 'authorization is restricted to trusted API origins' });
   }
   const response = await fetchImpl(endpoint, { method: 'GET', headers: { Authorization: `Bearer ${connection.authToken}` }, signal, redirect: 'error' });
-  if (!response.ok) {throw new HttpRequestError({ endpoint, kind: 'http', status: response.status, message: 'No se pudo descargar el artefacto autorizado.' });}
+  if (!response.ok || !response.blob) {throw new HttpRequestError({ endpoint, kind: 'http', status: response.status, message: 'No se pudo descargar el artefacto autorizado.' });}
   return response.blob();
 }

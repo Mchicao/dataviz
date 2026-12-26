@@ -1,0 +1,119 @@
+namespace dv.dax_parser.dax_lowering
+
+priv struct Period {
+    family: str
+    count: i64
+    unit: str
+}
+
+priv struct Bounds {
+    low: Node
+    high: Node
+    shape: str
+}
+
+priv struct Steps {
+    span: str
+    size: i64
+}
+
+priv fn period_unit(text: str) -> str fails { Fail } {
+    match text {
+        "DAY" => "day",
+        "MONTH" | "MTD" => "month",
+        "QUARTER" | "QTD" => "quarter",
+        "YEAR" | "YTD" => "year",
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn single_period(name: str) -> Period fails { Fail } {
+    if name == "SAMEPERIODLASTYEAR" { return Period { family: "DATEADD", count: -1, unit: "year" } }
+    for family in ["PREVIOUS", "NEXT", "DATES"] {
+        if name.starts_with(family) {
+            return Period { family: family.clone(), count: 0, unit: period_unit(name[family.len()..])?.clone() }
+        }
+    }
+    fail .Unsupported
+}
+
+priv fn period_of(name: str, args: Vec<Node>) -> Period fails { Fail } {
+    if args.len() == 1 { return single_period(name)? }
+    if args.len() != 3 || args[2].kind != "unit" { fail .Unsupported }
+    let count = whole_argument(args[1])?
+    if count > 1000 || count < -1000 { fail .Unsupported }
+    Period { family: name.clone(), count, unit: period_unit(args[2].name)?.clone() }
+}
+
+priv fn stepped(move given: Node, steps: Steps, count: i64) -> Node fails { Fail } {
+    moved(move given, steps.span, count * steps.size)?
+}
+
+priv fn contiguous(period: Period, steps: Steps, move first: Node, move last: Node) -> Bounds fails { Fail } {
+    Bounds {
+        low: stepped(start_of(move first, period.unit)?, steps, period.count)?,
+        high: stepped(start_of(move last, period.unit)?, steps, period.count + 1)?,
+        shape: "contiguous",
+    }
+}
+
+priv fn shifted_period(period: Period, steps: Steps, move first: Node, move last: Node) -> Bounds fails { Fail } {
+    let closing = start_of(last.clone(), "day")?
+    let end = stepped(closing.clone(), steps, period.count)?
+    let several = binary("ne", first.clone(), last.clone())?
+    let complete = binary("eq", move closing, month_end(move last, 0)?)?
+    let both = binary("and", move several, move complete)?
+    let close = when(move both, month_end(end.clone(), 0)?, move end)?
+    Bounds {
+        low: stepped(start_of(move first, "day")?, steps, period.count)?,
+        high: moved(move close, "days", 1)?,
+        shape: "shifted",
+    }
+}
+
+priv fn period_bounds(period: Period, steps: Steps, move first: Node, move last: Node) -> Bounds fails { Fail } {
+    let daily = period.unit == "day"
+    match period.family {
+        "PREVIOUS" => {
+            let start = start_of(move first, period.unit)?
+            Bounds { low: stepped(start.clone(), steps, -1)?, high: start, shape: "calendar" }
+        }
+        "NEXT" => {
+            let start = start_of(move last, period.unit)?
+            Bounds { low: stepped(start.clone(), steps, 1)?, high: stepped(move start, steps, 2)?, shape: "calendar" }
+        }
+        "DATES" if !daily => Bounds {
+            low: start_of(last.clone(), period.unit)?,
+            high: moved(start_of(move last, "day")?, "days", 1)?,
+            shape: "calendar",
+        },
+        "PARALLELPERIOD" if !daily => contiguous(period, steps, move first, move last)?,
+        "DATEADD" => if daily {
+            contiguous(period, steps, move first, move last)?
+        } else {
+            shifted_period(period, steps, move first, move last)?
+        },
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn period(name: str, args: Vec<Node>) -> Node fails { Fail } {
+    if args.is_empty() || !is_field(args[0]) || !is_date(args[0]) { fail .Unsupported }
+    let field = args[0].clone()
+    let period = period_of(name, args)?
+    let steps = match period.unit {
+        "day" => Steps { span: "days", size: 1 },
+        "month" => Steps { span: "months", size: 1 },
+        "quarter" => Steps { span: "months", size: 3 },
+        _ => Steps { span: "months", size: 12 },
+    }
+    let first = aggregate("min", field.entity, [field.clone()])?
+    let last = aggregate("max", field.entity, [field.clone()])?
+    let bounds = period_bounds(period, steps, move first, move last)?
+    let range = binary(
+        "and",
+        binary("ge", field.clone(), bounds.low.clone())?,
+        binary("lt", field.clone(), bounds.high.clone())?,
+    )?
+    node("reset_rows", .Null, "unknown", field.entity, "", bounds.shape, [range])?
+}

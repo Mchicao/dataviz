@@ -1,0 +1,140 @@
+namespace dv.service_insight
+
+priv struct Shape {
+    message: str
+}
+
+priv fn shape(message: str) -> Shape { Shape { message: message.clone() } }
+
+priv fn unexpected(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: flag } => "boolean `$flag`",
+        .Number { .. } => "number",
+        .Str { value: content } => "string ${dv.json.debug_quoted(content)}",
+        .List { .. } => "sequence",
+        .Object { .. } => "map",
+    }
+}
+
+priv fn mismatch(value: std.json.Value, expected: str) -> Shape { shape("invalid type: ${unexpected(value)}, expected $expected") }
+
+priv fn field_name(declared: str) -> str { if declared.starts_with("?") { declared[1..].clone() } else { declared.clone() } }
+
+priv fn one_of(names: [str]) -> str {
+    if names.len() == 1 { return "`${field_name(names[0])}`" }
+    if names.len() == 2 { return "`${field_name(names[0])}` or `${field_name(names[1])}`" }
+    let out = "one of "
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${field_name(names[i])}`")
+    }
+    out
+}
+
+priv fn index_of(known: [str], key: str) -> Option<u64> {
+    for i in 0..known.len() {
+        if field_name(known[i]) == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn each_member(value: std.json.Value, name: str, known: [str], strict: bool, visit: (u64, std.json.Value) -> () fails E) fails { Shape, E } {
+    if value is .List { items } {
+        for i in 0..known.len() {
+            if i < items.len() {
+                visit(i, items.get(i))?
+            } else if !known[i].starts_with("?") {
+                fail shape("invalid length $i, expected struct $name with ${known.len()} element${if known.len() == 1 { "" } else { "s" }}")
+            }
+        }
+        if items.len() > known.len() { fail shape("invalid length ${items.len()}, expected fewer elements in array") }
+        return ()
+    }
+    let .Object { keys, values } = value else { fail mismatch(value, "struct $name") }
+    for i in 0..keys.len() {
+        if index_of(known, keys.get(i)) is .Some(index) {
+            visit(index, values.get(i))?
+        } else if strict {
+            fail shape("unknown field `${keys.get(i)}`, expected ${one_of(known)}")
+        }
+    }
+    for declared in known {
+        if !declared.starts_with("?") && !has(value, declared) { fail shape("missing field `$declared`") }
+    }
+}
+
+priv fn string_from(value: std.json.Value) -> str fails { Shape } {
+    let .Some(content) = value.as_str_view() else { fail mismatch(value, "a string") }
+    content.to_owned()
+}
+
+priv fn optional_string_from(value: std.json.Value) -> Option<str> fails { Shape } {
+    if value.is_null() { return .None }
+    .Some(string_from(value)?)
+}
+
+priv fn flag_from(value: std.json.Value) -> bool fails { Shape } { value.as_bool() ?? fail mismatch(value, "a boolean") }
+
+priv fn digits_only(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn count_from(value: std.json.Value) -> u64 fails { Shape } {
+    let .Number { value: number } = value else { fail mismatch(value, "u64") }
+    if !digits_only(number.text) { fail shape("invalid number") }
+    std.text.parse_u64(number.text) catch { _ => fail shape("invalid number") }
+}
+
+priv fn optional_count_from(value: std.json.Value) -> Option<u64> fails { Shape } {
+    if value.is_null() { return .None }
+    .Some(count_from(value)?)
+}
+
+priv fn list_from(value: std.json.Value) -> Vec<std.json.Value> fails { Shape } {
+    if !(value is .List { .. }) { fail mismatch(value, "a sequence") }
+    items_of(value)
+}
+
+priv fn strings_from(value: std.json.Value) -> Vec<str> fails { Shape } {
+    let out: Vec<str> = []
+    for entry in list_from(value)? { out.push(string_from(entry)?) }
+    out
+}
+
+priv fn object_from(value: std.json.Value) -> std.json.Value fails { Shape } {
+    if !value.is_object() { fail mismatch(value, "a map") }
+    value.clone()
+}
+
+priv fn objects_from(value: std.json.Value) -> Vec<std.json.Value> fails { Shape } {
+    let out: Vec<std.json.Value> = []
+    for entry in list_from(value)? { out.push(object_from(entry)?) }
+    out
+}
+
+priv fn instant_from(value: std.json.Value) -> Instant fails { Shape } {
+    let .Some(content) = value.as_str_view() else { fail mismatch(value, "an RFC 3339 formatted date and time string") }
+    parse_relaxed(content) ?? fail shape("input contains invalid characters")
+}
+
+priv fn optional_instant_from(value: std.json.Value) -> Option<Instant> fails { Shape } {
+    if value.is_null() { return .None }
+    .Some(instant_from(value)?)
+}
+
+priv fn variant_from(value: std.json.Value, names: [str]) -> u64 fails { Shape } {
+    let found = match value {
+        .Str { value: content } => content.clone(),
+        .Object { keys, values } => if keys.len() == 1 && values.get(0).is_null() {
+            keys.get(0).clone()
+        } else {
+            fail shape("invalid value: map, expected map with a single key")
+        },
+        _ => fail mismatch(value, "string or map"),
+    }
+    index_of(names, found) ?? fail shape("unknown variant `$found`, expected ${one_of(names)}")
+}

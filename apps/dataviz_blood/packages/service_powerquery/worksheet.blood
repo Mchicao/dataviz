@@ -1,0 +1,395 @@
+namespace dv.service_powerquery
+
+priv const GRID_COLUMNS: u64 = 16384
+priv const GRID_ROWS: u64 = 1048576
+priv const MAX_RANGE_CELLS: u64 = 100000000
+priv const DAY_MILLISECONDS: f64 = 86400000.0
+priv const DAYS_1904: f64 = 1462.0
+
+enum CellData {
+    Empty
+    Bool { value: bool }
+    Float { value: f64 }
+    Text { value: str }
+    DateTime { serial: f64 }
+    Duration
+    Iso { text: str }
+    Error
+}
+
+@derive(Copy, Eq, Show)
+priv struct CellAt {
+    row: u64
+    column: u64
+}
+
+@derive(Copy)
+priv struct CellArea {
+    first: CellAt
+    last: CellAt
+}
+
+@derive(Copy)
+priv struct ArrayFormula {
+    area: CellArea
+    filled: bool
+}
+
+@derive(Copy)
+priv struct Extent {
+    first: Option<CellAt>
+    last: CellAt
+}
+
+struct SheetCells {
+    values: std.BTreeMap<u64, CellData>
+    formulas: std.BTreeMap<u64, ()>
+    end: CellAt
+}
+
+struct SheetReader {
+    xml: XmlReader
+    row: u64
+    column: u64
+    shared: std.BTreeMap<u64, bool>
+    arrays: Vec<ArrayFormula>
+}
+
+@derive(Copy)
+priv enum Formula {
+    Absent
+    Present { filled: bool }
+}
+
+priv fn cell_key(at: CellAt) -> u64 { at.row * 4294967296 + at.column }
+
+priv fn unsupported_cell() -> PowerQueryError { PowerQueryError.new("excel_cell_unsupported") }
+
+priv fn row_and_column(reference: str) -> (u64, Option<u64>) fails { PowerQueryError } {
+    let at: u64 = 0
+    let column: u64 = 0
+    while at < reference.len() && std.text.is_ascii_alpha(reference.byte(at)) {
+        column = column * 26 + (std.text.ascii_upper(reference.byte(at)) - 'A').to_u64() + 1
+        if column > GRID_COLUMNS { fail invalid_input() }
+        at += 1
+    }
+    let row: u64 = 0
+    while at < reference.len() {
+        if !std.text.is_ascii_digit(reference.byte(at)) { fail invalid_input() }
+        row = row * 10 + (reference.byte(at) - '0').to_u64()
+        if row > GRID_ROWS { fail invalid_input() }
+        at += 1
+    }
+    if row == 0 { fail invalid_input() }
+    (row - 1, if column == 0 { .None } else { .Some(column - 1) })
+}
+
+priv fn cell_position(reference: str) -> CellAt fails { PowerQueryError } {
+    let (row, found) = row_and_column(reference)?
+    let .Some(column) = found else { fail invalid_input() }
+    CellAt { row, column }
+}
+
+priv fn cell_area(reference: str) -> CellArea fails { PowerQueryError } {
+    let corners: Vec<CellAt> = []
+    for part in std.text.split(reference, ":") { corners.push(cell_position(part)?) }
+    if corners.is_empty() || corners.len() > 2 { fail invalid_input() }
+    let start = corners[0]
+    let end = corners[corners.len() - 1]
+    CellArea {
+        first: CellAt { row: std.num.min<u64>(start.row, end.row), column: std.num.min<u64>(start.column, end.column) },
+        last: CellAt { row: std.num.max<u64>(start.row, end.row), column: std.num.max<u64>(start.column, end.column) },
+    }
+}
+
+fn CellArea.contains(area: CellArea, at: CellAt) -> bool {
+    at.row >= area.first.row && at.row <= area.last.row && at.column >= area.first.column && at.column <= area.last.column
+}
+
+priv fn plain_index(text: str) -> Option<u64> {
+    if text.is_empty() || digits_end(text, 0) != text.len() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}
+
+priv fn Extent.include(mut extent: Extent, at: CellAt) {
+    let .Some(first) = extent.first else {
+        extent.first = .Some(at)
+        extent.last = at
+        return
+    }
+    extent.first = .Some(CellAt { row: std.num.min<u64>(first.row, at.row), column: std.num.min<u64>(first.column, at.column) })
+    extent.last = CellAt { row: std.num.max<u64>(extent.last.row, at.row), column: std.num.max<u64>(extent.last.column, at.column) }
+}
+
+fn Extent.check(extent: Extent) fails { PowerQueryError } {
+    let .Some(first) = extent.first else { return }
+    if (extent.last.row - first.row + 1) * (extent.last.column - first.column + 1) > MAX_RANGE_CELLS { fail invalid_input() }
+}
+
+priv fn empty_extent() -> Extent { Extent { first: .None, last: CellAt { row: 0, column: 0 } } }
+
+priv fn enter_sheet_data(mut r: XmlReader) -> bool fails { PowerQueryError } {
+    let other = false
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => match local_name(name) {
+                "dimension" => {
+                    let .Some(reference) = raw_attribute(attributes, "ref") else { fail invalid_input() }
+                    let _ = cell_area(reference)?
+                }
+                "sheetData" => return true,
+                _ => { other = true }
+            },
+            .Eof => {
+                if other { return false }
+                fail invalid_input()
+            }
+            _ => (),
+        }
+    }
+}
+
+fn LoadedWorkbook.sheet_cells(book: LoadedWorkbook, name: str, deadline: u64) -> SheetCells needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Some(path) = book.sheet_path(name) else { fail invalid_input() }
+    let .Some(events) = book.reader(path)? else { fail invalid_input() }
+    let out = SheetCells { values: std.BTreeMap.new<u64, CellData>(), formulas: std.BTreeMap.new<u64, ()>(), end: CellAt { row: 0, column: 0 } }
+    if !enter_sheet_data(mut events)? { return out }
+    let reader = SheetReader { xml: events, row: 0, column: 0, shared: std.BTreeMap.new<u64, bool>(), arrays: [] }
+    let values = empty_extent()
+    let formulas = empty_extent()
+    loop {
+        match reader.xml.next()? {
+            .Start { name: tag, attributes } => match local_name(tag) {
+                "row" => {
+                    check_deadline(deadline)?
+                    if raw_attribute(attributes, "r") is .Some(reference) {
+                        let (row, _) = row_and_column(reference)?
+                        reader.row = row
+                    }
+                }
+                "c" => {
+                    let at = reader.position(attributes)?
+                    let filled = false
+                    let value = reader.read_cell(book, at, attributes, mut filled)?
+                    if filled {
+                        out.formulas.insert(cell_key(at), ())
+                        formulas.include(at)
+                    }
+                    if !(value is .Empty) {
+                        out.values.insert(cell_key(at), value)
+                        values.include(at)
+                    }
+                    reader.column += 1
+                }
+                _ => (),
+            },
+            .End { name: tag } => match local_name(tag) {
+                "row" => {
+                    reader.row += 1
+                    reader.column = 0
+                }
+                "sheetData" => break,
+                _ => (),
+            },
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+    values.check()?
+    formulas.check()?
+    out.end = CellAt {
+        row: std.num.max<u64>(values.last.row, formulas.last.row),
+        column: std.num.max<u64>(values.last.column, formulas.last.column),
+    }
+    out
+}
+
+priv fn SheetReader.position(mut reader: SheetReader, attributes: Vec<RawAttribute>) -> CellAt fails { PowerQueryError } {
+    let .Some(reference) = raw_attribute(attributes, "r") else { return CellAt { row: reader.row, column: reader.column } }
+    let at = cell_position(reference)?
+    reader.column = at.column
+    at
+}
+
+priv fn SheetReader.read_cell(mut reader: SheetReader, book: LoadedWorkbook, at: CellAt, attributes: Vec<RawAttribute>, mut filled: bool) -> CellData fails { PowerQueryError } {
+    let kind = raw_attribute(attributes, "t")
+    let format = book.format_of(raw_attribute(attributes, "s"))
+    let value: CellData = .Empty
+    let formula: Formula = .Absent
+    loop {
+        match reader.xml.next()? {
+            .Start { name, attributes: own } => {
+                let text: Option<str> = .None
+                match local_name(name) {
+                    "is" => { value = .Text { value: reader.xml.rich_text(name)? } }
+                    "v" => { value = reader.read_value(book, name, kind, format)? }
+                    "f" => {
+                        text = .Some(reader.xml.content(name, false)?)
+                        value = .Empty
+                    }
+                    _ => fail invalid_input(),
+                }
+                let found = reader.formula(own, text)?
+                if found is .Present { .. } { formula = found }
+            }
+            .End { name } => { if local_name(name) == "c" { break } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+    filled = match formula {
+        .Present { filled: own } => own,
+        .Absent => reader.array_at(at),
+    }
+    value
+}
+
+priv fn SheetReader.formula(mut reader: SheetReader, attributes: Vec<RawAttribute>, text: Option<str>) -> Formula fails { PowerQueryError } {
+    let kind = raw_attribute(attributes, "t") ?? ""
+    let reference = raw_attribute(attributes, "ref")
+    let filled = !(text ?? "").is_empty()
+    if kind == "shared" {
+        let .Some(index) = plain_index(raw_attribute(attributes, "si") ?? "") else { fail invalid_input() }
+        if reference is .Some(range) {
+            let _ = cell_area(range)?
+            reader.shared.insert(index, filled)
+            return .Present { filled }
+        }
+        let .Some(template) = reader.shared.get_cloned(index) else { return .Absent }
+        return .Present { filled: template }
+    }
+    if text.is_none() { return .Absent }
+    if kind == "array" {
+        if reference is .Some(range) { reader.arrays.push(ArrayFormula { area: cell_area(range)?, filled }) }
+    }
+    .Present { filled }
+}
+
+priv fn SheetReader.array_at(mut reader: SheetReader, at: CellAt) -> bool {
+    let kept: Vec<ArrayFormula> = []
+    let found: Option<bool> = .None
+    for item in reader.arrays {
+        if item.area.last.row < at.row { continue }
+        if found.is_none() && item.area.contains(at) { found = .Some(item.filled) }
+        kept.push(item)
+    }
+    reader.arrays = kept
+    found ?? false
+}
+
+fn LoadedWorkbook.format_of(book: LoadedWorkbook, style: Option<str>) -> CellFormat {
+    let .Some(raw) = style else { return .Other }
+    book.formats.get_cloned(plain_index(raw) ?? 0) ?? .Other
+}
+
+priv fn SheetReader.read_value(mut reader: SheetReader, book: LoadedWorkbook, name: str, kind: Option<str>, format: CellFormat) -> CellData fails { PowerQueryError } {
+    let known = kind ?? "n"
+    if known == "inlineStr" || known == "is" {
+        reader.xml.skip_to_end(name)?
+        return .Empty
+    }
+    if !(known is "n" | "s" | "b") { return long_value(known, reader.xml.content(name, false)?)? }
+    let value: CellData = .Empty
+    match reader.xml.next()? {
+        .Text { raw } => { value = short_value(book, known, kind.is_none(), raw, format)? }
+        .End { name: found } => { if found == name { return .Empty } }
+        .Eof => fail invalid_input(),
+        _ => (),
+    }
+    reader.xml.skip_to_end(name)?
+    value
+}
+
+priv fn long_value(kind: str, text: str) -> CellData fails { PowerQueryError } {
+    match kind {
+        "d" => .Iso { text: text.clone() },
+        "e" => .Error,
+        "str" => .Text { value: unescaped_units(text) },
+        _ => fail invalid_input(),
+    }
+}
+
+priv fn short_value(book: LoadedWorkbook, kind: str, untyped: bool, text: str, format: CellFormat) -> CellData fails { PowerQueryError } {
+    match kind {
+        "s" => {
+            let .Some(found) = book.strings.get_cloned(plain_index(text) ?? 0) else { fail invalid_input() }
+            .Text { value: found }
+        }
+        "b" => boolean_cell(text)?,
+        _ => {
+            let .Some(number) = excel_number(text) else {
+                if untyped { return .Text { value: text.clone() } }
+                fail invalid_input()
+            }
+            match format {
+                .DateTime => .DateTime { serial: if book.is_1904 { number + DAYS_1904 } else { number } },
+                .TimeDelta => .Duration,
+                .Other => .Float { value: number },
+            }
+        }
+    }
+}
+
+priv fn boolean_cell(text: str) -> CellData fails { PowerQueryError } {
+    match std.text.ascii_lower_str(dv.dax_parser.chars.trimmed(text)) {
+        "" => .Empty,
+        "0" | "false" => .Bool { value: false },
+        "1" | "true" => .Bool { value: true },
+        _ => fail invalid_input(),
+    }
+}
+
+priv fn excel_number(text: str) -> Option<f64> {
+    if is_number_text(text) {
+        let parsed: Option<f64> = try std.num.parse_f64(spelled_number(text))
+        return .Some(parsed ?? std.f64.INFINITY)
+    }
+    let start: u64 = if is_byte(text, 0, '+', '-') { 1 } else { 0 }
+    let unsigned = text[start..].clone()
+    let lowered = std.text.ascii_lower_str(unsigned)
+    match lowered {
+        "nan" => .Some(std.f64.NAN),
+        "inf" | "infinity" => .Some(std.f64.INFINITY),
+        _ => .None,
+    }
+}
+
+priv fn spelled_number(text: str) -> str {
+    let start: u64 = if is_byte(text, 0, '+', '-') { 1 } else { 0 }
+    let out = if text.starts_with("-") { "-" } else { "" }
+    if is_byte(text, start, '.', '.') { out.push("0") }
+    let whole = digits_end(text, start)
+    out.push(text[start..whole])
+    let at = whole
+    if is_byte(text, whole, '.', '.') {
+        at = digits_end(text, whole + 1)
+        if at > whole + 1 { out.push(text[whole..at]) }
+    }
+    out.push(text[at..])
+    out
+}
+
+fn CellData.scalar(cell: CellData) -> Scalar fails { PowerQueryError } {
+    match cell {
+        .Empty => .Null,
+        .Bool { value } => .Bool { value },
+        .Float { value } => .Float { value: valid_number(value)? },
+        .Text { value } => text_scalar(value),
+        .DateTime { serial } => {
+            let .Some(at) = serial_moment(serial) else { fail unsupported_cell() }
+            .DateTime { at }
+        }
+        .Iso { text } => parse_iso_timestamp(text)?,
+        .Duration | .Error => fail unsupported_cell(),
+    }
+}
+
+priv fn serial_moment(serial: f64) -> Option<dv.dax_parser.timestamps.Timestamp> {
+    let shifted = if serial >= 60.0 { serial } else { serial + 1.0 }
+    let total = std.f64.round(shifted * DAY_MILLISECONDS).to_i64()
+    let .Some(epoch) = dv.dax_parser.dates.day_of(1899, 12, 30) else { return .None }
+    let .Some(day) = day_after(epoch, dv.dax_parser.dates.floor_div(total, 86400000)) else { return .None }
+    let rest = dv.dax_parser.dates.floor_mod(total, 86400000)
+    .Some(dv.dax_parser.timestamps.Timestamp { day, second: rest / 1000, nanos: (rest % 1000).to_u64() * 1000000, offset: 0 })
+}

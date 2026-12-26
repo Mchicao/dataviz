@@ -1,0 +1,142 @@
+namespace dv.gate0_coverage
+
+priv struct Row {
+    source_file: str
+    worksheets: u64
+    dashboards: u64
+    expected_pages: u64
+    calculations: u64
+    parameters: u64
+    filter_uses: u64
+    visuals: u64
+    slicers: u64
+    filter_entries: u64
+    matched_pages: u64
+    represented: u64
+    unsupported: u64
+    unrepresented: u64
+    traceable: u64
+    omissions: Vec<Omission>
+}
+
+priv fn parse_omission(value: std.json.Value) -> Omission fails { Refused } {
+    keyed(value, ["category", "sourceItem", "reason", "evidence"], "bad_omission_payload")?
+    Omission {
+        category: text(value, "category")?,
+        source_item: text(value, "sourceItem")?,
+        reason: text(value, "reason")?,
+        evidence: text(value, "evidence")?,
+    }
+}
+
+priv fn parse_row(value: std.json.Value) -> Row fails { Refused } {
+    let keys: Vec<str> = [
+        "sourceFile", "worksheetCount", "dashboardCount", "expectedPageCount", "calculationCount", "parameterCount",
+        "filterOccurrenceCount", "visualCount", "slicerCount", "filterContractEntryCount", "matchedExpectedPageCount",
+        "representedCalculationCount", "unsupportedCalculationCount", "unrepresentedCalculationCount",
+        "parameterStatusTraceableCount", "omissions",
+    ]
+    keyed(value, keys, "bad_render_case_payload")?
+    let items = array(value, "omissions")?
+    let omissions: Vec<Omission> = []
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { omissions.push(parse_omission(item)?) }
+    }
+    Row {
+        source_file: text(value, "sourceFile")?,
+        worksheets: count(value, "worksheetCount")?,
+        dashboards: count(value, "dashboardCount")?,
+        expected_pages: count(value, "expectedPageCount")?,
+        calculations: count(value, "calculationCount")?,
+        parameters: count(value, "parameterCount")?,
+        filter_uses: count(value, "filterOccurrenceCount")?,
+        visuals: count(value, "visualCount")?,
+        slicers: count(value, "slicerCount")?,
+        filter_entries: count(value, "filterContractEntryCount")?,
+        matched_pages: count(value, "matchedExpectedPageCount")?,
+        represented: count(value, "representedCalculationCount")?,
+        unsupported: count(value, "unsupportedCalculationCount")?,
+        unrepresented: count(value, "unrepresentedCalculationCount")?,
+        traceable: count(value, "parameterStatusTraceableCount")?,
+        omissions,
+    }
+}
+
+priv fn parse_rows(request: std.json.Value) -> Vec<Row> fails { Refused } {
+    let items = array(request, "cases")?
+    let out: Vec<Row> = []
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { out.push(parse_row(item)?) }
+    }
+    out
+}
+
+priv fn cell(value: str) -> str { value.replace("|", "\\|").replace("\n", " ") }
+
+priv fn table_row(row: Row) -> str {
+    let cells: Vec<str> = [
+        cell(row.source_file),
+        "${row.worksheets}",
+        "${row.dashboards}",
+        "${row.matched_pages}/${row.expected_pages}",
+        "${row.visuals}",
+        "${row.represented}/${row.calculations}",
+        "${row.unsupported}",
+        "${row.unrepresented}",
+        "${row.traceable}/${row.parameters}",
+        "${row.slicers}",
+        "${row.filter_uses}/${row.filter_entries}",
+    ]
+    "| ${std.text.join(cells, " | ")} |"
+}
+
+priv fn omission_line(item: Omission) -> str {
+    "- `${cell(item.category)}` — `${cell(item.source_item)}`: ${cell(item.reason)} (evidencia: `${cell(item.evidence)}`)."
+}
+
+priv fn opening_lines() -> Vec<str> {
+    [
+        "# Matriz reproducible de cobertura Gate 0",
+        "",
+        "Este reporte inventaría contratos Tableau y PBIR de forma estática. No evalúa fidelidad visual, resultados DAX ni interacciones; esas capas requieren sus oracles y Power BI Desktop normal.",
+        "",
+        "| Fuente | Worksheets | Dashboards | Páginas | Visuales | Cálculos representados | Unsupported | Sin representación | Parámetros con estado | Slicers | Filtros src/contratos PBIR |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+}
+
+priv fn closing_lines() -> Vec<str> {
+    [
+        "## Reproducción",
+        "",
+        "Repita `--case` para cada par fuente/salida y escriba ambos formatos en la misma ejecución:",
+        "",
+        "```powershell",
+        "# COV-DOC-01: regenera la evidencia humana y machine-readable.",
+        "uv run python scripts/generate_gate0_coverage.py --case \"SOURCE.twbx=MIGRATION_ROOT\" --json-output output/validation/gate0_coverage.json --markdown-output Docs/swarm/gate0_coverage_matrix.md",
+        "```",
+        "",
+        "## Lectura correcta",
+        "",
+        "- Una página coincidente prueba trazabilidad nominal, no equivalencia del lienzo.",
+        "- `filterContractEntryCount` cuenta contratos PBIR presentes; no prueba el estado de selección ni el resultado filtrado.",
+        "- Un cálculo `supported` o una medida TMDL sólo prueba representación; su resultado debe validarse mediante un oracle semántico.",
+    ]
+}
+
+priv fn render(rows: Vec<Row>) -> str {
+    let lines = opening_lines()
+    for row in rows { lines.push(table_row(row)) }
+    lines.push("")
+    lines.push("## Brechas explícitas")
+    lines.push("")
+    for row in rows {
+        lines.push("### `${cell(row.source_file)}`")
+        lines.push("")
+        if row.omissions.is_empty() { lines.push("- Sin omisiones explícitas en los artefactos inventariados.") }
+        for item in row.omissions { lines.push(omission_line(item)) }
+        lines.push("")
+    }
+    for line in closing_lines() { lines.push(line.clone()) }
+    "${std.text.join(lines, "\n")}\n"
+}

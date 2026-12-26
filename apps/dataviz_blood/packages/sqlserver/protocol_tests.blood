@@ -1,0 +1,106 @@
+namespace dv.sqlserver
+
+test "prelogin requires encryption and rejects impossible offsets and Tiberius invalid option vectors" {
+    let wire: Vec<u8> = [1, 0, 6, 0, 1, 255, 3]
+    encryption_required(wire)?
+    for i in 0..wire.len() { assert (try encryption_required(wire.view_of()[..i])).is_err() }
+    for flag in [0u8, 2, 0x63] {
+        wire[6] = flag
+        assert (try encryption_required(wire)).is_err()
+    }
+    wire[6] = 1
+    encryption_required(wire)?
+    wire[1] = 255
+    assert (try encryption_required(wire)).is_err()
+    let unsupported: Vec<u8> = [0x50, 0, 6, 0, 1, 255, 0]
+    assert (try encryption_required(unsupported)).is_err()
+    let thread: Vec<u8> = [3, 0, 6, 0, 2, 255, 0, 0]
+    assert (try encryption_required(thread)).is_err()
+}
+
+priv fn decode_one(hex: str) -> Value fails { Error } {
+    let wire = std.enc.hex_decode_vec(hex) catch { _ => fail .Protocol }
+    let at: u64 = 0
+    let col = metadata(wire, mut at)?
+    let value = cell(wire, mut at, col, 32768)?
+    if at != wire.len() { fail .Protocol }
+    value
+}
+
+test "fixed and nullable numbers preserve width signs float bits and decimal magnitude" {
+    assert decode_one("30ff")? is .Tiny(255)
+    assert decode_one("34ffff")? is .Small(-1)
+    assert decode_one("3800000080")? is .Int(n) && n == -2147483648
+    assert decode_one("260808ffffffffffffffff")? is .Big(-1)
+    assert decode_one("260800")? is .Null
+    assert decode_one("68010101")? is .Bit(true)
+    assert decode_one("3b0000c03f")? is .Real(n) && n == 1.5
+    assert decode_one("6d0808000000000000f03f")? is .Float(n) && n == 1.0
+    assert decode_one("6e0808fffffffff0d8ffff")? is .Float(n) && n == -1.0
+    assert decode_one("7a10270000")? is .Float(n) && n == 1.0
+    assert decode_one("6c112604110007000000000000000100000000000000")? is .Decimal { negative, low, high, scale } && negative && low == 7 && high == 1 && scale == 4
+    assert decode_one("6a05090205017b000000")? is .Decimal { negative, low, scale, .. } && !negative && low == 123 && scale == 2
+}
+
+test "strict text, PLP fragments across a surrogate pair, GUID and large objects" {
+    assert decode_one("e7ffff0904d00034feffffffffffffff020000003dd80200000000de00000000")? is .Text(v) && v == "😀"
+    assert decode_one("e7ffff0904d00034ffffffffffffffff")? is .Null
+    assert decode_one("f1000800000000000000080000003c0078002f003e0000000000")? is .Xml(v) && v == "<x/>"
+    assert decode_one("23080000000904d000340100000000000000000003000000666f6f")? is .Text(v) && v == "foo"
+    assert decode_one("241010ff19966f868b11d0b42d00c04fc964ff")? is .Guid(v) && v[0] == 0x6f && v[4] == 0x8b && v[6] == 0xd0 && v[15] == 0xff
+    assert decode_one("a5ffff020000000000000002000000020300000000")? is .Binary(v) && v.len() == 2 && v[1] == 3
+}
+
+test "collation sort ID overrides LCID and unknown encodings fail" {
+    assert (try decode_one("a701000904d0003480")).is_err()
+    assert decode_one("a701000904d00034010080")? is .Text(v) && v == "€"
+    assert decode_one("a701000904d000680100c0")? is .Text(v) && v == "А"
+    assert decode_one("a702001104000000020082a0")? is .Text(v) && v == "あ"
+    assert decode_one("a7020012040000000200b0a1")? is .Text(v) && v == "가"
+    assert decode_one("a7020004040000000200a4a4")? is .Text(v) && v == "中"
+    assert decode_one("a7020004080000000200d6d0")? is .Text(v) && v == "中"
+    assert decode_one("a704000408000000040090308130")? is .Text(v) && v == "𐀀"
+    assert decode_one("a70400040800000004008135f437")? is .Text(v) && v == "\u{e7c7}"
+    assert (try decode_one("a70100ffff000000010080")).is_err()
+    assert (try decode_one("a7010009040000fa010080")).is_err()
+}
+
+test "calendar values follow SQL Server epochs and 100ns time scale" {
+    assert decode_one("28033af90a")? is .Date(0)
+    assert decode_one("290003010000")? is .Time(10000000)
+    assert decode_one("2a07080f000000003af90a")? is .Timestamp(1)
+    assert decode_one("2b070a0f000000003af90ac4ff")? is .Offset { micros, minutes } && micros == 1 && minutes == -60
+    assert decode_one("3adf630100")? is .Timestamp(60000000)
+    assert decode_one("3ddf63000001000000")? is .Timestamp(3333)
+}
+
+test "malformed metadata PLP and dates fail without allocating declared sizes" {
+    for wire in ["e702000904d00034020000d8", "e7ffff0904d00034fdffffffffffffff", "a5fffffeffffffffffffffffffffff", "a5ffff010000000000000000000000", "2aff", "2803ffffff", "3dffffff7fffffff7f", "6a1127ff", "260708", "68010200"] {
+        assert (try decode_one(wire)).is_err()
+    }
+    let at: u64 = 0
+    let many: Vec<u8> = [0xfe, 0xff]
+    assert (try columns(many, mut at)).is_err()
+}
+
+test "MS-TDS 4.7 table response and truncated prefixes" {
+    let bytes = std.enc.hex_decode_vec("810100000000002000a703000904d0003403620061007200d10300666f6ffd1000c1000100000000000000")?
+    let at: u64 = 0
+    let .Columns(fields) = token(bytes, mut at, [], 1024)? else { fail Error.Protocol }
+    assert fields.len() == 1 && fields[0].name == "bar"
+    for i in 0..at {
+        let p: u64 = 0
+        assert (try token(bytes.view_of()[..i], mut p, [], 1024)).is_err()
+    }
+    assert token(bytes, mut at, fields, 1024)? is .Row(values) && values[0] is .Text(v) && v == "foo"
+    assert token(bytes, mut at, fields, 1024)? is .Done(false) && at == bytes.len()
+}
+
+test "NBC null bitmap and order return status return value tokens" {
+    let bytes = std.enc.hex_decode_vec("d201073400a9020001007900000000ac010000010000000000003807000000")?
+    let at: u64 = 0
+    let fields: Vec<Column> = [Column { tag: 0x38 }, Column { tag: 0x30 }, Column { tag: 0x34 }]
+    assert token(bytes, mut at, fields, 100)? is .Row(v) && v[0] is .Null && v[1] is .Tiny(7) && v[2] is .Small(52)
+    for _ in 0u64..3 { assert token(bytes, mut at, fields, 100)? is .Other }
+    assert at == bytes.len()
+}

@@ -22,8 +22,18 @@ pub const MAX_CONCURRENT_REQUESTS: usize = 1_024;
 pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 5_000;
 const MAX_TOKEN_FILE_BYTES: u64 = 65_536;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolsMode {
+    #[default]
+    Compact,
+    Adaptive,
+    Code,
+    Full,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
+    pub tools_mode: ToolsMode,
     pub service_url: Url,
     pub oidc_token: String,
     pub timeout: Duration,
@@ -33,6 +43,7 @@ pub struct ServiceConfig {
 impl fmt::Debug for ServiceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServiceConfig")
+            .field("tools_mode", &self.tools_mode)
             .field("service_url", &sanitized_url_display(&self.service_url))
             .field("oidc_token", &"[REDACTED]")
             .field("timeout", &self.timeout)
@@ -43,6 +54,7 @@ impl fmt::Debug for ServiceConfig {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpServerConfig {
+    pub tools_mode: ToolsMode,
     pub service_url: Url,
     pub bind_addr: SocketAddr,
     pub path: String,
@@ -58,6 +70,7 @@ pub struct HttpServerConfig {
 impl fmt::Debug for HttpServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpServerConfig")
+            .field("tools_mode", &self.tools_mode)
             .field("service_url", &sanitized_url_display(&self.service_url))
             .field("bind_addr", &self.bind_addr)
             .field("path", &self.path)
@@ -92,6 +105,7 @@ impl ServiceConfig {
         let timeout = validate_timeout_ms(timeout_ms)?;
         let max_upstream_bytes = validate_max_upstream_bytes(max_upstream_bytes)?;
         Ok(Self {
+            tools_mode: ToolsMode::default(),
             service_url: parsed,
             oidc_token: token,
             timeout,
@@ -150,6 +164,7 @@ impl HttpServerConfig {
             ));
         }
         Ok(Self {
+            tools_mode: ToolsMode::default(),
             service_url: parsed_url,
             bind_addr: addr,
             path: clean_path,

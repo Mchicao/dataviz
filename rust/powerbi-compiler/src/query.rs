@@ -17,6 +17,7 @@ pub struct Cond {
 
 pub struct Binding {
     pub field_name: String,
+    pub role: &'static str,
     pub sort: Option<&'static str>,
     pub aggregation: Option<&'static str>,
     pub hidden_sort: Option<String>,
@@ -25,9 +26,11 @@ pub struct Binding {
 pub struct VisualView<'a> {
     pub visual_id: &'a str,
     pub unavailable: bool,
+    pub native_type: &'a str,
     pub bindings: &'a [Binding],
     pub reduction: Option<&'a Value>,
     pub limit: Value,
+    pub keeps_blank_rows: bool,
 }
 
 pub struct Interaction<'a> {
@@ -168,6 +171,12 @@ impl<'a> Lookup<'a> {
         while let Some((item, seen, context)) = stack.pop() {
             work.tick()?;
             let (kind, name, entity) = self.describe(&item);
+            if kind == "modify" && name == "selected_value" {
+                continue;
+            }
+            if kind == "agg" && !entity.is_empty() {
+                sources.insert(entity.clone());
+            }
             for child in self.children(&item).iter().rev() {
                 stack.push((Item::Arena(*child), seen.clone(), context.clone()));
             }
@@ -227,7 +236,9 @@ impl<'a> Lookup<'a> {
         while let Some((item, seen)) = stack.pop() {
             work.tick()?;
             let (kind, name, entity) = self.describe(&item);
-            if kind == "agg" {
+            if kind == "agg"
+                || (kind == "modify" && matches!(name.as_str(), "in_scope" | "selected_value"))
+            {
                 return Ok(true);
             }
             for child in self.children(&item).iter().rev() {
@@ -361,6 +372,8 @@ fn query_operator(operator: &str) -> Res<&'static str> {
         "not_equals" => "ne",
         "greater_than" => "gt",
         "less_than" => "lt",
+        "greater_than_or_equals" => "gte",
+        "less_than_or_equals" => "lte",
         "in" => "in",
         "not_in" => "not_in",
         "between" => "between",
@@ -414,11 +427,12 @@ pub fn snapshot(
     if visual.unavailable {
         return Err(value_error("source query has no exact translation"));
     }
-    let mut sources: BTreeSet<String> = BTreeSet::new();
+    let mut read: BTreeSet<String> = BTreeSet::new();
     let mut projections: Vec<(String, Resolved)> = Vec::new();
     let mut sort_by: Vec<(Result<Resolved, &str>, &'static str)> = Vec::new();
+    let mut combo = dataviz_render_plan::ComboRoles::default();
     for binding in visual.bindings {
-        let mut expression = lookup.resolve(&binding.field_name, &mut sources, work)?;
+        let mut expression = lookup.resolve(&binding.field_name, &mut read, work)?;
         if let Some(op) = binding.aggregation {
             if !matches!(expression, Resolved::Field { .. }) {
                 return Err(value_error(
@@ -442,6 +456,8 @@ pub fn snapshot(
                 return Err(value_error("binding aliases collide"));
             }
         }
+        let hidden_sort = binding.sort.and(binding.hidden_sort.as_ref());
+        combo.add(binding.role, &alias, hidden_sort.map(|_| sort_by.len()));
         if let Some(direction) = binding.sort {
             let target = binding
                 .hidden_sort
@@ -457,6 +473,9 @@ pub fn snapshot(
     if projections.is_empty() {
         return Ok(Value::Null);
     }
+    let mut sources = read.clone();
+    let filter_scope =
+        dataviz_render_plan::FilterScope::for_visual(&sources, &lookup.model.filter_reach);
     let mut filters: Vec<Value> = Vec::new();
     let page_conditions = interaction.pages.iter().flat_map(|(id, conditions)| {
         conditions
@@ -478,23 +497,98 @@ pub fn snapshot(
         {
             continue;
         }
+        if condition.operator == "top_n" {
+            let (count, ranked) =
+                dataviz_render_plan::ranking_args(condition.scope, &condition.values)
+                    .ok_or_else(|| value_error("unsupported visual ranking filter"))?;
+            let column = lookup.resolve_field(&condition.target_field, &mut read, work)?;
+            if !projections.iter().any(|(_, field)| field == &column) {
+                return Err(value_error("unresolved visual ranking target"));
+            }
+            let metric = match ranked {
+                dataviz_render_plan::RankedBy::Measure(owner, name)
+                    if lookup
+                        .metrics
+                        .get(name)
+                        .is_some_and(|i| lookup.model.metrics[*i].entity == owner) =>
+                {
+                    lookup.resolve(name, &mut read, work)?
+                }
+                dataviz_render_plan::RankedBy::Measure(..) => {
+                    return Err(value_error("unresolved visual ranking target"));
+                }
+                dataviz_render_plan::RankedBy::Aggregate(function, field) => {
+                    let field = lookup.resolve_field(field, &mut read, work)?;
+                    Resolved::Aggregate(function, Box::new(field))
+                }
+            };
+            filters.push(dataviz_render_plan::ranking_predicate(
+                count,
+                column.to_json(),
+                metric.to_json(),
+            ));
+            continue;
+        }
         let operator = query_operator(&condition.operator)?;
-        let expression = lookup.resolve_field(&condition.target_field, &mut sources, work)?;
+        let expression = if let Some((function, field)) =
+            dataviz_render_plan::aggregate_filter(&condition.target_field)
+        {
+            if condition.scope != "visual"
+                || !dataviz_render_plan::compares_measures(operator, &condition.values)
+            {
+                return Err(value_error("unsupported visual aggregate filter"));
+            }
+            let field = lookup.resolve_field(field, &mut read, work)?;
+            Resolved::Aggregate(function, Box::new(field))
+        } else if let Some(qualified) = condition.target_field.strip_prefix("measure:") {
+            let (owner, name) = qualified.split_once('.').unwrap_or_default();
+            if condition.scope != "visual"
+                || !dataviz_render_plan::compares_measures(operator, &condition.values)
+                || !lookup
+                    .metrics
+                    .get(name)
+                    .is_some_and(|i| lookup.model.metrics[*i].entity == owner)
+            {
+                return Err(value_error(
+                    "unsupported or unresolved visual measure filter",
+                ));
+            }
+            lookup.resolve(name, &mut read, work)?
+        } else if matches!(operator, "relative_date" | "is_not_null")
+            || condition.target_field.contains('.')
+        {
+            let mut dependencies = BTreeSet::new();
+            let field = lookup.resolve_field(&condition.target_field, &mut dependencies, work)?;
+            if let Resolved::Field { entity, .. } = &field
+                && filter_scope.excludes_field(entity)
+            {
+                continue;
+            }
+            sources.extend(dependencies);
+            field
+        } else {
+            lookup.resolve(&condition.target_field, &mut sources, work)?
+        };
         filters.push(predicate(operator, &expression, &condition.values)?);
     }
     let mut flags = Vec::with_capacity(projections.len());
-    let mut grouped = false;
     for (_, expression) in &projections {
         let flag = lookup.is_aggregated(expression, work)?;
-        grouped |= flag;
         flags.push(flag);
     }
     let mut sorts: Vec<Value> = Vec::with_capacity(sort_by.len());
     for (target, direction) in sort_by {
         let expression = match target {
             Ok(expression) => expression,
+            Err(name) if name.starts_with("measure:") => {
+                let expression = lookup.resolve(&name["measure:".len()..], &mut read, work)?;
+                if !matches!(expression, Resolved::Measure(_)) {
+                    return Err(value_error("sort_by_columns target must be a field"));
+                }
+                expression
+            }
             Err(name) => {
-                let expression = lookup.resolve(name, &mut sources, work)?;
+                let expression = lookup.resolve(name, &mut read, work)?;
                 if !matches!(expression, Resolved::Field { .. }) {
                     return Err(value_error("sort_by_columns target must be a field"));
                 }
@@ -509,39 +603,124 @@ pub fn snapshot(
         };
         sorts.push(json!({"expression":expression.to_json(),"direction":direction}));
     }
+    sources.extend(read.iter().cloned());
     if sources.is_empty() && lookup.model.entities.len() == 1 {
         sources.insert(lookup.model.entities[0].name.clone());
     }
-    let Some(from) = dataviz_render_plan::query_source(&sources, grouped, &lookup.model.lookups)
-    else {
-        return Err(value_error(
-            "visual query requires exactly one unambiguous entity; cross-source joins are not inferred",
-        ));
+    let mut facts = Vec::new();
+    let mut constant = false;
+    let from = match dataviz_render_plan::visual_source(
+        &sources,
+        flags.iter().all(|v| *v),
+        visual.native_type,
+        &lookup.model.lookups,
+    ) {
+        Some(from) => from,
+        None => {
+            let mut groups = BTreeSet::new();
+            for ((_, expression), _) in projections.iter().zip(&flags).filter(|(_, flag)| !**flag) {
+                if let Resolved::Field { entity, name } = expression {
+                    let item = Item::Field {
+                        entity: entity.clone(),
+                        name: name.clone(),
+                    };
+                    lookup.dependencies(item, &mut groups, work)?;
+                }
+            }
+            let reason = if flags.contains(&true) {
+                match dataviz_render_plan::query_facts(&read, &groups, &lookup.model.lookups) {
+                    Ok(found) => {
+                        facts = found;
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
+            } else {
+                Some("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".to_owned())
+            };
+            match reason {
+                None => facts[0].as_str(),
+                Some(reason) => match dataviz_render_plan::related_source(
+                    &sources,
+                    &read,
+                    &groups,
+                    &lookup.model.lookups,
+                    &lookup.model.related_lookups,
+                ) {
+                    Some(from) => from,
+                    None => {
+                        constant = read.is_empty()
+                            && !flags.contains(&true)
+                            && dataviz_render_plan::reads_rows_only(&filters);
+                        let owner = projections
+                            .iter()
+                            .find_map(|(_, value)| match value {
+                                Resolved::Measure(name) => lookup.metrics.get(name.as_str()),
+                                _ => None,
+                            })
+                            .map_or("", |index| lookup.model.metrics[*index].entity.as_str());
+                        constant
+                            .then(|| {
+                                dataviz_render_plan::constant_source(
+                                    owner,
+                                    lookup
+                                        .model
+                                        .entities
+                                        .iter()
+                                        .filter(|entity| !entity.fields.is_empty())
+                                        .map(|entity| entity.name.as_str()),
+                                    &lookup.model.filter_reach,
+                                )
+                            })
+                            .flatten()
+                            .ok_or_else(|| value_error(reason))?
+                    }
+                },
+            }
+        }
     };
+    let shown = |expression: &Resolved| {
+        let value = expression.to_json();
+        if constant {
+            dataviz_render_plan::constant_value(&value)
+        } else {
+            value
+        }
+    };
+    if constant {
+        filters.clear();
+        sorts.clear();
+    }
     if from.is_empty() {
         return Err(value_error("from_datasource es obligatorio"));
     }
     let select: Vec<Value> = projections
         .iter()
-        .map(|(alias, expression)| json!({"expression":expression.to_json(),"alias":alias}))
+        .map(|(alias, expression)| json!({"expression":shown(expression),"alias":alias}))
         .collect();
     let group_by: Vec<Value> = projections
         .iter()
         .zip(&flags)
-        .filter(|(_, flag)| !**flag)
+        .filter(|(_, flag)| !**flag && !constant)
         .map(|((_, expression), _)| expression.to_json())
         .collect();
-    Ok(dataviz_render_plan::initial_window(
-        json!({
-            "from_datasource": from,
-            "select": select,
-            "filters": filters,
-            "group_by": group_by,
-            "sort_by": sorts,
-            "limit": visual.limit,
-            "parameters": {},
-            "selections": []
-        }),
-        visual.reduction,
-    ))
+    let mut query = json!({
+        "from_datasource": from,
+        "select": select,
+        "filters": filters,
+        "group_by": group_by,
+        "sort_by": sorts,
+        "limit": visual.limit,
+        "parameters": {},
+        "selections": []
+    });
+    if !facts.is_empty() {
+        query["facts"] = json!(facts);
+    }
+    let query = dataviz_render_plan::blank_rules(
+        combo.restore_lines(query, visual.native_type),
+        visual.native_type,
+        visual.keeps_blank_rows,
+    );
+    Ok(dataviz_render_plan::initial_window(query, visual.reduction))
 }

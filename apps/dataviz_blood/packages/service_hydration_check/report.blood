@@ -1,0 +1,62 @@
+namespace dv.service_hydration_check
+
+@derive(Eq)
+pub struct Problem {
+    pub message: str
+}
+
+pub service Report {
+    fn check(name: str, holds: bool, detail: str);
+    fn passed() -> u64;
+    fn failed() -> u64;
+}
+
+@derive(Copy)
+priv struct Totals {
+    passed: u64
+    failed: u64
+}
+
+pub layer Report.Printed: Report needs { std.sys.Stdio } {
+    let totals: std.sync.Mutex<Totals> = std.sync.Mutex.new(Totals { passed: 0, failed: 0 })
+
+    fn check(name: str, holds: bool, detail: str) {
+        totals.with { mut t => if holds { t.passed += 1 } else { t.failed += 1 } }
+        if !holds { std.sys.Stdio.eprintln("FAILED $name: $detail") }
+    }
+    fn passed() -> u64 { totals.with { mut t => t.passed } }
+    fn failed() -> u64 { totals.with { mut t => t.failed } }
+}
+
+priv fn expect(name: str, holds: bool) needs { Report } { Report.check(name, holds, "condition does not hold") }
+
+priv fn expect_text(name: str, found: str, wanted: str) needs { Report } { Report.check(name, found == wanted, "\n  found  $found\n  wanted $wanted") }
+
+priv fn stopped(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn service_text(e: dv.service_core.ServiceError) -> str { "${e.status} ${e.code} ${e.message} [${e.detail}]" }
+
+priv fn cell_text(cell: dv.duckdb.Cell) -> str {
+    match cell {
+        .Null => "null"
+        .Bool { value } => "$value"
+        .Int { value } => "$value"
+        .Huge { value } => value.text(0)
+        .Float { value } => "$value"
+        .Text { value } => value.clone()
+        .Date { days } => "day $days"
+        .Timestamp { ticks } => "at $ticks"
+        .Decimal { value, scale } => value.text(scale)
+    }
+}
+
+priv fn answer(connection: dv.duckdb.Connection, sql: str) -> str needs { dv.duckdb.Sys } fails { Problem } {
+    let table = connection.query(sql, [], 1000) catch { dv.duckdb.Error { message } => fail stopped("$sql: $message") }
+    let lines: Vec<str> = []
+    for row in table.rows {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(cell_text(cell)) }
+        lines.push(std.text.join(cells, "|"))
+    }
+    std.text.join(lines, "\n")
+}

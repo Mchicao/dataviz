@@ -1,0 +1,178 @@
+namespace dv.dataset_snapshot
+
+priv const THRIFT_I32: u8 = 5
+priv const THRIFT_I64: u8 = 6
+priv const THRIFT_STRUCT: u8 = 12
+priv const MAX_THRIFT_DEPTH: u64 = 32
+
+@derive(Eq)
+priv struct Broken {
+    at: u64
+}
+
+struct Entry {
+    id: i64
+    node: Node
+}
+
+enum Node {
+    Flag { value: bool }
+    Whole { value: i64 }
+    Raw { value: Vec<u8> }
+    Items { kind: u8, items: Vec<Node> }
+    Fields { fields: Vec<Entry> }
+    Skipped
+}
+
+priv fn next_byte(data: [u8], mut at: u64) -> u8 fails { Broken } {
+    if at >= data.len() { fail Broken { at } }
+    let byte = data[at]
+    at += 1
+    byte
+}
+
+priv fn varint(data: [u8], mut at: u64) -> u64 fails { Broken } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let byte = next_byte(data, mut at)?
+        if shift > 63 || (shift == 63 && byte > 1) { fail Broken { at } }
+        value |= (byte & 0x7f).to_u64() << shift
+        if byte < 0x80 { return value }
+        shift += 7
+    }
+}
+
+priv fn zigzag(data: [u8], mut at: u64) -> i64 fails { Broken } {
+    let raw = varint(data, mut at)?
+    let half = (raw >> 1).cast_signed()
+    if raw & 1 == 1 { -half - 1 } else { half }
+}
+
+priv fn skip_bytes(data: [u8], mut at: u64, size: u64) fails { Broken } {
+    if size > data.len() - at { fail Broken { at } }
+    at += size
+}
+
+priv fn read_items(data: [u8], mut at: u64, depth: u64) -> Node fails { Broken } {
+    let head = next_byte(data, mut at)?
+    let size = (head >> 4).to_u64()
+    if size == 15 { size = varint(data, mut at)? }
+    if size > data.len() - at { fail Broken { at } }
+    let kind = head & 0x0f
+    if head != 0 && (kind == 0 || kind > 13) { fail Broken { at } }
+    let items: Vec<Node> = []
+    for _ in 0..size {
+        if kind == 1 || kind == 2 {
+            let byte = next_byte(data, mut at)?
+            if byte > 2 { fail Broken { at } }
+            items.push(.Flag { value: byte == 1 })
+        } else {
+            items.push(read_node(data, mut at, kind, depth + 1)?)
+        }
+    }
+    .Items { kind: if head == 0 { 3 } else { kind }, items }
+}
+
+priv fn skip_map(data: [u8], mut at: u64, depth: u64) -> Node fails { Broken } {
+    let size = varint(data, mut at)?
+    if size == 0 { return .Skipped }
+    if size > data.len() - at { fail Broken { at } }
+    let kinds = next_byte(data, mut at)?
+    for _ in 0..size {
+        for kind in [kinds >> 4, kinds & 0x0f] {
+            if kind == 1 || kind == 2 {
+                skip_bytes(data, mut at, 1)?
+            } else {
+                let _ = read_node(data, mut at, kind, depth + 1)?
+            }
+        }
+    }
+    .Skipped
+}
+
+priv fn read_struct(data: [u8], mut at: u64, depth: u64) -> Node fails { Broken } {
+    let fields: Vec<Entry> = []
+    let last: i64 = 0
+    loop {
+        let head = next_byte(data, mut at)?
+        if head & 0x0f == 0 { return .Fields { fields } }
+        let kind = head & 0x0f
+        let id = if head >> 4 == 0 { zigzag(data, mut at)? } else { last + (head >> 4).to_i64() }
+        if id < 0 || id > 32767 { fail Broken { at } }
+        fields.push(Entry { id, node: read_node(data, mut at, kind, depth + 1)? })
+        last = id
+    }
+}
+
+priv fn read_node(data: [u8], mut at: u64, kind: u8, depth: u64) -> Node fails { Broken } {
+    if depth > MAX_THRIFT_DEPTH { fail Broken { at } }
+    match kind {
+        1 => .Flag { value: true },
+        2 => .Flag { value: false },
+        3 => {
+            let byte = next_byte(data, mut at)?.to_i64()
+            .Whole { value: if byte > 127 { byte - 256 } else { byte } }
+        }
+        4 | 5 | 6 => .Whole { value: zigzag(data, mut at)? },
+        7 => {
+            skip_bytes(data, mut at, 8)?
+            .Skipped
+        }
+        8 => {
+            let size = varint(data, mut at)?
+            let start = at
+            skip_bytes(data, mut at, size)?
+            .Raw { value: std.slice.to_vec(data[start..at]) }
+        }
+        9 | 10 => read_items(data, mut at, depth)?,
+        11 => skip_map(data, mut at, depth)?,
+        12 => read_struct(data, mut at, depth)?,
+        _ => fail Broken { at },
+    }
+}
+
+fn Node.get(node: Node, id: i64) -> Option<view Node> from node {
+    let .Fields { fields } = node else { return .None }
+    for i in 0..fields.len() {
+        if fields[i].id == id { return .Some(fields[i].node) }
+    }
+    .None
+}
+
+fn Node.whole(node: Node, id: i64) -> Option<i64> {
+    let .Some(found) = node.get(id) else { return .None }
+    if found is .Whole { value } { .Some(value) } else { .None }
+}
+
+fn Node.need(node: Node, id: i64) -> i64 fails { Broken } { node.whole(id) ?? fail Broken { at: 0 } }
+
+fn Node.size(node: Node, id: i64) -> u64 fails { Broken } {
+    let value = node.need(id)?
+    if value < 0 { fail Broken { at: 0 } }
+    value.to_u64()
+}
+
+fn Node.flag(node: Node, id: i64) -> Option<bool> {
+    let .Some(found) = node.get(id) else { return .None }
+    if found is .Flag { value } { .Some(value) } else { .None }
+}
+
+fn Node.text(node: Node, id: i64) -> str fails { Broken } {
+    let .Some(found) = node.get(id) else { fail Broken { at: 0 } }
+    let .Raw { value } = found else { fail Broken { at: 0 } }
+    std.bytes.to_str(value.view_of()) catch { std.Malformed { at } => fail Broken { at } }
+}
+
+fn Node.list(node: Node, id: i64) -> view Node from node fails { Broken } {
+    let .Some(found) = node.get(id) else { fail Broken { at: 0 } }
+    if found is .Items { .. } { found } else { fail Broken { at: 0 } }
+}
+
+fn Node.count(node: Node) -> u64 { if node is .Items { items, .. } { items.len() } else { 0 } }
+
+fn Node.item(node: Node, at: u64) -> view Node from node fails { Broken } {
+    let .Items { items, .. } = node else { fail Broken { at } }
+    if at >= items.len() { fail Broken { at } }
+    items[at]
+}

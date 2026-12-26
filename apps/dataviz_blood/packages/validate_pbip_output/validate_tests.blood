@@ -1,0 +1,294 @@
+namespace dv.validate_pbip_output
+
+priv struct Fixture {
+    op: str
+    exists: str
+    entries: str
+    selected: str
+    pbip: str
+    reports: str
+    semantic: str
+    expected: str
+    expected_empty: str
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+priv fn column(entity: str, property: str) -> str {
+    "{\"field\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":${quoted(entity)}}},\"Property\":${quoted(property)}}}}"
+}
+
+priv fn visual(kind: str, roles: str) -> str {
+    "{\"visual\":{\"visualType\":$kind,\"query\":{\"queryState\":{$roles}}}}"
+}
+
+priv fn chart() -> str { visual("\"barChart\"", "\"Y\":{\"projections\":[${column("Sales", "amount")}]}") }
+
+priv fn visual_entry(content: str) -> str {
+    "{\"folder\":\"v\",\"is_dir\":true,\"visual_json_exists\":true,\"readable\":true,\"content\":${quoted(content)}}"
+}
+
+priv fn page(folder: str, name: str, visuals: str) -> str {
+    let normalized = std.text.ascii_lower_str(name)
+    let head = "{\"folder\":${quoted(folder)},\"page_json_exists\":true,\"display_name\":${quoted(name)}"
+    "$head,\"normalized_display_name\":${quoted(normalized)},\"visuals_dir_exists\":true,\"visuals\":[$visuals]}"
+}
+
+priv fn report(key: str, pages: str) -> str {
+    let head = "{\"key\":${quoted(key)},\"is_pbip_ref\":false,\"is_dir\":true,\"pages_path\":\"r/pages\""
+    "$head,\"pages_dir_exists\":true,\"pages_json_exists\":true,\"pages\":[$pages]}"
+}
+
+priv fn model(content: str) -> str {
+    let files = "[{\"filename\":\"Sales.tmdl\",\"readable\":true,\"content\":${quoted(content)}}]"
+    "{\"found\":true,\"tables_dir_exists\":true,\"tables_entries\":[\"Sales.tmdl\"],\"tmdl_files\":$files,\"model_bim_exists\":false}"
+}
+
+priv const SALES: str = "table Sales\n\tcolumn Amount\n\t\tdataType: double\n\tmeasure 'Total Sales' = SUM(Sales[Amount])\n"
+
+priv fn healthy() -> Fixture {
+    Fixture {
+        op: "validar_proyecto",
+        exists: "true",
+        entries: "[\"a.pbip\",\"a.Report\"]",
+        selected: "null",
+        pbip: "[]",
+        reports: "[${report("a.Report", page("p1", "Home", visual_entry(chart())))}]",
+        semantic: model(SALES),
+        expected: "null",
+        expected_empty: "null",
+    }
+}
+
+priv fn request(f: Fixture) -> str {
+    let out = "{\"protocol\":\"dataviz.validate_pbip_output.v1\",\"op\":\"${f.op}\",\"project_exists\":${f.exists}"
+    out.push(",\"root_entries\":${f.entries},\"selected_pbip\":${f.selected},\"pbip_files\":${f.pbip}")
+    out.push(",\"report_candidates\":${f.reports},\"semantic_model\":${f.semantic}")
+    out.push(",\"expected_pages\":${f.expected},\"expected_empty_pages\":${f.expected_empty}}")
+    out
+}
+
+priv fn answer(input: str) -> std.json.Value {
+    std.json.Value.parse_bytes(run(input)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn reason(input: str) -> str { text_at(answer(input), ["reason"]) ?? "accepted" }
+
+priv fn field(f: Fixture, key: str) -> str {
+    let .Some(result) = object_at(answer(request(f)), "resultado") else { return reason(request(f)) }
+    let .Some(found) = result.get_view(key) else { return "missing" }
+    found.as_str() ?? found.encode()
+}
+
+priv fn with_visual(content: str) -> Fixture {
+    let f = healthy()
+    f.reports = "[${report("a.Report", page("p1", "Home", "${visual_entry(chart())},${visual_entry(content)}"))}]"
+    f
+}
+
+test "a healthy project succeeds" {
+    let f = healthy()
+    assert field(f, "exito") == "true"
+    assert field(f, "errores") == "[]"
+    assert field(f, "total_creadas") == "1"
+    assert field(f, "total_visuales") == "1"
+    assert field(f, "extras") == "missing"
+    assert field(f, "mensaje") == "✅ Validación exitosa: 1 páginas, 1 visuales."
+}
+
+test "structural stops keep their order and message" {
+    let f = healthy()
+    f.reports = "[${report("a.Report", "")}]"
+    assert field(f, "errores") == "[\"POCAS_PAGINAS\"]"
+    assert field(f, "mensaje") == "Se esperaba al menos 1 página, se encontraron 0"
+    f.reports = "[${report("a.Report", page("p1", "Home", visual_entry(visual("0", ""))))}]"
+    assert field(f, "errores") == "[\"POCOS_VISUALES\"]"
+    f.reports = f.reports.replace("\"page_json_exists\":true", "\"page_json_exists\":false")
+    assert field(f, "errores") == "[\"Página p1 sin page.json\",\"POCOS_VISUALES\"]"
+    f.reports = f.reports.replace("\"pages_dir_exists\":true", "\"pages_dir_exists\":false")
+    assert field(f, "mensaje") == "No existe la carpeta de páginas: r/pages"
+    f.semantic = f.semantic.replace("\"found\":true", "\"found\":false")
+    assert field(f, "errores") == "[\"SIN_CARPETA_SEMANTIC\"]"
+    f.entries = "[\"a.pbip\",\"other.Report\",\"a.Report\"]"
+    assert field(f, "errores") == "[\"SIN_CARPETA_REPORT\"]"
+    f.entries = "[\"a.Report\"]"
+    assert field(f, "errores") == "[\"SIN_ARCHIVO_PBIP\"]"
+    f.exists = "false"
+    assert field(f, "errores") == "[\"RUTA_NO_EXISTE\"]"
+}
+
+test "warnings alone still succeed" {
+    let f = healthy()
+    f.reports = f.reports.replace("\"pages_json_exists\":true", "\"pages_json_exists\":false")
+    assert field(f, "exito") == "true"
+    assert field(f, "mensaje") == "⚠️ Validación con advertencias: SIN_PAGES_JSON"
+    f.semantic = f.semantic.replace("[\"Sales.tmdl\"]", "[\"notes.txt\"]")
+    assert field(f, "exito") == "false"
+    assert field(f, "errores") == "[\"SIN_PAGES_JSON\",\"SIN_TABLAS_SEMANTIC\"]"
+}
+
+test "a report referenced by the pbip file wins over the folder" {
+    let f = healthy()
+    let linked = report("x/y", page("p1", "Linked", visual_entry(chart()))).replace("\"is_pbip_ref\":false", "\"is_pbip_ref\":true")
+    f.reports = "[${report("a.Report", "")},$linked]"
+    let content = "{\"artifacts\":[1,{\"report\":{\"path\":\"\"}},{\"report\":{\"path\":\"none\"}},{\"report\":{\"path\":\"x/y\"}}]}"
+    f.pbip = "[{\"filename\":\"a.pbip\",\"readable\":true,\"content\":${quoted(content)}}]"
+    assert field(f, "exito") == "true"
+    let unreadable = f.clone()
+    unreadable.pbip = f.pbip.replace("\"readable\":true", "\"readable\":false")
+    assert field(unreadable, "errores") == "[\"POCAS_PAGINAS\"]"
+    let other = f.clone()
+    other.selected = "\"b.pbip\""
+    assert field(other, "errores") == "[\"POCAS_PAGINAS\"]"
+}
+
+test "bindings count broken fields, empty visuals and invalid series" {
+    let source = "\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}}"
+    let measure = "{\"field\":{\"Measure\":{$source,\"Property\":\"TOTAL SALES\"}}}"
+    let average = "{\"field\":{\"Aggregation\":{\"Expression\":{\"Column\":{$source,\"Property\":\"Nope\"}}}}}"
+    let y = "\"Y\":{\"projections\":[$measure,$average,${column("Other", "Amount")},{},1]}"
+    let series = "\"Series\":{\"projections\":[$measure,${column("Sales", "AMOUNT")}]}"
+    let f = with_visual(visual("\"barChart\"", "$y,$series,\"X\":[]"))
+    assert field(f, "errores") == "[\"BINDING_ROTO_2\",\"ROL_INVALIDO_SERIES_1\"]"
+    assert field(f, "mensaje") == "❌ Fallo semántico, de bindings o visuales vacíos"
+    assert field(with_visual(visual("\"card\"", "")), "errores") == "[\"VISUAL_VACIO_1\"]"
+    assert field(with_visual("{}"), "errores") == "[\"VISUAL_VACIO_1\"]"
+    assert field(with_visual(visual("\"textbox\"", "")), "errores") == "[]"
+    for unusable in ["[]", "{", "{\"a\":1e999}", "{\"a\":\"\\ud800\"}", "\u{feff}{}", ""] {
+        assert field(with_visual(unusable), "errores") == "[]"
+    }
+}
+
+test "repeated roles count once with the last value" {
+    let broken = column("Sales", "missing")
+    let roles = "\"Y\":{\"projections\":[$broken]},\"Y\":{\"projections\":[${column("Sales", "Amount")}]}"
+    assert field(with_visual(visual("\"card\"", roles)), "errores") == "[]"
+}
+
+test "expected empty pages are listed once" {
+    let empty = visual_entry(visual("\"card\"", ""))
+    let f = healthy()
+    f.reports = "[${report("a.Report", "${page("p1", "Home", "$empty,$empty")},${page("p2", "Other", empty)}")}]"
+    f.expected_empty = "[\"home\"]"
+    assert field(f, "paginas_vacias_esperadas") == "[\"Home\"]"
+    assert field(f, "errores") == "[\"VISUAL_VACIO_1\"]"
+    f.expected_empty = "[]"
+    assert field(f, "errores") == "[\"VISUAL_VACIO_3\"]"
+}
+
+test "expected pages report missing and extra names" {
+    let f = healthy()
+    let gone = "{\"raw\":\"Gone\",\"normalized\":\"gone\"},{\"raw\":\"GONE\",\"normalized\":\"gone\"}"
+    f.expected = "[{\"raw\":\"\",\"normalized\":\"skip\"},$gone]"
+    assert field(f, "faltantes") == "[\"GONE\"]"
+    assert field(f, "extras") == "[\"Home\"]"
+    assert field(f, "errores") == "[\"FALTAN_1_PAGINAS_ESPERADAS\"]"
+    assert field(f, "mensaje") == "❌ Fallo de contrato: faltan 1 páginas esperadas"
+    f.expected = "[{\"raw\":\"Home\",\"normalized\":\"home\"}]"
+    assert field(f, "exito") == "true"
+    assert field(f, "extras") == "[]"
+}
+
+test "residual Tableau syntax is recognized outside text and identifiers" {
+    for code in [
+        "IF x then y", "elseif", "x END", "case a", "when", "iif (a)", "ZN(", "{FIXED a}", "RUNNING_SUM (x)", "window_avg(",
+        "LOOKUP(x)", "x + index()", "[]THEN[]", "ca\u{17f}e", "loo\u{212a}up\u{a0}(", "\"a\"\"THEN", "[THEN", "RUNNING_(",
+    ] {
+        assert contains_residual_syntax(code)
+    }
+    for code in [
+        "\"THEN\"", "\"a\"\"THEN\"\"\"", "[END]", "Sales[CASE]", "WEEKEND", "éEND", "x.INDEX()", "STR", "LASTDATE(x)", "MYINDEX(",
+        "ENDé", "END_DATE", "END\u{301}", "\"THEN\"\"\"", "[[THEN]", "WINDOW_SUM", "x.RUNNING_SUM(",
+    ] {
+        assert !contains_residual_syntax(code)
+    }
+}
+
+test "residual lines skip comments and name file and line" {
+    let head = "table Sales\r\n// THEN\r/// END\n  /* THEN\nEND\n*/ ok\n/* a */ THEN\nx // THEN\n"
+    let f = healthy()
+    f.semantic = model("${head}y THEN // z\n/* THEN */\nELSEIF\n\tcolumn Amount")
+    assert field(f, "dax_residuals") == "[\"Sales.tmdl:9\",\"Sales.tmdl:11\"]"
+    assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_2\"]"
+    f.semantic = model("$SALES${"THEN\n".repeat(60)}")
+    assert field(f, "errores") == "[\"DAX_TABLEAU_RESIDUAL_60\"]"
+    let result = answer(request(f)).get("resultado")?
+    assert result.get("dax_residuals")?.len() == 50
+}
+
+test "model objects follow the TMDL declaration expression" {
+    let content = "table 'My table X'\r\n\r\n\tcolumn \"Quoted\"\n column\n Next\n\tMeasure Upper\n\tmeasure Ñandú=1\n\tcolumns no\n\tcolumn ' '\n"
+    let file = SourceFile { filename: "a.tmdl", readable: true, content }
+    let source = SemanticModel { found: true, tables_dir_exists: true, tables_entries: [], tmdl_files: [file], model_bim_exists: false }
+    let objects = model_objects(source)
+    for name in ["My X.Quoted", "My X.quoted", "My X.Next", "My X.Ñandú", "My X.ñandú"] { assert objects.contains(name) }
+    assert !objects.contains("My X.Upper")
+    assert !objects.contains("My X.no")
+    assert objects.len() == 6
+}
+
+test "declarations match without crossing an earlier one" {
+    assert declared_names("column a\n\n measure 'b c'\ncolumn\nmeasure x\n column = 1\ncolumn 'open\nmeasure ''\ncolumn a=b column c")
+        == ["a", "b c", "measure", "open\nmeasure ", "a"]
+    assert declared_names("column 'open\nmeasure ") == ["'open"]
+    assert declared_names("column ''") == ["''"]
+    assert declared_names("column 'x\ny' \n\u{a0}measure\u{3000}z") == ["x\ny", "z"]
+    assert declared_names("x column a\ncolumn").is_empty()
+}
+
+test "a missing model skips the binding checks" {
+    let f = with_visual(visual("\"card\"", ""))
+    f.semantic = "{\"found\":true,\"tables_dir_exists\":false,\"tables_entries\":[],\"tmdl_files\":[],\"model_bim_exists\":true}"
+    assert field(f, "errores") == "[]"
+}
+
+test "malformed documents name the same reason as Rust" {
+    assert reason("") == "request_budget_exceeded"
+    assert reason(" ".repeat(16777217)) == "request_budget_exceeded"
+    assert reason("[]") == "invalid_request"
+    for text in ["{\"a\":1,\"a\":2}", "[1,]", "[1] x", "[1e999]", "[01]", "]", "[\"", "{\"a\" 1}", "[1 2]", "{1:2}", " ", "[\"\\ud800\"]"] {
+        assert reason(text) == "malformed_json"
+    }
+    assert reason("${"[".repeat(33)}${"]".repeat(33)}") == "structural_budget_exceeded"
+    assert reason("${"[".repeat(32)}${"]".repeat(32)}") == "invalid_request"
+    assert reason("[${",".repeat(200000)}]") == "structural_budget_exceeded"
+}
+
+test "invalid fields name the same reason as Rust" {
+    let good = request(healthy())
+    assert reason(good.replace("validar_proyecto", "x")) == "unsupported_op"
+    assert reason(good.replace("\"op\":\"validar_proyecto\"", "\"op\":1")) == "invalid_op"
+    assert reason(good.replace(",\"expected_pages\":null", "")) == "invalid_request_keys"
+    assert reason(good.replace("\"expected_pages\":null", "\"other\":null")) == "missing_expected_pages"
+    assert reason(good.replace("\"project_exists\":true", "\"project_exists\":1")) == "invalid_project_exists"
+    assert reason(good.replace("\"selected_pbip\":null", "\"selected_pbip\":1")) == "invalid_selected_pbip"
+    assert reason(good.replace("\"pbip_files\":[]", "\"pbip_files\":[{}]")) == "invalid_pbip_file_keys"
+    assert reason(good.replace("\"pbip_files\":[]", "\"pbip_files\":[1]")) == "invalid_pbip_file"
+    assert reason(good.replace("\"pbip_files\":[]", "\"pbip_files\":1")) == "invalid_pbip_files"
+    assert reason(good.replace("\"folder\":\"v\"", "\"folder\":1")) == "invalid_visual_folder"
+    assert reason(good.replace("\"folder\":\"v\",", "")) == "invalid_visual_keys"
+    assert reason(good.replace("\"model_bim_exists\":false", "\"model_bim_exists\":null")) == "invalid_model_bim_exists"
+    assert reason(good.replace("\"expected_empty_pages\":null", "\"expected_empty_pages\":[1]")) == "invalid_expected_empty_pages"
+}
+
+test "string and collection budgets match Rust" {
+    let long = "x".repeat(16385)
+    assert reason("[\"$long\"]") == "budget_exceeded"
+    assert reason("{\"$long\":1}") == "budget_exceeded"
+    assert reason("[\"$long\" x]") == "budget_exceeded"
+    assert reason("[x, \"$long\"]") == "malformed_json"
+    assert reason("[\"${"x".repeat(16384)}\"]") == "invalid_request"
+    assert reason("{\"visuals\":[{\"content\":\"$long\"}]}") == "protocol_mismatch"
+    assert reason("{\"visuals\":[{\"folder\":\"$long\"}]}") == "budget_exceeded"
+    assert reason("{\"other\":[{\"content\":\"$long\"}]}") == "budget_exceeded"
+    assert reason("{\"visuals\":[{\"content\":\"${"x".repeat(8388609)}\"}]}") == "budget_exceeded"
+    assert reason("[${"1,".repeat(8191)}1]") == "invalid_request"
+    assert reason("[${"1,".repeat(8192)}1]") == "budget_exceeded"
+}
+
+test "a large model stays fast" {
+    let f = healthy()
+    let lines = "\tmeasure 'M 1' = SUM ( Sales[Amount] ) + \"text\"\n\t\tformatString: 0\n".repeat(30000)
+    f.semantic = model("$SALES$lines")
+    assert field(f, "exito") == "true"
+}

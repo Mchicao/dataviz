@@ -1,0 +1,276 @@
+namespace dv.pbip_exporter
+
+priv const LITERALS: u64 = 0
+priv const DISTANCES: u64 = 1
+priv const LENGTHS: u64 = 2
+priv const TABLE: u64 = 288
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+pub struct Huffman {
+    counts: Vec<u16>
+    codes: Vec<u16>
+    sizes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Symbol {
+    key: u16
+    index: u16
+}
+
+pub fn Huffman.new() -> Huffman {
+    Huffman {
+        counts: Vec.filled(TABLE * 3, 0),
+        codes: Vec.filled(TABLE * 3, 0),
+        sizes: Vec.filled(TABLE * 3, 0),
+    }
+}
+
+priv fn sort_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
+    let current = symbols.clone()
+    for pass in 0..2u64 {
+        let offsets: Vec<u64> = Vec.filled(257, 0)
+        for symbol in current { offsets[((symbol.key.to_u64() >> (pass * 8)) & 0xff) + 1] += 1 }
+        for i in 1..257u64 { offsets[i] = offsets[i] + offsets[i - 1] }
+        let next: Vec<Symbol> = Vec.filled(current.len(), Symbol { key: 0, index: 0 })
+        for symbol in current {
+            let bucket = (symbol.key.to_u64() >> (pass * 8)) & 0xff
+            next[offsets[bucket]] = symbol
+            offsets[bucket] += 1
+        }
+        current = move next
+    }
+    current
+}
+
+priv fn redundancy_tree(mut keys: Vec<u16>) {
+    let n = keys.len()
+    keys[0] = keys[0].wrapping_add(keys[1])
+    let root: u64 = 0
+    let leaf: u64 = 2
+    for next in 1..n - 1 {
+        if leaf >= n || keys[root] < keys[leaf] {
+            keys[next] = keys[root]
+            keys[root] = next.to_u16()
+            root += 1
+        } else {
+            keys[next] = keys[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && keys[root] < keys[leaf]) {
+            keys[next] = keys[next].wrapping_add(keys[root])
+            keys[root] = next.to_u16()
+            root += 1
+        } else {
+            keys[next] = keys[next].wrapping_add(keys[leaf])
+            leaf += 1
+        }
+    }
+}
+
+priv fn minimum_redundancy(mut keys: Vec<u16>) {
+    let n = keys.len()
+    if n == 0 { return }
+    if n == 1 {
+        keys[0] = 1
+        return
+    }
+    redundancy_tree(mut keys)
+    keys[n - 2] = 0
+    let at = n - 2
+    while at > 0 {
+        at -= 1
+        keys[at] = keys[keys[at].to_u64()] + 1
+    }
+    let available: u64 = 1
+    let used: u64 = 0
+    let depth: u16 = 0
+    let roots = n - 1
+    let next = n
+    while available > 0 {
+        while roots > 0 && keys[roots - 1] == depth {
+            used += 1
+            roots -= 1
+        }
+        while available > used {
+            next -= 1
+            keys[next] = depth
+            available -= 1
+        }
+        available = 2 * used
+        depth += 1
+        used = 0
+    }
+}
+
+priv fn enforce_limit(mut lengths: Vec<u64>, symbols: u64, limit: u64) {
+    if symbols <= 1 { return }
+    for i in limit + 1..lengths.len() { lengths[limit] = lengths[limit] + lengths[i] }
+    let total: u64 = 0
+    for i in 1..limit + 1 { total += lengths[i] << (limit - i) }
+    let excess = if total > (1u64 << limit) { total - (1u64 << limit) } else { 0 }
+    for _ in 0..excess {
+        lengths[limit] -= 1
+        let i = limit
+        while i > 1 {
+            i -= 1
+            if lengths[i] != 0 {
+                lengths[i] -= 1
+                lengths[i + 1] += 2
+                break
+            }
+        }
+    }
+}
+
+priv fn reversed(code: u64, size: u64) -> u16 {
+    let out: u64 = 0
+    for i in 0..size { out = (out << 1) | ((code >> i) & 1) }
+    out.to_u16()
+}
+
+priv fn Huffman.assign_codes(mut it: Huffman, table: u64, count: u64, limit: u64, lengths: Vec<u64>) {
+    let next: Vec<u64> = Vec.filled(17, 0)
+    let code: u64 = 0
+    for i in 2..limit + 1 {
+        code = (code + lengths[i - 1]) << 1
+        next[i] = code
+    }
+    for i in 0..count {
+        let size = it.sizes[table * TABLE + i].to_u64()
+        if size == 0 { continue }
+        it.codes[table * TABLE + i] = reversed(next[size] & 0xffff, size)
+        next[size] += 1
+    }
+}
+
+priv fn Huffman.optimize(mut it: Huffman, table: u64, count: u64, limit: u64) {
+    let base = table * TABLE
+    let used: Vec<Symbol> = []
+    for i in 0..count {
+        if it.counts[base + i] != 0 { used.push(Symbol { key: it.counts[base + i], index: i.to_u16() }) }
+    }
+    let symbols = sort_symbols(used)
+    let keys: Vec<u16> = [symbol.key for symbol in symbols]
+    minimum_redundancy(mut keys)
+    let lengths: Vec<u64> = Vec.filled(33, 0)
+    for key in keys { lengths[key.to_u64()] += 1 }
+    enforce_limit(mut lengths, symbols.len(), limit)
+    for i in 0..TABLE {
+        it.sizes[base + i] = 0
+        it.codes[base + i] = 0
+    }
+    let last = symbols.len()
+    for size in 1..limit + 1 {
+        let first = last - lengths[size]
+        for at in first..last { it.sizes[base + symbols[at].index.to_u64()] = size.to_u8() }
+        last = first
+    }
+    it.assign_codes(table, count, limit, lengths)
+}
+
+priv fn Huffman.fixed(mut it: Huffman, table: u64, count: u64) {
+    let lengths: Vec<u64> = Vec.filled(33, 0)
+    for i in 0..count { lengths[it.sizes[table * TABLE + i].to_u64()] += 1 }
+    it.assign_codes(table, count, 15, lengths)
+}
+
+pub fn Huffman.start_static(mut it: Huffman, mut out: BitWriter) {
+    for i in 0..288u64 { it.sizes[i] = if i < 144 || i >= 280 { 8 } else if i < 256 { 9 } else { 7 } }
+    for i in 0..32u64 { it.sizes[TABLE + i] = 5 }
+    it.fixed(LITERALS, 288)
+    it.fixed(DISTANCES, 32)
+    out.put(1, 2)
+}
+
+priv struct RunLength {
+    packed: Vec<u8> = []
+    zeros: u64 = 0
+    repeats: u64 = 0
+    previous: u8 = 255
+}
+
+priv fn Huffman.flush_repeats(mut it: Huffman, mut run: RunLength) {
+    if run.repeats == 0 { return }
+    if run.repeats < 3 {
+        it.counts[LENGTHS * TABLE + run.previous.to_u64()] += run.repeats.to_u16()
+        for _ in 0..run.repeats { run.packed.push(run.previous) }
+    } else {
+        it.counts[LENGTHS * TABLE + 16] += 1
+        run.packed.push(16)
+        run.packed.push((run.repeats - 3).to_u8())
+    }
+    run.repeats = 0
+}
+
+priv fn Huffman.flush_zeros(mut it: Huffman, mut run: RunLength) {
+    if run.zeros == 0 { return }
+    if run.zeros < 3 {
+        it.counts[LENGTHS * TABLE] += run.zeros.to_u16()
+        for _ in 0..run.zeros { run.packed.push(0) }
+    } else {
+        let short = run.zeros <= 10
+        it.counts[LENGTHS * TABLE + if short { 17 } else { 18 }] += 1
+        run.packed.push(if short { 17 } else { 18 })
+        run.packed.push((run.zeros - if short { 3 } else { 11 }).to_u8())
+    }
+    run.zeros = 0
+}
+
+priv fn Huffman.pack_lengths(mut it: Huffman, lengths: Vec<u8>) -> Vec<u8> {
+    let run = RunLength {}
+    for i in 0..19u64 { it.counts[LENGTHS * TABLE + i] = 0 }
+    for size in lengths {
+        if size == 0 {
+            it.flush_repeats(mut run)
+            run.zeros += 1
+            if run.zeros == 138 { it.flush_zeros(mut run) }
+        } else {
+            it.flush_zeros(mut run)
+            if size != run.previous {
+                it.flush_repeats(mut run)
+                it.counts[LENGTHS * TABLE + size.to_u64()] += 1
+                run.packed.push(size)
+            } else {
+                run.repeats += 1
+                if run.repeats == 6 { it.flush_repeats(mut run) }
+            }
+        }
+        run.previous = size
+    }
+    if run.repeats != 0 { it.flush_repeats(mut run) } else { it.flush_zeros(mut run) }
+    run.packed.clone()
+}
+
+pub fn Huffman.start_dynamic(mut it: Huffman, mut out: BitWriter) {
+    it.counts[256] = 1
+    it.optimize(LITERALS, 288, 15)
+    it.optimize(DISTANCES, 32, 15)
+    let literals: u64 = 286
+    while literals > 257 && it.sizes[literals - 1] == 0 { literals -= 1 }
+    let distances: u64 = 30
+    while distances > 1 && it.sizes[TABLE + distances - 1] == 0 { distances -= 1 }
+    let lengths: Vec<u8> = []
+    for i in 0..literals { lengths.push(it.sizes[i]) }
+    for i in 0..distances { lengths.push(it.sizes[TABLE + i]) }
+    let packed = it.pack_lengths(lengths)
+    it.optimize(LENGTHS, 19, 7)
+    out.put(2, 2)
+    out.put(literals - 257, 5)
+    out.put(distances - 1, 5)
+    let base = LENGTHS * TABLE
+    let widths: u64 = 19
+    while widths > 4 && it.sizes[base + LENGTH_ORDER[widths - 1].to_u64()] == 0 { widths -= 1 }
+    out.put(widths - 4, 4)
+    for i in 0..widths { out.put(it.sizes[base + LENGTH_ORDER[i].to_u64()].to_u64(), 3) }
+    let at: u64 = 0
+    while at < packed.len() {
+        let code = packed[at].to_u64()
+        at += 1
+        out.put(it.codes[base + code].to_u64(), it.sizes[base + code].to_u64())
+        if code >= 16 {
+            out.put(packed[at].to_u64(), if code == 16 { 2 } else if code == 17 { 3 } else { 7 })
+            at += 1
+        }
+    }
+}

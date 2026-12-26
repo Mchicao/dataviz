@@ -271,7 +271,7 @@ export function upgradeDocumentContracts(document: Document): Document {
     return {
       ...version,
       interaction_ir: snapshot(interactionIR),
-      presentation: presentationFromIR(presentationIR),
+      presentation: presentationFromIR(presentationIR, version.active_page_id),
       presentation_ir: snapshot(presentationIR),
     };
   });
@@ -292,7 +292,7 @@ export function createPresentation(visuals: VisualLayoutSpec[]): PresentationSna
 }
 
 
-export const REMOTE_CHECKSUM_PATTERN = /^[0-9a-f]{64}$/;
+const REMOTE_CHECKSUM_PATTERN = /^[0-9a-f]{64}$/;
 
 export function isRemoteChecksum(value: string): boolean {
   return REMOTE_CHECKSUM_PATTERN.test(value);

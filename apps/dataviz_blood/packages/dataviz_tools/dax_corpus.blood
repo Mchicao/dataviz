@@ -1,0 +1,142 @@
+namespace dv.dataviz_tools
+
+priv const WEB_BYTES: u64 = 33554432
+priv const WEB_LABEL: str = "Web numeric oracle"
+priv const PENDING_LABEL: str = "DAX pending corpus"
+
+priv struct PendingInput {
+    visuals: std.json.Value
+    metrics: std.json.Value
+}
+
+priv struct Unreadable {
+    text: str
+}
+
+priv fn call_web_oracle(op: str, key: str, body: std.json.Value, generated_at: str) -> std.json.Value fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.web_numeric_oracle.v1"))
+    request.push("op", text(op))
+    if !generated_at.is_empty() { request.push("generated_at", text(generated_at)) }
+    request.push(key, body)
+    required_answer(dv.web_numeric_oracle.run(std.bytes.of_str(request.finish().encode())), WEB_LABEL, "result")?
+}
+
+priv fn source_digest(source: std.json.Value, root: str) -> std.json.Value needs { std.sys.Fs } {
+    let raw = dv.tableau_parser.trim(source.as_str() ?? "")
+    if raw.is_empty() { return .Null }
+    for candidate in [join(root, raw), raw.clone()] {
+        if is_link(candidate) || !is_file(candidate) { continue }
+        let content: std.bytes.Bytes = read_up_to(candidate, std.u64.MAX) catch { _ => return .Null }
+        return text(sha256_lower(content.view_of()))
+    }
+    .Null
+}
+
+priv fn case_summary(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !is_file(path) || is_link(path) { return .Null }
+    let raw: std.bytes.Bytes = read_bounded_bytes(path, WEB_BYTES, "$WEB_LABEL summary") catch { _ => return .Null }
+    let content: str = raw.to_str() catch { std.Malformed { .. } => return .Null }
+    parse_json(std.bytes.of_str(content)) catch { _ => .Null }
+}
+
+priv fn parsed_file(raw: std.bytes.Bytes, path: str, label: str) -> std.json.Value fails { Failure } {
+    let content = decode_utf8_strip_bom(raw.view_of(), label)?
+    parse_json(std.bytes.of_str(content)) catch { problem => fail message("Invalid JSON in $path: ${problem.text()}") }
+}
+
+priv fn web_case(case_id: str, dir: str, root: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out = std.json.object()
+    out.push("case_id", text(case_id))
+    let payload_path = join(dir, "payload.json")
+    let context_path = join(dir, "query_context.json")
+    if !is_file(payload_path) || !is_file(context_path) {
+        out.push("missing", flag(true))
+        return out.finish()
+    }
+    let payload_raw = read_bounded_bytes(payload_path, WEB_BYTES, "$WEB_LABEL payload")?
+    let context_raw = read_bounded_bytes(context_path, WEB_BYTES, "$WEB_LABEL context")?
+    let _ = decode_utf8_strip_bom(payload_raw.view_of(), "$WEB_LABEL payload")?
+    let _ = decode_utf8_strip_bom(context_raw.view_of(), "$WEB_LABEL context")?
+    let payload = parsed_file(payload_raw, payload_path, "$WEB_LABEL payload")?
+    let context = parsed_file(context_raw, context_path, "$WEB_LABEL context")?
+    let source = member(case_summary(join(dir, "summary.json")), "source")
+    out.push("missing", flag(false))
+    out.push("payload_path", text(payload_path))
+    out.push("payload_sha256", text(sha256_lower(payload_raw.view_of())))
+    out.push("query_context_sha256", text(sha256_lower(context_raw.view_of())))
+    out.push("source_artifact", source)
+    out.push("source_sha256", source_digest(source, root))
+    out.push("payload", payload)
+    out.push("context", context)
+    out.finish()
+}
+
+pub fn evaluate_web_corpus(case_paths: std.BTreeMap<str, str>, root: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let cases: Vec<std.json.Value> = []
+    for case_id in case_paths.keys_cloned() {
+        let dir = case_paths.get_cloned(case_id) ?? ""
+        if is_link(dir) { fail message("Web numeric oracle refuses symlinked or junction case directory.") }
+        cases.push(call_web_oracle("evaluate_case", "case", web_case(case_id, dir, root)?, "")?)
+    }
+    call_web_oracle("summarize_corpus", "cases", list(cases), local_now())?
+}
+
+priv fn unreadable_text(problem: Failure) -> Unreadable { Unreadable { text: problem.debug() } }
+
+priv fn pending_input(payload_raw: std.bytes.Bytes, context_raw: std.bytes.Bytes) -> PendingInput fails { Unreadable } {
+    let payload_text = decode_utf8_strip_bom(payload_raw.view_of(), "payload.json") catch { problem => fail unreadable_text(problem) }
+    let context_text = decode_utf8_strip_bom(context_raw.view_of(), "query_context.json") catch { problem => fail unreadable_text(problem) }
+    let payload = parse_json(std.bytes.of_str(payload_text)) catch { problem => fail Unreadable { text: problem.text() } }
+    let context = parse_json(std.bytes.of_str(context_text)) catch { problem => fail Unreadable { text: problem.text() } }
+    if !has(payload, "plan") { fail Unreadable { text: "missing plan" } }
+    if !has(context, "semantic_model") { fail Unreadable { text: "missing semantic_model" } }
+    let visuals = encode_query_visuals(member(payload, "plan")) catch { problem => fail unreadable_text(problem) }
+    let metrics = encode_metric_names(member(context, "semantic_model")) catch { problem => fail unreadable_text(problem) }
+    PendingInput { visuals, metrics }
+}
+
+priv fn optional_file(path: str, label: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Failure } {
+    if !is_file(path) { return .None }
+    .Some(read_bounded_bytes(path, DAX_FILE_BYTES, label)?)
+}
+
+priv fn pending_case(case_id: str, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let payload = optional_file(join(dir, "payload.json"), "DAX pending payload")?
+    let context = optional_file(join(dir, "query_context.json"), "DAX pending query_context")?
+    let digest: std.json.Value = if payload is .Some(raw) { text(sha256_lower(raw.view_of())) } else { .Null }
+    let state = "missing"
+    let shown: std.json.Value = .Null
+    let input = PendingInput { visuals: list([]), metrics: list([]) }
+    if payload is .Some(payload_raw) && context is .Some(context_raw) {
+        state = "ready"
+        input = pending_input(payload_raw, context_raw) catch {
+            problem => {
+                state = "error"
+                shown = text("error generando: ${problem.text}")
+                PendingInput { visuals: list([]), metrics: list([]) }
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("case_id", text(case_id))
+    out.push("state", text(state))
+    out.push("payload_sha256", digest)
+    out.push("error", shown)
+    out.push("visuals", input.visuals)
+    out.push("metrics", input.metrics)
+    out.push("case_surrogates", list([]))
+    out.push("tmdl_files", list([]))
+    out.finish()
+}
+
+pub fn pending_dax_report(case_paths: std.BTreeMap<str, str>) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let cases: Vec<std.json.Value> = []
+    for case_id in case_paths.keys_cloned() { cases.push(pending_case(case_id, case_paths.get_cloned(case_id) ?? "")?) }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.dax_pending_corpus.v1"))
+    request.push("op", text("build_pending_dax_report"))
+    request.push("generated_at", text(local_now()))
+    request.push("cases", list(cases))
+    required_answer(dv.dax_pending_corpus.run(std.bytes.of_str(request.finish().encode())), PENDING_LABEL, "report")?
+}

@@ -25,37 +25,38 @@ test('reopens the existing public demo draft with its edits and matching dataset
   saveLocalDataset(localStorage, `${CLINIC_STORAGE_KEY}.dataset`, dataset);
   const studio = render(<ClinicStudio />);
   expect((await screen.findByRole('button', { name: 'Editar My saved dashboard' })).textContent).toContain('My saved dashboard');
-  expect(screen.getByText(/Head v2/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   expect(screen.getByRole('button', { name: /^Cambios / })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'ES' }).className).toBe('is-active');
   fireEvent.click(screen.getByRole('button', { name: 'EN' }));
   expect(screen.getByRole('button', { name: /^Changes / })).toBeTruthy();
-  expect(screen.queryByRole('button', { name: 'Editar My saved dashboard' })).toBeNull();
-  expect(screen.getByText(/Head v1/)).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Editar Attended' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /My saved dashboard/ })).toBeNull();
+  expect(screen.getByText(/Working version v1/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Edit Attended' })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'ES' }));
   expect(screen.getByRole('button', { name: /^Cambios / })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Editar My saved dashboard' })).toBeTruthy();
-  expect(screen.getByText(/Head v2/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   expect(screen.queryByText(/dataset local no está disponible/)).toBeNull();
   expect(screen.getByRole('link', { name: 'Vista' }).getAttribute('href')).toContain(`localDraft=${CLINIC_STORAGE_KEY}`);
   studio.unmount();
   render(<LocalViewerEntry localVersion="2" storageKey={CLINIC_STORAGE_KEY} />);
-  expect(screen.getByText('My saved dashboard')).toBeTruthy();
+  await expect(screen.findByText('My saved dashboard')).resolves.toBeTruthy();
 });
 
 test('undo and redo create new immutable versions', async () => {
+  setDemoLang('en');
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ configured: false, models: [],
     thinking_levels: ['high'], default_model: 'glm-5.3-flash', default_thinking: 'high' })));
   const { document } = createClinicDemo('en');
   const studio = render(<ClinicStudio />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Expandir visualizaciones' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Expand visualizations' }));
   fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-  expect(screen.getByText(/Head v2/)).toBeTruthy();
+  expect(screen.getByText(/Working version v2/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Undo last action (Ctrl + Z)' }));
-  expect(screen.getByText(/Head v3/)).toBeTruthy();
+  expect(screen.getByText(/Working version v3/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Redo action (Ctrl + Y)' }));
-  expect(screen.getByText(/Head v4/)).toBeTruthy();
+  expect(screen.getByText(/Working version v4/)).toBeTruthy();
   const saved = JSON.parse(localStorage.getItem(clinicStorageKey('en'))!);
   expect(saved.versions.map((version: { number: number }) => version.number)).toEqual([1, 2, 3, 4]);
   expect(saved.versions[2].presentation.visuals).toHaveLength(document.versions[0].presentation.visuals.length);

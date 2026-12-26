@@ -1,0 +1,193 @@
+namespace dv.store_authoring_check
+
+priv fn legacy_data() -> str { "{\"sales\":{\"name\":\"Data sales\",\"columns\":[\"id\"],\"rows\":[[1],[2]]}}" }
+
+priv layer FakeStorage(faithful: bool): dv.store_platform.SnapshotStorage {
+    fn available() -> bool { true }
+    fn prepare(tenant_id: str, datasource: str, dataset: std.json.Value) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+        prepared(tenant_id, datasource)?
+    }
+    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if faithful { at_path(json(legacy_data())?, manifest.datasource) } else { json("{\"name\":\"other\"}")? }
+    }
+    fn normalize_dataset(datasource: str, dataset: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { dataset.clone() }
+    fn assert_publication_unfenced(tenant_id: str) fails { dv.service_core.ServiceError } {}
+    fn scan_unreachable(tenant_id: str, reachable: [str], cutoff: std.time.Timestamp) -> dv.store_platform.SnapshotScan fails { dv.service_core.ServiceError } { fail unused() }
+    fn begin_collection(tenant_id: str) -> str fails { dv.service_core.ServiceError } { fail unused() }
+    fn collect_unreachable(
+        tenant_id: str,
+        reachable: [str],
+        cutoff: std.time.Timestamp,
+        fence: str,
+        scan: Option<dv.store_platform.SnapshotScan>,
+        before_delete: || -> Result<(), dv.service_core.ServiceError>,
+    ) -> i64 fails { dv.service_core.ServiceError } { fail unused() }
+    fn finish_collection(tenant_id: str, owner: str) fails { dv.service_core.ServiceError } { fail unused() }
+    fn abort_collection(tenant_id: str, owner: str) {}
+}
+
+priv fn unused() -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("not part of this check") }
+
+priv fn prepared(tenant_id: str, datasource: str) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+    let sum = std.text.repeat("a", 64)
+    let manifest = dv.store_platform.DatasetManifest.from_value(json(
+        "{\"tenant_id\":\"$tenant_id\",\"datasource\":\"$datasource\",\"schema\":[{\"name\":\"id\",\"physical_type\":\"int64\",\"nullable\":false}],\"logical_content_sha256\":\"$sum\",\"files\":[{\"reference\":\"objects/$datasource\",\"sha256\":\"$sum\",\"bytes\":10,\"rows\":2}],\"total_rows\":2,\"provenance_references\":[]}",
+    )?)?
+    let digest = manifest.sha256()?
+    let prefix = dv.store_platform.snapshot_prefix(tenant_id)?
+    dv.store_platform.PreparedSnapshot {
+        manifest, manifest_sha256: digest.clone(), manifest_key: "$prefix/manifests/$digest.json", dataset_name: "Data $datasource",
+    }
+}
+
+priv fn backfill(seed: Seed) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.backfill_dataset_snapshots(leasing(), seed.tenant, seed.version)?
+}
+
+priv fn legacy_data_is_backfilled_once() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.LifecycleEvents, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    refused(try backfill(seed), 500, "Snapshot storage is not configured")?
+    let _ = change(seed.tenant, "UPDATE versions SET datasets='[]' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(seed.version)])?
+    provide { FakeStorage(true) } { refused(try backfill(seed), 500, "invalid for snapshot backfill")? }
+    let _ = change(
+        seed.tenant, "UPDATE versions SET datasets=$$3 WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(seed.tenant), sql.text(seed.version), sql.text(legacy_data())],
+    )?
+    provide { FakeStorage(false) } { refused(try backfill(seed), 500, "exact scalar wire equality")? }
+    let next = provide { FakeStorage(true) } {
+        let bound = backfill(seed)?
+        expect(backfill(seed)? == bound && bound.len() == 64, "a repeated backfill returns the bound digest")?
+        let found = dv.store_authoring.snapshot_query_metadata(seed.tenant, seed.version, "sales")?
+        expect(found is .Some(row) && row.snapshot is .Some(held) && held.dataset_name == "Data sales", "the bound data is ready")?
+        let absent = dv.store_authoring.snapshot_query_metadata(seed.tenant, seed.version, "other")?
+        expect(absent is .Some(row) && row.snapshot.is_none(), "unknown data is missing")?
+        let draft = apply(seed, request(seed, "bound", [metric("Revenue")?]))?
+        let inherited = dv.store_authoring.snapshot_query_metadata(seed.tenant, draft.id, "sales")?
+        expect(inherited is .Some(row) && row.dataset_binding_sha256 == bound, "a draft inherits its bindings")?
+        let review = dv.store_authoring.resolve_publication_snapshot(seed.tenant, seed.tenant, .Some(seed.project.clone()), 2, .Some(1))?
+        expect(shown(review.diff_payload, "target.data.status") == "\"managed\"", "bound data is reviewed as managed")?
+        expect(shown(review.diff_payload, "data_changes.sources.0.change") == "\"unchanged\"", "inherited data is unchanged")?
+        draft
+    }
+    expect(dv.store_authoring.snapshot_query_metadata(seed.tenant, seed.version, "sales")?.is_none(), "without storage there is no snapshot")?
+    let late = request(seed, "unreadable", [metric("Margin")?])
+    late.base_version = 2
+    late.base_checksum = next.checksum.clone()
+    refused(try apply(seed, late), 500, "requires configured snapshot storage")?
+    let unbound = "${seed.project}-v3"
+    insert_version(seed, unbound, 3, canonical("v3")?, .None)?
+    let _ = change(seed.tenant, "UPDATE versions SET dataset_binding_sha256=repeat('0',64) WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(unbound)])?
+    provide { FakeStorage(true) } {
+        refused(try dv.store_authoring.snapshot_query_metadata(seed.tenant, unbound, "sales"), 500, "binding digest mismatch")?
+        refused(try dv.store_authoring.snapshot_query_metadata_batch(seed.tenant, unbound, ["sales", "other"]), 500, "binding digest mismatch")?
+    }
+}
+
+priv fn related_snapshots_are_read_together() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let items = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
+    items.insert("sales", prepared(seed.tenant, "sales")?)
+    let forged = prepared(seed.tenant, "costs")?
+    forged.manifest_sha256 = std.text.repeat("b", 64)
+    items.insert("costs", forged)
+    let names: Vec<str> = ["other", "costs", "sales"]
+    provide { FakeStorage(true) } {
+        let before = dv.store_authoring.snapshot_query_metadata_batch(seed.tenant, seed.version, names)?
+        expect(before.len() == 3 && before[0] is .Ok(row) && row.is_none(), "a version without bindings has no snapshots")?
+        dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+            dv.store_platform.bind_prepared_snapshots(tx, seed.tenant, seed.version, items)?
+        })?
+        let found = dv.store_authoring.snapshot_query_metadata_batch(seed.tenant, seed.version, names)?
+        expect(found.len() == 3, "every requested table has a result")?
+        expect(found[0] is .Ok(row) && row is .Some(held) && held.snapshot.is_none(), "an unbound table keeps its place")?
+        refused(found[1].clone(), 500, "Invalid snapshot manifest.")?
+        expect(found[2] is .Ok(row) && row is .Some(held) && held.snapshot is .Some(bound) && bound.dataset_name == "Data sales", "a bound table is read after an invalid one")?
+        refused(try dv.store_authoring.snapshot_query_metadata_batch("foreign-tenant", seed.version, names), 404, "Version")?
+    }
+    let absent = dv.store_authoring.snapshot_query_metadata_batch(seed.tenant, seed.version, names)?
+    expect(absent.len() == 3 && absent[2] is .Ok(row) && row.is_none(), "without storage there are no snapshots")?
+}
+
+priv fn imports_bind_their_snapshots() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let _ = dv.store_platform.enqueue_job(job(seed, "first", seed.version)?)?
+    let claimed = claim(seed)?
+    provide { FakeStorage(true) } {
+        let finished = completion(seed, claimed.job.id, "forged", seed.version)?
+        finished.materialization.datasets = .Some(json(legacy_data())?)
+        expect(!complete(seed, finished)?, "a forged lease prepares nothing")?
+        finished.lease_token = claimed.lease_token.clone()
+        expect(complete(seed, finished)?, "the import completes")?
+        let found = dv.store_authoring.snapshot_query_metadata(seed.tenant, "import-${claimed.job.id}", "sales")?
+        expect(found is .Some(row) && row.snapshot.is_some(), "the import is bound to its data")?
+    }
+}
+
+priv fn viewer(seed: Seed, id: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: seed.tenant.clone(), issuer: "issuer", audiences: [], scopes: [], roles: [], email: .None,
+        expires_at: dv.service_core.Moment.now().at,
+    }
+}
+
+priv fn runtime_rows_follow_the_page_and_the_policy() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let _ = change(
+        seed.tenant, "UPDATE versions SET datasets=$$3, render_plan=$$4, runtime_results=$$5 WHERE tenant_id=$$1 AND id=$$2",
+        [
+            sql.text(seed.tenant), sql.text(seed.version), sql.text("{\"sales\":{\"rows\":[[1],[2]]},\"broken\":[],\"rowless\":{}}"),
+            sql.text("{\"visuals\":[{\"name\":\"a\",\"page\":\"one\"},{\"name\":\"b\",\"page\":\"two\"},{\"name\":\"c\"}]}"),
+            sql.text("{\"visuals\":{\"a\":1,\"b\":2,\"c\":3},\"forecast_models\":{\"b\":4},\"scan\":5}"),
+        ],
+    )?
+    let expected: [(Option<str>, str); 3] = [(.None, "{\"a\":1}"), (.Some("two"), "{\"b\":2}"), (.Some("Overview"), "{\"c\":3}")]
+    for (page, visuals) in expected {
+        let results = dv.store_authoring.runtime_page_row(seed.tenant, seed.version, page)?.runtime_results ?? std.json.Value.Null
+        expect(shown(results, "visuals") == visuals && shown(results, "scan") == "5", "a page only carries its own results")?
+    }
+    refused(try dv.store_authoring.runtime_page_row("foreign-tenant", seed.version, .None), 404, "Version")?
+    refused(try dv.store_authoring.query_version_row("foreign-tenant", seed.version), 404, "Version")?
+    let statuses: [(str, i64, dv.store_authoring.DatasetStatus); 5] = [
+        ("sales", 2, .Ready), ("sales", 1, .Oversized), ("none", 9, .Missing), ("broken", 9, .Malformed), ("rowless", 9, .Malformed),
+    ]
+    for (name, limit, status) in statuses {
+        let row = dv.store_authoring.query_dataset_row(seed.tenant, seed.version, name, limit)?
+        expect(row.status == status && row.dataset.is_some() == (status == .Ready), "the state of data $name is known")?
+    }
+    refused(try dv.store_authoring.get_query_semantic_model(leasing(), seed.tenant, seed.version, viewer(seed, "reader")), 403, "Version access denied.")?
+    grant_editor(seed, "reader")?
+    let model = dv.store_authoring.get_query_semantic_model(leasing(), seed.tenant, seed.version, viewer(seed, "reader"))?
+    expect(model.is_some(), "a member reads the model")?
+    let stranger = viewer(seed, "reader")
+    stranger.tenant_id = "foreign-tenant"
+    refused(try dv.store_authoring.get_query_semantic_model(leasing(), seed.tenant, seed.version, stranger), 403, "Version access denied.")?
+}
+
+priv fn secured_model() -> dv.semantic_authoring.SemanticModel fails { dv.service_core.ServiceError } {
+    dv.semantic_authoring.SemanticModel.parse(json(
+        "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"region\",\"data_type\":\"string\"}]}],\"rls_intents\":[{\"name\":\"region\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"literal\",\"value\":true,\"data_type\":\"boolean\"},\"roles\":[\"editor\"]}]}",
+    )?) catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.internal(message), _ => ? }
+}
+
+priv fn answers_are_checked_before_delivery() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let reader = Option.Some(viewer(seed, "reader"))
+    let model = Option.Some(secured_model()?)
+    let stored = dv.store_authoring.query_version_row(seed.tenant, seed.version)?.runtime_revision
+    let revision = Option.Some(stored.clone())
+    let roles = dv.store_authoring.query_rls_roles(seed.tenant, seed.version, model, reader)?
+    expect(roles.is_empty(), "a stranger has no roles")?
+    expect(dv.store_authoring.query_rls_roles(seed.tenant, seed.version, .None, reader)?.is_empty(), "a model without policies needs no roles")?
+    dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, model, roles, revision, stored)?
+    grant_editor(seed, "reader")?
+    refused(try dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, model, roles, revision, stored), 403, "RLS roles changed during the request.")?
+    let current = dv.store_authoring.query_rls_roles(seed.tenant, seed.version, model, reader)?
+    expect(current.len() == 1 && current[0] == "editor", "the reader's roles are read")?
+    dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, model, current, revision, stored)?
+    let _ = change(seed.tenant, "UPDATE versions SET render_plan='{}' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(seed.version)])?
+    refused(try dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, model, current, revision, stored), 412, "materialization changed during the request")?
+    let nobody: Vec<str> = []
+    dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, .None, nobody, revision, stored)?
+    refused(try dv.store_authoring.validate_query_delivery(seed.tenant, seed.version, reader, .None, nobody, revision, "newer"), 412, "materialization changed during the request")?
+}

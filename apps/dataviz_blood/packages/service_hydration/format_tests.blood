@@ -1,0 +1,74 @@
+namespace dv.service_hydration
+
+test "custom number formats are read like calamine" {
+    let moments = ["DD/MM/YY", "H:MM:SS;@", "m\"M\"d\"D\";@", "[$$-404]e\"\\xfc\"m\"\\xfc\"d\"\\xfc\"", "ha/p\\\\m", "*-yyyy-mm-dd", "\"*\"yyyy\\-mm\\-dd", "\"C:\\\"yyyy\\-mm\\-dd"]
+    for format in moments { assert custom_format(format) == CellFormat.DateTime }
+    let spans = [
+        "[h]:mm:ss", "[h]", "[ss]", "[s].000", "[m]", "[mm]", "[Blue]\\+[h]:mm;[Red]\\-[h]:mm;[Green][h]:mm",
+        "[>=100][Magenta][s].00", "[h]:mm;[=0]\\-",
+    ]
+    for format in spans { assert custom_format(format) == CellFormat.TimeDelta }
+    let others = [
+        "#,##0\\ [$$\\u20bd-46D]", "\"Y: \"0.00\"m\";\"Y: \"-0.00\"m\";\"Y: <num>m\";@", "#,##0\\ [$$''u20bd-46D]",
+        "\"$$\"#,##0_);[Red](\"$$\"#,##0)", "0_ ;[Red]\\-0\\ ", "\\Y000000", "#,##0.0####\" YMD\"", "[>=100][Magenta].00",
+        "[>=100][Magenta]General", "#,##0.00\\ _M\"H\"_);[Red]#,##0.00\\ _M\"S\"_)", "#,##0*y", "0\"x\"*d", "*-#,##0",
+        "\"SKU_\"000\" pcs\"", "0.0\"*\"\" ms\"",
+    ]
+    for format in others { assert custom_format(format) == CellFormat.Other }
+}
+
+priv fn serial_text(value: f64, is_1904: bool) -> str { if serial_micros(value, is_1904) is .Some(micros) { moment_text(micros) } else { "none" } }
+
+test "serial dates follow the Excel calendar" {
+    assert serial_text(1.0, false) == "1900-01-01 00:00:00"
+    assert serial_text(46082.0, false) == "2026-03-01 00:00:00"
+    assert serial_text(1.0, false) == "1900-01-01 00:00:00"
+    assert serial_text(59.0, false) == "1900-02-28 00:00:00"
+    assert serial_text(61.0, false) == "1900-03-01 00:00:00"
+    assert serial_text(0.5, true) == "1904-01-01 12:00:00"
+    assert serial_text(44197.25, false) == "2021-01-01 06:00:00"
+    assert serial_text(1e300, false) == "none"
+}
+
+test "plain floats keep every digit" {
+    let expected: Vec<(str, f64)> = [("1.5", 1.5), ("20", 20.0), ("100000000000000000000", 1e20), ("0.0000001", 1e-7), ("-0.00000015", -1.5e-7), ("-3", -3.0), ("NaN", std.f64.NAN), ("inf", std.f64.from_bits(0x7ff0000000000000))]
+    for (text, value) in expected { assert plain_float(value) == text }
+}
+
+test "dates in text follow Arrow" {
+    let days = [
+        ("2020-09-08", "2020-09-08"), ("2020-9-8", "2020-09-08"), ("2020-09-8", "2020-09-08"), ("2020-9-08", "2020-09-08"),
+        ("2020-12-1", "2020-12-01"), ("1690-2-5", "1690-02-05"), ("2020-09-08 01:02:03", "2020-09-08"),
+    ]
+    for (text, expected) in days {
+        let found = read_day(text)
+        assert found.is_some() && day_text(found ?? 0) == expected
+    }
+    for text in ["", "80-01-01", "342", "Foo", "2020-09-08-03", "2020--04-03", "2020--", "2020-09-08 01", "2020-09-08 01:02", "2020-09-08 01-02-03", "2020-9-8 01:02:03", "2020-09-08 1:2:3"] {
+        assert read_day(text) == .None
+    }
+    let extended: Vec<(str, i64)> = [
+        ("+1970-01-01", 0), ("+2024-01-01", 19723), ("-0001-01-01", -719893), ("+29349-01-26", 10000000),
+        ("+2739877-01-03", 1000000000), ("+5881580-07-11", 2147483647), ("-5877641-06-23", -2147483648),
+    ]
+    for (text, expected) in extended { assert read_day(text) == .Some(expected) }
+    for text in ["+5881580-07-12", "-5877641-06-22", "+2739877-02-30", "+2739877-13-01", "-2739877-02-30"] { assert read_day(text) == .None }
+}
+
+test "whole numbers are read exactly" {
+    let good: Vec<(str, i64)> = [
+        ("3.0", 3), ("+7", 7), ("-0", 0), ("1e3", 1000), ("12.50e1", 125), ("1200e-2", 12), ("0.000", 0), ("-9223372036854775808", -9223372036854775808),
+        ("9223372036854775807.0", 9223372036854775807), (".0", 0), ("0e-9", 0), ("1.5e+1", 15),
+    ]
+    for (text, expected) in good { assert parse_integral(text) == .Some(expected) }
+    for text in ["", "1.5", "1e33", "9223372036854775808", ".", "1e", "abc", "1_000", "0x10", "--1", "1e99999999999", "1.2.3"] { assert parse_integral(text) == .None }
+}
+
+test "paths follow Rust rules" {
+    assert file_extension("año/Ñ.ÉCSV") == ".Écsv" && file_extension("a/B.CSV") == ".csv" && file_extension(".csv") == "" && file_extension("a.b/c") == "" && file_extension("x.") == "."
+    assert with_extension("/o/a.b.csv", "hyper-export.json") == "/o/a.b.hyper-export.json"
+    assert with_extension("plain", "x") == "plain.x"
+    assert parent_of("/a/b.csv") == "/a" && parent_of("/b") == "/" && parent_of("b") == ""
+    assert file_name_of("/a/b/") == .Some("b") && file_name_of("..") == .None && file_name_of("/") == .None
+    assert is_inside("/a/b", "/a") && !is_inside("/ab", "/a") && is_inside("/a", "/")
+}

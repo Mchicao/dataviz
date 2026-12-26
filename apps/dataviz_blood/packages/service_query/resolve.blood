@@ -1,0 +1,141 @@
+namespace dv.service_query
+
+priv struct Resolver {
+    model: SemanticModel
+    parameters: std.BTreeMap<str, std.json.Value>
+    now: std.time.Timestamp
+    budget: u64
+}
+
+priv fn exhausted() -> dv.service_core.ServiceError { too_large("Expression AST exceeds query budget.") }
+
+priv fn members(model: SemanticModel, parameters: std.BTreeMap<str, std.json.Value>, set: str) -> Option<Vec<std.json.Value>> {
+    let chosen = parameters.get_cloned(set)
+    if chosen.is_none() {
+        for parameter in model.parameters {
+            if parameter.name == set {
+                chosen = .Some(parameter.default_value.clone())
+                break
+            }
+        }
+    }
+    let .List { items } = chosen? else { return .None }
+    let out: Vec<std.json.Value> = []
+    for item in items.view_of() { out.push(item.clone()) }
+    .Some(out)
+}
+
+priv fn literal(value: std.json.Value) -> Expression { Expression { kind: "literal", value: value.clone() } }
+
+priv fn listed_call(name: str, source: Expression, values: [std.json.Value]) -> Expression {
+    let children: Vec<Expression> = [source.clone()]
+    for value in values { children.push(literal(value)) }
+    Expression { kind: "func", name: name.clone(), children }
+}
+
+priv fn aggregates(e: Expression) -> bool {
+    if e.kind is "agg" | "lod" | "window" | "modify" { return true }
+    for child in e.children {
+        if aggregates(child) { return true }
+    }
+    false
+}
+
+priv fn is_row_value(e: Expression) -> bool {
+    e.kind == "agg" && e.children.len() == 1 && e.name is "sum" | "avg" | "min" | "max" | "median" && !aggregates(e.children[0])
+}
+
+priv fn clock_literal(name: str, now: std.time.Timestamp) -> Expression {
+    let text = dv.service_core.isoformat(now)
+    let day = text[..10].clone()
+    if name == "today" { return Expression { kind: "literal", value: string_value(day), data_type: "date" } }
+    let time = text[11..19].clone()
+    Expression { kind: "literal", value: string_value("$day $time"), data_type: "timestamp" }
+}
+
+priv fn resolve_listed(mut r: Resolver, e: Expression, owner: str, depth: u64) -> Expression fails { dv.service_core.ServiceError } {
+    let is_set = e.kind == "set_membership"
+    let column = Expression.field(if is_set { e.entity } else { e.name })
+    let source = resolve(mut r, column, owner, depth + 1, true)?
+    let values: Vec<std.json.Value> = []
+    if is_set {
+        let .Some(found) = members(r.model, r.parameters, e.name) else { fail unsupported() }
+        values = found
+    } else {
+        let .Object { keys, values: labels } = e.value else { fail unsupported() }
+        for i in 0..keys.len() {
+            values.push(string_value(keys.get(i)))
+            values.push(labels.get(i).clone())
+        }
+    }
+    if values.len() + 1 > r.budget { fail exhausted() }
+    r.budget -= values.len() + 1
+    listed_call(if is_set { "is_listed" } else { "relabel" }, source, values)
+}
+
+priv fn resolve(mut r: Resolver, e: Expression, owner: str, depth: u64, in_row: bool) -> Expression fails { dv.service_core.ServiceError } {
+    if depth > MAX_DEPTH || r.budget == 0 { fail exhausted() }
+    r.budget -= 1
+    let entity = if e.entity.is_empty() { owner.clone() } else { e.entity.clone() }
+    if e.kind == "measure_ref" {
+        let .Some(found) = find_metric(r.model, e.name) else { fail unsupported() }
+        let metric = found.to_owned()
+        let next = if metric.entity.is_empty() { owner.clone() } else { metric.entity.clone() }
+        let body = if in_row && is_row_value(metric.expression) { metric.expression.children[0].clone() } else { metric.expression.clone() }
+        let resolved = resolve(mut r, body, next, depth + 1, in_row)?
+        if !in_row && body.kind == "agg" && body.name == "sum" && body.children.len() == 1
+            && body.children[0].kind == "binary" && body.children[0].op == "concat" && !aggregates(body.children[0])
+            && contains_kind(resolved.children[0], "agg") {
+            return resolved.children[0].clone()
+        }
+        return resolved
+    }
+    if e.kind == "field_ref" {
+        let name = e.name.clone()
+        let calculated: Option<Expression> = .None
+        if find_field(r.model, entity, e.name) is .Some(field) {
+            name = physical_name(field)
+            calculated = field.expression.clone()
+        }
+        if calculated is .Some(inner) { return resolve(mut r, inner, entity, depth + 1, true)? }
+        return Expression { kind: "field_ref", name, entity }
+    }
+    if e.kind == "func" && e.name is "today" | "now" { return clock_literal(e.name, r.now) }
+    if e.kind is "set_membership" | "lookup_map" { return resolve_listed(mut r, e, owner, depth)? }
+    let row = in_row || e.kind == "agg"
+    let children: Vec<Expression> = []
+    for i in 0..e.children.len() {
+        let base = if i == 0 && is_blend(e) { entity } else { owner }
+        children.push(resolve(mut r, e.children[i], base, depth + 1, row)?)
+    }
+    Expression.with_children(e, move children)
+}
+
+priv fn alias_for(mut aliases: std.BTreeMap<Slot, str>, slot: Slot) -> str {
+    if aliases.get_view(slot) is .Some(known) { return known.to_owned() }
+    let alias = "__lookup_${aliases.len()}"
+    aliases.insert(slot.clone(), alias.clone())
+    alias
+}
+
+priv fn lower_fields(e: Expression, mut aliases: std.BTreeMap<Slot, str>) -> Expression {
+    let out = Expression.with_children(e, [])
+    if e.kind == "field_ref" && !is_blend_column(e) {
+        out.name = alias_for(mut aliases, Slot { entity: e.entity.clone(), name: e.name.clone() })
+        out.entity = ""
+    }
+    out.children = [lower_fields(c, mut aliases) for c in e.children]
+    out
+}
+
+priv fn set_members(model: SemanticModel, parameters: std.BTreeMap<str, std.json.Value>, base: str, p: Predicate) -> Option<Predicate> {
+    if p.op != "eq" || p.values.len() != 1 { return .None }
+    let op = if p.values[0].as_bool()? { "in" } else { "not_in" }
+    let target = p.expression
+    let entity = if target.entity.is_empty() { base.clone() } else { target.entity.clone() }
+    let set = target.clone()
+    if target.kind == "field_ref" { set = find_field(model, entity, target.name)?.expression.clone()? }
+    if set.kind != "set_membership" { return .None }
+    let values = members(model, parameters, set.name)?
+    .Some(Predicate { expression: Expression { kind: "field_ref", name: set.entity.clone(), entity }, op, values, context: p.context })
+}

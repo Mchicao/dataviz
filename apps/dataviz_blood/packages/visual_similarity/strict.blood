@@ -1,0 +1,252 @@
+namespace dv.visual_similarity
+
+priv const FLOAT_TEXT_ALLOWANCE: u64 = 128
+
+@derive(Copy)
+pub struct StrictLimits {
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_string: u64
+    pub max_items: u64
+    pub max_int_digits: u64
+}
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv struct Frame {
+    is_object: bool
+    keys: buf<str>
+    values: buf<std.json.Value>
+    seen: std.BTreeMap<str, ()>
+    pending: str
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Value
+    ValueOrEnd
+    KeyOrEnd
+    Key
+    CommaOrEnd
+}
+
+priv fn skip_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '\n' || bytes[pos] == '\r') {
+        pos += 1
+    }
+}
+
+priv fn peek(bytes: [u8], pos: u64) -> u8 fails { Rejected } {
+    if pos >= bytes.len() { fail rejected("json_truncated") }
+    bytes[pos]
+}
+
+priv fn hex4(bytes: [u8], mut pos: u64) -> u32 fails { Rejected } {
+    if pos + 4 > bytes.len() { fail rejected("json_truncated") }
+    let .Some(value) = std.json.decode_hex4(bytes, pos) else { fail rejected("json_bad_escape") }
+    pos += 4
+    value
+}
+
+priv fn unicode_escape(bytes: [u8], mut pos: u64) -> u32 fails { Rejected } {
+    let first = hex4(bytes, mut pos)?
+    if first >= 0xdc00 && first < 0xe000 { fail rejected("json_lone_surrogate") }
+    if first < 0xd800 || first >= 0xe000 { return first }
+    if pos + 2 > bytes.len() || bytes[pos] != '\\' || bytes[pos + 1] != 'u' {
+        fail rejected("json_lone_surrogate")
+    }
+    pos += 2
+    let second = hex4(bytes, mut pos)?
+    if second < 0xdc00 || second >= 0xe000 { fail rejected("json_lone_surrogate") }
+    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+}
+
+priv fn string(bytes: [u8], mut pos: u64, limits: StrictLimits) -> str fails { Rejected } {
+    pos += 1
+    let out = ""
+    loop {
+        let start = pos
+        while pos < bytes.len() && bytes[pos] != '"' && bytes[pos] != '\\' && bytes[pos] >= 0x20 { pos += 1 }
+        out.push_utf8(bytes[start..pos]) catch { std.Malformed { .. } => fail rejected("json_utf8") }
+        if out.len() > limits.max_string { fail rejected("json_string_budget") }
+        let c = peek(bytes, pos)?
+        if c == '"' {
+            pos += 1
+            return out
+        }
+        if c != '\\' { fail rejected("json_control_character") }
+        pos += 1
+        let escape = peek(bytes, pos)?
+        pos += 1
+        match escape {
+            '"' => out.push("\""),
+            '\\' => out.push("\\"),
+            '/' => out.push("/"),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push("\n"),
+            'r' => out.push("\r"),
+            't' => out.push("\t"),
+            'u' => out.push_scalar(unicode_escape(bytes, mut pos)?),
+            _ => fail rejected("json_bad_escape"),
+        }
+        if out.len() > limits.max_string { fail rejected("json_string_budget") }
+    }
+}
+
+priv fn digits(bytes: [u8], mut pos: u64) fails { Rejected } {
+    let start = pos
+    while pos < bytes.len() && std.text.is_ascii_digit(bytes[pos]) { pos += 1 }
+    if pos == start { fail rejected("json_bad_number") }
+}
+
+priv fn number(bytes: [u8], mut pos: u64, limits: StrictLimits) -> std.json.Value fails { Rejected } {
+    let start = pos
+    if peek(bytes, pos)? == '-' { pos += 1 }
+    let lead = peek(bytes, pos)?
+    if lead == '0' {
+        pos += 1
+    } else if lead >= '1' && lead <= '9' {
+        digits(bytes, mut pos)?
+    } else {
+        fail rejected("json_bad_number")
+    }
+    let is_float = false
+    if pos < bytes.len() && bytes[pos] == '.' {
+        is_float = true
+        pos += 1
+        digits(bytes, mut pos)?
+    }
+    if pos < bytes.len() && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        is_float = true
+        pos += 1
+        if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        digits(bytes, mut pos)?
+    }
+    let text = std.bytes.to_str(bytes[start..pos]) catch { std.Malformed { .. } => fail rejected("json_utf8") }
+    if is_float {
+        if text.len() > limits.max_int_digits + FLOAT_TEXT_ALLOWANCE { fail rejected("json_number_budget") }
+        let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail rejected("json_bad_number") }
+        if !std.f64.is_finite(value) { fail rejected("json_bad_number") }
+        return std.json.Value.from_f64(value)
+    }
+    let count = if text.starts_with("-") { text.len() - 1 } else { text.len() }
+    if count > limits.max_int_digits { fail rejected("json_number_budget") }
+    if text == "-0" { std.json.Value.from_u64(0) } else { .Number { value: std.json.Number { text } } }
+}
+
+priv fn literal(bytes: [u8], mut pos: u64, word: str) fails { Rejected } {
+    let end = pos + word.len()
+    if end > bytes.len() || !std.slice.eq(bytes[pos..end], word) { fail rejected("json_bad_literal") }
+    pos = end
+}
+
+priv fn frame(is_object: bool) -> Frame {
+    Frame { is_object, keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>(), seen: std.BTreeMap.new<str, ()>(), pending: "" }
+}
+
+priv fn pop_frame(mut stack: Vec<Frame>) -> std.json.Value fails { Rejected } {
+    let f = stack.pop() catch { NotFound { .. } => fail rejected("json_internal") }
+    if f.is_object { .Object { keys: f.keys, values: f.values } } else { .List { items: f.values } }
+}
+
+priv fn deliver(mut f: Frame, move value: std.json.Value, max_items: u64) fails { Rejected } {
+    if f.values.len() >= max_items { fail rejected("json_collection_budget") }
+    if f.is_object {
+        let key = std.mem.take(mut f.pending)
+        if f.seen.contains(key) { fail rejected("json_duplicate_key") }
+        f.seen.insert(key.clone(), ())
+        f.keys.push(move key)
+    }
+    f.values.push(move value)
+}
+
+pub fn parse_strict(bytes: [u8], limits: StrictLimits) -> std.json.Value fails { Rejected } {
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail rejected("json_utf8") }
+    let pos: u64 = 0
+    let stack: Vec<Frame> = []
+    let state = State.Value
+    let count: u64 = 0
+    loop {
+        skip_ws(bytes, mut pos)
+        let c = peek(bytes, pos)?
+        let produced: Option<std.json.Value> = .None
+        match state {
+            .Value | .ValueOrEnd => {
+                if state == State.ValueOrEnd && c == ']' {
+                    pos += 1
+                    produced = .Some(pop_frame(mut stack)?)
+                } else {
+                    count += 1
+                    if count > limits.max_nodes { fail rejected("json_node_budget") }
+                    if c == '{' || c == '[' {
+                        if stack.len() >= limits.max_depth { fail rejected("json_depth_budget") }
+                        pos += 1
+                        stack.push(frame(c == '{'))
+                        state = if c == '{' { State.KeyOrEnd } else { State.ValueOrEnd }
+                    } else if c == '"' {
+                        produced = .Some(.Str { value: string(bytes, mut pos, limits)? })
+                    } else if c == 't' {
+                        literal(bytes, mut pos, "true")?
+                        produced = .Some(.Bool { value: true })
+                    } else if c == 'f' {
+                        literal(bytes, mut pos, "false")?
+                        produced = .Some(.Bool { value: false })
+                    } else if c == 'n' {
+                        literal(bytes, mut pos, "null")?
+                        produced = .Some(.Null)
+                    } else if c == '-' || std.text.is_ascii_digit(c) {
+                        produced = .Some(number(bytes, mut pos, limits)?)
+                    } else {
+                        fail rejected("json_unexpected_token")
+                    }
+                }
+            }
+            .KeyOrEnd | .Key => {
+                if state == State.KeyOrEnd && c == '}' {
+                    pos += 1
+                    produced = .Some(pop_frame(mut stack)?)
+                } else if c == '"' {
+                    let key = string(bytes, mut pos, limits)?
+                    skip_ws(bytes, mut pos)
+                    if peek(bytes, pos)? != ':' { fail rejected("json_unexpected_token") }
+                    pos += 1
+                    let top = stack.len() - 1
+                    stack[top].pending = move key
+                    state = State.Value
+                } else {
+                    fail rejected("json_unexpected_token")
+                }
+            }
+            .CommaOrEnd => {
+                let is_object = stack[stack.len() - 1].is_object
+                if c == ',' {
+                    pos += 1
+                    state = if is_object { State.Key } else { State.Value }
+                } else if (c == ']' && !is_object) || (c == '}' && is_object) {
+                    pos += 1
+                    produced = .Some(pop_frame(mut stack)?)
+                } else {
+                    fail rejected("json_unexpected_token")
+                }
+            }
+        }
+        match move produced {
+            .None => {}
+            .Some(value) => {
+                if stack.is_empty() {
+                    skip_ws(bytes, mut pos)
+                    if pos != bytes.len() { fail rejected("json_trailing_data") }
+                    return value
+                }
+                let top = stack.len() - 1
+                deliver(mut stack[top], move value, limits.max_items)?
+                state = State.CommaOrEnd
+            }
+        }
+    }
+}

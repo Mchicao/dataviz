@@ -1,0 +1,247 @@
+namespace dv.powerbi_compiler
+
+priv const AMBIGUOUS_TOKEN: str = "Unsupported PBIR projection: ambiguous or implicit measure column (ambiguous or shadowed field token)"
+
+priv struct FieldToken {
+    count: u64
+    entity: str
+    name: str
+}
+
+@derive(Eq)
+priv struct Column {
+    entity: str
+    name: str
+}
+
+priv struct Tokens {
+    tokens: std.BTreeMap<str, FieldToken>
+    shadows: std.BTreeMap<str, ()>
+    levels: std.BTreeMap<str, Option<Column>>
+}
+
+priv struct PbirBinding {
+    role: str
+    reference: str
+    aggregate: Option<str>
+}
+
+priv fn note_token(mut tokens: std.BTreeMap<str, FieldToken>, key: str, entity: str, name: str) {
+    let known = tokens.remove(key) ?? FieldToken { count: 0, entity: entity.clone(), name: name.clone() }
+    known.count += 1
+    tokens.insert(key.clone(), known)
+}
+
+priv fn field_tokens(model: Model) -> std.BTreeMap<str, FieldToken> {
+    let tokens = std.BTreeMap.new<str, FieldToken>()
+    for entity in model.entities {
+        for field in entity.fields {
+            note_token(mut tokens, field.name, entity.name, field.name)
+            note_token(mut tokens, "${entity.name}.${field.name}", entity.name, field.name)
+        }
+    }
+    tokens
+}
+
+priv fn level_key(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts { out.push("${part.len()}:$part") }
+    out
+}
+
+priv fn hierarchy_columns(request: Request) -> std.BTreeMap<str, Option<Column>> {
+    let resolved = std.BTreeMap.new<str, Option<Column>>()
+    for level in request.variation_levels {
+        resolved.insert(level_key(level.parts), .Some(Column { entity: level.entity.clone(), name: level.field.clone() }))
+    }
+    for table in request.nodes {
+        if table.tag != "table" { continue }
+        for kid in table.kids {
+            if request.nodes[kid].tag != "hierarchy" { continue }
+            for level in request.nodes[kid].level_columns {
+                let key = level_key([table.name.clone(), request.nodes[kid].name.clone(), level.level.clone()])
+                let column: Option<Column> = .None
+                if level.column is .Some(name) {
+                    if !name.is_empty() && !resolved.contains(key) { column = .Some(Column { entity: table.name.clone(), name: name.clone() }) }
+                }
+                resolved.insert(key, column)
+            }
+        }
+    }
+    resolved
+}
+
+priv fn build_tokens(request: Request) -> Tokens {
+    let shadows = std.BTreeMap.new<str, ()>()
+    for metric in request.model.metrics { shadows.insert(metric.name.clone(), ()) }
+    for name in request.model.parameters { shadows.insert(name.clone(), ()) }
+    Tokens { tokens: field_tokens(request.model), shadows, levels: hierarchy_columns(request) }
+}
+
+priv fn is_only(tokens: Tokens, key: str, entity: str, name: str) -> bool {
+    let .Some(found) = tokens.tokens.get_view(key) else { return false }
+    found.count == 1 && found.entity == entity && found.name == name
+}
+
+priv fn field_token(tokens: Tokens, entity: str, name: str, qualify_shadowed: bool) -> Option<str> {
+    let qualified = "$entity.$name"
+    let shadowed = tokens.shadows.contains(name)
+    if (shadowed && !qualify_shadowed) || tokens.shadows.contains(qualified) || !is_only(tokens, qualified, entity, name) { return .None }
+    .Some(if !shadowed && is_only(tokens, name, entity, name) { name.clone() } else { qualified })
+}
+
+priv fn resolve_token(tokens: Tokens, entity: str, name: str, qualify_shadowed: bool) -> str fails { Fail } {
+    let .Some(token) = field_token(tokens, entity, name, qualify_shadowed) else { fail value_error(AMBIGUOUS_TOKEN) }
+    token
+}
+
+priv fn visual_query(raw: std.json.Value) -> std.json.Value { at(raw, ["visual", "query"]) }
+
+priv fn has_explicit_sort(definition: std.json.Value) -> bool {
+    if definition.is_null() { return false }
+    !(object_of_size(definition, 1) && (at(definition, ["isDefaultSort"]).as_bool() ?? false))
+}
+
+priv fn projection_items(bucket: std.json.Value, strict: bool) -> Vec<std.json.Value> fails { Fail } {
+    if !bucket.is_object() {
+        if strict { fail rejected("unexpected_pbir_shape") }
+        return []
+    }
+    let .Some(found) = bucket.get_view("projections") else {
+        if strict { fail Fail { class: "KeyError", message: "projections" } }
+        return []
+    }
+    if !found.is_array() && !found.is_object() && !found.is_str() { fail rejected("unexpected_pbir_shape") }
+    items_of(found)
+}
+
+priv fn query_state_fields(raw: std.json.Value) -> Vec<std.json.Value> fails { Fail } {
+    let fields: Vec<std.json.Value> = []
+    let state = at(raw, ["visual", "query", "queryState"])
+    for i in 0..keys_of(state).len() {
+        for item in projection_items(member_at(state, i), false)? {
+            if has(item, "field") { fields.push(at(item, ["field"])) }
+        }
+    }
+    fields
+}
+
+priv fn pbir_aggregate(field: std.json.Value) -> Option<str> fails { Fail } {
+    if !has(field, "Aggregation") { return .None }
+    let .Some(operation) = aggregate_name(at(field, ["Aggregation", "Function"])) else { fail rejected("unexpected_pbir_shape") }
+    .Some(operation)
+}
+
+priv fn hierarchy_key(body: std.json.Value) -> Vec<str> fails { Fail } {
+    let name = text_at(body, ["Expression", "Hierarchy", "Hierarchy"])
+    let level = text_at(body, ["Level"])
+    let entity = text_at(body, ["Expression", "Hierarchy", "Expression", "SourceRef", "Entity"])
+    let .Some(hierarchy) = name else { fail rejected("unexpected_pbir_shape") }
+    let .Some(shown) = level else { fail rejected("unexpected_pbir_shape") }
+    if entity is .Some(table) { return [table.clone(), hierarchy.clone(), shown.clone()] }
+    let variation = at(body, ["Expression", "Hierarchy", "Expression", "PropertyVariationSource"])
+    let .Some(table) = text_at(variation, ["Expression", "SourceRef", "Entity"]) else { fail rejected("unexpected_pbir_shape") }
+    let .Some(column) = text_at(variation, ["Property"]) else { fail rejected("unexpected_pbir_shape") }
+    let .Some(label) = text_at(variation, ["Name"]) else { fail rejected("unexpected_pbir_shape") }
+    [table.clone(), column.clone(), label.clone(), hierarchy.clone(), shown.clone()]
+}
+
+priv fn pbir_reference(field: std.json.Value, tokens: Tokens) -> str fails { Fail } {
+    if !field.is_object() || field.len() == 0 { fail rejected("unexpected_pbir_shape") }
+    let kind = keys_of(field)[0].clone()
+    let body = member_at(field, 0)
+    if kind == "HierarchyLevel" {
+        let known: Option<Column> = tokens.levels.get_cloned(level_key(hierarchy_key(body)?)) ?? .None
+        let .Some(column) = known else { fail value_error("Unsupported PBIR projection: HierarchyLevel has no declared physical column") }
+        return "field:${resolve_token(tokens, column.entity, column.name, true)?}"
+    }
+    let aggregated = kind == "Aggregation"
+    if aggregated {
+        body = at(body, ["Expression", "Column"])
+    }
+    let .Some(name) = text_at(body, ["Property"]) else { fail rejected("unexpected_pbir_shape") }
+    if kind == "Measure" { return "measure:$name" }
+    let .Some(entity) = text_at(body, ["Expression", "SourceRef", "Entity"]) else { fail rejected("unexpected_pbir_shape") }
+    "field:${resolve_token(tokens, entity, name, aggregated || kind == "Column")?}"
+}
+
+priv fn pbir_bindings(raw: std.json.Value, tokens: Tokens) -> Option<Vec<PbirBinding>> fails { Fail } {
+    let state = at(raw, ["visual", "query", "queryState"])
+    if !state.is_object() || state.len() == 0 { return .None }
+    let roles = keys_of(state)
+    let pairs: Vec<PbirBinding> = []
+    for i in 0..roles.len() {
+        for item in projection_items(member_at(state, i), true)? {
+            if !has(item, "field") { fail rejected("unexpected_pbir_shape") }
+            let field = at(item, ["field"])
+            let reference = pbir_reference(field, tokens)?
+            pairs.push(PbirBinding { role: roles[i].clone(), reference, aggregate: pbir_aggregate(field)? })
+        }
+    }
+    .Some(pairs)
+}
+
+priv fn group_ref_targets(raw: std.json.Value) -> Vec<Option<Column>> fails { Fail } {
+    let targets: Vec<Option<Column>> = []
+    for projected in query_state_fields(raw)? {
+        if !has(projected, "GroupRef") { continue }
+        let target: Option<Column> = .None
+        if text_at(projected, ["GroupRef", "Expression", "SourceRef", "Entity"]) is .Some(entity) {
+            if text_at(projected, ["GroupRef", "Property"]) is .Some(name) {
+                target = .Some(Column { entity: entity.clone(), name: name.clone() })
+            }
+        }
+        targets.push(target)
+    }
+    targets
+}
+
+priv fn is_bar(kind: str) -> bool { kind == "bar" || kind == "stacked_bar" || kind == "percent_stacked_bar" }
+
+priv fn visual_kind(visual_type: str) -> str {
+    let token = dv.pycompat.strip(visual_type)
+    pbir_visual_kind(token) ?? family(token) ?? (if token.is_empty() { "custom_visual" } else { token.clone() })
+}
+
+priv fn projection_role(role: str, kind: str) -> Option<str> {
+    if kind == "key_influencers" && role == "target" { return .Some("value") }
+    if kind == "sankey" && (role == "source" || role == "from" || role == "origin" || role == "category1" || role == "sourcecategory") { return .Some("row") }
+    if kind == "sankey" && (role == "destination" || role == "target" || role == "to" || role == "category2" || role == "destinationcategory") { return .Some("column") }
+    if kind == "sankey" && (role == "weight" || role == "width" || role == "link" || role == "count") { return .Some("value") }
+    if kind == "sunburst" && (role == "group" || role == "category" || role == "categories" || role == "path" || role == "levels" || role == "nodes" || role == "hierarchy") { return .Some("row") }
+    if kind == "sunburst" && (role == "measure" || role == "values" || role == "size" || role == "weight") { return .Some("value") }
+    if kind == "word_cloud" && (role == "category" || role == "word" || role == "words" || role == "text" || role == "group") { return .Some("x_axis") }
+    if kind == "word_cloud" && (role == "frequency" || role == "count" || role == "weight" || role == "size" || role == "values") { return .Some("value") }
+    if kind == "radar" && (role == "y" || role == "measure" || role == "measures" || role == "values") { return .Some("value") }
+    if kind == "gantt" && (role == "task" || role == "tasks" || role == "category" || role == "parent") { return .Some("row") }
+    if kind == "gantt" && (role == "start" || role == "startdate" || role == "date") { return .Some("x_axis") }
+    if kind == "gantt" && (role == "duration" || role == "length") { return .Some("size") }
+    if kind == "gantt" && (role == "end" || role == "enddate") { return .Some("comparison_metric") }
+    if kind == "gantt" && (role == "resource" || role == "legend") { return .Some("color") }
+    if kind == "heatmap" && (role == "category" || role == "rows" || role == "group" || role == "source") { return .Some("row") }
+    if kind == "heatmap" && (role == "columns" || role == "destination" || role == "series") { return .Some("column") }
+    if kind == "heatmap" && (role == "y" || role == "measure" || role == "values" || role == "value" || role == "weight") { return .Some("color") }
+    if kind == "donut" && (role == "category" || role == "categories" || role == "group") { return .Some("color") }
+    if kind == "donut" && (role == "y" || role == "measure" || role == "values" || role == "weight") { return .Some("value") }
+    if (kind == "box_plot" || kind == "bullet" || kind == "lollipop" || kind == "column" || kind == "line" || kind == "waterfall") && (role == "values" || role == "value" || role == "measure" || role == "actual") { return .Some("y_axis") }
+    if kind == "bar" && (role == "values" || role == "value" || role == "measure") { return .Some("x_axis") }
+    if kind == "bar" && (role == "categories" || role == "group") { return .Some("y_axis") }
+    if kind == "slicer" && (role == "field" || role == "date" || role == "time" || role == "hierarchy" || role == "selection" || role == "category" || role == "categories" || role == "values" || role == "value" || role == "data" || role == "text") { return .Some("filter_target") }
+    if (kind == "card" || kind == "multi_row_card") && (role == "y" || role == "measure" || role == "measures" || role == "fields") { return .Some("value") }
+    if kind == "scatter" && (role == "category") { return .Some("detail") }
+    if kind == "scatter" && role == "gradient" { return .Some("tooltip") }
+    if (role == "minimum" || role == "minvalue" || role == "min") { return .Some("min") }
+    if (role == "maximum" || role == "maxvalue" || role == "max") { return .Some("max") }
+    if (role == "targetvalue" || role == "targetvalues" || role == "goals" || role == "goal") { return .Some("target_metric") }
+    if (role == "trend" || role == "trendaxis" || role == "categories" || role == "date") { return .Some("x_axis") }
+    if (role == "breakdown") { return .Some("series") }
+    if (role == "smallmultiple" || role == "smallmultiples" || role == "smallmultiplesaxis") { return .Some("small_multiple") }
+    if (role == "play" || role == "playaxis") { return .Some("play") }
+    if (role == "details" || role == "detail") { return .Some("detail") }
+    if (role == "dataset" || role == "measure" || role == "measures" || role == "actual" || role == "weight" || role == "frequency") { return .Some("value") }
+    if kind == "map" && role == "latitude" { return .Some("row") }
+    if kind == "map" && role == "longitude" { return .Some("column") }
+    if is_bar(kind) && (role == "category" || role == "axis") { return .Some("y_axis") }
+    if is_bar(kind) && role == "y" { return .Some("x_axis") }
+    neutral_role(role)
+}

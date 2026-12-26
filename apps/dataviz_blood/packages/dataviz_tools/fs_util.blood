@@ -1,0 +1,257 @@
+namespace dv.dataviz_tools
+
+priv const PLAIN_MODE: u32 = 438
+priv const PRIVATE_MODE: u32 = 384
+priv const TEMPORARY_ATTEMPTS: u64 = 64
+
+pub struct ReadLimits {
+    max_total_bytes: u64
+    max_files: u64
+    max_file_bytes: u64
+    max_path_bytes: u64
+    catch_os_error: bool
+    catch_decode_error: bool
+    label: str
+}
+
+@derive(Copy)
+pub struct ReadTotals {
+    bytes: u64 = 0
+    files: u64 = 0
+}
+
+pub struct ReadText {
+    readable: bool
+    content: str
+}
+
+priv fn unreadable() -> ReadText { ReadText { readable: false, content: "" } }
+
+priv fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if found is .Some(entry) { .Some(entry.kind) } else { .None }
+}
+
+priv fn followed(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn followed_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try followed(path)
+    if found is .Some(entry) { .Some(entry.kind) } else { .None }
+}
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } { lstat_kind(path) is .Some(kind) && kind == std.sys.FileKind.Symlink }
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { followed_kind(path) is .Some(kind) && kind == std.sys.FileKind.Dir }
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { followed_kind(path) is .Some(kind) && kind == std.sys.FileKind.File }
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { followed_kind(path).is_some() }
+
+pub fn modified_ns(path: str) -> i64 needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try followed(path)
+    if found is .Some(entry) { entry.modified.ns } else { 0 }
+}
+
+pub fn canonical_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = followed(path)?
+    std.sys.Fs.resolve(path)?
+}
+
+pub fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    canonical_path(path) catch { problem => fail io_failure(path, problem) }
+}
+
+pub fn check_path_budget(value: str, max_bytes: u64, label: str) fails { Failure } {
+    if value.contains("\0") { fail message("$label path contains null byte.") }
+    if value.len() > max_bytes { fail message("$label path budget exceeded.") }
+}
+
+pub fn check_no_symlink_chain(path: str, anchor: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let refused = "$label must not traverse symlinks or junctions."
+    if is_link(anchor) { fail message(refused) }
+    let .Some(parts) = strip_prefix(path, anchor) else { fail message("$label path escapes anchor directory.") }
+    let current = anchor.clone()
+    for part in parts {
+        current = join(current, part)
+        if is_link(current) { fail message(refused) }
+    }
+}
+
+pub fn check_no_linked_ancestors(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    for ancestor in ancestors(path) {
+        if is_link(ancestor) { fail message("$label input path must not traverse links.") }
+    }
+}
+
+pub fn current_directory() -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.resolve(".") catch { problem => fail os_failure(problem) }
+}
+
+pub fn lexical_absolute(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if path.starts_with("/") { return normalize_lexical(path) }
+    normalize_lexical(join(current_directory()?, path))
+}
+
+pub fn list_paths(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    [join(dir, entry.name) for entry in listing.entries]
+}
+
+pub fn list_dir_bounded(dir: str, max_items: u64, max_path_bytes: u64, label: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let listing = std.sys.Fs.list_lossless(dir) catch { problem => fail io_failure(dir, problem) }
+    if !listing.invalid.is_empty() { fail message("$label directory entry must be valid UTF-8.") }
+    let names: Vec<str> = []
+    for entry in listing.entries {
+        check_path_budget(entry.name, max_path_bytes, label)?
+        if names.len() >= max_items { fail message("$label directory entry budget exceeded.") }
+        names.push(entry.name.clone())
+    }
+    names
+}
+
+priv fn drain(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < limit {
+        if std.sys.Fs.read_some(fd, mut out)? == 0 { break }
+    }
+    out.truncate(limit)
+    out
+}
+
+pub fn read_up_to(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let read: Result<std.bytes.Bytes, std.sys.IoError> = try drain(fd, limit)
+    std.sys.Fs.close_quiet(move fd)
+    read?
+}
+
+pub fn read_bounded_bytes(path: str, max_bytes: u64, label: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    let entry = std.sys.Fs.lstat(path) catch { problem => fail io_failure(path, problem) }
+    if entry.kind != std.sys.FileKind.File { fail message("$label requires regular non-symlink files: $path") }
+    if entry.len > max_bytes { fail message("$label file exceeds byte budget: $path") }
+    let raw = read_up_to(path, max_bytes + 1) catch { problem => fail io_failure(path, problem) }
+    if raw.len() > max_bytes { fail message("$label file exceeds byte budget: $path") }
+    raw
+}
+
+pub fn read_bounded_text(
+    path: str, anchor: str, resolved_root: str, mut totals: ReadTotals, limits: ReadLimits,
+) -> ReadText needs { std.sys.Fs } fails { Failure } {
+    let label = limits.label.clone()
+    check_path_budget(path, limits.max_path_bytes, label)?
+    check_no_symlink_chain(path, anchor, label)?
+    let entry = std.sys.Fs.lstat(path) catch {
+        problem => {
+            if limits.catch_os_error { return unreadable() }
+            fail io_failure(path, problem)
+        }
+    }
+    if entry.kind == std.sys.FileKind.Symlink { fail message("$label must not read symlink or junction files.") }
+    if entry.kind != std.sys.FileKind.File {
+        if limits.catch_os_error { return unreadable() }
+        fail message("$label requires regular files.")
+    }
+    let resolved = canonical_path(path) catch {
+        problem => {
+            if limits.catch_os_error { return unreadable() }
+            fail io_failure(path, problem)
+        }
+    }
+    if !within(resolved, resolved_root) { fail message("$label file escapes root directory.") }
+    totals.files += 1
+    if totals.files > limits.max_files { fail message("$label file count budget exceeded.") }
+    if entry.len > limits.max_file_bytes { fail message("$label file exceeds byte budget.") }
+    let raw = read_up_to(path, limits.max_file_bytes + 1) catch {
+        problem => {
+            if limits.catch_os_error { return unreadable() }
+            fail io_failure(path, problem)
+        }
+    }
+    if raw.len() > limits.max_file_bytes { fail message("$label file exceeds byte budget.") }
+    totals.bytes += raw.len()
+    if totals.bytes > limits.max_total_bytes { fail message("$label total file budget exceeded.") }
+    let decoded = raw.to_str() catch {
+        std.Malformed { .. } => {
+            if limits.catch_decode_error { return unreadable() }
+            fail message("$label file must be valid UTF-8.")
+        }
+    }
+    ReadText { readable: true, content: normalize_newlines(decoded) }
+}
+
+pub fn normalize_newlines(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+pub fn without_bom(raw: [u8]) -> [u8] {
+    if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { raw[3..] } else { raw }
+}
+
+pub fn decode_utf8_strip_bom(raw: [u8], label: str) -> str fails { Failure } {
+    let text = std.bytes.to_str(without_bom(raw)) catch { std.Malformed { .. } => fail message("$label must be valid UTF-8.") }
+    normalize_newlines(text)
+}
+
+pub fn sha256_lower(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.text.to_hex(digest.to_vec())
+}
+
+pub fn sha256_upper(bytes: [u8]) -> str { std.text.upper(sha256_lower(bytes)) }
+
+priv fn write_fd(move fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, PLAIN_MODE)?
+    write_fd(move fd, bytes)?
+}
+
+pub fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { Failure } {
+    if parent(path) is .Some(above) && !above.is_empty() {
+        std.sys.Fs.make_dir_all(above) catch { problem => fail io_failure(above, problem) }
+    }
+    write_bytes(path, content) catch { problem => fail io_failure(path, problem) }
+}
+
+pub fn random_name(prefix: str) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw = std.sys.Random.bytes(8) catch { _ => fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+    "$prefix${std.text.to_hex(raw)}"
+}
+
+priv fn replace_file(directory: str, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let attempt: u64 = 0
+    loop {
+        let temporary = join(directory, random_name(".tmp")?)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, PRIVATE_MODE)
+        match move opened {
+            .Ok(fd) => {
+                let done: Result<(), std.sys.IoError> = try {
+                    write_fd(move fd, bytes)?
+                    std.sys.Fs.rename(temporary, path)?
+                }
+                if done.is_err() { let _ = try std.sys.Fs.remove(temporary) }
+                done?
+                return
+            }
+            .Err(problem) => {
+                attempt += 1
+                if !(problem.kind is .Exists) || attempt >= TEMPORARY_ATTEMPTS { fail problem }
+            }
+        }
+    }
+}
+
+pub fn write_json(path: str, value: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    check_no_linked_ancestors(path, "Report")?
+    let above = parent(path) ?? ""
+    let directory = if above.is_empty() { "." } else { above }
+    std.sys.Fs.make_dir_all(directory) catch { problem => fail os_failure(problem) }
+    replace_file(directory, path, "${value.encode()}\n") catch { problem => fail os_failure(problem) }
+}

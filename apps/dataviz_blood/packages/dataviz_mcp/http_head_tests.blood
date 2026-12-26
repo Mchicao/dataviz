@@ -1,0 +1,161 @@
+namespace dv.dataviz_mcp
+
+priv fn progress(raw: str) -> HeadProgress {
+    let seen: u64 = 0
+    read_head(std.bytes.of_str(raw).view_of(), mut seen)
+}
+
+priv fn status_for(raw: str) -> u16 {
+    match progress(raw) {
+        .Whole { .. } => 200,
+        .More => 100,
+        .Refused { status } => status,
+        .Dropped => 0,
+    }
+}
+
+priv fn head_of(raw: str) -> RequestHead {
+    match progress(raw) {
+        .Whole { head } => head,
+        _ => RequestHead {
+            request: HttpRequest { method: "none", path: "", authority: "", headers: [] },
+            size: 0, is_old: false, keeps: false, length: 0, chunked: false, wants_continue: false,
+        },
+    }
+}
+
+priv fn target_of(raw: str) -> (str, str) {
+    match request_target(std.bytes.of_str(raw).view_of()) {
+        .Some(target) => (target.path.clone(), target.authority.clone()),
+        .None => ("refused", "refused"),
+    }
+}
+
+test "a request target is read as a URI" {
+    let rows: Vec<(str, str, str)> = [
+        ("/mcp", "/mcp", ""), ("/mcp?a=1", "/mcp", ""), ("/mcp#part", "/mcp", ""), ("*", "*", ""),
+        ("http://127.0.0.1:80/mcp", "/mcp", "127.0.0.1:80"), ("HTTP://host", "/", "host"), ("http://host?x=1", "/", "host"),
+        ("foo+x://host/mcp", "/mcp", "host"), ("host:80", "", "host:80"), ("h", "", "h"), ("/a{b}|\"c", "/a{b}|\"c", ""),
+        ("/\u{f1}", "/\u{f1}", ""), ("http:///mcp", "refused", "refused"), ("http://a:b:c/", "refused", "refused"),
+        ("/a<b", "refused", "refused"), ("/a?b\"c", "refused", "refused"), ("host/mcp", "refused", "refused"),
+        ("?x", "refused", "refused"), ("http://a%20b/", "refused", "refused"),
+    ]
+    for (raw, path, authority) in rows { assert target_of(raw) == (path.clone(), authority.clone()) }
+    assert target_of("${"s".repeat(64)}://h/") == ("/", "h") && target_of("${"s".repeat(65)}://h/").0 == "refused"
+}
+
+test "request heads accept the same forms as the Rust server" {
+    let loose = head_of("\r\n\nPOST /mcp HTTP/1.1\nHost:127.0.0.1\nX-Empty:\nX-Text: \t a b \t\r\nContent-Length: 2\r\n\r\n{}")
+    assert loose.request.method == "POST" && loose.request.path == "/mcp" && loose.length == 2 && loose.keeps
+    let names = [one.name.clone() for one in loose.request.headers]
+    assert names == ["host", "x-empty", "x-text", "content-length"]
+    assert loose.request.headers[1].value.is_empty() && std.text.from_utf8_lossy(loose.request.headers[2].value.view_of()) == "a b"
+    for good in ["get / HTTP/1.1\r\n\r\n", "M-SEARCH * HTTP/1.1\r\n\r\n", "GET / HTTP/1.0\r\n\r\n", "GET / HTTP/1.1\r\nx: \u{f1}\r\n\r\n"] {
+        assert status_for(good) == 200
+    }
+    for wrong in [
+        " GET / HTTP/1.1\r\n\r\n", "GET  / HTTP/1.1\r\n\r\n", "GET / HTTP/1.2\r\n\r\n", "GET / HTTP/2.0\r\n\r\n", "GET / http/1.1\r\n\r\n",
+        "GET / HTTP/1.1 \r\n\r\n", "GET /\r\n\r\n", "G@T / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nname : x\r\n\r\n", "GET / HTTP/1.1\r\n: x\r\n\r\n",
+        "GET / HTTP/1.1\r\na: b\r\n folded\r\n\r\n", "GET / HTTP/1.1\r\na: b\rc\r\n\r\n", "GET / HTTP/1.1\r\na: b\u{0}c\r\n\r\n", "GET /a<b HTTP/1.1\r\n\r\n",
+        "\rGET / HTTP/1.1\r\n\r\n",
+    ] {
+        assert status_for(wrong) == 400
+    }
+}
+
+test "partial and oversized heads" {
+    for part in ["", "\r", "G", "GET /mc", "GET / HTTP/1.", "GET / HTTP/1.1\r", "GET / HTTP/1.1\r\nHost: a", "GET / HTTP/1.1\r\nHost: a\r\n\r"] {
+        assert status_for(part) == 100
+    }
+    assert status_for("GET / HTTP/1.1\r\n${"a: b\r\n".repeat(128)}\r\n") == 200
+    assert status_for("GET / HTTP/1.1\r\n${"a: b\r\n".repeat(129)}\r\n") == 431
+    assert status_for("GET /${"a".repeat(65533)} HTTP/1.1\r\n\r\n") == 200
+    assert status_for("GET /${"a".repeat(65534)} HTTP/1.1\r\n\r\n") == 414
+    assert status_for("GET / HTTP/1.1\r\na: ${"b".repeat(417792)}") == 431
+    let seen: u64 = 0
+    let first = std.bytes.of_str("GET / HTTP/1.1\r\nHost: a\r\n")
+    assert read_head(first.view_of(), mut seen) is .More && seen == first.len()
+    assert read_head(std.bytes.of_str("GET / HTTP/1.1\r\nHost: a\r\n\r\n").view_of(), mut seen) is .Whole { .. }
+}
+
+priv fn framed(version: str, lines: str) -> str {
+    let raw = "POST / HTTP/$version\r\n$lines\r\n"
+    let head = head_of(raw)
+    if status_for(raw) != 200 { return "${status_for(raw)}" }
+    "200 ${head.length} ${head.chunked} ${head.keeps} ${head.request.headers.len()}"
+}
+
+test "body framing never lets two readings agree on different lengths" {
+    assert framed("1.1", "content-length: 5\r\ncontent-length: 5\r\n") == "200 5 false true 1"
+    assert framed("1.1", "transfer-encoding: gzip, Chunked\r\n") == "200 0 true true 1"
+    assert framed("1.1", "content-length: 5\r\ntransfer-encoding: chunked\r\n") == "200 0 true false 1"
+    assert framed("1.1", "transfer-encoding: chunked\r\ncontent-length: x\r\n") == "200 0 true false 1"
+    for (version, lines) in [
+        ("1.1", "content-length: 5\r\ncontent-length: 6\r\n"), ("1.1", "content-length: +5\r\n"), ("1.1", "content-length: 5, 5\r\n"),
+        ("1.1", "content-length:\r\n"), ("1.1", "content-length: 99999999999999999999\r\n"), ("1.0", "transfer-encoding: chunked\r\n"),
+        ("1.1", "transfer-encoding: chunked, gzip\r\n"), ("1.1", "transfer-encoding: chunked\r\ntransfer-encoding: identity\r\n"),
+    ] {
+        assert framed(version, lines) == "400"
+    }
+    assert framed("1.1", "content-length: 18446744073709551614\r\n") == "431"
+}
+
+test "connection and expectation headers" {
+    assert framed("1.1", "connection: x, Close\r\nconnection: keep-alive\r\n") == "200 0 false false 2" && framed("1.1", "") == "200 0 false true 0"
+    assert framed("1.0", "") == "200 0 false false 0" && framed("1.0", "connection: Keep-Alive\r\n") == "200 0 false true 1"
+    assert head_of("POST / HTTP/1.1\r\nexpect: 100-Continue\r\ncontent-length: 1\r\n\r\n").wants_continue
+    for quiet in [
+        "POST / HTTP/1.1\r\nexpect: 100-continue\r\n\r\n", "POST / HTTP/1.0\r\nexpect: 100-continue\r\ncontent-length: 1\r\n\r\n",
+        "POST / HTTP/1.1\r\nexpect: 100-continue\r\nexpect: other\r\ncontent-length: 1\r\n\r\n",
+    ] {
+        assert !head_of(quiet).wants_continue
+    }
+}
+
+priv fn decoded(raw: str, limit: u64, step: u64) -> str {
+    let reader = ChunkReader.new()
+    let body = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(raw)
+    let at: u64 = 0
+    while at < bytes.len() && !reader.is_done() {
+        let end = std.num.min<u64>(bytes.len(), at + step)
+        match (try reader.feed(bytes.view_of()[0..end], mut at, mut body, limit)) {
+            .Ok(_) => {}
+            .Err(problem) => return if problem == .TooLarge { "TooLarge" } else { "Malformed" },
+        }
+    }
+    if !reader.is_done() { return "open" }
+    "${std.text.from_utf8_lossy(body.view_of())}|${bytes.len() - at}"
+}
+
+test "chunked bodies are read like the Rust server" {
+    let rows: Vec<(str, str)> = [
+        ("2\r\n{}\r\n0\r\n\r\n", "{}|0"), ("1\r\n{\r\n01;a=b\r\n}\r\n0\r\n\r\nGET", "{}|3"), ("2 \t;x\r\n{}\r\n0\r\n\r\n", "{}|0"),
+        ("2\r\n{}\r\n0\r\nx: y\r\n\r\n", "{}|0"), ("0\r\n\r\n", "|0"), ("2\r\n{}\r\n0\r\n", "open"),
+        ("\r\n", "Malformed"), ("g\r\n", "Malformed"), ("2\n{}\r\n", "Malformed"), ("2\r\n{}\n0\r\n\r\n", "Malformed"), ("2 1\r\n", "Malformed"),
+        ("2;a\nb\r\n", "Malformed"), ("10000000000000000\r\n", "Malformed"), ("0\r\nbad name: x\r\n\r\n", "Malformed"), ("5\r\n12345\r\n", "TooLarge"),
+    ]
+    for (raw, wanted) in rows {
+        assert decoded(raw, 4, 100000) == wanted
+        assert decoded(raw, 4, 1) == wanted
+    }
+    assert decoded("2;${"n".repeat(16383)}\r\n{}\r\n0\r\n\r\n", 4, 100000) == "{}|0"
+    assert decoded("2;${"n".repeat(16384)}\r\n{}\r\n0\r\n\r\n", 4, 100000) == "Malformed"
+    assert decoded("0\r\n${"a: b\r\n".repeat(128)}\r\n", 4, 100000) == "|0"
+    assert decoded("0\r\n${"a: b\r\n".repeat(129)}\r\n", 4, 100000) == "Malformed"
+}
+
+priv fn skipped(raw: str, turns: u64) -> (bool, u64) {
+    let reader = ChunkReader.new()
+    let at: u64 = 0
+    let outcome: Result<(), ChunkProblem> = try reader.skip(std.bytes.of_str(raw).view_of(), mut at, turns)
+    (outcome.is_ok() && reader.is_done(), raw.len() - at)
+}
+
+test "an unread chunked body is only skipped when it ends at once" {
+    assert skipped("2\r\n{}\r\n0\r\n\r\nGET", 2) == (true, 3)
+    assert !skipped("2\r\n{}\r\n0\r\n\r\nGET", 1).0
+    assert !skipped("1\r\n{\r\n1\r\n}\r\n0\r\n\r\n", 2).0
+    assert skipped("0\r\n\r\n", 1) == (true, 0)
+    assert !skipped("zz\r\n", 2).0
+}

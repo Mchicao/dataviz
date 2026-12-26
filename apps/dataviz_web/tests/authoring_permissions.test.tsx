@@ -15,13 +15,13 @@ describe('atomic authoring permission guards', () => {
     expect((screen.getByRole('button', { name: 'Deshacer última acción (Ctrl + Z)' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.keyDown(screen.getByTestId('authoring-editor-root'), { key: 'z', ctrlKey: true });
     expect(changed).not.toHaveBeenCalled();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('denies authoring mutations without author permission', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} permissions={['consume']} />);
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toMatch(/permiso para crear o modificar/);
   });
 
@@ -31,7 +31,7 @@ describe('atomic authoring permission guards', () => {
     expect(screen.getByText('Publicación no disponible')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Publicar|Aprobar/ })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('guards request-publication and connection-management callbacks separately', () => {

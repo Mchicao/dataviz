@@ -1,0 +1,113 @@
+namespace dv.core_toolbox
+
+priv const PROTOCOL: str = "dataviz.core_toolbox.v1"
+priv const MAX_INPUT_BYTES: u64 = 67108864
+priv const MAX_OUTPUT_BYTES: u64 = 67108864
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_NODES: u64 = 4000000
+
+priv struct Rejected {
+    reason: str
+}
+
+priv struct Raised {
+    error: std.json.Value
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn raised(code: str, key: str, value: str) -> Raised {
+    let error = std.json.object()
+    error.push("code", json_text(code))
+    error.push(key, json_text(value))
+    Raised { error: error.finish() }
+}
+
+priv fn exact_keys(given: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if given.len() != keys.len() { fail rejected("bad_argument_keys") }
+    for key in keys {
+        if given.get_view(key).is_none() { fail rejected("bad_argument_keys") }
+    }
+}
+
+priv fn string_argument(given: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Some(value) = given.get_view(key) else { fail rejected("missing_argument") }
+    let .Some(text) = value.as_str() else { fail rejected("bad_string_argument") }
+    text
+}
+
+priv fn strings_argument(given: std.json.Value, key: str) -> Vec<str> fails { Rejected } {
+    let .Some(items) = given.get_view(key) else { fail rejected("missing_argument") }
+    if !items.is_array() { fail rejected("bad_list_argument") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail rejected("bad_string_item") }
+        let .Some(text) = item.as_str() else { fail rejected("bad_string_item") }
+        out.push(move text)
+    }
+    out
+}
+
+priv fn mapped_type(given: std.json.Value) -> std.json.Value fails { Rejected } {
+    exact_keys(given, ["tipo"])?
+    let .Some(value) = given.get_view("tipo") else { fail rejected("missing_argument") }
+    if value.is_null() { return json_text(visual_type("")) }
+    let .Some(name) = value.as_str() else { fail rejected("bad_visual_type") }
+    json_text(visual_type(name))
+}
+
+priv fn dispatch(op: str, given: std.json.Value) -> std.json.Value fails { Rejected, Raised } {
+    if op == "visual_mapper_map_type" { return mapped_type(given)? }
+    if op == "report_json_generate_legacy" {
+        exact_keys(given, ["content", "id_seed"])?
+        return legacy_report(string_argument(given, "id_seed")?, string_argument(given, "content")?)?
+    }
+    if op == "pbip_case_surrogates_identifier" {
+        exact_keys(given, ["token"])?
+        return json_text(unquoted(string_argument(given, "token")?))
+    }
+    if op == "discover_case_surrogates" {
+        exact_keys(given, ["files"])?
+        return case_surrogates(strings_argument(given, "files")?)?
+    }
+    fail rejected("unsupported_op")
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejected, Raised } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_INPUT_BYTES,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    exact_keys(request, ["protocol", "op", "args"])?
+    if !(request.get_view("protocol") is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(named) = request.get_view("op") else { fail rejected("missing_op") }
+    let .Some(op) = named.as_str() else { fail rejected("missing_op") }
+    let .Some(given) = request.get_view("args") else { fail rejected("bad_args") }
+    if !given.is_object() { fail rejected("bad_args") }
+    dispatch(op, given.clone())?
+}
+
+priv fn answer(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", json_text(PROTOCOL))
+    out.push("status", json_text(status))
+    out.push(key, value)
+    out.finish()
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { answer("ok", "result", execute(input)?) } catch {
+        Raised { error } => answer("raised", "error", error)
+        Rejected { reason } => answer("rejected", "reason", json_text(reason))
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

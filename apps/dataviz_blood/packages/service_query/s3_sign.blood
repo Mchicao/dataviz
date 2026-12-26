@@ -1,0 +1,84 @@
+namespace dv.service_query
+
+priv const EMPTY_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const SIGNING: str = "AWS4-HMAC-SHA256"
+
+priv struct Signer {
+    access: str
+    secret: str
+    zone: str
+}
+
+priv struct Unsigned {
+    method: str
+    host: str
+    path: str
+    query: str
+    headers: std.BTreeMap<str, str>
+    payload_hash: str
+}
+
+priv fn strict_encoded(text: str, keep_slash: bool) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if plain || (keep_slash && b == '/') {
+            out.push(text[i..i + 1])
+        } else {
+            out.push("%")
+            let high = (b >> 4).to_u64()
+            let low = (b & 15).to_u64()
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        }
+    }
+    out
+}
+
+priv fn canonical_query(params: Vec<(str, str)>) -> str {
+    let pairs: Vec<(str, str)> = [(strict_encoded(p.0, false), strict_encoded(p.1, false)) for p in params]
+    pairs.sort()
+    let parts: Vec<str> = ["${p.0}=${p.1}" for p in pairs]
+    joined(parts, "&")
+}
+
+priv fn spaced(value: str) -> str {
+    let words: Vec<str> = []
+    for word in value.split_whitespace() { words.push(word.clone()) }
+    joined(words, " ")
+}
+
+priv fn keyed(key: [u8], text: str) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(std.bytes.of_str(text))
+    mac.finish()
+}
+
+priv fn sign_request(s: Signer, u: Unsigned, at: std.time.Timestamp) -> std.BTreeMap<str, str> {
+    let moment = std.time.utc(at)
+    let stamp = std.time.format_civil(moment, "%Y%m%dT%H%M%SZ")
+    let day = std.time.format_civil(moment, "%Y%m%d")
+    let out = u.headers.clone()
+    out.insert("x-amz-date", stamp.clone())
+    out.insert("x-amz-content-sha256", u.payload_hash.clone())
+    let signed = out.clone()
+    signed.insert("host", u.host.clone())
+    let names: Vec<str> = []
+    let lines = ""
+    signed.for_each { name, value =>
+        names.push(name.clone())
+        lines.push("$name:${spaced(value)}\n")
+    }
+    let listed = joined(names, ";")
+    let canonical = "${u.method}\n${u.path}\n${u.query}\n$lines\n$listed\n${u.payload_hash}"
+    let scope_text = "$day/${s.zone}/s3/aws4_request"
+    let text = "$SIGNING\n$stamp\n$scope_text\n${sha256_hex(std.bytes.of_str(canonical))}"
+    let day_key = keyed(std.bytes.of_str("AWS4${s.secret}"), day)
+    let zone_key = keyed(day_key, s.zone)
+    let service_key = keyed(zone_key, "s3")
+    let signature = std.enc.hex_32(keyed(keyed(service_key, "aws4_request"), text))
+    out.insert("authorization", "$SIGNING Credential=${s.access}/$scope_text, SignedHeaders=$listed, Signature=$signature")
+    out
+}

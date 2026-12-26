@@ -1,0 +1,359 @@
+namespace dv.service_hydration
+
+priv fn text_map(pairs: Vec<(str, str)>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for (key, value) in pairs { out.insert(key.clone(), value.clone()) }
+    out
+}
+
+priv fn json(text: str) -> std.json.Value fails { dv.json.ParseError } { dv.json.parse(text, dv.json.Limits { max_depth: 127, max_nodes: 1000000, max_string: 1000000, max_number_len: 100 })? }
+
+priv const GRAPH: str = r#"{"tag":"object-graph","children":[{"tag":"relationships","children":[{"tag":"relationship","children":[{"tag":"expression","attrib":{"op":"="},"children":[{"tag":"expression","attrib":{"op":"[Invoice]"}},{"tag":"expression","attrib":{"op":"[Ref]"}}]},{"tag":"first-end-point","attrib":{"object-id":"Lines_A"}},{"tag":"second-end-point","attrib":{"object-id":"Flags_B"}}]}]}]}"#
+
+priv const JOIN: str = r#"{"kind":"join","join":"left","left":{"kind":"table","name":"Orders"},"right":{"kind":"table","name":"Returns"},"left_table":"Orders","left_field":"Order ID","right_table":"Returns","right_field":"Order ID"}"#
+
+priv struct EngineLog {
+    statements: Vec<str>
+    spill_reads: u64
+    open: i64
+}
+
+priv service EngineTrace {
+    fn statements() -> Vec<str>;
+    fn open_handles() -> i64;
+}
+
+priv layer FakeHyper(table_count: u64, rows: i64, fault: str): HyperEngine, EngineTrace {
+    let state: std.sync.Mutex<EngineLog> = std.sync.Mutex.new(EngineLog { statements: [], spill_reads: 0, open: 0 })
+
+    fn start(hyperd_path: str, parameters: Vec<(str, str)>) -> u64 fails { HyperFault } {
+        state.with(|mut held: EngineLog| { held.open += 1 })
+        if parameters.len() == 11 { 7 } else { 0 }
+    }
+    fn stop(process: u64, timeout_seconds: u64) fails { HyperFault } { state.with(|mut held: EngineLog| { held.open -= 1 }) }
+    fn connect(process: u64, path: str) -> u64 fails { HyperFault } {
+        state.with(|mut held: EngineLog| { held.open += 1 })
+        process + 1
+    }
+    fn disconnect(connection: u64) { state.with(|mut held: EngineLog| { held.open -= 1 }) }
+    fn schema_names(connection: u64) -> Vec<str> fails { HyperFault } { ["Extract"] }
+    fn table_names(connection: u64, schema: str) -> Vec<str> fails { HyperFault } {
+        let names: Vec<str> = ["Lines_A", "Flags_B", "Other"]
+        names.truncate(table_count)
+        names
+    }
+    fn columns(connection: u64, table: HyperTable) -> Vec<HyperColumn> fails { HyperFault } {
+        [HyperColumn { name: "id", type_name: "BIGINT", nullable: false }, HyperColumn { name: "name \"q\"", type_name: "TEXT", nullable: true }]
+    }
+    fn count(connection: u64, sql: str) -> Option<i64> fails { HyperFault } {
+        state.with(|mut held: EngineLog| { held.statements.push(sql.clone()) })
+        if fault == "collation" && sql.contains("LEFT JOIN") && !sql.contains("COLLATE") { fail HyperFault { message: fault.clone() } }
+        if fault == "repeated" && sql.contains("LEFT JOIN") { return .Some(rows + 1) }
+        if fault == "left out" && (sql.contains("NOT EXISTS") || sql.contains("FROM (SELECT DISTINCT")) { return .Some(rows + 1) }
+        .Some(rows)
+    }
+    fn query(connection: u64, sql: str) -> HyperBatches fails { HyperFault } {
+        state.with(|mut held: EngineLog| { held.statements.push(sql.clone()) })
+        if !fault.is_empty() && fault != "left out" { fail HyperFault { message: fault.clone() } }
+        if rows == 0 { return HyperBatches { nullable: [], shapes: [], batches: [] } }
+        let data: Vec<ColumnData> = [.Int64 { values: [.Some(1), .Some(2)] }, .Utf8 { values: [.Some("a,b"), .None] }]
+        HyperBatches { nullable: [false, true], shapes: data.clone(), batches: [TypedTable.new(["x", "y"], move data, 2)] }
+    }
+    fn execute(connection: u64, sql: str) fails { HyperFault } { state.with(|mut held: EngineLog| { held.statements.push(sql.clone()) }) }
+    fn open_spill(path: str, batch_rows: u64) -> HyperSpill fails { HyperFault } {
+        state.with(|mut held: EngineLog| { held.open += 1 })
+        HyperSpill { handle: 3, nullable: [false, true], shapes: [.Int64 { values: [] }, .Utf8 { values: [] }], rows: 2 }
+    }
+    fn next_spill(handle: u64) -> Option<TypedTable> fails { HyperFault } {
+        let read = state.with(|mut held: EngineLog| -> u64 { held.spill_reads += 1; held.spill_reads })
+        if read > 2 { return .None }
+        .Some(TypedTable.new(["x", "y"], [ColumnData.Int64 { values: [.Some(read.to_i64())] }, ColumnData.Utf8 { values: [.Some("s")] }], 1))
+    }
+    fn close_spill(handle: u64) { state.with(|mut held: EngineLog| { held.open -= 1 }) }
+    fn statements() -> Vec<str> { state.with(|mut held: EngineLog| -> Vec<str> { held.statements.clone() }) }
+    fn open_handles() -> i64 { state.with(|mut held: EngineLog| -> i64 { held.open }) }
+}
+
+test "Hyper types become M types" {
+    let expected = [("TIMESTAMP", "type datetime"), ("DATE", "type date"), ("BOOLEAN", "type logical"), ("BIGINT", "Int64.Type"), ("NUMERIC(18, 2)", "type number"), ("TEXT", "type text"), ("INTERVAL", "type text"), ("TIME", "type text")]
+    for (name, m_type) in expected { assert hyper_type_to_m(name) == m_type }
+}
+
+test "column bindings need two bracketed names" {
+    let parsed = parse_hyper_bindings(text_map([("col", "[Tab]]le].[Col]]Name]"), ("ñ", "[Año].[ñandú]")]))?
+    assert parsed.get_cloned("col") == .Some(ColumnReference { table: "Tab]le", field: "Col]Name" })
+    assert parsed.get_cloned("ñ") == .Some(ColumnReference { table: "Año", field: "ñandú" })
+    for text in ["unqualified", "[a]", "[a].b", "[a].[b", "[a].[b]x", "[a][b]"] {
+        let refused = try parse_hyper_bindings(text_map([("x", text.clone())]))
+        assert refused is .Err(PackagedDataError { message, .. }) && message == "Extract column mapping is absent or ambiguous: 'x'"
+    }
+}
+
+test "relationships become lookup keys" {
+    let bindings = parse_hyper_bindings(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]))?
+    let lookups = parse_hyper_lookup_keys(json(GRAPH)?, "Lines_A", bindings)
+    assert lookups.len() == 1 && lookups.get_cloned("Flags_B") == .Some(LookupKeys { left: "Invoice", right: "Ref" })
+    let flipped = parse_hyper_lookup_keys(json(GRAPH)?, "Flags_B", bindings)
+    assert flipped.get_cloned("Lines_A") == .Some(LookupKeys { left: "Ref", right: "Invoice" })
+    let skipped = [
+        GRAPH.replace("\"op\":\"=\"", "\"op\":\"<\""),
+        GRAPH.replace("[Ref]", "[Gone]"),
+        GRAPH.replace("\"object-id\":\"Flags_B\"", "\"object-id\":\"Lines_A\""),
+    ]
+    for text in skipped { assert parse_hyper_lookup_keys(json(text)?, "Lines_A", bindings).is_empty() }
+    assert parse_hyper_lookup_keys(json(GRAPH)?, "Third", bindings).is_empty()
+}
+
+test "a federation becomes a quoted join" {
+    let tables = std.BTreeMap.new<str, HyperTable>()
+    tables.insert("orders", HyperTable.new("Extract", "Orders")?)
+    tables.insert("returns", HyperTable.new("Extract", "Returns")?)
+    let sql = hyper_relation_sql(.Some(json(JOIN)?), tables, text_map([("Orders", "t0"), ("Returns", "t1")]))?
+    assert sql == "(\"Extract\".\"Orders\" AS \"t0\" LEFT JOIN \"Extract\".\"Returns\" AS \"t1\" ON \"t0\".\"Order ID\" = \"t1\".\"Order ID\")"
+    let long = JOIN.replace("Order ID", std.text.repeat("x", 1025))
+    let refused = try hyper_relation_sql(.Some(json(long)?), tables, text_map([("Orders", "t0"), ("Returns", "t1")]))
+    assert refused is .Err(PackagedDataError { message, .. }) && message == "Invalid SQL column: invalid name: Name exceeds identifier limit (1025 > 1024)"
+    assert (try HyperTable.new("Extract", "")).is_err()
+}
+
+test "the M expression reads, types and derives columns" {
+    provide { std.sys.MemFs } {
+        let derived = DerivedColumns { years: text_map([("Order Date Year", "Order Date")]), months: text_map([("Order Date Month", "Order Date")]) }
+        let text = generate_csv_m_expression("/data \"quoted\".csv", text_map([("Order Date", "type date"), ("Sales", "type number")]), derived)
+        assert text == "let\n    Source = Csv.Document(File.Contents(\"/data \"\"quoted\"\".csv\"), [Delimiter=\",\", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),\n    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),\n    TypedColumns = Table.TransformColumnTypes(PromotedHeaders, {{\"Order Date\", type date}, {\"Sales\", type number}}, \"en-US\"),\n    DerivedYear1 = Table.AddColumn(TypedColumns, \"Order Date Year\", each Date.Year([#\"Order Date\"]), Int64.Type),\n    DerivedMonth1 = Table.AddColumn(DerivedYear1, \"Order Date Month\", each Date.StartOfMonth(Date.From([#\"Order Date\"])), type date)\nin\n    DerivedMonth1"
+        assert generate_csv_m_expression("/a.csv", text_map([]), DerivedColumns.none()).ends_with("[PromoteAllScalars=true])\nin\n    PromotedHeaders")
+    }
+}
+
+priv fn load_of(bindings: std.BTreeMap<str, str>, graph: Option<std.json.Value>, spill_above: u64) -> HyperLoad {
+    HyperLoad {
+        name: "Sales", path: "/x.hyper", federation: .None, max_rows: 100, column_bindings: bindings.clone(), graph: graph.clone(),
+        max_cells: .None, spill_above, spill_dir: "/spill",
+    }
+}
+
+test "one table loads through the engine" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let loaded = load_hyper_rows(session, load_of(text_map([]), .None, 1000))?
+        let sql = EngineTrace.statements()
+        assert sql.len() == 2
+        assert sql[0] == "SELECT COUNT(*) FROM \"Extract\".\"Lines_A\" AS \"t0\""
+        assert sql[1] == "SELECT \"t0\".\"id\", \"t0\".\"name \"\"q\"\"\" FROM \"Extract\".\"Lines_A\" AS \"t0\" LIMIT 101"
+        assert loaded.rows == 2 && loaded.schema[0] == DatasetColumn { name: "id", data_type: "int64", nullable: false }
+        session.shutdown()?
+        assert EngineTrace.open_handles() == 0
+    }
+}
+
+test "lookups join once per primary row" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(2, 0, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]), .Some(json(GRAPH)?), 1000)
+        load.federation = .Some(json(r#"{"kind":"table","name":"Lines_A"}"#)?)
+        let loaded = load_hyper_rows(session, load)?
+        let sql = EngineTrace.statements()
+        assert sql.len() == 6 && loaded.omitted.is_empty()
+        assert sql[2] == "SELECT COUNT(*) FROM (SELECT DISTINCT * FROM \"Extract\".\"Flags_B\") AS \"t1\""
+        assert sql[3] == "${sql[2]} WHERE NOT EXISTS (SELECT 1 FROM \"Extract\".\"Lines_A\" AS \"t0\" WHERE \"t0\".\"id\" = \"t1\".\"id\")"
+        assert sql[4] == "SELECT COUNT(*) FROM \"Extract\".\"Flags_B\""
+        assert sql[1] == "SELECT COUNT(*) FROM \"Extract\".\"Lines_A\" AS \"t0\" LEFT JOIN (SELECT DISTINCT * FROM \"Extract\".\"Flags_B\") AS \"t1\" ON \"t0\".\"id\" = \"t1\".\"id\""
+        assert sql[0] == "SELECT COUNT(*) FROM \"Extract\".\"Lines_A\""
+        assert sql[5].starts_with("SELECT \"t0\".\"id\", \"t0\".\"name \"\"q\"\"\", \"t0\".\"id\", \"t1\".\"id\" FROM ")
+        assert loaded.rows == 0 && loaded.schema.len() == 4 && loaded.schema[3].name == "Ref" && loaded.schema[3].data_type == "int64"
+    }
+}
+
+test "rows of a lookup that repeat or match nothing are named" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(2, 0, "left out") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]), .Some(json(GRAPH)?), 1000)
+        load.federation = .Some(json(r#"{"kind":"table","name":"Lines_A"}"#)?)
+        assert load_hyper_rows(session, load)?.omitted == ["[Flags_B].[repeated rows]", "[Flags_B].[unmatched rows]"]
+    }
+}
+
+test "the base relation of the workbook stays the primary table" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(2, 0, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]), .Some(json(GRAPH)?), 1000)
+        load.federation = .Some(json(r#"{"kind":"table","name":"Flags_B"}"#)?)
+        let loaded = load_hyper_rows(session, load)?
+        let sql = EngineTrace.statements()
+        assert sql[0] == "SELECT COUNT(*) FROM \"Extract\".\"Flags_B\"" && loaded.omitted.is_empty()
+        assert sql[1].contains("LEFT JOIN (SELECT DISTINCT * FROM \"Extract\".\"Lines_A\")")
+    }
+}
+
+priv const TEXT_KEYS: [str; 2] = ["[Lines_A].[name \"q\"]", "[Flags_B].[name \"q\"]"]
+
+test "a lookup is compared again when the collations differ" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(2, 0, "collation") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([("Invoice", TEXT_KEYS[0]), ("Ref", TEXT_KEYS[1])]), .Some(json(GRAPH)?), 1000)
+        load.federation = .Some(json(r#"{"kind":"table","name":"Lines_A"}"#)?)
+        let refused = try load_hyper_rows(session, load)
+        let sql = EngineTrace.statements()
+        assert sql[2].ends_with("ON \"t0\".\"name \"\"q\"\"\" COLLATE \"en_US_CI\" = \"t1\".\"name \"\"q\"\"\" COLLATE \"en_US_CI\"")
+        assert refused is .Err(problem) && problem.message == "Failed to query Hyper extract: collation"
+    }
+}
+
+test "a lookup that repeats rows is left out" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(2, 0, "repeated") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([("Invoice", "[Lines_A].[id]"), ("Ref", "[Flags_B].[id]")]), .Some(json(GRAPH)?), 1000)
+        load.federation = .Some(json(r#"{"kind":"table","name":"Lines_A"}"#)?)
+        let refused = try load_hyper_rows(session, load)
+        let sql = EngineTrace.statements()
+        assert sql.len() == 4 && !sql[3].contains("LEFT JOIN")
+        assert refused is .Err(problem) && problem.message == "Failed to query Hyper extract: repeated"
+    }
+}
+
+test "large results go through disk and leave nothing behind" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let loaded = load_hyper_rows(session, load_of(text_map([]), .None, 0))?
+        let sql = EngineTrace.statements()
+        assert sql[1].starts_with("COPY (SELECT ") && sql[1].ends_with("/rows-0.parquet' WITH (FORMAT => 'parquet', ROWS_PER_ROW_GROUP => 50000)")
+        let names: Vec<str> = []
+        let at: u64 = 0
+        while loaded.next(at)? is .Some(batch) {
+            at += 1
+            names.push(batch.columns[0].clone())
+        }
+        assert names == ["id", "id"]
+        assert std.sys.Fs.list("/spill")?.len() == 1
+        loaded.close()
+        assert std.sys.Fs.list("/spill")?.is_empty()
+        session.shutdown()?
+        assert EngineTrace.open_handles() == 0
+    }
+}
+
+test "row ranges cover every row once and in order" {
+    assert row_ranges(10, "r") == [""]
+    assert row_ranges(65537, "r") == [" WHERE r < 65536", " WHERE r >= 65536"]
+    assert row_ranges(2007669, "r") == [" WHERE r < 524288", " WHERE r >= 524288 AND r < 1048576", " WHERE r >= 1048576 AND r < 1572864", " WHERE r >= 1572864"]
+}
+
+test "times and intervals are read as text and binary columns are left out" {
+    for (kind, source) in [("TIME", "CAST(x AS TEXT)"), ("INTERVAL", "CAST(x AS TEXT)"), ("TIMESTAMPTZ", "x"), ("BIGINT", "x")] {
+        let column = HyperColumn { name: "x", type_name: kind.clone(), nullable: true }
+        assert textual("x", column).source == source && is_importable(column)
+    }
+    for kind in ["BYTEA", "GEOGRAPHY"] { assert !is_importable(HyperColumn { name: "x", type_name: kind.clone(), nullable: true }) }
+    assert shape_of_type("TIMESTAMPTZ").data_type() == "timestamptz(UTC)"
+    assert in_utc(.ZonedMicros { values: [], zone: "Z" }).data_type() == "timestamptz(UTC)"
+}
+
+priv fn refusal(result: Result<LoadedRows, PackagedDataError>) -> str {
+    if result is .Err(PackagedDataError { message, .. }) { message.clone() } else { "accepted" }
+}
+
+test "limits and engine failures keep the Rust messages" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "server error: boom") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        let load = load_of(text_map([]), .None, 1000)
+        assert refusal(try load_hyper_rows(session, load)) == "Failed to query Hyper extract: server error: boom"
+        load.max_cells = .Some(3)
+        assert refusal(try load_hyper_rows(session, load)) == "Datasource 'Sales' exceeds the cell limit"
+        load.max_rows = 1
+        assert refusal(try load_hyper_rows(session, load)) == "Datasource 'Sales' exceeds the row limit"
+        session.shutdown()?
+        assert EngineTrace.open_handles() == 0
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(3, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        assert refusal(try load_hyper_rows(session, load_of(text_map([]), .None, 1000))) == "Federation tables do not match the Hyper extract"
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(0, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        let session = HyperSession.start("/hyperd")?
+        assert refusal(try load_hyper_rows(session, load_of(text_map([]), .None, 1000))) == "The Hyper extract contains no tables"
+    }
+}
+
+test "a value that cannot be stored is refused without a step name" {
+    for message in ["Unsupported Hyper column value: Cast error: overflow", "Arrow schema mismatch: Invalid argument error: length"] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, message) } {
+            std.sys.Fs.make_dir_all("/tmp")?
+            std.sys.Fs.write("/x.hyper", [1])?
+            let session = HyperSession.start("/hyperd")?
+            assert refusal(try load_hyper_rows(session, load_of(text_map([]), .None, 1000))) == message
+            session.shutdown()?
+            let exported = try export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .None)
+            assert exported is .Err(problem) && problem.message == message && problem.code == "PACKAGED_DATA_ERROR"
+            assert EngineTrace.open_handles() == 0
+        }
+    }
+}
+
+test "a table exports to CSV by its preferred name" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(3, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/x.hyper", [1])?
+        let done = export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .Some("[lines]"))?
+        assert std.sys.Fs.read_text("/out/a.csv")? == "id,\"name \"\"q\"\"\"\n1,\"a,b\"\n2,\n"
+        assert done.column_types.get_cloned("id") == .Some("Int64.Type")
+        let refused = try export_hyper_table("/hyperd", "/x.hyper", "/out/a.csv", .Some("Nope"))
+        assert refused is .Err(problem) && problem.message == "No se pudo asociar la tabla 'Nope' con Hyper. Disponibles: Lines_A, Flags_B, Other" && problem.status == 400
+        assert EngineTrace.open_handles() == 0
+        assert (try export_hyper_table("/hyperd", "/gone.hyper", "/out/a.csv", .None)) is .Err(missing) && missing.message == "Hyper file not found: No such file or directory (os error 2)"
+    }
+}
+
+test "a staged export publishes the CSV and its pointer" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/out/a.csv", std.slice.to_vec<u8>("old"))?
+        let done = export_staged("/hyperd", "/x.hyper", "/out/a.csv", .None)?
+        let body = "id,\"name \"\"q\"\"\"\n1,\"a,b\"\n2,\n"
+        assert done.path == "/out/a.csv" && std.sys.Fs.read_text("/out/a.csv")? == body
+        let pointer = json(std.sys.Fs.read_text("/out/a.hyper-export.json")?)?
+        let id = view_text(pointer, "generation_id") ?? ""
+        assert view_text(pointer, "csv_path") == .Some(".hyper-export-generations/$id/a.csv")
+        let digest = std.crypto.sha256(body)
+        assert view_text(pointer, "csv_sha256") == .Some(hex_text(digest[0..32]))
+        assert std.sys.Fs.read_text("/out/a.hyper-export.json")?.starts_with("{\n  \"generation_id\": \"")
+        let manifest = std.sys.Fs.read_text("/out/.hyper-export-generations/$id/a.hyper-export.json")?
+        assert manifest.starts_with("{\n  \"column_types\": {\n    \"id\": \"Int64.Type\",")
+        assert std.sys.Fs.list("/out")?.len() == 3 && std.sys.Fs.list("/out/.hyper-export-generations")?.len() == 1
+    }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, FakeHyper(1, 2, "server error: boom") } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        assert (try export_staged("/hyperd", "/x.hyper", "/out/a.csv", .None)).is_err()
+        assert std.sys.Fs.list("/out/.hyper-export-generations")?.is_empty()
+    }
+}
+
+test "without an engine the start is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        assert (try HyperSession.start("/hyperd")) is .Err(PackagedDataError { message, .. }) && message == "Failed to start Hyper process: configuration error: Hyper executable not found at: /hyperd"
+        std.sys.Fs.write("/hyperd", [1])?
+        assert (try HyperSession.start("/hyperd")) is .Err(problem) && problem.message.starts_with("Failed to start Hyper process: configuration error: ")
+    }
+}
+
+priv fn edge(first: str, second: str) -> Relationship { Relationship { first: first.clone(), second: second.clone(), keys: .None } }
+
+test "the table that every relationship touches is the root" {
+    assert relationship_root([edge("Map", "Orders"), edge("Orders", "People")], "Map") == "Orders"
+    assert relationship_root([edge("Dim", "Fact")], "Fact") == "Fact"
+    assert relationship_root([edge("Dim", "Fact")], "Dim") == "Dim"
+    assert relationship_root([edge("Dim", "Fact")], "Other") == "Dim"
+    assert relationship_root([edge("A", "B"), edge("B", "C"), edge("C", "D")], "A") == "A"
+    assert relationship_root([], "A") == "A"
+}

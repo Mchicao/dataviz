@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
+import './hierarchy.css';
 
 import type { QueryResults, Scalar } from '../../runtime/types';
 import type { HierarchyNavigatorSpec } from '../../interactions';
+import { tr } from '../../uiText';
 
 export interface HierarchyNavigatorSelection {
   id: string;
@@ -37,7 +39,7 @@ export function buildRecursiveHierarchy(
       const sample = column.slice(0, 80);
       const score = sample.reduce<number>((total, value) => {
         if (typeof value !== 'string') {return total - 2;}
-        if (!/[A-Za-z?-?]/.test(value)) {return total - 1;}
+        if (!/\p{L}/u.test(value)) {return total - 1;}
         if (value.includes('/') || value.includes(navigator.pathSeparator)) {return total - 3;}
         return total + 2;
       }, 0);
@@ -150,7 +152,7 @@ export const HierarchyNavigatorVisual: React.FC<Props> = ({ navigator, results, 
         <div className="dv-hierarchy-node" style={{ paddingInlineStart: `${depth * 16}px` }}>
           {hasChildren ? (
             <button
-              aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${node.label}`}
+              aria-label={`${isExpanded ? tr('Contraer', 'Collapse') : tr('Expandir', 'Expand')} ${node.label}`}
               className="dv-hierarchy-toggle"
               onClick={() => setExpanded((current) => {
                 const next = new Set(current);
@@ -158,7 +160,7 @@ export const HierarchyNavigatorVisual: React.FC<Props> = ({ navigator, results, 
                 return next;
               })}
               type="button"
-            >{isExpanded ? '?' : '+'}</button>
+            >{isExpanded ? '−' : '+'}</button>
           ) : <span className="dv-hierarchy-spacer" />}
           <button
             aria-current={selectedId === node.id ? 'true' : undefined}
@@ -174,17 +176,17 @@ export const HierarchyNavigatorVisual: React.FC<Props> = ({ navigator, results, 
 
   return (
     <section className="dv-hierarchy-navigator" data-hierarchy-mode={navigator.mode}>
-      <header><strong>Hierarchy Navigator</strong></header>
+      <header><strong>{tr('Navegador de jerarquía', 'Hierarchy Navigator')}</strong></header>
       {navigator.searchable && (
         <input
-          aria-label="Search hierarchy"
+          aria-label={tr('Buscar en la jerarquía', 'Search hierarchy')}
           onChange={(event) => setSearch(event.currentTarget.value)}
-          placeholder="Search"
+          placeholder={tr('Buscar', 'Search')}
           type="search"
           value={search}
         />
       )}
-      <ul aria-label="Hierarchy" className="dv-hierarchy-tree" role="tree">
+      <ul aria-label={tr('Jerarquía', 'Hierarchy')} className="dv-hierarchy-tree" role="tree">
         {roots.map((root) => renderNode(root, 0))}
       </ul>
     </section>

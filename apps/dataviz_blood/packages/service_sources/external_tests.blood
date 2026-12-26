@@ -1,0 +1,179 @@
+namespace dv.service_sources
+
+priv fn reference(relation: str, column: str) -> dv.store_platform.ColumnRef { dv.store_platform.ColumnRef { relation: relation.clone(), column: column.clone() } }
+
+priv fn plain_table(schema: str, name: str, alias: str) -> dv.store_platform.Relation { .Table { schema: schema.clone(), name: name.clone(), alias: alias.clone() } }
+
+priv fn compare(relation: str, column: str, comparison: dv.store_platform.Comparison, literal: dv.store_platform.SourceLiteral) -> dv.store_platform.RowFilter {
+    .Compare { column: reference(relation, column), comparison, literal: literal.clone() }
+}
+
+priv fn external_source(relation: dv.store_platform.Relation, filters: Vec<dv.store_platform.RowFilter>) -> dv.store_platform.ExternalSource {
+    dv.store_platform.ExternalSource {
+        server: dv.store_platform.SourceServer { connector: .Postgres, host: "db.example.com", port: 5432, database: "shop", username: "" },
+        columns: [dv.store_platform.SourceColumn { name: "Id", source: reference(relation.aliases()[0], "i\"d"), types: [] }],
+        relation: relation.clone(), filters: filters.clone(), missing: [],
+    }
+}
+
+test "names and values cannot leave their quotes" {
+    let relation: dv.store_platform.Relation = .Join {
+        join: .Left,
+        sides: [plain_table("sa\"les", "orders", "a b"), .Query { sql: "SELECT 1 AS id -- note", alias: "c" }],
+        on: [dv.store_platform.ColumnPair { left: reference("a b", "customer"), right: reference("c", "id") }],
+    }
+    let filters: Vec<dv.store_platform.RowFilter> = [
+        .Any { items: [compare("a b", "name", .Ne, .Text("O'Neil\\")), compare("c", "id", .Eq, .Null)] },
+        .Any { items: [] },
+    ]
+    assert Statement.new(external_source(relation, filters)).probe()?
+        == "SELECT t0.\"i\"\"d\" FROM (\"sa\"\"les\".\"orders\" AS t0 LEFT JOIN (\nSELECT 1 AS id -- note\n) AS t1 ON t0.\"customer\" = t1.\"id\") WHERE ((t0.\"name\" <> E'O''Neil\\\\' OR t0.\"name\" IS NULL) OR t1.\"id\" IS NULL) AND FALSE"
+}
+
+test "unsafe statements are refused" {
+    let table = plain_table("", "t", "t")
+    let bad: Vec<dv.store_platform.ExternalSource> = [
+        external_source(.Query { sql: "SELECT 1; SELECT 2", alias: "t" }, []),
+        external_source(.Query { sql: "SELECT 1\0", alias: "t" }, []),
+        external_source(table, [compare("t", "a", .Eq, .Number("1 OR 1=1"))]),
+        external_source(table, [compare("t", "a", .Eq, .Number("1e999"))]),
+        external_source(table, [compare("t", "a", .Eq, .Date("2020-01-01' OR '1"))]),
+        external_source(table, [compare("t", "a", .Eq, .DateTime("2020-01-01"))]),
+        external_source(table, [compare("t", "a", .Eq, .Text("a\0b"))]),
+        external_source(table, [compare("t", "a", .Lt, .Null)]),
+        external_source(table, [compare("t", "", .Eq, .Null)]),
+        external_source(table, [compare("other", "a", .Eq, .Null)]),
+        external_source(.Join { join: .Inner, sides: [table, plain_table("", "u", "u")], on: [] }, []),
+    ]
+    for source in bad {
+        let outcome = try Statement.new(source).probe()
+        assert outcome is .Err(problem) && problem.code == "EXTERNAL_SOURCE_INVALID" && problem.status == 422
+    }
+}
+
+struct Conversion {
+    native: NativeType
+    types: Vec<dv.store_platform.ColumnType>
+    sql: str
+    physical: PhysicalType
+}
+
+test "conversions never change a value silently" {
+    let accepted: Vec<Conversion> = [
+        Conversion { native: .Integer, types: [], sql: "x::bigint", physical: .Int64 },
+        Conversion { native: .Numeric { scale: .Some(2) }, types: [.Decimal], sql: "x::float8", physical: .Float64 },
+        Conversion { native: .Timestamp, types: [.Date, .DateTime], sql: "x::date::timestamp", physical: .Timestamp },
+        Conversion { native: .ZonedTimestamp, types: [.DateTime], sql: "(x AT TIME ZONE 'UTC')::timestamp", physical: .Timestamp },
+        Conversion { native: .Named, types: [.Text], sql: "x::text", physical: .String },
+        Conversion { native: .Numeric { scale: .Some(0) }, types: [.Integer, .Text], sql: "x::bigint::text", physical: .String },
+        Conversion { native: .Numeric { scale: .Some(4) }, types: [.Currency], sql: "x::float8", physical: .Float64 },
+    ]
+    for item in accepted {
+        let found = convert(.Postgres, "x", item.native, item.types)?
+        assert found.sql == item.sql && found.physical == item.physical
+    }
+    let text: Vec<dv.store_platform.ColumnType> = [.Integer]
+    let refusals: Vec<(NativeType, dv.store_platform.ColumnType)> = [
+        (.Text, .Integer), (.Text, .Date), (.Numeric { scale: .Some(2) }, .Integer), (.Numeric { scale: .None }, .Integer),
+        (.Float, .Text), (.Unsupported, .Text), (.Numeric { scale: .Some(5) }, .Currency), (.Numeric { scale: .None }, .Currency),
+    ]
+    for (native, wanted) in refusals {
+        assert (try convert(.Postgres, "x", native, [wanted])).is_err() && (try convert(.SqlServer, "x", native, [wanted])).is_err()
+    }
+    let explained = try convert(.Postgres, "x", .Text, text)
+    assert explained is .Err(problem) && problem.reason == "the report expects whole numbers, but the database stores something else"
+}
+
+test "sql server statements use its own syntax" {
+    let filters: Vec<dv.store_platform.RowFilter> = [
+        compare("o", "name", .Ge, .Text("O'Neil\\")), compare("o", "active", .Ge, .Boolean(true)), compare("o", "day", .Ge, .Date("2026-01-31")),
+        compare("o", "at", .Ge, .DateTime("2026-01-31T10:20:30")), .Any { items: [] },
+    ]
+    let source = external_source(plain_table("db]o", "orders", "o"), filters)
+    source.server.connector = .SqlServer
+    let statement = Statement.new(source)
+    let found = convert(statement.dialect(), statement.column(source.columns[0].source)?, .ZonedTimestamp, [.DateTime])?
+    let columns: Vec<Projection> = [Projection { name: "Id", sql: found.sql, physical: found.physical }]
+    assert statement.select(columns, 11)?
+        == "SELECT TOP (11) CAST(SWITCHOFFSET(t0.[i\"d], 0) AS datetime2(6)) AS c0 FROM [db]]o].[orders] AS t0 WHERE t0.[name] >= N'O''Neil\\' AND t0.[active] >= CAST(1 AS bit) AND t0.[day] >= CAST('2026-01-31' AS date) AND t0.[at] >= CAST('2026-01-31T10:20:30' AS datetime2) AND (1 = 0)"
+    source.filters = [compare("o", "name", .Eq, .Text("a\nb"))]
+    assert (try Statement.new(source).probe()).is_err()
+}
+
+test "custom sql cannot leave its parentheses" {
+    for accepted in [
+        "SELECT 1 AS a", "SELECT (1) AS [a)], ')' AS b, 'it''s (' AS c -- )\n FROM t", "SELECT \")\" FROM t WHERE x IN (SELECT ')')",
+        "SELECT 1 /* a ) /* ' */ [ */ AS a",
+    ] { assert closes_its_parentheses(accepted, .SqlServer) }
+    for bad in [
+        "SELECT 1 AS a) AS t DROP TABLE x SELECT * FROM (SELECT 1 AS a", "SELECT 1 -- \r) AS t DROP TABLE x --\n",
+        "SELECT 1 /* ' */ ) AS t DROP TABLE x --'", "SELECT 1 /* a /* b */", "SELECT 'a", "SELECT [a", "SELECT (1",
+        "SELECT 1 -- \u{2028}) AS t", "SELECT 1 -- \u{85}) AS t",
+    ] { assert !closes_its_parentheses(bad, .SqlServer) }
+    for accepted in [
+        "SELECT a[1], ')' AS b FROM t", "SELECT regexp_replace(a, '\\d+', '') FROM t -- )\r\n WHERE (b = 1)",
+        "SELECT $$$$ ) $$$$, $$x$$ $$$$ ) $$x$$, a$$1 FROM t", "SELECT E'\\' )', \")\" /* ) /* ' */ */ FROM t",
+    ] { assert closes_its_parentheses(accepted, .Postgres) }
+    for bad in [
+        "SELECT 1) AS t, (SELECT 2", "SELECT a[1 ) AS t, (SELECT 2]", "SELECT E'\\'' ) AS t, (SELECT '1'", "SELECT '\\' ) AS t, (SELECT '1'",
+        "SELECT $$a$$ ' $$a$$ ) AS t, (SELECT $$b$$ ' $$b$$", "SELECT $$a$$ )", "SELECT 1 -- \r) AS t, (SELECT 2",
+    ] { assert !closes_its_parentheses(bad, .Postgres) }
+}
+
+test "loads stop at the first row over a limit" {
+    let limits = LoadLimits { max_rows: 6000, max_bytes: 41943040, max_millis: 1000 }
+    let wide = new_meter(limits)
+    assert page_is_full(mut wide, 1, PAGE_BYTES)?
+    assert !page_is_full(mut wide, 1, 10)?
+    let over = try page_is_full(mut wide, 1, limits.max_bytes)
+    assert over is .Err(problem) && problem.status == 413
+    let long = new_meter(limits)
+    let pages: u64 = 0
+    for _ in 0..limits.max_rows { if page_is_full(mut long, 2, 0)? { pages += 1 } }
+    assert pages == 1
+    assert (try page_is_full(mut long, 2, 0)).is_err()
+    let standard = LoadLimits.standard()
+    assert standard.max_rows == 1000000 && standard.max_bytes == 536870912 && standard.max_millis == 120000
+}
+
+test "projections skip what the report cannot use" {
+    let source = external_source(plain_table("", "t", "t"), [])
+    let statement = Statement.new(source)
+    let short = try projections(source, statement, [])
+    assert short is .Err(gap) && gap.code == "SOURCE_READ_ERROR" && gap.status == 502
+    let none = try projections(source, statement, [.Unsupported])
+    assert none is .Err(problem) && problem.code == "EXTERNAL_SOURCE_INCOMPATIBLE"
+    let second = source.columns[0].clone()
+    second.name = "Raw"
+    source.columns.push(second)
+    let both = projections(source, statement, [.Timestamp, .Unsupported])?
+    assert both.columns.len() == 1 && both.skipped[0].name == "Raw" && both.skipped[0].reason == "its type is not supported"
+    assert projected_field(both.columns[0]).time_unit == .Some(.Us)
+}
+
+test "sqlstates never expose the server message" {
+    assert code_problem("57014").code == "TABULAR_BUDGET_EXCEEDED" && code_problem("28P01").code == "EXTERNAL_SOURCE_LOGIN_FAILED"
+    assert code_problem("28000").code == "EXTERNAL_SOURCE_LOGIN_FAILED" && code_problem("42501").code == "EXTERNAL_SOURCE_FORBIDDEN"
+    for code in ["42P01", "42703", "3F000", "3D000"] { assert code_problem(code).code == "EXTERNAL_SOURCE_CHANGED" }
+    assert code_problem("22012").code == "EXTERNAL_SOURCE_INVALID"
+}
+
+test "result types follow the database" {
+    assert built_in_type(NUMERIC_OID, 655366) == .Some(.Numeric { scale: .Some(2) }) && built_in_type(NUMERIC_OID, -1) == .Some(.Numeric { scale: .None })
+    assert numeric_scale(4 + 2047) is .None && built_in_type(UUID_OID, -1) == .Some(.Named) && built_in_type(17, -1) is .None
+}
+
+test "unread connectors answer unavailable" {
+    let source = external_source(plain_table("", "t", "t"), [])
+    let endpoint = Endpoint { address: std.sys.IpAddr.parse("127.0.0.1")?, encrypted: true }
+    let login = Login { username: "u", password: "p" }
+    provide { SqlServerReader.Unavailable, std.sys.Host } {
+        for connector in [dv.store_platform.SourceConnector.MySql, dv.store_platform.SourceConnector.SqlServer] {
+            source.server.connector = connector
+            let checked = try check_external_source(source, endpoint, login, LoadLimits.standard())
+            assert checked is .Err(problem) && problem.code == "EXTERNAL_CONNECTOR_UNAVAILABLE" && problem.status == 422
+            let loaded = try load_external_source("t", source, endpoint, login, LoadLimits.standard(), || -> bool { false })
+            assert loaded is .Err(other) && other.message == "This database cannot be read yet."
+        }
+    }
+}

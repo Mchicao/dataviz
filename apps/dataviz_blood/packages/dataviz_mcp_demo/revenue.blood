@@ -1,0 +1,382 @@
+namespace dv.dataviz_mcp_demo
+
+priv struct SourceView {
+    size: u64
+    fields: Vec<std.json.Value>
+    digest: str
+}
+
+priv struct View {
+    fields: Vec<std.json.Value>
+    size: u64
+    count: u64
+    resolution: f64
+}
+
+priv struct Share<T> {
+    value: T
+    weight: f64
+}
+
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    let .Number { value: held } = value else { return .None }
+    let found = (try std.num.parse_f64(held.text)).ok()?
+    if std.f64.is_finite(found) { .Some(found) } else { .None }
+}
+
+priv fn share(value: std.json.Value) -> Option<f64> {
+    let found = number_of(value)?
+    if found >= 0.0 && found <= 1.0 { .Some(found) } else { .None }
+}
+
+priv fn list_at(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let found = dv.dataviz_mcp.member(value, key)
+    if found.is_array() { .Some(dv.dataviz_mcp.items_of(found)) } else { .None }
+}
+
+priv fn validate_field(field: std.json.Value) -> Option<()> {
+    if dv.dataviz_mcp.has(field, "null_share") { let _ = share(dv.dataviz_mcp.member(field, "null_share"))? }
+    for key in ["sign_shares", "magnitude_shares"] {
+        if !dv.dataviz_mcp.has(field, key) { continue }
+        let weights = dv.dataviz_mcp.member(field, key)
+        if !weights.is_object() { return .None }
+        for name in dv.dataviz_mcp.keys_of(weights) { let _ = share(dv.dataviz_mcp.member(weights, name))? }
+    }
+    if dv.dataviz_mcp.has(field, "largest_category_shares") {
+        for weight in list_at(field, "largest_category_shares")? { let _ = share(weight)? }
+    }
+    .Some(())
+}
+
+priv fn validate_table(table: std.json.Value) -> Option<()> {
+    let names = std.BTreeMap.new<str, bool>()
+    for column in list_at(table, "columns")? {
+        let name = dv.dataviz_mcp.text_member(column, "name")?
+        if names.contains(name) { return .None }
+        names.insert(name, true)
+    }
+    let seen = std.BTreeMap.new<str, bool>()
+    for field in list_at(table, "profiles")? {
+        let name = dv.dataviz_mcp.text_member(field, "field")?
+        if !names.contains(name) || seen.contains(name) { return .None }
+        seen.insert(name, true)
+        validate_field(field)?
+    }
+    .Some(())
+}
+
+priv fn add_metadata_hashes(profile: std.json.Value, mut hashes: Vec<str>) -> Option<()> {
+    if !dv.dataviz_mcp.has(profile, "metadata_profile") { return .Some(()) }
+    let metadata = dv.dataviz_mcp.member(profile, "metadata_profile")
+    if !metadata.is_object() { return .None }
+    for key in ["tableau", "pbix"] {
+        if !dv.dataviz_mcp.has(metadata, key) { continue }
+        for item in list_at(metadata, key)? { hashes.push(hash_text(dv.dataviz_mcp.member(item, "sha256"))?) }
+    }
+    .Some(())
+}
+
+priv fn source_views(extracts: Vec<std.json.Value>) -> Option<std.BTreeMap<str, SourceView>> {
+    let views = std.BTreeMap.new<str, SourceView>()
+    let indices = std.BTreeMap.new<u64, bool>()
+    for extract in extracts {
+        let index = dv.dataviz_mcp.u64_member(extract, "extract_index")?
+        let tables = list_at(extract, "tables")?
+        if index >= 10000 || indices.contains(index) || tables.is_empty() || tables.len() > 128 { return .None }
+        indices.insert(index, true)
+        let digest = hash_text(dv.dataviz_mcp.member(extract, "extract_sha256"))?
+        for i in 0..tables.len() {
+            validate_table(tables[i])?
+            let base = "view_${padded(index, 2)}"
+            let name = if tables.len() == 1 { base } else { "${base}_${padded(i, 2)}" }
+            let size = dv.dataviz_mcp.u64_member(tables[i], "row_count")?
+            views.insert(name, SourceView { size, fields: list_at(tables[i], "profiles")?, digest: digest.clone() })
+        }
+    }
+    .Some(views)
+}
+
+pub fn generate_revenue(template: std.json.Value, profile: std.json.Value, seed: u32, total: u64) -> Option<Section> {
+    let source = dv.dataviz_mcp.member(profile, "aggregate_profile")
+    let resolution = share(dv.dataviz_mcp.member(source, "shares_rounded_to"))?
+    let extracts = list_at(source, "extracts")?
+    if resolution == 0.0 || resolution > 0.25 || dv.dataviz_mcp.u64_member(source, "minimum_group_size")? < 20 { return .None }
+    if extracts.is_empty() || extracts.len() > 128 { return .None }
+    let hashes: Vec<str> = [hash_text(dv.dataviz_mcp.member(source, "source_sha256"))?]
+    add_metadata_hashes(profile, mut hashes)?
+    let views = source_views(extracts)?
+    let weights: Vec<f64> = []
+    for (_, view) in views.entries_cloned() {
+        if view.size > 0 { weights.push(view.size.to_f64()) }
+    }
+    if weights.is_empty() || weights.len() > total { return .None }
+    let counts = allocate(weights, total, 20)
+    let next: u64 = 0
+    let sources = dv.dataviz_mcp.Record.new()
+    let tables: Vec<Table> = []
+    let rng = Random.new(seed)
+    for (name, held) in views.entries_cloned() {
+        let count: u64 = 0
+        if held.size > 0 {
+            count = counts[next]
+            next += 1
+        }
+        sources.put(name, dv.dataviz_mcp.text(held.digest))
+        let view = View { fields: held.fields.clone(), size: held.size, count, resolution }
+        tables.push(Table { name: name.clone(), rows: view.rows(name, seed, mut rng)? })
+    }
+    let provenance = dv.dataviz_mcp.with_member(dv.dataviz_mcp.member(template, "provenance"), "view_sources", sources.finish())
+    .Some(Section { template: dv.dataviz_mcp.with_member(template, "provenance", provenance), hashes: sorted_unique(hashes), tables })
+}
+
+priv fn missing_share(field: std.json.Value) -> f64 { number_of(dv.dataviz_mcp.member(field, "null_share")) ?? 0.0 }
+
+priv fn power_of_ten(exponent: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..exponent { out *= 10 }
+    out
+}
+
+priv fn digit_of(content: str) -> Option<u64> {
+    if content.len() != 1 || content.byte(0) < '0' || content.byte(0) > '9' { return .None }
+    .Some((content.byte(0) - '0').to_u64())
+}
+
+priv fn band(key: str) -> Option<(u64, u64)> {
+    match key {
+        "abs_below_1e1" | "abs_1e0_to_1e1" => .Some((1, 9)),
+        "abs_1e9_plus" => .Some((1000000000, 9999999999)),
+        _ => {
+            if !key.starts_with("abs_1e") { return .None }
+            let (first, second) = dv.dataviz_mcp.cut_first(key[6..].clone(), "_to_1e")?
+            let low = digit_of(first)?
+            let high = digit_of(second)?
+            if low == 0 || low >= high { return .None }
+            .Some((power_of_ten(low), power_of_ten(high) - 1))
+        }
+    }
+}
+
+priv fn View.field(view: View, role: str, tokens: Vec<str>) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let least = 0.0
+    for field in view.fields {
+        if (dv.dataviz_mcp.text_member(field, "role") ?? "") != role { continue }
+        if role == "date_candidate" && (list_at(field, "supported_month_span") ?? []).is_empty() { continue }
+        if !tokens.is_empty() {
+            let name = plain_lower(dv.dataviz_mcp.text_member(field, "field") ?? "")
+            let named = false
+            for token in tokens { named = named || name.contains(token) }
+            if !named { continue }
+        }
+        let absent = missing_share(field)
+        if best.is_none() || absent < least {
+            best = .Some(field.clone())
+            least = absent
+        }
+    }
+    best
+}
+
+priv fn View.present(view: View, field: std.json.Value, supported: bool) -> u64 {
+    let absent = missing_share(field)
+    let fraction = if supported && absent == 1.0 { 1.0 - view.resolution / 2.0 } else { absent }
+    let kept = view.count - std.f64.round_ties_even(fraction * view.count.to_f64()).to_u64()
+    if supported && view.count > 0 { std.num.max<u64>(kept, 1) } else { kept }
+}
+
+priv fn View.distribution<T: std.Clone>(view: View, weights: Vec<Share<T>>, amount: u64, mut rng: Random) -> Vec<T> {
+    let normalized: Vec<f64> = []
+    for entry in weights { normalized.push(std.f64.max(entry.weight, view.resolution / 2.0)) }
+    let counts = allocate(normalized, amount, 1)
+    let values: Vec<T> = []
+    for i in 0..weights.len() {
+        for _ in 0..counts[i] { values.push(weights[i].value.clone()) }
+    }
+    shuffle(mut values, mut rng)
+    values
+}
+
+priv fn View.blank(view: View) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    view.fill(mut out)
+    out
+}
+
+priv fn View.fill(view: View, mut values: Vec<std.json.Value>) {
+    while values.len() < view.count { values.push(.Null) }
+}
+
+priv fn View.categories(view: View, tokens: Vec<str>, prefix: str, mut rng: Random) -> Option<Vec<std.json.Value>> {
+    let .Some(field) = view.field("category", tokens) else { return .Some(view.blank()) }
+    let categories: u64 = 0
+    if dv.dataviz_mcp.has(field, "categories_at_least_20") { categories = dv.dataviz_mcp.u64_member(field, "categories_at_least_20")? }
+    if categories > 100000 { return .None }
+    if categories == 0 { return .Some(view.blank()) }
+    let amount = view.present(field, true)
+    let size = std.num.min<u64>(categories, std.num.max<u64>(amount, 1))
+    let shares: Vec<f64> = []
+    let known = 0.0
+    for raw in list_at(field, "largest_category_shares") ?? [] {
+        if shares.len() == size { break }
+        let weight = share(raw)?
+        known += weight
+        shares.push(weight)
+    }
+    let tail = std.f64.max(1.0 - known, view.resolution / 2.0) / std.num.max<u64>(size - shares.len(), 1).to_f64()
+    while shares.len() < size { shares.push(tail) }
+    let weights: Vec<Share<std.json.Value>> = []
+    for i in 0..size { weights.push(Share { value: dv.dataviz_mcp.text("$prefix-${padded(i + 1, 2)}"), weight: shares[i] }) }
+    let values = view.distribution(weights, amount, mut rng)
+    view.fill(mut values)
+    shuffle(mut values, mut rng)
+    .Some(values)
+}
+
+priv fn sign_weights(field: std.json.Value, magnitudes: std.json.Value) -> Option<Vec<Share<i64>>> {
+    let declared = dv.dataviz_mcp.member(field, "sign_shares")
+    let out: Vec<Share<i64>> = []
+    if declared.is_object() && declared.len() > 0 {
+        for key in dv.dataviz_mcp.keys_of(declared) {
+            let sign: i64 = match key {
+                "positive" => 1,
+                "negative" => -1,
+                "zero" => 0,
+                _ => return .None,
+            }
+            out.push(Share { value: sign, weight: share(dv.dataviz_mcp.member(declared, key))? })
+        }
+        return .Some(out)
+    }
+    out.push(Share { value: 1, weight: 1.0 })
+    if dv.dataviz_mcp.has(magnitudes, "zero") { out.push(Share { value: 0, weight: share(dv.dataviz_mcp.member(magnitudes, "zero"))? }) }
+    .Some(out)
+}
+
+priv fn View.amounts(view: View, mut rng: Random) -> Option<Vec<std.json.Value>> {
+    let .Some(field) = view.field("financial_amount", []) else { return .Some(view.blank()) }
+    let magnitudes = dv.dataviz_mcp.member(field, "magnitude_shares")
+    if !magnitudes.is_object() || magnitudes.len() == 0 { return .Some(view.blank()) }
+    let ranges: Vec<Share<(u64, u64)>> = []
+    for key in dv.dataviz_mcp.keys_of(magnitudes) {
+        if key != "zero" { ranges.push(Share { value: band(key)?, weight: share(dv.dataviz_mcp.member(magnitudes, key))? }) }
+    }
+    let signs = view.distribution(sign_weights(field, magnitudes)?, view.present(field, true), mut rng)
+    let nonzero: u64 = 0
+    for sign in signs {
+        if sign != 0 { nonzero += 1 }
+    }
+    let bands = view.distribution(ranges, nonzero, mut rng)
+    let used: u64 = 0
+    let amounts: Vec<std.json.Value> = []
+    for sign in signs {
+        if sign == 0 {
+            amounts.push(whole(0))
+            continue
+        }
+        if used >= bands.len() { return .None }
+        let (low, high) = bands[used]
+        used += 1
+        let step = std.num.max<u64>(low / 100, 1)
+        let amount = (low + rng.below_wide(high - low + 1)) / step * step
+        amounts.push(std.json.Value.from_i64(sign * amount.to_i64()))
+    }
+    view.fill(mut amounts)
+    shuffle(mut amounts, mut rng)
+    .Some(amounts)
+}
+
+priv fn View.episodes(view: View, name: str, seed: u32, mut rng: Random) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if view.field("episode_identifier", []) is .Some(field) {
+        let distinct = dv.dataviz_mcp.member(field, "distinct_rounded_20")
+        let amount = view.present(field, (distinct.as_str() ?? "") != "suppressed")
+        let known = std.f64.max(view.size.to_f64() * (1.0 - missing_share(field)), 1.0)
+        let ratio = (dv.dataviz_mcp.whole_u64(distinct) ?? 0).to_f64() / known
+        let pool = std.num.max<u64>(std.f64.round_ties_even(amount.to_f64() * std.f64.min(ratio, 1.0)).to_u64(), 1)
+        if dv.dataviz_mcp.member(field, "unique_among_non_null").as_bool() == .Some(false) && amount > 1 { pool = std.num.min<u64>(pool, amount - 1) }
+        for i in 0..amount { out.push(dv.dataviz_mcp.text("E-${hex_word(seed)}-$name-${padded(i % pool, 5)}")) }
+    }
+    view.fill(mut out)
+    shuffle(mut out, mut rng)
+    out
+}
+
+priv fn digits_from(content: str, mut at: u64, most: u64) -> Option<i64> {
+    let start = at
+    let out: i64 = 0
+    while at < content.len() && at - start < most && std.text.is_ascii_digit(content.byte(at)) {
+        if out > 99999999 { return .None }
+        out = out * 10 + (content.byte(at) - '0').to_i64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(out) }
+}
+
+priv fn skip_spaces(content: str, mut at: u64) {
+    while at < content.len() && (content.byte(at) == ' ' || content.byte(at) >= 9 && content.byte(at) <= 13) { at += 1 }
+}
+
+priv fn month_start(value: std.json.Value) -> Option<i64> {
+    let content = value.as_str()?
+    let at: u64 = 0
+    skip_spaces(content, mut at)
+    let signed = at < content.len() && (content.byte(at) == '+' || content.byte(at) == '-')
+    let negative = signed && content.byte(at) == '-'
+    if signed { at += 1 }
+    let year = digits_from(content, mut at, if signed { content.len() } else { 4 })?
+    if negative { year = 0 - year }
+    if at >= content.len() || content.byte(at) != '-' { return .None }
+    at += 1
+    skip_spaces(content, mut at)
+    let month = digits_from(content, mut at, 2)?
+    if at != content.len() || month < 1 || month > 12 || year < -262143 || year > 262142 { return .None }
+    let day = (try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(1))).ok()?
+    .Some(std.time.days_from_civil(day))
+}
+
+priv fn View.ages(view: View, mut rng: Random) -> Option<Vec<Option<u32>>> {
+    let ages: Vec<Option<u32>> = []
+    let .Some(field) = view.field("date_candidate", []) else {
+        for _ in 0..view.count { ages.push(.None) }
+        return .Some(ages)
+    }
+    let span = list_at(field, "supported_month_span")?
+    if span.len() != 2 { return .None }
+    let last = month_start(span[1])?
+    let days = last - month_start(span[0])?
+    if days < 0 || days > 73000 { return .None }
+    let known = view.present(field, true)
+    for i in 0..view.count { ages.push(if i < known { .Some(rng.below(days.to_u32() + 31)) } else { .None }) }
+    shuffle(mut ages, mut rng)
+    .Some(ages)
+}
+
+priv fn View.rows(view: View, name: str, seed: u32, mut rng: Random) -> Option<Vec<Vec<std.json.Value>>> {
+    let amount = view.amounts(mut rng)?
+    let clinics = view.categories(["centro", "clinic"], "CLINIC", mut rng)?
+    let companies = view.categories(["sociedad", "company"], "COMPANY", mut rng)?
+    let documents = view.categories(["clase_documento", "document"], "DOCUMENT", mut rng)?
+    let customers = view.categories(["tipo_cliente", "customer"], "CUSTOMER", mut rng)?
+    let status = view.categories(["estatus", "status"], "STATUS", mut rng)?
+    let episodes = view.episodes(name, seed, mut rng)
+    let ages = view.ages(mut rng)?
+    let out: Vec<Vec<std.json.Value>> = []
+    for i in 0..view.count {
+        let date: std.json.Value = .Null
+        if ages[i] is .Some(days) { date = dv.dataviz_mcp.text(date_text(std.time.add_days(epoch(), 0 - days.to_i64()))) }
+        out.push([
+            dv.dataviz_mcp.text("F-${hex_word(seed)}-$name-${padded(i, 6)}"),
+            episodes[i].clone(),
+            if clinics[i].is_null() { dv.dataviz_mcp.text("CLINIC-UNASSIGNED") } else { clinics[i].clone() },
+            companies[i].clone(),
+            documents[i].clone(),
+            customers[i].clone(),
+            status[i].clone(),
+            date,
+            scaled(ages[i], 1),
+            amount[i].clone(),
+        ])
+    }
+    .Some(out)
+}

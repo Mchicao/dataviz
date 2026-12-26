@@ -7,6 +7,10 @@ use crate::query::{Binding, Cond, Interaction, Lookup, VisualView, snapshot};
 use crate::request::{Node, Request};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
+mod visibility;
+mod visuals;
+use visibility::{Toggles, Trigger, actions, authored_hidden, page_id, toggles};
+use visuals::{deneb, readable_title, shape, source_role};
 
 pub struct Output {
     pub presentation: Value,
@@ -15,7 +19,19 @@ pub struct Output {
     pub notes: Vec<String>,
 }
 
-const PBIR_VISUAL_KIND: [(&str, &str); 41] = [
+const PBIR_VISUAL_KIND: [(&str, &str); 54] = [
+    ("multiRowCard", "multi_row_card"),
+    ("shape", "shape"),
+    ("basicShape", "shape"),
+    ("listSlicer", "slicer"),
+    ("textSlicer", "slicer"),
+    ("aiNarratives", "text_box"),
+    ("pageNavigator", "custom_visual"),
+    ("bookmarkNavigator", "custom_visual"),
+    ("scorecard", "custom_visual"),
+    ("rdlVisual", "custom_visual"),
+    ("pythonVisual", "custom_visual"),
+    ("scriptVisual", "custom_visual"),
     ("decompositionTreeVisual", "decomposition_tree"),
     ("keyDriversVisual", "key_influencers"),
     ("qnaVisual", "qna"),
@@ -32,7 +48,7 @@ const PBIR_VISUAL_KIND: [(&str, &str); 41] = [
     ("ribbonChart", "ribbon"),
     ("areaChart", "area"),
     ("stackedAreaChart", "stacked_area"),
-    ("hundredPercentStackedAreaChart", "area"),
+    ("hundredPercentStackedAreaChart", "percent_stacked_area"),
     ("pieChart", "pie"),
     ("donutChart", "donut"),
     ("treemap", "treemap"),
@@ -55,11 +71,31 @@ const PBIR_VISUAL_KIND: [(&str, &str); 41] = [
     ("shapeMap", "map"),
     ("textbox", "text_box"),
     ("text", "text_box"),
-    ("image", "text_box"),
+    ("image", "image"),
     ("slicer", "slicer"),
+    ("advancedSlicerVisual", "slicer"),
 ];
 
-const KIND_TO_INTENT: [(&str, &str); 25] = [
+const KIND_TO_INTENT: [(&str, &str); 44] = [
+    ("percent_stacked_area", "percent_stacked_area"),
+    ("multi_row_card", "multi_row_card"),
+    ("shape", "shape"),
+    ("circle_view", "circle_view"),
+    ("density", "density"),
+    ("radar", "radar"),
+    ("sankey", "sankey"),
+    ("word_cloud", "word_cloud"),
+    ("sunburst", "sunburst"),
+    ("polygon", "polygon"),
+    ("bullet", "bullet"),
+    ("box_plot", "box_plot"),
+    ("gantt", "gantt"),
+    ("heatmap", "heatmap"),
+    ("histogram", "histogram"),
+    ("lollipop", "lollipop"),
+    ("packed_bubbles", "packed_bubbles"),
+    ("pareto", "pareto"),
+    ("image", "image"),
     ("bar", "bar"),
     ("stacked_bar", "stacked_bar"),
     ("percent_stacked_bar", "percent_stacked_bar"),
@@ -113,11 +149,18 @@ const PROJECTION_ROLE: [(&str, &str); 27] = [
     ("y2", "comparison_metric"),
     ("table", "value"),
     ("analyze", "value"),
-    ("target", "value"),
+    ("target", "target_metric"),
     ("explainby", "x_axis"),
 ];
 
-const FIELD_ROLES: [&str; 12] = [
+const FIELD_ROLES: [&str; 19] = [
+    "target_metric",
+    "detail",
+    "path",
+    "small_multiple",
+    "play",
+    "min",
+    "max",
     "x_axis",
     "y_axis",
     "value",
@@ -153,9 +196,53 @@ fn is_bar(kind: &str) -> bool {
     matches!(kind, "bar" | "stacked_bar" | "percent_stacked_bar")
 }
 
+fn family(name: &str) -> Option<&'static str> {
+    let token = name.to_ascii_lowercase();
+    [
+        ("sankey", "sankey"),
+        ("wordcloud", "word_cloud"),
+        ("radar", "radar"),
+        ("sunburst", "sunburst"),
+        ("histogram", "histogram"),
+        ("boxandwhisker", "box_plot"),
+        ("boxwhisker", "box_plot"),
+        ("boxplot", "box_plot"),
+        ("bullet", "bullet"),
+        ("gantt", "gantt"),
+        ("chiclet", "slicer"),
+        ("timeline", "slicer"),
+        ("hierarchyslicer", "slicer"),
+        ("textfilter", "slicer"),
+        ("tornado", "bar"),
+        ("chord", "sankey"),
+        ("aster", "donut"),
+        ("donut", "donut"),
+        ("waterfall", "waterfall"),
+        ("zebrabiwaterfall", "waterfall"),
+        ("zebrawaterfall", "waterfall"),
+        ("zebrabicharts", "waterfall"),
+        ("pulse", "line"),
+        ("playaxis", "slicer"),
+        ("infographic", "column"),
+        ("tableheatmap", "heatmap"),
+        ("dualkpi", "multi_row_card"),
+        ("lineargauge", "gauge"),
+        ("dotplot", "lollipop"),
+        ("synopticpanel", "heatmap"),
+        ("cardbrowser", "multi_row_card"),
+        ("powerapps", "custom_visual"),
+        ("powerautomate", "custom_visual"),
+        ("flowvisual", "custom_visual"),
+        ("deneb", "custom_visual"),
+        ("betadeneb", "custom_visual"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| token.starts_with(prefix).then_some(kind))
+}
+
 fn visual_kind(visual_type: &str) -> String {
     let token = strip(visual_type);
-    match lookup_pair(&PBIR_VISUAL_KIND, token) {
+    match lookup_pair(&PBIR_VISUAL_KIND, token).or_else(|| family(token)) {
         Some(kind) => kind.to_owned(),
         None if token.is_empty() => "custom_visual".to_owned(),
         None => token.to_owned(),
@@ -247,6 +334,13 @@ fn visual_query(raw: Option<&Value>) -> Option<&Map<String, Value>> {
         .as_object()
 }
 
+fn has_explicit_sort(definition: &Value) -> bool {
+    !(definition.is_null()
+        || definition.as_object().is_some_and(|map| {
+            map.len() == 1 && map.get("isDefaultSort") == Some(&Value::Bool(true))
+        }))
+}
+
 fn projection_items(bucket: &Value, strict: bool) -> Res<&[Value]> {
     let Some(bucket) = bucket.as_object() else {
         return if strict {
@@ -286,6 +380,28 @@ fn query_state_fields(raw: Option<&Value>) -> Res<Vec<Option<&Value>>> {
         }
     }
     Ok(fields)
+}
+
+fn sorted_column(field: &Value) -> Option<(&str, &str)> {
+    let mut field = field;
+    if let Some(aggregated) = field.get("Aggregation") {
+        field = &aggregated["Expression"];
+    }
+    let body = field.get("Column").or_else(|| field.get("Measure"))?;
+    Some((
+        body["Expression"]["SourceRef"]["Entity"].as_str()?,
+        body["Property"].as_str()?,
+    ))
+}
+
+fn is_not_shown(field: &Value, shown: &[Option<&Value>]) -> bool {
+    sorted_column(field).is_some_and(|sorted| {
+        shown.iter().all(|other| {
+            other
+                .and_then(sorted_column)
+                .is_some_and(|other| other != sorted)
+        })
+    })
 }
 
 const PBIR_AGGREGATES: [&str; 6] = ["sum", "avg", "count_distinct", "min", "max", "count"];
@@ -372,7 +488,7 @@ fn pbir_reference(field: &Value, tokens: &Tokens) -> Res<String> {
     };
     Ok(format!(
         "field:{}",
-        tokens.resolve(entity, name, aggregated)?
+        tokens.resolve(entity, name, aggregated || kind == "Column")?
     ))
 }
 
@@ -424,6 +540,67 @@ fn group_ref_targets(raw: Option<&Value>) -> Res<Vec<Option<(String, String)>>> 
 
 fn projection_role(role: &str, kind: &str) -> Option<&'static str> {
     match role {
+        "target" if kind == "key_influencers" => Some("value"),
+        "source" | "from" | "origin" | "category1" | "sourcecategory" if kind == "sankey" => {
+            Some("row")
+        }
+        "destination" | "target" | "to" | "category2" | "destinationcategory"
+            if kind == "sankey" =>
+        {
+            Some("column")
+        }
+        "weight" | "width" | "link" | "count" if kind == "sankey" => Some("value"),
+        "group" | "category" | "categories" | "path" | "levels" | "nodes" | "hierarchy"
+            if kind == "sunburst" =>
+        {
+            Some("row")
+        }
+        "measure" | "values" | "size" | "weight" if kind == "sunburst" => Some("value"),
+        "category" | "word" | "words" | "text" | "group" if kind == "word_cloud" => Some("x_axis"),
+        "frequency" | "count" | "weight" | "size" | "values" if kind == "word_cloud" => {
+            Some("value")
+        }
+        "y" | "measure" | "measures" | "values" if kind == "radar" => Some("value"),
+        "task" | "tasks" | "category" | "parent" if kind == "gantt" => Some("row"),
+        "start" | "startdate" | "date" if kind == "gantt" => Some("x_axis"),
+        "duration" | "length" if kind == "gantt" => Some("size"),
+        "end" | "enddate" if kind == "gantt" => Some("comparison_metric"),
+        "resource" | "legend" if kind == "gantt" => Some("color"),
+        "category" | "rows" | "group" | "source" if kind == "heatmap" => Some("row"),
+        "columns" | "destination" | "series" if kind == "heatmap" => Some("column"),
+        "y" | "measure" | "values" | "value" | "weight" if kind == "heatmap" => Some("color"),
+        "category" | "categories" | "group" if kind == "donut" => Some("color"),
+        "y" | "measure" | "values" | "weight" if kind == "donut" => Some("value"),
+        "values" | "value" | "measure" | "actual"
+            if matches!(
+                kind,
+                "box_plot" | "bullet" | "lollipop" | "column" | "line" | "waterfall"
+            ) =>
+        {
+            Some("y_axis")
+        }
+        "values" | "value" | "measure" if kind == "bar" => Some("x_axis"),
+        "categories" | "group" if kind == "bar" => Some("y_axis"),
+        "field" | "date" | "time" | "hierarchy" | "selection" | "category" | "categories"
+        | "values" | "value" | "data" | "text"
+            if kind == "slicer" =>
+        {
+            Some("filter_target")
+        }
+        "y" | "measure" | "measures" | "fields" if matches!(kind, "card" | "multi_row_card") => {
+            Some("value")
+        }
+        "category" if kind == "scatter" => Some("detail"),
+        "gradient" if kind == "scatter" => Some("tooltip"),
+        "minimum" | "minvalue" | "min" => Some("min"),
+        "maximum" | "maxvalue" | "max" => Some("max"),
+        "targetvalue" | "targetvalues" | "goals" | "goal" => Some("target_metric"),
+        "trend" | "trendaxis" | "categories" | "date" => Some("x_axis"),
+        "breakdown" => Some("series"),
+        "smallmultiple" | "smallmultiples" | "smallmultiplesaxis" => Some("small_multiple"),
+        "play" | "playaxis" => Some("play"),
+        "details" | "detail" => Some("detail"),
+        "dataset" | "measure" | "measures" | "actual" | "weight" | "frequency" => Some("value"),
         "latitude" if kind == "map" => Some("row"),
         "longitude" if kind == "map" => Some("column"),
         "category" | "axis" if is_bar(kind) => Some("y_axis"),
@@ -433,15 +610,33 @@ fn projection_role(role: &str, kind: &str) -> Option<&'static str> {
 }
 
 #[test]
+fn only_a_sort_by_a_field_outside_the_visual_is_dropped() {
+    let column = |entity: &str, name: &str| json!({"Column":{"Expression":{"SourceRef":{"Entity":entity}},"Property":name}});
+    let sum = |field: Value| json!({"Aggregation":{"Expression":field,"Function":0}});
+    let (state, amount) = (column("Geo", "State"), column("Sales", "Amount"));
+    let total = sum(amount.clone());
+    let shown = [Some(&state), Some(&total)];
+    assert!(is_not_shown(&sum(column("Old sales", "Amount")), &shown));
+    assert!(is_not_shown(&column("Geo", "City"), &shown));
+    assert!(!is_not_shown(&amount, &shown));
+    assert!(!is_not_shown(&json!({"GroupRef":{}}), &shown));
+    let level = json!({"HierarchyLevel":{}});
+    assert!(!is_not_shown(&column("Geo", "City"), &[Some(&level)]));
+}
+
+#[test]
 fn combo_line_values_and_native_kinds_keep_their_fidelity() {
     assert_eq!(projection_role("y2", "combo"), Some("comparison_metric"));
     assert_eq!(projection_role("y", "combo"), Some("y_axis"));
+    assert_eq!(projection_role("target", "key_influencers"), Some("value"));
+    assert_eq!(projection_role("gradient", "scatter"), Some("tooltip"));
+    assert_eq!(projection_role("gradient", "bar"), None);
     assert!(FIELD_ROLES.contains(&"comparison_metric"));
     for (visual_type, kind) in [
         ("funnel", "funnel"),
         ("ribbonChart", "ribbon"),
         ("stackedAreaChart", "stacked_area"),
-        ("hundredPercentStackedAreaChart", "area"),
+        ("hundredPercentStackedAreaChart", "percent_stacked_area"),
         ("lineClusteredColumnComboChart", "combo"),
     ] {
         assert_eq!(visual_kind(visual_type), kind);
@@ -465,18 +660,23 @@ struct Geometry {
     width: f64,
     height: f64,
     z_index: String,
+    hidden: bool,
 }
 
 impl Geometry {
     fn to_spec_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "x": float_value(self.x),
             "y": float_value(self.y),
             "width": float_value(self.width),
             "height": float_value(self.height),
             "z_index": int_value(&self.z_index),
             "layout_mode": "tiled"
-        })
+        });
+        if self.hidden {
+            out["visibility"] = json!("hidden");
+        }
+        out
     }
 
     fn to_presentation_json(&self) -> Value {
@@ -492,7 +692,7 @@ impl Geometry {
     }
 }
 
-fn geometry(raw: Option<&Value>) -> Res<Geometry> {
+fn geometry(raw: Option<&Value>, hidden: bool) -> Res<Geometry> {
     let empty = Map::new();
     let mut source = &empty;
     if let Some(Value::Object(raw)) = raw {
@@ -531,6 +731,7 @@ fn geometry(raw: Option<&Value>) -> Res<Geometry> {
         width: number("width")?,
         height: number("height")?,
         z_index,
+        hidden,
     })
 }
 
@@ -563,6 +764,7 @@ fn accessibility() -> Value {
 struct SortKey {
     reference: String,
     direction: &'static str,
+    measure: Option<String>,
 }
 
 #[derive(Clone)]
@@ -589,19 +791,46 @@ const SHARED_FORMAT_KINDS: &[&str] = &[
     "pie",
     "ribbon",
     "scatter",
+    "percent_stacked_area",
+    "multi_row_card",
+    "shape",
+    "circle_view",
+    "density",
+    "radar",
+    "sankey",
+    "word_cloud",
+    "sunburst",
+    "polygon",
     "stacked_area",
     "stacked_bar",
     "stacked_column",
     "table",
     "treemap",
     "waterfall",
+    "map",
+    "gauge",
+    "funnel",
 ];
+
+fn named_format(format: &str) -> String {
+    if format.trim().eq_ignore_ascii_case("whole number") {
+        "0".to_owned()
+    } else {
+        format.to_owned()
+    }
+}
 
 fn visual_format(
     bindings: &[PresBinding],
     kind: &str,
     metric_names: &HashSet<&str>,
 ) -> Option<String> {
+    if kind == "key_influencers" {
+        return bindings
+            .iter()
+            .find(|b| b.role == "value")
+            .and_then(|b| b.format_string.clone());
+    }
     if matches!(kind, "card" | "kpi" | "decomposition_tree") {
         return ["value", "y_axis", "label"].iter().find_map(|role| {
             bindings
@@ -644,6 +873,8 @@ struct PresVisual {
     intent: &'static str,
     title: String,
     geometry: Value,
+    hidden: bool,
+    revealed: bool,
     bindings: Vec<PresBinding>,
     properties: Map<String, Value>,
 }
@@ -654,16 +885,156 @@ struct VisualBindings {
     aggregates: Vec<Option<&'static str>>,
 }
 
+fn role_base(role: &str) -> &str {
+    match role.rsplit_once('_') {
+        Some((base, suffix))
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => role,
+    }
+}
+
+fn stacks_measures(bound: &VisualBindings, axis: &str) -> bool {
+    bound
+        .roles
+        .iter()
+        .enumerate()
+        .filter(|(index, (role, reference))| {
+            role_base(role) == axis
+                && (reference.starts_with("measure:")
+                    || bound.aggregates.get(*index).copied().flatten().is_some())
+        })
+        .count()
+        > 1
+}
+
+fn add_trend_sort(
+    keys: &mut Vec<SortKey>,
+    bound: &VisualBindings,
+    measure: &str,
+    direction: &'static str,
+) {
+    let axis = bound
+        .roles
+        .iter()
+        .find(|(role, reference)| role == "x_axis" && reference.starts_with("field:"));
+    if let Some((_, reference)) = axis
+        && !keys.iter().any(|key| key.reference == *reference)
+    {
+        keys.push(SortKey {
+            reference: reference.clone(),
+            direction,
+            measure: Some(format!("measure:{measure}")),
+        });
+    }
+}
+
+fn style_literal<'a>(raw: &'a Value, object: &str, property: &str) -> Option<&'a str> {
+    raw["pbix_style"][format!("{object}.{property}")]
+        .as_str()
+        .or_else(|| {
+            raw["visual"]["objects"][object][0]["properties"][property]["expr"]["Literal"]["Value"]
+                .as_str()
+        })
+}
+
+fn slicer_style(native: &str, raw: &Value) -> Option<&'static str> {
+    if native == "advancedSlicerVisual" || native.starts_with("ChicletSlicer") {
+        return Some("buttons");
+    }
+    if native == "listSlicer" {
+        return Some("list");
+    }
+    if native != "slicer" {
+        return None;
+    }
+    match style_literal(raw, "data", "mode")? {
+        "'Dropdown'" => Some("dropdown"),
+        "'Between'" | "'Before'" | "'After'" => Some("range"),
+        "'Basic'" if style_literal(raw, "general", "orientation") == Some("1D") => Some("buttons"),
+        "'Basic'" => Some("list"),
+        _ => None,
+    }
+}
+
+fn display_style(native: &str, raw: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    let flag = |object: &str, property: &str| match style_literal(raw, object, property) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
+    if let Some(style) = slicer_style(native, raw) {
+        let single = ["singleSelect", "strictSingleSelect"]
+            .iter()
+            .any(|property| flag("selection", property) == Some(true));
+        let mode = match style {
+            "range" => "range",
+            _ if single => "single",
+            _ => "multi",
+        };
+        out.insert("slicer_style".into(), json!(style));
+        out.insert("selection_mode".into(), json!(mode));
+    }
+    if native == "scatterChart"
+        && let Some(shown) = flag("categoryLabels", "show")
+    {
+        out.insert("show_category_labels".into(), json!(shown));
+    }
+    if matches!(
+        native,
+        "lineStackedColumnComboChart" | "lineClusteredColumnComboChart"
+    ) {
+        let mut axis = Map::new();
+        if let Some(shown) = flag("valueAxis", "secShow") {
+            axis.insert("show".into(), json!(shown));
+        }
+        for (key, property) in [("start", "secStart"), ("end", "secEnd")] {
+            let number = style_literal(raw, "valueAxis", property)
+                .and_then(|text| text.trim_end_matches(['D', 'L', 'M']).parse::<f64>().ok())
+                .filter(|number| number.is_finite());
+            if let Some(number) = number {
+                axis.insert(key.into(), json!(number));
+            }
+        }
+        if !axis.is_empty() {
+            out.insert("second_axis".into(), Value::Object(axis));
+        }
+    }
+    out
+}
+
+fn keeps_blank_rows(raw: &Value) -> bool {
+    ["pbix_blank_groups_omitted", "pbix_empty_items_omitted"]
+        .iter()
+        .any(|key| raw[*key] == true)
+        || raw["visual"]["query"]["queryState"]
+            .as_object()
+            .is_some_and(|roles| roles.values().any(|role| role["showAll"] == true))
+}
+
+fn unsorted_trend(visual: &str) -> String {
+    format!(
+        "{visual}: the trend is sorted by a measure that cannot be converted; the latest period is shown"
+    )
+}
+
 fn pbix_sort_keys(order: &Value, bound: &VisualBindings) -> Option<Vec<SortKey>> {
-    let items = order.as_array().filter(|items| !items.is_empty())?;
+    let items = order.as_array()?;
     let mut keys: Vec<SortKey> = Vec::new();
     for item in items {
-        let index = usize::try_from(item.as_object()?.get("index")?.as_u64()?).ok()?;
         let direction = match item["direction"].as_str()? {
             "asc" => "asc",
             "desc" => "desc",
             _ => return None,
         };
+        if let Some(measure) = item["measure"].as_str() {
+            add_trend_sort(&mut keys, bound, measure, direction);
+            continue;
+        }
+        let index = usize::try_from(item["index"].as_u64()?).ok()?;
         let reference = &bound.roles.get(index)?.1;
         let aggregate = bound.aggregates.get(index).copied().flatten();
         if bound.roles.iter().enumerate().any(|(other, (_, value))| {
@@ -671,12 +1042,16 @@ fn pbix_sort_keys(order: &Value, bound: &VisualBindings) -> Option<Vec<SortKey>>
         }) {
             return None;
         }
-        if keys.iter().any(|key| key.reference == *reference) {
+        if let Some(key) = keys.iter().find(|key| key.reference == *reference) {
+            if key.measure.is_some() {
+                continue;
+            }
             return None;
         }
         keys.push(SortKey {
             reference: reference.clone(),
             direction,
+            measure: None,
         });
     }
     Some(keys)
@@ -689,7 +1064,18 @@ struct Spec {
     title: String,
     roles: Vec<(String, String)>,
     geometry: Geometry,
+    revealed: bool,
     format_string: Option<String>,
+}
+
+impl Spec {
+    fn undrawn(&self) -> bool {
+        self.geometry.hidden && !self.revealed && self.kind != "slicer"
+    }
+
+    fn cross_filters(&self) -> bool {
+        self.kind != "slicer" && !self.undrawn() && !self.roles.is_empty()
+    }
 }
 
 struct Rule {
@@ -711,6 +1097,7 @@ enum Action {
     Navigation {
         kind: &'static str,
         target: Option<String>,
+        parameters: Value,
     },
     Drillthrough {
         target: String,
@@ -747,6 +1134,7 @@ struct Compiler<'a> {
     field_names: HashSet<&'a str>,
     metric_formats: HashMap<String, String>,
     sort_columns: HashMap<String, String>,
+    sortable: HashSet<String>,
     field_expressions: HashMap<(&'a str, &'a str), Option<usize>>,
     blocked: HashMap<String, &'static str>,
     preserved: Vec<Value>,
@@ -780,6 +1168,81 @@ impl<'a> Compiler<'a> {
             pending.extend(arena[index].kids.iter().copied());
         }
         Ok(true)
+    }
+
+    fn sortable_measure(&mut self, name: &str) -> Res<bool> {
+        let request = self.request;
+        let model = &request.model;
+        let mut pending = vec![name];
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let Some(metric) = model.metrics.iter().find(|metric| metric.name == name) else {
+                return Ok(false);
+            };
+            if !self.executable(Some(metric.expr))? {
+                return Ok(false);
+            }
+            let mut nodes = vec![metric.expr];
+            while let Some(index) = nodes.pop() {
+                let node = &model.arena[index];
+                if node.kind == "measure_ref" {
+                    pending.push(&node.name);
+                }
+                nodes.extend(node.kids.iter().copied());
+            }
+        }
+        Ok(true)
+    }
+
+    fn drop_unconverted_tooltips(
+        &mut self,
+        bound: &mut VisualBindings,
+        sort_keys: &[SortKey],
+        visual: &str,
+    ) -> Res<()> {
+        let mut index = 0;
+        while index < bound.roles.len() {
+            let (role, reference) = &bound.roles[index];
+            let measure = reference.strip_prefix("measure:").filter(|_| {
+                role_base(role) == "tooltip"
+                    && !sort_keys.iter().any(|key| key.reference == *reference)
+            });
+            if let Some(measure) = measure
+                && !self.sortable_measure(measure)?
+            {
+                self.notes.push(format!(
+                    "{visual}: the tooltip measure {measure} cannot be converted and is left out"
+                ));
+                bound.roles.remove(index);
+                if index < bound.aggregates.len() {
+                    bound.aggregates.remove(index);
+                }
+                continue;
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn trend_sorts(&mut self, order: &Value, visual: &str) -> Res<Value> {
+        let mut kept = Vec::new();
+        for item in order.as_array().into_iter().flatten() {
+            if let Some(measure) = item["measure"].as_str()
+                && !self.sortable_measure(measure)?
+            {
+                self.notes.push(unsorted_trend(visual));
+                continue;
+            }
+            kept.push(item.clone());
+        }
+        Ok(if order.is_array() {
+            Value::Array(kept)
+        } else {
+            order.clone()
+        })
     }
 
     fn resolve_projection_ref(&self, name: &str) -> Option<String> {
@@ -824,12 +1287,40 @@ impl<'a> Compiler<'a> {
         pairs
     }
 
-    fn pbix_bindings(&self, items: &[Value], kind: &str) -> Option<VisualBindings> {
+    fn pbix_level(&self, item: &Value) -> Option<(&str, &str)> {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let (entity, hierarchy, level) = (
+            text(&item["entity"])?,
+            text(&item["hierarchy"])?,
+            text(&item["property"])?,
+        );
+        let key = match (&item["variation"], text(&item["date_table"])) {
+            (Value::Null, _) => vec![entity, hierarchy, level],
+            (_, Some(table)) => vec![table, hierarchy, level],
+            (variation, None) => vec![
+                entity,
+                text(&variation[0])?,
+                text(&variation[1])?,
+                hierarchy,
+                level,
+            ],
+        };
+        self.tokens
+            .levels
+            .get(&key)?
+            .as_ref()
+            .map(|(entity, column)| (entity.as_str(), column.as_str()))
+    }
+
+    fn pbix_bindings(&self, items: &[Value], kind: &str, raw: &Value) -> Option<VisualBindings> {
         let mut output = VisualBindings::default();
         for item in items {
-            let entity = item["entity"].as_str()?;
-            let name = item["property"].as_str()?;
-            let role = projection_role(&item["role"].as_str()?.to_ascii_lowercase(), kind)?;
+            let (entity, name) = if item["kind"] == "HierarchyLevel" {
+                self.pbix_level(item)?
+            } else {
+                (item["entity"].as_str()?, item["property"].as_str()?)
+            };
+            let role = source_role(&item["role"].as_str()?.to_ascii_lowercase(), kind, raw)?;
             let aggregate = match &item["aggregation"] {
                 Value::Null => None,
                 value => Some(
@@ -842,7 +1333,7 @@ impl<'a> Compiler<'a> {
                 "Measure" if aggregate.is_none() && self.measures.get(name) == Some(&entity) => {
                     format!("measure:{name}")
                 }
-                "Column" => {
+                "Column" | "HierarchyLevel" => {
                     let qualified = format!("{entity}.{name}");
                     let expected = [(entity.to_owned(), name.to_owned())];
                     if self.tokens.shadows.contains(&qualified)
@@ -886,7 +1377,8 @@ impl<'a> Compiler<'a> {
         };
         for (role, reference, aggregate) in pairs {
             let role_name = self.tables.lower(&role)?;
-            let Some(neutral) = projection_role(&role_name, kind) else {
+            let Some(neutral) = source_role(&role_name, kind, node.raw.as_ref().unwrap_or(&NULL))
+            else {
                 self.notes.push(format!(
                     "{label}: projection role {} has no neutral mapping; skipped",
                     self.tables.repr(&role)
@@ -911,7 +1403,11 @@ impl<'a> Compiler<'a> {
                     .roles
                     .iter()
                     .zip(&bound.aggregates)
-                    .any(|((_, existing), op)| existing == &resolved && *op == aggregate)
+                    .any(|((key, existing), op)| {
+                        (key == neutral || key.starts_with(&format!("{neutral}_")))
+                            && existing == &resolved
+                            && *op == aggregate
+                    })
             {
                 add_role(&mut bound.roles, neutral, &resolved);
                 bound.aggregates.push(aggregate);
@@ -926,24 +1422,18 @@ impl<'a> Compiler<'a> {
         bound: &VisualBindings,
         kind: &str,
         label: &str,
-    ) -> Res<Vec<SortKey>> {
-        let Some(definition) = visual_query(raw).and_then(|query| query.get("sortDefinition"))
+    ) -> Res<Option<Vec<SortKey>>> {
+        let Some(definition) = visual_query(raw)
+            .and_then(|query| query.get("sortDefinition"))
+            .filter(|definition| has_explicit_sort(definition))
         else {
             if is_bar(kind) {
                 self.notes.push(format!(
                     "{label}: Power BI implicit sort is unavailable; input order preserved"
                 ));
             }
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
-        if definition.is_null() {
-            if is_bar(kind) {
-                self.notes.push(format!(
-                    "{label}: Power BI implicit sort is unavailable; input order preserved"
-                ));
-            }
-            return Ok(Vec::new());
-        }
         let fields = query_state_fields(raw)?;
         let items = definition
             .as_object()
@@ -977,9 +1467,35 @@ impl<'a> Compiler<'a> {
             let unsupported = format!(
                 "{label}: unsupported PBIR sort preserved in SourceAST; no partial order applied"
             );
+            if direction.is_some_and(|name| matches!(name, "Ascending" | "Descending"))
+                && field.is_some_and(|field| is_not_shown(field, &fields))
+            {
+                if kind == "kpi"
+                    && let Some(field) = field.filter(|field| field.get("Measure").is_some())
+                    && let Some(measure) =
+                        pbir_reference(field, &self.tokens)?.strip_prefix("measure:")
+                {
+                    if !self.sortable_measure(measure)? {
+                        self.notes.push(unsorted_trend(label));
+                        continue;
+                    }
+                    let ascending = direction == Some("Ascending");
+                    add_trend_sort(
+                        &mut keys,
+                        bound,
+                        measure,
+                        if ascending { "asc" } else { "desc" },
+                    );
+                    continue;
+                }
+                self.notes.push(format!(
+                    "{label}: a sort by a field that is not in the visual is not applied"
+                ));
+                continue;
+            }
             if !valid {
                 self.notes.push(unsupported);
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let (Some(field), Some(direction)) = (field, direction) else {
                 return reject("internal_sort_state");
@@ -995,7 +1511,13 @@ impl<'a> Compiler<'a> {
                 .peekable();
             if matched.peek().is_none() || !matched.all(|op| op == aggregate) {
                 self.notes.push(unsupported);
-                return Ok(Vec::new());
+                return Ok(None);
+            }
+            if keys
+                .iter()
+                .any(|key| key.measure.is_some() && key.reference == reference)
+            {
+                continue;
             }
             keys.push(SortKey {
                 reference,
@@ -1004,6 +1526,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     "desc"
                 },
+                measure: None,
             });
         }
         let mut identities: HashSet<(bool, &str)> = HashSet::new();
@@ -1015,9 +1538,9 @@ impl<'a> Compiler<'a> {
             self.notes.push(format!(
                 "{label}: repeated PBIR sort key preserved in SourceAST; no partial order applied"
             ));
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        Ok(keys)
+        Ok(Some(keys))
     }
 
     fn presentation_visual(
@@ -1029,11 +1552,11 @@ impl<'a> Compiler<'a> {
         aggregates: &[Option<&'static str>],
     ) -> Res<PresVisual> {
         let intent = lookup_pair(&KIND_TO_INTENT, &spec.kind).unwrap_or("custom_visual");
-        let sort_by_ref: HashMap<&str, (usize, &'static str)> = if has_query {
+        let mut sort_by_ref: HashMap<&str, (usize, &SortKey)> = if has_query {
             sort_keys
                 .iter()
                 .enumerate()
-                .map(|(index, key)| (key.reference.as_str(), (index, key.direction)))
+                .map(|(index, key)| (key.reference.as_str(), (index, key)))
                 .collect()
         } else {
             HashMap::new()
@@ -1041,6 +1564,22 @@ impl<'a> Compiler<'a> {
         let default_priority = if has_query { sort_keys.len() } else { 0 };
         let mut bindings: Vec<(usize, PresBinding)> = Vec::new();
         let mut hidden_sorts = Map::new();
+        let arranged = has_query && !AI_VISUAL_TYPES.contains(&pbir_type);
+        let groups = |index: usize, reference: &str| {
+            reference.starts_with("field:") && aggregates.get(index).copied().flatten().is_none()
+        };
+        let ranked = |index: usize, reference: &str| {
+            arranged && groups(index, reference) && self.sortable.contains(reference)
+        };
+        let orders_axes = arranged
+            && sort_keys.is_empty()
+            && (spec.kind == "matrix"
+                || spec
+                    .roles
+                    .iter()
+                    .enumerate()
+                    .any(|(index, (_, reference))| ranked(index, reference)));
+        let mut placed: HashSet<&str> = sort_by_ref.keys().copied().collect();
         for (index, (role, reference)) in spec.roles.iter().enumerate() {
             let mut field_role = FIELD_ROLES
                 .iter()
@@ -1062,12 +1601,30 @@ impl<'a> Compiler<'a> {
             if field_name.is_empty() {
                 return Err(value_error("field_name must be a non-empty string"));
             }
-            let (priority, sort_order) = sort_by_ref
-                .get(reference.as_str())
-                .map_or((default_priority, None), |(p, d)| (*p, Some(*d)));
+            let (mut priority, mut sort_order, measure) = sort_by_ref
+                .remove(reference.as_str())
+                .map_or((default_priority, None, None), |(position, key)| {
+                    (position, Some(key.direction), key.measure.as_ref())
+                });
             let binding_id = format!("{}::{role}_{index}", spec.name);
             let aggregation = aggregates.get(index).copied().flatten();
-            if sort_order.is_some()
+            let on_axis = matches!(field_role, "x_axis" | "y_axis" | "row");
+            let documented = has_query
+                && sort_keys.is_empty()
+                && matches!(role.as_str(), "x_axis" | "column")
+                && aggregation.is_none()
+                && self.sort_columns.contains_key(reference);
+            if (documented
+                || ranked(index, reference)
+                || (orders_axes && on_axis && groups(index, reference)))
+                && placed.insert(reference)
+            {
+                sort_order = Some("asc");
+                priority += usize::from(!on_axis);
+            }
+            if let Some(measure) = measure {
+                hidden_sorts.insert(binding_id.clone(), Value::String(measure.clone()));
+            } else if sort_order.is_some()
                 && aggregation.is_none()
                 && let Some(target) = self.sort_columns.get(reference)
             {
@@ -1105,12 +1662,20 @@ impl<'a> Compiler<'a> {
             intent,
             title: spec.title.clone(),
             geometry: spec.geometry.to_presentation_json(),
+            hidden: spec.geometry.hidden,
+            revealed: spec.revealed,
             bindings: bindings.into_iter().map(|(_, binding)| binding).collect(),
             properties,
         })
     }
 
-    fn lower_action(&self, action: &Value, page_ids: &HashSet<String>) -> Result<Action, String> {
+    fn lower_action(
+        &self,
+        action: &Value,
+        page_ids: &HashSet<String>,
+        trigger: Trigger,
+        toggles: &Toggles,
+    ) -> Result<Action, String> {
         if let Some(reason) = action.get("reason").and_then(Value::as_str) {
             return Err(reason.to_owned());
         }
@@ -1123,15 +1688,24 @@ impl<'a> Compiler<'a> {
             Some("back") => Ok(Action::Navigation {
                 kind: "back",
                 target: None,
+                parameters: json!({}),
             }),
             Some("page") if known => Ok(Action::Navigation {
                 kind: "page_nav",
                 target,
+                parameters: json!({}),
             }),
-            Some("bookmark") if target.is_none() || known => Ok(Action::Navigation {
-                kind: "bookmark",
-                target,
-            }),
+            Some("bookmark") if target.is_none() || known => {
+                let mut parameters = toggles.parameters(trigger)?;
+                if let Some(label) = action.get("label").filter(|label| label.is_string()) {
+                    parameters["label"] = label.clone();
+                }
+                Ok(Action::Navigation {
+                    kind: "bookmark",
+                    target,
+                    parameters,
+                })
+            }
             Some("drillthrough") if known => {
                 let mut levels: Vec<String> = Vec::new();
                 let fields = action
@@ -1182,14 +1756,13 @@ impl<'a> Compiler<'a> {
         page: &Node,
         page_id: &str,
         native_to_neutral: &HashMap<String, String>,
-    ) -> Res<(Vec<Rule>, HashSet<String>)> {
+    ) -> Res<Vec<Rule>> {
         let mut rules = Vec::new();
-        let mut configured = HashSet::new();
         let Some(raw) = page.raw.as_ref().and_then(Value::as_object) else {
-            return Ok((rules, configured));
+            return Ok(rules);
         };
         let Some(items) = ci_get(raw, "visualInteractions", self.tables)?.as_array() else {
-            return Ok((rules, configured));
+            return Ok(rules);
         };
         let prefix = format!("page {}", self.tables.repr(page_id));
         for (index, item) in items.iter().enumerate() {
@@ -1205,9 +1778,6 @@ impl<'a> Compiler<'a> {
                 strip(&self.truthy_text(ci_get(item, "target", self.tables)?)?).to_owned();
             let type_token =
                 strip(&self.truthy_text(ci_get(item, "type", self.tables)?)?).to_owned();
-            if !source_native.is_empty() {
-                configured.insert(source_native.clone());
-            }
             if source_native.is_empty() || target_native.is_empty() {
                 self.notes.push(format!(
                     "{prefix}: visualInteraction[{index}] lacks source/target; preserved raw"
@@ -1249,7 +1819,7 @@ impl<'a> Compiler<'a> {
                 behavior,
             });
         }
-        Ok((rules, configured))
+        Ok(rules)
     }
 
     fn filter_conditions(
@@ -1399,6 +1969,9 @@ fn presentation_visual_json(visual: &PresVisual, reason: Option<&str>) -> Value 
         })
         .collect();
     let mut properties = visual.properties.clone();
+    if visual.revealed {
+        properties.insert("shown_by_action".to_owned(), Value::Bool(true));
+    }
     if let Some(reason) = reason {
         properties.insert(
             "query_unavailable_reason".to_owned(),
@@ -1414,7 +1987,7 @@ fn presentation_visual_json(visual: &PresVisual, reason: Option<&str>) -> Value 
         "bindings": bindings,
         "style": theme(),
         "accessibility": accessibility(),
-        "is_visible": true,
+        "is_visible": !visual.hidden,
         "properties": properties
     })
 }
@@ -1470,9 +2043,15 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         metric_formats: model
             .metrics
             .iter()
-            .map(|m| (format!("measure:{}", m.name), m.format_string.clone()))
+            .map(|m| {
+                (
+                    format!("measure:{}", m.name),
+                    named_format(&m.format_string),
+                )
+            })
             .collect(),
         sort_columns: HashMap::new(),
+        sortable: HashSet::new(),
         field_expressions: model
             .entities
             .iter()
@@ -1503,22 +2082,36 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 continue;
             }
             if let Some(sort_by) = &column.sort_by
-                && let Ok(token) = compiler.tokens.binding(&table.name, &column.name)
-                && let Ok(target) = compiler.tokens.binding(&table.name, sort_by)
+                && let Ok(token) = compiler.tokens.resolve(&table.name, &column.name, true)
+                && let Ok(target) = compiler.tokens.resolve(&table.name, sort_by, true)
             {
-                compiler
-                    .sort_columns
-                    .insert(format!("field:{token}"), target);
+                let reference = format!("field:{token}");
+                let known = compiler
+                    .field_expressions
+                    .get(&(table.name.as_str(), sort_by.as_str()))
+                    .copied();
+                if let Some(expr) = known
+                    && (expr.is_none() || compiler.executable(expr)?)
+                {
+                    compiler.sortable.insert(reference.clone());
+                }
+                compiler.sort_columns.insert(reference, target);
             }
             let Some(format) = &column.format else {
                 continue;
             };
-            if let Ok(token) = compiler.tokens.binding(&table.name, &column.name) {
+            if let Ok(token) = compiler.tokens.resolve(&table.name, &column.name, true) {
                 compiler
                     .metric_formats
-                    .insert(format!("field:{token}"), format.clone());
+                    .insert(format!("field:{token}"), named_format(format));
             }
         }
+    }
+    for metric in &model.metrics {
+        compiler
+            .measures
+            .entry(&metric.name)
+            .or_insert(&metric.entity);
     }
     let mut page_indices = Vec::new();
     let mut filter_indices = Vec::new();
@@ -1543,48 +2136,62 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
     let mut subtree_filters: HashSet<usize> = HashSet::new();
     let page_ids: HashSet<String> = page_indices
         .iter()
-        .map(|index| {
-            let page = compiler.node(*index);
-            if page.page_id.is_empty() {
-                page.name.clone()
-            } else {
-                page.page_id.clone()
-            }
-        })
+        .map(|index| page_id(compiler.node(*index)).to_owned())
         .collect();
+    let toggles = toggles(request, &page_indices, compiler.work)?;
     for page_index in &page_indices {
         let page = compiler.node(*page_index);
         compiler.work.tick()?;
-        let page_id = if page.page_id.is_empty() {
-            page.name.clone()
-        } else {
-            page.page_id.clone()
-        };
+        let page_id = page_id(page).to_owned();
         let mut page_visual_names: Vec<String> = Vec::new();
         let mut page_visuals: Vec<PresVisual> = Vec::new();
         let mut page_nodes: Vec<(usize, String, String, usize, Vec<SortKey>)> = Vec::new();
         let mut native_to_neutral: HashMap<String, String> = HashMap::new();
-        for visual_index in compiler.children_of(*page_index, "visual") {
+        let siblings = compiler.children_of(*page_index, "visual");
+        let groups: HashMap<&str, &Value> = siblings
+            .iter()
+            .map(|index| compiler.node(*index))
+            .filter_map(|node| Some((node.visual_id.as_str(), node.raw.as_ref()?)))
+            .collect();
+        for visual_index in siblings {
             let node = compiler.node(visual_index);
             compiler.work.tick()?;
             let pbir_type = node.visual_type.clone();
             let native_id = node.visual_id.clone();
             let visual_name = format!("{page_id}::{native_id}");
             native_to_neutral.insert(native_id.clone(), visual_name.clone());
-            let kind = visual_kind(&pbir_type);
-            if !pbir_type.is_empty() && lookup_pair(&PBIR_VISUAL_KIND, &pbir_type).is_none() {
+            let mut kind = visual_kind(&pbir_type);
+            let raw = node.raw.as_ref();
+            let payload = raw.unwrap_or(&NULL);
+            let unknown = lookup_pair(&PBIR_VISUAL_KIND, &pbir_type).is_none()
+                && family(&pbir_type).is_none();
+            if unknown
+                && (payload["pbix_bindings"].is_array()
+                    || visual_query(raw).is_some()
+                    || node.projections.is_some())
+            {
+                kind = "custom_visual".into();
+            }
+            if !pbir_type.is_empty() && unknown {
                 compiler.notes.push(format!(
                     "{visual_name}: PBIR visualType {} has no direct neutral kind; preserved as an unsupported intent",
                     tables.repr(&pbir_type)
                 ));
             }
-            let raw = node.raw.as_ref();
             let pbix = raw
                 .and_then(|r| r.get("pbix_bindings"))
                 .and_then(Value::as_array);
-            let mut bound = if let Some(items) = pbix {
-                let bound = compiler.pbix_bindings(items, &kind).unwrap_or_default();
+            let mut bound = if matches!(kind.as_str(), "shape" | "text_box") {
+                VisualBindings::default()
+            } else if let Some(items) = pbix {
+                let bound = compiler
+                    .pbix_bindings(items, &kind, payload)
+                    .unwrap_or_default();
                 if bound.roles.is_empty() {
+                    compiler.blocked.insert(
+                        visual_name.clone(),
+                        "PBIX projections unavailable for this model",
+                    );
                     compiler.notes.push(format!(
                         "{visual_name}: PBIX projections unavailable for this model"
                     ));
@@ -1617,11 +2224,48 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 bound.roles.clear();
                 bound.aggregates.clear();
             }
+            if pbir_type == "cardVisual"
+                && bound
+                    .roles
+                    .iter()
+                    .filter(|(k, _)| k == "value" || k.starts_with("value_"))
+                    .count()
+                    > 1
+            {
+                kind = "multi_row_card".into();
+            }
+            let has_legend = bound.roles.iter().any(|(role, reference)| {
+                matches!(role.as_str(), "series" | "color") && reference.starts_with("field:")
+            });
+            match pbir_type.as_str() {
+                "barChart" if has_legend || stacks_measures(&bound, "x_axis") => {
+                    kind = "stacked_bar".into()
+                }
+                "columnChart" if has_legend || stacks_measures(&bound, "y_axis") => {
+                    kind = "stacked_column".into();
+                }
+                _ => {}
+            }
+            let custom = deneb(&pbir_type, payload, &mut bound.roles);
+            if custom.is_some() {
+                kind = "custom_visual".into();
+            }
+            let mut title = node.name.clone();
+            if pbir_type == "aiNarratives" && (title.is_empty() || title == pbir_type) {
+                kind = "custom_visual".into();
+            }
+            if kind == "custom_visual" && (title.is_empty() || title == pbir_type) {
+                title = readable_title(&pbir_type);
+            }
+            if kind == "shape" {
+                title.clear();
+            }
             let sort_keys = if pbix.is_some() {
                 let order = raw.and_then(|r| r.get("pbix_order_by"));
                 match order {
                     Some(order) if !bound.roles.is_empty() => {
-                        pbix_sort_keys(order, &bound).unwrap_or_else(|| {
+                        let order = compiler.trend_sorts(order, &visual_name)?;
+                        pbix_sort_keys(&order, &bound).unwrap_or_else(|| {
                             compiler.notes.push(format!(
                                 "{visual_name}: unsupported PBIX sort preserved in SourceAST; no partial order applied"
                             ));
@@ -1641,18 +2285,17 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     _ => Vec::new(),
                 }
             } else {
-                let keys = compiler.sort_keys(raw, &bound, &kind, &visual_name)?;
-                let has_sort_definition = visual_query(raw)
-                    .and_then(|query| query.get("sortDefinition"))
-                    .is_some_and(|value| !value.is_null());
-                if has_sort_definition && keys.is_empty() {
-                    compiler.blocked.insert(
-                        visual_name.clone(),
-                        "source sort has no exact query translation",
-                    );
-                }
-                keys
+                compiler
+                    .sort_keys(raw, &bound, &kind, &visual_name)?
+                    .unwrap_or_else(|| {
+                        compiler.blocked.insert(
+                            visual_name.clone(),
+                            "source sort has no exact query translation",
+                        );
+                        Vec::new()
+                    })
             };
+            compiler.drop_unconverted_tooltips(&mut bound, &sort_keys, &visual_name)?;
             let VisualBindings { roles, aggregates } = bound;
             let has_query = !roles.is_empty();
             if has_query && model.name.is_empty() {
@@ -1662,9 +2305,10 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 name: visual_name.clone(),
                 kind: kind.clone(),
                 page: page_id.clone(),
-                title: node.name.clone(),
+                title,
                 roles,
-                geometry: geometry(raw)?,
+                geometry: geometry(raw, authored_hidden(payload, &groups))?,
+                revealed: toggles.reveals(&visual_name),
                 format_string: None,
             };
             let mut presentation = compiler.presentation_visual(
@@ -1674,7 +2318,52 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 has_query,
                 &aggregates,
             )?;
+            if kind == "shape" {
+                presentation
+                    .properties
+                    .insert("shape".into(), shape(payload));
+            }
+            if let Some(spec) = custom {
+                presentation
+                    .properties
+                    .insert("custom_visual_spec".into(), spec);
+            }
+            if pbir_type == "image"
+                && let Some(image) = raw.and_then(|raw| raw.get("dashboard_image"))
+            {
+                presentation
+                    .properties
+                    .insert("image".into(), image.clone());
+            }
+            let style = raw.map_or_else(Map::new, |raw| display_style(&pbir_type, raw));
+            if !style.is_empty() {
+                presentation
+                    .properties
+                    .insert("display_style".into(), Value::Object(style));
+            }
+            if raw.is_some_and(keeps_blank_rows) {
+                presentation
+                    .properties
+                    .insert("keep_blank_rows".into(), json!(true));
+            }
             let analysis = AI_VISUAL_TYPES.contains(&pbir_type.as_str());
+            if pbir_type == "keyDriversVisual"
+                && let Some(raw) = raw
+                && let Some([item]) = raw["visual"]["objects"]["keyDrivers"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                && let Some(props) = item.get("properties")
+                && props.get("numericTargetSelectedKind").is_none()
+                && let Some(value) = props["targetValue"]["expr"]["Literal"]["Value"].as_str()
+                && let Some(label) = value
+                    .strip_prefix("'''")
+                    .and_then(|v| v.strip_suffix("'''"))
+                && (1..=256).contains(&label.chars().count())
+            {
+                presentation
+                    .properties
+                    .insert("analysis_target".into(), json!(label.replace("''", "'")));
+            }
             if analysis
                 && (kind == "qna"
                     || !["value", "x_axis"]
@@ -1695,6 +2384,36 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                         !sort_keys.is_empty(),
                     ));
             }
+            if raw.and_then(|raw| raw["pbix_query_shape_unsupported"].as_bool()) == Some(true) {
+                compiler.blocked.insert(
+                    visual_name.clone(),
+                    "PBIX query requires hidden projections or unsupported grouping semantics",
+                );
+            }
+            for (key, note) in [
+                (
+                    "pbix_blank_groups_omitted",
+                    "groups whose suppressed measure is blank are omitted",
+                ),
+                ("pbix_empty_items_omitted", "items without data are omitted"),
+                (
+                    "pbix_overlay_omitted",
+                    "forecast and anomaly overlays are omitted; the source series is unchanged",
+                ),
+            ] {
+                if raw.and_then(|raw| raw[key].as_bool()) == Some(true) {
+                    compiler.notes.push(format!("{visual_name}: {note}"));
+                }
+            }
+            if kind == "scatter"
+                && raw
+                    .and_then(|raw| raw["pbix_bindings"].as_array())
+                    .is_some_and(|items| items.iter().any(|item| item["role"] == "Gradient"))
+            {
+                compiler.notes.push(format!(
+                    "{visual_name}: the color saturation value is shown in the tooltip"
+                ));
+            }
             let mut first = HashMap::new();
             for ((_, reference), op) in spec.roles.iter_mut().zip(aggregates) {
                 if *first.entry(reference.clone()).or_insert(op) != op {
@@ -1709,8 +2428,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             specs.push(spec);
             page_visuals.push(presentation);
         }
-        let (explicit, configured) =
-            compiler.cross_filter_rules(page, &page_id, &native_to_neutral)?;
+        let explicit = compiler.cross_filter_rules(page, &page_id, &native_to_neutral)?;
         let mut page_cross: Vec<Rule> = Vec::new();
         for rule in &explicit {
             page_cross.push(Rule {
@@ -1732,11 +2450,16 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 });
             }
         }
-        for (_, native_id, visual_name, spec_index, _) in &page_nodes {
+        for (_, _, visual_name, spec_index, _) in &page_nodes {
             let slicer = &specs[*spec_index];
-            if slicer.kind != "slicer" || configured.contains(native_id) {
+            if slicer.kind != "slicer" {
                 continue;
             }
+            let decided: HashSet<&String> = explicit
+                .iter()
+                .filter(|rule| rule.source == *visual_name)
+                .flat_map(|rule| &rule.targets)
+                .collect();
             let filter_target = slicer
                 .roles
                 .iter()
@@ -1756,7 +2479,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             }
             let targets: Vec<String> = page_visual_names
                 .iter()
-                .filter(|name| *name != visual_name)
+                .filter(|name| *name != visual_name && !decided.contains(name))
                 .cloned()
                 .collect();
             if targets.is_empty() {
@@ -1783,52 +2506,95 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                 tables.repr(visual_name)
             ));
         }
+        for (_, _, visual_name, spec_index, _) in &page_nodes {
+            let chart = &specs[*spec_index];
+            if !chart.cross_filters()
+                || !chart
+                    .roles
+                    .iter()
+                    .any(|(_, value)| value.starts_with("field:"))
+            {
+                continue;
+            }
+            let decided: HashSet<&String> = explicit
+                .iter()
+                .filter(|rule| rule.source == *visual_name)
+                .flat_map(|rule| &rule.targets)
+                .collect();
+            let targets: Vec<String> = page_nodes
+                .iter()
+                .filter(|(_, _, name, index, _)| {
+                    name != visual_name && !decided.contains(name) && specs[*index].cross_filters()
+                })
+                .map(|(_, _, name, _, _)| name.clone())
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            for target in &targets {
+                interactions.push(InteractionSpec {
+                    name: format!("{visual_name}->{target}"),
+                    source: visual_name.clone(),
+                    target: target.clone(),
+                    kind: "filter",
+                    data_role: String::new(),
+                });
+            }
+            page_cross.push(Rule {
+                rule_id: format!("{visual_name}::cross"),
+                source: visual_name.clone(),
+                targets,
+                behavior: "filter",
+            });
+        }
         let mut navigations: Vec<Value> = Vec::new();
         let mut drills: Vec<Value> = Vec::new();
         for (visual_index, _, visual_name, _, _) in &page_nodes {
-            let Some(action) = compiler
-                .node(*visual_index)
-                .raw
-                .as_ref()
-                .and_then(|raw| raw.get("pbix_action"))
-                .filter(|action| action.is_object())
-            else {
-                continue;
-            };
-            match compiler.lower_action(action, &page_ids) {
-                Err(reason) => compiler
-                    .notes
-                    .push(format!("{visual_name}: PBIX action not lowered: {reason}")),
-                Ok(Action::Drillthrough { target, levels }) => drills.push(json!({
-                    "drill_id": format!("{visual_name}::drillthrough"),
-                    "target_visual_id": visual_name,
-                    "hierarchy_levels": levels,
-                    "current_level_index": 0,
-                    "allow_drill_down": false,
-                    "allow_drill_up": false,
-                    "drill_through_page_id": target
-                })),
-                Ok(Action::Navigation { kind, target }) => {
-                    let action_id = format!("{visual_name}::action");
-                    if kind == "page_nav"
-                        && let Some(target) = &target
-                    {
-                        interactions.push(InteractionSpec {
-                            name: action_id.clone(),
-                            source: visual_name.clone(),
-                            target: target.clone(),
-                            kind: "page_navigation",
-                            data_role: String::new(),
-                        });
+            let raw = compiler.node(*visual_index).raw.as_ref();
+            for (slot, action) in raw.into_iter().flat_map(actions) {
+                match compiler.lower_action(action, &page_ids, (*visual_index, slot), &toggles) {
+                    Err(reason) => compiler
+                        .notes
+                        .push(format!("{visual_name}: PBIX action not lowered: {reason}")),
+                    Ok(Action::Drillthrough { target, levels }) => drills.push(json!({
+                        "drill_id": format!("{visual_name}::drillthrough"),
+                        "target_visual_id": visual_name,
+                        "hierarchy_levels": levels,
+                        "current_level_index": 0,
+                        "allow_drill_down": false,
+                        "allow_drill_up": false,
+                        "drill_through_page_id": target
+                    })),
+                    Ok(Action::Navigation {
+                        kind,
+                        target,
+                        parameters,
+                    }) => {
+                        let action_id = if slot == 0 {
+                            format!("{visual_name}::action")
+                        } else {
+                            format!("{visual_name}::bookmark_{slot}")
+                        };
+                        if kind == "page_nav"
+                            && let Some(target) = &target
+                        {
+                            interactions.push(InteractionSpec {
+                                name: action_id.clone(),
+                                source: visual_name.clone(),
+                                target: target.clone(),
+                                kind: "page_navigation",
+                                data_role: String::new(),
+                            });
+                        }
+                        navigations.push(json!({
+                            "action_id": action_id,
+                            "trigger_source_id": visual_name,
+                            "kind": kind,
+                            "target_page_id": target,
+                            "target_url": null,
+                            "parameters": parameters
+                        }));
                     }
-                    navigations.push(json!({
-                        "action_id": action_id,
-                        "trigger_source_id": visual_name,
-                        "kind": kind,
-                        "target_page_id": target,
-                        "target_url": null,
-                        "parameters": {}
-                    }));
                 }
             }
         }
@@ -1855,13 +2621,21 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             }
             let filter_targets: Vec<String> = page_cross
                 .iter()
-                .filter(|rule| rule.source == *visual_name && rule.behavior == "filter")
+                .filter(|rule| {
+                    specs[*spec_index].kind == "slicer"
+                        && rule.source == *visual_name
+                        && rule.behavior == "filter"
+                })
                 .flat_map(|rule| rule.targets.iter().cloned())
                 .collect();
             for filter_index in filter_nodes {
                 subtree_filters.insert(filter_index);
                 let filter_node = compiler.node(filter_index);
-                let lowered = if specs[*spec_index].kind == "slicer" {
+                let selection = filter_node
+                    .raw
+                    .as_ref()
+                    .is_some_and(|raw| raw["selection"] == true);
+                let lowered = if selection {
                     compiler.filter_conditions(
                         filter_node,
                         "page",
@@ -1882,9 +2656,12 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
                     Some(lowered) => conditions.extend(lowered),
                     None => {
                         let reason = "visual filter has no exact query translation";
-                        compiler.blocked.insert(visual_name.clone(), reason);
-                        for target in &filter_targets {
-                            compiler.blocked.insert(target.clone(), reason);
+                        if selection {
+                            for target in &filter_targets {
+                                compiler.blocked.insert(target.clone(), reason);
+                            }
+                        } else {
+                            compiler.blocked.insert(visual_name.clone(), reason);
                         }
                     }
                 }
@@ -2030,7 +2807,18 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         last_by_id.insert(visual.visual_id.as_str(), visual);
     }
     let mut resolved: Vec<Value> = Vec::with_capacity(specs.len());
-    for spec in &specs {
+    let undrawn: HashSet<&str> = specs
+        .iter()
+        .filter(|spec| spec.undrawn())
+        .map(|spec| spec.name.as_str())
+        .collect();
+    interactions.retain(|rule| {
+        !undrawn.contains(rule.source.as_str()) && !undrawn.contains(rule.target.as_str())
+    });
+    for spec in specs
+        .iter()
+        .filter(|spec| !undrawn.contains(spec.name.as_str()))
+    {
         let Some(source) = last_by_id.get(spec.name.as_str()).copied() else {
             return reject("missing_presentation_visual");
         };
@@ -2039,6 +2827,7 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             .iter()
             .map(|binding| Binding {
                 field_name: binding.field_name.clone(),
+                role: binding.role,
                 sort: binding.sort_order,
                 aggregation: binding.aggregation,
                 hidden_sort: source
@@ -2050,10 +2839,16 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
             })
             .collect();
         let visual_view = VisualView {
+            native_type: source
+                .properties
+                .get("pbir_visual_type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
             visual_id: &source.visual_id,
             unavailable: compiler.blocked.contains_key(&source.visual_id),
             bindings: &bindings,
             reduction: source.properties.get("data_reduction"),
+            keeps_blank_rows: source.properties.contains_key("keep_blank_rows"),
             limit: source
                 .properties
                 .get("query_limit")
@@ -2089,7 +2884,24 @@ pub fn compile(request: &Request, work: &mut Work) -> Res<Output> {
         {
             map.insert("format_string".to_owned(), Value::String(format.clone()));
         }
+        dataviz_render_plan::apply_display(&mut entry, &Value::Object(source.properties.clone()));
+        if spec.kind == "shape" {
+            entry["liveness_policy"] = json!("decorative");
+            entry["shape"] = source.properties["shape"].clone();
+        }
+        if let Some(custom) = source.properties.get("custom_visual_spec") {
+            entry["custom_spec"] = custom.clone();
+        }
+        if spec.kind == "image" {
+            entry["liveness_policy"] = json!("decorative");
+            if let Some(image) = source.properties.get("image") {
+                entry["image"] = image.clone();
+            }
+        }
         dataviz_render_plan::analysis_plan(&mut entry);
+        if let Some(target) = source.properties.get("analysis_target") {
+            entry["analysis_target"] = target.clone();
+        }
         resolved.push(entry);
     }
     if let Some(duplicate) = first_duplicate(specs.iter().map(|spec| spec.name.as_str())) {

@@ -1,0 +1,144 @@
+namespace dv.service_query
+
+pub shareable service QueryEngine {
+    fn limits() -> DuckDBLimits;
+    fn enter(tenant: str, end: u64) -> u64 fails { dv.service_core.ServiceError };
+    fn leave(tenant: str);
+    priv fn take(tenant: str, manifests: Vec<str>) -> Option<Session>;
+    priv fn give(move session: Session, generation: u64);
+    priv fn open(w: Work, compiled: Compiled) -> Session fails { dv.service_core.ServiceError };
+    priv fn run(mut session: Session, w: Work, compiled: Compiled) -> Dataset fails { dv.service_core.ServiceError };
+    fn evict_tenant(tenant: str);
+    fn close();
+}
+
+priv struct Pool {
+    idle: Vec<Session>
+    running: std.BTreeMap<str, u64>
+    active: u64
+    generation: std.BTreeMap<str, u64>
+    closed: bool
+}
+
+priv enum Turn {
+    Closed
+    Busy
+    Ready
+}
+
+priv const TURN_STEP_NS: i64 = 500000
+
+priv fn take_turn(mut pool: Pool, tenant: str, l: DuckDBLimits) -> Turn {
+    if pool.closed { return .Closed }
+    let running = pool.running.get_cloned(tenant) ?? 0
+    if running >= l.max_tenant_queries || pool.active >= l.max_concurrent_queries { return .Busy }
+    pool.running.insert(tenant.clone(), running + 1)
+    pool.active += 1
+    .Ready
+}
+
+priv fn end_turn(mut pool: Pool, tenant: str) {
+    let running = pool.running.get_cloned(tenant) ?? 1
+    if running > 1 { pool.running.insert(tenant.clone(), running - 1) } else { let _ = pool.running.remove(tenant) }
+    pool.active -= 1
+}
+
+priv fn take_session(mut pool: Pool, tenant: str, manifests: Vec<str>) -> Option<Session> {
+    for i in 0..pool.idle.len() {
+        if pool.idle[i].tenant == tenant && pool.idle[i].manifests == manifests { return (try pool.idle.remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn idle_cost(pool: Pool) -> u64 {
+    let total: u64 = 0
+    for session in pool.idle { total += session.cost }
+    total
+}
+
+priv fn take_oldest(mut pool: Pool, tenant: Option<str>) -> Option<Session> {
+    for i in 0..pool.idle.len() {
+        if tenant is .Some(name) && pool.idle[i].tenant != name { continue }
+        return (try pool.idle.remove(i)).ok()
+    }
+    .None
+}
+
+priv fn drain_pool(move state: std.sync.Mutex<Pool>) needs { dv.duckdb.Sys, std.sys.Fs } {
+    let Pool { idle, .. } = move state.into_inner()
+    idle.drain_with { move session => close_session(move session) }
+}
+
+pub layer QueryEngine.Live(limits: DuckDBLimits, work_dir: str): QueryEngine needs { dv.duckdb.Sys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, dv.service_core.Callers } {
+    let state: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool {
+        idle: [], running: std.BTreeMap.new<str, u64>(), active: 0, generation: std.BTreeMap.new<str, u64>(), closed: false,
+    })
+    defer drain_pool(move state)
+
+    fn limits() -> DuckDBLimits { limits.clone() }
+
+    fn enter(tenant: str, end: u64) -> u64 fails { dv.service_core.ServiceError } {
+        let generation = state.with { mut pool => pool.generation.get_cloned(tenant) ?? 0 }
+        loop {
+            let turn = state.with { mut pool => take_turn(mut pool, tenant, limits) }
+            match turn {
+                .Ready => return generation,
+                .Closed => fail late(),
+                .Busy => {}
+            }
+            check_deadline(end)?
+            std.sys.Clock.sleep(std.time.Duration { ns: TURN_STEP_NS })
+        }
+    }
+
+    fn leave(tenant: str) { state.with { mut pool => end_turn(mut pool, tenant) } }
+
+    fn take(tenant: str, manifests: Vec<str>) -> Option<Session> { state.with { mut pool => take_session(mut pool, tenant, manifests) } }
+
+    fn give(move session: Session, generation: u64) {
+        let budget = limits.session_cache_bytes
+        let cost = session_cost(session.connection, limits.threads) ?? std.u64.MAX
+        let welcome = state.with { mut pool => !pool.closed && (pool.generation.get_cloned(session.tenant) ?? 0) == generation }
+        if cost > budget || !welcome {
+            close_session(move session)
+            return
+        }
+        session.cost = cost
+        loop {
+            let old = state.with { mut pool => if idle_cost(pool) > budget - cost { take_oldest(mut pool, .None) } else { Option<Session>.None } }
+            match move old {
+                .Some(session) => close_session(move session),
+                .None => break,
+            }
+        }
+        state.with { mut pool => pool.idle.push(move session) }
+    }
+
+    fn open(w: Work, compiled: Compiled) -> Session fails { dv.service_core.ServiceError } { open_session(limits, work_dir, w, compiled)? }
+
+    fn run(mut session: Session, w: Work, compiled: Compiled) -> Dataset fails { dv.service_core.ServiceError } {
+        run_until(session.connection, mut session.maps, w, compiled, limits.max_result_rows)?
+    }
+
+    fn evict_tenant(tenant: str) {
+        state.with { mut pool => pool.generation.insert(tenant.clone(), (pool.generation.get_cloned(tenant) ?? 0).wrapping_add(1)) }
+        loop {
+            let old = state.with { mut pool => take_oldest(mut pool, .Some(tenant.clone())) }
+            match move old {
+                .Some(session) => close_session(move session),
+                .None => break,
+            }
+        }
+    }
+
+    fn close() {
+        state.with { mut pool => { pool.closed = true } }
+        loop {
+            let old = state.with { mut pool => take_oldest(mut pool, .None) }
+            match move old {
+                .Some(session) => close_session(move session),
+                .None => break,
+            }
+        }
+    }
+}

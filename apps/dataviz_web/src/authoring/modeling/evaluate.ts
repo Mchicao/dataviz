@@ -1,14 +1,7 @@
 import type { LocalDataset } from '../csv';
 import type { Expression, SemanticModel } from '../types';
 import type { Scalar } from '../../runtime/types';
-
-
-export class LocalEvaluationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'LocalEvaluationError';
-  }
-}
+import { LocalEvaluationError } from './localEvaluationError';
 
 type Row = Record<string, Scalar>;
 
@@ -65,7 +58,7 @@ function pyCompare(op: 'lt' | 'le' | 'gt' | 'ge', left: Scalar, right: Scalar): 
 }
 
 
-export function pyStr(value: Exclude<Scalar, null>): string {
+function pyStr(value: Exclude<Scalar, null>): string {
   if (typeof value === 'boolean') {return value ? 'True' : 'False';}
   if (typeof value === 'string') {return value;}
   if (Number.isInteger(value) && Number.isSafeInteger(value)) {return String(value);}
@@ -155,17 +148,18 @@ function bigDivideDecimal(num: bigint, den: bigint, digits: number): string {
   return sign + out;
 }
 
-export function pyRound(value: number, ndigits: number): number {
+function pyRound(value: number, ndigits: number): number {
   if (!Number.isFinite(value)) {fail('round() de un valor no finito');}
   if (!Number.isSafeInteger(ndigits)) {fail('round() con ndigits fuera de rango');}
+  if (ndigits > 323 || value === 0) {return value;}
+  if (ndigits < -308) {return value < 0 ? -0 : 0;}
   const { mantissa, exponent } = decomposeAbs(value);
-  const num = ndigits >= 0 ? mantissa * (10n ** BigInt(ndigits)) : mantissa;
-  const den = exponent >= 0
-    ? 2n ** BigInt(exponent)
-    : (2n ** BigInt(-exponent)) * (ndigits >= 0 ? 1n : 10n ** BigInt(-ndigits));
+  const scale = 10n ** BigInt(Math.abs(ndigits));
+  const num = (mantissa << BigInt(Math.max(0, exponent))) * (ndigits >= 0 ? scale : 1n);
+  const den = (1n << BigInt(Math.max(0, -exponent))) * (ndigits < 0 ? scale : 1n);
   const scaled = divRoundHalfEven(num, den);
   if (ndigits < 0) {
-    const result = Number(scaled * (10n ** BigInt(-ndigits)));
+    const result = Number(scaled * scale);
     if (!Number.isFinite(result)) {fail('round() fuera del rango finito de JS');}
     return value < 0 ? -result : result;
   }
@@ -184,11 +178,12 @@ function parseIsoDate(value: Scalar, context: string): { year: number; month: nu
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const probe = Date.UTC(2000, month - 1, day);
-  if (new Date(probe).getUTCMonth() !== month - 1 || day < 1 || day > 31 || month < 1 || month > 12) {
+  const parts = { year, month, day };
+  const probe = isoToUtc(parts);
+  if (year < 1 || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
     fail(`${context}: fecha ISO no válida "${value}"`);
   }
-  return { year, month, day };
+  return parts;
 }
 
 function isoFromDayNumber(dayNumber: number, context: string): string {
@@ -200,8 +195,14 @@ function isoFromDayNumber(dayNumber: number, context: string): string {
   return `${String(year).padStart(4, '0')}-${month}-${day}`;
 }
 
+function isoToUtc(parts: { year: number; month: number; day: number }): Date {
+  const date = new Date(0);
+  date.setUTCFullYear(parts.year, parts.month - 1, parts.day);
+  return date;
+}
+
 function isoToDayNumber(parts: { year: number; month: number; day: number }): number {
-  return Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / 86_400_000);
+  return isoToUtc(parts).getTime() / 86_400_000;
 }
 
 
@@ -578,6 +579,23 @@ function evaluateFunc(expression: Expression, rows: readonly Row[], state: Evalu
     const dayShift = totalMicros / 86_400_000_000n + (totalMicros % 86_400_000_000n < 0n ? -1n : 0n);
     return isoFromDayNumber(isoToDayNumber(parts) + Number(dayShift), 'date_add');
   }
+  if (name === 'date_trunc') {
+    if (value === null) {return null;}
+    const parts = parseIsoDate(value, 'date_trunc');
+    const day = isoToDayNumber(parts);
+    const sinceSunday = new Date(day * 86_400_000).getUTCDay();
+    const starts: Readonly<Record<string, () => number>> = {
+      day: () => day,
+      month: () => day - parts.day + 1,
+      quarter: () => isoToDayNumber({ ...parts, day: 1, month: Math.floor((parts.month - 1) / 3) * 3 + 1 }),
+      week_monday: () => day - (sinceSunday + 6) % 7,
+      week_sunday: () => day - sinceSunday,
+      year: () => isoToDayNumber({ ...parts, day: 1, month: 1 }),
+    };
+    const unit = args[1];
+    if (typeof unit !== 'string' || !Object.hasOwn(starts, unit)) {fail(`date_trunc(): unidad no admitida ${JSON.stringify(unit)}`);}
+    return isoFromDayNumber(starts[unit](), 'date_trunc');
+  }
   if (name === 'date_diff') {
     const from = parseIsoDate(value, 'date_diff');
     if (args[1] === undefined || args[1] === null) {return null;}
@@ -641,8 +659,4 @@ function evaluateFunc(expression: Expression, rows: readonly Row[], state: Evalu
     return match[group] ?? null;
   }
   fail(`función no soportada localmente: ${name}`);
-}
-
-export function isLocalEvaluationError(error: unknown): boolean {
-  return error instanceof LocalEvaluationError;
 }

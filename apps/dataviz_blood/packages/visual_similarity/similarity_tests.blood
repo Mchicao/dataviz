@@ -1,0 +1,140 @@
+namespace dv.visual_similarity
+
+priv const REGION: str = "{\"name\":\"whole\",\"x\":0,\"y\":0,\"width\":2,\"height\":1,\"max_mean_difference\":0.5,\"max_changed_ratio\":0.5,\"max_ink_loss\":0.5}"
+priv const WHITE: str = "////////"
+priv const BLACK: str = "AAAAAAAA"
+priv const HALF: str = "////AAAA"
+
+priv fn request_text(reference: str, actual: str, regions: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"page_id\":\"page\",\"width\":2,\"height\":1,\"channels\":3,\"changed_channel_delta\":12,\"background_floor\":245,\"reference\":\"$reference\",\"actual\":\"$actual\",\"regions\":[$regions]}"
+}
+
+priv fn answer(text: str) -> str fails { std.Malformed } { run(text).to_str()? }
+
+priv fn verify_reason(text: str, reason: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual == "{\"protocol\":\"$PROTOCOL\",\"status\":\"rejected\",\"reason\":\"$reason\"}"
+}
+
+priv fn valid() -> str { request_text(WHITE, WHITE, REGION) }
+
+priv fn changed(from: str, to: str) -> str {
+    let out = valid().replace(from, to)
+    assert out != valid()
+    out
+}
+
+priv fn verdict(reference: str, actual: str, limits: str) -> str fails { std.Malformed } {
+    let entry = REGION.replace("\"max_mean_difference\":0.5,\"max_changed_ratio\":0.5,\"max_ink_loss\":0.5", limits)
+    let text = answer(request_text(reference, actual, entry))?
+    let found = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let .Some(result) = found.get_view("result") else { return text }
+    let .Some(status) = result.get_view("status") else { return text }
+    status.as_str() ?? text
+}
+
+priv fn strict(text: str) -> str {
+    let limits = StrictLimits { max_depth: 2, max_nodes: 8, max_string: 6, max_items: 3, max_int_digits: 5 }
+    try { parse_strict(text, limits)?.encode() } catch { Rejected { reason } => reason.clone() }
+}
+
+test "a clean page passes and keeps its numbers" {
+    let expected = "{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"result\":{\"page_id\":\"page\",\"status\":\"passed\",\"regions\":[{\"name\":\"whole\",\"status\":\"passed\",\"mean_difference\":0.0,\"changed_ratio\":0.0,\"ink_loss\":0.0}]}}"
+    assert answer(valid())? == expected
+}
+
+test "each measure can fail or warn alone and equality is allowed" {
+    let open = "\"max_mean_difference\":1,\"max_changed_ratio\":1,\"max_ink_loss\":1"
+    assert verdict(BLACK, HALF, open)? == "passed"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":0.49,\"max_changed_ratio\":1,\"max_ink_loss\":1")? == "failed"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":1,\"max_changed_ratio\":0.49,\"max_ink_loss\":1")? == "failed"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":1,\"max_changed_ratio\":1,\"max_ink_loss\":0.49")? == "failed"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":0.5,\"max_changed_ratio\":0.5,\"max_ink_loss\":0.5")? == "warning"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":0.99,\"max_changed_ratio\":1,\"max_ink_loss\":1")? == "warning"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":1,\"max_changed_ratio\":0.99,\"max_ink_loss\":1")? == "warning"
+    assert verdict(BLACK, HALF, "\"max_mean_difference\":1,\"max_changed_ratio\":1,\"max_ink_loss\":0.99")? == "warning"
+    assert verdict(WHITE, WHITE, "\"max_mean_difference\":0,\"max_changed_ratio\":0,\"max_ink_loss\":0")? == "passed"
+}
+
+test "added ink is not lost ink and a small delta is not a change" {
+    assert answer(request_text(HALF, BLACK, REGION))?.contains("\"ink_loss\":0.0")
+    assert answer(request_text("AAAAAAAA", "AAAMAAAA", REGION))?.contains("\"changed_ratio\":0.0,")
+    assert answer(request_text("AAAAAAAA", "AAANAAAA", REGION))?.contains("\"changed_ratio\":0.5,")
+}
+
+test "one failed region fails the page wherever it is" {
+    let bad = REGION.replace("\"max_ink_loss\":0.5", "\"max_ink_loss\":0")
+    let good = REGION.replace("0.5", "1.0")
+    assert answer(request_text(BLACK, HALF, "$bad,$good"))?.contains("\"page_id\":\"page\",\"status\":\"failed\"")
+    assert answer(request_text(BLACK, HALF, "$good,$REGION,$bad"))?.contains("\"page_id\":\"page\",\"status\":\"failed\"")
+    assert answer(request_text(BLACK, HALF, "$REGION,$good"))?.contains("\"page_id\":\"page\",\"status\":\"warning\"")
+}
+
+test "malformed requests name their reason" {
+    verify_reason("[]", "protocol_mismatch")?
+    verify_reason(changed(".v1", ".v2"), "protocol_mismatch")?
+    verify_reason(changed("\"page_id\":\"page\"", "\"page\":\"page\""), "schema")?
+    verify_reason(changed("\"page_id\":\"page\"", "\"page_id\":1"), "schema")?
+    verify_reason(changed("\"page_id\":\"page\"", "\"page_id\":\"page\",\"more\":1"), "schema")?
+    verify_reason(changed("\"channels\":3", "\"channels\":2"), "invalid_geometry")?
+    verify_reason(changed("\"channels\":3", "\"channels\":3.0"), "schema")?
+    verify_reason(changed("\"channels\":3", "\"channels\":-3"), "integer_range")?
+    verify_reason(changed("\"channels\":3", "\"channels\":99999999999999999999"), "integer_range")?
+    verify_reason(changed("\"channels\":3", "\"channels\":999999999999999999999"), "json_number_budget")?
+    verify_reason(changed("\"width\":2,\"height\":1,\"channels\"", "\"width\":0,\"height\":1,\"channels\""), "invalid_geometry")?
+    verify_reason(changed("\"width\":2,\"height\":1,\"channels\"", "\"width\":4096,\"height\":4096,\"channels\""), "buffer_budget")?
+    verify_reason(changed("\"width\":2,\"height\":1,\"channels\"", "\"width\":18446744073709551615,\"height\":2,\"channels\""), "buffer_budget")?
+    verify_reason(changed("\"width\":2,\"height\":1,\"channels\"", "\"width\":3,\"height\":1,\"channels\""), "buffer_length")?
+    verify_reason(changed("\"changed_channel_delta\":12", "\"changed_channel_delta\":256"), "invalid_delta")?
+    verify_reason(changed("\"background_floor\":245", "\"background_floor\":256"), "invalid_floor")?
+}
+
+test "buffers must be canonical padded base64 of the exact size" {
+    verify_reason(request_text("///////", WHITE, REGION), "buffer_encoding")?
+    verify_reason(request_text(WHITE, "//// ////", REGION), "buffer_encoding")?
+    verify_reason(request_text(WHITE, "//////8", REGION), "buffer_encoding")?
+    verify_reason(request_text(WHITE, "//////9=", REGION), "buffer_encoding")?
+    verify_reason(request_text(WHITE, "________", REGION), "buffer_encoding")?
+    verify_reason(request_text(WHITE, "//////8=", REGION), "buffer_length")?
+    verify_reason(request_text("", "", REGION), "buffer_length")?
+}
+
+test "regions stay inside the page with valid limits" {
+    verify_reason(request_text(WHITE, WHITE, ""), "no_regions")?
+    verify_reason(changed("\"regions\":[$REGION]", "\"regions\":{}"), "schema")?
+    verify_reason(changed("\"name\":\"whole\"", "\"name\":\" \\u001f \""), "invalid_region")?
+    verify_reason(changed("\"x\":0", "\"x\":1"), "region_bounds")?
+    verify_reason(changed("\"y\":0", "\"y\":1"), "region_bounds")?
+    verify_reason(changed("\"x\":0", "\"x\":18446744073709551615"), "region_bounds")?
+    verify_reason(changed("\"x\":0", "\"x\":\"0\""), "schema")?
+    verify_reason(changed("\"y\":0,\"width\":2", "\"y\":0,\"width\":0"), "invalid_region")?
+    verify_reason(changed("\"max_ink_loss\":0.5", "\"max_ink_loss\":1.5"), "invalid_threshold")?
+    verify_reason(changed("\"max_ink_loss\":0.5", "\"max_ink_loss\":-0.1"), "invalid_threshold")?
+    verify_reason(changed("\"max_ink_loss\":0.5", "\"max_ink_loss\":2"), "invalid_threshold")?
+    verify_reason(changed("\"max_ink_loss\":0.5", "\"max_ink_loss\":true"), "schema")?
+    verify_reason(changed("\"max_ink_loss\":0.5", "\"loss\":0.5"), "schema")?
+}
+
+test "the strict parser names each violation" {
+    assert strict("{\"a\":[1,-0,2.50]}") == "{\"a\":[1,0,2.5]}"
+    assert strict("[1.0,1e2]") == "[1.0,100.0]"
+    assert strict("99999") == "99999"
+    assert strict("-99999") == "-99999"
+    assert strict("100000") == "json_number_budget"
+    assert strict("[1,2,3,4]") == "json_collection_budget"
+    assert strict("{\"a\":1,\"b\":1,\"c\":1,\"c\":1}") == "json_collection_budget"
+    assert strict("{\"a\":1,\"a\":2}") == "json_duplicate_key"
+    assert strict("[[[]]]") == "json_depth_budget"
+    assert strict("[[1,2,3],[1,2,3]]") == "json_node_budget"
+    assert strict("\"1234567\"") == "json_string_budget"
+    assert strict("1e999") == "json_bad_number"
+    assert strict("01") == "json_trailing_data"
+    assert strict("1.") == "json_bad_number"
+    assert strict("\"\\ud800x\"") == "json_lone_surrogate"
+    assert strict("\"\\q\"") == "json_bad_escape"
+    assert strict("\"a\nb\"") == "json_control_character"
+    assert strict("[1") == "json_truncated"
+    assert strict("[1,]") == "json_unexpected_token"
+    assert strict("tru") == "json_bad_literal"
+    assert strict("") == "json_truncated"
+}

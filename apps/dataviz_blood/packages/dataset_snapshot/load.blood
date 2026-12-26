@@ -1,0 +1,239 @@
+namespace dv.dataset_snapshot
+
+priv const PHYSICAL_MISMATCH: str = "Snapshot physical schema/count mismatch"
+
+priv fn logical_mismatch() -> SnapshotError { invalid("logical_content_mismatch", "Snapshot logical content mismatch") }
+
+priv fn read_failed() -> SnapshotError { invalid("parquet_read_failed", "Failed decoding Parquet batch.") }
+
+priv fn check_files(files: Vec<LoadFileInput>, total_rows: u64, limits: Limits) fails { SnapshotError } {
+    if files.is_empty() { fail invalid("files_required", MANIFEST_REQUIRED) }
+    let bytes: u64 = 0
+    let rows: u64 = 0
+    for file in files {
+        if file.bytes == 0 || !is_digest(file.sha256) { fail invalid("invalid_file_ref", "Invalid dataset file reference") }
+        bytes = bytes.saturating_add(file.bytes)
+        if bytes > limits.max_snapshot_bytes { fail budget("snapshot_byte_budget", "Snapshot exceeds byte budget") }
+        if rows > std.u64.MAX - file.rows { fail budget("row_budget", "Dataset exceeds row budget.") }
+        rows += file.rows
+    }
+    if rows != total_rows { fail invalid("row_count_mismatch", "Dataset manifest row count mismatch") }
+}
+
+priv fn check_manifest(schema: Vec<PhysicalField>, logical: str, total_rows: u64, files: Vec<LoadFileInput>, limits: Limits)
+    fails { SnapshotError } {
+    if schema.is_empty() { fail schema_invalid(MANIFEST_REQUIRED) }
+    if schema.len() > limits.max_columns { fail budget("column_budget", "Dataset exceeds column budget.") }
+    if total_rows > limits.max_rows { fail budget("row_budget", "Dataset exceeds row budget.") }
+    if !is_digest(logical) { fail invalid("invalid_digest", "Expected lowercase SHA-256") }
+    check_files(files, total_rows, limits)?
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SnapshotError } {
+    std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail invalid("staging_read_failed", "Failed opening Parquet file.")
+    }
+}
+
+priv fn file_meta(fd: std.os.Fd) -> FileMeta needs { std.sys.Fs } fails { SnapshotError } {
+    read_file_meta(fd) catch {
+        Broken { .. } => fail invalid("parquet_invalid", "Failed parsing Parquet metadata.")
+        std.sys.IoError { .. } => fail invalid("parquet_invalid", "Failed parsing Parquet metadata.")
+    }
+}
+
+priv fn fields_match(leaves: Vec<Leaf>, schema: Vec<PhysicalField>) -> bool {
+    if leaves.len() != schema.len() { return false }
+    for i in 0..schema.len() {
+        if leaves[i].name != schema[i].name || leaves[i].nullable != schema[i].nullable { return false }
+        let .Some(found) = leaves[i].data_type else { return false }
+        if found != arrow_type(schema[i]) { return false }
+    }
+    true
+}
+
+priv fn exceeds(value: i64, most: u64) -> bool { value < 0 || value.to_u64() > most }
+
+priv fn check_group(group: GroupMeta, file_bytes: u64, mut total: u64, limits: Limits) fails { SnapshotError } {
+    let memory = limits.max_memory_bytes
+    if exceeds(group.rows, limits.max_rows) { fail budget("row_budget", "Parquet row group exceeds row budget.") }
+    if exceeds(group.raw_bytes, memory) { fail memory_exceeded("Parquet uncompressed row group exceeds memory budget.") }
+    let raw: u64 = 0
+    for chunk in group.chunks {
+        if exceeds(chunk.stored_bytes, file_bytes) {
+            fail invalid("parquet_invalid", "Invalid Parquet column compressed size.")
+        }
+        if exceeds(chunk.raw_bytes, memory) { fail memory_exceeded("Parquet uncompressed column exceeds memory budget.") }
+        if exceeds(chunk.values, limits.max_rows) { fail budget("row_budget", "Parquet column values exceed row budget.") }
+        raw += chunk.raw_bytes.to_u64()
+        if raw > memory { fail memory_exceeded("Parquet uncompressed size exceeds memory budget.") }
+    }
+    total += raw
+    if total > memory { fail memory_exceeded("Parquet total uncompressed size exceeds memory budget.") }
+}
+
+priv fn check_file(file: LoadFileInput, schema: Vec<PhysicalField>, mut total: u64, limits: Limits, deadline: Deadline)
+    needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    deadline.check()?
+    let (digest, size) = hash_file(file.path, file.bytes)?
+    if size != file.bytes || digest != file.sha256 {
+        fail invalid("object_integrity_mismatch", "Dataset object integrity mismatch")
+    }
+    let fd = open_file(file.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = file_meta(fd)?
+    if meta.rows < 0 || meta.rows.to_u64() != file.rows { fail invalid("physical_count_mismatch", PHYSICAL_MISMATCH) }
+    if !fields_match(meta.leaves, schema) { fail invalid("physical_schema_mismatch", PHYSICAL_MISMATCH) }
+    for group in meta.groups { check_group(group, file.bytes, mut total, limits)? }
+}
+
+priv struct Verifier {
+    state: std.crypto.Sha256
+    line: std.bytes.Bytes
+    writer: arrow.StreamWriter
+    rows: u64
+    memory: u64
+}
+
+priv fn open_group(meta: FileMeta, at: u64, schema: Vec<PhysicalField>, size: u64, limits: Limits) -> Vec<ColumnReader>
+    fails { SnapshotError } {
+    let readers: Vec<ColumnReader> = []
+    let rows = meta.groups[at].rows.to_u64()
+    for i in 0..schema.len() {
+        let kind = schema[i].physical_type
+        let reader = ColumnReader.open(meta.leaves[i], kind, meta.groups[at].chunks[i], rows, size, limits.max_memory_bytes) catch {
+            Broken { .. } => fail read_failed()
+        }
+        readers.push(reader)
+    }
+    readers
+}
+
+priv fn read_columns(mut readers: Vec<ColumnReader>, fd: std.os.Fd, count: u64, mut batch: Vec<Decoded>, used: u64, limits: Limits)
+    needs { std.sys.Fs } fails { SnapshotError } {
+    for i in 0..readers.len() {
+        readers[i].pull(fd, count, mut batch[i]) catch {
+            Broken { .. } => fail read_failed()
+            std.sys.IoError { .. } => fail read_failed()
+        }
+        let total = used
+        for column in batch { total += column.memory() }
+        if total > limits.max_memory_bytes { fail memory_exceeded("Decoded snapshot exceeds memory budget.") }
+    }
+}
+
+priv fn Verifier.accept(
+    mut verifier: Verifier, move batch: Vec<Decoded>, schema: Vec<PhysicalField>, total_rows: u64, limits: Limits,
+    deadline: Deadline
+) needs { std.sys.Clock } fails { SnapshotError } {
+    let rows = batch[0].rows
+    for column in batch { verifier.memory += column.memory() }
+    verifier.rows += rows
+    if verifier.rows > total_rows || verifier.rows > limits.max_rows { fail logical_mismatch() }
+    for at in 0..rows {
+        verifier.line.clear()
+        verifier.line.push_byte('[')
+        for i in 0..schema.len() {
+            if i > 0 { verifier.line.push_byte(',') }
+            let slot = batch[i].slot(at)
+            verify(schema[i], slot, limits.max_cell_bytes)?
+            append_canonical(mut verifier.line, schema[i], slot)
+        }
+        verifier.line.push_byte(']')
+        hash_framed(mut verifier.state, verifier.line.view_of())
+        if at % 256 == 0 { deadline.check()? }
+    }
+    verifier.write(move batch, schema) catch {
+        _ => fail invalid("ipc_write_failed", "Failed writing Arrow IPC batch.")
+    }
+}
+
+priv fn Verifier.write(mut verifier: Verifier, move batch: Vec<Decoded>, schema: Vec<PhysicalField>) fails { arrow.Error } {
+    let columns: Vec<arrow.Array> = []
+    let at: u64 = 0
+    for column in move batch {
+        columns.push(column.into_array(schema[at])?)
+        at += 1
+    }
+    verifier.writer.write_batch(arrow.RecordBatch.new(arrow_schema(schema), columns)?)?
+}
+
+priv fn new_batch(schema: Vec<PhysicalField>) -> Vec<Decoded> { [Decoded.new(field) for field in schema] }
+
+priv fn verify_file(
+    mut verifier: Verifier, path: str, schema: Vec<PhysicalField>, total_rows: u64, limits: Limits, deadline: Deadline
+) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    deadline.check()?
+    let fd = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = file_meta(fd)?
+    if !fields_match(meta.leaves, schema) { fail invalid("physical_schema_mismatch", PHYSICAL_MISMATCH) }
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => fail read_failed() }
+    let batch = new_batch(schema)
+    for g in 0..meta.groups.len() {
+        if exceeds(meta.groups[g].rows, limits.max_rows) { fail read_failed() }
+        let readers = open_group(meta, g, schema, size, limits)?
+        let left = meta.groups[g].rows.to_u64()
+        while left > 0 {
+            deadline.check()?
+            let count = std.num.min(left, limits.batch_rows - batch[0].rows)
+            read_columns(mut readers, fd, count, mut batch, verifier.memory, limits)?
+            left -= count
+            if batch[0].rows == limits.batch_rows {
+                verifier.accept(move batch, schema, total_rows, limits, deadline)?
+                batch = new_batch(schema)
+            }
+        }
+        for i in 0..readers.len() {
+            readers[i].finish(fd) catch {
+                Broken { .. } => fail read_failed()
+                std.sys.IoError { .. } => fail read_failed()
+            }
+        }
+    }
+    if batch[0].rows > 0 { verifier.accept(move batch, schema, total_rows, limits, deadline)? }
+}
+
+priv fn verify_all(
+    path: str, schema: Vec<PhysicalField>, logical: str, total_rows: u64, files: Vec<LoadFileInput>, limits: Limits,
+    deadline: Deadline
+) -> (str, u64) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let schema_text = schema_json(schema).encode()
+    let fd = create_staged(path, "Failed creating staged Arrow IPC file.")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let writer = arrow.StreamWriter.new(arrow_schema(schema)) catch {
+        _ => fail invalid("ipc_init_failed", "Failed initializing Arrow IPC writer.")
+    }
+    let verifier = Verifier {
+        state: canonical_start(schema_text), line: std.bytes.Bytes.with_capacity(256), writer, rows: 0, memory: schema_text.len(),
+    }
+    for file in files { verify_file(mut verifier, file.path, schema, total_rows, limits, deadline)? }
+    if verifier.rows != total_rows { fail logical_mismatch() }
+    let actual = std.enc.hex_32(verifier.state.finish())
+    if actual != logical { fail logical_mismatch() }
+    std.sys.Fs.write_all(fd, verifier.writer.finish().view_of()) catch {
+        std.sys.IoError { .. } => fail invalid("ipc_write_failed", "Failed writing Arrow IPC batch.")
+    }
+    deadline.check()?
+    hash_file(path, limits.max_memory_bytes)?
+}
+
+pub fn load_snapshot(
+    output_dir: str, schema: Vec<PhysicalField>, logical: str, total_rows: u64, files: Vec<LoadFileInput>, limits: Limits,
+    deadline: Deadline
+) -> LoadResult needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    check_manifest(schema, logical, total_rows, files, limits)?
+    let total: u64 = 0
+    for file in files { check_file(file, schema, mut total, limits, deadline)? }
+    let path = joined(output_dir, IPC_NAME)
+    let (digest, size) = verify_all(path, schema, logical, total_rows, files, limits, deadline) catch {
+        SnapshotError { kind, code, message } => {
+            discard(path)
+            fail SnapshotError { kind, code: code.clone(), message: message.clone() }
+        }
+    }
+    LoadResult {
+        schema: schema.clone(), logical_content_sha256: logical.clone(), row_count: total_rows, ipc_name: IPC_NAME,
+        ipc_sha256: digest, ipc_bytes: size,
+    }
+}

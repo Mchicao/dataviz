@@ -1,0 +1,67 @@
+namespace dv.service_assistant
+
+priv struct Proposal {
+    reply: str
+    presentation: std.json.Value
+    cost_report: std.json.Value
+}
+
+priv fn parse_reply(result: std.json.Value) -> dv.service_insight.ModelReply fails { Refused } {
+    let choices = dv.semantic_authoring.list_items(result, "choices")
+    if choices.is_empty() || text_field(choices[0], "finish_reason") != .Some("stop") { fail Refused {} }
+    let .Some(content) = text_field(dv.semantic_authoring.member(choices[0], "message"), "content") else { fail Refused {} }
+    let .Some(document) = read_json(std.bytes.of_str(content)) else { fail Refused {} }
+    if !has_only(document, ["reply", "presentation_ops"]) { fail Refused {} }
+    let .Some(reply) = text_field(document, "reply") else { fail Refused {} }
+    if !dv.semantic_authoring.member(document, "presentation_ops").is_array() { fail Refused {} }
+    let out = dv.service_insight.ModelReply { reply, presentation_ops: dv.semantic_authoring.list_items(document, "presentation_ops") }
+    if (try out.validate()) is .Err(_) { fail Refused {} }
+    out
+}
+
+priv fn build_proposal(result: std.json.Value, request: dv.service_insight.AssistantRequest, context: Context) -> Proposal fails { Refused } {
+    let reply = parse_reply(result)?
+    let operations: Vec<dv.semantic_authoring.PresentationOperation> = []
+    for raw in reply.presentation_ops { operations.push(prepared_operation(raw, request.page_id, context)?) }
+    let budgets = dv.semantic_authoring.CostBudgets {
+        render_unit_budget: dv.custom_visual.DEFAULT_RENDER_UNIT_BUDGET,
+        query_cell_budget: dv.custom_visual.DEFAULT_QUERY_CELL_BUDGET,
+    }
+    try {
+        let presentation = dv.semantic_authoring.materialize_presentation(context.presentation, operations, dv.semantic_authoring.DEFAULT_BUDGET)?
+        let _ = dv.semantic_authoring.validate_coherence(context.semantic, .Some(presentation.clone()), .None)?
+        let cost_report = dv.semantic_authoring.estimate_presentation_operations(operations, budgets)?
+        Proposal { reply: reply.reply, presentation, cost_report }
+    } catch { dv.semantic_authoring.EngineError { .. } => fail Refused {} }
+}
+
+priv fn generation_id() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("no random bytes for a proposal id") }
+    "zai-${id.text()}"
+}
+
+pub fn propose(request: dv.service_insight.AssistantRequest, settings: dv.service_insight.ZaiSettings) -> std.json.Value
+    needs { dv.service_insight.ModelProvider, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    let .Some(context) = context_of(request) else {
+        fail dv.service_insight.assistant_error("El contexto del dashboard no es válido.", 400)
+    }
+    let result = dv.service_insight.ModelProvider.complete(settings, provider_payload(request, context))?
+    let proposal_id = generation_id()?
+    let usage = dv.service_insight.reported_token_usage(result)
+    std.Log.info("assistant_token_usage", [
+        .Str("generation_id", proposal_id), .Str("model", request.model), .Str("thinking", request.thinking), .Str("usage", usage.encode()),
+    ])
+    let proposal = build_proposal(result, request, context) catch {
+        _ => fail dv.service_insight.assistant_error("La respuesta del modelo no produjo una propuesta válida. No se aplicó ningún cambio.", 502),
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("proposal_id", dv.semantic_authoring.string(proposal_id))
+    out.put("reply", dv.semantic_authoring.string(proposal.reply))
+    out.put("base_version", dv.semantic_authoring.count(request.base_version))
+    out.put("model", dv.semantic_authoring.string(request.model))
+    out.put("thinking", dv.semantic_authoring.string(request.thinking))
+    out.put("presentation", proposal.presentation)
+    out.put("cost_report", proposal.cost_report)
+    out.put("usage", usage)
+    out.finish()
+}

@@ -1,0 +1,177 @@
+namespace dv.hyper_boundary
+
+priv fn reserve_cells(mut b: Budget, rows: u64, columns: u64) fails { DecodeError } {
+    if rows > MAX_ROWS - b.rows { fail DecodeError.Budget }
+    b.rows += rows
+    let cells = rows * columns
+    charge_work(mut b, cells)?
+    charge_bytes(mut b, cells * VALUE_BYTES + rows * 16)?
+}
+
+priv fn reserve_schema(mut b: Budget, count: u64) fails { DecodeError } {
+    if count > MAX_COLUMNS { fail DecodeError.Budget }
+    charge_work(mut b, count)?
+    charge_bytes(mut b, count * 18)?
+}
+
+priv fn reserve_name(mut b: Budget, name: str) fails { DecodeError } {
+    charge_work(mut b, name.len())?
+    charge_bytes(mut b, name.len())?
+}
+
+priv fn column_names(pool: Vec<Value>, columns: Value, mut b: Budget) -> Vec<str> fails { DecodeError } {
+    let .List(values) = columns else { fail DecodeError.Unsupported }
+    reserve_schema(mut b, values.len())?
+    let names: Vec<str> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    for id in values {
+        let .Cell(.Str(name)) = pool[id] else { fail DecodeError.Unsupported }
+        reserve_name(mut b, name)?
+        if name.is_empty() { fail DecodeError.Unsupported }
+        if seen.contains(name) { fail DecodeError.Invalid }
+        seen.insert(name.clone(), ())
+        names.push(name.clone())
+    }
+    names
+}
+
+priv fn accepts(kind: ColumnType, cell: std.json.Value) -> bool {
+    match cell {
+        .Null => true,
+        .Str(_) => kind == .Text,
+        .Bool(_) => kind == .Logical,
+        .Number(_) => kind == .Int64,
+        _ => false,
+    }
+}
+
+priv fn cell(mut b: Budget, value: std.json.Value) -> std.json.Value fails { DecodeError } {
+    if value is .Str(text) { charge_bytes(mut b, text.len())? }
+    value.clone()
+}
+
+priv fn column_index(names: Vec<str>) -> std.BTreeMap<str, u64> {
+    let index = std.BTreeMap.new<str, u64>()
+    for i in 0..names.len() { index.insert(names[i].clone(), i) }
+    index
+}
+
+priv fn rows_table(pool: Vec<Value>, rows: Vec<u64>, columns: Value, mut b: Budget, mut storage: Vec<Vec<Vec<std.json.Value>>>) -> TableRef fails { DecodeError } {
+    let names: Vec<str> = []
+    let types: Vec<ColumnType> = []
+    let nullable: Vec<bool> = []
+    if columns is .Fields(fields) {
+        reserve_schema(mut b, fields.len())?
+        for f in fields {
+            reserve_name(mut b, f.0)?
+            names.push(f.0.clone())
+            types.push(f.1.kind)
+            nullable.push(f.1.nullable)
+        }
+    } else {
+        names = column_names(pool, columns, mut b)?
+        for _ in 0..names.len() { types.push(.Any) }
+    }
+    reserve_cells(mut b, rows.len(), names.len())?
+    let output: Vec<Vec<std.json.Value>> = []
+    for id in rows {
+        let .List(items) = pool[id] else { fail DecodeError.Invalid }
+        if items.len() != names.len() { fail DecodeError.Invalid }
+        for i in 0..nullable.len() {
+            let .Cell(value) = pool[items[i]] else { fail DecodeError.Unsupported }
+            if !accepts(types[i], value) || (value.is_null() && !nullable[i]) { fail DecodeError.Unsupported }
+        }
+        let row: Vec<std.json.Value> = []
+        for item in items {
+            let .Cell(value) = pool[item] else { fail DecodeError.Unsupported }
+            row.push(cell(mut b, value)?)
+        }
+        output.push(move row)
+    }
+    storage.push(move output)
+    TableRef { columns: names, types, rows: storage.len() - 1 }
+}
+
+priv fn records_table(pool: Vec<Value>, records: Vec<u64>, columns: Value, use_null: bool, mut b: Budget, mut storage: Vec<Vec<Vec<std.json.Value>>>) -> TableRef fails { DecodeError } {
+    let names = column_names(pool, columns, mut b)?
+    reserve_cells(mut b, records.len(), names.len())?
+    let index = column_index(names)
+    let types: Vec<ColumnType> = []
+    for _ in names { types.push(.Any) }
+    let output: Vec<Vec<std.json.Value>> = []
+    for id in records {
+        let .Record(fields) = pool[id] else { fail DecodeError.Invalid }
+        let row: Vec<std.json.Value> = []
+        for _ in names { row.push(.Null) }
+        for pair in fields {
+            let .Some(pos) = index.get_cloned(pair.0) else { fail DecodeError.Unsupported }
+            let .Cell(value) = pool[pair.1] else { fail DecodeError.Unsupported }
+            row[pos] = cell(mut b, value)?
+        }
+        if !use_null && fields.len() != names.len() { fail DecodeError.Invalid }
+        output.push(move row)
+    }
+    storage.push(move output)
+    TableRef { columns: names, types, rows: storage.len() - 1 }
+}
+
+priv fn exact_integer_text(text: str) -> i64 fails { DecodeError } {
+    let start = if text.starts_with("-") { 1u64 } else { 0u64 }
+    let len = text.len() - start
+    if len == 0 || len > 16 || (text.byte(start) == '0' && len != 1) || text == "-0" { fail DecodeError.Unsupported }
+    for i in start..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail DecodeError.Unsupported }
+    }
+    let n = std.num.parse_i64(text) catch { _ => fail DecodeError.Unsupported }
+    if n < -MAX_INTEGER || n > MAX_INTEGER { fail DecodeError.Unsupported }
+    n
+}
+
+priv fn transform_types(pool: Vec<Value>, table: TableRef, transforms: Vec<u64>, mut b: Budget, mut storage: Vec<Vec<Vec<std.json.Value>>>) -> TableRef fails { DecodeError } {
+    reserve_schema(mut b, table.columns.len())?
+    for name in table.columns { reserve_name(mut b, name)? }
+    let index = column_index(table.columns)
+    let types = table.types.clone()
+    let seen = std.BTreeMap.new<str, ()>()
+    let conversions: Vec<u64> = []
+    for id in transforms {
+        let .List(pair) = pool[id] else { fail DecodeError.Unsupported }
+        if pair.len() != 2 { fail DecodeError.Unsupported }
+        let .Cell(.Str(name)) = pool[pair[0]] else { fail DecodeError.Unsupported }
+        let .Scalar(t) = pool[pair[1]] else { fail DecodeError.Unsupported }
+        charge_work(mut b, name.len())?
+        if seen.contains(name) { fail DecodeError.Unsupported }
+        seen.insert(name.clone(), ())
+        let .Some(pos) = index.get_cloned(name) else { fail DecodeError.Invalid }
+        charge_work(mut b, storage[table.rows].len())?
+        let convert = false
+        for row in storage[table.rows] {
+            if row[pos] is .Str(text) && t.kind == .Int64 {
+                charge_work(mut b, text.len())?
+                let _ = exact_integer_text(text)?
+                convert = true
+            } else if !accepts(t.kind, row[pos]) { fail DecodeError.Unsupported }
+        }
+        if convert { conversions.push(pos) }
+        types[pos] = t.kind
+    }
+    let row_id = table.rows
+    if !conversions.is_empty() {
+        reserve_cells(mut b, storage[table.rows].len(), table.columns.len())?
+        let output: Vec<Vec<std.json.Value>> = []
+        for source in storage[table.rows] {
+            let row: Vec<std.json.Value> = []
+            for item in source { row.push(cell(mut b, item)?) }
+            for pos in conversions {
+                if source[pos] is .Str(text) {
+                    charge_work(mut b, text.len())?
+                    row[pos] = std.json.Value.from_i64(exact_integer_text(text)?)
+                }
+            }
+            output.push(move row)
+        }
+        row_id = storage.len()
+        storage.push(move output)
+    }
+    TableRef { columns: table.columns.clone(), types, rows: row_id }
+}

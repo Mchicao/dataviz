@@ -1,0 +1,318 @@
+namespace dv.dax_parser.project_table
+
+pub struct Unsupported {}
+
+priv const TEXT: u64 = 4096
+priv const SOURCE_BYTES: u64 = 16384
+priv const TOKENS: u64 = 1024
+priv const DEPTH: u64 = 24
+priv const NUMBER_TEXT: u64 = 64
+priv const STEPS: u64 = 4000000
+priv const COPIED_BYTES: u64 = 67108864
+priv const HUGE_COUNT: f64 = 1000000000000000000.0
+
+priv struct Parser {
+    tokens: Vec<str>
+    at: u64
+    refs: Vec<u64>
+}
+
+priv enum Action {
+    Literal { value: std.json.Value }
+    Field { index: u64 }
+    Call { op: str }
+}
+
+priv struct Expr {
+    action: Action
+    args: Vec<Expr>
+}
+
+priv struct Budget {
+    steps: u64
+    text: u64
+}
+
+priv fn index_of(columns: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..columns.len() { if dv.dax_parser.chars.same_ascii(columns[i], name) { return .Some(i) } }
+    .None
+}
+
+priv fn token_end(text: str, at: u64) -> Option<u64> {
+    let byte = text.byte(at)
+    if byte == '"' { return dv.dax_parser.tokens.delimited_end(text, at, dv.dax_parser.tokens.Quotes { close: '"', multiline: false, required: false }) }
+    if byte == '\'' { return dv.dax_parser.tokens.delimited_end(text, at, dv.dax_parser.tokens.Quotes { close: '\'', multiline: false, required: true }) }
+    if byte == '[' { return dv.dax_parser.tokens.plain_end(text, at, ']', true) }
+    if dv.dax_parser.tokens.starts_word(byte) { return .Some(dv.dax_parser.tokens.word_end(text, at)) }
+    if dv.dax_parser.tokens.is_digit(byte) { return .Some(dv.dax_parser.tokens.number_end(text, at)) }
+    if dv.dax_parser.chars.has_at(text, at, "&&") { return .Some(at + 2) }
+    if dv.dax_parser.tokens.is_symbol(byte, "=(),&+-") { .Some(at + 1) } else { .None }
+}
+
+priv fn new_parser(input: str) -> Parser fails { Unsupported } {
+    if input.len() > SOURCE_BYTES { fail Unsupported {} }
+    let tokens: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        at = dv.dax_parser.chars.trim_start_at(input, at)
+        if at >= input.len() { return Parser { tokens, at: 0, refs: [] } }
+        let .Some(end) = token_end(input, at) else { fail Unsupported {} }
+        if tokens.len() >= TOKENS || end - at > TEXT { fail Unsupported {} }
+        tokens.push(input[at..end].clone())
+        at = end
+    }
+}
+
+priv fn done(p: Parser) fails { Unsupported } {
+    if p.at < p.tokens.len() { fail Unsupported {} }
+}
+
+priv fn starts_at(p: Parser, offset: u64, mark: str) -> bool {
+    p.at + offset < p.tokens.len() && p.tokens[p.at + offset].starts_with(mark)
+}
+
+priv fn pop(mut p: Parser) -> str fails { Unsupported } {
+    if p.at >= p.tokens.len() { fail Unsupported {} }
+    p.at += 1
+    p.tokens[p.at - 1].clone()
+}
+
+priv fn take(mut p: Parser, expected: str) -> bool {
+    let found = p.at < p.tokens.len() && dv.dax_parser.chars.same_ascii(p.tokens[p.at], expected)
+    if found { p.at += 1 }
+    found
+}
+
+priv fn require(mut p: Parser, expected: str) fails { Unsupported } {
+    if !take(mut p, expected) { fail Unsupported {} }
+}
+
+priv fn sequence(mut p: Parser, expected: Vec<str>) fails { Unsupported } {
+    for token in expected { require(mut p, token)? }
+}
+
+priv fn name_token(mut p: Parser) -> str fails { Unsupported } {
+    let .Some(inner) = dv.dax_parser.chars.enclosed(pop(mut p)?, "\"", "\"") else { fail Unsupported {} }
+    inner.replace("\"\"", "\"")
+}
+
+priv fn variable_token(mut p: Parser) -> str fails { Unsupported } {
+    let name = pop(mut p)?
+    if !name.starts_with("_") || name.len() < 2 { fail Unsupported {} }
+    name
+}
+
+priv fn table_token(mut p: Parser, source: dv.dax_parser.tables.Source) fails { Unsupported } {
+    let token = pop(mut p)?
+    let name = if dv.dax_parser.chars.enclosed(token, "'", "'") is .Some(inner) { inner.replace("''", "'") } else { token.clone() }
+    if !dv.dax_parser.chars.same_ascii(name, source.table) { fail Unsupported {} }
+}
+
+priv fn extends(columns: Vec<str>, base: Vec<str>) -> bool {
+    if columns.len() < base.len() { return false }
+    for i in 0..base.len() { if columns[i] != base[i] { return false } }
+    true
+}
+
+priv fn column_token(mut p: Parser, source: dv.dax_parser.tables.Source, columns: Vec<str>) -> u64 fails { Unsupported } {
+    if p.at >= p.tokens.len() { fail Unsupported {} }
+    let qualified = !starts_at(p, 0, "[")
+    if qualified { table_token(mut p, source)? }
+    let .Some(name) = dv.dax_parser.chars.enclosed(pop(mut p)?, "[", "]") else { fail Unsupported {} }
+    let .Some(index) = index_of(columns, name) else { fail Unsupported {} }
+    if qualified && (!extends(columns, source.columns) || index >= source.columns.len()) { fail Unsupported {} }
+    p.refs.push(index)
+    index
+}
+
+priv fn literal(move value: std.json.Value) -> Expr { Expr { action: .Literal(value), args: [] } }
+
+priv fn accepts(op: str, count: u64) -> bool {
+    match op {
+        "TRUE" | "BLANK" => count == 0,
+        "LEN" | "NOT" | "ISBLANK" => count == 1,
+        "LEFT" | "RIGHT" | "COALESCE" => count == 2,
+        "IF" => count == 3,
+        "SWITCH" => count >= 4 && count % 2 == 0,
+        _ => false,
+    }
+}
+
+priv fn call(mut p: Parser, source: dv.dax_parser.tables.Source, columns: Vec<str>, depth: u64) -> Expr fails { Unsupported } {
+    let op = std.text.ascii_upper_str(pop(mut p)?)
+    if op == "TRUE" && !starts_at(p, 0, "(") { return literal(.Bool(true)) }
+    require(mut p, "(")?
+    let args: Vec<Expr> = []
+    if !take(mut p, ")") {
+        loop {
+            args.push(parse(mut p, source, columns, depth + 1, 0)?)
+            if take(mut p, ")") { break }
+            require(mut p, ",")?
+        }
+    }
+    if !accepts(op, args.len()) { fail Unsupported {} }
+    Expr { action: .Call(op), args }
+}
+
+priv fn number_literal(token: str) -> Expr fails { Unsupported } {
+    if token.len() > NUMBER_TEXT { fail Unsupported {} }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(token)
+    let .Some(value) = parsed else { fail Unsupported {} }
+    number(value)?
+    literal(value.clone())
+}
+
+priv fn operand(mut p: Parser, source: dv.dax_parser.tables.Source, columns: Vec<str>, depth: u64) -> Expr fails { Unsupported } {
+    if p.at >= p.tokens.len() { fail Unsupported {} }
+    if take(mut p, "(") {
+        let inner = parse(mut p, source, columns, depth + 1, 0)?
+        require(mut p, ")")?
+        return inner
+    }
+    if starts_at(p, 0, "[") || starts_at(p, 1, "[") {
+        return Expr { action: .Field(column_token(mut p, source, columns)?), args: [] }
+    }
+    if starts_at(p, 0, "\"") { return literal(.Str(name_token(mut p)?)) }
+    if dv.dax_parser.tokens.is_digit(p.tokens[p.at].byte(0)) { return number_literal(pop(mut p)?)? }
+    call(mut p, source, columns, depth)?
+}
+
+priv fn priority_at(p: Parser) -> Option<u64> {
+    if p.at >= p.tokens.len() { return .None }
+    match p.tokens[p.at] {
+        "&&" => .Some(1),
+        "=" => .Some(2),
+        "&" => .Some(3),
+        "+" => .Some(4),
+        "-" => .Some(4),
+        _ => .None,
+    }
+}
+
+priv fn parse(mut p: Parser, source: dv.dax_parser.tables.Source, columns: Vec<str>, depth: u64, minimum: u64) -> Expr fails { Unsupported } {
+    if depth >= DEPTH { fail Unsupported {} }
+    let left = operand(mut p, source, columns, depth)?
+    let chain: u64 = 0
+    while priority_at(p) is .Some(priority) && priority >= minimum {
+        chain += 1
+        if chain + depth >= DEPTH { fail Unsupported {} }
+        let op = pop(mut p)?
+        let right = parse(mut p, source, columns, depth + chain, priority + 1)?
+        left = Expr { action: .Call(op), args: [left, right] }
+    }
+    left
+}
+
+priv fn expression(mut p: Parser, source: dv.dax_parser.tables.Source, columns: Vec<str>) -> Expr fails { Unsupported } {
+    parse(mut p, source, columns, 0, 0)?
+}
+
+priv fn spend(mut budget: Budget) fails { Unsupported } {
+    if budget.steps == 0 { fail Unsupported {} }
+    budget.steps -= 1
+}
+
+priv fn copied(value: std.json.Value, mut budget: Budget) -> std.json.Value fails { Unsupported } {
+    spend(mut budget)?
+    if value is .Str { value: text } {
+        if text.len() > TEXT || text.len() > budget.text { fail Unsupported {} }
+        budget.text -= text.len()
+    }
+    value.clone()
+}
+
+priv fn number(value: std.json.Value) -> f64 fails { Unsupported } {
+    if value.is_null() { return 0.0 }
+    let .Some(found) = dv.dax_parser.serde.number_f64(value) else { fail Unsupported {} }
+    found
+}
+
+priv fn numeric(value: f64) -> std.json.Value fails { Unsupported } {
+    if !std.f64.is_finite(value) { fail Unsupported {} }
+    std.json.Value.from_f64(value)
+}
+
+priv fn text(value: std.json.Value) -> str fails { Unsupported } {
+    if value.is_null() { return "" }
+    let .Some(found) = value.as_str() else { fail Unsupported {} }
+    found
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool fails { Unsupported } {
+    if a.is_str() || b.is_str() { return dv.dax_parser.chars.same_ascii(text(a)?, text(b)?) }
+    if a.is_bool() || b.is_bool() {
+        return (a.as_bool() ?? false) == (b.as_bool() ?? false) && (a.is_bool() || a.is_null()) && (b.is_bool() || b.is_null())
+    }
+    number(a)? == number(b)?
+}
+
+priv fn truth(value: std.json.Value) -> bool fails { Unsupported } {
+    let .Some(flag) = value.as_bool() else { fail Unsupported {} }
+    flag
+}
+
+priv fn cut(value: std.json.Value, given: std.json.Value, right: bool) -> std.json.Value fails { Unsupported } {
+    let source = text(value)?
+    let count = number(given)?
+    if count < 0.0 || std.f64.trunc(count) != count { fail Unsupported {} }
+    let wanted = std.f64.min(count, HUGE_COUNT).to_u64()
+    let letters = dv.dax_parser.format_pattern.scalars(source)
+    let skipped = if right && letters.len() > wanted { letters.len() - wanted } else { 0 }
+    let out = ""
+    for i in skipped..letters.len() {
+        if i - skipped >= wanted { break }
+        if std.text.Char.check(letters[i]) is .Some(valid) { out.push_char(valid) }
+    }
+    .Str(out)
+}
+
+priv fn switched(expr: Expr, row: Vec<std.json.Value>, mut budget: Budget) -> std.json.Value fails { Unsupported } {
+    let pivot = evaluate(expr.args[0], row, mut budget)?
+    let at: u64 = 1
+    while at + 1 < expr.args.len() {
+        if equal(pivot, evaluate(expr.args[at], row, mut budget)?)? { return evaluate(expr.args[at + 1], row, mut budget)? }
+        at += 2
+    }
+    evaluate(expr.args[expr.args.len() - 1], row, mut budget)?
+}
+
+priv fn evaluate(expr: Expr, row: Vec<std.json.Value>, mut budget: Budget) -> std.json.Value fails { Unsupported } {
+    match expr.action {
+        .Literal { value } => copied(value, mut budget)?,
+        .Field { index } => {
+            if index >= row.len() { fail Unsupported {} }
+            copied(row[index], mut budget)?
+        }
+        .Call { op } => called(op, expr, row, mut budget)?,
+    }
+}
+
+priv fn called(op: str, expr: Expr, row: Vec<std.json.Value>, mut budget: Budget) -> std.json.Value fails { Unsupported } {
+    spend(mut budget)?
+    if op == "TRUE" { return .Bool(true) }
+    if op == "BLANK" { return .Null }
+    if op == "SWITCH" { return switched(expr, row, mut budget)? }
+    let first = evaluate(expr.args[0], row, mut budget)?
+    match op {
+        "IF" => if truth(first)? { evaluate(expr.args[1], row, mut budget)? } else { evaluate(expr.args[2], row, mut budget)? },
+        "COALESCE" => if first.is_null() { evaluate(expr.args[1], row, mut budget)? } else { first },
+        "ISBLANK" => .Bool(first.is_null()),
+        "NOT" => .Bool(!truth(first)?),
+        "&&" => .Bool(truth(first)? && truth(evaluate(expr.args[1], row, mut budget)?)?),
+        "=" => .Bool(equal(first, evaluate(expr.args[1], row, mut budget)?)?),
+        "&" => {
+            let joined = text(first)?
+            joined.push(text(evaluate(expr.args[1], row, mut budget)?)?)
+            if joined.len() > TEXT { fail Unsupported {} }
+            .Str(joined)
+        }
+        "LEN" => std.json.Value.from_u64(dv.dax_parser.format_pattern.scalars(text(first)?).len()),
+        "LEFT" => cut(first, evaluate(expr.args[1], row, mut budget)?, false)?,
+        "RIGHT" => cut(first, evaluate(expr.args[1], row, mut budget)?, true)?,
+        _ => {
+            let second = evaluate(expr.args[1], row, mut budget)?
+            if first.is_null() && second.is_null() { return .Null }
+            numeric(if op == "+" { number(first)? + number(second)? } else { number(first)? - number(second)? })?
+        }
+    }
+}

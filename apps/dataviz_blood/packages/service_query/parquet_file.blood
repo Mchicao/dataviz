@@ -1,0 +1,41 @@
+namespace dv.service_query
+
+priv fn file_kind(field: PhysicalField) -> dv.parquet_writer.Kind {
+    match field.physical_type {
+        .Boolean => .Boolean,
+        .Int64 => .Int64,
+        .Float64 => .Float64,
+        .Decimal => .Decimal { precision: field.precision ?? 38, scale: field.scale ?? 0 },
+        .String => .Text,
+        .Date => .Date,
+        .Timestamp => .Timestamp { unit: if field.time_unit is .Some(.Ns) { .Nanos } else { .Micros }, timezone: field.timezone.clone() },
+    }
+}
+
+priv fn new_parquet(schema: Vec<PhysicalField>, limits: SnapshotLimits) -> dv.parquet_writer.ParquetWriter fails { dv.service_core.ServiceError } {
+    let columns = [dv.parquet_writer.Column { name: f.name.clone(), kind: file_kind(f), nullable: f.nullable } for f in schema]
+    let options = dv.parquet_writer.Options { codec: .Zstd, group_rows: limits.row_group_rows, group_bytes: limits.row_group_bytes }
+    dv.parquet_writer.ParquetWriter.new(columns, options) catch { _ => fail broken() }
+}
+
+priv fn push_stored(mut file: dv.parquet_writer.ParquetWriter, at: u64, x: Datum) fails { dv.parquet_writer.WriteError } {
+    match x {
+        .Null => { file.push_null(at)? }
+        .Bool(flag) => { file.push_boolean(at, flag)? }
+        .Int(n) => { file.push_whole(at, n)? }
+        .Stamp(n) => { file.push_whole(at, n)? }
+        .Date(days) => { file.push_whole(at, days)? }
+        .Float(f) => { file.push_real(at, f)? }
+        .Text(text) => { file.push_text(at, text)? }
+        .Decimal(n) => { file.push_decimal(at, wide_of(n))? }
+    }
+}
+
+priv fn add_row(mut file: dv.parquet_writer.ParquetWriter, row: Vec<Datum>) fails { dv.parquet_writer.WriteError } {
+    for i in 0..row.len() { push_stored(mut file, i, row[i])? }
+    file.end_rows(1)?
+}
+
+priv fn save_parts(fd: std.os.Fd, parts: Vec<std.bytes.Bytes>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in parts { std.sys.Fs.write_all(fd, part.view_of())? }
+}

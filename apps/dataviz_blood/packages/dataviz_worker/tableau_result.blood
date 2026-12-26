@@ -1,0 +1,435 @@
+namespace dv.dataviz_worker
+
+priv const SEMANTIC_SCHEMA_VERSION: str = "1.0.0"
+priv const RENDER_PLAN_SCHEMA_VERSION: str = "2.1.0"
+priv const PRESENTATION_SCHEMA_VERSION: str = "1.0.0"
+priv const INTERACTION_SCHEMA_VERSION: str = "1.1.0"
+priv const RENDER_PLAN_DESCRIPTION: str = "SourceAST-derived neutral DataVIZ render plan"
+priv const AGGREGATES: [str; 7] = ["sum", "avg", "count", "count_distinct", "min", "max", "median"]
+
+priv struct Rebuild {
+    metrics: std.BTreeMap<str, std.json.Value>
+    visuals: std.BTreeMap<str, std.json.Value>
+    owners: std.BTreeMap<str, std.BTreeSet<str>>
+}
+
+priv fn or_text(value: std.json.Value, key: str) -> std.json.Value { field_or(value, key, quoted("")) }
+
+priv fn or_list(value: std.json.Value, key: str) -> std.json.Value { field_or(value, key, listed([])) }
+
+priv fn copied(value: std.json.Value, keys: [str]) -> Record {
+    let out = record()
+    for key in keys { put(mut out, key, or_text(value, key)) }
+    out
+}
+
+priv fn bound_expression(expression: std.json.Value, aggregation: Option<str>, metrics: std.BTreeMap<str, std.json.Value>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    let .Some(name) = aggregation else { return expression.clone() }
+    let kind = text(expression, "kind")
+    if name == "year" && kind == "field_ref" { return year_of(expression) }
+    if among(AGGREGATES, name) {
+        if kind == "field_ref" { return expression_of("agg", name, "", [expression.clone()]) }
+        if kind == "measure_ref" {
+            let metric = metrics.get_cloned(text(expression, "name")) ?? fail internal("Metric missing for binding aggregation.")
+            let body = required(metric, "expression", "Metric missing expression.")?
+            if is_kind(body, "agg") && size_of(body, "children") == 1 { return with(body, "name", quoted(name)) }
+            if is_kind(body, "lod") && is_text(body, "name", "include") { return expression_of("agg", name, "", [body]) }
+        }
+    }
+    fail internal("Binding aggregation requires an allowed aggregate over a field.")
+}
+
+priv fn query_limit(query: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if is_null_field(query, "limit") { return .Null }
+    let found = number_from(required_text(query, "limit", "Query limit invalid.")?, "Query limit invalid.")?
+    if !found.is_number() { fail internal("Query limit invalid.") }
+    found
+}
+
+priv fn decode_query(raw: std.json.Value, metrics: std.BTreeMap<str, std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let datasource = required_text(raw, "from_datasource", "Query missing from_datasource.")?
+    let select: Vec<std.json.Value> = []
+    for entry in required_list(raw, "select", "Query missing select.")? {
+        let expression = decode_expression(required(entry, "expression", "Select item missing expression.")?)?
+        let alias = required_text(entry, "alias", "Select item missing alias.")?
+        select.push(object([("expression", bound_expression(expression, text_field(entry, "aggregation"), metrics)?), ("alias", quoted(alias))]))
+    }
+    let filters: Vec<std.json.Value> = []
+    for entry in required_list(raw, "filters", "Query missing filters.")? {
+        let op = required_text(entry, "op", "Filter missing op.")?
+        let expression = decode_expression(required(entry, "expression", "Filter missing expression.")?)?
+        let filter = record()
+        put(mut filter, "op", quoted(op))
+        put(mut filter, "expression", expression)
+        put(mut filter, "values", untagged_values(entry, "Filter missing values.")?)
+        if field(entry, "context").as_bool() ?? false { put(mut filter, "context", flag(true)) }
+        filters.push(finished(move filter))
+    }
+    let groups: Vec<std.json.Value> = []
+    for entry in required_list(raw, "group_by", "Query missing group_by.")? { groups.push(decode_expression(entry)?) }
+    let sorts: Vec<std.json.Value> = []
+    for entry in required_list(raw, "sort_by", "Query missing sort_by.")? {
+        let expression = decode_expression(required(entry, "expression", "SortKey missing expression.")?)?
+        sorts.push(object([("expression", expression), ("direction", quoted(required_text(entry, "direction", "SortKey missing direction.")?))]))
+    }
+    object([
+        ("from_datasource", quoted(datasource)),
+        ("select", listed(move select)),
+        ("filters", listed(move filters)),
+        ("group_by", listed(move groups)),
+        ("sort_by", listed(move sorts)),
+        ("limit", query_limit(raw)?),
+        ("parameters", empty_object()),
+        ("selections", listed([])),
+    ])
+}
+
+priv fn default_theme() -> std.json.Value {
+    object([
+        ("font_family", quoted("Segoe UI, sans-serif")),
+        ("font_size_pt", decimal(10.0)),
+        ("primary_color", quoted("#111827")),
+        ("background_color", quoted("#FFFFFF")),
+        ("card_background_color", quoted("#FFFFFF")),
+        ("text_color", quoted("#1F2937")),
+        ("color_palette", texts(["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"])),
+        ("border_color", quoted("#E5E7EB")),
+        ("border_width_px", decimal(0.0)),
+        ("border_radius_px", decimal(0.0)),
+        ("shadow_enabled", flag(false)),
+    ])
+}
+
+priv fn default_accessibility() -> std.json.Value {
+    object([
+        ("alt_text", quoted("")),
+        ("aria_label", quoted("")),
+        ("tab_index", counted(0)),
+        ("screen_reader_summary", quoted("")),
+        ("high_contrast_aware", flag(true)),
+    ])
+}
+
+priv fn rebuild_of(model: std.json.Value) -> Rebuild {
+    let out = Rebuild {
+        metrics: std.BTreeMap.new<str, std.json.Value>(), visuals: std.BTreeMap.new<str, std.json.Value>(),
+        owners: std.BTreeMap.new<str, std.BTreeSet<str>>(),
+    }
+    each(model, "metrics", { metric => if text_field(metric, "name") is .Some(name) { out.metrics.insert(name.clone(), metric.clone()) } })
+    each(model, "entities", { entity =>
+        let owner = text(entity, "name")
+        each(entity, "fields", { item =>
+            if text_field(item, "name") is .Some(name) {
+                let known = out.owners.get_cloned(name) ?? std.BTreeSet.new<str>()
+                known.insert(owner.clone())
+                out.owners.insert(name.clone(), known)
+            }
+        })
+    })
+    out
+}
+
+priv const DRAWN_KEYS: [(str, str); 3] = [("circle_view", "horizontal"), ("circle_view", "connect_by"), ("combo", "second_axis")]
+
+priv fn add_drawing(mut out: Record, raw: std.json.Value) {
+    let spec: Option<dv.custom_visual.CustomVisualSpec> = .None
+    let is_drawn = text(raw, "kind") == "custom_visual" && !is_null_field(raw, "custom_spec")
+    if is_drawn { spec = (try dv.custom_visual.parse_spec(field(raw, "custom_spec"))).ok() }
+    put(mut out, "kind", if is_drawn && spec is .None { quoted("table") } else { field(raw, "kind") })
+    if spec is .Some(found) { put(mut out, "custom_spec", found.normalized.clone()) }
+    if text(raw, "kind") == "map" && text(raw, "map_style") == "density" { put(mut out, "map_style", quoted("density")) }
+    for (kind, key) in DRAWN_KEYS { if text(raw, "kind") == kind && !is_null_field(raw, key) { put(mut out, key, field(raw, key)) } }
+}
+
+priv fn rebuilt_visual(raw: std.json.Value, name: str, query: std.json.Value, blended_sources: Vec<str>, domains: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = record()
+    put(mut out, "name", quoted(name))
+    add_drawing(mut out, raw)
+    put(mut out, "data_roles", field_or(raw, "data_roles", empty_object()))
+    put(mut out, "page", or_text(raw, "page"))
+    put(mut out, "title", or_text(raw, "title"))
+    put(mut out, "geometry", field_or(raw, "geometry", empty_object()))
+    put(mut out, "query", query.clone())
+    put(mut out, "forecast", field(raw, "forecast"))
+    if !blended_sources.is_empty() { put(mut out, "blended_sources", texts(blended_sources)) }
+    if has(raw, "image") { put(mut out, "image", field(raw, "image")) }
+    if without_prefix(text(field(raw, "data_roles"), "filter_target"), "parameter:") is .Some(parameter) && domains.get_cloned(parameter) is .Some(domain) {
+        put(mut out, "parameter_domain", domain.clone())
+    }
+    let policy = text(raw, "liveness_policy")
+    if !policy.is_empty() { put(mut out, "liveness_policy", quoted(policy)) }
+    if !is_null_field(raw, "format_string") { put(mut out, "format_string", field(raw, "format_string")) }
+    for key in ["role_formats", "role_labels"] {
+        if field(raw, key).is_object() { put(mut out, key, field(raw, key)) }
+    }
+    finished(move out)
+}
+
+priv fn Rebuild.visual_list(mut r: Rebuild, document: dv.service_migration.SourceAst, model: std.json.Value, response: std.json.Value) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    let domains = parameter_domains(document)
+    let blended = blended_metrics(model)
+    let out: Vec<std.json.Value> = []
+    for raw in required_list(response, "visuals", "Render-plan response missing visuals.")? {
+        let name = required_text(raw, "name", "Visual missing name.")?
+        let query: std.json.Value = if is_null_field(raw, "query") { .Null } else { decode_query(field(raw, "query"), r.metrics)? }
+        let visual = rebuilt_visual(raw, name, query, queried_blends(query, blended).to_vec_cloned(), domains)
+        r.visuals.insert(name, visual.clone())
+        out.push(visual)
+    }
+    listed(move out)
+}
+
+priv fn rebuilt_interactions(response: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for raw in required_list(response, "interactions", "Render-plan response missing interactions.")? {
+        let entry = copied(raw, ["name", "source", "target", "kind", "data_role"])
+        put(mut entry, "values", untagged_values(raw, "Interaction missing values.")?)
+        out.push(finished(move entry))
+    }
+    listed(move out)
+}
+
+priv fn rebuilt_filters(response: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for raw in required_list(response, "filters", "Render-plan response missing filters.")? {
+        let entries: Vec<(str, std.json.Value)> = [
+            ("name", or_text(raw, "name")),
+            ("target", decode_expression(required(raw, "target", "Filter missing target.")?)?),
+            ("operator", or_text(raw, "operator")),
+            ("values", untagged_values(raw, "Filter missing values.")?),
+            ("applies_to", or_list(raw, "applies_to")),
+            ("description", quoted("")),
+            ("viewer_hidden", flag(false)),
+            ("viewer_locked", flag(false)),
+        ]
+        if field(raw, "context").as_bool() ?? false { entries.push(("context", flag(true))) }
+        out.push(object(move entries))
+    }
+    listed(move out)
+}
+
+priv fn rebuilt_geometry(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let found = field(raw, "geometry")
+    if !found.is_object() { fail internal("VisualPresentation missing geometry.") }
+    let out = record()
+    for key in ["x", "y", "width", "height"] { put(mut out, key, field_or(found, key, decimal(0.0))) }
+    put(mut out, "z_index", field_or(found, "z_index", counted(0)))
+    put(mut out, "layout_mode", field_or(found, "layout_mode", quoted("tiled")))
+    put(mut out, "padding", listed([decimal(0.0), decimal(0.0), decimal(0.0), decimal(0.0)]))
+    finished(move out)
+}
+
+priv fn sort_of(query: std.json.Value) -> Option<(str, str)> {
+    if !query.is_object() || !has(query, "limit") || !is_null_field(query, "limit") { return .None }
+    let sorts = items(query, "sort_by")
+    if sorts.is_empty() { return .None }
+    .Some((text_field(field(sorts[0], "expression"), "name")?, text_field(sorts[0], "direction")?))
+}
+
+priv fn is_bound_field(roles: std.json.Value, name: str) -> bool {
+    for key in names_of(roles) {
+        if is_text(roles, key, "field:$name") { return true }
+    }
+    false
+}
+
+priv fn Rebuild.is_ambiguous(r: Rebuild, name: str, datasource: str) -> bool {
+    let .Some(owners) = r.owners.get_cloned(name) else { return false }
+    owners.contains(datasource) && (owners.len() > 1 || r.metrics.contains(name))
+}
+
+priv fn Rebuild.bindings(r: Rebuild, raw: std.json.Value, spec: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let query = field(spec, "query")
+    let datasource = text(query, "from_datasource")
+    let sort = sort_of(query)
+    let out: Vec<std.json.Value> = []
+    for binding in required_list(raw, "bindings", "VisualPresentation missing bindings.")? {
+        let name = text(binding, "field_name")
+        let aggregation = field(binding, "aggregation")
+        let order: std.json.Value = .Null
+        if sort is .Some(known) && known.0 == name && aggregation.is_null() {
+            order = quoted(known.1)
+            sort = .None
+        }
+        if !datasource.is_empty() && r.is_ambiguous(name, datasource) && is_bound_field(field(spec, "data_roles"), name) { name = "$datasource.$name" }
+        out.push(object([
+            ("binding_id", or_text(binding, "binding_id")),
+            ("field_name", quoted(name)),
+            ("role", or_text(binding, "role")),
+            ("aggregation", aggregation),
+            ("format_string", .Null),
+            ("display_name", field(binding, "display_name")),
+            ("sort_order", order),
+        ]))
+    }
+    listed(move out)
+}
+
+priv fn Rebuild.presented(r: Rebuild, raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let id = required_text(raw, "visual_id", "VisualPresentation missing visual_id.")?
+    let spec = r.visuals.get_cloned(id) ?? .Null
+    let geometry = rebuilt_geometry(raw)?
+    let bindings = r.bindings(raw, spec)?
+    let properties = record()
+    if has(spec, "image") { put(mut properties, "image", field(spec, "image")) }
+    if has(raw, "query_unavailable_reason") { put(mut properties, "query_unavailable_reason", field(raw, "query_unavailable_reason")) }
+    if has(spec, "map_style") { put(mut properties, "map_style", field(spec, "map_style")) }
+    if has(spec, "custom_spec") { put(mut properties, "custom_visual_spec", field(spec, "custom_spec")) }
+    let style = record()
+    for (_, key) in DRAWN_KEYS { if has(spec, key) { put(mut style, key, field(spec, key)) } }
+    if has(spec, "horizontal") || has(spec, "connect_by") || has(spec, "second_axis") { put(mut properties, "display_style", finished(move style)) }
+    let is_redrawn = text(raw, "intent") == "custom_visual" && text(spec, "kind") == "table"
+    object([
+        ("visual_id", quoted(id)),
+        ("intent", if is_redrawn { quoted("table") } else { or_text(raw, "intent") }),
+        ("title", or_text(raw, "title")),
+        ("subtitle", quoted("")),
+        ("geometry", geometry),
+        ("bindings", bindings),
+        ("style", default_theme()),
+        ("accessibility", default_accessibility()),
+        ("is_visible", flag(!is_text(field(spec, "geometry"), "visibility", "hidden"))),
+        ("properties", finished(move properties)),
+    ])
+}
+
+priv fn Rebuild.presentation_pages(r: Rebuild, response: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for raw in required_list(response, "presentation_pages", "Render-plan response missing presentation_pages.")? {
+        let visuals: Vec<std.json.Value> = []
+        for visual in required_list(raw, "visuals", "Presentation page missing visuals.")? { visuals.push(r.presented(visual)?) }
+        let page = copied(raw, ["page_id", "name", "display_name"])
+        put(mut page, "is_hidden", flag(false))
+        put(mut page, "width", decimal(1280.0))
+        put(mut page, "height", decimal(720.0))
+        put(mut page, "theme", default_theme())
+        put(mut page, "accessibility", default_accessibility())
+        put(mut page, "visuals", listed(move visuals))
+        put(mut page, "properties", empty_object())
+        out.push(finished(move page))
+    }
+    listed(move out)
+}
+
+priv fn page_filter(entry: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = copied(entry, ["filter_id", "name", "target_field", "operator"])
+    put(mut out, "values", untagged_values(entry, "FilterCondition missing values.")?)
+    put(mut out, "scope", field_or(entry, "scope", quoted("page")))
+    put(mut out, "target_visual_ids", or_list(entry, "target_visual_ids"))
+    put(mut out, "is_interactive_slicer", field_or(entry, "is_interactive_slicer", flag(false)))
+    finished(move out)
+}
+
+priv fn cross_filter(entry: std.json.Value) -> std.json.Value {
+    let out = copied(entry, ["rule_id", "source_visual_id"])
+    put(mut out, "target_visual_ids", or_list(entry, "target_visual_ids"))
+    put(mut out, "behavior", field_or(entry, "behavior", quoted("filter")))
+    put(mut out, "bidirectional", flag(false))
+    finished(move out)
+}
+
+priv fn drill_rule(entry: std.json.Value) -> std.json.Value {
+    let out = copied(entry, ["drill_id", "target_visual_id"])
+    put(mut out, "hierarchy_levels", or_list(entry, "hierarchy_levels"))
+    put(mut out, "current_level_index", counted(0))
+    put(mut out, "allow_drill_down", flag(true))
+    put(mut out, "allow_drill_up", flag(true))
+    put(mut out, "drill_through_page_id", .Null)
+    finished(move out)
+}
+
+priv fn navigation(entry: std.json.Value) -> std.json.Value {
+    object([
+        ("action_id", field(entry, "action_id")),
+        ("trigger_source_id", field(entry, "trigger_source_id")),
+        ("kind", quoted("page_nav")),
+        ("target_page_id", field(entry, "target_page_id")),
+        ("target_url", .Null),
+        ("parameters", empty_object()),
+    ])
+}
+
+priv fn interaction_pages(response: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for raw in required_list(response, "interaction_pages", "Render-plan response missing interaction_pages.")? {
+        let filters: Vec<std.json.Value> = []
+        for entry in required_list(raw, "filters", "Interaction page missing filters.")? { filters.push(page_filter(entry)?) }
+        let crossed = [cross_filter(entry) for entry in required_list(raw, "cross_filters", "Interaction page missing cross_filters.")?]
+        let drills = [drill_rule(entry) for entry in required_list(raw, "drills", "Interaction page missing drills.")?]
+        out.push(object([
+            ("page_id", or_text(raw, "page_id")),
+            ("selections", listed([])),
+            ("filters", listed(move filters)),
+            ("cross_filters", listed(crossed)),
+            ("drills", listed(drills)),
+            ("tooltips", listed([])),
+            ("navigations", listed([navigation(entry) for entry in items(raw, "navigations")])),
+        ]))
+    }
+    listed(move out)
+}
+
+priv fn rebuilt_compilation(document: dv.service_migration.SourceAst, compiled: std.json.Value, response: std.json.Value) -> dv.service_migration.SourceAstCompilation
+    fails { dv.service_core.ServiceError } {
+    let r = rebuild_of(compiled)
+    let capabilities = required_list(response, "capabilities", "Render-plan response missing capabilities.")?
+    let visuals = r.visual_list(document, compiled, response)?
+    let interactions = rebuilt_interactions(response)?
+    let model = with(compiled, "filters", rebuilt_filters(response)?)
+    let metadata = required(response, "metadata", "Render-plan response missing metadata.")?
+    let safe_metadata = required(response, "safe_metadata", "Render-plan response missing safe_metadata.")?
+    let plan = dv.store_authoring.declare_parameters(object([
+        ("schema_version", quoted(RENDER_PLAN_SCHEMA_VERSION)),
+        ("visuals", visuals),
+        ("interactions", interactions),
+        ("description", quoted(RENDER_PLAN_DESCRIPTION)),
+    ]), model)
+    if metadata.is_object() && metadata.len() > 0 { plan = with(plan, "metadata", metadata) }
+    let presentation = object([
+        ("schema_version", quoted(PRESENTATION_SCHEMA_VERSION)),
+        ("doc_id", quoted(document.root.name)),
+        ("title", quoted(document.root.name)),
+        ("theme", default_theme()),
+        ("pages", r.presentation_pages(response)?),
+        ("metadata", safe_metadata.clone()),
+    ])
+    let interaction = object([
+        ("schema_version", quoted(INTERACTION_SCHEMA_VERSION)),
+        ("doc_id", quoted(document.root.name)),
+        ("global_filters", listed([])),
+        ("pages", interaction_pages(response)?),
+        ("metadata", safe_metadata),
+    ])
+    dv.service_migration.SourceAstCompilation {
+        semantic_model: model,
+        capability_report: object([
+            ("schema_version", quoted(SEMANTIC_SCHEMA_VERSION)),
+            ("source_schema_version", quoted(dv.service_migration.SCHEMA_VERSION)),
+            ("capabilities", listed(capabilities)),
+        ]),
+        presentation_ir: presentation,
+        interaction_ir: interaction,
+        render_plan: plan,
+    }
+}
+
+priv fn compiled_model(document: dv.service_migration.SourceAst) -> std.json.Value needs { std.Log } fails { dv.service_core.ServiceError } {
+    let request = semantic_request(document)?.encode()
+    let output = dv.source_semantic.execute(std.bytes.of_str(request)) catch { dv.source_semantic.Failure { reason } => fail explained(dv.source_semantic.PROTOCOL, reason) }
+    let answer = accepted(dv.source_semantic.PROTOCOL, output.view_of())?
+    let decoded = decode_semantic_model(required(answer, "model", "Source-semantic returned no model.")?)?
+    let allowed = allow_parameter_values(decoded, parameter_domains(document))
+    link_calculations(document, describe_with_captions(allowed, captions(document)))
+}
+
+pub layer SourceAstCompiler.Live: dv.service_migration.SourceAstCompiler needs { std.Log, std.sys.Clock } {
+    fn compile_source_ast(document: dv.service_migration.SourceAst) -> dv.service_migration.SourceAstCompilation fails { dv.service_core.ServiceError } {
+        let sheets = lower_sheets(document, compiled_model(document)?)
+        let today = std.sys.Clock.wall().ns.div_floor(86400000000000)
+        let request = render_plan_request(sheets.document, sheets.model, today)?.encode()
+        let output = dv.ast_render_plan.execute(std.bytes.of_str(request)) catch { dv.ast_render_plan.Fail { reason } => fail explained(dv.ast_render_plan.PROTOCOL, reason) }
+        rebuilt_compilation(document, sheets.model, accepted(dv.ast_render_plan.PROTOCOL, std.bytes.of_str(output))?)?
+    }
+}

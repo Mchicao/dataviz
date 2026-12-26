@@ -1,0 +1,144 @@
+namespace dv.source_semantic
+
+priv const MAX_MEMORY: u64 = 1610612736
+
+@derive(Copy, Eq)
+priv enum Part {
+    Kind
+    Name
+    Value
+    DataType
+    Entity
+    Op
+    Distinct
+    Children
+}
+
+priv struct Expr {
+    order: Vec<Part>
+    kind: str
+    name: str
+    value: std.json.Value
+    data_type: str
+    entity: str
+    op: str
+    distinct: bool
+    children: Vec<Expr>
+}
+
+priv struct Members {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+@derive(Copy)
+priv struct Budget {
+    bytes: u64
+    nodes: u64
+    deadline: u64
+}
+
+priv fn members() -> Members { Members { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn put(mut out: Members, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+priv fn put_text(mut out: Members, key: str, value: str) { put(mut out, key, .Str { value: value.clone() }) }
+
+priv fn put_flag(mut out: Members, key: str, value: bool) { put(mut out, key, .Bool { value }) }
+
+priv fn object(move out: Members) -> std.json.Value { .Object { keys: out.keys, values: out.values } }
+
+priv fn list(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in move values { items.push(move value) }
+    .List { items }
+}
+
+priv fn pair(tag: str, move payload: std.json.Value) -> std.json.Value {
+    list([.Str { value: tag.clone() }, move payload])
+}
+
+priv fn null_scalar() -> std.json.Value { pair("null", .Null) }
+
+priv fn default_order() -> Vec<Part> { [.Kind, .Name, .Value, .DataType, .Entity, .Op, .Distinct, .Children] }
+
+priv fn expr(kind: str, name: str) -> Expr {
+    Expr {
+        order: default_order(),
+        kind: kind.clone(),
+        name: name.clone(),
+        value: null_scalar(),
+        data_type: "unknown",
+        entity: "",
+        op: "",
+        distinct: false,
+        children: [],
+    }
+}
+
+priv fn aggregate(move expression: Expr, name: str) -> Expr {
+    let result = expr("agg", name)
+    result.children.push(move expression)
+    result
+}
+
+priv fn has_aggregate(value: Expr) -> bool {
+    if one_of(value.kind, ["agg", "lod", "window"]) { return true }
+    for child in value.children {
+        if has_aggregate(child) { return true }
+    }
+    false
+}
+
+priv fn expr_value(move value: Expr) -> std.json.Value {
+    let children: Vec<std.json.Value> = []
+    for child in move value.children { children.push(expr_value(move child)) }
+    let out = members()
+    for part in value.order {
+        match part {
+            .Kind => put_text(mut out, "kind", value.kind),
+            .Name => put_text(mut out, "name", value.name),
+            .Value => put(mut out, "value", value.value.clone()),
+            .DataType => put_text(mut out, "data_type", value.data_type),
+            .Entity => put_text(mut out, "entity", value.entity),
+            .Op => put_text(mut out, "op", value.op),
+            .Distinct => put_flag(mut out, "distinct", value.distinct),
+            .Children => put(mut out, "children", list(std.mem.take(mut children))),
+        }
+    }
+    object(move out)
+}
+
+priv fn charge(mut budget: Budget, bytes: u64, nodes: u64) fails { Failure } {
+    budget.bytes = budget.bytes.saturating_add(bytes)
+    budget.nodes = budget.nodes.saturating_add(nodes)
+    if budget.bytes > MAX_BYTES { fail failure("output byte budget") }
+    if budget.nodes > MAX_NODES { fail failure("output node budget") }
+    if budget.nodes * 512 + budget.bytes * 8 > MAX_MEMORY { fail failure("output memory estimate") }
+    if std.perf.now_ns() > budget.deadline { fail failure("deadline budget") }
+}
+
+priv fn reserve(mut budget: Budget, value: std.json.Value) fails { Failure } {
+    charge(mut budget, 32, 1)?
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {}
+        .Str { value: content } => charge(mut budget, content.len() * 6, 0)?,
+        .List { items } => {
+            for i in 0..items.len() { reserve(mut budget, items.get(i))? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                charge(mut budget, keys.get(i).len() * 6 + 8, 0)?
+                reserve(mut budget, values.get(i))?
+            }
+        }
+    }
+}
+
+priv fn copy_of(mut budget: Budget, value: std.json.Value) -> std.json.Value fails { Failure } {
+    reserve(mut budget, value)?
+    value.clone()
+}

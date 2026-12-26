@@ -1,0 +1,118 @@
+namespace dv.fidelity_oracle
+
+priv struct SourcePage {
+    id: str
+    name: str
+    display: str
+}
+
+priv fn source_pages(presentation: std.json.Value) -> Vec<SourcePage> fails { dv.fidelity_corpus.Failure } {
+    let out: Vec<SourcePage> = []
+    if presentation.is_null() { return out }
+    for page in listed(presentation, "pages")? {
+        out.push(SourcePage { id: text(page, "page_id")?, name: text(page, "name")?, display: page_display(page)? })
+    }
+    out
+}
+
+priv fn pbir_visual_name(page_name: str, visual_id: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("visual\u{1f}$page_name\u{1f}$visual_id"))[..20].clone()
+}
+
+priv fn emitted_edges(index: Index, display: str) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    let .Some(page) = page_by_display(index, display) else { return out }
+    let .Some(edges) = page.data.get_view("visualInteractions") else { return out }
+    if !edges.is_array() { return out }
+    for i in 0..edges.len() {
+        let .Some(edge) = edges.at_view(i) else { continue }
+        if !edge.is_object() { continue }
+        let source = text_or_empty(at_path(edge, ["source"]))
+        let target = text_or_empty(at_path(edge, ["target"]))
+        let kind = text_or_empty(at_path(edge, ["type"]))
+        out.insert(combined_key([source, target, kind]), ())
+    }
+    out
+}
+
+priv fn interaction_type(behavior: str) -> Option<str> {
+    if behavior == "filter" { return .Some("DataFilter") }
+    if behavior == "highlight" { return .Some("HighlightFilter") }
+    if behavior == "none" { return .Some("NoFilter") }
+    .None
+}
+
+priv fn rule_verdict(rule: std.json.Value, page_id: str, page_name: Option<str>, emitted: std.BTreeMap<str, ()>, context: Context) -> Verdict fails { dv.fidelity_corpus.Failure } {
+    let rule_id = text(rule, "rule_id")?
+    let subject = element("layout", rule_id, "cross_filter:$page_id:$rule_id")
+    let targets = text_items(rule, "target_visual_ids")?
+    let kind = interaction_type(text(rule, "behavior")?)
+    let review = "cross-filter rule ${shown(context, rule_id)} lacks an explicit PBIR edge (page/targets/behavior incomplete); default interaction requires review"
+    let .Some(page) = page_name else { return approximate(context, subject, "needs_manual_verification", review, [], true) }
+    let .Some(edge_type) = kind else { return approximate(context, subject, "needs_manual_verification", review, [], true) }
+    if targets.is_empty() { return approximate(context, subject, "needs_manual_verification", review, [], true) }
+    let source = pbir_visual_name(page, text(rule, "source_visual_id")?)
+    let bidirectional = dv.fidelity_corpus.bool_member(rule, "bidirectional")?
+    let complete = true
+    for id in targets {
+        let target = pbir_visual_name(page, id)
+        if !emitted.contains(combined_key([source.clone(), target.clone(), edge_type.clone()])) { complete = false }
+        if bidirectional && !emitted.contains(combined_key([target.clone(), source.clone(), edge_type.clone()])) { complete = false }
+    }
+    if complete { return native(context, subject, []) }
+    unsupported(subject, "semantic_mismatch", "cross-filter rule ${shown(context, rule_id)} missing native PBIR visualInteractions edge", [])
+}
+
+priv fn assess_global_filters(interaction: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let preserved = std.BTreeMap.new<str, ()>()
+    add_labels(mut preserved, index.report_labels)
+    for item in listed(interaction, "global_filters")? {
+        let name = text(item, "name")?
+        let check = FilterCheck {
+            name: name.clone(),
+            operator: text(item, "operator")?,
+            source_id: "global_filter:$name",
+            subject: "global filter",
+            missing: "global filter ${shown(context, name)} not emitted in report filterConfig",
+        }
+        let evidence = optional_audit(index.report_file, "global filter '$name' audit")?
+        out.push(filter_verdict(context, check, preserved, evidence))
+    }
+}
+
+priv fn assess_page_filters(page: std.json.Value, display: str, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let page_id = text(page, "page_id")?
+    let preserved = std.BTreeMap.new<str, ()>()
+    add_labels(mut preserved, labels_for_display(index, index.page_labels, display))
+    add_labels(mut preserved, labels_for_display(index, index.visual_labels, display))
+    for item in listed(page, "filters")? {
+        let name = text(item, "name")?
+        let check = FilterCheck {
+            name: name.clone(),
+            operator: text(item, "operator")?,
+            source_id: "page_filter:$page_id:$name",
+            subject: "page filter",
+            missing: "page filter ${shown(context, name)} on ${shown(context, page_id)} not preserved in page.json",
+        }
+        out.push(filter_verdict(context, check, preserved, []))
+    }
+}
+
+priv fn assess_interaction(interaction: std.json.Value, presentation: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    if interaction.is_null() { return }
+    let pages = source_pages(presentation)?
+    assess_global_filters(interaction, index, context, mut out)?
+    for page in listed(interaction, "pages")? {
+        let page_id = text(page, "page_id")?
+        let display = page_id.clone()
+        let page_name: Option<str> = .None
+        for source in pages {
+            if source.id != page_id { continue }
+            display = source.display.clone()
+            if page_name.is_none() { page_name = .Some(source.name.clone()) }
+        }
+        assess_page_filters(page, display, index, context, mut out)?
+        let emitted = emitted_edges(index, display)
+        for rule in listed(page, "cross_filters")? { out.push(rule_verdict(rule, page_id, page_name, emitted, context)?) }
+    }
+}

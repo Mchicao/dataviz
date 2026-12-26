@@ -1,0 +1,389 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const FIRST_DATE_YEAR: i64 = 1900
+priv const LAST_DATE_YEAR: i64 = 9999
+priv const MAX_DIGITS: i64 = 14
+priv const GROUPS: u64 = 6
+
+priv enum DateMark {
+    Field { character: u32, count: u64 }
+    Fixed { character: u32 }
+}
+
+priv fn whole_part(move part: Node) -> Node fails { Fail } {
+    if is_blank(part) { return number_node(0)? }
+    if !numeric(part) { fail .Unsupported }
+    nearest(move part)?
+}
+
+priv fn written_part(text: str) -> Option<i64> {
+    if text.is_empty() || text.len() > 4 { return .None }
+    let .Some(number) = dv.dax_parser.dates.digits_at(text, 0, text.len()) else { return .None }
+    .Some(number.to_i64())
+}
+
+priv fn written_date(text: str) -> Option<i64> {
+    let normal = text.replace("/", "-")
+    let parts = normal.split("-")
+    if parts.len() != 3 { return .None }
+    let first = written_part(parts[0]) ?? -1
+    let second = written_part(parts[1]) ?? -1
+    let third = written_part(parts[2]) ?? -1
+    if first < 0 || second < 0 || third < 0 || parts[1].len() > 2 { return .None }
+    if parts[0].len() == 4 && parts[2].len() <= 2 { return dv.dax_parser.dates.day_of(first, second, third) }
+    if parts[0].len() > 2 || parts[2].len() != 4 { return .None }
+    if first == second || second > 12 { return dv.dax_parser.dates.day_of(third, first, second) }
+    if first > 12 { return dv.dax_parser.dates.day_of(third, second, first) }
+    .None
+}
+
+priv fn date_of(args: Vec<Node>) -> Node fails { Fail } {
+    let year = whole_part(args[0].clone())?
+    let month = whole_part(args[1].clone())?
+    let date = whole_part(args[2].clone())?
+    let given = whole_literal(year)
+    if given is .Some(value) {
+        if value < FIRST_DATE_YEAR || value > LAST_DATE_YEAR { fail .Unsupported }
+        if whole_literal(month) is .Some(place) && whole_literal(date) is .Some(day) {
+            let .Some(found) = dv.dax_parser.dates.calendar_day(value, place, day) else { fail .Unsupported }
+            return day_node(found)?
+        }
+    } else {
+        year = coalesced(move year, number_node(0)?)?
+        year = when(below(year, FIRST_DATE_YEAR)?, unavailable()?, move year)?
+    }
+    let whole = binary("mul", move year, number_node(12)?)?
+    let months = binary("add", move whole, coalesced(move month, number_node(0)?)?)?
+    let offset = binary("sub", move months, number_node(FIRST_DATE_YEAR * 12 + 1)?)?
+    let days = binary("sub", coalesced(move date, number_node(0)?)?, number_node(1)?)?
+    let .Some(first) = dv.dax_parser.dates.day_of(FIRST_DATE_YEAR, 1, 1) else { fail .Unsupported }
+    let start = func("date_add", [day_node(first)?, text_node("months")?, func("to_integer", [offset])?])?
+    func("date_add", [start, text_node("days")?, func("to_integer", [days])?])?
+}
+
+priv fn days_between(start: Node, end: Node, unit: str) -> Node fails { Fail } {
+    func("date_diff", [start_of(start.clone(), unit)?, start_of(end.clone(), unit)?])?
+}
+
+priv fn date_position(date: Node, unit: str) -> Node fails { Fail } {
+    let year = func("year", [date.clone()])?
+    if unit == "year" { return year }
+    let parts: i64 = if unit == "month" { 12 } else { 4 }
+    binary("add", binary("mul", move year, number_node(parts)?)?, func(unit, [date.clone()])?)?
+}
+
+priv fn date_difference(start: Node, end: Node, unit: str) -> Node fails { Fail } {
+    if !is_date(start) || !is_date(end) { fail .Unsupported }
+    let open: Vec<Node> = []
+    if !solid(start) { open.push(start.clone()) }
+    if !solid(end) { open.push(end.clone()) }
+    let passed = match unit {
+        "day" => days_between(start, end, "day")?,
+        "week" => func("to_integer", [binary("div", days_between(start, end, "week_sunday")?, number_node(7)?)?])?,
+        "month" | "quarter" | "year" => binary("sub", date_position(end, unit)?, date_position(start, unit)?)?,
+        _ => fail .Unsupported,
+    }
+    known(open, move passed)?
+}
+
+priv fn padded(move part: Node) -> Node fails { Fail } {
+    let shown = func("to_string", [part.clone()])?
+    let guard = below(part, 10)?
+    when(move guard, binary("concat", text_node("0")?, shown.clone())?, move shown)?
+}
+
+priv const SHORT_MONTHS: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+priv const LONG_MONTHS: str = "January  February March    April    May      June     July     August   SeptemberOctober  November December "
+
+priv fn date_marks(pattern: str) -> Vec<DateMark> fails { Fail } {
+    let given = dv.dax_parser.format_pattern.scalars(pattern)
+    let marks: Vec<DateMark> = []
+    let at: u64 = 0
+    while at < given.len() {
+        let character = given[at]
+        at += 1
+        match character {
+            ' ' | '-' | '/' | '.' | ',' | ':' => marks.push(.Fixed(character)),
+            '\\' => {
+                if at >= given.len() { fail .Unsupported }
+                marks.push(.Fixed(given[at]))
+                at += 1
+            }
+            '"' => {
+                while at < given.len() && given[at] != '"' {
+                    marks.push(.Fixed(given[at]))
+                    at += 1
+                }
+                if at >= given.len() { fail .Unsupported }
+                at += 1
+            }
+            _ => {
+                let count: u64 = 1
+                while at < given.len() && given[at] == character {
+                    count += 1
+                    at += 1
+                }
+                marks.push(.Field { character, count })
+            }
+        }
+    }
+    marks
+}
+
+priv fn date_part(character: u32, timed: bool) -> str fails { Fail } {
+    match character {
+        'y' | 'Y' => "year",
+        'q' | 'Q' => "quarter",
+        'd' | 'D' => "day",
+        'm' => if timed { "minute" } else { "month" },
+        'M' => {
+            if timed { fail .Unsupported }
+            "month"
+        }
+        'H' => "hour",
+        's' => "second",
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn month_name(month: Node, width: i64) -> Node fails { Fail } {
+    let start = binary("mul", binary("sub", month.clone(), number_node(1)?)?, number_node(width)?)?
+    let shown = func("substring", [text_node(if width == 3 { SHORT_MONTHS } else { LONG_MONTHS })?, move start, number_node(width)?])?
+    if width == 3 { shown } else { replaced(move shown, " +$", "")? }
+}
+
+priv fn date_field(date: Node, part: str, count: u64, english: bool) -> Node fails { Fail } {
+    let value = func(part, [date.clone()])?
+    match part {
+        "year" if count == 2 => {
+            let year = func("to_string", [value])?
+            func("substring", [year, number_node(2)?, number_node(2)?])?
+        }
+        "year" => {
+            if count != 4 { fail .Unsupported }
+            func("to_string", [value])?
+        }
+        "quarter" => {
+            if count != 1 { fail .Unsupported }
+            func("to_string", [value])?
+        }
+        "month" if english && count == 3 => month_name(value, 3)?,
+        "month" if english && count == 4 => month_name(value, 9)?,
+        _ => {
+            if count == 1 { return func("to_string", [value])? }
+            if count != 2 { fail .Unsupported }
+            padded(move value)?
+        }
+    }
+}
+
+priv fn date_text(date: Node, pattern: str, english: bool) -> Node fails { Fail } {
+    let marks = date_marks(pattern)?
+    let fields: Vec<u32> = []
+    for mark in marks { if mark is .Field { character, .. } { fields.push(character) } }
+    if fields.is_empty() { fail .Unsupported }
+    let parts: Vec<Node> = []
+    let fixed = ""
+    let place: u64 = 0
+    for mark in marks {
+        match mark {
+            .Fixed(character) => std.text.push_scalar(mut fixed, character),
+            .Field { character, count } => {
+                let after_hour = place > 0 && fields[place - 1] == 'H'
+                let before_second = place + 1 < fields.len() && fields[place + 1] == 's'
+                place += 1
+                let shown = date_field(date, date_part(character, after_hour || before_second)?, count, english)?
+                if !fixed.is_empty() { parts.push(text_node(std.mem.take(mut fixed))?) }
+                parts.push(shown)
+            }
+        }
+    }
+    if !fixed.is_empty() { parts.push(text_node(fixed)?) }
+    parts.reverse()
+    let text = only(mut parts)?
+    while !parts.is_empty() { text = binary("concat", move text, only(mut parts)?)? }
+    text
+}
+
+priv fn number_text(move amount: Node, scale: u64, grouped: bool, percent: bool) -> Node fails { Fail } {
+    let whole = is_whole(amount)
+    let digits = scale.to_i64()
+    if digits > MAX_DIGITS { fail .Unsupported }
+    let shown = if whole {
+        let scaled = if percent { binary("mul", move amount, number_node(100)?)? } else { amount }
+        func("to_string", [func("to_integer", [scaled])?])?
+    } else {
+        modified("fixed_text", "", [amount, number_node(digits)?, number_node(if percent { 100 } else { 1 })?])?
+    }
+    if grouped {
+        for i in 0..GROUPS { shown = replaced(move shown, "^(-?\\d+)(\\d{3})", "\\1,\\2")? }
+    }
+    let suffix = ""
+    if whole && scale > 0 {
+        suffix.push(".")
+        suffix.push("0".repeat(scale))
+    }
+    if percent { suffix.push("%") }
+    if suffix.is_empty() { return shown }
+    binary("concat", move shown, text_node(suffix)?)?
+}
+
+priv fn formatted(move given: Node, pattern: str, english: bool) -> Node fails { Fail } {
+    let number: Option<dv.dax_parser.format_pattern.NumberPattern> = try dv.dax_parser.format_pattern.number_pattern(pattern)
+    let shown = if number is .Some(found) && found.whole == 1 && numeric(given) {
+        number_text(move given, found.scale, found.grouped, found.percent)?
+    } else if std.text.char_count(pattern) > 1 && is_date(given) {
+        date_text(given, pattern, english)?
+    } else {
+        fail .Unsupported
+    }
+    func("coalesce", [shown, text_node("")?])?
+}
+
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let special = match c {
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~' => true,
+            _ => false,
+        }
+        if special { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn substituted(args: Vec<Node>) -> Node fails { Fail } {
+    if !is_literal(args[1]) || !is_literal(args[2]) { fail .Unsupported }
+    let .Some(old) = args[1].value.as_str() else { fail .Unsupported }
+    let .Some(new) = args[2].value.as_str() else { fail .Unsupported }
+    if old.is_empty() { fail .Unsupported }
+    replaced(shown_text(args[0].clone())?, escaped(old), new.replace("\\", "\\\\"))?
+}
+
+priv fn unicode_character(code: Node) -> Node fails { Fail } {
+    let .Some(value) = whole_literal(code) else { fail .Unsupported }
+    if value <= 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { fail .Unsupported }
+    let shown = ""
+    std.text.push_scalar(mut shown, value.to_u32())
+    text_node(shown)?
+}
+
+priv fn round_function(args: Vec<Node>) -> Node fails { Fail } {
+    let .Some(digits) = whole_literal(args[1]) else { fail .Unsupported }
+    if digits == 0 { return nearest(args[0].clone())? }
+    if digits > 0 && is_whole(args[0]) { return args[0].clone() }
+    if digits < -9 || digits > MAX_DIGITS { fail .Unsupported }
+    node("func", .Null, "unknown", "round", "", "away", [args[0].clone(), number_node(digits)?])?
+}
+
+priv fn away_from_zero(given: Node) -> Node fails { Fail } {
+    let whole = func("to_integer", [given.clone()])?
+    let low = binary("lt", given.clone(), whole.clone())?
+    let high = binary("gt", given.clone(), whole.clone())?
+    let under = binary("sub", whole.clone(), number_node(1)?)?
+    let over = binary("add", whole.clone(), number_node(1)?)?
+    when(move low, move under, when(move high, move over, move whole)?)?
+}
+
+priv fn toward(given: Node, up: bool) -> Node fails { Fail } {
+    if up { away_from_zero(given)? } else { func("to_integer", [given.clone()])? }
+}
+
+priv fn directed_function(args: Vec<Node>, up: bool) -> Node fails { Fail } {
+    let .Some(digits) = whole_literal(args[1]) else { fail .Unsupported }
+    if digits >= 0 && is_whole(args[0]) { return args[0].clone() }
+    if digits < -9 || digits > 0 { fail .Unsupported }
+    if digits == 0 { return toward(args[0], up)? }
+    let unit: i64 = 1
+    for i in 0..(-digits) { unit = unit * 10 }
+    let scaled = binary("div", args[0].clone(), number_node(unit)?)?
+    binary("mul", toward(scaled, up)?, number_node(unit)?)?
+}
+
+priv fn middle(args: Vec<Node>) -> Node fails { Fail } {
+    let skipped = if whole_literal(args[1]) is .Some(start) {
+        if start < -LONGEST { fail .Unsupported }
+        number_node(start - 1)?
+    } else {
+        binary("sub", args[1].clone(), number_node(1)?)?
+    }
+    let shown = cut(args[0].clone(), move skipped, args[2].clone())?
+    let wrong: Vec<Node> = []
+    least_test(args[1], 1, mut wrong)?
+    least_test(args[2], 0, mut wrong)?
+    unless(move wrong, move shown)?
+}
+
+priv fn single_function(name: str, given: Node) -> Node fails { Fail } {
+    match name {
+        "ABS" if numeric(given) => when(below(given, 0)?, negative(given.clone())?, given.clone())?,
+        "INT" if numeric(given) => floored(given.clone())?,
+        "INT" if is_predicate(given) => when(given.clone(), number_node(1)?, number_node(0)?)?,
+        "UNICHAR" => unicode_character(given)?,
+        "DATEVALUE" if is_literal(given) => {
+            let .Some(text) = given.value.as_str() else { fail .Unsupported }
+            let .Some(found) = written_date(text) else { fail .Unsupported }
+            day_node(found)?
+        }
+        "TRUNC" if numeric(given) => func("to_integer", [given.clone()])?,
+        "LEN" => length_of(given)?,
+        "TRIM" => replaced(replaced(shown_text(given.clone())?, "^ +| +$$", "")?, " +", " ")?,
+        "YEAR" | "QUARTER" | "MONTH" | "DAY" => func(std.text.ascii_lower_str(name), [dated(given.clone())?])?,
+        "LEFT" => leading(given, number_node(1)?)?,
+        "RIGHT" => ending(given.clone(), number_node(1)?)?,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn leading(given: Node, count: Node) -> Node fails { Fail } {
+    let shown = cut(given.clone(), number_node(0)?, count.clone())?
+    let wrong: Vec<Node> = []
+    least_test(count, 0, mut wrong)?
+    unless(move wrong, move shown)?
+}
+
+priv fn whole_argument(node: Node) -> i64 fails { Fail } {
+    let .Some(value) = whole_literal(node) else { fail .Unsupported }
+    value
+}
+
+priv fn paired_function(name: str, args: Vec<Node>) -> Node fails { Fail } {
+    match name {
+        "TRUNC" if numeric(args[0]) && is_zero(args[1]) => func("to_integer", [args[0].clone()])?,
+        "ROUND" if numeric(args[0]) => round_function(args)?,
+        "ROUNDUP" if numeric(args[0]) => directed_function(args, true)?,
+        "ROUNDDOWN" if numeric(args[0]) => directed_function(args, false)?,
+        "LEFT" => leading(args[0], args[1])?,
+        "RIGHT" => ending(args[0].clone(), args[1])?,
+        "EOMONTH" => month_end(dated(args[0].clone())?, whole_argument(args[1])?)?,
+        "EDATE" => shifted(args[0].clone(), "months", whole_argument(args[1])?)?,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn scalar_function(name: str, args: Vec<Node>) -> Node fails { Fail } {
+    match args.len() {
+        0 => match name {
+            "TODAY" => func("today", [])?,
+            "NOW" => func("now", [])?,
+            _ => fail .Unsupported,
+        },
+        1 => single_function(name, args[0])?,
+        2 => paired_function(name, args)?,
+        3 => match name {
+            "DIVIDE" if every_numeric(args) => {
+                let empty = binary("eq", coalesced(args[1].clone(), number_node(0)?)?, number_node(0)?)?
+                when(move empty, args[2].clone(), binary("div", args[0].clone(), args[1].clone())?)?
+            }
+            "MID" => middle(args)?,
+            "SUBSTITUTE" => substituted(args)?,
+            "DATE" => date_of(args)?,
+            "DATEDIFF" if args[2].kind == "unit" => {
+                date_difference(args[0], args[1], std.text.ascii_lower_str(args[2].name))?
+            }
+            _ => fail .Unsupported,
+        },
+        _ => fail .Unsupported,
+    }
+}

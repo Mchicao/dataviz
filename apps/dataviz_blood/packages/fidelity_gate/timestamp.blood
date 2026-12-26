@@ -1,0 +1,103 @@
+namespace dv.fidelity_gate
+
+priv const MICROS_PER_SECOND: i64 = 1000000
+priv const MICROS_PER_DAY: i64 = 86400000000
+
+@derive(Copy)
+pub struct Timestamp {
+    pub utc_micros: i64
+    pub aware: bool
+}
+
+priv fn byte_is(bytes: [u8], pos: u64, wanted: u8) -> bool { pos < bytes.len() && bytes[pos] == wanted }
+
+priv fn two_digits(bytes: [u8], pos: u64) -> Option<i64> {
+    if pos + 2 > bytes.len() || !std.text.is_ascii_digit(bytes[pos]) || !std.text.is_ascii_digit(bytes[pos + 1]) { return .None }
+    .Some((bytes[pos] - '0').to_i64() * 10 + (bytes[pos + 1] - '0').to_i64())
+}
+
+priv fn fraction_micros(bytes: [u8], mut pos: u64) -> Option<i64> {
+    let start = pos
+    let total: i64 = 0
+    let scale: i64 = 100000
+    while pos < bytes.len() && std.text.is_ascii_digit(bytes[pos]) {
+        total += (bytes[pos] - '0').to_i64() * scale
+        scale = scale / 10
+        pos += 1
+    }
+    if pos == start { .None } else { .Some(total) }
+}
+
+priv fn clock_micros(bytes: [u8], mut pos: u64, comma_fraction: bool) -> Option<i64> {
+    let .Some(hour) = two_digits(bytes, pos) else { return .None }
+    let minute: i64 = 0
+    let second: i64 = 0
+    pos += 2
+    if byte_is(bytes, pos, ':') {
+        let .Some(value) = two_digits(bytes, pos + 1) else { return .None }
+        minute = value
+        pos += 3
+        if byte_is(bytes, pos, ':') {
+            let .Some(value) = two_digits(bytes, pos + 1) else { return .None }
+            second = value
+            pos += 3
+        }
+    } else if two_digits(bytes, pos) is .Some(value) {
+        minute = value
+        pos += 2
+        if two_digits(bytes, pos) is .Some(value) {
+            second = value
+            pos += 2
+        }
+    }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let micros: i64 = 0
+    if byte_is(bytes, pos, '.') || (comma_fraction && byte_is(bytes, pos, ',')) {
+        pos += 1
+        let .Some(value) = fraction_micros(bytes, mut pos) else { return .None }
+        micros = value
+    }
+    .Some((hour * 3600 + minute * 60 + second) * MICROS_PER_SECOND + micros)
+}
+
+priv fn day_number(bytes: [u8], mut pos: u64) -> Option<i64> {
+    let separated = byte_is(bytes, 4, '-')
+    if separated && !byte_is(bytes, 7, '-') { return .None }
+    let .Some(century) = two_digits(bytes, 0) else { return .None }
+    let .Some(year) = two_digits(bytes, 2) else { return .None }
+    let .Some(month) = two_digits(bytes, if separated { 5 } else { 4 }) else { return .None }
+    let .Some(day) = two_digits(bytes, if separated { 8 } else { 6 }) else { return .None }
+    if century == 0 && year == 0 { return .None }
+    pos = if separated { 10 } else { 8 }
+    let text = "${padded(century)}${padded(year)}-${padded(month)}-${padded(day)}"
+    let date: Option<std.time.Date> = try std.time.parse_date(text)
+    let .Some(date) = date else { return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+priv fn padded(value: i64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+pub fn parse_timestamp(value: [u8]) -> Option<Timestamp> {
+    if value.len() < 8 { return .None }
+    let pos: u64 = 0
+    let .Some(days) = day_number(value, mut pos) else { return .None }
+    let local = days * MICROS_PER_DAY
+    if pos < value.len() {
+        if value[pos] != 'T' && value[pos] != 't' && value[pos] != ' ' { return .None }
+        pos += 1
+        let .Some(micros) = clock_micros(value, mut pos, true) else { return .None }
+        local += micros
+    }
+    if pos == value.len() { return .Some(Timestamp { utc_micros: local, aware: false }) }
+    let sign = value[pos]
+    pos += 1
+    let offset: i64 = 0
+    if sign == '+' || sign == '-' {
+        let .Some(micros) = clock_micros(value, mut pos, false) else { return .None }
+        offset = if sign == '-' { -micros } else { micros }
+    } else if sign != 'Z' && sign != 'z' {
+        return .None
+    }
+    if pos != value.len() { return .None }
+    .Some(Timestamp { utc_micros: local - offset, aware: true })
+}

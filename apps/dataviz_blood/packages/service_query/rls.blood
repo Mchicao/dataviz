@@ -1,0 +1,473 @@
+namespace dv.service_query
+
+pub const DATA_ROLE_PREFIX: str = "data_role:"
+pub const ASSIGNED_ROLE_PREFIX: str = "data_role_assigned:"
+priv const EXACT_FLOAT_INTEGERS: f64 = 9007199254740992.0
+
+pub struct Access {
+    pub tenant: str
+    pub principal: Option<dv.service_core.Principal>
+    pub roles: Vec<str>
+}
+
+priv enum Rule {
+    Value(dv.query_runtime.Scalar)
+    Field(u64, str)
+    Op(str, Vec<Rule>)
+}
+
+priv struct Typed {
+    rule: Rule
+    kind: str
+}
+
+priv fn is_data_role(name: str) -> bool { name.starts_with(DATA_ROLE_PREFIX) || name.starts_with(ASSIGNED_ROLE_PREFIX) }
+
+priv fn is_blank_text(text: str) -> bool {
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn check_access(access: Access) fails { dv.service_core.ServiceError } {
+    if access.principal is .Some(p) && p.tenant_id != access.tenant {
+        fail denied("RLS identity does not belong to the tenant.")
+    }
+}
+
+priv fn principal_value(access: Access, name: str) -> Typed fails { dv.service_core.ServiceError } {
+    if is_data_role(name) { return Typed { rule: .Value(.Bool(listed_in(access.roles, name))), kind: "boolean" } }
+    let .Some(p) = access.principal else { fail insecure() }
+    let value = match name {
+        "" | "id" => p.id.clone(),
+        "tenant_id" => p.tenant_id.clone(),
+        "email" => p.email.clone() ?? "",
+        _ => fail denied("RLS requires a trusted identity attribute."),
+    }
+    if is_blank_text(value) { fail denied("A required RLS identity attribute is missing.") }
+    Typed { rule: .Value(.String(value)), kind: "string" }
+}
+
+priv fn reads_role(e: Expression) -> bool {
+    if e.kind == "principal" && is_data_role(e.name) { return true }
+    for child in e.children {
+        if reads_role(child) { return true }
+    }
+    false
+}
+
+priv fn reads_roles(policy: RowPolicy) -> bool { !policy.roles.is_empty() || reads_role(policy.expression) }
+
+pub fn uses_roles(model: SemanticModel) -> bool {
+    for policy in model.rls_intents {
+        if reads_roles(policy) { return true }
+    }
+    false
+}
+
+priv fn shares_role(policy: RowPolicy, roles: [str]) -> bool {
+    for role in policy.roles {
+        if listed_in(roles, role) { return true }
+    }
+    false
+}
+
+priv fn names_held_role(e: Expression, roles: [str]) -> bool {
+    if e.kind == "principal" && e.name.starts_with(DATA_ROLE_PREFIX) && listed_in(roles, e.name) { return true }
+    for child in e.children {
+        if names_held_role(child, roles) { return true }
+    }
+    false
+}
+
+priv fn has_a_role(model: SemanticModel, roles: [str]) -> bool {
+    for policy in model.rls_intents {
+        if shares_role(policy, roles) || names_held_role(policy.expression, roles) { return true }
+    }
+    false
+}
+
+priv fn is_granted(model: SemanticModel, entity: str, roles: [str]) -> bool {
+    for policy in model.rls_intents {
+        if policy.entity == entity && shares_role(policy, roles) { return true }
+    }
+    false
+}
+
+priv fn closed_entities(resolved: SemanticModel, roles: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for policy in resolved.rls_intents {
+        let applies = policy.roles.is_empty() || shares_role(policy, roles)
+        let closed = if applies { known_truth(policy.expression) is .Some(false) } else { !is_granted(resolved, policy.entity, roles) }
+        if closed { out.push(policy.entity.clone()) }
+    }
+    out
+}
+
+priv struct HiddenEntities {
+    by_role: Vec<str>
+    always: Vec<str>
+}
+
+priv fn hidden_entities(source: SemanticModel, resolved: SemanticModel, roles: [str]) -> HiddenEntities {
+    if !uses_roles(source) || has_a_role(source, roles) { return HiddenEntities { by_role: [], always: [] } }
+    let open = source.clone()
+    open.rls_intents = [policy.clone() for policy in source.rls_intents if !reads_roles(policy)]
+    HiddenEntities { by_role: closed_entities(resolved, roles), always: closed_entities(for_viewer(open, roles), roles) }
+}
+
+priv fn need_a_role(hidden: HiddenEntities, owners: [str]) -> bool {
+    let found = false
+    for owner in owners {
+        if listed_in(hidden.always, owner) { return false }
+        found = found || listed_in(hidden.by_role, owner)
+    }
+    found
+}
+
+priv fn reads_rows(e: Expression) -> bool {
+    if !(e.kind is "literal" | "principal" | "binary" | "unary" | "func") { return true }
+    for child in e.children {
+        if reads_rows(child) { return true }
+    }
+    false
+}
+
+priv fn is_viewer_only(policy: RowPolicy) -> bool { policy.roles.is_empty() && !reads_rows(policy.expression) }
+
+priv fn truth_literal(value: bool) -> Expression {
+    Expression { kind: "literal", value: .Bool(value), data_type: "boolean" }
+}
+
+priv fn known_truth(e: Expression) -> Option<bool> {
+    if e.kind != "literal" || !e.children.is_empty() { return .None }
+    e.value.as_bool()
+}
+
+priv fn settle(e: Expression, roles: [str]) -> Expression {
+    if e.kind == "principal" && is_data_role(e.name) { return truth_literal(listed_in(roles, e.name)) }
+    let children: Vec<Expression> = [settle(c, roles) for c in e.children]
+    if e.kind == "binary" && e.op is "and" | "or" && children.len() == 2 {
+        let decisive = e.op == "or"
+        let left = known_truth(children[0])
+        let right = known_truth(children[1])
+        if left is .Some(x) && x == decisive { return truth_literal(x) }
+        if right is .Some(y) && y == decisive { return truth_literal(y) }
+        if left.is_some() { return children[1].clone() }
+        if right.is_some() { return children[0].clone() }
+    }
+    if e.kind == "unary" && e.op == "not" && children.len() == 1 && known_truth(children[0]) is .Some(value) {
+        return truth_literal(!value)
+    }
+    Expression.with_children(e, move children)
+}
+
+priv fn reachable(model: SemanticModel, entity: str) -> Vec<str> {
+    let found = std.BTreeSet.new<str>()
+    let _ = found.insert(entity.clone())
+    loop {
+        let before = found.len()
+        for edge in model.relationships {
+            if edge.active && (found.contains(edge.from_entity) || found.contains(edge.to_entity)) {
+                let _ = found.insert(edge.from_entity.clone())
+                let _ = found.insert(edge.to_entity.clone())
+            }
+        }
+        if found.len() == before { return found.to_vec_cloned() }
+    }
+}
+
+priv fn is_covered(spread: [RowPolicy], entity: str, e: Expression) -> bool {
+    for other in spread {
+        if other.entity == entity && same_expression(other.expression, e) { return true }
+    }
+    false
+}
+
+priv fn for_viewer(model: SemanticModel, roles: [str]) -> SemanticModel {
+    let resolved = model.clone()
+    for i in 0..resolved.rls_intents.len() {
+        resolved.rls_intents[i].expression = settle(resolved.rls_intents[i].expression, roles)
+    }
+    let spread: Vec<RowPolicy> = []
+    for policy in resolved.rls_intents {
+        if !is_viewer_only(policy) || known_truth(policy.expression) is .Some(true) || is_covered(spread, policy.entity, policy.expression) {
+            continue
+        }
+        for entity in reachable(model, policy.entity) {
+            if entity != policy.entity && !is_covered(spread, entity, policy.expression) {
+                spread.push(RowPolicy { entity: entity.clone(), expression: policy.expression.clone(), roles: policy.roles.clone() })
+            }
+        }
+    }
+    resolved.rls_intents.append_move(spread)
+    resolved
+}
+
+priv fn reads_mapped(model: SemanticModel, entity: str, e: Expression) -> bool {
+    if e.kind == "field_ref" && (e.entity.is_empty() || e.entity == entity) && find_field(model, entity, e.name) is .Some(f)
+        && (f.expression.is_some() || physical_name(f) != f.name) {
+        return true
+    }
+    for child in e.children {
+        if reads_mapped(model, entity, child) { return true }
+    }
+    false
+}
+
+pub fn require_physical_rls_identity(model: SemanticModel, entity: str) fails { dv.service_core.ServiceError } {
+    for policy in model.rls_intents {
+        if policy.entity == entity && reads_mapped(model, entity, policy.expression) {
+            fail denied("RLS physical mapping is not safely supported.")
+        }
+    }
+}
+
+priv fn exact_number_mix(args: [Rule], kinds: [str]) -> bool {
+    for kind in kinds {
+        if kind != "int64" && kind != "float64" { return false }
+    }
+    for arg in args {
+        if arg is .Value(x) {
+            if x is .Int(n) && n.to_f64().abs() < EXACT_FLOAT_INTEGERS { return true }
+            if x is .Float(f) && f.abs() < EXACT_FLOAT_INTEGERS { return true }
+        }
+    }
+    false
+}
+
+priv fn bind_literal(e: Expression) -> Typed fails { dv.service_core.ServiceError } {
+    let x = scalar_of(e.value) catch { _ => fail insecure() }
+    let kind = match x {
+        .String(_) => "string",
+        .Bool(_) => "boolean",
+        .Int(_) => "int64",
+        .Float(_) => "float64",
+        .Null => "null",
+        _ => fail insecure(),
+    }
+    Typed { rule: .Value(x), kind }
+}
+
+priv fn bind_field(e: Expression, columns: [str], fields: Option<Vec<PhysicalField>>) -> Typed fails { dv.service_core.ServiceError } {
+    for i in 0..columns.len() {
+        if columns[i] != e.name { continue }
+        let kind = if e.data_type == "boolean" { "boolean" } else { "unknown" }
+        if fields is .Some(known) {
+            if i >= known.len() { fail insecure() }
+            kind = match known[i].physical_type {
+                .Boolean => if e.data_type == "boolean" { "boolean" } else { "untyped_bool" },
+                .String => "string",
+                .Float64 => "float64",
+                .Int64 => "int64",
+                _ => fail insecure(),
+            }
+        }
+        return Typed { rule: .Field(i, e.name.clone()), kind }
+    }
+    fail insecure()
+}
+
+priv fn plain_kind(kind: str) -> str { if kind == "untyped_bool" { "boolean" } else { kind.clone() } }
+
+priv fn all_among(kinds: [str], allowed: [str]) -> bool {
+    for kind in kinds {
+        if !listed_in(allowed, kind) { return false }
+    }
+    true
+}
+
+priv fn bind_rule(e: Expression, owner: str, columns: [str], fields: Option<Vec<PhysicalField>>, access: Access) -> Typed fails { dv.service_core.ServiceError } {
+    let args: Vec<Rule> = []
+    let kinds: Vec<str> = []
+    for child in e.children {
+        let bound = bind_rule(child, owner, columns, fields, access)?
+        args.push(bound.rule.clone())
+        kinds.push(bound.kind.clone())
+    }
+    let n = args.len()
+    if n == 0 {
+        if e.kind == "literal" { return bind_literal(e)? }
+        if e.kind == "principal" { return principal_value(access, e.name)? }
+        if e.kind == "field_ref" && (e.entity.is_empty() || e.entity == owner) { return bind_field(e, columns, fields)? }
+        fail insecure()
+    }
+    let op = if e.kind == "func" { e.name.clone() } else { e.op.clone() }
+    let kind = "boolean"
+    if e.kind == "binary" && n == 2 {
+        if op is "and" | "or" {
+            if !all_among(kinds, ["boolean"]) { fail insecure() }
+        } else if op is "eq" | "ne" | "lt" | "le" | "gt" | "ge" {
+            if fields.is_some() && !listed_in(kinds, "null") && plain_kind(kinds[0]) != plain_kind(kinds[1]) && !exact_number_mix(args, kinds) {
+                fail insecure()
+            }
+        } else {
+            fail insecure()
+        }
+    } else if e.kind == "unary" && n == 1 && op == "not" && kinds[0] == "boolean" {
+        kind = "boolean"
+    } else if e.kind == "func" && op == "is_blank" && n == 1 {
+        kind = "boolean"
+    } else if e.kind == "func" && all_among(kinds, ["string", "null", "unknown"]) {
+        if op is "lower" | "upper" | "trim" && n == 1 {
+            kind = "string"
+        } else if !(op == "contains" && n == 2) {
+            fail insecure()
+        }
+    } else {
+        fail insecure()
+    }
+    Typed { rule: .Op(op, args), kind }
+}
+
+priv fn rules_for(model: SemanticModel, owner: str, columns: [str], fields: Option<Vec<PhysicalField>>, access: Access) -> Vec<Rule> fails { dv.service_core.ServiceError } {
+    check_access(access)?
+    if model.rls_intents.is_empty() { return [] }
+    if access.principal.is_none() { fail denied("Semantic RLS requires an authenticated principal.") }
+    if find_entity(model, owner).is_none() { fail denied("RLS datasource has no canonical entity.") }
+    require_physical_rls_identity(model, owner)?
+    let active: Vec<Rule> = []
+    let restricted = false
+    let granted = false
+    for policy in model.rls_intents {
+        if policy.entity != owner { continue }
+        let bound = bind_rule(policy.expression, owner, columns, fields, access)?
+        if bound.kind != "boolean" { fail denied("RLS policy must return a boolean.") }
+        for role in policy.roles {
+            if is_blank_text(role) { fail denied("RLS policy roles are invalid.") }
+        }
+        if !policy.roles.is_empty() {
+            restricted = true
+            let member = false
+            for role in policy.roles { member = member || listed_in(access.roles, role) }
+            if !member { continue }
+            granted = true
+        }
+        active.push(bound.rule.clone())
+    }
+    if restricted && !granted { return [Rule.Value(.Bool(false))] }
+    active
+}
+
+priv fn cell_value(row: [Cell], index: u64) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    if index >= row.len() { fail insecure() }
+    let .Scalar(x) = row[index] else { fail insecure() }
+    match x {
+        .Null | .Bool(_) | .String(_) | .Int(_) => x.clone(),
+        .Float(f) => {
+            if !f.is_finite() { fail insecure() }
+            .Float(f)
+        }
+        _ => fail insecure(),
+    }
+}
+
+priv fn evaluate_rule(rule: Rule, row: [Cell]) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    match rule {
+        .Value(x) => x.clone(),
+        .Field(index, _) => cell_value(row, index)?,
+        .Op(op, args) => {
+            let values: Vec<dv.query_runtime.Scalar> = []
+            for arg in args { values.push(evaluate_rule(arg, row)?) }
+            if values.len() == 1 { return evaluate_unary(op, values[0])? }
+            if values.len() == 2 { return evaluate_binary(op, values[0], values[1])? }
+            fail insecure()
+        }
+    }
+}
+
+priv fn evaluate_unary(op: str, x: dv.query_runtime.Scalar) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    if op == "is_blank" { return .Bool(x is .Null || (x is .String(text) && text.is_empty())) }
+    if x is .Null { return .Null }
+    if x is .Bool(flag) && op == "not" { return .Bool(!flag) }
+    let .String(text) = x else { fail insecure() }
+    if op == "trim" { return .String(dv.pycompat.strip(text)) }
+    if !(op is "lower" | "upper") { fail insecure() }
+    let .Some(mapped) = cased(text, op) else { fail insecure() }
+    .String(mapped)
+}
+
+priv fn evaluate_binary(op: str, a: dv.query_runtime.Scalar, b: dv.query_runtime.Scalar) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    if op == "contains" {
+        if a is .Null { return .Bool(false) }
+        if a is .String(text) && b is .String(part) { return .Bool(part.is_empty() || text.contains(part)) }
+        if a is .String(text) && b is .Null { return .Bool(text.contains("None")) }
+    }
+    if op is "and" | "or" && a is .Null | .Bool(_) && b is .Null | .Bool(_) {
+        let target = op == "or"
+        if (a is .Bool(x) && x == target) || (b is .Bool(y) && y == target) { return .Bool(target) }
+        return if a is .Null || b is .Null { dv.query_runtime.Scalar.Null } else { dv.query_runtime.Scalar.Bool(!target) }
+    }
+    if a is .Null || b is .Null { return .Null }
+    if (a is .Bool(_)) != (b is .Bool(_)) { fail insecure() }
+    if op == "eq" { return .Bool(dv.query_runtime.equal(a, b)) }
+    if op == "ne" { return .Bool(!dv.query_runtime.equal(a, b)) }
+    if !(op is "lt" | "le" | "gt" | "ge") { fail insecure() }
+    let .Some(order) = dv.query_runtime.compare(a, b) else { fail insecure() }
+    .Bool(match op {
+        "lt" => order is .Less,
+        "le" => !(order is .Greater),
+        "gt" => order is .Greater,
+        _ => !(order is .Less),
+    })
+}
+
+priv fn row_allowed(rules: [Rule], row: [Cell]) -> bool fails { dv.service_core.ServiceError } {
+    for rule in rules {
+        if !(evaluate_rule(rule, row)? is .Bool(true)) { return false }
+    }
+    true
+}
+
+priv fn rule_sql(rule: Rule, mut b: Bindings, fields: [PhysicalField]) -> str fails { dv.service_core.ServiceError } {
+    match rule {
+        .Value(x) => bind(mut b, x)?,
+        .Field(index, name) => {
+            let c = ident(name)?
+            if fields[index].physical_type is .Float64 {
+                "CASE WHEN NOT isfinite($c) THEN error('Invalid RLS value') ELSE $c END"
+            } else { c }
+        }
+        .Op(op, args) => {
+            let texts: Vec<str> = []
+            for arg in args { texts.push(rule_sql(arg, mut b, fields)?) }
+            operation_sql(op, texts)?
+        }
+    }
+}
+
+priv fn operation_sql(op: str, args: [str]) -> str fails { dv.service_core.ServiceError } {
+    if args.len() == 1 {
+        return match op {
+            "not" => "NOT (${args[0]})",
+            "is_blank" => "COALESCE(CAST((${args[0]}) AS VARCHAR),'') = ''",
+            "trim" => trimmed(args[0]),
+            "lower" | "upper" => mapped_text(args[0], op)?,
+            _ => fail insecure(),
+        }
+    }
+    if args.len() != 2 { fail insecure() }
+    if op == "contains" { return "COALESCE(contains(${args[0]},COALESCE(${args[1]},'None')),FALSE)" }
+    let sign = match op {
+        "and" => "AND",
+        "or" => "OR",
+        "eq" => "=",
+        "ne" => "<>",
+        "lt" => "<",
+        "le" => "<=",
+        "gt" => ">",
+        "ge" => ">=",
+        _ => fail insecure(),
+    }
+    "((${args[0]}) $sign (${args[1]}))"
+}
+
+priv fn row_policy_sql(model: SemanticModel, owner: str, fields: Vec<PhysicalField>, access: Access, mut b: Bindings) -> str fails { dv.service_core.ServiceError } {
+    let names: Vec<str> = [f.name.clone() for f in fields]
+    let out = "TRUE"
+    for rule in rules_for(model, owner, names, .Some(fields.clone()), access)? {
+        out.push(" AND (${rule_sql(rule, mut b, fields)?}) IS TRUE")
+    }
+    out
+}

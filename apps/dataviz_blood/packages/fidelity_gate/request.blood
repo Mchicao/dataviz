@@ -1,0 +1,209 @@
+namespace dv.fidelity_gate
+
+pub const PROTOCOL: str = "dataviz.fidelity_gate.v1"
+priv const MAX_BYTES: u64 = 1048576
+priv const MAX_NODES: u64 = 20000
+priv const MAX_DEPTH: u64 = 32
+priv const MAX_STRING: u64 = 16384
+priv const MAX_ITEMS: u64 = 4096
+
+@derive(Copy)
+priv struct Report {
+    total: u64
+    unsupported: u64
+    manual_review: u64
+    accepted: bool
+}
+
+priv struct Evidence {
+    hashes: std.json.Value
+    expected: std.json.Value
+    captured_at: str
+}
+
+priv struct Liveness {
+    visual_id: str
+    policy: str
+    mark_count: u64
+    error: str
+}
+
+priv struct Degradation {
+    category: str
+    element_id: str
+    reason: str
+    source_ref: str
+    severity: str
+    waiver_id: str
+}
+
+priv struct Comparison {
+    page_id: str
+    status: str
+}
+
+priv struct Request {
+    report: Report
+    evidence: Option<Evidence>
+    liveness: Vec<Liveness>
+    degradations: Vec<Degradation>
+    comparisons: Vec<Comparison>
+    expected_visual_ids: Vec<str>
+    expected_page_ids: Vec<str>
+    now: Option<str>
+    max_age_micros: i64
+}
+
+priv fn required_hashes() -> Vec<str> { ["source", "dataset", "ir", "render_plan"] }
+
+priv fn text(owner: std.json.Value, key: str) -> str fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.text_member(owner, key, MAX_STRING)?
+}
+
+priv fn unsigned(owner: std.json.Value, key: str) -> u64 fails { dv.fidelity_corpus.Failure } {
+    let .Some(value) = dv.fidelity_corpus.member(owner, key)?.as_u64() else { fail .Internal }
+    value
+}
+
+priv fn is_blank(value: str) -> bool { dv.pycompat.strip(value).is_empty() }
+
+priv fn parse_request(input: [u8]) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let limits = dv.fidelity_corpus.WalkLimits {
+        max_depth: MAX_DEPTH,
+        max_nodes: MAX_NODES,
+        max_items: MAX_ITEMS,
+        max_string: MAX_STRING,
+        max_key: MAX_STRING,
+        keep_number_text: false,
+    }
+    dv.fidelity_corpus.parse_walked(input, MAX_BYTES, limits)?
+}
+
+priv fn read_report(value: std.json.Value) -> Report fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(value, ["total", "unsupported", "manual_review", "accepted"], [])?
+    Report {
+        total: unsigned(value, "total")?,
+        unsupported: unsigned(value, "unsupported")?,
+        manual_review: unsigned(value, "manual_review")?,
+        accepted: dv.fidelity_corpus.bool_member(value, "accepted")?,
+    }
+}
+
+priv fn hash_map(owner: std.json.Value, key: str) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let map = dv.fidelity_corpus.member(owner, key)?.to_owned()
+    let .Object { keys, values } = map else { fail .Internal }
+    if keys.len() > MAX_ITEMS { fail .Bounds }
+    for i in 0..keys.len() {
+        let .Some(value) = values.get(i).as_str_view() else { fail .Bounds }
+        if keys.get(i).len() > MAX_STRING || value.len() > MAX_STRING { fail .Bounds }
+    }
+    map
+}
+
+priv fn is_digest(value: str) -> bool { value.len() == 64 && std.enc.is_lower_hex(value) }
+
+priv fn read_evidence(value: std.json.Value) -> Option<Evidence> fails { dv.fidelity_corpus.Failure } {
+    if value.is_null() { return .None }
+    dv.fidelity_corpus.require_shape(value, ["hashes", "expected_hashes", "captured_at"], [])?
+    let hashes = hash_map(value, "hashes")?
+    for name in required_hashes() {
+        let .Some(digest) = hashes.get_view(name) else { fail dv.fidelity_corpus.invalid("missing evidence hashes") }
+        if !is_digest(digest.as_str() ?? "") { fail dv.fidelity_corpus.invalid("invalid SHA-256 evidence hash") }
+    }
+    if hashes is .Object { values, .. } {
+        for i in 0..values.len() {
+            if !is_digest(values.get(i).as_str() ?? "") { fail dv.fidelity_corpus.invalid("invalid SHA-256 evidence hash") }
+        }
+    }
+    let expected = hash_map(value, "expected_hashes")?
+    .Some(Evidence { hashes, expected, captured_at: text(value, "captured_at")? })
+}
+
+priv fn read_liveness(item: std.json.Value) -> Liveness fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(item, ["visual_id", "policy", "row_count", "mark_count", "error"], [])?
+    let visual_id = text(item, "visual_id")?
+    if is_blank(visual_id) { fail dv.fidelity_corpus.invalid("visual_id is required") }
+    let policy = text(item, "policy")?
+    if policy != "requires_marks" && policy != "allows_empty_state" && policy != "decorative" {
+        fail dv.fidelity_corpus.invalid("policy")
+    }
+    let _ = unsigned(item, "row_count")?
+    Liveness { visual_id, policy, mark_count: unsigned(item, "mark_count")?, error: text(item, "error")? }
+}
+
+priv fn read_degradation(item: std.json.Value) -> Degradation fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(item, ["category", "element_id", "reason", "source_ref", "severity", "waiver_id"], [])?
+    let category = text(item, "category")?
+    let element_id = text(item, "element_id")?
+    let reason = text(item, "reason")?
+    if is_blank(category) || is_blank(element_id) || is_blank(reason) {
+        fail dv.fidelity_corpus.invalid("category, element_id and reason are required")
+    }
+    let severity = text(item, "severity")?
+    if severity != "info" && severity != "warning" && severity != "blocking" {
+        fail dv.fidelity_corpus.invalid("severity")
+    }
+    Degradation { category, element_id, reason, source_ref: text(item, "source_ref")?, severity, waiver_id: text(item, "waiver_id")? }
+}
+
+priv fn read_comparison(item: std.json.Value) -> Comparison fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(item, ["page_id", "status"], [])?
+    let status = text(item, "status")?
+    if status != "passed" && status != "warning" && status != "failed" && status != "pending" {
+        fail dv.fidelity_corpus.invalid("comparison status")
+    }
+    Comparison { page_id: text(item, "page_id")?, status }
+}
+
+priv fn listed(owner: std.json.Value, key: str) -> Vec<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    let items = dv.fidelity_corpus.members(owner, key, MAX_ITEMS)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn read_ids(owner: std.json.Value, key: str) -> Vec<str> fails { dv.fidelity_corpus.Failure } {
+    let .Some(value) = owner.get_view(key) else { return [] }
+    if value.is_null() { return [] }
+    let out: Vec<str> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    for item in listed(owner, key)? {
+        let .Some(id) = item.as_str() else { fail .Internal }
+        if id.len() > MAX_STRING { fail .Bounds }
+        let trimmed = dv.pycompat.strip(id)
+        if trimmed.is_empty() || seen.contains(trimmed) { continue }
+        seen.insert(trimmed.clone(), ())
+        out.push(move trimmed)
+    }
+    out
+}
+
+priv fn read_now(owner: std.json.Value) -> Option<str> fails { dv.fidelity_corpus.Failure } {
+    let now = dv.fidelity_corpus.member(owner, "now")?
+    if !now.is_null() && !now.is_str() { fail .Internal }
+    now.as_str()
+}
+
+priv fn read_request(request: std.json.Value) -> Request fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(
+        request,
+        ["protocol", "report", "evidence", "liveness", "degradations", "comparisons", "now", "max_evidence_age_micros"],
+        ["expected_visual_ids", "expected_page_ids"],
+    )?
+    if text(request, "protocol")? != PROTOCOL { fail .Internal }
+    let report = read_report(dv.fidelity_corpus.member(request, "report")?)?
+    let evidence = read_evidence(dv.fidelity_corpus.member(request, "evidence")?)?
+    let liveness: Vec<Liveness> = []
+    for item in listed(request, "liveness")? { liveness.push(read_liveness(item)?) }
+    let degradations: Vec<Degradation> = []
+    for item in listed(request, "degradations")? { degradations.push(read_degradation(item)?) }
+    let comparisons: Vec<Comparison> = []
+    for item in listed(request, "comparisons")? { comparisons.push(read_comparison(item)?) }
+    let expected_visual_ids = read_ids(request, "expected_visual_ids")?
+    let expected_page_ids = read_ids(request, "expected_page_ids")?
+    let now = read_now(request)?
+    let .Some(max_age_micros) = dv.fidelity_corpus.member(request, "max_evidence_age_micros")?.as_i64() else { fail .Internal }
+    Request { report, evidence, liveness, degradations, comparisons, expected_visual_ids, expected_page_ids, now, max_age_micros }
+}

@@ -1,0 +1,170 @@
+namespace dv.service_http_check
+
+priv const LINKS: str = "/api/projects/p1/upload-links"
+priv const LINK_FILE: str = "/api/upload-links/file"
+priv const WORKBOOK: str = "<?xml version='1.0'?><workbook/>"
+
+priv fn new_link(c: Client) -> std.json.Value needs { Calls } fails { Failed } {
+    let made = c.post(LINKS, "admin", "{\"source_name\":\"Sales.twb\"}")?
+    made.is(201, "upload link")?
+    made.json()
+}
+
+priv fn link_text(link: std.json.Value, key: str) -> str { dv.service_http.text_of(link, key) }
+
+priv fn send_file(c: Client, token: str, body: str) -> Reply needs { Calls } fails { Failed } {
+    c.send("POST", LINK_FILE, "", body, [("x-upload-link", token.clone())])?
+}
+
+priv fn link_state(c: Client, link: std.json.Value) -> std.json.Value needs { Calls } fails { Failed } {
+    let found = c.get("$LINKS/${link_text(link, "link_id")}", "admin")?
+    found.is(200, "link status")?
+    found.json()
+}
+
+priv fn wait_for_link(c: Client, link: std.json.Value, state: str) needs { Calls } fails { Failed } {
+    for _ in 0..200 {
+        if link_text(link_state(c, link)?, "status") == state { return () }
+        let _ = try std.tasks.sleep(std.time.millis(20))
+    }
+    fail Failed { what: "the link never became $state" }
+}
+
+priv fn begin_file(c: Client, token: str) -> Line needs { Calls } fails { Failed } {
+    let line = dial(c.port)?
+    put(mut line, bytes("${request_head("POST", LINK_FILE, "", [("x-upload-link", token.clone())], .Some(WORKBOOK.len()))}${WORKBOOK[0..10]}").view_of())
+    line
+}
+
+priv fn finish_file(move line: Line) -> Reply needs { Calls } fails { Failed } {
+    put(mut line, bytes(WORKBOOK[10..WORKBOOK.len()]).view_of())
+    let outcome = try take_reply(mut line, "POST")
+    hang_up(move line)
+    outcome?
+}
+
+pub fn a_link_uploads_one_file(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    require(link_text(link, "upload_url") == "$ORIGIN$LINK_FILE", "upload URL")?
+    require(link_text(link, "browser_url") == "$ORIGIN/upload#$token", "browser URL")?
+    require(link_text(link_state(c, link)?, "status") == "open", "a new link is open")?
+    let digest = World.seen().links[0].digest
+    require(digest.len() == 64 && digest != token, "the token was stored")?
+    let page = c.send("GET", LINK_FILE, "", "", [("x-upload-link", token.clone())])?
+    page.is(200, "link details")?
+    require(link_text(page.json(), "source_name") == "Sales.twb", "expected name")?
+    let sent = send_file(c, token, WORKBOOK)?
+    sent.is(201, "link upload")?
+    let key = link_text(sent.json(), "source_key")
+    require(key.starts_with("tenant-alpha/uploads/p1/") && key.ends_with(".twb"), "source key")?
+    let kept = World.seen().stored
+    require(kept.len() == 1 && kept[0].0 == key && kept[0].1 == WORKBOOK, "stored bytes")?
+    let done = link_state(c, link)?
+    require(link_text(done, "status") == "completed" && link_text(done, "source_key") == key, "completed status")?
+    require(staged_files() == 0, "a staged file was left behind")?
+    send_file(c, token, WORKBOOK)?.error(403, "UPLOAD_LINK_INVALID")?
+    require(World.seen().stored.len() == 1, "a used link stored a file")?
+}
+
+pub fn links_need_the_same_access(c: Client) needs { Calls } fails { Failed } {
+    let named = "{\"source_name\":\"Sales.twb\"}"
+    let cases: Vec<(str, str, str, u16, str)> = [
+        (LINKS, "", named.clone(), 401, "OIDC_TOKEN_INVALID"),
+        (LINKS, "reader", named.clone(), 403, "ACCESS_DENIED"),
+        ("/api/projects/p2/upload-links", "admin", named.clone(), 403, "ACCESS_DENIED"),
+        (LINKS, "admin", "{\"source_name\":\"Sales.exe\"}", 415, "UPLOAD_TYPE_UNSUPPORTED"),
+        (LINKS, "admin", "{\"source_name\":\"../Sales.twb\"}", 400, "UPLOAD_NAME_INVALID"),
+        (LINKS, "admin", "{}", 400, "INVALID_UPLOAD_LINK_REQUEST"),
+        (LINKS, "admin", "{\"source_name\":\"Sales.twb\",\"minutes\":60}", 400, "INVALID_UPLOAD_LINK_REQUEST"),
+    ]
+    for (path, who, body, status, code) in cases { c.post(path, who, body)?.error(status, code)? }
+    require(World.seen().links.is_empty(), "a refused link was stored")?
+    c.get("$LINKS/missing", "admin")?.error(404, "UPLOAD_LINK_NOT_FOUND")?
+    for _ in 0..10 { let _ = new_link(c)? }
+    c.post(LINKS, "admin", named)?.error(429, "UPLOAD_LINKS_LIMIT")?
+}
+
+pub fn unusable_tokens_get_the_same_answer(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    let parts = token.split(".")
+    let expected = send_file(c, "", WORKBOOK)?
+    expected.error(403, "UPLOAD_LINK_INVALID")?
+    let bad: Vec<str> = ["b3RoZXI.${parts[1]}", "${parts[0]}.${"A".repeat(43)}", parts[1].clone(), "%%%.x", parts[0].clone()]
+    for other in bad {
+        let refused = send_file(c, other, WORKBOOK)?
+        require(refused.status == 403 && refused.text == expected.text, "a bad token was answered differently")?
+    }
+    require(World.seen().quota.len() == 1, "a bad token was charged")?
+    World.edit({ mut seen => { seen.links[0].link.expires_at = dv.service_core.Moment { at: std.time.Timestamp { ns: 0 } } } })
+    let late = send_file(c, token, WORKBOOK)?
+    require(late.status == 403 && late.text == expected.text, "an expired token was answered differently")?
+    require(link_text(link_state(c, link)?, "status") == "expired", "expired status")?
+    require(World.seen().stored.is_empty(), "a refused token stored a file")?
+}
+
+pub fn a_refused_file_can_be_sent_again(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    send_file(c, token, "")?.error(400, "UPLOAD_EMPTY")?
+    send_file(c, token, "PK\x03\x04")?.error(400, "UPLOAD_CONTENT_INVALID")?
+    require(link_text(link_state(c, link)?, "status") == "open", "a refused file kept its link")?
+    require(World.seen().stored.is_empty(), "a refused file was stored")?
+    send_file(c, token, WORKBOOK)?.is(201, "second attempt")?
+}
+
+pub fn one_of_two_simultaneous_uploads_wins(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    let first = begin_file(c, token)?
+    let waited = try wait_for_link(c, link, "uploading")
+    let second = try send_file(c, token, WORKBOOK)
+    let finished = try finish_file(move first)
+    waited?
+    second?.error(409, "UPLOAD_LINK_BUSY")?
+    finished?.is(201, "first upload")?
+    require(World.seen().stored.len() == 1, "two uploads were stored")?
+}
+
+pub fn an_abandoned_upload_frees_its_link(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    let line = begin_file(c, token)?
+    let waited = try wait_for_link(c, link, "uploading")
+    hang_up(move line)
+    waited?
+    wait_for_link(c, link, "open")?
+    send_file(c, token, WORKBOOK)?.is(201, "upload after a broken one")?
+}
+
+pub fn links_recheck_permission_quota_and_slots(c: Client) needs { Calls } fails { Failed } {
+    let link = new_link(c)?
+    let token = link_text(link, "token")
+    for later in 1..3 {
+        World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + later } })
+        send_file(c, token, WORKBOOK)?.error(403, "ACCESS_DENIED")?
+        require(World.seen().stored.is_empty(), "a revoked permission stored a file")?
+    }
+    World.edit({ mut seen => { seen.exhausted = true } })
+    send_file(c, token, WORKBOOK)?.error(429, "QUOTA_EXCEEDED")?
+    World.edit({ mut seen => { seen.exhausted = false } })
+    let a = new_link(c)?
+    let b = new_link(c)?
+    let one = begin_file(c, link_text(a, "token"))?
+    let two = try begin_file(c, link_text(b, "token"))
+    let one_waited = try wait_for_link(c, a, "uploading")
+    let two_waited = try wait_for_link(c, b, "uploading")
+    let third = try send_file(c, token, WORKBOOK)
+    let one_done = try finish_file(move one)
+    let two_done: Result<Reply, Failed> = match move two {
+        .Ok(line) => try finish_file(move line),
+        .Err(problem) => .Err(problem),
+    }
+    one_waited?
+    two_waited?
+    third?.error(429, "UPLOADS_BUSY")?
+    one_done?.is(201, "first slot")?
+    two_done?.is(201, "second slot")?
+    send_file(c, token, WORKBOOK)?.is(201, "upload with a free slot")?
+}

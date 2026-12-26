@@ -1,0 +1,63 @@
+namespace dv.dataviz_tools
+
+priv const SIMILARITY_REQUEST_BYTES: u64 = 50331648
+priv const SIMILARITY_BUFFER_BYTES: u64 = 16777216
+
+priv fn similarity_request(parser: Parser, matches: Matches) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    if matches.get("--request") is .Some(path) {
+        return read_bounded_bytes(path, SIMILARITY_REQUEST_BYTES, "Visual similarity request")?
+    }
+    let .Some(reference_path) = matches.get("--reference") else {
+        fail parser.error("provide --request or --reference/--actual/--width/--height/--regions")
+    }
+    for name in ["--actual", "--regions"] {
+        if matches.get(name).is_none() { fail parser.error("$name is required when --request is omitted") }
+    }
+    let width = parser.number(matches, "--width", std.u64.MAX)? ?? fail parser.error("--width is required when --request is omitted")
+    let height = parser.number(matches, "--height", std.u64.MAX)? ?? fail parser.error("--height is required when --request is omitted")
+    let channels = parser.number(matches, "--channels", std.u64.MAX)? ?? 3
+    let delta = parser.number(matches, "--changed-channel-delta", 255)? ?? 12
+    let floor = parser.number(matches, "--background-floor", 255)? ?? 245
+    let reference = read_bounded_bytes(reference_path, SIMILARITY_BUFFER_BYTES, "Reference buffer")?
+    let actual = read_bounded_bytes(matches.text("--actual"), SIMILARITY_BUFFER_BYTES, "Actual buffer")?
+    let regions = read_json_file(matches.text("--regions"), SIMILARITY_REQUEST_BYTES, "Visual regions")?
+    let out = std.json.object()
+    out.push("protocol", text("dataviz.visual_similarity.v1"))
+    out.push("page_id", text(matches.text("--page-id")))
+    out.push("width", whole(width))
+    out.push("height", whole(height))
+    out.push("channels", whole(channels))
+    out.push("changed_channel_delta", whole(delta))
+    out.push("background_floor", whole(floor))
+    out.push("reference", text(std.enc.base64_str(reference.view_of(), .Standard)))
+    out.push("actual", text(std.enc.base64_str(actual.view_of(), .Standard)))
+    out.push("regions", regions)
+    let encoded = std.bytes.Bytes.new()
+    encoded.push_str(out.finish().encode())
+    encoded
+}
+
+pub fn compare_visual(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools compare-visual",
+        description: "Compare two raw RGB/RGBA image buffers across visual regions.",
+        args: [
+            value_arg(["--request"], "JSON file with a dataviz.visual_similarity.v1 request."),
+            value_arg(["--reference"], "Raw RGB/RGBA reference buffer path."),
+            value_arg(["--actual"], "Raw RGB/RGBA actual buffer path."),
+            value_arg(["--width"], "Image width in pixels."),
+            value_arg(["--height"], "Image height in pixels."),
+            value_arg(["--channels"], "Channels per pixel (3 or 4, default: 3)."),
+            value_arg(["--changed-channel-delta"], "Per-channel threshold for changed pixel detection (default: 12)."),
+            value_arg(["--background-floor"], "Background luminance floor (default: 245)."),
+            value_arg(["--page-id"], "Optional page identifier."),
+            value_arg(["--regions"], "JSON file with visual regions array."),
+            value_arg(["--out"], "Optional output JSON report path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let request = similarity_request(parser, matches)?
+    let result = required_answer(dv.visual_similarity.run(request.view_of()), "Visual similarity", "result")?
+    write_report(result, matches.get("--out"))?
+    if text_is(result, "status", "failed") { 1 } else { 0 }
+}

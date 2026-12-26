@@ -1,0 +1,127 @@
+namespace dv.powerbi_compiler
+
+priv const MOMENT_LENGTH: u64 = 19
+
+priv fn trim_quotes(source: str) -> str {
+    let start: u64 = 0
+    let end = source.len()
+    while start < end && source.byte(start) == '\'' { start += 1 }
+    while end > start && source.byte(end - 1) == '\'' { end -= 1 }
+    source[start..end].clone()
+}
+
+priv fn is_aggregate_wrapper(folded: str) -> bool {
+    match folded {
+        "sum" | "avg" | "average" | "count" | "countnonull" | "distinctcount" | "max" | "min" => true,
+        _ => false,
+    }
+}
+
+priv fn normalize_queryref(source: str, tables: Tables) -> str fails { Fail } {
+    let text = dv.pycompat.strip(source)
+    if text.is_empty() { return text }
+    if text.ends_with(")") {
+        if split_once(text, "(") is .Some(parts) {
+            if is_aggregate_wrapper(casefold(tables, dv.pycompat.strip(parts.0))?) {
+                text = dv.pycompat.strip(parts.1[0..parts.1.len() - 1])
+            }
+        }
+    }
+    if text.contains("[") && text.ends_with("]") {
+        let .Some(parts) = rsplit_once(text, "[") else { return text }
+        return trim_quotes(dv.pycompat.strip(parts.1[0..parts.1.len() - 1]))
+    }
+    if rsplit_once(text, ".") is .Some(parts) { return trim_quotes(dv.pycompat.strip(parts.1)) }
+    trim_quotes(text)
+}
+
+priv fn is_zeros(source: str) -> bool {
+    for i in 0..source.len() {
+        if source.byte(i) != '0' { return false }
+    }
+    true
+}
+
+priv fn is_moment_byte(byte: u8) -> bool {
+    std.text.is_ascii_digit(byte) || byte == '-' || byte == ':' || byte == 'T' || byte == '.'
+}
+
+priv fn datetime_text(token: str) -> Option<str> {
+    if token.len() < 10 || !token.starts_with("datetime'") || !token.ends_with("'") { return .None }
+    let text = token[9..token.len() - 1].clone()
+    if split_once(text, ".") is .Some(parts) {
+        if is_zeros(parts.1) { text = parts.0.clone() }
+    }
+    if text.len() < MOMENT_LENGTH { return .None }
+    for i in 0..text.len() {
+        if !is_moment_byte(text.byte(i)) { return .None }
+    }
+    .Some(text)
+}
+
+priv fn second_span(value: std.json.Value) -> Option<str> {
+    if !object_of_size(value, 1) || !object_of_size(at(value, ["DateSpan"]), 2) { return .None }
+    if !is_int(at(value, ["DateSpan", "TimeUnit"]), 5) { return .None }
+    if !object_of_size(at(value, ["DateSpan", "Expression", "Literal"]), 1) { return .None }
+    let .Some(token) = text_at(value, ["DateSpan", "Expression", "Literal", "Value"]) else { return .None }
+    let .Some(text) = datetime_text(token) else { return .None }
+    if text.len() == MOMENT_LENGTH { .Some(text) } else { .None }
+}
+
+priv fn decode_literal(value: std.json.Value, tables: Tables) -> std.json.Value fails { Fail } {
+    let .Str(raw) = value else {
+        if value.is_number() { let _ = as_float(value)? }
+        return value.clone()
+    }
+    let token = dv.pycompat.strip(raw)
+    match casefold(tables, token)? {
+        "null" => return .Null,
+        "true" => return bool_json(true),
+        "false" => return bool_json(false),
+        _ => {}
+    }
+    if datetime_text(token) is .Some(moment) { return text_json(moment) }
+    let size = token.len()
+    if size >= 2 && token.starts_with("'") && token.ends_with("'") {
+        return text_json(token[1..size - 1].clone().replace("''", "'"))
+    }
+    if size >= 2 {
+        let last = token.byte(size - 1)
+        if last == 'L' || last == 'l' {
+            let .Some(text) = int_of_str(token[0..size - 1])? else { return text_json(token) }
+            return number_json(text)
+        }
+        if last == 'D' || last == 'd' || last == 'M' || last == 'm' {
+            let .Some(parsed) = float_of_str(token[0..size - 1])? else { return text_json(token) }
+            return float_json(parsed)
+        }
+    }
+    text_json(token)
+}
+
+priv fn literal_of(entry: std.json.Value, tables: Tables) -> Option<std.json.Value> fails { Fail } {
+    match entry {
+        .List(items) => {
+            if items.len() != 1 { return .None }
+            literal_of(items.get(0), tables)?
+        }
+        .Object { keys, .. } => {
+            if keys.len() != 1 { return .None }
+            let literal = ci_get(entry, "Literal", tables)?
+            if object_of_size(literal, 1) {
+                let value = ci_get(literal, "Value", tables)?
+                if !value.is_null() || ci_has_key(literal, "value", tables)? { return .Some(decode_literal(value, tables)?) }
+            }
+            let expression = ci_get(entry, "expr", tables)?
+            if expression.is_object() {
+                let nested = ci_get(expression, "literal", tables)?
+                if nested.is_object() {
+                    let value = ci_get(nested, "value", tables)?
+                    if !value.is_null() { return .Some(decode_literal(value, tables)?) }
+                }
+            }
+            .None
+        }
+        _ => .Some(decode_literal(entry, tables)?),
+    }
+}

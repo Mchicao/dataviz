@@ -1,0 +1,261 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_CHAIN_STEPS: u64 = 6
+
+priv const MAX_REFERENCED_BYTES: u64 = 4096
+priv const MAX_ENTRIES: u64 = 16
+
+pub struct Step {
+    pub alias: Option<str>
+    pub name: str
+    pub arguments: std.json.Value
+    pub pick: Option<Vec<str>>
+}
+
+pub struct ChainPlan {
+    pub steps: Vec<Step>
+    pub aliases: std.BTreeMap<str, u64>
+    pub dependent: Vec<bool>
+    pub sources: Vec<Vec<u64>>
+    pub projection: Option<std.json.Value>
+    pub parallel: bool
+    pub keep_going: bool
+}
+
+pub struct Reference {
+    pub index: u64
+    pub pointer: str
+}
+
+priv fn chained_reads() -> Vec<str> {
+    [
+        "workspace_explorer",
+        "inspect_permissions",
+        "tabular_sources_list",
+        "refresh_monitor",
+        "job_status_get",
+        "runtime_state_get",
+        "inspect_project",
+        "analysis_context",
+        "semantic_explorer",
+        "search_visual_capabilities",
+        "versions",
+        "knowledge_search",
+        "knowledge_assets",
+    ]
+}
+
+pub fn chain_tool() -> Tool {
+    let step = Record.from_value(literal(r#"{
+    "as": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"},
+    "name": {"type": "string"},
+    "arguments": {"type": "object", "maxProperties": 16},
+    "pick": {"type": "array", "maxItems": 16, "items": {"type": "string"}}
+}"#))
+    step.put("name", with_member(step.get("name"), "enum", texts(chained_reads())))
+    let item = Record.from_value(literal(r#"{"type": "object", "additionalProperties": false, "required": ["name", "arguments"]}"#))
+    item.put("properties", step.finish())
+    let properties = Record.from_value(literal(r#"{
+    "steps": {"type": "array", "minItems": 1, "maxItems": 6},
+    "return": {"type": "object", "description": "Optional instead of pick. Map labels to raw outputs, e.g. {\"job\":\"@0\",\"page\":\"@1/page_id\"}.", "minProperties": 1, "maxProperties": 16, "additionalProperties": {"type": "string"}},
+    "parallel": {"type": "boolean", "description": "Run independent adjacent reads in pairs. Both may run on error."},
+    "continue_on_error": {"type": "boolean", "default": true}
+}"#))
+    properties.put("steps", with_member(properties.get("steps"), "items", item.finish()))
+    make_tool(
+        "tool_chain",
+        "Chain governed reads",
+        r#"Batch 1-6 reads. Omit return for all results. Reuse earlier scalar via @0/items/0/id or @alias/path (as names a step). pick selects top-level keys ([] hides). A failed step returns {error:{code,message}}, steps that reference it are skipped and the rest still run. continue_on_error=false stops at the first error instead. Ready without search: workspace_explorer action=list -> items, action=projects workspace_id; inspect_permissions action=access project_id (effective rights); tabular_sources_list project_id; refresh_monitor action=list project_id -> items, action=runs project_id schedule_id limit; job_status_get job_id -> version_id; runtime_state_get version_id first_page=true -> page_id,results (visible values). Example: {"steps":[{"name":"job_status_get","arguments":{"job_id":"J"}},{"name":"runtime_state_get","arguments":{"version_id":"@0/version_id","first_page":true}}]}"#,
+        properties.finish(),
+        ["steps"],
+        .Read,
+        true,
+    )
+}
+
+pub fn at_step(index: u64, problem: ToolFailure) -> ToolFailure {
+    failure(problem.code, "Step $index: ${problem.message}")
+}
+
+priv fn string_list(value: std.json.Value) -> Option<Vec<str>> {
+    if !value.is_array() { return .None }
+    let out: Vec<str> = []
+    for entry in items_of(value) {
+        let .Str { value: content } = entry else { return .None }
+        out.push(content.clone())
+    }
+    .Some(out)
+}
+
+priv fn has_step_shape(value: std.json.Value) -> bool {
+    for key in keys_of(value) {
+        if key != "as" && key != "name" && key != "arguments" && key != "pick" { return false }
+    }
+    let pick = member(value, "pick")
+    (!has(value, "as") || text_member(value, "as").is_some()) && text_member(value, "name").is_some()
+        && member(value, "arguments").is_object() && (pick is .Null || string_list(pick).is_some())
+}
+
+priv fn parse_step(value: std.json.Value) -> Step fails { ToolFailure } {
+    if !value.is_object() || has(value, "as") && member(value, "as") is .Null { fail invalid_argument("Expected a step object.") }
+    if !has_step_shape(value) { fail invalid_argument("Expected name, arguments and optional pick.") }
+    let name = text_member(value, "name") ?? ""
+    let reads = chained_reads()
+    if !reads.contains(name) {
+        fail invalid_argument("Only these read tools can be chained: ${std.text.join(reads, ", ")}.")
+    }
+    let pick = string_list(member(value, "pick"))
+    if has(value, "pick") && (pick.is_none() || (pick ?? []).len() > MAX_ENTRIES) {
+        fail invalid_argument("pick must list up to 16 output keys.")
+    }
+    let arguments = member(value, "arguments")
+    if arguments.len() > MAX_ENTRIES { fail invalid_argument("At most 16 arguments per step.") }
+    reject_reserved_top_level_keys(arguments)?
+    Step { alias: text_member(value, "as"), name, arguments, pick }
+}
+
+priv fn is_alias(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+pub fn parse_index(digits: str) -> Option<u64> {
+    let clean = if digits.starts_with("+") { digits[1..].clone() } else { digits.clone() }
+    if clean.is_empty() { return .None }
+    for i in 0..clean.len() {
+        if !std.text.is_ascii_digit(clean.byte(i)) { return .None }
+    }
+    (try std.text.parse_u64(clean)).ok()
+}
+
+pub fn parse_reference(path: str, aliases: std.BTreeMap<str, u64>) -> Option<Reference> {
+    if !path.starts_with("@") { return .None }
+    let raw = path[1..].clone()
+    let key = if cut_first(raw, "/") is .Some((head, _)) { head } else { raw.clone() }
+    let known = aliases.get_cloned(key)
+    let index: Option<u64> = if known.is_some() { known } else { parse_index(key) }
+    let .Some(found) = index else { return .None }
+    .Some(Reference { index: found, pointer: raw[key.len()..].clone() })
+}
+
+priv fn array_index(token: str) -> Option<u64> {
+    if token.starts_with("+") || token.starts_with("0") && token.len() != 1 { return .None }
+    parse_index(token)
+}
+
+pub fn follow_pointer(value: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer.is_empty() { return .Some(value.clone()) }
+    if !pointer.starts_with("/") { return .None }
+    let current = value.clone()
+    for part in std.text.split(pointer[1..].clone(), "/") {
+        let token = std.text.replace(std.text.replace(part, "~1", "/"), "~0", "~")
+        if current.is_array() {
+            let .Some(at) = array_index(token) else { return .None }
+            if at >= current.len() { return .None }
+            current = items_of(current)[at].clone()
+        } else {
+            if !has(current, token) { return .None }
+            current = member(current, token)
+        }
+    }
+    .Some(current)
+}
+
+pub fn look_up(path: str, results: Vec<std.json.Value>, aliases: std.BTreeMap<str, u64>) -> Option<std.json.Value> {
+    let .Some(found) = parse_reference(path, aliases) else { return .None }
+    if found.index >= results.len() { return .None }
+    follow_pointer(results[found.index], found.pointer)
+}
+
+pub fn resolve_arguments(arguments: std.json.Value, results: Vec<std.json.Value>, aliases: std.BTreeMap<str, u64>) -> std.json.Value
+    fails { ToolFailure } {
+    let missing = invalid_argument("Expected @step/path to a previous scalar result.")
+    let out = Record.from_value(arguments)
+    for i in 0..out.values.len() {
+        let path = out.values[i].as_str() ?? ""
+        if !path.starts_with("@") { continue }
+        let .Some(found) = look_up(path, results, aliases) else { fail missing }
+        if !is_scalar(found) || found is .Null || (found.as_str() ?? "").len() > MAX_REFERENCED_BYTES { fail missing }
+        out.values[i] = found
+    }
+    let resolved = out.finish()
+    if resolved.encode().len() > MAX_TOOL_ARGUMENT_BYTES { fail invalid_argument("Resolved arguments too large.") }
+    resolved
+}
+
+priv fn step_sources(index: u64, arguments: std.json.Value, aliases: std.BTreeMap<str, u64>) -> Vec<u64> fails { ToolFailure } {
+    let out: Vec<u64> = []
+    for key in keys_of(arguments) {
+        let path = text_member(arguments, key) ?? ""
+        if !path.starts_with("@") { continue }
+        let .Some(found) = parse_reference(path, aliases) else {
+            fail at_step(index, invalid_argument("Reference a previous step."))
+        }
+        if found.index >= index { fail at_step(index, invalid_argument("Reference a previous step.")) }
+        if !path.contains("/") { fail at_step(index, invalid_argument("Arguments require @step/path to a scalar.")) }
+        out.push(found.index)
+    }
+    out
+}
+
+priv fn is_chain_key(key: str) -> bool {
+    key == "steps" || key == "return" || key == "parallel" || key == "continue_on_error"
+}
+
+priv fn chain_flag(args: std.json.Value, key: str, default: bool) -> bool fails { ToolFailure } {
+    if !has(args, key) { return default }
+    let .Bool { value } = member(args, key) else { fail invalid_argument("$key must be boolean.") }
+    value
+}
+
+priv fn is_projection(fields: std.json.Value, steps: Vec<Step>, aliases: std.BTreeMap<str, u64>) -> bool {
+    if !fields.is_object() || fields.len() < 1 || fields.len() > MAX_ENTRIES { return false }
+    for step in steps {
+        if step.pick.is_some() { return false }
+    }
+    for key in keys_of(fields) {
+        if !is_alias(key) { return false }
+        let .Some(found) = parse_reference(text_member(fields, key) ?? "", aliases) else { return false }
+        if found.index >= steps.len() { return false }
+    }
+    true
+}
+
+pub fn plan_chain(args: std.json.Value) -> ChainPlan fails { ToolFailure } {
+    let inputs = member(args, "steps")
+    let valid = inputs.is_array() && inputs.len() >= 1 && inputs.len() <= MAX_CHAIN_STEPS
+    for key in keys_of(args) {
+        if !is_chain_key(key) { valid = false }
+    }
+    if !valid { fail invalid_argument("Expected steps (1-6 reads), optional return and parallel.") }
+    let steps: Vec<Step> = []
+    let entries = items_of(inputs)
+    for i in 0..entries.len() {
+        steps.push(parse_step(entries[i]) catch { problem => fail at_step(i, problem) })
+    }
+    let parallel = chain_flag(args, "parallel", false)?
+    let keep_going = chain_flag(args, "continue_on_error", true)?
+    let aliases = std.BTreeMap.new<str, u64>()
+    let dependent: Vec<bool> = []
+    let sources: Vec<Vec<u64>> = []
+    for i in 0..steps.len() {
+        let found = step_sources(i, steps[i].arguments, aliases)?
+        dependent.push(i > 0 && found.contains(i - 1))
+        sources.push(found)
+        if steps[i].alias is .Some(alias) {
+            if !is_alias(alias) || aliases.contains(alias) { fail at_step(i, invalid_argument("Expected a unique step alias.")) }
+            aliases.insert(alias.clone(), i)
+        }
+    }
+    let projection: Option<std.json.Value> = .None
+    if has(args, "return") {
+        if !is_projection(member(args, "return"), steps, aliases) {
+            fail invalid_argument("Use return with 1-16 labels mapped to @step/path, without pick.")
+        }
+        projection = .Some(member(args, "return"))
+    }
+    ChainPlan { steps, aliases, dependent, sources, projection, parallel, keep_going }
+}

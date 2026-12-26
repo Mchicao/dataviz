@@ -1,0 +1,106 @@
+namespace dv.service_insight
+
+priv layer RacingAdapter(is_racing: bool): AuthoringAdapter needs { InsightFixture } {
+    fn inspect_project(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let head = with_member(parsed("{\"id\":\"v1\",\"version_number\":1}")?, "checksum", text_value(InsightFixture.read().checksum))
+        with_member(empty_object(), "head", head)
+    }
+    fn authoring_head_context(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        parsed("{\"semantic\":{\"name\":\"Orders\"},\"interaction\":{\"doc_id\":\"project\"}}")?
+    }
+    fn preview_operations(principal: dv.service_core.Principal, request: OperationsPreview) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let current = InsightFixture.read().checksum
+        if is_racing { InsightFixture.set_checksum(repeated("b", 64)) }
+        let out = with_member(parsed("{\"base_version\":1}")?, "base_checksum", text_value(current))
+        with_member(out, "ops", list_value(request.presentation_ops.clone() ?? []))
+    }
+    fn request_authoring_proposal(principal: dv.service_core.Principal, request: AuthoringProposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        with_member(with_member(empty_object(), "base_checksum", text_value(InsightFixture.read().checksum)), "message", text_value(request.message))
+    }
+}
+
+priv layer FixedCompiler(query: Option<std.json.Value>): RoundTripVerifier {
+    fn compile_visual_query(request: VisualQueryRequest) -> Option<QuerySpec> fails { dv.service_core.ServiceError } {
+        if query is .Some(found) { .Some(QuerySpec.from_value(found)?) } else { .None }
+    }
+}
+
+priv fn observed_total() -> ObservedQuery needs { Authorization, AuthoringStore, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let query = QuerySpec.from_value(sum_query()?)?
+    provide { AnalysisRecords.Absent, SourceObserver.Absent } {
+        let snapshot = run_analysis(AnalysisSettings.new(QueryPolicy {}, 300)?, person("writer", [.Read, .Write]), "project", query, AnalysisSource {})?
+        ObservedQuery { snapshot, query: query.clone() }
+    }
+}
+
+test "a head change between preview and proposal is a conflict" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, RacingAdapter(true), RoundTripVerifier.Absent } {
+        set_fixed_now()
+        assert message_of(try submit_dashboard(person("writer", [.Read, .Write]), "project", observed_total()?, "Total", .None)) == "La versión cambió entre preview y propuesta."
+    }
+}
+
+test "a dashboard proposal carries its evidence" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, RacingAdapter(false), FixedCompiler(.Some(sum_query()?)) } {
+        set_fixed_now()
+        let writer = person("writer", [.Read, .Write])
+        let observed = observed_total()?
+        let result = submit_dashboard(writer, "project", observed, repeated("é", 600), .None)?
+        assert text_of(member(result, "proposal"), "message").char_count() == 500
+        let page = member(items_at(member(result, "preview"), "ops")[0], "payload")
+        let visual = items_at(page, "visuals")[0].clone()
+        let page_id = text_of(page, "page_id")
+        assert page_id.starts_with("analysis-") && page_id.len() == 41
+        assert is_text_at(visual, "visual_id", "$page_id-visual") && is_text_at(visual, "intent", "kpi_card")
+        assert is_text_at(items_at(visual, "bindings")[0], "field_name", "orders.amount") && is_text_at(items_at(visual, "bindings")[0], "aggregation", "sum")
+        assert is_text_at(member(visual, "properties"), "analysis_query_hash", observed.snapshot.query_hash)
+        assert is_text_at(member(visual, "properties"), "source_version_ref", "v1")
+        assert texts_of(member(member(visual, "properties"), "evidence_refs")) == [observed.snapshot.evidence[0].evidence_id.clone()]
+        let foreign = observed.clone()
+        foreign.snapshot.tenant_id = "other"
+        assert message_of(try submit_dashboard(writer, "project", foreign, "Total", .None)) == "El snapshot no pertenece a este proyecto."
+        let mismatched = observed.clone()
+        mismatched.query.limit = .Some(3)
+        assert message_of(try submit_dashboard(writer, "project", mismatched, "Total", .None)) == "La consulta no corresponde a la evidencia del snapshot."
+        let empty = observed.clone()
+        empty.snapshot.rows = []
+        assert message_of(try submit_dashboard(writer, "project", empty, "Total", .None)) == "La propuesta requiere resultados observados."
+    }
+}
+
+test "a visual that compiles to another query is refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, RacingAdapter(false) } {
+        set_fixed_now()
+        let writer = person("writer", [.Read, .Write])
+        let query = observed_total()?.query.clone()
+        let other = parsed("{\"from_datasource\":\"orders\",\"select\":[{\"alias\":\"total\",\"expression\":{\"kind\":\"agg\",\"name\":\"avg\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"amount\",\"entity\":\"orders\"}]}}]}")?
+        assert status_of(provide { FixedCompiler(.Some(other)) } { try prepare_dashboard(writer, "project", query, "Total", .None) }) == 400
+        assert status_of(provide { FixedCompiler(.None) } { try prepare_dashboard(writer, "project", query, "Total", .None) }) == 400
+        assert status_of(provide { FixedCompiler(.Some(sum_query()?)) } { try prepare_dashboard(writer, "project", query, "Total", .Some("v0")) }) == 409
+        assert status_of(provide { FixedCompiler(.Some(sum_query()?)) } { try prepare_dashboard(writer, "project", query, "Total", .Some("v1")) }) == 200
+    }
+}
+
+priv fn verdict(raw: std.json.Value) -> str { message_of(try validate_dashboard_query(QuerySpec.from_value(raw) catch { problem => return problem.message.clone() })) }
+
+priv fn selecting(select: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { with_member(parsed("{\"from_datasource\":\"o\"}")?, "select", select.clone()) }
+
+test "only queries a dashboard can reproduce are accepted" {
+    let sum = parsed("{\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"a\",\"entity\":\"o\"}]}}")?
+    let field = parsed("{\"expression\":{\"kind\":\"field_ref\",\"name\":\"region\",\"entity\":\"o\"}}")?
+    let grouped = with_member(selecting(list_value([field.clone(), sum.clone()]))?, "group_by", list_value([member(field, "expression")]))
+    assert verdict(grouped) == "ok"
+    assert verdict(with_member(grouped, "parameters", parsed("{\"p\":1}")?)) == "La propuesta no puede omitir parámetros, selecciones u orden explícitos."
+    assert verdict(with_member(grouped, "offset", parsed("0")?)) == "ok"
+    assert verdict(with_member(grouped, "offset", parsed("10")?)) == "La propuesta no admite un desplazamiento de filas distinto de cero."
+    assert verdict(selecting(list_value([]))?) == "La propuesta admite hasta ocho columnas y una dimensión de agrupación."
+    assert verdict(selecting(list_value([sum.clone(), sum.clone()]))?).starts_with("La propuesta no puede repetir")
+    assert verdict(selecting(list_value([field.clone()]))?).starts_with("El dashboard requiere una agregación o métrica")
+    assert verdict(selecting(list_value([field.clone(), sum.clone()]))?).starts_with("El dashboard requiere agregaciones;")
+    assert verdict(with_member(grouped, "group_by", parsed("[{\"kind\":\"field_ref\",\"name\":\"other\",\"entity\":\"o\"}]")?)).starts_with("La dimensión de agrupación")
+    assert verdict(selecting(parsed("[{\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"a\",\"entity\":\"x\"}]}}]")?)?).starts_with("La propuesta no puede mezclar")
+    assert verdict(selecting(parsed("[{\"expression\":{\"kind\":\"agg\",\"name\":\"median\",\"children\":[]}}]")?)?).starts_with("El dashboard requiere campos, métricas")
+    assert verdict(selecting(parsed("[{\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"literal\",\"value\":1}]}}]")?)?) == "La agregación del dashboard requiere un campo explícito."
+    let like = parsed("[{\"op\":\"contains\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"region\",\"entity\":\"o\"},\"values\":[\"x\"]}]")?
+    assert verdict(with_member(grouped, "filters", like)) == "El filtro analítico no tiene una traducción exacta al IR de interacción."
+}

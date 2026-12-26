@@ -1,0 +1,76 @@
+namespace dv.dax_oracle
+
+priv fn request(expr: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"visuals\":[{\"name\":\"v\",\"data_roles\":{\"value\":\"measure:m\"}}],\"metrics\":[{\"name\":\"m\",\"expression\":$expr}]}"
+}
+
+priv fn leaf(tag: str) -> str { "{\"kind\":\"literal\",\"op\":\"\",\"value\":$tag,\"children\":[]}" }
+
+priv fn expect_error(input: str, reason: str) fails { std.json.Bad } {
+    let result = std.json.Value.parse_bytes(run(input))?
+    assert (result.get("reason") ?? std.json.Value.Null) is .Str(s) && s == reason
+}
+
+test "tagged scalar validation rejects noncanonical integers and incorrect types" {
+    expect_error(request(leaf(r#"["int","-0"]"#)), "invalid_int_encoding")?
+    expect_error(request(leaf(r#"["int","01"]"#)), "invalid_int_encoding")?
+    expect_error(request(leaf(r#"["int",2]"#)), "invalid_int_scalar")?
+    expect_error(request(leaf(r#"["float","nan"]"#)), "invalid_float_scalar")?
+    expect_error(request(leaf(r#"["nonfinite","nan"]"#)), "nonfinite_result")?
+    expect_error(request(leaf(r#"["nonfinite","infinity"]"#)), "invalid_nonfinite_scalar")?
+    expect_error(request(leaf(r#"["bool",0]"#)), "invalid_bool_scalar")?
+    expect_error(request(leaf(r#"["str",null]"#)), "invalid_str_scalar")?
+    expect_error(request(leaf(r#"["null",0]"#)), "unknown_scalar_tag")?
+    expect_error(request(leaf(r#"[null,null]"#)), "invalid_scalar_tag")?
+    expect_error(request(leaf("[]")), "invalid_tagged_scalar")?
+    let digits = ""
+    for i in 0..4300u64 { digits.push("9") }
+    expect_error(request(leaf("[\"int\",\"$digits\"]")), "nonfinite_result")?
+    digits.push("0")
+    expect_error(request(leaf("[\"int\",\"$digits\"]")), "invalid_int_encoding")?
+}
+
+test "constant folding short circuits unsupported operands and rejects overflow" {
+    let left = leaf(r#"["float",1e308]"#)
+    let right = leaf(r#"["float",2.0]"#)
+    let product = "{\"kind\":\"binary\",\"op\":\"mul\",\"value\":[\"null\",null],\"children\":[$left,$right]}"
+    expect_error(request(product), "nonfinite_result")?
+    let invalid = leaf(r#"["nonfinite","-inf"]"#)
+    let blocked = leaf(r#"["bool",true]"#)
+    let partial = product.replace(left, blocked).replace(right, invalid)
+    assert run(request(partial)).to_str()?.contains("constante no numérica: True")
+    let zero = product.replace("mul", "div").replace(right, leaf(r#"["float",-0.0]"#))
+    assert run(request(zero)).to_str()?.contains("división por cero en expresión constante")
+    assert quoted("a'\n\u{a0}\u{200b}\u{3000}") == "\"a'\\n\\xa0\\u200b\u{3000}\""
+}
+
+test "expression depth node and deadline budgets" {
+    let expr = leaf(r#"["int","1"]"#)
+    for i in 1..64u64 {
+        expr = "{\"kind\":\"unary\",\"op\":\"neg\",\"value\":[\"null\",null],\"children\":[$expr]}"
+    }
+    assert run(request(expr)).to_str()?.contains("\"expected_value\":-1")
+    expect_error(request("{\"kind\":\"unary\",\"op\":\"neg\",\"value\":[\"null\",null],\"children\":[$expr]}"), "expr_depth_budget")?
+    let w = Work { remaining: 0, deadline: 0 }
+    assert (try w.tick()) is .Err(Rejected { reason: "work_budget" })
+    w.remaining = 256
+    for i in 0..255u64 { w.tick()? }
+    assert (try w.tick()) is .Err(Rejected { reason: "deadline" })
+    let nodes = budget(10)
+    nodes.expressions = 200000
+    assert (try expression(std.json.Value.Null, false, 1, mut nodes)) is .Err(Rejected { reason: "expr_node_budget" })
+    nodes.scalars = 262144
+    assert (try scalar(std.json.Value.Null, mut nodes)) is .Err(Rejected { reason: "scalar_node_budget" })
+    assert (try parse("{}", 1)) is .Err(Rejected { reason: "input_budget" })
+}
+
+test "request validation keeps rejection order" {
+    expect_error("[]", "request_must_be_object")?
+    expect_error("{}", "invalid_request_shape")?
+    expect_error(r#"{"visuals":[],"metrics":[],"protocol":null}"#, "protocol_mismatch")?
+    expect_error("{\"protocol\":\"$PROTOCOL\",\"visuals\":{},\"metrics\":null}", "invalid_visuals")?
+    expect_error("{\"protocol\":\"$PROTOCOL\",\"visuals\":[null],\"metrics\":null}", "invalid_metrics")?
+    expect_error(request("{}"), "invalid_expression_node")?
+    expect_error(request(leaf("[]")).replace("\"measure:m\"", "1"), "invalid_data_roles")?
+    expect_error(r#"{"a":1,"a":2}"#, "json_duplicate_key")?
+}

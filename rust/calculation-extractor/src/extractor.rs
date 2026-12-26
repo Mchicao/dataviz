@@ -329,6 +329,12 @@ pub fn decode_formula(formula: &str) -> Result<String, &'static str> {
     Ok(unescaped.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == name)
+        .map(|attribute| attribute.value())
+}
+
 fn xml_tag_matches(node: Node<'_, '_>, name: &str) -> bool {
     node.is_element() && node.tag_name().namespace().is_none() && node.tag_name().name() == name
 }
@@ -398,7 +404,7 @@ fn extract_parameter_filter_usage(root: Node<'_, '_>) -> OrderedUsage {
             .join(" ");
         let label = format!(
             "groupfilter:{}",
-            groupfilter.attribute("function").unwrap_or("unknown")
+            attribute(groupfilter, "function").unwrap_or("unknown")
         );
         for parameter_name in extract_referenced_parameters(&text) {
             usage.push(&parameter_name, label.clone());
@@ -416,8 +422,8 @@ fn extract_worksheet_field_usage(root: Node<'_, '_>) -> OrderedUsage {
     for container in descendants_named(root, "datasources") {
         for datasource in children_named(container, "datasource") {
             for value in [
-                datasource.attribute("name"),
-                datasource.attribute("caption"),
+                attribute(datasource, "name"),
+                attribute(datasource, "caption"),
             ]
             .into_iter()
             .flatten()
@@ -429,11 +435,11 @@ fn extract_worksheet_field_usage(root: Node<'_, '_>) -> OrderedUsage {
     }
     let mut usage = OrderedUsage::default();
     for worksheet in descendants_named(root, "worksheet") {
-        let worksheet_name = worksheet.attribute("name").unwrap_or("");
+        let worksheet_name = attribute(worksheet, "name").unwrap_or("");
         let mut fields: BTreeSet<String> = BTreeSet::new();
         for dependencies in descendants_named(worksheet, "datasource-dependencies") {
             for column in children_named(dependencies, "column") {
-                if let Some(name) = column.attribute("name").filter(|name| !name.is_empty()) {
+                if let Some(name) = attribute(column, "name").filter(|name| !name.is_empty()) {
                     fields.insert(normalize_worksheet_field(name));
                 }
             }
@@ -551,8 +557,7 @@ fn parse_parameter(
     datasource_name: &str,
     seen: &mut HashSet<String>,
 ) -> Option<ParameterInfo> {
-    let name = column
-        .attribute("name")
+    let name = attribute(column, "name")
         .unwrap_or("")
         .trim_matches(['[', ']']);
     if name.is_empty() || !seen.insert(name.to_owned()) {
@@ -560,7 +565,7 @@ fn parse_parameter(
     }
     let calculation = children_named(column, "calculation").next();
     let default_value = calculation.map(|node| {
-        node.attribute("formula")
+        attribute(node, "formula")
             .unwrap_or("")
             .trim_matches(['\'', '"'])
             .to_owned()
@@ -569,7 +574,7 @@ fn parse_parameter(
     let mut allowable_values = Vec::new();
     if let Some(members) = children_named(column, "members").next() {
         for member in children_named(members, "member") {
-            let value = member.attribute("value").unwrap_or("");
+            let value = attribute(member, "value").unwrap_or("");
             if !value.is_empty() {
                 allowable_values.push(value.trim_matches(['\'', '"']).to_owned());
             }
@@ -577,15 +582,15 @@ fn parse_parameter(
     }
     Some(ParameterInfo {
         name: name.to_owned(),
-        caption: column.attribute("caption").unwrap_or(name).to_owned(),
-        datatype: column.attribute("datatype").unwrap_or("string").to_owned(),
+        caption: attribute(column, "caption").unwrap_or(name).to_owned(),
+        datatype: attribute(column, "datatype").unwrap_or("string").to_owned(),
         default_value,
         allowable_values,
         min_value: range
-            .and_then(|node| node.attribute("min"))
+            .and_then(|node| attribute(node, "min"))
             .map(str::to_owned),
         max_value: range
-            .and_then(|node| node.attribute("max"))
+            .and_then(|node| attribute(node, "max"))
             .map(str::to_owned),
         source_datasource: Some(datasource_name.to_owned()),
         used_by_worksheets: Vec::new(),
@@ -598,35 +603,30 @@ fn parse_calculation(
     datasource_name: &str,
     seen: &mut HashSet<String>,
 ) -> Result<Option<CalculatedField>, &'static str> {
-    if column
-        .attribute("param-domain-type")
-        .is_some_and(|value| !value.is_empty())
-    {
+    if attribute(column, "param-domain-type").is_some_and(|value| !value.is_empty()) {
         return Ok(None);
     }
     let Some(calculation) = children_named(column, "calculation").next() else {
         return Ok(None);
     };
-    let raw_formula = calculation.attribute("formula").unwrap_or("");
+    let raw_formula = attribute(calculation, "formula").unwrap_or("");
     if raw_formula.is_empty() {
         return Ok(None);
     }
-    let name = column
-        .attribute("name")
+    let name = attribute(column, "name")
         .unwrap_or("")
         .trim_matches(['[', ']']);
     if !seen.insert(name.to_owned()) {
         return Ok(None);
     }
     let formula = decode_formula(raw_formula)?;
-    let calc_type = if calculation.attribute("class") == Some("bin") {
+    let calc_type = if attribute(calculation, "class") == Some("bin") {
         CalculationType::Bin
     } else {
         classify_calculation(&formula)
     };
     let mut parameter_refs = extract_referenced_parameters(&formula);
-    for raw_parameter in calculation
-        .attribute("size-parameter")
+    for raw_parameter in attribute(calculation, "size-parameter")
         .unwrap_or("")
         .split(',')
     {
@@ -634,8 +634,8 @@ fn parse_calculation(
     }
     Ok(Some(CalculatedField {
         name: name.to_owned(),
-        caption: column.attribute("caption").unwrap_or(name).to_owned(),
-        datatype: column.attribute("datatype").unwrap_or("string").to_owned(),
+        caption: attribute(column, "caption").unwrap_or(name).to_owned(),
+        datatype: attribute(column, "datatype").unwrap_or("string").to_owned(),
         calc_type,
         referenced_columns: extract_referenced_columns(&formula),
         is_used: false,
@@ -687,7 +687,7 @@ pub fn extract_calculations(
 
     for container in descendants_named(root, "datasources") {
         for datasource in children_named(container, "datasource") {
-            let datasource_name = datasource.attribute("name").unwrap_or("");
+            let datasource_name = attribute(datasource, "name").unwrap_or("");
             if datasource_name.contains("Parameters") {
                 for column in descendants_named(datasource, "column") {
                     if let Some(parameter) =
@@ -804,4 +804,20 @@ pub fn generate_calculation_report(analysis: &WorkbookCalculations) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespaced_attributes_do_not_replace_plain_ones() {
+        let document = Document::parse(
+            r#"<column xmlns:user="u" user:name="wrong" user:caption="wrong" name="right"/>"#,
+        )
+        .unwrap();
+        let node = document.root_element();
+        assert_eq!(attribute(node, "name"), Some("right"));
+        assert_eq!(attribute(node, "caption"), None);
+    }
 }

@@ -1,0 +1,240 @@
+namespace dv.dax_parser.event_columns
+
+priv const TEXT: u64 = 4096
+priv const DEPTH: u64 = 128
+priv const DAY_MILLIS: f64 = 86400000.0
+priv const DAY_NANOS: f64 = 86400000000000.0
+priv const EPOCH: i64 = -25569
+
+priv fn date_serial(raw: str) -> f64 fails { Unsupported } {
+    let time: Option<dv.dax_parser.timestamps.Timestamp> = if raw.len() == 10 {
+        let .Some(day) = dv.dax_parser.timestamps.parse_date(raw) else { fail Unsupported {} }
+        .Some(dv.dax_parser.timestamps.Timestamp { day, second: 0, nanos: 0, offset: 0 })
+    } else if dv.dax_parser.timestamps.parse_rfc3339(raw) is .Some(strict) {
+        .Some(strict)
+    } else {
+        dv.dax_parser.timestamps.parse_naive(raw)
+    }
+    let .Some(found) = time else { fail Unsupported {} }
+    if found.day < EPOCH || found.nanos >= dv.dax_parser.dates.SECOND { fail Unsupported {} }
+    let nanos = found.second.to_u64() * dv.dax_parser.dates.SECOND + found.nanos
+    (found.day - EPOCH).to_f64() + nanos.to_f64() / DAY_NANOS
+}
+
+priv fn number(value: std.json.Value) -> f64 fails { Unsupported } {
+    let .Some(found) = dv.dax_parser.serde.number_f64(value) else { fail Unsupported {} }
+    found
+}
+
+priv fn integer(value: std.json.Value) -> i64 fails { Unsupported } {
+    if dv.dax_parser.serde.number_i64(value) is .Some(whole) { return whole }
+    let real = number(value)?
+    if std.f64.trunc(real) != real || std.f64.abs(real) >= dv.dax_parser.reals.LARGEST_EXACT { fail Unsupported {} }
+    real.to_i64()
+}
+
+priv fn text(value: std.json.Value) -> str fails { Unsupported } {
+    let .Some(found) = value.as_str() else { fail Unsupported {} }
+    if found.len() > TEXT { fail Unsupported {} }
+    found
+}
+
+priv fn key(value: std.json.Value) -> str fails { Unsupported } {
+    if value.is_number() { return "n${integer(value)?}" }
+    let found = text(value)?
+    if found.is_empty() || !dv.dax_parser.chars.is_ascii_text(found) { fail Unsupported {} }
+    "s${std.text.ascii_upper_str(found)}"
+}
+
+priv fn unique_keys(values: Vec<std.json.Value>) -> std.BTreeMap<str, u64> fails { Unsupported } {
+    let index = std.BTreeMap.new<str, u64>()
+    for i in 0..values.len() {
+        let name = key(values[i])?
+        if index.contains(name) { fail Unsupported {} }
+        index.insert(name, i)
+    }
+    index
+}
+
+priv fn lookup(values: Vec<std.json.Value>, ids: Vec<std.json.Value>, parents: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Unsupported } {
+    let index = unique_keys(ids)?
+    let remaining = BYTES
+    let out: Vec<std.json.Value> = []
+    for parent in parents {
+        if parent.is_null() {
+            out.push(.Null)
+            continue
+        }
+        let .Some(i) = index.get_cloned(key(parent)?) else {
+            out.push(.Null)
+            continue
+        }
+        if values[i].as_str() is .Some(found) {
+            if found.len() > remaining { fail Unsupported {} }
+            remaining -= found.len()
+        }
+        out.push(values[i].clone())
+    }
+    out
+}
+
+priv fn label(value: std.json.Value) -> str fails { Unsupported } {
+    if value.is_number() { return "${integer(value)?}" }
+    let found = text(value)?
+    if found.contains("|") { fail Unsupported {} }
+    found
+}
+
+priv fn paths(ids: Vec<std.json.Value>, parents: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Unsupported } {
+    let index = unique_keys(ids)?
+    let links: Vec<Option<u64>> = []
+    for parent in parents {
+        if parent.is_null() {
+            links.push(.None)
+        } else {
+            let .Some(found) = index.get_cloned(key(parent)?) else { fail Unsupported {} }
+            links.push(.Some(found))
+        }
+    }
+    let labels: Vec<str> = []
+    for id in ids { labels.push(label(id)?) }
+    let remaining = BYTES
+    let out: Vec<std.json.Value> = []
+    for i in 0..ids.len() {
+        let chain: Vec<u64> = []
+        let node: Option<u64> = .Some(i)
+        let size: u64 = 0
+        while node is .Some(j) {
+            size += labels[j].len() + if chain.is_empty() { 0 } else { 1 }
+            if chain.len() >= DEPTH || size > TEXT { fail Unsupported {} }
+            chain.push(j)
+            node = links[j]
+        }
+        if size > remaining { fail Unsupported {} }
+        remaining -= size
+        let path = ""
+        for back in 0..chain.len() {
+            if back > 0 { path.push("|") }
+            path.push(labels[chain[chain.len() - 1 - back]])
+        }
+        out.push(.Str(path))
+    }
+    out
+}
+
+priv fn rank_key(value: std.json.Value, path: std.json.Value) -> str fails { Unsupported } {
+    let real = number(value)?
+    let suffix = text(path)?
+    if !(real >= 0.0 && real < 1000000000000000.0) || !dv.dax_parser.chars.is_ascii_text(suffix) { fail Unsupported {} }
+    let digits = dv.dax_parser.reals.plain_text(std.f64.trunc(real)).len()
+    let prefix = std.text.fmt_f64_fixed_ties_even(real, 15 - digits)
+    if prefix.contains(".") {
+        let end = prefix.len()
+        while end > 0 && prefix.byte(end - 1) == '0' { end -= 1 }
+        while end > 0 && prefix.byte(end - 1) == '.' { end -= 1 }
+        let kept: str = prefix[0..end].clone()
+        return "$kept${std.text.ascii_upper_str(suffix)}"
+    }
+    "$prefix${std.text.ascii_upper_str(suffix)}"
+}
+
+priv fn rank(times: Vec<std.json.Value>, suffixes: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Unsupported } {
+    let keys: Vec<(str, u64)> = []
+    let out: Vec<std.json.Value> = []
+    for i in 0..times.len() {
+        keys.push((rank_key(times[i], suffixes[i])?, i))
+        out.push(.Null)
+    }
+    keys.sort_by { a, b => a.0.cmp(b.0) }
+    let dense: i64 = 0
+    for at in 0..keys.len() {
+        if at == 0 || keys[at].0 != keys[at - 1].0 { dense += 1 }
+        out[keys[at].1] = std.json.Value.from_i64(dense)
+    }
+    out
+}
+
+priv fn offsets(groups: Vec<std.json.Value>, times: Vec<std.json.Value>) -> Vec<std.json.Value> fails { Unsupported } {
+    let minima = std.BTreeMap.new<str, f64>()
+    for i in 0..groups.len() {
+        let value = number(times[i])?
+        let group = key(groups[i])?
+        let lowest = minima.get_cloned(group) ?? value
+        minima.insert(group, if value < lowest { value } else { lowest })
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..groups.len() {
+        let .Some(lowest) = minima.get_cloned(key(groups[i])?) else { fail Unsupported {} }
+        let delta = number(times[i])? - lowest
+        if !std.f64.is_finite(delta) { fail Unsupported {} }
+        out.push(std.json.Value.from_f64(delta))
+    }
+    out
+}
+
+priv fn path_parts(path: str) -> Vec<str> fails { Unsupported } {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for end in 0..path.len() + 1 {
+        if end < path.len() && path.byte(end) != '|' { continue }
+        if end == start { fail Unsupported {} }
+        parts.push(path[start..end].clone())
+        start = end + 1
+    }
+    parts
+}
+
+priv fn labelled(inputs: Vec<Vec<std.json.Value>>, i: u64) -> str fails { Unsupported } {
+    let depth = integer(inputs[0][i])?
+    if depth < 0 || depth > DEPTH.to_i64() { fail Unsupported {} }
+    let prefix = text(inputs[1][i])?
+    let component = text(inputs[2][i])?
+    let name = text(inputs[3][i])?
+    let indent = "\u{a0}".repeat(depth.to_u64() * 4)
+    "$prefix$indent$component: $name"
+}
+
+priv fn row_value(op: Op, inputs: Vec<Vec<std.json.Value>>, i: u64) -> std.json.Value fails { Unsupported } {
+    match op {
+        .Format { width } => {
+            let whole = integer(inputs[0][i])?
+            if whole < 0 { fail Unsupported {} }
+            let out = ""
+            std.text.push_u64_pad_start(mut out, whole.to_u64(), width, std.text.Char('0'))
+            .Str(out)
+        }
+        .Length => std.json.Value.from_u64(path_parts(text(inputs[0][i])?)?.len()),
+        .Item { index } => {
+            let parts = path_parts(text(inputs[0][i])?)?
+            if index >= parts.len() { return .Null }
+            let .Some(whole) = dv.dax_parser.chars.whole_number(parts[index]) else { fail Unsupported {} }
+            std.json.Value.from_i64(whole)
+        }
+        .Millis => {
+            if inputs[0][i].is_null() { return .Null }
+            std.json.Value.from_f64(date_serial(text(inputs[0][i])?)? * DAY_MILLIS)
+        }
+        .Duration => {
+            if inputs[0][i].is_null() { return .Null }
+            let end = date_serial(text(inputs[0][i])?)?
+            let start = date_serial(text(inputs[1][i])?)?
+            std.json.Value.from_f64((end - start) * DAY_MILLIS)
+        }
+        .Label => .Str(labelled(inputs, i)?),
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn evaluate(op: Op, inputs: Vec<Vec<std.json.Value>>, rows: u64) -> Vec<std.json.Value> fails { Unsupported } {
+    match op {
+        .Lookup => lookup(inputs[0], inputs[1], inputs[2])?,
+        .Path => paths(inputs[0], inputs[1])?,
+        .DenseRank => rank(inputs[0], inputs[1])?,
+        .SinceMin => offsets(inputs[0], inputs[1])?,
+        _ => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..rows { out.push(row_value(op, inputs, i)?) }
+            out
+        }
+    }
+}

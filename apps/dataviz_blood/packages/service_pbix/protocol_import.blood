@@ -1,0 +1,74 @@
+namespace dv.service_pbix
+
+priv fn scan_json(report: CredentialScanReport) -> std.json.Value { report.to_json_value() }
+
+priv fn source_json(name: str, source: SourceStatus) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "name", name)
+    put_text(mut out, "status", source.status)
+    put(mut out, "rows", number(source.rows))
+    put(mut out, "partitions", number(source.partitions))
+    out.finish()
+}
+
+priv fn staged_json(dataset: MaterializedDataset) -> std.json.Value needs { std.sys.Fs } fails { PbixModelError } {
+    let stored = std.sys.Fs.read(dataset.parquet_path) catch { _ => fail PbixModelError.failed("IOError") }
+    let out = std.json.object()
+    put_text(mut out, "name", dataset.name)
+    put_text(mut out, "path", dataset.parquet_path)
+    put_text(mut out, "sha256", dataset.file_sha256)
+    put(mut out, "bytes", number(dataset.file_bytes))
+    put_text(mut out, "content", std.enc.base64_str(stored, .Standard))
+    out.finish()
+}
+
+priv fn hydration_json(hydration: PbixModelHydration) -> std.json.Value {
+    let datasets = std.buf.new<std.json.Value>()
+    for (_, dataset) in hydration.datasets.entries_cloned() { datasets.push(dataset_json(dataset)) }
+    let sources = std.buf.new<std.json.Value>()
+    for (name, source) in hydration.sources.entries_cloned() { sources.push(source_json(name, source)) }
+    let out = std.json.object()
+    put(mut out, "datasets", .List { items: datasets })
+    put(mut out, "sources", .List { items: sources })
+    put_text(mut out, "decoder", hydration.decoder_sha256)
+    put(mut out, "scan", scan_json(hydration.model_scan))
+    out.finish()
+}
+
+priv fn import_options(request: std.json.Value, root: Option<str>) -> PbixImportOptions {
+    let options = PbixImportOptions { workspace_root: root.clone(), limits: replay_limits(request) }
+    if request.get_view("max_archive_files") is .Some(value) { options.max_archive_files = value.as_u64() ?? 0 }
+    if request.get_view("max_expanded_bytes") is .Some(value) { options.max_expanded_bytes = value.as_u64() ?? 0 }
+    options
+}
+
+priv fn run_import(request: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let data = request_bytes(request, "data")?
+    let name = request_text(request, "name")?
+    std.sys.Fs.make_dir_all("/work/in") catch { _ => fail bad_request() }
+    let path = "/work/in/$name"
+    std.sys.Fs.write_atomic(path, data) catch { _ => fail bad_request() }
+    let root: Option<str> = if request_flag(request, "rooted") { .Some("/work") } else { .None }
+    let out = std.json.object()
+    match request_text(request, "mode")? {
+        "layout" => {
+            let done = import_pbix_report_layout_sync(path, import_options(request, root), request_flag(request, "allow_pending"))?
+            put(mut out, "ast", done.ast.to_value())
+            put(mut out, "scan", scan_json(done.scan))
+        }
+        "partial" => put(mut out, "ast", import_powerbi_pbix_partial_sync(path, root)?.to_value())
+        "full" => {
+            let done = import_pbix_with_security_sync(path, import_options(request, root), .Some("/staging"))?
+            put(mut out, "ast", done.ast.to_value())
+            put(mut out, "scan", scan_json(done.scan))
+            put(mut out, "hydration", hydration_json(done.hydration))
+            if request_flag(request, "staged") {
+                let files = std.buf.new<std.json.Value>()
+                for (_, dataset) in done.hydration.datasets.entries_cloned() { files.push(staged_json(dataset)?) }
+                put(mut out, "staged", .List { items: files })
+            }
+        }
+        _ => fail bad_request()
+    }
+    out.finish()
+}

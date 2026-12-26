@@ -1,0 +1,148 @@
+namespace dv.service_insight
+
+priv fn or_empty_list(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? list_value([]) }
+
+priv fn visible_fields(entity: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for field in items_at(entity, "fields") {
+        if is_true_at(field, "hidden") { continue }
+        let entry = Record.new()
+        entry.put("name", member(field, "name"))
+        entry.put("data_type", member(field, "data_type"))
+        entry.put("synonyms", or_empty_list(field, "synonyms"))
+        out.push(entry.finish())
+    }
+    list_value(move out)
+}
+
+priv fn visible_metadata(model: std.json.Value) -> std.json.Value {
+    let metrics: Vec<std.json.Value> = []
+    for metric in items_at(model, "metrics") {
+        if is_true_at(metric, "hidden") { continue }
+        let entry = Record.new()
+        entry.put("name", member(metric, "name"))
+        entry.put("entity", member(metric, "entity"))
+        entry.put("synonyms", or_empty_list(metric, "synonyms"))
+        metrics.push(entry.finish())
+    }
+    let entities: Vec<std.json.Value> = []
+    for entity in items_at(model, "entities") {
+        if is_true_at(entity, "hidden") { continue }
+        let entry = Record.new()
+        entry.put("name", member(entity, "name"))
+        entry.put("fields", visible_fields(entity))
+        entities.push(entry.finish())
+    }
+    let out = Record.new()
+    out.put("metrics", list_value(move metrics))
+    out.put("entities", list_value(move entities))
+    out.finish()
+}
+
+priv fn column_of(rows: Vec<std.json.Value>, key: str, count: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for i in 0..count { out.push(checked_scalar(member(rows[i], key))?) }
+    list_value(move out)
+}
+
+priv fn with_field_members(request: std.json.Value, index: u64, move members: std.json.Value) -> std.json.Value {
+    let fields = items_at(request, "fields")
+    if index >= fields.len() || !fields[index].is_object() { return request.clone() }
+    fields[index] = with_member(fields[index], "members", move members)
+    with_member(request, "fields", list_value(move fields))
+}
+
+priv fn resolve_lookups(request: std.json.Value, lookups: Vec<std.json.Value>, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    if lookups.is_empty() { return request.clone() }
+    let queries: Vec<std.json.Value> = []
+    for lookup in lookups { queries.push(planned_query(member(lookup, "query"))?.to_value()) }
+    let results = run_batch(queries, run)?
+    let out = request.clone()
+    for i in 0..lookups.len() {
+        let limit = member(member(lookups[i], "query"), "limit").as_u64() ?? 0
+        let size = results[i].rows.len()
+        if size >= limit { continue }
+        let .Some(index) = member(lookups[i], "index").as_u64() else { continue }
+        let fields = items_at(out, "fields")
+        if index >= fields.len() || !fields[index].is_object() { continue }
+        out = with_field_members(out, index, column_of(results[i].rows, "member", size)?)
+    }
+    out
+}
+
+priv fn answer_only(result: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    out.put("operation", text_value("ask"))
+    out.put("result", result.clone())
+    out.finish()
+}
+
+pub fn ask(body: std.json.Value, model: Option<std.json.Value>, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    if !is_text_at(body, "operation", "ask") { fail invalid_request() }
+    let packet = Record.new()
+    packet.put("operation", text_value("plan"))
+    packet.put("body", body.clone())
+    packet.put("model", if model is .Some(semantic) { visible_metadata(semantic) } else { .Null })
+    let plan = compute_analysis(packet.finish())?
+    let request = member(plan, "request")
+    if !request.is_object() { fail query_failed() }
+    let result = compute_analysis(resolve_lookups(request, items_at(plan, "lookups"), run)?)?
+    if !is_text_at(result, "status", "answered") { return answer_only(result) }
+    let query = planned_query(member(result, "query"))?
+    let cap = std.num.min<u64>(query.limit ?? MAX_ANSWER_ROWS, UNBOUNDED)
+    query.limit = .Some(cap + 1)
+    let datasets = run_batch([query.to_value()], run)?
+    let total = datasets[0].rows.len()
+    let count = std.num.min<u64>(total, cap)
+    let columns = empty_object()
+    for alias in texts_of(member(result, "aliases")) { columns = with_member(columns, alias, column_of(datasets[0].rows, alias, count)?) }
+    let out = Record.new()
+    out.put("operation", text_value("ask"))
+    out.put("result", move result)
+    out.put("data", move columns)
+    out.put("row_count", count_value(count))
+    out.put("truncated", flag_value(total > cap))
+    out.finish()
+}
+
+pub fn execute_advanced(body: std.json.Value, model: Option<std.json.Value>, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    match text_at(body, "operation") ?? "" {
+        "key_influencers" => key_influencers(body, model, CONTINGENCY_WINDOW, MAX_CONTINGENCY_ROWS, run)?,
+        "decomposition" => decomposition(body, run)?,
+        "ask" => ask(body, model, run)?,
+        _ => fail invalid_request(),
+    }
+}
+
+priv fn datasets_from(values: Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError> {
+    let out: Vec<DatasetResult> = []
+    for value in values {
+        let parsed: Option<DatasetResult> = try dataset_from(value)
+        let .Some(dataset) = parsed else { return .Err(query_failed()) }
+        out.push(dataset)
+    }
+    .Ok(out)
+}
+
+pub layer AdvancedAnalytics.Engine: dv.service_http.AdvancedAnalytics {
+    fn wired() -> bool { true }
+    fn execute(raw: std.json.Value, run: (Vec<std.json.Value>) -> Result<Vec<std.json.Value>, dv.service_core.ServiceError>, model: () -> Result<std.json.Value, dv.service_core.ServiceError>) -> std.json.Value
+        fails { dv.service_core.ServiceError } {
+        let semantic: Option<std.json.Value> = .None
+        if is_text_at(raw, "operation", "key_influencers") || is_text_at(raw, "operation", "ask") {
+            match model() {
+                .Ok(found) => if !found.is_null() { semantic = .Some(found) },
+                .Err(problem) => fail problem,
+            }
+        }
+        execute_advanced(raw, semantic, { queries =>
+            match run(queries) {
+                .Ok(found) => datasets_from(found),
+                .Err(problem) => .Err(problem),
+            }
+        })?
+    }
+}

@@ -1,0 +1,363 @@
+namespace dv.service_migration
+
+priv struct Viewer {
+    email: str
+    roles: Vec<str>
+    unassigned: Vec<str>
+}
+
+priv fn viewer(email: str, roles: [str]) -> Viewer { Viewer { email: email.clone(), roles: [role.clone() for role in roles], unassigned: [] } }
+
+priv fn row(source: str) -> std.json.Value { if (try parse_json(source)) is .Ok(found) { found } else { .Null } }
+
+priv fn number_of(value: std.json.Value) -> f64 { value.as_f64() ?? 0.0 }
+
+priv fn is_flag(value: std.json.Value, wanted: bool) -> bool { value.as_bool() == .Some(wanted) }
+
+priv fn principal(name: str, person: Viewer) -> std.json.Value {
+    if name.starts_with(ASSIGNED_ROLE_PREFIX) { return json_flag(!among(person.unassigned, name[ASSIGNED_ROLE_PREFIX.len()..].clone())) }
+    if name.starts_with(DATA_ROLE_PREFIX) { return json_flag(among(person.roles, name[DATA_ROLE_PREFIX.len()..].clone())) }
+    json_text(person.email)
+}
+
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) { return x == y }
+    a.encode() == b.encode()
+}
+
+priv fn evaluate(expression: std.json.Value, record: std.json.Value, person: Viewer) -> std.json.Value {
+    let args: Vec<std.json.Value> = []
+    for child in items_of(expression, "children") { args.push(evaluate(child, record, person)) }
+    let kind = text_of(expression, "kind")
+    if kind == "literal" { return member(expression, "value") }
+    if kind == "field_ref" { return member(record, text_of(expression, "name")) }
+    if kind == "principal" { return principal(text_of(expression, "name"), person) }
+    let op = if kind == "func" { text_of(expression, "name") } else { text_of(expression, "op") }
+    if op == "and" && (is_flag(args[0], false) || is_flag(args[1], false)) { return json_flag(false) }
+    if op == "or" && (is_flag(args[0], true) || is_flag(args[1], true)) { return json_flag(true) }
+    for arg in args {
+        if arg.is_null() { return .Null }
+    }
+    match op {
+        "and" => json_flag(true),
+        "or" => json_flag(false),
+        "not" => json_flag(is_flag(args[0], false)),
+        "eq" => json_flag(same_value(args[0], args[1])),
+        "ne" => json_flag(!same_value(args[0], args[1])),
+        "lt" => json_flag(number_of(args[0]) < number_of(args[1])),
+        "gt" => json_flag(number_of(args[0]) > number_of(args[1])),
+        "ge" => json_flag(number_of(args[0]) >= number_of(args[1])),
+        "le" => json_flag(number_of(args[0]) <= number_of(args[1])),
+        "lower" => json_text(std.text.lower(args[0].as_str() ?? "")),
+        "upper" => json_text(std.text.upper(args[0].as_str() ?? "")),
+        "contains" => json_flag((args[0].as_str() ?? "").contains(args[1].as_str() ?? "")),
+        _ => json_text("unexpected operation $op"),
+    }
+}
+
+priv fn policy_field(name: str, data_type: str) -> PolicyColumn { PolicyColumn { name: name.clone(), data_type: data_type.clone(), calculated: false } }
+
+priv fn translate(source: str, dialect: Dialect) -> std.json.Value fails { Unsupported } {
+    let columns: Vec<PolicyColumn> = [policy_field("Region", "string"), policy_field("Manager", "string"), policy_field("Units", "integer"), policy_field("Active", "boolean"), policy_field("Day", "date")]
+    let scope = PolicyScope { owner: "Sales", migrated: true, columns, source: .None }
+    let hidden = std.BTreeMap.new<str, str>()
+    to_expression(parse_policy(source, dialect, scope, mut hidden, 0)?)?
+}
+
+priv fn visible(source: str, dialect: Dialect, record: std.json.Value, email: str, roles: [str]) -> bool {
+    let expression = translate(source, dialect) catch { error => return error.reason == "never" }
+    is_flag(evaluate(expression, record, viewer(email, roles)), true)
+}
+
+test "tableau policies keep their meaning" {
+    let mine = row(r#"{"Manager":"Ana@Example.com","Region":"West","Units":5}"#)
+    let owned = "[Manager] = USERNAME()"
+    assert visible(owned, .Tableau, mine, "ana@example.com", [])
+    assert !visible(owned, .Tableau, mine, "bo@example.com", [])
+    assert !visible(owned, .Tableau, row(r#"{"Manager":null}"#), "ana@example.com", [])
+    let mixed = "[Manager] = USERNAME() OR ISMEMBEROF('Admins')"
+    assert visible(mixed, .Tableau, mine, "bo@example.com", ["Admins"])
+    assert !visible(mixed, .Tableau, mine, "bo@example.com", ["Others"])
+    let branches = "IF ISMEMBEROF('West') THEN [Region] = 'West' ELSEIF USERNAME() = 'bo@example.com' THEN TRUE ELSE FALSE END"
+    let east = row(r#"{"Region":"East"}"#)
+    assert visible(branches, .Tableau, mine, "x@example.com", ["West"])
+    assert !visible(branches, .Tableau, east, "x@example.com", ["West"])
+    assert visible(branches, .Tableau, east, "bo@example.com", [])
+    let labels = "(IF [Manager] = USERNAME() THEN 'Show' ELSE 'Hide' END) = 'Show'"
+    assert visible(labels, .Tableau, mine, "ana@example.com", [])
+    assert !visible(labels, .Tableau, mine, "bo@example.com", [])
+    let cases = "CASE USERNAME() WHEN 'ana@example.com' THEN [Region] = 'West' WHEN 'bo@example.com' THEN [Units] > 9 END"
+    assert visible(cases, .Tableau, mine, "ana@example.com", [])
+    assert !visible(cases, .Tableau, mine, "bo@example.com", [])
+    assert !visible(cases, .Tableau, mine, "x@example.com", [])
+    assert visible("ISCURRENTUSER(\"corp\\alice\")", .Tableau, mine, "x@example.com", ["corp\\alice"])
+    assert visible("NOT [Region] IN ('East', 'North')", .Tableau, mine, "x@example.com", [])
+}
+
+test "dax policies ignore case like power bi" {
+    let west = row(r#"{"Region":"West","Manager":"Ana@Example.com","Units":3}"#)
+    assert visible("[Region] = \"west\"", .Dax, west, "", [])
+    assert !visible("'Sales'[Region] <> \"west\"", .Dax, west, "", [])
+    assert !visible("NOT(Sales[Region] = \"WEST\")", .Dax, west, "", [])
+    assert visible("= Sales[Region] IN { \"east\", \"WEST\" } && [Units] >= 3", .Dax, west, "", [])
+    assert visible("OR([Manager] = USERPRINCIPALNAME(), [Units] > 100)", .Dax, west, "ana@example.com", [])
+    assert !visible("LOWER([Manager]) = USERNAME()", .Dax, west, "bo@example.com", [])
+    assert visible("CONTAINSSTRING([Region], \"ES\") -- note", .Dax, west, "", [])
+}
+
+test "anything uncertain is refused" {
+    for source in [
+        "[Region] = LOOKUPVALUE(T[a], T[b], USERNAME())",
+        "CUSTOMDATA() = \"x\"",
+        "CONTAINSSTRING([Region], \"a*\")",
+        "[Missing] = \"x\"",
+        "[Region]",
+        "[Region] = 5",
+        "[Day] = \"2026-01-01\"",
+        "[Region] = \"a\" extra",
+    ] { assert (try translate(source, .Dax)) is .Err(_) }
+    for source in [
+        "FULLNAME() = [Manager]",
+        "USERATTRIBUTE('Region') = [Region]",
+        "ISNULL([Region])",
+        "NOT (IF [Active] THEN TRUE END)",
+        "NOT CONTAINS([Region], 'x')",
+        "[Region] = 'a' + 'b'",
+        "[Region] = 'open",
+        "",
+        "${std.text.repeat("(", 200)}TRUE${std.text.repeat(")", 200)}",
+    ] { assert (try translate(source, .Tableau)) is .Err(_) }
+}
+
+priv const HEADER: str = "<workbook xmlns:user='http://www.tableausoftware.com/xml/user'><datasources><datasource name='Sales' caption='Ventas'><connection><metadata-records><metadata-record class='column'><local-name>[Manager]</local-name><local-type>string</local-type></metadata-record></metadata-records></connection><column name='[Region]' datatype='string'/><column name='[Calculation_1]' caption='Is Me' datatype='boolean'><calculation formula='[Manager] = USERNAME()'/></column><column name='[Calculation_2]' datatype='boolean'><calculation formula='[Calculation_1] OR ISMEMBEROF(&quot;Admins&quot;)'/></column><column-instance name='[none:Calculation_2:nk]' column='[Calculation_2]' derivation='None'/>"
+
+priv const FOOTER: str = "</datasource></datasources></workbook>"
+
+priv fn secured_entity(name: str, fields: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for field in fields {
+        let made = Members.new()
+        made.push("name", json_text(field))
+        made.push("source_column", json_text(field))
+        made.push("data_type", json_text("string"))
+        made.push("expression", .Null)
+        out.push(made.finish())
+    }
+    let entity = Members.new()
+    entity.push("name", json_text(name))
+    entity.push("fields", json_list(move out))
+    entity.finish()
+}
+
+priv fn secured_model(entities: Vec<std.json.Value>) -> std.json.Value {
+    let out = Members.new()
+    out.push("rls_intents", empty_list())
+    out.push("entities", json_list(entities.clone()))
+    out.finish()
+}
+
+priv fn migrate(xml: str) -> SecuredModel fails { dv.service_core.ServiceError } {
+    let model = secured_model([secured_entity("Sales", ["Region"])])
+    apply_security(tableau_security_plan(xml, model)?, model)?
+}
+
+priv fn shows(model: std.json.Value, record: std.json.Value, person: Viewer) -> bool {
+    for intent in items_of(model, "rls_intents") {
+        if !is_flag(evaluate(member(intent, "expression"), record, person), true) { return false }
+    }
+    true
+}
+
+priv fn sees(model: std.json.Value, record: std.json.Value, email: str, roles: [str]) -> bool { shows(model, record, viewer(email, roles)) }
+
+priv fn filtered_by(formula: str) -> SecuredModel fails { dv.service_core.ServiceError } {
+    migrate("$HEADER<filter class='categorical' column='[Calculation_9]'><groupfilter function='member' level='[Calculation_9]' member='true'/></filter><column name='[Calculation_9]' datatype='boolean'><calculation formula='$formula'/></column>$FOOTER")?
+}
+
+priv fn has_code(outcome: SecurityOutcome, code: str) -> bool {
+    for entry in outcome.diagnostics {
+        if text_of(entry, "code") == code { return true }
+    }
+    false
+}
+
+test "excluded roles hide the data until they have members" {
+    let west = row(r#"{"Region":"West"}"#)
+    let east = row(r#"{"Region":"East"}"#)
+    for formula in [
+        "NOT ISMEMBEROF(&quot;Blocked&quot;)",
+        "IF ISMEMBEROF(&quot;Blocked&quot;) THEN FALSE ELSE TRUE END",
+        "ISMEMBEROF(&quot;Blocked&quot;) = FALSE",
+        "IF ISMEMBEROF(&quot;Blocked&quot;) THEN [Region] = &quot;East&quot; ELSE TRUE END",
+    ] {
+        let secured = filtered_by(formula)?
+        assert secured.outcome.roles.to_vec_cloned() == ["Blocked"]
+        assert !shows(secured.model, west, Viewer { email: "x@example.com", roles: [], unassigned: ["Blocked"] })
+        assert sees(secured.model, west, "x@example.com", [])
+        assert !sees(secured.model, west, "x@example.com", ["Blocked"])
+    }
+    let open = filtered_by("IF ISMEMBEROF(&quot;Admins&quot;) THEN TRUE ELSE [Region] = &quot;West&quot; END")?
+    assert !open.model.encode().contains("data_role_assigned:")
+    assert sees(open.model, west, "x@example.com", [])
+    assert !sees(open.model, east, "x@example.com", [])
+    assert sees(open.model, east, "x@example.com", ["Admins"])
+}
+
+test "calculated user filters become policies" {
+    let filter = "<filter class='categorical' column='[none:Calculation_2:nk]'><groupfilter function='member' level='[none:Calculation_2:nk]' member='true'/></filter>"
+    let sheet = std.text.replace(filter, "[none", "[Sales].[none")
+    for xml in [
+        "$HEADER$filter$FOOTER",
+        "$HEADER</datasource></datasources><worksheets><worksheet><table><view>$sheet</view></table></worksheet></worksheets></workbook>",
+    ] {
+        let secured = migrate(xml)?
+        assert secured.outcome.policies == 1
+        assert secured.outcome.roles.to_vec_cloned() == ["Admins"]
+        let record = row(r#"{"Manager":"ana@example.com"}"#)
+        assert sees(secured.model, record, "ana@example.com", [])
+        assert sees(secured.model, record, "bo@example.com", ["Admins"])
+        assert !sees(secured.model, record, "bo@example.com", [])
+        let fields = items_of(items_of(secured.model, "entities")[0], "fields")
+        assert fields.len() == 2
+        assert text_of(fields[1], "name") == "Manager"
+        assert is_true(fields[1], "hidden")
+    }
+    let unused = migrate("$HEADER$FOOTER")?
+    assert !unused.outcome.is_active()
+    assert items_of(unused.model, "rls_intents").is_empty()
+}
+
+test "user filter sets become policies only when used" {
+    let set = "<group name='[Zone]' user:ui-builder='identity-set'><groupfilter function='union'><groupfilter function='filter' expression='ISCURRENTUSER(&quot;ana@example.com&quot;)'><groupfilter function='member' level='[Region]' member='&quot;West&quot;'/></groupfilter><groupfilter function='filter' expression='ISCURRENTUSER(&quot;bo&quot;)'><groupfilter function='level-members' level='[Region]'/></groupfilter></groupfilter></group>"
+    let used = migrate("$HEADER$set<filter class='categorical' column='[Zone]'/>$FOOTER")?
+    assert used.outcome.policies == 1
+    let west = row(r#"{"Region":"West"}"#)
+    let east = row(r#"{"Region":"East"}"#)
+    assert sees(used.model, west, "ana@example.com", [])
+    assert !sees(used.model, east, "ana@example.com", [])
+    assert sees(used.model, east, "x@example.com", ["bo"])
+    assert !sees(used.model, west, "x@example.com", [])
+    let unused = migrate("$HEADER$set$FOOTER")?
+    assert !unused.outcome.is_active()
+    assert text_of(unused.outcome.diagnostics[0], "code") == "SECURITY_POLICY_NOT_APPLIED"
+}
+
+test "untranslatable tableau policies hide the data" {
+    let secured = filtered_by("FULLNAME() = [Region]")?
+    assert text_of(secured.outcome.diagnostics[0], "code") == "SECURITY_POLICY_REQUIRES_REVIEW"
+    assert !sees(secured.model, row(r#"{"Region":"Ana"}"#), "ana@example.com", ["any"])
+}
+
+priv fn role_document(roles: [(str, str)]) -> SourceAst {
+    let children: Vec<SourceNode> = []
+    for (name, attributes) in roles { children.push(tom_node("filter", "security_role", name, row(attributes), [])) }
+    SourceAst { origin_kind: "power_bi", root: tom_node("filter", "project", "root", empty_object(), children), provenance: .None, metadata: empty_object() }
+}
+
+priv fn only_entity(model: std.json.Value, entity: str) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for intent in items_of(model, "rls_intents") {
+        if text_of(intent, "entity") == entity { kept.push(intent.clone()) }
+    }
+    with_member(model, "rls_intents", json_list(move kept))
+}
+
+test "power bi roles over different tables do not combine" {
+    let source = role_document([
+        ("West", r#"{"table_permissions":[{"table":"Regions","filter_expression":"[Name] = \"West\""}]}"#),
+        ("East", r#"{"table_permissions":[{"table":"Regions","filter_expression":"[Name] = \"East\""}]}"#),
+        ("Bikes", r#"{"table_permissions":[{"table":"Products","filter_expression":"[Name] = \"Bikes\""}]}"#),
+        ("All", r#"{"table_permissions":[]}"#),
+    ])
+    let model = secured_model([secured_entity("Regions", ["Name"]), secured_entity("Products", ["Name"])])
+    let secured = apply_security(powerbi_security_plan(source, model), model)?
+    let regions = only_entity(secured.model, "Regions")
+    let products = only_entity(secured.model, "Products")
+    let person = "x@example.com"
+    assert sees(regions, row(r#"{"Name":"West"}"#), person, ["West"])
+    assert sees(products, row(r#"{"Name":"Cars"}"#), person, ["West"])
+    assert sees(regions, row(r#"{"Name":"East"}"#), person, ["West", "East"])
+    assert !sees(regions, row(r#"{"Name":"North"}"#), person, ["West", "East"])
+    for (table, name) in [("Regions", "West"), ("Regions", "East"), ("Products", "Bikes"), ("Products", "Cars")] {
+        let model_part = if table == "Regions" { regions.clone() } else { products.clone() }
+        let record = row("{\"Name\":\"$name\"}")
+        assert !sees(model_part, record, person, ["West", "Bikes"])
+        assert sees(model_part, record, person, ["West", "Bikes", "All"])
+        assert !sees(model_part, record, person, [])
+    }
+    let warned = false
+    for entry in secured.outcome.diagnostics {
+        if text_of(entry, "code") == "SECURITY_ROLES_CANNOT_COMBINE" { warned = text_of(entry, "message").ends_with("West + Bikes, East + Bikes.") }
+    }
+    assert warned
+}
+
+test "power bi roles add up and nobody else sees data" {
+    let source = role_document([
+        ("West", r#"{"model_permission":"read","table_permissions":[{"table":"sales","filter_expression":"[Region] = \"West\""}]}"#),
+        ("Mine", r#"{"model_permission":"read","table_permissions":[{"table":"Sales","filter_expression":"[Manager] = USERPRINCIPALNAME()"}]}"#),
+        ("All", r#"{"model_permission":"read","table_permissions":[]}"#),
+        ("Odd", r#"{"model_permission":"read","table_permissions":[{"table":"Sales","filter_expression":"HASONEVALUE([Region])"}]}"#),
+    ])
+    let model = secured_model([secured_entity("Sales", ["Region", "Manager"]), secured_entity("Products", ["Name"])])
+    let secured = apply_security(powerbi_security_plan(source, model), model)?
+    assert secured.outcome.policies == 2
+    let sales = only_entity(secured.model, "Sales")
+    let record = row(r#"{"Region":"East","Manager":"ana@example.com"}"#)
+    assert !sees(sales, record, "x@example.com", ["West"])
+    assert sees(sales, record, "ana@example.com", ["West", "Mine"])
+    assert sees(sales, record, "x@example.com", ["All"])
+    assert !sees(sales, record, "x@example.com", ["Odd"])
+    assert !sees(sales, record, "ana@example.com", [])
+    let products = only_entity(secured.model, "Products")
+    assert sees(products, empty_object(), "x@example.com", ["West"])
+    assert !sees(products, empty_object(), "x@example.com", [])
+    assert has_code(secured.outcome, "SECURITY_POLICY_REQUIRES_REVIEW")
+}
+
+test "roles over missing tables or hidden columns grant nothing" {
+    let source = role_document([
+        ("Bridge", r#"{"table_permissions":[{"table":"Users","filter_expression":"[Email] = USERNAME()"}]}"#),
+        ("Objects", r#"{"object_permissions":true}"#),
+        ("Closed", r#"{"model_permission":"none"}"#),
+    ])
+    let model = secured_model([secured_entity("Sales", ["Region"])])
+    let secured = apply_security(powerbi_security_plan(source, model), model)?
+    assert !sees(secured.model, row(r#"{"Region":"West"}"#), "a@b.c", ["Bridge", "Objects", "Closed"])
+}
+
+test "stored results never carry protected values" {
+    let results = row(r#"{"forecast_models":{"a":{"values":[1]}},"visuals":{"a":{"measure:Sales":9},"b":{"status":"data_unavailable","reason":"x"}},"diagnostics":[]}"#)
+    let safe = report_diagnostics(withhold_results(results)?, [row(r#"{"code":"C"}"#)])?
+    assert safe.encode() == r#"{"forecast_models":{},"visuals":{"a":{"status":"data_unavailable","reason":"requires_viewer_identity"},"b":{"status":"data_unavailable","reason":"x"}},"diagnostics":[{"code":"C"}]}"#
+}
+
+priv fn with_source_columns(fields: [(str, str)]) -> std.json.Value {
+    let names: Vec<str> = []
+    for (name, _) in fields { names.push(name.clone()) }
+    let entity = secured_entity("Sales", names)
+    let out: Vec<std.json.Value> = []
+    let at: u64 = 0
+    for field in items_of(entity, "fields") {
+        let (_, column) = fields[at]
+        out.push(with_member(field, "source_column", json_text(column)))
+        at += 1
+    }
+    secured_model([with_member(entity, "fields", json_list(move out))])
+}
+
+test "renamed columns are filtered through their physical source" {
+    let source = role_document([("West", r#"{"table_permissions":[{"table":"Sales","filter_expression":"[Zone] = \"West\""}]}"#)])
+    let model = with_source_columns([("Zone", "region_code")])
+    let renamed = apply_security(powerbi_security_plan(source, model), model)?.model
+    let fields = items_of(items_of(renamed, "entities")[0], "fields")
+    assert text_of(fields[1], "name") == "region_code"
+    assert text_of(fields[1], "source_column") == "region_code"
+    assert is_true(fields[1], "hidden")
+    assert sees(renamed, row(r#"{"region_code":"West"}"#), "a@b.c", ["West"])
+    assert !sees(renamed, row(r#"{"region_code":"East"}"#), "a@b.c", ["West"])
+    let crossed = with_source_columns([("Zone", "region_code"), ("region_code", "Zone")])
+    let swapped = apply_security(powerbi_security_plan(source, crossed), crossed)?
+    assert text_of(swapped.outcome.diagnostics[0], "code") == "SECURITY_POLICY_REQUIRES_REVIEW"
+    assert !sees(swapped.model, row(r#"{"region_code":"West","Zone":"West"}"#), "a@b.c", ["West"])
+}

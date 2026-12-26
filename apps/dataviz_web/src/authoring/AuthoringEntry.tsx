@@ -1,5 +1,6 @@
 import React from 'react';
 import { getDemoLang, LOADING_TEXT } from '../language';
+import { tr } from '../uiText';
 import { fetchProject, useRemoteContext } from './remoteSession';
 import { remoteHeadDocument } from './versioning';
 import type { RemoteHistory } from './remoteHistory';
@@ -31,6 +32,9 @@ export interface AuthoringEntryProps {
   initialDocument?: Document;
   initialDataset?: LocalDataset | null;
   permissions?: readonly AuthoringPermission[];
+  openConnections?: boolean;
+  onImportDashboard?: () => void;
+  projectName?: string;
 }
 
 export default function AuthoringEntry(props: AuthoringEntryProps = {}): React.JSX.Element {
@@ -84,12 +88,14 @@ export default function AuthoringEntry(props: AuthoringEntryProps = {}): React.J
     defaultCollapsedPanes: props.defaultCollapsedPanes ?? ENTRY_DEFAULT_COLLAPSED_PANES,
     headerNavigation: props.headerNavigation,
     labels: props.labels,
+    onImportDashboard: props.onImportDashboard,
     permissions,
+    projectName: props.projectName,
   };
   return (
     <React.Suspense fallback={<p className="dv-runtime-loading" role="status">{LOADING_TEXT[getDemoLang()]}</p>}>
       {remoteConfig
-        ? <RemoteProject {...common} remote={remoteConfig} />
+        ? <RemoteProject {...common} openConnections={props.openConnections} remote={remoteConfig} />
         : <LocalProject {...common} storageKey={props.storageKey} initialDocument={props.initialDocument} initialDataset={props.initialDataset} />}
     </React.Suspense>
   );
@@ -118,18 +124,18 @@ function RemoteProject({ remote, ...props }: Omit<VisualAuthoringEditorProps, 'i
       setProject({ context, document, history });
     };
     void open().catch((error: unknown) => {
-      if (active()) {setProject({ context, error: error instanceof Error ? error.message : 'No se pudo cargar el proyecto remoto.' });}
+      if (active()) {setProject({ context, error: error instanceof Error ? error.message : tr('No se pudo cargar el proyecto remoto.', 'The project could not be loaded.') });}
     });
     return () => controller.abort();
   }, [context, attempt]);
 
   if (project?.context !== context) {
-    return <p className="dv-runtime-loading" data-testid="remote-save-state" role="status">Cargando proyecto remoto…</p>;
+    return <p className="dv-runtime-loading" data-testid="remote-save-state" role="status">{tr('Cargando proyecto remoto…', 'Loading project…')}</p>;
   }
   if ('error' in project) {
     return <main className="dv-runtime-error" data-testid="remote-error-banner" role="alert">
-      <strong>Studio remoto.</strong> {project.error}{' '}
-      <button onClick={() => { setProject(undefined); setAttempt((value) => value + 1); }} type="button">Recargar desde el servicio</button>
+      <strong>{tr('Aviso del servicio.', 'Service notice.')}</strong> {project.error}{' '}
+      <button onClick={() => { setProject(undefined); setAttempt((value) => value + 1); }} type="button">{tr('Recargar desde el servicio', 'Reload from the service')}</button>
     </main>;
   }
   return <VisualAuthoringEditor {...props} initialDocument={project.document} initialHistory={project.history} remote={remote} />;

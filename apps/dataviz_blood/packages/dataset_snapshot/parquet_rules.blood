@@ -1,0 +1,227 @@
+namespace dv.dataset_snapshot
+
+@derive(Copy, Eq)
+priv enum Shape {
+    File
+    Element
+    Pair
+    Order
+    Group
+    Sorting
+    Chunk
+    Column
+    Statistics
+    PageCount
+    Sizes
+    Page
+    Data
+    Index
+    Dictionary
+    DataV2
+    Whole
+    Text
+    Raw
+    Flag
+    Physical
+    Repetition
+    Converted
+    Encoding
+    Codec
+    PageType
+    Anything
+}
+
+priv struct Wanted {
+    shape: Shape
+    list: bool
+}
+
+priv fn one(shape: Shape) -> Wanted { Wanted { shape, list: false } }
+
+priv fn many(shape: Shape) -> Wanted { Wanted { shape, list: true } }
+
+priv fn footer_field(shape: Shape, id: i64) -> Wanted {
+    match shape {
+        .File => match id {
+            1 | 3 => one(.Whole),
+            2 => many(.Element),
+            4 => many(.Group),
+            5 => many(.Pair),
+            6 => one(.Text),
+            7 => many(.Order),
+            _ => one(.Anything),
+        },
+        .Element => match id {
+            1 => one(.Physical),
+            2 | 5 | 7 | 8 | 9 => one(.Whole),
+            3 => one(.Repetition),
+            4 => one(.Text),
+            6 => one(.Converted),
+            _ => one(.Anything),
+        },
+        .Pair => if id == 1 || id == 2 { one(.Text) } else { one(.Anything) },
+        .Group => match id {
+            1 => many(.Chunk),
+            2 | 3 | 5 | 7 => one(.Whole),
+            4 => many(.Sorting),
+            _ => one(.Anything),
+        },
+        .Sorting => if id == 1 { one(.Whole) } else if id == 2 || id == 3 { one(.Flag) } else { one(.Anything) },
+        .Chunk => match id {
+            1 => one(.Text),
+            2 | 4 | 5 | 6 | 7 => one(.Whole),
+            3 => one(.Column),
+            _ => one(.Anything),
+        },
+        _ => column_field(shape, id),
+    }
+}
+
+priv fn column_field(shape: Shape, id: i64) -> Wanted {
+    match shape {
+        .Column => match id {
+            1 => one(.Physical),
+            2 => many(.Encoding),
+            4 => one(.Codec),
+            5 | 6 | 7 | 9 | 10 | 11 | 14 | 15 => one(.Whole),
+            12 => one(.Statistics),
+            13 => many(.PageCount),
+            16 => one(.Sizes),
+            _ => one(.Anything),
+        },
+        .Statistics => match id {
+            1 | 2 | 5 | 6 => one(.Raw),
+            3 | 4 | 9 => one(.Whole),
+            7 | 8 => one(.Flag),
+            _ => one(.Anything),
+        },
+        .PageCount => if id == 1 { one(.PageType) } else if id == 2 { one(.Encoding) } else if id == 3 { one(.Whole) } else { one(.Anything) },
+        .Sizes => if id == 1 { one(.Whole) } else if id == 2 || id == 3 { many(.Whole) } else { one(.Anything) },
+        _ => page_field(shape, id),
+    }
+}
+
+priv fn page_field(shape: Shape, id: i64) -> Wanted {
+    match shape {
+        .Page => match id {
+            1 => one(.PageType),
+            2 | 3 | 4 => one(.Whole),
+            5 => one(.Data),
+            6 => one(.Index),
+            7 => one(.Dictionary),
+            8 => one(.DataV2),
+            _ => one(.Anything),
+        },
+        .Data => if id == 1 { one(.Whole) } else if id >= 2 && id <= 4 { one(.Encoding) } else { one(.Anything) },
+        .Dictionary => if id == 1 { one(.Whole) } else if id == 2 { one(.Encoding) } else if id == 3 { one(.Flag) } else { one(.Anything) },
+        .DataV2 => match id {
+            1 | 2 | 3 | 5 | 6 => one(.Whole),
+            4 => one(.Encoding),
+            7 => one(.Flag),
+            _ => one(.Anything),
+        },
+        _ => one(.Anything),
+    }
+}
+
+priv fn required_fields(shape: Shape) -> Vec<i64> {
+    match shape {
+        .File => [1, 2, 3, 4],
+        .Element => [4],
+        .Pair => [1],
+        .Group | .Sorting | .PageCount | .Page => [1, 2, 3],
+        .Chunk => [2, 3],
+        .Column => [1, 2, 4, 5, 6, 7, 9],
+        .Data => [1, 2, 3, 4],
+        .Dictionary => [1, 2],
+        .DataV2 => [1, 2, 3, 4, 5, 6],
+        _ => [],
+    }
+}
+
+priv fn check_order(node: Node) fails { Broken } {
+    let .Fields { fields } = node else { fail broken() }
+    if fields.len() != 1 { fail broken() }
+    if fields[0].id > 3 { return }
+    let .Fields { fields: inner } = fields[0].node else { fail broken() }
+    if !inner.is_empty() { fail broken() }
+}
+
+priv fn check_among(node: Node, most: i64) fails { Broken } {
+    let .Whole { value } = node else { fail broken() }
+    if value < 0 || value > most { fail broken() }
+}
+
+priv fn check_text(node: Node) fails { Broken } {
+    let .Raw { value } = node else { fail broken() }
+    if !std.bytes.is_valid_utf8(value.view_of()) { fail broken() }
+}
+
+priv fn element_kind(shape: Shape) -> u8 {
+    match shape {
+        .Encoding => THRIFT_I32,
+        .Whole => THRIFT_I64,
+        _ => THRIFT_STRUCT,
+    }
+}
+
+priv fn check_fields(node: Node, shape: Shape) fails { Broken } {
+    let .Fields { fields } = node else { fail broken() }
+    let last: i64 = -1
+    for i in 0..fields.len() {
+        if fields[i].id <= last { fail broken() }
+        last = fields[i].id
+        let wanted = footer_field(shape, last)
+        if !wanted.list {
+            check_node(fields[i].node, wanted.shape)?
+            continue
+        }
+        let .Items { kind, items } = fields[i].node else { fail broken() }
+        if kind != element_kind(wanted.shape) { fail broken() }
+        for at in 0..items.len() { check_node(items[at], wanted.shape)? }
+    }
+    for id in required_fields(shape) {
+        if node.get(id).is_none() { fail broken() }
+    }
+}
+
+priv fn check_node(node: Node, shape: Shape) fails { Broken } {
+    match shape {
+        .Anything => {}
+        .Whole => { if !(node is .Whole { .. }) { fail broken() } }
+        .Raw => { if !(node is .Raw { .. }) { fail broken() } }
+        .Flag => { if !(node is .Flag { .. }) { fail broken() } }
+        .Text => { check_text(node)? }
+        .Order => { check_order(node)? }
+        .Physical | .Codec => { check_among(node, 7)? }
+        .Repetition => { check_among(node, 2)? }
+        .PageType => { check_among(node, 3)? }
+        .Converted => { check_among(node, 21)? }
+        .Encoding => {
+            check_among(node, 10)?
+            if node is .Whole { value } && value == 1 { fail broken() }
+        }
+        _ => { check_fields(node, shape)? }
+    }
+}
+
+priv fn statistic_size(physical: Physical) -> u64 {
+    match physical {
+        .Boolean => 1,
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .Int96 => 12,
+        .ByteArray | .Fixed => 0,
+    }
+}
+
+priv fn check_statistics(column: Node, physical: Physical) fails { Broken } {
+    let .Some(found) = column.get(12) else { return }
+    if (found.whole(3) ?? 0) < 0 || (found.whole(9) ?? 0) < 0 { fail broken() }
+    let current = found.get(5).is_some() || found.get(6).is_some()
+    let ids: Vec<i64> = if current { [5, 6] } else { [1, 2] }
+    for id in ids {
+        let .Some(bound) = found.get(id) else { continue }
+        if bound is .Raw { value } && value.len() < statistic_size(physical) { fail broken() }
+    }
+}

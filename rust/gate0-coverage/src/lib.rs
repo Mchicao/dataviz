@@ -423,5 +423,5 @@ pub fn run(input: &[u8]) -> Vec<u8> {
         Ok(value) => value,
         Err(reason) => envelope("rejected", json!({ "reason": reason })),
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
+    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }

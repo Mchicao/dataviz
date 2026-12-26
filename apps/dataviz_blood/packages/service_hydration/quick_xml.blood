@@ -1,0 +1,478 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+pub enum MarkupKind {
+    Start
+    End
+    Text
+    Reference
+    Cdata
+    Comment
+    Instruction
+    Declaration
+    Doctype
+    Eof
+}
+
+pub struct QuickXml {
+    part: PartBytes
+    at: u64
+    valid_to: u64
+    depth: u64
+    closing: bool
+    kind: MarkupKind
+    from: u64
+    to: u64
+    name_to: u64
+    expanded: bool
+}
+
+pub struct RawAttributes {
+    items: Vec<NamedValue>
+    fault: Option<str>
+}
+
+priv fn xml_fault(reason: str) -> SheetFault { sheet_fault("Xml error: $reason") }
+
+priv fn syntax_fault(reason: str) -> SheetFault { xml_fault("syntax error: $reason not found before end of input") }
+
+priv fn is_continuation(c: u8) -> bool { c >= 0x80 && c < 0xc0 }
+
+priv struct ScalarCheck {
+    size: u64
+    is_valid: bool
+    is_cut: bool
+}
+
+priv fn check_scalar(data: [u8], at: u64) -> ScalarCheck {
+    let lead = data[at]
+    if lead < 0x80 { return ScalarCheck { size: 1, is_valid: true, is_cut: false } }
+    let wanted: u64 = if lead >= 0xc2 && lead <= 0xdf { 2 } else if lead >= 0xe0 && lead <= 0xef { 3 } else if lead >= 0xf0 && lead <= 0xf4 { 4 } else { 1 }
+    if wanted == 1 { return ScalarCheck { size: 1, is_valid: false, is_cut: false } }
+    let low: u8 = if lead == 0xe0 { 0xa0 } else if lead == 0xf0 { 0x90 } else { 0x80 }
+    let high: u8 = if lead == 0xed { 0x9f } else if lead == 0xf4 { 0x8f } else { 0xbf }
+    for i in 1..wanted {
+        if at + i >= data.len { return ScalarCheck { size: i, is_valid: false, is_cut: true } }
+        let c = data[at + i]
+        let fits = if i == 1 { c >= low && c <= high } else { is_continuation(c) }
+        if !fits { return ScalarCheck { size: i, is_valid: false, is_cut: false } }
+    }
+    ScalarCheck { size: wanted, is_valid: true, is_cut: false }
+}
+
+priv fn valid_text_end(data: [u8], start: u64) -> u64 {
+    if (try std.bytes.to_str(data[start..])).is_ok() { return data.len }
+    let at = start
+    while at < data.len {
+        let step = check_scalar(data, at)
+        if !step.is_valid { return at }
+        at += step.size
+    }
+    at
+}
+
+priv fn mark_size(data: [u8]) -> u64 {
+    if data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return 3 }
+    if data.len >= 2 && ((data[0] == 0xfe && data[1] == 0xff) || (data[0] == 0xff && data[1] == 0xfe)) { return 2 }
+    0
+}
+
+pub fn QuickXml.new(move part: PartBytes) -> QuickXml {
+    let at = mark_size(part.data.view_of())
+    let valid_to = valid_text_end(part.data.view_of(), at)
+    QuickXml { part, at, valid_to, depth: 0, closing: false, kind: .Eof, from: at, to: at, name_to: at, expanded: false }
+}
+
+pub fn QuickXml.byte_at(reader: QuickXml, at: u64) -> u8 { if at < reader.part.data.len() { reader.part.data[at] } else { 0 } }
+
+pub fn QuickXml.size(reader: QuickXml) -> u64 { reader.part.data.len() }
+
+pub fn QuickXml.starts_at(reader: QuickXml, at: u64, wanted: str) -> bool {
+    if at + wanted.len() > reader.size() { return false }
+    for i in 0..wanted.len() { if reader.part.data[at + i] != wanted.byte(i) { return false } }
+    true
+}
+
+pub fn QuickXml.search(reader: QuickXml, start: u64, wanted: str) -> Option<u64> {
+    let at = start
+    while at + wanted.len() <= reader.size() {
+        if reader.part.data[at] == wanted.byte(0) && reader.starts_at(at, wanted) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+pub fn QuickXml.check_end(reader: QuickXml) fails { SheetFault } {
+    if reader.part.tail is .Some(reason) { fail xml_fault("I/O error: $reason") }
+}
+
+pub fn QuickXml.check_text(reader: QuickXml, from: u64, to: u64) fails { SheetFault } {
+    if to <= reader.valid_to { return }
+    let place = reader.valid_to - std.num.min(from, reader.valid_to)
+    let step = check_scalar(reader.part.data.view_range(0, to), reader.valid_to)
+    let detail = if step.is_cut { "incomplete utf-8 byte sequence from index $place" } else { "invalid utf-8 sequence of ${step.size} bytes from index $place" }
+    fail xml_fault("cannot decode input using UTF-8: $detail")
+}
+
+pub fn QuickXml.emit(mut reader: QuickXml, kind: MarkupKind, from: u64, to: u64) -> MarkupKind {
+    reader.kind = kind
+    reader.from = from
+    reader.to = to
+    reader.name_to = to
+    reader.expanded = false
+    kind
+}
+
+pub fn QuickXml.next(mut reader: QuickXml) -> MarkupKind fails { SheetFault } {
+    if reader.closing {
+        reader.closing = false
+        reader.depth -= 1
+        reader.kind = .End
+        reader.to = reader.name_to
+        reader.expanded = true
+        return .End
+    }
+    let start = reader.at
+    if start >= reader.size() {
+        reader.check_end()?
+        return reader.emit(.Eof, start, start)
+    }
+    let first = reader.byte_at(start)
+    if first == '<' { return reader.markup()? }
+    if first == '&' { return reader.reference()? }
+    let at = start
+    while at < reader.size() && reader.byte_at(at) != '<' && reader.byte_at(at) != '&' { at += 1 }
+    if at == reader.size() { reader.check_end()? }
+    reader.check_text(start, at)?
+    reader.at = at
+    reader.emit(.Text, start, at)
+}
+
+pub fn QuickXml.reference(mut reader: QuickXml) -> MarkupKind fails { SheetFault } {
+    let start = reader.at
+    let at = start + 1
+    while at < reader.size() && reader.byte_at(at) != ';' && reader.byte_at(at) != '&' && reader.byte_at(at) != '<' { at += 1 }
+    if at == reader.size() { reader.check_end()? }
+    let is_closed = reader.byte_at(at) == ';' && at < reader.size()
+    reader.check_text(start, if is_closed { at + 1 } else { at })?
+    if !is_closed { fail xml_fault("ill-formed document: entity or character reference not closed: `;` not found before end of input") }
+    reader.at = at + 1
+    reader.emit(.Reference, start + 1, at)
+}
+
+pub fn QuickXml.tag_end(reader: QuickXml, start: u64) -> u64 fails { SheetFault } {
+    let quote: u8 = 0
+    let at = start
+    while at < reader.size() {
+        let c = reader.byte_at(at)
+        if quote == 0 && c == '>' { return at }
+        if quote == 0 && (c == '\'' || c == '"') {
+            quote = c
+        } else if quote != 0 && c == quote {
+            quote = 0
+        }
+        at += 1
+    }
+    reader.check_end()?
+    if quote == 0 { fail syntax_fault("tag not closed: `>`") }
+    fail syntax_fault(if quote == '"' { "attribute value not closed: `\"`" } else { "attribute value not closed: `'`" })
+}
+
+pub fn QuickXml.markup(mut reader: QuickXml) -> MarkupKind fails { SheetFault } {
+    let start = reader.at
+    if start + 1 >= reader.size() {
+        reader.check_end()?
+        fail syntax_fault("tag not closed: `>`")
+    }
+    match reader.byte_at(start + 1) {
+        '!' => return reader.bang()?
+        '?' => return reader.instruction()?
+        _ => {}
+    }
+    let is_end = reader.byte_at(start + 1) == '/'
+    let last = reader.tag_end(start + 1)?
+    reader.check_text(start, last + 1)?
+    reader.at = last + 1
+    if is_end { return reader.close_tag(start + 2, last)? }
+    let is_empty = last > start + 1 && reader.byte_at(last - 1) == '/'
+    let _ = reader.emit(.Start, start + 1, if is_empty { last - 1 } else { last })
+    let name_to = reader.from
+    while name_to < reader.to && !is_blank(reader.byte_at(name_to)) { name_to += 1 }
+    reader.name_to = name_to
+    reader.depth += 1
+    reader.closing = is_empty
+    .Start
+}
+
+pub fn QuickXml.close_tag(mut reader: QuickXml, from: u64, last: u64) -> MarkupKind fails { SheetFault } {
+    let to = last
+    while to > from && is_blank(reader.byte_at(to - 1)) { to -= 1 }
+    if to == from { to = last }
+    let _ = reader.emit(.End, from, to)
+    if reader.depth == 0 { fail xml_fault("ill-formed document: close tag `</${reader.content()}>` does not match any open tag") }
+    reader.depth -= 1
+    .End
+}
+
+pub fn QuickXml.instruction(mut reader: QuickXml) -> MarkupKind fails { SheetFault } {
+    let start = reader.at
+    let is_declaration = reader.starts_at(start, "<?xml") && (start + 5 >= reader.size() || is_blank(reader.byte_at(start + 5)) || reader.byte_at(start + 5) == '?')
+    let unclosed = if is_declaration { "XML declaration not closed: `?>`" } else { "processing instruction not closed: `?>`" }
+    let .Some(end) = reader.search(start + 1, "?>") else {
+        reader.check_end()?
+        fail syntax_fault(unclosed)
+    }
+    reader.check_text(start, end + 2)?
+    if end == start + 1 { fail syntax_fault(unclosed) }
+    reader.at = end + 2
+    let is_plain = is_declaration && (end == start + 5 || is_blank(reader.byte_at(start + 5)))
+    reader.emit(if is_plain { .Declaration } else { .Instruction }, start + 2, end)
+}
+
+pub fn QuickXml.bang(mut reader: QuickXml) -> MarkupKind fails { SheetFault } {
+    let start = reader.at
+    if start + 2 >= reader.size() { reader.check_end()? }
+    match reader.byte_at(start + 2) {
+        '-' => return reader.delimited("<!--", "-->", start + 4, .Comment, "comment not closed: `-->`")?
+        '[' => return reader.delimited("<![CDATA[", "]]>", start + 3, .Cdata, "CDATA not closed: `]]>`")?
+        'D' | 'd' => {}
+        _ => fail xml_fault("syntax error: unknown or missed symbol in markup")
+    }
+    let unclosed = "DOCTYPE not closed: `>`"
+    let .Some(end) = reader.doctype_end(start + 2) else {
+        reader.check_end()?
+        fail syntax_fault(unclosed)
+    }
+    reader.check_text(start, end + 1)?
+    let word: str = "octype"
+    for i in 0..word.len() { if (reader.byte_at(start + 3 + i) | 0x20) != word.byte(i) { fail syntax_fault(unclosed) } }
+    let from = start + 9
+    while from < end && is_blank(reader.byte_at(from)) { from += 1 }
+    if from >= end { fail xml_fault("ill-formed document: `<!DOCTYPE>` declaration does not contain a name of a document type") }
+    reader.at = end + 1
+    reader.emit(.Doctype, from, end)
+}
+
+pub fn QuickXml.delimited(mut reader: QuickXml, opening: str, closing: str, search_from: u64, kind: MarkupKind, unclosed: str) -> MarkupKind fails { SheetFault } {
+    let start = reader.at
+    let .Some(end) = reader.search(search_from, closing) else {
+        reader.check_end()?
+        fail syntax_fault(unclosed)
+    }
+    reader.check_text(start, end + closing.len())?
+    if !reader.starts_at(start, opening) { fail syntax_fault(unclosed) }
+    reader.at = end + closing.len()
+    reader.emit(kind, start + opening.len(), end)
+}
+
+pub fn QuickXml.byte_place(reader: QuickXml, start: u64, wanted: u8) -> Option<u64> {
+    let at = start
+    while at < reader.size() {
+        if reader.byte_at(at) == wanted { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+pub fn QuickXml.quoted_end(reader: QuickXml, start: u64) -> Option<u64> {
+    let quote: u8 = 0
+    let at = start
+    while at < reader.size() {
+        let c = reader.byte_at(at)
+        if quote == 0 && c == '>' { return .Some(at) }
+        if quote == 0 && (c == '\'' || c == '"') { quote = c } else if c == quote { quote = 0 }
+        at += 1
+    }
+    .None
+}
+
+pub fn QuickXml.doctype_end(reader: QuickXml, start: u64) -> Option<u64> {
+    let at = start
+    while at < reader.size() {
+        let c = reader.byte_at(at)
+        if c == '>' { return .Some(at) }
+        if c == '[' { break }
+        if c == '\'' || c == '"' { at = reader.byte_place(at + 1, c)? }
+        at += 1
+    }
+    at += 1
+    while at < reader.size() {
+        let c = reader.byte_at(at)
+        if c == ']' { return reader.byte_place(at + 1, '>') }
+        if c != '<' {
+            at += 1
+            continue
+        }
+        let inside = at + 1
+        at = if reader.starts_at(inside, "?") {
+            reader.search(inside + 1, "?>")? + 2
+        } else if reader.starts_at(inside, "!--") {
+            reader.search(inside + 3, "-->")? + 3
+        } else if reader.starts_at(inside, "!ENTITY") || reader.starts_at(inside, "!ATTLIST") || reader.starts_at(inside, "!NOTATION") {
+            reader.quoted_end(inside + 7)? + 1
+        } else {
+            reader.byte_place(inside, '>')? + 1
+        }
+    }
+    .None
+}
+
+pub fn QuickXml.slice(reader: QuickXml, from: u64, to: u64) -> str { std.text.from_utf8_lossy(reader.part.data.view_range(from, to)) }
+
+pub fn QuickXml.content(reader: QuickXml) -> str { reader.slice(reader.from, reader.to) }
+
+pub fn QuickXml.name(reader: QuickXml) -> str { reader.slice(reader.from, reader.name_to) }
+
+pub fn QuickXml.named(reader: QuickXml, name: str) -> bool { reader.name_to - reader.from == name.len() && reader.starts_at(reader.from, name) }
+
+pub fn QuickXml.is_blank_text(reader: QuickXml) -> bool {
+    for i in reader.from..reader.to { if !is_blank(reader.byte_at(i)) { return false } }
+    true
+}
+
+priv fn is_tag_space(c: u8) -> bool { is_blank(c) || c == 12 }
+
+pub fn QuickXml.attributes(reader: QuickXml) -> RawAttributes {
+    let items: Vec<NamedValue> = []
+    let at = reader.name_to
+    let end = reader.to
+    while true {
+        while at < end && is_tag_space(reader.byte_at(at)) { at += 1 }
+        if at >= end { break }
+        let key = at
+        while at < end && reader.byte_at(at) != '=' { at += 1 }
+        if at >= end { return RawAttributes { items, fault: .Some("position ${key - reader.name_to}: attribute key must be directly followed by `=` or space") } }
+        let key_to = at
+        while key_to > key && is_tag_space(reader.byte_at(key_to - 1)) { key_to -= 1 }
+        at += 1
+        while at < end && is_tag_space(reader.byte_at(at)) { at += 1 }
+        let quote = reader.byte_at(at)
+        if at >= end || (quote != '"' && quote != '\'') {
+            return RawAttributes { items, fault: .Some("position ${at - reader.name_to}: attribute value must be enclosed in `\"` or `'`") }
+        }
+        at += 1
+        let value = at
+        while at < end && reader.byte_at(at) != quote { at += 1 }
+        items.push(NamedValue { name: reader.slice(key, key_to), value: reader.slice(value, at) })
+        if at < end { at += 1 }
+    }
+    RawAttributes { items, fault: .None }
+}
+
+pub fn RawAttributes.check(attributes: RawAttributes) fails { SheetFault } {
+    if attributes.fault is .Some(reason) { fail sheet_fault("Xml attribute error: $reason") }
+}
+
+pub fn QuickXml.attribute(reader: QuickXml, name: str) -> Option<str> fails { SheetFault } {
+    let attributes = reader.attributes()
+    for item in attributes.items { if item.name == name { return .Some(item.value.clone()) } }
+    attributes.check()?
+    .None
+}
+
+pub fn QuickXml.skip_open(mut reader: QuickXml, name: str) fails { SheetFault } {
+    let depth: u64 = 0
+    while true {
+        match reader.next()? {
+            .Start if reader.named(name) => depth += 1
+            .End if reader.named(name) => {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            .Eof => fail xml_fault("ill-formed document: start tag not closed: `</$name>` not found before end of input")
+            _ => {}
+        }
+    }
+}
+
+pub fn QuickXml.shown(reader: QuickXml) -> str {
+    let text = dv.json.debug_quoted(reader.content())
+    let content = "content: Borrowed($text)"
+    let start = "BytesStart { buf: Borrowed($text), name_len: ${if reader.kind is .Declaration { 3 } else { reader.name_to - reader.from }} }"
+    match reader.kind {
+        .Start => "Start($start)"
+        .End => "End(BytesEnd { name: ${if reader.expanded { "Owned" } else { "Borrowed" }}($text) })"
+        .Text => "Text(BytesText { $content })"
+        .Reference => "GeneralRef(BytesRef { $content })"
+        .Cdata => "CData(BytesCData { $content })"
+        .Comment => "Comment(BytesText { $content })"
+        .Instruction => "PI(BytesPI { $content })"
+        .Declaration => "Decl(BytesDecl { content: $start })"
+        .Doctype => "DocType(BytesText { $content })"
+        .Eof => "Eof"
+    }
+}
+
+priv fn parse_unsigned(text: str, radix: u64, most: u64) -> u64 fails { SheetFault } {
+    if text.is_empty() { fail sheet_fault("cannot parse integer from empty string") }
+    let start: u64 = if text.len() > 1 && text.byte(0) == '+' { 1 } else { 0 }
+    let out: u64 = 0
+    for i in start..text.len() {
+        let digit: Option<u32> = hex_value(text.byte(i))
+        let .Some(value) = digit else { fail sheet_fault("invalid digit found in string") }
+        if value.to_u64() >= radix { fail sheet_fault("invalid digit found in string") }
+        if out > (most - value.to_u64()) / radix { fail sheet_fault("number too large to fit in target type") }
+        out = out * radix + value.to_u64()
+    }
+    out
+}
+
+priv fn push_character(mut out: str, number: str) fails { SheetFault } {
+    let is_hex = number.starts_with("x")
+    let digits = if is_hex { number[1..].clone() } else { number.clone() }
+    if digits.starts_with("+") || digits.starts_with("-") { fail reference_fault("unexpected number sign") }
+    let code = parse_unsigned(digits, if is_hex { 16 } else { 10 }, 0xffffffff) catch { SheetFault { message } => fail reference_fault(message) }
+    if code == 0 { fail reference_fault("0x0 character is not permitted in XML") }
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail reference_fault("`$code` is not a valid codepoint") }
+    out.push_scalar(code.to_u32())
+}
+
+priv fn named_entity(name: str) -> Option<str> {
+    match name {
+        "amp" => .Some("&")
+        "lt" => .Some("<")
+        "gt" => .Some(">")
+        "quot" => .Some("\"")
+        "apos" => .Some("'")
+        _ => .None
+    }
+}
+
+priv fn push_entity(mut out: str, name: str) fails { SheetFault } {
+    if named_entity(name) is .Some(text) {
+        out.push(text)
+    } else if name.starts_with("#") {
+        push_character(mut out, name[1..])?
+    } else {
+        fail xml_fault("at 0..0: unrecognized entity `&$name;`")
+    }
+}
+
+priv fn decode_attribute(raw: str) -> str fails { SheetFault } {
+    if !raw.contains("&") { return raw.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.byte(at) != '&' {
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < raw.len() && raw.byte(end) != ';' && raw.byte(end) != '&' { end += 1 }
+        if end >= raw.len() || raw.byte(end) != ';' { fail xml_fault("Error while escaping character at range $at..${raw.len()}: Cannot find ';' after '&'") }
+        out.push(raw[from..at])
+        let name = raw[at + 1..end].clone()
+        if name.starts_with("#") {
+            push_character(mut out, name[1..])?
+        } else if named_entity(name) is .Some(text) {
+            out.push(text)
+        } else {
+            fail xml_fault("at ${at + 1}..$end: unrecognized entity `$name`")
+        }
+        at = end + 1
+        from = at
+    }
+    out.push(raw[from..])
+    out
+}

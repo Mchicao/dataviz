@@ -1,0 +1,86 @@
+namespace dv.duckdb_check
+
+priv struct Stopped { reason: str }
+
+priv fn stream_problem(connection: dv.duckdb.Connection, sql: str, body: |dv.duckdb.Table| -> bool from { body }) -> str needs { dv.duckdb.Sys } {
+    try {
+        let _ = connection.stream(sql, [], { table => body(table) })?
+        ""
+    } catch { dv.duckdb.Error { message } => message.clone() }
+}
+
+priv fn streamed_chunks(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let next: i64 = 0
+    let chunks: u64 = 0
+    let ordered = true
+    let columns = connection.stream("SELECT x FROM range(?) r(x)", [.Int(100000)], { table => {
+        chunks += 1
+        for row in table.rows {
+            if row[0] != dv.duckdb.Cell.Int(next) { ordered = false }
+            next += 1
+        }
+        true
+    } })?
+    expect(ordered && next == 100000 && chunks > 10, "every streamed row once and in order")?
+    expect(columns.len() == 1 && columns[0].name == "x", "streamed columns")?
+    let seen: u64 = 0
+    let _ = connection.stream("SELECT x FROM range(1000000000000) r(x)", [], { table => {
+        seen += table.rows.len()
+        seen < 5000
+    } })?
+    expect(seen >= 5000 && seen < 20000, "a reader can leave an endless stream")?
+    let calls: u64 = 0
+    let empty = connection.stream("SELECT 1 AS one WHERE false", [], { _ => {
+        calls += 1
+        true
+    } })?
+    expect(calls == 0 && empty[0].name == "one", "an empty stream still has columns")?
+    expect(connection.query("SELECT 1", [], 1)?.rows.len() == 1, "the connection answers after streams")?
+}
+
+priv fn own_failure(connection: dv.duckdb.Connection) -> str needs { dv.duckdb.Sys } {
+    try {
+        let _ = connection.stream("SELECT 1", [], { _ => fail Stopped { reason: "own failure" } })?
+        ""
+    } catch {
+        dv.duckdb.Error { message } => message.clone(),
+        Stopped { reason } => reason.clone(),
+    }
+}
+
+priv fn broken_streams(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let rows: u64 = 0
+    let late = stream_problem(connection, "SELECT CASE WHEN x = 900000 THEN error('late failure') ELSE x END FROM range(1000000) r(x)", { table => {
+        rows += table.rows.len()
+        true
+    } })
+    expect(late.contains("late failure") && rows < 1000000, "a failure in a later chunk is an error, not the end: $late")?
+    let handle = connection.interrupter()
+    let cut = stream_problem(connection, "SELECT x FROM range(1000000000000) r(x)", { _ => dv.duckdb.interrupt(handle) })
+    handle.release()
+    expect(cut.contains("INTERRUPT"), "an interrupted stream is an error: $cut")?
+    expect(own_failure(connection) == "own failure", "the reader's own failure")?
+    expect(connection.query("SELECT 1", [], 1)?.rows.len() == 1, "the connection answers after broken streams")?
+}
+
+priv fn refused_run(connection: dv.duckdb.Connection, sql: str) -> str needs { dv.duckdb.Sys } {
+    try {
+        connection.run(sql)?
+        ""
+    } catch { dv.duckdb.Error { message } => message.clone() }
+}
+
+priv fn nested_statements(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let total: i64 = 0
+    let refused = true
+    let _ = connection.stream("SELECT x FROM range(100000) r(x)", [], { table => {
+        for row in table.rows { if row[0] is .Int(x) { total += x } }
+        let read = rejected(connection, "SELECT 1")
+        let ran = refused_run(connection, "CREATE TEMP TABLE nested(x INTEGER)")
+        refused = refused && read.contains("open result") && ran.contains("open result")
+        true
+    } })?
+    expect(refused, "a statement inside an open stream is refused")?
+    expect(total == 4999950000, "the stream stays whole after refused statements: $total")?
+    expect(refused_run(connection, "CREATE TEMP TABLE nested(x INTEGER)") == "", "statements work once the stream is closed")?
+}

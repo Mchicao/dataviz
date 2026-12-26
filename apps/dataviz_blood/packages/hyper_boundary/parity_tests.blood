@@ -1,0 +1,138 @@
+namespace dv.hyper_boundary
+
+priv const FIXTURE_M: str = r#"let
+    Source = Csv.Document(File.Contents("C:\sidecar\orders.csv"), [Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.Csv]),
+    PromotedHeaders = Table.PromoteHeaders(Source, [PromoteAllScalars=true]),
+    TypedColumns = Table.TransformColumnTypes(PromotedHeaders, {{"order_id", Int64.Type}, {"quantity", Int64.Type}, {"sales", type number}, {"region", type text}, {"discounted", type logical}, {"order_date", type date}}, "en-US")
+in
+    TypedColumns
+"#
+priv const FIXTURE_CSV: str = "order_id,quantity,sales,region,discounted,order_date\n1001,1,0.1,España,True,2024-01-02\n1002,,3.14,\"say \"\"hi\"\"\",False,2024-02-29\n1003,2,2.0,東京・大阪,,2023-12-31\n1004,4,-0.5,\"line\nbreak\",True,2024-06-15\n1005,,7.25,,False,2024-07-04\n1006,0,0.0,\"Ελλάδα, 🙂🚀\",True,2025-01-01\n"
+priv const NORMALIZED: str = "0\u{1f}1001\u{1f}1\u{1f}3FB999999999999A\u{1f}España\u{1f}true\u{1f}2024-01-02\n1\u{1f}1002\u{1f}\u{0}\u{1f}40091EB851EB851F\u{1f}say \"hi\"\u{1f}false\u{1f}2024-02-29\n2\u{1f}1003\u{1f}2\u{1f}4000000000000000\u{1f}東京・大阪\u{1f}\u{0}\u{1f}2023-12-31\n3\u{1f}1004\u{1f}4\u{1f}BFE0000000000000\u{1f}line\nbreak\u{1f}true\u{1f}2024-06-15\n4\u{1f}1005\u{1f}\u{0}\u{1f}401D000000000000\u{1f}\u{1f}false\u{1f}2024-07-04\n5\u{1f}1006\u{1f}0\u{1f}0000000000000000\u{1f}Ελλάδα, 🙂🚀\u{1f}true\u{1f}2025-01-01\n"
+
+priv fn schema() -> Schema {
+    Schema.from_pairs([("order_id", .Int64), ("quantity", .Int64), ("sales", .Number), ("region", .Text), ("discounted", .Logical), ("order_date", .Date)])
+}
+
+test "source and typed columns in order" {
+    let e = parse_m_expression(FIXTURE_M)?
+    assert e.csv_path == "C:\\sidecar\\orders.csv"
+    assert e.columns == schema().columns
+    assert parse_m_expression(FIXTURE_M.replace("sidecar", "Table.TransformColumnTypes({"))?.columns == e.columns
+    let no_types = parse_m_expression(r#"Csv.Document(File.Contents("C:\wei""rd.csv"))"#)?
+    assert no_types.csv_path == "C:\\wei\"rd.csv" && no_types.columns.is_empty()
+    assert (try parse_m_expression("let X = 1 in X")) is .Err(.MissingCsvSource)
+    assert (try bind_csv("File.Contents(\"x.csv\")", "x.csv")) is .Err(.MissingColumnTypes)
+    assert (try parse_m_expression(FIXTURE_M.replace("type date", "type duration"))) is .Err(.UnknownMType("type duration"))
+}
+
+test "reject malformed M delimiters" {
+    for bad in [
+        FIXTURE_M.replace("orders.csv\")", "orders.csv\""),
+        FIXTURE_M.replace("Int64.Type}, {\"quantity\"", "Int64.Type} {\"quantity\""),
+        FIXTURE_M.replace("type date}},", "type date},},"),
+        FIXTURE_M.replace("type date}}, \"en-US\")", "type date}}, \"en-US\"")
+    ] { assert (try parse_m_expression(bad)).is_err() }
+}
+
+test "typed bytes retain quoted Unicode, multiline fields, nulls and empty text" {
+    let out = std.bytes.Bytes.new()
+    let report = normalize_csv_typed(FIXTURE_CSV, schema(), mut out)?
+    assert report.row_count == 6
+    assert out.to_str()? == NORMALIZED
+    assert report.fnv1a64 == fnv1a64(NORMALIZED)
+    assert fnv1a64("") == 0xcbf29ce484222325
+    assert fnv1a64("a") == 0xaf63dc4c8601ec8c
+    assert fnv1a64("foobar") == 0x85944171f73967e8
+}
+
+test "header and arity errors precede ordered conversion" {
+    let s = Schema.from_pairs([("z", .Int64), ("a", .Logical)])
+    let out = std.bytes.Bytes.new()
+    assert (try normalize_csv_typed("a,z\ninvalid,invalid\n", s, mut out)) is .Err(.HeaderMismatch { .. })
+    assert (try normalize_csv_typed("z,a\ninvalid\n", s, mut out)) is .Err(.Csv("CSV error: record 1 (line: 2, byte: 4): found record with 1 fields, but the previous record has 2 fields"))
+    for raw in ["z,a\ninvalid\n", "z,a\ninvalid,invalid,extra\n"] {
+        assert (try normalize_csv_typed(raw, s, mut out, true)) is .Err(.InvalidRecordLength { .. })
+    }
+    assert (try normalize_csv_typed("z,a\ninvalid,invalid\n", s, mut out)) is .Err(.BadInt { column: "z", value: "invalid" })
+    assert (try normalize_csv_typed("z,a\n1,invalid\n", s, mut out)) is .Err(.BadBool { column: "a", value: "invalid" })
+    for name in ["", "same"] {
+        let invalid = Schema.from_pairs([(name.clone(), .Text), ("same", .Text)])
+        assert (try normalize_csv_typed("$name,same\none,two\n", invalid, mut out)) is .Err(.InvalidColumnName(_))
+    }
+    assert out.len() == 0
+}
+
+test "reject invalid cells" {
+    let out = std.bytes.Bytes.new()
+    assert (try normalize_csv_typed(FIXTURE_CSV.replace("True", "TRUE"), schema(), mut out)) is .Err(.BadBool { .. })
+    assert (try normalize_csv_typed(FIXTURE_CSV.replace("1001,1,", "1001,1.0,"), schema(), mut out)) is .Err(.BadInt { .. })
+    assert (try normalize_csv_typed(FIXTURE_CSV.replace("2024-01-02", "2024-1-2"), schema(), mut out)) is .Err(.BadDate { .. })
+    assert (try normalize_cell("2023-02-29", .Date, "d")).is_err()
+    assert (try normalize_cell("1900-02-29", .Datetime, "d")).is_err()
+    assert (try normalize_cell("9223372036854775808", .Int64, "n")).is_err()
+    assert (try normalize_cell(" 0.1", .Number, "n")).is_err()
+}
+
+test "ordered datetime bytes and IEEE 754 signs" {
+    let s = Schema.from_pairs([("z", .Text), ("a", .Number), ("timestamp", .Datetime), ("integer", .Int64), ("date", .Date), ("logical", .Logical)])
+    let input = "z,a,timestamp,integer,date,logical\r\n\"é,東京\",-0.0,2024-02-29T12:34:56,+00042,2024-02-29,False\r\n,,,,,\r\n"
+    let expected = "0\u{1f}é,東京\u{1f}8000000000000000\u{1f}2024-02-29T12:34:56\u{1f}42\u{1f}2024-02-29\u{1f}false\n1\u{1f}\u{1f}\u{0}\u{1f}\u{0}\u{1f}\u{0}\u{1f}\u{0}\u{1f}\u{0}\n"
+    let out = std.bytes.Bytes.new()
+    let report = normalize_csv_typed(input, s, mut out)?
+    assert report.row_count == 2
+    assert out.to_str()? == expected
+    assert report.fnv1a64 == fnv1a64(expected)
+    assert normalize_cell("NaN", .Number, "x")? == "7FF8000000000000"
+    assert normalize_cell("-nan", .Number, "x")? == "FFF8000000000000"
+    assert normalize_cell("1e999", .Number, "x")? == "7FF0000000000000"
+}
+
+test "int64 extremes and multiline empty records" {
+    let s = Schema.from_pairs([("integer", .Int64), ("text", .Text)])
+    let input = "integer,text\r\n9007199254740993,\"line\r\nbreak\"\r\n9223372036854775807,\"\"\r\n-9223372036854775808,end\n"
+    let expected = "0\u{1f}9007199254740993\u{1f}line\r\nbreak\n1\u{1f}9223372036854775807\u{1f}\n2\u{1f}-9223372036854775808\u{1f}end\n"
+    let out = std.bytes.Bytes.new()
+    let report = normalize_csv_typed(input, s, mut out)?
+    assert report.row_count == 3
+    assert out.to_str()? == expected
+    out.clear()
+    assert normalize_csv_typed("text\r\n\"\"\r\n", Schema.from_pairs([("text", .Text)]), mut out)?.row_count == 1
+    assert out.to_str()? == "0\u{1f}\n"
+}
+
+test "numbers follow the Rust float grammar" {
+    for text in ["inf", "Infinity", "-INF", "+nan", ".5", "5.", "+1e+3", "1E400"] { assert (try normalize_cell(text, .Number, "n")).is_ok() }
+    for text in [".", "+", "e5", "1_0", "0x10", "1f", "infinit", "1e", " 1", "1 ", "--1", "1,5"] {
+        assert (try normalize_cell(text, .Number, "n")) is .Err(.BadNumber { .. })
+    }
+    for text in ["+", "-", "1_0", " 1", "0x1"] { assert (try normalize_cell(text, .Int64, "n")) is .Err(.BadInt { .. }) }
+}
+
+test "M types accept Unicode space like Rust" {
+    let text = "File.Contents(\u{3000}\"x.csv\"\u{a0}) Table.TransformColumnTypes(a,{{\"a\",\u{2003}type text\u{3000}}})"
+    assert parse_m_expression(text)?.columns == [("a", MType.Text)]
+}
+
+test "messages match the Rust ones" {
+    let outcome = try parse_m_expression("File.Contents(\"x\") Table.TransformColumnTypes({{\"a\", type \"b\"}})")
+    assert outcome is .Err(problem) && problem.text() == "unknown M type token: \"type \\\"b\\\"\""
+    let mismatch = BoundaryError.HeaderMismatch { m_columns: ["a", "é\n"], csv_header: [] }
+    assert mismatch.text() == "M columns [\"a\", \"é\\n\"] do not match CSV header []"
+    assert BoundaryError.BadNumber { column: "a", value: "x" }.text() == "column \"a\": not an f64 value: \"x\""
+    let schema = Schema.from_pairs([("a", .Text)])
+    let out = std.bytes.Bytes.new()
+    let input: Vec<u8> = ['a', '\n', 'b', 255, '\n']
+    let invalid = try normalize_csv_typed(input, schema, mut out)
+    assert invalid is .Err(problem) && problem.text() == "CSV boundary read failed: CSV parse error: record 1 (line 2, field: 0, byte: 2): invalid utf-8: invalid UTF-8 in field 0 near byte index 1"
+}
+
+test "the arity error comes before the text error and blank lines are skipped" {
+    let schema = Schema.from_pairs([("a", .Text), ("b", .Text)])
+    let out = std.bytes.Bytes.new()
+    let input: Vec<u8> = ['a', ',', 'b', '\n', 255, '\n']
+    assert (try normalize_csv_typed(input, schema, mut out)) is .Err(.Csv(cause)) && cause.starts_with("CSV error: record 1 (line: 2, byte: 4)")
+    assert normalize_csv_typed("\u{feff}\n\na,b\n\n1,2\r\n\r\n\"3\"x,\"\"\"\"", schema, mut out)?.row_count == 2
+    assert out.to_str()? == "0\u{1f}1\u{1f}2\n1\u{1f}3x\u{1f}\"\n"
+    assert (try normalize_csv_typed("", schema, mut out)) is .Err(.HeaderMismatch { .. })
+}

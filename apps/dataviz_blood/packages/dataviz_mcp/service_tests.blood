@@ -1,0 +1,136 @@
+namespace dv.dataviz_mcp
+
+priv fn host_of(mode: ToolsMode, token: str) -> McpHost {
+    .Service { toolbox: toolbox(mode, 5000), identity: .Configured { token: token.clone() } }
+}
+
+priv fn rpc(host: McpHost, method: str, params: std.json.Value) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    let session = Session { peer_version: .Some("2025-03-26"), metadata_required: false, token: .None }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":${params.encode()}}"
+    let decoded = decode_message(std.bytes.of_str(line))
+    let .Message { message: .Request { request } } = decoded else { return single("undecoded", text(line)) }
+    doc(host.answer(session, request))
+}
+
+priv fn protocol_errors(host: McpHost, hint: str) needs { Backend, std.tasks.Tasks } {
+    for arguments in ["\"$SECRET_TOKEN\"", "[]", "1", "false"] {
+        let response = rpc(host, "tools/call", doc("{\"name\":\"inspect_project\",\"arguments\":$arguments}"))
+        assert at(response, "error.code") == std.json.Value.from_i64(-32602) && !has(response, "result")
+    }
+    let unknown = rpc(host, "tools/call", doc(r#"{"name":"nonexistent_tool"}"#))
+    assert at(unknown, "error.code") == std.json.Value.from_i64(-32601)
+    assert text_at(unknown, "error.message").contains("nonexistent_tool") && text_at(unknown, "error.message").contains(hint)
+    assert at(rpc(host, "unknown/method", doc("{}")), "error.code") == std.json.Value.from_i64(-32601)
+    let invalid = rpc(host, "tools/call", doc(r#"{"name":"inspect_project","arguments":{}}"#))
+    assert failed_with(at(invalid, "result"), "MCP_INVALID_ARGUMENT") && at(invalid, "result.structuredContent.retryable") == flag(false)
+}
+
+priv fn protocol_and_retries() needs { Backend, Journal, std.tasks.Tasks } {
+    let host = host_of(.Compact, "privatecredential")
+    protocol_errors(host, "tool_search")
+    protocol_errors(.Fixture, "tools/list")
+    let hidden = rpc(host, "tools/call", doc(r#"{"name":"get_privatecredential"}"#))
+    assert at(hidden, "error.code") == std.json.Value.from_i64(-32601) && !hidden.encode().contains("privatecredential")
+    assert Journal.all().is_empty()
+    for (name, retryable) in [("validate_operations", true), ("request_authoring_proposal", false)] {
+        let result = at(rpc(host, "tools/call", wrapped("tool_call", wrapped(name, doc(r#"{"project_id":"p"}"#)))), "result")
+        assert failed_with(result, "MCP_RATE_LIMITED") && at(result, "structuredContent.retryable") == flag(retryable)
+    }
+    assert Journal.all().len() == 2
+}
+
+test "protocol errors and retry hints follow the dispatched operation" {
+    provide { std.tasks.PoolTasks, Journal.Memory } {
+        provide { Scripted([Route { line: "*", status: 429, body: "{}", fault: .None }]) } { protocol_and_retries() }
+    }
+}
+
+priv fn stable_discovery() needs { Backend, std.tasks.Tasks } {
+    let compact = host_of(.Compact, SECRET_TOKEN)
+    let full = host_of(.Full, SECRET_TOKEN)
+    let start = doc(r#"{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}"#)
+    let init = rpc(compact, "initialize", start)
+    assert at(init, "result.capabilities.tools.listChanged") == flag(false)
+    assert text_at(init, "result.instructions").contains("tool_search")
+    assert !text_at(rpc(full, "initialize", start), "result.instructions").contains("tool_search")
+    let initial = at(rpc(compact, "tools/list", doc("{}")), "result")
+    let tools = at(initial, "tools")
+    let all = at(rpc(full, "tools/list", doc("{}")), "result.tools")
+    assert tools.len() == 9 && all.len() == 38
+    assert tools.encode().len() * 2 < all.encode().len()
+    for tool in items_of(all) {
+        let reply = rpc(compact, "tools/call", wrapped("tool_search", single("query", at(tool, "name"))))
+        assert same_json(at(reply, "result.structuredContent.tools"), list([tool.clone()]))
+    }
+    assert has(rpc(full, "tools/call", wrapped("tool_search", doc(r#"{"query":"bookmark"}"#))), "error")
+    let long = "{\"name\":\"inspect_project\",\"arguments\":{\"project_id\":\"${"x".repeat(65536)}\"}}"
+    for (arguments, code) in [
+        (r#"{"name":"tool_call","arguments":{}}"#, "MCP_INVALID_ARGUMENT"),
+        (r#"{"name":"tool_search","arguments":{}}"#, "MCP_INVALID_ARGUMENT"),
+        (r#"{"name":"publish","arguments":{}}"#, "MCP_INVALID_ARGUMENT"),
+        (r#"{"name":"workspaces_list","arguments":[]}"#, "MCP_INVALID_ARGUMENT"),
+        (r#"{"name":"workspaces_list","arguments":{},"extra":true}"#, "MCP_INVALID_ARGUMENT"),
+        (r#"{"name":"workspaces_list","arguments":{"tenant_id":"foreign"}}"#, "MCP_IDENTITY_SPOOF_REJECTED"),
+        (r#"{"name":"preview_operations","arguments":{"confirm_high_cost":true}}"#, "MCP_SERVER_DERIVED_REJECTED"),
+        (long, "MCP_INVALID_ARGUMENT"),
+    ] {
+        assert failed_with(at(rpc(compact, "tools/call", wrapped("tool_call", doc(arguments))), "result"), code)
+    }
+    assert same_json(at(rpc(compact, "tools/list", doc("{}")), "result"), initial)
+}
+
+test "compact discovery is stable bounded and preserves business schemas" {
+    provide { Backend.Unused, std.tasks.PoolTasks } { stable_discovery() }
+}
+
+priv fn bookmark(args: str) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    call("manage_bookmarks", with_member(doc(args), "version_id", text("v1")))
+}
+
+priv fn bookmark_actions() needs { Backend, Journal, std.tasks.Tasks } {
+    let found = at(call_as(.Compact, CALLER, "tool_search", doc(r#"{"query":"marcadores"}"#)), "structuredContent.tools")
+    assert found.len() == 1 && text_at(found, "0.name") == "manage_bookmarks"
+    assert at(found, "0.annotations.destructiveHint") == flag(true)
+    assert same(at(found, "0.inputSchema.properties.action.enum"), r#"["list","get","create","update","share","delete"]"#)
+    for args in [
+        "{}",
+        r#"{"action":"remove","bookmark_id":"b1"}"#,
+        r#"{"action":"delete"}"#,
+        r#"{"action":"delete","bookmark_id":"b1","shared_with":["bob"]}"#,
+        r#"{"action":"get","bookmark_id":"../b1"}"#,
+        r#"{"action":"list","limit":101}"#,
+        r#"{"action":"list","include_shared":"false"}"#,
+        r#"{"action":"create","name":"Missing page","state":{}}"#,
+        r#"{"action":"update","bookmark_id":"b1"}"#,
+        r#"{"action":"update","bookmark_id":"b1","state":{"target_page_id":"page","raw_sql":"x"}}"#,
+        r#"{"action":"share","bookmark_id":"b1","visibility":"shared"}"#,
+        r#"{"action":"share","bookmark_id":"b1","visibility":"private","shared_with":["bob"]}"#,
+        r#"{"action":"list","tenant_id":"foreign"}"#,
+    ] {
+        assert at(bookmark(args), "isError") == flag(true)
+    }
+    assert Journal.all().is_empty()
+    let count: u64 = 0
+    for (args, method, suffix, body) in [
+        (r#"{"action":"list","include_shared":false,"limit":3}"#, "GET", "?include_shared=false&limit=3", ""),
+        (r#"{"action":"create","name":"West","state":{"target_page_id":"page"}}"#, "POST", "", r#"{"name":"West","state":{"target_page_id":"page"}}"#),
+        (r#"{"action":"get","bookmark_id":"b1"}"#, "GET", "/b1", ""),
+        (r#"{"action":"update","bookmark_id":"b1","description":null}"#, "PATCH", "/b1", r#"{"description":null}"#),
+        (r#"{"action":"share","bookmark_id":"b1","visibility":"shared","shared_with":["bob"]}"#, "POST", "/b1/share", r#"{"visibility":"shared","shared_with":["bob"]}"#),
+        (r#"{"action":"delete","bookmark_id":"b1"}"#, "DELETE", "/b1", ""),
+    ] {
+        assert same(at(bookmark(args), "structuredContent"), r#"{"ok":true}"#)
+        count += 1
+        let seen = Journal.all()
+        assert seen.len() == count
+        let last = seen[seen.len() - 1].clone()
+        assert last.line == "$method /api/versions/v1/bookmarks$suffix" && last.token == CALLER
+        if body.is_empty() { assert last.body.is_empty() } else { assert same(doc(last.body), body) }
+    }
+}
+
+test "bookmark actions preserve routes and refuse mixed arguments before any request" {
+    provide { std.tasks.PoolTasks, Journal.Memory } {
+        provide { Scripted([on("*", r#"{"ok":true}"#)]) } { bookmark_actions() }
+    }
+}

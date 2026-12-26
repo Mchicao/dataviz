@@ -1,0 +1,76 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_SCHEME_LENGTH: u64 = 64
+
+pub struct RequestTarget {
+    pub path: str
+    pub authority: str
+}
+
+priv fn is_path_byte(b: u8) -> bool {
+    match b {
+        '"' | '<' | '>' | '`' => b == '"',
+        _ => b > 0x20 && b != 0x7f,
+    }
+}
+
+priv fn is_query_byte(b: u8) -> bool { b > 0x20 && b != 0x7f && b != '"' && b != '<' && b != '>' }
+
+pub fn request_path(raw: [u8]) -> Option<str> {
+    if raw.is_empty() || !(raw[0] == '/' || raw[0] == '?' || raw[0] == '#') { return .None }
+    let path_end = raw.len()
+    let end = raw.len()
+    let in_query = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '#' {
+            end = i
+            break
+        }
+        if in_query {
+            if !is_query_byte(b) { return .None }
+        } else if b == '?' {
+            in_query = true
+            path_end = i
+        } else if !is_path_byte(b) { return .None }
+    }
+    if (try std.text.from_utf8_slice(raw[0..end])) is .Err(_) { return .None }
+    let shown = raw[0..std.num.min<u64>(path_end, end)]
+    if shown.is_empty() { return .Some("/") }
+    (try std.text.from_utf8_slice(shown)).ok()
+}
+
+priv fn is_scheme_byte(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '+' || b == '-' || b == '.' || b == '~'
+}
+
+priv fn scheme_length(raw: [u8]) -> Option<u64> {
+    for i in 0..raw.len() {
+        if raw[i] == ':' {
+            return if raw.len() >= i + 3 && raw[i + 1] == '/' && raw[i + 2] == '/' { .Some(i) } else { .None }
+        }
+        if !is_scheme_byte(raw[i]) { return .None }
+    }
+    .None
+}
+
+priv fn authority_text(raw: [u8]) -> Option<str> {
+    let content = (try std.text.from_utf8_slice(raw)).ok()?
+    if is_authority(content) { .Some(content) } else { .None }
+}
+
+pub fn request_target(raw: [u8]) -> Option<RequestTarget> {
+    if raw.is_empty() { return .None }
+    if raw[0] == '/' { return .Some(RequestTarget { path: request_path(raw)?, authority: "" }) }
+    if raw.len() == 1 && raw[0] == '*' { return .Some(RequestTarget { path: "*", authority: "" }) }
+    let .Some(scheme) = scheme_length(raw) else {
+        return .Some(RequestTarget { path: "", authority: authority_text(raw)? })
+    }
+    if scheme > MAX_SCHEME_LENGTH { return .None }
+    let start = scheme + 3
+    let end = start
+    while end < raw.len() && raw[end] != '/' && raw[end] != '?' && raw[end] != '#' { end += 1 }
+    let authority = authority_text(raw[start..end])?
+    if end == raw.len() { return .Some(RequestTarget { path: "/", authority }) }
+    .Some(RequestTarget { path: request_path(raw[end..])?, authority })
+}

@@ -1,0 +1,164 @@
+namespace dv.dataviz_server
+
+priv struct Fit {
+    level: f64
+    trend: f64
+    season: Vec<f64>
+    alpha: f64
+    beta: f64
+    gamma: f64
+    mse: f64
+}
+
+priv struct Evaluation { fit: Fit, gradient: Vec<f64> }
+priv struct Step { trial: Vec<f64>, state: Evaluation, delta: Vec<f64> }
+
+priv fn convergence() -> dv.service_core.ServiceError { dv.store_platform.runtime_materialization("ETS candidate did not converge") }
+
+priv fn aic(fit: Fit, n: u64) -> f64 {
+    let k: u64 = if fit.season.len() == 1 { 5 } else { 6 + fit.season.len() }
+    n.to_f64() * dv.advanced_analytics.ln(if fit.mse > 2.2250738585072014e-308 { fit.mse } else { 2.2250738585072014e-308 }) + 2.0 * k.to_f64()
+}
+
+priv fn estimate(fit: Fit, n: u64, step: u64) -> (f64, f64) {
+    let h = step.to_f64()
+    let m = fit.season.len()
+    let k = ((step - 1) / m).to_f64()
+    let (a, b, g) = (fit.alpha, fit.beta, fit.gamma)
+    let variance = 1.0 + (h - 1.0) * (a * a + a * b * h + b * b * h * (2.0 * h - 1.0) / 6.0)
+        + g * k * (2.0 * a + g + b * m.to_f64() * (k + 1.0))
+    (fit.level + h * fit.trend + fit.season[(n + step - 1) % m], std.f64.sqrt(variance * fit.mse))
+}
+
+priv fn evaluate(y: Vec<f64>, params: Vec<f64>) -> Evaluation {
+    let alpha = params[0]
+    let beta = alpha * params[1]
+    let gamma = (1.0 - alpha) * params[2]
+    let level = params[3]
+    let trend = params[4]
+    let season = params.slice(5, params.len())
+    let m = season.len()
+    let errors: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..y.len() {
+        let e = y[i] - level - trend - season[i % m]
+        errors.push(e)
+        sum += e * e
+        level += trend + alpha * e
+        trend += beta * e
+        season[i % m] += gamma * e
+    }
+    let gradient: Vec<f64> = [0.0 for _ in params]
+    for j in 0..errors.len() {
+        let i = errors.len() - 1 - j
+        let e = errors[i]
+        let slot = 5 + i % m
+        let (dl, db, ds) = (gradient[3], gradient[4], gradient[slot])
+        let de = e + alpha * dl + beta * db + gamma * ds
+        gradient[0] += e * (dl + params[1] * db - params[2] * ds)
+        gradient[1] += e * alpha * db
+        gradient[2] += e * (1.0 - alpha) * ds
+        gradient[3] -= de
+        gradient[4] += dl - de
+        gradient[slot] -= de
+    }
+    gradient[5] = 0.0
+    if m == 1 { gradient[2] = 0.0 }
+    for g in mut gradient { g *= 2.0 / y.len().to_f64() }
+    Evaluation { fit: Fit { level, trend, season, alpha, beta, gamma, mse: sum / y.len().to_f64() }, gradient }
+}
+
+priv fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn line_search(y: Vec<f64>, x: Vec<f64>, h: Vec<Vec<f64>>, best: Evaluation, m: u64) -> Option<Step> {
+    let direction = [-dot(row, best.gradient) for row in h]
+    for _ in 0..2u64 {
+        let step: f64 = 1.0
+        for _ in 0..30u64 {
+            let trial = [x[i] + step * direction[i] for i in 0..x.len()]
+            let count: u64 = if m == 1 { 2 } else { 3 }
+            for i in 0..count {
+                if trial[i] < 0.0001 { trial[i] = 0.0001 }
+                if trial[i] > 0.9999 { trial[i] = 0.9999 }
+            }
+            let delta = [trial[i] - x[i] for i in 0..x.len()]
+            let descent = dot(best.gradient, delta)
+            if descent < 0.0 {
+                let state = evaluate(y, trial)
+                if state.fit.mse < best.fit.mse + 0.0001 * descent { return .Some(Step { trial, state, delta }) }
+            }
+            step *= 0.5
+        }
+        direction = [-g for g in best.gradient]
+    }
+    .None
+}
+
+priv fn fit(values: Vec<f64>, m: u64, end: u64) -> Fit fails { dv.service_core.ServiceError } {
+    let mean: f64 = 0.0
+    for v in values { mean += v }
+    let count = values.len().to_f64()
+    mean /= count
+    let scale: f64 = 1.0
+    for v in values { if (v - mean).abs() > scale { scale = (v - mean).abs() } }
+    let y = [(v - mean) / scale for v in values]
+    let center = (count - 1.0) / 2.0
+    let slope: f64 = 0.0
+    for i in 0..y.len() { slope += (i.to_f64() - center) * y[i] }
+    slope = slope / (count * count - 1.0) * 12.0 / count
+    let x: Vec<f64> = [0.1, 0.1, if m > 1 { 0.01 } else { 0.0 }, -(center + 1.0) * slope, slope]
+    for i in 0..m { x.push(y[i] - y[0] - i.to_f64() * slope) }
+    let n = x.len()
+    let h: Vec<Vec<f64>> = []
+    for i in 0..n { h.push([if i == j { 1.0 } else { 0.0 } for j in 0..n]) }
+    let best = evaluate(y, x)
+    for _ in 0..256u64 {
+        if std.perf.now_ns() >= end { fail deadline() }
+        if best.fit.mse < 1e-28 { break }
+        let .Some(next) = line_search(y, x, h, best, m) else { break }
+        let dg = [next.state.gradient[i] - best.gradient[i] for i in 0..n]
+        let dx = next.delta
+        let curvature = dot(dx, dg)
+        if curvature > 1e-16 {
+            let hd = [dot(row, dg) for row in h]
+            let factor = 1.0 + dot(hd, dg) / curvature
+            for i in 0..n {
+                for j in 0..n {
+                    h[i][j] += (factor * dx[i] * dx[j] - hd[i] * dx[j] - hd[j] * dx[i]) / curvature
+                }
+            }
+        }
+        let improvement = best.fit.mse - next.state.fit.mse
+        x = next.trial
+        best = next.state
+        if improvement <= 1e-13 * best.fit.mse { break }
+    }
+    if !best.fit.mse.is_finite() { fail convergence() }
+    best.fit.level = best.fit.level * scale + mean
+    best.fit.trend *= scale
+    best.fit.mse *= scale * scale
+    for s in mut best.fit.season { s *= scale }
+    best.fit
+}
+
+priv fn quantile(confidence: f64) -> f64 {
+    let low: f64 = 0.0
+    let high: f64 = 9.0
+    for _ in 0..50u64 {
+        let x = (low + high) / 2.0
+        let term = x
+        let sum = x
+        for i in 1..150u64 {
+            term *= x * x / (2 * i + 1).to_f64()
+            sum += term
+            if term < 1e-17 { break }
+        }
+        let mass = std.f64.sqrt(2.0 / 3.141592653589793) * dv.advanced_analytics.exp(-x * x / 2.0) * sum
+        if mass < confidence / 100.0 { low = x } else { high = x }
+    }
+    (low + high) / 2.0
+}

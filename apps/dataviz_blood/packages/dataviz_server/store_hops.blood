@@ -1,0 +1,90 @@
+namespace dv.dataviz_server
+
+priv const MAX_STORE_HOPS: u64 = 10
+priv const NANOS_PER_MILLI: u64 = 1000000
+
+priv fn hop_failure(request: http.ClientRequest, move kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: request.method, url: request.url.clone(), kind }
+}
+
+priv fn is_hop(status: u16) -> bool { status is 301 | 302 | 303 | 307 | 308 }
+
+priv fn is_replayable(request: http.ClientRequest) -> bool { !(request.method is .Put) }
+
+priv fn hop_target(current: str, headers: http.ClientHeaders) -> Option<std.url.Url> {
+    let .Some(location) = headers.get("location") else { return .None }
+    (try std.url.resolve(current, location)).ok()
+}
+
+priv fn effective_port(url: std.url.Url) -> u16 { url.port ?? (if url.scheme == "https" { 443 } else { 80 }) }
+
+priv fn check_hop(request: http.ClientRequest, next: std.url.Url, hops: u64, allow_http: bool) fails { http.ClientError } {
+    if hops >= MAX_STORE_HOPS { fail hop_failure(request, .TooManyRedirects { max: MAX_STORE_HOPS.to_u8() }) }
+    if next.scheme == "https" || (next.scheme == "http" && allow_http) { return }
+    fail hop_failure(request, .Downgrade { target: next.scheme.clone() })
+}
+
+priv fn hop_headers(request: http.ClientRequest, next: std.url.Url, emptied: bool) -> http.ClientHeaders fails { http.ClientError } {
+    let headers = request.headers.clone()
+    if emptied {
+        for name in ["content-type", "content-length", "content-encoding", "transfer-encoding"] { headers.remove(name) }
+    }
+    let previous = std.url.parse(request.url) catch { _ => fail hop_failure(request, .InvalidUrl { detail: "invalid request URL" }) }
+    if previous.host != next.host || effective_port(previous) != effective_port(next) {
+        for name in ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"] { headers.remove(name) }
+    }
+    if previous.scheme != "https" || next.scheme != "http" {
+        headers.set("referer", request.url) catch { problem => fail hop_failure(request, .InvalidHeader { err: problem }) }
+    }
+    headers
+}
+
+priv fn remaining_time(request: http.ClientRequest, deadline: u64) -> u64 needs { std.sys.Clock } fails { http.ClientError } {
+    let left = deadline.saturating_sub(std.sys.Clock.now()) / NANOS_PER_MILLI
+    if left == 0 { fail hop_failure(request, .Timeout { phase: .Total }) }
+    left
+}
+
+priv fn next_hop(status: u16, headers: http.ClientHeaders, request: http.ClientRequest, hops: u64, allow_http: bool) -> Option<http.ClientRequest> fails { http.ClientError } {
+    if !is_hop(status) { return .None }
+    let emptied = status == 303 || (status is 301 | 302 && request.method is .Post)
+    if !emptied && !is_replayable(request) { return .None }
+    let .Some(next) = hop_target(request.url, headers) else { return .None }
+    check_hop(request, next, hops, allow_http)?
+    let kept = hop_headers(request, next, emptied)?
+    .Some(http.ClientRequest {
+        method: if emptied && !(request.method is .Head) { http.Method.Get } else { request.method },
+        url: next.text.clone(),
+        headers: kept,
+        body: if emptied { http.ClientBody.Empty } else { request.body.clone() },
+        timeout: request.timeout,
+        max_response_bytes: request.max_response_bytes,
+    })
+}
+
+pub layer Client.StoreHops(allow_http: bool): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let deadline = std.sys.Clock.now() + req.timeout.total_ms * NANOS_PER_MILLI
+        loop (current: http.ClientRequest = req.clone(), hops: u64 = 0) {
+            if req.timeout.total_ms > 0 { current.timeout.total_ms = remaining_time(current, deadline)? }
+            let (status, headers, body) = http.Client.open(current)?.into_parts()
+            match (try next_hop(status, headers, current, hops, allow_http)) {
+                .Ok(.None) => break http.OpenedResponse.new(status, headers, move body),
+                .Ok(.Some(next)) => {
+                    http.Client.close_body_quiet(move body)
+                    continue(next, hops + 1)
+                }
+                .Err(problem) => {
+                    http.Client.close_body_quiet(move body)
+                    fail problem
+                }
+            }
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}

@@ -1,0 +1,202 @@
+namespace dv.gate0_coverage
+
+priv const SOURCE: str = "{\"sha256\":\"ab\",\"worksheetCount\":1,\"worksheetNames\":[\"W\"],\"dashboardCount\":1,\"dashboardNames\":[\"D\"],\"expectedPageCount\":2,\"expectedPageNames\":[\"Véntas | Q.1\",\"Lost\"],\"calculationCount\":4,\"calculationNames\":[\"Gone\",\"Bad\",\"Total\",\"Ok\"],\"calculationKinds\":{\"z\":1,\"a\":2},\"parameterCount\":2,\"parameterNames\":[\"Ok\",\"Bad\",\"P\"],\"filterOccurrenceCount\":1,\"filterOccurrences\":[{\"worksheet\":\"W\",\"field\":\"F\",\"class\":\"c\"}]}"
+
+priv const ROW: str = "{\"sourceFile\":\"a|b\\nc\",\"worksheetCount\":1,\"dashboardCount\":2,\"expectedPageCount\":3,\"calculationCount\":4,\"parameterCount\":5,\"filterOccurrenceCount\":6,\"visualCount\":7,\"slicerCount\":8,\"filterContractEntryCount\":9,\"matchedExpectedPageCount\":10,\"representedCalculationCount\":11,\"unsupportedCalculationCount\":12,\"unrepresentedCalculationCount\":13,\"parameterStatusTraceableCount\":18446744073709551615,\"omissions\":[{\"category\":\"page\",\"sourceItem\":\"x|y\",\"reason\":\"r\\nr\",\"evidence\":\"e\"}]}"
+
+priv fn json_quoted(text: str) -> str { string(text).encode() }
+
+priv fn document(name_key: str, name: str, content: str) -> str {
+    "{\"$name_key\":\"$name\",\"readable\":true,\"content\":${json_quoted(content)}}"
+}
+
+priv fn page_text(folder: str, content: str, visuals: str) -> str {
+    "{\"folder\":\"$folder\",\"page_json_readable\":true,\"page_json_content\":${json_quoted(content)},\"visuals_dir_exists\":true,\"visuals\":[$visuals]}"
+}
+
+priv fn pages() -> str {
+    let slicer = document("folder", "v1", "{\"visual\":{\"visualType\":\"slicer\"},\"filterConfig\":{\"filters\":[1,2]}}")
+    let chart = document("folder", "v0", "{\"visual\":{\"visualType\":\"bar\"}}")
+    let first = page_text("p2", "{\"displayName\":\"VENTAS q1\"}", "$slicer,$chart")
+    let second = page_text("p1", "{}", "")
+    "$first,$second"
+}
+
+priv fn case_with(manifest: str) -> str {
+    let project = document("filename", "a.pbip", "{\"artifacts\":[{\"report\":{\"path\":\"R\"}}]}")
+    let model = document("filename", "t.tmdl", "\tcolumn 'Total'\r\n\tmeasure \"Net\" = 1\r  column Plain=2")
+    "{\"protocol\":\"$PROTOCOL\",\"op\":\"analyze_gate0_case\",\"source_file\":\"s\",\"migration_run\":\"m\",\"source\":$SOURCE,\"pbip_files\":[$project],\"resolved_pbip_dirs\":{\"R\":\"k\"},\"root_report_folders\":[],\"report_candidates\":[{\"key\":\"k\",\"pages_dir_exists\":true,\"pages\":[${pages()}]}],\"tmdl_files\":[$model],\"manifest\":{\"readable\":true,\"content\":${json_quoted(manifest)}}}"
+}
+
+priv fn good() -> str {
+    case_with("[{\"name\":\"Bad\",\"status\":\"unsupported\",\"reason\":1.50},{\"name\":\"Ok\",\"status\":\"supported\"}]")
+}
+
+priv fn rendering(rows: str) -> str { "{\"protocol\":\"$PROTOCOL\",\"op\":\"render_gate0_markdown\",\"cases\":[$rows]}" }
+
+priv fn swap(text: str, from: str, to: str) -> str {
+    let at = text.find(from) catch { std.NotFound { .. } => return "marker not found: $from" }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn answered(text: str) -> str fails { std.Malformed } { run(text).to_str()? }
+
+priv fn has_part(response: str, part: str) -> str { if response.contains(part) { "found" } else { "$part not in $response" } }
+
+priv fn verify_rejected(text: str, reason: str) fails { std.Malformed } {
+    let actual = answered(text)?
+    assert actual == "{\"protocol\":\"dataviz.gate0_coverage.v1\",\"status\":\"rejected\",\"reason\":\"$reason\"}"
+}
+
+priv fn verify_changed(from: str, to: str, reason: str) fails { std.Malformed } { verify_rejected(swap(good(), from, to), reason)? }
+
+priv fn verify_part(text: str, part: str) fails { std.Malformed } {
+    let outcome = has_part(answered(text)?, part)
+    assert outcome == "found"
+}
+
+test "an analyzed case separates represented, unsupported and missing items" {
+    let text = good()
+    verify_part(text, "\"calculationKinds\":{\"a\":2,\"z\":1}")?
+    verify_part(text, "\"pageNames\":[\"p1\",\"VENTAS q1\"],\"pages\":[{\"name\":\"p1\",\"visualCount\":0,\"visualTypes\":[]},{\"name\":\"VENTAS q1\",\"visualCount\":2,\"visualTypes\":[\"bar\",\"slicer\"]}]")?
+    verify_part(text, "\"pagesWithoutVisuals\":[\"p1\"],\"visualCount\":2,\"visualTypes\":{\"bar\":1,\"slicer\":1},\"slicerCount\":1,\"filterContractEntryCount\":2")?
+    verify_part(text, "\"semanticObjectNames\":[\"Net\",\"Plain\",\"Total\"]")?
+    verify_part(text, "\"calculationStatuses\":[{\"name\":\"Bad\",\"status\":\"unsupported\",\"reason\":1.5},{\"name\":\"Ok\",\"status\":\"supported\",\"reason\":\"\"}]")?
+    verify_part(text, "\"comparison\":{\"matchedExpectedPages\":[\"Véntas | Q.1\"],\"missingExpectedPages\":[\"Lost\"],\"extraTargetPages\":[\"p1\"],\"representedCalculations\":[\"Ok\",\"Total\"],\"unsupportedCalculations\":[\"Bad\"],\"unrepresentedCalculations\":[\"Gone\"],\"parameterStatusTraceable\":[\"Bad\",\"Ok\"]}")?
+    verify_part(text, "\"omissions\":[{\"category\":\"calculation\",\"sourceItem\":\"Bad\",\"reason\":\"1.5\",\"evidence\":\"PythonMeasures/measures.manifest.json\"},{\"category\":\"calculation\",\"sourceItem\":\"Gone\",\"reason\":\"No tiene objeto TMDL ni estado en el manifiesto de cálculos\"")?
+}
+
+test "an unsupported calculation stays unsupported when the model also holds it" {
+    let text = case_with("[{\"name\":\"Total\",\"status\":\"supported\"},{\"name\":\"Total\",\"status\":\"unsupported\"}]")
+    verify_part(text, "\"representedCalculations\":[],\"unsupportedCalculations\":[\"Total\"],\"unrepresentedCalculations\":[\"Bad\",\"Gone\",\"Ok\"]")?
+}
+
+test "an unknown or non-text status does not represent a calculation" {
+    for status in ["\"unknown\"", "true", "null", "\"Supported\"", "[\"supported\"]"] {
+        let text = case_with("[{\"name\":\"Ok\",\"status\":$status}]")
+        verify_part(text, "\"representedCalculations\":[\"Total\"],\"unsupportedCalculations\":[],\"unrepresentedCalculations\":[\"Bad\",\"Gone\",\"Ok\"]")?
+    }
+}
+
+test "the reason of an unsupported calculation reads as Python text" {
+    let expected: Vec<(str, str)> = [
+        ("null", "Marcado unsupported"), ("\"\"", "Marcado unsupported"), ("\"why\"", "why"), ("true", "True"), ("false", "False"),
+        ("1e16", "1e+16"), ("0.00001", "0.00001"), ("-0", "-0.0"), ("[1,{\"b\":2,\"a\":null}]", "[1,{\\\"b\\\":2,\\\"a\\\":null}]"),
+    ]
+    for (given, shown) in expected {
+        let text = case_with("[{\"name\":\"Bad\",\"status\":\"unsupported\",\"reason\":$given}]")
+        verify_part(text, "\"sourceItem\":\"Bad\",\"reason\":\"$shown\",")?
+    }
+}
+
+test "a manifest that Rust cannot read gives no status" {
+    for manifest in ["[1e999]", "[{\"name\":\"Ok\",\"status\":\"supported\",\"x\":\"\\ud800\"}]", "[{\"name\":\"Ok\"}] x", "{}", ""] {
+        verify_part(case_with(manifest), "\"calculationStatuses\":[]")?
+    }
+    let hidden = swap(good(), "\"manifest\":{\"readable\":true", "\"manifest\":{\"readable\":false")
+    verify_part(hidden, "\"calculationStatuses\":[]")?
+}
+
+test "an expected page without visuals is an omission" {
+    let text = swap(good(), "\"Lost\"", "\"P.1\"")
+    verify_part(text, "{\"category\":\"page_content\",\"sourceItem\":\"p1\",\"reason\":\"La página PBIR existe pero no contiene visuales inventariables\",\"evidence\":\"Report/definition/pages/*/visuals\"}")?
+}
+
+test "a report folder that cannot be resolved is rejected" {
+    verify_changed("\"R\":\"k\"", "\"R\":\"other\"", "unresolved_report_folder")?
+    verify_changed("\"R\":\"k\"", "\"r\":\"k\"", "unresolved_report_folder")?
+    let two = swap(swap(good(), "\"R\":\"k\"", ""), "\"root_report_folders\":[]", "\"root_report_folders\":[\"k\",\"k\"]")
+    verify_rejected(two, "unresolved_report_folder")?
+    let one = swap(swap(good(), "\"R\":\"k\"", ""), "\"root_report_folders\":[]", "\"root_report_folders\":[\"k\"]")
+    verify_part(one, "\"status\":\"ok\"")?
+}
+
+test "a missing pages folder and a page name that is not text are rejected" {
+    verify_changed("\"pages_dir_exists\":true", "\"pages_dir_exists\":false", "missing_pages_dir")?
+    verify_changed("\\\"VENTAS q1\\\"", "null", "bad_page_display_name")?
+}
+
+test "a request envelope outside the contract is rejected" {
+    verify_rejected("[]", "request_not_object")?
+    verify_rejected("{}", "bad_string_field")?
+    verify_rejected("{\"protocol\":\"x\"}", "bad_protocol")?
+    verify_rejected("{\"protocol\":\"${"x".repeat(65)}\"}", "string_budget")?
+    verify_rejected("{\"protocol\":\"$PROTOCOL\",\"op\":\"${"x".repeat(65)}\"}", "string_budget")?
+    verify_rejected("{\"protocol\":\"$PROTOCOL\",\"op\":1}", "bad_string_field")?
+    verify_rejected("{\"protocol\":\"$PROTOCOL\",\"op\":\"x\"}", "unsupported_op")?
+    verify_rejected("{\"protocol\":\"$PROTOCOL\",\"op\":\"analyze_gate0_case\"}", "bad_request_keys")?
+    verify_rejected("{\"protocol\":\"$PROTOCOL\",\"op\":\"render_gate0_markdown\"}", "bad_request_keys")?
+    verify_rejected("{\"a\":1,\"a\":2}", "json_duplicate_key")?
+}
+
+test "every nested object keeps its exact keys and its own payload reason" {
+    let changes: Vec<(str, str, str)> = [
+        ("\"filename\":\"a.pbip\"", "\"name\":\"a.pbip\"", "bad_request_keys"),
+        ("\"sha256\":\"ab\",", "", "bad_request_keys"),
+        ("\"key\":\"k\",", "", "bad_request_keys"),
+        ("\"folder\":\"p2\",", "", "bad_request_keys"),
+        ("\"class\":\"c\"", "\"class\":\"c\",\"more\":1", "bad_request_keys"),
+        ("\"manifest\":{\"readable\":true,", "\"manifest\":{", "bad_request_keys"),
+        ("\"pbip_files\":[", "\"pbip_files\":[1,", "bad_text_file_payload"),
+        ("\"tmdl_files\":[", "\"tmdl_files\":[null,", "bad_text_file_payload"),
+        ("\"report_candidates\":[", "\"report_candidates\":[[],", "bad_report_candidate_payload"),
+        ("\"pages\":[", "\"pages\":[1,", "bad_page_payload"),
+        ("\"filterOccurrences\":[", "\"filterOccurrences\":[1,", "bad_filter_occurrence_payload"),
+        ("\"source\":$SOURCE", "\"source\":[]", "bad_source_payload"),
+    ]
+    for (from, to, reason) in changes { verify_changed(from, to, reason)? }
+    let at = good().find("\"manifest\":{") catch { std.NotFound { .. } => 0 }
+    verify_rejected("${good()[..at]}\"manifest\":1}", "bad_manifest_payload")?
+}
+
+test "a field of another type is rejected with the reason of its type" {
+    let changes: Vec<(str, str, str)> = [
+        ("\"source_file\":\"s\"", "\"source_file\":1", "bad_string_field"),
+        ("\"worksheetNames\":[\"W\"]", "\"worksheetNames\":[1]", "bad_string_field"),
+        ("\"worksheetNames\":[\"W\"]", "\"worksheetNames\":\"W\"", "bad_array_field"),
+        ("\"worksheetCount\":1", "\"worksheetCount\":1.0", "bad_int_field"),
+        ("\"worksheetCount\":1", "\"worksheetCount\":-1", "bad_int_field"),
+        ("\"worksheetCount\":1", "\"worksheetCount\":18446744073709551616", "bad_int_field"),
+        ("\"worksheetCount\":1", "\"worksheetCount\":true", "bad_int_field"),
+        ("{\"z\":1,\"a\":2}", "{\"z\":\"1\"}", "bad_int_field"),
+        ("{\"z\":1,\"a\":2}", "[]", "bad_object_field"),
+        ("{\"R\":\"k\"}", "[]", "bad_object_field"),
+        ("{\"R\":\"k\"}", "{\"R\":1}", "bad_string_field"),
+        ("\"pages_dir_exists\":true", "\"pages_dir_exists\":1", "bad_bool_field"),
+        ("\"visuals_dir_exists\":true", "\"visuals_dir_exists\":null", "bad_bool_field"),
+        ("\"pbip_files\":[", "\"pbip_files\":{},\"x\":[", "bad_request_keys"),
+    ]
+    for (from, to, reason) in changes { verify_changed(from, to, reason)? }
+}
+
+test "the first wrong field in reading order decides the reason" {
+    let both = swap(swap(good(), "\"source_file\":\"s\"", "\"source_file\":1"), "\"tmdl_files\":[", "\"tmdl_files\":[1,")
+    verify_rejected(both, "bad_text_file_payload")?
+    let nested = swap(swap(good(), "\"sha256\":\"ab\"", "\"sha256\":1"), "\"filterOccurrences\":[", "\"filterOccurrences\":[1,")
+    verify_rejected(nested, "bad_filter_occurrence_payload")?
+}
+
+test "sizes above the budgets are rejected" {
+    let many = "1,".repeat(MAX_ITEMS)
+    verify_rejected(rendering("${many}1"), "item_budget")?
+    verify_rejected(rendering("${many[..many.len() - 1]}"), "bad_render_case_payload")?
+    verify_rejected("${"[".repeat(65)}${"]".repeat(65)}", "json_depth_budget")?
+    verify_rejected(" ".repeat(MAX_INPUT_BYTES + 1), "input_budget")?
+}
+
+test "a rendered report escapes cells and keeps the column order" {
+    let text = rendering(ROW)
+    verify_part(text, "\\n| a\\\\|b c | 1 | 2 | 10/3 | 7 | 11/4 | 12 | 13 | 18446744073709551615/5 | 8 | 6/9 |\\n\\n## Brechas explícitas\\n\\n### `a\\\\|b c`\\n\\n- `page` — `x\\\\|y`: r r (evidencia: `e`).\\n\\n## Reproducción")?
+    let empty = swap(text, "{\"category\":\"page\",\"sourceItem\":\"x|y\",\"reason\":\"r\\nr\",\"evidence\":\"e\"}", "")
+    verify_part(empty, "\\n\\n- Sin omisiones explícitas en los artefactos inventariados.\\n\\n## Reproducción")?
+    verify_part(text, "mediante un oracle semántico.\\n\"}")?
+}
+
+test "a render row outside the contract is rejected" {
+    verify_rejected(rendering("1"), "bad_render_case_payload")?
+    verify_rejected(rendering(swap(ROW, "\"slicerCount\":8,", "")), "bad_request_keys")?
+    verify_rejected(rendering(swap(ROW, "\"slicerCount\":8", "\"slicerCount\":null")), "bad_int_field")?
+    verify_rejected(rendering(swap(ROW, "\"omissions\":[", "\"omissions\":[1,")), "bad_omission_payload")?
+    verify_rejected(rendering(swap(ROW, "\"evidence\":\"e\"", "\"evidence\":2")), "bad_string_field")?
+    verify_rejected(rendering(swap(ROW, "\"category\":\"page\",", "")), "bad_request_keys")?
+}

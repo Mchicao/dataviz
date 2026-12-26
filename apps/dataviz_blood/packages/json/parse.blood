@@ -1,0 +1,404 @@
+namespace dv.json
+
+priv const FLOAT_SLACK: u64 = 128
+priv const SCANNED_KEYS: u64 = 16
+
+@derive(Copy)
+pub struct Limits {
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_string: u64
+    pub max_number_len: u64
+}
+
+pub enum BigInt {
+    AsF64
+    Reject { reason: str }
+}
+
+pub enum NegativeZero {
+    Float
+    Integer
+    Reject { reason: str }
+}
+
+@derive(Copy, Eq)
+pub enum Numbers {
+    Normalized
+    Text
+    CheckedText
+    SignedExponent
+}
+
+@derive(Copy, Eq)
+pub enum Duplicates {
+    Reject
+    LastWins
+}
+
+pub struct Policy {
+    pub big_int: BigInt
+    pub negative_zero: NegativeZero
+    pub non_finite: str
+    pub numbers: Numbers = .Normalized
+    pub duplicates: Duplicates = .Reject
+    pub max_int_digits: u64 = 0
+    pub max_items: u64 = 0
+}
+
+pub struct ParseError {
+    pub reason: str
+}
+
+pub fn Policy.standard() -> Policy {
+    Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number" }
+}
+
+priv struct Frame {
+    is_object: bool
+    keys: buf<str>
+    values: buf<std.json.Value>
+    seen: std.BTreeMap<str, u64>
+    pending: str
+}
+
+@derive(Copy, Eq)
+priv enum State {
+    Value
+    ValueOrEnd
+    KeyOrEnd
+    Key
+    CommaOrEnd
+}
+
+priv fn bad(reason: str) -> ParseError { ParseError { reason: reason.clone() } }
+
+priv fn skip_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '\n' || bytes[pos] == '\r') {
+        pos += 1
+    }
+}
+
+priv fn peek(bytes: [u8], pos: u64) -> u8 fails { ParseError } {
+    if pos >= bytes.len() { fail bad("json_truncated") }
+    bytes[pos]
+}
+
+priv fn hex4(bytes: [u8], mut pos: u64) -> u32 fails { ParseError } {
+    if pos + 4 > bytes.len() { fail bad("json_truncated") }
+    let value: u32 = 0
+    for i in 0..4u64 {
+        let c = bytes[pos + i]
+        let digit: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail bad("json_bad_escape")
+        }
+        value = value * 16 + digit.to_u32()
+    }
+    pos += 4
+    value
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+priv fn unicode_escape(bytes: [u8], mut pos: u64) -> u32 fails { ParseError } {
+    let first = hex4(bytes, mut pos)?
+    if first >= 0xdc00 && first < 0xe000 { fail bad("json_lone_surrogate") }
+    if first < 0xd800 || first >= 0xe000 { return first }
+    if pos + 2 > bytes.len() || bytes[pos] != '\\' || bytes[pos + 1] != 'u' {
+        fail bad("json_lone_surrogate")
+    }
+    pos += 2
+    let second = hex4(bytes, mut pos)?
+    if second < 0xdc00 || second >= 0xe000 { fail bad("json_lone_surrogate") }
+    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+}
+
+priv fn string(bytes: [u8], mut pos: u64, limits: Limits) -> str fails { ParseError } {
+    pos += 1
+    let opened = pos
+    while pos < bytes.len() && bytes[pos] != '"' && bytes[pos] != '\\' && bytes[pos] >= 0x20 { pos += 1 }
+    if pos < bytes.len() && bytes[pos] == '"' {
+        if pos - opened > limits.max_string { fail bad("json_string_budget") }
+        let whole = std.bytes.to_str(bytes[opened..pos]) catch { std.Malformed { .. } => fail bad("json_utf8") }
+        pos += 1
+        return whole
+    }
+    pos = opened
+    let out = std.bytes.Bytes.new()
+    loop {
+        let start = pos
+        while pos < bytes.len() && bytes[pos] != '"' && bytes[pos] != '\\' && bytes[pos] >= 0x20 {
+            pos += 1
+        }
+        out.push_bytes(bytes[start..pos])
+        if out.len() > limits.max_string { fail bad("json_string_budget") }
+        let c = peek(bytes, pos)?
+        if c == '"' {
+            pos += 1
+            return out.to_str() catch { std.Malformed { .. } => fail bad("json_utf8") }
+        }
+        if c != '\\' { fail bad("json_control_character") }
+        pos += 1
+        let escape = peek(bytes, pos)?
+        pos += 1
+        match escape {
+            '"' => out.push_byte('"'),
+            '\\' => out.push_byte('\\'),
+            '/' => out.push_byte('/'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => push_scalar(mut out, unicode_escape(bytes, mut pos)?),
+            _ => fail bad("json_bad_escape"),
+        }
+        if out.len() > limits.max_string { fail bad("json_string_budget") }
+    }
+}
+
+priv fn digits(bytes: [u8], mut pos: u64) fails { ParseError } {
+    let start = pos
+    while pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' { pos += 1 }
+    if pos == start { fail bad("json_bad_number") }
+}
+
+priv fn float(text: str, policy: Policy) -> std.json.Value fails { ParseError } {
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail bad("json_bad_number") }
+    if !std.f64.is_finite(value) { fail bad(policy.non_finite) }
+    std.json.Value.from_f64(value)
+}
+
+priv fn integer(text: str, policy: Policy) -> std.json.Value fails { ParseError } {
+    if text == "-0" {
+        return match policy.negative_zero {
+            .Float => float(text, policy)?,
+            .Integer => std.json.Value.from_u64(0),
+            .Reject(reason) => fail bad(reason),
+        }
+    }
+    if text.starts_with("-") {
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        if parsed is .Some(value) { return std.json.Value.from_i64(value) }
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(text)
+        if parsed is .Some(value) { return std.json.Value.from_u64(value) }
+    }
+    let number = float(text, policy)?
+    match policy.big_int {
+        .AsF64 => number,
+        .Reject(reason) => fail bad(reason),
+    }
+}
+
+priv fn signed_exponent(number: str) -> str {
+    for i in 0..number.len() {
+        let b = number.byte(i)
+        if b != 'e' && b != 'E' { continue }
+        let rest = number[i + 1..].clone()
+        let sign = if rest.starts_with("-") || rest.starts_with("+") { "" } else { "+" }
+        return "${number[0..i]}e$sign$rest"
+    }
+    number.clone()
+}
+
+priv fn number(bytes: [u8], mut pos: u64, limits: Limits, policy: Policy) -> std.json.Value fails { ParseError } {
+    let start = pos
+    if peek(bytes, pos)? == '-' { pos += 1 }
+    let lead = peek(bytes, pos)?
+    if lead == '0' {
+        pos += 1
+    } else if lead >= '1' && lead <= '9' {
+        digits(bytes, mut pos)?
+    } else {
+        fail bad("json_bad_number")
+    }
+    let integer_end = pos
+    if pos < bytes.len() && bytes[pos] == '.' {
+        pos += 1
+        digits(bytes, mut pos)?
+    }
+    if pos < bytes.len() && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        digits(bytes, mut pos)?
+    }
+    if pos - start > limits.max_number_len { fail bad("json_number_budget") }
+    let text = std.bytes.to_str(bytes[start..pos]) catch { std.Malformed { .. } => fail bad("json_utf8") }
+    let is_float = pos != integer_end
+    if policy.max_int_digits > 0 {
+        let sign: u64 = if !is_float && text.starts_with("-") { 1 } else { 0 }
+        let slack: u64 = if is_float { FLOAT_SLACK } else { 0 }
+        if text.len() - sign > policy.max_int_digits + slack { fail bad("json_number_budget") }
+    }
+    if policy.numbers == Numbers.SignedExponent {
+        return .Number { value: std.json.Number { text: if is_float { signed_exponent(text) } else { text } } }
+    }
+    if policy.numbers == Numbers.CheckedText && is_float { let _ = float(text, policy)? }
+    if policy.numbers == Numbers.Text || (policy.numbers == Numbers.CheckedText && text != "-0") {
+        return .Number { value: std.json.Number { text } }
+    }
+    if is_float { float(text, policy)? } else { integer(text, policy)? }
+}
+
+priv fn literal(bytes: [u8], mut pos: u64, word: str) fails { ParseError } {
+    let end = pos + word.len()
+    if end > bytes.len() || !std.slice.eq(bytes[pos..end], word) { fail bad("json_bad_literal") }
+    pos = end
+}
+
+priv fn frame(is_object: bool) -> Frame {
+    Frame { is_object, keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>(), seen: std.BTreeMap.new<str, u64>(), pending: "" }
+}
+
+priv fn close(move f: Frame) -> std.json.Value {
+    if f.is_object { .Object { keys: f.keys, values: f.values } } else { .List { items: f.values } }
+}
+
+priv fn pop(mut stack: Vec<Frame>) -> std.json.Value fails { ParseError } {
+    let top = stack.pop() catch { NotFound { .. } => fail bad("json_internal") }
+    close(move top)
+}
+
+priv fn known_key(f: Frame, key: str) -> Option<u64> {
+    if f.keys.len() > SCANNED_KEYS { return f.seen.get_cloned(key) }
+    for i in 0..f.keys.len() {
+        if f.keys.get(i) == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remember_key(mut f: Frame, key: str) {
+    if f.keys.len() < SCANNED_KEYS { return }
+    if f.keys.len() == SCANNED_KEYS {
+        for i in 0..SCANNED_KEYS { f.seen.insert(f.keys.get(i).clone(), i) }
+    }
+    f.seen.insert(key.clone(), f.keys.len())
+}
+
+priv fn deliver(mut f: Frame, move value: std.json.Value, policy: Policy) fails { ParseError } {
+    if policy.max_items > 0 && f.values.len() >= policy.max_items { fail bad("json_collection_budget") }
+    if f.is_object {
+        let key = std.mem.take(mut f.pending)
+        if known_key(f, key) is .Some(index) {
+            if policy.duplicates == Duplicates.Reject { fail bad("json_duplicate_key") }
+            f.values.set(index, move value)
+            return
+        }
+        remember_key(mut f, key)
+        f.keys.push(move key)
+    }
+    f.values.push(move value)
+}
+
+pub fn parse(bytes: [u8], limits: Limits) -> std.json.Value fails { ParseError } {
+    parse_with(bytes, limits, Policy.standard())?
+}
+
+pub fn parse_with(bytes: [u8], limits: Limits, policy: Policy) -> std.json.Value fails { ParseError } {
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => fail bad("json_utf8") }
+    let pos: u64 = 0
+    let stack: Vec<Frame> = []
+    let state = State.Value
+    let count: u64 = 0
+    loop {
+        skip_ws(bytes, mut pos)
+        let c = peek(bytes, pos)?
+        let produced: Option<std.json.Value> = .None
+        match state {
+            .Value | .ValueOrEnd => {
+                if state == State.ValueOrEnd && c == ']' {
+                    pos += 1
+                    produced = .Some(pop(mut stack)?)
+                } else {
+                    count += 1
+                    if count > limits.max_nodes { fail bad("json_node_budget") }
+                    if c == '{' || c == '[' {
+                        if stack.len() >= limits.max_depth { fail bad("json_depth_budget") }
+                        pos += 1
+                        stack.push(frame(c == '{'))
+                        state = if c == '{' { State.KeyOrEnd } else { State.ValueOrEnd }
+                    } else if c == '"' {
+                        produced = .Some(.Str { value: string(bytes, mut pos, limits)? })
+                    } else if c == 't' {
+                        literal(bytes, mut pos, "true")?
+                        produced = .Some(.Bool { value: true })
+                    } else if c == 'f' {
+                        literal(bytes, mut pos, "false")?
+                        produced = .Some(.Bool { value: false })
+                    } else if c == 'n' {
+                        literal(bytes, mut pos, "null")?
+                        produced = .Some(.Null)
+                    } else if c == '-' || (c >= '0' && c <= '9') {
+                        produced = .Some(number(bytes, mut pos, limits, policy)?)
+                    } else {
+                        fail bad("json_unexpected_token")
+                    }
+                }
+            }
+            .KeyOrEnd | .Key => {
+                if state == State.KeyOrEnd && c == '}' {
+                    pos += 1
+                    produced = .Some(pop(mut stack)?)
+                } else if c == '"' {
+                    let key = string(bytes, mut pos, limits)?
+                    skip_ws(bytes, mut pos)
+                    if peek(bytes, pos)? != ':' { fail bad("json_unexpected_token") }
+                    pos += 1
+                    let top = stack.len() - 1
+                    stack[top].pending = move key
+                    state = State.Value
+                } else {
+                    fail bad("json_unexpected_token")
+                }
+            }
+            .CommaOrEnd => {
+                let is_object = stack[stack.len() - 1].is_object
+                if c == ',' {
+                    pos += 1
+                    state = if is_object { State.Key } else { State.Value }
+                } else if (c == ']' && !is_object) || (c == '}' && is_object) {
+                    pos += 1
+                    produced = .Some(pop(mut stack)?)
+                } else {
+                    fail bad("json_unexpected_token")
+                }
+            }
+        }
+        match move produced {
+            .None => {}
+            .Some(value) => {
+                if stack.is_empty() {
+                    skip_ws(bytes, mut pos)
+                    if pos != bytes.len() { fail bad("json_trailing_data") }
+                    return value
+                }
+                let top = stack.len() - 1
+                deliver(mut stack[top], move value, policy)?
+                state = State.CommaOrEnd
+            }
+        }
+    }
+}

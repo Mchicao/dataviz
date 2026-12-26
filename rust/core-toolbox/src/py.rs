@@ -1,23 +1,13 @@
 use crate::args::Failure;
-pub use dataviz_pycompat::{
-    is_alnum, is_digit, is_space, parse_float, splitlines, strip, strip_brackets, truthy,
-};
-use dataviz_pycompat::{number_text, scalar_text};
+use dataviz_pycompat::number_text;
+pub use dataviz_pycompat::{parse_float, splitlines, strip, strip_brackets};
 use serde_json::{Number, Value};
-
-pub fn char_len(text: &str) -> usize {
-    text.chars().count()
-}
 
 pub fn prefix(text: &str, count: usize) -> &str {
     match text.char_indices().nth(count) {
         Some((index, _)) => &text[..index],
         None => text,
     }
-}
-
-pub fn str_of(value: &Value) -> Result<String, Failure> {
-    scalar_text(value).ok_or(Failure::Reject("unsupported_value"))
 }
 
 pub fn finite(value: f64) -> Result<Value, Failure> {

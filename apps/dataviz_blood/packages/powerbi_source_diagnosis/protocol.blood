@@ -1,0 +1,135 @@
+namespace dv.powerbi_source_diagnosis
+
+pub const PROTOCOL: str = "dataviz.powerbi_source_diagnosis.v1"
+pub const MAX_BYTES: u64 = 8388608
+pub const MAX_NODES: u64 = 100000
+pub const MAX_NODE_DEPTH: u64 = 128
+pub const MAX_STRING: u64 = 2097152
+pub const MAX_ENTRIES: u64 = 100000
+priv const MAX_JSON_DEPTH: u64 = 127
+
+priv struct Failure {
+    code: str
+}
+
+priv struct Walk {
+    nodes: u64
+    entries: buf<std.json.Value>
+}
+
+priv fn failure(code: str) -> Failure { Failure { code: code.clone() } }
+
+priv fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn required_text(request: std.json.Value, key: str) -> str fails { Failure } {
+    text_member(request, key) ?? { fail failure("malformed_input") }
+}
+
+priv fn attribute(node: std.json.Value, key: str) -> str {
+    let .Some(attributes) = node.get_view("attributes") else { return "" }
+    text_member(attributes, key) ?? ""
+}
+
+priv fn block_kind(node: std.json.Value) -> str {
+    let .Some(attributes) = node.get_view("attributes") else { return "" }
+    let .Some(kind) = attributes.get_view("kind") else { return "" }
+    match kind {
+        .Str { value: text } => text.clone(),
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Number { value: number } => number.text.clone(),
+        .Null | .List { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn is_data_source_tag(tag: str) -> bool {
+    tag == "structured_data_source" || tag == "provider_data_source" || tag == "data_source"
+}
+
+priv fn collect_entries(
+    node: std.json.Value,
+    version: str,
+    depth: u64,
+    patterns: Patterns,
+    mut walk: Walk,
+) fails { Failure } {
+    walk.nodes += 1
+    if walk.nodes > MAX_NODES || walk.entries.len() > MAX_ENTRIES || depth > MAX_NODE_DEPTH { fail failure("input_limit") }
+    let tag = text_member(node, "origin_tag") ?? ""
+    let name = text_member(node, "name") ?? ""
+    if tag == "partition" {
+        let m_text = attribute(node, "source_expression")
+        if m_text.len() > MAX_STRING { fail failure("input_limit") }
+        let partition = Partition { name, table: attribute(node, "table"), source_kind: attribute(node, "source_kind"), m_text }
+        walk.entries.push(classify_partition(partition, version, patterns))
+    } else if (text_member(node, "kind") ?? "") == "unknown" && is_data_source_tag(tag) {
+        walk.entries.push(data_source_entry(name, tag, block_kind(node), version))
+    }
+    let .Some(.List { items }) = node.get_view("children") else { return }
+    for i in 0..items.len() { collect_entries(items.get(i), version, depth + 1, patterns, mut walk)? }
+}
+
+priv fn classify_request(request: std.json.Value, version: str, patterns: Patterns) -> buf<std.json.Value> fails { Failure } {
+    let partition = Partition {
+        name: required_text(request, "name")?,
+        table: required_text(request, "table")?,
+        source_kind: required_text(request, "source_kind")?,
+        m_text: required_text(request, "m_text")?,
+    }
+    if partition.name.len() > MAX_STRING || partition.table.len() > MAX_STRING || partition.source_kind.len() > MAX_STRING
+        || partition.m_text.len() > MAX_STRING {
+        fail failure("input_limit")
+    }
+    let out = std.buf.new<std.json.Value>()
+    out.push(classify_partition(partition, version, patterns))
+    out
+}
+
+priv fn diagnose_request(request: std.json.Value, version: str, patterns: Patterns) -> buf<std.json.Value> fails { Failure } {
+    let .Some(root) = request.get_view("root") else { fail failure("malformed_input") }
+    if !root.is_object() { fail failure("malformed_input") }
+    let walk = Walk { nodes: 0, entries: std.buf.new<std.json.Value>() }
+    collect_entries(root, version, 0, patterns, mut walk)?
+    walk.entries
+}
+
+priv fn execute(input: [u8]) -> buf<std.json.Value> fails { Failure } {
+    if input.len() > MAX_BYTES { fail failure("input_limit") }
+    let limits = dv.json.Limits { max_depth: MAX_JSON_DEPTH, max_nodes: MAX_BYTES, max_string: MAX_BYTES, max_number_len: MAX_BYTES }
+    let policy = dv.json.Policy {
+        big_int: .AsF64,
+        negative_zero: .Float,
+        non_finite: "json_bad_number",
+        duplicates: .LastWins,
+    }
+    let request = dv.json.parse_with(input, limits, policy) catch {
+        dv.json.ParseError { .. } => fail failure("malformed_input"),
+    }
+    if (text_member(request, "protocol") ?? "") != PROTOCOL { fail failure("malformed_input") }
+    let version = required_text(request, "connector_schema_version")?
+    if version.len() > MAX_STRING { fail failure("malformed_input") }
+    let op = text_member(request, "op") ?? ""
+    if op != "classify_partition" && op != "diagnose_sources" { fail failure("malformed_input") }
+    let patterns = compile_patterns() catch { regex.Refused { .. } => fail failure("invalid_input") }
+    if op == "classify_partition" { classify_request(request, version, patterns)? } else { diagnose_request(request, version, patterns)? }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = std.json.object()
+    response.push("protocol", text_value(PROTOCOL))
+    try {
+        let entries = execute(input)?
+        response.push("status", text_value("ok"))
+        response.push("entries", .List { items: entries })
+    } catch {
+        Failure { code } => {
+            response.push("status", text_value("error"))
+            response.push("code", text_value(code))
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(response.finish().encode())
+    out
+}

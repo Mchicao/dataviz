@@ -1,0 +1,251 @@
+namespace dv.data_prep
+
+pub const MAX_NAME_CHARS: u64 = 128
+pub const MAX_DECIMAL_PRECISION: u64 = 38
+
+@derive(Copy, Eq)
+pub struct ColumnType {
+    physical: PhysicalType
+    nullable: bool
+    precision: Option<u8>
+    scale: Option<u8>
+}
+
+priv struct Parts {
+    negative: bool
+    integer: str
+    fraction: str
+}
+
+priv enum Typed {
+    Text { value: str }
+    Int { value: i64 }
+    Decimal { value: Parts }
+    Bool { value: bool }
+}
+
+@derive(Copy)
+priv struct Inference {
+    boolean: bool
+    int64: bool
+    date: bool
+    decimal: bool
+    digits: u64
+    scale: u64
+}
+
+priv fn simple_type(physical: PhysicalType, nullable: bool) -> ColumnType {
+    ColumnType { physical, nullable, precision: .None, scale: .None }
+}
+
+priv fn string_type() -> ColumnType { simple_type(.String, true) }
+
+priv fn is_numeric(ty: ColumnType) -> bool { ty.physical == .Int64 || ty.physical == .Decimal }
+
+priv fn same_domain(a: ColumnType, b: ColumnType) -> bool {
+    a.physical == b.physical && a.precision == b.precision && a.scale == b.scale
+}
+
+priv fn trim_space(content: str) -> str {
+    let start: u64 = 0
+    while start < content.len() {
+        let decoded = std.text.decode_char(content, start)
+        if !std.text.is_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    let end = content.len()
+    while end > start {
+        let before = std.text.char_start_before(content, end)
+        if !std.text.is_whitespace(std.text.decode_char(content, before).c) { break }
+        end = before
+    }
+    content[start..end].clone()
+}
+
+priv fn has_control(content: str) -> bool {
+    for i in 0..content.len() {
+        let c = content.byte(i)
+        if c < 32 || c == 127 { return true }
+        if c == 0xc2 && i + 1 < content.len() && content.byte(i + 1) < 0xa0 { return true }
+    }
+    false
+}
+
+pub fn valid_name(name: str) -> bool {
+    !trim_space(name).is_empty() && name.char_count() <= MAX_NAME_CHARS && !has_control(name)
+}
+
+priv fn all_digits(content: str) -> bool {
+    for i in 0..content.len() {
+        if !std.text.is_ascii_digit(content.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn parse_int64(content: str) -> Option<i64> {
+    let trimmed = trim_space(content)
+    let digits = if trimmed.starts_with("-") { trimmed[1..] } else { trimmed }
+    if digits.is_empty() || !all_digits(digits) { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(trimmed)
+    parsed
+}
+
+pub fn parse_boolean(content: str) -> Option<bool> {
+    let trimmed = trim_space(content)
+    if trimmed.eq_ignore_ascii_case("true") { return .Some(true) }
+    if trimmed.eq_ignore_ascii_case("false") { return .Some(false) }
+    .None
+}
+
+priv fn small_number(content: str) -> u64 {
+    let total: u64 = 0
+    for i in 0..content.len() { total = total * 10 + (content.byte(i) - '0').to_u64() }
+    total
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+pub fn parse_date(content: str) -> Option<str> {
+    let trimmed = trim_space(content)
+    if trimmed.len() != 10 || trimmed.byte(4) != '-' || trimmed.byte(7) != '-' { return .None }
+    for i in 0..10u64 {
+        if i != 4 && i != 7 && !std.text.is_ascii_digit(trimmed.byte(i)) { return .None }
+    }
+    let year = small_number(trimmed[0..4])
+    let month = small_number(trimmed[5..7])
+    let day = small_number(trimmed[8..10])
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > days_in_month(year, month) { return .None }
+    .Some(trimmed)
+}
+
+priv fn trim_zeros_start(content: str) -> str {
+    let start: u64 = 0
+    while start < content.len() && content.byte(start) == '0' { start += 1 }
+    content[start..]
+}
+
+priv fn trim_zeros_end(content: str) -> str {
+    let end = content.len()
+    while end > 0 && content.byte(end - 1) == '0' { end -= 1 }
+    content[..end]
+}
+
+priv fn parse_parts(content: str) -> Option<Parts> {
+    let trimmed = trim_space(content)
+    let negative = trimmed.starts_with("-")
+    let body = if negative || trimmed.starts_with("+") { trimmed[1..] } else { trimmed[..] }
+    let point = body.find(".") ?? body.len()
+    let integer = body[..point]
+    let fraction = if point < body.len() { body[point + 1..] } else { body[point..] }
+    if (integer.is_empty() && fraction.is_empty()) || !all_digits(integer) || !all_digits(fraction) { return .None }
+    let whole = trim_zeros_start(integer)
+    let part = trim_zeros_end(fraction)
+    .Some(Parts { negative: negative && !(whole.is_empty() && part.is_empty()), integer: whole.clone(), fraction: part.clone() })
+}
+
+priv fn canonical_decimal(content: str, precision: u64, scale: u64) -> Option<str> {
+    let parts = parse_parts(content)?
+    if scale > precision || parts.fraction.len() > scale || parts.integer.len() > precision - scale { return .None }
+    let out = if parts.negative { "-" } else { "" }
+    out.push(if parts.integer.is_empty() { "0" } else { parts.integer.clone() })
+    if scale > 0 { out.push(".${parts.fraction}${"0".repeat(scale - parts.fraction.len())}") }
+    .Some(out)
+}
+
+pub fn canonicalize(content: str, ty: ColumnType) -> Option<str> {
+    match ty.physical {
+        .String => .Some(content.clone()),
+        .Int64 => .Some("${parse_int64(content)?}"),
+        .Decimal => canonical_decimal(content, (ty.precision?).to_u64(), (ty.scale?).to_u64()),
+        .Date => parse_date(content),
+        .Boolean => .Some(if parse_boolean(content)? { "true" } else { "false" }),
+    }
+}
+
+priv fn compare_magnitude(left: Parts, right: Parts) -> std.Ordering {
+    let size = std.Ord.cmp(left.integer.len(), right.integer.len())
+    if !(size is .Equal) { return size }
+    let whole = std.text.cmp(left.integer, right.integer)
+    if whole is .Equal { std.text.cmp(left.fraction, right.fraction) } else { whole }
+}
+
+priv fn compare_decimal(left: Parts, right: Parts) -> std.Ordering {
+    if left.negative != right.negative { return if right.negative { .Greater } else { .Less } }
+    if left.negative { compare_magnitude(right, left) } else { compare_magnitude(left, right) }
+}
+
+priv fn typed_value(content: str, physical: PhysicalType) -> Option<Typed> {
+    match physical {
+        .String => .Some(.Text { value: content.clone() }),
+        .Date => .Some(.Text { value: parse_date(content)? }),
+        .Int64 => .Some(.Int { value: parse_int64(content)? }),
+        .Decimal => .Some(.Decimal { value: parse_parts(content)? }),
+        .Boolean => .Some(.Bool { value: parse_boolean(content)? }),
+    }
+}
+
+priv fn compare_typed(left: Typed, right: Typed) -> std.Ordering {
+    if left is .Text { value: a } && right is .Text { value: b } { return std.text.cmp(a, b) }
+    if left is .Int { value: a } && right is .Int { value: b } { return std.Ord.cmp(a, b) }
+    if left is .Decimal { value: a } && right is .Decimal { value: b } { return compare_decimal(a, b) }
+    if left is .Bool { value: a } && right is .Bool { value: b } {
+        if a == b { return .Equal }
+        return if a { .Greater } else { .Less }
+    }
+    .Equal
+}
+
+priv fn plain_shape(content: str) -> Option<(u64, u64)> {
+    let body = if content.starts_with("-") { content[1..] } else { content }
+    let point = body.find(".") ?? body.len()
+    if point + 1 == body.len() { return .None }
+    let integer = body[..point]
+    let fraction = if point < body.len() { body[point + 1..] } else { body[point..] }
+    if integer.is_empty() || !all_digits(integer) || !all_digits(fraction) { return .None }
+    if integer.len() > 1 && integer.starts_with("0") { return .None }
+    .Some((if integer == "0" { 0 } else { integer.len() }, fraction.len()))
+}
+
+priv fn observe(mut seen: Inference, content: str) {
+    let trimmed = trim_space(content)
+    seen.boolean = seen.boolean && parse_boolean(trimmed).is_some()
+    seen.int64 = seen.int64 && parse_int64(trimmed) is .Some(value) && "$value" == trimmed
+    seen.date = seen.date && parse_date(trimmed).is_some()
+    if !seen.decimal { return }
+    if plain_shape(trimmed) is .Some((digits, scale)) {
+        seen.digits = std.num.max(seen.digits, digits)
+        seen.scale = std.num.max(seen.scale, scale)
+    } else {
+        seen.decimal = false
+    }
+}
+
+priv fn infer_type(table: Table, index: u64) -> ColumnType {
+    let seen = Inference { boolean: true, int64: true, date: true, decimal: true, digits: 0, scale: 0 }
+    let any = false
+    for row in table.rows {
+        if row[index] is .Some(content) {
+            any = true
+            observe(mut seen, content)
+            if !seen.boolean && !seen.int64 && !seen.date && !seen.decimal { break }
+        }
+    }
+    if !any { return string_type() }
+    if seen.boolean { return simple_type(.Boolean, true) }
+    if seen.int64 { return simple_type(.Int64, true) }
+    if seen.date { return simple_type(.Date, true) }
+    let precision = std.num.max(seen.digits + seen.scale, 1)
+    if !seen.decimal || precision > MAX_DECIMAL_PRECISION { return string_type() }
+    ColumnType {
+        physical: .Decimal,
+        nullable: true,
+        precision: .Some(precision.to_u8()),
+        scale: .Some(seen.scale.to_u8()),
+    }
+}

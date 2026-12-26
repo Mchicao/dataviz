@@ -1,0 +1,164 @@
+namespace dv.service_insight
+
+priv struct KnowledgeState {
+    assets: std.BTreeMap<str, KnowledgeAsset>
+    metric: std.json.Value
+}
+
+priv shareable service KnowledgeFixture {
+    fn add(asset: KnowledgeAsset);
+    fn set_metric(metric: std.json.Value);
+}
+
+priv layer MemoryKnowledge: KnowledgeRecords, KnowledgeFixture {
+    let state: std.sync.Mutex<KnowledgeState> = std.sync.Mutex.new(KnowledgeState { assets: std.BTreeMap.new<str, KnowledgeAsset>(), metric: .Null })
+
+    fn add(asset: KnowledgeAsset) { state.with { mut held => { held.assets.insert(asset.asset_id.clone(), asset.clone()) } } }
+    fn set_metric(metric: std.json.Value) { state.with { mut held => { held.metric = metric.clone() } } }
+
+    fn get_asset(tenant_id: str, asset_id: str) -> Option<KnowledgeAsset> fails { dv.service_core.ServiceError } {
+        let found: Option<KnowledgeAsset> = .None
+        state.with { mut held => { found = held.assets.get_cloned(asset_id) } }
+        found
+    }
+    fn get_asset_version_ref(tenant_id: str, asset_id: str) -> Option<str> fails { dv.service_core.ServiceError } {
+        if asset_id.starts_with("0") { .Some("local-version") } else { .None }
+    }
+    fn list_assets(tenant_id: str, asset_kind: Option<AssetKind>, limit: u64, offset: u64) -> AssetPage fails { dv.service_core.ServiceError } {
+        let matches: Vec<KnowledgeAsset> = []
+        state.with { mut held =>
+            for id in held.assets.keys_cloned() {
+                if held.assets.get_cloned(id) is .Some(asset) && asset.state != AssetState.Deleted && (asset_kind.is_none() || asset_kind == Option.Some(asset.asset_kind)) {
+                    matches.push(asset.clone())
+                }
+            }
+        }
+        let items: Vec<KnowledgeAsset> = []
+        for i in offset..std.num.min<u64>(offset + limit, matches.len()) { items.push(matches[i].clone()) }
+        AssetPage { items, has_more: offset + limit < matches.len() }
+    }
+    fn describe_metric(tenant_id: str, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let found: std.json.Value = .Null
+        state.with { mut held => { found = held.metric.clone() } }
+        if metric_id != "m1" { fail bad_request("metric not found in tenant") }
+        found
+    }
+}
+
+priv layer LocalVersions: VersionAuthority {
+    fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError } {
+        if version_id != "local-version" { fail dv.service_core.ServiceError.not_found("version", version_id) }
+        VersionRecord { id: version_id.clone(), project_id: "project", version_number: 1, checksum: repeated("a", 64) }
+    }
+}
+
+priv fn dataset_asset(id: str, state: AssetState) -> KnowledgeAsset {
+    KnowledgeAsset {
+        asset_id: id.clone(), tenant_id: "tenant", asset_kind: .Dataset, natural_key: "postgres:public-orders", display_name: "Asset",
+        content_fingerprint: repeated("b", 64), origin_kind: "unknown", first_seen_at: fixed_now(), last_seen_at: fixed_now(), state, created_by: "user:alice",
+    }
+}
+
+priv fn numbered_id(index: u64) -> str {
+    let digits = "$index"
+    "00000000-0000-0000-0000-${repeated("0", 12 - digits.len())}$digits"
+}
+
+test "knowledge reads enforce their scope and cap the lineage" {
+    provide { std.sys.Clock.Test, MemoryGrants, MemoryKnowledge, LocalVersions } {
+        set_fixed_now()
+        let user = person("u1", [.Read])
+        let resource = project_scope_of(user)
+        let query = AssetQuery { asset_kind: .Some(.Dataset), limit: 10000, offset: 0 }
+        assert status_of(try list_knowledge_assets(user, resource, query, .None)) == 403
+        GrantSwitch.grant("u1", .Read)
+        let edges: Vec<std.json.Value> = []
+        for i in 0..MAX_LINEAGE_EDGES + 5 {
+            KnowledgeFixture.add(dataset_asset(numbered_id(i), .Active))
+            edges.push(with_member(with_member(empty_object(), "edge_id", text_value("e$i")), "from_asset_id", text_value(numbered_id(i))))
+        }
+        KnowledgeFixture.add(dataset_asset("10000000-0000-0000-0000-000000000001", .Deleted))
+        KnowledgeFixture.add(dataset_asset("20000000-0000-0000-0000-000000000001", .Active))
+        let page = list_knowledge_assets(user, resource, query, .None)?
+        assert member(page, "limit").encode() == "$MAX_LIST_LIMIT" && items_at(page, "items").len() == MAX_LIST_LIMIT && is_true_at(page, "has_more")
+        let rest = list_knowledge_assets(user, resource, AssetQuery { limit: 100, offset: 100 }, .None)?
+        assert items_at(rest, "items").len() == 5 && !is_true_at(rest, "has_more")
+        assert status_of(try get_knowledge_asset(user, resource, "20000000-0000-0000-0000-000000000001", .None)) == 404
+        assert status_of(try get_knowledge_asset(user, resource, numbered_id(0), .None)) == 200
+        assert status_of(try get_knowledge_asset(user, resource, " ", .None)) == 400
+
+        KnowledgeFixture.set_metric(with_member(parsed("{\"metric\":{\"metric_id\":\"m1\",\"canonical_version_id\":\"local-version\"}}")?, "used_by", list_value(edges)))
+        let metric = get_knowledge_metric(user, resource, "m1", .Some("project"))?
+        assert items_at(metric, "used_by").len() == MAX_LINEAGE_EDGES && is_true_at(metric, "lineage_truncated")
+        assert status_of(try get_knowledge_metric(user, resource, "m1", .Some("other"))) == 403
+        assert status_of(try get_knowledge_metric(user, resource, "m2", .Some("project"))) == 404
+        assert status_of(provide { VersionAuthority.Absent } { try list_knowledge_assets(user, resource, query, .None) }) == 403
+    }
+}
+
+test "a governed metric context is invalidated by any change" {
+    provide { std.sys.Clock.Test, MemoryGrants, MemoryKnowledge, LocalVersions, KnowledgeContext.GovernedMetric } {
+        set_fixed_now()
+        let user = person("u1", [.Read])
+        GrantSwitch.grant("u1", .Read)
+        KnowledgeFixture.set_metric(parsed("{\"metric\":{\"metric_id\":\"m1\",\"canonical_version_id\":\"local-version\",\"owner\":\"a\"},\"used_by\":[]}")?)
+        let context = KnowledgeContext.read_context(user, "project", AnalysisDecision { action: "knowledge", metric_id: .Some("m1") })?
+        assert text_of(context, "reference").starts_with("metric:") && !has(member(context, "payload"), "as_of")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000 })
+        KnowledgeContext.validate_context(user, "project", context)?
+        assert status_of(try KnowledgeContext.read_context(user, "project", AnalysisDecision { action: "knowledge", search: .Some("x") })) == 400
+        KnowledgeFixture.set_metric(parsed("{\"metric\":{\"metric_id\":\"m1\",\"canonical_version_id\":\"local-version\",\"owner\":\"b\"},\"used_by\":[]}")?)
+        assert status_of(try KnowledgeContext.validate_context(user, "project", context)) == 400
+    }
+}
+
+priv fn projected(declared: Option<str>) -> ProjectionPlan fails { dv.service_core.ServiceError } {
+    let semantic = parsed("{\"schema_version\":\"2.0.0\",\"name\":\"SalesModel\",\"description\":\"\",\"entities\":[{\"name\":\"Sales\",\"description\":\"Sales rows\",\"grain\":{\"fields\":[\"Market\"],\"description\":\"\"},\"hidden\":false,\"fields\":[{\"name\":\"Revenue\",\"data_type\":\"decimal\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Revenue\",\"expression\":null},{\"name\":\"Market\",\"data_type\":\"string\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Market\",\"expression\":null}]}],\"relationships\":[],\"metrics\":[{\"name\":\"TotalRevenue\",\"expression\":{\"kind\":\"agg\",\"value\":null,\"data_type\":null,\"name\":\"sum\",\"entity\":null,\"op\":null,\"distinct\":false,\"children\":[{\"kind\":\"field_ref\",\"value\":null,\"data_type\":null,\"name\":\"Revenue\",\"entity\":\"Sales\",\"op\":null,\"distinct\":false,\"children\":[]}]},\"entity\":\"Sales\",\"data_type\":\"decimal\",\"format_string\":\"\",\"description\":\"\",\"hidden\":false}],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}")?
+    let presentation = parsed("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"title\":\"Sales\",\"theme\":{\"font_family\":\"Inter\",\"font_size_pt\":11,\"primary_color\":\"#126ca8\",\"background_color\":\"#ffffff\",\"card_background_color\":\"#ffffff\",\"text_color\":\"#172536\",\"color_palette\":[],\"border_color\":\"#d0d7de\",\"border_width_px\":1,\"border_radius_px\":4,\"shadow_enabled\":false},\"pages\":[],\"metadata\":{}}")?
+    let interaction = parsed("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"global_filters\":[],\"pages\":[],\"metadata\":{}}")?
+    let checksum = publication_version_checksum(semantic, presentation, interaction)?
+    resolve_projection_plan(ProjectionInput {
+        semantic, presentation, interaction, declared_checksum: declared.clone() ?? checksum, tenant_id: "tenant-a", version_id: "v1", origin_kind: "tableau",
+        created_by: "user:author", owner: "user:owner", observed_at: fixed_now(),
+    })?
+}
+
+test "the projection plan matches the canonical documents" {
+    let plan = projected(.None)?
+    assert plan.tables.len() == 1 && plan.columns.len() == 2 && plan.metric_assets.len() == 1 && plan.metric_entries.len() == 1
+    assert plan.semantic_asset.asset_kind == AssetKind.SemanticModel
+    assert status_of(try projected(.Some(repeated("0", 64)))) != 200
+}
+
+priv fn named_asset(name: str) -> KnowledgeAsset {
+    let asset = dataset_asset("00000000-0000-0000-0000-000000000001", .Active)
+    asset.asset_kind = .Column
+    asset.natural_key = "00000000-0000-0000-0000-000000000002:entities/Sales/fields/$name"
+    asset.display_name = name.clone()
+    asset
+}
+
+test "ordinary business names are accepted" {
+    for name in ["Secretar\u{ed}a", "Create Date", "Token count", "Update date", "Select region", "Drop rate", "Vacuum", "Price @ cost", "Margin % (net)", "Revenue/Cost"] {
+        assert status_of(try named_asset(name).validate()) == 200
+        assert status_of(try check_scalar_metadata(name, "display_name")) == 200
+    }
+}
+
+test "unsafe or oversized names are rejected" {
+    for name in ["", "  ", "a\u{0}b", "a\u{1b}b", "a\nb", "\u{85}", repeated("a", 513)] { assert status_of(try named_asset(name).validate()) == 400 }
+    for text in [
+        "a\u{0}b", "a\u{7f}b", "token=abc", "Token count, token: abc", "\"secret\": \"abc\"", "postgres://user:pw@host/db", "see a@b.test user:pw@host",
+        "select * from users", "Total; drop table users", "delete from users", "with x as (select 1) select 1", "-- note", "bearer abc123",
+    ] { assert status_of(try check_scalar_metadata(text, "description")) == 400 }
+    assert status_of(try check_scalar_metadata("First line\nSecond line", "description")) == 200
+}
+
+test "node paths resolve names that contain slashes" {
+    let model = parsed("{\"entities\":[{\"name\":\"Sales/West\",\"fields\":[{\"name\":\"Profit/Loss\"}]}],\"metrics\":[{\"name\":\"Revenue/Cost\"}]}")?
+    assert semantic_node(model, "entities/Sales/West", "entity").is_some()
+    assert semantic_node(model, "entities/Sales/West/fields/Profit/Loss", "field").is_some()
+    assert semantic_node(model, "metrics/Revenue/Cost", "metric").is_some()
+    assert semantic_node(model, "metrics/Revenue/Cost", "entity").is_none()
+    assert semantic_node(model, "metrics/Missing", "metric").is_none()
+}

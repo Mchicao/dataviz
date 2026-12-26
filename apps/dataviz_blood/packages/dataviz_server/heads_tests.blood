@@ -1,0 +1,82 @@
+namespace dv.dataviz_server
+
+priv layer StoredRows(columns: Vec<str>, rows: Vec<Vec<sql.Val>>): sql.Db {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if kind is .Exec { return .Exec { changes: 0 } }
+        .Rows { rows: sql.Rows { columns: columns.clone(), items: [sql.Record { vals: row.clone() } for row in rows] } }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail sql.Error.Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail sql.Error.Usage }
+}
+
+priv fn summary_columns() -> Vec<str> {
+    ["published_version", "id", "version_number", "checksum", "parent_version_id", "created_by", "message", "created_at", "revision", "is_head", "pointer_resolves"]
+}
+
+priv fn summary_row(revision: str, head: bool, resolves: bool) -> Vec<sql.Val> {
+    [
+        sql.null(), sql.text("v1"), sql.int(1), sql.text("sum"), sql.null(), sql.text("author"), sql.null(), sql.text("2026-01-02 03:04:05+00"),
+        sql.text(revision), sql.bool(head), sql.bool(resolves),
+    ]
+}
+
+priv fn keep_title(tenant: str, title: str) needs { VersionCache } {
+    let documents = dv.store_authoring.IrDocuments { semantic: dv.service_http.string(title), presentation: .Null, interaction: .Null }
+    std.sync.Shared.release(VersionCache.keep_documents(tenant, "v1", "1:a", move documents))
+}
+
+priv fn head_title(tenant: str, rows: Vec<Vec<sql.Val>>) -> Option<str> needs { VersionCache } {
+    let read = provide { StoredRows(summary_columns(), rows) } { try project_summary(tenant, "p1", false) }
+    if read is .Ok(summary) && summary.history.len() == 1 && summary.head.metadata.checksum == "sum" { summary.head.documents.semantic.as_str() } else { .None }
+}
+
+test "a cached head is only used for the stored revision of its own tenant" {
+    provide { VersionCache.Memory } {
+        keep_title("a", "first")
+        for _ in 0..2 {
+            assert head_title("a", [summary_row("1:a", true, true), summary_row("1:a", false, true)]) == .Some("first")
+        }
+        assert head_title("b", [summary_row("1:a", true, true), summary_row("1:a", false, true)]).is_none()
+        assert head_title("a", [summary_row("2:a", true, true), summary_row("2:a", false, true)]).is_none()
+        assert head_title("a", [summary_row("1:a", true, false), summary_row("1:a", false, false)]).is_none()
+        assert head_title("a", [summary_row("1:a", true, true)]).is_none()
+        assert head_title("a", []).is_none()
+    }
+}
+
+priv fn kept_page(page: Option<str>) needs { VersionCache } {
+    let version = dv.store_authoring.QueryVersion {
+        semantic_model: .None, presentation_ir: .None, interaction_ir: .None, checksum: "sum", dataset_binding_sha256: .None, runtime_revision: "1:a",
+    }
+    let row = dv.store_authoring.RuntimeRow { version, render_plan: .None, runtime_results: .None, credential_scan: .None }
+    std.sync.Shared.release(VersionCache.keep_page("a", page_entry("v1", page), "1:a", move row))
+}
+
+priv fn page_checksum(tenant: str, version: str, page: Option<str>, revision: str) -> Option<str> needs { VersionCache } {
+    provide { StoredRows(["revision"], [[sql.text(revision)]]) } {
+        match move (try page_row(tenant, version, page, revision)) {
+            .Err(_) => .None
+            .Ok(row) => {
+                let checksum = row.with { held => held.version.checksum.clone() }
+                std.sync.Shared.release(move row)
+                .Some(checksum)
+            }
+        }
+    }
+}
+
+test "a cached page is only used for the stored revision of its own tenant and page" {
+    provide { VersionCache.Memory } {
+        kept_page(.Some("Sales"))
+        assert page_checksum("a", "v1", .Some("Sales"), "1:a") == .Some("sum")
+        assert page_checksum("b", "v1", .Some("Sales"), "1:a").is_none()
+        assert page_checksum("a", "v1", .Some("Costs"), "1:a").is_none()
+        assert page_checksum("a", "v1", .None, "1:a").is_none()
+        assert page_checksum("a", "v1", .Some("Sales"), "2:a").is_none()
+    }
+    assert page_entry("v1", .None) != page_entry("v1", .Some(""))
+    assert page_entry("v", .Some("1:x")) != page_entry("v:1", .Some("x"))
+}

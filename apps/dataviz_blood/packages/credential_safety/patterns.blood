@@ -1,0 +1,121 @@
+namespace dv.credential_safety
+
+priv const SPACE: str = "\\t\\n\\x{0b}\\x{0c}\\r\\x{1c}-\\x{20}\\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}"
+priv const UNICODE_SPACE: str = "\\t\\n\\x{0b}\\x{0c}\\r\\x{20}\\x{85}\\x{a0}\\x{1680}\\x{2000}-\\x{200a}\\x{2028}\\x{2029}\\x{202f}\\x{205f}\\x{3000}"
+priv const WORD_EXTRA: str = "\\x{130}\\x{131}\\x{17f}\\x{212a}"
+
+priv struct Patterns {
+    sensitive_key: regex.Matcher
+    placeholder: regex.Matcher
+    quoted_prefix: regex.Matcher
+    unquoted: regex.Matcher
+    connection: regex.Matcher
+    bearer: regex.Matcher
+    auth_basic: regex.Matcher
+    auth_digest: regex.Matcher
+    url_userinfo: regex.Matcher
+    key_begin: regex.Matcher
+    key_end: regex.Matcher
+    known_token: regex.Matcher
+    word: regex.Matcher
+}
+
+priv fn folded(word: str) -> str {
+    let out = ""
+    for i in 0..word.len() {
+        let letter = word[i..i + 1].clone()
+        match letter {
+            "i" => out.push("[iI\\x{130}\\x{131}]"),
+            "k" => out.push("[kK\\x{212a}]"),
+            "s" => out.push("[sS\\x{17f}]"),
+            _ => {
+                if std.text.is_ascii_lower(word.byte(i)) {
+                    out.push("[$letter${std.text.ascii_upper_str(letter)}]")
+                } else {
+                    out.push(letter)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn folded_parts(parts: Vec<str>, separator: str) -> str { std.text.join([folded(part) for part in parts], separator) }
+
+priv fn sensitive_keys() -> str {
+    let sep = "[_\\-]?"
+    let names: Vec<str> = [
+        folded_parts(["secret", "access", "key"], sep),
+        folded_parts(["private", "key"], sep),
+        folded_parts(["signing", "key"], sep),
+        folded("password"),
+        folded("passwd"),
+        folded("pwd"),
+        folded("secret"),
+        folded("token"),
+        folded_parts(["api", "key"], sep),
+        folded_parts(["access", "token"], sep),
+        folded_parts(["refresh", "token"], sep),
+        folded_parts(["client", "secret"], sep),
+        folded("authorization"),
+        folded("sig"),
+    ]
+    std.text.join(names, "|")
+}
+
+priv fn connection_keys() -> str {
+    let sep = "[_ \\-]?"
+    let names: Vec<str> = [
+        folded_parts(["secret", "access", "key"], sep),
+        folded_parts(["private", "key"], sep),
+        folded_parts(["signing", "key"], sep),
+        folded("password"),
+        folded("pwd"),
+        "${folded("user")}[$SPACE]+${folded("id")}",
+        "(?:\\b|_)${folded("uid")}",
+        folded("secret"),
+        folded_parts(["access", "token"], sep),
+    ]
+    std.text.join(names, "|")
+}
+
+priv fn placeholder_pattern() -> str {
+    let names: Vec<str> = [
+        "\\*+",
+        "${folded("x")}+",
+        "<[^>]+>",
+        "${folded("your")}[_ \\-][^\\n]*",
+        "${folded("change")}[_ \\-][^\\n]*",
+        folded("none"),
+        folded("null"),
+        folded("false"),
+        folded("true"),
+        "${folded("credential")}\\.${folded("current")}\\(\\)",
+        "${folded("environment")}\\.[a-zA-Z_$WORD_EXTRA]+",
+    ]
+    "\\A(?:${std.text.join(names, "|")})\\z"
+}
+
+priv fn compiled(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+}
+
+priv fn compile_patterns() -> Patterns fails { regex.Refused } {
+    let keys = sensitive_keys()
+    let authorization = "${folded("authorization")}[$SPACE]*:[$SPACE]*"
+    Patterns {
+        sensitive_key: compiled("(?:$keys)")?,
+        placeholder: compiled(placeholder_pattern())?,
+        quoted_prefix: compiled("($keys)[\"']?[$SPACE]*[:=][$SPACE]*([\"'])")?,
+        unquoted: compiled("($keys)[$SPACE]*[:=][$SPACE]*([^;,&$SPACE\\]\\}\\)'\"][^;,&$SPACE\\]\\}\\)]*)")?,
+        connection: compiled("(${connection_keys()})[$SPACE]*=[$SPACE]*([^;\\r\\n]+)")?,
+        bearer: compiled("${folded("bearer")}[$SPACE]+([A-Za-z0-9._~+/=\\-$WORD_EXTRA]{8,})")?,
+        auth_basic: compiled("$authorization${folded("basic")}[$SPACE]+([A-Za-z0-9+/=._~\\-]{4,})")?,
+        auth_digest: compiled("$authorization${folded("digest")}[$SPACE]+([^\\r\\n]+)")?,
+        url_userinfo: compiled("[A-Za-z][A-Za-z0-9+.\\-]*://([^$UNICODE_SPACE/@:]+:[^$UNICODE_SPACE/@]+)@")?,
+        key_begin: compiled("-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")?,
+        key_end: compiled("-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")?,
+        known_token: compiled("((?:AKIA[0-9A-Z]{12,}|ghp_[A-Za-z0-9]{12,}|sk_[A-Za-z0-9_\\-]{12,}))")?,
+        word: compiled("\\A[\\p{L}\\p{N}]\\z")?,
+    }
+}

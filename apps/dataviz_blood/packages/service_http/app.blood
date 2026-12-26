@@ -1,0 +1,130 @@
+namespace dv.service_http
+
+priv const METRICS_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+priv struct Family {
+    bad: str
+    failed: str
+}
+
+priv fn registered(endpoint: Endpoint) -> bool needs { Backend } {
+    match endpoint {
+        .Workspaces | .Projects | .Members | .Role | .Remove | .Invitations | .Revoke | .Accept => WorkspaceService.wired(),
+        .Bookmarks | .Bookmark | .Share => BookmarkService.wired(),
+        .DatasetSchedules | .DatasetCancel | .DatasetRuns => TabularRefreshService.wired(),
+        .Assets | .Asset | .Metric => KnowledgeReadService.wired(),
+        .MotionDraft | .Motion | .MotionJob | .MotionAction => AnalysisService.wired(),
+        _ => true,
+    }
+}
+
+priv fn family(endpoint: Endpoint) -> Option<Family> {
+    match endpoint {
+        .Bookmarks | .Bookmark | .Share => .Some(Family { bad: "INVALID_BOOKMARK_REQUEST", failed: "BOOKMARK_REQUEST_FAILED" }),
+        .Workspaces | .Projects | .Members | .Role | .Remove | .Invitations | .Revoke | .Accept => {
+            .Some(Family { bad: "INVALID_WORKSPACE_REQUEST", failed: "WORKSPACE_REQUEST_FAILED" })
+        }
+        .DatasetSchedules | .DatasetCancel | .DatasetRuns => {
+            .Some(Family { bad: "INVALID_REFRESH_SCHEDULE_REQUEST", failed: "DATASET_REFRESH_REQUEST_FAILED" })
+        }
+        .DataRoles => .Some(Family { bad: "INVALID_DATA_ROLE_REQUEST", failed: "DATA_ROLE_REQUEST_FAILED" }),
+        .History | .Detail => .Some(Family { bad: "INVALID_AUTHORING_READ", failed: "AUTHORING_READ_FAILED" }),
+        _ => .None,
+    }
+}
+
+priv fn route_error(endpoint: Endpoint, problem: dv.service_core.ServiceError) -> Response needs { std.sys.Random, Journal } {
+    let .Some(names) = family(endpoint) else { return failure(problem) }
+    let reads = endpoint is .History | .Detail
+    if problem.code == "RESOURCE_NOT_FOUND" && !reads { return failure(denied()) }
+    if problem.code == "BAD_REQUEST" { return failure(invalid(names.bad)) }
+    if problem.code == "INTERNAL_ERROR" {
+        if !problem.detail.is_empty() { Journal.failed(new_id(), names.failed, problem.detail) }
+        return failure(error(500, names.failed))
+    }
+    failure(error(problem.status, problem.code))
+}
+
+priv fn readiness(endpoint: Endpoint) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let healthy = RuntimeStore.ready() catch {
+        problem => {
+            absorbed(problem)
+            false
+        }
+    }
+    if endpoint == Endpoint.Ready && healthy { healthy = ReadinessChecks.check() ?? false }
+    let status = if endpoint == Endpoint.Ready {
+        if healthy { "ready" } else { "not_ready" }
+    } else {
+        if healthy { "ok" } else { "db_unavailable" }
+    }
+    reply(if healthy { 200 } else { 503 }, single("status", string(status)))?
+}
+
+priv fn dispatch(settings: Settings, request: Request, endpoint: Endpoint, path: Vec<PathValue>) -> Response
+    needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    match endpoint {
+        .Health => return ok(single("status", string("ok")))?,
+        .Metrics => return respond(200, bytes_of(Metrics.render()), METRICS_TYPE),
+        .Database | .Ready => return readiness(endpoint)?,
+        .UploadLinkFile => return upload_link_file(settings, request)?,
+        _ => {}
+    }
+    let principal = authenticate(request.headers)?
+    let context = Context {
+        p: principal,
+        endpoint,
+        method: request.method.clone(),
+        headers: request.headers.clone(),
+        path: path.clone(),
+        params: parse_query(request.query),
+        authorizer: Authorizer.new(settings.issuer_scoped),
+        origin: public_origin(settings),
+    }
+    context.answer()?
+}
+
+priv fn not_found() -> Response { plain(404, "Not Found") }
+
+priv fn routed(settings: Settings, request: Request) -> Response needs { Backend, RequestBody } {
+    let .Some(found) = find_route(request.path, { endpoint => registered(endpoint) }) else { return not_found() }
+    let .Some(path) = found.path else { return not_found() }
+    let method = if request.method == "HEAD" { "GET" } else { request.method.clone() }
+    let response = if !found.route.methods.split(", ").contains(method) {
+        let refused = plain(405, "Method Not Allowed")
+        set_header(mut refused.headers, "allow", found.route.methods)
+        refused
+    } else {
+        let outcome = try dispatch(settings, request, found.route.endpoint, path)
+        match move outcome {
+            .Ok(answer) => answer,
+            .Err(problem) => route_error(found.route.endpoint, problem),
+        }
+    }
+    response.route = found.route.template.clone()
+    response
+}
+
+pub fn respond_to(settings: Settings, request: Request) -> Response needs { Backend, RequestBody } {
+    let started = std.sys.Clock.now()
+    let request_id = new_id()
+    let trusted = is_trusted(request, settings.hosts)
+    let origin: Option<str> = if trusted { trusted_origin(request, settings.origins) } else { .None }
+    let response = if !trusted {
+        plain(400, "Invalid host header")
+    } else if request.method == "OPTIONS" && header_count(request.headers, "origin") > 0
+        && header_count(request.headers, "access-control-request-method") > 0 {
+        preflight(request.headers, origin.is_some())
+    } else {
+        let forwarded = request.clone()
+        set_header(mut forwarded.headers, "x-request-id", request_id)
+        routed(settings, forwarded)
+    }
+    protect(mut response, request.path, origin, request_id)
+    let route = if response.route.is_empty() { UNMATCHED_ROUTE } else { response.route.replace("}", ":str}") }
+    let method = metric_method(request.method)
+    let elapsed = (std.sys.Clock.now() - started).to_f64() / 1000000000.0
+    if request.path != "/metrics" { observe(method, route, response.status, elapsed) }
+    Journal.completed(Completed { request_id, method, route, status: response.status, elapsed_seconds: elapsed })
+    response
+}

@@ -1,0 +1,360 @@
+namespace dv.core_pbi_analyzers
+
+priv struct ReportVisual {
+    config_id: str
+    kind: str
+    node: Node
+}
+
+priv struct Group {
+    x: f64
+    y: f64
+    parent: str
+}
+
+priv fn text_box_title(single: std.json.Value) -> Option<str> {
+    let paragraphs = list(along(head(along(single, ["objects", "general"])), ["properties", "paragraphs"]))?
+    let title = ""
+    for paragraph in paragraphs {
+        if !title.is_empty() { title.push("\n") }
+        for run in list(at(paragraph, "textRuns"))? {
+            let part = at(run, "value").as_str()?
+            if title.len() + part.len() > 4096 || part.contains("\0") { return .None }
+            title.push(part)
+        }
+    }
+    .Some(trim(title))
+}
+
+priv fn button_text(single: std.json.Value) -> Option<str> {
+    let show = false
+    let shown: Option<str> = .None
+    for entry in list(along(single, ["objects", "text"]))? {
+        if has(entry, "selector") && !is_text(along(entry, ["selector", "id"]), "default") { continue }
+        if literal(along(entry, ["properties", "show"])) is .Some(value) { show = value == "true" }
+        if literal_text(along(entry, ["properties", "text"])) is .Some(value) { shown = .Some(value.clone()) }
+    }
+    let label = shown?
+    if show && !trim(label).is_empty() { .Some(label) } else { .None }
+}
+
+priv fn only_property(fields: Vec<Binding>, role: str) -> Option<str> {
+    let out: Option<str> = .None
+    for binding in fields {
+        if binding.role != role { continue }
+        if out.is_some() { return .None }
+        out = .Some(if binding.field.kind == SHARE { "%GT ${binding.field.property}" } else { binding.field.property.clone() })
+    }
+    out
+}
+
+priv fn bound_chart_title(fields: Vec<Binding>) -> Option<str> {
+    let value = only_property(fields, "Y")?
+    let category = only_property(fields, "Category")?
+    for binding in fields {
+        if binding.role == "Y2" { return .Some("$value / ${only_property(fields, "Y2")?} · $category") }
+    }
+    .Some("$value · $category")
+}
+
+priv fn title_properties(single: std.json.Value) -> std.json.Value {
+    at(head(along(single, ["vcObjects", "title"])), "properties")
+}
+
+priv fn visual_title(single: std.json.Value, kind: str) -> Option<str> {
+    if (kind == "textbox" || kind == "aiNarratives") && text_box_title(single) is .Some(body) && !body.is_empty() { return .Some(body.clone()) }
+    if kind == "actionButton" { return button_text(single) }
+    if kind == "shape" || kind == "basicShape" { return .None }
+    let properties = title_properties(single)
+    if literal(at(properties, "show")) == .Some("false") { return .None }
+    .Some(unquoted(identifier(along(properties, ["text", "expr", "Literal", "Value"]))?)?.replace("''", "'"))
+}
+
+priv fn saved_selections(single: std.json.Value, kind: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if kind != "slicer" && kind != "advancedSlicerVisual" { return out }
+    for entry in list_or_empty(along(single, ["objects", "general"])) {
+        let query = along(entry, ["properties", "filter", "filter"])
+        let clauses = at(query, "Where")
+        if clauses.is_array() && clauses.len() > 0 { out.push(query.clone()) }
+    }
+    out
+}
+
+priv fn geometry(source: std.json.Value, keys: [str]) -> std.json.Value fails { Failure } {
+    let out = std.json.object()
+    for key in keys {
+        let .Some(value) = source.get_view(key) else { continue }
+        let number = as_f64(value) ?? { fail invalid() }
+        if (key == "width" || key == "height") && number <= 0.0 { fail invalid() }
+        out.push(key, value.to_owned())
+    }
+    out.finish()
+}
+
+priv fn styled_properties(kind: str) -> Vec<(str, str)> {
+    if kind == "slicer" || kind.starts_with("ChicletSlicer") {
+        return [("data", "mode"), ("selection", "singleSelect"), ("selection", "strictSingleSelect"), ("general", "orientation")]
+    }
+    match kind {
+        "scatterChart" => [("categoryLabels", "show")],
+        "lineStackedColumnComboChart" | "lineClusteredColumnComboChart" => [("valueAxis", "secShow"), ("valueAxis", "secStart"), ("valueAxis", "secEnd")],
+        _ => [],
+    }
+}
+
+priv fn style_literals(kind: str, objects: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for item in styled_properties(kind) {
+        let value = along(at(head(at(objects, item.0)), "properties"), [item.1.clone(), "expr", "Literal", "Value"])
+        if value.as_str() is .Some(source) && source.len() <= 64 { out.push("${item.0}.${item.1}", value.clone()) }
+    }
+    out.finish()
+}
+
+priv fn picked(source: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys { out.push(key, at(source, key)) }
+    out.finish()
+}
+
+priv fn image_payload(single: std.json.Value) -> std.json.Value {
+    let general = at(head(along(single, ["objects", "general"])), "properties")
+    let image = at(head(along(single, ["objects", "image"])), "properties")
+    let container = at(head(along(single, ["vcObjects", "general"])), "properties")
+    let general_entry = record([("properties", picked(general, ["imageUrl", "imageScaling", "scaling"]))])
+    let image_entry = record([("properties", picked(image, ["sourceFile", "imageUrl", "imageScaling", "scaling", "fit"]))])
+    let container_entry = record([("properties", picked(container, ["altText"]))])
+    record([
+        ("objects", record([("general", array([general_entry])), ("image", array([image_entry]))])),
+        ("vcObjects", record([
+            ("general", array([container_entry])),
+            ("visualLink", along(single, ["vcObjects", "visualLink"])),
+        ])),
+    ])
+}
+
+priv fn visual_config(visual: std.json.Value) -> std.json.Value fails { Failure } {
+    let config = at(visual, "config")
+    if config is .Str { value: encoded } { return layout_json(encoded)? }
+    if !config.is_object() && !config.is_null() { fail invalid() }
+    config.clone()
+}
+
+priv fn visual_query(visual: std.json.Value) -> std.json.Value fails { Failure } {
+    let query = at(visual, "query")
+    if query is .Str { value: encoded } && !encoded.is_empty() { return layout_json(encoded)? }
+    query.clone()
+}
+
+priv fn describe_query(
+    single: std.json.Value,
+    shape: std.json.Value,
+    kind: str,
+    mut title: Option<str>,
+    mut position: std.json.Value,
+) {
+    let command = at(shape, "Query")
+    let prototype = at(single, "prototypeQuery")
+    let grouping: Option<std.json.Value> = if has(shape, "Binding") { .Some(at(shape, "Binding")) } else { .None }
+    let resolved = without_overlay(command, at(shape, "Binding"))
+    if resolved is .Some(source) {
+        command = source.query.clone()
+        grouping = if source.binding.is_null() { .None } else { .Some(source.binding.clone()) }
+    }
+    let query = if command.is_null() { prototype } else { command }
+    if kind == "slicer" && grouping is .Some(asked) {
+        if range_slicer(query, asked) is .Some(shown) { grouping = .Some(shown.clone()) }
+    }
+    let empty = QueryShape { bindings: [], is_unsupported: false, omits_blank_groups: false, omits_empty_items: false }
+    let found = bindings(single, query, grouping) ?? empty
+    if found.is_unsupported || (found.bindings.is_empty() && has_unsupported_grouping(at(shape, "Binding"))) {
+        position = with_member(position, "pbix_query_shape_unsupported", flag(true))
+    }
+    if found.omits_blank_groups { position = with_member(position, "pbix_blank_groups_omitted", flag(true)) }
+    if found.omits_empty_items { position = with_member(position, "pbix_empty_items_omitted", flag(true)) }
+    if resolved.is_some() && !found.bindings.is_empty() { position = with_member(position, "pbix_overlay_omitted", flag(true)) }
+    let properties = title_properties(single)
+    if title.is_none() && kind.ends_with("Chart") && at(properties, "text").is_null()
+        && literal(at(properties, "show")) != .Some("false") {
+        title = bound_chart_title(found.bindings)
+    }
+    let sort = if has(command, "OrderBy") { command } else { prototype }
+    let order = at(sort, "OrderBy")
+    if has(sort, "OrderBy") && !(order.is_array() && order.len() == 0) {
+        if order_by(sort, found.bindings, kind) is .Some(items) {
+            if !items.is_empty() { position = with_member(position, "pbix_order_by", array(items.clone())) }
+        } else {
+            position = with_member(position, "pbix_order_by", std.json.Value.Null)
+        }
+    } else {
+        let levels = level_order(found.bindings)
+        if !levels.is_empty() { position = with_member(position, "pbix_order_by", array(levels)) }
+    }
+    let fields: Vec<std.json.Value> = []
+    for binding in found.bindings { fields.push(binding_value(binding)) }
+    position = with_member(position, "pbix_bindings", array(fields))
+    if data_reduction(at(shape, "Binding")) is .Some(reduction) {
+        position = with_member(position, "pbix_data_reduction", reduction)
+    }
+}
+
+priv fn report_visual(
+    visual: std.json.Value,
+    page_id: str,
+    index: u64,
+    mut ids: std.BTreeSet<str>,
+    report: Report,
+) -> ReportVisual fails { Failure } {
+    if !visual.is_object() { fail invalid() }
+    let config = visual_config(visual)?
+    let id = required_label(at(config, "name"), "visual_$index")?
+    if ids.len() >= 10000 || !ids.insert("$page_id::$id") { fail invalid() }
+    let single = at(config, "singleVisual")
+    let is_group = at(config, "singleVisualGroup").is_object() && single.is_null()
+    let kind = if is_group { "visualGroup" } else { required_label(at(single, "visualType"), "")? }
+    let title = visual_title(single, kind)
+    let position = geometry(visual, ["x", "y", "width", "height", "z", "tabOrder"])?
+    if (kind == "shape" || kind == "basicShape") && at(single, "objects").is_object() {
+        position = with_member(position, "visual", record([("objects", at(single, "objects"))]))
+    }
+    let style = style_literals(kind, at(single, "objects"))
+    if style.len() > 0 { position = with_member(position, "pbix_style", style) }
+    let lower = std.text.ascii_lower_str(kind)
+    if lower.starts_with("deneb") || lower.starts_with("betadeneb") {
+        let spec = along(head(along(single, ["objects", "vega"])), ["properties", "jsonSpec", "expr", "Literal", "Value"])
+        if spec.as_str() is .Some(source) && source.len() <= 65536 { position = with_member(position, "deneb_spec", spec) }
+    }
+    let parent = required_label(at(config, "parentGroupName"), "")?
+    if !parent.is_empty() { position = with_member(position, "parentGroupName", text(parent)) }
+    if kind == "image" { position = with_member(position, "pbix_image", image_payload(single)) }
+    let conceals_group = along(config, ["singleVisualGroup", "isHidden"]).as_bool() ?? false
+    if conceals_group || along(single, ["display", "mode"]).as_str() == .Some("hidden") {
+        position = with_member(position, "pbix_hidden", flag(true))
+    }
+    if visual_action(single, report, page_id) is .Some(found) { position = with_member(position, "pbix_action", found) }
+    if kind == "bookmarkNavigator" { position = with_member(position, "pbix_navigator", array(navigator_actions(single, report, page_id))) }
+    let data = visual_query(visual)?
+    let shape = at(head(at(data, "Commands")), "SemanticQueryDataShapeCommand")
+    if has(single, "projections") { describe_query(single, shape, kind, mut title, mut position) }
+    let visual_id = node_id(["pbix_section", page_id.clone(), "visual", id.clone()])?
+    let filters: Vec<std.json.Value> = []
+    let queries: Vec<std.json.Value> = [at(single, "prototypeQuery"), at(shape, "Query")]
+    append_filters(visual, visual_id, queries, saved_selections(single, kind), mut filters)?
+    let name = title ?? ""
+    if name.is_empty() { name = if kind.is_empty() { id.clone() } else { kind.clone() } }
+    let attributes = record([("visual_type", text(kind)), ("visual_id", text(id))])
+    let node = Node { id: visual_id, kind: "visual", tag: "visual", name, attributes, raw: position, children: filters }
+    ReportVisual { config_id: id, kind, node }
+}
+
+priv fn resolve_groups(mut visuals: Vec<ReportVisual>) fails { Failure } {
+    let groups = std.BTreeMap.new<str, Group>()
+    for visual in visuals {
+        if visual.kind != "visualGroup" { continue }
+        let raw = visual.node.raw.clone()
+        groups.insert(visual.config_id.clone(), Group {
+            x: as_f64(at(raw, "x")) ?? 0.0,
+            y: as_f64(at(raw, "y")) ?? 0.0,
+            parent: at(raw, "parentGroupName").as_str() ?? "",
+        })
+    }
+    for i in 0..visuals.len() {
+        let raw = visuals[i].node.raw.clone()
+        let parent = at(raw, "parentGroupName").as_str() ?? ""
+        if parent.is_empty() { continue }
+        let x = as_f64(at(raw, "x")) ?? 0.0
+        let y = as_f64(at(raw, "y")) ?? 0.0
+        let depth: u64 = 0
+        while !parent.is_empty() {
+            if depth >= 64 { fail invalid() }
+            let .Some(group) = groups.get_cloned(parent) else { fail invalid() }
+            x += group.x
+            y += group.y
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { fail invalid() }
+            parent = group.parent
+            depth += 1
+        }
+        visuals[i].node.raw = with_member(with_member(raw, "x", std.json.Value.from_f64(x)), "y", std.json.Value.from_f64(y))
+    }
+}
+
+priv fn report_context(data: std.json.Value, sections: Vec<std.json.Value>) -> Report {
+    let config = embedded(at(data, "config")) ?? std.json.Value.Null
+    let report = Report { sections: std.BTreeMap.new<str, Section>(), pages: sections.clone(), bookmarks: at(config, "bookmarks") }
+    let index: u64 = 0
+    for page in sections {
+        if label(at(page, "name"), "section_$index") is .Some(id) && !report.sections.contains(id) {
+            report.sections.insert(id.clone(), section(page))
+        }
+        index += 1
+    }
+    report
+}
+
+priv fn report_page(page: std.json.Value, id: str, mut ids: std.BTreeSet<str>, report: Report) -> std.json.Value fails { Failure } {
+    let attributes = with_member(geometry(page, ["width", "height"])?, "page_id", text(id))
+    let children: Vec<std.json.Value> = []
+    if page.get_view("visualContainers") is .Some(containers) {
+        let visuals: Vec<ReportVisual> = []
+        for container in required_list(containers)? {
+            visuals.push(report_visual(container, id, visuals.len(), mut ids, report)?)
+        }
+        resolve_groups(mut visuals)?
+        for visual in visuals { children.push(node_value(visual.node.clone())) }
+    }
+    let page_id = node_id(["pbix_section", id.clone()])?
+    append_filters(page, page_id, [], [], mut children)?
+    node_value(Node {
+        id: page_id,
+        kind: "page",
+        tag: "page",
+        name: required_label(at(page, "displayName"), id)?,
+        attributes,
+        raw: page_interactions(page),
+        children,
+    })
+}
+
+priv fn project_report(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    let data = layout_json(required_text(at(payload, "layout_json"))?)?
+    let sections = required_list(at(data, "sections"))?
+    if sections.is_empty() { fail invalid() }
+    let report = report_context(data, sections)
+    let page_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let visual_ids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let pages: Vec<std.json.Value> = []
+    for page in sections {
+        let id = required_label(at(page, "name"), "section_${pages.len()}")?
+        if !page.is_object() || !page_ids.insert(id.clone()) { fail invalid() }
+        pages.push(report_page(page, id, mut visual_ids, report)?)
+    }
+    let report_id = node_id(["pbix", "report_layout"])?
+    append_filters(data, report_id, [], [], mut pages)?
+    let layout = node_value(Node {
+        id: report_id,
+        kind: "datasource",
+        tag: "report_layout",
+        name: "ReportLayout",
+        attributes: record([("format", text("layout"))]),
+        raw: .Null,
+        children: pages,
+    })
+    let name = required_text(at(payload, "name"))?
+    node_value(Node {
+        id: node_id(["pbix", name.clone()])?,
+        kind: "document",
+        tag: "pbix",
+        name: name.clone(),
+        attributes: record([("format", text("pbix")), ("mode", text("layout_only"))]),
+        raw: .Null,
+        children: [layout],
+    })
+}
+
+priv fn report_layout(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    project_report(payload) catch {
+        Failure.Rejected { .. } => fail value_error("Unsupported PBIX report layout"),
+        Failure.Domain { .. } => fail value_error("Unsupported PBIX report layout"),
+    }
+}

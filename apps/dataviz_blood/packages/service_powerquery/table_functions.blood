@@ -1,0 +1,263 @@
+namespace dv.service_powerquery
+
+fn Evaluator.table_function(mut e: Evaluator, name: str, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    match name {
+        "Table.FromList" => e.table_from_list(mut arguments)?,
+        "#table" => e.literal_table(taken(mut arguments, 0), taken(mut arguments, 1))?,
+        "Table.ExpandRecordColumn" => e.expand_record(mut arguments)?,
+        "Table.Sort" => e.sort_table(taken(mut arguments, 0), taken(mut arguments, 1))?,
+        "Table.AddIndexColumn" => e.add_index(mut arguments)?,
+        "Table.Distinct" => e.distinct_table(taken(mut arguments, 0), optional(mut arguments, 1))?,
+        "Table.PromoteHeaders" => e.promote_headers(taken(mut arguments, 0), optional(mut arguments, 1))?,
+        "Table.RenameColumns" => rename_columns(taken(mut arguments, 0), taken(mut arguments, 1))?,
+        "Table.SelectColumns" => e.select_columns(taken(mut arguments, 0), taken(mut arguments, 1))?,
+        "Table.RemoveColumns" => e.remove_columns(taken(mut arguments, 0), taken(mut arguments, 1))?,
+        "Table.TransformColumnTypes" => e.transform_types(taken(mut arguments, 0), taken(mut arguments, 1), optional(mut arguments, 2))?,
+        _ => fail unsupported(),
+    }
+}
+
+priv fn Evaluator.literal_table(mut e: Evaluator, width: MValue, move records: MValue) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Scalar { scalar: .Int { value: count } } = width else { fail unsupported() }
+    if count < 1 || count > 256 { fail unsupported() }
+    let columns = count.to_u64()
+    let raw_rows = records.into_list()?
+    e.reserve(raw_rows.len(), columns)?
+    let rows: Vec<Vec<MValue>> = []
+    for i in 0..raw_rows.len() {
+        let row = taken(mut raw_rows, i).into_exact_list(columns)?
+        for cell in row { check_cell(cell)? }
+        rows.push(row)
+    }
+    EvalTable { columns: numbered_columns(columns), types: repeated("any", columns), rows }
+}
+
+priv fn check_cell(cell: MValue) fails { PowerQueryError } {
+    let .Scalar { scalar } = cell else { fail invalid() }
+    check_scalar(scalar)?
+}
+
+priv fn Evaluator.table_from_list(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let plain = arguments[1] is .SplitByNothing && is_null(arguments[2]) && is_null(arguments[3]) && arguments[4] is .ExtraValuesError
+    if !plain { fail unsupported() }
+    let items = taken(mut arguments, 0).into_list()?
+    e.reserve(items.len(), 1)?
+    let rows: Vec<Vec<MValue>> = []
+    for i in 0..items.len() {
+        let row: Vec<MValue> = []
+        row.push(taken(mut items, i))
+        rows.push(row)
+    }
+    EvalTable { columns: ["Column1"], types: ["any"], rows }
+}
+
+priv fn spliced(items: Vec<str>, index: u64, middle: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..index { out.push(items[i].clone()) }
+    for item in middle { out.push(item.clone()) }
+    for i in index + 1..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn push_expanded(mut out: Vec<MValue>, cell: MValue, fields: Vec<str>) fails { PowerQueryError } {
+    match cell {
+        .Scalar { scalar: .Null } => { for _ in 0..fields.len() { out.push(null_value()) } }
+        .Record { fields: found } => {
+            for field in fields { out.push(found.get_cloned(field) ?? null_value()) }
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn Evaluator.expand_record(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = taken(mut arguments, 0).into_table()?
+    let column = arguments[1].text()?
+    let index = column_indices(table, [column])?[0]
+    let fields = text_list(taken(mut arguments, 2).into_list()?)?
+    let names = text_list(taken(mut arguments, 3).into_exact_list(fields.len())?)?
+    check_columns(fields)?
+    let columns = spliced(table.columns, index, names)
+    let types = spliced(table.types, index, repeated("any", names.len()))
+    check_columns(columns)?
+    e.reserve(table.rows.len(), columns.len())?
+    let rows: Vec<Vec<MValue>> = []
+    for row in table.rows {
+        check_deadline(e.deadline)?
+        let next: Vec<MValue> = []
+        for i in 0..row.len() {
+            if i == index { push_expanded(mut next, row[i], fields)? } else { next.push(row[i].clone()) }
+        }
+        rows.push(next)
+    }
+    EvalTable { columns, types, rows }
+}
+
+@derive(Copy)
+priv struct HeaderOptions {
+    all_scalars: bool
+}
+
+priv fn header_options(options: Option<MValue>) -> HeaderOptions fails { PowerQueryError } {
+    let .Some(found) = options else { return HeaderOptions { all_scalars: false } }
+    let .Record { fields } = found else { fail unsupported() }
+    for key in fields.keys_cloned() {
+        if key != "PromoteAllScalars" && key != "Culture" { fail unsupported() }
+    }
+    let all_scalars = false
+    if fields.get_view("PromoteAllScalars") is .Some(value) {
+        let .Scalar { scalar: .Bool { value: flag } } = value else { fail unsupported() }
+        all_scalars = flag
+    }
+    if fields.get_view("Culture") is .Some(value) {
+        if !is_text(value, "en-US") { fail unsupported() }
+    }
+    HeaderOptions { all_scalars }
+}
+
+priv fn header_name(fallback: str, cell: MValue, options: HeaderOptions) -> str fails { PowerQueryError } {
+    let .Scalar { scalar } = cell else { return fallback.clone() }
+    let named = match scalar {
+        .Text { .. } | .Int { .. } | .Float { .. } => true,
+        .Bool { .. } => options.all_scalars,
+        .Date { .. } | .DateTime { .. } | .DateTimeZone { .. } => {
+            if options.all_scalars { fail unsupported() }
+            false
+        }
+        .Null => false,
+    }
+    if !named { return fallback.clone() }
+    let .Text { value: text } = as_text(scalar)? else { fail invalid() }
+    text
+}
+
+fn Evaluator.promote_headers(mut e: Evaluator, move source: MValue, options: Option<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = source.into_table()?
+    let chosen = header_options(options)?
+    if table.rows.is_empty() { return table }
+    let columns: Vec<str> = []
+    for i in 0..table.columns.len() { columns.push(header_name(table.columns[i], table.rows[0][i], chosen)?) }
+    check_columns(columns)?
+    e.reserve(table.rows.len(), columns.len())?
+    let rows = table.rows
+    rows.drop_front(1)
+    EvalTable { columns, types: table.types, rows }
+}
+
+priv fn rename_columns(move source: MValue, move changes: MValue) -> EvalTable fails { PowerQueryError } {
+    let table = source.into_table()?
+    let names = table.columns.clone()
+    let entries = changes.into_list()?
+    for i in 0..entries.len() {
+        let pair = taken(mut entries, i).into_exact_list(2)?
+        let old = pair[0].text()?
+        let renamed = pair[1].text()?
+        if old != renamed && names.contains(renamed) { fail invalid() }
+        let found: Option<u64> = try names.index_of(old)
+        let .Some(position) = found else { fail invalid() }
+        names[position] = renamed
+    }
+    check_columns(names)?
+    EvalTable { columns: names, types: table.types, rows: table.rows }
+}
+
+priv fn Evaluator.select_columns(mut e: Evaluator, move source: MValue, move columns: MValue) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = source.into_table()?
+    let indices = column_indices(table, column_name_list(columns)?)?
+    e.project(table, indices)?
+}
+
+priv fn Evaluator.remove_columns(mut e: Evaluator, move source: MValue, move columns: MValue) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = source.into_table()?
+    let removed = column_indices(table, column_name_list(columns)?)?
+    let kept: Vec<u64> = []
+    for i in 0..table.columns.len() { if !removed.contains(i) { kept.push(i) } }
+    e.project(table, kept)?
+}
+
+priv fn Evaluator.project(mut e: Evaluator, table: EvalTable, indices: Vec<u64>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    e.reserve(table.rows.len(), indices.len())?
+    let columns: Vec<str> = []
+    let types: Vec<str> = []
+    for index in indices {
+        columns.push(table.columns[index].clone())
+        types.push(table.types[index].clone())
+    }
+    let rows: Vec<Vec<MValue>> = []
+    for row in table.rows {
+        let next: Vec<MValue> = []
+        for index in indices { next.push(row[index].clone()) }
+        rows.push(next)
+    }
+    EvalTable { columns, types, rows }
+}
+
+priv fn optional_integer(value: Option<MValue>, fallback: i64) -> i64 fails { PowerQueryError } {
+    let .Some(found) = value else { return fallback }
+    let .Scalar { scalar: .Int { value: number } } = found else { fail unsupported() }
+    number
+}
+
+priv fn Evaluator.add_index(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = taken(mut arguments, 0).into_table()?
+    let columns = table.columns.clone()
+    columns.push(arguments[1].text()?)
+    check_columns(columns)?
+    let initial = optional_integer(optional(mut arguments, 2), 0)?
+    let step = optional_integer(optional(mut arguments, 3), 1)?
+    let count = table.rows.len()
+    e.reserve(count, columns.len())?
+    let .Some(values) = dv.dax_parser.power_query_rows.index_values(count, if count > 0 { initial } else { 0 }, if count > 1 { step } else { 0 }) else { fail invalid() }
+    let rows = table.rows
+    for i in 0..count { rows[i].push(int_value(valid_int(values[i])?)) }
+    let types = table.types
+    types.push("int64")
+    EvalTable { columns, types, rows }
+}
+
+priv fn reordered(table: EvalTable, positions: Vec<u64>) -> EvalTable {
+    let rows: Vec<Vec<MValue>> = []
+    for position in positions { rows.push(table.rows[position].clone()) }
+    EvalTable { columns: table.columns.clone(), types: table.types.clone(), rows }
+}
+
+priv fn Evaluator.distinct_table(mut e: Evaluator, move source: MValue, move criteria: Option<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = source.into_table()?
+    let names = table.columns.clone()
+    if criteria is .Some(found) { if !is_null(found) { names = column_name_list(found.clone())? } }
+    let indices = column_indices(table, names)?
+    if indices.is_empty() { fail unsupported() }
+    for index in indices { if table.types[index] == "any" { fail unsupported() } }
+    e.reserve(table.rows.len(), table.columns.len())?
+    let keys: Vec<Vec<dv.dax_parser.power_query_rows.Key>> = []
+    for row in table.rows {
+        check_deadline(e.deadline)?
+        let key: Vec<dv.dax_parser.power_query_rows.Key> = []
+        for index in indices {
+            check_cell(row[index])?
+            if row[index] is .Scalar { scalar } { key.push(row_key(scalar)) }
+        }
+        keys.push(key)
+    }
+    let .Some(positions) = dv.dax_parser.power_query_rows.distinct_positions(keys) else { fail invalid() }
+    reordered(table, positions)
+}
+
+priv fn Evaluator.sort_table(mut e: Evaluator, move source: MValue, move criteria: MValue) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = source.into_table()?
+    let items = criteria.into_exact_list(1)?
+    let criterion = taken(mut items, 0).into_exact_list(2)?
+    let column = criterion[0].text()?
+    let index = column_indices(table, [column])?[0]
+    if !(criterion[1] is .OrderAscending) || table.types[index] != "datetimezone" { fail unsupported() }
+    e.reserve(table.rows.len(), table.columns.len())?
+    let stamps: Vec<Option<dv.dax_parser.timestamps.Timestamp>> = []
+    for row in table.rows {
+        match row[index] {
+            .Scalar { scalar: .Null } => stamps.push(.None),
+            .Scalar { scalar: .DateTimeZone { at } } => stamps.push(.Some(at)),
+            _ => fail invalid(),
+        }
+    }
+    let .Some(positions) = dv.dax_parser.power_query_rows.sort_timestamps(stamps) else { fail invalid() }
+    reordered(table, positions)
+}

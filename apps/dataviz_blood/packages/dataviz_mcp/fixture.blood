@@ -1,0 +1,118 @@
+namespace dv.dataviz_mcp
+
+pub const FIXTURE_INSTRUCTIONS: str = "Experimental embedded fixture only. Closed typed queries; no SQL. No Postgres, RLS, authentication, authorization or persistence."
+
+priv const MAX_FIXTURE_ARGUMENT_BYTES: u64 = 16384
+priv const FIXTURE_VERSION: str = "fixture-v1"
+priv const BAD_ARGUMENTS: str = "Invalid or unknown tool arguments"
+priv const INSPECT_TEXT: str = "Inspect the canonical embedded synthetic project head and versions. Read-only fixture experiment; no authorization or RLS is implemented."
+priv const QUERY_TEXT: str = "Run a closed typed QuerySpec over embedded synthetic rows; no SQL, secrets or caller identity accepted. Returns rows and evidence provenance (project, version, source). Supports field_ref, sum/avg/count/min/max, eq/ne/gt/lt/between, one group_by field, and a maximum result limit of 100. No production authorization, RLS or durable snapshots."
+
+pub fn fixture_document() -> std.json.Value {
+    literal(r#"{
+  "project_id":"fixture-project",
+  "doc_id":"fixture-document",
+  "head":{"id":"fixture-v1","version_number":1,"checksum":"synthetic-fixture-v1"},
+  "versions":[{"id":"fixture-v1","version_number":1,"checksum":"synthetic-fixture-v1"}],
+  "semantic":{"name":"Synthetic orders","schema_version":"1.0.0","entities":[{"name":"orders","fields":[{"name":"region","data_type":"string"},{"name":"amount","data_type":"decimal"}]}],"metrics":[],"parameters":[],"filters":[],"relationships":[]},
+  "presentation":{"schema_version":"1.0.0","pages":[{"page_id":"overview","name":"Overview","visuals":[{"visual_id":"sales","visual_type":"bar","title":"Synthetic sales"}]}]},
+  "interaction":{"schema_version":"1.0.0","pages":[],"global_filters":[]},
+  "rows":[{"region":"North","amount":10},{"region":"North","amount":30},{"region":"South","amount":20},{"region":"South","amount":null}]
+}"#)
+}
+
+priv fn fixture_tool(name: str, title: str, description: str, properties: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    out.put("name", text(name))
+    out.put("title", text(title))
+    out.put("description", text(description))
+    out.put("inputSchema", closed_schema(properties, required))
+    out.put("annotations", literal(r#"{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}"#))
+    out.finish()
+}
+
+pub fn fixture_tools() -> std.json.Value {
+    let inspected = literal(r#"{"project_id":{"type":"string"}}"#)
+    let queried = literal(
+        r#"{"project_id":{"type":"string"},"query":{"type":"object","additionalProperties":true},"version_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null}}"#,
+    )
+    list([
+        fixture_tool("inspect_project", "Inspect project", INSPECT_TEXT, inspected, ["project_id"]),
+        fixture_tool("analysis_query", "Run typed analysis", QUERY_TEXT, queried, ["project_id", "query"]),
+    ])
+}
+
+pub fn has_only(value: std.json.Value, allowed: Vec<str>) -> bool {
+    if !value.is_object() { return false }
+    for key in keys_of(value) {
+        if !allowed.contains(key) { return false }
+    }
+    true
+}
+
+priv fn check_project(args: std.json.Value) fails { Rejected } {
+    let .Some(project) = text_member(args, "project_id") else { fail reject(BAD_ARGUMENTS) }
+    if project != "fixture-project" { fail reject("Unknown fixture project") }
+}
+
+priv fn picked(value: std.json.Value, names: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    for name in names { out.put(name, member(value, name)) }
+    out.finish()
+}
+
+priv fn inspect_fixture(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    if !has_only(args, ["project_id"]) { fail reject(BAD_ARGUMENTS) }
+    check_project(args)?
+    let document = fixture_document()
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(member(member(document, "presentation"), "pages")) {
+        let shown = Record.from_value(picked(page, ["page_id", "name"]))
+        shown.put("visual_count", number(member(page, "visuals").len()))
+        pages.push(shown.finish())
+    }
+    let counts = Record.new()
+    for name in ["entities", "filters", "metrics", "parameters", "relationships"] {
+        counts.put(name, number(member(member(document, "semantic"), name).len()))
+    }
+    let semantic = Record.from_value(picked(member(document, "semantic"), ["name", "schema_version"]))
+    semantic.put("counts", counts.finish())
+    let presentation = Record.from_value(picked(member(document, "presentation"), ["schema_version"]))
+    presentation.put("page_count", number(pages.len()))
+    presentation.put("pages", list(pages))
+    let out = Record.from_value(picked(document, ["project_id", "doc_id", "head", "versions"]))
+    out.put("semantic", semantic.finish())
+    out.put("presentation", presentation.finish())
+    out.put("interaction", literal(r#"{"schema_version":"1.0.0","page_count":0,"global_filter_count":0}"#))
+    out.finish()
+}
+
+priv fn query_fixture(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    let version = member(args, "version_id")
+    if !has_only(args, ["project_id", "query", "version_id"]) || !member(args, "project_id").as_str().is_some()
+        || !(version.is_null() || version.as_str().is_some()) {
+        fail reject(BAD_ARGUMENTS)
+    }
+    let query = parse_fixture_query(member(args, "query"))
+    let .Some(parsed) = query else { fail reject(BAD_ARGUMENTS) }
+    check_project(args)?
+    if version.as_str() is .Some(found) {
+        if found != FIXTURE_VERSION { fail reject("Unknown fixture version") }
+    }
+    run_fixture_query(parsed)?
+}
+
+pub fn call_fixture(name: str, args: std.json.Value) -> ToolReply fails { RpcError } {
+    if name != "inspect_project" && name != "analysis_query" { fail unknown_tool(name, "", .Full) }
+    let outcome: Result<std.json.Value, Rejected> = if args.encode().len() > MAX_FIXTURE_ARGUMENT_BYTES {
+        .Err(reject("Arguments exceed fixture budget"))
+    } else if name == "inspect_project" {
+        try inspect_fixture(args)
+    } else {
+        try query_fixture(args)
+    }
+    match outcome {
+        .Ok(payload) => ToolReply { payload, failure: .None, retryable: false },
+        .Err(problem) => failure_reply(invalid_argument(problem.reason), false),
+    }
+}

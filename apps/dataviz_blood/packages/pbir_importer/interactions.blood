@@ -1,0 +1,65 @@
+namespace dv.pbir_importer
+
+priv struct Rule {
+    name: str
+    source: str
+    target: str
+    kind: str
+}
+
+priv fn rule_json(rule: Rule) -> std.json.Value {
+    obj([
+        ("name", .Str(rule.name.clone())), ("source", .Str(rule.source.clone())), ("target", .Str(rule.target.clone())),
+        ("kind", .Str(rule.kind.clone())), ("data_role", .Str("")), ("values", arr([])),
+    ])
+}
+
+priv fn cross_filters(p: std.json.Value, page: str, mut out: Vec<std.json.Value>, mut diagnostics: Vec<std.json.Value>) {
+    for r in array(p, "cross_filters") {
+        let id = s(r, "rule_id")
+        if s(r, "behavior") == "none" {
+            diagnostics.push(diagnostic("cross_filter", id, page, "cross-filter behavior 'none' is not representable as an interaction"))
+            continue
+        }
+        for t in array(r, "target_visual_ids") {
+            let target = t.as_str() ?? ""
+            out.push(rule_json(Rule { name: "$id->$target", source: s(r, "source_visual_id"), target, kind: s(r, "behavior") }))
+        }
+    }
+}
+
+priv fn navigations(p: std.json.Value, page: str, mut out: Vec<std.json.Value>, mut diagnostics: Vec<std.json.Value>) {
+    for n in array(p, "navigations") {
+        let id = s(n, "action_id")
+        let target = s(n, "target_page_id")
+        if s(n, "kind") == "page_nav" && !target.is_empty() {
+            out.push(rule_json(Rule { name: id, source: s(n, "trigger_source_id"), target, kind: "page_navigation" }))
+        } else {
+            diagnostics.push(diagnostic("navigation", id, page, "navigation kind '${s(n, "kind")}' is not representable as page_navigation"))
+        }
+    }
+}
+
+priv fn derive_interactions(input: std.json.Value, mut out: Vec<std.json.Value>, mut diagnostics: Vec<std.json.Value>) {
+    for p in array(input, "pages") {
+        let page = s(p, "page_id")
+        cross_filters(p, page, mut out, mut diagnostics)
+        for d in array(p, "drills") {
+            let target = s(d, "target_visual_id")
+            out.push(rule_json(Rule { name: s(d, "drill_id"), source: target.clone(), target, kind: "drill" }))
+        }
+        navigations(p, page, mut out, mut diagnostics)
+        for item in array(p, "selections") {
+            diagnostics.push(diagnostic("selection", s(item, "selection_id"), page, "selection contracts are not representable as inter-visual render-plan interactions"))
+        }
+        for item in array(p, "tooltips") {
+            diagnostics.push(diagnostic("tooltip", s(item, "tooltip_id"), page, "tooltip behaviors are not representable in the render plan"))
+        }
+        for item in array(p, "filters") {
+            diagnostics.push(diagnostic("filter", s(item, "filter_id"), page, "filter condition has no source visual; render-plan interactions require a source->target visual pair"))
+        }
+    }
+    for c in array(input, "global_filters") {
+        diagnostics.push(diagnostic("filter", s(c, "filter_id"), "", "global filter condition has no source visual; render-plan interactions require a source->target visual pair"))
+    }
+}

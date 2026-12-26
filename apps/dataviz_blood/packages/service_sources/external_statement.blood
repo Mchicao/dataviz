@@ -1,0 +1,116 @@
+namespace dv.service_sources
+
+pub struct Projection {
+    pub name: str
+    pub sql: str
+    pub physical: PhysicalType
+}
+
+pub struct Statement {
+    source: dv.store_platform.ExternalSource
+    dialect: Dialect
+    aliases: std.BTreeMap<str, str>
+}
+
+pub fn Statement.new(source: dv.store_platform.ExternalSource) -> Statement {
+    let aliases = std.BTreeMap.new<str, str>()
+    let names = source.relation.aliases()
+    for i in 0..names.len() { aliases.insert(names[i].clone(), "t$i") }
+    Statement { source: source.clone(), dialect: Dialect.of(source.server.connector), aliases }
+}
+
+pub fn Statement.dialect(statement: Statement) -> Dialect { statement.dialect }
+
+priv fn alias_of(statement: Statement, relation: str) -> str fails { dv.service_core.ServiceError } {
+    statement.aliases.get_cloned(relation) ?? fail invalid_source("The data source mentions a table that it does not use.")
+}
+
+pub fn Statement.column(statement: Statement, column: dv.store_platform.ColumnRef) -> str fails { dv.service_core.ServiceError } {
+    "${alias_of(statement, column.relation)?}.${identifier_sql(statement.dialect, column.column)?}"
+}
+
+priv fn join_text(join: dv.store_platform.JoinKind) -> str {
+    match join {
+        .Inner => "INNER JOIN",
+        .Left => "LEFT JOIN",
+        .Right => "RIGHT JOIN",
+        .Full => "FULL JOIN",
+    }
+}
+
+priv fn relation_sql(statement: Statement, relation: dv.store_platform.Relation) -> str fails { dv.service_core.ServiceError } {
+    match relation {
+        .Table { schema, name, alias } => {
+            let table = identifier_sql(statement.dialect, name)?
+            let short = alias_of(statement, alias)?
+            if schema.is_empty() { "$table AS $short" } else { "${identifier_sql(statement.dialect, schema)?}.$table AS $short" }
+        }
+        .Query { sql: custom, alias } => {
+            if !closes_its_parentheses(custom, statement.dialect) || custom.contains(";") || custom.contains("\0") {
+                fail invalid_source("The custom SQL is not a single SELECT.")
+            }
+            "(\n$custom\n) AS ${alias_of(statement, alias)?}"
+        }
+        .Join { join, sides, on } => {
+            if on.is_empty() { fail invalid_source("The data source has a join without a condition.") }
+            if sides.len() != 2 { fail invalid_source("The data source has a join without a condition.") }
+            let pairs: Vec<str> = []
+            for pair in on { pairs.push("${statement.column(pair.left)?} = ${statement.column(pair.right)?}") }
+            let left = relation_sql(statement, sides[0])?
+            let right = relation_sql(statement, sides[1])?
+            "($left ${join_text(join)} $right ON ${std.text.join(pairs, " AND ")})"
+        }
+    }
+}
+
+priv fn group_sql(statement: Statement, items: Vec<dv.store_platform.RowFilter>, operator: str, empty: bool) -> str fails { dv.service_core.ServiceError } {
+    if items.is_empty() { return always_sql(statement.dialect, empty) }
+    let parts: Vec<str> = []
+    for item in items { parts.push(filter_sql(statement, item)?) }
+    "(${std.text.join(parts, operator)})"
+}
+
+priv fn comparison_sql(statement: Statement, column: str, comparison: dv.store_platform.Comparison, value: dv.store_platform.SourceLiteral) -> str fails { dv.service_core.ServiceError } {
+    let blank = value is .Null
+    if comparison == .Eq && blank { return "$column IS NULL" }
+    if comparison == .Ne && blank { return "$column IS NOT NULL" }
+    let literal = literal_sql(statement.dialect, value)?
+    match comparison {
+        .Eq => "$column = $literal",
+        .Ne => "($column <> $literal OR $column IS NULL)",
+        .Lt => "$column < $literal",
+        .Le => "$column <= $literal",
+        .Gt => "$column > $literal",
+        .Ge => "$column >= $literal",
+    }
+}
+
+priv fn filter_sql(statement: Statement, filter: dv.store_platform.RowFilter) -> str fails { dv.service_core.ServiceError } {
+    match filter {
+        .All { items } => group_sql(statement, items, " AND ", true)?,
+        .Any { items } => group_sql(statement, items, " OR ", false)?,
+        .Compare { column, comparison, literal } => comparison_sql(statement, statement.column(column)?, comparison, literal)?,
+    }
+}
+
+priv fn body_sql(statement: Statement) -> str fails { dv.service_core.ServiceError } {
+    let out = "FROM ${relation_sql(statement, statement.source.relation)?}"
+    if statement.source.filters.is_empty() { return out }
+    let filters: Vec<str> = []
+    for filter in statement.source.filters { filters.push(filter_sql(statement, filter)?) }
+    "$out WHERE ${std.text.join(filters, " AND ")}"
+}
+
+pub fn Statement.probe(statement: Statement) -> str fails { dv.service_core.ServiceError } {
+    let columns: Vec<str> = []
+    for column in statement.source.columns { columns.push(statement.column(column.source)?) }
+    "SELECT ${std.text.join(columns, ", ")} ${body_sql(statement)?}"
+}
+
+pub fn Statement.select(statement: Statement, columns: Vec<Projection>, limit: u64) -> str fails { dv.service_core.ServiceError } {
+    let parts: Vec<str> = []
+    for i in 0..columns.len() { parts.push("${columns[i].sql} AS c$i") }
+    let listed = std.text.join(parts, ", ")
+    let body = body_sql(statement)?
+    if statement.dialect == .Postgres { "SELECT $listed $body LIMIT $limit" } else { "SELECT TOP ($limit) $listed $body" }
+}

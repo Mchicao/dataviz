@@ -1,0 +1,274 @@
+namespace dv.service_query
+
+pub struct Malformed {
+    pub reason: str
+}
+
+priv fn malformed(reason: str) -> Malformed { Malformed { reason: reason.clone() } }
+
+priv fn only_keys(value: std.json.Value, allowed: [str]) fails { Malformed } {
+    let .Object { keys, .. } = value else { fail malformed("expected an object") }
+    for key in keys.view_of() {
+        if !listed_in(allowed, key) { fail malformed("unknown field $key") }
+    }
+}
+
+priv fn text_at(value: std.json.Value, key: str, fallback: Option<str>) -> str fails { Malformed } {
+    let .Some(found) = value.get_view(key) else {
+        let .Some(text) = fallback else { fail malformed("missing field $key") }
+        return text.clone()
+    }
+    let .Some(text) = found.as_str() else { fail malformed("$key must be a string") }
+    text
+}
+
+priv fn flag_at(value: std.json.Value, key: str, fallback: bool) -> bool fails { Malformed } {
+    let .Some(found) = value.get_view(key) else { return fallback }
+    let .Some(flag) = found.as_bool() else { fail malformed("$key must be a boolean") }
+    flag
+}
+
+priv fn whole_number(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    if dv.pycompat.is_float_text(number.text) || number.text.starts_with("-") { return .None }
+    value.as_u64()
+}
+
+priv fn count_at(value: std.json.Value, key: str) -> Option<u64> fails { Malformed } {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    let .Some(count) = whole_number(found) else { fail malformed("$key must be a whole number") }
+    .Some(count)
+}
+
+priv fn size_at(value: std.json.Value, key: str, required: bool) -> u64 fails { Malformed } {
+    let .Some(found) = value.get_view(key) else {
+        if required { fail malformed("missing field $key") }
+        return 0
+    }
+    if !found.is_array() { fail malformed("$key must be an array") }
+    found.len()
+}
+
+priv fn entry_at(value: std.json.Value, key: str, index: u64) -> view std.json.Value from value fails { Malformed } {
+    let .Some(list) = value.get_view(key) else { fail malformed("missing field $key") }
+    let .Some(entry) = list.at_view(index) else { fail malformed("$key must be an array") }
+    entry
+}
+
+priv fn texts_at(value: std.json.Value, key: str, required: bool) -> Vec<str> fails { Malformed } {
+    let out: Vec<str> = []
+    for i in 0..size_at(value, key, required)? {
+        let .Some(text) = entry_at(value, key, i)?.as_str() else { fail malformed("$key must hold strings") }
+        out.push(move text)
+    }
+    out
+}
+
+pub fn Expression.from_value(value: std.json.Value) -> Expression fails { Malformed } {
+    only_keys(value, ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"])?
+    let children: Vec<Expression> = []
+    for i in 0..size_at(value, "children", false)? {
+        children.push(Expression.from_value(entry_at(value, "children", i)?)?)
+    }
+    Expression {
+        kind: text_at(value, "kind", .Some(""))?,
+        value: value.get("value") ?? std.json.Value.Null,
+        data_type: text_at(value, "data_type", .Some("unknown"))?,
+        name: text_at(value, "name", .Some(""))?,
+        entity: text_at(value, "entity", .Some(""))?,
+        op: text_at(value, "op", .Some(""))?,
+        distinct: flag_at(value, "distinct", false)?,
+        children,
+    }
+}
+
+priv fn expression_at(value: std.json.Value) -> Expression fails { Malformed } {
+    let .Some(found) = value.get_view("expression") else { fail malformed("missing field expression") }
+    Expression.from_value(found)?
+}
+
+priv fn predicates_at(value: std.json.Value, key: str) -> Vec<Predicate> fails { Malformed } {
+    let out: Vec<Predicate> = []
+    for i in 0..size_at(value, key, false)? {
+        let entry = entry_at(value, key, i)?
+        only_keys(entry, ["op", "expression", "values", "context"])?
+        let values: Vec<std.json.Value> = []
+        for j in 0..size_at(entry, "values", false)? { values.push(entry_at(entry, "values", j)?.to_owned()) }
+        out.push(Predicate { op: text_at(entry, "op", .None)?, expression: expression_at(entry)?, values, context: flag_at(entry, "context", false)? })
+    }
+    out
+}
+
+pub fn QuerySpec.from_value(value: std.json.Value) -> QuerySpec fails { Malformed } {
+    only_keys(value, ["from_datasource", "select", "filters", "group_by", "sort_by", "limit", "parameters", "selections", "offset", "facts", "omit_blank_rows", "blanks_as_zero"])?
+    let query = QuerySpec.new(text_at(value, "from_datasource", .Some(""))?)
+    for i in 0..size_at(value, "select", false)? {
+        let entry = entry_at(value, "select", i)?
+        only_keys(entry, ["expression", "alias"])?
+        query.select.push(SelectItem { expression: expression_at(entry)?, alias: text_at(entry, "alias", .Some(""))? })
+    }
+    query.filters = predicates_at(value, "filters")?
+    for i in 0..size_at(value, "group_by", false)? {
+        query.group_by.push(Expression.from_value(entry_at(value, "group_by", i)?)?)
+    }
+    for i in 0..size_at(value, "sort_by", false)? {
+        let entry = entry_at(value, "sort_by", i)?
+        only_keys(entry, ["expression", "direction"])?
+        query.sort_by.push(SortKey { expression: expression_at(entry)?, direction: text_at(entry, "direction", .Some("asc"))? })
+    }
+    query.limit = count_at(value, "limit")?
+    if value.get_view("parameters") is .Some(found) {
+        let .Object { keys, values } = found else { fail malformed("parameters must be an object") }
+        for i in 0..keys.len() { query.parameters.insert(keys.get(i).clone(), values.get(i).clone()) }
+    }
+    query.selections = predicates_at(value, "selections")?
+    query.offset = count_at(value, "offset")?
+    if value.get_view("facts").is_some() { query.facts = texts_at(value, "facts", true)? }
+    query.omit_blank_rows = flag_at(value, "omit_blank_rows", false)?
+    query.blanks_as_zero = flag_at(value, "blanks_as_zero", false)?
+    query
+}
+
+priv fn string_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    items.drain_with { move item => out.push(move item) }
+    .List { items: out }
+}
+
+pub struct JsonObject {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+priv fn json_object() -> JsonObject { JsonObject { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+pub fn JsonObject.push(mut out: JsonObject, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+pub fn JsonObject.finish(move out: JsonObject) -> std.json.Value { .Object { keys: out.keys, values: out.values } }
+
+priv fn strings_value(items: [str]) -> std.json.Value { list_value([string_value(x) for x in items]) }
+
+priv fn count_value(count: Option<u64>) -> std.json.Value {
+    match count {
+        .Some(n) => std.json.Value.from_u64(n),
+        .None => .Null,
+    }
+}
+
+pub fn Expression.to_value(e: Expression) -> std.json.Value {
+    let out = json_object()
+    out.push("kind", string_value(e.kind))
+    out.push("value", e.value.clone())
+    out.push("data_type", string_value(e.data_type))
+    out.push("name", string_value(e.name))
+    out.push("entity", string_value(e.entity))
+    out.push("op", string_value(e.op))
+    out.push("distinct", .Bool(e.distinct))
+    out.push("children", list_value([Expression.to_value(c) for c in e.children]))
+    out.finish()
+}
+
+priv fn predicate_value(p: Predicate) -> std.json.Value {
+    let out = json_object()
+    out.push("op", string_value(p.op))
+    out.push("expression", Expression.to_value(p.expression))
+    out.push("values", list_value(p.values.clone()))
+    if p.context { out.push("context", .Bool(true)) }
+    out.finish()
+}
+
+priv fn select_value(s: SelectItem) -> std.json.Value {
+    let out = json_object()
+    out.push("expression", Expression.to_value(s.expression))
+    out.push("alias", string_value(s.alias))
+    out.finish()
+}
+
+priv fn sort_value(s: SortKey) -> std.json.Value {
+    let out = json_object()
+    out.push("expression", Expression.to_value(s.expression))
+    out.push("direction", string_value(s.direction))
+    out.finish()
+}
+
+pub fn QuerySpec.to_value(q: QuerySpec) -> std.json.Value {
+    let parameters = json_object()
+    q.parameters.for_each { key, value => parameters.push(key, value.clone()) }
+    let out = json_object()
+    out.push("from_datasource", string_value(q.from_datasource))
+    out.push("select", list_value([select_value(s) for s in q.select]))
+    out.push("filters", list_value([predicate_value(p) for p in q.filters]))
+    out.push("group_by", list_value([Expression.to_value(e) for e in q.group_by]))
+    out.push("sort_by", list_value([sort_value(s) for s in q.sort_by]))
+    out.push("limit", count_value(q.limit))
+    out.push("parameters", parameters.finish())
+    out.push("selections", list_value([predicate_value(p) for p in q.selections]))
+    if q.offset.is_some() { out.push("offset", count_value(q.offset)) }
+    if !q.facts.is_empty() { out.push("facts", strings_value(q.facts)) }
+    if q.omit_blank_rows { out.push("omit_blank_rows", .Bool(true)) }
+    if q.blanks_as_zero { out.push("blanks_as_zero", .Bool(true)) }
+    out.finish()
+}
+
+priv fn relationship_from(value: std.json.Value) -> Relationship fails { Malformed } {
+    Relationship {
+        from_entity: text_at(value, "from_entity", .None)?,
+        from_fields: texts_at(value, "from_fields", true)?,
+        to_entity: text_at(value, "to_entity", .None)?,
+        to_fields: texts_at(value, "to_fields", true)?,
+        cardinality: text_at(value, "cardinality", .Some("many_to_one"))?,
+        cross_filter: text_at(value, "cross_filter", .Some("single"))?,
+        active: flag_at(value, "active", true)?,
+        join_key_mode: text_at(value, "join_key_mode", .Some("exact"))?,
+    }
+}
+
+priv fn field_from(value: std.json.Value) -> Field fails { Malformed } {
+    let source_column: Option<str> = .None
+    if value.get_view("source_column") is .Some(found) && !found.is_null() {
+        source_column = .Some(text_at(value, "source_column", .None)?)
+    }
+    let expression: Option<Expression> = .None
+    if value.get_view("expression") is .Some(found) && !found.is_null() {
+        expression = .Some(Expression.from_value(found)?)
+    }
+    Field { name: text_at(value, "name", .None)?, source_column, data_type: text_at(value, "data_type", .Some(""))?, expression }
+}
+
+pub fn SemanticModel.from_value(value: std.json.Value) -> SemanticModel fails { Malformed } {
+    if !value.is_object() { fail malformed("expected an object") }
+    let model = SemanticModel.empty()
+    for i in 0..size_at(value, "entities", false)? {
+        let entry = entry_at(value, "entities", i)?
+        let fields: Vec<Field> = []
+        for j in 0..size_at(entry, "fields", true)? { fields.push(field_from(entry_at(entry, "fields", j)?)?) }
+        model.entities.push(Entity { name: text_at(entry, "name", .None)?, fields })
+    }
+    for i in 0..size_at(value, "relationships", false)? {
+        model.relationships.push(relationship_from(entry_at(value, "relationships", i)?)?)
+    }
+    for i in 0..size_at(value, "metrics", false)? {
+        let entry = entry_at(value, "metrics", i)?
+        model.metrics.push(Metric {
+            name: text_at(entry, "name", .None)?, entity: text_at(entry, "entity", .Some(""))?, expression: expression_at(entry)?,
+        })
+    }
+    for i in 0..size_at(value, "parameters", false)? {
+        let entry = entry_at(value, "parameters", i)?
+        let .Some(default_value) = entry.get_view("default_value") else { fail malformed("missing field default_value") }
+        model.parameters.push(Parameter { name: text_at(entry, "name", .None)?, default_value: default_value.to_owned() })
+    }
+    for i in 0..size_at(value, "rls_intents", false)? {
+        let entry = entry_at(value, "rls_intents", i)?
+        model.rls_intents.push(RowPolicy {
+            entity: text_at(entry, "entity", .None)?, expression: expression_at(entry)?, roles: texts_at(entry, "roles", false)?,
+        })
+    }
+    model
+}

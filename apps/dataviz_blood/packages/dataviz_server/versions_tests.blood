@@ -1,0 +1,62 @@
+namespace dv.dataviz_server
+
+priv fn remember(mut table: VersionTable<u64>, tenant: str, version: str, revision: str, value: u64) {
+    drop_entry(keep_version(mut table, VersionEntry<u64> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), value: std.sync.Shared.new<u64>(value) }))
+}
+
+priv fn reused(mut table: VersionTable<u64>, tenant: str, version: str, revision: str) -> Option<u64> {
+    match move find_version(mut table, tenant, version, revision) {
+        .None => .None
+        .Some(value) => {
+            let found = value.with { held => held }
+            std.sync.Shared.release(move value)
+            .Some(found)
+        }
+    }
+}
+
+test "only the same revision of the same tenant is reused" {
+    let table = new_table<u64>()
+    remember(mut table, "a", "v", "1", 10)
+    assert reused(mut table, "a", "v", "1") == .Some(10)
+    assert reused(mut table, "b", "v", "1").is_none()
+    assert reused(mut table, "a", "v", "2").is_none()
+    remember(mut table, "a", "v", "2", 20)
+    assert reused(mut table, "a", "v", "1").is_none()
+    for n in 1..MAX_VERSIONS { remember(mut table, "a", "v$n", "1", n) }
+    assert reused(mut table, "a", "v", "2") == .Some(20)
+    remember(mut table, "a", "last", "1", 0)
+    assert reused(mut table, "a", "v1", "1").is_none()
+    assert reused(mut table, "a", "v", "2").is_some()
+    assert table.entries.len() == MAX_VERSIONS
+    let VersionTable { entries } = move table
+    for entry in move entries { drop_entry(move entry) }
+}
+
+priv fn viewer() -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal { id: "u", tenant_id: "tenant", issuer: "local", audiences: [], scopes: [], roles: ["owners"], email: .None, expires_at: std.sys.Clock.wall() }
+}
+
+priv fn first_entity(version: dv.service_query.LoadedVersion, who: Option<dv.service_core.Principal>) -> str fails { dv.service_core.ServiceError } { version.semantic(who)?.entities[0].name.clone() }
+
+priv fn read_as(held: std.sync.Shared<dv.service_query.LoadedVersion>, who: Option<dv.service_core.Principal>) -> str {
+    let outcome: Result<str, dv.service_core.ServiceError> = held.with { version => try first_entity(version, who) }
+    match outcome {
+        .Ok(name) => name.clone(),
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+test "an unchanged version is parsed once and still checks the viewer" {
+    let secured = json(r#"{"semantic_model":{"entities":[{"name":"fact","fields":[{"name":"owner"}]}],"rls_intents":[{"entity":"fact","roles":["owners"],"expression":{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"owner"},{"kind":"principal"}]}}]},"runtime_revision":"1"}"#)?
+    provide { std.sys.Clock.Fixed, VersionCache.Memory } {
+        std.sync.Shared.release(VersionCache.keep_loaded("tenant", "v1", "1", dv.service_query.LoadedVersion.new(move secured)))
+        for _ in 0..3 {
+            let .Some(held) = VersionCache.loaded("tenant", "v1", "1") else { return }
+            assert held.strong_count() == 2
+            assert read_as(held, .Some(viewer())) == "fact"
+            assert read_as(held, .None) == "SEMANTIC_RLS_UNAVAILABLE"
+            std.sync.Shared.release(move held)
+        }
+    }
+}

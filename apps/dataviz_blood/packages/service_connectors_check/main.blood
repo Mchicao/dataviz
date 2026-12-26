@@ -1,0 +1,297 @@
+namespace dv.service_connectors_check
+
+priv const PINNED: str = "93.184.216.34"
+priv const LIMIT: u64 = 4194304
+
+priv struct Outcome {
+    result: Result<dv.service_connectors.HttpResponse, dv.service_connectors.TransportError>
+    request: str
+    dialed: Vec<str>
+    elapsed_ms: u64
+}
+
+priv struct Case {
+    url: str
+    addresses: Vec<str>
+    root: Vec<u8>
+    seconds: f64
+    reply: Reply
+}
+
+priv fn case_for(identity: Authority, move reply: Reply) -> Case {
+    Case { url: "https://source.example/items?a=1", addresses: [PINNED.clone()], root: identity.root.clone(), seconds: 10.0, reply }
+}
+
+priv fn json_reply(body: str, status: str = "200 OK", extra: str = "") -> Reply {
+    Reply.Whole { text: "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n${extra}Connection: close\r\n\r\n$body" }
+}
+
+priv fn request_to(url: str) -> dv.service_connectors.HttpRequest {
+    let headers = std.BTreeMap.new<str, str>()
+    headers.insert("Authorization", "Bearer check-token")
+    headers.insert("Host", "evil.example")
+    dv.service_connectors.HttpRequest { method: "GET", url: url.clone(), headers, body: .None }
+}
+
+priv fn run(identity: Authority, scenario: Case) -> Outcome
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    server_for(identity)?.close()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch {
+        _ => fail failed("cannot listen on loopback")
+    }
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { _ => fail failed("cannot read the loopback port") }
+    Stage.prepare(port, scenario.addresses, scenario.root)
+    scope {
+        let serving: std.tasks.Task<str, std.tasks.NoError> = fork { serve_once(listener, identity, scenario.reply) }
+        let started = std.sys.Clock.now()
+        let result: Result<dv.service_connectors.HttpResponse, dv.service_connectors.TransportError> =
+            try dv.service_connectors.HttpTransport.send(request_to(scenario.url), scenario.seconds)
+        let dialed = Stage.dialed()
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+        if dialed.is_empty() {
+            let released: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            if move released is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+        }
+        let request = match std.tasks.Task.join<str, std.tasks.NoError>(move serving) {
+            .Ok(text) => text,
+            .Err(_) => "",
+        }
+        Outcome { result, request, dialed, elapsed_ms }
+    }
+}
+
+priv fn described(outcome: Outcome) -> str {
+    match outcome.result {
+        .Ok(response) => {
+            let body = if response.payload is .Some(value) { "payload ${value.encode().len()}" } else { "no payload" }
+            "${response.status} $body"
+        }
+        .Err(problem) => problem.message(),
+    }
+}
+
+priv fn expect(outcome: Outcome, wanted: str, dials: u64, name: str) fails { CheckFailed } {
+    let found = described(outcome)
+    if found != wanted { fail failed("$name: expected '$wanted', found '$found'") }
+    if outcome.dialed.len() != dials { fail failed("$name: ${outcome.dialed.len()} connections instead of $dials") }
+    for address in outcome.dialed {
+        if address != "$PINNED:443" { fail failed("$name: dialed $address") }
+    }
+}
+
+priv fn pinned_request(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    let outcome = run(identity, case_for(identity, json_reply("{\"ok\":true}")))?
+    expect(outcome, "200 payload 11", 1, "a pinned request")?
+    let sent = std.text.lower(outcome.request)
+    if !sent.starts_with("get /items?a=1 http/1.1\r\n") { fail failed("a pinned request: wrong request line") }
+    if !sent.contains("\r\nhost: source.example\r\n") || sent.contains("evil.example") { fail failed("a pinned request: wrong host header") }
+    if !sent.contains("\r\nauthorization: bearer check-token\r\n") { fail failed("a pinned request: lost a header") }
+}
+
+priv fn refused_targets(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    let blocked = "private destinations require a separate approved transport"
+    for address in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "::ffff:127.0.0.1"] {
+        let scenario = case_for(identity, json_reply("{}"))
+        scenario.addresses = [PINNED.clone(), address.clone()]
+        expect(run(identity, scenario)?, blocked, 0, "a mixed DNS answer with $address")?
+    }
+    let literal = case_for(identity, json_reply("{}"))
+    literal.url = "https://127.0.0.1/"
+    expect(run(identity, literal)?, blocked, 0, "a loopback URL")?
+    let port = case_for(identity, json_reply("{}"))
+    port.url = "https://source.example:8443/"
+    expect(run(identity, port)?, "source requires an HTTPS origin", 0, "another port")?
+}
+
+priv fn redirects(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    for status in ["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        for target in ["https://source.example/other", "http://169.254.169.254/latest"] {
+            let reply = json_reply("{}", status, "Location: $target\r\n")
+            expect(run(identity, case_for(identity, reply))?, "${status[0..3]} no payload", 1, "redirect $status to $target")?
+        }
+    }
+}
+
+priv fn sizes(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    let exact = Reply.Sized { status: "200 OK", head: "\"", fill: LIMIT - 2, tail: "\"" }
+    expect(run(identity, case_for(identity, exact))?, "200 payload $LIMIT", 1, "a response at the limit")?
+    let over = Reply.Sized { status: "200 OK", head: "\"", fill: LIMIT - 1, tail: "\"" }
+    expect(run(identity, case_for(identity, over))?, "source response exceeds byte budget", 1, "a response over the limit")?
+    let refused = Reply.Sized { status: "500 Internal Server Error", head: "", fill: LIMIT * 2, tail: "" }
+    expect(run(identity, case_for(identity, refused))?, "500 no payload", 1, "a large error response")?
+}
+
+priv fn broken_answers(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    expect(run(identity, case_for(identity, json_reply("{oops")))?, "source response is not valid JSON", 1, "invalid JSON")?
+    let cut = Reply.Whole { text: "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":1}" }
+    expect(run(identity, case_for(identity, cut))?, "source HTTP response failed", 1, "a truncated body")?
+    let garbage = Reply.Whole { text: "not http at all\r\n\r\n" }
+    expect(run(identity, case_for(identity, garbage))?, "source HTTP request failed", 1, "a reply that is not HTTP")?
+}
+
+priv fn deadlines(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    let slow = case_for(identity, Reply.Drip { head: "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" })
+    slow.seconds = 0.6
+    let outcome = run(identity, slow)?
+    expect(outcome, "source response timed out", 1, "a slow body")?
+    if outcome.elapsed_ms < 500 || outcome.elapsed_ms > 3000 { fail failed("a slow body: stopped after ${outcome.elapsed_ms} ms") }
+    let silent = case_for(identity, Reply.Drip { head: "HTTP/1.1 200 OK\r\nX-Slow: " })
+    silent.seconds = 0.6
+    let waiting = run(identity, silent)?
+    expect(waiting, "source request timed out", 1, "slow headers")?
+    if waiting.elapsed_ms < 500 || waiting.elapsed_ms > 3000 { fail failed("slow headers: stopped after ${waiting.elapsed_ms} ms") }
+}
+
+priv fn certificates(identity: Authority)
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CheckFailed } {
+    let stranger = authority("source.example")?
+    let untrusted = case_for(stranger, json_reply("{}"))
+    expect(run(identity, untrusted)?, "source HTTP request failed", 1, "an unknown authority")?
+    let other = authority("other.example")?
+    expect(run(other, case_for(other, json_reply("{}")))?, "source HTTP request failed", 1, "a certificate for another host")?
+}
+
+priv fn read_through(url: str, sent: str = "") -> str needs { http.Client } {
+    let request = http.ClientRequest {
+        method: if sent.is_empty() { .Get } else { .Post }, url: url.clone(), headers: http.ClientHeaders.new(),
+        body: if sent.is_empty() { .Empty } else { .Bytes { data: std.bytes.of_str(sent) } },
+        timeout: http.ClientTimeout { connect_ms: 10000, headers_ms: 10000, total_ms: 10000, idle_ms: 10000 },
+    }
+    let (status, _, body) = (http.Client.open(request) catch { problem => return "$problem" }).into_parts()
+    let received = std.bytes.Bytes.new()
+    let text = loop {
+        match (try http.Client.read_body(mut body, 65536)) {
+            .Ok(chunk) => {
+                received.push_bytes(chunk.data.view_of())
+                if chunk.done { break std.text.from_utf8_lossy(received.view_of()) }
+            }
+            .Err(problem) => break "$problem",
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    "$status $text"
+}
+
+priv fn proxied_request(identity: Authority)
+    needs { Stage, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls } fails { CheckFailed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch { _ => fail failed("cannot listen on loopback") }
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { _ => fail failed("cannot read the loopback port") }
+    Stage.prepare(port, [], identity.root)
+    let rules = dv.service_connectors.ProxyRules.from_lookup({ name => if name == "HTTPS_PROXY" { .Some("http://user:pass@$PINNED:3128") } else { .None } })
+    let config = http.ClientReactorConfig.default().with_max_idle_per_host(0).with_allow_private_ips(true)
+    let (answer, seen) = scope {
+        let serving = fork { tunnel_once(listener, identity, json_reply("{\"ok\":true}")) }
+        let answer = provide { http.LiteralLookup, dv.service_connectors.SystemProxy(rules, true), http.Client.Reactor(config) } { read_through("https://source.example/items") }
+        (answer, serving.join_ok())
+    }
+    if Stage.dialed() != ["$PINNED:3128"] { fail failed("a proxied request: dialed ${Stage.dialed().len()} other places") }
+    if seen.asked != "CONNECT source.example:443 HTTP/1.1\r\nHost: source.example:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n" { fail failed("a proxied request: wrong tunnel request") }
+    if !seen.request.starts_with("GET /items HTTP/1.1\r\n") || seen.request.contains("Proxy-") { fail failed("a proxied request: wrong request inside the tunnel") }
+    if answer != "200 {\"ok\":true}" { fail failed("a proxied request: found '$answer'") }
+}
+
+priv struct Through {
+    answer: str
+    seen: Covered
+}
+
+priv fn through_cover(identity: Authority, guard: Authority, roots: str, urls: Vec<str>, plan: CoverPlan, body: str = "") -> Through
+    needs { Stage, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls, dv.openssl.Sys } fails { CheckFailed } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch { _ => fail failed("cannot listen on loopback") }
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { _ => fail failed("cannot read the loopback port") }
+    Stage.prepare(port, [], identity.root)
+    let secure = urls[0].starts_with("https://")
+    let rules = dv.service_connectors.ProxyRules.from_lookup({ name => match name {
+        "HTTPS_PROXY" | "HTTP_PROXY" => .Some("https://user:pass@$PINNED:3129"),
+        "SSL_CERT_FILE" => .Some(roots.clone()),
+        _ => .None,
+    } })
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    scope {
+        let serving = fork { cover_once(listener, guard, identity, plan) }
+        let answers: Vec<str> = provide { http.LiteralLookup, dv.service_connectors.SystemProxy(rules, secure), http.Client.Reactor(config) } { [read_through(url, body) for url in urls] }
+        if Stage.dialed().is_empty() {
+            let released: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+            if move released is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+        }
+        Through { answer: std.text.join(answers, "|"), seen: serving.join_ok() }
+    }
+}
+
+priv fn covered_requests(identity: Authority, folder: str)
+    needs { Stage, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls, dv.openssl.Sys } fails { CheckFailed } {
+    let guard = authority(PINNED)?
+    let roots = "$folder/proxy.pem"
+    std.sys.Fs.write(roots, tls.cert_pem(guard.root)) catch { _ => fail failed("cannot write the proxy authority") }
+    let tunnel = "CONNECT source.example:443 HTTP/1.1\r\nHost: source.example:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+    for version in [dv.openssl.FixtureProtocol.Tls12, dv.openssl.FixtureProtocol.Tls13] {
+        let out = through_cover(identity, guard, roots, ["https://source.example/items"], CoverPlan { version, tunnel: "HTTP/1.1 200 OK\r\n\r\n", inner: json_reply("{\"ok\":true}"), turns: 0 })?
+        if out.answer != "200 {\"ok\":true}" { fail failed("a covered tunnel: found '${out.answer}'") }
+        if out.seen.asked != tunnel { fail failed("a covered tunnel: wrong tunnel request") }
+        if !out.seen.request.starts_with("GET /items HTTP/1.1\r\n") || out.seen.request.contains("Proxy-") { fail failed("a covered tunnel: wrong request inside the tunnel") }
+        let large = through_cover(identity, guard, roots, ["https://source.example/items"], CoverPlan { version, tunnel: "HTTP/1.1 200 OK\r\n\r\n", inner: Reply.Sized { status: "200 OK", head: "<", fill: LIMIT, tail: ">" }, turns: 0 }, "b".repeat(LIMIT))?
+        if large.answer != "200 <${"a".repeat(LIMIT)}>" { fail failed("a large covered tunnel: found ${large.answer.len()} bytes") }
+        if !large.seen.request.ends_with("\r\n\r\n${"b".repeat(LIMIT)}") { fail failed("a large covered tunnel: sent ${large.seen.request.len()} bytes") }
+        let plain = through_cover(identity, guard, roots, ["http://store.example:9000/a?x=1", "http://store.example:9000/b"], CoverPlan { version, tunnel: "", inner: json_reply("{\"ok\":true}"), turns: 2 })?
+        if plain.answer != "200 ok|200 ok" { fail failed("covered plain requests: found '${plain.answer}'") }
+        let lead = "HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"
+        if !plain.seen.asked.starts_with("GET http://store.example:9000/a?x=1 $lead") || !plain.seen.asked.contains("GET http://store.example:9000/b $lead") { fail failed("covered plain requests: wrong requests") }
+    }
+    let refused = through_cover(identity, guard, roots, ["https://source.example/"], CoverPlan { version: .Tls13, tunnel: "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", inner: json_reply("{\"ok\":true}"), turns: 0 })?
+    if refused.answer.starts_with("200") || refused.seen.asked != tunnel || !refused.seen.request.is_empty() { fail failed("a refused covered tunnel: found '${refused.answer}'") }
+    let stranger = authority(PINNED)?
+    let other = authority("other.example")?
+    std.sys.Fs.write("$folder/other.pem", tls.cert_pem(other.root)) catch { _ => fail failed("cannot write the proxy authority") }
+    for (name, wrong, trusted, version) in [
+        ("an unknown authority", stranger, roots.clone(), dv.openssl.FixtureProtocol.Tls13), ("another host", other.clone(), "$folder/other.pem", dv.openssl.FixtureProtocol.Tls12),
+        ("an old protocol", guard.clone(), roots.clone(), dv.openssl.FixtureProtocol.Tls11), ("no trusted authority", guard.clone(), "$folder/missing.pem", dv.openssl.FixtureProtocol.Tls13),
+    ] {
+        let out = through_cover(identity, wrong, trusted, ["https://source.example/"], CoverPlan { version, tunnel: "HTTP/1.1 200 OK\r\n\r\n", inner: json_reply("{\"ok\":true}"), turns: 0 })?
+        if out.answer.starts_with("200") || !out.seen.asked.is_empty() { fail failed("a proxy with $name: found '${out.answer}'") }
+    }
+}
+
+priv fn check()
+    needs { Stage, dv.service_connectors.HttpTransport, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls, dv.openssl.Sys } fails { CheckFailed } {
+    let identity = authority("source.example")?
+    pinned_request(identity)?
+    refused_targets(identity)?
+    redirects(identity)?
+    sizes(identity)?
+    broken_answers(identity)?
+    deadlines(identity)?
+    certificates(identity)?
+    proxied_request(identity)?
+    let folder = "/tmp/dataviz-proxy-${std.enc.hex_str(std.sys.Random.bytes(8) catch { _ => fail failed("no random bytes") })}"
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail failed("cannot create a folder") }
+    let covered: Result<(), CheckFailed> = try covered_requests(identity, folder)
+    std.sys.Fs.remove_tree(folder) ?? ()
+    covered?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let outcome: Result<(), CheckFailed> = provide { std.tasks.Tasks = std.tasks.PoolTasks, StageMemory, HostWire, dv.openssl.Sys, dv.service_connectors.ProxyTls.OpenSsl } {
+        provide { DetourNet, StageDns, StageRoots } {
+            provide { dv.service_connectors.PinnedTransport } { try check() }
+        }
+    }
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("service_connectors checks passed")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("failed: ${problem.what}")
+            1
+        }
+    }
+}

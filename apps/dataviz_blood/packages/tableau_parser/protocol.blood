@@ -1,0 +1,89 @@
+namespace dv.tableau_parser
+
+priv const PROTOCOL: str = "dataviz.tableau_parser.v1"
+priv const MAX_XML_BYTES: u64 = 16777216
+priv const MAX_INPUT_BYTES: u64 = 25165824
+priv const MAX_OUTPUT_BYTES: u64 = 16777216
+priv const MAX_JSON_DEPTH: u64 = 8
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_XML_NODES: u64 = 4000000
+
+@derive(Copy)
+priv struct Budgets {
+    input: u64
+    xml: u64
+    xml_nodes: u64
+    output: u64
+}
+
+priv fn envelope(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", json_text(PROTOCOL))
+    out.push("status", json_text(status))
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn require_keys(request: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if request.len() != keys.len() { fail rejected("bad_request_keys") }
+    for key in keys {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn read_document(request: std.json.Value, budgets: Budgets) -> xml.Document fails { Rejected } {
+    let .Some(value) = request.get_view("xml") else { fail rejected("bad_xml_field") }
+    let .Some(text) = value.as_str() else { fail rejected("bad_xml_field") }
+    if text.len() > budgets.xml { fail rejected("xml_budget") }
+    xml.parse(text, xml.Options { max_nodes: budgets.xml_nodes }) catch {
+        xml.XmlError { fault, .. } => fail rejected(match fault {
+            .DtdDetected => "xml_dtd_forbidden",
+            .NodesLimit => "xml_node_budget",
+            .Other => "malformed_xml",
+        }),
+    }
+}
+
+priv fn execute(input: [u8], budgets: Budgets) -> std.json.Value fails { Rejected } {
+    if input.len() > budgets.input { fail rejected("request_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_XML_BYTES,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    if !(request.get_view("protocol") is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(named) = request.get_view("op") else { fail rejected("bad_operation") }
+    let .Some(op) = named.as_str() else { fail rejected("bad_operation") }
+    if op == "detailed_datasources" {
+        require_keys(request, ["protocol", "op", "xml"])?
+        let document = read_document(request, budgets)?
+        return detailed_datasources(document, document.root_element())
+    }
+    if op != "workbook_ir" { fail rejected("unsupported_operation") }
+    require_keys(request, ["protocol", "op", "xml", "typed"])?
+    let document = read_document(request, budgets)?
+    let .Some(flag) = request.get_view("typed") else { fail rejected("bad_typed_flag") }
+    let .Some(typed) = flag.as_bool() else { fail rejected("bad_typed_flag") }
+    workbook_ir(document, document.root_element(), typed)?
+}
+
+priv fn rejection(reason: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(envelope("rejected", "reason", json_text(reason)).encode()))
+}
+
+priv fn run_with(input: [u8], budgets: Budgets) -> std.bytes.Bytes {
+    try {
+        let text = envelope("ok", "result", execute(input, budgets)?).encode()
+        if text.len() > budgets.output { return rejection("response_budget") }
+        std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    } catch { Rejected { reason } => rejection(reason) }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    run_with(input, Budgets { input: MAX_INPUT_BYTES, xml: MAX_XML_BYTES, xml_nodes: MAX_XML_NODES, output: MAX_OUTPUT_BYTES })
+}

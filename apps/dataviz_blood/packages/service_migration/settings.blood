@@ -1,0 +1,133 @@
+namespace dv.service_migration
+
+pub const DEFAULT_LEASE_SECONDS: u32 = 300
+pub const DEFAULT_HEARTBEAT_SECONDS: u32 = 30
+pub const DEFAULT_IDLE_SECONDS: f64 = 5.0
+pub const DEFAULT_FALLBACK_SECONDS: f64 = 60.0
+pub const MAX_FALLBACK_SECONDS: f64 = 300.0
+priv const DEFAULT_API_USAGE_SECONDS: f64 = 604800.0
+priv const MAINTENANCE_API_USAGE: str = "DATAVIZ_MAINTENANCE_API_USAGE_SECONDS"
+priv const MAINTENANCE_GC: str = "DATAVIZ_MAINTENANCE_GC_SECONDS"
+
+pub struct Misconfigured {
+    pub message: str
+}
+
+priv fn misconfigured(message: str) -> Misconfigured { Misconfigured { message: message.clone() } }
+
+@derive(Copy, Eq)
+pub struct MaintenanceIntervals {
+    pub purge_seconds: Option<f64> = .None
+    pub jobs_seconds: Option<f64> = .None
+    pub proposals_seconds: Option<f64> = .None
+    pub api_usage_seconds: Option<f64> = .None
+    pub gc_seconds: Option<f64> = .None
+}
+
+pub struct WorkerSettings {
+    pub database_url: str
+    pub s3_endpoint_url: str
+    pub s3_bucket: str
+    pub s3_access_key_id: str
+    pub s3_secret_access_key: str
+    pub s3_allow_http: bool
+    pub tenants: Vec<str>
+    pub maintenance: MaintenanceIntervals
+    pub idle_seconds: f64
+    pub lease_seconds: u32
+    pub heartbeat_seconds: u32
+    pub embedded_m_decoder_path: Option<str>
+    pub fallback_seconds: f64
+}
+
+pub service Configuration {
+    fn variable(name: str) -> Option<str>;
+    fn secret(name: str) -> str fails { Misconfigured };
+}
+
+pub layer Configuration.Environment: Configuration needs { std.sys.Env, std.sys.Fs } {
+    fn variable(name: str) -> Option<str> { std.sys.Env.var(name) }
+
+    fn secret(name: str) -> str fails { Misconfigured } {
+        dv.service_core.read_secret(name) catch { error => fail misconfigured(error.detail) }
+    }
+}
+
+priv fn seconds(name: str, fallback: f64) -> f64 needs { Configuration } fails { Misconfigured } {
+    let .Some(raw) = Configuration.variable(name) else { return fallback }
+    dv.pycompat.parse_float(raw) ?? fail misconfigured("$name must be a number")
+}
+
+pub fn worker_settings() -> WorkerSettings needs { Configuration, std.sys.Fs } fails { Misconfigured } {
+    let tenants = tenant_csv("DATAVIZ_WORKER_TENANTS")?
+    let idle_seconds = seconds("DATAVIZ_WORKER_IDLE_SECONDS", DEFAULT_IDLE_SECONDS)?
+    if !(idle_seconds > 0.0 && idle_seconds <= 60.0) { fail misconfigured("DATAVIZ_WORKER_IDLE_SECONDS must be in (0, 60]") }
+    let fallback_seconds = seconds("DATAVIZ_WORKER_FALLBACK_SECONDS", DEFAULT_FALLBACK_SECONDS)?
+    if !(fallback_seconds >= 1.0 && fallback_seconds <= MAX_FALLBACK_SECONDS) {
+        fail misconfigured("DATAVIZ_WORKER_FALLBACK_SECONDS must be in [1, 300]")
+    }
+    let maintenance = MaintenanceIntervals {
+        purge_seconds: maintenance_interval("DATAVIZ_MAINTENANCE_PURGE_SECONDS")?,
+        jobs_seconds: maintenance_interval("DATAVIZ_MAINTENANCE_JOBS_SECONDS")?,
+        proposals_seconds: maintenance_interval("DATAVIZ_MAINTENANCE_PROPOSALS_SECONDS")?,
+        api_usage_seconds: api_usage_interval()?,
+    }
+    let embedded_m_decoder_path = decoder_path()?
+    WorkerSettings {
+        database_url: Configuration.secret("DATAVIZ_DATABASE_URL")?,
+        s3_endpoint_url: Configuration.secret("DATAVIZ_S3_ENDPOINT_URL")?,
+        s3_bucket: Configuration.secret("DATAVIZ_S3_BUCKET")?,
+        s3_access_key_id: Configuration.secret("DATAVIZ_S3_ACCESS_KEY_ID")?,
+        s3_secret_access_key: Configuration.secret("DATAVIZ_S3_SECRET_ACCESS_KEY")?,
+        s3_allow_http: dv.pycompat.lower(Configuration.variable("DATAVIZ_S3_ALLOW_HTTP") ?? "") == "true",
+        tenants,
+        maintenance: MaintenanceIntervals { gc_seconds: maintenance_interval(MAINTENANCE_GC)?, ..maintenance },
+        idle_seconds,
+        lease_seconds: DEFAULT_LEASE_SECONDS,
+        heartbeat_seconds: DEFAULT_HEARTBEAT_SECONDS,
+        embedded_m_decoder_path,
+        fallback_seconds,
+    }
+}
+
+priv fn tenant_csv(name: str) -> Vec<str> needs { Configuration } fails { Misconfigured } {
+    let tenants: Vec<str> = []
+    for part in (Configuration.variable(name) ?? "").split(",") {
+        let tenant = dv.pycompat.strip(part)
+        if !tenant.is_empty() && !tenants.contains(tenant) { tenants.push(tenant) }
+    }
+    if tenants.is_empty() || tenants.contains("*") { fail misconfigured("$name must list explicit tenant ids") }
+    tenants
+}
+
+priv fn maintenance_interval(name: str) -> Option<f64> needs { Configuration } fails { Misconfigured } {
+    let raw = dv.pycompat.strip(Configuration.variable(name) ?? "")
+    if raw.is_empty() { return .None }
+    let .Some(value) = dv.pycompat.parse_float(raw) else { fail misconfigured("$name must be a number") }
+    if value < 1.0 { fail misconfigured("$name must be at least 1 second") }
+    if name == MAINTENANCE_GC && !std.f64.is_finite(value) { fail misconfigured("$name must be finite") }
+    .Some(value)
+}
+
+priv fn api_usage_interval() -> Option<f64> needs { Configuration } fails { Misconfigured } {
+    if Configuration.variable(MAINTENANCE_API_USAGE) is .None { return .Some(DEFAULT_API_USAGE_SECONDS) }
+    maintenance_interval(MAINTENANCE_API_USAGE)?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(resolved) = (try std.sys.Fs.resolve(path)) else { return false }
+    if (try std.sys.Fs.stat(resolved)) is .Ok(found) { found.kind == std.sys.FileKind.File } else { false }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(resolved) = (try std.sys.Fs.resolve(path)) else { return false }
+    if (try std.sys.Fs.stat(resolved)) is .Ok(found) { found.kind == std.sys.FileKind.Dir } else { false }
+}
+
+priv fn decoder_path() -> Option<str> needs { Configuration, std.sys.Fs } fails { Misconfigured } {
+    let name = "DATAVIZ_POWERBI_EMBEDDED_M_DECODER_PATH"
+    let raw = dv.pycompat.strip(Configuration.variable(name) ?? "")
+    if raw.is_empty() { return .None }
+    if !raw.starts_with("/") || !is_file(raw) { fail misconfigured("$name must be an existing absolute file path") }
+    .Some(raw)
+}

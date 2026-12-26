@@ -1,0 +1,249 @@
+namespace dv.service_authorization
+
+priv const PROTOCOL: str = "dataviz.service_authorization.v1"
+priv const MAX_REQUEST_BYTES: u64 = 16777216
+priv const MAX_RESPONSE_BYTES: u64 = 16777216
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_STRING: u64 = 16777216
+priv const MAX_ITEMS: u64 = 100000
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items }
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn ok(result: std.json.Value) -> std.json.Value {
+    let out = envelope("ok")
+    out.push("result", result)
+    out.finish()
+}
+
+priv fn authorized() -> std.json.Value {
+    let result = std.json.object()
+    result.push("authorized", .Bool { value: true })
+    ok(result.finish())
+}
+
+priv fn access_denied(reason: str, message: str) -> std.json.Value {
+    let out = envelope("access_denied")
+    out.push("error_class", text("AccessDeniedError"))
+    out.push("error_code", text("ACCESS_DENIED"))
+    out.push("status_code", std.json.Value.from_u64(403))
+    out.push("reason", text(reason))
+    out.push("message", text(message))
+    out.finish()
+}
+
+priv fn value_error(message: str) -> std.json.Value {
+    let out = envelope("value_error")
+    out.push("error_class", text("ValueError"))
+    out.push("message", text(message))
+    out.finish()
+}
+
+priv fn rejection(reason: str) -> std.json.Value {
+    let out = envelope("rejected")
+    out.push("reason", text(reason))
+    out.finish()
+}
+
+priv fn require_keys(source: std.json.Value, required: Vec<str>, optional: str) fails { Rejected } {
+    for key in required {
+        if source.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+    let extra: u64 = if source.get_view(optional).is_some() { 1 } else { 0 }
+    if source.len() != required.len() + extra { fail rejected("bad_request_keys") }
+}
+
+priv fn bounded(value: std.json.Value) -> str fails { Rejected } {
+    let .Some(found) = value.as_str() else { fail rejected("bad_string_field") }
+    if found.len() > MAX_STRING { fail rejected("string_budget") }
+    found
+}
+
+priv fn string(source: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Some(value) = source.get_view(key) else { fail rejected("missing_field") }
+    bounded(value)?
+}
+
+priv fn nullable_string(source: std.json.Value, key: str) -> Option<str> fails { Rejected } {
+    let .Some(value) = source.get_view(key) else { fail rejected("missing_field") }
+    if value.is_null() { return .None }
+    .Some(bounded(value)?)
+}
+
+priv fn optional_string(source: std.json.Value, key: str) -> Option<str> fails { Rejected } {
+    if source.get_view(key).is_none() { return .None }
+    nullable_string(source, key)?
+}
+
+priv fn string_list(source: std.json.Value, key: str) -> Vec<str> fails { Rejected } {
+    let .Some(value) = source.get_view(key) else { fail rejected("bad_array_field") }
+    let .List { items } = value else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("array_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(found) = items.get(i).as_str() else { fail rejected("bad_array_item") }
+        if found.len() > MAX_STRING { fail rejected("string_budget") }
+        out.push(move found)
+    }
+    out
+}
+
+priv fn grants(source: std.json.Value, key: str, value_key: str) -> Vec<Grant> fails { Rejected } {
+    let .Some(value) = source.get_view(key) else { fail rejected("bad_array_field") }
+    let .List { items } = value else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("array_budget") }
+    let required: Vec<str> = ["tenant_id", "principal_id", "scope", "resource_id", value_key.clone()]
+    let out: Vec<Grant> = []
+    for i in 0..items.len() {
+        if !items.get(i).is_object() { fail rejected("bad_assignment_item") }
+        require_keys(items.get(i), required, "issuer")?
+        out.push(Grant {
+            tenant_id: string(items.get(i), "tenant_id")?,
+            principal_id: string(items.get(i), "principal_id")?,
+            issuer: optional_string(items.get(i), "issuer")?,
+            scope: string(items.get(i), "scope")?,
+            resource_id: string(items.get(i), "resource_id")?,
+            value: string(items.get(i), value_key)?,
+        })
+    }
+    out
+}
+
+priv fn require_access_keys(request: std.json.Value, specific: Vec<str>) fails { Rejected } {
+    let required: Vec<str> = [
+        "protocol", "op", "principal_id", "principal_tenant_id", "resource_tenant_id", "organization_id",
+        "project_id", "version_id",
+    ]
+    for key in specific { required.push(key.clone()) }
+    require_keys(request, required, "principal_issuer")?
+}
+
+priv fn read_principal(request: std.json.Value) -> Principal fails { Rejected } {
+    let id = string(request, "principal_id")?
+    if optional_string(request, "principal_issuer")? is .Some(issuer) { required_id(issuer)? }
+    Principal { id, tenant_id: string(request, "principal_tenant_id")? }
+}
+
+priv fn read_resource(request: std.json.Value) -> Target fails { Rejected } {
+    let tenant_id = string(request, "resource_tenant_id")?
+    let organization_id = string(request, "organization_id")?
+    let project_id = nullable_string(request, "project_id")?
+    let version_id = nullable_string(request, "version_id")?
+    read_target(tenant_id, organization_id, project_id, version_id)?
+}
+
+priv fn answer_effective(request: std.json.Value) -> std.json.Value fails { Rejected, InvalidRole } {
+    require_access_keys(request, ["role_values", "permission_values"])?
+    let principal = read_principal(request)?
+    let target = read_resource(request)?
+    let roles = string_list(request, "role_values")?
+    let permissions = string_list(request, "permission_values")?
+    let effective = effective_permissions(principal, target, roles, permissions)?
+    let names = [permission_name(permission) for permission in effective.permissions.to_vec_cloned()]
+    let result = std.json.object()
+    result.push("permissions", text_list(names))
+    result.push("scope", text(scope_name(effective.scope)))
+    ok(result.finish())
+}
+
+priv fn answer_authorize(request: std.json.Value, key: str) -> std.json.Value fails { Rejected, InvalidRole, AccessDenied } {
+    require_access_keys(request, [key.clone(), "role_values", "permission_values"])?
+    let principal = read_principal(request)?
+    let target = read_resource(request)?
+    let name = string(request, key)?
+    let parsed = if key == "action" { parse_action(name) } else { parse_permission(name) }
+    let .Some(permission) = parsed else { fail rejected("unknown_$key") }
+    let roles = string_list(request, "role_values")?
+    let permissions = string_list(request, "permission_values")?
+    authorize(principal, target, permission, roles, permissions)?
+    authorized()
+}
+
+priv fn answer_apply_authoring(request: std.json.Value) -> std.json.Value fails { Rejected, AccessDenied } {
+    require_access_keys(request, ["permission_values"])?
+    let principal = read_principal(request)?
+    let target = read_resource(request)?
+    authorize_apply_authoring(principal, target, string_list(request, "permission_values")?)?
+    authorized()
+}
+
+priv fn answer_grants(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "tenant_id", "principal_id", "organization_id", "project_id", "version_id",
+        "role_assignments", "permission_assignments",
+    ], "issuer")?
+    let query = GrantQuery {
+        tenant_id: string(request, "tenant_id")?,
+        principal_id: string(request, "principal_id")?,
+        issuer: optional_string(request, "issuer")?,
+        organization_id: string(request, "organization_id")?,
+        project_id: nullable_string(request, "project_id")?,
+        version_id: nullable_string(request, "version_id")?,
+    }
+    let roles = grants(request, "role_assignments", "role")?
+    let permissions = grants(request, "permission_assignments", "permission")?
+    let granted = evaluate_grants(query, roles, permissions)?
+    let result = std.json.object()
+    result.push("roles", text_list(granted.roles))
+    result.push("permissions", text_list(granted.permissions))
+    result.push("scope", text(scope_name(granted.scope)))
+    ok(result.finish())
+}
+
+priv fn execute(input: [u8], max_request_bytes: u64) -> std.json.Value fails { Rejected, InvalidRole, AccessDenied } {
+    if input.len() > max_request_bytes { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    let protocol = request.get_view("protocol")
+    if !(protocol is .Some(value) && value.as_str() is .Some(found) && found == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(op) = request.get_view("op") else { fail rejected("missing_op") }
+    let .Some(name) = op.as_str() else { fail rejected("missing_op") }
+    match name {
+        "effective_permissions" => answer_effective(request)?,
+        "authorize" => answer_authorize(request, "permission")?,
+        "authorize_action" => answer_authorize(request, "action")?,
+        "authorize_apply_authoring" => answer_apply_authoring(request)?,
+        "evaluate_grants" => answer_grants(request)?,
+        _ => fail rejected("unsupported_op"),
+    }
+}
+
+pub fn run_with_budgets(input: [u8], max_request_bytes: u64, max_response_bytes: u64) -> std.bytes.Bytes {
+    let response = try { execute(input, max_request_bytes)? } catch {
+        Rejected { reason } => rejection(reason),
+        InvalidRole { message } => value_error(message),
+        AccessDenied { reason, message } => access_denied(reason, message),
+    }
+    dv.json.finish_response(PROTOCOL, response, max_response_bytes)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    run_with_budgets(input, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES)
+}

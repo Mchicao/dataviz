@@ -69,7 +69,7 @@ test('fits the natural canvas, supports the Studio zoom range, and refits after 
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000);
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(700);
   render(<ZoomableViewport width={1200} height={760}><div>Report</div></ZoomableViewport>);
-  const slider = screen.getByRole('slider', { name: 'Zoom del canvas' }) as HTMLInputElement;
+  const slider = screen.getByRole('slider', { name: 'Zoom del lienzo' }) as HTMLInputElement;
   expect(slider.value).toBe('80');
   fireEvent.click(screen.getByRole('button', { name: 'Aumentar zoom' }));
   expect(slider.value).toBe('90');
@@ -77,15 +77,15 @@ test('fits the natural canvas, supports the Studio zoom range, and refits after 
   expect(slider.value).toBe('80');
   fireEvent.change(slider, { target: { value: '200' } });
   expect((screen.getByRole('button', { name: 'Aumentar zoom' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.wheel(screen.getByLabelText('Canvas del dashboard'), { ctrlKey: true, deltaY: -100 });
+  fireEvent.wheel(screen.getByLabelText('Lienzo del dashboard'), { ctrlKey: true, deltaY: -100 });
   expect(slider.value).toBe('200');
   fireEvent.change(slider, { target: { value: '30' } });
   expect((screen.getByRole('button', { name: 'Reducir zoom' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.wheel(screen.getByLabelText('Canvas del dashboard'), { metaKey: true, deltaY: 100 });
+  fireEvent.wheel(screen.getByLabelText('Lienzo del dashboard'), { metaKey: true, deltaY: 100 });
   expect(slider.value).toBe('30');
-  fireEvent.wheel(screen.getByLabelText('Canvas del dashboard'), { ctrlKey: true, deltaY: -100 });
+  fireEvent.wheel(screen.getByLabelText('Lienzo del dashboard'), { ctrlKey: true, deltaY: -100 });
   expect(slider.value).toBe('40');
-  fireEvent.wheel(screen.getByLabelText('Canvas del dashboard'), { deltaY: -100 });
+  fireEvent.wheel(screen.getByLabelText('Lienzo del dashboard'), { deltaY: -100 });
   expect(slider.value).toBe('40');
   fireEvent.click(screen.getByRole('button', { name: 'Ajustar al espacio disponible' }));
   expect(slider.value).toBe('80');

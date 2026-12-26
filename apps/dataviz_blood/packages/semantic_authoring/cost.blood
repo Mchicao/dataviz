@@ -1,0 +1,212 @@
+namespace dv.semantic_authoring
+
+priv const SOURCE_SCAN_COST_WARNING: str = "Estimated from declared output cardinality only; the source scan/connector cost can be higher and depends on the connector."
+priv const MAX_SERIALIZED_ESTIMATE_OVERHEAD_BYTES: u64 = 2048
+
+@derive(Copy)
+pub struct CostBudgets {
+    pub render_unit_budget: i64
+    pub query_cell_budget: i64
+}
+
+@derive(Copy)
+priv struct Preflight {
+    work: Work
+    nodes: u64
+    scalar_bytes: u64
+}
+
+priv fn integer_budget(object: std.json.Value, key: str) -> i64 fails { EngineError } {
+    if object.get_view(key) is .Some(.Number { value: number }) && is_integer_text(number.text) {
+        return std.num.parse_i64(normalized_integer(number.text)) catch {
+            _ => fail EngineError.invalid("budget_out_of_range", "request $key exceeds the supported integer range"),
+        }
+    }
+    fail EngineError.invalid("invalid_request", "request $key must be an int")
+}
+
+priv fn parse_budgets(object: std.json.Value) -> CostBudgets fails { EngineError } {
+    let render_unit_budget = integer_budget(object, "render_unit_budget")?
+    CostBudgets { render_unit_budget, query_cell_budget: integer_budget(object, "query_cell_budget")? }
+}
+
+priv fn signed(amount: i64) -> std.json.Value { std.json.Value.from_i64(amount) }
+
+priv fn cost_spec(raw: std.json.Value) -> dv.custom_visual.CustomVisualSpec fails { EngineError } {
+    dv.custom_visual.parse_spec(raw) catch {
+        dv.custom_visual.Error.Value(message) => fail EngineError.invalid("invalid_custom_visual_spec", message),
+        dv.custom_visual.Error.Type(message) => fail EngineError.invalid("invalid_custom_visual_spec", message),
+    }
+}
+
+priv fn estimate_value(
+    page_id: str,
+    visual_id: str,
+    operation: str,
+    spec: dv.custom_visual.CustomVisualSpec,
+    cost: dv.custom_visual.Cost,
+    budgets: CostBudgets,
+) -> std.json.Value {
+    let out = Record.new()
+    out.put("page_id", string(page_id))
+    out.put("visual_id", string(visual_id))
+    out.put("operation", string(operation))
+    out.put("max_data_points", signed(spec.max_data_points))
+    out.put("layer_count", count(spec.layer_render_units.len()))
+    out.put("referenced_roles", string_values(spec.roles.keys_cloned()))
+    out.put("estimated_query_cells", signed(cost.query_cells))
+    out.put("estimated_render_units", signed(cost.render_units))
+    out.put("render_unit_budget", signed(budgets.render_unit_budget))
+    out.put("query_cell_budget", signed(budgets.query_cell_budget))
+    out.put("level", string(cost.level))
+    out.put("requires_user_confirmation", .Bool { value: cost.level == "high" })
+    out.finish()
+}
+
+pub fn estimate_custom_visual(
+    raw: std.json.Value,
+    page_id: str,
+    visual_id: str,
+    operation: str,
+    budgets: CostBudgets,
+) -> std.json.Value fails { EngineError } {
+    let spec = cost_spec(raw)?
+    let cost = spec.estimate_cost(budgets.render_unit_budget, budgets.query_cell_budget)
+    estimate_value(page_id, visual_id, operation, spec, cost, budgets)
+}
+
+priv struct CustomVisual {
+    page_id: str
+    visual_id: str
+    operation: str
+    spec: std.json.Value
+}
+
+priv fn custom_visuals(operations: [PresentationOperation]) -> Vec<CustomVisual> {
+    let out: Vec<CustomVisual> = []
+    for operation in operations {
+        if operation.kind == .Remove { continue }
+        let .Some(payload) = operation.payload else { continue }
+        match operation.target {
+            .Visual { page_id } => push_custom_visual(mut out, page_id, payload, operation.kind),
+            .Page => {
+                let page_id = text(payload, "page_id").to_owned()
+                for visual in entries(payload, "visuals", []) {
+                    push_custom_visual(mut out, page_id, visual, operation.kind)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_custom_visual(mut out: Vec<CustomVisual>, page_id: str, visual: std.json.Value, kind: OpKind) {
+    if text(visual, "intent") != "custom_visual" { return }
+    let .Some(spec) = custom_spec(visual) else { return }
+    out.push(CustomVisual {
+        page_id: page_id.clone(), visual_id: text(visual, "visual_id").to_owned(), operation: kind.label(), spec,
+    })
+}
+
+pub fn estimate_presentation_operations(
+    operations: [PresentationOperation],
+    budgets: CostBudgets,
+) -> std.json.Value fails { EngineError } {
+    let visuals: Vec<std.json.Value> = []
+    let query_total: i64 = 0
+    let render_total: i64 = 0
+    let level = "normal"
+    for visual in custom_visuals(operations) {
+        let spec = cost_spec(visual.spec)?
+        let cost = spec.estimate_cost(budgets.render_unit_budget, budgets.query_cell_budget)
+        if cost.level == "high" { level = "high" }
+        query_total = query_total.checked_add(cost.query_cells) catch {
+            _ => fail EngineError.bounds("overflow", "query cell total overflowed"),
+        }
+        render_total = render_total.checked_add(cost.render_units) catch {
+            _ => fail EngineError.bounds("overflow", "render unit total overflowed"),
+        }
+        visuals.push(estimate_value(visual.page_id, visual.visual_id, visual.operation, spec, cost, budgets))
+    }
+    let budget_values = Record.new()
+    budget_values.put("render_units", signed(budgets.render_unit_budget))
+    budget_values.put("query_cells", signed(budgets.query_cell_budget))
+    let totals = Record.new()
+    totals.put("custom_visual_count", count(visuals.len()))
+    totals.put("estimated_query_cells", signed(query_total))
+    totals.put("estimated_render_units", signed(render_total))
+    let warnings: Vec<str> = if visuals.is_empty() { [] } else { [SOURCE_SCAN_COST_WARNING.clone()] }
+    let out = Record.new()
+    out.put("basis", string("declared_output_cardinality"))
+    out.put("level", string(level))
+    out.put("requires_user_confirmation", .Bool { value: level == "high" })
+    out.put("budgets", budget_values.finish())
+    out.put("totals", totals.finish())
+    out.put("visuals", list_value(visuals))
+    out.put("warnings", string_values(warnings))
+    out.finish()
+}
+
+priv fn add_scalar_bytes(mut state: Preflight, amount: u64, budget: Budget) fails { EngineError } {
+    state.scalar_bytes = state.scalar_bytes.saturating_add(amount)
+    if state.scalar_bytes > budget.max_input_bytes {
+        fail EngineError.bounds("scalar_bytes", "request exceeds the scalar byte budget")
+    }
+}
+
+priv fn check_child_depth(depth: u64, budget: Budget) fails { EngineError } {
+    if depth + 1 > budget.max_depth { fail EngineError.bounds("depth", "request exceeds the nesting depth budget") }
+}
+
+priv fn preflight_node(value: std.json.Value, depth: u64, mut state: Preflight, budget: Budget) fails { EngineError } {
+    state.nodes += 1
+    if state.nodes > budget.max_nodes { fail EngineError.bounds("nodes", "request exceeds the node budget") }
+    match value {
+        .Null | .Bool { .. } => {}
+        .Str { value: content } => add_scalar_bytes(mut state, content.len(), budget)?,
+        .Number { value: number } => {
+            let parsed: Option<i64> = try std.num.parse_i64(normalized_integer(number.text))
+            if is_integer_text(number.text) && parsed.is_none() {
+                fail EngineError.bounds("int_bits", "request integer exceeds the supported integer range")
+            }
+        }
+        .List { items } => {
+            spend(mut state.work, items.len())?
+            check_child_depth(depth, budget)?
+            for i in 0..items.len() { preflight_node(items.get(i), depth + 1, mut state, budget)? }
+        }
+        .Object { keys, values } => {
+            spend(mut state.work, keys.len())?
+            let key_bytes: u64 = 0
+            for i in 0..keys.len() { key_bytes += keys.get(i).len() }
+            add_scalar_bytes(mut state, key_bytes, budget)?
+            check_child_depth(depth, budget)?
+            for i in 0..values.len() { preflight_node(values.get(i), depth + 1, mut state, budget)? }
+        }
+    }
+}
+
+priv fn preflight(budget: Budget) -> Preflight {
+    Preflight { work: new_work(budget.max_work), nodes: 0, scalar_bytes: 0 }
+}
+
+pub fn cost_preflight_value(value: std.json.Value, budget: Budget) fails { EngineError } {
+    let state = preflight(budget)
+    preflight_node(value, 0, mut state, budget)?
+    spend(mut state.work, state.nodes)?
+}
+
+pub fn cost_preflight_operations(operations: [PresentationOperation], budget: Budget) fails { EngineError } {
+    let state = preflight(budget)
+    for operation in operations {
+        if operation.payload is .Some(payload) { preflight_node(payload, 0, mut state, budget)? }
+    }
+    spend(mut state.work, state.nodes)?
+    let output_bytes: u64 = 512
+    for visual in custom_visuals(operations) {
+        output_bytes += (visual.page_id.len() + visual.visual_id.len()) * 6 + MAX_SERIALIZED_ESTIMATE_OVERHEAD_BYTES
+        if output_bytes > budget.max_output_bytes {
+            fail EngineError.bounds("output_bytes", "cost report exceeds output admission budget")
+        }
+    }
+}

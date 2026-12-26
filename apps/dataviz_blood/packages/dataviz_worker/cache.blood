@@ -1,0 +1,195 @@
+namespace dv.dataviz_worker
+
+priv fn tableau_ast(document: dv.service_migration.SourceAst) -> dv.service_hydration.SourceAst fails { dv.service_core.ServiceError } {
+    dv.service_hydration.SourceAst.from_value(document.to_value()) catch { dv.service_hydration.InvalidAst { message } => fail internal(message) }
+}
+
+priv fn query_ast(document: dv.service_migration.SourceAst) -> dv.service_powerquery.SourceAst fails { dv.service_core.ServiceError } {
+    dv.service_powerquery.SourceAst.from_json(document.to_value()) catch { _ => fail internal("Invalid SourceAST") }
+}
+
+priv fn model_limits(limits: dv.service_migration.HydrationLimits) -> dv.service_pbix.HydrationLimits {
+    dv.service_pbix.HydrationLimits {
+        max_rows: limits.max_rows,
+        max_cells: limits.max_cells,
+        max_decoder_calls: limits.max_decoder_calls,
+        max_output_bytes: limits.max_output_bytes,
+        max_seconds: limits.max_seconds,
+        max_memory_bytes: dv.service_pbix.MEMORY_CAP_BYTES,
+    }
+}
+
+priv fn finding_kind(kind: str) -> str {
+    let known = ["sensitive_field", "bearer_token", "embedded_secret", "connection_string", "api_key", "password"]
+    if among(known, kind) { kind.clone() } else { "embedded_secret" }
+}
+
+priv fn finding_severity(severity: str) -> str { if among(["critical", "high", "medium", "low"], severity) { severity.clone() } else { "high" } }
+
+priv fn scan_report(scan: dv.service_pbix.CredentialScanReport) -> dv.service_migration.CredentialScanReport {
+    let findings: Vec<dv.credential_safety.Finding> = []
+    for found in scan.findings {
+        findings.push(dv.credential_safety.Finding {
+            kind: finding_kind(found.kind),
+            severity: finding_severity(found.severity),
+            source: found.source.clone(),
+            line: found.line,
+            message: found.message.clone(),
+        })
+    }
+    dv.service_migration.CredentialScanReport {
+        findings, scanned_files: scan.scanned_files, redactions: scan.redactions, skipped_files: scan.skipped_files,
+    }
+}
+
+priv fn model_hydration(hydration: dv.service_pbix.PbixModelHydration) -> dv.service_migration.PowerBiHydration {
+    let out = dv.service_migration.PowerBiHydration.new()
+    hydration.datasets.for_each { name, dataset =>
+        out.datasets.insert(name.clone(), dv.service_migration.MaterializedDataset {
+            name: dataset.name.clone(),
+            parquet_path: dataset.parquet_path.clone(),
+            schema: [dv.service_migration.DatasetColumn { name: column.name.clone(), data_type: column.data_type.clone(), nullable: column.nullable } for column in dataset.schema],
+            row_count: dataset.row_count,
+            aliases: dataset.aliases.clone(),
+        })
+    }
+    hydration.sources.for_each { name, source =>
+        out.sources.push(dv.service_migration.HydratedSource {
+            name: name.clone(),
+            state: dv.service_migration.SourceStatus { status: source.status.clone(), reason: .None, rows: .Some(source.rows), partitions: source.partitions },
+        })
+    }
+    if !hydration.decoder_sha256.is_empty() { out.decoder_sha256 = .Some(hydration.decoder_sha256.clone()) }
+    if !hydration.decoder_versions.is_empty() {
+        let versions = record()
+        hydration.decoder_versions.for_each { name, version => put(mut versions, name, quoted(version)) }
+        out.decoder_versions = .Some(finished(move versions))
+    }
+    out
+}
+
+priv fn query_hydration(hydration: dv.service_powerquery.PowerBIHydration) -> dv.service_migration.PowerBiHydration {
+    let out = dv.service_migration.PowerBiHydration.new()
+    hydration.datasets.for_each { name, dataset =>
+        out.datasets.insert(name.clone(), dv.service_migration.MaterializedDataset {
+            name: dataset.name.clone(),
+            parquet_path: dataset.parquet_path.clone(),
+            schema: [dv.service_migration.DatasetColumn { name: column.name.clone(), data_type: column.data_type.clone(), nullable: column.nullable } for column in dataset.schema],
+            row_count: dataset.row_count,
+            aliases: dataset.aliases.clone(),
+        })
+    }
+    hydration.sources.for_each { name, source =>
+        out.sources.push(dv.service_migration.HydratedSource {
+            name: name.clone(),
+            state: dv.service_migration.SourceStatus { status: source.status.clone(), reason: source.reason.clone(), rows: source.rows, partitions: source.partitions },
+        })
+    }
+    out.decoder_sha256 = hydration.decoder_sha256.clone()
+    out
+}
+
+priv fn packaged_datasets(datasets: std.BTreeMap<str, dv.service_hydration.MaterializedDataset>) -> std.BTreeMap<str, dv.service_migration.MaterializedDataset> {
+    let out = std.BTreeMap.new<str, dv.service_migration.MaterializedDataset>()
+    datasets.for_each { name, dataset =>
+        out.insert(name.clone(), dv.service_migration.MaterializedDataset {
+            name: dataset.name.clone(),
+            parquet_path: dataset.parquet_path.clone(),
+            schema: [dv.service_migration.DatasetColumn { name: column.name.clone(), data_type: column.data_type.clone(), nullable: column.nullable } for column in dataset.schema],
+            row_count: dataset.row_count,
+            aliases: dataset.aliases.clone(),
+            omitted_columns: dataset.omitted_columns.clone(),
+        })
+    }
+    out
+}
+
+priv layer EmbeddedM.Live: dv.service_powerquery.EmbeddedM {
+    fn respond(expression: str, max_output_bytes: u64) -> Vec<u8> fails { dv.service_powerquery.EmbeddedRefusal } {
+        let table = dv.hyper_boundary.decode(expression) catch { problem => fail .Decode(problem.code()) }
+        let out = dv.hyper_boundary.render(table, max_output_bytes) catch { problem => fail .Output(problem.code()) }
+        out.view_of().to_vec()
+    }
+}
+
+pub layer PowerBiDatasetHydrator.Live: dv.service_migration.PowerBiDatasetHydrator needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn hydrate_powerbi_datasets(document: dv.service_migration.SourceAst, limits: dv.service_migration.HydrationLimits, output_dir: str) -> dv.service_migration.PowerBiHydration
+        fails { dv.service_migration.HydrationFailure } {
+        let request = dv.service_powerquery.HydrateRequest {
+            source_ast: query_ast(document) catch { problem => fail .Service(problem) },
+            output_dir: output_dir.clone(),
+            decoder: .Some(dv.service_powerquery.EmbeddedMDecoder.default()),
+            limits: dv.service_powerquery.HydrationLimits {
+                max_rows: limits.max_rows,
+                max_cells: limits.max_cells,
+                max_decoder_calls: limits.max_decoder_calls,
+                max_output_bytes: limits.max_output_bytes,
+                max_seconds: limits.max_seconds,
+            },
+            excel_inputs: .None,
+            json_inputs: .None,
+            evaluation_time: .None,
+        }
+        let hydration = provide { EmbeddedM.Live } {
+            dv.service_powerquery.hydrate_powerbi_datasets(request) catch { problem => fail .Service(problem) }
+        }
+        query_hydration(hydration)
+    }
+
+    fn hydrate_pbip_model_cache(document: dv.service_migration.SourceAst, model_cache: Option<str>, hydration: dv.service_migration.PowerBiHydration, limits: dv.service_migration.HydrationLimits, output_dir: str) -> dv.service_migration.PowerBiHydration
+        fails { dv.service_migration.HydrationFailure } {
+        let .Some(path) = model_cache else { return hydration.clone() }
+        let output = dv.service_pbix.decode_model_cache(path, model_limits(limits), .Some(output_dir.clone())) catch {
+            problem => {
+                if !hydration.datasets.is_empty() && problem.code != .Security { return hydration.clone() }
+                fail .Service(dv.service_migration.pbix_failure(.Model(problem.reason())))
+            }
+        }
+        let decoded = model_hydration(output.hydration)
+        let out = hydration.clone()
+        decoded.datasets.for_each { name, dataset => if !out.datasets.contains(name) { out.datasets.insert(name.clone(), dataset.clone()) } }
+        for source in decoded.sources {
+            if out.source(source.name).is_none() { out.sources.push(source.clone()) }
+        }
+        if out.decoder_sha256.is_none() { out.decoder_sha256 = decoded.decoder_sha256.clone() }
+        if out.decoder_versions.is_none() { out.decoder_versions = decoded.decoder_versions.clone() }
+        out
+    }
+}
+
+pub layer PbixImporter.Live: dv.service_migration.PbixImporter needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn import_pbix_with_security(source: str, workspace_root: str, archive: dv.service_migration.ArchiveLimits, hydration: dv.service_migration.HydrationLimits, output_dir: str) -> dv.service_migration.PowerBiImport
+        fails { dv.service_migration.PbixImportFailure } {
+        let options = dv.service_pbix.PbixImportOptions {
+            workspace_root: .Some(workspace_root.clone()),
+            max_archive_files: archive.max_files,
+            max_expanded_bytes: archive.max_expanded_bytes,
+            limits: model_limits(hydration),
+        }
+        let output = dv.service_pbix.import_pbix_with_security(source, options, .Some(output_dir.clone())) catch { problem => fail .Model(problem.message.clone()) }
+        let found = model_hydration(output.hydration)
+        let is_hydrated = !found.datasets.is_empty() || !found.sources.is_empty()
+        dv.service_migration.PowerBiImport {
+            source_ast: output.ast.clone(),
+            credential_report: scan_report(output.scan),
+            hydration: if is_hydrated { .Some(found) } else { .None },
+        }
+    }
+}
+
+pub layer TableauDatasetMaterializer.Live: dv.service_migration.TableauDatasetMaterializer needs { dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    fn materialize_tableau_datasets(document: dv.service_migration.SourceAst, package: dv.service_migration.TableauPackage, max_rows: u64, output_dir: str, row_filters: Vec<dv.service_migration.SourceRowFilters>) -> std.BTreeMap<str, dv.service_migration.MaterializedDataset>
+        fails { dv.service_core.ServiceError } {
+        let options = dv.service_hydration.MaterializeOptions.new(output_dir)
+        options.max_rows = max_rows
+        for filters in row_filters { options.row_filters.insert(filters.datasource.clone(), filters.rows.clone()) }
+        options.hyperd_path = std.sys.Env.var("DATAVIZ_HYPERD_PATH")
+        let source = dv.service_hydration.TableauPackage {
+            source_path: package.source_path.clone(),
+            workbook_path: package.workbook_path.clone(),
+            data_root: package.data_root.clone(),
+            artifact_hash: package.artifact_hash.clone(),
+        }
+        packaged_datasets(dv.service_hydration.materialize_tableau_datasets(tableau_ast(document)?, source, options)?)
+    }
+}

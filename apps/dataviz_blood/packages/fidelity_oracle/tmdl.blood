@@ -1,0 +1,106 @@
+namespace dv.fidelity_oracle
+
+priv const RELATIONSHIP: str = "(?m)^\trelationship\\s+(?:'([^']+)'|\\[([^\\]]+)\\])\\s*\\[([^\\]]+)\\]\\s+to\\s+(?:'([^']+)'|\\[([^\\]]+)\\])\\s*\\[([^\\]]+)\\]"
+
+priv struct Patterns {
+    table: regex.Matcher
+    column: regex.Matcher
+    measure: regex.Matcher
+    relationship: regex.Matcher
+}
+
+priv struct Link {
+    from_entity: str
+    to_entity: str
+}
+
+priv struct Table {
+    name: str
+    columns: std.BTreeMap<str, ()>
+    file_path: str
+}
+
+priv fn compiled(pattern: str) -> regex.Matcher fails { dv.fidelity_corpus.Failure } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => fail .Internal }
+}
+
+priv fn compile_patterns() -> Patterns fails { dv.fidelity_corpus.Failure } {
+    Patterns {
+        table: compiled("(?m)^table\\s+(.+)$$")?,
+        column: compiled("(?m)^\tcolumn\\s+(.+?)\\s*$$")?,
+        measure: compiled("(?m)^\tmeasure\\s+'([^']+)'")?,
+        relationship: compiled(RELATIONSHIP)?,
+    }
+}
+
+priv fn strip_quotes(value: str) -> str {
+    let trimmed = dv.pycompat.strip(value)
+    if trimmed.len() < 2 { return trimmed }
+    let first = trimmed.byte(0)
+    if (first == '"' || first == '\'') && trimmed.byte(trimmed.len() - 1) == first {
+        trimmed[1..trimmed.len() - 1].clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn parse_table(path: str, content: str, patterns: Patterns) -> Option<Table> {
+    let .Some(header) = patterns.table.captures(content) else { return .None }
+    let columns = std.BTreeMap.new<str, ()>()
+    for found in patterns.column.captures_all(content) {
+        columns.insert(strip_quotes(found.text(content, 1) ?? ""), ())
+    }
+    .Some(Table { name: strip_quotes(header.text(content, 1) ?? ""), columns, file_path: path.clone() })
+}
+
+priv fn parse_measures(content: str, patterns: Patterns) -> Vec<str> {
+    [found.text(content, 1) ?? "" for found in patterns.measure.captures_all(content)]
+}
+
+priv fn quoted_or_bracketed(found: regex.Captures, content: str, group: u64) -> str {
+    let quoted = found.text(content, group) ?? ""
+    if quoted.is_empty() { strip_quotes(found.text(content, group + 1) ?? "") } else { quoted }
+}
+
+priv fn parse_model_links(content: str, patterns: Patterns) -> Vec<Link> {
+    let out: Vec<Link> = []
+    for found in patterns.relationship.captures_all(content) {
+        let from_entity = quoted_or_bracketed(found, content, 1)
+        let to_entity = quoted_or_bracketed(found, content, 4)
+        if !from_entity.is_empty() && !to_entity.is_empty() { out.push(Link { from_entity, to_entity }) }
+    }
+    out
+}
+
+priv fn table_of_reference(value: str) -> str {
+    let text = dv.pycompat.strip(value)
+    let dot: Option<u64> = try text.rfind(".")
+    if dot is .Some(at) { strip_quotes(text[..at]) } else { "" }
+}
+
+priv fn add_link(mut out: Vec<Link>, from_ref: str, to_ref: str) {
+    if from_ref.is_empty() || to_ref.is_empty() { return }
+    let from_entity = table_of_reference(from_ref)
+    let to_entity = table_of_reference(to_ref)
+    if !from_entity.is_empty() && !to_entity.is_empty() { out.push(Link { from_entity, to_entity }) }
+}
+
+priv fn parse_links(content: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let from_ref = ""
+    let to_ref = ""
+    for raw in content.replace("\r", "\n").split("\n") {
+        let line = dv.pycompat.strip(raw)
+        if line.starts_with("relationship ") {
+            add_link(mut out, from_ref, to_ref)
+            from_ref = ""
+            to_ref = ""
+        } else if line.starts_with("fromColumn:") {
+            from_ref = dv.pycompat.strip(line["fromColumn:".len()..])
+        } else if line.starts_with("toColumn:") {
+            to_ref = dv.pycompat.strip(line["toColumn:".len()..])
+        }
+    }
+    add_link(mut out, from_ref, to_ref)
+    out
+}

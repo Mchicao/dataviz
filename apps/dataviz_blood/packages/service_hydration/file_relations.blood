@@ -1,0 +1,421 @@
+namespace dv.service_hydration
+
+priv const MAX_HEADER_ROWS: u64 = 100
+priv const MAX_FILES: u64 = 1000
+priv const ROOT_TABLE: str = "\0root"
+priv const TABLE_NAME: str = "Table Name"
+
+priv struct NamedColumn {
+    name: str
+    datatype: str
+}
+
+priv struct FilePart {
+    name: str
+    file: str
+    sheet: Option<str>
+    text: Option<TextFormat>
+    columns: Vec<NamedColumn>
+}
+
+priv struct Pivot {
+    names: str
+    names_type: str
+    values: str
+    labels: Vec<str>
+    fields: Vec<str>
+}
+
+priv struct FileTable {
+    name: str
+    parts: Vec<FilePart>
+    united: Vec<NamedColumn>
+    pivot: Option<Pivot>
+}
+
+priv struct FileContext {
+    name: str
+    types: std.BTreeMap<str, str>
+    root: str
+    max_rows: u64
+}
+
+priv struct FileRows {
+    table: TypedTable
+    omitted: Vec<str>
+}
+
+priv fn bad_description() -> PackagedDataError { packaged("The description of the packaged files is not valid") }
+
+priv fn needed_text(value: std.json.Value, key: str) -> str fails { PackagedDataError } {
+    let .Some(found) = view_text(value, key) else { fail bad_description() }
+    found
+}
+
+priv fn text_items(value: std.json.Value, key: str) -> Vec<str> fails { PackagedDataError } {
+    let .Some(items) = list_at(value, key) else { fail bad_description() }
+    let out: Vec<str> = []
+    for item in items {
+        let .Some(text) = item.as_str() else { fail bad_description() }
+        out.push(text)
+    }
+    out
+}
+
+priv fn named_columns(value: std.json.Value, key: str) -> Vec<NamedColumn> fails { PackagedDataError } {
+    let out: Vec<NamedColumn> = []
+    let items: Vec<std.json.Value> = list_at(value, key) ?? []
+    for item in items {
+        let .List { items: pair } = item else { fail bad_description() }
+        if pair.len() != 2 { fail bad_description() }
+        let .Some(name) = pair[0].as_str() else { fail bad_description() }
+        let .Some(datatype) = pair[1].as_str() else { fail bad_description() }
+        out.push(NamedColumn { name, datatype })
+    }
+    out
+}
+
+priv fn text_format(value: std.json.Value) -> TextFormat fails { PackagedDataError } {
+    let header = value.get_view("header")
+    if header.is_none() { fail bad_description() }
+    TextFormat {
+        separator: needed_text(value, "separator")?,
+        charset: needed_text(value, "charset")?,
+        locale: needed_text(value, "locale")?,
+        header: header is .Some(flag) && flag.as_bool() == .Some(true),
+    }
+}
+
+priv fn file_part(value: std.json.Value) -> FilePart fails { PackagedDataError } {
+    let text: Option<TextFormat> = .None
+    if object_at(value, "text") is .Some(format) { text = .Some(text_format(format)?) }
+    FilePart {
+        name: needed_text(value, "name")?,
+        file: needed_text(value, "file")?,
+        sheet: view_text(value, "sheet"),
+        text,
+        columns: named_columns(value, "columns")?,
+    }
+}
+
+priv fn pivot_part(value: std.json.Value) -> Pivot fails { PackagedDataError } {
+    Pivot {
+        names: needed_text(value, "names")?,
+        names_type: needed_text(value, "names_type")?,
+        values: needed_text(value, "values")?,
+        labels: text_items(value, "labels")?,
+        fields: text_items(value, "fields")?,
+    }
+}
+
+priv fn file_table(value: std.json.Value) -> FileTable fails { PackagedDataError } {
+    let .Some(items) = list_at(value, "parts") else { fail bad_description() }
+    let parts: Vec<FilePart> = []
+    for item in items { parts.push(file_part(item)?) }
+    let pivot: Option<Pivot> = .None
+    if object_at(value, "pivot") is .Some(found) { pivot = .Some(pivot_part(found)?) }
+    FileTable { name: needed_text(value, "name")?, parts, united: named_columns(value, "united")?, pivot }
+}
+
+priv fn is_file_relation(federation: Option<std.json.Value>) -> bool {
+    federation is .Some(spec) && (view_text(spec, "kind") ?? "") == "files"
+}
+
+priv fn load_file_relation(datasource: SourceNode, federation: std.json.Value, root: str, max_rows: u64) -> FileRows needs { std.sys.Fs } fails { PackagedDataError } {
+    let .Some(items) = list_at(federation, "tables") else { fail bad_description() }
+    let tables: Vec<FileTable> = []
+    let count: u64 = 0
+    for item in items {
+        let table = file_table(item)?
+        count += table.parts.len()
+        tables.push(move table)
+    }
+    if count > MAX_FILES { fail packaged("The datasource reads too many files") }
+    let context = FileContext { name: datasource.name.clone(), types: column_datatypes(.Some(datasource.clone())), root: root.clone(), max_rows }
+    let frames = std.BTreeMap.new<str, TypedTable>()
+    for table in tables {
+        if frames.contains(table.name) { fail packaged("The datasource repeats a table name") }
+        frames.insert(table.name.clone(), context.table(table)?)
+    }
+    let current = federate_tables(frames, object_at(federation, "root"), .Some(max_rows))?
+    let omitted: Vec<str> = []
+    let lookups: Vec<std.json.Value> = list_at(federation, "lookups") ?? []
+    for lookup in lookups {
+        let name = needed_text(lookup, "table")?
+        let left = needed_text(lookup, "left")?
+        let right = needed_text(lookup, "right")?
+        let .Some(frame) = frames.get_cloned(name) else { fail packaged("A related table is missing") }
+        let found = frame.column_index(right)
+        let is_unique = found is .Some(at) && has_unique_keys(frame.data[at])
+        if !is_unique || current.column_index(left).is_none() {
+            omitted.append_cloned(frame.columns)
+            continue
+        }
+        let key = current.columns.len() + (found ?? 0)
+        let related_rows = frame.row_count
+        let sides = std.BTreeMap.new<str, TypedTable>()
+        sides.insert(ROOT_TABLE.clone(), current)
+        sides.insert(name.clone(), frame)
+        current = federate_tables(sides, .Some(lookup_spec(name, left, right)), .Some(max_rows))?
+        if distinct_keys(current.data[key]) < related_rows { omitted.push(left_out_rows(name, UNMATCHED_ROWS)) }
+    }
+    FileRows { table: current, omitted }
+}
+
+priv fn table_spec(name: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", .Str { value: "table" })
+    out.push("name", .Str { value: name.clone() })
+    out.finish()
+}
+
+priv fn lookup_spec(table: str, left: str, right: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", .Str { value: "join" })
+    out.push("join", .Str { value: "left" })
+    out.push("left", table_spec(ROOT_TABLE))
+    out.push("right", table_spec(table))
+    out.push("left_table", .Str { value: ROOT_TABLE })
+    out.push("left_field", .Str { value: left.clone() })
+    out.push("right_table", .Str { value: table.clone() })
+    out.push("right_field", .Str { value: right.clone() })
+    out.finish()
+}
+
+priv fn has_unique_keys(keys: ColumnData) -> bool {
+    let seen = std.BTreeSet.new<JoinKey>()
+    for row in 0..keys.len() {
+        let .Some(key) = key_at(keys, row, is_float(keys)) else { continue }
+        if seen.contains(key) { return false }
+        seen.insert(move key)
+    }
+    true
+}
+
+priv fn distinct_keys(keys: ColumnData) -> u64 {
+    let seen = std.BTreeSet.new<JoinKey>()
+    for row in 0..keys.len() { if key_at(keys, row, is_float(keys)) is .Some(key) { seen.insert(key) } }
+    seen.len()
+}
+
+priv fn FileContext.limit(context: FileContext, rows: u64) fails { PackagedDataError } {
+    if rows > context.max_rows { fail row_limit(context.name) }
+}
+
+priv fn FileContext.table(context: FileContext, table: FileTable) -> TypedTable needs { std.sys.Fs } fails { PackagedDataError } {
+    let rows: u64 = 0
+    let frames: Vec<TypedTable> = []
+    for part in table.parts {
+        let frame = context.part(part, table.pivot.is_some())?
+        rows += frame.row_count
+        context.limit(rows)?
+        frames.push(move frame)
+    }
+    if table.united.is_empty() && frames.len() != 1 { fail packaged("The datasource has a table without a file") }
+    let frame = if table.united.is_empty() { frames[0].clone() } else { unite(table, frames)? }
+    if table.pivot is .Some(pivot) { return context.pivot(frame, pivot)? }
+    frame
+}
+
+priv fn FileContext.part(context: FileContext, part: FilePart, is_pivoted: bool) -> TypedTable needs { std.sys.Fs } fails { PackagedDataError } {
+    let base = canonical_root(context.root)?
+    let .Some(path) = resolve_member(context.root, base, part.file)? else { fail packaged("A packaged file is missing") }
+    if part.text is .Some(format) { return context.text(part, format, path, is_pivoted)? }
+    if part.sheet is .Some(sheet) { return context.sheet(part, sheet, path)? }
+    fail packaged("A packaged file has no format")
+}
+
+priv fn FileContext.text(context: FileContext, part: FilePart, format: TextFormat, path: str, is_pivoted: bool) -> TypedTable needs { std.sys.Fs } fails { PackagedDataError } {
+    let rows = read_text_rows(path, format, context.max_rows + 1)?
+    let headers: Vec<str> = []
+    let from: u64 = 0
+    if format.header && !rows.is_empty() {
+        headers = rows[0].clone()
+        from = 1
+    }
+    let count = rows.len() - from
+    context.limit(count)?
+    let declared: Vec<NamedColumn> = part.columns.clone()
+    if declared.is_empty() {
+        for header in headers { declared.push(NamedColumn { name: std.text.trim(header), datatype: "" }) }
+    }
+    let names: Vec<str> = []
+    let data: Vec<ColumnData> = []
+    for i in 0..declared.len() {
+        let column = declared[i].clone()
+        let at = i
+        let found: Option<u64> = .None
+        for h in 0..headers.len() { if found.is_none() && is_named(headers[h], column.name) { found = .Some(h) } }
+        if found is .Some(position) {
+            at = position
+        } else if format.header && headers.len() != declared.len() {
+            fail packaged("A packaged file does not have the expected columns")
+        }
+        let values: Vec<Option<str>> = []
+        for row in from..rows.len() { values.push(if at < rows[row].len() { Option<str>.Some(rows[row][at].clone()) } else { Option<str>.None }) }
+        let datatype = column.datatype.clone()
+        if !is_pivoted && context.types.get_cloned(column.name) is .Some(changed) { datatype = changed }
+        data.push(coerce_text(values, datatype, format.locale))
+        names.push(column.name.clone())
+    }
+    TypedTable.new(move names, move data, count)
+}
+
+priv fn FileContext.sheet(context: FileContext, part: FilePart, wanted: str, path: str) -> TypedTable needs { std.sys.Fs } fails { PackagedDataError } {
+    let workbook = open_packaged(path)?
+    let found: Option<str> = .None
+    for name in workbook.sheet_names() {
+        if found.is_none() && normalized_table_name(name) == normalized_table_name(wanted) { found = .Some(name.clone()) }
+    }
+    let .Some(name) = found else { fail packaged("A packaged workbook does not have the expected sheet") }
+    let sheet = workbook.sheet(name) catch { SheetFault { message } => fail packaged("Failed to read sheet '$name': $message") }
+    let .Some(header) = header_row(sheet, part.columns) else { fail packaged("A packaged workbook does not have the expected columns") }
+    let rows = RowSpan { from: header.row + 1, to: sheet.rows }
+    let count = rows.to - rows.from
+    context.limit(count)?
+    let names: Vec<str> = []
+    let data: Vec<ColumnData> = []
+    for i in 0..part.columns.len() {
+        let at = header.positions[i]
+        data.push(build_column(sheet, rows, at, infer_pandas_kind(sheet, rows, at), true) catch { ExcelConnectorError { message } => fail packaged(message) })
+        names.push(part.columns[i].name.clone())
+    }
+    TypedTable.new(move names, move data, count)
+}
+
+priv fn FileContext.pivot(context: FileContext, table: TypedTable, pivot: Pivot) -> TypedTable fails { PackagedDataError } {
+    let width = pivot.fields.len()
+    if width == 0 || width != pivot.labels.len() { fail packaged("A pivot does not name its columns") }
+    let sources: Vec<ColumnData> = []
+    for field in pivot.fields {
+        let .Some(at) = table.column_index(field) else { fail packaged("A pivot uses a column that is missing") }
+        sources.push(table.data[at].clone())
+    }
+    let rows = std.u64.saturating_mul(table.row_count, width)
+    context.limit(rows)?
+    let repeated: Vec<Option<u64>> = []
+    let labels: Vec<Option<str>> = []
+    let picks: Vec<Pick> = []
+    for row in 0..rows {
+        repeated.push(.Some(row / width))
+        labels.push(.Some(pivot.labels[row % width].clone()))
+        picks.push(Pick { source: row % width, row: row / width })
+    }
+    let names: Vec<str> = []
+    let data: Vec<ColumnData> = []
+    for i in 0..table.columns.len() {
+        if position(pivot.fields, table.columns[i]).is_some() { continue }
+        names.push(table.columns[i].clone())
+        data.push(table.data[i].gather(repeated))
+    }
+    names.push(pivot.names.clone())
+    data.push(coerce_text(labels, pivot.names_type, ""))
+    names.push(pivot.values.clone())
+    data.push(stacked(sources, picks)?)
+    TypedTable.new(move names, move data, rows)
+}
+
+priv fn comparable_name(name: str) -> str { dv.pycompat.casefold(std.text.trim(name).replace(".", "#")) }
+
+priv fn is_named(found: str, declared: str) -> bool { comparable_name(found) == comparable_name(declared) }
+
+priv struct HeaderRow {
+    row: u64
+    positions: Vec<u64>
+}
+
+priv fn header_positions(shown: Vec<str>, columns: Vec<NamedColumn>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for column in columns {
+        let found: Option<u64> = .None
+        for at in 0..shown.len() {
+            if found.is_none() && !out.contains(at) && is_named(shown[at], column.name) { found = .Some(at) }
+        }
+        out.push(found?)
+    }
+    .Some(out)
+}
+
+priv fn header_row(sheet: Sheet, columns: Vec<NamedColumn>) -> Option<HeaderRow> {
+    if columns.is_empty() { return .None }
+    for row in 0..std.num.min(sheet.rows, MAX_HEADER_ROWS) {
+        let shown: Vec<str> = []
+        for column in 0..sheet.columns { shown.push(cell_text(sheet.cell(row, column))) }
+        if header_positions(shown, columns) is .Some(positions) { return .Some(HeaderRow { row, positions: positions.clone() }) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Pick {
+    source: u64
+    row: u64
+}
+
+priv fn unite(table: FileTable, frames: Vec<TypedTable>) -> TypedTable fails { PackagedDataError } {
+    let picks: Vec<Pick> = []
+    for source in 0..frames.len() { for row in 0..frames[source].row_count { picks.push(Pick { source, row }) } }
+    let names: Vec<str> = []
+    let data: Vec<ColumnData> = []
+    for column in table.united {
+        names.push(column.name.clone())
+        let sources: Vec<ColumnData> = []
+        let is_known = false
+        for frame in frames {
+            if frame.column_index(column.name) is .Some(at) {
+                is_known = true
+                sources.push(frame.data[at].clone())
+            } else {
+                sources.push(.Null { rows: frame.row_count })
+            }
+        }
+        if column.name == TABLE_NAME && !is_known {
+            let values: Vec<Option<str>> = []
+            for pick in picks { values.push(.Some(table.parts[pick.source].name.clone())) }
+            data.push(.Utf8 { values })
+        } else {
+            data.push(stacked(sources, picks)?)
+        }
+    }
+    TypedTable.new(move names, move data, picks.len())
+}
+
+priv fn stacked(sources: Vec<ColumnData>, picks: Vec<Pick>) -> ColumnData fails { PackagedDataError } {
+    let kinds = std.BTreeSet.new<str>()
+    for source in sources { if source.data_type() != "null" { kinds.insert(source.data_type()) } }
+    if kinds.is_empty() { return .Null { rows: picks.len() } }
+    let names = kinds.to_vec_cloned()
+    let is_mixed = names.len() == 2 && names[0] == "float64" && names[1] == "int64"
+    if names.len() != 1 && !is_mixed { fail packaged("The united columns have different types") }
+    let bools: Vec<Option<bool>> = []
+    let wholes: Vec<Option<i64>> = []
+    let reals: Vec<Option<f64>> = []
+    let texts: Vec<Option<str>> = []
+    let days: Vec<Option<i32>> = []
+    let kind = names[0].clone()
+    for pick in picks {
+        match kind {
+            "boolean" => bools.push(if sources[pick.source] is .Bool { values } { values[pick.row] } else { Option<bool>.None })
+            "int64" => wholes.push(if sources[pick.source] is .Int64 { values } { values[pick.row] } else { Option<i64>.None })
+            "timestamp" => wholes.push(if sources[pick.source] is .TimestampMicros { values } { values[pick.row] } else { Option<i64>.None })
+            "date" => days.push(if sources[pick.source] is .Date32 { values } { values[pick.row] } else { Option<i32>.None })
+            "string" => texts.push(if sources[pick.source] is .Utf8 { values } { values[pick.row].clone() } else { Option<str>.None })
+            "float64" => reals.push(real_at(sources[pick.source], pick.row))
+            _ => fail packaged("The united columns have different types")
+        }
+    }
+    match kind {
+        "boolean" => .Bool { values: bools }
+        "int64" => .Int64 { values: wholes }
+        "timestamp" => .TimestampMicros { values: wholes }
+        "date" => .Date32 { values: days }
+        "string" => .Utf8 { values: texts }
+        _ => .Float64 { values: reals }
+    }
+}
+
+priv fn real_at(source: ColumnData, row: u64) -> Option<f64> {
+    if source is .Float64 { values } { return values[row] }
+    if source is .Int64 { values } && values[row] is .Some(value) { return .Some(value.to_f64()) }
+    .None
+}

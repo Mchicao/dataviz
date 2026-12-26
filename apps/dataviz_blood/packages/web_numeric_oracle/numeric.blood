@@ -1,0 +1,155 @@
+namespace dv.web_numeric_oracle
+
+priv const RELATIVE: f64 = 1e-9
+priv const ABSOLUTE: f64 = 1e-8
+priv const EXACT: i64 = 9007199254740992
+
+priv fn matches_value(actual: std.json.Value, expected: std.json.Value) -> bool fails { Rejected } {
+    if expected.is_null() || nan(expected) { return actual.is_null() || nan(actual) }
+    if expected is .Bool(_) || actual is .Bool(_) {
+        return expected is .Bool(x) && actual is .Bool(y) && x == y
+    }
+    if expected is .Str(_) { return equal(actual, expected) }
+    let .Some(e) = number(expected) else { fail reject("python_type_error") }
+    let .Some(a) = number(actual) else { return false }
+    if a == e { return true }
+    if a.is_infinite() || e.is_infinite() { return false }
+    let delta = (e - a).abs()
+    delta <= (RELATIVE * e).abs() || delta <= (RELATIVE * a).abs() || delta <= ABSOLUTE
+}
+
+priv fn signed(v: std.json.Value, absolute: bool) -> std.json.Value fails { Rejected } {
+    if integer(v) is .Some(i) {
+        if i == std.i64.MIN { fail reject("unsupported_big_int") }
+        return int(if absolute && i >= 0 { i } else { -i })
+    }
+    if number(v) is .Some(n) { return float(if absolute { n.abs() } else { -n }) }
+    fail reject("python_type_error")
+}
+
+priv fn arithmetic(op: str, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Rejected, Blocked } {
+    if op == "add" && a is .Str(x) && b is .Str(y) { return string("$x$y") }
+    let .Some(x) = number(a) else { fail why("$op no numérico") }
+    let .Some(y) = number(b) else { fail why("$op no numérico") }
+    if op == "div" && y == 0.0 { return float(std.f64.NAN) }
+    if a.as_i64() is .Some(i) && b.as_i64() is .Some(j) {
+        if op == "div" {
+            if i > EXACT || i < -EXACT || j > EXACT || j < -EXACT { fail reject("unsupported_big_int_division") }
+            return float(x / y)
+        }
+        let result: Option<i64> = match op {
+            "add" => try i.checked_add(j),
+            "sub" => try i.checked_sub(j),
+            _ => try i.checked_mul(j),
+        }
+        let .Some(n) = result else { fail reject("unsupported_big_int") }
+        return int(n)
+    }
+    float(match op { "add" => x + y, "sub" => x - y, "div" => x / y, _ => x * y })
+}
+
+priv fn binary(op: std.json.Value, a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Rejected, Blocked } {
+    let name = op.as_str() ?? ""
+    match name {
+        "add" | "sub" | "mul" | "div" => arithmetic(name, a, b)?,
+        "eq" | "ne" | "lt" | "gt" | "le" | "ge" => {
+            let pair = comparable(a, b)
+            boolean(compare(pair.0, pair.1, name)?)
+        }
+        "and" => boolean(truth(a) && truth(b)),
+        "or" => boolean(truth(a) || truth(b)),
+        _ => fail why("operador binario no soportado: ${repr(op)}"),
+    }
+}
+
+priv fn sum(values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let total = 0.0 + values[0]
+    let compensation: f64 = 0.0
+    for i in 1..values.len() {
+        let item = values[i]
+        let next = total + item
+        if total.abs() >= item.abs() {
+            compensation += (total - next) + item
+        } else {
+            compensation += (item - next) + total
+        }
+        total = next
+    }
+    if compensation != 0.0 && compensation.is_finite() { total += compensation }
+    total
+}
+
+priv fn aggregate(name: std.json.Value, values: Vec<std.json.Value>, lod: bool) -> std.json.Value fails { Rejected, Blocked } {
+    let op = name.as_str() ?? ""
+    if op == "count" { return float(values.len().to_f64()) }
+    if op == "count_distinct" {
+        let distinct = std.BTreeMap.new<str, ()>()
+        for v in values { distinct.insert(repr(normalize(v)), ()) }
+        return float(distinct.len().to_f64())
+    }
+    if lod && member(name, ["min", "max"])? {
+        if values.is_empty() { return float(std.f64.NAN) }
+        let current = normalize(values[0])
+        for i in 1..values.len() {
+            let v = normalize(values[i])
+            if compare(v, current, if op == "min" { "lt" } else { "gt" })? { current = move v }
+        }
+        return current
+    }
+    let data: Vec<f64> = []
+    for v in values {
+        let .Some(n) = number(v) else {
+            if lod { fail why("agregaci?n LOD num?rica sobre valores no num?ricos") }
+            fail why("numeric aggregation contains non-numeric values")
+        }
+        data.push(n)
+    }
+    if !(op is "sum" | "avg" | "min" | "max" | "median") {
+        if lod { fail why("agregaci?n LOD no soportada: ${repr(name)}") }
+        fail why("agregación no soportada: ${repr(name)}")
+    }
+    let count = data.len()
+    if count == 0 { return float(std.f64.NAN) }
+    if op == "sum" { return float(sum(data)) }
+    if op == "avg" { return float(sum(data) / count.to_f64()) }
+    if op == "median" {
+        for n in data { if n.is_nan() { fail reject("unsupported_nan_median") } }
+        data.sort_by { a, b => float_order(a, b) ?? Ordering.Equal }
+        if count % 2 == 1 { return float(data[count / 2]) }
+        return float((data[count / 2 - 1] + data[count / 2]) / 2.0)
+    }
+    let current = data[0]
+    for n in data {
+        if (op == "min" && n < current) || (op == "max" && n > current) { current = n }
+    }
+    float(current)
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn split_index(v: std.json.Value) -> u64 fails { Rejected } {
+    if integer(v) is .Some(i) { return if i > 0 { i.to_u64() } else { 0 } }
+    if number(v) is .Some(n) {
+        if n.is_nan() { fail reject("python_value_error") }
+        if n.is_infinite() { fail reject("python_overflow_error") }
+        return n.to_u64()
+    }
+    let .Str(s) = v else { fail reject("python_type_error") }
+    let body = dv.pycompat.strip(s)
+    for c in body.chars() { if c > 127 { fail reject("unsupported_int_text") } }
+    let negative = body.starts_with("-")
+    let start: u64 = if negative || body.starts_with("+") { 1 } else { 0 }
+    let total: u64 = 0
+    let previous_digit = false
+    for i in start..body.len() {
+        let c = body.byte(i)
+        if c == '_' && previous_digit { previous_digit = false
+            continue }
+        if !digit(c) { fail reject("python_value_error") }
+        total = (total.checked_mul(10) ?? std.u64.MAX).checked_add((c - '0').to_u64()) ?? std.u64.MAX
+        previous_digit = true
+    }
+    if !previous_digit { fail reject("python_value_error") }
+    if negative { 0 } else { total }
+}

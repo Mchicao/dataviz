@@ -1,8 +1,11 @@
-import type { RenderPlan } from '../runtime/types';
+import { isMarkRule } from '../interactions/markActions';
+import type { RenderPlan, VisualSpec } from '../runtime/types';
+import { tr } from '../uiText';
 
 export type ReportAction =
   | { readonly kind: 'back' }
-  | { readonly kind: 'page' | 'bookmark'; readonly targetPageId: string | null }
+  | { readonly kind: 'page'; readonly targetPageId: string | null }
+  | { readonly kind: 'bookmark'; readonly targetPageId: string | null; readonly show: readonly string[]; readonly hide: readonly string[] }
   | { readonly kind: 'drillthrough'; readonly targetPageId: string; readonly fields: readonly string[] };
 
 export interface DrillthroughSelection {
@@ -20,13 +23,45 @@ function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+export interface NavigatorBookmark {
+  readonly action: Extract<ReportAction, { kind: 'bookmark' }>;
+  readonly label: string;
+}
+
+export const isBookmarkNavigator = (spec: VisualSpec): boolean => spec.title === 'Bookmark navigator' && !spec.query;
+
+function bookmarkAction(navigation: Record<string, unknown>, pages: ReadonlySet<string>, marks = false): NavigatorBookmark['action'] | null {
+  const target = navigation.target_page_id;
+  const targetPageId = typeof target === 'string' && pages.has(target) ? target : null;
+  const parameters = record(navigation.parameters);
+  const [show, hide] = [parameters?.show, parameters?.hide].map((names) => list(names).map(String));
+  return targetPageId || (!target && (marks || show.length + hide.length)) ? { hide, kind: 'bookmark', show, targetPageId } : null;
+}
+
+export function navigatorBookmarksFromPlan(plan: RenderPlan): Map<string, NavigatorBookmark[]> {
+  const pages = new Set(plan.visuals.map((visual) => visual.page || 'Overview'));
+  const bookmarks = new Map<string, NavigatorBookmark[]>(plan.visuals.filter(isBookmarkNavigator).map(({ name }) => [name, []]));
+  if (bookmarks.size === 0) {return bookmarks;}
+  for (const page of list(record(plan.metadata?.interaction_ir)?.pages)) {
+    for (const rawNavigation of list(record(page)?.navigations)) {
+      const navigation = record(rawNavigation);
+      const label = record(navigation?.parameters)?.label;
+      const action = navigation?.kind === 'bookmark' && bookmarkAction(navigation, pages, true);
+      if (action && typeof label === 'string' && label.trim()) {
+        bookmarks.get(String(navigation.trigger_source_id))?.push({ action, label: label.trim() });
+      }
+    }
+  }
+  return bookmarks;
+}
+
 export function reportActionsFromPlan(plan: RenderPlan): Map<string, ReportAction> {
   const actions = new Map<string, ReportAction>();
   const pages = new Set(plan.visuals.map((visual) => visual.page || 'Overview'));
-  const triggers = new Set(plan.visuals.filter((visual) => !visual.query).map((visual) => visual.name));
+  const triggers = new Set(plan.visuals.filter((visual) => !visual.query && !isBookmarkNavigator(visual)).map((visual) => visual.name));
   for (const interaction of plan.interactions ?? []) {
-    if (interaction.kind === 'page_navigation' && triggers.has(interaction.source) && pages.has(interaction.target)) {
-      actions.set(interaction.source, { kind: 'page', targetPageId: interaction.target });
+    if (interaction.kind === 'page_navigation' && !isMarkRule(interaction) && triggers.has(interaction.source)) {
+      actions.set(interaction.source, { kind: 'page', targetPageId: pages.has(interaction.target) ? interaction.target : null });
     }
   }
   for (const rawPage of list(record(plan.metadata?.interaction_ir)?.pages)) {
@@ -41,8 +76,9 @@ export function reportActionsFromPlan(plan: RenderPlan): Map<string, ReportActio
         actions.set(source, { kind: 'back' });
       } else if (navigation.kind === 'page_nav' && known) {
         actions.set(source, { kind: 'page', targetPageId: known });
-      } else if (navigation.kind === 'bookmark' && known) {
-        actions.set(source, { kind: 'bookmark', targetPageId: known });
+      } else if (navigation.kind === 'bookmark') {
+        const action = bookmarkAction(navigation, pages);
+        if (action) {actions.set(source, action);}
       }
     }
     for (const rawDrill of list(page?.drills)) {
@@ -79,12 +115,12 @@ export function drillthroughFieldsByPage(
   return fieldsByPage;
 }
 
-const DEFAULT_LABELS: Record<ReportAction['kind'], string> = {
-  back: 'Atrás',
-  bookmark: 'Aplicar marcador',
-  drillthrough: 'Obtener detalles',
-  page: 'Ir a página',
-};
+const defaultLabels = (): Record<ReportAction['kind'], string> => ({
+  back: tr('Atrás', 'Back'),
+  bookmark: tr('Aplicar marcador', 'Apply bookmark'),
+  drillthrough: tr('Obtener detalles', 'Drill through'),
+  page: tr('Ir a página', 'Go to page'),
+});
 
 const ICONS: Partial<Record<ReportAction['kind'], string>> = { back: '←', drillthrough: '→' };
 
@@ -96,19 +132,21 @@ export interface ReportActionButtonProps {
 }
 
 export function ReportActionButton({ action, label, disabledReason, onActivate }: ReportActionButtonProps) {
-  const name = label?.trim() || DEFAULT_LABELS[action.kind];
+  const text = label?.trim() || ICONS[action.kind];
+  const name = label?.trim() || defaultLabels()[action.kind];
   return (
     <button
       aria-label={label?.trim() ? undefined : name}
+      data-blank={!text || undefined}
       className="dv-report-action-btn"
       data-action-kind={action.kind}
       disabled={Boolean(disabledReason)}
       onClick={onActivate}
-      style={{ height: '100%', width: '100%' }}
-      title={disabledReason}
+      style={{ height: '100%', width: '100%', padding: '0 6px', overflow: 'hidden', textOverflow: 'ellipsis' }}
+      title={disabledReason ?? name}
       type="button"
     >
-      {label?.trim() || ICONS[action.kind] || name}
+      {text}
     </button>
   );
 }

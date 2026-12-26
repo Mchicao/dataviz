@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
+import type { DemoLang } from './uiText';
 
-export type DemoLang = 'en' | 'es';
+export type { DemoLang } from './uiText';
 
 const STORAGE_KEY = 'dataviz-demo-lang';
 const EVENT_KEY = 'dataviz-demo-lang-change';

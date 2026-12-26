@@ -1,0 +1,276 @@
+namespace dv.dataviz_server
+
+priv const INVALID_BOOKMARK: str = "INVALID_BOOKMARK_REQUEST"
+priv const INVALID_WORKSPACE: str = "INVALID_WORKSPACE_REQUEST"
+priv const INVALID_CREDENTIAL: str = "INVALID_CONNECTOR_CREDENTIAL"
+priv const CREDENTIALS_UNAVAILABLE: str = "CONNECTOR_CREDENTIALS_UNAVAILABLE"
+priv const DEFAULT_INVITATION_TTL_HOURS: i64 = 72
+
+priv fn has(source: std.json.Value, key: str) -> bool { source.get_view(key).is_some() }
+
+priv fn expect_object(payload: std.json.Value, code: str) fails { dv.service_core.ServiceError } {
+    if !payload.is_object() { fail refused_request(code, "Expected a JSON object.") }
+}
+
+priv fn page_limit(limit: u64, code: str) -> i64 fails { dv.service_core.ServiceError } {
+    if limit > 9223372036854775807 { fail refused_request(code, "Invalid limit.") }
+    limit.cast_signed()
+}
+
+priv fn visibility_of(value: std.json.Value) -> dv.service_catalog.BookmarkVisibility fails { dv.service_core.ServiceError } {
+    dv.service_catalog.BookmarkVisibility.parse(value.as_str() ?? "") ?? fail refused_request(INVALID_BOOKMARK, "Invalid visibility.")
+}
+
+priv fn recipients_of(value: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if !value.is_array() { fail refused_request(INVALID_BOOKMARK, "Invalid shared_with.") }
+    let out: Vec<str> = []
+    for entry in list_of(value) { out.push(entry.as_str().clone() ?? fail refused_request(INVALID_BOOKMARK, "Invalid shared_with.")) }
+    out
+}
+
+priv fn optional_string(payload: std.json.Value, key: str, code: str) -> Option<str> fails { dv.service_core.ServiceError } {
+    let found = field(payload, key)
+    if found.is_null() { return .None }
+    .Some(found.as_str().clone() ?? fail refused_request(code, "Invalid $key."))
+}
+
+priv fn required_string(payload: std.json.Value, key: str, code: str) -> str fails { dv.service_core.ServiceError } {
+    field(payload, key).as_str().clone() ?? fail refused_request(code, "Invalid $key.")
+}
+
+pub fn bookmark_creation(payload: std.json.Value) -> dv.service_catalog.BookmarkCreateRequest fails { dv.service_core.ServiceError } {
+    expect_object(payload, INVALID_BOOKMARK)?
+    let name = required_string(payload, "name", INVALID_BOOKMARK)?
+    let description = optional_string(payload, "description", INVALID_BOOKMARK)?
+    let visibility = if has(payload, "visibility") { visibility_of(field(payload, "visibility"))? } else { dv.service_catalog.BookmarkVisibility.Private }
+    let shared_with: Vec<str> = if has(payload, "shared_with") { recipients_of(field(payload, "shared_with"))? } else { [] }
+    let state = field(payload, "state")
+    if !state.is_object() { fail refused_request(INVALID_BOOKMARK, "Invalid state.") }
+    dv.service_catalog.BookmarkCreateRequest { name, state, description, visibility, shared_with }
+}
+
+pub fn bookmark_changes(payload: std.json.Value) -> dv.service_catalog.BookmarkUpdateRequest fails { dv.service_core.ServiceError } {
+    expect_object(payload, INVALID_BOOKMARK)?
+    let out = dv.service_catalog.BookmarkUpdateRequest {}
+    if has(payload, "name") { out.name = .Value(required_string(payload, "name", INVALID_BOOKMARK)?) }
+    if has(payload, "description") { out.description = .Value(optional_string(payload, "description", INVALID_BOOKMARK)?) }
+    if has(payload, "visibility") { out.visibility = .Value(visibility_of(field(payload, "visibility"))?) }
+    if has(payload, "shared_with") { out.shared_with = .Value(recipients_of(field(payload, "shared_with"))?) }
+    if has(payload, "state") {
+        if !field(payload, "state").is_object() { fail refused_request(INVALID_BOOKMARK, "Invalid state.") }
+        out.state = .Value(field(payload, "state"))
+    }
+    out
+}
+
+pub fn invitation_request(payload: std.json.Value) -> dv.service_catalog.CreateInvitationRequest fails { dv.service_core.ServiceError } {
+    expect_object(payload, INVALID_WORKSPACE)?
+    let role = required_string(payload, "role", INVALID_WORKSPACE)?
+    let ttl_hours = DEFAULT_INVITATION_TTL_HOURS
+    if has(payload, "ttl_hours") {
+        ttl_hours = dv.store_platform.exact_integer(field(payload, "ttl_hours")) ?? -1
+        if ttl_hours < 0 { fail refused_request(INVALID_WORKSPACE, "Invalid ttl_hours.") }
+    }
+    let invitee_principal_id = optional_string(payload, "invitee_principal_id", INVALID_WORKSPACE)?
+    let label = optional_string(payload, "label", INVALID_WORKSPACE)?
+    dv.service_catalog.CreateInvitationRequest { role, ttl_hours, invitee_principal_id, label }
+}
+
+priv fn field_entry(entry: std.log.Field) -> (str, std.json.Value) {
+    match entry {
+        .Str(key, text) => (key.to_owned(), dv.service_http.string(text.to_owned())),
+        .Int(key, number) => (key.to_owned(), whole(number)),
+        .Uint(key, number) => (key.to_owned(), std.json.Value.from_u64(number)),
+        .Float(key, number) => (key.to_owned(), std.json.Value.from_f64(number)),
+        .Bool(key, held) => (key.to_owned(), .Bool { value: held }),
+    }
+}
+
+pub layer ServiceLog.Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= std.log.Level.Info }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = record_of([("event", dv.service_http.string(msg)), ("level", dv.service_http.string(level.as_str()))])
+        for i in 0..fields.len() {
+            let (key, value) = field_entry(fields[i])
+            out.put(key, value)
+        }
+        std.sys.Stdio.eprintln(out.finish().encode())
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+pub layer BookmarkService.Postgres(pool: sql.pg.Pool): dv.service_http.BookmarkService needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    fn wired() -> bool { true }
+    fn list_bookmarks(principal: dv.service_core.Principal, version: str, include_shared: bool, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let bounded = page_limit(limit, INVALID_BOOKMARK)?
+        let found = provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().list_bookmarks(principal, version, include_shared, bounded)?
+            }
+        }
+        [entry.to_value() for entry in found]
+    }
+    fn get_bookmark(principal: dv.service_core.Principal, version: str, id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().get_bookmark(principal, version, id)?.to_value()
+            }
+        }
+    }
+    fn create_bookmark(principal: dv.service_core.Principal, version: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let request = bookmark_creation(payload)?
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().create_bookmark(principal, version, request)?.to_value()
+            }
+        }
+    }
+    fn update_bookmark(principal: dv.service_core.Principal, version: str, id: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let request = bookmark_changes(payload)?
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().update_bookmark(principal, version, id, request)?.to_value()
+            }
+        }
+    }
+    fn share_bookmark(principal: dv.service_core.Principal, version: str, id: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect_object(payload, INVALID_BOOKMARK)?
+        let visibility = visibility_of(field(payload, "visibility"))?
+        let shared_with: Vec<str> = if has(payload, "shared_with") { recipients_of(field(payload, "shared_with"))? } else { [] }
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().share_bookmark(principal, version, id, visibility, shared_with)?.to_value()
+            }
+        }
+    }
+    fn delete_bookmark(principal: dv.service_core.Principal, version: str, id: str) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.BookmarkRepository.Postgres } {
+                dv.service_catalog.BookmarkService.new().delete_bookmark(principal, version, id)?
+            }
+        }
+    }
+}
+
+priv layer WorkspaceAuthorizer.Stored: dv.service_catalog.WorkspaceAuthorizer needs { dv.service_http.AuthorizationRepository } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_catalog.ResourceRef) fails { dv.service_core.ServiceError } {
+        dv.service_http.Authorizer.new(false).authorize(principal, permission, dv.service_http.ResourceRef {
+            tenant_id: resource.tenant_id.clone(),
+            organization_id: resource.organization_id.clone(),
+            project_id: resource.project_id.clone(),
+            version_id: resource.version_id.clone(),
+        })?
+    }
+}
+
+pub layer WorkspaceService.Postgres(pool: sql.pg.Pool, service: dv.service_catalog.WorkspaceService): dv.service_http.WorkspaceService
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, dv.service_http.AuthorizationRepository } {
+    fn wired() -> bool { true }
+    fn list_workspaces(principal: dv.service_core.Principal) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let found = provide { sql.pg.Pooled(pool) } { provide { dv.service_catalog.WorkspaceRepository.Postgres } { service.list_workspaces(principal)? } }
+        [entry.to_value() for entry in found]
+    }
+    fn list_projects(principal: dv.service_core.Principal, workspace: str, limit: u64, cursor: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let bounded = page_limit(limit, INVALID_WORKSPACE)?
+        provide { sql.pg.Pooled(pool) } { provide { dv.service_catalog.WorkspaceRepository.Postgres } { service.list_projects(principal, workspace, bounded, cursor)?.to_value() } }
+    }
+    fn create_project(principal: dv.service_core.Principal, workspace: str, name: str, description: Option<str>, idempotency_key: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.create_project(principal, workspace, name, description, idempotency_key)?.to_value()
+            }
+        }
+    }
+    fn list_members(principal: dv.service_core.Principal, workspace: str, project: Option<str>, limit: u64, cursor: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let bounded = page_limit(limit, INVALID_WORKSPACE)?
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.list_members(principal, workspace, project, bounded, cursor)?.to_value()
+            }
+        }
+    }
+    fn set_member_role(principal: dv.service_core.Principal, workspace: str, project: Option<str>, member: str, role: str, expected: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.set_member_role(principal, workspace, project, member, role, expected)?.to_value()
+            }
+        }
+    }
+    fn remove_member(principal: dv.service_core.Principal, workspace: str, project: Option<str>, member: str, expected: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.remove_member(principal, workspace, project, member, expected)?.to_value()
+            }
+        }
+    }
+    fn list_invitations(principal: dv.service_core.Principal, workspace: str, project: Option<str>, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let bounded = page_limit(limit, INVALID_WORKSPACE)?
+        let found = provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.list_invitations(principal, workspace, project, bounded)?
+            }
+        }
+        [entry.to_value() for entry in found]
+    }
+    fn create_invitation(principal: dv.service_core.Principal, workspace: str, project: Option<str>, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let request = invitation_request(payload)?
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored, dv.service_catalog.ManualInvitationDelivery } {
+                service.create_invitation(principal, workspace, project, request)?.to_value()
+            }
+        }
+    }
+    fn revoke_invitation(principal: dv.service_core.Principal, workspace: str, project: Option<str>, id: str) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.WorkspaceRepository.Postgres, WorkspaceAuthorizer.Stored } {
+                service.revoke_invitation(principal, workspace, project, id)?
+            }
+        }
+    }
+    fn accept_invitation(principal: dv.service_core.Principal, token: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { provide { dv.service_catalog.WorkspaceRepository.Postgres } { service.accept_invitation(principal, token)?.to_value() } }
+    }
+}
+
+priv fn credential_service(cipher: Option<dv.service_catalog.CredentialCipher>) -> dv.service_catalog.ConnectorCredentialService fails { dv.service_core.ServiceError } {
+    if cipher.is_none() { fail dv.service_core.ServiceError.new("Connector credentials are unavailable.", 503, CREDENTIALS_UNAVAILABLE) }
+    dv.service_catalog.ConnectorCredentialService.new(cipher)
+}
+
+pub layer ConnectorCredentialService.Postgres(pool: sql.pg.Pool, cipher: Option<dv.service_catalog.CredentialCipher>): dv.service_http.ConnectorCredentialService needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn wired() -> bool { cipher.is_some() }
+    fn save(tenant: str, principal: str, project: str, source: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let secret = dv.service_catalog.ConnectorCredentialSecret.validate(payload) catch {
+            _ => fail refused_request(INVALID_CREDENTIAL, "Invalid connector credential."),
+        }
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.save(tenant, principal, project, source, secret)?.to_value() }
+        }
+    }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { [entry.to_value() for entry in service.list(tenant, project)?] }
+        }
+    }
+    fn get(tenant: str, project: str, source: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { if service.get(tenant, project, source)? is .Some(found) { Option<std.json.Value>.Some(found.to_value()) } else { Option<std.json.Value>.None } }
+        }
+    }
+    fn delete(tenant: str, project: str, source: str) -> bool fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool) } {
+            provide { dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.delete(tenant, project, source)? }
+        }
+    }
+}

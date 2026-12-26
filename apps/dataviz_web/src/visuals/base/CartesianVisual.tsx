@@ -1,9 +1,24 @@
 import React from 'react';
-import type { InterpretedRole, Scalar } from '../../runtime/types';
+import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { columnForRef, formatScalar } from './data';
+import { columnForRef, formatScalar, roleFormat } from './data';
 import { planAxisDensity, truncateLabel } from './axisDensity';
 import type { AxisDensityPlan } from './axisDensity';
+import { ForecastLayer, ForecastLegend, forecastExtent, isEstimate, isForecastRole } from './ForecastLayer';
+import type { ForecastBounds } from './ForecastLayer';
+import { MeasureColorLegend, measureColor, measureColorText } from './measureColor';
+import type { MeasureColor } from './measureColor';
+import { MEASURE_NAMES_REF, clusterMeasures, fieldPanels, highlightedMeasures, measurePanels, measuresOn, scatterMeasures } from './measurePanels';
+import type { HighlightedMeasure } from './measurePanels';
+import { PERIOD_REF, axisLevels } from './axisLevels';
+import { RowTotalsChart, addition, rowTotals } from './RowTotals';
+import type { Grouping } from './RowTotals';
+import { dateRanks, lineRoles } from './lineRoles';
+import { SmallMultiples } from './SmallMultiples';
+import { isBlank, textOf } from './markPrimitives';
+import { planLegend, renderSeriesLegend } from './seriesLegend';
+import type { LegendPlan } from './seriesLegend';
+import { displayTitle } from './title';
 import {
   ACCENT_COLOR,
   AXIS_TEXT,
@@ -13,6 +28,10 @@ import {
   GRID_COLOR,
   axisScale,
   compactCategoryLabel,
+  compactCategoryLabels,
+  dateOrder,
+  dateValue,
+  roleLabel,
   formatAxis,
   formatDetail,
   isRatioRef,
@@ -24,8 +43,17 @@ import {
   roleColumn,
   selectAttrs,
   seriesColor,
+  tr,
+  uiLang,
   useVisualMeta,
+  withoutMidnight,
 } from './chartPrimitives';
+
+const variantName = (variant: CartesianVariant): string => ({
+  area: tr('área', 'area'), bar: tr('barras', 'bars'), column: tr('columnas', 'columns'), line: tr('líneas', 'line'), scatter: tr('dispersión', 'scatter'),
+  lollipop: tr('puntos con línea', 'lollipop'), percent_stacked_bar: tr('barras al 100 %', '100% bars'), percent_stacked_column: tr('columnas al 100 %', '100% columns'), ribbon: tr('cintas', 'ribbon'),
+  percent_stacked_area: tr('área al 100 %', '100% area'), stacked_area: tr('área apilada', 'stacked area'), stacked_bar: tr('barras apiladas', 'stacked bars'), stacked_column: tr('columnas apiladas', 'stacked columns'), waterfall: tr('cascada', 'waterfall'),
+})[variant];
 
 export type CartesianVariant =
   | 'bar'
@@ -37,6 +65,7 @@ export type CartesianVariant =
   | 'line'
   | 'area'
   | 'stacked_area'
+  | 'percent_stacked_area'
   | 'scatter'
   | 'lollipop'
   | 'waterfall'
@@ -52,6 +81,9 @@ interface Point {
   series: Scalar;
   label: Scalar;
   i: number;
+  format?: string | null;
+  keepsOrder?: boolean;
+  muted?: boolean;
 }
 
 interface DensityResult {
@@ -64,14 +96,18 @@ interface DensityResult {
 const TEMPORAL_DENSITY_LIMIT = 5000;
 const SERIES_REDUCTION_THRESHOLD = 8;
 const RETAINED_SERIES_COUNT = 5;
+const MUTED_OPACITY = 0.3;
+const inkOnSeries = (index: number): string => (index % 6 === 3 || index % 6 === 5 || index % 6 === 1 ? '#172536' : '#ffffff');
 
 const numericY = (p: Point): number => numericOf(p.y);
-const numericX = (p: Point): number => numericOf(p.x);
+const formatOf = (point: Point, shared: string | null | undefined) => (point.format === undefined ? shared : point.format);
 
 const NULL_CATEGORY_KEY = '\u0000';
 const categoryKey = (x: Scalar): string => (x === null ? NULL_CATEGORY_KEY : String(x));
-const categoryText = (x: Scalar): string => (x === null || x === NULL_CATEGORY_KEY ? '(Blank)' : String(x));
+const categoryText = (x: Scalar): string => (x === null || x === NULL_CATEGORY_KEY ? tr('(En blanco)', '(Blank)') : withoutMidnight(String(x)));
 const barCategoryText = (x: Scalar): string => (x === '' ? 'Total' : categoryText(x));
+
+const stepName = (p: Point): string => [p.series === null ? '' : String(p.series), p.x === '' ? '' : categoryText(p.x)].filter(Boolean).join(' · ');
 
 const seriesKey = (p: Point): string => String(p.series ?? '');
 
@@ -120,9 +156,14 @@ function seriesIndexer(seriesNames: string[]): (name: string) => number {
   return (name) => indexes.get(name) ?? 0;
 }
 
+const orderedNames = (pts: Point[]): string[] => {
+  const names = [...new Set(pts.map((p) => String(p.series ?? '')).filter((n) => n.trim().length > 0))];
+  return pts[0]?.keepsOrder ? names : names.sort();
+};
+
 const seriesAndCategories = (pts: Point[]) => ({
   categories: [...new Set(pts.map((p) => categoryKey(p.x)).filter(Boolean))],
-  seriesNames: [...new Set(pts.map((p) => String(p.series ?? '')).filter((n) => n.trim().length > 0))].sort(),
+  seriesNames: orderedNames(pts),
 });
 
 const renderYTicks = (
@@ -133,39 +174,114 @@ const renderYTicks = (
   labelOf: (t: number) => string,
   fontSize: number,
   solidAt?: (t: number) => boolean,
-) => ticks.map((tick) => {
+) => ticks.map((tick, index) => {
   const y = yAt(tick);
+  const every = ticks.length > 1 ? Math.max(1, Math.ceil((fontSize + 1) / Math.max(1, Math.abs(yAt(ticks[1]) - yAt(ticks[0]))))) : 1;
   return (
     <g key={tick}>
       <line x1={left} y1={y} x2={rightEdge} y2={y} stroke={GRID_COLOR} strokeDasharray={solidAt?.(tick) ? undefined : '3 3'} />
-      <text x={left - 6} y={y + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={fontSize}>
+      {index % every === 0 && <text x={left - 6} y={y + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={fontSize}>
         {labelOf(tick)}
-      </text>
+      </text>}
     </g>
   );
 });
 
-export const CartesianVisual: React.FC<CartesianVisualProps> = ({ visual, variant, onDataSelect }) => {
-  const { ref, width, height, typeScale: measuredScale, sid, title } = useVisualMeta(visual);
-  const typeScale = width >= 260 && height >= 180 ? Math.max(1.1, measuredScale) : measuredScale;
+const GROUPS_TWO_NAMES = new Set<CartesianVariant>(['bar', 'column']);
+
+export const CartesianVisual: React.FC<CartesianVisualProps> = (props) => {
+  const { visual, variant, onDataSelect } = props;
+  const levels = axisLevels(visual, GROUPS_TWO_NAMES.has(variant));
+  if (levels) {
+    const selectPeriod: CartesianVisualProps['onDataSelect'] = onDataSelect && levels.select && ((_periods, ref, value, row = 0) => {
+      const selection = levels.select?.(ref, value, row);
+      if (selection) {onDataSelect(visual, ...selection);}
+    });
+    return <CartesianVisual {...props} onDataSelect={selectPeriod} visual={levels.visual} />;
+  }
+  const toOriginal: CartesianVisualProps['onDataSelect'] = onDataSelect && ((_, ...selection) => onDataSelect(visual, ...selection));
+  const byField = fieldPanels(visual, variant, (role) => dateRanks(role.ref, roleColumn(role)) !== null);
+  if (byField) {return <SmallMultiples {...props} chart={variant === 'area' ? AreaPanel : LinePanel} onDataSelect={toOriginal} visual={byField} />;}
+  if (variant === 'scatter' && visual.roles.row?.ref.startsWith('field:')) {return <SmallMultiples {...props} chart={ScatterPanel} />;}
+  const scatter = scatterMeasures(visual, variant);
+  if (scatter?.panels.length === 1) {
+    const rows = roleColumn(measuresOn(visual, 'x_axis')[0][1]).length;
+    return <CartesianChart {...props} onDataSelect={toOriginal && ((_, ref, value, row = 0) => toOriginal(visual, ref, value, row % rows))} visual={scatter.panels[0]} />;
+  }
+  if (scatter) {
+    return (
+      <section aria-label={displayTitle(visual.title, visual.name)} style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+        <h3 style={{ fontSize: 14, margin: 0, padding: '8px 8px 0' }}>{displayTitle(visual.title, visual.name)}</h3>
+        <div data-measure-panels={scatter.panels.length} style={{ display: 'grid', flex: 1, gridAutoRows: 'minmax(0, 1fr)', gridTemplateColumns: `repeat(${scatter.across}, minmax(0, 1fr))`, minHeight: 0 }}>
+          {scatter.panels.map((panel) => <div key={panel.name} style={{ minHeight: 0, minWidth: 0 }}><CartesianChart {...props} onDataSelect={toOriginal} visual={panel} /></div>)}
+        </div>
+      </section>
+    );
+  }
+  const lines = lineRoles(visual, variant);
+  if (lines) {
+    const selectPoint: CartesianVisualProps['onDataSelect'] = onDataSelect && ((_lined, ref, value, row = 0) => {
+      const selection = lines.select(ref, value, row);
+      if (selection) {onDataSelect(visual, ...selection);}
+    });
+    return <CartesianChart {...props} namesLines={Boolean(lines.visual.roles.series)} onDataSelect={selectPoint} visual={lines.visual} />;
+  }
+  const cluster = clusterMeasures(visual, variant);
+  if (cluster) {
+    const selectRow: CartesianVisualProps['onDataSelect'] = onDataSelect && ((_folded, ref, value, row) => onDataSelect(visual, ref, value, row === undefined ? row : row % cluster.rows));
+    return <CartesianChart {...props} formats={cluster.formats} onDataSelect={selectRow} visual={cluster.visual} />;
+  }
+  const split = measurePanels(visual, variant);
+  if (!split) {return <CartesianChart {...props} />;}
+  return (
+    <section aria-label={displayTitle(visual.title, visual.name)} style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <h3 style={{ fontSize: 14, margin: 0, padding: '8px 8px 0' }}>{displayTitle(visual.title, visual.name)}</h3>
+      <div data-measure-panels={split.panels.length} style={{ display: 'flex', flex: 1, flexDirection: split.horizontal ? 'row' : 'column', minHeight: 0 }}>
+        {split.panels.map((panel) => (
+          <div key={panel.name} style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
+            <CartesianChart {...props} onDataSelect={toOriginal} visual={panel} />
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+};
+
+const LinePanel: React.FC<VisualProps> = (props) => <CartesianVisual {...props} variant="line" />;
+const ScatterPanel: React.FC<VisualProps> = (props) => <CartesianVisual {...props} variant="scatter" />;
+const AreaPanel: React.FC<VisualProps> = (props) => <CartesianVisual {...props} variant="area" />;
+
+const UNSTACKED: Partial<Record<CartesianVariant, CartesianVariant>> = {
+  percent_stacked_area: 'area', ribbon: 'column', stacked_area: 'area', stacked_column: 'column',
+};
+
+function cartesianRoles(visual: InterpretedVisual, variant: CartesianVariant) {
   const { roles } = visual;
   const exactRole = (names: readonly string[]) => roleByNames(roles, names);
   const measureRole = (names: readonly string[]) => roleByNames(roles, names, 'measure:');
   const fieldRole = (names: readonly string[]) => roleByNames(roles, names, 'field:');
 
-  const properties = visual.properties ?? {};
-  const showDataLabels = properties.show_data_labels !== false;
-  const showCategoryLabels = properties.show_category_labels !== false;
-
+  const measures = Object.entries(roles)
+    .filter(([, role]) => role.ref.startsWith('measure:'))
+    .map(([name, role]) => ({ family: name.replace(/_\d+$/, ''), role }));
+  const familyMeasure = (family: string) => measureRole([family]) ?? measures.find((entry) => entry.family === family)?.role;
   const horizontal = (variant === 'bar' || variant === 'stacked_bar' || variant === 'percent_stacked_bar')
-    && !measureRole(['y_axis']);
+    && !familyMeasure('y_axis');
   const labelRole = exactRole(['label']);
+  const otherMeasures = measures.filter(({ family }) => family !== 'label' && family !== 'color').map(({ role }) => role);
   const valRole = measureRole(['value', 'y'])
-    ?? (horizontal ? measureRole(['x_axis']) : measureRole(['y_axis']))
-    ?? Object.entries(roles).find(([name, role]) => name !== 'label' && role.ref.startsWith('measure:'))?.[1]
+    ?? familyMeasure(horizontal ? 'x_axis' : 'y_axis')
+    ?? otherMeasures.find((role) => roleColumn(role).some((value) => numericOf(value) !== 0))
+    ?? otherMeasures[0]
+    ?? familyMeasure('label')
     ?? fieldRole(['value', horizontal ? 'x_axis' : 'y_axis'])
     ?? labelRole;
-  const seriesRole = fieldRole(['series', 'color', 'x_axis_2', 'y_axis_2']);
+  const crossAxis = horizontal ? 'x_axis' : 'y_axis';
+  const seriesRole = fieldRole([
+    'series', 'color', 'x_axis_2', 'y_axis_2',
+    ...(fieldRole(['category', horizontal ? 'y_axis' : 'x_axis']) && roles[crossAxis] !== valRole ? [crossAxis] : []),
+    ...(fieldRole(['category', horizontal ? 'y_axis' : 'x_axis']) ? ['row'] : []),
+  ]);
   const categoryCandidates = horizontal
     ? [exactRole(['category']), exactRole(['y_axis']), exactRole(['y_axis_2'])]
     : [exactRole(['category']), exactRole(['x_axis']), exactRole(['x_axis_2'])];
@@ -174,11 +290,94 @@ export const CartesianVisual: React.FC<CartesianVisualProps> = ({ visual, varian
   );
   const allCatCandidates = [...categoryCandidates, ...fieldRoles];
   const catRole = allCatCandidates.find(hasDisplayValues) ?? allCatCandidates.find(Boolean);
+  return { catRole, exactRole, familyMeasure, fieldRole, horizontal, labelRole, seriesRole, valRole };
+}
 
-  const rawPoints = buildPoints(roleColumn(catRole), roleColumn(valRole), roleColumn(seriesRole), roleColumn(labelRole));
+const AXIS_FAMILY = /^(?:category|column|row|x_axis|y_axis)(?:_\d+)?$/;
+const SPLIT_FAMILY = /^(?:category|color|column|detail|row|series|x_axis|y_axis)(?:_\d+)?$/;
+const EACH_ROW = new Set<CartesianVariant>(['bar', 'column', 'lollipop']);
+const MAX_JOINED_LINES = 60;
+
+const hiddenFields = (visual: InterpretedVisual, family: RegExp, shown: readonly (InterpretedRole | undefined)[]): InterpretedRole[] => {
+  const refs = new Set(shown.map((role) => role?.ref));
+  return Object.entries(visual.roles).flatMap(([name, role]) => {
+    if (!family.test(name) || !role.ref.startsWith('field:') || refs.has(role.ref)) {return [];}
+    refs.add(role.ref);
+    return [role];
+  });
+};
+
+function cartesianGrouping(visual: InterpretedVisual, variant: CartesianVariant): Grouping {
+  const { catRole, seriesRole, valRole } = cartesianRoles(visual, variant);
+  const keepsRows = variant === 'scatter' || !catRole || !valRole || isForecastRole(seriesRole)
+    || (EACH_ROW.has(variant) && (addition(visual, valRole.ref) === 'no' || hiddenFields(visual, AXIS_FAMILY, [catRole, seriesRole]).length > 0));
+  return { keys: [catRole, seriesRole], values: keepsRows ? [] : [valRole] };
+}
+
+function separateLines(visual: InterpretedVisual, variant: CartesianVariant): InterpretedVisual {
+  if (variant !== 'line' && variant !== 'area') {return visual;}
+  const { catRole, seriesRole } = cartesianRoles(visual, variant);
+  const hidden = hiddenFields(visual, SPLIT_FAMILY, [catRole, seriesRole]);
+  if (hidden.length === 0 || !rowTotals(visual, cartesianGrouping(visual, variant))) {return visual;}
+  const columns = [...(seriesRole ? [seriesRole] : []), ...hidden].map(roleColumn);
+  const data = columns[0].map((_, row) => columns.map((column) => textOf(column[row])).join(' · '));
+  if (new Set(data).size > MAX_JOINED_LINES) {return visual;}
+  return { ...visual, roles: { ...visual.roles, series: { data, ref: columns.length === 1 ? hidden[0].ref : LINE_REF } } };
+}
+
+const LINE_REF = 'field:__line';
+
+const CartesianChart: React.FC<CartesianChartProps> = (props) => {
+  const { onDataSelect, variant, visual } = props;
+  const [lines, grouping] = React.useMemo(() => {
+    const separated = separateLines(visual, variant);
+    return [separated, cartesianGrouping(separated, variant)] as const;
+  }, [variant, visual]);
+  const select: VisualProps['onDataSelect'] = lines === visual ? onDataSelect : onDataSelect && ((_, ref, value, row) => onDataSelect(visual, ref, value, row));
+  return <RowTotalsChart chart={CartesianPlot} chartProps={{ ...props, onDataSelect: select, visual: lines }} grouping={grouping} />;
+};
+
+type CartesianChartProps = CartesianVisualProps & { readonly formats?: Record<string, string | null>; readonly namesLines?: boolean };
+
+const CartesianPlot: React.FC<CartesianChartProps> = ({ visual, formats, namesLines, variant: requested, onDataSelect, selectedFieldRef, selectedValue }) => {
+  const { ref, width, height, typeScale: measuredScale, sid, title } = useVisualMeta(visual);
+  const typeScale = width >= 260 && height >= 180 ? Math.max(1.1, measuredScale) : measuredScale;
+  const { catRole, exactRole, familyMeasure, fieldRole, horizontal, labelRole, seriesRole, valRole } = cartesianRoles(visual, requested);
+  const { roles } = visual;
+
+  const properties = visual.properties ?? {};
+  const showDataLabels = properties.show_data_labels !== false;
+  const showCategoryLabels = properties.show_category_labels !== false;
+
+  const variant = roleColumn(seriesRole).some((value) => String(value ?? '').trim() !== '') ? requested : UNSTACKED[requested] ?? requested;
+  const inDateOrder = (items: Point[]) => {
+    if (variant !== 'line' && variant !== 'area' && variant !== 'stacked_area' && variant !== 'percent_stacked_area') {return items;}
+    return visual.clustered_measures && items.every(({ x }) => x === null || typeof x === 'number')
+      ? [...items].sort((left, right) => Number(left.x === null) - Number(right.x === null) || Number(left.x) - Number(right.x))
+      : dateOrder(items.map((point) => point.x)).map((index) => items[index]);
+  };
+  const split = roleColumn(seriesRole);
+  const namesBlank = seriesRole?.ref.startsWith('field:') && !isForecastRole(seriesRole) && split.some((value) => !isBlank(value));
+  const rawPoints = inDateOrder(buildPoints(roleColumn(catRole), roleColumn(valRole), split, roleColumn(labelRole), seriesRole?.ref === MEASURE_NAMES_REF).map((point) => ({
+    ...point,
+    format: formats?.[String(point.series)],
+    series: namesBlank && isBlank(point.series) && point.y !== null ? textOf(null) : point.series,
+  })));
   const density = reduceTemporalDensity(rawPoints);
-  const { points } = density;
+  const shownPoints = density.mode === 'none' ? density.points : inDateOrder(density.points);
+  const markRole = selectedFieldRef ? Object.values(roles).find((role) => role.ref === selectedFieldRef) : undefined;
+  const markValues = roleColumn(markRole);
+  const points = markRole && selectedValue !== undefined
+    ? shownPoints.map((point) => ({ ...point, muted: String(markValues[point.i]) !== String(selectedValue) }))
+    : shownPoints;
   const { yMin, yMax } = extent(points.map((p) => p.y));
+  const estimates = isForecastRole(seriesRole) && (variant === 'line' || variant === 'area') ? points.filter(isEstimate).length : 0;
+  const forecast: ForecastBounds | undefined = estimates > 0
+    ? { confidence: visual.forecast?.confidence_level, lower: roleColumn(exactRole(['lower_bound'])), upper: roleColumn(exactRole(['upper_bound'])) }
+    : undefined;
+  const valueFormat = roleFormat(visual, valRole?.ref);
+  const tint = measureColor(exactRole(['color']), visual);
+  const adds = !valRole || addition(visual, valRole.ref) !== 'no';
   const orientation = horizontal ? 'horizontal' : 'vertical';
   const catFieldRole = catRole?.ref.startsWith('field:') ? catRole : undefined;
   const selectionRole = variant === 'scatter' ? fieldRole(['detail', 'detail_2']) ?? catFieldRole : catFieldRole;
@@ -196,19 +395,18 @@ export const CartesianVisual: React.FC<CartesianVisualProps> = ({ visual, varian
       }
     : undefined;
 
-  if (points.length === 0) {
-    return <EmptyVisual className="dv-cartesian" detail="0 points" reason="no data" ref={ref} sid={sid} title={title} typeScale={typeScale} />;
+  if (points.every((point) => point.y === null) || (!valRole && familyMeasure('color'))) {
+    return <EmptyVisual className="dv-cartesian" ref={ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
   return (
     <ChartFrame
       className={`dv-cartesian dv-cartesian--${orientation}`}
-      desc={`${variant} chart of ${valRole?.ref ?? 'value'} by ${catRole?.ref ?? 'index'}; ${points.length} points${density.mode === 'sampled' ? `, sampled from ${density.sourceCount} source points` : ''}${density.mode === 'sampled_top_series' ? `, top ${density.visibleSeries} series by magnitude, sampled from ${density.sourceCount} source points` : ''}, range ${formatScalar(yMin, valRole?.ref, visual.format_string)} to ${formatScalar(yMax, valRole?.ref, visual.format_string)}.`}
+      desc={`${[valRole, catRole].map((role) => roleLabel(visual, role?.ref)).filter(Boolean).join(` ${tr('por', 'by')} `)}; ${points.length} ${tr('puntos', 'points')}${estimates > 0 ? `, ${estimates} ${tr('previstos', 'forecast')}` : ''}${density.mode === 'none' ? '' : `,${tr('muestra de', 'sampled from')} ${density.sourceCount}`}; ${formatScalar(yMin, valRole?.ref, valueFormat)} – ${formatScalar(yMax, valRole?.ref, valueFormat)}.`}
       height={height}
       note={
-        density.mode === 'sampled' ? `Sampled · ${points.length} of ${density.sourceCount} points`
-        : density.mode === 'sampled_top_series' ? `Sampled · top ${density.visibleSeries} series · ${points.length} of ${density.sourceCount} points`
-        : undefined
+        density.mode === 'none' ? undefined
+        : `${tr('Muestra', 'Sampled')} · ${density.mode === 'sampled_top_series' ? `top ${density.visibleSeries} series · ` : ''}${points.length} ${tr('de', 'of')} ${density.sourceCount} ${tr('puntos', 'points')}`
       }
       ref={ref}
       sectionProps={{
@@ -218,15 +416,15 @@ export const CartesianVisual: React.FC<CartesianVisualProps> = ({ visual, varian
         'data-visible-series-count': density.visibleSeries,
       }}
       sid={sid}
-      svgTitle={`${title} (${variant})`}
+      svgTitle={`${title} (${variantName(variant)})`}
       title={title === 'waterfallChart' && valRole && catRole
-        ? `${valRole.ref.split(/[:.]/).at(-1)} por ${catRole.ref.split(/[:.]/).at(-1)}` : title}
+        ? `${valRole.ref.split(/[:.]/).at(-1)} ${tr('por', 'by')} ${catRole.ref.split(/[:.]/).at(-1)}` : title}
       typeScale={typeScale}
       width={width}
     >
       {horizontal
-        ? renderHorizontalBars(points, valRole?.ref ?? '', labelRole?.ref ?? '', variant, selectPoint, width, height, typeScale, showDataLabels, showCategoryLabels, visual.format_string)
-        : renderVerticalChart(points, catRole?.ref ?? '', valRole?.ref ?? '', variant, selectPoint, selectionValueForPoint, width, height, typeScale, showDataLabels, showCategoryLabels, visual.format_string)}
+        ? renderHorizontalBars(points, valRole?.ref ?? '', labelRole?.ref ?? '', variant, selectPoint, width, height, typeScale, showDataLabels, showCategoryLabels, valueFormat, tint, roleFormat(visual, labelRole?.ref), Boolean(seriesRole) && (seriesRole === fieldRole(['series']) || seriesRole === fieldRole(['color'])), visual.value_range, adds)
+        : renderVerticalChart(points, catRole?.ref ?? '', valRole?.ref ?? '', variant, selectPoint, selectionValueForPoint, width, height, typeScale, showDataLabels, showCategoryLabels, valueFormat, forecast, tint, highlightedMeasures(visual, variant), namesLines, visual.value_range, variant === 'scatter' ? bubblesOf(visual, properties.show_category_labels === true) : undefined, adds)}
     </ChartFrame>
   );
 };
@@ -255,9 +453,17 @@ export function reduceTemporalDensity(points: Point[], limit = TEMPORAL_DENSITY_
     else {bySeries.set(seriesKey, [point]);}
   }
 
+  const strides = new Map<Point[], number>();
+  let remaining = densityLimit;
+  for (const group of [...bySeries.values()].sort((left, right) => left.length - right.length)) {
+    const budget = Math.floor(remaining / (bySeries.size - strides.size));
+    const stride = group.length <= budget ? 1 : Math.ceil((group.length - 1) / Math.max(1, budget - 1));
+    strides.set(group, stride);
+    remaining -= Math.ceil((group.length - 1) / stride) + 1;
+  }
   const kept: Point[] = [];
   for (const group of bySeries.values()) {
-    const stride = Math.ceil(group.length / densityLimit);
+    const stride = strides.get(group) ?? 1;
     for (let index = 0; index < group.length; index += stride) {
       kept.push(group[index]);
     }
@@ -277,10 +483,11 @@ function hasDisplayValues(role: InterpretedRole | undefined): role is Interprete
   return Boolean(role && columnForRef(role.ref, role.data).some((v) => v !== null && String(v).trim().length > 0));
 }
 
-function buildPoints(xs: Scalar[], ys: Scalar[], series: Scalar[] = [], labels: Scalar[] = []): Point[] {
+function buildPoints(xs: Scalar[], ys: Scalar[], series: Scalar[] = [], labels: Scalar[] = [], keepsOrder = false): Point[] {
   const n = Math.max(xs.length, ys.length, series.length, labels.length);
   return Array.from({ length: n }, (_, i) => ({
     i,
+    keepsOrder,
     label: labels[i] ?? null,
     series: series[i] ?? null,
     x: i < xs.length ? xs[i] : (n === 1 ? '' : i),
@@ -305,42 +512,72 @@ function renderHorizontalBars(
   showDataLabels = true,
   showCategoryLabels = true,
   fmt?: string | null,
+  tint?: MeasureColor,
+  labelFormat?: string | null,
+  seriesColored = false,
+  range: readonly number[] = [],
+  adds = true,
 ) {
   if ((variant === 'stacked_bar' || variant === 'percent_stacked_bar')
     && points.some((p) => p.series !== null && String(p.series).trim() !== '')) {
-    return renderStackedHorizontalBars(points, valueRef, width, height, typeScale, onPointSelect, variant === 'percent_stacked_bar', fmt);
+    return renderStackedHorizontalBars(points, valueRef, width, height, typeScale, onPointSelect, variant === 'percent_stacked_bar', fmt, showDataLabels, showCategoryLabels, range, adds);
   }
   const MAX_VISIBLE_BARS = 30;
   const visiblePoints = points.length > MAX_VISIBLE_BARS
     ? [...points].sort((a, b) => numericY(b) - numericY(a)).slice(0, MAX_VISIBLE_BARS)
-    : points;
+    : seriesColored ? orderGroupedPoints(points) : [...groupPoints(points).values()].flatMap((bySeries) => [...bySeries.values()].flat());
+  const { seriesNames } = seriesAndCategories(points);
+  const colorIndex = seriesIndexer(seriesNames);
+  const repeats = seriesColored && visiblePoints.every((point) => String(point.series ?? '') === String(point.x ?? ''));
+  const grouped = seriesColored && !repeats && points.length === visiblePoints.length && new Set(points.map((point) => categoryKey(point.x))).size < points.length;
   const right = 16;
   const top = points.length > visiblePoints.length ? 26 : 12;
-  const bottom = 32;
+  const tintFont = Math.max(7, 9.5 * typeScale);
+  const tintHeight = tint ? Math.ceil(tintFont * 1.4) + 4 : 0;
+  const legend = seriesColored && !repeats && !tint ? planLegend(seriesNames, width, height, tintFont) : null;
+  const bottom = 26 + tintHeight + (legend?.height ?? 0);
   const values = visiblePoints.map(numericY);
-  const max = niceMax(maxOf(values));
+  const max = niceMax(maxOf([...values, ...range]));
   const band = (height - top - bottom) / Math.max(visiblePoints.length, 1);
-  const barHeight = Math.max(3, Math.min(42, band * 0.62));
-  const labelFontSize = Math.max(9, Math.min(13, band * 0.3));
-  const longestLabel = maxOf(visiblePoints.map((p) => {
-    const s = String(p.series ?? '').trim();
-    return `${barCategoryText(p.x)}${s ? ` / ${s}` : ''}`.length;
-  }), 4);
-  const left = Math.min(Math.max(64, Math.min(longestLabel, 18) * labelFontSize * 0.52 + 16), width * 0.4);
+  const barHeight = Math.max(3, Math.min(42, band * (grouped ? 0.84 : 0.62)));
+  const labelFontSize = grouped ? Math.max(9, 10 * typeScale) : Math.max(9, Math.min(13, band * 0.3));
+  const labelStride = Math.max(1, Math.ceil((Math.max(labelFontSize, 10 * typeScale) + 2) / Math.max(1, band)));
+  const nested = !grouped && !repeats && visiblePoints.some((p) => String(p.series ?? '').trim() !== '');
+  const outerLength = maxOf(visiblePoints.map((p) => barCategoryText(p.x).length), 4);
+  const charWidth = labelFontSize * 0.52;
+  const outerWidth = nested ? Math.min(Math.min(outerLength, 18) * charWidth + 12, width * 0.2) : 0;
+  const rowLength = nested ? maxOf(visiblePoints.map((p) => String(p.series ?? '').length), 4) : outerLength;
+  const left = outerWidth + Math.min(Math.max(nested ? 0 : 64, Math.min(rowLength, 18) * charWidth + 16), width * (nested ? 0.25 : 0.4));
+  const outerRows = new Set<number>();
+  if (nested) {
+    let last = Number.NEGATIVE_INFINITY;
+    visiblePoints.forEach((point, index) => {
+      if ((index - last) * band < labelFontSize + 2 || (index > 0 && categoryKey(visiblePoints[index - 1].x) === categoryKey(point.x))) {return;}
+      outerRows.add(index);
+      last = index;
+    });
+  }
   const innerWidth = width - left - right;
   const tickCount = Math.max(2, Math.min(6, Math.floor(innerWidth / 70)));
-  const scale = axisScale(maxOf(values), minOf(values, 0), tickCount, fmt ? undefined : max);
-  const valueLabels = visiblePoints.map((point) => formatAxis(numericY(point), valueRef, fmt));
+  const scale = axisScale(maxOf([...values, ...range]), minOf([...values, ...range], 0), tickCount, fmt ? undefined : max);
+  const valueLabels = visiblePoints.map((point) => formatAxis(numericY(point), valueRef, formatOf(point, fmt)));
   const labelRoom = scale.min < 0 && showDataLabels
     ? Math.min(values.reduce((room, value, index) => (value < 0 ? Math.max(room, valueLabels[index]?.length ?? 0) : room), 0) * 5.4 + 8, innerWidth / 3)
     : 0;
-  const xAt = (value: number) => left + labelRoom + ((value - scale.min) / (scale.max - scale.min)) * (innerWidth - labelRoom);
+  const drawnLabels = visiblePoints.map((point, index) => ({
+    end: (numericY(point) - scale.min) / (scale.max - scale.min),
+    text: point.label === null
+      ? (showDataLabels ? valueLabels[index] ?? '' : '')
+      : formatPointLabel(point.label, labelRef, labelFormat),
+  }));
+  const plotWidth = widthBesideLabels(innerWidth - labelRoom, right, drawnLabels, Math.max(8, 10 * typeScale));
+  const xAt = (value: number) => left + labelRoom + ((value - scale.min) / (scale.max - scale.min)) * plotWidth;
 
   return (
     <g data-rendered-mark-count={visiblePoints.length} data-omitted-mark-count={points.length - visiblePoints.length}>
       {points.length > visiblePoints.length && (
         <text x={left} y="14" fill="var(--dv-axis-text, #5f6b76)" fontSize={Math.max(8, 10 * typeScale)}>
-          {`Top ${visiblePoints.length} of ${points.length} by value`}
+          {`Top ${visiblePoints.length} ${tr('de', 'of')} ${points.length} ${tr('por valor', 'by value')}`}
         </text>
       )}
       {scale.ticks.map((tick) => {
@@ -348,13 +585,18 @@ function renderHorizontalBars(
         return (
           <g key={tick}>
             <line x1={x} y1={top} x2={x} y2={height - bottom} stroke="var(--dv-grid, #dde3e9)" strokeDasharray={tick === 0 ? undefined : '3 3'} />
-            <text x={x} y={height - 10} textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(7, 10 * typeScale)}>
+            <text x={x} y={height - bottom + 16} textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(7, 10 * typeScale)}>
               {formatAxis(tick, valueRef, fmt)}
             </text>
           </g>
         );
       })}
       {visiblePoints.map((point, index) => {
+        const showRowLabels = index % labelStride === 0;
+        const groupSize = grouped && categoryKey(visiblePoints[index - 1]?.x ?? '\u0001') !== categoryKey(point.x)
+          ? visiblePoints.filter((other) => categoryKey(other.x) === categoryKey(point.x)).length : 0;
+        const showName = grouped ? groupSize * band >= labelFontSize : showRowLabels;
+        const nameY = grouped ? top + (index + groupSize / 2) * band : top + (index + 0.5) * band;
         const y = top + index * band + (band - barHeight) / 2;
         const value = numericY(point);
         const zero = xAt(0);
@@ -364,36 +606,52 @@ function renderHorizontalBars(
         const near = dir > 0 ? 'end' : 'start';
         const far = dir > 0 ? 'start' : 'end';
         const valueLabel = valueLabels[index] ?? '';
-        const label = point.label === null ? '' : formatPercent(point.label);
-        const categoryLabel = point.series === null || String(point.series).trim() === ''
+        const label = point.label === null ? '' : formatPointLabel(point.label, labelRef, labelFormat);
+        const labelInside = barHeight > Math.max(8, 10 * typeScale) && barWidth > label.length * 6 * typeScale + 12;
+        const categoryLabel = repeats || point.series === null || String(point.series).trim() === ''
           ? barCategoryText(point.x)
           : `${barCategoryText(point.x)} / ${String(point.series)}`;
         return (
           <g key={point.i} {...selectAttrs(onPointSelect ? () => onPointSelect(point) : undefined, categoryLabel)}>
-            {showCategoryLabels && (
-              <text x={left - 8} y={y + barHeight / 2 + labelFontSize * 0.34} textAnchor="end" fill={AXIS_TEXT} fontSize={Math.max(7, labelFontSize)}>
-                <title>{categoryLabel}</title>
-                {truncateLabel(categoryLabel, 18)}
+            {showCategoryLabels && outerRows.has(index) && (
+              <text x={6} y={nameY + labelFontSize * 0.34} fill={AXIS_TEXT} fontSize={Math.max(7, labelFontSize)} fontWeight="600">
+                <title>{barCategoryText(point.x)}</title>
+                {truncateLabel(barCategoryText(point.x), Math.floor((outerWidth - 8) / charWidth))}
               </text>
             )}
-            <rect className="dv-bar" x={Math.min(zero, edge)} y={y} width={barWidth} height={barHeight} fill={ACCENT_COLOR} rx="2">
-              <title>{`${categoryLabel}: ${formatDetail(value, valueRef, fmt)}${label ? ` (${label})` : ''}`}</title>
+            {showCategoryLabels && showName && (
+              <text x={left - 8} y={nameY + labelFontSize * 0.34} textAnchor="end" fill={AXIS_TEXT} fontSize={Math.max(7, labelFontSize)}>
+                <title>{categoryLabel}</title>
+                {truncateLabel(nested ? String(point.series ?? '') : grouped ? barCategoryText(point.x) : categoryLabel, nested ? Math.max(3, Math.floor((left - outerWidth - 10) / charWidth)) : 18)}
+              </text>
+            )}
+            <rect className="dv-bar" x={Math.min(zero, edge)} y={y} width={barWidth} height={barHeight} fill={tint?.fillAt(point.i) ?? (seriesColored ? seriesColor(colorIndex(seriesKey(point))) : ACCENT_COLOR)} opacity={point.muted ? MUTED_OPACITY : undefined} rx="2">
+              <title>{`${categoryLabel}: ${formatDetail(value, valueRef, formatOf(point, fmt))}${label ? ` (${label})` : ''}${measureColorText(tint, point.i)}`}</title>
             </rect>
-            {label ? (
-              <text x={barWidth > 54 ? edge - dir * 5 : zero + dir * 4} y={y + barHeight / 2 + 3} textAnchor={barWidth > 54 ? near : far} fill="#ffffff" fontSize={Math.max(8, 10 * typeScale)} fontWeight="600">
+            {showRowLabels && (label ? (
+              <text x={edge + (labelInside ? -dir : dir) * 5} y={y + barHeight / 2 + 3} textAnchor={labelInside ? near : far} fill={labelInside ? tint?.inkAt(point.i) ?? (seriesColored ? inkOnSeries(colorIndex(seriesKey(point))) : '#ffffff') : AXIS_TEXT} fontSize={Math.max(8, 10 * typeScale)} fontWeight="600">
                 {labelRef ? label : ''}
               </text>
             ) : showDataLabels && (
               <text x={edge + dir * 5} y={y + barHeight / 2 + 3.5} textAnchor={dir < 0 ? 'end' : undefined} fill={AXIS_TEXT} fontSize={Math.max(7, 9.5 * typeScale)} fontWeight="500">
                 {valueLabel}
               </text>
-            )}
+            ))}
           </g>
         );
       })}
       <line x1={left} y1={height - bottom} x2={width - right} y2={height - bottom} stroke="var(--dv-grid, #c9ced3)" />
+      {tint && <MeasureColorLegend color={tint} fontSize={tintFont} left={left} y={height - 3} />}
+      {renderSeriesLegend(legend, height, tintFont)}
     </g>
   );
+}
+
+function widthBesideLabels(available: number, margin: number, labels: { end: number; text: string }[], fontSize: number): number {
+  const fitting = labels.reduce((width, { end, text }) => (
+    end > 0 && text ? Math.min(width, (available + margin - 9 - text.length * fontSize * 0.58) / end) : width
+  ), available);
+  return Math.max(available / 2, fitting);
 }
 
 function renderStackedHorizontalBars(
@@ -405,14 +663,25 @@ function renderStackedHorizontalBars(
   onPointSelect?: (point: Point) => void,
   percent = false,
   fmt?: string | null,
+  showDataLabels = true,
+  showCategoryLabels = true,
+  range: readonly number[] = [],
+  adds = true,
 ) {
   const { seriesNames, categories } = seriesAndCategories(points);
   const groups = groupPoints(points);
   const totals = categoryTotals(points);
   const orderedCategories = categories;
-  const rawMax = maxOf(orderedCategories.map((cat) => totals.get(cat) ?? 0), 0);
-  const max = percent ? 1 : niceMax(rawMax);
-  const scaleOf = (cat: string) => (percent ? 1 / Math.max(totals.get(cat) ?? 0, 1e-9) : 1);
+  const sums = new Map(orderedCategories.map((cat) => {
+    const values = seriesNames.map((name) => numericOf(groups.get(cat)?.get(name)?.[0]?.y ?? null));
+    const positive = values.reduce((sum, value) => sum + Math.max(0, value), 0);
+    const negative = values.reduce((sum, value) => sum + Math.min(0, value), 0);
+    return [cat, { negative, positive, scale: percent ? 1 / Math.max(positive - negative, 1e-9) : 1 }];
+  }));
+  const shared = percent ? [] : range;
+  const rawMax = maxOf([...shared, ...[...sums.values()].map((sum) => sum.positive * sum.scale)], 0);
+  const rawMin = minOf([...shared, ...[...sums.values()].map((sum) => sum.negative * sum.scale)], 0);
+  const scaleOf = (cat: string) => sums.get(cat)?.scale ?? 1;
   const legendFont = Math.max(7, 9.5 * typeScale);
   const legend = planLegend(seriesNames, width, height, legendFont);
   const top = 14;
@@ -423,15 +692,23 @@ function renderStackedHorizontalBars(
   const longest = maxOf(orderedCategories.map((cat) => cat.length), 4);
   const left = Math.min(Math.max(64, Math.min(longest, 18) * labelFontSize * 0.52 + 16), width * 0.4);
   const right = 16;
-  const innerWidth = width - left - right;
+  const totalLabel = (category: string) => (percent ? '100%' : formatAxis(totals.get(category) ?? 0, valueRef, fmt));
+  const innerWidth = widthBesideLabels(width - left - right, right, orderedCategories.map((category) => ({
+    end: percent || rawMin < 0 ? 1 : (sums.get(category)?.positive ?? 0) / niceMax(rawMax),
+    text: showDataLabels ? totalLabel(category) : '',
+  })), Math.max(7, 9.5 * typeScale));
   const tickCount = Math.max(2, Math.min(6, Math.floor(innerWidth / 70)));
-  const ticks = Array.from({ length: tickCount }, (_, i) => (max * i) / (tickCount - 1));
-  const markCount = points.filter((p) => numericY(p) > 0).length;
+  const axis = axisScale(percent && rawMax > 0 ? 1 : rawMax, rawMin, tickCount, percent ? 1 : niceMax(rawMax));
+  const { max, min, ticks } = axis;
+  const xAt = (value: number) => left + ((value - min) / (max - min)) * innerWidth;
+  const labelStride = Math.max(1, Math.ceil((labelFontSize + 2) / band));
+  const segmentFont = Math.max(7, 9 * typeScale);
+  const markCount = points.filter((p) => numericY(p) !== 0).length;
 
   return (
     <g data-rendered-mark-count={markCount}>
       {ticks.map((tick) => {
-        const x = left + (tick / max) * innerWidth;
+        const x = xAt(tick);
         return (
           <g key={tick}>
             <line x1={x} y1={top} x2={x} y2={height - bottom} stroke="var(--dv-grid, #dde3e9)" strokeDasharray={tick === 0 ? undefined : '3 3'} />
@@ -443,41 +720,53 @@ function renderStackedHorizontalBars(
       })}
       {orderedCategories.map((category, categoryIndex) => {
         const y = top + categoryIndex * band + (band - barHeight) / 2;
-        let cursor = 0;
+        let ahead = 0;
+        let behind = 0;
+        let named = 0;
+        const drawn = seriesNames.filter((name) => numericOf(groups.get(category)?.get(name)?.[0]?.y ?? null) !== 0).length;
         return (
           <g key={category}>
-            <text x={left - 8} y={y + barHeight / 2 + labelFontSize * 0.34} textAnchor="end" fill={AXIS_TEXT} fontSize={Math.max(7, labelFontSize)}>
+            {showCategoryLabels && categoryIndex % labelStride === 0 && <text x={left - 8} y={y + barHeight / 2 + labelFontSize * 0.34} textAnchor="end" fill={AXIS_TEXT} fontSize={Math.max(7, labelFontSize)}>
               <title>{categoryText(category)}</title>
               {truncateLabel(categoryText(category), 18)}
-            </text>
+            </text>}
             {seriesNames.map((seriesName, seriesIndex) => {
               const point = groups.get(category)?.get(seriesName)?.[0];
               const value = point ? numericY(point) : 0;
-              const scaledCursor = cursor * scaleOf(category);
-              const segmentWidth = (Math.max(0, value) * scaleOf(category) / max) * innerWidth;
-              const segmentLeft = left + (scaledCursor / max) * innerWidth;
-              cursor += value;
+              const start = value < 0 ? behind : ahead;
+              if (value < 0) {behind += value;} else {ahead += value;}
+              const from = xAt(start * scaleOf(category));
+              const to = xAt((start + value) * scaleOf(category));
+              const segmentWidth = Math.abs(to - from);
               if (!point || segmentWidth <= 0) {return null;}
+              const share = `${Math.round(Math.abs(value) * scaleOf(category) * 100)}%`;
+              const text = percent ? share : formatAxis(value, valueRef, formatOf(point, fmt));
+              const fits = showDataLabels && barHeight >= segmentFont + 2 && text.length * segmentFont * 0.58 + 4 <= segmentWidth;
+              named += Number(fits);
               return (
+                <g key={`${category}-${seriesName}`} {...selectAttrs(onPointSelect ? () => onPointSelect(point) : undefined, `${categoryText(category)} / ${seriesName}`)}>
                 <rect
                   className={percent ? 'dv-bar dv-bar--percent' : 'dv-bar'}
-                  data-percent-share={percent ? `${Math.round(value * scaleOf(category) * 100)}%` : undefined}
+                  data-percent-share={percent ? share : undefined}
                   fill={seriesColor(seriesIndex)}
                   height={barHeight}
-                  key={`${category}-${seriesName}`}
-                  onClick={onPointSelect ? () => onPointSelect(point) : undefined}
+                  opacity={point.muted ? MUTED_OPACITY : undefined}
                   rx="1.5"
                   width={segmentWidth}
-                  x={segmentLeft}
+                  x={Math.min(from, to)}
                   y={y}
                 >
-                  <title>{`${category} / ${seriesName}: ${formatDetail(value, valueRef, fmt)}`}</title>
+                  <title>{`${categoryText(category)} / ${seriesName}: ${formatDetail(value, valueRef, formatOf(point, fmt))}${percent ? ` (${share})` : ''}`}</title>
                 </rect>
+                {fits && (
+                  <text fill={inkOnSeries(seriesIndex)} fontSize={segmentFont} pointerEvents="none" textAnchor="middle" x={(from + to) / 2} y={y + barHeight / 2 + segmentFont * 0.35}>{text}</text>
+                )}
+                </g>
               );
             })}
-            <text fill={AXIS_TEXT} fontSize={Math.max(7, 9.5 * typeScale)} textAnchor="start" x={Math.min(left + (cursor / max) * innerWidth + 5, width - right - 4)} y={y + barHeight / 2 + 3}>
-              {percent ? '100%' : formatAxis(totals.get(category) ?? 0, valueRef, fmt)}
-            </text>
+            {showDataLabels && !percent && adds && (drawn > 1 || named === 0) && behind === 0 && band >= 9 && <text fill={AXIS_TEXT} fontSize={Math.max(7, 9.5 * typeScale)} fontWeight="600" textAnchor="start" x={xAt(ahead) + 5} y={y + barHeight / 2 + 3}>
+              {totalLabel(category)}
+            </text>}
           </g>
         );
       })}
@@ -486,6 +775,27 @@ function renderStackedHorizontalBars(
     </g>
   );
 }
+
+interface Bubbles {
+  across?: readonly number[];
+  labelled?: boolean;
+  names?: Scalar[];
+  sizes?: Scalar[];
+  sizeText?: (value: number) => string;
+}
+
+function bubblesOf(visual: CartesianVisualProps['visual'], labelled: boolean): Bubbles {
+  const { detail, size } = visual.roles;
+  return {
+    across: visual.x_range,
+    labelled,
+    names: detail?.ref.startsWith('field:') ? roleColumn(detail) : undefined,
+    sizeText: (value) => `${roleLabel(visual, size?.ref)}: ${formatDetail(value, size?.ref ?? '', visual.role_formats?.[size?.ref ?? ''])}`,
+    sizes: size ? roleColumn(size) : undefined,
+  };
+}
+
+const BUBBLE_RADIUS = 14;
 
 function renderVerticalChart(
   points: Point[],
@@ -500,17 +810,31 @@ function renderVerticalChart(
   showDataLabels = true,
   showCategoryLabels = true,
   fmt?: string | null,
+  forecast?: ForecastBounds,
+  measureTint?: MeasureColor,
+  highlights: HighlightedMeasure[] = [],
+  namesLines = false,
+  range: readonly number[] = [],
+  bubbles: Bubbles = {},
+  adds = true,
 ) {
   const ordered = variant === 'bar' || variant === 'column' ? orderGroupedPoints(points) : points;
   const ratio = isRatioRef(valueRef);
-  const values = ordered.map(numericY);
+  const bounds = forecast ? forecastExtent(forecast, ordered.map((point) => point.i)) : [];
+  const values = [...ordered.map(numericY), ...bounds, ...range];
   const maxValue = maxOf(values);
   const max = ratio ? Math.max(0.01, Math.ceil(maxValue * 100) / 100) : niceMax(maxValue);
   const { seriesNames } = seriesAndCategories(ordered);
   const seriesIndexOf = seriesIndexer(seriesNames);
   const useSeriesTicks = (variant === 'bar' || variant === 'column')
     && ordered.some((p) => p.series !== null && String(p.series).trim() !== '');
-  const bottomLabels = ordered.map((p) => compactCategoryLabel(useSeriesTicks ? p.series ?? categoryText(p.x) : p.x === '' ? '' : categoryText(p.x)));
+  const slots = [...new Set(ordered.map((p) => categoryKey(p.x)))];
+  const stacked = variant === 'stacked_column' || variant === 'percent_stacked_column' || variant === 'stacked_area' || variant === 'percent_stacked_area' || variant === 'ribbon';
+  const overlaid = stacked || !forecast && (variant === 'line' || variant === 'area') && (namesLines ? seriesNames.length > 0 : seriesNames.length > 1 && slots.length < ordered.length);
+  const waterfallTotal = variant === 'waterfall' && !/^(?:grand )?total$|^total general$/i.test(String(ordered.at(-1)?.x ?? ''));
+  const bottomLabels = compactCategoryLabels(overlaid
+    ? slots.map(categoryText)
+    : ordered.map((p) => (variant === 'waterfall' ? (seriesNames.length === ordered.length ? String(p.series) : stepName(p)) : useSeriesTicks ? p.series ?? categoryText(p.x) : p.x === '' ? '' : categoryText(p.x))));
 
   const legendFont = Math.max(7, 9.5 * typeScale);
   const hasLegend = seriesNames.length > 0 && (
@@ -520,13 +844,16 @@ function renderVerticalChart(
     || variant === 'percent_stacked_column'
     || variant === 'ribbon'
     || variant === 'stacked_area'
+    || variant === 'percent_stacked_area'
+    || overlaid
   );
   const legend = hasLegend ? planLegend(seriesNames, width, height, legendFont) : null;
-  const legendHeight = legend?.height ?? 0;
+  const tint = seriesNames.length === 0 && ['bar', 'column', 'scatter'].includes(variant) ? measureTint : undefined;
+  const legendHeight = legend?.height ?? (forecast || tint ? Math.ceil(legendFont * 1.4) + 4 : 0);
 
   const right = 16;
-  const top = useSeriesTicks ? 26 : 14;
-  const bottomEstimate = useSeriesTicks ? Math.max(54, 18 + legendHeight) : 34 + legendHeight;
+  const top = 14;
+  const bottomEstimate = 34 + legendHeight;
   const innerHeightEstimate = height - top - bottomEstimate;
   const tickBudget = Math.max(2, Math.min(6, Math.floor(innerHeightEstimate / 26)));
   const tickCount = ratio && max <= 0.3
@@ -540,18 +867,15 @@ function renderVerticalChart(
   const rotatedSpace = useSeriesTicks ? 0 : Math.max(0, Math.min(52, height - top - PLOT_FLOOR));
   const axisPlan = planAxisDensity(bottomLabels, width - left - right, rotatedSpace);
   const baseBottom = useSeriesTicks
-    ? Math.max(34, 12 + legendHeight)
-    : variant === 'stacked_column' || variant === 'percent_stacked_column'
-      ? Math.max(34, 12 + legendHeight)
-      : variant === 'ribbon' || variant === 'stacked_area'
-        ? 22 + legendHeight
-        : variant === 'scatter'
-          ? 24 + legendHeight
-          : axisPlan.mode === 'rotated' ? rotatedSpace + 8 : 34;
+    ? 24 + legendHeight
+    : variant === 'scatter' ? 24 + legendHeight
+        : stacked && axisPlan.mode !== 'rotated' ? 22 + legendHeight
+          : (axisPlan.mode === 'rotated' ? rotatedSpace + 8 : 34) + legendHeight;
   const bottom = Math.min(baseBottom, Math.max(24, height - top - PLOT_FLOOR));
   const innerHeight = height - top - bottom;
   const innerWidth = width - left - right;
-  const xAt = (index: number) => left + ((index + 0.5) / Math.max(ordered.length, 1)) * innerWidth;
+  const slotCount = overlaid ? slots.length : ordered.length + (waterfallTotal ? 1 : 0);
+  const xAt = (index: number) => left + ((index + 0.5) / Math.max(slotCount, 1)) * innerWidth;
   const floor = height - bottom;
   const labelRoom = scale.min < 0 && showDataLabels ? Math.min(14, innerHeight / 3) : 0;
   const headroom = showDataLabels ? Math.min(12, innerHeight / 3) : 0;
@@ -567,49 +891,81 @@ function renderVerticalChart(
   );
 
   if (variant === 'scatter') {
-    const numericXs = ordered.map(numericX);
-    const minX = minOf(numericXs);
-    const spanX = Math.max(maxOf(numericXs) - minX, 1);
-    const numericYs = ordered.map(numericY);
-    const minScatterY = minOf(numericYs, 0);
-    const maxScatterY = maxOf(numericYs, 0);
-    const spanScatterY = Math.max(maxScatterY - minScatterY, 1);
+    const times = ordered.map((point) => dateValue(point.x));
+    const temporal = times.some((time) => time !== null) && ordered.every((point, index) => point.x === null || times[index] !== null);
+    const plotted = temporal ? ordered.filter((_, index) => times[index] !== null) : ordered;
+    const named = !temporal && ordered.some((point) => point.x !== null && point.x !== '' && !Number.isFinite(Number(point.x)));
+    const numericX = (point: Point): number => (temporal ? dateValue(point.x) ?? 0 : named ? slots.indexOf(categoryKey(point.x)) : numericOf(point.x));
+    const slotLabels = named ? compactCategoryLabels(slots.map(categoryText)) : [];
+    const slotPlan = planAxisDensity(slotLabels, innerWidth, 0);
+    const formatX = (value: number): string => (named ? truncateLabel(slotLabels[value], slotPlan.maxChars || Math.max(3, Math.floor(innerWidth / slots.length / (tickFontSize * 0.55)) - 1)) : temporal
+      ? String(compactCategoryLabels([minX, minX + spanX, value].map((time) => new Date(time).toISOString().slice(0, 10)))[2])
+      : formatAxis(value, categoryRef));
+    const numericXs = [...plotted.map(numericX), ...(temporal || named ? [] : bubbles.across ?? [])];
+    const single = !temporal && !named && minOf(numericXs) === maxOf(numericXs);
+    const lone = single ? axisScale(maxOf(numericXs, 0), minOf(numericXs, 0), 6) : undefined;
+    const minX = lone?.min ?? minOf(numericXs);
+    const spanX = (lone?.max ?? maxOf(numericXs)) - minX || 1;
+    const numericYs = [...ordered.map(numericY), ...range];
+    const scatterScale = axisScale(maxOf(numericYs, 0), minOf(numericYs, 0), 6);
+    const minScatterY = scatterScale.min;
+    const maxScatterY = scatterScale.max;
+    const spanScatterY = maxScatterY - minScatterY;
+    const largest = maxOf((bubbles.sizes ?? []).filter((size): size is number => typeof size === 'number'), 0);
+    const sizeOf = (point: Point): number | undefined => {
+      const size = bubbles.sizes?.[point.i];
+      return typeof size === 'number' ? size : undefined;
+    };
+    const radiusOf = (point: Point): number => (largest > 0 ? Math.max(3, Math.sqrt(Math.max(0, sizeOf(point) ?? 0) / largest) * BUBBLE_RADIUS) : 3.5);
+    const inset = largest > 0 ? BUBBLE_RADIUS + 2 : 12;
+    const drawn = largest > 0 ? [...plotted].sort((a, b) => (sizeOf(b) ?? 0) - (sizeOf(a) ?? 0)) : plotted;
+    const nameOf = (point: Point): string => (bubbles.names ? categoryText(bubbles.names[point.i] ?? null) : '');
+    const scatterX = (value: number) => left + inset + ((value - minX) / spanX) * (innerWidth - inset * 2);
     const scatterY = (v: number) => top + ((maxScatterY - v) / spanScatterY) * innerHeight;
-    const xTicks = Array.from({ length: 6 }, (_, i) => minX + (spanX * i) / 5);
-    const yTicks = Array.from({ length: 6 }, (_, i) => minScatterY + (spanScatterY * i) / 5);
+    const xSteps = temporal ? Math.max(1, Math.min(5, Math.floor(innerWidth / 80), Math.floor(spanX / 86_400_000))) : lone && innerWidth >= lone.ticks.length * 40 ? lone.ticks.length - 1 : Math.max(1, Math.min(5, Math.floor(innerWidth / 45)));
+    const xTicks = named ? slots.map((_, slot) => slot).filter((slot) => slot % slotPlan.stride === 0) : Array.from({ length: xSteps + 1 }, (_, i) => minX + (spanX * i) / xSteps)
+      .filter((tick, index, all) => index === 0 || formatX(tick) !== formatX(all[index - 1]));
     const zeroY = scatterY(Math.max(0, minScatterY));
     return (
       <g>
-        {renderYTicks(yTicks, left, width - right, scatterY, (t) => formatAxis(t, valueRef, fmt), tickFontSize)}
+        {renderYTicks(scatterScale.ticks, left, width - right, scatterY, (t) => formatAxis(t, valueRef, fmt), tickFontSize)}
         <line x1={left} y1={zeroY} x2={width - right} y2={zeroY} stroke={AXIS_TEXT} />
         {xTicks.map((tick) => (
-          <text fill={AXIS_TEXT} fontSize={tickFontSize} key={tick} textAnchor="middle" x={left + ((tick - minX) / spanX) * innerWidth} y={floor + 14}>
-            {formatAxis(tick, categoryRef)}
+          <text fill={AXIS_TEXT} fontSize={tickFontSize} key={tick} textAnchor="middle" x={scatterX(tick)} y={floor + 14}>
+            {formatX(tick)}
           </text>
         ))}
-        {ordered.map((point) => {
+        {drawn.map((point) => {
+          const size = sizeOf(point);
           const seriesIndex = seriesIndexOf(seriesKey(point));
           return (
             <circle
               key={point.i}
-              cx={left + ((numericX(point) - minX) / spanX) * innerWidth}
+              cx={scatterX(numericX(point))}
               cy={scatterY(numericY(point))}
-              r="3.5"
-              fill={seriesColor(seriesIndex)}
+              r={radiusOf(point)}
+              fill={tint?.fillAt(point.i) ?? seriesColor(seriesIndex)}
+              fillOpacity={largest > 0 ? 0.75 : undefined}
               {...selectAttrs(onPointSelect ? () => onPointSelect(point) : undefined, selectionValueForPoint(point), false)}
             >
-              <title>{`${formatAxis(numericX(point), categoryRef)}, ${formatDetail(numericY(point), valueRef, fmt)}${point.series === null ? '' : ` / ${String(point.series)}`}`}</title>
+              <title>{`${bubbles.names ? `${nameOf(point)}: ` : ''}${named ? categoryText(point.x) : formatX(numericX(point))}, ${formatDetail(numericY(point), valueRef, fmt)}${point.series === null ? '' : ` / ${String(point.series)}`}${size === undefined ? '' : ` · ${bubbles.sizeText?.(size)}`}${measureColorText(tint, point.i)}`}</title>
             </circle>
           );
         })}
+        {bubbles.labelled && bubbles.names && drawn.map((point) => (
+          <text data-point-label="true" fill={AXIS_TEXT} fontSize={Math.max(8, 9 * typeScale)} key={point.i} pointerEvents="none" textAnchor="middle" x={scatterX(numericX(point))} y={scatterY(numericY(point)) - radiusOf(point) - 3}>
+            {truncateLabel(nameOf(point), 18)}
+          </text>
+        ))}
         {renderSeriesLegend(legend, height, legendFont)}
+        {tint && <MeasureColorLegend color={tint} fontSize={legendFont} left={left} y={height - 3} />}
       </g>
     );
   }
 
   const colLayout: ColumnLayout = {
-    axes, axisPlan, baseline, bottom, bottomLabels, floor, format: fmt, height, innerHeight, innerWidth, left,
-    legend, legendFont, onPointSelect, right, top, typeScale, width, xAt,
+    adds, axes, axisPlan, baseline, bottom, bottomLabels, floor, format: fmt, height, innerHeight, innerWidth, left,
+    legend, legendFont, onPointSelect, range, right, showCategoryLabels, showDataLabels, slotCount, top, typeScale, width, xAt,
   };
 
   if (variant === 'stacked_column' || variant === 'percent_stacked_column') {
@@ -617,36 +973,93 @@ function renderVerticalChart(
   }
   if (variant === 'ribbon') {return renderRibbon(ordered, valueRef, colLayout);}
   if (variant === 'waterfall') {return renderWaterfall(ordered, valueRef, colLayout);}
-  if (variant === 'stacked_area') {return renderStackedArea(ordered, valueRef, colLayout);}
+  if (variant === 'stacked_area' || variant === 'percent_stacked_area') {return renderStackedArea(ordered, valueRef, colLayout, variant === 'percent_stacked_area');}
 
   if (variant === 'line' || variant === 'area') {
-    const path = ordered.map((p, i) => `${xAt(i)},${yAt(numericY(p))}`).join(' ');
+    const slotIndex = new Map(slots.map((slot, index) => [slot, index]));
+    const positions = new Map(ordered.map((point, index) => [point, index]));
+    const pointX = (point: Point) => xAt((overlaid ? slotIndex.get(categoryKey(point.x)) : positions.get(point)) ?? 0);
+    const drawn = ordered.filter((point) => point.y !== null);
+    const lines = overlaid
+      ? seriesNames.map((name) => ({ color: seriesColor(seriesIndexOf(name)), name, points: drawn.filter((point) => seriesKey(point) === name) }))
+      : [{ color: ACCENT_COLOR, name: '', points: forecast ? drawn.filter((point) => !isEstimate(point)) : drawn }];
+    const lastActual = forecast ? lines[0].points.at(-1) : undefined;
+    const labelSize = Math.max(7, 8.5 * typeScale);
+    const labels = showDataLabels && !overlaid && ordered.length <= 30 ? ordered.map((point) => point.y === null ? '' : formatAxis(numericY(point), valueRef, fmt)) : [];
+    const labelWidth = Math.max(0, ...labels.map((text) => text.length)) * labelSize * 0.62 + 6;
+    const labelStep = Math.max(1, Math.ceil(labelWidth * labels.length / Math.max(innerWidth, 1)));
     return (
       <g>
         {axes}
-        {variant === 'area' && <polygon points={`${left},${baseline} ${path} ${xAt(ordered.length - 1)},${baseline}`} fill={ACCENT_COLOR} fillOpacity="0.22" />}
-        <polyline points={path} fill="none" stroke={ACCENT_COLOR} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+        {lines.map((line) => {
+          const path = line.points.map((point) => `${pointX(point)},${yAt(numericY(point))}`).join(' ');
+          const first = line.points[0];
+          const last = line.points.at(-1);
+          return (
+            <React.Fragment key={line.name}>
+              {variant === 'area' && first && last && <polygon points={`${pointX(first)},${baseline} ${path} ${pointX(last)},${baseline}`} fill={line.color} fillOpacity="0.22" />}
+              <polyline points={path} fill="none" stroke={line.color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+            </React.Fragment>
+          );
+        })}
+        {forecast && (
+          <ForecastLayer
+            forecast={forecast}
+            formatValue={(value) => formatDetail(value, valueRef, fmt)}
+            joint={lastActual && { x: pointX(lastActual), y: yAt(numericY(lastActual)) }}
+            marks={drawn.flatMap((point) => (isEstimate(point) ? [{
+              key: point.i,
+              lower: forecast.lower[point.i],
+              text: `${categoryText(point.x)}: ${formatDetail(numericY(point), valueRef, fmt)}`,
+              upper: forecast.upper[point.i],
+              x: pointX(point),
+              y: yAt(numericY(point)),
+            }] : []))}
+            yAt={yAt}
+          />
+        )}
         {showCategoryLabels && renderBottomAxisLabels(bottomLabels, xAt, floor, axisPlan, tickFontSize)}
-        {showDataLabels && ordered.length <= 30 && ordered.map((point, index) => (
-          <text key={`dl-${point.i}`} x={xAt(index)} y={yAt(numericY(point)) - 7} textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(7, 8.5 * typeScale)} fontWeight="500">
-            {formatAxis(numericY(point), valueRef, fmt)}
+        {ordered.map((point, index) => labels[index] && index % labelStep === 0 && (
+          <text key={`dl-${point.i}`} x={Math.max(left + labelWidth / 2, xAt(index))} y={yAt(numericY(point)) - 7} textAnchor="middle" fill={AXIS_TEXT} fontSize={labelSize} fontWeight="500">
+            {labels[index]}
           </text>
         ))}
-        {onPointSelect && ordered.map((point, index) => (
+        {(onPointSelect || categoryRef === PERIOD_REF) && drawn.map((point) => !(forecast && isEstimate(point)) && (
           <circle
             key={point.i}
-            cx={xAt(index)}
+            cx={pointX(point)}
             cy={yAt(numericY(point))}
             r="4"
-            fill={ACCENT_COLOR}
-            {...selectAttrs(() => onPointSelect(point), categoryText(point.x), false)}
-          />
+            fill={overlaid ? seriesColor(seriesIndexOf(seriesKey(point))) : ACCENT_COLOR}
+            {...selectAttrs(onPointSelect && (() => onPointSelect(point)), `${categoryText(point.x)}${overlaid && seriesKey(point) ? ` / ${seriesKey(point)}` : ''}`, false)}
+          >
+            <title>{`${categoryText(point.x)}${overlaid ? ` / ${seriesKey(point)}` : ''}: ${formatDetail(numericY(point), valueRef, formatOf(point, fmt))}`}</title>
+          </circle>
         ))}
+        {highlights.map(({ label, values: marked }, series) => ordered.map((point) => {
+          const value = marked[point.i];
+          if (typeof value !== 'number') {return null;}
+          const [x, y] = [pointX(point), yAt(value)];
+          return (
+            <g data-highlight={label} key={`${series}-${point.i}`} pointerEvents="none">
+              <circle cx={x} cy={y} fill={seriesColor(series + 1)} r="4.5" stroke="#ffffff" strokeWidth="1.5" />
+              <text fill={AXIS_TEXT} fontSize={Math.max(8, 9.5 * typeScale)} fontWeight="600" paintOrder="stroke" stroke="#ffffff" strokeWidth="3" textAnchor={x > width * 0.8 ? 'end' : x < width * 0.2 ? 'start' : 'middle'} x={x} y={Math.max(10, y - 8)}>
+                {label && <title>{label}</title>}
+                {formatAxis(value, valueRef, fmt)}
+              </text>
+            </g>
+          );
+        }))}
+        {overlaid && renderSeriesLegend(legend, height, legendFont)}
+        {forecast && <ForecastLegend banded={bounds.length > 0} fontSize={legendFont} forecast={forecast} left={left} y={height - legendFont * 0.7 - 2} />}
       </g>
     );
   }
 
   const barWidth = Math.max(3, Math.min(52, (innerWidth / Math.max(ordered.length, 1)) * 0.62));
+  const valueTexts = variant === 'lollipop' || !showDataLabels ? [] : ordered.map((point) => formatAxis(numericY(point), valueRef, formatOf(point, fmt)));
+  const valueFont = Math.max(7, 9 * typeScale);
+  const valueStride = Math.ceil((maxOf(valueTexts.map((text) => text.length), 1) * valueFont * 0.58 + 2) * ordered.length / Math.max(innerWidth, 1));
   if (variant === 'lollipop') {
     return (
       <g>
@@ -675,15 +1088,22 @@ function renderVerticalChart(
   const categories = ordered.some((p) => p.series !== null)
     ? [...new Set(ordered.map((p) => categoryKey(p.x)))].filter(Boolean)
     : [];
-  const categoryStride = Math.max(1, Math.ceil(categories.length / 10));
+  const groupNames = compactCategoryLabels(categories.map(categoryText));
+  const groupPlan = planAxisDensity(groupNames, innerWidth, 0);
+  const groupWidth = innerWidth / Math.max(categories.length, 1);
   const centers = categoryCenters(ordered, xAt);
   return (
     <g>
       {axes}
       {categories.map((category, categoryIndex) => {
-        if (categoryIndex % categoryStride !== 0) {return null;}
+        if (!showCategoryLabels || !useSeriesTicks || categoryIndex % groupPlan.stride !== 0) {return null;}
         const center = centers.get(category) ?? 0;
-        return <text key={category} x={center} y="15" textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(8, 10 * typeScale)}>{compactCategoryLabel(categoryText(category))}</text>;
+        return (
+          <text fill={AXIS_TEXT} fontSize={tickFontSize} key={category} textAnchor="middle" x={center} y={floor + 14}>
+            <title>{categoryText(category)}</title>
+            {truncateLabel(groupNames[categoryIndex], Math.max(3, Math.floor((groupWidth * groupPlan.stride) / (tickFontSize * 0.55))))}
+          </text>
+        );
       })}
       {ordered.map((point, index) => {
         const x = xAt(index);
@@ -697,14 +1117,15 @@ function renderVerticalChart(
             <path
               className="dv-bar"
               d={topRoundedBar(x - barWidth / 2, negative ? baseline : y, barWidth, barHeight, 3)}
-              fill={seriesColor(seriesIndex)}
+              fill={tint?.fillAt(point.i) ?? seriesColor(seriesIndex)}
+              opacity={point.muted ? MUTED_OPACITY : undefined}
               transform={negative ? `matrix(1 0 0 -1 0 ${baseline + y})` : undefined}
             >
-              <title>{`${categoryText(point.x)}${point.series === null ? '' : ` / ${String(point.series)}`}: ${fmt ? formatScalar(value, undefined, fmt) : `${formatScalar(value)}${isRatioRef(valueRef) ? ` (${formatAxis(value, valueRef)})` : ''}`}`}</title>
+              <title>{`${categoryText(point.x)}${point.series === null ? '' : ` / ${String(point.series)}`}: ${formatOf(point, fmt) ? formatScalar(value, undefined, formatOf(point, fmt)) : `${formatScalar(value)}${isRatioRef(valueRef) ? ` (${formatAxis(value, valueRef)})` : ''}`}${measureColorText(tint, point.i)}`}</title>
             </path>
-            {showDataLabels && (barHeight > 12 || negative) && (
-              <text x={x} y={negative ? y + 12 : Math.max(top + 8, y - 4)} textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(7, 9 * typeScale)} fontWeight="500">
-                {formatAxis(value, valueRef, fmt)}
+            {valueTexts[index] && valueStride <= 6 && index % valueStride === 0 && (barHeight > 12 || negative) && (
+              <text x={x} y={negative ? y + 12 : Math.max(top + 8, y - 4)} textAnchor="middle" fill={AXIS_TEXT} fontSize={valueFont} fontWeight="500">
+                {valueTexts[index]}
               </text>
             )}
             {showCategoryLabels && !useSeriesTicks && renderBottomAxisLabel(bottomLabels[index] ?? '', index, x, floor, axisPlan, tickFontSize)}
@@ -712,6 +1133,7 @@ function renderVerticalChart(
         );
       })}
       {showCategoryLabels && useSeriesTicks && renderSeriesLegend(legend, height, legendFont)}
+      {tint && <MeasureColorLegend color={tint} fontSize={legendFont} left={left} y={height - 3} />}
     </g>
   );
 }
@@ -721,68 +1143,6 @@ function topRoundedBar(x: number, y: number, barWidth: number, barHeight: number
   const right = x + barWidth;
   const base = y + barHeight;
   return `M${x},${base} L${x},${y + r} Q${x},${y} ${x + r},${y} L${right - r},${y} Q${right},${y} ${right},${y + r} L${right},${base} Z`;
-}
-
-interface LegendPlan {
-  cols: number;
-  height: number;
-  hiddenCount: number;
-  itemWidth: number;
-  maxChars: number;
-  rowHeight: number;
-  rows: number;
-  visible: string[];
-}
-
-function planLegend(series: string[], width: number, height: number, fontSize = 9.5): LegendPlan | null {
-  const all = series.filter((n) => n.trim().length > 0);
-  if (all.length === 0) {return null;}
-  const span = Math.max(60, width - 60);
-  const rowHeight = Math.max(12, Math.ceil(fontSize * 1.4));
-  const cols = Math.max(1, Math.min(6, Math.floor(span / 68)));
-  const maxRows = Math.max(1, Math.min(3, Math.floor((height - 110) / rowHeight)));
-  const capacity = cols * maxRows;
-  const visibleCount = all.length > capacity ? Math.max(1, capacity - 1) : all.length;
-  const visible = all.slice(0, visibleCount);
-  const hiddenCount = all.length - visible.length;
-  const totalSlots = visible.length + (hiddenCount > 0 ? 1 : 0);
-  const rows = Math.max(1, Math.ceil(totalSlots / cols));
-  const slotCols = rows === 1 ? totalSlots : cols;
-  const itemWidth = span / Math.max(1, slotCols);
-  const maxChars = Math.max(5, Math.floor((itemWidth - 16) / Math.max(4.2, fontSize * 0.55)));
-  return { cols, height: rows * rowHeight + 4, hiddenCount, itemWidth, maxChars, rowHeight, rows, visible };
-}
-
-function renderSeriesLegend(plan: LegendPlan | null, height: number, fontSize = 9.5) {
-  if (!plan) {return null;}
-  const startY = height - plan.height + 2;
-  const moreIndex = plan.visible.length;
-  const moreRow = Math.floor(moreIndex / plan.cols);
-  const moreCol = moreIndex % plan.cols;
-  return (
-    <g aria-label="Series legend" data-legend-rows={plan.rows}>
-      {plan.visible.map((name, index) => {
-        const row = Math.floor(index / plan.cols);
-        const col = index % plan.cols;
-        const x = 44 + col * plan.itemWidth;
-        const y = startY + row * plan.rowHeight;
-        return (
-          <g key={name}>
-            <rect x={x} y={y} width="9" height="9" rx="2" fill={seriesColor(index)} />
-            <text x={x + 14} y={y + 8} fill={AXIS_TEXT} fontSize={fontSize}>
-              <title>{name}</title>
-              {truncateLabel(name, plan.maxChars)}
-            </text>
-          </g>
-        );
-      })}
-      {plan.hiddenCount > 0 && (
-        <text x={44 + moreCol * plan.itemWidth} y={startY + moreRow * plan.rowHeight + 8} fill={AXIS_TEXT} fontSize={fontSize}>
-          {`+${plan.hiddenCount} more`}
-        </text>
-      )}
-    </g>
-  );
 }
 
 function renderBottomAxisLabels(labels: Scalar[], xAt: (index: number) => number, baseline: number, plan: AxisDensityPlan, fontSize = 10) {
@@ -804,8 +1164,8 @@ function renderBottomAxisLabel(label: Scalar, index: number, x: number, baseline
       data-axis-label-mode={plan.mode}
       x={x}
       y={y}
-      transform={rotated ? `rotate(38 ${x} ${y})` : undefined}
-      textAnchor={rotated ? 'start' : 'middle'}
+      transform={rotated ? `rotate(-38 ${x} ${y})` : undefined}
+      textAnchor={rotated ? 'end' : 'middle'}
       fill={AXIS_TEXT}
       fontSize={fontSize}
     >
@@ -822,13 +1182,18 @@ function orderGroupedPoints(points: Point[]): Point[] {
   return categories.flatMap((cat) => seriesNames.flatMap((s) => groups.get(cat)?.get(s) ?? []));
 }
 
+function formatPointLabel(value: Scalar, ref: string, fmt?: string | null): string {
+  return fmt || !isRatioRef(ref) ? formatScalar(value, undefined, fmt) : formatPercent(value);
+}
+
 function formatPercent(value: Scalar): string {
   return typeof value === 'number' && Number.isFinite(value)
-    ? `${(value * 100).toFixed(1).replace('.', ',')} %`
+    ? uiLang() === 'en' ? `${(value * 100).toFixed(1)}%` : `${(value * 100).toFixed(1).replace('.', ',')} %`
     : formatScalar(value);
 }
 
 interface ColumnLayout {
+  adds: boolean;
   axisPlan: AxisDensityPlan;
   axes?: React.ReactNode;
   baseline: number;
@@ -843,31 +1208,39 @@ interface ColumnLayout {
   legend: LegendPlan | null;
   legendFont: number;
   onPointSelect?: (point: Point) => void;
+  range: readonly number[];
   right: number;
+  showCategoryLabels: boolean;
+  showDataLabels: boolean;
+  slotCount: number;
   top: number;
   typeScale: number;
   width: number;
   xAt: (index: number) => number;
 }
 
-function signedAxis(maxPos: number, minNeg: number, layout: ColumnLayout, valueRef: string) {
+function signedAxis(ownMax: number, ownMin: number, layout: ColumnLayout, valueRef: string, percent = false) {
+  const maxPos = percent ? ownMax : maxOf([ownMax, ...layout.range]);
+  const minNeg = percent ? ownMin : minOf([ownMin, ...layout.range]);
   const tickCount = Math.max(2, Math.min(6, Math.floor(layout.innerHeight / 26)));
-  const sc = axisScale(maxPos, Math.min(0, minNeg), tickCount, minNeg < 0 || layout.format ? undefined : niceMax(maxPos));
+  const sc = axisScale(maxPos, Math.min(0, minNeg), tickCount, percent ? minNeg < 0 ? undefined : 1 : minNeg < 0 || layout.format ? undefined : niceMax(maxPos));
+  const headroom = !percent && layout.showDataLabels ? Math.min(14, layout.innerHeight / 4) : 0;
   const span = Math.max(sc.max - sc.min, 1e-9);
-  const yAt = (v: number) => layout.floor - ((v - sc.min) / span) * layout.innerHeight;
+  const yAt = (v: number) => layout.floor - ((v - sc.min) / span) * (layout.innerHeight - headroom);
   const zeroY = yAt(0);
   const axes = (
     <>
-      {renderYTicks(sc.ticks, layout.left, layout.width - layout.right, yAt, (t) => formatAxis(t, valueRef, layout.format), Math.max(7, 10 * layout.typeScale), (t) => Math.abs(t) < 1e-9)}
+      {renderYTicks(sc.ticks, layout.left, layout.width - layout.right, yAt, (t) => (percent ? `${Math.round(t * 100)}%` : formatAxis(t, valueRef, layout.format)), Math.max(7, 10 * layout.typeScale), (t) => Math.abs(t) < 1e-9)}
       <line x1={layout.left} y1={zeroY} x2={layout.width - layout.right} y2={zeroY} stroke="var(--dv-axis-line, #b9c2cb)" />
     </>
   );
   return { axes, yAt, zeroY };
 }
 
-function renderStackedColumns(ordered: Point[], valueRef: string, layout: ColumnLayout, percent = false) {
-  const { seriesNames, categories } = seriesAndCategories(ordered);
+function renderStackedColumns(rows: Point[], valueRef: string, layout: ColumnLayout, percent = false) {
+  const { seriesNames, categories } = seriesAndCategories(rows);
   const seriesIndexOf = seriesIndexer(seriesNames);
+  const ordered = [...rows].sort((left, right) => seriesIndexOf(seriesKey(left)) - seriesIndexOf(seriesKey(right)));
   const totals = categoryTotals(ordered);
   const posTotals = new Map<string, number>();
   const negTotals = new Map<string, number>();
@@ -889,9 +1262,12 @@ function renderStackedColumns(ordered: Point[], valueRef: string, layout: Column
   const pctSpan = Math.max(pctMax - pctMin, 1);
   const yAt = axis ? axis.yAt : (v: number) => layout.floor - ((v - pctMin) / pctSpan) * layout.innerHeight;
   const zeroY = yAt(0);
-  const barWidth = Math.max(3, Math.min(52, (layout.innerWidth / Math.max(ordered.length, 1)) * 0.62));
-  const categoryStride = Math.max(1, Math.ceil(categories.length / 10));
+  const barWidth = Math.max(3, Math.min(64, (layout.innerWidth / Math.max(categories.length, 1)) * 0.68));
+  const slotOf = new Map(categories.map((category, index) => [category, index]));
+  const labelSize = Math.max(7, 9 * layout.typeScale);
   const markCount = ordered.filter((p) => numericY(p) !== 0).length;
+  const textFor = (point: Point) => formatAxis(numericY(point), valueRef, formatOf(point, layout.format));
+  const fits = (point: Point, barHeight: number, text = textFor(point)) => barHeight >= labelSize + 3 && text.length * labelSize * 0.58 <= barWidth;
   const posRun = new Map<string, number>();
   const negRun = new Map<string, number>();
   const stackBases = ordered.map((point) => {
@@ -903,7 +1279,11 @@ function renderStackedColumns(ordered: Point[], valueRef: string, layout: Column
     run.set(category, before + value);
     return before;
   });
-  const centers = categoryCenters(ordered, layout.xAt);
+  const segments = groupPoints(ordered.filter((point) => numericY(point) !== 0));
+  const alone = (category: string): boolean => {
+    const [only, ...others] = [...segments.get(category)?.values() ?? []].flat();
+    return others.length === 0 && Boolean(only) && fits(only, Math.abs(yAt(numericY(only)) - zeroY));
+  };
   const percentSteps = Math.max(2, Math.min(5, Math.floor(layout.innerHeight / 30)));
   const percentTicks = percent ? Array.from({ length: percentSteps }, (_, i) => pctMin + (pctSpan * i) / (percentSteps - 1)) : [];
 
@@ -925,35 +1305,41 @@ function renderStackedColumns(ordered: Point[], valueRef: string, layout: Column
         const negative = value < 0;
         const categoryScale = scaleOf(category);
         const yEnd = yAt((before + value) * categoryScale);
-        const yTop = negative ? zeroY : yEnd;
-        const barHeight = Math.max(0.5, Math.abs(zeroY - yEnd));
+        const yStart = yAt(before * categoryScale);
+        const barHeight = Math.max(0.5, Math.abs(yStart - yEnd));
         const share = Math.round(Math.abs(value) * categoryScale * 100);
+        const x = layout.xAt(slotOf.get(category) ?? 0);
+        const text = percent ? `${share}%` : textFor(point);
+        const label = `${categoryText(category)}${point.series === null ? '' : ` / ${String(point.series)}`}`;
         return (
-          <g key={point.i}>
+          <g key={point.i} {...selectAttrs(select ? () => select(point) : undefined, label)}>
             <path
               className={percent ? 'dv-bar dv-bar--percent' : 'dv-bar'}
               data-percent-share={percent ? `${share}%` : undefined}
               data-stack-sign={negative ? 'negative' : 'positive'}
-              d={topRoundedBar(layout.xAt(index) - barWidth / 2, yTop, barWidth, barHeight, 2)}
+              d={`M${x - barWidth / 2},${yEnd} h${barWidth} V${yStart} h${-barWidth} Z`}
+              data-stack-category={categoryText(category)}
               fill={seriesColor(seriesIndex)}
-              onClick={select ? () => select(point) : undefined}
-              transform={negative ? `matrix(1 0 0 -1 0 ${zeroY + yEnd})` : undefined}
+              opacity={point.muted ? MUTED_OPACITY : undefined}
+              stroke="#ffffff"
+              strokeWidth={barHeight > 4 ? 0.6 : 0}
             >
-              <title>{`${category}${point.series === null ? '' : ` / ${String(point.series)}`}: ${formatDetail(value, valueRef, layout.format)}${percent ? ` (${share}%)` : ''}`}</title>
+              <title>{`${label}: ${formatDetail(value, valueRef, formatOf(point, layout.format))}${percent ? ` (${share}%)` : ''}`}</title>
             </path>
+            {layout.showDataLabels && fits(point, barHeight, text) && (
+              <text fill={inkOnSeries(seriesIndex)} fontSize={labelSize} pointerEvents="none" textAnchor="middle" x={x} y={(yStart + yEnd) / 2 + labelSize * 0.35}>{text}</text>
+            )}
           </g>
         );
       })}
-      {categories.map((category, categoryIndex) => {
-        if (categoryIndex % categoryStride !== 0) {return null;}
-        const center = centers.get(category) ?? 0;
-        return (
-          <text key={category} x={center} y={layout.top - 4} textAnchor="middle" fill={AXIS_TEXT} fontSize={Math.max(8, 10 * layout.typeScale)}>
-            <title>{`${categoryText(category)}: ${formatDetail(totals.get(category) ?? 0, valueRef, layout.format)}`}</title>
-            {compactCategoryLabel(categoryText(category))}
-          </text>
+      {!percent && layout.showDataLabels && layout.adds && seriesNames.length > 1 && categories.map((category, index) => {
+        if (alone(category)) {return null;}
+        const total = formatAxis(totals.get(category) ?? 0, valueRef, layout.format);
+        return !negTotals.has(category) && total.length * labelSize * 0.58 <= layout.innerWidth / categories.length && (
+          <text fill={AXIS_TEXT} fontSize={labelSize} fontWeight="600" key={category} textAnchor="middle" x={layout.xAt(index)} y={yAt(posTotals.get(category) ?? 0) - 4}>{total}</text>
         );
       })}
+      {layout.showCategoryLabels && renderBottomAxisLabels(layout.bottomLabels, layout.xAt, layout.floor, layout.axisPlan, Math.max(7, 10 * layout.typeScale))}
       {renderSeriesLegend(layout.legend, layout.height, layout.legendFont)}
     </g>
   );
@@ -967,48 +1353,61 @@ function renderWaterfall(ordered: Point[], valueRef: string, layout: ColumnLayou
     cumulative += value;
     return { end: cumulative, point, start, value };
   });
-  const yMax = niceMax(maxOf(steps.map((s) => Math.max(s.start, s.end)), 0));
+  const { axes, yAt, zeroY } = signedAxis(maxOf(steps.map((s) => Math.max(s.start, s.end)), 0), minOf(steps.map((s) => Math.min(s.start, s.end)), 0), layout, valueRef);
   const yMin = minOf(steps.map((s) => Math.min(s.start, s.end)), 0);
-  const span = Math.max(yMax - yMin, 1);
-  const yAt = (v: number) => layout.floor - ((v - yMin) / span) * layout.innerHeight;
-  const zeroLine = yAt(0);
-  const tickCount = Math.max(2, Math.min(6, Math.floor(layout.innerHeight / 26)));
-  const ticks = Array.from({ length: tickCount }, (_, i) => yMin + (span * i) / (tickCount - 1));
-  const barWidth = Math.max(4, Math.min(52, (layout.innerWidth / Math.max(ordered.length, 1)) * 0.62));
+  const totaled = layout.slotCount > ordered.length;
+  const totalX = layout.xAt(ordered.length);
+  const barWidth = Math.max(4, Math.min(52, (layout.innerWidth / Math.max(ordered.length + (totaled ? 1 : 0), 1)) * 0.62));
+  const labelSize = Math.max(7, 9 * layout.typeScale);
   const tickFontSize = Math.max(7, 10 * layout.typeScale);
 
   return (
     <g data-rendered-mark-count={steps.length} data-waterfall-min={Math.round(yMin)}>
-      {renderYTicks(ticks, layout.left, layout.width - layout.right, yAt, (t) => formatAxis(t, valueRef, layout.format), tickFontSize, (t) => Math.abs(t) < 1e-9)}
-      <line x1={layout.left} y1={zeroLine} x2={layout.width - layout.right} y2={zeroLine} stroke="var(--dv-axis-line, #b9c2cb)" />
+      {axes}
       {steps.map((step, index) => {
         const select = layout.onPointSelect;
         const x = layout.xAt(index);
         const yTop = yAt(Math.max(step.start, step.end));
         const barHeight = Math.max(1, Math.abs(yAt(step.start) - yAt(step.end)));
         const positive = step.value >= 0;
-        const label = categoryText(step.point.x);
+        const label = stepName(step.point);
+        const value = formatAxis(step.value, valueRef, layout.format);
         return (
           <g key={step.point.i} {...selectAttrs(select ? () => select(step.point) : undefined, label)}>
             <rect
               className="dv-bar"
               data-waterfall-sign={positive ? 'up' : 'down'}
-              fill={positive ? ACCENT_COLOR : '#e15759'}
+              fill={positive ? '#59a14f' : '#e15759'}
+              opacity={step.point.muted ? MUTED_OPACITY : undefined}
               height={barHeight}
               rx="1.5"
               width={barWidth}
               x={x - barWidth / 2}
               y={yTop}
             >
-              <title>{`${label}: ${formatDetail(step.value, valueRef, layout.format)} (acumulado ${formatDetail(step.end, valueRef, layout.format)})`}</title>
+              <title>{`${label}: ${formatDetail(step.value, valueRef, layout.format)} (${tr('acumulado', 'running total')} ${formatDetail(step.end, valueRef, layout.format)})`}</title>
             </rect>
-            {index < steps.length - 1 && (
+            {index < layout.slotCount - 1 && (
               <line stroke="var(--dv-grid, #9aa6b2)" strokeDasharray="2 2" x1={x + barWidth / 2} x2={layout.xAt(index + 1) - barWidth / 2} y1={yAt(step.end)} y2={yAt(step.end)} />
             )}
-            {renderBottomAxisLabel(layout.bottomLabels[index] ?? label, index, x, layout.floor, layout.axisPlan, tickFontSize)}
+            {layout.showDataLabels && value.length * labelSize * 0.58 <= layout.innerWidth / layout.slotCount && (
+              <text fill={AXIS_TEXT} fontSize={labelSize} fontWeight="500" textAnchor="middle" x={x} y={positive ? yTop - 4 : yTop + barHeight + labelSize + 1}>{value}</text>
+            )}
+            {layout.showCategoryLabels && renderBottomAxisLabel(layout.bottomLabels[index] ?? label, index, x, layout.floor, layout.axisPlan, tickFontSize)}
           </g>
         );
       })}
+      {totaled && (
+        <g data-waterfall-total={cumulative}>
+          <rect className="dv-bar" fill={ACCENT_COLOR} height={Math.max(1, Math.abs(yAt(cumulative) - zeroY))} rx="1.5" width={barWidth} x={totalX - barWidth / 2} y={Math.min(yAt(cumulative), zeroY)}>
+            <title>{`Total: ${formatDetail(cumulative, valueRef, layout.format)}`}</title>
+          </rect>
+          {layout.showDataLabels && (
+            <text fill={AXIS_TEXT} fontSize={labelSize} fontWeight="600" textAnchor="middle" x={totalX} y={Math.min(yAt(cumulative), zeroY) - 4}>{formatAxis(cumulative, valueRef, layout.format)}</text>
+          )}
+          {layout.showCategoryLabels && renderBottomAxisLabel('Total', 0, totalX, layout.floor, layout.axisPlan, tickFontSize)}
+        </g>
+      )}
     </g>
   );
 }
@@ -1117,7 +1516,7 @@ function renderRibbon(ordered: Point[], valueRef: string, layout: ColumnLayout) 
   );
 }
 
-function renderStackedArea(ordered: Point[], valueRef: string, layout: ColumnLayout) {
+function renderStackedArea(ordered: Point[], valueRef: string, layout: ColumnLayout, percent = false) {
   const { seriesNames, categories } = seriesAndCategories(ordered);
   const groups = groupPoints(ordered);
   const valueOf = (cat: string, s: string) => {
@@ -1125,10 +1524,11 @@ function renderStackedArea(ordered: Point[], valueRef: string, layout: ColumnLay
     return pt ? numericY(pt) : 0;
   };
   const bands = categories.map((cat) => {
+    const scale = percent ? 1 / Math.max(seriesNames.reduce((sum, s) => sum + Math.abs(valueOf(cat, s)), 0), 1e-9) : 1;
     let pos = 0;
     let neg = 0;
     return seriesNames.map((s) => {
-      const val = valueOf(cat, s);
+      const val = valueOf(cat, s) * scale;
       if (val < 0) {
         const before = neg;
         neg += val;
@@ -1141,8 +1541,9 @@ function renderStackedArea(ordered: Point[], valueRef: string, layout: ColumnLay
   });
   const maxPos = maxOf(bands.flatMap((row) => row.map((b) => Math.max(b.before, b.after))), 0);
   const minNeg = minOf(bands.flatMap((row) => row.map((b) => Math.min(b.before, b.after))), 0);
-  const { axes, yAt } = signedAxis(maxPos, minNeg, layout, valueRef);
-  const xAt2 = (ci: number) => layout.left + ((ci + 0.5) / Math.max(categories.length, 1)) * layout.innerWidth;
+  const { axes, yAt } = signedAxis(percent && maxPos > 0 ? 1 : maxPos, minNeg, layout, valueRef, percent);
+  const xAt2 = layout.xAt;
+  const select = layout.onPointSelect;
 
   return (
     <g data-stacked-area-series={seriesNames.length} data-rendered-mark-count={ordered.length}>
@@ -1154,18 +1555,26 @@ function renderStackedArea(ordered: Point[], valueRef: string, layout: ColumnLay
         return (
           <g key={series}>
             <polygon className="dv-stacked-area-band" data-stacked-area-series={series} fill={seriesColor(si)} fillOpacity="0.55" points={`${topPoints.join(' ')} ${[...bottomPoints].reverse().join(' ')}`}>
-              <title>{`${series}: máx ${formatDetail(peak, valueRef, layout.format)} acumulado`}</title>
+              <title>{tr(`${series}: máx ${percent ? `${Math.round(peak * 100)}%` : formatDetail(peak, valueRef, layout.format)} acumulado`, `${series}: max ${percent ? `${Math.round(peak * 100)}%` : formatDetail(peak, valueRef, layout.format)} cumulative`)}</title>
             </polygon>
             <polyline fill="none" points={topPoints.join(' ')} stroke={seriesColor(si)} strokeWidth="1.5" />
           </g>
         );
       })}
-      {categories.map((cat, ci) => (
-        <text key={cat} textAnchor="middle" x={xAt2(ci)} y={layout.floor + 14} fill={AXIS_TEXT} fontSize={Math.max(7, 10 * layout.typeScale)}>
-          <title>{cat}</title>
-          {truncateLabel(String(compactCategoryLabel(cat)), 12)}
-        </text>
-      ))}
+      {ordered.map((point) => {
+        const slot = categories.indexOf(categoryKey(point.x));
+        const series = seriesNames.indexOf(seriesKey(point));
+        const band = bands[slot]?.[series];
+        if (!band) {return null;}
+        const label = `${categoryText(point.x)} / ${seriesKey(point)}`;
+        return (
+          <circle cx={xAt2(slot)} cy={yAt(band.after)} fill={seriesColor(series)} fillOpacity={point.muted ? MUTED_OPACITY : 1} key={point.i} r={categories.length > 40 ? 1.5 : 3}
+            {...selectAttrs(select ? () => select(point) : undefined, label, false)}>
+            <title>{`${label}: ${formatDetail(numericY(point), valueRef, formatOf(point, layout.format))}${percent ? ` (${Math.round(Math.abs(band.after - band.before) * 100)}%)` : ''}`}</title>
+          </circle>
+        );
+      })}
+      {layout.showCategoryLabels && renderBottomAxisLabels(layout.bottomLabels, xAt2, layout.floor, layout.axisPlan, Math.max(7, 10 * layout.typeScale))}
       {renderSeriesLegend(layout.legend, layout.height, layout.legendFont)}
     </g>
   );

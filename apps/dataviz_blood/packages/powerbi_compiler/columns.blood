@@ -1,0 +1,80 @@
+namespace dv.powerbi_compiler
+
+priv struct FilterBindings {
+    aliases: std.BTreeMap<str, str>
+    card: Option<str>
+}
+
+priv fn aggregate_name(code: std.json.Value) -> Option<str> {
+    let .Some(index) = u64_of(code) else { return .None }
+    match index {
+        0 => .Some("sum"),
+        1 => .Some("avg"),
+        2 => .Some("count_distinct"),
+        3 => .Some("min"),
+        4 => .Some("max"),
+        5 => .Some("count"),
+        _ => .None,
+    }
+}
+
+priv fn is_blank(source: str) -> bool { dv.pycompat.strip(source).is_empty() }
+
+priv fn aggregate_column(value: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<str> {
+    let aggregation = at(value, ["Aggregation"])
+    let .Some(field) = filter_column(at(aggregation, ["Expression"]), aliases) else { return .None }
+    let .Some(function) = aggregate_name(at(aggregation, ["Function"])) else { return .None }
+    if value.len() != 1 || !object_of_size(aggregation, 2) || field.contains(":") { return .None }
+    .Some("${dv.render_plan.AGGREGATE_FILTER}${function}:$field")
+}
+
+priv fn filter_column(value: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<str> {
+    if has(value, "Aggregation") { return aggregate_column(value, aliases) }
+    let measure = has(value, "Measure")
+    let column = at(value, [if measure { "Measure" } else { "Column" }])
+    let expression = at(column, ["Expression"])
+    let source = at(expression, ["SourceRef"])
+    if !object_of_size(value, 1) || !object_of_size(column, 2) || !object_of_size(expression, 1) || !object_of_size(source, 1) { return .None }
+    let entity = text_at(source, ["Entity"])
+    if text_at(source, ["Source"]) is .Some(alias) { entity = aliases.get_cloned(alias) }
+    let .Some(owner) = entity else { return .None }
+    let .Some(property) = text_at(column, ["Property"]) else { return .None }
+    if is_blank(owner) || owner.starts_with("measure:") || (measure && owner.contains(".")) { return .None }
+    if property.is_empty() || dv.pycompat.strip(property) != property { return .None }
+    .Some("${if measure { "measure:" } else { "" }}$owner.$property")
+}
+
+priv fn agrees(card: Option<str>, target: str) -> bool { if card is .Some(known) { known == target } else { true } }
+
+priv fn payload_aliases(payload: std.json.Value) -> Option<std.BTreeMap<str, str>> {
+    let aliases = std.BTreeMap.new<str, str>()
+    let sources = if has(payload, "From") { at(payload, ["From"]) } else { at(payload, ["from"]) }
+    for source in items_of(sources) {
+        let .Some(name) = text_at(source, ["Name"]) else { return .None }
+        let .Some(entity) = text_at(source, ["Entity"]) else { return .None }
+        let kind = at(source, ["Type"])
+        if is_blank(name) || is_blank(entity) || aliases.contains(name) || !(kind.is_null() || is_int(kind, 0)) { return .None }
+        aliases.insert(name, entity)
+    }
+    .Some(aliases)
+}
+
+priv fn filter_bindings(raw: std.json.Value, payload: std.json.Value) -> Option<FilterBindings> {
+    let .Some(aliases) = payload_aliases(payload) else { return .None }
+    let card: Option<str> = .None
+    for key in ["field", "expression"] {
+        if raw.get_view(key) is .Some(value) {
+            let .Some(target) = filter_column(value, aliases) else { return .None }
+            if !agrees(card, target) { return .None }
+            card = .Some(target)
+        }
+    }
+    if payload.get_view("target") is .Some(target) {
+        let .Some(table) = text_at(target, ["table"]) else { return .None }
+        let .Some(column) = text_at(target, ["column"]) else { return .None }
+        let name = "$table.$column"
+        if target.len() != 2 || is_blank(table) || is_blank(column) || !agrees(card, name) { return .None }
+        card = .Some(name)
+    }
+    .Some(FilterBindings { aliases: aliases.clone(), card })
+}

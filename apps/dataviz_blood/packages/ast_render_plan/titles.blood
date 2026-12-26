@@ -1,0 +1,92 @@
+namespace dv.ast_render_plan
+
+priv fn collapse_space(text: str) -> str {
+    let out = ""
+    let in_space = false
+    for c in text.chars() {
+        let is_blank = dv.pycompat.is_space(c)
+        if !is_blank {
+            out.push_scalar(c)
+        } else if !in_space {
+            out.push(" ")
+        }
+        in_space = is_blank
+    }
+    out
+}
+
+priv fn is_parameters(source: str) -> bool { fold(dv.pycompat.strip(source)) == "parameters" }
+
+priv fn replace_qualified(text: str, values: std.BTreeMap<str, str>, lookups: Lookups, is_blank: bool) -> str {
+    let chars = scalars(text)
+    let out = ""
+    let index: u64 = 0
+    while index < chars.len() {
+        let .Some(found) = qualified_at(chars, index) else {
+            out.push_scalar(chars[index])
+            index += 1
+            continue
+        }
+        let field = tableau_field_title(found.field)
+        let caption = caption_of(lookups, found.source, field)
+        if is_parameters(found.source) && values.get_view(field) is .Some(shown) {
+            out.push(shown)
+        } else if !(is_blank && is_parameters(found.source) && caption is .Some(_)) {
+            out.push(caption ?? field)
+        }
+        index = found.end
+    }
+    out
+}
+
+priv fn replace_bracketed(text: str, values: std.BTreeMap<str, str>) -> str {
+    let chars = scalars(text)
+    let out = ""
+    let index: u64 = 0
+    while index < chars.len() {
+        let .Some(end) = bracket_end(chars, index) else {
+            out.push_scalar(chars[index])
+            index += 1
+            continue
+        }
+        let field = tableau_field_title(slice_text(chars, index + 1, end))
+        out.push(values.get_cloned(field) ?? field)
+        index = end + 1
+    }
+    out
+}
+
+priv fn parameter_text(raw: str, lookups: Lookups) -> str {
+    replace_qualified(raw.replace("<[", "[").replace("]>", "]"), lookups.parameter_values, lookups, true)
+}
+
+priv fn is_title_edge(byte: u8) -> bool {
+    byte == ' ' || byte == '>' || byte == '+' || byte == ',' || byte == ';' || byte == '/' || byte == '|' || byte == '-' || byte == '<'
+}
+
+priv fn trim_title(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && is_title_edge(text.byte(start)) { start += 1 }
+    while end > start && is_title_edge(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn has_known_parameter(text: str, values: std.BTreeMap<str, str>) -> bool {
+    for found in qualified_matches(text) {
+        if is_parameters(found.source) && values.contains(tableau_field_title(found.field)) { return true }
+    }
+    false
+}
+
+priv fn display_title(raw: str, fallback: str, values: std.BTreeMap<str, str>, lookups: Lookups) -> str {
+    let text = dv.pycompat.strip(raw)
+    let is_technical = !fallback.is_empty() && is_technical_only(text) && !has_known_parameter(text, values)
+    let base = last_meaningful_segment(if is_technical || text.is_empty() { fallback.clone() } else { text })
+    if base.is_empty() { return "" }
+    let inner = if base.starts_with("<") && base.ends_with(">") { dv.pycompat.strip(base[1..base.len() - 1]) } else { base.clone() }
+    if bare_field(inner) is .Some(field) { return caption_of(lookups, "", dv.pycompat.strip(field)) ?? dv.pycompat.strip(field) }
+    let resolved = replace_bracketed(replace_qualified(inner, values, lookups, false), values)
+    let cleaned = trim_title(collapse_space(resolved.replace("<", " ").replace(">", " ")))
+    if cleaned.is_empty() { base } else { cleaned }
+}

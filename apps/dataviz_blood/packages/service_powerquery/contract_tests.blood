@@ -1,0 +1,246 @@
+namespace dv.service_powerquery
+
+priv const TYPES_PART: str = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>"#
+priv const ROOT_RELS: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#
+priv const WORKBOOK_XML: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#
+priv const WORKBOOK_RELS: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#
+priv const SAMPLE_HEAD: str = r#"
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>A</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Day</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Label</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>-1</v></c>
+    </row>
+    <row r="3">
+      "#
+priv const SAMPLE_TAIL: str = r#"
+      <c r="B3" t="inlineStr"><is><t>2025-01-02</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>001</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+
+priv struct Part {
+    path: str
+    body: str
+}
+
+priv fn part(path: str, body: str) -> Part { Part { path: path.clone(), body: body.clone() } }
+
+priv fn zipped(parts: Vec<Part>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for item in parts { archive.put(item.path, std.bytes.of_str(item.body), .Deflated)? }
+    archive.to_bytes()
+}
+
+priv fn workbook_parts(sheet: str) -> Vec<Part> {
+    [
+        part("[Content_Types].xml", TYPES_PART),
+        part("_rels/.rels", ROOT_RELS),
+        part("xl/workbook.xml", WORKBOOK_XML),
+        part("xl/_rels/workbook.xml.rels", WORKBOOK_RELS),
+        part("xl/worksheets/sheet1.xml", sheet),
+    ]
+}
+
+priv fn sheet_of(rows: str) -> str { "<worksheet><sheetData>$rows</sheetData></worksheet>" }
+
+priv fn sample_book(cell: str, doctype: str) -> Vec<u8> fails { zip.Error } {
+    let declaration = r#"<?xml version="1.0" encoding="UTF-8"?>"#
+    zipped(workbook_parts("$declaration$doctype$SAMPLE_HEAD$cell$SAMPLE_TAIL"))?
+}
+
+priv fn one_input(key: str, content: [u8]) -> std.BTreeMap<str, Vec<u8>> {
+    let out = std.BTreeMap.new<str, Vec<u8>>()
+    out.insert(key.clone(), content.to_vec())
+    out
+}
+
+priv fn no_inputs() -> std.BTreeMap<str, Vec<u8>> { std.BTreeMap.new<str, Vec<u8>>() }
+
+priv fn no_queries() -> std.BTreeMap<str, str> { std.BTreeMap.new<str, str>() }
+
+priv fn evaluator_of(move inputs: std.BTreeMap<str, Vec<u8>>, move json: Option<std.BTreeMap<str, Vec<u8>>>, move shared: std.BTreeMap<str, str>) -> Evaluator needs { std.sys.Clock } {
+    Evaluator.new(inputs, json, EvaluatorConfig {
+        deadline: std.sys.Clock.now() + 10000000000,
+        max_source_bytes: 33554432,
+        max_rows: 100000,
+        max_cells: 200000,
+        evaluation_time: .None,
+        shared_queries: shared,
+    })
+}
+
+priv fn plain_evaluator() -> Evaluator needs { std.sys.Clock } { evaluator_of(no_inputs(), .None, no_queries()) }
+
+priv fn failure(mut e: Evaluator, source: str) -> str needs { std.sys.Clock } {
+    let outcome = try e.evaluate(source)
+    match outcome {
+        .Ok(_) => "",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+priv fn shown(scalar: Scalar) -> str {
+    match scalar {
+        .Int { value } => "int:$value",
+        .Float { value } => "float:${dv.pycompat.float_repr(value)}",
+        _ => scalar.to_key_string() ?? "none",
+    }
+}
+
+priv fn cells_of(rows: Vec<Vec<Scalar>>) -> str {
+    let lines: Vec<str> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for cell in row { cells.push(shown(cell)) }
+        lines.push(std.text.join(cells, "|"))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn evaluated(mut e: Evaluator, source: str) -> str needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = e.evaluate(source)?
+    cells_of(table.rows)
+}
+
+priv fn single(expression: str) -> str { "#table(1, {{$expression}})" }
+
+priv struct Conversion {
+    value: Scalar
+    kind: str
+    expected: str
+}
+
+priv fn syntax_reason(source: str) -> str {
+    let outcome = try parse_power_query(source)
+    match outcome {
+        .Ok(_) => "",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+priv fn drawn(syntax: Syntax, node: u64) -> str {
+    let out = syntax.nodes[node].value.clone()
+    if syntax.nodes[node].count == 0 { return out }
+    let children: Vec<str> = []
+    for i in 0..syntax.nodes[node].count { children.push(drawn(syntax, syntax.child(node, i))) }
+    "$out(${std.text.join(children, " ")})"
+}
+
+test "power query syntax rebuilds the tree and keeps the error codes" {
+    let source = r##"let Source = #table({"雪"}, {{-1.5}}), #"Last Step" = Source{0}[Unit Price] in #"Last Step""##
+    let syntax = parse_power_query(source)?
+    assert syntax.nodes[syntax.root].kind == .Let
+    assert drawn(syntax, syntax.root) == "(Source((#table (雪) ((-1.5)))) Last Step(Unit Price((Source 0))) Last Step)"
+    for (bad, reason) in [("", "m_invalid"), ("[a = 1, a = 2]", "m_invalid"), ("\"#(D800)\"", "m_invalid"), ("a + b", "m_unsupported")] {
+        assert (bad.clone(), syntax_reason(bad)) == (bad.clone(), reason.clone())
+    }
+    let opened = "(".repeat(5000)
+    let closed = ")".repeat(5000)
+    let links = "&a".repeat(6000)
+    assert syntax_reason("${opened}1$closed") == "m_budget"
+    assert syntax_reason("a$links") == "m_budget"
+    assert syntax_reason("é".repeat(65537)) == "m_budget"
+}
+
+priv fn conversion(value: Scalar, kind: str, expected: str) -> Conversion {
+    Conversion { value: value.clone(), kind: kind.clone(), expected: expected.clone() }
+}
+
+priv fn converted(value: Scalar, kind: str) -> str {
+    let outcome = try convert_scalar(value, kind)
+    match outcome {
+        .Ok(found) => shown(found),
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+test "scalar coercions match the Rust reference" {
+    for item in [
+        conversion(.Bool { value: true }, "text", "text:true"),
+        conversion(.Bool { value: false }, "text", "text:false"),
+        conversion(.Float { value: 3.0 }, "text", "text:3"),
+        conversion(.Float { value: 3.5 }, "text", "text:3.5"),
+        conversion(.Int { value: 42 }, "text", "text:42"),
+        conversion(text_scalar(" 7 "), "int64", "int:7"),
+        conversion(text_scalar("2.5"), "int64", "int:2"),
+        conversion(text_scalar("3.5"), "int64", "int:4"),
+        conversion(.Bool { value: true }, "int64", "int:1"),
+        conversion(.Bool { value: false }, "int64", "int:0"),
+        conversion(text_scalar(" 1.25 "), "number", "float:1.25"),
+        conversion(.Bool { value: true }, "number", "int:1"),
+        conversion(text_scalar("TRUE"), "logical", "bool:true"),
+        conversion(text_scalar("false"), "logical", "bool:false"),
+        conversion(.Int { value: 0 }, "logical", "bool:false"),
+        conversion(.Int { value: 2 }, "logical", "bool:true"),
+        conversion(text_scalar("2025-01-02"), "date", "date:2025-01-02"),
+        conversion(text_scalar("2020-04-15T22:04:41+02:00"), "datetimezone", "m_invalid"),
+        conversion(text_scalar("2025-02-30"), "date", "m_invalid"),
+        conversion(text_scalar("9007199254740994"), "int64", "m_invalid"),
+        conversion(text_scalar("yes"), "logical", "m_invalid"),
+        conversion(.Null, "int64", "null"),
+    ] { assert (item.expected.clone(), converted(item.value, item.kind)) == (item.expected.clone(), item.expected.clone()) }
+    let moment = convert_scalar(text_scalar("2025-01-02T03:04:05.123456789"), "datetime")?
+    let .DateTime { at } = moment else { fail std.NotFound {} }
+    assert at.day == (dv.dax_parser.dates.day_of(2025, 1, 2) ?? 0)
+    assert at.second == 11045 && at.nanos == 123456789
+    let zoned = convert_scalar(text_scalar("2020-04-15T22:04:41.923333577Z"), "datetimezone")?
+    let .DateTimeZone { at: stamp } = zoned else { fail std.NotFound {} }
+    assert stamp.second == 79481 && stamp.nanos == 923333577 && stamp.offset == 0
+}
+
+priv fn envelope(columns: str, types: str, rows: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"table\":{\"columns\":$columns,\"types\":$types,\"rows\":$rows}}"
+}
+
+priv fn envelope_reason(payload: str) -> str {
+    let outcome = try parse_decoder_output(std.bytes.of_str(payload))
+    match outcome {
+        .Ok(_) => "",
+        .Err(.Source { reason }) => "source:$reason",
+        .Err(.Decoder { reason }) => "decoder:$reason",
+    }
+}
+
+test "the decoder envelope is strict and keeps exact scalars" {
+    let malformed = "decoder:decoder_malformed_output"
+    let protocol = "decoder:decoder_protocol"
+    let head = "{\"protocol\":\"$PROTOCOL\""
+    let whole = envelope("[\"A\"]", "[\"any\"]", "[]")
+    for (payload, expected) in [
+        ("$head,\"status\":\"budget\"}", "source:m_budget"),
+        ("$head,\"status\":\"unsupported\",\"code\":\"x\"}", protocol.clone()),
+        ("{\"protocol\":\"other\",\"status\":\"ok\"}", protocol.clone()),
+        ("$head,\"protocol\":\"$PROTOCOL\"}", malformed.clone()),
+        ("", malformed.clone()),
+        ("[]", protocol.clone()),
+        ("$whole x", malformed.clone()),
+        (envelope("[\"A\"]", "[\"int64\"]", "[[1.0]]"), malformed.clone()),
+        (envelope("[\"A\"]", "[\"int64\"]", "[[9223372036854775808]]"), malformed.clone()),
+        (envelope("[\"A\"]", "[\"int64\"]", "[[true]]"), protocol.clone()),
+        (envelope("[\"A\"]", "[\"int64\"]", "[[9007199254740993]]"), protocol.clone()),
+        (envelope("[\"A\"]", "[\"text\"]", "[[1]]"), protocol.clone()),
+        (envelope("[\"A\"]", "[\"int64\"]", "[[1,2]]"), protocol.clone()),
+        (envelope("[\"A\",\"A\"]", "[\"int64\",\"int64\"]", "[]"), protocol.clone()),
+        (envelope("[\"\"]", "[\"int64\"]", "[]"), protocol.clone()),
+        (envelope("[\"A\"]", "[\"number\"]", "[]"), protocol.clone()),
+        (envelope("[\"A\"]", "[\"any\"]", "[[NaN]]"), malformed.clone()),
+    ] { assert (payload.clone(), envelope_reason(payload)) == (payload.clone(), expected.clone()) }
+    let good = envelope("[\"A\",\"B\",\"C\"]", "[\"int64\",\"text\",\"logical\"]", "[[-9007199254740992,\"\",false],[null,null,null]]")
+    let decoded = parse_decoder_output(std.bytes.of_str(good))?
+    assert cells_of(decoded.rows) == "int:-9007199254740992|text:|bool:false\nnull|null|null"
+}

@@ -1,0 +1,276 @@
+namespace dv.service_sources
+
+pub const ALLOWED_OPS: [str; 18] = [
+    "eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "between", "contains", "not_contains", "starts_with", "not_starts_with",
+    "ends_with", "not_ends_with", "is_null", "is_not_null", "relative_date",
+]
+
+@derive(Eq)
+pub struct Expression {
+    pub kind: str
+    pub name: str
+    pub has_children: bool
+}
+
+pub fn Expression.field_ref(name: str) -> Expression { Expression { kind: "field_ref", name: name.clone(), has_children: false } }
+
+pub fn Expression.is_field_ref(expression: Expression) -> bool { expression.kind == "field_ref" && !expression.has_children }
+
+@derive(Eq)
+pub struct SelectItem {
+    pub expression: Expression
+    pub alias: str
+    pub as_text: bool
+}
+
+@derive(Eq)
+pub enum PredicateValue {
+    Null
+    Bool(bool)
+    Int64(i64)
+    Float64(f64)
+    String(str)
+}
+
+priv fn like_text(value: PredicateValue) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Bool(flag) => .Some(if flag { "True" } else { "False" }),
+        .Int64(number) => .Some("$number"),
+        .Float64(number) => .Some(dv.pycompat.float_repr(number)),
+        .String(text) => .Some(text.clone()),
+    }
+}
+
+@derive(Eq)
+pub struct Predicate {
+    pub op: str
+    pub expression: Expression
+    pub values: Vec<PredicateValue>
+}
+
+@derive(Copy, Eq)
+pub enum SortDirection {
+    Asc
+    Desc
+}
+
+@derive(Eq)
+pub struct SortKey {
+    pub expression: Expression
+    pub direction: SortDirection
+}
+
+@derive(Eq)
+pub struct QuerySpec {
+    pub from_datasource: str
+    pub select: Vec<SelectItem>
+    pub filters: Vec<Predicate>
+    pub selections: Vec<Predicate>
+    pub group_by: bool
+    pub sort_by: Vec<SortKey>
+    pub limit: Option<i64>
+}
+
+@derive(Eq)
+pub struct CompiledQuery {
+    pub sql: str
+    pub sql_percent: str
+    pub params: Vec<PredicateValue>
+    pub output_names: Vec<str>
+}
+
+priv fn unsupported_query(message: str) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(message, 400, "POSTGRES_UNSUPPORTED_QUERY")
+}
+
+pub fn quote_identifier(identifier: str, label: str) -> str fails { dv.service_core.ServiceError } {
+    let quoted: Vec<str> = []
+    for part in std.text.split(identifier, ".") {
+        if !is_pg_identifier(part, ANY_LENGTH) {
+            fail unsupported_query("invalid $label identifier ${dv.json.debug_quoted(identifier)}; only [A-Za-z_][A-Za-z0-9_]* segments are allowed (no raw SQL)")
+        }
+        quoted.push("\"$part\"")
+    }
+    std.text.join(quoted, ".")
+}
+
+pub fn quote_column(column: str) -> str fails { dv.service_core.ServiceError } {
+    if column.contains(".") { fail unsupported_query("column reference ${dv.json.debug_quoted(column)} must be unqualified") }
+    quote_identifier(column, "column")?
+}
+
+pub fn like_value_escape(value: str) -> str {
+    value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+pub fn output_column_names(spec: QuerySpec) -> Vec<str> {
+    let names: Vec<str> = []
+    for item in spec.select {
+        if !item.alias.is_empty() {
+            names.push(item.alias.clone())
+        } else {
+            names.push(if item.expression.is_field_ref() { item.expression.name.clone() } else { "column" })
+        }
+    }
+    names
+}
+
+priv struct Clauses {
+    dollar: Vec<str>
+    percent: Vec<str>
+    params: Vec<PredicateValue>
+    next: u64
+}
+
+priv fn add_clause(mut clauses: Clauses, dollar: str, percent: str) {
+    clauses.dollar.push(dollar.clone())
+    clauses.percent.push(percent.clone())
+}
+
+priv fn take_slot(mut clauses: Clauses) -> str {
+    clauses.next += 1
+    "$$${clauses.next - 1}"
+}
+
+priv fn keep_values(mut clauses: Clauses, values: Vec<PredicateValue>) { for value in values { clauses.params.push(value.clone()) } }
+
+priv fn comparison_symbol(op: str) -> Option<str> {
+    match op {
+        "eq" => .Some("="),
+        "ne" => .Some("<>"),
+        "gt" => .Some(">"),
+        "gte" => .Some(">="),
+        "lt" => .Some("<"),
+        "lte" => .Some("<="),
+        _ => .None,
+    }
+}
+
+priv fn add_pattern(mut clauses: Clauses, predicate: Predicate, column: str) fails { dv.service_core.ServiceError } {
+    let problem = "${predicate.op} requires exactly one non-null value"
+    if predicate.values.len() != 1 { fail unsupported_query(problem) }
+    let .Some(raw) = like_text(predicate.values[0]) else { fail unsupported_query(problem) }
+    let escaped = like_value_escape(raw)
+    let pattern = match predicate.op {
+        "contains" | "not_contains" => "%$escaped%",
+        "starts_with" | "not_starts_with" => "$escaped%",
+        _ => "%$escaped",
+    }
+    let word = if predicate.op.starts_with("not_") { "NOT LIKE" } else { "LIKE" }
+    let slot = take_slot(mut clauses)
+    add_clause(mut clauses, "$column $word $slot ESCAPE '\\'", "$column $word %s ESCAPE '\\'")
+    clauses.params.push(.String(pattern))
+}
+
+priv fn add_membership(mut clauses: Clauses, predicate: Predicate, column: str) fails { dv.service_core.ServiceError } {
+    if predicate.values.is_empty() { fail unsupported_query("set membership requires at least one value") }
+    let word = if predicate.op == "in" { "IN" } else { "NOT IN" }
+    let slots: Vec<str> = []
+    let marks: Vec<str> = []
+    for _ in 0..predicate.values.len() {
+        slots.push(take_slot(mut clauses))
+        marks.push("%s")
+    }
+    add_clause(mut clauses, "$column $word (${std.text.join(slots, ", ")})", "$column $word (${std.text.join(marks, ", ")})")
+    keep_values(mut clauses, predicate.values)
+}
+
+priv fn add_predicate(mut clauses: Clauses, predicate: Predicate) fails { dv.service_core.ServiceError } {
+    let op = predicate.op.clone()
+    let known = false
+    for allowed in ALLOWED_OPS { if allowed == op { known = true } }
+    if !known { fail unsupported_query("operator ${dv.json.debug_quoted(op)} is not in the allowlist") }
+    if !predicate.expression.is_field_ref() { fail unsupported_query("predicates must reference a plain field_ref") }
+    let column = quote_column(predicate.expression.name)?
+    if comparison_symbol(op) is .Some(symbol) {
+        if predicate.values.len() != 1 { fail unsupported_query("$op requires exactly one value") }
+        let slot = take_slot(mut clauses)
+        add_clause(mut clauses, "$column $symbol $slot", "$column $symbol %s")
+        keep_values(mut clauses, predicate.values)
+        return
+    }
+    match op {
+        "in" | "not_in" => add_membership(mut clauses, predicate, column)?,
+        "between" => {
+            if predicate.values.len() != 2 { fail unsupported_query("between requires exactly two values") }
+            let low = take_slot(mut clauses)
+            let high = take_slot(mut clauses)
+            add_clause(mut clauses, "$column BETWEEN $low AND $high", "$column BETWEEN %s AND %s")
+            keep_values(mut clauses, predicate.values)
+        }
+        "is_null" => add_clause(mut clauses, "$column IS NULL", "$column IS NULL"),
+        "is_not_null" => add_clause(mut clauses, "$column IS NOT NULL", "$column IS NOT NULL"),
+        "relative_date" => fail unsupported_query("operator ${dv.json.debug_quoted(op)} is not supported by the postgres query compiler"),
+        _ => add_pattern(mut clauses, predicate, column)?,
+    }
+}
+
+priv fn check_labels(names: Vec<str>) fails { dv.service_core.ServiceError } {
+    let seen = std.BTreeSet.new<str>()
+    for name in names {
+        if !seen.insert(name.clone()) { fail unsupported_query("duplicate output column labels") }
+        if name.contains("\0") || name.len() > 63 { fail unsupported_query("output labels must contain no NUL and be at most 63 UTF-8 bytes") }
+    }
+}
+
+priv fn order_clause(keys: Vec<SortKey>) -> str fails { dv.service_core.ServiceError } {
+    if keys.is_empty() { return "" }
+    let parts: Vec<str> = []
+    for key in keys {
+        if !key.expression.is_field_ref() { fail unsupported_query("sort_by must reference a plain field_ref") }
+        parts.push("${quote_column(key.expression.name)?} ${if key.direction == .Asc { "ASC" } else { "DESC" }}")
+    }
+    " ORDER BY ${std.text.join(parts, ", ")}"
+}
+
+priv fn effective_limit(limit: Option<i64>, row_cap: Option<i64>) -> Option<i64> {
+    let .Some(cap) = row_cap else { return limit }
+    let .Some(wanted) = limit else { return .Some(cap) }
+    .Some(std.num.min<i64>(wanted, cap))
+}
+
+pub fn compile_query(spec: QuerySpec, row_cap: Option<i64>) -> CompiledQuery fails { dv.service_core.ServiceError } {
+    let table = quote_identifier(spec.from_datasource, "datasource")?
+    if spec.select.is_empty() { fail unsupported_query("policy requires an explicit select list (SELECT * is not allowed)") }
+    let output_names = output_column_names(spec)
+    check_labels(output_names)?
+    let dollar: Vec<str> = []
+    let percent: Vec<str> = []
+    for item in spec.select {
+        if !item.expression.is_field_ref() {
+            fail unsupported_query("only plain field_ref select items are supported (aggregations and expressions are fail-closed unsupported)")
+        }
+        let column = quote_column(item.expression.name)?
+        let value = if item.as_text { "${column}::text" } else { column.clone() }
+        if item.alias.is_empty() {
+            let selected = if item.as_text { "$value AS $column" } else { value.clone() }
+            dollar.push(selected.clone())
+            percent.push(selected)
+            continue
+        }
+        let alias = item.alias.replace("\"", "\"\"")
+        dollar.push("$value AS \"$alias\"")
+        percent.push("$value AS \"${alias.replace("%", "%%")}\"")
+    }
+    let clauses = Clauses { dollar: [], percent: [], params: [], next: 1 }
+    for predicate in spec.filters { add_predicate(mut clauses, predicate)? }
+    for predicate in spec.selections { add_predicate(mut clauses, predicate)? }
+    let sql_text = "SELECT ${std.text.join(dollar, ", ")} FROM $table"
+    let sql_percent = "SELECT ${std.text.join(percent, ", ")} FROM $table"
+    if !clauses.dollar.is_empty() {
+        sql_text.push(" WHERE ${std.text.join(clauses.dollar, " AND ")}")
+        sql_percent.push(" WHERE ${std.text.join(clauses.percent, " AND ")}")
+    }
+    if spec.group_by { fail unsupported_query("group_by is fail-closed unsupported (aggregation pushdown=false)") }
+    let order = order_clause(spec.sort_by)?
+    sql_text.push(order)
+    sql_percent.push(order)
+    if effective_limit(spec.limit, row_cap) is .Some(limit) {
+        if limit < 0 { fail unsupported_query("limit must be a non-negative int, got $limit") }
+        sql_text.push(" LIMIT ${take_slot(mut clauses)}")
+        sql_percent.push(" LIMIT %s")
+        clauses.params.push(.Int64(limit))
+    }
+    CompiledQuery { sql: sql_text, sql_percent, params: clauses.params.clone(), output_names }
+}

@@ -1,0 +1,94 @@
+namespace dv.dataviz_tools_check
+
+test "the semantic audit reports valid, broken and empty roots" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let valid = std.test.TempDir.with_prefix("valid")?
+        defer { std.test.TempDir.close_quiet(move valid) }
+        put_project(valid.path(), "SUM(Sales[Amount])", "card", "Main")?
+        let target = "${valid.path()}/reports/audit.json"
+        let ran = invoke(["audit-semantic", valid.path(), "--report", target.clone()])
+        assert ran.code == 0
+        let report = parsed(ran.out)
+        assert at(report, ["ok"]).as_bool() == .Some(true)
+        assert at(report, ["summary", "tables"]).as_u64() == .Some(1)
+        assert std.sys.Fs.read_text(target)? == ran.out
+
+        let broken = std.test.TempDir.with_prefix("broken")?
+        defer { std.test.TempDir.close_quiet(move broken) }
+        put_project(broken.path(), "SUM(Sales[MissingCol])", "card", "Main")?
+        let failed = invoke(["audit-semantic", broken.path()])
+        assert failed.code == 1
+        assert at(parsed(failed.out), ["errors"]).len() > 0
+
+        let empty = std.test.TempDir.with_prefix("empty")?
+        defer { std.test.TempDir.close_quiet(move empty) }
+        let none = invoke(["audit-semantic", empty.path()])
+        assert none.code == 1
+        assert at(parsed(none.out), ["errors", "0", "code"]).as_str() == .Some("SEMANTIC_MODEL_COUNT")
+        let bare = invoke(["audit-semantic"])
+        assert bare.code == 2 && bare.err.contains("required")
+    }
+}
+
+test "the audit refuses linked model files" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("linked")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        put(held.path(), "outside.tmdl", "table X\n")?
+        put_project(held.path(), "1", "card", "Main")?
+        let link = "${held.path()}/Demo.SemanticModel/definition/tables/Link.tmdl"
+        std.sys.Fs.symlink("${held.path()}/outside.tmdl", link)?
+        let ran = invoke(["audit-semantic", held.path()])
+        assert ran.code == 1
+        assert ran.err == "Static semantic audit must not traverse symlinks: $link\n"
+    }
+}
+
+test "python measures are refused and an empty oracle fails" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("oracle")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "Demo.SemanticModel/Data/.keep", "")?
+        put(root, "Demo.SemanticModel/definition/tables/Sales.tmdl", "table Sales\n")?
+        put(root, "oracle.json", "{\"schemaVersion\":1,\"measures\":[]}")?
+        put(root, "PythonMeasures/measures.manifest.json", "[]")?
+        let args: Vec<str> = ["validate-semantic", "--oracle", "$root/oracle.json", "--migration-root", root.clone()]
+        let empty = invoke(args)
+        assert empty.code == 1
+        assert at(parsed(empty.out), ["success"]).as_bool() == .Some(false)
+        put(root, "oracle.json", "{\"schemaVersion\":1,\"measures\":[{\"name\":\"M1\",\"expected\":10,\"csv\":\"data.csv\"}]}")?
+        put(root, "PythonMeasures/measures.manifest.json", "[{\"name\":\"M1\",\"status\":\"supported\",\"function\":\"m1\"}]")?
+        let python = invoke(args)
+        assert python.code == 1 && python.err.contains("Python/pandas runtime")
+    }
+}
+
+test "the migration manifest lists versions with their digests" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = provide { std.sys.SystemEnv } { std.test.TempDir.with_prefix("manifest")? }
+        defer { std.test.TempDir.close_quiet(move held) }
+        let ran = invoke(["migration-manifest", "--out", "${held.path()}/out/manifest.json"])
+        assert ran.code == 0
+        assert std.sys.Fs.read_text("${held.path()}/out/manifest.json")? == ran.out
+        let manifest = parsed(ran.out)
+        let keys = dv.dataviz_tools.keys_of(manifest)
+        assert keys.len() == 31 && keys[0] == "1" && keys[4] == "6" && keys[30] == "32"
+        for entry in dv.store.embedded_migrations()? {
+            let found = dv.dataviz_tools.member(manifest, "${entry.version}")
+            assert at(found, ["sha256"]).as_str() == .Some(entry.sha256.clone())
+            assert at(found, ["legacy_sha256"]).len() == entry.legacy.len()
+        }
+        assert ran.out.contains("\"legacy_sha256\": []")
+    }
+}
+
+test "the embedded sources are what the generator writes" {
+    provide { std.sys.SystemFs } {
+        assert migration_sources("../../rust/service-store/migrations")? == std.sys.Fs.read_text("packages/store/migration_sources.blood")?
+        let held = provide { std.sys.SystemEnv } { std.test.TempDir.with_prefix("embed")? }
+        defer { std.test.TempDir.close_quiet(move held) }
+        let _ = dv.dataviz_tools.generate_showcase(held.path())?
+        assert showcase_sources(held.path())? == std.sys.Fs.read_text("packages/dataviz_tools/showcase_files.blood")?
+    }
+}

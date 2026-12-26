@@ -59,6 +59,23 @@ const addToReport = (region: HTMLElement) => within(
 ).getByRole('button', { name: 'Agregar campos de datos…' }) as HTMLButtonElement;
 
 describe('FiltersPanel typed authoring', () => {
+  it('labels boolean choices in English while keeping the operand values', () => {
+    const model = createAuthoringDocument().versions[0].model;
+    model.entities[0].fields = [{ name: 'Active', data_type: 'boolean' }];
+    const previous = document.documentElement.lang;
+    document.documentElement.lang = 'en';
+    try {
+      render(<FiltersPanel activePageId={null} canAuthor model={model} onAddFilter={vi.fn()}
+        onRemoveFilter={vi.fn()} onUpdateFilter={vi.fn()} selectedVisualId={null} />);
+      const select = screen.getByLabelText<HTMLSelectElement>('Filter value');
+      expect([...select.options].map(option => [option.value, option.text])).toEqual([
+        ['', 'Choose…'], ['true', 'true'], ['false', 'false'],
+      ]);
+    } finally {
+      document.documentElement.lang = previous;
+    }
+  });
+
   it('blocks an inverted decimal range before any operation and commits typed numbers once fixed', async () => {
     const region = await filtersRegion('typed-range');
     fireEvent.change(within(region).getByLabelText('Campo del filtro'), { target: { value: 'sales.Sales' } });

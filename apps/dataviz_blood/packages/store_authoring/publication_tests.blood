@@ -1,0 +1,131 @@
+namespace dv.store_authoring
+
+priv fn managed_data() -> std.json.Value fails { dv.service_core.ServiceError } {
+    let one = std.text.repeat("1", 64)
+    let two = std.text.repeat("2", 64)
+    let three = std.text.repeat("3", 64)
+    stored_json(
+        "{\"evidence_version\":1,\"status\":\"managed\",\"immutable\":true,\"dataset_binding_sha256\":\"$three\",\"sources\":[{\"datasource\":\"Sales\",\"dataset_name\":\"sales\",\"manifest_sha256\":\"$one\",\"logical_content_sha256\":\"$two\",\"total_rows\":3,\"schema_sha256\":\"9338dcf2fe9a8b21234f59a91e153b588477ee504d81a58527bed7e078109053\"}]}",
+    )?
+}
+
+priv fn reviewed_side(version: i64, data: std.json.Value) -> PublicationSide fails { dv.service_core.ServiceError } {
+    PublicationSide { version, ir: stored_json("{\"semantic\":{\"a\":1},\"presentation\":{},\"interaction\":{}}")?, data: data.clone() }
+}
+
+test "diff digests match the Python authority" {
+    let unbound = publication_data_evidence("tenant-a", .None, true, [])?
+    assert shown_at(unbound, "status") == "\"legacy_unbound\""
+    assert shown_at(publication_data_evidence("tenant-a", .None, false, [])?, "status") == "\"absent\""
+    let target = reviewed_side(2, managed_data()?)?
+    let initial = publication_version_diff_payload(.None, target)
+    assert shown_at(initial, "data_changes") == "{\"comparison\":\"initial\",\"sources\":[{\"datasource\":\"Sales\",\"change\":\"added\",\"changed_fields\":[]}]}"
+    assert publication_diff_sha256(initial)? == "fccf824c5017f97de99585d3caef217ef7a48039e00bdaf36d5ade3bb8c716ff"
+    let same = publication_version_diff_payload(.Some(reviewed_side(1, managed_data()?)?), target)
+    assert shown_at(same, "data_changes") == "{\"comparison\":\"verified\",\"sources\":[{\"datasource\":\"Sales\",\"change\":\"unchanged\",\"changed_fields\":[]}]}"
+    assert publication_diff_sha256(same)? == "f77b64fcdd9b5c6db9d37497a4f72377c03d005082d34d5ab8f7f8f1190d2d13"
+    let legacy = publication_version_diff_payload(.Some(reviewed_side(1, unbound)?), target)
+    assert shown_at(legacy, "data_changes") == "{\"comparison\":\"unverifiable\",\"sources\":[]}"
+    assert publication_diff_sha256(legacy)? == "95212fe489ea9543b1c44dfca65d3997459c200339b77ca3cb62bbc2f8e3a286"
+}
+
+test "removed and modified sources are reported" {
+    let before = managed_data()?
+    let changed = put_path(put_path(before, "sources.0.total_rows", "4")?, "sources.0.manifest_sha256", "\"9\"")?
+    let modified = publication_data_changes(.Some(before.clone()), changed)
+    assert shown_at(modified, "sources.0") == "{\"datasource\":\"Sales\",\"change\":\"modified\",\"changed_fields\":[\"manifest_sha256\",\"total_rows\"]}"
+    let removed = publication_data_changes(.Some(before), put_path(managed_data()?, "sources", "[]")?)
+    assert shown_at(removed, "sources.0.change") == "\"removed\""
+}
+
+priv fn unreadable_source() -> BoundSource {
+    BoundSource {
+        datasource: "Sales",
+        manifest_sha256: std.text.repeat("1", 64),
+        dataset_name: "sales",
+        manifest: .None,
+        logical_content_sha256: .None,
+        total_rows: .None,
+    }
+}
+
+priv fn evidence_refusal(binding: Option<str>) -> str {
+    match (try publication_data_evidence("tenant-a", binding, false, [unreadable_source()])) {
+        .Ok(_) => "OK"
+        .Err(problem) => problem.message.clone()
+    }
+}
+
+test "unverifiable bindings are rejected" {
+    assert evidence_refusal(.None) == "Version data bindings exist without a binding digest."
+    assert evidence_refusal(.Some("0")) == "Version dataset binding digest mismatch."
+    let identity = dv.store_platform.canonical_sha256(dv.semantic_authoring.list_value([source_identity(unreadable_source())]))?
+    assert evidence_refusal(.Some(identity)) == "Version dataset binding evidence is invalid or inconsistent."
+}
+
+test "managed evidence names every bound source in order" {
+    let digest = std.text.repeat("a", 64)
+    let sources: Vec<BoundSource> = []
+    let identities: Vec<std.json.Value> = []
+    for name in ["b", "a"] {
+        let manifest = dv.store_platform.DatasetManifest.from_value(stored_json(
+            "{\"tenant_id\":\"tenant-a\",\"datasource\":\"$name\",\"schema\":[{\"name\":\"x\",\"physical_type\":\"int64\",\"nullable\":true}],\"logical_content_sha256\":\"$digest\",\"files\":[{\"reference\":\"objects/a\",\"sha256\":\"$digest\",\"bytes\":10,\"rows\":2}],\"total_rows\":2,\"provenance_references\":[]}",
+        )?)?
+        sources.push(BoundSource {
+            datasource: name.clone(),
+            manifest_sha256: manifest.sha256()?,
+            dataset_name: "set-$name",
+            manifest: .Some(manifest.to_value()),
+            logical_content_sha256: .Some(digest.clone()),
+            total_rows: .Some(2),
+        })
+    }
+    identities.push(source_identity(sources[1]))
+    identities.push(source_identity(sources[0]))
+    let binding = dv.store_platform.canonical_sha256(dv.semantic_authoring.list_value(identities))?
+    let evidence = publication_data_evidence("tenant-a", .Some(binding.clone()), true, sources)?
+    assert shown_at(evidence, "status") == "\"managed\"" && shown_at(evidence, "immutable") == "true"
+    assert shown_at(evidence, "sources.0.datasource") == "\"a\"" && shown_at(evidence, "sources.1.dataset_name") == "\"set-b\""
+    assert shown_at(evidence, "sources.0.schema_sha256") == "\"9338dcf2fe9a8b21234f59a91e153b588477ee504d81a58527bed7e078109053\""
+    assert (try publication_data_evidence("tenant-b", .Some(binding), true, sources)).is_err()
+}
+
+priv fn sample_candidate() -> PublicationCandidate {
+    PublicationCandidate {
+        id: " candidate ",
+        tenant_id: "tenant-a",
+        organization_id: "tenant-a",
+        project_id: "project-a",
+        target_version: 2,
+        expected_published_version: .None,
+        kind: .Publish,
+        target_checksum: std.text.repeat("A", 64),
+        diff_sha256: std.text.repeat("b", 64),
+        requested_by: "ana",
+        requested_at: dv.service_core.Moment { at: std.time.Timestamp { ns: 0 } },
+    }
+}
+
+priv fn candidate_refusal(candidate: PublicationCandidate) -> str {
+    match (try candidate.validated()) {
+        .Ok(_) => "OK"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+test "candidates are normalized and bounded" {
+    let valid = sample_candidate().validated()?
+    assert valid.id == "candidate" && valid.target_checksum == std.text.repeat("a", 64)
+    let blank = sample_candidate()
+    blank.requested_by = "  "
+    assert candidate_refusal(blank) == "400 identifier must not be empty"
+    let zero = sample_candidate()
+    zero.target_version = 0
+    assert candidate_refusal(zero) == "400 publication versions must be greater than or equal to 1"
+    let expected = sample_candidate()
+    expected.expected_published_version = .Some(0)
+    assert candidate_refusal(expected) == "400 publication versions must be greater than or equal to 1"
+    let digest = sample_candidate()
+    digest.diff_sha256 = "abc"
+    assert candidate_refusal(digest) == "400 diff_sha256 must be a lowercase SHA-256 hex digest"
+}

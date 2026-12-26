@@ -1,0 +1,98 @@
+namespace dv.service_assistant
+
+priv const WIDE: str = "2606:4700:10::6816:1"
+
+priv shareable service Dials {
+    fn note(address: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer Dials.Memory: Dials {
+    let held: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn note(address: str) { held.with { mut known => known.push(address.clone()) } }
+    fn all() -> Vec<str> { held.with { mut known => known.clone() } }
+}
+
+priv fn unreached() -> std.sys.IoError { std.sys.io_of(std.os.ENETUNREACH, "") }
+
+priv layer DialLog: std.sys.Net needs { Dials } {
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        Dials.note(addr.text())
+        fail unreached()
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        Dials.note(addr.text())
+        fail unreached()
+    }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unreached() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unreached() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unreached() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unreached() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail unreached() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { fail unreached() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unreached() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail unreached() }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { fail unreached() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unreached() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { fail unreached() }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unreached() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unreached() }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail unreached() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unreached() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unreached() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+priv struct Dialed {
+    places: Vec<str>
+    status: u16
+}
+
+priv fn dialed_by(insight: bool, proxy: Option<str>, addresses: Vec<str>) -> Dialed
+    needs { std.tasks.Tasks, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, dv.service_connectors.ProxyTls } {
+    provide { std.sys.Dns.Memory, Dials.Memory, DialLog } {
+        std.sys.DnsTable.set("api.z.ai", addresses)
+        std.sys.DnsTable.set("proxy.test", ["10.0.0.5", "fd00::5"])
+        let rules = dv.service_connectors.ProxyRules.from_lookup({ name => if name == "HTTPS_PROXY" { proxy.clone() } else { .None } })
+        let settings = dv.service_insight.ZaiSettings { api_key: "synthetic", proxies: .Some(rules) }
+        let outcome: Result<std.json.Value, dv.service_core.ServiceError> = if insight {
+            try dv.service_insight.complete_with_zai(settings, std.json.object().finish())
+        } else {
+            try complete_directly(ZaiEndpoint.live(), settings, std.json.object().finish())
+        }
+        Dialed { places: Dials.all(), status: if outcome is .Err(problem) { problem.status } else { 200 } }
+    }
+}
+
+test "both providers dial wide addresses after narrow ones" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, dv.service_connectors.ProxyTls.Unavailable } {
+        for insight in [true, false] {
+            let out = dialed_by(insight, .None, [WIDE, "93.184.216.34"])
+            assert out.places == ["93.184.216.34:443", "[$WIDE]:443"] && out.status == 504
+            assert dialed_by(insight, .None, [WIDE]).places == ["[$WIDE]:443"]
+        }
+    }
+}
+
+test "both providers dial the proxy and only the proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, dv.service_connectors.ProxyTls.Unavailable } {
+        for insight in [true, false] {
+            let out = dialed_by(insight, .Some("http://proxy.test:3128"), ["93.184.216.34"])
+            assert out.places == ["10.0.0.5:3128", "[fd00::5]:3128"] && out.status == 504
+            assert dialed_by(insight, .Some("https://proxy.test"), ["93.184.216.34"]).places.is_empty()
+        }
+    }
+}
+
+test "the policy still refuses private answers before the proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, dv.service_connectors.ProxyTls.Unavailable } {
+        for address in ["127.0.0.1", "::1", "fd00::1", "10.0.0.1"] {
+            for proxy in [Option<str>.None, .Some("http://proxy.test:3128")] {
+                let out = dialed_by(true, proxy, [address.clone()])
+                assert out.places.is_empty() && out.status == 502
+            }
+        }
+    }
+}

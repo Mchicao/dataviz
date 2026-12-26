@@ -1,0 +1,154 @@
+namespace dv.powerbi_source_diagnosis
+
+priv const CONNECTION_FUNCTIONS: [str; 24] = [
+    "AnalysisServices.Database",
+    "AnalysisServices.Databases",
+    "File.Contents",
+    "Folder.Contents",
+    "Folder.Files",
+    "IBM.Db2.Database",
+    "MySQL.Database",
+    "Odbc.DataSource",
+    "Odbc.Query",
+    "OleDb.DataSource",
+    "OleDb.Query",
+    "Oracle.Database",
+    "PostgreSQL.Database",
+    "Salesforce.Data",
+    "SharePoint.Contents",
+    "SharePoint.Files",
+    "SharePoint.Tables",
+    "Snowflake.Databases",
+    "Sql.Database",
+    "Sql.Databases",
+    "Teradata.Database",
+    "Value.NativeQuery",
+    "Web.Contents",
+    "WebAction.Request",
+]
+
+priv struct Call {
+    function: str
+    args_start: u64
+}
+
+priv fn byte_is(text: str, at: u64, c: u8) -> bool { at < text.len() && text.byte(at) == c }
+
+priv fn line_comment_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let c: u32 = decoded.c
+        if c == '\r' || c == '\n' || c == 0x85 || c == 0x2028 || c == 0x2029 { break }
+        at += decoded.len
+    }
+    at
+}
+
+priv fn block_comment_end(text: str, start: u64) -> u64 {
+    let end = text.find_from("*/", start) ?? text.len()
+    if end == text.len() { end } else { end + 2 }
+}
+
+priv fn trivia_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if dv.pycompat.is_space(decoded.c) {
+            at += decoded.len
+        } else if decoded.c == '/' && byte_is(text, at + 1, '/') {
+            at = line_comment_end(text, at + 2)
+        } else if decoded.c == '/' && byte_is(text, at + 1, '*') {
+            at = block_comment_end(text, at + 2)
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn string_literal_end(text: str, start: u64) -> Option<u64> {
+    let at = start + 1
+    while at < text.len() {
+        if text.byte(at) != '"' {
+            at += 1
+        } else if byte_is(text, at + 1, '"') {
+            at += 2
+        } else {
+            return .Some(at + 1)
+        }
+    }
+    .None
+}
+
+priv fn call_admitted(text: str, start: u64, patterns: Patterns) -> bool {
+    if start == 0 { return true }
+    let at = std.text.char_start_before(text, start)
+    let c: u32 = std.text.decode_char(text, at).c
+    if c < 128 {
+        if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { return false }
+        return c != '.' || (at > 0 && text.byte(at - 1) == '.')
+    }
+    !regex.is_match(patterns.identifier, text[at..start].clone())
+}
+
+priv fn match_call(text: str, start: u64) -> Option<Call> {
+    for function in CONNECTION_FUNCTIONS {
+        if !text.matches_at(start, function) { continue }
+        let after = trivia_end(text, start + function.len())
+        if byte_is(text, after, '(') { return .Some(Call { function: function.clone(), args_start: after + 1 }) }
+    }
+    .None
+}
+
+priv fn scan_calls(text: str, patterns: Patterns) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' {
+            at = string_literal_end(text, at) ?? (at + 1)
+        } else if c == '/' && (byte_is(text, at + 1, '/') || byte_is(text, at + 1, '*')) {
+            at = trivia_end(text, at)
+        } else if std.text.is_ascii_upper(c) {
+            match move match_call(text, at) {
+                .Some(call) => {
+                    let end = call.args_start
+                    if call_admitted(text, at, patterns) { calls.push(move call) }
+                    at = end
+                }
+                .None => at += 1,
+            }
+        } else {
+            at += 1
+        }
+    }
+    calls
+}
+
+priv fn connection_functions(calls: Vec<Call>) -> Vec<str> {
+    let out: Vec<str> = []
+    for call in calls {
+        if !out.contains(call.function) { out.push(call.function.clone()) }
+    }
+    out
+}
+
+priv fn first_string_literals(function: str, text: str, calls: Vec<Call>, count: u64) -> Vec<str> {
+    let literals: Vec<str> = []
+    let position: Option<u64> = .None
+    for call in calls {
+        if position.is_none() && call.function == function { position = .Some(call.args_start) }
+    }
+    while position is .Some(from) && literals.len() < count {
+        position = .None
+        let start = trivia_end(text, from)
+        if !byte_is(text, start, '"') { break }
+        let .Some(end) = string_literal_end(text, start) else { break }
+        let separator = trivia_end(text, end)
+        if !byte_is(text, separator, ',') && !byte_is(text, separator, ')') { break }
+        literals.push(text[start + 1..end - 1].clone().replace("\"\"", "\""))
+        if text.byte(separator) == ',' { position = .Some(separator + 1) }
+    }
+    literals
+}

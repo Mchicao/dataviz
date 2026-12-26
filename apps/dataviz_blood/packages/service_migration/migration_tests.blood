@@ -1,0 +1,655 @@
+namespace dv.service_migration
+
+priv const SUM_OF_AMOUNT: str = r#"{"kind":"agg","value":null,"data_type":"unknown","name":"sum","entity":"","op":"","distinct":false,"children":[{"kind":"field_ref","value":null,"data_type":"unknown","name":"Amount","entity":"Sales","op":"","distinct":false,"children":[]}]}"#
+priv const TOTAL_MEASURE: str = r#"{"kind":"measure_ref","value":null,"data_type":"unknown","name":"Total","entity":"","op":"","distinct":false,"children":[]}"#
+priv const REGION_FIELD: str = r#"{"kind":"field_ref","value":null,"data_type":"unknown","name":"Region","entity":"Sales","op":"","distinct":false,"children":[]}"#
+priv const TILE: str = r#"{"x":0,"y":0,"width":10,"height":10,"z_index":0,"layout_mode":"tiled"}"#
+priv const REGION_COLUMN: str = r#"{"name":"Region","data_type":"string","description":"","expression":null,"hidden":false,"is_key":false,"nullable":true,"source_column":"Region"}"#
+priv const AMOUNT_COLUMN: str = r#"{"name":"Amount","data_type":"decimal","description":"","expression":null,"hidden":true,"is_key":false,"nullable":true,"source_column":"Amount"}"#
+priv const INTERACTION: str = r#"{"schema_version":"1.1.0","doc_id":"doc","global_filters":[],"pages":[]}"#
+priv const LAYOUT: str = r#"{"sections":[{"name":"s1","displayName":"Overview","visualContainers":[{"x":1,"config":"{\"singleVisual\": {\"visualType\": \"card\"}}"},{"x":2}]}]}"#
+priv const WEST_ROLE: str = r#","roles":[{"name":"West","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Region] = \"West\""}]}]"#
+priv const STAGING: str = "tenant-a/projects/project-a/versions/version-a/staging/job-a"
+
+priv fn document_of(text: str) -> std.json.Value { if (try parse_json(text)) is .Ok(found) { found } else { .Null } }
+
+priv fn canonical(value: std.json.Value) -> str { if (try sorted_json(value, CONTRACT_JSON)) is .Ok(text) { text } else { "invalid" } }
+
+priv fn expected_model() -> str {
+    "{\"schema_version\":\"2.0.0\",\"name\":\"source\",\"description\":\"Compiled from Power BI Source AST (best-effort).\",\"entities\":[{\"name\":\"Sales\",\"description\":\"\",\"grain\":null,\"hidden\":false,\"fields\":[$REGION_COLUMN,$AMOUNT_COLUMN]}],\"relationships\":[],\"metrics\":[{\"name\":\"Total\",\"entity\":\"Sales\",\"data_type\":\"decimal\",\"description\":\"\",\"format_string\":\"#,0\",\"hidden\":false,\"expression\":$SUM_OF_AMOUNT}],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}"
+}
+
+priv fn presented(id: str, intent: str, title: str, field: str) -> str {
+    "{\"visual_id\":\"$id\",\"intent\":\"$intent\",\"title\":\"$title\",\"is_visible\":true,\"geometry\":$TILE,\"properties\":{},\"bindings\":[{\"binding_id\":\"$id-b\",\"field_name\":\"$field\",\"role\":\"value\",\"aggregation\":null,\"sort_order\":null,\"format_string\":null}]}"
+}
+
+priv fn presentation() -> str {
+    "{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc\",\"pages\":[{\"page_id\":\"p1\",\"name\":\"Overview\",\"display_name\":\"\",\"visuals\":[${presented("total", "kpi_card", "Total", "Total")},${presented("regions", "table", "Regions", "Sales.Region")}]}]}"
+}
+
+priv fn planned(name: str, kind: str, title: str, role: str, column: str, expression: str, group_by: str, extra: str) -> str {
+    "{\"name\":\"$name\",\"kind\":\"$kind\",\"data_roles\":{\"value\":\"$role\"},\"page\":\"p1\",\"title\":\"$title\",\"geometry\":$TILE,\"query\":{\"from_datasource\":\"Sales\",\"select\":[{\"expression\":$expression,\"alias\":\"$column\"}],\"filters\":[],\"group_by\":[$group_by],\"sort_by\":[],\"limit\":null,\"parameters\":{},\"selections\":[]},\"forecast\":null$extra}"
+}
+
+priv fn expected_plan(extra: str) -> str {
+    let total = planned("total", "kpi", "Total", "measure:Total", "Total", TOTAL_MEASURE, "", extra)
+    let regions = planned("regions", "table", "Regions", "field:Sales.Region", "Sales.Region", REGION_FIELD, REGION_FIELD, "")
+    "{\"schema_version\":\"2.1.0\",\"visuals\":[$total,$regions],\"interactions\":[],\"description\":\"DataVIZ render plan derived from the durable three-IR snapshot\",\"metadata\":{\"derivation\":\"semantic+presentation+interaction\"}}"
+}
+
+priv fn model_schema(extra: str) -> Vec<u8> {
+    let text = "{\"model\":{\"tables\":[{\"name\":\"Sales\",\"columns\":[{\"name\":\"Region\",\"dataType\":\"string\"},{\"name\":\"Amount\",\"dataType\":\"double\",\"summarizeBy\":\"none\",\"isHidden\":true}],\"measures\":[{\"name\":\"Total\",\"expression\":\"SUM(Sales[Amount])\",\"formatString\":\"#,0\"}],\"hierarchies\":[{\"name\":\"Geo\",\"levels\":[{\"name\":\"Region\",\"column\":\"Region\"}]}]}]$extra}}"
+    std.bytes.of_str(text)
+}
+
+priv fn report_layout() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(LAYOUT) {
+        out.push(byte)
+        out.push(0)
+    }
+    out
+}
+
+priv struct PackedFile {
+    name: str
+    content: Vec<u8>
+}
+
+priv fn packed(name: str, content: str) -> PackedFile { PackedFile { name: name.clone(), content: std.bytes.of_str(content) } }
+
+priv fn template(extra: str) -> Vec<PackedFile> {
+    [PackedFile { name: "DataModelSchema", content: model_schema(extra) }, PackedFile { name: "Report/Layout", content: report_layout() }]
+}
+
+priv layer ArchiveReader.Files(files: Vec<PackedFile>): ArchiveReader needs { std.sys.Fs } {
+    fn directory(archive: str, max_entries: u64, max_directory_bytes: u64) -> ArchiveDirectory fails { ArchiveError } {
+        let _ = archive.is_empty() || max_entries == max_directory_bytes
+        let entries: Vec<ArchiveEntry> = []
+        for file in files {
+            entries.push(ArchiveEntry {
+                name: file.name.clone(), original_name: file.name.clone(), is_dir: false, size: file.content.len(), encrypted: false, compression_method: ZIP_DEFLATED,
+            })
+        }
+        ArchiveDirectory { entries, declared_entries: files.len(), directory_bytes: 0 }
+    }
+    fn read(archive: str, index: u64, max_bytes: u64) -> Vec<u8> fails { ArchiveError } {
+        let _ = archive.len()
+        if files[index].content.len() > max_bytes { fail ArchiveError.TooLarge }
+        files[index].content.clone()
+    }
+    fn extract(archive: str, index: u64, destination: str, max_bytes: u64) -> u64 fails { ArchiveError } {
+        let _ = archive.len()
+        if files[index].content.len() > max_bytes { fail ArchiveError.TooLarge }
+        std.sys.Fs.write(destination, files[index].content) catch { _ => fail ArchiveError.Io }
+        files[index].content.len()
+    }
+}
+
+priv service Calls {
+    fn note(list: str, text: str);
+    fn notes(list: str) -> Vec<str>;
+}
+
+priv layer Calls.Memory: Calls {
+    let held: std.sync.Mutex<std.BTreeMap<str, Vec<str>>> = std.sync.Mutex.new<std.BTreeMap<str, Vec<str>>>(std.BTreeMap.new<str, Vec<str>>())
+
+    fn note(list: str, text: str) {
+        held.with { mut lists =>
+            let found = lists.get_cloned(list) ?? []
+            found.push(text.clone())
+            lists.insert(list.clone(), found)
+        }
+    }
+
+    fn notes(list: str) -> Vec<str> {
+        let out: Vec<str> = []
+        held.with { mut lists => { out = lists.get_cloned(list) ?? [] } }
+        out
+    }
+}
+
+priv fn unexpected() -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("not expected in this test") }
+
+priv layer CheckpointWriter.Recorded: CheckpointWriter needs { Calls } {
+    fn checkpoint(run: JobRun, payload: std.json.Value) fails { LeaseLost, dv.service_core.ServiceError } {
+        let _ = run.lease_token.len()
+        Calls.note("steps", text_of(payload, "step"))
+    }
+}
+
+priv layer DaxLowering.Checked: DaxLowering {
+    fn compile_batch(batch: DaxBatch) -> Vec<Option<std.json.Value>> fails { dv.service_core.ServiceError } {
+        assert batch.formulas == ["SUM(Sales[Amount])"]
+        assert ["${measure.key}|${measure.name}" for measure in batch.measures] == ["total|Total"]
+        let types: Vec<str> = []
+        for reference in batch.references { types.push("${reference.name_key}|${reference.data_type ?? "none"}") }
+        assert types == ["region|string", "amount|decimal", "total|none"]
+        [.Some(document_of(SUM_OF_AMOUNT))]
+    }
+    fn lower_context(compiled: CompiledModel, culture: Option<str>) -> CompiledModel fails { dv.service_core.ServiceError } {
+        let _ = (compiled.notes.len(), culture.is_some())
+        fail unexpected()
+    }
+}
+
+priv layer PbixImporter.Refusing: PbixImporter {
+    fn import_pbix_with_security(source: str, workspace_root: str, archive: ArchiveLimits, hydration: HydrationLimits, output_dir: str) -> PowerBiImport fails { PbixImportFailure } {
+        let _ = source.len() + workspace_root.len() + archive.max_files + hydration.max_rows + output_dir.len()
+        fail PbixImportFailure.Model { reason: "pbix_model_security" }
+    }
+}
+
+priv layer ProjectReader.Fixed: ProjectReader {
+    fn import_project(project: str, workspace_root: str) -> SourceAst fails { dv.service_core.ServiceError } {
+        let _ = project.len() + workspace_root.len()
+        SourceAst { origin_kind: POWER_BI, root: SourceNode.power_bi("sn_project", "document", "pbip", "Sales"), provenance: .None, metadata: empty_object() }
+    }
+}
+
+priv layer SourceDiagnosis.Empty: SourceDiagnosis {
+    fn diagnose_sources(root: SourceNode) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let _ = root.name.len()
+        []
+    }
+}
+
+priv layer PowerBiRenderPlanCompiler.Fixed: PowerBiRenderPlanCompiler needs { Calls } {
+    fn compile_native(document: SourceAst, compiled: CompiledModel) -> PowerBiCompilation fails { dv.service_core.ServiceError } {
+        let _ = document.root.name.len()
+        Calls.note("models", canonical(compiled.model))
+        PowerBiCompilation {
+            semantic_model: compiled.model.clone(),
+            presentation_ir: document_of(presentation()),
+            interaction_ir: document_of(INTERACTION),
+            render_plan: document_of(expected_plan("")),
+            notes: compiled.notes.clone(),
+        }
+    }
+}
+
+priv fn sales_state(status: str, reason: Option<str>, rows: Option<u64>) -> Vec<HydratedSource> {
+    [HydratedSource { name: "Sales", state: SourceStatus { status: status.clone(), reason: reason.clone(), rows, partitions: 1 } }]
+}
+
+priv layer PowerBiDatasetHydrator.Unavailable: PowerBiDatasetHydrator needs { Calls, std.sys.Fs } {
+    fn hydrate_powerbi_datasets(document: SourceAst, limits: HydrationLimits, output_dir: str) -> PowerBiHydration fails { HydrationFailure } {
+        let _ = document.root.name.len() + limits.max_rows + output_dir.len()
+        let hydration = PowerBiHydration.new()
+        hydration.sources = sales_state("data_unavailable", .Some("decoder_not_configured"), .None)
+        hydration
+    }
+    fn hydrate_pbip_model_cache(document: SourceAst, model_cache: Option<str>, hydration: PowerBiHydration, limits: HydrationLimits, output_dir: str) -> PowerBiHydration fails { HydrationFailure } {
+        let _ = document.root.name.len() + limits.max_rows + output_dir.len()
+        if model_cache is .Some(path) {
+            let content = std.sys.Fs.read_text(path) catch { _ => fail HydrationFailure.Service { error: unexpected() } }
+            Calls.note("offered", content)
+        } else {
+            Calls.note("offered", "none")
+        }
+        hydration.clone()
+    }
+}
+
+priv layer RuntimeResultsMaterializer.Scripted(failure: Option<RuntimeFailure>): RuntimeResultsMaterializer {
+    fn materialize_runtime_results(request: RuntimeResultsRequest) -> std.json.Value fails { RuntimeFailure } {
+        let _ = request.isolate_failures
+        fail RuntimeFailure.Service { error: unexpected() }
+    }
+    fn materialize_with_runner(request: RuntimeResultsRequest, runner: ParquetQueryRunner) -> std.json.Value fails { RuntimeFailure } {
+        let _ = runner
+        if failure is .Some(found) { fail found.clone() }
+        let visuals = empty_object()
+        for visual in items_of(request.render_plan, "visuals") { visuals = with_member(visuals, text_of(visual, "name"), single("rows", empty_list())) }
+        with_member(single("visuals", move visuals), "forecast_models", empty_object())
+    }
+}
+
+priv struct Migrated {
+    completion: Option<VersionJobCompletion>
+    code: str
+    message: str
+}
+
+priv fn migration_run(job_type: str, source_name: str, source: str, resume: Option<std.json.Value>, dataset_dir: str) -> JobRun needs { ObjectStore } fails { dv.service_core.ServiceError } {
+    let key = "tenant-a/uploads/project-a/$source_name"
+    let _ = ObjectStore.put_if_absent(key, std.bytes.of_str(source))?
+    let input = with_member(single("source_key", json_text(key)), "source_name", json_text(source_name))
+    JobRun { job: running_job("job-a", "tenant-a", job_type), lease_token: "lease", input, resume: resume.clone(), dataset_dir: dataset_dir.clone() }
+}
+
+priv fn migrate_report(source_name: str, source: str, resume: Option<std.json.Value>) -> Migrated
+    needs {
+        ArchiveReader, ArtifactPaths, CheckpointWriter, DaxLowering, ObjectStore, PbixImporter, PowerBiDatasetHydrator, PowerBiRenderPlanCompiler,
+        ProjectReader, RuntimeResultsMaterializer, SourceDiagnosis, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random
+    }
+    fails { dv.service_core.ServiceError } {
+    let dataset_dir = temporary_directory("dataviz-datasets-")?
+    defer discard_directory(dataset_dir)
+    let run = migration_run("POWER_BI_IMPORT", source_name, source, resume, dataset_dir)?
+    let completion = handle_powerbi(run, PowerBiLimits {}) catch {
+        LeaseLost { message } => return Migrated { completion: .None, code: "LEASE_LOST", message: message.clone() }
+        error => return Migrated { completion: .None, code: error.code.clone(), message: error.message.clone() }
+    }
+    match completion {
+        .Version { completion: version } => Migrated { completion: .Some(version.clone()), code: "", message: "" },
+        _ => Migrated { completion: .None, code: "NOT_A_VERSION", message: "" },
+    }
+}
+
+priv fn result_of(migrated: Migrated) -> std.json.Value { if migrated.completion is .Some(found) { found.result.clone() } else { .Null } }
+
+priv fn artifact_keys(migrated: Migrated) -> Vec<str> { [key.as_str() ?? "" for key in items_of(result_of(migrated), "artifact_keys")] }
+
+priv fn stored_artifact(migrated: Migrated, name: str) -> std.json.Value needs { ObjectStore } fails { dv.service_core.ServiceError } {
+    for key in artifact_keys(migrated) {
+        if key.ends_with(name) { return parse_json_bytes(ObjectStore.get(key)?) catch { _ => fail unexpected() } }
+    }
+    fail unexpected()
+}
+
+priv fn node_summary(node: std.json.Value, mut rows: Vec<str>) {
+    rows.push("${text_of(node, "node_id")}|${text_of(node, "origin_tag")}|${text_of(node, "name")}")
+    for child in items_of(node, "children") { node_summary(child, mut rows) }
+}
+
+test "a template import matches the reference and can be replayed" {
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files(template("")), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        let migrated = migrate_report("source.pbit", "template", .None)?
+        assert migrated.code == ""
+        assert Calls.notes("steps") == ["source_ast", "neutral_ir", "runtime_results", "staged"]
+        assert Calls.notes("models")[0] == canonical(document_of(expected_model()))
+        let result = result_of(migrated)
+        assert member(result, "runtime_materialized").encode() == "false"
+        assert text_of(result, "export_status") == "not_generated_external_data"
+        assert text_of(member(result, "serving"), "mode") == "external_data_required"
+        assert member(member(result, "cache"), "resumed").encode() == "false"
+        assert text_of(member(result, "credential_scan"), "status") == "incomplete"
+        assert member(member(result, "credential_scan"), "skipped_file_count").encode() == "2"
+        let names: Vec<str> = ["source_ast", "semantic_model", "presentation_ir", "interaction_ir", "render_plan", "runtime_results", "migration_diagnostics", "security_scan"]
+        assert artifact_keys(migrated) == ["$STAGING/neutral/$name.json" for name in names]
+
+        let source_ast = stored_artifact(migrated, "source_ast.json")?
+        assert text_of(member(source_ast, "provenance"), "artifact_path") == "source.pbit"
+        assert canonical(member(source_ast, "metadata")) == canonical(document_of(r#"{"source_name":"source","data_sources":[]}"#))
+        let rows: Vec<str> = []
+        node_summary(member(source_ast, "root"), mut rows)
+        let expected: Vec<str> = [
+            "sn_c7fe7f15af252cb4|pbit|source",
+            "sn_7cbc063ba3b3be4d|data_model|DataModelSchema",
+            "sn_f4d50708815f1c8d|table|Sales",
+            "sn_fdba81d5249914a3|column|Region",
+            "sn_3f22b874900c48f0|column|Amount",
+            "sn_5594a6e069dadbb3|measure|Total",
+            "sn_ded1966a11af3a39|hierarchy|Geo",
+            "sn_f0e642f81e6e9c77|report_layout|ReportLayout",
+            "sn_8e6ff40ec0f5cc6d|page|Overview",
+            "sn_f4e98e0516bb20f0|visual|card",
+            "sn_4b0e9158407612cc|visual|visual_1",
+        ]
+        assert rows == expected
+
+        let replayed = migrate_report("source.pbit", "template", .Some(step("neutral_ir")))?
+        assert artifact_keys(replayed) == artifact_keys(migrated)
+        assert member(member(result_of(replayed), "cache"), "resumed").encode() == "true"
+    }
+}
+
+test "staged artifacts are never replaced" {
+    let files: Vec<PackedFile> = [PackedFile { name: "DataModelSchema", content: model_schema("") }]
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files(files), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        let key = "$STAGING/neutral/source_ast.json"
+        assert ObjectStore.put_if_absent(key, std.bytes.of_str("other"))?
+        let migrated = migrate_report("source.pbit", "template", .None)?
+        assert Calls.notes("steps").contains("staged")
+        assert ObjectStore.get(key)? == std.bytes.of_str("other")
+        assert !artifact_keys(migrated).is_empty()
+        for stored in artifact_keys(migrated) { assert stored.contains("/staging/job-a/retry-") }
+    }
+}
+
+test "migrated roles protect the stored version" {
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files(template(WEST_ROLE)), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        let migrated = migrate_report("rls.pbit", "source", .None)?
+        assert migrated.code == ""
+        assert canonical(member(result_of(migrated), "security")) == canonical(document_of(r#"{"policies":1,"roles":["West"],"requires_review":0}"#))
+        let warnings = r#"[{"code":"SECURITY_ROLES_REQUIRE_MEMBERS","message":"Assign members to the migrated roles before sharing: West."}]"#
+        assert canonical(member(result_of(migrated), "warnings")) == canonical(document_of(warnings))
+        let intents = items_of(stored_artifact(migrated, "semantic_model.json")?, "rls_intents")
+        assert intents.len() == 1
+        assert text_of(intents[0], "entity") == "Sales"
+        let visuals = member(stored_artifact(migrated, "runtime_results.json")?, "visuals")
+        assert member_names(visuals).len() == 2
+        for name in member_names(visuals) { assert text_of(member(visuals, name), "status") == "data_unavailable" }
+    }
+}
+
+test "unreadable model security is refused before any checkpoint" {
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files([]), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        assert migrate_report("rls.pbix", "source", .None)?.code == "SOURCE_SECURITY_POLICY_UNSUPPORTED"
+        assert Calls.notes("steps").is_empty()
+        assert Calls.notes("models").is_empty()
+    }
+}
+
+test "unsupported or unsafe sources are refused" {
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files([packed("../escape.txt", "unsafe")]), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        let cases: Vec<(str, str)> = [("unsafe.zip", "unsafe path"), ("unsafe.pbit", "unsafe path"), ("report.twb", "Power BI imports require")]
+        for (name, message) in cases {
+            let refused = migrate_report(name, "source", .None)?
+            assert refused.code == "INVALID_MIGRATION_INPUT"
+            assert refused.message.contains(message)
+        }
+        assert Calls.notes("steps").is_empty()
+    }
+}
+
+test "projects offer their model cache to hydration" {
+    let files: Vec<PackedFile> = [packed("Sales/Sales.pbip", "{}"), packed("Sales/Sales.SemanticModel/.pbi/cache.abf", "model-cache")]
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files(files), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        assert migrate_report("cached.zip", "project", .None)?.code == ""
+        assert Calls.notes("offered") == ["model-cache"]
+    }
+}
+
+priv fn hydrated_compilation(render_plan: str) -> PowerBiCompilation {
+    PowerBiCompilation {
+        semantic_model: document_of(expected_model()),
+        presentation_ir: document_of(presentation()),
+        interaction_ir: document_of(INTERACTION),
+        render_plan: document_of(render_plan),
+        notes: [],
+    }
+}
+
+priv fn hydrated_sales(directory: str) -> PowerBiHydration needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parquet_path = join_path(directory, "sales.parquet")
+    std.sys.Fs.write(parquet_path, std.bytes.of_str("parquet"))?
+    let dataset = MaterializedDataset {
+        name: "Sales",
+        parquet_path,
+        schema: [DatasetColumn { name: "Region", data_type: "string", nullable: true }, DatasetColumn { name: "Amount", data_type: "float64", nullable: true }],
+        row_count: 2,
+        aliases: std.BTreeMap.new<str, str>(),
+    }
+    let hydration = PowerBiHydration.new()
+    hydration.datasets.insert("Sales", dataset)
+    hydration.sources = sales_state("materialized", .None, .Some(2))
+    hydration
+}
+
+priv fn new_year() -> std.time.Date { std.time.utc(std.time.Timestamp { ns: 1767225600000000000 }).date }
+
+priv const IMPORTED_PLAN: str = r#"{"visuals":[{"name":"regions"},{"name":"total"}]}"#
+
+test "hydrated reports use the plan derived from the three documents" {
+    provide { std.sys.Host, std.Log.Null, RuntimeResultsMaterializer.Scripted(.None) } {
+        std.test.with_temp_dir("dataviz-migration") { directory =>
+            let hydration = hydrated_sales(directory)?
+            let outcome = hydrated_runtime_at(hydrated_compilation(IMPORTED_PLAN), hydration, new_year())?
+            assert canonical(outcome.render_plan) == canonical(document_of(expected_plan(",\"format_string\":\"#,0\",\"role_aggregations\":{\"measure:Total\":\"sum\"}")))
+            assert member(outcome.results, "diagnostics").encode() == "[]"
+            assert !has_member(outcome.results, "as_of")
+            let serving = powerbi_serving(hydration, outcome.results, false)
+            assert text_of(serving, "mode") == "extract"
+            assert member(serving, "visuals").encode() == r#"{"total":2,"data_unavailable":0}"#
+        }?
+    }
+}
+
+priv fn failed_queries(failure: RuntimeFailure, reason: str, code: str) -> bool needs { std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError, std.sys.IoError } {
+    let directory = temporary_directory("dataviz-migration-")?
+    defer discard_directory(directory)
+    let hydration = hydrated_sales(directory)?
+    provide { RuntimeResultsMaterializer.Scripted(.Some(failure.clone())) } {
+        let outcome = hydrated_runtime_at(hydrated_compilation(IMPORTED_PLAN), hydration, new_year())?
+        let diagnostics = items_of(outcome.results, "diagnostics")
+        diagnostics.len() == 1 && text_of(diagnostics[0], "code") == code && text_of(reach(outcome.results, ["visuals", "total"]), "reason") == reason
+            && text_of(powerbi_serving(hydration, outcome.results, false), "mode") == "partial"
+    }
+}
+
+test "failed queries stay unavailable instead of failing the job" {
+    provide { std.sys.Host, std.Log.Null } {
+        assert failed_queries(.Runtime { message: "too large" }, "query_execution_unavailable", "QUERY_EXECUTION_UNAVAILABLE")?
+        assert failed_queries(.OpaqueDax, "opaque_dax_execution_unavailable", "OPAQUE_DAX_EXECUTION_UNAVAILABLE")?
+    }
+}
+
+test "plans that do not match the imported visuals are not executed" {
+    provide { std.sys.Host, std.Log.Null, RuntimeResultsMaterializer.Scripted(.None) } {
+        std.test.with_temp_dir("dataviz-migration") { directory =>
+            let compilation = hydrated_compilation(r#"{"visuals":[{"name":"other","data_roles":{}}]}"#)
+            let outcome = hydrated_runtime_at(compilation, hydrated_sales(directory)?, new_year())?
+            assert outcome.render_plan.encode() == compilation.render_plan.encode()
+            assert text_of(items_of(outcome.results, "diagnostics")[1], "code") == "RENDER_PLAN_DERIVATION_MISMATCH"
+            assert text_of(reach(outcome.results, ["visuals", "other"]), "status") == "data_unavailable"
+        }?
+    }
+}
+
+priv layer TableauPackageReader.Unused: TableauPackageReader {
+    fn extract_twb_from_twbx(source: str, destination: str) -> str fails { dv.service_core.ServiceError } {
+        let _ = source.len() + destination.len()
+        fail unexpected()
+    }
+}
+
+priv layer SourceAstCompiler.Fixed: SourceAstCompiler {
+    fn compile_source_ast(document: SourceAst) -> SourceAstCompilation fails { dv.service_core.ServiceError } {
+        assert document.root.origin_kind == "tableau"
+        SourceAstCompilation {
+            semantic_model: document_of(r#"{"schema_version":"2.0.0","name":"sales","entities":[{"name":"Orders","fields":[{"name":"Region"}]}],"relationships":[],"metrics":[],"parameters":[],"filters":[],"rls_intents":[]}"#),
+            capability_report: document_of(r#"{"capabilities":[]}"#),
+            presentation_ir: document_of(r#"{"pages":[{"page_id":"p1","visuals":[]}]}"#),
+            interaction_ir: document_of(INTERACTION),
+            render_plan: document_of(r#"{"schema_version":"2.1.0","visuals":[{"name":"bars","title":"Bars","query":{"from_datasource":"Orders"}}],"interactions":[]}"#),
+        }
+    }
+}
+
+priv layer TableauDatasetMaterializer.Nothing: TableauDatasetMaterializer {
+    fn materialize_tableau_datasets(document: SourceAst, package: TableauPackage, max_rows: u64, output_dir: str, row_filters: Vec<SourceRowFilters>) -> std.BTreeMap<str, MaterializedDataset> fails { dv.service_core.ServiceError } {
+        let _ = document.root.name.len() + package.data_root.len() + max_rows + output_dir.len() + row_filters.len()
+        std.BTreeMap.new<str, MaterializedDataset>()
+    }
+}
+
+priv layer PbipProjectBuilder.Unused: PbipProjectBuilder {
+    fn build_project(request: PbipProjectRequest) -> Vec<PbipFile> fails { dv.service_core.ServiceError } {
+        let _ = request.origin.len()
+        fail unexpected()
+    }
+}
+
+priv layer TableauDatasetMaterializer.Orders: TableauDatasetMaterializer {
+    fn materialize_tableau_datasets(document: SourceAst, package: TableauPackage, max_rows: u64, output_dir: str, row_filters: Vec<SourceRowFilters>) -> std.BTreeMap<str, MaterializedDataset> fails { dv.service_core.ServiceError } {
+        let _ = document.root.name.len() + package.data_root.len() + max_rows + output_dir.len() + row_filters.len()
+        materialized(["Orders"])
+    }
+}
+
+priv layer PbipProjectBuilder.Refusing(code: str): PbipProjectBuilder {
+    fn build_project(request: PbipProjectRequest) -> Vec<PbipFile> fails { dv.service_core.ServiceError } {
+        let _ = request.origin.len()
+        fail dv.service_core.ServiceError.new("refused", 422, code)
+    }
+}
+
+priv layer RuntimeResultsMaterializer.Blank: RuntimeResultsMaterializer {
+    fn materialize_runtime_results(request: RuntimeResultsRequest) -> std.json.Value fails { RuntimeFailure } {
+        assert request.isolate_failures
+        document_of(r#"{"schema_version":"2.0.0","visuals":{},"forecast_models":{}}"#)
+    }
+    fn materialize_with_runner(request: RuntimeResultsRequest, runner: ParquetQueryRunner) -> std.json.Value fails { RuntimeFailure } {
+        let _ = request.isolate_failures && runner.datasets.is_empty()
+        fail RuntimeFailure.OpaqueDax
+    }
+}
+
+priv const WORKBOOK: str = r#"<?xml version='1.0' encoding='utf-8' ?><workbook version='18.1'><datasources><datasource caption='Orders' name='orders' inline='true'><connection class='sqlserver' server='db.example.test' dbname='sales'><relation name='orders' table='[dbo].[orders]' type='table' /></connection><column name='[Region]' datatype='string' role='dimension' type='nominal' /></datasource></datasources><worksheets><worksheet name='Bars'><table><view><datasources><datasource caption='Orders' name='orders' /></datasources></view></table></worksheet></worksheets></workbook>"#
+
+test "a workbook over live data is imported end to end" {
+    provide {
+        std.sys.Host, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, TableauImport.Live, ArchiveReader.Files([]), CheckpointWriter.Recorded, TableauPackageReader.Unused, SourceAstCompiler.Fixed,
+        TableauDatasetMaterializer.Nothing, PbipProjectBuilder.Unused, RuntimeResultsMaterializer.Blank
+    } {
+        std.test.with_temp_dir("dataviz-tableau") { directory =>
+            let run = migration_run("TABLEAU_IMPORT", "sales.twb", WORKBOOK, .None, directory)?
+            let completed = handle_tableau(run, TableauLimits {})?
+            let .Version { completion } = completed else { fail unexpected() }
+            let result = completion.result.clone()
+            assert Calls.notes("steps") == ["source_ast", "neutral_ir", "runtime_results", "staged"]
+            assert text_of(result, "export_status") == "not_generated_external_data"
+            assert member(result, "runtime_materialized").encode() == "false"
+            assert text_of(member(result, "serving"), "mode") == "live"
+            assert items_of(result, "artifact_keys").len() == 8
+            assert text_of(reach(completion.materialization.runtime_results, ["visuals", "bars"]), "status") == "data_unavailable"
+            let source_ast = parse_json_bytes(ObjectStore.get("$STAGING/neutral/source_ast.json")?)?
+            assert text_of(source_ast, "origin_kind") == "tableau"
+            assert text_of(member(source_ast, "provenance"), "artifact_path") == "sales.twb"
+        }?
+    }
+}
+
+test "a refused Power BI export keeps the imported dashboard" {
+    for code in ["INVALID_MIGRATION_INPUT", "INTERNAL_ERROR"] {
+        provide {
+            std.sys.Host, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, TableauImport.Live, ArchiveReader.Files([]), CheckpointWriter.Recorded, TableauPackageReader.Unused, SourceAstCompiler.Fixed,
+            TableauDatasetMaterializer.Orders, PbipProjectBuilder.Refusing(code), RuntimeResultsMaterializer.Blank
+        } {
+            std.test.with_temp_dir("dataviz-tableau") { directory =>
+                let run = migration_run("TABLEAU_IMPORT", "sales.twb", WORKBOOK, .None, directory)?
+                let outcome: Option<JobCompletion> = try handle_tableau(run, TableauLimits {})
+                if code == "INTERNAL_ERROR" {
+                    assert outcome.is_none()
+                } else {
+                    let .Some(completed) = outcome else { fail unexpected() }
+                    let .Version { completion } = completed else { fail unexpected() }
+                    assert text_of(completion.result, "export_status") == "not_generated_unsupported"
+                    assert member(completion.result, "warnings").encode().contains("Not exported to Power BI")
+                    assert items_of(completion.result, "artifact_keys").len() == 8
+                }
+            }?
+        }
+    }
+}
+
+priv fn tableau_refused(run: JobRun) -> bool
+    needs {
+        ArchiveReader, ArtifactPaths, CheckpointWriter, ObjectStore, PbipProjectBuilder, RuntimeResultsMaterializer, SourceAstCompiler,
+        TableauDatasetMaterializer, TableauImport, TableauPackageReader, std.sys.Env, std.sys.Fs, std.sys.Random
+    } {
+    let completed: Option<JobCompletion> = try handle_tableau(run, TableauLimits {})
+    completed.is_none()
+}
+
+test "a workbook that is not XML is refused before any checkpoint" {
+    provide {
+        std.sys.Host, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, TableauImport.Live, ArchiveReader.Files([]), CheckpointWriter.Recorded, TableauPackageReader.Unused, SourceAstCompiler.Fixed,
+        TableauDatasetMaterializer.Nothing, PbipProjectBuilder.Unused, RuntimeResultsMaterializer.Blank
+    } {
+        std.test.with_temp_dir("dataviz-tableau") { directory =>
+            assert tableau_refused(migration_run("TABLEAU_IMPORT", "sales.twb", "not xml", .None, directory)?)
+            assert tableau_refused(migration_run("TABLEAU_IMPORT", "sales.pbix", WORKBOOK, .None, directory)?)
+            assert Calls.notes("steps").is_empty()
+        }?
+    }
+}
+
+priv fn dispatched(job_type: str) -> str needs { JobHandler, ObjectStore } fails { dv.service_core.ServiceError } {
+    let run = migration_run(job_type, "report.txt", "text", .None, "unused")?
+    let _ = JobHandler.handle(run) catch {
+        LeaseLost { message } => return message.clone()
+        error => return "${error.code}: ${error.message}"
+    }
+    "completed"
+}
+
+test "the dispatcher routes known job types and refuses the rest" {
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, TableauImport.Live, ArchiveReader.Files([]), CheckpointWriter.Recorded, TableauPackageReader.Unused,
+        SourceAstCompiler.Fixed, TableauDatasetMaterializer.Nothing, PbipProjectBuilder.Unused, RuntimeResultsMaterializer.Blank, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, EnterpriseRefresh.Absent, JobHandler.Production
+    } {
+        assert dispatched(JOB_TYPE_TABLEAU_IMPORT)?.contains("Tableau TWB or TWBX")
+        assert dispatched(JOB_TYPE_TABLEAU_TO_PBIP)?.contains("Tableau TWB or TWBX")
+        assert dispatched(JOB_TYPE_POWER_BI_IMPORT)?.contains("Power BI imports require")
+        assert dispatched(JOB_TYPE_ENTERPRISE_REFRESH)?.starts_with("UNSUPPORTED_JOB_TYPE")
+        assert dispatched("OTHER")?.starts_with("UNSUPPORTED_JOB_TYPE")
+    }
+}
+
+priv fn utf16le_bytes(mark: Vec<u8>, text: str) -> Vec<u8> {
+    let out = mark.clone()
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+        out.push(0)
+    }
+    out
+}
+
+test "model schemas import from every text encoding" {
+    let text = r#"{"model":{"tables":[{"name":"Sales"}]}}"#
+    let schemas: Vec<Vec<u8>> = [
+        utf16le_bytes([], text),
+        utf16le_bytes([0xff, 0xfe], text),
+        std.bytes.of_str(text),
+        std.bytes.of_str("\u{feff}$text"),
+    ]
+    for schema in schemas {
+        let files: Vec<PackedFile> = [PackedFile { name: "DataModelSchema", content: schema.clone() }]
+        provide { std.sys.Host, ArtifactPaths.Live, ArchiveReader.Files(files) } {
+            std.test.with_temp_dir("dv-pbit") { dir =>
+                let source = join_path(dir, "source.pbit")
+                std.sys.Fs.write(source, std.bytes.of_str("template"))?
+                let document = import_pbit(source, dir, ArchiveLimits { max_files: 10, max_expanded_bytes: 4096 })?
+                assert document.root.children[0].name == "DataModelSchema"
+                assert document.root.children[0].children[0].name == "Sales"
+            }?
+        }
+    }
+}
+
+test "redacted template credentials are reported once" {
+    let extra = r#","expressions":[{"name":"Feed","kind":"m","expression":"https://fakeuser:fakepass@example.invalid/data"},{"name":"Header","kind":"m","expression":"Bearer fake-bearer-value"},{"name":"Page","kind":"m","expression":"https://example.invalid/?token=fake-query-value"}]"#
+    provide {
+        std.sys.Host, std.Log.Null, Calls.Memory, ObjectStore.Memory, ArtifactPaths.Live, ArchiveReader.Files(template(extra)), CheckpointWriter.Recorded, DaxLowering.Checked, PbixImporter.Refusing,
+        PowerBiDatasetHydrator.Unavailable, PowerBiRenderPlanCompiler.Fixed, ProjectReader.Fixed, SourceDiagnosis.Empty, RuntimeResultsMaterializer.Scripted(.None)
+    } {
+        let migrated = migrate_report("source.pbit", "template", .None)?
+        assert migrated.code == ""
+        let scan = member(result_of(migrated), "credential_scan")
+        assert text_of(scan, "status") == "warning"
+        assert member(scan, "finding_count").encode() == "9"
+        assert member(scan, "redaction_count").encode() == "9"
+        let source_ast = stored_artifact(migrated, "source_ast.json")?.encode()
+        for safe in ["https://[REDACTED]@example.invalid/data", "Bearer [REDACTED]", "https://example.invalid/?token=[REDACTED]"] {
+            assert source_ast.contains(safe)
+        }
+        assert artifact_keys(migrated).len() == 8
+        for key in artifact_keys(migrated) {
+            let stored = std.bytes.to_str(ObjectStore.get(key)?)?
+            assert !stored.contains("[REDACTED]]")
+            for secret in ["fakeuser", "fakepass", "fake-bearer-value", "fake-query-value"] { assert !stored.contains(secret) }
+        }
+    }
+}

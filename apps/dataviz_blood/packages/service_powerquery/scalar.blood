@@ -1,0 +1,370 @@
+namespace dv.service_powerquery
+
+@derive(Eq)
+pub enum Scalar {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Date { day: i64 }
+    DateTime { at: dv.dax_parser.timestamps.Timestamp }
+    DateTimeZone { at: dv.dax_parser.timestamps.Timestamp }
+}
+
+priv fn text_scalar(value: str) -> Scalar { .Text { value: value.clone() } }
+
+priv fn invalid() -> PowerQueryError { PowerQueryError.new("m_invalid") }
+
+priv fn unsupported() -> PowerQueryError { PowerQueryError.new("m_unsupported") }
+
+pub fn Scalar.as_f64(scalar: Scalar) -> Option<f64> {
+    match scalar {
+        .Int { value } => .Some(value.to_f64()),
+        .Float { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn Scalar.is_numeric(scalar: Scalar) -> bool { scalar.as_f64().is_some() }
+
+priv fn is_exact(value: i64) -> bool { value <= MAX_EXACT_INTEGER && value >= -MAX_EXACT_INTEGER }
+
+pub fn Scalar.is_exact_int64(scalar: Scalar) -> bool {
+    match scalar {
+        .Null => true,
+        .Int { value } => is_exact(value),
+        _ => false,
+    }
+}
+
+priv fn float_json(value: f64) -> std.json.Value {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    if !text.contains(".") && !text.contains("e") { text.push(".0") }
+    .Number { value: std.json.Number { text } }
+}
+
+pub fn Scalar.to_json_value(scalar: Scalar) -> std.json.Value fails { PowerQueryError } {
+    match scalar {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => std.json.Value.from_i64(value),
+        .Float { value } => {
+            if !std.f64.is_finite(value) { fail invalid() }
+            float_json(value)
+        }
+        .Text { value } => .Str { value: value.clone() },
+        .Date { day } => .Str { value: day_text(day) },
+        .DateTime { at } => .Str { value: moment_text(at) },
+        .DateTimeZone { at } => .Str { value: zoned_text(at) },
+    }
+}
+
+pub fn Scalar.display_len_estimate(scalar: Scalar) -> u64 {
+    match scalar {
+        .Null => 4,
+        .Bool { value } => if value { 4 } else { 5 },
+        .Int { value } => "$value".len(),
+        .Float { value } => dv.pycompat.float_repr(value).len(),
+        .Text { value } => value.len() + 2,
+        .Date { .. } => 12,
+        .DateTime { .. } => 32,
+        .DateTimeZone { .. } => 34,
+    }
+}
+
+priv fn number_bits(value: f64) -> u64 { if value == 0.0 { 0 } else { std.f64.to_bits(value) } }
+
+pub fn Scalar.to_key_string(scalar: Scalar) -> Option<str> {
+    match scalar {
+        .Null => .Some("null"),
+        .Bool { value } => .Some(if value { "bool:true" } else { "bool:false" }),
+        .Int { value } => .Some("num:${number_bits(value.to_f64())}"),
+        .Float { value } => if std.f64.is_finite(value) { .Some("num:${number_bits(value)}") } else { .None },
+        .Text { value } => .Some("text:$value"),
+        .Date { day } => .Some("date:${day_text(day)}"),
+        .DateTime { at } => .Some("dt:${moment_text(at)}"),
+        .DateTimeZone { at } => .Some("dtz:${zoned_text(at)}"),
+    }
+}
+
+priv fn valid_number(value: f64) -> f64 fails { PowerQueryError } {
+    if !std.f64.is_finite(value) || std.f64.abs(value) > MAX_EXACT_INTEGER.to_f64() { fail invalid() }
+    value
+}
+
+priv fn valid_int(value: i64) -> i64 fails { PowerQueryError } {
+    if !is_exact(value) { fail invalid() }
+    value
+}
+
+priv fn check_scalar(scalar: Scalar) fails { PowerQueryError } {
+    match scalar {
+        .Int { value } => { let _ = valid_int(value)? }
+        .Float { value } => { let _ = valid_number(value)? }
+        _ => (),
+    }
+}
+
+pub fn parse_iso_timestamp_naive(text: str) -> dv.dax_parser.timestamps.Timestamp fails { PowerQueryError } {
+    let .Some(at) = parse_moment(text) else { fail invalid() }
+    at
+}
+
+pub fn parse_iso_timestamp_utc(text: str) -> dv.dax_parser.timestamps.Timestamp fails { PowerQueryError } {
+    let .Some(at) = dv.dax_parser.timestamps.parse_rfc3339(text) else { fail invalid() }
+    if at.offset != 0 { fail invalid() }
+    at
+}
+
+pub fn parse_iso_timestamp(text: str) -> Scalar fails { PowerQueryError } {
+    if dv.dax_parser.timestamps.parse_rfc3339(text) is .Some(at) { return .DateTimeZone { at } }
+    .DateTime { at: parse_iso_timestamp_naive(text)? }
+}
+
+priv fn type_name_from_m(name: str) -> str fails { PowerQueryError } {
+    match name {
+        "Int64.Type" => "int64",
+        "text" | "logical" | "number" | "date" | "datetime" | "datetimezone" | "any" => name.clone(),
+        _ => fail unsupported(),
+    }
+}
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn is_byte(text: str, at: u64, first: u8, second: u8) -> bool {
+    at < text.len() && (text.byte(at) == first || text.byte(at) == second)
+}
+
+priv fn is_number_text(text: str) -> bool {
+    let start: u64 = if is_byte(text, 0, '+', '-') { 1 } else { 0 }
+    let at = digits_end(text, start)
+    let digits = at - start
+    if is_byte(text, at, '.', '.') {
+        let end = digits_end(text, at + 1)
+        digits += end - at - 1
+        at = end
+    }
+    if digits == 0 { return false }
+    if is_byte(text, at, 'e', 'E') {
+        at += if is_byte(text, at + 1, '+', '-') { 2 } else { 1 }
+        let end = digits_end(text, at)
+        if end == at { return false }
+        at = end
+    }
+    at == text.len()
+}
+
+priv fn has_shape(text: str, from: u64, shape: str) -> bool {
+    if text.len() < from + shape.len() { return false }
+    for i in 0..shape.len() {
+        let found = text.byte(from + i)
+        if shape.byte(i) == '0' {
+            if !std.text.is_ascii_digit(found) { return false }
+        } else if found != shape.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn after_fraction(text: str, from: u64) -> Option<u64> {
+    if !is_byte(text, from, '.', '.') { return .Some(from) }
+    let end = digits_end(text, from + 1)
+    if end == from + 1 || end - from - 1 > 9 { .None } else { .Some(end) }
+}
+
+priv fn is_iso_date(text: str) -> bool { text.len() == 10 && has_shape(text, 0, "0000-00-00") }
+
+priv fn is_iso_datetime(text: str) -> bool {
+    if is_iso_date(text) { return true }
+    if !has_shape(text, 0, "0000-00-00") || !is_byte(text, 10, 'T', ' ') || !has_shape(text, 11, "00:00:00") { return false }
+    let .Some(end) = after_fraction(text, 19) else { return false }
+    end == text.len()
+}
+
+priv fn is_iso_datetimezone(text: str) -> bool {
+    if !has_shape(text, 0, "0000-00-00T00:00:00") { return false }
+    let .Some(end) = after_fraction(text, 19) else { return false }
+    text[end..] == "Z" || text[end..] == "+00:00"
+}
+
+priv fn as_text(value: Scalar) -> Scalar fails { PowerQueryError } {
+    match value {
+        .Text { .. } => value.clone(),
+        .Bool { value: flag } => text_scalar(if flag { "true" } else { "false" }),
+        .Int { value: number } => text_scalar("$number"),
+        .Float { value: number } => {
+            if std.f64.is_finite(number) && std.f64.fract(number) == 0.0 { return text_scalar("${number.to_i64()}") }
+            text_scalar(dv.pycompat.float_repr(number))
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn as_number(value: Scalar) -> Scalar fails { PowerQueryError } {
+    match value {
+        .Text { value: text } => {
+            let trimmed = dv.pycompat.strip(text)
+            if !is_number_text(trimmed) { fail invalid() }
+            let .Some(number) = dv.pycompat.parse_float(trimmed) else { fail invalid() }
+            .Float { value: valid_number(number)? }
+        }
+        .Bool { value: flag } => .Int { value: if flag { 1 } else { 0 } },
+        .Int { value: number } => .Int { value: valid_int(number)? },
+        .Float { value: number } => .Float { value: valid_number(number)? },
+        _ => fail invalid(),
+    }
+}
+
+priv fn as_int64(value: Scalar) -> Scalar fails { PowerQueryError } {
+    let number = as_number(value)?
+    if number is .Float { value: found } { return .Int { value: valid_int(std.f64.round_ties_even(found).to_i64())? } }
+    number
+}
+
+priv fn as_logical(value: Scalar) -> Scalar fails { PowerQueryError } {
+    match value {
+        .Text { value: text } => {
+            let lowered = dv.pycompat.lower(text)
+            if lowered != "true" && lowered != "false" { fail invalid() }
+            .Bool { value: lowered == "true" }
+        }
+        .Int { value: number } => .Bool { value: number != 0 },
+        .Float { value: number } => .Bool { value: number != 0.0 },
+        .Bool { .. } => value.clone(),
+        _ => fail invalid(),
+    }
+}
+
+priv fn as_date(value: Scalar) -> Scalar fails { PowerQueryError } {
+    match value {
+        .Date { .. } => value.clone(),
+        .DateTime { at } => .Date { day: at.day },
+        .DateTimeZone { at } => .Date { day: local_moment(at).day },
+        .Text { value: text } => {
+            if !is_iso_date(text) { fail invalid() }
+            let .Some(day) = parse_day(text) else { fail invalid() }
+            .Date { day }
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn as_datetime(value: Scalar) -> Scalar fails { PowerQueryError } {
+    match value {
+        .DateTime { .. } | .DateTimeZone { .. } => value.clone(),
+        .Date { day } => .DateTime { at: midnight(day) },
+        .Text { value: text } => {
+            if !is_iso_datetime(text) { fail invalid() }
+            .DateTime { at: parse_iso_timestamp_naive(text)? }
+        }
+        _ => fail invalid(),
+    }
+}
+
+pub fn convert_scalar(value: Scalar, kind: str) -> Scalar fails { PowerQueryError } {
+    if value is .Null || kind == "any" { return value.clone() }
+    match kind {
+        "text" => as_text(value)?,
+        "int64" => as_int64(value)?,
+        "number" => as_number(value)?,
+        "logical" => as_logical(value)?,
+        "date" => as_date(value)?,
+        "datetime" => as_datetime(value)?,
+        "datetimezone" => {
+            let .Text { value: text } = value else { fail invalid() }
+            if !is_iso_datetimezone(text) { fail invalid() }
+            .DateTimeZone { at: parse_iso_timestamp_utc(text)? }
+        }
+        _ => fail invalid(),
+    }
+}
+
+pub fn ensure_typed_value(move value: Scalar, kind: str) -> Scalar fails { PowerQueryError } {
+    check_scalar(value)?
+    let matches = match value {
+        .Null => true,
+        .Int { .. } => kind == "int64" || kind == "number",
+        .Float { .. } => kind == "number",
+        .Text { .. } => kind == "text",
+        .Bool { .. } => kind == "logical",
+        .Date { .. } => kind == "date",
+        .DateTime { .. } => kind == "datetime",
+        .DateTimeZone { at } => kind == "datetimezone" && at.offset == 0,
+    }
+    if !matches && kind != "any" { fail invalid() }
+    value
+}
+
+priv fn scalar_cmp(left: Scalar, right: Scalar) -> Option<Ordering> {
+    match left {
+        .Date { day } => {
+            let .Date { day: other } = right else { return .None }
+            .Some(day.cmp(other))
+        }
+        .DateTime { at } => {
+            let .DateTime { at: other } = right else { return .None }
+            .Some(dv.dax_parser.timestamps.compare(at, other))
+        }
+        .DateTimeZone { at } => {
+            let .DateTimeZone { at: other } = right else { return .None }
+            .Some(dv.dax_parser.timestamps.compare(at, other))
+        }
+        _ => .None,
+    }
+}
+
+pub fn scalars_equal(left: Scalar, right: Scalar) -> bool {
+    match left {
+        .Null => right is .Null,
+        .Bool { value } => {
+            let .Bool { value: other } = right else { return false }
+            value == other
+        }
+        .Text { value } => {
+            let .Text { value: other } = right else { return false }
+            value == other
+        }
+        .Int { value } => {
+            if right is .Int { value: other } { return value == other }
+            let .Float { value: other } = right else { return false }
+            value.to_f64() == other
+        }
+        .Float { value } => {
+            let .Some(other) = right.as_f64() else { return false }
+            value == other
+        }
+        .Date { .. } | .DateTime { .. } | .DateTimeZone { .. } => {
+            let .Some(order) = scalar_cmp(left, right) else { return false }
+            order is .Equal
+        }
+    }
+}
+
+priv fn ordered(op: str, less: bool, equal: bool) -> bool fails { PowerQueryError } {
+    match op {
+        "<" => less,
+        ">" => !less && !equal,
+        "<=" => less || equal,
+        ">=" => !less,
+        _ => fail unsupported(),
+    }
+}
+
+pub fn scalar_order(op: str, left: Scalar, right: Scalar) -> bool fails { PowerQueryError } {
+    if left.as_f64() is .Some(first) {
+        if right.as_f64() is .Some(second) {
+            valid_number(first)?
+            valid_number(second)?
+            return ordered(op, first < second, first == second)?
+        }
+    }
+    let .Some(order) = scalar_cmp(left, right) else { fail unsupported() }
+    ordered(op, order is .Less, order is .Equal)?
+}

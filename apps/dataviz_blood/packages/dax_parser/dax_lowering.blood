@@ -1,0 +1,222 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const EXPRESSIONS: u64 = 8192
+priv const REFERENCES: u64 = 8192
+priv const MODEL_VISITS: u64 = 65536
+priv const CASE_FOLDS: u64 = 65536
+priv const DECIMAL_DIGITS: u64 = 1024
+
+priv struct Refused {}
+
+priv fn lower(mut p: Parser, text: str) -> Node fails { Fail } {
+    begin(mut p, text, false, "")?
+    let result = expression(mut p)?
+    if p.pos != p.tokens.len() { fail .Unsupported }
+    measured(result)?
+    classify(result)?
+    result
+}
+
+priv fn member(value: std.json.Value, key: str) -> view std.json.Value fails { Refused } {
+    let .Some(found) = value.get_view(key) else { fail Refused {} }
+    found
+}
+
+priv fn scalar_text(value: std.json.Value) -> str fails { Refused } {
+    let .Some(text) = value.as_str() else { fail Refused {} }
+    if text.len() > SCALAR_BYTES { fail Refused {} }
+    text
+}
+
+priv fn list_len(value: std.json.Value, key: str) -> u64 fails { Refused } {
+    let found = member(value, key)?
+    if !found.is_array() { fail Refused {} }
+    found.len()
+}
+
+priv fn map_len(value: std.json.Value, key: str) -> u64 fails { Refused } {
+    let found = member(value, key)?
+    if !found.is_object() { fail Refused {} }
+    found.len()
+}
+
+priv fn single_character(text: str) -> u32 fails { Refused } {
+    let .Some(first) = dv.dax_parser.chars.scalar(text, 0) else { fail Refused {} }
+    if std.text.decode_char(text, 0).len != text.len() { fail Refused {} }
+    first
+}
+
+priv fn read_measures(request: std.json.Value, mut context: Context) fails { Refused } {
+    let .Object { keys, values } = member(request, "measures")? else { fail Refused {} }
+    for i in 0..keys.len() {
+        if keys.get(i).len() > SCALAR_BYTES { fail Refused {} }
+        context.measures.insert(keys.get(i).clone(), scalar_text(values.get(i))?)
+    }
+}
+
+priv fn read_folds(request: std.json.Value, mut context: Context) fails { Refused } {
+    let .Object { keys, values } = member(request, "case_folds")? else { fail Refused {} }
+    for i in 0..keys.len() {
+        let character = single_character(keys.get(i))?
+        let mapped = scalar_text(values.get(i))?
+        if std.text.char_count(mapped) > 3 { fail Refused {} }
+        context.folds.insert(character, mapped)
+    }
+}
+
+priv fn read_digits(request: std.json.Value, mut context: Context) fails { Refused } {
+    let .Object { keys, values } = member(request, "decimal_digits")? else { fail Refused {} }
+    for i in 0..keys.len() {
+        let character = single_character(keys.get(i))?
+        let digit = scalar_text(values.get(i))?
+        if digit.len() != 1 || !std.text.is_ascii_digit(digit.byte(0)) { fail Refused {} }
+        context.digits.insert(character, digit.byte(0).to_u32())
+    }
+}
+
+priv fn column_type(kind: str, data_type: str) -> ColumnType fails { Refused } {
+    if data_type == "unknown" { return .Unknown }
+    if kind != "field_ref" { fail Refused {} }
+    match data_type {
+        "variant" | "binary" => .Unknown,
+        "string" => .Text,
+        "boolean" => .Boolean,
+        "integer" | "decimal" | "date" | "datetime" | "time" => .NumericOrDate,
+        _ => fail Refused {},
+    }
+}
+
+priv fn extra_slot(expression: std.json.Value) -> str {
+    let .Object { keys, .. } = expression else { return "value" }
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "kind" | "data_type" | "name" | "entity" | "op" | "distinct" | "children" => {}
+            _ => return keys.get(i).clone(),
+        }
+    }
+    "value"
+}
+
+priv fn read_reference(expression: std.json.Value) -> Node fails { Refused } {
+    if !expression.is_object() || expression.len() != 8 { fail Refused {} }
+    let kind = member(expression, "kind")?.as_str() ?? ""
+    if kind != "field_ref" && kind != "measure_ref" { fail Refused {} }
+    if expression.get_view("value") is .Some(value) && !value.is_null() { fail Refused {} }
+    if member(expression, "distinct")?.as_bool() != .Some(false) { fail Refused {} }
+    if list_len(expression, "children")? != 0 { fail Refused {} }
+    if member(expression, "op")?.as_str() != .Some("") { fail Refused {} }
+    let name = scalar_text(member(expression, "name")?)?
+    let entity = scalar_text(member(expression, "entity")?)?
+    let column_type = column_type(kind, scalar_text(member(expression, "data_type")?)?)?
+    let slot = extra_slot(expression)
+    let value: std.json.Value = member(expression, slot)?.to_owned()
+    Node {
+        kind,
+        value,
+        data_type: "unknown",
+        name,
+        entity,
+        op: "",
+        distinct: false,
+        children: [],
+        slot,
+        height: 1,
+        size: 1,
+        bytes: 0,
+        class: .Other,
+        column_type,
+    }
+}
+
+priv fn read_references(request: std.json.Value, mut context: Context) fails { Refused } {
+    let .List { items } = member(request, "references")? else { fail Refused {} }
+    for i in 0..items.len() {
+        let .List { items: parts } = items.get(i) else { fail Refused {} }
+        if parts.len() != 3 { fail Refused {} }
+        let key = reference_key(scalar_text(parts.get(0))?, scalar_text(parts.get(1))?)
+        let reference = read_reference(parts.get(2))?
+        if context.references.contains(key) { fail Refused {} }
+        context.references.insert(key, reference)
+    }
+}
+
+priv fn read_context(request: std.json.Value) -> Context fails { Refused } {
+    if !request.is_object() || request.len() != 6 || member(request, "protocol")?.as_str() != .Some(PROTOCOL) {
+        fail Refused {}
+    }
+    if list_len(request, "expressions")? > EXPRESSIONS || map_len(request, "measures")? > REFERENCES
+        || list_len(request, "references")? > REFERENCES || map_len(request, "case_folds")? > CASE_FOLDS
+        || map_len(request, "decimal_digits")? > DECIMAL_DIGITS {
+        fail Refused {}
+    }
+    let context = new_context()
+    read_measures(request, mut context)?
+    read_references(request, mut context)?
+    read_folds(request, mut context)?
+    read_digits(request, mut context)?
+    context
+}
+
+priv fn accepted(expression: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", json_text("ok"))
+    out.push("expression", expression)
+    out.finish()
+}
+
+priv fn unsupported() -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", json_text("unsupported"))
+    out.push("code", json_text("unrepresentable"))
+    out.finish()
+}
+
+priv fn compile(request: std.json.Value) -> std.json.Value fails { Refused } {
+    if request.get_view("protocol") is .Some(protocol) && protocol.as_str() == .Some(CONTEXT_PROTOCOL) {
+        return compile_context(request)?
+    }
+    let p = new_parser(read_context(request)?)
+    let .List { items } = member(request, "expressions")? else { fail Refused {} }
+    let results = std.buf.new<std.json.Value>()
+    let visits: u64 = 0
+    let out = std.json.object()
+    out.push("protocol", json_text(PROTOCOL))
+    for i in 0..items.len() {
+        let .Some(text) = items.get(i).as_str() else { fail Refused {} }
+        let lowered = try lower(mut p, text)
+        match lowered {
+            .Ok(found) => {
+                let size = measured(found) catch { _ => fail Refused {} }
+                visits += size.size
+                if visits > MODEL_VISITS {
+                    out.push("error", json_text("model_limit"))
+                    return out.finish()
+                }
+                p.context.output += exact_bytes(found) + 64
+                if p.context.output > OUTPUT_BYTES { fail Refused {} }
+                results.push(accepted(to_json(found, false)))
+            }
+            .Err(.Unsupported) => {
+                p.context.output += 64
+                results.push(unsupported())
+            }
+            .Err(.Exhausted) => fail Refused {},
+        }
+    }
+    out.push("results", .List { items: results })
+    out.finish()
+}
+
+pub fn compile_request(input: [u8]) -> Option<std.bytes.Bytes> {
+    if input.len() > INPUT_BYTES { return .None }
+    let request = dv.dax_parser.serde.parse(input) catch { dv.dax_parser.serde.Invalid { .. } => return .None }
+    let response = compile(dv.dax_parser.serde.dynamic(request)) catch { Refused { .. } => return .None }
+    let text = response.encode()
+    if text.len() > OUTPUT_BYTES { return .None }
+    .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    if compile_request(input) is .Some(output) { return output.clone() }
+    std.bytes.Bytes.from_vec(std.bytes.of_str("{\"error\":\"dax_lowering_unavailable\"}"))
+}

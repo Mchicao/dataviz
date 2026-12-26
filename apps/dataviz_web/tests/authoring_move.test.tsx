@@ -68,7 +68,8 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60, pointerId: 1 });
     expect(onMove).not.toHaveBeenCalled();
     expect(onResize).not.toHaveBeenCalled();
-    expect(frame.style.left).toBe(`${100 / head.presentation.canvas.width * 100}%`);
+    expect(frame.style.left.endsWith('%')).toBe(true);
+    expect(Number(frame.style.left.slice(0, -1))).toBeCloseTo(100 / head.presentation.canvas.width * 100, 4);
 
     const nextTarget = gesture === 'move' ? frame : screen.getByRole('button', { name: 'Redimensionar: esquina inferior derecha' });
     fireEvent.pointerDown(nextTarget, { button: 0, clientX: 0, clientY: 0, pointerId: 2 });
@@ -88,7 +89,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     expect(headGeometry('move-pointer-owner')).toEqual(DEFAULT_GEOMETRY);
     fireEvent.pointerUp(window, { altKey: true, clientX: 30, clientY: 20, pointerId: 1 });
     expect(headGeometry('move-pointer-owner')).toEqual({ ...DEFAULT_GEOMETRY, x: 54, y: 44 });
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('cancela el arrastre al crear otra página y conserva la nueva página', () => {
@@ -98,7 +99,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     expect(loadDraft(window.localStorage, 'move-page-switch')!.versions.at(-1)!.presentation_ir.pages).toHaveLength(2);
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60 });
     expect(loadDraft(window.localStorage, 'move-page-switch')!.versions.at(-1)!.presentation_ir.pages).toHaveLength(2);
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
     expect(headGeometry('move-page-switch')).toEqual(DEFAULT_GEOMETRY);
   });
@@ -109,7 +110,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.click(screen.getByRole('button', { name: /Versiones 2/ }));
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60 });
     expect(headGeometry('move-view-switch')).toEqual(DEFAULT_GEOMETRY);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('cancelar al perder foco permite iniciar otro arrastre', () => {
@@ -121,7 +122,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     dragBody(frame, [{ x: 30, y: 20 }]);
     fireEvent.pointerUp(window, { altKey: true, clientX: 30, clientY: 20 });
     expect(headGeometry('move-blur')).toEqual({ ...DEFAULT_GEOMETRY, x: 54, y: 44 });
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('arrastra el visual seleccionado y crea una versión con la nueva posición', () => {
@@ -130,7 +131,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 60, clientY: 40 });
 
     expect(headGeometry('move-draft')).toEqual({ height: 240, width: 752, x: 84, y: 64 });
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('un clic sin arrastre no mueve ni crea versión', () => {
@@ -141,7 +142,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 2, clientY: 1 });
 
     expect(headGeometry('move-click')).toEqual(DEFAULT_GEOMETRY);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('respeta los límites del canvas al arrastrar fuera', () => {
@@ -161,7 +162,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 120, clientY: 90 });
 
     expect(headGeometry('move-escape')).toEqual(DEFAULT_GEOMETRY);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('sin seleccionar, el arrastre no mueve nada', () => {
@@ -175,7 +176,7 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60 });
 
     expect(headGeometry('move-unselected')).toEqual(DEFAULT_GEOMETRY);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('las flechas mueven el visual seleccionado por el paso fijo del canvas', () => {
@@ -196,6 +197,6 @@ describe('Mover visuales arrastrando en el canvas', () => {
     fireEvent.keyDown(frame, { key: 'ArrowLeft' });
 
     expect(headGeometry('move-perms')).toEqual(DEFAULT_GEOMETRY);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 });

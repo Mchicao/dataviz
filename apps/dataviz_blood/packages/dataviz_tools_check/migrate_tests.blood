@@ -1,0 +1,80 @@
+namespace dv.dataviz_tools_check
+
+priv fn packed(name: str, content: str) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put(name, content, .Deflated)?
+    archive.to_bytes()
+}
+
+test "analysis counts calculations in both workbook formats" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("migrate")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "sample.twb", sample_workbook())?
+        dv.dataviz_tools.write_bytes("$root/sample.twbx", packed("inner.twb", sample_workbook())?)?
+        for name in ["sample.twb", "sample.twbx"] {
+            let ran = invoke(["migrate", "-t", "$root/$name", "--analyze-only"])
+            assert ran.err == ""
+            assert ran.code == 0
+            assert ran.out == "ANALIZANDO: $name\n  Total Calculos: 2\n  LODs: 1\n  Table Calcs: 1\n"
+        }
+        dv.dataviz_tools.write_bytes("$root/empty.twbx", packed("a.csv", "x")?)?
+        assert invoke(["migrate", "-t", "$root/empty.twbx", "--analyze-only"]).code == 1
+        assert invoke(["migrate", "-t", "$root/none.twb"]).code == 1
+    }
+}
+
+test "refused migrations never start the server" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("migrate")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "sample.twb", sample_workbook())?
+        put_program("$root/server", ["touch $root/started", "exit 3"])?
+        let legacy = migrate_through("$root/server", ["--twb", "$root/sample.twb", "--pbirs"])
+        assert legacy.code == 1 && legacy.err.contains("(--pbirs) is out of scope")
+        let blank = migrate_through("$root/server", ["--twb", "$root/sample.twb", "--page", "Main", "--page", " \u{a0}"])
+        assert blank.code == 1 && blank.err == "Page names passed to --page must not be blank."
+        let both = invoke(["migrate", "--twb", "x.twb", "--pbir", "--pbirs"])
+        assert both.code == 2 && both.err.contains("not allowed with argument --pbir")
+        assert !std.sys.Fs.exists("$root/started")?
+        let absent = migrate_through("$root/nothing", ["--twb", "$root/sample.twb"])
+        assert absent.err == "Failed to launch $root/nothing for full migration: No such file or directory (os error 2)"
+    }
+}
+
+test "the server summary decides the migration outcome" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("migrate")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "sample.twb", sample_workbook())?
+        put_program("$root/server", ["printf '%s\\n' \"$$@\" > $root/args", "cat $root/summary", "echo note >&2", "exit $$(cat $root/code)"])?
+        let source = std.sys.Fs.resolve("$root/sample.twb")?
+        let base: Vec<str> = ["--twb", "$root/sample.twb", "-o", "$root/out", "-n", "Demo", "--page", "A b", "--page", "C"]
+        put(root, "code", "0")?
+        put(root, "summary", "{\"output_dir\":\"$root/out/Demo\",\"files_written\":7,\"export_status\":\"not_generated_large_data\"}")?
+        let large = migrate_through("$root/server", base)
+        assert large.code == 0 && large.err == "note\n"
+        assert large.out == "Migrated $source -> $root/out/Demo (7 files)\nNeutral IR only: \"not_generated_large_data\"\n"
+        assert std.sys.Fs.read_text("$root/args")? == "migrate-workbook\n--source\n$source\n--output\n$root/out\n--json\n--name\nDemo\n--page\nA b\n--page\nC\n"
+        put(root, "summary", "{\"output_dir\":\"$root/out/Demo\",\"export_status\":\"schema_only\"}")?
+        let bare = migrate_through("$root/server", base)
+        assert bare.code == 1 && bare.err.contains("PBIP project not generated")
+        assert bare.out.ends_with("(0 files)\nSchema-only PBIP: no source data. Configure the external data source to run queries.\n")
+        put_project("$root/out/Demo/pbip", "SUM(Sales[Amount])", "card", "Main")?
+        let checked = migrate_through("$root/server", base)
+        assert checked.out.contains("RESULTADO: ")
+        base.push("--no-validate")
+        let skipped = migrate_through("$root/server", base)
+        assert skipped.code == 0 && !skipped.out.contains("RESULTADO: ")
+        put(root, "summary", "{\"files_written\":1}")?
+        assert migrate_through("$root/server", base).err == "note\nMigration summary missing output_dir."
+        put(root, "summary", "{\"a\":}")?
+        assert migrate_through("$root/server", base).err == "note\nInvalid migration summary JSON: expected value at line 1 column 6"
+        put(root, "code", "4")?
+        let failed = migrate_through("$root/server", base)
+        assert failed.code == 1 && failed.out == "{\"a\":}" && failed.err == "note\ndataviz-server migrate-workbook failed."
+    }
+}

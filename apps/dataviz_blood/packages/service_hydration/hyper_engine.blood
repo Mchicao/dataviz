@@ -1,0 +1,255 @@
+namespace dv.service_hydration
+
+priv const IDENTIFIER_LIMIT: u64 = 1024
+
+@derive(Eq)
+pub struct HyperFault {
+    pub message: str
+}
+
+@derive(Eq)
+pub struct HyperTable {
+    pub schema: str
+    pub name: str
+}
+
+@derive(Eq)
+pub struct HyperColumn {
+    pub name: str
+    pub type_name: str
+    pub nullable: bool
+}
+
+pub struct HyperBatches {
+    pub nullable: Vec<bool>
+    pub shapes: Vec<ColumnData>
+    pub batches: Vec<TypedTable>
+}
+
+pub struct HyperSpill {
+    pub handle: u64
+    pub nullable: Vec<bool>
+    pub shapes: Vec<ColumnData>
+    pub rows: u64
+}
+
+pub service HyperEngine {
+    fn start(hyperd_path: str, parameters: Vec<(str, str)>) -> u64 fails { HyperFault };
+    fn stop(process: u64, timeout_seconds: u64) fails { HyperFault };
+    fn connect(process: u64, path: str) -> u64 fails { HyperFault };
+    fn disconnect(connection: u64);
+    fn schema_names(connection: u64) -> Vec<str> fails { HyperFault };
+    fn table_names(connection: u64, schema: str) -> Vec<str> fails { HyperFault };
+    fn columns(connection: u64, table: HyperTable) -> Vec<HyperColumn> fails { HyperFault };
+    fn count(connection: u64, sql: str) -> Option<i64> fails { HyperFault };
+    fn query(connection: u64, sql: str) -> HyperBatches fails { HyperFault };
+    fn execute(connection: u64, sql: str) fails { HyperFault };
+    fn open_spill(path: str, batch_rows: u64) -> HyperSpill fails { HyperFault };
+    fn next_spill(handle: u64) -> Option<TypedTable> fails { HyperFault };
+    fn close_spill(handle: u64);
+}
+
+priv fn offline() -> HyperFault { HyperFault { message: "configuration error: the Hyper engine is not available in this build" } }
+
+pub layer HyperUnavailable: HyperEngine needs { std.sys.Fs } {
+    fn start(hyperd_path: str, parameters: Vec<(str, str)>) -> u64 fails { HyperFault } {
+        if !path_exists(hyperd_path) { fail HyperFault { message: "configuration error: Hyper executable not found at: $hyperd_path" } }
+        fail offline()
+    }
+    fn stop(process: u64, timeout_seconds: u64) fails { HyperFault } {}
+    fn connect(process: u64, path: str) -> u64 fails { HyperFault } { fail offline() }
+    fn disconnect(connection: u64) {}
+    fn schema_names(connection: u64) -> Vec<str> fails { HyperFault } { fail offline() }
+    fn table_names(connection: u64, schema: str) -> Vec<str> fails { HyperFault } { fail offline() }
+    fn columns(connection: u64, table: HyperTable) -> Vec<HyperColumn> fails { HyperFault } { fail offline() }
+    fn count(connection: u64, sql: str) -> Option<i64> fails { HyperFault } { fail offline() }
+    fn query(connection: u64, sql: str) -> HyperBatches fails { HyperFault } { fail offline() }
+    fn execute(connection: u64, sql: str) fails { HyperFault } { fail offline() }
+    fn open_spill(path: str, batch_rows: u64) -> HyperSpill fails { HyperFault } { fail offline() }
+    fn next_spill(handle: u64) -> Option<TypedTable> fails { HyperFault } { fail offline() }
+    fn close_spill(handle: u64) {}
+}
+
+priv fn is_value_refusal(message: str) -> bool { message.starts_with("Unsupported Hyper column ") || message.starts_with("Arrow schema mismatch: ") }
+
+priv fn step_failure(step: str, message: str) -> PackagedDataError { if is_value_refusal(message) { packaged(message) } else { packaged("$step: $message") } }
+
+pub fn escape_name(name: str) -> str fails { HyperFault } {
+    let len = std.text.char_count(name)
+    if len > IDENTIFIER_LIMIT { fail HyperFault { message: "invalid name: Name exceeds identifier limit ($len > $IDENTIFIER_LIMIT)" } }
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+pub fn HyperTable.new(schema: str, name: str) -> HyperTable fails { HyperFault } {
+    for part in [name.clone(), schema.clone()] {
+        if part.is_empty() { fail HyperFault { message: "invalid name: Name must not be empty" } }
+        let _ = escape_name(part)?
+    }
+    HyperTable { schema: schema.clone(), name: name.clone() }
+}
+
+pub fn HyperTable.sql(table: HyperTable) -> str {
+    "\"${table.schema.replace("\"", "\"\"")}\".\"${table.name.replace("\"", "\"\"")}\""
+}
+
+priv fn alias_sql(name: str) -> str fails { PackagedDataError } {
+    escape_name(name) catch { HyperFault { message } => fail packaged("Invalid SQL alias: $message") }
+}
+
+priv fn column_sql(name: str) -> str fails { PackagedDataError } {
+    escape_name(name) catch { HyperFault { message } => fail packaged("Invalid SQL column: $message") }
+}
+
+pub struct HyperSession {
+    pub process: u64
+    priv config_dir: str
+}
+
+priv const SHUTDOWN_SECONDS: u64 = 5
+
+priv fn hyper_parameters(config_path: str) -> Vec<(str, str)> {
+    [
+        ("no_default_parameters", ""),
+        ("init_user", "tableau_internal_user"),
+        ("language", "en_US"),
+        ("date_style", "MDY"),
+        ("date_style_lenient", "false"),
+        ("no_password", ""),
+        ("skip_license", ""),
+        ("default_database_version", "3"),
+        ("enable_cdp_usage_data", "0"),
+        ("soft_concurrent_query_thread_limit", "1"),
+        ("config", config_path.clone()),
+    ]
+}
+
+pub fn HyperSession.start(hyperd_path: str) -> HyperSession needs { HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random } fails { PackagedDataError } {
+    let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let token = random_token() catch { problem => fail packaged("Failed to create hyper config directory: ${problem.detail}") }
+    let config_dir = join_path(root, ".tmp$token")
+    std.sys.Fs.create_dir_mode(config_dir, 448) catch { problem => fail packaged("Failed to create hyper config directory: ${io_text(problem)}") }
+    let config_path = join_path(config_dir, "hyperd.json")
+    let process = try {
+        std.sys.Fs.write_atomic(config_path, std.slice.to_vec<u8>("{\"log_config\":\"\",\"enable_cdp_usage_data\":0}")) catch {
+            problem => fail packaged("Failed to write hyper config: ${io_text(problem)}")
+        }
+        HyperEngine.start(hyperd_path, hyper_parameters(config_path)) catch { HyperFault { message } => fail packaged("Failed to start Hyper process: $message") }
+    } catch {
+        problem => {
+            let _ = try std.sys.Fs.remove_tree(config_dir)
+            fail problem
+        }
+    }
+    HyperSession { process, config_dir }
+}
+
+pub fn HyperSession.shutdown(session: HyperSession) needs { HyperEngine, std.sys.Fs } fails { PackagedDataError } {
+    let stopped = try HyperEngine.stop(session.process, SHUTDOWN_SECONDS)
+    let _ = try std.sys.Fs.remove_tree(session.config_dir)
+    if stopped is .Err(HyperFault { message }) { fail packaged("Failed to stop Hyper process: $message") }
+}
+
+priv fn list_hyper_tables(connection: u64) -> Vec<HyperTable> needs { HyperEngine } fails { PackagedDataError } {
+    let schemas = HyperEngine.schema_names(connection) catch { HyperFault { message } => fail packaged("Failed to list Hyper schemas: $message") }
+    let out: Vec<HyperTable> = []
+    for schema in schemas {
+        let names = HyperEngine.table_names(connection, schema) catch { HyperFault { message } => fail packaged("Failed to list Hyper tables: $message") }
+        for name in names {
+            out.push(HyperTable.new(schema, name) catch { HyperFault { message } => fail packaged("Invalid Hyper table name: $message") })
+        }
+    }
+    out
+}
+
+priv struct Selection {
+    source: str
+    column: HyperColumn
+}
+
+priv fn textual(source: str, column: HyperColumn) -> Selection {
+    match ascii_lower(column.type_name) {
+        "time" | "interval" => Selection { source: "CAST($source AS TEXT)", column: HyperColumn { name: column.name.clone(), type_name: "TEXT", nullable: column.nullable } }
+        _ => Selection { source: source.clone(), column: column.clone() }
+    }
+}
+
+priv fn is_importable(column: HyperColumn) -> bool {
+    match ascii_lower(column.type_name) {
+        "bytea" | "bytes" | "geography" => false
+        _ => true
+    }
+}
+
+priv fn in_utc(move column: ColumnData) -> ColumnData {
+    match move column {
+        .ZonedMicros { values, .. } => .ZonedMicros { values, zone: "UTC" }
+        other => other
+    }
+}
+
+priv fn all_in_utc(move columns: Vec<ColumnData>) -> Vec<ColumnData> {
+    for i in 0..columns.len() {
+        if columns[i] is .ZonedMicros { .. } { columns[i] = in_utc(std.mem.replace(mut columns[i], .Null { rows: 0 })) }
+    }
+    columns
+}
+
+priv fn shape_of_type(type_name: str) -> ColumnData {
+    let lower = ascii_lower(type_name)
+    if lower.contains("bool") { return .Bool { values: [] } }
+    if lower.contains("smallint") || lower.contains("bigint") || lower.contains("integer") || lower == "int" { return .Int64 { values: [] } }
+    if lower.contains("real") || lower.contains("double") { return .Float64 { values: [] } }
+    if lower == "date" { return .Date32 { values: [] } }
+    if lower.contains("timestamp") && (lower.contains("with time zone") || lower.contains("tz")) { return .ZonedMicros { values: [], zone: "UTC" } }
+    if lower.contains("timestamp") { return .TimestampMicros { values: [] } }
+    if lower.contains("bytea") { return .Binary { values: [] } }
+    .Utf8 { values: [] }
+}
+
+pub struct LoadedRows {
+    pub schema: Vec<DatasetColumn>
+    pub shapes: Vec<ColumnData>
+    pub batches: Vec<TypedTable>
+    pub spill: Option<SpilledRows>
+    pub rows: u64
+    pub omitted: Vec<str> = []
+    pub part: u64 = 0
+}
+
+pub struct SpilledRows {
+    pub handles: Vec<u64>
+    pub folder: str
+    pub headers: Vec<str>
+}
+
+priv fn renamed_schema(headers: Vec<str>, nullable: Vec<bool>, shapes: Vec<ColumnData>) -> Vec<DatasetColumn> fails { PackagedDataError } {
+    if shapes.len() != headers.len() || nullable.len() != headers.len() { fail packaged("Hyper query column count did not match projection") }
+    let out: Vec<DatasetColumn> = []
+    for i in 0..headers.len() {
+        out.push(DatasetColumn { name: headers[i].clone(), data_type: shapes[i].data_type(), nullable: nullable[i] })
+    }
+    out
+}
+
+priv fn renamed_batches(move found: HyperBatches, headers: Vec<str>, columns: Vec<HyperColumn>) -> LoadedRows fails { PackagedDataError } {
+    let shapes: Vec<ColumnData> = []
+    let nullable: Vec<bool> = []
+    let batches: Vec<TypedTable> = []
+    let rows: u64 = 0
+    if found.batches.is_empty() {
+        for column in columns {
+            shapes.push(shape_of_type(column.type_name))
+            nullable.push(column.nullable)
+        }
+    } else {
+        for shape in found.shapes { shapes.push(shape.empty_like()) }
+        nullable = found.nullable.clone()
+    }
+    shapes = all_in_utc(move shapes)
+    let schema = renamed_schema(headers, nullable, shapes)?
+    for batch in found.batches {
+        rows += batch.row_count
+        batches.push(TypedTable.new(headers.clone(), all_in_utc(batch.data.clone()), batch.row_count))
+    }
+    LoadedRows { schema, shapes, batches, spill: .None, rows }
+}

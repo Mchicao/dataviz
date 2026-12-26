@@ -1,0 +1,70 @@
+namespace dv.service_authoring
+
+priv fn require_analysis() needs { AnalysisService } fails { dv.service_core.ServiceError } {
+    if !AnalysisService.available() { fail analysis_unavailable() }
+}
+
+pub fn McpSession.analysis_query(session: McpSession, project: str, query: std.json.Value, version: Option<str>) -> std.json.Value needs { Access, AnalysisService } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let _ = charge_and_authorize(session, project, .Read)?
+    require_analysis()?
+    let ready = AnalysisService.parse_query(query)?
+    AnalysisService.run(ready, session.principal, project, version)?
+}
+
+priv fn stored_snapshot(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { AnalysisService } fails { dv.service_core.ServiceError } {
+    if !AnalysisService.available() || !AnalysisService.persistence_enabled() { fail persistence_unavailable() }
+    let id = text_argument(args, "snapshot_id")?
+    if name == "analysis_replay" {
+        AnalysisService.replay(session.principal, project, id)?
+    } else {
+        AnalysisService.get_snapshot(session.principal, project, id)?
+    }
+}
+
+priv fn analysis_tool(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { Access, AnalysisService, AnalysisAgent, DashboardBridge } fails { dv.service_core.ServiceError } {
+    if name == "analysis_propose_dashboard" { return analysis_propose_dashboard(session, project, args)? }
+    if name == "analysis_query" {
+        return session.analysis_query(project, dv.semantic_authoring.member(args, "query"), optional_argument(args, "version_id")?)?
+    }
+    check_active(session)?
+    let _ = charge_and_authorize(session, project, .Read)?
+    match name {
+        "analysis_get_snapshot" | "analysis_replay" => stored_snapshot(session, project, name, args)?,
+        "analysis_context" => {
+            require_analysis()?
+            AnalysisService.context(session.principal, project, optional_argument(args, "version_id")?)?
+        }
+        "analysis_answer" => {
+            if !AnalysisAgent.available() { fail agent_unavailable() }
+            AnalysisAgent.answer(session.principal, project, text_argument(args, "question")?, optional_argument(args, "version_id")?)?
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn analysis_propose_dashboard(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Access, AnalysisService, DashboardBridge } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let title = bounded_argument(args, "title", 200)?
+    if contains_sensitive_text(title) { fail invalid() }
+    let _ = charge_and_authorize(session, project, .Author)?
+    require_analysis()?
+    let charged = already_charged(session)
+    let ready = AnalysisService.parse_query(dv.semantic_authoring.member(args, "query"))?
+    let planned = AnalysisService.plan_query(ready)?
+    if !DashboardBridge.available() { fail analysis_unavailable() }
+    let prepared = DashboardBridge.prepare(charged, dv.pycompat.strip(project), planned, title, optional_argument(args, "version_id")?)?
+    check_active(charged)?
+    let _ = authorize(charged, project, .Read)?
+    let snapshot = AnalysisService.run(ready, session.principal, project, .Some(prepared.version_id.clone()))?
+    if dv.semantic_authoring.list_len(snapshot, "rows") == 0 { fail invalid() }
+    AnalysisService.validate_snapshot(session.principal, snapshot)?
+    let proposal = DashboardBridge.submit(charged, prepared, snapshot)?
+    AnalysisService.validate_snapshot(session.principal, snapshot)?
+    let .Object { keys, values } = proposal else { fail invalid() }
+    let base = dv.semantic_authoring.Record.new()
+    base.put("snapshot", snapshot)
+    let out = base.finish()
+    for i in 0..keys.len() { out = dv.semantic_authoring.with_member(out, keys.get(i), values.get(i).clone()) }
+    out
+}

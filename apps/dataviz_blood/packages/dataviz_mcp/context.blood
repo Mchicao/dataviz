@@ -1,0 +1,162 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_PAGE_ITEMS: i64 = 100
+priv const COLLECTION_NAMES: str = "entities, relationships, metrics, parameters, filters, rls_intents"
+
+priv struct ContextPage {
+    section: str
+    entity: Option<str>
+    offset: u64
+    limit: u64
+}
+
+priv fn is_collection(name: str) -> bool {
+    match name {
+        "entities" | "relationships" | "metrics" | "parameters" | "filters" | "rls_intents" => true,
+        _ => false,
+    }
+}
+
+priv fn check_section(section: str, entity: Option<str>) fails { ToolFailure } {
+    if section == "fields" {
+        if (entity ?? "").is_empty() { fail invalid_argument("fields requires an entity name.") }
+        return ()
+    }
+    if entity.is_some() { fail invalid_argument("entity is only allowed for fields.") }
+    if section != "metadata" && !is_collection(section) {
+        fail invalid_argument("Unknown analysis context section. Use metadata, fields, $COLLECTION_NAMES.")
+    }
+}
+
+priv fn parse_page(args: std.json.Value, section: str, entity: Option<str>, versioned: bool) -> ContextPage fails { ToolFailure } {
+    check_section(section, entity)?
+    let offset = opt_int(args, "offset", 0)?
+    if offset < 0 || offset > 4294967295 { fail invalid_argument("offset must be between 0 and 4294967295.") }
+    if offset > 0 && !versioned { fail invalid_argument("A positive offset requires version_id.") }
+    let limit = opt_int(args, "limit", 10)?
+    if limit < 1 || limit > MAX_PAGE_ITEMS { fail invalid_argument("limit must be between 1 and $MAX_PAGE_ITEMS.") }
+    ContextPage { section: section.clone(), entity: entity.clone(), offset: offset.to_u64(), limit: limit.to_u64() }
+}
+
+priv fn collection_of(owner: std.json.Value, section: str) -> Vec<std.json.Value> fails { ToolFailure } {
+    if !has(owner, section) { return [] }
+    let held = member(owner, section)
+    if !held.is_array() { fail failure("MCP_INTERNAL_ERROR", "Malformed canonical collection.") }
+    items_of(held)
+}
+
+priv fn model_metadata(semantic: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    for key in keys_of(semantic) {
+        if !is_collection(key) { out.put(key, member(semantic, key)) }
+    }
+    out.finish()
+}
+
+priv fn section_items(page: ContextPage, semantic: std.json.Value) -> Vec<std.json.Value> fails { ToolFailure } {
+    if page.section == "metadata" { return [model_metadata(semantic)] }
+    if page.section != "fields" { return collection_of(semantic, page.section)? }
+    for entity in collection_of(semantic, "entities")? {
+        if !is_text(entity, "name", page.entity ?? "") { continue }
+        return collection_of(entity, "fields")?
+    }
+    fail failure("MCP_NOT_FOUND", "Entity is not available.")
+}
+
+priv fn without_fields(entity: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    if !entity.is_object() { fail failure("MCP_INTERNAL_ERROR", "Malformed canonical entity.") }
+    let out = Record.new()
+    for key in keys_of(entity) {
+        if key != "fields" { out.put(key, member(entity, key)) }
+    }
+    out.finish()
+}
+
+priv fn context_payload(page: ContextPage, head_id: str, total: u64, items: std.json.Value) -> std.json.Value {
+    let end = page.offset + items.len()
+    let out = Record.new()
+    out.put("version_id", text(head_id))
+    out.put("section", text(page.section))
+    out.put("entity", if page.entity is .Some(name) { text(name) } else { .Null })
+    out.put("offset", number(page.offset))
+    out.put("total", number(total))
+    out.put("next_offset", if end < total { number(end) } else { .Null })
+    out.put("items", items.clone())
+    out.finish()
+}
+
+priv fn without_expression(entry: std.json.Value) -> Option<std.json.Value> {
+    if !entry.is_object() || !has(entry, "expression") { return .None }
+    let out = Record.from_value(entry)
+    let _ = out.swap_remove("expression")
+    out.put("omitted", texts(["expression"]))
+    .Some(out.finish())
+}
+
+priv fn render_page(page: ContextPage, head_id: str, semantic: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let items = section_items(page, semantic)?
+    if page.offset > items.len() { fail invalid_argument("offset exceeds the number of items in the section.") }
+    let shown: Vec<std.json.Value> = []
+    for entry in page_slice(items, PageRange { offset: page.offset, limit: page.limit }) {
+        shown.push(if page.section == "entities" { without_fields(entry)? } else { entry.clone() })
+    }
+    let whole = context_payload(page, head_id, items.len(), list(shown))
+    if sdk_result_fits(whole) { return whole }
+    let kept: u64 = 0
+    let over = shown.len()
+    while kept + 1 < over {
+        let middle = kept + (over - kept) / 2
+        if sdk_result_fits(context_payload(page, head_id, items.len(), first_items(shown, middle))) {
+            kept = middle
+        } else {
+            over = middle
+        }
+    }
+    if kept > 0 { return context_payload(page, head_id, items.len(), first_items(shown, kept)) }
+    if shown.len() > 0 && without_expression(shown[0]) is .Some(summary) {
+        let reduced = context_payload(page, head_id, items.len(), list([summary]))
+        if sdk_result_fits(reduced) { return reduced }
+    }
+    fail failure(
+        "MCP_RESPONSE_TOO_LARGE",
+        "The analysis context page cannot fit its next complete item within the 64 KiB response budget.",
+    )
+}
+
+priv fn stale_context(head_id: str, paged: bool) -> ToolFailure {
+    if !paged { return invalid_argument("Analysis context requires the current canonical head version.") }
+    failure(
+        "MCP_STATE_CONFLICT",
+        "version_id is not the current head, which is $head_id. Restart at offset zero with that version.",
+    )
+}
+
+pub fn analysis_context(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let version = opt_nullable_id(args, "version_id")?
+    let section = opt_str(args, "section")?
+    let entity = opt_str(args, "entity")?
+    let page: Option<ContextPage> = .None
+    if section is .Some(name) {
+        page = .Some(parse_page(args, name, entity, version.is_some())?)
+    } else if entity.is_some() || has(args, "limit") || has(args, "offset") {
+        fail invalid_argument("entity, limit and offset require section.")
+    }
+    let head = require_head(authoring_state(token, project)?)?
+    let .Some(head_id) = text_member(head, "id") else { fail failure("MCP_INTERNAL_ERROR", "Missing head version id.") }
+    if version is .Some(expected) && expected != head_id { fail stale_context(head_id, page.is_some()) }
+    let semantic = member(head, "semantic")
+    if !semantic.is_object() { fail failure("MCP_INTERNAL_ERROR", "Missing semantic model.") }
+    if page is .Some(wanted) { return render_page(wanted, head_id, semantic)? }
+    let out = Record.new()
+    out.put("version_id", text(head_id))
+    out.put("semantic_model", semantic)
+    let payload = out.finish()
+    if !sdk_result_fits(payload) {
+        fail failure(
+            "MCP_RESPONSE_TOO_LARGE",
+            "The model exceeds the 64 KiB response budget. Select a section in analysis_context (metadata, fields, $COLLECTION_NAMES), then follow next_offset with the returned version_id.",
+        )
+    }
+    payload
+}

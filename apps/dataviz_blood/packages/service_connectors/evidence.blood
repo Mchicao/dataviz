@@ -1,0 +1,179 @@
+namespace dv.service_connectors
+
+@derive(Eq)
+pub struct CredentialRef {
+    pub value: str
+}
+
+priv fn is_credential_ref(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || !is_alphanumeric(value.byte(0)) { return false }
+    for i in 1..value.len() {
+        let b = value.byte(i)
+        if !is_word(b) && b != '/' { return false }
+    }
+    true
+}
+
+pub fn CredentialRef.new(value: str) -> CredentialRef fails { ContractError } {
+    if value.is_empty() { fail refused("CredentialRef.value is required") }
+    if !is_credential_ref(value) {
+        fail refused("CredentialRef.value must be an opaque identifier matching '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$$' (no whitespace, '=', ':' or '@'), got '$value'")
+    }
+    CredentialRef { value: value.clone() }
+}
+
+pub fn CredentialRef.to_value(reference: CredentialRef) -> std.json.Value {
+    let out = std.json.object()
+    out.push("value", json_text(reference.value))
+    out.finish()
+}
+
+@derive(Eq)
+pub struct EnterpriseBinding {
+    pub tenant_id: str
+    pub source_id: str
+    pub credential_ref: CredentialRef
+    pub allowed_principals: Vec<str>
+    pub scope: str
+    pub ttl_seconds: i64
+}
+
+pub fn EnterpriseBinding.new(
+    tenant_id: str,
+    source_id: str,
+    credential_ref: CredentialRef,
+    allowed_principals: Vec<str>,
+    scope: str,
+    ttl_seconds: i64 = 300,
+) -> EnterpriseBinding fails { ContractError } {
+    if tenant_id.is_empty() || source_id.is_empty() || scope.is_empty() {
+        fail refused("tenant, source and explicit scope are required")
+    }
+    if allowed_principals.is_empty() || allowed_principals.contains("") || ttl_seconds < 1 {
+        fail refused("explicit source authorization and freshness are required")
+    }
+    EnterpriseBinding {
+        tenant_id: tenant_id.clone(),
+        source_id: source_id.clone(),
+        credential_ref: credential_ref.clone(),
+        allowed_principals: allowed_principals.clone(),
+        scope: scope.clone(),
+        ttl_seconds,
+    }
+}
+
+@derive(Eq)
+pub struct EnterpriseReadContext {
+    pub tenant_id: str
+    pub principal_id: str
+    pub max_records: u64
+    pub max_pages: u64
+    pub timeout_seconds: f64
+    pub max_retries: u64
+}
+
+pub fn EnterpriseReadContext.new(
+    tenant_id: str,
+    principal_id: str,
+    max_records: u64 = 500,
+    max_pages: u64 = 10,
+    timeout_seconds: f64 = 30.0,
+    max_retries: u64 = 2,
+) -> EnterpriseReadContext fails { ContractError } {
+    if tenant_id.is_empty() || principal_id.is_empty() { fail refused("trusted identity is required") }
+    if max_records < 1 || max_records > 10000 || max_pages < 1 || max_pages > 100 {
+        fail refused("read budgets outside supported bounds")
+    }
+    if !std.f64.is_finite(timeout_seconds) || timeout_seconds <= 0.0 || timeout_seconds > 120.0 || max_retries > 3 {
+        fail refused("time/retry budgets outside supported bounds")
+    }
+    EnterpriseReadContext {
+        tenant_id: tenant_id.clone(),
+        principal_id: principal_id.clone(),
+        max_records,
+        max_pages,
+        timeout_seconds,
+        max_retries,
+    }
+}
+
+@derive(Eq)
+pub struct EnterpriseEvidence {
+    pub tenant_id: str
+    pub source_id: str
+    pub connector_id: str
+    pub record_id: str
+    pub kind: EvidenceKind
+    pub title: str
+    pub text: str
+    pub source_url: str
+    pub observed_at: std.time.Timestamp
+    pub source_updated_at: Option<str>
+    pub expires_at: std.time.Timestamp
+    pub allowed_principals: Vec<str>
+    pub scope: str
+    pub content_hash: str
+}
+
+pub struct EnterpriseReadResult {
+    pub records: Vec<EnterpriseEvidence>
+    pub complete: bool
+    pub stopped_reason: StoppedReason
+    pub pages_read: u64
+    pub warnings: Vec<str>
+}
+
+pub struct EvidenceInput {
+    pub record_id: str
+    pub kind: EvidenceKind
+    pub title: str
+    pub content: str
+    pub url: str
+    pub updated: Option<str>
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.text.to_hex(digest.to_vec())
+}
+
+pub fn build_evidence(
+    connector_id: str,
+    binding: EnterpriseBinding,
+    input: EvidenceInput,
+    observed: std.time.Timestamp,
+) -> EnterpriseEvidence fails { ConnectorInputError } {
+    if input.record_id.is_empty() { fail invalid_value("source record identity is required") }
+    let expires_at = expiry(observed, binding.ttl_seconds)?
+    let items = std.buf.new<std.json.Value>()
+    items.push(json_text(input.record_id))
+    items.push(json_text(input.title))
+    items.push(json_text(input.content))
+    items.push(match input.updated {
+        .Some(updated) => json_text(updated),
+        .None => .Null,
+    })
+    let encoded = python_json_dumps(.List { items }, false, false)?
+    EnterpriseEvidence {
+        tenant_id: binding.tenant_id.clone(),
+        source_id: binding.source_id.clone(),
+        connector_id: connector_id.clone(),
+        record_id: input.record_id.clone(),
+        kind: input.kind,
+        title: input.title.clone(),
+        text: input.content.clone(),
+        source_url: input.url.clone(),
+        observed_at: observed,
+        source_updated_at: input.updated.clone(),
+        expires_at,
+        allowed_principals: binding.allowed_principals.clone(),
+        scope: binding.scope.clone(),
+        content_hash: sha256_hex(encoded),
+    }
+}
+
+priv fn expiry(observed: std.time.Timestamp, ttl_seconds: i64) -> std.time.Timestamp fails { ConnectorInputError } {
+    let room = (std.i64.MAX - std.num.max<i64>(observed.ns, 0)) / 1000000000
+    if ttl_seconds > room { fail invalid_value("expiration timestamp overflow") }
+    std.time.Timestamp { ns: observed.ns + ttl_seconds * 1000000000 }
+}

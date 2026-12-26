@@ -1,0 +1,171 @@
+namespace dv.store_platform_check
+
+priv fn readable(seed: Seed, principal: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let out = ""
+    for number in 1..4 {
+        out.push(if dv.store_platform.can_read_version(seed.tenant, principal, "${seed.project}-v$number")? { "y" } else { "n" })
+    }
+    out
+}
+
+priv fn readers_only_reach_published_versions() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    insert_version(seed, "${seed.project}-v2", 2, "[]", .None)?
+    insert_version(seed, "${seed.project}-v3", 3, "[]", .None)?
+    grant(seed, "reader", "read")?
+    grant(seed, "author", "read")?
+    grant(seed, "author", "author")?
+    grant(seed, "reviewer", "read")?
+    grant(seed, "reviewer", "publish")?
+    expect(readable(seed, "reader")? == "nnn", "a reader sees no draft")?
+    publish(seed, 2)?
+    expect(readable(seed, "reader")? == "nyn", "a reader sees the published version")?
+    expect(readable(seed, "author")? == "yyy" && readable(seed, "reviewer")? == "yyy", "authors and reviewers see drafts")?
+    expect(readable(seed, "nobody")? == "nnn", "no grant, no version")?
+    expect(!dv.store_platform.can_read_drafts(seed.tenant, "reader", seed.project)?, "a reader cannot open drafts")?
+    expect(dv.store_platform.can_read_drafts(seed.tenant, "author", seed.project)?, "an author opens drafts")?
+    expect(dv.store_platform.can_read_drafts(seed.tenant, "reviewer", seed.project)?, "a reviewer opens drafts")?
+    let other = seed_canonical()?
+    grant_role(other, "author", "owner")?
+    expect(!dv.store_platform.can_read_version(seed.tenant, "outsider", seed.version)?, "an outsider reads nothing")?
+    expect(!dv.store_platform.can_read_version(other.tenant, "author", seed.version)?, "an owner of another tenant reads nothing")?
+    refused(try dv.store_platform.enqueue_job(job(seed, "import", "${seed.project}-v2")?), 409, "already populated or authored")?
+    let open = dv.store_platform.version_state(seed.tenant, "author", seed.version)?
+    let shut = dv.store_platform.version_state(seed.tenant, "outsider", seed.version)?
+    expect(open.readable && open.revision.is_some(), "a reader gets the revision with the access")?
+    expect(!shut.readable && shut.revision == open.revision, "the revision is known without access")?
+    for (tenant, version) in [(seed.tenant.clone(), "missing"), (other.tenant.clone(), seed.version.clone())] {
+        let absent = dv.store_platform.version_state(tenant, "author", version)?
+        expect(!absent.readable && absent.revision.is_none(), "an absent version has no revision")?
+    }
+    suspend(seed)?
+    expect(readable(seed, "author")? == "nnn", "a suspended tenant reads nothing")?
+    let paused = dv.store_platform.version_state(seed.tenant, "author", seed.version)?
+    expect(!paused.readable && paused.revision == open.revision, "a suspended tenant keeps its revision")?
+}
+
+priv fn access_and_request_quotas() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    expect(!dv.store_platform.can_read_version(seed.tenant, "reader", seed.version)?, "no access without a grant")?
+    dv.store_platform.upsert_role_assignment(seed.tenant, "reader", "version", seed.version, "viewer")?
+    expect(dv.store_platform.can_read_version(seed.tenant, "reader", seed.version)?, "a version grant opens it")?
+    expect(!dv.store_platform.can_run_version_jobs(seed.tenant, "reader", seed.project, seed.version)?, "a viewer cannot run jobs")?
+    dv.store_platform.delete_role_assignment(seed.tenant, "reader", "version", seed.version)?
+    expect(!dv.store_platform.can_read_version(seed.tenant, "reader", seed.version)?, "a removed grant closes it")?
+    grant_role(seed, "editor", "editor")?
+    expect(dv.store_platform.can_run_version_jobs(seed.tenant, "editor", seed.project, seed.version)?, "an editor runs jobs")?
+    expect(!dv.store_platform.can_run_version_jobs(seed.tenant, "editor", other.project, seed.version)?, "the project must match")?
+    expect(!dv.store_platform.can_run_version_jobs(other.tenant, "editor", seed.project, seed.version)?, "another tenant cannot run jobs")?
+    grant(seed, "writer", "write")?
+    expect(dv.store_platform.can_run_version_jobs(seed.tenant, "writer", seed.project, seed.version)?, "a write permission runs jobs")?
+    dv.store_platform.delete_permission_assignment(seed.tenant, "writer", "project", seed.project, "write")?
+    expect(!dv.store_platform.can_run_version_jobs(seed.tenant, "writer", seed.project, seed.version)?, "a removed permission stops jobs")?
+    grant(seed, "editor", "publish")?
+    let held = dv.store_platform.authorization_grants(seed.tenant, "editor", seed.tenant, .Some(seed.project.clone()), .None)?
+    expect(held.roles == ["editor"] && held.permissions == ["publish"], "grants of a project")?
+    let none = dv.store_platform.authorization_grants(seed.tenant, "editor", seed.tenant, .None, .None)?
+    expect(none.roles.is_empty() && none.permissions.is_empty(), "an organization scope excludes project grants")?
+    let everything = dv.store_platform.principal_identity_grants(seed.tenant, "editor")?
+    expect(everything.roles == ["editor"] && everything.permissions == ["publish"], "identity grants")?
+    expect(dv.store_platform.principal_identity_grants(other.tenant, "editor")?.roles.is_empty(), "grants stay in their tenant")?
+
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO api_quotas(tenant_id, requests_per_minute, requests_per_day) VALUES ($$1, 0, 5)",
+        [sql.text(seed.tenant)],
+    )?
+    refused(try dv.store_platform.consume_api_request(seed.tenant, "ana", 5), 429, "The day request quota for one user was exceeded.")?
+    dv.store_platform.consume_api_request(seed.tenant, "ana", 4)?
+    refused(try dv.store_platform.consume_api_request(seed.tenant, "ana", 1), 429, "The day request quota for one user was exceeded.")?
+    dv.store_platform.consume_api_request(seed.tenant, "luis", 1)?
+    refused(try dv.store_platform.consume_api_request(seed.tenant, "luis", 1), 429, "The day request quota was exceeded.")?
+    refused(try dv.store_platform.consume_api_request(seed.tenant, "ana", 0), 400, "positive integer")?
+    let minute = read_text(seed.tenant, "SELECT max(request_count)::text FROM api_usage WHERE tenant_id=$$1 AND bucket_kind='minute'", [sql.text(seed.tenant)])?
+    expect(minute == "5", "a refused request is not counted")?
+    dv.store_platform.consume_api_request(other.tenant, "ana", 90)?
+    dv.store_platform.consume_api_request(other.tenant, "luis", 30)?
+    refused(try dv.store_platform.consume_api_request(other.tenant, "ana", 121), 429, "The minute request quota was exceeded.")?
+    suspend(other)?
+    refused(try dv.store_platform.consume_api_request(other.tenant, "ana", 1), 403, "Tenant is suspended")?
+    refused(try dv.store_platform.consume_api_request("nobody", "ana", 1), 404, "")?
+}
+
+priv fn data_roles_belong_to_members() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    grant_role(seed, "human:author", "editor")?
+    refused(try dv.store_platform.change_data_role_members(seed.tenant, "human:author", seed.project, "West", ["ana"], []), 403, "Access denied")?
+    refused(try dv.store_platform.data_role_members(seed.tenant, "human:author", seed.project), 403, "Access denied")?
+    grant_role(seed, "owner", "owner")?
+    refused(try dv.store_platform.change_data_role_members(seed.tenant, "owner", seed.project, " West", ["ana"], []), 400, "Invalid role members.")?
+    refused(try dv.store_platform.change_data_role_members(other.tenant, "owner", seed.project, "West", ["ana"], []), 403, "Access denied")?
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "ana")?.is_empty(), "no roles yet")?
+    dv.store_platform.change_data_role_members(seed.tenant, "owner", seed.project, "West", ["ana", "bo"], [])?
+    let member: Vec<str> = ["data_role:West", "data_role_assigned:West"]
+    let assigned: Vec<str> = ["data_role_assigned:West"]
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "ana")? == member, "a member holds the role")?
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "cy")? == assigned, "others know the role is assigned")?
+    expect(dv.store_platform.data_roles(other.tenant, seed.project, "ana")?.is_empty(), "another tenant sees no role")?
+    dv.store_platform.change_data_role_members(seed.tenant, "owner", seed.project, "West", ["cy"], ["ana"])?
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "cy")? == member, "a new member holds the role")?
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "ana")? == assigned, "a removed member does not")?
+    let listed = dv.store_platform.data_role_members(seed.tenant, "owner", seed.project)?
+    expect(listed.len() == 1 && listed[0].role_name == "West" && listed[0].members == ["bo", "cy"], "members are listed in order")?
+    let crowd: Vec<str> = []
+    for i in 0..1000 { crowd.push("m$i") }
+    refused(try dv.store_platform.change_data_role_members(seed.tenant, "owner", seed.project, "West", crowd, []), 400, "Too many role members.")?
+    expect(dv.store_platform.data_role_members(seed.tenant, "owner", seed.project)?[0].members.len() == 2, "a refused change is rolled back")?
+    dv.store_platform.change_data_role_members(seed.tenant, "owner", seed.project, "West", [], ["bo", "cy"])?
+    expect(dv.store_platform.data_roles(seed.tenant, seed.project, "cy")?.is_empty(), "an empty role disappears")?
+}
+
+priv fn visible(tx: dv.store.Tenant, tenant_id: str) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<i64>("SELECT count(*) FROM versions WHERE tenant_id=$$1", [sql.text(tenant_id)])? ?? 0
+}
+
+priv const ADOPTED_TENANT: str = "SELECT current_setting('app.tenant_id', true)"
+
+priv fn single_reads_adopt_their_tenant() needs { sql.Db, dv.store_platform.Sessions } fails { dv.service_core.ServiceError } {
+    let session = dv.store_platform.Sessions.open() catch { e => fail dv.store.failed(e) }
+    defer dv.store_platform.Sessions.close(session)
+    for held in [Option<u64>.None, .Some(session)] {
+        provide { dv.store_platform.LeaseDb(held) } {
+            for tenant in ["first", "second"] {
+                expect(dv.store.read_scalar<str>(tenant, ADOPTED_TENANT, [])? == .Some(tenant.clone()), "a single read adopts its tenant")?
+                let left = sql.scalar_opt<str>(ADOPTED_TENANT, []) catch { e => fail dv.store.failed(e) }
+                expect((left ?? "").is_empty(), "no tenant stays on the connection")?
+                expect((try dv.store.read_scalar<i64>(tenant, "SELECT 1/0", [])).is_err(), "a failed read is reported")?
+                expect(dv.store.read_scalar<i64>(tenant, "SELECT 1::bigint", [])? == .Some(1), "a failed read leaves the connection usable")?
+            }
+        }
+    }
+}
+
+priv fn row_level_security_isolates_tenants() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let first = seed_canonical()?
+    let second = seed_canonical()?
+    let _ = change(
+        first.tenant,
+        "DO $$$$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'dataviz_store_rls_test') THEN CREATE ROLE dataviz_store_rls_test NOSUPERUSER NOBYPASSRLS; END IF; GRANT dataviz_store_rls_test TO CURRENT_USER; GRANT SELECT, INSERT ON versions, jobs, role_assignments, data_role_members TO dataviz_store_rls_test; END $$$$",
+        [],
+    )?
+    let pairs: [(str, str); 2] = [(first.tenant.clone(), second.tenant.clone()), (second.tenant.clone(), first.tenant.clone())]
+    for pair in pairs {
+        dv.store.tenant(pair.0, |mut tx: dv.store.Tenant| {
+            let _ = tx.exec("SET LOCAL ROLE dataviz_store_rls_test", [])?
+            expect(visible(tx, pair.0)? == 1, "a restricted role sees its own tenant")?
+            expect(visible(tx, pair.1)? == 0, "a restricted role sees no other tenant")?
+        })?
+        let crossing = try dv.store.tenant(pair.0, |mut tx: dv.store.Tenant| {
+            let _ = tx.exec("SET LOCAL ROLE dataviz_store_rls_test", [])?
+            let _ = tx.exec(
+                "INSERT INTO role_assignments(tenant_id,principal_id,scope,resource_id,role) VALUES ($$1,'intruder','organization',$$1,'owner')",
+                [sql.text(pair.1)],
+            )?
+        })
+        expect(crossing.is_err(), "a restricted role cannot write into another tenant")?
+    }
+    refused(try dv.store_platform.assert_restricted_runtime_login(), 500, "is not a restricted runtime login")?
+    expect(dv.store_platform.schema_version()? == .Some(32), "the schema version is known")?
+}

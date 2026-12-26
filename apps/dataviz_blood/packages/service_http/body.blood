@@ -1,0 +1,88 @@
+namespace dv.service_http
+
+pub const MAX_JSON_BODY_BYTES: u64 = 2097152
+priv const BODY_TIMEOUT_NS: u64 = 30000000000
+priv const MAX_SILENCE_NS: u64 = 30000000000
+
+@derive(Copy, Eq)
+pub enum BodyFault {
+    Timeout
+    Broken
+}
+
+pub service RequestBody {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault };
+}
+
+pub layer RequestBody.Empty: RequestBody {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 { 0 }
+}
+
+priv fn check_length(headers: Vec<Header>, limit: u64) fails { dv.service_core.ServiceError } {
+    let lengths = header_values(headers, "content-length")
+    if lengths.is_empty() { return () }
+    let .Some(text) = lengths[0] else { fail invalid("BAD_REQUEST") }
+    if lengths.len() > 1 || text.is_empty() || header_count(headers, "transfer-encoding") > 0 {
+        fail invalid("BAD_REQUEST")
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail invalid("BAD_REQUEST") }
+    }
+    let size = (try std.text.parse_u64(text)).ok()
+    if !(size is .Some(found) && found <= limit) { fail too_large() }
+}
+
+pub fn read_bounded_body(headers: Vec<Header>, limit: u64) -> std.bytes.Bytes
+    needs { RequestBody, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    check_length(headers, limit)?
+    let deadline = std.sys.Clock.now() + BODY_TIMEOUT_NS
+    let out = std.bytes.Bytes.new()
+    loop {
+        let got = try { RequestBody.read(mut out, limit - out.len() + 1, deadline)? } catch {
+            BodyFault.Timeout => fail error(408, "REQUEST_TIMEOUT"),
+            BodyFault.Broken => fail too_large(),
+        }
+        if out.len() > limit { fail too_large() }
+        if got == 0 { break () }
+    }
+    out
+}
+
+priv fn read_paced_body(headers: Vec<Header>, limit: u64, silence: u64, total: u64) -> std.bytes.Bytes
+    needs { RequestBody, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    check_length(headers, limit)?
+    let finish = std.sys.Clock.now() + total
+    let out = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= finish { fail error(408, "REQUEST_TIMEOUT") }
+        let got = try { RequestBody.read(mut out, limit - out.len() + 1, std.num.min(finish, now + silence))? } catch {
+            BodyFault.Timeout => fail error(408, "REQUEST_TIMEOUT"),
+            BodyFault.Broken => fail invalid("BAD_REQUEST"),
+        }
+        if out.len() > limit { fail too_large() }
+        if got == 0 { break () }
+    }
+    out
+}
+
+priv fn parse_json(bytes: [u8], code: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 96, max_nodes: 1500000, max_string: bytes.len(), max_number_len: 4300 }
+    let policy = dv.json.Policy {
+        big_int: .Reject("json_integer_out_of_range"),
+        negative_zero: .Integer,
+        non_finite: "json_non_finite",
+    }
+    dv.json.parse_with(bytes, limits, policy) catch { dv.json.ParseError { .. } => fail invalid(code) }
+}
+
+priv fn read_json(headers: Vec<Header>, limit: u64, code: str) -> std.json.Value
+    needs { RequestBody, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    parse_json(read_bounded_body(headers, limit)?.view_of(), code)?
+}
+
+priv fn checked_key(headers: Vec<Header>, code: str) -> str fails { dv.service_core.ServiceError } {
+    let key = trimmed(header_value(headers, "idempotency-key"))
+    if key.is_empty() || key.len() > 255 { fail invalid(code) }
+    key
+}

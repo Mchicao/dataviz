@@ -1,0 +1,132 @@
+namespace dv.parquet_writer
+
+priv const FIRST_SLOTS: u64 = 1024
+priv const MAX_PROBES: u64 = 256
+priv const LOW_HALF: u64 = 4294967295
+priv const MIX_A: u64 = 0x9e3779b97f4a7c15
+priv const MIX_B: u64 = 0xd6e8feb86659fd93
+
+struct Dictionary {
+    entries: std.bytes.Bytes
+    starts: Vec<u64>
+    count: u64
+    slots: Vec<u64>
+}
+
+@derive(Copy, Eq)
+enum Interned {
+    Known(u32)
+    Fresh(u32)
+    Crowded
+}
+
+@derive(Copy)
+priv enum Place {
+    Found(u32)
+    Vacant(u64)
+    Crowded
+}
+
+fn Dictionary.new() -> Dictionary {
+    Dictionary { entries: std.bytes.Bytes.new(), starts: [], count: 0, slots: Vec.filled<u64>(FIRST_SLOTS, 0) }
+}
+
+@overflow(wrap)
+priv fn mixed(hash: u64, word: u64) -> u64 {
+    let next = (hash ^ word) * MIX_A
+    (next ^ (next >> 32)) * MIX_B
+}
+
+priv fn tag_of(hash: u64) -> u64 { hash >> 32 }
+
+priv fn bytes_tag(value: [u8]) -> u64 {
+    let hash = mixed(MIX_B, value.len)
+    let at: u64 = 0
+    while at + 8 <= value.len {
+        hash = mixed(hash, std.bytes.load_u64_le(value, at))
+        at += 8
+    }
+    let rest: u64 = 0
+    let shift: u64 = 0
+    while at < value.len {
+        rest = rest | (value[at].to_u64() << shift)
+        shift += 8
+        at += 1
+    }
+    tag_of(mixed(hash, rest))
+}
+
+priv fn Dictionary.find(dictionary: Dictionary, tag: u64, same: u64 -> bool) -> Place {
+    let mask = dictionary.slots.len() - 1
+    for step in 0..MAX_PROBES {
+        let at = (tag + step) & mask
+        let slot = dictionary.slots[at]
+        if slot == 0 { return .Vacant(at) }
+        let index = (slot & LOW_HALF) - 1
+        if slot >> 32 == tag && same(index) { return .Found(index.to_u32()) }
+    }
+    .Crowded
+}
+
+priv fn Dictionary.grow(mut dictionary: Dictionary) {
+    let size = dictionary.slots.len() * 2
+    let slots = Vec.filled<u64>(size, 0)
+    for slot in dictionary.slots {
+        if slot == 0 { continue }
+        let at = (slot >> 32) & (size - 1)
+        while slots[at] != 0 { at = (at + 1) & (size - 1) }
+        slots[at] = slot
+    }
+    dictionary.slots = slots
+}
+
+priv fn Dictionary.claim(mut dictionary: Dictionary, slot: u64, tag: u64) -> Interned {
+    let index = dictionary.count
+    dictionary.count += 1
+    dictionary.slots[slot] = (tag << 32) | dictionary.count
+    if dictionary.count * 2 >= dictionary.slots.len() { dictionary.grow() }
+    .Fresh(index.to_u32())
+}
+
+fn Dictionary.word(mut dictionary: Dictionary, value: u64, narrow: bool) -> Interned {
+    let tag = tag_of(mixed(MIX_B, value))
+    let place = dictionary.find(tag, { index =>
+        if narrow {
+            std.bytes.load_u32_le(dictionary.entries.view_of(), index * 4).to_u64() == value
+        } else {
+            std.bytes.load_u64_le(dictionary.entries.view_of(), index * 8) == value
+        }
+    })
+    match place {
+        .Found(index) => .Known(index),
+        .Crowded => .Crowded,
+        .Vacant(slot) => {
+            push_word(mut dictionary.entries, value, narrow)
+            dictionary.claim(slot, tag)
+        }
+    }
+}
+
+priv fn Dictionary.entry(dictionary: Dictionary, index: u64, prefixed: bool) -> (u64, u64) {
+    let start = dictionary.starts[index]
+    if index + 1 == dictionary.count { return (start, dictionary.entries.len()) }
+    (start, dictionary.starts[index + 1] - (if prefixed { 4u64 } else { 0u64 }))
+}
+
+fn Dictionary.raw(mut dictionary: Dictionary, value: [u8], prefixed: bool) -> Interned {
+    let tag = bytes_tag(value)
+    let place = dictionary.find(tag, { index =>
+        let (start, end) = dictionary.entry(index, prefixed)
+        end - start == value.len && std.slice.eq(dictionary.entries.view_range(start, end), value)
+    })
+    match place {
+        .Found(index) => .Known(index),
+        .Crowded => .Crowded,
+        .Vacant(slot) => {
+            if prefixed { dictionary.entries.push_u32_le(value.len.to_u32()) }
+            dictionary.starts.push(dictionary.entries.len())
+            dictionary.entries.push_bytes(value)
+            dictionary.claim(slot, tag)
+        }
+    }
+}

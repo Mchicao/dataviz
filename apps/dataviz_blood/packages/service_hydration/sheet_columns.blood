@@ -1,0 +1,197 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+priv enum InferredKind {
+    Null
+    Bool
+    Int64
+    Float64
+    TimestampMicros
+    Utf8
+}
+
+priv struct RowSpan {
+    from: u64
+    to: u64
+}
+
+priv struct CellMix {
+    has_null: bool = false
+    has_bool: bool = false
+    has_number: bool = false
+    all_whole: bool = true
+    has_moment: bool = false
+    has_text: bool = false
+}
+
+priv fn is_exact_i64(value: f64) -> bool {
+    std.f64.is_finite(value) && value.trunc() == value && value >= -9223372036854775808.0 && value < 9223372036854775808.0
+}
+
+priv fn scan_column(sheet: Sheet, rows: RowSpan, column: u64, errors_as_null: bool) -> CellMix {
+    let mix = CellMix {}
+    for row in rows.from..rows.to {
+        match sheet.cell(row, column) {
+            .Empty => mix.has_null = true
+            .Fault { .. } => if errors_as_null { mix.has_null = true } else { mix.has_text = true }
+            .Bool { .. } => mix.has_bool = true
+            .Int { .. } => mix.has_number = true
+            .Float { value } => {
+                if std.f64.is_nan(value) {
+                    mix.has_null = true
+                } else {
+                    mix.has_number = true
+                    if !is_exact_i64(value) { mix.all_whole = false }
+                }
+            }
+            .Moment { .. } => mix.has_moment = true
+            .IsoMoment { value } => if iso_micros(value).is_some() { mix.has_moment = true } else { mix.has_text = true }
+            .Text { .. } => mix.has_text = true
+        }
+    }
+    mix
+}
+
+priv fn infer_pandas_kind(sheet: Sheet, rows: RowSpan, column: u64) -> InferredKind {
+    let mix = scan_column(sheet, rows, column, true)
+    if mix.has_text { return .Utf8 }
+    if mix.has_moment && !mix.has_number && !mix.has_bool { return .TimestampMicros }
+    if mix.has_bool && !mix.has_number && !mix.has_moment { return if mix.has_null { .Float64 } else { .Bool } }
+    if mix.has_number && !mix.has_moment && !mix.has_bool { return if !mix.has_null && mix.all_whole { .Int64 } else { .Float64 } }
+    if !mix.has_number && !mix.has_moment && !mix.has_bool { return .Null }
+    .Utf8
+}
+
+priv fn infer_column_kind(sheet: Sheet, rows: RowSpan, column: u64) -> InferredKind {
+    let mix = scan_column(sheet, rows, column, false)
+    if mix.has_text { return .Utf8 }
+    if mix.has_moment && !mix.has_number && !mix.has_bool { return .TimestampMicros }
+    if mix.has_bool && !mix.has_number && !mix.has_moment { return .Bool }
+    if mix.has_number && !mix.has_moment && !mix.has_bool { return if mix.all_whole { .Int64 } else { .Float64 } }
+    .Utf8
+}
+
+priv fn empty_column(kind: InferredKind) -> ColumnData {
+    match kind {
+        .Null => .Null { rows: 0 }
+        .Bool => .Bool { values: [] }
+        .Int64 => .Int64 { values: [] }
+        .Float64 => .Float64 { values: [] }
+        .TimestampMicros => .TimestampMicros { values: [] }
+        .Utf8 => .Utf8 { values: [] }
+    }
+}
+
+@derive(Eq)
+pub struct ExcelConnectorError {
+    pub message: str
+}
+
+pub fn ExcelConnectorError.new(message: str) -> ExcelConnectorError { ExcelConnectorError { message: message.clone() } }
+
+pub fn ExcelConnectorError.service(e: ExcelConnectorError) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(e.message, 400, "EXCEL_CONNECTOR_ERROR")
+}
+
+priv fn unstable(expected: str, cell: Cell) -> ExcelConnectorError {
+    ExcelConnectorError.new("cannot cast sheet values to a stable schema: expected $expected, got ${cell_shown(cell)}")
+}
+
+priv fn present(cell: Cell, errors_as_null: bool) -> bool {
+    match cell {
+        .Empty => false
+        .Fault { .. } => !errors_as_null
+        _ => true
+    }
+}
+
+priv fn cell_bool(cell: Cell) -> Option<bool> fails { ExcelConnectorError } {
+    match cell {
+        .Bool { value } => .Some(value)
+        _ => fail unstable("bool", cell)
+    }
+}
+
+priv fn cell_whole(cell: Cell) -> Option<i64> fails { ExcelConnectorError } {
+    if cell is .Int { value } { return .Some(value) }
+    if cell is .Float { value } && is_exact_i64(value) { return .Some(value.to_i64()) }
+    fail unstable("int", cell)
+}
+
+priv fn cell_real(cell: Cell, bools: bool) -> Option<f64> fails { ExcelConnectorError } {
+    if cell is .Bool { value } && bools { return .Some(if value { 1.0 } else { 0.0 }) }
+    match cell {
+        .Int { value } => .Some(value.to_f64())
+        .Float { value } => if std.f64.is_nan(value) { .None } else { .Some(value) }
+        _ => fail unstable("float", cell)
+    }
+}
+
+priv fn cell_micros(cell: Cell) -> Option<i64> fails { ExcelConnectorError } {
+    match cell {
+        .Moment { value, from_1904 } => serial_micros(value, from_1904)
+        .IsoMoment { value } => iso_micros(value)
+        _ => fail unstable("datetime", cell)
+    }
+}
+
+priv fn build_column(sheet: Sheet, rows: RowSpan, column: u64, kind: InferredKind, errors_as_null: bool) -> ColumnData fails { ExcelConnectorError } {
+    let bools: Vec<Option<bool>> = []
+    let wholes: Vec<Option<i64>> = []
+    let reals: Vec<Option<f64>> = []
+    let texts: Vec<Option<str>> = []
+    if kind == InferredKind.Null { return .Null { rows: rows.to - rows.from } }
+    for row in rows.from..rows.to {
+        let cell = sheet.cell(row, column)
+        let filled = present(cell, errors_as_null)
+        match kind {
+            .Bool => bools.push(if filled { cell_bool(cell)? } else { Option<bool>.None })
+            .Int64 => wholes.push(if filled { cell_whole(cell)? } else { Option<i64>.None })
+            .TimestampMicros => wholes.push(if filled { cell_micros(cell)? } else { Option<i64>.None })
+            .Float64 => reals.push(if filled { cell_real(cell, errors_as_null)? } else { Option<f64>.None })
+            .Utf8 | .Null => texts.push(if filled { Option<str>.Some(cell_text(cell)) } else { Option<str>.None })
+        }
+    }
+    match kind {
+        .Null => .Null { rows: rows.to - rows.from }
+        .Bool => .Bool { values: bools }
+        .Int64 => .Int64 { values: wholes }
+        .TimestampMicros => .TimestampMicros { values: wholes }
+        .Float64 => .Float64 { values: reals }
+        .Utf8 => .Utf8 { values: texts }
+    }
+}
+
+priv fn cell_text(cell: Cell) -> str {
+    match cell {
+        .Empty => ""
+        .Text { value } | .IsoMoment { value } | .Fault { value } => value.clone()
+        .Int { value } => "$value"
+        .Float { value } => if is_exact_i64(value) { "${value.to_i64()}" } else { dv.pycompat.float_repr(value) }
+        .Bool { value } => if value { "True" } else { "False" }
+        .Moment { value, from_1904 } => if serial_micros(value, from_1904) is .Some(micros) { moment_text(micros) } else { plain_float(value) }
+    }
+}
+
+priv fn pandas_headers(sheet: Sheet) -> Vec<str> {
+    let out: Vec<str> = []
+    if sheet.rows == 0 { return out }
+    let bases: Vec<str> = []
+    let reserved = std.BTreeSet.new<str>()
+    for column in 0..sheet.columns {
+        let cell = sheet.cell(0, column)
+        let base = if cell is .Empty { "Unnamed: $column" } else { cell_text(cell) }
+        reserved.insert(base.clone())
+        bases.push(base)
+    }
+    let seen = std.BTreeMap.new<str, u64>()
+    for base in bases {
+        let count = seen.get_cloned(base) ?? 0
+        if count > 0 { while reserved.contains("$base.$count") { count += 1 } }
+        out.push(if count == 0 { base.clone() } else { "$base.$count" })
+        seen.insert(base.clone(), count + 1)
+    }
+    out
+}
+
+priv fn data_rows(sheet: Sheet) -> RowSpan { RowSpan { from: std.num.min(sheet.rows, 1), to: sheet.rows } }

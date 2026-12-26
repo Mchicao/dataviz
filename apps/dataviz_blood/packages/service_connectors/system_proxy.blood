@@ -1,0 +1,290 @@
+namespace dv.service_connectors
+
+priv const FIRST_DETOUR: u32 = 4194304001
+priv const MAX_TUNNEL_HEAD: u64 = 8192
+priv const TLS_HANDSHAKE_RECORD: u8 = 0x16
+
+priv struct Detour {
+    host: str
+    address: std.sys.Ipv4Addr
+}
+
+@derive(Copy)
+priv enum Stage { Fresh, Answering, Open }
+
+priv struct ProxiedLine {
+    host: str
+    port: u16
+    authorization: str
+    stage: Stage
+    tunneled: bool
+    waiting: std.bytes.Bytes
+    reply: std.bytes.Bytes
+    cover: Option<Cover> = .None
+}
+
+priv struct DetourBook {
+    held: Vec<Detour>
+    next: u64
+    lines: std.BTreeMap<i32, ProxiedLine>
+}
+
+priv enum Sending {
+    Pass
+    Held { count: u64 }
+    Lead { bytes: std.bytes.Bytes, count: u64 }
+}
+
+priv enum Answer {
+    More
+    Opened { waiting: std.bytes.Bytes }
+    Refused
+}
+
+priv fn detour_for(mut book: DetourBook, host: str, address: std.sys.Ipv4Addr) -> std.sys.Ipv4Addr {
+    for i in 0..book.held.len() {
+        if book.held[i].host == host && book.held[i].address == address { return std.sys.Ipv4Addr.from_bits(FIRST_DETOUR + i.to_u32()) }
+    }
+    let slot = book.next
+    let detour = Detour { host: host.clone(), address }
+    if slot < book.held.len() { book.held[slot] = detour } else { book.held.push(detour) }
+    book.next = (slot + 1) % MAX_ALIASES
+    std.sys.Ipv4Addr.from_bits(FIRST_DETOUR + slot.to_u32())
+}
+
+priv fn detour_at(book: DetourBook, address: std.sys.SocketAddr) -> Option<Detour> {
+    let .V4 { ip, .. } = address else { return .None }
+    let bits = ip.bits()
+    if bits < FIRST_DETOUR || (bits - FIRST_DETOUR).to_u64() >= book.held.len() { return .None }
+    .Some(book.held[(bits - FIRST_DETOUR).to_u64()].clone())
+}
+
+priv fn proxy_failure(what: str) -> std.sys.IoError { std.sys.io_of(std.os.ECONNREFUSED, what) }
+
+priv fn authorization_line(line: ProxiedLine) -> str { if line.authorization.is_empty() { "" } else { "Proxy-Authorization: ${line.authorization}\r\n" } }
+
+priv fn tunnel_request(line: ProxiedLine) -> std.bytes.Bytes {
+    let place = authority_of(line.host, line.port)
+    let out = std.bytes.Bytes.new()
+    out.push_str("CONNECT $place HTTP/1.1\r\nHost: $place\r\n${authorization_line(line)}\r\n")
+    out
+}
+
+priv fn absolute_request(line: ProxiedLine, data: [u8]) -> Option<(std.bytes.Bytes, u64)> {
+    let end = std.bytes.find(data, 0, data.len(), b"\r\n")
+    let space = std.bytes.find(data, 0, data.len(), b" /")
+    if end >= data.len() || space >= end { return .None }
+    let place = authority_of(line.host, line.port)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..space + 1])
+    out.push_str("http://${if line.port == 80 { place[..place.len() - 3].clone() } else { place }}")
+    out.push_bytes(data[space + 1..end + 2])
+    out.push_str(authorization_line(line))
+    .Some((out, end + 2))
+}
+
+priv fn begin_sending(mut line: ProxiedLine, data: [u8]) -> Sending {
+    if data.is_empty() || line.stage is .Open { return .Pass }
+    if line.stage is .Answering {
+        line.waiting.push_bytes(data)
+        return .Held { count: data.len() }
+    }
+    if data[0] == TLS_HANDSHAKE_RECORD {
+        line.stage = .Answering
+        line.tunneled = true
+        line.waiting.push_bytes(data)
+        return .Lead { bytes: tunnel_request(line), count: data.len() }
+    }
+    line.stage = .Open
+    let .Some((bytes, count)) = absolute_request(line, data) else { return .Pass }
+    .Lead { bytes, count }
+}
+
+priv fn accepts_tunnel(head: [u8]) -> bool {
+    if head.len() < 13 { return false }
+    let start = std.text.from_utf8_lossy(head[0..12])
+    (start == "HTTP/1.1 200" || start == "HTTP/1.0 200") && (head[12] == ' ' || head[12] == '\r')
+}
+
+priv fn read_answer(mut line: ProxiedLine, bytes: [u8]) -> Answer {
+    line.reply.push_bytes(bytes)
+    let head = line.reply.view_of()
+    if std.bytes.find(head, 0, head.len(), b"\r\n\r\n") >= head.len() { return if head.len() >= MAX_TUNNEL_HEAD { .Refused } else { .More } }
+    if !accepts_tunnel(head) { return .Refused }
+    line.stage = .Open
+    .Opened { waiting: std.mem.replace<std.bytes.Bytes>(mut line.waiting, std.bytes.Bytes.new()) }
+}
+
+priv fn DetourBook.sending(mut book: DetourBook, raw: i32, data: [u8]) -> Sending {
+    let .Some(line) = book.lines.remove(raw) else { return .Pass }
+    let out = begin_sending(mut line, data)
+    book.lines.insert(raw, line)
+    out
+}
+
+priv fn DetourBook.take_covered(mut book: DetourBook, raw: i32) -> Option<ProxiedLine> {
+    let .Some(line) = book.lines.remove(raw) else { return .None }
+    if line.cover.is_some() { return .Some(line) }
+    book.lines.insert(raw, line)
+    .None
+}
+
+priv fn DetourBook.answered(mut book: DetourBook, raw: i32, bytes: [u8]) -> Answer {
+    let .Some(line) = book.lines.remove(raw) else { return .Refused }
+    let out = read_answer(mut line, bytes)
+    book.lines.insert(raw, line)
+    out
+}
+
+priv fn DetourBook.is_answering(mut book: DetourBook, raw: i32) -> bool {
+    let .Some(line) = book.lines.remove(raw) else { return false }
+    let answering = line.stage is .Answering
+    if line.stage is .Open && !line.tunneled { line.stage = .Fresh }
+    book.lines.insert(raw, line)
+    answering
+}
+
+priv fn dialed_raw(started: std.os.TcpConnectStart) -> i32 {
+    match started {
+        .Connected { fd } | .InProgress { fd } => fd.borrow().raw_fd(),
+    }
+}
+
+priv fn write_whole(fd: std.os.Fd, bytes: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sent = std.sys.Net.send_from(fd, bytes, 0) catch { _ => fail proxy_failure("proxy request") }
+    if sent != bytes.len() { fail proxy_failure("proxy request") }
+}
+
+pub layer SystemProxy(rules: ProxyRules, secure: bool): http.HostLookup, std.sys.Net needs { http.HostLookup, std.sys.Net, std.sys.Poll, ProxyTls } {
+    let book: std.sync.Mutex<DetourBook> = std.sync.Mutex.new<DetourBook>(DetourBook { held: [], next: 0, lines: std.BTreeMap.new<i32, ProxiedLine>() })
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let .Some(proxy) = rules.route(secure, host) else { return http.HostLookup.resolve(host)? }
+        let found = http.HostLookup.resolve(proxy.host)?
+        let target = bare_host(host)
+        let out: Vec<str> = []
+        for text in found {
+            if read_address(text) is .Some(address) && address is .V4(narrow) {
+                out.push(book.with(|mut known: DetourBook| -> std.sys.Ipv4Addr { detour_for(mut known, target, narrow) }).text())
+            }
+        }
+        if out.is_empty() { fail http.FetchError.NoAddress { host: proxy.host.clone() } }
+        out
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let known: Option<Detour> = book.with(|mut held: DetourBook| -> Option<Detour> { detour_at(held, addr) })
+        let .Some(detour) = known else { return std.sys.Net.connect_start(addr)? }
+        let .Some(proxy) = rules.route(secure, detour.host) else { fail proxy_failure("proxy route") }
+        let cover: Option<Cover> = match proxy.scheme {
+            "http" => .None,
+            "https" => .Some(new_cover(proxy.host, rules.roots)?),
+            _ => fail proxy_failure("unsupported proxy scheme"),
+        }
+        let started = std.sys.Net.connect_start(.V4 { ip: detour.address, port: proxy.port }) catch {
+            problem => {
+                if cover is .Some(unused) { ProxyTls.stop(unused.session) }
+                fail problem
+            }
+        }
+        let line = ProxiedLine {
+            host: detour.host, port: addr.port(), authorization: proxy.authorization, stage: .Fresh, tunneled: false,
+            waiting: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), cover,
+        }
+        let raw = dialed_raw(started)
+        book.with({ mut held => held.lines.insert(raw, line) })
+        started
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let covered: Option<ProxiedLine> = book.with(|mut held: DetourBook| -> Option<ProxiedLine> { held.take_covered(raw) })
+        if covered is .Some(line) {
+            let sent: Result<u64, std.sys.IoError> = try send_covered(fd, mut line, tx.view_of()[from..tx.len()])
+            book.with({ mut held => held.lines.insert(raw, line) })
+            return sent?
+        }
+        let step: Sending = book.with(|mut held: DetourBook| -> Sending { held.sending(raw, tx.view_of()[from..tx.len()]) })
+        match step {
+            .Pass => std.sys.Net.send_from(fd, tx, from)?,
+            .Held { count } => count,
+            .Lead { bytes, count } => {
+                write_whole(fd, bytes)?
+                count
+            }
+        }
+    }
+
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let covered: Option<ProxiedLine> = book.with(|mut held: DetourBook| -> Option<ProxiedLine> { held.take_covered(raw) })
+        if covered is .Some(line) {
+            let sent: Result<u64, std.sys.IoError> = try send_covered(fd, mut line, if a.is_empty() { b } else { a })
+            book.with({ mut held => held.lines.insert(raw, line) })
+            return sent?
+        }
+        let step: Sending = book.with(|mut held: DetourBook| -> Sending { held.sending(raw, if a.is_empty() { b } else { a }) })
+        match step {
+            .Pass => std.sys.Net.send_vectored2(fd, a, b)?,
+            .Held { count } => count,
+            .Lead { bytes, count } => {
+                write_whole(fd, bytes)?
+                count
+            }
+        }
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let covered: Option<ProxiedLine> = book.with(|mut held: DetourBook| -> Option<ProxiedLine> { held.take_covered(raw) })
+        if covered is .Some(line) {
+            let count: Result<u64, std.sys.IoError> = try receive_covered(fd, mut line, mut into, max_bytes)
+            book.with({ mut held => held.lines.insert(raw, line) })
+            return count?
+        }
+        let answering: bool = book.with(|mut held: DetourBook| -> bool { held.is_answering(raw) })
+        if !answering { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        let received = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut received, MAX_TUNNEL_HEAD)? == 0 { fail proxy_failure("proxy closed the connection") }
+        let answer: Answer = book.with(|mut held: DetourBook| -> Answer { held.answered(raw, received.view_of()) })
+        match answer {
+            .Refused => fail proxy_failure("proxy refused the tunnel"),
+            .More => {}
+            .Opened { waiting } => write_whole(fd, waiting)?,
+        }
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let covered: Option<ProxiedLine> = book.with(|mut held: DetourBook| -> Option<ProxiedLine> { held.lines.remove(raw) })
+        if covered is .Some(line) && line.cover is .Some(cover) { ProxyTls.stop(cover.session) }
+        std.sys.Net.close(move fd)?
+    }
+
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let known: Option<Detour> = book.with(|mut held: DetourBook| -> Option<Detour> { detour_at(held, addr) })
+        if known.is_some() { fail proxy_failure("proxied connections do not block") }
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { std.sys.Net.local_addrs()? }
+    fn join_multicast_v4(fd: std.os.Fd, multiaddr: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr) fails { std.sys.IoError } { std.sys.Net.join_multicast_v4(fd, multiaddr, interface)? }
+    fn set_mark(fd: std.os.Fd, mark: u32) fails { std.sys.IoError } { std.sys.Net.set_mark(fd, mark)? }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.connect_fd(fd, addr)? }
+}

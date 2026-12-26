@@ -1,0 +1,144 @@
+namespace dv.dax_parser.event_columns
+
+priv const EXPRESSION_BYTES: u64 = 4096
+priv const TOKENS: u64 = 100
+priv const FORMAT_SHAPE: [str; 6] = ["FORMAT", "(", "[]", ",", "?", ")"]
+priv const LOOKUP_SHAPE: [str; 8] = ["LOOKUPVALUE", "(", "[]", ",", "[]", ",", "[]", ")"]
+priv const PATH_SHAPE: [str; 6] = ["PATH", "(", "[]", ",", "[]", ")"]
+priv const LENGTH_SHAPE: [str; 4] = ["PATHLENGTH", "(", "[]", ")"]
+priv const ITEM_SHAPE: [str; 8] = ["PATHITEM", "(", "[]", ",", "?", ",", "INTEGER", ")"]
+priv const MILLIS_SHAPE: [str; 3] = ["[]", "*", "86400000"]
+priv const DURATION_SHAPE: [str; 19] = ["IF", "(", "ISBLANK", "(", "[]", ")", ",", "BLANK", "(", ")", ",", "(", "[]", "-", "[]", ")", "*", "86400000", ")"]
+priv const RANK_SHAPE: [str; 16] = ["RANKX", "(", "?", ",", "[]", "&", "[]", ",", "[]", "&", "[]", ",", "ASC", ",", "DENSE", ")"]
+priv const MINIMUM_SHAPE: [str; 26] = ["VAR", "?", "=", "[]", "RETURN", "[]", "-", "CALCULATE", "(", "MIN", "(", "[]", ")", ",", "FILTER", "(", "ALL", "(", "?", ")", ",", "[]", "=", "?", ")", ")"]
+priv const LABEL_SHAPE: [str; 28] = ["VAR", "?", "=", "UNICHAR", "(", "160", ")", "VAR", "?", "=", "REPT", "(", "?", ",", "[]", "*", "4", ")", "RETURN", "[]", "&", "?", "&", "[]", "&", "\": \"", "&", "[]"]
+
+@derive(Copy, Eq)
+priv enum Op {
+    Format { width: u64 }
+    Lookup
+    Path
+    Length
+    Item { index: u64 }
+    Millis
+    Duration
+    DenseRank
+    SinceMin
+    Label
+}
+
+priv struct Plan {
+    op: Op
+    inputs: Vec<u64>
+}
+
+priv struct Shape {
+    parts: Vec<str>
+    args: Vec<u64>
+}
+
+priv fn token_end(text: str, at: u64) -> Option<u64> {
+    let byte = text.byte(at)
+    if dv.dax_parser.chars.has_at(text, at, "//") { return .Some(dv.dax_parser.tokens.line_end(text, at)) }
+    if byte == '[' { return dv.dax_parser.tokens.plain_end(text, at, ']', true) }
+    if byte == '\'' { return dv.dax_parser.tokens.plain_end(text, at, '\'', true) }
+    if byte == '"' { return dv.dax_parser.tokens.plain_end(text, at, '"', false) }
+    if dv.dax_parser.tokens.starts_word(byte) { return .Some(dv.dax_parser.tokens.word_end(text, at)) }
+    if dv.dax_parser.tokens.is_digit(byte) { return .Some(dv.dax_parser.tokens.digits_end(text, at)) }
+    if dv.dax_parser.tokens.is_symbol(byte, "(),&=*-") { .Some(at + 1) } else { .None }
+}
+
+priv fn tokenize(source: str) -> Vec<str> fails { Unsupported } {
+    let tokens: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        at = dv.dax_parser.chars.trim_start_at(source, at)
+        if at >= source.len() { return tokens }
+        let .Some(end) = token_end(source, at) else { fail Unsupported {} }
+        if tokens.len() >= TOKENS { fail Unsupported {} }
+        let token: str = source[at..end].clone()
+        at = end
+        if !token.starts_with("//") { tokens.push(token) }
+    }
+}
+
+priv fn is_variable(token: str) -> bool { token.starts_with("_") && token.len() > 1 }
+
+priv fn is_table(token: str, table: str) -> bool { (dv.dax_parser.chars.enclosed(token, "'", "'") ?? token) == table }
+
+priv fn shape_of(tokens: Vec<str>, table: str, names: std.BTreeMap<str, u64>) -> Shape fails { Unsupported } {
+    let shape = Shape { parts: [], args: [] }
+    let at: u64 = 0
+    while at < tokens.len() {
+        if is_table(tokens[at], table) && at + 1 < tokens.len() && tokens[at + 1].starts_with("[") { at += 1 }
+        if dv.dax_parser.chars.enclosed(tokens[at], "[", "]") is .Some(name) {
+            let .Some(index) = names.get_cloned(name) else { fail Unsupported {} }
+            shape.args.push(index)
+            shape.parts.push("[]")
+        } else {
+            shape.parts.push(tokens[at].clone())
+        }
+        at += 1
+    }
+    shape
+}
+
+priv fn holes(parts: Vec<str>, pattern: [str]) -> Option<Vec<str>> {
+    if parts.len() != pattern.len() { return .None }
+    let found: Vec<str> = []
+    for i in 0..parts.len() {
+        if pattern[i] == "?" {
+            found.push(parts[i].clone())
+        } else if parts[i] != pattern[i] {
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+priv fn format_op(mask: str) -> Op fails { Unsupported } {
+    let .Some(zeros) = dv.dax_parser.chars.enclosed(mask, "\"", "\"") else { fail Unsupported {} }
+    if zeros.is_empty() || zeros.len() > 18 { fail Unsupported {} }
+    for i in 0..zeros.len() { if zeros.byte(i) != '0' { fail Unsupported {} } }
+    .Format(zeros.len())
+}
+
+priv fn item_op(position: str) -> Op fails { Unsupported } {
+    if position.is_empty() || dv.dax_parser.tokens.digits_end(position, 0) != position.len() { fail Unsupported {} }
+    let found: Option<u64> = try std.num.parse_u64(position)
+    let .Some(place) = found else { fail Unsupported {} }
+    if place == 0 { fail Unsupported {} }
+    .Item(place - 1)
+}
+
+priv fn plan_of(shape: Shape, table: str) -> Plan fails { Unsupported } {
+    let args = shape.args.clone()
+    if holes(shape.parts, FORMAT_SHAPE) is .Some(found) { return Plan { op: format_op(found[0])?, inputs: args } }
+    if holes(shape.parts, LOOKUP_SHAPE).is_some() { return Plan { op: .Lookup, inputs: args } }
+    if holes(shape.parts, PATH_SHAPE).is_some() { return Plan { op: .Path, inputs: args } }
+    if holes(shape.parts, LENGTH_SHAPE).is_some() { return Plan { op: .Length, inputs: args } }
+    if holes(shape.parts, ITEM_SHAPE) is .Some(found) { return Plan { op: item_op(found[0])?, inputs: args } }
+    if holes(shape.parts, MILLIS_SHAPE).is_some() { return Plan { op: .Millis, inputs: args } }
+    if holes(shape.parts, DURATION_SHAPE).is_some() && args[0] == args[1] {
+        return Plan { op: .Duration, inputs: [args[1], args[2]] }
+    }
+    if holes(shape.parts, RANK_SHAPE) is .Some(found) && is_table(found[0], table) && args[0] == args[2] && args[1] == args[3] {
+        return Plan { op: .DenseRank, inputs: [args[0], args[1]] }
+    }
+    if holes(shape.parts, MINIMUM_SHAPE) is .Some(found) && is_table(found[1], table) && is_variable(found[0]) && found[0] == found[2]
+        && args[0] == args[3] && args[1] == args[2] {
+        return Plan { op: .SinceMin, inputs: [args[0], args[1]] }
+    }
+    if holes(shape.parts, LABEL_SHAPE) is .Some(found) && is_variable(found[0]) && is_variable(found[1]) && found[0] != found[1]
+        && found[0] == found[2] && found[1] == found[3] {
+        return Plan { op: .Label, inputs: args }
+    }
+    fail Unsupported {}
+}
+
+priv fn parse(expression: str, table: str, names: std.BTreeMap<str, u64>) -> Plan fails { Unsupported } {
+    if expression.len() > EXPRESSION_BYTES { fail Unsupported {} }
+    let wanted = std.text.ascii_upper_str(table)
+    let tokens = tokenize(std.text.ascii_upper_str(expression))?
+    plan_of(shape_of(tokens, wanted, names)?, wanted)?
+}

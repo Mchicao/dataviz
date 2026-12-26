@@ -1,6 +1,7 @@
 import { CANONICAL_CONTRACT, validateCanonicalExpression } from '../types';
 import type { DataType, Entity, Expression, Field, Metric, Operation, SemanticModel } from '../types';
 import { materialize } from '../operations';
+import { tr } from '../../uiText';
 
 
 const EXPRESSION_CONTRACT = CANONICAL_CONTRACT.semantic.expression;
@@ -9,7 +10,7 @@ const SCALAR_FUNCS: readonly string[] = EXPRESSION_CONTRACT.scalar_funcs;
 
 const KEYWORDS = new Set(['AND', 'OR', 'NOT', 'IF', 'NULL', 'TRUE', 'FALSE', 'DISTINCT', 'FILTER']);
 
-export function formulaError(message: string): Error {
+function formulaError(message: string): Error {
   const error = new Error(message);
   error.name = 'FormulaError';
   return error;
@@ -32,11 +33,11 @@ const OPERATORS = ['<=', '>=', '<>', '||', '+', '-', '*', '/', '<', '>', '=', '(
 function readQuotedName(text: string, open: number, close: string): { value: string; end: number } {
   const index = text.indexOf(close, open);
   if (index === -1) {
-    throw formulaError(`Falta cerrar "${close}" iniciado en la posición ${open}.`);
+    throw formulaError(tr(`Falta cerrar "${close}" iniciado en la posición ${open}.`, `Missing closing "${close}" opened at position ${open}.`));
   }
   const value = text.slice(open, index).trim();
   if (!value) {
-    throw formulaError(`Referencia vacía en la posición ${open}.`);
+    throw formulaError(tr(`Referencia vacía en la posición ${open}.`, `Empty reference at position ${open}.`));
   }
   return { value, end: index + close.length };
 }
@@ -73,7 +74,7 @@ function tokenize(text: string): Token[] {
       let value = '';
       for (;;) {
         if (pos >= text.length) {
-          throw formulaError(`Texto sin cerrar iniciado en la posición ${at}; cierra con '.`);
+          throw formulaError(tr(`Texto sin cerrar iniciado en la posición ${at}; cierra con '.`, `Unclosed text starting at position ${at}; close it with '.`));
         }
         if (text[pos] === "'") {
           if (text[pos + 1] === "'") {
@@ -110,7 +111,7 @@ function tokenize(text: string): Token[] {
         pos += 1;
       }
       if (!value) {
-        throw formulaError(`Falta el nombre del parámetro después de "@" (posición ${at}).`);
+        throw formulaError(tr(`Falta el nombre del parámetro después de "@" (posición ${at}).`, `Missing parameter name after "@" (position ${at}).`));
       }
       for (;;) {
         let cursor = pos;
@@ -153,7 +154,7 @@ function tokenize(text: string): Token[] {
       tokens.push({ pos: at, type: 'op', value: operator });
       continue;
     }
-    throw formulaError(`Carácter no válido "${char}" en la posición ${at}.`);
+    throw formulaError(tr(`Carácter no válido "${char}" en la posición ${at}.`, `Invalid character "${char}" at position ${at}.`));
   }
   return tokens;
 }
@@ -188,7 +189,7 @@ class Parser {
   private next(): Token {
     const token = this.tokens[this.index];
     if (!token) {
-      throw formulaError('La fórmula termina de forma inesperada.');
+      throw formulaError(tr('La fórmula termina de forma inesperada.', 'The formula ends unexpectedly.'));
     }
     this.index += 1;
     return token;
@@ -215,14 +216,14 @@ class Parser {
   private expectOp(value: string): void {
     const token = this.next();
     if (token.type !== 'op' || token.value !== value) {
-      throw formulaError(`Se esperaba "${value}" en la posición ${token.pos}.`);
+      throw formulaError(tr(`Se esperaba "${value}" en la posición ${token.pos}.`, `Expected "${value}" at position ${token.pos}.`));
     }
   }
 
   private expectEnd(): void {
     const token = this.peek();
     if (token) {
-      throw formulaError(`Hay texto adicional a partir de la posición ${token.pos}.`);
+      throw formulaError(tr(`Hay texto adicional a partir de la posición ${token.pos}.`, `There is extra text from position ${token.pos}.`));
     }
   }
 
@@ -238,7 +239,7 @@ class Parser {
       }
       const op = BINARY_TOKEN_TO_OP(token);
       if (!op) {
-        throw formulaError(`Operador no admitido "${token.value}" en la posición ${token.pos}.`);
+        throw formulaError(tr(`Operador no admitido "${token.value}" en la posición ${token.pos}.`, `Unsupported operator "${token.value}" at position ${token.pos}.`));
       }
       this.index += 1;
       left = { children: [left, operands.call(this)], kind: 'binary', op };
@@ -265,7 +266,7 @@ class Parser {
       const chained = this.peek();
       if (chained?.type === 'op' && COMPARISON_OPS.has(chained.value)) {
         throw formulaError(
-          'Las comparaciones no se pueden encadenar; agrupa con paréntesis y usa AND/OR.',
+          tr('Las comparaciones no se pueden encadenar; agrupa con paréntesis y usa AND/OR.', 'Comparisons cannot be chained; group with parentheses and use AND/OR.'),
         );
       }
       const op = token.value === '=' ? 'eq' : token.value === '<>'
@@ -338,16 +339,16 @@ class Parser {
         return this.parseFuncCall(scalar);
       }
       throw formulaError(
-        `Nombre o función no admitida "${token.value}". Usa [tabla.campo] para campos, `
-          + '{Nombre} para métricas, @Nombre para parámetros o una función del contrato canónico.',
+        tr(`Nombre o función no admitida "${token.value}". Usa [tabla.campo] para campos, `, `Unsupported name or function "${token.value}". Use [table.field] for fields,`)
+          + tr('{Nombre} para métricas, @Nombre para parámetros o una función del contrato canónico.', '{Name} for metrics, @Name for parameters or a supported function.'),
       );
     }
     if (token.type === 'op' && COMPARISON_OPS.has(token.value)) {
       throw formulaError(
-        `Comparación incompleta en la posición ${token.pos}: la igualdad usa un solo "=", lo distinto es "<>" y no se encadenan.`,
+        tr(`Comparación incompleta en la posición ${token.pos}: la igualdad usa un solo "=", lo distinto es "<>" y no se encadenan.`, `Incomplete comparison at position ${token.pos}: equality uses a single "=", inequality is "<>" and they cannot be chained.`),
       );
     }
-    throw formulaError(`Token inesperado "${token.value}" en la posición ${token.pos}.`);
+    throw formulaError(tr(`Token inesperado "${token.value}" en la posición ${token.pos}.`, `Unexpected token "${token.value}" at position ${token.pos}.`));
   }
 
   private parseArgs(): Expression[] {
@@ -366,7 +367,7 @@ class Parser {
   private parseConditional(): Expression {
     const args = this.parseArgs();
     if (args.length !== 3) {
-      throw formulaError('IF requiere exactamente tres argumentos: IF(condición, si_verdadero, si_falso).');
+      throw formulaError(tr('IF requiere exactamente tres argumentos: IF(condición, si_verdadero, si_falso).', 'IF requires exactly three arguments: IF(condition, if_true, if_false).'));
     }
     return { children: args, kind: 'conditional' };
   }
@@ -384,7 +385,7 @@ class Parser {
     }
     if (args.length !== 1) {
       throw formulaError(
-        `${name.toUpperCase()} admite un argumento; un segundo valor solo es válido vía FILTER (...).`,
+        tr(`${name.toUpperCase()} admite un argumento; un segundo valor solo es válido vía FILTER (...).`, `${name.toUpperCase()} takes one argument; a second value is only valid with FILTER (...).`),
       );
     }
     const node: Expression = distinct && name === 'count'
@@ -415,7 +416,7 @@ function parseFieldRef(value: string, pos: number): Expression {
   const entity = value.slice(0, dot);
   const name = value.slice(dot + 1);
   if (!entity || !name || name.includes('.')) {
-    throw formulaError(`Ruta de campo no válida "[${value}]" (posición ${pos}); usa [tabla.campo].`);
+    throw formulaError(tr(`Ruta de campo no válida "[${value}]" (posición ${pos}); usa [tabla.campo].`, `Invalid field path "[${value}]" (position ${pos}); use [table.field].`));
   }
   return { entity, kind: 'field_ref', name };
 }
@@ -445,35 +446,35 @@ function resolveReferences(expression: Expression, scope: FormulaScope): void {
     if (expression.entity) {
       const fields = scope.fieldsByEntity.get(expression.entity);
       if (!fields) {
-        throw formulaError(`Tabla desconocida "${expression.entity}"; revisa [tabla.campo].`);
+        throw formulaError(tr(`Tabla desconocida "${expression.entity}"; revisa [tabla.campo].`, `Unknown table "${expression.entity}"; check [table.field].`));
       }
       if (!expression.name || !fields.has(expression.name)) {
-        throw formulaError(`Campo desconocido "${expression.entity}.${expression.name ?? ''}".`);
+        throw formulaError(tr(`Campo desconocido "${expression.entity}.${expression.name ?? ''}".`, `Unknown field "${expression.entity}.${expression.name ?? ''}".`));
       }
     } else {
       const owners = [...scope.fieldsByEntity]
         .filter(([, fields]) => fields.has(expression.name!))
         .map(([entity]) => entity);
       if (owners.length === 0) {
-        throw formulaError(`Campo desconocido "[${expression.name}]"; usa [tabla.campo].`);
+        throw formulaError(tr(`Campo desconocido "[${expression.name}]"; usa [tabla.campo].`, `Unknown field "[${expression.name}]"; use [table.field].`));
       }
       if (owners.length > 1) {
         throw formulaError(
-          `Campo ambiguo "[${expression.name}]" (existe en ${owners.join(', ')}); usa [tabla.campo].`,
+          tr(`Campo ambiguo "[${expression.name}]" (existe en ${owners.join(', ')}); usa [tabla.campo].`, `Ambiguous field "[${expression.name}]" (exists in ${owners.join(', ')}); use [table.field].`),
         );
       }
       expression.entity = owners[0];
     }
   } else if (expression.kind === 'measure_ref') {
     if (!scope.metricNames.has(expression.name!)) {
-      throw formulaError(`Métrica desconocida "{${expression.name}}".`);
+      throw formulaError(tr(`Métrica desconocida "{${expression.name}}".`, `Unknown metric "{${expression.name}}".`));
     }
     if (expression.name === scope.selfMetricName) {
-      throw formulaError('Una métrica no puede referirse a sí misma.');
+      throw formulaError(tr('Una métrica no puede referirse a sí misma.', 'A metric cannot refer to itself.'));
     }
   } else if (expression.kind === 'parameter_ref') {
     if (!scope.parameterNames.has(expression.name!)) {
-      throw formulaError(`Parámetro desconocido "@${expression.name}".`);
+      throw formulaError(tr(`Parámetro desconocido "@${expression.name}".`, `Unknown parameter "@${expression.name}".`));
     }
   }
   expression.children?.forEach((child) => resolveReferences(child, scope));
@@ -487,7 +488,7 @@ export function parseFormula(text: string, scope: FormulaScope): Expression {
 
 function parseSyntax(text: string): Expression {
   if (!text.trim()) {
-    throw formulaError('Escribe una fórmula.');
+    throw formulaError(tr('Escribe una fórmula.', 'Enter a formula.'));
   }
   try {
     return new Parser(tokenize(text)).parse();
@@ -589,7 +590,7 @@ function render(node: Expression): string | null {
 export function formulaText(expression: Expression): { editable: boolean; text: string } {
   const text = render(expression);
   return text === null
-    ? { editable: false, text: 'Expresión no compatible con el editor de fórmulas' }
+    ? { editable: false, text: tr('Expresión no compatible con el editor de fórmulas', 'Expression not supported by the formula editor') }
     : { editable: true, text };
 }
 
@@ -599,23 +600,23 @@ const NON_DETERMINISTIC_FUNCS = new Set(['now', 'today']);
 
 function assertRowExpression(node: Expression, entityName: string, selfFieldName?: string): void {
   if (!ROW_FORMULA_KINDS.has(node.kind)) {
-    const what = node.kind === 'agg' ? `la agregación ${String(node.name).toUpperCase()}`
-      : node.kind === 'measure_ref' ? `la métrica {${node.name}}` : `"${node.kind}"`;
+    const what = node.kind === 'agg' ? tr(`la agregación ${String(node.name).toUpperCase()}`, `the aggregation ${String(node.name).toUpperCase()}`)
+      : node.kind === 'measure_ref' ? tr(`la métrica {${node.name}}`, `the metric {${node.name}}`) : `"${node.kind}"`;
     throw formulaError(
-      `Una columna calculada se evalúa fila a fila y no admite ${what}; crea una métrica para agregar.`,
+      tr(`Una columna calculada se evalúa fila a fila y no admite ${what}; crea una métrica para agregar.`, `A calculated column is evaluated row by row and does not support ${what}; create a metric to aggregate.`),
     );
   }
   if (node.kind === 'func' && NON_DETERMINISTIC_FUNCS.has(node.name ?? '')) {
-    throw formulaError(`${String(node.name).toUpperCase()}() no es determinista y no se admite en columnas calculadas.`);
+    throw formulaError(tr(`${String(node.name).toUpperCase()}() no es determinista y no se admite en columnas calculadas.`, `${String(node.name).toUpperCase()}() is not deterministic and is not supported in calculated columns.`));
   }
   if (node.kind === 'field_ref') {
     if (node.entity && node.entity !== entityName) {
       throw formulaError(
-        `Una columna calculada solo usa campos de su tabla "${entityName}"; [${node.entity}.${node.name}] es de otra tabla.`,
+        tr(`Una columna calculada solo usa campos de su tabla "${entityName}"; [${node.entity}.${node.name}] es de otra tabla.`, `A calculated column only uses fields of its table "${entityName}"; [${node.entity}.${node.name}] belongs to another table.`),
       );
     }
     if (selfFieldName !== undefined && node.name === selfFieldName) {
-      throw formulaError('Una columna calculada no puede referirse a sí misma.');
+      throw formulaError(tr('Una columna calculada no puede referirse a sí misma.', 'A calculated column cannot refer to itself.'));
     }
   }
   node.children?.forEach((child) => assertRowExpression(child, entityName, selfFieldName));
@@ -628,7 +629,7 @@ export function parseRowFormula(
   selfFieldName?: string,
 ): Expression {
   const entity = model.entities.find((candidate) => candidate.name === entityName);
-  if (!entity) {throw formulaError(`Tabla desconocida "${entityName}".`);}
+  if (!entity) {throw formulaError(tr(`Tabla desconocida "${entityName}".`, `Unknown table "${entityName}".`));}
   const expression = parseSyntax(text);
   assertRowExpression(expression, entityName, selfFieldName);
   resolveReferences(expression, {
@@ -697,14 +698,14 @@ const TEXT_RESULT_FUNCS = new Set(['lower', 'upper', 'trim', 'to_string', 'subst
 const NUMERIC_ARG_FUNCS = new Set(['abs', 'floor', 'ceil', 'round']);
 const DATE_PART_FUNCS = new Set(['year', 'month', 'day', 'quarter']);
 
-export function inferRowFormulaType(expression: Expression, model: SemanticModel, entityName: string, fieldTypes?: ReadonlyMap<string, Field>): DataType {
+function inferRowFormulaType(expression: Expression, model: SemanticModel, entityName: string, fieldTypes?: ReadonlyMap<string, Field>): DataType {
   const fields = fieldTypes ?? new Map(
     (model.entities.find((entity) => entity.name === entityName)?.fields ?? []).map((field) => [field.name, field]),
   );
   const parameters = new Map(model.parameters.map((parameter) => [parameter.name, parameter]));
   const mismatch = (what: string, left: RowType, right?: RowType): never => {
     throw formulaError(
-      `Tipos incompatibles en ${what}: ${left.dataType}${right ? ` y ${right.dataType}` : ''}.`,
+      tr(`Tipos incompatibles en ${what}: ${left.dataType}${right ? ` y ${right.dataType}` : ''}.`, `Incompatible types in ${what}: ${left.dataType}${right ? ` and ${right.dataType}` : ''}.`),
     );
   };
 
@@ -725,7 +726,7 @@ export function inferRowFormulaType(expression: Expression, model: SemanticModel
       case 'unary': {
         const operand = infer(children[0]!);
         if (node.op === 'not') {return BOOLEAN_TYPE;}
-        if (!numericLike(operand)) {mismatch('el signo negativo', operand);}
+        if (!numericLike(operand)) {mismatch(tr('el signo negativo', 'the negative sign'), operand);}
         return operand.family === 'number' ? operand : operand.family === 'boolean' ? INTEGER_TYPE : UNKNOWN_TYPE;
       }
       case 'binary': {
@@ -793,6 +794,10 @@ export function inferRowFormulaType(expression: Expression, model: SemanticModel
       if (first.family === 'number' || first.family === 'boolean') {mismatch('DATE_ADD()', first);}
       return first.family === 'temporal' ? first : UNKNOWN_TYPE;
     }
+    if (name === 'date_trunc') {
+      if (first.family === 'number' || first.family === 'boolean') {mismatch('DATE_TRUNC()', first);}
+      return { dataType: 'date', family: 'temporal' };
+    }
     if (TEXT_RESULT_FUNCS.has(name)) {return TEXT_TYPE;}
     if (name === 'is_blank' || name === 'contains') {return BOOLEAN_TYPE;}
     if (name === 'coalesce') {return commonType(args, nodes.map(isNullLiteral));}
@@ -834,13 +839,13 @@ export function retypeCalculatedColumns(model: SemanticModel, entity: Entity, na
   for (const current of ready) {
     const field = fields.get(current)!;
     if (!field.expression || !isEditableRowFormula(field.expression, entity.name)) {
-      throw formulaError(`No se puede recalcular el tipo de la columna dependiente "${entity.name}.${current}": expresión importada fuera del subconjunto fila a fila.`);
+      throw formulaError(tr(`No se puede recalcular el tipo de la columna dependiente "${entity.name}.${current}": expresión importada fuera del subconjunto fila a fila.`, `The type of the dependent column "${entity.name}.${current}" cannot be recalculated: imported expression outside the row-by-row subset.`));
     }
     try {
       const dataType = inferRowFormulaType(field.expression, model, entity.name, fields);
       fields.set(current, { ...field, data_type: dataType });
     } catch (error) {
-      throw formulaError(`Columna dependiente "${entity.name}.${current}": ${error instanceof Error ? error.message : String(error)}`);
+      throw formulaError(tr(`Columna dependiente "${entity.name}.${current}": ${error instanceof Error ? error.message : String(error)}`, `Dependent column "${entity.name}.${current}": ${error instanceof Error ? error.message : String(error)}`));
     }
     for (const dependent of dependents.get(current) ?? []) {
       if (!affected.has(dependent)) {continue;}
@@ -851,7 +856,7 @@ export function retypeCalculatedColumns(model: SemanticModel, entity: Entity, na
   }
   if (ready.length !== affected.size) {
     const candidate = { ...model, entities: model.entities.map((owner) => owner.name === entity.name ? { ...entity, fields: [...fields.values()] } : owner) };
-    throw formulaError(findCalculatedFieldCycle(candidate, new Set([fieldNode(entity.name, name)])) ?? 'ciclo de columnas calculadas');
+    throw formulaError(findCalculatedFieldCycle(candidate, new Set([fieldNode(entity.name, name)])) ?? tr('ciclo de columnas calculadas', 'calculated column cycle'));
   }
   for (const owner of model.entities) {
     if (owner.name === entity.name) {continue;}
@@ -860,7 +865,7 @@ export function retypeCalculatedColumns(model: SemanticModel, entity: Entity, na
         && node.entity === entity.name && Boolean(node.name && affected.has(node.name)))
         || Boolean(node.children?.some(referencesAffected));
       if (field.expression && referencesAffected(field.expression)) {
-        throw formulaError(`No se puede recalcular el tipo de la columna dependiente "${owner.name}.${field.name}": expresión importada que referencia otra tabla.`);
+        throw formulaError(tr(`No se puede recalcular el tipo de la columna dependiente "${owner.name}.${field.name}": expresión importada que referencia otra tabla.`, `The type of the dependent column "${owner.name}.${field.name}" cannot be recalculated: imported expression that references another table.`));
       }
     }
   }
@@ -874,7 +879,7 @@ export function retypeCalculatedColumns(model: SemanticModel, entity: Entity, na
         if (input && isEditableRowFormula(input, entity.name)) {
           const dataType = inferRowFormulaType(input, model, entity.name, fields);
           if (!numericLike(typeOfDataType(dataType))) {
-            throw formulaError(`Métrica dependiente "${metric.name}": ${node.name?.toUpperCase()}() requiere una entrada numérica, recibió ${dataType}.`);
+            throw formulaError(tr(`Métrica dependiente "${metric.name}": ${node.name?.toUpperCase()}() requiere una entrada numérica, recibió ${dataType}.`, `Dependent metric "${metric.name}": ${node.name?.toUpperCase()}() requires a numeric input, received ${dataType}.`));
           }
         }
       }
@@ -895,7 +900,7 @@ function referencedMeasures(expression: Expression): string[] {
   return names;
 }
 
-export function findMetricCycle(metrics: Metric[]): string | null {
+function findMetricCycle(metrics: Metric[]): string | null {
   const dependencies = new Map(metrics.map((metric) => [metric.name, referencedMeasures(metric.expression)]));
   const state = new Map<string, 'done' | 'visiting'>();
   const stack: string[] = [];
@@ -903,7 +908,7 @@ export function findMetricCycle(metrics: Metric[]): string | null {
     const status = state.get(name);
     if (status === 'done') {return null;}
     if (status === 'visiting') {
-      return `ciclo de métricas: ${[...stack.slice(stack.indexOf(name)), name].join(' → ')}`;
+      return tr(`ciclo de métricas: ${[...stack.slice(stack.indexOf(name)), name].join(' → ')}`, `metric cycle: ${[...stack.slice(stack.indexOf(name)), name].join(' → ')}`);
     }
     state.set(name, 'visiting');
     stack.push(name);
@@ -952,7 +957,7 @@ function touchedReferenceNodes(before: SemanticModel, after: SemanticModel, ops:
 const fieldNode = (entity: string, name: string): string => `field:${entity}.${name}`;
 const metricNode = (name: string): string => `metric:${name}`;
 
-export function findCalculatedFieldCycle(model: SemanticModel, touched: ReadonlySet<string>): string | null {
+function findCalculatedFieldCycle(model: SemanticModel, touched: ReadonlySet<string>): string | null {
   if (touched.size === 0) {return null;}
   const calculated = new Map<string, Expression>();
   const owners = new Map<string, string[]>();
@@ -1007,7 +1012,7 @@ export function findCalculatedFieldCycle(model: SemanticModel, touched: Readonly
       return null;
     };
     const cycle = search(start);
-    if (cycle) {return `ciclo de columnas calculadas: ${cycle.map(label).join(' → ')}`;}
+    if (cycle) {return tr(`ciclo de columnas calculadas: ${cycle.map(label).join(' → ')}`, `calculated column cycle: ${cycle.map(label).join(' → ')}`);}
   }
   return null;
 }

@@ -95,12 +95,36 @@ export function decodeReview(value: unknown, project: string, candidateId: strin
 export type PublicationReview = ReturnType<typeof decodeReview>;
 export type ReviewFetch = (path: string, init?: RequestInit) => Promise<Response>;
 export class ReviewError extends Error {
-  readonly reason: 'denied' | 'stale' | 'invalid' | 'unavailable' | 'approval_rejected';
+  readonly reason: 'denied' | 'not_found' | 'stale' | 'invalid' | 'unavailable' | 'approval_rejected';
   constructor(reason: ReviewError['reason']) { super(reason); this.name = 'ReviewError'; this.reason = reason; }
 }
 export async function readReview(fetch: ReviewFetch, project: string, id: string, signal: AbortSignal): Promise<PublicationReview> {
   const body = await publicationJson(fetch, id, signal);
   try { return decodeReview(body, project, id); }
+  catch { throw new ReviewError('invalid'); }
+}
+
+export interface PublicationRequest {
+  readonly candidate_id: string; readonly target_version: number; readonly kind: 'publish' | 'rollback';
+  readonly requested_by: string; readonly requested_at: string; readonly approved: boolean; readonly approval_id: string | null;
+}
+function publicationRequest(value: unknown): PublicationRequest {
+  const row = record(value);
+  const requested_at = text(row.requested_at);
+  if ((row.kind !== 'publish' && row.kind !== 'rollback') || typeof row.approved !== 'boolean' || !Number.isFinite(Date.parse(requested_at))) { throw new Error('Invalid publication request'); }
+  return { approval_id: typeof row.approval_id === 'string' && row.approval_id ? row.approval_id : null, approved: row.approved, candidate_id: text(row.candidate_id), kind: row.kind, requested_at, requested_by: text(row.requested_by), target_version: positive(row.target_version) };
+}
+export async function readPublicationRequests(fetch: ReviewFetch, project: string, signal: AbortSignal): Promise<PublicationRequest[] | null> {
+  const result = await Effect.runPromise(requestJsonEffect({
+    endpoint: `/api/projects/${encodeURIComponent(project)}/publication-requests`, method: 'GET', signal,
+    fetchImpl: (path, init) => fetch(path, { ...init, cache: 'no-store', redirect: 'error' }),
+  }).pipe(Effect.match({ onFailure: (error) => ({ error, ok: false as const }), onSuccess: (body) => ({ body, ok: true as const }) })));
+  if (!result.ok) {
+    const { status } = result.error;
+    if (status === 404 || status === 405) { return null; }
+    throw new ReviewError(status === 401 || status === 403 ? 'denied' : 'unavailable');
+  }
+  try { return list(record(result.body).items).map(publicationRequest); }
   catch { throw new ReviewError('invalid'); }
 }
 
@@ -116,7 +140,7 @@ export async function publicationJson(fetch: ReviewFetch, id: string, signal: Ab
   if (!result.ok) {
     const { status, kind } = result.error;
     if (action === 'activate' && (status === 404 || status === 412)) {throw new ReviewError('approval_rejected');}
-    throw new ReviewError(status === 401 || status === 403 ? 'denied' : status === 409 ? 'stale' : kind === 'response' ? 'invalid' : 'unavailable');
+    throw new ReviewError(status === 401 || status === 403 ? 'denied' : status === 404 ? 'not_found' : status === 409 ? 'stale' : kind === 'response' ? 'invalid' : 'unavailable');
   }
   if (signal.aborted) { throw new ReviewError('unavailable'); }
   return result.body;

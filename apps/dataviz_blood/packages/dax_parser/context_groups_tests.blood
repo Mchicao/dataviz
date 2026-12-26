@@ -1,0 +1,52 @@
+namespace dv.dax_parser.dax_lowering
+
+priv fn leveled(text: str, more: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let source = quoted(text)
+    compiled("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"Result\",\"text\":$source}],\"measures\":[\"Total\",\"Result\"],\"fields\":[[\"Sales\",\"Day\",\"date\"],[\"Sales\",\"Kind\",\"string\"],[\"LocalDateTable_1\",\"Date\",\"date\"],[\"LocalDateTable_1\",\"Month\",\"string\"]$more]}")?.at(0)?
+}
+
+test "dimension values are counted through the rows of a fact table" {
+    check("CALCULATE(DISTINCTCOUNT(Product[Color]), Sales)", "if(eq(sum(1, true), blank), blank, sum_values(1, table_values@Sales(Product[Color])))")?
+    check("CALCULATE(DISTINCTCOUNT(Sales[Kind]), Sales)", "if(is_blank(sum(1, eq(Sales[Kind], blank))), count_distinct(Sales[Kind]), add(count_distinct(Sales[Kind]), 1))")?
+    opaque("CALCULATE(SUM(Product[Size]), Sales)")?
+    opaque("CALCULATE([Total], Sales)")?
+    opaque("CALCULATE(DISTINCTCOUNT(Product[Color]), Sales, Calendar[Month] = \"a\")")?
+    opaque("SUMX(VALUES(Calendar[Month]), CALCULATE(DISTINCTCOUNT(Product[Color]), Sales))")?
+}
+
+test "levels of an automatic date read its only hidden table" {
+    assert shown(leveled("CALCULATE([Total], ALL(Sales[Day].[Month]))", "")?)? == "remove_filter([Total], LocalDateTable_1[Month])"
+    assert shown(leveled("IF(ISFILTERED(Sales[Day]), ERROR(\"no\"), CALCULATE([Total], DATESYTD('Sales'[Day].[Date])))", "")?)? == "if(is_filtered(Sales[Day]), unavailable(blank), reset_filter@LocalDateTable_1/calendar([Total], and(ge(LocalDateTable_1[Date], date_trunc(max(LocalDateTable_1[Date]), \"year\")), lt(LocalDateTable_1[Date], date_add(date_trunc(max(LocalDateTable_1[Date]), \"day\"), \"days\", 1)))))"
+    assert leveled("CALCULATE([Total], ALL(Sales[Day].[Month]))", ",[\"LocalDateTable_2\",\"Month\",\"string\"]")?.is_null()
+    assert leveled("CALCULATE([Total], ALL(Sales[Kind].[Month]))", "")?.is_null()
+    assert leveled("CALCULATE([Total], ALL(Sales[Day].[Week]))", "")?.is_null()
+}
+
+test "a deliberate failure is only a branch" {
+    check("IF([Total] > 1, ERROR(\"no\"), 2)", "if(gt(coalesce([Total], 0), 1), unavailable(blank), 2)")?
+    opaque("ERROR(\"no\")")?
+    opaque("[Total] + ERROR(\"no\")")?
+}
+
+test "a measure is grouped over cleared and filtered rows" {
+    let table = "VAR last = MAX(Sales[Units]) VAR t = SUMMARIZE(FILTER(ALL(Product), Product[Size] <= last), Product[Color], \"x\", [Total]) RETURN"
+    check("$table AVERAGEX(t, [x])", "avg_values(reset_filter@Product([Total], and(le(coalesce(Product[Size], 0), coalesce(outer_context(max(Sales[Units])), 0)), eq(Product[Color], row_value(Product[Color])))), filter_values(table_values/all(Product[Color]), gt(reset_filter(if(is_blank(sum(1, eq(Product[Color], blank))), count_distinct(Product[Color]), add(count_distinct(Product[Color]), 1)), and(le(coalesce(Product[Size], 0), coalesce(outer_context(max(Sales[Units])), 0)), eq(Product[Color], row_value(Product[Color])))), 0)))")?
+    opaque("VAR t = SUMMARIZE(FILTER(Product, Product[Size] <= 3), Product[Color], \"x\", [Total]) RETURN AVERAGEX(t, [x])")?
+    opaque("VAR t = SUMMARIZE(FILTER(ALL(Product), Product[Size] <= 3), Sales[Kind], \"x\", [Total]) RETURN AVERAGEX(t, [x])")?
+    opaque("VAR t = SUMMARIZE(FILTER(ALL(Product), Product[Size] <= 3), Product[Color], \"x\", [Total] + 1) RETURN AVERAGEX(t, [x])")?
+    opaque("VAR t = SUMMARIZE(FILTER(ALL(Product), Product[Size] <= 3), Product[Color], \"Color\", [Total]) RETURN AVERAGEX(t, [Color])")?
+}
+
+test "the last value with a result becomes a filter" {
+    check("VAR last = LASTNONBLANK(Product[Size], [Total]) RETURN CALCULATE(SUM(Sales[Amount]), last)", "replace_filter(sum(Sales[Amount]), if(eq(max_values(if(eq([Total], blank), blank, row_value(Product[Size])), Product[Size]), blank), if(eq(sum_values(if(eq([Total], blank), blank, 1), Product[Size]), blank), false, unavailable(blank)), eq(Product[Size], max_values(if(eq([Total], blank), blank, row_value(Product[Size])), Product[Size]))))")?
+    check("CALCULATE(SUM(Sales[Amount]), LASTNONBLANK(ALL(Product[Size]), [Total]))", "replace_filter(sum(Sales[Amount]), if(eq(max_values(if(eq([Total], blank), blank, row_value(Product[Size])), table_values/all(Product[Size])), blank), if(eq(sum_values(if(eq([Total], blank), blank, 1), table_values/all(Product[Size])), blank), false, unavailable(blank)), eq(Product[Size], max_values(if(eq([Total], blank), blank, row_value(Product[Size])), table_values/all(Product[Size])))))")?
+    opaque("CALCULATE(SUM(Sales[Amount]), LASTNONBLANK(Product[Color], [Total]))")?
+    opaque("CALCULATE(SUM(Sales[Amount]), LASTNONBLANK(Product[Size], 1))")?
+    opaque("LASTNONBLANK(Product[Size], [Total])")?
+}
+
+test "filters on a table are recognized through a column of the formula" {
+    check("IF(ISCROSSFILTERED(Product), [Total], CALCULATE([Total], REMOVEFILTERS(Product), Product[Size] = 3))", "if(is_cross_filtered(Product[Size]), [Total], remove_filter@Product(replace_filter([Total], eq(Product[Size], 3))))")?
+    check("VAR latest = YEAR(CALCULATE(MAX(Calendar[Day]), REMOVEFILTERS())) RETURN CALCULATE([Total], REMOVEFILTERS(Product), Product[Size] = latest - 1)", "reset_filter@Product([Total], eq(coalesce(Product[Size], 0), coalesce(sub(if(eq(year(coalesce(remove_filter(max(Calendar[Day])), \"1899-12-30\")), blank), 0, year(coalesce(remove_filter(max(Calendar[Day])), \"1899-12-30\"))), 1), 0)))")?
+    opaque("ISCROSSFILTERED(Product)")?
+}

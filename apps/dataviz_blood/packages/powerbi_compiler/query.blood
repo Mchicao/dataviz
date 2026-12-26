@@ -1,0 +1,306 @@
+namespace dv.powerbi_compiler
+
+priv struct Cond {
+    filter_id: str
+    name: str
+    target_field: str
+    operator: str
+    values: Vec<std.json.Value>
+    scope: str
+    target_visual_ids: Vec<str>
+    interactive: bool
+}
+
+priv struct PageFilters {
+    page_id: str
+    conditions: Vec<Cond>
+}
+
+priv struct Projection {
+    alias: str
+    expression: Resolved
+}
+
+priv struct SortTarget {
+    hidden: Option<str>
+    expression: Resolved
+    direction: str
+}
+
+priv fn query_operator(operator: str) -> str fails { Fail } {
+    match operator {
+        "equals" => "eq",
+        "not_equals" => "ne",
+        "greater_than" => "gt",
+        "less_than" => "lt",
+        "greater_than_or_equals" => "gte",
+        "less_than_or_equals" => "lte",
+        "in" | "not_in" | "between" | "relative_date" | "is_not_null" | "contains" | "not_contains" | "starts_with"
+        | "not_starts_with" | "ends_with" | "not_ends_with" => operator.clone(),
+        "top_n" => fail value_error("filter operator <FilterOperator.TOP_N: 'top_n'> has no exact query translation"),
+        _ => fail rejected("unknown_filter_operator"),
+    }
+}
+
+priv fn arity_error(op: str, count: u64) -> Option<str> {
+    match op {
+        "is_null" | "is_not_null" => if count > 0 { .Some("$op no admite valores") } else { .None },
+        "in" | "not_in" => if count == 0 { .Some("$op requiere al menos un valor") } else { .None },
+        "between" => if count != 2 { .Some("between requiere exactamente dos valores") } else { .None },
+        "relative_date" => if count != 4 { .Some("relative_date requiere cuatro valores") } else { .None },
+        _ => if count != 1 { .Some("$op requiere exactamente un valor") } else { .None },
+    }
+}
+
+priv fn predicate(op: str, expression: Resolved, values: Vec<std.json.Value>) -> std.json.Value fails { Fail } {
+    if arity_error(op, values.len()) is .Some(message) { fail value_error(message) }
+    object_json([("op", text_json(op)), ("expression", resolved_json(expression)), ("values", list_json(values.clone()))])
+}
+
+priv fn projection_at(projections: Vec<Projection>, alias: str) -> Option<u64> {
+    for i in 0..projections.len() {
+        if projections[i].alias == alias { return .Some(i) }
+    }
+    .None
+}
+
+priv fn clashes(projections: Vec<Projection>, alias: str, expression: Resolved) -> bool {
+    let .Some(index) = projection_at(projections, alias) else { return false }
+    projections[index].expression != expression
+}
+
+priv fn project(
+    request: Request, lookup: Lookup, visual: PresVisual, mut sources: std.BTreeMap<str, ()>, mut sorts: Vec<SortTarget>, mut combo: dv.render_plan.ComboRoles, mut work: Work,
+) -> Vec<Projection> fails { Fail } {
+    let projections: Vec<Projection> = []
+    for binding in visual.bindings {
+        let expression = resolve(request, lookup, binding.field_name, mut sources, mut work)?
+        if binding.aggregation is .Some(op) {
+            if !is_plain_field(expression) { fail value_error("binding aggregation requires an allowed aggregate over a field") }
+            expression = aggregate_of(expression, op)
+        }
+        if expression.kind == "parameter_ref" { continue }
+        let alias = binding.field_name.clone()
+        if clashes(projections, alias, expression) {
+            alias = "${alias}__${binding.aggregation ?? "value"}"
+            if clashes(projections, alias, expression) { fail value_error("binding aliases collide") }
+        }
+        let hidden = if binding.sort_order.is_some() { text_at(visual.hidden_sorts, [binding.binding_id.clone()]) } else { Option<str>.None }
+        combo.add(binding.role, alias, if hidden.is_some() { .Some(sorts.len()) } else { .None })
+        if binding.sort_order is .Some(direction) {
+            sorts.push(SortTarget { hidden, expression: expression.clone(), direction: direction.clone() })
+        }
+        if projection_at(projections, alias) is .Some(index) {
+            projections[index].expression = expression
+        } else {
+            projections.push(Projection { alias, expression })
+        }
+    }
+    projections
+}
+
+priv fn ranking_filter(
+    request: Request, lookup: Lookup, condition: Cond, projections: Vec<Projection>, mut read: std.BTreeMap<str, ()>, mut work: Work,
+) -> std.json.Value fails { Fail } {
+    let .Some(ranking) = dv.render_plan.ranking_args(condition.scope, condition.values) else { fail value_error("unsupported visual ranking filter") }
+    let column = resolve_field(request, lookup, condition.target_field, mut read, mut work)?
+    let projected = false
+    for projection in projections { if projection.expression == column { projected = true } }
+    if !projected || (ranking.aggregate.is_none() && !metric_owned_by(request, lookup, ranking.name, ranking.owner)) {
+        fail value_error("unresolved visual ranking target")
+    }
+    let metric = if ranking.aggregate is .Some(found) {
+        aggregate_of(resolve_field(request, lookup, found.field, mut read, mut work)?, found.function)
+    } else {
+        resolve(request, lookup, ranking.name, mut read, mut work)?
+    }
+    dv.render_plan.ranking_predicate(ranking.count, resolved_json(column), resolved_json(metric))
+}
+
+priv fn compares(condition: Cond, operator: str) -> bool {
+    condition.scope == "visual" && dv.render_plan.compares_measures(operator, condition.values)
+}
+
+priv fn condition_filter(
+    request: Request, lookup: Lookup, condition: Cond, scope: dv.render_plan.FilterScope, mut read: std.BTreeMap<str, ()>, mut sources: std.BTreeMap<str, ()>,
+    mut work: Work,
+) -> Option<std.json.Value> fails { Fail } {
+    let operator = query_operator(condition.operator)?
+    let target = condition.target_field.clone()
+    if dv.render_plan.aggregate_filter(target) is .Some(found) {
+        if !compares(condition, operator) { fail value_error("unsupported visual aggregate filter") }
+        let field = resolve_field(request, lookup, found.field, mut read, mut work)?
+        return .Some(predicate(operator, aggregate_of(field, found.function), condition.values)?)
+    }
+    if target.starts_with("measure:") {
+        let parts = split_once(target["measure:".len()..].clone(), ".") ?? ("", "")
+        if !compares(condition, operator) || !metric_owned_by(request, lookup, parts.1, parts.0) {
+            fail value_error("unsupported or unresolved visual measure filter")
+        }
+        let metric = resolve(request, lookup, parts.1, mut read, mut work)?
+        return .Some(predicate(operator, metric, condition.values)?)
+    }
+    if operator == "relative_date" || operator == "is_not_null" || target.contains(".") {
+        let filtered = std.BTreeMap.new<str, ()>()
+        let field = resolve_field(request, lookup, target, mut filtered, mut work)?
+        if scope.excludes_field(field.entity) { return .None }
+        for source in filtered.keys_cloned() { sources.insert(source.clone(), ()) }
+        return .Some(predicate(operator, field, condition.values)?)
+    }
+    let expression = resolve(request, lookup, target, mut sources, mut work)?
+    .Some(predicate(operator, expression, condition.values)?)
+}
+
+priv fn applies_to(condition: Cond, visual_id: str) -> bool fails { Fail } {
+    if condition.target_visual_ids.is_empty() {
+        if condition.scope == "visual" { fail value_error("visual filter requires explicit target visual ids") }
+        return true
+    }
+    for id in condition.target_visual_ids { if id == visual_id { return true } }
+    false
+}
+
+priv fn add_filter(
+    request: Request, lookup: Lookup, condition: Cond, visual_id: str, projections: Vec<Projection>, scope: dv.render_plan.FilterScope,
+    mut filters: Vec<std.json.Value>, mut read: std.BTreeMap<str, ()>, mut sources: std.BTreeMap<str, ()>, mut work: Work,
+) fails { Fail } {
+    tick(mut work)?
+    if !applies_to(condition, visual_id)? { return }
+    if condition.operator == "top_n" {
+        filters.push(ranking_filter(request, lookup, condition, projections, mut read, mut work)?)
+    } else if condition_filter(request, lookup, condition, scope, mut read, mut sources, mut work)? is .Some(filter) {
+        filters.push(filter.clone())
+    }
+}
+
+priv fn snapshot(
+    request: Request, lookup: Lookup, visual: PresVisual, page_id: str, global_filters: Vec<Cond>, pages: Vec<PageFilters>, unavailable: bool, mut work: Work,
+) -> std.json.Value fails { Fail } {
+    if unavailable { fail value_error("source query has no exact translation") }
+    let read = std.BTreeMap.new<str, ()>()
+    let sort_by: Vec<SortTarget> = []
+    let combo = dv.render_plan.ComboRoles.empty()
+    let projections = project(request, lookup, visual, mut read, mut sort_by, mut combo, mut work)?
+    if projections.is_empty() { return .Null }
+    let sources = read.clone()
+    let scope = dv.render_plan.FilterScope.for_visual(sources, request.model.filter_reach)
+    let filters: Vec<std.json.Value> = []
+    for condition in global_filters {
+        add_filter(request, lookup, condition, visual.visual_id, projections, scope, mut filters, mut read, mut sources, mut work)?
+    }
+    for page in pages {
+        for condition in page.conditions {
+            if page.page_id == page_id || condition.scope == "workbook" {
+                add_filter(request, lookup, condition, visual.visual_id, projections, scope, mut filters, mut read, mut sources, mut work)?
+            }
+        }
+    }
+    let flags: Vec<bool> = []
+    for projection in projections { flags.push(is_aggregated(request, lookup, projection.expression, mut work)?) }
+    let sorts: Vec<std.json.Value> = []
+    for sort in sort_by {
+        let expression = sort.expression.clone()
+        let hidden = sort.hidden ?? ""
+        if hidden.starts_with("measure:") {
+            expression = resolve(request, lookup, hidden["measure:".len()..].clone(), mut read, mut work)?
+            if expression.kind != "measure_ref" { fail value_error("sort_by_columns target must be a field") }
+        } else if sort.hidden is .Some(name) {
+            expression = resolve(request, lookup, name, mut read, mut work)?
+            if !is_plain_field(expression) { fail value_error("sort_by_columns target must be a field") }
+            let alias = "__sort_${sorts.len()}"
+            if projection_at(projections, alias).is_some() { fail value_error("binding aliases collide") }
+            projections.push(Projection { alias, expression: expression.clone() })
+            flags.push(false)
+        }
+        sorts.push(object_json([("expression", resolved_json(expression)), ("direction", text_json(sort.direction))]))
+    }
+    for source in read.keys_cloned() { sources.insert(source.clone(), ()) }
+    let query = query_json(request, lookup, visual, read, sources, projections, flags, move filters, move sorts, mut work)?
+    let native_type = text_at(visual.properties, ["pbir_visual_type"]) ?? ""
+    dv.render_plan.blank_rules(combo.restore_lines(query, native_type), native_type, has(visual.properties, "keep_blank_rows"))
+}
+
+priv struct QuerySource {
+    table: str
+    facts: Vec<str>
+    constant: bool
+}
+
+priv fn constant_table(request: Request, lookup: Lookup, projections: Vec<Projection>) -> Option<str> {
+    let owner = ""
+    for projection in projections {
+        if projection.expression.kind != "measure_ref" { continue }
+        if lookup.metrics.get_cloned(projection.expression.name) is .Some(index) {
+            owner = request.model.metrics[index].entity.clone()
+            break
+        }
+    }
+    let tables: Vec<str> = []
+    for entity in request.model.entities { if !entity.fields.is_empty() { tables.push(entity.name.clone()) } }
+    dv.render_plan.constant_source(owner, tables, request.model.filter_reach)
+}
+
+priv fn other_source(
+    request: Request, lookup: Lookup, read: std.BTreeMap<str, ()>, sources: std.BTreeMap<str, ()>, projections: Vec<Projection>, flags: Vec<bool>,
+    filters: Vec<std.json.Value>, mut work: Work,
+) -> QuerySource fails { Fail } {
+    let groups = std.BTreeMap.new<str, ()>()
+    for i in 0..projections.len() {
+        let e = projections[i].expression.clone()
+        if !flags[i] && e.kind == "field_ref" {
+            dependencies(request, lookup, Item { kind: "field_ref", name: e.name, entity: e.entity, arena: .None }, mut groups, mut work)?
+        }
+    }
+    let reason = dv.render_plan.NO_SINGLE_ENTITY
+    if flags.contains(true) {
+        match (try dv.render_plan.query_facts(read, groups, request.model.lookups)) {
+            .Ok(facts) => return QuerySource { table: facts[0].clone(), facts: facts.clone(), constant: false },
+            .Err(problem) => reason = problem.message.clone(),
+        }
+    }
+    if dv.render_plan.related_source(sources, read, groups, request.model.lookups, request.model.related_lookups) is .Some(table) {
+        return QuerySource { table: table.clone(), facts: [], constant: false }
+    }
+    if read.is_empty() && !flags.contains(true) && dv.render_plan.reads_rows_only(filters) && constant_table(request, lookup, projections) is .Some(table) {
+        return QuerySource { table: table.clone(), facts: [], constant: true }
+    }
+    fail value_error(reason)
+}
+
+priv fn query_json(
+    request: Request, lookup: Lookup, visual: PresVisual, read: std.BTreeMap<str, ()>, sources: std.BTreeMap<str, ()>, projections: Vec<Projection>,
+    flags: Vec<bool>, move filters: Vec<std.json.Value>, move sorts: Vec<std.json.Value>, mut work: Work,
+) -> std.json.Value fails { Fail } {
+    let owners = sources.clone()
+    if owners.is_empty() && request.model.entities.len() == 1 { owners.insert(request.model.entities[0].name.clone(), ()) }
+    let native_type = text_at(visual.properties, ["pbir_visual_type"]) ?? ""
+    let origin = match dv.render_plan.visual_source(owners, !flags.contains(false), native_type, request.model.lookups) {
+        .Some(found) => QuerySource { table: found.clone(), facts: [], constant: false },
+        .None => other_source(request, lookup, read, owners, projections, flags, filters, mut work)?,
+    }
+    if origin.constant {
+        filters = []
+        sorts = []
+    }
+    let select: Vec<std.json.Value> = []
+    let group_by: Vec<std.json.Value> = []
+    for i in 0..projections.len() {
+        let expression = resolved_json(projections[i].expression)
+        if !flags[i] && !origin.constant { group_by.push(expression.clone()) }
+        let shown = if origin.constant { dv.render_plan.constant_value(expression) } else { expression }
+        select.push(object_json([("expression", shown), ("alias", text_json(projections[i].alias))]))
+    }
+    if origin.table.is_empty() { fail value_error("from_datasource es obligatorio") }
+    let entries: Vec<(str, std.json.Value)> = [
+        ("from_datasource", text_json(origin.table)),
+        ("select", list_json(select)),
+        ("filters", list_json(filters)),
+        ("group_by", list_json(group_by)),
+        ("sort_by", list_json(sorts)),
+        ("limit", at(visual.properties, ["query_limit"])),
+        ("parameters", object_json([])),
+        ("selections", list_json([])),
+    ]
+    if !origin.facts.is_empty() { entries.push(("facts", list_json([text_json(fact) for fact in origin.facts]))) }
+    dv.render_plan.initial_window(object_json(entries), at(visual.properties, ["data_reduction"]))
+}

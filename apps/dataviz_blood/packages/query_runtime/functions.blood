@@ -1,0 +1,277 @@
+namespace dv.query_runtime
+
+
+priv fn ascii_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn int_argument(x: Scalar) -> i64 fails { Error } {
+    let outside = "integer argument outside the native i64 range"
+    if x is .String(raw) {
+        let start: u64 = 0
+        let end = raw.len()
+        while start < end && ascii_space(raw.byte(start)) { start += 1 }
+        while start < end && ascii_space(raw.byte(end - 1)) { end -= 1 }
+        let s = raw[start..end]
+        let skip: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+        if all_digits(s[skip..]) {
+            let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+            return std.num.parse_i64(s[from..]) catch { _ => fail .Unsupported(outside) }
+        }
+        for i in 0..raw.len() {
+            if raw.byte(i) >= 128 || raw.byte(i) == '_' { fail .Unsupported("Python integer string syntax is not supported natively") }
+        }
+        fail .Evaluation("invalid literal for int()")
+    }
+    if x is .Decimal(d) && d.exp > 19 && !d.coeff.is_zero() { fail .Unsupported(outside) }
+    let .Some(n) = exact(x) else { fail .Evaluation("int() argument has an unsupported type") }
+    n.trunc_bigint().to_i64_checked() catch { std.Overflow { .. } => fail .Unsupported(outside) }
+}
+
+priv fn rounded(x: Scalar, digits_places: i64) -> Scalar fails { Error } {
+    if digits_places < -2147483648 || digits_places > 2147483647 { fail .Unsupported("round ndigits outside the native i32 range") }
+    if x is .Decimal(d) {
+        let result = try round_decimal(d, digits_places)
+        return match result {
+            .Ok(v) => .Decimal(v.clone()),
+            .Err(e) => fail decimal_error(e),
+        }
+    }
+    if int_operand(x) is .Some(n) {
+        if digits_places >= 0 { return .Int(n.clone()) }
+        if digits_places < -1024 { return integer(0) }
+        let scale = ten(-digits_places)
+        let q = round_ratio(n.abs(), scale) catch { _ => fail .Evaluation("integer division raised") }
+        return .Int(signed(q.mul(scale), n.is_neg()))
+    }
+    let .Float(f) = x else { fail .Evaluation("type does not define __round__") }
+    if digits_places > 323 || f == 0.0 { return .Float(f) }
+    let zero = if f < 0.0 { -0.0f64 } else { 0.0f64 }
+    if digits_places < -308 { return .Float(zero) }
+    let .Some(q) = rational.Rational.from_f64(f) else { fail .Invalid("non-finite float") }
+    let scale = decimal_rational(Decimal { sign: false, coeff: std.bigint.BigInt.one(), exp: digits_places })
+    let n = q.mul(scale).round_even_bigint()
+    if n.is_zero() { return .Float(zero) }
+    let out = rational.Rational.from_bigint(n).div(scale) catch { std.DivByZero { .. } => fail .Evaluation("rounded value too large to represent") }
+    let value = out.to_f64()
+    if !value.is_finite() { fail .Evaluation("rounded value too large to represent") }
+    .Float(value)
+}
+
+priv fn unary_number(x: Scalar, negate: bool) -> Scalar fails { Error } {
+    if x is .Null { return .Null }
+    if int_operand(x) is .Some(n) { return .Int(if negate { n.neg() } else { n.abs() }) }
+    if x is .Float(f) { return .Float(if negate { -f } else { f.abs() }) }
+    if x is .Decimal(d) {
+        let sign = negate && !d.sign && !d.coeff.is_zero()
+        let result = try decimal_context(Decimal { sign, coeff: d.coeff.clone(), exp: d.exp }, 28)
+        return match result {
+            .Ok(v) => .Decimal(v.clone()),
+            .Err(e) => fail decimal_error(e),
+        }
+    }
+    if negate { fail .Evaluation("bad operand type for unary -") }
+    fail .Evaluation("bad operand type for abs()")
+}
+
+priv fn cased(x: Scalar, mode: str) -> str fails { Error } {
+    let s = python_text(x)?
+    for c in s.chars() {
+        if c > 0x52f { fail .Unsupported("text casing outside U+0000..U+052F is not supported natively") }
+    }
+    match mode {
+        "lower" => dv.pycompat.lower(s),
+        "upper" => dv.pycompat.upper(s),
+        _ => dv.pycompat.casefold(s),
+    }
+}
+
+priv fn char_count(s: str) -> i64 {
+    let n: i64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+priv fn normalize_index(i: i64, count: i64) -> i64 {
+    if i < 0 { std.num.max(count + i, 0) } else { std.num.min(i, count) }
+}
+
+priv fn substring(s: str, index: i64, length: i64) -> Scalar {
+    let count = char_count(s)
+    let end = index.checked_add(length) ?? (if length > 0 { count } else { -count })
+    let start = normalize_index(index, count)
+    let stop = normalize_index(end, count)
+    let pos: i64 = 0
+    let out = ""
+    for c in s.chars() {
+        if pos >= stop { break }
+        if pos >= start && std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+        pos += 1
+    }
+    .String(out)
+}
+
+priv fn date_diff(a: Scalar, b: Scalar, strings: bool) -> Option<i64> {
+    match (a, b) {
+        (.Date(x), .Date(y)) => .Some(y - x),
+        (.DateTime(x), .DateTime(y)) => days_between(x, y),
+        (.String(x), .String(y)) if strings => days_between(date_operand(x)?, date_operand(y)?),
+        _ => .None,
+    }
+}
+
+priv fn date_function(name: str, x: Scalar, args: Vec<Scalar>) -> Scalar fails { Error } {
+    if name == "date_add" {
+        if args.len() < 3 { fail .Invalid("date_add requires 3 arguments") }
+        let unit = python_text(args[1])?
+        let count = int_argument(args[2])?
+        let t = match x {
+            .Date(d) => Moment { days: d },
+            .DateTime(v) => v,
+            _ => fail .Evaluation("date_add requires a date or datetime"),
+        }
+        let result = date_add(t, unit, count, x is .Date(_)) catch {
+            ScalarError.Invalid => fail .Evaluation("invalid timedelta unit"),
+            _ => fail .Evaluation("date value out of range"),
+        }
+        return if x is .Date(_) { .Date(result.days) } else { .DateTime(result) }
+    }
+    let days = match x {
+        .Date(d) => d,
+        .DateTime(t) => t.days,
+        _ => {
+            if name == "date_trunc" { fail .Evaluation("date_trunc requires a date or datetime") }
+            fail .Evaluation("date part requires a date or datetime")
+        }
+    }
+    if name == "date_trunc" {
+        if args.len() < 2 { fail .Invalid("date_trunc requires a unit") }
+        let .String(unit) = args[1] else { fail .Invalid("date_trunc requires a unit") }
+        let .Some(result) = truncate_day(days, unit) else { fail .Invalid("date_trunc unit is not supported") }
+        return .Date(result)
+    }
+    let date = std.time.civil_from_days(days)
+    integer(match name {
+        "year" => date.year.to_i64(),
+        "month" => date.month.to_i64(),
+        "day" => date.day.to_i64(),
+        _ => (date.month.to_i64() - 1) / 3 + 1,
+    })
+}
+
+priv fn function(name: str, op: str, args: Vec<Scalar>, maximum: u64) -> Scalar fails { Error } {
+    let x = args.get_cloned(0) ?? Scalar.Null
+    if name == "coalesce" {
+        for v in args {
+            if !(v is .Null) { return v.clone() }
+        }
+        return .Null
+    }
+    if name == "is_blank" { return .Bool(x is .Null || x is .String("")) }
+    if name == "to_integer" {
+        if args.len() != 1 { fail .Invalid("to_integer requires one argument") }
+        let n: Option<i64> = if x is .String(s) {
+            let .Some(f) = finite_float(s.trim()) else { return .Null }
+            let .Some(q) = rational.Rational.from_f64(f) else { return .Null }
+            if op == "exact" && q.floor_bigint() != q.ceil_bigint() { fail .Unsupported("text has a fractional part") }
+            try q.round_even_bigint().to_i64_checked()
+        } else { try int_argument(x) }
+        if n is .Some(v) { return integer(v) }
+        return .Null
+    }
+    if name == "contains" || name == "date_diff" {
+        if args.len() < 2 { fail .Invalid("$name requires 2 arguments") }
+        if x is .Null || args[1] is .Null { return if name == "contains" { .Bool(false) } else { .Null } }
+        if name == "contains" { return .Bool(python_text(x)?.contains(python_text(args[1])?)) }
+        let .Some(days) = date_diff(x, args[1], args.len() == 2) else { fail .Evaluation("date_diff requires matching date or datetime types") }
+        return integer(days)
+    }
+    if x is .Null { return .Null }
+    match name {
+        "abs" => unary_number(x, false)?,
+        "round" => rounded(x, if args.len() > 1 { int_argument(args[1])? } else { 0 })?,
+        "floor" | "ceil" => {
+            let .Some(q) = exact(x) else { fail .Evaluation("floor/ceil requires a number") }
+            .Int(if name == "floor" { q.floor_bigint() } else { q.ceil_bigint() })
+        }
+        "lower" | "upper" => bounded_string(cased(x, name)?, maximum)?,
+        "trim" => .String(dv.pycompat.strip(python_text(x)?)),
+        "substring" => {
+            if args.len() < 3 { fail .Invalid("substring requires 3 arguments") }
+            substring(python_text(x)?, int_argument(args[1])?, int_argument(args[2])?)
+        }
+        "length" => {
+            let .String(s) = x else { fail .Evaluation("object has no len()") }
+            integer(char_count(s))
+        }
+        "cast" => x,
+        "split" => {
+            if args.len() < 3 { fail .Invalid("split requires 3 arguments") }
+            let s = python_text(x)?
+            let sep = python_text(args[1])?
+            if sep.is_empty() { fail .Evaluation("empty separator") }
+            let idx = int_argument(args[2])?
+            let parts = s.split(sep)
+            if idx > 0 && idx.to_u64() <= parts.len() { .String(parts[idx.to_u64() - 1].clone()) } else { .Null }
+        }
+        "to_string" => .String(python_text(x)?),
+        "hour" | "minute" | "second" => {
+            let .DateTime(t) = x else { fail .Evaluation("time part requires a datetime") }
+            integer(match name { "hour" => t.seconds / 3600, "minute" => t.seconds / 60 % 60, _ => t.seconds % 60 })
+        }
+        _ => date_function(name, x, args)?,
+    }
+}
+
+priv fn filter_operand(x: Scalar, raw: Scalar) -> Option<Scalar> {
+    if x is .Null || raw is .Null { return .Some(raw.clone()) }
+    if (x is .Bool(_)) != (raw is .Bool(_)) { return .None }
+    if x is .Decimal(_) && raw is .Float(f) {
+        let parsed: Option<Decimal> = try parse_decimal(dv.pycompat.float_repr(f))
+        return .Some(.Decimal(parsed?))
+    }
+    if x is .Date(_) && raw is .String(s) { return .Some(.Date(date_iso(s, false)?)) }
+    if x is .DateTime(t) && t.offset.is_none() && raw is .String(s) {
+        if date_iso(s, false) is .Some(days) { return .Some(.DateTime(Moment { days })) }
+        let m = datetime_iso(s, false)?
+        if m.offset.is_some() { return .None }
+        return .Some(.DateTime(m))
+    }
+    .Some(raw.clone())
+}
+
+priv fn text_filter(op: str) -> bool {
+    op is "contains" | "not_contains" | "starts_with" | "not_starts_with" | "ends_with" | "not_ends_with"
+}
+
+priv fn predicate_ok(pred: Predicate, x: Scalar) -> bool fails { Error } {
+    let op = pred.op.clone()
+    if op == "is_null" { return x is .Null }
+    if op == "is_not_null" { return !(x is .Null) }
+    if text_filter(op) {
+        if x is .Null { return false }
+        if pred.values.is_empty() { fail .Invalid("text predicate requires operand") }
+        let source = cased(x, "fold")?
+        let pattern = cased(pred.values[0], "fold")?
+        let matched = match op {
+            "contains" | "not_contains" => source.contains(pattern),
+            "starts_with" | "not_starts_with" => source.starts_with(pattern),
+            _ => source.ends_with(pattern),
+        }
+        return matched != op.starts_with("not_")
+    }
+    if op == "in" || op == "not_in" {
+        for raw in pred.values {
+            if filter_operand(x, raw) is .Some(v) && equal(x, v) { return op == "in" }
+        }
+        return op == "not_in"
+    }
+    if pred.values.is_empty() { return false }
+    let .Some(v) = filter_operand(x, pred.values[0]) else { return op == "ne" }
+    if op == "eq" || op == "ne" { return equal(x, v) == (op == "eq") }
+    let .Some(ord) = compare(x, v) else { return false }
+    if op == "between" {
+        if pred.values.len() < 2 || ord is .Less { return false }
+        let .Some(hi) = filter_operand(x, pred.values[1]) else { return false }
+        return compare(x, hi) is .Some(.Less) | .Some(.Equal)
+    }
+    compare_op(op, ord)
+}

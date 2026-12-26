@@ -1,0 +1,249 @@
+namespace dv.pycompat
+
+priv struct Decimal {
+    digits: str
+    exponent: i64
+}
+
+pub fn is_float_text(text: str) -> bool { text.contains(".") || text.contains("e") || text.contains("E") }
+
+pub fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { .. } => {
+            let .Some(number) = value.as_f64() else { return false }
+            number != 0.0
+        }
+        .Str { .. } | .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+pub fn number_text(text: str) -> str {
+    if !is_float_text(text) { return text.clone() }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    float_repr(parsed ?? std.f64.NAN)
+}
+
+pub fn scalar_text(value: std.json.Value) -> Option<str> {
+    match value {
+        .Null => .Some("None"),
+        .Bool { value: flag } => .Some(if flag { "True" } else { "False" }),
+        .Number { value: number } => .Some(number_text(number.text)),
+        .Str { value: text } => .Some(text.clone()),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn shortest(magnitude: f64) -> Decimal {
+    let text = ""
+    text.push_f64_shortest(magnitude)
+    let mantissa_end = text.find("e") ?? text.len()
+    let exponent: i64 = 0
+    if mantissa_end < text.len() {
+        let from = if text.byte(mantissa_end + 1) == '+' { mantissa_end + 2 } else { mantissa_end + 1 }
+        exponent = std.num.parse_i64(text[from..]) ?? 0
+    }
+    let digits = ""
+    let point: Option<u64> = .None
+    let leading: u64 = 0
+    for i in 0..mantissa_end {
+        let c = text.byte(i)
+        if c == '.' {
+            point = .Some(digits.len() + leading)
+        } else if c == '0' && digits.is_empty() {
+            leading += 1
+        } else {
+            digits.push(text[i..i + 1])
+        }
+    }
+    let whole = point ?? (digits.len() + leading)
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    Decimal { digits: digits[0..end].clone(), exponent: exponent + whole.to_i64() - leading.to_i64() - 1 }
+}
+
+priv fn power_of_five(exponent: u64) -> Option<u64> {
+    if exponent > 27 { return .None }
+    let out: u64 = 1
+    for i in 0..exponent { out *= 5 }
+    .Some(out)
+}
+
+priv fn even_shortest_tie(value: f64, number: Decimal) -> Option<Decimal> {
+    if (number.digits.byte(number.digits.len() - 1) - '0') % 2 == 0 { return .None }
+    let decimal_power = number.exponent - number.digits.len().to_i64() + 1
+    if decimal_power >= 0 { return .None }
+    let bits = value.to_bits()
+    let raw_exponent = ((bits >> 52) & 0x7ff).to_i64()
+    let significand = (bits & 0xfffffffffffff) | (if raw_exponent != 0 { 0x10000000000000u64 } else { 0u64 })
+    let trailing: i64 = 0
+    while significand % 2 == 0 {
+        significand = significand / 2
+        trailing += 1
+    }
+    if std.num.max(raw_exponent, 1) - 1075 + trailing != decimal_power - 1 { return .None }
+    let .Some(scale) = power_of_five((0 - decimal_power).to_u64()) else { return .None }
+    if significand > std.u64.MAX / scale { return .None }
+    let midpoint = significand * scale
+    let parsed: Option<u64> = try std.num.parse_u64(number.digits)
+    let .Some(coefficient) = parsed else { return .None }
+    let twice = coefficient * 2
+    let distance = if midpoint > twice { midpoint - twice } else { twice - midpoint }
+    if distance != 1 { return .None }
+    let even = (midpoint / 2 + midpoint % 2) / 2 * 2
+    let candidate: Option<f64> = try std.num.parse_f64("${even}e$decimal_power")
+    if !(candidate is .Some(read) && read == value) { return .None }
+    let digits = "$even"
+    let exponent = decimal_power + digits.len().to_i64() - 1
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    .Some(Decimal { digits: digits[0..end].clone(), exponent })
+}
+
+pub fn float_repr(value: f64) -> str {
+    if std.f64.is_nan(value) { return "nan" }
+    let negative = value.to_bits() >> 63 == 1
+    let out = if negative { "-" } else { "" }
+    if std.f64.is_infinite(value) {
+        out.push("inf")
+        return out
+    }
+    if value == 0.0 {
+        out.push("0.0")
+        return out
+    }
+    let magnitude = if negative { -value } else { value }
+    let plain = shortest(magnitude)
+    let number = even_shortest_tie(magnitude, plain) ?? plain
+    let size = number.digits.len()
+    if number.exponent >= -4 && number.exponent < 0 {
+        out.push("0.")
+        for i in 0..(0 - number.exponent - 1).to_u64() { out.push("0") }
+        out.push(number.digits)
+    } else if number.exponent >= 0 && number.exponent < 16 {
+        let split = number.exponent.to_u64() + 1
+        if size <= split {
+            out.push(number.digits)
+            for i in 0..split - size { out.push("0") }
+            out.push(".0")
+        } else {
+            out.push(number.digits[0..split])
+            out.push(".")
+            out.push(number.digits[split..])
+        }
+    } else {
+        out.push(number.digits[0..1])
+        if size > 1 {
+            out.push(".")
+            out.push(number.digits[1..])
+        }
+        out.push(if number.exponent < 0 { "e-" } else { "e+" })
+        let exponent = (if number.exponent < 0 { 0 - number.exponent } else { number.exponent }).to_u64()
+        if exponent < 10 { out.push("0") }
+        out.push_u64(exponent)
+    }
+    out
+}
+
+pub fn json_float(value: f64) -> str {
+    let text = float_repr(value)
+    let at = text.find("e") ?? text.len()
+    if at == text.len() { return text }
+    let mantissa = text[0..at].clone()
+    let shown = text[at + 1..].clone()
+    let power = std.num.parse_i64(shown.replace("+", "")) ?? 0
+    if power > 0 { return "${mantissa}e+$power" }
+    if power != -5 { return "${mantissa}e$power" }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${mantissa.replace("-", "").replace(".", "")}"
+}
+
+pub fn parse_float(raw: str) -> Option<f64> {
+    let ascii = ""
+    for c in raw.chars() {
+        if c < 127 {
+            push_code(mut ascii, c)
+        } else if is_space(c) {
+            ascii.push(" ")
+        } else {
+            let .Some(digit) = decimal(c) else { return .None }
+            push_code(mut ascii, '0' + digit)
+        }
+    }
+    let start: u64 = 0
+    let end = ascii.len()
+    while start < end && is_ascii_blank(ascii.byte(start)) { start += 1 }
+    while end > start && is_ascii_blank(ascii.byte(end - 1)) { end -= 1 }
+    let cleaned = ""
+    let previous: u8 = 0
+    for i in start..end {
+        let c = ascii.byte(i)
+        let c_is_digit = c >= '0' && c <= '9'
+        if c == '_' {
+            if !(previous >= '0' && previous <= '9') { return .None }
+        } else {
+            if previous == '_' && !c_is_digit { return .None }
+            cleaned.push(ascii[i..i + 1])
+        }
+        previous = c
+    }
+    if previous == '_' { return .None }
+    parse_rust_float(cleaned)
+}
+
+priv fn is_ascii_blank(c: u8) -> bool { c == ' ' || (c >= 0x09 && c <= 0x0d) }
+
+priv fn parse_rust_float(text: str) -> Option<f64> {
+    let signed = text.starts_with("-") || text.starts_with("+")
+    let body = lower(if signed { text[1..].clone() } else { text.clone() })
+    let magnitude: Option<f64> = if body == "inf" || body == "infinity" {
+        .Some(std.f64.INFINITY)
+    } else if body == "nan" {
+        .Some(std.f64.NAN)
+    } else {
+        parse_decimal(body)
+    }
+    let .Some(value) = magnitude else { return .None }
+    .Some(if text.starts_with("-") { -value } else { value })
+}
+
+priv fn parse_decimal(body: str) -> Option<f64> {
+    let at: u64 = 0
+    let digits: u64 = 0
+    let canonical = ""
+    while at < body.len() && body.byte(at) >= '0' && body.byte(at) <= '9' {
+        canonical.push(body[at..at + 1])
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { canonical.push("0") }
+    if at < body.len() && body.byte(at) == '.' {
+        at += 1
+        canonical.push(".")
+        let fraction = at
+        while at < body.len() && body.byte(at) >= '0' && body.byte(at) <= '9' {
+            canonical.push(body[at..at + 1])
+            digits += 1
+            at += 1
+        }
+        if at == fraction { canonical.push("0") }
+    }
+    if digits == 0 { return .None }
+    if at < body.len() && body.byte(at) == 'e' {
+        canonical.push("e")
+        at += 1
+        if at < body.len() && (body.byte(at) == '+' || body.byte(at) == '-') {
+            canonical.push(body[at..at + 1])
+            at += 1
+        }
+        let exponent = at
+        while at < body.len() && body.byte(at) >= '0' && body.byte(at) <= '9' {
+            canonical.push(body[at..at + 1])
+            at += 1
+        }
+        if at == exponent { return .None }
+    }
+    if at != body.len() { return .None }
+    try std.num.parse_f64(canonical)
+}

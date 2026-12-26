@@ -1,0 +1,382 @@
+namespace dv.service_hydration
+
+priv fn put_u16(mut out: std.bytes.Bytes, value: u64) {
+    out.push_byte((value & 255).to_u8())
+    out.push_byte(((value >> 8) & 255).to_u8())
+}
+
+priv fn record(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    put_u16(mut out, kind)
+    put_u16(mut out, body.len)
+    out.push_bytes(body)
+}
+
+priv fn fields(values: Vec<u64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for value in values { put_u16(mut out, value) }
+    out
+}
+
+priv fn pad_to(mut out: std.bytes.Bytes, size: u64) { while out.len() < size { out.push_byte(0) } }
+
+priv fn short_text(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_u16(mut out, text.len())
+    out.push_byte(0)
+    out.push_str(text)
+    out
+}
+
+priv fn number_record(row: u64, column: u64, style: u64, value: f64) -> std.bytes.Bytes {
+    let out = fields([row, column, style])
+    out.push_u64_le(value.to_bits())
+    out
+}
+
+priv fn sheet_records() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    record(mut out, 0x809, fields([0x600, 0x10, 0, 0, 0, 0, 0, 0]).view_of())
+    for i in 0..3 { record(mut out, 0xfd, fields([0, i, 0, i, 0]).view_of()) }
+    record(mut out, 0x203, number_record(1, 0, 0, 7.0).view_of())
+    record(mut out, 0x203, number_record(1, 1, 1, 46082.0).view_of())
+    let yes = fields([1, 2, 0])
+    yes.push_bytes([1, 0])
+    record(mut out, 0x205, yes.view_of())
+    let packed = fields([2, 0, 0])
+    packed.push_u32_le((250 << 2) | 3)
+    record(mut out, 0x27e, packed.view_of())
+    let formula = fields([2, 2, 0, 0, 0, 0, 0xffff, 0, 0, 0])
+    record(mut out, 0x06, formula.view_of())
+    record(mut out, 0x207, short_text("computed").view_of())
+    record(mut out, 0x0a, [])
+    out
+}
+
+priv fn global_records(sheet_at: u64, page: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    record(mut out, 0x809, fields([0x600, 5, 0, 0, 0, 0, 0, 0]).view_of())
+    record(mut out, 0x42, fields([page]).view_of())
+    record(mut out, 0xe0, fields([0, 0]).view_of())
+    record(mut out, 0xe0, fields([0, 14]).view_of())
+    let bound = std.bytes.Bytes.new()
+    bound.push_u32_le(sheet_at.to_u32())
+    bound.push_bytes([0, 0, 4, 0])
+    bound.push_str("Data")
+    record(mut out, 0x85, bound.view_of())
+    let strings = fields([3, 0, 3, 0])
+    strings.push_bytes(short_text("Id").view_of())
+    strings.push_bytes(short_text("Day").view_of())
+    put_u16(mut strings, 4)
+    strings.push_byte(0)
+    strings.push_str("Fl")
+    record(mut out, 0xfc, strings.view_of())
+    let rest = std.bytes.Bytes.new()
+    rest.push_byte(1)
+    put_u16(mut rest, 'a')
+    put_u16(mut rest, 0xf1)
+    record(mut out, 0x3c, rest.view_of())
+    record(mut out, 0x0a, [])
+    out
+}
+
+priv fn workbook_stream(page: u64) -> std.bytes.Bytes {
+    let size = global_records(0, page).len()
+    let out = global_records(size, page)
+    out.push_bytes(sheet_records().view_of())
+    out
+}
+
+priv struct EntrySpec {
+    name: str
+    kind: u8
+    child: u32
+    start: u32
+    size: u64
+}
+
+priv fn directory_entry(mut out: std.bytes.Bytes, spec: EntrySpec) {
+    let from = out.len()
+    for i in 0..spec.name.len() { put_u16(mut out, spec.name.byte(i).to_u64()) }
+    pad_to(mut out, from + 64)
+    put_u16(mut out, (spec.name.len() + 1) * 2)
+    out.push_byte(spec.kind)
+    out.push_byte(1)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(spec.child)
+    pad_to(mut out, from + 116)
+    out.push_u32_le(spec.start)
+    out.push_u64_le(spec.size)
+}
+
+priv fn compound_header(mini_fat: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+    pad_to(mut out, 24)
+    for value in [0x3eu64, 3, 0xfffe, 9, 6] { put_u16(mut out, value) }
+    pad_to(mut out, 44)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u32_le(4096)
+    out.push_u32_le(mini_fat)
+    out.push_u32_le(if mini_fat == 0xfffffffe { 0 } else { 1 })
+    out.push_u32_le(0xfffffffe)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    while out.len() < 512 { out.push_byte(0xff) }
+    out
+}
+
+priv fn chain_table(mut out: std.bytes.Bytes, first: u32, count: u32, slots: u64) {
+    let from = out.len()
+    for i in 0..count { out.push_u32_le(if i + 1 == count { 0xfffffffe } else { first + i + 1 }) }
+    while out.len() < from + slots * 4 { out.push_u32_le(0xffffffff) }
+}
+
+priv fn legacy_file(name: str, stream: [u8], is_small: bool) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(stream)
+    if !is_small { pad_to(mut body, 4096) }
+    while body.len() % 512 != 0 { body.push_byte(0) }
+    let sectors = (body.len() / 512).to_u32()
+    let out = compound_header(if is_small { 2 } else { 0xfffffffe })
+    let first: u32 = if is_small { 3 } else { 2 }
+    out.push_u32_le(0xfffffffd)
+    out.push_u32_le(0xfffffffe)
+    if is_small { out.push_u32_le(0xfffffffe) }
+    chain_table(mut out, first, sectors, 128 - first.to_u64())
+    let entries = out.len()
+    let size = if is_small { stream.len } else { body.len() }
+    directory_entry(mut out, EntrySpec { name: "Root Entry", kind: 5, child: 1, start: if is_small { first } else { 0xfffffffe }, size: if is_small { body.len() } else { 0 } })
+    directory_entry(mut out, EntrySpec { name: name.clone(), kind: 2, child: 0xffffffff, start: if is_small { 0 } else { first }, size })
+    pad_to(mut out, entries + 512)
+    if is_small { chain_table(mut out, 0, ((stream.len + 63) / 64).to_u32(), 128) }
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn row_texts(sheet: Sheet, row: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for column in 0..sheet.columns { out.push(cell_text(sheet.cell(row, column))) }
+    out
+}
+
+test "a BIFF workbook reads through both stream layouts" {
+    let stream = workbook_stream(1200)
+    for is_small in [true, false] {
+        let book = XlsBook.open(legacy_file("Workbook", stream.view_of(), is_small).view_of())?
+        assert book.sheet_names() == ["Data"]
+        let sheet = book.sheet("Data")?
+        assert sheet.rows == 3 && sheet.columns == 3
+        assert row_texts(sheet, 0) == ["Id", "Day", "Flañ"]
+        assert row_texts(sheet, 1) == ["7", "2026-03-01 00:00:00", "True"]
+        assert row_texts(sheet, 2) == ["2.5", "", "computed"]
+        assert (try book.sheet("Gone")).is_err()
+    }
+}
+
+priv fn legacy_refusal(data: [u8]) -> str {
+    if (try XlsBook.open(data)) is .Err(SheetFault { message }) { message.clone() } else { "accepted" }
+}
+
+test "broken BIFF workbooks are refused" {
+    assert legacy_refusal("fake") == "Cfb error: Invalid CFB file (wrong magic number)"
+    assert legacy_refusal(legacy_file("Other", workbook_stream(1200).view_of(), true).view_of()) == "Cfb error: Stream 'Workbook' not found"
+    assert legacy_refusal(legacy_file("Workbook", workbook_stream(932).view_of(), true).view_of()).contains("Codepage 3A4 not found")
+    let locked = std.bytes.Bytes.new()
+    record(mut locked, 0x2f, [1, 0])
+    assert legacy_refusal(legacy_file("Workbook", locked.view_of(), true).view_of()) == "Workbook is password protected"
+    let cycle = legacy_file("Workbook", workbook_stream(1200).view_of(), false)
+    cycle.set(512 + 9 * 4, 2)
+    cycle.set(512 + 9 * 4 + 1, 0)
+    cycle.set(512 + 9 * 4 + 2, 0)
+    cycle.set(512 + 9 * 4 + 3, 0)
+    assert legacy_refusal(cycle.view_of()) == "Cfb error: sector chain has a cycle"
+}
+
+test "a truncated BIFF workbook never traps" {
+    let whole = legacy_file("Workbook", workbook_stream(1200).view_of(), true)
+    let at: u64 = 0
+    let wrong: Vec<u64> = []
+    while at < whole.len() {
+        if (try XlsBook.open(whole.view_of()[0..at])).is_ok() && at + 512 <= whole.len() { wrong.push(at) }
+        at += 97
+    }
+    assert at > 1200
+    assert wrong.is_empty()
+    let i: u64 = 512
+    while i < whole.len() {
+        let changed = std.bytes.Bytes.new()
+        changed.push_bytes(whole.view_of())
+        changed.set(i, whole.byte(i) ^ 0xff)
+        let _ = try XlsBook.open(changed.view_of())
+        i += 13
+    }
+}
+
+priv const SHEET_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+priv fn sheet_xml(rows: str) -> str { "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"$SHEET_NS\"><sheetData>$rows</sheetData></worksheet>" }
+
+priv fn inline(place: str, text: str) -> str { "<c r=\"$place\" t=\"inlineStr\"><is><t>$text</t></is></c>" }
+
+priv fn modern_file(sheets: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    let entries = ""
+    let relations = ""
+    for i in 0..sheets.len() {
+        let id = i + 1
+        entries.push("<sheet name=\"${sheets[i].0}\" sheetId=\"$id\" r:id=\"rId$id\"/>")
+        relations.push("<Relationship Id=\"rId$id\" Type=\"$REL_NS/worksheet\" Target=\"worksheets/sheet$id.xml\"/>")
+        archive.put("xl/worksheets/sheet$id.xml", sheets[i].1, .Deflated)?
+    }
+    archive.put("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$REL_NS/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", .Stored)?
+    archive.put("xl/workbook.xml", "<workbook xmlns=\"$SHEET_NS\" xmlns:r=\"$REL_NS\"><sheets>$entries</sheets></workbook>", .Stored)?
+    archive.put("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>", .Stored)?
+    archive.put("xl/styles.xml", "<styleSheet xmlns=\"$SHEET_NS\"><fonts count=\"1\"><font/></fonts><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>", .Stored)?
+    for (path, body) in extra { archive.put(path, body, .Stored)? }
+    archive.to_bytes()
+}
+
+priv fn orders_xml() -> str {
+    let head = "<row r=\"1\">${inline("A1", "Order ID")}${inline("B1", "Sales")}${inline("C1", "Active")}${inline("D1", "Order Date")}${inline("E1", "Note")}</row>"
+    let first = "<row r=\"2\"><c r=\"A2\" t=\"n\"><v>1</v></c><c r=\"B2\" t=\"n\"><v>10.5</v></c><c r=\"C2\" t=\"b\"><v>1</v></c><c r=\"D2\" s=\"1\" t=\"n\"><v>46082</v></c>${inline("E2", "alpha")}</row>"
+    let second = "<row r=\"3\"><c r=\"A3\" t=\"n\"><v>2</v></c><c r=\"B3\" t=\"n\"><v>20</v></c><c r=\"C3\" t=\"b\"><v>0</v></c><c r=\"D3\" s=\"1\" t=\"n\"><v>46083</v></c></row>"
+    sheet_xml("$head$first$second")
+}
+
+priv fn write_book(path: str) needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let people = sheet_xml("<row r=\"1\">${inline("A1", "Ignore")}</row><row r=\"2\"><c r=\"A2\" t=\"n\"><v>1</v></c></row>")
+    std.sys.Fs.write(path, modern_file([("People", people), ("Orders", orders_xml())], [])?)?
+}
+
+test "an Excel table exports to CSV with M types" {
+    provide { std.sys.MemFs } {
+        write_book("/book.xlsx")?
+        let done = export_excel_table("/book.xlsx", "/out/Orders.csv", .Some("Orders$$"))?
+        assert std.sys.Fs.read_text("/out/Orders.csv")? == "Order ID,Sales,Active,Order Date,Note\n1,10.5,True,2026-03-01,alpha\n2,20.0,False,2026-03-02,\n"
+        let types: Vec<str> = []
+        for (name, m_type) in done.column_types.entries_cloned() { types.push("$name=$m_type") }
+        assert types == ["Active=type logical", "Note=type text", "Order Date=type datetime", "Order ID=Int64.Type", "Sales=type number"]
+        assert (try export_excel_table("/book.xlsx", "/out/x.csv", .Some("Gone"))) is .Err(problem) && problem.message == "No se pudo asociar la hoja 'Gone' con Excel. Disponibles: People, Orders"
+    }
+}
+
+priv const NEVER: str = "complete"
+
+test "the connector reads a sheet inside its limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        write_book("/data/book.xlsx")?
+        let connector = LocalExcelConnector.new("/data", "book.xlsx", ConnectorOptions { sheet_name: .Some("Orders") })?
+        assert connector.sheet_info()? == ExcelSheetInfo { sheet_name: "Orders", columns: ["Order ID", "Sales", "Active", "Order Date", "Note"] }
+        let all = connector.materialize(.None, ConnectorLimits {}, || false)?
+        assert all.rows_emitted == 2 && all.stopped_reason == NEVER
+        let types: Vec<str> = []
+        for column in all.schema { types.push(column.data_type.clone()) }
+        assert types == ["int64", "float64", "boolean", "timestamp", "string"]
+        let .TimestampMicros { values } = all.batches[0].data[3] else { fail packaged("the date column has another type") }
+        assert moment_text(values[0] ?? 0) == "2026-03-01 00:00:00"
+        let limited = connector.materialize(.None, ConnectorLimits { max_rows: .Some(1), batch_size: 10 }, || false)?
+        assert limited.rows_emitted == 1 && limited.stopped_reason == "row_limit"
+        let cancelled = connector.materialize(.None, ConnectorLimits {}, || true)?
+        assert cancelled.rows_emitted == 0 && cancelled.stopped_reason == "cancelled" && cancelled.schema[0].data_type == "string"
+        let late = connector.materialize(.None, ConnectorLimits { max_seconds: .Some(0.0) }, || false)?
+        assert late.stopped_reason == "time_limit"
+        let picked = connector.materialize(.Some(["Note", "Sales"]), ConnectorLimits {}, || false)?
+        assert picked.batches[0].columns == ["Note", "Sales"]
+        let missing = try connector.materialize(.Some(["Nope", "Sales"]), ConnectorLimits {}, || false)
+        assert missing is .Err(problem) && problem.message == "requested columns not present in sheet: [\"Nope\"]"
+        assert (try connector.materialize(.None, ConnectorLimits { batch_size: 0 }, || false)).is_err()
+        assert (try connector.materialize(.None, ConnectorLimits { max_seconds: .Some(-1.0) }, || false)) is .Err(bad) && bad.message == "max_seconds must be >= 0, got -1"
+    }
+}
+
+test "formulas without a value are empty and errors stay text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let rows = "<row r=\"1\">${inline("A1", "name")}${inline("B1", "computed")}</row><row r=\"2\">${inline("A2", "a")}<c r=\"B2\"><f>1+1</f></c></row><row r=\"3\">${inline("A3", "b")}<c r=\"B3\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c></row>"
+        std.sys.Fs.write("/formula.xlsx", modern_file([("Data", sheet_xml(rows))], [])?)?
+        let found = LocalExcelConnector.new("/", "formula.xlsx", ConnectorOptions {})?.materialize(.None, ConnectorLimits {}, || false)?
+        let .Utf8 { values } = found.batches[0].data[1] else { fail packaged("the computed column has another type") }
+        assert values == [Option<str>.None, .Some("#DIV/0!")]
+    }
+}
+
+priv fn connector_refusal(path: str, options: ConnectorOptions) -> str needs { std.sys.Fs } {
+    if (try LocalExcelConnector.new("/data", path, options)) is .Err(ExcelConnectorError { message }) { message.clone() } else { "accepted" }
+}
+
+test "the connector refuses unsafe paths and files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        write_book("/data/book.xlsx")?
+        for name in ["/data/legacy.xls", "/data/macro.xlsm", "/outside.xlsx"] { std.sys.Fs.write(name, std.slice.to_vec<u8>("fake"))? }
+        let refused = [
+            ("../outside.xlsx", "path escapes the connector sandbox: '../outside.xlsx'"),
+            ("/outside.xlsx", "absolute paths are forbidden: '/outside.xlsx'"),
+            ("C:\\x.xlsx", "drive letters are forbidden: 'C:\\x.xlsx'"),
+            ("\\\\host\\x.xlsx", "UNC paths are forbidden: '\\\\host\\x.xlsx'"),
+            (" ", "relative_path is empty"),
+            ("legacy.xls", "legacy .xls (BIFF) is not supported; save the workbook as .xlsx"),
+            ("macro.xlsm", "macro-enabled .xlsm workbooks are not ingested (no executable macros)"),
+            ("a.txt", "unsupported workbook extension '.txt'; expected .xlsx or .xltx"),
+            ("gone.xlsx", "workbook does not exist: gone.xlsx"),
+        ]
+        for (path, reason) in refused { assert connector_refusal(path, ConnectorOptions {}) == reason }
+        assert connector_refusal("book.xlsx", ConnectorOptions { max_file_bytes: .Some(10) }).ends_with("exceeds the configured maximum 10")
+        assert connector_refusal("book.xlsx", ConnectorOptions { batch_size: .Some(0) }) == "batch_size must be a positive int"
+        std.sys.Fs.symlink("/outside.xlsx", "/data/link.xlsx")?
+        assert connector_refusal("link.xlsx", ConnectorOptions {}) == "path escapes the connector sandbox: 'link.xlsx'"
+    }
+}
+
+priv fn first_sheet(rows: str) -> Sheet fails { SheetFault, zip.Error } { XlsxBook.open(modern_file([("S", sheet_xml(rows))], [])?)?.sheet("S")? }
+
+test "headers must be present and unique for the connector" {
+    assert (try normalize_headers(first_sheet("")?)) is .Err(none) && none.message == "workbook sheet has no header row"
+    let twice = first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", " a ")}</row>")?
+    assert (try normalize_headers(twice)) is .Err(problem) && problem.message == "duplicated header 'a'; column names must be unique"
+    let gap = first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("C1", "c")}</row>")?
+    assert (try normalize_headers(gap)) is .Err(empty) && empty.message == "empty header at column 2; headers are required"
+    assert pandas_headers(gap) == ["a", "Unnamed: 1", "c"]
+    assert pandas_headers(first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", "a")}${inline("C1", "a")}</row>")?) == ["a", "a.1", "a.2"]
+    assert pandas_headers(first_sheet("<row r=\"1\">${inline("A1", "a")}${inline("B1", "a")}${inline("C1", "a.1")}</row>")?) == ["a", "a.2", "a.1"]
+    assert pandas_headers(first_sheet("<row r=\"1\">${inline("A1", "a.1")}${inline("B1", "a")}${inline("C1", "a")}</row>")?) == ["a.1", "a", "a.2"]
+}
+
+test "shared strings, entities and typed cells are read" {
+    let shared = ("xl/sharedStrings.xml", "<sst xmlns=\"$SHEET_NS\" count=\"2\"><si><t>a &amp; b</t></si><si><r><t>ri</t></r><r><t>ch</t></r><rPh><t>no</t></rPh></si></sst>")
+    let rows = "<row r=\"3\"><c r=\"B3\" t=\"s\"><v>0</v></c><c r=\"C3\" t=\"s\"><v>1</v></c><c r=\"D3\" t=\"str\"><v>x&lt;y</v></c><c r=\"E3\" t=\"d\"><v>2024-02-03T04:05:06</v></c><c r=\"F3\"><v>1.25</v></c></row>"
+    let book = XlsxBook.open(modern_file([("S", sheet_xml(rows))], [shared.clone()])?)?
+    let sheet = book.sheet("S")?
+    assert sheet.rows == 1 && sheet.columns == 5
+    assert row_texts(sheet, 0) == ["a & b", "rich", "x<y", "2024-02-03T04:05:06", "1.25"]
+    let beyond = modern_file([("S", sheet_xml("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>9</v></c></row>"))], [shared.clone()])?
+    assert (try XlsxBook.open(beyond)?.sheet("S")) is .Err(SheetFault { message }) && message == "Cell string index not found in shared strings table"
+}
+
+test "hostile sheets are refused before memory is used" {
+    let far = sheet_xml("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"1048576\"><c r=\"XFD1048576\"><v>1</v></c></row>")
+    let book = XlsxBook.open(modern_file([("S", far)], [])?)?
+    assert (try book.sheet("S")) is .Err(SheetFault { message }) && message == "Cell limit exceeded (17179869184 cells requested, max 100000000)"
+    let entity = "<!DOCTYPE x [<!ENTITY a \"aaaa\">]><worksheet xmlns=\"$SHEET_NS\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"str\"><v>&a;</v></c></row></sheetData></worksheet>"
+    let expanded = XlsxBook.open(modern_file([("S", entity)], [])?)?
+    assert !((try expanded.sheet("S")) is .Ok(sheet) && cell_text(sheet.cell(0, 0)).contains("aaaa"))
+    assert (try XlsxBook.open("not a zip")).is_err()
+}
+
+test "the extension decides the workbook reader" {
+    provide { std.sys.MemFs } {
+        write_book("/a.xlsx")?
+        write_book("/a.XLSX")?
+        write_book("/a.xls")?
+        std.sys.Fs.write("/b.bin", std.slice.to_vec<u8>("text"))?
+        assert Workbook.open("/a.xlsx")?.sheet_names() == ["People", "Orders"]
+        assert Workbook.open("/a.XLSX")?.sheet_names() == ["People", "Orders"]
+        assert (try Workbook.open("/a.xls")) is .Err(wrong) && wrong.message == "Xls error: Cfb error: Invalid CFB file (wrong magic number)"
+        assert (try Workbook.open("/b.bin")) is .Err(unknown) && unknown.message == "Cannot detect file format"
+        assert (try Workbook.open("/gone.xlsx")) is .Err(gone) && gone.message == "Xlsx error: I/O error: No such file or directory (os error 2)"
+    }
+}

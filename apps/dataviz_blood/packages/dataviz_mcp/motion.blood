@@ -1,0 +1,261 @@
+namespace dv.dataviz_mcp
+
+priv const DRAFT_HINT: str = "the snapshot must be readable, unexpired and contain numeric cells."
+priv const PREPARE_HINT: str = "scenes must bind numeric cells of a fresh, unexpired snapshot within the typed contract."
+priv const CHANGE_HINT: str = "the job state and spec_hash must allow this action."
+priv const RENDER_HINT: str = "the job must be prepared and readable."
+
+@derive(Eq, Show)
+pub struct MotionPlan {
+    pub action: str
+    pub project: str
+    pub snapshot: str
+    pub job: str
+    pub hash: str
+}
+
+priv fn job_fields() -> Vec<str> {
+    [
+        "job_id",
+        "project_id",
+        "snapshot_id",
+        "snapshot_hash",
+        "spec_hash",
+        "motion_id",
+        "version_ref",
+        "query_hash",
+        "status",
+        "attempts",
+        "error",
+        "engine",
+        "engine_version",
+        "freshness",
+        "expires_at",
+        "duration_seconds",
+        "width",
+        "height",
+        "fps",
+        "render_verified",
+        "inspection_passed",
+        "audio_expected",
+        "output",
+        "output_sha256",
+    ]
+}
+
+priv fn is_motion_status(status: str) -> bool {
+    match status {
+        "prepared" | "queued" | "building" | "inspecting" | "rendering" | "completed" | "failed" | "cancelled"
+        | "interrupted" => true,
+        _ => false,
+    }
+}
+
+priv fn inconsistent_motion() -> ToolFailure { failure("MCP_INTERNAL_ERROR", "Inconsistent motion response.") }
+
+priv fn rejected_motion(problem: ToolFailure, hint: str) -> ToolFailure {
+    if problem.code != "MCP_INVALID_ARGUMENT" { return problem.clone() }
+    failure("MCP_INVALID_ARGUMENT", "Motion request rejected: $hint")
+}
+
+priv fn carries_token(value: std.json.Value, token: str) -> bool {
+    match value {
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if carries_token(values.get(i), token) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if carries_token(items.get(i), token) { return true }
+            }
+            false
+        }
+        .Str { value: content } => content.contains(token),
+        _ => false,
+    }
+}
+
+priv fn motion_id(args: std.json.Value, key: str) -> str fails { ToolFailure } {
+    let .Some(raw) = text_member(args, key) else { fail invalid_argument("Missing $key.") }
+    let clean = validate_path_id(raw, key)?
+    if clean != raw || contains_sensitive_text(raw) { fail invalid_argument("Invalid $key.") }
+    clean
+}
+
+priv fn motion_fields(action: str) -> Vec<str> fails { ToolFailure } {
+    match action {
+        "draft" => ["action", "project_id", "snapshot_id"],
+        "prepare" => ["action", "project_id", "snapshot_id", "spec"],
+        "status" => ["action", "project_id", "job_id"],
+        "render" | "cancel" | "retry" => ["action", "project_id", "job_id", "spec_hash"],
+        _ => fail invalid_argument("Choose a listed action."),
+    }
+}
+
+pub fn plan_motion(args: std.json.Value, token: str) -> MotionPlan fails { ToolFailure } {
+    let action = text_member(args, "action") ?? ""
+    let allowed = motion_fields(action)?
+    for key in keys_of(args) {
+        if !allowed.contains(key) { fail invalid_argument("Unexpected field for this action.") }
+    }
+    if !token.is_empty() && carries_token(args, token) { fail invalid_argument("Do not include credentials in arguments.") }
+    let plan = MotionPlan { action: action.clone(), project: motion_id(args, "project_id")?, snapshot: "", job: "", hash: "" }
+    if action == "draft" || action == "prepare" {
+        plan.snapshot = motion_id(args, "snapshot_id")?
+        if action == "draft" { return plan }
+        if !has(args, "spec") { fail invalid_argument("Missing spec.") }
+        validate_motion_spec(member(args, "spec"))?
+        if !is_text(member(args, "spec"), "snapshot_id", plan.snapshot) {
+            fail invalid_argument("spec.snapshot_id must match snapshot_id.")
+        }
+        return plan
+    }
+    plan.job = motion_id(args, "job_id")?
+    if action != "status" { plan.hash = digest_field(args, "spec_hash", "spec_hash")? }
+    plan
+}
+
+priv fn is_job_id(raw: str) -> bool {
+    match (try validate_path_id(raw, "job_id")) {
+        .Ok(id) => id == raw,
+        .Err(_) => false,
+    }
+}
+
+priv fn scene_view(binding: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let out = Record.new()
+    for key in ["scene_id", "row", "column", "evidence_id"] {
+        let entry = member(binding, key)
+        if !(entry.is_str() || entry.is_number()) { fail inconsistent_motion() }
+        out.put(key, entry)
+    }
+    out.finish()
+}
+
+priv fn job_view(job: std.json.Value, project: str) -> Record fails { ToolFailure } {
+    if !is_job_id(text_member(job, "job_id") ?? "") || !is_text(job, "project_id", project)
+        || !is_motion_status(text_member(job, "status") ?? "") || (text_member(job, "snapshot_id") ?? "").is_empty()
+        || !is_sha256(text_member(job, "spec_hash") ?? "") {
+        fail inconsistent_motion()
+    }
+    let out = Record.new()
+    for key in job_fields() {
+        if !has(job, key) { continue }
+        if !is_scalar(member(job, key)) { fail inconsistent_motion() }
+        out.put(key, member(job, key))
+    }
+    if !member(job, "bindings").is_array() { fail inconsistent_motion() }
+    let scenes: Vec<std.json.Value> = []
+    for binding in items_of(member(job, "bindings")) { scenes.push(scene_view(binding)?) }
+    out.put("scenes", list(scenes))
+    out
+}
+
+priv fn download(path: str, media_type: str) -> Record {
+    let out = Record.new()
+    out.put("api_path", text(path))
+    out.put("media_type", text(media_type))
+    out
+}
+
+pub fn motion_job(job: std.json.Value, project: str, expected: Option<str>, hash: Option<str>) -> std.json.Value
+    fails { ToolFailure } {
+    let view = job_view(job, project)?
+    let id = text_member(job, "job_id") ?? ""
+    if expected is .Some(wanted) && wanted != id { fail inconsistent_motion() }
+    if hash is .Some(wanted) && !is_text(job, "spec_hash", wanted) { fail inconsistent_motion() }
+    let base = "/api/projects/$project/motion/$id"
+    let downloads = Record.new()
+    downloads.put("captions", download("$base/captions", "text/vtt").finish())
+    let sha256 = text_member(job, "output_sha256") ?? ""
+    let verified = member(job, "render_verified").as_bool() ?? false
+    if is_text(job, "status", "completed") && verified && is_sha256(sha256) {
+        let video = download("$base/video", "video/mp4")
+        video.put("sha256", text(sha256))
+        downloads.put("video", video.finish())
+    }
+    view.put("downloads", downloads.finish())
+    view.finish()
+}
+
+pub fn motion_draft(draft: std.json.Value, snapshot: str) -> std.json.Value fails { ToolFailure } {
+    if !has(draft, "spec") { fail inconsistent_motion() }
+    let spec = member(draft, "spec")
+    validate_motion_spec(spec)?
+    if !is_text(spec, "snapshot_id", snapshot) { fail inconsistent_motion() }
+    single("spec", spec)
+}
+
+pub fn motion_handoff(review: std.json.Value, project: str, job: str, hash: str) -> std.json.Value fails { ToolFailure } {
+    if !has(review, "spec") { fail inconsistent_motion() }
+    let spec = member(review, "spec")
+    validate_motion_spec(spec)?
+    let prepared = motion_job(member(review, "job"), project, .Some(job.clone()), .None)?
+    if !is_text(prepared, "status", "prepared") {
+        fail failure(
+            "MCP_STATE_CONFLICT",
+            "The job is not waiting for approval. Read status; retry after a failed, cancelled or interrupted job.",
+        )
+    }
+    if !is_text(prepared, "spec_hash", hash) {
+        fail invalid_argument("spec_hash does not belong to this prepared job. Read status.")
+    }
+    let snapshot = text_member(prepared, "snapshot_id") ?? ""
+    if !is_text(spec, "snapshot_id", snapshot) { fail inconsistent_motion() }
+    let out = Record.new()
+    out.put("kind", text("motion_render_review"))
+    out.put("target", text("DataVIZ"))
+    out.put("state", text("awaiting_human_approval"))
+    out.put("render_started", flag(false))
+    out.put("instructions", text("Rendering has not started and an agent cannot start it. Ask the person who authorized this call to open DataVIZ, open the Análisis result of snapshot $snapshot in project $project, expand 'Video del análisis', enter $job under 'ID del trabajo preparado' and click 'Revisar trabajo'. After checking the scenes they confirm 'Confirmo generar este video con las escenas revisadas.' and click 'Generar video'. Then read status until the job is completed."))
+    out.put("requirements", texts([
+        "The approving person must be signed in to DataVIZ with the same account that authorized this call; the job is bound to it.",
+        "That account needs author access to the project.",
+        "The snapshot must stay fresh and unexpired until rendering completes.",
+    ]))
+    out.put("job", prepared)
+    out.put("spec", spec)
+    single("handoff", out.finish())
+}
+
+priv fn post_motion(token: str, path: Vec<str>, body: std.json.Value, hint: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    post_json(token, path, body) catch { problem => fail rejected_motion(problem, hint) }
+}
+
+priv fn review_motion(token: str, plan: MotionPlan) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let review = get_raw(token, ["api", "projects", plan.project.clone(), "motion", plan.job.clone(), "review"])?
+    checked(motion_handoff(review, plan.project, plan.job, plan.hash)?, token)?
+}
+
+pub fn run_motion(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let plan = plan_motion(args, token)?
+    let path: Vec<str> = ["api", "projects", plan.project.clone(), "motion"]
+    match plan.action {
+        "draft" => {
+            path.push("draft")
+            let draft = post_motion(token, path, single("snapshot_id", text(plan.snapshot)), DRAFT_HINT)?
+            with_member(motion_draft(draft, plan.snapshot)?, "project_id", text(plan.project))
+        }
+        "prepare" => {
+            let body = Record.new()
+            body.put("snapshot_id", text(plan.snapshot))
+            body.put("spec", member(args, "spec"))
+            motion_job(post_motion(token, path, body.finish(), PREPARE_HINT)?, plan.project, .None, .None)?
+        }
+        "status" => {
+            path.push(plan.job.clone())
+            checked(motion_job(get_raw(token, path)?, plan.project, .Some(plan.job.clone()), .None)?, token)?
+        }
+        "render" => review_motion(token, plan) catch { problem => fail rejected_motion(problem, RENDER_HINT) },
+        _ => {
+            path.push(plan.job.clone())
+            path.push(plan.action.clone())
+            let response = post_motion(token, path, single("spec_hash", text(plan.hash)), CHANGE_HINT)?
+            let expected: Option<str> = if plan.action == "cancel" { .Some(plan.job.clone()) } else { .None }
+            motion_job(response, plan.project, expected, .Some(plan.hash.clone()))?
+        }
+    }
+}

@@ -1,0 +1,72 @@
+namespace dv.tableau_parser
+
+priv const MAX_NESTING: u64 = 127
+
+priv fn hex_unit(text: str, at: u64) -> Option<u32> {
+    if at + 4 > text.len() { return .None }
+    let out: u32 = 0
+    for i in at..at + 4 {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        out = out * 16 + digit.to_u32()
+    }
+    .Some(out)
+}
+
+pub fn has_lone_surrogate(text: str) -> bool {
+    let at: u64 = 0
+    while (try text.find_from("\\", at)).ok() is .Some(found) {
+        if found + 1 >= text.len() || text.byte(found + 1) != 'u' {
+            at = std.num.min(found + 2, text.len())
+            continue
+        }
+        let .Some(first) = hex_unit(text, found + 2) else { return false }
+        at = found + 6
+        if first < 0xd800 || first > 0xdfff { continue }
+        if first > 0xdbff || at + 1 >= text.len() || text.byte(at) != '\\' || text.byte(at + 1) != 'u' { return true }
+        let .Some(second) = hex_unit(text, at + 2) else { return true }
+        if second < 0xdc00 || second > 0xdfff { return true }
+        at += 6
+    }
+    false
+}
+
+priv fn number_token(text: str) -> str {
+    let at = text.find("e") ?? (text.find("E") ?? text.len())
+    if at == text.len() { return text.clone() }
+    let next = text.byte(at + 1)
+    let sign = if next == '+' || next == '-' { "" } else { "+" }
+    "${text[0..at]}e$sign${text[at + 1..]}"
+}
+
+priv fn settled(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    match value {
+        .Number { value: number } => .Some(.Number { value: std.json.Number { text: number_token(number.text) } }),
+        .List { items } => {
+            if depth == MAX_NESTING { return .None }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let .Some(item) = settled(items[i], depth + 1) else { return .None }
+                out.push(move item)
+            }
+            .Some(.List { items: out })
+        }
+        .Object { keys, values } => {
+            if depth == MAX_NESTING { return .None }
+            let out = entries()
+            for i in 0..keys.len() {
+                let .Some(item) = settled(values[i], depth + 1) else { return .None }
+                put(mut out, keys[i], move item)
+            }
+            .Some(entries_json(out))
+        }
+        _ => .Some(value.clone()),
+    }
+}
+
+pub fn loose_json(text: str) -> Option<std.json.Value> {
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if has_lone_surrogate(text) { return .None }
+    settled(value, 0)
+}
+
+pub fn float_json(value: f64) -> std.json.Value { .Number { value: std.json.Number { text: dv.pycompat.json_float(value) } } }

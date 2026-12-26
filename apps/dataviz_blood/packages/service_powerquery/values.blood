@@ -1,0 +1,211 @@
+namespace dv.service_powerquery
+
+struct EvalTable {
+    columns: Vec<str>
+    types: Vec<str>
+    rows: Vec<Vec<MValue>>
+}
+
+enum MValue {
+    Scalar { scalar: Scalar }
+    List { items: Vec<MValue> }
+    Record { fields: std.BTreeMap<str, MValue> }
+    Table { table: EvalTable }
+    Workbook { index: u64, promote: bool }
+    LocalFile { key: str }
+    Type { name: str }
+    Each { node: u64, scope: u64 }
+    SplitByNothing
+    ExtraValuesError
+    OrderAscending
+}
+
+pub struct ExcelTable {
+    pub columns: Vec<str>
+    pub types: Vec<str>
+    pub rows: Vec<Vec<Scalar>>
+}
+
+priv fn null_value() -> MValue { .Scalar { scalar: .Null } }
+
+priv fn bool_value(value: bool) -> MValue { .Scalar { scalar: .Bool { value } } }
+
+priv fn int_value(value: i64) -> MValue { .Scalar { scalar: .Int { value } } }
+
+priv fn text_value(value: str) -> MValue { .Scalar { scalar: text_scalar(value) } }
+
+priv fn is_null(value: MValue) -> bool {
+    match value {
+        .Scalar { scalar } => scalar is .Null,
+        _ => false,
+    }
+}
+
+priv fn is_text(value: MValue, expected: str) -> bool {
+    match value {
+        .Scalar { scalar: .Text { value: text } } => text == expected,
+        _ => false,
+    }
+}
+
+fn MValue.into_scalar(move value: MValue) -> Scalar fails { PowerQueryError } {
+    match move value {
+        .Scalar { scalar } => {
+            check_scalar(scalar)?
+            scalar
+        }
+        _ => fail invalid(),
+    }
+}
+
+fn MValue.text(value: MValue) -> str fails { PowerQueryError } {
+    match value {
+        .Scalar { scalar: .Text { value: text } } => text.clone(),
+        _ => fail invalid(),
+    }
+}
+
+fn MValue.logical(value: MValue) -> bool fails { PowerQueryError } {
+    match value {
+        .Scalar { scalar: .Bool { value: flag } } => flag,
+        _ => fail invalid(),
+    }
+}
+
+fn MValue.into_table(move value: MValue) -> EvalTable fails { PowerQueryError } {
+    match move value {
+        .Table { table } => table,
+        _ => fail invalid(),
+    }
+}
+
+fn MValue.into_list(move value: MValue) -> Vec<MValue> fails { PowerQueryError } {
+    match move value {
+        .List { items } => items,
+        _ => fail invalid(),
+    }
+}
+
+fn MValue.into_exact_list(move value: MValue, count: u64) -> Vec<MValue> fails { PowerQueryError } {
+    let items = value.into_list()?
+    if items.len() != count { fail invalid() }
+    items
+}
+
+fn MValue.type_name(value: MValue) -> str fails { PowerQueryError } {
+    match value {
+        .Type { name } => type_name_from_m(name)?,
+        _ => fail unsupported(),
+    }
+}
+
+priv fn taken(mut items: Vec<MValue>, index: u64) -> MValue { std.mem.replace(mut items[index], .SplitByNothing) }
+
+priv fn from_excel(move table: ExcelTable) -> EvalTable {
+    let rows: Vec<Vec<MValue>> = []
+    for row in table.rows {
+        let cells: Vec<MValue> = []
+        for cell in row { cells.push(.Scalar { scalar: cell.clone() }) }
+        rows.push(cells)
+    }
+    EvalTable { columns: table.columns, types: table.types, rows }
+}
+
+priv fn check_columns(names: Vec<str>) fails { PowerQueryError } {
+    let seen = std.BTreeMap.new<str, ()>()
+    for name in names {
+        if name.is_empty() || seen.contains(name) { fail invalid() }
+        seen.insert(name.clone(), ())
+    }
+}
+
+priv fn column_name_list(move value: MValue) -> Vec<str> fails { PowerQueryError } {
+    match value {
+        .Scalar { .. } => {
+            let name = value.text()?
+            [name]
+        }
+        .List { items } => text_list(items)?,
+        _ => fail invalid(),
+    }
+}
+
+priv fn text_list(items: Vec<MValue>) -> Vec<str> fails { PowerQueryError } {
+    let names: Vec<str> = []
+    for item in items { names.push(item.text()?) }
+    names
+}
+
+priv fn column_indices(table: EvalTable, names: Vec<str>) -> Vec<u64> fails { PowerQueryError } {
+    let by_name = std.BTreeMap.new<str, u64>()
+    for i in 0..table.columns.len() { by_name.insert(table.columns[i].clone(), i) }
+    let seen = std.BTreeMap.new<u64, ()>()
+    let out: Vec<u64> = []
+    for name in names {
+        let .Some(index) = by_name.get_cloned(name) else { fail invalid() }
+        if seen.contains(index) { fail invalid() }
+        seen.insert(index, ())
+        out.push(index)
+    }
+    out
+}
+
+priv fn row_key(scalar: Scalar) -> dv.dax_parser.power_query_rows.Key {
+    match scalar {
+        .Null => .Null,
+        .Bool { value } => .Logical { value },
+        .Int { value } => .Number { bits: number_bits(value.to_f64()) },
+        .Float { value } => .Number { bits: number_bits(value) },
+        .Text { value } => .Text { text: value.clone() },
+        .Date { day } => .Text { text: day_text(day) },
+        .DateTime { at } => .Text { text: moment_text(at) },
+        .DateTimeZone { at } => .Text { text: zoned_text(at) },
+    }
+}
+
+priv fn repeated(text: str, count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(text.clone()) }
+    out
+}
+
+priv fn numbered_columns(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count { out.push("Column${i + 1}") }
+    out
+}
+
+priv fn finite_number(value: Scalar) -> f64 fails { PowerQueryError } {
+    let .Some(number) = value.as_f64() else { fail invalid() }
+    valid_number(number)?
+}
+
+priv fn integer_divide(left: Scalar, right: Scalar) -> Scalar fails { PowerQueryError } {
+    if left is .Null || right is .Null { return .Null }
+    let dividend = finite_number(left)?
+    let divisor = finite_number(right)?
+    if divisor == 0.0 { fail invalid() }
+    let quotient = std.f64.trunc(dividend / divisor)
+    .Int { value: valid_number(quotient)?.to_i64() }
+}
+
+priv fn add_days(value: Scalar, days: Scalar) -> Scalar fails { PowerQueryError } {
+    if value is .Null || days is .Null { return .Null }
+    let count = finite_number(days)?
+    if std.f64.fract(count) != 0.0 { fail unsupported() }
+    match value {
+        .Date { day } => {
+            let .Some(moved) = day_after(day, count.to_i64()) else { fail invalid() }
+            .Date { day: moved }
+        }
+        .DateTime { at } => {
+            let .Some(moved) = moment_after(at, count.to_i64()) else { fail invalid() }
+            .DateTime { at: moved }
+        }
+        .DateTimeZone { at } => {
+            let .Some(moved) = moment_after(at, count.to_i64()) else { fail invalid() }
+            .DateTimeZone { at: moved }
+        }
+        _ => fail invalid(),
+    }
+}

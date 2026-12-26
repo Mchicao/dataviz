@@ -1,0 +1,149 @@
+namespace dv.semantic_authoring
+
+pub struct Operation {
+    pub kind: OpKind
+    pub target: Target
+    pub name: str
+    pub payload: Option<std.json.Value>
+}
+
+@derive(Copy, Eq)
+pub enum ChangeKind {
+    Added
+    Removed
+    Changed
+}
+
+pub struct Change {
+    pub target: Target
+    pub name: str
+    pub kind: ChangeKind
+}
+
+pub fn ChangeKind.label(kind: ChangeKind) -> str {
+    match kind {
+        .Added => "added",
+        .Removed => "removed",
+        .Changed => "changed",
+    }
+}
+
+pub fn Operation.parse(raw: std.json.Value) -> Operation fails { Invalid } {
+    require_object(raw, "authoring operation")?
+    let head = operation_head(raw, ["kind", "target", "name", "payload"], "semantic")?
+    let raw_payload = member(raw, "payload")
+    let payload: Option<std.json.Value> = .None
+    if head.kind == "remove" {
+        if !raw_payload.is_null() { fail invalid("remove ops must not carry a payload") }
+    } else {
+        if !raw_payload.is_object() {
+            let label = if head.kind == "" { "authoring" } else { head.kind.clone() }
+            fail invalid("$label ops require an object payload")
+        }
+        payload = .Some(parse_semantic_item(head.target, raw_payload)?)
+    }
+    let .Some(kind) = op_kind(head.kind) else {
+        fail invalid("op kind not allowed: ${py_str(head.kind)}; allowlist=['add', 'remove', 'update']")
+    }
+    let .Some(target) = Target.parse(head.target) else {
+        fail invalid("op target not allowed: ${py_str(head.target)}; allowlist=['entity', 'filter', 'metric', 'parameter', 'relationship', 'rls_intent']")
+    }
+    if head.name == "" { fail invalid("op.name must be a non-empty string") }
+    if payload is .Some(parsed) && text(parsed, "name") != head.name {
+        fail invalid("payload.name ${py_str(text(parsed, "name"))} must equal op.name ${py_str(head.name)}")
+    }
+    Operation { kind, target, name: head.name, payload }
+}
+
+priv fn opaque_dax_body(item: std.json.Value) -> Option<str> {
+    let .Some(expression) = item.get_view("expression") else { return .None }
+    if text(expression, "kind") != "opaque" { return .None }
+    member(expression, "value").as_str()
+}
+
+priv fn guard_opaque_authoring(operation: Operation, current: std.json.Value) fails { EngineError } {
+    let .Some(payload) = operation.payload else { return }
+    if operation.target == .Entity {
+        let bodies = std.BTreeMap.new<str, Option<str>>()
+        for field in entries(current, "fields", []) {
+            bodies.insert(text(field, "name").to_owned(), opaque_dax_body(field))
+        }
+        for field in entries(payload, "fields", []) {
+            let proposed = opaque_dax_body(field)
+            if proposed.is_none() { continue }
+            if (bodies.get_cloned(text(field, "name")) ?? .None) != proposed {
+                fail EngineError.rejected("opaque_guard", "authoring cannot introduce or modify opaque DAX field bodies")
+            }
+        }
+    }
+    if operation.target != .Metric { return }
+    let proposed = opaque_dax_body(payload)
+    if proposed.is_none() { return }
+    if operation.kind == .Add {
+        fail EngineError.rejected("opaque_guard", "authoring cannot introduce opaque DAX metrics")
+    }
+    if opaque_dax_body(current) != proposed {
+        fail EngineError.rejected("opaque_guard", "authoring cannot introduce or modify opaque DAX bodies")
+    }
+}
+
+pub fn materialize(model: SemanticModel, operations: [Operation], budget: Budget) -> SemanticModel fails { EngineError } {
+    check_operation_count(operations.len(), budget)?
+    let working: Vec<Keyed> = []
+    for section in model.sections { working.push(keyed(section.clone(), "name")) }
+    for operation in operations {
+        let index = operation.target.index()
+        let described = "${operation.target.label()} ${py_str(operation.name)}"
+        if operation.kind != .Remove {
+            let current = keyed_get(working[index], operation.name)
+            if current.is_none() == (operation.kind == .Add) {
+                let before: std.json.Value = match current {
+                    .Some(found) => found.to_owned(),
+                    .None => .Null,
+                }
+                guard_opaque_authoring(operation, before)?
+            }
+        }
+        apply_identity(mut working[index], operation.kind, operation.name, operation.payload.clone(), described)?
+    }
+    let sections: Vec<Vec<std.json.Value>> = []
+    working.drain_with { move section => sections.push(keyed_items(section)) }
+    let result = SemanticModel { name: model.name.clone(), description: model.description.clone(), sections }
+    result.validate() catch { Invalid { message } => fail EngineError.rejected("model_invariant", message) }
+    check_new_expression_cycles(model, result, budget)?
+    result
+}
+
+priv fn section_index(model: SemanticModel, target: Target) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    let position: u64 = 0
+    for item in model.section(target) {
+        out.insert(text(item, "name").to_owned(), position)
+        position += 1
+    }
+    out
+}
+
+pub fn diff(before: SemanticModel, after: SemanticModel) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    for target in Target.all() {
+        let old = section_index(before, target)
+        let new = section_index(after, target)
+        for item in after.section(target) {
+            let name = text(item, "name")
+            if !old.contains(name) { changes.push(Change { target, name: name.to_owned(), kind: .Added }) }
+        }
+        for item in before.section(target) {
+            let name = text(item, "name")
+            if !new.contains(name) { changes.push(Change { target, name: name.to_owned(), kind: .Removed }) }
+        }
+        for item in before.section(target) {
+            let name = text(item, "name")
+            let .Some(position) = new.get_cloned(name) else { continue }
+            if !values_equal(item, after.section(target)[position], .Strict) {
+                changes.push(Change { target, name: name.to_owned(), kind: .Changed })
+            }
+        }
+    }
+    changes
+}

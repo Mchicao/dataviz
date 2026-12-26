@@ -1,0 +1,169 @@
+namespace dv.ast_render_plan
+
+priv const PLAIN: str = "{'rows':['[ds].[none:Region:nk]'],'columns':['[ds].[sum:Sales:qk]'],'datasources':['ds']}"
+priv const PLACED: str = "{'type-v2':'worksheet'}"
+priv const SALES: str = "{'kind':'measure_ref','value':['null',null],'data_type':'unknown','name':'Sales','entity':'','op':'','distinct':false,'children':[]}"
+
+priv fn field_text(name: str) -> str { SALES.replace("measure_ref", "field_ref").replace("Sales", name) }
+
+priv fn control_field(values: str, field: str) -> str fails { Fail } {
+    let input = sample(PLAIN, PLACED, "{'operator':'in','values':['East']}")?
+    change(mut input, "dashboards/0/attributes", tag("{'controls':[{'field':'$field','values':$values}]}")?)
+    shown(compile(input)?, "interaction_pages/0/filters/0/target_field")
+}
+
+test "unselected controls target the logical field" {
+    assert control_field("['(All)']", "yr:Order Date:ok")? == "'Order Date'"
+    assert control_field("[]", "yr:Order Date:ok")? == "'Order Date'"
+    assert control_field("[2024]", "yr:Order Date:ok")? == "'yr:Order Date:ok'"
+    assert control_field("['East']", "none:Region:nk")? == "'Region'"
+}
+
+test "forecast columns stay out of semantic bindings" {
+    let input = sample("{'columns':['[ds].[tmn:Order Date:qk]'],'rows':['[ds].[sum:Sales:qk]'],'datasources':['ds']}", PLACED, "{'operator':'in','values':['East']}")?
+    change(mut input, "worksheets/0/forecast", tag("{'enabled':true,'period':'month','confidence_level':95}")?)
+    let output = compile(input)?
+    assert shown(output, "visuals/0/forecast/horizon") == "12"
+    assert shown(output, "visuals/0/data_roles/color") == "'field:Forecast Indicator'"
+    assert shown(output, "visuals/0/data_roles/upper_bound") == "'field:Forecast Upper'"
+    let bindings = every(output, "presentation_pages/0/visuals/0/bindings")
+    assert bindings.len() == 2
+    assert is_text_at(bindings[0], "field_name", "Order Date") && is_text_at(bindings[1], "field_name", "Sales")
+}
+
+test "forecasts over whole numbers keep only the history" {
+    let input = sample("{'columns':['[ds].[none:Season:qk]'],'rows':['[ds].[sum:Sales:qk]'],'datasources':['ds']}", PLACED, "{}")?
+    change_text(mut input, "datasources/0/fields/+", "{'name':'[Season]','attributes':['mapping',[[['string','datatype'],['string','integer']]]],'unnamed':[]}")?
+    change(mut input, "worksheets/0/forecast", tag("{'enabled':true,'period':'month'}")?)
+    change_text(mut input, "worksheets/0/mark", "'Automatic'")?
+    let output = compile(input)?
+    assert shown(output, "visuals/0/forecast") == "null"
+    assert shown(output, "visuals/0/kind") == "'line'"
+    assert !shown(output, "visuals/0/data_roles").contains("upper_bound")
+    assert shown(output, "visuals/0/query/group_by/0/name") == "'Season'"
+    assert shown(output, "capabilities").contains(UNDATED_FORECAST)
+}
+
+test "compiles dashboard visual controls and filters" {
+    let output = compile(sample(PLAIN, "{'x':10,'y':'20','w':'decimal 300.5','h':200,'type-v2':'worksheet'}", "{'operator':'in','values':['East',1]}")?)?
+    assert shown(output, "visuals/0/name") == "'Dash::Sheet'"
+    assert shown(output, "visuals/0/kind") == "'bar'"
+    assert shown(output, "visuals/0/data_roles") == "{'x_axis':'measure:Sales','y_axis':'field:Region'}"
+    assert shown(output, "visuals/0/geometry") == "{'x':10.0,'y':20.0,'width':300.5,'height':200.0,'z_index':0,'layout_mode':'tiled'}"
+    assert shown(output, "visuals/0/query/group_by/0/name") == "'Region'"
+    assert shown(output, "visuals/0/query/filters/0/values/1") == "['integer','1']"
+    assert shown(output, "filters/0/target/entity") == "'ds'"
+    assert shown(output, "visuals/1/query/from_datasource") == "'ds'"
+    assert shown(output, "interaction_pages/0/filters/0/values") == "[]"
+    assert shown(output, "interaction_pages/0/filters/0/operator") == "'equals'"
+    assert shown(output, "presentation_pages/0/visuals/0/bindings/1/display_name") == "'Area'"
+    assert shown(output, "metadata/source/artifact_name") == "'Book.twb'"
+    assert every(output, "capabilities").len() == 4
+}
+
+test "count pills keep the customer grain and distinct alias" {
+    let output = compile(sample("{'rows':['none:Customer:nk'],'columns':['cnt:Receipt:qk','cntd:Receipt:qk'],'encodings':{'text':['[ds].[count:Receipt:qk]']}}", "{}", "{}")?)?
+    assert shown(output, "visuals/0/query/group_by") == "[${field_text("Customer")}]"
+    assert every(output, "visuals/0/query/select").len() == 3
+    assert shown(output, "visuals/0/query/select/0/aggregation") == "'count'"
+    assert shown(output, "visuals/0/query/select/1/aggregation") == "'count_distinct'"
+    assert shown(output, "visuals/0/query/select/1/alias") == "'Receipt__count_distinct'"
+    assert shown(output, "presentation_pages/0/visuals/0/bindings/1/field_name") == "'Receipt'"
+    assert shown(output, "presentation_pages/0/visuals/0/bindings/1/aggregation") == "'count_distinct'"
+}
+
+priv fn aggregate_filter(pill: str, operator: str, values: str, sheet: str) -> std.json.Value fails { Fail } {
+    let attrs = merged("{'rows':['none:Region:nk'],'columns':['sum:Sales:qk'],'datasources':['ds']}", sheet)?
+    let input = sample(attrs, PLACED, "{'filter_kind':'aggregate','class':'quantitative','operator':'$operator','values':$values}")?
+    change(mut input, "filters/0/name", text_json("[ds].[$pill]"))
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Ratio','aggregation':'','entity':'ds'},{'name':'Share','aggregation':'','entity':'ds'}]")?
+    add_calculation(mut input, "Ratio", "SUM([Sales]) / 2")?
+    add_calculation(mut input, "Share", "SUM([Sales]) / TOTAL (SUM([Sales]))")?
+    add_field(mut input, "Ratio")?
+    add_field(mut input, "Share")?
+    compile(input)?
+}
+
+test "aggregate filters run after grouping" {
+    let output = aggregate_filter("sum:Sales:qk", "between", "[1000,'decimal 2000.5']", "{}")?
+    assert notice(output, "filter") == ""
+    assert shown(output, "filters") == "[]"
+    assert shown(output, "visuals/0/query/filters") == "[{'op':'is_not_null','expression':$SALES,'values':[]},{'op':'gte','expression':$SALES,'values':[['integer','1000']]},{'op':'lte','expression':$SALES,'values':[['decimal','2000.5']]}]"
+    let conditions = [item.clone() for item in every(output, "interaction_pages/0/filters") if is_text_at(item, "scope", "visual")]
+    assert conditions.len() == 3
+    assert shown(conditions[1], "target_field") == "'measure:ds.Sales'"
+    assert shown(conditions[1], "operator") == "'greater_than_or_equals'"
+    assert shown(conditions[1], "target_visual_ids") == "['Dash::Sheet']"
+    for item in [("avg:Sales:qk", "aggregate:avg:ds.Sales"), ("ctd:Region:qk", "aggregate:count_distinct:ds.Region"), ("usr:Ratio:qk", "measure:ds.Ratio")] {
+        let other = aggregate_filter(item.0, "gte", "[5]", "{}")?
+        assert notice(other, "filter") == ""
+        let last = every(other, "interaction_pages/0/filters")
+        assert is_text_at(last[last.len() - 1], "target_field", item.1)
+    }
+}
+
+priv fn is_refused(pill: str, values: str, sheet: str) -> bool fails { Fail } {
+    let output = aggregate_filter(pill, "gte", values, sheet)?
+    notice(output, "filter") == AGGREGATED_FILTER && shown(output, "visuals/0/query/filters") == "[]" && shown(output, "filters") == "[]"
+}
+
+test "aggregate filters that would change the result keep a notice" {
+    for pill in ["usr:Share:qk", "med:Sales:qk", "pcto:sum:Sales:qk", "usr:Missing:qk"] { assert is_refused(pill, "[5]", "{}")? }
+    assert is_refused("min:Region:qk", "['2024-01-01']", "{}")?
+    for sheet in ["{'mixed_detail':true}", "{'unread_pills':['none:City:nk']}", "{'encodings':{'color':['attr:Region:nk']}}", "{'encodings':{'text':['usr:Share:qk']}}", "{'datasources':['ds','other']}"] {
+        assert is_refused("sum:Sales:qk", "[5]", sheet)?
+    }
+    let kept = aggregate_filter("sum:Sales:qk", "gte", "[5]", "{'unread_pills':['none:Region:nk','sum:Sales:qk']}")?
+    assert notice(kept, "filter") == ""
+}
+
+priv fn text_table(members: str, operator: str) -> std.json.Value fails { Fail } {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'columns':['[ds].[:Measure Names]'],'encodings':{'text':['[ds].[Multiple Values]']},'datasources':['ds']}", PLACED, "{'operator':'$operator','values':$members}")?
+    change(mut input, "filters/0/name", text_json("[ds].[:Measure Names]"))
+    change(mut input, "worksheets/0/mark", text_json("text"))
+    compile(input)?
+}
+
+test "measure names filters choose the measures of a text table" {
+    let single = text_table("['[ds].[max:Sales:qk]']", "in")?
+    assert notice(single, "filter") == ""
+    assert shown(single, "visuals/0/query/select/1/aggregation") == "'max'"
+    let double = text_table("['[ds].[sum:Sales:qk]','[ds].[avg:Sales:qk]']", "in")?
+    assert notice(double, "filter") == ""
+    assert shown(double, "visuals/0/kind") == "'table'"
+    assert shown(double, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales','label_2':'measure:Sales__avg'}"
+    assert shown(double, "visuals/0/query/select/2/aggregation") == "'avg'"
+    for item in [("sum:Sales:qk", "not_in"), ("std:Sales:qk", "in"), ("pcto:sum:Sales:qk", "in"), ("sum:Missing:qk", "in")] {
+        let refused_table = text_table("['[ds].[${item.0}]']", item.1)?
+        assert notice(refused_table, "filter") != ""
+        assert shown(refused_table, "visuals/0/data_roles") == "{'y_axis':'field:Region'}"
+    }
+}
+
+priv fn sorted(rows: str, columns: str, sort: str) -> str fails { Fail } {
+    let sheet = "{'rows':$rows,'columns':$columns,'encodings':{'text':['sum:Sales:qk']},'sorts':[$sort]}"
+    shown(compile(sample(sheet, "{}", "{}")?)?, "visuals/0/query/sort_by")
+}
+
+priv fn by(expression: str, direction: str) -> str { "{'expression':$expression,'direction':'$direction'}" }
+
+priv fn measure_order(kind: str, using: str) -> str { "{'kind':'$kind','direction':'DESC','column':'[ds].[none:Area:nk]','using':'$using'}" }
+
+test "sorts follow a projected measure or the dimension order" {
+    let one = "['none:Region:nk']"
+    let two = "['none:Region:nk','none:City:nk']"
+    let sales = "[ds].[sum:Sales:qk]"
+    let by_region = by(field_text("Region"), "asc")
+    let city = by(field_text("City"), "asc")
+    let total = by(SALES.replace("measure_ref", "lod").replace("Sales", "exclude").replace("'children':[]", "'children':[$SALES,${field_text("City")}]"), "desc")
+    assert sorted(one, "[]", measure_order("shelf", sales))? == "[${by(SALES, "desc")}]"
+    let average = SALES.replace("measure_ref", "agg").replace("Sales", "avg").replace("'children':[]", "'children':[${field_text("Sales")}]")
+    assert sorted(one, "[]", measure_order("shelf", "[ds].[avg:Sales:qk]"))? == "[${by(average, "desc")}]"
+    for using in ["[other].[sum:Sales:qk]", "[ds].[sum:Missing:qk]"] {
+        assert sorted(one, "[]", measure_order("shelf", using))? == "[$by_region]"
+    }
+    assert sorted(two, "[]", measure_order("shelf", sales))? == "[${by(SALES, "desc")},$by_region,$city]"
+    assert sorted(two, "[]", measure_order("computed", sales))? == "[$total,$by_region,$city]"
+    assert sorted(one, "['none:City:nk']", measure_order("shelf", sales))? == "[$total,$by_region,$city]"
+    assert sorted(two, "[]", "{'kind':'alphabetic','direction':'DESC','column':'[ds].[none:City:nk]'}")? == "[$by_region,${by(field_text("City"), "desc")}]"
+}

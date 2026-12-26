@@ -1,0 +1,252 @@
+namespace dv.service_powerquery
+
+priv const FIELD_KEYS: [str; 5] = ["type", "name", "dataType", "expression", "sourceColumn"]
+
+priv struct Computed {
+    columns: Vec<str>
+    rows: Vec<Vec<std.json.Value>>
+}
+
+priv struct Shape {
+    rows: u64
+    columns: Vec<str>
+}
+
+priv fn calculation_invalid() -> SourceUnavailable { unavailable("calculation_invalid") }
+
+priv fn calculation_unsupported() -> SourceUnavailable { unavailable("calculation_unsupported") }
+
+priv fn calculation_fields(table: SourceNode) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    let .Some(payload) = table.raw_payload else { return .List { items: out } }
+    let .Some(columns) = payload.get_view("columns") else { return .List { items: out } }
+    let .List { items } = columns else { return .Null }
+    for i in 0..items.len() {
+        if !items.get(i).is_object() {
+            out.push(.Null)
+            continue
+        }
+        let kept = std.json.object()
+        for key in FIELD_KEYS { if items.get(i).get_view(key) is .Some(found) { kept.push(key, found.to_owned()) } }
+        out.push(kept.finish())
+    }
+    .List { items: out }
+}
+
+priv fn needs_calculation(fields: std.json.Value) -> bool {
+    let .List { items } = fields else { return true }
+    for i in 0..items.len() {
+        if !items.get(i).is_object() || attribute_is(items.get(i), "type", "calculated") { return true }
+    }
+    false
+}
+
+priv fn refresh_columns(table: SourceNode, move decoded: DecodedTable, mut accounting: Accounting, today: Option<str>) -> DecodedTable needs { std.sys.Clock } fails { SourceUnavailable } {
+    let fields = calculation_fields(table)
+    if !needs_calculation(fields) { return decoded }
+    let request = dv.dax_parser.refresh_plan.ColumnsRequest { table: table.name.clone(), fields, today: today.clone(), columns: decoded.columns.clone() }
+    let step = dv.dax_parser.refresh_plan.plan_columns(request) catch { rejected => fail unavailable(rejected.reason) }
+    append_columns(step, decoded, mut accounting)?
+}
+
+priv fn calculated_partition(table: SourceNode, expression: str, catalog: Catalog, datasets: std.BTreeMap<str, BoundTable>, mut accounting: Accounting, today: Option<str>) -> DecodedTable needs { std.sys.Clock } fails { SourceUnavailable } {
+    let request = dv.dax_parser.refresh_plan.TableRequest {
+        table: table.name.clone(),
+        expression: expression.clone(),
+        fields: calculation_fields(table),
+        today: today.clone(),
+        datasets: datasets.keys_cloned(),
+        relationships: catalog.relationships.clone(),
+        remaining_rows: accounting.remaining_rows(),
+        remaining_cells: accounting.remaining_cells(),
+    }
+    let step = dv.dax_parser.refresh_plan.plan_table(request) catch { rejected => fail unavailable(rejected.reason) }
+    take_worker(step, mut accounting)?
+    let raw = compute_table(step, catalog, datasets)?
+    let decoded = validate_response(raw, step, .None, mut accounting)?
+    let names = std.BTreeMap.new<str, str>()
+    for binding in step.bindings { names.insert(binding.key.clone(), binding.name.clone()) }
+    for i in 0..decoded.columns.len() { if names.get_cloned(decoded.columns[i]) is .Some(name) { decoded.columns[i] = name } }
+    let .Some(next) = step.next else { return decoded }
+    match next.get() {
+        .Error { reason } => fail unavailable(reason),
+        .Plan { step: following } => append_columns(following, decoded, mut accounting)?,
+    }
+}
+
+priv fn take_worker(step: dv.dax_parser.refresh_plan.Step, mut accounting: Accounting) fails { SourceUnavailable } {
+    if accounting.remaining_output() == 0 || step.bindings.is_empty() { fail over_budget() }
+    accounting.take_call()?
+}
+
+priv fn append_columns(planned: Option<dv.dax_parser.refresh_plan.Step>, move decoded: DecodedTable, mut accounting: Accounting) -> DecodedTable needs { std.sys.Clock } fails { SourceUnavailable } {
+    let .Some(step) = planned else { return decoded }
+    take_worker(step, mut accounting)?
+    let names: Vec<str> = []
+    for binding in step.bindings { names.push(binding.key.clone()) }
+    let raw = compute_columns(step, decoded, accounting.deadline)?
+    let shape = Shape { rows: decoded.rows.len(), columns: names }
+    let computed = validate_response(raw, step, .Some(shape), mut accounting)?
+    for name in computed.columns { decoded.columns.push(name.clone()) }
+    for kind in computed.types { decoded.types.push(kind.clone()) }
+    for i in 0..decoded.rows.len() { for cell in computed.rows[i] { decoded.rows[i].push(cell.clone()) } }
+    decoded
+}
+
+priv fn rows_to_json(rows: Vec<Vec<Scalar>>) -> Vec<Vec<std.json.Value>> fails { SourceUnavailable } {
+    let out: Vec<Vec<std.json.Value>> = []
+    for row in rows {
+        let cells: Vec<std.json.Value> = []
+        for cell in row { cells.push(cell.to_json_value() catch { _ => fail calculation_invalid() }) }
+        out.push(cells)
+    }
+    out
+}
+
+priv fn planned_calculations(request: std.json.Value) -> Vec<dv.dax_parser.tables.Calculation> fails { SourceUnavailable } {
+    dv.dax_parser.tables.calculations(attribute_or_null(request, "calculated")) catch { _ => fail calculation_invalid() }
+}
+
+priv fn planned_limit(request: std.json.Value) -> u64 fails { SourceUnavailable } {
+    let .Some(limit) = attribute_or_null(request, "max_rows").as_u64() else { fail calculation_invalid() }
+    limit
+}
+
+priv fn planned_link(request: std.json.Value) -> Option<dv.dax_parser.project_table.Relationship> fails { SourceUnavailable } {
+    let .Some(found) = request.get_view("relationship") else { return .None }
+    if found.is_null() { return .None }
+    let .List { items } = found else { fail calculation_invalid() }
+    if items.len() != 2 { fail calculation_invalid() }
+    let .Str { value: target } = items.get(0) else { fail calculation_invalid() }
+    let .Str { value: foreign } = items.get(1) else { fail calculation_invalid() }
+    .Some(dv.dax_parser.project_table.Relationship { target: target.clone(), foreign: foreign.clone() })
+}
+
+priv fn computed(response: Option<dv.dax_parser.tables.Response>) -> Computed fails { SourceUnavailable } {
+    let .Some(found) = response else { fail calculation_unsupported() }
+    Computed { columns: found.columns.clone(), rows: found.rows.clone() }
+}
+
+priv fn compute_columns(step: dv.dax_parser.refresh_plan.Step, decoded: DecodedTable, deadline: u64) -> Computed needs { std.sys.Clock } fails { SourceUnavailable } {
+    let rows = rows_to_json(decoded.rows)?
+    if !(step.worker is "calculated_columns" | "event_columns") { fail calculation_invalid() }
+    let request = dv.dax_parser.tables.Request {
+        table: attribute_text(step.request, "table") ?? "",
+        columns: decoded.columns.clone(),
+        rows,
+        calculated: planned_calculations(step.request)?,
+        today: attribute_text(step.request, "today"),
+    }
+    if step.worker == "event_columns" { return computed(dv.dax_parser.event_columns.compute_typed(request))? }
+    let left = std.u64.saturating_sub(deadline, std.sys.Clock.now())
+    if left == 0 { fail calculation_unsupported() }
+    computed(dv.dax_parser.calculated_columns.compute_typed_with_deadline(request, std.u64.saturating_add(std.perf.now_ns(), left)))?
+}
+
+priv fn dependency(step: dv.dax_parser.refresh_plan.Step, datasets: std.BTreeMap<str, BoundTable>) -> dv.dax_parser.tables.Source fails { SourceUnavailable } {
+    let .Some(name) = step.source else { fail unavailable("calculation_dependency_missing") }
+    let .Some(dataset) = datasets.get_view(name) else { fail unavailable("calculation_dependency_missing") }
+    dv.dax_parser.tables.Source { table: name.clone(), columns: dataset.columns.clone(), rows: rows_to_json(dataset.rows)? }
+}
+
+priv fn model_fields(catalog: Catalog) -> Vec<dv.dax_parser.constructed_table.FieldName> {
+    let out: Vec<dv.dax_parser.constructed_table.FieldName> = []
+    for table in catalog.tables {
+        for node in table.node.children {
+            if node.origin_tag is "column" | "measure" {
+                out.push(dv.dax_parser.constructed_table.FieldName { table: table.node.name.clone(), name: node.name.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn compute_table(step: dv.dax_parser.refresh_plan.Step, catalog: Catalog, datasets: std.BTreeMap<str, BoundTable>) -> Computed fails { SourceUnavailable } {
+    let expression = attribute_text(step.request, "expression") ?? ""
+    match step.worker {
+        "constructed_table" => {
+            let request = dv.dax_parser.constructed_table.Request { expression, max_rows: planned_limit(step.request)?, fields: model_fields(catalog) }
+            computed(dv.dax_parser.constructed_table.compute_typed(request))?
+        }
+        "calendar_table" => {
+            let source = dependency(step, datasets)?
+            let today = attribute_text(step.request, "today")
+            let request = dv.dax_parser.calendar_table.Request { expression, today, source, max_rows: planned_limit(step.request)? }
+            computed(dv.dax_parser.calendar_table.compute_typed(request))?
+        }
+        "project_table" => {
+            let source = dependency(step, datasets)?
+            let max_rows = planned_limit(step.request)?
+            let calculated = planned_calculations(step.request)?
+            let relationship = planned_link(step.request)?
+            let request = dv.dax_parser.project_table.Request { expression, source, max_rows, calculated, relationship }
+            computed(dv.dax_parser.project_table.compute_typed(request))?
+        }
+        _ => fail calculation_invalid(),
+    }
+}
+
+priv fn validate_response(raw: Computed, step: dv.dax_parser.refresh_plan.Step, expected: Option<Shape>, mut accounting: Accounting) -> DecodedTable fails { SourceUnavailable } {
+    let known = std.BTreeMap.new<str, str>()
+    for binding in step.bindings { known.insert(binding.key.clone(), binding.kind.clone()) }
+    if raw.columns.len() != known.len() { fail calculation_invalid() }
+    let types: Vec<str> = []
+    for name in raw.columns {
+        let .Some(kind) = known.get_cloned(name) else { fail calculation_invalid() }
+        types.push(kind)
+    }
+    if expected is .Some(shape) { if raw.rows.len() != shape.rows || raw.columns != shape.columns { fail calculation_invalid() } }
+    let cells = std.u64.checked_mul(raw.rows.len(), raw.columns.len()) catch { _ => fail over_budget() }
+    if raw.rows.len() > accounting.remaining_rows() || cells > accounting.remaining_cells() { fail over_budget() }
+    let rows: Vec<Vec<Scalar>> = []
+    for row in raw.rows {
+        if row.len() != types.len() { fail calculation_invalid() }
+        let converted: Vec<Scalar> = []
+        let bytes: u64 = 2
+        for i in 0..row.len() {
+            let scalar = calculated_scalar(types[i], row[i])?
+            bytes += scalar.display_len_estimate() + 1
+            converted.push(scalar)
+        }
+        accounting.add_output(bytes)?
+        rows.push(converted)
+    }
+    DecodedTable { columns: raw.columns.clone(), types, rows }
+}
+
+priv fn calculated_scalar(kind: str, value: std.json.Value) -> Scalar fails { SourceUnavailable } {
+    match value {
+        .Null => return .Null,
+        .Bool { value: flag } => { if kind is "any" | "logical" { return .Bool { value: flag } } }
+        .Str { value: text } => {
+            if kind is "any" | "text" { return text_scalar(text) }
+            if kind == "datetime" { return .DateTime { at: parse_iso_timestamp_naive(text) catch { _ => fail calculation_invalid() } } }
+        }
+        .Number { value: number } => {
+            if kind is "any" | "int64" { return exact_integer(number.text)? }
+            if kind == "number" { return calculated_number(number.text)? }
+        }
+        _ => (),
+    }
+    fail calculation_invalid()
+}
+
+priv fn whole_number(text: str) -> Option<i64> {
+    if text.contains(".") || text.contains("e") || text.contains("E") { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(number) = parsed else { return .None }
+    if is_exact(number) { .Some(number) } else { .None }
+}
+
+priv fn exact_integer(text: str) -> Scalar fails { SourceUnavailable } {
+    let .Some(value) = whole_number(text) else { fail calculation_invalid() }
+    .Int { value }
+}
+
+priv fn calculated_number(text: str) -> Scalar fails { SourceUnavailable } {
+    if whole_number(text) is .Some(value) { return .Int { value } }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    let .Some(value) = parsed else { fail calculation_invalid() }
+    if !std.f64.is_finite(value) { fail calculation_invalid() }
+    .Float { value }
+}

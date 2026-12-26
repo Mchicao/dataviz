@@ -1,0 +1,88 @@
+namespace dv.service_http
+
+priv const WORKSPACE: str = "INVALID_WORKSPACE_REQUEST"
+
+priv fn is_role(value: std.json.Value) -> bool {
+    value.as_str() is .Some(text) && (text == "viewer" || text == "editor" || text == "owner")
+}
+
+pub fn Context.read_workspace(context: Context, workspace: str, project: Option<str>) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let allowed: Vec<str> = match context.endpoint {
+        .Workspaces => [],
+        .Invitations => ["limit"],
+        _ => ["limit", "cursor"],
+    }
+    context.query_keys(allowed, WORKSPACE)?
+    let .Some(limit) = decimal(context.param("limit") ?? "50", 3) else { fail invalid(WORKSPACE) }
+    let cursor = context.param("cursor")
+    let payload = match context.endpoint {
+        .Workspaces => single("items", list_value(WorkspaceService.list_workspaces(context.p)?)),
+        .Projects => WorkspaceService.list_projects(context.p, workspace, limit, cursor)?,
+        .Members => WorkspaceService.list_members(context.p, workspace, project, limit, cursor)?,
+        .Invitations => single("items", list_value(WorkspaceService.list_invitations(context.p, workspace, project, limit)?)),
+        _ => fail invalid(WORKSPACE),
+    }
+    ok(payload)?
+}
+
+pub fn Context.change_member(context: Context, workspace: str, project: Option<str>, data: std.json.Value) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let expected = member(data, "expected_role")
+    if !fields(data, ["principal_id", "role", "expected_role"]) || !is_text(member(data, "principal_id"), 1, 200)
+        || !has(data, "expected_role") || !(expected.is_null() || is_role(expected)) {
+        fail invalid(WORKSPACE)
+    }
+    let person = text_of(data, "principal_id")
+    if context.endpoint == Endpoint.Remove {
+        if has(data, "role") { fail invalid(WORKSPACE) }
+        return ok(WorkspaceService.remove_member(context.p, workspace, project, person, expected.as_str())?)?
+    }
+    if !is_role(member(data, "role")) { fail invalid(WORKSPACE) }
+    ok(WorkspaceService.set_member_role(context.p, workspace, project, person, text_of(data, "role"), expected.as_str())?)?
+}
+
+pub fn Context.invite(context: Context, workspace: str, project: Option<str>, data: std.json.Value) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let role = text_of(data, "role")
+    let hours_valid = !has(data, "ttl_hours") || bounded(whole(member(data, "ttl_hours")), 1, 168).is_some()
+    if !fields(data, ["role", "ttl_hours", "invitee_principal_id", "label"]) || role != "viewer" && role != "editor" || !hours_valid
+        || !null_or_text(member(data, "invitee_principal_id"), 1, 200) || !null_or_text(member(data, "label"), 0, 120) {
+        fail invalid(WORKSPACE)
+    }
+    let payload = with_default(data.clone(), "ttl_hours", std.json.Value.from_u64(72))
+    reply(201, WorkspaceService.create_invitation(context.p, workspace, project, payload)?)?
+}
+
+pub fn Context.workspace(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let write = context.is("POST")
+    if write && context.endpoint != Endpoint.Accept { context.scope([.Write])? } else { context.scope([.Read, .Write])? }
+    if !WorkspaceService.wired() { fail denied() }
+    let workspace = context.id("workspace_id")
+    let project = context.path_value("project_id")
+    if !write { return context.read_workspace(workspace, project)? }
+    context.query_keys([], WORKSPACE)?
+    if context.endpoint == Endpoint.Revoke {
+        WorkspaceService.revoke_invitation(context.p, workspace, project, context.id("invitation_id"))?
+        return ok(single("revoked", flag(true)))?
+    }
+    let key = header_value(context.headers, "idempotency-key")
+    if context.endpoint == Endpoint.Projects && (is_blank(key) || key.len() > 255) { fail invalid("INVALID_IDEMPOTENCY_KEY") }
+    let data = read_json(context.headers, 16384, WORKSPACE)?
+    match context.endpoint {
+        .Accept => {
+            if !fields(data, ["token"]) || !is_text(member(data, "token"), 32, 128) { fail invalid(WORKSPACE) }
+            ok(WorkspaceService.accept_invitation(context.p, text_of(data, "token"))?)?
+        }
+        .Projects => {
+            if !fields(data, ["name", "description"]) || !is_text(member(data, "name"), 1, 100)
+                || !null_or_text(member(data, "description"), 0, 500) {
+                fail invalid(WORKSPACE)
+            }
+            let result = WorkspaceService.create_project(
+                context.p, workspace, text_of(data, "name"), member(data, "description").as_str(), trimmed(key),
+            )?
+            reply(if is_true(result, "replayed") { 200 } else { 201 }, result)?
+        }
+        .Role | .Remove => context.change_member(workspace, project, data)?,
+        .Invitations => context.invite(workspace, project, data)?,
+        _ => fail invalid(WORKSPACE),
+    }
+}

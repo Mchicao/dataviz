@@ -1,0 +1,221 @@
+namespace dv.visual_origin_oracle
+
+priv const SERIALIZED_PREFIXES: [str; 18] = [
+    "none", "yr", "qr", "mn", "wk", "twk", "dy", "sum", "avg", "min", "max", "attr", "count", "cnt", "cntd", "med",
+    "usr", "io",
+]
+priv const SERIALIZED_SUFFIXES: [str; 3] = ["nk", "ok", "qk"]
+priv const MEASURE_PREFIXES: [str; 8] = ["sum", "avg", "min", "max", "count", "cnt", "cntd", "med"]
+priv const TEMPORAL_PREFIXES: [str; 6] = ["yr", "qr", "mn", "wk", "twk", "dy"]
+
+priv fn has(words: [str], wanted: str) -> bool {
+    for i in 0..words.len() {
+        if words[i] == wanted { return true }
+    }
+    false
+}
+
+priv fn folded_letter(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c == 0x130 || c == 0x131 { return 'i' }
+    if c == 0x212a { return 'k' }
+    if c == 0x17f { return 's' }
+    c
+}
+
+priv fn folded_word(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(folded_letter(c))) }
+    out
+}
+
+priv fn find(text: str, wanted: str, from: u64) -> Option<u64> { (try text.find_from(wanted, from)).ok() }
+
+priv fn qualified_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while find(text, "[", from) is .Some(start) {
+        let .Some(end) = find(text, "]", start) else { break }
+        from = end + 1
+        if end == start + 1 || !std.text.matches_at(text, end, "].[") { continue }
+        let .Some(close) = find(text, "]", end + 3) else { break }
+        if close == end + 3 { continue }
+        out.push(text[end + 3..close].clone())
+        from = close + 1
+    }
+    out
+}
+
+priv fn bracketed_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while find(text, "[", from) is .Some(start) {
+        let .Some(end) = find(text, "]", start) else { break }
+        if end > start + 1 { out.push(text[start + 1..end].clone()) }
+        from = end + 1
+    }
+    out
+}
+
+priv fn field_tokens(text: str) -> Vec<str> {
+    let values = qualified_fields(text)
+    if values.is_empty() { values = bracketed_fields(text) }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<str> = []
+    for value in values {
+        let token = dv.pycompat.strip(value)
+        if !token.is_empty() && seen.insert(token.clone()) { out.push(move token) }
+    }
+    out
+}
+
+priv struct Serialized {
+    prefix: str
+    name: str
+    suffix: str
+}
+
+priv fn serialized_field(token: str) -> Option<Serialized> {
+    let raw = dv.pycompat.strip(token)
+    if dv.pycompat.casefold(raw).starts_with("fval:") {
+        let at: u64 = 0
+        for _ in 0..5 {
+            if at < raw.len() { at += std.text.decode_char(raw, at).len }
+        }
+        raw = raw[at..].clone()
+    }
+    let .Some(first) = find(raw, ":", 0) else { return .None }
+    let .Some(last) = (try raw.rfind(":")).ok() else { return .None }
+    if last <= first + 1 { return .None }
+    let name = raw[first + 1..last].clone()
+    if name.contains("\n") { return .None }
+    let prefix = raw[0..first].clone()
+    let suffix = raw[last + 1..].clone()
+    if !has(SERIALIZED_PREFIXES, folded_word(prefix)) || !has(SERIALIZED_SUFFIXES, folded_word(suffix)) { return .None }
+    .Some(Serialized { prefix: dv.pycompat.lower(prefix), name, suffix: dv.pycompat.lower(suffix) })
+}
+
+priv fn logical_field_name(token: str) -> str {
+    if serialized_field(token) is .Some(found) { return dv.pycompat.strip(found.name) }
+    dv.pycompat.strip_brackets(dv.pycompat.strip(token))
+}
+
+priv fn last_field_name(raw: str) -> str {
+    let tokens = field_tokens(raw)
+    logical_field_name(if tokens.is_empty() { raw } else { tokens[tokens.len() - 1] })
+}
+
+priv struct ColumnMetadata {
+    role: str = ""
+    field_type: str = ""
+    datatype: str = ""
+}
+
+priv struct Candidates {
+    roles: std.BTreeSet<str>
+    types: std.BTreeSet<str>
+    datatypes: std.BTreeSet<str>
+}
+
+priv fn only(values: std.BTreeSet<str>) -> str {
+    if values.len() != 1 { return "" }
+    values.first_cloned() ?? ""
+}
+
+priv fn add_filled(mut values: std.BTreeSet<str>, move value: str) {
+    if !value.is_empty() { let _ = values.insert(value) }
+}
+
+priv fn metadata_by_field(doc: dv.tableau_parser.xml.Document, from: u64) -> std.BTreeMap<str, ColumnMetadata> {
+    let places = std.BTreeMap.new<str, u64>()
+    let found: Vec<Candidates> = []
+    for column in elements_named(doc, from, "column") {
+        let name = doc.attr_or(column, "name", "").to_owned()
+        if name.is_empty() { continue }
+        let key = dv.pycompat.casefold(last_field_name(name))
+        if !places.contains(key) {
+            places.insert(key.clone(), found.len())
+            found.push(Candidates {
+                roles: std.BTreeSet.new<str>(),
+                types: std.BTreeSet.new<str>(),
+                datatypes: std.BTreeSet.new<str>(),
+            })
+        }
+        let at = places.get_cloned(key) ?? 0
+        add_filled(mut found[at].roles, folded_attr(doc, column, "role"))
+        add_filled(mut found[at].types, folded_attr(doc, column, "type"))
+        add_filled(mut found[at].datatypes, folded_attr(doc, column, "datatype"))
+    }
+    let out = std.BTreeMap.new<str, ColumnMetadata>()
+    for (key, at) in places.entries_cloned() {
+        out.insert(key.clone(), ColumnMetadata {
+            role: only(found[at].roles),
+            field_type: only(found[at].types),
+            datatype: only(found[at].datatypes),
+        })
+    }
+    out
+}
+
+priv fn collapse_runs(text: str, joins_underscore: bool) -> str {
+    let out = ""
+    let is_in_run = false
+    for c in text.chars() {
+        let is_member = dv.pycompat.is_space(c) || (joins_underscore && c == '_')
+        if !is_member {
+            out.push_char(c)
+        } else if !is_in_run {
+            out.push(" ")
+        }
+        is_in_run = is_member
+    }
+    out
+}
+
+priv fn is_virtual_field(logical: str) -> bool {
+    let text = dv.pycompat.strip(logical)
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == ':' { at += 1 }
+    let normalized = collapse_runs(dv.pycompat.casefold(text[at..]), true)
+    normalized == "measure names" || normalized == "measure values"
+}
+
+priv struct Workbook {
+    parameters: std.BTreeSet<str>
+    metadata: std.BTreeMap<str, ColumnMetadata>
+    display_values: std.BTreeMap<str, str>
+}
+
+priv struct FieldFacts {
+    reference: Option<str> = .None
+    is_quantitative: bool = false
+    is_temporal: bool = false
+    cause: str = ""
+}
+
+priv fn is_measure(column: ColumnMetadata, found: Option<Serialized>) -> bool {
+    if column.role == "measure" { return true }
+    if column.role == "dimension" { return false }
+    if column.field_type == "quantitative" { return true }
+    if column.field_type == "nominal" || column.field_type == "ordinal" { return false }
+    let .Some(field) = found else { return false }
+    has(MEASURE_PREFIXES, field.prefix) || (field.prefix == "usr" && field.suffix == "qk")
+}
+
+priv fn field_facts(token: str, workbook: Workbook, local: std.BTreeMap<str, ColumnMetadata>) -> FieldFacts {
+    let logical = logical_field_name(token)
+    if workbook.parameters.contains(logical) { return FieldFacts { reference: .Some("parameter:$logical") } }
+    if is_virtual_field(logical) {
+        return FieldFacts { cause: "el campo virtual Tableau '$logical' no tiene una referencia neutral exacta" }
+    }
+    let found = serialized_field(token)
+    let key = dv.pycompat.casefold(logical)
+    let column = local.get_cloned(key) ?? workbook.metadata.get_cloned(key) ?? ColumnMetadata {}
+    let is_quantitative = is_measure(column, found)
+    let has_temporal_prefix = found is .Some(field) && has(TEMPORAL_PREFIXES, field.prefix)
+    FieldFacts {
+        reference: .Some(if is_quantitative { "measure:$logical" } else { "field:$logical" }),
+        is_quantitative,
+        is_temporal: column.datatype == "date" || column.datatype == "datetime" || has_temporal_prefix,
+    }
+}

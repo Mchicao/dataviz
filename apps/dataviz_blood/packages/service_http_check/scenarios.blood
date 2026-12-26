@@ -1,0 +1,365 @@
+namespace dv.service_http_check
+
+priv const ORIGIN: str = "https://app.dataviz.test"
+priv const RUNTIME: str = "/api/versions/v1/runtime"
+priv const SINGLE: str = "/api/versions/v1/query"
+priv const BATCH: str = "/api/versions/v1/queries"
+priv const HISTORY: str = "/api/projects/p1/authoring/versions"
+priv const DRAFT: str = "/api/projects/p1/authoring/drafts"
+priv const SUBMIT: str = "/api/projects/p1/versions/v1/jobs"
+priv const QUERY: str = "{\"from_datasource\":\"orders\"}"
+
+priv fn repeated(item: str, count: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(item.clone()) }
+    std.text.join(out, ",")
+}
+
+priv fn queries(items: str) -> str { "{\"queries\":[$items]}" }
+
+pub fn health_is_public(c: Client) needs { Calls } fails { Failed } {
+    c.get("/readyz", "")?.equals("{\"status\":\"ready\"}")?
+    World.edit({ mut seen => { seen.offline = true } })
+    let cases: Vec<(str, u16, str)> = [("/healthz", 200, "ok"), ("/readyz", 503, "not_ready"), ("/health", 503, "db_unavailable")]
+    for (path, status, name) in cases {
+        let res = c.get(path, "")?
+        res.is(status, path)?
+        res.equals("{\"status\":\"$name\"}")?
+    }
+    require(World.seen().quota.is_empty(), "health checks were charged")?
+}
+
+pub fn uploads_can_be_absent(c: Client) needs { Calls } fails { Failed } {
+    c.send("POST", "/api/projects/p1/uploads?name=Sales.twb", "admin", "<workbook/>", [])?.error(503, "UPLOADS_UNAVAILABLE")?
+}
+
+priv fn staged_files() -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.list(STAGING)) is .Ok(found) { found.len() } else { 0 } }
+
+pub fn uploads_belong_to_the_uploader(c: Client) needs { Calls } fails { Failed } {
+    let uploads = "/api/projects/p1/uploads?name=Sales.twb"
+    let workbook = "<?xml version='1.0'?><workbook/>"
+    let cases: Vec<(str, str, u16, str)> = [
+        (uploads.clone(), "reader", 403, "ACCESS_DENIED"),
+        ("/api/projects/p2/uploads?name=Sales.twb", "admin", 403, "ACCESS_DENIED"),
+        ("/api/projects/p1/uploads", "admin", 400, "UPLOAD_NAME_INVALID"),
+        ("/api/projects/p1/uploads?name=Sales.exe", "admin", 415, "UPLOAD_TYPE_UNSUPPORTED"),
+        ("/api/projects/p1/uploads?name=Sales.pbix", "admin", 400, "UPLOAD_CONTENT_INVALID"),
+    ]
+    for (path, who, status, code) in cases { c.send("POST", path, who, workbook, [])?.error(status, code)? }
+    c.send("POST", uploads, "admin", "", [])?.error(400, "UPLOAD_EMPTY")?
+    require(World.seen().stored.is_empty(), "a refused upload was stored")?
+    let stored = c.send("POST", uploads, "admin", workbook, [])?
+    stored.is(201, "upload")?
+    let made = stored.json()
+    let key = dv.service_http.text_of(made, "source_key")
+    require(dv.service_http.text_of(made, "source_kind") == "tableau", "source kind")?
+    require(dv.service_http.text_of(made, "source_name") == "Sales.twb", "source name")?
+    require(key.starts_with("tenant-alpha/uploads/p1/") && key.ends_with(".twb"), "source key")?
+    let kept = World.seen().stored
+    require(kept.len() == 1 && kept[0].0 == key && kept[0].1 == workbook, "stored bytes")?
+    require(staged_files() == 0, "a staged file was left behind")?
+    let report = c.send("POST", "/api/projects/p1/uploads?name=demo.pbix", "runner", "PK\x03\x04", [])?
+    report.is(201, "runner upload")?
+    let source = dv.service_http.text_of(report.json(), "source_key")
+    c.post(SUBMIT, "runner", "{\"source_key\":\"$source\",\"source_name\":\"demo.pbix\",\"source_kind\":\"power_bi\"}")?.is(201, "submit upload")?
+}
+
+pub fn host_and_cors_precede_authentication(c: Client) needs { Calls } fails { Failed } {
+    c.send("GET", RUNTIME, "reader", "", [("host", "testserver.invalid")])?.is(400, "untrusted host")?
+    let origins: Vec<(str, u16)> = [(ORIGIN, 200), ("https://other.test", 400)]
+    for (origin, status) in origins {
+        let headers: Vec<(str, str)> = [
+            ("origin", origin.clone()), ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "authorization, content-type"),
+        ]
+        let res = c.send("OPTIONS", BATCH, "", "", headers)?
+        res.is(status, "preflight")?
+        require(res.header("access-control-allow-origin").is_some() == (status == 200), "preflight origin")?
+    }
+    let res = c.send("GET", RUNTIME, "", "", [("origin", ORIGIN), ("x-request-id", "client-id")])?
+    res.error(401, "OIDC_TOKEN_INVALID")?
+    require((res.header("access-control-allow-origin") ?? "") == ORIGIN, "allowed origin")?
+    require((res.header("x-request-id") ?? "client-id") != "client-id", "request id")?
+    require((res.header("cache-control") ?? "") == "private, no-store", "cache control")?
+    let vary = res.header("vary") ?? ""
+    require(vary.contains("Origin") && vary.contains("Authorization"), "vary")?
+    require(World.seen().quota.is_empty(), "a refused request was charged")?
+}
+
+pub fn metrics_use_templates(c: Client) needs { Calls } fails { Failed } {
+    for _ in 0..2 { c.get("/api/versions/secret-version-42/runtime", "reader")?.is(200, "runtime")? }
+    c.get("/unknown-id", "")?.is(404, "unknown route")?
+    let res = c.get("/metrics", "")?
+    res.is(200, "metrics")?
+    require(res.text.contains("dataviz_http_requests_total{method=\"GET\",route=\"/api/versions/{version_id:str}/runtime\",status_class=\"2xx\"} 2"), "request count")?
+    require(res.text.contains("dataviz_http_request_latency_seconds_count"), "latency count")?
+    require(res.text.contains("route=\"unmatched\""), "unmatched route")?
+    for secret in ["secret-version-42", "tenant-alpha", "unknown-id", "user-1", "/metrics"] {
+        require(!res.text.contains(secret), "metrics echoed $secret")?
+    }
+}
+
+pub fn single_query_checks_access_twice(c: Client) needs { Calls } fails { Failed } {
+    let cases: Vec<(str, u16)> = [("", 401), ("invalid", 401), ("writer", 403), ("foreign", 403), ("expired", 403), ("reader", 413)]
+    for (user, status) in cases { c.send("POST", SINGLE, user, "", [("content-length", "2097153")])?.is(status, "query as $user")? }
+    require(World.seen().quota == [1, 1, 1, 1], "single query quota")?
+    c.post(SINGLE, "reader", QUERY)?.equals(json_text(dataset(0)))?
+    World.edit({ mut seen => { seen.deny_at = seen.checks + 3 } })
+    let denied = c.post(SINGLE, "reader", QUERY)?
+    denied.error(403, "ACCESS_DENIED")?
+    require(!denied.text.contains("rows"), "a revoked query kept its rows")?
+    require(World.seen().single == 2, "single query count")?
+}
+
+pub fn malformed_batches_never_reach_the_store(c: Client) needs { Calls } fails { Failed } {
+    let inputs: Vec<str> = [
+        "{", "[]", "{}", queries(""), "{\"queries\":[$QUERY],\"extra\":1}", queries(repeated(QUERY, 33)),
+    ]
+    for input in inputs { c.send("POST", BATCH, "reader", input, [])?.error(400, "INVALID_QUERY_BATCH")? }
+    let limit = dv.service_http.MAX_JSON_BODY_BYTES
+    c.send("POST", BATCH, "reader", " ".repeat(limit + 1), [])?.error(413, "REQUEST_BODY_TOO_LARGE")?
+    let chunk = "${std.text.fmt_hex_u64(limit + 1, 1)}\r\n${" ".repeat(limit + 1)}\r\n0\r\n\r\n"
+    c.send("POST", BATCH, "reader", chunk, [("transfer-encoding", "chunked")])?.error(413, "REQUEST_BODY_TOO_LARGE")?
+    c.post(BATCH, "writer", "{}")?.error(403, "ACCESS_DENIED")?
+    require(World.seen().quota.is_empty(), "a malformed batch was charged")?
+    World.edit({ mut seen => { seen.exhausted = true } })
+    let denied = c.post(BATCH, "reader", queries(repeated(QUERY, 3)))?
+    denied.error(429, "QUOTA_EXCEEDED")?
+    require(!denied.text.contains("minute limit"), "quota detail")?
+    let seen = World.seen()
+    require(seen.quota == [3] && seen.checks == 0 && seen.batches.is_empty(), "an exhausted batch went on")?
+}
+
+pub fn batches_run_equal_queries_once(c: Client) needs { Calls } fails { Failed } {
+    let limited = "{\"from_datasource\":\"orders\",\"limit\":1}"
+    let res = c.post(BATCH, "reader", queries("$limited,$QUERY,{\"limit\":1,\"from_datasource\":\"orders\"},{\"from_datasource\":[\"orders\"]},$QUERY"))?
+    res.is(200, "batch")?
+    let first = "{\"status\":200,\"dataset\":${json_text(dataset(0))}}"
+    let second = "{\"status\":200,\"dataset\":${json_text(dataset(1))}}"
+    let bad = "{\"status\":400,\"error\":\"INVALID_QUERY\",\"detail\":\"query.from_datasource must be a data source name\"}"
+    res.equals("{\"results\":[$first,$second,$first,$bad,$second]}")?
+    let seen = World.seen()
+    require(seen.batches.len() == 1 && seen.batches[0].len() == 2, "planned batch")?
+    require(same(seen.batches[0][0], value(limited)) && same(seen.batches[0][1], value(QUERY)), "planned queries")?
+    require(seen.quota == [5] && seen.checks == 3 && seen.single == 0, "batch charge")?
+}
+
+priv fn outcomes(code: str, status: u16) needs { World } {
+    let rows: Vec<Result<std.json.Value, dv.service_core.ServiceError>> = [.Ok(dataset(7)), .Err(dv.service_core.ServiceError.new("private detail", status, code))]
+    World.edit({ mut seen => { seen.outcomes = .Some(rows.clone()) } })
+}
+
+pub fn batches_isolate_visual_errors(c: Client) needs { Calls } fails { Failed } {
+    let input = queries("$QUERY,{\"from_datasource\":\"orders\",\"limit\":1}")
+    let isolated: Vec<(str, u16)> = [("SEMANTIC_RLS_UNAVAILABLE", 403), ("DATA_ROLE_REQUIRED", 403), ("QUERY_DEADLINE_EXCEEDED", 504), ("QUERY_RESULT_TOO_LARGE", 413)]
+    for (code, status) in isolated {
+        outcomes(code, status)
+        let res = c.post(BATCH, "reader", input)?
+        res.is(200, code)?
+        let failed = item(dv.service_http.member(res.json(), "results"), 1)
+        require(same(failed, value("{\"status\":$status,\"error\":\"$code\"}")), "isolated $code")?
+        require(!res.text.contains("private detail"), "detail of $code")?
+    }
+    let whole: Vec<(str, u16)> = [("RESOURCE_NOT_FOUND", 403), ("ACCESS_DENIED", 403), ("RUNTIME_MATERIALIZATION_CHANGED", 412)]
+    for (code, status) in whole {
+        outcomes(code, status)
+        let res = c.post(BATCH, "reader", input)?
+        res.is(status, code)?
+        require(!res.text.contains("dataset") && !res.text.contains("private detail"), "detail of $code")?
+    }
+    for count in [1u64, 3] {
+        let rows: Vec<Result<std.json.Value, dv.service_core.ServiceError>> = []
+        for _ in 0..count { rows.push(.Ok(dataset(7))) }
+        World.edit({ mut seen => { seen.outcomes = .Some(rows.clone()) } })
+        c.post(BATCH, "reader", input)?.error(500, "RUNTIME_MATERIALIZATION_ERROR")?
+    }
+}
+
+pub fn repeated_results_are_bounded(c: Client) needs { Calls } fails { Failed } {
+    let wide = value("{\"rows\":[{\"value\":\"${"ñ".repeat(dv.service_http.QUERY_BATCH_MAX_BYTES / 64)}\"}]}")
+    let rows: Vec<Result<std.json.Value, dv.service_core.ServiceError>> = [.Ok(wide)]
+    World.edit({ mut seen => { seen.outcomes = .Some(rows.clone()) } })
+    c.post(BATCH, "reader", queries(repeated(QUERY, 32)))?.error(413, "QUERY_RESULT_TOO_LARGE")?
+    let expected = "{\"name\":\"ñ\",\"fraction\":1e-07}"
+    let small = value("{\"name\":\"ñ\",\"fraction\":1e-7}")
+    let rendered = dv.service_http.render_json(small, .Some(expected.len())) catch { problem => fail Failed { what: "render ${problem.code}" } }
+    require(std.text.from_utf8_lossy(rendered.view_of()) == expected, "rendered bytes")?
+    let refused = try dv.service_http.render_json(small, .Some(expected.len() - 1))
+    require(refused is .Err(problem) && problem.status == 413, "render limit")?
+}
+
+pub fn images_need_version_access(c: Client) needs { Calls } fails { Failed } {
+    let digest = "a".repeat(64)
+    let path = "/api/versions/v1/images/$digest"
+    let image = c.get(path, "reader")?
+    image.is(200, "image")?
+    require(image.text.starts_with("<svg"), "image bytes")?
+    require((image.header("content-type") ?? "") == "image/svg+xml", "image type")?
+    require((image.header("x-content-type-options") ?? "") == "nosniff", "image sniffing")?
+    require((image.header("content-security-policy") ?? "").contains("sandbox"), "image policy")?
+    require((image.header("cache-control") ?? "").contains("immutable"), "image cache")?
+    World.edit({ mut seen => { seen.deny_at = 4 } })
+    c.get(path, "reader")?.error(403, "ACCESS_DENIED")?
+    c.get(path.replace("/v1/", "/hidden/"), "reader")?.error(403, "ACCESS_DENIED")?
+    c.get(path.replace("/v1/", "/v2/"), "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    c.get(path, "foreign")?.error(403, "ACCESS_DENIED")?
+    c.get(path, "")?.is(401, "anonymous image")?
+}
+
+pub fn a_missing_page_is_not_denied(c: Client) needs { Calls } fails { Failed } {
+    c.get("$RUNTIME?page=missing", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    c.get("/api/versions/hidden/runtime?page=missing", "reader")?.error(403, "ACCESS_DENIED")?
+}
+
+pub fn conditional_runtime_rechecks_access(c: Client) needs { Calls } fails { Failed } {
+    let first = c.get(RUNTIME, "reader")?
+    first.equals("{\"plan\":{\"visuals\":[]},\"results\":{\"visuals\":{}}}")?
+    let weak = "W/${first.header("etag") ?? "missing"}"
+    let unchanged = c.send("GET", RUNTIME, "reader", "", [("if-none-match", weak.clone())])?
+    unchanged.is(304, "matching etag")?
+    require(unchanged.text.is_empty(), "an unchanged runtime has a body")?
+    World.edit({ mut seen => { seen.deny_at = 6 } })
+    let revoked = c.send("GET", RUNTIME, "reader", "", [("if-none-match", weak)])?
+    revoked.error(403, "ACCESS_DENIED")?
+    require(revoked.header("etag").is_none(), "a denied runtime has an etag")?
+    c.get("$RUNTIME?page=a&first_page=true", "reader")?.error(400, "INVALID_RUNTIME_PAGE_SELECTION")?
+    c.get("$RUNTIME?materialization_token=abc", "reader")?.error(400, "INVALID_RUNTIME_MATERIALIZATION_TOKEN")?
+    pinned_page_results(c)?
+}
+
+priv fn pinned_page_results(c: Client) needs { Calls } fails { Failed } {
+    let token = "b".repeat(64)
+    let page = "$RUNTIME?page=next&materialization_token=$token"
+    let path = "$page&results_only=true"
+    let full = c.get(page, "reader")?
+    full.equals("{\"plan\":{\"visuals\":[]},\"page_id\":\"next\",\"materialization_token\":\"$token\",\"results\":{\"visuals\":{}}}")?
+    let full_tag = full.header("etag") ?? "missing"
+    let compact = c.send("GET", path, "reader", "", [("if-none-match", full_tag.clone())])?
+    compact.is(200, "results with a full response etag")?
+    compact.equals("{\"page_id\":\"next\",\"materialization_token\":\"$token\",\"results\":{\"visuals\":{}}}")?
+    let tag = compact.header("etag") ?? "missing"
+    require(tag != "missing" && tag != full_tag, "compact runtime etag")?
+    let unchanged = c.send("GET", path, "reader", "", [("if-none-match", tag.clone())])?
+    unchanged.is(304, "matching compact etag")?
+    require(unchanged.text.is_empty(), "unchanged results have a body")?
+    World.edit({ mut seen => { seen.deny_at = seen.checks + 2 } })
+    let revoked = c.send("GET", path, "reader", "", [("if-none-match", tag)])?
+    revoked.error(403, "ACCESS_DENIED")?
+    require(revoked.header("etag").is_none(), "denied results have an etag")?
+    for invalid in ["$RUNTIME?first_page=true&results_only=true", "$RUNTIME?page=next&results_only=true", "$page&results_only=false", "$path&results_only=true"] {
+        c.get(invalid, "reader")?.error(400, "INVALID_RUNTIME_PAGE_SELECTION")?
+    }
+    c.get(path.replace(token, "invalid"), "reader")?.error(400, "INVALID_RUNTIME_MATERIALIZATION_TOKEN")?
+    c.get(path.replace("next", "missing"), "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+}
+
+pub fn history_cursors_are_scoped(c: Client) needs { Calls } fails { Failed } {
+    for invalid in ["limit=101", "limit=0", "limit=2&limit=3", "cursor=v1.!!!!", "offset=1"] {
+        c.get("$HISTORY?$invalid", "reader")?.error(400, "INVALID_AUTHORING_READ")?
+    }
+    require(World.seen().quota.is_empty(), "an invalid page was charged")?
+    let first = c.get("$HISTORY?limit=1", "reader")?.json()
+    let versions = dv.service_http.member(first, "versions")
+    require(dv.service_http.text_of(item(versions, 0), "id") == "v2", "first version")?
+    require(dv.service_http.member(first, "has_more") == value("true"), "more versions")?
+    let cursor = dv.service_http.text_of(first, "next_cursor")
+    require(cursor.starts_with("v1."), "cursor form")?
+    let path = "$HISTORY?limit=1&cursor=$cursor"
+    c.get(path, "foreign")?.error(400, "INVALID_AUTHORING_READ")?
+    let second = c.get(path, "reader")?.json()
+    require(dv.service_http.text_of(item(dv.service_http.member(second, "versions"), 0), "id") == "v1", "second version")?
+    require(dv.service_http.member(second, "next_cursor").is_null(), "last cursor")?
+    require(World.seen().quota == [1, 1], "history charge")?
+    let published = HISTORY.replace("p1", "p2")
+    c.get("$published?limit=1", "reader")?.is(200, "published history")?
+    c.get("$published/hidden", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + 3 } })
+    let revoked = c.get("$HISTORY/v1", "reader")?
+    revoked.error(403, "ACCESS_DENIED")?
+    require(!revoked.text.contains("v1"), "a revoked detail was echoed")?
+}
+
+pub fn authoring_needs_scope_and_permission(c: Client) needs { Calls } fails { Failed } {
+    let access = c.get("/api/projects/p1/access", "reader")?
+    access.is(200, "project access")?
+    access.equals(r#"{"schema_version":"1.0","project_id":"p1","project_name":"Project","principal":{"id":"user-1","tenant_id":"tenant-alpha","organization_id":"tenant-alpha"},"permissions":["consume","read"]}"#)?
+    for (project, token) in [("p1", "foreign"), ("missing", "reader")] {
+        let denied = c.get("/api/projects/$project/access", token)?
+        denied.is(403, "project access denied")?
+        denied.equals(r#"{"error":"ACCESS_DENIED"}"#)?
+    }
+    let input = "{\"base_version\":2,\"base_checksum\":\"${"a".repeat(64)}\",\"semantic_ops\":[{\"kind\":\"remove\",\"target\":\"metric\",\"name\":\"amount\"}]}"
+    c.post(DRAFT, "reader", input)?.error(403, "ACCESS_DENIED")?
+    c.post(DRAFT.replace("p1", "p2"), "writer", input)?.error(403, "ACCESS_DENIED")?
+    c.send("POST", DRAFT, "writer", "{", [])?.error(400, "INVALID_IDEMPOTENCY_KEY")?
+    c.post(DRAFT, "writer", input.replace("\"metric\"", "\"unknown\""))?.error(400, "INVALID_AUTHORING_REQUEST")?
+    c.post(DRAFT, "writer", input)?.is(201, "draft")?
+    require(World.seen().writes == 1, "draft writes")?
+}
+
+pub fn jobs_stay_in_their_project(c: Client) needs { Calls } fails { Failed } {
+    let keys: Vec<str> = ["other/uploads/p1/x", "tenant-alpha/uploads/p2/x", "tenant-alpha/uploads/p1/../x", "tenant-alpha/uploads/p1/other/x"]
+    for key in keys {
+        c.post(SUBMIT, "runner", "{\"source_name\":\"demo.pbix\",\"source_kind\":\"power_bi\",\"source_key\":\"$key\"}")?.error(400, "INVALID_JOB_REQUEST")?
+    }
+    require(World.seen().writes == 0, "a refused job was queued")?
+    let input = "{\"source_name\":\"demo.pbix\",\"source_kind\":\"power_bi\",\"source_key\":\"tenant-alpha/uploads/p1/demo.pbix\"}"
+    let first = c.post(SUBMIT, "runner", input)?
+    first.is(201, "first job")?
+    require(dv.service_http.member(first.json(), "jobs_ahead").as_i64() == .Some(2), "the queue position is reported")?
+    c.post(SUBMIT, "runner", input)?.is(200, "replayed job")?
+    c.get("/api/jobs/missing", "reader")?.error(403, "ACCESS_DENIED")?
+    for _ in 0..2 {
+        let res = c.post("/api/jobs/job-1/cancel", "runner", "{}")?
+        require(dv.service_http.text_of(res.json(), "status") == "CANCELLED", "cancelled job")?
+    }
+}
+
+pub fn planner_rejections_are_isolated(c: Client) needs { Calls } fails { Failed } {
+    let denied = "{\"from_datasource\":\"denied\"}"
+    c.post(SINGLE, "reader", denied)?.error(400, "POLICY_VIOLATION")?
+    let select = repeated("{\"expression\":{\"kind\":\"literal\",\"value\":1}}", 1025)
+    let res = c.post(BATCH, "reader", queries("{\"from_datasource\":\"orders\",\"select\":[$select]},$denied,$QUERY"))?
+    res.is(200, "planned batch")?
+    let refused = "{\"status\":400,\"error\":\"POLICY_VIOLATION\"}"
+    let explained = "{\"status\":400,\"error\":\"POLICY_VIOLATION\",\"detail\":\"an explicit select list is required\"}"
+    let results = dv.service_http.member(res.json(), "results")
+    require(same(item(results, 0), value(refused)) && same(item(results, 1), value(explained)), "planner reasons")?
+    require(same(dv.service_http.member(item(results, 2), "dataset"), dataset(0)), "planned dataset")?
+    let seen = World.seen()
+    require(seen.single == 0 && seen.batches.len() == 1 && seen.batches[0].len() == 1, "planned queries")?
+}
+
+pub fn publication_needs_an_approval(c: Client) needs { Calls } fails { Failed } {
+    let path = "/api/projects/p1/publication-requests"
+    c.post(path, "reader", "{\"target_version\":2}")?.error(403, "ACCESS_DENIED")?
+    c.post(path, "writer", "{\"target_version\":2}")?.is(201, "publication request")?
+    let open = c.get(path, "reader")?
+    open.is(200, "open requests")?
+    open.equals("{\"items\":[{\"candidate_id\":\"c1\",\"project_id\":\"p1\"}]}")?
+    let activate = "/api/publication-candidates/c1/activate"
+    c.post(activate, "writer", "{}")?.error(400, "INVALID_PUBLICATION_ACTIVATION")?
+    c.post(activate, "writer", "{\"approval_id\":\"unknown\"}")?.error(403, "ACCESS_DENIED")?
+    c.post(activate, "writer", "{\"approval_id\":\"a1\"}")?.equals("{\"candidate_id\":\"c1\",\"active\":true}")?
+    for absent in ["/api/projects/p1/knowledge/assets", "/api/versions/v1/bookmarks", "/api/workspaces", "/api/projects/p1/motion/job"] {
+        c.get(absent, "reader")?.is(404, absent)?
+    }
+    c.get("/api/projects/p1/refresh-schedules", "reader")?.error(503, "REFRESH_UNAVAILABLE")?
+    c.post("/api/projects/p1/analysis", "reader", "{}")?.error(503, "ANALYSIS_UNAVAILABLE")?
+}
+
+pub fn knowledge_and_refresh_inputs_are_checked(c: Client) needs { Calls } fails { Failed } {
+    let assets = "/api/projects/p1/knowledge/assets"
+    c.get("$assets?asset_kind=unknown", "reader")?.error(400, "INVALID_ASSET_KIND")?
+    c.get("$assets/missing", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    c.get("$assets?asset_kind=metric&limit=5&offset=3", "reader")?.equals("{\"kind\":\"metric\",\"limit\":5,\"offset\":3}")?
+    let schedules = "/api/projects/p1/refresh-schedules"
+    let listed = c.get(schedules, "reader")?.json()
+    require(dv.service_http.text_of(item(dv.service_http.member(listed, "schedules"), 0), "id") == "s1", "listed schedule")?
+    c.get("$schedules/s1", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    let input = "{\"version_id\":\"v1\",\"source_id\":\"s1\",\"interval_seconds\":59}"
+    c.post(schedules, "writer", input)?.error(400, "INVALID_REFRESH_SCHEDULE")?
+    let created = c.post(schedules, "writer", input.replace("59", "60"))?
+    created.is(201, "schedule")?
+    require(dv.service_http.member(created.json(), "enabled") == value("true"), "schedule default")?
+}

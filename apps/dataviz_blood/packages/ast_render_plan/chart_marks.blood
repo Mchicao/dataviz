@@ -1,0 +1,214 @@
+namespace dv.ast_render_plan
+
+priv struct Shelved {
+    pill: str
+    name: str
+    is_measure: bool
+    is_continuous: bool
+    is_date: bool
+    is_bin: bool
+}
+
+priv struct MarkChannel {
+    name: str
+    pills: Vec<Shelved>
+}
+
+priv struct MarkLayer {
+    mark: str
+    axis: Option<str>
+    channels: Vec<MarkChannel>
+}
+
+priv struct Share {
+    pill: str
+    field: str
+}
+
+priv struct Marks {
+    rows: Vec<Shelved>
+    columns: Vec<Shelved>
+    channels: Vec<MarkChannel>
+    layers: Vec<MarkLayer>
+    unread: Vec<Shelved>
+    shares: Vec<Share>
+    target: Option<str>
+    extension: Option<str>
+    has_boxes: bool
+    is_apart: bool
+    is_dual: bool
+    is_synchronized: bool
+}
+
+priv fn is_date_label(label: str) -> bool {
+    match label {
+        "date" | "day" | "month" | "month start" | "quarter" | "quarter start" | "week start" | "year" | "year start" => true,
+        _ => false,
+    }
+}
+
+priv fn is_continuous_pill(pill: str) -> bool {
+    let parts = dv.pycompat.strip_brackets(last_segment(pill)).split(":")
+    for i in 1..parts.len() { if lower(parts[i]) == "qk" { return true } }
+    false
+}
+
+priv fn is_dated(c: Compiler, datasource: Option<str>, name: str) -> bool {
+    let .Some(source) = datasource else { return false }
+    let .Some(field) = source_field(c, source, name) else { return false }
+    has_datatype(field, ["date", "datetime"])
+}
+
+priv fn is_date_name(c: Compiler, datasource: Option<str>, name: str) -> bool {
+    if is_dated(c, datasource, name) { return true }
+    if !name.ends_with(")") { return false }
+    let .Some(parts) = rsplit_once(name[0..name.len() - 1].clone(), " (") else { return false }
+    is_date_label(parts.1) && is_dated(c, datasource, parts.0)
+}
+
+priv fn is_measured_pill(c: Compiler, pill: str, name: str, datasource: Option<str>) -> bool {
+    if is_virtual(name) { return false }
+    let prefixes = pill_prefixes(pill)
+    if prefixes.len() > 1 || pill_reference(c, pill, datasource).starts_with("measure:") { return true }
+    prefixes.len() == 1 && (prefixes[0] == "usr" || pill_operation(prefixes[0]).is_some())
+}
+
+priv fn shelved(c: Compiler, pill: str, datasource: Option<str>, bins: Vec<str>) -> Shelved {
+    let name = logical(pill)
+    let is_list = is_measure_values(pill)
+    let is_measure = is_list || is_measured_pill(c, pill, name, datasource)
+    Shelved {
+        pill: pill.clone(),
+        is_measure,
+        is_continuous: is_list || is_continuous_pill(pill) || (is_measure && !instance(pill).contains(":")),
+        is_date: !is_measure && is_date_name(c, datasource, name),
+        is_bin: holds_text(bins, name),
+        name,
+    }
+}
+
+priv fn shelf_of(c: Compiler, pills: Py, datasource: Option<str>, bins: Vec<str>) -> Vec<Shelved> fails { Fail } {
+    [shelved(c, pill, datasource, bins) for pill in texts_of(pills)?]
+}
+
+priv fn channels_of(c: Compiler, value: Py, datasource: Option<str>, bins: Vec<str>) -> Vec<MarkChannel> fails { Fail } {
+    let out: Vec<MarkChannel> = []
+    for channel in pairs_at(value, "encodings") {
+        out.push(MarkChannel { name: lower(text_of(channel.key)?), pills: shelf_of(c, channel.value, datasource, bins)? })
+    }
+    out
+}
+
+priv fn plain_text_at(value: Py, key: str) -> Option<str> {
+    if attr(value, key) is .Str(text) { .Some(text.clone()) } else { .None }
+}
+
+priv fn read_marks(c: Compiler, attrs: Py, datasource: Option<str>, mut work: u64) -> Marks fails { Fail } {
+    let panes = attr(attrs, "panes")
+    let bins = texts_at(panes, "bins")?
+    let out = Marks {
+        rows: shelf_of(c, attr(attrs, "rows"), datasource, bins)?,
+        columns: shelf_of(c, attr(attrs, "columns"), datasource, bins)?,
+        channels: channels_of(c, attrs, datasource, bins)?,
+        layers: [],
+        unread: shelf_of(c, attr(attrs, "unread_pills"), datasource, bins)?,
+        shares: [],
+        target: .None,
+        extension: .None,
+        has_boxes: false,
+        is_apart: false,
+        is_dual: is_set(panes, "dual"),
+        is_synchronized: is_set(panes, "synchronized"),
+    }
+    for layer in items_at(panes, "layers") {
+        spend(mut work, 1)?
+        if is_set(layer, "boxplot") { out.has_boxes = true }
+        if is_set(layer, "apart") { out.is_apart = true }
+        if out.target.is_none() { out.target = plain_text_at(layer, "target") }
+        if out.extension.is_none() && plain_text_at(layer, "extension") is .Some(id) { out.extension = .Some(lower(id)) }
+        out.layers.push(MarkLayer { mark: lower(text_or(layer, "mark")?), axis: plain_text_at(layer, "axis"), channels: channels_of(c, layer, datasource, bins)? })
+    }
+    for share in items_at(panes, "shares") {
+        out.shares.push(Share { pill: text_or(share, "pill")?, field: logical(text_or(share, "field")?) })
+    }
+    out
+}
+
+priv fn is_value_pill(pill: Shelved) -> bool { pill.is_measure && pill.is_continuous }
+
+priv fn values_on(marks: Marks, is_vertical: bool) -> Vec<Shelved> {
+    [pill.clone() for pill in if is_vertical { marks.rows } else { marks.columns } if is_value_pill(pill)]
+}
+
+priv fn is_sideways(marks: Marks) -> bool { values_on(marks, true).is_empty() && !values_on(marks, false).is_empty() }
+
+priv fn encoded(marks: Marks, names: Vec<str>) -> Vec<Shelved> {
+    let out: Vec<Shelved> = []
+    for channel in marks.channels {
+        if holds_text(names, channel.name) { for pill in channel.pills { out.push(pill.clone()) } }
+    }
+    out
+}
+
+priv fn encodes_value(marks: Marks, names: Vec<str>) -> bool {
+    for pill in encoded(marks, names) { if is_value_pill(pill) { return true } }
+    false
+}
+
+priv fn encodes_dimension(marks: Marks, names: Vec<str>) -> bool {
+    for pill in encoded(marks, names) { if !pill.is_measure { return true } }
+    false
+}
+
+priv fn is_shelved(marks: Marks, pill: Shelved) -> bool {
+    for other in marks.rows { if other.name == pill.name { return true } }
+    for other in marks.columns { if other.name == pill.name { return true } }
+    false
+}
+
+priv fn splits_marks(marks: Marks, pill: Shelved) -> bool { !pill.is_measure && pill.name != "Measure Names" && !is_shelved(marks, pill) }
+
+priv fn split_color(marks: Marks) -> Option<Shelved> {
+    for pill in encoded(marks, ["color"]) { if splits_marks(marks, pill) { return .Some(pill.clone()) } }
+    .None
+}
+
+priv fn is_header(pills: Vec<Shelved>) -> bool {
+    pills.len() == 1 && !pills[0].is_continuous && !pills[0].is_measure && pills[0].name != "Measure Names"
+}
+
+priv fn is_grid(marks: Marks) -> bool { is_header(marks.rows) && is_header(marks.columns) }
+
+priv fn has_span(pills: Vec<Shelved>) -> bool {
+    for pill in pills { if pill.is_continuous { return true } }
+    false
+}
+
+priv fn has_number(pills: Vec<Shelved>) -> bool {
+    for pill in pills { if pill.is_continuous && !pill.is_date { return true } }
+    false
+}
+
+priv fn is_mapped(marks: Marks) -> bool {
+    let rows = fold(joined([pill.name.clone() for pill in marks.rows]))
+    let columns = fold(joined([pill.name.clone() for pill in marks.columns]))
+    is_geographic(rows, columns) || !encoded(marks, ["geometry"]).is_empty()
+}
+
+priv fn is_trend(across: Vec<Shelved>) -> bool {
+    if across.is_empty() { return false }
+    let last = across[across.len() - 1].clone()
+    last.is_date || (last.is_continuous && !last.is_bin)
+}
+
+priv fn automatic_mark(marks: Marks) -> str {
+    let is_vertical = !values_on(marks, true).is_empty()
+    if is_vertical && !values_on(marks, false).is_empty() { return "shape" }
+    if is_vertical || is_sideways(marks) {
+        return if is_trend(if is_vertical { marks.columns } else { marks.rows }) { "line" } else { "bar" }
+    }
+    if (has_span(marks.rows) || has_span(marks.columns)) && encodes_value(marks, ["size"]) { return "ganttbar" }
+    if is_grid(marks) && encodes_value(marks, ["color"]) { "square" } else { "automatic" }
+}
+
+priv fn drawn_mark(marks: Marks, mark: str) -> str { if mark == "automatic" { automatic_mark(marks) } else { mark.clone() } }

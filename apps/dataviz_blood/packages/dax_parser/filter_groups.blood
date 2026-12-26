@@ -1,0 +1,94 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const DATE_TABLES: str = "localdatetable_"
+priv const FAILURE: str = "failure"
+
+priv fn hidden_date_table(p: Parser, date: Node) -> str fails { Fail } {
+    let own = reference_key(folded(p.context, date.entity), folded(p.context, date.name))
+    if p.context.calendars.get_cloned(own) is .Some(table) { return table.clone() }
+    let found: Vec<str> = []
+    for key in p.context.tables.keys_cloned() { if key.starts_with(DATE_TABLES) { found.push(key.clone()) } }
+    if found.len() != 1 { fail .Unsupported }
+    found[0].clone()
+}
+
+priv fn date_level(mut p: Parser, move date: Node) -> Node fails { Fail } {
+    if !p.contextual || !accept(mut p, ".") { return date }
+    if token_kind(p) != .Some(TokenKind.Column) || !is_field(date) || !is_type(date, .Date) { fail .Unsupported }
+    let field = resolved_reference(p, hidden_date_table(p, date)?, inside(p.tokens[p.pos].text))?
+    p.pos += 1
+    field
+}
+
+priv fn referenced_at(p: Parser, at: u64) -> Node fails { Fail } {
+    let kind = p.tokens[at].kind
+    let text = p.tokens[at].text.clone()
+    if kind == TokenKind.Quoted { return reference(p, kind, text)? }
+    if kind != TokenKind.Name || at + 1 >= p.tokens.len() || p.tokens[at + 1].kind != TokenKind.Column { fail .Unsupported }
+    resolved_reference(p, text, inside(p.tokens[at + 1].text))?
+}
+
+priv fn mentioned_field(p: Parser, table: str) -> Node fails { Fail } {
+    for at in 0..p.tokens.len() {
+        let found = try referenced_at(p, at)
+        if found is .Ok(field) && is_field(field) && field.entity == table { return field.clone() }
+    }
+    fail .Unsupported
+}
+
+priv fn grouped(table: Node, given: Vec<Node>, names: Vec<str>, bodies: Vec<Node>) -> Node fails { Fail } {
+    let entity = entity_of(table)?
+    if names.is_empty() || given.is_empty() { fail .Unsupported }
+    for column in given { if column.entity != entity { fail .Unsupported } }
+    for field in columns(table) { if field.entity != entity || is_type(field, .Unknown) { fail .Unsupported } }
+    for body in bodies { if body.kind != "measure_ref" { fail .Unsupported } }
+    let matched = fresh(row_predicate(table.children[0], false)?)?
+    for column in given {
+        let current = modified("row_value", "", [column.clone()])?
+        matched = binary("and", move matched, binary("eq", column.clone(), move current)?)?
+    }
+    let every = named("cleared", "", given.clone())?
+    let count = modified("reset_filter", "", [distinct_values(given[0].clone())?, matched.clone()])?
+    let present = binary("gt", move count, number_node(0)?)?
+    let parts: Vec<Node> = [modified("filter_values", "", [rows_of(every, 0)?, present])?]
+    for body in bodies { parts.push(modified("reset_filter", entity, [body.clone(), matched.clone()])?) }
+    listing("extended", names, move parts)?
+}
+
+priv fn counted_through(body: Node, table: Node) -> Node fails { Fail } {
+    let entity = entity_of(table)?
+    if body.children.len() < 2 { fail .Unsupported }
+    let field = child(body.children[1], 0)?
+    if !is_field(field) || !same(distinct_values(field.clone())?, body) { fail .Unsupported }
+    if field.entity == entity { return body.clone() }
+    let present = aggregate("sum", entity, [number_node(1)?, boolean_node(true)?])?
+    let rows = modified("table_values", entity, [field])?
+    rows.distinct = true
+    let count = modified("sum_values", "", [number_node(1)?, rows])?
+    let missing = binary("eq", move present, blank()?)?
+    nullable(when(move missing, blank()?, move count)?)
+}
+
+priv fn over_present(name: str, body: Node, move shown: Node, rows: Node) -> Node fails { Fail } {
+    let missing = binary("eq", body.clone(), blank()?)?
+    let value = when(move missing, blank()?, move shown)?
+    named("modify", OUTER, [modified(name, "", [value, rows.clone()])?])?
+}
+
+priv fn last_with_value(column: Node, body: Node) -> Node fails { Fail } {
+    let table = match column.kind {
+        "field_ref" => named("values", "", [column.clone()])?,
+        "cleared" => column.clone(),
+        _ => fail .Unsupported,
+    }
+    let fields = row_columns(table)
+    if fields.len() != 1 || body.kind != "measure_ref" { fail .Unsupported }
+    let field = fields[0].clone()
+    if !is_type(field, .Integer) && !is_type(field, .Number) && !is_type(field, .Date) { fail .Unsupported }
+    let rows = rows_of(table, 0)?
+    let last = over_present("max_values", body, modified("row_value", "", [fresh(field.clone())?])?, rows)?
+    let found = over_present("sum_values", body, number_node(1)?, rows)?
+    let nothing = when(binary("eq", move found, blank()?)?, boolean_node(false)?, unavailable()?)?
+    let matched = when(binary("eq", last.clone(), blank()?)?, move nothing, binary("eq", fresh(move field)?, last)?)?
+    named("replacing", "", [matched])?
+}

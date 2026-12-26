@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import './bookmarks.css';
 import type { BookmarkSnapshot, BookmarkVisibility, MapViewState, ParameterStateMap } from './types';
 import type { ActiveDrill, FilterCondition } from '../../interactions/types';
 import { INTERACTION_IR_SCHEMA_VERSION } from '../../interactions/types';
+import { tr } from '../../uiText';
 
 export interface BookmarkCaptureExtras {
   analysis?: BookmarkSnapshot['analysis'];
@@ -95,6 +97,7 @@ export interface BookmarkManagerProps {
   remoteMode?: boolean;
   loading?: boolean;
   error?: string;
+  pageTitle?: (pageId: string) => string;
   onRetryLoad?: () => void;
   onDraftNameChange?: (name: string) => void;
   currentAppState: {
@@ -132,16 +135,16 @@ function countFilters(bm: BookmarkSnapshot): number {
 }
 
 function visibilitySummary(bm: BookmarkSnapshot): string {
-  if (bm.authored) {return 'Del informe';}
+  if (bm.authored) {return tr('Del informe', 'From the report');}
   if (bm.isOwner === false) {
-    return bm.ownerPrincipalId ? `Compartido por ${bm.ownerPrincipalId}` : 'Compartido';
+    return bm.ownerPrincipalId ? tr(`Compartido por ${bm.ownerPrincipalId}`, `Shared by ${bm.ownerPrincipalId}`) : tr('Compartido', 'Shared');
   }
-  if (bm.visibility === 'version') {return 'Compartido con lectores';}
+  if (bm.visibility === 'version') {return tr('Compartido con lectores', 'Shared with viewers');}
   if (bm.visibility === 'shared') {
     const count = bm.sharedWith?.length ?? 0;
-    return `Compartido (${count})`;
+    return tr(`Compartido (${count})`, `Shared (${count})`);
   }
-  return 'Privado';
+  return tr('Privado', 'Private');
 }
 
 export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
@@ -153,6 +156,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
   remoteMode = false,
   loading = false,
   error = '',
+  pageTitle,
   onRetryLoad,
   onDraftNameChange,
   currentAppState,
@@ -169,6 +173,15 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [sharingId, setSharingId] = useState<string | null>(null);
+  const shareButton = useRef<HTMLButtonElement>(null);
+  const visibility = useRef<HTMLSelectElement>(null);
+  useLayoutEffect(() => {
+    if (sharingId && !busy) {visibility.current?.focus();}
+    else if (!busy && shareButton.current) {
+      shareButton.current.focus();
+      shareButton.current = null;
+    }
+  }, [sharingId, busy]);
   const [shareVisibility, setShareVisibility] = useState<BookmarkVisibility>('private');
   const [shareRecipients, setShareRecipients] = useState('');
   const newBookmarkName = draftName ?? internalName;
@@ -274,8 +287,8 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
     onBookmarkListChange?.(updated);
   };
 
-  const openShare = (bm: BookmarkSnapshot, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const openShare = (bm: BookmarkSnapshot, e: React.MouseEvent<HTMLButtonElement>) => {
+    shareButton.current = e.currentTarget;
     setActionError('');
     if (sharingId === bm.id) {
       setSharingId(null);
@@ -295,7 +308,7 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
       ? shareRecipients.split(',').map((item) => item.trim()).filter(Boolean)
       : [];
     if (shareVisibility === 'shared' && recipients.length === 0) {
-      setActionError('Indica al menos un usuario autorizado para compartir.');
+      setActionError(tr('Indica al menos un usuario autorizado para compartir.', 'Enter at least one authorized user to share with.'));
       return;
     }
     setBusy(true);
@@ -320,24 +333,29 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
     const isSharing = sharingId === bm.id;
 
     return (
-      <li
-        key={bm.id}
-        role="option"
-        aria-selected={isActive}
-        tabIndex={0}
-        onClick={() => onApplyBookmark(bm)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onApplyBookmark(bm);
-          }
-        }}
-      >
+      <li key={bm.id} role="none">
         <div className="dataviz-bookmark-row">
-          <div>
+          <div
+            role="option"
+            aria-selected={isActive}
+            tabIndex={0}
+            onClick={() => onApplyBookmark(bm)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                onApplyBookmark(bm);
+              } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+                event.preventDefault();
+                const options = [...(event.currentTarget.closest('ul')?.querySelectorAll<HTMLElement>('[role="option"]') ?? [])];
+                const index = options.indexOf(event.currentTarget);
+                const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1);
+                options[next]?.focus();
+              }
+            }}
+          >
             <strong>{bm.name}</strong>
             <small>
-              {`Page: ${bm.targetPageId} | Filters: ${filterCount}${remoteMode || bm.authored ? ` | ${visibilitySummary(bm)}` : ''}`}
+              {`${tr('Página', 'Page')}: ${pageTitle?.(bm.targetPageId) ?? bm.targetPageId} | ${tr('Filtros', 'Filters')}: ${filterCount}${remoteMode || bm.authored ? ` | ${visibilitySummary(bm)}` : ''}`}
             </small>
           </div>
           {canModify && (
@@ -347,48 +365,57 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
                   type="button"
                   className="dataviz-bookmark-share-btn"
                   aria-expanded={isSharing}
-                  aria-label={`Share bookmark ${bm.name}`}
+                  aria-haspopup="dialog"
+                  aria-label={tr(`Compartir marcador ${bm.name}`, `Share bookmark ${bm.name}`)}
                   disabled={busy}
                   onClick={(e) => openShare(bm, e)}
                 >
-                  Compartir
+                  {tr('Compartir', 'Share')}
                 </button>
               )}
               <button
                 type="button"
                 disabled={busy}
                 onClick={(e) => { void handleRemove(bm.id, e); }}
-                aria-label={`Delete bookmark ${bm.name}`}
+                aria-label={tr(`Eliminar marcador ${bm.name}`, `Delete bookmark ${bm.name}`)}
               >
-                Delete
+                {tr('Eliminar', 'Delete')}
               </button>
             </div>
           )}
         </div>
         {canModify && isSharing && (
           <form
+            role="dialog"
+            aria-label={tr(`Compartir ${bm.name}`, `Share ${bm.name}`)}
             className="dataviz-bookmark-share-form"
-            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !event.nativeEvent.isComposing && !event.defaultPrevented) {
+                event.stopPropagation();
+                setSharingId(null);
+              }
+            }}
             onSubmit={(e) => { void handleShareSubmit(bm.id, e); }}
           >
             <label>
-              Visibilidad
+              {tr('Visibilidad', 'Visibility')}
               <select
-                aria-label="Visibilidad del marcador"
+                aria-label={tr('Visibilidad del marcador', 'Bookmark visibility')}
+                ref={visibility}
                 value={shareVisibility}
                 onChange={(e) => setShareVisibility(e.target.value as BookmarkVisibility)}
               >
-                <option value="private">Privado</option>
-                <option value="shared">Personas específicas</option>
-                <option value="version">Lectores de esta versión</option>
+                <option value="private">{tr('Privado', 'Private')}</option>
+                <option value="shared">{tr('Personas específicas', 'Specific people')}</option>
+                <option value="version">{tr('Lectores de esta versión', 'Viewers of this version')}</option>
               </select>
             </label>
             {shareVisibility === 'shared' && (
               <label>
-                Usuarios autorizados (IDs separados por coma)
+                {tr('Usuarios autorizados (IDs separados por coma)', 'Authorized users (comma-separated IDs)')}
                 <input
                   type="text"
-                  aria-label="Usuarios autorizados"
+                  aria-label={tr('Usuarios autorizados', 'Authorized users')}
                   placeholder="user-2, analyst-3"
                   value={shareRecipients}
                   onChange={(e) => setShareRecipients(e.target.value)}
@@ -397,10 +424,10 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
             )}
             <div className="dataviz-bookmark-share-controls">
               <button type="submit" disabled={busy}>
-                Guardar uso compartido
+                {tr('Guardar uso compartido', 'Save sharing')}
               </button>
               <button type="button" onClick={() => setSharingId(null)}>
-                Cancelar
+                {tr('Cancelar', 'Cancel')}
               </button>
             </div>
           </form>
@@ -413,16 +440,16 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
     <div
       className="dataviz-bookmark-manager"
       role="region"
-      aria-label="Report Bookmark Manager"
+      aria-label={tr('Marcadores del informe', 'Report Bookmark Manager')}
     >
-      <h4>{`Bookmarks (${totalCount})`}</h4>
+      <h4>{tr(`Marcadores (${totalCount})`, `Bookmarks (${totalCount})`)}</h4>
 
       {error && (
         <div role="alert" className="dataviz-bookmark-error">
           <span>{error}</span>
           {onRetryLoad && (
             <button type="button" onClick={onRetryLoad}>
-              Reintentar
+              {tr('Reintentar', 'Retry')}
             </button>
           )}
         </div>
@@ -437,45 +464,45 @@ export const BookmarkManager: React.FC<BookmarkManagerProps> = ({
       <form onSubmit={(e) => { void handleCapture(e); }}>
         <input
           type="text"
-          placeholder="New bookmark name..."
+          placeholder={tr('Nombre del marcador…', 'New bookmark name...')}
           value={newBookmarkName}
           disabled={busy}
           onChange={(e) => updateName(e.target.value)}
-          aria-label="New bookmark name"
+          aria-label={tr('Nombre del marcador nuevo', 'New bookmark name')}
         />
         <button type="submit" disabled={busy || !newBookmarkName.trim()}>
-          Capture
+          {tr('Guardar vista', 'Capture')}
         </button>
       </form>
 
-      {loading && <p role="status" aria-busy="true">Cargando marcadores…</p>}
+      {loading && <p role="status" aria-busy="true">{tr('Cargando marcadores…', 'Loading bookmarks…')}</p>}
 
       {!loading && totalCount === 0 ? (
-        <p>No bookmarks saved yet. Enter a name and click Capture to save the current view.</p>
+        <p>{tr('Todavía no hay marcadores. Escribe un nombre y elige Guardar vista para conservar la vista actual.', 'No bookmarks saved yet. Enter a name and click Capture to save the current view.')}</p>
       ) : (
         <div className="dataviz-bookmark-sections">
           {authoredBookmarks.length > 0 && (
-            <section aria-label="Authored Bookmarks">
-              <h5>Del informe</h5>
-              <ul role="listbox" aria-label="Authored Bookmarks">
+            <section aria-label={tr('Marcadores del autor', 'Authored Bookmarks')}>
+              <h5>{tr('Del informe', 'From the report')}</h5>
+              <ul role="listbox" aria-label={tr('Marcadores del autor', 'Authored Bookmarks')}>
                 {authoredBookmarks.map(renderItem)}
               </ul>
             </section>
           )}
 
           {personalBookmarks.length > 0 && (
-            <section aria-label="Saved Bookmarks">
-              {(authoredBookmarks.length > 0 || sharedBookmarks.length > 0) && <h5>Personales</h5>}
-              <ul role="listbox" aria-label="Saved Bookmarks">
+            <section aria-label={tr('Marcadores guardados', 'Saved Bookmarks')}>
+              {(authoredBookmarks.length > 0 || sharedBookmarks.length > 0) && <h5>{tr('Personales', 'Personal')}</h5>}
+              <ul role="listbox" aria-label={tr('Marcadores guardados', 'Saved Bookmarks')}>
                 {personalBookmarks.map(renderItem)}
               </ul>
             </section>
           )}
 
           {sharedBookmarks.length > 0 && (
-            <section aria-label="Shared Bookmarks">
-              <h5>Compartidos conmigo</h5>
-              <ul role="listbox" aria-label="Shared Bookmarks">
+            <section aria-label={tr('Marcadores compartidos', 'Shared Bookmarks')}>
+              <h5>{tr('Compartidos conmigo', 'Shared with me')}</h5>
+              <ul role="listbox" aria-label={tr('Marcadores compartidos', 'Shared Bookmarks')}>
                 {sharedBookmarks.map(renderItem)}
               </ul>
             </section>

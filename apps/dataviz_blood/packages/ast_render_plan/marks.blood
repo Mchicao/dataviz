@@ -1,0 +1,183 @@
+namespace dv.ast_render_plan
+
+priv struct BoundAction {
+    kind: str
+    data_role: str
+    target: Option<str>
+    values: Vec<std.json.Value>
+}
+
+priv fn failure_reason(kind: str) -> str {
+    match kind {
+        "url" => URL_ACTION,
+        "parameter" => PARAMETER_ACTION,
+        "set" => SET_ACTION,
+        _ => NAVIGATION_ACTION,
+    }
+}
+
+priv fn bind_action(c: Compiler, page: Dashboard, kind: str, attrs: Py, source: Visual, detail: Vec<str>) -> Option<BoundAction> fails { Fail } {
+    match kind {
+        "url" => url_action(c, page, attrs, source, detail)?,
+        "parameter" => parameter_action(c, attrs, source, detail)?,
+        "set" => set_action(c, attrs, detail)?,
+        _ => navigation_action(c, attrs)?,
+    }
+}
+
+priv fn mark_action(c: Compiler, page: Dashboard, index: u64, kind: str, visuals: Vec<Visual>, sources: Vec<u64>, mut out: PageActions) -> Option<str> fails { Fail } {
+    let action = c.request.actions[index].clone()
+    let reason = failure_reason(kind)
+    let activation = if raw_text(action.attrs, "activation")? == "explicitly" { "menu" } else { "select" }
+    let label = action_label(action)?
+    let names_a_sheet = is_set(action.attrs, "source_worksheet")
+    let outcome: Option<str> = .None
+    let has_source = false
+    for position in sources {
+        let source = visuals[position].clone()
+        let detail = mark_detail(source)
+        let .Some(bound) = bind_action(c, page, kind, action.attrs, source, detail)? else {
+            if names_a_sheet { outcome = .Some(reason.clone()) }
+            continue
+        }
+        if detail.is_empty() || !is_selectable(source.kind) {
+            outcome = .Some(reason.clone())
+            continue
+        }
+        has_source = true
+        let values: Vec<std.json.Value> = [tagged("string", label), tagged("string", activation)]
+        for value in bound.values { values.push(value.clone()) }
+        out.interactions.push(interaction_json("${page.name}::action_$index->${source.name}", source.name, bound.target ?? source.name, bound.kind, bound.data_role, values))
+    }
+    if outcome.is_none() && !has_source { .Some(reason) } else { outcome }
+}
+
+priv fn has_datatype(attrs: Py, allowed: Vec<str>) -> bool { holds_text(allowed, maybe_text_at(attrs, "datatype") ?? "") }
+
+priv fn has_web_zone(page: Dashboard) -> bool fails { Fail } {
+    for zone in page.zones {
+        if zone_kind(zone)? == "web" { return true }
+    }
+    false
+}
+
+priv fn local_pill(raw: str, datasource: str, missing: str) -> Option<str> {
+    let .Some(found) = qualified_full(raw) else { return .Some(missing.clone()) }
+    if found.source == datasource { .Some(found.field.clone()) } else { .None }
+}
+
+priv fn url_field(c: Compiler, part: str, datasource: str, detail: Vec<str>) -> Option<str> {
+    let .Some(pill) = local_pill(part, datasource, part) else { return .None }
+    if pill.contains(":") && !pill.starts_with("none:") { return .None }
+    let name = lookup_field(c.lookups, .Some(datasource.clone()), logical(pill))
+    let .Some(field) = source_field(c, datasource, name) else { return .None }
+    let is_plain = has_datatype(field, ["string"]) || (has_datatype(field, ["integer"]) && !is_set(field, "default-format"))
+    if is_plain && holds_text(detail, "field:$name") { .Some("field:$name") } else { .None }
+}
+
+priv fn url_action(c: Compiler, page: Dashboard, attrs: Py, source: Visual, detail: Vec<str>) -> Option<BoundAction> fails { Fail } {
+    if has_web_zone(page)? { return .None }
+    let .Some(parts) = url_template(dv.pycompat.strip(text_or(attrs, "target_url")?)) else { return .None }
+    let datasource = datasource_of(source)
+    let prefix = if is_set(attrs, "url_escape") { "encoded:" } else { "" }
+    let values: Vec<std.json.Value> = []
+    for i in 0..parts.len() {
+        if i % 2 == 0 {
+            values.push(tagged("string", parts[i]))
+            continue
+        }
+        let .Some(reference) = url_field(c, parts[i], datasource, detail) else { return .None }
+        values.push(tagged("string", "$prefix$reference"))
+    }
+    .Some(BoundAction { kind: "open_url", data_role: "", target: .None, values })
+}
+
+priv fn target_parameter(c: Compiler, target: str) -> Option<Py> {
+    for parameter in c.request.parameters {
+        if !parameter.secured && parameter.logical == target && !is_set(parameter.attrs, "is_range") { return .Some(parameter.attrs.clone()) }
+    }
+    .None
+}
+
+priv fn shows_metric(query: Query, metric: str) -> bool {
+    for item in query.select {
+        if item.aggregation.is_none() && item.alias == metric && is_text_at(item.expression, "kind", "measure_ref") && is_text_at(item.expression, "name", metric) { return true }
+    }
+    false
+}
+
+priv fn is_readable(c: Compiler, query: Query, name: str, reference: str, prefix: str, detail: Vec<str>) -> bool {
+    if strip_prefix(reference, "measure:") is .Some(metric) {
+        return (prefix == "usr" || metric_of(c, metric) == prefix) && shows_metric(query, metric)
+    }
+    if prefix != "none" || !holds_text(detail, reference) { return false }
+    let .Some(field) = source_field(c, query.datasource, name) else { return false }
+    has_datatype(field, ["boolean", "integer", "real", "string"])
+}
+
+priv fn is_i64_text(text: str) -> bool {
+    let digits = if is_sign(byte_at(text, 0)) { text[1..].clone() } else { text.clone() }
+    is_ascii_digits(digits) && whole(text) is .Small(_)
+}
+
+priv fn trim_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '"' { start += 1 }
+    while end > start && text.byte(end - 1) == '"' { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn clear_value(attrs: Py) -> Option<std.json.Value> fails { Fail } {
+    let option = text_or(attrs, "clear_option")?
+    if option.is_empty() || option == "do-nothing" { return .Some(encode(.Nothing)) }
+    if option != "set-value" { return .None }
+    let .Some(parts) = split_once(text_or(attrs, "clear_value")?, ":") else { return .None }
+    if parts.0 == "i" && is_i64_text(parts.1) { return .Some(tagged("integer", parts.1)) }
+    if parts.0 == "s" { .Some(tagged("string", trim_quotes(parts.1))) } else { .None }
+}
+
+priv fn takes_aggregation(name: str) -> bool {
+    match name {
+        "" | "attr" | "none" | "sum" | "avg" | "min" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn parameter_action(c: Compiler, attrs: Py, source: Visual, detail: Vec<str>) -> Option<BoundAction> fails { Fail } {
+    let target = logical(text_or(attrs, "param_target_parameter")?)
+    let .Some(parameter) = target_parameter(c, target) else { return .None }
+    let .Some(query) = source.query else { return .None }
+    if !takes_aggregation(text_or(attrs, "aggregation")?) { return .None }
+    let raw = text_or(attrs, "param_source_field")?
+    let .Some(pill) = local_pill(raw, query.datasource, dv.pycompat.strip_brackets(raw)) else { return .None }
+    let datasource: Option<str> = .Some(query.datasource.clone())
+    let name = lookup_field(c.lookups, datasource, logical(pill))
+    let reference = neutral_ref(c, name, datasource)
+    if !is_readable(c, query, name, reference, before_colon(pill) ?? "none", detail) { return .None }
+    let .Some(clear) = clear_value(attrs)? else { return .None }
+    let values: Vec<std.json.Value> = [tagged("string", reference), clear]
+    for allowed in items_at(parameter, "allowed") { values.push(encode(allowed)) }
+    .Some(BoundAction { kind: "set_parameter", data_role: "parameter:$target", target: .None, values })
+}
+
+priv fn set_action(c: Compiler, attrs: Py, detail: Vec<str>) -> Option<BoundAction> fails { Fail } {
+    let target = logical(text_or(attrs, "param_target_group")?)
+    let reference = "field:${text_or(attrs, "set_field")?}"
+    let mode = text_or(attrs, "set_mode")?
+    let clear = text_or(attrs, "param_selection_clear_set_option")?
+    let can_change = mode == "assign" || (c.request.empty_set_parameters.contains(target) && (mode == "add" || mode == "remove"))
+    if !can_change || !c.request.set_parameters.contains(target) || !holds_text(detail, reference) { return .None }
+    if clear != "exclude-all" && clear != "do-nothing" { return .None }
+    let values: Vec<std.json.Value> = [tagged("string", reference), tagged("string", mode), tagged("string", clear)]
+    .Some(BoundAction { kind: "set_members", data_role: "parameter:$target", target: .None, values })
+}
+
+priv fn navigation_action(c: Compiler, attrs: Py) -> Option<BoundAction> fails { Fail } {
+    let pages = std.BTreeSet.new<str>()
+    for name in texts_at(attrs, "navigation_targets")? {
+        if c.page_ids.get_cloned(name) is .Some(page) { pages.insert(page.clone()) }
+    }
+    if pages.len() != 1 { return .None }
+    .Some(BoundAction { kind: "page_navigation", data_role: "", target: pages.first_cloned(), values: [] })
+}

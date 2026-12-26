@@ -1,0 +1,420 @@
+namespace dv.core_pbi_analyzers
+
+priv struct Identity {
+    entity: str
+    property: str
+}
+
+priv struct Field {
+    kind: str
+    entity: str
+    property: str
+    aggregation: Option<str>
+    hierarchy: Option<str>
+    variation: Option<Variation>
+}
+
+@derive(Eq)
+priv struct Variation {
+    column: str
+    name: str
+}
+
+priv struct Binding {
+    field: Field
+    role: str
+    date_table: Option<str>
+}
+
+priv struct QueryShape {
+    bindings: Vec<Binding>
+    is_unsupported: bool
+    omits_blank_groups: bool
+    omits_empty_items: bool
+}
+
+priv fn sources(query: std.json.Value) -> Option<std.BTreeMap<str, str>> {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(from) = query.get_view("From") else { return .Some(out) }
+    for entry in list(from)? {
+        if has(at(entry, "Expression"), "Subquery") { continue }
+        if has(entry, "Type") && !is_number(at(entry, "Type"), 0) { return .None }
+        let name = identifier(at(entry, "Name"))?
+        let entity = identifier(at(entry, "Entity"))?
+        if out.contains(name) { return .None }
+        out.insert(name, entity)
+    }
+    .Some(out)
+}
+
+priv fn source_entity(expression: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<str> {
+    let source = at(expression, "SourceRef")
+    if has(source, "Source") == has(source, "Entity") { return .None }
+    if has(source, "Source") { return aliases.get_cloned(identifier(at(source, "Source"))?) }
+    identifier(at(source, "Entity"))
+}
+
+priv fn identity(body: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Identity> {
+    let entity = source_entity(at(body, "Expression"), aliases)?
+    .Some(Identity { entity, property: identifier(at(body, "Property"))? })
+}
+
+priv fn aggregation_name(value: std.json.Value) -> Option<str> {
+    match as_u64(value)? {
+        0 => .Some("sum"),
+        1 => .Some("avg"),
+        2 => .Some("count_distinct"),
+        3 => .Some("min"),
+        4 => .Some("max"),
+        5 => .Some("count"),
+        _ => .None,
+    }
+}
+
+priv fn hierarchy_level(level: std.json.Value, aggregation: Option<str>, aliases: std.BTreeMap<str, str>) -> Option<Field> {
+    let hierarchy = along(level, ["Expression", "Hierarchy"])
+    let owner = at(hierarchy, "Expression")
+    let property = identifier(at(level, "Level"))?
+    let name = identifier(at(hierarchy, "Hierarchy"))?
+    let variation: Option<Variation> = .None
+    if owner.get_view("PropertyVariationSource") is .Some(source) {
+        variation = .Some(Variation { column: identifier(at(source, "Property"))?, name: identifier(at(source, "Name"))? })
+        owner = at(source, "Expression")
+    }
+    let entity = source_entity(owner, aliases)?
+    .Some(Field { kind: "HierarchyLevel", entity, property, aggregation: aggregation.clone(), hierarchy: .Some(name), variation })
+}
+
+priv fn grand_total_share(body: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Field> {
+    let part = at(body, "Left")
+    let whole = along(body, ["Right", "ScopedEval"])
+    let scope = at(whole, "Scope")
+    if !is_number(at(body, "Operator"), 3) || !scope.is_array() || scope.len() != 0 || !dv.json.same(at(whole, "Expression"), part) { return .None }
+    let found = projection(part, aliases)?
+    if found.kind != "Measure" && !(found.kind == "Column" && found.aggregation.is_some()) { return .None }
+    found.kind = SHARE.clone()
+    .Some(found)
+}
+
+priv fn projection(item: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Field> {
+    if item.get_view("Arithmetic") is .Some(body) { return grand_total_share(body, aliases) }
+    if item.get_view("HierarchyLevel") is .Some(level) { return hierarchy_level(level, .None, aliases) }
+    let column = has(item, "Column")
+    let measure = has(item, "Measure")
+    let aggregation = has(item, "Aggregation")
+    if column && !measure && !aggregation { return field_of("Column", at(item, "Column"), .None, aliases) }
+    if measure && !column && !aggregation { return field_of("Measure", at(item, "Measure"), .None, aliases) }
+    if !aggregation || column || measure { return .None }
+    let body = at(item, "Aggregation")
+    let operation = aggregation_name(at(body, "Function"))?
+    if at(body, "Expression").get_view("HierarchyLevel") is .Some(level) { return hierarchy_level(level, .Some(operation), aliases) }
+    field_of("Column", along(body, ["Expression", "Column"]), .Some(operation), aliases)
+}
+
+priv fn field_of(kind: str, body: std.json.Value, aggregation: Option<str>, aliases: std.BTreeMap<str, str>) -> Option<Field> {
+    let found = identity(body, aliases)?
+    .Some(Field { kind: kind.clone(), entity: found.entity, property: found.property, aggregation: aggregation.clone(), hierarchy: .None, variation: .None })
+}
+
+priv fn is_measure(field: Field) -> bool { field.kind == "Measure" || field.kind == SHARE || field.aggregation.is_some() }
+
+priv fn same_field(a: Field, b: Field) -> bool {
+    a.kind == b.kind && a.entity == b.entity && a.property == b.property && a.aggregation == b.aggregation
+        && a.hierarchy == b.hierarchy && a.variation == b.variation
+}
+
+priv fn binding_value(binding: Binding) -> std.json.Value {
+    let out = record([
+        ("kind", text(binding.field.kind)),
+        ("entity", text(binding.field.entity)),
+        ("property", text(binding.field.property)),
+        ("aggregation", optional_text(binding.field.aggregation)),
+        ("role", text(binding.role)),
+    ])
+    if binding.field.hierarchy is .Some(name) { out = with_member(out, "hierarchy", text(name)) }
+    if binding.field.variation is .Some(source) { out = with_member(out, "variation", array([text(source.column), text(source.name)])) }
+    if binding.date_table is .Some(table) { out = with_member(out, "date_table", text(table)) }
+    out
+}
+
+priv fn same_indexes(a: std.BTreeSet<u64>, b: std.BTreeSet<u64>) -> bool { a.to_vec_cloned() == b.to_vec_cloned() }
+
+priv fn projection_indexes(binding: std.json.Value, total: u64) -> Option<std.BTreeSet<u64>> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for axis in ["Primary", "Secondary"] {
+        let .Some(group) = binding.get_view(axis) else { continue }
+        for grouping in list(at(group, "Groupings"))? {
+            for value in list(at(grouping, "Projections"))? {
+                let index = as_u64(value)?
+                if index >= total { return .None }
+                let _ = out.insert(index)
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn index_set(value: std.json.Value) -> Option<std.BTreeSet<u64>> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for item in list(value)? { let _ = out.insert(as_u64(item)?) }
+    .Some(out)
+}
+
+priv fn is_shape_member(value: std.json.Value) -> bool { !value.is_null() && !(value.is_array() && value.len() == 0) }
+
+priv fn shows_items_without_data(binding: std.json.Value) -> bool {
+    for axis in ["Primary", "Secondary"] {
+        for grouping in list_or_empty(along(binding, [axis.clone(), "Groupings"])) {
+            if is_shape_member(at(grouping, "ShowItemsWithNoData")) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_unsupported_grouping(binding: std.json.Value) -> bool {
+    is_shape_member(at(binding, "SuppressedJoinPredicates")) || shows_items_without_data(binding)
+}
+
+priv fn suppresses_only_hidden(binding: std.json.Value, used: std.BTreeSet<u64>) -> bool {
+    for item in list_or_empty(at(binding, "SuppressedJoinPredicates")) {
+        let .Some(index) = as_u64(item) else { return false }
+        if used.contains(index) { return false }
+    }
+    true
+}
+
+priv fn hides_only_measures(
+    select: Vec<std.json.Value>,
+    binding: std.json.Value,
+    aliases: std.BTreeMap<str, str>,
+    indexes: std.BTreeSet<u64>,
+    used: std.BTreeSet<u64>,
+) -> bool {
+    let suppressed: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for item in list_or_empty(at(binding, "SuppressedJoinPredicates")) {
+        if as_u64(item) is .Some(index) { let _ = suppressed.insert(index) }
+    }
+    for index in used.to_vec_cloned() { if !indexes.contains(index) { return false } }
+    let only_measures = true
+    let anchored = false
+    let owners: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let one_table = !shows_items_without_data(binding)
+    for index in indexes.to_vec_cloned() {
+        let found = projection(select[index], aliases)
+        let measure = found is .Some(field) && is_measure(field)
+        if !measure {
+            only_measures = false
+            if !used.contains(index) { return false }
+            if found is .Some(field) && field.kind == "Column" { let _ = owners.insert(field.entity) } else { one_table = false }
+        } else if used.contains(index) {
+            one_table = false
+            if !suppressed.contains(index) { anchored = true }
+        } else if !suppressed.contains(index) {
+            one_table = false
+        }
+    }
+    only_measures || anchored || (one_table && owners.len() == 1)
+}
+
+priv fn suppresses_visible_measures(
+    select: Vec<std.json.Value>,
+    binding: std.json.Value,
+    aliases: std.BTreeMap<str, str>,
+    used: std.BTreeSet<u64>,
+) -> bool {
+    if shows_items_without_data(binding) { return false }
+    let visible = false
+    for item in list_or_empty(at(binding, "SuppressedJoinPredicates")) {
+        let .Some(index) = as_u64(item) else { return false }
+        if index >= select.len() { return false }
+        let .Some(field) = projection(select[index], aliases) else { return false }
+        if !is_measure(field) { return false }
+        if used.contains(index) { visible = true }
+    }
+    visible
+}
+
+priv fn is_single_table_display(query: std.json.Value, binding: std.json.Value, used: std.BTreeSet<u64>) -> Option<bool> {
+    let from = list(at(query, "From"))?
+    let groups = list(along(binding, ["Primary", "Groupings"]))?
+    if from.len() != 1 || groups.len() != 1 { return .None }
+    if has(binding, "Secondary") || has(query, "Where") || has(query, "OrderBy") { return .None }
+    let aliases = sources(query)?
+    let columns: u64 = 0
+    let hidden: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    let every = std.BTreeSet.new<u64>()
+    for index in used.to_vec_cloned() { let _ = every.insert(index) }
+    let position: u64 = 0
+    for item in list(at(query, "Select"))? {
+        let index = position
+        position += 1
+        let field = projection(item, aliases)?
+        if !is_text(at(from[0], "Entity"), field.entity) || field.aggregation.is_some() || field.hierarchy.is_some() { return .None }
+        if field.kind == "Column" {
+            if !used.contains(index) { return .None }
+            columns += 1
+        } else if !used.contains(index) {
+            let _ = hidden.insert(index)
+            let _ = every.insert(index)
+        }
+    }
+    if columns != 1 || hidden.is_empty() { return .Some(false) }
+    .Some(same_indexes(index_set(at(groups[0], "ShowItemsWithNoData"))?, used)
+        && same_indexes(index_set(at(binding, "SuppressedJoinPredicates"))?, hidden)
+        && same_indexes(index_set(at(groups[0], "Projections"))?, every))
+}
+
+priv fn is_role(role: str) -> bool {
+    if role.is_empty() || role.len() > 64 { return false }
+    for i in 0..role.len() { if !std.text.is_ascii_alnum(role.byte(i)) { return false } }
+    true
+}
+
+priv fn select_index(select: Vec<std.json.Value>) -> Option<std.BTreeMap<str, u64>> {
+    let out = std.BTreeMap.new<str, u64>()
+    let position: u64 = 0
+    for item in select {
+        let name = identifier(at(item, "Name"))?
+        if out.contains(name) { return .None }
+        out.insert(name, position)
+        position += 1
+    }
+    .Some(out)
+}
+
+priv const AUTO_DATE_TABLE: str = "LocalDateTable_"
+priv const SHARE: str = "Share"
+
+priv fn auto_date_table(select: Vec<std.json.Value>, aliases: std.BTreeMap<str, str>) -> Option<str> {
+    let tables: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let columns: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for item in select {
+        let .Some(field) = projection(item, aliases) else { continue }
+        if field.variation is .Some(source) {
+            let _ = columns.insert("${field.entity.len()}:${field.entity}${source.column}")
+        } else if field.kind == "Column" && field.aggregation == .Some("min") && field.property == "Date" && field.entity.starts_with(AUTO_DATE_TABLE) {
+            let _ = tables.insert(field.entity)
+        }
+    }
+    if columns.len() == 1 && tables.len() == 1 { .Some(tables.to_vec_cloned()[0].clone()) } else { .None }
+}
+
+priv fn bindings(single: std.json.Value, query: std.json.Value, binding: Option<std.json.Value>) -> Option<QueryShape> {
+    let aliases = sources(query)?
+    let select = list(at(query, "Select"))?
+    let indexes: Option<std.BTreeSet<u64>> = .None
+    if binding is .Some(shape) { indexes = .Some(projection_indexes(shape, select.len())?) }
+    let names = select_index(select)?
+    let .Object { keys, values } = at(single, "projections") else { return .None }
+    let out: Vec<Binding> = []
+    let used: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for i in 0..keys.len() {
+        let role = keys.get(i).clone()
+        if !is_role(role) { return .None }
+        let items = list(values.get(i))?
+        let has_active = false
+        for item in items { if is_bool(at(item, "active"), true) { has_active = true } }
+        for item in items {
+            let found = names.get_cloned(identifier(at(item, "queryRef"))?)
+            if indexes is .Some(visible) {
+                if !(found is .Some(index) && visible.contains(index)) { continue }
+            } else if is_bool(at(item, "active"), false) || (has_active && !is_bool(at(item, "active"), true)) {
+                continue
+            }
+            if out.len() >= 256 { return .None }
+            let index = found?
+            let _ = used.insert(index)
+            out.push(Binding { field: projection(select[index], aliases)?, role: role.clone(), date_table: .None })
+        }
+    }
+    let table = auto_date_table(select, aliases)
+    for i in 0..out.len() { if out[i].field.variation.is_some() { out[i].date_table = table.clone() } }
+    let shape = QueryShape { bindings: out, is_unsupported: false, omits_blank_groups: false, omits_empty_items: false }
+    let .Some(grouping) = binding else { return .Some(shape) }
+    let .Some(visible) = indexes else { return .Some(shape) }
+    let differs = !same_indexes(visible, used)
+    let idle = differs && hides_only_measures(select, grouping, aliases, visible, used)
+    let hidden = differs && !idle
+    shape.omits_blank_groups = !hidden && suppresses_visible_measures(select, grouping, aliases, used)
+    let grouped = if idle {
+        !suppresses_only_hidden(grouping, used)
+    } else {
+        is_shape_member(at(grouping, "SuppressedJoinPredicates"))
+    }
+    let display = is_single_table_display(query, grouping, used) ?? false
+    shape.is_unsupported = (hidden || grouped) && !shape.omits_blank_groups && !display
+    shape.omits_empty_items = shows_items_without_data(grouping) && !shape.is_unsupported && !display
+    .Some(shape)
+}
+
+priv fn selects(query: std.json.Value, field: Field, aliases: std.BTreeMap<str, str>) -> bool {
+    let .Some(items) = list(at(query, "Select")) else { return true }
+    for item in items {
+        let .Some(selected) = projection(item, aliases) else { return true }
+        if same_field(selected, field) { return true }
+    }
+    false
+}
+
+priv fn order_by(query: std.json.Value, fields: Vec<Binding>, kind: str) -> Option<Vec<std.json.Value>> {
+    let aliases = sources(query)?
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    let out: Vec<std.json.Value> = []
+    for item in list(at(query, "OrderBy"))? {
+        let direction = match as_u64(at(item, "Direction"))? {
+            1 => "asc",
+            2 => "desc",
+            _ => return .None,
+        }
+        let field = projection(at(item, "Expression"), aliases)?
+        let index: u64 = 0
+        while index < fields.len() && !same_field(fields[index].field, field) { index += 1 }
+        if index == fields.len() {
+            if selects(query, field, aliases) { return .None }
+            if kind == "kpi" && field.kind == "Measure" { out.push(record([("measure", text(field.property)), ("direction", text(direction))])) }
+            continue
+        }
+        if !seen.insert(index) { continue }
+        out.push(record([("index", count(index)), ("direction", text(direction))]))
+    }
+    .Some(out)
+}
+
+priv fn level_order(fields: Vec<Binding>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let index: u64 = 0
+    for binding in fields {
+        if binding.field.hierarchy.is_some() && binding.field.aggregation.is_none() && binding.role == "Category" {
+            out.push(record([("index", count(index)), ("direction", text("asc"))]))
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn reduction_algorithm(name: str) -> str {
+    match name {
+        "Top" => "top",
+        "Bottom" => "bottom",
+        "Sample" => "sample",
+        "Window" => "window",
+        "BinnedLineSample" => "binned_line_sample",
+        "OverlappingPointsSample" => "overlapping_points_sample",
+        _ => "unsupported",
+    }
+}
+
+priv fn data_reduction(binding: std.json.Value) -> Option<std.json.Value> {
+    let .Some(reduction) = binding.get_view("DataReduction") else { return .None }
+    let algorithm = "unsupported"
+    let limit = std.json.Value.Null
+    if at(reduction, "Primary") is .Object { keys, values } && keys.len() == 1 {
+        algorithm = reduction_algorithm(keys.get(0))
+        if values.get(0).get_view("Count") is .Some(requested) {
+            let total = as_u64(requested) ?? 0
+            if total >= 1 && total <= 30000 { limit = count(total) } else { algorithm = "unsupported" }
+        }
+    }
+    let secondary = has(binding, "Secondary") || has(reduction, "Secondary")
+    .Some(record([("algorithm", text(algorithm)), ("count", limit), ("secondary", flag(secondary))]))
+}

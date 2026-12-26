@@ -1,0 +1,144 @@
+namespace dv.tableau_importer
+
+priv const MAX_NUMBER_TEXT: u64 = 4300
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn digits_end(text: str, from: u64) -> u64 {
+    if from >= text.len() || !is_digit(text.byte(from)) { return from }
+    let at = from + 1
+    while at < text.len() {
+        let next = if text.byte(at) == '_' { at + 1 } else { at }
+        if next >= text.len() || !is_digit(text.byte(next)) { break }
+        at = next + 1
+    }
+    at
+}
+
+priv fn sign_end(text: str, from: u64) -> u64 {
+    if from < text.len() && (text.byte(from) == '+' || text.byte(from) == '-') { from + 1 } else { from }
+}
+
+priv fn is_integer_text(text: str) -> bool {
+    let start = sign_end(text, 0)
+    let end = digits_end(text, start)
+    end > start && end == text.len()
+}
+
+priv fn is_float_text(text: str) -> bool {
+    let start = sign_end(text, 0)
+    let at = digits_end(text, start)
+    if at < text.len() && text.byte(at) == '.' {
+        at = digits_end(text, at + 1)
+    } else if at == start {
+        return false
+    }
+    if at < text.len() && (text.byte(at) == 'e' || text.byte(at) == 'E') {
+        let digits = sign_end(text, at + 1)
+        at = digits_end(text, digits)
+        if at == digits { return false }
+    }
+    at == text.len()
+}
+
+priv fn rust_float(text: str) -> Option<f64> {
+    if text.contains("_") || !is_float_text(text) { return .None }
+    let start = sign_end(text, 0)
+    let end = find(text, "e", 0) ?? (find(text, "E", 0) ?? text.len())
+    let mantissa = text[start..end].clone()
+    if mantissa == "." { return .None }
+    if mantissa.starts_with(".") { mantissa = "0$mantissa" }
+    if mantissa.ends_with(".") { mantissa = "${mantissa}0" }
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    (try std.num.parse_f64("$sign$mantissa${text[end..]}")).ok()
+}
+
+priv fn finite_number(text: str) -> f64 fails { Rejected } {
+    let .Some(value) = rust_float(text) else { fail rejected("invalid_numeric") }
+    if !std.f64.is_finite(value) { fail rejected("invalid_numeric") }
+    value
+}
+
+priv fn rust_integer(text: str) -> Option<i64> {
+    let start = sign_end(text, 0)
+    if start == text.len() { return .None }
+    for i in start..text.len() {
+        if !is_digit(text.byte(i)) { return .None }
+    }
+    (try std.num.parse_i64(if text.starts_with("+") { text[1..].clone() } else { text.clone() })).ok()
+}
+
+priv fn number_json(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn integer_json(text: str) -> std.json.Value {
+    if rust_integer(text) is .Some(value) { return std.json.Value.from_i64(value) }
+    let at = sign_end(text, 0)
+    while at + 1 < text.len() && text.byte(at) == '0' { at += 1 }
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    number_json("$sign${text[at..]}")
+}
+
+priv fn inner_text(text: str) -> str { if text.len() < 2 { "" } else { text[1..text.len() - 1].clone() } }
+
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while find(text, "\\", at) is .Some(found) {
+        let next = found + 1
+        out.push(text[at..found])
+        if next < text.len() && (text.byte(next) == '\'' || text.byte(next) == '"' || text.byte(next) == '\\') {
+            out.push(text[next..next + 1])
+            at = next + 1
+        } else {
+            out.push("\\")
+            at = next
+        }
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn is_foreign_number(text: str) -> bool {
+    let is_foreign = false
+    for c in text.chars() {
+        let code: u32 = c
+        if dv.pycompat.is_numeric(code) {
+            if code >= 128 { is_foreign = true }
+        } else if code != '+' && code != '-' && code != '_' && code != '.' && code != 'e' && code != 'E' {
+            return false
+        }
+    }
+    is_foreign
+}
+
+priv fn literal(raw: str) -> std.json.Value fails { Rejected } {
+    let text = dv.tableau_parser.trim(raw)
+    if text.starts_with("\"") && text.ends_with("\"") {
+        return dv.tableau_parser.loose_json(text) ?? text_json(inner_text(text).replace("\\\"", "\"").replace("\\'", "'"))
+    }
+    if text.starts_with("'") && text.ends_with("'") { return text_json(unescaped(inner_text(text))) }
+    if std.text.eq_ignore_ascii_case(text, "true") { return bool_json(true) }
+    if std.text.eq_ignore_ascii_case(text, "false") { return bool_json(false) }
+    let plain = text.replace("_", "")
+    if plain.len() > MAX_NUMBER_TEXT && (is_integer_text(text) || is_float_text(text)) { fail rejected("unsupported_literal") }
+    let has_point = text.contains(".") || text.contains("e") || text.contains("E")
+    if has_point && is_float_text(text) {
+        let .Some(value) = rust_float(plain) else { return text_json(text) }
+        if !std.f64.is_finite(value) { fail rejected("unsupported_literal") }
+        return dv.tableau_parser.float_json(value)
+    }
+    if is_integer_text(text) { return integer_json(plain) }
+    if is_foreign_number(text) { fail rejected("unsupported_literal") }
+    text_json(text)
+}
+
+priv fn literal_text(value: std.json.Value) -> str { dv.pycompat.scalar_text(value) ?? value.encode() }
+
+priv fn filter_literal(value: std.json.Value) -> std.json.Value {
+    let .Some(text) = value.as_str() else { return value.clone() }
+    if text == "%null%" { return .Null }
+    if text.len() < 2 || !text.starts_with("#") || !text.ends_with("#") { return value.clone() }
+    let date = inner_text(text)
+    let midnight = " 00:00:00"
+    if date.ends_with(midnight) { text_json(date[0..date.len() - midnight.len()].clone()) } else { text_json(date) }
+}

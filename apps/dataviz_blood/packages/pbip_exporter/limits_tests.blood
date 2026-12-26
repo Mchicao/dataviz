@@ -1,0 +1,117 @@
+namespace dv.pbip_exporter
+
+priv fn literal(value: std.json.Value) -> Expression { Expression { kind: "literal", value: value.clone() } }
+
+priv fn rejection(expr: Expression) -> str {
+    let shown = ""
+    validate_expression(expr) catch { ExportError { message, .. } => { shown = message } }
+    shown
+}
+
+priv fn json_rejection(value: std.json.Value) -> str {
+    let shown = ""
+    let visits: u64 = 0
+    validate_json_value(value, 0, mut visits) catch { ExportError { message, .. } => { shown = message } }
+    shown
+}
+
+test "expression depth and node budgets" {
+    let deep = literal(.Null)
+    for _ in 0..48u64 { deep = Expression { kind: "unary", op: "not", children: [deep] } }
+    assert rejection(deep) == ""
+    deep = Expression { kind: "unary", op: "not", children: [deep] }
+    assert rejection(deep) == "expression depth budget exceeded"
+    let wide = Expression { kind: "modify", children: Vec.filled(16383, literal(.Null)) }
+    assert rejection(wide) == ""
+    wide.children.push(literal(.Null))
+    assert rejection(wide) == "expression node budget exceeded"
+}
+
+test "json value depth and node budgets" {
+    let nested: std.json.Value = .Null
+    for _ in 0..64u64 { nested = list_value([nested]) }
+    assert json_rejection(nested) == ""
+    assert json_rejection(list_value([nested])) == "json value depth budget exceeded"
+    let items: Vec<std.json.Value> = Vec.filled(262143, .Null)
+    assert json_rejection(list_value(items.clone())) == ""
+    items.push(.Null)
+    assert json_rejection(list_value(items)) == "json value node budget exceeded"
+}
+
+test "numbers follow python" {
+    for item in [("-0", "0"), ("1.50", "1.5"), ("1e+16", "1e+16"), ("0.00001", "1e-05"), ("123456789012345678901234567890", "123456789012345678901234567890"), ("-0.0", "-0.0")] {
+        assert python_number(item.0)? == item.1
+    }
+    let infinite: Option<str> = try python_number("1e999")
+    assert infinite.is_none()
+    assert whole_equals_decimal("1000000000000000000000", 1e21)
+    assert !whole_equals_decimal("100000000000000000000001", 1e23)
+    assert whole_equals_decimal("99999999999999991611392", 1e23)
+    assert whole_equals_decimal("-3", -3.0) && !whole_equals_decimal("3", -3.0) && !whole_equals_decimal("3", 3.5)
+}
+
+test "scalars compare like python" {
+    let one = int_value(1)
+    let nan = object_value([("$$nonfinite", string_value("nan"))])
+    let positive = object_value([("$$nonfinite", string_value("inf"))])
+    assert same_scalar(bool_value(true), one) && !same_scalar(bool_value(false), one)
+    assert same_scalar(positive, positive) && !same_scalar(nan, nan) && !same_scalar(positive, one)
+    assert !same_scalar(string_value("1"), one)
+}
+
+test "file paths are relative posix paths" {
+    for item in [
+        ("", "tmdl", "PBIPFile.relative_path is required"),
+        ("a", "zip", "PBIPFile.kind no permitido: 'zip'"),
+        ("/a", "tmdl", "PBIPFile.relative_path debe ser POSIX relativa: '/a'"),
+        ("a\\b", "tmdl", "PBIPFile.relative_path debe ser POSIX relativa: 'a\\\\b'"),
+        ("a/../b", "tmdl", "PBIPFile.relative_path con '..': 'a/../b'"),
+        ("a/..b", "tmdl", ""),
+    ] {
+        let shown = ""
+        let _ = project_file(item.0, "", item.1) catch {
+            ExportError { message, .. } => {
+                shown = message
+                ProjectFile { relative_path: "", content: "", kind: "" }
+            }
+        }
+        assert shown == item.2
+    }
+}
+
+test "projects reject duplicate and excess files" {
+    let file = ProjectFile { relative_path: "a", content: "", kind: "tmdl" }
+    let project = Project { display_name: "d", origin: "o", source_model: "m", files: [file.clone(), file.clone()], approximations: [] }
+    let shown = ""
+    check_project(project) catch { ExportError { message, .. } => { shown = message } }
+    assert shown == "rutas PBIPFile duplicadas: ['a']"
+    project.files = Vec.filled(4097, file)
+    check_project(project) catch { ExportError { message, .. } => { shown = message } }
+    assert shown == "PBIPProject file budget exceeded"
+}
+
+test "opaque text cannot carry other languages" {
+    for source in ["SELECT 1", "\u{a0}drop table", "print(1)"] {
+        assert rejection(Expression { kind: "opaque", name: "dax", value: string_value(source) }) == "opaque dax expression must not carry SQL/Python source"
+    }
+    assert rejection(Expression { kind: "opaque", name: "dax", value: string_value("selected(1)") }) == ""
+    assert rejection(Expression { kind: "opaque", name: "sql", value: string_value("x") }) == "opaque expression language must be 'dax'"
+}
+
+test "case surrogates avoid occupied spellings" {
+    let source: Vec<std.json.Value> = [string_value("A"), string_value("a"), string_value("a\u{200b}"), .Null, string_value("b")]
+    let expected: Vec<std.json.Value> = [string_value("A"), string_value("a\u{200b}\u{200b}"), string_value("a\u{200b}"), .Null, string_value("b")]
+    let replaced: Vec<std.json.Value> = surrogate_values(source) ?? []
+    assert compact_json(list_value(replaced)) == compact_json(list_value(expected))
+    assert surrogate_values([string_value("a"), string_value("b")]).is_none()
+}
+
+test "gzip matches the recorded compressor output" {
+    assert std.enc.hex_str(gzip("").view_of()) == "1f8b08000000000000ff03000000000000000000"
+    assert std.enc.hex_str(gzip("[]").view_of()) == "1f8b08000000000000ff8b8e050029bb4c0d02000000"
+}
+
+test "only a bare time is a time of day" {
+    for text in ["00:12:24", "23:59:59.000997"] { assert is_time_of_day(text) }
+    for text in ["", "00:12", "00:12:24.", "00:12:24Z", "2024-01-01T00:12:24", "00-12-24"] { assert !is_time_of_day(text) }
+}

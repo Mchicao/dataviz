@@ -1,0 +1,89 @@
+namespace dv.pbip_dax
+
+pub struct Operand {
+    pub kind: str
+    pub op: str = ""
+    pub argument_kinds: Vec<str> = []
+}
+
+priv fn quote_table(name: str) -> str { "'${name.replace("'", "''")}'" }
+
+pub fn prior_in_partition(entity: str, body: str, key: str, order: str) -> str {
+    let table = quote_table(entity)
+    "(VAR __key = SELECTEDVALUE($key) VAR __rank = MIN($order) RETURN CALCULATE($body, FILTER(ALL($table), ISBLANK(__key) || $key = __key && $order < __rank)))"
+}
+
+pub fn binary_modifier(function: str, entity: str, body: str, argument: str) -> str {
+    let table = quote_table(entity)
+    match function {
+        "FILTER" => "CALCULATE($body, FILTER($table, $argument))",
+        "REMOVEFILTERS" => "CALCULATE($body, REMOVEFILTERS($argument))",
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" => "$function(VALUES($argument), $body)",
+        "ALL" | "ALLSELECTED" => "CALCULATE($body, FILTER($function($table), $argument))",
+        _ => "$function($body, $argument)",
+    }
+}
+
+pub fn unary_modifier(function: str, entity: str, body: str) -> str {
+    let table = quote_table(entity)
+    match function {
+        "REMOVEFILTERS" | "ALLSELECTED" => "CALCULATE($body, $function($table))",
+        "AVERAGEX" => "AVERAGEX($table, $body)",
+        _ => "$function($body)",
+    }
+}
+
+priv fn single_modifier(name: str, scoped: bool, kind: str) -> Option<str> {
+    match name {
+        "all_selected" if scoped => .Some("ALLSELECTED"),
+        "remove_filter" if scoped => .Some("REMOVEFILTERS"),
+        "average_rows" if scoped && kind == "measure_ref" => .Some("AVERAGEX"),
+        "in_scope" if kind == "field_ref" => .Some("ISINSCOPE"),
+        _ => .None,
+    }
+}
+
+priv fn is_condition(kind: str) -> bool { kind == "binary" || kind == "unary" || kind == "func" }
+
+priv fn is_comparison(op: str) -> bool {
+    op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" || op == "ge"
+}
+
+priv fn compares_field_to_literal(operand: Operand) -> bool {
+    if operand.kind != "binary" || !is_comparison(operand.op) || operand.argument_kinds.len() != 2 { return false }
+    let left = operand.argument_kinds[0].clone()
+    let right = operand.argument_kinds[1].clone()
+    (left == "field_ref" && right == "literal") || (left == "literal" && right == "field_ref")
+}
+
+priv fn replaces_filter(operand: Operand) -> bool {
+    operand.kind == "unary" || operand.kind == "func" || operand.op == "and" || operand.op == "or"
+        || compares_field_to_literal(operand)
+}
+
+pub fn modifier(name: str, entity: str, children: Vec<Operand>) -> Option<str> {
+    let scoped = !entity.is_empty()
+    if children.len() == 1 { return single_modifier(name, scoped, children[0].kind) }
+    if children.len() == 3 {
+        let ordered = children[0].kind == "agg" && children[1].kind == "field_ref" && children[2].kind == "field_ref"
+        return if scoped && name == "prior_in_partition" && ordered { .Some("FILTER") } else { .None }
+    }
+    if children.len() != 2 { return .None }
+    let over_field = children[1].kind == "field_ref"
+    let conditional = scoped && is_condition(children[1].kind)
+    match name {
+        "year_to_date" if over_field => .Some("TOTALYTD"),
+        "selected_value" if children[0].kind == "field_ref" => .Some("SELECTEDVALUE"),
+        "multiple_round" => .Some("MROUND"),
+        "remove_filter" if !scoped && over_field => .Some("REMOVEFILTERS"),
+        "reset_filter" if conditional => .Some("ALL"),
+        "selected_filter" if conditional => .Some("ALLSELECTED"),
+        "add_filter" if conditional => .Some("FILTER"),
+        "avg_values" if over_field => .Some("AVERAGEX"),
+        "sum_values" if over_field => .Some("SUMX"),
+        "min_values" if over_field => .Some("MINX"),
+        "max_values" if over_field => .Some("MAXX"),
+        "replace_filter" if replaces_filter(children[1]) => .Some("CALCULATE"),
+        _ => .None,
+    }
+}

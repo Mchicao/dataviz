@@ -1,0 +1,217 @@
+namespace dv.tableau_importer
+
+priv struct Share {
+    base: str
+    prefix: str
+    over: Vec<str>
+}
+
+priv struct ShareView {
+    rows: Vec<str>
+    columns: Vec<str>
+    marks: Vec<str>
+}
+
+priv enum ShownPill {
+    Dimension(str)
+    Names
+    Value
+    Unknown
+}
+
+priv struct ShownNames {
+    names: Vec<str>
+    lists_measures: bool
+}
+
+priv struct ShareLabel {
+    function: str
+    label: str
+}
+
+priv fn has_bracket(text: str) -> bool { text.contains("[") || text.contains("]") }
+
+priv fn is_running(prefix: str) -> bool {
+    match prefix {
+        "pcto" | "cum" | "rank" | "diff" | "pcdf" | "win" => true,
+        _ => false,
+    }
+}
+
+priv fn read_shown(pill: str) -> ShownPill {
+    if pill == ":Measure Names" || pill == "Measure Names" { return .Names }
+    if is_virtual_pill(pill) { return .Value }
+    let .Some(found) = pill_of(pill) else { return .Unknown }
+    if found.prefix == "none" { return if has_bracket(found.base) { .Unknown } else { .Dimension(found.base.clone()) } }
+    if listed(AGGREGATES, found.prefix) || is_running(found.prefix) { .Value } else { .Unknown }
+}
+
+priv fn has_name(names: Vec<str>, wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+priv fn shown_names(pills: Vec<str>) -> Option<ShownNames> {
+    let out = ShownNames { names: [], lists_measures: false }
+    for pill in pills {
+        match read_shown(pill) {
+            .Dimension(name) => { if !has_name(out.names, name) { out.names.push(name.clone()) } }
+            .Names => { out.lists_measures = true }
+            .Value => (),
+            .Unknown => return .None,
+        }
+    }
+    .Some(out)
+}
+
+priv fn share_label(prefix: str) -> Option<ShareLabel> {
+    match prefix {
+        "sum" => .Some(ShareLabel { function: "SUM", label: "" }),
+        "avg" => .Some(ShareLabel { function: "AVG", label: "Avg. " }),
+        "min" => .Some(ShareLabel { function: "MIN", label: "Min. " }),
+        "max" => .Some(ShareLabel { function: "MAX", label: "Max. " }),
+        "cnt" | "count" => .Some(ShareLabel { function: "COUNT", label: "Count of " }),
+        "ctd" | "cntd" => .Some(ShareLabel { function: "COUNTD", label: "Distinct count of " }),
+        "usr" => .Some(ShareLabel { function: "", label: "" }),
+        _ => .None,
+    }
+}
+
+priv fn share_over(ordering: str, field: Option<str>, rows: ShownNames, columns: ShownNames, marks: Vec<str>) -> Option<Vec<str>> {
+    if ordering == "Field" {
+        let .Some(raw) = field else { return .None }
+        let name = raw.clone()
+        if read_shown(raw) is .Dimension(found) {
+            name = found
+        } else if raw.contains(":") || has_bracket(raw) {
+            return .None
+        }
+        let is_placed = has_name(rows.names, name) || has_name(columns.names, name) || has_name(marks, name)
+        return if is_placed { .Some([name]) } else { .None }
+    }
+    if ordering != "Rows" && ordering != "Columns" { return .None }
+    let near = if ordering == "Rows" { columns.clone() } else { rows.clone() }
+    if near.lists_measures || near.names.is_empty() == marks.is_empty() { return .None }
+    .Some(if near.names.is_empty() { marks.clone() } else { near.names.clone() })
+}
+
+priv fn read_share(pill: str, ordering: str, field: Option<str>, view: ShareView) -> Option<Share> {
+    if !pill.starts_with("pcto:") { return .None }
+    let .Some(inner) = pill_of(pill["pcto:".len()..].clone()) else { return .None }
+    if share_label(inner.prefix).is_none() || has_bracket(inner.base) { return .None }
+    let .Some(rows) = shown_names(view.rows) else { return .None }
+    let .Some(columns) = shown_names(view.columns) else { return .None }
+    let .Some(found) = shown_names(view.marks) else { return .None }
+    let marks = [name.clone() for name in found.names if !has_name(rows.names, name) && !has_name(columns.names, name)]
+    let .Some(over) = share_over(ordering, field, rows, columns, marks) else { return .None }
+    .Some(Share { base: inner.base.clone(), prefix: inner.prefix.clone(), over })
+}
+
+priv fn joined_names(names: Vec<str>, separator: str) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(separator) }
+        out.push(names[i])
+    }
+    out
+}
+
+priv fn share_name(share: Share) -> str {
+    let over = joined_names(share.over, ", ")
+    "${share.base} (${share.prefix} share over $over)"
+}
+
+priv fn share_formula(share: Share) -> str {
+    let function = if share_label(share.prefix) is .Some(found) { found.function.clone() } else { "" }
+    let value = if function.is_empty() { "[${share.base}]" } else { "$function([${share.base}])" }
+    let over = joined_names(share.over, "], [")
+    let level = "EXCLUDE [$over] : $value"
+    let out = "$value / {"
+    out.push(level)
+    out.push("}")
+    out
+}
+
+priv fn listed_texts(attrs: Attributes, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(at) = position(attrs, key) else { return out }
+    for i in 0..attrs.values[at].len() {
+        if attrs.values[at].at_view(i) is .Some(item) { out.push(item.as_str() ?? "") }
+    }
+    out
+}
+
+priv fn share_view(sheet: Sheet) -> ShareView {
+    let marks = sheet.unread.clone()
+    for channel in sheet.channels { marks.append_cloned(channel.fields) }
+    ShareView { rows: listed_texts(sheet.attrs, "rows"), columns: listed_texts(sheet.attrs, "columns"), marks }
+}
+
+priv fn is_plain_share(d: dv.tableau_parser.xml.Document, calc: u64) -> bool {
+    if attribute(d, calc, "type") != "PctTotal" || !d.child_elements(calc).is_empty() { return false }
+    for i in 0..d.attribute_count(calc) {
+        let name = d.attribute_name(calc, i)
+        if name != "type" && name != "ordering-type" && name != "ordering-field" { return false }
+    }
+    true
+}
+
+priv fn share_measures(d: dv.tableau_parser.xml.Document, mut s: State, view: u64, sheet: Sheet) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if sheet.is_forecast || sheet.blend.is_some() || position(sheet.attrs, "mixed_detail").is_some() { return out }
+    let placed = share_view(sheet)
+    for source in elements(d, view, "datasource-dependencies") {
+        for instance in elements(d, source, "column-instance") {
+            let calcs = elements(d, instance, "table-calc")
+            if calcs.len() != 1 || !is_plain_share(d, calcs[0]) || out.len() == MAX_LAYERS { continue }
+            let .Some(pill) = last_ref(attribute(d, instance, "name")) else { continue }
+            let field = last_ref(dated(mut s, attribute(d, calcs[0], "ordering-field"), false))
+            let .Some(share) = read_share(pill, attribute(d, calcs[0], "ordering-type"), field, placed) else { continue }
+            let name = share_name(share)
+            let total = attributes()
+            put(mut total, "pill", text_json(pill))
+            put(mut total, "measure", text_json(name))
+            out.push(object(move total))
+            s.shares.insert(name, share)
+        }
+    }
+    out
+}
+
+priv fn add_shares(d: dv.tableau_parser.xml.Document, mut s: State, view: u64, mut sheet: Sheet, mut panes: Attributes) {
+    let totals = share_measures(d, mut s, view, sheet)
+    if !totals.is_empty() { put(mut panes, "totals", list_json(move totals)) }
+}
+
+priv fn share_columns(mut s: State, source: str, columns: Vec<Node>) -> Vec<Node> fails { Rejected } {
+    let titles = std.BTreeMap.new<str, str>()
+    for column in columns {
+        let key = dv.pycompat.strip_brackets(column.name)
+        if !titles.contains(key) { titles.insert(key, string_at(column.attributes, "caption") ?? "") }
+    }
+    let out: Vec<Node> = []
+    for (name, share) in s.shares.entries_cloned() {
+        let .Some(caption) = titles.get_cloned(share.base) else { continue }
+        let has_every = !titles.contains(name)
+        for field in share.over { if !titles.contains(field) { has_every = false } }
+        if !has_every { continue }
+        let label = if share_label(share.prefix) is .Some(found) { found.label.clone() } else { "" }
+        let title = if caption.is_empty() { share.base.clone() } else { caption }
+        let node = derived_node(mut s, DerivedColumn {
+            source: source.clone(),
+            group: "share",
+            name: name.clone(),
+            path_name: "[$name]",
+            caption: "% of Total $label$title",
+            datatype: "real",
+            formula: share_formula(share),
+            scale: "quantitative",
+        })?
+        put(mut node.attributes, "role", text_json("measure"))
+        put(mut node.attributes, "default-format", text_json("p0.00%"))
+        out.push(move node)
+    }
+    out
+}

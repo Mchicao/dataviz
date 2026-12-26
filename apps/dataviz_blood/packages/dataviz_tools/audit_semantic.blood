@@ -1,0 +1,123 @@
+namespace dv.dataviz_tools
+
+priv const AUDIT_LABEL: str = "Static semantic audit"
+priv const AUDIT_TOTAL_BYTES: u64 = 12582912
+
+priv struct AuditReader {
+    root: str
+    cache: std.BTreeMap<str, str>
+    totals: ReadTotals
+}
+
+priv fn audit_limits() -> ReadLimits {
+    ReadLimits {
+        max_total_bytes: AUDIT_TOTAL_BYTES,
+        max_files: dv.static_semantic_audit.MAX_FILES,
+        max_file_bytes: dv.static_semantic_audit.MAX_FILE_CONTENT_BYTES,
+        max_path_bytes: dv.static_semantic_audit.MAX_PATH_BYTES,
+        catch_os_error: false,
+        catch_decode_error: false,
+        label: AUDIT_LABEL,
+    }
+}
+
+pub fn listed(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    list_paths(dir) catch { problem => fail io_failure(dir, problem) }
+}
+
+priv fn collect_tmdl_paths(dir: str, recursive: bool) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [dir.clone()]
+    while !stack.is_empty() {
+        for path in listed(stack.pop() ?? "")? {
+            let entry = std.sys.Fs.lstat(path) catch { problem => fail io_failure(path, problem) }
+            if entry.kind == std.sys.FileKind.Symlink { fail message("$AUDIT_LABEL must not traverse symlinks: $path") }
+            if entry.kind == std.sys.FileKind.Dir {
+                if recursive { stack.push(path.clone()) }
+            } else if entry.kind == std.sys.FileKind.File && extension(path) == .Some("tmdl") {
+                out.push(path.clone())
+            }
+        }
+    }
+    sort_paths(mut out)
+    out
+}
+
+priv fn AuditReader.entries(mut it: AuditReader, paths: Vec<str>, anchor: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    if paths.len() > dv.static_semantic_audit.MAX_FILES { fail message("$AUDIT_LABEL file count budget exceeded.") }
+    let out: Vec<std.json.Value> = []
+    for path in paths {
+        if !it.cache.contains(path) {
+            let read = read_bounded_text(path, anchor, it.root, mut it.totals, audit_limits())?
+            it.cache.insert(path.clone(), read.content)
+        }
+        let row = std.json.object()
+        row.push("path", text(path))
+        row.push("content", text(it.cache.get_cloned(path) ?? ""))
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+pub fn semantic_model_dirs(root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    for path in listed(root)? {
+        if (file_name(path) ?? "").ends_with(".SemanticModel") && is_dir(path) { out.push(path.clone()) }
+    }
+    sort_paths(mut out)
+    out
+}
+
+pub fn audit_migration_root(migration_root: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    check_path_budget(migration_root, dv.static_semantic_audit.MAX_PATH_BYTES, AUDIT_LABEL)?
+    let root = canonicalize(migration_root)?
+    let models = semantic_model_dirs(root)?
+    let model_path = ""
+    let table_files = list([])
+    let all_files = list([])
+    if models.len() == 1 {
+        model_path = models[0].clone()
+        if is_link(model_path) { fail message("$AUDIT_LABEL model directory must not be a symlink.") }
+        check_path_budget(model_path, dv.static_semantic_audit.MAX_PATH_BYTES, AUDIT_LABEL)?
+        let definition = join(model_path, "definition")
+        if is_link(definition) { fail message("$AUDIT_LABEL definition directory must not be a symlink.") }
+        let tables = join(definition, "tables")
+        if is_link(tables) { fail message("$AUDIT_LABEL tables directory must not be a symlink.") }
+        let reader = AuditReader { root, cache: std.BTreeMap.new<str, str>(), totals: ReadTotals {} }
+        if is_dir(tables) { table_files = reader.entries(collect_tmdl_paths(tables, false)?, tables)? }
+        if is_dir(definition) { all_files = reader.entries(collect_tmdl_paths(definition, true)?, definition)? }
+    }
+    let request = std.json.object()
+    request.push("protocol", text(dv.static_semantic_audit.PROTOCOL))
+    request.push("semantic_model_count", whole(models.len()))
+    request.push("model_path", text(model_path))
+    request.push("table_files", table_files)
+    request.push("all_tmdl_files", all_files)
+    let encoded = request.finish().encode()
+    if encoded.len() > dv.static_semantic_audit.MAX_BYTES { fail message("$AUDIT_LABEL request exceeds byte budget.") }
+    let response = answer(dv.static_semantic_audit.run(std.bytes.of_str(encoded)), AUDIT_LABEL)?
+    if !accepted(response) { fail message("$AUDIT_LABEL rejected request: ${text_or(response, "reason", "unknown")}") }
+    if !has(response, "report") { fail message("$AUDIT_LABEL response missing report.") }
+    member(response, "report")
+}
+
+pub fn publish(report: std.json.Value, target: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let rendered = json_pretty(report)
+    if target is .Some(path) { write_text_file(path, "$rendered\n")? }
+    say(rendered)?
+}
+
+pub fn audit_semantic(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools audit-semantic",
+        description: "Run static TMDL semantic model audit on a migration root.",
+        args: [
+            positional_arg(["migration_root"], "Migration root directory."),
+            value_arg(["--report"], "Optional JSON report output path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let report = audit_migration_root(matches.text("migration_root"))?
+    publish(report, matches.get("--report"))?
+    if member(report, "ok").as_bool() == .Some(true) { 0 } else { 1 }
+}

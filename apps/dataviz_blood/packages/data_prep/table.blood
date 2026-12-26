@@ -1,0 +1,135 @@
+namespace dv.data_prep
+
+pub const MAX_ROWS: u64 = 100000
+pub const MAX_COLUMNS: u64 = 128
+
+priv const CELL_OVERHEAD: u64 = 24
+priv const ROW_OVERHEAD: u64 = 24
+priv const COLUMN_OVERHEAD: u64 = 32
+
+pub struct Column {
+    name: str
+    ty: ColumnType
+}
+
+pub struct Table {
+    columns: Vec<Column>
+    rows: Vec<Vec<Option<str>>>
+}
+
+priv fn string_column(name: str) -> Column { Column { name: name.clone(), ty: string_type() } }
+
+priv fn cell_length(cell: Option<str>) -> u64 { if cell is .Some(content) { content.len() } else { 0 } }
+
+priv fn cell_bytes(cell: Option<str>) -> u64 { CELL_OVERHEAD + cell_length(cell) }
+
+priv fn row_bytes(row: Vec<Option<str>>) -> u64 {
+    let total = ROW_OVERHEAD
+    for cell in row { total += cell_bytes(cell) }
+    total
+}
+
+priv fn find_column(columns: Vec<Column>, name: str) -> Option<u64> {
+    for i in 0..columns.len() {
+        if columns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn index_of(table: Table, name: str) -> u64 fails { PrepError } {
+    let .Some(index) = find_column(table.columns, name) else { fail unknown_column() }
+    index
+}
+
+priv fn schema_bytes(table: Table) -> u64 {
+    let total: u64 = 0
+    for column in table.columns { total += COLUMN_OVERHEAD + column.name.len() }
+    total
+}
+
+priv fn text_bytes(table: Table) -> u64 {
+    let total: u64 = 0
+    for row in table.rows {
+        for cell in row { total += cell_length(cell) }
+    }
+    total
+}
+
+priv fn estimated_bytes(table: Table) -> u64 {
+    let total = schema_bytes(table)
+    for row in table.rows { total += row_bytes(row) }
+    total
+}
+
+priv fn check_shape(table: Table, budget: u64) fails { PrepError } {
+    if table.columns.is_empty() { fail invalid_step("A table must keep at least one column.") }
+    if table.columns.len() > MAX_COLUMNS { fail column_limit() }
+    if table.rows.len() > MAX_ROWS { fail row_limit() }
+    if estimated_bytes(table) > budget { fail memory_limit() }
+}
+
+priv fn parse_header(fields: Vec<str>) -> Vec<Column> fails { PrepError } {
+    if fields.len() > MAX_COLUMNS { fail column_limit() }
+    let names = std.BTreeMap.new<str, ()>()
+    let columns: Vec<Column> = []
+    for name in fields {
+        if !valid_name(name) { fail invalid_column_name() }
+        if names.contains(name) { fail duplicate_column() }
+        names.insert(name.clone(), ())
+        columns.push(string_column(name))
+    }
+    columns
+}
+
+pub fn parse_csv(content: str, budget: u64) -> Table fails { PrepError } {
+    let bytes: [u8] = content
+    let at: u64 = 0
+    for _ in 0..2u64 {
+        if at + 3 <= bytes.len() && bytes[at] == 0xef && bytes[at + 1] == 0xbb && bytes[at + 2] == 0xbf { at += 3 }
+    }
+    let header: Vec<str> = []
+    if !next_record(content, mut at, mut header) { fail problem("invalid_csv", "The CSV text has no header row.") }
+    let table = Table { columns: parse_header(header)?, rows: [] }
+    let used = schema_bytes(table)
+    let fields: Vec<str> = []
+    while next_record(content, mut at, mut fields) {
+        if fields.len() != header.len() { fail invalid_csv() }
+        if table.rows.len() >= MAX_ROWS { fail row_limit() }
+        let row: Vec<Option<str>> = Vec.with_capacity(fields.len())
+        for field in move fields { row.push(if field.is_empty() { .None } else { .Some(field) }) }
+        fields = []
+        used += row_bytes(row)
+        if used > budget { fail memory_limit() }
+        table.rows.push(row)
+    }
+    table
+}
+
+priv fn push_field(mut out: str, content: str) {
+    let quoted = false
+    for i in 0..content.len() {
+        let c = content.byte(i)
+        if c == ',' || c == '"' || c == '\n' || c == '\r' { quoted = true }
+    }
+    if quoted { out.push("\"${content.replace("\"", "\"\"")}\"") } else { out.push(content) }
+}
+
+pub fn write_csv(table: Table, max_bytes: u64) -> str fails { PrepError } {
+    let out = ""
+    for i in 0..table.columns.len() {
+        if i > 0 { out.push(",") }
+        push_field(mut out, table.columns[i].name)
+    }
+    out.push("\n")
+    for row in table.rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push(",") }
+            if row[i] is .Some(content) { push_field(mut out, content) }
+        }
+        if row.len() == 1 && cell_length(row[0]) == 0 { out.push("\"\"") }
+        out.push("\n")
+        if out.len() > max_bytes { break }
+    }
+    if out.len() > max_bytes { fail output_too_large("The transformed CSV would exceed 8 MiB.") }
+    out
+}

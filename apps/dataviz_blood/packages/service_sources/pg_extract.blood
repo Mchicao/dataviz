@@ -1,0 +1,152 @@
+namespace dv.service_sources
+
+pub const DEFAULT_MAX_ROWS: u64 = 10000
+pub const DEFAULT_MAX_SECONDS: f64 = 30.0
+priv const DISCOVERY_COLUMNS: u64 = 128
+priv const NANOS: f64 = 1000000000.0
+priv const NO_SOURCE_READ: str = "Configured PostgreSQL source could not be read."
+
+pub shareable service SecretResolver {
+    fn resolve(reference: CredentialRef) -> str fails { dv.service_core.ServiceError }
+}
+
+pub fn sanitize_postgres_error(message: str) -> str {
+    let cleaned = ""
+    for c in message.chars() { cleaned.push_char(if dv.dax_parser.chars.is_control(c) { std.text.Char(' ') } else { c }) }
+    let compact = std.text.join(std.text.split_whitespace(cleaned), " ")
+    if compact.is_empty() { return NO_SOURCE_READ.clone() }
+    let lowered = dv.pycompat.lower(compact)
+    for secret in ["password", "postgres://", "postgresql://", "secret", "token"] {
+        if lowered.contains(secret) { return NO_SOURCE_READ.clone() }
+    }
+    if compact.char_count() <= 200 { return compact }
+    let out = ""
+    let kept: u64 = 0
+    for c in compact.chars() {
+        if kept == 197 { break }
+        out.push_char(c)
+        kept += 1
+    }
+    "$out..."
+}
+
+pub struct PostgresSourceDirectory {
+    profiles: std.BTreeMap<(str, str, str), PostgresSourceProfile>
+}
+
+pub fn PostgresSourceDirectory.new(profiles: Vec<PostgresSourceProfile>) -> PostgresSourceDirectory fails { dv.service_core.ServiceError } {
+    let known = std.BTreeMap.new<(str, str, str), PostgresSourceProfile>()
+    for profile in profiles {
+        profile.validate()?
+        let key = (profile.tenant_id.clone(), profile.project_id.clone(), profile.profile_id.clone())
+        if known.get_cloned(key).is_some() { fail refused("Duplicate configured PostgreSQL profiles") }
+        known.insert(key, profile.clone())
+    }
+    PostgresSourceDirectory { profiles: known }
+}
+
+pub fn PostgresSourceDirectory.available(directory: PostgresSourceDirectory, tenant_id: str, project_id: str, principal_id: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let entries: Vec<std.json.Value> = []
+    for (_, profile) in directory.profiles.entries_cloned() {
+        if profile.tenant_id == tenant_id && profile.project_id == project_id && profile.admits(principal_id) { entries.push(profile.available_entry()?) }
+    }
+    entries
+}
+
+pub fn PostgresSourceDirectory.resolve(directory: PostgresSourceDirectory, tenant_id: str, project_id: str, principal_id: str, profile_id: str) -> PostgresSourceProfile fails { dv.service_core.ServiceError } {
+    let found = directory.profiles.get_cloned((tenant_id.clone(), project_id.clone(), profile_id.clone()))
+    if found is .Some(profile) && profile.admits(principal_id) { return profile.clone() }
+    fail dv.service_core.ServiceError.new("Configured source is unavailable or not authorized.", 403, "ACCESS_DENIED")
+}
+
+priv struct Extraction {
+    profile: PostgresSourceProfile
+    schema: Vec<PhysicalField>
+    row_limit: u64
+    started: u64
+    bytes_seen: u64
+}
+
+priv fn elapsed_seconds(extraction: Extraction) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - extraction.started).to_f64() / NANOS }
+
+priv fn check_budget(extraction: Extraction, cancelled: || -> bool) needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if extraction.bytes_seen > extraction.profile.max_bytes { fail budget_error("Source exceeds the import scan byte budget.") }
+    if cancelled() || elapsed_seconds(extraction) > extraction.profile.max_seconds { fail extraction_stopped() }
+}
+
+priv fn remaining_ms(extraction: Extraction, cancelled: || -> bool) -> u64 needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if cancelled() { fail extraction_stopped() }
+    let remaining = extraction.profile.max_seconds - elapsed_seconds(extraction)
+    if remaining <= 0.0 { fail extraction_stopped() }
+    std.num.max<f64>(remaining * 1000.0, 1.0).to_u64()
+}
+
+priv fn credential_problem(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 502, "CREDENTIAL_RESOLUTION_ERROR") }
+
+priv fn extract_query(extraction: Extraction, columns: Vec<PostgresColumnInfo>) -> CompiledQuery fails { dv.service_core.ServiceError } {
+    let limit = std.num.min<u64>(extraction.row_limit, 9223372036854775806).to_i64() + 1
+    let select: Vec<SelectItem> = []
+    for field in extraction.schema { select.push(SelectItem { expression: Expression.field_ref(field.name), alias: "", as_text: needs_text_cast(field, columns) }) }
+    let spec = QuerySpec {
+        from_datasource: "${extraction.profile.schema_name}.${extraction.profile.table_name}",
+        select, filters: [], selections: [], group_by: false, sort_by: [], limit: .Some(limit),
+    }
+    compile_query(spec, .Some(limit))?
+}
+
+priv fn read_within_session(mut extraction: Extraction, session: u64, authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool) -> TypedTable needs { PostgresSessions, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    PostgresSessions.begin_read_only(session, remaining_ms(extraction, cancelled)?)?
+    authorize()?
+    let table = PostgresSessions.discover_relation(session, extraction.profile.schema_name, extraction.profile.table_name, DISCOVERY_COLUMNS)?
+    authorize()?
+    check_schema_drift(extraction.schema, table.columns)?
+    check_budget(extraction, cancelled)?
+    let compiled = extract_query(extraction, table.columns)?
+    PostgresSessions.refresh_timeout(session, remaining_ms(extraction, cancelled)?)?
+    PostgresSessions.open_stream(session, compiled.sql, compiled.params)?
+    let batches: Vec<Batch> = []
+    let total_rows: u64 = 0
+    while true {
+        authorize()?
+        check_budget(extraction, cancelled)?
+        PostgresSessions.refresh_timeout(session, remaining_ms(extraction, cancelled)?)?
+        let .Some(batch) = PostgresSessions.fetch_batch(session, extraction.schema)? else { break }
+        if batch.rows == 0 { break }
+        total_rows += batch.rows
+        if total_rows > extraction.row_limit { fail budget_error("Source exceeds the import row budget.") }
+        extraction.bytes_seen += hash_batch_canonical_bytes(extraction.schema, batch)?
+        check_budget(extraction, cancelled)?
+        authorize()?
+        batches.push(batch)
+    }
+    check_budget(extraction, cancelled)?
+    authorize()?
+    TypedTable.from_batches(extraction.profile.source_id()?, extraction.schema.clone(), batches)?
+}
+
+pub fn PostgresSourceDirectory.read(
+    directory: PostgresSourceDirectory,
+    profile: PostgresSourceProfile,
+    schema: Vec<PhysicalField>,
+    max_rows: u64,
+    authorize: || -> Result<(), dv.service_core.ServiceError>,
+    cancelled: || -> bool,
+) -> TypedTable needs { SecretResolver, PostgresSessions, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if schema != profile.projection { fail refused("Configured source schema changed; create a new source instead.") }
+    let extraction = Extraction {
+        profile: profile.clone(), schema: schema.clone(), row_limit: std.num.min<u64>(max_rows, profile.max_rows), started: std.sys.Clock.now(),
+        bytes_seen: canonical_frames_header_len(schema)?,
+    }
+    if extraction.bytes_seen > profile.max_bytes { fail budget_error("Source exceeds the import scan byte budget.") }
+    authorize()?
+    check_budget(extraction, cancelled)?
+    let password = SecretResolver.resolve(profile.config.credential_ref) catch { _ => fail credential_problem("secret resolver failed for configured credential reference") }
+    if password.is_empty() { fail credential_problem("secret resolver returned an unusable secret") }
+    let session = PostgresSessions.connect(profile.config, password) catch { _ => fail unreadable() }
+    let outcome: Result<TypedTable, dv.service_core.ServiceError> = try read_within_session(mut extraction, session, authorize, cancelled)
+    PostgresSessions.close(session)
+    match move outcome {
+        .Ok(table) => table,
+        .Err(problem) => fail problem,
+    }
+}

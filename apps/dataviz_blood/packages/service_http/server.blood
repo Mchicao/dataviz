@@ -1,0 +1,87 @@
+namespace dv.service_http
+
+priv const MAX_CLIENT_WORKERS: u64 = 192
+priv const LIGHT_WORKERS: u64 = 4
+priv const RESERVED_THREADS: u64 = 8
+priv const MOTION_WORKERS: u64 = 2
+
+pub shareable service Shutdown {
+    fn requested() -> bool;
+}
+
+pub layer Shutdown.Never: Shutdown {
+    fn requested() -> bool { false }
+}
+
+pub shareable service ShutdownSwitch {
+    fn request();
+}
+
+pub layer Shutdown.Switch: Shutdown, ShutdownSwitch {
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn requested() -> bool { stopped.load(.SeqCst) }
+    fn request() { stopped.store(true, .SeqCst) }
+}
+
+pub fn listen(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_at(std.sys.SocketAddr.localhost(port))?
+}
+
+pub fn listen_on_every_address(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_at(std.sys.SocketAddr.unspecified(port))?
+}
+
+priv fn listen_at(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let ready = try std.sys.Net.set_nonblocking(listener, true)
+    if ready is .Err(problem) {
+        std.sys.Net.close_quiet(move listener)
+        fail problem
+    }
+    listener
+}
+
+priv fn client_workers(carriers: u64, helpers: u64) -> u64 { std.num.clamp(carriers.saturating_sub(RESERVED_THREADS.saturating_add(helpers)), 1, MAX_CLIENT_WORKERS) }
+
+priv fn serve_with(count: u64, settings: Settings, listener: std.os.Fd, mut poller: std.sys.Poller)
+    needs { Backend, Desk, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Shutdown } {
+    scope {
+        let crew = fork { serve_crew(settings, 0, count) }
+        run_lobby(listener, mut poller)
+        Desk.close()
+        crew.join_ok()
+    }
+}
+
+priv fn serve_connections(settings: Settings, listener: std.os.Fd) needs { Backend, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Shutdown } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return () }
+    if (try poller.waker(std.sys.Token { raw: WAKER_TOKEN })) is .Ok(waker) {
+        let workers = client_workers(std.tasks.Tasks.carrier_limit(), settings.helper_threads)
+        let crew = std.sync.Mutex.new<Crew>(new_crew(workers))
+        let lines = Vec.new_linear<std.sync.Channel<Work>>()
+        for _ in 0..workers { lines.push_linear(std.sync.Channel.new<Work>(1)) }
+        let mail = std.sync.Mutex.new<Vec<Mail>>([])
+        let boxes = std.sync.Mutex.new<std.BTreeMap<u64, BodyBox>>(std.BTreeMap.new<u64, BodyBox>())
+        let bells = Vec.new_linear<std.sync.Channel<bool>>()
+        for _ in 0..workers { bells.push_linear(std.sync.Channel.new<bool>(1)) }
+        serve_at(settings, listener, mut poller, workers, crew, lines, mail, boxes, bells, waker)
+        let _ = crew.into_inner()
+        Vec.drain_with<std.sync.Channel<Work>>(move lines) { move line => std.sync.Channel.release<Work>(move line) }
+        let _ = mail.into_inner()
+        let _ = boxes.into_inner()
+        Vec.drain_with<std.sync.Channel<bool>>(move bells) { move bell => std.sync.Channel.release<bool>(move bell) }
+        waker.release()
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+pub fn serve(settings: Settings, listener: std.os.Fd) needs { Backend, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Shutdown } {
+    scope {
+        let motion = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..MOTION_WORKERS { motion.push_linear(fork { run_motion_jobs() }) }
+        serve_connections(settings, listener)
+        MotionJobs.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move motion) { move task => task.join_ok() }
+    }
+}

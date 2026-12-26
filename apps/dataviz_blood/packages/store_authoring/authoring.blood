@@ -1,0 +1,340 @@
+namespace dv.store_authoring
+
+priv const VERSION_COLUMNS: str = "id, project_id, version_number, checksum, is_active, created_at"
+
+@derive(sql.Row)
+priv struct HeadRow {
+    id: str
+    version_number: i64
+    checksum: str
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+    render_plan: Option<str>
+    datasets: Option<str>
+    credential_scan: Option<str>
+    snapshot_backed: bool
+}
+
+priv struct AuthoringHeadRow {
+    id: str
+    version_number: i64
+    checksum: str
+    ir: StoredIr
+    render_plan: Option<std.json.Value>
+    datasets: Option<std.json.Value>
+    credential_scan: Option<std.json.Value>
+    snapshot_backed: bool
+}
+
+priv struct DraftVersion {
+    id: str
+    parent_id: str
+    version_number: i64
+    created_by: str
+    message: Option<str>
+    snapshot: IrSnapshot
+    render_plan: std.json.Value
+    runtime_results: Option<std.json.Value>
+    datasets: Option<std.json.Value>
+    credential_scan: Option<std.json.Value>
+}
+
+priv struct Mutation {
+    tenant_id: str
+    project_id: str
+    idempotency_key: str
+    request_sha256: str
+    base_version: i64
+    base_checksum: str
+    result_version_id: str
+    created_by: str
+}
+
+@derive(sql.Row)
+priv struct MutationReplay {
+    request_sha256: str
+    result_version_id: str
+}
+
+priv fn head_from_row(row: HeadRow) -> AuthoringHeadRow fails { dv.service_core.ServiceError } {
+    AuthoringHeadRow {
+        id: row.id.clone(),
+        version_number: row.version_number,
+        checksum: row.checksum.clone(),
+        ir: stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?,
+        render_plan: json_column(row.render_plan)?,
+        datasets: json_column(row.datasets)?,
+        credential_scan: json_column(row.credential_scan)?,
+        snapshot_backed: row.snapshot_backed,
+    }
+}
+
+priv fn lock_project(tx: dv.store.Tenant, tenant_id: str, project_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.scalar<str>(
+        "SELECT id FROM projects WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(project_id)],
+    )?
+    if found.is_none() { fail dv.service_core.ServiceError.not_found("Project", project_id) }
+}
+
+priv fn version_by_id(tx: dv.store.Tenant, tenant_id: str, version_id: str) -> Option<dv.service_core.Version> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<dv.service_core.Version>(
+        "SELECT $VERSION_COLUMNS FROM versions WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+}
+
+priv fn authoring_replay(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    project_id: str,
+    idempotency_key: str,
+    request_sha256: str,
+) -> Option<dv.service_core.Version> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<MutationReplay>(
+        "SELECT request_sha256, result_version_id FROM authoring_mutations WHERE tenant_id=$$1 AND project_id=$$2 AND idempotency_key=$$3",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(idempotency_key)],
+    )?
+    let .Some(replay) = found else { return .None }
+    if replay.request_sha256 != request_sha256 {
+        fail conflict("The authoring idempotency key is already bound to different immutable content.")
+    }
+    let version = version_by_id(tx, tenant_id, replay.result_version_id)?
+    if version.is_none() { fail conflict("Authoring replay references a missing durable version.") }
+    version
+}
+
+priv fn payload_param(snapshot: IrSnapshot, key: str) -> sql.Val {
+    dv.store_platform.json_param(dv.semantic_authoring.member(snapshot.payload, key))
+}
+
+priv fn insert_draft(tx: dv.store.Tenant, tenant_id: str, project_id: str, draft: DraftVersion) -> dv.service_core.Version needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let inserted = tx.first<dv.service_core.Version>(
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, is_active, semantic_model, presentation_ir, interaction_ir, parent_version_id, created_by, message, created_at, render_plan, runtime_results, datasets, credential_scan) VALUES ($$1,$$2,$$3,$$4::bigint,$$5,true,$$6,$$7,$$8,$$9,$$10,$$11,now(),$$12,$$13,$$14,$$15) RETURNING $VERSION_COLUMNS",
+        [
+            sql.text(tenant_id), sql.text(project_id), sql.text(draft.id), sql.int(draft.version_number),
+            sql.text(draft.snapshot.checksum), payload_param(draft.snapshot, "semantic"),
+            payload_param(draft.snapshot, "presentation"), payload_param(draft.snapshot, "interaction"),
+            sql.text(draft.parent_id), sql.text(draft.created_by), dv.store_platform.optional_text(draft.message),
+            dv.store_platform.json_param(draft.render_plan), optional_json(draft.runtime_results),
+            optional_json(draft.datasets), optional_json(draft.credential_scan),
+        ],
+    )?
+    inserted ?? fail dv.service_core.ServiceError.internal("an inserted draft was not returned")
+}
+
+priv fn record_mutation(tx: dv.store.Tenant, mutation: Mutation) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec(
+        "INSERT INTO authoring_mutations(tenant_id, project_id, idempotency_key, request_sha256, base_version, base_checksum, result_version_id, created_by) VALUES ($$1,$$2,$$3,$$4,$$5::bigint,$$6,$$7,$$8)",
+        [
+            sql.text(mutation.tenant_id), sql.text(mutation.project_id), sql.text(mutation.idempotency_key),
+            sql.text(mutation.request_sha256), sql.int(mutation.base_version), sql.text(mutation.base_checksum),
+            sql.text(mutation.result_version_id), sql.text(mutation.created_by),
+        ],
+    )?
+}
+
+priv fn dataset_projection() -> str needs { dv.store_platform.SnapshotStorage } {
+    if dv.store_platform.SnapshotStorage.available() {
+        "CASE WHEN dataset_binding_sha256 IS NULL THEN datasets ELSE NULL END AS datasets"
+    } else {
+        "datasets"
+    }
+}
+
+priv fn lock_authoring_head(tx: dv.store.Tenant, tenant_id: str, project_id: str) -> Option<AuthoringHeadRow> needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let projection = dataset_projection()
+    let found = tx.first<HeadRow>(
+        "SELECT id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, render_plan, credential_scan, $projection, dataset_binding_sha256 IS NOT NULL AS snapshot_backed FROM versions WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY version_number DESC LIMIT 1 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(project_id)],
+    )?
+    let .Some(row) = found else { return .None }
+    .Some(head_from_row(row)?)
+}
+
+priv fn assert_authoring_snapshot_reader(snapshot_backed: bool) needs { dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if snapshot_backed && !dv.store_platform.SnapshotStorage.available() {
+        fail dv.store_platform.runtime_materialization("Snapshot-backed authoring requires configured snapshot storage.")
+    }
+}
+
+priv fn derived_authoring_results(
+    snapshot: IrSnapshot,
+    render_plan: std.json.Value,
+    datasets: Option<std.json.Value>,
+) -> Option<std.json.Value> needs { dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let .Some(stored) = datasets else { return .None }
+    if !dv.pycompat.truthy(stored) || !snapshot.ir.semantic.section(.RlsIntent).is_empty() { return .None }
+    if !dv.store_platform.RuntimeResults.available() {
+        fail dv.service_core.ServiceError.internal("runtime results materializer is not configured")
+    }
+    let semantic = dv.semantic_authoring.member(snapshot.payload, "semantic")
+    match (try dv.store_platform.RuntimeResults.materialize_runtime_results(render_plan, semantic, stored)) {
+        .Ok(results) => .Some(results.clone())
+        .Err(problem) => {
+            if problem.code != dv.store_platform.RUNTIME_MATERIALIZATION_ERROR { fail problem.clone() }
+            .None
+        }
+    }
+}
+
+priv fn lock_applied_proposal(tx: dv.store.Tenant, tenant_id: str, project_id: str, request: AuthoringRequest) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let .Some(proposal_id) = request.applied_proposal_id else { return true }
+    dv.store_platform.ProjectAccess.new(tenant_id, request.principal_id, project_id).require(tx, dv.store_platform.APPLY_AUTHORING_PERMISSION, [])?
+    let status = tx.scalar<str>(
+        "SELECT status FROM agent_proposals WHERE tenant_id=$$1 AND project_id=$$2 AND proposal_id=$$3 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(proposal_id)],
+    )?
+    let .Some(found) = status else { fail dv.service_core.ServiceError.not_found("Agent proposal", proposal_id) }
+    found == "pending"
+}
+
+pub fn apply_authoring_operations_to_draft(
+    tenant_id: str,
+    project_id: str,
+    request: AuthoringRequest,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> dv.service_core.Version {
+        apply_authoring_operations_in(tx, tenant_id, project_id, request)?
+    })?
+}
+
+pub fn apply_authoring_operations_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    project_id: str,
+    request: AuthoringRequest,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    validate_request(request)?
+    let request_sha256 = authoring_request_sha256(project_id, request)?
+    let access = dv.store_platform.ProjectAccess.new(tenant_id, request.principal_id, project_id)
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    access.require(tx, dv.service_core.Permission.Author.text(), [])?
+    if mutates_rls(request.semantic_ops) { access.require(tx, dv.service_core.Permission.ManageRls.text(), [.ManageSecurity])? }
+    let pending = lock_applied_proposal(tx, tenant_id, project_id, request)?
+    lock_project(tx, tenant_id, project_id)?
+    if authoring_replay(tx, tenant_id, project_id, request.idempotency_key, request_sha256)? is .Some(version) { return version.clone() }
+    if !pending { fail conflict("Proposal has already been decided.") }
+    let .Some(head) = lock_authoring_head(tx, tenant_id, project_id)? else {
+        fail dv.service_core.ServiceError.not_found("Project version", project_id)
+    }
+    assert_authoring_snapshot_reader(head.snapshot_backed)?
+    let base = authoritative_base(head.ir, head.checksum, head.version_number, request.base_version, request.base_checksum)?
+    let edited = materialize_authoring_candidate(base.ir, request.semantic_ops, request.presentation_ops, request.interaction_ops)?
+    validate_cross_ir_consistency(edited)?
+    let candidate = edited.snapshot()?
+    let render_plan = recompile_render_plan(base.ir, head.render_plan, candidate.ir)?
+    let id = draft_id("author", project_id, request.idempotency_key)
+    let version = insert_draft(tx, tenant_id, project_id, DraftVersion {
+        id: id.clone(),
+        parent_id: head.id.clone(),
+        version_number: head.version_number + 1,
+        created_by: request.principal_id.clone(),
+        message: if request.message.is_empty() { .None } else { .Some(request.message.clone()) },
+        runtime_results: derived_authoring_results(candidate, render_plan, head.datasets)?,
+        snapshot: candidate,
+        render_plan,
+        datasets: head.datasets.clone(),
+        credential_scan: head.credential_scan.clone(),
+    })?
+    dv.store_platform.inherit_dataset_bindings(tx, tenant_id, head.id, id)?
+    if request.applied_proposal_id is .Some(proposal_id) { settle_proposal(tx, tenant_id, project_id, proposal_id, request.principal_id, id)? }
+    record_mutation(tx, Mutation {
+        tenant_id: tenant_id.clone(),
+        project_id: project_id.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        request_sha256,
+        base_version: request.base_version,
+        base_checksum: request.base_checksum.clone(),
+        result_version_id: id,
+        created_by: request.principal_id.clone(),
+    })?
+    version
+}
+
+priv fn settle_proposal(tx: dv.store.Tenant, tenant_id: str, project_id: str, proposal_id: str, principal_id: str, id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let decided = tx.exec(
+        "UPDATE agent_proposals SET status='approved', decided_by=$$1, decided_at=now(), draft_version_id=$$2 WHERE tenant_id=$$3 AND project_id=$$4 AND proposal_id=$$5 AND status='pending'",
+        [sql.text(principal_id), sql.text(id), sql.text(tenant_id), sql.text(project_id), sql.text(proposal_id)],
+    )?
+    if decided != 1 { fail conflict("Proposal decision raced with another approver.") }
+}
+
+priv fn rollback_target(tx: dv.store.Tenant, tenant_id: str, project_id: str, target_version: i64) -> AuthoringHeadRow needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let projection = dataset_projection()
+    let found = tx.first<HeadRow>(
+        "SELECT id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, render_plan, $projection, credential_scan, false AS snapshot_backed FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND version_number=$$3::bigint",
+        [sql.text(tenant_id), sql.text(project_id), sql.int(target_version)],
+    )?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Project version", std.text.show(target_version)) }
+    head_from_row(row)?
+}
+
+pub fn rollback_authoring_to_draft(
+    tenant_id: str,
+    project_id: str,
+    request: RollbackRequest,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    validate_rollback(request)?
+    let request_sha256 = rollback_request_sha256(project_id, request)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> dv.service_core.Version {
+        rollback_in(tx, tenant_id, project_id, request, request_sha256)?
+    })?
+}
+
+priv fn rollback_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    project_id: str,
+    request: RollbackRequest,
+    request_sha256: str,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let access = dv.store_platform.ProjectAccess.new(tenant_id, request.principal_id, project_id)
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    access.require(tx, dv.service_core.Permission.Revert.text(), [])?
+    lock_project(tx, tenant_id, project_id)?
+    if authoring_replay(tx, tenant_id, project_id, request.idempotency_key, request_sha256)? is .Some(version) { return version.clone() }
+    let .Some(head) = lock_authoring_head(tx, tenant_id, project_id)? else {
+        fail dv.service_core.ServiceError.not_found("Project version", project_id)
+    }
+    assert_authoring_snapshot_reader(head.snapshot_backed)?
+    let base = authoritative_base(head.ir, head.checksum, head.version_number, request.base_version, request.base_checksum)?
+    let target = rollback_target(tx, tenant_id, project_id, request.target_version)?
+    let snapshot = ir_snapshot(target.ir)?
+    if target.checksum != snapshot.checksum {
+        fail conflict("The rollback target checksum does not match its canonical three-IR content.")
+    }
+    if rls_intents_differ(base.ir.semantic, snapshot.ir.semantic) {
+        if !request.can_manage_rls {
+            fail conflict("Rollback cannot mutate semantic RLS policy without a dedicated security capability.")
+        }
+        access.require(tx, dv.service_core.Permission.ManageRls.text(), [.ManageSecurity])?
+    }
+    let render_plan = recompile_render_plan(snapshot.ir, target.render_plan, snapshot.ir)?
+    let id = draft_id("rollback", project_id, request.idempotency_key)
+    let version = insert_draft(tx, tenant_id, project_id, DraftVersion {
+        id: id.clone(),
+        parent_id: head.id.clone(),
+        version_number: head.version_number + 1,
+        created_by: request.principal_id.clone(),
+        message: .Some(if request.message.is_empty() { "Rollback to version ${request.target_version}" } else { request.message.clone() }),
+        runtime_results: derived_authoring_results(snapshot, render_plan, target.datasets)?,
+        snapshot,
+        render_plan,
+        datasets: target.datasets.clone(),
+        credential_scan: target.credential_scan.clone(),
+    })?
+    dv.store_platform.inherit_dataset_bindings(tx, tenant_id, target.id, id)?
+    record_mutation(tx, Mutation {
+        tenant_id: tenant_id.clone(),
+        project_id: project_id.clone(),
+        idempotency_key: request.idempotency_key.clone(),
+        request_sha256: request_sha256.clone(),
+        base_version: request.base_version,
+        base_checksum: request.base_checksum.clone(),
+        result_version_id: id,
+        created_by: request.principal_id.clone(),
+    })?
+    version
+}

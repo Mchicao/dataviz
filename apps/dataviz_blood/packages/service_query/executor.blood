@@ -1,0 +1,361 @@
+namespace dv.service_query
+
+priv const MAX_INPUT_ROWS: u64 = 100000
+priv const MAX_INPUT_COLUMNS: u64 = 256
+priv const MAX_INPUT_CELLS: u64 = 2000000
+priv const MAX_CELL_BYTES: u64 = 262144
+priv const MAX_INPUT_BYTES: u64 = 134217728
+priv const SCALAR_BYTES: u64 = 40
+priv const MAX_RUNTIME_MS: u64 = 5000
+
+priv struct Payload {
+    columns: Vec<str>
+    rows: std.json.Value
+    calculated: std.json.Value
+    metrics: std.json.Value
+    parameters: std.json.Value
+}
+
+priv struct Collected {
+    metrics: std.BTreeMap<str, std.json.Value>
+    fields: std.BTreeMap<str, std.json.Value>
+    parameters: std.BTreeMap<str, std.json.Value>
+}
+
+priv fn tagged(x: dv.query_runtime.Scalar) -> std.json.Value fails { dv.service_core.ServiceError } { dv.query_runtime.encode_scalar(x) catch { _ => fail bad_scalar() } }
+
+priv fn tagged_list(values: [std.json.Value]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for v in values { out.push(tagged(scalar_of(v)?)?) }
+    list_value(out)
+}
+
+priv fn members_of(value: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail unsupported() }
+    let out: Vec<std.json.Value> = []
+    for item in items.view_of() { out.push(item.clone()) }
+    out
+}
+
+priv fn call_node(name: str, child: std.json.Value) -> std.json.Value {
+    let out = json_object()
+    out.push("kind", string_value("func"))
+    out.push("name", string_value(name))
+    out.push("children", list_value([child.clone()]))
+    out.finish()
+}
+
+priv fn expression_node(e: Expression) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let children: Vec<std.json.Value> = []
+    for child in e.children { children.push(expression_node(child)?) }
+    let out = json_object()
+    out.push("kind", string_value(e.kind))
+    out.push("name", string_value(e.name))
+    out.push("entity", string_value(e.entity))
+    out.push("op", string_value(e.op))
+    out.push("distinct", .Bool(e.distinct))
+    match e.kind {
+        "literal" => out.push("value", tagged(scalar_of(e.value)?)?),
+        "lookup_map" => {
+            let .Object { keys, values } = e.value else { fail unsupported() }
+            let entries: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                entries.push(list_value([tagged(.String(keys.get(i).clone()))?, tagged(scalar_of(values.get(i))?)?]))
+            }
+            out.push("lookup_entries", list_value(entries))
+        }
+        "set_membership" => out.push("set_values", tagged_list(members_of(e.value)?)?),
+        "opaque" => fail dv.service_core.ServiceError.new("Opaque DAX execution is unavailable.", 409, "OPAQUE_DAX_EXECUTION_UNAVAILABLE"),
+        "principal" => fail insecure(),
+        "binary" => if e.data_type == "string" && e.op is "eq" | "ne" { children = [call_node("lower", c) for c in children] },
+        _ => {}
+    }
+    out.push("children", list_value(children))
+    out.finish()
+}
+
+priv fn affordable(manifest: DatasetManifest) fails { dv.service_core.ServiceError } {
+    check_size(manifest.total_rows, manifest.schema.len())?
+}
+
+priv fn check_size(rows: u64, columns: u64) fails { dv.service_core.ServiceError } {
+    if rows > MAX_INPUT_ROWS || columns > MAX_INPUT_COLUMNS || rows.saturating_mul(columns) > MAX_INPUT_CELLS {
+        fail too_large("Dataset exceeds the query input budget.")
+    }
+}
+
+priv fn runtime_scalar(cell: Cell) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    let .Scalar(x) = cell else {
+        fail dv.service_core.ServiceError.new("Timestamp scalars are unsupported by query-runtime.", 422, "UNSUPPORTED_QUERY")
+    }
+    if x is .Float(f) && !f.is_finite() { fail bad_scalar() }
+    if x is .Decimal(d) && (d.exp > 512 || d.exp < -512) { fail bad_scalar() }
+    if x is .Sequence(_, _) { fail bad_scalar() }
+    x.clone()
+}
+
+priv fn runtime_rows(data: Dataset, rules: [Rule], end: u64) -> Vec<Vec<dv.query_runtime.Scalar>> fails { dv.service_core.ServiceError } {
+    let rows: Vec<Vec<dv.query_runtime.Scalar>> = []
+    let bytes: u64 = 0
+    for i in 0..data.rows.len() {
+        if i % 1024 == 0 { check_deadline(end)? }
+        let row = data.rows[i]
+        if row.len() != data.columns.len() { fail material("Invalid persisted dataset.") }
+        if !row_allowed(rules, row)? { continue }
+        let cells = Vec.with_capacity<dv.query_runtime.Scalar>(row.len())
+        for cell in row {
+            let x = runtime_scalar(cell)?
+            let size = dv.query_runtime.heap_bytes(x) + SCALAR_BYTES
+            bytes = bytes.saturating_add(size)
+            if size > MAX_CELL_BYTES || bytes > MAX_INPUT_BYTES { fail too_large("Dataset exceeds the query input budget.") }
+            cells.push(move x)
+        }
+        rows.push(move cells)
+    }
+    rows
+}
+
+priv fn parameter_value(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !value.is_array() { return tagged(scalar_of(value)?)? }
+    let out = json_object()
+    out.push("type", string_value("list"))
+    out.push("value", tagged_list(members_of(value)?)?)
+    out.finish()
+}
+
+priv fn calculated_field(model: SemanticModel, source: str, name: str, field: str) -> Option<Expression> {
+    let owner = if find_entity(model, source).is_some() { source } else { name }
+    find_field(model, owner, field)?.expression.clone()
+}
+
+priv fn collect(q: QuerySpec, model: SemanticModel, name: str) -> Collected fails { dv.service_core.ServiceError } {
+    let out = Collected {
+        metrics: std.BTreeMap.new<str, std.json.Value>(), fields: std.BTreeMap.new<str, std.json.Value>(),
+        parameters: std.BTreeMap.new<str, std.json.Value>(),
+    }
+    let pending = roots(q)
+    let visited: u64 = 0
+    while pending.try_pop() is .Some(e) {
+        visited += 1
+        if visited > MAX_AST_NODES { fail too_large("Expression AST exceeds node budget.") }
+        for child in e.children { pending.push(child.clone()) }
+        if e.kind == "measure_ref" && !out.metrics.contains(e.name) {
+            let .Some(metric) = find_metric(model, e.name) else { fail unsupported() }
+            let definition = json_object()
+            definition.push("expression", expression_node(metric.expression)?)
+            definition.push("entity", string_value(metric.entity))
+            out.metrics.insert(e.name.clone(), definition.finish())
+            pending.push(metric.expression.clone())
+        } else if e.kind == "field_ref" && !out.fields.contains(e.name) {
+            if calculated_field(model, q.from_datasource, name, e.name) is .Some(inner) {
+                out.fields.insert(e.name.clone(), expression_node(inner)?)
+                pending.push(inner)
+            }
+        } else if e.kind == "parameter_ref" {
+            let given = q.parameters.get_cloned(e.name)
+            for p in model.parameters {
+                if given.is_none() && p.name == e.name { given = .Some(p.default_value.clone()) }
+            }
+            if given is .Some(value) { out.parameters.insert(e.name.clone(), parameter_value(value)?) }
+        }
+    }
+    out
+}
+
+priv fn object_of(members: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = json_object()
+    members.for_each { key, value => out.push(key, value.clone()) }
+    out.finish()
+}
+
+priv fn query_payload(q: QuerySpec) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let select: Vec<std.json.Value> = []
+    for s in q.select {
+        let item = json_object()
+        item.push("expression", expression_node(s.expression)?)
+        item.push("alias", string_value(s.alias))
+        select.push(item.finish())
+    }
+    let given = q.filters.clone()
+    given.append_cloned(q.selections)
+    let filters: Vec<std.json.Value> = []
+    for p in given {
+        let item = json_object()
+        item.push("op", string_value(p.op))
+        item.push("expression", expression_node(p.expression)?)
+        item.push("values", tagged_list(p.values)?)
+        filters.push(item.finish())
+    }
+    let group: Vec<std.json.Value> = []
+    for e in q.group_by { group.push(expression_node(e)?) }
+    let sort: Vec<std.json.Value> = []
+    for s in q.sort_by {
+        if q.blanks_as_zero { break }
+        let item = json_object()
+        item.push("expression", expression_node(s.expression)?)
+        item.push("direction", string_value(if s.direction == "desc" { "desc" } else { "asc" }))
+        sort.push(item.finish())
+    }
+    let out = json_object()
+    out.push("from_datasource", string_value(q.from_datasource))
+    out.push("select", list_value(select))
+    out.push("filters", list_value(filters))
+    out.push("group_by", list_value(group))
+    out.push("sort_by", list_value(sort))
+    out.finish()
+}
+
+priv fn runtime_failure(problem: dv.query_runtime.Error, end: u64) -> dv.service_core.ServiceError {
+    match problem {
+        .Resource(_) => if std.perf.now_ns() >= end { late() } else { too_large("Query runtime resource limit exceeded.") },
+        .Unknown(_) => dv.service_core.ServiceError.bad_request("Unknown query field."),
+        _ => unsupported(),
+    }
+}
+
+priv fn runtime_reply(columns: Vec<str>, move found: Vec<Vec<dv.query_runtime.Scalar>>, name: str, skip: u64, cap: u64) -> Dataset {
+    let rows: Vec<Vec<Cell>> = []
+    let at: u64 = 0
+    found.drain_with { move row =>
+        if at >= skip && rows.len() <= cap {
+            let cells = Vec.with_capacity<Cell>(row.len())
+            row.drain_with { move value => cells.push(.Scalar(move value)) }
+            rows.push(move cells)
+        }
+        at += 1
+    }
+    Dataset { name: "${name}__result", columns: columns.clone(), rows, window: .None }
+}
+
+priv struct BlankKey {
+    index: u64
+    is_number: bool
+    is_desc: bool
+}
+
+priv fn is_number_column(rows: [Vec<dv.query_runtime.Scalar>], index: u64) -> bool {
+    for row in rows {
+        match row[index] {
+            .Null => {}
+            .Int(_) | .Float(_) | .Decimal(_) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn blank_keys(q: QuerySpec, columns: [str], rows: [Vec<dv.query_runtime.Scalar>]) -> Vec<BlankKey> fails { dv.service_core.ServiceError } {
+    let out: Vec<BlankKey> = []
+    for key in q.sort_by {
+        let index = index_of(columns, key.expression.name)
+        for i in 0..q.select.len() {
+            if same_expression(q.select[i].expression, key.expression) {
+                index = .Some(i)
+                break
+            }
+        }
+        match index {
+            .Some(i) => out.push(BlankKey { index: i, is_number: is_number_column(rows, i), is_desc: key.direction == "desc" }),
+            .None => if !rows.is_empty() { fail unsupported() },
+        }
+    }
+    out
+}
+
+priv fn compare_values(a: dv.query_runtime.Scalar, b: dv.query_runtime.Scalar, mut failed: bool) -> Ordering {
+    match dv.query_runtime.compare(a, b) {
+        .Some(found) => found,
+        .None => {
+            failed = true
+            .Equal
+        }
+    }
+}
+
+priv fn blank_position(a: dv.query_runtime.Scalar, b: dv.query_runtime.Scalar, is_number: bool, mut failed: bool) -> Ordering {
+    let presence: Ordering = if a is .Null {
+        if b is .Null { .Equal } else { .Less }
+    } else if b is .Null {
+        .Greater
+    } else {
+        return compare_values(a, b, mut failed)
+    }
+    if !is_number || presence is .Equal { return presence }
+    let zero: dv.query_runtime.Scalar = .Int(std.bigint.BigInt.from_u64(0))
+    let found = if a is .Null { compare_values(zero, b, mut failed) } else { compare_values(a, zero, mut failed) }
+    if found is .Equal { presence } else { found }
+}
+
+priv fn arrange_blanks(q: QuerySpec, columns: [str], mut rows: Vec<Vec<dv.query_runtime.Scalar>>) fails { dv.service_core.ServiceError } {
+    let keys = blank_keys(q, columns, rows)?
+    let failed = false
+    rows.sort_by { a, b =>
+        let order: Ordering = .Equal
+        for key in keys {
+            if !(order is .Equal) { break }
+            let found = blank_position(a[key.index], b[key.index], key.is_number, mut failed)
+            order = if !key.is_desc { found } else {
+                match found {
+                    .Equal => .Equal,
+                    .Less => .Greater,
+                    .Greater => .Less,
+                }
+            }
+        }
+        order
+    }
+    if failed { fail unsupported() }
+}
+
+priv fn without_blank_rows(q: QuerySpec, move rows: Vec<Vec<dv.query_runtime.Scalar>>) -> Vec<Vec<dv.query_runtime.Scalar>> {
+    let measures = omitted_when_blank(q)
+    if measures.is_empty() { return rows }
+    let out: Vec<Vec<dv.query_runtime.Scalar>> = []
+    rows.drain_with { move row =>
+        let is_kept = false
+        for i in measures {
+            if !(row[i] is .Null) { is_kept = true }
+        }
+        if is_kept { out.push(move row) }
+    }
+    out
+}
+
+priv fn execute_rows(q: QuerySpec, model: SemanticModel, data: Dataset, access: Access, cap: u64, end: u64) -> Dataset fails { dv.service_core.ServiceError } {
+    check_deadline(end)?
+    validate(q)?
+    if !q.facts.is_empty() || needs_snapshot(q, model) { fail unsupported() }
+    if !model.rls_intents.is_empty() && (!model.relationships.is_empty() || data.name != q.from_datasource) {
+        fail denied("RLS relationship propagation is unavailable.")
+    }
+    let rules = rules_for(model, data.name, data.columns, .None, access)?
+    check_size(data.rows.len(), data.columns.len())?
+    check_size(0, std.num.max(q.select.len(), q.group_by.len()))?
+    let rows = runtime_rows(data, rules, end)?
+    let collected = collect(q, model, data.name)?
+    let query = query_payload(q)?
+    check_deadline(end)?
+    let left = end.saturating_sub(std.perf.now_ns()) / 1000000
+    let limits = json_object()
+    limits.push("timeout_ms", std.json.Value.from_u64(std.num.max(1, std.num.min(left, MAX_RUNTIME_MS))))
+    let request = json_object()
+    request.push("protocol", std.json.Value.from_u64(1))
+    request.push("op", string_value("execute_query"))
+    request.push("dataset_name", string_value(data.name))
+    request.push("columns", strings_value(data.columns))
+    request.push("limits", limits.finish())
+    request.push("query", query)
+    request.push("calculated_fields", object_of(collected.fields))
+    request.push("metrics", object_of(collected.metrics))
+    request.push("parameters", object_of(collected.parameters))
+    let (columns, found) = dv.query_runtime.execute_rows(request.finish(), move rows) catch { problem => fail runtime_failure(problem, end) }
+    check_deadline(end)?
+    let shown = without_blank_rows(q, move found)
+    if q.blanks_as_zero { arrange_blanks(q, columns, mut shown)? }
+    windowed(runtime_reply(columns, move shown, data.name, q.offset ?? 0, cap), q.limit, q.offset, cap)?
+}
+
+pub fn execute_in_memory(q: QuerySpec, model: SemanticModel, data: Dataset, principal: dv.service_core.Principal, cap: u64, end: u64) -> Dataset fails { dv.service_core.ServiceError } {
+    let access = Access { tenant: principal.tenant_id.clone(), principal: .Some(principal.clone()), roles: principal.roles.clone() }
+    execute_rows(q, model, data, access, cap, end)?
+}

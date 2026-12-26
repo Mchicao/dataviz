@@ -1,0 +1,76 @@
+namespace dv.dataviz_server_check
+
+priv fn private_documents(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    grant_role(seed, "one#alice", "owner")?
+    grant_role(seed, "one#bob", "viewer")?
+    grant_role(other, "one#alice", "owner")?
+    let alice = token(seed.tenant, "alice", FULL)
+    let bob = token(seed.tenant, "bob", FULL)
+    let project = "/api/projects/${seed.project}"
+    let root = "$project/knowledge"
+    let doc = r#"{"document_id":"notes-1","title":"Revenue Notes","text":"Quarterly revenue grew strongly in West region.","source_url":"https://docs.example.com/revenue-notes","content_checksum":null}"#
+    client.get("$project/refresh-schedules", alice)?.is(200, "list schedules")?
+    client.get("$root/assets", alice)?.is(200, "list assets")?
+    client.get("$root/assets?asset_kind=missing", alice)?.error(400, "INVALID_ASSET_KIND")?
+    client.post("$project/agent/analysis", alice, "{}")?.error(503, "ANALYSIS_AGENT_UNAVAILABLE")?
+    let ungranted = token(seed.tenant, "mallory", FULL)
+    let foreign = token(other.tenant, "alice", FULL)
+    for caller in [ungranted.clone(), foreign.clone()] {
+        client.get("$root/search?q=revenue", caller)?.error(403, "ACCESS_DENIED")?
+        client.get("$root/assets", caller)?.error(403, "ACCESS_DENIED")?
+        client.post("$project/analysis", caller, "{\"query\":$TOTAL}")?.error(403, "ACCESS_DENIED")?
+        client.post("$project/agent/analysis", caller, "{\"question\":\"What is revenue?\"}")?.error(403, "ACCESS_DENIED")?
+    }
+    client.post("$root/private-documents", bob, doc)?.error(403, "ACCESS_DENIED")?
+    let indexed = client.post("$root/private-documents", alice, doc)?
+    indexed.is(200, "index document")?
+    let source = said(indexed, "source_id")
+    require(said(indexed, "document_id") == "notes-1" && !source.is_empty(), "private identity")?
+    let search = "$root/search?q=revenue"
+    let hits = client.get(search, alice)?
+    hits.is(200, "search")?
+    require(dv.service_http.member(hits.json(), "items").len() == 1, "private hit: ${hits.text}")?
+    let hidden = client.get(search, bob)?
+    hidden.is(200, "viewer search")?
+    require(dv.service_http.member(hidden.json(), "items").len() == 0, "private document disclosure")?
+    let window = "$root/documents/$source/notes-1"
+    let result = client.get(window, alice)?
+    result.is(200, "document window")?
+    require(result.text.contains("Quarterly revenue"), "missing document content")?
+    client.get(window, bob)?.is(404, "private window hidden")?
+    let revoke = "$root/sources/jira/revoke"
+    for caller in [bob, ungranted, foreign] { client.post(revoke, caller, "")?.error(403, "ACCESS_DENIED")? }
+    client.post("/api/projects/${other.project}/knowledge/sources/jira/revoke", alice, "")?.error(403, "ACCESS_DENIED")?
+    client.post("$root/sources/$source/revoke", alice, "")?.error(400, "INVALID_KNOWLEDGE_SOURCE")?
+    let schedule = "{\"version_id\":\"${seed.version}\",\"source_id\":\"jira\",\"interval_seconds\":3600}"
+    client.post("$project/refresh-schedules", alice, schedule)?.is(201, "schedule the source")?
+    let revoked = client.post(revoke, alice, "")?
+    revoked.is(200, "revoke source")?
+    require(revoked.text == "{\"revoked\":true}", "revocation reply: ${revoked.text}")?
+    let schedules = client.get("$project/refresh-schedules", alice)?
+    require(schedules.text.contains("\"enabled\":false") && !schedules.text.contains("\"enabled\":true"), "revoked schedule: ${schedules.text}")?
+    client.get(window, alice)?.is(200, "other sources stay")?
+}
+
+priv fn analysis_replay(client: Client, seed: Seed, alice: str, bob: str) needs { Calls } fails { Failed } {
+    let root = "/api/projects/${seed.project}/analysis"
+    let body = "{\"query\":$TOTAL,\"version_id\":\"${seed.version}\"}"
+    client.post(root, alice, body)?.error(403, "ACCESS_DENIED")?
+    grant_role(seed, "one#alice", "viewer")?
+    grant_role(seed, "one#bob", "viewer")?
+    let response = client.post(root, alice, body)?
+    response.is(200, "analysis")?
+    let id = said(response, "snapshot_id")
+    require(!id.is_empty() && response.text.contains("\"total\":30"), "analysis result: ${response.text}")?
+    let saved = client.get("$root/$id", alice)?
+    saved.is(200, "read analysis")?
+    require(same(response.json(), saved.json()), "snapshot changed")?
+    client.get("$root/$id", bob)?.error(403, "ACCESS_DENIED")?
+    let replay = client.post("$root/$id/replay", alice, "")?
+    replay.is(200, "analysis replay")?
+    require(said(replay, "snapshot_id") != id && replay.text.contains("\"total\":30"), "replay identity or rows")?
+    grant_role(seed, "one#alice", "editor")?
+    client.get("$root/$id", alice)?.error(403, "ACCESS_DENIED")?
+}

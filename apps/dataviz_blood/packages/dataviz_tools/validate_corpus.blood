@@ -1,0 +1,126 @@
+namespace dv.dataviz_tools
+
+priv fn private_destination(path: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    check_no_linked_ancestors(path, "Report")?
+    let refused = "Use a Git-ignored JSON report path or a location outside a checkout."
+    if lower_extension(path) != "json" { fail message(refused) }
+    for repository in ancestors(path).slice(1, ancestors(path).len()) {
+        if !exists(join(repository, ".git")) { continue }
+        let parts = strip_prefix(path, repository) ?? fail message(refused)
+        if parts[0] == ".git" { fail message(refused) }
+        let command = std.sys.command("git")
+        command.args = ["check-ignore", "-q", "--", std.text.join(parts, "/")]
+        command.cwd = repository.clone()
+        let result = std.sys.Process.run_status(command) catch { problem => fail os_failure(problem) }
+        if !(result.status is .Code { code: 0 }) { fail message(refused) }
+        return
+    }
+}
+
+priv fn was_executed(visual: std.json.Value, results: std.json.Value) -> bool {
+    let .Some(name) = text_of(visual, "name") else { return false }
+    let state = member(member(results, "visuals"), name)
+    if !member(visual, "query").is_object() || !nothing(state, "status") { return false }
+    for key in keys_of(state) {
+        if key.starts_with("measure:") || key.starts_with("field:") { return true }
+    }
+    false
+}
+
+priv fn numeric_verdict(checks: Vec<std.json.Value>, checked: u64) -> str {
+    let failed = false
+    let all_passed = true
+    for check in checks {
+        if text_is(check, "status", "failed") { failed = true }
+        if !text_is(check, "status", "passed") { all_passed = false }
+    }
+    if failed {
+        "mismatch"
+    } else if checked == 0 {
+        "blocked"
+    } else if all_passed {
+        "matched_supported_cells"
+    } else {
+        "partial"
+    }
+}
+
+pub fn corpus_verdicts(data: Migration) -> std.json.Value {
+    let base = std.json.object()
+    base.push("structural", text("compiled"))
+    base.push("numeric", text("blocked"))
+    base.push("runtime", text("blocked"))
+    base.push("visual", text("blocked"))
+    base.push("source_sha256", text(data.hash))
+    base.push("reference", text("blocked"))
+    base.push("checked_values", whole(0))
+    base.push("executed_queries", whole(0))
+    let report = base.finish()
+    let visuals = items_of(member(data.plan, "visuals"))
+    if visuals.is_empty() { return with_member(report, "structural", text("blocked")) }
+    report = with_member(report, "visual_count", whole(visuals.len()))
+    let executed: u64 = 0
+    for visual in visuals {
+        if was_executed(visual, data.results) { executed += 1 }
+    }
+    report = with_member(report, "executed_queries", whole(executed))
+    if executed > 0 { report = with_member(report, "runtime", text(if executed == visuals.len() { "executed" } else { "partial" })) }
+    let checks: Vec<std.json.Value> = evaluate(data.plan, data.results, data.model, member(data.validation, "datasets")) catch { _ => return report }
+    let checked: u64 = 0
+    for check in checks { checked += u64_of(check, "checked_values") ?? 0 }
+    report = with_member(report, "checked_values", whole(checked))
+    if checked > 0 { report = with_member(report, "reference", text("independent_arithmetic_on_hydrated_rows")) }
+    with_member(report, "numeric", text(numeric_verdict(checks, checked)))
+}
+
+priv fn blocked_corpus_case() -> std.json.Value {
+    let out = std.json.object()
+    let kinds: Vec<str> = ["structural", "numeric", "runtime", "visual", "reference"]
+    for kind in kinds { out.push(kind, text("blocked")) }
+    out.push("blocker", text("preflight_or_migration"))
+    out.finish()
+}
+
+priv fn is_source(format: str) -> bool { format == "pbix" || format == "pbip" || format == "twb" || format == "twbx" }
+
+pub fn validate_corpus_with(server: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-corpus",
+        description: "Run native migrations in temporary directories. Report only opaque identities, validation counts and verdicts.",
+        args: [positional_arg(["folder"], "Recursively inspect PBIX, PBIP, TWB and TWBX sources."), report_arg()],
+    }
+    let matches = parser.parse(args)?
+    let folder = lexical_absolute(matches.text("folder"))?
+    let target = lexical_absolute(matches.or("--report", ".cache/test_runs/private-validation/report.json"))?
+    private_destination(target)?
+    let files = inventory(folder) catch { _ => fail message("Cannot safely inventory the entire corpus.") }
+    let cases: Vec<std.json.Value> = []
+    let matched: u64 = 0
+    for source in files {
+        let format = lower_extension(source)
+        if !is_source(format) { continue }
+        let parts = strip_prefix(source, folder) ?? fail message("Invalid corpus path")
+        let relative = std.text.replace(std.text.join(parts, "/"), "\\", "/")
+        let ran: Option<Migration> = try run_migration(server, source, .None)
+        let verdict = if ran is .Some(data) { corpus_verdicts(data) } else { blocked_corpus_case() }
+        verdict = with_member(verdict, "id", text(sha256_lower(std.bytes.of_str(relative))))
+        verdict = with_member(verdict, "format", text(format))
+        verdict = with_member(verdict, "query_execution", member(verdict, "runtime"))
+        if text_is(verdict, "numeric", "matched_supported_cells") && text_is(verdict, "runtime", "executed") && text_is(verdict, "structural", "compiled") {
+            matched += 1
+        }
+        cases.push(verdict)
+    }
+    let out = std.json.object()
+    out.push("schema_version", text("1.0.0"))
+    out.push("mode", text("execute"))
+    out.push("case_count", whole(cases.len()))
+    out.push("cases", list(cases))
+    write_json(target, out.finish())?
+    say("Supported cells matched in $matched of ${cases.len()} sources. Visual review remains blocked.")?
+    if cases.is_empty() || matched != cases.len() { 1 } else { 0 }
+}
+
+pub fn validate_corpus(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    validate_corpus_with(server_binary(), args)?
+}

@@ -1,0 +1,199 @@
+namespace dv.service_sources
+
+pub struct SourceDescriptor {
+    pub id: str
+    pub name: str
+    pub row_count: u64
+    pub schema: Vec<PhysicalField>
+    pub refresh_modes: Vec<str>
+}
+
+pub struct SourceState {
+    pub base_version: i64
+    pub base_checksum: str
+    pub sources: Vec<SourceDescriptor>
+    pub model_tables: Vec<ModelTable>
+    pub status: str
+}
+
+@derive(sql.Row)
+priv struct StateHead {
+    id: str
+    version_number: i64
+    checksum: str
+    semantic_model: str
+    presentation_ir: str
+    interaction_ir: str
+    dataset_binding_sha256: Option<str>
+    has_legacy_data: bool
+}
+
+@derive(sql.Row)
+priv struct StateBinding {
+    datasource: str
+    manifest_sha256: str
+    dataset_name: str
+    manifest: str
+}
+
+priv struct StoredState {
+    head: StateHead
+    bindings: Vec<StateBinding>
+}
+
+priv fn stored_json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("stored document is not valid JSON") }
+}
+
+priv fn text_list(texts: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for text in texts { items.push(text_value(text)) }
+    .List { items }
+}
+
+pub fn SourceDescriptor.to_json_value(source: SourceDescriptor) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", text_value(source.id))
+    out.push("name", text_value(source.name))
+    out.push("row_count", std.json.Value.from_u64(source.row_count))
+    out.push("schema", full_schema_json(source.schema))
+    out.push("refresh_modes", text_list(source.refresh_modes))
+    out.finish()
+}
+
+pub fn ModelTable.to_json_value(table: ModelTable) -> std.json.Value {
+    let columns = std.buf.new<std.json.Value>()
+    for column in table.columns {
+        let out = std.json.object()
+        out.push("name", text_value(column.name))
+        out.push("aliases", text_list(column.aliases))
+        out.push("data_type", text_value(column.data_type))
+        out.push("nullable", .Bool { value: column.nullable })
+        columns.push(out.finish())
+    }
+    let out = std.json.object()
+    out.push("entity", text_value(table.entity))
+    out.push("columns", .List { items: columns })
+    out.finish()
+}
+
+pub fn SourceState.to_json_value(state: SourceState) -> std.json.Value {
+    let sources = std.buf.new<std.json.Value>()
+    for source in state.sources { sources.push(source.to_json_value()) }
+    let out = std.json.object()
+    out.push("base_version", std.json.Value.from_i64(state.base_version))
+    out.push("base_checksum", text_value(state.base_checksum))
+    out.push("sources", .List { items: sources })
+    if !state.model_tables.is_empty() {
+        let tables = std.buf.new<std.json.Value>()
+        for table in state.model_tables { tables.push(table.to_json_value()) }
+        out.push("model_tables", .List { items: tables })
+    }
+    out.push("status", text_value(state.status))
+    out.finish()
+}
+
+priv fn load_state(tenant_id: str, project_id: str) -> StoredState needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> StoredState {
+        let found = tx.first<StateHead>(
+            "SELECT id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, dataset_binding_sha256, COALESCE(datasets <> '{}'::jsonb, false) AS has_legacy_data FROM versions WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY version_number DESC LIMIT 1",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+        let .Some(head) = found else { fail dv.service_core.ServiceError.not_found("Project version", project_id) }
+        let bindings = tx.all<StateBinding>(
+            "SELECT b.datasource, b.manifest_sha256, b.dataset_name, s.manifest FROM version_dataset_bindings b JOIN dataset_snapshots s ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 WHERE b.tenant_id=$$1::text AND b.version_id=$$2::text ORDER BY b.datasource COLLATE \"C\"",
+            [sql.text(tenant_id), sql.text(head.id)],
+        )?
+        StoredState { head, bindings }
+    })?
+}
+
+priv fn same_folded(left: str, right: str) -> bool { dv.pycompat.casefold(left) == dv.pycompat.casefold(right) }
+
+priv fn identity_mismatch() -> dv.service_core.ServiceError { runtime_materialization_error("Snapshot manifest identity mismatch.") }
+
+priv fn narrow_byte(value: Option<i64>) -> Option<u8> fails { dv.service_core.ServiceError } {
+    let .Some(found) = value else { return .None }
+    if found < 0 || found > 255 { fail identity_mismatch() }
+    .Some(found.to_u8())
+}
+
+priv fn stored_unit(value: Option<str>) -> Option<TimestampUnit> fails { dv.service_core.ServiceError } {
+    let .Some(text) = value else { return .None }
+    match text {
+        "us" => .Some(TimestampUnit.Us),
+        "ns" => .Some(TimestampUnit.Ns),
+        _ => fail identity_mismatch(),
+    }
+}
+
+priv fn stored_field(field: dv.store_platform.DatasetPhysicalField) -> PhysicalField fails { dv.service_core.ServiceError } {
+    PhysicalField {
+        name: field.name.clone(),
+        physical_type: PhysicalType.parse(field.physical_type) ?? fail identity_mismatch(),
+        nullable: field.nullable,
+        precision: narrow_byte(field.precision)?,
+        scale: narrow_byte(field.scale)?,
+        time_unit: stored_unit(field.time_unit)?,
+        timezone: field.timezone.clone(),
+    }
+}
+
+priv fn stored_manifest(raw: std.json.Value) -> dv.store_platform.DatasetManifest fails { dv.service_core.ServiceError } {
+    let manifest = dv.store_platform.DatasetManifest.parse_shape(raw) ?? fail identity_mismatch()
+    let natural = manifest.total_rows >= 0
+    for file in manifest.files { if file.bytes < 0 || file.rows < 0 { natural = false } }
+    if !natural { fail identity_mismatch() }
+    manifest
+}
+
+priv fn check_manifest(manifest: dv.store_platform.DatasetManifest, schema: Vec<PhysicalField>) fails { dv.service_core.ServiceError } {
+    validate_sha256(manifest.logical_content_sha256)?
+    if manifest.tenant_id.is_empty() || manifest.datasource.is_empty() || schema.is_empty() { fail refused("Dataset manifest identity/schema/files required") }
+    for field in schema { field.validate()? }
+    for file in manifest.files {
+        validate_sha256(file.sha256)?
+        if file.reference.is_empty() || file.bytes == 0 { fail refused("Invalid dataset file reference") }
+    }
+    for reference in manifest.provenance_references { if reference.is_empty() { fail refused("Empty provenance reference") } }
+}
+
+priv fn described_source(tenant_id: str, binding: StateBinding) -> SourceDescriptor fails { dv.service_core.ServiceError } {
+    let manifest = stored_manifest(stored_json(binding.manifest)?)?
+    let schema: Vec<PhysicalField> = []
+    for field in manifest.schema { schema.push(stored_field(field)?) }
+    check_manifest(manifest, schema)?
+    if manifest.tenant_id != tenant_id || manifest.datasource != binding.datasource || manifest.sha256()? != binding.manifest_sha256 { fail identity_mismatch() }
+    let refresh_modes: Vec<str> = []
+    if !is_pgsrc_id(binding.datasource) { refresh_modes.push("csv_reimport") }
+    SourceDescriptor { id: binding.datasource.clone(), name: binding.dataset_name.clone(), row_count: manifest.total_rows.to_u64(), schema, refresh_modes }
+}
+
+pub fn tabular_source_state(tenant_id: str, project_id: str, creating_source: Option<str>) -> SourceState
+    needs { sql.Db, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    let stored = load_state(tenant_id, project_id)?
+    let semantic = stored_json(stored.head.semantic_model)?
+    let checksum = VersionRuntimeAdapter.publication_version_checksum(semantic, stored_json(stored.head.presentation_ir)?, stored_json(stored.head.interaction_ir)?)?
+    if checksum != stored.head.checksum { fail runtime_materialization_error("Canonical version checksum mismatch.") }
+    if creating_source is .Some(created) {
+        let bound = false
+        for binding in stored.bindings { if same_folded(binding.datasource, created) { bound = true } }
+        if !bound {
+            for name in VersionRuntimeAdapter.entity_names(semantic)? {
+                if same_folded(name, created) { fail dv.service_core.ServiceError.idempotency_conflict("Entity already exists.") }
+            }
+        }
+    }
+    let state = SourceState { base_version: stored.head.version_number, base_checksum: checksum, sources: [], model_tables: model_tables(semantic), status: "ready" }
+    let .Some(expected) = stored.head.dataset_binding_sha256 else {
+        if stored.head.has_legacy_data || !stored.bindings.is_empty() { state.status = "requires_snapshot_backfill" }
+        return state
+    }
+    let identity: Vec<Binding> = []
+    for binding in stored.bindings {
+        identity.push(Binding { datasource: binding.datasource.clone(), manifest_sha256: binding.manifest_sha256.clone(), dataset_name: binding.dataset_name.clone() })
+    }
+    if binding_digest(identity)? != expected { fail runtime_materialization_error("Version dataset binding digest mismatch.") }
+    for binding in stored.bindings { state.sources.push(described_source(tenant_id, binding)?) }
+    state
+}

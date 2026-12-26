@@ -1,0 +1,309 @@
+namespace dv.service_pbix
+
+priv const OWNER_ONLY: u32 = 448
+priv const PARALLEL_ROWS: u64 = 50000
+priv const MAX_COLUMN_TASKS: u64 = 8
+
+priv struct ColumnSpec {
+    name: str
+    kind: str
+    date_part: bool
+    whole_days: bool
+}
+
+priv struct DecodeState {
+    dir: str
+    datasets: std.BTreeMap<str, MaterializedDataset>
+    sources: std.BTreeMap<str, SourceStatus>
+    names: std.BTreeSet<str>
+    rows: u64
+    cells: u64
+    parquet_bytes: u64
+}
+
+priv struct ModelParts {
+    abf: AbfDataModel
+    schema: std.BTreeMap<str, Vec<ColumnSchemaEntry>>
+    scaled: std.BTreeMap<(str, str), ScaledOffset>
+    endpoints: std.BTreeSet<(str, str)>
+}
+
+priv fn is_pbix_path(path: str) -> bool {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name = std.text.ascii_lower_str(path[start..].clone())
+    name.ends_with(".pbix") && name.len() > 5
+}
+
+pub fn read_model_cache(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { PbixModelError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail invalid("invalid_path") }
+    if !(info.kind is .File) { fail invalid("invalid_path") }
+    if info.len > MAX_DATA_MODEL_BYTES { fail PbixModelError.budget("output_limit") }
+    std.sys.Fs.read_regular_bounded(path, MAX_DATA_MODEL_BYTES) catch { _ => fail invalid("invalid_path") }
+}
+
+pub fn check_archive_readable(path: str) -> bool needs { std.sys.Fs } fails { PbixModelError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail invalid("invalid_path") }
+    info.len > 0
+}
+
+priv fn schema_by_table(move entries: Vec<ColumnSchemaEntry>) -> std.BTreeMap<str, Vec<ColumnSchemaEntry>> {
+    let out = std.BTreeMap.new<str, Vec<ColumnSchemaEntry>>()
+    for entry in move entries {
+        let listed = out.get_cloned(entry.table_name) ?? []
+        listed.push(entry.clone())
+        out.insert(entry.table_name.clone(), listed)
+    }
+    out
+}
+
+priv fn check_model_tables(tables: Vec<std.json.Value>, counts: Vec<u64>, schema: std.BTreeMap<str, Vec<ColumnSchemaEntry>>, limit: u64) fails { PbixModelError } {
+    if tables.len() == 0 { fail invalid("empty_tables") }
+    if tables.len() > limit { fail PbixModelError.budget("max_tables") }
+    if tables.len() != counts.len() { fail PbixModelError.failed("protocol") }
+    let with_data = std.BTreeSet.new<str>()
+    for table in tables {
+        if (list_field(table, "columns") ?? []).len() == 0 { continue }
+        if text_field(table, "name") is .Some(name) { with_data.insert(name) }
+    }
+    if with_data.to_vec_cloned() != schema.keys_cloned() { fail invalid("schema_table_mismatch") }
+}
+
+priv fn column_specs(table: str, columns: Vec<std.json.Value>, endpoints: std.BTreeSet<(str, str)>) -> Vec<ColumnSpec> fails { PbixModelError } {
+    let specs: Vec<ColumnSpec> = []
+    for column in columns {
+        let name = text_field(column, "name") ?? fail bad_schema()
+        let kind = text_field(column, "dataType") ?? fail bad_schema()
+        if pbix_to_physical_type(kind).is_none() { fail bad_schema() }
+        let whole_days = kind == "dateTime"
+        specs.push(ColumnSpec { name: name.clone(), kind, date_part: endpoints.contains(name_pair(table, name)), whole_days })
+    }
+    specs
+}
+
+priv fn entries_by_name(table: str, specs: Vec<ColumnSpec>, parts: ModelParts) -> std.BTreeMap<str, ColumnSchemaEntry> fails { PbixModelError } {
+    let entries = std.BTreeMap.new<str, ColumnSchemaEntry>()
+    for entry in parts.schema.get_cloned(table) ?? fail invalid("schema_table_mismatch") { entries.insert(entry.column_name.clone(), entry.clone()) }
+    if entries.len() != specs.len() { fail invalid("frame_column_mismatch") }
+    for (owner, column) in parts.scaled.keys_cloned() {
+        if owner != table { continue }
+        let found = false
+        for spec in specs { found = found || (spec.name == column && (spec.kind == "int64" || spec.kind == "decimal")) }
+        if !found { fail invalid("frame_column_mismatch") }
+    }
+    entries
+}
+
+priv fn build_decoders(table: str, specs: Vec<ColumnSpec>, parts: ModelParts, mut budget: DecodeBudget) -> Vec<ColumnDecoder> needs { std.sys.Clock } fails { PbixModelError } {
+    let entries = entries_by_name(table, specs, parts)?
+    let decoders: Vec<ColumnDecoder> = []
+    for spec in specs {
+        let entry = entries.get_cloned(spec.name) ?? fail invalid("frame_column_mismatch")
+        decoders.push(ColumnDecoder.build(parts.abf, entry, parts.scaled.get_cloned(name_pair(table, spec.name)), mut budget)?)
+    }
+    let lengths = decoders[0].segment_lengths()
+    for decoder in decoders {
+        if decoder.segment_lengths() != lengths { fail invalid("row_count_mismatch") }
+    }
+    decoders
+}
+
+priv struct SegmentColumn {
+    whole_days: bool
+    values: Vec<ColumnValues>
+    failure: Option<PbixModelError>
+}
+
+priv fn decode_column(decoder: ColumnDecoder, spec: ColumnSpec, segment: u64, rows: u64, budget: DecodeBudget, mut column: SegmentColumn) needs { std.sys.Clock } fails { PbixModelError } {
+    let own = budget.clone()
+    let ids = decoder.decode_segment_ids(segment, mut own)?
+    if ids.len() != rows { fail invalid("row_count_mismatch") }
+    let start: u64 = 0
+    while start < rows {
+        budget.check_deadline()?
+        let end = std.num.min(rows, start + WORKER_CHUNK_ROWS)
+        column.values.push(materialize_column_slice(decoder, spec.kind, ids[start..end], spec.date_part, mut column.whole_days)?)
+        start = end
+    }
+}
+
+priv fn segment_batches(decoders: Vec<ColumnDecoder>, mut specs: Vec<ColumnSpec>, segment: u64, rows: u64, budget: DecodeBudget) -> Vec<Vec<ColumnValues>>
+    needs { std.sys.Clock, std.tasks.Tasks } fails { PbixModelError } {
+    let columns = [SegmentColumn { whole_days: spec.whole_days, values: [], failure: .None } for spec in specs]
+    let tasks = if rows < PARALLEL_ROWS { 1u64 } else { MAX_COLUMN_TASKS }
+    let run = (columns.len() + tasks - 1) / tasks
+    std.tasks.par_for_chunks_mut(mut columns.slice_mut(0, columns.len()), run, { first, mut part =>
+        for i in 0..part.len {
+            let at = first * run + i
+            let outcome = try decode_column(decoders[at], specs[at], segment, rows, budget, mut part[i])
+            part[i].failure = outcome.err()
+        }
+    })
+    let batches: Vec<Vec<ColumnValues>> = []
+    for _ in 0..(rows + WORKER_CHUNK_ROWS - 1) / WORKER_CHUNK_ROWS { batches.push([]) }
+    for i in 0..columns.len() {
+        if columns[i].failure is .Some(problem) { fail problem.clone() }
+        specs[i].whole_days = columns[i].whole_days
+        let at: u64 = 0
+        let decoded = std.mem.replace(mut columns[i].values, [])
+        for values in move decoded {
+            batches[at].push(move values)
+            at += 1
+        }
+    }
+    batches
+}
+
+priv fn write_segments(
+    decoders: Vec<ColumnDecoder>, mut specs: Vec<ColumnSpec>, mut writer: ParquetWriter, count: u64, used: u64, limit: u64, mut budget: DecodeBudget,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { PbixModelError } {
+    let seen: u64 = 0
+    let lengths = decoders[0].segment_lengths()
+    for segment in 0..lengths.len() {
+        budget.check_deadline()?
+        let rows = lengths[segment]
+        if rows == 0 { continue }
+        if rows > count - seen { fail invalid("row_count_mismatch") }
+        let batches = segment_batches(decoders, mut specs, segment, rows, budget)?
+        for batch in move batches {
+            budget.check_deadline()?
+            writer.add(batch, batch[0].len())?
+            seen += batch[0].len()
+            if std.u64.saturating_add(used, writer.written()) > limit { fail PbixModelError.budget("output_limit") }
+        }
+    }
+    if seen != count { fail invalid("row_count_mismatch") }
+}
+
+priv fn decode_table(
+    table: std.json.Value, index: u64, count: u64, parts: ModelParts, limits: HydrationLimits, mut state: DecodeState, mut budget: DecodeBudget,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { PbixModelError } {
+    budget.check_deadline()?
+    let name = text_field(table, "name") ?? fail bad_schema()
+    if state.names.contains(name) { fail bad_schema() }
+    state.names.insert(name.clone())
+    let columns = list_field(table, "columns") ?? fail bad_schema()
+    if columns.len() == 0 {
+        if count != 0 || (list_field(table, "measures") ?? []).len() == 0 { fail bad_schema() }
+        return
+    }
+    state.rows = add_within(state.rows, count, limits.max_rows, "max_rows")?
+    let cells = try { count.checked_mul(columns.len())? } catch { std.Overflow {} => fail PbixModelError.budget("max_cells") }
+    state.cells = add_within(state.cells, cells, limits.max_cells, "max_cells")?
+    let specs = column_specs(name, columns, parts.endpoints)?
+    let decoders = build_decoders(name, specs, parts, mut budget)?
+    let schema: Vec<DatasetColumn> = []
+    let types: Vec<str> = []
+    for spec in specs {
+        let physical = pbix_to_physical_type(spec.kind) ?? fail bad_schema()
+        schema.push(DatasetColumn { name: spec.name.clone(), data_type: physical.clone(), nullable: true })
+        types.push(physical)
+    }
+    let path = "${state.dir}/table-$index.parquet"
+    let writer = ParquetWriter.create(path, schema)?
+    write_segments(decoders, mut specs, mut writer, count, state.parquet_bytes, limits.max_output_bytes, mut budget)?
+    let file = writer.finish()?
+    state.parquet_bytes = add_within(state.parquet_bytes, file.bytes, limits.max_output_bytes, "output_limit")?
+    let whole_days = std.BTreeSet.new<str>()
+    for spec in specs {
+        if spec.whole_days && count > 0 { whole_days.insert(spec.name.clone()) }
+    }
+    state.datasets.insert(name.clone(), MaterializedDataset {
+        name: name.clone(), parquet_path: path, schema, row_count: count, aliases: std.BTreeMap.new<str, str>(), file_sha256: file.sha256,
+        file_bytes: file.bytes, column_types: types, whole_day_columns: whole_days,
+    })
+    let partitions = (list_field(table, "partitions") ?? []).len()
+    state.sources.insert(name, SourceStatus { status: "materialized", rows: count, partitions })
+}
+
+priv fn decode_tables(
+    model: std.json.Value, counts: Vec<u64>, parts: ModelParts, limits: HydrationLimits, mut state: DecodeState, mut budget: DecodeBudget,
+) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { PbixModelError } {
+    let tables = list_field(model, "tables") ?? fail invalid("empty_tables")
+    for i in 0..tables.len() { decode_table(tables[i], i, counts[i], parts, limits, mut state, mut budget)? }
+    if state.datasets.is_empty() { fail invalid("empty_tables") }
+    let _ = verify_measures(model)?
+    budget.check_deadline()?
+}
+
+priv fn staging_folder(staging_dir: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { PbixModelError } {
+    if staging_dir is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch { _ => fail io_error() }
+        return dir.clone()
+    }
+    let id = std.Uuid.v4() catch { _ => fail PbixModelError.failed("TempFileError") }
+    let root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let folder = "$root/dataviz-pbix-${id.text().replace("-", "")}"
+    std.sys.Fs.create_dir_mode(folder, OWNER_ONLY) catch { _ => fail PbixModelError.failed("TempFileError") }
+    folder
+}
+
+pub struct OpenedModel {
+    model: std.json.Value
+    report: CredentialScanReport
+    counts: Vec<u64>
+    parts: ModelParts
+}
+
+priv fn read_model_metadata(mut db: bsqlite.Database, limits: HydrationLimits) -> (ExtractedMetadata, SanitizedValue, Vec<ColumnSchemaEntry>)
+    needs { std.sys.Fs } fails { PbixModelError } {
+    let extracted = extract_metadata(mut db, MetadataLimits { max_tables: limits.max_decoder_calls, max_rows: limits.max_rows, max_cells: limits.max_cells })?
+    let clean = sanitize_model(extracted.model)?
+    (extracted, clean, query_column_schema(mut db)?)
+}
+
+priv fn open_model(move raw: Vec<u8>, limits: HydrationLimits, mut budget: DecodeBudget) -> OpenedModel
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { PbixModelError } {
+    let abf = AbfDataModel.from_bytes(move raw, mut budget)?
+    let image = abf.member("metadata.sqlitedb", mut budget)?
+    let db = open_metadata(image.view_of())?
+    let read = try read_model_metadata(mut db, limits)
+    db.close()
+    let (extracted, clean, entries) = read?
+    let scaled = prepare_scaled_offsets(entries)?
+    let parts = ModelParts { abf, schema: schema_by_table(entries), scaled, endpoints: extracted.date_part_endpoints }
+    check_model_tables(list_field(clean.value, "tables") ?? fail invalid("empty_tables"), extracted.counts, parts.schema, limits.max_decoder_calls)?
+    OpenedModel { model: clean.value, report: clean.report, counts: extracted.counts, parts }
+}
+
+priv fn decode_data_model(move raw: Vec<u8>, limits: HydrationLimits, staging_dir: Option<str>, mut budget: DecodeBudget) -> PbixModelOutput
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let opened = open_model(move raw, limits, mut budget)?
+    let dir = staging_folder(staging_dir)?
+    let state = DecodeState {
+        dir: dir.clone(), datasets: std.BTreeMap.new<str, MaterializedDataset>(), sources: std.BTreeMap.new<str, SourceStatus>(), names: std.BTreeSet.new<str>(),
+        rows: 0, cells: 0, parquet_bytes: 0,
+    }
+    let owned: Option<str> = if staging_dir.is_none() { .Some(dir.clone()) } else { .None }
+    decode_tables(opened.model, opened.counts, opened.parts, limits, mut state, mut budget) catch {
+        problem => {
+            if owned is .Some(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
+            fail problem
+        }
+    }
+    let typed_model = PbixModelMetadata.from_value(opened.model) catch {
+        problem => {
+            if owned is .Some(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
+            fail problem
+        }
+    }
+    PbixModelOutput {
+        model: opened.model, typed_model, row_counts: opened.counts,
+        hydration: PbixModelHydration {
+            datasets: state.datasets, sources: state.sources, decoder_sha256: decoder_sha256(), decoder_versions: decoder_versions(),
+            model_scan: opened.report, staging_lease: owned,
+        },
+    }
+}
+
+pub fn decode_pbix_model(data: [u8], limits: HydrationLimits, staging_dir: Option<str>) -> PbixModelOutput
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let budget = DecodeBudget.new(limits)?
+    decode_data_model(read_data_model(data, mut budget)?, limits, staging_dir, mut budget)?
+}
+
+pub fn decode_model_cache(path: str, limits: HydrationLimits, staging_dir: Option<str>) -> PbixModelOutput
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let budget = DecodeBudget.new(limits)?
+    decode_data_model(read_model_cache(path)?.view_of().to_vec(), limits, staging_dir, mut budget)?
+}

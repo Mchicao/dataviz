@@ -1,0 +1,204 @@
+namespace dv.service_insight
+
+pub struct ProjectionPlan {
+    pub ir_checksum: str
+    pub semantic_asset: KnowledgeAsset
+    pub tables: Vec<KnowledgeAsset>
+    pub columns: Vec<KnowledgeAsset>
+    pub metric_assets: Vec<KnowledgeAsset>
+    pub semantic_entities: Vec<SemanticEntity>
+    pub metric_entries: Vec<MetricRegistryEntry>
+}
+
+pub struct ProjectionInput {
+    pub semantic: std.json.Value
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+    pub declared_checksum: str
+    pub tenant_id: str
+    pub version_id: str
+    pub origin_kind: str
+    pub created_by: str
+    pub owner: str
+    pub observed_at: Instant
+    pub semantic_asset_id_override: Option<str> = .None
+}
+
+priv fn has_same_document(presentation: std.json.Value, interaction: std.json.Value) -> bool {
+    text_at(presentation, "doc_id") is .Some(id) && is_text_at(interaction, "doc_id", id)
+}
+
+priv fn projection_request(input: ProjectionInput) -> std.json.Value {
+    let out = Record.new()
+    out.put("protocol", count_value(dv.knowledge_projection.PROTOCOL))
+    out.put("source_kind", text_value("postgres"))
+    out.put("tenant_id", text_value(input.tenant_id))
+    out.put("origin_kind", text_value(input.origin_kind))
+    out.put("created_by", text_value(input.created_by))
+    out.put("owner", text_value(input.owner))
+    out.put("observed_at", iso_value(input.observed_at))
+    out.put("canonical_version_id", text_value(input.version_id))
+    out.put("expected_ir_version", text_value(input.declared_checksum))
+    out.put("semantic_asset_id_override", optional_value(input.semantic_asset_id_override))
+    out.put("semantic_model", input.semantic.clone())
+    out.put("presentation_ir", input.presentation.clone())
+    out.put("interaction_ir", input.interaction.clone())
+    out.finish()
+}
+
+priv fn safe_projection_message(code: str) -> Option<str> {
+    match code {
+        "checksum_mismatch" => .Some("ir_version or canonical checksum does not match content"),
+        "doc_id_mismatch" => .Some("canonical version presentation/interaction document identity mismatch"),
+        "grain_too_long" => .Some("entity grain label exceeds 200 chars"),
+        "invalid_natural_key" => .Some("natural key node_path is invalid"),
+        "invalid_tenant" => .Some("tenant_id is invalid"),
+        "invalid_origin" => .Some("origin_kind is invalid"),
+        "invalid_created_by" => .Some("created_by principal is invalid"),
+        "invalid_owner" => .Some("owner principal is invalid"),
+        "invalid_display_name" => .Some("display_name is invalid"),
+        "description_too_long" => .Some("description exceeds 4000 chars"),
+        "duplicate_entity" => .Some("duplicate entity name in semantic model"),
+        "duplicate_field" => .Some("duplicate field name in entity"),
+        "duplicate_relationship" => .Some("duplicate relationship name in semantic model"),
+        "duplicate_metric" => .Some("duplicate metric name in semantic model"),
+        "incompatible_schema_version" => .Some("semantic model schema_version is incompatible"),
+        "invalid_ir_version" => .Some("ir_version must be a 64-char lowercase hex SHA-256"),
+        _ => .None,
+    }
+}
+
+priv fn projected_assets(response: std.json.Value, key: str) -> Vec<KnowledgeAsset> fails { dv.service_core.ServiceError } {
+    try {
+        let out: Vec<KnowledgeAsset> = []
+        for entry in list_from(member(response, key))? { out.push(asset_from(entry)?) }
+        out
+    } catch { _ => fail internal("Invalid projected $key.") }
+}
+
+priv fn projected_entities(response: std.json.Value) -> Vec<SemanticEntity> fails { dv.service_core.ServiceError } {
+    try {
+        let out: Vec<SemanticEntity> = []
+        for entry in list_from(member(response, "semantic_entities"))? { out.push(entity_from(entry)?) }
+        out
+    } catch { _ => fail internal("Invalid projected semantic_entities.") }
+}
+
+priv fn projected_metrics(response: std.json.Value) -> Vec<MetricRegistryEntry> fails { dv.service_core.ServiceError } {
+    try {
+        let out: Vec<MetricRegistryEntry> = []
+        for entry in list_from(member(response, "metric_entries"))? { out.push(metric_from(entry)?) }
+        out
+    } catch { _ => fail internal("Invalid projected metric_entries.") }
+}
+
+pub fn resolve_projection_plan(input: ProjectionInput) -> ProjectionPlan fails { dv.service_core.ServiceError } {
+    if !has_same_document(input.presentation, input.interaction) {
+        fail bad_request("canonical version presentation/interaction document identity mismatch")
+    }
+    let trusted = publication_version_checksum(input.semantic, input.presentation, input.interaction)?
+    if input.declared_checksum != trusted { fail bad_request("canonical version checksum does not match its durable three-IR content") }
+    let answered = dv.knowledge_projection.run(std.bytes.of_str(projection_request(input).encode()))
+    let response = read_json(answered.view_of()) catch { _ => fail internal("Knowledge projection returned malformed JSON.") }
+    if !(member(response, "protocol") is .Number { value: number } && number.text == "${dv.knowledge_projection.PROTOCOL}") {
+        fail internal("Knowledge projection returned an invalid envelope.")
+    }
+    let status = text_of(response, "status")
+    if status == "rejected" || status == "invalid" || status == "bounds" || status == "unsupported" {
+        let given = text_at(response, "message") ?? "Knowledge projection rejected request."
+        fail bad_request(safe_projection_message(text_at(response, "code") ?? status) ?? given)
+    }
+    if status != "ok" { fail internal("Knowledge projection returned an unexpected response shape.") }
+    let ir_checksum = text_at(response, "ir_checksum") ?? fail internal("Missing ir_checksum in projection plan.")
+    if !is_sha256_hex(ir_checksum) || ir_checksum != trusted { fail internal("Knowledge projection ir_checksum disagrees with expected version.") }
+    let semantic_asset = asset_from(member(response, "semantic_asset")) catch { _ => fail internal("Invalid projected semantic_asset.") }
+    let plan = ProjectionPlan {
+        ir_checksum, semantic_asset, tables: projected_assets(response, "tables")?, columns: projected_assets(response, "columns")?,
+        metric_assets: projected_assets(response, "metric_assets")?, semantic_entities: projected_entities(response)?, metric_entries: projected_metrics(response)?,
+    }
+    check_coherence(input, plan)?
+    plan
+}
+
+priv fn incoherent(what: str) -> dv.service_core.ServiceError { internal("Knowledge projection $what coherence check failed.") }
+
+priv fn model_list(semantic: std.json.Value, key: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    if !(member(semantic, key) is .List { .. }) { fail internal("SemanticModel missing $key array.") }
+    items_at(semantic, key)
+}
+
+priv fn check_semantic_asset(input: ProjectionInput, plan: ProjectionPlan) fails { dv.service_core.ServiceError } {
+    let found = plan.semantic_asset.clone()
+    found.validate()?
+    let description = text_of(input.semantic, "description")
+    let expected = KnowledgeAsset {
+        asset_id: (input.semantic_asset_id_override ?? stable_uuid([input.tenant_id.clone(), "semantic_model", plan.ir_checksum.clone()])).clone(),
+        tenant_id: input.tenant_id.clone(), asset_kind: .SemanticModel, natural_key: "semantic:${plan.ir_checksum}", display_name: text_of(input.semantic, "name"),
+        description: if description.is_empty() { .None } else { .Some(description) }, content_fingerprint: plan.ir_checksum.clone(),
+        origin_kind: input.origin_kind.clone(), first_seen_at: input.observed_at, last_seen_at: input.observed_at, created_by: input.created_by.clone(),
+    }
+    if found != expected { fail incoherent("semantic_asset") }
+}
+
+priv fn is_planned_asset(input: ProjectionInput, root: str, asset: KnowledgeAsset, kind: AssetKind, path: str, node: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+    asset.validate()?
+    asset.asset_id == stable_uuid([input.tenant_id.clone(), kind.text(), asset.natural_key.clone()]) && asset.content_fingerprint == node_checksum(node)?
+        && asset.natural_key == "$root:$path" && asset.asset_kind == kind
+}
+
+priv fn is_planned_entity(input: ProjectionInput, checksum: str, entity: SemanticEntity, kind: SemanticEntityType, path: str) -> bool fails { dv.service_core.ServiceError } {
+    entity.validate()?
+    entity.entity_id == stable_uuid([input.tenant_id.clone(), "semantic_entity", checksum.clone(), path.clone()]) && entity.node_path == path && entity.entity_type == kind
+}
+
+priv fn check_metric(input: ProjectionInput, plan: ProjectionPlan, index: u64, node: std.json.Value) fails { dv.service_core.ServiceError } {
+    let path = "metrics/${text_of(node, "name")}"
+    let asset = plan.metric_assets[index].clone()
+    let entry = plan.metric_entries[index].clone()
+    asset.validate()?
+    entry.validate()?
+    if !is_planned_asset(input, plan.semantic_asset.asset_id, asset, .Metric, path, node)? { fail incoherent("metric asset") }
+    let sound = entry.metric_id == stable_uuid([input.tenant_id.clone(), "metric", plan.ir_checksum.clone(), path.clone()]) && entry.asset_id == asset.asset_id
+        && entry.node_path == path && entry.metric_checksum == asset.content_fingerprint && entry.owner == input.owner && entry.certification == .Uncertified
+        && entry.certified_by.is_none() && entry.certified_at.is_none() && entry.created_by == input.created_by
+    if !sound { fail incoherent("metric entry") }
+}
+
+priv fn check_coherence(input: ProjectionInput, plan: ProjectionPlan) fails { dv.service_core.ServiceError } {
+    check_semantic_asset(input, plan)?
+    let entities = model_list(input.semantic, "entities")?
+    let relationships = model_list(input.semantic, "relationships")?
+    let metrics = model_list(input.semantic, "metrics")?
+    let fields: u64 = 0
+    for entity in entities { fields += items_at(entity, "fields").len() }
+    if plan.tables.len() != entities.len() || plan.columns.len() != fields || plan.metric_assets.len() != metrics.len()
+        || plan.metric_entries.len() != metrics.len() || plan.semantic_entities.len() != entities.len() + fields + relationships.len() {
+        fail internal("Knowledge projection cardinality mismatch.")
+    }
+    let root = plan.semantic_asset.asset_id.clone()
+    let column: u64 = 0
+    let next: u64 = 0
+    for i in 0..entities.len() {
+        let name = text_of(entities[i], "name")
+        let path = "entities/$name"
+        let table = plan.tables[i].clone()
+        if !is_planned_asset(input, root, table, .Table, path, entities[i])? || table.display_name != name || table.created_by != input.created_by {
+            fail incoherent("table asset")
+        }
+        if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Table, path)? { fail incoherent("table entity") }
+        next += 1
+        for field in items_at(entities[i], "fields") {
+            let field_path = "$path/fields/${text_of(field, "name")}"
+            if !is_planned_asset(input, root, plan.columns[column], .Column, field_path, field)? { fail incoherent("column asset") }
+            if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Column, field_path)? { fail incoherent("column entity") }
+            column += 1
+            next += 1
+        }
+    }
+    for relationship in relationships {
+        let path = "relationships/${text_of(relationship, "name")}"
+        if !is_planned_entity(input, plan.ir_checksum, plan.semantic_entities[next], .Relationship, path)? { fail incoherent("relationship entity") }
+        next += 1
+    }
+    for i in 0..metrics.len() { check_metric(input, plan, i, metrics[i])? }
+}

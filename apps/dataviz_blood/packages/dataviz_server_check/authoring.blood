@@ -1,0 +1,219 @@
+namespace dv.dataviz_server_check
+
+priv const METRIC: str = "{\"kind\":\"add\",\"target\":\"metric\",\"name\":\"Revenue\",\"payload\":{\"name\":\"Revenue\",\"entity\":\"Sales\",\"data_type\":\"decimal\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Sales\",\"name\":\"Amount\"}]}}}"
+priv const POLICY: str = "{\"kind\":\"add\",\"target\":\"rls_intent\",\"name\":\"SalesPolicy\",\"payload\":{\"name\":\"SalesPolicy\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"literal\",\"value\":true,\"data_type\":\"boolean\"}}}"
+priv const REGION: str = "{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Region\",\"payload\":{\"name\":\"Region\",\"data_type\":\"string\"}}"
+
+priv fn canonical() -> dv.store_authoring.CanonicalIr fails { Failed } {
+    dv.store_authoring.CanonicalIr.parse(
+        value("{\"schema_version\":\"2.0.0\",\"name\":\"Server Test\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"data_type\":\"decimal\"},{\"name\":\"Secretaría\",\"data_type\":\"string\"},{\"name\":\"Create Date\",\"data_type\":\"string\"},{\"name\":\"Token count\",\"data_type\":\"integer\"}]}]}"),
+        value("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc\",\"title\":\"One\",\"pages\":[{\"page_id\":\"page-1\",\"name\":\"Overview\"}]}"),
+        value("{\"schema_version\":\"1.1.0\",\"doc_id\":\"doc\",\"pages\":[{\"page_id\":\"page-1\"}]}"),
+    ) catch { _ => fail Failed { what: "the canonical fixture is invalid" } }
+}
+
+priv fn seed_canonical() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Failed } {
+    let snapshot = stored(try canonical()?.snapshot())?
+    seed_version(
+        snapshot.checksum, dv.service_http.member(snapshot.payload, "semantic"), dv.service_http.member(snapshot.payload, "presentation"),
+        dv.service_http.member(snapshot.payload, "interaction"),
+    )?
+}
+
+priv fn said(reply: Reply, key: str) -> str { dv.service_http.text_of(reply.json(), key) }
+
+priv fn listed(reply: Reply, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if dv.service_http.member(reply.json(), key) is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn draft_body(base: i64, checksum: str, operation: str) -> str {
+    "{\"base_version\":$base,\"base_checksum\":\"$checksum\",\"message\":\"change\",\"semantic_ops\":[$operation]}"
+}
+
+priv fn keyed(client: Client, path: str, who: str, key: str, body: str) -> Reply needs { Calls } fails { Failed } {
+    client.send("POST", path, who, body, [("idempotency-key", key.clone()), ("content-type", "application/json")])?
+}
+
+priv fn drafts_are_durable(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let other = seed_project()?
+    for (who, role) in [("one#owner", "owner"), ("one#editor", "editor"), ("one#viewer", "viewer")] { grant_role(seed, who, role)? }
+    grant_role(other, "one#owner", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let editor = token(seed.tenant, "editor", FULL)
+    let viewer = token(seed.tenant, "viewer", FULL)
+    let foreign = token(other.tenant, "owner", FULL)
+    let project = "/api/projects/${seed.project}"
+    let drafts = "$project/authoring/drafts"
+    let body = draft_body(1, seed.checksum, METRIC)
+    let state = client.get("$project/authoring", editor)?
+    state.is(200, "the authoring state")?
+    require(state.text.contains(seed.checksum), "the state names the head checksum")?
+    client.get("/api/projects/missing/authoring", editor)?.error(403, "ACCESS_DENIED")?
+    client.get("$project/authoring", foreign)?.error(403, "ACCESS_DENIED")?
+    client.post(drafts, viewer, body)?.error(403, "ACCESS_DENIED")?
+    client.post(drafts, foreign, body)?.error(403, "ACCESS_DENIED")?
+    client.post(drafts, token(seed.tenant, "editor", READ), body)?.error(403, "ACCESS_DENIED")?
+    let created = client.post(drafts, editor, body)?
+    created.is(201, "a draft")?
+    require(dv.service_http.member(created.json(), "version_number").encode() == "2", "the draft is version two")?
+    client.post(drafts, editor, body)?.equals(created.text)?
+    client.post(drafts, editor, draft_body(1, seed.checksum, REGION))?.is(409, "a reused key with other operations")?
+    keyed(client, drafts, editor, "late", draft_body(1, seed.checksum, REGION))?.is(409, "a stale base")?
+    let checksum = said(created, "checksum")
+    keyed(client, drafts, editor, "rls", draft_body(2, checksum, POLICY))?.is(403, "an editor cannot change row security")?
+    let versions = client.get("$project/authoring/versions", editor)?
+    versions.is(200, "the history")?
+    require(versions.text.contains(said(created, "id")) && versions.text.contains(seed.version), "both versions are listed")?
+    let public = client.get("$project/authoring/versions", viewer)?
+    public.is(200, "the public history")?
+    require(!public.text.contains(seed.version), "a viewer sees no unpublished version")?
+    client.get("$project/authoring/versions/${said(created, "id")}", editor)?.is(200, "a version detail")?
+    client.get("$project/authoring/versions/${said(created, "id")}", foreign)?.is(403, "a foreign version detail")?
+    let back = "{\"base_version\":2,\"base_checksum\":\"$checksum\",\"target_version\":1}"
+    keyed(client, "$project/authoring/rollback", editor, "back", back)?.error(403, "ACCESS_DENIED")?
+    let restored = keyed(client, "$project/authoring/rollback", owner, "back", back)?
+    restored.is(201, "a rollback draft")?
+    require(said(restored, "checksum") == seed.checksum, "the rollback restores the first content")?
+}
+
+priv fn publications_need_two_people(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let other = seed_project()?
+    for (who, role) in [("one#boss", "owner"), ("one#peer", "owner"), ("one#editor", "editor"), ("one#viewer", "viewer")] { grant_role(seed, who, role)? }
+    grant_role(other, "one#boss", "owner")?
+    let boss = token(seed.tenant, "boss", FULL)
+    let peer = token(seed.tenant, "peer", FULL)
+    let editor = token(seed.tenant, "editor", FULL)
+    let viewer = token(seed.tenant, "viewer", FULL)
+    let foreign = token(other.tenant, "boss", FULL)
+    let project = "/api/projects/${seed.project}"
+    let requests = "$project/publication-requests"
+    client.post(requests, viewer, "{\"target_version\":1}")?.error(403, "ACCESS_DENIED")?
+    client.post(requests, foreign, "{\"target_version\":1}")?.error(403, "ACCESS_DENIED")?
+    client.post(requests, editor, "{\"target_version\":9}")?.is(409, "an unknown target")?
+    let asked = client.post(requests, editor, "{\"target_version\":1}")?
+    asked.is(201, "a publication request")?
+    let id = said(asked, "id")
+    require(said(client.post(requests, editor, "{\"target_version\":1}")?, "id") == id, "an open request is reused")?
+    let open = client.get(requests, boss)?
+    open.is(200, "the open requests")?
+    require(listed(open, "items").len() == 1 && open.text.contains("\"pending\""), "one request is pending")?
+    client.get(requests, viewer)?.is(403, "a viewer reviews nothing")?
+    let candidate = "/api/publication-candidates/$id"
+    let reviewed = client.get(candidate, boss)?
+    reviewed.is(200, "a review")?
+    require(said(reviewed, "diff_sha256") == said(asked, "diff_sha256") && !dv.service_http.member(reviewed.json(), "diff").is_null(), "the review shows its diff")?
+    client.get(candidate, foreign)?.is(403, "a foreign review")?
+    client.post("$candidate/approve", editor, "")?.error(403, "ACCESS_DENIED")?
+    client.post("$candidate/approve", foreign, "")?.is(404, "a foreign approval")?
+    let approved = client.post("$candidate/approve", boss, "")?
+    approved.is(201, "an approval")?
+    client.post("$candidate/approve", boss, "")?.equals(approved.text)?
+    client.post("$candidate/approve", peer, "")?.error(409, "PUBLICATION_CONFLICT")?
+    client.post("$candidate/activate", boss, "{\"approval_id\":\"missing\"}")?.error(412, "PUBLICATION_APPROVAL_REQUIRED")?
+    let consent = "{\"approval_id\":\"${said(approved, "id")}\"}"
+    client.post("$candidate/activate", editor, consent)?.error(403, "ACCESS_DENIED")?
+    let assets = "$project/knowledge/assets"
+    require(listed(client.get(assets, viewer)?, "items").is_empty(), "nothing is governed before publication")?
+    let active = client.post("$candidate/activate", boss, consent)?
+    active.is(200, "an activation")?
+    client.post("$candidate/activate", boss, consent)?.equals(active.text)?
+    client.post("$candidate/activate", peer, consent)?.error(409, "IDEMPOTENCY_CONFLICT")?
+    require(client.get("$project/authoring/versions", viewer)?.text.contains(seed.version), "a viewer sees the published version")?
+    let governed = client.get(assets, viewer)?
+    governed.is(200, "the governed assets")?
+    require(listed(governed, "items").len() == 6, "publication governs the model, its table and its columns: ${governed.text}")?
+    let names = [dv.service_http.text_of(item, "display_name") for item in listed(governed, "items")]
+    for name in ["Secretaría", "Create Date", "Token count"] { require(names.contains(name), "$name is governed")? }
+    client.get(assets, foreign)?.error(403, "ACCESS_DENIED")?
+    client.post("$project/authoring/drafts", editor, draft_body(1, seed.checksum, METRIC))?.is(201, "a second version")?
+    publish(client, project, boss, peer, 2)?
+    let metrics = client.get("$assets?asset_kind=metric", viewer)?
+    require(listed(metrics, "items").len() == 1 && metrics.text.contains("\"Revenue\""), "publication governs the metric: ${metrics.text}")?
+    client.post(requests, editor, "{\"target_version\":1}")?.error(409, "PUBLICATION_CONFLICT")?
+    let rollbacks = "$project/publication-rollback-requests"
+    client.post(rollbacks, editor, "{\"target_version\":1}")?.error(403, "ACCESS_DENIED")?
+    client.post(rollbacks, boss, "{\"target_version\":2}")?.error(409, "PUBLICATION_CONFLICT")?
+    let undo = client.post(rollbacks, boss, "{\"target_version\":1}")?
+    undo.is(201, "a rollback request")?
+    let self_approval = client.post("/api/publication-candidates/${said(undo, "id")}/approve", boss, "")?
+    self_approval.error(412, "PUBLICATION_APPROVAL_REQUIRED")?
+    let granted = client.post("/api/publication-candidates/${said(undo, "id")}/approve", peer, "")?
+    granted.is(201, "a rollback approval")?
+    let undone = client.post("/api/publication-candidates/${said(undo, "id")}/activate", peer, "{\"approval_id\":\"${said(granted, "id")}\"}")?
+    undone.is(200, "a rollback activation")?
+    require(dv.service_http.member(undone.json(), "previous_version").encode() == "2", "the rollback leaves version two")?
+}
+
+priv fn publish(client: Client, project: str, asker: str, approver: str, target: i64) needs { Calls } fails { Failed } {
+    let asked = client.post("$project/publication-requests", asker, "{\"target_version\":$target}")?
+    asked.is(201, "the next publication request")?
+    let candidate = "/api/publication-candidates/${said(asked, "id")}"
+    let approved = client.post("$candidate/approve", approver, "")?
+    approved.is(201, "the next approval")?
+    client.post("$candidate/activate", approver, "{\"approval_id\":\"${said(approved, "id")}\"}")?.is(200, "the next activation")?
+}
+
+priv fn save_proposal(seed: Seed) -> dv.store_authoring.Proposal needs { Calls } fails { Failed } {
+    let operation = dv.semantic_authoring.Operation.parse(value(REGION)) catch { _ => fail Failed { what: "the operation fixture is invalid" } }
+    let candidate = stored(try dv.store_authoring.materialize_authoring_candidate(canonical()?, [operation.clone()], [], []))?
+    stored(try dv.store_authoring.save_agent_proposal(dv.store_authoring.Proposal {
+        proposal_id: "${unique("")?}00000000", doc_id: "doc", tenant_id: seed.tenant.clone(), project_id: seed.project.clone(), base_version: 1,
+        base_checksum: seed.checksum.clone(), head_checksum: seed.checksum.clone(), message: "add Region", author: "one#bot", origin: .ExternalAgent,
+        status: "pending", created_at: dv.service_core.isoformat(dv.service_core.Moment.now().at), semantic_ops: [operation], presentation_ops: [],
+        interaction_ops: [], candidate: .Some(candidate),
+    }))?
+}
+
+priv fn proposals_are_decided_once(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let other = seed_project()?
+    for (who, role) in [("one#editor", "editor"), ("one#second", "editor"), ("one#bot", "editor"), ("one#viewer", "viewer")] { grant_role(seed, who, role)? }
+    grant_role(other, "one#editor", "owner")?
+    let editor = token(seed.tenant, "editor", FULL)
+    let foreign = token(other.tenant, "editor", FULL)
+    let proposals = "/api/projects/${seed.project}/agent/proposals"
+    let kept = save_proposal(seed)?
+    let dropped = save_proposal(seed)?
+    let found = client.get(proposals, editor)?
+    found.is(200, "the proposals")?
+    require(listed(found, "items").len() == 2, "both proposals are listed")?
+    client.get(proposals, token(seed.tenant, "viewer", FULL))?.is(403, "a viewer decides nothing")?
+    client.get(proposals, foreign)?.is(403, "a foreign list")?
+    client.get("/api/projects/${other.project}/agent/proposals/${kept.proposal_id}", foreign)?.is(404, "a proposal of another tenant")?
+    client.get("$proposals/${kept.proposal_id}", editor)?.is(200, "a proposal")?
+    let consent = "{\"proposal_sha256\":\"${stored(try kept.sha256())?}\",\"base_checksum\":\"${seed.checksum}\"}"
+    let changed = "{\"proposal_sha256\":\"${std.text.repeat("0", 64)}\",\"base_checksum\":\"${seed.checksum}\"}"
+    client.post("$proposals/${kept.proposal_id}/approve", editor, changed)?.error(409, "PROPOSAL_REVIEW_CHANGED")?
+    client.post("$proposals/${kept.proposal_id}/approve", token(seed.tenant, "viewer", FULL), consent)?.error(403, "ACCESS_DENIED")?
+    client.post("$proposals/${kept.proposal_id}/approve", token(seed.tenant, "bot", FULL), consent)?.is(409, "an author approves nothing of its own")?
+    let refusal = "{\"proposal_sha256\":\"${stored(try dropped.sha256())?}\",\"base_checksum\":\"${seed.checksum}\"}"
+    let rejected = client.post("$proposals/${dropped.proposal_id}/reject", editor, refusal)?
+    rejected.is(200, "a rejection")?
+    require(said(rejected, "status") == "rejected", "the proposal is rejected")?
+    client.post("$proposals/${dropped.proposal_id}/approve", editor, refusal)?.is(409, "a rejected proposal")?
+    let approved = client.post("$proposals/${kept.proposal_id}/approve", editor, consent)?
+    approved.is(200, "an approval")?
+    require(said(approved, "id") == "agent-${kept.proposal_id}", "the approval creates its draft")?
+    client.post("$proposals/${kept.proposal_id}/approve", editor, consent)?.equals(approved.text)?
+    client.post("$proposals/${kept.proposal_id}/approve", token(seed.tenant, "second", FULL), consent)?.is(409, "a second approver")?
+}
+
+priv fn agents_cannot_approve(pool: sql.pg.Pool) needs { Links, dv.dataviz_server.Host } fails { Failed } {
+    let seed = seed_canonical()?
+    grant_role(seed, "agent:bot", "owner")?
+    let saved = save_proposal(seed)?
+    let limits = dv.service_query.DuckDBLimits.for_machine(dv.service_query.Machine.current())
+    let options = dv.service_query.SnapshotOptions {}
+    provide { std.Log.Null, dv.service_query.ObjectBackend.Memory, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(limits, ".cache/duckdb_workers"), dv.service_query.ForecastRunner.Unavailable, dv.service_query.SnapshotCache.Memory, dv.dataviz_server.VersionCache.Memory, dv.dataviz_server.ProposalRepository.Postgres(pool, options) } {
+        let agent = try dv.service_http.ProposalRepository.approve_proposal(person(seed.tenant, "agent:bot"), seed.project, saved.proposal_id, value("{}"))
+        require(agent is .Err(problem) && problem.status == 409 && problem.message == "Agent principals cannot approve proposals.", "an agent is refused")?
+        let unclear = try dv.service_http.ProposalRepository.approve_proposal(person(seed.tenant, "ana"), seed.project, saved.proposal_id, value("{\"confirm_high_cost\":1}"))
+        require(unclear is .Err(problem) && problem.status == 400 && problem.code == "INVALID_PROPOSAL_DECISION", "a confirmation is a boolean")?
+    }
+}

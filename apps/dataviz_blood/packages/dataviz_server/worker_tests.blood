@@ -1,0 +1,309 @@
+namespace dv.dataviz_server
+
+priv fn json(content: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(content)? }
+
+priv fn sample() -> SourceCompilation fails { std.json.Bad } {
+    SourceCompilation {
+        semantic_model: json("""
+        {"entities": [{"name": "Sales", "fields": [{"name": "Region"}]}], "metrics": [{"name": "Total"}],
+         "provenance": {"origin": "tableau"}, "security": {"rules": [{"name": "rls"}]},
+         "filters": [
+           {"name": "Main::Overview::filter_0", "applies_to": ["visual:Main::Overview"]},
+           {"name": "Detail::filter_0", "applies_to": ["visual:Detail"]},
+           {"name": "mixed", "applies_to": ["visual:Detail", "visual:Main::Overview"]},
+           {"name": "global", "applies_to": []},
+           {"name": "entity", "applies_to": ["entity:Sales"]}]}
+        """)?,
+        capability_report: json("{\"capabilities\": []}")?,
+        presentation_ir: json("""
+        {"doc_id": "Book", "pages": [
+           {"page_id": "Main", "name": "Main", "display_name": "Main", "visuals": [{"visual_id": "Main::Overview"}, {"visual_id": "Main::slicer"}]},
+           {"page_id": "Résumé", "name": "Résumé", "display_name": "Résumé", "visuals": [{"visual_id": "Résumé"}]},
+           {"page_id": "Straße", "name": "Straße", "display_name": "Straße", "visuals": [{"visual_id": "Straße"}]},
+           {"page_id": "Detail", "name": "Detail", "display_name": "Detail", "visuals": [{"visual_id": "Detail"}]}]}
+        """)?,
+        interaction_ir: json("""
+        {"doc_id": "Book",
+         "global_filters": [
+           {"filter_id": "everywhere", "target_visual_ids": []},
+           {"filter_id": "detail-only", "target_visual_ids": ["Detail"]},
+           {"filter_id": "split", "target_visual_ids": ["Detail", "Main::Overview"]}],
+         "pages": [
+           {"page_id": "Main",
+            "selections": [{"selection_id": "keep", "source_visual_id": "Main::Overview"}, {"selection_id": "drop", "source_visual_id": "Detail"}],
+            "filters": [
+              {"filter_id": "page", "scope": "page", "target_visual_ids": []},
+              {"filter_id": "slicer", "scope": "page", "target_visual_ids": ["Main::Overview", "Detail"]},
+              {"filter_id": "remote", "scope": "page", "target_visual_ids": ["Detail"]}],
+            "cross_filters": [
+              {"rule_id": "local", "source_visual_id": "Main::Overview", "target_visual_ids": ["Main::slicer", "Detail"]},
+              {"rule_id": "outbound", "source_visual_id": "Main::Overview", "target_visual_ids": ["Detail"]},
+              {"rule_id": "inbound", "source_visual_id": "Detail", "target_visual_ids": ["Main::Overview"]}],
+            "drills": [
+              {"drill_id": "d1", "target_visual_id": "Main::Overview", "drill_through_page_id": "Detail"},
+              {"drill_id": "d2", "target_visual_id": "Main::Overview", "drill_through_page_id": "Main"},
+              {"drill_id": "d3", "target_visual_id": "Detail", "drill_through_page_id": null}],
+            "tooltips": [
+              {"tooltip_id": "t1", "source_visual_id": "Main::Overview", "target_page_id": "Detail"},
+              {"tooltip_id": "t2", "source_visual_id": "Detail", "target_page_id": null}],
+            "navigations": [
+              {"action_id": "n1", "trigger_source_id": "Main::Overview", "target_page_id": "Detail"},
+              {"action_id": "n2", "trigger_source_id": "Main::Overview", "target_page_id": "Main"},
+              {"action_id": "n3", "trigger_source_id": "Main::Overview", "target_page_id": null, "target_url": "example.test"}]},
+           {"page_id": "Résumé", "selections": []},
+           {"page_id": "Straße", "selections": []},
+           {"page_id": "Detail", "selections": []}]}
+        """)?,
+        render_plan: json("""
+        {"visuals": [
+           {"name": "Main::Overview", "page": "Main"}, {"name": "Main::slicer", "page": "Main"}, {"name": "Résumé", "page": "Résumé"},
+           {"name": "Straße", "page": "Straße"}, {"name": "Detail", "page": "Detail"}],
+         "interactions": [
+           {"name": "a", "source": "Main::slicer", "target": "Main::Overview", "kind": "filter"},
+           {"name": "b", "source": "Main::slicer", "target": "Detail", "kind": "filter"},
+           {"name": "c", "source": "Detail", "target": "Main::Overview", "kind": "highlight"},
+           {"name": "d", "source": "Main::Overview", "target": "Main", "kind": "page_navigation"},
+           {"name": "e", "source": "Main::Overview", "target": "Detail", "kind": "page_navigation"}],
+         "metadata": {
+           "navigation_contracts": [{"navigation_id": "nav-main", "page_id": "Main"}, {"navigation_id": "nav-detail", "page_id": "Detail"}],
+           "source_counts": {"dashboards": 1}}}
+        """)?,
+    }
+}
+
+priv fn ids(value: std.json.Value, list: str, key: str) -> str { std.text.join([text(entry, key) for entry in items(value, list)], ",") }
+
+priv fn selected(pages: Vec<str>) -> SourceCompilation fails { std.json.Bad, dv.service_core.ServiceError } {
+    let compilation = sample()?
+    filter_compilation(mut compilation, pages)?
+    compilation
+}
+
+test "selected pages keep their source order without duplicates" {
+    let found = selected(["Detail", "main", "DETAIL", " Main "])?
+    assert ids(found.presentation_ir, "pages", "page_id") == "Main,Detail"
+    assert ids(found.interaction_ir, "pages", "page_id") == "Main,Detail"
+    assert ids(found.render_plan, "visuals", "name") == "Main::Overview,Main::slicer,Detail"
+}
+
+test "page names match with case folding and trimming" {
+    let found = selected(["  STRASSE\u{3000}", "\tRÉSUMÉ\n"])?
+    assert ids(found.presentation_ir, "pages", "page_id") == "Résumé,Straße"
+    assert ids(found.render_plan, "visuals", "name") == "Résumé,Straße"
+    let partial = selected(["Missing", "Detail"])?
+    assert ids(partial.presentation_ir, "pages", "page_id") == "Detail" && ids(partial.render_plan, "visuals", "name") == "Detail"
+}
+
+test "a story name selects every point and a caption only its own" {
+    let cases: Vec<(str, str)> = [("tale", "Tale::point_1,Tale::point_2"), ("End", "Tale::point_2")]
+    for (name, expected) in cases {
+        let compilation = sample()?
+        compilation.presentation_ir = json("""
+        {"pages": [{"page_id": "Main", "name": "Main", "display_name": "Main"},
+          {"page_id": "Tale::point_1", "name": "Tale::point_1", "display_name": "Start", "visuals": []},
+          {"page_id": "Tale::point_2", "name": "Tale::point_2", "display_name": "End", "visuals": []}]}
+        """)?
+        filter_compilation(mut compilation, [name.clone()])?
+        assert ids(compilation.presentation_ir, "pages", "page_id") == expected
+    }
+}
+
+test "references to other pages are dropped" {
+    let found = selected(["Main"])?
+    let page = items(found.interaction_ir, "pages")[0].clone()
+    assert ids(page, "selections", "selection_id") == "keep"
+    assert ids(page, "filters", "filter_id") == "page,slicer"
+    assert field(items(page, "filters")[1], "target_visual_ids") == json("[\"Main::Overview\"]")?
+    assert ids(page, "cross_filters", "rule_id") == "local"
+    assert field(items(page, "cross_filters")[0], "target_visual_ids") == json("[\"Main::slicer\"]")?
+    assert ids(page, "drills", "drill_id") == "d1,d2"
+    assert field(items(page, "drills")[0], "drill_through_page_id").is_null()
+    assert text(items(page, "drills")[1], "drill_through_page_id") == "Main"
+    assert ids(page, "tooltips", "tooltip_id") == "t1" && field(items(page, "tooltips")[0], "target_page_id").is_null()
+    assert ids(page, "navigations", "action_id") == "n2,n3"
+    assert ids(found.render_plan, "interactions", "name") == "a,d"
+    let metadata = field(found.render_plan, "metadata")
+    assert ids(metadata, "navigation_contracts", "navigation_id") == "nav-main"
+    assert field(field(metadata, "source_counts"), "dashboards").as_i64() == .Some(1)
+}
+
+test "the semantic model keeps everything outside the dropped visuals" {
+    let before = sample()?
+    let found = selected(["Main"])?
+    assert ids(found.interaction_ir, "global_filters", "filter_id") == "everywhere,split"
+    assert field(items(found.interaction_ir, "global_filters")[1], "target_visual_ids") == json("[\"Main::Overview\"]")?
+    let filters = items(found.semantic_model, "filters")
+    assert ids(found.semantic_model, "filters", "name") == "Main::Overview::filter_0,mixed,global,entity"
+    assert field(filters[1], "applies_to") == json("[\"visual:Main::Overview\"]")?
+    assert field(filters[2], "applies_to") == json("[]")? && field(filters[3], "applies_to") == json("[\"entity:Sales\"]")?
+    for key in ["entities", "metrics", "provenance", "security"] { assert field(found.semantic_model, key) == field(before.semantic_model, key) }
+    assert found.capability_report == before.capability_report
+    assert text(found.presentation_ir, "doc_id") == "Book" && text(found.interaction_ir, "doc_id") == "Book"
+}
+
+test "empty blank and unmatched selections are refused" {
+    let cases: Vec<(Vec<str>, str)> = [
+        ([], "at least one"), (["Main", "   "], "blank"), (["\u{3000}"], "blank"), (["Missing", " Absent "], "Missing, Absent"),
+        (["Missing"], "Main, Résumé, Straße, Detail"),
+    ]
+    for (pages, message) in cases {
+        let compilation = sample()?
+        assert (try filter_compilation(mut compilation, pages)) is .Err(problem) && problem.status == 422
+            && problem.code == "INVALID_MIGRATION_INPUT" && problem.message.contains(message)
+        assert compilation.presentation_ir == sample()?.presentation_ir
+    }
+    let empty = sample()?
+    empty.presentation_ir = json("{\"doc_id\": \"Book\"}")?
+    assert (try filter_compilation(mut empty, ["Main"])) is .Err(problem) && problem.message.contains("(none)")
+}
+
+priv fn opaque(name: str, formula: str) -> str {
+    "{\"name\":\"$name\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"opaque\",\"name\":\"dax\",\"value\":${quoted(formula).encode()},\"children\":[]}}"
+}
+
+priv fn note(name: str) -> str { "measure '$name': DAX not representable in neutral grammar; preserved as opaque DAX" }
+
+test "opaque measures are replaced only when every dependency is known" {
+    let label = "{\"name\":\"Label\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"agg\",\"name\":\"max\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Sales\",\"name\":\"Kind\",\"children\":[]}]}}"
+    let metrics: Vec<str> = [
+        opaque("Total", "SUM(Sales[Amount])"),
+        opaque("Some", "CALCULATE([Total], FILTER(Sales, Sales[Kind] IN {\"a\", \"b\"}))"),
+        opaque("Broken", "UNKNOWN(Sales[Amount])"),
+        opaque("Dependent", "[Broken] + 1"),
+        label,
+        opaque("Shown", "\"Kind: \" & [Label]"),
+        opaque("Again", "[Shown] & \"!\""),
+    ]
+    let model = json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Kind\",\"expression\":null,\"data_type\":\"string\"},{\"name\":\"Amount\",\"expression\":null}]}],\"metrics\":[${std.text.join(metrics, ",")}]}")?
+    let lowered = provide { std.sys.Stdio.Capture } {
+        let answer = provide { ServiceLog.Stderr } { lower_context(model, [note("Some"), note("Broken")], .None) }
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        answer
+    }
+    let kinds = [text(field(metric, "expression"), "kind") for metric in items(lowered.semantic_model, "metrics")]
+    assert kinds == ["agg", "modify", "opaque", "opaque", "agg", "binary", "binary"]
+    assert lowered.notes == [note("Broken")]
+}
+
+priv fn calendar_link(column: str, calendar: str, active: bool) -> str {
+    "{\"from_entity\":\"Sales\",\"from_fields\":[\"$column\"],\"to_entity\":\"$calendar\",\"to_fields\":[\"Date\"],\"active\":$active,\"cardinality\":\"many_to_one\"}"
+}
+
+test "a date column names its only hidden calendar" {
+    let links: Vec<str> = [calendar_link("Ordered", "LocalDateTable_a", true), calendar_link("Shipped", "LocalDateTable_b", false), calendar_link("Paid", "Calendar", true), calendar_link("Due", "LocalDateTable_c", true), calendar_link("Due", "LocalDateTable_d", true)]
+    let found = linked_calendars(json("{\"relationships\":[${std.text.join(links, ",")}]}")?)
+    assert found.len() == 1 && found[0].encode() == "[\"Sales\",\"Ordered\",\"LocalDateTable_a\"]"
+    assert linked_calendars(json("{}")?).is_empty()
+}
+
+test "month names follow the culture of the model" {
+    let today = opaque("Today", "DATE(2014, 1, 28)")
+    let last = opaque("Last Full Month", "\"Last Full Month: \" & FORMAT(EOMONTH([Today], -1), \"yyyy-mmm\")")
+    let model = json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Date\",\"expression\":null,\"data_type\":\"datetime\"}]}],\"metrics\":[$today,$last]}")?
+    let cases: Vec<(Option<str>, str)> = [(.Some("en-US"), "binary"), (.Some("es-ES"), "opaque"), (.None, "opaque")]
+    provide { std.sys.Stdio.Capture } {
+        for (culture, kind) in cases {
+            let lowered = provide { ServiceLog.Stderr } { lower_context(model, [], culture) }
+            assert text(field(items(lowered.semantic_model, "metrics")[1], "expression"), "kind") == kind
+        }
+    }
+}
+
+test "measures lowered one by one are reported" {
+    let model = json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"expression\":null}]}],\"metrics\":[${opaque("Total", "SUM(Sales[Amount])")},${opaque("Broken", "UNKNOWN(Sales[Amount])")}]}")?
+    let metrics = items(model, "metrics")
+    provide { std.sys.Stdio.Capture } {
+        provide { ServiceLog.Stderr } {
+            let found = lowered_expressions(context_request(model, metrics, metrics, typed_fields(model), .None), 3)
+            assert found.len() == 2 && found[0].is_object()
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "{\"event\":\"dax_context_split\",\"level\":\"warn\",\"measures\":3,\"lowered\":1}\n"
+    }
+}
+
+test "a batch answers each formula on its own" {
+    assert compile_batch(DaxBatch { formulas: [], measures: [], references: [] })?.is_empty()
+    let reference = QualifiedReference { table_key: "sales", name_key: "amount", kind: "field_ref", entity: "Sales", name: "Amount", data_type: .None }
+    let found = compile_batch(DaxBatch { formulas: ["SUM(Sales[Amount])", "UNKNOWN(1)"], measures: [], references: [reference] })?
+    assert found.len() == 2 && found[1].is_none()
+    assert found[0] is .Some(expression) && text(expression, "kind") == "agg" && text(expression, "name") == "sum"
+}
+
+priv fn batch_columns(count: u64) -> Vec<QualifiedReference> {
+    [QualifiedReference { table_key: "sales", name_key: "c$i", kind: "field_ref", entity: "Sales", name: "C$i", data_type: .None } for i in 0..count]
+}
+
+test "a model past the entry limit keeps its formulas opaque" {
+    let formulas: Vec<str> = ["SUM(Sales[C0])", "1 + 1"]
+    let full = compile_batch(DaxBatch { formulas: formulas.clone(), measures: [], references: batch_columns(MAX_MODEL_ENTRIES) })?
+    assert full.len() == 2 && full[0].is_some() && full[1].is_some()
+    let over = compile_batch(DaxBatch { formulas: formulas.clone(), measures: [], references: batch_columns(MAX_MODEL_ENTRIES + 1) })?
+    assert over.len() == 2 && over[0].is_none() && over[1].is_none()
+    let measures: Vec<(str, str)> = [("m$i", "M$i") for i in 0..MAX_MODEL_ENTRIES + 1]
+    let named = compile_batch(DaxBatch { formulas, measures, references: batch_columns(1) })?
+    assert named.len() == 2 && named[0].is_none() && named[1].is_none()
+}
+
+priv fn sized_context(count: u64) -> std.json.Value fails { std.json.Bad } {
+    let names: Vec<str> = ["\"M$i\"" for i in 0..count]
+    json("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"M0\",\"text\":\"SUM(Sales[Amount])\"}],\"measures\":[${std.text.join(names, ",")}],\"fields\":[[\"Sales\",\"Amount\"]]}")?
+}
+
+test "a context past the entry limit is not lowered" {
+    let full = sized_context(MAX_MODEL_ENTRIES)?
+    let over = sized_context(MAX_MODEL_ENTRIES + 1)?
+    provide { std.sys.Stdio.Capture } {
+        provide { ServiceLog.Stderr } {
+            let found = lowered_expressions(full, 1)
+            assert found.len() == 1 && found[0].is_object()
+            let refused = lowered_expressions(over, 1)
+            assert refused.len() == 1 && refused[0].is_null()
+        }
+        assert std.sys.Stdio.Capture.stderr_text()? == "{\"event\":\"dax_context_split\",\"level\":\"warn\",\"measures\":1,\"lowered\":0}\n"
+    }
+}
+
+test "a split batch stays within the node budget" {
+    let sum = "1${"+1".repeat(59)}"
+    let formulas: Vec<str> = [sum.clone() for _ in 0..600u64]
+    formulas.push("1")
+    let lowered = compile_batch(DaxBatch { formulas, measures: [], references: [] })?
+    assert lowered.len() == 601
+    let total = 0u64
+    for i in 0..600u64 {
+        assert lowered[i].is_some() == (i < MAX_BATCH_NODES / 119)
+        if lowered[i] is .Some(expression) {
+            assert node_count(expression) == 119
+            total += 119
+        }
+    }
+    assert lowered[600].is_some() && total + 1 <= MAX_BATCH_NODES
+}
+
+test "a rejected formula leaves its siblings lowered" {
+    let formulas: Vec<str> = ["SUM(Sales[C0])", " ".repeat(4194305), "UNKNOWN(1)", "MAX(Sales[C0])"]
+    let lowered = compile_batch(DaxBatch { formulas, measures: [], references: batch_columns(1) })?
+    assert lowered.len() == 4 && lowered[1].is_none() && lowered[2].is_none()
+    assert lowered[0] is .Some(first) && text(first, "name") == "sum"
+    assert lowered[3] is .Some(last) && text(last, "name") == "max"
+}
+
+test "a batch past its deadline is not lowered" {
+    let request = json("{\"protocol\":\"dataviz.dax_lowering.v2\",\"expressions\":[],\"measures\":{},\"references\":[],\"case_folds\":{},\"decimal_digits\":{}}")?
+    let lowered: Vec<Option<std.json.Value>> = []
+    lower_within(request, ["1", "2"], 0, 2, 0, mut lowered)?
+    assert lowered.len() == 2 && lowered[0].is_none() && lowered[1].is_none()
+}
+
+test "a connector failure keeps its kind and hides its cause" {
+    let cases: Vec<(dv.service_connectors.ErrorCategory, u16, str)> = [
+        (.InvalidRequest, 400, "CONNECTOR_INVALID_REQUEST"), (.Unsupported, 400, "CONNECTOR_UNSUPPORTED"), (.Authentication, 401, "CONNECTOR_AUTH_FAILED"),
+        (.Authorization, 403, "ACCESS_DENIED"), (.NotFound, 404, "RESOURCE_NOT_FOUND"), (.Cancelled, 409, "CONNECTOR_CANCELLED"),
+        (.RateLimited, 429, "CONNECTOR_RATE_LIMITED"), (.SourceError, 502, "CONNECTOR_SOURCE_ERROR"), (.Unavailable, 503, "CONNECTOR_UNAVAILABLE"),
+        (.Timeout, 504, "CONNECTOR_TIMEOUT"),
+    ]
+    for (category, status, code) in cases {
+        let found = connector_failure(dv.service_connectors.EnterpriseConnectorError { category, connector_id: "jira", status: .None })
+        assert found.status == status && found.code == code
+    }
+}

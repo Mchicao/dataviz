@@ -1,0 +1,375 @@
+namespace dv.store_platform
+
+priv const LIMB: u64 = 1000000000
+
+pub fn advisory_key(name: str) -> i64 {
+    let digest = std.crypto.sha256(name)
+    let key: u64 = 0
+    for i in 0..8u64 { key = (key << 8) | digest[i].to_u64() }
+    key.to_i64()
+}
+
+pub fn is_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = value.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn is_float(token: str) -> bool {
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'N' || c == 'i' || c == 'I' { return true }
+    }
+    false
+}
+
+pub fn exact_integer(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    if is_float(number.text) { return .None }
+    try std.num.parse_i64(number.text)
+}
+
+priv fn integer_text(token: str) -> str {
+    if token == "-0" { "0" } else { token.clone() }
+}
+
+priv fn finite(token: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64(token)
+    let .Some(value) = parsed else { return .None }
+    if std.f64.is_nan(value) || std.f64.is_infinite(value) { .None } else { .Some(value) }
+}
+
+priv fn stored_float(token: str) -> Option<str> {
+    let .Some(value) = finite(token) else { return .None }
+    if value == 0.0 { return .Some("0.0") }
+    if !token.contains("e") && !token.contains("E") { return .None }
+    let text = dv.pycompat.float_repr(value)
+    let split = text.find("e") ?? text.len()
+    if split == text.len() { return .Some(text) }
+    if text.byte(split + 1) == '-' { return .None }
+    let exponent = std.num.parse_u64(text[split + 2..]) ?? 0
+    let point = text.find(".") ?? split
+    let digits = text[0..point].clone()
+    if point < split { digits.push(text[point + 1..split]) }
+    digits.push(std.text.repeat("0", exponent + point - digits.len()))
+    digits.push(".0")
+    .Some(digits)
+}
+
+pub fn stored_numbers(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { value: number } => {
+            let text = number.text.clone()
+            if is_float(text) { text = stored_float(text) ?? number.text.clone() }
+            .Number { value: std.json.Number { text } }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(stored_numbers(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                out_keys.push(keys.get(i).clone())
+                out_values.push(stored_numbers(values.get(i)))
+            }
+            .Object { keys: out_keys, values: out_values }
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn push_unit(mut out: std.bytes.Bytes, code: u32) {
+    out.push_str("\\u")
+    out.push_str(std.text.fmt_hex_u64(code.to_u64(), 4))
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str, ascii: bool) {
+    out.push_byte('"')
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let c = decoded.c
+        let next = at + decoded.len
+        let plain = c >= 0x20 && c != '"' && c != '\\' && !(ascii && c >= 0x7f)
+        if !plain {
+            out.push_str(text[start..at])
+            start = next
+            if c == '"' {
+                out.push_str("\\\"")
+            } else if c == '\\' {
+                out.push_str("\\\\")
+            } else if c == 8 {
+                out.push_str("\\b")
+            } else if c == '\t' {
+                out.push_str("\\t")
+            } else if c == '\n' {
+                out.push_str("\\n")
+            } else if c == 12 {
+                out.push_str("\\f")
+            } else if c == '\r' {
+                out.push_str("\\r")
+            } else if c < 0x10000 {
+                push_unit(mut out, c)
+            } else {
+                let offset = c - 0x10000
+                push_unit(mut out, 0xd800 + (offset >> 10))
+                push_unit(mut out, 0xdc00 + (offset & 0x3ff))
+            }
+        }
+        at = next
+    }
+    out.push_str(text[start..])
+    out.push_byte('"')
+}
+
+priv struct Slot {
+    key: str
+    index: u64
+}
+
+priv fn sorted_slots(value: std.json.Value) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(Slot { key: keys.get(i).clone(), index: i }) }
+    }
+    out.sort_by(|a: Slot, b: Slot| a.key.cmp(b.key))
+    out
+}
+
+priv fn write_canonical(value: std.json.Value, mut out: std.bytes.Bytes) fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => out.push_str("null")
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" })
+        .Number { value: number } => {
+            if is_float(number.text) {
+                let .Some(parsed) = finite(number.text) else {
+                    fail dv.service_core.ServiceError.bad_request("Out of range float values are not JSON compliant")
+                }
+                out.push_str(dv.pycompat.float_repr(parsed))
+            } else {
+                out.push_str(integer_text(number.text))
+            }
+        }
+        .Str { value: text } => push_escaped(mut out, text, false)
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_canonical(items.get(i), mut out)?
+            }
+            out.push_byte(']')
+        }
+        .Object { values, .. } => {
+            out.push_byte('{')
+            let first = true
+            for slot in sorted_slots(value) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_escaped(mut out, slot.key, false)
+                out.push_byte(':')
+                write_canonical(values.get(slot.index), mut out)?
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn canonical_json(value: std.json.Value) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+    let out = std.bytes.Bytes.new()
+    write_canonical(value, mut out)?
+    out
+}
+
+pub fn canonical_sha256(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    dv.store.sha256_hex(canonical_json(value)?)
+}
+
+pub fn runtime_materialization_token(tenant_id: str, version_id: str, runtime_revision: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    push_escaped(mut out, tenant_id, true)
+    out.push_str(", ")
+    push_escaped(mut out, version_id, true)
+    out.push_str(", ")
+    push_escaped(mut out, runtime_revision, true)
+    out.push_byte(']')
+    dv.store.sha256_hex(out)
+}
+
+priv fn scaled_decimal(mantissa: u64, bits: u64) -> str {
+    let digits: Vec<u64> = []
+    let rest = mantissa
+    while rest > 0 {
+        digits.push(rest % LIMB)
+        rest = rest / LIMB
+    }
+    if digits.is_empty() { return "0" }
+    for _ in 0..bits {
+        let carry: u64 = 0
+        for digit in mut digits {
+            let doubled = digit * 2 + carry
+            digit = doubled % LIMB
+            carry = doubled / LIMB
+        }
+        if carry > 0 { digits.push(carry) }
+    }
+    let text = ""
+    let index = digits.len()
+    while index > 0 {
+        index -= 1
+        let part = std.text.show(digits[index])
+        if !text.is_empty() { text.push(std.text.repeat("0", 9 - part.len())) }
+        text.push(part)
+    }
+    text
+}
+
+priv struct Ratio {
+    numerator: str
+    denominator: str
+}
+
+priv fn integer_ratio(value: f64) -> Ratio {
+    if value == 0.0 { return Ratio { numerator: "0", denominator: "1" } }
+    let bits = value.to_bits() & 0x7fffffffffffffff
+    let raw = (bits >> 52).to_i64()
+    let fraction = bits & 0xfffffffffffff
+    let mantissa = if raw == 0 { fraction } else { fraction | 0x10000000000000 }
+    let exponent: i64 = if raw == 0 { -1074 } else { raw - 1075 }
+    while mantissa % 2 == 0 {
+        mantissa = mantissa / 2
+        exponent += 1
+    }
+    let numerator = if value < 0.0 { "-" } else { "" }
+    if exponent >= 0 {
+        numerator.push(scaled_decimal(mantissa, exponent.to_u64()))
+        Ratio { numerator, denominator: "1" }
+    } else {
+        numerator.push_u64(mantissa)
+        Ratio { numerator, denominator: scaled_decimal(1, (0 - exponent).to_u64()) }
+    }
+}
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+priv fn tagged(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => json_list([json_text("null")])
+        .Str { value: text } => json_list([json_text("string"), json_text(text)])
+        .Bool { value: flag } => json_list([json_text("number"), json_text(if flag { "1" } else { "0" }), json_text("1")])
+        .Number { value: number } => {
+            if !is_float(number.text) {
+                return json_list([json_text("number"), json_text(integer_text(number.text)), json_text("1")])
+            }
+            let .Some(parsed) = finite(number.text) else {
+                fail dv.service_core.ServiceError.bad_request("Job input fingerprint requires finite JSON numbers")
+            }
+            let ratio = integer_ratio(parsed)
+            json_list([json_text("number"), json_text(ratio.numerator), json_text(ratio.denominator)])
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(tagged(items.get(i))?) }
+            json_list([json_text("array"), json_list(move out)])
+        }
+        .Object { values, .. } => {
+            let out: Vec<std.json.Value> = []
+            for slot in sorted_slots(value) {
+                out.push(json_list([json_text(slot.key), tagged(values.get(slot.index))?]))
+            }
+            json_list([json_text("object"), json_list(move out)])
+        }
+    }
+}
+
+pub fn job_input_sha256(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    canonical_sha256(json_list([json_text("dataviz.job-input.v1"), tagged(value)?]))?
+}
+
+priv fn is_integer_text(text: str) -> bool { !dv.pycompat.is_float_text(text) }
+
+priv fn normalized_integer(text: str) -> str {
+    if !text.starts_with("-") { return text.clone() }
+    for i in 1..text.len() {
+        if text.byte(i) != '0' { return text.clone() }
+    }
+    text[1..].clone()
+}
+
+priv fn integral_float_text(text: str) -> Option<str> {
+    let .Some(value) = finite(text) else { return .None }
+    let ratio = integer_ratio(value)
+    if ratio.denominator == "1" { .Some(ratio.numerator.clone()) } else { .None }
+}
+
+priv fn python_numbers_equal(left: str, right: str) -> bool {
+    let whole_left = is_integer_text(left)
+    let whole_right = is_integer_text(right)
+    if whole_left && whole_right { return normalized_integer(left) == normalized_integer(right) }
+    if !whole_left && !whole_right {
+        let a: Option<f64> = try std.num.parse_f64(left)
+        let b: Option<f64> = try std.num.parse_f64(right)
+        return a is .Some(x) && b is .Some(y) && x == y
+    }
+    let whole = if whole_left { left } else { right }
+    let real = if whole_left { right } else { left }
+    integral_float_text(real) is .Some(text) && text == normalized_integer(whole)
+}
+
+priv fn flag_digit(flag: bool) -> str { if flag { "1" } else { "0" } }
+
+priv fn python_values_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => right is .Null
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b
+            .Number { value: b } => python_numbers_equal(flag_digit(a), b.text)
+            _ => false
+        }
+        .Number { value: a } => match right {
+            .Number { value: b } => python_numbers_equal(a.text, b.text)
+            .Bool { value: b } => python_numbers_equal(a.text, flag_digit(b))
+            _ => false
+        }
+        .Str { value: a } => right is .Str { value: b } && a == b
+        .List { items: a } => {
+            let .List { items: b } = right else { return false }
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !python_values_equal(a.get(i), b.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !right.is_object() || left.len() != right.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = right.get_view(keys.get(i)) else { return false }
+                if !python_values_equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn stored_json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: std.u64.MAX, max_string: std.u64.MAX, max_number_len: std.u64.MAX }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    try { dv.json.parse_with(text, limits, policy)? } catch {
+        _ => fail dv.service_core.ServiceError.internal("stored JSON could not be read")
+    }
+}

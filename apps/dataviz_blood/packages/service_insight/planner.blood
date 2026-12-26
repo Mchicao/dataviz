@@ -1,0 +1,93 @@
+namespace dv.service_insight
+
+pub struct QueryPolicy {
+    pub allowed_datasources: Vec<str> = []
+    pub allowed_fields: Vec<str> = []
+    pub denied_fields: Vec<str> = []
+    pub max_limit: Option<u64> = .Some(1000)
+    pub default_limit: Option<u64> = .Some(1000)
+    pub require_non_empty_select: bool = true
+    pub reject_raw_expressions: bool = true
+}
+
+pub struct PlannedQuery {
+    pub query: QuerySpec
+    pub applied: Vec<str>
+}
+
+priv fn violation(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 400, "POLICY_VIOLATION") }
+
+pub fn QueryPolicy.validate(policy: QueryPolicy) fails { dv.service_core.ServiceError } {
+    for name in policy.allowed_fields {
+        if policy.denied_fields.contains(name) { fail bad_request("fields cannot be both allowed and denied") }
+    }
+    if policy.default_limit is .Some(default_limit) && policy.max_limit is .Some(max_limit) && default_limit > max_limit {
+        fail bad_request("default_limit cannot exceed max_limit")
+    }
+}
+
+pub fn QueryPolicy.to_value(policy: QueryPolicy) -> std.json.Value {
+    let out = Record.new()
+    out.put("allowed_datasources", text_list(sorted_set(policy.allowed_datasources)))
+    out.put("allowed_fields", text_list(sorted_set(policy.allowed_fields)))
+    out.put("denied_fields", text_list(sorted_set(policy.denied_fields)))
+    out.put("max_limit", optional_count(policy.max_limit))
+    out.put("default_limit", optional_count(policy.default_limit))
+    out.put("require_non_empty_select", flag_value(policy.require_non_empty_select))
+    out.put("reject_raw_expressions", flag_value(policy.reject_raw_expressions))
+    out.finish()
+}
+
+priv struct Unavailable {
+    denied: Option<str>
+    missing: Option<str>
+}
+
+priv fn inspect(expression: QueryExpression, policy: QueryPolicy, mut out: Unavailable) {
+    if expression.kind == "field_ref" {
+        if out.denied.is_none() && policy.denied_fields.contains(expression.name) { out.denied = .Some(expression.name.clone()) }
+        if out.missing.is_none() && !policy.allowed_fields.is_empty() && !policy.allowed_fields.contains(expression.name) {
+            out.missing = .Some(expression.name.clone())
+        }
+    }
+    for child in expression.children { inspect(child, policy, mut out) }
+}
+
+priv fn check_fields(policy: QueryPolicy, query: QuerySpec) fails { dv.service_core.ServiceError } {
+    if policy.allowed_fields.is_empty() && policy.denied_fields.is_empty() { return () }
+    let found = Unavailable { denied: .None, missing: .None }
+    for item in query.select { inspect(item.expression, policy, mut found) }
+    for predicate in query.filters { inspect(predicate.expression, policy, mut found) }
+    for predicate in query.selections { inspect(predicate.expression, policy, mut found) }
+    for group in query.group_by { inspect(group, policy, mut found) }
+    if found.denied is .Some(name) { fail violation("field ${dv.json.debug_quoted(name)} is not available for queries") }
+    if found.missing is .Some(name) { fail violation("field ${dv.json.debug_quoted(name)} is not available for queries") }
+}
+
+pub fn QueryPolicy.plan(policy: QueryPolicy, query: QuerySpec) -> PlannedQuery fails { dv.service_core.ServiceError } {
+    policy.validate()?
+    query.validate()?
+    if !policy.allowed_datasources.is_empty() && !policy.allowed_datasources.contains(query.from_datasource) {
+        let count = sorted_set(policy.allowed_datasources).len()
+        fail violation("datasource ${dv.json.debug_quoted(query.from_datasource)} not in policy allowlist ($count allowed)")
+    }
+    check_fields(policy, query)?
+    if policy.require_non_empty_select && query.select.is_empty() {
+        fail violation("policy requires an explicit select list (SELECT * is not allowed)")
+    }
+    if query.select.is_empty() && (!policy.allowed_fields.is_empty() || !policy.denied_fields.is_empty()) {
+        fail violation("field policy requires an explicit select list (SELECT * is not allowed)")
+    }
+    let applied: Vec<str> = []
+    let rewritten = query.clone()
+    if query.limit is .Some(limit) {
+        if policy.max_limit is .Some(max_limit) && limit > max_limit {
+            rewritten.limit = .Some(max_limit)
+            applied.push("limit clamped: $limit -> $max_limit")
+        }
+    } else if policy.default_limit is .Some(default_limit) {
+        rewritten.limit = .Some(default_limit)
+        applied.push("default_limit applied: $default_limit")
+    }
+    PlannedQuery { query: rewritten, applied }
+}

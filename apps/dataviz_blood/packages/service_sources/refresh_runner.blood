@@ -1,0 +1,160 @@
+namespace dv.service_sources
+
+pub struct TabularRefreshRunner {
+    pub atomic_import: bool
+    pub lease_seconds: i64
+}
+
+pub fn TabularRefreshRunner.new(atomic_import: bool) -> TabularRefreshRunner { TabularRefreshRunner { atomic_import, lease_seconds: DEFAULT_LEASE_SECONDS } }
+
+pub fn TabularRefreshRunner.run_once(runner: TabularRefreshRunner, tenant_id: str) -> Option<TabularRefreshRun>
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, PrincipalResolver, TabularImportExecutor, std.sys.Clock, std.sys.Random, sql.Db, std.Log } fails { dv.service_core.ServiceError } {
+    let claimed = TabularRefreshRepository.claim_run(tenant_id, dv.service_core.Moment.now(), runner.lease_seconds)?
+    let .Some(claim) = claimed else { return .None }
+    let outcome: Result<(), dv.service_core.ServiceError> = try execute_claim(runner, tenant_id, claim)
+    if outcome is .Err(problem) {
+        dv.store_platform.log_internal(problem)
+        std.Log.error("tabular_refresh_run_failed", [.Str("tenant_id", tenant_id), .Str("run_id", claim.run.id), .Str("code", problem.code)])
+    }
+    TabularRefreshRepository.get_run(tenant_id, claim.run.id)?
+}
+
+priv fn fail_claim(tenant_id: str, claim: ClaimedRun, failure: RunFailure) needs { TabularRefreshRepository, std.sys.Random, std.Log } {
+    let cancelled: Result<bool, dv.service_core.ServiceError> = try TabularRefreshRepository.cancel_claimed_run(tenant_id, claim.run.id, claim.token, failure.now)
+    if cancelled is .Ok(done) && done { return }
+    if cancelled is .Err(problem) { dv.store_platform.log_internal(problem) }
+    let recorded: Result<bool, dv.service_core.ServiceError> = try TabularRefreshRepository.fail_run(tenant_id, claim.run.id, claim.token, failure)
+    if recorded is .Ok(stored) && stored { return }
+    if recorded is .Err(problem) { dv.store_platform.log_internal(problem) }
+    std.Log.warn("tabular_refresh_lease_lost", [.Str("tenant_id", tenant_id), .Str("run_id", claim.run.id), .Str("code", failure.code)])
+}
+
+priv fn failure_of(code: str, message: str, retryable: bool, now: dv.service_core.Moment) -> RunFailure {
+    RunFailure { code: code.clone(), message: message.clone(), retryable, now }
+}
+
+priv fn execute_claim(runner: TabularRefreshRunner, tenant_id: str, claim: ClaimedRun)
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, PrincipalResolver, TabularImportExecutor, std.sys.Clock, std.sys.Random, sql.Db, std.Log } fails { dv.service_core.ServiceError } {
+    let now = dv.service_core.Moment.now()
+    let found = TabularRefreshRepository.get_schedule(tenant_id, claim.run.schedule_id)?
+    let current = if found is .Some(known) { known.enabled && known.generation == claim.run.generation } else { false }
+    let .Some(schedule) = found else {
+        let _ = TabularRefreshRepository.cancel_claimed_run(tenant_id, claim.run.id, claim.token, now)?
+        return
+    }
+    if !current {
+        let _ = TabularRefreshRepository.cancel_claimed_run(tenant_id, claim.run.id, claim.token, now)?
+        return
+    }
+    let outcome: Result<Option<RefreshImportOutcome>, dv.service_core.ServiceError> = try import_claim(runner, tenant_id, claim, schedule, now)
+    match outcome {
+        .Ok(imported) => {
+            let .Some(result) = imported else { return }
+            if !runner.atomic_import { complete_claim(tenant_id, claim, result)? }
+        }
+        .Err(problem) => settle_failure(tenant_id, claim, problem),
+    }
+}
+
+priv fn complete_claim(tenant_id: str, claim: ClaimedRun, result: RefreshImportOutcome) needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    let now = dv.service_core.Moment.now()
+    if result.version.id.is_empty() {
+        fail_claim(tenant_id, claim, failure_of("TABULAR_REFRESH_INTERNAL", "The import result did not expose a version identity.", true, now))
+        return
+    }
+    if !TabularRefreshRepository.complete_run(tenant_id, claim.run.id, claim.token, now, result.version.id, rows_param(result.source_rows))? {
+        std.Log.warn("tabular_refresh_commit_lease_lost", [.Str("tenant_id", tenant_id), .Str("run_id", claim.run.id), .Str("version_id", result.version.id)])
+    }
+}
+
+priv fn settle_failure(tenant_id: str, claim: ClaimedRun, problem: dv.service_core.ServiceError) needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random, std.Log } {
+    let now = dv.service_core.Moment.now()
+    dv.store_platform.log_internal(problem)
+    if problem.code == "TABULAR_BUDGET_EXCEEDED" {
+        let state: Result<LeaseState, dv.service_core.ServiceError> = try TabularRefreshRepository.lease_state(tenant_id, claim.run.id, claim.token, now, false)
+        if state is .Ok(lease) && !lease.inactive {
+            fail_claim(tenant_id, claim, failure_of("TABULAR_REFRESH_BUDGET", "Source extraction exceeded its budgets.", true, now))
+        } else {
+            if state is .Err(cause) { dv.store_platform.log_internal(cause) }
+            if (try TabularRefreshRepository.cancel_claimed_run(tenant_id, claim.run.id, claim.token, now)) is .Err(cause) { dv.store_platform.log_internal(cause) }
+        }
+        return
+    }
+    if problem.code == "BAD_REQUEST" {
+        fail_claim(tenant_id, claim, failure_of("TABULAR_REFRESH_SOURCE_INVALID", "Configured source schema or binding is invalid for refresh.", false, now))
+        return
+    }
+    fail_claim(tenant_id, claim, failure_of(problem.code, problem.message, !is_non_retryable(problem.code), now))
+}
+
+priv fn needs_renewal(remaining_seconds: f64, lease_seconds: i64) -> bool { remaining_seconds <= lease_seconds.to_f64() * (1.0 - HEARTBEAT_RENEW_THRESHOLD) }
+
+priv fn keep_claim(runner: TabularRefreshRunner, tenant_id: str, claim: ClaimedRun) needs { TabularRefreshRepository, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = TabularRefreshRepository.lease_state(tenant_id, claim.run.id, claim.token, dv.service_core.Moment.now(), !runner.atomic_import)?
+    if lease.inactive { fail extraction_cancelled() }
+    let .Some(expires) = lease.expires_at else { return }
+    let now = dv.service_core.Moment.now()
+    if !needs_renewal((nanos_between(expires, now) / SECOND_NS).to_f64(), runner.lease_seconds) { return }
+    if !TabularRefreshRepository.heartbeat_run(tenant_id, claim.run.id, claim.token, now, runner.lease_seconds)? { fail extraction_cancelled() }
+}
+
+priv fn authorize_claim(runner: TabularRefreshRunner, tenant_id: str, claim: ClaimedRun, schedule: TabularRefreshSchedule)
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, PrincipalResolver, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let current = PrincipalResolver.resolve(tenant_id, schedule.principal_id)?
+    authorize_tabular_refresh(current, claim.run.project_id, dv.service_core.Moment.now())?
+    let profile = SourceDirectory.resolve(tenant_id, claim.run.project_id, current.id, schedule.profile_id)?
+    if profile.source_id()? != schedule.expected_source_id { fail access_denied("Configured source identity changed during refresh.") }
+    let lease = TabularRefreshRepository.lease_state(tenant_id, claim.run.id, claim.token, dv.service_core.Moment.now(), !runner.atomic_import)?
+    if lease.inactive { fail extraction_cancelled() }
+}
+
+priv fn claim_cancelled(runner: TabularRefreshRunner, tenant_id: str, claim: ClaimedRun) -> bool needs { TabularRefreshRepository, std.sys.Clock, std.sys.Random, std.Log } {
+    let now = dv.service_core.Moment.now()
+    let state: Result<LeaseState, dv.service_core.ServiceError> = try TabularRefreshRepository.lease_state(tenant_id, claim.run.id, claim.token, now, false)
+    if state is .Err(problem) { dv.store_platform.log_internal(problem) }
+    let .Ok(lease) = state else { return true }
+    if lease.inactive { return true }
+    let .Some(expires) = lease.expires_at else { return true }
+    if !needs_renewal((nanos_between(expires, now) / 1000000).to_f64() / 1000.0, runner.lease_seconds) { return false }
+    let renewed: Result<bool, dv.service_core.ServiceError> = try TabularRefreshRepository.heartbeat_run(tenant_id, claim.run.id, claim.token, now, runner.lease_seconds)
+    if renewed is .Err(problem) { dv.store_platform.log_internal(problem) }
+    let .Ok(alive) = renewed else { return true }
+    !alive
+}
+
+priv fn import_claim(runner: TabularRefreshRunner, tenant_id: str, claim: ClaimedRun, schedule: TabularRefreshSchedule, now: dv.service_core.Moment) -> Option<RefreshImportOutcome>
+    needs { TabularRefreshRepository, SourceDirectory, Authorizer, PrincipalResolver, TabularImportExecutor, std.sys.Clock, std.sys.Random, sql.Db, std.Log } fails { dv.service_core.ServiceError } {
+    let principal = PrincipalResolver.resolve(tenant_id, schedule.principal_id)?
+    if principal.tenant_id != tenant_id || principal.id != schedule.principal_id { fail access_denied("Refresh identity does not match the schedule.") }
+    authorize_tabular_refresh(principal, claim.run.project_id, dv.service_core.Moment.now())?
+    let profile = SourceDirectory.resolve(tenant_id, claim.run.project_id, principal.id, schedule.profile_id)?
+    if profile.source_id()? != schedule.expected_source_id {
+        fail_claim(tenant_id, claim, failure_of("TABULAR_REFRESH_PROFILE_CHANGED", "Configured source identity changed; review and recreate the schedule.", false, now))
+        return .None
+    }
+    keep_claim(runner, tenant_id, claim)?
+    let idempotency_key = import_idempotency_key(claim.run.id)?
+    let .Some(base) = TabularRefreshRepository.import_base(tenant_id, claim.run.project_id, idempotency_key)? else {
+        fail_claim(tenant_id, claim, failure_of("TABULAR_REFRESH_NO_PROJECT_HEAD", "Project has no version head to refresh from.", false, now))
+        return .None
+    }
+    let call = RefreshImportCall {
+        tenant_id: tenant_id.clone(),
+        project_id: claim.run.project_id.clone(),
+        profile_id: schedule.profile_id.clone(),
+        mode: "refresh",
+        principal_id: schedule.principal_id.clone(),
+        base_version: base.version,
+        base_checksum: base.checksum.clone(),
+        idempotency_key,
+    }
+    let result = TabularImportExecutor.execute_import(
+        call,
+        || -> Result<(), dv.service_core.ServiceError> { try authorize_claim(runner, tenant_id, claim, schedule) },
+        || -> bool { claim_cancelled(runner, tenant_id, claim) },
+        |tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
+            try { if runner.atomic_import { finalize_refresh_import(tx, claim.run, claim.token, version, rows)? } }
+        },
+    )?
+    .Some(result)
+}

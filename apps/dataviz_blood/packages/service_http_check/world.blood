@@ -1,0 +1,447 @@
+namespace dv.service_http_check
+
+pub struct LinkRow {
+    link: dv.service_core.UploadLink
+    digest: str
+    claim: str
+}
+
+priv fn usable(row: LinkRow, now: i64) -> bool { row.link.state != "completed" && row.link.expires_at.at.ns > now }
+
+priv fn owned(row: LinkRow, claim: dv.service_http.LinkClaim) -> bool {
+    row.link.tenant_id == claim.tenant_id && row.link.id == claim.link_id && row.claim == claim.claim_id && row.link.state != "completed"
+}
+
+priv fn shown(row: LinkRow, now: i64) -> dv.service_core.UploadLink {
+    let link = row.link.clone()
+    if link.state != "completed" {
+        link.state = if !row.claim.is_empty() { "uploading" } else if usable(row, now) { "open" } else { "expired" }
+    }
+    link
+}
+
+pub struct Seen {
+    links: Vec<LinkRow>
+    offline: bool
+    exhausted: bool
+    quota: Vec<u64>
+    checks: u64
+    deny_at: u64
+    grant_reads: u64
+    revoke_at: u64
+    batches: Vec<Vec<std.json.Value>>
+    outcomes: Option<Vec<Result<std.json.Value, dv.service_core.ServiceError>>>
+    single: u64
+    abandoned: u64
+    writes: u64
+    cancelled: bool
+    stored: Vec<(str, str)>
+    motion_status: str
+    violations: Vec<str>
+}
+
+priv fn fresh() -> Seen {
+    Seen {
+        links: [],
+        offline: false,
+        exhausted: false,
+        quota: [],
+        checks: 0,
+        deny_at: 0,
+        grant_reads: 0,
+        revoke_at: 0,
+        batches: [],
+        outcomes: .None,
+        single: 0,
+        abandoned: 0,
+        writes: 0,
+        cancelled: false,
+        stored: [],
+        motion_status: "prepared",
+        violations: [],
+    }
+}
+
+@derive(Copy)
+pub struct Wiring {
+    planner: bool = false
+    uploads: bool = false
+    knowledge: bool = false
+    refresh: bool = false
+    families: bool = false
+    insight: bool = false
+    patient: bool = false
+}
+
+pub shareable service World {
+    fn begin(choice: Wiring);
+    fn wiring() -> Wiring;
+    fn edit(change: |mut Seen| -> ());
+    fn seen() -> Seen;
+}
+
+pub layer World.Memory: World {
+    let state: std.sync.Mutex<Seen> = std.sync.Mutex.new(fresh())
+    let choices: std.sync.Mutex<Wiring> = std.sync.Mutex.new(Wiring {})
+
+    fn begin(choice: Wiring) {
+        state.with({ mut held => { held = fresh() } })
+        choices.with({ mut held => { held = choice } })
+    }
+    fn wiring() -> Wiring {
+        let copy = Wiring {}
+        choices.with({ mut held => { copy = held } })
+        copy
+    }
+    fn edit(change: |mut Seen| -> ()) { state.with({ mut held => change(mut held) }) }
+    fn seen() -> Seen {
+        let copy = fresh()
+        state.with({ mut held => { copy = held.clone() } })
+        copy
+    }
+}
+
+priv fn expect(holds: bool, what: str) needs { World } {
+    if !holds { World.edit({ mut seen => seen.violations.push(what.clone()) }) }
+}
+
+priv fn value(text: str) -> std.json.Value { (try dv.json.parse(std.bytes.of_str(text), dv.json.Limits { max_depth: 32, max_nodes: 1000000, max_string: 67108864, max_number_len: 64 })).ok() ?? .Null }
+
+priv fn dataset(index: u64) -> std.json.Value { value("{\"name\":\"orders__result\",\"columns\":[\"total\"],\"rows\":[{\"total\":$index}]}") }
+
+pub layer TokenVerifier.Fake: dv.service_http.TokenVerifier needs { std.sys.Clock } {
+    fn verify(token: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } {
+        let scope: dv.service_core.Scope = match token {
+            "reader" | "expired" | "foreign" => .Read,
+            "writer" => .Write,
+            "runner" => .Run,
+            "admin" => .Admin,
+            _ => fail dv.service_http.token_error(),
+        }
+        let hour: i64 = if token == "expired" { -3600000000000 } else { 3600000000000 }
+        dv.service_core.Principal {
+            id: "user-1",
+            tenant_id: if token == "foreign" { "other" } else { "tenant-alpha" },
+            issuer: "https://auth.dataviz.test",
+            audiences: ["dataviz-api"],
+            scopes: [scope],
+            roles: ["owner"],
+            email: .None,
+            expires_at: std.time.Timestamp { ns: std.time.wall_ns() + hour },
+        }
+    }
+}
+
+pub layer AuthorizationRepository.Fake: dv.service_http.AuthorizationRepository needs { World } {
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        let revoked = false
+        World.edit({ mut seen =>
+            seen.grant_reads += 1
+            revoked = seen.revoke_at == seen.grant_reads
+        })
+        if tenant_id != "tenant-alpha" || principal_id != "user-1" || organization_id != tenant_id || revoked { return dv.service_http.Grants.none() }
+        match project_id ?? "" {
+            "p1" => dv.service_http.Grants { roles: ["editor"], permissions: [] },
+            "p2" => dv.service_http.Grants { roles: ["viewer"], permissions: [] },
+            "p3" => dv.service_http.Grants { roles: ["owner"], permissions: [] },
+            _ => dv.service_http.Grants.none(),
+        }
+    }
+}
+
+priv fn job(tenant: str) -> dv.service_http.Job needs { World, std.sys.Clock } {
+    dv.service_http.Job {
+        id: "job-1",
+        tenant_id: tenant.clone(),
+        project_id: "p1",
+        version_id: "v1",
+        job_type: "POWER_BI_IMPORT",
+        status: if World.seen().cancelled { .Cancelled } else { .Pending },
+        idempotency_key: "once",
+        created_at: std.time.Timestamp { ns: std.time.wall_ns() },
+        started_at: .None,
+        completed_at: .None,
+        error_code: .None,
+        error_message: .None,
+    }
+}
+
+priv fn wait_until_abandoned() needs { World, std.sys.Clock, dv.service_core.Callers } {
+    let end = std.sys.Clock.now() + 5000000000
+    while !dv.service_core.Callers.gone(std.tasks.job_id()) {
+        if std.sys.Clock.now() > end { return () }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    World.edit({ mut seen => seen.abandoned += 1 })
+}
+
+pub layer RuntimeStore.Fake: dv.service_http.RuntimeStore needs { World, std.sys.Clock, dv.service_core.Callers } {
+    fn ready() -> bool fails { dv.service_core.ServiceError } {
+        if World.seen().offline { fail dv.service_core.ServiceError.database_busy() }
+        true
+    }
+    fn consume_api_request(tenant_id: str, principal_id: str, units: u64) fails { dv.service_core.ServiceError } {
+        expect(tenant_id == "tenant-alpha" || tenant_id == "other", "quota tenant")
+        World.edit({ mut seen => seen.quota.push(units) })
+        if World.seen().exhausted { fail dv.service_core.ServiceError.new("minute limit", 429, "QUOTA_EXCEEDED") }
+    }
+    fn can_read_version(tenant_id: str, principal_id: str, version_id: str) -> bool fails { dv.service_core.ServiceError } {
+        let refused = false
+        World.edit({ mut seen =>
+            seen.checks += 1
+            refused = seen.deny_at == seen.checks
+        })
+        tenant_id == "tenant-alpha" && principal_id == "user-1" && version_id != "hidden" && !refused
+    }
+    fn can_read_drafts(tenant_id: str, principal_id: str, project_id: str) -> bool fails { dv.service_core.ServiceError } { project_id == "p1" }
+    fn get_project(tenant_id: str, project_id: str) -> dv.service_core.Project fails { dv.service_core.ServiceError } {
+        dv.service_core.Project {
+            id: project_id.clone(),
+            tenant_id: tenant_id.clone(),
+            name: "Project",
+            description: .None,
+            created_at: dv.service_core.Moment.now(),
+        }
+    }
+    fn get_version_image(tenant_id: str, version_id: str, principal: dv.service_core.Principal, digest: str) -> dv.service_http.ImageFile fails { dv.service_core.ServiceError } {
+        expect(tenant_id == principal.tenant_id, "image tenant")
+        if version_id != "v1" || digest != "a".repeat(64) { fail dv.service_core.ServiceError.not_found("Image", digest) }
+        dv.service_http.ImageFile { media_type: "image/svg+xml", bytes: bytes("<svg xmlns=\"http://www.w3.org/2000/svg\"/>") }
+    }
+    fn get_runtime_payload(tenant_id: str, version_id: str, principal: dv.service_core.Principal, page_id: Option<str>, first_page: bool, materialization_token: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(tenant_id == principal.tenant_id, "runtime tenant")
+        let page = page_id ?? ""
+        if page == "missing" { fail dv.service_core.ServiceError.not_found("Runtime page", "missing") }
+        let extra = if first_page || page_id.is_some() {
+            ",\"page_id\":\"${page_id ?? "first"}\",\"materialization_token\":\"${materialization_token ?? "a".repeat(64)}\""
+        } else {
+            ""
+        }
+        value("{\"plan\":{\"visuals\":[]},\"results\":{\"visuals\":{}},\"ignored\":true$extra}")
+    }
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal, materialization_token: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(tenant_id == principal.tenant_id && version_id == "v1", "query target")
+        expect(dv.service_http.text_of(query, "from_datasource") == "orders", "query datasource")
+        World.edit({ mut seen => seen.single += 1 })
+        if World.wiring().patient { wait_until_abandoned() }
+        dataset(0)
+    }
+    fn execute_query_batch(tenant_id: str, version_id: str, queries: Vec<std.json.Value>, principal: dv.service_core.Principal, materialization_token: Option<str>, deliver: (Result<std.json.Value, dv.service_core.ServiceError>) -> bool) fails { dv.service_core.ServiceError } {
+        expect(tenant_id == principal.tenant_id && version_id == "v1", "batch target")
+        World.edit({ mut seen => seen.batches.push(queries.clone()) })
+        let planned = World.seen().outcomes
+        World.edit({ mut seen => { seen.outcomes = .None } })
+        if planned is .Some(rows) {
+            for row in rows {
+                if !deliver(row.clone()) { return () }
+            }
+            return ()
+        }
+        for i in 0..queries.len() {
+            if !deliver(.Ok(dataset(i))) { return () }
+        }
+    }
+    fn create_upload_link(principal: dv.service_core.Principal, project_id: str, source_name: str, token_sha256: str) -> dv.service_core.UploadLink fails { dv.service_core.ServiceError } {
+        let now = std.time.wall_ns()
+        let rows = World.seen().links
+        let open: u64 = 0
+        for row in rows {
+            if usable(row, now) { open += 1 }
+        }
+        if open >= 10 { fail dv.service_core.ServiceError.new("", 429, "UPLOAD_LINKS_LIMIT") }
+        let link = dv.service_core.UploadLink {
+            id: "00000000-0000-4000-8000-0000000000${rows.len() + 10}",
+            tenant_id: principal.tenant_id.clone(),
+            project_id: project_id.clone(),
+            principal_id: principal.id.clone(),
+            issuer: principal.issuer.clone(),
+            source_name: source_name.clone(),
+            expires_at: dv.service_core.Moment { at: std.time.Timestamp { ns: now + 900000000000 } },
+            source_key: .None,
+            size_bytes: .None,
+            state: "open",
+        }
+        World.edit({ mut seen => seen.links.push(LinkRow { link: link.clone(), digest: token_sha256.clone(), claim: "" }) })
+        link
+    }
+    fn upload_link(principal: dv.service_core.Principal, project_id: str, link_id: str) -> Option<dv.service_core.UploadLink> fails { dv.service_core.ServiceError } {
+        for row in World.seen().links {
+            if row.link.id == link_id && row.link.project_id == project_id && row.link.principal_id == principal.id { return .Some(shown(row, std.time.wall_ns())) }
+        }
+        .None
+    }
+    fn usable_upload_link(tenant_id: str, token_sha256: str) -> Option<dv.service_core.UploadLink> fails { dv.service_core.ServiceError } {
+        let now = std.time.wall_ns()
+        for row in World.seen().links {
+            if row.link.tenant_id == tenant_id && row.digest == token_sha256 && usable(row, now) { return .Some(shown(row, now)) }
+        }
+        .None
+    }
+    fn claim_upload_link(claim: dv.service_http.LinkClaim, seconds: i64) -> bool fails { dv.service_core.ServiceError } {
+        let now = std.time.wall_ns()
+        let done = false
+        World.edit({ mut seen =>
+            for i in 0..seen.links.len() {
+                if seen.links[i].link.id == claim.link_id && seen.links[i].claim.is_empty() && usable(seen.links[i], now) {
+                    seen.links[i].claim = claim.claim_id.clone()
+                    done = true
+                }
+            }
+        })
+        done
+    }
+    fn hold_upload_link(claim: dv.service_http.LinkClaim, seconds: i64) -> bool fails { dv.service_core.ServiceError } {
+        for row in World.seen().links {
+            if owned(row, claim) { return true }
+        }
+        false
+    }
+    fn release_upload_link(claim: dv.service_http.LinkClaim) -> bool fails { dv.service_core.ServiceError } {
+        let done = false
+        World.edit({ mut seen =>
+            for i in 0..seen.links.len() {
+                if owned(seen.links[i], claim) {
+                    seen.links[i].claim = ""
+                    done = true
+                }
+            }
+        })
+        done
+    }
+    fn complete_upload_link(claim: dv.service_http.LinkClaim, source_key: str, size_bytes: i64) -> bool fails { dv.service_core.ServiceError } {
+        let done = false
+        World.edit({ mut seen =>
+            for i in 0..seen.links.len() {
+                if owned(seen.links[i], claim) {
+                    seen.links[i].claim = ""
+                    seen.links[i].link.state = "completed"
+                    seen.links[i].link.source_key = .Some(source_key.clone())
+                    seen.links[i].link.size_bytes = .Some(size_bytes)
+                    done = true
+                }
+            }
+        })
+        done
+    }
+    fn get_authoring_state_summary(tenant_id: str, project_id: str, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"head\":2}") }
+    fn apply_authoring_operations_to_draft(write: dv.service_http.AuthoringWrite, operations: dv.service_http.Operations) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(write.project_id == "p1" && write.base_version == 2 && write.idempotency_key == "once", "draft target")
+        expect(!write.can_manage_rls && operations.semantic_ops.len() == 1, "draft operations")
+        World.edit({ mut seen => seen.writes += 1 })
+        value("{\"version_number\":3}")
+    }
+    fn can_run_version_jobs(tenant_id: str, principal_id: str, project_id: str, version_id: str) -> bool fails { dv.service_core.ServiceError } {
+        tenant_id == "tenant-alpha" && principal_id == "user-1" && project_id == "p1" && version_id == "v1"
+    }
+    fn enqueue_job(input: dv.service_http.JobInput) -> dv.service_http.Enqueued fails { dv.service_core.ServiceError } {
+        expect(input.job_type == "POWER_BI_IMPORT" && input.idempotency_key == "once", "job type")
+        expect(dv.service_http.text_of(input.input_payload, "source_name") == "demo.pbix", "job source")
+        let before: u64 = 0
+        World.edit({ mut seen =>
+            before = seen.writes
+            seen.writes += 1
+        })
+        dv.service_http.Enqueued { job: job(input.tenant_id), created: before == 0 }
+    }
+    fn get_job(tenant_id: str, job_id: str) -> dv.service_http.Job fails { dv.service_core.ServiceError } {
+        if job_id != "job-1" { fail dv.service_core.ServiceError.not_found("Job", job_id) }
+        job(tenant_id)
+    }
+    fn jobs_ahead(tenant_id: str, job_id: str) -> Option<i64> fails { dv.service_core.ServiceError } { .Some(2) }
+    fn cancel_job(tenant_id: str, job_id: str) -> bool fails { dv.service_core.ServiceError } {
+        let before = false
+        World.edit({ mut seen =>
+            before = seen.cancelled
+            seen.cancelled = true
+        })
+        !before
+    }
+}
+
+pub layer QueryPlanner.Fake: dv.service_http.QueryPlanner needs { World } {
+    fn wired() -> bool { World.wiring().planner }
+    fn plan(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if dv.service_http.text_of(raw, "from_datasource") == "denied" {
+            fail dv.service_core.ServiceError.new("an explicit select list is required", 403, "POLICY_VIOLATION")
+        }
+        raw.clone()
+    }
+}
+
+pub layer AuthoringReadStore.Fake: dv.service_http.AuthoringReadStore needs { World } {
+    fn wired() -> bool { true }
+    fn get_authoring_history_context(tenant: str, project: str, anchor_id: Option<str>, anchor_number: Option<i64>, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(tenant == "tenant-alpha" && published_only == (project == "p2"), "history scope")
+        expect(anchor_id.is_none() && anchor_number.is_none() || (anchor_id ?? "") == "v2" && (anchor_number ?? 0) == 2, "history anchor")
+        value("{\"anchor\":{\"id\":\"v2\",\"version_number\":2},\"published_version\":1,\"published_version_id\":\"v1\"}")
+    }
+    fn list_authoring_version_metadata(tenant: str, project: str, anchor_number: i64, before_number: Option<i64>, limit: u64, published_only: bool) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        expect(published_only == (project == "p2") && anchor_number == 2 && limit == 1, "history page")
+        let out: Vec<std.json.Value> = []
+        let next = (before_number ?? (anchor_number + 1)) - 1
+        while next >= 1 {
+            out.push(value("{\"id\":\"v$next\",\"version_number\":$next}"))
+            next -= 1
+        }
+        out
+    }
+    fn get_authoring_version_detail(tenant: str, project: str, version_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"id\":\"$version_id\"}") }
+}
+
+pub layer PublicationService.Fake: dv.service_http.PublicationService needs { World } {
+    fn wired() -> bool { true }
+    fn request_publication(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, target_version: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(resource.tenant_id == principal.tenant_id, "publication tenant")
+        value("{\"project_id\":\"${resource.project_id ?? ""}\",\"target_version\":$target_version,\"id\":\"c1\"}")
+    }
+    fn request_rollback(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, target_version: i64) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"id\":\"c1\"}") }
+    fn open_requests(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value("{\"items\":[{\"candidate_id\":\"c1\",\"project_id\":\"${resource.project_id ?? ""}\"}]}")
+    }
+    fn approve(principal: dv.service_core.Principal, candidate_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"candidate_id\":\"$candidate_id\",\"id\":\"a1\"}") }
+    fn activate(principal: dv.service_core.Principal, candidate_id: str, approval_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if approval_id != "a1" { fail dv.service_core.ServiceError.access_denied() }
+        value("{\"candidate_id\":\"$candidate_id\",\"active\":true}")
+    }
+    fn review_candidate(principal: dv.service_core.Principal, candidate_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"id\":\"$candidate_id\"}") }
+}
+
+pub layer KnowledgeReadService.Fake: dv.service_http.KnowledgeReadService needs { World } {
+    fn wired() -> bool { World.wiring().knowledge }
+    fn list_assets(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, kind: Option<str>, limit: i64, offset: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(principal.tenant_id == resource.tenant_id, "asset tenant")
+        let name = if kind is .Some(text) { "\"$text\"" } else { "null" }
+        value("{\"kind\":$name,\"limit\":$limit,\"offset\":$offset}")
+    }
+    fn get_asset(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, asset_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.not_found("Asset", asset_id) }
+    fn get_metric(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"metric_id\":\"$metric_id\"}") }
+}
+
+pub layer RefreshScheduleDirectory.Fake: dv.service_http.RefreshScheduleDirectory needs { World } {
+    fn wired() -> bool { World.wiring().refresh }
+    fn save(principal: dv.service_core.Principal, project: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let out = dv.service_http.Record.new()
+        if payload is .Object { keys, values } {
+            for i in 0..keys.len() { out.put(keys.get(i), values.get(i).clone()) }
+        }
+        out.put("project_id", dv.service_http.string(project))
+        out.finish()
+    }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"tenant_id\":\"$tenant\",\"project_id\":\"$project\",\"id\":\"s1\"}")] }
+    fn get(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        .Some(value("{\"tenant_id\":\"$tenant\",\"project_id\":\"p2\",\"id\":\"$schedule\"}"))
+    }
+}
+
+pub const STAGING: str = "/tmp/dv-service-http-check/uploads"
+
+pub layer UploadStore.Fake: dv.service_http.UploadStore needs { World, std.sys.Fs } {
+    fn wired() -> bool { World.wiring().uploads }
+    fn staging() -> str { STAGING }
+    fn put_file_if_absent(key: str, path: str, size: u64) -> bool fails { dv.service_core.ServiceError } {
+        let content = std.sys.Fs.read(path) catch { problem => fail dv.service_core.ServiceError.internal("$problem") }
+        expect(content.len() == size, "upload size")
+        World.edit({ mut seen => seen.stored.push((key.clone(), std.text.from_utf8_lossy(content))) })
+        true
+    }
+}

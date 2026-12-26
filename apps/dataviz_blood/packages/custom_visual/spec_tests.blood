@@ -1,0 +1,158 @@
+namespace dv.custom_visual
+
+priv const ARC: str = "{\"mark\":\"arc\",\"theta_role\":\"value\",\"color_role\":\"row\"}"
+priv const BAR: str = "{\"mark\":\"bar\",\"x_role\":\"row\",\"y_role\":\"value\"}"
+priv const RULE: str = "{\"mark\":\"rule\",\"value\":1}"
+
+priv fn json(source: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(source)? }
+
+priv fn spec_text(version: str, points: str, layers: str, more: str) -> str {
+    "{\"schema_version\":\"$version\",\"max_data_points\":$points,\"layers\":[$layers]$more}"
+}
+
+priv fn outcome(source: str) -> str fails { std.json.Bad } {
+    let value = json(source)?
+    try {
+        parse_spec(value)?
+        "ok"
+    } catch {
+        Error.Value(message) => "value: $message",
+        Error.Type(message) => "type: $message",
+    }
+}
+
+priv fn layer_outcome(source: str, version: str) -> str fails { std.json.Bad } {
+    let value = json(source)?
+    try { "${layer_render_units(value, version)?}" } catch {
+        Error.Value(message) => "value: $message",
+        Error.Type(message) => "type: $message",
+    }
+}
+
+priv fn copies(layer: str, count: u64) -> str {
+    let parts: Vec<str> = []
+    for i in 0..count { parts.push(layer.clone()) }
+    std.text.join(parts, ",")
+}
+
+test "capabilities match the closed grammar" {
+    let expected = json("""
+        {"schema_versions":["1.0.0","2.0.0"],"cartesian_marks":["bar","line","area","point","text","rect","rule"],
+         "polar_marks":["arc"],
+         "roles":["x_axis","y_axis","color","size","label","tooltip","row","column","value","series","filter_target",
+                  "target_metric","comparison_metric", "detail", "path", "small_multiple", "play", "min", "max"],
+         "axes_formats":["number","currency","percent","compact"],"palettes":["categorical","sequential","diverging"],
+         "positions":["group","stack","overlay"],
+         "budgets":{"max_data_points":50000,"max_layers":6,"render_unit_budget":5000,"query_cell_budget":20000},
+         "approval_policy":"high_cost_always_pending"}
+        """)?
+    assert dv.json.same(json(CUSTOM_VISUAL_CAPABILITIES_JSON)?, expected)
+}
+
+test "pie and donut preserve polar roles and charge labels per row" {
+    let donut = "{\"mark\":\"arc\",\"theta_role\":\"value\",\"color_role\":\"row\",\"inner_radius\":0}"
+    let labeled = "{\"mark\":\"arc\",\"theta_role\":\"value\",\"color_role\":\"row\",\"inner_radius\":0.9,\"color\":\"#Aa00ff\",\"label_role\":\"label\",\"tooltip_role\":\"tooltip\"}"
+    let raw = json(spec_text(V2, "1000", "$ARC,$donut,$labeled", ",\"selection\":{\"role\":\"value\"},\"palette\":\"categorical\""))?
+    let parsed = parse_spec(raw)?
+    assert dv.json.same(parsed.normalized, raw)
+    let roles: Vec<str> = []
+    parsed.roles.for_each { key, _ => roles.push(key.clone()) }
+    assert std.text.join(roles, ",") == "label,row,tooltip,value"
+    assert parsed.layer_render_units == [1, 1, 2]
+    assert parsed.estimate_cost(3999, 4000) == Cost { query_cells: 4000, render_units: 4000, level: "high" }
+    assert parsed.estimate_cost(4000, 4000).level == "normal"
+}
+
+test "arcs are closed and cannot mix with cartesian layers" {
+    assert outcome(spec_text(V2, "1000", copies(ARC, 6), ""))? == "ok"
+    assert outcome(spec_text(V2, "1000", copies(ARC, 7), ""))? == "value: custom_visual_spec.layers must contain between 1 and 6 layers, got 7"
+    for layers in ["$ARC,$BAR", "$BAR,$ARC"] {
+        assert outcome(spec_text(V2, "1000", layers, ""))? == "value: custom visual cannot mix polar and Cartesian layers"
+    }
+    assert layer_outcome(ARC, V1)?.starts_with("value: custom visual layer contains unknown field(s): ['color_role', 'theta_role']")
+    assert layer_outcome(ARC.replace(",\"color_role\":\"row\"", ""), V2)? == "value: custom visual layer is missing required field(s): ['color_role']"
+    assert layer_outcome(ARC.replace("\"row\"", "\"unknown\""), V2)? == "value: custom visual layer color_role 'unknown' is not a canonical binding role"
+    for extra in [
+        "\"axis\":\"left\"", "\"x_role\":\"row\"", "\"show_points\":false", "\"position\":\"stack\"", "\"color\":\"red\"",
+        "\"inner_radius\":null", "\"inner_radius\":false", "\"inner_radius\":\"0.5\"", "\"inner_radius\":-0.01", "\"inner_radius\":0.9001",
+    ] {
+        assert layer_outcome(ARC.replace("{", "{$extra,"), V2)?.starts_with("value: ")
+    }
+}
+
+test "v1 preserves nullable fields and legacy overlay policy" {
+    let bar = "{\"mark\":\"bar\",\"x_role\":\"x_axis\",\"y_role\":\"value\",\"show_points\":true,\"color\":null}"
+    let area = "{\"mark\":\"area\",\"x_role\":\"x_axis\",\"y_role\":\"value\",\"show_points\":true}"
+    let parsed = parse_spec(json(spec_text(V1, "1000", "$bar,$area", ""))?)?
+    let trimmed = bar.replace(",\"color\":null", "")
+    assert dv.json.same(parsed.normalized, json(spec_text(V1, "1000", "$trimmed,$area", ""))?)
+    assert parsed.estimate_cost(3000, 2000) == Cost { query_cells: 2000, render_units: 3000, level: "normal" }
+    assert outcome(spec_text(V1, "1000", trimmed.replace("{", "{\"axis\":\"left\","), ""))? == "value: custom visual layer contains unknown field(s): ['axis']"
+    assert layer_outcome("{\"mark\":\"pie\",\"x_role\":\"row\",\"y_role\":\"value\"}", V1)? == "value: custom visual layer mark must be one of ['area', 'bar', 'line', 'point'], got 'pie'"
+}
+
+test "dual axes and constants charge once" {
+    let layers = std.text.join([
+        "{\"mark\":\"area\",\"x_role\":\"row\",\"y_role\":\"value\",\"position\":\"stack\",\"show_points\":true,\"label_role\":\"label\",\"series_role\":\"series\"}",
+        "{\"mark\":\"rect\",\"x_role\":\"row\",\"y_role\":\"value\",\"y2_role\":\"comparison_metric\",\"axis\":\"right\",\"tooltip_role\":\"tooltip\"}",
+        "{\"mark\":\"rule\",\"y_role\":\"value\",\"color\":\"#aacC00\"}",
+        "{\"mark\":\"rule\",\"value\":0,\"label\":\"Target\"}",
+        "{\"mark\":\"rect\",\"y_min\":-2.5,\"y_max\":0}",
+    ], ",")
+    let more = ",\"axes\":{\"left\":{\"title\":\"Price\",\"format\":\"currency\"},\"right\":{\"format\":\"percent\"}},\"palette\":\"diverging\",\"selection\":{\"role\":\"series\"}"
+    let source = spec_text(V2, "1000", layers, more)
+    let parsed = parse_spec(json(source)?)?
+    assert parsed.normalized.get("layers")?.at(0)?.get("axis")?.as_str() == Option<str>.Some("left")
+    assert parsed.layer_render_units == [3, 1, 1, 0, 0]
+    assert parsed.estimate_cost(DEFAULT_RENDER_UNIT_BUDGET, DEFAULT_QUERY_CELL_BUDGET) == Cost { query_cells: 6000, render_units: 5002, level: "high" }
+    assert parsed.estimate_cost(5002, 5999).level == "high"
+    assert parsed.estimate_cost(5002, 6000).level == "normal"
+    assert outcome(source.replace("{\"role\":\"series\"}", "{\"role\":\"color\"}"))? == "value: custom visual selection must reference a layer role"
+}
+
+test "closed union and bounds" {
+    for layer in [
+        "{\"mark\":\"text\",\"x_role\":\"row\",\"y_role\":\"value\",\"position\":\"stack\"}",
+        "{\"mark\":\"bar\",\"x_role\":\"row\",\"y_role\":\"value\",\"show_points\":false}",
+        "{\"mark\":\"point\",\"x_role\":\"row\",\"y_role\":\"value\",\"color\":\"red\"}",
+        "{\"mark\":\"line\",\"x_role\":\"row\",\"y_role\":\"value\",\"show_points\":1}",
+        "{\"mark\":\"rule\",\"value\":false}",
+        "{\"mark\":\"rule\",\"value\":3,\"y_role\":\"value\"}",
+        "{\"mark\":\"rule\",\"value\":1,\"label\":\"<script>\"}",
+        "{\"mark\":\"rule\",\"value\":1,\"label\":\"SELECT 1\"}",
+        "{\"mark\":\"rect\",\"y_min\":2,\"y_max\":1}",
+        "{\"mark\":\"rect\",\"y_min\":9007199254740993,\"y_max\":9007199254740992}",
+        "{\"mark\":\"rect\",\"y_min\":0,\"y_max\":1,\"x_role\":\"row\"}",
+        "{\"mark\":\"rect\",\"x_role\":\"row\",\"y_role\":\"value\"}",
+        "{\"mark\":\"rule\",\"y_role\":\"bogus\"}",
+    ] {
+        assert outcome(spec_text(V2, "1000", layer, ""))? != "ok"
+    }
+    for layers in ["", copies(RULE, 7)] { assert outcome(spec_text(V2, "1000", layers, ""))? != "ok" }
+    for points in ["true", "0", "50001", "1.0"] { assert outcome(spec_text(V2, points, RULE, ""))? != "ok" }
+    assert outcome(spec_text(V2, "99999999999999999999", RULE, ""))? == "value: custom_visual_spec.max_data_points must be in [1, 50000], got 99999999999999999999"
+    assert outcome(spec_text(V2, "1e3", RULE, ""))? == "type: custom_visual_spec.max_data_points must be an int"
+    assert outcome(spec_text("3", "1", RULE, ""))? == "value: custom_visual_spec schema_version must be '1.0.0' or '2.0.0', got '3'"
+    assert outcome("[]")? == "type: custom_visual_spec must be an object"
+}
+
+test "plain text follows the Rust pattern" {
+    for safe in ["Price (usd)", "1.5 kg", "e.g.", "variable x", "Net - gross", "éselect x", "selection", "Año 2024", "a/b"] {
+        assert "$safe ${is_unsafe_text(safe)}" == "$safe false"
+    }
+    for text in [
+        "max(x)", "SELECT\u{a0}1", "ſelect 1", "\u{212a}_(", "a.com", "WWW.x", "Let go", "alert (1)", "a--b", "x;y", "a\\b",
+        "a//b", "`", "€ [x]", "$$f(", "x.co/y", "a = b",
+    ] {
+        assert "$text ${is_unsafe_text(text)}" == "$text true"
+    }
+    assert is_plain_text("", false) && !is_plain_text("\u{a0} ", true)
+    assert is_plain_text(std.text.repeat("é", 80), true) && !is_plain_text(std.text.repeat("é", 81), true)
+    assert !is_plain_text("a\u{85}b", true)
+}
+
+test "python representation" {
+    assert repr_string("it's") == "\"it's\""
+    assert repr_string("a'b\"\\\n\u{1}\u{a0}\u{2028}\u{200b}") == "'a\\'b\"\\\\\\n\\x01\\xa0\\u2028\u{200b}'"
+    assert python_repr(json("{\"a\":[null,true,1.50,\"x\"],\"b\":{}}")?) == "{'a': [None, True, 1.50, 'x'], 'b': {}}"
+}

@@ -1,0 +1,162 @@
+namespace dv.dataviz_mcp
+
+priv const SQL_PREVIEW_CHARS: u64 = 1000
+priv const MAX_TABLE_NAME_CHARS: u64 = 500
+
+pub fn valid_tables(value: std.json.Value) -> bool {
+    let tables = items_of(value)
+    if tables.is_empty() || tables.len() > MAX_TABLES { return false }
+    for table in tables {
+        let .Str { value: name } = table else { return false }
+        if is_blank(name) || std.text.char_count(name) > MAX_TABLE_NAME_CHARS || contains_sensitive_text(name) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn migrated_source(record: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    if (text_member(record, "entity") ?? "").is_empty() || text_member(record, "status").is_none() {
+        fail failure("MCP_INTERNAL_ERROR", "Invalid data source metadata.")
+    }
+    let out = Record.new()
+    for key in [
+        "entity",
+        "status",
+        "reason",
+        "connector",
+        "server",
+        "host",
+        "port",
+        "database",
+        "missing_columns",
+        "loaded_at",
+        "loaded_rows",
+    ] {
+        let entry = member(record, key)
+        if !(entry is .Null) { out.put(key, entry) }
+    }
+    let queries: Vec<str> = []
+    for entry in items_of(member(record, "custom_sql")) {
+        let .Str { value: sql } = entry else { continue }
+        queries.push(if contains_sensitive_text(sql) { REDACTED_DESCRIPTION.clone() } else { take_chars(sql, SQL_PREVIEW_CHARS) })
+    }
+    if !queries.is_empty() { out.put("custom_sql", texts(queries)) }
+    out.finish()
+}
+
+priv fn notice_messages(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for notice in items_of(value) {
+        if out.len() == MAX_TABLES { break }
+        let .Some(message) = text_member(notice, "message") else { continue }
+        out.push(if contains_sensitive_text(message) { REDACTED_DESCRIPTION.clone() } else { message })
+    }
+    out
+}
+
+pub fn list_migrated(token: str, project: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let value = get_raw(token, ["api", "projects", project.clone(), "data-sources"])?
+    let records = records_of(value, "items")?
+    let range = page_range(args, 10)
+    let shown: Vec<std.json.Value> = []
+    for record in page_slice(records, range) { shown.push(migrated_source(record)?) }
+    let out = page_record("sources", shown, records.len(), range.offset)
+    for key in ["warnings", "advice"] {
+        let messages = notice_messages(member(value, key))
+        if !messages.is_empty() { out.put(key, texts(messages)) }
+    }
+    out.put("next", text("Test and load signed-in database tables. For missing logins use Connections in the web app. For a CSV or an unlisted table, use manage_data_sources action=model_tables then bind."))
+    checked(out.finish(), token)?
+}
+
+priv fn column_page(tables: std.json.Value, entity: str, args: std.json.Value) -> Record fails { ToolFailure } {
+    let found: Option<std.json.Value> = .None
+    for table in items_of(tables) {
+        if found.is_none() && is_text(table, "entity", entity) { found = .Some(table.clone()) }
+    }
+    let .Some(table) = found else {
+        fail invalid_argument("Unknown table. Call model_tables without entity and use the exact entity name.")
+    }
+    let columns = records_of(table, "columns")?
+    let range = page_range(args, 10)
+    let shown: Vec<std.json.Value> = []
+    for column in page_slice(columns, range) {
+        let view = Record.new()
+        for key in ["name", "aliases", "data_type", "nullable"] { view.put(key, member(column, key)) }
+        shown.push(view.finish())
+    }
+    let out = page_record("columns", shown, columns.len(), range.offset)
+    out.put("entity", text(entity))
+    out.put("next", text("Read all columns using next_offset as offset. Then bind a CSV with all headers, matching names or aliases ignoring case. Existing rows will be replaced in a draft."))
+    out
+}
+
+priv fn table_page(value: std.json.Value, args: std.json.Value) -> Record fails { ToolFailure } {
+    let loaded = member(value, "sources")
+    if !loaded.is_array() { fail inconsistent_version() }
+    let sources = items_of(loaded)
+    let tables = records_of(value, "model_tables")?
+    let range = page_range(args, 10)
+    let shown: Vec<std.json.Value> = []
+    for table in page_slice(tables, range) {
+        let entity = member(table, "entity")
+        let view = Record.new()
+        let rows: std.json.Value = .Null
+        let is_loaded = false
+        for source in sources {
+            if !is_loaded && same_json(member(source, "id"), entity) {
+                is_loaded = true
+                rows = member(source, "row_count")
+            }
+        }
+        view.put("entity", entity)
+        view.put("loaded", flag(is_loaded))
+        view.put("rows", rows)
+        shown.push(view.finish())
+    }
+    let out = page_record("tables", shown, tables.len(), range.offset)
+    out.put("next", text("Call model_tables with one unloaded entity to get its CSV headers. Use next_offset as offset for more tables."))
+    out
+}
+
+pub fn model_page(value: std.json.Value, args: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let tables = member(value, "model_tables")
+    if !tables.is_array() {
+        fail invalid_argument("No physical model tables available. Check author and manage_connections permissions or use create for a new table.")
+    }
+    let out = match text_member(args, "entity") {
+        .Some(entity) => column_page(tables, entity, args)?,
+        .None => table_page(value, args)?,
+    }
+    out.put("base_version", member(value, "base_version"))
+    out.put("base_checksum", member(value, "base_checksum"))
+    if is_text(value, "status", "requires_snapshot_backfill") {
+        out.put("next", text("Convert existing data to managed snapshots before importing."))
+    }
+    out.finish()
+}
+
+pub fn list_model_tables(token: str, project: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let value = get_raw(token, ["api", "projects", project.clone(), "tabular-sources"])?
+    checked(model_page(value, args)?, token)?
+}
+
+priv fn load_call(token: str, project: str, leaf: str, body: std.json.Value) -> BackendCall {
+    let call = backend_call("POST", token, ["api", "projects", project.clone(), "data-sources", leaf.clone()])
+    call.payload = .Json { value: body.clone() }
+    call.min_timeout_ms = MAX_LOAD_MS
+    call
+}
+
+pub fn test_migrated(token: str, project: str, body: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    fetch(load_call(token, project, "test", body))?
+}
+
+pub fn load_migrated(token: str, project: str, body: std.json.Value, key: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    submit_call(load_call(token, project, "load", body), key)?
+}

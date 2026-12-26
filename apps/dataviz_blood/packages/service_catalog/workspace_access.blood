@@ -1,0 +1,44 @@
+namespace dv.service_catalog
+
+pub fn workspace_lock_key(tenant_id: str) -> i64 { dv.store_platform.advisory_key("dataviz:workspace-membership:$tenant_id") }
+
+priv fn require_resource(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if scope == ORGANIZATION {
+        if resource_id != tenant_id { fail dv.service_core.ServiceError.not_found("Workspace", resource_id) }
+        return
+    }
+    let found = tx.scalar<i64>("SELECT 1 FROM projects WHERE tenant_id = $$1::text AND id = $$2::text", [sql.text(tenant_id), sql.text(resource_id)])?
+    if found.is_none() { fail dv.service_core.ServiceError.not_found("Project", resource_id) }
+}
+
+priv fn require_permission(tx: dv.store.Tenant, tenant_id: str, actor_id: str, scope: str, resource_id: str, permission: dv.service_core.Permission) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let allowed = tx.scalar<bool>(
+        "SELECT (EXISTS (SELECT 1 FROM role_assignments WHERE role = ANY($$6::text[]) AND tenant_id = $$1::text AND principal_id = $$2::text AND ((scope = 'organization' AND resource_id = $$5::text) OR ($$3::text = 'project' AND scope = 'project' AND resource_id = $$4::text))) OR EXISTS (SELECT 1 FROM permission_assignments WHERE permission = ANY($$7::text[]) AND tenant_id = $$1::text AND principal_id = $$2::text AND ((scope = 'organization' AND resource_id = $$5::text) OR ($$3::text = 'project' AND scope = 'project' AND resource_id = $$4::text)))) AS allowed",
+        [
+            sql.text(tenant_id), sql.text(actor_id), sql.text(scope), sql.text(resource_id), sql.text(tenant_id),
+            dv.store_platform.text_array(roles_with_permission(permission)), dv.store_platform.text_array([permission.text()]),
+        ],
+    )?
+    if !(allowed ?? false) {
+        fail dv.service_core.ServiceError.new("Access denied: workspace operation requires ${permission.text()}.", 403, "ACCESS_DENIED")
+    }
+}
+
+priv fn current_role(tx: dv.store.Tenant, tenant_id: str, principal_id: str, scope: str, resource_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<str>(
+        "SELECT role FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND scope = $$3::text AND resource_id = $$4::text",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id)],
+    )?
+}
+
+priv fn owner_count(tx: dv.store.Tenant, tenant_id: str) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let owners = tx.scalar<i64>(
+        "SELECT count(*) AS owners FROM role_assignments WHERE tenant_id = $$1::text AND scope = 'organization' AND resource_id = $$2::text AND role = 'owner'",
+        [sql.text(tenant_id), sql.text(tenant_id)],
+    )?
+    owners ?? fail internal("the owner count is missing")
+}
+
+priv fn answer(tx: dv.store.Tenant, statement: str, params: [sql.Val]) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<bool>(statement, params)? ?? fail internal("a membership check returned no row")
+}

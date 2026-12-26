@@ -1,0 +1,174 @@
+namespace dv.dataviz_mcp
+
+priv struct SemanticSearch {
+    project: str
+    search: str
+    target: Option<str>
+    entity: Option<str>
+    limit: u64
+    offset: u64
+    version: Option<str>
+}
+
+priv struct Candidate {
+    kind: str
+    owner: str
+    entry: std.json.Value
+}
+
+priv struct Findings {
+    items: Vec<std.json.Value>
+    total: u64
+    truncated: bool
+}
+
+priv fn trimmed_filter(args: std.json.Value, key: str, problem: str) -> Option<str> fails { ToolFailure } {
+    let .Some(raw) = opt_nullable_str(args, key)? else { return .None }
+    let content = dv.pycompat.strip(raw)
+    if content.is_empty() || std.text.char_count(raw) > 512 { fail invalid_argument(problem) }
+    .Some(content)
+}
+
+priv fn parse_search(args: std.json.Value) -> SemanticSearch fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let search = opt_str(args, "search")? ?? ""
+    if std.text.char_count(search) > 200 { fail invalid_argument("search must contain at most 200 characters.") }
+    let target = opt_nullable_str(args, "target")?
+    if target is .Some(kind) && kind != "entity" && kind != "field" && kind != "metric" {
+        fail invalid_argument("Unknown discovery target.")
+    }
+    let entity = trimmed_filter(args, "entity", "entity must contain between 1 and 512 characters.")?
+    let limit = opt_int(args, "limit", 10)?
+    if limit < 1 || limit > 100 { fail invalid_argument("limit must be between 1 and 100.") }
+    let offset = opt_int(args, "offset", 0)?
+    if offset < 0 { fail invalid_argument("offset must be a nonnegative integer.") }
+    SemanticSearch {
+        project,
+        search: dv.pycompat.strip(search),
+        target,
+        entity,
+        limit: limit.to_u64(),
+        offset: offset.to_u64(),
+        version: opt_nullable_id(args, "version_id")?,
+    }
+}
+
+priv fn check_head_version(token: str, query: SemanticSearch, head_id: str) needs { Backend } fails { ToolFailure } {
+    let .Some(version) = query.version else { return () }
+    if version == head_id { return () }
+    let status = probe_status(token, ["api", "projects", query.project.clone(), "authoring", "versions", version.clone()])?
+    if status == 404 || status == 403 { fail failure("MCP_RESOURCE_UNAVAILABLE", "Resource is not available.") }
+    fail failure("MCP_STATE_CONFLICT", "Discovery requires the current canonical head; restart pagination.")
+}
+
+priv fn candidates_of(semantic: std.json.Value) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let entities = items_of(member(semantic, "entities"))
+    for entity in entities {
+        out.push(Candidate { kind: "entity", owner: text_member(entity, "name") ?? "", entry: entity.clone() })
+    }
+    for entity in entities {
+        for field in items_of(member(entity, "fields")) {
+            out.push(Candidate { kind: "field", owner: text_member(entity, "name") ?? "", entry: field.clone() })
+        }
+    }
+    for metric in items_of(member(semantic, "metrics")) {
+        out.push(Candidate { kind: "metric", owner: text_member(metric, "entity") ?? "", entry: metric.clone() })
+    }
+    out
+}
+
+priv fn is_match(candidate: Candidate, query: SemanticSearch, needle: str) -> bool {
+    if query.target is .Some(kind) && kind != candidate.kind { return false }
+    if query.entity is .Some(owner) && owner != candidate.owner { return false }
+    if needle.is_empty() { return true }
+    for content in [
+        text_member(candidate.entry, "name") ?? "",
+        candidate.owner.clone(),
+        text_member(candidate.entry, "description") ?? "",
+    ] {
+        if dv.pycompat.casefold(content).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn candidate_summary(candidate: Candidate) -> std.json.Value {
+    let description = text_member(candidate.entry, "description") ?? ""
+    let out = Record.new()
+    out.put("target", text(candidate.kind))
+    out.put("name", text(text_member(candidate.entry, "name") ?? ""))
+    out.put("entity", text(candidate.owner))
+    out.put("hidden", flag(member(candidate.entry, "hidden").as_bool() ?? false))
+    out.put("description", text(take_chars(description, 256)))
+    out.put("description_truncated", flag(std.text.char_count(description) > 256))
+    if candidate.kind == "entity" {
+        out.put("field_count", number(items_of(member(candidate.entry, "fields")).len()))
+    } else {
+        out.put("data_type", if has(candidate.entry, "data_type") { member(candidate.entry, "data_type") } else { text("unknown") })
+    }
+    out.finish()
+}
+
+priv fn collect_findings(semantic: std.json.Value, query: SemanticSearch) -> Findings fails { ToolFailure } {
+    let needle = dv.pycompat.casefold(query.search)
+    let out = Findings { items: [], total: 0, truncated: false }
+    let used: u64 = 0
+    for candidate in candidates_of(semantic) {
+        if !is_match(candidate, query, needle) { continue }
+        out.total += 1
+        if out.total <= query.offset || out.items.len() == query.limit || out.truncated { continue }
+        let summary = candidate_summary(candidate)
+        let size = summary.encode().len() + 2
+        if used + size > MAX_DISCOVERY_ITEMS_BYTES {
+            if out.items.is_empty() {
+                fail failure("MCP_DISCOVERY_TOO_LARGE", "A semantic identity exceeds the discovery response budget.")
+            }
+            out.truncated = true
+            continue
+        }
+        used += size
+        out.items.push(summary)
+    }
+    out
+}
+
+priv fn optional_text(content: Option<str>) -> std.json.Value {
+    if content is .Some(held) { text(held) } else { .Null }
+}
+
+priv fn findings_page(head: std.json.Value, query: SemanticSearch, found: Findings, count: u64) -> std.json.Value {
+    let has_more = query.offset < found.total && count < found.total - query.offset
+    let out = Record.new()
+    out.put("project_id", text(query.project))
+    out.put("version_id", member(head, "id"))
+    out.put("version_number", member(head, "version_number"))
+    out.put("checksum", member(head, "checksum"))
+    out.put("search", text(query.search))
+    out.put("target", optional_text(query.target))
+    out.put("entity", optional_text(query.entity))
+    out.put("limit", number(query.limit))
+    out.put("offset", number(query.offset))
+    out.put("total", number(found.total))
+    out.put("items", first_items(found.items, count))
+    out.put("has_more", flag(has_more))
+    out.put("next_offset", if has_more { number(query.offset + count) } else { .Null })
+    out.put("truncated_by_budget", flag(found.truncated || count < found.items.len()))
+    out.finish()
+}
+
+pub fn search_semantic_elements(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let query = parse_search(args)?
+    let head = require_head(authoring_state(token, query.project)?)?
+    let .Some(head_id) = text_member(head, "id") else { fail failure("MCP_INTERNAL_ERROR", "Missing head id.") }
+    if !has(head, "version_number") { fail failure("MCP_INTERNAL_ERROR", "Missing head version_number.") }
+    if !has(head, "checksum") { fail failure("MCP_INTERNAL_ERROR", "Missing head checksum.") }
+    check_head_version(token, query, head_id)?
+    let semantic = member(head, "semantic")
+    if !semantic.is_object() { fail failure("MCP_INTERNAL_ERROR", "Canonical semantic model missing.") }
+    let found = collect_findings(semantic, query)?
+    let whole = findings_page(head, query, found, found.items.len())
+    if sdk_result_fits(whole) { return whole }
+    let kept = largest_fitting(found.items.len()) { count => sdk_result_fits(findings_page(head, query, found, count)) }
+    if kept == 0 { fail failure("MCP_DISCOVERY_TOO_LARGE", "Semantic discovery exceeds the response budget.") }
+    findings_page(head, query, found, kept)
+}

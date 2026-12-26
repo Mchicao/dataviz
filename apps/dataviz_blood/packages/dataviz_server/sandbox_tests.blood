@@ -1,0 +1,117 @@
+namespace dv.dataviz_server
+
+priv shareable extern service TestProcess {
+    fn split(number: i64) -> i64 = "syscall";
+    fn leave(number: i64, ...code: u64) -> i64 = "syscall";
+    fn wait(number: i64, ...child: i64, @ptr mut status: [u8], options: u64, usage: u64) -> i64 = "syscall";
+    fn dumpable(number: i64, ...option: u64, second: u64, third: u64, fourth: u64, fifth: u64) -> i64 = "syscall";
+}
+
+priv bundle ProbeHost = { dv.process_sandbox.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+
+priv fn exit_of(child: i64) -> i32 needs { TestProcess } {
+    let status = Vec.filled<u8>(4, 0)
+    let _ = TestProcess.wait(61, child, mut status, 0, 0)
+    let code = std.bytes.load_u32_le(status, 0)
+    if code & 127 == 0 { (code >> 8 & 255).to_i32() } else { 0 - (code & 127).to_i32() }
+}
+
+priv fn is_denied<T>(outcome: Result<T, std.sys.IoError>) -> bool { outcome is .Err(problem) && problem.kind == std.sys.IoKind.Denied }
+
+priv fn family_error(family: i32) -> i32 needs { std.os.Libc } {
+    match (try std.os.Libc.socket(family, 1, 0)) {
+        .Ok(_) => 0,
+        .Err(problem) => problem.code,
+    }
+}
+
+priv fn exit_code(program: str) -> Option<u8> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, "exit 7")
+    let .Ok(output) = (try std.sys.Process.run_status(command)) else { return .None }
+    if output.status is .Code { code } { .Some(code) } else { .None }
+}
+
+priv fn first_open_door(folder: str, parent: u32, shell: str) -> i32 needs { ProbeHost } {
+    let (input, work) = ("$folder/input", "$folder/work")
+    let confined = try dv.process_sandbox.confine(dv.process_sandbox.Confinement { input: input.clone(), work: work.clone(), programs: [shell.clone()], cpu_seconds: 60 })
+    if confined is .Err(problem) {
+        let _ = try std.sys.Fs.write("$folder/work/reason", std.bytes.of_str(problem.reason))
+        return 1
+    }
+    if !((try std.sys.Fs.read("$input/source")) is .Ok(found) && found == std.bytes.of_str("source")) { return 2 }
+    if !is_denied<()>(try std.sys.Fs.write("$input/source", std.bytes.of_str("changed"))) { return 3 }
+    if !is_denied<Vec<u8>>(try std.sys.Fs.read("$folder/secret")) { return 4 }
+    if (try std.sys.Fs.read("/etc/hostname")) is .Ok(_) { return 5 }
+    if (try std.sys.Fs.symlink("$folder/secret", "$work/link")) is .Err(_) { return 6 }
+    if !is_denied<Vec<u8>>(try std.sys.Fs.read("$work/link")) { return 7 }
+    if (try std.sys.Fs.write("$work/result", std.bytes.of_str("result"))) is .Err(_) { return 8 }
+    for file in ["environ", "mem", "maps", "cwd/package.blood"] {
+        if (try std.sys.Fs.read("/proc/$parent/$file")) is .Ok(_) { return 9 }
+    }
+    for family in [2i32, 10, 16, 17] {
+        if family_error(family) != 97 { return 10 }
+    }
+    if family_error(1) != 0 { return 11 }
+    if exit_code(shell) != .Some(7) { return 12 }
+    if exit_code("/usr/bin/env").is_some() { return 13 }
+    0
+}
+
+test "a confined process only reaches its own folders" {
+    provide { std.sys.Host, std.os.Libc, dv.process_sandbox.Sys, TestProcess } {
+        if std.os.uname_arch() != .Some(.X86_64) { return }
+        std.test.with_temp_dir("dv-sandbox") { folder =>
+            std.sys.Fs.make_dir_all("$folder/input")?
+            std.sys.Fs.make_dir_all("$folder/work")?
+            std.sys.Fs.write("$folder/input/source", std.bytes.of_str("source"))?
+            std.sys.Fs.write("$folder/secret", std.bytes.of_str("secret"))?
+            let shell = std.sys.Fs.resolve("/bin/sh")?
+            let parent = std.sys.Process.pid()
+            let child = TestProcess.split(57)
+            if child == 0 { let _ = TestProcess.leave(231, first_open_door(folder, parent, shell).to_u64()) }
+            let code = exit_of(child)
+            let reason = (try std.sys.Fs.read_text("$folder/work/reason")).ok() ?? ""
+            assert reason == ""
+            assert code == 0
+            assert std.sys.Fs.read_text("$folder/input/source")? == "source"
+        }?
+    }
+}
+
+priv fn first_missing_guard(parent: u32) -> i32 needs { TestProcess, dv.process_sandbox.Sys } {
+    if (try dv.process_sandbox.protect_credentials()) is .Err(_) { return 1 }
+    if !(TestProcess.dumpable(157, 3, 0, 0, 0, 0) == 0) { return 2 }
+    if (try dv.process_sandbox.end_with_parent(parent)) is .Err(_) { return 3 }
+    if (try dv.process_sandbox.end_with_parent(1)) is .Ok(_) { return 4 }
+    0
+}
+
+test "a worker hides its memory and an import follows its worker" {
+    provide { std.sys.Host, std.os.Libc, dv.process_sandbox.Sys, TestProcess } {
+        if std.os.uname_arch() != .Some(.X86_64) { return }
+        let parent = std.sys.Process.pid()
+        let child = TestProcess.split(57)
+        if child == 0 { let _ = TestProcess.leave(231, first_missing_guard(parent).to_u64()) }
+        assert exit_of(child) == 0
+    }
+}
+
+test "stopping a group ends every descendant" {
+    provide { std.sys.Host, dv.process_sandbox.Sys } {
+        let launch = std.sys.command("/bin/sh")
+        std.sys.arg(mut launch, "-c")
+        std.sys.arg(mut launch, "sleep 60 & sleep 60 & echo ready; wait")
+        let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(launch, options)?
+        defer std.sys.IoChild.abort(move child)
+        let said = std.bytes.Bytes.new()
+        assert child.read_stdout_within(mut said, 10000000000)? > 0
+        assert !dv.process_sandbox.has_ended(child.pid())?
+        dv.process_sandbox.stop_group(child.pid())
+        while child.read_stdout_within(mut said, 10000000000)? > 0 {}
+        assert child.wait_within(10000000000)? is .Some(.Signal { number }) && number == 9
+        dv.process_sandbox.reap_group(child.pid())
+    }
+}

@@ -1,0 +1,104 @@
+namespace dv.service_hydration
+
+pub struct SkippedBlock {
+    start: u16
+    end: u16
+}
+
+pub struct BinaryRecords {
+    part: PartBytes
+    at: u64
+    buffer: Vec<u8>
+    decoded: u64
+}
+
+pub fn BinaryRecords.new(move part: PartBytes) -> BinaryRecords { BinaryRecords { part, at: 0, buffer: [], decoded: 0 } }
+
+pub fn BinaryRecords.byte(mut records: BinaryRecords) -> u8 fails { SheetFault } {
+    if records.at >= records.part.data.len() { fail sheet_fault("I/O error: ${records.part.end_reason()}") }
+    let out = records.part.data[records.at]
+    records.at += 1
+    out
+}
+
+pub fn BinaryRecords.kind(mut records: BinaryRecords) -> u16 fails { SheetFault } {
+    let low = records.byte()?.to_u16()
+    if low & 0x80 == 0 { return low }
+    let high = records.byte()?.to_u16()
+    (low & 0x7f) | ((high & 0x7f) << 7)
+}
+
+pub fn BinaryRecords.fill(mut records: BinaryRecords) -> u64 fails { SheetFault } {
+    let size: u64 = 0
+    for i in 0..4 {
+        let part = records.byte()?.to_u64()
+        size |= (part & 0x7f) << (7 * i)
+        if part & 0x80 == 0 { break }
+    }
+    if size > records.part.data.len() - records.at { fail sheet_fault("I/O error: ${records.part.end_reason()}") }
+    let kept = std.num.min(size, records.buffer.len())
+    for i in 0..kept { records.buffer[i] = records.part.data[records.at + i] }
+    for i in kept..size { records.buffer.push(records.part.data[records.at + i]) }
+    records.at += size
+    size
+}
+
+pub fn BinaryRecords.find(mut records: BinaryRecords, wanted: u16, blocks: [SkippedBlock]) -> u64 fails { SheetFault } {
+    while true {
+        let kind = records.kind()?
+        let size = records.fill()?
+        if kind == wanted { return size }
+        for block in blocks {
+            if block.start != kind { continue }
+            while records.kind()? != block.end { let _ = records.fill()? }
+            let _ = records.fill()?
+            break
+        }
+    }
+    0
+}
+
+pub fn BinaryRecords.need(records: BinaryRecords, size: u64, name: str) fails { SheetFault } {
+    if records.buffer.len() < size { fail record_length(name, records.buffer.len()) }
+}
+
+pub fn BinaryRecords.u32(records: BinaryRecords, at: u64) -> u32 { u32_at(records.buffer.view_of(), at) }
+
+pub fn BinaryRecords.u16(records: BinaryRecords, at: u64) -> u16 { u16_at(records.buffer.view_of(), at) }
+
+priv fn record_length(name: str, size: u64) -> SheetFault { sheet_fault("Unrecognized $name record length: $size") }
+
+priv fn check_length(name: str, size: u64, least: u64) fails { SheetFault } { if size < least { fail record_length(name, size) } }
+
+priv fn utf16_text(data: [u8]) -> str {
+    if data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return std.text.from_utf8_lossy(data[3..]) }
+    let is_swapped = data.len >= 2 && data[0] == 0xfe && data[1] == 0xff
+    let is_marked = data.len >= 2 && data[0] == 0xff && data[1] == 0xfe
+    let units: Vec<u16> = []
+    let first: u64 = if is_swapped || is_marked { 1 } else { 0 }
+    for i in first..data.len / 2 {
+        let unit = u16_at(data, i * 2)
+        units.push(if is_swapped { (unit >> 8) | (unit << 8) } else { unit })
+    }
+    let out = ""
+    push_units(mut out, units)
+    if data.len % 2 == 1 { out.push_scalar(0xfffd) }
+    out
+}
+
+pub struct WideText {
+    text: str
+    size: u64
+}
+
+pub fn BinaryRecords.wide(mut records: BinaryRecords, from: u64, to: u64) -> WideText fails { SheetFault } {
+    let room = to - from
+    if room < 4 { fail wide_fault(4, room) }
+    let size = 4 + records.u32(from).to_u64() * 2
+    if room < size { fail wide_fault(size, room) }
+    records.decoded += size
+    if records.decoded > records.part.data.len() * 2 { fail sheet_fault("Strings are larger than the workbook part that holds them") }
+    WideText { text: utf16_text(records.buffer.view_range(from + 4, from + size)), size }
+}
+
+priv fn wide_fault(wanted: u64, room: u64) -> SheetFault { sheet_fault("Wide str length exceeds buffer length ($wanted > $room)") }

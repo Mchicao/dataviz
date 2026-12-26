@@ -1,0 +1,253 @@
+namespace dv.service_query
+
+priv struct Joined {
+    step: Step
+    left: Vec<Option<str>>
+    index: std.BTreeMap<str, u64>
+}
+
+priv fn invalid_date() -> dv.service_core.ServiceError { material("Date-part relationship key is not a naive date or timestamp.") }
+
+priv fn day_key(cell: Cell) -> str fails { dv.service_core.ServiceError } {
+    let text = ""
+    match cell {
+        .Timestamp(raw) => { text = raw.clone() }
+        .Scalar(x) => match x {
+            .Date(days) => return "d$days",
+            .DateTime(moment) => {
+                if moment.offset.is_some() { fail invalid_date() }
+                return "d${moment.days}"
+            }
+            .String(raw) => { text = raw.clone() }
+            _ => fail invalid_date(),
+        },
+    }
+    if !is_ascii(text) { fail invalid_date() }
+    if text.len() == 10 {
+        let parsed = dv.query_runtime.parse_scalar("date", text, MAX_SCALAR_BYTES) catch { _ => fail invalid_date() }
+        let .Date(days) = parsed else { fail invalid_date() }
+        return "d$days"
+    }
+    let stamp = parsed_stamp(text) catch { _ => fail invalid_date() }
+    if stamp.aware || text.byte(10) != 'T' { fail invalid_date() }
+    let days = stamp.seconds / 86400
+    "d${if stamp.seconds % 86400 < 0 { days - 1 } else { days }}"
+}
+
+priv fn key_part(cell: Cell, date: bool, as_text: bool) -> Option<str> fails { dv.service_core.ServiceError } {
+    if cell is .Scalar(x) && x is .Null { return .None }
+    if date { return .Some(day_key(cell)?) }
+    match cell {
+        .Timestamp(text) => {
+            if !is_ascii(text) { fail invalid() }
+            let stamp = parsed_stamp(text) catch { _ => fail invalid_date() }
+            .Some("T${stamp.aware}${stamp.seconds}:${stamp.nanos}")
+        }
+        .Scalar(x) => {
+            if as_text && x is .Int(n) { return .Some(dv.query_runtime.canonical_key(.String(n.to_str()))) }
+            let kind = match x {
+                .Bool(_) => "B",
+                .Int(_) => "N",
+                .Float(f) => if f.is_finite() { "N" } else { fail invalid() },
+                .Decimal(d) => if d.exp > 512 || d.exp < -512 { fail invalid() } else { "N" },
+                .Sequence(_, _) => fail invalid(),
+                _ => "",
+            }
+            .Some("$kind${dv.query_runtime.canonical_key(x)}")
+        }
+    }
+}
+
+priv fn column_index(data: Dataset, name: str) -> u64 fails { dv.service_core.ServiceError } {
+    let .Some(i) = index_of(data.columns, name) else { fail material("Relationship physical source_column is missing.") }
+    i
+}
+
+priv fn duplicate_message(step: Step, child: bool) -> str {
+    if child { return "Duplicate lookup key would cause aggregate fanout." }
+    if step.child_unique { "Duplicate fact key violates one-to-one relationship." } else { "Duplicate key violates one-side relationship uniqueness." }
+}
+
+priv fn row_keys(step: Step, child: bool, as_text: bool, data: Dataset, model: SemanticModel, end: u64) -> Vec<Option<str>> fails { dv.service_core.ServiceError } {
+    let unique = if child { step.child_unique } else { step.parent_unique }
+    let indices: Vec<u64> = []
+    for name in if child { step.child_keys.clone() } else { step.parent_keys.clone() } {
+        let .Some(field) = find_field(model, data.name, name) else { fail unsupported() }
+        if field.expression.is_some() { fail unsupported() }
+        indices.push(column_index(data, physical_name(field))?)
+    }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<Option<str>> = []
+    for row in data.rows {
+        check_deadline(end)?
+        let key = ""
+        let present: u64 = 0
+        for i in indices {
+            if i >= row.len() { fail invalid() }
+            if key_part(row[i], step.date_part, as_text)? is .Some(part) {
+                key.push("${part.len()}:$part")
+                present += 1
+            }
+        }
+        if present != indices.len() {
+            if unique && step.date_part { fail material("Date-part relationship one-side keys must not be blank.") }
+            out.push(.None)
+        } else {
+            if unique && !seen.insert(key.clone()) { fail material(duplicate_message(step, child)) }
+            out.push(.Some(key))
+        }
+    }
+    out
+}
+
+priv fn semi_filter(mut plan: Plan, owner: u64, data: Dataset, surviving: Vec<u64>, access: Access, end: u64) -> Vec<u64> fails { dv.service_core.ServiceError } {
+    let given = plan.query.filters.clone()
+    plan.query.filters = []
+    let columns: Vec<str> = []
+    let indices: Vec<u64> = []
+    let filters: Vec<Predicate> = []
+    for filter in given {
+        let reads = false
+        for alias in field_names(filter.expression) { reads = reads || alias_owner(plan, alias) is .Some(i) && i == owner }
+        if !reads {
+            plan.query.filters.push(filter.clone())
+            continue
+        }
+        if filter.expression.kind != "field_ref" { fail unsupported() }
+        if !listed_in(columns, filter.expression.name) {
+            for entry in plan.aliases.entries_cloned() {
+                if entry.1 == filter.expression.name {
+                    columns.push(entry.1.clone())
+                    indices.push(column_index(data, entry.0.name)?)
+                }
+            }
+        }
+        filters.push(filter.clone())
+    }
+    if filters.is_empty() { return surviving.clone() }
+    let id = "__snapshot_id"
+    columns.push(id.clone())
+    let rows: Vec<Vec<Cell>> = []
+    for i in surviving {
+        check_deadline(end)?
+        let row: Vec<Cell> = [data.rows[i][j].clone() for j in indices]
+        row.push(.Scalar(.Int(std.bigint.BigInt.from_u64(i))))
+        rows.push(move row)
+    }
+    let q = QuerySpec.new(data.name)
+    q.select = [SelectItem { expression: Expression.field(id.clone()), alias: id }]
+    q.filters = filters
+    q.parameters = plan.query.parameters.clone()
+    let input = Dataset { name: data.name.clone(), columns, rows, window: .None }
+    let selected = execute_rows(q, SemanticModel.empty(), input, access, data.rows.len(), end)?
+    let keep: Vec<u64> = []
+    for row in selected.rows {
+        if row.len() != 1 { fail invalid() }
+        let .Scalar(x) = row[0] else { fail invalid() }
+        let .Int(n) = x else { fail invalid() }
+        let i = n.to_u64_checked() catch { std.Overflow { .. } => fail invalid() }
+        if (try surviving.binary_search(i)).is_err() { fail invalid() }
+        keep.push(i)
+    }
+    keep
+}
+
+priv fn visible_rows(plan: Plan, model: SemanticModel, datasets: std.BTreeMap<str, Dataset>, access: Access, end: u64) -> Vec<Vec<u64>> fails { dv.service_core.ServiceError } {
+    let cells: u64 = 0
+    let out: Vec<Vec<u64>> = []
+    for owner in plan.owners {
+        let .Some(data) = datasets.get_view(owner) else { fail material("Relationship datasource is not materialized") }
+        if data.name != owner { fail insecure() }
+        cells = cells.saturating_add(data.rows.len().saturating_mul(data.columns.len()))
+        if cells > MAX_INPUT_CELLS || data.rows.len() > MAX_INPUT_ROWS || data.columns.len() > MAX_INPUT_COLUMNS {
+            fail too_large("Relationship inputs exceed the query input budget.")
+        }
+        let rules = rules_for(model, data.name, data.columns, .None, access)?
+        let indices: Vec<u64> = []
+        for i in 0..data.rows.len() {
+            check_deadline(end)?
+            if data.rows[i].len() != data.columns.len() { fail invalid() }
+            if row_allowed(rules, data.rows[i])? { indices.push(i) }
+        }
+        out.push(move indices)
+    }
+    out
+}
+
+priv fn owned_data(datasets: std.BTreeMap<str, Dataset>, plan: Plan, owner: u64) -> view Dataset from datasets fails { dv.service_core.ServiceError } {
+    let .Some(data) = datasets.get_view(plan.owners[owner]) else { fail material("Relationship datasource is not materialized") }
+    data
+}
+
+priv fn join_steps(mut plan: Plan, model: SemanticModel, datasets: std.BTreeMap<str, Dataset>, mut visible: Vec<Vec<u64>>, access: Access, end: u64) -> Vec<Joined> fails { dv.service_core.ServiceError } {
+    let links: Vec<Joined> = []
+    let rights: Vec<Vec<Option<str>>> = []
+    for step in plan.steps.clone() {
+        let child = owned_data(datasets, plan, step.child)?
+        let parent = owned_data(datasets, plan, step.parent)?
+        let .Some(l) = find_field(model, parent.name, step.parent_keys[0]) else { fail unsupported() }
+        let .Some(r) = find_field(model, child.name, step.child_keys[0]) else { fail unsupported() }
+        let integer = integer_owner(step, l.data_type, r.data_type)
+        let left = row_keys(step, false, integer is .Some(i) && i == step.parent, parent, model, end)?
+        rights.push(row_keys(step, true, integer is .Some(i) && i == step.child, child, model, end)?)
+        if step.semi {
+            visible[step.child] = semi_filter(mut plan, step.child, child, visible[step.child], access, end)?
+        } else if !step.child_unique { fail unsupported() }
+        links.push(Joined { step: step.clone(), left, index: std.BTreeMap.new<str, u64>() })
+    }
+    for k in 0..links.len() {
+        let at = links.len() - k - 1
+        let step = links[at].step.clone()
+        for i in visible[step.child] {
+            check_deadline(end)?
+            if rights[at][i] is .Some(key) { links[at].index.insert(key.clone(), i) }
+        }
+        if step.required {
+            let kept: Vec<u64> = []
+            for i in visible[step.parent] {
+                if links[at].left[i] is .Some(key) && links[at].index.contains(key) { kept.push(i) }
+            }
+            visible[step.parent] = kept
+        }
+    }
+    links
+}
+
+priv fn execute_related(move plan: Plan, model: SemanticModel, datasets: std.BTreeMap<str, Dataset>, access: Access, cap: u64, end: u64) -> Dataset fails { dv.service_core.ServiceError } {
+    if plan.context || !plan.parts.is_empty() || !plan.detached.is_empty() { fail unsupported() }
+    let visible = visible_rows(plan, model, datasets, access, end)?
+    let links = join_steps(mut plan, model, datasets, mut visible, access, end)?
+    let columns: Vec<str> = []
+    let chosen: Vec<(u64, u64)> = []
+    for entry in plan.aliases.entries_cloned() {
+        let .Some(i) = index_of(plan.owners, entry.0.entity) else { fail invalid() }
+        if is_semi_child(plan, i) { continue }
+        columns.push(entry.1.clone())
+        chosen.push((i, column_index(owned_data(datasets, plan, i)?, entry.0.name)?))
+    }
+    let rows: Vec<Vec<Cell>> = []
+    let bytes: u64 = 0
+    for first in visible[0] {
+        check_deadline(end)?
+        let indices = Vec.filled<Option<u64>>(plan.owners.len(), .None)
+        indices[0] = .Some(first)
+        for link in links {
+            if link.step.semi { continue }
+            if indices[link.step.parent] is .Some(j) && link.left[j] is .Some(key) { indices[link.step.child] = link.index.get_cloned(key) }
+        }
+        let row: Vec<Cell> = []
+        for pair in chosen {
+            let cell: Cell = .Scalar(.Null)
+            if indices[pair.0] is .Some(j) { cell = owned_data(datasets, plan, pair.0)?.rows[j][pair.1].clone() }
+            bytes = bytes.saturating_add(match cell {
+                .Scalar(x) => dv.query_runtime.heap_bytes(x) + SCALAR_BYTES,
+                .Timestamp(text) => text.len(),
+            })
+            if bytes > MAX_INPUT_BYTES { fail too_large("Relationship inputs exceed the query memory budget.") }
+            row.push(cell)
+        }
+        rows.push(move row)
+    }
+    let data = Dataset { name: plan.query.from_datasource.clone(), columns, rows, window: .None }
+    execute_rows(plan.query, SemanticModel.empty(), data, access, cap, end)?
+}

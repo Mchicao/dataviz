@@ -1,0 +1,283 @@
+namespace dv.dataviz_worker
+
+priv const AUTO_DATE_TABLE: str = "LocalDateTable_"
+
+priv struct AutoDate {
+    local: str
+    target: str
+    date: str
+}
+
+priv struct VariationLevel {
+    key: Vec<str>
+    entity: str
+    name: str
+}
+
+priv struct Variation {
+    fact: str
+    column: u64
+    relationship: str
+    default_hierarchy: str
+    hierarchy: str
+    level: str
+}
+
+priv struct ResolvedLevels {
+    model: std.json.Value
+    levels: std.BTreeMap<str, VariationLevel>
+}
+
+priv fn joins_on_date(relationship: FlatNode, fact: str, column: FlatNode, local: str) -> bool {
+    let attributes = relationship.attributes
+    let from = items(attributes, "from_columns")
+    is_text(attributes, "from_table", fact) && from.len() == 1 && from[0].as_str() == .Some(column.name.clone())
+        && is_text(attributes, "to_table", local) && size_of(attributes, "to_columns") == 1 && is_flag(attributes, "is_active")
+        && (is_text(attributes, "cross_filter", "single") || is_text(attributes, "cross_filter", "oneDirection"))
+        && (is_text(attributes, "cardinality", "") || is_text(attributes, "cardinality", "many_to_one"))
+        && is_text(field(relationship.raw.clone() ?? .Null, "properties"), "joinOnDateBehavior", "datePartOnly")
+        && (is_text(column.attributes, "data_type_hint", "datetime") || is_text(column.attributes, "data_type_hint", "date"))
+}
+
+priv fn is_calendar(nodes: Vec<FlatNode>, table: u64, fact: str, column: str, date: str) -> bool {
+    let marks = tagged_children(nodes, table, ["annotation"], .Some("__PBI_LocalDateTable"))
+    let partitions = tagged_children(nodes, table, ["partition"], .None)
+    let dates = tagged_children(nodes, table, ["column"], .Some(date.clone()))
+    if marks.len() != 1 || partitions.len() != 1 || dates.len() != 1 { return false }
+    let shown = "'${std.text.replace(fact, "'", "''")}'[$column]"
+    let calendar = "Calendar(Date(Year(MIN($shown)), 1, 1), Date(Year(MAX($shown)), 12, 31))"
+    dv.pycompat.lower(dv.pycompat.strip(attr_shown(nodes[marks[0]].attributes, "value"))) == "true"
+        && dv.pycompat.lower(attr_shown(nodes[partitions[0]].attributes, "source_kind")) == "calculated"
+        && spaced(attr_shown(nodes[partitions[0]].attributes, "source_expression")) == calendar
+        && is_text(nodes[dates[0]].attributes, "data_type_hint", "datetime")
+}
+
+priv fn auto_date_of(nodes: Vec<FlatNode>, levels: std.BTreeMap<str, HierarchyLevel>, v: Variation) -> Option<AutoDate> {
+    let relationship = nodes[only_tagged(nodes, "relationship", v.relationship)?].clone()
+    let (local, default_hierarchy) = split_property(v.default_hierarchy)
+    if default_hierarchy != v.hierarchy || !joins_on_date(relationship, v.fact, nodes[v.column], local) { return .None }
+    let date = dv.pycompat.scalar_text(items(relationship.attributes, "to_columns")[0])?
+    let table = only_tagged(nodes, "table", local)?
+    if !is_calendar(nodes, table, v.fact, nodes[v.column].name, date) { return .None }
+    let level = levels.get_cloned(key_of([local.clone(), v.hierarchy.clone(), v.level.clone()]))?
+    let target = level.column.clone()?
+    if tagged_children(nodes, table, ["column", "calculated_column"], .Some(target.clone())).len() != 1 { return .None }
+    .Some(AutoDate { local, target, date })
+}
+
+priv struct FoundLevel {
+    key: Vec<str>
+    found: Option<AutoDate>
+}
+
+priv fn count_named(variations: Vec<std.json.Value>, name: str) -> u64 {
+    let count: u64 = 0
+    for variation in variations {
+        if is_text(variation, "name", name) { count += 1 }
+    }
+    count
+}
+
+priv fn auto_date_levels(nodes: Vec<FlatNode>) -> std.BTreeMap<str, FoundLevel> {
+    let levels = hierarchy_columns(nodes)
+    let known: Vec<HierarchyLevel> = []
+    for key in levels.keys_cloned() {
+        if levels.get_cloned(key) is .Some(level) && level.column.is_some() { known.push(level.clone()) }
+    }
+    let out = std.BTreeMap.new<str, FoundLevel>()
+    for at in 0..nodes.len() {
+        if !(nodes[at].tag is "column" | "calculated_column") || !has_parent(nodes, at, .None, "table") { continue }
+        let fact = nodes[nodes[at].parent ?? 0].name.clone()
+        let variations = items(nodes[at].attributes, "variations")
+        for variation in variations {
+            let .Some(name) = text_field(variation, "name") else { continue }
+            let .Some(default) = text_field(variation, "default_hierarchy") else { continue }
+            let (local, hierarchy) = split_property(default)
+            let is_only = count_named(variations, name) == 1
+            for level in known {
+                if level.owner != local || level.hierarchy != hierarchy { continue }
+                let parts: Vec<str> = [fact.clone(), nodes[at].name.clone(), name.clone(), hierarchy.clone(), level.level.clone()]
+                let key = key_of(parts)
+                let found: Option<AutoDate> = if !is_only || out.contains(key) {
+                    .None
+                } else {
+                    auto_date_of(nodes, levels, Variation {
+                        fact: fact.clone(), column: at, relationship: filled_text(variation, "relationship"), default_hierarchy: default.clone(),
+                        hierarchy: hierarchy.clone(), level: level.level.clone(),
+                    })
+                }
+                out.insert(key, FoundLevel { key: parts, found })
+            }
+        }
+    }
+    out
+}
+
+priv fn between(content: str, prefix: str, suffix: str) -> Option<str> {
+    let rest = without_prefix(content, prefix)?
+    if rest.ends_with(suffix) { .Some(rest[0..rest.len() - suffix.len()].clone()) } else { .None }
+}
+
+priv fn auto_date_part(nodes: Vec<FlatNode>, table: u64, name: str, date: str, depth: u64) -> Option<str> {
+    if depth > 2 { return .None }
+    let matches = tagged_children(nodes, table, ["calculated_column"], .Some(name.clone()))
+    if matches.len() != 1 { return .None }
+    let body = spaced(attr_shown(nodes[matches[0]].attributes, "expression"))
+    if body == "YEAR([$date])" { return .Some("year") }
+    if body == "MONTH([$date])" { return .Some("month") }
+    if body == "DAY([$date])" { return .Some("day") }
+    if between(body, "INT(([", "] + 2) / 3)") is .Some(inner) {
+        return if auto_date_part(nodes, table, inner, date, depth + 1) == .Some("month") { .Some("quarter") } else { .None }
+    }
+    if between(body, "\"Qtr \" & [", "]") is .Some(inner) && auto_date_part(nodes, table, inner, date, depth + 1) == .Some("quarter") {
+        return .Some("quarter_label")
+    }
+    .None
+}
+
+priv fn typed_expression(kind: str, name: str, op: str, data_type: str, value: std.json.Value, move children: Vec<std.json.Value>) -> std.json.Value {
+    object([
+        ("kind", quoted(kind)),
+        ("name", quoted(name)),
+        ("entity", quoted("")),
+        ("value", value.clone()),
+        ("data_type", quoted(data_type)),
+        ("op", quoted(op)),
+        ("distinct", flag(false)),
+        ("children", listed(move children)),
+    ])
+}
+
+priv fn auto_date_expression(part: str, source: std.json.Value) -> std.json.Value {
+    if part != "quarter_label" { return typed_expression("func", part, "", "integer", .Null, [source.clone()]) }
+    let quarter = typed_expression("func", "quarter", "", "integer", .Null, [source.clone()])
+    let shown = typed_expression("func", "to_string", "", "string", .Null, [quarter])
+    let prefix = typed_expression("literal", "", "", "string", quoted("Qtr "), [])
+    let label = typed_expression("binary", "", "concat", "string", .Null, [prefix, shown])
+    let blank = typed_expression("func", "is_blank", "", "boolean", .Null, [source.clone()])
+    let missing = typed_expression("literal", "", "", "string", .Null, [])
+    typed_expression("conditional", "", "", "string", .Null, [blank, missing, label])
+}
+
+priv fn referenced_levels(nodes: Vec<FlatNode>) -> std.BTreeSet<str> fails { dv.service_core.ServiceError } {
+    let out = std.BTreeSet.new<str>()
+    for node in nodes {
+        if node.kind != "visual" { continue }
+        for found in query_state_fields(node.raw.clone() ?? .Null) {
+            if has(found, "HierarchyLevel") { let _ = out.insert(key_of(hierarchy_level_key(field(found, "HierarchyLevel"))?)) }
+        }
+    }
+    out
+}
+
+priv fn model_fields(model: std.json.Value) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    each(model, "entities", { entity =>
+        if text_field(entity, "name") is .Some(owner) {
+            let prefix = owner.clone()
+            each(entity, "fields", { item => if text_field(item, "name") is .Some(name) { out.insert(key_of([prefix.clone(), name.clone()]), item.clone()) } })
+        }
+    })
+    out
+}
+
+priv fn level_field(found: AutoDate, part: str, key: Vec<str>, source_type: str) -> std.json.Value {
+    let source = with(typed_expression("field_ref", key[1], "", source_type, .Null, []), "entity", quoted(key[0]))
+    object([
+        ("name", quoted("${key[1]} ${key[4]}")),
+        ("data_type", quoted(if part == "quarter_label" { "string" } else { "integer" })),
+        ("is_key", flag(false)),
+        ("nullable", flag(true)),
+        ("hidden", flag(true)),
+        ("description", quoted("Power BI auto-date level ${found.local}.${found.target}")),
+        ("source_column", .Null),
+        ("expression", auto_date_expression(part, source)),
+    ])
+}
+
+priv fn with_derived(model: std.json.Value, derived: std.BTreeMap<str, Vec<std.json.Value>>) -> std.json.Value {
+    let used = std.BTreeSet.new<str>()
+    mapped(model, "entities", { entity =>
+        let name = text(entity, "name")
+        let extra = derived.get_cloned(name) ?? []
+        if extra.is_empty() || !used.insert(name) || !field(entity, "fields").is_array() {
+            entity.clone()
+        } else {
+            let fields = items(entity, "fields")
+            for item in extra { fields.push(item.clone()) }
+            with(entity, "fields", listed(fields))
+        }
+    })
+}
+
+priv fn pbix_date_table(model: std.json.Value, entity: str, column: str) -> Option<str> {
+    let found: Option<str> = .None
+    for link in items(model, "relationships") {
+        let target = text(link, "to_entity")
+        let from = items(link, "from_fields")
+        let to = items(link, "to_fields")
+        if field(link, "active").as_bool() != .Some(true) || !is_text(link, "cardinality", "many_to_one") { continue }
+        if !is_text(link, "from_entity", entity) || from.len() != 1 || from[0].as_str() != .Some(column.clone()) { continue }
+        if to.len() != 1 || to[0].as_str() != .Some("Date") || !target.starts_with(AUTO_DATE_TABLE) { continue }
+        if found.is_some() { return .None }
+        found = .Some(target)
+    }
+    found
+}
+
+priv fn pbix_date_levels(nodes: Vec<FlatNode>, model: std.json.Value) -> std.BTreeMap<str, VariationLevel> {
+    let out = std.BTreeMap.new<str, VariationLevel>()
+    let columns = hierarchy_columns(nodes)
+    for node in nodes {
+        if node.kind != "visual" { continue }
+        for item in items(node.raw.clone() ?? .Null, "pbix_bindings") {
+            if !is_text(item, "kind", "HierarchyLevel") || text_field(item, "date_table").is_some() { continue }
+            let owner = items(item, "variation")
+            if owner.len() != 2 { continue }
+            let entity = text(item, "entity")
+            let column = owner[0].as_str() ?? ""
+            let hierarchy = text(item, "hierarchy")
+            let level = text(item, "property")
+            let .Some(table) = pbix_date_table(model, entity, column) else { continue }
+            let .Some(found) = columns.get_cloned(key_of([table.clone(), hierarchy.clone(), level.clone()])) else { continue }
+            let .Some(name) = found.column else { continue }
+            let key: Vec<str> = [entity, column, owner[1].as_str() ?? "", hierarchy, level]
+            out.insert(key_of(key), VariationLevel { key, entity: table, name })
+        }
+    }
+    out
+}
+
+priv fn resolve_variation_levels(nodes: Vec<FlatNode>, model: std.json.Value) -> ResolvedLevels fails { dv.service_core.ServiceError } {
+    let referenced = referenced_levels(nodes)?
+    let fields = model_fields(model)
+    let out = ResolvedLevels { model: model.clone(), levels: pbix_date_levels(nodes, model) }
+    let derived = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let candidates = auto_date_levels(nodes)
+    for joined in candidates.keys_cloned() {
+        let candidate = candidates.get_cloned(joined) ?? continue
+        let .Some(found) = candidate.found else { continue }
+        let key = candidate.key.clone()
+        out.levels.insert(joined.clone(), VariationLevel { key: key.clone(), entity: found.local.clone(), name: found.target.clone() })
+        if !referenced.contains(joined) { continue }
+        let .Some(table) = only_tagged(nodes, "table", found.local) else { continue }
+        let .Some(part) = auto_date_part(nodes, table, found.target, found.date, 0) else { continue }
+        let .Some(source) = fields.get_cloned(key_of([key[0].clone(), key[1].clone()])) else { continue }
+        let .Some(declared) = fields.get_cloned(key_of([found.local.clone(), found.target.clone()])) else { continue }
+        if !is_text(declared, "data_type", if part == "quarter_label" { "string" } else { "integer" }) { continue }
+        let made = level_field(found, part, key, text_field(source, "data_type") ?? "unknown")
+        let name = "${key[1]} ${key[4]}"
+        let made_key = key_of([key[0].clone(), name.clone()])
+        if fields.get_cloned(made_key) is .Some(existing) {
+            if !dv.json.same(existing, made) { continue }
+        } else {
+            fields.insert(made_key, made.clone())
+            let known = derived.get_cloned(key[0]) ?? []
+            known.push(made)
+            derived.insert(key[0].clone(), known)
+        }
+        out.levels.insert(joined.clone(), VariationLevel { key: key.clone(), entity: key[0].clone(), name })
+    }
+    if !derived.is_empty() { out.model = with_derived(model, derived) }
+    out
+}

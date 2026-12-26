@@ -1,0 +1,315 @@
+namespace dv.store_platform
+
+priv const BATCH: u64 = 100
+priv const MIN_UPLOAD_GC_GRACE_SECONDS: f64 = 86400.0
+priv const IDENTITY_TEXT: [str; 6] = ["proposal_id", "proposal_type", "tenant_id", "project_id", "doc_id", "author"]
+priv const PRUNE_UPLOAD_LINKS_SQL: str = "DELETE FROM upload_links WHERE tenant_id=$$1 AND ((used_at IS NOT NULL AND used_at <= $$2) OR (used_at IS NULL AND expires_at <= $$2 AND (claimed_until IS NULL OR (claimed_until <= $$2 AND claimed_until <= $$3))))"
+priv const REFERENCED_UPLOAD_KEYS_SQL: str = "SELECT DISTINCT source_key FROM (SELECT input->>'source_key' AS source_key FROM jobs WHERE tenant_id=$$1 AND jsonb_typeof(input) = 'object' AND jsonb_typeof(input->'source_key') = 'string' UNION ALL SELECT result->>'source_key' AS source_key FROM jobs WHERE tenant_id=$$1 AND jsonb_typeof(result) = 'object' AND jsonb_typeof(result->'source_key') = 'string' UNION ALL SELECT source_key FROM upload_links WHERE tenant_id=$$1 AND source_key IS NOT NULL UNION ALL SELECT key AS source_key FROM versions CROSS JOIN LATERAL (VALUES (render_plan->>'source_key'), (runtime_results->>'source_key'), (runtime_results->'serving'->>'source_key'), (semantic_model->>'source_key'), (presentation_ir->>'source_key'), (presentation_ir->'metadata'->>'source_key')) AS refs(key) WHERE tenant_id=$$1 AND key IS NOT NULL) AS referenced WHERE source_key IS NOT NULL"
+
+@derive(sql.Row)
+priv struct ProposalRow {
+    proposal_id: str
+    proposal_type: Option<str>
+    tenant_id: Option<str>
+    project_id: Option<str>
+    doc_id: Option<str>
+    author: Option<str>
+    base_version: i64
+    base_checksum: Option<str>
+    head_checksum: Option<str>
+    proposal_sha256: Option<str>
+    proposal_payload: str
+    decided_at: dv.service_core.Moment
+}
+
+priv fn ProposalRow.identity_column(row: ProposalRow, key: str) -> Option<str> {
+    match key {
+        "proposal_id" => .Some(row.proposal_id.clone())
+        "proposal_type" => row.proposal_type.clone()
+        "tenant_id" => row.tenant_id.clone()
+        "project_id" => row.project_id.clone()
+        "doc_id" => row.doc_id.clone()
+        "author" => row.author.clone()
+        _ => .None
+    }
+}
+
+priv fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    match value.get_view(key) {
+        .Some(found) => found.as_str()
+        .None => .None
+    }
+}
+
+priv fn owns_proposal(row: ProposalRow, identity: std.json.Value, payload: std.json.Value) -> bool {
+    for key in IDENTITY_TEXT {
+        let .Some(name) = text_member(identity, key) else { return false }
+        if dv.pycompat.strip(name).is_empty() || row.identity_column(key) != .Some(name) { return false }
+    }
+    let checksums: [str; 3] = ["base_checksum", "head_checksum", "candidate_checksum"]
+    for key in checksums {
+        let .Some(digest) = text_member(identity, key) else { return false }
+        if !is_sha256(digest) { return false }
+    }
+    let operations: [str; 3] = ["semantic_ops", "presentation_ops", "interaction_ops"]
+    for key in operations {
+        let .Some(value) = identity.get_view(key) else { return false }
+        let .List { items } = value else { return false }
+        for i in 0..items.len() {
+            if !items.get(i).is_object() { return false }
+        }
+    }
+    if text_member(identity, "proposal_type") != .Some("authoring") { return false }
+    let .Some(version) = identity.get_view("base_version") else { return false }
+    let .Some(number) = exact_integer(version) else { return false }
+    if number < 1 || number != row.base_version { return false }
+    if text_member(identity, "message") is .None { return false }
+    if identity.get_view("origin") is .Some(origin) && origin.as_str() != .Some("native_agent") { return false }
+    if text_member(identity, "base_checksum") != row.base_checksum || text_member(identity, "head_checksum") != row.head_checksum {
+        return false
+    }
+    text_member(identity, "candidate_checksum") == text_member(payload, "candidate_checksum")
+}
+
+priv fn retained_proposal_payload(row: ProposalRow, payload: std.json.Value) -> Option<std.json.Value> {
+    let .Object { keys, values } = payload else { return .None }
+    let .Some(identity) = payload.get_view("identity") else { return .None }
+    if !identity.is_object() || !owns_proposal(row, identity, payload) { return .None }
+    let digest: Option<str> = try canonical_sha256(identity)
+    if digest is .None || digest != row.proposal_sha256 { return .None }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) != "candidate" { out.push(keys.get(i), values.get(i).clone()) }
+    }
+    .Some(out.finish())
+}
+
+priv fn retained_job_input(job_type: str, original: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if job_type == "ENTERPRISE_REFRESH" && original.get_view("schedule_id") is .Some(schedule) {
+        out.push("schedule_id", schedule.clone())
+    }
+    out.finish()
+}
+
+priv fn cutoff(now: std.time.Timestamp, older_than: std.time.Duration) -> std.time.Timestamp fails { dv.service_core.ServiceError } {
+    let shifted: Option<i64> = try now.ns.checked_sub(older_than.ns)
+    let .Some(ns) = shifted else { fail dv.service_core.ServiceError.bad_request("retention window is out of range") }
+    std.time.Timestamp { ns }
+}
+
+@derive(sql.Row)
+priv struct TerminalJob {
+    id: str
+    job_type: str
+    input: str
+}
+
+pub fn prune_terminal_jobs(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let limit = cutoff(now, older_than)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> u64 {
+        prune_jobs_in(tx, tenant_id, limit)?
+    })?
+}
+
+priv fn prune_jobs_in(tx: dv.store.Tenant, tenant_id: str, limit: std.time.Timestamp) -> u64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = tx.all<TerminalJob>(
+        "SELECT id, job_type, input FROM jobs WHERE tenant_id=$$1 AND status IN ('COMPLETED','FAILED','CANCELLED') AND completed_at IS NOT NULL AND completed_at <= $$2 AND input_sha256 IS NULL AND jsonb_typeof(input) = 'object' ORDER BY completed_at, id LIMIT 100 FOR UPDATE SKIP LOCKED",
+        [sql.text(tenant_id), moment_param(limit)],
+    )?
+    for row in rows {
+        let original = stored_json(row.input)?
+        if !original.is_object() { fail dv.service_core.ServiceError.internal("job input is not an object") }
+        let _ = tx.exec(
+            "UPDATE jobs SET input_sha256=$$1, input=$$2, checkpoint=NULL WHERE tenant_id=$$3 AND id=$$4",
+            [
+                sql.text(job_input_sha256(original)?), json_param(retained_job_input(row.job_type, original)), sql.text(tenant_id),
+                sql.text(row.id),
+            ],
+        )?
+    }
+    rows.len()
+}
+
+priv struct ProposalPage {
+    compacted: u64
+    after: Option<(dv.service_core.Moment, str)>
+}
+
+pub fn prune_settled_proposals(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let limit = cutoff(now, older_than)?
+    let after: Option<(dv.service_core.Moment, str)> = .None
+    let compacted: u64 = 0
+    while compacted < BATCH {
+        let page = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> ProposalPage {
+            compact_proposals_in(tx, tenant_id, limit, after, BATCH - compacted)?
+        })?
+        compacted += page.compacted
+        if page.after is .None { break }
+        after = page.after.clone()
+    }
+    compacted
+}
+
+priv fn compact_proposals_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    limit: std.time.Timestamp,
+    after: Option<(dv.service_core.Moment, str)>,
+    budget: u64,
+) -> ProposalPage needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let params: Vec<sql.Val> = [sql.text(tenant_id), moment_param(limit)]
+    let continuation = ""
+    if after is .Some(last) {
+        params.push(moment_param(last.0.at))
+        params.push(sql.text(last.1))
+        continuation = " AND (decided_at, proposal_id) > ($$3,$$4)"
+    }
+    let rows = tx.all<ProposalRow>(
+        "SELECT * FROM agent_proposals WHERE tenant_id=$$1 AND status IN ('approved','rejected') AND decided_at IS NOT NULL AND decided_at <= $$2 AND proposal_payload ? 'candidate'$continuation ORDER BY decided_at, proposal_id LIMIT 100 FOR UPDATE SKIP LOCKED",
+        params,
+    )?
+    let compacted: u64 = 0
+    for row in rows {
+        if compacted == budget { break }
+        let .Some(retained) = retained_proposal_payload(row, stored_json(row.proposal_payload)?) else { continue }
+        let _ = tx.exec(
+            "UPDATE agent_proposals SET proposal_payload=$$1 WHERE tenant_id=$$2 AND proposal_id=$$3",
+            [json_param(retained), sql.text(tenant_id), sql.text(row.proposal_id)],
+        )?
+        compacted += 1
+    }
+    if rows.len() < BATCH { return ProposalPage { compacted, after: .None } }
+    let final = rows[rows.len() - 1].clone()
+    ProposalPage { compacted, after: .Some((final.decided_at, final.proposal_id.clone())) }
+}
+
+pub fn prune_api_usage(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let limit = cutoff(now, older_than)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        let params = [sql.text(tenant_id), moment_param(limit)]
+        let _ = tx.exec("DELETE FROM api_principal_usage WHERE tenant_id=$$1 AND bucket_start <= $$2", params)?
+        let _ = tx.exec(PRUNE_UPLOAD_LINKS_SQL, [sql.text(tenant_id), moment_param(limit), moment_param(now)])?
+        tx.exec("DELETE FROM api_usage WHERE tenant_id=$$1 AND bucket_start <= $$2", params)?
+    })?
+}
+
+pub fn prune_upload_links(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let limit = cutoff(now, older_than)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        tx.exec(PRUNE_UPLOAD_LINKS_SQL, [sql.text(tenant_id), moment_param(limit), moment_param(now)])?
+    })?
+}
+
+priv fn upload_prefix(tenant_id: str) -> str fails { dv.service_core.ServiceError } {
+    "${safe_segment(tenant_id, "tenant_id")?}/uploads/"
+}
+
+priv fn is_tenant_upload_key(tenant_id: str, key: str) -> bool {
+    if key.contains("\\") { return false }
+    for i in 0..key.len() {
+        if key.byte(i) < 32 { return false }
+    }
+    let parts = key.split("/")
+    if parts.len() < 4 || parts[0] != tenant_id || parts[1] != "uploads" { return false }
+    for i in 2..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return false }
+    }
+    true
+}
+
+priv fn expired_upload(
+    tenant_id: str,
+    key: str,
+    uploaded: std.time.Timestamp,
+    limit: std.time.Timestamp,
+    referenced: std.BTreeMap<str, bool>,
+) -> bool {
+    uploaded.ns < limit.ns && !referenced.contains(key) && is_tenant_upload_key(tenant_id, key)
+}
+
+priv fn upload_gc_limit(settings: LifecycleSettings, as_of: std.time.Timestamp) -> std.time.Timestamp fails { dv.service_core.ServiceError } {
+    let seconds = if settings.gc_grace_seconds > MIN_UPLOAD_GC_GRACE_SECONDS {
+        settings.gc_grace_seconds
+    } else {
+        MIN_UPLOAD_GC_GRACE_SECONDS
+    }
+    let micros = seconds * 1000000.0
+    if micros >= MAX_GRACE_MICROS { fail dv.service_core.ServiceError.internal("upload collection grace is out of range") }
+    let whole: i64 = micros.to_i64()
+    let grace: Option<i64> = try whole.checked_mul(1000)
+    let .Some(ns) = grace else { fail dv.service_core.ServiceError.internal("upload collection grace is out of range") }
+    let shifted: Option<i64> = try as_of.ns.checked_sub(ns)
+    let .Some(value) = shifted else { fail dv.service_core.ServiceError.internal("upload collection grace is out of range") }
+    std.time.Timestamp { ns: value }
+}
+
+@derive(sql.Row)
+priv struct UploadRef {
+    source_key: str
+}
+
+priv fn referenced_upload_keys(tenant_id: str) -> std.BTreeMap<str, bool> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<UploadRef> {
+        tx.all<UploadRef>(REFERENCED_UPLOAD_KEYS_SQL, [sql.text(tenant_id)])?
+    })?
+    let referenced = std.BTreeMap.new<str, bool>()
+    for row in rows { referenced.insert(row.source_key.clone(), true) }
+    referenced
+}
+
+priv fn collect_uploads_under_lock(
+    session: u64,
+    tenant_id: str,
+    limit: std.time.Timestamp,
+    as_of: std.time.Timestamp,
+) -> i64 needs { sql.Db, Sessions, ImageObjects } fails { dv.service_core.ServiceError } {
+    ping(session)?
+    let removed = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        tx.exec(PRUNE_UPLOAD_LINKS_SQL, [sql.text(tenant_id), moment_param(limit), moment_param(as_of)])?
+    })?
+    if !ImageObjects.available() { return removed }
+    let uploaded = ImageObjects.list_uploaded(upload_prefix(tenant_id)?)?
+    if uploaded.is_empty() { return removed }
+    let referenced = referenced_upload_keys(tenant_id)?
+    for item in uploaded {
+        if expired_upload(tenant_id, item.key, item.uploaded, limit, referenced) {
+            ping(session)?
+            match (try ImageObjects.delete(item.key)) {
+                .Ok(_) => { removed += 1 }
+                .Err(problem) => {
+                    if problem.status != 404 { fail problem }
+                }
+            }
+        }
+    }
+    removed
+}
+
+pub fn collect_abandoned_uploads(
+    settings: LifecycleSettings,
+    tenant_id: str,
+    as_of: std.time.Timestamp,
+) -> i64 needs { sql.Db, Sessions, ImageObjects, LifecycleEvents } fails { dv.service_core.ServiceError } {
+    if !settings.enabled { fail dv.service_core.ServiceError.internal("GC requires lifecycle coordination") }
+    let segment = safe_segment(tenant_id, "tenant_id")?
+    let limit = upload_gc_limit(settings, as_of)?
+    let session = try { Sessions.open()? } catch { e => fail dv.store.checkout_failed(e) }
+    let locked = try take_advisory_lock(session, segment, true)
+    match locked {
+        .Err(problem) => {
+            Sessions.close(session)
+            fail problem
+        }
+        .Ok(acquired) => {
+            if !acquired {
+                Sessions.close(session)
+                LifecycleEvents.emit("upload_gc_busy", segment, "")
+                return 0
+            }
+        }
+    }
+    let outcome = try collect_uploads_under_lock(session, segment, limit, as_of)
+    Sessions.close(session)
+    outcome?
+}

@@ -1,0 +1,93 @@
+namespace dv.validate_pbip_output
+
+@derive(Copy)
+priv struct Tally {
+    projections: u64
+    broken: u64
+    invalid_series: u64
+}
+
+priv struct BindingReport {
+    errors: Vec<str>
+    expected_empty: Vec<str>
+}
+
+priv fn text_at(value: std.json.Value, path: [str]) -> Option<str> {
+    if path.is_empty() { return value.as_str() }
+    let .Some(next) = value.get_view(path[0]) else { return .None }
+    text_at(next, path[1..])
+}
+
+priv fn object_at(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_object() { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn column_target(column: std.json.Value) -> Option<(str, str)> {
+    let .Some(entity) = text_at(column, ["Expression", "SourceRef", "Entity"]) else { return .None }
+    let .Some(property) = text_at(column, ["Property"]) else { return .None }
+    if entity.is_empty() || property.is_empty() { .None } else { .Some((entity, property)) }
+}
+
+priv fn field_target(field: std.json.Value) -> Option<(str, str)> {
+    if object_at(field, "Measure") is .Some(measure) { return column_target(measure) }
+    if object_at(field, "Aggregation") is .Some(aggregation) {
+        let .Some(expression) = object_at(aggregation, "Expression") else { return .None }
+        let .Some(column) = object_at(expression, "Column") else { return .None }
+        return column_target(column)
+    }
+    let .Some(column) = object_at(field, "Column") else { return .None }
+    column_target(column)
+}
+
+priv fn check_projection(role: str, projection: std.json.Value, objects: std.BTreeSet<str>, mut tally: Tally) {
+    tally.projections += 1
+    let field = object_at(projection, "field") ?? std.json.Value.Null
+    if role == "Series" && field.get_view("Column").is_none() { tally.invalid_series += 1 }
+    let .Some(target) = field_target(field) else { return }
+    if !objects.contains("${target.0}.${dv.pycompat.lower(target.1)}") { tally.broken += 1 }
+}
+
+priv fn check_visual(visual: std.json.Value, objects: std.BTreeSet<str>, mut tally: Tally) {
+    let .Some(query) = object_at(visual, "query") else { return }
+    let .Some(.Object { keys, values }) = query.get_view("queryState") else { return }
+    for i in 0..keys.len() {
+        let role = keys.get(i).clone()
+        let .Some(.List { items }) = values.get(i).get_view("projections") else { continue }
+        for j in 0..items.len() { check_projection(role, items.get(j), objects, mut tally) }
+    }
+}
+
+priv fn check_bindings(project: Project, pages: Vec<Page>) -> BindingReport {
+    let report = BindingReport { errors: [], expected_empty: [] }
+    let objects = model_objects(project.semantic_model)
+    if objects.is_empty() { return report }
+    let allowed: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if project.expected_empty_pages is .Some(names) {
+        for name in names { let _ = allowed.insert(name.clone()) }
+    }
+    let tally = Tally { projections: 0, broken: 0, invalid_series: 0 }
+    let empty: u64 = 0
+    for page in pages {
+        if !page.visuals_dir_exists { continue }
+        for snapshot in page.visuals {
+            if !snapshot.visual_json_exists || !snapshot.readable { continue }
+            let .Some(document) = embedded_json(snapshot.content) else { continue }
+            if !document.is_object() { continue }
+            let visual = object_at(document, "visual") ?? std.json.Value.Null
+            if (text_at(visual, ["visualType"]) ?? "") == "textbox" { continue }
+            tally.projections = 0
+            check_visual(visual, objects, mut tally)
+            if tally.projections > 0 { continue }
+            if page.display_name.is_empty() || !allowed.contains(page.normalized_display_name) {
+                empty += 1
+            } else if !report.expected_empty.contains(page.display_name) {
+                report.expected_empty.push(page.display_name.clone())
+            }
+        }
+    }
+    if tally.broken > 0 { report.errors.push("BINDING_ROTO_${tally.broken}") }
+    if empty > 0 { report.errors.push("VISUAL_VACIO_$empty") }
+    if tally.invalid_series > 0 { report.errors.push("ROL_INVALIDO_SERIES_${tally.invalid_series}") }
+    report
+}

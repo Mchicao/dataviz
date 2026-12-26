@@ -1,0 +1,94 @@
+namespace dv.service_http
+
+pub const HTTP_REQUESTS_TOTAL: str = "dataviz_http_requests_total"
+pub const HTTP_REQUEST_LATENCY_SECONDS: str = "dataviz_http_request_latency_seconds"
+pub const UNMATCHED_ROUTE: str = "unmatched"
+priv const EXACT_INTEGER_LIMIT: f64 = 9007199254740992.0
+
+priv struct Sample {
+    labels: Vec<(str, str)>
+    value: f64
+}
+
+priv struct Series { samples: std.BTreeMap<str, Sample> }
+
+priv struct Registry { series: std.BTreeMap<str, Series> }
+
+pub shareable service Metrics {
+    fn inc(name: str, labels: Vec<(str, str)>, value: f64) fails { dv.service_core.ServiceError };
+    fn render() -> str;
+}
+
+priv fn sorted_labels(labels: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out = labels.clone()
+    out.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+priv fn label_key(labels: Vec<(str, str)>) -> str {
+    let out = ""
+    for label in labels { out.push("${label.0}\0${label.1}\0") }
+    out
+}
+
+priv fn add_sample(mut registry: Registry, name: str, labels: Vec<(str, str)>, value: f64) {
+    let ordered = sorted_labels(labels)
+    let key = label_key(ordered)
+    let series = registry.series.remove(name) ?? Series { samples: std.BTreeMap.new<str, Sample>() }
+    let sample = series.samples.remove(key) ?? Sample { labels: ordered, value: 0.0 }
+    sample.value += value
+    series.samples.insert(move key, move sample)
+    registry.series.insert(name.clone(), move series)
+}
+
+priv fn escaped_label(value: str) -> str { value.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"") }
+
+priv fn metric_number(value: f64) -> str {
+    if std.f64.trunc(value) == value && std.f64.abs(value) < EXACT_INTEGER_LIMIT { return std.text.show(value.to_i64()) }
+    dv.pycompat.float_repr(value)
+}
+
+priv fn write_series(mut out: str, name: str, series: Series) {
+    out.push("# TYPE $name counter\n")
+    series.samples.for_each { _key, sample =>
+        out.push(name)
+        if !sample.labels.is_empty() {
+            let parts = ["${label.0}=\"${escaped_label(label.1)}\"" for label in sample.labels]
+            out.push("{${std.text.join(parts, ",")}}")
+        }
+        out.push(" ${metric_number(sample.value)}\n")
+    }
+}
+
+priv fn render_registry(registry: Registry) -> str {
+    let out = ""
+    registry.series.for_each { name, series => write_series(mut out, name, series) }
+    out
+}
+
+pub layer Metrics.Memory: Metrics {
+    let registry: std.sync.Mutex<Registry> = std.sync.Mutex.new(Registry { series: std.BTreeMap.new<str, Series>() })
+
+    fn inc(name: str, labels: Vec<(str, str)>, value: f64) fails { dv.service_core.ServiceError } {
+        if !value.is_finite() || value < 0.0 {
+            fail dv.service_core.ServiceError.bad_request("counter values must be non-negative")
+        }
+        registry.with { mut held => add_sample(mut held, name, labels, value) }
+    }
+
+    fn render() -> str {
+        let out = ""
+        registry.with { mut held => { out = render_registry(held) } }
+        out
+    }
+}
+
+pub fn status_class(status: u16) -> str { "${status / 100}xx" }
+
+priv fn observe(method: str, route: str, status: u16, elapsed: f64) needs { Metrics } {
+    let _ = try Metrics.inc(HTTP_REQUESTS_TOTAL, [
+        ("method", method.clone()), ("route", route.clone()), ("status_class", status_class(status)),
+    ], 1.0)
+    let _ = try Metrics.inc("${HTTP_REQUEST_LATENCY_SECONDS}_count", [("method", method.clone()), ("route", route.clone())], 1.0)
+    let _ = try Metrics.inc("${HTTP_REQUEST_LATENCY_SECONDS}_sum", [("method", method.clone()), ("route", route.clone())], elapsed)
+}

@@ -1,0 +1,160 @@
+namespace dv.dax_parser.power_query_rows
+
+pub const BYTES: u64 = 100663296
+pub const CELLS: u64 = 2000000
+pub const MAX_EXACT: i64 = 9007199254740992
+priv const INDEX_FIELDS: [str; 3] = ["count", "initial", "step"]
+priv const DISTINCT_FIELDS: [str; 1] = ["keys"]
+priv const SORT_FIELDS: [str; 1] = ["timestamps"]
+
+pub enum Key {
+    Null
+    Logical { value: bool }
+    Number { bits: u64 }
+    Text { text: str }
+}
+
+priv struct Unsupported {}
+
+pub fn index_values(count: u64, initial: i64, step: i64) -> Option<Vec<i64>> {
+    if count > CELLS { return .None }
+    let out: Vec<i64> = []
+    for i in 0..count.to_i64() {
+        let found: Option<i64> = try { initial.checked_add(step.checked_mul(i)?)? }
+        let .Some(value) = found else { return .None }
+        if value > MAX_EXACT || value < -MAX_EXACT { return .None }
+        out.push(value)
+    }
+    .Some(out)
+}
+
+priv fn row_key(row: Vec<Key>) -> str {
+    let out = ""
+    for key in row {
+        out.push(match key {
+            .Null => "n",
+            .Logical { value } => if value { "t" } else { "f" },
+            .Number { bits } => "#$bits;",
+            .Text { text } => "s${text.len()}:$text",
+        })
+    }
+    out
+}
+
+priv fn is_bounded(width: u64, rows: u64) -> bool { width > 0 && rows <= CELLS / width }
+
+pub fn distinct_positions(keys: Vec<Vec<Key>>) -> Option<Vec<u64>> {
+    let width: u64 = if keys.is_empty() { 1 } else { keys[0].len() }
+    if !is_bounded(width, keys.len()) { return .None }
+    let seen = std.BTreeMap.new<str, ()>()
+    let out: Vec<u64> = []
+    for i in 0..keys.len() {
+        if keys[i].len() != width { return .None }
+        let key = row_key(keys[i])
+        if !seen.contains(key) {
+            seen.insert(key, ())
+            out.push(i)
+        }
+    }
+    .Some(out)
+}
+
+pub fn sort_timestamps(timestamps: Vec<Option<dv.dax_parser.timestamps.Timestamp>>) -> Option<Vec<u64>> {
+    if timestamps.len() > CELLS { return .None }
+    let out: Vec<u64> = []
+    let known: Vec<(dv.dax_parser.timestamps.Timestamp, u64)> = []
+    for i in 0..timestamps.len() {
+        if timestamps[i] is .Some(time) {
+            if time.offset != 0 { return .None }
+            known.push((time, i))
+        } else {
+            out.push(i)
+        }
+    }
+    known.sort_by { a, b => dv.dax_parser.timestamps.compare(a.0, b.0) }
+    for entry in known { out.push(entry.1) }
+    .Some(out)
+}
+
+priv fn key_of(value: std.json.Value) -> Key fails { dv.dax_parser.serde.Invalid } {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Logical(flag),
+        .Str { value: text } => .Text(text.clone()),
+        .Number { .. } => {
+            let .Some(real) = dv.dax_parser.serde.number_f64(value) else { fail dv.dax_parser.serde.Invalid {} }
+            if std.f64.abs(real) > dv.dax_parser.reals.LARGEST_EXACT { fail dv.dax_parser.serde.Invalid {} }
+            .Number(if real == 0.0 { 0 } else { real.to_bits() })
+        }
+        _ => fail dv.dax_parser.serde.Invalid {},
+    }
+}
+
+priv fn distinct(body: std.json.Value) -> Option<Vec<u64>> fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(body, DISTINCT_FIELDS)?
+    let rows = dv.dax_parser.serde.row_list(dv.dax_parser.serde.required(body, DISTINCT_FIELDS, 0)?)?
+    let width: u64 = if rows.is_empty() { 1 } else { rows[0].len() }
+    if !is_bounded(width, rows.len()) { return .None }
+    let keys: Vec<Vec<Key>> = []
+    for row in rows {
+        if row.len() != width { return .None }
+        let converted: Vec<Key> = []
+        for value in row { converted.push(key_of(value)?) }
+        keys.push(converted)
+    }
+    distinct_positions(keys)
+}
+
+priv fn sorted(body: std.json.Value) -> Option<Vec<u64>> fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(body, SORT_FIELDS)?
+    let given = dv.dax_parser.serde.list(dv.dax_parser.serde.required(body, SORT_FIELDS, 0)?)?
+    if given.len() > CELLS { return .None }
+    let parsed: Vec<Option<dv.dax_parser.timestamps.Timestamp>> = []
+    for value in given {
+        if value.is_null() {
+            parsed.push(.None)
+        } else {
+            let .Some(text) = value.as_str() else { fail dv.dax_parser.serde.Invalid {} }
+            let .Some(time) = dv.dax_parser.timestamps.parse_rfc3339(text) else { return .None }
+            parsed.push(.Some(time))
+        }
+    }
+    sort_timestamps(parsed)
+}
+
+priv fn indexed(body: std.json.Value) -> Option<Vec<i64>> fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(body, INDEX_FIELDS)?
+    index_values(
+        dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(body, INDEX_FIELDS, 0)?)?,
+        dv.dax_parser.serde.signed(dv.dax_parser.serde.required(body, INDEX_FIELDS, 1)?)?,
+        dv.dax_parser.serde.signed(dv.dax_parser.serde.required(body, INDEX_FIELDS, 2)?)?,
+    )
+}
+
+priv fn evaluate(request: std.json.Value) -> std.json.Value fails { dv.dax_parser.serde.Invalid } {
+    let .Object { keys, values } = request else { fail dv.dax_parser.serde.Invalid {} }
+    if keys.len() != 1 { fail dv.dax_parser.serde.Invalid {} }
+    let items = std.buf.new<std.json.Value>()
+    if keys.get(0) == "index" {
+        let .Some(found) = indexed(values.get(0))? else { return .Null }
+        for value in found { items.push(std.json.Value.from_i64(value)) }
+        return .List { items }
+    }
+    let positions: Option<Vec<u64>> = match keys.get(0) {
+        "distinct" => distinct(values.get(0))?,
+        "sort" => sorted(values.get(0))?,
+        _ => fail dv.dax_parser.serde.Invalid {},
+    }
+    let .Some(found) = positions else { return .Null }
+    for value in found { items.push(std.json.Value.from_u64(value)) }
+    .List { items }
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let result: std.json.Value = .Null
+    if input.len() <= BYTES {
+        let answer: Option<std.json.Value> = try { evaluate(dv.dax_parser.serde.parse(input)?)? }
+        if answer is .Some(found) { result = found.clone() }
+    }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(result.encode()))
+}

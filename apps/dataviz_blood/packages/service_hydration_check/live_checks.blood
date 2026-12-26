@@ -1,0 +1,198 @@
+namespace dv.service_hydration_check
+
+priv const EXTRACT: str = "Data/Extracts/Sample _ Superstore.hyper"
+priv const SUPERSTORE_AST: str = r#"{"schema_version":"2.0.0","origin_kind":"tableau","root":{"node_id":"root","kind":"document","origin_kind":"tableau","origin_tag":"workbook","children":[
+{"node_id":"superstore","kind":"datasource","origin_kind":"tableau","origin_tag":"datasource","name":"Sample - Superstore","attributes":{"packaged_files":["Data/Extracts/Sample _ Superstore.hyper"],"federation":{"kind":"table","name":"Orders"},"extract_column_bindings":{"Data/Extracts/Sample _ Superstore.hyper":{
+"Category":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Category]",
+"City":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[City]",
+"Country/Region":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Country/Region]",
+"Customer Name":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Customer Name]",
+"Discount":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Discount]",
+"Order Date":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Order Date]",
+"Order ID (Returns)":"[Returns_2AA0FE4D737A4F63970131D0E7480A03].[Order ID]",
+"Order ID":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Order ID]",
+"Person":"[People_D73023733B004CC1B3CB1ACF62F4A965].[Person]",
+"Postal Code":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Postal Code]",
+"Product Name":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Product Name]",
+"Profit":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Profit]",
+"Quantity":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Quantity]",
+"Region (People)":"[People_D73023733B004CC1B3CB1ACF62F4A965].[Region]",
+"Region":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Region]",
+"Returned":"[Returns_2AA0FE4D737A4F63970131D0E7480A03].[Returned]",
+"Sales":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Sales]",
+"Segment":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Segment]",
+"Ship Date":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Ship Date]",
+"Ship Mode":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Ship Mode]",
+"State":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[State]",
+"Sub-Category":"[Orders_ECFCA1FB690A41FE803BC071773BA862].[Sub-Category]"}}},
+"children":[{"node_id":"og","kind":"unknown","origin_kind":"tableau","origin_tag":"object-graph","name":"object-graph","raw_payload":{"tag":"object-graph","children":[{"tag":"relationships","children":[
+{"tag":"relationship","children":[{"tag":"expression","attrib":{"op":"="},"children":[{"tag":"expression","attrib":{"op":"[Region]"}},{"tag":"expression","attrib":{"op":"[Region (People)]"}}]},{"tag":"first-end-point","attrib":{"object-id":"Orders_ECFCA1FB690A41FE803BC071773BA862"}},{"tag":"second-end-point","attrib":{"object-id":"People_D73023733B004CC1B3CB1ACF62F4A965"}}]},
+{"tag":"relationship","children":[{"tag":"expression","attrib":{"op":"="},"children":[{"tag":"expression","attrib":{"op":"[Order ID]"}},{"tag":"expression","attrib":{"op":"[Order ID (Returns)]"}}]},{"tag":"first-end-point","attrib":{"object-id":"Orders_ECFCA1FB690A41FE803BC071773BA862"}},{"tag":"second-end-point","attrib":{"object-id":"Returns_2AA0FE4D737A4F63970131D0E7480A03"}}]}]}]}}]}]}}"#
+priv const KINDS_TABLE: str = r#"CREATE TABLE "Kinds"."All" ("id" BIGINT NOT NULL, "small" SMALLINT, "whole" INTEGER, "real" DOUBLE PRECISION, "flag" BOOLEAN, "text" TEXT, "day" DATE, "moment" TIMESTAMP, "amount" NUMERIC(18, 3), "raw" BYTES, "hour" TIME, "zoned" TIMESTAMP WITH TIME ZONE)"#
+priv const KINDS_ROWS: str = r#"INSERT INTO "Kinds"."All" VALUES (1, 2, 3, 1.5, true, 'ñ', DATE '1969-12-31', TIMESTAMP '1970-01-01 00:00:01.000002', -0.005, '\xff00'::BYTES, TIME '01:02:03.000004', TIMESTAMP WITH TIME ZONE '1970-01-01 00:00:01+00'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#
+priv const SPANS_TABLE: str = r#"CREATE TABLE "Kinds"."Spans" ("id" BIGINT NOT NULL, "object" OID, "span" INTERVAL)"#
+priv const SPANS_ROWS: str = r#"INSERT INTO "Kinds"."Spans" SELECT 1, CAST('4294967295' AS OID), INTERVAL '1 month -2 days 3 hours'"#
+priv const KINDS_QUERY: str = r#"SELECT * FROM "Kinds"."All" ORDER BY "id""#
+priv const KINDS_FOUND: str = "1|2|3|1.5|true|ñ|day -1|at 1000002|-0.005|FF00|01:02:03.000004|1000000|TIMESTAMP WITH TIME ZONE\n2|null|null|null|null|null|null|null|null|null|null|null|TIMESTAMP WITH TIME ZONE"
+
+priv fn unpack_workbook(archive_path: str, folder: str) needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read(archive_path) catch { _ => fail stopped("the workbook cannot be read: $archive_path") }
+    let archive = zip.Archive.from_bytes(bytes) catch { _ => fail stopped("the workbook is not an archive: $archive_path") }
+    let extract = archive.bytes(EXTRACT, zip.Options.default()) catch { _ => fail stopped("the workbook has no extract") }
+    try {
+        std.sys.Fs.make_dir_all("$folder/Data/Extracts")?
+        std.sys.Fs.write("$folder/$EXTRACT", extract)?
+    } catch { _ => fail stopped("the extract could not be written") }
+}
+
+priv fn superstore_checks(connection: dv.duckdb.Connection, hyperd: str, folder: str, output: str, spill_above: u64) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let ast = read_ast(SUPERSTORE_AST)?
+    let options = dv.service_hydration.MaterializeOptions.new(output)
+    options.hyperd_path = .Some(hyperd.clone())
+    options.spill_above = spill_above
+    let package = dv.service_hydration.TableauPackage { source_path: "$folder.twbx", workbook_path: "$folder/a.twb", data_root: folder.clone(), artifact_hash: "superstore" }
+    let datasets = dv.service_hydration.materialize_tableau_datasets(ast, package, options) catch { problem => fail stopped(service_text(problem)) }
+    let names = std.BTreeSet.new<str>()
+    datasets.for_each { name, _ => let _ = names.insert(name.clone()) }
+    expect_text("the serving mode", dv.service_hydration.tableau_serving_mode(ast, .Some(names)), "extract")
+    let .Some(found) = datasets.get_cloned("Sample - Superstore") else { fail stopped("the Superstore dataset is missing") }
+    expect("the Superstore rows", found.row_count == 9994)
+    expect("the Superstore columns", found.schema.len() == 22)
+    let table = "read_parquet('${found.parquet_path}')"
+    expect_text("the Superstore totals", answer(connection, "SELECT count(*), abs(sum(Sales) - 2297200.8603) < 1e-6, abs(sum(Profit) - 286397.0217) < 1e-6, CAST(sum(Quantity) AS BIGINT), CAST(min(\"Order Date\") AS VARCHAR), CAST(max(\"Order Date\") AS VARCHAR) FROM $table")?, "9994|true|true|37873|2017-01-03|2020-12-30")
+    expect_text("the date stays a date", answer(connection, "SELECT DISTINCT typeof(\"Order Date\") FROM $table")?, "DATE")
+    expect_text("the People lookup", answer(connection, "SELECT count(*) FILTER (WHERE Person IS NULL OR Person = ''), count(*) FILTER (WHERE \"Region (People)\" IS DISTINCT FROM Region) FROM $table")?, "0|0")
+    expect_text("the Returns lookup", answer(connection, "SELECT count(*), count(DISTINCT \"Order ID\"), count(*) FILTER (WHERE \"Order ID (Returns)\" IS DISTINCT FROM \"Order ID\") FROM $table WHERE Returned = 'Yes'")?, "800|296|0")
+}
+
+priv fn live_export_checks(connection: dv.duckdb.Connection, hyperd: str, extract: str, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let csv = dv.service_hydration.export_hyper_table(hyperd, extract, "$root/live/orders.csv", .Some("Orders")) catch { problem => fail stopped(service_text(problem)) }
+    expect("the CSV export has its types", csv.column_types.contains("Order ID"))
+    expect_text("the CSV export rows", answer(connection, "SELECT count(*) FROM read_csv('${csv.path}', header = true, all_varchar = true)")?, "9994")
+    let parquet = dv.service_hydration.export_hyper_table_to_parquet(hyperd, extract, "$root/live/orders.parquet", .Some("Orders")) catch { problem => fail stopped(service_text(problem)) }
+    expect_text("the Parquet export rows", answer(connection, "SELECT count(*) FROM read_parquet('${parquet.path}')")?, "9994")
+}
+
+priv fn stored_answer(connection: dv.duckdb.Connection, path: str, batches: Vec<dv.service_hydration.TypedTable>) -> str needs { dv.duckdb.Sys, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    if batches.is_empty() { fail stopped("the query returned no batch") }
+    let named = [dv.service_hydration.TypedTable.new(["id", "small", "whole", "real", "flag", "text", "day", "moment", "amount", "raw", "hour", "zoned"], batch.data.clone(), batch.row_count) for batch in batches]
+    let schema = named[0].schema()
+    let shapes = [shape.empty_like() for shape in batches[0].data]
+    dv.service_hydration.write_parquet_batches(path, schema, shapes, move named) catch { problem => fail stopped(service_text(problem)) }
+    answer(connection, "SELECT * REPLACE (hex(raw) AS raw, CAST(hour AS VARCHAR) AS hour, epoch_us(zoned) AS zoned), typeof(zoned) FROM read_parquet('$path')")?
+}
+
+priv fn kind_checks(connection: dv.duckdb.Connection, hyper: u64, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem, dv.service_hydration.HyperFault } {
+    for sql in ["CREATE SCHEMA \"Kinds\"", KINDS_TABLE, KINDS_ROWS] { dv.service_hydration.HyperEngine.execute(hyper, sql)? }
+    let queried = dv.service_hydration.HyperEngine.query(hyper, KINDS_QUERY)?
+    expect_text("every Hyper type", stored_answer(connection, "$root/live/kinds.parquet", queried.batches)?, KINDS_FOUND)
+    let copied = "$root/live/copied.parquet"
+    dv.service_hydration.HyperEngine.execute(hyper, "COPY ($KINDS_QUERY) TO '$copied' WITH (FORMAT => 'parquet')")?
+    let spill = dv.service_hydration.HyperEngine.open_spill(copied, 1)?
+    defer dv.service_hydration.HyperEngine.close_spill(spill.handle)
+    let batches: Vec<dv.service_hydration.TypedTable> = []
+    while dv.service_hydration.HyperEngine.next_spill(spill.handle)? is .Some(batch) { batches.push(batch) }
+    expect("the batch size is kept", spill.rows == 2 && batches.len() == 2)
+    expect_text("every type through the disk", stored_answer(connection, "$root/live/spilled.parquet", batches)?, KINDS_FOUND)
+    let refused = try dv.service_hydration.HyperEngine.query(hyper, "SELECT nothing FROM nowhere")
+    expect("a refused query keeps the server text", refused is .Err(problem) && problem.message.starts_with("server error (42"))
+    expect("the connection is usable after a refusal", dv.service_hydration.HyperEngine.count(hyper, "SELECT COUNT(*) FROM \"Kinds\".\"All\"")? is .Some(total) && total == 2)
+}
+
+priv fn span_checks(connection: dv.duckdb.Connection, hyper: u64, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem, dv.service_hydration.HyperFault } {
+    for sql in [SPANS_TABLE, SPANS_ROWS, "INSERT INTO \"Kinds\".\"Spans\" VALUES (2, NULL, NULL)"] { dv.service_hydration.HyperEngine.execute(hyper, sql)? }
+    let batches = dv.service_hydration.HyperEngine.query(hyper, "SELECT * FROM \"Kinds\".\"Spans\" ORDER BY \"id\"")?.batches
+    if batches.len() != 1 { fail stopped("the interval query returned ${batches.len()} batches") }
+    let table = dv.service_hydration.TypedTable.new(["id", "object", "span"], batches[0].data.clone(), batches[0].row_count)
+    expect("an interval keeps its parts", table.data[2] is .Interval { values } && values == [Option<dv.service_hydration.CalendarSpan>.Some(dv.service_hydration.CalendarSpan { months: 1, days: -2, nanos: 10800000000000 }), .None])
+    expect("an object identifier is a whole number", table.data[1] is .Int64 { values } && values == [Option<i64>.Some(4294967295), .None])
+    let path = "$root/live/spans.parquet"
+    let refused = try dv.service_hydration.write_parquet_batches(path, table.schema(), table.data, [table.clone()])
+    expect("interval rows are an internal error", refused is .Err(problem) && problem.status == 500 && problem.detail.starts_with("NYI: Attempting to write an Arrow interval type MonthDayNano"))
+    let written = dv.service_hydration.write_parquet_batches(path, table.schema(), table.data, []) catch { problem => fail stopped(service_text(problem)) }
+    expect("an interval column without rows is stored", written == 0)
+    expect_text("the empty interval column", answer(connection, "SELECT count(*), any_value(typeof(span)) FROM read_parquet('$path')")?, "0|null")
+    expect_text("the stored interval type", answer(connection, "SELECT type, type_length, converted_type FROM parquet_schema('$path') WHERE name = 'span'")?, "FIXED_LEN_BYTE_ARRAY|12|INTERVAL")
+    let copied = try dv.service_hydration.HyperEngine.execute(hyper, "COPY (SELECT * FROM \"Kinds\".\"Spans\") TO '$root/live/spans_copied.parquet' WITH (FORMAT => 'parquet')")
+    expect("Hyper does not copy intervals", copied is .Err(problem) && problem.message.starts_with("server error (42804)"))
+    for kind in ["NUMERIC(39, 2)", "NUMERIC(10, -2)", "UBIGINT"] {
+        expect("Hyper has no $kind", (try dv.service_hydration.HyperEngine.execute(hyper, "CREATE TABLE \"Kinds\".\"Refused\" (\"a\" $kind)")).is_err())
+    }
+}
+
+priv fn create_extract(process: u64, extract: str, path: str) needs { dv.service_hydration.HyperEngine } fails { dv.service_hydration.HyperFault } {
+    let owner = dv.service_hydration.HyperEngine.connect(process, extract)?
+    defer dv.service_hydration.HyperEngine.disconnect(owner)
+    dv.service_hydration.HyperEngine.execute(owner, "CREATE DATABASE \"$path\"")?
+    let hyper = dv.service_hydration.HyperEngine.connect(process, path)?
+    defer dv.service_hydration.HyperEngine.disconnect(hyper)
+    for sql in [
+        "CREATE TABLE \"Kinds\" (\"id\" BIGINT, \"raw\" BYTES, \"hour\" TIME, \"span\" INTERVAL, \"zoned\" TIMESTAMP WITH TIME ZONE)",
+        "INSERT INTO \"Kinds\" SELECT (CAST(i AS BIGINT) * 7919) % 300007, 'a'::BYTES, TIME '01:02:03.000004', INTERVAL '1 month -2 days 3 hours', TIMESTAMP WITH TIME ZONE '1970-01-01 03:00:01+03' FROM generate_series(1, 300000) AS s(i)",
+    ] { dv.service_hydration.HyperEngine.execute(hyper, sql)? }
+}
+
+priv fn unusual_checks(connection: dv.duckdb.Connection, hyperd: str, extract: str, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let folder = "$root/live/unusual"
+    std.sys.Fs.make_dir_all(folder) catch { _ => fail stopped("the unusual folder could not be made") }
+    let session = dv.service_hydration.HyperSession.start(hyperd) catch { problem => fail stopped(problem.message) }
+    let created = try create_extract(session.process, extract, "$folder/kinds.hyper")
+    session.shutdown() catch { problem => fail stopped(problem.message) }
+    if created is .Err(dv.service_hydration.HyperFault { message }) { fail stopped(message) }
+    let ast = read_ast(r#"{"schema_version":"2.0.0","origin_kind":"tableau","root":{"node_id":"root","kind":"document","children":[{"node_id":"a","kind":"datasource","name":"Kinds","attributes":{"packaged_files":["kinds.hyper"]}}]}}"#)?
+    let package = dv.service_hydration.TableauPackage { source_path: "$folder.twbx", workbook_path: "$folder/a.twb", data_root: folder.clone(), artifact_hash: "kinds" }
+    let paths: Vec<str> = []
+    for spill_above in [0u64, 18446744073709551615u64] {
+        let options = dv.service_hydration.MaterializeOptions.new("$folder/$spill_above")
+        options.hyperd_path = .Some(hyperd.clone())
+        options.spill_above = spill_above
+        let datasets = dv.service_hydration.materialize_tableau_datasets(ast, package, options) catch { problem => fail stopped(service_text(problem)) }
+        let .Some(found) = datasets.get_cloned("Kinds") else { fail stopped("the Kinds dataset is missing") }
+        expect_text("the unusual types", std.text.join(["${column.name} ${column.data_type}" for column in found.schema], ", "), "id int64, hour string, span string, zoned timestamptz(UTC)")
+        expect("the binary column is reported", found.omitted_columns == ["raw"])
+        expect_text("the unusual values", answer(connection, "SELECT count(*), any_value(hour), any_value(span), min(epoch_us(zoned)) FROM read_parquet('${found.parquet_path}')")?, "300000|01:02:03.000004|P1M-2DT3H|1000000")
+        paths.push(found.parquet_path.clone())
+    }
+    expect_text("the row order through the disk", answer(connection, "SELECT count(*) FROM (SELECT id, file_row_number AS n FROM read_parquet('${paths[0]}', file_row_number = true)) a JOIN (SELECT id, file_row_number AS n FROM read_parquet('${paths[1]}', file_row_number = true)) b USING (n) WHERE a.id = b.id")?, "300000")
+}
+
+priv fn session_checks(connection: dv.duckdb.Connection, hyperd: str, extract: str, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let session = dv.service_hydration.HyperSession.start(hyperd) catch { problem => fail stopped(problem.message) }
+    let checked = try {
+        let hyper = dv.service_hydration.HyperEngine.connect(session.process, extract) catch { dv.service_hydration.HyperFault { message } => fail stopped(message) }
+        defer dv.service_hydration.HyperEngine.disconnect(hyper)
+        kind_checks(connection, hyper, root) catch {
+            dv.service_hydration.HyperFault { message } => fail stopped(message)
+            Problem { message } => fail stopped(message)
+        }
+        span_checks(connection, hyper, root) catch {
+            dv.service_hydration.HyperFault { message } => fail stopped(message)
+            Problem { message } => fail stopped(message)
+        }
+    }
+    session.shutdown() catch { problem => fail stopped(problem.message) }
+    if checked is .Err(problem) { fail problem }
+    expect("a stopped process is unknown", (try dv.service_hydration.HyperEngine.stop(session.process, 1)).is_err())
+}
+
+priv fn live_checks(connection: dv.duckdb.Connection, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } fails { Problem } {
+    let .Some(hyperd) = std.sys.Env.var("DATAVIZ_TEST_HYPERD_PATH") else {
+        std.sys.Stdio.eprintln("NOT RUN the live Hyper checks: DATAVIZ_TEST_HYPERD_PATH must point to hyperd")
+        return
+    }
+    let .Some(workbook) = std.sys.Env.var("DATAVIZ_TEST_SUPERSTORE_PATH") else { fail stopped("DATAVIZ_TEST_SUPERSTORE_PATH must point to the Superstore workbook") }
+    let folder = "$root/live/package"
+    let temporary = "$root/live/temporary"
+    unpack_workbook(workbook, folder)?
+    std.sys.Fs.make_dir_all(temporary) catch { _ => fail stopped("the temporary folder could not be made") }
+    let variables = std.sys.EnvMap.from([("TMPDIR", temporary)]) catch { _ => fail stopped("the environment is not valid") }
+    provide { std.sys.Env.Fixed(variables) } {
+        superstore_checks(connection, hyperd, folder, "$root/live/memory", 18446744073709551615)?
+        superstore_checks(connection, hyperd, folder, "$root/live/disk", 0)?
+        live_export_checks(connection, hyperd, "$folder/$EXTRACT", root)?
+        interruption_checks(hyperd, folder, root)?
+        unusual_checks(connection, hyperd, "$folder/$EXTRACT", root)?
+        session_checks(connection, hyperd, "$folder/$EXTRACT", root)?
+        expect_text("nothing is left after the live checks", leftovers(root)?, "")
+    }
+}

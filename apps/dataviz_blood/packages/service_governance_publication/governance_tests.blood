@@ -1,0 +1,244 @@
+namespace dv.service_governance_publication
+
+priv fn send(request: str) -> str {
+    let response = run(request).to_str() ?? ""
+    let parsed = std.json.Value.parse(response) catch { std.json.Bad { .. } => return "bad response" }
+    for key in ["result", "reason", "message"] {
+        if parsed.get_view(key) is .Some(value) { return value.as_str() ?? value.encode() }
+    }
+    "no answer"
+}
+
+priv fn call(op: str, tail: str) -> str {
+    send("{\"protocol\":\"dataviz.service_governance_publication.v1\",\"op\":\"$op\",$tail}")
+}
+
+priv fn digest(letter: str) -> str { std.text.repeat(letter, 64) }
+
+priv fn hash(payload: str) -> str { call("canonical_sha256", "\"label\":\"x\",\"payload\":$payload") }
+
+priv fn sha_of(canonical: str) -> str { std.text.to_hex(std.crypto.sha256(canonical).to_vec()) }
+
+priv fn rollback(current: str, target: str, published: str) -> str {
+    call("rollback_eligibility", "\"current_version\":$current,\"target_version\":$target,\"published_targets\":$published")
+}
+
+test "the request envelope is checked before the operation" {
+    assert send("[]") == "bad_request_type"
+    assert send("{}") == "missing_field"
+    assert send("{\"protocol\":1}") == "bad_string_field"
+    assert send("{\"protocol\":\"other\"}") == "bad_protocol"
+    assert call("other", "\"a\":1") == "unsupported_op"
+    assert call("validate_identifier", "\"a\":1") == "bad_request_keys"
+    assert call("validate_identifier", "\"value\":\"a\",\"b\":1") == "bad_request_keys"
+}
+
+test "json limits keep the strict reasons" {
+    assert send("{\"a\":1,\"a\":2}") == "json_duplicate_key"
+    assert send("{\"a\":1e999}") == "json_non_finite_number"
+    assert send("{\"a\":01234567890123456789012}") == "json_unexpected_token"
+    assert send("{\"a\":1${std.text.repeat("0", 4400)}}") == "json_number_budget"
+    assert send("${std.text.repeat("[", 1025)}") == "json_depth_budget"
+    assert send("{\"a\":\"12345678901234567890123") == "json_truncated"
+    assert send("12345678901234567890123 5") == "json_trailing_data"
+    assert send("{\"a\":-}") == "json_bad_number"
+    assert send("{\"a\":1.}") == "json_bad_number"
+}
+
+test "canonical hashes sort keys, keep big integers and use python floats" {
+    assert hash("{\"b\":1,\"a\":[true,null,\"\\u00e9\\u0001\\u007f/\\b\"]}") == sha_of("{\"a\":[true,null,\"\u{e9}\\u0001\u{7f}/\\b\"],\"b\":1}")
+    assert hash("[1.0,1e16,1E-7,-0,-0.0,0.1]") == sha_of("[1.0,1e+16,1e-07,0,-0.0,0.1]")
+    let big = "1${std.text.repeat("7", 400)}"
+    assert hash("[\"12345678901234567890 \\\" 3\",$big,-123456789012345678901234567890,2.50]") == sha_of("[\"12345678901234567890 \\\" 3\",$big,-123456789012345678901234567890,2.5]")
+}
+
+test "payload errors and labels fail closed" {
+    assert call("canonical_sha256", "\"label\":\"release\",\"payload_error\":true") == "release must be finite JSON data"
+    assert call("canonical_sha256", "\"label\":\"release\",\"payload_error\":false") == "missing_field"
+    assert call("canonical_sha256", "\"label\":\"\",\"payload\":1") == "bad_label"
+    assert call("canonical_sha256", "\"label\":\"${std.text.repeat("a", 65)}\",\"payload\":1") == "bad_label"
+    assert call("schema_sha256", "\"payload_error\":false") == "physical schema must be finite JSON data"
+    assert call("schema_sha256", "\"fields\":{}") == "physical schema must be an ordered sequence"
+    assert call("schema_sha256", "\"fields\":[{\"name\":1}]") == "physical schema field is incomplete"
+    assert call("schema_sha256", "\"fields\":[1]") == "physical schema field is incomplete"
+    assert call("schema_sha256", "\"fields\":[]") == sha_of("[]")
+}
+
+test "identifiers, digests and projects are validated" {
+    assert call("validate_identifier", "\"value\":\" \\u001c\\u00a0\"") == "identifier must not be empty"
+    assert call("validate_identifier", "\"value\":\" a b \"") == "a b"
+    assert call("validate_sha256", "\"value\":1,\"field_name\":\"x\"") == "unsupported_sha256_type"
+    assert call("validate_sha256", "\"value\":\"${digest("g")}\",\"field_name\":\"x\"") == "x must be a lowercase SHA-256 hex digest"
+    assert call("validate_sha256", "\"value\":\"abc\",\"field_name\":\"x\"") == "x must be a lowercase SHA-256 hex digest"
+    assert call("validate_sha256", "\"value\":\" ${digest("A")} \",\"field_name\":\"x\"") == digest("a")
+    assert call("require_project", "\"project_id\":null") == "publication resource must identify a project"
+    assert call("require_project", "\"project_id\":1") == "bad_project_id"
+}
+
+priv fn source(name: str, rows: str) -> str {
+    "{\"datasource\":$name,\"dataset_name\":\"d\",\"manifest_sha256\":\"${digest("a")}\",\"logical_content_sha256\":\"${digest("b")}\",\"total_rows\":$rows,\"schema_sha256\":\"${digest("c")}\"}"
+}
+
+priv fn bound(sources: str) -> str {
+    call("data_evidence", "\"dataset_binding_sha256\":\"${digest("d")}\",\"has_legacy_data\":false,\"sources_present\":true,\"sources\":$sources")
+}
+
+test "data evidence rejects incomplete, duplicated and unbound sources" {
+    let rows = "total_rows must be a non-negative integer"
+    for bad in ["-1", "1.0", "true", "null", "\"1\""] { assert bound("[${source("\"s\"", bad)}]") == rows }
+    assert bound("[{}]") == "total_rows"
+    assert bound("[1]") == "unsupported_source_shape"
+    assert bound("{}") == "bad_sources"
+    assert bound("[${source("\"\"", "1")}]") == "datasource and dataset_name must be non-empty strings"
+    assert bound("[${source("\"s\"", "1")},${source("\"s\"", "2")}]") == "duplicate datasource in data evidence"
+    assert bound("[${source("\"s\"", "1")},${source("\"s\"", "2")},1]") == "unsupported_source_shape"
+    let huge = "123456789012345678901234567890"
+    let ordered = bound("[${source("\"b\"", "1")},${source("\"a\"", huge)}]")
+    assert (ordered.find("\"datasource\":\"a\"") ?? 9999) < (ordered.find("\"datasource\":\"b\"") ?? 0)
+    assert ordered.contains("\"total_rows\":$huge,")
+    let unbound = "\"dataset_binding_sha256\":null,\"has_legacy_data\":true,\"sources\":[],\"sources_present\""
+    assert call("data_evidence", "$unbound:true") == "unbound data evidence cannot list managed sources"
+    assert call("data_evidence", "$unbound:1") == "bad_bool_field"
+    assert call("data_evidence", "$unbound:false").contains("\"legacy_unbound\"")
+}
+
+priv fn diff(present: bool, base: str, target: str) -> str {
+    call("version_diff", "\"base_ir_present\":$present,\"base_version_present\":$present,\"base_data\":$base,\"target_data\":$target")
+}
+
+priv fn managed(sources: str) -> str { "{\"status\":\"managed\",\"sources\":[$sources]}" }
+
+test "version differences compare managed sources only" {
+    let all = "base IR, version and data evidence must be all present or all absent"
+    assert diff(true, "null", managed("")) == all
+    assert diff(false, managed(""), managed("")) == all
+    assert diff(false, "null", "{}") == "status"
+    assert diff(false, "null", "[]") == "unsupported_evidence_shape"
+    assert diff(true, "{}", "{\"status\":\"absent\"}").contains("\"unverifiable\"")
+    assert diff(true, "{}", managed("")) == "status"
+    assert diff(false, "null", managed("{\"datasource\":1}")) == "unsupported_datasource_key"
+    assert diff(false, "null", managed(source("\"s\"", "1"))).contains("\"initial\"")
+    let changed = diff(true, managed("${source("\"b\"", "1")},${source("\"c\"", "1")}"), managed("${source("\"a\"", "1")},${source("\"b\"", "2")},${source("\"b\"", "3")}"))
+    assert changed.contains("[{\"datasource\":\"a\",\"change\":\"added\",\"changed_fields\":[]},{\"datasource\":\"b\",\"change\":\"modified\",\"changed_fields\":[\"total_rows\"]},{\"datasource\":\"c\",\"change\":\"removed\",\"changed_fields\":[]}]")
+    assert diff(true, managed(source("\"b\"", "1")), managed(source("\"b\"", "1.0"))).contains("\"unchanged\"")
+    assert diff(true, managed("{\"datasource\":\"b\"}"), managed("{\"datasource\":\"b\"}")) == "dataset_name"
+}
+
+priv struct Snapshot {
+    purpose: str = "verify"
+    tenant: str = "\"t\""
+    version: str = "2"
+    payload: str = "\"diff_payload\":{}"
+    details: str = ""
+}
+
+priv fn snapshot(s: Snapshot) -> str {
+    let identity = "\"organization_id\":\"o\",\"project_id\":\"p\""
+    call("resolve_snapshot", "\"purpose\":\"${s.purpose}\",\"resource\":{\"tenant_id\":\"t\",$identity},\"target_version\":2,\"snapshot\":{\"tenant_id\":${s.tenant},$identity,\"target_version\":${s.version}},${s.payload},${s.details}")
+}
+
+priv fn expected(left: str, right: str, diff: str) -> str {
+    "\"expected\":{\"snapshot_checksum\":$left,\"target_checksum\":$right,\"diff_sha256\":\"$diff\"}"
+}
+
+test "a snapshot of another tenant or version is a conflict" {
+    let other = "Publication version resolver returned a snapshot for a different resource/version."
+    let good = expected("\"x\"", "\"x\"", sha_of("{}"))
+    assert snapshot(Snapshot { details: good.clone() }) == "{\"diff_sha256\":\"${sha_of("{}")}\"}"
+    assert snapshot(Snapshot { tenant: "\"u\"", details: good.clone() }) == other
+    assert snapshot(Snapshot { tenant: "null", details: good.clone() }) == other
+    assert snapshot(Snapshot { version: "3", details: good.clone() }) == other
+    assert snapshot(Snapshot { version: "2.0", details: good.clone() }) == "{\"diff_sha256\":\"${sha_of("{}")}\"}"
+    assert snapshot(Snapshot { tenant: "\"u\"", payload: "\"payload_error\":true", details: good.clone() }) == other
+    assert snapshot(Snapshot { payload: "\"payload_error\":true", details: good.clone() }) == "publication diff must be finite JSON data"
+    assert snapshot(Snapshot { details: expected("\"x\"", "\"y\"", sha_of("{}")) }) == SNAPSHOT_CHANGED
+    assert snapshot(Snapshot { details: expected("\"x\"", "\"x\"", "stale") }) == SNAPSHOT_CHANGED
+    assert snapshot(Snapshot { details: expected("1", "1", "stale") }) == "bad_string_field"
+    assert snapshot(Snapshot { purpose: "create", details: good.clone() }) == "bad_request_keys"
+    assert snapshot(Snapshot { purpose: "other", details: good }) == "bad_purpose"
+    let draft = "\"candidate\":{\"expected_published_version\":null,\"kind\":\"other\",\"snapshot_checksum\":\"x\",\"requested_by\":\"a\"}"
+    assert snapshot(Snapshot { purpose: "create", details: draft }) == "bad_kind"
+}
+
+test "activation keeps publish and rollback apart" {
+    assert call("activation_plan", "\"operation\":\"publish\",\"kind\":\"rollback\"") == "Rollback candidates must use rollback()."
+    assert call("activation_plan", "\"operation\":\"rollback\",\"kind\":\"publish\"") == "Publication candidates must use publish()."
+    assert call("activation_plan", "\"operation\":\"activate\",\"kind\":\"rollback\"") == "{\"action\":\"revert\"}"
+    assert call("activation_plan", "\"operation\":\"review\",\"kind\":\"rollback\"") == "{\"actions\":[\"request_publish\",\"publish\",\"revert\"]}"
+    assert call("activation_plan", "\"operation\":\"x\",\"kind\":\"publish\"") == "bad_operation"
+    assert call("activation_plan", "\"operation\":\"x\",\"kind\":\"x\"") == "bad_kind"
+}
+
+priv fn approve(approver: str, kind: str) -> str {
+    call("approval_request", "\"approver_id\":\"$approver\",\"candidate\":{\"id\":1,\"tenant_id\":\"t\",\"organization_id\":\"o\",\"project_id\":\"p\",\"target_version\":2,\"kind\":\"$kind\",\"target_checksum\":\"x\",\"diff_sha256\":\"y\",\"requested_by\":\"alice\"}")
+}
+
+priv fn validate(approval: str) -> str {
+    call("approval_validation", "\"candidate\":{\"id\":\"1\",\"target_checksum\":\"x\",\"diff_sha256\":\"y\"},\"approval\":$approval")
+}
+
+priv fn approval(id: str, checksum: str, diff: str) -> str {
+    validate("{\"candidate_id\":\"$id\",\"target_checksum\":\"$checksum\",\"diff_sha256\":\"$diff\"}")
+}
+
+test "a requester cannot approve and an approval must match" {
+    assert approve("alice", "other") == SELF_APPROVAL
+    assert approve("bob", "other") == "bad_kind"
+    assert approve("bob", "publish").contains("\"approved_by\":\"bob\"")
+    assert validate("null") == "Human approval is required before publication."
+    assert validate("[]") == "bad_approval"
+    assert validate("{}") == "bad_request_keys"
+    assert approval("2", "z", "z") == OTHER_CANDIDATE
+    assert approval("1", "z", "z") == "Approval version checksum does not match the candidate."
+    assert approval("1", "x", "z") == "Approval diff hash does not match the candidate."
+    assert approval("1", "x", "y") == "null"
+}
+
+priv struct Fence {
+    stage: str = "activate"
+    actor: str = "carol"
+    candidate: str = "1"
+    version: str = "2"
+    kind: str = "publish"
+    approver: str = "bob"
+    wanted: str = "\"9\""
+}
+
+priv fn fence(f: Fence) -> str {
+    let shared = "\"target_checksum\":\"x\",\"diff_sha256\":\"y\""
+    call("replay_fence", "\"stage\":\"${f.stage}\",\"actor_id\":\"${f.actor}\",\"candidate\":{\"id\":\"1\",\"target_version\":2,\"kind\":\"publish\",$shared,\"requested_by\":\"alice\",\"approval_id\":${f.wanted}},\"record\":{\"candidate_id\":\"${f.candidate}\",\"target_version\":${f.version},\"kind\":\"${f.kind}\",$shared,\"approved_by\":\"${f.approver}\",\"approval_id\":\"9\",\"published_by\":\"carol\"}")
+}
+
+test "the replay fence refuses any changed identity" {
+    let identity = "Approval immutable identity does not match the publication candidate."
+    assert fence(Fence {}) == "null"
+    assert fence(Fence { wanted: "null" }) == "null"
+    assert fence(Fence { wanted: "\"8\"" }) == CONSUMED
+    assert fence(Fence { actor: "dave" }) == CONSUMED
+    assert fence(Fence { candidate: "2", approver: "alice" }) == OTHER_CANDIDATE
+    assert fence(Fence { version: "3", approver: "alice" }) == identity
+    assert fence(Fence { kind: "rollback" }) == identity
+    assert fence(Fence { kind: "other" }) == "bad_kind"
+    assert fence(Fence { approver: "alice", stage: "other" }) == SELF_APPROVAL
+    assert fence(Fence { stage: "approve" }) == "Publication candidate was already approved by a different actor."
+    assert fence(Fence { stage: "approve", actor: "bob" }) == "null"
+    assert fence(Fence { stage: "other" }) == "bad_stage"
+}
+
+test "rollback needs an earlier published target" {
+    let current = "Rollback target is already the published version."
+    assert rollback("null", "1", "null") == "Cannot roll back a project with no published version."
+    assert rollback("1", "1.0", "null") == current
+    assert rollback("1", "true", "null") == current
+    assert rollback("100000000000000000000", "1e20", "null") == current
+    assert rollback("9007199254740993", "9007199254740992.0", "null") == "null"
+    assert rollback("1.5", "1.50", "null") == current
+    assert rollback("{\"a\":[1]}", "{\"a\":[1]}", "null") == current
+    assert rollback("2", "1", "[3,\"1\"]") == "Rollback target was never published by this authority."
+    assert rollback("2", "1", "[3,1]") == "null"
+    assert rollback("2", "1", "{}") == "bad_published_targets"
+}
+
+test "a large response is replaced by the output budget rejection" {
+    assert call("validate_identifier", "\"value\":\"${std.text.repeat("a", 1048576)}\"") == "output_budget"
+}

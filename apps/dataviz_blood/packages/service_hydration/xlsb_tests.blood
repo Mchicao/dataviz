@@ -1,0 +1,356 @@
+namespace dv.service_hydration
+
+priv fn put_record(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    if kind < 128 {
+        out.push_byte(kind.to_u8())
+    } else {
+        out.push_byte(((kind & 127) | 128).to_u8())
+        out.push_byte((kind >> 7).to_u8())
+    }
+    let left = body.len
+    while left > 127 {
+        out.push_byte(((left & 127) | 128).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+    out.push_bytes(body)
+}
+
+priv fn put_wide(mut out: std.bytes.Bytes, text: str) {
+    let units = std.utf16.utf8_to_utf16(text)
+    out.push_u32_le(units.len().to_u32())
+    for unit in units { put_u16(mut out, unit.to_u64()) }
+}
+
+priv fn numbers(values: Vec<u32>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for value in values { out.push_u32_le(value) }
+    out
+}
+
+priv fn cell_head(column: u32, style: u32) -> std.bytes.Bytes { numbers([column, style]) }
+
+priv fn real_cell(column: u32, style: u32, value: f64) -> std.bytes.Bytes {
+    let out = cell_head(column, style)
+    out.push_u64_le(value.to_bits())
+    out
+}
+
+priv fn byte_cell(column: u32, value: u8) -> std.bytes.Bytes {
+    let out = cell_head(column, 0)
+    out.push_byte(value)
+    out
+}
+
+priv fn text_cell(column: u32, text: str) -> std.bytes.Bytes {
+    let out = cell_head(column, 0)
+    put_wide(mut out, text)
+    out
+}
+
+priv fn sheet_start(mut out: std.bytes.Bytes) {
+    put_record(mut out, 0x81, [])
+    put_record(mut out, 0x93, [1, 2, 3])
+    put_record(mut out, 0x94, numbers([0, 9, 0, 9]).view_of())
+    put_record(mut out, 0x85, [])
+    put_record(mut out, 0x91, [])
+    put_record(mut out, 0x86, [])
+    put_record(mut out, 0x1e5, [0, 0])
+    put_record(mut out, 0x91, [])
+}
+
+priv fn put_row(mut out: std.bytes.Bytes, row: u32) { put_record(mut out, 0, numbers([row, 0]).view_of()) }
+
+priv fn binary_sheet(rows: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    sheet_start(mut out)
+    out.push_bytes(rows.view_of())
+    put_record(mut out, 0x92, [])
+    put_record(mut out, 0x82, [])
+    out
+}
+
+priv fn orders_rows() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_row(mut out, 2)
+    put_record(mut out, 7, numbers([1, 0, 0]).view_of())
+    put_record(mut out, 6, text_cell(2, "Señal 😀").view_of())
+    put_record(mut out, 1, cell_head(3, 0).view_of())
+    put_record(mut out, 7, numbers([4, 0, 1]).view_of())
+    put_row(mut out, 3)
+    put_record(mut out, 2, numbers([1, 0, (250 << 2) | 2]).view_of())
+    put_record(mut out, 2, numbers([2, 0, (250 << 2) | 3]).view_of())
+    put_record(mut out, 2, numbers([3, 1, (46082 << 2) | 2]).view_of())
+    put_record(mut out, 4, byte_cell(4, 1).view_of())
+    put_record(mut out, 3, byte_cell(5, 7).view_of())
+    put_row(mut out, 5)
+    put_record(mut out, 2, numbers([1, 0, 0xfffffff6]).view_of())
+    put_record(mut out, 2, numbers([2, 0, 0x3ff80000]).view_of())
+    put_record(mut out, 9, real_cell(3, 2, 1.5).view_of())
+    put_record(mut out, 8, text_cell(4, "calc").view_of())
+    put_record(mut out, 10, byte_cell(5, 0).view_of())
+    put_record(mut out, 11, byte_cell(6, 0x2a).view_of())
+    put_record(mut out, 5, real_cell(7, 3, 0.25).view_of())
+    out
+}
+
+priv fn styles_part() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_record(mut out, 0x116, [])
+    put_record(mut out, 0x267, numbers([1]).view_of())
+    let format = std.bytes.Bytes.new()
+    put_u16(mut format, 164)
+    put_wide(mut format, "[h]:mm")
+    put_record(mut out, 0x2c, format.view_of())
+    put_record(mut out, 0x268, [])
+    put_record(mut out, 0x269, numbers([4]).view_of())
+    for code in [0u64, 14, 164, 2] {
+        let entry = std.bytes.Bytes.new()
+        put_u16(mut entry, 0)
+        put_u16(mut entry, code)
+        put_record(mut out, 0x2f, entry.view_of())
+    }
+    out
+}
+
+priv fn strings_part() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_record(mut out, 0x9f, numbers([2, 2]).view_of())
+    for text in ["Id", "Flag"] {
+        let item = std.bytes.Bytes.new()
+        item.push_byte(0)
+        put_wide(mut item, text)
+        put_record(mut out, 0x23, [9])
+        put_record(mut out, 0x13, [1])
+        put_record(mut out, 0x24, [])
+        put_record(mut out, 0x13, item.view_of())
+    }
+    out
+}
+
+priv fn sheet_entry(name: str, id: str, state: u32) -> std.bytes.Bytes {
+    let out = numbers([state, 1])
+    put_wide(mut out, id)
+    put_wide(mut out, name)
+    out
+}
+
+priv fn name_record(formula: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pad_to(mut out, 9)
+    put_wide(mut out, "Zone")
+    out.push_u32_le(formula.len.to_u32())
+    out.push_bytes(formula)
+    out
+}
+
+priv struct BinarySpec {
+    flags: u8 = 0
+    formula: Vec<u8> = []
+    sheet: Option<std.bytes.Bytes> = .None
+    entry: Option<std.bytes.Bytes> = .None
+    target: str = "worksheets/sheet1.bin"
+}
+
+priv fn workbook_part(spec: BinarySpec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_record(mut out, 0x83, [])
+    put_record(mut out, 0x99, [spec.flags, 0, 0, 0])
+    put_record(mut out, 0x8f, [])
+    if spec.entry is .Some(entry) { put_record(mut out, 0x9c, entry.view_of()) }
+    put_record(mut out, 0x9c, sheet_entry("Orders", "rId1", 0).view_of())
+    put_record(mut out, 0x9c, sheet_entry("Hidden", "rId2", 1).view_of())
+    put_record(mut out, 0x9c, numbers([0, 1, 0xffffffff]).view_of())
+    put_record(mut out, 0x90, [])
+    put_record(mut out, 0x16a, numbers([1, 0, 0, 0]).view_of())
+    if !spec.formula.is_empty() { put_record(mut out, 0x27, name_record(spec.formula.view_of()).view_of()) }
+    put_record(mut out, 0x9d, [])
+    out
+}
+
+priv fn binary_archive(spec: BinarySpec) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    let relations = "<Relationship Id=\"rId1\" Target=\"${spec.target}\"/><Relationship Id='rId2' Type=\"x\" Target='worksheets/sheet2.bin'/>"
+    archive.put("xl/_rels/workbook.bin.rels", "<?xml version=\"1.0\"?><Relationships>$relations</Relationships>", .Stored)?
+    archive.put("XL/workbook.bin", workbook_part(spec).view_of(), .Deflated)?
+    archive.put("xl/styles.bin", styles_part().view_of(), .Deflated)?
+    archive.put("xl/sharedStrings.bin", strings_part().view_of(), .Stored)?
+    let rows = orders_rows()
+    let sheet = spec.sheet.clone() ?? binary_sheet(rows)
+    archive.put("xl/worksheets/sheet1.bin", sheet.view_of(), .Deflated)?
+    let other = std.bytes.Bytes.new()
+    put_row(mut other, 0)
+    put_record(mut other, 6, text_cell(0, "x").view_of())
+    archive.put("xl/worksheets/sheet2.bin", binary_sheet(other).view_of(), .Stored)?
+    archive
+}
+
+priv fn binary_file(spec: BinarySpec) -> Vec<u8> fails { zip.Error } { binary_archive(spec)?.to_bytes() }
+
+priv fn binary_refusal(data: [u8]) -> str {
+    let opened = try XlsbBook.open(data)
+    if opened is .Err(SheetFault { message }) { return message.clone() }
+    let .Ok(book) = opened else { return "" }
+    if (try book.sheet("Orders")) is .Err(SheetFault { message }) { message.clone() } else { "accepted" }
+}
+
+test "an xlsb workbook gives every cell kind" {
+    let book = XlsbBook.open(binary_file(BinarySpec {})?)?
+    assert book.sheet_names() == ["Orders", "Hidden"]
+    let sheet = book.sheet("Orders")?
+    assert sheet.rows == 4 && sheet.columns == 7
+    assert row_texts(sheet, 0) == ["Id", "Señal 😀", "", "Flag", "", "", ""]
+    assert row_texts(sheet, 1) == ["250", "2.5", "2026-03-01 00:00:00", "True", "#DIV/0!", "", ""]
+    assert row_texts(sheet, 2) == ["", "", "", "", "", "", ""]
+    assert row_texts(sheet, 3) == ["-3", "1.5", "1900-01-01 12:00:00", "calc", "False", "#N/A", "0.25"]
+    assert sheet.cell(1, 0) is .Int { value } && value == 250
+    assert sheet.cell(1, 1) is .Float { .. }
+    assert sheet.cell(1, 2) is .Moment { from_1904, .. } && !from_1904
+    assert sheet.cell(1, 4) is .Fault { .. }
+    assert book.sheet("Hidden")?.rows == 1
+    assert (try book.sheet("Gone")) is .Err(SheetFault { message }) && message == "Worksheet 'Gone' not found"
+}
+
+test "the 1904 flag moves xlsb dates" {
+    let sheet = XlsbBook.open(binary_file(BinarySpec { flags: 1 })?)?.sheet("Orders")?
+    assert cell_text(sheet.cell(1, 2)) == "2030-03-02 00:00:00"
+}
+
+test "xlsb parts that are missing or wrong are refused" {
+    let archive = binary_archive(BinarySpec {})?
+    assert archive.remove("XL/workbook.bin")
+    assert binary_refusal(archive.to_bytes()) == "File not found: 'xl/workbook.bin'"
+    let optional = binary_archive(BinarySpec {})?
+    assert optional.remove("xl/styles.bin") && optional.remove("xl/sharedStrings.bin")
+    assert binary_refusal(optional.to_bytes()) == "Unrecognized shared string index: 0"
+    assert binary_refusal("text") == "Zip error: invalid Zip archive: Could not find EOCD"
+    assert binary_refusal(binary_file(BinarySpec { target: "worksheets/none.bin" })?) == "File not found: 'xl/worksheets/none.bin'"
+    assert binary_refusal(binary_file(BinarySpec { target: "other/s.bin" })?) == "Unrecognized BoundSheet8:dt: xl/other/s.bin"
+    assert binary_refusal(binary_file(BinarySpec { target: "a&b" })?) == "Xml error: Error while escaping character at range 1..3: Cannot find ';' after '&'"
+    let entries = [
+        (sheet_entry("A", "rId9", 0), "Unrecognized sheet relationship id: rId9"),
+        (sheet_entry("A", "rId1", 7), "Unrecognized BoundSheet8:hsState: 7"),
+        (numbers([0, 1]), "Unrecognized BrtBundleSh record length: 8"),
+        (numbers([0, 1, 400]), "Unrecognized BrtBundleSh record length: 12"),
+    ]
+    for (entry, reason) in entries { assert binary_refusal(binary_file(BinarySpec { entry: .Some(entry.clone()) })?) == reason }
+}
+
+priv fn cell_refusal(kind: u64, body: std.bytes.Bytes) -> str fails { zip.Error } {
+    let rows = std.bytes.Bytes.new()
+    put_record(mut rows, kind, body.view_of())
+    binary_refusal(binary_file(BinarySpec { sheet: .Some(binary_sheet(rows)) })?)
+}
+
+test "damaged xlsb cells are refused with their reason" {
+    assert cell_refusal(2, numbers([0, 0]))? == "Unrecognized cell record length: 8"
+    assert cell_refusal(3, byte_cell(0, 9))? == "Unsupported Cell Error code 9"
+    assert cell_refusal(6, cell_head(0, 0))? == "Wide str length exceeds buffer length (4 > 0)"
+    assert cell_refusal(6, numbers([0, 0, 0xffffffff]))? == "Wide str length exceeds buffer length (8589934594 > 4)"
+    assert cell_refusal(7, numbers([0, 0, 2]))? == "Unrecognized shared string index: 2"
+    assert cell_refusal(0, numbers([]))? == "Unrecognized cell record length: 0"
+    let short = std.bytes.Bytes.new()
+    put_record(mut short, 0x94, [1])
+    assert binary_refusal(binary_file(BinarySpec { sheet: .Some(short) })?) == "Unrecognized BrtWsDim record length: 1"
+    let huge = std.bytes.Bytes.new()
+    huge.push_bytes([0x94, 1, 255, 255, 255, 255])
+    assert binary_refusal(binary_file(BinarySpec { sheet: .Some(huge) })?) == "I/O error: failed to fill whole buffer"
+    let far = std.bytes.Bytes.new()
+    put_record(mut far, 4, byte_cell(0, 1).view_of())
+    put_row(mut far, 1048576)
+    put_record(mut far, 4, byte_cell(0xffffffff, 1).view_of())
+    assert binary_refusal(binary_file(BinarySpec { sheet: .Some(binary_sheet(far)) })?) == "Cell limit exceeded (4503603922337792 cells requested, max 100000000)"
+}
+
+test "a row past the sheet limit ends the xlsb sheet" {
+    let rows = std.bytes.Bytes.new()
+    put_record(mut rows, 4, byte_cell(0, 1).view_of())
+    put_row(mut rows, 1048577)
+    put_record(mut rows, 3, [])
+    let sheet = XlsbBook.open(binary_file(BinarySpec { sheet: .Some(binary_sheet(rows)) })?)?.sheet("Orders")?
+    assert sheet.rows == 1 && sheet.columns == 1
+}
+
+test "defined names are checked when an xlsb opens" {
+    let nested: Vec<u8> = [0x1d, 1]
+    for _ in 0..80 {
+        let outer: Vec<u8> = [0x29, (nested.len() & 255).to_u8(), (nested.len() >> 8).to_u8()]
+        for c in nested { outer.push(c) }
+        nested = outer
+    }
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([0x3a, 0, 0, 1, 0, 0, 0, 0, 0], "accepted"),
+        ([0x3b, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0], "accepted"),
+        ([0x1e, 1, 0, 0x1e, 2, 0, 0x03, 0x15], "accepted"),
+        ([0x1e, 1, 0, 0x1e, 2, 0, 0x22, 2, 4, 0], "accepted"),
+        ([0x1e, 1, 0, 0x41, 15, 0], "accepted"),
+        ([0x17, 1, 0, 65, 0], "accepted"),
+        ([0x43, 0, 0, 0, 0], "accepted"),
+        ([0x3a, 5, 0, 1, 0, 0, 0, 0, 0], "Unrecognized BrtName record length: 34"),
+        ([0x3a, 0], "Unrecognized BrtName record length: 27"),
+        ([0x03], "Invalid stack length"),
+        ([0x1e, 1, 0, 0x1e, 2, 0], "Invalid stack length"),
+        ([0x41, 15, 0], "Invalid stack length"),
+        ([0x41, 0xe6, 1], "Unsupported iftab 1E6"),
+        ([0x22, 0, 0xff, 0xff], "Unrecognized BrtName record length: 29"),
+        ([0x1c, 1], "Unsupported BErr 1"),
+        ([0x19, 0x33], "Unsupported etpg 33"),
+        ([0x01, 1], "Invalid PtgExp length, expected at least 4, found 1"),
+        ([0x4c, 1], "Invalid PtgRefN length, expected at least 6, found 1"),
+        ([0x02], "Unsupported Ptf 2"),
+        (nested, "Formula of a defined name is nested more than 64 levels"),
+    ]
+    for (formula, reason) in cases { assert binary_refusal(binary_file(BinarySpec { formula: formula.clone() })?) == reason }
+}
+
+test "a wrong checksum matters only at the end of an xlsb part" {
+    let archive = binary_archive(BinarySpec {})?
+    let entry = archive.entries()[archive.find("xl/worksheets/sheet1.bin") ?? 0].clone()
+    entry.crc32 ^= 1
+    archive.put_entry(move entry)?
+    assert binary_refusal(archive.to_bytes()) == "accepted"
+    let cut = binary_archive(BinarySpec { sheet: .Some(orders_rows()) })?
+    let other = cut.entries()[cut.find("xl/worksheets/sheet1.bin") ?? 0].clone()
+    other.crc32 ^= 1
+    cut.put_entry(move other)?
+    assert binary_refusal(cut.to_bytes()) == "I/O error: Invalid checksum"
+}
+
+priv fn damaged_refusals(path: str, whole: std.bytes.Bytes) -> u64 fails { zip.Error } {
+    let archive = binary_archive(BinarySpec {})?
+    if path == "xl/workbook.bin" { let _ = archive.remove("XL/workbook.bin") }
+    let refused: u64 = 0
+    for i in 0..whole.len() {
+        for mask in [0xffu8, 0x01, 0x80] {
+            let changed = std.bytes.Bytes.new()
+            changed.push_bytes(whole.view_of())
+            changed.set(i, whole.byte(i) ^ mask)
+            archive.put(path, changed.view_of(), .Stored)?
+            if binary_refusal(archive.to_bytes()) != "accepted" { refused += 1 }
+        }
+        archive.put(path, whole.view_of()[0..i], .Stored)?
+        if binary_refusal(archive.to_bytes()) != "accepted" { refused += 1 }
+    }
+    refused
+}
+
+test "damaged xlsb strings never trap" { assert damaged_refusals("xl/sharedStrings.bin", strings_part())? > 100 }
+
+test "damaged xlsb styles never trap" { assert damaged_refusals("xl/styles.bin", styles_part())? > 100 }
+
+test "damaged xlsb workbook records never trap" { assert damaged_refusals("xl/workbook.bin", workbook_part(BinarySpec { formula: [0x3a, 0, 0, 1, 0, 0, 0, 0, 0] }))? > 200 }
+
+test "damaged xlsb sheets never trap" { assert damaged_refusals("xl/worksheets/sheet1.bin", binary_sheet(orders_rows()))? > 200 }
+
+test "reused strings cannot grow past their part" {
+    let out = std.bytes.Bytes.new()
+    put_record(mut out, 0x9f, numbers([100000, 100000]).view_of())
+    let item = std.bytes.Bytes.new()
+    item.push_byte(0)
+    put_wide(mut item, "abcdefghijabcdefghijabcdefghijabcdefghij")
+    put_record(mut out, 0x13, item.view_of())
+    for _ in 0..1000 { put_record(mut out, 0x13, []) }
+    let archive = binary_archive(BinarySpec {})?
+    archive.put("xl/sharedStrings.bin", out.view_of(), .Deflated)?
+    assert binary_refusal(archive.to_bytes()) == "Strings are larger than the workbook part that holds them"
+}

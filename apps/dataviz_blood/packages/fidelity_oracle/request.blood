@@ -1,0 +1,257 @@
+namespace dv.fidelity_oracle
+
+pub const PROTOCOL: str = "dataviz.fidelity_oracle.v1"
+priv const MAX_BYTES: u64 = 16777216
+priv const MAX_FILE_BYTES: u64 = 8388608
+priv const MAX_NODES: u64 = 200000
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_STRING: u64 = 16384
+priv const MAX_FILES: u64 = 4096
+priv const MAX_ITEMS: u64 = 8192
+priv const MAX_MEMORY_ESTIMATE: u64 = 134217728
+
+@derive(Copy)
+priv struct Budget {
+    nodes: u64
+    bytes: u64
+}
+
+priv fn parse_request(input: [u8]) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let limits = dv.fidelity_corpus.WalkLimits {
+        max_depth: MAX_DEPTH,
+        max_nodes: MAX_NODES,
+        max_items: MAX_NODES,
+        max_string: MAX_FILE_BYTES,
+        max_key: MAX_STRING,
+        keep_number_text: true,
+    }
+    dv.fidelity_corpus.parse_walked(input, MAX_BYTES, limits)?
+}
+
+priv fn check_budget(value: std.json.Value, depth: u64, mut budget: Budget) fails { dv.fidelity_corpus.Failure } {
+    budget.nodes += 1
+    if depth > MAX_DEPTH || budget.nodes > MAX_NODES { fail .Bounds }
+    match value {
+        .Str { value: text } => { budget.bytes += text.len() }
+        .Number { value: number } => { budget.bytes += number.text.len() }
+        .List { items } => {
+            for i in 0..items.len() { check_budget(items.get(i), depth + 1, mut budget)? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                budget.bytes += keys.get(i).len()
+                check_budget(values.get(i), depth + 1, mut budget)?
+            }
+        }
+        .Null | .Bool { .. } => {}
+    }
+    if budget.bytes > MAX_BYTES || budget.nodes * 256 + budget.bytes * 4 > MAX_MEMORY_ESTIMATE { fail .Bounds }
+}
+
+priv fn text(owner: std.json.Value, key: str) -> str fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.text_member(owner, key, MAX_STRING)?
+}
+
+priv fn number(owner: std.json.Value, key: str) -> f64 fails { dv.fidelity_corpus.Failure } {
+    let .Some(found) = finite_number(dv.fidelity_corpus.member(owner, key)?) else { fail .Internal }
+    found
+}
+
+priv fn listed(owner: std.json.Value, key: str) -> Vec<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    let items = dv.fidelity_corpus.members(owner, key, MAX_ITEMS)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn text_items(owner: std.json.Value, key: str) -> Vec<str> fails { dv.fidelity_corpus.Failure } {
+    let out: Vec<str> = []
+    for item in listed(owner, key)? {
+        let .Some(found) = item.as_str() else { fail .Internal }
+        if found.len() > MAX_STRING { fail .Bounds }
+        out.push(found)
+    }
+    out
+}
+
+priv fn require_keys(value: std.json.Value, keys: Vec<str>) fails { dv.fidelity_corpus.Failure } {
+    dv.fidelity_corpus.require_shape(value, keys, [])?
+}
+
+priv fn require_texts(value: std.json.Value, keys: Vec<str>) fails { dv.fidelity_corpus.Failure } {
+    require_keys(value, keys)?
+    for key in keys { let _ = text(value, key)? }
+}
+
+priv fn read_escapes(request: std.json.Value) -> std.BTreeMap<str, str> fails { dv.fidelity_corpus.Failure } {
+    let raw = dv.fidelity_corpus.member(request, "repr_escapes")?.to_owned()
+    let .Object { keys, values } = raw else { fail .Internal }
+    if keys.len() > MAX_ITEMS { fail .Bounds }
+    let out = std.BTreeMap.new<str, str>()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key.is_empty() { fail .Internal }
+        if std.text.decode_char(key, 0).len != key.len() { fail .Internal }
+        let .Some(escaped) = values.get(i).as_str() else { fail .Internal }
+        if escaped.len() > MAX_STRING { fail .Bounds }
+        out.insert(key.clone(), escaped)
+    }
+    out
+}
+
+priv fn validate_tolerances(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    let tolerances = dv.fidelity_corpus.member(request, "tolerances")?
+    require_keys(tolerances, ["value_abs", "value_rel", "geometry_abs", "confidence_native", "confidence_extended", "confidence_approximate"])?
+    for key in ["value_abs", "value_rel", "geometry_abs"] {
+        if number(tolerances, key)? < 0.0 { fail invalid("Tolerances.$key must be non-negative") }
+    }
+    for key in ["confidence_native", "confidence_extended", "confidence_approximate"] {
+        let value = number(tolerances, key)?
+        if value < 0.0 || value > 1.0 { fail invalid("Tolerances.$key must be in [0.0, 1.0]") }
+    }
+}
+
+priv fn validate_model(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    let model = dv.fidelity_corpus.member(request, "model")?
+    require_keys(model, ["name", "entities", "metrics", "relationships", "parameters", "filters"])?
+    let _ = text(model, "name")?
+    let total: u64 = 0
+    for entity in listed(model, "entities")? {
+        require_keys(entity, ["name", "fields"])?
+        let _ = text(entity, "name")?
+        let fields = listed(entity, "fields")?
+        total += fields.len()
+        if total > MAX_ITEMS { fail .Bounds }
+        for item in fields { require_texts(item, ["name"])? }
+    }
+    for item in listed(model, "metrics")? { require_texts(item, ["name"])? }
+    for item in listed(model, "relationships")? { require_texts(item, ["name", "from_entity", "to_entity"])? }
+    for item in listed(model, "parameters")? { require_texts(item, ["name"])? }
+    for item in listed(model, "filters")? { require_texts(item, ["name", "operator"])? }
+}
+
+priv fn validate_project(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    let project = dv.fidelity_corpus.member(request, "project")?
+    require_keys(project, ["files"])?
+    let files = dv.fidelity_corpus.members(project, "files", MAX_FILES)?
+    let total: u64 = 0
+    for i in 0..files.len() {
+        let .Some(file) = files.at_view(i) else { continue }
+        require_keys(file, ["relative_path", "kind", "content"])?
+        let path = text(file, "relative_path")?
+        if path.is_empty() || path.contains("\\") || path.starts_with("/") || path.split("/").contains("..") {
+            fail invalid("invalid PBIPFile relative_path")
+        }
+        let kind = text(file, "kind")?
+        if kind != "pbip_entry" && kind != "platform" && kind != "pbir_json" && kind != "tmdl" {
+            fail invalid("invalid PBIPFile kind")
+        }
+        let .Some(content) = dv.fidelity_corpus.member(file, "content")?.as_str() else { fail .Internal }
+        if content.len() > MAX_FILE_BYTES { fail .Bounds }
+        total += content.len()
+        if total > MAX_BYTES { fail .Bounds }
+    }
+}
+
+priv fn validate_visual(visual: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    require_keys(visual, ["visual_id", "intent", "title", "geometry", "bindings"])?
+    for key in ["visual_id", "intent", "title"] { let _ = text(visual, key)? }
+    let geometry = dv.fidelity_corpus.member(visual, "geometry")?
+    require_keys(geometry, ["x", "y", "width", "height"])?
+    for key in ["x", "y", "width", "height"] { let _ = number(geometry, key)? }
+    for binding in listed(visual, "bindings")? { require_texts(binding, ["field_name"])? }
+}
+
+priv fn validate_presentation(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    let presentation = dv.fidelity_corpus.member(request, "presentation")?
+    if presentation.is_null() { return }
+    require_keys(presentation, ["pages"])?
+    let total: u64 = 0
+    for page in listed(presentation, "pages")? {
+        require_keys(page, ["page_id", "name", "display_name", "width", "height", "visuals"])?
+        for key in ["page_id", "name", "display_name"] { let _ = text(page, key)? }
+        for key in ["width", "height"] { let _ = number(page, key)? }
+        for visual in listed(page, "visuals")? {
+            total += 1
+            if total > MAX_ITEMS { fail .Bounds }
+            validate_visual(visual)?
+        }
+    }
+}
+
+priv fn validate_interaction(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    let interaction = dv.fidelity_corpus.member(request, "interaction")?
+    if interaction.is_null() { return }
+    require_keys(interaction, ["global_filters", "pages"])?
+    for item in listed(interaction, "global_filters")? { require_texts(item, ["name", "operator"])? }
+    for page in listed(interaction, "pages")? {
+        require_keys(page, ["page_id", "filters", "cross_filters"])?
+        let _ = text(page, "page_id")?
+        for item in listed(page, "filters")? { require_texts(item, ["name", "operator"])? }
+        for rule in listed(page, "cross_filters")? {
+            require_keys(rule, ["rule_id", "source_visual_id", "target_visual_ids", "behavior", "bidirectional"])?
+            for key in ["rule_id", "source_visual_id", "behavior"] { let _ = text(rule, key)? }
+            let _ = dv.fidelity_corpus.bool_member(rule, "bidirectional")?
+            let _ = text_items(rule, "target_visual_ids")?
+        }
+    }
+}
+
+priv fn validate_checks(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    for check in listed(request, "value_checks")? {
+        require_keys(check, ["name", "expected", "actual", "source_id", "element_kind"])?
+        if text(check, "name")?.is_empty() || text(check, "source_id")?.is_empty() || is_blank(text(check, "element_kind")?) {
+            fail invalid("invalid ValueCheck")
+        }
+        for key in ["expected", "actual"] { let _ = number(check, key)? }
+    }
+    for forecast in listed(request, "forecasts")? {
+        require_keys(forecast, ["name", "source_id", "trace_path", "algorithm", "limitations"])?
+        if is_blank(text(forecast, "name")?) || text(forecast, "source_id")?.is_empty() { fail invalid("invalid ForecastAssessment") }
+        for key in ["trace_path", "algorithm"] { let _ = text(forecast, key)? }
+        let _ = text_items(forecast, "limitations")?
+    }
+    for item in listed(request, "evidence")? {
+        require_texts(item, ["kind", "locator", "description"])?
+        validate_evidence(text(item, "kind")?, text(item, "locator")?)?
+    }
+}
+
+priv fn request_keys() -> Vec<str> {
+    [
+        "protocol",
+        "destination",
+        "origin",
+        "tolerances",
+        "model",
+        "project",
+        "presentation",
+        "interaction",
+        "value_checks",
+        "forecasts",
+        "accepted",
+        "evidence",
+        "reviewed_by",
+        "notes",
+        "repr_escapes",
+    ]
+}
+
+priv fn validate_request(request: std.json.Value) fails { dv.fidelity_corpus.Failure } {
+    require_keys(request, request_keys())?
+    if text(request, "protocol")? != PROTOCOL { fail .Internal }
+    if is_blank(text(request, "destination")?) { fail invalid("destination is required") }
+    let origin = text(request, "origin")?
+    if origin != "tableau" && origin != "power_bi" && origin != "unknown" { fail invalid("origin") }
+    let _ = dv.fidelity_corpus.bool_member(request, "accepted")?
+    for key in ["reviewed_by", "notes"] { let _ = text(request, key)? }
+    let _ = read_escapes(request)?
+    validate_tolerances(request)?
+    validate_model(request)?
+    validate_project(request)?
+    validate_presentation(request)?
+    validate_interaction(request)?
+    validate_checks(request)?
+}

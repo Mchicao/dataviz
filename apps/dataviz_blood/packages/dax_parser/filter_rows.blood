@@ -1,0 +1,236 @@
+namespace dv.dax_parser.dax_lowering
+
+priv fn is_planned(table: Node) -> bool {
+    table.kind == "modify" && (table.name == "filter_values" || table.name == "top_values")
+}
+
+priv fn is_rows(table: Node) -> bool {
+    match table.kind {
+        "values" | "cleared" | "restored" | "filtered_values" | "replacing" | "summarized" | "extended" => true,
+        _ => is_planned(table),
+    }
+}
+
+priv fn carried(table: Node, move rows: Node) -> Node fails { Fail } {
+    if !table.value.is_array() { return rows }
+    let names = column_names(table)
+    let parts: Vec<Node> = [rows]
+    for i in 0..names.len() { parts.push(child(table, i + 1)?) }
+    listing("extended", names, move parts)?
+}
+
+priv fn row_columns(table: Node) -> Vec<Node> {
+    match table.kind {
+        "field_ref" => [table.clone()],
+        "filtered_values" => table.children.slice(1, table.children.len()),
+        "replacing" => columns(table),
+        "captured" | "extended" => row_columns(table.children[0]),
+        "modify" if table.name != "table_values" => row_columns(table.children[0]),
+        _ => table.children.clone(),
+    }
+}
+
+priv fn placed_in(name: str, node: Node) -> Node fails { Fail } { modified(name, "", [fresh(node.clone())?])? }
+
+priv fn row_valued(node: Node, columns: Vec<Node>, mut changed: bool) -> Node fails { Fail } {
+    if is_field(node) && holds(columns, node) {
+        changed = true
+        return placed_in("row_value", node)?
+    }
+    if !is_scalar(node) { return node.clone() }
+    let children: Vec<Node> = []
+    for child in node.children { children.push(row_valued(child, columns, mut changed)?) }
+    with_children(node, move children)
+}
+
+priv fn with_row_values(move value: Node, columns: Vec<Node>) -> Node fails { Fail } {
+    let changed = false
+    let found = row_valued(value, columns, mut changed)?
+    if !changed { return value }
+    nullable(fresh(move found)?)
+}
+
+priv fn captures(node: Node) -> bool {
+    if node.kind == "captured" { return true }
+    for child in node.children { if captures(child) { return true } }
+    false
+}
+
+priv fn captured_levels(node: Node) -> u64 fails { Fail } {
+    let .Some(levels) = dv.dax_parser.serde.number_u64(node.value) else { fail .Unsupported }
+    levels
+}
+
+priv fn captured(move value: Node, levels: u64) -> Node fails { Fail } {
+    if levels == 0 { return value }
+    node("captured", std.json.Value.from_u64(levels), "unknown", "", "", "", [value])?
+}
+
+priv fn closed_parts(node: Node) -> Node fails { Fail } {
+    if node.kind == "captured" {
+        let levels = captured_levels(node)?
+        let inner = captured(fresh(node.children[0].clone())?, if levels > 0 { levels - 1 } else { 0 })?
+        return placed_in("outer_context", inner)?
+    }
+    let children: Vec<Node> = []
+    for child in node.children { children.push(closed_parts(child)?) }
+    with_children(node, move children)
+}
+
+priv fn closed(move value: Node) -> Node fails { Fail } {
+    if !captures(value) { return value }
+    nullable(fresh(closed_parts(value)?)?)
+}
+
+priv fn rebased_parts(node: Node, active: u64) -> Node fails { Fail } {
+    match node.kind {
+        "captured" => {
+            let levels = captured_levels(node)?
+            if levels < active { fail .Unsupported }
+            return captured(fresh(node.children[0].clone())?, levels - active)?
+        }
+        "modify" => {
+            if node.name == "row_value" { return node.clone() }
+            if node.name != OUTER && !is_scalar(node) { fail .Unsupported }
+        }
+        "agg" | "measure_ref" => fail .Unsupported,
+        _ => {}
+    }
+    let children: Vec<Node> = []
+    for child in node.children { children.push(rebased_parts(child, active)?) }
+    with_children(node, move children)
+}
+
+priv fn rebased(move value: Node, active: u64) -> Node fails { Fail } {
+    let result = fresh(rebased_parts(value, active)?)?
+    result.class = value.class
+    result
+}
+
+priv fn row_predicate(node: Node, rows: bool) -> Node fails { Fail } {
+    match node.kind {
+        "field_ref" => return if rows { placed_in("row_value", node)? } else { node.clone() },
+        "modify" => {
+            if node.name == OUTER { return placed_in("outer_context", node.children[0])? }
+            if !is_scalar(node) { return placed_in("outer_context", node)? }
+        }
+        "agg" => return placed_in("outer_context", node)?,
+        _ => {}
+    }
+    let children: Vec<Node> = []
+    for child in node.children { children.push(row_predicate(child, rows)?) }
+    with_children(node, move children)
+}
+
+priv fn table_values(entity: str, shape: str, distinct: bool, fields: Vec<Node>, active: u64) -> Node fails { Fail } {
+    let parts: Vec<Node> = []
+    for field in fields { parts.push(fresh(field.clone())?) }
+    let rows = shaped("table_values", entity, shape, move parts)?
+    rows.distinct = distinct
+    captured(move rows, active)?
+}
+
+priv fn rows_of(table: Node, active: u64) -> Node fails { Fail } {
+    match table.kind {
+        "values" | "filtered_values" => {
+            let given = row_columns(table)
+            if active > 0 || table.distinct { return narrowed(table, table_values("", "", table.distinct, given, active)?)? }
+            if given.is_empty() { fail .Unsupported }
+            narrowed(table, fresh(given[0].clone())?)?
+        }
+        "cleared" => table_values("", "all", table.distinct, row_columns(table), active)?,
+        "restored" => table_values("", "selected", false, row_columns(table), active)?,
+        "summarized" => table_values(entity_of(table)?, table.op, true, row_columns(table), active)?,
+        "extended" => rows_of(table.children[0], active)?,
+        "replacing" => narrowed(table, table_values("", "all", false, row_columns(table), active)?)?,
+        _ => {
+            if !is_planned(table) { fail .Unsupported }
+            fresh(table.clone())?
+        }
+    }
+}
+
+priv fn narrowed(table: Node, move rows: Node) -> Node fails { Fail } {
+    if table.kind == "values" { return rows }
+    let guard = fresh(row_predicate(table.children[0], true)?)?
+    modified("filter_values", "", [rows, guard])?
+}
+
+priv fn counted(rows: Node) -> Node fails { Fail } {
+    let count = rows.children.len()
+    match rows.kind {
+        "values" if count == 1 => distinct_values(child(rows, 0)?)?,
+        "filtered_values" => applied(distinct_values(child(rows, 1)?)?, rows)?,
+        "cleared" if count == 1 => modified("remove_filter", "", [distinct_values(child(rows, 0)?)?])?,
+        "restored" if count == 1 => modified("all_selected", "", [distinct_values(child(rows, 0)?)?])?,
+        _ => iterated("COUNTAX", rows, boolean_node(true)?)?,
+    }
+}
+
+priv fn iterated(name: str, table: Node, move given: Node) -> Node fails { Fail } {
+    let entity = entity_of(table)?
+    if !table.op.is_empty() { fail .Unsupported }
+    let rows = named("table", entity, [])?
+    if table.children.len() > 0 && calculated(table.children[0]) {
+        let body = iterated(name, rows, move given)?
+        return match table.kind {
+            "filtered_table" => filter_aggregate(move body, table)?,
+            "reset_rows" => modified("reset_filter", "", [body, fresh(unwrap_outer(table.children[0]))?])?,
+            _ => fail .Unsupported,
+        }
+    }
+    let modifier = match table.kind {
+        "table" | "filtered_table" => {
+            let predicate = if table.children.is_empty() { boolean_node(true)? } else { child(table, 0)? }
+            return row_aggregate(name, entity, move given, move predicate)?
+        }
+        "ALL" | "reset_rows" => "remove_filter",
+        "ALLSELECTED" | "selected_rows" => "all_selected",
+        _ => fail .Unsupported,
+    }
+    if table.children.len() > 0 { rows = named("filtered_table", entity, [child(table, 0)?])? }
+    modified(modifier, "", [iterated(name, rows, move given)?])?
+}
+
+priv fn row_aggregate(name: str, entity: str, move given: Node, move predicate: Node) -> Node fails { Fail } {
+    let own = supported_scope(given, .Some(entity.clone())) && !calculated(given)
+    let count = numeric(given)
+    let guard = move predicate
+    let shown = match name {
+        "SUMX" | "AVERAGEX" if own && count => given,
+        "MINX" | "MAXX" if own && (count || is_type(given, .Date)) => given,
+        "COUNTAX" if is_true(given) => number_node(1)?,
+        "COUNTAX" | "COUNTX" if own && is_field(given) => {
+            guard = and_filter(move guard, binary("ne", move given, blank()?)?)?
+            number_node(1)?
+        }
+        _ => fail .Unsupported,
+    }
+    let function = match name {
+        "MINX" => "min",
+        "MAXX" => "max",
+        "AVERAGEX" => "avg",
+        _ => "sum",
+    }
+    aggregate(function, entity, [shown, guard])?
+}
+
+priv fn looked_up(move args: Vec<Node>) -> Node fails { Fail } {
+    let alternate = if args.len() % 2 == 0 {
+        let last = only(mut args)?
+        if !is_literal(last) { fail .Unsupported }
+        last
+    } else {
+        blank()?
+    }
+    if args.is_empty() || !is_field(args[0]) { fail .Unsupported }
+    let tests = boolean_node(true)?
+    let at: u64 = 1
+    while at + 1 < args.len() {
+        if !is_field(args[at]) || args[at].entity != args[0].entity || !measure(args[at + 1]) { fail .Unsupported }
+        tests = and_filter(move tests, equal("eq", args[at].clone(), args[at + 1].clone())?)?
+        at += 2
+    }
+    let found = modified("selected_value", "", [args[0].clone(), alternate])?
+    modified("reset_filter", "", [found, tests])?
+}

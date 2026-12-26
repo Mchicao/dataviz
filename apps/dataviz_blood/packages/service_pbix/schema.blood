@@ -1,0 +1,79 @@
+namespace dv.service_pbix
+
+priv const SAFE_INTEGER_LIMIT: f64 = 9007199254740992.0
+priv const U32_SPAN: f64 = 4294967296.0
+priv const MAX_SCALE: i64 = 1000000000000000
+priv const BINARY_DATA_TYPE: i64 = 17
+
+@derive(Eq)
+pub struct ScaledOffset {
+    pub base_id: i64
+    pub scale: i64
+}
+
+priv fn decimal_scale(magnitude: f64) -> Option<i64> {
+    let scale: i64 = 10
+    while scale <= MAX_SCALE {
+        if magnitude == 1.0 / scale.to_f64() { return .Some(scale) }
+        scale *= 10
+    }
+    .None
+}
+
+pub fn query_column_schema(mut db: bsqlite.Database) -> Vec<ColumnSchemaEntry> needs { std.sys.Fs } fails { PbixModelError } {
+    let type_column = if table_has_column(mut db, "Column", "Type")? { "c.Type" } else { "c.BindingType" }
+    let data_type = if table_has_column(mut db, "Column", "InferredDataType")? {
+        "CASE WHEN c.ExplicitDataType = 1 THEN c.InferredDataType ELSE c.ExplicitDataType END"
+    } else {
+        "c.ExplicitDataType"
+    }
+    let dictionary_type = if table_has_column(mut db, "DictionaryStorage", "Type")? { "ds.Type" } else { "NULL" }
+    let sql = "SELECT t.Name, COALESCE(c.ExplicitName, c.InferredName), sfd.FileName, sfh.FileName, sfi.FileName, $data_type, ds.BaseId, ds.Magnitude, $dictionary_type FROM [Column] c JOIN [Table] t ON c.TableId = t.ID JOIN ColumnStorage cs ON c.ColumnStorageID = cs.ID JOIN AttributeHierarchy ah ON ah.ColumnID = c.ID JOIN AttributeHierarchyStorage ahs ON ah.AttributeHierarchyStorageID = ahs.ID LEFT JOIN StorageFile sfh ON sfh.ID = ahs.StorageFileID LEFT JOIN DictionaryStorage ds ON ds.ID = cs.DictionaryStorageID LEFT JOIN StorageFile sfd ON sfd.ID = ds.StorageFileID JOIN ColumnPartitionStorage cps ON cps.ColumnStorageID = cs.ID JOIN StorageFile sfi ON sfi.ID = cps.StorageFileID JOIN PartitionStorage ps ON ps.ID = cps.PartitionStorageID WHERE $type_column IN (1,2,4) AND t.ID NOT IN (SELECT TableID FROM CalculationGroup) ORDER BY t.Name, cs.StoragePosition, ps.StoragePosition"
+    let rows = query_rows(mut db, sql, [])?
+    let entries: Vec<ColumnSchemaEntry> = []
+    let index = std.BTreeMap.new<(str, str), u64>()
+    for row in 0..rows.len() {
+        let entry = ColumnSchemaEntry {
+            table_name: cell_text(rows, row, 0)? ?? "", column_name: cell_text(rows, row, 1)? ?? "",
+            dictionary: cell_text(rows, row, 2)?, dictionary_type: .None, hidx: cell_text(rows, row, 3)?, idfs: [],
+            data_type: -1, base_id: .None, magnitude: .None,
+        }
+        let idf = cell_text(rows, row, 4)?
+        entry.data_type = code_at(rows, row, 5)?
+        if entry.data_type == BINARY_DATA_TYPE { continue }
+        entry.base_id = cell_real(rows, row, 6)?
+        entry.magnitude = cell_real(rows, row, 7)?
+        entry.dictionary_type = cell_integer(rows, row, 8)?
+        let key = name_pair(entry.table_name, entry.column_name)
+        let at = index.get_cloned(key) ?? entries.len()
+        if at == entries.len() {
+            index.insert(key, at)
+            entries.push(entry)
+        }
+        if idf is .Some(name) { entries[at].idfs.push(name) }
+    }
+    entries
+}
+
+pub fn prepare_scaled_offsets(schema: Vec<ColumnSchemaEntry>) -> std.BTreeMap<(str, str), ScaledOffset> fails { PbixModelError } {
+    let offsets = std.BTreeMap.new<(str, str), ScaledOffset>()
+    for column in schema {
+        if !column.is_value_encoded() { continue }
+        if column.data_type != 6 && column.data_type != 10 { continue }
+        let base = column.base_id ?? 0.0
+        if !std.f64.is_finite(base) || base <= -SAFE_INTEGER_LIMIT || base >= SAFE_INTEGER_LIMIT - U32_SPAN {
+            fail PbixModelError.unsupported("value_encoded_base_id")
+        }
+        let magnitude = column.magnitude ?? 1.0
+        if magnitude == 1.0 { continue }
+        let scale = decimal_scale(magnitude) ?? fail PbixModelError.unsupported("value_encoded_magnitude")
+        if std.f64.trunc(base) != base { fail PbixModelError.unsupported("value_encoded_base_id") }
+        offsets.insert(name_pair(column.table_name, column.column_name), ScaledOffset { base_id: base.to_i64(), scale })
+    }
+    offsets
+}
+
+pub fn decode_scaled_value(id: u64, offset: ScaledOffset) -> i64 fails { PbixModelError } {
+    if id > 0xffffffff { fail invalid("value_encoded_id") }
+    try { id.to_i64().checked_add(offset.base_id)?.checked_mul(offset.scale)? } catch { std.Overflow {} => fail invalid("value_encoded_id") }
+}

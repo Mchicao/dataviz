@@ -1,0 +1,147 @@
+namespace dv.tableau_parser
+
+priv struct Dashboard {
+    name: str
+    order: u64
+    body: std.json.Value
+}
+
+priv fn relation_of(d: xml.Document, connection: u64) -> Option<u64> {
+    let relations = d.descendants(connection, "relation")
+    for relation in relations {
+        if d.attr(relation, "type") is .Some(kind) && (kind == "table" || kind == "text")
+            && !d.attr_or(relation, "table", "").contains("[Extract].") {
+            return .Some(relation)
+        }
+    }
+    relations.get_cloned(0)
+}
+
+priv fn first_filled(d: xml.Document, node: u64, names: Vec<str>, fallback: str) -> str {
+    for name in names {
+        if d.filled_attr(node, name) is .Some(text) { return text.to_owned() }
+    }
+    fallback.clone()
+}
+
+pub fn detailed_datasources(d: xml.Document, root: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for datasource in d.descendants(root, "datasource") {
+        let name = first_filled(d, datasource, ["caption", "name"], "")
+        if name.is_empty() || name.contains("Parameters") { continue }
+        let kind = "Unknown"
+        let table: Option<str> = .None
+        let query = ""
+        let server = ""
+        let database = ""
+        let schema = ""
+        if d.first_descendant(datasource, "connection") is .Some(connection) {
+            server = first_filled(d, connection, ["server", "host"], "")
+            database = first_filled(d, connection, ["dbname", "database"], "")
+            schema = first_filled(d, connection, ["schema"], "")
+            if relation_of(d, connection) is .Some(relation) {
+                kind = first_filled(d, relation, ["type"], "Unknown")
+                let raw = first_filled(d, relation, ["table", "name"], "")
+                if kind == "text" {
+                    table = .Some("CUSTOM SQL")
+                    query = dv.pycompat.strip(d.text_or(relation, ""))
+                } else if !raw.is_empty() {
+                    let clean = trim_end_byte(without_brackets(raw), '$')
+                    if (try clean.find(".")).ok() is .Some(dot) { schema = clean[0..dot].clone() }
+                    table = .Some(move clean)
+                }
+            }
+        }
+        if (table.clone() ?? "").is_empty() && name.contains("_") && !name.contains(" ") { table = .Some(name.clone()) }
+        let entry = std.json.object()
+        entry.push("Fuente_Datos_Tableau", json_text(name))
+        entry.push("DataSource_Name_Internal", json_attr(d, datasource, "name"))
+        entry.push("Tipo", json_text(kind))
+        entry.push("Nombre_Tabla_Redshift", match table {
+            .Some(text) => json_text(text),
+            .None => std.json.Value.Null,
+        })
+        entry.push("Query_SQL_Completa", json_text(query))
+        entry.push("Server", json_text(server))
+        entry.push("Database", json_text(database))
+        entry.push("Schema", json_text(schema))
+        out.push(entry.finish())
+    }
+    json_list(out)
+}
+
+priv fn is_tooltip_sheet(name: str) -> bool {
+    name.starts_with("tooltip") || name.starts_with("Tooltip") || name.starts_with("__") || name.starts_with("TOOLTIP")
+}
+
+priv fn worksheet_details(d: xml.Document, root: u64, worksheets: Vec<u64>) -> Entries fails { Rejected } {
+    let captions = std.BTreeMap.new<str, str>()
+    for datasource in d.descendants(root, "datasource") {
+        if d.filled_attr(datasource, "name") is .Some(internal) {
+            captions.insert(internal.to_owned(), first_filled(d, datasource, ["caption"], internal.to_owned()))
+        }
+    }
+    let names = std.BTreeMap.new<str, ()>()
+    for (_, caption) in captions.entries_cloned() { names.insert(dv.pycompat.lower(caption), ()) }
+    let out = entries()
+    for sheet in worksheets {
+        let .Some(name) = d.filled_attr(sheet, "name") else { continue }
+        if worksheet_info(d, sheet, captions, names, root)? is .Some(info) { put(mut out, name.to_owned(), info.clone()) }
+    }
+    out
+}
+
+pub fn workbook_ir(d: xml.Document, root: u64, typed: bool) -> std.json.Value fails { Rejected } {
+    let worksheets = d.descendants(root, "worksheet")
+    let sources = control_sources(d, root, worksheets)
+    let order = std.BTreeMap.new<str, u64>()
+    let windows = d.child_path(d.descendants(root, "windows"), ["window"])
+    for i in 0..windows.len() {
+        if d.attr(windows[i], "class") is .Some(kind) && kind == "dashboard" {
+            if d.filled_attr(windows[i], "name") is .Some(name) { order.insert(name.to_owned(), i) }
+        }
+    }
+    let used = std.BTreeMap.new<str, ()>()
+    let dashboards: Vec<Dashboard> = []
+    for dashboard in d.descendants(root, "dashboard") {
+        let .Some(zones_root) = d.first_named_child(dashboard, "zones") else { continue }
+        let zones: Vec<std.json.Value> = []
+        for zone in d.descendants(zones_root, "zone") {
+            let .Some(name) = d.attr(zone, "name") else { continue }
+            if !sources.worksheets.contains(name) || !is_worksheet_zone(d, zone) { continue }
+            zones.push(zone_json(extract_zone(d, zone, name.to_owned(), zones.len())?))
+            used.insert(name.to_owned(), ())
+        }
+        let controls = dashboard_controls(d, sources, zones_root)?
+        let heading = dashboard_title(d, dashboard, zones_root)?
+        let objects = dashboard_objects(d, zones_root)?
+        let name = first_filled(d, dashboard, ["name"], "Dashboard Sin Nombre")
+        let body = std.json.object()
+        body.push("name", json_text(name))
+        body.push("zones", json_list(zones))
+        body.push("controls", json_list(controls))
+        body.push("objects", json_list(objects))
+        body.push("title", heading)
+        dashboards.push(Dashboard { order: order.get_cloned(name) ?? order.len(), name, body: body.finish() })
+    }
+    dashboards.sort_by { a, b => a.order.cmp(b.order) }
+    let standalone: Vec<str> = []
+    for sheet in worksheets {
+        let .Some(name) = d.filled_attr(sheet, "name") else { continue }
+        let hidden = d.attr(sheet, "hidden") is .Some(flag) && flag == "true"
+        if used.contains(name) || hidden || is_tooltip_sheet(name) { continue }
+        standalone.push(name.to_owned())
+    }
+    let details = entries()
+    if typed {
+        details = worksheet_details(d, root, worksheets)?
+        standalone.retain { name => details.positions.contains(name) }
+    }
+    let bodies: Vec<std.json.Value> = []
+    for dashboard in dashboards { bodies.push(dashboard.body.clone()) }
+    let out = std.json.object()
+    out.push("dashboards", json_list(bodies))
+    out.push("standalone", json_texts(standalone))
+    out.push("worksheet_details", entries_json(details))
+    out.finish()
+}

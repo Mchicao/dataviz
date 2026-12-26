@@ -26,16 +26,16 @@ describe('CartesianVisual — explicit null category', () => {
       <CartesianVisual onDataSelect={onDataSelect} variant="column" visual={columnVisual(['West', null, 'East'], [10, 5, 7])} />,
     );
 
-    const blank = container.querySelector('[aria-label="Select (Blank)"]');
+    const blank = container.querySelector('[aria-label="Seleccionar (En blanco)"]');
     expect(blank).not.toBeNull();
-    expect(blank?.textContent).toContain('(Blank)');
+    expect(blank?.textContent).toContain('(En blanco)');
     expect(blank?.textContent).toContain('5');
-    expect(container.querySelector('[aria-label="Select 1"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Seleccionar 1"]')).toBeNull();
 
     fireEvent.click(blank!);
     expect(onDataSelect).not.toHaveBeenCalled();
 
-    fireEvent.click(container.querySelector('[aria-label="Select West"]')!);
+    fireEvent.click(container.querySelector('[aria-label="Seleccionar West"]')!);
     expect(onDataSelect).toHaveBeenCalledWith(expect.objectContaining({ name: 'sales_by_region' }), 'field:Region', 'West', 0);
   });
 
@@ -52,7 +52,7 @@ describe('CartesianVisual — explicit null category', () => {
         },
       }} />,
     );
-    const marks = container.querySelectorAll('[aria-label^="Select "]');
+    const marks = container.querySelectorAll('[aria-label^="Seleccionar "]');
     expect(marks).toHaveLength(2);
     marks.forEach((mark) => fireEvent.click(mark));
     expect(onDataSelect).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'field:Customer', 'A', 0);
@@ -136,6 +136,25 @@ describe('CartesianVisual — negative baselines and migrated number formats', (
     expect(Number(negativeLabel?.getAttribute('x'))).toBeLessThanOrEqual(negative?.start ?? 0);
   });
 
+  it('spaces dense horizontal bar labels while retaining the bars and their tooltips', () => {
+    const categories = Array.from({ length: 30 }, (_, index) => `Department ${index + 1}`);
+    const { container } = render(<CartesianVisual variant="bar" visual={{
+      ...columnVisual([], []),
+      kind: 'bar',
+      roles: {
+        y_axis: { data: categories, ref: 'field:Department' },
+        x_axis: { data: categories.map((_, index) => index + 1), ref: 'measure:Sales' },
+      },
+    }} />);
+    expect(container.querySelectorAll('rect.dv-bar title')).toHaveLength(categories.length);
+    const categoryLabels = textNodes(container).filter((node) => node.querySelector('title'));
+    expect(categoryLabels.length).toBeGreaterThan(1);
+    categoryLabels.slice(1).forEach((label, index) => {
+      const gap = Number(label.getAttribute('y')) - Number(categoryLabels[index].getAttribute('y'));
+      expect(gap).toBeGreaterThan(Number(label.getAttribute('font-size')));
+    });
+  });
+
   it('lets a line cross below the zero line instead of clamping to it', () => {
     const { container } = render(<CartesianVisual variant="line" visual={profit('line', [10, -30, 20])} />);
     const zero = zeroLine(container, 'y');
@@ -188,7 +207,7 @@ describe('CartesianVisual — negative baselines and migrated number formats', (
     const ysOf = (pts: string) => pts.split(' ').map((pair) => Number(pair.split(',')[1]));
     expect(Math.max(...ysOf(homePoly))).toBeGreaterThan(areaZero);
     expect(Math.min(...ysOf(techPoly))).toBeLessThan(areaZero);
-    const areaCategory = [...area.querySelectorAll('svg text')].find((node) => node.querySelector('title')?.textContent === 'Q1');
+    const areaCategory = [...area.querySelectorAll('[data-axis-label]')].find((node) => node.textContent === 'Q1');
     expect(Number(areaCategory?.getAttribute('y'))).toBeGreaterThan(Math.max(...ysOf(homePoly)));
   });
 
@@ -211,7 +230,7 @@ describe('CartesianVisual — negative baselines and migrated number formats', (
     }} />).container;
     for (const container of [stacked, scatter]) {
       const tickYs = [...container.querySelectorAll('svg text[text-anchor="middle"]')].map((node) => Number(node.getAttribute('y')));
-      const legendYs = [...container.querySelectorAll('g[aria-label="Series legend"] rect')].map((node) => Number(node.getAttribute('y')));
+      const legendYs = [...container.querySelectorAll('g[aria-label="Leyenda de series"] rect')].map((node) => Number(node.getAttribute('y')));
       expect(tickYs.length).toBeGreaterThan(0);
       expect(Math.max(...tickYs)).toBeLessThan(Math.min(...legendYs));
     }
@@ -268,22 +287,22 @@ describe('CartesianVisual — negative baselines and migrated number formats', (
         y_axis: { data: series.map((_name, index) => index + 1), ref: 'measure:Sales' },
       },
     }} />);
-    const legendGroup = () => container.querySelector<SVGElement>('g[aria-label="Series legend"]');
-    const legendItems = (): (SVGElement | HTMLElement)[] => [...container.querySelectorAll('g[aria-label="Series legend"] text, g[aria-label="Series legend"] rect')];
-    const legendTexts = (): (string | null)[] => [...container.querySelectorAll('g[aria-label="Series legend"] text')].map((node) => node.textContent);
-    const legendSwatches = (): Element[] => [...container.querySelectorAll('g[aria-label="Series legend"] rect')];
+    const legendGroup = () => container.querySelector<SVGElement>('g[aria-label="Leyenda de series"]');
+    const legendItems = (): (SVGElement | HTMLElement)[] => [...container.querySelectorAll('g[aria-label="Leyenda de series"] text, g[aria-label="Leyenda de series"] rect')];
+    const legendTexts = (): (string | null)[] => [...container.querySelectorAll('g[aria-label="Leyenda de series"] text')].map((node) => node.textContent);
+    const legendSwatches = (): Element[] => [...container.querySelectorAll('g[aria-label="Leyenda de series"] rect')];
 
     act(() => resize(280, 220));
     const narrowRows = new Set(legendSwatches().map((node) => node.getAttribute('y')));
     expect(Number(legendGroup()?.dataset.legendRows)).toBeGreaterThan(1);
     expect(narrowRows.size).toBeGreaterThan(1);
     expect(Math.max(...legendItems().map((node) => Number(node.getAttribute('x'))))).toBeLessThan(280);
-    const catLabel = [...container.querySelectorAll('svg text')].find((node) => node.querySelector('title')?.textContent === 'Q1');
+    const catLabel = [...container.querySelectorAll('[data-axis-label]')].find((node) => node.textContent === 'Q1');
     const minLegendY = Math.min(...legendSwatches().map((node) => Number(node.getAttribute('y'))));
     expect(Number(catLabel?.getAttribute('y'))).toBeLessThan(minLegendY);
 
     act(() => resize(220, 140));
-    expect(legendTexts().at(-1)).toMatch(/^\+\d+ more$/);
+    expect(legendTexts().at(-1)).toMatch(/^\+\d+ más$/);
     expect(Math.max(...legendItems().map((node) => Number(node.getAttribute('x'))))).toBeLessThan(220);
 
     act(() => resize(900, 300));

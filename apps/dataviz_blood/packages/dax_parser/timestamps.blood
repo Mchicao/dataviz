@@ -1,0 +1,119 @@
+namespace dv.dax_parser.timestamps
+
+priv const MAX_YEAR_DIGITS_VALUE: u64 = 262142
+
+@derive(Copy, Eq)
+pub struct Timestamp {
+    pub day: i64
+    pub second: i64
+    pub nanos: u64
+    pub offset: i64
+}
+
+priv fn offset_at(text: str, at: u64) -> Option<i64> {
+    let rest = text[at..]
+    if rest == "Z" || rest == "z" { return .Some(0) }
+    let sign: u64 = if rest.starts_with("\u{2212}") { 3 } else if rest.starts_with("+") || rest.starts_with("-") { 1 } else { return .None }
+    if rest.len() != sign + 5 || rest.byte(sign + 2) != ':' { return .None }
+    let .Some(hours) = dv.dax_parser.dates.digits_at(rest, sign, 2) else { return .None }
+    let .Some(minutes) = dv.dax_parser.dates.digits_at(rest, sign + 3, 2) else { return .None }
+    if hours > 23 || minutes > 59 { return .None }
+    let total = (hours * 3600 + minutes * 60).to_i64()
+    .Some(if rest.starts_with("+") { total } else { -total })
+}
+
+pub fn parse_rfc3339(text: str) -> Option<Timestamp> {
+    let .Some(day) = dv.dax_parser.dates.day_at(text, 0) else { return .None }
+    if text.len() < 19 { return .None }
+    let between = text.byte(10)
+    if (between != 'T' && between != 't' && between != ' ') || text.byte(13) != ':' || text.byte(16) != ':' { return .None }
+    let .Some(hour) = dv.dax_parser.dates.digits_at(text, 11, 2) else { return .None }
+    let .Some(minute) = dv.dax_parser.dates.digits_at(text, 14, 2) else { return .None }
+    let .Some(second) = dv.dax_parser.dates.digits_at(text, 17, 2) else { return .None }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let .Some(fraction) = dv.dax_parser.dates.fraction_at(text, 19) else { return .None }
+    let .Some(offset) = offset_at(text, fraction.end) else { return .None }
+    .Some(stamped(day, hour, minute, second, fraction.nanos, offset))
+}
+
+priv fn stamped(day: i64, hour: u64, minute: u64, second: u64, nanos: u64, offset: i64) -> Timestamp {
+    let leap = second == 60
+    let local = (hour * 3600 + minute * 60 + if leap { 59 } else { second }).to_i64()
+    let utc = local - offset
+    Timestamp {
+        day: day + dv.dax_parser.dates.floor_div(utc, 86400),
+        second: dv.dax_parser.dates.floor_mod(utc, 86400),
+        nanos: nanos + if leap { dv.dax_parser.dates.SECOND } else { 0 },
+        offset,
+    }
+}
+
+pub fn compare(left: Timestamp, right: Timestamp) -> Ordering {
+    if left.day != right.day { return left.day.cmp(right.day) }
+    if left.second != right.second { return left.second.cmp(right.second) }
+    left.nanos.cmp(right.nanos)
+}
+
+priv fn number_from(text: str, mut at: u64, width: u64) -> Option<u64> {
+    at = dv.dax_parser.chars.trim_start_at(text, at)
+    let start = at
+    let value: u64 = 0
+    while at < text.len() && at - start < width && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        value = std.num.min<u64>(value * 10 + (text.byte(at) - '0').to_u64(), MAX_YEAR_DIGITS_VALUE + 1)
+        at += 1
+    }
+    if at == start { .None } else { .Some(value) }
+}
+
+priv fn signed_year(text: str, mut at: u64) -> Option<i64> {
+    at = dv.dax_parser.chars.trim_start_at(text, at)
+    if at >= text.len() { return .None }
+    let sign = text.byte(at)
+    if sign != '-' && sign != '+' {
+        let .Some(year) = number_from(text, mut at, 4) else { return .None }
+        return .Some(year.to_i64())
+    }
+    at += 1
+    if at >= text.len() || text.byte(at) < '0' || text.byte(at) > '9' { return .None }
+    let .Some(year) = number_from(text, mut at, text.len()) else { return .None }
+    .Some(if sign == '-' { -year.to_i64() } else { year.to_i64() })
+}
+
+priv fn passed(text: str, mut at: u64, mark: u8) -> bool {
+    let found = at < text.len() && text.byte(at) == mark
+    if found { at += 1 }
+    found
+}
+
+priv fn loose_day(text: str, mut at: u64, spaced: bool) -> Option<i64> {
+    let .Some(year) = signed_year(text, mut at) else { return .None }
+    if spaced { at = dv.dax_parser.chars.trim_start_at(text, at) }
+    if !passed(text, mut at, '-') { return .None }
+    let .Some(month) = number_from(text, mut at, 2) else { return .None }
+    if spaced { at = dv.dax_parser.chars.trim_start_at(text, at) }
+    if !passed(text, mut at, '-') { return .None }
+    let .Some(day) = number_from(text, mut at, 2) else { return .None }
+    dv.dax_parser.dates.day_of(year, month.to_i64(), day.to_i64())
+}
+
+pub fn parse_date(text: str) -> Option<i64> {
+    let at: u64 = 0
+    let .Some(day) = loose_day(text, mut at, true) else { return .None }
+    if dv.dax_parser.chars.trim_start_at(text, at) != text.len() { return .None }
+    .Some(day)
+}
+
+pub fn parse_naive(text: str) -> Option<Timestamp> {
+    let at: u64 = 0
+    let .Some(day) = loose_day(text, mut at, false) else { return .None }
+    if at < text.len() && text.byte(at) == 'T' { at += 1 }
+    let .Some(hour) = number_from(text, mut at, 2) else { return .None }
+    if !passed(text, mut at, ':') { return .None }
+    let .Some(minute) = number_from(text, mut at, 2) else { return .None }
+    if !passed(text, mut at, ':') { return .None }
+    let .Some(second) = number_from(text, mut at, 2) else { return .None }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let .Some(fraction) = dv.dax_parser.dates.fraction_at(text, at) else { return .None }
+    if fraction.end != text.len() { return .None }
+    .Some(stamped(day, hour, minute, second, fraction.nanos, 0))
+}

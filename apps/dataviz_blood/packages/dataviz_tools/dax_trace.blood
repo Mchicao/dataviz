@@ -1,0 +1,86 @@
+namespace dv.dataviz_tools
+
+priv const AMBIGUOUS_REASON: str = "ambiguous measure values for visual"
+
+pub struct NumericTrace {
+    pub order: Vec<str>
+    pub rows: std.BTreeMap<str, std.json.Value>
+    pub executed: Vec<str>
+    pub input_errors: Vec<std.json.Value>
+    pub ambiguous: std.BTreeMap<str, str>
+}
+
+priv fn trace_error(line: u64, cause: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("line", whole(line))
+    out.push("cause", text(cause))
+    out.finish()
+}
+
+priv fn status_shown(row: std.json.Value) -> str {
+    if !has(row, "status") { return "None" }
+    let held = member(row, "status")
+    if held is .Str { value: raw } { dv.semantic_authoring.py_str(raw) } else { held.encode() }
+}
+
+priv fn row_problem(row: std.json.Value) -> Option<str> {
+    if text_or(row, "visual_id", "").is_empty() { return .Some("visual_id ausente o no str") }
+    if text_or(row, "measure", "").is_empty() { return .Some("measure ausente o no str") }
+    let status = text_or(row, "status", "")
+    if status != "executed" && status != "error" && status != "skipped" { return .Some("status desconocido: ${status_shown(row)}") }
+    if status == "executed" && !member(row, "value").is_number() { return .Some("executed sin valor numérico válido") }
+    .None
+}
+
+priv fn NumericTrace.conflict(it: NumericTrace, visual_id: str, measure: str) -> Option<str> {
+    let .Some(previous) = it.rows.get_view(visual_id) else { return .None }
+    let held = text_or(previous, "measure", "")
+    let shown = dv.semantic_authoring.py_str(visual_id)
+    let wanted = dv.semantic_authoring.py_str(measure)
+    if held != measure { return .Some("$AMBIGUOUS_REASON $shown: ${dv.semantic_authoring.py_str(held)} vs $wanted") }
+    .Some("duplicate trace rows for visual/measure $shown: $wanted")
+}
+
+priv fn NumericTrace.accept(mut it: NumericTrace, line: u64, row: std.json.Value) {
+    if row_problem(row) is .Some(cause) {
+        it.input_errors.push(trace_error(line, cause))
+        return ()
+    }
+    let visual_id = text_or(row, "visual_id", "")
+    if it.conflict(visual_id, text_or(row, "measure", "")) is .Some(reason) {
+        it.input_errors.push(trace_error(line, reason))
+        it.ambiguous.insert(visual_id, reason)
+        return ()
+    }
+    it.order.push(visual_id.clone())
+    if text_is(row, "status", "executed") { it.executed.push(visual_id.clone()) }
+    it.rows.insert(visual_id, row.clone())
+}
+
+pub fn read_numeric_trace(path: str) -> NumericTrace needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(path, DAX_FILE_BYTES, "DAX trace")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "DAX trace")?
+    let out = NumericTrace {
+        order: [], rows: std.BTreeMap.new<str, std.json.Value>(), executed: [], input_errors: [], ambiguous: std.BTreeMap.new<str, str>(),
+    }
+    let line: u64 = 0
+    for shown in content.split("\n") {
+        line += 1
+        if dv.tableau_parser.trim(shown).is_empty() { continue }
+        let row = parse_json(std.bytes.of_str(shown)) catch {
+            problem => {
+                out.input_errors.push(trace_error(line, "línea inválida: ${problem.text()}"))
+                continue
+            }
+        }
+        if row.is_object() {
+            out.accept(line, row)
+        } else {
+            out.input_errors.push(trace_error(line, "línea inválida: la línea no es un objeto JSON"))
+        }
+    }
+    for visual_id in out.ambiguous.keys_cloned() { let _ = out.rows.remove(visual_id) }
+    out.order = [visual_id.clone() for visual_id in out.order if out.rows.contains(visual_id)]
+    out.executed = [visual_id.clone() for visual_id in out.executed if out.rows.contains(visual_id)]
+    out
+}

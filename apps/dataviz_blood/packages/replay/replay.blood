@@ -1,0 +1,75 @@
+namespace dv.replay
+
+priv const MAX_CORPUS_BYTES: u64 = 268435456
+priv const MAX_REQUEST_BYTES: u64 = 268435456
+
+priv fn answers_match(actual: str, expected: str) -> bool {
+    if actual == expected { return true }
+    let left = try std.json.decode_value_bytes(actual, std.json.MAX_VALUE_DEPTH)
+    let right = try std.json.decode_value_bytes(expected, std.json.MAX_VALUE_DEPTH)
+    if left is .Ok(a) {
+        if right is .Ok(b) { return dv.json.same(a, b) }
+    }
+    false
+}
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= 400 { return text.clone() }
+    text[0..text.floor_char_boundary(400)].clone()
+}
+
+priv fn text_field(entry: std.json.Value, key: str) -> Option<str> {
+    let .Some(value) = entry.get_view(key) else { return .None }
+    value.as_str()
+}
+
+pub fn failures(corpus: str, run: fn([u8]) -> std.bytes.Bytes) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    let number: u64 = 0
+    for line in corpus.lines() {
+        number += 1
+        let entry = std.json.Value.parse(line) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let name = text_field(entry, "case") ?? ""
+        let request = text_field(entry, "request")
+        let response = text_field(entry, "response")
+        if request is .Some(request) && response is .Some(expected) {
+            let actual = run(request).to_str()?
+            if !answers_match(actual, expected) {
+                out.push("line $number $name\n  got  ${shortened(actual)}\n  want ${shortened(expected)}")
+            }
+        } else {
+            out.push("line $number: malformed case")
+        }
+    }
+    out
+}
+
+pub fn serve(run: fn([u8]) -> std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--replay" {
+            let corpus = std.sys.Fs.read_regular_bounded(args[1], MAX_CORPUS_BYTES)?.to_str()?
+            let total = corpus.lines().len()
+            let failed = failures(corpus, run)?
+            for failure in failed { std.sys.Stdio.eprintln(failure) }
+            std.sys.Stdio.write_out("${total - failed.len()} of $total recorded cases match\n")?
+            if total > 0 && failed.is_empty() { 0 } else { 1 }
+        } else if args.is_empty() {
+            let input = std.sys.Stdio.read_all_bytes(MAX_REQUEST_BYTES)?
+            std.sys.Stdio.write_out(run(input))?
+            0
+        } else {
+            std.sys.Stdio.eprintln("usage: [--replay FILE] (without arguments: one request on stdin)")
+            2
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("could not read or write a file")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("text is not valid UTF-8")
+            1
+        }
+    }
+}

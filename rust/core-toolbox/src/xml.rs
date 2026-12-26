@@ -41,7 +41,9 @@ pub fn children<'a, 'input: 'a>(
 }
 
 pub fn attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
-    node.attribute(name)
+    node.attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == name)
+        .map(|attribute| attribute.value())
 }
 
 pub fn has_child_elements(node: Node) -> bool {
@@ -59,4 +61,19 @@ pub fn leading_text(node: Node) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespaced_attributes_do_not_replace_plain_ones() {
+        let document =
+            parse(r#"<a xmlns:user="u" user:name="wrong" user:caption="wrong" name="right"/>"#)
+                .unwrap_or_else(|_| panic!("valid XML"));
+        let node = document.root_element();
+        assert_eq!(attr(node, "name"), Some("right"));
+        assert_eq!(attr(node, "caption"), None);
+    }
 }

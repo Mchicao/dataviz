@@ -1,0 +1,94 @@
+namespace dv.store_authoring
+
+priv fn cross_error(path: str, content: str) -> str fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    let ir = parsed_documents(put_path(fixture_documents()?, path, content)?)?
+    match (try validate_cross_ir_consistency(ir)) {
+        .Ok(_) => "OK"
+        .Err(problem) => problem.message.clone()
+    }
+}
+
+priv fn snapshot_error(semantic: Option<std.json.Value>, presentation: Option<std.json.Value>, interaction: Option<std.json.Value>) -> str {
+    match (try canonical_ir_snapshot(semantic, presentation, interaction)) {
+        .Ok(_) => "OK"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+test "the canonical snapshot matches the Python payload and checksum" {
+    let document = fixture_documents()?
+    let snapshot = canonical_ir_snapshot(
+        .Some(at_path(document, "semantic")), .Some(at_path(document, "presentation")), .Some(at_path(document, "interaction")),
+    )?
+    assert strictly_equal(snapshot.payload, stored_json(FIXTURE_PAYLOAD)?)
+    assert snapshot.checksum == FIXTURE_CHECKSUM
+}
+
+test "incomplete or invalid snapshots are publication conflicts" {
+    let document = fixture_documents()?
+    let missing = snapshot_error(.Some(at_path(document, "semantic")), .None, .None)
+    assert missing == "409 The target version does not contain a complete canonical three-IR snapshot."
+    let presentation = Option.Some(at_path(document, "presentation"))
+    let interaction = Option.Some(at_path(document, "interaction"))
+    let invalid = snapshot_error(.Some(stored_json("{\"unknown\":1}")?), presentation, interaction)
+    assert invalid == "409 The target version contains an invalid canonical IR snapshot."
+    let listed = snapshot_error(.Some(stored_json("[]")?), presentation, interaction)
+    assert listed == missing
+    let other = put_path(document, "interaction.doc_id", "\"x\"")?
+    let inconsistent = snapshot_error(.Some(at_path(document, "semantic")), presentation, .Some(at_path(other, "interaction")))
+    assert inconsistent == "409 Canonical IR cross-references are inconsistent: PresentationIR and InteractionIR belong to different documents."
+}
+
+test "interaction targets must exist in the presentation" {
+    let orphans = put_path(put_path(fixture_documents()?, "interaction.pages.99", "{\"page_id\":\"zeta\"}")?, "interaction.pages.99", "{\"page_id\":\"año\"}")?
+    let refused = try validate_cross_ir_consistency(parsed_documents(orphans)?)
+    assert refused is .Err(problem) && problem.message == "InteractionIR references nonexistent presentation page(s): ['año', 'zeta']" && problem.status == 400
+    let filter = "[{\"filter_id\":\"f'1\",\"name\":\"f\",\"target_field\":\"Amount\",\"operator\":\"in\",\"values\":[1],\"scope\":\"visual\",\"target_visual_ids\":[\"z\",\"b\",\"bar\"]}]"
+    let page = "interaction.pages.0"
+    let cases = [
+        ("interaction.doc_id", "\"x\"", "PresentationIR and InteractionIR belong to different documents."),
+        ("$page.filters", filter, "Filter \"f'1\" references nonexistent visual(s): ['b', 'z']"),
+        ("$page.cross_filters.0.source_visual_id", "\"gone\"", "Cross filter references nonexistent source visual 'gone'"),
+        ("$page.cross_filters.0.target_visual_ids", "[\"bar\",\"gone\"]", "Cross filter references nonexistent target visual(s): ['gone']"),
+        ("$page.drills.0.target_visual_id", "\"gone\"", "Drill references nonexistent target visual 'gone'"),
+        ("$page.drills.0.drill_through_page_id", "\"gone\"", "Drill references nonexistent drill_through_page_id 'gone'"),
+        ("$page.tooltips.0.source_visual_id", "\"gone\"", "Tooltip references nonexistent source visual 'gone'"),
+    ]
+    for (path, content, expected) in cases { assert cross_error(path, content)? == expected }
+}
+
+test "bindings resolve only unambiguous fields, metrics and parameters" {
+    let path = "presentation.pages.0.visuals.0.bindings.0.field_name"
+    let valid = ["Sales.StoreId", "Top", "Región", "Body", "Revenue"]
+    for name in valid { assert cross_error(path, "\"$name\"")? == "OK" }
+    let invalid = ["StoreId", "Nope", "Stores.Nope"]
+    for name in invalid {
+        assert cross_error(path, "\"$name\"")? == "Visual 'bar' references nonexistent semantic field or metric '$name'"
+    }
+}
+
+test "authoring operations apply to each document" {
+    let base = parsed_documents(fixture_documents()?)?
+    let semantic = dv.semantic_authoring.Operation.parse(stored_json(
+        "{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Extra\",\"payload\":{\"name\":\"Extra\",\"data_type\":\"string\"}}",
+    )?)?
+    let presentation = dv.semantic_authoring.PresentationOperation.parse(stored_json(
+        "{\"kind\":\"remove\",\"target\":\"visual\",\"name\":\"detail\",\"page_id\":\"page-2\"}",
+    )?)?
+    let candidate = materialize_authoring_candidate(base, [semantic], [presentation.clone()], [])?
+    let parameters = candidate.semantic.section(.Parameter)
+    assert parameters.len() == 2
+    assert dv.semantic_authoring.text(parameters[0], "name") == "Top" && dv.semantic_authoring.text(parameters[1], "name") == "Extra"
+    assert at_path(candidate.presentation, "pages.1.visuals").len() == 0
+    assert identical(candidate.interaction, base.interaction)
+    let refused = try materialize_authoring_candidate(base, [], [presentation.clone(), presentation], [])
+    assert refused is .Err(problem) && problem.status == 400
+}
+
+test "snapshots hold the numbers the database returns" {
+    let document = put_path(fixture_documents()?, "interaction.global_filters.0.values", "[1e16,1e300,-0.0]")?
+    let snapshot = parsed_documents(document)?.snapshot()?
+    let wide = "1${std.text.repeat("0", 300)}.0"
+    assert shown_at(snapshot.payload, "interaction.global_filters.0.values") == "[10000000000000000.0,$wide,0.0]"
+    assert parsed_documents(snapshot.payload)?.snapshot()?.checksum == snapshot.checksum
+}

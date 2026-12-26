@@ -1,0 +1,96 @@
+namespace dv.service_powerquery
+
+priv fn stamp(day: i64, second: i64, nanos: u64) -> dv.dax_parser.timestamps.Timestamp {
+    dv.dax_parser.timestamps.Timestamp { day, second, nanos, offset: 0 }
+}
+
+priv fn table_of(name: str, types: Vec<str>, rows: Vec<Vec<Scalar>>) -> BoundTable {
+    let columns: Vec<str> = []
+    for i in 0..types.len() { columns.push("c$i") }
+    BoundTable { name: name.clone(), columns, types: types.clone(), rows: rows.clone(), aliases: std.BTreeMap.new<str, str>(), whole_day_columns: std.BTreeSet.new<str>() }
+}
+
+priv fn every_kind() -> BoundTable {
+    let first: Vec<Scalar> = [
+        .Int { value: -9007199254740992 }, .Float { value: 1.5 }, .Bool { value: true }, .Date { day: -1 },
+        .DateTime { at: stamp(-1, 86399, 999999999) }, .DateTimeZone { at: stamp(18367, 79481, 923333577) }, text_scalar("雪"), .Null, .Int { value: 1 },
+    ]
+    let empty: Vec<Scalar> = [.Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null]
+    let last: Vec<Scalar> = [
+        .Float { value: 7.0 }, .Int { value: -2 }, .Bool { value: false }, .DateTime { at: stamp(20000, 5, 0) },
+        .Date { day: 20000 }, .DateTimeZone { at: stamp(0, 0, 0) }, text_scalar(""), .Null, .Bool { value: true },
+    ]
+    table_of("kinds", ["int64", "number", "logical", "date", "datetime", "datetimezone", "text", "any", "any"], [first, empty, last])
+}
+
+priv fn failure_detail(table: BoundTable) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let outcome = try write_bound_table("/data", 0, table)
+        let left = std.sys.Fs.list_lossless("/data")?.entries.len()
+        if outcome.is_ok() { if left == 1 { "" } else { "$left files" } } else { if left == 0 { "refused" } else { "refused with $left files" } }
+    }
+}
+
+test "every column kind is written with its type, bounds and nulls" {
+    provide { std.sys.MemFs } {
+        let written = write_bound_table("/data", 4, every_kind())?
+        assert [column.data_type.clone() for column in written.dataset.schema] == ["int64", "float64", "boolean", "date", "timestamp", "timestamptz(UTC)", "string", "null", "string"]
+        assert written.dataset.parquet_path == "/data/${dataset_parquet_filename("kinds", 4)}"
+        let bytes = std.sys.Fs.read(written.dataset.parquet_path)?
+        assert written.metadata.file_bytes == bytes.len()
+        assert written.metadata.file_sha256 == std.enc.hex_str(std.crypto.sha256(bytes))
+        let meta = parquet.read_metadata_slice(bytes)?
+        assert meta.num_rows == 3
+        let whole = parquet.stats_column_slice(bytes, meta, 0)?
+        assert whole.count == 2 && whole.nulls == 1
+        assert whole.min_int == -9007199254740992 && whole.max_int == 7
+        let real = parquet.stats_column_slice(bytes, meta, 1)?
+        assert real.min_float == -2.0 && real.max_float == 1.5
+        let day = parquet.stats_column_slice(bytes, meta, 3)?
+        assert day.min_int == -1 && day.max_int == 20000
+        let moment = parquet.stats_column_slice(bytes, meta, 4)?
+        assert moment.min_int == -1 && moment.max_int == 1728000000000000000
+        let zoned = parquet.stats_column_slice(bytes, meta, 5)?
+        assert zoned.min_int == 0 && zoned.max_int == 1586988281923333577
+        let text = parquet.stats_column_slice(bytes, meta, 6)?
+        assert text.count == 2 && text.max_bytes == std.bytes.of_str("雪") && text.min_bytes.is_empty()
+        let mixed = parquet.stats_column_slice(bytes, meta, 8)?
+        assert mixed.min_bytes == std.bytes.of_str("1") && mixed.max_bytes == std.bytes.of_str("true")
+    }
+}
+
+test "an empty table keeps its schema" {
+    provide { std.sys.MemFs } {
+        let written = write_bound_table("/data", 0, table_of("empty", ["int64", "any"], []))?
+        assert written.dataset.row_count == 0
+        assert [column.data_type.clone() for column in written.dataset.schema] == ["int64", "null"]
+        let bytes = std.sys.Fs.read(written.dataset.parquet_path)?
+        let meta = parquet.read_metadata_slice(bytes)?
+        assert meta.num_rows == 0 && meta.row_groups.is_empty() && meta.leaves.len() == 2
+    }
+}
+
+test "long tables are split into pages and row groups" {
+    provide { std.sys.MemFs } {
+        let rows: Vec<Vec<Scalar>> = []
+        let total: u64 = 1048579
+        for i in 0..total { rows.push(if i % 1000 == 999 { [.Null] } else { [.Int { value: i.to_i64() }] }) }
+        let written = write_bound_table("/data", 0, table_of("long", ["int64"], rows))?
+        let bytes = std.sys.Fs.read(written.dataset.parquet_path)?
+        let meta = parquet.read_metadata_slice(bytes)?
+        assert meta.row_groups.len() == 2
+        assert meta.row_groups[1].num_rows == 3
+        let found = parquet.stats_column_slice(bytes, meta, 0)?
+        assert found.nulls == total / 1000 && found.count == total - total / 1000
+        assert found.min_int == 0 && found.max_int == (total - 1).to_i64()
+    }
+}
+
+test "values that do not fit their column are refused" {
+    assert failure_detail(table_of("t", ["int64"], [[.Float { value: 1.5 }]]))? == "refused"
+    assert failure_detail(table_of("t", ["int64"], [[text_scalar("1")]]))? == "refused"
+    assert failure_detail(table_of("t", ["number"], [[.Bool { value: true }]]))? == "refused"
+    assert failure_detail(table_of("t", ["datetimezone"], [[.DateTime { at: stamp(0, 0, 0) }]]))? == "refused"
+    assert failure_detail(table_of("t", ["datetime"], [[.Date { day: 200000 }]]))? == "refused"
+    assert failure_detail(table_of("t", ["datetime"], [[.Date { day: 100000 }]]))? == ""
+}

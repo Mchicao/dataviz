@@ -1,0 +1,147 @@
+namespace dv.store_platform_check
+
+priv struct Seed {
+    tenant: str
+    project: str
+    version: str
+}
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn refused<T>(move outcome: Result<T, dv.service_core.ServiceError>, status: u16, text: str) fails { dv.service_core.ServiceError } {
+    match outcome {
+        .Ok(_) => fail dv.service_core.ServiceError.internal("failed: expected a refusal with $status $text")
+        .Err(problem) => {
+            if problem.status != status || !(problem.message.contains(text) || problem.detail.contains(text)) {
+                fail dv.service_core.ServiceError.internal("failed: expected $status '$text', got ${problem.status} '${problem.message}' '${problem.detail}'")
+            }
+        }
+    }
+}
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("bad fixture") }
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn read_text(tenant_id: str, statement: str, params: [sql.Val]) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> { tx.scalar<str>(statement, params)? })?
+    found ?? ""
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(6)? } catch { _ => fail dv.service_core.ServiceError.internal("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn blank_semantic(entities: str) -> str {
+    "{\"schema_version\":\"2.0.0\",\"name\":\"Test\",\"entities\":$entities,\"relationships\":[],\"metrics\":[],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}"
+}
+
+priv fn insert_version(seed: Seed, id: str, number: i64, entities: str, created_by: Option<str>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let author = match created_by {
+        .Some(name) => sql.text(name)
+        .None => sql.null()
+    }
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum,is_active,semantic_model,presentation_ir,interaction_ir,created_by,created_at) VALUES ($$1,$$2,$$3,$$4::bigint,$$5,true,$$6,$$7,$$8,$$9,now())",
+        [
+            sql.text(seed.tenant), sql.text(seed.project), sql.text(id), sql.int(number), sql.text(std.text.repeat("1", 64)),
+            sql.text(blank_semantic(entities)), sql.text("{\"pages\":[{\"page_id\":\"page-1\",\"visuals\":[]}]}"), sql.text("{\"pages\":[]}"), author,
+        ],
+    )?
+}
+
+priv fn empty_version(seed: Seed, id: str, number: i64) needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store.create_version(
+        seed.tenant,
+        dv.service_core.Version {
+            id: id.clone(), project_id: seed.project.clone(), version_number: number, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        },
+        .None,
+        .None,
+    )?
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let now = dv.service_core.Moment.now()
+    let seed = Seed { tenant: "store_t_$run", project: "store_p_$run", version: "store_p_$run-v1" }
+    dv.store.create_tenant(dv.service_core.Tenant { id: seed.tenant.clone(), name: "Store tenant", status: "active", quotas: "{}", created_at: now })?
+    dv.store.create_project(dv.service_core.Project {
+        id: seed.project.clone(), tenant_id: seed.tenant.clone(), name: "Store project", description: .None, created_at: now,
+    })?
+    seed
+}
+
+priv fn seed_canonical() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    insert_version(seed, seed.version, 1, "[{\"name\":\"Sales\"}]", .None)?
+    seed
+}
+
+priv fn seed_untouched() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    insert_version(seed, seed.version, 1, "[]", .Some("human:author"))?
+    seed
+}
+
+priv fn job(seed: Seed, key: str, version: str) -> dv.store_platform.JobRequest needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.JobRequest {
+        tenant_id: seed.tenant.clone(),
+        job_id: unique("job-")?,
+        project_id: seed.project.clone(),
+        version_id: version.clone(),
+        job_type: "TABLEAU_TO_PBIP",
+        input_payload: json("{\"source_artifact\":\"demo.twbx\"}")?,
+        idempotency_key: key.clone(),
+        max_attempts: 3,
+    }
+}
+
+priv fn suspend(seed: Seed) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = change(seed.tenant, "UPDATE tenants SET status='suspended' WHERE id=$$1", [sql.text(seed.tenant)])?
+}
+
+priv fn grant(seed: Seed, principal: str, permission: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.upsert_permission_assignment(seed.tenant, principal, "project", seed.project, permission)?
+}
+
+priv fn grant_role(seed: Seed, principal: str, role: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.upsert_role_assignment(seed.tenant, principal, "project", seed.project, role)?
+}
+
+priv fn publish(seed: Seed, number: i64) needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let candidate = unique("c")?
+    let approval = unique("a")?
+    let digest = std.text.repeat("1", 64)
+    let shared: Vec<sql.Val> = [sql.text(seed.tenant), sql.text(seed.project), sql.int(number), sql.text(digest), sql.text(candidate)]
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO publication_candidates(tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,id,requested_by) VALUES ($$1::text,$$1::text,$$2,$$3::bigint,'publish',$$4::text,$$4::text,$$5,'requester')",
+        shared,
+    )?
+    shared.push(sql.text(approval))
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO publication_approvals(tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,candidate_id,id,approved_by) VALUES ($$1::text,$$1::text,$$2,$$3::bigint,'publish',$$4::text,$$4::text,$$5,$$6,'approver')",
+        shared,
+    )?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO publication_records(tenant_id,organization_id,project_id,target_version,kind,target_checksum,diff_sha256,candidate_id,approval_id,id,approved_by,approved_at,published_by) VALUES ($$1::text,$$1::text,$$2,$$3::bigint,'publish',$$4::text,$$4::text,$$5,$$6::text,$$6::text,'approver',now(),'approver')",
+        shared,
+    )?
+    let _ = change(
+        seed.tenant,
+        "UPDATE projects SET published_version=$$3::bigint, published_record_id=$$4 WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(seed.tenant), sql.text(seed.project), sql.int(number), sql.text(approval)],
+    )?
+}

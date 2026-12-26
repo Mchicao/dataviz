@@ -1,0 +1,164 @@
+namespace dv.dataviz_tools
+
+pub const SHOWCASE_HASH: str = "90e30f0242a0e7a5d3c3ca5d2f9734fe265463cc5e0ef8d6b192d50fccfe10b4"
+
+priv const SHOWCASE_FILE_BYTES: u64 = 16777216
+
+pub struct ShowcaseFile {
+    pub name: str
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn showcase_names() -> Vec<str> {
+    let report = "powerbi/RetailOperations.Report"
+    let first = "$report/definition/pages/4a7f4fa6b3103f149795"
+    let second = "$report/definition/pages/930c6a7ebddacb2bae94"
+    let model = "powerbi/RetailOperations.SemanticModel"
+    [
+        "RetailOperations.twb",
+        "orders.csv",
+        "$report/.platform",
+        "$report/definition.pbir",
+        "$first/page.json",
+        "$first/visuals/430d4888054cd3d57c1b/visual.json",
+        "$first/visuals/f1ae3bd1a53a81e665ed/visual.json",
+        "$second/page.json",
+        "$second/visuals/292bdc57a6b452ceca1a/visual.json",
+        "$second/visuals/55e751ff4608d9fad418/visual.json",
+        "$report/definition/pages/pages.json",
+        "$report/definition/report.json",
+        "$report/definition/version.json",
+        "$model/.platform",
+        "$model/definition.pbism",
+        "$model/definition/model.tmdl",
+        "$model/definition/tables/Orders.tmdl",
+        "powerbi/RetailOperations.pbip",
+        "showcase.schema.json",
+    ]
+}
+
+pub fn showcase_files() -> Vec<ShowcaseFile> {
+    let names = showcase_names()
+    let texts = embedded_showcase()
+    let files: Vec<ShowcaseFile> = []
+    for i in 0..names.len() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(texts[i])
+        files.push(ShowcaseFile { name: names[i].clone(), bytes })
+    }
+    files
+}
+
+priv fn create_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if parent(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+pub fn generate_showcase(root: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let hashed = std.bytes.Bytes.new()
+    let files = showcase_files()
+    let missing: Vec<(str, std.bytes.Bytes)> = []
+    for file in files {
+        hashed.push_str(file.name)
+        hashed.push_byte(0)
+        hashed.push_bytes(std.crypto.sha256(file.bytes.view_of()))
+        let path = join(root, file.name)
+        check_no_linked_ancestors(path, "Synthetic input")?
+        if exists(path) {
+            let held = read_bounded_bytes(path, SHOWCASE_FILE_BYTES, "Synthetic source")?
+            if held.view_of() != file.bytes.view_of() { fail message("Synthetic source differs; preserve and review: ${file.name}") }
+        } else {
+            missing.push((path, file.bytes.clone()))
+        }
+    }
+    if sha256_lower(hashed.view_of()) != SHOWCASE_HASH { fail message("Review changes to the pinned synthetic sources before exporting.") }
+    for (path, bytes) in missing { create_file(path, bytes.view_of()) catch { problem => fail os_failure(problem) } }
+    file_entries(files)
+}
+
+priv fn file_entries(files: Vec<ShowcaseFile>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for file in files {
+        let entry = std.json.object()
+        entry.push("path", text(file.name))
+        entry.push("sha256", text(sha256_lower(file.bytes.view_of())))
+        entry.push("bytes", whole(file.bytes.len()))
+        out.push(entry.finish())
+    }
+    list(out)
+}
+
+pub fn broken_showcase() -> Failure { message("Incomplete synthetic source, query or evidence") }
+
+pub fn showcase_list(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { Failure } {
+    let found = member(value, key)
+    if !(found is .List { .. }) { fail broken_showcase() }
+    items_of(found)
+}
+
+pub fn order_rows(raw: std.bytes.Bytes) -> Vec<std.json.Value> fails { Failure } {
+    let reader = CsvReader { raw: raw.clone() }
+    let header: Option<Vec<str>> = reader.next() catch { _ => fail broken_showcase() }
+    let .Some(columns) = header else { return [] }
+    let rows: Vec<std.json.Value> = []
+    loop {
+        let found: Option<Vec<str>> = reader.next() catch { _ => fail broken_showcase() }
+        let .Some(cells) = found else { return rows }
+        if cells.len() != columns.len() { fail broken_showcase() }
+        let row = std.json.object()
+        for i in 0..columns.len() {
+            match columns[i] {
+                "OrderId" | "Revenue" | "Cost" | "Units" => {
+                    let number: i64 = std.num.parse_i64(cells[i]) catch { _ => fail broken_showcase() }
+                    row.push(columns[i], std.json.Value.from_i64(number))
+                }
+                _ => row.push(columns[i], text(cells[i])),
+            }
+        }
+        rows.push(row.finish())
+    }
+}
+
+pub fn synthetic_rows() -> Vec<std.json.Value> fails { Failure } { order_rows(showcase_files()[1].bytes)? }
+
+priv fn add_to(mut totals: std.BTreeMap<str, i64>, key: str, amount: i64) {
+    totals.insert(key.clone(), (totals.get_cloned(key) ?? 0) + amount)
+}
+
+priv fn totals_json(totals: std.BTreeMap<str, i64>) -> std.json.Value {
+    let out = std.json.object()
+    for key in totals.keys_cloned() { out.push(key, std.json.Value.from_i64(totals.get_cloned(key) ?? 0)) }
+    out.finish()
+}
+
+priv fn row_whole(row: std.json.Value, key: str) -> i64 fails { Failure } { member(row, key).as_i64() ?? fail broken_showcase() }
+
+pub fn numeric_oracle(rows: Vec<std.json.Value>, zone: Option<str>) -> std.json.Value fails { Failure } {
+    let ids = std.BTreeMap.new<i64, bool>()
+    let categories = std.BTreeMap.new<str, i64>()
+    let months = std.BTreeMap.new<str, i64>()
+    let revenue: i64 = 0
+    let profit: i64 = 0
+    for row in rows {
+        if zone is .Some(name) && !text_is(row, "Region", name) { continue }
+        let id = row_whole(row, "OrderId")?
+        if ids.contains(id) { fail broken_showcase() }
+        ids.insert(id, true)
+        let sales = row_whole(row, "Revenue")?
+        let margin = sales - row_whole(row, "Cost")?
+        revenue += sales
+        profit += margin
+        add_to(mut categories, text_of(row, "Category") ?? fail broken_showcase(), sales)
+        add_to(mut months, text_of(row, "Month") ?? fail broken_showcase(), margin)
+    }
+    let out = std.json.object()
+    out.push("row_count", whole(ids.len()))
+    out.push("grain_unique", flag(true))
+    out.push("TotalRevenue", std.json.Value.from_i64(revenue))
+    out.push("GrossProfit", std.json.Value.from_i64(profit))
+    out.push("revenue_by_category", totals_json(categories))
+    out.push("profit_by_month", totals_json(months))
+    out.finish()
+}

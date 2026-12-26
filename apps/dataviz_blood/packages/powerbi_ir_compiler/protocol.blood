@@ -1,0 +1,53 @@
+namespace dv.powerbi_ir_compiler
+
+pub const PROTOCOL: str = "dataviz.powerbi_ir_compiler.v1"
+pub const MAX_INPUT_BYTES: u64 = 25165824
+pub const MAX_OUTPUT_BYTES: u64 = 25165824
+priv const MAX_JSON_DEPTH: u64 = 80
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_JSON_STRING: u64 = 4194304
+priv const WORK_BUDGET: u64 = 20000000
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text_value(PROTOCOL))
+    out.push("status", text_value(status))
+    out
+}
+
+priv fn execute(input: [u8], work_budget: u64) -> std.json.Value fails { Fail } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = Limits { max_depth: MAX_JSON_DEPTH, max_nodes: MAX_JSON_NODES, max_string: MAX_JSON_STRING }
+    let root = parse_json(input, limits)?
+    let work = Work { remaining: work_budget }
+    let request = parse_request(root, mut work)?
+    let notes: Vec<str> = []
+    let model = compile(request, mut notes, mut work)?
+    let out = envelope("ok")
+    out.push("model", model_json(request, model, notes))
+    out.push("notes", text_list(notes))
+    out.finish()
+}
+
+priv fn failure(cause: Fail) -> std.json.Value {
+    match cause {
+        .Py { class, message } => {
+            let out = envelope("oracle_error")
+            out.push("class", text_value(class))
+            out.push("message", text_value(message))
+            out.finish()
+        }
+        .Reject(reason) => {
+            let out = envelope("rejected")
+            out.push("reason", text_value(reason))
+            out.finish()
+        }
+    }
+}
+
+priv fn run_with_work(input: [u8], work_budget: u64) -> std.bytes.Bytes {
+    let response = try { execute(input, work_budget)? } catch { cause => failure(cause) }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { run_with_work(input, WORK_BUDGET) }

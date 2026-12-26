@@ -1,0 +1,118 @@
+namespace dv.dax_parser.power_query_syntax
+
+priv fn request(protocol: str, source: std.json.Value) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", dv.dax_parser.serde.text_value(protocol))
+    out.push("source", source)
+    out
+}
+
+priv fn answer(input: str) -> std.json.Value fails { std.json.Bad } {
+    let bytes = respond(input)
+    std.json.Value.parse(bytes.to_str() ?? "")?
+}
+
+priv fn check_nodes(source: str, expected: str) fails { std.json.Bad } {
+    let response = answer(request(PROTOCOL, dv.dax_parser.serde.text_value(source)).finish().encode())?
+    let nodes = std.json.object()
+    nodes.push("protocol", dv.dax_parser.serde.text_value(PROTOCOL))
+    nodes.push("status", dv.dax_parser.serde.text_value("ok"))
+    nodes.push("nodes", std.json.Value.parse(expected)?)
+    assert response.encode() == nodes.finish().encode()
+}
+
+priv fn reason(source: str) -> str {
+    let parsed = try parse_source(source)
+    match parsed {
+        .Ok(_) => "accepted",
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+priv fn node_count(source: str) -> u64 {
+    let parsed = try parse_source(source)
+    match parsed {
+        .Ok(nodes) => nodes.len(),
+        .Err(_) => 0,
+    }
+}
+
+test "nodes are emitted children first" {
+    check_nodes(
+        r##"let Source = #table({"A"}, {{1}}), #"Final Step" = Source{0}[A] in #"Final Step""##,
+        r##"[["name","#table",0],["text","A",0],["list","",1],["number","1",0],["list","",1],["list","",1],["call","",3],["binding","Source",1],["name","Source",0],["number","0",0],["select","",2],["field","A",1],["binding","Final Step",1],["name","Final Step",0],["let","",3]]"##,
+    )?
+}
+
+test "operators bind by precedence and associate left" {
+    check_nodes(
+        "not a = b or c & d & e <> f",
+        r##"[["name","a",0],["not","",1],["name","b",0],["operation","=",2],["name","c",0],["name","d",0],["operation","&",2],["name","e",0],["operation","&",2],["name","f",0],["operation","<>",2],["operation","or",2]]"##,
+    )?
+}
+
+test "brackets distinguish fields from records" {
+    check_nodes("[]", r##"[["record","",0]]"##)?
+    check_nodes("[Order /* gap */ Date]", r##"[["field","Order Date",0]]"##)?
+    check_nodes(
+        "[Unit Price = -1.50, Kind = type text]",
+        r##"[["number","-1.50",0],["binding","Unit Price",1],["type","text",0],["binding","Kind",1],["record","",2]]"##,
+    )?
+    assert reason("[][a]") == "m_unsupported"
+}
+
+test "text escapes decode once" {
+    check_nodes(
+        r##""a""b#(cr,lf)#(tab)#(#)(0041)#(0042)#(0001F600)#(open""##,
+        r##"[["text","a\"b\r\n\t#(0041)B\ud83d\ude00#(open",0]]"##,
+    )?
+    check_nodes("\"#(\u{0660}\u{0660}\u{0664}\u{0661})\"", r##"[["text","A",0]]"##)?
+    for source in ["\"#(D800)\"", "\"#(00110000)\"", "\"#(FFFFFFFF)\""] { assert reason(source) == "m_invalid" }
+    for source in ["\"#()\"", "\"#(nope)\"", "\"#(041)\"", "\"#(cr, lf)\""] { assert reason(source) == "m_unsupported" }
+}
+
+test "malformed sources keep their error codes" {
+    for source in ["", " // only a comment", "f(", "let a = ", "let a = 1, a = 2 in a", "[a = 1, a = 2]"] {
+        assert reason(source) == "m_invalid"
+    }
+    for source in ["a b", "1 +", "{1,}", "[a", "/* open", "\"open", "#tables", "let \"a\" = 1 in a", "a..b", ")", "\"a\"\"b"] {
+        assert reason(source) == "m_unsupported"
+    }
+}
+
+test "unicode names and spaces match the Rust lexer" {
+    check_nodes("a\u{f1}o\u{1c}&\u{3000}x\u{b2}", "[[\"name\",\"a\u{f1}o\",0],[\"name\",\"x\u{b2}\",0],[\"operation\",\"&\",2]]")?
+    for source in ["\u{f1}", "a\u{301}"] { assert reason(source) == "m_unsupported" }
+}
+
+test "budgets bound source, tokens and nesting" {
+    let source = "\"${"a".repeat(131070)}\""
+    assert node_count(source) == 1
+    assert reason("$source ") == "m_budget"
+    let chain = "a${"&a".repeat(5999)}"
+    assert node_count(chain) == 11999
+    assert reason("$chain&a") == "m_budget"
+    assert node_count("${"(".repeat(499)}1${")".repeat(499)}") == 1
+    assert reason("${"(".repeat(500)}1${")".repeat(500)}") == "m_budget"
+    assert reason("${"(".repeat(5000)}1${")".repeat(5000)}") == "m_budget"
+}
+
+priv fn rejection(input: str) -> str fails { std.json.Bad } {
+    let response = answer(input)?
+    let .Some(found) = response.get_view("reason") else { return "accepted" }
+    found.as_str() ?? "accepted"
+}
+
+test "invalid requests are rejected before parsing" {
+    let source = dv.dax_parser.serde.text_value("1")
+    let extra = request(PROTOCOL, source)
+    extra.push("extra", .Bool { value: true })
+    assert rejection(request("other", source).finish().encode())? == "invalid_request"
+    assert rejection("{\"protocol\":\"$PROTOCOL\"}")? == "invalid_request"
+    assert rejection("{\"protocol\":\"$PROTOCOL\",\"source\":1}")? == "invalid_request"
+    assert rejection("{\"protocol\":\"$PROTOCOL\",\"source\":\"1\",\"source\":\"1\"}")? == "invalid_request"
+    assert rejection("[\"$PROTOCOL\"]")? == "invalid_request"
+    assert rejection("[\"$PROTOCOL\",\"1\"]")? == "accepted"
+    assert rejection(extra.finish().encode())? == "invalid_request"
+    assert rejection(" ".repeat(REQUEST_BYTES + 1))? == "request_budget"
+}

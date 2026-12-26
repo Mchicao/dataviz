@@ -1,0 +1,98 @@
+namespace dv.store_platform
+
+priv const MAX_OPEN_LINKS: i64 = 10
+priv const LINK_COLUMNS: str = "id, tenant_id, project_id, principal_id, issuer, source_name, expires_at, source_key, size_bytes, CASE WHEN used_at IS NOT NULL THEN 'completed' WHEN claimed_until > now() THEN 'uploading' WHEN expires_at > now() THEN 'open' ELSE 'expired' END AS state"
+
+pub fn create_upload_link(
+    principal: dv.service_core.Principal,
+    project_id: str,
+    source_name: str,
+    token_sha256: str,
+) -> dv.service_core.UploadLink needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("random upload link id") }
+    let text_id = id.text()
+    dv.store.tenant(principal.tenant_id, |mut tx: dv.store.Tenant| -> dv.service_core.UploadLink {
+        create_link_in(tx, principal, text_id, project_id, source_name, token_sha256)?
+    })?
+}
+
+priv fn create_link_in(
+    tx: dv.store.Tenant,
+    principal: dv.service_core.Principal,
+    id: str,
+    project_id: str,
+    source_name: str,
+    token_sha256: str,
+) -> dv.service_core.UploadLink needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let key = advisory_key("dataviz:upload-links:${principal.tenant_id}:${principal.id}")
+    let _ = tx.exec("SELECT pg_advisory_xact_lock($$1::bigint)", [sql.int(key)])?
+    let open = tx.scalar<i64>(
+        "SELECT count(*) FROM upload_links WHERE tenant_id=$$1 AND principal_id=$$2 AND used_at IS NULL AND expires_at > now()",
+        [sql.text(principal.tenant_id), sql.text(principal.id)],
+    )?
+    if (open ?? 0) >= MAX_OPEN_LINKS {
+        fail dv.service_core.ServiceError.new("Too many open upload links.", 429, "UPLOAD_LINKS_LIMIT")
+    }
+    let made = tx.first<dv.service_core.UploadLink>(
+        "INSERT INTO upload_links(tenant_id,id,token_sha256,project_id,principal_id,issuer,source_name,expires_at) SELECT tenant_id,$$2,$$3,id,$$5,$$6,$$7,now() + interval '15 minutes' FROM projects WHERE tenant_id=$$1 AND id=$$4 RETURNING $LINK_COLUMNS",
+        [
+            sql.text(principal.tenant_id), sql.text(id), sql.text(token_sha256), sql.text(project_id), sql.text(principal.id),
+            sql.text(principal.issuer), sql.text(source_name),
+        ],
+    )?
+    let .Some(link) = made else { fail dv.service_core.ServiceError.access_denied() }
+    link
+}
+
+pub fn upload_link(principal: dv.service_core.Principal, project_id: str, link_id: str) -> Option<dv.service_core.UploadLink> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_first<dv.service_core.UploadLink>(
+        principal.tenant_id,
+        "SELECT $LINK_COLUMNS FROM upload_links WHERE tenant_id=$$1 AND project_id=$$2 AND id=$$3 AND principal_id=$$4 AND issuer=$$5",
+        [sql.text(principal.tenant_id), sql.text(project_id), sql.text(link_id), sql.text(principal.id), sql.text(principal.issuer)],
+    )?
+}
+
+pub fn usable_upload_link(tenant_id: str, token_sha256: str) -> Option<dv.service_core.UploadLink> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_first<dv.service_core.UploadLink>(
+        tenant_id,
+        "SELECT $LINK_COLUMNS FROM upload_links WHERE tenant_id=$$1 AND token_sha256=$$2 AND used_at IS NULL AND expires_at > now()",
+        [sql.text(tenant_id), sql.text(token_sha256)],
+    )?
+}
+
+priv fn change_upload_link(tenant_id: str, statement: str, params: [sql.Val]) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let changed = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+    changed == 1
+}
+
+pub fn claim_upload_link(tenant_id: str, link_id: str, claim_id: str, seconds: i64) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_upload_link(
+        tenant_id,
+        "UPDATE upload_links SET claim_id=$$3, claimed_until=now() + make_interval(secs => $$4::bigint) WHERE tenant_id=$$1 AND id=$$2 AND used_at IS NULL AND expires_at > now() AND (claimed_until IS NULL OR claimed_until <= now())",
+        [sql.text(tenant_id), sql.text(link_id), sql.text(claim_id), sql.int(seconds)],
+    )?
+}
+
+pub fn hold_upload_link(tenant_id: str, link_id: str, claim_id: str, seconds: i64) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_upload_link(
+        tenant_id,
+        "UPDATE upload_links SET claimed_until=now() + make_interval(secs => $$4::bigint) WHERE tenant_id=$$1 AND id=$$2 AND claim_id=$$3 AND used_at IS NULL",
+        [sql.text(tenant_id), sql.text(link_id), sql.text(claim_id), sql.int(seconds)],
+    )?
+}
+
+pub fn release_upload_link(tenant_id: str, link_id: str, claim_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_upload_link(
+        tenant_id,
+        "UPDATE upload_links SET claim_id=NULL, claimed_until=NULL WHERE tenant_id=$$1 AND id=$$2 AND claim_id=$$3 AND used_at IS NULL",
+        [sql.text(tenant_id), sql.text(link_id), sql.text(claim_id)],
+    )?
+}
+
+pub fn complete_upload_link(tenant_id: str, link_id: str, claim_id: str, source_key: str, size_bytes: i64) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_upload_link(
+        tenant_id,
+        "UPDATE upload_links SET used_at=now(), source_key=$$4, size_bytes=$$5::bigint, claim_id=NULL, claimed_until=NULL WHERE tenant_id=$$1 AND id=$$2 AND claim_id=$$3 AND used_at IS NULL",
+        [sql.text(tenant_id), sql.text(link_id), sql.text(claim_id), sql.text(source_key), sql.int(size_bytes)],
+    )?
+}

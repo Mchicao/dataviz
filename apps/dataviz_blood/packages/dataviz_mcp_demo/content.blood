@@ -1,0 +1,125 @@
+namespace dv.dataviz_mcp_demo
+
+pub const HEALTHCARE_PROJECT: str = "synthetic-healthcare"
+
+priv const INTELLIGENCE_ROWS: str = r#"{"columns":["owner","amount"],"rows":[{"owner":"reader","amount":12},{"owner":"other","amount":900},{"owner":"reader","amount":8}]}"#
+priv const OPERATING_CONTEXT: str = "Entirely fictional outpatient network. No real institution, patient, professional, tariff or clinical recommendation. Invented CLINIC-C booking lead times and cancellation probabilities increase over time. Association is generated, not causal proof. Investigate comparisons by clinic, specialty and service_date; do not infer causes or monetary losses from cancellations."
+
+pub struct Content {
+    pub head: std.json.Value
+    pub datasets: std.BTreeMap<str, dv.service_query.Dataset>
+    pub fingerprint: Option<std.json.Value>
+    pub documents: Vec<std.json.Value>
+}
+
+priv fn bad_request(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request(message) }
+
+priv fn titled_document(id: str, title: str, content: str) -> std.json.Value {
+    let out = dv.dataviz_mcp.Record.new()
+    out.put("id", dv.dataviz_mcp.text(id))
+    out.put("title", dv.dataviz_mcp.text(title))
+    out.put("text", dv.dataviz_mcp.text(content))
+    out.finish()
+}
+
+priv fn capacity_content(options: Options, fixture: std.json.Value) -> Generated {
+    let provenance = dv.dataviz_mcp.Record.from_value(dv.dataviz_mcp.member(fixture, "provenance"))
+    provenance.put("seed", small(options.seed))
+    provenance.put("days", small(options.days))
+    let shown = spaced_json(provenance.finish())
+    let described = dv.dataviz_mcp.text("{\"kind\": \"synthetic\", \"provenance\": $shown}")
+    let definitions = spaced_json(dv.dataviz_mcp.member(fixture, "definitions"))
+    Generated {
+        semantic: dv.dataviz_mcp.with_member(dv.dataviz_mcp.member(fixture, "semantic"), "description", described),
+        tables: [Table { name: "capacity_slots", rows: slots(options.seed, options.days) }],
+        documents: [
+            titled_document("definitions", "Synthetic metric definitions and denominators", definitions),
+            titled_document("context", "Synthetic invented operating context; no causal proof", "$OPERATING_CONTEXT $shown"),
+        ],
+    }
+}
+
+priv fn table_named(tables: Vec<Table>, name: str) -> Option<Table> {
+    for table in tables {
+        if table.name == name { return .Some(table.clone()) }
+    }
+    .None
+}
+
+priv fn serves_clinic(columns: Vec<str>, rows: Vec<Vec<std.json.Value>>, clinic: str) -> bool {
+    for i in 0..columns.len() {
+        if !(columns[i] == "site" || columns[i] == "clinic" || columns[i] == "care_center") { continue }
+        for row in rows {
+            if (row[i].as_str() ?? "") == clinic { return true }
+        }
+    }
+    false
+}
+
+priv fn row_objects(columns: Vec<str>, rows: Vec<Vec<std.json.Value>>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        let entry = std.json.object()
+        for i in 0..columns.len() { entry.push(columns[i], row[i].clone()) }
+        out.push(entry.finish())
+    }
+    dv.dataviz_mcp.list(out)
+}
+
+priv fn healthcare_content(options: Options) -> Content needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let fixture = dv.dataviz_mcp.literal(HEALTHCARE_FIXTURE)
+    let generated = if options.profiles.enabled() {
+        options.profiles.generate(options.seed) ?? fail bad_request("Invalid synthetic profile")
+    } else {
+        capacity_content(options, fixture)
+    }
+    let presentation = dv.dataviz_mcp.member(fixture, "presentation")
+    let interaction = dv.dataviz_mcp.member(fixture, "interaction")
+    let checksum = dv.service_insight.publication_version_checksum(generated.semantic, presentation, interaction)?
+    let datasets = std.BTreeMap.new<str, dv.service_query.Dataset>()
+    let tables = dv.dataviz_mcp.Record.new()
+    let matched = options.clinic.is_none()
+    for entity in dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(generated.semantic, "entities")) {
+        let name = dv.dataviz_mcp.text_member(entity, "name") ?? ""
+        let columns: Vec<str> = []
+        for field in dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(entity, "fields")) { columns.push(dv.dataviz_mcp.text_member(field, "name") ?? "") }
+        let table = table_named(generated.tables, name) ?? fail bad_request("Missing fixture dataset")
+        if options.clinic is .Some(clinic) { matched = matched || serves_clinic(columns, table.rows, clinic) }
+        let shape = dv.dataviz_mcp.Record.new()
+        shape.put("columns", dv.dataviz_mcp.texts(columns))
+        let listed: Vec<std.json.Value> = [dv.dataviz_mcp.list(row) for row in table.rows]
+        let decoded = dv.dataviz_mcp.with_member(shape.finish(), "rows", row_objects(columns, table.rows))
+        tables.put(name, dv.dataviz_mcp.with_member(decoded, "rows", dv.dataviz_mcp.list(listed)))
+        datasets.insert(name.clone(), dv.service_query.decode_dataset(decoded, name)?)
+    }
+    if !matched { fail dv.service_core.ServiceError.access_denied() }
+    let content = dv.dataviz_mcp.Record.new()
+    content.put("kind", dv.dataviz_mcp.text("dataviz-synthetic-demo-content"))
+    content.put("schema_version", dv.dataviz_mcp.text("1.0.0"))
+    content.put("semantic_model", generated.semantic.clone())
+    content.put("datasets", tables.finish())
+    let fingerprint = dv.dataviz_mcp.Record.new()
+    fingerprint.put("schema_version", dv.dataviz_mcp.text("1.0.0"))
+    fingerprint.put("sha256", dv.dataviz_mcp.text(dv.service_insight.canonical_sha256(content.finish())?))
+    let head = dv.dataviz_mcp.Record.new()
+    head.put("id", dv.dataviz_mcp.text("synthetic-${checksum[..32]}"))
+    head.put("version_number", whole(1))
+    head.put("checksum", dv.dataviz_mcp.text(checksum))
+    head.put("semantic", generated.semantic.clone())
+    head.put("presentation", presentation)
+    head.put("interaction", interaction)
+    Content { head: head.finish(), datasets, fingerprint: .Some(fingerprint.finish()), documents: generated.documents }
+}
+
+priv fn intelligence_content() -> Content fails { dv.service_core.ServiceError } {
+    let head = dv.dataviz_mcp.Record.new()
+    head.put("id", dv.dataviz_mcp.text("version"))
+    head.put("semantic", dv.dataviz_mcp.literal(INTELLIGENCE_FIXTURE))
+    let datasets = std.BTreeMap.new<str, dv.service_query.Dataset>()
+    datasets.insert("orders", dv.service_query.decode_dataset(dv.dataviz_mcp.literal(INTELLIGENCE_ROWS), "orders")?)
+    Content { head: head.finish(), datasets, fingerprint: .None, documents: [] }
+}
+
+pub fn demo_content(options: Options) -> Content needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if options.healthcare { healthcare_content(options)? } else { intelligence_content()? }
+}

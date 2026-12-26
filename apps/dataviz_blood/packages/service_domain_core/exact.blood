@@ -1,0 +1,234 @@
+namespace dv.service_domain_core
+
+priv const MAX_NUMBER_LEN: u64 = 4400
+
+priv struct Scan {
+    masked: Vec<u8>
+    tokens: Vec<str>
+    inexact: bool
+}
+
+priv fn is_digit_at(bytes: [u8], pos: u64) -> bool { pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' }
+
+priv fn digits_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    while is_digit_at(bytes, pos) { pos += 1 }
+    pos
+}
+
+priv fn fraction_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    if pos < bytes.len() && bytes[pos] == '.' { pos = digits_end(bytes, pos + 1) }
+    if pos < bytes.len() && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        pos = digits_end(bytes, pos)
+    }
+    pos
+}
+
+priv fn string_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start + 1
+    while pos < bytes.len() && bytes[pos] != '"' { pos += if bytes[pos] == '\\' { 2 } else { 1 } }
+    pos + 1
+}
+
+priv fn scan_numbers(bytes: [u8]) -> Scan {
+    let scan = Scan { masked: bytes.to_vec(), tokens: [], inexact: false }
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if bytes[pos] == '"' {
+            pos = string_end(bytes, pos)
+        } else if bytes[pos] == '-' || is_digit_at(bytes, pos) {
+            let start = pos
+            let first = if bytes[pos] == '-' { pos + 1 } else { pos }
+            let whole = if first < bytes.len() && bytes[first] == '0' { first + 1 } else { digits_end(bytes, first) }
+            let end = fraction_end(bytes, whole)
+            let token = std.bytes.to_str(bytes[start..end]) ?? ""
+            if end > whole { scan.inexact = true }
+            if end == whole && end - start > 18 && end - start <= MAX_NUMBER_LEN {
+                scan.inexact = true
+                for i in first + 1..end { scan.masked[i] = ' ' }
+            }
+            scan.tokens.push(if token == "-0" { "0" } else { token })
+            pos = std.num.max<u64>(end, start + 1)
+        } else {
+            pos += 1
+        }
+    }
+    scan
+}
+
+priv fn restore(value: std.json.Value, tokens: Vec<str>, mut next: u64) -> std.json.Value {
+    match value {
+        .Number { .. } => {
+            let token = tokens[next].clone()
+            next += 1
+            .Number { value: std.json.Number { text: token } }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(restore(items.get(i), tokens, mut next)) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..values.len() { out.push(restore(values.get(i), tokens, mut next)) }
+            .Object { keys: keys.clone(), values: out }
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn parse_exact(bytes: [u8], limits: dv.json.Limits) -> std.json.Value fails { dv.json.ParseError } {
+    let scan = scan_numbers(bytes)
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "json_non_finite_number" }
+    let value = dv.json.parse_with(scan.masked, limits, policy)?
+    if !scan.inexact { return value }
+    let next: u64 = 0
+    restore(value, scan.tokens, mut next)
+}
+
+priv fn finite_tree(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch { std.Malformed { .. } => return false }
+            !dv.pycompat.is_float_text(number.text) || std.f64.is_finite(parsed)
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !finite_tree(items.get(i)) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if !finite_tree(values.get(i)) { return false }
+            }
+            true
+        }
+        .Null | .Bool { .. } | .Str { .. } => true,
+    }
+}
+
+priv fn keep_last(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { value: number } => if number.text == "-0" { std.json.Value.from_u64(0) } else { value.clone() },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(keep_last(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let last = std.BTreeMap.new<str, u64>()
+            let order: Vec<str> = []
+            for i in 0..keys.len() {
+                if !last.contains(keys.get(i)) { order.push(keys.get(i).clone()) }
+                last.insert(keys.get(i).clone(), i)
+            }
+            let out = std.json.object()
+            for key in order { out.push(key, keep_last(values.get(last.get_cloned(key) ?? 0))) }
+            out.finish()
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn escaped_unit(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos + 6 > bytes.len() || bytes[pos] != '\\' || bytes[pos + 1] != 'u' { return .None }
+    let digits = std.bytes.to_str(bytes[pos + 2..pos + 6]) catch { std.Malformed { .. } => return .None }
+    try std.num.parse_u64_radix(digits, 16)
+}
+
+priv fn has_lone_surrogate(bytes: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if escaped_unit(bytes, pos) is .Some(unit) {
+            if unit >= 0xdc00 && unit < 0xe000 { return true }
+            if unit >= 0xd800 && unit < 0xdc00 {
+                let low = escaped_unit(bytes, pos + 6) ?? 0
+                if low < 0xdc00 || low >= 0xe000 { return true }
+                pos += 6
+            }
+            pos += 6
+        } else {
+            pos += if bytes[pos] == '\\' { 2 } else { 1 }
+        }
+    }
+    false
+}
+
+priv fn parse_last_wins(bytes: [u8]) -> Option<std.json.Value> {
+    if bytes.len() > 512 || has_lone_surrogate(bytes) { return .None }
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let value = std.json.decode_value_bytes(bytes, std.json.MAX_VALUE_DEPTH) catch { std.json.Bad { .. } => return .None }
+    if finite_tree(value) { .Some(keep_last(value)) } else { .None }
+}
+
+@derive(Copy)
+priv struct Style {
+    sort_keys: bool
+    ascii: bool
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, code: u32) { out.push_str("\\u${std.text.fmt_hex_u64(code.to_u64(), 4)}") }
+
+priv fn push_string(content: str, style: Style, mut out: std.bytes.Bytes) {
+    let encoded = std.json.encode(content)
+    if !style.ascii || std.text.is_ascii(encoded) {
+        out.push_str(encoded)
+        return
+    }
+    for c in encoded.chars() {
+        let code: u32 = c
+        if code < 0x80 {
+            out.push_byte(code.to_u8())
+        } else if code < 0x10000 {
+            push_hex4(mut out, code)
+        } else {
+            push_hex4(mut out, 0xd800 + ((code - 0x10000) >> 10))
+            push_hex4(mut out, 0xdc00 + ((code - 0x10000) & 0x3ff))
+        }
+    }
+}
+
+priv fn write_json(value: std.json.Value, style: Style, mut out: std.bytes.Bytes) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" }),
+        .Number { value: number } => out.push_str(dv.pycompat.number_text(number.text)),
+        .Str { value: content } => push_string(content, style, mut out),
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                write_json(items.get(i), style, mut out)
+            }
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            let order: Vec<(str, u64)> = [(keys.get(i).clone(), i) for i in 0..keys.len()]
+            if style.sort_keys { order.sort_by { a, b => a.0.cmp(b.0) } }
+            out.push_str("{")
+            let first = true
+            for (key, at) in order {
+                if !first { out.push_str(",") }
+                first = false
+                push_string(key, style, mut out)
+                out.push_str(":")
+                write_json(values.get(at), style, mut out)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+priv fn dump(value: std.json.Value, style: Style) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_json(value, style, mut out)
+    out
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str { std.text.to_hex(std.crypto.sha256(bytes).to_vec()) }
+
+priv fn canonical_sha256(value: std.json.Value) -> str { sha256_hex(dump(value, Style { sort_keys: true, ascii: false })) }

@@ -68,6 +68,19 @@ impl ParseState {
     }
 }
 
+const PRECISE_NUMBER: &str = "$serde_json::private::Number";
+
+fn parsed_number(text: &str) -> Option<Value> {
+    if let Ok(value) = text.parse::<i64>() {
+        return Some(value.into());
+    }
+    if let Ok(value) = text.parse::<u64>() {
+        return Some(value.into());
+    }
+    let value = text.parse::<f64>().ok().filter(|value| value.is_finite())?;
+    Number::from_f64(value).map(Value::Number)
+}
+
 struct StrictNode<'a> {
     state: &'a mut ParseState,
     depth: usize,
@@ -194,6 +207,10 @@ impl<'de, 'a> Visitor<'de> for StrictNode<'a> {
             if map.len() >= cap {
                 self.state.budget_exceeded = true;
                 return Err(de::Error::custom("collection bound"));
+            }
+            if key == PRECISE_NUMBER && map.is_empty() {
+                let text = access.next_value::<String>()?;
+                return parsed_number(&text).ok_or_else(|| de::Error::custom("nonfinite float"));
             }
             if map.contains_key(&key) {
                 return Err(de::Error::custom("duplicate key"));

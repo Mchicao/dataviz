@@ -1,0 +1,103 @@
+namespace dv.pbip_exporter
+
+priv struct Table {
+    entity: Entity
+    dataset: Dataset
+    parameter: Vec<Parameter> = []
+}
+
+priv fn parameter_table(parameter: Parameter) -> Table {
+    let name = "_Parameter_${parameter.name}"
+    let rows: Vec<Vec<std.json.Value>> = []
+    if !parameter.allowed_values.is_empty() {
+        for value in parameter.allowed_values {
+            if !value.is_null() { rows.push([value.clone()]) }
+        }
+    } else if parameter.default_value is .List(items) {
+        for i in 0..items.len() {
+            if !items.get(i).is_null() { rows.push([items.get(i).clone()]) }
+        }
+    } else if !parameter.default_value.is_null() {
+        rows.push([parameter.default_value.clone()])
+    }
+    let untyped = parameter.data_type == "unknown" || parameter.data_type == "variant"
+    let field = Field { name: "Value", data_type: if untyped { "string" } else { parameter.data_type.clone() } }
+    Table {
+        entity: Entity { name: name.clone(), fields: [field] },
+        dataset: Dataset { key: name.clone(), name, columns: ["Value"], rows },
+        parameter: [parameter.clone()],
+    }
+}
+
+priv fn anchor_dataset(home: str) -> Dataset {
+    Dataset { key: home.clone(), name: home.clone(), columns: ["__bridge_anchor"], rows: [[int_value(1)]] }
+}
+
+priv fn anchor_entity(home: str) -> Entity {
+    Entity { name: home.clone(), fields: [Field { name: "__bridge_anchor", data_type: "integer", is_key: true }], hidden: true }
+}
+
+priv fn Export.table_source(x: Export, entity: Entity) -> Table fails { ExportError } {
+    for parameter in x.model.parameters {
+        if entity.name == "_Parameter_${parameter.name}" {
+            let table = parameter_table(parameter)
+            table.entity = entity.clone()
+            return table
+        }
+    }
+    if x.synthesized && entity.name == x.home {
+        return Table { entity: entity.clone(), dataset: anchor_dataset(x.home) }
+    }
+    let .Some(slot) = dataset_slot(x.datasets, entity.name) else {
+        fail value_error("dataset materializado ausente para ${dv.pycompat.repr(entity.name)}")
+    }
+    Table { entity: entity.clone(), dataset: x.datasets[slot].clone() }
+}
+
+priv fn Export.table_file(mut x: Export, folder: str, entity: Entity) fails { ExportError } {
+    let table = x.table_source(entity)?
+    let owned: Vec<Metric> = []
+    for metric in x.model.metrics {
+        if x.metric_home(metric) == entity.name { owned.push(metric.clone()) }
+    }
+    let parameters: Vec<Parameter> = []
+    if entity.name == x.home {
+        for parameter in x.model.parameters {
+            if !parameter.is_set { parameters.push(parameter.clone()) }
+        }
+    }
+    let rendered = render_table(table.entity, table.dataset, owned, parameters, table.parameter)?
+    for note in rendered.notes { x.approximate("tmdl_table", entity.name, note) }
+    x.files.push(project_file("$folder/definition/tables/${safe_stem(entity.name)}.tmdl", rendered.content, "tmdl")?)
+}
+
+pub fn Export.semantic_model(mut x: Export, folder: str, display_name: str, strategy: str) fails { ExportError } {
+    let name = x.model.name.clone()
+    let home = dv.pycompat.repr(x.home)
+    x.approximate("measure_home", name, if x.synthesized {
+        "medidas con conflicto columna/medida (o sin entidad) alojadas en tabla sintética $home"
+    } else {
+        "medidas sin tabla anfitriona neutrales; asignadas a $home"
+    })
+    let extra: Vec<str> = []
+    if x.synthesized { extra.push(x.home.clone()) }
+    for parameter in x.model.parameters { extra.push("_Parameter_${parameter.name}") }
+    let rendered = render_model(x.model, extra, strategy)?
+    let relationships = render_relationships(x.model.relationships)
+    for note in rendered.notes { x.approximate("tmdl_relationship", name, note) }
+    for note in relationships.notes { x.approximate("tmdl_relationship", name, note) }
+    x.files.push(project_file("$folder/definition/model.tmdl", rendered.content, "tmdl")?)
+    if !relationships.content.is_empty() {
+        x.files.push(project_file("$folder/definition/relationships.tmdl", relationships.content, "tmdl")?)
+    }
+    let entities = x.model.entities.clone()
+    if x.synthesized { entities.push(anchor_entity(x.home)) }
+    for parameter in x.model.parameters { entities.push(parameter_table(parameter).entity.clone()) }
+    for entity in entities { x.table_file(folder, entity)? }
+    x.platform_file(folder, "SemanticModel", display_name)?
+    x.write_json("$folder/definition.pbism", object_value([
+        ("$$schema", schema_url("item/semanticModel/definitionProperties/1.0.0")),
+        ("version", string_value("4.2")),
+        ("settings", object_value([])),
+    ]), "pbir_json")?
+}

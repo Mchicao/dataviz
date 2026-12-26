@@ -1,0 +1,334 @@
+namespace dv.dataviz_server
+
+priv const PUBLICATION_PROTOCOL: str = "dataviz.service_governance_publication.v1"
+priv const STALE_CANDIDATE: str = "Publication candidate is stale because the published version changed after review."
+
+priv bundle PublicationNeeds = { sql.Db, std.sys.Clock, std.sys.Random, dv.service_http.AuthorizationRepository }
+
+priv struct Resolved {
+    decision: std.json.Value
+    diff: std.json.Value
+}
+
+priv fn decide(op: str, move request: dv.service_http.Record) -> std.json.Value fails { dv.service_core.ServiceError } {
+    request.put("protocol", dv.service_http.string(PUBLICATION_PROTOCOL))
+    request.put("op", dv.service_http.string(op))
+    let answer = dv.service_governance_publication.run(std.bytes.of_str(request.finish().encode()))
+    let response = parse_answer(answer.view_of())?
+    if dv.service_http.text_of(response, "status") == "ok" { return field(response, "result") }
+    let message = field(response, "message").as_str() ?? "Invalid publication request."
+    match dv.service_http.text_of(response, "class") {
+        "PublicationApprovalError" => fail dv.store_platform.publication_approval(message),
+        "PublicationConflictError" => fail dv.store_platform.publication_conflict(message),
+        "ValueError" => fail dv.service_core.ServiceError.bad_request(message),
+        _ => fail dv.service_core.ServiceError.internal("Invalid publication decision"),
+    }
+}
+
+priv fn parse_answer(bytes: [u8]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 1024, max_nodes: 8000000, max_string: 67108864, max_number_len: 1048576 }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    dv.json.parse_with(bytes, limits, policy) catch { _ => fail dv.service_core.ServiceError.internal("an internal decision is not valid JSON") }
+}
+
+priv fn whole(number: i64) -> std.json.Value { std.json.Value.from_i64(number) }
+
+priv fn optional_whole(number: Option<i64>) -> std.json.Value { if number is .Some(found) { whole(found) } else { .Null } }
+
+priv fn optional_text(content: Option<str>) -> std.json.Value { if content is .Some(found) { dv.service_http.string(found) } else { .Null } }
+
+priv fn record_of(move entries: Vec<(str, std.json.Value)>) -> dv.service_http.Record {
+    let out = dv.service_http.Record.new()
+    entries.drain_with { move entry =>
+        let (key, value) = move entry
+        out.put(key, move value)
+    }
+    out
+}
+
+priv fn materialization_failed() -> dv.service_core.ServiceError { dv.store_platform.runtime_materialization("Invalid runtime materialization.") }
+
+priv fn read_text(source: std.json.Value, key: str) -> str fails { dv.service_core.ServiceError } { field(source, key).as_str().clone() ?? fail materialization_failed() }
+
+priv fn read_whole(source: std.json.Value, key: str) -> i64 fails { dv.service_core.ServiceError } { dv.store_platform.exact_integer(field(source, key)) ?? fail materialization_failed() }
+
+priv fn read_optional_whole(source: std.json.Value, key: str) -> Option<i64> fails { dv.service_core.ServiceError } {
+    if field(source, key).is_null() { return .None }
+    .Some(read_whole(source, key)?)
+}
+
+priv fn read_kind(source: std.json.Value) -> dv.store_authoring.PublicationKind fails { dv.service_core.ServiceError } {
+    dv.store_authoring.PublicationKind.parse(read_text(source, "kind")?) ?? fail materialization_failed()
+}
+
+priv fn read_moment(source: std.json.Value, key: str) -> dv.service_core.Moment fails { dv.service_core.ServiceError } {
+    let at = std.time.parse_rfc3339(read_text(source, key)?) catch { _ => fail materialization_failed() }
+    dv.service_core.Moment { at }
+}
+
+pub fn read_publication_candidate(source: std.json.Value) -> dv.store_authoring.PublicationCandidate fails { dv.service_core.ServiceError } {
+    dv.store_authoring.PublicationCandidate {
+        id: read_text(source, "id")?,
+        tenant_id: read_text(source, "tenant_id")?,
+        organization_id: read_text(source, "organization_id")?,
+        project_id: read_text(source, "project_id")?,
+        target_version: read_whole(source, "target_version")?,
+        expected_published_version: read_optional_whole(source, "expected_published_version")?,
+        kind: read_kind(source)?,
+        target_checksum: read_text(source, "target_checksum")?,
+        diff_sha256: read_text(source, "diff_sha256")?,
+        requested_by: read_text(source, "requested_by")?,
+        requested_at: read_moment(source, "requested_at")?,
+    }
+}
+
+pub fn read_approval_record(source: std.json.Value) -> dv.store_authoring.ApprovalRecord fails { dv.service_core.ServiceError } {
+    dv.store_authoring.ApprovalRecord {
+        id: read_text(source, "id")?,
+        candidate_id: read_text(source, "candidate_id")?,
+        tenant_id: read_text(source, "tenant_id")?,
+        organization_id: read_text(source, "organization_id")?,
+        project_id: read_text(source, "project_id")?,
+        target_version: read_whole(source, "target_version")?,
+        kind: read_kind(source)?,
+        target_checksum: read_text(source, "target_checksum")?,
+        diff_sha256: read_text(source, "diff_sha256")?,
+        approved_by: read_text(source, "approved_by")?,
+        approved_at: read_moment(source, "approved_at")?,
+    }
+}
+
+priv fn candidate_resource(candidate: dv.store_authoring.PublicationCandidate) -> dv.service_http.ResourceRef {
+    dv.service_http.ResourceRef {
+        tenant_id: candidate.tenant_id.clone(),
+        organization_id: candidate.organization_id.clone(),
+        project_id: .Some(candidate.project_id.clone()),
+        version_id: .None,
+    }
+}
+
+priv fn activation(operation: str, kind: dv.store_authoring.PublicationKind) -> std.json.Value fails { dv.service_core.ServiceError } {
+    decide("activation_plan", record_of([("operation", dv.service_http.string(operation)), ("kind", dv.service_http.string(kind.text()))]))?
+}
+
+priv fn planned_permission(action: std.json.Value) -> dv.service_core.Permission fails { dv.service_core.ServiceError } {
+    dv.service_core.Permission.parse(action.as_str() ?? "") ?? fail dv.service_core.ServiceError.access_denied()
+}
+
+priv fn authorize(p: dv.service_core.Principal, permission: dv.service_core.Permission, r: dv.service_http.ResourceRef) needs { dv.service_http.AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    dv.service_http.Authorizer.new(false).authorize(p, permission, r)?
+}
+
+priv fn may_review(p: dv.service_core.Principal, r: dv.service_http.ResourceRef, kind: dv.store_authoring.PublicationKind) -> bool needs { dv.service_http.AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    for action in list_of(field(activation("review", kind)?, "actions")) {
+        if dv.service_http.Authorizer.new(false).is_authorized(p, planned_permission(action)?, r)? { return true }
+    }
+    false
+}
+
+priv fn replay(candidate: dv.store_authoring.PublicationCandidate, p: dv.service_core.Principal, approval_id: Option<str>, saved: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let wanted = record_of([
+        ("id", dv.service_http.string(candidate.id)), ("target_version", whole(candidate.target_version)),
+        ("kind", dv.service_http.string(candidate.kind.text())), ("target_checksum", dv.service_http.string(candidate.target_checksum)),
+        ("diff_sha256", dv.service_http.string(candidate.diff_sha256)), ("requested_by", dv.service_http.string(candidate.requested_by)),
+        ("approval_id", optional_text(approval_id)),
+    ])
+    let record = dv.service_http.Record.new()
+    for key in ["candidate_id", "target_version", "kind", "target_checksum", "diff_sha256", "approved_by", "approval_id", "published_by"] {
+        record.put(key, field(saved, key))
+    }
+    let stage = if approval_id.is_some() { "activate" } else { "approve" }
+    let _ = decide("replay_fence", record_of([
+        ("stage", dv.service_http.string(stage)), ("actor_id", dv.service_http.string(p.id)), ("candidate", wanted.finish()),
+        ("record", record.finish()),
+    ]))?
+    saved.clone()
+}
+
+priv fn resolve(
+    r: dv.service_http.ResourceRef,
+    target: i64,
+    base: Option<i64>,
+    purpose: str,
+    move details: dv.service_http.Record,
+) -> Resolved needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store_authoring.resolve_publication_snapshot(r.tenant_id, r.organization_id, r.project_id, target, base)?
+    details.put("snapshot_checksum", dv.service_http.string(found.checksum))
+    let resource = record_of([
+        ("tenant_id", dv.service_http.string(r.tenant_id)), ("organization_id", dv.service_http.string(r.organization_id)),
+        ("project_id", optional_text(r.project_id)),
+    ])
+    let snapshot = record_of([
+        ("tenant_id", dv.service_http.string(found.tenant_id)), ("organization_id", dv.service_http.string(found.organization_id)),
+        ("project_id", dv.service_http.string(found.project_id)), ("target_version", whole(found.target_version)),
+    ])
+    let decision = decide("resolve_snapshot", record_of([
+        ("resource", resource.finish()), ("target_version", whole(target)), ("snapshot", snapshot.finish()),
+        ("purpose", dv.service_http.string(purpose)), (if purpose == "create" { "candidate" } else { "expected" }, details.finish()),
+        ("diff_payload", found.diff_payload.clone()),
+    ]))?
+    Resolved { decision, diff: found.diff_payload }
+}
+
+priv fn check_snapshot(candidate: dv.store_authoring.PublicationCandidate) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let details = record_of([
+        ("target_checksum", dv.service_http.string(candidate.target_checksum)), ("diff_sha256", dv.service_http.string(candidate.diff_sha256)),
+    ])
+    resolve(candidate_resource(candidate), candidate.target_version, candidate.expected_published_version, "verify", move details)?.diff
+}
+
+priv fn stamped(decided: std.json.Value, moment_key: str) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("randomness is unavailable") }
+    let identified = replaced(decided, "id", dv.service_http.string(id.text()))
+    replaced(identified, moment_key, dv.service_http.string(dv.store_authoring.moment_text(dv.service_core.Moment.now())))
+}
+
+priv fn check_history(tenant: str, project: str, target: i64, current: Option<i64>, rollback: bool) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if !rollback && current == .Some(target) { return }
+    let targets = [entry.target_version for entry in dv.store_authoring.get_publication_history(tenant, project)?]
+    if rollback {
+        let _ = decide("rollback_eligibility", record_of([
+            ("current_version", optional_whole(current)), ("target_version", whole(target)),
+            ("published_targets", dv.service_http.list_value([whole(number) for number in targets])),
+        ]))?
+    } else if targets.contains(target) {
+        fail dv.store_platform.publication_conflict("Previously published versions can only be restored through rollback.")
+    }
+}
+
+priv fn request_candidate(p: dv.service_core.Principal, r: dv.service_http.ResourceRef, target: i64, kind: dv.store_authoring.PublicationKind) -> std.json.Value needs { PublicationNeeds } fails { dv.service_core.ServiceError } {
+    let rollback = kind == .Rollback
+    let permission = if rollback { dv.service_core.Permission.Revert } else { dv.service_core.Permission.RequestPublish }
+    authorize(p, permission, r)?
+    let .Some(project) = r.project_id else { fail dv.service_core.ServiceError.bad_request("publication resource must identify a project") }
+    let current = dv.store_authoring.get_published_version(r.tenant_id, project)?
+    check_history(r.tenant_id, project, target, current, rollback)?
+    let details = record_of([
+        ("expected_published_version", optional_whole(current)), ("kind", dv.service_http.string(kind.text())),
+        ("requested_by", dv.service_http.string(p.id)),
+    ])
+    let resolved = resolve(r, target, current, "create", move details)?
+    let decided = stamped(field(resolved.decision, "candidate"), "requested_at")?
+    authorize(p, permission, r)?
+    let draft = read_publication_candidate(decided)?
+    for open in dv.store_authoring.open_publication_requests(r.tenant_id, project)? {
+        let same = open.candidate.kind == draft.kind && open.candidate.target_version == draft.target_version
+            && open.candidate.target_checksum == draft.target_checksum && open.candidate.diff_sha256 == draft.diff_sha256
+        if same { return open.candidate.to_value() }
+    }
+    dv.store_authoring.save_publication_candidate(draft)?.to_value()
+}
+
+priv fn open_request_value(open: dv.store_authoring.OpenPublicationRequest) -> std.json.Value {
+    let approved = open.approval_id.is_some()
+    record_of([
+        ("candidate_id", dv.service_http.string(open.candidate.id)), ("target_version", whole(open.candidate.target_version)),
+        ("kind", dv.service_http.string(open.candidate.kind.text())), ("requested_by", dv.service_http.string(open.candidate.requested_by)),
+        ("requested_at", dv.service_http.string(dv.store_authoring.moment_text(open.candidate.requested_at))),
+        ("status", dv.service_http.string(if approved { "approved" } else { "pending" })), ("approved", .Bool { value: approved }),
+        ("approval_id", optional_text(open.approval_id)),
+    ]).finish()
+}
+
+priv fn list_open_requests(p: dv.service_core.Principal, r: dv.service_http.ResourceRef) -> std.json.Value needs { PublicationNeeds } fails { dv.service_core.ServiceError } {
+    authorize(p, .Read, r)?
+    let publish = may_review(p, r, .Publish)?
+    let rollback = may_review(p, r, .Rollback)?
+    if !publish && !rollback { fail dv.service_core.ServiceError.access_denied() }
+    let shown: Vec<std.json.Value> = []
+    for open in dv.store_authoring.open_publication_requests(p.tenant_id, r.project_id.clone() ?? "")? {
+        if if open.candidate.kind == .Publish { publish } else { rollback } { shown.push(open_request_value(open)) }
+    }
+    dv.service_http.single("items", dv.service_http.list_value(shown))
+}
+
+priv fn approve_candidate(p: dv.service_core.Principal, id: str) -> std.json.Value needs { PublicationNeeds } fails { dv.service_core.ServiceError } {
+    let candidate = dv.store_authoring.get_publication_candidate(p.tenant_id, id)?
+    let r = candidate_resource(candidate)
+    let permission = planned_permission(field(activation("approve", candidate.kind)?, "action"))?
+    authorize(p, permission, r)?
+    let described = record_of([
+        ("id", dv.service_http.string(candidate.id)), ("tenant_id", dv.service_http.string(candidate.tenant_id)),
+        ("organization_id", dv.service_http.string(candidate.organization_id)), ("project_id", dv.service_http.string(candidate.project_id)),
+        ("target_version", whole(candidate.target_version)), ("kind", dv.service_http.string(candidate.kind.text())),
+        ("target_checksum", dv.service_http.string(candidate.target_checksum)), ("diff_sha256", dv.service_http.string(candidate.diff_sha256)),
+        ("requested_by", dv.service_http.string(candidate.requested_by)),
+    ])
+    let draft = decide("approval_request", record_of([("approver_id", dv.service_http.string(p.id)), ("candidate", described.finish())]))?
+    if dv.store_authoring.get_published_version(candidate.tenant_id, candidate.project_id)? != candidate.expected_published_version {
+        fail dv.store_platform.publication_conflict(STALE_CANDIDATE)
+    }
+    let _ = check_snapshot(candidate)?
+    authorize(p, permission, r)?
+    let saved = dv.store_authoring.save_publication_approval(read_approval_record(stamped(draft, "approved_at")?)?)?
+    let result = replay(candidate, p, .None, saved.to_value())?
+    authorize(p, permission, r)?
+    result
+}
+
+priv fn stored_approval(tenant: str, id: str) -> dv.store_authoring.ApprovalRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.get_publication_approval(tenant, id) catch {
+        problem => fail if problem.status == 404 { dv.store_platform.publication_approval("Publication approval does not exist.") } else { problem },
+    }
+}
+
+priv fn project_knowledge(record: dv.store_authoring.PublicationRecord) needs { sql.Db, std.sys.Clock, std.Log } {
+    let projected = try dv.service_insight.project_published_version(record.tenant_id, record.project_id, record.target_version)
+    if projected is .Err(problem) {
+        std.Log.warn("knowledge_projection_failed", [.Str("publication", record.id), .Str("error_code", problem.code)])
+    }
+}
+
+priv fn activate_candidate(p: dv.service_core.Principal, id: str, approval_id: str) -> std.json.Value needs { PublicationNeeds, std.Log } fails { dv.service_core.ServiceError } {
+    let candidate = dv.store_authoring.get_publication_candidate(p.tenant_id, id)?
+    let r = candidate_resource(candidate)
+    let permission = planned_permission(field(activation("activate", candidate.kind)?, "action"))?
+    authorize(p, permission, r)?
+    let approval = stored_approval(p.tenant_id, approval_id)?
+    let wanted = record_of([
+        ("id", dv.service_http.string(candidate.id)), ("target_checksum", dv.service_http.string(candidate.target_checksum)),
+        ("diff_sha256", dv.service_http.string(candidate.diff_sha256)),
+    ])
+    let held = record_of([
+        ("candidate_id", dv.service_http.string(approval.candidate_id)), ("target_checksum", dv.service_http.string(approval.target_checksum)),
+        ("diff_sha256", dv.service_http.string(approval.diff_sha256)),
+    ])
+    let _ = decide("approval_validation", record_of([("candidate", wanted.finish()), ("approval", held.finish())]))?
+    authorize(p, permission, r)?
+    let saved = dv.store_authoring.activate_publication(p.tenant_id, id, approval.id, p.id)?
+    project_knowledge(saved)
+    let result = replay(candidate, p, .Some(approval.id.clone()), saved.to_value())?
+    authorize(p, permission, r)?
+    result
+}
+
+priv fn review(p: dv.service_core.Principal, id: str) -> std.json.Value needs { PublicationNeeds } fails { dv.service_core.ServiceError } {
+    let candidate = dv.store_authoring.get_publication_candidate(p.tenant_id, id)?
+    let r = candidate_resource(candidate)
+    authorize(p, .Read, r)?
+    if !may_review(p, r, candidate.kind)? { fail dv.service_core.ServiceError.access_denied() }
+    let diff = check_snapshot(candidate)?
+    let published = dv.store_authoring.get_published_version(p.tenant_id, candidate.project_id)?
+    record_of([
+        ("candidate", candidate.to_value()), ("published_version", optional_whole(published)),
+        ("diff_sha256", dv.service_http.string(candidate.diff_sha256)), ("diff", diff),
+    ]).finish()
+}
+
+pub layer PublicationService.Postgres(pool: sql.pg.Pool): dv.service_http.PublicationService needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log, dv.service_http.AuthorizationRepository } {
+    fn wired() -> bool { true }
+    fn request_publication(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, target_version: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { request_candidate(principal, resource, target_version, .Publish)? }
+    }
+    fn request_rollback(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, target_version: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { request_candidate(principal, resource, target_version, .Rollback)? }
+    }
+    fn open_requests(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef) -> std.json.Value fails { dv.service_core.ServiceError } { provide { sql.pg.Pooled(pool) } { list_open_requests(principal, resource)? } }
+    fn approve(principal: dv.service_core.Principal, candidate_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { provide { sql.pg.Pooled(pool) } { approve_candidate(principal, candidate_id)? } }
+    fn activate(principal: dv.service_core.Principal, candidate_id: str, approval_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { activate_candidate(principal, candidate_id, approval_id)? }
+    }
+    fn review_candidate(principal: dv.service_core.Principal, candidate_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { provide { sql.pg.Pooled(pool) } { review(principal, candidate_id)? } }
+}

@@ -1,0 +1,83 @@
+namespace dv.service_pbix
+
+priv const CUSTOM_VISUALS_FOLDER: str = "report/customvisuals/"
+priv const MAX_MANIFESTS: u64 = 32
+priv const MAX_MANIFEST_TOTAL_BYTES: u64 = 67108864
+priv const MAX_DATA_ROLES: u64 = 128
+priv const MAX_ROLE_TEXT_BYTES: u64 = 256
+
+priv fn manifest_owner(path: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(path)
+    if !lower.starts_with(CUSTOM_VISUALS_FOLDER) || !lower.ends_with(".pbiviz.json") { return .None }
+    let parts: Vec<str> = []
+    let rest = path[CUSTOM_VISUALS_FOLDER.len()..].clone()
+    for part in rest.split("/") { parts.push(part.clone()) }
+    if parts.len() != 3 || parts[0].is_empty() || std.text.ascii_lower_str(parts[1].clone()) != "resources" { return .None }
+    .Some(parts[0].clone())
+}
+
+priv fn short_text(source: std.json.Value, key: str) -> Option<str> {
+    let text = text_field(source, key)?
+    if text.is_empty() || text.len() > MAX_ROLE_TEXT_BYTES { .None } else { .Some(text) }
+}
+
+priv fn is_role_kind(kind: std.json.Value) -> bool {
+    if kind.as_str() is .Some(name) { return is_one_of(name, ["Grouping", "Measure", "GroupingOrMeasure"]) }
+    if kind.as_u64() is .Some(code) { return code <= 2 }
+    false
+}
+
+priv fn data_role(source: std.json.Value) -> Option<std.json.Value> {
+    let name = short_text(source, "name")?
+    let out = std.json.object()
+    put_text(mut out, "name", name)
+    if short_text(source, "displayName") is .Some(label) { put_text(mut out, "displayName", label) }
+    let kind = field_of(source, "kind")
+    if is_role_kind(kind) { put(mut out, "kind", kind) }
+    .Some(out.finish())
+}
+
+priv fn data_roles(raw: [u8]) -> Option<std.json.Value> {
+    let start: u64 = if raw.len >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { 3 } else { 0 }
+    let manifest = try { parse_document(std.text.from_utf8_slice(raw[start..]) catch { _ => fail value_error() })? } catch { _ => return .None }
+    let roles: Vec<std.json.Value> = []
+    let seen: u64 = 0
+    for source in list_field(field_of(manifest, "capabilities"), "dataRoles")? {
+        if seen == MAX_DATA_ROLES { break }
+        seen += 1
+        if data_role(source) is .Some(role) { roles.push(role) }
+    }
+    if roles.is_empty() { .None } else { .Some(json_list(roles, |role| role.clone())) }
+}
+
+priv fn collect_visual_types(node: dv.service_migration.SourceNode, mut found: std.BTreeSet<str>) {
+    if is_visual(node) && text_field(node.attributes, "visual_type") is .Some(kind) { let _ = found.insert(kind) }
+    for child in node.children { collect_visual_types(child, mut found) }
+}
+
+priv fn attach_roles(mut node: dv.service_migration.SourceNode, roles: std.BTreeMap<str, std.json.Value>) {
+    if is_visual(node) && roles.get_cloned(text_field(node.attributes, "visual_type") ?? "") is .Some(found) {
+        node.raw_payload = .Some(with_entry(node.raw_payload.clone() ?? empty_object(), "dataRoles", found))
+    }
+    for i in 0..node.children.len() { attach_roles(mut node.children[i], roles) }
+}
+
+priv fn attach_data_roles(archive: PbixArchive, mut root: dv.service_migration.SourceNode) {
+    let used = std.BTreeSet.new<str>()
+    collect_visual_types(root, mut used)
+    let roles = std.BTreeMap.new<str, std.json.Value>()
+    let total: u64 = 0
+    let manifests: u64 = 0
+    for i in 0..archive.entries.len() {
+        let entry: view ZipEntry = archive.entries[i]
+        let .Some(owner) = manifest_owner(entry.name().replace("\\", "/")) else { continue }
+        if !used.contains(owner) || entry.size > MAX_JSON_BYTES || entry.size > MAX_MANIFEST_TOTAL_BYTES - total { continue }
+        if manifests == MAX_MANIFESTS { break }
+        manifests += 1
+        total += entry.size
+        if roles.contains(owner) { continue }
+        let .Ok(raw) = try read_archive_json(archive, i) else { continue }
+        if data_roles(raw.view_of()) is .Some(found) { roles.insert(owner, found) }
+    }
+    if !roles.is_empty() { attach_roles(mut root, roles) }
+}

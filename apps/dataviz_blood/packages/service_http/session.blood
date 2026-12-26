@@ -1,0 +1,292 @@
+namespace dv.service_http
+
+priv const MAX_FIELD_LIST: u64 = 16384
+priv const MAX_FIELDS: u64 = 1024
+priv const FIELD_OVERHEAD: u64 = 32
+priv const SESSION_WINDOW: u32 = 1048576
+priv const SESSION_STREAMS: u32 = 200
+priv const SESSION_PIECE: u64 = 65536
+priv const MAX_UNSENT: u64 = 1048576
+
+priv struct SessionStream {
+    id: u32
+    body: u64
+    ended: bool
+    answered: bool
+    reply: std.bytes.Bytes
+    at: u64
+}
+
+priv struct Session {
+    codec: http.H2Conn
+    received: std.bytes.Bytes
+    out: std.bytes.Bytes
+    streams: Vec<SessionStream>
+    failed: bool
+}
+
+priv fn session_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let seed: [u8; 16] = [0; 16]
+    if (try std.sys.Random.bytes(16)) is .Ok(raw) {
+        for i in 0..16 { seed[i] = raw[i] }
+    }
+    std.crypto.SipKey.from_bytes(seed)
+}
+
+priv fn new_session(move received: std.bytes.Bytes) -> Session needs { std.sys.Random } {
+    let config = http.H2Config {
+        mode: .Streaming,
+        max_streams: SESSION_STREAMS,
+        max_body: std.u64.MAX / 4,
+        max_send_body: MAX_UNSENT,
+        max_send_buffered: MAX_UNSENT * 16,
+        max_buffered: SESSION_WINDOW.to_u64() * 2,
+        max_header_fields: MAX_FIELDS,
+        initial_stream_window: SESSION_WINDOW,
+        connection_window: SESSION_WINDOW,
+    }
+    let out = std.bytes.Bytes.new()
+    let codec = http.H2Conn.open_with_key(.Server, config, session_key(), mut out)
+    Session { codec, received: move received, out, streams: [], failed: false }
+}
+
+priv fn find_stream(session: Session, id: u32) -> Option<u64> {
+    for i in 0..session.streams.len() {
+        if session.streams[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reset_stream(mut session: Session, id: u32, code: Option<http.H2Code>) needs { Desk } {
+    if code is .Some(reason) { session.codec.reset(id, reason, mut session.out) }
+    let .Some(at) = find_stream(session, id) else { return () }
+    let nothing: Vec<u8> = []
+    let _ = Desk.fill_box(session.streams[at].body, nothing.view_of(), true, true)
+    let _ = try session.streams.swap_remove(at)
+}
+
+priv fn read_fields(fields: Vec<http.H2Field>) -> Option<Request> {
+    let method = ""
+    let authority = ""
+    let raw_path: Option<str> = .None
+    let headers: Vec<Header> = []
+    for field in fields {
+        let name = std.text.from_utf8_lossy(field.name.view_of())
+        let text = std.text.from_utf8_lossy(field.value.view_of())
+        match name {
+            ":method" => { method = text }
+            ":authority" => { authority = text }
+            ":path" => { raw_path = .Some(text) }
+            _ => if !name.starts_with(":") { headers.push(Header { name, value: field.value.clone() }) },
+        }
+    }
+    let .Some(path) = raw_path else { return .Some(Request { method, path: "", query: "", authority, headers }) }
+    let .Some(target) = split_target(std.bytes.of_str(path)) else { return .None }
+    .Some(Request { method, path: target.path.clone(), query: target.query.clone(), authority, headers })
+}
+
+priv fn list_bytes(fields: Vec<http.H2Field>) -> u64 {
+    let total: u64 = 0
+    for field in fields { total += field.name.len() + field.value.len() + FIELD_OVERHEAD }
+    total
+}
+
+priv fn begin_stream(mut session: Session, mut floor: Floor, seat: u64, id: u32, fields: Vec<http.H2Field>, ended: bool) needs { LobbyHost } {
+    if list_bytes(fields) > MAX_FIELD_LIST {
+        session.streams.push(SessionStream { id, body: 0, ended, answered: false, reply: std.bytes.Bytes.new(), at: 0 })
+        let refusal = Response { status: HEAD_TOO_LARGE, headers: [], body: std.bytes.Bytes.new(), route: "", immutable: false }
+        return begin_reply(mut session, id, true, refusal)
+    }
+    let .Some(request) = read_fields(fields) else { return reset_stream(mut session, id, .Some(.Protocol)) }
+    floor.boxes += 1
+    let body = floor.boxes
+    session.streams.push(SessionStream { id, body, ended, answered: false, reply: std.bytes.Bytes.new(), at: 0 })
+    Desk.open_box(body, ended)
+    floor.running += 1
+    Desk.hand(Work.Stream { seat, stream: id, body, request })
+}
+
+priv fn take_data(mut session: Session, id: u32, bytes: [u8], ended: bool) needs { Desk } {
+    let held = false
+    if find_stream(session, id) is .Some(at) {
+        if ended { session.streams[at].ended = true }
+        held = Desk.fill_box(session.streams[at].body, bytes, ended, false)
+    }
+    if !held { let _ = try session.codec.release_stream_capacity(id, bytes.len(), mut session.out) }
+}
+
+priv fn take_event(mut session: Session, mut floor: Floor, seat: u64, move event: http.H2StreamEvent) needs { LobbyHost } {
+    match move event {
+        .Headers { stream, headers, end_stream } => begin_stream(mut session, mut floor, seat, stream, headers, end_stream),
+        .Data { stream, bytes, end_stream } => take_data(mut session, stream, bytes.view_of(), end_stream),
+        .Trailers { stream, .. } => {
+            let nothing: Vec<u8> = []
+            take_data(mut session, stream, nothing.view_of(), true)
+        }
+        .Reset { stream, .. } => reset_stream(mut session, stream, .None),
+        .Informational { .. } | .GoAway { .. } => {}
+    }
+}
+
+priv fn read_frames(mut session: Session, mut floor: Floor, seat: u64) needs { LobbyHost } {
+    let at: u64 = 0
+    while !session.failed {
+        let next = try session.codec.receive_stream(session.received.view_of(), mut at, mut session.out)
+        match move next {
+            .Ok(.Some(event)) => take_event(mut session, mut floor, seat, move event),
+            .Ok(.None) => break (),
+            .Err(problem) => {
+                if problem.stream == 0 { session.failed = true } else { reset_stream(mut session, problem.stream, .None) }
+            }
+        }
+    }
+    session.received.consume(at)
+}
+
+priv fn is_connection_header(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "content-length" => true,
+        _ => false,
+    }
+}
+
+priv fn reply_field(name: str, value: str) -> http.H2Field { http.H2Field.new(std.bytes.of_str(name), std.bytes.of_str(value)) }
+
+priv fn reply_fields(response: Response) -> Vec<http.H2Field> needs { std.sys.Clock } {
+    let fields: Vec<http.H2Field> = [reply_field(":status", "${response.status}")]
+    for header in response.headers {
+        if is_connection_header(header.name) || !http.is_valid_header_bytes(header.name, header.value) { continue }
+        fields.push(http.H2Field.new(std.bytes.of_str(header.name), header.value.view_of()))
+    }
+    if has_length(response.status) { fields.push(reply_field("content-length", "${response.body.len()}")) }
+    let line = std.bytes.Bytes.new()
+    line.push_bytes(http.date_header(std.time.Timestamp { ns: std.time.wall_ns() }))
+    let date = std.text.from_utf8_lossy(line.view_of())
+    fields.push(reply_field("date", trimmed(date[5..])))
+    fields
+}
+
+priv fn begin_reply(mut session: Session, id: u32, head_only: bool, move response: Response) needs { std.sys.Clock, Desk } {
+    let .Some(at) = find_stream(session, id) else { return () }
+    let ends = head_only || response.body.is_empty() || !has_length(response.status)
+    if (try session.codec.send_headers(id, reply_fields(response), ends, mut session.out)) is .Err(_) {
+        return reset_stream(mut session, id, .Some(.Internal))
+    }
+    session.streams[at].answered = true
+    if !ends {
+        let Response { body, .. } = response
+        session.streams[at].reply = body
+    }
+}
+
+priv fn send_pieces(mut session: Session, id: u32) needs { Desk } {
+    loop {
+        let .Some(at) = find_stream(session, id) else { return () }
+        let from = session.streams[at].at
+        let total = session.streams[at].reply.len()
+        if from == total || session.out.len() > MAX_UNSENT || session.codec.queued_out(id) > 0 { return () }
+        let end = std.num.min(from + SESSION_PIECE, total)
+        let sent = try session.codec.send_data(id, session.streams[at].reply.view_of()[from..end], end == total, mut session.out)
+        if sent is .Err(_) { return reset_stream(mut session, id, .Some(.Internal)) }
+        session.streams[at].at = end
+    }
+}
+
+priv fn send_replies(mut session: Session) needs { Desk } {
+    let answered: Vec<u32> = [stream.id for stream in session.streams if stream.answered]
+    for id in answered {
+        send_pieces(mut session, id)
+        let .Some(at) = find_stream(session, id) else { continue }
+        if session.streams[at].at < session.streams[at].reply.len() || session.codec.queued_out(id) > 0 { continue }
+        if !session.streams[at].ended { session.codec.reset(id, .NoError, mut session.out) }
+        let _ = try session.streams.swap_remove(at)
+    }
+}
+
+priv fn send_frames(raw: i32, mut session: Session) -> Progress needs { std.sys.Net } {
+    let out = Outgoing { head: std.mem.replace<std.bytes.Bytes>(mut session.out, std.bytes.Bytes.new()), body: std.bytes.Bytes.new(), at: 0 }
+    let progress = send_out(raw, mut out)
+    let Outgoing { head, at, .. } = out
+    head.consume(at)
+    session.out = head
+    progress
+}
+
+priv fn abandon_session(session: Session) needs { Desk } {
+    let nothing: Vec<u8> = []
+    for stream in session.streams { let _ = Desk.fill_box(stream.body, nothing.view_of(), true, true) }
+}
+
+priv fn settle_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller, move session: Session) needs { LobbyHost } {
+    let raw = floor.seats[index].raw
+    let progress: Progress = .Done
+    loop {
+        if !session.failed { send_replies(mut session) }
+        progress = send_frames(raw, mut session)
+        if progress != .Done || session.out.is_empty() && !has_ready_reply(session) { break () }
+    }
+    let ended = session.failed || session.codec.draining() && session.streams.is_empty()
+    if progress == .Broken || ended && progress == .Done {
+        abandon_session(session)
+        floor.seats[index].close = true
+        floor.seats[index].linger = progress != .Broken
+        return finish_answer(mut floor, index, mut poller)
+    }
+    let want = if session.out.is_empty() { WATCH_READ } else if session.out.len() > MAX_UNSENT { WATCH_WRITE } else { WATCH_READ + WATCH_WRITE }
+    floor.seats[index].session = .Some(move session)
+    watch(mut floor, index, mut poller, want)
+}
+
+priv fn has_ready_reply(session: Session) -> bool {
+    if session.failed { return false }
+    for stream in session.streams {
+        if stream.answered && stream.at < stream.reply.len() && session.codec.queued_out(stream.id) == 0 { return true }
+    }
+    false
+}
+
+priv fn open_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    let received = std.mem.replace<std.bytes.Bytes>(mut floor.seats[index].received, std.bytes.Bytes.new())
+    let session = new_session(move received)
+    floor.seats[index].phase = .Multiplexed
+    read_frames(mut session, mut floor, floor.seats[index].token)
+    settle_session(mut floor, index, mut poller, move session)
+}
+
+priv fn take_session(mut floor: Floor, index: u64) -> Option<Session> {
+    if floor.seats[index].phase != .Multiplexed { return .None }
+    std.mem.replace<Option<Session>>(mut floor.seats[index].session, .None)
+}
+
+priv fn attend_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller, readable: bool) needs { LobbyHost } {
+    let .Some(session) = take_session(mut floor, index) else { return () }
+    if readable {
+        match receive_now(floor.seats[index].raw, mut session.received) {
+            .Some => read_frames(mut session, mut floor, floor.seats[index].token),
+            .Waiting => {}
+            .Ended => {
+                abandon_session(session)
+                return leave(mut floor, index, mut poller)
+            }
+        }
+    }
+    settle_session(mut floor, index, mut poller, move session)
+}
+
+priv fn answer_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller, stream: u32, head_only: bool, move response: Response) needs { LobbyHost } {
+    let .Some(session) = take_session(mut floor, index) else { return () }
+    begin_reply(mut session, stream, head_only, move response)
+    settle_session(mut floor, index, mut poller, move session)
+}
+
+priv fn credit_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller, stream: u32, count: u64) needs { LobbyHost } {
+    let .Some(session) = take_session(mut floor, index) else { return () }
+    let _ = try session.codec.release_stream_capacity(stream, count, mut session.out)
+    settle_session(mut floor, index, mut poller, move session)
+}
+
+priv fn stop_session(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    let .Some(session) = take_session(mut floor, index) else { return () }
+    session.codec.drain(mut session.out)
+    settle_session(mut floor, index, mut poller, move session)
+}

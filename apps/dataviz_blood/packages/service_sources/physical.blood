@@ -1,0 +1,167 @@
+namespace dv.service_sources
+
+@derive(Copy, Eq)
+pub enum SourceKind {
+    Csv
+    Json
+    Postgres
+}
+
+pub fn SourceKind.text(kind: SourceKind) -> str {
+    match kind {
+        .Csv => "csv",
+        .Json => "json",
+        .Postgres => "postgres",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PhysicalType {
+    Boolean
+    Int64
+    Float64
+    Decimal
+    String
+    Date
+    Timestamp
+}
+
+pub fn PhysicalType.text(kind: PhysicalType) -> str {
+    match kind {
+        .Boolean => "boolean",
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Decimal => "decimal",
+        .String => "string",
+        .Date => "date",
+        .Timestamp => "timestamp",
+    }
+}
+
+pub fn PhysicalType.parse(text: str) -> Option<PhysicalType> {
+    match text {
+        "boolean" => .Some(.Boolean),
+        "int64" => .Some(.Int64),
+        "float64" => .Some(.Float64),
+        "decimal" => .Some(.Decimal),
+        "string" => .Some(.String),
+        "date" => .Some(.Date),
+        "timestamp" => .Some(.Timestamp),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TimestampUnit {
+    Us
+    Ns
+}
+
+pub fn TimestampUnit.text(unit: TimestampUnit) -> str {
+    match unit {
+        .Us => "us",
+        .Ns => "ns",
+    }
+}
+
+@derive(Eq)
+pub struct PhysicalField {
+    pub name: str
+    pub physical_type: PhysicalType
+    pub nullable: bool
+    pub precision: Option<u8>
+    pub scale: Option<u8>
+    pub time_unit: Option<TimestampUnit>
+    pub timezone: Option<str>
+}
+
+pub fn PhysicalField.new(name: str, physical_type: PhysicalType, nullable: bool) -> PhysicalField {
+    PhysicalField { name: name.clone(), physical_type, nullable, precision: .None, scale: .None, time_unit: .None, timezone: .None }
+}
+
+pub fn PhysicalField.decimal(name: str, nullable: bool, precision: u8, scale: u8) -> PhysicalField {
+    let field = PhysicalField.new(name, .Decimal, nullable)
+    field.precision = .Some(precision)
+    field.scale = .Some(scale)
+    field
+}
+
+pub fn PhysicalField.timestamp(name: str, nullable: bool, unit: TimestampUnit, timezone: Option<str>) -> PhysicalField {
+    let field = PhysicalField.new(name, .Timestamp, nullable)
+    field.time_unit = .Some(unit)
+    field.timezone = timezone.clone()
+    field
+}
+
+priv fn refused(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request(message) }
+
+pub fn PhysicalField.validate(field: PhysicalField) fails { dv.service_core.ServiceError } {
+    if field.name.is_empty() { fail refused("Invalid physical field") }
+    if field.physical_type == .Decimal {
+        let valid = field.precision is .Some(precision) && field.scale is .Some(scale) && precision >= 1 && precision <= 38 && scale <= precision
+        if !valid { fail refused("Invalid decimal precision/scale") }
+    } else if field.precision.is_some() || field.scale.is_some() {
+        fail refused("Only decimal fields declare precision/scale")
+    }
+    if field.physical_type == .Timestamp {
+        if field.time_unit.is_none() { fail refused("Invalid timestamp semantics") }
+        if field.timezone is .Some(zone) && zone != "UTC" { fail refused("Invalid timestamp semantics") }
+    } else if field.time_unit.is_some() || field.timezone.is_some() {
+        fail refused("Only timestamps declare time unit/timezone")
+    }
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn byte_value(value: Option<u8>) -> std.json.Value {
+    let .Some(found) = value else { return .Null }
+    std.json.Value.from_u64(found.to_u64())
+}
+
+priv fn optional_value(value: Option<str>) -> std.json.Value {
+    let .Some(found) = value else { return .Null }
+    text_value(found)
+}
+
+priv fn unit_text(field: PhysicalField) -> Option<str> {
+    let .Some(unit) = field.time_unit else { return .None }
+    .Some(unit.text())
+}
+
+priv fn field_json(field: PhysicalField, full: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_value(field.name))
+    out.push("physical_type", text_value(field.physical_type.text()))
+    out.push("nullable", .Bool { value: field.nullable })
+    if full || field.precision.is_some() { out.push("precision", byte_value(field.precision)) }
+    if full || field.scale.is_some() { out.push("scale", byte_value(field.scale)) }
+    if full || field.time_unit.is_some() { out.push("time_unit", optional_value(unit_text(field))) }
+    if full || field.timezone.is_some() { out.push("timezone", optional_value(field.timezone)) }
+    out.finish()
+}
+
+pub fn PhysicalField.to_compact_json(field: PhysicalField) -> std.json.Value { field_json(field, false) }
+
+pub fn PhysicalField.to_full_json(field: PhysicalField) -> std.json.Value { field_json(field, true) }
+
+pub fn validate_schema_fields(schema: Vec<PhysicalField>) fails { dv.service_core.ServiceError } {
+    for field in schema { field.validate()? }
+}
+
+pub fn full_schema_json(schema: Vec<PhysicalField>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for field in schema { items.push(field.to_full_json()) }
+    .List { items }
+}
+
+pub fn budget_error(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 413, "TABULAR_BUDGET_EXCEEDED") }
+
+pub fn source_read_error(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 502, "SOURCE_READ_ERROR") }
+
+pub fn runtime_materialization_error(message: str) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(message, 500, "RUNTIME_MATERIALIZATION_ERROR")
+}
+
+pub fn preparation_unavailable_error(message: str) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(message, 503, "PREPARATION_UNAVAILABLE")
+}

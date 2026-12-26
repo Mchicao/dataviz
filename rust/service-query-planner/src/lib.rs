@@ -1,5 +1,4 @@
 mod planner;
-mod printable;
 
 use std::collections::HashSet;
 
@@ -304,7 +303,7 @@ pub fn run_with_budgets(
         Ok(value) => value,
         Err(reason) => envelope("rejected", json!({"reason": reason})),
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, max_response_bytes)
+    dataviz_response::finish_response(PROTOCOL, &response, max_response_bytes)
 }
 
 pub fn run(input: &[u8]) -> Vec<u8> {

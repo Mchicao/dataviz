@@ -1,0 +1,173 @@
+namespace dv.parquet_writer
+
+priv const MAGIC: str = "PAR1"
+priv const MAX_PRECISION: u8 = 38
+priv const PARALLEL_CELLS: u64 = 20000
+
+pub struct ParquetWriter {
+    priv columns: Vec<ColumnWriter>
+    priv options: Options
+    priv schema: Option<str>
+    priv groups: Vec<Group>
+    priv ready: Vec<std.bytes.Bytes>
+    priv group_rows: u64
+    priv rows: u64
+    priv written: u64
+}
+
+priv fn is_supported(kind: Kind) -> bool {
+    match kind {
+        .Decimal { precision, scale } => precision > 0 && precision <= MAX_PRECISION && scale <= precision,
+        .Time { unit } => unit != .Millis,
+        _ => true,
+    }
+}
+
+pub fn ParquetWriter.new(columns: Vec<Column>, options: Options) -> ParquetWriter fails { WriteError } {
+    if options.group_rows == .Some(0) || options.group_bytes == .Some(0) { fail WriteError.InvalidOptions }
+    for column in columns {
+        if !is_supported(column.kind) { fail WriteError.InvalidColumn { column: column.name.clone() } }
+    }
+    let magic = std.bytes.Bytes.new()
+    magic.push_str(MAGIC)
+    ParquetWriter {
+        columns: [ColumnWriter.new(column, options.codec) for column in columns], options, schema: embedded_schema(columns)?,
+        groups: [], ready: [magic], group_rows: 0, rows: 0, written: MAGIC.len(),
+    }
+}
+
+pub fn ParquetWriter.push_null(mut writer: ParquetWriter, column: u64) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_null()?
+}
+
+pub fn ParquetWriter.push_boolean(mut writer: ParquetWriter, column: u64, value: bool) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_boolean(value)?
+}
+
+pub fn ParquetWriter.push_whole(mut writer: ParquetWriter, column: u64, value: i64) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_whole(value)?
+}
+
+pub fn ParquetWriter.push_real(mut writer: ParquetWriter, column: u64, value: f64) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_real(value)?
+}
+
+pub fn ParquetWriter.push_decimal(mut writer: ParquetWriter, column: u64, value: dv.wide.Wide) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_decimal(value)?
+}
+
+pub fn ParquetWriter.push_text(mut writer: ParquetWriter, column: u64, value: str) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_text(value)?
+}
+
+pub fn ParquetWriter.push_binary(mut writer: ParquetWriter, column: u64, value: [u8]) fails { WriteError } {
+    if column >= writer.columns.len() { fail WriteError.RowWidth }
+    writer.columns[column].push_binary(value)?
+}
+
+pub fn ParquetWriter.open_columns(mut writer: ParquetWriter, width: u64) -> [ColumnWriter] fails { WriteError } {
+    let count = writer.columns.len()
+    if width != count { fail WriteError.RowWidth }
+    writer.columns.slice_mut(0, count)
+}
+
+pub fn ParquetWriter.check_columns(writer: ParquetWriter) fails { WriteError } {
+    for column in writer.columns {
+        if column.failure is .Some(problem) { fail problem.clone() }
+    }
+}
+
+pub fn columns_per_task(columns: u64, rows: u64) -> u64 { if columns * rows < PARALLEL_CELLS { std.num.max(columns, 1) } else { 1 } }
+
+pub fn ParquetWriter.room(mut writer: ParquetWriter, rows: u64) -> u64 fails { WriteError } {
+    let fitting = if writer.options.group_rows is .Some(most) { std.num.min(rows, most - writer.group_rows) } else { rows }
+    if writer.group_rows == 0 { return fitting }
+    let .Some(most) = writer.options.group_bytes else { return fitting }
+    let used = writer.pending()
+    if used < most {
+        let average = used / writer.group_rows
+        let by_bytes = if average == 0 { fitting } else { std.num.min(fitting, (most - used) / average) }
+        if by_bytes > 0 { return by_bytes }
+    }
+    writer.end_group()?
+    writer.room(rows)?
+}
+
+pub fn ParquetWriter.end_rows(mut writer: ParquetWriter, rows: u64) fails { WriteError } {
+    let expected = writer.group_rows + rows
+    for column in writer.columns {
+        if column.total() != expected { fail WriteError.RowWidth }
+    }
+    if expected > (writer.options.group_rows ?? std.u64.MAX) { fail WriteError.RowWidth }
+    writer.group_rows = expected
+    writer.rows += rows
+    let full = writer.options.group_rows == .Some(expected)
+    let heavy = writer.options.group_bytes is .Some(most) && writer.pending() >= most
+    if full || heavy { writer.end_group()? }
+}
+
+priv fn ParquetWriter.emit(mut writer: ParquetWriter, move bytes: std.bytes.Bytes) {
+    if bytes.is_empty() { return }
+    writer.written += bytes.len()
+    writer.ready.push(bytes)
+}
+
+priv fn ParquetWriter.end_group(mut writer: ParquetWriter) fails { WriteError } {
+    if writer.group_rows == 0 { return }
+    let chunks: Vec<Chunk> = []
+    for i in 0..writer.columns.len() {
+        let (chunk, dictionary, pages) = writer.columns[i].end_chunk(writer.written)?
+        writer.emit(move dictionary)
+        writer.emit(move pages)
+        chunks.push(chunk)
+    }
+    writer.groups.push(Group { rows: writer.group_rows, chunks })
+    writer.group_rows = 0
+}
+
+pub fn ParquetWriter.pending(writer: ParquetWriter) -> u64 {
+    let total: u64 = 0
+    for column in writer.columns { total += column.size() }
+    total
+}
+
+pub fn ParquetWriter.written(writer: ParquetWriter) -> u64 { writer.written }
+
+pub fn ParquetWriter.take(mut writer: ParquetWriter) -> Vec<std.bytes.Bytes> { std.mem.replace(mut writer.ready, []) }
+
+priv fn ParquetWriter.write_page_indexes(mut writer: ParquetWriter) {
+    let out = std.bytes.Bytes.new()
+    for g in 0..writer.groups.len() {
+        for c in 0..writer.columns.len() {
+            let found = column_index(writer.columns[c], writer.groups[g].chunks[c])
+            writer.groups[g].chunks[c].column_index = (writer.written + out.len(), found.len())
+            out.push_bytes(found.view_of())
+        }
+    }
+    for g in 0..writer.groups.len() {
+        for c in 0..writer.columns.len() {
+            let found = offset_index(writer.columns[c], writer.groups[g].chunks[c])
+            writer.groups[g].chunks[c].offset_index = (writer.written + out.len(), found.len())
+            out.push_bytes(found.view_of())
+        }
+    }
+    writer.emit(move out)
+}
+
+pub fn ParquetWriter.finish(mut writer: ParquetWriter) -> Vec<std.bytes.Bytes> fails { WriteError } {
+    writer.end_rows(0)?
+    writer.end_group()?
+    writer.write_page_indexes()
+    let tail = footer(writer.columns, writer.groups, writer.rows, writer.options.codec, writer.schema)
+    let size = tail.len()
+    tail.push_u32_le(size.to_u32())
+    tail.push_str(MAGIC)
+    writer.emit(move tail)
+    writer.take()
+}

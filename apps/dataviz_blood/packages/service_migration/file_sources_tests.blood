@@ -1,0 +1,93 @@
+namespace dv.service_migration
+
+priv const FILES_WORKBOOK: str = r#"<workbook><datasources><datasource name='plain' caption='Plain'><connection class='federated'><named-connections><named-connection name='t'><connection class='textscan' directory='Data' filename='a.b.csv'/></named-connection></named-connections><relation connection='t' name='a.b.csv' table='[a#b#csv]' type='table'><columns character-set='UTF-8' header='yes' locale='en_US' separator=','><column name='Id' datatype='integer'/></columns></relation></connection></datasource><datasource name='union'><connection class='federated'><named-connections><named-connection name='t'><connection class='textscan' directory='Data' filename='one.txt'/></named-connection></named-connections><relation all='true' name='one.txt+' type='union'><columns><column name='Id' datatype='integer'/><column name='Table Name' datatype='string'/></columns><relation connection='t' name='one.txt' table='[one#txt]' type='table'><columns separator='&#9;'><column name='Id' datatype='integer'/></columns></relation><relation connection='t' name='two.txt' table='[C:\Old\two#txt]' type='table'><columns separator='&#9;'><column name='Id' datatype='integer'/></columns></relation></relation></connection></datasource><datasource name='pivot'><connection class='federated'><named-connections><named-connection name='x'><connection class='excel-direct' filename='Data/wide.xlsx'/></named-connection></named-connections><relation name='Pivot' type='pivot'><columns><column name='Year' datatype='integer'/><column name='Value' datatype='real'/></columns><tag name='Year'><value name='[1960]'/></tag><groups><group name='Value'><field name='[Data].[1960]'/></group></groups><relation connection='x' name='Data' table='[Data$]' type='table'><columns header='no'><column name='Country' datatype='string'/></columns></relation></relation></connection></datasource><datasource name='cross'><connection class='federated'><named-connections><named-connection name='t'><connection class='textscan' directory='Data' filename='one.txt'/></named-connection><named-connection name='x'><connection class='excel-direct' filename='Data/wide.xlsx'/></named-connection></named-connections><relation join='inner' type='join'><clause type='join'><expression op='='><expression op='1'/><expression op='1'/></expression></clause><relation connection='t' name='one.txt' table='[one#txt]' type='table'/><relation connection='x' name='Dates' table='[Dates$]' type='table'/></relation></connection></datasource><datasource name='related'><connection class='federated'><named-connections><named-connection name='t'><connection class='textscan' directory='Data' filename='one.txt'/></named-connection></named-connections><_.fcp.Model.false...relation connection='t' name='two.txt' table='[two#txt]' type='table'/><_.fcp.Model.true...relation type='collection'><relation connection='t' name='one.txt' table='[one#txt]' type='table'/><relation connection='t' name='two.txt' table='[two#txt]' type='table'/></_.fcp.Model.true...relation><cols><map key='[Id (two)]' value='[two.txt].[Id]'/></cols></connection><_.fcp.Model.true...object-graph><objects><object id='A'><properties context=''><relation name='one.txt' type='table'/></properties></object><object id='B'><properties context=''><relation name='two.txt' type='table'/></properties></object></objects><relationships><relationship><expression op='='><expression op='[Id]'/><expression op='[Id (two)]'/></expression><first-end-point object-id='A'/><second-end-point object-id='B'/></relationship></relationships></_.fcp.Model.true...object-graph></datasource><datasource name='absent'><connection class='federated'><named-connections><named-connection name='t'><connection class='textscan' directory='C:/Users/me' filename='one.txt'/></named-connection></named-connections><relation connection='t' name='one.txt' table='[one#txt]' type='table'/></connection></datasource><datasource name='old' caption='Old Sales'><connection class='federated'/><extract><connection class='hyper' dbname='Data/old.hyper'/></extract></datasource><datasource name='broken'><connection class='federated'/></datasource></datasources></workbook>"#
+
+priv fn packaged_source(name: str, files: str, extra: str) -> SourceNode { tableau_source(name, "{\"packaged_files\":$files$extra}") }
+
+priv fn packaged_document() -> SourceAst {
+    let unsupported = ",\"federation\":{\"kind\":\"unsupported\"}"
+    tableau_document([
+        packaged_source("plain", "[\"a.b.csv\"]", ""),
+        packaged_source("union", "[]", ""),
+        packaged_source("pivot", "[\"Data/wide.xlsx\"]", unsupported),
+        packaged_source("cross", "[\"Data/wide.xlsx\"]", unsupported),
+        packaged_source("related", "[]", ""),
+        packaged_source("absent", "[]", ""),
+        packaged_source("old", "[\"Data/old.hyper\"]", ""),
+        packaged_source("broken", "[\"Data/wide.xlsx\"]", ""),
+    ])
+}
+
+priv fn write_packaged_files() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/Data")?
+    for name in ["a.b.csv", "one.txt", "two.txt", "wide.xlsx"] { std.sys.Fs.write("/data/Data/$name", [120])? }
+    std.sys.Fs.write("/data/Data/old.hyper", [0x20, 0x02, 0x01, 0x62, 0xa0, 0, 0, 0])?
+}
+
+priv fn is_same(found: std.json.Value, expected: str) -> bool fails { BadJson } { canonical(found) == canonical(parse_json(expected)?) }
+
+test "packaged files describe the data sources that read them" {
+    provide { std.sys.MemFs } {
+        write_packaged_files()?
+        let document = packaged_document()
+        for table in ["one.txt", "two.txt"] {
+            document.root.children[4].children.push(tableau_source(table, "{\"counted_table\":\"$table\",\"formula\":\"COUNT_ROWS()\"}"))
+        }
+        attach_packaged_files(FILES_WORKBOOK, "/data", mut document)
+        let found: Vec<std.json.Value> = []
+        for node in document.root.children { found.push(member(node.attributes, "federation")) }
+        let part = first_of(member(first_of(member(found[0], "tables")), "parts"))
+        assert is_same(part, r#"{"name":"a.b.csv","columns":[["Id","integer"]],"text":{"separator":",","charset":"UTF-8","locale":"en_US","header":true},"file":"Data/a.b.csv"}"#)?
+        assert is_same(member(document.root.children[1].attributes, "packaged_files"), r#"["Data/one.txt","Data/two.txt"]"#)?
+        assert is_same(member(first_of(member(found[1], "tables")), "united"), r#"[["Id","integer"],["Table Name","string"]]"#)?
+        let pivoted = first_of(member(found[2], "tables"))
+        assert is_same(member(pivoted, "pivot"), r#"{"names":"Year","names_type":"integer","values":"Value","labels":["1960"],"fields":["1960"]}"#)?
+        assert is_same(member(first_of(member(pivoted, "parts")), "columns"), r#"[["Country","string"],["1960","real"]]"#)?
+        assert text_of(member(found[3], "root"), "join") == "cross"
+        assert text_of(member(found[4], "root"), "name") == "one.txt"
+        assert is_same(member(found[4], "lookups"), r#"[{"table":"two.txt","left":"Id","right":"Id","key":"[Id (two)]"}]"#)?
+        let formulas = [text_of(count.attributes, "formula") for count in document.root.children[4].children]
+        assert formulas == ["1", "COUNT([Id (two)])"]
+        assert !has_member(document.root.children[5].attributes, "federation")
+    }
+}
+
+test "data sources without data are named" {
+    provide { std.sys.MemFs } {
+        write_packaged_files()?
+        let notices = missing_data(FILES_WORKBOOK, "/data", packaged_document(), materialized([]))
+        assert notices.len() == 2
+        assert text_of(notices[0], "message") == "Not migrated from Tableau: data in the old .tde extract format (Old Sales). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again."
+        assert text_of(notices[1], "message") == "Not migrated from Tableau: packaged data that could not be read (pivot, cross, broken). Its visuals show no data."
+    }
+}
+
+priv fn names_unclear_extract(extra: str) -> bool needs { std.sys.Fs } {
+    let document = tableau_document([packaged_source("plain", r#"["Data/a.hyper","Data/b.hyper"]"#, extra)])
+    for notice in missing_data(FILES_WORKBOOK, "/data", document, materialized([])) {
+        if text_of(notice, "message") == "Not migrated from Tableau: data sources with several packaged extracts where the workbook does not name one (Plain). Their visuals show no data." { return true }
+    }
+    false
+}
+
+test "data sources with an unclear extract are named" {
+    provide { std.sys.MemFs } {
+        write_packaged_files()?
+        for name in ["a", "b"] { std.sys.Fs.write("/data/Data/$name.hyper", [0x48, 0x79, 0x70, 0x65, 0x72])? }
+        assert names_unclear_extract("")
+        assert !names_unclear_extract(r#","extract_files":["Data/b.hyper"]"#)
+    }
+}
+
+test "the base relation of the workbook is the root" {
+    provide { std.sys.MemFs } {
+        write_packaged_files()?
+        for (leaf, root, lookup) in [("one.txt", "one.txt", "two.txt"), ("two.txt", "two.txt", "one.txt"), ("absent.txt", "one.txt", "two.txt")] {
+            let document = tableau_document([packaged_source("related", "[]", ",\"federation\":{\"kind\":\"table\",\"name\":\"$leaf\"}")])
+            attach_packaged_files(FILES_WORKBOOK, "/data", mut document)
+            let federation = member(document.root.children[0].attributes, "federation")
+            assert text_of(member(federation, "root"), "name") == root
+            assert text_of(first_of(member(federation, "lookups")), "table") == lookup
+        }
+    }
+}

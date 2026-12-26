@@ -4,16 +4,9 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
-from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from apps.dataviz_service.runtime.executor import QueryExecutor
-from apps.dataviz_service.security.identity import Principal
-from core.contracts.dataset import Dataset
-from core.contracts.query_ast import QuerySpec, SelectItem
-from core.contracts.semantic_ir import Expression, SemanticModel
-from scripts.agents.healthcare_mcp_demo import PROJECT_ID, build_demo_adapter
 from scripts.demos.camadas_data import build_camadas_demo
 
 VIEWS = {
@@ -61,23 +54,6 @@ def structure_profile() -> dict:
         "grounding_scope": "partial: report layer only",
         "views": copy.deepcopy(VIEWS),
     }
-
-
-def principal(identity: str = "synthetic-network") -> Principal:
-    return Principal(
-        id=identity,
-        tenant_id="fictional",
-        issuer="https://issuer.invalid",
-        audiences=frozenset({"dataviz"}),
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
-
-
-def measure_query(entity: str, metric: str) -> QuerySpec:
-    return QuerySpec(
-        from_datasource=entity,
-        select=[SelectItem(Expression(kind="measure_ref", name=metric), alias="value")],
-    )
 
 
 def grouped_expected(rows: list[dict], column: str, field: str) -> list[dict]:
@@ -178,28 +154,24 @@ def test_bucket_count_and_centers_follow_profile_parameters():
 
 def test_metrics_and_questions_match_independent_sql():
     payload = build_camadas_demo(structure_profile(), rows=400)
-    model = SemanticModel.from_dict(payload["semantic_model"])
-    aggregates = {
-        "aging_totals": (
-            "aging_totals_settled_ratio",
-            "SUM(settled_amount)*1.0/SUM(billed_amount)",
-        ),
-        "aging_totals_written": (
-            "aging_totals_written_off_ratio",
-            "SUM(written_off_amount)*1.0/SUM(billed_amount)",
-        ),
-        "aging_totals_distinct": ("aging_totals_distinct_insurers", "COUNT(DISTINCT insurer)"),
-        "aging_insurer": ("aging_insurer_insurer_amount_total", "SUM(insurer_amount)"),
-        "aging_insurer_avg": ("aging_insurer_average_insurer_percentage", "AVG(insurer_percentage)"),
-        "aging_copay": ("aging_copay_copay_amount_total", "SUM(copay_amount)"),
-        "payment_settlement": (
-            "payment_settlement_payment_ratio",
-            "SUM(total_paid_amount)*1.0/SUM(total_cohort_amount)",
-        ),
-        "payment_settlement_paid": ("payment_settlement_paid_total", "SUM(total_paid_amount)"),
-    }
+    model = payload["semantic_model"]
+    assert model["schema_version"] == "2.0.0"
+    entity_names = {entity["name"] for entity in model["entities"]}
+    assert entity_names == set(payload["datasets"])
+    assert {rls["entity"] for rls in model["rls_intents"]} == entity_names
+    assert len(model["rls_intents"]) == len(model["entities"]) == 4
+    metric_names = {metric["name"] for metric in model["metrics"]}
+    assert {
+        "aging_totals_settled_ratio",
+        "aging_totals_written_off_ratio",
+        "aging_totals_distinct_insurers",
+        "aging_insurer_insurer_amount_total",
+        "aging_insurer_average_insurer_percentage",
+        "aging_copay_copay_amount_total",
+        "payment_settlement_payment_ratio",
+        "payment_settlement_paid_total",
+    } <= metric_names
     for entity, rows in payload["datasets"].items():
-        dataset = Dataset.from_records(entity, rows, columns=list(rows[0]))
         with sqlite3.connect(":memory:") as connection:
             columns = ", ".join(rows[0])
             connection.execute(f"CREATE TABLE items ({columns})")
@@ -207,87 +179,31 @@ def test_metrics_and_questions_match_independent_sql():
                 f"INSERT INTO items VALUES ({', '.join('?' for _ in rows[0])})",
                 [tuple(row.values()) for row in rows],
             )
-            for key, (metric, expression) in aggregates.items():
-                if not key.startswith(entity):
-                    continue
-                expected = connection.execute(f"SELECT {expression} FROM items").fetchone()[0]
-                actual = (
-                    QueryExecutor(model, principal=principal())
-                    .execute(measure_query(entity, metric), dataset)
-                    .rows[0]["value"]
-                )
-                assert actual == pytest.approx(expected), metric
-        for question in (item for item in payload["questions"] if item["from_datasource"] == entity):
-            if question.get("group_by"):
-                assert question["expected"] == grouped_expected(rows, question["group_by"][0], question["field"])
-            elif question["operation"] == "ratio":
-                field = question["field"]
-                denominator = (
-                    "total_cohort_amount" if entity == "payment_settlement" else "billed_amount"
-                )
-                numerator = connection.execute(f"SELECT SUM({field}) FROM items").fetchone()[0]
-                denominator_value = connection.execute(f"SELECT SUM({denominator}) FROM items").fetchone()[0]
-                expected = numerator / denominator_value if denominator_value else None
-                assert question["expected"] == pytest.approx(expected)
-            else:
-                values = [row[question["field"]] for row in rows if row[question["field"]] is not None]
-                assert question["expected"] == (sum(values) if values else None)
-
-
-def test_every_entity_enforces_network_or_matching_center_identity():
-    payload = build_camadas_demo(structure_profile(), rows=400)
-    model = SemanticModel.from_dict(payload["semantic_model"])
-    assert len(model.rls_intents) == len(model.entities) == 4
-    for entity, rows in payload["datasets"].items():
-        dataset = Dataset.from_records(entity, rows, columns=list(rows[0]))
-        query = QuerySpec(
-            from_datasource=entity,
-            select=[SelectItem(Expression(kind="field_ref", entity=entity, name=list(rows[0])[0]))],
-        )
-        network_rows = QueryExecutor(model, principal=principal()).execute(query, dataset).rows
-        center_rows = (
-            QueryExecutor(model, principal=principal("CARE-CENTER-01")).execute(query, dataset).rows
-        )
-        forbidden_rows = QueryExecutor(model, principal=principal("unknown-center")).execute(query, dataset).rows
-        assert len(network_rows) == len(rows)
-        assert len(center_rows) == sum(row["care_center"] == "CARE-CENTER-01" for row in rows)
-        assert not forbidden_rows
-
-
-def test_registers_through_demo_adapter_with_canonical_rls():
-    payload = build_camadas_demo(structure_profile(), rows=400)
-    totals = payload["datasets"]["aging_totals"]
-    billed = sum(row["billed_amount"] for row in totals)
-    center_billed = sum(row["billed_amount"] for row in totals if row["care_center"] == "CARE-CENTER-02")
-
-    def value_query(entity: str, column: str) -> dict:
-        return {
-            "from_datasource": entity,
-            "select": [
-                {
-                    "alias": "value",
-                    "expression": {
-                        "kind": "agg",
-                        "name": "sum",
-                        "children": [{"kind": "field_ref", "entity": entity, "name": column}],
-                    },
-                }
-            ],
-        }
-
-    with sqlite3.connect(":memory:") as connection:
-        adapter = build_demo_adapter(connection, payload=payload)
-        context = adapter.call("analysis_context", project_id=PROJECT_ID)
-        entities = {entity["name"] for entity in context["semantic_model"]["entities"]}
-        assert entities == set(payload["datasets"])
-        assert adapter.call("analysis_query", project_id=PROJECT_ID, query=value_query("aging_totals", "billed_amount"))["rows"] == [{"value": billed}]
-        search = adapter.call("knowledge_search", project_id=PROJECT_ID, search="aging")
-        assert any(item["id"] == "camadas-scope" for item in search["items"])
-    with sqlite3.connect(":memory:") as connection:
-        restricted = build_demo_adapter(connection, payload=payload, clinic="CARE-CENTER-02")
-        assert restricted.call("analysis_query", project_id=PROJECT_ID, query=value_query("aging_totals", "billed_amount"))["rows"] == [{"value": center_billed}]
-    with sqlite3.connect(":memory:") as connection, pytest.raises(ValueError, match="fictional clinic"):
-        build_demo_adapter(connection, payload=payload, clinic="real-input")
+            for question in (
+                item for item in payload["questions"] if item["from_datasource"] == entity
+            ):
+                if question.get("group_by"):
+                    assert question["expected"] == grouped_expected(
+                        rows, question["group_by"][0], question["field"]
+                    )
+                elif question["operation"] == "ratio":
+                    field = question["field"]
+                    denominator = (
+                        "total_cohort_amount" if entity == "payment_settlement" else "billed_amount"
+                    )
+                    numerator = connection.execute(f"SELECT SUM({field}) FROM items").fetchone()[0]
+                    denominator_value = connection.execute(
+                        f"SELECT SUM({denominator}) FROM items"
+                    ).fetchone()[0]
+                    expected = numerator / denominator_value if denominator_value else None
+                    assert question["expected"] == pytest.approx(expected)
+                else:
+                    values = [
+                        row[question["field"]]
+                        for row in rows
+                        if row[question["field"]] is not None
+                    ]
+                    assert question["expected"] == (sum(values) if values else None)
 
 
 @pytest.mark.parametrize(

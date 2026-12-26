@@ -1,0 +1,150 @@
+namespace dv.service_motion
+
+priv const SECONDS_PER_DAY: i64 = 86400
+priv const MAX_SECONDS: i64 = 9000000000000
+priv const MIN_YEAR: i32 = -262143
+priv const MAX_YEAR: i32 = 262142
+
+@derive(Copy, Show)
+pub struct Timestamp {
+    pub seconds: i64
+    pub nanos: u32
+    pub offset: i64
+}
+
+impl std.Eq for Timestamp {
+    fn eq(a: Self, b: Self) -> bool { a.seconds == b.seconds && a.nanos == b.nanos }
+}
+
+pub fn Timestamp.is_before(a: Timestamp, b: Timestamp) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
+pub fn Timestamp.at(moment: std.time.Timestamp) -> Timestamp {
+    let seconds = std.i64.div_floor(moment.ns, 1000000000)
+    Timestamp { seconds, nanos: (moment.ns - seconds * 1000000000).to_u32(), offset: 0 }
+}
+
+priv fn number_at(bytes: [u8], from: u64, to: u64) -> Option<i64> {
+    if to > bytes.len() { return .None }
+    let value: i64 = 0
+    for i in from..to {
+        if !is_digit(bytes[i]) { return .None }
+        value = value * 10 + (bytes[i] - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn signed_pair(bytes: [u8], from: u64) -> Option<i64> {
+    let first = bytes[from]
+    if first != '+' && first != '-' { return number_at(bytes, from, from + 2) }
+    let value = number_at(bytes, from + 1, from + 2)?
+    .Some(if first == '-' { 0 - value } else { value })
+}
+
+priv fn offset_seconds(bytes: [u8], from: u64) -> Option<i64> {
+    let length = bytes.len() - from
+    if length == 1 && (bytes[from] == 'Z' || bytes[from] == 'z') { return .Some(0) }
+    if length != 5 && length != 6 { return .None }
+    if bytes[from] != '+' && bytes[from] != '-' { return .None }
+    let sign: i64 = if bytes[from] == '-' { -1 } else { 1 }
+    let hours = signed_pair(bytes, from + 1)?
+    let minutes = signed_pair(bytes, bytes.len() - 2)?
+    let total = sign * (hours * 3600 + minutes * 60)
+    if total <= 0 - SECONDS_PER_DAY || total >= SECONDS_PER_DAY { .None } else { .Some(total) }
+}
+
+priv fn civil_seconds(bytes: [u8], second: i64) -> Option<i64> {
+    let year = number_at(bytes, 0, 4)?
+    let month = std.time.Month.check(number_at(bytes, 5, 7)?.to_u8())?
+    let day = std.time.Day.check(number_at(bytes, 8, 10)?.to_u8())?
+    let date: Option<std.time.Date> = try std.time.date(year.to_i32(), month, day)
+    let hour = number_at(bytes, 11, 13)?
+    let minute = number_at(bytes, 14, 16)?
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(std.time.days_from_civil(date?) * SECONDS_PER_DAY + hour * 3600 + minute * 60 + second)
+}
+
+priv fn fraction_nanos(bytes: [u8], from: u64, to: u64) -> u32 {
+    let micros: u32 = 0
+    for i in from..from + 6 {
+        let digit: u32 = if i < to { (bytes[i] - '0').to_u32() } else { 0 }
+        micros = micros * 10 + digit
+    }
+    micros * 1000
+}
+
+pub fn Timestamp.parse(text: str) -> Option<Timestamp> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() < 17 || bytes[4] != '-' || bytes[7] != '-' || bytes[13] != ':' { return .None }
+    if bytes[10] != 'T' && bytes[10] != 't' && bytes[10] != ' ' { return .None }
+    let second: i64 = 0
+    let at: u64 = 16
+    if bytes[16] == ':' {
+        second = number_at(bytes, 17, 19)?
+        at = 19
+    }
+    let nanos: u32 = 0
+    if at < bytes.len() && (bytes[at] == '.' || bytes[at] == ',') {
+        let start = at + 1
+        at = digits_end(text, start)
+        if at == start { return .None }
+        nanos = fraction_nanos(bytes, start, at)
+    }
+    if at >= bytes.len() { return .None }
+    let offset = offset_seconds(bytes, at)?
+    .Some(Timestamp { seconds: civil_seconds(bytes, second)? - offset, nanos, offset })
+}
+
+priv fn from_epoch(seconds: i64, nanos: u32) -> Option<Timestamp> {
+    if seconds > MAX_SECONDS || seconds < 0 - MAX_SECONDS { return .None }
+    let year = std.time.civil_from_days(std.i64.div_floor(seconds, SECONDS_PER_DAY)).year
+    if year < MIN_YEAR || year > MAX_YEAR { return .None }
+    .Some(Timestamp { seconds, nanos, offset: 0 })
+}
+
+pub fn Timestamp.from_value(value: std.json.Value) -> Timestamp fails { dv.service_core.ServiceError } {
+    let problem = "Input should be a valid datetime"
+    match value {
+        .Str { value: text } => Timestamp.parse(text) ?? fail invalid("timestamps requieren zona horaria"),
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) {
+                let .Some(seconds) = finite(parse_decimal(number.text)) else { fail invalid(problem) }
+                let whole = std.f64.floor(seconds)
+                return from_epoch(saturated(whole), ((seconds - whole) * 1000000000.0).to_u32()) ?? fail invalid(problem)
+            }
+            let .Some(seconds) = parse_integer(number.text) else { fail invalid(problem) }
+            from_epoch(seconds, 0) ?? fail invalid(problem)
+        }
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => fail invalid(problem),
+    }
+}
+
+priv fn padded(value: i64, width: u64) -> str {
+    let sign = if value < 0 { "-" } else { "" }
+    let digits = std.text.show(if value < 0 { 0 - value } else { value })
+    let used = sign.len() + digits.len()
+    let fill = if used < width { std.text.repeat("0", width - used) } else { "" }
+    "$sign$fill$digits"
+}
+
+pub fn Timestamp.to_text(stamp: Timestamp) -> str {
+    let local = stamp.seconds + stamp.offset
+    let days = std.i64.div_floor(local, SECONDS_PER_DAY)
+    let clock = local - days * SECONDS_PER_DAY
+    let date = std.time.civil_from_days(days)
+    let month: u8 = date.month
+    let day: u8 = date.day
+    let out = "${padded(date.year.to_i64(), 4)}-${padded(month.to_i64(), 2)}-${padded(day.to_i64(), 2)}"
+    out.push("T${padded(clock / 3600, 2)}:${padded(clock % 3600 / 60, 2)}:${padded(clock % 60, 2)}")
+    let micros = stamp.nanos / 1000
+    if micros != 0 { out.push(".${padded(micros.to_i64(), 6)}") }
+    if stamp.offset == 0 {
+        out.push("Z")
+        return out
+    }
+    let magnitude = if stamp.offset < 0 { 0 - stamp.offset } else { stamp.offset }
+    out.push(if stamp.offset < 0 { "-" } else { "+" })
+    out.push("${padded(magnitude / 3600, 2)}:${padded(magnitude % 3600 / 60, 2)}")
+    out
+}

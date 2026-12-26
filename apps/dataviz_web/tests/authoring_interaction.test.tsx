@@ -30,7 +30,7 @@ describe('Atajos y mensajes del editor', () => {
       fireEvent.keyDown(control, { key: 'ArrowDown' });
     }
     expect(screen.getByRole('button', { name: /Editar Ventas totales/ })).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('elimina sólo el visual seleccionado con Supr y conserva una versión recuperable', () => {
@@ -65,7 +65,7 @@ describe('Atajos y mensajes del editor', () => {
       fireEvent.keyDown(selected, { key: 'Delete', ...modifier });
       expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(1);
     }
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('Supr no cambia una propuesta pendiente', async () => {
@@ -76,7 +76,7 @@ describe('Atajos y mensajes del editor', () => {
     fireEvent.click(selected);
     fireEvent.keyDown(selected, { key: 'Delete' });
     expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(4);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Aplicar propuesta' })).toBeTruthy();
   });
 
@@ -90,7 +90,7 @@ describe('Atajos y mensajes del editor', () => {
     fireEvent.click(selected);
     fireEvent.keyDown(selected, { key: 'Delete' });
     expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(1);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it.each([{}, { ctrlKey: true }, { metaKey: true }])('Enter envía la petición y sólo previsualiza %j', async (modifier) => {
@@ -102,9 +102,9 @@ describe('Atajos y mensajes del editor', () => {
     expect(allowDefault).toBe(false);
     expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(1);
     expect(screen.getByRole('button', { name: 'Aplicar propuesta' })).toBeTruthy();
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Aplicar propuesta' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it.each([{ shiftKey: true }, { isComposing: true }, { repeat: true }])('Enter no envía con %j', async (modifier) => {
@@ -126,9 +126,9 @@ describe('Atajos y mensajes del editor', () => {
     expect(within(screen.getByRole('region', { name: 'Asistente de diseño' })).getByRole('status').textContent).toMatch(/hola/i);
     expect(screen.queryByRole('button', { name: 'Aplicar propuesta' })).toBeNull();
     expect(screen.getAllByRole('button', { name: /Editar / })).toHaveLength(1);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Barras' }));
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
     fireEvent.change(prompt, { target: { value: 'Muestra la tendencia mensual de ventas' } });
     fireEvent.keyDown(prompt, { key: 'Enter' });
     expect(screen.getByRole('button', { name: 'Aplicar propuesta' })).toBeTruthy();

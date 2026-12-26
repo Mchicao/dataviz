@@ -1,0 +1,221 @@
+namespace dv.semantic_authoring
+
+pub const INTERACTION_SCHEMA_VERSION: str = "1.1.0"
+
+@derive(Copy, Eq)
+pub enum InteractionTarget {
+    Page
+    GlobalFilter
+}
+
+pub struct InteractionOperation {
+    pub kind: OpKind
+    pub target: InteractionTarget
+    pub name: str
+    pub payload: Option<std.json.Value>
+}
+
+priv fn condition_operators() -> Vec<str> {
+    [
+        "equals", "not_equals", "in", "not_in", "greater_than", "less_than", "greater_than_or_equals",
+        "less_than_or_equals", "between", "is_not_null", "relative_date", "contains", "not_contains", "starts_with",
+        "not_starts_with", "ends_with", "not_ends_with", "top_n",
+    ]
+}
+
+priv fn parse_selection(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "selection contract"
+    keyed_object(raw, [
+        "selection_id", "source_visual_id", "target_field", "mode", "selected_values", "is_cleared_on_deselect",
+    ], label)?
+    let out = Record.new()
+    out.put("selection_id", identifier(raw, "selection_id", label)?)
+    out.put("source_visual_id", identifier(raw, "source_visual_id", label)?)
+    out.put("target_field", identifier(raw, "target_field", label)?)
+    out.put("mode", enum_or(raw, "mode", ["single", "multi", "range", "literal_list"], .Some("single"), label)?)
+    out.put("selected_values", scalar_items(raw, "selected_values", label)?)
+    out.put("is_cleared_on_deselect", flag_or(raw, "is_cleared_on_deselect", true, label)?)
+    out.finish()
+}
+
+priv fn check_relative_date(values: std.json.Value) fails { Invalid } {
+    let .List { items } = values else { fail invalid("invalid relative_date values") }
+    if items.len() != 4 { fail invalid("invalid relative_date values") }
+    let .Some(direction) = items.get(0).as_str() else { fail invalid("invalid relative_date values") }
+    let .Some(unit) = items.get(2).as_str() else { fail invalid("invalid relative_date values") }
+    let .Some(today) = items.get(3).as_bool() else { fail invalid("invalid relative_date values") }
+    let .Some(amount) = items.get(1).as_i64() else { fail invalid("invalid relative_date count") }
+    let _ = dv.relative_date.parse(direction, amount, unit, today) catch {
+        dv.relative_date.Failure { reason } => fail invalid(reason),
+    }
+}
+
+pub fn parse_filter_condition(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "filter condition"
+    keyed_object(raw, [
+        "filter_id", "name", "target_field", "operator", "values", "scope", "target_visual_ids", "is_interactive_slicer",
+    ], label)?
+    let operator = enum_or(raw, "operator", condition_operators(), .None, label)?
+    let values = scalar_items(raw, "values", label)?
+    let chosen = operator.as_str() ?? ""
+    if chosen == "is_not_null" && values.len() != 0 { fail invalid("is_not_null requires an empty values array") }
+    if chosen == "relative_date" { check_relative_date(values)? }
+    let out = Record.new()
+    out.put("filter_id", identifier(raw, "filter_id", label)?)
+    out.put("name", text_or(raw, "name", "", label)?)
+    out.put("target_field", identifier(raw, "target_field", label)?)
+    out.put("operator", operator)
+    out.put("values", values)
+    out.put("scope", enum_or(raw, "scope", ["visual", "page", "workbook"], .Some("page"), label)?)
+    out.put("target_visual_ids", string_items(raw, "target_visual_ids", label)?)
+    out.put("is_interactive_slicer", flag_or(raw, "is_interactive_slicer", false, label)?)
+    out.finish()
+}
+
+priv fn parse_cross_filter(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "cross filter rule"
+    keyed_object(raw, ["rule_id", "source_visual_id", "target_visual_ids", "behavior", "bidirectional"], label)?
+    let out = Record.new()
+    out.put("rule_id", identifier(raw, "rule_id", label)?)
+    out.put("source_visual_id", identifier(raw, "source_visual_id", label)?)
+    out.put("target_visual_ids", string_items(raw, "target_visual_ids", label)?)
+    out.put("behavior", enum_or(raw, "behavior", ["filter", "highlight", "none"], .Some("filter"), label)?)
+    out.put("bidirectional", flag_or(raw, "bidirectional", false, label)?)
+    out.finish()
+}
+
+priv fn parse_drill(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "drill spec"
+    keyed_object(raw, [
+        "drill_id", "target_visual_id", "hierarchy_levels", "current_level_index", "allow_drill_down", "allow_drill_up",
+        "drill_through_page_id",
+    ], label)?
+    let level = bounded(raw, "current_level_index", "0", false, label)?
+    let out = Record.new()
+    out.put("drill_id", identifier(raw, "drill_id", label)?)
+    out.put("target_visual_id", identifier(raw, "target_visual_id", label)?)
+    out.put("hierarchy_levels", string_items(raw, "hierarchy_levels", label)?)
+    out.put("current_level_index", level)
+    out.put("allow_drill_down", flag_or(raw, "allow_drill_down", true, label)?)
+    out.put("allow_drill_up", flag_or(raw, "allow_drill_up", true, label)?)
+    out.put("drill_through_page_id", member(raw, "drill_through_page_id"))
+    out.finish()
+}
+
+priv fn parse_tooltip(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "tooltip spec"
+    keyed_object(raw, ["tooltip_id", "source_visual_id", "kind", "fields", "target_page_id", "trigger"], label)?
+    let out = Record.new()
+    out.put("tooltip_id", identifier(raw, "tooltip_id", label)?)
+    out.put("source_visual_id", identifier(raw, "source_visual_id", label)?)
+    out.put("kind", enum_or(raw, "kind", ["default", "custom_fields", "report_page"], .Some("default"), label)?)
+    out.put("fields", string_items(raw, "fields", label)?)
+    out.put("target_page_id", member(raw, "target_page_id"))
+    out.put("trigger", text_or(raw, "trigger", "HOVER", label)?)
+    out.finish()
+}
+
+priv fn parse_navigation(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "navigation action"
+    keyed_object(raw, ["action_id", "trigger_source_id", "kind", "target_page_id", "target_url", "parameters"], label)?
+    let parameters = member(raw, "parameters")
+    if member(raw, "kind").as_str() == .Some("bookmark") && parameters.is_object() {
+        for key in ["show", "hide"] { string_items(parameters, key, "bookmark parameters")? }
+    }
+    let out = Record.new()
+    out.put("action_id", identifier(raw, "action_id", label)?)
+    out.put("trigger_source_id", identifier(raw, "trigger_source_id", label)?)
+    out.put("kind", enum_or(raw, "kind", ["page_nav", "url_nav", "back", "bookmark", "clear_filters"], .None, label)?)
+    out.put("target_page_id", member(raw, "target_page_id"))
+    out.put("target_url", member(raw, "target_url"))
+    out.put("parameters", safe_properties(raw, "parameters", "navigation parameters")?)
+    out.finish()
+}
+
+pub fn parse_page_interactions(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "page interaction"
+    keyed_object(raw, ["page_id", "selections", "filters", "cross_filters", "drills", "tooltips", "navigations"], label)?
+    let out = Record.new()
+    out.put("page_id", identifier(raw, "page_id", label)?)
+    out.put("selections", parsed_items<Invalid>(raw, "selections", label, parse_selection)?)
+    out.put("filters", parsed_items<Invalid>(raw, "filters", label, parse_filter_condition)?)
+    out.put("cross_filters", parsed_items<Invalid>(raw, "cross_filters", label, parse_cross_filter)?)
+    out.put("drills", parsed_items<Invalid>(raw, "drills", label, parse_drill)?)
+    out.put("tooltips", parsed_items<Invalid>(raw, "tooltips", label, parse_tooltip)?)
+    out.put("navigations", parsed_items<Invalid>(raw, "navigations", label, parse_navigation)?)
+    out.finish()
+}
+
+pub fn parse_interaction(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "interaction IR"
+    keyed_object(raw, ["schema_version", "doc_id", "global_filters", "pages", "metadata"], label)?
+    check_document_version(raw, INTERACTION_SCHEMA_VERSION)?
+    let out = Record.new()
+    out.put("schema_version", string(INTERACTION_SCHEMA_VERSION))
+    out.put("doc_id", text_or(raw, "doc_id", "", label)?)
+    out.put("global_filters", parsed_items<Invalid>(raw, "global_filters", label, parse_filter_condition)?)
+    out.put("pages", parsed_items<Invalid>(raw, "pages", label, parse_page_interactions)?)
+    out.put("metadata", safe_properties(raw, "metadata", "interaction metadata")?)
+    out.finish()
+}
+
+pub fn validate_interaction(document: std.json.Value) fails { Invalid } {
+    if duplicate_id(entries(document, "pages", []), "page_id") is .Some(id) {
+        fail invalid("Duplicate page_id detected: ${py_str(id)}")
+    }
+    if duplicate_id(entries(document, "global_filters", []), "filter_id") is .Some(id) {
+        fail invalid("Duplicate global filter_id detected: ${py_str(id)}")
+    }
+}
+
+pub fn InteractionOperation.parse(raw: std.json.Value) -> InteractionOperation fails { Invalid } {
+    let head = operation_head(raw, ["kind", "target", "name", "payload"], "interaction")?
+    let kind = parse_kind(head.kind, "interaction")?
+    let target: InteractionTarget = match head.target {
+        "page" => .Page,
+        "global_filter" => .GlobalFilter,
+        _ => fail invalid("interaction op target not allowed: ${py_str(head.target)}"),
+    }
+    if head.name == "" { fail invalid("interaction op name must be a non-empty string") }
+    let raw_payload = member(raw, "payload")
+    let payload: Option<std.json.Value> = .None
+    if kind == .Remove {
+        if !raw_payload.is_null() { fail invalid("remove interaction ops must not carry payload") }
+    } else {
+        let is_page = target == .Page
+        let parsed = if is_page { parse_page_interactions(raw_payload)? } else { parse_filter_condition(raw_payload)? }
+        check_payload_id(parsed, if is_page { "page_id" } else { "filter_id" }, "interaction", head.name)?
+        payload = .Some(parsed)
+    }
+    InteractionOperation { kind, target, name: head.name, payload }
+}
+
+pub fn materialize_interactions(
+    document: std.json.Value,
+    operations: [InteractionOperation],
+    budget: Budget,
+) -> std.json.Value fails { EngineError } {
+    check_operation_count(operations.len(), budget)?
+    check_interaction_invariant(document)?
+    let pages = keyed(list_items(document, "pages"), "page_id")
+    let filters = keyed(list_items(document, "global_filters"), "filter_id")
+    for operation in operations {
+        let name = py_str(operation.name)
+        let payload = operation.payload.clone()
+        if operation.target == .Page {
+            apply_identity(mut pages, operation.kind, operation.name, payload, "interaction page $name")?
+        } else {
+            apply_identity(mut filters, operation.kind, operation.name, payload, "global filter $name")?
+        }
+    }
+    let filtered = with_member(document, "global_filters", list_value(keyed_items(filters)))
+    let result = with_member(filtered, "pages", list_value(keyed_items(pages)))
+    check_interaction_invariant(result)?
+    result
+}
+
+priv fn check_interaction_invariant(document: std.json.Value) fails { EngineError } {
+    validate_interaction(document) catch {
+        Invalid { message } => fail EngineError.rejected("interaction_invariant", message),
+    }
+}

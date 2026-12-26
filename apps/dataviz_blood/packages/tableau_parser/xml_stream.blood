@@ -1,0 +1,280 @@
+namespace dv.tableau_parser.xml
+
+@derive(Copy, Eq)
+pub enum Fault {
+    DtdDetected
+    NodesLimit
+    Other
+}
+
+pub struct XmlError {
+    pub fault: Fault
+    pub message: str
+}
+
+@derive(Copy)
+priv struct Stream {
+    pos: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct QName {
+    prefix: Span
+    local: Span
+}
+
+@derive(Copy, Eq)
+priv enum Reference {
+    Char { code: u32 }
+    Entity { name: Span }
+    Malformed
+}
+
+priv fn bad(move message: str) -> XmlError { XmlError { fault: .Other, message } }
+
+priv fn end_of_stream() -> XmlError { bad("unexpected end of stream") }
+
+priv fn position(text: str, at: u64) -> str {
+    let end = std.num.min(at, text.len())
+    let row: u64 = 1
+    let column: u64 = 1
+    for i in 0..end {
+        let c = text.byte(i)
+        if c == '\n' {
+            row += 1
+            column = 1
+        } else if c & 0xc0 != 0x80 {
+            column += 1
+        }
+    }
+    "$row:$column"
+}
+
+priv fn latin(c: u8) -> str { std.text.from_scalar(c.to_u32()) }
+
+priv fn is_xml_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+priv fn is_xml_char(c: u32) -> bool {
+    if c < 0x20 { return c == '\t' || c == '\n' || c == '\r' }
+    c != 0xffff && c != 0xfffe
+}
+
+priv fn is_wide_name_start(c: u32) -> bool {
+    (c >= 0xc0 && c <= 0xd6) || (c >= 0xd8 && c <= 0xf6) || (c >= 0xf8 && c <= 0x2ff) || (c >= 0x370 && c <= 0x37d)
+        || (c >= 0x37f && c <= 0x1fff) || (c >= 0x200c && c <= 0x200d) || (c >= 0x2070 && c <= 0x218f)
+        || (c >= 0x2c00 && c <= 0x2fef) || (c >= 0x3001 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfdcf)
+        || (c >= 0xfdf0 && c <= 0xfffd) || (c >= 0x10000 && c <= 0xeffff)
+}
+
+priv fn is_name_start(c: u32) -> bool {
+    if c <= 128 { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ':' || c == '_' }
+    is_wide_name_start(c)
+}
+
+priv fn is_name(c: u32) -> bool {
+    if c <= 128 { return is_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' }
+    is_wide_name_start(c) || c == 0xb7 || (c >= 0x300 && c <= 0x36f) || (c >= 0x203f && c <= 0x2040)
+}
+
+priv fn hex_text(code: u32) -> str {
+    let out = ""
+    let shift: u32 = 28
+    loop {
+        let digit = ((code >> shift) & 0xf).to_u8()
+        if digit != 0 || !out.is_empty() || shift == 0 {
+            out.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 })
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
+}
+
+priv fn non_xml_char(text: str, code: u32, at: u64) -> XmlError {
+    let shown = if code == 0 { "\\0" } else { "\\u{${hex_text(code)}}" }
+    bad("a non-XML character '$shown' found at ${position(text, at)}")
+}
+
+priv fn check_char(text: str, at: u64) fails { XmlError } {
+    let c = text.byte(at)
+    if c < 0x20 {
+        if !is_xml_space(c) { fail non_xml_char(text, c.to_u32(), at) }
+    } else if c == 0xef && text.byte(at + 1) == 0xbf && text.byte(at + 2) >= 0xbe {
+        fail non_xml_char(text, std.text.decode_char(text, at).c, at)
+    }
+}
+
+priv fn at_end(s: Stream) -> bool { s.pos >= s.end }
+
+priv fn current(text: str, s: Stream) -> u8 fails { XmlError } {
+    if at_end(s) { fail end_of_stream() }
+    text.byte(s.pos)
+}
+
+priv fn starts_with(text: str, s: Stream, wanted: str) -> bool {
+    s.pos <= s.end && wanted.len() <= s.end - s.pos && text.matches_at(s.pos, wanted)
+}
+
+priv fn at_space(text: str, s: Stream) -> bool { !at_end(s) && is_xml_space(text.byte(s.pos)) }
+
+priv fn skip_spaces(text: str, mut s: Stream) {
+    while at_space(text, s) { s.pos += 1 }
+}
+
+priv fn unexpected(text: str, expected: str, actual: u8, at: u64) -> XmlError {
+    bad("expected $expected not '${latin(actual)}' at ${position(text, at)}")
+}
+
+priv fn consume_spaces(text: str, mut s: Stream) fails { XmlError } {
+    let c = current(text, s)?
+    if !is_xml_space(c) { fail unexpected(text, "a whitespace", c, s.pos) }
+    skip_spaces(text, mut s)
+}
+
+priv fn consume_byte(text: str, mut s: Stream, wanted: u8) fails { XmlError } {
+    let c = current(text, s)?
+    if c != wanted { fail unexpected(text, "'${latin(wanted)}'", c, s.pos) }
+    s.pos += 1
+}
+
+priv fn try_byte(text: str, mut s: Stream, wanted: u8) -> bool {
+    if at_end(s) || text.byte(s.pos) != wanted { return false }
+    s.pos += 1
+    true
+}
+
+priv fn skip_string(text: str, mut s: Stream, wanted: str) fails { XmlError } {
+    if !starts_with(text, s, wanted) { fail bad("expected '$wanted' at ${position(text, s.pos)}") }
+    s.pos += wanted.len()
+}
+
+priv fn skip_until_byte(text: str, mut s: Stream, stop: u8) {
+    while !at_end(s) && text.byte(s.pos) != stop { s.pos += 1 }
+}
+
+priv fn skip_chars_until(text: str, mut s: Stream, stop: str) fails { XmlError } {
+    let first = stop.byte(0)
+    while !at_end(s) {
+        let c = text.byte(s.pos)
+        if c == first && starts_with(text, s, stop) { return }
+        if c < 0x20 || c == 0xef { check_char(text, s.pos)? }
+        s.pos += 1
+    }
+}
+
+priv fn consume_quote(text: str, mut s: Stream) -> u8 fails { XmlError } {
+    let c = current(text, s)?
+    if c != '\'' && c != '"' { fail unexpected(text, "a quote", c, s.pos) }
+    s.pos += 1
+    c
+}
+
+priv fn consume_eq(text: str, mut s: Stream) fails { XmlError } {
+    skip_spaces(text, mut s)
+    consume_byte(text, mut s, '=')?
+    skip_spaces(text, mut s)
+}
+
+priv fn invalid_name(text: str, at: u64) -> XmlError { bad("invalid name token at ${position(text, at)}") }
+
+priv fn skip_name(text: str, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    while !at_end(s) {
+        let decoded = std.text.decode_char(text, s.pos)
+        if s.pos == start {
+            if !is_name_start(decoded.c) { fail invalid_name(text, start) }
+        } else if !is_name(decoded.c) {
+            break
+        }
+        s.pos += decoded.len
+    }
+}
+
+priv fn consume_name(text: str, mut s: Stream) -> Span fails { XmlError } {
+    let start = s.pos
+    skip_name(text, mut s)?
+    if s.pos == start { fail invalid_name(text, start) }
+    input_span(start, s.pos)
+}
+
+priv fn starts_a_name(text: str, span: Span) -> bool {
+    span.start < span.end && is_name_start(std.text.decode_char(text, span.start).c)
+}
+
+priv fn consume_qname(text: str, mut s: Stream) -> QName fails { XmlError } {
+    let start = s.pos
+    let splitter: Option<u64> = .None
+    while !at_end(s) {
+        let c = text.byte(s.pos)
+        if c == ':' {
+            if splitter.is_some() { fail invalid_name(text, start) }
+            splitter = .Some(s.pos)
+            s.pos += 1
+        } else {
+            let decoded = std.text.decode_char(text, s.pos)
+            if !is_name(decoded.c) { break }
+            s.pos += decoded.len
+        }
+    }
+    let name = match splitter {
+        .Some(at) => QName { prefix: input_span(start, at), local: input_span(at + 1, s.pos) },
+        .None => QName { prefix: input_span(start, start), local: input_span(start, s.pos) },
+    }
+    if name.prefix.start < name.prefix.end && !starts_a_name(text, name.prefix) { fail invalid_name(text, start) }
+    if !starts_a_name(text, name.local) { fail invalid_name(text, start) }
+    name
+}
+
+priv fn digit_of(c: u8, radix: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if radix == 16 && c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if radix == 16 && c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn char_reference(text: str, mut s: Stream) -> Option<u32> {
+    let radix: u32 = if try_byte(text, mut s, 'x') { 16 } else { 10 }
+    let value: u64 = 0
+    let start = s.pos
+    let overflow = false
+    while !at_end(s) {
+        let .Some(digit) = digit_of(text.byte(s.pos), radix) else { break }
+        value = value * radix.to_u64() + digit.to_u64()
+        if value > 0xffffffff {
+            overflow = true
+            value = 0
+        }
+        s.pos += 1
+    }
+    if s.pos == start || overflow { return .None }
+    let code = value.to_u32()
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { code = 0xfffd }
+    if !is_xml_char(code) { return .None }
+    .Some(code)
+}
+
+priv fn named_reference(text: str, name: Span) -> Reference {
+    let word: view str = text[name.start..name.end]
+    if word == "quot" { return .Char('"') }
+    if word == "amp" { return .Char('&') }
+    if word == "apos" { return .Char('\'') }
+    if word == "lt" { return .Char('<') }
+    if word == "gt" { return .Char('>') }
+    .Entity(name)
+}
+
+priv fn consume_reference(text: str, mut s: Stream) -> Reference {
+    if !try_byte(text, mut s, '&') { return .Malformed }
+    let out = Reference.Malformed
+    if try_byte(text, mut s, '#') {
+        let .Some(code) = char_reference(text, mut s) else { return .Malformed }
+        out = .Char(code)
+    } else {
+        let name: Option<Span> = try { Option.Some(consume_name(text, mut s)?) } catch { XmlError { .. } => .None }
+        let .Some(span) = name else { return .Malformed }
+        out = named_reference(text, span)
+    }
+    if !try_byte(text, mut s, ';') { return .Malformed }
+    out
+}

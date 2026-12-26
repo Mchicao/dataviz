@@ -1,0 +1,154 @@
+namespace dv.service_migration
+
+priv const RELEVANT_ATTRIBUTES: [str; 26] = [
+    "neutral_parameter_table",
+    "neutral_parameter_measure",
+    "tmdl_data_type",
+    "expression",
+    "is_key",
+    "is_hidden",
+    "source_column",
+    "snapshot_whole_days",
+    "summarize_by",
+    "format_string",
+    "description",
+    "from_table",
+    "to_table",
+    "from_columns",
+    "to_columns",
+    "cardinality",
+    "cross_filter",
+    "is_active",
+    "join_key_mode",
+    "kind",
+    "data_type",
+    "is_set",
+    "default_value",
+    "allowed_values",
+    "source_kind",
+    "source_expression",
+]
+
+priv struct FlatNode {
+    id: str
+    kind: str
+    tag: str
+    name: str
+    attributes: std.json.Value
+    raw: std.json.Value
+    formula: str
+    neutral_table: bool
+    neutral_measure: bool
+    children: Vec<u64>
+}
+
+priv fn is_entity(node: FlatNode) -> bool { node.kind == "datasource" && node.tag == "table" && !node.neutral_table }
+
+priv fn is_measure(node: FlatNode) -> bool { node.kind == "calculation" && node.tag == "measure" && !node.neutral_measure }
+
+priv fn joined_lines(value: std.json.Value) -> Option<str> {
+    if value.as_str() is .Some(content) { return .Some(content.clone()) }
+    if !value.is_array() { return .None }
+    let lines: Vec<str> = []
+    for line in list_items(value) {
+        let .Some(content) = line.as_str() else { return .None }
+        lines.push(content.clone())
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+priv fn raw_expression(node: SourceNode) -> Option<std.json.Value> {
+    if node.origin_tag != "calculated_column" || !member(node.attributes, "expression").is_null() { return .None }
+    let .Some(content) = node.raw_payload else { return .None }
+    if content.get_view("expression").is_none() { return .None }
+    .Some(member(content, "expression"))
+}
+
+priv fn relevant_attributes(node: SourceNode) -> std.json.Value {
+    let out = Members.new()
+    for key in RELEVANT_ATTRIBUTES {
+        if node.attributes.get_view(key) is .Some(found) { out.push(key, found.to_owned()) }
+    }
+    out.finish()
+}
+
+priv fn flatten(node: SourceNode, mut out: Vec<FlatNode>) -> u64 {
+    let at = out.len()
+    let raw = raw_expression(node)
+    let expression = raw.clone() ?? member(node.attributes, "expression")
+    let readable = joined_lines(expression)
+    out.push(FlatNode {
+        id: node.node_id.clone(),
+        kind: node.kind.clone(),
+        tag: node.origin_tag.clone(),
+        name: node.name.clone(),
+        attributes: relevant_attributes(node),
+        raw: if raw.is_some() && readable.is_some() { expression } else { .Null },
+        formula: readable ?? "",
+        neutral_table: node.has_truthy("neutral_parameter_table"),
+        neutral_measure: node.has_truthy("neutral_parameter_measure"),
+        children: [],
+    })
+    let children: Vec<u64> = []
+    for child in node.children { children.push(flatten(child, mut out)) }
+    out[at].children = move children
+    at
+}
+
+priv struct CharacterTables {
+    seen: std.BTreeMap<str, ()>
+    fold: Members
+    lower: Members
+    escapes: Members
+    digits: Members
+}
+
+priv fn new_tables() -> CharacterTables {
+    CharacterTables {
+        seen: std.BTreeMap.new<str, ()>(),
+        fold: Members.new(),
+        lower: Members.new(),
+        escapes: Members.new(),
+        digits: Members.new(),
+    }
+}
+
+priv fn admit(mut tables: CharacterTables, text: str) {
+    for c in text.chars() {
+        if c >= 32 && c < 127 { continue }
+        let key = std.text.from_scalar(c)
+        if tables.seen.contains(key) { continue }
+        tables.seen.insert(key.clone(), ())
+        if c >= 128 {
+            tables.fold.push(key, json_text(dv.pycompat.casefold(key)))
+            tables.lower.push(key, json_text(dv.pycompat.lower(key)))
+            if dv.pycompat.decimal(c) is .Some(digit) { tables.digits.push(key, json_text(std.text.show(digit))) }
+        }
+        if !dv.pycompat.is_printable(c) {
+            let quoted = dv.pycompat.repr(key)
+            tables.escapes.push(key, json_text(quoted[1..quoted.len() - 1].clone()))
+        }
+    }
+}
+
+priv fn admit_value(mut tables: CharacterTables, value: std.json.Value) {
+    match value {
+        .Str { value: content } => admit(mut tables, content),
+        .List { items } => {
+            for i in 0..items.len() { admit_value(mut tables, items.get(i)) }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                admit(mut tables, keys.get(i))
+                admit_value(mut tables, values.get(i))
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } => {}
+    }
+}
+
+priv fn admit_members(mut tables: CharacterTables, value: std.json.Value) {
+    if value is .Object { values, .. } {
+        for i in 0..values.len() { admit_value(mut tables, values.get(i)) }
+    }
+}

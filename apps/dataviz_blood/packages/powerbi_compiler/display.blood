@@ -1,0 +1,98 @@
+namespace dv.powerbi_compiler
+
+priv fn mapped_role(role: str, kind: str, raw: std.json.Value) -> Option<str> {
+    let descriptors = items_of(at(raw, ["dataRoles"]))
+    for i in 0..descriptors.len() {
+        if i >= 256 { break }
+        let descriptor = descriptors[i].clone()
+        if std.text.ascii_lower_str(text_at(descriptor, ["name"]) ?? "") != role { continue }
+        let label = std.text.ascii_lower_str((text_at(descriptor, ["displayName"]) ?? "").replace(" ", ""))
+        if projection_role(label, kind) is .Some(mapped) { return .Some(mapped) }
+        if projection_role(role, kind) is .Some(mapped) { return .Some(mapped) }
+        let typ = at(descriptor, ["kind"])
+        return projection_role(if is_int(typ, 1) || is_text(typ, "Measure") { "values" } else { "category" }, kind)
+    }
+    if projection_role(role, kind) is .Some(mapped) { return .Some(mapped) }
+    match kind {
+        "table" | "custom_visual" | "gantt" | "sankey" | "sunburst" | "radar" | "word_cloud" | "heatmap" | "multi_row_card" | "bullet" | "histogram" | "box_plot" | "lollipop" => .Some("value"),
+        _ => .None,
+    }
+}
+
+priv fn readable_title(native: str) -> str {
+    match native {
+        "pythonVisual" => return "Python",
+        "scriptVisual" => return "R",
+        "scorecard" => return "Scorecard",
+        "rdlVisual" => return "Paginated report",
+        "pageNavigator" => return "Page navigator",
+        "bookmarkNavigator" => return "Bookmark navigator",
+        "aiNarratives" => return "Smart narrative",
+        _ => {}
+    }
+    let token = std.text.ascii_lower_str(native)
+    if token.starts_with("deneb") || token.starts_with("betadeneb") { return "Deneb" }
+    if token.starts_with("powerapps") { return "Power Apps" }
+    if token.starts_with("powerautomate") || token.starts_with("flowvisual") { return "Power Automate" }
+    let end = 0
+    while end < token.len() && token.byte(end) >= 97 && token.byte(end) <= 122 { end += 1 }
+    if end > 3 { native[0..end].clone() } else { "Custom visual" }
+}
+
+priv fn unquote_literal(token: str) -> str {
+    if token.len() >= 2 && token.starts_with("'") && token.ends_with("'") { return token[1..token.len() - 1].clone().replace("''", "'") }
+    token.clone().replace("''", "'")
+}
+
+priv fn visual_property(raw: std.json.Value, group: str, key: str) -> Option<str> {
+    let entries = items_of(at(raw, ["visual", "objects", group.clone()]))
+    for i in 0..entries.len() {
+        if i >= 64 { break }
+        let selector = at(entries[i], ["selector"])
+        if !selector.is_null() && text_at(selector, ["id"]) != .Some("default") { continue }
+        let value = at(entries[i], ["properties", key.clone()])
+        if text_at(value, ["solid", "color", "expr", "Literal", "Value"]) is .Some(token) { return .Some(unquote_literal(token)) }
+        if text_at(value, ["expr", "Literal", "Value"]) is .Some(token) { return .Some(unquote_literal(token)) }
+    }
+    .None
+}
+
+priv fn shape_number(raw: std.json.Value, group: str, key: str) -> Option<f64> {
+    let token = visual_property(raw, group, key)?
+    if token.ends_with("D") || token.ends_with("L") || token.ends_with("M") { token = token[0..token.len() - 1].clone() }
+    let parsed: Option<f64> = try std.num.parse_f64(token)
+    if parsed is .Some(n) && std.f64.is_finite(n) { return .Some(n) }
+    .None
+}
+
+priv fn shape_color(raw: std.json.Value, group: str, key: str, fallback: str) -> str {
+    let color = visual_property(raw, group, key) ?? ""
+    if color.len() != 7 || !color.starts_with("#") { return fallback.clone() }
+    for i in 1..7 { if !std.text.is_ascii_hexdigit(color.byte(i)) { return fallback.clone() } }
+    color
+}
+
+priv fn shape_spec(raw: std.json.Value) -> std.json.Value {
+    let source = std.text.ascii_lower_str(visual_property(raw, "shape", "tileShape") ?? visual_property(raw, "general", "shapeType") ?? "")
+    let form = match source {
+        "rectanglerounded" | "roundedrectangle" | "roundrect" => "rounded_rectangle",
+        "ellipse" | "oval" | "circle" => "ellipse",
+        "triangle" | "righttriangle" | "isoscelestriangle" => "triangle",
+        "line" | "pentagon" | "hexagon" | "chevron" | "heart" => source.clone(),
+        "speechbubble" | "callout" => "speech_bubble",
+        _ => if source.contains("arrow") { "arrow" } else if source.contains("star") { "star" } else { "rectangle" },
+    }
+    let outline = if at(raw, ["visual", "objects", "outline"]).is_array() { "outline" } else { "line" }
+    let transparency = shape_number(raw, "fill", "transparency") ?? 0.0
+    if transparency < 0.0 { transparency = 0.0 }
+    if transparency > 100.0 || visual_property(raw, "fill", "show") == .Some("false") { transparency = 100.0 }
+    let width = shape_number(raw, outline, "weight") ?? shape_number(raw, outline, "lineWeight") ?? 1.0
+    if width < 0.0 || visual_property(raw, outline, "show") == .Some("false") { width = 0.0 }
+    if width > 1024.0 { width = 1024.0 }
+    let angle = shape_number(raw, "rotation", "shapeAngle") ?? shape_number(raw, "general", "rotation") ?? 0.0
+    let caption = visual_property(raw, "text", "text") ?? ""
+    if caption.len() > 4096 || visual_property(raw, "text", "show") == .Some("false") { caption = "" }
+    object_json([("form", text_json(form)), ("fill", text_json(shape_color(raw, "fill", "fillColor", "#FFFFFF"))),
+        ("stroke", text_json(shape_color(raw, outline, "lineColor", "#333333"))), ("stroke_width", float_json(width)),
+        ("fill_opacity", float_json(1.0 - transparency / 100.0)), ("rotation", float_json(angle % 360.0)), ("text", text_json(caption))])
+}

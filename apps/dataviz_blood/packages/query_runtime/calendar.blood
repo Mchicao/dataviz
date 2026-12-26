@@ -1,0 +1,238 @@
+namespace dv.query_runtime
+
+
+@derive(Copy, Eq)
+pub struct Moment {
+    pub days: i64 = 0
+    pub seconds: i64 = 0
+    pub nanos: i64 = 0
+    pub offset: Option<i64> = .None
+}
+
+priv fn floor_div(x: i64, y: i64) -> i64 {
+    if x % y < 0 { x / y - 1 } else { x / y }
+}
+
+priv fn day_number(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < -262143 || year > 262142 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let m = std.time.Month.check(month.to_u8())?
+    let d = std.time.Day.check(day.to_u8())?
+    let date: Option<std.time.Date> = try std.time.date(year.to_i32(), m, d)
+    .Some(std.time.days_from_civil(date?))
+}
+
+priv fn weekday(days: i64) -> i64 { ((days + 3) % 7 + 7) % 7 }
+
+priv fn iso_week(year: i64) -> Option<i64> {
+    let fourth = day_number(year, 1, 4)?
+    .Some(fourth - weekday(fourth))
+}
+
+priv fn digits(raw: str, at: u64, len: u64) -> Option<i64> {
+    if at + len > raw.len() || len == 0 { return .None }
+    let value: i64 = 0
+    for i in at..at + len {
+        if !digit(raw.byte(i)) { return .None }
+        value = value * 10 + (raw.byte(i) - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn date_iso(raw: str, wire: bool) -> Option<i64> {
+    if !(raw.len() is 7 | 8 | 10) { return .None }
+    let year = digits(raw, 0, 4)?
+    let separated = raw.byte(4) == '-'
+    if wire && (raw.len() != 10 || !separated || raw.byte(7) != '-') { return .None }
+    let pos: u64 = if separated { 5 } else { 4 }
+    let days: i64 = 0
+    if raw.byte(pos) == 'W' {
+        let week = digits(raw, pos + 1, 2)?
+        pos += 3
+        let day: i64 = 1
+        if pos < raw.len() {
+            if separated {
+                if raw.byte(pos) != '-' { return .None }
+                pos += 1
+            }
+            day = digits(raw, pos, 1)?
+        }
+        if week < 1 || day < 1 || day > 7 { return .None }
+        days = iso_week(year)? + (week - 1) * 7 + day - 1
+        if days >= iso_week(year + 1)? { return .None }
+    } else {
+        let month = digits(raw, pos, 2)?
+        pos += 2
+        if separated {
+            if pos >= raw.len() || raw.byte(pos) != '-' { return .None }
+            pos += 1
+        }
+        days = day_number(year, month, digits(raw, pos, 2)?)?
+    }
+    if days < -719162 || days > 2932896 { return .None }
+    .Some(days)
+}
+
+priv fn pad(n: i64, width: u64) -> str {
+    let value = "$n"
+    if value.len() >= width { return value }
+    let out = "0".repeat(width - value.len())
+    out.push(value)
+    out
+}
+
+priv fn format_day(days: i64) -> str {
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_i64()
+    let prefix = if year < 0 { "-" } else if year > 9999 { "+" } else { "" }
+    let y = pad(if year < 0 { -year } else { year }, 4)
+    let m = pad(date.month.to_i64(), 2)
+    let d = pad(date.day.to_i64(), 2)
+    "$prefix$y-$m-$d"
+}
+
+priv fn parse_clock(raw: str, with_date: bool, strict_fraction: bool) -> Option<Moment> {
+    let at: u64 = 0
+    let seconds: i64 = 0
+    let leap = false
+    for i in 0..3u64 {
+        if i > 0 {
+            if at >= raw.len() || raw.byte(at) != ':' { return .None }
+            at += 1
+        }
+        let start = at
+        while at < raw.len() && digit(raw.byte(at)) && at - start < 2 { at += 1 }
+        let value = digits(raw, start, at - start)?
+        if (i == 0 && value > 23) || (i == 1 && value > 59) || value > 60 { return .None }
+        if value == 60 { leap = true }
+        seconds = seconds * 60 + std.num.min(value, 59)
+    }
+    let nanos: i64 = 0
+    if at < raw.len() && raw.byte(at) == '.' {
+        at += 1
+        let start = at
+        while at < raw.len() && digit(raw.byte(at)) { at += 1 }
+        if strict_fraction && at - start > 9 { return .None }
+        let len = std.num.min(at - start, 9)
+        nanos = digits(raw, start, len)?
+        for i in len..9 { nanos *= 10 }
+    }
+    let offset: Option<i64> = .None
+    if at < raw.len() {
+        if !with_date { return .None }
+        let c = raw.byte(at)
+        at += 1
+        if c == 'Z' || c == 'z' {
+            offset = .Some(0)
+        } else {
+            if c != '+' && c != '-' { return .None }
+            let hours = digits(raw, at, 2)?
+            at += 2
+            if at < raw.len() && raw.byte(at) == ':' { at += 1 }
+            let minutes = digits(raw, at, 2)?
+            if hours > 23 || minutes > 59 { return .None }
+            let delta = hours * 3600 + minutes * 60
+            offset = .Some(if c == '-' { -delta } else { delta })
+            at += 2
+        }
+    }
+    if at != raw.len() { return .None }
+    if leap { nanos += 1000000000 }
+    .Some(Moment { seconds, nanos, offset })
+}
+
+priv fn datetime_iso(raw: str, strict_fraction: bool) -> Option<Moment> {
+    let normalized = raw.replace(" ", "T")
+    let at = normalized.find("T") ?? (normalized.find("t") ?? normalized.len())
+    if at == normalized.len() { return .None }
+    let date = normalized[..at]
+    let negative = date.starts_with("-")
+    let signed_year = negative || date.starts_with("+")
+    let start: u64 = if signed_year { 1 } else { 0 }
+    let body = date[start..].clone()
+    let parts = body.split("-")
+    if parts.len() != 3 || parts[0].len() > (if signed_year { 6u64 } else { 4u64 })
+        || parts[1].len() > 2 || parts[2].len() > 2 { return .None }
+    let y = digits(parts[0], 0, parts[0].len())?
+    let days = day_number(if negative { -y } else { y }, digits(parts[1], 0, parts[1].len())?, digits(parts[2], 0, parts[2].len())?)?
+    let clock = parse_clock(normalized[at + 1..], true, strict_fraction)?
+    if normalized.byte(at) == 't' && clock.offset.is_none() { return .None }
+    .Some(Moment { days, ..clock })
+}
+
+priv fn date_operand(s: str) -> Option<Moment> {
+    if date_iso(s, false) is .Some(days) { return .Some(Moment { days }) }
+    if s.len() < 11 || !(s.byte(10) is 'T' | ' ') || date_iso(s[..10], true).is_none() { return .None }
+    if s.len() == 19 && s.byte(13) == ':' && s.byte(16) == ':' && digits(s, 17, 2)? > 59 { return .None }
+    datetime_iso(s, false)
+}
+
+priv fn absolute_seconds(t: Moment) -> i64 { t.days * 86400 + t.seconds - (t.offset ?? 0) }
+
+priv fn days_between(a: Moment, b: Moment) -> Option<i64> {
+    if a.offset.is_some() != b.offset.is_some() { return .None }
+    let delta = absolute_seconds(b) - absolute_seconds(a)
+    .Some(floor_div(if b.nanos < a.nanos { delta - 1 } else { delta }, 86400))
+}
+
+priv fn format_clock(t: Moment, time_only: bool) -> str {
+    let s = t.seconds
+    let out = "${pad(s / 3600, 2)}:${pad(s / 60 % 60, 2)}:${pad(s % 60 + t.nanos / 1000000000, 2)}"
+    let ns = t.nanos % 1000000000
+    if t.nanos != 0 {
+        out.push(".")
+        out.push(if time_only || ns % 1000 == 0 { pad(ns / 1000, 6) } else { pad(ns, 9) })
+    }
+    if t.offset is .Some(delta) {
+        out.push(if delta < 0 { "-" } else { "+" })
+        let n = if delta < 0 { -delta } else { delta }
+        out.push("${pad(n / 3600, 2)}:${pad(n / 60 % 60, 2)}")
+    }
+    out
+}
+
+priv fn truncate_day(days: i64, unit: str) -> Option<i64> {
+    let date = std.time.civil_from_days(days)
+    let y = date.year.to_i64()
+    let m = date.month.to_i64()
+    match unit {
+        "year" => day_number(y, 1, 1),
+        "quarter" => day_number(y, (m - 1) / 3 * 3 + 1, 1),
+        "month" => day_number(y, m, 1),
+        "week_sunday" => .Some(days - (weekday(days) + 1) % 7),
+        "week_monday" => .Some(days - weekday(days)),
+        "day" => .Some(days),
+        _ => .None,
+    }
+}
+
+priv fn date_add(t: Moment, unit: str, count: i64, date_only: bool) -> Moment fails { ScalarError } {
+    let multiplier: i64 = match unit {
+        "days" => 86400000000,
+        "weeks" => 604800000000,
+        "hours" => 3600000000,
+        "minutes" => 60000000,
+        "seconds" => 1000000,
+        "milliseconds" => 1000,
+        "microseconds" => 1,
+        _ => fail .Invalid,
+    }
+    let micros = count.checked_mul(multiplier) catch { std.Overflow { .. } => fail .Bounds }
+    let extra = t.nanos + (micros % 1000000) * 1000
+    let secs = t.seconds + micros / 1000000 + floor_div(extra, 1000000000)
+    let shift = floor_div(secs, 86400)
+    let days = t.days + shift
+    if days < -719162 || days > 2932896 { fail .Bounds }
+    if date_only { return Moment { days } }
+    .{ days, seconds: secs - shift * 86400, nanos: (extra % 1000000000 + 1000000000) % 1000000000, offset: t.offset }
+}
+
+test "fixed timestamps preserve nanoseconds and day arithmetic floors negative intervals" {
+    let a = datetime_iso("2017-11-08T00:00:00.000000001+00:00", true) ?? Moment {}
+    let b = datetime_iso("2017-11-08T00:00:00.000000002+00:00", true) ?? Moment {}
+    assert format_day(a.days) == "2017-11-08"
+    assert format_clock(a, false) == "00:00:00.000000001+00:00"
+    assert days_between(b, a) == Option.Some(-1i64)
+    assert date_add(a, "days", 1, false)?.days == a.days + 1
+    assert datetime_iso("2017-11-08T00:00:00.0000000001", true).is_none()
+    assert date_iso("2024-W09-4", false) == date_iso("2024-02-29", true)
+}

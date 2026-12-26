@@ -1,0 +1,254 @@
+namespace dv.service_motion
+
+priv const MAX_JSON_DEPTH: u64 = 127
+
+@derive(Copy, Eq)
+priv struct Layout {
+    indent: u64
+    spaced: bool
+    ensure_ascii: bool
+    pydantic: bool
+}
+
+priv const PYTHON: Layout = Layout { indent: 0, spaced: true, ensure_ascii: false, pydantic: false }
+priv const CANONICAL: Layout = Layout { indent: 0, spaced: false, ensure_ascii: false, pydantic: false }
+priv const PYDANTIC: Layout = Layout { indent: 0, spaced: false, ensure_ascii: false, pydantic: true }
+priv const PYDANTIC_PRETTY: Layout = Layout { indent: 2, spaced: false, ensure_ascii: false, pydantic: true }
+priv const MANIFEST: Layout = Layout { indent: 2, spaced: false, ensure_ascii: false, pydantic: false }
+priv const REPORT: Layout = Layout { indent: 2, spaced: false, ensure_ascii: true, pydantic: false }
+
+priv fn text_json(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn bool_json(flag: bool) -> std.json.Value { .Bool { value: flag } }
+
+priv fn token_json(token: str) -> std.json.Value { .Number { value: std.json.Number { text: token.clone() } } }
+
+priv fn int_json(value: i64) -> std.json.Value { token_json("$value") }
+
+priv fn float_json(value: f64) -> std.json.Value { token_json(dv.pycompat.float_repr(value)) }
+
+priv fn texts_json(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(text_json(item)) }
+    .List { items: out }
+}
+
+priv fn values_json(values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in values { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv struct JsonField {
+    key: str
+    value: std.json.Value
+}
+
+pub struct JsonFields {
+    priv entries: Vec<JsonField>
+}
+
+pub fn JsonFields.new() -> JsonFields { JsonFields { entries: [] } }
+
+pub fn JsonFields.read(value: std.json.Value) -> Option<JsonFields> {
+    let .Object { keys, values } = value else { return .None }
+    let entries: Vec<JsonField> = [JsonField { key: keys.get(i).clone(), value: values.get(i).clone() } for i in 0..keys.len()]
+    .Some(JsonFields { entries })
+}
+
+pub fn JsonFields.get(fields: JsonFields, key: str) -> std.json.Value {
+    for entry in fields.entries {
+        if entry.key == key { return entry.value.clone() }
+    }
+    .Null
+}
+
+pub fn JsonFields.set(mut fields: JsonFields, key: str, value: std.json.Value) {
+    for i in 0..fields.entries.len() {
+        if fields.entries[i].key == key {
+            fields.entries[i].value = value.clone()
+            return
+        }
+    }
+    fields.entries.push(JsonField { key: key.clone(), value: value.clone() })
+}
+
+pub fn JsonFields.to_json(fields: JsonFields) -> std.json.Value {
+    let out = std.json.object()
+    for entry in fields.entries { out.push(entry.key, entry.value) }
+    out.finish()
+}
+
+priv fn parse_document(bytes: [u8]) -> Option<std.json.Value> {
+    let bound = std.num.max<u64>(bytes.len(), 1)
+    let limits = dv.json.Limits { max_depth: MAX_JSON_DEPTH, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let policy = dv.json.Policy { numbers: .Text, duplicates: .LastWins, ..dv.json.Policy.standard() }
+    let parsed: Result<std.json.Value, dv.json.ParseError> = try dv.json.parse_with(bytes, limits, policy)
+    match move parsed {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_closed(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => !dv.pycompat.is_float_text(number.text) || finite(parse_decimal(number.text)).is_some(),
+        .List { items } => {
+            for i in 0..items.len() {
+                if !is_closed(items.get(i)) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if !is_closed(values.get(i)) { return false }
+            }
+            true
+        }
+        .Null | .Bool { .. } | .Str { .. } => true,
+    }
+}
+
+priv fn render(value: std.json.Value, layout: Layout) -> str {
+    let out = ""
+    write_value(value, layout, 0, mut out)
+    out
+}
+
+priv fn write_value(value: std.json.Value, layout: Layout, depth: u64, mut out: str) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => write_number(number.text, layout, mut out),
+        .Str { value: text } => write_string(text, layout.ensure_ascii, mut out),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                separator(layout, depth + 1, i, mut out)
+                write_value(items.get(i), layout, depth + 1, mut out)
+            }
+            closing(layout, depth, items.len() == 0, mut out)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            for i in 0..keys.len() {
+                separator(layout, depth + 1, i, mut out)
+                write_string(keys.get(i), layout.ensure_ascii, mut out)
+                out.push(if layout.spaced || layout.indent > 0 { ": " } else { ":" })
+                write_value(values.get(i), layout, depth + 1, mut out)
+            }
+            closing(layout, depth, keys.len() == 0, mut out)
+            out.push("}")
+        }
+    }
+}
+
+priv fn write_number(token: str, layout: Layout, mut out: str) {
+    if !dv.pycompat.is_float_text(token) {
+        out.push(if token == "-0" { "0" } else { token })
+        return
+    }
+    let value = parse_decimal(token) ?? 0.0
+    out.push(if layout.pydantic { pydantic_float(value) } else { dv.pycompat.float_repr(value) })
+}
+
+priv fn separator(layout: Layout, depth: u64, index: u64, mut out: str) {
+    if layout.indent > 0 {
+        out.push(if index == 0 { "\n" } else { ",\n" })
+        out.push(std.text.repeat(" ", layout.indent * depth))
+    } else if index > 0 {
+        out.push(if layout.spaced { ", " } else { "," })
+    }
+}
+
+priv fn closing(layout: Layout, depth: u64, empty: bool, mut out: str) {
+    if layout.indent == 0 || empty { return }
+    out.push("\n")
+    out.push(std.text.repeat(" ", layout.indent * depth))
+}
+
+priv struct Decimal {
+    digits: str
+    exponent: i64
+}
+
+priv fn without_trailing_zeros(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    text[..end].clone()
+}
+
+priv fn decimal_parts(body: str) -> Decimal {
+    let split = body.find("e") ?? body.len()
+    let mantissa = body[..split].clone()
+    let exponent = if split < body.len() { parse_integer(body[split + 1..]) ?? 0 } else { 0 }
+    let point = mantissa.find(".") ?? mantissa.len()
+    let whole = mantissa[..point].clone()
+    let fraction = if point < mantissa.len() { mantissa[point + 1..].clone() } else { "" }
+    if whole != "0" {
+        return Decimal { digits: without_trailing_zeros("$whole$fraction"), exponent: exponent + whole.len().to_i64() - 1 }
+    }
+    let skipped: u64 = 0
+    while skipped < fraction.len() && fraction.byte(skipped) == '0' { skipped += 1 }
+    Decimal { digits: without_trailing_zeros(fraction[skipped..]), exponent: exponent - skipped.to_i64() - 1 }
+}
+
+priv fn zeros(count: i64) -> str { if count <= 0 { "" } else { std.text.repeat("0", count.to_u64()) } }
+
+priv fn pydantic_float(value: f64) -> str {
+    let text = dv.pycompat.float_repr(value)
+    if value == 0.0 { return text }
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let parts = decimal_parts(text[sign.len()..])
+    let digits = parts.digits.clone()
+    let exponent = parts.exponent
+    let length = digits.len().to_i64()
+    if exponent >= -5 && exponent <= 15 {
+        if exponent >= length - 1 { return "$sign$digits${zeros(exponent - length + 1)}.0" }
+        if exponent >= 0 {
+            let split = exponent.to_u64() + 1
+            return "$sign${digits[..split]}.${digits[split..]}"
+        }
+        return "${sign}0.${zeros(0 - exponent - 1)}$digits"
+    }
+    let tail = if length > 1 { ".${digits[1..]}" } else { "" }
+    let direction = if exponent < 0 { "-" } else { "+" }
+    let magnitude = if exponent < 0 { 0 - exponent } else { exponent }
+    "$sign${digits[..1]}${tail}e$direction$magnitude"
+}
+
+priv fn push_unit(mut out: str, unit: u32) {
+    out.push("\\u")
+    std.text.push_hex_u64(mut out, unit.to_u64(), 4)
+}
+
+priv fn write_string(text: str, ensure_ascii: bool, mut out: str) {
+    out.push("\"")
+    for c in text.chars() {
+        let code: u32 = c
+        if code == '"' {
+            out.push("\\\"")
+        } else if code == '\\' {
+            out.push("\\\\")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code == '\n' {
+            out.push("\\n")
+        } else if code == '\r' {
+            out.push("\\r")
+        } else if code == '\t' {
+            out.push("\\t")
+        } else if code < 0x20 || (ensure_ascii && code >= 0x7f && code < 0x10000) {
+            push_unit(mut out, code)
+        } else if ensure_ascii && code >= 0x10000 {
+            push_unit(mut out, 0xd800 + ((code - 0x10000) >> 10))
+            push_unit(mut out, 0xdc00 + ((code - 0x10000) & 0x3ff))
+        } else {
+            std.text.push_scalar(mut out, code)
+        }
+    }
+    out.push("\"")
+}

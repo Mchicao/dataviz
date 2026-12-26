@@ -1,0 +1,186 @@
+namespace dv.service_pbix
+
+pub enum DictionaryValues {
+    Strings(Vec<str>)
+    Integers(Vec<i64>)
+    Floats(Vec<f64>)
+}
+
+pub fn DictionaryValues.len(values: DictionaryValues) -> u64 {
+    match values {
+        .Strings(items) => items.len()
+        .Integers(items) => items.len()
+        .Floats(items) => items.len()
+    }
+}
+
+pub fn DictionaryValues.is_empty(values: DictionaryValues) -> bool { values.len() == 0 }
+
+priv struct ByteRange {
+    start: u64
+    len: u64
+}
+
+priv struct DictionaryPage {
+    string_count: u64
+    compressed: bool
+    store_total_bits: u32
+    is_general: bool
+    charset: u8
+    encode_array: ByteRange
+    content: ByteRange
+}
+
+priv fn read_range(mut cursor: Cursor, len: u64) -> ByteRange fails { PbixModelError } {
+    cursor.skip(len)?
+    ByteRange { start: cursor.at - len, len }
+}
+
+priv fn integer_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<i64> fails { PbixModelError } {
+    let count = cursor.count(MAX_DICTIONARY_STRINGS)?
+    let size = cursor.word()?.to_u64()
+    if size != 4 && size != 8 { fail invalid("vertipaq_dict_elem_size") }
+    let raw = read_range(mut cursor, scaled(count, size)?)?
+    budget.reserve(count * 8)?
+    let values = Vec.with_capacity<i64>(count)
+    for i in 0..count {
+        let at = raw.start + i * size
+        values.push(if size == 4 {
+            std.bytes.load_u32_le(cursor.data, at).cast_signed().to_i64()
+        } else {
+            std.bytes.load_u64_le(cursor.data, at).cast_signed()
+        })
+    }
+    budget.release(count * 8)
+    values
+}
+
+priv fn float_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<f64> fails { PbixModelError } {
+    let count = cursor.count(MAX_DICTIONARY_STRINGS)?
+    if cursor.word()? != 8 { fail invalid("vertipaq_dict_elem_size") }
+    let raw = read_range(mut cursor, scaled(count, 8)?)?
+    budget.reserve(count * 8)?
+    let values = Vec.with_capacity<f64>(count)
+    for i in 0..count { values.push(std.f64.from_bits(std.bytes.load_u64_le(cursor.data, raw.start + i * 8))) }
+    budget.release(count * 8)
+    values
+}
+
+priv fn plain_page(mut cursor: Cursor) -> DictionaryPage fails { PbixModelError } {
+    cursor.skip(8)?
+    let used_chars = cursor.long()?
+    let allocated = cursor.long()?
+    if used_chars > allocated / 2 { fail invalid("vertipaq_page_size") }
+    let content = read_range(mut cursor, used_chars * 2)?
+    cursor.skip(allocated - used_chars * 2)?
+    DictionaryPage {
+        string_count: 0, compressed: false, store_total_bits: 0, is_general: false, charset: 0, encode_array: ByteRange { start: 0, len: 0 }, content,
+    }
+}
+
+priv fn huffman_page(mut cursor: Cursor) -> DictionaryPage fails { PbixModelError } {
+    let store_total_bits = cursor.word()?
+    let charset_id = cursor.word()?
+    let content_len = cursor.long()?
+    let charset = if charset_id == HUFFMAN_SINGLE_CHARSET { cursor.byte()? } else { 0 }
+    cursor.skip(4)?
+    let encode_array = read_range(mut cursor, 128)?
+    cursor.skip(8)?
+    let content = read_range(mut cursor, content_len)?
+    DictionaryPage { string_count: 0, compressed: true, store_total_bits, is_general: charset_id == HUFFMAN_GENERAL, charset, encode_array, content }
+}
+
+priv fn read_page(mut cursor: Cursor) -> DictionaryPage fails { PbixModelError } {
+    cursor.skip(17)?
+    let string_count = cursor.long()?
+    let flag = cursor.byte()?
+    cursor.mark(DICT_BEGIN_MARK)?
+    let page = match flag {
+        0 => plain_page(mut cursor)?
+        1 => huffman_page(mut cursor)?
+        _ => fail invalid("vertipaq_page_flag")
+    }
+    page.string_count = string_count
+    cursor.mark(DICT_END_MARK)?
+    page
+}
+
+priv fn offsets_by_page(mut cursor: Cursor, pages: u64) -> Vec<Vec<u32>> fails { PbixModelError } {
+    let handles = cursor.count(MAX_DICTIONARY_STRINGS)?
+    cursor.mark(HANDLE_ELEMENT_SIZE)?
+    let raw = read_range(mut cursor, scaled(handles, 8)?)?
+    let offsets: Vec<Vec<u32>> = []
+    for _ in 0..pages { offsets.push([]) }
+    for i in 0..handles {
+        let page = std.bytes.load_u32_le(cursor.data, raw.start + i * 8 + 4).to_u64()
+        if page < pages { offsets[page].push(std.bytes.load_u32_le(cursor.data, raw.start + i * 8)) }
+    }
+    offsets
+}
+
+priv fn find_nul(text: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        if text.byte(at) == 0 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn plain_strings(raw: [u8]) -> Vec<str> fails { PbixModelError } {
+    let text = utf16_strict(raw, false, "vertipaq_utf16_decode")?
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    while find_nul(text, start) is .Some(end) {
+        parts.push(text[start..end].clone())
+        start = end + 1
+    }
+    parts
+}
+
+priv fn string_values(mut cursor: Cursor, mut budget: DecodeBudget) -> Vec<str> needs { std.sys.Clock } fails { PbixModelError } {
+    cursor.skip(17)?
+    let page_count = cursor.long()?.cast_signed()
+    if page_count < 0 { fail invalid("vertipaq_page_count") }
+    if page_count.to_u64() > MAX_IDF_SEGMENTS { fail memory_error() }
+    let pages: Vec<DictionaryPage> = []
+    for _ in 0..page_count.to_u64() {
+        budget.check_deadline()?
+        pages.push(read_page(mut cursor)?)
+    }
+    let offsets = offsets_by_page(mut cursor, pages.len())?
+    let values: Vec<str> = []
+    let total: u64 = 0
+    for i in 0..pages.len() {
+        budget.check_deadline()?
+        let page: view DictionaryPage = pages[i]
+        let content = cursor.data[page.content.start..page.content.start + page.content.len]
+        let strings = if page.compressed {
+            let encoding = cursor.data[page.encode_array.start..page.encode_array.start + page.encode_array.len]
+            decode_page_strings(content, encoding, offsets[i].view_of(), page.store_total_bits, page.is_general, page.charset, mut budget)?
+        } else {
+            plain_strings(content)?
+        }
+        if strings.len() != page.string_count { fail invalid("vertipaq_page_strings") }
+        if strings.len() > MAX_DICTIONARY_STRINGS - values.len() { fail memory_error() }
+        for text in strings {
+            total += text.len()
+            if total > budget.memory_cap() { fail memory_error() }
+            values.push(text.clone())
+        }
+    }
+    values
+}
+
+pub fn parse_dictionary(data: [u8], mut budget: DecodeBudget) -> DictionaryValues needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let cursor = Cursor { data, at: 0 }
+    let kind = cursor.word()?
+    cursor.skip(24)?
+    match kind {
+        0 => .Integers(integer_values(mut cursor, mut budget)?)
+        1 => .Floats(float_values(mut cursor, mut budget)?)
+        2 => .Strings(string_values(mut cursor, mut budget)?)
+        _ => fail invalid("vertipaq_dict_type")
+    }
+}

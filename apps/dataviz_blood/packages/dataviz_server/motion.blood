@@ -1,0 +1,89 @@
+namespace dv.dataviz_server
+
+pub bundle MotionHost = { dv.service_motion.MotionState, dv.service_motion.MotionClock, dv.service_motion.JobRunner, dv.service_http.AnalysisService, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log }
+
+priv fn motion_io(problem: std.sys.IoError) -> dv.service_core.ServiceError {
+    if problem.kind is .NotFound { return dv.service_core.ServiceError.new("Motion artifact is unavailable.", 404, "RESOURCE_NOT_FOUND") }
+    dv.service_core.ServiceError.new("Motion artifact could not be read.", 503, "IO_ERROR")
+}
+
+priv fn same_snapshot(principal: dv.service_core.Principal, snapshot: dv.service_motion.AnalysisSnapshot) -> bool needs { dv.service_http.AnalysisService } fails { dv.service_core.ServiceError } {
+    dv.service_http.AnalysisService.validate_snapshot(principal, snapshot.to_value())?
+    let stored = dv.service_http.AnalysisService.get_snapshot(principal, snapshot.project_id, snapshot.snapshot_id)?
+    dv.service_motion.snapshot_hash(dv.service_motion.AnalysisSnapshot.from_value(stored)?) == dv.service_motion.snapshot_hash(snapshot)
+}
+
+priv layer CallerSnapshots(principal: dv.service_core.Principal): dv.service_motion.SnapshotAuthorizer needs { dv.service_http.AnalysisService, std.sys.Random, std.Log } {
+    fn authorize(snapshot: dv.service_motion.AnalysisSnapshot) -> bool {
+        same_snapshot(principal, snapshot) catch {
+            problem => {
+                dv.store_platform.log_internal(problem)
+                false
+            }
+        }
+    }
+}
+
+priv layer ScopedApproval(approved: str): dv.service_motion.RenderApproval {
+    fn approve_render(job_id: str) -> bool { approved == job_id }
+}
+
+priv fn start_motion(settings: Option<MotionSettings>) -> Option<dv.service_motion.MotionWorker>
+    needs { dv.service_motion.MotionState, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env } fails { dv.service_core.ServiceError } {
+    let .Some(motion) = settings else { return .None }
+    let options = dv.service_motion.MotionWorkerOptions.standard(motion.root, motion.font_file)
+    options.font_family = motion.font_family.clone()
+    options.cargo_lock = .Some(motion.cargo_lock.clone())
+    .Some(dv.service_motion.MotionWorker.open(options)?)
+}
+
+priv fn motion_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let data = std.sys.Fs.read(path) catch { problem => fail motion_io(problem) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data.view_of())
+    out
+}
+
+pub layer MotionWorker.Local(running: Option<dv.service_motion.MotionWorker>): dv.service_http.MotionWorker needs { MotionHost } {
+    fn wired() -> bool { running.is_some() }
+    fn snapshot_hash(snapshot: std.json.Value) -> str fails { dv.service_core.ServiceError } { dv.service_motion.snapshot_hash(dv.service_motion.AnalysisSnapshot.from_value(snapshot)?) }
+    fn get_snapshot(job_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_of(running)?.get_snapshot(job_id)?.to_value() }
+    }
+    fn metadata(job_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_of(running)?.metadata(job_id)? }
+    }
+    fn get_spec(job_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_of(running)?.get_spec(job_id)?.to_value() }
+    }
+    fn get_output(job_id: str, principal: dv.service_core.Principal) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_file(motion_of(running)?.get_output(job_id)?)? }
+    }
+    fn get_captions(job_id: str, principal: dv.service_core.Principal) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_file(motion_of(running)?.get_captions(job_id)?)? }
+    }
+    fn prepare(spec: std.json.Value, snapshot: std.json.Value, principal: dv.service_core.Principal) -> str fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } {
+            let wanted = dv.service_motion.MotionSpec.from_value(spec)?
+            let source = dv.service_motion.AnalysisSnapshot.from_value(snapshot)?
+            motion_of(running)?.prepare(wanted, source, .Some(principal.id.clone()))?.job_id.clone()
+        }
+    }
+    fn retry(job_id: str, principal: dv.service_core.Principal) -> str fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_of(running)?.retry(job_id)?.job_id.clone() }
+    }
+    fn cancel(job_id: str, principal: dv.service_core.Principal) fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { let _ = motion_of(running)?.cancel(job_id)? }
+    }
+    fn claim(job_id: str, principal: dv.service_core.Principal) fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal) } { motion_of(running)?.claim(job_id)? }
+    }
+    fn release_claim(job_id: str, principal: dv.service_core.Principal) fails { dv.service_core.ServiceError } { motion_of(running)?.release_claim(job_id)? }
+    fn execute(job_id: str, render: bool, principal: dv.service_core.Principal, approval: str) fails { dv.service_core.ServiceError } {
+        provide { CallerSnapshots(principal), ScopedApproval(approval) } { let _ = motion_of(running)?.execute(job_id, render)? }
+    }
+}
+
+priv fn motion_of(running: Option<dv.service_motion.MotionWorker>) -> dv.service_motion.MotionWorker fails { dv.service_core.ServiceError } {
+    running.clone() ?? fail dv.service_core.ServiceError.uncorrelated(503, "MOTION_UNAVAILABLE", "Service unavailable")
+}

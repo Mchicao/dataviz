@@ -1,0 +1,187 @@
+namespace dv.semantic_authoring
+
+priv const NAMED: u64 = 5
+priv const MAX_CAPTION: u64 = 120
+priv const SOURCE_PREFIXES: [str; 5] = ["federated.", "sqlproxy.", "textscan.", "excel-direct.", "hyper."]
+priv const IDENTIFIER_WORDS: [str; 16] = [
+    "id", "key", "code", "zip", "postal", "year", "quarter", "month", "week", "day", "codigo", "código", "año",
+    "trimestre", "mes", "semana",
+]
+
+pub struct Advice {
+    pub code: str
+    pub message: str
+}
+
+pub fn Advice.to_value(advice: Advice) -> std.json.Value {
+    let out = Record.new()
+    out.put("code", string(advice.code))
+    out.put("message", string(advice.message))
+    out.finish()
+}
+
+priv struct ReviewedColumn {
+    entity: str
+    table: str
+    name: str
+    label: str
+    data_type: str
+    hidden: bool
+    is_key: bool
+    described: bool
+}
+
+priv fn flagged(value: std.json.Value, key: str) -> bool { member(value, key).as_bool() ?? false }
+
+priv fn is_described(value: std.json.Value) -> bool { !std.text.trim(text(value, "description")).is_empty() }
+
+priv fn readable_label(item: std.json.Value) -> str {
+    let name = text(item, "name").to_owned()
+    let internal = name.starts_with("Calculation_")
+    for prefix in SOURCE_PREFIXES {
+        if name.starts_with(prefix) { internal = true }
+    }
+    let caption = std.text.trim(text(item, "description"))
+    if internal && caption.len() >= 1 && caption.len() <= MAX_CAPTION && !caption.contains("\n") { caption } else { name }
+}
+
+priv fn reviewed_columns(semantic: std.json.Value) -> Vec<ReviewedColumn> {
+    let out: Vec<ReviewedColumn> = []
+    for entity in entries(semantic, "entities", []) {
+        for field in entries(entity, "fields", []) {
+            out.push(ReviewedColumn {
+                entity: text(entity, "name").to_owned(),
+                table: readable_label(entity),
+                name: text(field, "name").to_owned(),
+                label: readable_label(field),
+                data_type: text(field, "data_type").to_owned(),
+                hidden: flagged(entity, "hidden") || flagged(field, "hidden"),
+                is_key: flagged(field, "is_key"),
+                described: is_described(field),
+            })
+        }
+    }
+    out
+}
+
+priv fn mention(value: std.json.Value, mut found: std.BTreeMap<str, ()>) {
+    match value {
+        .Str { value: content } => {
+            found.insert(content.clone(), ())
+            if !content.contains("[") { return }
+            let parts = content.split("[")
+            for i in 1..parts.len() {
+                let end = parts[i].find("]") catch { std.NotFound { .. } => continue }
+                found.insert(parts[i][0..end].clone(), ())
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { mention(items.get(i), mut found) }
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() { mention(values.get(i), mut found) }
+        }
+        _ => {}
+    }
+}
+
+priv fn mentioned_names(semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> std.BTreeMap<str, ()> {
+    let found = std.BTreeMap.new<str, ()>()
+    mention(presentation, mut found)
+    mention(interaction, mut found)
+    for section in ["relationships", "filters", "rls_intents", "parameters"] { mention(member(semantic, section), mut found) }
+    for metric in entries(semantic, "metrics", []) { mention(member(metric, "expression"), mut found) }
+    for entity in entries(semantic, "entities", []) {
+        for field in entries(entity, "fields", []) { mention(member(field, "expression"), mut found) }
+    }
+    found
+}
+
+priv fn related_key(entity: str, field: str) -> str { "${entity.len()}:$entity$field" }
+
+priv fn related_columns(semantic: std.json.Value) -> std.BTreeMap<str, ()> {
+    let found = std.BTreeMap.new<str, ()>()
+    for relationship in entries(semantic, "relationships", []) {
+        for side in ["from", "to"] {
+            let entity = text(relationship, "${side}_entity").to_owned()
+            for field in entries(relationship, "${side}_fields", []) {
+                if field.as_str() is .Some(name) { found.insert(related_key(entity, name), ()) }
+            }
+        }
+    }
+    found
+}
+
+priv fn is_identifier_word(word: str) -> bool {
+    for known in IDENTIFIER_WORDS {
+        if word == known { return true }
+    }
+    false
+}
+
+priv fn identifies(name: str) -> bool {
+    if name.ends_with("Id") || name.ends_with("ID") { return true }
+    let word = ""
+    for c in dv.pycompat.lower(name).chars() {
+        if dv.pycompat.is_alnum(c) {
+            std.text.push_scalar(mut word, c)
+            continue
+        }
+        if is_identifier_word(word) { return true }
+        word = ""
+    }
+    is_identifier_word(word)
+}
+
+priv fn tables_without_calendar(columns: Vec<ReviewedColumn>, related: std.BTreeMap<str, ()>) -> Vec<str> {
+    let dated = columns.filter({ column => !column.hidden && (column.data_type == "date" || column.data_type == "datetime") })
+    let linked = std.BTreeMap.new<str, ()>()
+    for column in dated {
+        if related.contains(related_key(column.entity, column.name)) { linked.insert(column.entity.clone(), ()) }
+    }
+    let tables: Vec<str> = []
+    for column in dated {
+        if linked.contains(column.entity) { continue }
+        if tables.is_empty() || tables[tables.len() - 1] != column.table { tables.push(column.table.clone()) }
+    }
+    if tables.len() < 2 { [] } else { tables }
+}
+
+priv fn advise(mut out: Vec<Advice>, code: str, names: Vec<str>, subject: str, action: str) {
+    if names.is_empty() { return }
+    let shown = std.text.join([names[i].clone() for i in 0..std.num.min<u64>(names.len(), NAMED)], ", ")
+    let rest = if names.len() > NAMED { " and ${names.len() - NAMED} more" } else { "" }
+    out.push(Advice { code: code.clone(), message: "$subject (${names.len()}): $shown$rest. $action" })
+}
+
+pub fn review(semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> Vec<Advice> {
+    let columns = reviewed_columns(semantic)
+    let mentions = mentioned_names(semantic, presentation, interaction)
+    let related = related_columns(semantic)
+    let unused: Vec<str> = []
+    let numeric: Vec<str> = []
+    let undescribed: Vec<str> = []
+    for column in columns {
+        let shown = "${column.table}.${column.label}"
+        if !column.is_key && !mentions.contains(column.name) && !mentions.contains("${column.entity}.${column.name}") {
+            unused.push(shown.clone())
+        }
+        if column.hidden { continue }
+        if (column.data_type == "integer" || column.data_type == "decimal") && !column.is_key
+            && !related.contains(related_key(column.entity, column.name)) && !identifies(column.name) {
+            numeric.push(shown.clone())
+        }
+        if !column.described { undescribed.push(shown) }
+    }
+    let measures: Vec<str> = []
+    for metric in entries(semantic, "metrics", []) {
+        if !flagged(metric, "hidden") && !is_described(metric) { measures.push(readable_label(metric)) }
+    }
+    let out: Vec<Advice> = []
+    advise(mut out, "ADVICE_UNUSED_COLUMNS", unused, "Columns that no visual, measure, filter or relationship uses", "Hide or remove them.")
+    advise(mut out, "ADVICE_NUMERIC_COLUMNS", numeric, "Visible numeric columns", "Create measures for their totals and hide the columns.")
+    advise(mut out, "ADVICE_DATE_TABLE", tables_without_calendar(columns, related), "Tables with dates and no shared calendar", "Relate their dates to one calendar table to filter them together.")
+    advise(mut out, "ADVICE_COLUMN_DESCRIPTIONS", undescribed, "Visible columns without a description", "Describe them so people and agents choose the right one.")
+    advise(mut out, "ADVICE_MEASURE_DESCRIPTIONS", measures, "Measures without a description", "Describe what each one calculates.")
+    out
+}

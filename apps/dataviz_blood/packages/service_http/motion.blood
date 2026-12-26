@@ -1,0 +1,203 @@
+namespace dv.service_http
+
+priv fn motion_error(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "MOTION_UNAVAILABLE" | "MOTION_DEPENDENCY_UNAVAILABLE" | "IO_ERROR" => unavailable("MOTION_DEPENDENCY_UNAVAILABLE"),
+        "PERMISSION_DENIED" => dv.service_core.ServiceError.access_denied(),
+        _ => bad_input(problem, MOTION),
+    }
+}
+
+priv fn metric_scene(position: u64, column: str, row: u64, evidence: std.json.Value) -> std.json.Value {
+    let binding = Record.new()
+    binding.put("row", std.json.Value.from_u64(row))
+    binding.put("column", string(column))
+    binding.put("evidence_id", evidence.clone())
+    let title = ""
+    let taken: u64 = 0
+    for c in column.chars() {
+        if taken == 80 { break }
+        title.push_char(c)
+        taken += 1
+    }
+    let out = Record.new()
+    out.put("scene_id", string("scene_$position"))
+    out.put("kind", string("metric"))
+    out.put("title", string(title))
+    out.put("annotation", string(""))
+    out.put("duration_seconds", number_value("4.0"))
+    out.put("binding", binding.finish())
+    out.put("bar_maximum", .Null)
+    out.finish()
+}
+
+priv fn number_value(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn metric_scenes(snapshot: std.json.Value, evidence: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let scenes: Vec<std.json.Value> = []
+    let rows = member(snapshot, "rows")
+    if !rows.is_array() { fail invalid(MOTION) }
+    let item_list = list_items(rows)
+    for row in 0..item_list.len() {
+        let item = item_list[row].clone()
+        let .Object { keys, values } = item else { fail invalid(MOTION) }
+        for i in 0..keys.len() {
+            if !(values.get(i) is .Number { .. }) { continue }
+            let column = keys.get(i).clone()
+            if column.is_empty() || std.text.char_count(column) > 256 || row > 9999 { fail invalid(MOTION) }
+            scenes.push(metric_scene(scenes.len(), column, row, evidence))
+            if scenes.len() == 15 { return scenes }
+        }
+    }
+    if scenes.is_empty() { fail invalid(MOTION) }
+    scenes
+}
+
+priv fn motion_draft(snapshot: std.json.Value, digest: str) -> std.json.Value needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let evidence: std.json.Value = .Null
+    let items = list_items(member(snapshot, "evidence"))
+    if !items.is_empty() { evidence = member(items[0], "evidence_id") }
+    if !is_text(evidence, 1, 256) || !is_text(member(snapshot, "snapshot_id"), 1, 256) { fail invalid(MOTION) }
+    let scenes = metric_scenes(snapshot, evidence)?
+    let spec = Record.new()
+    spec.put("schema_version", string("1.0.0"))
+    spec.put("motion_id", string("motion_${new_id().replace("-", "")}"))
+    spec.put("snapshot_id", member(snapshot, "snapshot_id"))
+    spec.put("snapshot_hash", string(digest))
+    spec.put("title", string("Análisis DataVIZ"))
+    spec.put("format", string("landscape"))
+    spec.put("fps", std.json.Value.from_u64(30))
+    spec.put("background", string("#111827"))
+    spec.put("foreground", string("#f8fafc"))
+    spec.put("accent", string("#38bdf8"))
+    spec.put("audio", .Null)
+    spec.put("scenes", list_value(scenes))
+    single("spec", spec.finish())
+}
+
+pub fn Context.owns_snapshot(context: Context, snapshot: std.json.Value) -> bool {
+    same_text(snapshot, "project_id", context.project()) && same_text(snapshot, "tenant_id", context.p.tenant_id)
+}
+
+pub fn Context.motion_job(context: Context, id: str) -> std.json.Value needs { Backend } fails { dv.service_core.ServiceError } {
+    let snapshot = MotionWorker.get_snapshot(id, context.p)?
+    if !context.owns_snapshot(snapshot) { fail denied() }
+    let metadata = MotionWorker.metadata(id, context.p)?
+    if !same_text(metadata, "principal_id", context.p.id) { fail denied() }
+    let .Some(snapshot_id) = member(snapshot, "snapshot_id").as_str() else { fail denied() }
+    let stored = AnalysisService.get_snapshot(context.p, context.project(), snapshot_id)?
+    AnalysisService.validate_snapshot(context.p, snapshot)?
+    if MotionWorker.snapshot_hash(stored)? != MotionWorker.snapshot_hash(snapshot)? { fail denied() }
+    if same_text(metadata, "status", "completed") && is_true(metadata, "render_verified") {
+        return with_member(metadata, "output_url", string("/api/projects/${context.project()}/motion/$id/video"))
+    }
+    metadata
+}
+
+pub fn Context.motion(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if !AnalysisService.wired() { fail denied() }
+    let _ = AnalysisService.authorize(context.p, context.project())?
+    if !MotionWorker.wired() { fail unavailable("MOTION_UNAVAILABLE") }
+    context.motion_request() catch { problem => fail motion_error(problem) }
+}
+
+pub fn Context.motion_action(context: Context) -> str {
+    match context.endpoint {
+        .Motion => "prepare",
+        .MotionDraft => "draft",
+        .MotionJob => "status",
+        _ => context.id("action"),
+    }
+}
+
+pub fn Context.new_motion(context: Context, input: std.json.Value) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let prepares = context.endpoint == Endpoint.Motion
+    if !fields(input, ["snapshot_id", "spec"]) || has(input, "spec") != prepares { fail invalid(MOTION) }
+    let .Some(snapshot_id) = member(input, "snapshot_id").as_str() else { fail invalid(MOTION) }
+    let snapshot = AnalysisService.get_snapshot(context.p, context.project(), snapshot_id)?
+    if !context.owns_snapshot(snapshot) || !same_text(snapshot, "snapshot_id", snapshot_id) { fail denied() }
+    if !prepares { return ok(motion_draft(snapshot, MotionWorker.snapshot_hash(snapshot)?)?)? }
+    let spec = member(input, "spec")
+    if !spec.is_object() || !same_text(spec, "snapshot_id", snapshot_id) { fail invalid(MOTION) }
+    AnalysisService.validate_snapshot(context.p, snapshot)?
+    let id = MotionWorker.prepare(spec, snapshot, context.p)?
+    ok(context.motion_job(id)?)?
+}
+
+pub fn Context.read_motion(context: Context, action: str, id: str, job: std.json.Value) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    match action {
+        "review" => {
+            let out = Record.new()
+            out.put("job", job.clone())
+            out.put("spec", MotionWorker.get_spec(id, context.p)?)
+            ok(out.finish())?
+        }
+        "video" => {
+            let answer = respond(200, MotionWorker.get_output(id, context.p)?, "video/mp4")
+            set_header(mut answer.headers, "content-disposition", "attachment; filename=\"dataviz.mp4\"")
+            answer
+        }
+        "captions" => respond(200, MotionWorker.get_captions(id, context.p)?, "text/vtt; charset=utf-8"),
+        "status" => ok(job)?,
+        _ => fail invalid(MOTION),
+    }
+}
+
+pub fn Context.motion_request(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let post = context.is("POST")
+    if post { context.scope([.Write])? }
+    let action = context.motion_action()
+    if post || action == "review" {
+        let resource = AnalysisService.authorize(context.p, context.project())?
+        context.authorizer.authorize(context.p, .Author, resource)?
+    }
+    let input = Record.new().finish()
+    if post { input = context.json(MOTION)? }
+    if !input.is_object() { fail invalid(MOTION) }
+    if context.endpoint == Endpoint.Motion || context.endpoint == Endpoint.MotionDraft { return context.new_motion(input)? }
+    let id = context.id("job_id")
+    let job = context.motion_job(id)?
+    if !post { return context.read_motion(action, id, job)? }
+    let spec_hash = member(input, "spec_hash")
+    if !fields(input, ["spec_hash"]) || !spec_hash.is_str() || spec_hash != member(job, "spec_hash") { fail invalid(MOTION) }
+    let result_id = match action {
+        "render" => {
+            if !same_text(job, "status", "prepared") { fail invalid(MOTION) }
+            context.start_motion(id)?
+            id.clone()
+        }
+        "cancel" => {
+            MotionWorker.cancel(id, context.p)?
+            id.clone()
+        }
+        "retry" => MotionWorker.retry(id, context.p)?,
+        _ => fail invalid(MOTION),
+    }
+    ok(context.motion_job(result_id)?)?
+}
+
+pub fn Context.start_motion(context: Context, id: str) needs { Backend } fails { dv.service_core.ServiceError } {
+    if !MotionJobs.reserve(id) { fail invalid(MOTION) }
+    MotionWorker.claim(id, context.p) catch {
+        problem => {
+            MotionJobs.forget(id)
+            fail problem
+        }
+    }
+    MotionJobs.start(MotionStart { job_id: id.clone(), principal: context.p.clone() })
+}
+
+pub fn run_motion_jobs() needs { MotionJobs, MotionWorker, std.sys.Random, Journal } {
+    loop {
+        let .Some(entry) = MotionJobs.next() else { return () }
+        if (try MotionWorker.execute(entry.job_id, true, entry.principal, entry.job_id)) is .Err(problem) {
+            absorbed(problem)
+            Journal.noted("motion_execution_stopped")
+        }
+        if (try MotionWorker.release_claim(entry.job_id, entry.principal)) is .Err(problem) {
+            absorbed(problem)
+            Journal.warned("motion_claim_release_failed")
+        }
+        MotionJobs.forget(entry.job_id)
+    }
+}

@@ -1,0 +1,232 @@
+namespace dv.service_motion
+
+priv fn quoted(text: str) -> std.json.Value fails { FixtureError } { json(text.replace("'", "\""))? }
+
+priv fn hex64(letter: str) -> str { std.text.repeat(letter, 64) }
+
+priv fn spec_problem(value: std.json.Value) -> str {
+    let outcome: Result<MotionSpec, dv.service_core.ServiceError> = try MotionSpec.from_value(value)
+    match move outcome {
+        .Ok(_) => "accepted",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+priv fn snapshot_problem(value: std.json.Value) -> str {
+    let outcome: Result<AnalysisSnapshot, dv.service_core.ServiceError> = try AnalysisSnapshot.from_value(value)
+    match move outcome {
+        .Ok(_) => "accepted",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+priv fn scene(extra: str, id: str = "a", row: str = "0") -> str {
+    "{'scene_id':'$id','title':'T',${extra}'binding':{'row':$row,'column':'c','evidence_id':'e'}}"
+}
+
+priv fn bare_spec() -> std.json.Value fails { FixtureError } {
+    quoted("{'motion_id':'m','snapshot_id':'s','snapshot_hash':'${hex64("a")}','title':'T','scenes':[${scene("")}]}")?
+}
+
+priv fn changed_spec(key: str, text: str) -> str fails { FixtureError } {
+    spec_problem(with_field(bare_spec()?, key, text.replace("'", "\""))?)
+}
+
+priv fn changed_snapshot(key: str, text: str) -> str fails { FixtureError } {
+    snapshot_problem(with_field(json(SNAPSHOT_TEXT)?, key, text.replace("'", "\""))?)
+}
+
+test "pydantic floats match pydantic model_dump_json" {
+    let cases: Vec<(f64, str)> = [
+        (0.00001, "0.00001"),
+        (0.000001, "1e-6"),
+        (0.00009999999, "0.00009999999"),
+        (0.0000099999999, "9.9999999e-6"),
+        (1000000000000000.0, "1000000000000000.0"),
+        (10000000000000000.0, "1e+16"),
+        (1500000000000000.0, "1500000000000000.0"),
+        (15000000000000000.0, "1.5e+16"),
+        (9999999999999998.0, "9999999999999998.0"),
+        (0.00000025, "2.5e-7"),
+        (0.0, "0.0"),
+        (0.1, "0.1"),
+        (100.0, "100.0"),
+        (0.1 + 0.2, "0.30000000000000004"),
+        (1234567890123456.0, "1234567890123456.0"),
+        (-42.0, "-42.0"),
+        (-2.5, "-2.5"),
+    ]
+    for (value, expected) in cases { assert pydantic_float(value) == expected }
+    for text in ["5e-324", "1e+308", "1.7976931348623157e+308", "1e-323", "-0.0"] {
+        assert pydantic_float(some(parse_decimal(text))?) == text
+    }
+    let python: Vec<(f64, str)> = [(0.00001, "1e-05"), (0.00000025, "2.5e-07"), (10000000000000000.0, "1e+16")]
+    for (value, expected) in python { assert dv.pycompat.float_repr(value) == expected }
+}
+
+test "layouts match python json.dumps and pydantic indent" {
+    let value = json("{\"b\":[1,1.0,1e16,-0.0,0],\"a\":\"é\\u0001\\u007f😀\\\"\\\\\\n\",\"empty\":[],\"none\":null}")?
+    assert render(value, PYTHON) == "{\"b\": [1, 1.0, 1e+16, -0.0, 0], \"a\": \"é\\u0001\u{7f}😀\\\"\\\\\\n\", \"empty\": [], \"none\": null}"
+    assert render(value, REPORT)
+        == "{\n  \"b\": [\n    1,\n    1.0,\n    1e+16,\n    -0.0,\n    0\n  ],\n  \"a\": \"\\u00e9\\u0001\\u007f\\ud83d\\ude00\\\"\\\\\\n\",\n  \"empty\": [],\n  \"none\": null\n}"
+    assert !is_closed(json("1e400")?)
+    assert !is_closed(json("{\"a\":[1e400]}")?)
+    assert is_closed(json("[0,1.5,\"x\"]")?)
+}
+
+test "documents deeper than the serde limit are rejected" {
+    let allowed = "${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}"
+    assert parse_document(std.bytes.of_str(allowed)).is_some()
+    assert parse_document(std.bytes.of_str("[$allowed]")).is_none()
+}
+
+test "defaults and numeric coercion match pydantic" {
+    let value = quoted("{'motion_id':'m','snapshot_id':'s','snapshot_hash':'${hex64("a")}','title':'T','fps':3e1,'scenes':[${scene("'duration_seconds':4,", "a", "-0")}],'audio':null}")?
+    let spec = MotionSpec.from_value(value)?
+    let expected = "{'schema_version':'1.0.0','motion_id':'m','snapshot_id':'s','snapshot_hash':'${hex64("a")}','title':'T','format':'landscape','fps':30,'background':'#111827','foreground':'#f8fafc','accent':'#38bdf8','audio':null,'scenes':[{'scene_id':'a','kind':'metric','title':'T','annotation':'','duration_seconds':4.0,'binding':{'row':0,'column':'c','evidence_id':'e'},'bar_maximum':null}]}"
+    assert spec.to_json() == expected.replace("'", "\"")
+}
+
+test "invalid spec structures are rejected" {
+    assert spec_problem(bare_spec()?) == "accepted"
+    let cases: Vec<(str, str)> = [
+        ("rust_source", "'fn main() {}'"),
+        ("fps", "30.5"),
+        ("fps", "true"),
+        ("fps", "'30'"),
+        ("fps", "25"),
+        ("schema_version", "'2.0.0'"),
+        ("motion_id", "'Revenue'"),
+        ("snapshot_hash", "'${hex64("A")}'"),
+        ("background", "'#12345g'"),
+        ("format", "'wide'"),
+        ("scenes", "[]"),
+        ("scenes", "[${scene("", "a", "1.0")}]"),
+        ("scenes", "[${scene("", "a", "10000")}]"),
+        ("scenes", "[${scene("", "a", "-1")}]"),
+        ("scenes", "[${scene("'duration_seconds':1.5,")}]"),
+        ("scenes", "[${scene("'duration_seconds':12.5,")}]"),
+        ("scenes", "[${scene("'duration_seconds':'4x',")}]"),
+        ("scenes", "[${scene("'kind':'bar',")}]"),
+        ("scenes", "[${scene("'bar_maximum':5,")}]"),
+        ("scenes", "[${scene("'kind':'bar','bar_maximum':0,")}]"),
+        ("scenes", "[${scene("")},${scene("")}]"),
+        ("audio", "{'asset_id':'s'}"),
+        ("audio", "{'asset_id':'s','sha256':'${hex64("c")}','gain_db':-12.0,'fade_in_seconds':0.3,'fade_out_seconds':0.3}"),
+        ("audio", "{}"),
+        ("audio", "false"),
+        ("title", "''"),
+        ("title", "'${std.text.repeat("x", 81)}'"),
+    ]
+    for (key, text) in cases { assert changed_spec(key, text)? == "INVALID_MOTION_REQUEST" }
+    assert spec_problem(json("\"x\"")?) == "INVALID_MOTION_REQUEST"
+    assert changed_spec("title", "'${std.text.repeat("é", 80)}'")? == "accepted"
+}
+
+test "the timeline and scene budgets hold at their edges" {
+    let full = std.text.join([scene("'duration_seconds':12.0,", "s$i") for i in 0..15], ",")
+    let spec = MotionSpec.from_value(with_field(bare_spec()?, "scenes", "[$full]".replace("'", "\""))?)?
+    assert spec.duration_seconds() == 180.0
+    assert changed_spec("scenes", "[$full,${scene("'duration_seconds':2,", "last")}]")? == "INVALID_MOTION_REQUEST"
+    let many = std.text.join([scene("'duration_seconds':2,", "s$i") for i in 0..30], ",")
+    assert changed_spec("scenes", "[$many]")? == "accepted"
+    assert changed_spec("scenes", "[$many,${scene("'duration_seconds':2,", "last")}]")? == "INVALID_MOTION_REQUEST"
+}
+
+test "datetime offsets and fractional seconds follow pydantic" {
+    let cases: Vec<(str, str)> = [
+        ("2026-10-08T12:00:00+02:00", "2026-10-08T12:00:00+02:00"),
+        ("2026-10-08 12:00:00z", "2026-10-08T12:00:00Z"),
+        ("2026-10-08t12:00:00+0530", "2026-10-08T12:00:00+05:30"),
+        ("2026-10-08T12:00:00.5Z", "2026-10-08T12:00:00.500000Z"),
+        ("2026-10-08T12:00:00.123456789+02:00", "2026-10-08T12:00:00.123456+02:00"),
+        ("2026-10-08T12:00:00.000007-05:00", "2026-10-08T12:00:00.000007-05:00"),
+    ]
+    for (input, expected) in cases { assert some(Timestamp.parse(input))?.to_text() == expected }
+    let refused: Vec<str> = [
+        "2026-10-08T00:00:00",
+        "2026-10-08",
+        "2026-10-08T00:00:00+00",
+        "2026-10-08T00:00:00+01:02:03",
+        "",
+        "2026-13-08T00:00:00Z",
+        "2026-02-30T00:00:00Z",
+    ]
+    for text in refused { assert Timestamp.parse(text).is_none() }
+    assert Timestamp.from_value(json("0")?)?.to_text() == "1970-01-01T00:00:00Z"
+}
+
+priv fn evidence_text(source: str, observed: str) -> str {
+    "[{'evidence_id':'evidence-a','source_ref':'$source','observed_at':'$observed','content_hash':'${hex64("b")}'}]"
+}
+
+test "snapshot validators reject incoherent state" {
+    let cases: Vec<(str, str)> = [
+        ("rows", "[{'revenue':42}]"),
+        ("rows", "[{'revenue':42,'margin':0.5,'extra':1}]"),
+        ("rows", "[{'revenue':[1],'margin':0.5}]"),
+        ("rows", "[{'revenue':1e400,'margin':0.5}]"),
+        ("source_refs", "[]"),
+        ("evidence", "[]"),
+        ("evidence", evidence_text("other", "2026-10-08T00:00:00Z")),
+        ("evidence", evidence_text("dataset-a", "2026-10-08T00:00:01Z")),
+        ("columns", "['revenue','revenue']"),
+        ("expires_at", "'2026-10-08T00:00:00Z'"),
+        ("created_at", "'2026-10-08T00:00:00'"),
+        ("query_hash", "'${hex64("A")}'"),
+        ("snapshot_id", "''"),
+        ("snapshot_id", "'${std.text.repeat("x", 257)}'"),
+        ("freshness", "'other'"),
+        ("source_checked_at", "'2026-10-08T00:00:00Z'"),
+        ("extra", "1"),
+    ]
+    for (key, text) in cases { assert changed_snapshot(key, text)? == "INVALID_MOTION_REQUEST" }
+    assert changed_snapshot("rows", "[{'revenue':'42','margin':0.5}]")? == "accepted"
+    let attested = with_field(json(SNAPSHOT_TEXT)?, "source_checked_at", "\"2026-10-07T23:00:00Z\"")?
+    assert snapshot_problem(with_field(attested, "source_valid_until", "\"2026-10-08T00:30:00Z\"")?) == "accepted"
+    assert snapshot_problem(with_field(attested, "source_valid_until", "\"2026-10-07T22:00:00Z\"")?) == "INVALID_MOTION_REQUEST"
+}
+
+test "a snapshot holds at most ten thousand rows" {
+    let rows = std.text.join(["{'revenue':1,'margin':2}" for _ in 0..10000], ",")
+    assert changed_snapshot("rows", "[$rows]")? == "accepted"
+    assert changed_snapshot("rows", "[$rows,{'revenue':1,'margin':2}]")? == "INVALID_MOTION_REQUEST"
+}
+
+test "path confinement is component based" {
+    assert is_within("/srv/motion/abc", "/srv/motion")
+    assert same_path("/srv/motion", "/srv/motion/")
+    assert !is_within("/srv/motion-other/abc", "/srv/motion")
+    assert !same_path("/srv/motion/abc", "/srv/motion")
+}
+
+priv fn probe_problem(streams: str) -> str fails { FixtureError } {
+    let metadata = quoted("{'width':1920,'height':1080,'fps':30,'duration_seconds':4.0}")?
+    let report = quoted(streams)?
+    let outcome: Result<(), dv.service_core.ServiceError> = try verify_video(metadata, report)
+    match move outcome {
+        .Ok(_) => "verified",
+        .Err(problem) => "${problem.status} ${problem.message}",
+    }
+}
+
+priv fn video(frames: str, seconds: str) -> str {
+    "{'codec_type':'video','width':1920,'height':1080,'nb_frames':$frames,'duration':$seconds}"
+}
+
+test "probe reports are verified field by field" {
+    let mismatch = "503 MP4 no coincide con dimensiones y frames declarados"
+    let good = video("'120'", "'4.000000'")
+    assert probe_problem("{'streams':[$good]}")? == "verified"
+    assert probe_problem("{'streams':[$good,$good]}")? == mismatch
+    assert probe_problem("{'streams':[]}")? == mismatch
+    assert probe_problem("{}")? == mismatch
+    assert probe_problem("{'streams':[${video("'119'", "'4.0'")}]}")? == mismatch
+    assert probe_problem("{'streams':[${video("'120'", "'4.03'")}]}")? == "verified"
+    assert probe_problem("{'streams':[${video("'120'", "'4.04'")}]}")? == mismatch
+    assert probe_problem("{'streams':[${video("'x'", "'4.0'")}]}")? == "400 invalid literal for int() with base 10"
+    assert probe_problem("{'streams':[${video("'120'", "'x'")}]}")? == "400 could not convert string to float"
+    assert probe_problem("{'streams':{}}")? == "400 ffprobe report has an unexpected shape"
+    assert probe_problem("[]")?.starts_with("500 ")
+    assert probe_problem("{'streams':[1]}")?.starts_with("500 ")
+}

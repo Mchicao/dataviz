@@ -1,0 +1,122 @@
+namespace dv.hyper_boundary
+
+@derive(Copy, Eq)
+priv enum CsvState {
+    StartRecord
+    StartField
+    InField
+    InQuoted
+    AfterQuote
+    AfterCr
+}
+
+@derive(Copy)
+pub struct CsvReader {
+    at: u64
+    line: u64
+    record: u64
+    state: CsvState
+}
+
+pub struct CsvRow {
+    pub fields: Vec<str>
+}
+
+pub fn CsvReader.new(data: [u8]) -> CsvReader {
+    let has_mark = data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+    CsvReader { at: if has_mark { 3 } else { 0 }, line: 1, record: 0, state: .StartRecord }
+}
+
+priv fn valid_up_to(bytes: [u8]) -> u64 {
+    let low: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len {
+        let lead = bytes[at]
+        let width: u64 = if lead < 0x80 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+        if width > bytes.len - at { return low }
+        let whole: Option<str> = try std.bytes.to_str(bytes[at..at + width])
+        if whole.is_none() { return low }
+        at += width
+        low = at
+    }
+    low
+}
+
+@derive(Copy)
+priv struct CsvPlace {
+    at: u64
+    line: u64
+}
+
+pub fn CsvReader.text(reader: CsvReader, bytes: [u8], place: CsvPlace, field: u64) -> str fails { BoundaryError } {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => fail BoundaryError.Csv(
+            "CSV parse error: record ${reader.record} (line ${place.line}, field: $field, byte: ${place.at}): invalid utf-8: invalid UTF-8 in field $field near byte index ${valid_up_to(bytes)}",
+        )
+    }
+}
+
+pub fn CsvReader.next(mut reader: CsvReader, data: [u8], expected: Option<u64>) -> Option<CsvRow> fails { BoundaryError } {
+    let place = CsvPlace { at: if reader.record == 0 { 0 } else { reader.at }, line: reader.line }
+    let raw = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let ended = false
+    while reader.at < data.len {
+        let c = data[reader.at]
+        let is_end = c == '\n' || c == '\r'
+        if reader.state is .AfterCr {
+            reader.state = .StartRecord
+            if c != '\n' { continue }
+        }
+        reader.at += 1
+        if c == '\n' { reader.line += 1 }
+        match reader.state {
+            .StartRecord if is_end => continue
+            .InQuoted => {
+                if c == '"' { reader.state = .AfterQuote } else { raw.push_byte(c) }
+                continue
+            }
+            .AfterQuote if c == '"' => {
+                raw.push_byte(c)
+                reader.state = .InQuoted
+                continue
+            }
+            .StartRecord | .StartField if c == '"' => {
+                reader.state = .InQuoted
+                continue
+            }
+            _ => {}
+        }
+        if c == ',' {
+            ends.push(raw.len())
+            reader.state = .StartField
+        } else if is_end {
+            ends.push(raw.len())
+            reader.state = if c == '\r' { .AfterCr } else { .StartRecord }
+            ended = true
+            break
+        } else {
+            raw.push_byte(c)
+            reader.state = .InField
+        }
+    }
+    if !ended {
+        if reader.state is .StartRecord || reader.state is .AfterCr { return .None }
+        ends.push(raw.len())
+        reader.state = .StartRecord
+    }
+    if expected is .Some(count) && count != ends.len() {
+        fail BoundaryError.Csv(
+            "CSV error: record ${reader.record} (line: ${place.line}, byte: ${place.at}): found record with ${ends.len()} fields, but the previous record has $count fields",
+        )
+    }
+    let bytes = raw.view_of()
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..ends.len() {
+        fields.push(reader.text(bytes[start..ends[i]], place, i)?)
+        start = ends[i]
+    }
+    reader.record += 1
+    .Some(CsvRow { fields })
+}

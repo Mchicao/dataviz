@@ -1,0 +1,170 @@
+namespace dv.powerbi_ir_compiler
+
+priv const MAX_AST_NODES: u64 = 100000
+priv const MAX_AST_DEPTH: u64 = 64
+
+priv struct AstNode {
+    kind: str
+    origin_tag: str
+    name: str
+    attrs: std.json.Value
+    raw_expression: std.json.Value
+    children: Vec<u64>
+}
+
+priv struct Request {
+    model_schema_version: str
+    root_name: str
+    nodes: Vec<AstNode>
+    walk_order: Vec<u64>
+    lowered: std.BTreeMap<u64, Option<Expr>>
+    tables: Tables
+}
+
+@derive(Copy)
+priv struct Visit {
+    index: u64
+    depth: u64
+}
+
+priv fn attr_truthy(node: AstNode, key: str) -> bool {
+    let .Some(value) = node.attrs.get_view(key) else { return false }
+    truthy(value)
+}
+
+priv fn attr_text(node: AstNode, key: str) -> str {
+    let .Some(value) = node.attrs.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn attr_or_empty(node: AstNode, key: str) -> std.json.Value {
+    let .Some(value) = node.attrs.get_view(key) else { return text_value("") }
+    value.to_owned()
+}
+
+priv fn attr_py_str(node: AstNode, key: str) -> str fails { Fail } {
+    let .Some(value) = node.attrs.get_view(key) else { return "" }
+    py_str(value)?
+}
+
+priv fn expect_str(map: std.json.Value, key: str) -> str fails { Fail } {
+    let .Some(value) = map.get_view(key) else { fail rejected("invalid_request_field") }
+    let .Some(text) = value.as_str() else { fail rejected("invalid_request_field") }
+    text
+}
+
+priv fn parse_char_map(root: std.json.Value, key: str, value_is_digit: bool) -> std.BTreeMap<u32, str> fails { Fail } {
+    let .Some(.Object { keys, values }) = root.get_view(key) else { fail rejected("invalid_char_table") }
+    let out = std.BTreeMap.new<u32, str>()
+    for i in 0..keys.len() {
+        if keys.get(i).is_empty() { fail rejected("invalid_char_table") }
+        let decoded = std.text.decode_char(keys.get(i), 0)
+        if decoded.len != keys.get(i).len() { fail rejected("invalid_char_table") }
+        let .Some(text) = values.get(i).as_str() else { fail rejected("invalid_char_table") }
+        if value_is_digit && !(text.len() == 1 && std.text.is_ascii_digit(text.byte(0))) {
+            fail rejected("invalid_char_table")
+        }
+        let c: u32 = decoded.c
+        out.insert(c, move text)
+    }
+    out
+}
+
+priv fn parse_node(item: std.json.Value, count: u64) -> AstNode fails { Fail } {
+    if !item.is_object() { fail rejected("invalid_node") }
+    let kind = expect_str(item, "k")?
+    let origin_tag = expect_str(item, "t")?
+    let name = expect_str(item, "n")?
+    let .Some(attrs) = item.get_view("a") else { fail rejected("invalid_node_attrs") }
+    if !attrs.is_object() { fail rejected("invalid_node_attrs") }
+    let raw_expression: std.json.Value = .Null
+    if item.get_view("re") is .Some(raw) { raw_expression = raw.to_owned() }
+    let .Some(.List { items }) = item.get_view("c") else { fail rejected("invalid_node_children") }
+    let children: Vec<u64> = []
+    for i in 0..items.len() {
+        let .Some(index) = items.get(i).as_u64() else { fail rejected("invalid_child_index") }
+        if index >= count { fail rejected("invalid_child_index") }
+        children.push(index)
+    }
+    AstNode { kind, origin_tag, name, attrs: attrs.to_owned(), raw_expression, children }
+}
+
+priv fn walk(nodes: Vec<AstNode>, mut work: Work) -> Vec<u64> fails { Fail } {
+    let order: Vec<u64> = []
+    let visited: Vec<bool> = [false for i in 0..nodes.len()]
+    let stack: Vec<Visit> = [Visit { index: 0, depth: 1 }]
+    while (try stack.pop()).ok() is .Some(visit) {
+        tick(mut work)?
+        if visit.depth > MAX_AST_DEPTH { fail rejected("ast_depth_limit") }
+        if visited[visit.index] { fail rejected("ast_cycle") }
+        visited[visit.index] = true
+        order.push(visit.index)
+        let count = nodes[visit.index].children.len()
+        for i in 0..count {
+            stack.push(Visit { index: nodes[visit.index].children[count - 1 - i], depth: visit.depth + 1 })
+        }
+    }
+    order
+}
+
+priv fn parse_index(key: str) -> Option<u64> {
+    let from: u64 = if key.starts_with("+") { 1 } else { 0 }
+    if from == key.len() { return .None }
+    let out: u64 = 0
+    for i in from..key.len() {
+        let c = key.byte(i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        let digit = (c - '0').to_u64()
+        if out > (std.u64.MAX - digit) / 10 { return .None }
+        out = out * 10 + digit
+    }
+    .Some(out)
+}
+
+priv fn parse_lowered(root: std.json.Value, count: u64, mut work: Work) -> std.BTreeMap<u64, Option<Expr>> fails { Fail } {
+    let .Some(.Object { keys, values }) = root.get_view("lowered") else { fail rejected("missing_lowered") }
+    let out = std.BTreeMap.new<u64, Option<Expr>>()
+    let total: u64 = 0
+    for i in 0..keys.len() {
+        tick(mut work)?
+        let .Some(index) = parse_index(keys.get(i)) else { fail rejected("invalid_lowered_key") }
+        if index >= count { fail rejected("invalid_lowered_key") }
+        if values.get(i).is_null() {
+            out.insert(index, .None)
+        } else {
+            let expr = json_to_expr(values.get(i), mut work)?
+            total += validate_expression(expr)?
+            if total > MAX_MODEL_VISITS { fail dax_error("model_limit") }
+            out.insert(index, .Some(move expr))
+        }
+    }
+    out
+}
+
+priv fn parse_request(root: std.json.Value, mut work: Work) -> Request fails { Fail } {
+    if !root.is_object() { fail rejected("request_must_be_object") }
+    let protocol = root.get_view("protocol")
+    if !(protocol is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let model_schema_version = expect_str(root, "model_schema_version")?
+    let root_name = expect_str(root, "root_name")?
+    let fold = parse_char_map(root, "fold", false)?
+    let lowercase = parse_char_map(root, "lower", false)?
+    let escapes = parse_char_map(root, "escapes", false)?
+    let digit_map = parse_char_map(root, "digits", true)?
+    let .Some(.List { items }) = root.get_view("nodes") else { fail rejected("missing_nodes") }
+    let count = items.len()
+    if count == 0 || count > MAX_AST_NODES { fail rejected("node_budget") }
+    let nodes: Vec<AstNode> = []
+    for i in 0..count {
+        tick(mut work)?
+        nodes.push(parse_node(items.get(i), count)?)
+    }
+    let walk_order = walk(nodes, mut work)?
+    let lowered = parse_lowered(root, count, mut work)?
+    Request {
+        model_schema_version, root_name, nodes, walk_order, lowered,
+        tables: Tables { fold, lower: lowercase, escapes, digits: digit_map },
+    }
+}

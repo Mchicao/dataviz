@@ -1,0 +1,353 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const ASIDE: str = "aside"
+
+priv enum Wrap {
+    YearToDate { date: Node }
+    Layers { layers: Vec<Node> }
+}
+
+priv fn filter_order(kind: str) -> u64 {
+    match kind {
+        "kept" => 0,
+        "replacing" => 1,
+        "selected_rows" => 2,
+        "reset_rows" => 3,
+        "cleared" => 4,
+        "restored" => 5,
+        "ALL" => 6,
+        "ALLSELECTED" => 7,
+        _ => 8,
+    }
+}
+
+priv fn entity_of(node: Node) -> str fails { Fail } {
+    if node.name.is_empty() { fail .Unsupported }
+    node.name.clone()
+}
+
+priv fn free_fields(node: Node) -> Vec<Node> {
+    let found: Vec<Node> = []
+    outer_free_fields(node, mut found)
+    found
+}
+
+priv fn columns(filter: Node) -> Vec<Node> {
+    if filter.kind == "cleared" || filter.kind == "restored" { return filter.children.clone() }
+    if filter.children.is_empty() { return [] }
+    free_fields(unwrap_outer(filter.children[0]))
+}
+
+priv fn owned(filter: Node, entity: str) -> bool {
+    for field in columns(filter) { if field.entity == entity { return true } }
+    false
+}
+
+priv fn is_scalar(node: Node) -> bool {
+    match node.kind {
+        "unary" | "binary" | "conditional" | "func" => true,
+        "modify" => match node.name {
+            "multiple_round" | "fixed_text" | "total" | "largest" | "smallest" | "mean" | "rank_listed" | "unavailable" => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn context_bound(node: Node) -> bool {
+    match node.kind {
+        "agg" | "measure_ref" => return true,
+        "captured" => return false,
+        "modify" => {
+            if node.name == "row_value" { return false }
+            if node.name != OUTER && !is_scalar(node) { return true }
+        }
+        _ => {}
+    }
+    for child in node.children { if context_bound(child) { return true } }
+    false
+}
+
+priv fn depends(filter: Node) -> bool {
+    match filter.kind {
+        "prior_rows" => true,
+        "cleared" | "restored" => false,
+        _ => filter.children.len() > 0 && context_bound(filter.children[0]),
+    }
+}
+
+priv fn row_entity(predicate: Node) -> str fails { Fail } {
+    let fields = free_fields(unwrap_outer(predicate))
+    if fields.is_empty() { fail .Unsupported }
+    let entity = fields[0].entity.clone()
+    if !is_predicate(predicate) || !supported_scope(predicate, .Some(entity.clone())) { fail .Unsupported }
+    entity
+}
+
+priv fn kept(move filter: Node) -> Node fails { Fail } {
+    match filter.kind {
+        "table" | "filtered_table" | "filtered_values" => return filter,
+        _ => {}
+    }
+    let predicate = if filter.kind == "replacing" { child(filter, 0)? } else { filter }
+    let entity = row_entity(predicate)?
+    named("kept", entity, [predicate])?
+}
+
+priv fn filtered_columns(table: Node, move predicate: Node) -> Node fails { Fail } {
+    let entity = row_entity(predicate)?
+    let replacing = named("replacing", "", [predicate.clone()])?
+    let used = columns(replacing)
+    if table.children.len() != used.len() { fail .Unsupported }
+    for field in table.children { if !holds(used, field) { fail .Unsupported } }
+    if table.kind == "cleared" { return replacing }
+    let field = child(table, 0)?
+    let rows = named("filtered_values", entity, [predicate, field])?
+    rows.distinct = table.distinct
+    rows
+}
+
+priv fn filtered(table: Node, move predicate: Node) -> Node fails { Fail } {
+    if table.kind == "cleared" || table.kind == "values" { return filtered_columns(table, move predicate)? }
+    let entity = entity_of(table)?
+    if table.kind == "ALL" {
+        match move earlier_in_partition(entity, predicate) {
+            .Some(fields) => {
+                let shown: Vec<Node> = []
+                for field in move fields { shown.push(fresh(move field)?) }
+                return named("prior_rows", entity, move shown)?
+            }
+            .None => {}
+        }
+    }
+    if row_entity(predicate)? != entity { fail .Unsupported }
+    match table.kind {
+        "ALL" => named("reset_rows", entity, [predicate])?,
+        "ALLSELECTED" => named("selected_rows", entity, [predicate])?,
+        "table" => named("filtered_table", entity, [predicate])?,
+        "filtered_table" => named("filtered_table", entity, [and_filter(child(table, 0)?, move predicate)?])?,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn bare(node: Node) -> Node {
+    if node.kind == "func" && node.name == "coalesce" { return unwrap_outer(node.children[0]) }
+    unwrap_outer(node)
+}
+
+priv fn earlier_in_partition(entity: str, predicate: Node) -> Option<Vec<Node>> {
+    if predicate.op != "or" || predicate.children.len() != 2 { return .None }
+    let both = predicate.children[1].clone()
+    if both.op != "and" || both.children.len() != 2 { return .None }
+    let same_part = both.children[0].clone()
+    let earlier = both.children[1].clone()
+    if same_part.op != "eq" || earlier.op != "lt" || same_part.children.len() != 2 || earlier.children.len() != 2 { return .None }
+    let .Some(missing) = blank_tested(predicate.children[0]) else { return .None }
+    let tested = unwrap_outer(missing)
+    let partition = bare(same_part.children[0])
+    let selected = bare(same_part.children[1])
+    let order = bare(earlier.children[0])
+    let minimum = bare(earlier.children[1])
+    if !is_field(partition) || !is_field(order) || partition.entity != entity || order.entity != entity { return .None }
+    if !same(tested, selected) || selected.name != "selected_value" || selected.children.len() < 2 { return .None }
+    if !same(selected.children[0], partition) || !is_blank(selected.children[1]) { return .None }
+    if minimum.name != "min" || minimum.children.len() != 1 || !same(minimum.children[0], order) { return .None }
+    .Some([partition, order])
+}
+
+priv fn dependent_clash(inner: Node, outer: Node) -> bool {
+    let first = inner.kind.clone()
+    let second = outer.kind.clone()
+    let everything = inner.name.is_empty()
+    match first {
+        "replacing" | "cleared" => second != "reset_rows" && second != "replacing" && second != "kept",
+        "kept" | "restored" => {
+            if second == "replacing" || second == "kept" { return false }
+            if first == "kept" && second == "reset_rows" { return outer.op.is_empty() || owned(inner, outer.name) }
+            true
+        }
+        "ALL" | "ALLSELECTED" => match second {
+            "reset_rows" => everything || inner.name == outer.name,
+            "replacing" | "kept" => everything || owned(outer, inner.name),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+priv fn clash(inner: Node, outer: Node) -> bool {
+    let given = columns(outer)
+    let shared = false
+    for field in columns(inner) { shared = shared || holds(given, field) }
+    let first = inner.kind.clone()
+    let second = outer.kind.clone()
+    let ordered = (first == "kept" && second == "kept") || ((first == "kept" || first == "replacing") && second == "cleared")
+    if shared && !ordered { return true }
+    if depends(outer) { return dependent_clash(inner, outer) }
+    if first == "selected_rows" || second == "selected_rows" { return true }
+    match first {
+        "reset_rows" => second == "reset_rows" || second == "restored",
+        "kept" => second == "reset_rows",
+        "cleared" | "ALL" | "ALLSELECTED" => second == "ALLSELECTED",
+        "restored" => second == "ALLSELECTED" || second == "ALL",
+        _ => false,
+    }
+}
+
+priv fn combined(move dependent: Vec<Node>) -> Option<Node> fails { Fail } {
+    if dependent.is_empty() { return .None }
+    let outer = dependent[0].clone()
+    for i in 1..dependent.len() {
+        if outer.kind != "replacing" || dependent[i].kind != "replacing" { fail .Unsupported }
+        let both = binary("and", child(outer, 0)?, child(dependent[i], 0)?)?
+        outer = named("replacing", "", [both])?
+    }
+    .Some(outer)
+}
+
+priv fn covers_all(layer: Node, used: Vec<Node>) -> bool {
+    if layer.kind != "ALL" { return false }
+    for field in used { if field.entity != layer.name { return false } }
+    true
+}
+
+priv fn clears_only(layer: Node, used: Vec<Node>) -> bool {
+    if layer.kind != "cleared" { return false }
+    for field in layer.children { if !holds(used, field) { return false } }
+    true
+}
+
+priv fn clears_entity(layer: Node, entity: str) -> bool {
+    if layer.kind != "cleared" { return false }
+    for field in layer.children { if field.entity != entity { return false } }
+    true
+}
+
+priv fn settled_layers(mut layers: Vec<Node>, move given: Node) -> Node fails { Fail } {
+    let outer = move given
+    let used = columns(outer)
+    if outer.kind == "replacing" {
+        for layer in layers {
+            if covers_all(layer, used) {
+                let guard = child(outer, 0)?
+                outer = named("reset_rows", entity_of(layer)?, [guard])?
+                break
+            }
+        }
+    }
+    let kept: Vec<Node> = []
+    for layer in layers {
+        let dropped = match outer.kind {
+            "replacing" => clears_only(layer, used),
+            "reset_rows" => clears_entity(layer, outer.name) || covers_all(layer, used),
+            _ => false,
+        }
+        if dropped { continue }
+        let copy = layer.clone()
+        if copy.kind == "ALL" || copy.kind == "ALLSELECTED" { copy.op = ASIDE.clone() }
+        kept.push(copy)
+    }
+    layers = kept
+    outer
+}
+
+priv fn is_row_filter(filter: Node) -> bool {
+    filter.kind == "filtered_table" || filter.kind == "filtered_values" || filter.kind == "prior_rows"
+}
+
+priv fn layered(move filters: Vec<Node>) -> Vec<Node> fails { Fail } {
+    let given: Vec<Node> = []
+    let rows = false
+    for filter in move filters {
+        if is_row_filter(filter) || filter_order(filter.kind) < 8 {
+            rows = rows || is_row_filter(filter)
+            given.push(filter)
+        } else {
+            row_entity(filter)?
+            given.push(named("replacing", "", [filter])?)
+        }
+    }
+    if given.len() < 2 { return given }
+    if rows {
+        for filter in given {
+            if (!is_row_filter(filter) && filter.kind != "kept") || depends(filter) { fail .Unsupported }
+        }
+        return given
+    }
+    let dependent: Vec<Node> = []
+    let layers: Vec<Node> = []
+    for filter in move given { if depends(filter) { dependent.push(filter) } else { layers.push(filter) } }
+    match move combined(move dependent)? {
+        .Some(found) => {
+            let outer = settled_layers(mut layers, move found)?
+            layers.sort_by { a, b => filter_order(a.kind).cmp(filter_order(b.kind)) }
+            layers.push(outer)
+        }
+        .None => layers.sort_by { a, b => filter_order(a.kind).cmp(filter_order(b.kind)) },
+    }
+    for i in 0..layers.len() {
+        for k in 0..i { if clash(layers[k], layers[i]) { fail .Unsupported } }
+    }
+    layers
+}
+
+priv fn applied(move body: Node, filter: Node) -> Node fails { Fail } {
+    let modifier = match filter.kind {
+        "kept" | "filtered_table" | "filtered_values" => return filter_aggregate(move body, filter)?,
+        "reset_rows" => "reset_filter",
+        "selected_rows" => "selected_filter",
+        "replacing" => "replace_filter",
+        "cleared" | "ALL" => "remove_filter",
+        "restored" => "restore_filter",
+        "ALLSELECTED" => "all_selected",
+        "prior_rows" if body.kind == "agg" && body.entity == filter.name && body.children.len() == 1 => "prior_in_partition",
+        _ => fail .Unsupported,
+    }
+    let args: Vec<Node> = [body]
+    for part in filter.children { args.push(fresh(unwrap_outer(part))?) }
+    shaped(modifier, filter.name, filter.op, move args)?
+}
+
+priv fn filter_aggregate(move body: Node, filter: Node) -> Node fails { Fail } {
+    let entity = entity_of(filter)?
+    if filter.children.is_empty() { fail .Unsupported }
+    let guard = fresh(unwrap_outer(filter.children[0]))?
+    if body.kind != "agg" || body.entity != entity || calculated(filter.children[0]) {
+        return modified("add_filter", entity, [body, guard])?
+    }
+    let operand = child(body, 0)?
+    if body.children.len() > 1 { guard = and_filter(move guard, child(body, 1)?)? }
+    aggregate(body.name, entity, [operand, guard])?
+}
+
+priv fn wrapped(move leaf: Node, wrap: Wrap) -> Node fails { Fail } {
+    match wrap {
+        .YearToDate(date) => modified("year_to_date", "", [leaf, date.clone()])?,
+        .Layers(layers) => {
+            let out = move leaf
+            for layer in layers { out = applied(move out, layer)? }
+            out
+        }
+    }
+}
+
+priv fn enclosed(move body: Node, wrap: Wrap) -> Node fails { Fail } {
+    if !captures(body) { return wrapped(move body, wrap)? }
+    if body.kind == "captured" {
+        let levels = captured_levels(body)?
+        return captured(child(body, 0)?, if levels > 0 { levels - 1 } else { 0 })?
+    }
+    if !is_scalar(body) { fail .Unsupported }
+    let args: Vec<Node> = []
+    for i in 0..body.children.len() {
+        let part = child(body, i)?
+        if is_literal(part) { args.push(part) } else { args.push(enclosed(move part, wrap)?) }
+    }
+    nullable(node(body.kind, .Null, body.data_type, body.name, "", body.op, move args)?)
+}
+
+priv fn calculate(move body: Node, move filters: Vec<Node>) -> Node fails { Fail } {
+    if !measure(body) { fail .Unsupported }
+    let layers = layered(move filters)?
+    enclosed(move body, Wrap.Layers(layers))?
+}

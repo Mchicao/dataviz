@@ -10,11 +10,12 @@ import type {
   VisualLayoutSpec,
   VisualOperation,
 } from './types';
-import { customVisualOpsCostWarnings } from '../visuals/custom/spec';
+import { customVisualOpsCostWarnings } from '../visuals/custom/costWarnings';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
 import { addVisual, previewVisualOperations, updateVisual } from './visualOperations';
 import { jsonEqual } from './jsonEqual';
 import { getHeadVersion } from './versioning';
+import { tr } from '../uiText';
 
 const COMBINED_CUSTOM_SPEC: CustomVisualSpec = {
   layers: [
@@ -35,8 +36,8 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
   const visualOps: VisualOperation[] = [];
   const rationale: string[] = [];
   const warnings = [
-    'Las instrucciones disponibles usan el modelo de ventas de muestra; revisa que sus campos existan en tu proyecto.',
-    'Nada se publica al aplicar la propuesta: se guarda una versión del borrador. Publicar requiere una solicitud y aprobación aparte.',
+    tr('Las instrucciones disponibles usan el modelo de ventas de muestra; revisa que sus campos existan en tu proyecto.', 'The available instructions use the sample sales model; check that its fields exist in your project.'),
+    tr('Nada se publica al aplicar la propuesta: se guarda una versión del borrador. Publicar requiere una solicitud y aprobación aparte.', 'Applying the proposal publishes nothing: it saves a draft version. Publishing needs a separate request and approval.'),
   ];
 
   if (contains(normalized, ['ejecutiv', 'executive', 'resumen', 'overview', 'direccion'])) {
@@ -51,22 +52,22 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
       if (!jsonEqual(aligned, existingSalesCard)) {
         visualOps.push(updateVisual(aligned));
       }
-      rationale.push(`Reutiliza el KPI existente «${existingSalesCard.title}» en lugar de duplicarlo.`);
+      rationale.push(tr(`Reutiliza el KPI existente «${existingSalesCard.title}» en lugar de duplicarlo.`, `Reuses the existing KPI “${existingSalesCard.title}” instead of duplicating it.`));
     } else {
       addIfMissing(head.presentation, visualOps, createVisual('card', 0, {
-        data_roles: { value: 'measure:Sales' }, geometry: { height: 164, width: 360, x: 24, y: 24 }, id: 'agent-sales-kpi', name: 'KPI Ventas', title: 'Ventas totales',
+        data_roles: { value: 'measure:Sales' }, geometry: { height: 164, width: 360, x: 24, y: 24 }, id: 'agent-sales-kpi', name: 'KPI Ventas', title: tr('Ventas totales', 'Total sales'),
       }));
     }
     addIfMissing(head.presentation, visualOps, createVisual('card', 1, {
-      data_roles: { value: 'measure:Profit' }, geometry: { height: 164, width: 360, x: 404, y: 24 }, id: 'agent-profit-kpi', name: 'KPI Utilidad', title: 'Utilidad',
+      data_roles: { value: 'measure:Profit' }, geometry: { height: 164, width: 360, x: 404, y: 24 }, id: 'agent-profit-kpi', name: 'KPI Utilidad', title: tr('Utilidad', 'Profit'),
     }));
     addIfMissing(head.presentation, visualOps, createVisual('line', 2, {
-      data_roles: { category: 'field:OrderDate', value: 'measure:Sales' }, geometry: { height: 280, width: 740, x: 24, y: 212 }, id: 'agent-sales-trend', name: 'Tendencia de ventas', title: 'Ventas por mes',
+      data_roles: { category: 'field:OrderDate', value: 'measure:Sales' }, geometry: { height: 280, width: 740, x: 24, y: 212 }, id: 'agent-sales-trend', name: 'Tendencia de ventas', title: tr('Ventas por mes', 'Sales by month'),
     }));
     addIfMissing(head.presentation, visualOps, createVisual('bar', 3, {
-      data_roles: { category: 'field:Region', value: 'measure:Sales' }, geometry: { height: 468, width: 392, x: 784, y: 24 }, id: 'agent-region-bars', name: 'Ventas por región', title: 'Ventas por región',
+      data_roles: { category: 'field:Region', value: 'measure:Sales' }, geometry: { height: 468, width: 392, x: 784, y: 24 }, id: 'agent-region-bars', name: 'Ventas por región', title: tr('Ventas por región', 'Sales by region'),
     }));
-    rationale.push('Prioriza dos KPI, una tendencia temporal y una comparación regional.');
+    rationale.push(tr('Prioriza dos KPI, una tendencia temporal y una comparación regional.', 'Prioritizes two KPIs, a trend over time and a regional comparison.'));
   } else if (contains(normalized, ['custom', 'personaliza', 'combina', 'superp'])) {
     addIfMissing(head.presentation, visualOps, createVisual('custom_visual', head.presentation.visuals.length, {
       custom_spec: COMBINED_CUSTOM_SPEC,
@@ -74,35 +75,35 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
       geometry: { height: 320, width: 752, x: 24, y: 24 },
       id: nextId(head.presentation, 'custom'),
       name: 'Combinado ventas y utilidad',
-      title: 'Ventas y utilidad por región',
+      title: tr('Ventas y utilidad por región', 'Sales and profit by region'),
     }));
-    rationale.push('Combina barras de ventas y línea de utilidad por región en un único visual declarativo con capas.');
+    rationale.push(tr('Combina barras de ventas y línea de utilidad por región en un único visual declarativo con capas.', 'Combines sales bars and a profit line by region in a single layered visual.'));
   } else if (contains(normalized, ['tendencia', 'trend', 'tiempo', 'mensual', 'linea'])) {
     visualOps.push(addVisual(createVisual('line', head.presentation.visuals.length, {
       data_roles: { category: 'field:OrderDate', value: 'measure:Sales' },
       id: nextId(head.presentation, 'trend'),
       name: 'Tendencia de ventas',
-      title: 'Evolución mensual de ventas',
+      title: tr('Evolución mensual de ventas', 'Monthly sales trend'),
     })));
-    rationale.push('Una línea mantiene el orden temporal y hace visible la dirección del cambio.');
+    rationale.push(tr('Una línea mantiene el orden temporal y hace visible la dirección del cambio.', 'A line keeps the time order and makes the direction of change visible.'));
   } else if (contains(normalized, ['region', 'compar', 'barra', 'bar'])) {
     visualOps.push(addVisual(createVisual('bar', head.presentation.visuals.length, {
       data_roles: { category: 'field:Region', value: 'measure:Sales' },
       id: nextId(head.presentation, 'regions'),
       name: 'Comparación regional',
-      title: 'Ventas por región',
+      title: tr('Ventas por región', 'Sales by region'),
     })));
-    rationale.push('Las barras facilitan comparar magnitudes entre categorías discretas.');
+    rationale.push(tr('Las barras facilitan comparar magnitudes entre categorías discretas.', 'Bars make it easy to compare values between categories.'));
   } else if (contains(normalized, ['margen', 'margin'])) {
     if (!head.model.metrics.some((metric) => metric.name === 'ProfitMargin')) {
       const metric: Metric = {
         data_type: 'decimal',
-        description: 'Utilidad dividida por ventas.',
+        description: tr('Utilidad dividida por ventas.', 'Profit divided by sales.'),
         expression: {
           children: [
             { kind: 'measure_ref', name: 'Profit' },
             { kind: 'measure_ref', name: 'Sales' },
-          ], kind: 'binary', op: '/',
+          ], kind: 'binary', op: 'div',
         },
         format_string: '0.0%',
         name: 'ProfitMargin',
@@ -113,20 +114,20 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
       data_roles: { value: 'measure:ProfitMargin' },
       id: nextId(head.presentation, 'margin'),
       name: 'KPI Margen',
-      title: 'Margen de utilidad',
+      title: tr('Margen de utilidad', 'Profit margin'),
     })));
-    rationale.push('Crea una métrica explícita y la presenta como KPI revisable.');
+    rationale.push(tr('Crea una métrica explícita y la presenta como KPI revisable.', 'Creates an explicit metric and shows it as a KPI you can review.'));
   } else if (contains(normalized, ['filtro', 'filter'])) {
     if (!head.model.filters.some((filter) => filter.name === 'RegionFilter')) {
       semanticOps.push(addFilter({
-        description: 'Filtro regional propuesto por el asistente.',
+        description: tr('Filtro regional propuesto por el asistente.', 'Regional filter proposed by the assistant.'),
         name: 'RegionFilter',
         operator: 'in',
         target: { entity: 'sales', kind: 'field_ref', name: 'Region' },
         values: ['Norte', 'Centro', 'Sur', 'Oriente'],
       }));
     }
-    rationale.push('Añade un filtro semántico allowlisted sin generar SQL libre.');
+    rationale.push(tr('Añade un filtro semántico allowlisted sin generar SQL libre.', 'Adds an allowed model filter without generating free SQL.'));
   } else if (contains(normalized, ['orden', 'layout', 'aline', 'limpi', 'simplif'])) {
     head.presentation.visuals.forEach((visual, index) => {
       visualOps.push(updateVisual({
@@ -139,7 +140,7 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
         },
       }));
     });
-    rationale.push('Alinea el contenido en una retícula de dos columnas sin borrar visuales.');
+    rationale.push(tr('Alinea el contenido en una retícula de dos columnas sin borrar visuales.', 'Aligns the content in a two-column grid without deleting visuals.'));
   } else if (contains(normalized, ['color', 'accesib', 'contraste', 'marca'])) {
     head.presentation.visuals.forEach((visual) => {
       visualOps.push(updateVisual({
@@ -152,11 +153,11 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
         },
       }));
     });
-    rationale.push('Propone una paleta contenida con contraste alto para texto y selección.');
+    rationale.push(tr('Propone una paleta contenida con contraste alto para texto y selección.', 'Proposes a restrained palette with high contrast for text and selection.'));
   } else {
     rationale.push(/\b(hola|hello|hi|buenos dias|buenas tardes|buenas noches)\b/.test(normalized)
-      ? '¡Hola! Puedo proponer un resumen ejecutivo, una tendencia de ventas o una comparación por región. Elige un ejemplo o escribe una de esas instrucciones. No he cambiado tu dashboard.'
-      : 'No reconozco una instrucción de edición en ese mensaje. Prueba con uno de los ejemplos disponibles. No he cambiado tu dashboard.');
+      ? tr('¡Hola! Puedo proponer un resumen ejecutivo, una tendencia de ventas o una comparación por región. Elige un ejemplo o escribe una de esas instrucciones. No he cambiado tu dashboard.', 'Hello! I can propose an executive summary, a sales trend or a comparison by region. Choose an example or type one of those instructions. I have not changed your dashboard.')
+      : tr('No reconozco una instrucción de edición en ese mensaje. Prueba con uno de los ejemplos disponibles. No he cambiado tu dashboard.', 'I do not recognize an editing instruction in that message. Try one of the available examples. I have not changed your dashboard.'));
   }
 
   warnings.push(...referenceWarnings(head.model, semanticOps, visualOps), ...customVisualOpsCostWarnings(visualOps));
@@ -169,7 +170,7 @@ export function planAgentProposal(document: Document, prompt: string): AgentProp
     semantic_ops: semanticOps,
     summary: semanticOps.length || visualOps.length
       ? proposalSummary(semanticOps.length, visualChanges)
-      : rationale.join(' ') || 'No hay cambios pendientes para esa instrucción.',
+      : rationale.join(' ') || tr('No hay cambios pendientes para esa instrucción.', 'There are no pending changes for that instruction.'),
     visual_changes: visualChanges,
     visual_ops: visualOps,
     warnings,
@@ -184,7 +185,7 @@ function planDatasetProposal(document: Document, prompt: string, normalized: str
   const category = fields.find((field) => field.data_type === 'string')?.name;
   const date = fields.find((field) => field.data_type === 'date' || field.data_type === 'datetime')?.name;
   const operations: VisualOperation[] = [];
-  let summary = 'Puedo proponer una tendencia, comparar categorías, mejorar el contraste u ordenar los visuales. Los cambios requieren tu aprobación.';
+  let summary = tr('Puedo proponer una tendencia, comparar categorías, mejorar el contraste u ordenar los visuales. Los cambios requieren tu aprobación.', 'I can propose a trend, compare categories, improve the contrast or tidy the visuals. Changes need your approval.');
   if (contains(normalized, ['orden', 'layout', 'aline', 'simplif'])) {
     const rows = Math.max(1, Math.ceil(head.presentation.visuals.length / 2));
     const width = (head.presentation.canvas.width - 72) / 2;
@@ -194,22 +195,22 @@ function planDatasetProposal(document: Document, prompt: string, normalized: str
         ...visual, geometry: { x: 24 + index % 2 * (width + 24),
           y: 24 + Math.floor(index / 2) * (height + 24), width, height },
       })));
-      summary = 'Propongo ordenar los visuales dentro del canvas.';
-    } else {summary = 'Hay demasiados visuales para ordenarlos con un tamaño legible. Elimina algunos o usa otra página.';}
+      summary = tr('Propongo ordenar los visuales dentro del lienzo.', 'I propose tidying the visuals on the canvas.');
+    } else {summary = tr('Hay demasiados visuales para ordenarlos con un tamaño legible. Elimina algunos o usa otra página.', 'There are too many visuals to arrange at a readable size. Delete some or use another page.');}
   } else if (contains(normalized, ['color', 'contraste', 'accesib'])) {
     head.presentation.visuals.forEach((visual) => operations.push(updateVisual({ ...visual,
       format_settings: { ...visual.format_settings, accent_color: '#0b6bcb', background_color: '#ffffff', text_color: '#102a43' },
     })));
-    summary = 'Propongo mejorar el contraste de los visuales.';
+    summary = tr('Propongo mejorar el contraste de los visuales.', 'I propose improving the contrast of the visuals.');
   } else if (metricRef && contains(normalized, ['tendencia', 'trend', 'compar', 'barra', 'bar'])) {
     const trend = contains(normalized, ['tendencia', 'trend']);
     const field = trend ? date : category;
     const existing = head.presentation.visuals.find((visual) => visual.kind === (trend ? 'line' : 'bar'));
     if (field && existing) {
       operations.push(updateVisual({ ...existing, data_roles: { category: `field:${field}`, value: metricRef },
-        title: `${metricRef.slice('measure:'.length).replace(/^Sum_/, '')} por ${field}` }));
-      summary = 'Propongo actualizar el gráfico con campos y métricas del documento.';
-    } else {summary = 'Agrega un gráfico y los campos necesarios desde el inspector para poder proponer esta edición.';}
+        title: tr(`${metricRef.slice('measure:'.length).replace(/^Sum_/, '')} por ${field}`, `${metricRef.slice('measure:'.length).replace(/^Sum_/, '')} by ${field}`) }));
+      summary = tr('Propongo actualizar el gráfico con campos y métricas del documento.', 'I propose updating the chart with fields and metrics from the document.');
+    } else {summary = tr('Agrega un gráfico y los campos necesarios desde el inspector para poder proponer esta edición.', 'Add a chart and the fields it needs from the inspector so I can propose this edit.');}
   }
   const visualOps = operations.filter((operation) => !jsonEqual(
     head.presentation.visuals.find((visual) => visual.id === operation.visual_id), operation.payload,
@@ -217,7 +218,7 @@ function planDatasetProposal(document: Document, prompt: string, normalized: str
   return { base_version: head.number, prompt, proposal_id: `proposal-v${head.number}-${hash(normalized)}`,
     rationale: [summary], semantic_ops: [], summary, visual_ops: visualOps,
     visual_changes: previewVisualOperations(head.presentation, visualOps),
-    warnings: ['Reglas locales: no se consultó un modelo de IA.', 'Aplicar guarda un borrador; no publica.'] };
+    warnings: [tr('Reglas locales: no se consultó un modelo de IA.', 'Local rules: no AI model was used.'), tr('Aplicar guarda un borrador; no publica.', 'Applying saves a draft; it does not publish.')] };
 }
 
 function addIfMissing(
@@ -276,7 +277,7 @@ function referenceWarnings(
     }
   }
   return [...unresolved].map((reference) => (
-    `No se pudo resolver ${reference} en el modelo actual; el visual puede quedar sin datos.`
+    tr(`No se pudo resolver ${reference} en el modelo actual; el visual puede quedar sin datos.`, `${reference} was not found in the current model; the visual may have no data.`)
   ));
 }
 
@@ -288,7 +289,7 @@ function proposalSummary(semanticCount: number, changes: AgentProposal['visual_c
   const added = changes.filter((change) => change.kind === 'added').length;
   const changed = changes.filter((change) => change.kind === 'changed').length;
   const removed = changes.filter((change) => change.kind === 'removed').length;
-  return `${added} visual(es) nuevo(s), ${changed} ajustado(s), ${removed} eliminado(s) y ${semanticCount} cambio(s) semántico(s).`;
+  return tr(`${added} visual(es) nuevo(s), ${changed} ajustado(s), ${removed} eliminado(s) y ${semanticCount} cambio(s) semántico(s).`, `${added} new, ${changed} adjusted and ${removed} deleted visual(s), and ${semanticCount} model change(s).`);
 }
 
 function hash(value: string): string {

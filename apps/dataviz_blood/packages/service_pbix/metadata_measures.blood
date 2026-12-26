@@ -1,0 +1,146 @@
+namespace dv.service_pbix
+
+priv const DEPENDENCY_ERROR: str = "measure_state_dependency_error"
+priv const CALCULATION_GROUP: str = "measure_calculation_group"
+
+priv struct MeasureIndex {
+    names: std.BTreeSet<str>
+    locations: std.BTreeMap<str, (u64, u64)>
+    expressions: std.BTreeMap<str, str>
+    invalid: std.BTreeMap<str, str>
+}
+
+priv fn loose_text(value: bsqlite.OwnedVal) -> Option<str> {
+    match value {
+        .Text(bytes) => try { .Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { _ => .None }
+        _ => .None
+    }
+}
+
+priv fn folded_columns(tables: Vec<TableRecord>) -> std.BTreeSet<(str, str)> {
+    let out = std.BTreeSet.new<(str, str)>()
+    for table in tables {
+        let owner = dv.pycompat.casefold(table.name)
+        for column in table.columns { let _ = out.insert((owner.clone(), dv.pycompat.casefold(column.name))) }
+    }
+    out
+}
+
+priv fn hidden_flag(value: bsqlite.OwnedVal) -> Option<bool> {
+    match value {
+        .Null | .Int(0) => .Some(false)
+        .Int(1) => .Some(true)
+        _ => .None
+    }
+}
+
+priv fn invalid_metadata_reason(expression: Option<str>, format: Option<str>, hidden: Option<bool>) -> Option<str> {
+    if !is_nonempty_text(expression ?? "") { return .Some("measure_invalid_expression") }
+    let .Some(pattern) = format else { return .Some("measure_invalid_format") }
+    if pattern.contains("\0") { return .Some("measure_invalid_format") }
+    if hidden.is_none() { return .Some("measure_invalid_metadata") }
+    .None
+}
+
+priv fn measure_record(rows: bsqlite.RowSet, row: u64, name: str) -> MeasureRecord fails { PbixModelError } {
+    let expression = loose_text(cell_value(rows, row, 2)?)
+    let format_value = cell_value(rows, row, 3)?
+    let format: Option<str> = if format_value is .Null { .Some("") } else { loose_text(format_value) }
+    let hidden = hidden_flag(cell_value(rows, row, 4)?)
+    let state = cell_value(rows, row, 5)?
+    let reason: Option<str> = match state {
+        .Int(1) => invalid_metadata_reason(expression, format, hidden)
+        .Int(other) => .Some(measure_state_reason(other))
+        _ => .Some("measure_state_other")
+    }
+    let text = if reason is .Some(why) { invalid_measure_expression(why)? } else { expression ?? "" }
+    let pattern = format ?? ""
+    MeasureRecord {
+        name: name.clone(), expression: text, format: if pattern.contains("\0") { "" } else { pattern }, hidden: hidden ?? false, invalid_reason: reason,
+    }
+}
+
+priv fn mark_dependents(mut index: MeasureIndex, columns: std.BTreeSet<(str, str)>) {
+    let queue = index.invalid.keys_cloned()
+    let dependents = std.BTreeMap.new<str, Vec<str>>()
+    for (name, expression) in index.expressions.entries_cloned() {
+        let .Some(references) = scan_dax_measure_references(expression, index.names, columns, .None) else {
+            index.invalid.insert(name.clone(), DEPENDENCY_ERROR.clone())
+            queue.push(name.clone())
+            continue
+        }
+        for target in references.to_vec_cloned() {
+            let listed = dependents.remove(target) ?? []
+            listed.push(name.clone())
+            dependents.insert(target.clone(), listed)
+        }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let names = dependents.remove(queue[at]) ?? []
+        at += 1
+        for name in names {
+            if index.invalid.contains(name) { continue }
+            index.invalid.insert(name.clone(), DEPENDENCY_ERROR.clone())
+            queue.push(name.clone())
+        }
+    }
+}
+
+priv fn touches(references: Option<std.BTreeSet<str>>, invalid_names: std.BTreeMap<str, str>) -> bool {
+    let .Some(names) = references else { return true }
+    for name in names.to_vec_cloned() {
+        if invalid_names.get_cloned(name) is .Some(reason) && reason != CALCULATION_GROUP { return true }
+    }
+    false
+}
+
+priv fn check_calculated_columns(tables: Vec<TableRecord>, index: MeasureIndex, columns: std.BTreeSet<(str, str)>) fails { PbixModelError } {
+    for table in tables {
+        let owner = dv.pycompat.casefold(table.name)
+        for column in table.columns {
+            if column.kind != .Some("calculated") { continue }
+            let references = scan_dax_measure_references(column.expression ?? "", index.names, columns, .Some(owner.clone()))
+            if touches(references, index.invalid) { fail PbixModelError.unsupported("column_state_error") }
+        }
+    }
+}
+
+priv fn read_measures(mut db: bsqlite.Database, mut tables: Vec<TableRecord>, by_id: std.BTreeMap<i64, u64>, groups: std.BTreeSet<str>) needs { std.sys.Fs } fails { PbixModelError } {
+    let columns = folded_columns(tables)
+    let index = MeasureIndex {
+        names: std.BTreeSet.new<str>(), locations: std.BTreeMap.new<str, (u64, u64)>(),
+        expressions: std.BTreeMap.new<str, str>(), invalid: std.BTreeMap.new<str, str>(),
+    }
+    let rows = query_rows(mut db, "SELECT TableID,Name,Expression,FormatString,IsHidden,State FROM Measure ORDER BY ID", [])?
+    for row in 0..rows.len() {
+        let table_id = cell_integer(rows, row, 0)? ?? fail sql_error()
+        let at = by_id.get_cloned(table_id) ?? fail invalid("measure_unknown_table")
+        let name = required_text(cell_text(rows, row, 1)?)?
+        let folded = dv.pycompat.casefold(name)
+        if index.names.contains(folded) || columns.contains((dv.pycompat.casefold(tables[at].name), folded.clone())) { fail invalid("duplicate_name") }
+        index.names.insert(folded.clone())
+        let measure = measure_record(rows, row, name)?
+        if measure.invalid_reason.is_none() && !groups.is_empty() && dax_references_table(measure.expression, groups) {
+            measure.expression = invalid_measure_expression(CALCULATION_GROUP)?
+            measure.invalid_reason = .Some(CALCULATION_GROUP.clone())
+        }
+        if measure.invalid_reason is .Some(reason) {
+            index.invalid.insert(folded.clone(), reason.clone())
+        } else {
+            index.expressions.insert(folded.clone(), measure.expression.clone())
+        }
+        index.locations.insert(folded, (at, tables[at].measures.len()))
+        tables[at].measures.push(measure)
+    }
+    if index.invalid.is_empty() { return }
+    mark_dependents(mut index, columns)
+    let marker = invalid_measure_expression(DEPENDENCY_ERROR)?
+    for name in index.expressions.keys_cloned() {
+        if !index.invalid.contains(name) { continue }
+        let .Some((table, position)) = index.locations.get_cloned(name) else { continue }
+        tables[table].measures[position].expression = marker.clone()
+        tables[table].measures[position].invalid_reason = .Some(DEPENDENCY_ERROR.clone())
+    }
+    check_calculated_columns(tables, index, columns)?
+}

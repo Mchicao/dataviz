@@ -1,0 +1,178 @@
+namespace dv.service_authoring
+
+priv const MAX_BATCH: u64 = 200
+priv const COST_BUDGETS: dv.semantic_authoring.CostBudgets = dv.semantic_authoring.CostBudgets {
+    render_unit_budget: dv.custom_visual.DEFAULT_RENDER_UNIT_BUDGET, query_cell_budget: dv.custom_visual.DEFAULT_QUERY_CELL_BUDGET,
+}
+
+pub struct Operations {
+    pub semantic_ops: Vec<dv.semantic_authoring.Operation>
+    pub presentation_ops: Vec<dv.semantic_authoring.PresentationOperation>
+    pub interaction_ops: Vec<dv.semantic_authoring.InteractionOperation>
+}
+
+priv fn validate_visual(visual: std.json.Value) fails { dv.service_core.ServiceError } {
+    let property = dv.custom_visual.CUSTOM_VISUAL_SPEC_PROPERTY
+    let spec = dv.semantic_authoring.member(dv.semantic_authoring.member(visual, "properties"), property)
+    if !is_text(dv.semantic_authoring.member(visual, "intent"), "custom_visual") {
+        if !spec.is_null() { fail rejected("$property requires intent custom_visual") }
+        return
+    }
+    let parsed_spec = dv.custom_visual.parse_spec(spec) catch { problem => fail rejected(problem.message()) }
+    let bindings = list_argument(dv.semantic_authoring.member(visual, "bindings"))?
+    for role in parsed_spec.roles.keys_cloned() {
+        let bound = false
+        for binding in bindings {
+            if is_text(dv.semantic_authoring.member(binding, "role"), role) { bound = true }
+        }
+        if !bound { fail rejected("every role used by the custom visual needs a binding") }
+    }
+}
+
+priv fn operation_group(args: std.json.Value, key: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let found = dv.semantic_authoring.member(args, key)
+    if dv.pycompat.truthy(found) { list_argument(found)? } else { [] }
+}
+
+priv fn refused_operation(key: str, index: u64, reason: str) -> dv.service_core.ServiceError { rejected("$key[$index]: $reason") }
+
+priv fn semantic_operations(group: Vec<std.json.Value>) -> Vec<dv.semantic_authoring.Operation> fails { dv.service_core.ServiceError } {
+    let out: Vec<dv.semantic_authoring.Operation> = []
+    for i in 0..group.len() {
+        out.push(dv.semantic_authoring.Operation.parse(group[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail refused_operation("semantic_ops", i, message),
+        })
+    }
+    out
+}
+
+priv fn checked_payload(target: dv.semantic_authoring.PresentationTarget, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    match target {
+        .Visual { .. } => {
+            let out = visual_numbers(payload)?
+            validate_visual(out)?
+            out
+        }
+        .Page => {
+            let out = page_numbers(payload)?
+            for visual in list_argument(dv.semantic_authoring.member(out, "visuals"))? { validate_visual(visual)? }
+            out
+        }
+    }
+}
+
+priv fn presentation_operations(group: Vec<std.json.Value>) -> Vec<dv.semantic_authoring.PresentationOperation> fails { dv.service_core.ServiceError } {
+    let typed: Vec<dv.semantic_authoring.PresentationOperation> = []
+    for i in 0..group.len() {
+        typed.push(dv.semantic_authoring.PresentationOperation.parse(group[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail refused_operation("presentation_ops", i, message),
+        })
+    }
+    let out: Vec<dv.semantic_authoring.PresentationOperation> = []
+    for operation in typed {
+        let payload: Option<std.json.Value> = .None
+        if operation.payload is .Some(found) { payload = .Some(checked_payload(operation.target, found)?) }
+        out.push(dv.semantic_authoring.PresentationOperation {
+            kind: operation.kind, target: operation.target.clone(), name: operation.name.clone(), payload,
+        })
+    }
+    out
+}
+
+priv fn interaction_operations(group: Vec<std.json.Value>) -> Vec<dv.semantic_authoring.InteractionOperation> fails { dv.service_core.ServiceError } {
+    let typed: Vec<dv.semantic_authoring.InteractionOperation> = []
+    for i in 0..group.len() {
+        typed.push(dv.semantic_authoring.InteractionOperation.parse(group[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail refused_operation("interaction_ops", i, message),
+        })
+    }
+    let out: Vec<dv.semantic_authoring.InteractionOperation> = []
+    for operation in typed {
+        let payload = operation.payload.clone()
+        if operation.target == .Page && operation.payload is .Some(found) { payload = .Some(interaction_numbers(found)?) }
+        out.push(dv.semantic_authoring.InteractionOperation {
+            kind: operation.kind, target: operation.target, name: operation.name.clone(), payload,
+        })
+    }
+    out
+}
+
+pub fn Operations.decode(args: std.json.Value) -> Operations fails { dv.service_core.ServiceError } {
+    let semantic = operation_group(args, "semantic_ops")?
+    let presentation = operation_group(args, "presentation_ops")?
+    let interaction = operation_group(args, "interaction_ops")?
+    for key in operation_keys() { scan_forbidden_carriers(dv.semantic_authoring.member(args, key))? }
+    let total = semantic.len() + presentation.len() + interaction.len()
+    if total < 1 || total > MAX_BATCH { fail rejected("Send between 1 and 200 operations.") }
+    let out = Operations {
+        semantic_ops: semantic_operations(semantic)?,
+        presentation_ops: presentation_operations(presentation)?,
+        interaction_ops: interaction_operations(interaction)?,
+    }
+    for operation in out.semantic_ops {
+        if operation.target == .RlsIntent { fail dv.service_core.ServiceError.access_denied() }
+    }
+    out
+}
+
+pub fn Operations.cost_report(operations: Operations) -> std.json.Value fails { dv.service_core.ServiceError } {
+    dv.semantic_authoring.estimate_presentation_operations(operations.presentation_ops, COST_BUDGETS) catch { _ => fail invalid() }
+}
+
+priv fn operation_head(kind: dv.semantic_authoring.OpKind, target: str, name: str) -> dv.semantic_authoring.Record {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("kind", dv.semantic_authoring.string(kind.label()))
+    out.put("target", dv.semantic_authoring.string(target))
+    out.put("name", dv.semantic_authoring.string(name))
+    out
+}
+
+priv fn payload_value(payload: Option<std.json.Value>) -> std.json.Value {
+    match payload {
+        .Some(found) => found.clone(),
+        .None => .Null,
+    }
+}
+
+pub fn Operations.semantic_values(operations: Operations) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for operation in operations.semantic_ops {
+        let payload = payload_value(operation.payload)
+        if operation.target == .Relationship && payload.is_object() && payload.get_view("join_key_mode").is_none() {
+            payload = dv.semantic_authoring.with_member(payload, "join_key_mode", dv.semantic_authoring.string("exact"))
+        }
+        let item = operation_head(operation.kind, operation.target.label(), operation.name)
+        item.put("payload", payload)
+        out.push(item.finish())
+    }
+    out
+}
+
+pub fn Operations.presentation_values(operations: Operations) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for operation in operations.presentation_ops {
+        let (target, page_id): (str, Option<str>) = match operation.target {
+            .Page => ("page", .None),
+            .Visual { page_id: page } => ("visual", .Some(page.clone())),
+        }
+        let item = operation_head(operation.kind, target, operation.name)
+        item.put("page_id", optional_text(page_id))
+        item.put("payload", payload_value(operation.payload))
+        out.push(item.finish())
+    }
+    out
+}
+
+pub fn Operations.interaction_values(operations: Operations) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for operation in operations.interaction_ops {
+        let target = match operation.target {
+            .Page => "page",
+            .GlobalFilter => "global_filter",
+        }
+        let item = operation_head(operation.kind, target, operation.name)
+        item.put("payload", payload_value(operation.payload))
+        out.push(item.finish())
+    }
+    out
+}

@@ -1,0 +1,103 @@
+namespace dv.service_migration
+
+priv layer Configuration.Given(entries: Vec<(str, str)>): Configuration {
+    fn variable(name: str) -> Option<str> {
+        for entry in entries {
+            if entry.0 == name { return .Some(entry.1.clone()) }
+        }
+        .None
+    }
+
+    fn secret(name: str) -> str fails { Misconfigured } { "private-$name" }
+}
+
+priv fn given(entries: Vec<(str, str)>) -> WorkerSettings needs { std.sys.Fs } fails { Misconfigured } {
+    provide { Configuration.Given(entries.clone()) } { worker_settings()? }
+}
+
+priv fn refused(entries: Vec<(str, str)>) -> bool needs { std.sys.Fs } { (try given(entries)) is .Err(_) }
+
+priv fn with_tenants(name: str, raw: str) -> Vec<(str, str)> {
+    [("DATAVIZ_WORKER_TENANTS", "tenant-a"), (name.clone(), raw.clone())]
+}
+
+test "settings require explicit tenants" {
+    provide { std.sys.Host } {
+        assert refused([])
+        for raw in ["  ,", "*", "tenant-a,*"] { assert refused([("DATAVIZ_WORKER_TENANTS", raw.clone())]) }
+    }
+}
+
+test "settings parse tenants and apply defaults" {
+    provide { std.sys.Host } {
+        let found = given([("DATAVIZ_WORKER_TENANTS", " tenant-a , tenant-b ,tenant-a")])?
+        assert found.tenants == ["tenant-a", "tenant-b"]
+        assert found.idle_seconds == 5.0
+        assert found.fallback_seconds == 60.0
+        assert found.maintenance == MaintenanceIntervals { api_usage_seconds: .Some(604800.0) }
+        assert found.lease_seconds == 300 && found.heartbeat_seconds == 30
+    }
+}
+
+test "settings refuse an out of bounds fallback" {
+    provide { std.sys.Host } {
+        for raw in ["0", "301", "inf", "NaN", "invalid"] {
+            assert refused(with_tenants("DATAVIZ_WORKER_FALLBACK_SECONDS", raw))
+        }
+        assert !refused(with_tenants("DATAVIZ_WORKER_FALLBACK_SECONDS", "300"))
+        assert refused(with_tenants("DATAVIZ_WORKER_IDLE_SECONDS", ""))
+    }
+}
+
+test "settings refuse invalid maintenance intervals" {
+    provide { std.sys.Host } {
+        assert refused(with_tenants("DATAVIZ_MAINTENANCE_JOBS_SECONDS", "0.5"))
+        assert refused(with_tenants("DATAVIZ_MAINTENANCE_PURGE_SECONDS", "daily"))
+        assert refused(with_tenants("DATAVIZ_MAINTENANCE_GC_SECONDS", "inf"))
+    }
+}
+
+test "settings let the environment change or disable the api usage purge" {
+    provide { std.sys.Host } {
+        let name = "DATAVIZ_MAINTENANCE_API_USAGE_SECONDS"
+        assert given(with_tenants(name, "60"))?.maintenance == MaintenanceIntervals { api_usage_seconds: .Some(60.0) }
+        for raw in ["", "  "] { assert given(with_tenants(name, raw))?.maintenance == MaintenanceIntervals {} }
+        for raw in ["0", "0.5", "weekly"] { assert refused(with_tenants(name, raw)) }
+    }
+}
+
+test "settings accept only an existing absolute decoder" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-settings") { dir =>
+            let name = "DATAVIZ_POWERBI_EMBEDDED_M_DECODER_PATH"
+            let path = join_path(dir, "decoder")
+            assert refused(with_tenants(name, path))
+            std.sys.Fs.write(path, std.slice.to_vec<u8>("decoder"))?
+            assert refused(with_tenants(name, "decoder"))
+            assert given(with_tenants(name, path))?.embedded_m_decoder_path == .Some(path)
+        }?
+    }
+}
+
+test "decoder links are followed only to an existing file" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-settings") { dir =>
+            let name = "DATAVIZ_POWERBI_EMBEDDED_M_DECODER_PATH"
+            let outside = join_path(dir, "outside")
+            let links = join_path(dir, "links")
+            std.sys.Fs.make_dir_all(outside)?
+            std.sys.Fs.make_dir_all(links)?
+            std.sys.Fs.write(join_path(outside, "decoder"), std.slice.to_vec<u8>("decoder"))?
+            let targets: Vec<(str, str)> = [("file", "decoder"), ("dangling", "missing"), ("folder", "")]
+            for (link, target) in targets { std.sys.Fs.symlink(join_path(outside, target), join_path(links, link))? }
+            let linked = join_path(links, "file")
+            assert given(with_tenants(name, linked))?.embedded_m_decoder_path == .Some(linked)
+            assert refused(with_tenants(name, join_path(links, "dangling")))
+            assert refused(with_tenants(name, join_path(links, "folder")))
+            assert refused(with_tenants(name, join_path(links, "missing")))
+            assert !is_directory(join_path(links, "dangling"))
+            assert !is_directory(join_path(links, "missing"))
+            assert is_directory(join_path(links, "folder"))
+        }?
+    }
+}

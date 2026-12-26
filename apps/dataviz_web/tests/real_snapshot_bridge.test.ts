@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { renderToString } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
-import { renderPlan } from '../src/visuals/base';
+import { renderPlan } from '../src/visuals/base/registry';
 import type { QueryResults, RenderPlan, RuntimeResults } from '../src/runtime/types';
 
 const PLAN_ROOT = resolve(process.cwd(), 'tests/fixtures/real_snapshot_bridge');

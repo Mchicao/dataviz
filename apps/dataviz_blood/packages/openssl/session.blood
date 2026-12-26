@@ -1,0 +1,115 @@
+namespace dv.openssl
+
+priv const BIO_LIMIT: u64 = 1048576
+priv const RECORD_LIMIT: u64 = 16384
+priv const WANT_READ: i32 = 2
+priv const RECEIVED_SHUTDOWN: i32 = 2
+
+@derive(Copy, Show)
+pub struct Error {}
+
+pub linear struct Session {
+    priv handle: u64
+    priv incoming: u64
+    priv outgoing: u64
+    priv verify: bool
+    priv ready: bool = false
+}
+
+@derive(Copy)
+pub struct Parked {
+    priv handle: u64
+    priv incoming: u64
+    priv outgoing: u64
+    priv verify: bool
+    priv ready: bool
+}
+
+pub fn Session.park(move session: Session) -> Parked {
+    let Session { handle, incoming, outgoing, verify, ready } = move session
+    Parked { handle, incoming, outgoing, verify, ready }
+}
+
+pub fn Parked.resume(parked: Parked) -> Session {
+    Session { handle: parked.handle, incoming: parked.incoming, outgoing: parked.outgoing, verify: parked.verify, ready: parked.ready }
+}
+
+pub fn Session.peer_closed(session: Session) -> bool needs { Sys } { (Sys.shutdown_state(session.handle) & RECEIVED_SHUTDOWN) != 0 }
+
+priv fn new_buffer() -> u64 needs { Sys } fails { Error } {
+    let method = Sys.memory()
+    if method == 0 { fail Error {} }
+    let buffer = Sys.bio(method)
+    if buffer == 0 { fail Error {} }
+    buffer
+}
+
+priv fn buffers(handle: u64, verify: bool) -> Session needs { Sys } fails { Error } {
+    let incoming = new_buffer()?
+    errdefer { let _ = Sys.free_bio(incoming) }
+    let outgoing = new_buffer()?
+    Sys.attach(handle, incoming, outgoing)
+    Session { handle, incoming, outgoing, verify }
+}
+
+pub fn Session.close(move session: Session) needs { Sys } {
+    let Session { handle, .. } = move session
+    Sys.free(handle)
+    Sys.clear()
+}
+
+priv fn feed(bio: u64, bytes: [u8]) needs { Sys } fails { Error } {
+    if bytes.is_empty() { return }
+    if bytes.len() > BIO_LIMIT || Sys.pending(bio) > BIO_LIMIT - bytes.len() { fail Error {} }
+    let n = bytes.len().to_i32()
+    if Sys.feed(bio, bytes, n) != n { fail Error {} }
+}
+
+priv fn collect(bio: u64, mut tx: std.bytes.Bytes) needs { Sys } fails { Error } {
+    let pending = Sys.pending(bio)
+    if pending == 0 { return }
+    if pending > BIO_LIMIT || tx.len() > BIO_LIMIT - pending { fail Error {} }
+    let bytes = Vec.filled<u8>(pending, 0)
+    if Sys.drain(bio, mut bytes, pending.to_i32()) != pending.to_i32() { fail Error {} }
+    tx.push_bytes(bytes.view_of())
+}
+
+pub fn Session.step(mut session: Session, incoming: [u8], mut tx: std.bytes.Bytes) -> bool needs { Sys } fails { Error } {
+    Sys.clear()
+    defer Sys.clear()
+    if session.ready { fail Error {} }
+    feed(session.incoming, incoming)?
+    let rc = Sys.handshake(session.handle)
+    if rc != 1 && Sys.error(session.handle, rc) != WANT_READ { fail Error {} }
+    collect(session.outgoing, mut tx)?
+    if rc != 1 { return false }
+    if session.verify && Sys.verified(session.handle) != 0 { fail Error {} }
+    let version = Sys.version(session.handle)
+    if version != 0x0303 && version != 0x0304 { fail Error {} }
+    session.ready = true
+    true
+}
+
+pub fn Session.send(mut session: Session, plain: [u8], mut tx: std.bytes.Bytes) needs { Sys } fails { Error } {
+    Sys.clear()
+    defer Sys.clear()
+    if !session.ready || plain.is_empty() || plain.len() > 65535 { fail Error {} }
+    let n = plain.len().to_i32()
+    if Sys.write(session.handle, plain, n) != n { fail Error {} }
+    collect(session.outgoing, mut tx)?
+}
+
+pub fn Session.receive(mut session: Session, incoming: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool needs { Sys } fails { Error } {
+    Sys.clear()
+    defer Sys.clear()
+    if !session.ready { fail Error {} }
+    feed(session.incoming, incoming)?
+    let block = Vec.filled<u8>(RECORD_LIMIT, 0)
+    let count = Sys.read(session.handle, mut block, RECORD_LIMIT.to_i32())
+    if count <= 0 && Sys.error(session.handle, count) != WANT_READ { fail Error {} }
+    collect(session.outgoing, mut tx)?
+    if count <= 0 { return false }
+    if count.to_u64() > RECORD_LIMIT || plain.len() > BIO_LIMIT - count.to_u64() { fail Error {} }
+    plain.push_bytes(block.view_of()[..count.to_u64()])
+    true
+}

@@ -1,0 +1,77 @@
+namespace dv.service_http_check
+
+pub fn one_connection_carries_many_requests(c: Client) needs { Calls } fails { Failed } {
+    let line = dial(c.port)?
+    let outcome = try conversation(mut line)
+    hang_up(move line)
+    outcome?
+}
+
+priv fn conversation(mut line: Line) needs { Calls } fails { Failed } {
+    let first = request_head("GET", RUNTIME, "reader", [], .None)
+    put(mut line, bytes("$first$first").view_of())
+    take_reply(mut line, "GET")?.is(200, "first pipelined request")?
+    take_reply(mut line, "GET")?.is(200, "second pipelined request")?
+    put(mut line, bytes(request_head("HEAD", RUNTIME, "reader", [], .None)).view_of())
+    let head = take_reply(mut line, "HEAD")?
+    head.is(200, "head request")?
+    require((head.header("content-length") ?? "0") != "0", "head length")?
+    let chunked = request_head("POST", SINGLE, "reader", [("transfer-encoding", "chunked"), ("expect", "100-continue")], .None)
+    put(mut line, bytes(chunked).view_of())
+    take_reply(mut line, "HEAD")?.is(100, "continue")?
+    let half = QUERY.len() / 2
+    let parts = "${std.text.fmt_hex_u64(half, 1)}\r\n${QUERY[0..half]}\r\n${std.text.fmt_hex_u64(QUERY.len() - half, 1)}\r\n${QUERY[half..QUERY.len()]}\r\n0\r\n\r\n"
+    put(mut line, bytes(parts).view_of())
+    take_reply(mut line, "POST")?.equals(json_text(dataset(0)))?
+    put(mut line, bytes(request_head("GET", "/healthz", "", [], .None)).view_of())
+    take_reply(mut line, "GET")?.is(200, "request after a chunked body")?
+}
+
+pub fn ambiguous_requests_are_refused(c: Client) needs { Calls } fails { Failed } {
+    let same_length: Vec<(str, str)> = [("content-length", "28"), ("content-length", "28")]
+    c.send("POST", SINGLE, "reader", QUERY, same_length)?.is(200, "repeated length")?
+    c.send("POST", SINGLE, "reader", QUERY, [("content-length", "28"), ("content-length", "27")])?.is(400, "differing lengths")?
+    c.send("POST", SINGLE, "reader", QUERY, [("content-length", "28"), ("transfer-encoding", "chunked")])?.is(413, "length and coding")?
+    c.send("POST", SINGLE, "reader", QUERY, [("content-length", "+28")])?.is(400, "signed length")?
+    c.send("GET", RUNTIME, "reader", "", [("host", "testserver"), ("host", "evil.test")])?.is(400, "two hosts")?
+    c.send("GET", RUNTIME, "reader", "", [("authorization", "Bearer reader")])?.error(401, "OIDC_TOKEN_INVALID")?
+    require(World.seen().single == 1, "an ambiguous request reached the store")?
+}
+
+pub fn methods_and_paths_are_exact(c: Client) needs { Calls } fails { Failed } {
+    let refused = c.send("DELETE", RUNTIME, "", "", [])?
+    refused.is(405, "wrong method")?
+    require((refused.header("allow") ?? "").contains("GET"), "allowed methods")?
+    c.get("/api/versions/a%2Fb/runtime", "reader")?.is(404, "encoded slash")?
+    c.get("/api/versions/%ff/runtime", "reader")?.is(404, "invalid text")?
+    c.get("/api/versions/v1/runtime/", "reader")?.is(404, "trailing slash")?
+    c.get("/api/versions/v%31/runtime", "reader")?.is(200, "encoded digit")?
+}
+
+pub fn a_cut_body_is_never_used(c: Client) needs { Calls } fails { Failed } {
+    let line = dial(c.port)?
+    put(mut line, bytes("${request_head("POST", SINGLE, "reader", [("content-length", "28")], .None)}{\"from").view_of())
+    hang_up(move line)
+    c.get("/healthz", "")?.is(200, "health after a cut body")?
+    require(World.seen().single == 0, "a cut body was used")?
+}
+
+pub fn idle_connections_do_not_block_others(c: Client) needs { Calls } fails { Failed } {
+    let idle = Vec.new_linear<Line>()
+    for _ in 0..20 {
+        match (try dial(c.port)) {
+            .Ok(line) => idle.push_linear(move line),
+            .Err(_) => {}
+        }
+    }
+    let outcome = try c.get("/healthz", "")
+    let _ = try std.tasks.sleep(std.time.millis(2500))
+    let late: Vec<bool> = []
+    Vec.drain_with<Line>(move idle) { move line =>
+        put(mut line, bytes(request_head("GET", "/healthz", "", [], .None)).view_of())
+        late.push((try take_reply(mut line, "GET")) is .Ok(reply) && reply.status == 200)
+        hang_up(move line)
+    }
+    outcome?.is(200, "health beside idle connections")?
+    require(late.len() == 20 && !late.contains(false), "an idle connection was dropped early")?
+}

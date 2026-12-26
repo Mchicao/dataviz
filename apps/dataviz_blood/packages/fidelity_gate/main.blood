@@ -1,0 +1,56 @@
+namespace dv.fidelity_gate
+
+priv const MAX_INPUT_BYTES: u64 = 268435456
+
+priv fn recorded_answer(input: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    out.push_bytes(input)
+    out
+}
+
+priv fn answered(line: str, clock_micros: i64) -> str fails { std.Malformed } {
+    let entry = std.json.Value.parse(line) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let .Some(request) = entry.get_view("request") else { return line.clone() }
+    let .Some(text) = request.as_str() else { return line.clone() }
+    let out = std.json.object()
+    for key in ["case", "response"] {
+        if entry.get_view(key) is .Some(value) { out.push(key, value.to_owned()) }
+    }
+    out.push("request", .Str { value: run(text, clock_micros).to_str()? })
+    out.finish().encode()
+}
+
+priv fn replay(path: str, clock_micros: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let corpus = std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES)?.to_str()?
+    let total = corpus.lines().len()
+    let answers = [answered(line, clock_micros)? for line in corpus.lines()]
+    let failed = dv.replay.failures(std.text.join(answers, "\n"), recorded_answer)?
+    for failure in failed { std.sys.Stdio.eprintln(failure) }
+    std.sys.Stdio.write_out("${total - failed.len()} of $total recorded cases match\n")?
+    if total > 0 && failed.is_empty() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let clock_micros = std.num.max(std.time.wall_ns() / 1000, 0)
+    let args = std.os.args()
+    try {
+        if args.len() == 2 && args[0] == "--replay" {
+            replay(args[1], clock_micros)?
+        } else if args.is_empty() {
+            std.sys.Stdio.write_out(run(std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES)?, clock_micros))?
+            0
+        } else {
+            std.sys.Stdio.eprintln("usage: [--replay FILE] (without arguments: one request on stdin)")
+            2
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("could not read or write a file")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("text is not valid UTF-8")
+            1
+        }
+    }
+}

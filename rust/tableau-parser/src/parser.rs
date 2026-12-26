@@ -129,23 +129,6 @@ pub fn normalize_field(raw: &str) -> String {
     strip(&candidate.replace(['[', ']'], "")).to_owned()
 }
 
-pub fn datasources(root: Node) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for datasource in descendants(root, "datasource") {
-        let Some(name) = attr(datasource, "caption").or_else(|| attr(datasource, "name")) else {
-            continue;
-        };
-        if name.is_empty() || name.contains("Parameters") {
-            continue;
-        }
-        let clean = strip(&name.replace(['[', ']', '.'], "")).to_owned();
-        if !names.contains(&clean) {
-            names.push(clean);
-        }
-    }
-    names
-}
-
 pub fn detailed_datasources(root: Node) -> Vec<Value> {
     let mut connections = Vec::new();
     for datasource in descendants(root, "datasource") {
@@ -232,26 +215,6 @@ fn datasource_json(
         "Database": database,
         "Schema": schema,
     })
-}
-
-pub fn dashboards_structure(root: Node) -> Vec<Value> {
-    let names: HashSet<Option<&str>> = descendants(root, "worksheet")
-        .into_iter()
-        .map(|sheet| attr(sheet, "name"))
-        .collect();
-    descendants(root, "dashboard")
-        .into_iter()
-        .map(|dashboard| {
-            let mut sheets: Vec<Option<&str>> = Vec::new();
-            for zone in descendants(dashboard, "zone") {
-                let zone_name = attr(zone, "name");
-                if names.contains(&zone_name) && !sheets.contains(&zone_name) {
-                    sheets.push(zone_name);
-                }
-            }
-            json!({"name": attr(dashboard, "name"), "sheets": sheets})
-        })
-        .collect()
 }
 
 fn is_worksheet_zone(zone: Node) -> bool {
@@ -691,12 +654,10 @@ fn last_with_text<'a, 'i>(worksheet: Node<'a, 'i>, name: &str) -> Option<Node<'a
         .find(|node| text(*node).is_some_and(|value| !strip(value).is_empty()))
 }
 
-fn resolve_mark_type(worksheet: Node) -> Outcome<String> {
+fn resolve_mark_type(worksheet: Node) -> String {
     let mut mark_type = "unknown".to_owned();
     if let Some(graph) = child_path(descendants(worksheet, "style"), &["graph"]).first() {
-        mark_type = attr(*graph, "type")
-            .ok_or("python_attribute_error")?
-            .to_owned();
+        mark_type = attr_or(*graph, "type", "unknown").to_owned();
     }
     if mark_type == "unknown" {
         let rules = with_attr(
@@ -710,24 +671,37 @@ fn resolve_mark_type(worksheet: Node) -> Outcome<String> {
         }
     }
     if mark_type == "unknown" || mark_type == "automatic" {
-        let pane_marks = child_path(descendants(worksheet, "panes"), &["pane", "mark"]);
-        if !pane_marks.is_empty() {
-            let pane_types: Vec<String> = pane_marks
+        let pane_types: Vec<String> =
+            child_path(descendants(worksheet, "panes"), &["pane", "mark"])
                 .iter()
                 .filter_map(|mark| nonempty(attr(*mark, "class")))
                 .map(lower)
                 .collect();
-            let value = if pane_types.iter().any(|kind| kind == "area") {
-                "area"
-            } else {
-                pane_types.first().ok_or("python_index_error")?.as_str()
-            };
-            if !value.is_empty() {
-                mark_type = lower(value);
-            }
+        if pane_types.iter().any(|kind| kind == "area") {
+            "area".clone_into(&mut mark_type);
+        } else if let Some(first) = pane_types.into_iter().next() {
+            mark_type = first;
         }
     }
-    Ok(mark_type)
+    mark_type
+}
+
+#[test]
+fn marks_without_a_class_keep_the_worksheet_mark_type() {
+    for (panes, expected) in [
+        ("<mark/>", "automatic"),
+        ("<mark/><mark class='Bar'/>", "bar"),
+        ("<mark class='Line'/><mark class='Area'/>", "area"),
+    ] {
+        let xml = format!(
+            "<worksheet><style><graph type='automatic'/></style><panes><pane>{panes}</pane></panes></worksheet>"
+        );
+        let document = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(resolve_mark_type(document.root_element()), expected);
+    }
+    let document =
+        roxmltree::Document::parse("<worksheet><style><graph/></style></worksheet>").unwrap();
+    assert_eq!(resolve_mark_type(document.root_element()), "unknown");
 }
 
 struct Shelves {
@@ -803,7 +777,7 @@ pub fn worksheet_info(
     {
         return Ok(None);
     }
-    let mark_type = resolve_mark_type(worksheet)?;
+    let mark_type = resolve_mark_type(worksheet);
     let dependencies = descendants(worksheet, "datasource-dependencies");
     let datasource_internal = dependencies
         .first()

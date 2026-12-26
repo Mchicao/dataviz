@@ -1,0 +1,56 @@
+namespace dv.service_hydration_check
+
+priv const MANY_ROWS: u64 = 1100000
+
+priv fn write_table(path: str, table: dv.service_hydration.TypedTable, copies: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let batches: Vec<dv.service_hydration.TypedTable> = []
+    for _ in 0..copies { batches.push(table.clone()) }
+    dv.service_hydration.write_parquet_batches(path, table.schema(), table.data, move batches) catch { problem => fail stopped(service_text(problem)) }
+}
+
+priv fn every_type() -> dv.service_hydration.TypedTable {
+    let columns: Vec<dv.service_hydration.ColumnData> = [
+        .Int64 { values: [.Some(-9223372036854775808), .None, .Some(9223372036854775807)] },
+        .Float64 { values: [.Some(0.1), .Some(-2.5e300), .None] },
+        .Bool { values: [.Some(true), .Some(false), .None] },
+        .Utf8 { values: [.Some("ñandú 東京"), .Some(""), .None] },
+        .Date32 { values: [.Some(19723), .Some(-1), .None] },
+        .TimestampMicros { values: [.Some(1704067200123456), .Some(-1), .None] },
+        .Decimal { values: [.Some(dv.wide.Wide.from_i64(-12345)), .Some(dv.wide.Wide.from_i64(7)), .None], precision: 10, scale: 2 },
+        .Null { rows: 3 },
+    ]
+    dv.service_hydration.TypedTable.new(["i", "f \"q\"", "b", "s", "d", "t", "m", "n"], move columns, 3)
+}
+
+priv fn parquet_checks(connection: dv.duckdb.Connection, root: str) needs { Report, dv.duckdb.Sys, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let path = "$root/parquet/all.parquet"
+    let rows = write_table(path, every_type(), 2)?
+    expect("rows written", rows == 6)
+    let once = "-9223372036854775808|0.1|true|ñandú 東京|day 19723|at 1704067200123456|-123.45|null\nnull|-2.5e+300|false||day -1|at -1|0.07|null\n9223372036854775807|null|null|null|null|null|null|null"
+    expect_text("every type and null", answer(connection, "SELECT i, \"f \"\"q\"\"\", b, s, d, t, m, CAST(n AS VARCHAR) FROM read_parquet('$path')")?.replace("-2.5e300", "-2.5e+300"), "$once\n$once")
+    expect_text("column types", answer(connection, "SELECT string_agg(column_name || ' ' || column_type, ', ') FROM (DESCRIBE SELECT * FROM read_parquet('$path'))")?, "i BIGINT, f \"q\" DOUBLE, b BOOLEAN, s VARCHAR, d DATE, t TIMESTAMP, m DECIMAL(10,2), n \"NULL\"")
+    expect_text("filters use the statistics", answer(connection, "SELECT count(*) FROM read_parquet('$path') WHERE i > 5 AND d IS NULL")?, "2")
+    expect_text("snappy pages", answer(connection, "SELECT DISTINCT compression FROM parquet_metadata('$path')")?, "SNAPPY")
+    let left = std.sys.Fs.list("$root/parquet") catch { _ => fail stopped("the folder cannot be listed") }
+    expect("no staged file is left", left.len() == 1)
+
+    let empty = "$root/parquet/empty.parquet"
+    let _ = write_table(empty, every_type(), 0)?
+    expect_text("an empty file keeps its schema", answer(connection, "SELECT count(*), count(i) FROM read_parquet('$empty')")?, "0|0")
+    expect_text("an empty file has every column", answer(connection, "SELECT count(*) FROM (DESCRIBE SELECT * FROM read_parquet('$empty'))")?, "8")
+}
+
+priv fn large_checks(connection: dv.duckdb.Connection, root: str) needs { Report, dv.duckdb.Sys, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let numbers: Vec<Option<i64>> = []
+    let texts: Vec<Option<str>> = []
+    for i in 0..MANY_ROWS / 11 {
+        numbers.push(if i % 10 == 0 { Option<i64>.None } else { Option<i64>.Some(i.to_i64()) })
+        texts.push(.Some("row ${i % 1000}"))
+    }
+    let part = dv.service_hydration.TypedTable.new(["n", "s"], [dv.service_hydration.ColumnData.Int64 { values: numbers }, dv.service_hydration.ColumnData.Utf8 { values: texts }], MANY_ROWS / 11)
+    let path = "$root/parquet/large.parquet"
+    let rows = write_table(path, part, 11)?
+    expect("large row count", rows == MANY_ROWS)
+    expect_text("large values", answer(connection, "SELECT count(*), count(n), sum(n), count(DISTINCT s), max(n) FROM read_parquet('$path')")?, "1100000|990000|49500000000|1000|99999")
+    expect_text("row groups split like Rust", answer(connection, "SELECT DISTINCT row_group_id, row_group_num_rows FROM parquet_metadata('$path') ORDER BY 1")?, "0|1048576\n1|51424")
+}

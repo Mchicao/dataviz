@@ -1,0 +1,109 @@
+namespace dv.render_plan
+
+pub fn blank_rules(query: std.json.Value, native_type: str, keeps_blank_rows: bool) -> std.json.Value {
+    let out = query.clone()
+    if native_type.is_empty() || native_type == "keyDriversVisual" || native_type == "decompositionTreeVisual" || native_type == "qnaVisual" { return out }
+    let groups = array(query, "group_by")
+    let measured = false
+    for item in array(query, "select") {
+        let is_group = text(item, "alias").starts_with("__sort_")
+        for group in groups { if equal(group, member_copy(item, "expression")) { is_group = true } }
+        if !is_group { measured = true }
+    }
+    if !groups.is_empty() && measured && !keeps_blank_rows { set_member(mut out, "omit_blank_rows", .Bool { value: true }) }
+    if !array(query, "sort_by").is_empty() { set_member(mut out, "blanks_as_zero", .Bool { value: true }) }
+    out
+}
+
+pub fn apply_display(mut visual: std.json.Value, properties: std.json.Value) {
+    if text(properties, "pbir_visual_type") == "lineStackedColumnComboChart" { set_member(mut visual, "stacked", .Bool { value: true }) }
+    let style = member_copy(properties, "display_style")
+    for key in ["slicer_style", "selection_mode", "second_axis", "horizontal", "connect_by"] {
+        if style.get_view(key) is .Some(value) { set_member(mut visual, key, value.to_owned()) }
+    }
+    if style.get_view("show_category_labels") is .Some(value) {
+        let shown = members()
+        put(mut shown, "show_category_labels", value.to_owned())
+        set_member(mut visual, "properties", finish(move shown))
+    }
+}
+
+priv fn names_one(style: std.json.Value, key: str, names: Vec<str>) -> bool {
+    let .Some(value) = style.get_view(key) else { return true }
+    names.contains(value.as_str() ?? "")
+}
+
+priv fn check_display_style(style: std.json.Value) fails { Failure } {
+    closed(style, [], ["slicer_style", "selection_mode", "show_category_labels", "second_axis", "horizontal", "connect_by"])?
+    let axis = member_copy(style, "second_axis")
+    if !axis.is_null() { closed(axis, [], ["show", "start", "end"])? }
+    let shown = member_copy(style, "show_category_labels")
+    let second = member_copy(axis, "show")
+    let valid = names_one(style, "slicer_style", ["dropdown", "list", "buttons", "range"]) && names_one(style, "selection_mode", ["single", "multi", "range"])
+        && (shown.is_null() || shown.as_bool().is_some()) && (second.is_null() || second.as_bool().is_some())
+    for key in ["start", "end"] {
+        let limit = member_copy(axis, key)
+        if !limit.is_null() && limit.as_f64().is_none() { valid = false }
+    }
+    let across = member_copy(style, "horizontal")
+    if !across.is_null() && across.as_bool().is_none() { valid = false }
+    if style.get_view("connect_by") is .Some(field) && !(field.as_str() ?? "").starts_with("field:") { valid = false }
+    if !valid { fail failure("display style") }
+}
+
+pub struct ComboRoles {
+    lines: std.BTreeMap<str, ()>
+    columns: std.BTreeMap<str, ()>
+    legend: std.BTreeMap<str, ()>
+}
+
+priv fn is_named(item: std.json.Value, names: std.BTreeMap<str, ()>) -> bool { names.contains(text(item, "alias").to_owned()) }
+
+pub fn ComboRoles.empty() -> ComboRoles {
+    ComboRoles { lines: std.BTreeMap.new<str, ()>(), columns: std.BTreeMap.new<str, ()>(), legend: std.BTreeMap.new<str, ()>() }
+}
+
+pub fn ComboRoles.add(mut combo: ComboRoles, role: str, alias: str, hidden_sort: Option<u64>) {
+    match role {
+        "comparison_metric" => combo.lines.insert(alias.clone(), ()),
+        "y_axis" => combo.columns.insert(alias.clone(), ()),
+        "series" | "color" => {
+            combo.legend.insert(alias.clone(), ())
+            if hidden_sort is .Some(index) { combo.legend.insert("__sort_$index", ()) }
+        }
+        _ => {}
+    }
+}
+
+pub fn ComboRoles.restore_lines(combo: ComboRoles, query: std.json.Value, native_type: str) -> std.json.Value {
+    let is_combo = native_type == "lineClusteredColumnComboChart" || native_type == "lineStackedColumnComboChart"
+    let legend: Vec<std.json.Value> = []
+    for item in array(query, "select") {
+        let expression = member_copy(item, "expression")
+        if is_named(item, combo.legend) && text(expression, "kind") == "field_ref" { legend.push(expression) }
+    }
+    if !is_combo || legend.is_empty() { return query.clone() }
+    let sorts: Vec<std.json.Value> = []
+    for key in array(query, "sort_by") { sorts.push(key.clone()) }
+    let select: Vec<std.json.Value> = []
+    for item in array(query, "select") {
+        let line = member_copy(item, "expression")
+        if !is_named(item, combo.lines) || is_named(item, combo.columns) || text(line, "kind") == "field_ref" {
+            select.push(item.clone())
+            continue
+        }
+        let children: Vec<std.json.Value> = [line.clone()]
+        for field in legend { children.push(field.clone()) }
+        let restored = expression_node("modify", "restore_filter", "", children)
+        for i in 0..sorts.len() {
+            if equal(member_copy(sorts[i], "expression"), line) { set_member(mut sorts[i], "expression", restored.clone()) }
+        }
+        let shown = item.clone()
+        set_member(mut shown, "expression", restored)
+        select.push(shown)
+    }
+    let out = query.clone()
+    set_member(mut out, "select", list_json(move select))
+    set_member(mut out, "sort_by", list_json(move sorts))
+    out
+}

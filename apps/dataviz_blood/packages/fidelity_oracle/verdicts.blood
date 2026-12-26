@@ -1,0 +1,180 @@
+namespace dv.fidelity_oracle
+
+@derive(Copy)
+priv struct Tolerances {
+    value_abs: f64
+    value_rel: f64
+    geometry_abs: f64
+    native: f64
+    extended: f64
+    approximate: f64
+}
+
+priv struct Context {
+    destination: str
+    tolerances: Tolerances
+    escapes: std.BTreeMap<str, str>
+}
+
+priv struct Element {
+    kind: str
+    name: str
+    source_id: str
+}
+
+priv struct Verdict {
+    element: Element
+    level: str
+    reason_code: str
+    reason: str
+    confidence: f64
+    manual_review: bool
+    evidence: Vec<std.json.Value>
+}
+
+priv struct FilterCheck {
+    name: str
+    operator: str
+    source_id: str
+    subject: str
+    missing: str
+}
+
+priv fn read_tolerances(value: std.json.Value) -> Tolerances fails { dv.fidelity_corpus.Failure } {
+    Tolerances {
+        value_abs: number(value, "value_abs")?,
+        value_rel: number(value, "value_rel")?,
+        geometry_abs: number(value, "geometry_abs")?,
+        native: number(value, "confidence_native")?,
+        extended: number(value, "confidence_extended")?,
+        approximate: number(value, "confidence_approximate")?,
+    }
+}
+
+priv fn value_within(tolerances: Tolerances, expected: f64, actual: f64) -> bool {
+    std.f64.abs(expected - actual) <= std.f64.max(tolerances.value_abs, tolerances.value_rel * std.f64.abs(expected))
+}
+
+priv fn geometry_within(tolerances: Tolerances, expected: f64, actual: f64) -> bool {
+    std.f64.abs(expected - actual) <= tolerances.geometry_abs
+}
+
+priv fn shown(context: Context, value: str) -> str { py_repr(value, context.escapes) }
+
+priv fn element(kind: str, name: str, source_id: str) -> Element {
+    Element { kind: kind.clone(), name: name.clone(), source_id: source_id.clone() }
+}
+
+priv fn native(context: Context, subject: Element, evidence: Vec<std.json.Value>) -> Verdict {
+    Verdict {
+        element: subject.clone(),
+        level: "native",
+        reason_code: "none",
+        reason: "",
+        confidence: context.tolerances.native,
+        manual_review: false,
+        evidence: evidence.clone(),
+    }
+}
+
+priv fn unsupported(subject: Element, reason_code: str, reason: str, evidence: Vec<std.json.Value>) -> Verdict {
+    Verdict {
+        element: subject.clone(),
+        level: "unsupported",
+        reason_code: reason_code.clone(),
+        reason: reason.clone(),
+        confidence: 0.2,
+        manual_review: true,
+        evidence: evidence.clone(),
+    }
+}
+
+priv fn approximate(context: Context, subject: Element, reason_code: str, reason: str, evidence: Vec<std.json.Value>, manual_review: bool) -> Verdict {
+    Verdict {
+        element: subject.clone(),
+        level: "approximate",
+        reason_code: reason_code.clone(),
+        reason: reason.clone(),
+        confidence: context.tolerances.approximate,
+        manual_review,
+        evidence: evidence.clone(),
+    }
+}
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn evidence_json(kind: str, locator: str, description: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", json_text(kind))
+    out.push("locator", json_text(locator))
+    out.push("description", json_text(description))
+    out.finish()
+}
+
+priv fn audit(locator: str, description: str) -> Vec<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    [evidence_json("structural_audit", sanitize_path(locator)?, description)]
+}
+
+priv fn optional_audit(locator: str, description: str) -> Vec<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    if locator.is_empty() { return [] }
+    audit(locator, description)?
+}
+
+priv fn list_json(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv fn verdict_json(verdict: Verdict, destination: str) -> std.json.Value {
+    let subject = std.json.object()
+    subject.push("element_kind", json_text(verdict.element.kind))
+    subject.push("name", json_text(verdict.element.name))
+    subject.push("source_id", json_text(verdict.element.source_id))
+    let out = std.json.object()
+    out.push("element", subject.finish())
+    out.push("destination", json_text(destination))
+    out.push("support_level", json_text(verdict.level))
+    out.push("reason_code", json_text(verdict.reason_code))
+    out.push("reason", json_text(verdict.reason))
+    out.push("confidence", std.json.Value.from_f64(verdict.confidence))
+    out.push("manual_review", .Bool { value: verdict.manual_review })
+    out.push("evidence", list_json(verdict.evidence))
+    out.finish()
+}
+
+priv fn native_operators() -> Vec<str> {
+    [
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "in",
+        "not_in",
+        "between",
+        "is_null",
+        "is_not_null",
+        "contains",
+        "not_contains",
+        "starts_with",
+        "equals",
+        "not_equals",
+        "greater_than",
+        "less_than",
+        "not_starts_with",
+    ]
+}
+
+priv fn filter_verdict(context: Context, check: FilterCheck, preserved: std.BTreeMap<str, ()>, evidence: Vec<std.json.Value>) -> Verdict {
+    let subject = element("filter", check.name, check.source_id)
+    if !preserved.contains(check.name) { return unsupported(subject, "semantic_mismatch", check.missing, evidence) }
+    if native_operators().contains(check.operator) { return native(context, subject, evidence) }
+    let reason = "${check.subject} ${shown(context, check.name)} preserved but operator ${shown(context, check.operator)} has no direct PBIR equivalent"
+    approximate(context, subject, "target_limitation", reason, evidence, false)
+}
+
+priv fn add_labels(mut preserved: std.BTreeMap<str, ()>, labels: Vec<str>) {
+    for label in labels { preserved.insert(label.clone(), ()) }
+}

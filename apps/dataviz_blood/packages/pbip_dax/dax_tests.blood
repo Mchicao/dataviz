@@ -1,0 +1,59 @@
+namespace dv.pbip_dax
+
+priv fn node(kind: str) -> Operand { Operand { kind: kind.clone() } }
+
+priv fn comparison(op: str, left: str, right: str) -> Operand {
+    Operand { kind: "binary", op: op.clone(), argument_kinds: [left.clone(), right.clone()] }
+}
+
+priv fn picked(name: str, entity: str, children: Vec<Operand>) -> str { modifier(name, entity, children) ?? "-" }
+
+test "single operand modifiers" {
+    assert picked("all_selected", "T", [node("agg")]) == "ALLSELECTED"
+    assert picked("all_selected", "", [node("agg")]) == "-"
+    assert picked("remove_filter", "T", [node("agg")]) == "REMOVEFILTERS"
+    assert picked("average_rows", "T", [node("measure_ref")]) == "AVERAGEX"
+    assert picked("average_rows", "T", [node("agg")]) == "-"
+    assert picked("in_scope", "", [node("field_ref")]) == "ISINSCOPE"
+    assert picked("multiple_round", "", [node("agg")]) == "-"
+    assert picked("multiple_round", "", []) == "-"
+}
+
+test "two and three operand modifiers" {
+    for pair in [
+        ("year_to_date", "TOTALYTD"), ("remove_filter", "REMOVEFILTERS"), ("avg_values", "AVERAGEX"),
+        ("sum_values", "SUMX"), ("min_values", "MINX"), ("max_values", "MAXX"),
+    ] {
+        assert picked(pair.0, "", [node("agg"), node("field_ref")]) == pair.1
+        assert picked(pair.0, "", [node("agg"), node("literal")]) == "-"
+    }
+    assert picked("remove_filter", "T", [node("agg"), node("field_ref")]) == "-"
+    assert picked("selected_value", "", [node("field_ref"), node("literal")]) == "SELECTEDVALUE"
+    assert picked("multiple_round", "", [node("agg"), node("literal")]) == "MROUND"
+    for pair in [("reset_filter", "ALL"), ("selected_filter", "ALLSELECTED"), ("add_filter", "FILTER")] {
+        assert picked(pair.0, "T", [node("agg"), node("func")]) == pair.1
+        assert picked(pair.0, "", [node("agg"), node("func")]) == "-"
+        assert picked(pair.0, "T", [node("agg"), node("literal")]) == "-"
+    }
+    assert picked("replace_filter", "", [node("agg"), comparison("eq", "field_ref", "literal")]) == "CALCULATE"
+    assert picked("replace_filter", "", [node("agg"), comparison("ge", "literal", "field_ref")]) == "CALCULATE"
+    assert picked("replace_filter", "", [node("agg"), comparison("eq", "field_ref", "field_ref")]) == "-"
+    assert picked("replace_filter", "", [node("agg"), comparison("and", "binary", "binary")]) == "CALCULATE"
+    assert picked("replace_filter", "", [node("agg"), comparison("add", "field_ref", "literal")]) == "-"
+    let ordered: Vec<Operand> = [node("agg"), node("field_ref"), node("field_ref")]
+    assert picked("prior_in_partition", "T", ordered) == "FILTER"
+    assert picked("prior_in_partition", "", ordered) == "-"
+}
+
+test "generated text" {
+    assert binary_modifier("FILTER", "O'Hare", "[m]", "x > 1") == "CALCULATE([m], FILTER('O''Hare', x > 1))"
+    assert binary_modifier("REMOVEFILTERS", "T", "[m]", "T[a]") == "CALCULATE([m], REMOVEFILTERS(T[a]))"
+    assert binary_modifier("SUMX", "T", "[m]", "T[a]") == "SUMX(VALUES(T[a]), [m])"
+    assert binary_modifier("ALL", "T", "[m]", "c") == "CALCULATE([m], FILTER(ALL('T'), c))"
+    assert binary_modifier("MROUND", "T", "[m]", "5") == "MROUND([m], 5)"
+    assert unary_modifier("REMOVEFILTERS", "T", "[m]") == "CALCULATE([m], REMOVEFILTERS('T'))"
+    assert unary_modifier("ALLSELECTED", "T", "[m]") == "CALCULATE([m], ALLSELECTED('T'))"
+    assert unary_modifier("AVERAGEX", "T", "[m]") == "AVERAGEX('T', [m])"
+    assert unary_modifier("ISINSCOPE", "T", "T[a]") == "ISINSCOPE(T[a])"
+    assert prior_in_partition("T", "[m]", "T[k]", "T[o]") == "(VAR __key = SELECTEDVALUE(T[k]) VAR __rank = MIN(T[o]) RETURN CALCULATE([m], FILTER(ALL('T'), ISBLANK(__key) || T[k] = __key && T[o] < __rank)))"
+}

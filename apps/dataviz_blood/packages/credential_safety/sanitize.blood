@@ -1,0 +1,278 @@
+namespace dv.credential_safety
+
+priv const REDACTED: str = "[REDACTED]"
+priv const NUL_PROBE_BYTES: u64 = 4096
+
+pub struct Finding {
+    pub kind: str
+    pub severity: str
+    pub source: str
+    pub line: Option<u64>
+    pub message: str
+}
+
+pub struct Report {
+    pub findings: Vec<Finding>
+    pub scanned_files: u64
+    pub redactions: u64
+    pub skipped_files: u64
+}
+
+pub struct Sanitized {
+    pub text: str
+    pub report: Report
+}
+
+@derive(Copy)
+priv enum Boundary {
+    Token
+    Word
+    Open
+}
+
+priv struct Collector {
+    source: str
+    newlines: Vec<u64>
+    findings: Vec<Finding>
+    spans: Vec<(u64, u64)>
+    seen: std.BTreeSet<(str, u64)>
+}
+
+priv fn finding(kind: str, source: str, line: Option<u64>, key: str) -> Finding {
+    Finding {
+        kind: kind.clone(),
+        severity: "high",
+        source: source.clone(),
+        line,
+        message: "Possible embedded credential in field '$key'. The value was redacted.",
+    }
+}
+
+priv fn count_below(sorted: Vec<u64>, limit: u64) -> u64 {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if sorted[middle] < limit { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn add(mut collector: Collector, kind: str, start: u64, value: regex.Span, key: str) {
+    let line = count_below(collector.newlines, start) + 1
+    collector.spans.push((value.lo, value.hi))
+    if collector.seen.insert((kind.clone(), line)) { collector.findings.push(finding(kind, collector.source, .Some(line), key)) }
+}
+
+priv fn is_literal(value: str, patterns: Patterns) -> bool {
+    let cleaned = dv.pycompat.strip(value).trim_matches("'\"")
+    !cleaned.is_empty() && !regex.is_match(patterns.placeholder, cleaned)
+}
+
+priv fn next_offset(text: str, offset: u64) -> u64 {
+    if offset >= text.len() { offset + 1 } else { offset + std.text.decode_char(text, offset).len }
+}
+
+priv struct QuoteSearch {
+    quote: u8
+    from: u64
+    found: u64
+    ready: bool
+}
+
+priv fn next_quote(text: str, mut search: QuoteSearch, from: u64) -> u64 {
+    if search.ready && from >= search.from && from <= search.found { return search.found }
+    let at = from
+    while at < text.len() && text.byte(at) != search.quote { at += 1 }
+    search = QuoteSearch { quote: search.quote, from, found: at, ready: true }
+    at
+}
+
+priv fn scan_quoted(text: str, patterns: Patterns, mut collector: Collector) {
+    let position: u64 = 0
+    let single = QuoteSearch { quote: '\'', from: 0, found: 0, ready: false }
+    let double = QuoteSearch { quote: '"', from: 0, found: 0, ready: false }
+    while position < text.len() {
+        let .Some(captures) = patterns.quoted_prefix.captures_at(text, position) else { break }
+        let .Some(whole) = captures.get(0) else { break }
+        let .Some(key) = captures.get(1) else { break }
+        let .Some(quote) = captures.get(2) else { break }
+        let from = whole.hi
+        let next = count_below(collector.newlines, from)
+        let line_end = if next < collector.newlines.len() { collector.newlines[next] } else { text.len() }
+        let end = if text.byte(quote.lo) == '"' { next_quote(text, mut double, from) } else { next_quote(text, mut single, from) }
+        if end < line_end {
+            if is_literal(text[from..end], patterns) {
+                add(mut collector, "embedded_secret", whole.lo, regex.Span { lo: from, hi: end }, text[key.lo..key.hi])
+            }
+            position = end + 1
+        } else {
+            position = next_offset(text, whole.lo)
+        }
+    }
+}
+
+priv fn is_scheme(value: str) -> bool {
+    for scheme in ["bearer", "basic", "digest"] {
+        if std.text.eq_ignore_ascii_case(value, scheme) { return true }
+    }
+    false
+}
+
+priv fn scan_assignments(text: str, matcher: regex.Matcher, patterns: Patterns, mut collector: Collector) {
+    let position: u64 = 0
+    while position < text.len() {
+        let .Some(captures) = matcher.captures_at(text, position) else { break }
+        let .Some(whole) = captures.get(0) else { break }
+        let .Some(key) = captures.get(1) else { break }
+        let .Some(value) = captures.get(2) else { break }
+        position = whole.hi
+        let name = text[key.lo..key.hi].clone()
+        let found = text[value.lo..value.hi].clone()
+        let scheme = std.text.eq_ignore_ascii_case(name, "authorization") && is_scheme(found)
+        if !scheme && is_literal(found, patterns) { add(mut collector, "embedded_secret", whole.lo, value, name) }
+    }
+}
+
+priv fn is_ascii_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn is_word_before(text: str, offset: u64, patterns: Patterns) -> bool {
+    if offset == 0 { return false }
+    let start = std.text.char_start_before(text, offset)
+    if text.byte(start) < 128 { return is_ascii_word(text.byte(start)) }
+    regex.is_match(patterns.word, text[start..offset].clone())
+}
+
+priv fn is_bounded(text: str, whole: regex.Span, boundary: Boundary, patterns: Patterns) -> bool {
+    match boundary {
+        .Token => {
+            let before = whole.lo > 0 && is_ascii_word(text.byte(whole.lo - 1))
+            let after = whole.hi < text.len() && is_ascii_word(text.byte(whole.hi))
+            !before && !after
+        }
+        .Word => !is_word_before(text, whole.lo, patterns),
+        .Open => true,
+    }
+}
+
+priv fn scan_labeled(text: str, matcher: regex.Matcher, kind: str, label: str, boundary: Boundary, patterns: Patterns, mut collector: Collector) {
+    let position: u64 = 0
+    while position < text.len() {
+        let .Some(captures) = matcher.captures_at(text, position) else { break }
+        let .Some(whole) = captures.get(0) else { break }
+        let .Some(value) = captures.get(1) else { break }
+        if is_bounded(text, whole, boundary, patterns) {
+            if is_literal(text[value.lo..value.hi], patterns) { add(mut collector, kind, whole.lo, value, label) }
+            position = whole.hi
+        } else {
+            position = next_offset(text, whole.lo)
+        }
+    }
+}
+
+priv fn line_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) != '\r' && text.byte(end) != '\n' { end += 1 }
+    end
+}
+
+priv fn scan_private_keys(text: str, patterns: Patterns, mut collector: Collector) {
+    let position: u64 = 0
+    let closing = regex.find_at(patterns.key_end, text, 0)
+    while position < text.len() {
+        let .Some(begin) = regex.find_at(patterns.key_begin, text, position) else { break }
+        if closing is .Some(found) && found.lo < begin.hi { closing = regex.find_at(patterns.key_end, text, begin.hi) }
+        let end = if closing is .Some(found) { found.hi } else { line_end(text, begin.hi) }
+        add(mut collector, "embedded_secret", begin.lo, regex.Span { lo: begin.lo, hi: end }, "private_key")
+        position = end
+    }
+}
+
+priv fn merged(spans: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let sorted = spans.clone()
+    sorted.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<(u64, u64)> = []
+    for (start, end) in sorted {
+        let last = out.len()
+        if last > 0 && start < out[last - 1].1 {
+            if end > out[last - 1].1 { out[last - 1].1 = end }
+        } else {
+            out.push((start, end))
+        }
+    }
+    out
+}
+
+priv fn unique(findings: Vec<Finding>) -> Vec<Finding> {
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<Finding> = []
+    for entry in findings {
+        let line = entry.line ?? 0
+        if seen.insert("${entry.kind} $line ${entry.source.len()} ${entry.source}${entry.message}") { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn sanitize(text: str, source: str, patterns: Patterns) -> Sanitized {
+    let newlines: Vec<u64> = []
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { newlines.push(i) }
+    }
+    let collector = Collector { source: source.clone(), newlines, findings: [], spans: [], seen: std.BTreeSet.new<(str, u64)>() }
+    scan_quoted(text, patterns, mut collector)
+    scan_assignments(text, patterns.connection, patterns, mut collector)
+    scan_assignments(text, patterns.unquoted, patterns, mut collector)
+    scan_labeled(text, patterns.bearer, "bearer_token", "Bearer", .Word, patterns, mut collector)
+    scan_labeled(text, patterns.auth_basic, "embedded_secret", "Authorization", .Word, patterns, mut collector)
+    scan_labeled(text, patterns.auth_digest, "embedded_secret", "Authorization", .Word, patterns, mut collector)
+    scan_labeled(text, patterns.url_userinfo, "embedded_secret", "url_userinfo", .Open, patterns, mut collector)
+    scan_private_keys(text, patterns, mut collector)
+    scan_labeled(text, patterns.known_token, "bearer_token", "token", .Token, patterns, mut collector)
+    let accepted = merged(collector.spans)
+    let out = ""
+    let cursor: u64 = 0
+    for (start, end) in accepted {
+        out.push(text[cursor..start])
+        out.push(REDACTED)
+        cursor = end
+    }
+    out.push(text[cursor..])
+    let report = Report { findings: collector.findings, scanned_files: 0, redactions: accepted.len(), skipped_files: 0 }
+    Sanitized { text: out, report }
+}
+
+pub struct SourceFile {
+    pub source: str
+    pub raw: Vec<u8>
+}
+
+pub struct Scanner {
+    priv patterns: Patterns
+}
+
+pub fn Scanner.sanitize_text(scanner: Scanner, text: str, source: str) -> Sanitized { sanitize(text, source, scanner.patterns) }
+
+pub fn Scanner.scan_files(scanner: Scanner, files: Vec<SourceFile>) -> Report { scan_all(files, scanner.patterns) }
+
+priv fn is_binary(raw: Vec<u8>) -> bool {
+    for i in 0..std.num.min<u64>(raw.len(), NUL_PROBE_BYTES) {
+        if raw[i] == 0 { return true }
+    }
+    false
+}
+
+priv fn scan_all(files: Vec<SourceFile>, patterns: Patterns) -> Report {
+    let findings: Vec<Finding> = []
+    let scanned: u64 = 0
+    let redactions: u64 = 0
+    for file in files {
+        if is_binary(file.raw) { continue }
+        scanned += 1
+        let bom = file.raw.len() >= 3 && file.raw[0] == 0xef && file.raw[1] == 0xbb && file.raw[2] == 0xbf
+        let body = std.text.from_utf8_lossy(file.raw[if bom { 3 } else { 0 }..file.raw.len()])
+        let report = sanitize(body, file.source, patterns).report
+        redactions += report.redactions
+        for entry in report.findings { findings.push(entry.clone()) }
+    }
+    Report { findings: unique(findings), scanned_files: scanned, redactions, skipped_files: files.len() - scanned }
+}

@@ -1,0 +1,28 @@
+namespace dv.service_query
+
+priv fn staged_text(limits: SnapshotLimits, count: u64) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        let rows: Vec<Vec<Cell>> = []
+        for i in 0..count { rows.push([.Scalar(.Int(std.bigint.BigInt.from_u64(i))), .Scalar(.String("${i + 1000}"))]) }
+        let staged = stage_dataset(Dataset { name: "t", columns: ["n", "t"], rows, window: .None }, .None, "/work", limits) catch { problem => return problem.message }
+        let bytes = std.sys.Fs.read(staged.path)?
+        if staged.bytes == bytes.len() && staged.rows == count { "ok" } else { "wrong size" }
+    }
+}
+
+test "staged datasets keep their size and limits across row groups" {
+    assert staged_text(SnapshotLimits {}, 0)? == "ok"
+    assert staged_text(SnapshotLimits { batch_rows: 300, row_group_rows: .Some(1000) }, 2500)? == "ok"
+    assert staged_text(SnapshotLimits { batch_rows: 300, row_group_bytes: .Some(4000) }, 2500)? == "ok"
+    assert staged_text(SnapshotLimits { batch_rows: 300, max_snapshot_bytes: 100 }, 2500)? == "Snapshot exceeds byte budget"
+}
+
+test "a new staging directory is accepted whatever the umask" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let parent = "/tmp/dataviz-staging-${new_token()?}"
+        defer drop_directory(parent)
+        let _ = private_directory("$parent/stage")?
+        assert stat_of("$parent/stage")?.mode.to_u32() & 511 == 448
+    }
+}

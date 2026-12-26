@@ -1,0 +1,311 @@
+namespace dv.service_query
+
+priv struct Term {
+    fields: Vec<str>
+    sql: str
+}
+
+priv struct Frame {
+    alias: u64
+    parent: Option<u64>
+    terms: Vec<Term>
+    keys: Vec<str>
+}
+
+priv struct RowSet {
+    sql: str
+    keys: Vec<str>
+    given: bool
+}
+
+priv struct Compiler {
+    plan: Plan
+    model: SemanticModel
+    sql: Sql
+    b: Bindings
+    filtered: Vec<Term>
+    current: Vec<Term>
+    rendered: std.BTreeMap<str, str>
+    layers: Vec<Vec<str>>
+    levels: Vec<u64>
+    frames: Vec<Frame>
+    frame: Option<u64>
+    serial: u64
+}
+
+priv fn shares(a: [str], b: [str]) -> bool {
+    for x in a {
+        if listed_in(b, x) { return true }
+    }
+    false
+}
+
+priv fn all_in(a: [str], b: [str]) -> bool {
+    for x in a {
+        if !listed_in(b, x) { return false }
+    }
+    true
+}
+
+priv fn has_term(terms: [Term], sql: str) -> bool {
+    for t in terms {
+        if t.sql == sql { return true }
+    }
+    false
+}
+
+priv fn conditions(plan: Plan, terms: [Term], domain: Option<u64>) -> str fails { dv.service_core.ServiceError } {
+    let parts: Vec<str> = []
+    for t in terms {
+        let count: u64 = 0
+        for f in t.fields {
+            if alias_owner(plan, f) is .Some(i) {
+                let inside = match domain {
+                    .Some(d) => d == i,
+                    .None => !plan.detached.contains(i),
+                }
+                if inside { count += 1 }
+            }
+        }
+        if count > 0 && count != t.fields.len() { fail unsupported() }
+        if count > 0 || t.fields.is_empty() { parts.push("(${t.sql})") }
+    }
+    if parts.is_empty() { "" } else { " WHERE ${joined(parts, " AND ")}" }
+}
+
+priv fn without(terms: [Term], target: [str]) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    let next: Vec<Term> = []
+    for t in terms {
+        if !shares(t.fields, target) { next.push(t.clone()) } else if !all_in(t.fields, target) { fail unsupported() }
+    }
+    next
+}
+
+priv fn steady(value: str) -> str { "CAST(format('{:.14e}',CAST(($value) AS DOUBLE)) AS DOUBLE)" }
+
+priv fn table_fields(plan: Plan, model: SemanticModel, entity: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let .Some(owner) = index_of(plan.owners, entity) else {
+        if find_entity(model, entity).is_none() { fail unsupported() }
+        return []
+    }
+    if owner != 0 {
+        for step in plan.steps {
+            if step.parent == owner { fail unsupported() }
+        }
+    }
+    let out = std.BTreeSet.new<str>()
+    for entry in plan.aliases.entries_cloned() {
+        if alias_owner(plan, entry.1) is .Some(i) && (i == owner || (owner == 0 && !plan.detached.contains(i))) {
+            let _ = out.insert(entry.1.clone())
+        }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn collect_row_fields(e: Expression, mut found: std.BTreeSet<str>) {
+    if e.kind is "agg" | "modify" { return }
+    if e.kind == "field_ref" {
+        let _ = found.insert(e.name.clone())
+        return
+    }
+    for child in e.children { collect_row_fields(child, mut found) }
+}
+
+priv fn row_fields(e: Expression) -> Vec<str> {
+    let found = std.BTreeSet.new<str>()
+    collect_row_fields(e, mut found)
+    found.to_vec_cloned()
+}
+
+priv fn next_level(levels: [u64], sql: str) -> u64 {
+    let level: u64 = 0
+    let at: u64 = 0
+    loop {
+        let .Some(found) = (try sql.find_from("g.v", at)).ok() else { return level }
+        let end = found + 3
+        while end < sql.len() && std.text.is_ascii_digit(sql.byte(end)) { end += 1 }
+        if (try std.num.parse_u64(sql[found + 3..end])).ok() is .Some(id) && id < levels.len() {
+            level = std.num.max(level, levels[id] + 1)
+        }
+        at = end
+    }
+}
+
+priv fn lift(mut c: Compiler, sql: str) -> str {
+    for frame in c.frames {
+        if sql.contains("r${frame.alias}.") { return sql.clone() }
+    }
+    let level = next_level(c.levels, sql)
+    if c.layers.len() == level { c.layers.push([]) }
+    let id = c.levels.len()
+    c.layers[level].push("$sql AS v$id")
+    c.levels.push(level)
+    "g.v$id"
+}
+
+priv fn cache_key(c: Compiler, e: Expression, terms: [Term], by_row: bool) -> str {
+    let text = Expression.to_value(e).encode()
+    let scope = if c.frame.is_some() { "inner" } else { "" }
+    if text.contains("\"outer_context\"") || text.contains("\"row_value\"") {
+        scope = "f"
+        for frame in c.frames { scope.push("${frame.alias},") }
+        if c.frame is .Some(index) { scope.push(":$index") }
+    }
+    let out = "$by_row|$scope|${text.len()}:$text"
+    for t in terms { out.push("|${t.sql.len()}:${t.sql}") }
+    out
+}
+
+priv fn ctx_render(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let key = cache_key(c, e, terms, false)
+    if c.rendered.get_cloned(key) is .Some(known) { return known }
+    let sql = ctx_compute(mut c, e, terms)?
+    let long = e.kind != "modify" && sql.len() > 256 && sql.contains("g.v") && !sql.contains("error(")
+    let out = if sql.starts_with("(SELECT ") || long { lift(mut c, sql) } else { sql }
+    c.rendered.insert(key, out.clone())
+    out
+}
+
+priv fn ctx_row(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let key = cache_key(c, e, terms, true)
+    if c.rendered.get_cloned(key) is .Some(known) { return known }
+    let out = if e.kind is "agg" | "modify" {
+        ctx_render(mut c, e, terms)?
+    } else if e.kind == "field_ref" {
+        render(c.sql, mut c.b, e)?
+    } else if relabel_lists(c.sql, mut c.b, e)? is .Some(lists) {
+        relabeled(ctx_row(mut c, e.children[0], terms)?, lists)
+    } else {
+        let args: Vec<str> = []
+        for i in 0..e.children.len() { args.push(if is_constant(e, i) { "" } else { ctx_row(mut c, e.children[i], terms)? }) }
+        combine(c.sql, mut c.b, e, args)?
+    }
+    c.rendered.insert(key, out.clone())
+    out
+}
+
+priv fn cleared(c: Compiler, terms: Vec<Term>, entity: str) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    if entity.is_empty() { return [] }
+    without(terms, table_fields(c.plan, c.model, entity)?)?
+}
+
+priv fn aside(c: Compiler, shape: str, terms: [Term], move next: Vec<Term>) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    if shape == "" { return next }
+    if shape != "aside" { fail unsupported() }
+    for t in terms {
+        if !has_term(next, t.sql) && !has_term(c.current, t.sql) { fail unsupported() }
+    }
+    next
+}
+
+priv fn reselected(c: Compiler, terms: [Term], target: [str]) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    if c.frame.is_some() { fail unsupported() }
+    let _ = without(c.filtered, target)?
+    let next = without(terms, target)?
+    for t in c.filtered {
+        if shares(t.fields, target) { next.push(t.clone()) }
+    }
+    next
+}
+
+priv fn step_outside(mut c: Compiler) -> (u64, Vec<Term>) fails { dv.service_core.ServiceError } {
+    let .Some(index) = c.frame else { fail unsupported() }
+    c.frame = c.frames[index].parent
+    (index, c.frames[index].terms.clone())
+}
+
+priv fn open_frame(mut c: Compiler, rows: RowSet, terms: Vec<Term>) -> (u64, Vec<Term>) fails { dv.service_core.ServiceError } {
+    let kept = (try without(terms, rows.keys)).ok()
+    if kept.is_none() && !rows.given { fail unsupported() }
+    let next = kept ?? terms.clone()
+    let alias = c.serial
+    c.serial += 1
+    for i in 0..rows.keys.len() {
+        next.push(Term { fields: [rows.keys[i].clone()], sql: "${ident(rows.keys[i])?} IS NOT DISTINCT FROM r$alias.x$i" })
+    }
+    c.frames.push(Frame { alias, parent: c.frame, terms: terms.clone(), keys: rows.keys.clone() })
+    c.frame = .Some(c.frames.len() - 1)
+    (alias, next)
+}
+
+priv fn close_frame(mut c: Compiler) {
+    if c.frames.try_pop() is .Some(frame) { c.frame = frame.parent }
+}
+
+priv fn context_statement(plan: Plan, model: SemanticModel, sql: Sql, mut b: Bindings, mut ctes: Vec<str>, names: [str]) -> str fails { dv.service_core.ServiceError } {
+    let q = plan.query
+    let filtered: Vec<Term> = []
+    for p in q.filters { filtered.push(Term { fields: field_names(p.expression), sql: filter_sql(sql, mut b, p)? }) }
+    let current = filtered.clone()
+    let group: Vec<str> = []
+    let order: Vec<str> = []
+    for i in 0..q.group_by.len() {
+        let col = render(sql, mut b, q.group_by[i])?
+        group.push("$col AS k$i")
+        order.push("${i + 1}")
+        current.push(Term { fields: field_names(q.group_by[i]), sql: "($col) IS NOT DISTINCT FROM g.k$i" })
+    }
+    let driving = if group.is_empty() { "SELECT 0 AS __snapshot_row" } else {
+        "SELECT ${joined(group, ",")},min(__snapshot_row) AS __snapshot_row FROM __secured${conditions(plan, filtered, .None)?} GROUP BY ${joined(order, ",")}"
+    }
+    ctes.push("__groups AS ($driving)")
+    let c = Compiler {
+        plan: plan.clone(), model: model.clone(), sql: sql.clone(), b: b.clone(), filtered, current,
+        rendered: std.BTreeMap.new<str, str>(), layers: [], levels: [], frames: [], frame: .None, serial: 0,
+    }
+    let start = c.current.clone()
+    let projections: Vec<str> = []
+    for i in 0..q.select.len() {
+        projections.push("(${ctx_render(mut c, q.select[i].expression, start)?}) AS ${ident(names[i])?}")
+    }
+    let predicates: Vec<str> = []
+    let winners: Option<(u64, u64, str)> = .None
+    for p in plan.having {
+        if p.expression.kind == "modify" && p.expression.name == "rank_desc" {
+            if winners.is_some() { fail unsupported() }
+            winners = .Some(ranked(mut c, p)?)
+        } else {
+            predicates.push(having_sql(mut c, p, start)?)
+        }
+    }
+    b = c.b.clone()
+    let groups = "__groups"
+    for level in 0..c.layers.len() {
+        ctes.push("__values$level AS (SELECT g.*,${joined(c.layers[level], ",")} FROM $groups g)")
+        groups = "__values$level"
+    }
+    let rank = ""
+    if winners is .Some(w) {
+        ctes.push("scores AS (SELECT DISTINCT g.k${w.0},(${w.2}) AS score FROM $groups g)")
+        ctes.push("winners AS (SELECT k${w.0} FROM scores QUALIFY rank() OVER (ORDER BY score DESC NULLS LAST)<=${w.1})")
+        rank = " SEMI JOIN winners w ON g.k${w.0} IS NOT DISTINCT FROM w.k${w.0}"
+    }
+    let tests = if predicates.is_empty() { "" } else { " WHERE ${joined(predicates, " AND ")}" }
+    selection(sql, q, names, projections, "$groups g$rank$tests", .Some("g.__snapshot_row"), omitted_when_blank(q))?
+}
+
+priv fn ranked(mut c: Compiler, p: Predicate) -> (u64, u64, str) fails { dv.service_core.ServiceError } {
+    if p.expression.children.len() != 2 || p.values.len() != 1 { fail unsupported() }
+    let .Some(n) = whole_number(p.values[0]) else { fail unsupported() }
+    if n < 1 || n > 10000 || p.op != "lte" { fail unsupported() }
+    let .Some(i) = position_of(c.plan.query.group_by, p.expression.children[0]) else { fail unsupported() }
+    let terms = c.filtered.clone()
+    terms.push(c.current[c.filtered.len() + i].clone())
+    (i, n, ctx_render(mut c, p.expression.children[1], terms)?)
+}
+
+priv fn having_sql(mut c: Compiler, p: Predicate, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let measure = ctx_render(mut c, p.expression, terms)?
+    if p.op == "is_not_null" && p.values.is_empty() { return "($measure) IS NOT NULL" }
+    let sign = match p.op {
+        "eq" => "=",
+        "ne" => "<>",
+        "gt" => ">",
+        "gte" => ">=",
+        "lt" => "<",
+        "lte" => "<=",
+        _ => fail unsupported(),
+    }
+    if p.values.len() != 1 || !p.values[0].is_number() { fail unsupported() }
+    "coalesce(($measure),0) $sign ${bind(mut c.b, scalar_of(p.values[0])?)?}"
+}

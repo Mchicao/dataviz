@@ -1,0 +1,181 @@
+namespace dv.static_semantic_audit
+
+priv const PROPERTIES: [str; 7] = [
+    "dataType:", "formatString:", "sourceColumn:", "summarizeBy:", "lineageTag:", "displayFolder:", "description:",
+]
+
+priv struct Table {
+    name: str
+    objects: std.BTreeMap<str, u64>
+    names: Vec<str>
+    expressions: Vec<str>
+}
+
+priv struct Model {
+    tables: Vec<Table>
+    index: std.BTreeMap<str, u64>
+}
+
+priv struct Declaration {
+    name: str
+    expression: str
+}
+
+priv struct Relationship {
+    id: str
+    from_table: str
+    from_column: str
+    to_table: str
+    to_column: str
+}
+
+priv fn find_byte(text: str, from: u64, c: u8) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != c { at += 1 }
+    at
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let c: u32 = decoded.c
+        if c != 0x1f && !std.text.is_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    at
+}
+
+priv fn bare_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != '=' && skip_space(text, at) == at { at += std.text.decode_char(text, at).len }
+    at
+}
+
+priv fn assigned_expression(line: str, at: u64) -> Option<str> {
+    if at == line.len() { return .Some("") }
+    let sign = skip_space(line, at)
+    if sign == line.len() || line.byte(sign) != '=' { return .None }
+    .Some(line[skip_space(line, sign + 1)..].clone())
+}
+
+priv fn declaration(line: str) -> Option<Declaration> {
+    let from = skip_space(line, 0)
+    let word: u64 = if line[from..].starts_with("measure") { 7 } else if line[from..].starts_with("column") { 6 } else { 0 }
+    if word == 0 { return .None }
+    let start = skip_space(line, from + word)
+    if start == from + word || start == line.len() { return .None }
+    let quote = line.byte(start)
+    if quote == '\'' || quote == '"' {
+        let end = find_byte(line, start + 1, quote)
+        if end < line.len() && end > start + 1 {
+            if assigned_expression(line, end + 1) is .Some(expression) {
+                return .Some(Declaration { name: dv.pycompat.strip(line[start + 1..end].clone()), expression: expression.clone() })
+            }
+        }
+    }
+    let end = bare_end(line, start)
+    if end == start { return .None }
+    let .Some(expression) = assigned_expression(line, end) else { return .None }
+    .Some(Declaration { name: dv.pycompat.strip(line[start..end].clone()), expression })
+}
+
+priv fn table_name(line: str) -> Option<str> {
+    if !line.starts_with("table") { return .None }
+    let start = skip_space(line, 5)
+    if start == 5 || start == line.len() { return .None }
+    let quote = line.byte(start)
+    if (quote == '\'' || quote == '"') && find_byte(line, start + 1, quote) == line.len() - 1 && line.len() > start + 2 {
+        return .Some(dv.pycompat.strip(line[start + 1..line.len() - 1].clone()))
+    }
+    .Some(dv.pycompat.strip(line[start..].clone()))
+}
+
+priv fn is_property(line: str) -> bool {
+    for property in PROPERTIES { if line.starts_with(property) { return true } }
+    false
+}
+
+priv fn read_objects(name: str, lines: Vec<str>) -> Table {
+    let table = Table { name: name.clone(), objects: std.BTreeMap.new<str, u64>(), names: [], expressions: [] }
+    let at: u64 = 1
+    while at < lines.len() {
+        let current = declaration(lines[at])
+        at += 1
+        let .Some(found) = current else { continue }
+        let parts: Vec<str> = []
+        if !found.expression.is_empty() { parts.push(found.expression.clone()) }
+        while at < lines.len() {
+            let line = lines[at].clone()
+            if declaration(line).is_some() || dv.pycompat.lstrip(line).starts_with("partition ") { break }
+            let stripped = dv.pycompat.strip(line)
+            if !stripped.is_empty() && !stripped.starts_with("///") && !is_property(stripped) { parts.push(stripped) }
+            at += 1
+        }
+        let expression = dv.pycompat.strip(std.text.join(parts, "\n"))
+        if table.objects.get_cloned(found.name) is .Some(slot) {
+            table.expressions[slot] = expression
+        } else {
+            table.objects.insert(found.name.clone(), table.names.len())
+            table.names.push(found.name.clone())
+            table.expressions.push(expression)
+        }
+    }
+    table
+}
+
+priv fn read_model(files: Vec<str>) -> Model {
+    let model = Model { tables: [], index: std.BTreeMap.new<str, u64>() }
+    for content in files {
+        let lines = dv.pycompat.splitlines(content)
+        if lines.is_empty() { continue }
+        let .Some(name) = table_name(dv.pycompat.strip(lines[0])) else { continue }
+        let table = read_objects(name, lines)
+        if model.index.get_cloned(name) is .Some(slot) {
+            model.tables[slot] = table
+        } else {
+            model.index.insert(name.clone(), model.tables.len())
+            model.tables.push(table)
+        }
+    }
+    model
+}
+
+priv fn has_object(model: Model, table: str, name: str) -> bool {
+    let .Some(slot) = model.index.get_cloned(table) else { return false }
+    model.tables[slot].objects.contains(name)
+}
+
+priv fn relationship_id(line: str) -> Option<str> {
+    if !line.starts_with("relationship") { return .None }
+    let start = skip_space(line, 12)
+    if start == 12 || start == line.len() { return .None }
+    .Some(line[start..].clone().trim_matches(" '\"").clone())
+}
+
+priv fn read_relationships(files: Vec<str>) -> Vec<Relationship> {
+    let out: Vec<Relationship> = []
+    for content in files {
+        let open = false
+        for raw in dv.pycompat.splitlines(content) {
+            let line = dv.pycompat.strip(raw)
+            if relationship_id(line) is .Some(id) {
+                out.push(Relationship { id: id.clone(), from_table: "", from_column: "", to_table: "", to_column: "" })
+                open = true
+                continue
+            }
+            let colon = find_byte(line, 0, ':')
+            if !open || colon == line.len() { continue }
+            let value = dv.pycompat.strip(line[colon + 1..].clone()).trim_matches("'\"").clone()
+            let last = out.len() - 1
+            match line[0..colon] {
+                "fromTable" => out[last].from_table = value,
+                "fromColumn" => out[last].from_column = value,
+                "toTable" => out[last].to_table = value,
+                "toColumn" => out[last].to_column = value,
+                _ => {}
+            }
+        }
+    }
+    out
+}

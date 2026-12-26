@@ -13,6 +13,7 @@ import type { DataType, Metric, Operation, SemanticModel } from './types';
 
 import { DEFAULT_CSV_LIMITS, LOCAL_DATASET_SCHEMA_VERSION } from './dataset';
 import type { CsvLimits, LocalDataset, LocalDatasetColumn } from './dataset';
+import { tr } from '../uiText';
 
 export * from './dataset';
 
@@ -26,38 +27,38 @@ export function parseLocalCsv(
 ): LocalDataset {
   assertLimits(limits);
   if (utf8ByteLength(text) > limits.maxBytes) {
-    throw new Error(`El CSV supera el límite de ${formatBytes(limits.maxBytes)}.`);
+    throw new Error(tr(`El CSV supera el límite de ${formatBytes(limits.maxBytes)}.`, `The CSV exceeds the ${formatBytes(limits.maxBytes)} limit.`));
   }
 
   const records = parseRecords(text);
-  if (records.length === 0) {throw new Error('El CSV está vacío.');}
+  if (records.length === 0) {throw new Error(tr('El CSV está vacío.', 'The CSV is empty.'));}
   const rawHeaders = records[0].cells.map((header, index) => (
     index === 0 ? header.replace(/^\uFEFF/, '').trim() : header.trim()
   ));
   if (rawHeaders.length > limits.maxColumns) {
-    throw new Error(`El CSV supera el límite de ${limits.maxColumns} columnas.`);
+    throw new Error(tr(`El CSV supera el límite de ${limits.maxColumns} columnas.`, `The CSV exceeds the limit of ${limits.maxColumns} columns.`));
   }
   if (rawHeaders.some((header) => header.length === 0)) {
-    throw new Error('El CSV contiene encabezados vacíos.');
+    throw new Error(tr('El CSV contiene encabezados vacíos.', 'The CSV has empty headers.'));
   }
   if (rawHeaders.some((header) => CONTROL_CHARS.test(header))) {
-    throw new Error('El CSV contiene caracteres de control en los encabezados.');
+    throw new Error(tr('El CSV contiene caracteres de control en los encabezados.', 'The CSV has control characters in its headers.'));
   }
   const foldedHeaders = rawHeaders.map((header) => header.toLocaleLowerCase(CASE_FOLD_LOCALE));
   if (new Set(foldedHeaders).size !== foldedHeaders.length) {
-    throw new Error('El CSV contiene encabezados duplicados.');
+    throw new Error(tr('El CSV contiene encabezados duplicados.', 'The CSV has duplicate headers.'));
   }
 
   const dataRecords = records
     .slice(1)
     .filter((entry) => !isBlankRecord(entry));
   if (dataRecords.length > limits.maxRows) {
-    throw new Error(`El CSV supera el límite de ${limits.maxRows} filas.`);
+    throw new Error(tr(`El CSV supera el límite de ${limits.maxRows} filas.`, `The CSV exceeds the limit of ${limits.maxRows} rows.`));
   }
   for (const { cells, line } of dataRecords) {
     if (cells.length !== rawHeaders.length) {
       throw new Error(
-        `La fila ${line} tiene ${cells.length} columnas; se esperaban ${rawHeaders.length}.`,
+        tr(`La fila ${line} tiene ${cells.length} columnas; se esperaban ${rawHeaders.length}.`, `Row ${line} has ${cells.length} columns; ${rawHeaders.length} were expected.`),
       );
     }
   }
@@ -188,11 +189,11 @@ function parseRecords(text: string): ParsedRecord[] {
     }
     if (afterQuote && char !== ',' && char !== '\r' && char !== '\n') {
       if (/\s/.test(char)) {continue;}
-      throw new Error(`CSV inválido: carácter inesperado después de una comilla en posición ${index + 1}.`);
+      throw new Error(tr(`CSV inválido: carácter inesperado después de una comilla en posición ${index + 1}.`, `Invalid CSV: unexpected character after a quote at position ${index + 1}.`));
     }
     if (char === '"') {
       if (field.length > 0) {
-        throw new Error(`CSV inválido: comilla inesperada en posición ${index + 1}.`);
+        throw new Error(tr(`CSV inválido: comilla inesperada en posición ${index + 1}.`, `Invalid CSV: unexpected quote at position ${index + 1}.`));
       }
       quoted = true;
       rowQuoted = true;
@@ -207,7 +208,7 @@ function parseRecords(text: string): ParsedRecord[] {
       field += char;
     }
   }
-  if (quoted) {throw new Error('CSV inválido: falta cerrar una comilla.');}
+  if (quoted) {throw new Error(tr('CSV inválido: falta cerrar una comilla.', 'Invalid CSV: a quote is not closed.'));}
   if (field.length > 0 || row.length > 0 || afterQuote) {pushRow();}
   return rows;
 }

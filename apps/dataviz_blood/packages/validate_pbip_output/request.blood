@@ -1,0 +1,199 @@
+namespace dv.validate_pbip_output
+
+priv struct SourceFile {
+    filename: str
+    readable: bool
+    content: str
+}
+
+priv struct Visual {
+    is_dir: bool
+    visual_json_exists: bool
+    readable: bool
+    content: str
+}
+
+priv struct Page {
+    folder: str
+    page_json_exists: bool
+    display_name: str
+    normalized_display_name: str
+    visuals_dir_exists: bool
+    visuals: Vec<Visual>
+}
+
+priv struct ReportCandidate {
+    key: str
+    is_pbip_ref: bool
+    is_dir: bool
+    pages_path: str
+    pages_dir_exists: bool
+    pages_json_exists: bool
+    pages: Vec<Page>
+}
+
+priv struct SemanticModel {
+    found: bool
+    tables_dir_exists: bool
+    tables_entries: Vec<str>
+    tmdl_files: Vec<SourceFile>
+    model_bim_exists: bool
+}
+
+priv struct ExpectedPage {
+    raw: str
+    normalized: str
+}
+
+priv struct Project {
+    project_exists: bool
+    root_entries: Vec<str>
+    selected_pbip: Option<str>
+    pbip_files: Vec<SourceFile>
+    report_candidates: Vec<ReportCandidate>
+    semantic_model: SemanticModel
+    expected_pages: Option<Vec<ExpectedPage>>
+    expected_empty_pages: Option<Vec<str>>
+}
+
+priv fn member(value: std.json.Value, key: str, reason: str) -> std.json.Value fails { Rejection } {
+    let .Some(found) = value.get_view(key) else { fail rejection(reason) }
+    found.to_owned()
+}
+
+priv fn text(value: std.json.Value, key: str, reason: str) -> str fails { Rejection } {
+    let .Some(found) = value.get_view(key) else { fail rejection(reason) }
+    found.as_str() ?? { fail rejection(reason) }
+}
+
+priv fn flag(value: std.json.Value, key: str, reason: str) -> bool fails { Rejection } {
+    let .Some(found) = value.get_view(key) else { fail rejection(reason) }
+    found.as_bool() ?? { fail rejection(reason) }
+}
+
+priv fn list(value: std.json.Value, reason: str) -> Vec<std.json.Value> fails { Rejection } {
+    let .List { items } = value else { fail rejection(reason) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+priv fn require_object(value: std.json.Value, size: u64, name: str) fails { Rejection } {
+    if !value.is_object() { fail rejection("invalid_$name") }
+    if value.len() != size { fail rejection("invalid_${name}_keys") }
+}
+
+priv fn text_list(value: std.json.Value, reason: str) -> Vec<str> fails { Rejection } {
+    let out: Vec<str> = []
+    for item in list(value, reason)? { out.push(item.as_str() ?? { fail rejection(reason) }) }
+    out
+}
+
+priv fn source_files(value: std.json.Value, kind: str) -> Vec<SourceFile> fails { Rejection } {
+    let out: Vec<SourceFile> = []
+    for item in list(value, "invalid_${kind}_files")? {
+        require_object(item, 3, "${kind}_file")?
+        out.push(SourceFile {
+            filename: text(item, "filename", "invalid_${kind}_filename")?,
+            readable: flag(item, "readable", "invalid_${kind}_readable")?,
+            content: text(item, "content", "invalid_${kind}_content")?,
+        })
+    }
+    out
+}
+
+priv fn visual_list(page: std.json.Value) -> Vec<Visual> fails { Rejection } {
+    let out: Vec<Visual> = []
+    for item in list(member(page, "visuals", "invalid_page_visuals")?, "invalid_page_visuals")? {
+        require_object(item, 5, "visual")?
+        let _ = text(item, "folder", "invalid_visual_folder")?
+        out.push(Visual {
+            is_dir: flag(item, "is_dir", "invalid_visual_is_dir")?,
+            visual_json_exists: flag(item, "visual_json_exists", "invalid_visual_json_exists")?,
+            readable: flag(item, "readable", "invalid_visual_readable")?,
+            content: text(item, "content", "invalid_visual_content")?,
+        })
+    }
+    out
+}
+
+priv fn page_list(value: std.json.Value) -> Vec<Page> fails { Rejection } {
+    let out: Vec<Page> = []
+    for item in list(value, "invalid_pages")? {
+        require_object(item, 6, "page")?
+        out.push(Page {
+            folder: text(item, "folder", "invalid_page_folder")?,
+            page_json_exists: flag(item, "page_json_exists", "invalid_page_json_exists")?,
+            display_name: text(item, "display_name", "invalid_page_display_name")?,
+            normalized_display_name: text(item, "normalized_display_name", "invalid_page_normalized_display_name")?,
+            visuals_dir_exists: flag(item, "visuals_dir_exists", "invalid_visuals_dir_exists")?,
+            visuals: visual_list(item)?,
+        })
+    }
+    out
+}
+
+priv fn candidate_list(value: std.json.Value) -> Vec<ReportCandidate> fails { Rejection } {
+    let out: Vec<ReportCandidate> = []
+    for item in list(value, "invalid_report_candidates")? {
+        require_object(item, 7, "report_candidate")?
+        out.push(ReportCandidate {
+            key: text(item, "key", "invalid_report_key")?,
+            is_pbip_ref: flag(item, "is_pbip_ref", "invalid_report_is_pbip_ref")?,
+            is_dir: flag(item, "is_dir", "invalid_report_is_dir")?,
+            pages_path: text(item, "pages_path", "invalid_report_pages_path")?,
+            pages_dir_exists: flag(item, "pages_dir_exists", "invalid_report_pages_dir_exists")?,
+            pages_json_exists: flag(item, "pages_json_exists", "invalid_report_pages_json_exists")?,
+            pages: page_list(member(item, "pages", "missing_report_pages")?)?,
+        })
+    }
+    out
+}
+
+priv fn semantic_model(value: std.json.Value) -> SemanticModel fails { Rejection } {
+    require_object(value, 5, "semantic_model")?
+    SemanticModel {
+        found: flag(value, "found", "invalid_semantic_found")?,
+        tables_dir_exists: flag(value, "tables_dir_exists", "invalid_semantic_tables_dir_exists")?,
+        tables_entries: text_list(member(value, "tables_entries", "missing_tables_entries")?, "invalid_tables_entries")?,
+        tmdl_files: source_files(member(value, "tmdl_files", "missing_tmdl_files")?, "tmdl")?,
+        model_bim_exists: flag(value, "model_bim_exists", "invalid_model_bim_exists")?,
+    }
+}
+
+priv fn expected_pages(value: std.json.Value) -> Option<Vec<ExpectedPage>> fails { Rejection } {
+    if value.is_null() { return .None }
+    let out: Vec<ExpectedPage> = []
+    for item in list(value, "invalid_expected_pages")? {
+        require_object(item, 2, "expected_page")?
+        out.push(ExpectedPage {
+            raw: text(item, "raw", "invalid_expected_page_raw")?,
+            normalized: text(item, "normalized", "invalid_expected_page_normalized")?,
+        })
+    }
+    .Some(out)
+}
+
+priv fn selected_pbip(value: std.json.Value) -> Option<str> fails { Rejection } {
+    if value.is_null() { return .None }
+    .Some(value.as_str() ?? { fail rejection("invalid_selected_pbip") })
+}
+
+priv fn expected_empty_pages(value: std.json.Value) -> Option<Vec<str>> fails { Rejection } {
+    if value.is_null() { return .None }
+    .Some(text_list(value, "invalid_expected_empty_pages")?)
+}
+
+priv fn read_project(request: std.json.Value) -> Project fails { Rejection } {
+    if request.len() != 10 { fail rejection("invalid_request_keys") }
+    Project {
+        project_exists: flag(request, "project_exists", "invalid_project_exists")?,
+        root_entries: text_list(member(request, "root_entries", "missing_root_entries")?, "invalid_root_entries")?,
+        selected_pbip: selected_pbip(member(request, "selected_pbip", "missing_selected_pbip")?)?,
+        pbip_files: source_files(member(request, "pbip_files", "missing_pbip_files")?, "pbip")?,
+        report_candidates: candidate_list(member(request, "report_candidates", "missing_report_candidates")?)?,
+        semantic_model: semantic_model(member(request, "semantic_model", "missing_semantic_model")?)?,
+        expected_pages: expected_pages(member(request, "expected_pages", "missing_expected_pages")?)?,
+        expected_empty_pages: expected_empty_pages(member(request, "expected_empty_pages", "missing_expected_empty_pages")?)?,
+    }
+}

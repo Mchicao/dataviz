@@ -1,21 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use roxmltree::Document;
-use serde_json::{Map, Value, json};
+use roxmltree::{Document, Node};
 use unicode_normalization::UnicodeNormalization;
 
-pub const PROTOCOL: &str = "dataviz.expected_sheets.v1";
-pub const MAX_INPUT_BYTES: usize = 24 * 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_JSON_DEPTH: usize = 32;
-pub const MAX_JSON_NODES: usize = 500_000;
 pub const MAX_XML_DEPTH: usize = 256;
 pub const MAX_XML_NODES: usize = 250_000;
-pub const MAX_ITEMS: usize = 65_536;
-pub const MAX_STRING: usize = MAX_INPUT_BYTES;
-
-pub const HOJAS_GENERICAS: &[&str] = &[];
 
 const MN_RANGES: &[(u32, u32)] = &[
     (0x0300, 0x036F),
@@ -403,79 +393,6 @@ pub fn normalizar(nombre: &str) -> String {
         .replace(' ', "")
 }
 
-pub fn default_hojas_genericas() -> Vec<String> {
-    HOJAS_GENERICAS.iter().map(|&s| s.to_owned()).collect()
-}
-
-pub fn cargar_hojas(
-    override_exists: bool,
-    override_readable: bool,
-    override_text: &str,
-    default_sheets: Option<Vec<String>>,
-) -> Vec<String> {
-    let fallback = default_sheets.unwrap_or_else(default_hojas_genericas);
-    if !override_exists || !override_readable {
-        return fallback;
-    }
-    let limits = dataviz_json::Limits {
-        max_depth: MAX_JSON_DEPTH,
-        max_nodes: MAX_JSON_NODES,
-        max_string: MAX_STRING,
-        max_number_len: 4400,
-    };
-    let Ok(Value::Array(items)) = dataviz_json::parse(override_text.as_bytes(), &limits) else {
-        return fallback;
-    };
-    if items.is_empty() || items.len() > MAX_ITEMS {
-        return fallback;
-    }
-    let mut parsed = Vec::with_capacity(items.len());
-    for item in items {
-        let Value::String(s) = item else {
-            return fallback;
-        };
-        parsed.push(s);
-    }
-    parsed
-}
-
-pub fn obtener_hojas_faltantes(
-    hojas_creadas: &[Option<String>],
-    hojas_esperadas: &[String],
-) -> Vec<String> {
-    let creadas_norm: HashSet<String> = hojas_creadas
-        .iter()
-        .filter_map(|item| item.as_deref())
-        .filter(|h| !h.is_empty())
-        .map(normalizar)
-        .collect();
-    let mut faltantes = Vec::new();
-    for hoja_esperada in hojas_esperadas {
-        let hoja_norm = normalizar(hoja_esperada);
-        if !creadas_norm.contains(&hoja_norm) {
-            faltantes.push(hoja_esperada.clone());
-        }
-    }
-    faltantes
-}
-
-pub fn obtener_hojas_extras(
-    hojas_creadas: &[Option<String>],
-    hojas_esperadas: &[String],
-) -> Vec<String> {
-    let esperadas_norm: HashSet<String> = hojas_esperadas.iter().map(|h| normalizar(h)).collect();
-    let mut extras = Vec::new();
-    for item in hojas_creadas {
-        if let Some(hoja) = item.as_deref()
-            && !hoja.is_empty()
-            && !esperadas_norm.contains(&normalizar(hoja))
-        {
-            extras.push(hoja.to_owned());
-        }
-    }
-    extras
-}
-
 fn contains_dtd(xml: &str) -> bool {
     let bytes = xml.as_bytes();
     bytes
@@ -484,6 +401,12 @@ fn contains_dtd(xml: &str) -> bool {
         || bytes
             .windows(8)
             .any(|w| w.eq_ignore_ascii_case(b"<!entity"))
+}
+
+fn attribute<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| attribute.namespace().is_none() && attribute.name() == name)
+        .map(|attribute| attribute.value())
 }
 
 pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
@@ -519,7 +442,7 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
         .collect();
     let worksheet_names: HashSet<&str> = worksheet_nodes
         .iter()
-        .filter_map(|n| n.attribute("name"))
+        .filter_map(|n| attribute(*n, "name"))
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -532,15 +455,13 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
         .filter(|n| n.is_element() && n.tag_name().name() == "window")
         .enumerate()
     {
-        let w_class = window
-            .attribute("class")
+        let w_class = attribute(window, "class")
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let w_name = window.attribute("name").unwrap_or("");
-        let w_hidden = window
-            .attribute("hidden")
-            .is_some_and(|h| h.trim().eq_ignore_ascii_case("true"));
+        let w_name = attribute(window, "name").unwrap_or("");
+        let w_hidden =
+            attribute(window, "hidden").is_some_and(|h| h.trim().eq_ignore_ascii_case("true"));
         if w_class == "dashboard" && !w_name.is_empty() {
             dashboard_order.insert(w_name, index);
         }
@@ -570,14 +491,14 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "zone")
         {
-            let Some(ws_name) = zone.attribute("name") else {
+            let Some(ws_name) = attribute(zone, "name") else {
                 continue;
             };
             if ws_name.is_empty() || !worksheet_names.contains(ws_name) {
                 continue;
             }
-            let zone_type = zone.attribute("type");
-            let zone_type_v2 = zone.attribute("type-v2").unwrap_or("");
+            let zone_type = attribute(zone, "type");
+            let zone_type_v2 = attribute(zone, "type-v2").unwrap_or("");
             if matches!(zone_type_v2, "filter" | "paramctrl" | "legend" | "title") {
                 continue;
             }
@@ -586,12 +507,10 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
             }
             used_worksheets.insert(ws_name);
         }
-        let dash_name = dashboard
-            .attribute("name")
+        let dash_name = attribute(dashboard, "name")
             .filter(|s| !s.is_empty())
             .unwrap_or("Dashboard Sin Nombre");
-        let dash_hidden = dashboard
-            .attribute("hidden")
+        let dash_hidden = attribute(dashboard, "hidden")
             .is_some_and(|h| h.trim().eq_ignore_ascii_case("true"))
             || hidden_dashboards.contains(dash_name);
         if !dash_hidden {
@@ -611,14 +530,13 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
     }
 
     for worksheet in worksheet_nodes {
-        let Some(name) = worksheet.attribute("name") else {
+        let Some(name) = attribute(worksheet, "name") else {
             continue;
         };
         if name.is_empty() || used_worksheets.contains(name) {
             continue;
         }
-        let ws_hidden = worksheet
-            .attribute("hidden")
+        let ws_hidden = attribute(worksheet, "hidden")
             .is_some_and(|h| h.trim().eq_ignore_ascii_case("true"))
             || hidden_worksheets.contains(name);
         if ws_hidden {
@@ -639,181 +557,13 @@ pub fn extraer_hojas_esperadas(xml: &str) -> Result<Vec<String>, &'static str> {
     Ok(expected)
 }
 
-fn envelope(status: &str, extra: Value) -> Value {
-    let mut base = json!({"protocol": PROTOCOL, "status": status});
-    if let (Some(target), Value::Object(fields)) = (base.as_object_mut(), extra) {
-        target.extend(fields);
-    }
-    base
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn require_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
-    if obj.len() != allowed.len() || !allowed.iter().all(|k| obj.contains_key(*k)) {
-        return Err("bad_request_keys");
+    #[test]
+    fn namespaced_attributes_do_not_replace_plain_ones() {
+        let xml = r#"<workbook xmlns:user="u"><worksheets><worksheet user:name="Wrong" name="Sales" user:hidden="true"/></worksheets></workbook>"#;
+        assert_eq!(extraer_hojas_esperadas(xml).unwrap(), ["Sales"]);
     }
-    Ok(())
-}
-
-fn req_str<'a>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-    max_len: usize,
-) -> Result<&'a str, &'static str> {
-    let Some(val) = obj.get(key).and_then(Value::as_str) else {
-        return Err("bad_string_field");
-    };
-    if val.len() > max_len {
-        return Err("string_budget");
-    }
-    Ok(val)
-}
-
-fn req_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, &'static str> {
-    obj.get(key)
-        .and_then(Value::as_bool)
-        .ok_or("bad_bool_field")
-}
-
-fn req_array<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, &'static str> {
-    let Some(items) = obj.get(key).and_then(Value::as_array) else {
-        return Err("bad_array_field");
-    };
-    if items.len() > MAX_ITEMS {
-        return Err("item_budget");
-    }
-    Ok(items)
-}
-
-fn req_str_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, &'static str> {
-    let items = req_array(obj, key)?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(s) = item.as_str() else {
-            return Err("bad_string_field");
-        };
-        if s.len() > MAX_STRING {
-            return Err("string_budget");
-        }
-        out.push(s.to_owned());
-    }
-    Ok(out)
-}
-
-fn req_opt_str_vec(
-    obj: &Map<String, Value>,
-    key: &str,
-) -> Result<Vec<Option<String>>, &'static str> {
-    let items = req_array(obj, key)?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item {
-            Value::Null => out.push(None),
-            Value::String(s) => {
-                if s.len() > MAX_STRING {
-                    return Err("string_budget");
-                }
-                out.push(Some(s.clone()));
-            }
-            _ => return Err("bad_string_field"),
-        }
-    }
-    Ok(out)
-}
-
-fn dispatch(input: &[u8]) -> Result<Value, &'static str> {
-    if input.is_empty() || input.len() > MAX_INPUT_BYTES {
-        return Err("input_budget");
-    }
-    let limits = dataviz_json::Limits {
-        max_depth: MAX_JSON_DEPTH,
-        max_nodes: MAX_JSON_NODES,
-        max_string: MAX_STRING,
-        max_number_len: 4400,
-    };
-    let root = dataviz_json::parse(input, &limits)?;
-    let Some(obj) = root.as_object() else {
-        return Err("request_not_object");
-    };
-    if req_str(obj, "protocol", 64)? != PROTOCOL {
-        return Err("bad_protocol");
-    }
-    match req_str(obj, "op", 64)? {
-        "cargar_hojas" => {
-            let defaults = if obj.contains_key("default_sheets") {
-                require_keys(
-                    obj,
-                    &[
-                        "protocol",
-                        "op",
-                        "override_exists",
-                        "override_readable",
-                        "override_text",
-                        "default_sheets",
-                    ],
-                )?;
-                Some(req_str_vec(obj, "default_sheets")?)
-            } else {
-                require_keys(
-                    obj,
-                    &[
-                        "protocol",
-                        "op",
-                        "override_exists",
-                        "override_readable",
-                        "override_text",
-                    ],
-                )?;
-                None
-            };
-            let override_exists = req_bool(obj, "override_exists")?;
-            let override_readable = req_bool(obj, "override_readable")?;
-            let override_text = req_str(obj, "override_text", MAX_STRING)?;
-            let hojas = cargar_hojas(override_exists, override_readable, override_text, defaults);
-            Ok(envelope("ok", json!({ "hojas": hojas })))
-        }
-        "normalizar" => {
-            require_keys(obj, &["protocol", "op", "nombre"])?;
-            let nombre = req_str(obj, "nombre", MAX_STRING)?;
-            Ok(envelope("ok", json!({ "normalizado": normalizar(nombre) })))
-        }
-        "obtener_hojas_faltantes" => {
-            let esperadas = if obj.contains_key("hojas_esperadas") {
-                require_keys(obj, &["protocol", "op", "hojas_creadas", "hojas_esperadas"])?;
-                req_str_vec(obj, "hojas_esperadas")?
-            } else {
-                require_keys(obj, &["protocol", "op", "hojas_creadas"])?;
-                default_hojas_genericas()
-            };
-            let creadas = req_opt_str_vec(obj, "hojas_creadas")?;
-            let faltantes = obtener_hojas_faltantes(&creadas, &esperadas);
-            Ok(envelope("ok", json!({ "faltantes": faltantes })))
-        }
-        "obtener_hojas_extras" => {
-            let esperadas = if obj.contains_key("hojas_esperadas") {
-                require_keys(obj, &["protocol", "op", "hojas_creadas", "hojas_esperadas"])?;
-                req_str_vec(obj, "hojas_esperadas")?
-            } else {
-                require_keys(obj, &["protocol", "op", "hojas_creadas"])?;
-                default_hojas_genericas()
-            };
-            let creadas = req_opt_str_vec(obj, "hojas_creadas")?;
-            let extras = obtener_hojas_extras(&creadas, &esperadas);
-            Ok(envelope("ok", json!({ "extras": extras })))
-        }
-        "extraer_hojas_esperadas" => {
-            require_keys(obj, &["protocol", "op", "xml"])?;
-            let xml = req_str(obj, "xml", MAX_XML_BYTES)?;
-            let hojas = extraer_hojas_esperadas(xml)?;
-            Ok(envelope("ok", json!({ "hojas": hojas })))
-        }
-        _ => Err("unsupported_op"),
-    }
-}
-
-pub fn run(input: &[u8]) -> Vec<u8> {
-    let response = match dispatch(input) {
-        Ok(value) => value,
-        Err(reason) => envelope("rejected", json!({ "reason": reason })),
-    };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }

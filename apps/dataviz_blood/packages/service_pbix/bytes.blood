@@ -1,0 +1,103 @@
+namespace dv.service_pbix
+
+priv const ZERO_BLOCK: [u8; 4096] = [0; 4096]
+priv const SHORT_MATCH: u64 = 16
+
+priv fn utf16_units(bytes: [u8], big_endian: bool) -> Vec<u16> {
+    let units = Vec.with_capacity<u16>(bytes.len / 2)
+    let at: u64 = 0
+    while at + 1 < bytes.len {
+        units.push(if big_endian { std.bytes.load_u16_be(bytes, at) } else { std.bytes.load_u16_le(bytes, at) })
+        at += 2
+    }
+    units
+}
+
+priv fn utf16_strict(bytes: [u8], big_endian: bool, detail: str) -> str fails { PbixModelError } {
+    let units = utf16_units(bytes, big_endian)
+    try { std.utf16.utf16_to_utf8_strict(units.view_of())? } catch { std.Malformed { .. } => fail invalid(detail) }
+}
+
+priv fn utf16_without_strays(bytes: [u8]) -> str {
+    let units = utf16_units(bytes, false)
+    let kept = Vec.with_capacity<u16>(units.len())
+    let at: u64 = 0
+    while at < units.len() {
+        let unit = units[at]
+        at += 1
+        if std.utf16.is_high_surrogate(unit) {
+            if at < units.len() && std.utf16.is_low_surrogate(units[at]) {
+                kept.push(unit)
+                kept.push(units[at])
+                at += 1
+            }
+        } else if !std.utf16.is_low_surrogate(unit) {
+            kept.push(unit)
+        }
+    }
+    std.utf16.utf16_to_utf8_lossy(kept.view_of())
+}
+
+priv fn repeat_from_history(mut out: Vec<u8>, offset: u64, length: u64) {
+    let source = out.len() - offset
+    if length <= SHORT_MATCH {
+        for i in 0..length { out.push(out[source + i]) }
+        return
+    }
+    let start = out.len()
+    let missing = length
+    while missing > 0 {
+        let step = std.num.min(missing, ZERO_BLOCK.len())
+        out.push_bytes(ZERO_BLOCK[0..step])
+        missing -= step
+    }
+    let done: u64 = 0
+    while done < length {
+        let step = std.num.min(length - done, offset + done)
+        out.copy_within(start + done, source, step)
+        done += step
+    }
+}
+
+priv fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn trim_white(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let decoded = std.text.decode_char(text, start)
+        if !is_white(decoded.c) { break }
+        start += decoded.len
+    }
+    while end > start {
+        let before = std.text.char_start_before(text, end)
+        if !is_white(std.text.decode_char(text, before).c) { break }
+        end = before
+    }
+    text[start..end].clone()
+}
+
+priv fn parse_unsigned(text: str, radix: u64, max: u64) -> Option<u64> {
+    let at: u64 = if text.len() > 0 && text.byte(0) == '+' { 1 } else { 0 }
+    if at == text.len() { return .None }
+    let value: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'Z' {
+            (b - 'A').to_u64() + 10
+        } else {
+            radix
+        }
+        if digit >= radix || value > (max - digit) / radix { return .None }
+        value = value * radix + digit
+        at += 1
+    }
+    .Some(value)
+}

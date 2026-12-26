@@ -1,0 +1,182 @@
+namespace dv.service_insight
+
+priv fn standard_settings() -> AnalysisSettings fails { dv.service_core.ServiceError } { AnalysisSettings.new(QueryPolicy {}, 300)? }
+
+test "the analysis checksum matches the Python canonical JSON" {
+    assert analysis_checksum(parsed("{\"b\":1.0,\"a\":[2,true,null,\"café\"]}")?)? == "8c4f313356621ac14a58cd1f234fa3fa03de8e3ffc05eef194c87629ab9fda40"
+}
+
+test "freshness is coherent and observations are recorded once" {
+    let now = fixed_now()
+    assert evaluate_freshness(.None, now) == FreshnessStatus.Unknown
+    let seen = SourceObservation {
+        version_id: "v1", datasource: "orders", checked_at: now.plus_seconds(-300), valid_until: now.plus_seconds(300),
+        source_updated_at: .Some(now.plus_seconds(-600)),
+    }
+    seen.validate()?
+    assert evaluate_freshness(.Some(seen.clone()), now) == FreshnessStatus.Fresh
+    assert evaluate_freshness(.Some(seen.clone()), now.plus_seconds(600)) == FreshnessStatus.Stale
+    let invalid = seen.clone()
+    invalid.valid_until = seen.checked_at
+    assert status_of(try invalid.validate()) == 400
+    provide { Objects.Memory } {
+        let alice = person("alice", [.Read])
+        record_observation(alice, "project", seen)?
+        record_observation(alice, "project", seen)?
+        assert read_observation(alice, "project", "v1", "orders")? is .Some(found) && found == seen
+        assert read_observation(alice, "project", "v1", "missing")?.is_none()
+        let changed = seen.clone()
+        changed.source_updated_at = .None
+        assert refusal(try record_observation(alice, "project", changed)) == "409 ARTIFACT_IMMUTABLE"
+    }
+}
+
+test "snapshots persist, replay and expire with the policy" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, Objects.Memory, SourceObserver.Absent, AnalysisRecords.Artifacts } {
+        set_fixed_now()
+        let settings = standard_settings()?
+        let reader = person("reader", [.Read])
+        let query = QuerySpec.from_value(sum_query()?)?
+        let snapshot = run_analysis(settings, reader, "project", query, AnalysisSource {})?
+        assert member(snapshot.rows[0], "total").encode() == "20"
+        assert json_equal(get_analysis(settings, reader, "project", snapshot.snapshot_id)?.to_value(), snapshot.to_value())
+        assert InsightFixture.read().executions == 1
+        let record = AnalysisRecords.get(reader, "project", snapshot.snapshot_id)?
+        assert status_of(try AnalysisRecords.save(reader, record)) == 409
+
+        InsightFixture.set_total(40)
+        let replayed = replay_analysis(settings, reader, "project", snapshot.snapshot_id)?
+        assert member(replayed.rows[0], "total").encode() == "40"
+        assert replayed.snapshot_id != snapshot.snapshot_id
+        assert replayed.query_hash == snapshot.query_hash
+        assert AnalysisRecords.get(reader, "project", replayed.snapshot_id)?.replay_of == Option.Some(snapshot.snapshot_id.clone())
+        assert status_of(try get_analysis(settings, person("other", [.Read]), "project", snapshot.snapshot_id)) == 404
+        assert status_of(try get_analysis(settings, reader, "project", "../secret")) == 400
+        InsightFixture.allow("editor")
+        assert status_of(try get_analysis(settings, reader, "project", snapshot.snapshot_id)) == 403
+        InsightFixture.revoke_all()
+        assert status_of(try replay_analysis(settings, reader, "project", snapshot.snapshot_id)) == 403
+    }
+}
+
+test "a snapshot reports the freshness its version recorded" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, Objects.Memory } {
+        provide { SourceObserver.Artifacts, AnalysisRecords.Artifacts } {
+            set_fixed_now()
+            let now = fixed_now()
+            let settings = standard_settings()?
+            let reader = person("reader", [.Read])
+            let query = QuerySpec.from_value(sum_query()?)?
+            let fresh = SourceObservation.materialized("v1", "orders", now)
+            let expired = SourceObservation.materialized("v2", "orders", now.plus_seconds(-SOURCE_VALIDITY_SECONDS))
+            assert fresh.valid_until == now.plus_seconds(SOURCE_VALIDITY_SECONDS)
+            record_observation(reader, "project", fresh)?
+            record_observation(reader, "project", expired)?
+            assert run_analysis(settings, reader, "project", query, AnalysisSource { version_id: .Some("v1") })?.freshness == FreshnessStatus.Fresh
+            assert run_analysis(settings, reader, "project", query, AnalysisSource { version_id: .Some("v2") })?.freshness == FreshnessStatus.Stale
+            assert run_analysis(settings, reader, "project", query, AnalysisSource { version_id: .Some("v3") })?.freshness == FreshnessStatus.Unknown
+            let outsider = person("reader", [.Read])
+            outsider.tenant_id = "another"
+            assert read_observation(outsider, "project", "v1", "orders")?.is_none()
+        }
+    }
+}
+
+test "a snapshot stops being valid when it expires" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, Objects.Memory, SourceObserver.Absent, AnalysisRecords.Artifacts } {
+        set_fixed_now()
+        let settings = standard_settings()?
+        let reader = person("reader", [.Read])
+        let snapshot = run_analysis(settings, reader, "project", QuerySpec.from_value(sum_query()?)?, AnalysisSource {})?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 299000000000 })
+        validate_analysis(settings, reader, snapshot)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000000000 })
+        assert status_of(try validate_analysis(settings, reader, snapshot)) == 403
+    }
+}
+
+test "the snapshot lifetime is bounded" {
+    assert status_of(try AnalysisSettings.new(QueryPolicy {}, 0)) == 400
+    assert status_of(try AnalysisSettings.new(QueryPolicy {}, 3601)) == 400
+    assert status_of(try AnalysisSettings.new(QueryPolicy {}, 3600)) == 200
+}
+
+test "without a repository there is nothing to recover" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, SourceObserver.Absent, AnalysisRecords.Absent } {
+        set_fixed_now()
+        assert status_of(try get_analysis(standard_settings()?, person("reader", [.Read]), "project", "any")) == 503
+    }
+}
+
+priv fn influence_rows() -> std.json.Value fails { dv.service_core.ServiceError } {
+    let rows: Vec<std.json.Value> = []
+    for sample in items_of(parsed("[[\"West\",\"Consumer\",80,20],[\"West\",\"Corporate\",60,40],[\"East\",\"Consumer\",40,60],[\"East\",\"Corporate\",20,80],[\"South\",\"Consumer\",41,59],[\"South\",\"Corporate\",19,81]]")?) {
+        let parts = items_of(sample)
+        let members = list_value([parts[0].clone(), parts[1].clone()])
+        rows.push(with_member(with_member(parsed("{\"outcome\":\"Yes\"}")?, "members", members.clone()), "count", parts[2].clone()))
+        rows.push(with_member(with_member(parsed("{\"outcome\":\"No\"}")?, "members", members), "count", parts[3].clone()))
+    }
+    list_value(rows)
+}
+
+test "key influencers are computed in process" {
+    let request = with_member(parsed("{\"operation\":\"key_influencers\",\"factors\":[\"Region\",\"Segment\"],\"target\":\"Yes\"}")?, "rows", influence_rows()?)
+    let result = compute_analysis(request)?
+    assert is_true_at(member(result, "model"), "converged")
+    assert is_text_at(items_at(result, "influencers")[0], "member", "West")
+    assert status_of(try compute_analysis(parsed("{\"operation\":\"sql\"}")?)) == 400
+}
+
+test "a decomposition recommends the highest branch" {
+    let body = parsed("{\"operation\":\"decomposition\",\"mode\":\"high\",\"value\":\"Revenue\",\"path\":[{\"field\":{\"name\":\"region\"},\"value\":\"West\"}],\"candidates\":[{\"alias\":\"segment\",\"field\":{\"name\":\"segment\"}},{\"alias\":\"churn\",\"field\":{\"name\":\"churn\"}}],\"query\":{\"from_datasource\":\"orders\",\"filters\":[],\"group_by\":[],\"sort_by\":[],\"select\":[{\"alias\":\"Revenue\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"Revenue\"}}]}}")?
+    let segments = items_of(parsed("[{\"segment\":\"Consumer\",\"Revenue\":700},{\"segment\":\"Corporate\",\"Revenue\":500}]")?)
+    let churn = items_of(parsed("[{\"churn\":\"Yes\",\"Revenue\":840},{\"churn\":\"No\",\"Revenue\":360}]")?)
+    let result = execute_advanced(body, .None, { queries =>
+        let out: Vec<DatasetResult> = []
+        for query in queries {
+            let alias = text_of(items_at(query, "select")[0], "alias")
+            let rows = if alias == "segment" { segments.clone() } else { churn.clone() }
+            out.push(DatasetResult { name: "orders", columns: [alias, "Revenue"], rows, has_more: false })
+        }
+        .Ok(out)
+    })?
+    let best = member(member(result, "result"), "recommendation")
+    assert is_text_at(best, "alias", "churn") && is_text_at(best, "value", "Yes")
+    assert number_at(best, "metric") is .Some(metric) && std.f64.abs(metric - 840.0) < 0.000000001
+    assert number_at(best, "share") is .Some(share) && std.f64.abs(share - 0.7) < 0.000000001
+}
+
+test "omitted expression fields are written canonically" {
+    let query = QuerySpec.from_value(parsed("{\"from_datasource\":\"sales\",\"select\":[{\"alias\":\"n\",\"expression\":{\"kind\":\"agg\",\"name\":\"count\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"region\"}]}}]}")?)?
+    let expression = member(items_at(query.to_value(), "select")[0], "expression")
+    for node in [expression.clone(), items_at(expression, "children")[0].clone()] {
+        assert is_text_at(node, "data_type", "unknown") && is_text_at(node, "entity", "") && is_text_at(node, "op", "")
+    }
+}
+
+test "query specs refuse unknown members and wrong predicates" {
+    for bad in [parsed("{\"select\":[]}")?, parsed("{\"from_datasource\":\"o\",\"sql\":\"x\"}")?, parsed("{\"from_datasource\":\"\",\"select\":[]}")?, parsed("{\"from_datasource\":\"o\",\"filters\":[{\"op\":\"raw\",\"expression\":{\"kind\":\"field_ref\"},\"values\":[1]}]}")?, parsed("{\"from_datasource\":\"o\",\"filters\":[{\"op\":\"between\",\"expression\":{\"kind\":\"field_ref\"},\"values\":[1]}]}")?, parsed("{\"from_datasource\":\"o\",\"sort_by\":[{\"expression\":{\"kind\":\"field_ref\"},\"direction\":\"up\"}]}")?, parsed("{\"from_datasource\":\"o\",\"limit\":-1}")?] {
+        assert status_of(try QuerySpec.from_value(bad)) == 400
+    }
+}
+
+priv fn context_query(context: str) -> QuerySpec fails { dv.service_core.ServiceError } {
+    QuerySpec.from_value(parsed("{\"from_datasource\":\"sales\",\"filters\":[{\"op\":\"eq\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"region\"},\"values\":[\"N\"],\"context\":$context}]}")?)?
+}
+
+test "context filters survive a query round trip" {
+    let marked = context_query("true")?
+    let normal = context_query("false")?
+    assert member(items_at(marked.to_value(), "filters")[0], "context").as_bool() ?? false
+    assert !normal.to_value().encode().contains("\"context\"")
+    assert query_fingerprint(marked)? != query_fingerprint(normal)?
+    assert status_of(try context_query("\"true\"")) == 400
+}
+
+test "blank flags survive a stored query and are absent by default" {
+    let plain = parsed("{\"from_datasource\":\"sales\"}")?
+    assert !QuerySpec.from_value(plain)?.to_value().encode().contains("blank")
+    let flagged = parsed("{\"from_datasource\":\"sales\",\"omit_blank_rows\":true,\"blanks_as_zero\":true}")?
+    let again = QuerySpec.from_value(QuerySpec.from_value(flagged)?.to_value())?
+    assert again.omit_blank_rows && again.blanks_as_zero
+}

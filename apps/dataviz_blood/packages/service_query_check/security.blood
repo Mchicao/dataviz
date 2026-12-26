@@ -1,0 +1,196 @@
+namespace dv.service_query_check
+
+priv const DIM: str = "{'name':'dim','columns':['k','who','label'],'rows':[{'k':'a','who':'v','label':'hidden'},{'k':'b','who':'u','label':'visible'}]}"
+priv const FACT_ENTITY: str = "{'name':'fact','fields':[{'name':'owner'},{'name':'k'},{'name':'amount'}]}"
+priv const DIM_ENTITY: str = "{'name':'dim','fields':[{'name':'k'},{'name':'who'},{'name':'label'}]}"
+priv const FACT_TO_DIM: str = "{'from_entity':'fact','to_entity':'dim','from_fields':['k'],'to_fields':['k']}"
+
+priv fn own_rows() -> str { bin("eq", col("who"), "{'kind':'principal'}") }
+
+priv fn by_label() -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    let q = totals()?
+    q.select[0].expression = dv.service_query.Expression { kind: "field_ref", entity: "dim", name: "label" }
+    q.group_by[0] = q.select[0].expression.clone()
+    q
+}
+
+priv fn migrated_roles(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", FACT)?
+    let dim = stored(root, "dim", DIM)?
+    let own = bin("and", member("Region"), own_rows())
+    for entry in [(own.clone(), member("Region"), "[{'label':'visible','total':605}]"), (own.clone(), member("Other"), "[]"), (member("Other"), member("Region"), "[]")] {
+        let model = "{'entities':[$FACT_ENTITY,$DIM_ENTITY],'relationships':[$FACT_TO_DIM],'rls_intents':[{'entity':'dim','expression':${entry.0}},{'entity':'fact','expression':${entry.1}}]}"
+        let c = canned(model, [fact.clone(), dim.clone()])
+        c.roles = ["data_role:Region"]
+        expect_rows("migrated roles reach related tables", try ask(root, 10, 1, c, by_label()?), entry.2)
+    }
+    let model = "{'entities':[$FACT_ENTITY,$DIM_ENTITY],'relationships':[$FACT_TO_DIM],'rls_intents':[{'entity':'dim','roles':['owners'],'expression':${own_rows()}}]}"
+    expect_rows("a related policy cannot be skipped by a lookup", try ask(root, 10, 1, canned(model, [fact, dim]), by_label()?), "[{'label':'visible','total':605}]")
+}
+
+priv fn sorted_pairs(data: dv.service_query.Dataset) -> str {
+    let rows: Vec<str> = []
+    for row in data.rows {
+        let label: Option<std.json.Value> = try row[0].value()
+        let total: Option<std.json.Value> = try row[1].value()
+        rows.push("${canon(label ?? .Null)}=${canon(total ?? .Null)}")
+    }
+    rows.sort_by { a, b => a.cmp(b) }
+    listed(rows)
+}
+
+priv fn unrestricted_roles(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", FACT)?
+    let dim = stored(root, "dim", DIM)?
+    let limited = bin("or", bin("and", member("Mine"), own_rows()), member("All"))
+    let every = "\"hidden\"=5,\"visible\"=605,null=1"
+    for entry in [("All", true, every), ("Mine", true, "\"visible\"=605"), ("All", false, "")] {
+        for operand in [col("amount"), func("abs", [col("amount")])] {
+            let far = if entry.1 { "" } else { ",{'entity':'far','expression':${member("Nobody")}}" }
+            let model = "{'entities':[$FACT_ENTITY,$DIM_ENTITY,{'name':'far','fields':[{'name':'k'}]}],'relationships':[$FACT_TO_DIM,{'from_entity':'fact','to_entity':'far','from_fields':['k'],'to_fields':['k']}],'rls_intents':[{'entity':'dim','expression':$limited}$far]}"
+            let c = canned(model, [fact.clone(), dim.clone()])
+            c.roles = ["data_role:${entry.0}"]
+            let label = field("dim", "label")
+            let q = spec("{'from_datasource':'fact','select':[${picked("label", label)},${picked("total", agg("sum", operand))}],'group_by':[$label]}")?
+            expect_text("role ${entry.0} with $operand", sorted_pairs(ask(root, 10, 100, c, q)?), entry.2)
+        }
+    }
+}
+
+priv fn refused_callers(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", FACT)?
+    let c = canned(SECURITY, [fact.clone()])
+    let run = totals()?
+    let foreign = person("u")
+    foreign.tenant_id = "other"
+    let expired = person("u")
+    expired.expires_at = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 1 }
+    provide { Tally.Memory } {
+        expect_error("another tenant", try ask_all(root, limits(10), 1, c, [run.clone()], .Some(foreign)), 403, "SEMANTIC_RLS_UNAVAILABLE", "RLS identity does not belong to the tenant.")
+        expect_error("an expired principal", try ask_all(root, limits(10), 1, c, [run.clone()], .Some(expired)), 403, "ACCESS_DENIED", "")
+        expect_error("no principal under a policy", try ask_all(root, limits(10), 1, c, [run.clone()], .None), 403, "SEMANTIC_RLS_UNAVAILABLE", "requires an authenticated principal")
+        expect("nothing was read for them", Tally.count("reads") == 0)
+        expect_error("no queries", try ask_all(root, limits(10), 1, c, [], .Some(person("u"))), 400, "BAD_REQUEST", "Invalid query batch size.")
+        expect_error("too many queries", try ask_all(root, limits(10), 1, c, Vec.filled<dv.service_query.QuerySpec>(33, run.clone()), .Some(person("u"))), 400, "BAD_REQUEST", "Invalid query batch size.")
+    }
+    let unreadable = c.clone()
+    unreadable.readable_checks = 0
+    expect_error("a version the caller cannot read", try ask(root, 10, 1, unreadable, run), 403, "ACCESS_DENIED", "")
+    let withdrawn = c.clone()
+    withdrawn.readable_checks = 1
+    expect_error("access withdrawn during the request", try ask(root, 10, 1, withdrawn, run), 403, "ACCESS_DENIED", "")
+    let moved = c.clone()
+    moved.revision_after = .Some("newer")
+    expect_error("revision changed during the request", try ask(root, 10, 1, moved, run), 412, "RUNTIME_MATERIALIZATION_CHANGED", "changed during the request")
+    let nobody = c.clone()
+    nobody.roles = []
+    expect_error("a policy without the role is refused", try ask(root, 10, 1, nobody, run), 403, "DATA_ROLE_REQUIRED", "no data role")
+    let renamed = dv.service_query.prepare_snapshot(options(root), "tenant", "fact", table(FACT.replace("'name':'fact'", "'name':'alias'"), "fact")?, .None)?
+    let unsorted = run.clone()
+    unsorted.sort_by = []
+    expect_error("a dataset under another name", try ask(root, 10, 1, canned(SECURITY, [renamed]), unsorted), 403, "SEMANTIC_RLS_UNAVAILABLE", "RLS requires the canonical dataset identity.")
+    let forged = fact.clone()
+    forged.manifest.tenant_id = "other"
+    expect("a manifest of another tenant", (try ask(root, 10, 1, canned(SECURITY, [forged]), run)).is_err())
+}
+
+priv fn count_of(source: str) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    spec("{'from_datasource':'$source','select':[${picked("n", agg("count", col("k")))}]}")?
+}
+
+priv fn viewers_without_a_role(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "fact", FACT)?, stored(root, "free", FACT.replace("'name':'fact'", "'name':'free'"))?, stored(root, "shut", FACT.replace("'name':'fact'", "'name':'shut'"))?]
+    let entities = "$FACT_ENTITY,${FACT_ENTITY.replace("'fact'", "'free'")},${FACT_ENTITY.replace("'fact'", "'shut'")}"
+    let own = bin("and", member("Región"), bin("eq", col("owner"), "{'kind':'principal'}"))
+    let model = "{'entities':[$entities],'rls_intents':[{'entity':'fact','expression':$own},{'entity':'shut','expression':{'kind':'literal','value':false,'data_type':'boolean'}}]}"
+    let asked: Vec<dv.service_query.QuerySpec> = [count_of("fact")?, count_of("free")?, totals()?, count_of("shut")?, count_of("fact")?]
+    for (role, who, rows, grouped) in [("", "u", "", ""), ("Región", "u", "[{'n':3}]", "[{'k':'b','total':5},{'k':'a','total':5}]"), ("Región", "z", "[{'n':0}]", "[]"), ("", "u", "", "")] {
+        let c = canned(model, snapshots)
+        c.roles = if role.is_empty() { ["data_role_assigned:Región"] } else { ["data_role:$role", "data_role_assigned:$role"] }
+        let batch = provide { Tally.Memory } { ask_all(root, limits(10), 100, c, asked, .Some(person(who)))? }
+        expect("every query is answered", batch.len() == 5)
+        expect_rows("an open table with role '$role'", batch[1].clone(), "[{'n':4}]")
+        expect_rows("a table closed to everyone with role '$role'", batch[3].clone(), "[{'n':0}]")
+        if role.is_empty() {
+            for at in [0u64, 2, 4] {
+                expect_error("a viewer without a role", batch[at].clone(), 403, "DATA_ROLE_REQUIRED", "The rows are hidden because the viewer has no data role.")
+                expect("no role or table is named", batch[at] is .Err(e) && !e.message.contains("Región") && !e.message.contains("fact"))
+            }
+        } else {
+            expect_rows("a count for '$who'", batch[0].clone(), rows)
+            expect_rows("groups for '$who'", batch[2].clone(), grouped)
+        }
+    }
+    let unknown = totals()?
+    unknown.select[0].expression = dv.service_query.Expression.field("nope")
+    unknown.group_by[0] = dv.service_query.Expression.field("nope")
+    let c = canned(model, snapshots)
+    c.roles = []
+    expect_error("a wrong field is still reported first", try ask(root, 10, 100, c, unknown), 400, "BAD_REQUEST", "")
+}
+
+priv fn stale_tokens(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(SECURITY, [stored(root, "fact", FACT)?])
+    let config = dv.service_query.QueryConfig { storage: .Some(options(root)), max_query_rows: 1 }
+    provide { Tally.Memory } {
+        provide { std.Log.Null, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(limits(10), "$root/work"), dv.service_query.QueryReads.Canned(c) } {
+            let good = dv.service_query.runtime_materialization_token("tenant", "v1", "rev")
+            expect("a current token answers", (try dv.service_query.execute_query(config, "tenant", "v1", totals()?, .Some(person("u")), .Some(good))).is_ok())
+            let old = dv.service_query.runtime_materialization_token("tenant", "v1", "older")
+            expect_error("a stale token", try dv.service_query.execute_query(config, "tenant", "v1", totals()?, .Some(person("u")), .Some(old)), 412, "RUNTIME_MATERIALIZATION_CHANGED", "no longer current")
+        }
+    }
+}
+
+priv struct Reading {
+    name: str
+    model: str
+    who: Option<dv.service_core.Principal>
+    readable_checks: u64
+    revision_after: Option<str>
+    revoke_roles: bool
+    code: str
+    counts: str
+}
+
+priv fn combined_reads(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", FACT)?
+    let open = "{'entities':[$FACT_ENTITY]}"
+    let viewer = Option.Some(person("u"))
+    let current = Option.Some("rev")
+    let newer = Option.Some("newer")
+    let cases: Vec<Reading> = [
+        Reading { name: "an open model", model: open.clone(), who: viewer.clone(), readable_checks: 9, revision_after: current.clone(), revoke_roles: false, code: "", counts: "2 0 1" },
+        Reading { name: "a model with roles", model: SECURITY, who: viewer.clone(), readable_checks: 9, revision_after: current.clone(), revoke_roles: false, code: "", counts: "2 0 1" },
+        Reading { name: "no principal", model: open.clone(), who: .None, readable_checks: 9, revision_after: current.clone(), revoke_roles: false, code: "", counts: "0 2 1" },
+        Reading { name: "denied at the start", model: open.clone(), who: viewer.clone(), readable_checks: 0, revision_after: current.clone(), revoke_roles: false, code: "ACCESS_DENIED", counts: "1 0 0" },
+        Reading { name: "denied at the end", model: open.clone(), who: viewer.clone(), readable_checks: 1, revision_after: current.clone(), revoke_roles: false, code: "ACCESS_DENIED", counts: "2 0 1" },
+        Reading { name: "changed and denied", model: open.clone(), who: viewer.clone(), readable_checks: 1, revision_after: newer.clone(), revoke_roles: false, code: "RUNTIME_MATERIALIZATION_CHANGED", counts: "2 0 1" },
+        Reading { name: "deleted", model: open.clone(), who: viewer.clone(), readable_checks: 1, revision_after: .None, revoke_roles: false, code: "RUNTIME_MATERIALIZATION_CHANGED", counts: "2 0 1" },
+        Reading { name: "roles withdrawn first", model: SECURITY, who: viewer.clone(), readable_checks: 1, revision_after: newer.clone(), revoke_roles: true, code: "SEMANTIC_RLS_UNAVAILABLE", counts: "1 0 1" },
+    ]
+    for reading in cases {
+        let c = canned(reading.model, [fact.clone()])
+        c.readable_checks = reading.readable_checks
+        c.revision_after = reading.revision_after.clone()
+        c.revoke_roles = reading.revoke_roles
+        provide { Tally.Memory } {
+            let outcome = try ask_all(root, limits(10), 1, c, [totals()?], reading.who)
+            let code = match outcome {
+                .Ok(_) => "",
+                .Err(problem) => problem.code.clone(),
+            }
+            expect_text("${reading.name}: outcome", code, reading.code)
+            expect_text("${reading.name}: reads", "${Tally.count("access")} ${Tally.count("revision")} ${Tally.count("rows")}", reading.counts)
+        }
+    }
+}
+
+pub fn security_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    guard("migrated_roles", try migrated_roles(root))
+    guard("unrestricted_roles", try unrestricted_roles(root))
+    guard("refused_callers", try refused_callers(root))
+    guard("viewers_without_a_role", try viewers_without_a_role(root))
+    guard("stale_tokens", try stale_tokens(root))
+    guard("combined_reads", try combined_reads(root))
+}

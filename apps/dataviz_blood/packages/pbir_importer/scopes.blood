@@ -1,0 +1,115 @@
+namespace dv.pbir_importer
+
+priv const OPERATORS: [str; 18] = [
+    "between", "contains", "ends_with", "eq", "gt", "gte", "in", "is_not_null", "is_null", "lt", "lte", "ne",
+    "not_contains", "not_ends_with", "not_in", "not_starts_with", "relative_date", "starts_with",
+]
+
+priv struct SemanticScopes {
+    targets: std.BTreeMap<str, std.BTreeSet<str>>
+    has_unicode_aliases: bool = false
+}
+
+priv fn add_targets(mut scopes: SemanticScopes, scope: str, ids: Vec<str>) {
+    let found = scopes.targets.get_cloned(scope) ?? std.BTreeSet.new<str>()
+    for id in ids { found.insert(id.clone()) }
+    scopes.targets.insert(scope.clone(), found)
+}
+
+priv fn visual_ids(page: std.json.Value) -> Vec<str> { [s(v, "visual_id") for v in array(page, "visuals")] }
+
+priv fn add_page_scopes(mut scopes: SemanticScopes, page: std.json.Value, number: str) {
+    let ids = visual_ids(page)
+    for value in [s(page, "page_id"), s(page, "name"), s(page, "display_name"), number.clone()] {
+        if !is_ascii(value) {
+            scopes.has_unicode_aliases = true
+            continue
+        }
+        if value.is_empty() { continue }
+        let alias = std.text.ascii_lower_str(value)
+        if !alias.starts_with("page:") && !alias.starts_with("visual:") { add_targets(mut scopes, alias, ids) }
+        add_targets(mut scopes, "page:$alias", ids)
+    }
+    for id in ids {
+        if is_ascii(id) { add_targets(mut scopes, "visual:${std.text.ascii_lower_str(id)}", [id.clone()]) } else { scopes.has_unicode_aliases = true }
+    }
+}
+
+priv fn semantic_filter_scopes(presentation: std.json.Value) -> SemanticScopes {
+    let scopes = SemanticScopes { targets: std.BTreeMap.new<str, std.BTreeSet<str>>() }
+    let pages = array(presentation, "pages")
+    for scope in ["report", "workbook"] { add_targets(mut scopes, scope, []) }
+    let number: u64 = 0
+    for page in pages {
+        for scope in ["report", "workbook"] { add_targets(mut scopes, scope, visual_ids(page)) }
+    }
+    for page in pages {
+        number += 1
+        add_page_scopes(mut scopes, page, "$number")
+    }
+    scopes
+}
+
+priv fn normalized_scope(token: std.json.Value, name: str) -> str fails { Error } {
+    let .Str(raw) = token else { fail .Refused("semantic filter scope must be a string") }
+    let text = dv.pycompat.strip(raw)
+    if !is_ascii(text) { fail .Refused("non-ASCII semantic filter scopes are outside experimental compiler scope") }
+    let scope = std.text.ascii_lower_str(text)
+    if scope.is_empty() { fail .Refused("filter ${py_repr(name)} has an empty scope") }
+    if split_once(scope, ":") is .Some(sides) {
+        if sides.0 == "page" || sides.0 == "visual" { return "${sides.0}:${dv.pycompat.strip(sides.1)}" }
+    }
+    scope
+}
+
+priv fn is_known_scope(scopes: SemanticScopes, scope: str) -> bool {
+    if scopes.targets.contains(scope) { return true }
+    let .Some(sides) = split_once(scope, ":") else { return false }
+    (sides.0 == "page" || sides.0 == "visual") && !dv.pycompat.strip(sides.1).is_empty()
+}
+
+priv fn semantic_filter_applies(filter: std.json.Value, visual: str, scopes: SemanticScopes) -> bool fails { Error } {
+    if has(filter, "applies_to") && !get(filter, "applies_to").is_array() { fail .Refused("semantic filter scopes must be an array") }
+    let name = s(filter, "name")
+    let normalized: Vec<str> = []
+    for token in array(filter, "applies_to") { normalized.push(normalized_scope(token, name)?) }
+    if normalized.is_empty() { normalized.push("report") }
+    let unknown = std.BTreeSet.new<str>()
+    let applies = false
+    for scope in normalized {
+        if scopes.has_unicode_aliases && scope != "report" && scope != "workbook" {
+            fail .Refused("Unicode semantic scope aliases are outside experimental compiler scope")
+        }
+        if !is_known_scope(scopes, scope) { unknown.insert(scope.clone()) }
+        if scopes.targets.get_view(scope) is .Some(ids) { if ids.contains(visual) { applies = true } }
+    }
+    if !unknown.is_empty() {
+        let listed = [py_repr(scope) for scope in unknown.to_vec_cloned()]
+        fail .Refused("filter ${py_repr(name)} has unknown scope(s): [${std.text.join(listed, ", ")}]")
+    }
+    applies
+}
+
+priv fn arity_problem(op: str, count: u64) -> str {
+    match op {
+        "is_null" | "is_not_null" => if count > 0 { "$op no admite valores" } else { "" },
+        "in" | "not_in" => if count == 0 { "$op requiere al menos un valor" } else { "" },
+        "between" => if count != 2 { "between requiere exactamente dos valores" } else { "" },
+        "relative_date" => if count != 4 { "relative_date requiere cuatro valores" } else { "" },
+        _ => if count != 1 { "$op requiere exactamente un valor" } else { "" },
+    }
+}
+
+priv fn semantic_predicate(op: str, expression: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let known = false
+    let allowed: Vec<str> = []
+    for item in OPERATORS {
+        if item == op { known = true }
+        allowed.push(py_repr(item))
+    }
+    if !known { fail .Refused("op no permitido: ${py_repr(op)}; allowlist=[${std.text.join(allowed, ", ")}]") }
+    let problem = arity_problem(op, values.len())
+    if !problem.is_empty() { fail .Refused(problem) }
+    for item in values { if item.is_array() || item.is_object() { fail .Refused("semantic filter values must contain scalars") } }
+    obj([("op", .Str(op.clone())), ("expression", expression.clone()), ("values", arr(values))])
+}

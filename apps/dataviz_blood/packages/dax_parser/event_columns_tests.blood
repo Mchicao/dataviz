@@ -1,0 +1,77 @@
+namespace dv.dax_parser.event_columns
+
+priv const REFUSED: str = "{\"error\":\"unsupported\"}"
+
+priv fn quoted(text: str) -> str { dv.dax_parser.serde.text_value(text).encode() }
+
+priv fn answer(input: str) -> str fails { std.Malformed } { respond(std.bytes.of_str(input)).to_str()? }
+
+priv fn request(table: str, columns: str, rows: str, calculated: Vec<(str, str)>) -> str {
+    let items: Vec<str> = []
+    for (name, expression) in calculated { items.push("{\"name\":${quoted(name)},\"expression\":${quoted(expression)}}") }
+    "{\"table\":\"$table\",\"columns\":$columns,\"rows\":$rows,\"calculated\":[${std.text.join(items, ",")}],\"today\":null}"
+}
+
+test "forward references resolve and keep the request order" {
+    let rows = r##"[[12,"kid","MAIN","X","child","1970-01-01T12:00:00Z","1970-01-01T18:00:00Z"],[7,"main",null,"Y","root","1970-01-01T00:00:00",null]]"##
+    let calculated: Vec<(str, str)> = [
+        ("root", "PATHITEM([route], 1, INTEGER)"),
+        ("route", "Path([code], [parent])"),
+        ("parent", "LOOKUPVALUE([code],[key],[boss])"),
+        ("code", "FORMAT('Tasks'[n], \"000\")"),
+        ("display", "VAR _a = UNICHAR(160) VAR _b = REPT(_a, [levels] * 4) RETURN [code] & _b & [unit] & \": \" & [job]"),
+        ("levels", "PATHLENGTH([route])"),
+        ("elapsed", "IF(ISBLANK([closed]), BLANK(), ([closed] - [opened]) * 86400000)"),
+        ("finish", "[closed]*86400000"),
+    ]
+    let pad = "\u{a0}".repeat(4)
+    let response = answer(request("Tasks", r##"["n","key","boss","unit","job","opened","closed"]"##, rows, calculated))?
+    assert response == "{\"columns\":[\"root\",\"route\",\"parent\",\"code\",\"display\",\"levels\",\"elapsed\",\"finish\"],\"rows\":[[7,\"007|012\",\"007\",\"012\",\"012$pad${pad}X: child\",2,21600000.0,2209226400000.0],[7,\"007\",null,\"007\",\"007${pad}Y: root\",1,null,null]]}"
+}
+
+test "distinct groups dense ties and comment boundaries" {
+    let rows = r##"[["1970-01-01T12:00:00.000000000",8,"02-End"],["1970-01-01T00:00:00",8,"01-Begin"],["1970-01-01T12:00:00+00:00",9,"01-End"],["1970-01-01T12:00:00Z",9,"01-End"]]"##
+    let calculated: Vec<(str, str)> = [
+        ("offset", "VAR _id = [group]\n RETURN [ms] - CALCULATE(MIN('Runs'[MS]), FILTER(ALL(Runs), [group] = _id))"),
+        ("pos", "RANKX(Runs,[ms] & [path],[ms] & [path],ASC,Dense) // discarded\n// [other]"),
+        ("ms", "[time] * 86400000"),
+    ]
+    let response = answer(request("Runs", r##"["time","group","path"]"##, rows, calculated))?
+    assert response.ends_with("\"rows\":[[43200000.0,3,2209204800000.0],[0.0,1,2209161600000.0],[0.0,2,2209204800000.0],[0.0,2,2209204800000.0]]}")
+}
+
+test "invalid shapes references and graphs fail as a whole" {
+    assert answer(r##"{"table":"T","columns":["n"],"rows":[[2]],"calculated":[["x","PATHLENGTH([n])"]]}"##)? == REFUSED
+    assert answer(r##"["T",["n"],[["001"]],[{"name":"x","expression":"PATHLENGTH([n])"}],null]"##)? == REFUSED
+    let columns = "[\"n\",\"p\"]"
+    for rows in ["[[1]]", "[[1,null,3]]", "[[1,null],[1,2]]", "[[1,2],[2,1]]", "[[1,2]]", "[[1,{}]]", "[[1,[]]]", "[[\"A|B\",null]]"] {
+        assert answer(request("T", columns, rows, [("x", "PATH([n],[p])")]))? == REFUSED
+    }
+    for expression in [
+        "PATH([n],[x])",
+        "PATH([n],[missing])",
+        "PATH([n],[p]) + 0",
+        "PATH(Other[n],[p])",
+        "RANKX(T,[n]&[p],[p]&[n],ASC,Dense)",
+        "RANKX(Other,[n]&[p],[n]&[p],ASC,Dense)",
+        "IF(ISBLANK([p]),BLANK(),([n]-[p])*86400000)",
+        "VAR _g=[n] RETURN [p]-CALCULATE(MIN([p]),FILTER(ALL(T),[n]=_other))",
+    ] {
+        assert answer(request("T", columns, "[]", [("x", expression.clone())]))? == REFUSED
+    }
+    assert answer(request("T", columns, "[]", [("x", "PATHLENGTH([y])"), ("y", "PATHLENGTH([x])")]))? == REFUSED
+    assert answer(request("T", columns, "[]", [("N", "PATHLENGTH([p])")]))? == REFUSED
+    assert answer(request("T", "[\"N\",\"n\"]", "[]", [("x", "PATHLENGTH([n])")]))? == REFUSED
+}
+
+test "bad dates and excessive resources are refused" {
+    assert answer(request("T", "[\"n\"]", "[[\"2025-02-29T00:00:00\"]]", [("x", "[n] * 86400000")]))? == REFUSED
+    assert answer(request("T", "[\"n\"]", "[]", [("x", "${" ".repeat(4096)}[n] * 86400000")]))? == REFUSED
+    assert answer(" ".repeat(BYTES + 1))? == REFUSED
+    for (count, accepted) in [(128u64, true), (129u64, false)] {
+        let rows: Vec<str> = ["[0,null]"]
+        for i in 1..count { rows.push("[$i,${i - 1}]") }
+        let response = answer(request("T", "[\"n\",\"p\"]", "[${std.text.join(rows, ",")}]", [("x", "PATH([n],[p])")]))?
+        assert (response != REFUSED) == accepted
+    }
+}

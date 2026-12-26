@@ -1,0 +1,116 @@
+namespace dv.store_platform
+
+priv fn settings_with(name: str, value: str) -> LifecycleSettings fails { dv.service_core.ServiceError, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(name.clone(), value.clone())])?) } { LifecycleSettings.from_env()? }
+}
+
+priv fn reason<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => ""
+        .Err(problem) => if problem.detail.is_empty() { problem.message.clone() } else { problem.detail.clone() }
+    }
+}
+
+test "lifecycle settings follow the environment contract" {
+    let defaults = provide { std.sys.Env.Empty } { LifecycleSettings.from_env()? }
+    assert defaults == LifecycleSettings {}
+    assert settings_with("DATAVIZ_MAINTENANCE_GC_SECONDS", "60")?.enabled
+    let lease = settings_with("DATAVIZ_SNAPSHOT_LEASE_SECONDS", "1.5")?
+    assert !lease.enabled && lease.lease_seconds == 1.5
+    let invalid: [str; 6] = ["0", "0.99", "nan", "inf", "-5", "soon"]
+    for value in invalid {
+        let env = std.sys.EnvMap.from([("DATAVIZ_SNAPSHOT_GC_GRACE_SECONDS", value.clone())])?
+        let refused = provide { std.sys.Env.Fixed(env) } { try LifecycleSettings.from_env() }
+        assert reason(refused) == "DATAVIZ_SNAPSHOT_GC_GRACE_SECONDS must be finite and >= 1"
+    }
+}
+
+test "construction rejects invalid bounds" {
+    assert reason(try validate_store_bounds(0, 10, 1)) == "Invalid PostgreSQL pool bounds"
+    assert reason(try validate_store_bounds(3, 2, 1)) == "Invalid PostgreSQL pool bounds"
+    assert reason(try validate_store_bounds(1, 1, 0)) == "max_query_rows must be positive"
+    assert (try validate_store_bounds(1, 1, 1)).is_ok()
+}
+
+test "roles grant only their declared permissions" {
+    assert roles_granting(["read"]) == ["viewer", "editor", "owner"]
+    assert roles_granting(["author"]) == ["editor", "owner"]
+    let owner_only: [str; 4] = ["publish", "revert", "manage_rls", "manage"]
+    for permission in owner_only { assert roles_granting([permission.clone()]) == ["owner"] }
+    assert roles_granting([APPLY_AUTHORING_PERMISSION]).is_empty()
+    assert role_permissions("superuser") is .None
+}
+
+test "lease tokens are unpadded, url safe and unique" {
+    provide { std.sys.Random.Live } {
+        let seen = std.BTreeMap.new<str, bool>()
+        for _ in 0..256 { seen.insert(new_lease_token()?, true) }
+        assert seen.len() == 256
+        for entry in seen.entries_cloned() {
+            assert entry.0.len() == 43
+            for i in 0..43 {
+                let c = entry.0.byte(i)
+                assert is_ascii_alphanumeric(c) || c == '-' || c == '_'
+            }
+        }
+    }
+}
+
+test "member names are printable, trimmed and bounded" {
+    let valid: [str; 5] = ["West", "Zona Norte", "ñandú", "😀", "a\u{ad}b"]
+    for name in valid { assert valid_member_name(name) }
+    let invalid: [str; 8] = ["", " West", "West ", "We\nst", "\u{85}x", "x\u{a0}", "a\u{7f}", "\u{3000}x"]
+    for name in invalid { assert !valid_member_name(name) }
+    assert valid_member_name(std.text.repeat("ñ", 200))
+    assert !valid_member_name(std.text.repeat("ñ", 201))
+}
+
+test "only data role principals mark a policy" {
+    let marked = "{\"expression\":{\"kind\":\"or\",\"children\":[{\"kind\":\"literal\"},{\"kind\":\"principal\",\"name\":\"data_role:West\"}]}}"
+    assert uses_data_roles(stored_json(marked)?)
+    assert uses_data_roles(stored_json("{\"expression\":{\"kind\":\"principal\",\"name\":\"data_role_assigned:West\"}}")?)
+    assert !uses_data_roles(stored_json("{\"expression\":{\"kind\":\"literal\",\"name\":\"data_role:West\"}}")?)
+    assert !uses_data_roles(stored_json("{\"expression\":{\"kind\":\"principal\",\"name\":\"region\"}}")?)
+    assert !uses_data_roles(stored_json("{}")?)
+}
+
+test "stored documents follow serde_json" {
+    assert stored_json("{\"a\":1.50,\"a\":12345678901234567890123}")?.encode() == "{\"a\":12345678901234567890123}"
+    assert reason(try stored_json("\"\\ud800\"")) == "stored JSON could not be read"
+    let nested = "${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}"
+    assert (try stored_json(nested)).is_ok()
+    assert (try stored_json("[$nested]")).is_err()
+}
+
+test "lease segments are trimmed and bounded" {
+    assert safe_segment(" tenant-a ", "tenant_id")? == "tenant-a"
+    let invalid: [str; 8] = ["", "  ", ".", "..", "a/b", "a\\b", "a\nb", "ñ"]
+    for value in invalid { assert (try safe_segment(value, "tenant_id")).is_err() }
+    assert (try safe_segment(std.text.repeat("a", 255), "tenant_id")).is_ok()
+    assert (try safe_segment(std.text.repeat("a", 256), "tenant_id")).is_err()
+}
+
+test "image collection preserves references, grace and foreign objects" {
+    let now = std.time.Timestamp { ns: 1800000000000000000 }
+    let old = std.time.Timestamp { ns: now.ns - 7200000000000 }
+    let digest = dv.store.sha256_hex("image")
+    let key = image_key("t", "project", digest)?
+    let foreign = image_key("other", "project", digest)?
+    let held = std.BTreeMap.new<str, bool>()
+    held.insert(key.clone(), true)
+    let free = std.BTreeMap.new<str, bool>()
+    assert !expired_image("t", key, old, now, held)
+    assert !expired_image("t", key, now, now, free)
+    assert !expired_image("t", foreign, old, now, free)
+    assert !expired_image("t", "t/images/bad", old, now, free)
+    assert expired_image("t", key, old, now, free)
+}
+
+test "the collection grace never overflows" {
+    let as_of = std.time.Timestamp { ns: 1800000000000000000 }
+    assert collection_limit(LifecycleSettings {}, as_of)?.ns == as_of.ns - 3600000000000
+    assert collection_limit(LifecycleSettings { gc_grace_seconds: 1.5 }, as_of)?.ns == as_of.ns - 1500000000
+    assert collection_limit(LifecycleSettings { gc_grace_seconds: 1e11 }, as_of)?.ns == std.i64.MIN
+    let refused = try collection_limit(LifecycleSettings { gc_grace_seconds: 1e300 }, as_of)
+    assert reason(refused) == "snapshot collection grace is out of range"
+}

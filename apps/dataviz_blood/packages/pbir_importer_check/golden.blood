@@ -1,0 +1,75 @@
+namespace dv.pbir_importer_check
+
+priv struct Tally {
+    passed: u64 = 0
+    failed: Vec<str>
+}
+
+priv fn note(mut tally: Tally, name: str, ok: bool) { if ok { tally.passed += 1 } else { tally.failed.push(name.clone()) } }
+
+priv fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).clone())) } }
+    out
+}
+
+priv fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for item in items.view_of() { out.push(item.clone()) } }
+    out
+}
+
+priv fn posix_ast(entry: std.json.Value) -> std.json.Value fails { Problem } {
+    let ast = member(entry, "ast")
+    let hash = text(member(ast, "provenance"), "artifact_hash")
+    parsed(ast.encode().replace(hash, text(entry, "posix_hash")))?
+}
+
+priv fn import_answer(name: str, files: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let placed: Vec<(str, std.json.Value)> = []
+    for item in members(files) { placed.push(("$name/${item.0}", item.1.clone())) }
+    let request = object([("op", .Str("import")), ("source", .Str(name.clone())), ("workspace", .Str("")), ("files", object(placed))])
+    parsed(answered(request.encode())?)?
+}
+
+priv fn check_project(mut tally: Tally, name: str, entry: std.json.Value) needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let folder = text(member(member(entry, "ast"), "root"), "name")
+    let actual = import_answer(folder, member(entry, "files"))?
+    note(mut tally, name, dv.json.same(member(actual, "ast"), posix_ast(entry)?))
+    if !member(entry, "expected").is_null() { note(mut tally, "$name compiled", dv.json.same(member(actual, "compiled"), member(entry, "expected"))) }
+}
+
+priv fn planned(v: std.json.Value) -> std.json.Value {
+    dv.pbir_importer.compile(member(v, "model"), given(v, "presentation"), given(v, "interaction"), text(v, "origin")) catch { _ => std.json.Value.Null }
+}
+
+priv fn check_plan(mut tally: Tally, name: str, entry: std.json.Value, origin: str) {
+    let request = object([("model", member(entry, "model")), ("presentation", member(entry, "presentation")), ("interaction", member(entry, "interaction")), ("origin", .Str(origin.clone()))])
+    note(mut tally, "$name plan", dv.json.same(planned(request), member(entry, "expected")))
+}
+
+priv fn load(folder: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } { parsed(read_file("$folder/$name.json")?)? }
+
+priv fn golden(folder: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let tally = Tally { failed: [] }
+    for name in ["realistic", "roles", "role"] { check_project(mut tally, name, load(folder, name)?)? }
+    for group in ["expressions", "expression_runtime", "qualified"] {
+        for item in members(load(folder, group)?) {
+            let name = "$group/${item.0}"
+            if text(item.1, "error").is_empty() {
+                check_project(mut tally, name, item.1)?
+                if group == "qualified" { check_plan(mut tally, name, item.1, "power_bi") }
+            } else {
+                note(mut tally, name, text(import_answer("case", member(item.1, "files"))?, "message").contains(text(item.1, "error")))
+            }
+        }
+    }
+    for item in members(load(folder, "collisions")?) {
+        note(mut tally, "collisions/${item.0}", text(import_answer("case", item.1)?, "message").starts_with("Unsupported PBIR projection"))
+    }
+    for item in elements(member(load(folder, "semantic_filters")?, "cases")) { check_plan(mut tally, "semantic_filters", item, "unknown") }
+    for item in members(load(folder, "imported_formats")?) { check_plan(mut tally, "imported_formats/${item.0}", item.1, "power_bi") }
+    for name in tally.failed { std.sys.Stdio.eprintln("golden $name differs") }
+    std.sys.Stdio.eprintln("${tally.passed} of ${tally.passed + tally.failed.len()} golden checks match")
+    if tally.failed.is_empty() { 0 } else { 1 }
+}

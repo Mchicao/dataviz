@@ -1,0 +1,193 @@
+namespace dv.service_pbix
+
+priv const HUFFMAN_GENERAL: u32 = 0x000aba92
+priv const HUFFMAN_SINGLE_CHARSET: u32 = 0x000aba91
+priv const DICT_BEGIN_MARK: u32 = 0xaabbccdd
+priv const DICT_END_MARK: u32 = 0xabcdabcd
+priv const HANDLE_ELEMENT_SIZE: u32 = 8
+priv const RLE_HYBRID_CLASS: u32 = 703066
+
+@derive(Copy)
+pub struct Cursor {
+    data: [u8]
+    at: u64
+}
+
+pub fn Cursor.bytes(mut cursor: Cursor, len: u64) -> [u8] from { cursor } fails { PbixModelError } {
+    if len > cursor.data.len - cursor.at { fail invalid("vertipaq_truncated") }
+    cursor.at += len
+    cursor.data[cursor.at - len..cursor.at]
+}
+
+pub fn Cursor.skip(mut cursor: Cursor, len: u64) fails { PbixModelError } {
+    if len > cursor.data.len - cursor.at { fail invalid("vertipaq_truncated") }
+    cursor.at += len
+}
+
+pub fn Cursor.byte(mut cursor: Cursor) -> u8 fails { PbixModelError } {
+    cursor.skip(1)?
+    cursor.data[cursor.at - 1]
+}
+
+pub fn Cursor.word(mut cursor: Cursor) -> u32 fails { PbixModelError } {
+    cursor.skip(4)?
+    std.bytes.load_u32_le(cursor.data, cursor.at - 4)
+}
+
+pub fn Cursor.long(mut cursor: Cursor) -> u64 fails { PbixModelError } {
+    cursor.skip(8)?
+    std.bytes.load_u64_le(cursor.data, cursor.at - 8)
+}
+
+pub fn Cursor.count(mut cursor: Cursor, max: u64) -> u64 fails { PbixModelError } {
+    let value = cursor.long()?
+    if value > max { fail memory_error() }
+    value
+}
+
+pub fn Cursor.mark(mut cursor: Cursor, expected: u32) fails { PbixModelError } {
+    if cursor.word()? != expected { fail invalid("vertipaq_bad_tag") }
+}
+
+pub fn Cursor.tag(mut cursor: Cursor, tag: str) fails { PbixModelError } {
+    cursor.skip(tag.len() + 1)?
+    let start = cursor.at - tag.len() - 1
+    for i in 0..tag.len() {
+        if cursor.data[start + i] != tag.byte(i) { fail invalid("vertipaq_bad_tag") }
+    }
+    if cursor.data[cursor.at - 1] != 0 { fail invalid("vertipaq_bad_tag") }
+}
+
+priv fn scaled(count: u64, size: u64) -> u64 fails { PbixModelError } {
+    try { count.checked_mul(size)? } catch { std.Overflow {} => fail invalid("vertipaq_overflow") }
+}
+
+@derive(Copy, Eq)
+pub struct SegmentMeta {
+    pub min_data_id: u64
+    pub has_nulls: bool
+    pub count_bit_packed: u64
+    pub bit_width: u32
+    pub records: u64
+}
+
+priv fn bit_width_for_class(class_id: u32) -> u32 {
+    match class_id {
+        703042 => 12
+        703046 => 16
+        703051 => 21
+        703062 => 32
+        _ => if class_id >= 703031 && class_id <= 703040 { class_id - 703030 } else { 0 }
+    }
+}
+
+priv fn read_segment_meta(mut cursor: Cursor, nested: bool) -> SegmentMeta fails { PbixModelError } {
+    cursor.tag("<1:CS")?
+    let meta = SegmentMeta { min_data_id: 0, has_nulls: false, count_bit_packed: 0, bit_width: 0, records: cursor.long()? }
+    cursor.skip(8)?
+    if !nested {
+        let class_id = cursor.word()?
+        let sub_class_id = cursor.word()?
+        if class_id == RLE_HYBRID_CLASS { cursor.skip(25)? }
+        cursor.skip(4)?
+        cursor.tag("<1:SS")?
+        cursor.skip(8)?
+        meta.min_data_id = cursor.word()?.to_u64()
+        cursor.skip(24)?
+        meta.has_nulls = cursor.byte()? != 0
+        cursor.skip(16)?
+        cursor.tag("SS:1>")?
+        meta.bit_width = bit_width_for_class(if class_id == RLE_HYBRID_CLASS { sub_class_id } else { class_id })
+    }
+    if cursor.byte()? != 0 {
+        if nested { fail invalid("vertipaq_nested_subsegment") }
+        meta.count_bit_packed = read_segment_meta(mut cursor, true)?.records
+    }
+    cursor.tag("CS:1>")?
+    meta
+}
+
+pub fn parse_idfmeta(data: [u8]) -> Vec<SegmentMeta> fails { PbixModelError } {
+    let cursor = Cursor { data, at: 0 }
+    cursor.tag("<1:CP")?
+    let count = cursor.count(MAX_IDF_SEGMENTS)?
+    let segments: Vec<SegmentMeta> = []
+    for _ in 0..count { segments.push(read_segment_meta(mut cursor, false)?) }
+    cursor.tag("CP:1>")?
+    segments
+}
+
+@derive(Copy, Eq)
+pub struct RleEntry {
+    pub data_value: u32
+    pub repeat_value: u32
+}
+
+pub struct IdfSegment {
+    pub primary: Vec<RleEntry>
+    pub sub_segment: Vec<u64>
+}
+
+pub fn parse_idf(data: [u8], budget: DecodeBudget) -> Vec<IdfSegment> needs { std.sys.Clock } fails { PbixModelError } {
+    let cursor = Cursor { data, at: 0 }
+    let segments: Vec<IdfSegment> = []
+    while cursor.at < data.len {
+        budget.check_deadline()?
+        if segments.len() >= MAX_IDF_SEGMENTS { fail memory_error() }
+        let primary_count = cursor.long()?
+        cursor.skip(scaled(primary_count, 8)?)?
+        let start = cursor.at - primary_count * 8
+        let primary = Vec.with_capacity<RleEntry>(primary_count)
+        for i in 0..primary_count {
+            primary.push(RleEntry { data_value: std.bytes.load_u32_le(data, start + i * 8), repeat_value: std.bytes.load_u32_le(data, start + i * 8 + 4) })
+        }
+        let sub_count = cursor.long()?
+        cursor.skip(scaled(sub_count, 8)?)?
+        segments.push(IdfSegment { primary, sub_segment: long_values(data[cursor.at - sub_count * 8..cursor.at]) })
+    }
+    segments
+}
+
+priv fn long_values(raw: [u8]) -> Vec<u64> {
+    let values = Vec.with_capacity<u64>(raw.len / 8)
+    let at: u64 = 0
+    while at < raw.len {
+        values.push(std.bytes.load_u64_le(raw, at))
+        at += 8
+    }
+    values
+}
+
+pub fn parse_hidx_table(data: [u8], budget: DecodeBudget) -> std.BTreeMap<u32, u32> needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let cursor = Cursor { data, at: 0 }
+    cursor.skip(8)?
+    let bin_size = cursor.word()?.to_u64()
+    let local_entries = cursor.word()?.to_u64()
+    let bins = cursor.long()?
+    cursor.skip(16)?
+    if cursor.byte()? != 0 {
+        cursor.skip(48)?
+        let elements = cursor.long()?
+        let element_size = cursor.word()?.to_u64()
+        if element_size != 4 && element_size != 8 { fail invalid("vertipaq_hidx_elem_size") }
+        cursor.skip(scaled(elements, element_size)?)?
+    }
+    if bin_size < local_entries * 8 + 16 { fail invalid("vertipaq_hidx_bin_size") }
+    let table = std.BTreeMap.new<u32, u32>()
+    for _ in 0..bins {
+        cursor.skip(bin_size)?
+        insert_hashes(data, cursor.at - bin_size + 12, local_entries, mut table)
+    }
+    let overflow = cursor.long()?
+    cursor.skip(scaled(overflow, 8)?)?
+    insert_hashes(data, cursor.at - overflow * 8, overflow, mut table)
+    table
+}
+
+priv fn insert_hashes(data: [u8], start: u64, count: u64, mut table: std.BTreeMap<u32, u32>) {
+    for i in 0..count {
+        let hash = std.bytes.load_u32_le(data, start + i * 8)
+        if hash != 0 { table.insert(hash, std.bytes.load_u32_le(data, start + i * 8 + 4)) }
+    }
+}

@@ -1,0 +1,181 @@
+namespace dv.pbir_importer
+
+pub const IMPORT_PROTOCOL: str = "dataviz.powerbi_import.v1"
+
+pub enum Error {
+    Io
+    InvalidInput
+    Refused(str)
+}
+
+pub fn rejection_code(error: Error) -> str {
+    match error {
+        .Io => "io",
+        .InvalidInput => "invalid_input",
+        .Refused(message) => {
+            if message.contains("limit exceeded") { return "input_limit" }
+            if message.starts_with("Symlinked/reparse") || message.starts_with("Nonregular") || message.contains("escapes project root") { return "unsafe_entry" }
+            if message.starts_with("Invalid ") { return "invalid_input" }
+            if message.starts_with("Potential credential") { return "sensitive_input" }
+            "unsupported"
+        }
+    }
+}
+
+priv fn obj(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (k, v) in entries { out.push(k, v) }
+    out.finish()
+}
+
+priv fn arr(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for item in values { items.push(item.clone()) }
+    .List { items }
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for item in values { items.push(.Str(item.clone())) }
+    .List { items }
+}
+
+priv fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let .Object { keys, values } = move v else {
+        v = obj([(key.clone(), value)])
+        return
+    }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            values.set(i, move value)
+            v = .Object { keys, values }
+            return
+        }
+    }
+    keys.push(key.clone())
+    values.push(move value)
+    v = .Object { keys, values }
+}
+
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+priv fn s(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(.Str(name)) { return name.clone() }
+    ""
+}
+
+priv fn yes(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(.Bool(true)) }
+
+priv fn array(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(.List { items }) {
+        for item in items.view_of() { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn length(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(.List { items }) { items.len() } else { 0 } }
+
+priv fn text_or(v: Option<str>) -> std.json.Value { if v is .Some(text) { .Str(text.clone()) } else { .Null } }
+
+priv fn flag_json(on: bool) -> std.json.Value { .Bool { value: on } }
+
+pub fn message(error: Error) -> str {
+    match error {
+        .Refused(text) => text.clone(),
+        .Io => "io",
+        .InvalidInput => "invalid input",
+    }
+}
+
+priv fn trim(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let point = std.text.decode_char(text, at)
+        let blank = dv.pycompat.is_space(point.c) && !(point.c >= 28 && point.c <= 31)
+        if !blank {
+            if start > at { start = at }
+            end = at + point.len
+        }
+        at += point.len
+    }
+    if start >= end { "" } else { text[start..end].clone() }
+}
+
+priv fn split_once(text: str, separator: str) -> Option<(str, str)> {
+    let at = text.find(separator) catch { _ => return .None }
+    .Some((text[0..at].clone(), text[at + separator.len()..].clone()))
+}
+
+priv fn holds(items: Vec<str>, wanted: str) -> bool {
+    for item in items { if item == wanted { return true } }
+    false
+}
+
+priv fn digest(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn node(kind: str, tag: str, label: str, path: Vec<str>, attrs: std.json.Value, raw: std.json.Value, children: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let key = "power_bi"
+    if path.is_empty() { fail .Refused("Empty source identity segments are rejected by the SourceAST contract") }
+    for part in path {
+        if part.is_empty() { fail .Refused("Empty source identity segments are rejected by the SourceAST contract") }
+        key.push("\u{1f}")
+        key.push(part)
+    }
+    let hash = digest(key)
+    obj([
+        ("node_id", .Str("sn_${hash[..16]}")), ("kind", .Str(kind.clone())), ("origin_kind", .Str("power_bi")),
+        ("origin_tag", .Str(tag.clone())), ("name", .Str(label.clone())), ("attributes", attrs.clone()),
+        ("raw_payload", raw.clone()), ("children", arr(children)),
+    ])
+}
+
+priv fn ascii_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn surrogate_escape(text: str) -> bool {
+    if text.len() < 4 { return false }
+    for i in 0..text.len() - 3 {
+        if text.byte(i) == '\\' && text.byte(i + 1) == 'u' && (text.byte(i + 2) is 'd' | 'D') {
+            let c = text.byte(i + 3)
+            if c == '8' || c == '9' || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') { return true }
+        }
+    }
+    false
+}
+
+priv fn long_number(v: std.json.Value) -> bool {
+    match v {
+        .Number(n) => n.text.len() > 4000,
+        .List { items } => {
+            for child in items.view_of() { if long_number(child) { return true } }
+            false
+        }
+        .Object { values, .. } => {
+            for child in values.view_of() { if long_number(child) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn parse_json(text: str) -> Option<std.json.Value> fails { Error } {
+    let raw = dv.pycompat.strip(text)
+    if raw.is_empty() { return .Some(obj([])) }
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: raw.len(), max_string: raw.len(), max_number_len: raw.len() }
+    let policy = dv.json.Policy.standard()
+    policy.numbers = .Text
+    policy.duplicates = .LastWins
+    let value = dv.json.parse_with(raw, limits, policy) catch {
+        dv.json.ParseError { reason } => {
+            if reason == "json_depth_budget" || raw.contains("NaN") || raw.contains("Infinity") || surrogate_escape(raw) {
+                fail .Refused("JSON accepted only by Python is outside the Rust import")
+            }
+            return .None
+        }
+    }
+    if long_number(value) { fail .Refused("JSON numbers beyond Python parsing limits are outside the Rust import") }
+    .Some(value)
+}

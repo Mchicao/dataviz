@@ -1,0 +1,173 @@
+namespace dv.service_insight
+
+priv const DASHBOARD_FILTER_OPS: [str; 7] = ["eq", "ne", "in", "not_in", "gt", "lt", "between"]
+priv const DASHBOARD_AGGREGATIONS: [str; 5] = ["sum", "avg", "count", "min", "max"]
+
+pub fn query_fingerprint(query: QuerySpec) -> str fails { dv.service_core.ServiceError } {
+    let filters: Vec<std.json.Value> = []
+    for item in query.filters {
+        let entry = Record.new()
+        entry.put("op", text_value(item.op))
+        entry.put("expression", item.expression.without_nonliteral_value())
+        entry.put("values", list_value(item.values.clone()))
+        if item.context { entry.put("context", flag_value(true)) }
+        filters.push(entry.finish())
+    }
+    let out = Record.new()
+    out.put("from_datasource", text_value(query.from_datasource))
+    out.put("select", list_value([item.expression.without_nonliteral_value() for item in query.select]))
+    out.put("group_by", list_value([item.without_nonliteral_value() for item in query.group_by]))
+    out.put("filters", list_value(filters))
+    out.put("limit", optional_count(query.limit))
+    analysis_checksum(out.finish())?
+}
+
+priv struct Binding {
+    binding_id: str
+    alias: str = ""
+    role: str
+}
+
+priv fn is_aggregate(expression: QueryExpression) -> bool {
+    expression.kind == "agg" && index_of(DASHBOARD_AGGREGATIONS, expression.name).is_some() && expression.children.len() == 1
+}
+
+priv fn binding_value(expression: QueryExpression, binding: Binding) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let target = expression.clone()
+    let aggregation: Option<str> = .None
+    if is_aggregate(expression) {
+        aggregation = .Some(expression.name.clone())
+        target = expression.children[0].clone()
+        if target.kind != "field_ref" { fail bad_request("La agregación del dashboard requiere un campo explícito.") }
+    }
+    let is_field = target.kind == "field_ref"
+    if !is_field && target.kind != "measure_ref" { fail bad_request("El dashboard requiere campos, métricas gobernadas o agregaciones simples.") }
+    if is_field && target.entity.is_empty() { fail bad_request("El dashboard requiere una entidad explícita para cada campo.") }
+    let out = Record.new()
+    out.put("binding_id", text_value(binding.binding_id))
+    out.put("field_name", text_value(if is_field { "${target.entity}.${target.name}" } else { target.name.clone() }))
+    out.put("role", text_value(binding.role))
+    out.put("aggregation", optional_value(aggregation))
+    out.put("display_name", text_value(binding.alias))
+    out.finish()
+}
+
+priv fn mentions_foreign_field(expression: QueryExpression, datasource: str) -> bool {
+    if expression.kind == "field_ref" && expression.entity != datasource { return true }
+    for child in expression.children {
+        if mentions_foreign_field(child, datasource) { return true }
+    }
+    false
+}
+
+priv fn reject_foreign_entity(query: QuerySpec, expression: QueryExpression) fails { dv.service_core.ServiceError } {
+    if mentions_foreign_field(expression, query.from_datasource) {
+        fail bad_request("La propuesta no puede mezclar campos de otra entidad con el datasource de la consulta.")
+    }
+}
+
+priv fn same_expression(a: QueryExpression, b: QueryExpression) -> bool { json_equal(a.to_value(), b.to_value()) }
+
+priv fn selected_position(selected: Vec<QueryExpression>, expression: QueryExpression) -> Option<u64> {
+    for i in 0..selected.len() {
+        if same_expression(selected[i], expression) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn alias_of(item: QuerySelectItem) -> str { if item.alias.is_empty() { item.expression.name.clone() } else { item.alias.clone() } }
+
+priv fn is_measure(expression: QueryExpression) -> bool { expression.kind == "agg" || expression.kind == "measure_ref" }
+
+priv fn untranslatable_filter() -> dv.service_core.ServiceError { bad_request("El filtro analítico no tiene una traducción exacta al IR de interacción.") }
+
+priv fn needs_aggregation() -> dv.service_core.ServiceError {
+    bad_request("El dashboard requiere agregaciones; no convierte filas limitadas en una métrica total.")
+}
+
+pub fn validate_dashboard_query(query: QuerySpec) fails { dv.service_core.ServiceError } {
+    if query.parameters.len() > 0 || !query.selections.is_empty() || !query.sort_by.is_empty() {
+        fail bad_request("La propuesta no puede omitir parámetros, selecciones u orden explícitos.")
+    }
+    if query.offset is .Some(offset) && offset != 0 {
+        fail bad_request("La propuesta no admite un desplazamiento de filas distinto de cero.")
+    }
+    if query.select.is_empty() || query.select.len() > 8 || query.group_by.len() > 1 {
+        fail bad_request("La propuesta admite hasta ocho columnas y una dimensión de agrupación.")
+    }
+    let selected: Vec<QueryExpression> = []
+    let measures: u64 = 0
+    for item in query.select {
+        reject_foreign_entity(query, item.expression)?
+        let _ = binding_value(item.expression, Binding { binding_id: "validation", alias: alias_of(item), role: "value" })?
+        if selected_position(selected, item.expression).is_some() {
+            fail bad_request("La propuesta no puede repetir una misma expresión seleccionada: el compilador colapsaría las columnas.")
+        }
+        if is_measure(item.expression) { measures += 1 }
+        selected.push(item.expression.clone())
+    }
+    if measures == 0 { fail bad_request("El dashboard requiere una agregación o métrica gobernada para conservar la agrupación.") }
+    if query.group_by.is_empty() && measures != query.select.len() { fail needs_aggregation() }
+    for group in query.group_by {
+        if group.kind != "field_ref" || selected_position(selected, group).is_none() {
+            fail bad_request("La dimensión de agrupación debe ser el campo simple seleccionado, nunca una agregación.")
+        }
+    }
+    for predicate in query.filters {
+        if index_of(DASHBOARD_FILTER_OPS, predicate.op).is_none() || predicate.expression.kind != "field_ref" { fail untranslatable_filter() }
+        reject_foreign_entity(query, predicate.expression)?
+        let _ = binding_value(predicate.expression, Binding { binding_id: "validation", role: "filter_target" })?
+    }
+}
+
+priv struct DashboardPage {
+    page: std.json.Value
+    visual_id: str
+    filters: Vec<std.json.Value>
+}
+
+priv fn page_visual(query: QuerySpec, title: str, page_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let bindings: Vec<std.json.Value> = []
+    for i in 0..query.select.len() {
+        let item = query.select[i].clone()
+        let is_dimension = !query.group_by.is_empty() && same_expression(query.group_by[0], item.expression)
+        bindings.push(binding_value(item.expression, Binding { binding_id: "$page_id-$i", alias: alias_of(item), role: if is_dimension { "x_axis" } else { "value" } })?)
+    }
+    let geometry = Record.new()
+    geometry.put("x", count_value(32))
+    geometry.put("y", count_value(32))
+    geometry.put("width", count_value(800))
+    geometry.put("height", count_value(400))
+    let properties = Record.new()
+    properties.put("query_limit", optional_count(query.limit))
+    let out = Record.new()
+    out.put("visual_id", text_value("$page_id-visual"))
+    out.put("title", text_value(title))
+    out.put("intent", text_value(if query.group_by.is_empty() && bindings.len() == 1 { "kpi_card" } else { "table" }))
+    out.put("bindings", list_value(bindings))
+    out.put("geometry", geometry.finish())
+    out.put("properties", properties.finish())
+    out.finish()
+}
+
+priv fn dashboard_page(query: QuerySpec, title: str, page_id: str) -> DashboardPage fails { dv.service_core.ServiceError } {
+    let visual = page_visual(query, title, page_id)?
+    let filters: Vec<std.json.Value> = []
+    for i in 0..query.filters.len() {
+        let predicate = query.filters[i].clone()
+        let target = binding_value(predicate.expression, Binding { binding_id: "$i", role: "filter_target" })?
+        let entry = Record.new()
+        entry.put("filter_id", text_value("$page_id-filter-$i"))
+        entry.put("name", text_value("Filtro ${i + 1}"))
+        entry.put("target_field", member(target, "field_name"))
+        entry.put("operator", text_value(predicate.op))
+        entry.put("values", list_value(predicate.values))
+        filters.push(entry.finish())
+    }
+    let page = Record.new()
+    page.put("page_id", text_value(page_id))
+    page.put("name", text_value(title))
+    page.put("display_name", text_value(title))
+    page.put("visuals", list_value([visual]))
+    DashboardPage { page: page.finish(), visual_id: "$page_id-visual", filters }
+}

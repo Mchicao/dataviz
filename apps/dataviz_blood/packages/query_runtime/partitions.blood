@@ -1,0 +1,250 @@
+namespace dv.query_runtime
+
+
+priv struct Buckets {
+    index: std.BTreeMap<str, u64>
+    rows: Vec<Vec<u64>>
+}
+
+priv fn dimension(q: Query, id: u64) -> Option<str> {
+    let node = q.nodes[id]
+    if node.kind == "field_ref" {
+        if q.calculated.get_cloned(node.name) is .Some(calc) && q.nodes[calc].kind == "set_membership" {
+            return .Some("s${q.nodes[calc].name.len()}:${q.nodes[calc].name}${q.nodes[calc].entity}")
+        }
+        return .Some("f${node.name}")
+    }
+    if node.kind == "set_membership" { return .Some("s${node.name.len()}:${node.name}${node.entity}") }
+    .None
+}
+
+priv fn retained(q: Query, mut e: Engine, node: Node, groups: [u64]) -> Vec<u64> fails { Error } {
+    let count = node.children.len() - 1
+    reserve(mut e, count * 40)?
+    let keys = std.BTreeMap.new<str, ()>()
+    for i in 1..node.children.len() {
+        let .Some(key) = dimension(q, node.children[i]) else { fail .Unknown("LOD dimension kind is not supported by the neutral runtime") }
+        keys.insert(move key, ())
+    }
+    tick(mut e, groups.len() * std.num.max(count, 1))?
+    reserve(mut e, (groups.len() + count) * 8)?
+    let out: Vec<u64> = []
+    let known = std.BTreeMap.new<str, ()>()
+    if node.name != "fixed" {
+        for id in groups {
+            if dimension(q, id) is .Some(key) {
+                if node.name == "exclude" && keys.contains(key) { continue }
+                out.push(id)
+                known.insert(key.clone(), ())
+            }
+        }
+    }
+    if node.name != "exclude" {
+        for i in 1..node.children.len() {
+            let id = node.children[i]
+            if dimension(q, id) is .Some(key) && !known.contains(key) { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn group_key(groups: [u64]) -> str {
+    let out = ""
+    for id in groups { out.push("$id,") }
+    out
+}
+
+priv fn row_key(q: Query, mut e: Engine, dims: [u64], ctx: Context) -> (str, u64) fails { Error } {
+    reserve(mut e, dims.len() * 48)?
+    let key = ""
+    let heap: u64 = 0
+    for dim in dims {
+        let value = evaluate(q, mut e, dim, ctx)?
+        let bytes = key_heap_bytes(value)
+        reserve(mut e, bytes)?
+        heap += bytes
+        let part = canonical_key(value)
+        key.push("${part.len()}:$part")
+    }
+    (key, heap)
+}
+
+priv fn buckets(q: Query, mut e: Engine, dims: [u64], ctx: Context, mode: str) -> Buckets fails { Error } {
+    let index = std.BTreeMap.new<str, u64>()
+    let rows: Vec<Vec<u64>> = []
+    let empty: Vec<u64> = []
+    for row in ctx.rows {
+        if mode != "query" { tick(mut e, 1)? }
+        let mark = e.used
+        let current: [u64; 1] = [row]
+        let single = mode == "window" || mode == "size"
+        let all: [u64] = if single { current } else { ctx.all }
+        let groups: [u64] = if mode == "query" { dims } else { empty.view_of() }
+        let context = Context { rows: current, all, groups, shared: !single && ctx.shared, whole: false }
+        let key = row_key(q, mut e, dims, context)?.0
+        let width: u64 = if mode == "index" { 8 } else { 16 }
+        if index.get_cloned(key) is .Some(i) {
+            e.used = mark
+            if mode == "size" { continue }
+            grow(mut e, rows[i].len(), width)?
+            rows[i].push(row)
+        } else {
+            if mode == "size" {
+                reserve(mut e, 64)?
+                index.insert(move key, 0)
+                continue
+            }
+            reserve(mut e, if mode == "index" { 112 } else { 80 })?
+            grow(mut e, 0, width)?
+            if mode != "index" { grow(mut e, rows.len(), 24)? }
+            index.insert(move key, rows.len())
+            rows.push([row])
+        }
+    }
+    Buckets { index, rows }
+}
+
+priv fn local_partition(q: Query, mut e: Engine, dims: [u64], ctx: Context) -> Vec<u64> fails { Error } {
+    let empty: Vec<u64> = []
+    let current = Context { rows: ctx.rows[..std.num.min(ctx.rows.len(), 1)], all: ctx.all, groups: empty, shared: false, whole: false }
+    reserve(mut e, dims.len() * 40)?
+    let expected: Vec<Scalar> = []
+    for id in dims {
+        let v = evaluate(q, mut e, id, current)?
+        reserve(mut e, heap_bytes(v))?
+        expected.push(move v)
+    }
+    let selected: Vec<u64> = []
+    for row in ctx.all {
+        tick(mut e, 1)?
+        let single: [u64; 1] = [row]
+        let candidate = Context { rows: single, all: ctx.all, groups: empty, shared: false, whole: false }
+        let matched = true
+        for i in 0..dims.len() {
+            let v = evaluate(q, mut e, dims[i], candidate)?
+            if !equal(v, expected[i]) { matched = false }
+        }
+        if matched {
+            grow(mut e, selected.len(), 16)?
+            selected.push(row)
+        }
+    }
+    selected
+}
+
+priv fn indexed_rows(e: Engine, group: str, key: str) -> Vec<u64> {
+    let .Some(index) = e.partitions.get_view(group) else { return [] }
+    let .Some(i) = index.index.get_cloned(key) else { return [] }
+    index.rows[i].clone()
+}
+
+priv fn partition_value(q: Query, mut e: Engine, id: u64, dims: [u64], ctx: Context) -> Scalar fails { Error } {
+    let mark = e.used
+    let selected: Vec<u64> = []
+    let result_key = ""
+    let heap: u64 = 0
+    if ctx.shared {
+        let empty: Vec<u64> = []
+        let current = Context { rows: ctx.rows[..std.num.min(ctx.rows.len(), 1)], all: ctx.all, groups: empty, shared: true, whole: false }
+        let pair = row_key(q, mut e, dims, current)?
+        let group = group_key(dims)
+        result_key = "$id:$group:${pair.0}"
+        heap = pair.1
+        if e.results.get_cloned(result_key) is .Some(cached) {
+            tick(mut e, 1)?
+            e.used = mark
+            return cached.clone()
+        }
+        if !e.partitions.contains(group) {
+            let start = e.used
+            let all = Context { rows: ctx.all, all: ctx.all, groups: empty, shared: true, whole: true }
+            let index = buckets(q, mut e, dims, all, "index")?
+            pin(mut e, start)
+            e.partitions.insert(group.clone(), move index)
+        }
+        selected = indexed_rows(e, group, pair.0)
+        for i in 0..selected.len() { grow(mut e, i, 16)? }
+    } else {
+        selected = local_partition(q, mut e, dims, ctx)?
+    }
+    let next = Context { rows: selected, all: ctx.all, groups: dims, shared: ctx.shared, whole: false }
+    let value = evaluate(q, mut e, q.nodes[id].children[0], next)?
+    e.used = mark
+    if ctx.shared {
+        reserve(mut e, 184 + heap_bytes(value) + heap)?
+        pin(mut e, mark)
+        e.results.insert(move result_key, value.clone())
+    }
+    value
+}
+
+priv fn include_values(q: Query, mut e: Engine, id: u64, dims: [u64], selected: [u64], ctx: Context) -> Vec<Scalar> fails { Error } {
+    let subset = Context { rows: selected, all: ctx.all, groups: dims, shared: ctx.shared, whole: false }
+    let parts = buckets(q, mut e, dims, subset, "include")?
+    let values: Vec<Scalar> = []
+    for group in parts.rows {
+        let sub = Context { rows: group, all: ctx.all, groups: dims, shared: ctx.shared, whole: false }
+        let value = partition_value(q, mut e, id, dims, sub)?
+        append_value(mut e, mut values, move value)?
+    }
+    values
+}
+
+priv fn lod(q: Query, mut e: Engine, id: u64, ctx: Context) -> Scalar fails { Error } {
+    let dims = retained(q, mut e, q.nodes[id], ctx.groups)?
+    if q.nodes[id].name == "include" {
+        let values = include_values(q, mut e, id, dims, ctx.rows, ctx)?
+        if values.is_empty() { return .Null }
+        return sum_values(values)?
+    }
+    partition_value(q, mut e, id, dims, ctx)?
+}
+
+priv fn window_value(q: Query, mut e: Engine, node: Node, ctx: Context) -> Scalar fails { Error } {
+    let empty: Vec<u64> = []
+    let all = Context { rows: ctx.all, all: ctx.all, groups: empty, shared: ctx.shared, whole: ctx.shared }
+    if node.name == "size" {
+        if ctx.groups.len() == 0 { return integer(ctx.rows.len().to_i64()) }
+        let parts = buckets(q, mut e, ctx.groups, all, "size")?
+        return integer(parts.index.len().to_i64())
+    }
+    if node.name == "lookup" {
+        if node.children.is_empty() { fail .Unknown("lookup requiere una expresión") }
+        if node.children.len() > 1 {
+            let subset = Context { rows: ctx.rows, all: ctx.rows, groups: empty, shared: ctx.whole, whole: ctx.whole }
+            let offset = evaluate(q, mut e, node.children[1], subset)?
+            if !equal(offset, integer(0)) { fail .Unknown("lookup sólo admite offset cero en el runtime actual") }
+        }
+        return evaluate(q, mut e, node.children[0], ctx)?
+    }
+    if !(node.name is "min" | "max" | "sum") { fail .Unsupported("unsupported window function ${quoted(node.name)}") }
+    if node.children.is_empty() { fail .Unknown("window requiere una expresión") }
+    let values: Vec<Scalar> = []
+    if ctx.groups.len() == 0 {
+        let value = evaluate(q, mut e, node.children[0], all)?
+        append_value(mut e, mut values, move value)?
+    } else {
+        let parts = buckets(q, mut e, ctx.groups, all, "window")?
+        for group in parts.rows {
+            let sub = Context { rows: group, all: ctx.all, groups: empty, shared: ctx.shared, whole: false }
+            let value = evaluate(q, mut e, node.children[0], sub)?
+            append_value(mut e, mut values, move value)?
+        }
+    }
+    finish_values(node.name, move values, true)?
+}
+
+priv fn window(q: Query, mut e: Engine, id: u64, ctx: Context) -> Scalar fails { Error } {
+    let node = q.nodes[id]
+    let shared = (node.name is "min" | "max" | "sum") || (node.name == "size" && ctx.groups.len() != 0)
+    if !shared || !ctx.shared { return window_value(q, mut e, node, ctx)? }
+    let key = "$id:${group_key(ctx.groups)}"
+    if e.windows.get_cloned(key) is .Some(cached) { return cached.clone() }
+    let mark = e.used
+    let value = window_value(q, mut e, node, ctx)?
+    e.used = mark
+    reserve(mut e, 200 + heap_bytes(value) + ctx.groups.len() * 8)?
+    pin(mut e, mark)
+    e.windows.insert(move key, value.clone())
+    value
+}

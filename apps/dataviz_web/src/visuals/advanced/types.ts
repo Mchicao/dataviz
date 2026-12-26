@@ -1,20 +1,12 @@
 import type { ActiveDrill, FilterCondition } from '../../interactions/types';
 import type { AnalysisState } from './analysisState';
 
-export type { AnalysisNode, AnalysisScalar, AnalysisState, QuestionContext } from './analysisState';
-
 export interface MatrixCell {
   rowKey: string;
   colKey: string;
   value: number | string | null;
   formattedValue: string;
   numeric?: boolean;
-}
-
-export interface MatrixSubtotal {
-  key: string;
-  label: string;
-  value: number;
 }
 
 export interface MatrixPivotResult {
@@ -31,7 +23,7 @@ export type MapCapabilityStatus =
   | 'placeholder_missing_coords'
   | 'placeholder_unconfigured_tiles';
 
-export type MapResolutionKind = 'coordinates' | 'country' | 'us_state' | 'unresolved';
+type MapResolutionKind = 'coordinates' | 'country' | 'us_state' | 'unresolved';
 
 export type MapUnresolvedReason =
   | 'unknown_region'
@@ -52,6 +44,7 @@ export interface MapViewState {
 export interface MapDataPoint {
   approximate?: boolean;
   canonicalName?: string;
+  colorValue?: number;
   fieldRef?: string;
   latitude: number | null;
   longitude: number | null;
@@ -81,23 +74,7 @@ export interface MapCapabilityReport {
   validPointCount: number;
   resolvedPolygonCount: number;
   unresolvedRegions: UnresolvedMapRegion[];
-  message: string;
   points: MapDataPoint[];
-}
-
-export type ParameterType = 'choice' | 'range' | 'number' | 'text' | 'boolean';
-
-export interface ParameterSpec {
-  id: string;
-  name: string;
-  type: ParameterType;
-  defaultValue: unknown;
-  currentValue?: unknown;
-  allowedValues?: unknown[];
-  min?: number;
-  max?: number;
-  step?: number;
-  targetField?: string;
 }
 
 export type ParameterStateMap = Record<string, unknown>;
@@ -130,7 +107,7 @@ export interface BookmarkSnapshot {
   description?: string;
 }
 
-export interface TooltipPosition {
+interface TooltipPosition {
   x: number;
   y: number;
 }
@@ -142,13 +119,4 @@ export interface PageTooltipState {
   isVisible: boolean;
   position: TooltipPosition;
   dataContext?: Record<string, unknown>;
-}
-
-export interface AdvancedAccessibilityConfig {
-  altText: string;
-  ariaLabel: string;
-  tabIndex?: number;
-  screenReaderSummary: string;
-  highContrastAware?: boolean;
-  role?: string;
 }

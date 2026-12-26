@@ -31,6 +31,17 @@ function makePoints(dates: string[], values: number[], series: string[] = []): F
 }
 
 describe('reduceTemporalDensity — semantic safety', () => {
+  it.each([[8, 5000, 5000], [1, 6, 3], [3, 10, 7]])('shares the limit across %i series of %i points with budget %i', (count, length, limit) => {
+    const dates = dailyDates(length);
+    const groups = Array.from({ length: count }, (_, index) => makePoints(dates, dates.map(() => 1), dates.map(() => `S${index}`)));
+    const result = reduceTemporalDensity(groups.flat(), limit);
+    expect(result.points.length).toBeLessThanOrEqual(limit);
+    for (const group of groups) {
+      expect(result.points).toContain(group[0]);
+      expect(result.points).toContain(group.at(-1));
+    }
+  });
+
   it('never combines values of non-additive measures when sampling dense series', () => {
     const dates = dailyDates(180);
     const ratios = dates.map((_, index) => 0.1 + (index % 9) / 10);

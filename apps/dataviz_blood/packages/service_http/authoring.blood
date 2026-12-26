@@ -1,0 +1,271 @@
+namespace dv.service_http
+
+priv const INVALID_AUTHORING: str = "INVALID_AUTHORING_REQUEST"
+priv const MAX_OPERATIONS: u64 = 200
+
+priv fn parse_integer(text: str) -> Option<i64> {
+    let negative = text.starts_with("-")
+    let rest = if negative || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    if rest.is_empty() { return .None }
+    for i in 0..rest.len() {
+        if !std.text.is_ascii_digit(rest.byte(i)) { return .None }
+    }
+    (try std.text.parse_i64(if negative { "-$rest" } else { rest })).ok()
+}
+
+priv fn positive(value: std.json.Value, code: str) -> i64 fails { dv.service_core.ServiceError } {
+    let found = if value.as_str() is .Some(text) { parse_integer(trimmed(text)) } else { signed(value) }
+    if found is .Some(number) && number > 0 { return number }
+    fail invalid(code)
+}
+
+priv fn operation_values(input: std.json.Value, key: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    if !has(input, key) { return [] }
+    let raw = member(input, key)
+    if !raw.is_array() || raw.len() > MAX_OPERATIONS { fail invalid(INVALID_AUTHORING) }
+    list_items(raw)
+}
+
+priv fn bad_operation(key: str, at: u64, message: str) -> dv.service_core.ServiceError { explained(400, INVALID_AUTHORING, "$key[$at]: $message") }
+
+priv fn read_operations(input: std.json.Value) -> Operations fails { dv.service_core.ServiceError } {
+    let out = Operations { semantic_ops: [], presentation_ops: [], interaction_ops: [] }
+    let semantic = operation_values(input, "semantic_ops")?
+    for i in 0..semantic.len() {
+        out.semantic_ops.push(dv.semantic_authoring.Operation.parse(semantic[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail bad_operation("semantic_ops", i, message),
+        })
+    }
+    let presentation = operation_values(input, "presentation_ops")?
+    for i in 0..presentation.len() {
+        out.presentation_ops.push(dv.semantic_authoring.PresentationOperation.parse(presentation[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail bad_operation("presentation_ops", i, message),
+        })
+    }
+    let interaction = operation_values(input, "interaction_ops")?
+    for i in 0..interaction.len() {
+        out.interaction_ops.push(dv.semantic_authoring.InteractionOperation.parse(interaction[i]) catch {
+            dv.semantic_authoring.Invalid { message } => fail bad_operation("interaction_ops", i, message),
+        })
+    }
+    out
+}
+
+priv fn write_error(problem: dv.service_core.ServiceError, code: str) -> dv.service_core.ServiceError {
+    match problem.code {
+        "IDEMPOTENCY_CONFLICT" => {
+            let text = std.text.ascii_lower_str(problem.message)
+            if text.contains("security capability") || text.contains("rls") {
+                explained(403, "SEMANTIC_RLS_FORBIDDEN", problem.message)
+            } else {
+                explained(409, "AUTHORING_CONFLICT", problem.message)
+            }
+        }
+        "BAD_REQUEST" => explained(400, code, problem.message),
+        _ => hide_missing(problem),
+    }
+}
+
+priv fn tool_error(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "MCP_AUTH_EXPIRED" => error(401, "OIDC_TOKEN_INVALID"),
+        "MCP_ACCESS_DENIED" | "ACCESS_DENIED" => denied(),
+        "MCP_INVALID_ARGUMENT" | "MCP_REQUEST_REJECTED" => invalid(INVALID_AUTHORING),
+        "MCP_OPERATION_REJECTED" => explained(400, INVALID_AUTHORING, problem.message),
+        "MCP_RESOURCE_UNAVAILABLE" => error(404, "RESOURCE_NOT_FOUND"),
+        "MCP_STATE_CONFLICT" => error(409, "AUTHORING_CONFLICT"),
+        "MCP_RATE_LIMITED" => error(429, "QUOTA_EXCEEDED"),
+        "MCP_ANALYSIS_UNAVAILABLE" => unavailable("ANALYSIS_UNAVAILABLE"),
+        _ => if problem.code.starts_with("MCP_") { error(problem.status, "AUTHORING_TOOL_FAILED") } else { problem.clone() },
+    }
+}
+
+pub fn Context.authoring(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if context.endpoint is .History | .Detail { return context.history()? }
+    let post = context.is("POST")
+    let reads = context.endpoint is .State | .Review | .ProposalDetail || context.endpoint is .Publish | .Propose && !post
+    context.scope([if reads { dv.service_core.Scope.Read } else { dv.service_core.Scope.Write }])?
+    if context.endpoint is .State | .Validate | .Preview | .Propose | .DashboardProposal {
+        if trimmed(context.project()) != context.project() || contains_nul(context.project()) { fail invalid("INVALID_PROJECT_ID") }
+    }
+    match context.endpoint {
+        .State => context.authoring_state()?,
+        .Draft | .Rollback => context.write_draft()?,
+        .Propose => if post { context.tool()? } else { context.proposals()? },
+        .ProposalDetail => context.proposals()?,
+        .Validate | .Preview | .DashboardProposal => context.tool()?,
+        .Decision => context.decision()?,
+        _ => context.publication()?,
+    }
+}
+
+pub fn Context.authoring_state(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let resource = context.resource()
+    context.authorize_delivery(resource) catch { problem => fail hide_missing(problem) }
+    let published = context.published_only()?
+    let state = RuntimeStore.get_authoring_state_summary(context.p.tenant_id, context.project(), published) catch {
+        problem => fail hide_missing(problem),
+    }
+    let response = ok(state)?
+    context.authorize_delivery(resource) catch { problem => fail hide_missing(problem) }
+    response
+}
+
+pub fn Context.write_draft(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let key = checked_key(context.headers, "INVALID_IDEMPOTENCY_KEY")?
+    let rollback = context.endpoint == Endpoint.Rollback
+    let code = if rollback { "INVALID_AUTHORING_ROLLBACK" } else { INVALID_AUTHORING }
+    let input = context.json(code)?
+    let allowed: Vec<str> = if rollback {
+        ["base_version", "base_checksum", "target_version", "message"]
+    } else {
+        ["base_version", "base_checksum", "message", "semantic_ops", "presentation_ops", "interaction_ops"]
+    }
+    if !fields(input, allowed) || has(input, "message") && !is_text(member(input, "message"), 0, 500)
+        || !is_checksum(member(input, "base_checksum")) {
+        fail invalid(code)
+    }
+    let base_version = positive(member(input, "base_version"), code)?
+    let target: i64 = if rollback { positive(member(input, "target_version"), code)? } else { 0 }
+    let operations = read_operations(input)?
+    if !rollback && operations.semantic_ops.is_empty() && operations.presentation_ops.is_empty() && operations.interaction_ops.is_empty() {
+        fail invalid("EMPTY_AUTHORING_REQUEST")
+    }
+    context.authorize(if rollback { dv.service_core.Permission.Revert } else { dv.service_core.Permission.Author })?
+    let resource = context.resource()
+    let security = context.authorizer.is_authorized(context.p, .ManageSecurity, resource)?
+        || context.authorizer.is_authorized(context.p, .ManageRls, resource)?
+    let write = AuthoringWrite {
+        principal: context.p.clone(),
+        project_id: context.project(),
+        idempotency_key: key,
+        base_version,
+        base_checksum: text_of(input, "base_checksum"),
+        message: text_of(input, "message"),
+        can_manage_rls: security,
+    }
+    let version = if rollback {
+        RuntimeStore.rollback_authoring_to_draft(write, target) catch { problem => fail write_error(problem, code) }
+    } else {
+        RuntimeStore.apply_authoring_operations_to_draft(write, operations) catch { problem => fail write_error(problem, code) }
+    }
+    reply(201, version)?
+}
+
+pub fn Context.publication(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let candidate = context.id("candidate_id")
+    match context.endpoint {
+        .Review => {
+            context.query_keys([], "INVALID_PUBLICATION_REVIEW")?
+            ok(PublicationService.review_candidate(context.p, candidate) catch { problem => fail hide_missing(problem) })?
+        }
+        .Activate => {
+            let input = context.json("INVALID_PUBLICATION_ACTIVATION")?
+            if !fields(input, ["approval_id"]) || !is_text(member(input, "approval_id"), 1, 200) {
+                fail invalid("INVALID_PUBLICATION_ACTIVATION")
+            }
+            ok(PublicationService.activate(context.p, candidate, text_of(input, "approval_id"))?)?
+        }
+        .Approve => reply(201, PublicationService.approve(context.p, candidate)?)?,
+        _ => {
+            if context.endpoint == Endpoint.Publish && !context.is("POST") {
+                context.query_keys([], "INVALID_PUBLICATION_REVIEW")?
+                return ok(PublicationService.open_requests(context.p, context.resource()) catch { problem => fail hide_missing(problem) })?
+            }
+            let input = context.json("INVALID_PUBLICATION_REQUEST")?
+            if !fields(input, ["target_version"]) { fail invalid("INVALID_PUBLICATION_REQUEST") }
+            let target = positive(member(input, "target_version"), "INVALID_PUBLICATION_REQUEST")?
+            let result = if context.endpoint == Endpoint.PublishRollback {
+                PublicationService.request_rollback(context.p, context.resource(), target)?
+            } else {
+                PublicationService.request_publication(context.p, context.resource(), target)?
+            }
+            reply(201, result)?
+        }
+    }
+}
+
+pub fn Context.proposals(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.query_keys([], INVALID_AUTHORING)?
+    context.authorize(.Author) catch { problem => fail hide_missing(problem) }
+    if context.endpoint == Endpoint.ProposalDetail {
+        return ok(ProposalRepository.agent_proposal_detail(context.p.tenant_id, context.project(), context.id("proposal_id"))?)?
+    }
+    ok(single("items", list_value(ProposalRepository.list_agent_proposals(context.p.tenant_id, context.project())?)))?
+}
+
+pub fn Context.decision(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.authorize(.Author)?
+    let code = "INVALID_PROPOSAL_DECISION"
+    let input = context.json(code)?
+    if !fields(input, ["proposal_sha256", "base_checksum", "confirm_destructive", "confirm_high_cost"])
+        || !is_checksum(member(input, "base_checksum")) {
+        fail invalid(code)
+    }
+    for name in ["confirm_destructive", "confirm_high_cost"] {
+        input = with_default(input, name, flag(false))
+        if !member(input, name).is_bool() { fail invalid(code) }
+    }
+    if !is_checksum(member(input, "proposal_sha256")) { fail invalid(code) }
+    let sha = text_of(input, "proposal_sha256")
+    let id = context.id("proposal_id")
+    let reviewed = ProposalRepository.review_agent_proposal(context.p.tenant_id, context.project(), id)?
+    if !same_text(reviewed, "proposal_sha256", sha) || !same_text(reviewed, "base_checksum", text_of(input, "base_checksum")) {
+        fail error(409, "PROPOSAL_REVIEW_CHANGED")
+    }
+    let result = match context.id("decision") {
+        "reject" => ProposalRepository.reject_agent_proposal(context.p.tenant_id, context.project(), id, context.p.id, sha)?,
+        "approve" => ProposalRepository.approve_proposal(context.p, context.project(), id, input)?,
+        _ => fail error(404, "UNKNOWN_PROPOSAL_DECISION"),
+    }
+    ok(result)?
+}
+
+priv fn dashboard_arguments(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !fields(raw, ["query", "title", "version_id"]) || !member(raw, "query").is_object() || !member(raw, "title").is_str()
+        || !(member(raw, "version_id").is_null() || member(raw, "version_id").is_str()) {
+        fail invalid(INVALID_AUTHORING)
+    }
+    with_default(raw.clone(), "version_id", .Null)
+}
+
+priv fn all_objects(value: std.json.Value) -> bool { value.is_array() && !list_items(value).any({ item => !item.is_object() }) }
+
+priv fn operation_arguments(raw: std.json.Value, proposes: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let keys: Vec<str> = ["semantic_ops", "presentation_ops", "interaction_ops"]
+    if proposes {
+        keys.push("message")
+        keys.push("expected_base_checksum")
+    }
+    let expected = member(raw, "expected_base_checksum")
+    if !fields(raw, keys) || has(raw, "message") && !member(raw, "message").is_str() || !(expected.is_null() || expected.is_str()) {
+        fail invalid(INVALID_AUTHORING)
+    }
+    let out = raw.clone()
+    for key in keys {
+        out = with_default(out, key, if key == "message" { string("") } else { std.json.Value.Null })
+        let value = member(out, key)
+        if key.ends_with("_ops") && !value.is_null() && !all_objects(value) { fail invalid(INVALID_AUTHORING) }
+    }
+    out
+}
+
+pub fn Context.tool(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let raw = context.json(INVALID_AUTHORING)?
+    let name = match context.endpoint {
+        .Validate => "validate_operations",
+        .Preview => "preview_operations",
+        .Propose => "request_authoring_proposal",
+        _ => "analysis_propose_dashboard",
+    }
+    let arguments = if context.endpoint == Endpoint.DashboardProposal {
+        dashboard_arguments(raw)?
+    } else {
+        operation_arguments(raw, context.endpoint == Endpoint.Propose)?
+    }
+    if !McpStore.wired() { fail unavailable("AUTHORING_TOOL_FAILED") }
+    let result = McpStore.call(context.p, context.project(), name, arguments) catch { problem => fail tool_error(problem) }
+    if !(context.endpoint is .Preview | .Validate) { return reply(201, result)? }
+    McpStore.authorize_authoring_delivery(context.p, context.project()) catch { problem => fail tool_error(problem) }
+    ok(result)?
+}

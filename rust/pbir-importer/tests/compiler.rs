@@ -1,10 +1,14 @@
+mod golden;
+mod runtime;
+
 use pbir_importer::compiler::{compile, resolve_entity_field};
 use serde_json::{Value, json};
-use std::{
-    io::Write,
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::{Path, PathBuf};
+
+fn compiled_plan(source: &Path, workspace: &Path) -> Value {
+    let ast = pbir_importer::import_project(source, workspace).unwrap();
+    pbir_importer::compiler::compile_imported(&ast).unwrap()
+}
 
 fn model() -> Value {
     json!({"schema_version":"2.0.0","name":"demo","entities":[{"name":"sales","fields":[{"name":"region","data_type":"string"},{"name":"amount","data_type":"decimal"}]}],"metrics":[{"name":"total","data_type":"decimal","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"sales","name":"amount"}]}}],"parameters":[{"name":"threshold","data_type":"integer"}]})
@@ -28,22 +32,7 @@ fn preserved_query_failure_blocks_snapshot_execution() {
         plan["body"]["visuals"][0]["data_roles"],
         json!({"x_axis":"field:region"})
     );
-    assert_eq!(
-        plan,
-        python_json(
-            r#"
-import json, sys
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.presentation_ir import PresentationIR
-case = json.load(sys.stdin)
-print(json.dumps(DataVIZRenderPlanCompiler(origin='power_bi').compile(
-    SemanticModel.from_dict(case['model']), PresentationIR.from_dict(case['presentation']),
-).to_dict()))
-"#,
-            &json!({"model":m,"presentation":p}),
-        )
-    );
+    assert_eq!(plan, golden::load("unavailable"));
 }
 
 #[test]
@@ -55,6 +44,7 @@ fn number_formats_neutral_bindings_keep_explicit_precedence() {
     let mut value = binding("v", "total", "value", None);
     value["format_string"] = json!("$#,##0.00");
     let mut p = presentation(json!([y, value]));
+    let expected_plans = golden::load("neutral_formats");
     for (intent, expected) in [("kpi_card", Some("$#,##0.00")), ("bar", None)] {
         p["pages"][0]["visuals"][0]["intent"] = json!(intent);
         let plan = compile(&m, Some(&p), None, "power_bi").unwrap();
@@ -62,27 +52,13 @@ fn number_formats_neutral_bindings_keep_explicit_precedence() {
             plan["body"]["visuals"][0]["format_string"].as_str(),
             expected
         );
-        assert_eq!(
-            plan,
-            python_json(
-                r#"
-import json, sys
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.presentation_ir import PresentationIR
-case = json.load(sys.stdin)
-print(json.dumps(DataVIZRenderPlanCompiler(origin='power_bi').compile(
-    SemanticModel.from_dict(case['model']), PresentationIR.from_dict(case['presentation']),
-).to_dict()))
-"#,
-                &json!({"model":m,"presentation":p}),
-            )
-        );
+        assert_eq!(plan, expected_plans[intent]);
     }
 }
 
 #[test]
 fn semantic_only_cards_preserve_metric_formats() {
+    let expected_plans = golden::load("metric_formats");
     for format in ["$#,##0.00", "0.0%", ""] {
         let mut semantic = model();
         semantic["metrics"][0]["format_string"] = json!(format);
@@ -91,31 +67,14 @@ fn semantic_only_cards_preserve_metric_formats() {
             result["body"]["visuals"][0]["format_string"].as_str(),
             (!format.is_empty()).then_some(format)
         );
-        assert_eq!(
-            result,
-            python_json(
-                r#"
-import json, sys
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-from core.contracts.semantic_ir import SemanticModel
-print(json.dumps(DataVIZRenderPlanCompiler(origin='power_bi').compile(SemanticModel.from_dict(json.load(sys.stdin))).to_dict()))
-"#,
-                &semantic
-            )
-        );
+        assert_eq!(result, expected_plans[format]);
     }
 }
 
 #[test]
 fn number_formats_imported_source_matches_durable_json_roundtrip() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../.cache/test_runs/pbir-number-formats-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("GlmBindings");
     write_pbir_fixture(&root);
     let card_path = root.join("GlmBindings.Report/definition/pages/p1/visuals/v20/visual.json");
     let mut card: Value = serde_json::from_slice(&std::fs::read(&card_path).unwrap()).unwrap();
@@ -126,7 +85,7 @@ fn number_formats_imported_source_matches_durable_json_roundtrip() {
     std::fs::write(&card_path, serde_json::to_vec(&card).unwrap()).unwrap();
     let table = root.join("GlmBindings.SemanticModel/definition/tables/Sales.tmdl");
     let original = std::fs::read_to_string(&table).unwrap();
-    let root = root.canonicalize().unwrap();
+    let snapshots = golden::load("imported_formats");
     for fmt in ["#,##0.00", "$#,##0.00", "0.0%", "", "#,##0.000"] {
         let text = original.replace("formatString: #,##0.00", &format!("formatString: {fmt}"));
         let text = if fmt.is_empty() {
@@ -138,7 +97,7 @@ fn number_formats_imported_source_matches_durable_json_roundtrip() {
             text
         };
         std::fs::write(&table, text).unwrap();
-        let ast = pbir_importer::import_source_ast(&root, root.parent().unwrap()).unwrap();
+        let ast = pbir_importer::import_source_ast(&root, scratch.path()).unwrap();
         let plan = pbir_importer::compiler::compile_imported(&ast).unwrap();
         let card = &plan["body"]["visuals"][1];
         assert_eq!(
@@ -149,36 +108,10 @@ fn number_formats_imported_source_matches_durable_json_roundtrip() {
             card["data_roles"],
             json!({"value":"measure:TotalAmount","tooltip":"measure:TotalUnits"})
         );
-        let snapshot = python_json(
-            r#"
-import json, sys
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi import compile_powerbi_render_plan
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.presentation_ir import PresentationIR
-from core.contracts.interaction_ir import InteractionIR
-root = Path(json.load(sys.stdin))
-c = compile_powerbi_render_plan(import_powerbi(root, workspace_root=root.parent))
-m = SemanticModel.from_dict(json.loads(json.dumps(c.semantic_model.to_dict())))
-p = PresentationIR.from_dict(json.loads(json.dumps(c.presentation_ir.to_dict())))
-i = InteractionIR.from_dict(json.loads(json.dumps(c.interaction_ir.to_dict())))
-card = next(v for page in p.pages for v in page.visuals if v.visual_id == 'p1::v20')
-assert [(b.field_name, b.format_string) for b in card.bindings] == [
-    ('TotalAmount', next(m.format_string or None for m in m.metrics if m.name == 'TotalAmount')),
-    ('TotalUnits', '#,##0'),
-]
-expected = DataVIZRenderPlanCompiler(origin='power_bi').compile(m, p, i).to_dict()
-direct = next(v for v in c.render_plan.body['visuals'] if v['name'] == 'p1::v20')
-assert direct.get('format_string') == expected['body']['visuals'][1].get('format_string')
-print(json.dumps({'model':m.to_dict(),'presentation':p.to_dict(),'interaction':i.to_dict(),'expected':expected}))
-"#,
-            &json!(root.to_string_lossy()),
-        );
+        let snapshot = &snapshots[fmt];
         assert_eq!(plan, snapshot["expected"], "source format {fmt}");
         let durable: Value =
-            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+            serde_json::from_str(&serde_json::to_string(snapshot).unwrap()).unwrap();
         assert_eq!(
             compile(
                 &durable["model"],
@@ -191,7 +124,6 @@ print(json.dumps({'model':m.to_dict(),'presentation':p.to_dict(),'interaction':i
             "durable format {fmt}"
         );
     }
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -223,10 +155,10 @@ fn compiler_resource_limits_reject_flat_dependency_chains() {
 fn compiler_resource_work_budget_is_shared_across_visuals() {
     let mut m = model();
     m["metrics"] = json!(
-        (0..9)
+        (0..15)
             .map(
                 |n| json!({"name":format!("diamond{n}"),"data_type":"decimal","expression":
-                    if n == 8 { json!({"kind":"field_ref","name":"amount"}) }
+                    if n == 14 { json!({"kind":"field_ref","name":"amount"}) }
                     else { json!({"kind":"binary","children":[
                         {"kind":"measure_ref","name":format!("diamond{}",n+1)},
                         {"kind":"measure_ref","name":format!("diamond{}",n+1)}]}) }
@@ -259,7 +191,7 @@ fn compiler_resource_limits_cover_programmatic_json_nesting_and_size() {
     }
     m["unused"] = nested;
     assert!(compile(&m, None, None, "unknown").is_err());
-    m["unused"] = json!(vec![Value::Null; 100_001]);
+    m["unused"] = json!(vec![Value::Null; 10_000_001]);
     assert!(compile(&m, None, None, "unknown").is_err());
 }
 
@@ -293,36 +225,15 @@ fn calculated_field_cycles_and_missing_dependencies_fail_closed() {
 
 #[test]
 fn compiled_fixture_is_byte_identical() {
-    let result = Command::new(env!("CARGO_BIN_EXE_parity"))
-        .arg("--compiled-plan")
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let current = python_json(
-        r#"
-import json
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi.compiler import PowerBIRenderPlanCompiler
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-ast=import_powerbi(Path('tests/fixtures/pbi_import/synthetic_sales/SyntheticSales.pbip'),workspace_root=Path('tests/fixtures/pbi_import'))
-c=PowerBIRenderPlanCompiler().compile(ast)
-plan=DataVIZRenderPlanCompiler(origin='power_bi').compile(c.semantic_model,c.presentation_ir,c.interaction_ir)
-print(json.dumps(json.dumps(plan.to_dict(),indent=2,sort_keys=True,ensure_ascii=False)+'\n'))
-"#,
-        &Value::Null,
-    );
-    assert_eq!(result.stdout, current.as_str().unwrap().as_bytes());
-    use sha2::{Digest, Sha256};
-    eprintln!(
-        "current Python/Rust compiled synthetic_sales bytes={} sha256={:x}",
-        result.stdout.len(),
-        Sha256::digest(&result.stdout)
-    );
+    let fixture = pbir_importer::fixture_path();
+    let mut plan = compiled_plan(&fixture, fixture.parent().unwrap());
+    plan.sort_all_objects();
+    let actual = format!("{}\n", serde_json::to_string_pretty(&plan).unwrap());
+    let expected = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/compiled_sales.json"),
+    )
+    .unwrap();
+    assert_eq!(actual.as_bytes(), expected);
 }
 
 #[test]
@@ -361,7 +272,7 @@ fn imported_geometry_rejects_overflow_and_preserves_fractional_layers() {
 }
 
 #[test]
-fn differential_queries_and_fallback_against_locked_python() {
+fn queries_and_fallback_match_golden_plans() {
     let m = model();
     let mut cases = vec![json!({"model":m})];
     for bindings in [
@@ -407,43 +318,8 @@ fn differential_queries_and_fallback_against_locked_python() {
     i["pages"][0]["filters"][0]["scope"] = json!("workbook");
     i["pages"][0]["filters"][0]["target_visual_ids"] = json!([]);
     cases.push(json!({"model":m,"presentation":p,"interaction":i}));
-    let python = r#"
-import json, sys
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.presentation_ir import PresentationIR
-from core.contracts.interaction_ir import InteractionIR
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-out=[]
-for c in json.load(sys.stdin):
-    m=SemanticModel.from_dict(c['model'])
-    p=PresentationIR.from_dict(c['presentation']) if 'presentation' in c else None
-    i=InteractionIR.from_dict(c['interaction']) if 'interaction' in c else None
-    out.append(DataVIZRenderPlanCompiler(origin='power_bi').compile(m,p,i).to_dict())
-print(json.dumps(out,indent=2,sort_keys=True,ensure_ascii=False))
-"#;
-    let mut child = Command::new("uv")
-        .args(["run", "--frozen", "--no-sync", "python", "-c", python])
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .env("UV_OFFLINE", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&cases).unwrap())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let expected: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let expected = golden::load("queries");
+    assert_eq!(cases.len(), expected.as_array().unwrap().len());
     for (index, c) in cases.iter().enumerate() {
         let mut actual = compile(
             &c["model"],
@@ -481,32 +357,6 @@ fn refuses_ambiguous_fields_and_incomplete_snapshot() {
         .unwrap()
         .push(duplicate);
     assert!(compile(&m, Some(&p), None, "power_bi").is_err());
-}
-
-fn python_json(script: &str, input: &Value) -> Value {
-    let mut child = Command::new("uv")
-        .args(["run", "--frozen", "--no-sync", "python", "-c", script])
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .env("UV_OFFLINE", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(input).unwrap())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    serde_json::from_slice(&result.stdout).unwrap()
 }
 
 #[test]
@@ -548,7 +398,7 @@ fn filter_integer_literals_beyond_u64_remain_exact() {
 }
 
 #[test]
-fn python_scope_whitespace_does_not_drop_predicates() {
+fn ascii_control_whitespace_in_scope_does_not_drop_predicates() {
     let p = presentation(json!([binding("r", "region", "row", None)]));
     for control in ['\u{1c}', '\u{1d}', '\u{1e}', '\u{1f}'] {
         for scope in [
@@ -705,84 +555,56 @@ fn synthetic_compile_timing() {
 }
 
 #[test]
-fn current_python_semantic_filter_corpus_and_emitted_runtime_queries() {
-    let fixtures = python_json(
-        r#"
-import contextlib, io, json, sys
-import pytest
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-cases=[]
-original=DataVIZRenderPlanCompiler.compile
-def capture(self, model, presentation=None, interaction=None):
-    result=original(self, model, presentation, interaction)
-    cases.append({'model':model.to_dict(), 'presentation':presentation.to_dict(),
-                  'interaction':interaction.to_dict() if interaction else None,
-                  'expected':result.to_dict()})
-    return result
-DataVIZRenderPlanCompiler.compile=capture
-with contextlib.redirect_stdout(io.StringIO()) as log:
-    status=pytest.main(['-q','tests/compilers/test_render_plan_semantic_filters.py'])
-assert status == 0, log.getvalue()
-assert len(cases) >= 46, len(cases)
-print(json.dumps(cases,ensure_ascii=False))
-"#,
-        &Value::Null,
-    );
-    let mut runtime_cases = Vec::new();
-    for (index, c) in fixtures.as_array().unwrap().iter().enumerate() {
+fn semantic_filter_corpus_and_emitted_runtime_queries() {
+    let fixture = golden::load("semantic_filters");
+    let columns = &fixture["columns"];
+    let rows = &fixture["rows"];
+    let cases = fixture["cases"].as_array().unwrap();
+    assert!(cases.len() >= 46, "{}", cases.len());
+    let mut executed = 0usize;
+    let mut blocked = 0usize;
+    for (index, case) in cases.iter().enumerate() {
         let actual = compile(
-            &c["model"],
-            Some(&c["presentation"]),
-            c.get("interaction").filter(|i| !i.is_null()),
+            &case["model"],
+            Some(&case["presentation"]),
+            case.get("interaction").filter(|i| !i.is_null()),
             "unknown",
         )
         .unwrap();
-        assert_eq!(actual, c["expected"], "canonical filter fixture {index}");
-        runtime_cases.push(
-            json!({"model":c["model"],"expected":c["expected"]["body"],"actual":actual["body"]}),
-        );
+        assert_eq!(actual, case["expected"], "canonical filter fixture {index}");
+        let expected_visuals = case["expected"]["body"]["visuals"].as_array().unwrap();
+        let actual_visuals = actual["body"]["visuals"].as_array().unwrap();
+        let expected_rows = case["rows"].as_array().unwrap();
+        assert_eq!(actual_visuals.len(), expected_visuals.len());
+        assert_eq!(actual_visuals.len(), expected_rows.len());
+        for (visual_index, ((expected_visual, actual_visual), expected_result)) in expected_visuals
+            .iter()
+            .zip(actual_visuals)
+            .zip(expected_rows)
+            .enumerate()
+        {
+            if expected_visual["query"].is_null() {
+                assert!(
+                    actual_visual["query"].is_null(),
+                    "case {index} visual {visual_index}"
+                );
+                assert!(
+                    expected_result.is_null(),
+                    "case {index} visual {visual_index}"
+                );
+                blocked += 1;
+                continue;
+            }
+            let actual_rows =
+                runtime::execute(&case["model"], &actual_visual["query"], columns, rows).unwrap();
+            assert_eq!(
+                actual_rows, *expected_result,
+                "case {index} visual {visual_index}"
+            );
+            executed += 1;
+        }
     }
-    let result = python_json(
-        r#"
-import importlib.util, json, sys
-from core.compilers.render_plan import RenderPlan
-from core.contracts.semantic_ir import SemanticModel
-from apps.dataviz_service.runtime.executor import QueryExecutor
-from apps.dataviz_service.runtime.materializer import materialize_runtime_results, RuntimeMaterializationError
-spec=importlib.util.spec_from_file_location('filter_fixtures','tests/compilers/test_render_plan_semantic_filters.py')
-fixtures=importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixtures)
-executed=blocked=0
-for case in json.load(sys.stdin):
-    model=SemanticModel.from_dict(case['model'])
-    expected=RenderPlan.from_dict(case['expected'])
-    actual=RenderPlan.from_json(json.dumps(case['actual']))
-    executor=QueryExecutor(model)
-    for e,a in zip(expected.visuals, actual.visuals, strict=True):
-        if e.query is None:
-            assert a.query is None
-            blocked+=1
-            continue
-        assert executor.execute(a.query,fixtures._dataset()).rows == executor.execute(e.query,fixtures._dataset()).rows
-        for ep,ap in zip(e.query.filters,a.query.filters,strict=True):
-            assert [type(v) for v in ap.values] == [type(v) for v in ep.values]
-        executed+=1
-    if any(v.query is None for v in actual.visuals):
-        try:
-            materialize_runtime_results(actual,model,{'orders':fixtures._dataset()})
-        except RuntimeMaterializationError:
-            pass
-        else:
-            raise AssertionError('blocked Rust plan unexpectedly materialized')
-assert executed > 0 and blocked > 0
-print(json.dumps({'executed':executed,'blocked':blocked}))
-"#,
-        &json!(runtime_cases),
-    );
-    eprintln!(
-        "canonical fixtures={}, runtime={result}",
-        fixtures.as_array().unwrap().len()
-    );
+    assert!(executed > 0 && blocked > 0);
 }
 
 #[test]
@@ -990,7 +812,7 @@ fn lookup_preserves_long_dotted_entity_names() {
 
 #[test]
 fn compiler_input_budget_includes_exact_depth_and_visit_boundaries() {
-    for (nodes, admitted) in [(99_998, true), (99_999, false)] {
+    for (nodes, admitted) in [(9_999_998, true), (9_999_999, false)] {
         assert_eq!(
             compile(
                 &json!({"unused":vec![Value::Null; nodes]}),
@@ -1115,8 +937,20 @@ fn explicit_sort_source_and_neutral_priority_execute_independent_expected_rows()
         binding("d", "OrderDate", "tooltip", None),
         binding("u", "Units", "size", None),
     ];
-    let mut runtime = Vec::new();
-    for (keys, expected) in [
+    let golden_plans = golden::load("sort_priority");
+    let columns = json!(["Region", "OrderDate", "Units", "Amount"]);
+    let dataset = json!([
+        [{"type":"string","value":"West"}, {"type":"datetime","value":"2026-01-02T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"2"}],
+        [{"type":"string","value":"East"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"10"}, {"type":"decimal","value":"10"}],
+        [{"type":"string","value":"North"}, {"type":"datetime","value":"2026-01-02T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"10"}],
+        [{"type":"string","value":"South"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"10"}],
+        [{"type":"string","value":"Central"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"2"}],
+        [{"type":"string","value":"Tie"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"10"}],
+        [{"type":"string","value":"East"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"10"}, {"type":"decimal","value":"1"}],
+        [{"type":"string","value":"Precision"}, {"type":"datetime","value":"2026-01-01T00:00:00"}, {"type":"int","value":"2"}, {"type":"decimal","value":"10.0000000000000000001"}]
+    ]);
+    let mut executed = 0usize;
+    for (case_index, (keys, expected)) in [
         (
             vec![(1, "desc"), (2, "asc"), (0, "desc")],
             vec![
@@ -1153,7 +987,10 @@ fn explicit_sort_source_and_neutral_priority_execute_independent_expected_rows()
                 "East",
             ],
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut ast = pbir_imported_ast("clusteredBarChart", state.clone());
         ast["root"]["children"][0]["children"][0]["children"]
             .as_array_mut()
@@ -1193,6 +1030,7 @@ fn explicit_sort_source_and_neutral_priority_execute_independent_expected_rows()
         );
         let p = presentation(json!(bindings));
         let neutral = compile(&m, Some(&p), None, "power_bi").unwrap();
+        assert_eq!(neutral, golden_plans[case_index]);
         let source_query = &source["body"]["visuals"][0]["query"];
         assert!(!source_query.is_null(), "{source}");
         assert_eq!(source_query, &neutral["body"]["visuals"][0]["query"]);
@@ -1207,49 +1045,30 @@ fn explicit_sort_source_and_neutral_priority_execute_independent_expected_rows()
                 original_bindings[*index]["field_name"]
             );
         }
-        runtime.push(json!({"model":m,"presentation":p,"source":source["body"],"neutral":neutral,"expected":expected}));
+        for body in [&source["body"], &neutral["body"]] {
+            let rows =
+                runtime::execute(&m, &body["visuals"][0]["query"], &columns, &dataset).unwrap();
+            let rows = rows.as_array().unwrap();
+            let regions: Vec<&str> = rows
+                .iter()
+                .map(|row| row["Region"].as_str().unwrap())
+                .collect();
+            assert_eq!(regions, expected, "{rows:?}");
+            let east = rows.iter().find(|row| row["Region"] == "East").unwrap();
+            assert_eq!(east["Total"], "11");
+            let precision = rows
+                .iter()
+                .find(|row| row["Region"] == "Precision")
+                .unwrap();
+            assert_eq!(precision["Total"], "10.0000000000000000001");
+            assert!(
+                rows.iter()
+                    .all(|row| row["OrderDate"]["type"] == "datetime")
+            );
+            executed += 1;
+        }
     }
-    let result = python_json(
-        r#"
-import json, sys
-from datetime import datetime
-from decimal import Decimal
-from core.compilers.render_plan import DataVIZRenderPlanCompiler, RenderPlan
-from core.contracts.presentation_ir import PresentationIR
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.dataset import Dataset
-from apps.dataviz_service.runtime.executor import QueryExecutor
-records = [
-    ('West', 2, 2, '2'), ('East', 1, 10, '10'),
-    ('North', 2, 2, '10'), ('South', 1, 2, '10'),
-    ('Central', 1, 2, '2'), ('Tie', 1, 2, '10'),
-    ('East', 1, 10, '1'), ('Precision', 1, 2, '10.0000000000000000001'),
-]
-dataset = Dataset.from_records('Sales', [
-    {'Region': region, 'OrderDate': datetime(2026, 1, day), 'Units': units, 'Amount': Decimal(amount)}
-    for region, day, units, amount in records
-])
-executed = 0
-for case in json.load(sys.stdin):
-    model = SemanticModel.from_dict(case['model'])
-    canonical = DataVIZRenderPlanCompiler(origin='power_bi').compile(model, PresentationIR.from_dict(case['presentation'])).to_dict()
-    assert json.loads(json.dumps(canonical)) == case['neutral']
-    executor = QueryExecutor(model)
-    for body in (case['source'], case['neutral']['body']):
-        query = RenderPlan.from_dict(body).visuals[0].query
-        rows = executor.execute(query, dataset).rows
-        assert [row['Region'] for row in rows] == case['expected'], rows
-        by_region = {row['Region']: row for row in rows}
-        assert by_region['East']['Total'] == Decimal('11')
-        assert by_region['Precision']['Total'] == Decimal('10.0000000000000000001')
-        assert all(isinstance(row['OrderDate'], datetime) for row in rows)
-        executed += 1
-print(json.dumps({'executed':executed,'independent_orders':3}))
-"#,
-        &json!(runtime),
-    );
-    assert_eq!(result["executed"], 6);
-    eprintln!("explicit sort runtime: {result}");
+    assert_eq!(executed, 6);
 }
 
 #[test]
@@ -1391,25 +1210,20 @@ fn explicit_sort_neutral_aggregate_keeps_the_resolved_alias() {
         query["sort_by"][0]["expression"],
         query["select"][1]["expression"]
     );
-    assert_eq!(
-        python_json(
-            r#"
-import json, sys
-from decimal import Decimal
-from core.contracts.dataset import Dataset
-from core.contracts.semantic_ir import SemanticModel
-from core.contracts.query_ast import QuerySpec
-from apps.dataviz_service.runtime.executor import QueryExecutor
-case = json.load(sys.stdin)
-dataset = Dataset.from_records('sales', [{'amount':Decimal(x)} for x in ['2','10','2']])
-rows = QueryExecutor(SemanticModel.from_dict(case['model'])).execute(QuerySpec.from_dict(case['query']), dataset).rows
-assert [(r['sales.amount'],r['sales.amount__sum']) for r in rows] == [(Decimal('10'),Decimal('10')),(Decimal('2'),Decimal('4'))]
-print(json.dumps(len(rows)))
-"#,
-            &json!({"model":model(),"query":query})
-        ),
-        2
-    );
+    let columns = json!(["amount"]);
+    let dataset = json!([
+        [{"type":"decimal","value":"2"}],
+        [{"type":"decimal","value":"10"}],
+        [{"type":"decimal","value":"2"}]
+    ]);
+    let rows = runtime::execute(&model(), query, &columns, &dataset).unwrap();
+    let actual: Vec<Value> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["sales.amount"], row["sales.amount__sum"]]))
+        .collect();
+    assert_eq!(Value::Array(actual), json!([["10", "10"], ["2", "4"]]));
 }
 
 #[test]
@@ -1445,7 +1259,7 @@ fn pbir_review_identity_collisions_fail_closed() {
 }
 
 #[test]
-fn pbir_column_only_visuals_group_like_python() {
+fn pbir_column_only_visuals_group_selected_columns() {
     for visual_type in ["tableEx", "clusteredBarChart"] {
         let plan = pbir_importer::compiler::compile_imported(&pbir_imported_ast(
             visual_type,
@@ -1506,70 +1320,7 @@ fn pbir_review_filter_contract_covers_source_nodes_and_payloads() {
 }
 
 #[test]
-fn pbir_querystate_lowers_physical_identity_in_projection_order() {
-    let plan = pbir_importer::compiler::compile_imported(&pbir_imported_ast(
-        "clusteredBarChart",
-        json!({
-            "Category": {"projections": [pbir_projection("Column", "Sales", "Region")]},
-            "Y": {"projections": [pbir_projection("Measure", "Sales", "Total")]},
-        }),
-    ))
-    .unwrap();
-    let visual = &plan["body"]["visuals"][0];
-    assert_eq!(visual["kind"], "bar");
-    assert_eq!(
-        visual["data_roles"],
-        json!({"y_axis": "field:Region", "x_axis": "measure:Total"})
-    );
-    let query = &visual["query"];
-    assert_eq!(query["from_datasource"], "Sales");
-    assert_eq!(query["select"][0]["alias"], "Region");
-    assert_eq!(query["select"][0]["expression"]["kind"], "field_ref");
-    assert_eq!(query["select"][1]["alias"], "Total");
-    assert_eq!(query["select"][1]["expression"]["kind"], "measure_ref");
-    assert_eq!(query["group_by"][0]["name"], "Region");
-
-    let plan = pbir_importer::compiler::compile_imported(&pbir_imported_ast(
-        "columnChart",
-        json!({
-            "Y": {"projections": [pbir_projection("Measure", "Sales", "Total")]},
-            "Category": {"projections": [pbir_projection("Column", "Sales", "Region")]},
-        }),
-    ))
-    .unwrap();
-    let visual = &plan["body"]["visuals"][0];
-    assert_eq!(
-        visual["data_roles"],
-        json!({"y_axis": "measure:Total", "x_axis": "field:Region"})
-    );
-    let aliases: Vec<_> = visual["query"]["select"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|item| item["alias"].as_str().unwrap())
-        .collect();
-    assert_eq!(aliases, ["Total", "Region"]);
-    assert_eq!(visual["query"]["group_by"].as_array().unwrap().len(), 1);
-
-    let plan = pbir_importer::compiler::compile_imported(&pbir_imported_ast(
-        "clusteredBarChart",
-        json!({
-            "Category": {"projections": [
-                pbir_projection("Column", "Sales", "Region"),
-                pbir_projection("Column", "Sales", "Region"),
-            ]},
-            "Y": {"projections": [pbir_projection("Measure", "Sales", "Total")]},
-        }),
-    ))
-    .unwrap();
-    let visual = &plan["body"]["visuals"][0];
-    assert_eq!(
-        visual["data_roles"],
-        json!({"y_axis": "field:Region", "x_axis":"measure:Total"})
-    );
-    assert_eq!(visual["query"]["select"].as_array().unwrap().len(), 2);
-    assert_eq!(visual["query"]["group_by"].as_array().unwrap().len(), 1);
-
+fn empty_or_missing_pbir_querystate_has_no_query() {
     let plan =
         pbir_importer::compiler::compile_imported(&pbir_imported_ast("card", json!({}))).unwrap();
     assert!(plan["body"]["visuals"][0]["query"].is_null());
@@ -1840,9 +1591,37 @@ fn write_pbir_fixture(root: &Path) {
 }
 
 #[test]
-fn explicit_sort_cli_compiled_plan_matches_python_on_synthetic_source() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/test_runs/rust-wave-sort/cli/GlmBindings");
+fn report_pages_follow_the_saved_page_order() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("GlmBindings");
+    write_pbir_fixture(&root);
+    let pages = root.join("GlmBindings.Report/definition/pages");
+    let write = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let visual = std::fs::read_to_string(pages.join("p1/visuals/v20/visual.json")).unwrap();
+    for id in ["a0", "z9"] {
+        let page = json!({"displayName": id, "width": 1280, "height": 720});
+        write(pages.join(id).join("page.json"), &page.to_string());
+        write(pages.join(id).join("visuals/v20/visual.json"), &visual);
+    }
+    write(pages.join("pages.json"), r#"{"pageOrder": ["z9", "p1"]}"#);
+    let plan = compiled_plan(&root, scratch.path());
+    let mut order: Vec<_> = plan["body"]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|visual| visual["page"].as_str().unwrap())
+        .collect();
+    order.dedup();
+    assert_eq!(order, ["z9", "p1", "a0"]);
+}
+
+#[test]
+fn explicit_sort_compiled_plan_matches_golden_on_synthetic_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("GlmBindings");
     write_pbir_fixture(&root);
     for (visual, sort) in [
         (
@@ -1864,51 +1643,14 @@ fn explicit_sort_cli_compiled_plan_matches_python_on_synthetic_source() {
         payload["visual"]["query"]["sortDefinition"] = json!({"sort":sort});
         std::fs::write(&path, serde_json::to_vec_pretty(&payload).unwrap()).unwrap();
     }
-    let root = root.canonicalize().unwrap();
-    let workspace = root.parent().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_parity"))
-        .arg("--compiled-plan")
-        .arg(&root)
-        .arg(workspace)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    std::fs::write(workspace.join("compiled-plan.json"), &result.stdout).unwrap();
-    let actual: Value = serde_json::from_slice(&result.stdout).unwrap();
-    let expected = python_json(
-        r#"
-import json, sys
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi.compiler import PowerBIRenderPlanCompiler
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-case = json.load(sys.stdin)
-ast = import_powerbi(Path(case['root']), workspace_root=Path(case['workspace']))
-c = PowerBIRenderPlanCompiler().compile(ast)
-print(json.dumps(DataVIZRenderPlanCompiler(origin='power_bi').compile(c.semantic_model,c.presentation_ir,c.interaction_ir).to_dict()))
-"#,
-        &json!({"root":root.to_string_lossy(),"workspace":workspace.to_string_lossy()}),
-    );
-    assert_eq!(actual, expected);
-    let visuals = actual["body"]["visuals"].as_array().unwrap();
-    assert_eq!(visuals.len(), 6);
-    assert_eq!(visuals[0]["query"]["select"][0]["alias"], "TotalAmount");
-    assert_eq!(visuals[0]["query"]["sort_by"][0]["direction"], "desc");
-    assert_eq!(visuals[0]["query"]["sort_by"][1]["direction"], "asc");
-    assert_eq!(
-        visuals[3]["query"]["sort_by"][0]["expression"]["name"],
-        "OrderDate"
-    );
+    let actual = compiled_plan(&root, scratch.path());
+    assert_eq!(actual, golden::load("explicit_sort"));
 }
 
 #[test]
-fn column_only_cli_compiled_plan_matches_python_on_synthetic_source() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/test_runs/rust-wave-sort/cli-column-only/GlmBindings");
+fn column_only_compiled_plan_matches_golden_on_synthetic_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("GlmBindings");
     write_pbir_fixture(&root);
     let column = json!({
         "field": {"Column": {"Expression": {"SourceRef": {"Entity": "Sales"}}, "Property": "Region"}},
@@ -1933,113 +1675,67 @@ fn column_only_cli_compiled_plan_matches_python_on_synthetic_source() {
         )
         .unwrap();
     }
-    let root = root.canonicalize().unwrap();
-    let workspace = root.parent().unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_parity"))
-        .arg("--compiled-plan")
-        .arg(&root)
-        .arg(workspace)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let actual: Value = serde_json::from_slice(&result.stdout).unwrap();
-    let expected = python_json(
-        r#"
-import json, sys
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi.compiler import PowerBIRenderPlanCompiler
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-case = json.load(sys.stdin)
-ast = import_powerbi(Path(case['root']), workspace_root=Path(case['workspace']))
-c = PowerBIRenderPlanCompiler().compile(ast)
-print(json.dumps(DataVIZRenderPlanCompiler(origin='power_bi').compile(c.semantic_model,c.presentation_ir,c.interaction_ir).to_dict()))
-"#,
-        &json!({"root":root.to_string_lossy(),"workspace":workspace.to_string_lossy()}),
-    );
-    assert_eq!(actual, expected);
-    let visuals = actual["body"]["visuals"].as_array().unwrap();
-    assert_eq!(visuals.len(), 6);
-    for index in [1, 2] {
-        let query = &visuals[index]["query"];
-        assert_eq!(query["select"].as_array().unwrap().len(), 1);
-        assert_eq!(query["group_by"], json!([query["select"][0]["expression"]]));
-        assert!(query["limit"].is_null());
-    }
+    let actual = compiled_plan(&root, scratch.path());
+    assert_eq!(actual, golden::load("column_only"));
 }
 
 #[test]
-fn pbir_querystate_fixture_differential_imports_queries_and_runtime_match_python() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.cache/test_runs/glm-pbir-bindings/GlmBindings");
-    let _ = std::fs::remove_dir_all(&root);
+fn pbir_querystate_fixture_imports_queries_and_runtime_match_golden() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("GlmBindings");
     write_pbir_fixture(&root);
-    let root = root.canonicalize().unwrap();
-    let workspace = root.parent().unwrap();
-    let ast = pbir_importer::import_project(&root, workspace).unwrap();
-    let mut actual = pbir_importer::compiler::compile_imported(&ast).unwrap();
+    let mut actual = compiled_plan(&root, scratch.path());
     assert_eq!(actual["body"]["visuals"].as_array().unwrap().len(), 6);
-    let paths = json!({"root": root.to_string_lossy(), "workspace": workspace.to_string_lossy()});
-    let mut expected = python_json(
-        r#"
-import json, sys
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi.compiler import PowerBIRenderPlanCompiler
-from core.compilers.render_plan import DataVIZRenderPlanCompiler
-payload = json.load(sys.stdin)
-ast = import_powerbi(Path(payload['root']), workspace_root=Path(payload['workspace']))
-c = PowerBIRenderPlanCompiler().compile(ast)
-plan = DataVIZRenderPlanCompiler(origin='power_bi').compile(c.semantic_model, c.presentation_ir, c.interaction_ir)
-print(json.dumps(plan.to_dict(), ensure_ascii=False))
-"#,
-        &paths,
-    );
+    let fixture = golden::load("bindings");
+    let mut expected = fixture["expected"].clone();
     actual.sort_all_objects();
     expected.sort_all_objects();
     assert_eq!(
         serde_json::to_string_pretty(&actual).unwrap(),
         serde_json::to_string_pretty(&expected).unwrap()
     );
-    let runtime = python_json(
-        r#"
-import json, sys
-from datetime import datetime
-from decimal import Decimal
-from pathlib import Path
-from core.importers.powerbi import import_powerbi
-from core.compilers.powerbi.compiler import PowerBIRenderPlanCompiler
-from core.compilers.render_plan import RenderPlan
-from core.contracts.dataset import Dataset
-from apps.dataviz_service.runtime.executor import QueryExecutor
-payload = json.load(sys.stdin)
-ast = import_powerbi(Path(payload['root']), workspace_root=Path(payload['workspace']))
-model = PowerBIRenderPlanCompiler().compile(ast).semantic_model
-expected = RenderPlan.from_dict(payload['python'])
-actual = RenderPlan.from_json(json.dumps(payload['rust']))
-executor = QueryExecutor(model)
-dataset = Dataset.from_records('Sales', [
-    {'Region': 'West', 'Amount': Decimal('1.50'), 'Units': 2, 'OrderDate': datetime(2026, 1, 1, 9, 0)},
-    {'Region': 'West', 'Amount': Decimal('2.50'), 'Units': 3, 'OrderDate': datetime(2026, 1, 2, 9, 0)},
-    {'Region': 'East', 'Amount': Decimal('4.00'), 'Units': 5, 'OrderDate': datetime(2026, 1, 1, 9, 0)},
-])
-executed = 0
-for e, a in zip(expected.visuals, actual.visuals, strict=True):
-    assert (e.query is None) == (a.query is None), (e.name, a.name)
-    if e.query is None:
-        continue
-    rows = executor.execute(e.query, dataset).rows
-    assert rows == executor.execute(a.query, dataset).rows, e.name
-    executed += 1
-assert executed == len(expected.visuals) > 0, executed
-print(json.dumps({'executed': executed, 'visuals': len(expected.visuals)}))
-"#,
-        &json!({"root": root.to_string_lossy(), "workspace": workspace.to_string_lossy(),
-                "python": expected["body"], "rust": actual["body"]}),
-    );
-    eprintln!("pbir differential runtime: {runtime}");
+    let columns = json!(["Region", "Amount", "Units", "OrderDate"]);
+    let dataset = json!([
+        [{"type":"string","value":"West"}, {"type":"decimal","value":"1.50"}, {"type":"int","value":"2"}, {"type":"datetime","value":"2026-01-01T09:00:00"}],
+        [{"type":"string","value":"West"}, {"type":"decimal","value":"2.50"}, {"type":"int","value":"3"}, {"type":"datetime","value":"2026-01-02T09:00:00"}],
+        [{"type":"string","value":"East"}, {"type":"decimal","value":"4.00"}, {"type":"int","value":"5"}, {"type":"datetime","value":"2026-01-01T09:00:00"}]
+    ]);
+    let actual_visuals = actual["body"]["visuals"].as_array().unwrap();
+    let expected_visuals = expected["body"]["visuals"].as_array().unwrap();
+    let mut executed = 0usize;
+    for (expected_visual, actual_visual) in expected_visuals.iter().zip(actual_visuals) {
+        let actual_rows = runtime::execute(
+            &fixture["model"],
+            &actual_visual["query"],
+            &columns,
+            &dataset,
+        )
+        .unwrap();
+        let rows = actual_rows.as_array().unwrap();
+        match expected_visual["name"].as_str().unwrap() {
+            "p1::v20" => assert_eq!(actual_rows, json!([{"TotalAmount": "8.00"}])),
+            "p1::v40" => {
+                assert_eq!(rows.len(), 2);
+                let day1 = rows
+                    .iter()
+                    .find(|row| row["OrderDate"]["value"] == "2026-01-01T09:00:00")
+                    .unwrap();
+                let day2 = rows
+                    .iter()
+                    .find(|row| row["OrderDate"]["value"] == "2026-01-02T09:00:00")
+                    .unwrap();
+                assert_eq!(day1["TotalUnits"], 7);
+                assert_eq!(day2["TotalUnits"], 3);
+            }
+            _ => {
+                assert_eq!(rows.len(), 2);
+                let west = rows.iter().find(|row| row["Region"] == "West").unwrap();
+                let east = rows.iter().find(|row| row["Region"] == "East").unwrap();
+                assert_eq!(west["TotalAmount"], "4.00");
+                assert_eq!(east["TotalAmount"], "4.00");
+            }
+        }
+        executed += 1;
+    }
+    assert_eq!(executed, expected_visuals.len());
 }

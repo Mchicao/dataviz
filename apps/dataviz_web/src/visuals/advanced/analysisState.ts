@@ -75,7 +75,7 @@ function sanitizeTree(raw: unknown): AnalysisNode[] | undefined {
   return nodes;
 }
 
-export function sanitizeQuestionContext(raw: unknown): QuestionContext | undefined {
+function sanitizeQuestionContext(raw: unknown): QuestionContext | undefined {
   if (!isRecord(raw) || !Array.isArray(raw.group_by) || !Array.isArray(raw.filters)) {return undefined;}
   const measure = ref(raw.measure);
   if (!measure || raw.group_by.length > 2 || raw.filters.length > 16) {return undefined;}

@@ -1,0 +1,73 @@
+namespace dv.visual_origin_oracle
+
+priv fn parameter_columns(doc: dv.tableau_parser.xml.Document, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for column in elements_named(doc, root, "column") {
+        if doc.filled_attr(column, "param-domain-type").is_some() { out.push(column) }
+    }
+    out
+}
+
+priv fn plain_name(doc: dv.tableau_parser.xml.Document, node: u64) -> str {
+    dv.pycompat.strip_brackets(stripped_attr(doc, node, "name"))
+}
+
+priv fn add_set_names(doc: dv.tableau_parser.xml.Document, root: u64, mut names: std.BTreeSet<str>) {
+    for group in elements_named(doc, root, "group") {
+        if doc.filled_attr(group, "name").is_none() { continue }
+        let is_filter_group = doc.any_attr(group, "ui-builder") is .Some(value) && value == "filter-group"
+        if is_filter_group || !elements_named(doc, group, "groupfilter").is_empty() {
+            let _ = names.insert(plain_name(doc, group))
+        }
+    }
+}
+
+priv fn unquoted(text: str) -> str {
+    if text.len() < 2 { return text.clone() }
+    let first = text.byte(0)
+    if (first != '\'' && first != '"') || text.byte(text.len() - 1) != first { return text.clone() }
+    text[1..text.len() - 1].clone()
+}
+
+priv fn display_values(doc: dv.tableau_parser.xml.Document, columns: Vec<u64>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    let conflicting = std.BTreeSet.new<str>()
+    for column in columns {
+        let name = plain_name(doc, column)
+        if name.is_empty() { continue }
+        let display = stripped_attr(doc, column, "alias")
+        if display.is_empty() { display = unquoted(stripped_attr(doc, column, "value")) }
+        if display.is_empty() { continue }
+        if out.get_cloned(name) is .Some(known) && known != display { let _ = conflicting.insert(name.clone()) }
+        out.insert(name, display)
+    }
+    for name in conflicting.to_vec_cloned() { let _ = out.remove(name) }
+    out
+}
+
+priv fn parameter_captions(doc: dv.tableau_parser.xml.Document, root: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let index = std.BTreeMap.new<str, u64>()
+    for column in parameter_columns(doc, root) {
+        let name = plain_name(doc, column)
+        let caption = stripped_attr(doc, column, "caption")
+        if name.is_empty() || caption.is_empty() { continue }
+        if index.get_cloned(name) is .Some(at) {
+            out[at] = (name, caption)
+        } else {
+            index.insert(name.clone(), out.len())
+            out.push((name, caption))
+        }
+    }
+    out
+}
+
+priv fn read_workbook(doc: dv.tableau_parser.xml.Document, root: u64) -> Workbook {
+    let columns = parameter_columns(doc, root)
+    let parameters = std.BTreeSet.new<str>()
+    for column in columns {
+        if doc.filled_attr(column, "name").is_some() { let _ = parameters.insert(plain_name(doc, column)) }
+    }
+    add_set_names(doc, root, mut parameters)
+    Workbook { parameters, metadata: metadata_by_field(doc, root), display_values: display_values(doc, columns) }
+}

@@ -1,0 +1,87 @@
+namespace dv.dataviz_server_check
+
+priv const TOTAL: str = r#"{"from_datasource":"orders","select":[{"expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"amount"}]},"alias":"total"}]}"#
+
+priv fn dashboard(seed: Seed) -> dv.store_authoring.Materialization {
+    let plan = "{\"schema_version\":\"2.1.0\",\"visuals\":[{\"kind\":\"card\",\"page\":\"Overview\",\"name\":\"Sales\",\"query\":$TOTAL,\"data_roles\":{\"value\":\"measure:total\"}}],\"interactions\":[]}"
+    let raw = r#"{"orders":{"name":"orders","columns":["owner","amount","region"],"rows":[{"owner":"one#alice","amount":10,"region":"North"},{"owner":"one#bob","amount":900,"region":"South"},{"owner":"one#alice","amount":20,"region":"South"},{"owner":null,"amount":5000,"region":"North"}]}}"#
+    let semantic = r#"{"schema_version":"2.0.0","name":"orders","entities":[{"name":"orders","fields":[{"name":"owner","data_type":"string"},{"name":"amount","data_type":"integer"},{"name":"region","data_type":"string"}]}],"rls_intents":[{"name":"owner_only","entity":"orders","roles":["viewer"],"expression":{"kind":"binary","op":"eq","children":[{"kind":"field_ref","name":"owner","entity":"orders"},{"kind":"principal"}]}}]}"#
+    dv.store_authoring.Materialization {
+        render_plan: value(plan), runtime_results: .Some(value(r#"{"visuals":{"Sales":{"measure:total":5930}}}"#)), datasets: .Some(value(raw)),
+        semantic_model: .Some(value(semantic)),
+        presentation_ir: .Some(value("{\"schema_version\":\"1.0.0\",\"doc_id\":\"${seed.project}\",\"title\":\"Orders\",\"pages\":[{\"page_id\":\"overview\",\"name\":\"Overview\"}]}")),
+        interaction_ir: .Some(value("{\"schema_version\":\"1.1.0\",\"doc_id\":\"${seed.project}\",\"pages\":[{\"page_id\":\"overview\"}]}")),
+    }
+}
+
+priv fn empty_version() -> Seed needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let id = "${seed.project}-v2"
+    stored(try dv.store.create_version(seed.tenant, dv.service_core.Version {
+        id: id.clone(), project_id: seed.project.clone(), version_number: 2, checksum: "0".repeat(64), is_active: false, created_at: dv.service_core.Moment.now(),
+    }, .None, .None))?
+    Seed { version: id, ..seed }
+}
+
+priv fn grant_viewer(seed: Seed, id: str) needs { sql.Db } fails { Failed } {
+    stored(try dv.store_platform.upsert_role_assignment(seed.tenant, id, "version", seed.version, "viewer"))?
+}
+
+priv fn query_rows(reply: Reply, expected: str) fails { Failed } {
+    reply.is(200, "query")?
+    require(same(dv.service_http.member(reply.json(), "rows"), value(expected)), "expected $expected, got ${reply.text}")?
+}
+
+priv fn refused_without_a_role(client: Client, root: str, reader: str) needs { Calls } fails { Failed } {
+    client.post("$root/query", reader, TOTAL)?.error(403, "DATA_ROLE_REQUIRED")?
+    let batch = client.post("$root/queries", reader, "{\"queries\":[$TOTAL]}")?
+    batch.is(200, "refused batch")?
+    require(batch.text == r#"{"results":[{"status":403,"error":"DATA_ROLE_REQUIRED"}]}"#, "refused batch: ${batch.text}")?
+    let page = client.get("$root/runtime?first_page=true", reader)?
+    page.is(200, "refused page")?
+    let visual = dv.service_http.member(dv.service_http.member(dv.service_http.member(page.json(), "results"), "visuals"), "Sales")
+    require(same(visual, value(r#"{"status":"data_unavailable","reason":"data_role_required"}"#)), "refused visual: ${page.text}")?
+}
+
+priv fn secured_runtime(client: Client, runtime: dv.dataviz_server.Runtime, pool: sql.pg.Pool) needs { Calls, dv.dataviz_server.Host, dv.service_query.ObjectBackend } fails { Failed } {
+    let seed = empty_version()?
+    let other = seed_project()?
+    let alice = token(seed.tenant, "alice", READ)
+    let bob = token(seed.tenant, "bob", READ)
+    let root = "/api/versions/${seed.version}"
+    client.get("$root/runtime?first_page=true", alice)?.error(403, "ACCESS_DENIED")?
+    let material = dashboard(seed)
+    provide { std.Log.Null, sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), dv.store_platform.LifecycleEvents.Silent, dv.service_query.SnapshotCache.Memory, dv.dataviz_server.SnapshotStorage.Live(runtime.options) } {
+        stored(try dv.store_authoring.materialize_version(runtime.lifecycle, seed.tenant, seed.version, material))?
+    }
+    client.post("$root/query", alice, TOTAL)?.error(403, "ACCESS_DENIED")?
+    stored(try dv.store_platform.upsert_permission_assignment(seed.tenant, "one#alice", "version", seed.version, "read"))?
+    refused_without_a_role(client, root, alice)?
+    grant_viewer(seed, "one#alice")?
+    query_rows(client.post("$root/query", alice, TOTAL)?, r#"[{"total":30}]"#)?
+    stored(try dv.store_platform.delete_role_assignment(seed.tenant, "one#alice", "version", seed.version))?
+    refused_without_a_role(client, root, alice)?
+    grant_viewer(seed, "one#alice")?
+    grant_viewer(seed, "one#bob")?
+    grant_role(other, "one#alice", "owner")?
+    client.post("$root/query", token(other.tenant, "alice", READ), TOTAL)?.error(403, "ACCESS_DENIED")?
+    let payload = client.get("$root/runtime?first_page=true", alice)?
+    payload.is(200, "secured page")?
+    require(payload.text.contains("\"measure:total\":30"), "secured total: ${payload.text}")?
+    let revision = said(payload, "materialization_token")
+    require(revision.len() == 64 && said(payload, "page_id") == "Overview", "page identity")?
+    client.get("$root/runtime?page=Missing", alice)?.is(404, "unknown page")?
+    let pin = "materialization_token=$revision"
+    query_rows(client.post("$root/query?$pin", bob, TOTAL)?, r#"[{"total":900}]"#)?
+    let body = "{\"queries\":[$TOTAL,{\"from_datasource\":\"orders\"},$TOTAL]}"
+    let batch = client.post("$root/queries?$pin", alice, body)?
+    batch.is(200, "batch")?
+    let rows = dv.service_http.member(batch.json(), "results")
+    require(rows.len() == 3 && same(item(rows, 0), item(rows, 2)) && item(rows, 0).encode().contains("\"total\":30"), "batch order: ${batch.text}")?
+    require(dv.service_http.member(dv.service_http.member(item(rows, 1), "dataset"), "rows").len() == 2, "RLS in batch")?
+    analysis_replay(client, seed, alice, bob)?
+    change(seed.tenant, "UPDATE versions SET render_plan=render_plan WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(seed.version)])?
+    client.get("$root/runtime?page=Overview&$pin", alice)?.error(412, "RUNTIME_MATERIALIZATION_CHANGED")?
+    client.post("$root/query?$pin", alice, TOTAL)?.error(412, "RUNTIME_MATERIALIZATION_CHANGED")?
+    client.post("$root/queries?$pin", alice, body)?.error(412, "RUNTIME_MATERIALIZATION_CHANGED")?
+}

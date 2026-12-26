@@ -1,0 +1,125 @@
+namespace dv.powerbi_compiler
+
+priv const EMPTY_MODEL: str = "{\"name\":\"M\",\"schema_version\":\"2\",\"relationships\":0,\"entities\":[],\"metrics\":[],\"parameters\":[],\"nodes\":[]}"
+priv const ROOT: str = "{\"k\":\"document\",\"t\":\"pbip\",\"n\":\"D\",\"i\":\"a\",\"a\":{},\"r\":null,\"c\":[]}"
+
+priv fn request_text(model: str, nodes: str) -> str {
+    "{\"protocol\":\"dataviz.powerbi_compiler.v1\",\"destination\":\"d\",\"origin\":\"o\",\"doc_name\":\"D\",\"source\":{\"origin\":\"o\",\"artifact_path\":\"p\",\"artifact_hash\":\"h\",\"source_ast_schema_version\":\"2\"},\"model\":$model,\"semantic_notes\":[],\"nodes\":[$nodes],\"variation_levels\":[],\"fold\":{},\"lower\":{},\"escapes\":{}}"
+}
+
+priv fn reason(source: str) -> str fails { Fail } {
+    let answer = read(run(source).to_str() catch { std.Malformed { .. } => "null" })?
+    text_at(answer, ["reason"]) ?? (text_at(answer, ["message"]) ?? (text_at(answer, ["status"]) ?? ""))
+}
+
+test "combo line values and native kinds keep their fidelity" {
+    assert projection_role("y2", "combo") == .Some("comparison_metric")
+    assert projection_role("y", "combo") == .Some("y_axis")
+    assert projection_role("target", "key_influencers") == .Some("value")
+    assert is_field_role("comparison_metric")
+    for item in [("funnel", "funnel"), ("ribbonChart", "ribbon"), ("stackedAreaChart", "stacked_area"), ("hundredPercentStackedAreaChart", "percent_stacked_area"), ("lineClusteredColumnComboChart", "combo")] {
+        assert visual_kind(item.0) == item.1
+        assert intent_of(item.1) == .Some(item.1.clone())
+    }
+}
+
+test "native and extension visuals keep their data and reject executable specs" {
+    assert visual_kind("multiRowCard") == "multi_row_card"
+    assert visual_kind("textFilter25A489") == "slicer"
+    assert visual_kind("Sankey123") == "sankey"
+    assert mapped_role("a", "sankey", read(r#"{"dataRoles":[{"name":"A","displayName":"Destination"}]}"#)?) == .Some("column")
+    assert projection_role("targetvalue", "gauge") == .Some("target_metric")
+    assert projection_role("play", "scatter") == .Some("play")
+    assert projection_role("gradient", "scatter") == .Some("tooltip")
+    assert projection_role("gradient", "bar").is_none()
+    assert mapped_role("dataset", "table", .Null) == .Some("value")
+    let shape = shape_spec(read(r#"{"visual":{"objects":{"shape":[{"properties":{"tileShape":{"expr":{"Literal":{"Value":"'rectangleRounded'"}}}}}],"rotation":[{"properties":{"shapeAngle":{"expr":{"Literal":{"Value":"45L"}}}}}]}}}"#)?)
+    assert text_at(shape, ["form"]) == .Some("rounded_rectangle")
+    assert at(shape, ["rotation"]).as_f64() == .Some(45.0)
+    let roles: Vec<RoleRef> = [RoleRef { role: "value", reference: "field:Month", aggregate: .None }, RoleRef { role: "value_2", reference: "measure:Sales", aggregate: .None }]
+    let spec = r#"{"encoding":{"x":{"field":"Month"},"y":{"field":"Sales"}},"layer":[{"mark":"bar"},{"mark":"line"}]}"#
+    assert deneb("deneb7E15", object_json([("deneb_spec", text_json(spec))]), mut roles).is_some()
+    assert roles[0].role == "x_axis" && roles[1].role == "y_axis"
+    assert deneb("deneb7E15", object_json([("deneb_spec", text_json(r#"{"marks":[]}"#))]), mut roles).is_none()
+}
+
+test "malformed requests are rejected with their reason" {
+    assert reason(request_text(EMPTY_MODEL, ROOT))? == "ok"
+    assert reason("")? == "json_truncated"
+    assert reason("[]")? == "request_shape"
+    assert reason("{}")? == "request_missing_field"
+    assert reason("{\"protocol\":\"x\"}")? == "protocol_mismatch"
+    assert reason(request_text(EMPTY_MODEL, ""))? == "request_shape"
+    assert reason(request_text(EMPTY_MODEL, ROOT.replace("\"c\":[]", "\"c\":[0]")))? == "request_index"
+    assert reason(request_text(EMPTY_MODEL, ROOT.replace("\"c\":[]", "\"c\":[1]")))? == "request_index"
+    assert reason(request_text(EMPTY_MODEL, ROOT.replace("\"c\":[]", "\"c\":[-1]")))? == "request_shape"
+    let cyclic = EMPTY_MODEL.replace("\"nodes\":[]", "\"nodes\":[[\"agg\",\"sum\",\"\",[0]]]")
+    assert reason(request_text(cyclic, ROOT))? == "request_index"
+    let wide = EMPTY_MODEL.replace("\"nodes\":[]", "\"nodes\":[[\"agg\",\"sum\",\"\",[1]]]")
+    assert reason(request_text(wide, ROOT))? == "request_index"
+    assert reason(request_text(EMPTY_MODEL, ROOT).replace("\"fold\":{}", "\"fold\":{\"ab\":\"a\"}"))? == "request_shape"
+    assert reason(request_text(EMPTY_MODEL, ROOT).replace("\"variation_levels\":[]", "\"variation_levels\":[[\"a\"]]"))? == "request_shape"
+}
+
+test "input limits" {
+    let nested = "1"
+    for _ in 0..80u64 { nested = "[$nested]" }
+    assert reason(nested)? == "request_shape"
+    assert reason("[$nested]")? == "json_depth_budget"
+    let spaces = Vec.filled(MAX_INPUT_BYTES + 1, 32u8)
+    assert read(run(spaces).to_str() catch { std.Malformed { .. } => "null" })?.encode() == "{\"protocol\":\"dataviz.powerbi_compiler.v1\",\"status\":\"rejected\",\"reason\":\"input_budget\"}"
+}
+
+priv fn stopped(work: Work) -> str {
+    let budget = work
+    for _ in 0..1000u64 {
+        tick(mut budget) catch { Fail { message, .. } => return message }
+    }
+    "finished"
+}
+
+test "work stops at its budget and its deadline" {
+    assert stopped(Work { remaining: 1000, deadline: std.u64.MAX, ticks: 0 }) == "finished"
+    assert stopped(Work { remaining: 999, deadline: std.u64.MAX, ticks: 0 }) == "work_budget"
+    assert stopped(Work { remaining: 1000, deadline: 0, ticks: 0 }) == "deadline"
+    assert stopped(Work { remaining: 255, deadline: 0, ticks: 0 }) == "work_budget"
+}
+
+test "literals follow python number rules" {
+    for item in [("1_0L", "10"), ("-0L", "0"), ("007L", "7"), ("1__0L", "\"1__0L\""), ("5.D", "5.0"), (".5d", "0.5"), ("5._1D", "\"5._1D\""), ("1e22D", "1e+22"), ("0.00001D", "0.00001"), ("1.5E-7M", "1.5e-7"), ("L", "\"L\""), ("'", "\"'\""), ("'it''s'", "\"it's\""), (" TRUE ", "true"), ("datetime'2024-01-02T03:04:05.000'", "\"2024-01-02T03:04:05\""), ("datetime'2024-01-02'", "\"datetime'2024-01-02'\"")] {
+        assert decode_literal(text_json(item.0), no_tables())?.encode() == item.1
+    }
+    for item in [("infD", "non_finite_number"), ("1e400D", "non_finite_number"), ("\u{0663}L", "casefold_table_miss")] {
+        let failure = ""
+        let _ = decode_literal(text_json(item.0), no_tables()) catch { Fail { message, .. } => {
+            failure = message
+            .Null
+        } }
+        assert failure == item.1
+    }
+}
+
+test "numbers compare like python" {
+    for item in [("1", "1.0", true), ("true", "1", true), ("9007199254740993", "9007199254740992.0", false), ("1e22", "10000000000000000000000", true), ("0", "-0.0", true), ("0.5", "0", false), ("[1,{\"a\":2.0}]", "[1.0,{\"a\":2}]", true), ("\"1\"", "1", false)] {
+        assert py_eq(read(item.0)?, read(item.1)?) == item.2
+    }
+    assert trunc_int_text(1e25) == "10000000000000000905969664"
+}
+
+priv fn sortable(entity: str, name: str) -> std.json.Value fails { Fail } {
+    read("{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"$entity\"}},\"Property\":\"$name\"}}")?
+}
+
+priv fn summed_field(field: std.json.Value) -> std.json.Value fails { Fail } {
+    read("{\"Aggregation\":{\"Expression\":${field.encode()},\"Function\":0}}")?
+}
+
+test "only a sort by a field outside the visual is dropped" {
+    let amount = sortable("Sales", "Amount")?
+    let shown: Vec<std.json.Value> = [sortable("Geo", "State")?, summed_field(amount)?]
+    assert is_not_shown(summed_field(sortable("Old sales", "Amount")?)?, shown)
+    assert is_not_shown(sortable("Geo", "City")?, shown)
+    assert !is_not_shown(amount, shown)
+    assert !is_not_shown(read("{\"GroupRef\":{}}")?, shown)
+    assert !is_not_shown(sortable("Geo", "City")?, [read("{\"HierarchyLevel\":{}}")?])
+}

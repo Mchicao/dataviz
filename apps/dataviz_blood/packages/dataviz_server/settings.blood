@@ -1,0 +1,113 @@
+namespace dv.dataviz_server
+
+pub struct S3Settings {
+    pub endpoint_url: str
+    pub bucket: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub allow_http: bool
+}
+
+pub struct MotionSettings {
+    pub root: str
+    pub font_file: str
+    pub font_family: str
+    pub cargo_lock: str
+}
+
+pub struct ServiceSettings {
+    pub database_url: str
+    pub jwks_by_issuer: std.json.Value
+    pub audiences: Vec<str>
+    pub cors_origins: Vec<str>
+    pub allowed_hosts: Vec<str>
+    pub s3: S3Settings
+    pub port: u16
+    pub workspace_accept_url: Option<str>
+    pub motion: Option<MotionSettings>
+}
+
+pub fn secret(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    dv.service_core.read_secret(name) catch { problem => fail refuse(problem.detail) }
+}
+
+priv fn explicit_csv(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let values: Vec<str> = []
+    let wildcard = false
+    for part in secret(name)?.split(",") {
+        let value = dv.service_http.trimmed(part)
+        if value.is_empty() { continue }
+        if value == "*" { wildcard = true }
+        values.push(value)
+    }
+    if wildcard || values.is_empty() { fail refuse("$name must contain explicit values") }
+    values
+}
+
+priv fn trimmed_variable(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let value = dv.service_http.trimmed(raw)
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+pub fn S3Settings.from_environment() -> S3Settings needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let allow = std.sys.Env.var("DATAVIZ_S3_ALLOW_HTTP") ?? ""
+    S3Settings {
+        endpoint_url: secret("DATAVIZ_S3_ENDPOINT_URL")?,
+        bucket: secret("DATAVIZ_S3_BUCKET")?,
+        access_key_id: secret("DATAVIZ_S3_ACCESS_KEY_ID")?,
+        secret_access_key: secret("DATAVIZ_S3_SECRET_ACCESS_KEY")?,
+        allow_http: std.text.ascii_lower_str(allow) == "true",
+    }
+}
+
+priv fn motion_settings() -> Option<MotionSettings> needs { std.sys.Env } fails { Refused } {
+    let root = trimmed_variable("DATAVIZ_MOTION_ROOT")
+    let font = trimmed_variable("DATAVIZ_MOTION_FONT_FILE")
+    let lock = trimmed_variable("DATAVIZ_MOTION_CARGO_LOCK")
+    if root.is_none() && font.is_none() && lock.is_none() { return .None }
+    let .Some(folder) = root else { fail refuse(PARTIAL_MOTION) }
+    let .Some(font_file) = font else { fail refuse(PARTIAL_MOTION) }
+    let .Some(cargo_lock) = lock else { fail refuse(PARTIAL_MOTION) }
+    .Some(MotionSettings { root: folder, font_file, font_family: std.sys.Env.var("DATAVIZ_MOTION_FONT_FAMILY") ?? "Inter", cargo_lock })
+}
+
+priv const PARTIAL_MOTION: str = "Motion requiere root, font_file y Cargo.lock juntos."
+
+priv fn issuer_keys(text: str) -> std.json.Value fails { Refused } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: 1000000, max_string: 1048576, max_number_len: 1048576 }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    let parsed = dv.json.parse_with(std.bytes.of_str(text), limits, policy) catch { _ => fail refuse("DATAVIZ_JWKS_JSON must be valid JSON") }
+    if !parsed.is_object() || parsed.len() == 0 { fail refuse("DATAVIZ_JWKS_JSON must map issuers to JWKS documents") }
+    parsed
+}
+
+priv fn listening_port() -> u16 needs { std.sys.Env } fails { Refused } {
+    let .Some(raw) = std.sys.Env.var("PORT") else { return 8000 }
+    let .Some(port) = port_number(dv.service_http.trimmed(raw)) else { fail refuse("PORT must be between 1 and 65535") }
+    port
+}
+
+pub fn ServiceSettings.from_environment() -> ServiceSettings needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let database_url = secret("DATAVIZ_DATABASE_URL")?
+    let jwks_by_issuer = issuer_keys(secret("DATAVIZ_JWKS_JSON")?)?
+    let audiences = explicit_csv("DATAVIZ_OIDC_AUDIENCES")?
+    let cors_origins = explicit_csv("DATAVIZ_CORS_ORIGINS")?
+    let allowed_hosts = explicit_csv("DATAVIZ_ALLOWED_HOSTS")?
+    let s3 = S3Settings.from_environment()?
+    let port = listening_port()?
+    let motion = motion_settings()?
+    ServiceSettings {
+        database_url,
+        jwks_by_issuer,
+        audiences,
+        cors_origins,
+        allowed_hosts,
+        s3,
+        port,
+        workspace_accept_url: trimmed_variable("DATAVIZ_WORKSPACE_ACCEPT_URL"),
+        motion,
+    }
+}

@@ -1,0 +1,159 @@
+namespace dv.powerbi_compiler
+
+priv const MAX_RELATIVE_COUNT: i64 = 1000
+
+priv struct Semantics {
+    operator: str
+    values: Vec<std.json.Value>
+    clause_target: str
+}
+
+@derive(Copy)
+priv struct Shift {
+    amount: i64
+    unit: u64
+}
+
+priv struct Span {
+    unit: u64
+    shifts: Vec<Shift>
+}
+
+priv fn unit_of(value: std.json.Value) -> Option<u64> {
+    let .Some(unit) = u64_of(at(value, ["TimeUnit"])) else { return .None }
+    if unit < 4 { .Some(unit) } else { .None }
+}
+
+priv fn is_now(value: std.json.Value) -> bool { object_of_size(value, 1) && object_of_size(at(value, ["Now"]), 0) }
+
+priv fn date_span(value: std.json.Value) -> Option<Span> {
+    let span = at(value, ["DateSpan"])
+    let .Some(unit) = unit_of(span) else { return .None }
+    if !object_of_size(value, 1) || !object_of_size(span, 2) { return .None }
+    let expression = at(span, ["Expression"])
+    let shifts: Vec<Shift> = []
+    while has(expression, "DateAdd") {
+        let step = at(expression, ["DateAdd"])
+        if shifts.len() >= 3 || !object_of_size(expression, 1) || !object_of_size(step, 3) { return .None }
+        let .Some(step_unit) = unit_of(step) else { return .None }
+        let .Some(amount) = i64_of(at(step, ["Amount"])) else { return .None }
+        shifts.push(Shift { amount, unit: step_unit })
+        expression = at(step, ["Expression"])
+    }
+    if is_now(expression) { .Some(Span { unit, shifts }) } else { .None }
+}
+
+priv fn relative(direction: str, count: i64, unit: str, today: bool) -> Option<Vec<std.json.Value>> {
+    let calendar = unit.starts_with("calendar_")
+    if count < 1 || count > MAX_RELATIVE_COUNT { return .None }
+    if direction == "this" {
+        if count != 1 || !today || (unit != "day" && !calendar) { return .None }
+    } else if calendar && today {
+        return .None
+    }
+    .Some([text_json(direction), std.json.Value.from_i64(count), text_json(unit), bool_json(today)])
+}
+
+priv fn negated(amount: i64) -> i64 { if amount < -MAX_RELATIVE_COUNT { 0 } else { -amount } }
+
+priv fn plain_unit(unit: u64) -> str {
+    match unit {
+        0 => "day",
+        1 => "week",
+        2 => "month",
+        _ => "year",
+    }
+}
+
+priv fn is_shift(shift: Shift, amount: i64, unit: u64) -> bool { shift.amount == amount && shift.unit == unit }
+
+priv fn relative_bounds(low: std.json.Value, high: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .Some(first) = date_span(low) else { return .None }
+    let .Some(last) = date_span(high) else { return .None }
+    let span = first.unit
+    if span != last.unit { return .None }
+    let left = first.shifts.clone()
+    let right = last.shifts.clone()
+    let unit = if span == 0 { "day" } else { "calendar_${plain_unit(span)}" }
+    if left.is_empty() && right.is_empty() { return relative("this", 1, unit, true) }
+    if span != 0 {
+        if left.len() != 1 || right.len() != 1 || left[0].unit != span || right[0].unit != span { return .None }
+        if right[0].amount == -1 { return relative("last", negated(left[0].amount), unit, false) }
+        return if left[0].amount == 1 { relative("next", right[0].amount, unit, false) } else { .None }
+    }
+    if left.len() == 2 && right.is_empty() && is_shift(left[1], 1, 0) {
+        return relative("last", negated(left[0].amount), plain_unit(left[0].unit), true)
+    }
+    if left.len() == 1 && right.len() == 1 && is_shift(right[0], -1, 0) {
+        return relative("last", negated(left[0].amount), plain_unit(left[0].unit), false)
+    }
+    if left.is_empty() && right.len() == 2 && is_shift(right[0], -1, 0) {
+        return relative("next", right[1].amount, plain_unit(right[1].unit), true)
+    }
+    if left.len() == 1 && right.len() == 3 && is_shift(left[0], 1, 0) && is_shift(right[0], -1, 0) && is_shift(right[2], 1, 0) {
+        return relative("next", right[1].amount, plain_unit(right[1].unit), false)
+    }
+    if left.len() == 1 && right.is_empty() && left[0].unit == 0 && left[0].amount < 0 {
+        return relative("last", negated(left[0].amount - (if left[0].amount < -MAX_RELATIVE_COUNT { 0 } else { 1 })), "day", true)
+    }
+    if left.is_empty() && right.len() == 1 && right[0].unit == 0 && right[0].amount > 0 {
+        return relative("next", if right[0].amount > MAX_RELATIVE_COUNT { 0 } else { right[0].amount + 1 }, "day", true)
+    }
+    if left.len() == 1 && right.len() == 1 && is_shift(left[0], 1, 0) && right[0].unit == 0 && right[0].amount > 0 {
+        return relative("next", right[0].amount, "day", false)
+    }
+    .None
+}
+
+priv fn embedded_unit(index: u64) -> Option<str> {
+    match index {
+        0 => .Some("day"),
+        1 => .Some("week"),
+        2 => .Some("calendar_week"),
+        3 => .Some("month"),
+        4 => .Some("calendar_month"),
+        5 => .Some("year"),
+        6 => .Some("calendar_year"),
+        _ => .None,
+    }
+}
+
+priv fn advanced_filter(payload: std.json.Value, target: str) -> Option<Semantics> {
+    if has_any(payload, ["value", "includeToday", "timeUnitType", "timeUnitsCount"]) { return .None }
+    if has(payload, "conditions") {
+        let conditions = items_of(at(payload, ["conditions"]))
+        if has(payload, "operator") || conditions.len() != 1 || !object_of_size(conditions[0], 1)
+            || !is_text(at(conditions[0], ["operator"]), "IsNotBlank") { return .None }
+    } else if !is_text(at(payload, ["operator"]), "IsNotBlank") {
+        return .None
+    }
+    .Some(Semantics { operator: "is_not_null", values: [], clause_target: target.clone() })
+}
+
+priv fn embedded_direction(operator: std.json.Value) -> Option<str> {
+    if is_int(operator, 0) || is_text(operator, "InLast") { return .Some("last") }
+    if is_int(operator, 1) || is_text(operator, "InThis") { return .Some("this") }
+    if is_int(operator, 2) || is_text(operator, "InNext") { return .Some("next") }
+    .None
+}
+
+priv fn embedded_filter(payload: std.json.Value, target: str) -> Option<Semantics> {
+    if has_any(payload, ["Where", "where", "anchor", "anchorDate"]) { return .None }
+    let kind = if has(payload, "filterType") { at(payload, ["filterType"]) } else { at(payload, ["type"]) }
+    let schema = text_at(payload, ["$$schema"])
+    if has(payload, "$$schema") && schema.is_none() { return .None }
+    if is_int(kind, 0) || is_text(kind, "Advanced") || is_text(kind, "advanced") {
+        if schema is .Some(name) && !name.ends_with("#advanced") { return .None }
+        return advanced_filter(payload, target)
+    }
+    if !is_int(kind, 4) && !is_text(kind, "RelativeDate") { return .None }
+    if schema is .Some(name) && !name.ends_with("#relativeDate") { return .None }
+    if has(payload, "conditions") { return .None }
+    let .Some(direction) = embedded_direction(at(payload, ["operator"])) else { return .None }
+    let .Some(index) = u64_of(at(payload, ["timeUnitType"])) else { return .None }
+    let .Some(unit) = embedded_unit(index) else { return .None }
+    let .Some(count) = i64_of(at(payload, ["timeUnitsCount"])) else { return .None }
+    let .Some(today) = at(payload, ["includeToday"]).as_bool() else { return .None }
+    let .Some(values) = relative(direction, count, unit, today) else { return .None }
+    .Some(Semantics { operator: "relative_date", values, clause_target: target.clone() })
+}

@@ -342,3 +342,21 @@ fn large_multiline_input_redacts_linearly_with_exact_line_numbers() {
     assert_eq!(report.findings[1999].line, Some(2000));
     assert!(!safe.contains("secret_value_"));
 }
+
+#[test]
+fn identifiers_ending_in_uid_are_not_credentials() {
+    for text in [
+        "<simple-id uuid='{7B44779F-355A-4C93-BB42-F4F9F678B07D}' />",
+        "luid=abc guid = def",
+    ] {
+        let (safe, report) = sanitize_text(text, "book.twb");
+        assert_eq!(safe, text);
+        assert!(report.findings.is_empty());
+    }
+    for text in ["Server=db;Uid=carol", "uid = carol", "db_uid=carol"] {
+        assert!(
+            !sanitize_text(text, "book.twb").0.contains("carol"),
+            "{text}"
+        );
+    }
+}

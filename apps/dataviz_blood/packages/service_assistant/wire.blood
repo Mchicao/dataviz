@@ -1,0 +1,72 @@
+namespace dv.service_assistant
+
+priv const MAX_DEPTH: u64 = 127
+
+priv fn canonical_number(text: str) -> str {
+    let lowered = text.replace("E", "e")
+    let at = lowered.find("e") ?? lowered.len()
+    if at == lowered.len() || lowered.byte(at + 1) == '+' || lowered.byte(at + 1) == '-' { return lowered }
+    "${lowered[..at]}e+${lowered[at + 1..]}"
+}
+
+priv fn canonical(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { value: number } => .Number { value: std.json.Number { text: canonical_number(number.text) } },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(canonical(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = dv.semantic_authoring.Record.new()
+            for i in 0..keys.len() { out.put(keys.get(i), canonical(values.get(i))) }
+            out.finish()
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn read_json(bytes: [u8]) -> Option<std.json.Value> {
+    let bound = bytes.len() + 1
+    let limits = dv.json.Limits { max_depth: MAX_DEPTH, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let policy = dv.json.Policy { numbers: .Text, duplicates: .LastWins, ..dv.json.Policy.standard() }
+    let parsed: Option<std.json.Value> = try dv.json.parse_with(bytes, limits, policy)
+    if parsed is .Some(value) { .Some(canonical(value)) } else { .None }
+}
+
+priv fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn text_list(items: Vec<str>) -> std.json.Value {
+    dv.semantic_authoring.list_value([dv.semantic_authoring.string(item) for item in items])
+}
+
+priv fn single(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put(key, move value)
+    out.finish()
+}
+
+priv fn is_one_of(names: [str], wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+priv fn has_only(value: std.json.Value, known: [str]) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() {
+        if !is_one_of(known, keys.get(i)) { return false }
+    }
+    true
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> Option<str> { dv.semantic_authoring.member(value, key).as_str() }
+
+priv fn whole_number(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    for i in 0..number.text.len() {
+        if !std.text.is_ascii_digit(number.text.byte(i)) { return .None }
+    }
+    try std.num.parse_u64(number.text)
+}

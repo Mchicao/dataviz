@@ -1,0 +1,88 @@
+namespace dv.dataviz_tools
+
+priv fn field_or(value: std.json.Value, key: str, fallback: std.json.Value) -> std.json.Value {
+    if has(value, key) { member(value, key) } else { fallback.clone() }
+}
+
+pub fn oracle_input(visual_id: std.json.Value, measure: std.json.Value, expected: std.json.Value, tolerance: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visual_id", visual_id)
+    out.push("measure", measure)
+    out.push("expected_value", expected)
+    out.push("tolerance", tolerance)
+    out.finish()
+}
+
+pub fn oracle_inputs(oracles: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    [
+        oracle_input(
+            member(oracle, "visual_id"), member(oracle, "measure"), member(oracle, "expected_value"), field_or(oracle, "tolerance", real(0.001)),
+        )
+        for oracle in oracles
+    ]
+}
+
+pub fn query_inputs(queries: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for query in queries {
+        let row = std.json.object()
+        row.push("visual_id", member(query, "visual_id"))
+        row.push("measure", member(query, "measure"))
+        out.push(row.finish())
+    }
+    out
+}
+
+priv fn answered_list(raw: std.bytes.Bytes, label: str, key: str) -> Vec<std.json.Value> fails { Failure } {
+    let found = required_answer(raw, label, key)?
+    if !found.is_array() { fail message("$label response missing $key.") }
+    items_of(found)
+}
+
+pub fn generate_dax_queries(plan: std.json.Value, model: std.json.Value, surrogates: std.BTreeMap<str, Surrogate>) -> Vec<std.json.Value> fails { Failure } {
+    let known: Vec<std.json.Value> = []
+    for key in surrogates.keys_cloned() {
+        if surrogates.get_view(key) is .Some(entry) { known.push(texts([entry.table.clone(), entry.field.clone(), entry.column.clone()])) }
+    }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.dax_query_generator.v1"))
+    request.push("visuals", encode_query_visuals(plan)?)
+    request.push("metrics", encode_metric_names(model)?)
+    request.push("case_surrogates", list(known))
+    answered_list(dv.dax_query_generator.run(std.bytes.of_str(request.finish().encode())), "DAX query generator", "queries")?
+}
+
+pub fn extract_visual_oracles(plan: std.json.Value, model: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let visuals: Vec<std.json.Value> = []
+    for visual in plan_visuals(plan)? {
+        if !visual.is_object() { fail message("RenderPlan visual must be an object.") }
+        let row = std.json.object()
+        row.push("name", field_text(visual, "name"))
+        row.push("data_roles", encode_data_roles(member(visual, "data_roles"))?)
+        visuals.push(row.finish())
+    }
+    let metrics: Vec<std.json.Value> = []
+    for metric in items_of(member(model, "metrics")) {
+        if !metric.is_object() { fail message("SemanticModel metric must be an object.") }
+        if !has(metric, "expression") { fail message("SemanticModel metric missing expression.") }
+        let row = std.json.object()
+        row.push("name", field_text(metric, "name"))
+        row.push("expression", encode_oracle_expr(member(metric, "expression"))?)
+        metrics.push(row.finish())
+    }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.dax_oracle.v1"))
+    request.push("visuals", list(visuals))
+    request.push("metrics", list(metrics))
+    answered_list(dv.dax_oracle.run(std.bytes.of_str(request.finish().encode())), "DAX oracle", "oracles")?
+}
+
+pub fn compare_dax_corpus(oracles: Vec<std.json.Value>, queries: Vec<std.json.Value>, results: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.dax_result_comparator.v1"))
+    request.push("op", text("compare_corpus"))
+    request.push("oracles", list(oracles))
+    request.push("queries", list(queries))
+    request.push("results", results)
+    answered_list(dv.dax_result_comparator.run(std.bytes.of_str(request.finish().encode())), "DAX comparator", "results")?
+}

@@ -1,0 +1,98 @@
+namespace dv.service_assistant
+
+pub const MAX_REQUEST_BYTES: u64 = 256000
+
+priv const LOCAL_ORIGINS: [str; 2] = ["http://localhost:300", "http://127.0.0.1:300"]
+priv const PLAIN: str = "text/plain; charset=utf-8"
+priv const READ_WAIT_NS: u64 = 30000000000
+
+priv fn answer_with(status: u16, content: str, content_type: str) -> dv.service_http.Response {
+    let body = std.bytes.Bytes.new()
+    body.push_str(content)
+    dv.service_http.respond(status, body, content_type)
+}
+
+priv fn failure(status: u16, message: str) -> dv.service_http.Response {
+    let shown: u16 = if status >= 100 && status <= 999 { status } else { 500 }
+    answer_with(shown, single("error", dv.semantic_authoring.string(message)).encode(), "application/json")
+}
+
+priv fn invalid_request() -> dv.service_http.Response { failure(400, "Solicitud inválida: revisa modelo, razonamiento y contexto.") }
+
+priv fn uncached(body: std.json.Value) -> dv.service_http.Response {
+    let out = answer_with(200, body.encode(), "application/json")
+    out.headers.push(dv.service_http.Header.new("cache-control", "no-store"))
+    out
+}
+
+priv fn wrong_method(allowed: str) -> dv.service_http.Response {
+    let out = answer_with(405, "Method Not Allowed", PLAIN)
+    out.headers.push(dv.service_http.Header.new("allow", allowed))
+    out
+}
+
+priv fn first_header(request: dv.service_http.Request, name: str) -> Option<Option<str>> {
+    for header in request.headers {
+        if header.name == name { return .Some(header.text()) }
+    }
+    .None
+}
+
+priv fn is_local_origin(request: dv.service_http.Request) -> bool {
+    let .Some(found) = first_header(request, "origin") else { return true }
+    let .Some(origin) = found else { return false }
+    for prefix in LOCAL_ORIGINS {
+        if origin.len() == prefix.len() + 1 && origin.starts_with(prefix) && std.text.is_ascii_digit(origin.byte(prefix.len())) { return true }
+    }
+    false
+}
+
+priv fn is_json(request: dv.service_http.Request) -> bool {
+    let .Some(.Some(found)) = first_header(request, "content-type") else { return false }
+    let end = found.find(";") ?? found.len()
+    found[..end] == "application/json"
+}
+
+priv enum Received {
+    Whole { body: std.bytes.Bytes }
+    TooLarge
+    Broken
+}
+
+priv fn receive() -> Received needs { dv.service_http.RequestBody, std.sys.Clock } {
+    let body = std.bytes.Bytes.new()
+    loop {
+        let read: Option<u64> = try dv.service_http.RequestBody.read(mut body, MAX_REQUEST_BYTES - body.len() + 1, std.sys.Clock.now() + READ_WAIT_NS)
+        let .Some(got) = read else { return .Broken }
+        if body.len() > MAX_REQUEST_BYTES { return .TooLarge }
+        if got == 0 { return .Whole { body } }
+    }
+}
+
+priv fn proposal(settings: dv.service_insight.ZaiSettings, request: dv.service_http.Request) -> dv.service_http.Response
+    needs { dv.service_insight.ModelProvider, dv.service_http.RequestBody, std.sys.Clock, std.sys.Random, std.Log } {
+    if !is_local_origin(request) { return failure(403, "Origen no permitido.") }
+    if !is_json(request) { return failure(415, "Se requiere JSON.") }
+    match receive() {
+        .TooLarge => failure(413, "El contexto del dashboard supera el límite."),
+        .Broken => invalid_request(),
+        .Whole { body } => {
+            let .Some(asked) = parse_request(body.view_of()) else { return invalid_request() }
+            match (try propose(asked, settings)) {
+                .Ok(result) => uncached(result),
+                .Err(problem) => failure(problem.status, problem.message),
+            }
+        }
+    }
+}
+
+pub fn answer(settings: dv.service_insight.ZaiSettings, request: dv.service_http.Request) -> dv.service_http.Response
+    needs { dv.service_insight.ModelProvider, dv.service_http.RequestBody, std.sys.Clock, std.sys.Random, std.Log } {
+    match request.path {
+        "/api/assistant/config" => {
+            if request.method == "GET" || request.method == "HEAD" { uncached(settings.public_config()) } else { wrong_method("GET,HEAD") }
+        }
+        "/api/assistant/proposals" => if request.method == "POST" { proposal(settings, request) } else { wrong_method("POST") },
+        _ => answer_with(404, "Not Found", PLAIN),
+    }
+}

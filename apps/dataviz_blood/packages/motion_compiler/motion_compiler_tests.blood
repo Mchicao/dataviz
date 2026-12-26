@@ -1,0 +1,138 @@
+namespace dv.motion_compiler
+
+priv const SNAPSHOT: str = "{\"schema_version\":\"1.0.0\",\"snapshot_id\":\"s1\",\"tenant_id\":\"t\",\"project_id\":\"p\",\"query_hash\":\"q\",\"version_ref\":\"v\",\"created_at\":\"2026-01-01T00:00:00Z\",\"expires_at\":\"2026-01-02T00:00:00Z\",\"source_refs\":[\"src\"],\"policy_ref\":\"pol\",\"columns\":[\"total\"],\"rows\":[{\"total\":5}],\"evidence\":[{\"evidence_id\":\"e1\",\"source_ref\":\"src\",\"observed_at\":\"2026-01-01T00:00:00Z\",\"content_hash\":\"h\",\"query_ref\":null}],\"freshness\":\"fresh\",\"source_checked_at\":null,\"lineage_refs\":[],\"policy_decisions\":[]}"
+priv const SCENE: str = "{\"scene_id\":\"one\",\"kind\":\"metric\",\"title\":\"Total\",\"annotation\":\"\",\"duration_seconds\":4,\"binding\":{\"row\":0,\"column\":\"total\",\"evidence_id\":\"e1\"}}"
+priv const AUDIO: str = "{\"asset_id\":\"a\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"gain_db\":-6,\"fade_in_seconds\":1,\"fade_out_seconds\":0.5}"
+
+priv fn request_for(snapshot: str, scenes: str, audio: str) -> str {
+    let hash = std.text.to_hex(std.slice.to_vec(std.crypto.sha256(snapshot)[..]))
+    let out = "{\"protocol\":1,\"font_family\":\"Inter\",\"spec\":{\"schema_version\":\"1.0.0\",\"motion_id\":\"m1\",\"snapshot_id\":\"s1\",\"snapshot_hash\":\"$hash\",\"title\":\"Report\",\"format\":\"landscape\",\"fps\":30,\"background\":\"#000000\",\"foreground\":\"#ffffff\",\"accent\":\"#ff0000\",\"audio\":$audio,\"scenes\":[$scenes]},\"snapshot_json\":"
+    out.push((std.json.Value.Str { value: snapshot.clone() }).encode())
+    out.push("}")
+    out
+}
+
+priv fn answer(request: str) -> str { std.text.from_utf8_lossy(run(request).view_of()) }
+
+priv fn status(request: str) -> str {
+    let content = answer(request)
+    for name in ["ok", "invalid", "unsupported", "bounds"] {
+        if content.starts_with("{\"protocol\":1,\"status\":\"$name\"") { return name.clone() }
+    }
+    "unknown"
+}
+
+priv fn scene_status(from: str, to: str) -> str { status(request_for(SNAPSHOT, SCENE.replace(from, to), "null")) }
+
+priv fn spec_status(from: str, to: str) -> str { status(request_for(SNAPSHOT, SCENE, "null").replace(from, to)) }
+
+priv fn snapshot_status(from: str, to: str) -> str { status(request_for(SNAPSHOT.replace(from, to), SCENE, "null")) }
+
+test "a valid request compiles" {
+    let content = answer(request_for(SNAPSHOT, SCENE, "null"))
+    assert content.contains("\"duration_seconds\":4.0,\"width\":1920,\"height\":1080,\"fps\":30")
+    assert content.contains("\"audio_expected\":false,\"audio\":null")
+    assert content.contains("00:00:00.000 --> 00:00:04.000\\nTotal: 5\\n")
+    assert content.contains("2026-01-02T00:00:00+00:00")
+    assert content.contains("{ AudioMap::none() }")
+}
+
+test "requests are strict JSON" {
+    assert status("") == "invalid"
+    assert status("[]") == "invalid"
+    assert spec_status("\"protocol\":1", "\"protocol\":2") == "invalid"
+    assert spec_status("\"protocol\":1", "\"protocol\":1.0") == "invalid"
+    assert spec_status("\"protocol\":1", "\"protocol\":1,\"protocol\":1") == "invalid"
+    assert spec_status("\"protocol\":1", "\"protocol\":1,\"extra\":1") == "invalid"
+    assert spec_status("Inter", "\\ud800") == "invalid"
+    assert spec_status("Inter", "\\ud83d\\ude00") == "ok"
+    assert spec_status("Inter", "") == "invalid"
+    assert spec_status("Inter", "x".repeat(257)) == "invalid"
+    assert spec_status("Inter", "x".repeat(256)) == "ok"
+}
+
+test "specification limits" {
+    assert spec_status("\"m1\"", "\"M1\"") == "invalid"
+    assert spec_status("\"m1\"", "\"_m\"") == "invalid"
+    assert spec_status("Report", "x".repeat(81)) == "invalid"
+    assert spec_status("Report", "é".repeat(80)) == "ok"
+    assert spec_status("landscape", "wide") == "invalid"
+    assert spec_status("\"fps\":30", "\"fps\":25") == "invalid"
+    assert spec_status("\"fps\":30", "\"fps\":30.0") == "invalid"
+    assert spec_status("\"fps\":30", "\"fps\":60") == "ok"
+    assert spec_status("#ffffff", "#fffff") == "invalid"
+    assert spec_status("#ffffff", "#FFFFFF") == "ok"
+    assert spec_status("\"snapshot_id\":\"s1\"", "\"snapshot_id\":\"s2\"") == "invalid"
+    assert status(request_for(SNAPSHOT, "", "null")) == "bounds"
+    let scenes: Vec<str> = [SCENE.replace("\"one\"", "\"s$i\"") for i in 0..31u64]
+    assert status(request_for(SNAPSHOT, std.text.join(scenes, ","), "null")) == "bounds"
+    let _ = scenes.pop()?
+    assert status(request_for(SNAPSHOT, std.text.join(scenes, ","), "null")) == "ok"
+    assert status(request_for(SNAPSHOT, "$SCENE,$SCENE", "null")) == "invalid"
+    let long: Vec<str> = [SCENE.replace("\"one\"", "\"s$i\"").replace(":4,", ":12,") for i in 0..16u64]
+    assert status(request_for(SNAPSHOT, std.text.join(long, ","), "null")) == "invalid"
+}
+
+test "scene limits" {
+    assert scene_status("metric", "pie") == "invalid"
+    assert scene_status("\"Total\"", "\"\"") == "invalid"
+    assert scene_status("\"annotation\":\"\"", "\"annotation\":\"${"x".repeat(161)}\"") == "invalid"
+    assert scene_status("\"annotation\":\"\"", "\"annotation\":\"${"x".repeat(160)}\"") == "ok"
+    assert scene_status(":4,", ":1.9,") == "invalid"
+    assert scene_status(":4,", ":12.1,") == "invalid"
+    assert scene_status(":4,", ":1e999,") == "invalid"
+    assert scene_status("\"row\":0", "\"row\":1") == "invalid"
+    assert scene_status("\"row\":0", "\"row\":-0") == "ok"
+    assert scene_status("\"row\":0", "\"row\":0.0") == "invalid"
+    assert scene_status("\"row\":0", "\"row\":10000") == "invalid"
+    assert scene_status("\"column\":\"total\"", "\"column\":\"other\"") == "invalid"
+    assert scene_status("\"e1\"", "\"e2\"") == "invalid"
+    assert scene_status("metric", "bar") == "invalid"
+    assert scene_status("\"kind\":\"metric\"", "\"kind\":\"metric\",\"bar_maximum\":5") == "invalid"
+    assert scene_status("\"kind\":\"metric\"", "\"kind\":\"bar\",\"bar_maximum\":5") == "ok"
+    assert scene_status("\"kind\":\"metric\"", "\"kind\":\"bar\",\"bar_maximum\":4") == "invalid"
+    assert scene_status("\"kind\":\"metric\"", "\"kind\":\"bar\",\"bar_maximum\":0") == "invalid"
+}
+
+test "snapshot limits" {
+    assert snapshot_status("1.0.0", "2.0.0") == "invalid"
+    assert snapshot_status("[\"total\"]", "[\"total\",\"total\"]") == "invalid"
+    assert snapshot_status("{\"total\":5}", "{\"total\":5,\"total\":5}") == "invalid"
+    assert snapshot_status("{\"total\":5}", "{}") == "invalid"
+    assert snapshot_status("{\"total\":5}", "{\"total\":\"5\"}") == "invalid"
+    assert snapshot_status("{\"total\":5}", "{\"total\":${"9".repeat(256)}}") == "ok"
+    assert snapshot_status("{\"total\":5}", "{\"total\":${"9".repeat(257)}}") == "unsupported"
+    assert snapshot_status("[\"src\"]", "[\"\"]") == "invalid"
+    assert snapshot_status("\"lineage_refs\":[],", "") == "invalid"
+    assert snapshot_status("\"source_checked_at\":null,", "") == "ok"
+    assert snapshot_status("{\"total\":5}", "{\"total\":5}${",{}".repeat(9999)}") == "ok"
+    assert snapshot_status("{\"total\":5}", "{\"total\":5}${",{}".repeat(10000)}") == "bounds"
+    let stale = request_for(SNAPSHOT, SCENE, "null").replace("fresh", "stale")
+    assert status(stale) == "invalid"
+    let bar = SCENE.replace("\"kind\":\"metric\"", "\"kind\":\"bar\",\"bar_maximum\":1e300")
+    assert status(request_for(SNAPSHOT.replace(":5}", ":9007199254740993}"), bar, "null")) == "unsupported"
+    assert status(request_for(SNAPSHOT.replace(":5}", ":9007199254740992}"), bar, "null")) == "ok"
+}
+
+test "audio is refused" {
+    assert status(request_for(SNAPSHOT, SCENE, AUDIO)) == "invalid"
+    assert status(request_for(SNAPSHOT, SCENE, "{}")) == "invalid"
+    assert status(request_for(SNAPSHOT, SCENE, "false")) == "invalid"
+    assert spec_status("\"audio\":null,", "") == "ok"
+}
+
+test "byte budgets" {
+    let request = request_for(SNAPSHOT, SCENE, "null")
+    let size = run(request).len()
+    assert run_with_budgets(request, request.len(), size).len() == size
+    let bounds = "{\"protocol\":1,\"status\":\"bounds\"}"
+    assert std.text.from_utf8_lossy(run_with_budgets(request, request.len() - 1, size).view_of()) == bounds
+    assert std.text.from_utf8_lossy(run_with_budgets(request, request.len(), size - 1).view_of()) == bounds
+}
+
+test "text escaping" {
+    assert rust_string("a\"\\\n\u{7f}é") == "\"a\\\"\\\\\\u{a}\\u{7f}é\""
+    assert vtt_cue("a\nb", "<1>", "x-->y") == "a b: &lt;1&gt;. x→y"
+    assert vtt_time(3661.0015) == .Some("01:01:01.002")
+    assert vtt_time(-1.0) == .None
+}

@@ -1,0 +1,63 @@
+namespace dv.ast_render_plan
+
+priv const SHARE: str = "Sales (sum share over Region)"
+
+priv fn placed_sheet(sheet: str) -> std.json.Value fails { Fail } {
+    let input = sample(merged("{'datasources':['ds']}", sheet)?, PLACED, "{}")?
+    change_text(mut input, "worksheets/0/filters", "[]")?
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'$SHARE','aggregation':'','entity':'ds'}]")?
+    change_text(mut input, "datasources/0/fields", "[]")?
+    for field in [("Region", "{'caption':'Area','default-format':'*00000'}"), ("Sales", "{'caption':'Revenue'}"), ("Order Date", "{'datatype':'date'}"), (SHARE, "{'caption':'% of Total Revenue'}")] {
+        change(mut input, "datasources/0/fields/+", object_json([("name", text_json("[${field.0}]")), ("attributes", tag(field.1)?), ("unnamed", list_json([]))]))
+    }
+    input
+}
+
+priv fn is_unavailable(input: std.json.Value, reason: str) -> bool fails { Fail } {
+    let output = compile(input)?
+    look(output, "visuals/0/query").is_null() && shown(output, "presentation_pages/0/visuals/0/query_unavailable_reason") == "'$reason'"
+}
+
+priv fn shared_sheet() -> std.json.Value fails { Fail } {
+    placed_sheet("{'rows':['none:Region:nk'],'columns':['pcto:sum:Sales:qk'],'panes':{'totals':[{'pill':'pcto:sum:Sales:qk','measure':'$SHARE'}]}}")?
+}
+
+test "a percent of total reads its share measure" {
+    let output = compile(shared_sheet()?)?
+    assert dv.json.same(look(output, "visuals/0/data_roles"), read_sample("{'x_axis':'measure:$SHARE','y_axis':'field:Region'}")?)
+    assert shown(output, "visuals/0/query/select/0/alias") == "'$SHARE'"
+    assert shown(output, "visuals/0/role_labels/measure:$SHARE") == "'% of Total Revenue'"
+}
+
+test "a percent of total is not shown when marks are removed after it" {
+    let input = shared_sheet()?
+    change_text(mut input, "worksheets/0/filters", "[0]")?
+    change_text(mut input, "filters/0/name", "'[ds].[sum:Sales:qk]'")?
+    change(mut input, "filters/0/attributes", tag("{'operator':'gte','values':[10]}")?)
+    assert is_unavailable(input, PILL_TABLE_CALCULATION)?
+}
+
+test "sheets that cannot group exactly say why" {
+    for pill in ["wd:Order Date:ok", "thr:Order Date:qk"] {
+        assert is_unavailable(placed_sheet("{'rows':['$pill'],'columns':['sum:Sales:qk']}")?, PILL_DATE_LEVEL)?
+    }
+    let unread = placed_sheet("{'rows':['none:Region:nk'],'columns':['sum:Sales:qk']}")?
+    assert !look(compile(unread)?, "visuals/0/query").is_null()
+    add_calculation(mut unread, "Region", "INDEX()")?
+    change_text(mut unread, "calculations/0/classification", "{'supported':false,'reason':'unsupported'}")?
+    assert is_unavailable(unread, UNREAD_CALCULATION)?
+}
+
+test "a year is shown as a code and named as a year" {
+    let output = compile(placed_sheet("{'rows':['sum:Sales:qk'],'columns':['yr:Año:ok']}")?)?
+    assert shown(output, "visuals/0/role_labels/field:Año") == "'Year of Año'"
+    assert shown(output, "visuals/0/role_formats") == "{'field:Año':'0'}"
+}
+
+test "codes and captions reach sheets and controls" {
+    let output = compile(placed_sheet("{'rows':['none:Region:nk'],'columns':['min:Sales:qk']}")?)?
+    assert shown(output, "visuals/0/role_labels/field:Region") == "'Area'"
+    assert shown(output, "visuals/0/role_formats") == "{'field:Region':'00000'}"
+    assert shown(output, "visuals/1/role_labels") == "{'field:Region':'Area'}"
+    assert shown(output, "visuals/1/role_formats") == "{'field:Region':'00000'}"
+}

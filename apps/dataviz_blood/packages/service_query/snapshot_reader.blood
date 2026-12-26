@@ -1,0 +1,190 @@
+namespace dv.service_query
+
+priv struct GroupSize {
+    rows: i64
+    bytes: i64
+}
+
+priv const READER_SETTINGS: str = "LOAD parquet; SET parquet_metadata_cache=true; SET TimeZone='UTC';"
+priv const SMALL_RESULT: u64 = 1048576
+priv const ROW_HEADER_BYTES: u64 = 24
+priv const CELL_BYTES: u64 = 40
+
+priv fn path_literal(path: str) -> str fails { dv.service_core.ServiceError } {
+    for i in 0..path.len() {
+        if path.byte(i) is '*' | '?' | '[' | 0 { fail invalid() }
+    }
+    "'${path.replace("'", "''")}'"
+}
+
+priv fn path_list(paths: [str]) -> str fails { dv.service_core.ServiceError } {
+    let out: Vec<str> = []
+    for path in paths { out.push(path_literal(path)?) }
+    joined(out, ",")
+}
+
+priv fn lock_session(connection: dv.duckdb.Connection, paths: [str]) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let allowed = path_list(paths)?
+    connection.run("SET allowed_paths=[$allowed]; SET enable_external_access=false; SET lock_configuration=true;") catch {
+        _ => fail dv.service_core.ServiceError.internal("DuckDB session configuration failed")
+    }
+}
+
+pub fn open_reader(paths: [str]) -> dv.duckdb.Connection needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let settings: Vec<dv.duckdb.Setting> = [dv.duckdb.Setting { name: "autoload_known_extensions", value: "false" }, dv.duckdb.Setting { name: "threads", value: "1" }]
+    let connection = dv.duckdb.Connection.open(":memory:", settings) catch { _ => fail invalid() }
+    let ready = try {
+        connection.run(READER_SETTINGS) catch { _ => fail invalid() }
+        lock_session(connection, paths)?
+    }
+    if ready is .Err(problem) {
+        dv.duckdb.Connection.close(move connection)
+        fail problem
+    }
+    connection
+}
+
+priv fn read_table(connection: dv.duckdb.Connection, sql: str, max: u64) -> dv.duckdb.Table needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    connection.query(sql, [], max) catch { _ => fail invalid() }
+}
+
+priv fn text_cell(cell: dv.duckdb.Cell) -> str {
+    if cell is .Text(text) { text.clone() } else { "" }
+}
+
+priv fn int_cell(cell: dv.duckdb.Cell) -> i64 {
+    match cell {
+        .Int(n) => n,
+        .Huge(n) => n.to_i64() ?? -1,
+        _ => -1,
+    }
+}
+
+priv fn expected_logical(f: PhysicalField) -> str {
+    let adjusted = if f.timezone.is_some() { "1" } else { "0" }
+    if f.time_unit is .Some(.Ns) { return "TimestampType(isAdjustedToUTC=$adjusted, unit=TimeUnit(MILLIS=<null>, MICROS=<null>, NANOS=NanoSeconds()))" }
+    "TimestampType(isAdjustedToUTC=$adjusted, unit=TimeUnit(MILLIS=<null>, MICROS=MicroSeconds(), NANOS=<null>))"
+}
+
+priv fn matches_field(row: Vec<dv.duckdb.Cell>, f: PhysicalField) -> bool {
+    let kind = text_cell(row[1])
+    let converted = text_cell(row[3])
+    let logical = text_cell(row[4])
+    let plain = converted.is_empty() && logical.is_empty()
+    let stored = match f.physical_type {
+        .Boolean => kind == "BOOLEAN" && plain,
+        .Int64 => kind == "INT64" && (plain || converted == "INT_64" || logical == "IntType(bitWidth=64, isSigned=1)"),
+        .Float64 => kind == "DOUBLE" && plain,
+        .String => kind == "BYTE_ARRAY" && (converted == "UTF8" || logical == "StringType()"),
+        .Date => kind == "INT32" && (converted == "DATE" || logical == "DateType()"),
+        .Decimal => (converted == "DECIMAL" || logical.starts_with("DecimalType("))
+            && int_cell(row[5]) == (f.precision ?? 0).to_i64() && int_cell(row[6]) == (f.scale ?? 0).to_i64(),
+        .Timestamp => kind == "INT64" && (logical == expected_logical(f)
+            || (logical.is_empty() && converted == "TIMESTAMP_MICROS" && f.timezone.is_some() && f.time_unit is .Some(.Us))),
+    }
+    stored && text_cell(row[0]) == f.name && (text_cell(row[2]) == "OPTIONAL") == f.nullable
+}
+
+priv fn check_schema(connection: dv.duckdb.Connection, path: str, schema: Vec<PhysicalField>, rows: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let file = path_literal(path)?
+    let counts = read_table(connection, "SELECT num_rows FROM parquet_file_metadata($file)", 1)?
+    let columns = "name,type,repetition_type,converted_type,logical_type,precision,scale,coalesce(num_children,0)"
+    let table = read_table(connection, "SELECT $columns FROM parquet_schema($file)", SMALL_RESULT)?
+    if counts.rows.len() != 1 || int_cell(counts.rows[0][0]) != rows.to_i64() || table.rows.len() != schema.len() + 1 { fail invalid() }
+    for i in 0..schema.len() {
+        if int_cell(table.rows[i + 1][7]) != 0 || !matches_field(table.rows[i + 1], schema[i]) {
+            fail material("Invalid snapshot scalar schema or row count.")
+        }
+    }
+}
+
+priv fn verify_schema(paths: Vec<str>, m: DatasetManifest) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let connection = open_reader(paths)?
+    defer dv.duckdb.Connection.close(move connection)
+    for i in 0..paths.len() { check_schema(connection, paths[i], m.schema, m.files[i].rows)? }
+}
+
+priv fn group_sizes(connection: dv.duckdb.Connection, path: str) -> Vec<GroupSize> needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let file = path_literal(path)?
+    let sql = "SELECT row_group_id, max(row_group_num_rows), CAST(sum(total_uncompressed_size) AS BIGINT) FROM parquet_metadata($file) GROUP BY 1 ORDER BY 1"
+    let table = read_table(connection, sql, SMALL_RESULT)?
+    [GroupSize { rows: int_cell(row[1]), bytes: int_cell(row[2]) } for row in table.rows]
+}
+
+priv fn check_groups(connection: dv.duckdb.Connection, path: str, limits: SnapshotLimits, mut total: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    for group in group_sizes(connection, path)? {
+        if group.rows < 0 || group.rows.to_u64() > limits.max_rows { fail too_large("Parquet row group exceeds row budget.") }
+        if group.bytes < 0 || group.bytes.to_u64() > limits.max_memory_bytes {
+            fail too_large("Parquet uncompressed row group exceeds memory budget.")
+        }
+        total = total.saturating_add(group.bytes.to_u64())
+        if total > limits.max_memory_bytes { fail too_large("Parquet total uncompressed size exceeds memory budget.") }
+    }
+}
+
+priv fn stored_columns(schema: Vec<PhysicalField>) -> str fails { dv.service_core.ServiceError } {
+    let out: Vec<str> = []
+    for f in schema {
+        let name = ident(f.name)?
+        out.push(if f.physical_type is .Timestamp {
+            let naive = if f.time_unit is .Some(.Ns) { "TIMESTAMP_NS" } else { "TIMESTAMP" }
+            let read = if f.time_unit is .Some(.Ns) { "epoch_ns" } else { "epoch_us" }
+            "$read(CAST($name AS $naive))"
+        } else {
+            name
+        })
+    }
+    joined(out, ",")
+}
+
+priv fn cell_size(cell: Cell) -> u64 {
+    match cell {
+        .Timestamp(text) => text.len(),
+        .Scalar(x) => if x is .String(text) { text.len() } else { 32 },
+    }
+}
+
+priv struct Loading {
+    keep: bool
+    count: u64
+    rows: Vec<Vec<Cell>>
+    size: u64
+    hash: LogicalHash
+}
+
+priv fn load_file(connection: dv.duckdb.Connection, path: str, m: DatasetManifest, limits: SnapshotLimits, end: u64, mut out: Loading) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let file = path_literal(path)?
+    let sql = "SELECT ${stored_columns(m.schema)?} FROM read_parquet($file,hive_partitioning=false)"
+    let table = connection.query(sql, [], m.total_rows) catch { _ => fail broken() }
+    for i in 0..table.rows.len() {
+        if i % 256 == 0 { check_budget_time(end)? }
+        let values = Vec.with_capacity<Datum>(m.schema.len())
+        for c in 0..m.schema.len() { values.push(datum_from(table.rows[i][c], m.schema[c])?) }
+        hash_row(mut out.hash, m.schema, values, limits.max_cell_bytes)?
+        out.count += 1
+        if !out.keep { continue }
+        let cells = Vec.with_capacity<Cell>(m.schema.len())
+        for c in 0..m.schema.len() {
+            let cell = cell_of(values[c], m.schema[c])?
+            out.size += cell_size(cell) + CELL_BYTES
+            cells.push(cell)
+        }
+        out.size += ROW_HEADER_BYTES
+        if out.size > limits.max_memory_bytes { fail too_large("Decoded snapshot exceeds memory budget.") }
+        out.rows.push(move cells)
+    }
+}
+
+priv fn load_rows(paths: Vec<str>, m: DatasetManifest, limits: SnapshotLimits, keep: bool) -> (Vec<Vec<Cell>>, u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let end = snapshot_end(limits)
+    if m.schema.len() > limits.max_columns { fail too_large("Dataset exceeds column budget.") }
+    if m.total_rows > limits.max_rows { fail too_large("Dataset exceeds row budget.") }
+    let connection = open_reader(paths)?
+    defer dv.duckdb.Connection.close(move connection)
+    let total: u64 = 0
+    for path in paths { check_groups(connection, path, limits, mut total)? }
+    let out = Loading { keep, count: 0, rows: [], size: 0, hash: new_hash(m.schema) }
+    for path in paths { load_file(connection, path, m, limits, end, mut out)? }
+    if out.count != m.total_rows || finish_hash(mut out.hash) != m.logical_content_sha256 { fail broken() }
+    (out.rows, out.size)
+}

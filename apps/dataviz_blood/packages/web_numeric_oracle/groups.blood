@@ -1,0 +1,214 @@
+namespace dv.web_numeric_oracle
+
+priv struct Group {
+    key: Vec<std.json.Value>
+    hashed: str
+    label: str
+    rows: Vec<u64>
+}
+
+priv struct Measure { alias: str, expr: std.json.Value }
+
+priv fn group_value(m: Model, mut cache: Cache, expr: std.json.Value, rows: Vec<u64>, seen: Vec<str>, depth: u64) -> std.json.Value fails { Blocked, Rejected } {
+    if depth > 400 { fail reject("unsupported_recursion") }
+    if !expr.is_object() { fail why("expresión no es un objeto") }
+    let kind = field(expr, "kind")
+    let name = field(expr, "name")
+    match kind.as_str() ?? "" {
+        "literal" => field(expr, "value"),
+        "parameter_ref" => parameter(m, name)?,
+        "measure_ref" => {
+            hashable(name)?
+            if name is .Str(s) && m.metrics.get_view(s) is .Some(metric) {
+                if seen.contains(s) { fail why("ciclo de measure_ref: ${repr(name)}") }
+                let next = seen.clone()
+                next.push(s.clone())
+                return group_value(m, mut cache, metric, rows, next, depth + 1)?
+            }
+            fail why("medida no declarada: ${repr(name)}")
+        }
+        "agg" => aggregate_rows(m, mut cache, expr, rows, 0, false)?,
+        "window" if name is .Str("size") => {
+            let fields = field(field(expr, "value"), "order_fields")
+            if fields.is_array() && fields.len() > 0 {
+                let declared = std.BTreeMap.new<str, ()>()
+                let grouped = std.BTreeMap.new<str, ()>()
+                for v in iter(fields)? { declared.insert(py_str(v), ()) }
+                for key in m.fields { grouped.insert(key.clone(), ()) }
+                if declared.keys_cloned() == grouped.keys_cloned() { return float(m.size.to_f64()) }
+            }
+            fail why("SIZE table-calc addressing does not match visual grouping")
+        }
+        "unary" => {
+            let value = group_value(m, mut cache, unary_child(expr)?, rows, seen, depth + 1)?
+            let op = field(expr, "op")
+            if op is .Str("neg") { return signed(value, false)? }
+            fail why("unario no soportado: ${repr(op)}")
+        }
+        "binary" | "conditional" => {
+            let args = children(expr)
+            if kind is .Str("conditional") && py_len(args)? != 3 { fail why("conditional sin tres hijos") }
+            let values: Vec<std.json.Value> = []
+            for child in iter(args)? { values.push(group_value(m, mut cache, child, rows, seen, depth + 1)?) }
+            if values.len() < 2 { fail reject("python_index_error") }
+            if kind is .Str("binary") { return binary(field(expr, "op"), values[0], values[1])? }
+            let .Bool(flag) = values[0] else { fail why("condición no booleana") }
+            if values.len() < 3 { fail reject("python_index_error") }
+            values[if flag { 1u64 } else { 2u64 }].clone()
+        }
+        _ => {
+            hashable(kind)?
+            fail why("agregación no soportada por el oráculo: kind=${repr(kind)}")
+        }
+    }
+}
+
+priv fn select_measures(m: Model, mut cache: Cache, query: std.json.Value, sample: Vec<u64>, mut v: Verdict) -> Vec<Measure> fails { Blocked, Rejected } {
+    let select = query.get("select") ?? empty()
+    if !select.is_array() {
+        v.limitations = []
+        fail why("query.select no es una lista")
+    }
+    let measures: Vec<Measure> = []
+    let candidates: u64 = 0
+    for item in iter(select)? {
+        let expr = field(item, "expression")
+        if !expr.is_object() { continue }
+        let kind = field(expr, "kind")
+        if !member(kind, ["measure_ref", "agg", "binary", "conditional", "literal", "unary"])? { continue }
+        candidates += 1
+        let name = field(expr, "name")
+        let alias = field(item, "alias").as_str() ?? ""
+        if alias.is_empty() { alias = or_empty(name) }
+        let reason = ""
+        if kind is .Str("measure_ref") {
+            hashable(name)?
+            if name is .Str(s) && m.metrics.get_view(s) is .Some(metric) { expr = metric.to_owned() }
+            else { reason = "medida no declarada" }
+        }
+        if reason.is_empty() {
+            try {
+                let _ = group_value(m, mut cache, expr, sample, [], 0)?
+            } catch {
+                Blocked { message } => { reason = message.clone() }
+                _ => ?,
+            }
+        }
+        if reason.is_empty() { measures.push(Measure { alias, expr }) }
+        else {
+            if v.detail.is_empty() { v.detail = "$alias: $reason" }
+            v.limitations.push("unsupported_measure: $alias: $reason")
+        }
+    }
+    if candidates == 0 {
+        v.limitations = []
+        fail why("no_measure")
+    }
+    if measures.is_empty() { fail why("table_calc_unsupported") }
+    v.detail = ""
+    measures
+}
+
+priv fn predicate(op: str, actual: std.json.Value, values: Vec<std.json.Value>) -> Option<bool> fails { Rejected } {
+    let first = values.get_cloned(0) ?? std.json.Value.Null
+    match op {
+        "is_null" => .Some(actual.is_null()),
+        "is_not_null" => .Some(!actual.is_null()),
+        "eq" | "ne" | "neq" => {
+            let pair = comparable(actual, first)
+            .Some(equal(pair.0, pair.1) == (op == "eq"))
+        }
+        "in" | "not_in" => {
+            for value in values {
+                let pair = comparable(actual, value)
+                if equal(pair.0, pair.1) { return .Some(op == "in") }
+            }
+            .Some(op == "not_in")
+        }
+        "lt" | "lte" | "gt" | "gte" => {
+            if actual.is_null() { return .Some(false) }
+            let pair = comparable(actual, first)
+            if !(pair.0 is .Str(_) && pair.1 is .Str(_)) && !(number(pair.0).is_some() && number(pair.1).is_some()) {
+                return .None
+            }
+            .Some(compare(pair.0, pair.1, op)?)
+        }
+        "between" if values.len() == 2 => {
+            if actual.is_null() { return .Some(false) }
+            let low = comparable(actual, first)
+            if !compare(low.0, low.1, "ge")? { return .Some(false) }
+            let high = comparable(actual, values[1])
+            .Some(compare(high.0, high.1, "le")?)
+        }
+        "contains" | "not_contains" | "starts_with" | "ends_with" => {
+            if actual.is_null() { return .Some(op == "not_contains") }
+            let needle = if values.is_empty() { "" } else { py_str(first) }
+            let hay = py_str(actual)
+            if op == "starts_with" { return .Some(hay.starts_with(needle)) }
+            if op == "ends_with" { return .Some(hay.ends_with(needle)) }
+            .Some(dv.pycompat.lower(hay).contains(dv.pycompat.lower(needle)) == (op == "contains"))
+        }
+        _ => .None,
+    }
+}
+
+priv fn filter_rows(m: Model, mut cache: Cache, filters: std.json.Value, move rows: Vec<u64>) -> Vec<u64> fails { Blocked, Rejected } {
+    if !filters.is_array() { fail why("query.filters no es una lista") }
+    let current = move rows
+    for item in iter(filters)? {
+        if !item.is_object() { fail why("filtro no es un objeto") }
+        let op = field(item, "op")
+        if !member(op, ["eq", "ne", "neq", "in", "not_in", "lt", "lte", "gt", "gte", "between",
+                        "contains", "not_contains", "starts_with", "ends_with", "is_null", "is_not_null"])? {
+            fail why("unsupported_filter_op: ${repr(op)}")
+        }
+        let op_name = op.as_str() ?? ""
+        let raw = field(item, "values")
+        let values: Vec<std.json.Value> = if raw.is_array() { iter(raw)? } else if raw.is_null() { [] } else { [raw] }
+        let expr = field(item, "expression")
+        let kept: Vec<u64> = []
+        for row in current {
+            let actual = row_value(m, mut cache, expr, row, 0) catch {
+                Blocked { message } => fail why("computed_filter_unsupported: $message"),
+                _ => ?,
+            }
+            let .Some(hit) = predicate(op_name, actual, values)? else {
+                let parts = [repr(v) for v in values]
+                fail why("unsupported_filter_op: ${repr(op)} con valores [${std.text.join(parts, ", ")}]")
+            }
+            if hit { kept.push(row) }
+        }
+        current = move kept
+    }
+    current
+}
+
+priv fn group_rows(m: Model, mut cache: Cache, fields: std.json.Value, forecast: std.json.Value, rows: Vec<u64>) -> Vec<Group> fails { Blocked, Rejected } {
+    let period = field(forecast, "period")
+    let time_field = field(forecast, "time_field")
+    let groups: Vec<Group> = []
+    let index = std.BTreeMap.new<str, u64>()
+    let expressions = iter(fields)?
+    for row in rows {
+        let key: Vec<std.json.Value> = []
+        for expr in expressions {
+            let value = row_value(m, mut cache, expr, row, 0) catch {
+                Blocked { message } => fail why("computed_group_by_unsupported: $message"),
+                _ => ?,
+            }
+            if truth(period) && equal(field(expr, "name"), time_field) {
+                value = period_start(value, period)?
+            }
+            key.push(normalize(value))
+        }
+        let hashed = hash_key(key)?
+        if index.get_cloned(hashed) is .Some(slot) { groups[slot].rows.push(row) }
+        else {
+            index.insert(hashed.clone(), groups.len())
+            let label = tuple_text(key)
+            groups.push(Group { key, hashed, label, rows: [row] })
+        }
+    }
+    groups.sort_by { a, b => std.text.cmp(a.label, b.label) }
+    groups
+}

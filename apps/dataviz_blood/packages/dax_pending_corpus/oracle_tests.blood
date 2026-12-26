@@ -1,0 +1,63 @@
+namespace dv.dax_pending_corpus
+
+priv const MISSING: str = r#"{"case_id":"B","state":"missing","payload_sha256":null,"error":null,"visuals":[],"metrics":[],"case_surrogates":[],"tmdl_files":[]}"#
+
+priv fn single(item: str) -> str { "{\"protocol\":\"$PROTOCOL\",\"op\":\"pending_for_case\",\"case\":$item}" }
+priv fn batch(items: str) -> str { "{\"protocol\":\"$PROTOCOL\",\"op\":\"build_pending_dax_report\",\"generated_at\":\"2025-01-01T00:00:00Z\",\"cases\":[$items]}" }
+
+priv fn expect_error(raw: str, reason: str) fails { std.json.Bad, NotFound } {
+    let out = std.json.Value.parse_bytes(run(raw))?
+    assert out.get("status")? is .Str("rejected")
+    assert out.get("reason")?.as_str() == Option.Some(reason.clone())
+}
+
+test "standalone cases retain missing and error states" {
+    let missing = std.json.Value.parse_bytes(run(single(MISSING)))?.get("result")?
+    assert missing.get("case_id")? is .Str("B")
+    assert missing.get("status")? is .Str("blocked_pending_operator")
+    assert missing.get("error")? is .Str("falta payload.json o query_context.json")
+    let error = MISSING.replace("missing", "error").replace("\"error\":null", "\"error\":\"error generando: issue\"")
+    let result = std.json.Value.parse_bytes(run(single(error)))?.get("result")?
+    assert result.get("error")? is .Str("error generando: issue")
+    expect_error(single(error.replace("issue", "")), "invalid_error_case")?
+    expect_error(single(error.replace("\"state\":\"error\"", "\"state\":\"ready\"")), "invalid_ready_case")?
+    expect_error(single(MISSING.replace("missing", "unknown")), "invalid_case_state")?
+    expect_error(single(MISSING.replace("\"metrics\":[]", "\"metrics\":[1]")), "invalid_missing_case")?
+}
+
+test "batch validates timestamps ids and hashes before generation" {
+    let a = MISSING.replace("\"B\"", "\"A\"")
+    let ordered = run(batch("$MISSING,$a")).to_str()?
+    assert ordered.find("\"A\":")? < ordered.find("\"B\":")?
+    expect_error(batch("$MISSING,$MISSING"), "duplicate_case_id")?
+    expect_error(batch("").replace("00:00:00Z", "00:00:00"), "invalid_generated_at")?
+    expect_error(single(MISSING.replace("null", "\"abc\"")), "invalid_payload_sha256")?
+    let hex = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    assert sha256(std.json.Value.Str(hex.clone()))?.as_str() == Option.Some(hex.clone())
+    assert (try sha256(std.json.Value.Str(dv.pycompat.upper(hex)))).is_err()
+    expect_error(single(MISSING.replace("\"tmdl_files\":[]", "\"tmdl_files\":[1]")), "invalid_tmdl_files")?
+}
+
+test "annotations support quoted identifiers and Unicode line spacing" {
+    let w = dv.dax_oracle.budget(100)
+    let source = "table 'O''Hare'\r\n column 'A''B' = [C]\u{1d}\tannotation\u{a0}PBI_Bridge_CaseOriginal = \"K\"\n"
+    let mappings = discover([source.clone(), source.clone()], mut w)?
+    assert mappings.get_cloned(("O'Hare", "K")) == Option.Some("A'B")
+    assert w.ticks == 10
+    let conflict = source.replace("A''B", "X")
+    assert (try discover([source.clone(), conflict], mut w)) is .Err(dv.dax_oracle.Rejected { reason: "ambiguous_case_surrogate" })
+    let bad = source.replace("\"K\"", "null")
+    assert (try discover([bad], mut w)) is .Err(dv.dax_oracle.Rejected { reason: "invalid_case_surrogate_annotation" })
+    assert (try original(r#""\ud800""#)).is_err()
+    assert (try original("\"\"")).is_err()
+}
+
+test "ready case uses discovered mapping and rejects conflicts" {
+    let item = r#"{"case_id":"ready","state":"ready","payload_sha256":null,"error":null,"visuals":[{"name":"v","data_roles":{"value":"measure:M","x":"entity:T.K"},"forecast":null,"query":null}],"metrics":["M"],"case_surrogates":[["T","K","X"]],"tmdl_files":["table T\n column X\n annotation PBI_Bridge_CaseOriginal = \"K\""]}"#
+    let result = std.json.Value.parse_bytes(run(single(item)))?.get("result")?
+    assert result.get("query_count")?.as_u64() == Option.Some(1u64)
+    let query = result.get("queries")?.at(0)?
+    assert query.get("dax")? is .Str("EVALUATE SUMMARIZE('T', 'T'[X], \"value\", [M])")
+    expect_error(single(item.replace("column X", "column Y")), "ambiguous_case_surrogate")?
+    expect_error(single(item.replace("[\"M\"]", "[null]")), "invalid_metrics")?
+}

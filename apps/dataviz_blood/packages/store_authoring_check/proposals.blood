@@ -1,0 +1,170 @@
+namespace dv.store_authoring_check
+
+priv fn proposal(seed: Seed, author: str) -> dv.store_authoring.Proposal needs { std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let operations = [region_parameter()?]
+    let candidate = dv.store_authoring.materialize_authoring_candidate(canonical("v1")?.ir, operations, [], [])?
+    dv.store_authoring.Proposal {
+        proposal_id: unique("")?,
+        doc_id: DOCUMENT_NAME,
+        tenant_id: seed.tenant.clone(),
+        project_id: seed.project.clone(),
+        base_version: 1,
+        base_checksum: seed.checksum.clone(),
+        head_checksum: seed.checksum.clone(),
+        message: "add Region parameter",
+        author: author.clone(),
+        origin: .ExternalAgent,
+        status: "pending",
+        created_at: dv.service_core.isoformat(dv.service_core.Moment.now().at),
+        semantic_ops: operations.to_vec(),
+        presentation_ops: [],
+        interaction_ops: [],
+        candidate: .Some(candidate),
+    }
+}
+
+priv fn approve(seed: Seed, saved: dv.store_authoring.Proposal, approver: str) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.approve_agent_proposal_to_draft(seed.tenant, saved.proposal_id, approver, false, false)?
+}
+
+priv fn proposal_approval_is_atomic() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let saved = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(saved)?
+    let _ = dv.store_authoring.save_agent_proposal(saved)?
+    refused(try approve(seed, saved, "human-1"), 403, "requires author")?
+    grant_editor(seed, "human-1")?
+    grant_editor(seed, "agent-1")?
+    refused(try approve(seed, saved, "agent-1"), 409, "cannot approve")?
+    let pending = dv.store_authoring.list_agent_proposals(seed.tenant, seed.project)?
+    expect(pending.len() == 1, "one proposal is listed")?
+    expect(shown(pending[0], "proposal_sha256") == "\"${saved.sha256()?}\"", "the listed digest is the proposal digest")?
+    expect(shown(pending[0], "status") == "\"pending\"" && shown(pending[0], "current") == "true", "the proposal is pending and current")?
+    expect(shown(pending[0], "message") == "\"add Region parameter\"", "the message is listed")?
+    expect(shown(pending[0], "changes") == "[{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Region\",\"title\":null}]", "the changes are listed")?
+    expect(dv.store_authoring.list_agent_proposals("foreign-tenant", seed.project)?.is_empty(), "another tenant sees nothing")?
+    let reviewed = dv.store_authoring.agent_proposal_detail(seed.tenant, seed.project, saved.proposal_id)?
+    expect(shown(reviewed, "base") != shown(reviewed, "candidate"), "the candidate differs from its base")?
+    let .Some(candidate) = saved.candidate else { fail dv.service_core.ServiceError.internal("failed: no candidate") }
+    expect(dv.semantic_authoring.values_equal(at_path(reviewed, "candidate"), candidate.payload(), .Strict), "the reviewed candidate is the proposed one")?
+    refused(try dv.store_authoring.agent_proposal_detail("foreign-tenant", seed.project, saved.proposal_id), 404, "Agent proposal")?
+    let review = dv.store_authoring.review_agent_proposal(seed.tenant, seed.project, saved.proposal_id)?
+    expect(review.author == "agent-1" && review.base_checksum == .Some(seed.checksum.clone()), "the review names its author and base")?
+    let created = approve(seed, saved, "human-1")?
+    expect(created.id == "agent-${saved.proposal_id}" && created.version_number == 2, "the approval creates the draft")?
+    let decided = dv.store_authoring.list_agent_proposals(seed.tenant, seed.project)?
+    expect(shown(decided[0], "status") == "\"approved\"" && shown(decided[0], "current") == "false", "the proposal is decided")?
+    expect(shown(decided[0], "draft_version_id") == "\"${created.id}\"", "the decision names its draft")?
+    let settled = dv.store_authoring.agent_proposal_detail(seed.tenant, seed.project, saved.proposal_id)?
+    expect(shown(settled, "candidate") == shown(reviewed, "candidate"), "the decided candidate is still readable")?
+    expect(approve(seed, saved, "human-1")?.id == created.id, "a repeated approval returns the same draft")?
+    grant_editor(seed, "human-2")?
+    refused(try approve(seed, saved, "human-2"), 409, "already decided by another principal")?
+    refused(try dv.store_authoring.approve_agent_proposal_to_draft("foreign-tenant", saved.proposal_id, "human-1", false, false), 404, "Agent proposal")?
+}
+
+priv fn proposals_reject_forged_content() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, "human-1")?
+    let saved = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(saved)?
+    let forged = saved.clone()
+    forged.author = "different-agent"
+    refused(try dv.store_authoring.save_agent_proposal(forged), 409, "different immutable content")?
+    let unbound = proposal(seed, "agent-1")?
+    unbound.base_checksum = std.text.repeat("0", 64)
+    refused(try dv.store_authoring.save_agent_proposal(unbound), 409, "not bound to the authoritative base")?
+    let mismatched = proposal(seed, "agent-1")?
+    mismatched.semantic_ops = [metric("Revenue")?]
+    refused(try dv.store_authoring.save_agent_proposal(mismatched), 409, "does not match its typed operations")?
+    let missing = proposal(seed, "agent-1")?
+    missing.base_version = 9
+    refused(try dv.store_authoring.save_agent_proposal(missing), 404, "Version")?
+    let _ = change(
+        seed.tenant,
+        "UPDATE agent_proposals SET proposal_payload=jsonb_set(proposal_payload, '{identity,message}', $$1) WHERE tenant_id=$$2 AND proposal_id=$$3",
+        [sql.text("\"tampered\""), sql.text(seed.tenant), sql.text(saved.proposal_id)],
+    )?
+    refused(try approve(seed, saved, "human-1"), 409, "tampered")?
+    refused(try dv.store_authoring.agent_proposal_detail(seed.tenant, seed.project, saved.proposal_id), 409, "tampered")?
+}
+
+priv fn unreadable_proposals_are_listed_but_not_approved() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, "human-1")?
+    let readable = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(readable)?
+    let unreadable = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(unreadable)?
+    let .Some(candidate) = unreadable.candidate else { fail dv.service_core.ServiceError.internal("failed: no candidate") }
+    let checksum = dv.store_platform.canonical_sha256(candidate.payload())?
+    let identity = dv.semantic_authoring.with_member(unreadable.identity_payload(.Some(checksum)), "presentation_ops", json("[{\"kind\":\"retired\"}]")?)
+    let changed = change(
+        seed.tenant,
+        "UPDATE agent_proposals SET proposal_payload=jsonb_set(proposal_payload, '{identity}', $$1), proposal_sha256=$$2 WHERE tenant_id=$$3 AND proposal_id=$$4",
+        [
+            dv.store_platform.json_param(identity), sql.text(dv.store_platform.canonical_sha256(identity)?),
+            sql.text(seed.tenant), sql.text(unreadable.proposal_id),
+        ],
+    )?
+    expect(changed == 1, "the stored operations become unreadable")?
+    let pending = dv.store_authoring.list_agent_proposals(seed.tenant, seed.project)?
+    expect(pending.len() == 2, "both proposals are listed")?
+    for entry in pending {
+        let broken = shown(entry, "proposal_id") == "\"${unreadable.proposal_id}\""
+        expect(shown(entry, "high_cost") == (if broken { "true" } else { "false" }), "only the unreadable proposal is high cost")?
+    }
+    for confirmed in [false, true] {
+        refused(
+            try dv.store_authoring.approve_agent_proposal_to_draft(seed.tenant, unreadable.proposal_id, "human-1", confirmed, confirmed),
+            409, "Stored proposal operations are invalid.",
+        )?
+    }
+    for entry in dv.store_authoring.list_agent_proposals(seed.tenant, seed.project)? {
+        expect(shown(entry, "status") == "\"pending\"", "a refused proposal stays pending")?
+    }
+}
+
+priv fn stale_and_rejected_proposals_are_not_approved() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let saved = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(saved)?
+    let rejected = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(rejected)?
+    let digest = rejected.sha256()?
+    refused(try dv.store_authoring.reject_agent_proposal(seed.tenant, seed.project, rejected.proposal_id, "stranger", digest), 403, "requires author")?
+    refused(try dv.store_authoring.reject_agent_proposal(seed.tenant, seed.project, rejected.proposal_id, EDITOR, "0"), 409, "La propuesta cambió después de la revisión.")?
+    expect(dv.store_authoring.reject_agent_proposal(seed.tenant, seed.project, rejected.proposal_id, EDITOR, digest)?.status == "rejected", "the proposal is rejected")?
+    expect(dv.store_authoring.reject_agent_proposal(seed.tenant, seed.project, rejected.proposal_id, EDITOR, digest)?.status == "rejected", "a repeated rejection is accepted")?
+    grant_editor(seed, "human-2")?
+    refused(try dv.store_authoring.reject_agent_proposal(seed.tenant, seed.project, rejected.proposal_id, "human-2", digest), 409, "La propuesta ya fue decidida.")?
+    refused(try approve(seed, rejected, EDITOR), 409, "no longer pending")?
+    let _ = apply(seed, request(seed, "meanwhile", [metric("Revenue")?]))?
+    refused(try approve(seed, saved, EDITOR), 409, "base version is stale")?
+    refused(try dv.store_authoring.save_agent_proposal(proposal(seed, "agent-1")?), 409, "stale project head")?
+}
+
+priv fn authoring_settles_the_applied_proposal() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let saved = proposal(seed, "agent-1")?
+    let _ = dv.store_authoring.save_agent_proposal(saved)?
+    let wanted = request(seed, "applied", saved.semantic_ops)
+    wanted.applied_proposal_id = .Some(saved.proposal_id.clone())
+    refused(try apply(seed, wanted), 403, "apply_authoring")?
+    grant(seed, EDITOR, dv.store_platform.APPLY_AUTHORING_PERMISSION)?
+    let unknown = wanted.clone()
+    unknown.applied_proposal_id = .Some("missing")
+    refused(try apply(seed, unknown), 404, "Agent proposal")?
+    let draft = apply(seed, wanted)?
+    expect(apply(seed, wanted)?.id == draft.id, "a repeated application returns the same draft")?
+    let decided = read_text(
+        seed.tenant, "SELECT status || ' ' || decided_by || ' ' || draft_version_id FROM agent_proposals WHERE tenant_id=$$1 AND proposal_id=$$2",
+        [sql.text(seed.tenant), sql.text(saved.proposal_id)],
+    )?
+    expect(decided == "approved $EDITOR ${draft.id}", "the proposal is settled by the draft")?
+    let again = wanted.clone()
+    again.idempotency_key = "applied-again"
+    refused(try apply(seed, again), 409, "already been decided")?
+}

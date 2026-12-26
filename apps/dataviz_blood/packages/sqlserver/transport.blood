@@ -1,0 +1,214 @@
+namespace dv.sqlserver
+
+priv fn remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout }
+    deadline - now
+}
+
+priv fn ready(fd: std.os.Fd, write: bool, deadline: u64, cancelled: || -> bool)
+    needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let poll = std.sys.Poll.open() catch { _ => fail .Protocol }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let interest = std.sys.Interest.of(if write { .Writable } else { .Readable })
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, interest) catch { _ => fail .Protocol }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let left = remaining(deadline)?
+        let waited = std.sys.Poll.wait(mut poll, mut events, .Some(std.num.min<u64>(left, 100000000))) catch { _ => fail .Protocol }
+        if waited != 0 { return }
+        if cancelled() { fail .Cancelled }
+    }
+}
+
+priv fn never() -> bool { false }
+
+priv fn write_all(fd: std.os.Fd, bytes: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let _ = remaining(deadline)?
+        let n = std.sys.Net.send_from(fd, bytes, pos) catch {
+            problem => {
+                if problem.kind != .WouldBlock { fail .Protocol }
+                ready(fd, true, deadline, never)?
+                continue
+            }
+        }
+        if n == 0 { fail .Protocol }
+        pos += n
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut bytes: std.bytes.Bytes, size: u64, deadline: u64, cancelled: || -> bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let _ = remaining(deadline)?
+        let n = std.sys.Net.recv_upto(fd, mut bytes, size) catch {
+            problem => {
+                if problem.kind != .WouldBlock { fail .Protocol }
+                ready(fd, false, deadline, cancelled)?
+                continue
+            }
+        }
+        if n == 0 { fail .Protocol }
+        return
+    }
+}
+
+priv fn prelogin_read(fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let header = std.bytes.Bytes.new()
+    while header.len() < 8 {
+        let left = 8 - header.len()
+        receive(fd, mut header, left, deadline, never)?
+    }
+    let h = header.view_of()
+    let size = big_pair(h, 2)
+    if (h[0] != 4 && h[0] != 18) || h[1] > 1 || size <= 8 || size > 32767 || rx.len() + size > 1048576 { fail .Protocol }
+    let target = rx.len() + size - 8
+    while rx.len() < target {
+        let left = target - rx.len()
+        receive(fd, mut rx, left, deadline, never)?
+    }
+    h[1] == 1
+}
+
+priv fn handshake_write(fd: std.os.Fd, bytes: [u8], deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pos: u64 = 0
+    let id: u8 = 1
+    while pos < bytes.len() {
+        let end = std.num.min<u64>(pos + PACKET_SIZE - 8, bytes.len())
+        write_all(fd, packet(18, id, end == bytes.len(), bytes[pos..end]), deadline)?
+        pos = end
+        id = id.wrapping_add(1)
+    }
+}
+
+priv fn secure(fd: std.os.Fd, server: Server, deadline: u64) -> dv.openssl.Session
+    needs { Host } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail .Protocol }
+    write_all(fd, prelogin(), deadline)?
+    let rx = std.bytes.Bytes.new()
+    loop { if prelogin_read(fd, mut rx, deadline)? { break } }
+    encryption_required(rx)?
+    rx.clear()
+    let tx = std.bytes.Bytes.new()
+    let session = dv.openssl.client(server.host, server.verify) catch { _ => fail .Protocol }
+    errdefer session.close()
+    let total: u64 = 0
+    loop {
+        let _ = remaining(deadline)?
+        let complete = session.step(rx, mut tx) catch { _ => fail .Protocol }
+        handshake_write(fd, tx, deadline)?
+        if complete { break }
+        tx.clear()
+        rx.clear()
+        let _ = prelogin_read(fd, mut rx, deadline)?
+        total += rx.len()
+        if total > 1048576 { fail .Protocol }
+    }
+    session
+}
+
+pub struct Connection {
+    priv fd: std.os.Fd
+    priv session: dv.openssl.Session
+    priv rx: std.bytes.Bytes
+    priv plain: std.bytes.Bytes
+    priv start: u64 = 0
+    priv packet_size: u64 = PACKET_SIZE
+    priv transaction: u64 = 0
+    priv payload: std.bytes.Bytes
+    priv offset: u64 = 0
+    priv fields: Vec<Column> = []
+    priv result_sets: u64 = 0
+    priv eom: bool = false
+    priv final_done: bool = false
+    priv acknowledged: bool = false
+    priv deadline: u64
+    priv limit: u64 = 16777216
+}
+
+pub fn Connection.close(move conn: Connection) needs { std.sys.Net, dv.openssl.Sys } {
+    let Connection { fd, session, .. } = move conn
+    session.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn send_message(mut conn: Connection, kind: u8, bytes: [u8])
+    needs { Io } fails { Error } {
+    let pos: u64 = 0
+    let id: u8 = 1
+    loop {
+        let end = std.num.min<u64>(pos + conn.packet_size - 8, bytes.len())
+        let frame = packet(kind, id, end == bytes.len(), bytes[pos..end])
+        let tx = std.bytes.Bytes.new()
+        let result = try conn.session.send(frame, mut tx)
+        frame.zeroize()
+        if result.is_err() { fail .Protocol }
+        write_all(conn.fd, tx, conn.deadline)?
+        if end == bytes.len() { break }
+        pos = end
+        id = id.wrapping_add(1)
+    }
+}
+
+pub fn Connection.attention(mut conn: Connection) needs { Io } {
+    conn.deadline = std.u64.saturating_add(std.sys.Clock.now(), 100000000)
+    send_message(mut conn, 6, "") ?? ()
+}
+
+priv fn compact(mut bytes: std.bytes.Bytes, mut start: u64) {
+    if start == 0 { return }
+    if start == bytes.len() { bytes.clear() }
+    else {
+        let fresh = std.bytes.Bytes.new()
+        fresh.push_bytes(bytes.view_of()[start..])
+        bytes = fresh
+    }
+    start = 0
+}
+
+priv fn plaintext(mut conn: Connection, need: u64, cancelled: || -> bool)
+    needs { Io } fails { Error } {
+    if conn.plain.len() - conn.start >= need { return }
+    compact(mut conn.plain, mut conn.start)
+    let tx = std.bytes.Bytes.new()
+    while conn.plain.len() < need {
+        let opened = conn.session.receive(conn.rx, mut conn.plain, mut tx) catch { _ => fail .Protocol }
+        conn.rx.clear()
+        if !tx.is_empty() {
+            write_all(conn.fd, tx, conn.deadline)?
+            tx.clear()
+        }
+        if !opened { receive(conn.fd, mut conn.rx, 32768, conn.deadline, cancelled)? }
+    }
+}
+
+priv fn next_packet(mut conn: Connection, cancelled: || -> bool)
+    needs { Io } fails { Error } {
+    if conn.eom { fail .Protocol }
+    plaintext(mut conn, 8, cancelled)?
+    let size = big_pair(conn.plain.view_of(), conn.start + 2)
+    if size < 8 || size > 32767 || conn.plain.view_of()[conn.start] != 4 { fail .Protocol }
+    let flags = conn.plain.view_of()[conn.start + 1]
+    if (flags & 0xfe) != 0 || (size == 8 && flags == 0) { fail .Protocol }
+    plaintext(mut conn, size, cancelled)?
+    conn.payload.push_bytes(conn.plain.view_of()[conn.start + 8..conn.start + size])
+    conn.start += size
+    conn.eom = (flags & 1) != 0
+}
+
+priv fn open_session(server: Server, expires: u64) -> Connection
+    needs { Host } fails { Error } {
+    let fd = std.sys.Net.connect(server.address, .Some(std.os.Timespec { sec: 20, nsec: 0 })) catch { _ => fail .Protocol }
+    let session = secure(fd, server, expires) catch {
+        problem => {
+            std.sys.Net.close_quiet(move fd)
+            fail problem
+        }
+    }
+    Connection { fd, session, rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new(), deadline: expires }
+}

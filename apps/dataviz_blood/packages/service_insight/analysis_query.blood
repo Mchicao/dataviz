@@ -1,0 +1,250 @@
+namespace dv.service_insight
+
+pub const ALLOWED_QUERY_OPS: [str; 18] = [
+    "eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "between", "contains", "not_contains", "starts_with", "not_starts_with", "ends_with",
+    "not_ends_with", "is_null", "is_not_null", "relative_date",
+]
+
+pub struct QueryExpression {
+    pub kind: str
+    pub value: std.json.Value = .Null
+    pub data_type: str = "unknown"
+    pub name: str = ""
+    pub entity: str = ""
+    pub op: str = ""
+    pub distinct: bool = false
+    pub children: Vec<QueryExpression> = []
+}
+
+pub struct QueryPredicate {
+    pub op: str
+    pub expression: QueryExpression
+    pub values: Vec<std.json.Value>
+    pub context: bool = false
+}
+
+pub struct QuerySelectItem {
+    pub expression: QueryExpression
+    pub alias: str
+}
+
+pub struct QuerySortKey {
+    pub expression: QueryExpression
+    pub direction: str
+}
+
+pub struct QuerySpec {
+    pub from_datasource: str
+    pub select: Vec<QuerySelectItem> = []
+    pub filters: Vec<QueryPredicate> = []
+    pub group_by: Vec<QueryExpression> = []
+    pub sort_by: Vec<QuerySortKey> = []
+    pub limit: Option<u64> = .None
+    pub parameters: std.json.Value
+    pub selections: Vec<QueryPredicate> = []
+    pub offset: Option<u64> = .None
+    pub omit_blank_rows: bool = false
+    pub blanks_as_zero: bool = false
+}
+
+pub fn QueryExpression.field_ref(entity: str, name: str) -> QueryExpression {
+    QueryExpression { kind: "field_ref", name: name.clone(), entity: entity.clone() }
+}
+
+pub fn QueryExpression.to_value(expression: QueryExpression) -> std.json.Value {
+    let out = Record.new()
+    out.put("kind", text_value(expression.kind))
+    out.put("value", expression.value.clone())
+    out.put("data_type", text_value(expression.data_type))
+    out.put("name", text_value(expression.name))
+    out.put("entity", text_value(expression.entity))
+    out.put("op", text_value(expression.op))
+    out.put("distinct", flag_value(expression.distinct))
+    out.put("children", list_value([child.to_value() for child in expression.children]))
+    out.finish()
+}
+
+pub fn QueryExpression.without_nonliteral_value(expression: QueryExpression) -> std.json.Value {
+    let out = Record.new()
+    out.put("kind", text_value(expression.kind))
+    out.put("name", text_value(expression.name))
+    out.put("entity", text_value(expression.entity))
+    out.put("op", text_value(expression.op))
+    out.put("value", if expression.kind == "literal" { expression.value.clone() } else { .Null })
+    out.put("children", list_value([child.without_nonliteral_value() for child in expression.children]))
+    out.finish()
+}
+
+priv fn expression_from(value: std.json.Value) -> QueryExpression fails { Shape } {
+    let out = QueryExpression { kind: "" }
+    each_member(value, "QueryExpression", ["kind", "?value", "?data_type", "?name", "?entity", "?op", "?distinct", "?children"], true, { index, entry =>
+        match index {
+            0 => out.kind = string_from(entry)?,
+            1 => out.value = entry.clone(),
+            2 => out.data_type = string_from(entry)?,
+            3 => out.name = string_from(entry)?,
+            4 => out.entity = string_from(entry)?,
+            5 => out.op = string_from(entry)?,
+            6 => out.distinct = flag_from(entry)?,
+            _ => out.children = expressions_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn expressions_from(value: std.json.Value) -> Vec<QueryExpression> fails { Shape } {
+    let out: Vec<QueryExpression> = []
+    for entry in list_from(value)? { out.push(expression_from(entry)?) }
+    out
+}
+
+priv fn predicate_from(value: std.json.Value) -> QueryPredicate fails { Shape } {
+    let out = QueryPredicate { op: "", expression: QueryExpression { kind: "" }, values: [] }
+    each_member(value, "QueryPredicate", ["op", "expression", "?values", "?context"], true, { index, entry =>
+        match index {
+            0 => out.op = string_from(entry)?,
+            1 => out.expression = expression_from(entry)?,
+            2 => out.values = list_from(entry)?,
+            _ => out.context = flag_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn predicates_from(value: std.json.Value) -> Vec<QueryPredicate> fails { Shape } {
+    let out: Vec<QueryPredicate> = []
+    for entry in list_from(value)? { out.push(predicate_from(entry)?) }
+    out
+}
+
+priv fn select_items_from(value: std.json.Value) -> Vec<QuerySelectItem> fails { Shape } {
+    let out: Vec<QuerySelectItem> = []
+    for item in list_from(value)? {
+        let found = QuerySelectItem { expression: QueryExpression { kind: "" }, alias: "" }
+        each_member(item, "QuerySelectItem", ["expression", "?alias"], true, { index, entry =>
+            if index == 0 { found.expression = expression_from(entry)? } else { found.alias = string_from(entry)? }
+        })?
+        out.push(move found)
+    }
+    out
+}
+
+priv fn sort_keys_from(value: std.json.Value) -> Vec<QuerySortKey> fails { Shape } {
+    let out: Vec<QuerySortKey> = []
+    for item in list_from(value)? {
+        let found = QuerySortKey { expression: QueryExpression { kind: "" }, direction: "asc" }
+        each_member(item, "QuerySortKey", ["expression", "?direction"], true, { index, entry =>
+            if index == 0 { found.expression = expression_from(entry)? } else { found.direction = string_from(entry)? }
+        })?
+        out.push(move found)
+    }
+    out
+}
+
+priv fn sorted_members(value: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    for key in sorted_set(keys_of(value)) { out.put(key, member(value, key)) }
+    out.finish()
+}
+
+priv fn spec_from(value: std.json.Value) -> QuerySpec fails { Shape } {
+    let out = QuerySpec { from_datasource: "", parameters: empty_object() }
+    let known: [str; 11] = ["from_datasource", "?select", "?filters", "?group_by", "?sort_by", "?limit", "?parameters", "?selections", "?offset", "?omit_blank_rows", "?blanks_as_zero"]
+    each_member(value, "QuerySpec", known, true, { index, entry =>
+        match index {
+            0 => out.from_datasource = string_from(entry)?,
+            1 => out.select = select_items_from(entry)?,
+            2 => out.filters = predicates_from(entry)?,
+            3 => out.group_by = expressions_from(entry)?,
+            4 => out.sort_by = sort_keys_from(entry)?,
+            5 => out.limit = optional_count_from(entry)?,
+            6 => out.parameters = sorted_members(object_from(entry)?),
+            7 => out.selections = predicates_from(entry)?,
+            8 => out.offset = optional_count_from(entry)?,
+            9 => out.omit_blank_rows = flag_from(entry)?,
+            _ => out.blanks_as_zero = flag_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub fn QuerySpec.from_value(value: std.json.Value) -> QuerySpec fails { dv.service_core.ServiceError } {
+    let spec = spec_from(value) catch { Shape { message } => fail bad_request("Invalid QuerySpec: $message") }
+    spec.validate()?
+    spec
+}
+
+pub fn QueryPredicate.validate(predicate: QueryPredicate) fails { dv.service_core.ServiceError } {
+    if index_of(ALLOWED_QUERY_OPS, predicate.op).is_none() { fail bad_request("filter op is not allowed: ${dv.json.debug_quoted(predicate.op)}") }
+    let count = predicate.values.len()
+    let valid = match predicate.op {
+        "is_null" | "is_not_null" => count == 0,
+        "in" | "not_in" => count >= 1,
+        "between" => count == 2,
+        "relative_date" => count == 4,
+        _ => count == 1,
+    }
+    if !valid { fail bad_request("Invalid predicate value count for op '${predicate.op}'") }
+}
+
+pub fn QuerySpec.validate(spec: QuerySpec) fails { dv.service_core.ServiceError } {
+    if spec.from_datasource.is_empty() { fail bad_request("from_datasource is required") }
+    for predicate in spec.filters { predicate.validate()? }
+    for predicate in spec.selections { predicate.validate()? }
+    for sort in spec.sort_by {
+        if sort.direction != "asc" && sort.direction != "desc" { fail bad_request("direction must be asc or desc, got ${dv.json.debug_quoted(sort.direction)}") }
+    }
+}
+
+priv fn predicates_value(predicates: Vec<QueryPredicate>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for predicate in predicates {
+        let entry = Record.new()
+        entry.put("op", text_value(predicate.op))
+        entry.put("expression", predicate.expression.to_value())
+        entry.put("values", list_value(predicate.values.clone()))
+        if predicate.context { entry.put("context", flag_value(true)) }
+        out.push(entry.finish())
+    }
+    list_value(move out)
+}
+
+priv fn selects_value(items: Vec<QuerySelectItem>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        let entry = Record.new()
+        entry.put("expression", item.expression.to_value())
+        entry.put("alias", text_value(item.alias))
+        out.push(entry.finish())
+    }
+    list_value(move out)
+}
+
+priv fn sorts_value(items: Vec<QuerySortKey>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        let entry = Record.new()
+        entry.put("expression", item.expression.to_value())
+        entry.put("direction", text_value(item.direction))
+        out.push(entry.finish())
+    }
+    list_value(move out)
+}
+
+priv fn optional_count(value: Option<u64>) -> std.json.Value { if value is .Some(found) { count_value(found) } else { .Null } }
+
+pub fn QuerySpec.to_value(spec: QuerySpec) -> std.json.Value {
+    let out = Record.new()
+    out.put("from_datasource", text_value(spec.from_datasource))
+    out.put("select", selects_value(spec.select))
+    out.put("filters", predicates_value(spec.filters))
+    out.put("group_by", list_value([entry.to_value() for entry in spec.group_by]))
+    out.put("sort_by", sorts_value(spec.sort_by))
+    out.put("limit", optional_count(spec.limit))
+    out.put("parameters", spec.parameters.clone())
+    out.put("selections", predicates_value(spec.selections))
+    if spec.offset is .Some(offset) { out.put("offset", count_value(offset)) }
+    if spec.omit_blank_rows { out.put("omit_blank_rows", flag_value(true)) }
+    if spec.blanks_as_zero { out.put("blanks_as_zero", flag_value(true)) }
+    out.finish()
+}

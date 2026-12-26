@@ -1,0 +1,175 @@
+namespace dv.service_authoring
+
+pub fn caller_identity_fields() -> Vec<str> {
+    [
+        "tenant_id", "organization_id", "actor", "author", "approver", "approver_id", "role", "roles", "scope", "scopes",
+        "capability", "capabilities",
+    ]
+}
+
+pub fn server_derived_fields() -> Vec<str> {
+    [
+        "render_unit_budget", "query_cell_budget", "cost_report", "estimated_query_cells", "estimated_render_units",
+        "requires_user_confirmation", "acknowledge_high_cost", "acknowledgement", "acknowledgment", "confirm_high_cost",
+    ]
+}
+
+priv fn is_server_derived(key: str) -> bool {
+    match key {
+        "render_unit_budget" | "query_cell_budget" | "cost_report" | "estimated_query_cells" | "estimated_render_units"
+        | "requires_user_confirmation" | "acknowledge_high_cost" | "acknowledgement" | "acknowledgment" | "confirm_high_cost" => true,
+        _ => false,
+    }
+}
+
+priv fn is_carrier(key: str) -> bool {
+    match key {
+        "raw_sql" | "sql" | "query" | "native_query" | "raw_query" | "python_code" | "script" | "secret" | "password" | "token"
+        | "api_key" | "access_token" | "refresh_token" | "connection_string" | "dsn" | "credentials" => true,
+        _ => false,
+    }
+}
+
+priv fn is_output_secret(key: str) -> bool {
+    match key {
+        "secret" | "password" | "api_key" | "access_token" | "refresh_token" | "connection_string" | "secret_access_key"
+        | "session_token" | "credentials" => true,
+        _ => false,
+    }
+}
+
+priv fn assignment_names() -> Vec<str> {
+    [
+        "password", "passwd", "pwd", "secret", "token", "api_key", "api-key", "apikey", "access_token", "access-token",
+        "accesstoken", "refresh_token", "refresh-token", "refreshtoken", "connection_string", "connection-string",
+        "connectionstring",
+    ]
+}
+
+pub fn reject_reserved_top_level_keys(args: std.json.Value) fails { dv.service_core.ServiceError } {
+    let .Object { keys, .. } = args else { fail invalid() }
+    let identity = caller_identity_fields()
+    for i in 0..keys.len() {
+        if identity.contains(keys.get(i)) {
+            fail error("Caller-supplied identity or capability fields are not accepted.", 400, "MCP_IDENTITY_SPOOF_REJECTED")
+        }
+    }
+    for i in 0..keys.len() {
+        if is_server_derived(dv.pycompat.casefold(keys.get(i))) { fail server_derived() }
+    }
+}
+
+priv fn folded_char(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    match c {
+        0x130 | 0x131 => 'i',
+        0x17F => 's',
+        0x212A => 'k',
+        _ => c,
+    }
+}
+
+priv fn folded_chars(content: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in content.chars() { out.push(folded_char(c)) }
+    out
+}
+
+priv fn matches_at(chars: [u32], at: u64, wanted: str) -> bool {
+    if at + wanted.len() > chars.len() { return false }
+    for i in 0..wanted.len() {
+        if chars[at + i] != wanted.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+priv fn ends_with_name(chars: [u32], end: u64, name: str) -> bool {
+    if name.len() > end || !matches_at(chars, end - name.len(), name) { return false }
+    if name.len() == end { return true }
+    let before = chars[end - name.len() - 1]
+    before != '_' && !dv.pycompat.is_alnum(before)
+}
+
+priv fn has_assignment(chars: [u32]) -> bool {
+    let last = chars.len()
+    while last > 0 && dv.pycompat.is_space(chars[last - 1]) { last -= 1 }
+    let names = assignment_names()
+    for i in 0..chars.len() {
+        if chars[i] != ':' && chars[i] != '=' { continue }
+        if i + 1 >= last { return false }
+        let end = i
+        while end > 0 && dv.pycompat.is_space(chars[end - 1]) { end -= 1 }
+        for name in names {
+            if ends_with_name(chars, end, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_userinfo(chars: [u32]) -> bool {
+    for i in 0..chars.len() {
+        if !matches_at(chars, i, "://") { continue }
+        let start = i + 3
+        let colon = false
+        for at in start..chars.len() {
+            let c = chars[at]
+            if c == '@' {
+                if colon { return true }
+                break
+            }
+            if c == '/' || dv.pycompat.is_space(c) { break }
+            if c == ':' && at > start && at + 1 < chars.len() && chars[at + 1] != '@' { colon = true }
+        }
+    }
+    false
+}
+
+priv fn has_private_key(chars: [u32]) -> bool {
+    let marker = "-----begin "
+    let label = " private key"
+    for i in 0..chars.len() {
+        if !matches_at(chars, i, marker) { continue }
+        let start = i + marker.len()
+        let end = start
+        while end < chars.len() && chars[end] != '-' { end += 1 }
+        if matches_at(chars, end, "-----") && end - start > label.len() && matches_at(chars, end - label.len(), label) { return true }
+    }
+    false
+}
+
+pub fn contains_sensitive_text(content: str) -> bool {
+    if !content.contains(":") && !content.contains("=") && !content.contains("-----") { return false }
+    let chars = folded_chars(content)
+    has_userinfo(chars) || has_assignment(chars) || has_private_key(chars)
+}
+
+priv fn scan(value: std.json.Value, output: bool) fails { dv.service_core.ServiceError } {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = dv.pycompat.casefold(keys.get(i))
+                if output {
+                    if is_output_secret(key) { fail blocked() }
+                } else {
+                    if is_server_derived(key) { fail server_derived() }
+                    if is_carrier(key) { fail invalid() }
+                }
+                scan(values.get(i), output)?
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { scan(items.get(i), output)? }
+        }
+        .Str { value: content } => {
+            if contains_sensitive_text(content) { fail if output { blocked() } else { invalid() } }
+        }
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) && finite(number.text).is_none() { fail invalid() }
+        }
+        .Null | .Bool { .. } => (),
+    }
+}
+
+pub fn scan_forbidden_carriers(value: std.json.Value) fails { dv.service_core.ServiceError } { scan(value, false)? }
+
+pub fn assert_output_safe(value: std.json.Value) fails { dv.service_core.ServiceError } { scan(value, true)? }

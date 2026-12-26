@@ -1,7 +1,7 @@
 
-export const INTERACTION_IR_SCHEMA_VERSION = '1.1.0';
+import type { SelectionMode } from '../runtime/types';
 
-export type SelectionMode = 'single' | 'multi' | 'range' | 'literal_list';
+export const INTERACTION_IR_SCHEMA_VERSION = '1.1.0';
 
 export type FilterOperator =
   | 'equals'
@@ -10,6 +10,8 @@ export type FilterOperator =
   | 'not_in'
   | 'greater_than'
   | 'less_than'
+  | 'greater_than_or_equals'
+  | 'less_than_or_equals'
   | 'between'
   | 'is_not_null'
   | 'relative_date'
@@ -21,7 +23,7 @@ export type FilterOperator =
   | 'not_ends_with'
   | 'top_n';
 
-export type FilterScope = 'visual' | 'page' | 'workbook';
+type FilterScope = 'visual' | 'page' | 'workbook';
 
 export function validateInteractionValues(operator: unknown, values: unknown = []): void {
   if (operator === 'is_not_null' && (!Array.isArray(values) || values.length !== 0)) {
@@ -40,18 +42,18 @@ export function validateInteractionValues(operator: unknown, values: unknown = [
   }
 }
 
-export type CrossFilterBehavior = 'filter' | 'highlight' | 'none';
+type CrossFilterBehavior = 'filter' | 'highlight' | 'none';
 
 export type TooltipKind = 'default' | 'custom_fields' | 'report_page';
 
-export type NavigationKind =
+type NavigationKind =
   | 'page_nav'
   | 'url_nav'
   | 'back'
   | 'bookmark'
   | 'clear_filters';
 
-export interface SelectionContract {
+interface SelectionContract {
   selection_id: string;
   source_visual_id: string;
   target_field: string;
@@ -72,7 +74,7 @@ export interface FilterCondition {
   is_interactive_slicer?: boolean;
 }
 
-export interface CrossFilterRule {
+interface CrossFilterRule {
   rule_id: string;
   source_visual_id: string;
   target_visual_ids?: string[];
@@ -129,6 +131,7 @@ export interface InteractionIR {
 export interface ActiveSelection {
   selection_id: string;
   source_visual_id: string;
+  target_entity?: string;
   target_field: string;
   mode: SelectionMode;
   selected_values: unknown[];
@@ -145,20 +148,12 @@ export interface ActiveDrill {
   drill_through_page_id: string | null;
 }
 
-export interface ActiveTooltip {
+interface ActiveTooltip {
   tooltip_id: string;
   source_visual_id: string;
   kind: TooltipKind;
   fields: string[];
   target_page_id: string | null;
-  dataPoint?: Record<string, unknown>;
-}
-
-export interface QueryAllowlistPolicy {
-  allowedFields?: string[];
-  allowedOperators?: FilterOperator[];
-  allowedDatasources?: string[];
-  deniedFields?: string[];
 }
 
 export interface AllowlistedQueryPredicate {
@@ -166,7 +161,7 @@ export interface AllowlistedQueryPredicate {
   entity?: string;
   operator: FilterOperator;
   values: unknown[];
-  source: 'filter' | 'cross_filter' | 'drill';
+  source: 'filter' | 'cross_filter';
 }
 
 export interface InteractionState {

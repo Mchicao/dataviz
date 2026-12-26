@@ -1,0 +1,181 @@
+namespace dv.powerbi_ir_compiler
+
+priv fn cardinality_of(node: AstNode, tables: Tables) -> Option<str> fails { Fail } {
+    let .Some(value) = node.attrs.get_view("cardinality") else { return .Some("many_to_one") }
+    let .Some(text) = value.as_str() else { return .None }
+    if text.is_empty() { return .Some("many_to_one") }
+    let name = lower(tables, dv.pycompat.strip(text))?.replace("_", "")
+    if name == "onetoone" { return .Some("one_to_one") }
+    if name == "onetomany" { return .Some("one_to_many") }
+    if name == "manytoone" { return .Some("many_to_one") }
+    if name == "manytomany" { return .Some("many_to_many") }
+    .None
+}
+
+priv fn cross_filter_of(node: AstNode, tables: Tables) -> str fails { Fail } {
+    if lower(tables, attr_text(node, "cross_filter"))?.contains("both") { "both" } else { "single" }
+}
+
+priv fn relationship_columns(node: AstNode, key: str) -> Vec<str> fails { Fail } {
+    let .Some(value) = node.attrs.get_view(key) else { return [] }
+    match value {
+        .Str { value: text } => [text.clone()],
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(py_str(items.get(i))?) }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => fail rejected("unsupported_relationship_columns"),
+    }
+}
+
+priv fn joins_date_part(node: AstNode, label: str) -> bool fails { Fail } {
+    let .Some(value) = node.attrs.get_view("join_key_mode") else { return false }
+    let mode = value.as_str() ?? ""
+    if mode == "exact" { return false }
+    if mode == "date_part" { return true }
+    fail value_error("relationship $label: unsupported join_key_mode")
+}
+
+priv fn compile_relationship(
+    node: AstNode,
+    entity_names: std.BTreeSet<str>,
+    tables: Tables,
+    mut notes: Vec<str>,
+) -> Option<RelationshipOut> fails { Fail } {
+    let label = repr(tables, node.name)
+    let from_entity = attr_text(node, "from_table")
+    let to_entity = attr_text(node, "to_table")
+    let from_fields = relationship_columns(node, "from_columns")?
+    let to_fields = relationship_columns(node, "to_columns")?
+    let date_part = joins_date_part(node, label)?
+    if from_entity.is_empty() || to_entity.is_empty() || from_fields.is_empty() || to_fields.is_empty()
+        || !entity_names.contains(from_entity) || !entity_names.contains(to_entity) {
+        if date_part { fail value_error("relationship $label: date_part endpoints are unresolved") }
+        notes.push("relationship $label: endpoints not in known entities, skipped")
+        return .None
+    }
+    let .Some(cardinality) = cardinality_of(node, tables)? else {
+        if date_part { fail value_error("relationship $label: date_part cardinality unsupported") }
+        notes.push("relationship $label: unsupported cardinality, skipped")
+        return .None
+    }
+    if node.name.is_empty() { fail value_error("Relationship.name is required") }
+    if from_fields.len() != to_fields.len() {
+        fail value_error("relationship $label: from_fields/to_fields length mismatch")
+    }
+    let cross_filter = cross_filter_of(node, tables)?
+    let active = node.attrs.get_view("is_active").is_none() || attr_truthy(node, "is_active")
+    if date_part && from_fields.len() != 1 {
+        fail value_error("relationship $label: date_part requires a single key pair")
+    }
+    .Some(RelationshipOut {
+        name: node.name.clone(), from_entity, from_fields, to_entity, to_fields, cardinality, cross_filter, active, date_part,
+    })
+}
+
+priv fn compile_relationships(
+    request: Request,
+    entity_names: std.BTreeSet<str>,
+    mut notes: Vec<str>,
+    mut work: Work,
+) -> Vec<RelationshipOut> fails { Fail } {
+    let out: Vec<RelationshipOut> = []
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if node.kind != "relationship" || node.origin_tag != "relationship" { continue }
+        match move compile_relationship(node, entity_names, request.tables, mut notes)? {
+            .Some(relationship) => out.push(move relationship),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn is_integer_text(text: str) -> bool {
+    if is_float_text(text) { return false }
+    let signed: Option<i64> = try std.num.parse_i64(text)
+    let unsigned: Option<u64> = try std.num.parse_u64(text)
+    signed.is_some() || unsigned.is_some()
+}
+
+priv fn py_type(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value: number } => if is_integer_text(number.text) { "int" } else { "float" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { !value.is_array() && !value.is_object() }
+
+priv fn require_scalars(items: buf<std.json.Value>, rule: str) fails { Fail } {
+    for i in 0..items.len() {
+        if !is_scalar(items.get(i)) { fail value_error("$rule, got ${py_type(items.get(i))}") }
+    }
+}
+
+priv fn check_default(value: std.json.Value, is_set: bool) fails { Fail } {
+    if is_set {
+        if value.is_null() { return }
+        let .List { items } = value else {
+            fail value_error("set Parameter.default_value must be a tuple of scalars or None, got ${py_type(value)}")
+        }
+        require_scalars(items, "set Parameter.default_value items must be scalars (bool, int, float, str)")?
+        return
+    }
+    if value.is_array() {
+        fail value_error("ordinary Parameter.default_value must be a scalar or None, not a sequence; set parameters must declare is_set=True")
+    }
+    if !is_scalar(value) {
+        fail value_error("Parameter.default_value must be a scalar (bool, int, float, str) or None, got ${py_type(value)}")
+    }
+}
+
+priv fn neutral_parameter(node: AstNode) -> ParameterOut fails { Fail } {
+    let data_type = data_type_name(attr_py_str(node, "data_type")?)
+    let is_set = attr_truthy(node, "is_set")
+    let default_value: std.json.Value = .Null
+    if node.attrs.get_view("default_value") is .Some(given) { default_value = given.to_owned() }
+    check_default(default_value, is_set)?
+    let allowed_values = empty_list()
+    if node.attrs.get_view("allowed_values") is .Some(given) {
+        let .List { items } = given else { fail rejected("unsupported_parameter_allowed_values") }
+        require_scalars(items, "Parameter.allowed_values must contain scalars (bool, int, float, str)")?
+        allowed_values = given.to_owned()
+    }
+    let description = attr_py_str(node, "description")?
+    ParameterOut { name: node.name.clone(), data_type, is_set, default_value, allowed_values, description }
+}
+
+priv fn raw_parameter(node: AstNode) -> ParameterOut fails { Fail } {
+    let description = if attr_truthy(node, "expression") {
+        "[raw expression] ${attr_py_str(node, "expression")?}"
+    } else {
+        ""
+    }
+    ParameterOut {
+        name: node.name.clone(), data_type: "unknown", is_set: false, default_value: .Null, allowed_values: empty_list(), description,
+    }
+}
+
+priv fn compile_parameters(request: Request, mut notes: Vec<str>, mut work: Work) -> Vec<ParameterOut> fails { Fail } {
+    let out: Vec<ParameterOut> = []
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if node.kind != "parameter" { continue }
+        let kind = lower(request.tables, attr_py_str(node, "kind")?)?
+        if !kind.is_empty() && kind != "parameter" {
+            notes.push("expression ${repr(request.tables, node.name)}: kind=${repr(request.tables, kind)} not a parameter; skipped")
+            continue
+        }
+        if node.name.is_empty() { fail value_error("Parameter.name is required") }
+        out.push(if node.origin_tag == "neutral_parameter" { neutral_parameter(node)? } else { raw_parameter(node)? })
+    }
+    out
+}

@@ -1,0 +1,334 @@
+namespace dv.render_plan
+
+priv const MAX_OUTPUT_ESTIMATE: u64 = 4294967296
+priv const MAX_WORK_ESTIMATE: u64 = 200000000
+priv const MAX_EXPRESSION_DEPTH: u64 = 52
+
+@derive(Copy)
+priv struct Totals {
+    fields: u64
+    visuals: u64
+    bindings: u64
+    generated: u64
+    outputs: u64
+}
+
+priv struct PageItems {
+    key: str
+    id: str
+    required: Vec<str>
+}
+
+priv fn closed(value: std.json.Value, required: Vec<str>, optional: Vec<str>) fails { Failure } {
+    let .Object { keys, .. } = value else { fail failure("object required") }
+    for key in required {
+        if value.get_view(key).is_none() { fail failure("closed shape") }
+    }
+    for i in 0..keys.len() {
+        if !required.contains(keys.get(i)) && !optional.contains(keys.get(i)) { fail failure("closed shape") }
+    }
+}
+
+priv fn items(value: std.json.Value, key: str, cap: u64, nothing: buf<std.json.Value> = std.buf.new<std.json.Value>()) -> [std.json.Value] from { value, nothing } fails { Failure } {
+    if !member(value, key)?.is_array() { fail failure("array required") }
+    let found = array(value, key, nothing)
+    if found.len() > cap { fail failure("collection bound") }
+    found
+}
+
+priv fn require_text(value: std.json.Value, names: Vec<str>) fails { Failure } {
+    for name in names {
+        if !member(value, name)?.is_str() { fail failure("string required") }
+    }
+}
+
+priv fn require_bool(value: std.json.Value, key: str) fails { Failure } {
+    if !member(value, key)?.is_bool() { fail failure("boolean required") }
+}
+
+priv fn text_items(value: std.json.Value, key: str, cap: u64, reason: str, nothing: buf<std.json.Value> = std.buf.new<std.json.Value>()) -> [std.json.Value] from { value, nothing } fails { Failure } {
+    let found = items(value, key, cap, nothing)?
+    for entry in found {
+        if !entry.is_str() { fail failure(reason) }
+    }
+    found
+}
+
+priv fn check_estimate(totals: Totals) fails { Failure } {
+    if totals.generated > MAX_OUTPUT_ESTIMATE { fail failure("output estimate") }
+}
+
+priv fn code_points(source: str) -> u64 {
+    let count: u64 = 0
+    for c in source.chars() { count += 1 }
+    count
+}
+
+priv fn is_digest(source: str) -> bool {
+    if source.len() != 64 { return false }
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+pub fn validate_display(visual: std.json.Value) fails { Failure } {
+    let props = member(visual, "properties")?
+    let intent = text(visual, "intent")
+    if props.get_view("map_style").is_some() && (intent != "map" || text(props, "map_style") != "density") { fail failure("invalid map style") }
+    if intent == "shape" && !array(visual, "bindings").is_empty() { fail failure("shape cannot have bindings") }
+    if props.get_view("shape").is_none() { return }
+    let shape = member(props, "shape")?
+    closed(shape, ["form"], ["fill", "stroke", "fill_opacity", "stroke_width", "rotation", "text"])?
+    let forms: Vec<str> = ["rectangle", "rounded_rectangle", "ellipse", "triangle", "line", "arrow", "pentagon", "hexagon", "chevron", "star", "heart", "speech_bubble"]
+    if intent != "shape" || !forms.contains(text(shape, "form")) { fail failure("invalid shape form") }
+    for key in ["fill", "stroke"] {
+        if shape.get_view(key).is_none() { continue }
+        let color = text(shape, key)
+        if color.len() != 7 || !color.starts_with("#") { fail failure("invalid shape color") }
+        for i in 1..7 { if !std.text.is_ascii_hexdigit(color.byte(i)) { fail failure("invalid shape color") } }
+    }
+    let bounds: Vec<(str, f64, f64)> = [("fill_opacity", 0.0, 1.0), ("stroke_width", 0.0, 1024.0), ("rotation", -360.0, 360.0)]
+    for item in bounds {
+        if shape.get_view(item.0).is_none() { continue }
+        let .Some(n) = member(shape, item.0)?.as_f64() else { fail failure("invalid shape number") }
+        if !std.f64.is_finite(n) || n < item.1 || n > item.2 { fail failure("invalid shape number") }
+    }
+    if shape.get_view("text").is_some() && (!member(shape, "text")?.is_str() || code_points(text(shape, "text")) > 4096) { fail failure("invalid shape text") }
+}
+
+priv fn image_reference(value: std.json.Value) fails { Failure } {
+    closed(value, ["alt", "fit"], ["sha256", "content_type", "href"])?
+    let fit = text(value, "fit")
+    let fits = fit == "contain" || fit == "cover" || fit == "fill" || fit == "none"
+    if !member(value, "alt")?.is_str() || code_points(text(value, "alt")) > 512 || !fits {
+        fail failure("invalid image presentation")
+    }
+    if value.get_view("href").is_some() {
+        let link = text(value, "href")
+        if link.len() > 2048 || !(link.starts_with("https://") || link.starts_with("http://")) {
+            fail failure("invalid image hyperlink")
+        }
+    }
+    if value.get_view("sha256").is_none() && value.get_view("content_type").is_none() { return }
+    if !is_digest(text(value, "sha256")) { fail failure("invalid image reference") }
+    match text(value, "content_type") {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/svg+xml" => {}
+        _ => fail failure("invalid image reference"),
+    }
+}
+
+priv fn is_expression_kind(kind: str) -> bool {
+    match kind {
+        "literal" | "field_ref" | "parameter_ref" | "measure_ref" | "principal" | "unary" | "binary" | "func" => true,
+        "agg" | "modify" | "conditional" | "lod" | "window" | "lookup_map" | "set_membership" | "opaque" => true,
+        _ => false,
+    }
+}
+
+priv fn check_expression(value: std.json.Value, depth: u64) fails { Failure } {
+    if depth > MAX_EXPRESSION_DEPTH { fail failure("expression depth") }
+    closed(value, ["kind", "name", "entity", "value", "data_type", "op", "distinct", "children"], [])?
+    require_text(value, ["kind", "name", "entity", "data_type", "op"])?
+    require_bool(value, "distinct")?
+    if !is_expression_kind(text(value, "kind")) { fail failure("expression kind") }
+    for child in items(value, "children", 1024)? { check_expression(child, depth + 1)? }
+}
+
+priv fn check_model(model: std.json.Value, mut totals: Totals) fails { Failure } {
+    closed(model, ["schema_version", "name", "entities", "metrics", "parameters", "filters"], ["lookups", "related_lookups", "filter_reach"])?
+    if text(model, "schema_version") != "2.0.0" { fail failure("model version") }
+    require_text(model, ["name"])?
+    for entity in items(model, "entities", 4096)? {
+        closed(entity, ["name", "hidden", "fields"], [])?
+        require_text(entity, ["name"])?
+        require_bool(entity, "hidden")?
+        for field in items(entity, "fields", 65536)? {
+            totals.fields += 1
+            if totals.fields > 65536 { fail failure("field bound") }
+            closed(field, ["name", "hidden", "expression"], [])?
+            require_text(field, ["name"])?
+            require_bool(field, "hidden")?
+            if !is_absent(field, "expression") { check_expression(member(field, "expression")?, 0)? }
+        }
+    }
+    for metric in items(model, "metrics", 16384)? {
+        closed(metric, ["name", "hidden", "entity", "expression", "format_string"], [])?
+        require_text(metric, ["name", "entity", "format_string"])?
+        require_bool(metric, "hidden")?
+        check_expression(member(metric, "expression")?, 0)?
+    }
+    for parameter in items(model, "parameters", 4096)? {
+        closed(parameter, ["name"], [])?
+        require_text(parameter, ["name"])?
+    }
+    for filter in items(model, "filters", 4096)? {
+        closed(filter, ["name", "target", "operator", "values", "applies_to"], ["context"])?
+        if filter.get_view("context").is_some() { require_bool(filter, "context")? }
+        require_text(filter, ["name", "operator"])?
+        check_expression(member(filter, "target")?, 0)?
+        items(filter, "values", 65536)?
+        text_items(filter, "applies_to", 4096, "scope")?
+    }
+}
+
+priv fn estimate_model(model: std.json.Value) fails { Failure } {
+    let estimate: u64 = 1024
+    for metric in array(model, "metrics") {
+        if !is_true(metric, "hidden") { estimate += 512 + metric.encode().len() * 6 }
+    }
+    for entity in array(model, "entities") {
+        if !is_true(entity, "hidden") {
+            estimate += 512
+            for field in array(entity, "fields") {
+                if !is_true(field, "hidden") {
+                    estimate += 128 + 6 * (text(entity, "name").len() + 2 * text(field, "name").len())
+                }
+            }
+            if estimate > MAX_OUTPUT_ESTIMATE { fail failure("output estimate") }
+        }
+    }
+    if estimate > MAX_OUTPUT_ESTIMATE { fail failure("output estimate") }
+}
+
+priv fn check_geometry(geometry: std.json.Value) fails { Failure } {
+    closed(geometry, ["x", "y", "width", "height", "z_index", "layout_mode"], [])?
+    for key in ["x", "y", "width", "height"] {
+        if member(geometry, key)?.as_f64().is_none() { fail failure("geometry") }
+    }
+    if !nonnegative_integer(member(geometry, "z_index")?) { fail failure("z_index") }
+    require_text(geometry, ["layout_mode"])?
+}
+
+priv fn check_binding(binding: std.json.Value) fails { Failure } {
+    closed(binding, ["field_name", "role", "aggregation", "sort_order", "format_string"], ["binding_id"])?
+    require_text(binding, ["field_name", "role"])?
+    for key in ["binding_id", "aggregation", "sort_order", "format_string"] {
+        if !is_absent(binding, key) { require_text(binding, [key.clone()])? }
+    }
+}
+
+priv fn check_visual(visual: std.json.Value, filters: u64, filter_bytes: u64, longest_entity: u64, mut totals: Totals) fails { Failure } {
+    totals.visuals += 1
+    if totals.visuals > 4096 { fail failure("visual bound") }
+    closed(visual, ["visual_id", "intent", "title", "is_visible", "geometry", "bindings", "properties"], [])?
+    require_text(visual, ["visual_id", "intent", "title"])?
+    require_bool(visual, "is_visible")?
+    check_geometry(member(visual, "geometry")?)?
+    let properties = member(visual, "properties")?
+    closed(properties, [], [
+        "query_limit", "data_reduction", "query_unavailable_reason", "pbir_visual_type", "analysis_target",
+        "custom_visual_spec", "image", "sort_by_columns", "shape", "map_style", "shown_by_action", "keep_blank_rows", "display_style",
+    ])?
+    validate_display(visual)?
+    if properties.get_view("display_style") is .Some(style) { check_display_style(style.to_owned())? }
+    if properties.get_view("keep_blank_rows").is_some() && !is_true(properties, "keep_blank_rows") { fail failure("keep blank rows") }
+    if properties.get_view("shown_by_action").is_some() && !is_true(properties, "shown_by_action") { fail failure("shown by action") }
+    if properties.get_view("image") is .Some(image) { image_reference(image)? }
+    if !is_absent(properties, "custom_visual_spec") && text(visual, "intent") == "custom_visual" {
+        custom_spec(member(properties, "custom_visual_spec")?)?
+    }
+    let bindings = items(visual, "bindings", 1024)?
+    totals.bindings += bindings.len()
+    if totals.bindings > 65536 { fail failure("binding bound") }
+    for binding in bindings { check_binding(binding)? }
+    totals.generated += 2048 + visual.encode().len() * 8 + filter_bytes * 6
+        + longest_entity * 6 * (bindings.len() * 3 + filters)
+    check_estimate(totals)?
+}
+
+priv fn check_condition(value: std.json.Value) fails { Failure } {
+    closed(value, ["filter_id", "scope", "target_visual_ids", "target_field", "operator", "values"], ["is_unselected"])?
+    if value.get_view("is_unselected").is_some() && !is_true(value, "is_unselected") { fail failure("unselected") }
+    require_text(value, ["filter_id", "scope", "target_field", "operator"])?
+    text_items(value, "target_visual_ids", 4096, "target")?
+    for entry in items(value, "values", 65536)? {
+        if entry.is_array() || entry.is_object() { fail failure("scalar") }
+    }
+}
+
+priv fn page_items() -> Vec<PageItems> {
+    [
+        PageItems { key: "cross_filters", id: "rule_id", required: ["rule_id", "source_visual_id", "target_visual_ids", "behavior"] },
+        PageItems { key: "drills", id: "drill_id", required: ["drill_id", "target_visual_id"] },
+        PageItems { key: "navigations", id: "action_id", required: ["action_id", "trigger_source_id", "target_page_id", "kind"] },
+        PageItems { key: "selections", id: "selection_id", required: ["selection_id"] },
+        PageItems { key: "tooltips", id: "tooltip_id", required: ["tooltip_id"] },
+    ]
+}
+
+priv fn check_page_item(entry: std.json.Value, shape: PageItems, mut totals: Totals) fails { Failure } {
+    closed(entry, shape.required, [])?
+    for name in shape.required {
+        let may_be_null = name == "target_page_id" && is_absent(entry, name)
+        if name != "target_visual_ids" && !may_be_null { require_text(entry, [name.clone()])? }
+    }
+    if shape.key == "cross_filters" {
+        let targets = text_items(entry, "target_visual_ids", 4096, "target")?
+        let behavior = text(entry, "behavior")
+        if behavior != "none" && behavior != "filter" && behavior != "highlight" { fail failure("behavior") }
+        let names = text(entry, "rule_id").len() + text(entry, "source_visual_id").len()
+        for target in targets {
+            totals.generated += 256 + 6 * (names + 2 * (target.as_str() ?? "").len())
+            check_estimate(totals)?
+        }
+        totals.outputs += targets.len()
+    } else {
+        totals.outputs += 1
+    }
+    if totals.outputs > 262144 { fail failure("interaction output bound") }
+}
+
+priv fn check_interaction(value: std.json.Value, mut totals: Totals) fails { Failure } {
+    closed(value, ["pages", "global_filters"], [])?
+    for filter in items(value, "global_filters", 4096)? { check_condition(filter)? }
+    let shapes = page_items()
+    for page in items(value, "pages", 512)? {
+        closed(page, ["page_id", "filters", "cross_filters", "drills", "navigations", "selections", "tooltips"], [])?
+        require_text(page, ["page_id"])?
+        for filter in items(page, "filters", 4096)? { check_condition(filter)? }
+        for shape in shapes {
+            for entry in items(page, shape.key, 65536)? { check_page_item(entry, shape, mut totals)? }
+        }
+    }
+    totals.generated += value.encode().len() * (totals.visuals + 2)
+    check_estimate(totals)?
+}
+
+priv fn validate(request: std.json.Value) fails { Failure } {
+    closed(request, ["protocol", "model", "presentation", "interaction", "casefold", "repr_escapes"], [])?
+    if text(request, "protocol") != PROTOCOL { fail failure("protocol") }
+    let .Object { values: folds, .. } = member(request, "casefold")? else { fail failure("casefold") }
+    for i in 0..folds.len() {
+        if !folds.get(i).is_str() { fail failure("casefold") }
+    }
+    let .Object { keys: escaped, values: escapes } = member(request, "repr_escapes")? else { fail failure("repr escapes") }
+    for i in 0..escaped.len() {
+        if code_points(escaped.get(i)) != 1 || !escapes.get(i).is_str() { fail failure("repr escapes") }
+    }
+    let model = member(request, "model")?
+    let totals = Totals { fields: 0, visuals: 0, bindings: 0, generated: 0, outputs: 0 }
+    check_model(model, mut totals)?
+    let filters = array(model, "filters").len()
+    if is_absent(request, "presentation") {
+        estimate_model(model)?
+    } else {
+        let longest_entity: u64 = 0
+        for entity in array(model, "entities") { longest_entity = std.num.max(longest_entity, text(entity, "name").len()) }
+        let filter_bytes = member(model, "filters")?.encode().len()
+        let presentation = member(request, "presentation")?
+        closed(presentation, ["pages"], [])?
+        for page in items(presentation, "pages", 512)? {
+            closed(page, ["page_id", "name", "display_name", "visuals"], [])?
+            require_text(page, ["page_id", "name", "display_name"])?
+            for visual in items(page, "visuals", 4096)? {
+                check_visual(visual, filters, filter_bytes, longest_entity, mut totals)?
+            }
+        }
+    }
+    if totals.visuals * (totals.fields + array(model, "metrics").len() + filters) > MAX_WORK_ESTIMATE {
+        fail failure("work estimate")
+    }
+    if !is_absent(request, "interaction") { check_interaction(member(request, "interaction")?, mut totals)? }
+}

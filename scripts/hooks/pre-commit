@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+git diff --cached --check
+
+mapfile -d '' -t staged < <(git diff --cached --name-only --diff-filter=ACMR -z)
+wait "$!"
+if (( ! ${#staged[@]} )); then
+  exit 0
+fi
+
+mapfile -d '' -t sizes < <(printf ':%s\0' "${staged[@]}" | git cat-file -Z --batch-check='%(objectsize)')
+wait "$!"
+python_files=()
+rust_files=()
+for i in "${!staged[@]}"; do
+  path=${staged[i]}
+  size=${sizes[i]}
+  if [[ ! $size =~ ^[0-9]+$ ]]; then
+    echo "pre-commit: cannot determine staged size for $path" >&2
+    exit 1
+  fi
+  if (( size > 1048576 )); then
+    echo "pre-commit: $path is $size bytes; files over 1 MiB must not be committed" >&2
+    exit 1
+  fi
+  case "$path" in
+    *.py) python_files+=("$path") ;;
+    rust/*.rs) rust_files+=("${path#rust/}") ;;
+  esac
+done
+
+if (( ${#python_files[@]} )); then
+  uv run --frozen --no-sync ruff check --quiet -- "${python_files[@]}"
+fi
+
+if (( ${#rust_files[@]} )); then
+  (cd rust && rustfmt --edition 2024 --check -- "${rust_files[@]}")
+fi

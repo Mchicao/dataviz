@@ -1,0 +1,253 @@
+namespace dv.core_toolbox
+
+priv const NODES_LIMIT: u64 = 16000000
+
+priv const REPORT_CONFIG: str = "{\"version\": \"5.66\", \"themeCollection\": {\"baseTheme\": {\"name\": \"CY24SU10\", \"type\": 2, \"version\": {\"visual\": \"1.8.97\", \"report\": \"2.0.97\", \"page\": \"1.3.97\"}}}, \"activeSectionIndex\": 0, \"defaultDrillFilterOtherVisuals\": true, \"linguisticSchemaSyncVersion\": 2, \"settings\": {\"useNewFilterPaneExperience\": true, \"allowChangeFilterTypes\": true, \"useStylableVisualContainerHeader\": true, \"queryLimitOption\": 6, \"exportDataMode\": 1, \"useDefaultAggregateDisplayName\": true, \"useEnhancedTooltips\": true}}"
+
+priv struct Ids {
+    seed: Vec<u8>
+    counter: u64
+}
+
+priv fn next_id(mut ids: Ids) -> str {
+    let data = ids.seed.clone()
+    for i in 0..8 { data.push(((ids.counter >> (56 - 8 * i.to_u32())) & 0xff).to_u8()) }
+    ids.counter += 1
+    let digest = std.crypto.sha256(data)
+    digest[6] = (digest[6] & 0x0f) | 0x40
+    digest[8] = (digest[8] & 0x3f) | 0x80
+    std.enc.hex_32(digest)[0..20].clone()
+}
+
+priv fn seed_bytes(raw: str) -> Vec<u8> fails { Rejected } {
+    if raw.len() != 64 { fail rejected("bad_hex_argument") }
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let digit: u8 = if c >= '0' && c <= '9' {
+            c - '0'
+        } else if c >= 'a' && c <= 'f' {
+            c - 'a' + 10
+        } else if c >= 'A' && c <= 'F' {
+            c - 'A' + 10
+        } else {
+            fail rejected("bad_hex_argument")
+        }
+        if i % 2 == 0 { high = digit } else { out.push(high * 16 + digit) }
+    }
+    out
+}
+
+pub fn visual_type(name: str) -> str {
+    let kind = dv.pycompat.lower(name)
+    match kind {
+        "bar" | "box" => "clusteredColumnChart",
+        "line" => "lineChart",
+        "circle" | "square" => "scatterChart",
+        "area" => "areaChart",
+        "text" => "tableEx",
+        "map" => "map",
+        "pie" => "pieChart",
+        "polygon" => "shapeMap",
+        "gantt" => "table",
+        "shape" => "card",
+        "crosstab" | "heatmap" => "pivotTable",
+        _ => "columnChart",
+    }
+}
+
+priv fn finite(value: f64) -> std.json.Value fails { Rejected } {
+    if !std.f64.is_finite(value) { fail rejected("non_finite_number") }
+    std.json.Value.from_f64(value)
+}
+
+priv fn python_json(value: std.json.Value) -> str {
+    match value {
+        .Number { value: number } => dv.pycompat.number_text(number.text),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(python_json(items[i])) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${std.json.encode(keys[i])}: ${python_json(values[i])}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+        _ => value.encode(),
+    }
+}
+
+priv struct Placement {
+    x: std.json.Value
+    y: std.json.Value
+    width: std.json.Value
+    height: std.json.Value
+}
+
+priv fn zone_size(doc: dv.tableau_parser.xml.Document, zone: u64, name: str, fallback: str) -> f64 fails { Raised } {
+    let raw = (doc.attr(zone, name) ?? fallback[0..]).to_owned()
+    let .Some(value) = dv.pycompat.parse_float(raw) else { fail raised("float_value", "value", raw) }
+    value / 100.0
+}
+
+priv fn at_least(minimum: i64, value: f64) -> std.json.Value fails { Rejected } {
+    if value > minimum.to_f64() { finite(value)? } else { std.json.Value.from_i64(minimum) }
+}
+
+priv fn placement(doc: dv.tableau_parser.xml.Document, zone: Option<u64>) -> Placement fails { Rejected, Raised } {
+    let .Some(at) = zone else {
+        return Placement {
+            x: std.json.Value.from_i64(20),
+            y: std.json.Value.from_i64(100),
+            width: std.json.Value.from_i64(600),
+            height: std.json.Value.from_i64(400),
+        }
+    }
+    let x = zone_size(doc, at, "x", "2000")?
+    let y = zone_size(doc, at, "y", "10000")?
+    let width = zone_size(doc, at, "w", "60000")?
+    let height = zone_size(doc, at, "h", "40000")?
+    Placement { x: finite(x)?, y: finite(y)?, width: at_least(100, width)?, height: at_least(80, height)? }
+}
+
+priv fn mark_type(doc: dv.tableau_parser.xml.Document, worksheet: u64) -> str {
+    for style in doc.descendants(worksheet, "style") {
+        let .Some(graph) = doc.first_named_child(style, "graph") else { continue }
+        if doc.filled_attr(graph, "type") is .Some(kind) { return kind.to_owned() }
+        break
+    }
+    let .Some(mark) = doc.first_descendant(worksheet, "mark") else { return "bar" }
+    doc.attr_or(mark, "class", "bar").to_owned()
+}
+
+priv fn literal(text: str) -> std.json.Value { wrapped("expr", wrapped("Literal", wrapped("Value", json_text(text)))) }
+
+priv fn visual_config(id: str, kind: str, name: str, at: Placement, query: Option<Query>) -> std.json.Value {
+    let position = std.json.object()
+    position.push("x", at.x)
+    position.push("y", at.y)
+    position.push("z", std.json.Value.from_i64(0))
+    position.push("width", at.width)
+    position.push("height", at.height)
+    position.push("tabOrder", std.json.Value.from_i64(0))
+    let layout = std.json.object()
+    layout.push("id", std.json.Value.from_i64(0))
+    layout.push("position", position.finish())
+    let title = std.json.object()
+    title.push("show", literal("true"))
+    title.push("text", literal("'$name'"))
+    let visual = std.json.object()
+    visual.push("visualType", json_text(kind))
+    visual.push("drillFilterOtherVisuals", .Bool { value: true })
+    visual.push("objects", std.json.object().finish())
+    visual.push("vcObjects", wrapped("title", json_list([wrapped("properties", title.finish())])))
+    if query is .Some(found) {
+        visual.push("projections", found.projections)
+        visual.push("prototypeQuery", found.prototype)
+    }
+    let out = std.json.object()
+    out.push("name", json_text(id))
+    out.push("layouts", json_list([layout.finish()]))
+    out.push("singleVisual", visual.finish())
+    out.finish()
+}
+
+priv fn legacy_visual(
+    doc: dv.tableau_parser.xml.Document, worksheet: u64, zone: Option<u64>, mut ids: Ids,
+) -> std.json.Value fails { Rejected, Raised } {
+    let fields = read_fields(doc, worksheet)
+    let kind = visual_type(mark_type(doc, worksheet))
+    if (kind == "tableEx" || kind == "table") && (!fields.cols.is_empty() || fields.rows.len() > 1) { kind = "pivotTable" }
+    let query = query_of(kind, fields)
+    let at = placement(doc, zone)?
+    let name = doc.attr_or(worksheet, "name", "Visual").to_owned()
+    let out = std.json.object()
+    out.push("config", json_text(python_json(visual_config(next_id(mut ids), kind, name, at, query))))
+    out.push("filters", json_text("[]"))
+    out.push("height", at.height)
+    out.push("width", at.width)
+    out.push("x", at.x)
+    out.push("y", at.y)
+    out.push("z", std.json.Value.from_f64(0.0))
+    out.finish()
+}
+
+priv fn section(name: str, page: str, ordinal: u64, visuals: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("config", json_text("{}"))
+    out.push("displayName", json_text(name))
+    out.push("displayOption", std.json.Value.from_i64(3))
+    out.push("filters", json_text("[]"))
+    out.push("height", std.json.Value.from_f64(720.0))
+    out.push("name", json_text(page))
+    out.push("ordinal", std.json.Value.from_u64(ordinal))
+    out.push("visualContainers", json_list(visuals))
+    out.push("width", std.json.Value.from_f64(1280.0))
+    out.finish()
+}
+
+priv fn read_document(content: str) -> dv.tableau_parser.xml.Document fails { Rejected, Raised } {
+    let options = dv.tableau_parser.xml.Options { allow_dtd: true, max_nodes: NODES_LIMIT }
+    let doc = dv.tableau_parser.xml.parse(content, options) catch {
+        dv.tableau_parser.xml.XmlError { message, .. } => fail raised("xml_parse", "message", message)
+    }
+    let prolog = content[0..doc.start(doc.root_element())]
+    if prolog.contains("ATTLIST") || prolog.contains("%") { fail rejected("dtd_attribute_defaults") }
+    doc
+}
+
+priv fn theme_package() -> std.json.Value {
+    let item = std.json.object()
+    item.push("name", json_text("CY24SU10"))
+    item.push("path", json_text("BaseThemes/CY24SU10.json"))
+    item.push("type", std.json.Value.from_i64(202))
+    let out = std.json.object()
+    out.push("disabled", .Bool { value: false })
+    out.push("items", json_list([item.finish()]))
+    out.push("name", json_text("SharedResources"))
+    out.push("type", std.json.Value.from_i64(2))
+    wrapped("resourcePackage", out.finish())
+}
+
+priv fn legacy_report(raw_seed: str, content: str) -> std.json.Value fails { Rejected, Raised } {
+    let ids = Ids { seed: seed_bytes(raw_seed)?, counter: 0 }
+    let doc = read_document(content)?
+    let root = doc.root_element()
+    let worksheets = doc.descendants(root, "worksheet")
+    let by_name = std.BTreeMap.new<str, u64>()
+    for node in worksheets {
+        if doc.attr(node, "name") is .Some(name) && !by_name.contains(name) { by_name.insert(name.to_owned(), node) }
+    }
+    let placed = std.BTreeMap.new<str, ()>()
+    let sections: Vec<std.json.Value> = []
+    for dashboard in doc.descendants(root, "dashboard") {
+        let page = next_id(mut ids)
+        let visuals: Vec<std.json.Value> = []
+        for zone in doc.descendants(dashboard, "zone") {
+            let .Some(found) = doc.filled_attr(zone, "name") else { continue }
+            let name = found.to_owned()
+            if name.contains("'") { fail raised("xpath_name", "name", name) }
+            if by_name.get_cloned(name) is .Some(worksheet) && doc.has_child_elements(worksheet) {
+                visuals.push(legacy_visual(doc, worksheet, .Some(zone), mut ids)?)
+            }
+            placed.insert(move name, ())
+        }
+        sections.push(section(doc.attr_or(dashboard, "name", "Dashboard").to_owned(), page, sections.len(), visuals))
+    }
+    for worksheet in worksheets {
+        let .Some(found) = doc.filled_attr(worksheet, "name") else { continue }
+        let name = found.to_owned()
+        if placed.contains(name) || name.starts_with("tooltip") { continue }
+        let page = next_id(mut ids)
+        let visual = legacy_visual(doc, worksheet, .None, mut ids)?
+        sections.push(section(name, page, sections.len(), [visual]))
+    }
+    let out = std.json.object()
+    out.push("config", json_text(REPORT_CONFIG))
+    out.push("layoutOptimization", std.json.Value.from_i64(0))
+    out.push("resourcePackages", json_list([theme_package()]))
+    out.push("sections", json_list(sections))
+    out.finish()
+}

@@ -1,0 +1,178 @@
+namespace dv.web_numeric_oracle
+
+priv fn evaluate(visual: std.json.Value, runtime: std.json.Value, context: std.json.Value) -> Verdict fails { Rejected } {
+    if !visual.is_object() { fail reject("python_attribute_error") }
+    let v = Verdict {
+        id: text_or_blank(visual, "name"),
+        page: text_or_blank(visual, "page"),
+        kind: text_or_blank(visual, "kind"),
+    }
+    try {
+        evaluate_query(mut v, visual, runtime, context)?
+    } catch {
+        Blocked { message } => {
+            if message == "no_measure" { v.limitations = [] }
+            v.cause = string(message.clone())
+        }
+        _ => ?,
+    }
+    v
+}
+
+priv fn evaluate_query(mut v: Verdict, visual: std.json.Value, runtime: std.json.Value, context: std.json.Value) fails { Rejected, Blocked } {
+    let query = field(visual, "query")
+    if !query.is_object() { fail why("no_measure") }
+    if !context.is_object() { fail reject("python_attribute_error") }
+    let source = field(query, "from_datasource")
+    if context.get_view("datasets") is .Some(ds) && !ds.is_object() { fail reject("python_attribute_error") }
+    hashable(source)?
+    let .Some(datasets) = context.get_view("datasets") else { fail why("dataset_unavailable") }
+    let .Str(name) = source else { fail why("dataset_unavailable") }
+    let .Some(dataset) = datasets.get_view(name) else { fail why("dataset_unavailable") }
+    let .Some(data) = dataset.get_view("rows") else { fail why("dataset_unavailable") }
+    if !data.is_array() { fail why("dataset_unavailable") }
+    let rows = iter(data)?
+    for row in rows { if !row.is_object() { fail why("dataset_unavailable") } }
+    if rows.is_empty() { fail why("no_values_checked") }
+    if !field(query, "limit").is_null() { fail why("limited_query") }
+    let m = model_from(context, move rows)?
+    let cache = Cache {
+        patterns: std.BTreeMap.new<str, Pattern>(),
+        partitions: std.BTreeMap.new<str, std.BTreeMap<str, u64>>(),
+        results: std.BTreeMap.new<(str, str), std.json.Value>(),
+    }
+    let all = [i for i in 0..m.rows.len()]
+    let filtered = filter_rows(m, mut cache, query.get("filters") ?? empty(), all.clone())?
+    let fields = query.get("group_by") ?? empty()
+    if !fields.is_array() { fail why("query.group_by no es una lista") }
+    for expr in iter(fields)? { m.fields.push(if expr.is_object() { py_str(field(expr, "name")) } else { "?" }) }
+    let forecast = field(visual, "forecast")
+    let groups = group_rows(m, mut cache, fields, forecast, filtered)?
+    if forecast.is_object() {
+        if !member(field(forecast, "period"), ["month", "year"])? || !(field(forecast, "time_field") is .Str(_)) {
+            fail why("forecast_unsupported: periodo o campo temporal no soportado")
+        }
+        let ignore = field(forecast, "ignore_last").as_u64() ?? 0
+        let n = groups.len()
+        groups.truncate(n - std.num.min(n, ignore))
+        v.limitations.push("forecast_not_evaluated")
+    }
+    m.size = groups.len()
+    let sample = if filtered.is_empty() { all } else { filtered }
+    let measures = select_measures(m, mut cache, query, sample, mut v)?
+    if runtime.is_null() { fail why("missing_runtime_result") }
+    compare_runtime(mut v, m, mut cache, groups, measures, runtime, forecast)?
+}
+
+priv fn duplicate(a: std.json.Value, b: std.json.Value) -> bool fails { Rejected } {
+    if a is .Bool(_) || b is .Bool(_) || (number(a).is_some() && number(b).is_some()) || a.is_null() || nan(a) {
+        return matches_value(b, a)?
+    }
+    equal(a, b)
+}
+
+priv fn column_value(cols: std.BTreeMap<str, Vec<std.json.Value>>, name: str, index: u64) -> std.json.Value fails { Rejected } {
+    let .Some(column) = cols.get_view(name) else { fail reject("python_key_error") }
+    let .Some(value) = column.get_cloned(index) else { fail reject("python_index_error") }
+    value
+}
+
+priv fn compare_runtime(mut v: Verdict, m: Model, mut cache: Cache, groups: Vec<Group>, measures: Vec<Measure>, runtime: std.json.Value, forecast: std.json.Value) fails { Rejected } {
+    v.status = "mismatch"
+    let keys = std.BTreeMap.new<str, ()>()
+    for name in m.fields { keys.insert("field:$name", ()) }
+    for item in measures { keys.insert("measure:${item.alias}", ()) }
+    if truth(runtime) && !runtime.is_object() { fail reject("python_attribute_error") }
+    let columns = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let missing: Vec<str> = []
+    let count: Option<u64> = .None
+    let ragged = false
+    for key in keys.keys_cloned() {
+        if runtime.get_view(key) is .Some(value) {
+            let column: Vec<std.json.Value> = if value.is_array() { iter(value)? } else { [value.to_owned()] }
+            if count is .Some(n) && n != column.len() { ragged = true }
+            count = .Some(column.len())
+            columns.insert(key.clone(), move column)
+        } else { missing.push(dv.pycompat.repr(key)) }
+    }
+    if !missing.is_empty() {
+        v.differences.push("missing result columns: [${std.text.join(missing, ", ")}]")
+        return
+    }
+    if ragged || count.is_none() {
+        v.differences.push("ragged result")
+        return
+    }
+    let expected = std.BTreeMap.new<str, ()>()
+    for g in groups { expected.insert(g.hashed.clone(), ()) }
+    let indices = std.BTreeMap.new<str, u64>()
+    let extra: Vec<Group> = []
+    let row_count = count ?? 0
+    for i in 0..row_count {
+        let key: Vec<std.json.Value> = []
+        for name in m.fields { key.push(normalize(column_value(columns, "field:$name", i)?)) }
+        let hashed = hash_key(key)?
+        if indices.get_cloned(hashed) is .Some(first) {
+            for item in measures {
+                if v.differences.len() >= 25 { break }
+                let col = "measure:${item.alias}"
+                let previous = column_value(columns, col, first)?
+                let repeated = column_value(columns, col, i)?
+                if !duplicate(previous, repeated)? {
+                    v.differences.push("conflicting duplicate group ${tuple_text(key)} for $col: first=${repr(previous)} duplicate=${repr(repeated)}")
+                }
+            }
+        } else {
+            indices.insert(hashed.clone(), i)
+            if !expected.contains(hashed) {
+                let label = tuple_text(key)
+                extra.push(Group { key, hashed, label, rows: [] })
+            }
+        }
+    }
+    let labels = [g.label.clone() for g in extra]
+    if forecast.is_object() && !groups.is_empty() && field(forecast, "time_field") is .Str(time) {
+        for i in 0..m.fields.len() {
+            if m.fields[i] == time {
+                let kept = try prune_future(extra, groups, i)
+                if kept is .Ok(names) { labels = names.clone() }
+                break
+            }
+        }
+    }
+    labels.sort()
+    for label in labels { if v.differences.len() < 25 { v.differences.push("extra group: $label") } }
+    for group in groups {
+        let .Some(i) = indices.get_cloned(group.hashed) else {
+            if v.differences.len() < 25 { v.differences.push("missing group: ${group.label}") }
+            continue
+        }
+        for item in measures {
+            let col = "measure:${item.alias}"
+            let result = group_value(m, mut cache, item.expr, group.rows, [], 0) catch {
+                Blocked { message } => {
+                    if v.differences.len() < 25 { v.differences.push("$col ${group.label}: no evaluable ($message)") }
+                    continue
+                }
+                _ => ?,
+            }
+            let actual = column_value(columns, col, i)?
+            v.checked += 1
+            if !matches_value(actual, result)? && v.differences.len() < 25 {
+                v.differences.push("$col ${group.label}: actual=${repr(actual)} expected=${repr(result)}")
+            }
+        }
+    }
+    v.groups = groups.len()
+    if !v.differences.is_empty() { return }
+    if v.checked == 0 {
+        if groups.is_empty() && row_count == 0 {
+            v.limitations.push("empty_result_verified")
+        } else {
+            v.status = "not_evaluable"
+            v.cause = string("no_values_checked")
+            return
+        }
+    }
+    v.status = "match"
+}

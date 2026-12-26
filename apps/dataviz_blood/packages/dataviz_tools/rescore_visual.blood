@@ -1,0 +1,213 @@
+namespace dv.dataviz_tools
+
+priv const VISUAL_SOURCE_BYTES: u64 = 134217728
+priv const PAIRINGS_BYTES: u64 = 16777216
+priv const RUBRIC_BYTES: u64 = 16777216
+priv const PAIRINGS_SHAPE: str = "pairings must be a list or a JSON object containing matrix/pairings"
+priv const ORIGIN_LABEL: str = "Visual origin oracle"
+priv const ORIGIN_BUDGET: str = "Visual origin oracle XML exceeds its byte budget."
+
+priv struct OriginWorkbook {
+    xml: str
+    member: str
+    sha256: str
+}
+
+priv struct Pairing {
+    case_id: str
+    source: str
+    payload_path: str
+    source_sha: str
+    payload_sha: str
+    payload: std.bytes.Bytes
+}
+
+pub fn relative_text(path: str, root: str) -> str {
+    if !within(path, root) { return path.clone() }
+    let rest = if path.starts_with(root) { path[root.len()..].clone() } else { std.text.join(strip_prefix(path, root) ?? [], "/") }
+    loop {
+        if rest.starts_with("/") {
+            rest = rest[1..].clone()
+        } else if rest.starts_with("./") {
+            rest = rest[2..].clone()
+        } else if rest.ends_with("/") {
+            rest = rest[..rest.len() - 1].clone()
+        } else if rest.ends_with("/.") {
+            rest = rest[..rest.len() - 2].clone()
+        } else {
+            break
+        }
+    }
+    (if rest == "." { "" } else { rest }).replace("\\", "/")
+}
+
+priv fn first_workbook(entries: Vec<ZipEntry>, resolved: str) -> u64 fails { Failure } {
+    let found: Option<u64> = .None
+    let best_depth: u64 = 0
+    let best_name = ""
+    for index in 0..entries.len() {
+        let name = entries[index].name()
+        let lowered = ascii_lower(name)
+        if !lowered.ends_with(".twb") { continue }
+        let depth = components(name).len()
+        if found.is_none() || depth < best_depth || (depth == best_depth && lowered < best_name) {
+            found = .Some(index)
+            best_depth = depth
+            best_name = lowered
+        }
+    }
+    found ?? fail message("TWBX sin workbook TWB: $resolved")
+}
+
+priv fn packaged_origin(raw: [u8], resolved: str) -> OriginWorkbook fails { Failure } {
+    let entries = read_zip_directory(raw) catch { problem => fail message("Invalid TWBX archive: ${problem.text}") }
+    for entry in entries {
+        let _ = entry.data_start(raw) catch { problem => fail message("Invalid TWBX entry: ${problem.text}") }
+    }
+    let index = first_workbook(entries, resolved)?
+    if entries[index].encrypted {
+        fail message("Failed to open TWB entry: unsupported Zip archive: Password required to decrypt file")
+    }
+    if entries[index].size > dv.visual_origin_oracle.MAX_XML_BYTES { fail message(ORIGIN_BUDGET) }
+    let content = entries[index].read(raw) catch { problem => fail message("Failed to read TWB entry: ${problem.text}") }
+    if content.len() > dv.visual_origin_oracle.MAX_XML_BYTES { fail message(ORIGIN_BUDGET) }
+    let xml = decode_utf8_strip_bom(content.view_of(), "Visual origin oracle XML")?
+    OriginWorkbook { xml, member: entries[index].name(), sha256: sha256_lower(raw) }
+}
+
+priv fn origin_workbook(source: str) -> OriginWorkbook needs { std.sys.Fs } fails { Failure } {
+    if is_link(source) { fail message("Tableau source must not be a symlink or junction.") }
+    let resolved = canonicalize(source)?
+    let raw = read_bounded_bytes(resolved, VISUAL_SOURCE_BYTES, "Visual origin oracle source")?
+    if lower_extension(resolved) == "twbx" { return packaged_origin(raw.view_of(), resolved)? }
+    if raw.len() > dv.visual_origin_oracle.MAX_XML_BYTES { fail message(ORIGIN_BUDGET) }
+    let xml = decode_utf8_strip_bom(raw.view_of(), "Visual origin oracle XML")?
+    OriginWorkbook { xml, member: file_name(resolved) ?? "", sha256: sha256_lower(raw.view_of()) }
+}
+
+priv fn origin_reference(source: str, case_id: str, workspace: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let resolved = canonicalize(source)?
+    let workbook = origin_workbook(resolved)?
+    let request = std.json.object()
+    request.push("protocol", text(dv.visual_origin_oracle.PROTOCOL))
+    request.push("op", text("extract_origin_plan"))
+    request.push("xml", text(workbook.xml))
+    request.push("workbook_member", text(workbook.member))
+    let encoded = request.finish().encode()
+    let plan = required_answer(dv.visual_origin_oracle.run(std.bytes.of_str(encoded)), ORIGIN_LABEL, "plan")?
+    let root = canonical_path(workspace) catch { _ => workspace.clone() }
+    let results = std.json.object()
+    results.push("visuals", std.json.object().finish())
+    let out = std.json.object()
+    out.push("case_id", text(case_id))
+    out.push("source_artifact", text(relative_text(resolved, root)))
+    out.push("source_sha256", text(workbook.sha256))
+    out.push("generated_at", text(utc_now()))
+    out.push("origin", text("tableau"))
+    out.push("plan", plan)
+    out.push("results", results.finish())
+    out.finish()
+}
+
+priv fn rubric_result(case_id: str, payload: std.json.Value, reference: std.json.Value) -> std.json.Value fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.visual_rubric.v1"))
+    request.push("op", text("evaluate_case"))
+    request.push("case_id", text(case_id))
+    request.push("payload", payload)
+    request.push("reference_payload", reference)
+    required_answer(dv.visual_rubric.run(std.bytes.of_str(request.finish().encode())), "Visual rubric", "result")?
+}
+
+priv fn pairing_text(pairing: std.json.Value, case_id: str, key: str) -> str fails { Failure } {
+    text_of(pairing, key) ?? fail message("Visual pairing $case_id missing $key.")
+}
+
+priv fn read_pairing(pairing: std.json.Value, root: str) -> Pairing needs { std.sys.Fs } fails { Failure } {
+    if !pairing.is_object() { fail message("Each visual pairing must be a JSON object.") }
+    let case_id = text_of(pairing, "case_id") ?? fail message("Visual pairing missing case_id.")
+    let source = join(root, pairing_text(pairing, case_id, "source_artifact")?)
+    let payload_path = join(root, pairing_text(pairing, case_id, "actual_payload_path")?)
+    if !is_file(source) || !is_file(payload_path) { fail raised("FileNotFoundError", "missing visual pairing input for $case_id") }
+    let source_raw = read_bounded_bytes(source, VISUAL_SOURCE_BYTES, "Visual source")?
+    let payload = read_bounded_bytes(payload_path, RUBRIC_BYTES, "Visual payload")?
+    let source_sha = sha256_lower(source_raw.view_of())
+    let payload_sha = sha256_lower(payload.view_of())
+    let declared_source = text_or(pairing, "source_artifact_sha256", "")
+    if !declared_source.is_empty() && declared_source != source_sha { fail value_error("source hash mismatch for $case_id") }
+    let declared_payload = text_or(pairing, "sha256_actual_payload_file", "")
+    if !declared_payload.is_empty() && declared_payload != payload_sha { fail value_error("payload hash mismatch for $case_id") }
+    Pairing { case_id, source, payload_path, source_sha, payload_sha, payload }
+}
+
+priv fn rescored_row(pairing: Pairing, root: str, oracle_dir: str) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let reference = origin_reference(pairing.source, pairing.case_id, root)?
+    let reference_path = join(join(oracle_dir, pairing.case_id), "reference_payload.json")
+    let reference_text = json_pretty(reference)
+    write_text_file(reference_path, reference_text)?
+    let content = decode_utf8_strip_bom(pairing.payload.view_of(), "Visual payload")?
+    let payload = parse_json(std.bytes.of_str(content)) catch { problem => fail message("Invalid JSON in ${pairing.payload_path}: ${problem.text()}") }
+    let result = rubric_result(pairing.case_id, payload, reference)?
+    let row = std.json.object()
+    row.push("case_id", text(pairing.case_id))
+    row.push("source_artifact", text(relative_text(pairing.source, root)))
+    row.push("source_artifact_sha256", text(pairing.source_sha))
+    row.push("actual_payload_path", text(relative_text(pairing.payload_path, root)))
+    row.push("sha256_actual_payload_file", text(pairing.payload_sha))
+    row.push("reference_payload_path", text(relative_text(reference_path, root)))
+    row.push("reference_payload_sha256", text(sha256_lower(std.bytes.of_str(reference_text))))
+    let merged = row.finish()
+    for key in keys_of(result) { merged = with_member(merged, key, member(result, key)) }
+    merged
+}
+
+priv fn pairing_rows(raw: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let found = if raw.is_array() { raw.clone() } else if has(raw, "matrix") { member(raw, "matrix") } else { member(raw, "pairings") }
+    if !found.is_array() { fail message(PAIRINGS_SHAPE) }
+    items_of(found)
+}
+
+priv fn verdict_counts(verdicts: std.BTreeMap<str, u64>) -> std.json.Value {
+    let out = std.json.object()
+    for name in verdicts.keys_cloned() { out.push(name, whole(verdicts.get_cloned(name) ?? 0)) }
+    out.finish()
+}
+
+pub fn rescore_visual(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools rescore-visual",
+        description: "Re-score visual fidelity from explicit source/payload pairings.",
+        args: [
+            required_arg(["--pairings"], "JSON file with explicit source/payload pairings."),
+            required_arg(["--oracle-dir"], "Directory where extracted reference payloads are written."),
+            required_arg(["--output"], "Output rescore matrix JSON path."),
+            value_arg(["--root"], "Optional workspace root for resolving relative pairing paths (default: cwd)."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let root = if matches.get("--root") is .Some(raw) { canonicalize(raw)? } else { current_directory()? }
+    let pairings = pairing_rows(read_json_file(matches.text("--pairings"), PAIRINGS_BYTES, "Visual pairings")?)?
+    let oracle_dir = matches.text("--oracle-dir")
+    std.sys.Fs.make_dir_all(oracle_dir) catch { problem => fail io_failure(oracle_dir, problem) }
+    let matrix: Vec<std.json.Value> = []
+    let verdicts = std.BTreeMap.new<str, u64>()
+    for entry in pairings {
+        let row = rescored_row(read_pairing(entry, root)?, root, oracle_dir)?
+        let verdict = text_or(row, "verdict", "unknown")
+        verdicts.insert(verdict.clone(), (verdicts.get_cloned(verdict) ?? 0) + 1)
+        matrix.push(row)
+    }
+    let summary = std.json.object()
+    summary.push("cases", whole(matrix.len()))
+    summary.push("counts_by_verdict", verdict_counts(verdicts))
+    let shown = summary.finish()
+    let report = std.json.object()
+    report.push("schema_version", text("1.0.0"))
+    report.push("generated_at", text(local_now()))
+    report.push("oracle", text("raw-tableau-xml-independent"))
+    report.push("summary", shown)
+    report.push("matrix", list(matrix))
+    write_text_file(matches.text("--output"), json_pretty(report.finish()))?
+    say(shown.encode())?
+    0
+}

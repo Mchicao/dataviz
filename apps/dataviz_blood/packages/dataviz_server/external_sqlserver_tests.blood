@@ -1,0 +1,39 @@
+namespace dv.dataviz_server
+
+test "only the certificate variables reach the database reader" {
+    let held = std.sys.EnvMap.from([("SSL_CERT_FILE", "/certs/ca.pem"), ("DATAVIZ_DATABASE_URL", "synthetic")])?
+    provide { std.sys.Env.Fixed(held) } {
+        let kept = trust_variables()?
+        assert kept.len() == 1
+        assert kept.get("SSL_CERT_FILE") == .Some("/certs/ca.pem")
+    }
+}
+
+priv fn closed_server(port: u16) -> dv.store_platform.ExternalSource {
+    dv.store_platform.ExternalSource {
+        server: dv.store_platform.SourceServer { connector: .SqlServer, host: "localhost", port, database: "sales", username: "" },
+        relation: .Table { schema: "dbo", name: "Sales", alias: "t" },
+        columns: [dv.store_platform.SourceColumn { name: "Amount", source: dv.store_platform.ColumnRef { relation: "t", column: "amount" }, types: [.Decimal] }],
+        filters: [], missing: [],
+    }
+}
+
+test "a SQL Server source is dialed" {
+    provide { std.sys.Host, dv.openssl.Sys } {
+        let listener = dv.service_http.listen(0)?
+        let port = std.sys.Net.local_port(listener) catch {
+            problem => {
+                std.sys.Net.close_quiet(move listener)
+                fail problem
+            }
+        }
+        std.sys.Net.close_quiet(move listener)
+        let address: std.sys.IpAddr = std.sys.IpAddr.parse_bytes("127.0.0.1")?
+        let endpoint = dv.service_sources.Endpoint { address, encrypted: false }
+        let login = dv.service_sources.Login { username: "reader", password: "synthetic" }
+        let limits = dv.service_sources.LoadLimits.standard()
+        provide { SqlServerReader.Trusting(std.sys.EnvMap.empty()) } {
+            assert (try dv.service_sources.check_external_source(closed_server(port), endpoint, login, limits)) is .Err(problem) && problem.code == "EXTERNAL_SOURCE_UNREACHABLE"
+        }
+    }
+}

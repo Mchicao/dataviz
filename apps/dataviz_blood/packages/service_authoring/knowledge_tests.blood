@@ -1,0 +1,157 @@
+namespace dv.service_authoring
+
+priv fn repeated_items(item: std.json.Value, amount: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for _ in 0..amount { out.push(item.clone()) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn passages(request: PassageSearch) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if request.query == "budget" {
+        if request.limit != 25 { fail dv.service_core.ServiceError.internal("limit") }
+        return with_path(json("{}"), "items", repeated_items(json("{\"snippet\":\"${std.text.repeat("ñ", 1800)}\"}"), 12))
+    }
+    let wanted = PassageSearch { query: "latency", limit: 5, source_ids: .Some(["runbook"]), kinds: .Some(["document"]), include_context: true }
+    if request != wanted { fail dv.service_core.ServiceError.internal("request") }
+    json(r#"{"items":[{"id":"DOC-SAFE","snippet":"Latency under 50ms."},{"id":"DOC-SECRET","snippet":"password=synthetic"}]}"#)
+}
+
+priv fn window_of(request: DocumentWindow) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let end = request.char_start + request.max_chars
+    match request.document_id {
+        "DOC-ES" => json("{\"text\":\"${std.text.repeat("ñ", 14000)}\",\"char_start\":50,\"char_end\":14050,\"next_char_start\":null}"),
+        "DOC-1" => json("{\"text\":\"beta\",\"chunk_ids\":[\"${request.chunk_id ?? ""}\"],\"char_start\":${request.char_start},\"char_end\":$end,\"next_char_start\":$end}"),
+        "unsafe" => json("{\"text\":\"password=synthetic\"}"),
+        _ => fail dv.service_core.ServiceError.not_found("document", "unavailable"),
+    }
+}
+
+priv layer Shelf: KnowledgeRepository {
+    fn available() -> bool { true }
+    fn get_asset_version_ref(tenant_id: str, asset_id: str) -> Option<str> {
+        match asset_id {
+            "asset-a" | "asset-c" => .Some("project-a-v1"),
+            "asset-b" => .Some("project-b-v1"),
+            _ => .None,
+        }
+    }
+}
+
+priv layer Catalog: KnowledgeRead {
+    fn available() -> bool { true }
+    fn list_assets(principal: dv.service_core.Principal, resource: ResourceRef, asset_kind: Option<str>, limit: u64, offset: u64) -> std.json.Value {
+        let all = [json("{\"asset_id\":\"asset-a\"}"), json("{\"asset_id\":\"asset-c\"}")]
+        let items: Vec<std.json.Value> = []
+        for i in offset..all.len() { if items.len() < limit { items.push(all[i].clone()) } }
+        let more = offset + items.len() < 2
+        let out = with_path(json("{\"schema_version\":\"1.0.0\",\"tenant_id\":\"tenant-a\",\"has_more\":$more}"), "items", dv.semantic_authoring.list_value(items))
+        dv.semantic_authoring.with_member(out, "asset_kind", optional_text(asset_kind))
+    }
+    fn get_asset(principal: dv.service_core.Principal, resource: ResourceRef, asset_id: str) -> std.json.Value { json("{\"asset\":{\"asset_id\":\"$asset_id\"}}") }
+    fn get_metric(principal: dv.service_core.Principal, resource: ResourceRef, metric_id: str) -> std.json.Value {
+        let version = if metric_id == "foreign" { "project-b-v1" } else { "project-a-v1" }
+        json("{\"metric\":{\"metric_id\":\"$metric_id\",\"canonical_version_id\":\"$version\"},\"used_by\":[],\"business_rules\":[],\"insights\":[],\"lineage_depth\":1,\"lineage_truncated\":false}")
+    }
+}
+
+priv layer Library: DocumentSearch {
+    fn available() -> bool { true }
+    fn search_passages(principal: dv.service_core.Principal, resource: ResourceRef, request: PassageSearch) -> std.json.Value fails { dv.service_core.ServiceError } {
+        passages(request)?
+    }
+    fn get_document_window(principal: dv.service_core.Principal, resource: ResourceRef, request: DocumentWindow) -> std.json.Value fails { dv.service_core.ServiceError } {
+        window_of(request)?
+    }
+}
+
+priv layer Legacy: KnowledgeSearch {
+    fn available() -> bool { true }
+    fn search(principal: dv.service_core.Principal, project_id: str, query: str, limit: u64) -> std.json.Value {
+        json("{\"items\":[{\"id\":\"legacy-1 $project_id $query $limit\"}]}")
+    }
+}
+
+test "knowledge checks project membership and limits" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, Shelf, Catalog, Library, EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent,
+        AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let pages: [(u64, str, str); 2] = [(0, "\"asset-a\"", "true"), (1, "\"asset-c\"", "false")]
+        for (offset, asset, more) in pages {
+            let page = call("knowledge_list_assets", "{\"limit\":1,\"offset\":$offset}")?
+            assert shown(page, "items.0.asset_id") == asset && shown(page, "has_more") == more && page.get_view("tenant_id").is_none()
+        }
+        assert shown(call("knowledge_list_assets", "{\"limit\":-1}")?, "limit") == "1"
+        assert shown(call("knowledge_list_assets", "{\"limit\":150}")?, "limit") == "100"
+        assert shown(call("knowledge_get_metric", r#"{"metric_id":"revenue"}"#)?, "lineage_depth") == "1"
+        assert shown(call("knowledge_get_asset", r#"{"asset_id":"asset-a"}"#)?, "asset.asset_id") == "\"asset-a\""
+        assert refusal("knowledge_get_asset", r#"{"asset_id":"asset-b"}"#) == "404 MCP_RESOURCE_UNAVAILABLE"
+        assert refusal("knowledge_get_asset", r#"{"asset_id":"nothing"}"#) == "404 MCP_RESOURCE_UNAVAILABLE"
+        assert refusal("knowledge_get_metric", r#"{"metric_id":"foreign"}"#) == "404 MCP_RESOURCE_UNAVAILABLE"
+        assert refusal("knowledge_list_assets", r#"{"asset_kind":"unknown"}"#) == "400 MCP_INVALID_ARGUMENT"
+    }
+}
+
+test "knowledge without its services is unavailable" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let cases: [(str, str); 5] = [
+            ("knowledge_get_asset", r#"{"asset_id":"asset-b"}"#), ("knowledge_get_metric", r#"{"metric_id":"foreign"}"#), ("knowledge_list_assets", "{}"),
+            ("knowledge_search", r#"{"search":"runbook"}"#), ("knowledge_get_document", r#"{"source_id":"a","document_id":"b"}"#),
+        ]
+        for (name, args) in cases { assert refusal(name, args) == "503 MCP_KNOWLEDGE_UNAVAILABLE" }
+    }
+}
+
+test "passages are filtered before sizing and delivery is authorized again" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, Shelf, Catalog, Library, EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent,
+        AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let request = r#"{"search":" latency ","source_ids":[" runbook ","runbook"],"kinds":["document"],"top_k":5,"include_context":true}"#
+        let result = call("knowledge_search", request)?
+        assert shown(result, "redacted_count") == "1" && shown(result, "items") == r#"[{"id":"DOC-SAFE","snippet":"Latency under 50ms."}]"#
+        let page = call("knowledge_search", r#"{"search":"budget","limit":100}"#)?
+        let size = list_argument(at_path(page, "items"))?.len()
+        assert sdk_result_fits(page) && shown(page, "truncated_by_budget") == "true" && size >= 1 && size < 12
+        assert Bench.seen().quota == 2
+        Bench.edit(|mut held: World| { held.deny_at = 6 })
+        assert refusal("knowledge_search", request) == "403 MCP_ACCESS_DENIED"
+    }
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        Legacy, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } { assert shown(call("knowledge_search", r#"{"search":"ok","limit":7}"#)?, "items.0.id") == "\"legacy-1 project-a ok 7\"" }
+}
+
+test "document windows count characters and block secrets" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, Shelf, Catalog, Library, EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent,
+        AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let name = "knowledge_get_document"
+        let result = call(name, r#"{"source_id":" runbook ","document_id":"DOC-ES","char_start":50,"max_chars":16000}"#)?
+        assert shown(result, "char_end") == "5143" && shown(result, "next_char_start") == "5143"
+        assert char_count(dv.semantic_authoring.text(result, "text").to_owned()) == 5093 && sdk_result_fits(result)
+        let window = call(name, r#"{"source_id":"runbook","document_id":"DOC-1","char_start":10,"max_chars":250,"chunk_id":"c-1"}"#)?
+        assert shown(window, "char_end") == "260" && shown(window, "chunk_ids") == "[\"c-1\"]"
+        for id in ["NO-SUCH-DOC", "DOC-RESTRICTED"] { assert refusal(name, "{\"source_id\":\"runbook\",\"document_id\":\"$id\"}") == "404 MCP_NOT_FOUND" }
+        assert refusal(name, r#"{"source_id":"runbook","document_id":"unsafe"}"#) == "500 MCP_OUTPUT_BLOCKED"
+        for extra in ["\"max_chars\":199", "\"neighbor_chunks\":3", "\"char_start\":false"] {
+            assert refusal(name, "{\"source_id\":\"runbook\",\"document_id\":\"DOC-1\",$extra}") == "400 MCP_INVALID_ARGUMENT"
+        }
+    }
+}
+
+test "the response budget keeps the first hit and drops context before slicing" {
+    let first = json("{\"snippet\":\"${std.text.repeat("𐍈", 8000)}\",\"context_before\":\"${std.text.repeat("x", 60000)}\",\"context_after\":\"feature\"}")
+    let result = trim_knowledge_search_budget(with_path(json("{}"), "items", dv.semantic_authoring.list_value([first])))?
+    assert shown(result, "items.0.context_before") == "null" && shown(result, "items.0.context_after") == "null"
+    assert dv.semantic_authoring.text(at_path(result, "items.0"), "snippet").len() > 0 && sdk_result_fits(result)
+    let chunks = repeated_items(dv.semantic_authoring.string(std.text.repeat("界", 1000)), 10)
+    let window = trim_document_window_budget(with_path(json("{\"text\":\"abc\",\"has_more\":false}"), "chunks", chunks))?
+    assert shown(window, "has_more") == "true" && shown(window, "text") == "\"abc\"" && sdk_result_fits(window)
+    assert (try trim_document_window_budget(with_path(json("{\"char_start\":9223372036854775807}"), "text", dv.semantic_authoring.string(std.text.repeat("x", 70000))))) is .Err(_)
+}

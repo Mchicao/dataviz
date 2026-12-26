@@ -1,0 +1,174 @@
+namespace dv.static_semantic_audit
+
+priv struct Reference {
+    lo: u64
+    hi: u64
+    table: str
+    name: str
+}
+
+priv struct Graph {
+    index: std.BTreeMap<str, u64>
+    edges: Vec<std.BTreeSet<str>>
+}
+
+priv struct Visit {
+    node: str
+    neighbors: Vec<str>
+    next: u64
+}
+
+priv fn word_matcher() -> regex.Matcher fails { Rejection } {
+    regex.Matcher.compile("^[\\p{L}\\p{N}_]$", regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail rejection("internal_error"),
+    }
+}
+
+priv fn literal_end(text: str, from: u64) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    let at = find_byte(text, from + 1, '"')
+    while at < text.len() {
+        if at + 1 == text.len() || text.byte(at + 1) != '"' { return .Some(at + 1) }
+        fallback = .Some(at + 1)
+        at = find_byte(text, at + 2, '"')
+    }
+    fallback
+}
+
+priv fn mask_literals(text: str) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    loop {
+        let start = find_byte(text, cursor, '"')
+        let .Some(end) = literal_end(text, start) else { break }
+        out.push(text[cursor..start])
+        let at = start
+        while at < end {
+            out.push(" ")
+            at += std.text.decode_char(text, at).len
+        }
+        cursor = end
+    }
+    out.push(text[cursor..])
+    out
+}
+
+priv fn is_word_at(text: str, at: u64, word: regex.Matcher) -> bool {
+    let c = text.byte(at)
+    if c < 0x80 { return c == '_' || std.text.is_ascii_alnum(c) }
+    regex.is_match(word, text[at..at + std.text.decode_char(text, at).len])
+}
+
+priv fn word_end(text: str, from: u64, word: regex.Matcher) -> u64 {
+    let at = from
+    while at < text.len() && is_word_at(text, at, word) { at += std.text.decode_char(text, at).len }
+    at
+}
+
+priv fn qualified_references(text: str, word: regex.Matcher) -> Vec<Reference> {
+    let out: Vec<Reference> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        let lo = at
+        let name_lo = at
+        let name_hi = at
+        let open = at
+        if c == '\'' {
+            name_lo = at + 1
+            name_hi = find_byte(text, name_lo, '\'')
+            open = name_hi + 1
+            at += 1
+            if name_hi == name_lo { continue }
+        } else if c == '_' || std.text.is_ascii_alpha(c) {
+            name_hi = word_end(text, at, word)
+            open = name_hi
+            at = name_hi
+        } else {
+            at += 1
+            continue
+        }
+        if open + 1 >= text.len() || text.byte(open) != '[' || text.byte(open + 1) == ']' { continue }
+        let close = find_byte(text, open + 1, ']')
+        if close == text.len() { break }
+        out.push(Reference { lo, hi: close + 1, table: text[name_lo..name_hi].clone(), name: text[open + 1..close].clone() })
+        at = close + 1
+    }
+    out
+}
+
+priv fn is_blocked(text: str, start: u64, word: regex.Matcher) -> bool {
+    if start == 0 { return false }
+    let before = text.byte(start - 1)
+    before == '\'' || before == ']' || is_word_at(text, std.text.char_start_before(text, start), word)
+}
+
+priv fn unqualified_references(text: str, qualified: Vec<Reference>, word: regex.Matcher) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let covered: u64 = 0
+    loop {
+        let start = find_byte(text, at, '[')
+        if start + 1 >= text.len() { break }
+        at = start + 1
+        if text.byte(at) == ']' { continue }
+        let close = find_byte(text, at, ']')
+        if close == text.len() { break }
+        if is_blocked(text, start, word) { continue }
+        at = close + 1
+        while covered < qualified.len() && qualified[covered].hi <= start { covered += 1 }
+        if covered < qualified.len() && qualified[covered].lo <= start { continue }
+        out.push(text[start + 1..close].clone())
+    }
+    out
+}
+
+priv fn connect(mut graph: Graph, source: str, target: str) {
+    let slot = graph.index.get_cloned(source) ?? graph.edges.len()
+    if slot == graph.edges.len() {
+        graph.index.insert(source.clone(), slot)
+        graph.edges.push(std.BTreeSet.new<str>())
+    }
+    let _ = graph.edges[slot].insert(target.clone())
+}
+
+priv fn visit(graph: Graph, node: str) -> Visit {
+    let neighbors: Vec<str> = []
+    if graph.index.get_cloned(node) is .Some(slot) { neighbors = graph.edges[slot].to_vec_cloned() }
+    Visit { node: node.clone(), neighbors, next: 0 }
+}
+
+priv fn cycle_from(active: Vec<str>, node: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in active { if !out.is_empty() || item == node { out.push(item.clone()) } }
+    out.push(node.clone())
+    out
+}
+
+priv fn find_cycle(graph: Graph) -> Option<Vec<str>> {
+    let visited: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for candidate in graph.index.keys_cloned() {
+        if !visited.insert(candidate.clone()) { continue }
+        let active: Vec<str> = [candidate.clone()]
+        let on_path: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let _ = on_path.insert(candidate.clone())
+        let stack: Vec<Visit> = [visit(graph, candidate)]
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            if stack[top].next == stack[top].neighbors.len() {
+                let _ = on_path.remove(stack[top].node)
+                stack.truncate(top)
+                active.truncate(top)
+                continue
+            }
+            let next = stack[top].neighbors[stack[top].next].clone()
+            stack[top].next += 1
+            if on_path.contains(next) { return .Some(cycle_from(active, next)) }
+            if !visited.insert(next.clone()) { continue }
+            let _ = on_path.insert(next.clone())
+            active.push(next.clone())
+            stack.push(visit(graph, next))
+        }
+    }
+    .None
+}

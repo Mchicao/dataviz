@@ -1,0 +1,97 @@
+namespace dv.semantic_authoring
+
+priv const EXECUTABLE_SQL: Option<regex.Matcher> = compiled(r"(?is)\b(select|insert|update|delete|merge|create|drop|alter|truncate)\b[^;\n]{0,60}?\b(from|into|table|values|set)\b")
+priv const USERINFO: Option<regex.Matcher> = compiled(r"://[^\s/@]+:[^\s/@]+@")
+priv const SECRET_ASSIGNMENT: Option<regex.Matcher> = compiled(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|connection[_-]?string|dsn)\s*[:=]\s*\S+")
+priv const PRIVATE_KEY: Option<regex.Matcher> = compiled(r"-----BEGIN [^-]+ PRIVATE KEY-----")
+priv const PYTHON_WORD: Option<regex.Matcher> = compiled(r"^[\p{L}\p{N}_]$")
+
+priv fn compiled(pattern: str) -> Option<regex.Matcher> {
+    try regex.Matcher.compile(pattern, regex.CompileOptions {})
+}
+
+priv fn matches(rule: Option<regex.Matcher>, content: str) -> bool {
+    match rule {
+        .Some(matcher) => regex.is_match(matcher, content),
+        .None => true,
+    }
+}
+
+priv fn folded_key(key: str) -> str {
+    let out = ""
+    for c in key.chars() {
+        match c {
+            0x17f => out.push("s"),
+            0xdf | 0x1e9e => out.push("ss"),
+            0x212a => out.push("k"),
+            0xfb00 => out.push("ff"),
+            0xfb01 => out.push("fi"),
+            0xfb02 => out.push("fl"),
+            0xfb03 => out.push("ffi"),
+            0xfb04 => out.push("ffl"),
+            0xfb05 | 0xfb06 => out.push("st"),
+            _ => out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c }),
+        }
+    }
+    out
+}
+
+pub fn is_forbidden_key(key: str) -> bool {
+    match folded_key(key) {
+        "raw_sql" | "query" | "secret" | "password" | "token" | "connection_string" | "dsn" | "sql" => true,
+        _ => false,
+    }
+}
+
+priv fn python_regex_view(content: str) -> str {
+    let out = ""
+    for c in content.chars() {
+        if c == 0x130 || c == 0x131 {
+            out.push("i")
+        } else if c >= 0x1c && c <= 0x1f {
+            out.push(" ")
+        } else if c < 0x80 {
+            out.push_scalar(c)
+        } else {
+            let python_word = matches(PYTHON_WORD, std.text.from_scalar(c))
+            let regex_word = regex.is_word_scalar(c)
+            if python_word == regex_word {
+                out.push_scalar(c)
+            } else {
+                out.push(if python_word { "0" } else { "#" })
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_string(content: str, context: str) fails { Invalid } {
+    let folded = python_regex_view(content)
+    if matches(USERINFO, folded) { fail invalid("$context property value embeds userinfo credentials") }
+    if matches(SECRET_ASSIGNMENT, folded) { fail invalid("$context property value embeds a secret assignment") }
+    if matches(PRIVATE_KEY, folded) { fail invalid("$context property value embeds a private key") }
+    if matches(EXECUTABLE_SQL, folded) { fail invalid("$context property value embeds executable SQL") }
+}
+
+priv fn scan_item(value: std.json.Value, context: str) fails { Invalid } {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {}
+        .Str { value: content } => scan_string(content, context)?,
+        .List { items } => {
+            for i in 0..items.len() { scan_item(items.get(i), context)? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if is_forbidden_key(keys.get(i)) {
+                    fail invalid("$context properties contains forbidden carrier key ${py_str(keys.get(i))}")
+                }
+                scan_item(values.get(i), context)?
+            }
+        }
+    }
+}
+
+pub fn scan_properties(properties: std.json.Value, context: str) fails { Invalid } {
+    if !properties.is_object() { fail invalid("$context properties must be an object") }
+    scan_item(properties, context)?
+}

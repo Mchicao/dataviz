@@ -1,0 +1,88 @@
+namespace dv.parquet_writer
+
+priv const T_TRUE: u8 = 1
+priv const T_FALSE: u8 = 2
+priv const T_I32: u8 = 5
+priv const T_I64: u8 = 6
+priv const T_BINARY: u8 = 8
+priv const T_LIST: u8 = 9
+priv const T_STRUCT: u8 = 12
+
+struct Thrift {
+    out: std.bytes.Bytes
+    last: Vec<u8>
+}
+
+fn Thrift.new() -> Thrift { Thrift { out: std.bytes.Bytes.new(), last: [0] } }
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let left = value
+    while left >= 128 {
+        out.push_byte((left & 127).to_u8() | 128)
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+@overflow(wrap)
+priv fn zigzag(value: i64) -> u64 { ((value << 1) ^ (value >> 63)).cast_unsigned() }
+
+fn Thrift.field(mut t: Thrift, id: u8, kind: u8) {
+    let depth = t.last.len() - 1
+    t.out.push_byte(((id - t.last[depth]) << 4) | kind)
+    t.last[depth] = id
+}
+
+fn Thrift.int(mut t: Thrift, id: u8, value: i64) {
+    t.field(id, T_I32)
+    push_varint(mut t.out, zigzag(value))
+}
+
+fn Thrift.long(mut t: Thrift, id: u8, value: u64) {
+    t.field(id, T_I64)
+    push_varint(mut t.out, zigzag(value.to_i64()))
+}
+
+fn Thrift.flag(mut t: Thrift, id: u8, value: bool) { t.field(id, if value { T_TRUE } else { T_FALSE }) }
+
+fn Thrift.raw(mut t: Thrift, bytes: [u8]) {
+    push_varint(mut t.out, bytes.len)
+    t.out.push_bytes(bytes)
+}
+
+fn Thrift.binary(mut t: Thrift, id: u8, bytes: [u8]) {
+    t.field(id, T_BINARY)
+    t.raw(bytes)
+}
+
+fn Thrift.list(mut t: Thrift, id: u8, kind: u8, count: u64) {
+    t.field(id, T_LIST)
+    if count < 15 {
+        t.out.push_byte((count.to_u8() << 4) | kind)
+    } else {
+        t.out.push_byte(0xf0 | kind)
+        push_varint(mut t.out, count)
+    }
+}
+
+fn Thrift.longs(mut t: Thrift, id: u8, values: Vec<u64>) {
+    t.list(id, T_I64, values.len())
+    for value in values { push_varint(mut t.out, zigzag(value.to_i64())) }
+}
+
+fn Thrift.open(mut t: Thrift) { t.last.push(0) }
+
+fn Thrift.child(mut t: Thrift, id: u8) {
+    t.field(id, T_STRUCT)
+    t.open()
+}
+
+fn Thrift.close(mut t: Thrift) {
+    t.out.push_byte(0)
+    t.last.truncate(t.last.len() - 1)
+}
+
+fn Thrift.empty_child(mut t: Thrift, id: u8) {
+    t.child(id)
+    t.close()
+}

@@ -1,0 +1,103 @@
+namespace dv.dax_result_comparator
+
+@derive(Copy)
+priv enum Number {
+    Bool(bool)
+    Integer(i64)
+    Float(f64)
+}
+
+priv fn number(v: std.json.Value) -> Number fails { Error } {
+    match v {
+        .Bool(b) => .Bool(b),
+        .Number(n) => {
+            if dv.pycompat.is_float_text(n.text) {
+                let .Some(f) = v.as_f64() else { fail .Rejected("nonfinite_float_scalar") }
+                return .Float(f)
+            }
+            let i = std.num.parse_i64(n.text) catch { _ => fail .Rejected("invalid_int_scalar") }
+            .Integer(i)
+        }
+        .Object { keys, values } => {
+            if keys.len() != 1 || keys.get(0) != r#"$nonfinite"# { fail .Rejected("invalid_numeric_scalar") }
+            match values.get(0).as_str() ?? "" {
+                "nan" => .Float(std.f64.NAN),
+                "inf" => .Float(std.f64.INFINITY),
+                "-inf" => .Float(std.f64.NEG_INFINITY),
+                _ => fail .Rejected("invalid_numeric_scalar"),
+            }
+        }
+        _ => fail .Rejected("invalid_numeric_scalar"),
+    }
+}
+
+priv fn optional(v: std.json.Value) -> Option<Number> fails { Error } {
+    if v.is_null() { .None } else { .Some(number(v)?) }
+}
+
+priv fn display(n: Number) -> str {
+    match n {
+        .Integer(i) => "$i",
+        .Bool(b) => if b { "True" } else { "False" },
+        .Float(f) => dv.pycompat.float_repr(f),
+    }
+}
+
+priv fn integer(n: Number) -> Option<std.bigint.BigInt> {
+    match n {
+        .Bool(b) => .Some(std.bigint.BigInt.from_i64(if b { 1 } else { 0 })),
+        .Integer(i) => .Some(std.bigint.BigInt.from_i64(i)),
+        .Float(_) => .None,
+    }
+}
+
+priv fn floating(n: Number) -> f64 {
+    match n {
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Integer(i) => i.to_f64(),
+        .Float(f) => f,
+    }
+}
+
+priv fn within(expected: Number, tolerance: Number, actual: Number) -> bool {
+    let abs = floating(expected).abs()
+    let limit = floating(tolerance) * (if abs > 1.0 { abs } else { 1.0 })
+    if integer(expected) is .Some(e) {
+        if integer(tolerance) is .Some(t) && e.abs().cmp(std.bigint.BigInt.one()) is .Greater {
+            let bound = t.mul(e.abs())
+            if integer(actual) is .Some(a) { return !(a.sub(e).abs().cmp(bound) is .Greater) }
+            let diff = (floating(actual) - floating(expected)).abs()
+            if diff >= 85070591730234615865843651857942052864.0 { return false }
+            let .Some(q) = rational.Rational.from_f64(diff) else { return false }
+            return !(q.cmp(rational.Rational.from_bigint(bound)) is .Greater)
+        }
+        if integer(actual) is .Some(a) {
+            let .Some(q) = rational.Rational.from_f64(limit) else { return limit == std.f64.INFINITY }
+            return !(rational.Rational.from_bigint(a.sub(e).abs()).cmp(q) is .Greater)
+        }
+    }
+    (floating(actual) - floating(expected)).abs() <= limit
+}
+
+priv struct Visual {
+    id: str
+    measure: str
+}
+
+priv fn result(visual: Visual, status: str, detail: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visual_id", .Str(visual.id.clone()))
+    out.push("measure", .Str(visual.measure.clone()))
+    out.push("status", .Str(status.clone()))
+    out.push("detail", .Str(detail.clone()))
+    out.finish()
+}
+
+priv fn compare(id: str, measure: str, expected: Option<Number>, tolerance: Option<Number>, actual: Option<Number>) -> std.json.Value fails { Error } {
+    let visual = Visual { id: id.clone(), measure: measure.clone() }
+    let .Some(e) = expected else { return result(visual, "not_evaluable", "missing expected_value") }
+    let .Some(a) = actual else { return result(visual, "not_evaluable", "missing dax_value") }
+    let .Some(t) = tolerance else { fail .Rejected("invalid_tolerance") }
+    if within(e, t, a) { return result(visual, "match", "") }
+    result(visual, "mismatch", "expected=${display(e)} dax=${display(a)}")
+}

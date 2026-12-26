@@ -1,0 +1,161 @@
+namespace dv.service_hydration
+
+priv const FUNCTION_COUNT: u64 = 485
+priv const MAX_FORMULA_DEPTH: u64 = 64
+
+priv const FUNCTION_ARGUMENTS: [u8; 485] = [
+    255, 3, 1, 1, 255, 255, 255, 255, 1, 1, 0, 254, 255, 2, 3, 1, 1, 1, 1, 0, 1, 1, 1, 1,
+    1, 1, 1, 2, 3, 4, 2, 3, 1, 1, 0, 0, 255, 255, 1, 2, 3, 3, 3, 3, 3, 3, 255, 3,
+    2, 4, 4, 4, 4, 1, 1, 1, 5, 5, 5, 5, 6, 3, 2, 0, 3, 3, 3, 1, 1, 1, 2, 1,
+    1, 1, 0, 1, 1, 1, 5, 2, 2, 3, 3, 1, 2, 0, 1, 1, 2, 0, 1, 2, 2, 2, 0, 0,
+    1, 2, 1, 1, 255, 4, 4, 2, 7, 1, 1, 2, 2, 2, 4, 1, 1, 1, 1, 2, 2, 2, 1, 4,
+    4, 1, 3, 1, 3, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 2, 2, 2, 2, 1, 1, 3, 4,
+    5, 3, 2, 2, 2, 255, 255, 1, 4, 5, 5, 5, 5, 1, 3, 4, 3, 1, 1, 1, 1, 1, 2, 6,
+    6, 255, 2, 4, 1, 0, 0, 2, 2, 3, 2, 1, 1, 1, 4, 255, 1, 2, 1, 2, 2, 3, 1, 3,
+    4, 255, 255, 3, 3, 2, 1, 3, 1, 1, 0, 0, 2, 3, 3, 4, 2, 2, 3, 3, 2, 2, 1, 1,
+    3, 0, 0, 5, 3, 0, 7, 0, 1, 0, 3, 255, 255, 1, 1, 1, 1, 1, 1, 3, 11, 1, 0, 2,
+    3, 5, 4, 4, 1, 0, 5, 5, 1, 0, 0, 1, 2, 2, 1, 255, 1, 1, 2, 3, 3, 1, 1, 1,
+    2, 3, 3, 3, 2, 255, 5, 1, 5, 4, 2, 2, 2, 3, 3, 1, 3, 3, 3, 1, 1, 2, 4, 3,
+    2, 4, 3, 3, 3, 4, 1, 3, 1, 3, 1, 2, 3, 3, 4, 2, 2, 2, 2, 2, 2, 3, 2, 2,
+    2, 2, 2, 2, 4, 4, 255, 255, 255, 255, 255, 255, 3, 2, 2, 2, 2, 3, 255, 2, 2, 4, 4, 3,
+    255, 2, 9, 2, 3, 4, 1, 1, 255, 3, 2, 1, 2, 1, 4, 3, 1, 2, 2, 4, 5, 2, 128, 2,
+    1, 255, 255, 255, 255, 255, 255, 255, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 255, 255, 3, 3, 4,
+    2, 1, 2, 2, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 3, 255, 255, 4, 1, 1, 2, 2, 2, 1, 1, 2, 2, 1, 2, 2, 2, 2, 3, 3, 6,
+    6, 5, 5, 5, 5, 5, 3, 3, 3, 7, 7, 2, 2, 2, 2, 6, 6, 2, 2, 3, 4, 4, 4, 4,
+    4, 4, 6, 6, 8, 8, 8, 8, 2, 2, 7, 7, 8, 8, 5, 3, 3, 255, 255, 255, 2, 4, 5, 1,
+    2, 128, 129, 3, 129,
+]
+
+priv struct NameFormula {
+    record: u64
+    sheets: u64
+}
+
+priv fn short_name_record(size: u64) -> SheetFault { sheet_fault("Unrecognized BrtName record length: $size") }
+
+priv fn stack_fault() -> SheetFault { sheet_fault("Invalid stack length") }
+
+priv fn is_formula_error(code: u8) -> bool {
+    match code {
+        0x00 | 0x07 | 0x0f | 0x17 | 0x1d | 0x24 | 0x2a | 0x2b => true
+        _ => false
+    }
+}
+
+priv fn need(data: [u8], at: u64, size: u64, formula: NameFormula) -> u64 fails { SheetFault } {
+    if at + size > data.len { fail short_name_record(formula.record) }
+    at + size
+}
+
+priv fn sheet_operand(data: [u8], at: u64, size: u64, formula: NameFormula) -> u64 fails { SheetFault } {
+    let next = need(data, at, size, formula)?
+    if u16_at(data, at).to_u64() >= formula.sheets { fail short_name_record(formula.record) }
+    next
+}
+
+priv fn attribute_operand(data: [u8], at: u64, stack: u64, formula: NameFormula) -> u64 fails { SheetFault } {
+    let next = need(data, at, 1, formula)?
+    match data[at] {
+        0x01 | 0x02 | 0x08 | 0x20 | 0x21 | 0x40 | 0x41 | 0x80 => need(data, next, 2, formula)?
+        0x04 => need(data, next, 10, formula)?
+        0x10 => {
+            let end = need(data, next, 2, formula)?
+            if stack == 0 { fail stack_fault() }
+            end
+        }
+        _ => fail sheet_fault("Unsupported etpg ${hex_number(data[at].to_u64(), true)}")
+    }
+}
+
+priv fn extended_operand(data: [u8], at: u64, formula: NameFormula) -> u64 fails { SheetFault } {
+    let next = need(data, at, 1, formula)?
+    match data[at] {
+        0x19 => need(data, next, 12, formula)?
+        0x1d => need(data, next, 4, formula)?
+        _ => fail sheet_fault("Unsupported etpg ${hex_number(data[at].to_u64(), true)}")
+    }
+}
+
+priv fn fixed_arguments(data: [u8], at: u64) -> u64 fails { SheetFault } {
+    let index = u16_at(data, at).to_u64()
+    if index > FUNCTION_COUNT { fail sheet_fault("Unsupported iftab ${hex_number(index, true)}") }
+    if index == FUNCTION_COUNT { 0 } else { FUNCTION_ARGUMENTS[index].to_u64() }
+}
+
+priv fn relative_operand(data: [u8], at: u64, size: u64, name: str) -> u64 fails { SheetFault } {
+    if at + size > data.len { fail short_fault(name, size, data.len - at) }
+    at + size
+}
+
+priv fn check_formula(data: [u8], formula: NameFormula, depth: u64) fails { SheetFault } {
+    if data.len == 0 { return }
+    if depth > MAX_FORMULA_DEPTH { fail sheet_fault("Formula of a defined name is nested more than $MAX_FORMULA_DEPTH levels") }
+    let stack: u64 = 0
+    let at: u64 = 0
+    while at < data.len {
+        let token = data[at]
+        at += 1
+        let base = if token >= 0x60 && token < 0x80 { token - 0x40 } else if token >= 0x40 && token < 0x60 { token - 0x20 } else { token }
+        let adds: u64 = 1
+        match base {
+            0x3a | 0x3c => at = sheet_operand(data, at, 8, formula)?
+            0x3b | 0x3d => at = sheet_operand(data, at, 14, formula)?
+            0x01 => at = relative_operand(data, at, 4, "PtgExp")?
+            0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x0e | 0x0f | 0x10 | 0x11 => {
+                if stack == 0 { fail stack_fault() }
+                stack -= 1
+                adds = 0
+            }
+            0x12 | 0x13 | 0x15 => {
+                if stack == 0 { fail stack_fault() }
+                adds = 0
+            }
+            0x14 => adds = 0
+            0x16 => {}
+            0x17 => {
+                let text = need(data, at, 2, formula)?
+                at = need(data, text, u16_at(data, at).to_u64() * 2, formula)?
+            }
+            0x18 => at = extended_operand(data, at, formula)?
+            0x19 => {
+                at = attribute_operand(data, at, stack, formula)?
+                adds = 0
+            }
+            0x1c => {
+                let next = need(data, at, 1, formula)?
+                if !is_formula_error(data[at]) { fail sheet_fault("Unsupported BErr ${hex_number(data[at].to_u64(), true)}") }
+                at = next
+            }
+            0x1d => at = need(data, at, 1, formula)?
+            0x1e => at = need(data, at, 2, formula)?
+            0x1f => at = need(data, at, 8, formula)?
+            0x20 => at = need(data, at, 14, formula)?
+            0x21 | 0x22 => {
+                let next = need(data, at, if base == 0x21 { 2 } else { 3 }, formula)?
+                let index = u16_at(data, if base == 0x21 { at } else { at + 1 }).to_u64()
+                let count = if base == 0x21 { fixed_arguments(data, at)? } else { data[at].to_u64() }
+                if stack < count { fail stack_fault() }
+                if index >= FUNCTION_COUNT { fail short_name_record(formula.record) }
+                stack -= count
+                at = next
+            }
+            0x23 => at = need(data, at, 4, formula)?
+            0x24 | 0x2a => at = need(data, at, 6, formula)?
+            0x25 | 0x2b => at = need(data, at, 12, formula)?
+            0x2c => at = relative_operand(data, at, 6, "PtgRefN")?
+            0x2d => at = relative_operand(data, at, 12, "PtgAreaN")?
+            0x26 | 0x27 | 0x28 | 0x29 => {
+                let size_at = if base == 0x29 { at } else { need(data, at, 4, formula)? }
+                let from = need(data, size_at, 2, formula)?
+                let to = need(data, from, u16_at(data, size_at).to_u64(), formula)?
+                check_formula(data[from..to], formula, depth + 1)?
+                at = to
+            }
+            0x39 => at = need(data, at, 6, formula)?
+            _ => fail sheet_fault("Unsupported Ptf ${hex_number(token.to_u64(), true)}")
+        }
+        stack += adds
+    }
+    if stack != 1 { fail stack_fault() }
+}

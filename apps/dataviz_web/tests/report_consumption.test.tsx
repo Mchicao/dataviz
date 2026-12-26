@@ -4,12 +4,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 import { App } from '../src/app';
 import type { RuntimePayload } from '../src/app';
-import {
-  deriveBookmarkScopeKey,
-  loadScopedBookmarks,
-  saveScopedBookmarks,
-  triggerNativeReportPrint,
-} from '../src/report';
+import { deriveBookmarkScopeKey } from '../src/report';
+import { loadScopedBookmarks, saveScopedBookmarks } from '../src/report/bookmarks';
 import { RENDER_PLAN_SCHEMA_VERSION } from '../src/runtime/types';
 
 function createConsumptionPayload(sourceName = 'Executive Revenue Report'): RuntimePayload {
@@ -181,12 +177,12 @@ describe('Report Viewer Consumption Workflows (Bookmarks, Detail/Tooltips, Nativ
       await waitFor(() => expect(screen.getByRole('figure', { name: 'Total Revenue: 880' })).toBeTruthy());
 
       fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
-      const nameInput = await screen.findByLabelText('New bookmark name');
+      const nameInput = await screen.findByLabelText('Nombre del marcador nuevo');
       fireEvent.change(nameInput, { target: { value: 'Tech Subcategory Focus' } });
       fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
       fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
-      expect(((await screen.findByLabelText('New bookmark name')) as HTMLInputElement).value).toBe('Tech Subcategory Focus');
-      fireEvent.click(screen.getByRole('button', { name: 'Capture' }));
+      expect(((await screen.findByLabelText('Nombre del marcador nuevo')) as HTMLInputElement).value).toBe('Tech Subcategory Focus');
+      fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
 
       expect(screen.getByText('Tech Subcategory Focus')).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (1)');
@@ -226,7 +222,7 @@ describe('Report Viewer Consumption Workflows (Bookmarks, Detail/Tooltips, Nativ
     }
   });
 
-  it('scopes persisted bookmarks by project/version/plan and never persists auth tokens or secret keys', () => {
+  it('scopes persisted bookmarks by project/version/plan and never persists auth tokens or secret keys', async () => {
     const firstPayload = createConsumptionPayload('Scoped Report A');
     const secondPayload = createConsumptionPayload('Scoped Report B');
 
@@ -279,7 +275,7 @@ describe('Report Viewer Consumption Workflows (Bookmarks, Detail/Tooltips, Nativ
     expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (0)');
 
     rerender(<App initialPayload={firstPayload} versionId="v-1" />);
-    expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (1)');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (1)'));
 
     rerender(<App initialPayload={secondPayload} versionId="v-2" />);
     expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (0)');
@@ -386,7 +382,7 @@ describe('Report Viewer Consumption Workflows (Bookmarks, Detail/Tooltips, Nativ
 
     const tooltip = await screen.findByRole('tooltip');
     expect(tooltip).toBeTruthy();
-    expect(tooltip.textContent).toContain('Page Tooltip: TooltipPage');
+    expect(tooltip.textContent).toContain('Vista previa: TooltipPage');
     expect(tooltip.textContent).toContain('34.5');
 
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -403,30 +399,17 @@ describe('Report Viewer Consumption Workflows (Bookmarks, Detail/Tooltips, Nativ
     expect(screen.getByRole('heading', { name: 'Details' })).toBeTruthy();
   });
 
-  it('triggers native browser print dialog and explicitly distinguishes it from programmatic PDF export', () => {
+  it('opens the browser print dialog', () => {
     const payload = createConsumptionPayload('Print Report');
     const printSpy = vi.fn();
     const originalPrint = window.print;
     window.print = printSpy;
 
     try {
-      const descriptor = triggerNativeReportPrint({
-        pageTitle: 'Summary',
-        reportTitle: 'Print Report',
-      });
-      expect(descriptor).toEqual({
-        invoked: true,
-        method: 'browser_print_dialog',
-        pageTitle: 'Summary',
-        programmaticPdfExport: false,
-        reportTitle: 'Print Report',
-      });
-      expect(printSpy).toHaveBeenCalledOnce();
-
       render(<App initialPayload={payload} />);
       const printButton = screen.getByRole('button', { name: 'Imprimir o guardar como PDF del navegador' });
       fireEvent.click(printButton);
-      expect(printSpy).toHaveBeenCalledTimes(2);
+      expect(printSpy).toHaveBeenCalledOnce();
     } finally {
       window.print = originalPrint;
     }

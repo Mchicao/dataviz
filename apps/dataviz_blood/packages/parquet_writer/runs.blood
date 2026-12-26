@@ -1,0 +1,56 @@
+namespace dv.parquet_writer
+
+priv const GROUP: u64 = 8
+priv const MAX_LITERALS: u64 = 504
+
+priv fn bit_width(count: u64) -> u64 { if count <= 1 { 0 } else { 64 - (count - 1).leading_zeros() } }
+
+priv fn runs_bound(width: u64, count: u64) -> u64 {
+    let groups = (count + GROUP - 1) / GROUP
+    std.num.max(groups * (1 + width), groups * (1 + (width + 7) / 8))
+}
+
+priv fn push_literals(mut out: std.bytes.Bytes, values: [u32], width: u64) {
+    if values.len == 0 { return }
+    let groups = (values.len + GROUP - 1) / GROUP
+    push_varint(mut out, (groups << 1) | 1)
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..groups * GROUP {
+        let value: u64 = if i < values.len { values[i].to_u64() } else { 0 }
+        held = held | (value << bits)
+        bits += width
+        while bits >= 8 {
+            out.push_byte((held & 255).to_u8())
+            held = held >> 8
+            bits -= 8
+        }
+    }
+}
+
+priv fn push_repeat(mut out: std.bytes.Bytes, value: u32, count: u64, width: u64) {
+    push_varint(mut out, count << 1)
+    for i in 0..(width + 7) / 8 { out.push_byte(((value.to_u64() >> (i * 8)) & 255).to_u8()) }
+}
+
+priv fn push_runs(mut out: std.bytes.Bytes, values: [u32], width: u64) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < values.len {
+        let end = at + 1
+        while end < values.len && values[end] == values[at] { end += 1 }
+        if end - at >= GROUP || (end == values.len && from == at) {
+            push_literals(mut out, values[from..at], width)
+            push_repeat(mut out, values[at], end - at, width)
+            at = end
+            from = end
+        } else {
+            at = std.num.min(at + GROUP, values.len)
+            if at - from >= MAX_LITERALS {
+                push_literals(mut out, values[from..at], width)
+                from = at
+            }
+        }
+    }
+    push_literals(mut out, values[from..at], width)
+}

@@ -1,0 +1,112 @@
+namespace dv.dataviz_server
+
+priv const INVALID_PROPOSAL: str = "INVALID_PROPOSAL_DECISION"
+
+priv fn refused_request(code: str, message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 400, code) }
+
+priv fn version_value(version: dv.service_core.Version) -> std.json.Value {
+    record_of([
+        ("id", dv.service_http.string(version.id)), ("project_id", dv.service_http.string(version.project_id)),
+        ("version_number", whole(version.version_number)), ("checksum", dv.service_http.string(version.checksum)),
+        ("is_active", .Bool { value: version.is_active }),
+        ("created_at", dv.service_http.string(dv.service_core.zuluformat(version.created_at.at))),
+    ]).finish()
+}
+
+priv bundle AuthoringHost = { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults }
+
+priv fn write_operations(write: dv.service_http.AuthoringWrite, operations: dv.service_http.Operations) -> std.json.Value needs { AuthoringHost } fails { dv.service_core.ServiceError } {
+        version_value(dv.store_authoring.apply_authoring_operations_to_draft(write.principal.tenant_id, write.project_id, dv.store_authoring.AuthoringRequest {
+            principal_id: write.principal.id.clone(),
+            idempotency_key: write.idempotency_key.clone(),
+            base_version: write.base_version,
+            base_checksum: write.base_checksum.clone(),
+            semantic_ops: operations.semantic_ops.clone(),
+            presentation_ops: operations.presentation_ops.clone(),
+            interaction_ops: operations.interaction_ops.clone(),
+            message: write.message.clone(),
+            can_manage_rls: write.can_manage_rls,
+            applied_proposal_id: .None,
+        })?)
+}
+
+priv fn write_rollback(write: dv.service_http.AuthoringWrite, target_version: i64) -> std.json.Value needs { AuthoringHost } fails { dv.service_core.ServiceError } {
+        version_value(dv.store_authoring.rollback_authoring_to_draft(write.principal.tenant_id, write.project_id, dv.store_authoring.RollbackRequest {
+            principal_id: write.principal.id.clone(),
+            idempotency_key: write.idempotency_key.clone(),
+            base_version: write.base_version,
+            base_checksum: write.base_checksum.clone(),
+            target_version,
+            message: write.message.clone(),
+            can_manage_rls: write.can_manage_rls,
+        })?)
+}
+
+priv fn history_anchor(id: Option<str>, number: Option<i64>) -> Option<dv.store_authoring.HistoryAnchor> fails { dv.service_core.ServiceError } {
+    if id is .Some(found) && number is .Some(version_number) {
+        return .Some(dv.store_authoring.HistoryAnchor { id: found.clone(), version_number })
+    }
+    if id.is_some() || number.is_some() { fail dv.service_core.ServiceError.bad_request("Invalid history anchor") }
+    .None
+}
+
+pub layer AuthoringReadStore.Postgres(pool: sql.pg.Pool): dv.service_http.AuthoringReadStore needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn wired() -> bool { true }
+    fn get_authoring_history_context(tenant: str, project: str, anchor_id: Option<str>, anchor_number: Option<i64>, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let anchor = history_anchor(anchor_id, anchor_number)?
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_history_context(tenant, project, anchor, published_only)?.to_value() }
+    }
+    fn list_authoring_version_metadata(tenant: str, project: str, anchor_number: i64, before_number: Option<i64>, limit: u64, published_only: bool) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        if limit > 9223372036854775807 { fail dv.service_core.ServiceError.internal("history limit overflow") }
+        let found = provide { sql.pg.Pooled(pool) } {
+            dv.store_authoring.list_authoring_version_metadata(tenant, project, anchor_number, before_number, limit.cast_signed(), published_only)?
+        }
+        [entry.to_value() for entry in found]
+    }
+    fn get_authoring_version_detail(tenant: str, project: str, version_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_version_detail(tenant, project, version_id)?.to_value() }
+    }
+}
+
+priv fn approval_refused(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 409, "APPROVAL_REJECTED") }
+
+priv fn confirmation(decision: std.json.Value, key: str) -> bool fails { dv.service_core.ServiceError } {
+    if decision.get_view(key).is_none() { return false }
+    let .Bool { value: confirmed } = field(decision, key) else { fail refused_request(INVALID_PROPOSAL, "Invalid $key.") }
+    confirmed
+}
+
+priv fn approve_checked(tenant_id: str, proposal_id: str, approver_id: str, decision: std.json.Value) -> dv.service_core.Version needs { AuthoringHost } fails { dv.service_core.ServiceError } {
+    if !decision.is_object() { fail refused_request(INVALID_PROPOSAL, "Expected a JSON object.") }
+    let destructive = confirmation(decision, "confirm_destructive")?
+    let high_cost = confirmation(decision, "confirm_high_cost")?
+    let tenant = dv.service_http.trimmed(tenant_id)
+    if tenant.is_empty() { fail approval_refused("tenant_id is required") }
+    let proposal = dv.service_http.trimmed(proposal_id)
+    if proposal.is_empty() { fail approval_refused("proposal_id is required") }
+    let approver = dv.service_http.trimmed(approver_id)
+    if approver.is_empty() { fail approval_refused("approver_id is required") }
+    if approver.starts_with("agent:") { fail approval_refused("Agent principals cannot approve proposals.") }
+    dv.store_authoring.approve_agent_proposal_to_draft(tenant, proposal, approver, destructive, high_cost) catch {
+        problem => fail if problem.status == 500 { approval_refused("Agent proposal approval failed.") } else { problem },
+    }
+}
+
+pub layer ProposalRepository.Postgres(pool: sql.pg.Pool, options: dv.service_query.SnapshotOptions): dv.service_http.ProposalRepository needs { RuntimeHost } {
+    fn wired() -> bool { true }
+    fn list_agent_proposals(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.list_agent_proposals(tenant, project)? }
+    }
+    fn agent_proposal_detail(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.agent_proposal_detail(tenant, project, proposal_id)? }
+    }
+    fn review_agent_proposal(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.review_agent_proposal(tenant, project, proposal_id)?.to_value() }
+    }
+    fn reject_agent_proposal(tenant: str, project: str, proposal_id: str, principal_id: str, expected_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.reject_agent_proposal(tenant, project, proposal_id, principal_id, expected_sha256)?.to_value() }
+    }
+    fn approve_proposal(principal: dv.service_core.Principal, project: str, proposal_id: str, decision: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live } { version_value(approve_checked(principal.tenant_id, proposal_id, principal.id, decision)?) }
+    }
+}

@@ -1,0 +1,57 @@
+namespace dv.store_platform
+
+priv fn raw_manifest() -> str {
+    let a = std.text.repeat("a", 64)
+    let b = std.text.repeat("b", 64)
+    "{\"tenant_id\":\"tenant-a\",\"datasource\":\"ventas ñ\",\"schema\":[{\"name\":\"id\",\"physical_type\":\"int64\",\"nullable\":false},{\"name\":\"monto\",\"physical_type\":\"decimal\",\"nullable\":true,\"precision\":18,\"scale\":2},{\"name\":\"cuando\",\"physical_type\":\"timestamp\",\"nullable\":true,\"time_unit\":\"us\",\"timezone\":\"UTC\"}],\"logical_content_sha256\":\"$a\",\"files\":[{\"reference\":\"objects/a\",\"sha256\":\"$a\",\"bytes\":10,\"rows\":2},{\"reference\":\"objects/b\",\"sha256\":\"$b\",\"bytes\":20,\"rows\":3}],\"total_rows\":5,\"provenance_references\":[\"src\"]}"
+}
+
+priv fn rejection(from: str, to: str) -> str fails { dv.service_core.ServiceError } {
+    let source = raw_manifest()
+    let changed = std.text.replace(source, from, to)
+    if changed == source { return "unchanged" }
+    match (try DatasetManifest.from_value(stored_json(changed)?)) {
+        .Ok(_) => "OK"
+        .Err(problem) => problem.message.clone()
+    }
+}
+
+test "the manifest digest matches Python" {
+    let manifest = DatasetManifest.from_value(stored_json(raw_manifest())?)?
+    assert manifest.sha256()? == "28988491d0813a8afeaf3a8e65ba62a33ec2908cba451bf32c43a5d56aefd24f"
+    assert DatasetManifest.from_value(manifest.to_value())?.sha256()? == manifest.sha256()?
+}
+
+test "inconsistent manifests are rejected" {
+    let upper = std.text.repeat("A", 64)
+    let lower = std.text.repeat("a", 64)
+    assert rejection("\"total_rows\":5", "\"total_rows\":6")? == "Dataset manifest row count mismatch"
+    assert rejection("\"scale\":2", "\"scale\":19")? == "Invalid decimal precision/scale"
+    assert rejection("\"physical_type\":\"int64\"", "\"physical_type\":\"int64\",\"precision\":4")? == "Only decimal fields declare precision/scale"
+    assert rejection("\"UTC\"", "\"CET\"")? == "Invalid timestamp semantics"
+    assert rejection("\"name\":\"monto\"", "\"name\":\"id\"")? == "Duplicate physical field"
+    assert rejection("\"sha256\":\"$lower\"", "\"sha256\":\"$upper\"")? == "Expected lowercase SHA-256"
+    assert rejection("\"total_rows\":5", "\"total_rows\":5,\"format_version\":2")? == "Unsupported dataset manifest version/encoding"
+    assert rejection("\"total_rows\":5", "\"total_rows\":5.0")? == "Invalid dataset manifest schema/files"
+    assert rejection("\"total_rows\":5", "\"total_rows\":5,\"extra\":1")? == "Invalid dataset manifest schema/files"
+}
+
+test "the binding digest matches Python and ignores insertion order" {
+    let item = PreparedSnapshot {
+        manifest: DatasetManifest.from_value(stored_json(raw_manifest())?)?,
+        manifest_sha256: std.text.repeat("a", 64),
+        manifest_key: "key",
+        dataset_name: "Ventas ñ",
+    }
+    let prepared = std.BTreeMap.new<str, PreparedSnapshot>()
+    prepared.insert("b", item.clone())
+    prepared.insert("a", item)
+    assert snapshot_binding_digest(prepared)? == "0dac8909d7c3aa966fc2cd16dd79c5b924e012ec19e337bf5bd4a511cb8be18e"
+    assert snapshot_binding_digest(std.BTreeMap.new<str, PreparedSnapshot>())? == dv.store.sha256_hex("[]")
+}
+
+test "snapshot prefixes accept only safe tenants" {
+    assert snapshot_prefix("tenant-a")? == "tenants/tenant-a/datasets"
+    let invalid: [str; 5] = ["", "../x", "a/b", "ñ", "a.b"]
+    for value in invalid { assert (try snapshot_prefix(value)).is_err() }
+}

@@ -1,0 +1,125 @@
+namespace dv.dataviz_mcp
+
+pub bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub const WIRE_SLICE_NS: u64 = 250000000
+pub const NS_PER_MILLISECOND: u64 = 1000000
+
+priv const WIRE_READ_BYTES: u64 = 65536
+priv const WRITE_NS: u64 = 30000000000
+priv const LINGER_NS: u64 = 1000000000
+priv const MAX_LINGER_BYTES: u64 = 4194304
+
+pub struct Link {
+    fd: std.os.Fd
+    slot: std.sync.IoSlot
+    readable: std.sync.WaitSource
+    finished: std.sync.WaitSource
+    received: std.bytes.Bytes
+    ended: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Wake { Readable, Finished, Expired, Cancelled }
+
+pub fn Link.open(move fd: std.os.Fd) -> Link needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(problem) {
+        std.sys.Net.close_quiet(move fd)
+        fail problem
+    }
+    let slot = std.sync.IoSlot.new()
+    let readable = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch {
+        problem => {
+            let _ = try std.sync.IoSlot.close(move slot)
+            std.sys.Net.close_quiet(move fd)
+            fail problem
+        }
+    }
+    let finished = slot.inbox()
+    Link { fd, slot, readable, finished, received: std.bytes.Bytes.new(), ended: false }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, slot, readable, finished, .. } = move link
+    let _ = try slot.remove(readable)
+    let _ = try slot.remove(finished)
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Link.signal(link: Link) -> Option<std.sync.InboxSignal> { link.slot.inbox_signal(link.finished) }
+
+pub fn Link.wait(mut link: Link, for_bytes: bool, for_work: bool, until: u64) -> Wake needs { std.sys.Poll } {
+    let sources = [
+        if for_bytes && !link.ended { link.readable } else { std.sync.WaitSource.none() },
+        if for_work { link.finished } else { std.sync.WaitSource.none() },
+    ]
+    let ready = std.sync.wait_any(mut link.slot, sources, .Some(until)) catch {
+        std.tasks.Cancelled { .. } => return .Cancelled,
+        std.sys.IoError { .. } => return .Cancelled,
+    }
+    match ready {
+        .Some(0) => .Readable,
+        .Some(_) => .Finished,
+        .None => .Expired,
+    }
+}
+
+priv fn is_passing(problem: std.sys.IoError) -> bool {
+    match problem.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EINTR || code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+pub fn Link.receive(mut link: Link, most: u64) -> u64 needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(link.fd, mut link.received, std.num.min<u64>(most, WIRE_READ_BYTES))) {
+        .Ok(got) => {
+            if got == 0 { link.ended = true }
+            got
+        }
+        .Err(problem) => {
+            if !is_passing(problem) { link.ended = true }
+            0
+        }
+    }
+}
+
+priv fn Link.wait_writable(link: Link, until: u64) -> bool needs { Wires } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = try {
+        std.sys.Poll.register_fd(mut poller, link.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let now = std.sys.Clock.now()
+        if until > now { std.sys.Poll.wait(mut poller, mut events, .Some(until - now))? > 0 } else { false }
+    } catch { problem => is_passing(problem) && !std.tasks.scope_cancelled() }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+pub fn Link.write_all(mut link: Link, data: std.bytes.Bytes) -> bool needs { Wires } {
+    let deadline = std.sys.Clock.now() + WRITE_NS
+    let sent: u64 = 0
+    while sent < data.len() {
+        match (try std.sys.Net.send_from(link.fd, data, sent)) {
+            .Ok(0) => return false,
+            .Ok(moved) => sent += moved,
+            .Err(problem) => {
+                if !is_passing(problem) || !link.wait_writable(deadline) { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn Link.linger(mut link: Link) needs { Wires } {
+    let deadline = std.sys.Clock.now() + LINGER_NS
+    let seen: u64 = 0
+    if (try std.sys.Net.shutdown_write(link.fd)) is .Err(_) { return () }
+    while seen < MAX_LINGER_BYTES && !link.ended {
+        if link.wait(true, false, deadline) != .Readable { return () }
+        link.received.clear()
+        seen += link.receive(WIRE_READ_BYTES)
+    }
+}

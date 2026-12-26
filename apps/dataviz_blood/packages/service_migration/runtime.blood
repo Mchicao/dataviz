@@ -1,0 +1,103 @@
+namespace dv.service_migration
+
+priv const PRINCIPAL_TTL_NS: i64 = 3600000000000
+
+pub service RefreshScheduler {
+    fn enqueue_due(tenant_id: str) fails { dv.service_core.ServiceError };
+}
+
+pub service TabularRefreshPoller {
+    fn configured() -> bool;
+    fn poll(tenant_id: str) fails { dv.service_core.ServiceError };
+}
+
+pub layer TabularRefreshPoller.Absent: TabularRefreshPoller {
+    fn configured() -> bool { false }
+    fn poll(tenant_id: str) fails { dv.service_core.ServiceError } { let _ = tenant_id }
+}
+
+pub service PrincipalIdentityStore {
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.store_platform.Grants fails { dv.service_core.ServiceError };
+}
+
+pub layer PrincipalIdentityStore.Postgres: PrincipalIdentityStore needs { sql.Db } {
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.store_platform.Grants fails { dv.service_core.ServiceError } {
+        dv.store_platform.principal_identity_grants(tenant_id, principal_id)?
+    }
+}
+
+priv fn durable_role_scopes(role: str) -> Vec<dv.service_core.Scope> {
+    match role {
+        "viewer" => [.Read],
+        "editor" => [.Read, .Write],
+        "owner" => [.Read, .Write, .Admin],
+        _ => [],
+    }
+}
+
+pub fn resolve_principal(tenant_id: str, principal_id: str) -> dv.service_core.Principal needs { PrincipalIdentityStore, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let found = PrincipalIdentityStore.principal_identity_grants(tenant_id, principal_id)?
+    if found.roles.is_empty() && found.permissions.is_empty() {
+        fail dv.service_core.ServiceError.new("The refresh identity no longer exists.", 403, "REFRESH_IDENTITY_REVOKED")
+    }
+    let granted: Vec<dv.service_core.Scope> = []
+    for role in found.roles {
+        for scope in durable_role_scopes(role) { granted.push(scope) }
+    }
+    for permission in [dv.service_core.Permission.ManageConnections, dv.service_core.Permission.Author] {
+        if among(found.permissions, permission.text()) { granted.push(.Write) }
+    }
+    let scopes: Vec<dv.service_core.Scope> = []
+    for candidate in [dv.service_core.Scope.Read, dv.service_core.Scope.Write, dv.service_core.Scope.Admin] {
+        let held = false
+        for scope in granted { held = held || scope == candidate }
+        if held { scopes.push(candidate) }
+    }
+    dv.service_core.Principal {
+        id: principal_id.clone(),
+        tenant_id: tenant_id.clone(),
+        issuer: "dataviz://worker/refresh",
+        audiences: ["dataviz-worker"],
+        scopes,
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns: dv.service_core.Moment.now().at.ns + PRINCIPAL_TTL_NS },
+    }
+}
+
+pub fn unresolved_enterprise_connector() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("Enterprise source credentials are not resolvable yet.", 409, "REFRESH_CONNECTOR_UNRESOLVED")
+}
+
+pub layer BeforePoll.Tick(maintenance: MaintenancePass): BeforePoll
+    needs { ExpiredAnalyses, ExpiredDocuments, MaintenanceStore, RefreshScheduler, TabularRefreshPoller, WorkerClock, std.Log, std.sys.Clock, std.sys.Random } {
+    let last_runs: std.sync.Mutex<std.BTreeMap<str, f64>> = std.sync.Mutex.new<std.BTreeMap<str, f64>>(std.BTreeMap.new<str, f64>())
+
+    fn before_poll(tenant_id: str) fails { dv.service_core.ServiceError } {
+        if (try RefreshScheduler.enqueue_due(tenant_id)) is .Err(error) {
+            dv.store_platform.log_internal(error)
+            std.Log.error("refresh_schedule_tick_failed", [.Str("tenant", tenant_id), .Str("error_code", error.code)])
+        }
+        if TabularRefreshPoller.configured() { TabularRefreshPoller.poll(tenant_id)? }
+        let now = WorkerClock.now()
+        let due = last_runs.with { mut held => take_due(maintenance, mut held, now) }
+        run_schedules(maintenance.tenants, due)
+    }
+}
+
+pub fn run_worker(settings: WorkerSettings)
+    needs {
+        ClaimRunner, DurableJobStore, ExpiredAnalyses, ExpiredDocuments, JobListener, LeaseWatch, MaintenanceStore, RefreshScheduler,
+        TabularRefreshPoller, WorkerClock, WorkerShutdown, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    }
+    fails { Misconfigured } {
+    if !TabularRefreshPoller.configured() { std.Log.info("tabular_refresh_disabled", [.Str("reason", "source_directory_not_injected")]) }
+    let maintenance = MaintenancePass.new(settings.tenants, settings.maintenance)?
+    let plan = WorkerPlan {
+        tenants: settings.tenants.clone(),
+        idle_seconds: settings.idle_seconds,
+        fallback_seconds: settings.fallback_seconds,
+        intervals: WorkerIntervals { lease_seconds: settings.lease_seconds, heartbeat_seconds: settings.heartbeat_seconds },
+    }
+    provide { BeforePoll.Tick(maintenance) } { run_worker_loop(plan)? }
+}

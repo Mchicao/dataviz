@@ -1,0 +1,227 @@
+namespace dv.service_connectors
+
+priv const DRIVE_FIELDS: str = "nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,webViewLink,description,parents)"
+priv const HOUR_MS: i64 = 3600000
+priv const MAX_BUCKETS: u64 = 61
+
+priv fn notion_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let params: Vec<(str, str)> = [("page_size", std.text.show(query.size))]
+    if next_page(query.cursor) is .Some(start) { params.push(("start_cursor", start)) }
+    get_request(query, "/v1/blocks/${resource_id(query.binding.scope)?}/children", params)
+}
+
+priv fn notion_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    let cursor = some_text(data, "next_cursor")
+    if is_flag(data, "has_more", true) && cursor.is_none() { fail invalid_value("Notion pagination incomplete") }
+    RecordPage { records: object_list(required_field(data, "results")?)?, cursor }
+}
+
+priv fn notion_evidence(scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    let record_id = required_text(item, "id")?
+    let kind = required_text(item, "type")?
+    let content = member_rich_text(item, kind)
+    if is_truthy_member(item, "has_children") { content.push("\n[child content not retrieved]") }
+    EvidenceInput {
+        record_id,
+        kind: EvidenceKind.Document,
+        title: kind,
+        content,
+        url: "https://www.notion.so/${resource_id(scope)?}",
+        updated: some_text(item, "last_edited_time"),
+    }
+}
+
+priv fn m365_path(scope: str) -> str fails { ConnectorInputError } {
+    let parts = std.text.split(scope, "/")
+    if parts.len() != 2 { fail invalid_value("M365 scope must be site-id/list-id") }
+    "/v1.0/sites/${resource_id(parts[0])?}/lists/${resource_id(parts[1])?}/items"
+}
+
+priv fn same_resource(a: std.url.Url, b: std.url.Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port && a.path == b.path
+}
+
+priv fn m365_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let path = m365_path(query.binding.scope)?
+    let .Some(link) = next_page(query.cursor) else {
+        return get_request(query, path, [("$$expand", "fields"), ("$$top", std.text.show(query.size))])
+    }
+    let expected = std.url.parse("${query.base_url}$path") catch {
+        std.Malformed { .. } => fail invalid_value("invalid Graph expected URL")
+    }
+    let candidate = std.url.parse(link) catch {
+        std.Malformed { .. } => fail invalid_value("Graph continuation escaped scoped list")
+    }
+    if !same_resource(candidate, expected) { fail invalid_value("Graph continuation escaped scoped list") }
+    HttpRequest { method: "GET", url: link, headers: query.headers.clone(), body: .None }
+}
+
+priv fn m365_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    RecordPage { records: object_list(required_field(data, "value")?)?, cursor: some_text(data, "@odata.nextLink") }
+}
+
+priv fn m365_evidence(item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    let record_id = required_text(item, "id")?
+    let fields = object_member(item, "fields")?
+    let content = python_json_dumps(fields, false, true)?
+    EvidenceInput {
+        record_id: record_id.clone(),
+        kind: EvidenceKind.Document,
+        title: some_text(fields, "Title") ?? record_id,
+        content,
+        url: member_text(item, "webUrl"),
+        updated: some_text(item, "lastModifiedDateTime"),
+    }
+}
+
+priv fn drive_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let folder = query.binding.scope.clone()
+    let _ = resource_id(folder)?
+    let params: Vec<(str, str)> = [
+        ("q", "'$folder' in parents and trashed = false"),
+        ("pageSize", std.text.show(query.size)),
+        ("fields", DRIVE_FIELDS.clone()),
+    ]
+    if next_page(query.cursor) is .Some(token) { params.push(("pageToken", token)) }
+    get_request(query, "/drive/v3/files", params)
+}
+
+priv fn drive_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    if is_truthy_member(data, "incompleteSearch") { fail invalid_value("Drive did not complete scoped search") }
+    RecordPage { records: object_list(required_field(data, "files")?)?, cursor: some_text(data, "nextPageToken") }
+}
+
+priv fn is_inside_folder(item: std.json.Value, folder: str) -> bool {
+    let .Some(parents) = item.get_view("parents") else { return false }
+    let .List { items } = parents else { return false }
+    let found = false
+    for i in 0..items.len() {
+        let .Some(parent) = items.get(i).as_str() else { return false }
+        if parent == folder { found = true }
+    }
+    found
+}
+
+priv fn drive_evidence(scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    if !is_inside_folder(item, scope) { fail invalid_value("Drive returned file outside authorized folder") }
+    let name = member_text(item, "name")
+    EvidenceInput {
+        record_id: required_text(item, "id")?,
+        kind: EvidenceKind.Metadata,
+        title: name.clone(),
+        content: joined([name.clone(), member_text(item, "description"), member_text(item, "mimeType")], "\n"),
+        url: member_text(item, "webViewLink"),
+        updated: some_text(item, "modifiedTime"),
+    }
+}
+
+priv fn is_datadog_metric(value: str) -> bool {
+    if value.is_empty() || value.len() > 200 || !is_letter(value.byte(0)) { return false }
+    for i in 1..value.len() {
+        if !is_word(value.byte(i)) || value.byte(i) == '-' { return false }
+    }
+    true
+}
+
+priv fn is_datadog_tag(value: str) -> bool {
+    let parts = std.text.split(value, ":")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for part in parts {
+        for i in 0..part.len() {
+            if !is_word(part.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn datadog_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let parts = std.text.split(query.binding.scope, "|")
+    if parts.len() != 2 || !is_datadog_metric(parts[0]) || !is_datadog_tag(parts[1]) {
+        fail invalid_value("Datadog scope must be metric|tag:value")
+    }
+    let end = std.i64.div_floor(query.now.ns, 1000000)
+    let source = std.json.object()
+    source.push("data_source", json_text("metrics"))
+    source.push("name", json_text("a"))
+    source.push("query", json_text("avg:${parts[0]}{${parts[1]}}"))
+    let queries = std.buf.new<std.json.Value>()
+    queries.push(source.finish())
+    let formula = std.json.object()
+    formula.push("formula", json_text("a"))
+    let formulas = std.buf.new<std.json.Value>()
+    formulas.push(formula.finish())
+    let attributes = std.json.object()
+    attributes.push("from", std.json.Value.from_i64(end - HOUR_MS))
+    attributes.push("to", std.json.Value.from_i64(end))
+    attributes.push("interval", std.json.Value.from_u64(60000))
+    attributes.push("queries", .List { items: queries })
+    attributes.push("formulas", .List { items: formulas })
+    let data = std.json.object()
+    data.push("type", json_text("timeseries_request"))
+    data.push("attributes", attributes.finish())
+    let body = std.json.object()
+    body.push("data", data.finish())
+    post_request(query, "/api/v2/query/timeseries", body.finish())
+}
+
+priv fn list_field(object: std.json.Value, key: str) -> view std.json.Value from object fails { ConnectorInputError } {
+    let .Some(value) = object.get_view(key) else { fail invalid_value("invalid or unbounded timeseries") }
+    if !value.is_array() { fail invalid_value("invalid or unbounded timeseries") }
+    value
+}
+
+priv fn check_point(point: std.json.Value) fails { ConnectorInputError } {
+    if point.is_null() { return }
+    let .Number { value: number } = point else { fail invalid_value("invalid numerical timeseries") }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    if !std.f64.is_finite(parsed ?? std.f64.INFINITY) { fail invalid_value("invalid numerical timeseries") }
+}
+
+priv fn check_points(points: std.json.Value, expected: u64) fails { ConnectorInputError } {
+    if !points.is_array() || points.len() != expected {
+        fail invalid_value("timeseries values do not align with timestamps")
+    }
+    let .List { items } = points else { return }
+    for i in 0..items.len() { check_point(items.get(i))? }
+}
+
+priv fn datadog_record(index: u64, times: std.json.Value, points: std.json.Value, series: std.json.Value) -> std.json.Value {
+    let record = std.json.object()
+    record.push("id", json_text(std.text.show(index)))
+    record.push("times", times)
+    record.push("values", points)
+    record.push("series", series)
+    record.finish()
+}
+
+priv fn datadog_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    if is_truthy_member(data, "errors") { fail invalid_value("Datadog returned query errors") }
+    let attributes = required_object(required_object(data, "data")?, "attributes")?
+    let series = object_list(required_field(attributes, "series")?)?
+    let times = list_field(attributes, "times")?
+    let values = list_field(attributes, "values")?
+    if series.len() != values.len() || times.len() > MAX_BUCKETS { fail invalid_value("invalid or unbounded timeseries") }
+    let records: Vec<std.json.Value> = []
+    let .List { items: rows } = values else { fail invalid_value("invalid or unbounded timeseries") }
+    for i in 0..series.len() {
+        check_points(rows.get(i), times.len())?
+        records.push(datadog_record(i, times, rows.get(i), series[i]))
+    }
+    RecordPage { records, cursor: .None }
+}
+
+priv fn datadog_evidence(base_url: str, scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    let title = std.text.split(scope, "|")[0].clone()
+    EvidenceInput {
+        record_id: "$title:${member_text(item, "id")}",
+        kind: EvidenceKind.Metric,
+        title: title.clone(),
+        content: python_json_dumps(item, true, true)?,
+        url: "$base_url/api/v2/query/timeseries",
+        updated: .None,
+    }
+}

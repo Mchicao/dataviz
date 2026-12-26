@@ -1,0 +1,435 @@
+namespace dv.dataset_snapshot
+
+priv const MAX_HINT_DEPTH: u64 = 64
+priv const MAX_HINT_TABLES: u64 = 1000000
+priv const MAX_HINT_SIZE: u64 = 2147483648
+
+priv const FIELD_NAME: u64 = 4
+priv const FIELD_TYPE_ID: u64 = 8
+priv const FIELD_TYPE: u64 = 10
+priv const FIELD_DICTIONARY: u64 = 12
+priv const FIELD_CHILDREN: u64 = 14
+
+priv enum HintType {
+    Known(arrow.DataType)
+    TextView
+    BinaryView
+    OtherDecimal
+    Other
+    Dictionary { value: Box<HintType> }
+}
+
+priv struct HintField {
+    name: str
+    data_type: HintType
+}
+
+@derive(Copy)
+priv enum HintShape {
+    Message
+    Schema
+    Field
+    KeyValue
+    Dictionary
+    Type { id: u64 }
+}
+
+priv enum HintSlot {
+    Number { width: u64 }
+    Text
+    Numbers { width: u64 }
+    Table { shape: HintShape }
+    Tables { shape: HintShape }
+    Union { key: u64 }
+}
+
+priv struct Walk {
+    depth: u64
+    tables: u64
+    size: u64
+}
+
+priv fn number_slots(widths: Vec<u64>) -> Vec<(u64, HintSlot)> {
+    let slots: Vec<(u64, HintSlot)> = []
+    for i in 0..widths.len() { slots.push((4 + 2 * i, HintSlot.Number { width: widths[i] })) }
+    slots
+}
+
+priv fn hint_type_slots(id: u64) -> Vec<(u64, HintSlot)> {
+    match id {
+        2 => number_slots([4, 1]),
+        3 | 8 | 11 | 18 => number_slots([2]),
+        7 => number_slots([4, 4, 4]),
+        9 => number_slots([2, 4]),
+        10 => [(4, HintSlot.Number { width: 2 }), (6, HintSlot.Text)],
+        14 => [(4, HintSlot.Number { width: 2 }), (6, HintSlot.Numbers { width: 4 })],
+        15 | 16 => number_slots([4]),
+        17 => number_slots([1]),
+        _ => [],
+    }
+}
+
+priv fn hint_shape_slots(shape: HintShape) -> Vec<(u64, HintSlot)> {
+    match shape {
+        .Message => [
+            (4, HintSlot.Number { width: 2 }),
+            (8, HintSlot.Union { key: 6 }),
+            (10, HintSlot.Number { width: 8 }),
+            (12, HintSlot.Tables { shape: .KeyValue }),
+        ],
+        .Schema => [
+            (4, HintSlot.Number { width: 2 }),
+            (6, HintSlot.Tables { shape: .Field }),
+            (8, HintSlot.Tables { shape: .KeyValue }),
+            (10, HintSlot.Numbers { width: 8 }),
+        ],
+        .Field => [
+            (FIELD_NAME, HintSlot.Text),
+            (6, HintSlot.Number { width: 1 }),
+            (FIELD_TYPE, HintSlot.Union { key: FIELD_TYPE_ID }),
+            (FIELD_DICTIONARY, HintSlot.Table { shape: .Dictionary }),
+            (FIELD_CHILDREN, HintSlot.Tables { shape: .Field }),
+            (16, HintSlot.Tables { shape: .KeyValue }),
+        ],
+        .KeyValue => [(4, HintSlot.Text), (6, HintSlot.Text)],
+        .Dictionary => [
+            (4, HintSlot.Number { width: 8 }),
+            (6, HintSlot.Table { shape: .Type { id: 2 } }),
+            (8, HintSlot.Number { width: 1 }),
+            (10, HintSlot.Number { width: 2 }),
+        ],
+        .Type { id } => hint_type_slots(id),
+    }
+}
+
+priv fn claim(raw: [u8], mut walk: Walk, at: u64, size: u64, align: u64) fails { Broken } {
+    if at % align != 0 || at > raw.len() || size > raw.len() - at { fail Broken { at } }
+    walk.size += size
+    if walk.size > MAX_HINT_SIZE { fail Broken { at } }
+}
+
+priv fn claim_u16(raw: [u8], mut walk: Walk, at: u64) -> u64 fails { Broken } {
+    claim(raw, mut walk, at, 2, 2)?
+    std.bytes.load_u16_le(raw, at).to_u64()
+}
+
+priv fn claim_u32(raw: [u8], mut walk: Walk, at: u64) -> u64 fails { Broken } {
+    claim(raw, mut walk, at, 4, 4)?
+    std.bytes.load_u32_le(raw, at).to_u64()
+}
+
+priv fn vtable_place(raw: [u8], table: u64) -> u64 fails { Broken } {
+    let place = table.to_i64() - std.bytes.load_i32_le(raw, table).to_i64()
+    if place < 0 || place.to_u64() >= raw.len() { fail Broken { at: table } }
+    place.to_u64()
+}
+
+priv fn claim_vector(raw: [u8], mut walk: Walk, at: u64, width: u64) -> (u64, u64) fails { Broken } {
+    let count = claim_u32(raw, mut walk, at)?
+    claim(raw, mut walk, at + 4, count * width, width)?
+    (at + 4, count)
+}
+
+priv fn verify_text(raw: [u8], mut walk: Walk, at: u64) fails { Broken } {
+    let (start, count) = claim_vector(raw, mut walk, at, 1)?
+    let end = start + count
+    if !std.bytes.is_valid_utf8(raw[start..end]) { fail Broken { at } }
+    if end >= raw.len() || raw[end] != 0 { fail Broken { at } }
+}
+
+priv fn verify_pointed(raw: [u8], mut walk: Walk, at: u64, shape: HintShape) fails { Broken } {
+    let offset = claim_u32(raw, mut walk, at)?
+    verify_table(raw, mut walk, at + offset, shape)?
+}
+
+priv fn verify_tables(raw: [u8], mut walk: Walk, at: u64, shape: HintShape) fails { Broken } {
+    let (start, count) = claim_vector(raw, mut walk, at, 4)?
+    for i in 0..count { verify_pointed(raw, mut walk, start + 4 * i, shape)? }
+}
+
+priv fn verify_union(raw: [u8], mut walk: Walk, shape: HintShape, key: u64, value: u64) fails { Broken } {
+    claim(raw, mut walk, key, 1, 1)?
+    let id = raw[key].to_u64()
+    if shape is .Message {
+        if id != 1 { fail Broken { at: key } }
+        return verify_pointed(raw, mut walk, value, .Schema)?
+    }
+    if id >= 1 && id <= 26 { verify_pointed(raw, mut walk, value, .Type { id })? }
+}
+
+priv fn verified_place(raw: [u8], mut walk: Walk, table: u64, slot: u64) -> Option<u64> fails { Broken } {
+    let vtable = vtable_place(raw, table)?
+    if slot >= std.bytes.load_u16_le(raw, vtable).to_u64() { return .None }
+    let offset = claim_u16(raw, mut walk, vtable + slot)?
+    if offset == 0 { .None } else { .Some(table + offset) }
+}
+
+priv fn verify_slot(raw: [u8], mut walk: Walk, place: u64, slot: HintSlot) fails { Broken } {
+    match slot {
+        .Number { width } => claim(raw, mut walk, place, width, width)?,
+        .Text => {
+            let offset = claim_u32(raw, mut walk, place)?
+            verify_text(raw, mut walk, place + offset)?
+        }
+        .Numbers { width } => {
+            let offset = claim_u32(raw, mut walk, place)?
+            let _ = claim_vector(raw, mut walk, place + offset, width)?
+        }
+        .Table { shape } => verify_pointed(raw, mut walk, place, shape)?,
+        .Tables { shape } => {
+            let offset = claim_u32(raw, mut walk, place)?
+            verify_tables(raw, mut walk, place + offset, shape)?
+        }
+        .Union { .. } => {}
+    }
+}
+
+priv fn verify_table(raw: [u8], mut walk: Walk, table: u64, shape: HintShape) fails { Broken } {
+    claim(raw, mut walk, table, 4, 4)?
+    let vtable = vtable_place(raw, table)?
+    let length = claim_u16(raw, mut walk, vtable)?
+    if length % 2 != 0 { fail Broken { at: vtable } }
+    claim(raw, mut walk, vtable, length, 1)?
+    walk.tables += 1
+    walk.depth += 1
+    if walk.tables > MAX_HINT_TABLES || walk.depth > MAX_HINT_DEPTH { fail Broken { at: table } }
+    for (slot, kind) in hint_shape_slots(shape) {
+        let found = verified_place(raw, mut walk, table, slot)?
+        if kind is .Union { key } {
+            let tag = verified_place(raw, mut walk, table, key)?
+            if tag.is_some() != found.is_some() { fail Broken { at: table } }
+            if tag is .Some(from) && found is .Some(place) { verify_union(raw, mut walk, shape, from, place)? }
+        } else if found is .Some(place) {
+            verify_slot(raw, mut walk, place, kind)?
+        }
+    }
+    walk.depth -= 1
+}
+
+priv fn slot_place(raw: [u8], table: u64, slot: u64) -> Option<u64> fails { Broken } {
+    let vtable = vtable_place(raw, table)?
+    if slot >= std.bytes.load_u16_le(raw, vtable).to_u64() { return .None }
+    let offset = std.bytes.load_u16_le(raw, vtable + slot).to_u64()
+    if offset == 0 { .None } else { .Some(table + offset) }
+}
+
+priv fn pointed(raw: [u8], at: u64) -> u64 { at + std.bytes.load_u32_le(raw, at).to_u64() }
+
+priv fn slot_target(raw: [u8], table: u64, slot: u64) -> Option<u64> fails { Broken } {
+    let .Some(place) = slot_place(raw, table, slot)? else { return .None }
+    .Some(pointed(raw, place))
+}
+
+priv fn slot_i32(raw: [u8], table: u64, slot: u64, absent: i64) -> i64 fails { Broken } {
+    let .Some(place) = slot_place(raw, table, slot)? else { return absent }
+    std.bytes.load_i32_le(raw, place).to_i64()
+}
+
+priv fn slot_code(raw: [u8], table: u64, slot: u64, absent: u64) -> u64 fails { Broken } {
+    let .Some(place) = slot_place(raw, table, slot)? else { return absent }
+    std.bytes.load_u16_le(raw, place).to_u64()
+}
+
+priv fn slot_flag(raw: [u8], table: u64, slot: u64) -> bool fails { Broken } {
+    let .Some(place) = slot_place(raw, table, slot)? else { return false }
+    raw[place] != 0
+}
+
+priv fn slot_text(raw: [u8], table: u64, slot: u64) -> Option<str> fails { Broken } {
+    let .Some(place) = slot_target(raw, table, slot)? else { return .None }
+    let count = std.bytes.load_u32_le(raw, place).to_u64()
+    .Some(std.text.from_utf8_lossy(raw[place + 4..place + 4 + count]))
+}
+
+priv fn integer_hint(raw: [u8], table: u64) -> HintType fails { Broken } {
+    let signed = slot_flag(raw, table, 6)?
+    .Known(match slot_i32(raw, table, 4, 0)? {
+        8 => if signed { arrow.DataType.Int8 } else { arrow.DataType.UInt8 },
+        16 => if signed { arrow.DataType.Int16 } else { arrow.DataType.UInt16 },
+        32 => if signed { arrow.DataType.Int32 } else { arrow.DataType.UInt32 },
+        64 => if signed { arrow.DataType.Int64 } else { arrow.DataType.UInt64 },
+        _ => fail Broken { at: table },
+    })
+}
+
+priv fn unit_hint(raw: [u8], table: u64, absent: u64) -> arrow.TimeUnit fails { Broken } {
+    match slot_code(raw, table, 4, absent)? {
+        0 => arrow.TimeUnit.Second,
+        1 => arrow.TimeUnit.Millisecond,
+        2 => arrow.TimeUnit.Microsecond,
+        3 => arrow.TimeUnit.Nanosecond,
+        _ => fail Broken { at: table },
+    }
+}
+
+priv fn time_hint(raw: [u8], table: u64) -> HintType fails { Broken } {
+    let unit = unit_hint(raw, table, 1)?
+    let coarse = unit == arrow.TimeUnit.Second || unit == arrow.TimeUnit.Millisecond
+    match slot_i32(raw, table, 6, 32)? {
+        32 => if coarse { .Known(.Time32 { unit }) } else { fail Broken { at: table } },
+        64 => if coarse { fail Broken { at: table } } else { .Known(.Time64 { unit }) },
+        _ => fail Broken { at: table },
+    }
+}
+
+priv fn decimal_hint(raw: [u8], table: u64) -> HintType fails { Broken } {
+    let precision = slot_i32(raw, table, 4, 0)?
+    let scale = slot_i32(raw, table, 6, 0)?
+    if precision < 0 || precision > 255 || scale < -128 || scale > 127 { fail Broken { at: table } }
+    match slot_i32(raw, table, 8, 128)? {
+        128 => .Known(.Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }),
+        32 | 64 | 256 => .OtherDecimal,
+        _ => fail Broken { at: table },
+    }
+}
+
+priv fn children_of(raw: [u8], field: u64) -> Option<Vec<u64>> fails { Broken } {
+    let .Some(vector) = slot_target(raw, field, FIELD_CHILDREN)? else { return .None }
+    let tables: Vec<u64> = []
+    for i in 0..std.bytes.load_u32_le(raw, vector).to_u64() { tables.push(pointed(raw, vector + 4 + 4 * i)) }
+    .Some(tables)
+}
+
+priv fn nested_hint(raw: [u8], field: u64, wanted: Option<u64>) -> HintType fails { Broken } {
+    let children = children_of(raw, field)?
+    if wanted is .Some(count) && (children.is_none() || (children ?? []).len() != count) { fail Broken { at: field } }
+    for child in children ?? [] { let _ = read_hint(raw, child)? }
+    .Other
+}
+
+priv fn check_union_ids(raw: [u8], table: u64, count: u64) fails { Broken } {
+    let .Some(vector) = slot_target(raw, table, 6)? else {
+        if count > 128 { fail Broken { at: table } }
+        return
+    }
+    if std.bytes.load_u32_le(raw, vector).to_u64() != count || count > 128 { fail Broken { at: vector } }
+    let seen: Vec<u8> = []
+    for i in 0..count {
+        let id = raw[vector + 4 + 4 * i]
+        if id > 127 || seen.contains(id) { fail Broken { at: vector } }
+        seen.push(id)
+    }
+}
+
+priv fn union_hint(raw: [u8], field: u64, table: u64) -> HintType fails { Broken } {
+    if slot_code(raw, table, 4, 0)? > 1 { fail Broken { at: table } }
+    let hint = nested_hint(raw, field, .None)?
+    check_union_ids(raw, table, (children_of(raw, field)? ?? []).len())?
+    hint
+}
+
+priv fn plain_hint(raw: [u8], field: u64) -> HintType fails { Broken } {
+    let .Some(table) = slot_target(raw, field, FIELD_TYPE)? else { fail Broken { at: field } }
+    let .Some(tag) = slot_place(raw, field, FIELD_TYPE_ID)? else { fail Broken { at: field } }
+    match raw[tag] {
+        1 => .Known(.Null),
+        2 => integer_hint(raw, table)?,
+        3 => match slot_code(raw, table, 4, 0)? {
+            0 => .Other,
+            1 => .Known(.Float32),
+            2 => .Known(.Float64),
+            _ => fail Broken { at: table },
+        },
+        4 => .Known(.Binary),
+        5 => .Known(.Utf8),
+        6 => .Known(.Boolean),
+        7 => decimal_hint(raw, table)?,
+        8 => match slot_code(raw, table, 4, 1)? {
+            0 => .Known(.Date32),
+            1 => .Known(.Date64),
+            _ => fail Broken { at: table },
+        },
+        9 => time_hint(raw, table)?,
+        10 => .Known(.Timestamp { unit: unit_hint(raw, table, 0)?, timezone: slot_text(raw, table, 6)? }),
+        11 => if slot_code(raw, table, 4, 0)? > 2 { fail Broken { at: table } } else { .Other },
+        12 | 16 | 17 | 21 | 25 | 26 => nested_hint(raw, field, .Some(1))?,
+        13 => nested_hint(raw, field, .None)?,
+        14 => union_hint(raw, field, table)?,
+        15 => .Other,
+        18 => .Known(.Duration { unit: unit_hint(raw, table, 1)? }),
+        19 => .Known(.LargeBinary),
+        20 => .Known(.LargeUtf8),
+        22 => nested_hint(raw, field, .Some(2))?,
+        23 => .BinaryView,
+        24 => .TextView,
+        _ => fail Broken { at: tag },
+    }
+}
+
+priv fn read_hint(raw: [u8], field: u64) -> HintField fails { Broken } {
+    let name = slot_text(raw, field, FIELD_NAME)? ?? ""
+    let .Some(dictionary) = slot_target(raw, field, FIELD_DICTIONARY)? else {
+        return HintField { name, data_type: plain_hint(raw, field)? }
+    }
+    let .Some(index) = slot_target(raw, dictionary, 6)? else { fail Broken { at: dictionary } }
+    let _ = integer_hint(raw, index)?
+    HintField { name, data_type: .Dictionary { value: Box.new(plain_hint(raw, field)?) } }
+}
+
+priv fn is_big_decimal(raw: [u8], schema: u64, field: u64) -> bool fails { Broken } {
+    let .Some(tag) = slot_place(raw, field, FIELD_TYPE_ID)? else { return false }
+    raw[tag] == 7 && slot_code(raw, schema, 4, 0)? == 1
+}
+
+priv fn read_hint_schema(message: [u8]) -> Vec<HintField> fails { Broken } {
+    let framed = message.len() > 8 && std.bytes.load_u32_le(message, 0) == 0xffffffff
+    let raw = if framed { message[8..] } else { message }
+    let walk = Walk { depth: 0, tables: 0, size: 0 }
+    verify_pointed(raw, mut walk, 0, .Message)?
+    let .Some(schema) = slot_target(raw, pointed(raw, 0), 8)? else { fail Broken { at: 0 } }
+    let .Some(vector) = slot_target(raw, schema, 6)? else { fail Broken { at: schema } }
+    let fields: Vec<HintField> = []
+    for i in 0..std.bytes.load_u32_le(raw, vector).to_u64() {
+        let field = pointed(raw, vector + 4 + 4 * i)
+        if is_big_decimal(raw, schema, field)? { fail Broken { at: field } }
+        fields.push(read_hint(raw, field)?)
+    }
+    fields
+}
+
+priv fn hinted_timestamp(stored: arrow.DataType, hint: arrow.DataType) -> arrow.DataType {
+    let .Timestamp { unit, timezone } = hint else { return stored.clone() }
+    match stored {
+        .Int32 | .Int64 => hint.clone(),
+        .Timestamp { unit: own, timezone: zone } => {
+            let same = own == unit && timezone.is_some()
+            let coarser = own == arrow.TimeUnit.Nanosecond && zone.is_none() && unit != arrow.TimeUnit.Nanosecond
+            if same || coarser { hint.clone() } else { stored.clone() }
+        }
+        _ => stored.clone(),
+    }
+}
+
+priv fn unless(replaced: bool, stored: arrow.DataType) -> Option<arrow.DataType> {
+    if replaced { .None } else { .Some(stored.clone()) }
+}
+
+priv fn hinted_known(stored: arrow.DataType, hint: arrow.DataType) -> Option<arrow.DataType> {
+    let is_text = stored == arrow.DataType.Utf8
+    let is_binary = stored == arrow.DataType.Binary
+    let is_long = stored == arrow.DataType.Int64
+    match hint {
+        .Timestamp { .. } => .Some(hinted_timestamp(stored, hint)),
+        .Time32 { .. } => unless(stored == arrow.DataType.Int32, stored),
+        .Time64 { .. } | .Duration { .. } => unless(is_long, stored),
+        .Date64 => unless(is_long || stored == arrow.DataType.Date32, stored),
+        .Utf8 => .Some(if is_binary { arrow.DataType.Utf8 } else { stored.clone() }),
+        .LargeUtf8 => unless(is_text || is_binary, stored),
+        .LargeBinary => unless(is_binary, stored),
+        _ => .Some(stored.clone()),
+    }
+}
+
+priv fn hinted(stored: arrow.DataType, hint: HintType) -> Option<arrow.DataType> {
+    match hint {
+        .Known(known) => hinted_known(stored, known),
+        .TextView => unless(stored == arrow.DataType.Utf8 || stored == arrow.DataType.Binary, stored),
+        .BinaryView => unless(stored == arrow.DataType.Binary, stored),
+        .OtherDecimal => unless(stored is .Decimal128 { .. }, stored),
+        .Other => .Some(stored.clone()),
+        .Dictionary { value } => {
+            let inner = hinted(stored, value.view())
+            if inner is .Some(found) && value.view() is .Known(known) && found == known { .None } else { inner }
+        }
+    }
+}

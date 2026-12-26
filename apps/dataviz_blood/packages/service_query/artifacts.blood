@@ -1,0 +1,118 @@
+namespace dv.service_query
+
+pub struct ResourceRef {
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: Option<str>
+    pub version_id: Option<str>
+}
+
+pub struct ArtifactRef {
+    pub resource: ResourceRef
+    pub name: str
+}
+
+pub struct ArtifactVersion {
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: Option<str>
+    pub version_id: str
+    pub name: str
+    pub object_key: str
+    pub size_bytes: u64
+    pub checksum: str
+    pub created_at: std.time.Timestamp
+}
+
+priv fn utf8_size(code: u32) -> u64 {
+    if code < 128 { 1 } else if code < 2048 { 2 } else if code < 65536 { 3 } else { 4 }
+}
+
+priv fn trimmed_text(text: str) -> str {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        let size = utf8_size(c)
+        if !std.text.is_whitespace(c) {
+            if first.is_none() { first = .Some(at) }
+            last = at + size
+        }
+        at += size
+    }
+    match first {
+        .Some(start) => text[start..last].clone(),
+        .None => "",
+    }
+}
+
+priv fn is_segment(text: str) -> bool {
+    if text is "" | "." | ".." || text.len() > 255 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn segment(value: str, label: str) -> str fails { dv.service_core.ServiceError } {
+    let text = trimmed_text(value)
+    if !is_segment(text) { fail dv.service_core.ServiceError.bad_request("Invalid artifact key segment '$label': must be 1-255 characters of [A-Za-z0-9._-].") }
+    text
+}
+
+priv fn authorize(r: ResourceRef, p: dv.service_core.Principal) fails { dv.service_core.ServiceError } {
+    if r.tenant_id != p.tenant_id || trimmed_text(r.tenant_id) != r.tenant_id {
+        fail dv.service_core.ServiceError.new("Access denied: artifact belongs to a different tenant.", 403, "ACCESS_DENIED")
+    }
+}
+
+pub fn ResourceRef.prefix(r: ResourceRef) -> str fails { dv.service_core.ServiceError } {
+    let path = "${segment(r.tenant_id, "tenant_id")?}/${segment(r.organization_id, "organization_id")?}/"
+    if r.project_id is .Some(id) && !id.is_empty() { path.push("${segment(id, "project_id")?}/") }
+    if r.version_id is .Some(id) && !id.is_empty() { path.push("${segment(id, "version_id")?}/") }
+    path
+}
+
+pub fn ArtifactRef.object_key(r: ArtifactRef) -> str fails { dv.service_core.ServiceError } {
+    if (r.resource.version_id ?? "").is_empty() { fail dv.service_core.ServiceError.bad_request("ArtifactRef.resource.version_id is required") }
+    "${r.resource.prefix()?}${segment(r.name, "name")?}"
+}
+
+priv fn immutable() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("Artifact version is immutable.", 409, "ARTIFACT_IMMUTABLE") }
+
+pub fn put_artifact(p: dv.service_core.Principal, r: ArtifactRef, data: [u8]) -> ArtifactVersion needs { ObjectBackend, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    authorize(r.resource, p)?
+    let key = r.object_key()?
+    if !ObjectBackend.put_if_absent(key, data)? { fail immutable() }
+    ArtifactVersion {
+        tenant_id: r.resource.tenant_id.clone(), organization_id: r.resource.organization_id.clone(), project_id: r.resource.project_id.clone(),
+        version_id: r.resource.version_id.clone() ?? "", name: trimmed_text(r.name), object_key: key, size_bytes: data.len, checksum: sha256_hex(data),
+        created_at: std.sys.Clock.wall(),
+    }
+}
+
+pub fn get_artifact(p: dv.service_core.Principal, r: ArtifactRef) -> Vec<u8> needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    authorize(r.resource, p)?
+    ObjectBackend.get(r.object_key()?)?
+}
+
+pub fn list_artifacts(p: dv.service_core.Principal, r: ResourceRef) -> Vec<str> needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    authorize(r, p)?
+    ObjectBackend.list_uploaded(r.prefix()?)?.keys_cloned()
+}
+
+pub fn latest_artifact(p: dv.service_core.Principal, r: ArtifactRef) -> Option<ArtifactRef> needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    authorize(r.resource, p)?
+    let keys = ObjectBackend.list_uploaded(r.object_key()?)?.keys_cloned()
+    if keys.is_empty() { return .None }
+    let parts = keys[keys.len() - 1].split("/")
+    .Some(ArtifactRef { resource: r.resource.clone(), name: segment(parts[parts.len() - 1], "name")? })
+}
+
+pub fn delete_artifact(p: dv.service_core.Principal, r: ArtifactRef) needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    authorize(r.resource, p)?
+    let key = r.object_key()?
+    if ObjectBackend.exists(key)? { fail immutable() }
+    fail dv.service_core.ServiceError.not_found("artifact", key)
+}

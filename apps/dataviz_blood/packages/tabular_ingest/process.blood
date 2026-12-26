@@ -1,0 +1,122 @@
+namespace dv.tabular_ingest
+
+pub const MAX_REQUEST_BYTES: u64 = 16777216
+
+priv fn check_depth(input: [u8]) fails { IngestError } {
+    let depth: u64 = 0
+    let in_text = false
+    let at: u64 = 0
+    while at < input.len() {
+        let c = input[at]
+        at += 1
+        if in_text {
+            if c == '\\' { at += 1 }
+            if c == '"' { in_text = false }
+        } else if c == '"' {
+            in_text = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            if depth > 32 { fail schema_error("JSON nesting depth exceeded.") }
+        } else if (c == '}' || c == ']') && depth > 0 {
+            depth -= 1
+        }
+    }
+}
+
+priv fn decode_body(request: std.json.Value, max_bytes: u64, kind: str) -> Vec<u8> fails { IngestError } {
+    let .Some(encoded) = text_of(request, "body_base64") else { fail protocol_error("Missing body_base64.") }
+    let message = "$kind exceeds the import byte budget."
+    if encoded.len() > (max_bytes + 2) / 3 * 4 { fail budget("byte_budget", message) }
+    let body = std.enc.base64_decode_vec(encoded, .Standard) catch {
+        std.Malformed { .. } => fail protocol_error("Invalid body_base64."),
+    }
+    if body.len() > max_bytes { fail budget("byte_budget", message) }
+    body
+}
+
+priv fn bounded(move out: str, max_bytes: u64, kind: str) -> str fails { IngestError } {
+    if out.len() > max_bytes { fail budget("output_budget", "$kind output exceeds the output byte budget.") }
+    out
+}
+
+priv fn run_validate(request: std.json.Value, limits: Limits) -> str fails { IngestError } {
+    check_keys(request, ["protocol", "op", "schema", "limits"], "Unexpected request key.")?
+    let .Some(raw) = request.get_view("schema") else { fail protocol_error("Missing schema.") }
+    let fields = parse_schema(raw, limits.max_columns)?
+    "{\"protocol\":1,\"schema\":${schema_json(fields)},\"status\":\"ok\"}"
+}
+
+priv fn run_preview(request: std.json.Value, limits: Limits) -> str fails { IngestError } {
+    check_keys(request, ["protocol", "op", "body_base64", "limits"], "Unexpected request key.")?
+    let body = decode_body(request, limits.max_bytes, "CSV")?
+    let found = preview_csv(body.view_of(), limits)?
+    let count = found.rows
+    "{\"protocol\":1,\"row_count\":$count,\"schema\":${schema_json(found.fields)},\"source_row_count\":$count,\"status\":\"ok\"}"
+}
+
+priv fn run_read(request: std.json.Value, limits: Limits) -> str fails { IngestError } {
+    check_keys(request, ["protocol", "op", "body_base64", "schema", "limits"], "Unexpected request key.")?
+    let .Some(raw) = request.get_view("schema") else { fail protocol_error("Missing schema.") }
+    let fields = parse_read_schema(raw, limits.max_columns)?
+    let body = decode_body(request, limits.max_bytes, "CSV")?
+    let rows = read_csv(body.view_of(), fields, limits)?
+    let names: Vec<str> = [quoted(field.name) for field in fields]
+    let out = "{\"columns\":[${std.text.join(names, ",")}],\"protocol\":1,\"row_count\":${rows.count},\"rows\":"
+    out.push(rows.json)
+    out.push(",\"source_row_count\":${rows.count},\"status\":\"ok\"}")
+    out
+}
+
+priv fn run_prepare(request: std.json.Value, limits: std.json.Value) -> str fails { IngestError } {
+    check_keys(
+        request, ["protocol", "op", "json_version", "body_base64", "include_values", "limits"], "Unexpected request key.",
+    )?
+    let version = if request.get_view("json_version") is .Some(found) { as_u64(found) } else { Option.None<u64> }
+    if version.is_none() { fail protocol_error("Missing or invalid json_version.") }
+    if version != .Some(1) { fail unsupported("unsupported_json_version", "Unsupported JSON protocol version.") }
+    let .Some(include) = flag_of(request, "include_values") else { fail protocol_error("Missing or invalid include_values.") }
+    let parsed = parse_json_limits(limits)?
+    let body = decode_body(request, parsed.max_bytes, "JSON")?
+    prepare_json(body.view_of(), include, parsed)?
+}
+
+priv fn parse_request(input: [u8]) -> std.json.Value fails { IngestError } {
+    let limits = dv.json.Limits { max_depth: 64, max_nodes: 20000000, max_string: 20000000, max_number_len: 20000000 }
+    dv.json.parse(input, limits) catch { dv.json.ParseError { .. } => fail protocol_error("Invalid JSON request.") }
+}
+
+priv fn execute(input: [u8]) -> str fails { IngestError } {
+    if input.len() > MAX_REQUEST_BYTES { fail budget("request_budget", "Request exceeds input byte budget.") }
+    check_depth(input)?
+    let request = parse_request(input)?
+    if !request.is_object() { fail protocol_error("Request must be a JSON object.") }
+    let protocol = if request.get_view("protocol") is .Some(found) { as_u64(found) } else { Option.None<u64> }
+    if protocol.is_none() { fail protocol_error("Missing protocol version.") }
+    if protocol != .Some(1) { fail unsupported("unsupported_protocol", "Unsupported protocol version.") }
+    let .Some(op) = text_of(request, "op") else { fail protocol_error("Missing operation.") }
+    let raw_limits: std.json.Value = std.json.object().finish()
+    if request.get_view("limits") is .Some(found) {
+        if !found.is_object() { fail protocol_error("Invalid limits object.") }
+        raw_limits = found.to_owned()
+    }
+    if op == "prepare_json" { return run_prepare(request, raw_limits)? }
+    if op != "validate_schema" && op != "preview_csv" && op != "read_csv" {
+        fail unsupported("unsupported_op", "Unsupported tabular ingest operation.")
+    }
+    let limits = parse_limits(raw_limits)?
+    let out = match op {
+        "validate_schema" => run_validate(request, limits)?,
+        "preview_csv" => run_preview(request, limits)?,
+        _ => run_read(request, limits)?,
+    }
+    bounded(move out, limits.max_output_bytes, "CSV")?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let content = execute(input) catch {
+        IngestError { status, code, message } => error_json(IngestError { status, code, message }),
+    }
+    let out = std.bytes.Bytes.with_capacity(content.len())
+    out.push_str(content)
+    out
+}

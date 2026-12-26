@@ -1,9 +1,8 @@
-mod bpa;
 mod contracts;
 mod json_input;
 mod pbix;
 mod text;
-mod vpax;
+pub use pbix::pbir_navigator;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -89,17 +88,10 @@ pub fn process(input: &[u8]) -> Value {
         return rejection("invalid_request");
     };
     let result = match op.as_str() {
-        "bpa_evaluate" => bpa::evaluate(&payload),
-        "vpax_parse_model" => vpax::parse(&payload),
-        "vpax_format_report" => vpax::report(&payload),
-        "vpax_high_cardinality" => vpax::high_cardinality(&payload),
         "pbix_partial_build_ast" => pbix::build(&payload),
         "pbix_report_layout" => pbix::report_layout(&payload),
-        "tmdl_manager_remove_alert" => text::remove_alert(&payload),
-        "tmdl_manager_inject_alert" => text::inject_alert(payload),
         "migration_pipeline_security_nodes" => contracts::security_nodes(payload),
         "pbir_logic_normalize_and_build" => text::pbir(&payload),
-        "pbi_logic_clean_dax" => text::clean_dax(&payload),
         "custom_visual_validate_and_cost" => contracts::custom_visual(&payload),
         "fidelity_compute_summary" => contracts::fidelity(payload),
         "provenance_hash_and_sanitize" => contracts::provenance(&payload),

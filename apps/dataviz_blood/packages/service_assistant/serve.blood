@@ -1,0 +1,244 @@
+namespace dv.service_assistant
+
+priv const MAX_CLIENT_WORKERS: u64 = 16
+priv const RESERVED_THREADS: u64 = 4
+priv const READ_BYTES: u64 = 65536
+priv const HEAD_NS: u64 = 15000000000
+priv const SLICE_NS: u64 = 1000000000
+priv const WRITE_NS: u64 = 30000000000
+priv const DRAIN_NS: u64 = 2000000000
+priv const MAX_DRAIN_BYTES: u64 = 8388608
+
+pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log }
+
+priv struct Wire {
+    socket: http.Socket
+    received: std.bytes.Bytes
+    decoded: std.bytes.Bytes
+    remaining: u64
+    chunked: bool
+    decoder: http.ChunkedDecoder
+    wants_continue: bool
+}
+
+priv fn is_consumed(wire: Wire) -> bool { !wire.chunked && wire.remaining == 0 }
+
+priv fn receive_more(mut wire: Wire, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_http.BodyFault } {
+    if wire.wants_continue {
+        wire.wants_continue = false
+        wire.socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n", deadline) catch { _ => fail dv.service_http.BodyFault.Broken }
+    }
+    let got = try { wire.socket.read(mut wire.received, READ_BYTES, deadline)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail dv.service_http.BodyFault.Timeout,
+        _ => 0,
+    }
+    if got == 0 { fail dv.service_http.BodyFault.Broken }
+}
+
+priv fn decode_received(mut wire: Wire) fails { dv.service_http.BodyFault } {
+    if !wire.chunked {
+        let taken = std.num.min(wire.remaining, wire.received.len())
+        wire.decoded.push_bytes(wire.received.view_of()[0..taken])
+        wire.received.consume(taken)
+        wire.remaining -= taken
+        return ()
+    }
+    let used = wire.decoder.feed_bounded(wire.received.view_of(), mut wire.decoded, std.u64.MAX) catch {
+        _ => fail dv.service_http.BodyFault.Broken,
+    }
+    wire.received.consume(used)
+    if wire.decoder.is_done() { wire.chunked = false }
+}
+
+priv fn read_wire(mut wire: Wire, mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_http.BodyFault } {
+    while wire.decoded.is_empty() {
+        if is_consumed(wire) { return 0 }
+        if wire.received.is_empty() { receive_more(mut wire, deadline)? }
+        let before = wire.received.len()
+        decode_received(mut wire)?
+        if wire.decoded.is_empty() && wire.received.len() == before && !is_consumed(wire) { receive_more(mut wire, deadline)? }
+    }
+    let taken = std.num.min(max, wire.decoded.len())
+    into.push_bytes(wire.decoded.view_of()[0..taken])
+    wire.decoded.consume(taken)
+    taken
+}
+
+priv layer RequestBody.Socket(wire: std.sync.Mutex<Wire>): dv.service_http.RequestBody needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { dv.service_http.BodyFault } {
+        let outcome: Result<u64, dv.service_http.BodyFault> = wire.with(|mut held: Wire| -> Result<u64, dv.service_http.BodyFault> {
+            try read_wire(mut held, mut into, max, deadline)
+        })
+        outcome?
+    }
+}
+
+priv fn request_headers(raw: [u8]) -> Vec<dv.service_http.Header> {
+    let out: Vec<dv.service_http.Header> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.bytes.find(raw, at, raw.len(), b"\r\n")
+        let line = raw[at..end]
+        let colon = std.bytes.find(line, 0, line.len(), b":")
+        if colon < line.len() {
+            let first = colon + 1
+            let last = line.len()
+            while first < last && (line[first] == ' ' || line[first] == 9) { first += 1 }
+            while last > first && (line[last - 1] == ' ' || line[last - 1] == 9) { last -= 1 }
+            out.push(dv.service_http.Header {
+                name: std.text.ascii_lower_str(std.text.from_utf8_lossy(line[0..colon])),
+                value: std.slice.to_vec(line[first..last]),
+            })
+        }
+        at = end + 2
+    }
+    out
+}
+
+priv fn request_from(rx: [u8], head: http.RequestHead) -> dv.service_http.Request {
+    dv.service_http.Request {
+        method: http.method_name(head.method),
+        path: http.path(rx, head),
+        query: http.query_text(rx, head),
+        authority: std.text.from_utf8_lossy(rx[head.authority.off..head.authority.off + head.authority.len]),
+        headers: request_headers(rx[head.headers.off..head.headers.off + head.headers.len]),
+    }
+}
+
+priv enum Arrival {
+    Whole { request: dv.service_http.Request }
+    Refused { status: u16 }
+    Gone
+}
+
+priv fn begin_body(mut wire: Wire, head: http.RequestHead, end: u64) {
+    wire.received.consume(end)
+    wire.wants_continue = head.expect_continue
+    wire.chunked = head.chunked
+    wire.remaining = if head.chunked { 0 } else { head.content_length }
+}
+
+priv fn await_head(mut wire: Wire) -> Arrival needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let limits = http.ConnLimits { max_body: std.u64.MAX }
+    let deadline = std.sys.Clock.now() + HEAD_NS
+    let scan: u64 = 0
+    loop {
+        match http.next_head(wire.received.view_of(), mut scan, limits) {
+            .Whole { head, end } => {
+                let request = request_from(wire.received.view_of(), head)
+                begin_body(mut wire, head, end)
+                return .Whole { request }
+            }
+            .Refused { status, .. } => return .Refused { status },
+            .More => {}
+        }
+        let got = (try wire.socket.read(mut wire.received, READ_BYTES, deadline)).ok() ?? 0
+        if got == 0 { return if wire.received.is_empty() || std.sys.Clock.now() < deadline { .Gone } else { .Refused { status: 408 } } }
+    }
+}
+
+priv fn response_head(response: dv.service_http.Response) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${response.status} ${dv.service_http.reason_phrase(response.status)}\r\n")
+    for header in response.headers {
+        out.push_str("${header.name}: ")
+        out.push_bytes(header.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("content-length: ${response.body.len()}\r\nconnection: close\r\n")
+    out.push_bytes(http.date_header(std.sys.Clock.wall()))
+    out.push_str("\r\n")
+    out
+}
+
+priv fn send_response(mut wire: Wire, response: dv.service_http.Response, method: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = response_head(response)
+    if method != "HEAD" { out.push_bytes(response.body.view_of()) }
+    let _ = try { wire.socket.write_all(out.view_of(), std.sys.Clock.now() + WRITE_NS)?; true } catch { _ => false }
+}
+
+priv fn drain(mut wire: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + DRAIN_NS
+    let seen: u64 = 0
+    while seen < MAX_DRAIN_BYTES {
+        let sink = std.bytes.Bytes.new()
+        let got = (try wire.socket.read(mut sink, READ_BYTES, deadline)).ok() ?? 0
+        if got == 0 { return () }
+        seen += got
+    }
+}
+
+priv fn answer_on(wire: std.sync.Mutex<Wire>, settings: dv.service_insight.ZaiSettings, request: dv.service_http.Request) -> dv.service_http.Response
+    needs { Host, dv.service_insight.ModelProvider } {
+    provide { RequestBody.Socket(wire) } { answer(settings, request) }
+}
+
+priv fn converse(settings: dv.service_insight.ZaiSettings, move fd: std.os.Fd) needs { Host, dv.service_insight.ModelProvider } {
+    let .Ok(socket) = try http.Socket.from_fd(move fd) else { return () }
+    let wire = std.sync.Mutex.new<Wire>(Wire {
+        socket,
+        received: std.bytes.Bytes.new(),
+        decoded: std.bytes.Bytes.new(),
+        remaining: 0,
+        chunked: false,
+        decoder: http.ChunkedDecoder.new(),
+        wants_continue: false,
+    })
+    let arrival = wire.with(|mut held: Wire| -> Arrival { await_head(mut held) })
+    let method = ""
+    let response: Option<dv.service_http.Response> = match arrival {
+        .Whole { request } => {
+            method = request.method.clone()
+            .Some(answer_on(wire, settings, request))
+        }
+        .Refused { status } => .Some(answer_with(status, dv.service_http.reason_phrase(status), PLAIN)),
+        .Gone => .None,
+    }
+    if response is .Some(found) {
+        wire.with({ mut held =>
+            send_response(mut held, found, method)
+            if !is_consumed(held) { drain(mut held) }
+        })
+    }
+    let Wire { socket: held, .. } = wire.into_inner()
+    held.close_before(std.sys.Clock.now() + SLICE_NS)
+}
+
+priv fn await_client(listener: std.os.Fd, mut poller: std.sys.Poller) -> Option<std.os.Fd>
+    needs { std.sys.Net, std.sys.Poll, dv.service_http.Shutdown } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !dv.service_http.Shutdown.requested() {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => return .Some(move peer),
+            .Err(_) => {}
+        }
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(SLICE_NS))) is .Err(_) { return .None }
+    }
+    .None
+}
+
+priv fn serve_clients(settings: dv.service_insight.ZaiSettings, listener: std.os.Fd)
+    needs { Host, dv.service_insight.ModelProvider, dv.service_http.Shutdown } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return () }
+    let watched = try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    while watched.is_ok() {
+        let client = await_client(listener, mut poller)
+        if move client is .Some(fd) { converse(settings, move fd) } else { break () }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn client_workers() -> u64 needs { std.tasks.Tasks } {
+    let limit = std.tasks.Tasks.carrier_limit()
+    if limit > RESERVED_THREADS { std.num.min(limit - RESERVED_THREADS, MAX_CLIENT_WORKERS) } else { 1 }
+}
+
+pub fn serve(settings: dv.service_insight.ZaiSettings, listener: std.os.Fd)
+    needs { Host, dv.service_insight.ModelProvider, dv.service_http.Shutdown } {
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..client_workers() { workers.push_linear(fork { serve_clients(settings, listener) }) }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move task => task.join_ok() }
+    }
+}

@@ -1,0 +1,664 @@
+namespace dv.pbip_exporter
+
+priv const SCHEMAS: str = "https://developer.microsoft.com/json-schemas/fabric"
+
+pub struct ResolvedBinding {
+    pub role: str
+    pub kind: str
+    pub table: str
+    pub name: str
+    pub aggregation: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct Edge {
+    pub source: str
+    pub target: str
+    pub kind: str
+}
+
+priv struct VisualType {
+    name: str
+    native: bool
+}
+
+pub struct VisualDocument {
+    pub content: std.json.Value
+    pub notes: Vec<str>
+}
+
+priv fn schema_url(path: str) -> std.json.Value { string_value("$SCHEMAS/$path/schema.json") }
+
+priv fn role_family(role: str) -> str {
+    let bytes: [u8] = role
+    let len = bytes.len()
+    if len < 3 { return role.clone() }
+    let at = len
+    while at > 0 {
+        at -= 1
+        if bytes[at] == '_' {
+            if at == 0 || at + 1 == len { return role.clone() }
+            let idx = at + 1
+            while idx < len {
+                if bytes[idx] < '0' || bytes[idx] > '9' { return role.clone() }
+                idx += 1
+            }
+            return role[0..at].clone()
+        }
+    }
+    role.clone()
+}
+
+priv fn is_valid_binding(binding: ResolvedBinding) -> bool {
+    binding.kind == "column" || binding.kind == "measure" || binding.kind == "aggregation"
+}
+
+priv fn is_measure_like(binding: ResolvedBinding) -> bool {
+    binding.kind == "measure" || binding.kind == "aggregation"
+}
+
+priv fn is_column_binding(binding: ResolvedBinding) -> bool { binding.kind == "column" }
+
+priv fn has_valid_bindings(bindings: Vec<ResolvedBinding>) -> bool {
+    for binding in bindings {
+        if is_valid_binding(binding) { return true }
+    }
+    false
+}
+
+priv fn has_role(bindings: Vec<ResolvedBinding>, wanted: str) -> bool {
+    for binding in bindings {
+        if is_valid_binding(binding) && role_family(binding.role) == wanted { return true }
+    }
+    false
+}
+
+priv fn has_column_role(bindings: Vec<ResolvedBinding>, wanted: str) -> bool {
+    for binding in bindings {
+        if is_column_binding(binding) && role_family(binding.role) == wanted { return true }
+    }
+    false
+}
+
+priv fn has_measure_role(bindings: Vec<ResolvedBinding>, wanted: str) -> bool {
+    for binding in bindings {
+        if is_measure_like(binding) && role_family(binding.role) == wanted { return true }
+    }
+    false
+}
+
+priv fn can_be_scatter(bindings: Vec<ResolvedBinding>) -> bool {
+    has_measure_role(bindings, "x_axis") && has_measure_role(bindings, "y_axis")
+}
+
+priv fn is_kpi_visual(bindings: Vec<ResolvedBinding>) -> bool {
+    has_role(bindings, "target_metric")
+        || (has_role(bindings, "x_axis") && (has_role(bindings, "value") || has_role(bindings, "y_axis")))
+}
+
+priv fn visual_type(intent: str, bindings: Vec<ResolvedBinding>) -> Option<VisualType> {
+    let mapped = match intent {
+        "bar" => ("clusteredBarChart", true),
+        "stacked_bar" => ("barChart", true),
+        "percent_stacked_bar" => ("hundredPercentStackedBarChart", true),
+        "column" => ("clusteredColumnChart", true),
+        "stacked_column" => ("columnChart", true),
+        "percent_stacked_column" => ("hundredPercentStackedColumnChart", true),
+        "line" => ("lineChart", true),
+        "area" => ("areaChart", true),
+        "stacked_area" => ("stackedAreaChart", true),
+        "percent_stacked_area" => ("hundredPercentStackedAreaChart", true),
+        "ribbon" => ("ribbonChart", true),
+        "pie" => ("pieChart", true),
+        "donut" => ("donutChart", true),
+        "treemap" => ("treemap", true),
+        "funnel" => ("funnel", true),
+        "waterfall" => ("waterfallChart", true),
+        "combo" => if has_column_role(bindings, "series") || has_column_role(bindings, "color") {
+            ("lineStackedColumnComboChart", true)
+        } else {
+            ("lineClusteredColumnComboChart", true)
+        },
+        "scatter" => ("scatterChart", true),
+        "map" => ("azureMap", true),
+        "gauge" => ("gauge", true),
+        "kpi" => ("kpi", true),
+        "card" => ("card", true),
+        "kpi_card" => if is_kpi_visual(bindings) { ("kpi", true) } else { ("card", true) },
+        "multi_row_card" => ("multiRowCard", true),
+        "table" => ("tableEx", true),
+        "pivot_matrix" | "matrix" => ("pivotTable", true),
+        "slicer_filter" | "slicer" => ("slicer", true),
+        "text_box" => ("textbox", true),
+        "image" => ("image", true),
+        "shape" => ("shape", true),
+        "decomposition_tree" => ("decompositionTreeVisual", true),
+        "key_influencers" => ("keyDriversVisual", true),
+        "qna" => ("qnaVisual", true),
+        "pareto" => ("lineClusteredColumnComboChart", false),
+        "histogram" => ("clusteredColumnChart", false),
+        "lollipop" => ("clusteredBarChart", false),
+        "packed_bubbles" | "circle_view" => if can_be_scatter(bindings) { ("scatterChart", false) } else { ("tableEx", false) },
+        "heatmap" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon" | "density" | "box_plot" | "bullet" | "gantt" => ("tableEx", false),
+        "container" => ("group", false),
+        "custom_visual" => if has_valid_bindings(bindings) { ("tableEx", false) } else { ("textbox", false) },
+        _ => if has_valid_bindings(bindings) { ("tableEx", false) } else { return .None },
+    }
+    .Some(VisualType { name: mapped.0.clone(), native: mapped.1 })
+}
+
+pub fn page_hash(page_name: str) -> str { joined_digest(["page", page_name.clone()])[0..20].clone() }
+
+pub fn visual_hash(page_name: str, visual_id: str) -> str {
+    joined_digest(["visual", page_name.clone(), visual_id.clone()])[0..20].clone()
+}
+
+pub fn version_document() -> std.json.Value {
+    object_value([
+        ("$$schema", schema_url("item/report/definition/versionMetadata/1.0.0")),
+        ("version", string_value("2.0.0")),
+    ])
+}
+
+priv fn filter_config(filters: Vec<std.json.Value>) -> std.json.Value { object_value([("filters", list_value(filters.clone()))]) }
+
+pub fn report_document(filters: Vec<std.json.Value>) -> std.json.Value {
+    let versions = object_value([
+        ("visual", string_value("1.8.97")), ("report", string_value("2.0.97")), ("page", string_value("1.3.97")),
+    ])
+    let theme = object_value([
+        ("name", string_value("CY24SU10")), ("reportVersionAtImport", versions), ("type", string_value("SharedResources")),
+    ])
+    let members: Vec<(str, std.json.Value)> = [
+        ("$$schema", schema_url("item/report/definition/report/3.1.0")),
+        ("themeCollection", object_value([("baseTheme", theme)])),
+        ("settings", object_value([
+            ("useStylableVisualContainerHeader", bool_value(true)), ("useEnhancedTooltips", bool_value(true)),
+            ("useDefaultAggregateDisplayName", bool_value(true)),
+        ])),
+    ]
+    if !filters.is_empty() { members.push(("filterConfig", filter_config(filters))) }
+    object_value(members)
+}
+
+pub fn pages_document(page_ids: Vec<str>) -> std.json.Value {
+    object_value([
+        ("$$schema", schema_url("item/report/definition/pagesMetadata/1.0.0")),
+        ("pageOrder", list_value([string_value(id) for id in page_ids])),
+        ("activePageName", string_value(if page_ids.is_empty() { "" } else { page_ids[0] })),
+    ])
+}
+
+priv fn finite_whole(value: f64, label: str) -> std.json.Value fails { ExportError } {
+    if !std.f64.is_finite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0 {
+        fail value_error("$label must be a finite number")
+    }
+    int_value(std.f64.trunc(value).to_i64())
+}
+
+pub fn page_document(page: Page, id: str, filters: Vec<std.json.Value>, edges: Vec<Edge>) -> std.json.Value fails { ExportError } {
+    let members: Vec<(str, std.json.Value)> = [
+        ("$$schema", schema_url("item/report/definition/page/2.0.0")),
+        ("name", string_value(id)),
+        ("displayName", string_value(if page.display_name.is_empty() { page.name } else { page.display_name })),
+        ("width", finite_whole(page.width, "page.width")?),
+        ("height", finite_whole(page.height, "page.height")?),
+        ("displayOption", string_value("FitToPage")),
+    ]
+    if !filters.is_empty() { members.push(("filterConfig", filter_config(filters))) }
+    if !edges.is_empty() {
+        let entries = [
+            object_value([
+                ("source", string_value(edge.source)), ("target", string_value(edge.target)), ("type", string_value(edge.kind)),
+            ]) for edge in edges
+        ]
+        members.push(("visualInteractions", list_value(entries)))
+    }
+    object_value(members)
+}
+
+priv fn position(geometry: Geometry) -> std.json.Value fails { ExportError } {
+    object_value([
+        ("x", finite_whole(std.f64.round_ties_even(geometry.x), "visual.geometry.x")?),
+        ("y", finite_whole(std.f64.round_ties_even(geometry.y), "visual.geometry.y")?),
+        ("z", int_value(geometry.z_index)),
+        ("width", finite_whole(std.f64.round_ties_even(geometry.width), "visual.geometry.width")?),
+        ("height", finite_whole(std.f64.round_ties_even(geometry.height), "visual.geometry.height")?),
+        ("tabOrder", int_value(0)),
+    ])
+}
+
+priv fn aggregation_code(name: Option<str>) -> (i64, str) {
+    match name ?? "" {
+        "avg" => (1, "Average"),
+        "count" => (2, "Count"),
+        "min" => (3, "Min"),
+        "max" => (4, "Max"),
+        _ => (0, "Sum"),
+    }
+}
+
+priv fn projection(binding: ResolvedBinding) -> std.json.Value {
+    let source = object_value([("SourceRef", object_value([("Entity", string_value(binding.table))]))])
+    let reference = object_value([("Expression", source), ("Property", string_value(binding.name))])
+    let query_ref = "${binding.table}.${binding.name}"
+    let field = object_value([(if binding.kind == "measure" { "Measure" } else { "Column" }, reference)])
+    if binding.kind == "aggregation" {
+        let code = aggregation_code(binding.aggregation)
+        field = object_value([("Aggregation", object_value([("Expression", field.clone()), ("Function", int_value(code.0))]))])
+        query_ref = "${code.1}($query_ref)"
+    }
+    object_value([
+        ("field", field),
+        ("queryRef", string_value(query_ref)),
+        ("nativeQueryRef", string_value(binding.name)),
+        ("active", bool_value(true)),
+    ])
+}
+
+priv fn projections(items: Vec<std.json.Value>) -> std.json.Value { object_value([("projections", list_value(items.clone()))]) }
+
+priv struct Bucket {
+    name: str
+    items: Vec<std.json.Value>
+}
+
+priv fn add_bucket(mut buckets: Vec<Bucket>, name: str, item: std.json.Value) {
+    for i in 0..buckets.len() {
+        if buckets[i].name == name {
+            buckets[i].items.push(item.clone())
+            return
+        }
+    }
+    buckets.push(Bucket { name: name.clone(), items: [item.clone()] })
+}
+
+priv fn has_bucket(buckets: Vec<Bucket>, name: str) -> bool {
+    for bucket in buckets {
+        if bucket.name == name { return true }
+    }
+    false
+}
+
+priv fn has_any_column(bindings: Vec<ResolvedBinding>, roles: Vec<str>) -> bool {
+    for binding in bindings {
+        if is_column_binding(binding) && has_text(roles, role_family(binding.role)) { return true }
+    }
+    false
+}
+
+priv fn has_any_measure(bindings: Vec<ResolvedBinding>, roles: Vec<str>) -> bool {
+    for binding in bindings {
+        if is_measure_like(binding) && has_text(roles, role_family(binding.role)) { return true }
+    }
+    false
+}
+
+priv fn has_any_role(bindings: Vec<ResolvedBinding>, roles: Vec<str>) -> bool {
+    for binding in bindings {
+        if has_text(roles, role_family(binding.role)) { return true }
+    }
+    false
+}
+
+priv fn query_state(bindings: Vec<ResolvedBinding>, kind: str, intent: str) -> Vec<(str, std.json.Value)> {
+    let valid: Vec<ResolvedBinding> = [binding.clone() for binding in bindings if is_valid_binding(binding)]
+    if valid.is_empty() { return [] }
+
+    let buckets: Vec<Bucket> = []
+    match kind {
+        "tableEx" | "slicer" | "card" | "multiRowCard" => {
+            for binding in valid { add_bucket(mut buckets, "Values", projection(binding)) }
+        }
+        "pivotTable" => {
+            let has_row_role = has_any_column(valid, ["row", "y_axis"])
+            for binding in valid {
+                let bucket = if is_column_binding(binding) {
+                    match role_family(binding.role) {
+                        "row" | "y_axis" => "Rows",
+                        "column" | "x_axis" => "Columns",
+                        "series" | "color" | "detail" => if !has_row_role && !has_bucket(buckets, "Rows") { "Rows" } else { "Columns" },
+                        _ => "Values",
+                    }
+                } else {
+                    "Values"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "kpi" => {
+            for binding in valid {
+                let bucket = match role_family(binding.role) {
+                    "target_metric" | "comparison_metric" => "Goal",
+                    "tooltip" => "Tooltips",
+                    "x_axis" | "row" | "column" => "TrendLine",
+                    "value" | "y_axis" => "Indicator",
+                    _ => if is_column_binding(binding) { "TrendLine" } else { "Indicator" },
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "gauge" => {
+            for binding in valid {
+                let bucket = match role_family(binding.role) {
+                    "min" => "MinValue",
+                    "max" => "MaxValue",
+                    "target_metric" | "comparison_metric" => "TargetValue",
+                    "tooltip" => "Tooltips",
+                    _ => "Y",
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "treemap" => {
+            let has_group_col = has_any_column(valid, ["x_axis", "row", "column", "color", "y_axis"])
+            let has_val_measure = has_any_measure(valid, ["value", "size", "y_axis", "x_axis"])
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    if (role == "detail" || role == "series") && has_group_col { "Details" } else { "Group" }
+                } else if (role == "color" || role == "series" || role == "label") && has_val_measure {
+                    "Tooltips"
+                } else {
+                    "Values"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "waterfallChart" => {
+            let has_val_measure = has_any_measure(valid, ["y_axis", "value", "x_axis"])
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    if role == "series" || role == "color" || role == "detail" { "Breakdown" } else { "Category" }
+                } else if (role == "color" || role == "series" || role == "label") && has_val_measure {
+                    "Tooltips"
+                } else {
+                    "Y"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "scatterChart" => {
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = match role {
+                    "x_axis" => "X",
+                    "y_axis" => "Y",
+                    "size" => "Size",
+                    "play" => "Play",
+                    "tooltip" => "Tooltips",
+                    "series" | "color" => if is_column_binding(binding) { "Series" } else { "Tooltips" },
+                    "detail" | "label" | "row" | "column" => if is_column_binding(binding) { "Category" } else { "Tooltips" },
+                    "value" => if !has_bucket(buckets, "Y") {
+                        "Y"
+                    } else if !has_bucket(buckets, "X") {
+                        "X"
+                    } else if !has_bucket(buckets, "Size") {
+                        "Size"
+                    } else {
+                        "Tooltips"
+                    },
+                    _ => if is_column_binding(binding) { "Category" } else { "Tooltips" },
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "azureMap" => {
+            let has_size_measure = has_any_measure(valid, ["size", "value", "y_axis", "x_axis"])
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if role == "series" || role == "color" {
+                    if is_column_binding(binding) { "Series" } else if has_size_measure { "Tooltips" } else { "Size" }
+                } else if is_column_binding(binding) {
+                    "Category"
+                } else if role == "label" && has_size_measure {
+                    "Tooltips"
+                } else {
+                    "Size"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "pieChart" | "donutChart" => {
+            let has_primary_cat = has_any_column(valid, ["x_axis", "color", "row", "column", "y_axis"])
+            let has_val_measure = has_any_measure(valid, ["value", "y_axis", "size", "x_axis"])
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    if (role == "detail" || role == "series") && has_primary_cat { "Series" } else { "Category" }
+                } else if (role == "color" || role == "series" || role == "label") && has_val_measure {
+                    "Tooltips"
+                } else {
+                    "Y"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "funnel" => {
+            for binding in valid {
+                let bucket = if role_family(binding.role) == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    "Category"
+                } else {
+                    "Y"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "lineClusteredColumnComboChart" | "lineStackedColumnComboChart" | "lineChart" => {
+            let is_combo = kind == "lineClusteredColumnComboChart" || kind == "lineStackedColumnComboChart"
+            let has_explicit_y2 = has_any_role(valid, ["comparison_metric", "target_metric"])
+            let has_cat_axis = has_any_column(valid, ["x_axis", "y_axis"])
+            let has_primary_y = has_any_measure(valid, ["y_axis", "value", "x_axis"])
+            let pareto_y_seen = false
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if role == "small_multiple" && is_column_binding(binding) {
+                    "Rows"
+                } else if role == "row" && is_column_binding(binding) && has_cat_axis {
+                    "Rows"
+                } else if role == "series" || role == "color" {
+                    if is_column_binding(binding) { "Series" } else if has_primary_y { "Tooltips" } else { "Y" }
+                } else if role == "comparison_metric" || role == "target_metric" {
+                    "Y2"
+                } else if is_column_binding(binding) {
+                    "Category"
+                } else if role == "label" && has_primary_y {
+                    "Tooltips"
+                } else if is_combo && intent == "pareto" && !has_explicit_y2 {
+                    if !pareto_y_seen {
+                        pareto_y_seen = true
+                        "Y"
+                    } else {
+                        "Y2"
+                    }
+                } else {
+                    "Y"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "decompositionTreeVisual" => {
+            for binding in valid {
+                let bucket = if role_family(binding.role) == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    "ExplainBy"
+                } else {
+                    "Analyze"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        "keyDriversVisual" => {
+            for binding in valid {
+                let bucket = if role_family(binding.role) == "tooltip" {
+                    "Tooltips"
+                } else if is_column_binding(binding) {
+                    "ExplainBy"
+                } else {
+                    "Target"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+        _ => {
+            let has_cat_axis = has_any_column(valid, ["x_axis", "y_axis"])
+            let has_primary_y = has_any_measure(valid, ["y_axis", "value", "x_axis", "comparison_metric", "target_metric", "size"])
+            for binding in valid {
+                let role = role_family(binding.role)
+                let bucket = if role == "tooltip" {
+                    "Tooltips"
+                } else if role == "small_multiple" && is_column_binding(binding) {
+                    "Rows"
+                } else if role == "row" && is_column_binding(binding) && has_cat_axis {
+                    "Rows"
+                } else if role == "series" || role == "color" {
+                    if is_column_binding(binding) { "Series" } else if has_primary_y { "Tooltips" } else { "Y" }
+                } else if is_column_binding(binding) {
+                    "Category"
+                } else if role == "label" && has_primary_y {
+                    "Tooltips"
+                } else {
+                    "Y"
+                }
+                add_bucket(mut buckets, bucket, projection(binding))
+            }
+        }
+    }
+    [(bucket.name.clone(), projections(bucket.items)) for bucket in buckets]
+}
+
+priv fn literal_property(name: str, content: str) -> (str, std.json.Value) {
+    let literal = object_value([("Literal", object_value([("Value", string_value(content))]))])
+    (name.clone(), object_value([("expr", literal)]))
+}
+
+priv fn property_list(move members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    list_value([object_value([("properties", object_value(members))])])
+}
+
+priv fn visual_objects(kind: str) -> Vec<(str, std.json.Value)> {
+    match kind {
+        "clusteredBarChart"
+        | "barChart"
+        | "hundredPercentStackedBarChart"
+        | "clusteredColumnChart"
+        | "columnChart"
+        | "hundredPercentStackedColumnChart"
+        | "lineChart"
+        | "areaChart"
+        | "stackedAreaChart"
+        | "hundredPercentStackedAreaChart"
+        | "lineClusteredColumnComboChart"
+        | "lineStackedColumnComboChart"
+        | "ribbonChart"
+        | "waterfallChart"
+        | "scatterChart" => {
+            let hidden = property_list([literal_property("showAxisTitle", "false")])
+            [("categoryAxis", hidden.clone()), ("valueAxis", hidden)]
+        }
+        "card" => [("categoryLabels", property_list([literal_property("show", "false")]))],
+        "shape" => [("shape", property_list([literal_property("tileShape", "'rectangle'")]))],
+        _ => [],
+    }
+}
+
+priv fn title_objects(title: str) -> std.json.Value {
+    object_value([
+        ("title", property_list([
+            literal_property("text", quote_table(title)), literal_property("show", "true"), literal_property("titleWrap", "true"),
+        ])),
+        ("subTitle", property_list([literal_property("show", "false")])),
+    ])
+}
+
+priv fn textbox_fallback(id: str, visual: Visual, reason: str) -> std.json.Value fails { ExportError } {
+    let message = if visual.title.is_empty() {
+        "[bridge] visual neutro '${visual.intent}' pendiente de autor\u{c3}\u{ad}a"
+    } else {
+        visual.title.clone()
+    }
+    let style = object_value([("fontFamily", string_value("Segoe UI")), ("fontSize", string_value("14px"))])
+    let text_run = object_value([("value", string_value("$message\n[$reason]")), ("textStyle", style)])
+    let paragraphs = list_value([object_value([("textRuns", list_value([text_run]))])])
+    let members: Vec<(str, std.json.Value)> = [
+        ("$$schema", schema_url("item/report/definition/visualContainer/2.5.0")),
+        ("name", string_value(id)),
+        ("position", position(visual.geometry)?),
+        ("visual", object_value([
+            ("visualType", string_value("textbox")),
+            ("objects", object_value([("general", property_list([("paragraphs", paragraphs)]))])),
+        ])),
+    ]
+    if !visual.is_visible { members.push(("isHidden", bool_value(true))) }
+    object_value(members)
+}
+
+priv fn split_selections(filters: Vec<std.json.Value>, mut selections: Vec<std.json.Value>, mut others: Vec<std.json.Value>) {
+    for item in filters {
+        let selected = match item.get_view("selection") {
+            .Some(.Bool(chosen)) => chosen,
+            _ => false,
+        }
+        if selected {
+            let filter = object_value([("filter", any_value(item, "filter"))])
+            selections.push(object_value([("properties", object_value([("filter", filter)]))]))
+        } else {
+            others.push(item.clone())
+        }
+    }
+}
+
+priv fn visual_body(visual: Visual, kind: str, state: Vec<(str, std.json.Value)>, selections: Vec<std.json.Value>) -> std.json.Value {
+    let objects = visual_objects(kind)
+    if !selections.is_empty() { objects.push(("general", list_value(selections.clone()))) }
+    let members: Vec<(str, std.json.Value)> = [("visualType", string_value(kind)), ("objects", object_value(objects))]
+    if !visual.title.is_empty() { members.push(("visualContainerObjects", title_objects(visual.title))) }
+    if !state.is_empty() { members.push(("query", object_value([("queryState", object_value(state.clone()))]))) }
+    object_value(members)
+}
+
+pub fn visual_document(
+    page_name: str, visual: Visual, bindings: Vec<ResolvedBinding>, filters: Vec<std.json.Value>,
+) -> VisualDocument fails { ExportError } {
+    let intent = dv.pycompat.repr(visual.intent)
+    let id = visual_hash(page_name, visual.visual_id)
+    let notes: Vec<str> = []
+    let .Some(mapped) = visual_type(visual.intent, bindings) else {
+        notes.push("intent visual desconocido $intent: degradado a textbox")
+        return VisualDocument { content: textbox_fallback(id, visual, "unknown intent $intent")?, notes }
+    }
+    let kind = mapped.name.clone()
+    if !mapped.native { notes.push("intent $intent aproximado como ${dv.pycompat.repr(kind)}") }
+    let placed = position(visual.geometry)?
+    let state = query_state(bindings, kind, visual.intent)
+    if state.is_empty() && kind != "textbox" && kind != "image" && kind != "group" && kind != "shape" {
+        notes.push("visual $intent sin bindings resueltos: degradado a textbox con bindings preservados")
+        return VisualDocument { content: textbox_fallback(id, visual, "unresolved bindings")?, notes }
+    }
+    let selections: Vec<std.json.Value> = []
+    let others: Vec<std.json.Value> = []
+    split_selections(filters, mut selections, mut others)
+    let members: Vec<(str, std.json.Value)> = [
+        ("$$schema", schema_url("item/report/definition/visualContainer/2.5.0")),
+        ("name", string_value(id)),
+        ("position", placed),
+        ("visual", visual_body(visual, kind, state, selections)),
+    ]
+    if !visual.is_visible { members.push(("isHidden", bool_value(true))) }
+    if !others.is_empty() { members.push(("filterConfig", filter_config(others))) }
+    VisualDocument { content: object_value(members), notes }
+}

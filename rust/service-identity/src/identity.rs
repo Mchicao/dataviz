@@ -419,7 +419,9 @@ pub fn validate_boundary_claims(
     let scopes = parse_scopes(claims.get("scope"));
     let roles = parse_roles(claims.get("roles"));
     let email = match claims.get("email") {
-        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::String(s)) if claims.get("email_verified") == Some(&Value::Bool(true)) => {
+            Some(s.clone())
+        }
         _ => None,
     };
 

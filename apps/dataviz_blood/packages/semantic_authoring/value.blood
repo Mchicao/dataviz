@@ -1,0 +1,376 @@
+namespace dv.semantic_authoring
+
+pub struct Invalid {
+    pub message: str
+}
+
+pub struct EngineError {
+    pub status: str
+    pub code: str
+    pub message: str
+}
+
+@derive(Copy)
+pub struct Budget {
+    pub max_input_bytes: u64
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_operations: u64
+    pub max_work: u64
+    pub max_output_bytes: u64
+}
+
+pub const DEFAULT_BUDGET: Budget = Budget {
+    max_input_bytes: 33554432,
+    max_depth: 256,
+    max_nodes: 2000000,
+    max_operations: 4096,
+    max_work: 8000000,
+    max_output_bytes: 67108864,
+}
+
+@derive(Copy, Eq)
+pub enum Equality {
+    Strict
+    Python
+}
+
+pub fn EngineError.rejected(code: str, message: str) -> EngineError {
+    EngineError { status: "rejected", code: code.clone(), message: message.clone() }
+}
+
+pub fn EngineError.invalid(code: str, message: str) -> EngineError {
+    EngineError { status: "invalid", code: code.clone(), message: message.clone() }
+}
+
+pub fn EngineError.bounds(code: str, message: str) -> EngineError {
+    EngineError { status: "bounds", code: code.clone(), message: message.clone() }
+}
+
+priv fn invalid(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+priv fn is_integer_text(text: str) -> bool { !dv.pycompat.is_float_text(text) }
+
+priv fn normalized_integer(text: str) -> str {
+    if !text.starts_with("-") { return text.clone() }
+    for i in 1..text.len() {
+        if text.byte(i) != '0' { return text.clone() }
+    }
+    text[1..].clone()
+}
+
+priv fn number_value(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NAN }
+
+priv fn integral_float_text(text: str) -> Option<str> {
+    let value = number_value(text)
+    if !std.f64.is_finite(value) { return .None }
+    let bits = value.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    if raw == 0 { return if bits << 1 == 0 { .Some("0") } else { .None } }
+    let significand = (bits & 0xfffffffffffff) | 0x10000000000000
+    if raw < 1075 {
+        let shift = 1075 - raw
+        if shift > 52 || (significand >> shift) << shift != significand { return .None }
+        significand = significand >> shift
+    }
+    let digits: Vec<u8> = []
+    while significand > 0 {
+        digits.push((significand % 10).to_u8())
+        significand = significand / 10
+    }
+    if raw > 1075 {
+        for _ in 0..raw - 1075 {
+            let carry: u8 = 0
+            for digit in mut digits {
+                let doubled = digit * 2 + carry
+                digit = doubled % 10
+                carry = doubled / 10
+            }
+            if carry > 0 { digits.push(carry) }
+        }
+    }
+    let out = if bits >> 63 == 1 { "-" } else { "" }
+    for i in 0..digits.len() { out.push_u64(digits[digits.len() - 1 - i].to_u64()) }
+    .Some(out)
+}
+
+priv fn numbers_equal(left: str, right: str) -> bool {
+    let left_integer = is_integer_text(left)
+    let right_integer = is_integer_text(right)
+    if left_integer && right_integer { return normalized_integer(left) == normalized_integer(right) }
+    if !left_integer && !right_integer { return number_value(left) == number_value(right) }
+    let float = if left_integer { right } else { left }
+    let integer = normalized_integer(if left_integer { left } else { right })
+    integral_float_text(float) is .Some(text) && text == integer
+}
+
+pub fn values_equal(left: std.json.Value, right: std.json.Value, mode: Equality) -> bool {
+    match left {
+        .Null => right.is_null(),
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            .Number { value: b } => mode == .Python && numbers_equal(if a { "1" } else { "0" }, b.text),
+            _ => false,
+        },
+        .Number { value: a } => match right {
+            .Number { value: b } => numbers_equal(a.text, b.text),
+            .Bool { value: b } => mode == .Python && numbers_equal(if b { "1" } else { "0" }, a.text),
+            _ => false,
+        },
+        .Str { value: a } => right is .Str { value: b } && a == b,
+        .List { items: a } => {
+            let .List { items: b } = right else { return false }
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !values_equal(a.get(i), b.get(i), mode) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            let .Object { keys: other_keys, values: other_values } = right else { return false }
+            if keys.len() != other_keys.len() { return false }
+            let positions = std.BTreeMap.new<str, u64>()
+            for i in 0..other_keys.len() { positions.insert(other_keys.get(i).clone(), i) }
+            for i in 0..keys.len() {
+                let .Some(position) = positions.get_cloned(keys.get(i)) else { return false }
+                if !values_equal(values.get(i), other_values.get(position), mode) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { value.is_bool() || value.is_number() || value.is_str() }
+
+priv fn is_scalar_or_null(value: std.json.Value) -> bool { value.is_null() || is_scalar(value) }
+
+priv fn python_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value: number } => if is_integer_text(number.text) { "int" } else { "float" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn python_printable(c: u32) -> bool {
+    !(c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xad || (c != ' ' && dv.pycompat.is_space(c))
+        || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064)
+        || c == 0xfeff || (c >= 0xe000 && c <= 0xf8ff))
+}
+
+pub fn py_str(text: str) -> str {
+    let quote: u32 = if text.contains("'") && !text.contains("\"") { '"' } else { '\'' }
+    let out = std.text.from_scalar(quote)
+    for c in text.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == quote {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if python_printable(c) {
+            out.push_scalar(c)
+        } else {
+            let width: u64 = if c <= 0xff { 2 } else if c <= 0xffff { 4 } else { 8 }
+            out.push(if c <= 0xff { "\\x" } else if c <= 0xffff { "\\u" } else { "\\U" })
+            out.push(std.text.fmt_hex_u64(c.to_u64(), width))
+        }
+    }
+    out.push_scalar(quote)
+    out
+}
+
+priv fn py_repr(value: std.json.Value) -> str {
+    match value {
+        .Null => "None",
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Number { value: number } => if is_integer_text(number.text) {
+            normalized_integer(number.text)
+        } else {
+            dv.pycompat.float_repr(number_value(number.text))
+        },
+        .Str { value: content } => py_str(content),
+        .List { items } => "[${repr_items(items)}]",
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${py_str(keys.get(i))}: ${py_repr(values.get(i))}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+priv fn repr_items(items: buf<std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..items.len() { parts.push(py_repr(items.get(i))) }
+    std.text.join(parts, ", ")
+}
+
+priv fn py_tuple(value: std.json.Value) -> str {
+    let .List { items } = value else { return "None" }
+    if items.len() == 1 { "(${repr_items(items)},)" } else { "(${repr_items(items)})" }
+}
+
+pub fn py_str_list(items: Vec<str>) -> str {
+    let parts = [py_str(entry) for entry in items]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn sorted_py_list(items: Vec<str>) -> str {
+    let sorted = items.clone()
+    sorted.sort()
+    py_str_list(sorted)
+}
+
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        if !dv.pycompat.is_space(c) { return false }
+    }
+    true
+}
+
+pub fn text(value: std.json.Value, key: str) -> view str from value {
+    if value.get_view(key) is .Some(found) {
+        if found.as_str_view() is .Some(content) { return content }
+    }
+    ""
+}
+
+pub fn list_len(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(.List { items }) { items.len() } else { 0 }
+}
+
+pub fn present(value: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let found = value.get_view(key)
+    if found is .Some(entry) && entry.is_null() { return .None }
+    found
+}
+
+pub fn member(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn string(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+pub fn count(amount: u64) -> std.json.Value { std.json.Value.from_u64(amount) }
+
+pub struct Record {
+    priv keys: buf<str>
+    priv values: buf<std.json.Value>
+}
+
+pub fn Record.new() -> Record { Record { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+pub fn Record.put(mut record: Record, key: str, move value: std.json.Value) {
+    record.keys.push(key.clone())
+    record.values.push(move value)
+}
+
+pub fn Record.finish(move record: Record) -> std.json.Value { .Object { keys: record.keys, values: record.values } }
+
+pub fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    items.drain_with { move entry => out.push(move entry) }
+    .List { items: out }
+}
+
+pub fn with_member(value: std.json.Value, key: str, move replacement: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    let pending: Option<std.json.Value> = .Some(replacement)
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                if std.mem.replace(mut pending, .None) is .Some(found) { out.put(key, found.clone()) }
+            } else {
+                out.put(keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if std.mem.replace(mut pending, .None) is .Some(found) { out.put(key, found.clone()) }
+    out.finish()
+}
+
+pub fn entries(value: std.json.Value, key: str, missing: [std.json.Value]) -> [std.json.Value] from { value, missing } {
+    let .Some(found) = value.get_view(key) else { return missing }
+    slots(found, missing)
+}
+
+priv fn slots(value: std.json.Value, missing: [std.json.Value]) -> [std.json.Value] from { value, missing } {
+    match value {
+        .List { items } => items.view_of(),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => missing,
+    }
+}
+
+pub fn list_items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Work {
+    used: u64
+    limit: u64
+}
+
+priv fn new_work(limit: u64) -> Work { Work { used: 0, limit } }
+
+priv fn spend(mut work: Work, amount: u64) fails { EngineError } {
+    work.used = work.used.saturating_add(amount)
+    if work.used > work.limit { fail EngineError.bounds("work", "request exceeds the analysis work budget") }
+}
+
+priv struct Keyed {
+    items: Vec<std.json.Value>
+    live: Vec<bool>
+    positions: std.BTreeMap<str, u64>
+}
+
+priv fn keyed(move items: Vec<std.json.Value>, key: str) -> Keyed {
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..items.len() { positions.insert(text(items[i], key).to_owned(), i) }
+    let live = std.Vec.filled<bool>(items.len(), true)
+    Keyed { items, live, positions }
+}
+
+priv fn keyed_get(section: Keyed, name: str) -> Option<view std.json.Value> {
+    let .Some(position) = section.positions.get_cloned(name) else { return .None }
+    .Some(section.items[position])
+}
+
+priv fn keyed_set(mut section: Keyed, name: str, move item: std.json.Value) {
+    if section.positions.get_cloned(name) is .Some(position) {
+        section.items[position] = item
+    } else {
+        section.positions.insert(name.clone(), section.items.len())
+        section.items.push(item)
+        section.live.push(true)
+    }
+}
+
+priv fn keyed_remove(mut section: Keyed, name: str) {
+    if section.positions.remove(name) is .Some(position) { section.live[position] = false }
+}
+
+priv fn keyed_items(move section: Keyed) -> Vec<std.json.Value> {
+    let at: u64 = 0
+    let live = section.live
+    section.items.retain { _ =>
+        at += 1
+        live[at - 1]
+    }
+    section.items
+}

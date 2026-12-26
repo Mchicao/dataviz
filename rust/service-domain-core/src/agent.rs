@@ -16,8 +16,6 @@ const VALID_TARGET_KINDS: [&str; 6] = [
     "relationship",
     "rls_intent",
 ];
-const VALID_PROPOSAL_STATUSES: [&str; 3] = ["pending", "approved", "rejected"];
-
 fn safe_name_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -39,30 +37,6 @@ fn compute_candidate_checksum(
     payload.insert("interaction".to_owned(), interaction.clone());
     let digest = json_codec::canonical_sha256(&Value::Object(payload))?;
     Ok(Some(digest))
-}
-
-pub fn op_proposal_candidate_checksum(obj: &Map<String, Value>) -> Outcome {
-    if obj.get("payload_error") == Some(&Value::Bool(true)) {
-        return Err(value_error(
-            "Out of range float values are not JSON compliant",
-        ));
-    }
-    require_keys(
-        obj,
-        &[
-            "protocol",
-            "op",
-            "candidate_semantic",
-            "candidate_presentation",
-            "candidate_interaction",
-        ],
-    )?;
-    let digest = compute_candidate_checksum(
-        field(obj, "candidate_semantic")?,
-        field(obj, "candidate_presentation")?,
-        field(obj, "candidate_interaction")?,
-    )?;
-    Ok(json!(digest))
 }
 
 pub fn op_proposal_identity_payload(obj: &Map<String, Value>) -> Outcome {
@@ -212,31 +186,6 @@ pub fn op_agent_validate_approval(obj: &Map<String, Value>) -> Outcome {
     }))
 }
 
-pub fn op_agent_check_approval_transition(obj: &Map<String, Value>) -> Outcome {
-    require_keys(obj, &["protocol", "op", "current_status", "target_status"])?;
-    let current = req_str(obj, "current_status")?;
-    let target = req_str(obj, "target_status")?;
-    if !VALID_PROPOSAL_STATUSES.contains(&current) {
-        return Err(Failure::Domain(
-            "ApprovalError",
-            format!("invalid proposal status: {}", py_str_repr(current)),
-        ));
-    }
-    if target != "approved" && target != "rejected" {
-        return Err(Failure::Domain(
-            "ApprovalError",
-            format!("invalid target proposal status: {}", py_str_repr(target)),
-        ));
-    }
-    if current != "pending" {
-        return Err(Failure::Domain(
-            "ApprovalError",
-            format!("cannot transition proposal from {current} to {target}"),
-        ));
-    }
-    Ok(Value::Null)
-}
-
 enum ExprTask<'a> {
     Enter(&'a Value),
     Exit(&'a Map<String, Value>, usize),
@@ -288,11 +237,6 @@ fn canonicalize_expression(root: &Value) -> Result<Value, Failure> {
         }
     }
     results.pop().ok_or(Failure::Reject("bad_expression"))
-}
-
-pub fn op_dashboard_canonical_expression(obj: &Map<String, Value>) -> Outcome {
-    require_keys(obj, &["protocol", "op", "expression"])?;
-    canonicalize_expression(field(obj, "expression")?)
 }
 
 pub fn op_dashboard_query_fingerprint(obj: &Map<String, Value>) -> Outcome {

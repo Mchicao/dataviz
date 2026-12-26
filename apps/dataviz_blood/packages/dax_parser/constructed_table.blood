@@ -1,0 +1,208 @@
+namespace dv.dax_parser.constructed_table
+
+pub const BYTES: u64 = 4194304
+priv const EXPRESSION_BYTES: u64 = 65536
+priv const ROWS: u64 = 100000
+priv const WIDTH: u64 = 256
+priv const EXACT: i64 = 9007199254740992
+priv const REQUEST_FIELDS: [str; 3] = ["expression", "max_rows", "fields"]
+
+pub struct Unsupported {}
+
+pub struct FieldName {
+    pub table: str
+    pub name: str
+}
+
+pub struct Request {
+    pub expression: str
+    pub max_rows: u64
+    pub fields: Vec<FieldName>
+}
+
+priv struct Cursor {
+    text: str
+    at: u64
+}
+
+priv fn skip_space(mut cursor: Cursor) { cursor.at = dv.dax_parser.chars.trim_start_at(cursor.text, cursor.at) }
+
+priv fn take(mut cursor: Cursor, mark: str) -> bool {
+    let found = dv.dax_parser.chars.has_at(cursor.text, cursor.at, mark)
+    if found { cursor.at += mark.len() }
+    found
+}
+
+priv fn require(mut cursor: Cursor, mark: str) fails { Unsupported } {
+    if !take(mut cursor, mark) { fail Unsupported {} }
+}
+
+priv fn integer(mut cursor: Cursor) -> i64 fails { Unsupported } {
+    let start = cursor.at
+    if take(mut cursor, "-") || take(mut cursor, "+") {}
+    cursor.at = dv.dax_parser.tokens.digits_end(cursor.text, cursor.at)
+    let .Some(found) = dv.dax_parser.chars.whole_number(cursor.text[start..cursor.at]) else { fail Unsupported {} }
+    if found > EXACT || found < -EXACT { fail Unsupported {} }
+    found
+}
+
+priv fn step_of(mut cursor: Cursor) -> i64 fails { Unsupported } {
+    skip_space(mut cursor)
+    if dv.dax_parser.chars.has_at(cursor.text, cursor.at, "-") { fail Unsupported {} }
+    let start = cursor.at
+    take(mut cursor, "+")
+    cursor.at = dv.dax_parser.tokens.digits_end(cursor.text, cursor.at)
+    let .Some(found) = dv.dax_parser.chars.whole_number(cursor.text[start..cursor.at]) else { fail Unsupported {} }
+    skip_space(mut cursor)
+    found
+}
+
+priv fn series(expression: str, limit: u64) -> Vec<Vec<std.json.Value>> fails { Unsupported } {
+    let .Some(open) = dv.dax_parser.chars.after_name(expression, 0, "GENERATESERIES") else { fail Unsupported {} }
+    let cursor = Cursor { text: expression.clone(), at: open }
+    skip_space(mut cursor)
+    require(mut cursor, "(")?
+    skip_space(mut cursor)
+    let start = integer(mut cursor)?
+    skip_space(mut cursor)
+    require(mut cursor, ",")?
+    skip_space(mut cursor)
+    let end = integer(mut cursor)?
+    skip_space(mut cursor)
+    let step: i64 = if take(mut cursor, ",") { step_of(mut cursor)? } else { 1 }
+    require(mut cursor, ")")?
+    if cursor.at != expression.len() || step <= 0 { fail Unsupported {} }
+    let rows: Vec<Vec<std.json.Value>> = []
+    if start > end { return rows }
+    let count = (end - start) / step + 1
+    if count.to_u64() > limit { fail Unsupported {} }
+    for i in 0..count { rows.push([std.json.Value.from_i64(start + i * step)]) }
+    rows
+}
+
+priv fn field_key(table: str, name: str) -> str { "${table.len()}:$table$name" }
+
+priv fn name_reference(mut cursor: Cursor, fields: std.BTreeMap<str, ()>) -> std.json.Value fails { Unsupported } {
+    let .Some(open) = dv.dax_parser.chars.after_name(cursor.text, cursor.at, "NAMEOF") else { fail Unsupported {} }
+    cursor.at = open
+    skip_space(mut cursor)
+    require(mut cursor, "(")?
+    skip_space(mut cursor)
+    if !dv.dax_parser.chars.has_at(cursor.text, cursor.at, "'") { fail Unsupported {} }
+    let table_start = cursor.at
+    let .Some(table_end) = dv.dax_parser.tokens.delimited_end(cursor.text, cursor.at, dv.dax_parser.tokens.Quotes { close: '\'', multiline: true, required: true }) else { fail Unsupported {} }
+    if !dv.dax_parser.chars.has_at(cursor.text, table_end, "[") { fail Unsupported {} }
+    let .Some(name_end) = dv.dax_parser.tokens.delimited_end(cursor.text, table_end, dv.dax_parser.tokens.Quotes { close: ']', multiline: true, required: true }) else { fail Unsupported {} }
+    let table: str = cursor.text[table_start + 1..table_end - 1].clone()
+    let name: str = cursor.text[table_end + 1..name_end - 1].clone()
+    cursor.at = name_end
+    skip_space(mut cursor)
+    require(mut cursor, ")")?
+    if !fields.contains(field_key(table.replace("''", "'"), name.replace("]]", "]"))) { fail Unsupported {} }
+    .Str("'$table'[$name]")
+}
+
+priv fn cell(mut cursor: Cursor, fields: std.BTreeMap<str, ()>) -> std.json.Value fails { Unsupported } {
+    if cursor.at >= cursor.text.len() { fail Unsupported {} }
+    let first = cursor.text.byte(cursor.at)
+    if first == '"' {
+        let start = cursor.at + 1
+        let .Some(end) = dv.dax_parser.tokens.delimited_end(cursor.text, cursor.at, dv.dax_parser.tokens.Quotes { close: '"', multiline: true, required: false }) else { fail Unsupported {} }
+        cursor.at = end
+        let inner: str = cursor.text[start..end - 1].clone()
+        return .Str(inner.replace("\"\"", "\""))
+    }
+    if first == '+' || first == '-' || dv.dax_parser.tokens.is_digit(first) { return std.json.Value.from_i64(integer(mut cursor)?) }
+    name_reference(mut cursor, fields)?
+}
+
+priv fn row_of(mut cursor: Cursor, tuples: bool, fields: std.BTreeMap<str, ()>) -> Vec<std.json.Value> fails { Unsupported } {
+    let row: Vec<std.json.Value> = []
+    if tuples {
+        require(mut cursor, "(")?
+        skip_space(mut cursor)
+    }
+    loop {
+        if row.len() >= WIDTH { fail Unsupported {} }
+        row.push(cell(mut cursor, fields)?)
+        skip_space(mut cursor)
+        if !tuples { return row }
+        if take(mut cursor, ")") {
+            skip_space(mut cursor)
+            return row
+        }
+        require(mut cursor, ",")?
+        skip_space(mut cursor)
+    }
+}
+
+priv fn same_shape(first: Vec<std.json.Value>, row: Vec<std.json.Value>) -> bool {
+    if first.len() != row.len() { return false }
+    for i in 0..row.len() { if first[i].is_str() != row[i].is_str() { return false } }
+    true
+}
+
+priv fn constructor(request: Request, expression: str, limit: u64) -> Vec<Vec<std.json.Value>> fails { Unsupported } {
+    let .Some(inner) = dv.dax_parser.chars.enclosed(expression, "{", "}") else { fail Unsupported {} }
+    let cursor = Cursor { text: dv.dax_parser.chars.trimmed(inner), at: 0 }
+    let fields = std.BTreeMap.new<str, ()>()
+    for field in request.fields { fields.insert(field_key(field.table, field.name), ()) }
+    let tuples = cursor.text.starts_with("(")
+    let rows: Vec<Vec<std.json.Value>> = []
+    loop {
+        if rows.len() >= limit { fail Unsupported {} }
+        let row = row_of(mut cursor, tuples, fields)?
+        if !rows.is_empty() && !same_shape(rows[0], row) { fail Unsupported {} }
+        rows.push(row)
+        if cursor.at == cursor.text.len() { return rows }
+        require(mut cursor, ",")?
+        skip_space(mut cursor)
+    }
+}
+
+priv fn compute(request: Request) -> dv.dax_parser.tables.Response fails { Unsupported } {
+    if request.expression.len() > EXPRESSION_BYTES { fail Unsupported {} }
+    let limit = std.num.min<u64>(request.max_rows, ROWS)
+    let expression = dv.dax_parser.chars.trimmed(request.expression)
+    let rows = if expression.starts_with("{") { constructor(request, expression, limit)? } else { series(expression, limit)? }
+    let width: u64 = if rows.is_empty() { 1 } else { rows[0].len() }
+    let columns: Vec<str> = []
+    if width == 1 {
+        columns.push("Value")
+    } else {
+        for i in 1..width + 1 { columns.push("Value$i") }
+    }
+    dv.dax_parser.tables.Response { columns, rows }
+}
+
+pub fn compute_typed(request: Request) -> Option<dv.dax_parser.tables.Response> {
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request)
+    response
+}
+
+pub fn read_request(value: std.json.Value) -> Request fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(value, REQUEST_FIELDS)?
+    let fields: Vec<FieldName> = []
+    let pairs = dv.dax_parser.serde.row_list(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 2)?)?
+    for pair in pairs {
+        if pair.len() != 2 { fail dv.dax_parser.serde.Invalid {} }
+        let .Some(table) = pair[0].as_str() else { fail dv.dax_parser.serde.Invalid {} }
+        let .Some(name) = pair[1].as_str() else { fail dv.dax_parser.serde.Invalid {} }
+        fields.push(FieldName { table, name })
+    }
+    Request {
+        expression: dv.dax_parser.serde.text(value, REQUEST_FIELDS, 0)?,
+        max_rows: dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 1)?)?,
+        fields,
+    }
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let response = try {
+        compute(read_request(dv.dax_parser.serde.parse(input)?)?)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return dv.dax_parser.tables.unsupported(),
+        Unsupported { .. } => return dv.dax_parser.tables.unsupported(),
+    }
+    dv.dax_parser.tables.encoded(response, std.u64.MAX)
+}

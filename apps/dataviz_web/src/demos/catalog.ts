@@ -1,8 +1,8 @@
-export const PROFILES = ['direction', 'operations'] as const;
+const PROFILES = ['direction', 'operations'] as const;
 export type DemoProfile = typeof PROFILES[number];
 export type SpecialistId = 'finance' | 'revenue' | 'emergency';
 
-export interface SpecialistDatabaseSource {
+interface SpecialistDatabaseSource {
   engine: 'PostgreSQL' | 'Redshift';
   icon: string;
   name: string;

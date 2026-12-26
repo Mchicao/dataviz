@@ -1,0 +1,139 @@
+namespace dv.knowledge_projection
+
+priv fn text(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+priv fn text_or_null(content: Option<str>) -> std.json.Value {
+    match content {
+        .Some(found) => text(found),
+        .None => .Null,
+    }
+}
+
+priv fn contains_name(names: [str], wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+priv fn check_object(value: std.json.Value, code: str) fails { ProjectionError } {
+    if !value.is_object() { fail invalid(code, "expected JSON object") }
+}
+
+priv fn check_keys(map: std.json.Value, allowed: [str], code: str) fails { ProjectionError } {
+    let .Object { keys, .. } = map else { return }
+    for i in 0..keys.len() {
+        if !contains_name(allowed, keys.get(i)) { fail invalid(code, "object contains unknown field") }
+    }
+}
+
+priv fn present(map: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = map.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn required_text(map: std.json.Value, key: str, code: str) -> str fails { ProjectionError } {
+    let .Some(found) = map.get_view(key) else { fail invalid(code, "missing or invalid string field") }
+    found.as_str() ?? fail invalid(code, "missing or invalid string field")
+}
+
+priv fn optional_text(map: std.json.Value, key: str, code: str) -> Option<str> fails { ProjectionError } {
+    let .Some(found) = present(map, key) else { return .None }
+    .Some(found.as_str() ?? fail invalid(code, "expected string or null"))
+}
+
+priv fn required_list(map: std.json.Value, key: str, problem: ProjectionError) -> view std.json.Value fails { ProjectionError } {
+    let .Some(found) = map.get_view(key) else { fail problem.clone() }
+    if !found.is_array() { fail problem.clone() }
+    found
+}
+
+priv fn description_of(map: std.json.Value) -> Option<str> fails { ProjectionError } {
+    let .Some(found) = present(map, "description") else { return .None }
+    let content = found.as_str() ?? fail invalid("invalid_description", "description must be a string")
+    if content.is_empty() { return .None }
+    if content.char_count() > 4000 {
+        fail rejected("description_too_long", "description exceeds 4000 chars")
+    }
+    .Some(content)
+}
+
+priv fn length_of(content: Option<str>) -> u64 {
+    match content {
+        .Some(found) => found.len(),
+        .None => 0,
+    }
+}
+
+priv fn is_blank(content: str) -> bool {
+    for c in content.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '-'
+}
+
+priv fn is_lower_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }
+
+priv fn is_valid_tenant(content: str) -> bool {
+    let bytes: [u8] = content
+    if bytes.is_empty() || bytes.len() > 128 { return false }
+    for b in bytes {
+        if !is_word_byte(b) { return false }
+    }
+    true
+}
+
+priv fn is_valid_node_path(path: str) -> bool {
+    if path.is_empty() || path.char_count() > 512 { return false }
+    for c in path.chars() {
+        if c < 32 || c >= 127 && c < 160 { return false }
+    }
+    true
+}
+
+priv fn is_lowercase_uuid(content: str) -> bool {
+    let bytes: [u8] = content
+    if bytes.len() != 36 { return false }
+    for i in 0..bytes.len() {
+        let is_dash = i == 8 || i == 13 || i == 18 || i == 23
+        if is_dash && bytes[i] != '-' { return false }
+        if !is_dash && !is_lower_hex(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn is_sha256_hex(content: str) -> bool {
+    let bytes: [u8] = content
+    if bytes.len() != 64 { return false }
+    for b in bytes {
+        if !is_lower_hex(b) { return false }
+    }
+    true
+}
+
+priv fn check_path(path: str) fails { ProjectionError } {
+    if !is_valid_node_path(path) {
+        fail rejected("invalid_natural_key", "natural key node_path contains disallowed characters")
+    }
+}
+
+priv fn check_principal(content: str, code: str) fails { ProjectionError } {
+    if is_blank(content) || content.char_count() > 200 {
+        fail rejected(code, "principal must be a non-empty string (<= 200 chars)")
+    }
+    if content.contains("@") && content.contains(":") {
+        fail rejected(code, "principal must not contain embedded credentials")
+    }
+}
+
+priv fn display_name(map: std.json.Value, code: str) -> str fails { ProjectionError } {
+    let name = required_text(map, "name", code)?
+    if is_blank(name) || name.char_count() > 512 {
+        fail rejected("invalid_display_name", "display_name must be a non-empty string (<= 512 chars)")
+    }
+    name
+}

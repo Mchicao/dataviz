@@ -1,0 +1,229 @@
+namespace dv.tableau_importer
+
+priv fn request(xml: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"xml\":${std.json.encode(xml)},\"source_name\":\"original.twbx\",\"workbook_name\":\"original\",\"provenance\":{\"schema_version\":\"1.0\",\"artifact_path\":\"Demos/original.twbx\",\"artifact_hash\":\"${"a".repeat(64)}\",\"hash_algorithm\":\"sha256\",\"origin\":\"tableau\"}}"
+}
+
+priv fn answer(input: str) -> std.json.Value {
+    std.json.Value.parse(run(input).to_str() ?? "") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn imported(xml: str) -> std.json.Value { at(answer(request(xml)), "source_ast") }
+
+priv fn rejection(xml: str) -> str { at(answer(request(xml)), "code").as_str() ?? "accepted" }
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split("/") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next = if index is .Some(i) { current.at_view(i) } else { current.get_view(step) }
+        let .Some(found) = next else { return .Null }
+        current = found.to_owned()
+    }
+    current
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { at(value, path).encode() }
+
+priv fn descend(node: std.json.Value, name: str) -> Option<std.json.Value> {
+    if at(node, "name").as_str() is .Some(found) && found == name { return .Some(node.clone()) }
+    let children = at(node, "children")
+    for i in 0..children.len() {
+        if descend(at(children, "$i"), name) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn named(doc: std.json.Value, name: str) -> std.json.Value { descend(at(doc, "root"), name) ?? .Null }
+
+priv fn filters_of(node: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let children = at(node, "children")
+    for i in 0..children.len() {
+        let next = at(children, "$i")
+        if shown(next, "kind") == "\"filter\"" { out.push(next) }
+    }
+    out
+}
+
+test "conditional sets use the member grain and keep exclusions" {
+    let xml = "<workbook><datasources><datasource name='fact'><group name='[Large]'><groupfilter function='filter' expression='SUM([n]) &gt; [Parameters].[limit]'><groupfilter function='except'><groupfilter function='level-members' level='[none:id:nk]'/><groupfilter function='union'><groupfilter function='member' level='[none:id:nk]' member='&quot;x&quot;'/><groupfilter function='member' level='[none:id:nk]' member='%null%'/></groupfilter></groupfilter></groupfilter></group></datasource></datasources></workbook>"
+    let large = named(imported(xml), "[Large]")
+    assert shown(large, "kind") == "\"calculation\""
+    assert (at(large, "attributes/formula").as_str() ?? "") == "IFNULL({ FIXED [id] : SUM([n]) > [Parameters].[limit] }, FALSE) AND (ISNULL([id]) OR [id] <> \"x\") AND NOT ISNULL([id])"
+    assert shown(named(imported(xml.replace("union", "intersect")), "[Large]"), "kind") == "\"parameter\""
+}
+
+test "original package identity and hash are not recomputed" {
+    let doc = imported("<workbook version='18.1'><future enabled='true'>original<x/>tail</future></workbook>")
+    assert shown(doc, "metadata") == "{\"source_name\":\"original.twbx\"}"
+    assert shown(doc, "provenance/artifact_hash") == "\"${"a".repeat(64)}\""
+    assert shown(doc, "root/name") == "\"original\""
+    assert shown(doc, "root/children/0/raw_payload") == "{\"tag\":\"future\",\"attrib\":{\"enabled\":\"true\"},\"text\":\"original\",\"children\":[{\"tag\":\"x\"}]}"
+}
+
+test "comments and processing instructions match ElementTree text" {
+    let doc = imported("<workbook><future>first<!-- comment -->second<?target data?>third<child/>tail</future></workbook>")
+    assert shown(doc, "root/children/0/raw_payload/text") == "\"firstsecondthird\""
+    assert at(doc, "root/children/0/raw_payload/children").len() == 1
+}
+
+test "namespace attribute names are expanded" {
+    let doc = imported("<workbook xmlns='urn:workbook' xmlns:u='urn:user'><future u:key='value'/></workbook>")
+    assert shown(doc, "root/children/0/attributes") == "{\"{urn:user}key\":\"value\"}"
+}
+
+test "worksheet title expansion obeys the exact scalar boundary" {
+    for name in ["x".repeat(65536), "é".repeat(32768)] {
+        for count in [16u64, 17u64] {
+            let xml = "<workbook><worksheets><worksheet name='$name'><title><![CDATA[${"<Sheet Name>".repeat(count)}]]></title></worksheet></worksheets></workbook>"
+            if count == 17 {
+                assert rejection(xml) == "scalar_limit"
+            } else {
+                assert (at(imported(xml), "root/children/0/attributes/title").as_str() ?? "") == name.repeat(count)
+            }
+        }
+    }
+}
+
+test "enumerated attributes reject Unicode folding and use the first local name" {
+    for attribute in ["ui-builder='identity-ſet'", "ui-enumeration='excluſive'", "class='relative-ſate'"] {
+        assert rejection("<workbook><worksheets><worksheet name='W'><filter $attribute/></worksheet></worksheets></workbook>") == "unsupported_structure"
+    }
+    let doc = imported("<workbook xmlns:x='urn:x'><worksheets><worksheet name='W'><filter><groupfilter function='member' member='falſe' ui-enumeration='inclusive' x:ui-enumeration='exclusive'/></filter></worksheet></worksheets></workbook>")
+    assert shown(doc, "root/children/0/children/0/attributes/operator") == "\"eq\""
+    assert shown(doc, "root/children/0/children/0/attributes/values") == "[\"falſe\"]"
+}
+
+test "duplicate node ids fail closed" {
+    assert rejection("<workbook><datasources><datasource name='same'/><datasource name='same'/></datasources></workbook>") == "duplicate_identity"
+}
+
+test "unknown compact structures are listed and raw subtrees are kept" {
+    let doc = imported("<workbook><datasources><datasource name='D'><column name='[A]'><future/></column></datasource></datasources></workbook>")
+    assert shown(doc, "root/attributes/unrecognized_elements") == "[\"column/future\"]"
+    assert shown(doc, "root/children/0/children/0/name") == "\"[A]\""
+    let kept = imported("<workbook><worksheets><worksheet name='W'><table><panes><pane><future key='kept'/></pane></panes></table></worksheet></worksheets></workbook>")
+    assert shown(kept, "root/children/0/children/0/raw_payload/children/0/tag") == "\"future\""
+}
+
+test "conflicting extract bindings fail closed" {
+    assert rejection("<workbook><datasources><datasource name='D'><extract><connection dbname='Data/a.hyper'><cols><map key='[A]' value='[T].[a]'/><map key='[A]' value='[T].[b]'/></cols></connection></extract></datasource></datasources></workbook>") == "conflicting_bindings"
+}
+
+test "document types and external entities are not resolved" {
+    assert rejection("<!DOCTYPE workbook><workbook/>") == "unsafe_xml"
+    assert rejection("<!DOCTYPE workbook [<!ENTITY ext SYSTEM 'file:///secret'>]><workbook>&ext;</workbook>") == "unsafe_xml"
+    let doc = imported("<workbook><future>&lt;!DOCTYPE harmless</future></workbook>")
+    assert shown(doc, "root/children/0/raw_payload/text") == "\"<!DOCTYPE harmless\""
+}
+
+test "a malformed request is rejected without a trap" {
+    assert at(answer("[]"), "code").as_str() == .Some("invalid_request")
+    assert at(answer(""), "code").as_str() == .Some("invalid_request")
+    assert at(answer("{\"protocol\":1}"), "code").as_str() == .Some("invalid_request")
+    let good = request("<workbook/>")
+    assert at(answer(good), "status").as_str() == .Some("ok")
+    for (old, new) in [
+        ("\"1.0\"", "\"2.0\""), ("Demos/", "/Demos/"), ("Demos/", "../"), ("Demos/", "C:/"), ("Demos/", "a//"), ("Demos/", "a\\\\"),
+        ("aaaa\"", "aaaA\""), ("aaaa\"", "aaa\""), ("\"sha256\"", "\"md5\""), ("\"original\"", "\"\""), ("\"original\"", "\"\\ud800\""),
+        ("tableau\"", "other\""), ("{\"protocol\"", "{\"extra\":1,\"protocol\""),
+    ] {
+        assert at(answer(good.replace(old, new)), "code").as_str() == .Some("invalid_request")
+    }
+    assert at(answer(good.replace("{\"protocol\"", "{\"protocol\":1,\"protocol\"")), "status").as_str() == .Some("ok")
+    assert at(answer(good.replace("\"original\"", "\"${"n".repeat(4097)}\"")), "code").as_str() == .Some("invalid_request")
+}
+
+test "numeric literals keep invalid separators and large integers" {
+    let doc = imported("<workbook><worksheets><worksheet name='W'><filter><groupfilter function='member' member='1__2'/><groupfilter function='member' member='-99999999999999999999999999999'/><groupfilter function='member' member='1_000.25'/></filter></worksheet></worksheets></workbook>")
+    assert shown(doc, "root/children/0/children/0/attributes/values") == "[\"1__2\",-99999999999999999999999999999,1000.25]"
+}
+
+test "table calculations and sorts are extracted in order" {
+    let doc = imported("<workbook><datasources><datasource name='Orders'><column name='[Idx]' role='measure'><calculation formula='INDEX()'><table-calc ordering-type='Field' ordering-field='[Orders].[none:Region:nk]'/></calculation></column></datasource></datasources><worksheets><worksheet name='W'><table><view><datasource-dependencies datasource='Orders'><column-instance column='[Idx]' derivation='User' name='[usr:Idx:4]' type='quantitative'><table-calc ordering-type='Columns'/></column-instance></datasource-dependencies><computed-sort column='[Orders].[none:Region:nk]' direction='DESC' using='[Orders].[sum:Sales:qk]'/><shelf-sorts><shelf-sort-v2 dimension-to-sort='[Orders].[none:Region:nk]' direction='ASC' measure-to-sort-by='[Orders].[sum:Sales:qk]' shelf='rows'/></shelf-sorts></view><rows>[Orders].[none:Region:nk]</rows></table></worksheet></worksheets></workbook>")
+    assert shown(doc, "root/children/0/children/0/attributes/table_calc") == "{\"ordering_type\":\"Field\",\"order_fields\":[]}"
+    assert shown(doc, "root/children/0/children/0/attributes/table_calc_spec/ordering_field") == "\"[Orders].[none:Region:nk]\""
+    let sheet = at(doc, "root/children/1/attributes")
+    assert shown(sheet, "table_calcs/0/instance") == "\"[usr:Idx:4]\""
+    assert shown(sheet, "table_calcs/0/table_calcs/0/ordering_type") == "\"Columns\""
+    assert shown(sheet, "sorts/0/kind") == "\"computed\""
+    assert shown(sheet, "sorts/1/kind") == "\"shelf\""
+}
+
+test "saved filters, dates and tabs survive the import" {
+    let doc = imported("<workbook><datasources><datasource name='Orders'><date-options start-of-week='monday'/></datasource></datasources><shared-views><shared-view name='Orders'><filter class='categorical' column='[Orders].[yr:Order Date:ok]'><groupfilter function='member' member='2020'/></filter></shared-view></shared-views><worksheets><worksheet name='Trend'><table><view><datasource-dependencies datasource='Orders'><column name='[Order Date]' datatype='date' caption='Ordered'/></datasource-dependencies><filter class='quantitative' column='[Orders].[none:Order Date:qk]'><min>#2020-01-01 00:00:00#</min><max>#2020-06-30#</max></filter><filter class='quantitative' column='[Orders].[sum:Sales:qk]'><min>1</min><max>13</max></filter><slices><column>[Orders].[yr:Order Date:ok]</column></slices></view><rows>[Orders].[sum:Sales:qk]</rows><cols>[Orders].[twk:Order Date:qk]</cols></table></worksheet><worksheet name='Unfiltered'><table><view/><rows>[Orders].[yr:Order Date:ok]</rows><cols/></table></worksheet></worksheets><windows><window class='worksheet' name='Unfiltered' hidden='true'/><window class='worksheet' name='Trend'/></windows></workbook>")
+    let hidden = named(doc, "Unfiltered")
+    let trend = named(doc, "Trend")
+    assert shown(hidden, "attributes/hidden_window") == "true"
+    assert shown(hidden, "attributes/rows") == "[\"yr:Order Date:ok\"]"
+    assert shown(trend, "attributes/columns") == "[\"none:Order Date (week start):qk\"]"
+    let children = at(doc, "root/children").encode()
+    assert (children.find("\"name\":\"Unfiltered\"") ?? 0) < (children.find("\"name\":\"Trend\"") ?? 0)
+    let filters = filters_of(trend)
+    assert shown(filters[0], "attributes/operator") == "\"between\""
+    assert shown(filters[0], "attributes/values") == "[\"2020-01-01\",\"2020-06-30\"]"
+    assert shown(filters[1], "attributes/filter_kind") == "\"aggregate\""
+    assert shown(filters[1], "attributes/operator") == "\"between\""
+    assert shown(filters[1], "attributes/values") == "[1,13]"
+    assert shown(filters[1], "attributes/manual_reason") == "null"
+    assert shown(filters[2], "attributes/values") == "[2020]"
+    let week = named(doc, "[Order Date (week start)]")
+    assert shown(week, "attributes/caption") == "\"Week of Ordered\""
+    assert shown(week, "attributes/formula") == "\"DATETRUNC('week', [Order Date], 'monday')\""
+    assert !named(doc, "[Order Date (year)]").is_null()
+}
+
+test "aggregate filters say which values they keep" {
+    let doc = imported("<workbook><worksheets><worksheet name='W'><table><view><filter class='quantitative' column='[ds].[sum:Sales:qk]' included-values='in-range'><min>1000</min></filter><filter class='quantitative' column='[ds].[sum:Sales:qk]' included-values='non-null'/><filter class='quantitative' column='[ds].[sum:Sales:qk]' included-values='in-range-or-null'><min>1</min></filter><filter class='quantitative' column='[ds].[sum:Sales:qk]' included-values='all'><min>1</min></filter><filter class='categorical' column='[ds].[usr:Is Big:nk]'><groupfilter function='member' level='[usr:Is Big:nk]' member='true'/></filter><filter class='categorical' column='[ds].[none:Region:nk]'><groupfilter function='member' level='[none:Region:nk]' member='&quot;East&quot;'/></filter></view></table></worksheet></worksheets></workbook>")
+    let found: Vec<str> = []
+    for filter in filters_of(named(doc, "W")) {
+        found.push("${shown(filter, "attributes/operator")} ${shown(filter, "attributes/values")} ${at(filter, "attributes/manual_reason").is_str()}")
+    }
+    assert found == [
+        "\"gte\" [1000] false", "\"is_not_null\" [] false", "null null true", "null null false", "\"eq\" [true] false", "\"eq\" [\"East\"] false",
+    ]
+}
+
+priv fn range_filter(column: str, included: str, bounds: str) -> str {
+    "<filter class='quantitative' column='[ds].[none:$column:qk]' included-values='$included'>$bounds</filter>"
+}
+
+test "range filters keep the empty values they were saved with" {
+    let filters: Vec<str> = [
+        range_filter("Sales", "in-range-or-null", "<min>10</min><max>20.5</max>"),
+        range_filter("Sales", "in-range-or-null", "<min>10</min><max>20.5</max>"),
+        range_filter("Sales", "in-range-or-null", "<min>-5</min>"),
+        range_filter("Day", "in-range-or-null", "<max>#2024-01-31#</max>"),
+        range_filter("Region", "non-null", ""),
+        range_filter("Sales", "null", ""),
+        range_filter("Moment", "in-range-or-null", "<max>#2024-01-31#</max>"),
+        range_filter("Code", "null", ""),
+        range_filter("Sales", "all", "<min>1</min>"),
+        range_filter("Sales", "in-range", "<min>1</min>"),
+    ]
+    let columns = "<column name='[Sales]' datatype='real' role='measure'/><column name='[Day]' datatype='date' role='dimension'/><column name='[Moment]' datatype='datetime' role='dimension'/><column name='[Region]' caption='Area' datatype='string' role='dimension'/><column name='[Code]' datatype='integer' role='measure' aggregation='CountD'/>"
+    let doc = imported("<workbook><datasources><datasource name='ds'>$columns</datasource></datasources><worksheets><worksheet name='W'><table><view>${std.text.join(filters, "")}</view></table></worksheet></worksheets></workbook>")
+    let found: Vec<str> = []
+    for filter in filters_of(named(doc, "W")) {
+        found.push("${at(filter, "name").as_str() ?? ""} ${shown(filter, "attributes/operator")} ${shown(filter, "attributes/values")} ${at(filter, "attributes/manual_reason").is_str()}")
+    }
+    let expected: Vec<str> = [
+        "[ds].[none:Sales (range or empty):nk] \"eq\" [true] false",
+        "[ds].[none:Sales (range or empty):nk] \"eq\" [true] false",
+        "[ds].[none:Sales (range or empty 2):nk] \"eq\" [true] false",
+        "[ds].[none:Day (range or empty):nk] \"eq\" [true] false",
+        "[ds].[none:Region (not empty):nk] \"eq\" [true] false",
+        "[ds].[none:Sales (empty):nk] \"eq\" [true] false",
+        "[ds].[none:Moment:qk] null null true",
+        "[ds].[none:Code:qk] null null true",
+        "[ds].[none:Sales:qk] null null false",
+        "[ds].[none:Sales:qk] \"gte\" [1] false",
+    ]
+    assert found == expected
+    assert shown(named(doc, "[Sales (range or empty)]"), "attributes/formula") == "\"ISNULL([Sales]) OR ([Sales] >= 10 AND [Sales] <= 20.5)\""
+    assert shown(named(doc, "[Sales (range or empty 2)]"), "attributes/formula") == "\"ISNULL([Sales]) OR [Sales] >= -5\""
+    assert shown(named(doc, "[Day (range or empty)]"), "attributes/formula") == "\"ISNULL([Day]) OR (YEAR([Day]) * 10000 + MONTH([Day]) * 100 + DAY([Day])) <= 20240131\""
+    assert shown(named(doc, "[Region (not empty)]"), "attributes/formula") == "\"NOT ISNULL([Region])\""
+    assert shown(named(doc, "[Region (not empty)]"), "attributes/caption") == "\"Area (not empty)\""
+}

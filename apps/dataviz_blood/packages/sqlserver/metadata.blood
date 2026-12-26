@@ -1,0 +1,138 @@
+namespace dv.sqlserver
+
+priv const MAX_COLUMNS: u64 = 4096
+priv const MAX_VALUE: u64 = 2147483647
+
+priv struct Column {
+    tag: u8
+    name: str = ""
+    width: u64 = 0
+    scale: u8 = 0
+    precision: u8 = 0
+    collation: u32 = 0
+    sort: u8 = 0
+}
+
+priv fn take(bytes: [u8], mut at: u64, count: u64) -> [u8] from { bytes } fails { Error } {
+    if at > bytes.len() || count > bytes.len() - at { fail .Incomplete }
+    let start = at
+    at += count
+    bytes[start..at]
+}
+
+priv fn byte(bytes: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= bytes.len() { fail .Incomplete }
+    at += 1
+    bytes[at - 1]
+}
+
+priv fn number(bytes: [u8], mut at: u64, width: u64) -> u64 fails { Error } {
+    if width > 8 { fail .Protocol }
+    let d = take(bytes, mut at, width)?
+    let n: u64 = 0
+    for i in 0..width { n |= d[i].to_u64() << (i * 8) }
+    n
+}
+
+priv fn unicode(bytes: [u8]) -> str fails { Error } {
+    if bytes.len() % 2 != 0 { fail .Protocol }
+    let units = Vec.with_capacity<u16>(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 { units.push(bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)) }
+    std.utf16.utf16_to_utf8_strict(units) catch { _ => fail .Protocol }
+}
+
+priv fn label(bytes: [u8], mut at: u64, width: u64) -> str fails { Error } {
+    let units = number(bytes, mut at, width)?
+    unicode(take(bytes, mut at, 2 * units)?)?
+}
+
+priv fn fixed_width(tag: u8) -> Option<u64> {
+    match tag {
+        0x1f => .Some(0),
+        0x30 | 0x32 => .Some(1),
+        0x34 => .Some(2),
+        0x38 | 0x3a | 0x3b | 0x7a => .Some(4),
+        0x3c | 0x3d | 0x3e | 0x7f => .Some(8),
+        _ => .None,
+    }
+}
+
+priv fn metadata(bytes: [u8], mut at: u64) -> Column fails { Error } {
+    let tag = byte(bytes, mut at)?
+    let col = Column { tag }
+    if fixed_width(tag) is .Some(width) {
+        col.width = width
+        return col
+    }
+    match tag {
+        0x24 | 0x26 | 0x68 | 0x6d | 0x6e | 0x6f => {
+            col.width = number(bytes, mut at, 1)?
+            let valid = match tag {
+                0x24 => col.width == 16,
+                0x68 => col.width == 1,
+                0x26 => col.width == 1 || col.width == 2 || col.width == 4 || col.width == 8,
+                _ => col.width == 4 || col.width == 8,
+            }
+            if !valid { fail .Protocol }
+        }
+        0x6a | 0x6c => {
+            col.width = number(bytes, mut at, 1)?
+            col.precision = byte(bytes, mut at)?
+            col.scale = byte(bytes, mut at)?
+            if col.precision == 0 || col.precision > 38 || col.scale > col.precision { fail .Protocol }
+            if col.width != 5 && col.width != 9 && col.width != 13 && col.width != 17 { fail .Protocol }
+        }
+        0x28 => col.width = 3,
+        0x29 | 0x2a | 0x2b => {
+            col.scale = byte(bytes, mut at)?
+            if col.scale > 7 { fail .Protocol }
+            col.width = if col.scale < 3 { 3 } else if col.scale < 5 { 4 } else { 5 }
+            if tag != 0x29 { col.width += 3 }
+            if tag == 0x2b { col.width += 2 }
+        }
+        0xa5 | 0xad | 0xa7 | 0xaf | 0xe7 | 0xef | 0x22 | 0x23 | 0x63 | 0x62 => {
+            col.width = number(bytes, mut at, if tag < 0x80 { 4 } else { 2 })?
+            if tag == 0xa7 || tag == 0xaf || tag == 0xe7 || tag == 0xef || tag == 0x23 || tag == 0x63 {
+                col.collation = number(bytes, mut at, 4)?.to_u32()
+                col.sort = byte(bytes, mut at)?
+            }
+        }
+        0xf1 => {
+            let schema = byte(bytes, mut at)?
+            if schema > 1 { fail .Protocol }
+            if schema == 1 {
+                let _ = label(bytes, mut at, 1)?
+                let _ = label(bytes, mut at, 1)?
+                let _ = label(bytes, mut at, 2)?
+            }
+            col.width = 65535
+        }
+        0xf0 => {
+            let _ = number(bytes, mut at, 2)?
+            for _ in 0u64..3 { let _ = label(bytes, mut at, 1)? }
+            let _ = label(bytes, mut at, 2)?
+            col.width = 65535
+        }
+        _ => fail .Protocol,
+    }
+    col
+}
+
+priv fn columns(bytes: [u8], mut at: u64) -> Vec<Column> fails { Error } {
+    let count = number(bytes, mut at, 2)?
+    if count == 65535 { return [] }
+    if count > MAX_COLUMNS { fail .Protocol }
+    let out: Vec<Column> = []
+    for _ in 0..count {
+        let _ = take(bytes, mut at, 6)?
+        let col = metadata(bytes, mut at)?
+        if col.tag == 0x22 || col.tag == 0x23 || col.tag == 0x63 {
+            let parts = number(bytes, mut at, 1)?
+            if parts > 4 { fail .Protocol }
+            for _ in 0..parts { let _ = label(bytes, mut at, 2)? }
+        }
+        col.name = label(bytes, mut at, 1)?
+        out.push(col)
+    }
+    out
+}

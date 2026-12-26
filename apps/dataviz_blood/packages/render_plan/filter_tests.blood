@@ -1,0 +1,188 @@
+namespace dv.render_plan
+
+priv const PREFIX: str = "Executable query unavailable: "
+
+priv fn table_bindings() -> str { "${bind("region", "row", "", "")},${bind("revenue", "value", "", "")}" }
+
+priv fn reason_of(output: std.json.Value) -> str {
+    let reason = at(output, "metadata/diagnostics/0/reason").as_str() ?? "<not text>"
+    if reason.starts_with(PREFIX) { reason[PREFIX.len()..].clone() } else { reason }
+}
+
+struct Condition {
+    field: str = "region"
+    operator: str = "equals"
+    values: str = "[\"x\"]"
+    scope: str = "visual"
+    targets: str = "\"regions\""
+    more: str = ""
+}
+
+priv fn with_condition(c: Condition) -> Synthetic {
+    let out = formatted("table", table_bindings())
+    let condition = "{\"filter_id\":\"f\",\"scope\":\"${c.scope}\",\"target_visual_ids\":[${c.targets}],\"target_field\":\"${c.field}\",\"operator\":\"${c.operator}\",\"values\":${c.values}${c.more}}"
+    out.interaction = "{\"global_filters\":[$condition],\"pages\":[]}"
+    out
+}
+
+priv fn conditioned(c: Condition) -> std.json.Value fails { Failure } { compiled(source_of(with_condition(c)))? }
+
+struct ModelFilter {
+    target: str
+    operator: str = "eq"
+    values: str = "[\"x\"]"
+    scopes: str = ""
+    more: str = ""
+}
+
+priv fn filtered(f: ModelFilter) -> std.json.Value fails { Failure } {
+    let out = formatted("table", table_bindings())
+    out.filters = "{\"name\":\"f\",\"target\":${f.target},\"operator\":\"${f.operator}\",\"values\":${f.values},\"applies_to\":[${f.scopes}]${f.more}}"
+    compiled(source_of(out))?
+}
+
+priv fn region_node() -> str { node("field_ref", "region", "sales", "", "") }
+
+test "a visual ranking becomes a rank predicate" {
+    let output = conditioned(Condition { operator: "top_n", values: "[5,\"measure:sales.revenue\"]" })?
+    let filter = at(output, "visuals/0/query/filters/0")
+    assert shows(filter, "op", "\"lte\"")?
+    assert shows(filter, "values", "[5]")?
+    assert shows(filter, "expression/name", "\"rank_desc\"")?
+    assert shows(filter, "expression/children/0/name", "\"region\"")?
+    assert shows(filter, "expression/children/1/name", "\"revenue\"")?
+}
+
+test "a visual ranking can use a column aggregate" {
+    let output = conditioned(Condition { operator: "top_n", values: "[5,\"aggregate:sum:sales.amount\"]" })?
+    let ranked = at(output, "visuals/0/query/filters/0/expression")
+    assert shows(ranked, "name", "\"rank_desc\"")?
+    assert shows(ranked, "children/1/kind", "\"agg\"")? && shows(ranked, "children/1/name", "\"sum\"")?
+    assert shows(ranked, "children/1/children/0/name", "\"amount\"")?
+    assert reason_of(conditioned(Condition { operator: "top_n", values: "[5,\"aggregate:min:sales.amount\"]" })?) == "unsupported visual ranking filter"
+    assert !at(conditioned(Condition { operator: "top_n", values: "[5,\"aggregate:sum:sales.missing\"]" })?, "visuals/0/query").is_object()
+}
+
+test "ranking bounds and targets are checked" {
+    for values in ["[0,\"measure:sales.revenue\"]", "[10001,\"measure:sales.revenue\"]", "[5.0,\"measure:sales.revenue\"]", "[5,\"sales.revenue\"]", "[5,\"measure:revenue\"]", "[5]"] {
+        assert reason_of(conditioned(Condition { operator: "top_n", values: values.clone() })?) == "unsupported visual ranking filter"
+    }
+    let ranking = "[10000,\"measure:sales.revenue\"]"
+    assert at(conditioned(Condition { operator: "top_n", values: ranking.clone() })?, "visuals/0/query").is_object()
+    assert reason_of(conditioned(Condition { operator: "top_n", values: ranking.clone(), scope: "page" })?) == "unsupported visual ranking filter"
+    assert reason_of(conditioned(Condition { operator: "top_n", values: ranking, field: "amount" })?) == "unresolved visual ranking target"
+    assert reason_of(conditioned(Condition { operator: "top_n", values: "[5,\"measure:other.revenue\"]" })?) == "unresolved visual ranking target"
+}
+
+test "an aggregate filter compares one number on its visual" {
+    let output = conditioned(Condition { field: "aggregate:count_distinct:amount", operator: "greater_than", values: "[5]" })?
+    assert shows(output, "visuals/0/query/filters/0/op", "\"gt\"")?
+    assert shows(output, "visuals/0/query/filters/0/expression/name", "\"count_distinct\"")?
+    assert shows(output, "visuals/0/query/filters/0/expression/children/0/name", "\"amount\"")?
+    let refused = "unsupported visual aggregate filter"
+    assert reason_of(conditioned(Condition { field: "aggregate:sum:amount", values: "[\"5\"]" })?) == refused
+    assert reason_of(conditioned(Condition { field: "aggregate:sum:amount", operator: "between", values: "[1,2]" })?) == refused
+    assert reason_of(conditioned(Condition { field: "aggregate:sum:amount", values: "[5]", scope: "page" })?) == refused
+    assert reason_of(conditioned(Condition { field: "aggregate:median:amount", values: "[5]" })?) == "field 'aggregate:median:amount' is missing or ambiguous"
+}
+
+test "a measure filter needs its owner, one number and a visual scope" {
+    let refused = "unsupported or unresolved visual measure filter"
+    assert reason_of(conditioned(Condition { field: "measure:other.revenue", values: "[1]" })?) == refused
+    assert reason_of(conditioned(Condition { field: "measure:sales.revenue", values: "[\"a\"]" })?) == refused
+    assert reason_of(conditioned(Condition { field: "measure:sales.revenue", values: "[1]", scope: "page" })?) == refused
+    let output = conditioned(Condition { field: "measure:sales.revenue", operator: "is_not_null", values: "[]" })?
+    assert shows(output, "visuals/0/query/filters/0/expression/kind", "\"measure_ref\"")?
+}
+
+test "conditions of other visuals and unselected slicers do not apply" {
+    assert reason_of(conditioned(Condition { targets: "" })?) == "visual filter requires explicit target visual ids"
+    assert shows(conditioned(Condition { targets: "\"other\"" })?, "visuals/0/query/filters", "[]")?
+    assert shows(conditioned(Condition { more: ",\"is_unselected\":true" })?, "visuals/0/query/filters", "[]")?
+    assert at(conditioned(Condition { targets: "", scope: "page" })?, "visuals/0/query/filters").len() == 1
+    assert refused(source_of(with_condition(Condition { more: ",\"is_unselected\":false" })))?
+    assert refused(source_of(with_condition(Condition { values: "[[1]]" })))?
+}
+
+test "every condition operator has its translation" {
+    for (operator, op, values) in [
+        ("equals", "eq", "[1]"), ("not_equals", "ne", "[1]"), ("greater_than", "gt", "[1]"), ("less_than", "lt", "[1]"),
+        ("greater_than_or_equals", "gte", "[1]"), ("less_than_or_equals", "lte", "[1]"), ("is_not_null", "is_not_null", "[]"),
+        ("relative_date", "relative_date", "[1,2,3,4]"), ("in", "in", "[1,2]"), ("not_in", "not_in", "[1]"), ("between", "between", "[1,2]"),
+        ("contains", "contains", "[\"a\"]"), ("not_contains", "not_contains", "[\"a\"]"), ("starts_with", "starts_with", "[\"a\"]"),
+        ("not_starts_with", "not_starts_with", "[\"a\"]"), ("ends_with", "ends_with", "[\"a\"]"), ("not_ends_with", "not_ends_with", "[\"a\"]"),
+    ] {
+        let output = conditioned(Condition { operator: operator.clone(), values: values.clone() })?
+        assert shows(output, "visuals/0/query/filters/0/op", "\"$op\"")?
+        assert shows(output, "visuals/0/query/filters/0/values", values)?
+    }
+    assert reason_of(conditioned(Condition { operator: "is_null", values: "[]" })?) == "filter operator 'is_null' has no exact query translation"
+}
+
+test "predicate value counts give the exact reason" {
+    for (operator, values, reason) in [
+        ("is_null", "[1]", "is_null no admite valores"), ("in", "[]", "in requiere al menos un valor"),
+        ("between", "[1]", "between requiere exactamente dos valores"), ("relative_date", "[1]", "relative_date requiere cuatro valores"),
+        ("eq", "[]", "eq requiere exactamente un valor"), ("contains", "[1,2]", "contains requiere exactamente un valor"),
+        ("eq", "[[1]]", "semantic filter values must contain scalars"),
+        ("like", "[1]", "op no permitido: 'like'; allowlist=['between', 'contains', 'ends_with', 'eq', 'gt', 'gte', 'in', 'is_not_null', 'is_null', 'lt', 'lte', 'ne', 'not_contains', 'not_ends_with', 'not_in', 'not_starts_with', 'relative_date', 'starts_with']"),
+    ] {
+        assert reason_of(filtered(ModelFilter { target: region_node(), operator: operator.clone(), values: values.clone() })?) == reason
+    }
+}
+
+test "semantic scopes are normalized before they match" {
+    for scope in ["", "\"report\"", "\" Workbook \"", "\"SUMMARY\"", "\"Page: summary \"", "\"1\"", "\"page:1\"", "\"visual:Regions\""] {
+        assert at(filtered(ModelFilter { target: region_node(), scopes: scope.clone() })?, "visuals/0/query/filters").len() == 1
+    }
+    for scope in ["\"page:other\"", "\"visual:other\""] {
+        assert shows(filtered(ModelFilter { target: region_node(), scopes: scope.clone() })?, "visuals/0/query/filters", "[]")?
+    }
+    assert reason_of(filtered(ModelFilter { target: region_node(), scopes: "\"report\",\" \"" })?) == "filter 'f' has an empty scope"
+    assert reason_of(filtered(ModelFilter { target: region_node(), scopes: "\"zeta\",\"page: \",\"alpha\"" })?) == "filter 'f' has unknown scope(s): ['alpha', 'page:', 'zeta']"
+}
+
+test "semantic filter targets fail closed" {
+    let odd = region_node().replace("\"data_type\":\"unknown\"", "\"data_type\":\"money\"")
+    assert reason_of(filtered(ModelFilter { target: odd })?) == "semantic filter data_type is not a known DataType"
+    let typed = region_node().replace("\"data_type\":\"unknown\"", "\"data_type\":\"datetime\"")
+    assert shows(filtered(ModelFilter { target: typed })?, "visuals/0/query/filters/0/expression/data_type", "\"datetime\"")?
+    assert reason_of(filtered(ModelFilter { target: node("literal", "", "", "", "") })?) == "filter 'f' has unsupported target kind 'literal'"
+    assert reason_of(filtered(ModelFilter { target: node("measure_ref", "revenue", "", "", "") })?)
+        == "filter 'f' requires an aggregate predicate; row filters cannot represent it exactly"
+}
+
+test "an aggregate filter over a blended visual is refused" {
+    let condition = "{\"filter_id\":\"f\",\"scope\":\"visual\",\"target_visual_ids\":[\"regions\"],\"target_field\":\"aggregate:sum:goal\",\"operator\":\"greater_than\",\"values\":[1]}"
+    let source = blended("sales.region", "").replace("\"interaction\":null", "\"interaction\":{\"global_filters\":[$condition],\"pages\":[]}")
+    assert reason_of(compiled(source)?) == "aggregate filters over blended sources have no exact translation"
+}
+
+test "a field filter outside the reach of the visual is ignored" {
+    let base = with_condition(Condition { field: "other.code" })
+    base.entities = "${base.entities},${entity("other", "{\"name\":\"code\",\"hidden\":false,\"expression\":null}")}"
+    let unknown = compiled(source_of(base))?
+    assert reason_of(unknown) == "visual query requires exactly one unambiguous entity; cross-source joins are not inferred"
+    let apart = source_of(base).replace("\"parameters\":[]", "\"parameters\":[],\"filter_reach\":{\"sales\":[]}")
+    assert shows(compiled(apart)?, "visuals/0/query/filters", "[]")?
+    let linked = source_of(base).replace("\"parameters\":[]", "\"parameters\":[],\"filter_reach\":{\"sales\":[\"other\"]},\"lookups\":{\"sales\":[\"other\"]}")
+    let output = compiled(linked)?
+    assert shows(output, "visuals/0/query/from_datasource", "\"sales\"")?
+    assert at(output, "visuals/0/query/filters").len() == 1
+}
+
+test "context filters keep their flag in the query" {
+    let cases = [
+        ("eq", "[\"x\"]"), ("gte", "[1]"), ("between", "[\"2024-01-01\",\"2024-12-31\"]"), ("relative_date", "[\"last\",2,\"month\",true]"),
+    ]
+    for (operator, values) in cases {
+        let marked = filtered(ModelFilter { target: region_node(), operator: operator.clone(), values: values.clone(), more: ",\"context\":true" })?
+        assert shows(marked, "visuals/0/query/filters/0/op", "\"$operator\"")?
+        assert shows(marked, "visuals/0/query/filters/0/context", "true")?
+        let normal = filtered(ModelFilter { target: region_node(), operator: operator.clone(), values: values.clone(), more: ",\"context\":false" })?
+        let filter = at(normal, "visuals/0/query/filters/0")
+        assert shows(filter, "op", "\"$operator\"")?
+        assert !filter.encode().contains("\"context\"")
+    }
+    assert (try filtered(ModelFilter { target: region_node(), more: ",\"context\":\"true\"" })).is_err()
+}

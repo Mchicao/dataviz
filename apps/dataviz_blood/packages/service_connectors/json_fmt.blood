@@ -1,0 +1,82 @@
+namespace dv.service_connectors
+
+pub fn python_json_dumps(value: std.json.Value, ensure_ascii: bool, sort_keys: bool) -> str fails { ConnectorInputError } {
+    let out = ""
+    write_value(value, ensure_ascii, sort_keys, mut out)?
+    out
+}
+
+priv fn write_number(raw: str, mut out: str) fails { ConnectorInputError } {
+    if !dv.pycompat.is_float_text(raw) {
+        out.push(raw)
+        return
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(raw)
+    let .Some(number) = parsed else { fail invalid_value("invalid floating point number") }
+    if !std.f64.is_finite(number) { fail invalid_value("invalid floating point number") }
+    out.push(dv.pycompat.float_repr(number))
+}
+
+priv fn write_value(value: std.json.Value, ensure_ascii: bool, sort_keys: bool, mut out: str) fails { ConnectorInputError } {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => write_number(number.text, mut out)?,
+        .Str { value: text } => write_string(text, ensure_ascii, mut out),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                write_value(items.get(i), ensure_ascii, sort_keys, mut out)?
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = [i for i in 0..keys.len()]
+            if sort_keys { order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) } }
+            out.push("{")
+            for i in 0..order.len() {
+                if i > 0 { out.push(", ") }
+                write_string(keys.get(order[i]), ensure_ascii, mut out)
+                out.push(": ")
+                write_value(values.get(order[i]), ensure_ascii, sort_keys, mut out)?
+            }
+            out.push("}")
+        }
+    }
+}
+
+priv fn push_unit(mut out: str, unit: u32) {
+    out.push("\\u")
+    std.text.push_hex_u64(mut out, unit.to_u64(), 4)
+}
+
+priv fn write_string(text: str, ensure_ascii: bool, mut out: str) {
+    out.push("\"")
+    for c in text.chars() {
+        let code: u32 = c
+        if code == '"' {
+            out.push("\\\"")
+        } else if code == '\\' {
+            out.push("\\\\")
+        } else if code == 8 {
+            out.push("\\b")
+        } else if code == 12 {
+            out.push("\\f")
+        } else if code == '\n' {
+            out.push("\\n")
+        } else if code == '\r' {
+            out.push("\\r")
+        } else if code == '\t' {
+            out.push("\\t")
+        } else if code < 0x20 || (ensure_ascii && code >= 0x7f && code < 0x10000) {
+            push_unit(mut out, code)
+        } else if ensure_ascii && code >= 0x10000 {
+            push_unit(mut out, 0xd800 + ((code - 0x10000) >> 10))
+            push_unit(mut out, 0xdc00 + ((code - 0x10000) & 0x3ff))
+        } else {
+            std.text.push_scalar(mut out, code)
+        }
+    }
+    out.push("\"")
+}

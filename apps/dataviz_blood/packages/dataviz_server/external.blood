@@ -1,0 +1,212 @@
+namespace dv.dataviz_server
+
+priv const PRIVATE_HOSTS: str = "DATAVIZ_SOURCE_PRIVATE_HOSTS"
+priv const PLAINTEXT_HOSTS: str = "DATAVIZ_SOURCE_PLAINTEXT_HOSTS"
+priv const LOGIN_REQUIRED: str = "EXTERNAL_SOURCE_LOGIN_REQUIRED"
+priv const MARK_LOADED: str = "UPDATE external_sources SET loaded_at=now(),loaded_rows=$$4,loaded_by=$$5 WHERE tenant_id=$$1 AND project_id=$$2 AND entity=$$3"
+
+pub struct SourceNetwork {
+    allowed: std.BTreeSet<str>
+    plaintext: std.BTreeSet<str>
+}
+
+priv fn host_list(raw: str) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for part in raw.split(",") {
+        let host = std.text.ascii_lower_str(dv.service_http.trimmed(part))
+        if !host.is_empty() { let _ = out.insert(host) }
+    }
+    out
+}
+
+pub fn SourceNetwork.new(allowed: str, plaintext: str) -> SourceNetwork { SourceNetwork { allowed: host_list(allowed), plaintext: host_list(plaintext) } }
+
+pub fn SourceNetwork.from_environment() -> SourceNetwork needs { std.sys.Env } {
+    SourceNetwork.new(std.sys.Env.var(PRIVATE_HOSTS) ?? "", std.sys.Env.var(PLAINTEXT_HOSTS) ?? "")
+}
+
+pub fn SourceNetwork.endpoint(network: SourceNetwork, server: dv.store_platform.SourceServer) -> dv.service_sources.Endpoint
+    needs { dv.service_connectors.DnsResolver } fails { dv.service_core.ServiceError } {
+    let literal: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse_bytes(server.host)
+    let found: Vec<std.sys.IpAddr> = match literal {
+        .Some(address) => [address],
+        .None => (try dv.service_connectors.DnsResolver.resolve(server.host, server.port)).ok() ?? [],
+    }
+    let allowed = network.allowed.contains(server.host)
+    let chosen: Option<std.sys.IpAddr> = .None
+    let settled = false
+    for address in found {
+        if !allowed && (try dv.service_connectors.check_ip_ssrf(address)).is_err() {
+            fail dv.service_core.ServiceError.new("This server is on a private network that has not been allowed.", 422, "EXTERNAL_SOURCE_PRIVATE_ADDRESS")
+        }
+        if chosen.is_none() || (!settled && address is .V4(_)) { chosen = .Some(address) }
+        if address is .V4(_) { settled = true }
+    }
+    let .Some(address) = chosen else { fail dv.service_core.ServiceError.new("The server name could not be found.", 502, "EXTERNAL_SOURCE_UNREACHABLE") }
+    dv.service_sources.Endpoint { address, encrypted: !(allowed && network.plaintext.contains(server.host)) }
+}
+
+pub fn secret_scope(project: str, server_key: str) -> str {
+    let identity = dv.service_http.list_value([dv.service_http.string(project), dv.service_http.string(server_key)])
+    "external-source:${dv.service_sources.sha256_hex(std.bytes.of_str(identity.encode()))}"
+}
+
+priv fn moment_text(moment: Option<dv.service_core.Moment>) -> std.json.Value {
+    let .Some(found) = moment else { return .Null }
+    let shown = dv.service_core.zuluformat(found.at)
+    if shown.len() == 27 && shown.ends_with("000Z") { shown = "${shown[0..23]}Z" }
+    dv.service_http.string(shown)
+}
+
+priv fn text_list(values: Vec<str>) -> std.json.Value { dv.service_http.list_value([dv.service_http.string(value) for value in values]) }
+
+priv fn login_status(connector: dv.store_platform.SourceConnector, stored: dv.store_platform.ExternalSourceRecord) -> str {
+    if !dv.service_sources.connector_available(connector) { return "connector_unavailable" }
+    if stored.username.is_none() { return "needs_login" }
+    if stored.loaded_at.is_none() { "connected" } else { "loaded" }
+}
+
+pub fn describe_source(stored: dv.store_platform.ExternalSourceRecord) -> std.json.Value {
+    let entity = dv.service_http.string(stored.source.entity)
+    match stored.source.outcome {
+        .Unsupported { reason } => record_of([("entity", entity), ("status", dv.service_http.string("unsupported")), ("reason", dv.service_http.string(reason))]).finish(),
+        .Ready { source } => {
+            let server = source.server
+            record_of([
+                ("entity", entity), ("status", dv.service_http.string(login_status(server.connector, stored))),
+                ("connector", dv.service_http.string(server.connector.text())), ("server", dv.service_http.string(server.key())),
+                ("host", dv.service_http.string(server.host)), ("port", std.json.Value.from_u64(server.port.to_u64())), ("database", dv.service_http.string(server.database)),
+                ("username", dv.service_http.string(stored.username ?? server.username)), ("custom_sql", text_list(source.relation.custom_sql())),
+                ("missing_columns", text_list(source.missing)), ("loaded_at", moment_text(stored.loaded_at)), ("loaded_rows", optional_whole(stored.loaded_rows)),
+            ]).finish()
+        }
+    }
+}
+
+pub struct ExternalAccess {
+    cipher: Option<dv.service_catalog.CredentialCipher>
+    network: SourceNetwork
+    trust: std.sys.EnvMap
+}
+
+priv fn ready_source(principal: dv.service_core.Principal, project: str, entity: str) -> dv.store_platform.ExternalSource needs { sql.Db } fails { dv.service_core.ServiceError } {
+    for stored in dv.store_platform.external_sources(principal.tenant_id, principal.id, project)? {
+        if stored.source.entity == entity && stored.source.outcome is .Ready { source } { return source.clone() }
+    }
+    fail dv.service_core.ServiceError.not_found("Data source", entity)
+}
+
+priv fn ExternalAccess.sealing(access: ExternalAccess) -> dv.service_catalog.CredentialCipher fails { dv.service_core.ServiceError } {
+    access.cipher.clone() ?? fail dv.service_core.ServiceError.new("Credential storage is not configured.", 503, "CONNECTOR_CREDENTIALS_UNAVAILABLE")
+}
+
+priv fn ExternalAccess.login(access: ExternalAccess, principal: dv.service_core.Principal, project: str, server: dv.store_platform.SourceServer) -> dv.service_sources.Login
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let key = server.key()
+    let .Some(saved) = dv.store_platform.external_secret(principal.tenant_id, principal.id, project, key)? else {
+        fail dv.service_core.ServiceError.new("Add the user name and password of this database first.", 422, LOGIN_REQUIRED)
+    }
+    let unreadable = dv.service_core.ServiceError.new("The saved password cannot be read. Save it again.", 422, LOGIN_REQUIRED)
+    let cipher = access.sealing()?
+    let opened = cipher.decrypt(principal.tenant_id, secret_scope(project, key), saved.key_id, saved.secret) catch {
+        dv.service_catalog.CredentialDecryptionError { .. } => fail unreadable,
+        problem => fail problem,
+    }
+    let password = std.text.from_utf8_slice(opened) catch { _ => fail unreadable }
+    dv.service_sources.Login { username: saved.username.clone(), password: password.clone() }
+}
+
+priv fn mark_loaded(tx: dv.store.Tenant, principal: dv.service_core.Principal, project: str, rows: Vec<(str, u64)>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    for (entity, count) in rows {
+        let _ = tx.exec(MARK_LOADED, [sql.text(principal.tenant_id), sql.text(project), sql.text(entity), sql.int(count.to_i64()), sql.text(principal.id)])?
+    }
+}
+
+priv fn skipped_columns(columns: Vec<dv.service_sources.SkippedColumn>) -> std.json.Value {
+    dv.service_http.list_value([record_of([("name", dv.service_http.string(skipped.name)), ("reason", dv.service_http.string(skipped.reason))]).finish() for skipped in columns])
+}
+
+priv struct ExternalRows {
+    tables: Vec<dv.service_sources.TypedTable>
+    rows: Vec<(str, u64)>
+    skipped: dv.service_http.Record
+}
+
+priv fn ExternalAccess.read_tables(access: ExternalAccess, principal: dv.service_core.Principal, project: str, entities: Vec<str>) -> ExternalRows
+    needs { DatabaseHost, sql.Db, dv.service_connectors.DnsResolver, dv.service_sources.SqlServerReader } fails { dv.service_core.ServiceError } {
+    let started = std.sys.Clock.now()
+    let limits = dv.service_sources.LoadLimits.standard()
+    let budget = limits.max_millis
+    let out = ExternalRows { tables: [], rows: [], skipped: dv.service_http.Record.new() }
+    for entity in entities {
+        let source = ready_source(principal, project, entity)?
+        let login = access.login(principal, project, source.server)?
+        let endpoint = access.network.endpoint(source.server)?
+        limits.max_millis = std.u64.saturating_sub(budget, (std.sys.Clock.now() - started) / 1000000)
+        if limits.max_millis == 0 { fail dv.service_core.ServiceError.new("The load took too long. Load fewer tables at a time.", 413, "TABULAR_BUDGET_EXCEEDED") }
+        let loaded = dv.service_sources.load_external_source(entity, source, endpoint, login, limits, never_cancelled)?
+        limits.max_bytes = std.u64.saturating_sub(limits.max_bytes, loaded.table.memory_bytes())
+        out.rows.push((entity.clone(), loaded.table.row_count))
+        if !loaded.skipped.is_empty() { out.skipped.put(entity, skipped_columns(loaded.skipped)) }
+        out.tables.push(loaded.table.clone())
+    }
+    out
+}
+
+priv fn load_request(request: dv.service_http.TabularImport, entities: Vec<str>) -> dv.service_sources.ImportRequest {
+    let identity = record_of([("kind", dv.service_http.string("external_load_v1")), ("entities", text_list(entities))]).finish()
+    import_target(request).request("", identity)
+}
+
+priv fn ExternalAccess.load(access: ExternalAccess, request: dv.service_http.TabularImport, entities: Vec<str>, authorize: || -> Result<(), dv.service_core.ServiceError>) -> std.json.Value
+    needs { SourceHost, sql.Db, dv.service_connectors.DnsResolver, dv.service_sources.SqlServerReader } fails { dv.service_core.ServiceError } {
+    let principal = request.principal
+    let read = access.read_tables(principal, request.project_id, entities)?
+    let rows = read.rows.clone()
+    let bound = managed_sources().bind_sources(load_request(request, entities), read.tables.clone(), authorize, |tx: dv.store.Tenant, version: dv.service_core.Version, counted: Option<u64>| -> Result<(), dv.service_core.ServiceError> {
+        if counted.is_none() { return .Ok(()) }
+        try mark_loaded(tx, principal, request.project_id, rows)
+    })?
+    let counts = dv.service_http.Record.new()
+    for (entity, count) in rows { counts.put(entity, std.json.Value.from_u64(count)) }
+    let answer = dv.semantic_authoring.with_member(bound.to_json_value(), "rows", counts.finish())
+    dv.semantic_authoring.with_member(answer, "skipped_columns", read.skipped.finish())
+}
+
+pub layer ExternalSourceService.Managed(pool: sql.pg.Pool, access: ExternalAccess): dv.service_http.ExternalSourceService needs { SourceHost, SqlServerHost } {
+    fn wired() -> bool { true }
+    fn list(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { [describe_source(stored) for stored in dv.store_platform.external_sources(principal.tenant_id, principal.id, project)?] }
+    }
+    fn warnings(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.migration_warnings(principal.tenant_id, principal.id, project)? }
+    }
+    fn advice(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let head = provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_head(principal.tenant_id, project, false)?.to_value() }
+        let advice = dv.semantic_authoring.review(
+            dv.semantic_authoring.member(head, "semantic"), dv.semantic_authoring.member(head, "presentation"),
+            dv.semantic_authoring.member(head, "interaction"),
+        )
+        [item.to_value() for item in advice]
+    }
+    fn connect(principal: dv.service_core.Principal, project: str, server: str, username: str, password: str) fails { dv.service_core.ServiceError } {
+        let sealed = access.sealing()?.encrypt(principal.tenant_id, secret_scope(project, server), std.bytes.of_str(password))?
+        let secret = dv.store_platform.NewExternalSecret { server_key: server.clone(), username: username.clone(), key_id: sealed.key_id.clone(), secret: sealed.blob.clone() }
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.save_external_secret(principal.tenant_id, principal.id, project, secret)? }
+    }
+    fn disconnect(principal: dv.service_core.Principal, project: str, server: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.delete_external_secret(principal.tenant_id, principal.id, project, server)? }
+    }
+    fn check(principal: dv.service_core.Principal, project: str, entity: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.service_connectors.SystemDns, SqlServerReader.Trusting(access.trust.clone()) } {
+            let source = ready_source(principal, project, entity)?
+            let login = access.login(principal, project, source.server)?
+            let endpoint = access.network.endpoint(source.server)?
+            let skipped = dv.service_sources.check_external_source(source, endpoint, login, dv.service_sources.LoadLimits.standard())?
+            record_of([("connected", .Bool { value: true }), ("skipped_columns", skipped_columns(skipped))]).finish()
+        }
+    }
+    fn load(request: dv.service_http.TabularImport, entities: Vec<str>, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.service_connectors.SystemDns, SqlServerReader.Trusting(access.trust.clone()) } { access.load(request, entities, authorize)? }
+    }
+}

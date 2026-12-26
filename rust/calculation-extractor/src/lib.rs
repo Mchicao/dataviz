@@ -3,8 +3,7 @@ mod extractor;
 
 use extractor::{
     CalculatedField, CalculationType, OrderedUsage, ParameterInfo, WorkbookCalculations,
-    calculate_complexity, classify_calculation, decode_formula, extract_calculations,
-    extract_referenced_columns, extract_referenced_parameters, generate_calculation_report,
+    extract_calculations, generate_calculation_report,
 };
 use serde_json::{Map, Value, json};
 
@@ -239,32 +238,6 @@ fn execute(input: &[u8]) -> Result<Value, &'static str> {
         return Err("missing_op");
     };
     match op {
-        "classify_calculation" => {
-            require_keys(obj, &["protocol", "op", "formula"])?;
-            let calc_type = classify_calculation(req_str(obj, "formula")?);
-            Ok(envelope("ok", json!({"calc_type": calc_type.as_str()})))
-        }
-        "extract_referenced_columns" => {
-            require_keys(obj, &["protocol", "op", "formula"])?;
-            let columns = extract_referenced_columns(req_str(obj, "formula")?);
-            Ok(envelope("ok", json!({"columns": columns})))
-        }
-        "extract_referenced_parameters" => {
-            require_keys(obj, &["protocol", "op", "text"])?;
-            let parameters = extract_referenced_parameters(req_str(obj, "text")?);
-            Ok(envelope("ok", json!({"parameters": parameters})))
-        }
-        "calculate_complexity" => {
-            require_keys(obj, &["protocol", "op", "formula", "calc_type"])?;
-            let score =
-                calculate_complexity(req_str(obj, "formula")?, req_calc_type(obj, "calc_type")?);
-            Ok(envelope("ok", json!({"score": score})))
-        }
-        "decode_formula" => {
-            require_keys(obj, &["protocol", "op", "formula"])?;
-            let decoded = decode_formula(req_str(obj, "formula")?)?;
-            Ok(envelope("ok", json!({"formula": decoded})))
-        }
         "extract_calculations" => {
             require_keys(obj, &["protocol", "op", "file_path", "xml"])?;
             let analysis = extract_calculations(req_str(obj, "file_path")?, req_str(obj, "xml")?)?;
@@ -290,5 +263,5 @@ pub fn run(input: &[u8]) -> Vec<u8> {
         Ok(value) => value,
         Err(reason) => envelope("rejected", json!({"reason": reason})),
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
+    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }

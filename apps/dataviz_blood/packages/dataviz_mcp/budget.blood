@@ -1,0 +1,119 @@
+namespace dv.dataviz_mcp
+
+pub fn json_ascii_wire_len(value: std.json.Value) -> u64 {
+    let encoded = value.encode()
+    let total: u64 = 0
+    for c in encoded.chars() {
+        total += if c < 128 { 1 } else if c <= 0xffff { 6 } else { 12 }
+    }
+    total
+}
+
+pub fn sdk_result_fits(candidate: std.json.Value) -> bool {
+    let content = Record.new()
+    content.put("type", text("text"))
+    content.put("text", text(pretty(candidate)))
+    let wire = Record.new()
+    wire.put("content", list([content.finish()]))
+    wire.put("structuredContent", candidate.clone())
+    wire.put("isError", flag(false))
+    json_ascii_wire_len(wire.finish()) <= MAX_WIRE_RESULT_BYTES
+}
+
+pub fn filter_unsafe_knowledge_items(payload: std.json.Value, token: str) -> std.json.Value {
+    if !member(payload, "items").is_array() { return payload.clone() }
+    let original = items_of(member(payload, "items"))
+    let kept: Vec<std.json.Value> = []
+    for entry in original {
+        if (try assert_output_safe(entry, token)).is_ok() { kept.push(entry.clone()) }
+    }
+    let redacted = original.len() - kept.len()
+    if redacted == 0 { return payload.clone() }
+    let out = Record.from_value(payload)
+    out.put("items", list(kept))
+    out.put("redacted_count", number(redacted))
+    out.finish()
+}
+
+pub fn largest_fitting(count: u64, fits: |u64| -> bool) -> u64 {
+    let lower: u64 = 0
+    let upper = count
+    while lower < upper {
+        let mid = (lower + upper + 1) / 2
+        if fits(mid) { lower = mid } else { upper = mid - 1 }
+    }
+    lower
+}
+
+pub fn first_items(items: Vec<std.json.Value>, count: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..count { out.push(items[i].clone()) }
+    list(out)
+}
+
+priv fn knowledge_page(payload: std.json.Value, move items: std.json.Value) -> std.json.Value {
+    let next = Record.from_value(payload)
+    next.put("items", move items)
+    next.put("truncated", flag(true))
+    next.put("truncated_by_budget", flag(true))
+    next.finish()
+}
+
+priv fn cut_item(payload: std.json.Value, entry: std.json.Value, key: str, raw: str, count: u64) -> std.json.Value {
+    knowledge_page(payload, list([with_member(entry, key, text(take_chars(raw, count)))]))
+}
+
+pub fn trim_knowledge_search_budget(payload: std.json.Value) -> std.json.Value {
+    if sdk_result_fits(payload) || !member(payload, "items").is_array() { return payload.clone() }
+    let items = items_of(member(payload, "items"))
+    let kept = largest_fitting(items.len()) { count => sdk_result_fits(knowledge_page(payload, first_items(items, count))) }
+    if kept > 0 { return knowledge_page(payload, first_items(items, kept)) }
+    if items.len() > 0 && items[0].is_object() {
+        let first = Record.from_value(items[0])
+        for key in ["context_before", "context_after"] {
+            if first.has(key) { first.put(key, .Null) }
+        }
+        let shortened = first.finish()
+        let candidate = knowledge_page(payload, list([shortened.clone()]))
+        if sdk_result_fits(candidate) { return candidate }
+        for key in ["snippet", "text"] {
+            let raw = text_member(shortened, key) ?? ""
+            let length = largest_fitting(std.text.char_count(raw)) { count => sdk_result_fits(cut_item(payload, shortened, key, raw, count)) }
+            if length > 0 { return cut_item(payload, shortened, key, raw, length) }
+        }
+    }
+    knowledge_page(payload, first_items(items, 0))
+}
+
+priv fn saturating_end(start: i64, count: u64) -> i64 {
+    if start > 0 && count > (std.i64.MAX - start).to_u64() { return std.i64.MAX }
+    start + count.to_i64()
+}
+
+priv fn document_window(base: std.json.Value, content: str, start: i64, count: u64) -> std.json.Value {
+    let end = std.json.Value.from_i64(saturating_end(start, count))
+    let next = Record.from_value(base)
+    next.put("text", text(take_chars(content, count)))
+    next.put("char_end", end.clone())
+    next.put("next_char_start", end)
+    next.put("truncated_by_budget", flag(true))
+    if next.has("has_more") { next.put("has_more", flag(true)) }
+    if next.has("truncated") { next.put("truncated", flag(true)) }
+    next.finish()
+}
+
+pub fn trim_document_window_budget(payload: std.json.Value) -> std.json.Value {
+    if sdk_result_fits(payload) { return payload.clone() }
+    let .Some(content) = text_member(payload, "text") else { return payload.clone() }
+    let start = whole_i64(member(payload, "char_start")) ?? 0
+    let base = payload.clone()
+    if !sdk_result_fits(document_window(base, content, start, 0)) && member(payload, "chunks").is_array() {
+        let chunks = items_of(member(payload, "chunks"))
+        let kept = largest_fitting(chunks.len()) { count =>
+            sdk_result_fits(document_window(with_member(payload, "chunks", first_items(chunks, count)), content, start, 0))
+        }
+        base = with_member(payload, "chunks", first_items(chunks, kept))
+    }
+    let length = largest_fitting(std.text.char_count(content)) { count => sdk_result_fits(document_window(base, content, start, count)) }
+    document_window(base, content, start, length)
+}

@@ -1,0 +1,991 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Cursor, Write};
+use std::time::{Duration, Instant};
+
+use arrow_array::Array;
+use arrow_array::array::{Float64Array, Int64Array, StringArray, TimestampNanosecondArray};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
+use dataviz_service_powerquery::{
+    DecodeFailure, EmbeddedMDecoder, EvaluatorConfig, ExcelQueryEvaluator, Expression,
+    HydrateRequest, HydrationLimits, MAX_EXACT_INTEGER, NodeKind, PROTOCOL, REDACTED, Scalar,
+    SourceAst, SourceNode, SyntaxKind, convert_scalar, hydrate_powerbi_datasets,
+    parse_decoder_output, parse_power_query,
+};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde_json::{Map, Value, json};
+use tempfile::tempdir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+fn eval<'a>(
+    inputs: &'a BTreeMap<String, Vec<u8>>,
+    json_inputs: Option<&'a BTreeMap<String, Vec<u8>>>,
+    shared_queries: BTreeMap<String, String>,
+) -> ExcelQueryEvaluator<'a> {
+    ExcelQueryEvaluator::new(
+        inputs,
+        json_inputs,
+        EvaluatorConfig {
+            deadline: Instant::now() + Duration::from_secs(10),
+            max_source_bytes: 32 * 1024 * 1024,
+            max_rows: 100_000,
+            max_cells: 200_000,
+            evaluation_time: None,
+            shared_queries,
+        },
+    )
+}
+
+fn node_table(name: &str, columns: &[(&str, &str, &str)], expression: &str) -> SourceNode {
+    let mut children: Vec<SourceNode> = columns
+        .iter()
+        .map(|(field, data_type, source)| {
+            let mut attrs = Map::new();
+            attrs.insert(
+                "tmdl_data_type".to_owned(),
+                Value::String((*data_type).to_owned()),
+            );
+            attrs.insert(
+                "source_column".to_owned(),
+                Value::String((*source).to_owned()),
+            );
+            SourceNode {
+                node_id: format!("{name}-{field}"),
+                kind: NodeKind::Field,
+                origin_kind: "power_bi".to_owned(),
+                origin_tag: "column".to_owned(),
+                name: (*field).to_owned(),
+                attributes: attrs,
+                raw_payload: None,
+                children: Vec::new(),
+            }
+        })
+        .collect();
+    let mut part_attrs = Map::new();
+    part_attrs.insert("mode".to_owned(), Value::String("import".to_owned()));
+    part_attrs.insert("source_kind".to_owned(), Value::String("m".to_owned()));
+    part_attrs.insert("table".to_owned(), Value::String(name.to_owned()));
+    part_attrs.insert(
+        "source_expression".to_owned(),
+        Value::String(expression.to_owned()),
+    );
+    children.push(SourceNode {
+        node_id: format!("{name}-partition"),
+        kind: NodeKind::Relationship,
+        origin_kind: "power_bi".to_owned(),
+        origin_tag: "partition".to_owned(),
+        name: name.to_owned(),
+        attributes: part_attrs,
+        raw_payload: None,
+        children: Vec::new(),
+    });
+    SourceNode {
+        node_id: name.to_owned(),
+        kind: NodeKind::Datasource,
+        origin_kind: "power_bi".to_owned(),
+        origin_tag: "table".to_owned(),
+        name: name.to_owned(),
+        attributes: Map::new(),
+        raw_payload: None,
+        children,
+    }
+}
+
+fn calculated_table(
+    name: &str,
+    expression: &str,
+    field: &str,
+    source: &str,
+    calculated: &[(&str, &str, &str)],
+) -> SourceNode {
+    let mut cols: Vec<(&str, &str, &str)> = vec![(field, "int64", field)];
+    for &(item, kind, _) in calculated {
+        cols.push((item, kind, item));
+    }
+    let mut table = node_table(name, &cols, "unused");
+    table.children.pop();
+    let mut payload = Map::new();
+    payload.insert(
+        "partitions".to_owned(),
+        json!([{"mode": "import", "source": {"type": "calculated", "expression": expression}}]),
+    );
+    let mut raw_cols = vec![json!({
+        "type": "calculatedTableColumn",
+        "sourceColumn": source,
+        "name": field,
+        "dataType": "int64"
+    })];
+    for &(item, kind, formula) in calculated {
+        raw_cols.push(json!({
+            "type": "calculated",
+            "name": item,
+            "dataType": kind,
+            "expression": formula
+        }));
+    }
+    payload.insert("columns".to_owned(), Value::Array(raw_cols));
+    table.raw_payload = Some(payload);
+    table
+}
+
+fn document(tables: Vec<SourceNode>, embedded: bool) -> SourceAst {
+    let mut attrs = Map::new();
+    if embedded {
+        attrs.insert("mode".to_owned(), Value::String("vertipaq".to_owned()));
+    }
+    SourceAst {
+        schema_version: "2.0.0".to_owned(),
+        origin_kind: "power_bi".to_owned(),
+        root: SourceNode {
+            node_id: "root".to_owned(),
+            kind: NodeKind::Document,
+            origin_kind: "power_bi".to_owned(),
+            origin_tag: String::new(),
+            name: String::new(),
+            attributes: attrs,
+            raw_payload: None,
+            children: tables,
+        },
+        metadata: Map::new(),
+    }
+}
+
+fn build_xlsx(value_cell_xml: &str, with_doctype: bool) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut zip = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+    let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sheet" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+    let doctype = if with_doctype {
+        "<!DOCTYPE x [<!ENTITY a \"b\">]>"
+    } else {
+        ""
+    };
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>{doctype}
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>A</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Day</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Label</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2"><v>-1</v></c>
+    </row>
+    <row r="3">
+      {value_cell_xml}
+      <c r="B3" t="inlineStr"><is><t>2025-01-02</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>001</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+    );
+
+    for (name, body) in [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("xl/workbook.xml", workbook),
+        ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/worksheets/sheet1.xml", sheet.as_str()),
+    ] {
+        zip.start_file(name, opts).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+    buf.into_inner()
+}
+
+fn read_parquet_batches(path: &std::path::Path) -> Vec<arrow_array::RecordBatch> {
+    let file = File::open(path).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    reader.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+#[test]
+fn power_query_syntax_rebuilds_tree_and_keeps_error_codes() {
+    let source = r##"let Source = #table({"雪"}, {{-1.5}}), #"Last Step" = Source{0}[Unit Price] in #"Last Step""##;
+    let table = Expression::new(
+        SyntaxKind::Call,
+        "",
+        vec![
+            Expression::new(SyntaxKind::Name, "#table", vec![]),
+            Expression::new(
+                SyntaxKind::List,
+                "",
+                vec![Expression::new(SyntaxKind::Text, "雪", vec![])],
+            ),
+            Expression::new(
+                SyntaxKind::List,
+                "",
+                vec![Expression::new(
+                    SyntaxKind::List,
+                    "",
+                    vec![Expression::new(SyntaxKind::Number, "-1.5", vec![])],
+                )],
+            ),
+        ],
+    );
+    let selected = Expression::new(
+        SyntaxKind::Select,
+        "",
+        vec![
+            Expression::new(SyntaxKind::Name, "Source", vec![]),
+            Expression::new(SyntaxKind::Number, "0", vec![]),
+        ],
+    );
+    let expected = Expression::new(
+        SyntaxKind::Let,
+        "",
+        vec![
+            Expression::new(SyntaxKind::Binding, "Source", vec![table]),
+            Expression::new(
+                SyntaxKind::Binding,
+                "Last Step",
+                vec![Expression::new(
+                    SyntaxKind::Field,
+                    "Unit Price",
+                    vec![selected],
+                )],
+            ),
+            Expression::new(SyntaxKind::Name, "Last Step", vec![]),
+        ],
+    );
+    assert_eq!(parse_power_query(source).unwrap(), expected);
+
+    let nested = format!("{}1{}", "(".repeat(5_000), ")".repeat(5_000));
+    let long_chain = format!("a{}", "&a".repeat(6_000));
+    for (bad, code) in [
+        ("", "m_invalid"),
+        ("[a = 1, a = 2]", "m_invalid"),
+        ("\"#(D800)\"", "m_invalid"),
+        ("a + b", "m_unsupported"),
+        (nested.as_str(), "m_budget"),
+        (long_chain.as_str(), "m_budget"),
+    ] {
+        assert_eq!(parse_power_query(bad).unwrap_err().reason, code, "{bad}");
+    }
+
+    let oversized = "é".repeat(64 * 1024 + 1);
+    assert_eq!(
+        parse_power_query(&oversized).unwrap_err().reason,
+        "m_budget"
+    );
+}
+
+#[test]
+fn scalar_coercions_match_python_reference() {
+    assert_eq!(
+        convert_scalar(Scalar::Bool(true), "text").unwrap(),
+        Scalar::Text("true".to_owned())
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Bool(false), "text").unwrap(),
+        Scalar::Text("false".to_owned())
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Float(3.0), "text").unwrap(),
+        Scalar::Text("3".to_owned())
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Float(3.5), "text").unwrap(),
+        Scalar::Text("3.5".to_owned())
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Int(42), "text").unwrap(),
+        Scalar::Text("42".to_owned())
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text(" 7 ".to_owned()), "int64").unwrap(),
+        Scalar::Int(7)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text("2.5".to_owned()), "int64").unwrap(),
+        Scalar::Int(2)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text("3.5".to_owned()), "int64").unwrap(),
+        Scalar::Int(4)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Bool(true), "int64").unwrap(),
+        Scalar::Int(1)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Bool(false), "int64").unwrap(),
+        Scalar::Int(0)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text(" 1.25 ".to_owned()), "number").unwrap(),
+        Scalar::Float(1.25)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Bool(true), "number").unwrap(),
+        Scalar::Int(1)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text("TRUE".to_owned()), "logical").unwrap(),
+        Scalar::Bool(true)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text("false".to_owned()), "logical").unwrap(),
+        Scalar::Bool(false)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Int(0), "logical").unwrap(),
+        Scalar::Bool(false)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Int(2), "logical").unwrap(),
+        Scalar::Bool(true)
+    );
+    assert_eq!(
+        convert_scalar(Scalar::Text("2025-01-02".to_owned()), "date").unwrap(),
+        Scalar::Date(NaiveDate::from_ymd_opt(2025, 1, 2).unwrap())
+    );
+    assert_eq!(
+        convert_scalar(
+            Scalar::Text("2025-01-02T03:04:05.123456789".to_owned()),
+            "datetime"
+        )
+        .unwrap(),
+        Scalar::DateTime(NaiveDateTime::new(
+            NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
+            NaiveTime::from_hms_nano_opt(3, 4, 5, 123_456_789).unwrap(),
+        ))
+    );
+    assert_eq!(
+        convert_scalar(
+            Scalar::Text("2020-04-15T22:04:41.923333577Z".to_owned()),
+            "datetimezone"
+        )
+        .unwrap(),
+        Scalar::DateTimeZone(
+            DateTime::parse_from_rfc3339("2020-04-15T22:04:41.923333577Z").unwrap()
+        )
+    );
+    assert_eq!(
+        convert_scalar(
+            Scalar::Text("2020-04-15T22:04:41+02:00".to_owned()),
+            "datetimezone"
+        )
+        .unwrap_err()
+        .reason,
+        "m_invalid"
+    );
+}
+
+#[test]
+fn stable_utc_order_deduplication_negative_index_and_culture_rejection() {
+    let inputs = BTreeMap::new();
+    let mut evaluator = eval(&inputs, None, BTreeMap::new());
+    let query = r#"let Input = #table(2, {
+        {"2025-01-01T00:00:00.000000002Z", "later"},
+        {null, "missing"},
+        {"2025-01-01T00:00:00.000000001Z", "first"},
+        {"2025-01-01T00:00:00.000000001+00:00", "duplicate"}
+    }),
+    Typed = Table.TransformColumnTypes(Input, {{"Column1", type datetimezone}}),
+    Ordered = Table.Sort(Typed, {{"Column1", Order.Ascending}}),
+    Unique = Table.Distinct(Ordered, {"Column1"})
+    in Table.AddIndexColumn(Unique, "index", 1, -2)"#;
+    let result = evaluator.evaluate(query).unwrap();
+    let tail: Vec<(Scalar, Scalar)> = result
+        .rows
+        .into_iter()
+        .map(|row| (row[1].clone(), row[2].clone()))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (Scalar::Text("missing".to_owned()), Scalar::Int(1)),
+            (Scalar::Text("first".to_owned()), Scalar::Int(-1)),
+            (Scalar::Text("later".to_owned()), Scalar::Int(-3)),
+        ]
+    );
+
+    let bad_culture =
+        r#"Table.TransformColumnTypes(#table(1, {{"1"}}), {{"Column1", Int64.Type}}, "es-AR")"#;
+    assert_eq!(
+        evaluator.evaluate(bad_culture).unwrap_err().reason,
+        "m_unsupported"
+    );
+}
+
+#[test]
+fn decoder_envelope_is_strict_and_preserves_exact_scalars() {
+    let env = |cols: &[&str], types: &[&str], rows: Value| -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "protocol": PROTOCOL,
+            "status": "ok",
+            "table": {"columns": cols, "types": types, "rows": rows}
+        }))
+        .unwrap()
+    };
+    let cases = [
+        (
+            br#"{"protocol":"dataviz.embedded-m.v1","status":"budget"}"#.to_vec(),
+            "m_budget",
+        ),
+        (
+            br#"{"protocol":"dataviz.embedded-m.v1","status":"unsupported","code":"x"}"#.to_vec(),
+            "decoder_protocol",
+        ),
+        (
+            br#"{"protocol":"other","status":"ok"}"#.to_vec(),
+            "decoder_protocol",
+        ),
+        (
+            br#"{"protocol":"dataviz.embedded-m.v1","protocol":"dataviz.embedded-m.v1"}"#.to_vec(),
+            "decoder_malformed_output",
+        ),
+        (Vec::new(), "decoder_malformed_output"),
+        (env(&["A"], &["int64"], json!([[1.0]])), "decoder_malformed_output"),
+        (env(&["A"], &["int64"], json!([[true]])), "decoder_protocol"),
+        (
+            env(&["A"], &["int64"], json!([[MAX_EXACT_INTEGER + 1]])),
+            "decoder_protocol",
+        ),
+        (env(&["A"], &["text"], json!([[1]])), "decoder_protocol"),
+        (env(&["A"], &["int64"], json!([[1, 2]])), "decoder_protocol"),
+        (
+            env(&["A", "A"], &["int64", "int64"], json!([])),
+            "decoder_protocol",
+        ),
+        (env(&["A"], &["number"], json!([])), "decoder_protocol"),
+        (
+            br#"{"protocol":"dataviz.embedded-m.v1","status":"ok","table":{"columns":["A"],"types":["any"],"rows":[[NaN]]}}"#.to_vec(),
+            "decoder_malformed_output",
+        ),
+    ];
+    for (payload, expected_reason) in cases {
+        let actual = match parse_decoder_output(&payload).unwrap_err() {
+            DecodeFailure::Source(src) => src.reason,
+            DecodeFailure::Decoder(dec) => dec.reason,
+        };
+        assert_eq!(actual, expected_reason);
+    }
+
+    let ok = env(
+        &["A", "B", "C"],
+        &["int64", "text", "logical"],
+        json!([[-MAX_EXACT_INTEGER, "", false], [null, null, null]]),
+    );
+    let decoded = parse_decoder_output(&ok).unwrap();
+    assert_eq!(
+        decoded.rows,
+        vec![
+            vec![
+                Scalar::Int(-MAX_EXACT_INTEGER),
+                Scalar::Text(String::new()),
+                Scalar::Bool(false),
+            ],
+            vec![Scalar::Null, Scalar::Null, Scalar::Null],
+        ]
+    );
+}
+
+#[test]
+fn offline_workbook_and_web_bindings_enforce_authorization_and_reject_formulas_or_dtd() {
+    let dir = tempdir().unwrap();
+    for (function, key) in [
+        ("File", "input.xlsx"),
+        ("Web", "https://example.invalid/source.xlsx"),
+    ] {
+        let expr = format!(
+            r#"let Source = Excel.Workbook({function}.Contents("{key}"), null, true),
+            Sheet = Source{{[Item="Sheet", Kind="Sheet"]}}[Data],
+            Headers = Table.PromoteHeaders(Sheet, [PromoteAllScalars=true]),
+            Typed = Table.TransformColumnTypes(Headers, {{{{"A", Int64.Type}}, {{"Day", type date}}}})
+            in Table.SelectRows(Typed, each [A] > 0)"#
+        );
+        let doc = document(
+            vec![node_table(
+                "Facts",
+                &[
+                    ("Amount", "int64", "A"),
+                    ("Day", "datetime", "Day"),
+                    ("Label", "string", "Label"),
+                ],
+                &expr,
+            )],
+            false,
+        );
+        let empty = BTreeMap::new();
+        let denied = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &doc,
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(
+            denied.sources["Facts"].reason.as_deref(),
+            Some("excel_input_not_authorized")
+        );
+
+        let mut valid_inputs = BTreeMap::new();
+        valid_inputs.insert(
+            key.to_owned(),
+            build_xlsx(r#"<c r="A3"><v>3</v></c>"#, false),
+        );
+        let ok = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &doc,
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&valid_inputs),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        let ds = &ok.datasets["Facts"];
+        assert_eq!(ds.row_count, 1);
+        assert_eq!(ds.aliases.get("Amount").map(String::as_str), Some("A"));
+        let batches = read_parquet_batches(&ds.parquet_path);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            3
+        );
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "001"
+        );
+
+        let mut formula_inputs = BTreeMap::new();
+        formula_inputs.insert(
+            key.to_owned(),
+            build_xlsx(r#"<c r="A3"><f>1+1</f><v>2</v></c>"#, false),
+        );
+        let rejected = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &doc,
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&formula_inputs),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(
+            rejected.sources["Facts"].reason.as_deref(),
+            Some("excel_cell_unsupported")
+        );
+
+        let mut dtd_inputs = BTreeMap::new();
+        dtd_inputs.insert(
+            key.to_owned(),
+            build_xlsx(r#"<c r="A3"><v>3</v></c>"#, true),
+        );
+        let dtd = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &doc,
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&dtd_inputs),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(
+            dtd.sources["Facts"].reason.as_deref(),
+            Some("excel_input_invalid")
+        );
+    }
+}
+
+#[test]
+fn named_json_shared_queries_and_cycles_match_python() {
+    let dir = tempdir().unwrap();
+    let expr = r#"let Source = Json.Document(File.Contents(LogInput)),
+        Events = Table.FromList(Source[events], Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+        Fields = Table.ExpandRecordColumn(Events, "Column1", {"name", "start", "metrics"}, {"name", "start", "metrics"}),
+        Metrics = Table.ExpandRecordColumn(Fields, "metrics", {"rowCount"}, {"rowCount"}),
+        Typed = Table.TransformColumnTypes(Metrics, {{"name", type text}, {"start", type datetimezone}, {"rowCount", Int64.Type}}),
+        Sorted = Table.Sort(Typed, {{"start", Order.Ascending}}),
+        Named = Table.AddColumn(Sorted, "event_type", each "DAX_" & [name], type text)
+        in Table.Buffer(Named)"#;
+    let doc = document(
+        vec![node_table(
+            "Events",
+            &[
+                ("start", "datetime", "start"),
+                ("rowCount", "int64", "rowCount"),
+                ("event_type", "string", "event_type"),
+            ],
+            expr,
+        )],
+        false,
+    );
+    let payload = br#"{"events":[
+        {"name":"Late","start":"2025-01-01T00:00:02Z","metrics":null},
+        {"name":"Early","start":"2025-01-01T00:00:01+00:00","metrics":{"rowCount":7}}
+    ]}"#;
+    let mut wrong_key = BTreeMap::new();
+    wrong_key.insert("loginput".to_owned(), payload.to_vec());
+    let denied = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &doc,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: Some(&wrong_key),
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(
+        denied.sources["Events"].reason.as_deref(),
+        Some("json_input_not_authorized")
+    );
+
+    let mut good_key = BTreeMap::new();
+    good_key.insert("LogInput".to_owned(), payload.to_vec());
+    let refreshed = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &doc,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: Some(&good_key),
+        evaluation_time: None,
+    })
+    .unwrap();
+    let batches = read_parquet_batches(&refreshed.datasets["Events"].parquet_path);
+    assert_eq!(
+        batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "DAX_Early"
+    );
+    assert_eq!(
+        batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(1),
+        "DAX_Late"
+    );
+}
+
+#[test]
+fn embedded_series_chaining_failure_reasons_and_event_calculations() {
+    let dir = tempdir().unwrap();
+    let empty = BTreeMap::new();
+    let chained = document(
+        vec![
+            calculated_table("Scale", "GENERATESERIES(1,3)", "Offset", "[Value]", &[]),
+            calculated_table(
+                "Copy",
+                r#"SELECTCOLUMNS(FILTER(VALUES(Scale),[Offset]=2),"a]b",[Offset])"#,
+                "Kept",
+                "[a]]b]",
+                &[("Next", "int64", "[Kept] + 1")],
+            ),
+        ],
+        true,
+    );
+    let ok = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &chained,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits {
+            max_decoder_calls: 3,
+            ..HydrationLimits::default()
+        },
+        excel_inputs: Some(&empty),
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(ok.sources["Copy"].reason, None);
+    let copy_batches = read_parquet_batches(&ok.datasets["Copy"].parquet_path);
+    assert_eq!(
+        copy_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+    assert_eq!(
+        copy_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+
+    let limited = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &chained,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits {
+            max_decoder_calls: 2,
+            ..HydrationLimits::default()
+        },
+        excel_inputs: Some(&empty),
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert_eq!(
+        limited.sources["Copy"].reason.as_deref(),
+        Some("hydration_budget")
+    );
+
+    let redacted_expr = format!("\"{REDACTED}\"");
+    for (expression, source, calculated, reason) in [
+        ("{1}", "Value", &[][..], "source_column_missing"),
+        ("{1}", "[]", &[][..], "field_identity_conflict"),
+        (
+            "{1}",
+            "[Value]",
+            &[("offset", "int64", "1")][..],
+            "field_identity_conflict",
+        ),
+        (
+            "{1}",
+            "[Value]",
+            &[("Unit", "decimal", "1")][..],
+            "column_type_unsupported",
+        ),
+        (
+            "{1}",
+            "[Value]",
+            &[("Unit", "int64", redacted_expr.as_str())][..],
+            "calculation_invalid",
+        ),
+        (
+            "{1",
+            "[Value]",
+            &[("Unit", "decimal", "1")][..],
+            "calculation_unsupported",
+        ),
+        (
+            r#"ROW("Value",1)"#,
+            "[Value]",
+            &[][..],
+            "calculation_unsupported",
+        ),
+        (
+            "VALUES(Absent[Value])",
+            "[Value]",
+            &[][..],
+            "calculation_dependency_missing",
+        ),
+        (
+            r#"ADDCOLUMNS(VALUES(Scale[Offset]),"N",1)"#,
+            "[Value]",
+            &[][..],
+            "calculation_relationship_unsupported",
+        ),
+    ] {
+        let doc = document(
+            vec![
+                calculated_table("Scale", "GENERATESERIES(1,3)", "Offset", "[Value]", &[]),
+                calculated_table("Derived", expression, "Offset", source, calculated),
+            ],
+            true,
+        );
+        let res = hydrate_powerbi_datasets(&HydrateRequest {
+            source_ast: &doc,
+            output_dir: dir.path(),
+            decoder: None,
+            limits: HydrationLimits::default(),
+            excel_inputs: Some(&empty),
+            json_inputs: None,
+            evaluation_time: None,
+        })
+        .unwrap();
+        assert_eq!(
+            res.sources["Derived"].reason.as_deref(),
+            Some(reason),
+            "{expression}"
+        );
+    }
+
+    let event_query = r#"Table.AddColumn(let Source = Json.Document(File.Contents(Log)),
+        Events = Table.FromList(Source[events], Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+        Fields = Table.ExpandRecordColumn(Events, "Column1", {"start"}, {"start"})
+        in Table.TransformColumnTypes(Fields, {{"start", type datetimezone}}), "id", each "A", type text)"#;
+    let mut session_table = node_table(
+        "Sessions",
+        &[
+            ("start", "dateTime", "start"),
+            ("Ms", "double", "Ms"),
+            ("Rank", "int64", "Rank"),
+            ("id", "string", "id"),
+        ],
+        event_query,
+    );
+    let mut payload = Map::new();
+    payload.insert(
+        "columns".to_owned(),
+        json!([
+            {"type": "calculated", "name": "Ms", "dataType": "double", "expression": "[start] * 86400000"},
+            {"type": "calculated", "name": "Rank", "dataType": "int64", "expression": "RANKX(Sessions, [Ms] & [id], [Ms] & [id], ASC, Dense)"}
+        ]),
+    );
+    session_table.raw_payload = Some(payload);
+    let event_doc = document(vec![session_table], true);
+    let mut log_inputs = BTreeMap::new();
+    log_inputs.insert(
+        "Log".to_owned(),
+        br#"{"events":[{"start":"2020-04-15T22:04:41.923333577Z"}]}"#.to_vec(),
+    );
+    let event_res = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &event_doc,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: Some(&log_inputs),
+        evaluation_time: None,
+    })
+    .unwrap();
+    let batches = read_parquet_batches(&event_res.datasets["Sessions"].parquet_path);
+    let start_ns = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap()
+        .value(0);
+    let expected_ns = NaiveDateTime::new(
+        NaiveDate::from_ymd_opt(2020, 4, 15).unwrap(),
+        NaiveTime::from_hms_nano_opt(22, 4, 41, 923_333_577).unwrap(),
+    )
+    .and_utc()
+    .timestamp_nanos_opt()
+    .unwrap();
+    assert_eq!(start_ns, expected_ns);
+    assert_eq!(
+        batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap()
+            .value(0),
+        3_796_149_881_923.333_5
+    );
+    assert_eq!(
+        batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+}
+
+#[test]
+fn embedded_m_decoder_round_trips_enter_data_and_budgets() {
+    let dir = tempdir().unwrap();
+    let decoder = EmbeddedMDecoder::in_process();
+    let query = r#"let
+    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("i45WsjQwMDe0tDQyNTE3MbC0NFLSUXo5e5VSrE60ki4WucQYpSSl2FgA", BinaryEncoding.Base64), Compression.Deflate)), let cellType = ((type nullable text) meta [Serialized.Text = true]) in type table [#"Order ID" = cellType, #"Label" = cellType]),
+    #"Changed Type" = Table.TransformColumnTypes(Source, {{"Order ID", Int64.Type}, {"Label", type text}})
+in
+    #"Changed Type""#;
+    let (decoded, _) = decoder.decode(query, 30.0, 4096).unwrap();
+    assert_eq!(decoded.columns, vec!["Order ID", "Label"]);
+    assert_eq!(decoded.types, vec!["int64", "text"]);
+    assert_eq!(
+        decoded.rows,
+        vec![
+            vec![
+                Scalar::Int(9_007_199_254_740_992),
+                Scalar::Text("雪".to_owned())
+            ],
+            vec![
+                Scalar::Int(-9_007_199_254_740_992),
+                Scalar::Text("a\"b".to_owned())
+            ],
+        ]
+    );
+
+    let two_rows = r#"Table.TransformColumnTypes(#table({"A", "B"}, {{1, "x"}, {2, "y"}}), {{"A", Int64.Type}, {"B", type text}})"#;
+    let doc = document(
+        vec![
+            node_table("First", &[("A", "int64", "A")], two_rows),
+            node_table("Second", &[("A", "int64", "A")], two_rows),
+        ],
+        false,
+    );
+    let by_rows = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &doc,
+        output_dir: dir.path(),
+        decoder: Some(&decoder),
+        limits: HydrationLimits {
+            max_rows: 3,
+            ..HydrationLimits::default()
+        },
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert!(by_rows.datasets.contains_key("First"));
+    assert_eq!(
+        by_rows.sources["Second"].reason.as_deref(),
+        Some("hydration_budget")
+    );
+    let unconfigured = hydrate_powerbi_datasets(&HydrateRequest {
+        source_ast: &doc,
+        output_dir: dir.path(),
+        decoder: None,
+        limits: HydrationLimits::default(),
+        excel_inputs: None,
+        json_inputs: None,
+        evaluation_time: None,
+    })
+    .unwrap();
+    assert!(unconfigured.datasets.is_empty());
+    assert_eq!(
+        unconfigured.sources["First"].reason.as_deref(),
+        Some("decoder_not_configured")
+    );
+}

@@ -1,0 +1,95 @@
+namespace dv.advanced_analytics
+
+priv struct Member {
+    value: std.json.Value
+    metric: Option<f64>
+}
+
+priv struct Leader {
+    metric: f64
+    body: std.json.Value
+}
+
+priv fn read_member(item: std.json.Value) -> Member fails { Failure } {
+    if !item.is_object() { fail failure("invalid_member") }
+    check_fields(item, ["value", "metric"])?
+    let value = required(item, "value")?
+    if scalar_key(value).is_none() { fail failure("invalid_member") }
+    let metric: Option<f64> = .None
+    if optional(item, "metric") is .Some(found) {
+        metric = .Some(finite_number(found) ?? fail failure("invalid_metric"))
+    }
+    Member { value: value.to_owned(), metric }
+}
+
+priv fn directed(a: f64, b: f64, high: bool) -> std.Ordering { if high { total_order(b, a) } else { total_order(a, b) } }
+
+priv fn member_order(a: Member, b: Member, high: bool) -> std.Ordering {
+    if a.metric is .Some(x) && b.metric is .Some(y) { return directed(x, y, high) }
+    std.Ord.cmp(a.metric.is_none(), b.metric.is_none())
+}
+
+priv fn metric_json(metric: Option<f64>) -> std.json.Value { if metric is .Some(value) { number(value) } else { .Null } }
+
+priv fn leader(alias: str, rows: Vec<Member>) -> Option<Leader> {
+    if rows.is_empty() { return .None }
+    let metric = rows[0].metric?
+    let total = -0.0
+    for row in rows {
+        if row.metric is .Some(value) { total += value }
+    }
+    let body = std.json.object()
+    body.push("alias", text(alias))
+    body.push("value", rows[0].value.clone())
+    body.push("metric", number(metric))
+    body.push("share", if total != 0.0 { number(metric / total) } else { .Null })
+    body.push("members", whole(rows.len()))
+    .Some(Leader { metric, body: body.finish() })
+}
+
+priv fn branch_json(alias: str, move rows: Vec<Member>) -> std.json.Value {
+    let members: Vec<std.json.Value> = []
+    for row in move rows {
+        let item = std.json.object()
+        item.push("value", row.value)
+        item.push("metric", metric_json(row.metric))
+        members.push(item.finish())
+    }
+    let out = std.json.object()
+    out.push("alias", text(alias))
+    out.push("members", list(members))
+    out.finish()
+}
+
+priv fn run_decomposition(input: std.json.Value) -> std.json.Value fails { Failure } {
+    check_fields(input, ["operation", "mode", "candidates"])?
+    let mode = string(input, "mode")?
+    if mode != "high" && mode != "low" { fail failure("invalid_mode") }
+    let high = mode == "high"
+    let candidates = array(input, "candidates")?
+    if candidates.len() == 0 || candidates.len() > 32 { fail failure("invalid_candidates") }
+    let ranking: Vec<Leader> = []
+    let branches: Vec<std.json.Value> = []
+    for i in 0..candidates.len() {
+        let .Some(candidate) = candidates.at_view(i) else { break }
+        if !candidate.is_object() { fail failure("invalid_candidate") }
+        check_fields(candidate, ["alias", "members"])?
+        let alias = string(candidate, "alias")?
+        let members = array(candidate, "members")?
+        if members.len() > 10000 { fail failure("too_many_members") }
+        let rows: Vec<Member> = []
+        for j in 0..members.len() {
+            if members.at_view(j) is .Some(item) { rows.push(read_member(item)?) }
+        }
+        rows.sort_by(|a, b| member_order(a, b, high))
+        if leader(alias, rows) is .Some(found) { ranking.push(found) }
+        branches.push(branch_json(alias, rows))
+    }
+    ranking.sort_by(|a, b| directed(a.metric, b.metric, high))
+    let out = std.json.object()
+    out.push("mode", text(mode))
+    out.push("recommendation", if ranking.is_empty() { .Null } else { ranking[0].body.clone() })
+    out.push("ranking", list([item.body.clone() for item in ranking]))
+    out.push("branches", list(branches))
+    out.finish()
+}

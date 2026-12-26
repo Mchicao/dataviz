@@ -1,0 +1,54 @@
+namespace dv.process_sandbox
+
+priv fn decide(calls: Calls, number: u32, first_argument: u32) -> u32 {
+    let steps = filter_steps(calls)
+    let at: u64 = 0
+    let held: u32 = 0
+    loop {
+        let found = steps[at]
+        at += 1
+        if found.code == RETURN { return found.value }
+        if found.code == LOAD {
+            held = match found.value {
+                0 => number,
+                4 => calls.architecture,
+                _ => first_argument,
+            }
+            continue
+        }
+        let is_taken = match found.code {
+            0x15 => held == found.value,
+            0x35 => held >= found.value,
+            _ => held & found.value != 0,
+        }
+        at += (if is_taken { found.matched } else { found.other }).to_u64()
+    }
+}
+
+test "only local sockets and plain processes are allowed" {
+    for cpu in [std.os.CpuArch.X86_64, std.os.CpuArch.Aarch64] {
+        let calls = calls_of(cpu)
+        for call in [calls.socket, calls.socketpair] {
+            assert decide(calls, call, 1) == ALLOW
+            for family in [2u32, 10, 16, 17] { assert decide(calls, call, family) == REFUSE | 97 }
+        }
+        for call in calls.refused { assert decide(calls, call, 0) == REFUSE | 1 }
+        assert decide(calls, CLONE3, 0) == REFUSE | 38
+        assert decide(calls, calls.clone, 0x10000000) == REFUSE | 1
+        assert decide(calls, calls.clone, 0x100) == ALLOW
+        assert decide(calls, 63, 0x100) == ALLOW
+    }
+    assert decide(calls_of(.X86_64), FIRST_X32_CALL, 0) == REFUSE | 38
+}
+
+test "newer kernels only add restrictions" {
+    let before: u64 = 0
+    for version in 1i64..9 {
+        let found = handled(version)
+        assert found.files & before == before
+        assert (found.network != 0) == (attributes_size(version) >= 16)
+        assert (found.scopes != 0) == (attributes_size(version) == 24)
+        before = found.files
+    }
+    assert before == 65535
+}

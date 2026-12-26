@@ -1,0 +1,150 @@
+namespace dv.service_insight
+
+pub const JOB_TYPE_ENTERPRISE_REFRESH: str = "ENTERPRISE_REFRESH"
+
+@derive(sql.Row)
+pub struct RefreshSchedule {
+    pub tenant_id: str
+    pub id: str
+    pub project_id: str
+    pub version_id: str
+    pub source_id: str
+    pub principal_id: str
+    pub generation: str
+    pub interval_seconds: i64
+    pub next_due_at: Instant
+    pub enabled: bool
+}
+
+pub struct SaveRefreshSchedule {
+    pub project_id: str
+    pub version_id: str
+    pub source_id: str
+    pub interval_seconds: i64
+    pub next_due_at: Option<Instant> = .None
+    pub enabled: bool = true
+}
+
+pub shareable service VersionAuthority {
+    fn wired() -> bool { true }
+    fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError };
+}
+
+pub layer VersionAuthority.Absent: VersionAuthority {
+    fn wired() -> bool { false }
+    fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub struct RefreshJobRequest {
+    pub job_id: str
+    pub project_id: str
+    pub version_id: str
+    pub job_type: str
+    pub input_payload: std.json.Value
+    pub idempotency_key: str
+}
+
+pub shareable service JobEnqueuer {
+    fn enqueue_job(tenant_id: str, request: RefreshJobRequest) -> Option<str> fails { dv.service_core.ServiceError };
+}
+
+pub fn RefreshSchedule.validate(schedule: RefreshSchedule) fails { dv.service_core.ServiceError } {
+    if schedule.source_id.is_empty() || schedule.source_id.char_count() > 200 { fail bad_request("source_id must be 1..=200 chars.") }
+    if schedule.interval_seconds < 60 || schedule.interval_seconds > 604800 { fail bad_request("interval_seconds must be between 60 and 604800.") }
+}
+
+pub fn RefreshSchedule.to_value(schedule: RefreshSchedule) -> std.json.Value {
+    let out = Record.new()
+    out.put("tenant_id", text_value(schedule.tenant_id))
+    out.put("id", text_value(schedule.id))
+    out.put("project_id", text_value(schedule.project_id))
+    out.put("version_id", text_value(schedule.version_id))
+    out.put("source_id", text_value(schedule.source_id))
+    out.put("principal_id", text_value(schedule.principal_id))
+    out.put("generation", text_value(schedule.generation))
+    out.put("interval_seconds", std.json.Value.from_i64(schedule.interval_seconds))
+    out.put("next_due_at", zulu_value(schedule.next_due_at))
+    out.put("enabled", flag_value(schedule.enabled))
+    out.finish()
+}
+
+pub fn authorize_refresh(principal: dv.service_core.Principal, project_id: str) needs { Authorization, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    require_active_and_scope(principal, .Write, Instant.now())?
+    Authorization.authorize(principal, .ManageConnections, dv.service_http.ResourceRef.project(principal, project_id))?
+}
+
+pub fn save_refresh_schedule(principal: dv.service_core.Principal, request: SaveRefreshSchedule) -> RefreshSchedule
+    needs { sql.Db, Authorization, VersionAuthority, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    authorize_refresh(principal, request.project_id)?
+    if VersionAuthority.get_version(principal.tenant_id, request.version_id)?.project_id != request.project_id { fail dv.service_core.ServiceError.access_denied() }
+    let schedule = RefreshSchedule {
+        tenant_id: principal.tenant_id.clone(), id: stable_uuid(["${principal.tenant_id}:${request.project_id}:${request.source_id}"]),
+        project_id: request.project_id.clone(), version_id: request.version_id.clone(), source_id: request.source_id.clone(), principal_id: principal.id.clone(),
+        generation: random_uuid()?, interval_seconds: request.interval_seconds, next_due_at: request.next_due_at ?? Instant.now(), enabled: request.enabled,
+    }
+    schedule.validate()?
+    dv.store.tenant(principal.tenant_id, |mut tx: dv.store.Tenant| -> () {
+        let _ = tx.exec(
+            "INSERT INTO enterprise_refresh_schedules (tenant_id,id,project_id,version_id,source_id,principal_id,generation,interval_seconds,next_due_at,enabled) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::int,$$9::timestamptz,$$10::boolean) ON CONFLICT (tenant_id,id) DO UPDATE SET version_id=EXCLUDED.version_id,principal_id=EXCLUDED.principal_id,generation=EXCLUDED.generation,interval_seconds=EXCLUDED.interval_seconds,next_due_at=EXCLUDED.next_due_at,enabled=EXCLUDED.enabled",
+            [
+                sql.text(schedule.tenant_id), sql.text(schedule.id), sql.text(schedule.project_id), sql.text(schedule.version_id), sql.text(schedule.source_id),
+                sql.text(schedule.principal_id), sql.text(schedule.generation), sql.int(schedule.interval_seconds), instant_param(schedule.next_due_at),
+                sql.bool(schedule.enabled),
+            ],
+        )?
+    })?
+    schedule
+}
+
+pub fn get_refresh_schedule(tenant_id: str, schedule_id: str) -> Option<RefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<RefreshSchedule> {
+        tx.first<RefreshSchedule>("SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
+    })?
+}
+
+pub fn list_refresh_schedules(tenant_id: str, project_id: str) -> Vec<RefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<RefreshSchedule> {
+        tx.all<RefreshSchedule>(
+            "SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY next_due_at,id",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+}
+
+priv fn refresh_job(schedule: RefreshSchedule) -> RefreshJobRequest needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let payload = Record.new()
+    payload.put("schedule_id", text_value(schedule.id))
+    payload.put("generation", text_value(schedule.generation))
+    RefreshJobRequest {
+        job_id: random_uuid()?, project_id: schedule.project_id.clone(), version_id: schedule.version_id.clone(), job_type: JOB_TYPE_ENTERPRISE_REFRESH,
+        input_payload: payload.finish(), idempotency_key: "refresh:${schedule.id}:${schedule.generation}:${schedule.next_due_at.iso()}",
+    }
+}
+
+pub fn enqueue_due_refreshes(tenant_id: str, as_of: Option<Instant>, limit: u64) -> Vec<str>
+    needs { sql.Db, JobEnqueuer, std.Log, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    if limit < 1 || limit > 100 { fail bad_request("Tick requiere zona horaria y presupuesto acotado") }
+    let now = as_of ?? Instant.now()
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<str> {
+        let due = tx.all<RefreshSchedule>(
+            "SELECT * FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND enabled AND next_due_at<=$$2::timestamptz ORDER BY next_due_at,id LIMIT $$3::bigint FOR UPDATE SKIP LOCKED",
+            [sql.text(tenant_id), instant_param(now), sql.int(limit.cast_signed())],
+        )?
+        let jobs: Vec<str> = []
+        for schedule in due {
+            let request = refresh_job(schedule)?
+            let queued: Result<Option<str>, dv.service_core.ServiceError> = try JobEnqueuer.enqueue_job(tenant_id, request)
+            if queued is .Err(problem) {
+                dv.store_platform.log_internal(problem)
+                std.Log.error("refresh_schedule_enqueue_failed", [.Str("tenant", tenant_id), .Str("schedule", schedule.id), .Str("error_code", problem.code)])
+            }
+            let .Ok(created) = queued else { continue }
+            if created is .Some(id) { jobs.push(id.clone()) }
+            let _ = tx.exec(
+                "UPDATE enterprise_refresh_schedules SET next_due_at=$$1::timestamptz WHERE tenant_id=$$2::text AND id=$$3::text",
+                [instant_param(now.plus_seconds(schedule.interval_seconds)), sql.text(tenant_id), sql.text(schedule.id)],
+            )?
+        }
+        jobs
+    })?
+}

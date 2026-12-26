@@ -1,0 +1,174 @@
+namespace dv.ast_render_plan
+
+priv struct Rule {
+    id: str
+    source: str
+    targets: Vec<str>
+    behavior: str
+    field: str
+}
+
+priv struct Outcome {
+    index: u64
+    reason: Option<str>
+}
+
+priv struct PageActions {
+    rules: Vec<Rule>
+    interactions: Vec<std.json.Value>
+    outcomes: Vec<Outcome>
+}
+
+priv fn action_kind(attrs: Py) -> str fails { Fail } {
+    let command = text_or(attrs, "command")?
+    let raw = lower(text_or(attrs, "type")?)
+    let named = text_or(attrs, "action_kind")?
+    if named == "parameter" || named == "set" || named == "navigation" { return named }
+    if command == "tsc:tsl-filter" || raw == "filter" { return "filter" }
+    if is_set(attrs, "target_url") { return "url" }
+    if command == "tsc:brush" || raw == "highlight" { "highlight" } else { "" }
+}
+
+priv fn action_label(action: Action) -> str fails { Fail } {
+    let caption = dv.pycompat.strip(text_or(action.attrs, "caption")?)
+    if caption.is_empty() { action.name.clone() } else { caption }
+}
+
+priv fn numbered(id: str, position: u64) -> str { if position == 0 { id.clone() } else { "${id}_$position" } }
+
+priv fn mark_detail(visual: Visual) -> Vec<str> {
+    let .Some(query) = visual.query else { return [] }
+    let out: Vec<str> = []
+    for group in query.group_by {
+        if !is_text_at(group, "kind", "field_ref") {
+            out.push("part:${text_at(first_child(group), "name") ?? ""}")
+            continue
+        }
+        let detail = "field:${text_at(group, "name") ?? ""}"
+        for role in visual.roles {
+            if role.reference == detail {
+                out.push(detail)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn datasource_of(visual: Visual) -> str { if visual.query is .Some(query) { query.datasource.clone() } else { "" } }
+
+priv fn action_targets(page: Dashboard, attrs: Py, visuals: Vec<Visual>, sheets: Vec<u64>) -> Option<Vec<u64>> fails { Fail } {
+    let target = text_or(attrs, "command_target")?
+    let excluded = [dv.pycompat.strip(name) for name in text_or(attrs, "command_exclude")?.split(",")]
+    let is_page = target.is_empty() || target == page.source
+    let targets = [index for index in sheets if (is_page || visuals[index].sheet == target) && !holds_text(excluded, visuals[index].sheet)]
+    if is_page || !targets.is_empty() { .Some(targets) } else { .None }
+}
+
+priv fn filter_action(page: Dashboard, id: str, attrs: Py, visuals: Vec<Visual>, sources: Vec<u64>, sheets: Vec<u64>, mut out: PageActions) -> Option<str> fails { Fail } {
+    let .Some(targets) = action_targets(page, attrs, visuals, sheets)? else { return .Some(FILTER_ACTION) }
+    for position in 0..sources.len() {
+        let source = visuals[sources[position]].name.clone()
+        let names = [visuals[index].name.clone() for index in targets if visuals[index].name != source]
+        out.rules.push(Rule { id: numbered(id, position), source, targets: names, behavior: "filter", field: "" })
+    }
+    .None
+}
+
+priv fn shared_detail(detail: Vec<str>, known: Vec<str>, chosen: Vec<str>) -> Vec<str> {
+    [field.clone() for field in detail if holds_text(known, field) && (chosen.is_empty() || holds_text(chosen, field))]
+}
+
+priv fn chosen_fields(c: Compiler, captions: str, datasource: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in captions.split(",") {
+        let caption = dv.pycompat.strip(part)
+        if !caption.is_empty() { out.push("field:${lookup_field(c.lookups, .Some(datasource.clone()), caption)}") }
+    }
+    out
+}
+
+priv fn is_covered(chosen: Vec<str>, detail: Vec<str>) -> bool {
+    for field in chosen {
+        if !holds_text(detail, field) { return false }
+    }
+    true
+}
+
+priv fn highlight_action(c: Compiler, page: Dashboard, id: str, attrs: Py, visuals: Vec<Visual>, sources: Vec<u64>, sheets: Vec<u64>, mut out: PageActions) -> Option<str> fails { Fail } {
+    let .Some(targets) = action_targets(page, attrs, visuals, sheets)? else { return .Some(HIGHLIGHT_ACTION) }
+    let captions = text_or(attrs, "command_field_captions")?
+    let outcome: Option<str> = .None
+    let position: u64 = 0
+    for index in sources {
+        let source = visuals[index].name.clone()
+        let detail = mark_detail(visuals[index])
+        let datasource = datasource_of(visuals[index])
+        let chosen = chosen_fields(c, captions, datasource)
+        if !is_covered(chosen, detail) {
+            outcome = .Some(HIGHLIGHT_ACTION)
+            continue
+        }
+        let by_field = std.BTreeMap.new<str, Vec<str>>()
+        for target in targets {
+            if visuals[target].name == source { continue }
+            let shared = shared_detail(detail, mark_detail(visuals[target]), chosen)
+            if shared.is_empty() { continue }
+            let can_highlight = shared.len() == 1 && shared[0].starts_with("field:") && is_selectable(visuals[index].kind)
+                && is_highlighted(visuals[target].kind) && datasource == datasource_of(visuals[target])
+            if can_highlight {
+                let names = by_field.get_cloned(shared[0]) ?? []
+                names.push(visuals[target].name.clone())
+                by_field.insert(shared[0].clone(), names)
+            } else {
+                outcome = .Some(HIGHLIGHT_ACTION)
+            }
+        }
+        for entry in by_field.entries_cloned() {
+            out.rules.push(Rule { id: numbered(id, position), source: source.clone(), targets: entry.1.clone(), behavior: "highlight", field: entry.0.clone() })
+            position += 1
+        }
+    }
+    outcome
+}
+
+priv fn is_own_page(page: Dashboard, attrs: Py, kind: str) -> bool fails { Fail } {
+    let source_page = text_or(attrs, "source_dashboard")?
+    if !source_page.is_empty() { return source_page == page.source }
+    !text_or(attrs, "source_worksheet")?.is_empty() && (page.is_sheet || kind == "filter" || kind == "highlight")
+}
+
+priv fn page_actions(c: Compiler, page: Dashboard, visuals: Vec<Visual>, mut work: u64) -> PageActions fails { Fail } {
+    let out = PageActions { rules: [], interactions: [], outcomes: [] }
+    let sheets: Vec<u64> = []
+    for i in 0..visuals.len() { if visuals[i].page == page.name && !visuals[i].sheet.is_empty() { sheets.push(i) } }
+    for index in 0..c.request.actions.len() {
+        let action = c.request.actions[index].clone()
+        let kind = action_kind(action.attrs)?
+        let sheet = text_or(action.attrs, "source_worksheet")?
+        if !is_own_page(page, action.attrs, kind)? { continue }
+        let excluded = texts_at(action.attrs, "source_excluded")?
+        let sources = [i for i in sheets if (sheet.is_empty() || visuals[i].sheet == sheet) && !holds_text(excluded, visuals[i].sheet)]
+        if sources.is_empty() { continue }
+        spend(mut work, sheets.len() * sources.len())?
+        let id = "${page.name}::action_${index}_${action.name}"
+        let is_hover = raw_text(action.attrs, "activation")? == "on-hover"
+        let hover: Option<str> = if is_hover { .Some(CLICKED_ACTION) } else { .None }
+        let reason: Option<str> = .None
+        if kind == "filter" {
+            reason = filter_action(page, id, action.attrs, visuals, sources, sheets, mut out)?
+            if reason.is_none() { reason = hover }
+        } else if kind == "highlight" {
+            reason = highlight_action(c, page, id, action.attrs, visuals, sources, sheets, mut out)?
+            if reason.is_none() { reason = hover }
+        } else if kind.is_empty() {
+            reason = .Some(UNKNOWN_ACTION)
+        } else if is_hover {
+            reason = .Some(HOVER_ACTION)
+        } else {
+            reason = mark_action(c, page, index, kind, visuals, sources, mut out)?
+        }
+        out.outcomes.push(Outcome { index, reason })
+    }
+    out
+}

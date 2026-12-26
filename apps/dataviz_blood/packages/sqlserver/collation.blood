@@ -1,0 +1,75 @@
+namespace dv.sqlserver
+
+priv fn indexed_char(table: str, index: u64) -> u32 fails { Error } {
+    let start = 3 * index
+    if start + 3 > table.len() { fail .Protocol }
+    let n: u32 = 0
+    for i in start..start + 3 { n = n * 64 + (table.byte(i) - 63).to_u32() }
+    n
+}
+
+priv fn gb_scalar(lead: u8, second: u8, third: u8, fourth: u8) -> u32 fails { Error } {
+    if third < 129 || third > 254 || fourth < 48 || fourth > 57 { fail .Protocol }
+    let n = (lead.to_u32() - 129) * 12600 + (second.to_u32() - 48) * 1260 + (third.to_u32() - 129) * 10 + fourth.to_u32() - 48
+    if n == 7457 { return 0xe7c7 }
+    if n >= 189000 && n <= 1237575 { return n - 189000 + 65536 }
+    if n >= 39420 { fail .Protocol }
+    let at: u64 = 0
+    let end = GB_RANGES.len()
+    while end > at + 1 {
+        let mid = (end + at) / 2
+        if GB_RANGES[mid].0 <= n { at = mid } else { end = mid }
+    }
+    GB_RANGES[at].1 + (n - GB_RANGES[at].0)
+}
+
+priv fn legacy_text(bytes: [u8], page: u16, table: str) -> str fails { Error } {
+    let out = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let lead = byte(bytes, mut at)?
+        if lead < 128 { std.text.push_scalar(mut out, lead.to_u32()); continue }
+        let scalar = indexed_char(table, lead.to_u64() - 128)?
+        if scalar == 0 {
+            if table.len() <= 384 || lead < 129 || lead > 254 { fail .Protocol }
+            let trail = byte(bytes, mut at) catch { _ => fail .Protocol }
+            if page == 54936 && trail >= 48 && trail <= 57 {
+                let tail = take(bytes, mut at, 2) catch { _ => fail .Protocol }
+                scalar = gb_scalar(lead, trail, tail[0], tail[1])?
+            } else {
+                if trail < 64 || trail > 254 { fail .Protocol }
+                if page == 950 && lead == 0x88 && (trail == 0x62 || trail == 0x64 || trail == 0xa3 || trail == 0xa5) {
+                    std.text.push_scalar(mut out, if trail < 128 { 202 } else { 234 })
+                    scalar = if trail == 0x62 || trail == 0xa3 { 772 } else { 780 }
+                } else {
+                    scalar = indexed_char(table, 128 + (lead.to_u64() - 129) * 191 + trail.to_u64() - 64)?
+                }
+            }
+            if scalar == 0 { fail .Protocol }
+        }
+        std.text.push_scalar(mut out, scalar)
+    }
+    out
+}
+
+priv fn decode_collation(bytes: [u8], info: u32, sort: u8) -> str fails { Error } {
+    let page = if sort == 0 { lcid_page((info & 65535).to_u16()) } else { sortid_page(sort) }
+    match page {
+        1252 => std.text.from_windows_1252(bytes),
+        1200 => unicode(bytes)?,
+        1250 => legacy_text(bytes, page, PAGE_1250)?,
+        1251 => legacy_text(bytes, page, PAGE_1251)?,
+        1253 => legacy_text(bytes, page, PAGE_1253)?,
+        1254 => legacy_text(bytes, page, PAGE_1254)?,
+        1255 => legacy_text(bytes, page, PAGE_1255)?,
+        1256 => legacy_text(bytes, page, PAGE_1256)?,
+        1257 => legacy_text(bytes, page, PAGE_1257)?,
+        1258 => legacy_text(bytes, page, PAGE_1258)?,
+        874 => legacy_text(bytes, page, PAGE_874)?,
+        932 => legacy_text(bytes, page, PAGE_932)?,
+        949 => legacy_text(bytes, page, PAGE_949)?,
+        950 => legacy_text(bytes, page, PAGE_950)?,
+        54936 => legacy_text(bytes, page, PAGE_54936)?,
+        _ => fail .Protocol,
+    }
+}

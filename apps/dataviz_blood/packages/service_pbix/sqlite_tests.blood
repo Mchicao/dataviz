@@ -1,0 +1,136 @@
+namespace dv.service_pbix
+
+priv const SMALL_PAGE: SqliteGeometry = SqliteGeometry { page: 512, usable: 512, pages: 2 }
+priv const THINGS: str = "CREATE TABLE Things (A INTEGER, B TEXT)"
+
+priv fn owned(name: str) -> SchemaRow {
+    SchemaRow { kind: std.bytes.of_str("table"), name: std.bytes.of_str(name), table: std.bytes.of_str(name), root: .Some(2), sql: std.bytes.of_str(THINGS) }
+}
+
+priv fn accepts(sql: str) -> bool {
+    let row = owned("T")
+    row.sql = std.bytes.of_str(sql)
+    (try sqlite_schema([row], 2)).is_ok()
+}
+
+priv fn row_cell(row: u8, record: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_sqlite_varint(mut out, record.len)
+    out.push(row)
+    out.push_bytes(record)
+    out
+}
+
+priv fn things_image(sql: [u8], cells: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..1024 { out.push(0) }
+    for i in 0..16 { out[i] = SQLITE_MAGIC[i] }
+    let settings: Vec<(u64, u8)> = [(16, 2), (18, 1), (19, 1), (21, 64), (22, 32), (23, 32), (27, 1), (31, 2), (47, 4), (59, 1), (95, 1), (100, 13), (104, 1), (512, 13)]
+    for (at, value) in settings { out[at] = value }
+    out[516] = cells.len().to_u8()
+    let record: Vec<u8> = [6, 23, 25, 25, 1, (13 + 2 * sql.len).to_u8()]
+    record.push_bytes(b"tableThingsThings\x02")
+    record.push_bytes(sql)
+    let schema = SqlitePage { base: 0, head: 100, leaf: true, first: 108, cells: [] }
+    repack_page(mut out, SMALL_PAGE, schema, [row_cell(1, record.view_of())])
+    let things = SqlitePage { base: 512, head: 0, leaf: true, first: 8, cells: [] }
+    repack_page(mut out, SMALL_PAGE, things, cells)
+    out
+}
+
+priv fn sample_image() -> Vec<u8> {
+    things_image(THINGS, [row_cell(1, [3, 1, 15, 7, 'x']), row_cell(2, [3, 1, 15, 8, 'y'])])
+}
+
+priv fn listed(image: Vec<u8>) -> str {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let db = open_metadata(image.view_of()) catch { _ => return "refused" }
+        let found = try query_rows(mut db, "SELECT A,B FROM Things", [])
+        db.close()
+        let .Ok(rows) = found else { return "unreadable" }
+        let out = ""
+        for row in 0..rows.len() {
+            let number = cell_integer(rows, row, 0) catch { _ => return "no cell" }
+            let text = cell_text(rows, row, 1) catch { _ => return "no cell" }
+            out.push("${number ?? -1}${text ?? "-"};")
+        }
+        out
+    }
+}
+
+test "schema text is checked like SQLite checks it" {
+    for good in [
+        "CREATE TABLE T (A INTEGER, B TEXT)", "create table if not exists [t] (\"a b\" varchar(10, 2), 'c' , d);", "CREATE TABLE T(A INTEGER PRIMARY KEY AUTOINCREMENT, B DEFAULT -1.5 NOT NULL)",
+        "CREATE TABLE T(A, B, PRIMARY KEY (A, B)) WITHOUT ROWID", "CREATE TABLE T(A INT CHECK (A > (1)), UNIQUE (A) ON CONFLICT IGNORE CHECK (1)) STRICT",
+        "CREATE TABLE T(A REFERENCES Other(B) ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED, FOREIGN KEY (A) REFERENCES O(B))", "CREATE TABLE T(A -- note\n, B /* open",
+        "CREATE TABLE T(A COLLATE NOCASE, Left TEXT, Key INT)", "CREATE TABLE T(A INTEGER, B INTEGER GENERATED ALWAYS AS (A + 1) STORED)",
+    ] {
+        if good.ends_with("open") { assert !accepts(good) } else { assert accepts(good) }
+    }
+    for bad in [
+        "CREATE TABLE T (A INTEGER, B TEXT", "CREATE TABLE T (A INTEGER,, B TEXT)", "CREATE TABLE T (A INTEGER, A TEXT)", "CREATE TABLE U (A)", "CREATE TABLE (A)",
+        "CREATE TABLE T (A) garbage", "CREATE TABLE T (A); ", "CREATE TABLE T (A\x07)", "CREATE TABLE T (A 'open)", "CREATE TABLE T (Table INTEGER)", "CREATE TABLE T ()",
+        "CREATE TABLE T (A PRIMARY KEY, B PRIMARY KEY)", "CREATE TABLE T (A) WITHOUT ROWID", "CREATE TABLE T (A TEXT PRIMARY KEY AUTOINCREMENT)", "CREATE TABLE T (A 1x)",
+        "CREATE TABLE T (A thing) STRICT", "CREATE TABLE T (A, UNIQUE (B))", "CREATE TABLE T AS SELECT 1", "CREATE TABLE x.T (A)", "CREATE THING T (A)", "DROP TABLE T",
+    ] {
+        if accepts(bad) { assert bad == "" }
+    }
+}
+
+priv fn index_row(name: str, sql: str) -> SchemaRow {
+    SchemaRow { kind: std.bytes.of_str("index"), name: std.bytes.of_str(name), table: std.bytes.of_str("Things"), root: .Some(3), sql: std.bytes.of_str(sql) }
+}
+
+priv fn agree(rows: Vec<SchemaRow>, pages: u64) -> bool { (try sqlite_schema(rows, pages)).is_ok() }
+
+test "schema rows must agree with each other" {
+    let index = "CREATE UNIQUE INDEX i ON things (a COLLATE NOCASE DESC, lower(B)) WHERE A > 1"
+    assert agree([owned("things"), index_row("I", index)], 3)
+    assert !agree([index_row("I", index), owned("Things")], 3)
+    assert !agree([owned("Things"), owned("Things")], 3)
+    assert !agree([owned("Things")], 1)
+    assert !agree([owned("Other")], 3)
+    assert !agree([owned("Things"), index_row("I", "CREATE INDEX I ON Things (Missing)")], 3)
+    assert !agree([owned("Things"), index_row("sqlite_autoindex_Things_1", "")], 3)
+    let unique = owned("Things")
+    unique.sql = std.bytes.of_str("CREATE TABLE Things (A UNIQUE)")
+    assert agree([unique, index_row("sqlite_autoindex_Things_1", "")], 3)
+}
+
+test "damage that SQLite reads past does not reject the database" {
+    assert listed(sample_image()) == "7x;8y;"
+    let image = sample_image()
+    image[18] = 2
+    image[513] = 9
+    image[519] = 200
+    assert listed(image) == "7x;8y;"
+    let masked = sample_image()
+    masked[520] = masked[520] | 0xfe
+    assert listed(masked) == "7x;8y;"
+    let longer = sample_image()
+    longer.push(9)
+    assert listed(longer) == "7x;8y;"
+    assert listed(things_image(b"CREATE TABLE Things (A INTEGER, B TE\xffXT)", [row_cell(1, [3, 1, 15, 7, 'x'])])) == "7x;"
+    assert listed(things_image(THINGS, [row_cell(4, [3, 1, 15, 7, 'x']), row_cell(4, [3, 1, 15, 8, 'y'])])) == "7x;8y;"
+    assert listed(things_image(THINGS, [row_cell(1, []), row_cell(2, [3, 10, 15, 'y']), row_cell(3, [0, 5, 5])])) == "-1-;-1y;-1-;"
+}
+
+test "damage that SQLite reports is still refused" {
+    let refused: Vec<(u64, u8)> = [(0, 0), (16, 3), (19, 2), (21, 63), (31, 3), (47, 5), (59, 2), (100, 5), (104, 200)]
+    for (at, value) in refused {
+        let image = sample_image()
+        image[at] = value
+        assert listed(image) == "refused"
+    }
+    let unreadable: Vec<(u64, u8)> = [(512, 10), (515, 200)]
+    for (at, value) in unreadable {
+        let image = sample_image()
+        image[at] = value
+        assert listed(image) == "unreadable"
+    }
+    assert listed(things_image(THINGS, [row_cell(1, [3, 1, 17, 7, 'x'])])) == "unreadable"
+    assert listed(things_image(THINGS, [row_cell(1, [1])])) == "unreadable"
+    assert listed(sample_image()[0..700].to_vec()) == "-1-;-1-;"
+    assert listed(sample_image()[0..500].to_vec()) == "refused"
+    assert listed([]) == "refused"
+}

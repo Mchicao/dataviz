@@ -1,10 +1,30 @@
 import type { PublicationPrincipal } from '../publication/actions';
 import { ALL_AUTHORING_PERMISSIONS } from '../authoring/permissions';
 import type { AuthoringPermission } from '../authoring/permissions';
+import type { WorkspaceApi } from '../workspaces/api';
 
 export interface ProjectAccess {
   principal: PublicationPrincipal;
   permissions: readonly AuthoringPermission[];
+  projectName?: string;
+}
+
+const MAX_CATALOG_PAGES = 20;
+
+export async function findProjectName(api: Pick<WorkspaceApi, 'listWorkspaces' | 'listProjects'>, projectId: string, signal: AbortSignal): Promise<string | undefined> {
+  let pages = 0;
+  for (const { id } of await api.listWorkspaces(signal)) {
+    let cursor: string | null = null;
+    do {
+      if (signal.aborted || pages >= MAX_CATALOG_PAGES) { return undefined; }
+      pages += 1;
+      const page = await api.listProjects(id, cursor, signal);
+      const found = page.items.find((project) => project.id === projectId);
+      if (found) { return found.name; }
+      cursor = page.next_cursor;
+    } while (cursor);
+  }
+  return undefined;
 }
 
 export async function readProjectAccess(fetchImpl: typeof fetch, apiBase: string, projectId: string, signal: AbortSignal): Promise<ProjectAccess> {
@@ -26,5 +46,6 @@ export async function readProjectAccess(fetchImpl: typeof fetch, apiBase: string
   return {
     principal: { id: String(principal.id), tenantId: String(principal.tenant_id), organizationId: String(principal.organization_id) },
     permissions: ALL_AUTHORING_PERMISSIONS.filter((permission) => granted.includes(permission)),
+    ...('project_name' in body && typeof body.project_name === 'string' && body.project_name.trim() ? { projectName: body.project_name.trim() } : {}),
   };
 }

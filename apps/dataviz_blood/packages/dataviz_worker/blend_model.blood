@@ -1,0 +1,295 @@
+namespace dv.dataviz_worker
+
+priv const TEXT_TYPES: [str; 6] = ["string", "boolean", "date", "datetime", "time", "binary"]
+
+priv struct Column {
+    source: u64
+    at: u64
+    name: str
+    title: str
+    is_measure: bool
+}
+
+priv struct Pill {
+    source: str
+    prefixes: Vec<str>
+    name: str
+}
+
+priv fn expression_of(kind: str, name: str, entity: str, move children: Vec<std.json.Value>) -> std.json.Value {
+    object([
+        ("kind", quoted(kind)),
+        ("value", .Null),
+        ("data_type", quoted("unknown")),
+        ("name", quoted(name)),
+        ("entity", quoted(entity)),
+        ("op", quoted("")),
+        ("distinct", flag(false)),
+        ("children", listed(move children)),
+    ])
+}
+
+priv fn is_kind(expression: std.json.Value, kind: str) -> bool { is_text(expression, "kind", kind) }
+
+priv fn is_blend(expression: std.json.Value) -> bool { is_kind(expression, "modify") && is_text(expression, "name", "blend") }
+
+priv fn walk_expression(expression: std.json.Value, visit: |std.json.Value| -> ()) {
+    visit(expression)
+    for child in items(expression, "children") { walk_expression(child, visit) }
+}
+
+priv fn read_fields(expression: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    walk_expression(expression, { node => if is_kind(node, "field_ref") { found.push(node.clone()) } })
+    found
+}
+
+priv fn edit_fields(expression: std.json.Value, edit: |std.json.Value| -> std.json.Value) -> std.json.Value {
+    let own = if is_kind(expression, "field_ref") { edit(expression) } else { expression.clone() }
+    if !field(own, "children").is_array() { return own }
+    let children: Vec<std.json.Value> = []
+    for child in items(own, "children") { children.push(edit_fields(child, edit)) }
+    with(own, "children", listed(move children))
+}
+
+priv fn is_written_per_row(expression: std.json.Value) -> bool { !among(["agg", "lod", "window"], text(expression, "kind")) && reads_rows(expression) }
+
+priv fn reads_rows(expression: std.json.Value) -> bool {
+    for child in items(expression, "children") {
+        if !is_written_per_row(child) { return false }
+    }
+    true
+}
+
+priv fn wrapped(expression: std.json.Value) -> Option<std.json.Value> {
+    let owners = std.BTreeSet.new<str>()
+    for found in read_fields(expression) { owners.insert(text(found, "entity")) }
+    if owners.is_empty() || (owners.len() == 1 && owners.contains("")) { return .Some(expression.clone()) }
+    let kind = text(expression, "kind")
+    if kind == "agg" {
+        if owners.len() != 1 || !reads_rows(expression) { return .None }
+        return .Some(expression_of("modify", "blend", owners.first_cloned() ?? "", [expression.clone()]))
+    }
+    if among(["field_ref", "lod", "window"], kind) { return .None }
+    let .Some(children) = list_field(expression, "children") else { return .None }
+    let out: Vec<std.json.Value> = []
+    for child in children { out.push(wrapped(child)?) }
+    .Some(with(expression, "children", listed(move out)))
+}
+
+priv fn blended_formula(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> Option<std.json.Value> {
+    let formula = filled_text(node.attributes, "formula")
+    if parsed_formula(formula, []) is .Some(expression) { return .Some(expression.clone()) }
+    if dv.pycompat.lower(filled_text(node.attributes, "role")) == "dimension" || !formula.contains("].[") { return .None }
+    let parsed = parsed_formula(formula, sources)?
+    let owned = edit_fields(parsed, { read => if is_text(read, "entity", owner) { with(read, "entity", quoted("")) } else { read.clone() } })
+    let out = wrapped(owned)?
+    if nesting(out) <= dv.source_semantic.MAX_NESTING { .Some(out) } else { .None }
+}
+
+priv fn is_blendable(node: dv.service_migration.SourceNode) -> bool { node.kind == "datasource" && node.name != "Parameters" }
+
+priv fn source_names(document: dv.service_migration.SourceAst) -> Vec<str> { [node.name.clone() for node in document.root.children if is_blendable(node)] }
+
+priv fn columns_of(document: dv.service_migration.SourceAst, source: str) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for s in 0..document.root.children.len() {
+        if !is_blendable(document.root.children[s]) || document.root.children[s].name != source { continue }
+        for at in 0..document.root.children[s].children.len() {
+            let node = document.root.children[s].children[at]
+            if !(node.kind is "field" | "calculation") || node.has_truthy("security_policy") { continue }
+            let name = logical_field_name(node.name)
+            let caption = trimmed(filled_text(node.attributes, "caption"))
+            out.push(Column {
+                source: s, at, name: name.clone(), title: if caption.is_empty() { name } else { caption },
+                is_measure: dv.pycompat.lower(filled_text(node.attributes, "role")) == "measure",
+            })
+        }
+    }
+    out
+}
+
+priv fn owned_metric(model: std.json.Value, entity: str, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    each(model, "metrics", { metric => if found.is_none() && is_text(metric, "name", name) && is_text(metric, "entity", entity) { found = .Some(metric.clone()) } })
+    found
+}
+
+priv fn metric_of(model: std.json.Value, entity: str, name: str) -> Option<std.json.Value> {
+    if owned_metric(model, entity, "$entity.$name") is .Some(found) { return .Some(found.clone()) }
+    owned_metric(model, entity, name)
+}
+
+priv fn field_of(model: std.json.Value, entity: str, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    let seen = false
+    each(model, "entities", { owner =>
+        if !seen && is_text(owner, "name", entity) {
+            seen = true
+            each(owner, "fields", { item => if found.is_none() && is_text(item, "name", name) { found = .Some(item.clone()) } })
+        }
+    })
+    found
+}
+
+priv fn has_row_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+    for child in items(expression, "children") {
+        if !is_row_level(model, entity, child, depth) { return false }
+    }
+    true
+}
+
+priv fn is_row_level(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+    if depth > dv.source_semantic.MAX_NESTING { return false }
+    match text(expression, "kind") {
+        "agg" | "lod" | "window" | "modify" => false,
+        "field_ref" => {
+            let owner = text(expression, "entity")
+            if !owner.is_empty() && owner != entity { return false }
+            let .Some(found) = field_of(model, entity, text(expression, "name")) else { return false }
+            is_null_field(found, "expression") || is_row_level(model, entity, field(found, "expression"), depth + 1)
+        }
+        "measure_ref" => {
+            let .Some(metric) = owned_metric(model, entity, text(expression, "name")) else { return false }
+            let body = field(metric, "expression")
+            let children = items(body, "children")
+            is_kind(body, "agg") && children.len() == 1 && is_row_level(model, entity, children[0], depth + 1) && !text(body, "name").starts_with("count")
+        }
+        _ => has_row_children(model, entity, expression, depth + 1),
+    }
+}
+
+priv fn has_aggregated_children(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+    for child in items(expression, "children") {
+        if !is_aggregated(model, entity, child, depth) { return false }
+    }
+    true
+}
+
+priv fn is_aggregated(model: std.json.Value, entity: str, expression: std.json.Value, depth: u64) -> bool {
+    if depth > dv.source_semantic.MAX_NESTING { return false }
+    match text(expression, "kind") {
+        "agg" => {
+            if among(["min", "max"], text(expression, "name")) {
+                for read in read_fields(expression) {
+                    if among(TEXT_TYPES, text(read, "data_type")) { return false }
+                }
+            }
+            has_row_children(model, entity, expression, depth + 1)
+        }
+        "measure_ref" => {
+            let .Some(metric) = owned_metric(model, entity, text(expression, "name")) else { return false }
+            is_aggregated(model, entity, field(metric, "expression"), depth + 1)
+        }
+        "field_ref" | "lod" | "window" | "modify" | "set_membership" | "lookup_map" => false,
+        _ => has_aggregated_children(model, entity, expression, depth + 1),
+    }
+}
+
+priv fn pill_of(reference: str) -> Option<Pill> {
+    if !reference.starts_with("[") || !reference.ends_with("]") || reference.len() < 2 { return .None }
+    let (source, column) = split_first(reference[1..reference.len() - 1].clone(), "].[")?
+    let parts = column.split(":")
+    let at = parts.len()
+    while at > 2 {
+        at -= 1
+        if !among(["nk", "ok", "qk"], dv.pycompat.lower(parts[at])) { continue }
+        return .Some(Pill { source, prefixes: [dv.pycompat.lower(parts[i]) for i in 0..at - 1], name: parts[at - 1].clone() })
+    }
+    .Some(Pill { source, prefixes: [], name: column })
+}
+
+priv fn operation_of(prefix: str) -> Option<str> {
+    match prefix {
+        "sum" | "avg" | "min" | "max" => .Some(prefix.clone()),
+        "med" | "median" => .Some("median"),
+        "cnt" | "count" => .Some("count"),
+        "cntd" | "ctd" => .Some("count_distinct"),
+        _ => .None,
+    }
+}
+
+priv fn is_byte_text(raw: str) -> bool {
+    let digits = without_prefix(raw, "+") ?? raw.clone()
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return false }
+        value = value * 10 + (digits.byte(i) - '0').to_u64()
+        if value > 255 { return false }
+    }
+    !digits.is_empty()
+}
+
+priv fn is_measure_pill(pill: Pill) -> bool {
+    if pill.prefixes.len() != 1 { return pill.prefixes.len() > 1 }
+    let prefix = pill.prefixes[0].clone()
+    if operation_of(prefix).is_some() || among(["usr", "std", "stp", "var", "vrp"], prefix) { return true }
+    without_prefix(prefix, "p") is .Some(rank) && is_byte_text(rank)
+}
+
+priv fn is_only_prefix(pill: Pill, prefix: str) -> bool { pill.prefixes.len() == 1 && pill.prefixes[0] == prefix }
+
+priv fn column_ref(entity: str, name: str, data_type: str) -> std.json.Value {
+    with(expression_of("field_ref", name, entity, []), "data_type", quoted(data_type))
+}
+
+priv fn year_of(column: std.json.Value) -> std.json.Value { expression_of("func", "year", "", [column.clone()]) }
+
+priv fn has_same_shape(left: std.json.Value, right: std.json.Value) -> bool {
+    for key in ["kind", "name", "op", "value"] {
+        if !dv.json.same(field(left, key), field(right, key)) { return false }
+    }
+    let ours = items(left, "children")
+    let theirs = items(right, "children")
+    if ours.len() != theirs.len() { return false }
+    for i in 0..ours.len() {
+        if !has_same_shape(ours[i], theirs[i]) { return false }
+    }
+    true
+}
+
+priv fn blended_metrics(model: std.json.Value) -> std.BTreeMap<str, std.BTreeSet<str>> {
+    let blended = std.BTreeMap.new<str, std.BTreeSet<str>>()
+    let readers = std.BTreeMap.new<str, Vec<str>>()
+    each(model, "metrics", { metric =>
+        let name = text(metric, "name")
+        let found = std.BTreeSet.new<str>()
+        walk_expression(field(metric, "expression"), { node =>
+            if is_blend(node) {
+                let _ = found.insert(text(node, "entity"))
+            } else if is_kind(node, "measure_ref") {
+                let known = readers.get_cloned(text(node, "name")) ?? []
+                known.push(name.clone())
+                readers.insert(text(node, "name"), known)
+            }
+        })
+        if !found.is_empty() { blended.insert(name, found) }
+    })
+    let pending = blended.keys_cloned()
+    while !pending.is_empty() {
+        let name = pending.pop() ?? break
+        let entities = blended.get_cloned(name) ?? continue
+        for reader in readers.get_cloned(name) ?? [] {
+            let known = blended.get_cloned(reader) ?? std.BTreeSet.new<str>()
+            let before = known.len()
+            for entity in entities.to_vec_cloned() { known.insert(entity.clone()) }
+            if known.len() == before && blended.contains(reader) { continue }
+            blended.insert(reader.clone(), known)
+            pending.push(reader.clone())
+        }
+    }
+    blended
+}
+
+priv fn queried_blends(query: std.json.Value, blended: std.BTreeMap<str, std.BTreeSet<str>>) -> std.BTreeSet<str> {
+    let found = std.BTreeSet.new<str>()
+    let measures: Vec<str> = []
+    each(query, "select", { item =>
+        walk_expression(field(item, "expression"), { node => if is_kind(node, "measure_ref") { measures.push(text(node, "name")) } })
+    })
+    for measure in measures {
+        let entities = blended.get_cloned(measure) ?? continue
+        for entity in entities.to_vec_cloned() { let _ = found.insert(entity.clone()) }
+    }
+    found
+}

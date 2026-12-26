@@ -1,0 +1,97 @@
+namespace dv.gate0_coverage
+
+priv struct Refused {
+    reason: str
+}
+
+priv struct Count {
+    name: str
+    count: u64
+}
+
+priv fn refused(reason: str) -> Refused { Refused { reason: reason.clone() } }
+
+priv fn keyed(value: std.json.Value, allowed: Vec<str>, payload: str) fails { Refused } {
+    if !value.is_object() { fail refused(payload) }
+    if value.len() != allowed.len() { fail refused("bad_request_keys") }
+    for key in allowed {
+        if value.get_view(key).is_none() { fail refused("bad_request_keys") }
+    }
+}
+
+priv fn bounded_text(value: Option<view std.json.Value>, limit: u64) -> str fails { Refused } {
+    let .Some(found) = value else { fail refused("bad_string_field") }
+    let .Some(text) = found.as_str() else { fail refused("bad_string_field") }
+    if text.len() > limit { fail refused("string_budget") }
+    text
+}
+
+priv fn text(owner: std.json.Value, key: str) -> str fails { Refused } {
+    bounded_text(owner.get_view(key), MAX_STRING)?
+}
+
+priv fn flag(owner: std.json.Value, key: str) -> bool fails { Refused } {
+    let .Some(found) = owner.get_view(key) else { fail refused("bad_bool_field") }
+    found.as_bool() ?? fail refused("bad_bool_field")
+}
+
+priv fn count(owner: std.json.Value, key: str) -> u64 fails { Refused } {
+    let .Some(found) = owner.get_view(key) else { fail refused("bad_int_field") }
+    found.as_u64() ?? fail refused("bad_int_field")
+}
+
+priv fn array(owner: std.json.Value, key: str) -> view std.json.Value from owner fails { Refused } {
+    let .Some(items) = owner.get_view(key) else { fail refused("bad_array_field") }
+    if !items.is_array() { fail refused("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail refused("item_budget") }
+    items
+}
+
+priv fn texts(owner: std.json.Value, key: str) -> Vec<str> fails { Refused } {
+    let items = array(owner, key)?
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(bounded_text(items.at_view(i), MAX_STRING)?) }
+    out
+}
+
+priv fn text_map(owner: std.json.Value, key: str) -> std.BTreeMap<str, str> fails { Refused } {
+    let .Some(found) = owner.get_view(key) else { fail refused("bad_object_field") }
+    let .Object { keys, values } = found else { fail refused("bad_object_field") }
+    if keys.len() > MAX_ITEMS { fail refused("item_budget") }
+    let out = std.BTreeMap.new<str, str>()
+    for i in 0..keys.len() { out.insert(keys.get(i).clone(), bounded_text(.Some(values.get(i)), MAX_STRING)?) }
+    out
+}
+
+priv fn count_map(owner: std.json.Value, key: str) -> Vec<Count> fails { Refused } {
+    let .Some(found) = owner.get_view(key) else { fail refused("bad_object_field") }
+    let .Object { keys, values } = found else { fail refused("bad_object_field") }
+    if keys.len() > MAX_ITEMS { fail refused("item_budget") }
+    let sorted = std.BTreeMap.new<str, u64>()
+    for i in 0..keys.len() {
+        sorted.insert(keys.get(i).clone(), values.get(i).as_u64() ?? fail refused("bad_int_field"))
+    }
+    listed_counts(sorted)
+}
+
+priv fn listed_counts(counts: std.BTreeMap<str, u64>) -> Vec<Count> {
+    [Count { name: entry.0.clone(), count: entry.1 } for entry in counts.entries_cloned()]
+}
+
+priv fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn whole(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv fn strings(items: Vec<str>) -> std.json.Value { json_list([string(item) for item in items]) }
+
+priv fn counts_json(items: Vec<Count>) -> std.json.Value {
+    let out = std.json.object()
+    for item in items { out.push(item.name, whole(item.count)) }
+    out.finish()
+}

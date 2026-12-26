@@ -5,17 +5,17 @@ import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
 import type { WorkspaceLocale } from './copy';
 import './workspaces.css';
 
-export interface ProjectLinks {
+interface ProjectLinks {
   editorHref: (project: CatalogProject) => string;
   viewerHref: (project: CatalogProject) => string | null;
 }
 
-export const defaultProjectLinks: ProjectLinks = {
+const defaultProjectLinks: ProjectLinks = {
   editorHref: (project) => `?mode=author&project=${encodeURIComponent(project.id)}`,
   viewerHref: (project) => project.published ? `?mode=viewer&version=${encodeURIComponent(project.published.version_id)}` : null,
 };
 
-export interface WorkspaceCatalogProps {
+interface WorkspaceCatalogProps {
   api: WorkspaceApi;
   locale: WorkspaceLocale;
   links?: ProjectLinks;
@@ -109,8 +109,9 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: W
       setProjectsState({ status: 'ready' });
     } catch (error) {
       if (current.signal.aborted) { return; }
-      setLoad((previous) => previous.status === 'ready' ? previous : { error, status: 'error' });
-      setProjectsState({ error, status: 'error' });
+      const failed = { error, status: 'error' as const };
+      setLoad((previous) => previous.status === 'ready' ? previous : failed);
+      setProjectsState(failed);
     }
   }, [api]);
 
@@ -155,7 +156,7 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: W
       <h1 id="dv-ws-title">{workspace.name}</h1>
       <div className="dv-ws-row">
         {workspace.can_create_project && !creating && <button type="button" className="dv-ws-primary" onClick={() => { setCreating(true); setNotice(null); }}>{t.newProject}</button>}
-        {workspace.capabilities.manage && <button type="button" onClick={() => setPanel({ target: { workspaceId: workspace.id }, title: t.workspaceAccess })}>{t.members}</button>}
+        {workspace.capabilities.manage && <button type="button" aria-haspopup="dialog" aria-expanded={!!panel && !panel.target.projectId} onClick={(event) => { event.currentTarget.focus(); setPanel({ target: { workspaceId: workspace.id }, title: t.workspaceAccess }); }}>{t.members}</button>}
       </div>
     </header>
     {creating && <CreateProjectForm api={api} workspaceId={workspace.id} locale={locale} onCancel={() => setCreating(false)}
@@ -182,18 +183,18 @@ export function WorkspaceCatalog({ api, locale, links = defaultProjectLinks }: W
           const viewer = links.viewerHref(project);
           return <tr key={project.id}>
             <th scope="row"><span className="dv-ws-name">{project.name}</span>{project.description && <div className="dv-ws-muted">{project.description}</div>}</th>
-            <td>{project.published
+            <td data-label={t.published}>{project.published
               ? <>{t.version(project.published.version_number)} <time className="dv-ws-muted" dateTime={project.published.published_at ?? undefined}>{formatDate(locale, project.published.published_at)}</time></>
               : <span className="dv-ws-muted">{t.notPublished}</span>}</td>
-            {showDraft && <td>{project.draft
+            {showDraft && <td data-label={t.draft}>{project.draft
               ? <>{t.version(project.draft.version_number)} <span className="dv-ws-muted">{project.draft.has_unpublished_changes ? t.unpublishedChanges : t.matchesPublished}</span></>
               : null}</td>}
-            <td>{roleName(t, project.role)}</td>
+            <td data-label={t.access}>{roleName(t, project.role)}</td>
             <td className="dv-ws-actions">
               {project.capabilities.edit && <a href={links.editorHref(project)} aria-label={`${t.openEditor}: ${project.name}`}>{t.openEditor}</a>}
               {viewer && <a href={viewer} aria-label={`${t.openViewer}: ${project.name}`}>{t.openViewer}</a>}
-              {project.capabilities.manage && <button type="button" aria-label={`${t.share}: ${project.name}`}
-                onClick={() => setPanel({ target: { projectId: project.id, workspaceId: workspace.id }, title: t.projectAccess(project.name) })}>{t.share}</button>}
+              {project.capabilities.manage && <button type="button" aria-label={`${t.share}: ${project.name}`} aria-haspopup="dialog" aria-expanded={panel?.target.projectId === project.id}
+                onClick={(event) => { event.currentTarget.focus(); setPanel({ target: { projectId: project.id, workspaceId: workspace.id }, title: t.projectAccess(project.name) }); }}>{t.share}</button>}
             </td>
           </tr>;
         })}</tbody>

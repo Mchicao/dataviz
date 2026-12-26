@@ -1,0 +1,424 @@
+namespace dv.dax_parser.power_query_syntax
+
+priv const SOURCE_BYTES: u64 = 131072
+priv const TOKENS: u64 = 12000
+priv const NESTING: u64 = 1000
+
+@derive(Copy, Eq)
+pub enum Error {
+    Budget
+    Invalid
+    Unsupported
+}
+
+pub fn Error.code(error: Error) -> str {
+    match error {
+        .Budget => "m_budget",
+        .Invalid => "m_invalid",
+        .Unsupported => "m_unsupported",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Binding
+    Call
+    Each
+    Field
+    Let
+    List
+    Name
+    Not
+    Number
+    Operation
+    Record
+    Select
+    Text
+    Type
+}
+
+pub fn Kind.label(kind: Kind) -> str {
+    match kind {
+        .Binding => "binding",
+        .Call => "call",
+        .Each => "each",
+        .Field => "field",
+        .Let => "let",
+        .List => "list",
+        .Name => "name",
+        .Not => "not",
+        .Number => "number",
+        .Operation => "operation",
+        .Record => "record",
+        .Select => "select",
+        .Text => "text",
+        .Type => "type",
+    }
+}
+
+@derive(Eq)
+pub struct Node {
+    pub kind: Kind
+    pub value: str
+    pub children: u64
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Space
+    Quoted
+    Name
+    Number
+    Symbol
+}
+
+@derive(Copy)
+priv struct Token {
+    kind: TokenKind
+    start: u64
+    end: u64
+}
+
+priv fn name_end(source: str, start: u64) -> u64 {
+    let at = dv.dax_parser.chars.after_word(source, start)
+    while at + 1 < source.len() && source.byte(at) == '.' && dv.dax_parser.chars.is_ascii_start(source.byte(at + 1).to_u32()) {
+        at = dv.dax_parser.chars.after_word(source, at + 1)
+    }
+    at
+}
+
+priv fn number_end(source: str, start: u64) -> Option<u64> {
+    let from = if source.byte(start) == '-' { start + 1 } else { start }
+    let whole = dv.dax_parser.chars.after_decimals(source, from)
+    if whole == from { return .None }
+    if whole < source.len() && source.byte(whole) == '.' {
+        let fraction = dv.dax_parser.chars.after_decimals(source, whole + 1)
+        if fraction > whole + 1 { return .Some(fraction) }
+    }
+    .Some(whole)
+}
+
+priv fn symbol_end(source: str, start: u64) -> Option<u64> {
+    let first = source.byte(start)
+    let second: u8 = if start + 1 < source.len() { source.byte(start + 1) } else { 0 }
+    if (first == '<' && (second == '>' || second == '=')) || (first == '>' && second == '=') { return .Some(start + 2) }
+    match first {
+        '&' | '=' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' => .Some(start + 1),
+        _ => .None,
+    }
+}
+
+priv fn space_end(source: str, start: u64) -> Option<u64> {
+    let blank = dv.dax_parser.chars.after_space(source, start)
+    if blank > start { return .Some(blank) }
+    if dv.dax_parser.chars.has_at(source, start, "//") {
+        let at = start + 2
+        while at < source.len() && source.byte(at) != '\r' && source.byte(at) != '\n' { at += 1 }
+        return .Some(at)
+    }
+    if dv.dax_parser.chars.has_at(source, start, "/*") {
+        let close: Option<u64> = try source.find_from("*/", start + 2)
+        if close is .Some(at) { return .Some(at + 2) }
+    }
+    .None
+}
+
+priv fn next_token(source: str, start: u64) -> Token fails { Error } {
+    if space_end(source, start) is .Some(end) { return Token { kind: .Space, start, end } }
+    let first = source.byte(start)
+    let open = if dv.dax_parser.chars.has_at(source, start, "#\"") { start + 1 } else { start }
+    if source.byte(open) == '"' {
+        let .Some(end) = dv.dax_parser.chars.quoted_end(source, open, '"') else { fail .Unsupported }
+        return Token { kind: .Quoted, start, end }
+    }
+    if dv.dax_parser.chars.has_at(source, start, "#table") {
+        let end = start + 6
+        if dv.dax_parser.chars.after_word(source, end) > end { fail .Unsupported }
+        return Token { kind: .Name, start, end }
+    }
+    if dv.dax_parser.chars.is_ascii_start(first.to_u32()) { return Token { kind: .Name, start, end: name_end(source, start) } }
+    if number_end(source, start) is .Some(end) { return Token { kind: .Number, start, end } }
+    let .Some(end) = symbol_end(source, start) else { fail .Unsupported }
+    Token { kind: .Symbol, start, end }
+}
+
+priv fn tokenize(source: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let token = next_token(source, at)?
+        at = token.end
+        if token.kind == TokenKind.Space { continue }
+        tokens.push(token)
+        if tokens.len() > TOKENS { fail .Budget }
+    }
+    tokens
+}
+
+priv fn hex_digit(c: u32) -> Option<u32> {
+    if c < 0x80 {
+        if c >= '0' && c <= '9' { return .Some(c - '0') }
+        if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+        if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+        return .None
+    }
+    dv.pycompat.decimal(c)
+}
+
+priv fn escape(item: str) -> u32 fails { Error } {
+    match item {
+        "cr" => '\r',
+        "lf" => '\n',
+        "tab" => '\t',
+        "#" => '#',
+        _ => {
+            let count = std.text.char_count(item)
+            if count != 4 && count != 8 { fail .Unsupported }
+            let code: u64 = 0
+            for c in item.chars() {
+                let .Some(digit) = hex_digit(c) else { fail .Unsupported }
+                code = code * 16 + digit.to_u64()
+            }
+            if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail .Invalid }
+            code.to_u32()
+        }
+    }
+}
+
+priv fn unquote(raw: str) -> str fails { Error } {
+    let text = raw.replace("\"\"", "\"")
+    let result = ""
+    let rest: u64 = 0
+    loop {
+        let found: Option<u64> = try text.find_from("#(", rest)
+        let .Some(open) = found else { break }
+        let closed: Option<u64> = try text.find_from(")", open + 2)
+        let .Some(close) = closed else { break }
+        result.push(text[rest..open])
+        let listed: str = text[open + 2..close].clone()
+        let parts = listed.split(",")
+        for item in parts { std.text.push_scalar(mut result, escape(item)?) }
+        rest = close + 1
+    }
+    result.push(text[rest..])
+    result
+}
+
+priv fn precedence(operator: str) -> u8 {
+    match operator {
+        "or" => 1,
+        "and" => 2,
+        "=" | "<>" => 3,
+        "<" | ">" | "<=" | ">=" => 4,
+        "&" => 5,
+        _ => 0,
+    }
+}
+
+priv struct Parser {
+    source: str
+    tokens: Vec<Token>
+    index: u64
+    nesting: u64
+    nodes: Vec<Node>
+}
+
+priv fn emit(mut p: Parser, kind: Kind, move value: str, children: u64) {
+    p.nodes.push(Node { kind, value, children })
+}
+
+priv fn enter(mut p: Parser) fails { Error } {
+    p.nesting += 1
+    if p.nesting > NESTING { fail .Budget }
+}
+
+priv fn leave(mut p: Parser) { p.nesting -= 1 }
+
+priv fn peek(p: Parser) -> Option<Token> {
+    if p.index < p.tokens.len() { .Some(p.tokens[p.index]) } else { .None }
+}
+
+priv fn token_text(p: Parser, token: Token) -> str { p.source[token.start..token.end].clone() }
+
+priv fn take(mut p: Parser) -> Token fails { Error } {
+    let .Some(token) = peek(p) else { fail .Invalid }
+    p.index += 1
+    token
+}
+
+priv fn accept(mut p: Parser, text: str) -> bool {
+    let .Some(token) = peek(p) else { return false }
+    let accepted = token.end - token.start == text.len() && dv.dax_parser.chars.has_at(p.source, token.start, text)
+    if accepted { p.index += 1 }
+    accepted
+}
+
+priv fn require(mut p: Parser, text: str) fails { Error } {
+    if !accept(mut p, text) { fail .Unsupported }
+}
+
+priv fn name(mut p: Parser) -> str fails { Error } {
+    let token = take(mut p)?
+    if token.kind == TokenKind.Quoted && p.source.byte(token.start) == '#' {
+        return unquote(p.source[token.start + 2..token.end - 1])?
+    }
+    if token.kind != TokenKind.Name { fail .Unsupported }
+    token_text(p, token)
+}
+
+priv fn field_name(mut p: Parser) -> str fails { Error } {
+    let quoted = peek(p) is .Some(token) && token.kind == TokenKind.Quoted
+    let out = name(mut p)?
+    if quoted { return out }
+    while peek(p) is .Some(token) {
+        if token.kind != TokenKind.Name { break }
+        out.push(" ")
+        out.push(p.source[token.start..token.end])
+        p.index += 1
+    }
+    out
+}
+
+priv fn items(mut p: Parser, stop: str) -> u64 fails { Error } {
+    if accept(mut p, stop) { return 0 }
+    enter(mut p)?
+    let count: u64 = 0
+    loop {
+        expression(mut p, 1)?
+        count += 1
+        if !accept(mut p, ",") { break }
+    }
+    require(mut p, stop)?
+    leave(mut p)
+    count
+}
+
+priv fn bindings(mut p: Parser, stop: str, fields: bool) -> u64 fails { Error } {
+    enter(mut p)?
+    let names = std.BTreeMap.new<str, ()>()
+    let count: u64 = 0
+    loop {
+        let bound = if fields { field_name(mut p)? } else { name(mut p)? }
+        require(mut p, "=")?
+        expression(mut p, 1)?
+        names.insert(bound.clone(), ())
+        emit(mut p, .Binding, move bound, 1)
+        count += 1
+        if !accept(mut p, ",") { break }
+    }
+    require(mut p, stop)?
+    if names.len() != count { fail .Invalid }
+    leave(mut p)
+    count
+}
+
+priv fn expression(mut p: Parser, minimum: u8) fails { Error } {
+    enter(mut p)?
+    primary(mut p)?
+    while peek(p) is .Some(token) {
+        let operator = token_text(p, token)
+        let level = precedence(operator)
+        if level < minimum { break }
+        p.index += 1
+        expression(mut p, level + 1)?
+        emit(mut p, .Operation, move operator, 2)
+    }
+    leave(mut p)
+}
+
+priv fn bracket(mut p: Parser) -> bool fails { Error } {
+    if accept(mut p, "]") {
+        emit(mut p, .Record, "", 0)
+        return false
+    }
+    let start = p.index
+    let field = field_name(mut p)?
+    if accept(mut p, "]") {
+        emit(mut p, .Field, move field, 0)
+    } else {
+        p.index = start
+        let count = bindings(mut p, "]", true)?
+        emit(mut p, .Record, "", count)
+    }
+    true
+}
+
+priv fn primary(mut p: Parser) fails { Error } {
+    enter(mut p)?
+    let token = take(mut p)?
+    let text = token_text(p, token)
+    match text {
+        "let" => {
+            let count = bindings(mut p, "in", false)?
+            expression(mut p, 1)?
+            emit(mut p, .Let, "", count + 1)
+        }
+        "each" => {
+            expression(mut p, 1)?
+            emit(mut p, .Each, "", 1)
+        }
+        "type" => {
+            let named = name(mut p)?
+            emit(mut p, .Type, move named, 0)
+        }
+        "not" => {
+            expression(mut p, 6)?
+            emit(mut p, .Not, "", 1)
+        }
+        "(" => {
+            expression(mut p, 1)?
+            require(mut p, ")")?
+        }
+        "{" => {
+            let count = items(mut p, "}")?
+            emit(mut p, .List, "", count)
+        }
+        "[" => if !bracket(mut p)? {
+            leave(mut p)
+            return
+        },
+        _ => match token.kind {
+            .Quoted => {
+                let reference = text.byte(0) == '#'
+                let from: u64 = if reference { 2 } else { 1 }
+                let value = unquote(text[from..text.len() - 1])?
+                emit(mut p, if reference { Kind.Name } else { Kind.Text }, move value, 0)
+            }
+            .Number => emit(mut p, .Number, move text, 0),
+            .Name => emit(mut p, .Name, move text, 0),
+            .Symbol | .Space => fail .Unsupported,
+        },
+    }
+    postfix(mut p)?
+    leave(mut p)
+}
+
+priv fn postfix(mut p: Parser) fails { Error } {
+    loop {
+        if accept(mut p, "(") {
+            let count = items(mut p, ")")?
+            emit(mut p, .Call, "", count + 1)
+        } else if accept(mut p, "{") {
+            expression(mut p, 1)?
+            require(mut p, "}")?
+            emit(mut p, .Select, "", 2)
+        } else if accept(mut p, "[") {
+            let field = field_name(mut p)?
+            require(mut p, "]")?
+            emit(mut p, .Field, move field, 1)
+        } else {
+            return
+        }
+    }
+}
+
+pub fn parse_raw(source: str) -> Vec<Node> fails { Error } {
+    if source.len() > SOURCE_BYTES { fail .Budget }
+    let tokens = tokenize(source)?
+    let p = Parser { source: source.clone(), tokens, index: 0, nesting: 0, nodes: [] }
+    expression(mut p, 1)?
+    if p.index != p.tokens.len() { fail .Unsupported }
+    let nodes: Vec<Node> = []
+    std.mem.swap(mut nodes, mut p.nodes)
+    nodes
+}

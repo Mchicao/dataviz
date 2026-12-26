@@ -1,0 +1,115 @@
+namespace dv.sqlserver
+
+pub bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, dv.openssl.Sys }
+pub bundle Host = { Io, std.sys.Env, std.sys.Fs }
+
+pub struct Server {
+    pub address: std.sys.SocketAddr
+    pub host: str
+    pub database: str
+    pub verify: bool
+}
+
+priv fn next_token(mut conn: Connection, cancelled: || -> bool) -> Token
+    needs { Io } fails { Error } {
+    loop {
+        let _ = remaining(conn.deadline)?
+        let end = conn.offset
+        let found = token(conn.payload.view_of(), mut end, conn.fields, conn.limit) catch {
+            Error.Incomplete => {
+                if conn.eom { fail .Protocol }
+                compact(mut conn.payload, mut conn.offset)
+                let bound = std.num.min<u64>(MAX_VALUE, conn.limit * 2 + 4194304)
+                if conn.payload.len() > bound { fail .Limit }
+                let target = std.num.min<u64>(bound + 1, conn.payload.len() * 2 + 1)
+                while !conn.eom && conn.payload.len() < target { next_packet(mut conn, cancelled)? }
+                continue
+            }
+            problem => fail problem,
+        }
+        conn.offset = end
+        return found
+    }
+}
+
+pub fn Connection.next(mut conn: Connection, cancelled: || -> bool) -> Option<Vec<Value>>
+    needs { Io } fails { Error } {
+    loop {
+        let _ = remaining(conn.deadline)?
+        if conn.final_done && !conn.eom && conn.offset == conn.payload.len() { next_packet(mut conn, cancelled)? }
+        if conn.eom && conn.offset == conn.payload.len() {
+            if !conn.final_done { fail .Protocol }
+            return .None
+        }
+        let found = next_token(mut conn, cancelled)?
+        if conn.final_done { fail .Protocol }
+        match move found {
+            .Columns(fields) => {
+                if !fields.is_empty() { conn.result_sets = std.u64.saturating_add(conn.result_sets, 1) }
+                conn.fields = fields
+            }
+            .Row(values) => return .Some(values),
+            .Done(more) => conn.final_done = !more,
+            .Login => conn.acknowledged = true,
+            .Transaction(id) => conn.transaction = id,
+            .PacketSize(size) => conn.packet_size = size,
+            .Other => (),
+        }
+    }
+}
+
+pub fn Connection.index(conn: Connection, name: str) -> Option<u64> {
+    for i in 0..conn.fields.len() { if conn.fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Connection.first_result(conn: Connection) -> bool { conn.result_sets == 1 }
+
+priv fn login(mut conn: Connection, server: Server, user: str, password: str)
+    needs { Io } fails { Error } {
+    let request = login7(server, user, password)?
+    defer request.zeroize()
+    send_message(mut conn, 16, request)?
+    if conn.next(never)?.is_some() || !conn.acknowledged { fail .Protocol }
+}
+
+pub fn connect(server: Server, user: str, password: str) -> Connection
+    needs { Host } fails { Error } {
+    let expires = std.u64.saturating_add(std.sys.Clock.now(), 20000000000)
+    let conn = open_session(server, expires)?
+    login(mut conn, server, user, password) catch {
+        problem => {
+            conn.close()
+            fail problem
+        }
+    }
+    conn
+}
+
+priv fn begin(mut conn: Connection, deadline: u64, limit: u64) needs { std.sys.Clock } fails { Error } {
+    if !conn.final_done || !conn.eom || conn.offset != conn.payload.len() { fail .Protocol }
+    let _ = remaining(deadline)?
+    conn.deadline = deadline
+    conn.limit = std.num.min<u64>(MAX_VALUE, limit)
+    conn.fields.clear()
+    conn.result_sets = 0
+    conn.final_done = false
+    conn.payload.clear()
+    conn.offset = 0
+    conn.eom = false
+}
+
+pub fn Connection.describe(mut conn: Connection, probe: str, deadline: u64)
+    needs { Io } fails { Error } {
+    begin(mut conn, deadline, 16777216)?
+    let request = rpc(conn.transaction, "EXEC sys.sp_describe_first_result_set @tsql = @P1", [probe.clone()])?
+    send_message(mut conn, 3, request)?
+}
+
+pub fn Connection.select(mut conn: Connection, sql: str, deadline: u64, max_bytes: u64)
+    needs { Io } fails { Error } {
+    begin(mut conn, deadline, std.u64.saturating_mul(max_bytes, 2))?
+    let request = headers(conn.transaction)
+    wide(mut request, sql)
+    send_message(mut conn, 1, request)?
+}

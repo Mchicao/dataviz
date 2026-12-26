@@ -1,0 +1,108 @@
+namespace dv.dataviz_mcp
+
+priv struct Finished {
+    stream: u32
+    verdict: Verdict
+}
+
+priv fn take_job(desk: std.sync.Mutex<Vec<HttpJob>>, stream: u32) -> Option<HttpJob> {
+    desk.with { mut waiting =>
+        let found: Option<HttpJob> = .None
+        for i in 0..waiting.len() {
+            if waiting[i].stream == stream {
+                found = waiting.try_remove(i)
+                break
+            }
+        }
+        found
+    }
+}
+
+priv fn finish_job(
+    server: HttpServer,
+    load: Load,
+    stream: u32,
+    desk: std.sync.Mutex<Vec<HttpJob>>,
+    results: std.sync.Channel<Finished>,
+    signal: std.sync.InboxSignal,
+) needs { Backend, std.tasks.Tasks } {
+    let .Some(job) = take_job(desk, stream) else { return () }
+    let verdict = run_job(server, load, job)
+    let _ = results.send(Finished { stream, verdict })
+    let _ = signal.signal()
+}
+
+priv fn hash_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let seed: [u8; 16] = [0u8; 16]
+    if (try std.sys.Random.bytes(16)) is .Ok(raw) {
+        for i in 0..16 { seed[i] = raw[i] }
+    }
+    std.crypto.SipKey.from_bytes(seed)
+}
+
+priv fn flush(mut talk: Talk, mut link: Link) needs { Wires } {
+    if talk.out.is_empty() { return () }
+    if !link.write_all(talk.out) { link.ended = true }
+    talk.out.clear()
+}
+
+pub fn converse_http2(server: HttpServer, load: Load, room: Room, move link: Link)
+    needs { Backend, Wires, std.sys.Random, std.tasks.Tasks } {
+    let .Some(signal) = link.signal() else {
+        link.close()
+        return ()
+    }
+    let talk = Talk.open(hash_key())
+    let results = std.sync.Channel.unbounded<Finished>()
+    let desk = std.sync.Mutex.new<Vec<HttpJob>>([])
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let owners: Vec<u32> = []
+        loop {
+            talk.feed(link.received.view_of(), server.config, load, room)
+            link.received.clear()
+            while results.try_recv() is .Ok(done) {
+                for i in 0..owners.len() {
+                    if owners[i] != done.stream { continue }
+                    let _ = owners.try_remove(i)
+                    if move (tasks.try_remove(i)) is .Some(task) { task.join_ok() }
+                    break
+                }
+                talk.on_verdict(done.stream, done.verdict, server.config, load)
+            }
+            talk.expire(load)
+            for id in talk.cancelled {
+                let _ = take_job(desk, id)
+                for i in 0..owners.len() {
+                    if owners[i] != id { continue }
+                    let _ = owners.try_remove(i)
+                    if move (tasks.try_remove(i)) is .Some(task) { task.cancel() }
+                    break
+                }
+            }
+            talk.cancelled.clear()
+            while talk.jobs.try_pop() is .Some(job) {
+                let stream = job.stream
+                desk.with { mut waiting => waiting.push(job.clone()) }
+                owners.push(stream)
+                tasks.push_linear(fork { finish_job(server, load, stream, desk, results, signal) })
+            }
+            talk.settle_closed()
+            flush(mut talk, mut link)
+            if link.ended || talk.is_over() { break () }
+            let until = talk.next_deadline(std.sys.Clock.now() + WIRE_SLICE_NS)
+            match link.wait(true, !owners.is_empty(), until) {
+                .Readable => { let _ = link.receive(WIRE_READ_BYTES) }
+                .Cancelled => break (),
+                _ => {}
+            }
+        }
+        talk.abandon(load)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move task => task.cancel() }
+    }
+    std.sync.Channel.release(move results)
+    let _ = std.sync.Mutex.into_inner(move desk)
+    std.sync.InboxSignal.release(move signal)
+    if !link.ended { link.linger() }
+    link.close()
+}

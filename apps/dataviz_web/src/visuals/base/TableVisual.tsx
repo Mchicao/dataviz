@@ -1,11 +1,37 @@
 import React from 'react';
 import type { Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { columnForRef, formatScalar } from './data';
-import { displayTitle, friendlyRoleName } from './title';
+import { columnForRef, datePartText, dateText, formatScalar } from './data';
+import { tr } from '../../uiText';
+import { refNames } from './chartPrimitives';
+import { inkOn } from './markPrimitives';
+import { measureColor } from './measureColor';
+import { linkFor } from './imageLink';
+import { displayTitle } from './title';
 import { useVisualWindow } from './useVisualWindow';
+import { SideScroll, useSideRoom } from './sideScroll';
+
+const roleLabels = (): Readonly<Record<string, string>> => ({
+  filter_target: tr('Filtro', 'Filter'),
+  x_axis: tr('Categoría', 'Category'),
+  x_axis_2: tr('Desglose', 'Breakdown'),
+  y_axis: tr('Valor', 'Value'),
+  y_axis_2: tr('Serie', 'Series'),
+  y_axis_3: tr('Detalle', 'Detail'),
+});
+
+function friendlyRoleName(roleName: string): string {
+  const mapped = roleLabels()[roleName];
+  if (mapped) {return mapped;}
+  return roleName
+    .replaceAll(/[_-]+/g, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim()
+    .replaceAll(/\b\w/g, (ch) => ch.toUpperCase());
+}
 
 const DISPLAY_ROW_LIMIT = 100;
+const shadeStyle = (fill: string | undefined): React.CSSProperties => (fill ? { background: fill, color: inkOn(fill) } : {});
 
 export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, selectedFieldRef, selectedValue, onDataSelect }) => {
   const { visual, footer, onScroll } = useVisualWindow(first, paging);
@@ -13,19 +39,30 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
   const source = Object.values(first.roles)[0]?.data;
   React.useLayoutEffect(() => setStart(0), [source]);
   const title = paging && visual.title === 'tableEx' ? '' : displayTitle(visual.title, visual.name);
-  const cols = Object.entries(visual.roles).map(([roleName, role]) => {
+  const entries = Object.entries(visual.roles);
+  const twins = visual.kind === 'table' ? entries.filter(([name, role]) => /^color(?:_\d+)?$/.test(name) && entries.some(([other, { ref }]) => other !== name && !other.startsWith('color') && ref === role.ref)) : [];
+  const tints = new Map(twins.map(([, role]) => [role.ref, measureColor(role, visual)]));
+  const cols = entries.filter((entry) => !twins.includes(entry)).map(([roleName, role]) => {
     const values = columnForRef(role.ref, role.data);
     return {
       key: roleName,
-      name: paging || visual.kind === 'matrix' || visual.kind === 'custom_visual' || visual.kind === 'map'
-        ? role.ref.slice(role.ref.indexOf(':') + 1) : friendlyRoleName(roleName),
+      name: visual.role_labels?.[role.ref] ?? (paging || visual.kind === 'matrix' || visual.kind === 'custom_visual' || visual.kind === 'map'
+        || ('value_2' in visual.roles && /^value(?:_\d+)?$/.test(roleName))
+        ? role.ref.slice(role.ref.indexOf(':') + 1) : (visual.kind === 'table' && refNames(role.ref)) || friendlyRoleName(roleName)),
       numeric: values.some((value) => typeof value === 'number') && values.every((value) => value === null || typeof value === 'number'),
+      alignRight: isNumericColumn(values),
       ref: role.ref,
       values,
     };
   });
-  const measureFormat = cols.filter((column) => column.numeric).length === 1 ? visual.format_string : null;
-  const formatOf = (column: (typeof cols)[number]) => (column.numeric ? measureFormat : null);
+  const measures = cols.filter((column) => column.ref.startsWith('measure:'));
+  const formattedColumn = measures.length === 1 ? measures[0]
+    : measures.length === 0 && cols.filter((column) => column.numeric).length === 1
+      ? cols.find((column) => column.numeric) : undefined;
+  const formatOf = (column: (typeof cols)[number]) => visual.role_formats?.[column.ref] ?? (column === formattedColumn ? visual.format_string : null);
+  const frame = React.useRef<HTMLElement>(null);
+  const room = useSideRoom(frame);
+  useWholeRows(frame, [source, cols.length, title, room !== null]);
   const zoneHeight = Number(visual.geometry.height ?? Number.POSITIVE_INFINITY);
   if (zoneHeight < 32) {
     return <div className="dv-table dv-table--compact" role="note" style={compactLabelStyle}>{title}</div>;
@@ -35,6 +72,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
       .map((column) => ({ format: formatOf(column), value: column.values.find((value) => value !== null && value !== undefined) }))
       .filter((entry) => entry.value !== undefined && String(entry.value) !== title)
       .slice(0, 2);
+    const sentence = visual.kind === 'table' && values.length === 1 && typeof values[0].value !== 'number' && !EXACT_NUMBER.test(String(values[0].value));
     return (
       <div
         className="dv-table dv-table--compact dv-table--metric"
@@ -42,9 +80,9 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
         aria-label={`${title}: ${values.map((entry) => formatCell(entry.value, entry.format)).join(', ')}`}
         style={compactMetricStyle}
       >
-        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+        {!sentence && <span style={{ flex: '1 1 0', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>}
         {values.map((entry, index) => (
-          <strong key={index} style={{ flexShrink: 0, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+          <strong key={index} style={{ fontVariantNumeric: 'tabular-nums', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: sentence ? 'normal' : 'nowrap' }} title={formatCell(entry.value, entry.format)}>
             {formatCell(entry.value, entry.format)}
           </strong>
         ))}
@@ -65,19 +103,22 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
   return (
     <figure
       className="dv-table"
+      ref={frame}
       onScroll={scrollable ? ({ currentTarget }) => {
         setStart(Math.max(0, Math.floor(currentTarget.scrollTop / rowHeight) - 20));
         onScroll(currentTarget);
       } : undefined}
-      tabIndex={scrollable ? 0 : undefined}
+      aria-label={room && title ? title : undefined}
+      tabIndex={scrollable || room ? 0 : undefined}
       style={scrollable ? { ...tableFrameStyle, paddingBlock: 0 } : tableFrameStyle}
     >
-      <table style={tableStyle} aria-rowcount={scrollable ? (footer ? -1 : rowCount + 1) : undefined}>
-        {title && <caption style={captionStyle}>{title}</caption>}
+      <table style={tableStyle} aria-label={room && title ? title : undefined} aria-rowcount={scrollable ? (footer ? -1 : rowCount + 1) : undefined}>
+        {room ? <caption style={{ ...captionStyle, overflow: 'visible' }}><SideScroll frame={frame} room={room}>{title}</SideScroll></caption>
+          : title && <caption style={captionStyle}>{title}</caption>}
         {cols.length === 0 ? (
           <tbody>
             <tr>
-              <td>No data roles bound.</td>
+              <td>{tr('Sin campos asignados.', 'No data roles bound.')}</td>
             </tr>
           </tbody>
         ) : (
@@ -88,7 +129,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
                   <th
                     key={c.key}
                     scope="col"
-                    style={align(c.numeric, scrollable ? stickyHeaderStyle : headerCellStyle)}
+                    style={align(c.alignRight, scrollable ? stickyHeaderStyle : headerCellStyle)}
                   >
                     {c.name}
                   </th>
@@ -99,11 +140,7 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
               {from > 0 && <tr aria-hidden="true" style={{ height: from * rowHeight }} />}
               {rowCount === 0 ? (
                 <tr>
-                  {cols.map((c) => (
-                    <td key={c.key} style={align(c.numeric, cellStyle)}>
-                      {'\u2014'}
-                    </td>
-                  ))}
+                  <td colSpan={cols.length} style={cellStyle}>{tr('Sin filas.', 'No rows.')}</td>
                 </tr>
               ) : (
                 Array.from({ length: displayedRowCount }, (_, index) => {
@@ -136,8 +173,8 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
                     tabIndex={activate ? 0 : undefined}
                   >
                     {cols.map((c) => (
-                      <td key={c.key} style={align(c.numeric, cellStyle)}>
-                        {formatCell(c.values[i], formatOf(c))}
+                      <td key={c.key} style={{ ...align(c.alignRight, cellStyle), ...shadeStyle(tints.get(c.ref)?.fillAt(i)) }}>
+                        {linkFor(c.values[i]) ?? formatCell(c.values[i], formatOf(c), c.ref)}
                       </td>
                     ))}
                   </tr>
@@ -153,6 +190,47 @@ export const TableVisual: React.FC<VisualProps> = ({ visual: first, paging, sele
     </figure>
   );
 };
+
+const EXACT_NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const FRACTIONAL = /[.eE]/;
+
+function isNumericColumn(values: readonly Scalar[]): boolean {
+  const present = values.filter((value) => value !== null && value !== undefined);
+  return present.length > 0
+    && present.every((value) => typeof value === 'number' || (typeof value === 'string' && EXACT_NUMBER.test(value)))
+    && present.some((value) => typeof value === 'number' || FRACTIONAL.test(String(value)));
+}
+
+function fitWholeRows(frame: HTMLElement) {
+  const { scrollTop } = frame;
+  frame.style.maxHeight = '';
+  const available = frame.clientHeight;
+  if (frame.scrollHeight > available) {
+    let bottom = Number(getComputedStyle(frame).paddingTop.replace('px', '')) || 0;
+    for (const part of frame.querySelectorAll<HTMLElement>('caption, thead')) {bottom += part.offsetHeight;}
+    let whole = 0;
+    for (const row of frame.querySelectorAll<HTMLElement>('tbody tr:not([aria-hidden])')) {
+      if (bottom + row.offsetHeight > available) {break;}
+      bottom += row.offsetHeight;
+      whole += 1;
+    }
+    if (whole) {frame.style.maxHeight = `${bottom + frame.offsetHeight - available}px`;}
+  }
+  frame.scrollTop = scrollTop;
+}
+
+function useWholeRows(frame: React.RefObject<HTMLElement | null>, changes: readonly unknown[]) {
+  React.useLayoutEffect(() => {
+    const element = frame.current;
+    if (!element) {return;}
+    fitWholeRows(element);
+    const box = element.parentElement;
+    if (!box || typeof ResizeObserver === 'undefined') {return;}
+    const observer = new ResizeObserver(() => fitWholeRows(element));
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, changes);
+}
 
 const compactLabelStyle: React.CSSProperties = {
   alignItems: 'center',
@@ -205,7 +283,6 @@ const tableStyle: React.CSSProperties = {
   fontVariantNumeric: 'tabular-nums',
   minWidth: '100%',
   tableLayout: 'auto',
-  width: 'max-content',
 };
 
 const captionStyle: React.CSSProperties = {
@@ -224,8 +301,7 @@ const headerCellStyle: React.CSSProperties = {
   lineHeight: 1.2,
   padding: 'clamp(0.28rem, 0.65vw, 0.4rem) clamp(0.35rem, 0.8vw, 0.5rem)',
   textAlign: 'left',
-  verticalAlign: 'middle',
-  whiteSpace: 'nowrap',
+  verticalAlign: 'bottom',
 };
 
 const stickyHeaderStyle: React.CSSProperties = {
@@ -246,7 +322,7 @@ const align = (numeric: boolean, style: React.CSSProperties): React.CSSPropertie
   numeric ? { ...style, textAlign: 'right' } : style
 );
 
-function formatCell(value: Scalar | undefined, fmt?: string | null): string {
+function formatCell(value: Scalar | undefined, fmt?: string | null, ref = ''): string {
   if (value === null || value === undefined) {return '\u2014';}
-  return typeof value === 'number' ? formatScalar(value, undefined, fmt) : String(value);
+  return typeof value === 'number' ? datePartText(ref, value) ?? formatScalar(value, undefined, fmt) : dateText(String(value));
 }

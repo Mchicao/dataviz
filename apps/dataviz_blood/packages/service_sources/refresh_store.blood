@@ -1,0 +1,251 @@
+namespace dv.service_sources
+
+priv const SCHEDULE_COLUMNS: str = "tenant_id,id,project_id,profile_id,expected_source_id,principal_id,generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled,last_success_at,last_success_run_id,last_success_version_id,last_success_rows,last_failure_at,last_failure_code,last_failure_message,created_at"
+priv const RUN_COLUMNS: str = "tenant_id,id,schedule_id,project_id,profile_id,generation,scheduled_for,status,attempt,max_attempts,next_attempt_at,cancel_requested,draft_version_id,source_rows,error_code,error_message,created_at,started_at,finished_at"
+
+pub struct RunFailure {
+    pub code: str
+    pub message: str
+    pub retryable: bool
+    pub now: dv.service_core.Moment
+}
+
+pub struct ClaimedRun {
+    pub run: TabularRefreshRun
+    pub token: str
+}
+
+@derive(Copy, Eq)
+pub struct LeaseState {
+    pub inactive: bool
+    pub expires_at: Option<dv.service_core.Moment>
+}
+
+@derive(Eq)
+pub struct ImportBase {
+    pub version: i64
+    pub checksum: str
+}
+
+pub shareable service TabularRefreshRepository {
+    fn upsert_schedule(schedule: TabularRefreshSchedule) fails { dv.service_core.ServiceError }
+    fn get_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> fails { dv.service_core.ServiceError }
+    fn list_schedules(tenant_id: str, project_id: Option<str>, limit: u64) -> Vec<TabularRefreshSchedule> fails { dv.service_core.ServiceError }
+    fn disable_schedule(tenant_id: str, schedule_id: str, expected_generation: str, new_generation: str) -> bool fails { dv.service_core.ServiceError }
+    fn due_schedules(tenant_id: str, now: dv.service_core.Moment, limit: u64) -> Vec<TabularRefreshSchedule> fails { dv.service_core.ServiceError }
+    fn advance_next_due(tenant_id: str, schedule_id: str, next_due_at: dv.service_core.Moment, expected_generation: str, expected_due_at: dv.service_core.Moment) fails { dv.service_core.ServiceError }
+    fn insert_run(run: TabularRefreshRun) -> InsertRunOutcome fails { dv.service_core.ServiceError }
+    fn get_run(tenant_id: str, run_id: str) -> Option<TabularRefreshRun> fails { dv.service_core.ServiceError }
+    fn list_runs(tenant_id: str, schedule_id: Option<str>, limit: u64) -> Vec<TabularRefreshRun> fails { dv.service_core.ServiceError }
+    fn sweep_stale_runs(tenant_id: str, now: dv.service_core.Moment) -> u64 fails { dv.service_core.ServiceError }
+    fn claim_run(tenant_id: str, now: dv.service_core.Moment, lease_seconds: i64) -> Option<ClaimedRun> fails { dv.service_core.ServiceError }
+    fn lease_state(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, lock: bool) -> LeaseState fails { dv.service_core.ServiceError }
+    fn heartbeat_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, lease_seconds: i64) -> bool fails { dv.service_core.ServiceError }
+    fn complete_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, draft_version_id: str, source_rows: Option<i64>) -> bool fails { dv.service_core.ServiceError }
+    fn fail_run(tenant_id: str, run_id: str, lease_token: str, failure: RunFailure) -> bool fails { dv.service_core.ServiceError }
+    fn cancel_claimed_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment) -> bool fails { dv.service_core.ServiceError }
+    fn cancel_run(tenant_id: str, run_id: str, now: dv.service_core.Moment) -> bool fails { dv.service_core.ServiceError }
+    fn project_head(tenant_id: str, project_id: str) -> Option<ImportBase> fails { dv.service_core.ServiceError }
+    fn import_base(tenant_id: str, project_id: str, idempotency_key: str) -> Option<ImportBase> fails { dv.service_core.ServiceError }
+}
+
+pub layer TabularRefreshRepository.Postgres(pool: sql.pg.Pool): TabularRefreshRepository
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn upsert_schedule(schedule: TabularRefreshSchedule) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { store_schedule(schedule)? }
+    }
+    fn get_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_schedule(tenant_id, schedule_id)? }
+    }
+    fn list_schedules(tenant_id: str, project_id: Option<str>, limit: u64) -> Vec<TabularRefreshSchedule> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_schedules(tenant_id, project_id, limit)? }
+    }
+    fn disable_schedule(tenant_id: str, schedule_id: str, expected_generation: str, new_generation: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { turn_off_schedule(tenant_id, schedule_id, expected_generation, new_generation)? }
+    }
+    fn due_schedules(tenant_id: str, now: dv.service_core.Moment, limit: u64) -> Vec<TabularRefreshSchedule> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_due(tenant_id, now, limit)? }
+    }
+    fn advance_next_due(tenant_id: str, schedule_id: str, next_due_at: dv.service_core.Moment, expected_generation: str, expected_due_at: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { move_due(tenant_id, schedule_id, next_due_at, expected_generation, expected_due_at)? }
+    }
+    fn insert_run(run: TabularRefreshRun) -> InsertRunOutcome fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { store_run(run)? }
+    }
+    fn get_run(tenant_id: str, run_id: str) -> Option<TabularRefreshRun> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_run(tenant_id, run_id)? }
+    }
+    fn list_runs(tenant_id: str, schedule_id: Option<str>, limit: u64) -> Vec<TabularRefreshRun> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_runs(tenant_id, schedule_id, limit)? }
+    }
+    fn sweep_stale_runs(tenant_id: str, now: dv.service_core.Moment) -> u64 fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { sweep_runs(tenant_id, now)? }
+    }
+    fn claim_run(tenant_id: str, now: dv.service_core.Moment, lease_seconds: i64) -> Option<ClaimedRun> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { claim_next(tenant_id, now, lease_seconds)? }
+    }
+    fn lease_state(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, lock: bool) -> LeaseState fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_lease(tenant_id, run_id, lease_token, now, lock)? }
+    }
+    fn heartbeat_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, lease_seconds: i64) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { extend_lease(tenant_id, run_id, lease_token, now, lease_seconds)? }
+    }
+    fn complete_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment, draft_version_id: str, source_rows: Option<i64>) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { finish_run(tenant_id, run_id, lease_token, now, draft_version_id, source_rows)? }
+    }
+    fn fail_run(tenant_id: str, run_id: str, lease_token: str, failure: RunFailure) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { record_failure(tenant_id, run_id, lease_token, failure)? }
+    }
+    fn cancel_claimed_run(tenant_id: str, run_id: str, lease_token: str, now: dv.service_core.Moment) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { cancel_claimed(tenant_id, run_id, lease_token, now)? }
+    }
+    fn cancel_run(tenant_id: str, run_id: str, now: dv.service_core.Moment) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { cancel_pending(tenant_id, run_id, now)? }
+    }
+    fn project_head(tenant_id: str, project_id: str) -> Option<ImportBase> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_head(tenant_id, project_id)? }
+    }
+    fn import_base(tenant_id: str, project_id: str, idempotency_key: str) -> Option<ImportBase> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { read_import_base(tenant_id, project_id, idempotency_key)? }
+    }
+}
+
+priv fn at_param(moment: dv.service_core.Moment) -> sql.Val { dv.store_platform.moment_param(moment.at) }
+
+priv fn optional_at_param(moment: Option<dv.service_core.Moment>) -> sql.Val {
+    let .Some(found) = moment else { return sql.null() }
+    at_param(found)
+}
+
+priv fn optional_int_param(value: Option<i64>) -> sql.Val {
+    let .Some(found) = value else { return sql.null() }
+    sql.int(found)
+}
+
+priv fn bounded_limit(limit: u64, most: u64) -> i64 fails { dv.service_core.ServiceError } {
+    if limit < 1 || limit > most { fail refused("limit must stay within 1..$most") }
+    limit.to_i64()
+}
+
+priv fn store_schedule(schedule: TabularRefreshSchedule) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    schedule.validate()?
+    let _ = dv.store.tenant(schedule.tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        tx.exec(
+            "INSERT INTO tabular_refresh_schedules (tenant_id,id,project_id,profile_id,expected_source_id,principal_id,generation,interval_seconds,missed_run_policy,max_attempts,next_due_at,enabled) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::bigint,$$9::text,$$10::bigint,$$11,$$12::bool) ON CONFLICT (tenant_id,id) DO UPDATE SET project_id=EXCLUDED.project_id, profile_id=EXCLUDED.profile_id, expected_source_id=EXCLUDED.expected_source_id, principal_id=EXCLUDED.principal_id, generation=EXCLUDED.generation, interval_seconds=EXCLUDED.interval_seconds, missed_run_policy=EXCLUDED.missed_run_policy, max_attempts=EXCLUDED.max_attempts, next_due_at=EXCLUDED.next_due_at, enabled=EXCLUDED.enabled",
+            [
+                sql.text(schedule.tenant_id), sql.text(schedule.id), sql.text(schedule.project_id), sql.text(schedule.profile_id),
+                sql.text(schedule.expected_source_id), sql.text(schedule.principal_id), sql.text(schedule.generation), sql.int(schedule.interval_seconds),
+                sql.text(schedule.missed_run_policy.text()), sql.int(schedule.max_attempts), at_param(schedule.next_due_at), sql.bool(schedule.enabled),
+            ],
+        )?
+    })?
+}
+
+priv fn read_schedule(tenant_id: str, schedule_id: str) -> Option<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<TabularRefreshSchedule> {
+        tx.first<TabularRefreshSchedule>("SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(schedule_id)])?
+    })?
+}
+
+priv fn read_schedules(tenant_id: str, project_id: Option<str>, limit: u64) -> Vec<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let most = bounded_limit(limit, 200)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<TabularRefreshSchedule> {
+        if project_id is .Some(project) {
+            tx.all<TabularRefreshSchedule>(
+                "SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY next_due_at, id LIMIT $$3::bigint",
+                [sql.text(tenant_id), sql.text(project), sql.int(most)],
+            )?
+        } else {
+            tx.all<TabularRefreshSchedule>(
+                "SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules WHERE tenant_id=$$1::text ORDER BY next_due_at, id LIMIT $$2::bigint",
+                [sql.text(tenant_id), sql.int(most)],
+            )?
+        }
+    })?
+}
+
+priv fn turn_off_schedule(tenant_id: str, schedule_id: str, expected_generation: str, new_generation: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        tx.exec(
+            "UPDATE tabular_refresh_schedules SET enabled=false, generation=$$1::text WHERE tenant_id=$$2::text AND id=$$3::text AND enabled AND generation=$$4::text",
+            [sql.text(new_generation), sql.text(tenant_id), sql.text(schedule_id), sql.text(expected_generation)],
+        )? == 1
+    })?
+}
+
+priv fn read_due(tenant_id: str, now: dv.service_core.Moment, limit: u64) -> Vec<TabularRefreshSchedule> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let most = bounded_limit(limit, 100)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<TabularRefreshSchedule> {
+        tx.all<TabularRefreshSchedule>(
+            "SELECT $SCHEDULE_COLUMNS FROM tabular_refresh_schedules s WHERE tenant_id=$$1::text AND enabled AND next_due_at<=$$2 AND NOT EXISTS ( SELECT 1 FROM tabular_refresh_runs r WHERE r.tenant_id=s.tenant_id AND r.schedule_id=s.id AND r.status IN ('pending','running')) ORDER BY next_due_at, id LIMIT $$3::bigint FOR UPDATE SKIP LOCKED",
+            [sql.text(tenant_id), at_param(now), sql.int(most)],
+        )?
+    })?
+}
+
+priv fn move_due(tenant_id: str, schedule_id: str, next_due_at: dv.service_core.Moment, expected_generation: str, expected_due_at: dv.service_core.Moment)
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        tx.exec(
+            "UPDATE tabular_refresh_schedules SET next_due_at=$$1 WHERE tenant_id=$$2::text AND id=$$3::text AND enabled AND generation=$$4::text AND next_due_at=$$5",
+            [at_param(next_due_at), sql.text(tenant_id), sql.text(schedule_id), sql.text(expected_generation), at_param(expected_due_at)],
+        )?
+    })?
+}
+
+priv fn read_run(tenant_id: str, run_id: str) -> Option<TabularRefreshRun> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<TabularRefreshRun> {
+        tx.first<TabularRefreshRun>("SELECT $RUN_COLUMNS FROM tabular_refresh_runs WHERE tenant_id=$$1::text AND id=$$2::text", [sql.text(tenant_id), sql.text(run_id)])?
+    })?
+}
+
+priv fn read_runs(tenant_id: str, schedule_id: Option<str>, limit: u64) -> Vec<TabularRefreshRun> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let most = bounded_limit(limit, 200)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<TabularRefreshRun> {
+        if schedule_id is .Some(schedule) {
+            tx.all<TabularRefreshRun>(
+                "SELECT $RUN_COLUMNS FROM tabular_refresh_runs WHERE tenant_id=$$1::text AND schedule_id=$$2::text ORDER BY scheduled_for DESC, id DESC LIMIT $$3::bigint",
+                [sql.text(tenant_id), sql.text(schedule), sql.int(most)],
+            )?
+        } else {
+            tx.all<TabularRefreshRun>(
+                "SELECT $RUN_COLUMNS FROM tabular_refresh_runs WHERE tenant_id=$$1::text ORDER BY scheduled_for DESC, id DESC LIMIT $$2::bigint",
+                [sql.text(tenant_id), sql.int(most)],
+            )?
+        }
+    })?
+}
+
+@derive(sql.Row)
+priv struct HeadRow {
+    version_number: i64
+    checksum: str
+}
+
+@derive(sql.Row)
+priv struct BaseRow {
+    base_version: i64
+    base_checksum: str
+}
+
+priv fn read_head(tenant_id: str, project_id: str) -> Option<ImportBase> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<HeadRow> {
+        tx.first<HeadRow>(
+            "SELECT version_number, checksum FROM versions WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY version_number DESC LIMIT 1",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+    let .Some(row) = found else { return .None }
+    .Some(ImportBase { version: row.version_number, checksum: row.checksum.clone() })
+}
+
+priv fn read_import_base(tenant_id: str, project_id: str, idempotency_key: str) -> Option<ImportBase> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<BaseRow> {
+        tx.first<BaseRow>(
+            "SELECT base_version, base_checksum FROM authoring_mutations WHERE tenant_id=$$1::text AND project_id=$$2::text AND idempotency_key=$$3::text",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(idempotency_key)],
+        )?
+    })?
+    let .Some(row) = found else { return read_head(tenant_id, project_id)? }
+    .Some(ImportBase { version: row.base_version, checksum: row.base_checksum.clone() })
+}

@@ -1,0 +1,157 @@
+namespace dv.hyper_boundary
+
+priv const ENTER_DATA: str = r##"let
+    Source = Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText("i45WsjQwMDe0tDQyNTE3MbC0NFLSUXo5e5VSrE60ki4WucQYpSSl2FgA", BinaryEncoding.Base64), Compression.Deflate)), let cellType = ((type nullable text) meta [Serialized.Text = true]) in type table [#"Order ID" = cellType, #"Label" = cellType]),
+    #"Changed Type" = Table.TransformColumnTypes(Source, {{"Order ID", Int64.Type}, {"Label", type text}})
+in
+    #"Changed Type""##
+
+test "embedded Enter Data from service Power Query round trips exactly" {
+    let expected = "{\"protocol\":\"dataviz.embedded-m.v1\",\"status\":\"ok\",\"table\":{\"columns\":[\"Order ID\",\"Label\"],\"types\":[\"int64\",\"text\"],\"rows\":[[9007199254740992,\"雪\"],[-9007199254740992,\"a\\\"b\"]]}}\n"
+    assert respond(ENTER_DATA).to_str()? == expected
+    let t = decode(ENTER_DATA)?
+    assert t.row_count() == 2
+    assert render(t, expected.len())?.to_str()? == expected
+    assert (try render(t, expected.len() - 1)) is .Err(.Budget)
+}
+
+test "document syntax, scope and schema validation" {
+    let input = r##"let /* header */ α = {{1,"x"},{2,null}}, T = #table({"A","B"},α) in Table.TransformColumnTypes(T, {{"A",Int64.Type},{"B",type text}},"en-US")"##
+    let table = decode(input)?
+    assert table.types == [ColumnType.Int64, ColumnType.Text]
+    assert table.rows[1][1].is_null()
+    assert decode("//Hi\u{2029}#table(type table [A=nullable logical],{{null},{true}})")?.row_count() == 2
+    for item in [
+        "let x = 1 in #table({}, {})", "let Binary.FromText = 1 in Binary.FromText",
+        "let x = 1, y = 2 in #table({\"a\"},{{x}})", "#table(type table [A=text],{{null}})",
+        "#table({\"x\"},{{1.5}})", "#table({\"x\"},{{9007199254740993}})",
+        "#table({}, {}) true", "File.Contents(\"x\")", "type text meta [Serialized.Text=false]",
+        "Table.TransformColumnTypes(#table({\"a\"},{}),{{\"a\",type text},{\"a\",type logical}})",
+        "let t = 1 in t(1)", "let x = \"#(lf)\" in x"
+    ] { assert (try decode(item)) is .Err(.Unsupported) }
+    for item in [
+        "/*", "let", "let x = 1, x = 2 in x", "#table({\"a\",\"a\"}, {})",
+        "#table(type table [x=text, x=text],{})", "#table({\"a\"},{{}})",
+        "Table.TransformColumnTypes(#table({\"a\"},{}),{{\"b\",type text}})",
+        "Binary.FromText(\"ab==\")", "Binary.FromText(\"YQ\")"
+    ] { assert (try decode(item)) is .Err(.Invalid) }
+}
+
+test "JSON records distinguish missing and explicit null" {
+    let expression = r#"Table.FromRecords(Json.Document("[{""B"":true,""A"":1},{""A"":null}]"),{"A","B"},MissingField.UseNull)"#
+    let t = decode(expression)?
+    assert t.rows[0][0].as_i64() == Option.Some(1i64)
+    assert t.rows[0][1] is .Bool(true)
+    assert t.rows[1][0].is_null() && t.rows[1][1].is_null()
+    assert (try decode(expression.replace("UseNull", "Error"))) is .Err(.Invalid)
+    assert (try decode(expression.replace("\"B\"}", "\"C\"}"))) is .Err(.Unsupported)
+    assert (try decode(expression.replace("\"\"B\"\"", "\"\"A\"\""))) is .Err(.Unsupported)
+    for n in ["-0", "1e0", "1.0", "9007199254740993"] {
+        assert (try decode(expression.replace(":1}", ":$n}"))) is .Err(.Unsupported)
+    }
+    assert (try decode(expression.replace(":1}", ":1e309}"))) is .Err(.Invalid)
+    assert (try decode(expression.replace(":1}", ":\"\"\\ud800\"\"}"))) is .Err(.Invalid)
+}
+
+test "text conversion requires canonical exact integers" {
+    for s in ["-0", "00", "+1", "1.", "1e3", " 1", "-9007199254740993", ""] {
+        let expr = "Table.TransformColumnTypes(#table({\"A\"}, {{\"$s\"}}), {{\"A\", Int64.Type}})"
+        assert (try decode(expr)) is .Err(.Unsupported)
+    }
+}
+
+priv fn packed(data: [u8], algo: str) -> str {
+    let encoded = std.enc.base64_str(data, .Standard)
+    "Table.FromRows(Json.Document(Binary.Decompress(Binary.FromText(\"$encoded\"), Compression.$algo)), {\"A\"})"
+}
+
+test "single gzip and deflate members only" {
+    let gzip = std.compress.gzip.compress("[[true]]")
+    let raw = std.compress.deflate.deflate("[[true]]")
+    assert decode(packed(gzip, "GZip"))?.row_count() == 1
+    assert decode(packed(raw, "Deflate"))?.row_count() == 1
+    gzip.push(42)
+    raw.push(42)
+    assert (try decode(packed(gzip, "GZip"))) is .Err(.Unsupported)
+    assert (try decode(packed(raw, "Deflate"))) is .Err(.Unsupported)
+    gzip[0] = 1
+    assert (try decode(packed(gzip, "GZip"))) is .Err(.Invalid)
+    let b = Budget { decompressed: MAX_DECOMPRESSED_BYTES - 1 }
+    assert (try decompress(raw, false, mut b)) is .Err(.Budget)
+}
+
+test "expression and evaluation budgets" {
+    let s = "#table({}, {})"
+    for _ in 0..65 { s = "($s)" }
+    assert (try decode(s)) is .Err(.Budget)
+    let b = Budget { operations: MAX_WORK, materialized: MAX_MATERIALIZED_BYTES }
+    assert (try charge_work(mut b, 1)) is .Err(.Budget)
+    assert (try charge_bytes(mut b, 1)) is .Err(.Budget)
+    assert (try reserve_schema(mut b, 2049)) is .Err(.Budget)
+    assert (try reserve_cells(mut b, 1000001, 1)) is .Err(.Budget)
+    let invalid: Vec<u8> = [255]
+    assert respond(invalid).to_str()? == "{\"protocol\":\"dataviz.embedded-m.v1\",\"status\":\"invalid\"}\n"
+}
+
+priv fn json_outcome(text: str) -> str {
+    let quoted = text.replace("\"", "\"\"")
+    match (try decode("Table.FromRows(Json.Document(\"$quoted\"), {\"A\"})")) {
+        .Ok(_) => "ok"
+        .Err(problem) => problem.code()
+    }
+}
+
+test "JSON failures are reported in document order" {
+    assert json_outcome(" [ [ 1 ] , [ -9007199254740992 ] ] ") == "ok"
+    assert json_outcome("[[1.5], }") == "unsupported"
+    assert json_outcome("[[1.], }") == "invalid"
+    assert json_outcome("[}, [1.5]") == "invalid"
+    assert json_outcome(r#"[{"a":1,"a":2}, }"#) == "unsupported"
+    assert json_outcome(r#"[{"a":1,"a" 2}]"#) == "unsupported"
+    assert json_outcome(r#"[{"a":1,}]"#) == "invalid"
+    assert json_outcome("[[1],]") == "invalid"
+    assert json_outcome("[[1] [2]]") == "invalid"
+    assert json_outcome("[[1]] x") == "invalid"
+    for text in ["", "[", "[\"a", "[\"a\\\"]", "[01]", "[-]", "[1e]", "[+1]", "[.5]", "[nulL]", "[1e400]", "[\"\t\"]"] { assert json_outcome(text) == "invalid" }
+    for text in ["[[-0]]", "[[0e999999999999]]", "[[1e-999]]", "[[18446744073709551616]]", "[[-9223372036854775809]]", "[[9007199254740993]]", "[1.5x"] { assert json_outcome(text) == "unsupported" }
+}
+
+priv fn nested(open: str, close: str, count: u64) -> str {
+    let text = ""
+    for _ in 0..count { text.push(open) }
+    for _ in 0..count { text.push(close) }
+    text
+}
+
+test "JSON depth is a budget even when the document is cut short" {
+    assert json_outcome("[${nested("[", "]", 64)}]") == "unsupported"
+    assert json_outcome("[${nested("[", "]", 65)}]") == "budget"
+    assert json_outcome(nested("[", "", 100000)) == "budget"
+    assert json_outcome(nested("[", "", 60)) == "invalid"
+    assert (try decode(nested("{", "", 100000))) is .Err(.Budget)
+}
+
+priv fn named(plain: Vec<u8>, size: u64) -> Vec<u8> {
+    let bytes = plain[0..3].to_vec()
+    bytes.push(8)
+    for i in 4..10 { bytes.push(plain[i]) }
+    for _ in 0..size { bytes.push(97) }
+    bytes.push(0)
+    for i in 10..plain.len() { bytes.push(plain[i]) }
+    bytes
+}
+
+test "gzip headers follow the format" {
+    let plain = std.compress.gzip.compress("[[true]]")
+    assert plain[3] == 0
+    assert decode(packed(named(plain, 65535), "GZip"))?.row_count() == 1
+    assert (try decode(packed(named(plain, 65536), "GZip"))) is .Err(.Invalid)
+    for cut in 0..plain.len() { assert (try decode(packed(plain[0..cut], "GZip"))) is .Err(.Invalid) }
+    let raw = std.compress.deflate.deflate("[[true]]")
+    for cut in 0..raw.len() { assert (try decode(packed(raw[0..cut], "Deflate"))) is .Err(.Invalid) }
+}
+
+test "text is escaped like serde_json" {
+    let table = Table { columns: ["\u{1}\u{8}\u{c}\n\r\t\"\\/\u{7f}\u{2028}é"], types: [.Any], rows: [] }
+    assert render(table, 1000)?.to_str()? == "{\"protocol\":\"dataviz.embedded-m.v1\",\"status\":\"ok\",\"table\":{\"columns\":[\"\\u0001\\b\\f\\n\\r\\t\\\"\\\\/\u{7f}\u{2028}é\"],\"types\":[\"any\"],\"rows\":[]}}\n"
+}

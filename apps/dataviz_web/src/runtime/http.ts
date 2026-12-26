@@ -1,12 +1,14 @@
 import * as Effect from 'effect/Effect';
 import * as Data from 'effect/Data';
 import { validateLegacyAuthTarget } from '../security/apiOrigin';
+import { errorDetailOf } from '../errorDetail';
 
 export interface RuntimeResponse {
   readonly ok: boolean;
   readonly status: number;
   readonly statusText: string;
   readonly json: () => Promise<unknown>;
+  readonly blob?: () => Promise<Blob>;
 }
 
 export interface RuntimeFetchInit {
@@ -22,12 +24,15 @@ export type RuntimeFetch = (input: string, init: RuntimeFetchInit) => Promise<Ru
 export class HttpRequestError extends Data.TaggedError('HttpRequestError')<{
   readonly cause?: unknown;
   readonly endpoint: string;
+  readonly errorCode?: string;
+  readonly errorDetail?: string;
   readonly kind: 'config' | 'network' | 'aborted' | 'http' | 'response';
   readonly message: string;
   readonly status?: number;
 }> {}
 
 export interface RequestJsonOptions {
+  readonly responseType?: 'blob';
   readonly endpoint: string;
   readonly trustedApiBaseUrl?: string;
   readonly method?: string;
@@ -58,6 +63,20 @@ function resolveFetchImpl(provided: RuntimeFetch | undefined, endpoint: string) 
 function isAbortError(cause: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) {return true;}
   return cause instanceof Error && cause.name === 'AbortError';
+}
+
+async function responseError(response: RuntimeResponse): Promise<{ errorCode?: string; errorDetail?: string }> {
+  if (response.status < 400 || response.status >= 500) {return {};}
+  try {
+    const body = await response.json();
+    const code = body && typeof body === 'object' && 'error' in body ? body.error : undefined;
+    return {
+      errorCode: typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined,
+      errorDetail: errorDetailOf(body),
+    };
+  } catch {
+    return {};
+  }
 }
 
 function describeCause(cause: unknown): string {
@@ -151,6 +170,7 @@ export const requestJsonEffect = Effect.fn('DataViz.requestJson')((options: Requ
               : String(response.status);
             throw new HttpRequestError({
               endpoint: options.endpoint,
+              ...await responseError(response),
               kind: 'http',
               message: `request failed: ${label}`,
               status: response.status,
@@ -158,7 +178,7 @@ export const requestJsonEffect = Effect.fn('DataViz.requestJson')((options: Requ
           }
 
           try {
-            const body = await response.json();
+            const body = options.responseType === 'blob' ? await response.blob?.() : await response.json();
             composed.signal.throwIfAborted();
             return body;
           } catch (error) {
@@ -167,7 +187,7 @@ export const requestJsonEffect = Effect.fn('DataViz.requestJson')((options: Requ
               kind: aborted ? 'aborted' : 'response',
               message: aborted
                 ? 'request aborted'
-                : `response is not valid JSON: ${describeCause(error)}`,
+                : options.responseType === 'blob' ? 'invalid image response' : `response is not valid JSON: ${describeCause(error)}`,
               endpoint: options.endpoint,
               cause: error,
             });

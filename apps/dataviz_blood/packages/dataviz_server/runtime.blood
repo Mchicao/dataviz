@@ -1,0 +1,163 @@
+namespace dv.dataviz_server
+
+priv fn unavailable_reason(problem: dv.service_core.ServiceError) -> Option<str> {
+    match problem.code {
+        "RUNTIME_NOT_MATERIALIZED" => .Some("external_datasource_requires_connector"),
+        "UNSUPPORTED_QUERY" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" => .Some("query_unavailable"),
+        "DATA_ROLE_REQUIRED" => .Some("data_role_required"),
+        _ => .None,
+    }
+}
+
+priv bundle VisualHost = { dv.service_query.VisualQueryRunner, dv.service_query.ForecastRunner, std.Log, std.sys.Clock }
+
+priv fn prefix_record(prefix: std.json.Value, key: str) -> dv.service_http.Record {
+    let out = dv.service_http.Record.new()
+    if prefix.get_view(key) is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { out.put(keys.get(i), values.get(i).clone()) }
+    }
+    out
+}
+
+priv fn materialize_page(plan: dv.service_query.RenderPlan, model: dv.service_query.SemanticModel, principal: Option<dv.service_core.Principal>, names: Option<Vec<str>>, anchor: std.time.Date) -> std.json.Value needs { VisualHost } fails { dv.service_core.ServiceError } {
+    dv.service_query.validate_runtime_rls_identity(plan, model, principal)?
+    let options = dv.service_query.MaterializationOptions.new()
+    options.reuse_query_results = true
+    options.anchor = .Some(anchor)
+    options.visual_names = names.clone()
+    let (prefix, resume) = dv.service_query.materialize_runtime_prefix(plan, model, principal, options, |problem: dv.service_core.ServiceError| -> bool { unavailable_reason(problem).is_some() }) catch {
+        problem => if unavailable_reason(problem).is_some() { (std.json.Value.Null, 0u64) } else { fail problem.clone() }
+    }
+    if !prefix.is_null() && resume == plan.visuals.len() { return prefix }
+    let out = record_of([("schema_version", dv.service_http.string("2.0.0"))])
+    let visuals = prefix_record(prefix, "visuals")
+    let forecasts = prefix_record(prefix, "forecast_models")
+    let limited = items(prefix, "row_limited")
+    let as_of = field(prefix, "as_of")
+    for i in resume..plan.visuals.len() {
+        let visual = plan.visuals[i].clone()
+        if names is .Some(selected) && !selected.contains(visual.name) { continue }
+        let single = dv.service_query.RenderPlan { visuals: [visual.clone()] }
+        match (try dv.service_query.materialize_runtime_results(single, model, principal, options)) {
+            .Ok(value) => {
+                visuals.put(visual.name, field(field(value, "visuals"), visual.name))
+                let forecast = field(field(value, "forecast_models"), visual.name)
+                if !forecast.is_null() { forecasts.put(visual.name, forecast) }
+                if !field(value, "as_of").is_null() { as_of = field(value, "as_of") }
+                limited.append_move(items(value, "row_limited"))
+            }
+            .Err(problem) => {
+                let reason = unavailable_reason(problem) ?? fail problem.clone()
+                visuals.put(visual.name, record_of([("status", dv.service_http.string("data_unavailable")), ("reason", dv.service_http.string(reason))]).finish())
+            }
+        }
+    }
+    out.put("visuals", visuals.finish())
+    out.put("forecast_models", forecasts.finish())
+    if !as_of.is_null() { out.put("as_of", as_of) }
+    if !limited.is_empty() { out.put("row_limited", dv.service_http.list_value(limited)) }
+    out.finish()
+}
+
+priv fn refresh_page(runtime: Runtime, pool: sql.pg.Pool, d: Delivery, plan: dv.service_query.RenderPlan, model: dv.service_query.SemanticModel, names: Option<Vec<str>>, anchor: std.time.Date) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.lifecycle_lease(runtime.lifecycle, d.principal.tenant_id)?
+    let tenant = lease.tenant()
+    let config = query_config(runtime)
+    let result = provide { LeasedReads(pool, runtime.options, tenant), dv.service_query.VisualQueryRunner.Published(config, d.principal, d.version, d.token) } {
+        try materialize_page(plan, model, .Some(d.principal.clone()), names, anchor)
+    }
+    if result is .Err(problem) {
+        dv.store_platform.LifecycleLease.release(move lease)
+        fail problem.clone()
+    }
+    dv.store_platform.finish_lease(runtime.lifecycle, move lease, false)?
+    result?
+}
+
+priv fn page_of(visual: std.json.Value) -> str {
+    let name = text(visual, "page")
+    if name.is_empty() { "Overview" } else { name }
+}
+
+priv fn runtime_payload(runtime: Runtime, pool: sql.pg.Pool, t: str, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let revision = ensure_access(t, v, p)?
+    let select = first || page_id.is_some()
+    if !select { return row_payload(runtime, pool, v, p, page_id, first, token, dv.store_authoring.runtime_row(t, v)?)? }
+    let page = page_row(t, v, page_id, revision)?
+    defer std.sync.Shared.release(move page)
+    let payload: Result<std.json.Value, dv.service_core.ServiceError> = page.with { row => try row_payload(runtime, pool, v, p, page_id, first, token, row) }
+    payload?
+}
+
+priv fn page_entry(version: str, page_id: Option<str>) -> str {
+    if page_id is .Some(id) { "${version.len()}:$version:$id" } else { "${version.len()}:$version" }
+}
+
+priv fn page_row(t: str, v: str, page_id: Option<str>, known: str) -> std.sync.Shared<dv.store_authoring.RuntimeRow> needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    let key = page_entry(v, page_id)
+    match move VersionCache.page(t, key, known) {
+        .Some(found) => return move found
+        .None => ()
+    }
+    let row = dv.store_authoring.runtime_page_row(t, v, page_id)?
+    let revision = row.version.runtime_revision.clone()
+    VersionCache.keep_page(t, key, revision, move row)
+}
+
+priv fn row_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, row: dv.store_authoring.RuntimeRow) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let model = version_model(p, v, row.version)?
+    defer std.sync.Shared.release(move model)
+    let payload: Result<std.json.Value, dv.service_core.ServiceError> = model.with { held => try held_payload(runtime, pool, v, p, page_id, first, token, row, held) }
+    payload?
+}
+
+priv fn held_payload(runtime: Runtime, pool: sql.pg.Pool, v: str, p: dv.service_core.Principal, page_id: Option<str>, first: bool, token: Option<str>, row: dv.store_authoring.RuntimeRow, version: VersionModel) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let select = first || page_id.is_some()
+    let held = delivery(p, v, row.version.runtime_revision, version)?
+    if token is .Some(given) && (!select || given != held.token) { fail changed() }
+    if row.render_plan.is_none() && row.runtime_results.is_none() {
+        validate_delivery(held, version)?
+        return record_of([("plan", .Null), ("results", .Null)]).finish()
+    }
+    let anchor = today()
+    let recompute = row.runtime_results.is_none()
+    let results = row.runtime_results.clone() ?? .Null
+    let as_of = field(results, "as_of")
+    if !as_of.is_null() && as_of.as_str() != .Some(std.time.format_date(anchor)) { recompute = true }
+    let model = version.queryable()?
+    let refresh = version.authored.is_some() && (!model.rls_intents.is_empty() || recompute)
+    let raw = row.render_plan.clone() ?? .Null
+    let page = page_id.clone()
+    let names: Option<Vec<str>> = .None
+    if refresh || select && !raw.is_null() {
+        let plan = dv.service_query.RenderPlan.from_value(raw) catch { _ => fail dv.store_platform.runtime_materialization("Runtime requires a valid render plan.") }
+        if select {
+            if version.authored.is_some() { dv.service_query.validate_runtime_rls_identity(plan, model, .Some(p.clone()))? }
+            let visuals = items(raw, "visuals")
+            if first && !visuals.is_empty() { page = .Some(page_of(visuals[0])) }
+            if page is .Some(id) {
+                let selected: Vec<str> = []
+                for visual in visuals {
+                    if page_of(visual) == id { selected.push(text(visual, "name")) }
+                }
+                if selected.is_empty() { fail dv.service_core.ServiceError.not_found("Runtime page", id) }
+                names = .Some(selected)
+            }
+        }
+        if refresh { results = refresh_page(runtime, pool, held, plan, model, names, anchor)? }
+    } else if page is .Some(id) { fail dv.service_core.ServiceError.not_found("Runtime page", id) }
+    validate_delivery(held, version)?
+    let payload = dv.service_http.Record.new()
+    payload.put("plan", dv.store_authoring.viewer_plan(raw, row.version.presentation_ir, row.version.interaction_ir))
+    payload.put("credential_scan", row.credential_scan.clone() ?? .Null)
+    if names.is_some() {
+        payload.put("page_id", optional_text(page))
+        payload.put("materialization_token", dv.service_http.string(held.token))
+    }
+    if recompute {
+        if results.is_null() { fail dv.store_platform.runtime_materialization("Runtime results are pending; canonical model is unavailable.") }
+        payload.put("runtime_state", dv.service_http.string(if refresh { "recomputed" } else { "stale" }))
+    }
+    payload.put("results", results)
+    payload.finish()
+}

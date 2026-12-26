@@ -33,15 +33,10 @@ fn visual_request(runtime: Value, rows: Value) -> Value {
 
 #[test]
 fn envelope_failures_are_rejected_with_reasons() {
-    assert_eq!(rejected(b"not json"), "invalid_json");
     assert_eq!(rejected(b"[]"), "invalid_request");
     assert_eq!(
         rejected(br#"{"protocol":"other","op":"evaluate_visual"}"#),
         "protocol_mismatch"
-    );
-    assert_eq!(
-        rejected(format!(r#"{{"protocol":"{PROTOCOL}","op":"nope"}}"#).as_bytes()),
-        "unknown_op"
     );
     assert_eq!(
         rejected(

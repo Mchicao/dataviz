@@ -1,0 +1,164 @@
+namespace dv.dataviz_mcp_check
+
+priv const UPSTREAM_WORKERS: u64 = 4
+
+@derive(Copy)
+pub enum Case {
+    Continuations
+    Identity
+    Bounded
+    Limits
+    Unreachable
+    Wide
+    Idle
+    Forms
+    Streams
+    Departures
+    Stopping
+}
+
+priv struct Setup {
+    case: Case
+    title: str
+    mode: dv.dataviz_mcp.ToolsMode
+    origins: Vec<str>
+    timeout_ms: u64
+    body_bytes: u64
+    requests: u64
+}
+
+priv fn setup(case: Case, title: str) -> Setup {
+    Setup { case, title: title.clone(), mode: .Compact, origins: [], timeout_ms: 5000, body_bytes: 1048576, requests: 32 }
+}
+
+priv fn setups() -> Vec<Setup> {
+    let paging = setup(.Continuations, "continuations recheck the head, the authorization and the output")
+    paging.mode = .Adaptive
+    let identity = setup(.Identity, "each request carries its own identity and exact numbers")
+    identity.mode = .Full
+    identity.origins = ["http://127.0.0.1:3000"]
+    let bounded = setup(.Bounded, "redirects, large answers and slow answers are refused")
+    bounded.timeout_ms = 500
+    let limits_case = setup(.Limits, "origins, bodies and concurrent requests are limited")
+    limits_case.timeout_ms = 2000
+    limits_case.body_bytes = 2048
+    limits_case.requests = 1
+    let down = setup(.Unreachable, "an unreachable backend fails closed")
+    down.timeout_ms = 500
+    down.requests = 8
+    let wide = setup(.Wide, "a backend that only has an IPv6 address is reached")
+    wide.mode = .Full
+    wide.origins = ["http://127.0.0.1:3000"]
+    let idle = setup(.Idle, "idle connections are limited before their headers arrive")
+    idle.timeout_ms = 2000
+    idle.body_bytes = 2048
+    idle.requests = 1
+    let forms = setup(.Forms, "HTTP/1 requests are read like the Rust server")
+    let streams = setup(.Streams, "HTTP/2 streams run together under the same rules")
+    streams.body_bytes = 1048576
+    let departures = setup(.Departures, "a client that leaves cancels its request")
+    departures.requests = 1
+    let stopping = setup(.Stopping, "a stopping server finishes what is running")
+    [paging, identity, bounded, limits_case, down, wide, idle, forms, streams, departures, stopping]
+}
+
+priv fn config_for(one: Setup, upstream_port: u16) -> dv.dataviz_mcp.HttpServerConfig fails { Failed } {
+    let target: u16 = if one.case is .Unreachable { 1 } else { upstream_port }
+    let config = dv.dataviz_mcp.http_server_config(dv.dataviz_mcp.HttpServerValues {
+        service_url: if one.case is .Wide { "http://[::1]:$target" } else { "http://127.0.0.1:$target" },
+        bind_addr: "127.0.0.1:0",
+        allow_non_loopback: false,
+        path: "/mcp",
+        allowed_hosts: ["127.0.0.1"],
+        allowed_origins: one.origins.clone(),
+        timeout_ms: one.timeout_ms,
+        max_upstream_bytes: 256000,
+        max_request_body_bytes: one.body_bytes,
+        max_concurrent_requests: one.requests,
+    }) catch { problem => fail Failed { what: problem.message.clone() } }
+    config.tools_mode = one.mode.clone()
+    config
+}
+
+priv fn play(case: Case, port: u16, load: dv.dataviz_mcp.Load) needs { Wires, Ledger, std.tasks.Tasks } fails { Failed } {
+    match case {
+        .Continuations => continuations(port)?,
+        .Identity => per_request_identity(port)?,
+        .Bounded => bounded_backend(port)?,
+        .Limits => limits(port)?,
+        .Unreachable => unreachable(port)?,
+        .Wide => per_request_identity(port)?,
+        .Idle => idle_connections(port)?,
+        .Forms => http1_forms(port)?,
+        .Streams => http2_streams(port)?,
+        .Departures => departures(port)?,
+        .Stopping => stopping(port, load)?,
+    }
+}
+
+priv fn serve_and_play(one: Setup, config: dv.dataviz_mcp.HttpServerConfig, listener: std.os.Fd, port: u16)
+    needs { dv.dataviz_mcp.Machine, Ledger } fails { Failed } {
+    let load = dv.dataviz_mcp.Load.new()
+    provide { http.DnsLookup, dv.service_connectors.DualStack, http.Client.Reactor(dv.dataviz_mcp.client_settings(config.service_url)) } {
+        provide { dv.dataviz_mcp.HttpBackend(config.service_url, config.timeout_ms, config.max_upstream_bytes) } {
+            scope {
+                let serving = fork { dv.dataviz_mcp.serve_http(dv.dataviz_mcp.http_server(config), listener, load) }
+                let outcome = try play(one.case, port, load)
+                load.request_stop()
+                serving.join_ok()
+                outcome?
+            }
+        }
+    }
+}
+
+priv fn port_of(listener: std.os.Fd) -> u16 needs { std.sys.Net } fails { Failed } {
+    std.sys.Net.local_port(listener) catch { problem => fail Failed { what: "port: $problem" } }
+}
+
+priv fn run_setup(one: Setup, upstream_port: u16) needs { dv.dataviz_mcp.Machine, Ledger } fails { Failed } {
+    let config = config_for(one, upstream_port)?
+    let listener = dv.dataviz_mcp.open_listener(config) catch { problem => fail Failed { what: problem.reason.clone() } }
+    defer std.sys.Net.close_quiet(move listener)
+    serve_and_play(one, config, listener, port_of(listener)?)?
+}
+
+priv fn run_case(one: Setup) needs { dv.dataviz_mcp.Machine } fails { Failed } {
+    let address: std.sys.SocketAddr = if one.case is .Wide { .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 } } else { std.sys.SocketAddr.localhost(0) }
+    let upstream = std.sys.Net.listen(address, std.sys.ListenOptions {}) catch { problem => fail Failed { what: "listen: $problem" } }
+    defer std.sys.Net.close_quiet(move upstream)
+    if (try std.sys.Net.set_nonblocking(upstream, true)) is .Err(_) { fail Failed { what: "the fake backend cannot listen" } }
+    let port = port_of(upstream)?
+    provide { Ledger.Memory } {
+        scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..UPSTREAM_WORKERS { workers.push_linear(fork { run_upstream(upstream) }) }
+            let outcome = try run_setup(one, port)
+            Ledger.stop()
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move task => task.join_ok() }
+            outcome?
+        }
+    }
+}
+
+priv fn run_all() -> u8 needs { dv.dataviz_mcp.Machine, std.sys.Stdio } {
+    let passed: u64 = 0
+    let total: u64 = 0
+    for one in setups() {
+        total += 1
+        match (try run_case(one)) {
+            .Ok(_) => {
+                passed += 1
+                std.sys.Stdio.eprintln("ok ${one.title}")
+            }
+            .Err(problem) => std.sys.Stdio.eprintln("FAILED ${one.title}: ${problem.what}"),
+        }
+    }
+    std.sys.Stdio.eprintln("dataviz mcp checks: $passed of $total scenarios passed")
+    if passed == total { 0 } else { 1 }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { std.tasks.PoolTasks } { run_all() }
+}

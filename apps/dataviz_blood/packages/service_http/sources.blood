@@ -1,0 +1,175 @@
+namespace dv.service_http
+
+priv const REFRESH_SCHEDULE: str = "INVALID_REFRESH_SCHEDULE"
+priv const SECRET: str = "INVALID_CONNECTOR_CREDENTIAL"
+priv const DATASET: str = "INVALID_REFRESH_SCHEDULE_REQUEST"
+priv const CREDENTIALS_PROTOCOL: str = "dataviz.service_connector_credentials.v1"
+
+pub fn Context.may_import(context: Context) needs { std.sys.Clock, AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    if std.tasks.scope_cancelled() || context.p.expires_at.ns <= std.time.wall_ns() { fail dv.service_core.ServiceError.access_denied() }
+    context.p.authorize([.Write], context.p.tenant_id)?
+    context.authorize(.Author)?
+    context.authorize(.Write)?
+    if context.endpoint == Endpoint.DataSourceLoad || context.endpoint == Endpoint.Csv && context.id("operation") == "bind" {
+        context.authorize(.ManageConnections)?
+    }
+}
+
+priv fn schedule_valid(data: std.json.Value) -> bool {
+    let due = member(data, "next_due_at")
+    let due_valid = due.is_null() || due.as_str() is .Some(text) && parse_rfc3339(text).is_some()
+    bounded(whole(member(data, "interval_seconds")), 60, 604800).is_some() && (!has(data, "enabled") || member(data, "enabled").is_bool())
+        && due_valid
+}
+
+priv fn validate_secret(input: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let request = Record.new()
+    request.put("protocol", string(CREDENTIALS_PROTOCOL))
+    request.put("op", string("validate_secret"))
+    request.put("payload", input.clone())
+    let bytes = render_json(request.finish(), .None) catch { _ => fail invalid(SECRET) }
+    let answer = parse_json(dv.service_connector_credentials.run(bytes.view_of()).view_of(), SECRET)?
+    let result = member(answer, "result")
+    if !same_text(answer, "status", "ok") || !result.is_object() { fail invalid(SECRET) }
+    without_members(result, ["hostname"])
+}
+
+pub fn Context.owned(context: Context, value: std.json.Value) -> bool {
+    same_text(value, "project_id", context.project()) && (!has(value, "tenant_id") || same_text(value, "tenant_id", context.p.tenant_id))
+}
+
+pub fn Context.all_owned(context: Context, items: Vec<std.json.Value>) -> bool { !items.any({ item => !context.owned(item) }) }
+
+pub fn Context.sources(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    match context.endpoint {
+        .Schedules | .Schedule => context.refresh()?,
+        .Credentials | .Credential => context.credentials()?,
+        .DatasetSchedules | .DatasetCancel | .DatasetRuns => context.dataset_refresh()?,
+        .Tabular => context.tabular_sources()?,
+        _ => context.tabular_import()?,
+    }
+}
+
+pub fn Context.refresh(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let write = context.is("POST")
+    if write { context.scope([.Write])? } else { context.scope([.Read])? }
+    if !RefreshScheduleDirectory.wired() { fail unavailable("REFRESH_UNAVAILABLE") }
+    if write {
+        let data = context.json(REFRESH_SCHEDULE)?
+        if !fields(data, ["version_id", "source_id", "interval_seconds", "enabled", "next_due_at"])
+            || !is_text(member(data, "version_id"), 1, 200) || !is_text(member(data, "source_id"), 1, 200) || !schedule_valid(data) {
+            fail invalid(REFRESH_SCHEDULE)
+        }
+        data = with_default(data, "enabled", flag(true))
+        return reply(201, RefreshScheduleDirectory.save(context.p, context.project(), data)?)?
+    }
+    context.authorize(.Read)?
+    if context.endpoint == Endpoint.Schedule {
+        let .Some(item) = RefreshScheduleDirectory.get(context.p.tenant_id, context.id("schedule_id"))? else { fail error(404, "RESOURCE_NOT_FOUND") }
+        if !context.owned(item) { fail error(404, "RESOURCE_NOT_FOUND") }
+        return ok(item)?
+    }
+    let schedules = RefreshScheduleDirectory.list(context.p.tenant_id, context.project())?
+    if !context.all_owned(schedules) { fail denied() }
+    ok(single("schedules", list_value(schedules)))?
+}
+
+pub fn Context.is_safe_credential(context: Context, item: std.json.Value, source: str) -> bool {
+    let allowed: Vec<str> = [
+        "tenant_id", "project_id", "source_id", "key_id", "created_by", "created_at", "updated_at", "binding_generation",
+    ]
+    context.owned(item) && fields(item, allowed) && (source.is_empty() || same_text(item, "source_id", source))
+}
+
+pub fn Context.credentials(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if context.is("POST") || context.is("DELETE") { context.scope([.Write])? } else { context.scope([.Read])? }
+    if !ConnectorCredentialService.wired() { fail unavailable("CONNECTOR_CREDENTIALS_UNAVAILABLE") }
+    context.authorize(.ManageConnections)?
+    let tenant = context.p.tenant_id.clone()
+    let project = context.project()
+    let source = context.id("source_id")
+    if context.endpoint == Endpoint.Credentials {
+        let records = ConnectorCredentialService.list(tenant, project)?
+        if records.any({ item => !context.is_safe_credential(item, source) }) { fail denied() }
+        return ok(single("credentials", list_value(records)))?
+    }
+    if context.is("DELETE") {
+        if !ConnectorCredentialService.delete(tenant, project, source)? { fail error(404, "RESOURCE_NOT_FOUND") }
+        return ok(single("deleted", flag(true)))?
+    }
+    if context.is("POST") {
+        let secret = validate_secret(context.json(SECRET)?)?
+        let saved = ConnectorCredentialService.save(tenant, context.p.id, project, source, secret) catch { problem => fail credential_refusal(problem, SECRET) }
+        if !context.is_safe_credential(saved, source) { fail denied() }
+        return reply(201, saved)?
+    }
+    let .Some(found) = ConnectorCredentialService.get(tenant, project, source)? else { fail error(404, "RESOURCE_NOT_FOUND") }
+    if !context.is_safe_credential(found, source) { fail error(404, "RESOURCE_NOT_FOUND") }
+    ok(found)?
+}
+
+pub fn Context.save_dataset_schedule(context: Context, raw: [u8]) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let data = parse_json(raw, DATASET)?
+    let allowed: Vec<str> = ["profile_id", "interval_seconds", "next_due_at", "enabled", "missed_run_policy", "max_attempts"]
+    if !fields(data, allowed) || !schedule_valid(data) || !is_text(member(data, "profile_id"), 1, 128) { fail invalid(DATASET) }
+    data = with_default(data, "enabled", flag(true))
+    data = with_default(data, "missed_run_policy", string("coalesce"))
+    data = with_default(data, "max_attempts", std.json.Value.from_u64(3))
+    if bounded(whole(member(data, "max_attempts")), 1, 5).is_none()
+        || !same_text(data, "missed_run_policy", "coalesce") && !same_text(data, "missed_run_policy", "skip") {
+        fail invalid(DATASET)
+    }
+    ok(TabularRefreshService.save(context.p, context.project(), data)?)?
+}
+
+priv fn is_empty_object(raw: [u8]) -> bool {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && is_json_space(raw[start]) { start += 1 }
+    while end > start && is_json_space(raw[end - 1]) { end -= 1 }
+    start == end || end - start == 2 && raw[start] == '{' && raw[start + 1] == '}'
+}
+
+priv fn is_json_space(b: u8) -> bool { b == ' ' || b == 9 || b == 10 || b == 12 || b == 13 }
+
+pub fn Context.dataset_schedules(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let project = context.project()
+    let found = RuntimeStore.get_project(context.p.tenant_id, project)?
+    if found.tenant_id != context.p.tenant_id || found.id != project { fail denied() }
+    let items = TabularRefreshService.list(context.p.tenant_id, project)?
+    if !context.all_owned(items) { fail denied() }
+    ok(single("items", list_value(items)))?
+}
+
+pub fn Context.dataset_refresh(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let write = context.is("POST")
+    if write { context.scope([.Write])? } else { context.scope([.Read, .Write])? }
+    if !TabularRefreshService.wired() { fail denied() }
+    let limit: u64 = 20
+    if context.endpoint == Endpoint.DatasetRuns {
+        context.query_keys(["limit"], DATASET)?
+        limit = bounded(decimal(context.param("limit") ?? "20", 3), 1, 100) ?? fail invalid(DATASET)
+    } else {
+        context.query_keys([], DATASET)?
+    }
+    if write {
+        let raw = read_bounded_body(context.headers, 16384) catch { problem => fail if problem.status == 413 { invalid(DATASET) } else { problem } }
+        if context.endpoint == Endpoint.DatasetSchedules { return context.save_dataset_schedule(raw.view_of())? }
+        if !is_empty_object(raw.view_of()) { fail invalid(DATASET) }
+        context.may_import()?
+    } else {
+        context.authorize(.Read)?
+        if context.endpoint == Endpoint.DatasetSchedules { return context.dataset_schedules()? }
+    }
+    let id = context.id("schedule_id")
+    let .Some(schedule) = TabularRefreshService.get(context.p.tenant_id, id)? else { fail denied() }
+    if !context.owned(schedule) || !same_text(schedule, "id", id) { fail denied() }
+    if write {
+        let .Some(cancelled) = TabularRefreshService.cancel(context.p.tenant_id, id)? else { fail denied() }
+        if !context.owned(cancelled) { fail denied() }
+        return ok(cancelled)?
+    }
+    let items = TabularRefreshService.list_runs(context.p.tenant_id, id, limit)?
+    if !context.all_owned(items) || items.any({ item => !same_text(item, "schedule_id", id) }) { fail denied() }
+    ok(single("items", list_value(items)))?
+}

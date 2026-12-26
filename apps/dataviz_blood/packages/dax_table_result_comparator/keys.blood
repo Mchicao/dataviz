@@ -1,0 +1,226 @@
+namespace dv.dax_table_result_comparator
+
+priv fn tag(v: std.json.Value) -> u8 {
+    match v {
+        .Null => 0,
+        .Bool(_) => 1,
+        .Number(n) => if dv.pycompat.is_float_text(n.text) { 3 } else { 2 },
+        _ => 4,
+    }
+}
+
+priv fn py_key(v: std.json.Value) -> str {
+    match v {
+        .Null => "n",
+        .Bool(b) => if b { "i1" } else { "i0" },
+        .Number(n) => {
+            if dv.pycompat.is_float_text(n.text) && v.as_f64() is .Some(f) {
+                if rational.Rational.from_f64(f) is .Some(q) { return "i${q.to_str()}" }
+            }
+            "i${n.text}"
+        }
+        .Str(s) => "s$s",
+        _ => "unhashable",
+    }
+}
+
+priv fn py_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .List { items } {
+        let .List { items: other } = b else { return false }
+        if items.len() != other.len() { return false }
+        for i in 0..items.len() {
+            if !py_equal(items.get(i), other.get(i)) { return false }
+        }
+        return true
+    }
+    if a is .Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(item) = b.get_view(keys.get(i)) else { return false }
+            if !py_equal(values.get(i), item) { return false }
+        }
+        return true
+    }
+    py_key(a) == py_key(b)
+}
+
+priv fn same_value(req: Request, a: std.json.Value, b: std.json.Value) -> bool fails { dv.dax_result_comparator.Error } {
+    if a.is_number() && b.is_number() {
+        let .Some(x) = a.as_f64() else { fail .Rejected("float_overflow") }
+        let .Some(y) = b.as_f64() else { fail .Rejected("float_overflow") }
+        let diff = (x - y).abs()
+        return x == y || diff <= req.relative * x.abs() || diff <= req.relative * y.abs() || diff <= req.absolute
+    }
+    if a is .Str(x) && b is .Str(y) { return normalize_str(x) == normalize_str(y) }
+    py_equal(a, b)
+}
+
+priv fn equivalent(req: Request, name: str, exp: std.json.Value, act: std.json.Value) -> bool fails { dv.dax_result_comparator.Error } {
+    let a = normalize(exp)
+    let b = normalize(act)
+    if py_equal(a, b) { return true }
+    if req.blank_false.contains(name) && a.is_null() && b is .Bool(false) { return true }
+    if req.blank_empty.contains(name) && a is .Str(s) && s.is_empty() && b.is_null() { return true }
+    let .Some(x) = numeric(a)? else { return false }
+    let .Some(y) = numeric(b)? else { return false }
+    x == y
+}
+
+priv fn group_id(values: Vec<std.json.Value>) -> str {
+    let out = ""
+    for v in values {
+        let s = py_key(v)
+        out.push("${s.len()}:$s")
+    }
+    out
+}
+
+priv fn repr_field(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    let pos: u64 = 0
+    while pos < text.len() {
+        let decoded = std.text.decode_char(text, pos)
+        let c = decoded.c
+        let piece = text[pos..pos + decoded.len]
+        if piece == quote || piece == "\\" {
+            out.push("\\")
+            out.push(piece)
+        } else if c < 32 || (c >= 127 && c <= 160) || c == 173 || (c >= 0x200b && c <= 0x200f)
+            || (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+            || (c >= 0xfff9 && c <= 0xfffb) {
+            let repr = dv.pycompat.repr(piece)
+            out.push(repr[1..repr.len() - 1])
+        } else {
+            out.push(piece)
+        }
+        pos += decoded.len
+    }
+    out.push(quote)
+    out
+}
+
+priv fn repr_group(values: Vec<std.json.Value>) -> str {
+    let out = "["
+    for v in values {
+        if out.len() > 1 { out.push(", ") }
+        if v is .Str(s) {
+            out.push(repr_field(s))
+        } else {
+            out.push(dv.pycompat.scalar_text(v) ?? "None")
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn list(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for v in values { items.push(v.clone()) }
+    .List { items }
+}
+
+priv struct Row {
+    key: Vec<std.json.Value>
+    id: str
+    value: std.json.Value
+}
+
+priv struct Table {
+    rows: Vec<Row>
+    index: std.BTreeMap<str, u64>
+    duplicates: Vec<std.json.Value>
+}
+
+priv fn table() -> Table {
+    Table { rows: [], index: std.BTreeMap.new<str, u64>(), duplicates: [] }
+}
+
+priv fn insert(mut out: Table, move key: Vec<std.json.Value>, value: std.json.Value) {
+    let id = group_id(key)
+    if out.index.get_cloned(id) is .Some(i) {
+        out.rows[i].value = value.clone()
+        out.duplicates.push(list(key))
+    } else {
+        out.index.insert(id.clone(), out.rows.len())
+        out.rows.push(Row { key, id, value: value.clone() })
+    }
+}
+
+priv struct Index {
+    slots: std.BTreeMap<str, u64>
+    matches: Vec<Vec<u64>>
+    ready: bool
+}
+
+priv fn tokens(value: std.json.Value) -> Vec<str> fails { dv.dax_result_comparator.Error } {
+    let v = normalize(value)
+    let out: Vec<str> = [py_key(v)]
+    if numeric(v)? is .Some(d) { out.push(d.clone()) }
+    out
+}
+
+priv fn build_index(mut index: Index, expected: Table, mut work: dv.dax_result_comparator.Work) fails { dv.dax_result_comparator.Error } {
+    for i in 0..expected.rows.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        let row = expected.rows[i]
+        for j in 0..row.key.len() {
+            for token in tokens(row.key[j])? {
+                let slot = "$j:$token"
+                let idx = index.slots.get_cloned(slot) ?? index.matches.len()
+                if idx == index.matches.len() {
+                    index.slots.insert(move slot, idx)
+                    index.matches.push([])
+                }
+                index.matches[idx].push(i)
+            }
+        }
+    }
+    index.ready = true
+}
+
+priv fn candidates(index: Index, req: Request, key: Vec<std.json.Value>, count: u64, mut work: dv.dax_result_comparator.Work) -> Vec<u64> fails { dv.dax_result_comparator.Error } {
+    let best: Vec<u64> = []
+    if key.is_empty() {
+        for i in 0..count { best.push(i) }
+        return best
+    }
+    for j in 0..key.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        let options = tokens(key[j])?
+        if key[j] is .Bool(false) && req.blank_false.contains(req.groups[j]) { options.push("n") }
+        if key[j].is_null() && req.blank_empty.contains(req.groups[j]) { options.push("s") }
+        let indices: Vec<u64> = []
+        let seen = std.BTreeMap.new<u64, ()>()
+        for token in options {
+            if index.slots.get_cloned("$j:$token") is .Some(idx) {
+                for i in index.matches[idx] {
+                    if !seen.contains(i) {
+                        seen.insert(i, ())
+                        indices.push(i)
+                    }
+                }
+            }
+        }
+        if j == 0 || indices.len() < best.len() { best = move indices }
+    }
+    best.sort()
+    best
+}
+
+priv fn matching(mut index: Index, req: Request, key: Vec<std.json.Value>, expected: Table, mut work: dv.dax_result_comparator.Work) -> Option<u64> fails { dv.dax_result_comparator.Error } {
+    if expected.index.contains(group_id(key)) { return .None }
+    if !index.ready { build_index(mut index, expected, mut work)? }
+    let found: Option<u64> = .None
+    for i in candidates(index, req, key, expected.rows.len(), mut work)? {
+        dv.dax_result_comparator.tick(mut work)?
+        let ok = for j in 0..key.len() {
+            if !equivalent(req, req.groups[j], expected.rows[i].key[j], key[j])? { break false }
+        } else { true }
+        if ok {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}

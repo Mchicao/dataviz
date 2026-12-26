@@ -1,0 +1,82 @@
+namespace dv.service_hydration
+
+priv fn typed(datatype: str, locale: str, texts: Vec<str>) -> ColumnData {
+    let values: Vec<Option<str>> = []
+    for text in texts { values.push(.Some(text.clone())) }
+    coerce_text(values, datatype, locale)
+}
+
+priv fn day_in(locale: str, text: str) -> Option<i32> {
+    if typed("date", locale, [text.clone()]) is .Date32 { values } { values[0] } else { .None }
+}
+
+test "numbers follow the locale of the file" {
+    assert typed("real", "en_US", ["$2,000", "-$20,000.5", "(12)", "1e3", "1,23", ""]) is .Float64 { values: a } && a == [Option<f64>.Some(2000.0), .Some(-20000.5), .Some(-12.0), .Some(1000.0), .None, .None]
+    assert typed("real", "de_DE", ["1.234,5", "1.5"]) is .Float64 { values: b } && b == [Option<f64>.Some(1234.5), .None]
+    assert typed("integer", "en_GB", ["1,234", "7.0"]) is .Int64 { values: c } && c == [Option<i64>.Some(1234), .Some(7)]
+    assert typed("integer", "en_US", ["a"]) is .Utf8 { values: d } && d == [Option<str>.Some("a")]
+}
+
+test "dates follow the locale of the file" {
+    assert day_in("en_US", "12/1/2018") == .Some(17866) && day_in("en_GB", "1/12/2018") == .Some(17866)
+    assert day_in("en_US", "2018-12-01") == .Some(17866) && day_in("en_US", "12/1/18") == .Some(17866)
+    assert day_in("en_US", "13/1/2018") == .None
+    assert typed("datetime", "en_US", ["1/2/1970 1:00:01 PM", "1970-01-01 00:00:02.5", "1/1/1970"]) is .TimestampMicros { values: a } && a == [Option<i64>.Some(133201000000), .Some(2500000), .Some(0)]
+}
+
+test "encodings are read and unknown ones are refused" {
+    assert decoded_text([97, 0xe9, 0x80], "windows-1252")? == "a\u{e9}\u{20ac}"
+    assert decoded_text([97, 0, 98, 0], "UTF-16LE")? == "ab" && decoded_text([0xff, 0xfe, 97, 0], "UTF-8")? == "a"
+    assert (try decoded_text([97, 0xe9], "UTF-8")).is_err() && (try decoded_text([97], "Shift_JIS")).is_err()
+}
+
+priv const TAB_TEXT: str = r#""text":{"separator":"\t","charset":"","locale":"en_US","header":true}"#
+
+priv fn files_source(name: str, spec: str) -> SourceNode fails { dv.json.ParseError } {
+    source(name, "{\"packaged_files\":[\"one.txt\",\"two.txt\"],\"federation\":$spec}", [])?
+}
+
+priv fn file_spec(name: str, columns: str) -> str { "{\"name\":\"$name\",\"file\":\"$name\",\"columns\":$columns,$TAB_TEXT}" }
+
+test "packaged files are united, pivoted, crossed and looked up" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/one.txt", bytes_of("Id\tQty\n1\t1,000\n2\t5\n"))?
+        std.sys.Fs.write("/data/two.txt", bytes_of("Id\tQty\n1\t7\n1\t8\n"))?
+        let columns = r#"[["Id","integer"],["Qty","integer"]]"#
+        let one = file_spec("one.txt", columns)
+        let two = file_spec("two.txt", columns)
+        let united = files_source("U", "{\"kind\":\"files\",\"tables\":[{\"name\":\"u\",\"parts\":[$one,$two],\"united\":[[\"Id\",\"integer\"],[\"Qty\",\"integer\"],[\"Table Name\",\"string\"]]}],\"root\":{\"kind\":\"table\",\"name\":\"u\"}}")?
+        let rows = load_file_relation(united, object_at(united.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
+        assert rows.table.columns == ["Id", "Qty", "Table Name"] && rows.table.row_count == 4
+        assert rows.table.data[1] is .Int64 { values: a } && a == [Option<i64>.Some(1000), .Some(5), .Some(7), .Some(8)]
+        assert rows.table.data[2] is .Utf8 { values: b } && b[0] == .Some("one.txt") && b[3] == .Some("two.txt")
+        let limited = try load_file_relation(united, object_at(united.attributes, "federation") ?? std.json.Value.Null, "/data", 3)
+        assert limited is .Err(PackagedDataError { message, .. }) && message.contains("row limit")
+        let pivoted = files_source("P", "{\"kind\":\"files\",\"tables\":[{\"name\":\"p\",\"parts\":[$one],\"pivot\":{\"names\":\"Kind\",\"names_type\":\"string\",\"values\":\"Value\",\"labels\":[\"Q\"],\"fields\":[\"Qty\"]}}],\"root\":{\"kind\":\"table\",\"name\":\"p\"}}")?
+        let long = load_file_relation(pivoted, object_at(pivoted.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
+        assert long.table.columns == ["Id", "Kind", "Value"] && long.table.row_count == 2
+        let tables = "[{\"name\":\"a\",\"parts\":[$one]},{\"name\":\"b\",\"parts\":[$two]}]"
+        let crossed = files_source("C", "{\"kind\":\"files\",\"tables\":$tables,\"root\":{\"kind\":\"join\",\"join\":\"cross\",\"left\":{\"kind\":\"table\",\"name\":\"a\"},\"right\":{\"kind\":\"table\",\"name\":\"b\"}}}")?
+        assert load_file_relation(crossed, object_at(crossed.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?.table.row_count == 4
+        assert (try load_file_relation(crossed, object_at(crossed.attributes, "federation") ?? std.json.Value.Null, "/data", 3)).is_err()
+        let repeated = files_source("L", "{\"kind\":\"files\",\"tables\":$tables,\"root\":{\"kind\":\"table\",\"name\":\"a\"},\"lookups\":[{\"table\":\"b\",\"left\":\"Id\",\"right\":\"Id\"}]}")?
+        let kept = load_file_relation(repeated, object_at(repeated.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
+        assert kept.table.row_count == 2 && kept.omitted == ["Id", "Qty"]
+        let unique = files_source("K", "{\"kind\":\"files\",\"tables\":$tables,\"root\":{\"kind\":\"table\",\"name\":\"b\"},\"lookups\":[{\"table\":\"a\",\"left\":\"Id\",\"right\":\"Id\"}]}")?
+        let joined = load_file_relation(unique, object_at(unique.attributes, "federation") ?? std.json.Value.Null, "/data", 10)?
+        assert joined.table.row_count == 2 && joined.omitted == ["[a].[unmatched rows]"] && joined.table.columns.len() >= 3
+    }
+}
+
+test "an unreadable data source does not lose the others" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/old.hyper", [0x20, 0x02, 0x01, 0x62, 0xa0])?
+        std.sys.Fs.write("/data/bad.csv", [97, 10, 0xff, 10])?
+        std.sys.Fs.write("/data/good.csv", bytes_of("a\n1\n"))?
+        let tree = ast([source("Old", r#"{"packaged_files":["old.hyper"]}"#, [])?, source("Bad", r#"{"packaged_files":["bad.csv"]}"#, [])?, source("Good", r#"{"packaged_files":["good.csv"]}"#, [])?])
+        let found = materialize_tableau_datasets(tree, package_at("/data"), MaterializeOptions.new("/out"))?
+        assert found.len() == 1 && found.contains("Good")
+    }
+}

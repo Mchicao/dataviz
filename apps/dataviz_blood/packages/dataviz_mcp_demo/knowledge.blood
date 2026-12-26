@@ -1,0 +1,63 @@
+namespace dv.dataviz_mcp_demo
+
+priv fn demo_document(principal: dv.service_core.Principal, source: str, id: str, title: str, body: str, kind: str) -> dv.service_insight.EnterpriseDocument
+    needs { std.sys.Clock } {
+    let url = if source == HEALTHCARE_PROJECT { "https://synthetic.invalid/healthcare/$id" } else { "https://synthetic.example/$source/$id" }
+    dv.service_insight.EnterpriseDocument {
+        id: id.clone(),
+        source_id: source.clone(),
+        title: title.clone(),
+        text: body.clone(),
+        source_url: url,
+        kind: kind.clone(),
+        observed_at: dv.service_insight.Instant.now(),
+        expires_at: .Some(dv.service_insight.Instant.of(principal.expires_at)),
+        readers: [principal.id.clone()],
+    }
+}
+
+pub fn load_documents(documents: Vec<std.json.Value>) needs { DemoWorld, dv.service_insight.DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let principal = DemoWorld.principal()
+    let project = DemoWorld.project()
+    if project == HEALTHCARE_PROJECT {
+        let entries: Vec<dv.service_insight.EnterpriseDocument> = []
+        for found in documents {
+            entries.push(demo_document(
+                principal, project, dv.dataviz_mcp.text_member(found, "id") ?? "", dv.dataviz_mcp.text_member(found, "title") ?? "",
+                dv.dataviz_mcp.text_member(found, "text") ?? "", "document",
+            ))
+        }
+        dv.service_insight.DocumentRecords.replace_source(principal.tenant_id, project, project, entries)?
+        return ()
+    }
+    let ticket = demo_document(
+        principal, "jira", "OPS-1", "Regresión de CPU en billing",
+        "El ticket registra CPU alta en billing. No cuantifica impacto comercial ni demuestra causalidad.", "issue",
+    )
+    let alert = demo_document(
+        principal, "dynatrace", "DT-1", "Alerta de CPU en billing",
+        "Evento sintético de CPU alta en billing. No identifica clientes afectados ni contiene pérdidas económicas.", "event",
+    )
+    for item in [ticket, alert] { dv.service_insight.DocumentRecords.replace_source(principal.tenant_id, project, item.source_id, [item.clone()])? }
+}
+
+priv fn project_resource(resource: dv.service_authoring.ResourceRef) -> dv.service_http.ResourceRef {
+    dv.service_http.ResourceRef {
+        tenant_id: resource.tenant_id.clone(), organization_id: resource.tenant_id.clone(), project_id: .Some(resource.project_id.clone()), version_id: .None,
+    }
+}
+
+pub layer DemoKnowledge: dv.service_authoring.DocumentSearch needs { dv.service_insight.Authorization, dv.service_insight.DocumentRecords, std.sys.Clock } {
+    fn available() -> bool { true }
+    fn search_passages(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef, request: dv.service_authoring.PassageSearch) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_insight.search_passages(principal, project_resource(resource), dv.service_http.Search {
+            query: request.query.clone(), limit: request.limit, source_ids: request.source_ids.clone(), kinds: request.kinds.clone(), include_context: request.include_context,
+        })?
+    }
+    fn get_document_window(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef, request: dv.service_authoring.DocumentWindow) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_insight.get_document_window(principal, project_resource(resource), dv.service_http.DocumentWindow {
+            source_id: request.source_id.clone(), document_id: request.document_id.clone(), chunk_id: request.chunk_id.clone(),
+            neighbor_chunks: request.neighbor_chunks, char_start: request.char_start, max_chars: request.max_chars,
+        })?
+    }
+}

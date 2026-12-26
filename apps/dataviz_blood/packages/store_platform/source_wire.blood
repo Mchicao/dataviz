@@ -1,0 +1,311 @@
+namespace dv.store_platform
+
+priv const JOIN_NAMES: [str; 4] = ["inner", "left", "right", "full"]
+priv const TYPE_NAMES: [str; 7] = ["text", "integer", "decimal", "currency", "boolean", "date", "datetime"]
+priv const COMPARISON_NAMES: [str; 6] = ["eq", "ne", "lt", "le", "gt", "ge"]
+
+priv fn join_text(join: JoinKind) -> str {
+    match join {
+        .Inner => "inner"
+        .Left => "left"
+        .Right => "right"
+        .Full => "full"
+    }
+}
+
+priv fn type_text(kind: ColumnType) -> str {
+    match kind {
+        .Text => "text"
+        .Integer => "integer"
+        .Decimal => "decimal"
+        .Currency => "currency"
+        .Boolean => "boolean"
+        .Date => "date"
+        .DateTime => "datetime"
+    }
+}
+
+priv fn comparison_text(comparison: Comparison) -> str {
+    match comparison {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+    }
+}
+
+priv fn column_value(column: ColumnRef) -> std.json.Value {
+    let out = std.json.object()
+    out.push("relation", json_text(column.relation))
+    out.push("column", json_text(column.column))
+    out.finish()
+}
+
+priv fn relation_value(relation: Relation) -> std.json.Value {
+    let out = std.json.object()
+    match relation {
+        .Table { schema, name, alias } => {
+            out.push("kind", json_text("table"))
+            out.push("schema", json_text(schema))
+            out.push("name", json_text(name))
+            out.push("alias", json_text(alias))
+        }
+        .Query { sql: statement, alias } => {
+            out.push("kind", json_text("query"))
+            out.push("sql", json_text(statement))
+            out.push("alias", json_text(alias))
+        }
+        .Join { join, sides, on } => {
+            out.push("kind", json_text("join"))
+            out.push("join", json_text(join_text(join)))
+            out.push("left", relation_value(sides[0]))
+            out.push("right", relation_value(sides[1]))
+            let pairs: Vec<std.json.Value> = []
+            for pair in on { pairs.push(json_list([column_value(pair.left), column_value(pair.right)])) }
+            out.push("on", json_list(move pairs))
+        }
+    }
+    out.finish()
+}
+
+priv fn literal_value(literal: SourceLiteral) -> std.json.Value {
+    let out = std.json.object()
+    match literal {
+        .Null => out.push("type", json_text("null"))
+        .Text(text) => {
+            out.push("type", json_text("text"))
+            out.push("value", json_text(text))
+        }
+        .Number(text) => {
+            out.push("type", json_text("number"))
+            out.push("value", json_text(text))
+        }
+        .Boolean(flag) => {
+            out.push("type", json_text("boolean"))
+            out.push("value", .Bool { value: flag })
+        }
+        .Date(text) => {
+            out.push("type", json_text("date"))
+            out.push("value", json_text(text))
+        }
+        .DateTime(text) => {
+            out.push("type", json_text("datetime"))
+            out.push("value", json_text(text))
+        }
+    }
+    out.finish()
+}
+
+priv fn filters_value(filters: [RowFilter]) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for filter in filters { items.push(filter_value(filter)) }
+    json_list(move items)
+}
+
+priv fn filter_value(filter: RowFilter) -> std.json.Value {
+    let out = std.json.object()
+    match filter {
+        .All { items } => {
+            out.push("op", json_text("all"))
+            out.push("items", filters_value(items))
+        }
+        .Any { items } => {
+            out.push("op", json_text("any"))
+            out.push("items", filters_value(items))
+        }
+        .Compare { column, comparison, literal } => {
+            out.push("op", json_text("compare"))
+            out.push("column", column_value(column))
+            out.push("comparison", json_text(comparison_text(comparison)))
+            out.push("literal", literal_value(literal))
+        }
+    }
+    out.finish()
+}
+
+priv fn external_value(source: ExternalSource) -> std.json.Value {
+    let server = std.json.object()
+    server.push("connector", json_text(source.server.connector.text()))
+    server.push("host", json_text(source.server.host))
+    server.push("port", std.json.Value.from_u64(source.server.port.to_u64()))
+    server.push("database", json_text(source.server.database))
+    server.push("username", json_text(source.server.username))
+    let columns: Vec<std.json.Value> = []
+    for column in source.columns {
+        let types: Vec<std.json.Value> = []
+        for kind in column.types { types.push(json_text(type_text(kind))) }
+        let out = std.json.object()
+        out.push("name", json_text(column.name))
+        out.push("relation", json_text(column.source.relation))
+        out.push("column", json_text(column.source.column))
+        out.push("types", json_list(move types))
+        columns.push(out.finish())
+    }
+    let out = std.json.object()
+    out.push("server", server.finish())
+    out.push("relation", relation_value(source.relation))
+    out.push("columns", json_list(move columns))
+    if !source.filters.is_empty() { out.push("filters", filters_value(source.filters)) }
+    if !source.missing.is_empty() {
+        let missing: Vec<std.json.Value> = []
+        for name in source.missing { missing.push(json_text(name)) }
+        out.push("missing", json_list(move missing))
+    }
+    out.finish()
+}
+
+pub fn EntitySource.to_value(source: EntitySource) -> std.json.Value {
+    let out = std.json.object()
+    out.push("entity", json_text(source.entity))
+    match source.outcome {
+        .Ready { source: ready } => {
+            out.push("status", json_text("ready"))
+            out.push("source", external_value(ready))
+        }
+        .Unsupported { reason } => {
+            out.push("status", json_text("unsupported"))
+            out.push("reason", json_text(reason))
+        }
+    }
+    out.finish()
+}
+
+priv fn position(names: [str], wanted: str) -> u64 fails { BadShape } {
+    for i in 0..names.len() {
+        if names[i] == wanted { return i }
+    }
+    fail BadShape {}
+}
+
+priv fn read_connector(text: str) -> SourceConnector fails { BadShape } {
+    match text {
+        "postgres" => .Postgres
+        "redshift" => .Redshift
+        "sqlserver" => .SqlServer
+        "mysql" => .MySql
+        _ => fail BadShape {}
+    }
+}
+
+priv fn read_join(text: str) -> JoinKind fails { BadShape } {
+    let kinds: [JoinKind; 4] = [.Inner, .Left, .Right, .Full]
+    kinds[position(JOIN_NAMES, text)?]
+}
+
+priv fn read_type(text: str) -> ColumnType fails { BadShape } {
+    let kinds: [ColumnType; 7] = [.Text, .Integer, .Decimal, .Currency, .Boolean, .Date, .DateTime]
+    kinds[position(TYPE_NAMES, text)?]
+}
+
+priv fn read_comparison(text: str) -> Comparison fails { BadShape } {
+    let kinds: [Comparison; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+    kinds[position(COMPARISON_NAMES, text)?]
+}
+
+priv fn read_column_ref(value: std.json.Value) -> ColumnRef fails { BadShape } {
+    ColumnRef { relation: need_text(value, "relation")?, column: need_text(value, "column")? }
+}
+
+priv fn read_relation(value: std.json.Value) -> Relation fails { BadShape } {
+    match need_text(value, "kind")? {
+        "table" => .Table { schema: need_text(value, "schema")?, name: need_text(value, "name")?, alias: need_text(value, "alias")? }
+        "query" => .Query { sql: need_text(value, "sql")?, alias: need_text(value, "alias")? }
+        "join" => {
+            let on: Vec<ColumnPair> = []
+            for item in need_list(value, "on")? {
+                let .List { items } = item else { fail BadShape {} }
+                if items.len() != 2 { fail BadShape {} }
+                on.push(ColumnPair { left: read_column_ref(items.get(0))?, right: read_column_ref(items.get(1))? })
+            }
+            let sides: Vec<Relation> = [read_relation(need(value, "left")?)?, read_relation(need(value, "right")?)?]
+            .Join { join: read_join(need_text(value, "join")?)?, sides, on }
+        }
+        _ => fail BadShape {}
+    }
+}
+
+priv fn read_literal(value: std.json.Value) -> SourceLiteral fails { BadShape } {
+    match need_text(value, "type")? {
+        "null" => {
+            if value.get_view("value") is .Some(content) && !content.is_null() { fail BadShape {} }
+            .Null
+        }
+        "text" => .Text(need_text(value, "value")?)
+        "number" => .Number(need_text(value, "value")?)
+        "boolean" => .Boolean(need_flag(value, "value")?)
+        "date" => .Date(need_text(value, "value")?)
+        "datetime" => .DateTime(need_text(value, "value")?)
+        _ => fail BadShape {}
+    }
+}
+
+priv fn read_filters(items: [std.json.Value]) -> Vec<RowFilter> fails { BadShape } {
+    let out: Vec<RowFilter> = []
+    for item in items { out.push(read_filter(item)?) }
+    out
+}
+
+priv fn read_filter(value: std.json.Value) -> RowFilter fails { BadShape } {
+    match need_text(value, "op")? {
+        "all" => .All { items: read_filters(need_list(value, "items")?)? }
+        "any" => .Any { items: read_filters(need_list(value, "items")?)? }
+        "compare" => .Compare {
+            column: read_column_ref(need(value, "column")?)?,
+            comparison: read_comparison(need_text(value, "comparison")?)?,
+            literal: read_literal(need(value, "literal")?)?,
+        }
+        _ => fail BadShape {}
+    }
+}
+
+priv fn read_source_column(value: std.json.Value) -> SourceColumn fails { BadShape } {
+    let types: Vec<ColumnType> = []
+    if value.get_view("types").is_some() {
+        for item in need_list(value, "types")? { types.push(read_type(item.as_str() ?? fail BadShape {})?) }
+    }
+    SourceColumn { name: need_text(value, "name")?, source: read_column_ref(value)?, types }
+}
+
+priv fn read_external(value: std.json.Value) -> ExternalSource fails { BadShape } {
+    let server = need(value, "server")?
+    let port = need_integer(server, "port")?
+    if port < 0 || port > 65535 { fail BadShape {} }
+    let columns: Vec<SourceColumn> = []
+    for item in need_list(value, "columns")? { columns.push(read_source_column(item)?) }
+    let filters: Vec<RowFilter> = []
+    if value.get_view("filters").is_some() { filters = read_filters(need_list(value, "filters")?)? }
+    let missing: Vec<str> = []
+    if value.get_view("missing").is_some() {
+        for item in need_list(value, "missing")? { missing.push(item.as_str() ?? fail BadShape {}) }
+    }
+    ExternalSource {
+        server: SourceServer {
+            connector: read_connector(need_text(server, "connector")?)?,
+            host: need_text(server, "host")?,
+            port: port.to_u16(),
+            database: need_text(server, "database")?,
+            username: text_or(server, "username", "")?,
+        },
+        relation: read_relation(need(value, "relation")?)?,
+        columns,
+        filters,
+        missing,
+    }
+}
+
+priv fn read_entity(value: std.json.Value) -> EntitySource fails { BadShape } {
+    let outcome: SourceOutcome = match need_text(value, "status")? {
+        "ready" => .Ready { source: read_external(need(value, "source")?)? }
+        "unsupported" => .Unsupported { reason: need_text(value, "reason")? }
+        _ => fail BadShape {}
+    }
+    EntitySource { entity: need_text(value, "entity")?, outcome }
+}
+
+pub fn EntitySource.from_value(value: std.json.Value) -> EntitySource fails { dv.service_core.ServiceError } {
+    try { read_entity(value)? } catch {
+        BadShape { .. } => fail dv.service_core.ServiceError.internal("stored external source is invalid")
+    }
+}

@@ -1,0 +1,175 @@
+namespace dv.ast_render_plan
+
+priv const PAGE_WIDTH: f64 = 1280.0
+priv const PAGE_HEIGHT: f64 = 720.0
+priv const LAYOUT_UNITS: f64 = 100000.0
+priv const MAX_PIXELS: f64 = 5000.0
+
+@derive(Copy)
+priv struct PageSize {
+    width: f64
+    height: f64
+}
+
+@derive(Copy)
+priv struct Box {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+priv fn coordinate(attrs: Py, key: str, alternate: str) -> f64 fails { Fail } {
+    let .Some(found) = find(attrs, key) else {
+        let .Some(other) = find(attrs, alternate) else { return 0.0 }
+        return if truthy(other) { float_of(other)? } else { 0.0 }
+    }
+    if truthy(found) { float_of(found)? } else { 0.0 }
+}
+
+priv fn read_box(attrs: Py) -> Box fails { Fail } {
+    Box { x: coordinate(attrs, "x", "x")?, y: coordinate(attrs, "y", "y")?, width: coordinate(attrs, "w", "width")?, height: coordinate(attrs, "h", "height")? }
+}
+
+priv fn is_true_text(attrs: Py, key: str) -> bool fails { Fail } { std.text.ascii_lower_str(raw_text(attrs, key)?) == "true" }
+
+priv fn read_geometry(attrs: Py, page: Option<PageSize>) -> Geometry fails { Fail } {
+    let box = read_box(attrs)?
+    if page is .Some(size) {
+        box.x = box.x * size.width / LAYOUT_UNITS
+        box.width = box.width * size.width / LAYOUT_UNITS
+        box.y = box.y * size.height / LAYOUT_UNITS
+        box.height = box.height * size.height / LAYOUT_UNITS
+    }
+    let .Small(z) = offset_or_zero(attrs, "z_order")? else { fail refused("z_order conversion") }
+    let hidden = is_true_text(attrs, "hidden")?
+    if is_true_text(attrs, "hidden-by-user")? { hidden = true }
+    let geometry = Geometry { x: box.x, y: box.y, width: box.width, height: box.height, z, floating: is_set(attrs, "floating"), hidden, full: true }
+    let _ = presented_geometry(geometry)?
+    geometry
+}
+
+priv fn page_side(dashboard: Dashboard, key: str, fallback: f64) -> f64 fails { Fail } {
+    let .Some(size) = find(dashboard.attrs, "size") else { return fallback }
+    let value = coordinate(size, key, key)?
+    if value <= 0.0 { return fallback }
+    if value < 240.0 { return 240.0 }
+    if value > 20000.0 { 20000.0 } else { value }
+}
+
+priv fn normalized_layout(dashboard: Dashboard) -> Option<PageSize> fails { Fail } {
+    for zone in dashboard.zones {
+        let box = read_box(zone.attrs)?
+        if box.x.abs() > MAX_PIXELS || box.y.abs() > MAX_PIXELS || box.width.abs() > MAX_PIXELS || box.height.abs() > MAX_PIXELS {
+            return .Some(PageSize { width: page_side(dashboard, "width", PAGE_WIDTH)?, height: page_side(dashboard, "height", PAGE_HEIGHT)? })
+        }
+    }
+    .None
+}
+
+priv fn liveness_of(c: Compiler, kind: str, geometry: Geometry, filters: Vec<u64>) -> str {
+    let height = if geometry.full { geometry.height } else { 48.0 }
+    if kind == "text_box" || (kind == "table" && height < 48.0) { return "decorative" }
+    for index in filters {
+        if c.request.empty_set_calculations.contains(c.request.filters[index].logical) { return "allows_empty_state" }
+    }
+    "requires_marks"
+}
+
+priv fn control_liveness(c: Compiler, reference: str) -> str {
+    let kind = before_colon(reference) ?? reference
+    let name = after_colon(reference, "")
+    let is_empty = (kind == "parameter" && c.request.empty_set_parameters.contains(name)) || (kind == "field" && c.request.empty_set_calculations.contains(name))
+    if is_empty { "allows_empty_state" } else { "requires_marks" }
+}
+
+priv fn is_forecast_column(role: Role) -> bool {
+    match role.name {
+        "color" => role.reference == "field:Forecast Indicator",
+        "lower_bound" => role.reference == "field:Forecast Lower",
+        "upper_bound" => role.reference == "field:Forecast Upper",
+        _ => false,
+    }
+}
+
+priv fn presented_binding(c: Compiler, visual: Visual, index: u64, projections: std.BTreeMap<str, Projection>, datasource: str) -> Option<std.json.Value> {
+    let role = visual.roles[index].clone()
+    if visual.forecast.is_some() && is_forecast_column(role) { return .None }
+    let .Some(shown) = presented_role(visual.kind, role_family(role.name)) else { return .None }
+    let projection = projections.get_cloned(role.reference) ?? Projection { name: after_colon(role.reference, role.reference), operation: .None }
+    .Some(object_json([
+        ("binding_id", text_json("${visual.name}::${role.name}_$index")),
+        ("field_name", text_json(projection.name)),
+        ("aggregation", option_json(projection.operation)),
+        ("role", text_json(shown)),
+        ("display_name", text_json(shown_name(c, datasource, role.reference, projection.name))),
+    ]))
+}
+
+priv fn presentation(c: Compiler, visual: Visual, projections: std.BTreeMap<str, Projection>, mut work: u64) -> std.json.Value fails { Fail } {
+    let datasource = if visual.query is .Some(query) { query.datasource.clone() } else { c.default_datasource.clone() ?? "" }
+    let bindings: Vec<std.json.Value> = []
+    for index in 0..visual.roles.len() {
+        spend(mut work, 1)?
+        if presented_binding(c, visual, index, projections, datasource) is .Some(binding) { bindings.push(binding.clone()) }
+    }
+    let out = members()
+    put_text(mut out, "visual_id", visual.name)
+    put_text(mut out, "intent", intent(visual.kind))
+    put_text(mut out, "title", visual.title)
+    put(mut out, "geometry", finish(presented_geometry(visual.geometry)?))
+    put(mut out, "bindings", list_json(bindings))
+    if visual.unavailable is .Some(reason) { put_text(mut out, "query_unavailable_reason", reason) }
+    finish(move out)
+}
+
+priv fn first_reference(roles: Vec<Role>, prefix: str) -> Option<str> {
+    for role in roles {
+        if strip_prefix(role.reference, prefix) is .Some(name) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn forecast_horizon(period: str) -> u64 fails { Fail } {
+    match period {
+        "day" => 7,
+        "week" => 52,
+        "month" => 12,
+        "quarter" => 4,
+        "year" => 3,
+        _ => fail refused("forecast period"),
+    }
+}
+
+priv fn is_undated(c: Compiler, roles: Vec<Role>, datasource: Option<str>) -> bool {
+    let .Some(time) = first_reference(roles, "field:") else { return false }
+    let .Some(source) = datasource else { return false }
+    let .Some(field) = source_field(c, source, time) else { return false }
+    has_datatype(field, ["boolean", "integer", "real", "string"])
+}
+
+priv fn read_forecast(c: Compiler, attrs: Py, datasource: Option<str>, mut roles: Vec<Role>) -> Option<std.json.Value> fails { Fail } {
+    let .Some(time) = first_reference(roles, "field:") else { return .None }
+    let .Some(value) = first_reference(roles, "measure:") else { return .None }
+    if is_undated(c, roles, datasource) { return .None }
+    let period = if find(attrs, "period") is .Some(raw) { text_of(raw)? } else { "month" }
+    let horizon = forecast_horizon(period)?
+    set_role(mut roles, "color", "field:Forecast Indicator")
+    set_role(mut roles, "lower_bound", "field:Forecast Lower")
+    set_role(mut roles, "upper_bound", "field:Forecast Upper")
+    let confidence = if find(attrs, "confidence_level") is .Some(raw) { float_of(raw)? } else { 95.0 }
+    let ignored: Whole = if find(attrs, "ignore_last") is .Some(raw) { whole_of(raw)? } else { .Small(0) }
+    let .Small(ignore_last) = ignored else { fail refused("forecast ignore_last") }
+    let family = if find(attrs, "model_family") is .Some(raw) { text_of(raw)? } else { "" }
+    .Some(object_json([
+        ("time_field", text_json(time)),
+        ("value_field", text_json(value)),
+        ("period", text_json(period)),
+        ("horizon", count_json(horizon)),
+        ("confidence_level", number_json(confidence)?),
+        ("ignore_last", std.json.Value.from_i64(ignore_last)),
+        ("fill_missing", bool_json(is_set(attrs, "fill_missing"))),
+        ("seasonal", bool_json(lower(family) == "auto-season")),
+        ("prediction_intervals", bool_json(is_set(attrs, "prediction_intervals"))),
+    ]))
+}

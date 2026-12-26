@@ -11,8 +11,8 @@ pub const MODEL_SCHEMA_VERSION: &str = "2.0.0";
 pub const PRES_SCHEMA_VERSION: &str = "1.0.0";
 pub const INTER_SCHEMA_VERSION: &str = "1.1.0";
 
-pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_EXPR_DEPTH: usize = 48;
 pub const MAX_EXPR_VISITS: usize = 16_384;
 pub const MAX_ENTITIES: usize = 512;
@@ -20,7 +20,7 @@ pub const MAX_DATASETS: usize = 1_024;
 pub const MAX_FIELDS_PER_ENTITY: usize = 2_048;
 pub const MAX_RELATIONSHIPS: usize = 4_096;
 pub const MAX_RLS_INTENTS: usize = 2_048;
-pub const MAX_ROWS_PER_DATASET: usize = 500_000;
+pub const MAX_ROWS_PER_DATASET: usize = 1_000_000;
 pub const MAX_TOTAL_ROWS: usize = 1_000_000;
 pub const MAX_METRICS: usize = 4_096;
 pub const MAX_PARAMETERS: usize = 1_024;
@@ -276,6 +276,8 @@ pub struct Filter {
     pub viewer_hidden: bool,
     #[serde(default)]
     pub viewer_locked: bool,
+    #[serde(default)]
+    pub context: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -308,11 +310,11 @@ pub struct Expression {
     pub children: Vec<Expression>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Dataset {
     pub name: String,
     pub columns: Vec<String>,
-    pub rows: Vec<Map<String, Value>>,
+    pub rows: Vec<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -679,9 +681,15 @@ pub fn py_repr_str(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+            c if !dataviz_pycompat::is_printable(c) => {
                 use std::fmt::Write;
-                let _ = write!(out, "\\x{:02x}", c as u32);
+                let code = c as u32;
+                match code {
+                    0..=0xff => write!(out, "\\x{code:02x}"),
+                    0x100..=0xffff => write!(out, "\\u{code:04x}"),
+                    _ => write!(out, "\\U{code:08x}"),
+                }
+                .expect("writing to a string cannot fail");
             }
             c => out.push(c),
         }
@@ -1251,6 +1259,11 @@ fn validate_expr_node(
             }
         }
         "func" => {
+            if expr.name == "to_integer" && expr.children.len() != 1 {
+                return Err(ExportError::value_error(
+                    "to_integer requires exactly one argument",
+                ));
+            }
             if !matches!(
                 expr.name.as_str(),
                 "abs"
@@ -1268,8 +1281,12 @@ fn validate_expr_node(
                     | "month"
                     | "day"
                     | "quarter"
+                    | "hour"
+                    | "minute"
+                    | "second"
                     | "date_add"
                     | "date_diff"
+                    | "date_trunc"
                     | "today"
                     | "now"
                     | "cast"
@@ -1278,6 +1295,7 @@ fn validate_expr_node(
                     | "regexp_replace"
                     | "split"
                     | "to_string"
+                    | "to_integer"
             ) {
                 return Err(ExportError::value_error(format!(
                     "scalar function not allowed: {}",

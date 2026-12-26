@@ -34,10 +34,6 @@ struct Request<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EmptyArgs {}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthorizeArgs {
     tenant: String,
     resource_tenant: String,
@@ -85,19 +81,6 @@ struct PlannedSourceArgs {
 struct SourceRegistryArgs {
     schema_version: String,
     sources: Map<String, Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobTransitionArgs {
-    action: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LeaseDeadlineArgs {
-    start_us: i64,
-    duration_us: i64,
 }
 
 #[derive(Deserialize)]
@@ -156,21 +139,6 @@ struct CursorRepeatedArgs {
     seen: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CredentialTtlArgs {
-    requested_us: u64,
-    maximum_us: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CredentialExpiryArgs {
-    source_to_now_us: i64,
-    deadline_to_now_us: i64,
-    source_to_deadline_us: i64,
-}
-
 struct ObjectVisitor(usize);
 
 impl<'de> Visitor<'de> for ObjectVisitor {
@@ -223,14 +191,6 @@ fn has_scope(scopes: &[String], required: &[String]) -> bool {
 
 fn dispatch(op: &str, args: Value) -> Result<Value> {
     Ok(match op {
-        "internal_error" => {
-            let _: EmptyArgs = parse_args(args)?;
-            json!({
-                "message": "An unexpected error occurred while processing your request. Please contact support.",
-                "status_code": 500,
-                "error_code": "INTERNAL_SERVER_ERROR",
-            })
-        }
         "authorize" => {
             let a: AuthorizeArgs = parse_args(args)?;
             json!(if a.tenant != a.resource_tenant {
@@ -279,21 +239,6 @@ fn dispatch(op: &str, args: Value) -> Result<Value> {
             let sources: BTreeMap<_, _> = a.sources.into_iter().collect();
             json!({"schema_version": a.schema_version, "sources": sources})
         }
-        "job_transition" => {
-            let a: JobTransitionArgs = parse_args(args)?;
-            json!(runtime::job_transition(&a.action).ok_or(Error::Domain("KeyError", a.action))?)
-        }
-        "lease_deadline" => {
-            let a: LeaseDeadlineArgs = parse_args(args)?;
-            json!(
-                a.start_us
-                    .checked_add(a.duration_us)
-                    .ok_or_else(|| Error::Domain(
-                        "OverflowError",
-                        "date value out of range".to_owned(),
-                    ))?
-            )
-        }
         "document_terms" => {
             let a: DocumentTermsArgs = parse_args(args)?;
             json!(knowledge::terms(&a.folded, a.length))
@@ -341,30 +286,6 @@ fn dispatch(op: &str, args: Value) -> Result<Value> {
         "cursor_repeated" => {
             let a: CursorRepeatedArgs = parse_args(args)?;
             json!(a.seen.contains(&a.cursor))
-        }
-        "credential_repr" => {
-            let _: EmptyArgs = parse_args(args)?;
-            json!(
-                "EphemeralCredentials(access_key_id={access_key_id}, expires_at={expires_at}, **redacted**)"
-            )
-        }
-        "credential_ttl" => {
-            let a: CredentialTtlArgs = parse_args(args)?;
-            json!(a.requested_us.min(a.maximum_us))
-        }
-        "credential_expiry" => {
-            let a: CredentialExpiryArgs = parse_args(args)?;
-            json!(if a.source_to_deadline_us <= 0 {
-                if a.source_to_now_us > 0 {
-                    "source"
-                } else {
-                    "expired"
-                }
-            } else if a.deadline_to_now_us > 0 {
-                "deadline"
-            } else {
-                "expired"
-            })
         }
         _ => return Err(Error::Rejected("unknown_operation")),
     })

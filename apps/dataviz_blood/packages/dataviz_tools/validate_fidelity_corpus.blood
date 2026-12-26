@@ -1,0 +1,114 @@
+namespace dv.dataviz_tools
+
+priv const CORPUS_BYTES: u64 = 16777216
+priv const CORPUS_FILE_BYTES: u64 = 8388608
+priv const CORPUS_FILES: u64 = 4096
+
+priv struct CorpusReader {
+    root: str
+    resolved_root: str
+    total: u64 = 0
+}
+
+priv fn push_path(mut paths: Vec<str>, holder: std.json.Value) {
+    if text_of(holder, "path") is .Some(path) { paths.push(path) }
+}
+
+priv fn manifest_paths(manifest: std.json.Value) -> Vec<str> {
+    let paths: Vec<str> = []
+    for demo in items_of(member(manifest, "demos")) {
+        push_path(mut paths, member(demo, "source"))
+        for visual in items_of(member(demo, "visuals")) {
+            let checks = member(visual, "checks")
+            for key in keys_of(checks) { push_path(mut paths, member(member(checks, key), "evidence")) }
+        }
+    }
+    paths
+}
+
+priv fn acceptable_path(raw: str) -> bool {
+    !dv.tableau_parser.trim(raw).is_empty() && !raw.contains("\0") && !raw.starts_with("/") && !raw.starts_with("\\")
+        && !components(raw).contains("..")
+}
+
+priv fn path_segments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for segment in raw.replace("\\", "/").split("/") {
+        if !segment.is_empty() && segment != "." { out.push(segment.clone()) }
+    }
+    out
+}
+
+priv fn corpus_file(content: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("is_file", flag(content.is_some()))
+    out.push("raw_b64", if content is .Some(encoded) { text(encoded) } else { std.json.Value.Null })
+    out.finish()
+}
+
+priv fn CorpusReader.artifact(mut it: CorpusReader, parts: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let current = it.root.clone()
+    for part in parts {
+        current = join(current, part)
+        if is_link(current) { fail message("Fidelity corpus artifact must not traverse symlinks.") }
+        let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(current)
+        if found.is_none() { return corpus_file(.None) }
+    }
+    let entry = std.sys.Fs.lstat(current) catch { _ => return corpus_file(.None) }
+    if entry.kind == std.sys.FileKind.Symlink { fail message("Fidelity corpus artifact must not be a symlink.") }
+    if entry.kind != std.sys.FileKind.File { return corpus_file(.None) }
+    let resolved: str = canonical_path(current) catch { _ => return corpus_file(.None) }
+    if !within(resolved, it.resolved_root) { fail message("Fidelity corpus artifact escapes corpus root.") }
+    let raw = read_bounded_bytes(resolved, CORPUS_FILE_BYTES, "Fidelity corpus artifact")?
+    it.total += raw.len()
+    if it.total > CORPUS_BYTES { fail message("Fidelity corpus total artifact budget exceeded.") }
+    corpus_file(.Some(std.enc.base64_str(raw.view_of(), .Standard)))
+}
+
+priv fn corpus_files(manifest: std.json.Value, root: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let reader = CorpusReader { root: root.clone(), resolved_root: canonicalize(root)? }
+    let seen = std.BTreeMap.new<str, bool>()
+    let out = std.json.object()
+    for raw in manifest_paths(manifest) {
+        if !acceptable_path(raw) { continue }
+        let parts = path_segments(raw)
+        let key = if parts.is_empty() { "." } else { std.text.join(parts, "/") }
+        if seen.contains(key) { continue }
+        if seen.len() >= CORPUS_FILES { fail message("Fidelity corpus file count budget exceeded.") }
+        seen.insert(key.clone(), true)
+        out.push(key, reader.artifact(parts)?)
+    }
+    out.finish()
+}
+
+pub fn validate_fidelity_corpus(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-fidelity-corpus",
+        description: "Validate a v2.0.0 fidelity corpus manifest against rooted evidence files.",
+        args: [
+            required_arg(["--manifest"], "Fidelity corpus manifest JSON path."),
+            value_arg(["--root"], "Optional corpus root directory for resolving evidence files."),
+            value_arg(["--report"], "Optional output JSON report path."),
+            flag_arg(["--require-accepted"], "Exit non-zero when the corpus report is not accepted."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let manifest = read_json_file(matches.text("--manifest"), CORPUS_BYTES, "Fidelity corpus manifest")?
+    let root = matches.get("--root")
+    let files = if root is .Some(dir) { corpus_files(manifest, dir)? } else { std.json.object().finish() }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.fidelity_corpus.v1"))
+    request.push("manifest", manifest)
+    request.push("has_root", flag(root.is_some()))
+    request.push("files", files)
+    let response = answer(dv.fidelity_corpus.run(std.bytes.of_str(request.finish().encode())), "Fidelity corpus")?
+    if !accepted(response) {
+        let shown = text_or(response, "message", "fidelity corpus validation failed")
+        if text_is(response, "code", "invalid_input") { fail value_error(shown) }
+        fail message(shown)
+    }
+    if !has(response, "report") { fail message("Fidelity corpus response missing report.") }
+    let report = member(response, "report")
+    write_report(report, matches.get("--report"))?
+    if !matches.flag("--require-accepted") || (member(report, "accepted").as_bool() ?? false) { 0 } else { 1 }
+}

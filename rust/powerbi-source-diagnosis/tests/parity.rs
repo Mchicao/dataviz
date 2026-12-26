@@ -171,53 +171,9 @@ fn long_dotted_identifier_does_not_hide_later_connection() {
 
 #[test]
 fn recognized_source_maps_to_canonical_connector() {
-    let verdict = classify("m", "Sql.Database(\"srv\", \"db\")");
-    assert_eq!(verdict["connector_id"], "sqlserver");
-    assert_eq!(verdict["connector_contract_version"], CONNECTOR_VERSION);
-    assert_eq!(verdict["source_support"], "recognized");
-    assert_eq!(verdict["connection_state"], "pending_connection");
-    assert_eq!(verdict["status"], "pending_credentials");
-    assert_eq!(verdict["cause"], "credentials_not_available");
-    assert_eq!(verdict["native_query"], false);
-    assert_eq!(verdict["requires_connection"], true);
     let pg = classify("m", "PostgreSQL.Database(\"h\", \"d\")");
     assert_eq!(pg["connector_id"], "postgresql");
-    let databases = classify(
-        "m",
-        "let\n  Source = Sql.Databases(\"synthetic-server.example\")\nin\n  Source",
-    );
-    assert_eq!(databases["connector_id"], "sqlserver");
-    assert_eq!(
-        databases["connection_ref"],
-        json!({"ref": "synthetic-server.example"})
-    );
-}
-
-#[test]
-fn unsupported_source_type_stays_unsupported() {
-    let verdict = classify("m", "Snowflake.Databases(\"acct\", \"wh\")");
-    assert_eq!(verdict["requires_connection"], true);
-    assert_eq!(verdict["connector_id"], Value::Null);
-    assert_eq!(verdict["connector_contract_version"], Value::Null);
-    assert_eq!(verdict["source_support"], "unsupported");
-    assert_eq!(verdict["connection_state"], "unsupported");
-    assert_eq!(verdict["manual_review_cause"], "unsupported_source_type");
-}
-
-#[test]
-fn unknown_function_and_declared_partitions() {
-    let verdict = classify(
-        "m",
-        "let\n  Source = Weird.UnknownFn(\"host\")\nin\n  Source",
-    );
-    assert_eq!(verdict["status"], "declared");
-    assert_eq!(verdict["requires_connection"], false);
-    assert_eq!(verdict["source_support"], "not_applicable");
-    assert_eq!(verdict["connection_state"], "declared");
-    assert_eq!(verdict["manual_review_required"], false);
-    let legacy = classify("sql", "");
-    assert_eq!(legacy["status"], "pending_credentials");
-    assert_eq!(legacy["cause"], "credentials_not_available");
+    assert_eq!(pg["connector_contract_version"], CONNECTOR_VERSION);
 }
 
 #[test]

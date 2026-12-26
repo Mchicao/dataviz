@@ -1,0 +1,129 @@
+namespace dv.dax_query_generator
+
+priv const PROTOCOL: str = "dataviz.dax_query_generator.v1"
+
+priv struct Predicate {
+    op: str
+    expression: dv.dax_oracle.Expr
+    values: Vec<dv.dax_oracle.Scalar>
+}
+
+priv struct Forecast { time_field: str, period: str, ignore_last: i64 }
+priv struct Query {
+    source: str
+    select: Vec<dv.dax_oracle.Expr>
+    groups: Vec<dv.dax_oracle.Expr>
+    filters: Vec<Predicate>
+}
+
+pub struct Visual {
+    priv name: str
+    priv roles: Vec<(str, str)>
+    priv forecast: Option<Forecast>
+    priv query: Option<Query>
+}
+
+priv fn forecast(v: std.json.Value, mut work: dv.dax_oracle.Work) -> Option<Forecast> fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    if v.is_null() { return .None }
+    if !v.is_object() || v.len() != 3 { fail dv.dax_oracle.reject("invalid_forecast") }
+    let time_field = dv.dax_oracle.expect_str(v, "time_field")?
+    let period = dv.dax_oracle.expect_str(v, "period")?
+    let .Some(ignore_last) = dv.dax_oracle.field(v, "ignore_last", "invalid_forecast")?.as_i64() else { fail dv.dax_oracle.reject("invalid_forecast") }
+    .Some(Forecast { time_field, period, ignore_last })
+}
+
+priv fn predicate(v: std.json.Value, mut work: dv.dax_oracle.Work) -> Predicate fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    if !v.is_object() || v.len() != 3 { fail dv.dax_oracle.reject("invalid_predicate") }
+    let op = dv.dax_oracle.expect_str(v, "op")?
+    let expression = dv.dax_oracle.expression(dv.dax_oracle.field(v, "expression", "invalid_predicate")?, true, 1, mut work)?
+    let raw = dv.dax_oracle.array(v, "values", "invalid_predicate")?
+    let values: Vec<dv.dax_oracle.Scalar> = []
+    for i in 0..raw.len() { values.push(dv.dax_oracle.scalar(dv.dax_oracle.item(raw, i)?, mut work)?) }
+    Predicate { op, expression, values }
+}
+
+priv fn query(v: std.json.Value, mut work: dv.dax_oracle.Work) -> Option<Query> fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    if v.is_null() { return .None }
+    if !v.is_object() || v.len() != 4 { fail dv.dax_oracle.reject("invalid_query") }
+    let source = dv.dax_oracle.expect_str(v, "from_datasource")?
+    let selected = dv.dax_oracle.array(v, "select", "invalid_query")?
+    let select: Vec<dv.dax_oracle.Expr> = []
+    for i in 0..selected.len() {
+        let item = dv.dax_oracle.item(selected, i)?
+        if !item.is_null() { select.push(dv.dax_oracle.expression(item, true, 1, mut work)?) }
+    }
+    let grouped = dv.dax_oracle.array(v, "group_by", "invalid_query")?
+    let groups: Vec<dv.dax_oracle.Expr> = []
+    for i in 0..grouped.len() { groups.push(dv.dax_oracle.expression(dv.dax_oracle.item(grouped, i)?, true, 1, mut work)?) }
+    let predicates = dv.dax_oracle.array(v, "filters", "invalid_query")?
+    let filters: Vec<Predicate> = []
+    for i in 0..predicates.len() { filters.push(predicate(dv.dax_oracle.item(predicates, i)?, mut work)?) }
+    .Some(Query { source, select, groups, filters })
+}
+
+pub fn visual(v: std.json.Value, mut work: dv.dax_oracle.Work) -> Visual fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    if !v.is_object() || v.len() != 4 { fail dv.dax_oracle.reject("invalid_visual") }
+    let name = dv.dax_oracle.expect_str(v, "name")?
+    let roles = dv.dax_oracle.roles(dv.dax_oracle.field(v, "data_roles", "invalid_visual")?, mut work)?
+    let predicted = forecast(dv.dax_oracle.field(v, "forecast", "invalid_visual")?, mut work)?
+    let body = query(dv.dax_oracle.field(v, "query", "invalid_visual")?, mut work)?
+    Visual { name, roles, forecast: predicted, query: body }
+}
+
+pub fn surrogates(raw: std.json.Value, mut work: dv.dax_oracle.Work) -> std.BTreeMap<(str, str), str> fails { dv.dax_oracle.Rejected } {
+    if !raw.is_array() { fail dv.dax_oracle.reject("invalid_case_surrogates") }
+    if raw.len() > 65536 { fail dv.dax_oracle.reject("collection_budget") }
+    let out = std.BTreeMap.new<(str, str), str>()
+    for i in 0..raw.len() {
+        work.tick()?
+        let triple = dv.dax_oracle.item(raw, i)?
+        if !triple.is_array() || triple.len() != 3 { fail dv.dax_oracle.reject("invalid_case_surrogates") }
+        let .Str(entity) = dv.dax_oracle.item(triple, 0)? else { fail dv.dax_oracle.reject("invalid_case_surrogates") }
+        let .Str(field) = dv.dax_oracle.item(triple, 1)? else { fail dv.dax_oracle.reject("invalid_case_surrogates") }
+        let .Str(value) = dv.dax_oracle.item(triple, 2)? else { fail dv.dax_oracle.reject("invalid_case_surrogates") }
+        let key = (entity.clone(), field.clone())
+        if out.contains(key) { fail dv.dax_oracle.reject("duplicate_case_surrogate") }
+        out.insert(move key, value.clone())
+    }
+    out
+}
+
+priv fn execute(input: [u8], mut work: dv.dax_oracle.Work) -> std.json.Value fails { dv.dax_oracle.Rejected } {
+    let root = dv.dax_oracle.parse(input, 16777216)?
+    if root.len() != 4 { fail dv.dax_oracle.reject("invalid_request_shape") }
+    if (dv.dax_oracle.expect_str(root, "protocol") ?? "") != PROTOCOL { fail dv.dax_oracle.reject("protocol_mismatch") }
+    let raw = dv.dax_oracle.array(root, "visuals", "invalid_visuals")?
+    let metrics = dv.dax_oracle.array(root, "metrics", "invalid_metrics")?
+    let mapping = surrogates(dv.dax_oracle.field(root, "case_surrogates", "invalid_case_surrogates")?, mut work)?
+    let known = std.BTreeMap.new<str, ()>()
+    for i in 0..metrics.len() {
+        work.tick()?
+        let .Str(name) = dv.dax_oracle.item(metrics, i)? else { fail dv.dax_oracle.reject("invalid_metrics") }
+        known.insert(name.clone(), ())
+    }
+    let visuals: Vec<Visual> = []
+    for i in 0..raw.len() { visuals.push(visual(dv.dax_oracle.item(raw, i)?, mut work)?) }
+    generate(visuals, known, mapping, mut work)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let work = dv.dax_oracle.budget(10000000)
+    let out = std.json.object()
+    out.push("protocol", .Str(PROTOCOL.clone()))
+    let result = try execute(input, mut work)
+    match result {
+        .Ok(items) => {
+            out.push("status", .Str("ok"))
+            out.push("queries", items)
+        }
+        .Err(e) => {
+            out.push("status", .Str("rejected"))
+            out.push("reason", .Str(e.reason.clone()))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), 16777216)
+}

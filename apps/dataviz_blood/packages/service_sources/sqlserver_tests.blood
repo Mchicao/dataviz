@@ -1,0 +1,39 @@
+namespace dv.service_sources
+
+test "described SQL Server types become known types" {
+    assert tds_type("int", 0) == .Integer
+    assert tds_type("decimal(18,4)", 4) == .Numeric(.Some(4))
+    assert tds_type("money", 4) == .Numeric(.Some(4))
+    assert tds_type("nvarchar(max)", 0) == .Text
+    assert tds_type("uniqueidentifier", 0) == .Named
+    assert tds_type("datetime2(7)", 7) == .Timestamp
+    assert tds_type("datetimeoffset(7)", 7) == .ZonedTimestamp
+    for name in ["time(7)", "varbinary(max)", ""] { assert tds_type(name, 0) == .Unsupported }
+}
+
+test "SQL Server rows become typed columns and keep nulls" {
+    let rows: Vec<Vec<dv.sqlserver.Value>> = [[.Big(7), .Text("ñ"), .Bit(true), .Date(-1), .Timestamp(42), .Float(1.5)], [.Null, .Null, .Null, .Null, .Null, .Null]]
+    let data: Vec<ColumnData> = []
+    for kind in [PhysicalType.Int64, .String, .Boolean, .Date, .Timestamp, .Float64] {
+        let index = data.len()
+        data.push(tds_column(rows, index, kind)?)
+    }
+    let batch = Batch.new(data)?
+    assert batch.rows == 2
+    for column in batch.columns { assert !column.is_null(0) && column.is_null(1) }
+    assert batch.columns[0] is .Int64(ids) && ids[0] == .Some(7)
+    assert batch.columns[1] is .String(names) && names[0] == .Some("ñ")
+    assert (try tds_column(rows, 1, .Int64)) is .Err(problem) && problem.message == "The database returned an unexpected value."
+    assert (try tds_column(rows, 1, .Decimal)).is_err()
+}
+
+test "SQL Server numbers map to source errors without server detail" {
+    for n in [18452u32, 18456, 18486, 18487, 18488] { assert tds_problem(.Server(n)) == login_failed() }
+    for n in [229u32, 230, 916] { assert tds_problem(.Server(n)) == source_forbidden() }
+    for n in [207u32, 208, 911, 4060] { assert tds_problem(.Server(n)) == source_changed() }
+    assert tds_problem(.Server(1222)) == too_slow()
+    assert tds_problem(.Server(42)) == rejected_query()
+    assert tds_problem(.Timeout) == too_slow()
+    assert tds_problem(.Limit) == too_large()
+    assert tds_problem(.Protocol).message == "The connection with the database was lost."
+}

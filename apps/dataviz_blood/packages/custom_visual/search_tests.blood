@@ -1,0 +1,114 @@
+namespace dv.custom_visual
+
+priv fn catalog() -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(VISUAL_CAPABILITIES_JSON)? }
+
+priv fn intents(result: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if result.get_view("items") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(text_at(items.get(i), "intent") ?? "") }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn number_at(value: std.json.Value, key: str) -> u64 {
+    let .Some(found) = value.get_view(key) else { return std.u64.MAX }
+    found.as_u64() ?? std.u64.MAX
+}
+
+priv fn flag_at(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    found.as_bool() ?? false
+}
+
+test "catalog entries use valid categories roles and unique names" {
+    let root = catalog()?
+    assert text_is(root, "schema_version", V1)
+    assert text_at(root, "native_vs_custom_rule").is_some()
+    let visuals = root.get("visuals")?
+    assert visuals.len() == 45
+    let owners = std.BTreeMap.new<str, str>()
+    for i in 0..visuals.len() {
+        let visual = visuals.at(i)?
+        let intent = text_at(visual, "intent") ?? ""
+        assert visual_categories().contains(text_at(visual, "category") ?? "")
+        let roles = visual.get("roles")?
+        assert text_is(roles, "enforcement", "advisory")
+        for kind in ["required", "optional"] {
+            assert roles.get(kind)?.is_array()
+            for name in texts_at(roles, kind) { assert field_roles().contains(name) }
+        }
+        assert flag_at(visual, "supports_custom_spec") == (intent == "custom_visual")
+        for name in visual_names(visual) {
+            assert name == dv.pycompat.lower(name)
+            if owners.get_cloned(name) is .Some(owner) { assert owner == intent }
+            owners.insert(name.clone(), intent.clone())
+        }
+    }
+}
+
+test "intent lookup resolves render kinds and aliases" {
+    for pair in [
+        ("kpi", "kpi_card"), (" KPI ", "kpi_card"), ("card", "kpi_card"), ("matrix", "pivot_matrix"),
+        ("slicer", "slicer_filter"), ("Filter", "slicer_filter"), ("bar", "bar"),
+    ] {
+        let result = search_visual_capabilities(.None, .None, .Some(pair.0.clone()), 1)?
+        assert text_is(result, "mode", "detail")
+        let visual = result.get("visual")?
+        assert text_is(visual, "intent", pair.1)
+        assert !has(visual, "custom_visual_capabilities")
+    }
+    let result = search_visual_capabilities(.None, .None, .Some("custom_visual"), 1)?
+    let visual = result.get("visual")?
+    assert dv.json.same(visual.get("custom_visual_capabilities")?, std.json.Value.parse(CUSTOM_VISUAL_CAPABILITIES_JSON)?)
+    assert flag_at(visual, "supports_custom_spec")
+    assert result.get("example_operation")?.is_null()
+}
+
+test "detail carries an example operation" {
+    let result = search_visual_capabilities(.None, .None, .Some("bar"), 1)?
+    let expected = std.json.Value.parse("""
+        {"kind":"add","target":"visual","page_id":"<page_id>","name":"new-visual","payload":{"visual_id":"new-visual",
+         "intent":"bar","title":"New visual","geometry":{"x":0,"y":0,"width":480,"height":320},"bindings":[
+         {"binding_id":"b1","field_name":"<field or metric for y_axis>","role":"y_axis"},
+         {"binding_id":"b2","field_name":"<field or metric for x_axis>","role":"x_axis"}]}}
+        """)?
+    assert dv.json.same(result.get("example_operation")?, expected)
+}
+
+test "unknown intent returns ranked suggestions" {
+    assert search_visual_capabilities(.None, .None, .Some(" Pie_Chrt "), 5)?.encode() == "{\"schema_version\":\"1.0.0\",\"mode\":\"not_found\",\"intent\":\"Pie_Chrt\",\"suggestions\":[\"pie\",\"line\",\"bar\"]}"
+    assert search_visual_capabilities(.None, .None, .Some("zzzz"), 5)?.get("suggestions")?.encode() == "[\"bar\",\"column\",\"line\"]"
+}
+
+test "search filters by tokens category and limit" {
+    let all = search_visual_capabilities(.None, .None, .Some("  "), 15)?
+    assert text_is(all, "mode", "search") && number_at(all, "total") == 45 && flag_at(all, "has_more")
+    assert all.get("items")?.len() == 15
+    assert all.get("native_vs_custom_rule")? == catalog()?.get("native_vs_custom_rule")?
+    let share = search_visual_capabilities(.Some("Share  TOTAL"), .None, .None, 50)?
+    assert intents(share) == "pie,donut" && !flag_at(share, "has_more")
+    let spread = search_visual_capabilities(.None, .Some("distribution"), .None, 1)?
+    assert intents(spread) == "histogram" && number_at(spread, "total") == 2 && flag_at(spread, "has_more")
+    let expected = std.json.Value.parse("""
+        {"intent":"histogram","render_kind":"histogram","category":"distribution",
+         "summary":"Binned bars showing the frequency distribution of a measure.","required_roles":["value"],
+         "optional_roles":["x_axis","tooltip"],"supports_custom_spec":false,"authoring_supported":true}
+        """)?
+    assert dv.json.same(spread.get("items")?.at(0)?, expected)
+}
+
+priv fn refusal(query: Option<str>, category: Option<str>, intent: Option<str>, limit: u64) -> str {
+    try {
+        search_visual_capabilities(query, category, intent, limit)?
+        "ok"
+    } catch { SearchError { message } => message.clone() }
+}
+
+test "search rejects invalid arguments" {
+    assert refusal(.None, .None, .None, 0) == "limit must be between 1 and 50"
+    assert refusal(.None, .None, .None, 51) == "limit must be between 1 and 50"
+    assert refusal(.Some(std.text.repeat("q", 101)), .None, .None, 1) == "query must be at most 100 characters"
+    assert refusal(.None, .None, .Some(std.text.repeat("i", 65)), 1) == "intent must be at most 64 characters"
+    assert refusal(.None, .Some("maps"), .None, 1) == "unknown visual category"
+    assert refusal(.Some(std.text.repeat("q", 100)), .None, .None, 50) == "ok"
+}

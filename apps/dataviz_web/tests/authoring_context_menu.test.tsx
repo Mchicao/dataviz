@@ -55,7 +55,13 @@ describe('Selección y menú contextual del visual', () => {
     const saved = loadDraft(window.localStorage, 'context-draft')!;
     expect(getHeadVersion(saved).presentation.visuals).toHaveLength(2);
     expect(getHeadVersion(saved).presentation.visuals[1].title).toBe('Ventas por región copia');
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
+
+    fireEvent.contextMenu(frame);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Duplicar visual' }));
+    const { visuals } = getHeadVersion(loadDraft(window.localStorage, 'context-draft')!).presentation;
+    expect(new Set(visuals.map(visual => visual.name)).size).toBe(3);
+    expect(visuals[2].title).toBe('Ventas por región copia 2');
   });
 
   it('el menú contextual permite eliminar el visual', () => {
@@ -65,7 +71,7 @@ describe('Selección y menú contextual del visual', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Eliminar visual' }));
 
     expect(screen.queryByRole('button', { name: /Editar Ventas por región/ })).toBeNull();
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('las páginas se duplican con clic derecho', () => {
@@ -148,7 +154,7 @@ describe('Selección y menú contextual del visual', () => {
     expect(next.disabled).toBe(true);
     fireEvent.click(previous);
     expect(list.scrollLeft).toBe(200);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     width = 700;
     list.scrollLeft = 0;
     fireEvent(window, new Event('resize'));
@@ -187,6 +193,6 @@ describe('Selección y menú contextual del visual', () => {
     expect(first.getAttribute('aria-selected')).toBe('true');
     expect(document.activeElement).toBe(first);
     expect(list.scrollLeft).toBe(0);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
   });
 });

@@ -1,0 +1,371 @@
+namespace dv.store_authoring
+
+priv const REVISION: str = "v.xmin::text || ':' || v.ctid::text AS runtime_revision"
+priv const QUERY_COLUMNS: str = "v.semantic_model, v.presentation_ir, v.interaction_ir, v.checksum, v.dataset_binding_sha256, $REVISION"
+priv const RUNTIME_PAGE_SQL: str = "WITH target AS (SELECT v.render_plan, v.runtime_results, v.credential_scan, $QUERY_COLUMNS, COALESCE($$3::text, NULLIF(v.render_plan #>> '{visuals,0,page}', ''), 'Overview') AS selected_page FROM versions v WHERE v.tenant_id = $$1 AND v.id = $$2) SELECT render_plan, credential_scan, semantic_model, presentation_ir, interaction_ir, checksum, dataset_binding_sha256, runtime_revision, CASE WHEN runtime_results IS NULL THEN NULL WHEN semantic_model -> 'rls_intents' <> '[]'::jsonb THEN '{}'::jsonb ELSE (runtime_results - ARRAY['visuals', 'forecast_models']) || COALESCE((SELECT jsonb_object_agg(section, COALESCE((SELECT jsonb_object_agg(visual ->> 'name', entries -> (visual ->> 'name')) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(render_plan -> 'visuals') = 'array' THEN render_plan -> 'visuals' ELSE '[]'::jsonb END) AS items(visual) WHERE COALESCE(NULLIF(visual ->> 'page', ''), 'Overview') = selected_page AND entries ? (visual ->> 'name')), '{}'::jsonb)) FROM jsonb_each(runtime_results) AS sections(section, entries) WHERE section IN ('visuals', 'forecast_models')), '{}'::jsonb) END AS runtime_results FROM target"
+priv const QUERY_DATASET_SQL: str = "SELECT $QUERY_COLUMNS, c.status, CASE WHEN c.status = 'ready' THEN c.dataset END AS dataset FROM versions v CROSS JOIN LATERAL (SELECT CASE WHEN NOT (v.datasets ? $$3::text) THEN 'missing' WHEN jsonb_typeof(v.datasets -> $$3::text) <> 'object' THEN 'malformed' WHEN jsonb_typeof((v.datasets -> $$3::text) -> 'rows') IS DISTINCT FROM 'array' THEN 'malformed' WHEN jsonb_array_length((v.datasets -> $$3::text) -> 'rows') > $$4::bigint THEN 'oversized' ELSE 'ready' END AS status, v.datasets -> $$3::text AS dataset) c WHERE v.tenant_id = $$1 AND v.id = $$2"
+priv const SNAPSHOT_METADATA_SQL: str = "SELECT v.checksum, v.dataset_binding_sha256, $REVISION, b.manifest_sha256, b.dataset_name, s.manifest, COALESCE((SELECT jsonb_agg(jsonb_build_array(x.datasource,x.manifest_sha256,x.dataset_name) ORDER BY x.datasource COLLATE \"C\") FROM version_dataset_bindings x WHERE x.tenant_id=v.tenant_id AND x.version_id=v.id),'[]'::jsonb) AS binding_identity FROM versions v LEFT JOIN version_dataset_bindings b ON b.tenant_id=v.tenant_id AND b.version_id=v.id AND b.datasource=$$3 LEFT JOIN dataset_snapshots s ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 WHERE v.tenant_id=$$1 AND v.id=$$2"
+priv const SNAPSHOT_METADATA_BATCH_SQL: str = "SELECT v.checksum, v.dataset_binding_sha256, $REVISION, b.manifest_sha256, b.dataset_name, s.manifest, CASE WHEN o.ordinal=1 THEN COALESCE((SELECT jsonb_agg(jsonb_build_array(x.datasource,x.manifest_sha256,x.dataset_name) ORDER BY x.datasource COLLATE \"C\") FROM version_dataset_bindings x WHERE x.tenant_id=v.tenant_id AND x.version_id=v.id),'[]'::jsonb) END AS binding_identity FROM versions v CROSS JOIN unnest($$3::text[]) WITH ORDINALITY AS o(datasource,ordinal) LEFT JOIN version_dataset_bindings b ON b.tenant_id=v.tenant_id AND b.version_id=v.id AND b.datasource=o.datasource LEFT JOIN dataset_snapshots s ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 WHERE v.tenant_id=$$1 AND v.id=$$2 ORDER BY o.ordinal"
+
+pub struct QueryVersion {
+    pub semantic_model: Option<std.json.Value>
+    pub presentation_ir: Option<std.json.Value>
+    pub interaction_ir: Option<std.json.Value>
+    pub checksum: str
+    pub dataset_binding_sha256: Option<str>
+    pub runtime_revision: str
+}
+
+@derive(Copy, Eq)
+pub enum DatasetStatus {
+    Ready
+    Missing
+    Malformed
+    Oversized
+}
+
+pub struct LegacyDatasetRow {
+    pub version: QueryVersion
+    pub status: DatasetStatus
+    pub dataset: Option<std.json.Value>
+}
+
+pub struct BoundManifest {
+    pub manifest: dv.store_platform.DatasetManifest
+    pub manifest_sha256: str
+    pub dataset_name: str
+}
+
+pub struct SnapshotQueryMetadata {
+    pub checksum: str
+    pub dataset_binding_sha256: str
+    pub runtime_revision: str
+    pub binding_identity: std.json.Value
+    pub snapshot: Option<BoundManifest>
+}
+
+pub struct RuntimeRow {
+    pub version: QueryVersion
+    pub render_plan: Option<std.json.Value>
+    pub runtime_results: Option<std.json.Value>
+    pub credential_scan: Option<std.json.Value>
+}
+
+@derive(sql.Row)
+priv struct QueryRow {
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+    checksum: str
+    dataset_binding_sha256: Option<str>
+    runtime_revision: str
+}
+
+@derive(sql.Row)
+priv struct DatasetRow {
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+    checksum: str
+    dataset_binding_sha256: Option<str>
+    runtime_revision: str
+    status: str
+    dataset: Option<str>
+}
+
+@derive(sql.Row)
+priv struct SnapshotRow {
+    checksum: str
+    dataset_binding_sha256: Option<str>
+    runtime_revision: str
+    manifest_sha256: Option<str>
+    dataset_name: Option<str>
+    manifest: Option<str>
+    binding_identity: Option<str>
+}
+
+@derive(sql.Row)
+priv struct MaterializedRow {
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+    checksum: str
+    dataset_binding_sha256: Option<str>
+    runtime_revision: str
+    render_plan: Option<str>
+    runtime_results: Option<str>
+    credential_scan: Option<str>
+}
+
+priv fn dataset_status(name: str) -> Option<DatasetStatus> {
+    match name {
+        "ready" => .Some(.Ready)
+        "missing" => .Some(.Missing)
+        "malformed" => .Some(.Malformed)
+        "oversized" => .Some(.Oversized)
+        _ => .None
+    }
+}
+
+priv fn query_version(ir: StoredIr, checksum: str, binding: Option<str>, revision: str) -> QueryVersion {
+    QueryVersion {
+        semantic_model: ir.semantic.clone(),
+        presentation_ir: ir.presentation.clone(),
+        interaction_ir: ir.interaction.clone(),
+        checksum: checksum.clone(),
+        dataset_binding_sha256: binding.clone(),
+        runtime_revision: revision.clone(),
+    }
+}
+
+priv fn version_ir(version: QueryVersion) -> StoredIr {
+    StoredIr {
+        semantic: version.semantic_model.clone(),
+        presentation: version.presentation_ir.clone(),
+        interaction: version.interaction_ir.clone(),
+    }
+}
+
+pub fn QueryVersion.identity(version: QueryVersion) -> str {
+    let parts: Vec<std.json.Value> = [
+        dv.semantic_authoring.string(version.checksum),
+        optional_string(version.dataset_binding_sha256),
+        payload_value(version.semantic_model),
+        payload_value(version.presentation_ir),
+        payload_value(version.interaction_ir),
+    ]
+    dv.semantic_authoring.list_value(parts).encode()
+}
+
+pub fn QueryVersion.validate_canonical_triple(version: QueryVersion) -> Option<dv.semantic_authoring.SemanticModel> fails { dv.service_core.ServiceError } {
+    let stored = version_ir(version)
+    if !is_complete(stored) { return .None }
+    let snapshot = ir_snapshot(stored)?
+    if snapshot.checksum != version.checksum {
+        fail dv.store_platform.runtime_materialization("Persisted canonical version checksum does not match its three-IR content.")
+    }
+    .Some(snapshot.ir.semantic)
+}
+
+pub fn QueryVersion.semantic_model_for_analytics(version: QueryVersion, authenticated: bool) -> Option<dv.semantic_authoring.SemanticModel> fails { dv.service_core.ServiceError } {
+    let .Some(raw) = version.semantic_model else { return .None }
+    let model = match version.validate_canonical_triple()? {
+        .Some(found) => found.clone(),
+        .None => dv.semantic_authoring.SemanticModel.parse(raw) catch {
+            _ => fail dv.store_platform.runtime_materialization("Persisted semantic model is invalid."),
+        },
+    }
+    if !model.section(.RlsIntent).is_empty() && !authenticated {
+        fail dv.store_platform.semantic_rls_unavailable("Semantic row-level security requires an authenticated principal.")
+    }
+    .Some(model)
+}
+
+pub fn assert_rls_identity(tenant_id: str, principal: Option<dv.service_core.Principal>) fails { dv.service_core.ServiceError } {
+    if principal is .Some(found) && found.tenant_id != tenant_id {
+        fail dv.store_platform.semantic_rls_unavailable("RLS identity does not belong to the tenant.")
+    }
+}
+
+pub fn load_semantic_model_for_analytics(version: QueryVersion, principal: Option<dv.service_core.Principal>) -> Option<dv.semantic_authoring.SemanticModel> fails { dv.service_core.ServiceError } {
+    version.semantic_model_for_analytics(principal.is_some())?
+}
+
+priv fn version_in(tx: dv.store.Tenant, tenant_id: str, version_id: str) -> QueryVersion needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<QueryRow>(
+        "SELECT $QUERY_COLUMNS FROM versions v WHERE v.tenant_id = $$1 AND v.id = $$2",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    query_version(stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?, row.checksum, row.dataset_binding_sha256, row.runtime_revision)
+}
+
+pub fn query_version_row(tenant_id: str, version_id: str) -> QueryVersion needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> QueryVersion { version_in(tx, tenant_id, version_id)? })?
+}
+
+pub fn query_dataset_row(tenant_id: str, version_id: str, datasource: str, max_query_rows: i64) -> LegacyDatasetRow needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<DatasetRow>(tenant_id, QUERY_DATASET_SQL, [sql.text(tenant_id), sql.text(version_id), sql.text(datasource), sql.int(max_query_rows)])?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    let ir = stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?
+    let .Some(status) = dataset_status(row.status) else { fail dv.service_core.ServiceError.internal("unknown dataset status") }
+    LegacyDatasetRow {
+        version: query_version(ir, row.checksum, row.dataset_binding_sha256, row.runtime_revision),
+        status,
+        dataset: json_column(row.dataset)?,
+    }
+}
+
+priv fn bound_manifest(row: SnapshotRow, raw: std.json.Value, tenant_id: str, datasource: str) -> BoundManifest fails { dv.service_core.ServiceError } {
+    let manifest = dv.store_platform.DatasetManifest.from_value(raw) catch {
+        _ => fail dv.store_platform.runtime_materialization("Invalid snapshot manifest."),
+    }
+    let manifest_sha256 = row.manifest_sha256.clone() ?? ""
+    if manifest.tenant_id != tenant_id || manifest.datasource != datasource || manifest.sha256()? != manifest_sha256 {
+        fail dv.store_platform.runtime_materialization("Invalid snapshot manifest.")
+    }
+    BoundManifest { manifest, manifest_sha256, dataset_name: row.dataset_name.clone() ?? "" }
+}
+
+priv fn verified_identity(row: SnapshotRow, binding: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let identity = stored_json(row.binding_identity.clone() ?? "null")?
+    if dv.store_platform.canonical_sha256(identity)? != binding {
+        fail dv.store_platform.runtime_materialization("Version dataset binding digest mismatch.")
+    }
+    identity
+}
+
+priv fn snapshot_metadata(row: SnapshotRow, binding: str, identity: std.json.Value, tenant_id: str, datasource: str) -> Option<SnapshotQueryMetadata> fails { dv.service_core.ServiceError } {
+    let snapshot: Option<BoundManifest> = .None
+    if json_column(row.manifest)? is .Some(raw) { snapshot = .Some(bound_manifest(row, raw, tenant_id, datasource)?) }
+    .Some(SnapshotQueryMetadata {
+        checksum: row.checksum.clone(), dataset_binding_sha256: binding.clone(), runtime_revision: row.runtime_revision.clone(), binding_identity: identity.clone(), snapshot,
+    })
+}
+
+priv fn without_snapshots(count: u64) -> Vec<Result<Option<SnapshotQueryMetadata>, dv.service_core.ServiceError>> {
+    let found: Vec<Result<Option<SnapshotQueryMetadata>, dv.service_core.ServiceError>> = []
+    for _ in 0..count { found.push(.Ok(.None)) }
+    found
+}
+
+pub fn snapshot_query_metadata(tenant_id: str, version_id: str, datasource: str) -> Option<SnapshotQueryMetadata> needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if !dv.store_platform.SnapshotStorage.available() { return .None }
+    let found = dv.store.read_first<SnapshotRow>(tenant_id, SNAPSHOT_METADATA_SQL, [sql.text(tenant_id), sql.text(version_id), sql.text(datasource)])?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    let .Some(binding) = row.dataset_binding_sha256 else { return .None }
+    snapshot_metadata(row, binding, verified_identity(row, binding)?, tenant_id, datasource)?
+}
+
+pub fn snapshot_query_metadata_batch(tenant_id: str, version_id: str, datasources: [str]) -> Vec<Result<Option<SnapshotQueryMetadata>, dv.service_core.ServiceError>> needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if datasources.len == 0 || !dv.store_platform.SnapshotStorage.available() { return without_snapshots(datasources.len) }
+    let rows = dv.store.read_all<SnapshotRow>(tenant_id, SNAPSHOT_METADATA_BATCH_SQL, [sql.text(tenant_id), sql.text(version_id), dv.store_platform.text_array(datasources)])?
+    if rows.is_empty() { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    if rows.len() != datasources.len { fail dv.service_core.ServiceError.internal("unexpected snapshot binding rows") }
+    let .Some(binding) = rows[0].dataset_binding_sha256 else { return without_snapshots(datasources.len) }
+    let identity = verified_identity(rows[0], binding)?
+    let found: Vec<Result<Option<SnapshotQueryMetadata>, dv.service_core.ServiceError>> = []
+    for i in 0..datasources.len {
+        let held: Result<Option<SnapshotQueryMetadata>, dv.service_core.ServiceError> = try snapshot_metadata(rows[i], binding, identity, tenant_id, datasources[i])
+        found.push(move held)
+    }
+    found
+}
+
+priv fn runtime_from_row(found: Option<MaterializedRow>, version_id: str) -> RuntimeRow fails { dv.service_core.ServiceError } {
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    let ir = stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?
+    RuntimeRow {
+        version: query_version(ir, row.checksum, row.dataset_binding_sha256, row.runtime_revision),
+        render_plan: json_column(row.render_plan)?,
+        runtime_results: json_column(row.runtime_results)?,
+        credential_scan: json_column(row.credential_scan)?,
+    }
+}
+
+pub fn runtime_row(tenant_id: str, version_id: str) -> RuntimeRow needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<MaterializedRow>(
+        tenant_id,
+        "SELECT render_plan, runtime_results, credential_scan, $QUERY_COLUMNS FROM versions v WHERE tenant_id = $$1 AND id = $$2",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+    runtime_from_row(found, version_id)?
+}
+
+pub fn runtime_page_row(tenant_id: str, version_id: str, page_id: Option<str>) -> RuntimeRow needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<MaterializedRow>(tenant_id, RUNTIME_PAGE_SQL, [sql.text(tenant_id), sql.text(version_id), dv.store_platform.optional_text(page_id)])?
+    runtime_from_row(found, version_id)?
+}
+
+pub fn get_query_semantic_model(
+    settings: dv.store_platform.LifecycleSettings,
+    tenant_id: str,
+    version_id: str,
+    principal: dv.service_core.Principal,
+) -> Option<dv.semantic_authoring.SemanticModel> needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.publication_lease(settings, tenant_id, version_id)?
+    match (try readable_model(lease, tenant_id, version_id, principal)) {
+        .Ok(model) => {
+            dv.store_platform.finish_lease(settings, move lease, false)?
+            model.clone()
+        }
+        .Err(problem) => {
+            lease.release()
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn readable_model(
+    lease: dv.store_platform.LifecycleLease,
+    tenant_id: str,
+    version_id: str,
+    principal: dv.service_core.Principal,
+) -> Option<dv.semantic_authoring.SemanticModel> needs { sql.Db, dv.store_platform.Sessions } fails { dv.service_core.ServiceError } {
+    if principal.tenant_id != tenant_id { fail dv.store_platform.access_denied("Version access denied.") }
+    let version = provide { dv.store_platform.LeaseDb(lease.session_for(tenant_id)) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> QueryVersion {
+            if !dv.store_platform.can_read_version_in(tx, tenant_id, principal.id, version_id)? {
+                fail dv.store_platform.access_denied("Version access denied.")
+            }
+            version_in(tx, tenant_id, version_id)?
+        })?
+    }
+    version.semantic_model_for_analytics(true)?
+}
+
+priv fn reads_roles(model: dv.semantic_authoring.SemanticModel) -> bool {
+    for policy in model.section(.RlsIntent) {
+        if dv.store_platform.uses_data_roles(policy) || dv.semantic_authoring.list_len(policy, "roles") > 0 { return true }
+    }
+    false
+}
+
+priv fn stored_revision(tenant_id: str, version_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_scalar<str>(
+        tenant_id,
+        "SELECT v.xmin::text || ':' || v.ctid::text AS runtime_revision FROM versions v WHERE v.tenant_id=$$1 AND v.id=$$2",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+}
+
+pub fn query_rls_roles(
+    tenant_id: str,
+    version_id: str,
+    model: Option<dv.semantic_authoring.SemanticModel>,
+    principal: Option<dv.service_core.Principal>,
+) -> Vec<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let .Some(secured) = model else { return [] }
+    let .Some(reader) = principal else { return [] }
+    if !reads_roles(secured) { return [] }
+    let uses_data_roles = false
+    for policy in secured.section(.RlsIntent) {
+        if dv.store_platform.uses_data_roles(policy) { uses_data_roles = true }
+    }
+    let version = dv.store.get_version(tenant_id, version_id)?
+    let roles = dv.store_platform.authorization_grants(tenant_id, reader.id, tenant_id, .Some(version.project_id.clone()), .Some(version_id.clone()))?.roles
+    if uses_data_roles {
+        for role in dv.store_platform.data_roles(tenant_id, version.project_id, reader.id)? { roles.push(role.clone()) }
+    }
+    dv.store_platform.sorted_unique(roles)
+}
+
+pub fn validate_query_delivery(
+    tenant_id: str,
+    version_id: str,
+    principal: Option<dv.service_core.Principal>,
+    model: Option<dv.semantic_authoring.SemanticModel>,
+    roles: [str],
+    revision: Option<str>,
+    observed: str,
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let current_roles = query_rls_roles(tenant_id, version_id, model, principal)?
+    if dv.store_platform.sorted_unique(roles) != current_roles {
+        fail dv.store_platform.semantic_rls_unavailable("RLS roles changed during the request.")
+    }
+    let current = Option<str>.Some(observed.clone())
+    if model is .Some(secured) && reads_roles(secured) { current = stored_revision(tenant_id, version_id)? }
+    if current.is_none() || current != revision {
+        fail dv.store_platform.runtime_changed("Dashboard materialization changed during the request.")
+    }
+}

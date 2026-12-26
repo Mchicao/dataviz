@@ -1,0 +1,154 @@
+namespace dv.service_query
+
+@derive(Eq, Ord)
+priv struct Slot {
+    entity: str
+    name: str
+}
+
+priv struct Step {
+    parent: u64
+    child: u64
+    parent_keys: Vec<str>
+    child_keys: Vec<str>
+    parent_unique: bool
+    child_unique: bool
+    semi: bool
+    required: bool
+    date_part: bool
+    single: bool
+}
+
+priv fn integer_owner(step: Step, left: str, right: str) -> Option<u64> {
+    if step.date_part || !step.single || step.semi || !step.child_unique || step.parent_keys.len() != 1 { return .None }
+    if left == "integer" && right == "string" { return .Some(step.parent) }
+    if left == "string" && right == "integer" { return .Some(step.child) }
+    .None
+}
+
+priv struct Plan {
+    query: QuerySpec
+    owners: Vec<str>
+    steps: Vec<Step>
+    detached: Vec<u64>
+    having: Vec<Predicate>
+    context: bool
+    aliases: std.BTreeMap<Slot, str>
+    blends: Vec<Blend>
+    views: Vec<u64>
+    parts: Vec<Part>
+    counted: Vec<u64>
+}
+
+priv const MAX_NODES: u64 = 65536
+priv const MAX_DEPTH: u64 = 256
+
+priv fn is_standalone(steps: [Step], owner: u64) -> bool {
+    let read = false
+    for step in steps {
+        if step.parent == owner { return false }
+        read = read || (step.child == owner && step.single && !step.semi)
+    }
+    read
+}
+
+priv fn alias_owner(plan: Plan, alias: str) -> Option<u64> {
+    for entry in plan.aliases.entries_cloned() {
+        if entry.1 == alias { return index_of(plan.owners, entry.0.entity) }
+    }
+    .None
+}
+
+priv fn index_of(items: [str], wanted: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_calendar(plan: Plan, model: SemanticModel, alias: str) -> bool {
+    for s in plan.steps {
+        if s.parent != 0 || !s.single || !s.child_unique || s.child_keys.len() != 1 { continue }
+        let owner = plan.owners[s.child]
+        if find_field(model, owner, s.child_keys[0]) is .Some(f)
+            && plan.aliases.get_view(Slot { entity: owner.clone(), name: physical_name(f) }) is .Some(known) && known == alias {
+            return true
+        }
+    }
+    false
+}
+
+priv fn roots(q: QuerySpec) -> Vec<Expression> {
+    let out: Vec<Expression> = [s.expression.clone() for s in q.select]
+    for e in q.group_by { out.push(e.clone()) }
+    for p in q.filters { out.push(p.expression.clone()) }
+    for p in q.selections { out.push(p.expression.clone()) }
+    for key in q.sort_by { out.push(key.expression.clone()) }
+    out
+}
+
+priv fn find_metric(model: SemanticModel, name: str) -> Option<view Metric> {
+    for i in 0..model.metrics.len() {
+        if model.metrics[i].name == name { return .Some(model.metrics[i]) }
+    }
+    .None
+}
+
+priv fn mentioned(e: Expression, model: SemanticModel, mut entities: std.BTreeSet<str>, mut measures: std.BTreeSet<str>) {
+    if !e.entity.is_empty() && find_entity(model, e.entity).is_some() { let _ = entities.insert(e.entity.clone()) }
+    if e.kind == "measure_ref" && measures.insert(e.name.clone()) && find_metric(model, e.name) is .Some(metric) {
+        mentioned(metric.expression, model, mut entities, mut measures)
+    }
+    for child in e.children { mentioned(child, model, mut entities, mut measures) }
+}
+
+pub fn queried_entities(model: SemanticModel, q: QuerySpec) -> Vec<str> {
+    let entities = std.BTreeSet.new<str>()
+    let measures = std.BTreeSet.new<str>()
+    let _ = entities.insert(q.from_datasource.clone())
+    for fact in q.facts { let _ = entities.insert(fact.clone()) }
+    for e in roots(q) { mentioned(e, model, mut entities, mut measures) }
+    let out = std.BTreeSet.new<str>()
+    for entity in entities.to_vec_cloned() {
+        for name in reachable(model, entity) { let _ = out.insert(name.clone()) }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn folded_name(name: str) -> str { cased(name, "casefold") ?? dv.pycompat.lower(name) }
+
+priv fn reads_shadow(e: Expression, entity: Entity, model: SemanticModel, shadowed: std.BTreeSet<str>, mut expanded: std.BTreeSet<str>) -> bool {
+    for child in e.children {
+        if reads_shadow(child, entity, model, shadowed, mut expanded) { return true }
+    }
+    if e.kind == "field_ref" && (e.entity.is_empty() || e.entity == entity.name) {
+        if shadowed.contains(folded_name(e.name)) { return true }
+        if !expanded.insert("field:${e.name}") { return false }
+        for field in entity.fields {
+            if field.name == e.name && field.expression is .Some(inner) {
+                return reads_shadow(inner, entity, model, shadowed, mut expanded)
+            }
+        }
+    } else if e.kind == "measure_ref" && expanded.insert("measure:${e.name}") && find_metric(model, e.name) is .Some(metric) {
+        return reads_shadow(metric.expression, entity, model, shadowed, mut expanded)
+    }
+    false
+}
+
+priv fn references_shadow(q: QuerySpec, model: SemanticModel, columns: [PhysicalField]) -> bool {
+    let .Some(entity) = find_entity(model, q.from_datasource) else { return false }
+    let known = std.BTreeSet.new<str>()
+    for f in columns { let _ = known.insert(folded_name(f.name)) }
+    let shadowed = std.BTreeSet.new<str>()
+    for f in entity.fields {
+        let name = folded_name(f.name)
+        if f.expression.is_some() && known.contains(name) { let _ = shadowed.insert(name) }
+    }
+    if shadowed.is_empty() { return false }
+    if q.select.is_empty() { return true }
+    let expanded = std.BTreeSet.new<str>()
+    for e in roots(q) {
+        if reads_shadow(e, entity, model, shadowed, mut expanded) { return true }
+    }
+    false
+}

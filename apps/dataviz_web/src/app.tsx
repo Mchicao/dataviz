@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { swapSheets } from './sheetSwap';
 import {
   INTERACTION_IR_SCHEMA_VERSION,
   InteractionEngine,
@@ -21,39 +22,48 @@ import type {
   TooltipSpec,
 } from './interactions';
 import {
-  authoredBookmarksFromPlan,
-  bookmarkFromRemote,
   bookmarkPersistenceEnabled,
-  bookmarkStateToRemotePayload,
   deriveBookmarkScopeKey,
-  loadScopedBookmarks,
-  saveScopedBookmarks,
-  triggerNativeReportPrint,
+  hasScopedBookmarks,
 } from './report';
 import './report/report.css';
-import { CredentialWarningBanner } from './security/CredentialWarningBanner';
+import type { NavigatorChoice } from './report/BookmarkNavigator';
+import type { ToggledVisuals } from './report/toggledFocus';
+import { usePanelFocus } from './usePanelFocus';
 import { isVersionRuntimeEndpoint, runtimeEndpointFor } from './runtime/endpoints';
 import { fetchRuntime, loadQueryClient, loadRuntimeClient, requestAnalysis, RuntimeLoadError } from './runtime/deferred';
 import type { RuntimeFetch, RuntimePayload } from './runtime/client';
 import { queryBody } from './runtime/queryBody';
+import { applySlicers, querySources, slicerDefaults } from './interactions/slicerDefaults';
+import { hasMarkRules, highlightedMarks, isMarkRule, isSameMark, markActions } from './interactions/markActions';
+import type { MarkAction, MarkEffect, MarkSelection } from './interactions/markActions';
 import type { RefreshVisualsResult } from './runtime/query';
-import type { LoadWindow } from './visuals/base/types';
+import type { FilterChoice, LoadWindow } from './visuals/base/types';
+import { ImageClientContext } from './visuals/base/imageClient';
 import type {
   InterpretedVisual,
+  ParameterValue,
+  QueryResults,
   RenderPlan,
   Scalar,
   VisualSpec,
 } from './runtime/types';
-import { displayTitle, renderPlan } from './visuals/base';
-import { slicerOptionId } from './visuals/base/SlicerVisual';
+import { hasUnavailableVisualData, renderPlan } from './visuals/base/registry';
+import { displayTitle, importedVisualTitle, undrawnDecoration } from './visuals/base/title';
+import { AnalysisVisual } from './visuals/base/deferredVisuals';
+import { datePartText, shownRows } from './visuals/base/data';
+import { slicerSavedId, slicerValuesId } from './visuals/base/slicerIds';
+import { pageLabel, tr, uiLang } from './uiText';
+import { ZoomableViewport } from './runtime/ZoomableViewport';
 import {
   ReportActionButton,
   drillthroughFieldsByPage,
+  isBookmarkNavigator,
+  navigatorBookmarksFromPlan,
   reportActionsFromPlan,
 } from './report/ReportActionButton';
 import type { DrillthroughSelection, ReportAction } from './report/ReportActionButton';
 import type { RequestAnalysis } from './visuals/advanced/analysisClient';
-import { HierarchyNavigatorVisual } from './visuals/advanced/HierarchyNavigatorVisual';
 import type { HierarchyNavigatorSelection } from './visuals/advanced/HierarchyNavigatorVisual';
 import { MapViewStateContext } from './visuals/advanced/mapViewState';
 import type { BookmarkSnapshot, BookmarkVisibility, MapViewState, ParameterStateMap } from './visuals/advanced/types';
@@ -61,8 +71,16 @@ import type { BookmarkSnapshot, BookmarkVisibility, MapViewState, ParameterState
 export type { RuntimePayload };
 export { queryEndpointForRuntime, resultsFromDataset } from './runtime/queryBody';
 
-const loadBookmarkManager = () => lazy(() => import('./visuals/advanced/BookmarkManager'));
-const AnalysisVisual = lazy(() => import('./visuals/advanced/AnalysisVisual'));
+const loadToggledFocus = () => import('./report/toggledFocus');
+const loadRemoteBookmarks = () => import('./report/remoteBookmarks');
+const loadBookmarks = () => import('./report/bookmarks');
+const loadBookmarkManager = () => lazy(async () => {
+  const [manager] = await Promise.all([import('./visuals/advanced/BookmarkManager'), loadBookmarks()]);
+  return manager;
+});
+const HierarchyNavigatorVisual = lazy(() => import('./visuals/advanced/HierarchyNavigatorVisual').then((module) => ({ default: module.HierarchyNavigatorVisual })));
+const BookmarkNavigator = lazy(() => import('./report/BookmarkNavigator'));
+const PageNavigator = lazy(() => import('./report/PageNavigator'));
 const PageTooltipOverlay = lazy(() => import('./visuals/advanced/PageTooltip').then((module) => ({ default: module.PageTooltipOverlay })));
 
 class BookmarkPanelBoundary extends React.Component<
@@ -79,13 +97,13 @@ class BookmarkPanelBoundary extends React.Component<
     if (this.state.error) {
       return (
         <div role="alert" className="dv-filter-error">
-          No se pudo cargar el gestor de marcadores: {this.state.error}{' '}
+          {tr('No se pudo cargar el gestor de marcadores:', 'The bookmark manager could not be loaded:')} {this.state.error}{' '}
           <button
             type="button"
             className="dv-report-action-btn"
             onClick={this.props.onRetry}
           >
-            Reintentar
+            {tr('Reintentar', 'Retry')}
           </button>
         </div>
       );
@@ -96,10 +114,6 @@ class BookmarkPanelBoundary extends React.Component<
 
 const PAGE_BUTTON_MIN_WIDTH = 128;
 const DEFAULT_NAV_VIEWPORT_WIDTH = 1024;
-const POWER_BI_UNAVAILABLE_LABELS = new Map([
-  ['actionButton', 'Botones de acción'], ['qnaVisual', 'Preguntas y respuestas'],
-  ['keyDriversVisual', 'Influenciadores clave'], ['decompositionTreeVisual', 'Árbol de descomposición'],
-]);
 
 export interface AppProps {
   locale?: 'en' | 'es';
@@ -112,6 +126,15 @@ export interface AppProps {
   persistBookmarks?: boolean;
   remoteBookmarks?: boolean;
   navViewportWidth?: number;
+  shell?: boolean;
+  reportName?: string;
+}
+
+function reportNameFor(payload: RuntimePayload | null, projectName?: string): string {
+  const source = payload?.plan.metadata?.source as Record<string, unknown> | undefined;
+  return [projectName, payload?.plan.metadata?.title, source?.artifact_name]
+    .map((name) => String(name ?? '').trim())
+    .find((name) => name && !/^source(?:\.\w+)?$/.test(name)) ?? tr('Informe', 'Report');
 }
 
 interface GeometryBounds {
@@ -213,6 +236,16 @@ function layoutRole(spec: VisualSpec): 'hero' | 'support' | 'compact' {
   return 'compact';
 }
 
+function layerOf(visual: VisualSpec, visuals: { spec: VisualSpec }[]): number {
+  if (visual.kind === 'slicer') {return visuals.length + 1;}
+  const level = Number(visual.geometry?.z_index ?? 0);
+  const isText = visual.kind === 'text_box';
+  return 1 + visuals.filter(({ spec }) => {
+    const other = Number(spec.geometry?.z_index ?? 0);
+    return other < level || (other === level && isText && spec.kind !== 'text_box');
+  }).length;
+}
+
 function geometryStyle(
   visual: VisualSpec,
   visuals: { spec: VisualSpec }[],
@@ -230,7 +263,7 @@ function geometryStyle(
       position: 'absolute',
       top: `${((rect.top - bounds.top) / bounds.height) * 100}%`,
       width: `${(rect.width / bounds.width) * 100}%`,
-      zIndex: visual.kind === 'slicer' || visual.kind === 'text_box' ? 2 : 1,
+      zIndex: layerOf(visual, visuals),
     };
   }
   const role = layoutRole(visual);
@@ -244,6 +277,11 @@ function geometryStyle(
     return { gridColumn: '1 / 5', gridRow: `${supportIndex + 1}`, minHeight: 188 };
   }
   return { gridColumn: 'span 4', minHeight: 156 };
+}
+
+function interactionPages(metadata: Record<string, unknown> | undefined): Record<string, unknown>[] {
+  const pages = (metadata?.interaction_ir as { pages?: unknown } | null | undefined)?.pages;
+  return Array.isArray(pages) ? pages.filter((page) => page && typeof page === 'object') : [];
 }
 
 function parseTooltipKind(raw: unknown): TooltipKind {
@@ -278,15 +316,9 @@ function parseMetadataTooltips(
     }
   };
 
-  const rawIr = metadata.interaction_ir;
-  if (rawIr && typeof rawIr === 'object' && Array.isArray((rawIr as Record<string, unknown>).pages)) {
-    for (const rawPage of (rawIr as { pages: unknown[] }).pages) {
-      if (rawPage && typeof rawPage === 'object') {
-        const pageRec = rawPage as Record<string, unknown>;
-        if (typeof pageRec.page_id === 'string' && pageRec.page_id && Array.isArray(pageRec.tooltips)) {
-          for (const rawTt of pageRec.tooltips) {addRaw(rawTt, pageRec.page_id);}
-        }
-      }
+  for (const { page_id: page, tooltips } of interactionPages(metadata)) {
+    if (typeof page === 'string' && page && Array.isArray(tooltips)) {
+      for (const rawTt of tooltips) {addRaw(rawTt, page);}
     }
   }
 
@@ -299,20 +331,18 @@ function parseMetadataTooltips(
 
 function parseMetadataDrillThroughTargets(metadata: Record<string, unknown> | undefined): Map<string, string> {
   const targets = new Map<string, string>();
-  const rawIr = metadata?.interaction_ir;
-  if (rawIr && typeof rawIr === 'object' && Array.isArray((rawIr as Record<string, unknown>).pages)) {
-    for (const rawPage of (rawIr as { pages: unknown[] }).pages) {
-      const drills = (rawPage as Record<string, unknown> | null)?.drills;
-      if (!Array.isArray(drills)) {continue;}
-      for (const rawDrill of drills) {
-        const d = rawDrill as Record<string, unknown> | null;
-        if (d && typeof d.target_visual_id === 'string' && typeof d.drill_through_page_id === 'string' && d.drill_through_page_id) {
-          targets.set(d.target_visual_id, d.drill_through_page_id);
-        }
+  for (const { drills } of interactionPages(metadata)) {
+    for (const d of (Array.isArray(drills) ? drills : []) as (Record<string, unknown> | null)[]) {
+      if (d && typeof d.target_visual_id === 'string' && typeof d.drill_through_page_id === 'string' && d.drill_through_page_id) {
+        targets.set(d.target_visual_id, d.drill_through_page_id);
       }
     }
   }
   return targets;
+}
+
+function readsSource(visual: VisualSpec, source: string): boolean {
+  return querySources(visual).includes(source) || Boolean(visual.blended_sources?.includes(source));
 }
 
 function physicalField(plan: RenderPlan, spec: VisualSpec | undefined, fieldName: string) {
@@ -325,12 +355,21 @@ function physicalField(plan: RenderPlan, spec: VisualSpec | undefined, fieldName
     ? { target_entity: binding.entity, target_field: binding.name } : undefined;
 }
 
+function reportPageIds(plan: RenderPlan): string[] {
+  const localPageOrder = plan.metadata?.page_order;
+  const declared = plan.metadata?.local_authoring === true && Array.isArray(localPageOrder)
+    ? localPageOrder.filter((page): page is string => typeof page === 'string' && Boolean(page))
+    : [];
+  return [...new Set([...declared, ...plan.visuals.map((visual) => visual.page || 'Overview')])];
+}
+
 export function interactionIRFromPlan(plan: RenderPlan): InteractionIR {
-  const pageIds = [...new Set(plan.visuals.map((visual) => visual.page || 'Overview'))];
+  const pageIds = reportPageIds(plan);
   const pageIdSet = new Set(pageIds);
   const visualPages = new Map(plan.visuals.map((visual) => [visual.name, visual.page || 'Overview']));
   const visualsByPage = new Map<string, VisualSpec[]>();
   const declaredDrillPaths = drillPathsFromMetadata(plan.metadata);
+  const defaults = slicerDefaults(plan);
   const tooltipsByPage = parseMetadataTooltips(plan.metadata, visualPages);
   const drillThroughByVisual = parseMetadataDrillThroughTargets(plan.metadata);
 
@@ -355,7 +394,7 @@ export function interactionIRFromPlan(plan: RenderPlan): InteractionIR {
             source_visual_id: interaction.source,
             target_visual_ids: [interaction.target],
           });
-        } else if (interaction.kind === 'page_navigation' && interaction.target) {
+        } else if (interaction.kind === 'page_navigation' && interaction.target && !isMarkRule(interaction)) {
           const targetPage = pageIdSet.has(interaction.target)
             ? interaction.target
             : (visualPages.get(interaction.target) ?? interaction.target);
@@ -394,9 +433,19 @@ export function interactionIRFromPlan(plan: RenderPlan): InteractionIR {
       }
       const drills = [...drillByVisual.values()];
       const tooltips = tooltipsByPage.get(page_id) ?? [];
+      const filters = defaults.filter((entry) => (visualPages.get(entry.slicer) ?? 'Overview') === page_id).map((entry) => ({
+        filter_id: entry.slicer,
+        is_interactive_slicer: true,
+        operator: entry.operator,
+        scope: 'page' as const,
+        target_field: entry.field,
+        target_visual_ids: [...entry.targets],
+        values: [...entry.values],
+      }));
 
       return {
         page_id,
+        ...(filters.length > 0 ? { filters } : {}),
         cross_filters: crossFilters,
         ...(drills.length > 0 ? { drills } : {}),
         ...(tooltips.length > 0 ? { tooltips } : {}),
@@ -405,28 +454,6 @@ export function interactionIRFromPlan(plan: RenderPlan): InteractionIR {
     }),
     schema_version: INTERACTION_IR_SCHEMA_VERSION,
   };
-}
-
-function summarizeVisualContext(
-  spec: VisualSpec,
-  results: Record<string, unknown> | undefined,
-  fields?: readonly string[],
-): Record<string, unknown> | undefined {
-  if (!results) {return undefined;}
-  const context: Record<string, unknown> = {};
-  const allowedFields = fields && fields.length > 0 ? new Set(fields) : null;
-  for (const [key, rawVal] of Object.entries(results)) {
-    const cleanKey = key.replace(/^(field|measure|entity):/, '');
-    if (allowedFields && !allowedFields.has(cleanKey) && !allowedFields.has(key)) {continue;}
-    const val = Array.isArray(rawVal) ? rawVal[0] : rawVal;
-    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
-      context[cleanKey] = val;
-    }
-  }
-  if (Object.keys(context).length === 0 && spec.title) {
-    context.Visual = spec.title;
-  }
-  return Object.keys(context).length > 0 ? context : undefined;
 }
 
 function applyParameterUpdatesToPayload(
@@ -450,6 +477,36 @@ function applyParameterUpdatesToPayload(
   return { ...current, results: { ...current.results, visuals: changedResults } };
 }
 
+function shownParameter(payload: RuntimePayload, name: string): unknown {
+  const ref = `parameter:${name}`;
+  const slicer = payload.plan.visuals.find((visual) => visual.kind === 'slicer'
+    && (visual.data_roles?.value === ref || visual.data_roles?.filter_target === ref));
+  return slicer && payload.results.visuals[slicer.name]?.[ref];
+}
+
+function rowLimitedAfterRefresh(
+  current: RuntimePayload,
+  changes: ReadonlyMap<string, QueryResults>,
+  windows: WeakMap<object, boolean>,
+): string[] {
+  const kept = (current.results.row_limited ?? []).filter((name) => !changes.has(name));
+  for (const [name, data] of changes) {
+    const limit = current.plan.visuals.find((visual) => visual.name === name)?.query?.limit;
+    if (windows.get(data) && (typeof limit !== 'number' || shownRows(data) < limit)) {kept.push(name);}
+  }
+  return kept;
+}
+
+function parameterTargets(plan: RenderPlan, parameter: string): Set<string> {
+  const targets = new Set((plan.interactions ?? [])
+    .filter((rule) => rule.data_role === `parameter:${parameter}` && !isMarkRule(rule)).map((rule) => rule.target));
+  for (const { name, query } of plan.visuals) {
+    const defaults = query?.parameters;
+    if (defaults && typeof defaults === 'object' && parameter in defaults) {targets.add(name);}
+  }
+  return targets;
+}
+
 function activeInteractionTargets(plan: RenderPlan, state: InteractionState | undefined): Set<string> {
   const targets = new Set<string>();
   for (const filter of Object.values(state?.activeFilters ?? {})) {
@@ -467,17 +524,90 @@ function activeInteractionTargets(plan: RenderPlan, state: InteractionState | un
   return targets;
 }
 
-type RuntimeDataState = 'loading' | 'ready' | 'refreshing' | 'error';
+type RuntimeDataState = 'empty' | 'loading' | 'ready' | 'refreshing' | 'error';
 
-const DATA_STATE_ES: Record<RuntimeDataState, string> = {
-  error: 'con error',
-  loading: 'cargando',
-  ready: 'listos',
-  refreshing: 'actualizando',
+function accessError(): string {
+  return tr('Inicia sesión de nuevo o solicita acceso a este informe.', 'Sign in again or ask for access to this report.');
+}
+
+function dataStateLabel(state: RuntimeDataState): string {
+  switch (state) {
+    case 'error': {return tr('Datos con error', 'Data error');}
+    case 'loading': {return tr('Datos cargando', 'Data loading');}
+    case 'ready': {return tr('Datos listos', 'Data ready');}
+    default: {return tr('Datos actualizando', 'Data refreshing');}
+  }
+}
+
+const FILTER_SIGNS: Readonly<Record<string, string>> = {
+  greater_than: ' >', greater_than_or_equals: ' ≥', less_than: ' <', less_than_or_equals: ' ≤', not_contains: ' ≠', not_equals: ' ≠', not_in: ' ≠',
 };
 
+const RELATIVE_UNITS: Readonly<Record<string, readonly [one: string, many: string, feminine: boolean, english: string]>> = {
+  calendar_month: ['mes calendario', 'meses calendario', false, 'calendar month'],
+  calendar_week: ['semana calendario', 'semanas calendario', true, 'calendar week'],
+  calendar_year: ['año calendario', 'años calendario', false, 'calendar year'],
+  day: ['día', 'días', false, 'day'],
+  month: ['mes', 'meses', false, 'month'],
+  week: ['semana', 'semanas', true, 'week'],
+  year: ['año', 'años', false, 'year'],
+};
+
+function relativeDateSummary([direction, count, unit]: readonly unknown[]): string {
+  const [one, many, feminine, english] = RELATIVE_UNITS[String(unit)] ?? [String(unit), String(unit), false, String(unit)];
+  if (direction === 'this') {
+    return unit === 'day' ? tr('Hoy', 'Today') : tr(`${feminine ? 'Esta' : 'Este'} ${one}`, `This ${english}`);
+  }
+  const single = count === 1;
+  const amount = single ? '' : `${String(count)} `;
+  const start = `${direction === 'last' ? 'Últim' : 'Próxim'}${feminine ? 'a' : 'o'}${single ? '' : 's'}`;
+  return tr(`${start} ${amount}${single ? one : many}`, `${direction === 'last' ? 'Last' : 'Next'} ${amount}${english}${single ? '' : 's'}`);
+}
+
+function filterSummary(field: string, operator: string, values: readonly unknown[], limit = values.length): string {
+  if (operator === 'relative_date') {return relativeDateSummary(values);}
+  const shown = values.slice(0, limit).map((value) => (value === null ? tr('(En blanco)', '(Blank)')
+    : (datePartText(field, value as Scalar) ?? String(value)).replace(/T00:00:00(?:\.0+)?Z?$/, '')));
+  const hidden = values.length > limit ? ` +${values.length - limit}` : '';
+  return `${shown.join(operator === 'between' ? ' – ' : ', ')}${hidden}`;
+}
+
+function activeFilterLabel(field: string, operator: string, values: readonly unknown[] = []): string {
+  return `${field}${operator === 'relative_date' ? ':' : FILTER_SIGNS[operator] ?? ':'} ${filterSummary(field, operator, values)}`;
+}
+
+function slicerShown(field: string, operator: string, values: readonly unknown[]): string {
+  const present = values.filter((value): value is string | number | boolean => ['boolean', 'number', 'string'].includes(typeof value));
+  if ((operator === 'equals' || operator === 'in') && present.length > 0 && present.length === values.length) {return slicerValuesId(present);}
+  const [first = '', second = ''] = values.map(String);
+  const bounds: Readonly<Record<string, [string, string]>> = {
+    between: [first, second], greater_than_or_equals: [first, ''], less_than_or_equals: ['', first],
+  };
+  const range = bounds[operator];
+  const sign = FILTER_SIGNS[operator]?.trim();
+  return slicerSavedId(
+    [sign, filterSummary(field, operator, values, 3)].filter(Boolean).join(' '),
+    range?.every((bound) => !bound || /^\d{4}-\d{2}-\d{2}|^-?[\d.]+$/.test(bound)) ? range : undefined,
+  );
+}
+
+const ACTION_ICONS = {
+  back: 'M10 3 5 8l5 5',
+  bookmark: 'M4 2.5h8v11L8 10.5l-4 3z',
+  clear: 'M2 3h12L9.5 8.5V13l-3-1.5v-3zM11 11l3.5 3.5M14.5 11 11 14.5',
+  print: 'M4.5 6V2h7v4M4.5 12H2V6h12v6h-2.5M4.5 9.5h7V14h-7z',
+};
+
+function ActionIcon({ name }: { name: keyof typeof ACTION_ICONS }) {
+  return (
+    <svg aria-hidden="true" className="dv-action-icon" fill="none" height="16" stroke="currentColor" strokeLinejoin="round" strokeWidth="1.3" viewBox="0 0 16 16" width="16">
+      <path d={ACTION_ICONS[name]} />
+    </svg>
+  );
+}
+
 export const App: React.FC<AppProps> = ({
-  locale = 'es',
+  locale = uiLang(),
   initialPayload = null,
   versionId,
   endpoint,
@@ -487,8 +617,18 @@ export const App: React.FC<AppProps> = ({
   persistBookmarks,
   remoteBookmarks = false,
   navViewportWidth,
+  shell = false,
+  reportName,
 }) => {
   const [payload, setPayload] = useState<RuntimePayload | null>(initialPayload);
+  const reportContext = reportNameFor(payload, reportName);
+  const titledReport = shell && payload ? reportContext.replace(/\.(?:twbx?|pbi[xpt])$/i, '') : '';
+  useEffect(() => {
+    if (!titledReport) {return;}
+    const previous = document.title;
+    document.title = `${titledReport} · DataVIZ`;
+    return () => {document.title = previous;};
+  }, [titledReport]);
   const [dataState, setDataState] = useState<RuntimeDataState>(initialPayload ? 'ready' : 'loading');
   const [error, setError] = useState('');
   const [activePage, setActivePage] = useState('');
@@ -501,17 +641,27 @@ export const App: React.FC<AppProps> = ({
   const [interactionRevision, setInteractionRevision] = useState(0);
   const [parameterValues, setParameterValues] = useState<Record<string, unknown>>({});
   const currentParameters = useRef<Record<string, unknown>>({});
+  const parameterDefaults = useRef<Record<string, unknown>>({});
   const [navigatorSelections, setNavigatorSelections] = useState<Record<string, string>>({});
   const [navigatorMarkSelections, setNavigatorMarkSelections] = useState<Record<string, { fieldRef: string; value: string | number }>>({});
+  const [markSelections, setMarkSelections] = useState<Record<string, MarkSelection & { actions: MarkAction[]; ran: string[] }>>({});
+  const [markHighlights, setMarkHighlights] = useState<Record<string, MarkSelection>>({});
   const [measuredNavWidth, setMeasuredNavWidth] = useState<number | null>(null);
   const [bookmarksOpen, setBookmarksOpen] = useState(false);
+  const bookmarksPanel = usePanelFocus<HTMLDivElement>(bookmarksOpen);
+  const bookmarkLabel = locale === 'en' ? 'Personal bookmarks' : 'Marcadores personales';
+  const pageRef = useRef<HTMLElement>(null);
+  const [toggled, setToggled] = useState<ToggledVisuals | null>(null);
+  const concealedNames = useRef<ReadonlySet<string>>(new Set());
+  const deferredRefresh = useRef(new Set<string>());
   const [bookmarkDraftName, setBookmarkDraftName] = useState('');
   const [bookmarkRetryKey, setBookmarkRetryKey] = useState(0);
   const LazyBookmarkManager = useMemo(loadBookmarkManager, [bookmarkRetryKey]);
   const [savedBookmarks, setSavedBookmarks] = useState<BookmarkSnapshot[]>([]);
-  const [remoteBookmarksLoading, setRemoteBookmarksLoading] = useState(false);
-  const [remoteBookmarksError, setRemoteBookmarksError] = useState('');
-  const [remoteBookmarksReload, setRemoteBookmarksReload] = useState(0);
+  const [authoredBookmarks, setAuthoredBookmarks] = useState<BookmarkSnapshot[]>([]);
+  const [bookmarksLoading, setBookmarksLoading] = useState(false);
+  const [bookmarksError, setBookmarksError] = useState('');
+  const [bookmarksReload, setBookmarksReload] = useState(0);
   const [mapViews, setMapViews] = useState<Record<string, MapViewState>>({});
   const [analysis, setAnalysis] = useState<NonNullable<BookmarkSnapshot['analysis']>>({});
   const [activeBookmarkId, setActiveBookmarkId] = useState<string | null>(null);
@@ -525,7 +675,7 @@ export const App: React.FC<AppProps> = ({
   const pageByVisual = useMemo(() => new Map(
     payload?.plan.visuals.map((visual) => [visual.name, visual.page || 'Overview']),
   ), [payload?.plan]);
-  const pageNames = useMemo(() => [...new Set(pageByVisual.values())], [pageByVisual]);
+  const pageNames = useMemo(() => payload ? reportPageIds(payload.plan) : [], [payload?.plan]);
   const selectedPage = pageNames.includes(activePage) ? activePage : pageNames[0] ?? '';
   const navigators = useMemo(() => hierarchyNavigationContractsFromMetadata(payload?.plan.metadata), [payload?.plan]);
   const useRemoteBookmarks = Boolean(
@@ -538,10 +688,26 @@ export const App: React.FC<AppProps> = ({
     () => payload ? interactionIRFromPlan(payload.plan) : null,
     [payload?.plan],
   );
+  const savedSlicers = useMemo(() => payload ? slicerDefaults(payload.plan) : [], [payload?.plan]);
   const reportActions = useMemo(
     () => payload ? reportActionsFromPlan(payload.plan) : new Map<string, ReportAction>(),
     [payload?.plan],
   );
+  const navigatorBookmarks = useMemo(() => payload ? navigatorBookmarksFromPlan(payload.plan) : null, [payload?.plan]);
+  const toggles = useMemo(() => new Set([
+    ...reportActions.values(),
+    ...[...navigatorBookmarks?.values() ?? []].flatMap((bookmarks) => bookmarks.map(({ action }) => action)),
+  ].flatMap((action) => (
+    action.kind === 'bookmark' ? [...action.show, ...action.hide] : []
+  ))), [reportActions, navigatorBookmarks]);
+  const concealed = useMemo(() => {
+    const names = new Set(payload?.plan.visuals.filter((visual) => visual.geometry?.visibility === 'hidden').map((visual) => visual.name));
+    for (const { hide, show } of toggled?.steps ?? []) {
+      show.forEach((name) => names.delete(name));
+      hide.forEach((name) => names.add(name));
+    }
+    return names;
+  }, [payload?.plan, toggled]);
   const drillthroughFields = useMemo(
     () => payload ? drillthroughFieldsByPage(payload.plan, reportActions) : new Map<string, Set<string>>(),
     [payload?.plan, reportActions],
@@ -557,10 +723,6 @@ export const App: React.FC<AppProps> = ({
   const bookmarkScopeKey = useMemo(
     () => payload ? deriveBookmarkScopeKey({ endpoint: runtimeEndpoint, plan: payload.plan, versionId }) : '',
     [payload?.plan, runtimeEndpoint, versionId],
-  );
-  const authoredBookmarks = useMemo(
-    () => payload ? authoredBookmarksFromPlan(payload.plan, bookmarkScopeKey) : [],
-    [payload?.plan, bookmarkScopeKey],
   );
   const parameterStateMap = useMemo((): ParameterStateMap => {
     const out: ParameterStateMap = {};
@@ -589,32 +751,39 @@ export const App: React.FC<AppProps> = ({
   useLayoutEffect(() => {
     setAnalysis({});
     setMapViews({});
-    setRemoteBookmarksError('');
-    if (!bookmarkScopeKey) {
-      setSavedBookmarks([]);
-      setActiveBookmarkId(null);
-      setBookmarkDraftName('');
-      return;
-    }
-    if (useRemoteBookmarks) {
-      setSavedBookmarks([]);
-      setActiveBookmarkId(null);
-      setBookmarkDraftName('');
-      return;
-    }
-    setSavedBookmarks(storeBookmarks ? loadScopedBookmarks(bookmarkScopeKey) : []);
+    setBookmarksError('');
+    setAuthoredBookmarks([]);
+    setSavedBookmarks([]);
     setActiveBookmarkId(null);
     setBookmarkDraftName('');
   }, [bookmarkScopeKey, storeBookmarks, useRemoteBookmarks, interactionEngine]);
 
   useEffect(() => {
+    const plan = payload?.plan;
+    const stored = storeBookmarks && hasScopedBookmarks(bookmarkScopeKey);
+    if (!plan || !(stored || plan.bookmarks?.length)) {return;}
+    let current = true;
+    void loadBookmarks().then((codec) => {
+      if (!current) {return;}
+      setAuthoredBookmarks(codec.authoredBookmarksFromPlan(plan, bookmarkScopeKey));
+      if (stored) {
+        setSavedBookmarks(codec.loadScopedBookmarks(bookmarkScopeKey));
+        setBookmarksError('');
+      }
+    }).catch(() => {
+      if (current) {setBookmarksError(tr('No se pudieron cargar los marcadores.', 'Bookmarks could not be loaded.'));}
+    });
+    return () => {current = false;};
+  }, [bookmarkScopeKey, bookmarksReload, interactionEngine, payload?.plan, storeBookmarks]);
+
+  useEffect(() => {
     if (!useRemoteBookmarks || !runtimeEndpoint || !payload) {
-      setRemoteBookmarksLoading(false);
+      setBookmarksLoading(false);
       return;
     }
     const controller = new AbortController();
-    setRemoteBookmarksLoading(true);
-    setRemoteBookmarksError('');
+    setBookmarksLoading(true);
+    setBookmarksError('');
     void loadRuntimeClient().then((client) => client.listRemoteBookmarks({
       authToken,
       baseUrl,
@@ -624,20 +793,21 @@ export const App: React.FC<AppProps> = ({
     }).catch((error: unknown) => {
       throw new Error(client.describeRuntimeError(error));
     }))
-      .then((items) => {
+      .then(async (items) => {
+        const { bookmarkFromRemote } = await loadBookmarks();
         if (controller.signal.aborted) {return;}
         setSavedBookmarks(items.map((item) => bookmarkFromRemote(item, bookmarkScopeKey)));
-        setRemoteBookmarksError('');
-        setRemoteBookmarksLoading(false);
+        setBookmarksError('');
+        setBookmarksLoading(false);
       })
       .catch((error_: unknown) => {
         if (controller.signal.aborted) {return;}
         setSavedBookmarks([]);
-        setRemoteBookmarksError(error_ instanceof Error && error_.message || 'No se pudieron cargar los marcadores.');
-        setRemoteBookmarksLoading(false);
+        setBookmarksError(error_ instanceof Error && error_.message || tr('No se pudieron cargar los marcadores.', 'Bookmarks could not be loaded.'));
+        setBookmarksLoading(false);
       });
     return () => controller.abort();
-  }, [authToken, baseUrl, bookmarkScopeKey, fetchImpl, payload?.plan, remoteBookmarksReload, runtimeEndpoint, useRemoteBookmarks]);
+  }, [authToken, baseUrl, bookmarkScopeKey, fetchImpl, payload?.plan, bookmarksReload, runtimeEndpoint, useRemoteBookmarks]);
 
   const restartRuntime = useCallback(() => {
     pageSession.current?.controller.abort();
@@ -649,30 +819,37 @@ export const App: React.FC<AppProps> = ({
     setRuntimeReload((current) => current + 1);
   }, [initialPayload]);
 
+  const slicedVisual = useCallback((visual: VisualSpec) => {
+    if (!payload || !interactionEngine) {return { predicates: [], visual };}
+    const { handled, query } = applySlicers(visual, payload.plan, savedSlicers, (slicer, page) => interactionEngine.pageFilter(slicer, page));
+    const defaults = visual.query?.parameters;
+    const parameters = { ...(defaults && typeof defaults === 'object' ? defaults : {}), ...currentParameters.current };
+    return {
+      predicates: interactionEngine.generateAllowlistedQueries(visual.name, pageByVisual.get(visual.name), handled),
+      visual: { ...visual, query: { ...query, parameters } },
+    };
+  }, [interactionEngine, pageByVisual, payload, savedSlicers]);
+
   const requestVisuals = useCallback(async (specs: VisualSpec[], signal: AbortSignal) => {
     if (!runtimeEndpoint || !interactionEngine || !payload) {throw new Error('Runtime unavailable');}
     const more = new Map<string, boolean>();
     const { refreshVisuals } = await loadQueryClient();
     signal.throwIfAborted();
+    const sliced = new Map(specs.map((spec) => [spec.name, slicedVisual(spec)]));
     const result = await refreshVisuals({
       authToken, fetchImpl, runtimeEndpoint, signal,
       materializationToken: payload.materialization_token,
       trustedApiBaseUrl: baseUrl,
       onWindow: (name, hasMore) => more.set(name, hasMore),
-      predicatesFor: (name) => interactionEngine.generateAllowlistedQueries(name, pageByVisual.get(name))
-        .filter((predicate) => predicate.source !== 'drill'),
-      visuals: specs.map((visual) => {
-        const defaults = visual.query?.parameters;
-        const parameters = { ...(defaults && typeof defaults === 'object' ? defaults : {}), ...currentParameters.current };
-        return { ...visual, query: { ...visual.query, parameters } };
-      }),
+      predicatesFor: (name) => sliced.get(name)?.predicates ?? [],
+      visuals: [...sliced.values()].map(({ visual }) => visual),
     });
     for (const [name, data] of result.updates) {
       const hasMore = more.get(name);
       if (hasMore !== undefined) {windows.set(data, hasMore);}
     }
     return result;
-  }, [authToken, baseUrl, fetchImpl, interactionEngine, pageByVisual, payload, runtimeEndpoint, windows]);
+  }, [authToken, baseUrl, fetchImpl, interactionEngine, payload, runtimeEndpoint, slicedVisual, windows]);
 
   const analyze = useMemo<RequestAnalysis | undefined>(() => runtimeEndpoint ? (request, signal) => requestAnalysis({
     authToken, baseUrl, fetchImpl, materializationToken: payload?.materialization_token, runtimeEndpoint,
@@ -680,16 +857,13 @@ export const App: React.FC<AppProps> = ({
 
   const analysisSpec = useCallback((visual: VisualSpec): VisualSpec => {
     if (!visual.query || !interactionEngine) {return visual;}
-    const defaults = visual.query.parameters;
-    const parameters = { ...(defaults && typeof defaults === 'object' ? defaults : {}), ...currentParameters.current };
     try {
-      const predicates = interactionEngine.generateAllowlistedQueries(visual.name, pageByVisual.get(visual.name))
-        .filter((predicate) => predicate.source !== 'drill');
-      return { ...visual, query: JSON.parse(queryBody({ ...visual, query: { ...visual.query, parameters } }, predicates)) as VisualSpec['query'] };
+      const sliced = slicedVisual(visual);
+      return { ...visual, query: JSON.parse(queryBody(sliced.visual, sliced.predicates)) as VisualSpec['query'] };
     } catch {
       return { ...visual, query: null };
     }
-  }, [interactionEngine, pageByVisual]);
+  }, [interactionEngine, slicedVisual]);
 
   const requestDetails = useCallback((specs: VisualSpec[], signal: AbortSignal) =>
     requestVisuals(specs, signal).then((result) => {
@@ -704,7 +878,7 @@ export const App: React.FC<AppProps> = ({
           pageSession.current?.controller.abort();
           pendingRefresh.current?.controller.abort();
           setPayload(null);
-          setError('Se requiere autenticación o el alcance es insuficiente.');
+          setError(accessError());
           setDataState('error');
         }
       }
@@ -724,7 +898,10 @@ export const App: React.FC<AppProps> = ({
     if (!payload || !runtimeEndpoint || !interactionEngine || candidates.length === 0) {return;}
     const previous = pendingRefresh.current;
     const targets = new Set(previous?.targets);
-    candidates.forEach((visual) => targets.add(visual.name));
+    for (const { name } of candidates) {
+      (toggles.has(name) && concealedNames.current.has(name) ? deferredRefresh.current : targets).add(name);
+    }
+    if (!targets.size) {return;}
     const parameterizedCandidates = payload.plan.visuals
       .filter((visual) => targets.has(visual.name) && visual.query)
       .map(projectVisual);
@@ -751,7 +928,7 @@ export const App: React.FC<AppProps> = ({
         pendingRefresh.current = null;
         pageSession.current?.controller.abort();
         setPayload(null);
-        setError('Se requiere autenticación o el alcance es insuficiente.');
+        setError(accessError());
         setDataState('error');
         return;
       }
@@ -763,11 +940,13 @@ export const App: React.FC<AppProps> = ({
       interactionEngine.hideTooltip();
       setInteractionRevision((rev) => rev + 1);
     }
-    for (const { name, title } of parameterizedCandidates) {
+    for (const spec of parameterizedCandidates) {
+      const { name } = spec;
       interactionResultTargets.current.add(name);
       if (changes.has(name)) {failedVisuals.current.delete(name);}
       else {
-        failedVisuals.current.set(name, failureStatus ? `${title || name} (${failureStatus})` : title || name);
+        const title = importedVisualTitle(spec, payload.plan.metadata?.origin) || name;
+        failedVisuals.current.set(name, failureStatus ? `${title} (${failureStatus})` : title);
         changes.set(name, {});
       }
     }
@@ -776,13 +955,14 @@ export const App: React.FC<AppProps> = ({
       results: {
         ...current.results,
         visuals: { ...current.results.visuals, ...Object.fromEntries(changes) },
+        row_limited: rowLimitedAfterRefresh(current, changes, windows),
       },
     } : current);
     setFilterError([...failedVisuals.current.values()].join(', '));
     setDataState(failedVisuals.current.size ? 'error' : 'ready');
-  }, [interactionEngine, payload, projectVisual, requestVisuals, restartRuntime, runtimeEndpoint]);
+  }, [interactionEngine, payload, projectVisual, requestVisuals, restartRuntime, runtimeEndpoint, toggles]);
 
-  const handleFilterChange = useCallback(async (sourceVisual: InterpretedVisual, optionId: string, value: Scalar) => {
+  const handleFilterChange = useCallback(async (sourceVisual: InterpretedVisual, optionId: string, value: FilterChoice) => {
     if (!payload || !interactionEngine) {return;}
     const targetRole = sourceVisual.roles.filter_target ?? sourceVisual.roles.value;
     if (!targetRole?.ref.startsWith('field:')) {return;}
@@ -795,14 +975,17 @@ export const App: React.FC<AppProps> = ({
     const rules = (payload.plan.interactions ?? []).filter((rule) => rule.source === sourceVisual.name && (rule.kind === 'filter' || rule.kind === 'highlight'));
     const explicitTargets = new Set(rules.filter((rule) => rule.kind === 'filter').map((rule) => rule.target));
     const sourcePage = sourceSpec?.page || 'Overview';
+    const savedTargets = new Set(savedSlicers.find((entry) => entry.slicer === sourceVisual.name)?.targets);
     const candidates = payload.plan.visuals.filter((visual) => (
       visual.query
-      && (String(visual.query.from_datasource ?? '') === sourceDatasource || (field && explicitTargets.has(visual.name)))
       && visual.name !== sourceVisual.name
-      && (rules.length === 0 ? (visual.page || 'Overview') === sourcePage : explicitTargets.has(visual.name))
+      && (savedTargets.has(visual.name) || (
+        (readsSource(visual, sourceDatasource) || (field && explicitTargets.has(visual.name)))
+        && (rules.length === 0 ? (visual.page || 'Overview') === sourcePage : explicitTargets.has(visual.name))
+      ))
     ));
     const setRole = sourceVisual.roles.value;
-    if (setRole?.ref.startsWith('parameter:') && value !== null) {
+    if (setRole?.ref.startsWith('parameter:') && value !== null && typeof value !== 'object') {
       const name = setRole.ref.slice('parameter:'.length);
       const previous = currentParameters.current[name] ?? setRole.data;
       const members = new Set(Array.isArray(previous) ? previous : []);
@@ -815,16 +998,20 @@ export const App: React.FC<AppProps> = ({
       await refreshVisuals(candidates);
       return;
     }
+    const chosen = value !== null && typeof value === 'object' && 'in' in value ? value.in : undefined;
     if (optionId && value !== null && candidates.length > 0) {
       interactionEngine.applyFilter({
         filter_id: sourceVisual.name,
         is_interactive_slicer: true,
         name: sourceVisual.title,
-        operator: 'equals',
+        operator: chosen ? 'in' : typeof value === 'object' ? 'between' : 'equals',
         scope: 'page',
-        ...(field ?? { target_field: fieldName }),
+        ...(field ?? {
+          ...(candidates.some((visual) => visual.blended_sources?.includes(sourceDatasource)) && { target_entity: sourceDatasource }),
+          target_field: fieldName,
+        }),
         target_visual_ids: candidates.map((visual) => visual.name),
-        values: [value],
+        values: [chosen ?? value].flat(),
       });
     } else {
       interactionEngine.removeFilter(sourceVisual.name);
@@ -832,7 +1019,84 @@ export const App: React.FC<AppProps> = ({
     setActiveBookmarkId(null);
     setFilterValues((current) => ({ ...current, [sourceVisual.name]: optionId }));
     await refreshVisuals(candidates);
+  }, [interactionEngine, payload, refreshVisuals, savedSlicers]);
+
+  const handleParameterChange = useCallback(async (sourceVisual: InterpretedVisual, value: ParameterValue) => {
+    const role = sourceVisual.roles.filter_target ?? sourceVisual.roles.value;
+    if (!payload || !role?.ref.startsWith('parameter:')) {return;}
+    const name = role.ref.slice('parameter:'.length);
+    if (!(name in currentParameters.current)) {parameterDefaults.current[name] = role.data;}
+    const updates = { [name]: value };
+    currentParameters.current = { ...currentParameters.current, ...updates };
+    setParameterValues(currentParameters.current);
+    setActiveBookmarkId(null);
+    setPayload((current) => applyParameterUpdatesToPayload(current, updates));
+    const targets = parameterTargets(payload.plan, name);
+    const page = pageByVisual.get(sourceVisual.name) ?? 'Overview';
+    await refreshVisuals(payload.plan.visuals.filter((visual) => visual.query && visual.name !== sourceVisual.name
+      && (targets.size ? targets.has(visual.name) : (visual.page || 'Overview') === page)));
+  }, [pageByVisual, payload, refreshVisuals]);
+
+  const applyMarkEffects = useCallback((source: VisualSpec, effects: readonly MarkEffect[]) => {
+    if (!payload || !interactionEngine) {return;}
+    const updates: Record<string, unknown> = {};
+    const targets = new Set<string>();
+    for (const effect of effects) {
+      if (effect.kind === 'url') {
+        window.open(effect.url, '_blank', 'noopener,noreferrer');
+      } else if (effect.kind === 'page') {
+        interactionEngine.navigate({
+          action_id: `mark-nav:${source.name}:${effect.page}`,
+          kind: 'page_nav',
+          target_page_id: effect.page,
+          trigger_source_id: source.name,
+        });
+        setActivePage(effect.page);
+      } else {
+        const { name } = effect;
+        const shown = shownParameter(payload, name);
+        if (!(name in currentParameters.current) && shown !== undefined) {parameterDefaults.current[name] = shown;}
+        const previous = updates[name] ?? currentParameters.current[name] ?? shown;
+        updates[name] = effect.kind === 'set' ? effect.change(Array.isArray(previous) ? previous : []) : effect.value;
+        const readers = parameterTargets(payload.plan, name);
+        for (const visual of payload.plan.visuals) {
+          const isAffected = effect.kind === 'set'
+            ? readsSource(visual, String(source.query?.from_datasource ?? ''))
+            : readers.size ? readers.has(visual.name) : (visual.page || 'Overview') === (source.page || 'Overview');
+          if (isAffected) {targets.add(visual.name);}
+        }
+      }
+    }
+    if (Object.keys(updates).length === 0) {return;}
+    currentParameters.current = { ...currentParameters.current, ...updates };
+    setParameterValues(currentParameters.current);
+    setActiveBookmarkId(null);
+    setPayload((current) => applyParameterUpdatesToPayload(current, updates));
+    void refreshVisuals(payload.plan.visuals.filter((visual) => visual.query && targets.has(visual.name)));
   }, [interactionEngine, payload, refreshVisuals]);
+
+  const selectMark = useCallback((visual: InterpretedVisual, source: VisualSpec, selection: MarkSelection) => {
+    if (!payload || !hasMarkRules(payload.plan, visual.name)) {return;}
+    const previous = markSelections[visual.name];
+    const isCleared = previous !== undefined && isSameMark(previous, selection);
+    const actions = isCleared ? [] : markActions(payload.plan, visual, selection);
+    const running = actions.filter((action) => action.runsOnSelect);
+    const leavesPage = running.some((action) => action.effect.kind === 'page');
+    const selected = isCleared || leavesPage ? {} : {
+      [visual.name]: { ...selection, actions, ran: running.map((action) => action.name) },
+    };
+    setMarkSelections((current) => ({
+      ...Object.fromEntries(Object.entries(current).filter(([name]) => name !== visual.name)), ...selected,
+    }));
+    const marks = isCleared ? {} : highlightedMarks(payload.plan, visual, selection);
+    const page = source.page || 'Overview';
+    setMarkHighlights((current) => ({
+      ...Object.fromEntries(Object.entries(current).filter(([name]) => pageByVisual.get(name) !== page)), ...marks,
+    }));
+    applyMarkEffects(source, isCleared
+      ? previous.actions.flatMap(({ clear, name }) => (clear && previous.ran.includes(name) ? [clear] : []))
+      : running.map((action) => action.effect));
+  }, [applyMarkEffects, markSelections, pageByVisual, payload]);
 
   const handleDataSelect = useCallback(async (
     sourceVisual: InterpretedVisual,
@@ -844,6 +1108,7 @@ export const App: React.FC<AppProps> = ({
     const fieldName = fieldRef.slice('field:'.length);
     const sourceSpec = payload.plan.visuals.find((visual) => visual.name === sourceVisual.name);
     if (!sourceSpec) {return;}
+    selectMark(sourceVisual, sourceSpec, { fieldRef, rowIndex, value });
     const sourcePage = sourceSpec.page || 'Overview';
     if (drillthroughFields.get(sourcePage)?.has(fieldName)) {
       setDrillthroughSelection((current) => (
@@ -879,21 +1144,31 @@ export const App: React.FC<AppProps> = ({
         .map((rule) => rule.target),
     );
     if (explicitTargets.size === 0) {return;}
+    const field = physicalField(payload.plan, sourceSpec, fieldName);
     const candidates = payload.plan.visuals.filter((visual) => (
       visual.query
-      && String(visual.query.from_datasource ?? '') === sourceDatasource
+      && (field || readsSource(visual, sourceDatasource))
       && explicitTargets.has(visual.name)
     ));
-    interactionEngine.select(sourceVisual.name, fieldName, [value]);
+    interactionEngine.select(sourceVisual.name, field?.target_field ?? fieldName, [value], undefined, undefined, field?.target_entity);
     setActiveBookmarkId(null);
     setInteractionRevision((rev) => rev + 1);
     await refreshVisuals(candidates);
-  }, [drillthroughFields, interactionEngine, payload, refreshVisuals]);
+  }, [drillthroughFields, interactionEngine, payload, refreshVisuals, selectMark]);
 
   useLayoutEffect(() => {
+    setToggled((current) => current?.page === selectedPage ? current : null);
+  }, [selectedPage]);
+
+  useLayoutEffect(() => {
+    setToggled(null);
+    deferredRefresh.current.clear();
+    setMarkSelections({});
+    setMarkHighlights({});
     setActivePage('');
-    setFilterValues({});
+    setFilterValues(Object.fromEntries(savedSlicers.map((entry) => [entry.slicer, slicerShown(entry.field, entry.operator, entry.values)])));
     currentParameters.current = {};
+    parameterDefaults.current = {};
     setParameterValues({});
     setNavigatorSelections({});
     setNavigatorMarkSelections({});
@@ -903,6 +1178,19 @@ export const App: React.FC<AppProps> = ({
     setActiveBookmarkId(null);
     interactionResultTargets.current.clear();
   }, [interactionEngine]);
+
+  useLayoutEffect(() => {
+    concealedNames.current = concealed;
+    const due = payload?.plan.visuals.filter(({ name }) => !concealed.has(name) && deferredRefresh.current.delete(name));
+    if (due?.length) {void refreshVisuals(due);}
+  }, [concealed]);
+
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (toggled && page && document.activeElement === document.body) {
+      void loadToggledFocus().then(({ focusToggled }) => focusToggled(page, toggled));
+    }
+  }, [toggled]);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -924,7 +1212,7 @@ export const App: React.FC<AppProps> = ({
     }
     setPayload(null);
     if (!runtimeEndpoint) {
-      setError('version id is required');
+      setError(tr('Falta la versión del informe.', 'The report version is missing.'));
       setDataState('error');
       return dispose;
     }
@@ -947,7 +1235,11 @@ export const App: React.FC<AppProps> = ({
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted || (error instanceof RuntimeLoadError && error.code === 'aborted')) {return;}
-        setError(error instanceof Error && error.message || 'DataVIZ runtime unavailable');
+        if (error instanceof RuntimeLoadError && error.code === 'not_materialized') {
+          setDataState('empty');
+          return;
+        }
+        setError(error instanceof Error && error.message || tr('El servicio de datos no está disponible. Inténtalo de nuevo más tarde.', 'The data service is unavailable. Try again later.'));
         setDataState('error');
       });
 
@@ -955,6 +1247,7 @@ export const App: React.FC<AppProps> = ({
   }, [baseUrl, runtimeEndpoint, initialPayload, versionId, authToken, fetchImpl, runtimeReload]);
 
   const materializationToken = payload?.materialization_token;
+  const knownPlan = payload?.plan;
   const loadPage = useCallback((pageId: string) => {
     const session = pageSession.current;
     if (!runtimeEndpoint || !session || session.controller.signal.aborted || session.pendingPages.has(pageId)) {return;}
@@ -967,19 +1260,22 @@ export const App: React.FC<AppProps> = ({
       return next;
     });
     void fetchRuntime({
-      authToken, baseUrl, fetchImpl, endpoint: runtimeEndpoint, page: { id: pageId, materializationToken }, signal: controller.signal,
+      authToken, baseUrl, fetchImpl, endpoint: runtimeEndpoint,
+      page: { id: pageId, materializationToken, knownPlan }, signal: controller.signal,
     }).then((data) => {
       if (controller.signal.aborted) {return;}
       setPayload((current) => {
         if (!current || controller.signal.aborted) {return current;}
         const visuals = { ...data.results.visuals, ...current.results.visuals };
         const forecastModels = data.results.forecast_models;
+        const rowLimited = data.results.row_limited?.filter((name) => !(name in current.results.visuals)) ?? [];
         return {
           ...current,
           results: {
             ...current.results,
             visuals,
             ...(forecastModels && { forecast_models: { ...current.results.forecast_models, ...forecastModels } }),
+            ...(rowLimited.length && { row_limited: [...current.results.row_limited ?? [], ...rowLimited] }),
           },
         };
       });
@@ -1001,7 +1297,7 @@ export const App: React.FC<AppProps> = ({
       }
       setPageLoads((current) => new Map(current).set(pageId, error instanceof Error ? error.message : String(error)));
     }).finally(() => pendingPages.delete(pageId));
-  }, [authToken, baseUrl, fetchImpl, materializationToken, restartRuntime, runtimeEndpoint]);
+  }, [authToken, baseUrl, fetchImpl, knownPlan, materializationToken, restartRuntime, runtimeEndpoint]);
 
   const projectedPlan = useMemo(() => payload && ({
     ...payload.plan,
@@ -1034,7 +1330,7 @@ export const App: React.FC<AppProps> = ({
     try {
       const dataSelectionSources = new Set(
         (payload.plan.interactions ?? [])
-          .filter((rule) => rule.kind === 'filter' || rule.kind === 'highlight')
+          .filter((rule) => rule.kind === 'filter' || rule.kind === 'highlight' || isMarkRule(rule))
           .map((rule) => rule.source),
       );
       for (const visual of payload.plan.visuals) {
@@ -1061,15 +1357,16 @@ export const App: React.FC<AppProps> = ({
             void handleDataSelect(visual, fieldRef, value, rowIndex);
           },
           (visual) => dataSelectionSources.has(visual.name),
-          (visual) => navigatorMarkSelections[visual.name],
+          (visual) => navigatorMarkSelections[visual.name] ?? markHighlights[visual.name],
           runtimeEndpoint && dataState !== 'refreshing' ? loadWindow : undefined,
           windows,
+          runtimeEndpoint ? (visual, value) => { void handleParameterChange(visual, value); } : undefined,
         ),
       };
     } catch (error: unknown) {
       return { rendered: [], renderError: String(error instanceof Error ? error.message : error) };
     }
-  }, [dataState, drillthroughFields, filterValues, handleDataSelect, handleFilterChange, loadWindow, navigatorMarkSelections, payload, projectedPlan, runtimeEndpoint, windows]);
+  }, [dataState, drillthroughFields, filterValues, locale, handleDataSelect, handleFilterChange, handleParameterChange, loadWindow, markHighlights, navigatorMarkSelections, payload, projectedPlan, runtimeEndpoint, windows]);
 
   const mapViewContextValue = useMemo(() => ({
     onChange: (visualName: string, next: MapViewState) => {
@@ -1078,59 +1375,73 @@ export const App: React.FC<AppProps> = ({
     },
     views: mapViews,
   }), [mapViews]);
+  const imageClient = useMemo(
+    () => ({ authToken, baseUrl, endpoint: runtimeEndpoint, fetchImpl }),
+    [authToken, baseUrl, fetchImpl, runtimeEndpoint],
+  );
 
-  const activeError = error || renderError;
-  if (activeError) {return <main role="alert" className="dv-runtime-error">Runtime de DataVIZ no disponible: {activeError}</main>;}
-  if (dataState === 'loading' || !payload) {return <main aria-busy="true" className="dv-runtime-loading">Cargando DataVIZ…</main>;}
+  if (dataState === 'empty') {
+    return <main className="dv-runtime-empty"><p>{tr('Este informe todavía no tiene contenido.', 'This report has no content yet.')}</p></main>;
+  }
+  if (error || renderError) {
+    return <main role="alert" className="dv-runtime-error">{error || tr('No se pudo mostrar el informe.', 'The report could not be displayed.')}</main>;
+  }
+  if (dataState === 'loading' || !payload) {return <main aria-busy="true" className="dv-runtime-loading">{tr('Cargando DataVIZ…', 'Loading DataVIZ…')}</main>;}
 
-  if (!payload.plan.visuals || payload.plan.visuals.length === 0) {
+  if (!payload.plan.visuals || (payload.plan.visuals.length === 0 && pageNames.length < 2)) {
     return (
       <main className="dv-runtime-empty">
-        <p>Sin visuales.</p>
+        <p>{tr('Sin visuales.', 'No visuals.')}</p>
       </main>
     );
   }
 
   const pages = new Map<string, PageVisual<React.ReactElement>[]>();
+  const concealedPages: typeof pages = new Map();
   const embeddedAppData: React.ReactElement[] = [];
-  const unavailable = new Set<string>();
   const pageTitles = payload.plan.metadata?.page_titles;
   const pageTitle = (id: string) => {
     const title = pageTitles && typeof pageTitles === 'object' && Object.hasOwn(pageTitles, id)
       ? Reflect.get(pageTitles, id) : undefined;
-    return typeof title === 'string' && title.trim() ? title : id;
+    return pageLabel(typeof title === 'string' && title.trim() ? title : id);
+  };
+  const visualAccents = new Map(Object.entries(payload.plan.metadata?.visual_accents ?? {}));
+  const accentStyle = (name: string): Record<string, string> => {
+    const accent = String(visualAccents.get(name));
+    return /^#[0-9a-f]{6}$/i.test(accent) ? { '--dv-accent': accent } : {};
   };
   payload.plan.visuals.forEach((spec, index) => {
-    if (spec.geometry?.visibility === 'hidden') {return;}
+    const isConcealed = concealed.has(spec.name);
+    if (isConcealed && !toggles.has(spec.name)) {return;}
+    const placed = isConcealed ? concealedPages : pages;
     const page = spec.page || 'Overview';
-    const items = pages.get(page) ?? [];
+    const items = placed.get(page) ?? [];
     if (payload.plan.metadata?.origin === 'power_bi' && spec.kind === 'custom_visual'
       && !spec.custom_spec && spec.query && spec.title?.startsWith('PowerApps_')) {
-      if (page === selectedPage) {embeddedAppData.push(rendered[index]);}
-      pages.set(page, items);
+      if (page === selectedPage && !isConcealed) {embeddedAppData.push(rendered[index]);}
+      placed.set(page, items);
       return;
     }
     if (payload.plan.metadata?.origin === 'power_bi' && !spec.query && !spec.custom_spec && !reportActions.has(spec.name)) {
       if (spec.kind === 'text_box' && spec.title === 'textbox') {return;}
-      if (spec.kind === 'custom_visual') {
-        const title = spec.title ?? '';
-        if (page === selectedPage && !['shape', 'basicShape', 'visualGroup'].includes(title)) {
-          unavailable.add(POWER_BI_UNAVAILABLE_LABELS.get(title) ?? (title || 'Visual personalizado'));
-        }
+      const decoration = undrawnDecoration(spec);
+      if (decoration) {
+        if (decoration === 'unnamed') {return;}
+        items.push({ element: rendered[index], spec: { ...spec, kind: 'text_box' } });
+        placed.set(page, items);
         return;
       }
     }
-    items.push({ element: rendered[index], spec });
-    pages.set(page, items);
+    const title = importedVisualTitle(spec, payload.plan.metadata?.origin);
+    items.push({ element: rendered[index], spec: title === spec.title ? spec : { ...spec, title } });
+    placed.set(page, items);
   });
-  const reportContext = String(
-    (payload.plan.metadata?.source as Record<string, unknown> | undefined)?.artifact_name
-    || 'DataVIZ report',
-  );
+  const queriedVisuals = (page: string) => [pages, concealedPages]
+    .flatMap((placed) => placed.get(page) ?? []).map(({ spec }) => spec).filter((spec) => spec.query);
   const activeFilterLabels = Object.values(interactionState?.activeFilters ?? {})
-    .map((filter) => `${filter.target_field} ${filter.operator} ${filter.values ?? []}`);
+    .map((filter) => activeFilterLabel(filter.target_field, filter.operator, filter.values));
   for (const selection of Object.values(interactionState?.activeSelections ?? {})) {
-    if (selection.selected_values.length) {activeFilterLabels.push(`${selection.target_field} = ${selection.selected_values}`);}
+    if (selection.selected_values.length) {activeFilterLabels.push(activeFilterLabel(selection.target_field, 'in', selection.selected_values));}
   }
   for (const visual of payload.plan.visuals) {
     const role = visual.data_roles?.value;
@@ -1141,7 +1452,7 @@ export const App: React.FC<AppProps> = ({
   }
   const activeFilterCount = activeFilterLabels.length;
   const selectedPageVisuals = pages.get(selectedPage) ?? [];
-  const selectedVisuals = deduplicateCompactReplicas(selectedPageVisuals);
+  const selectedVisuals = swapSheets(deduplicateCompactReplicas(selectedPageVisuals), payload.results);
   const navigatorVisuals: PageVisual<React.ReactElement>[] = selectedNavigators.flatMap((navigator) => {
     const sourceSpec = payload.plan.visuals.find((visual) => visual.name === navigator.sourceVisualId);
     if (!sourceSpec) {return [];}
@@ -1153,18 +1464,20 @@ export const App: React.FC<AppProps> = ({
     };
     return [{
       element: (
-        <HierarchyNavigatorVisual
-          navigator={navigator}
-          onSelect={(selection) => handleNavigatorSelect(navigator, selection)}
-          results={sourceResults}
-          selectedId={navigatorSelections[navigator.navigationId]}
-          sourceRoles={sourceSpec.data_roles ?? {}}
-        />
+        <Suspense fallback={<span aria-busy="true">{tr('Navegador de jerarquía', 'Hierarchy Navigator')}</span>}>
+          <HierarchyNavigatorVisual
+            navigator={navigator}
+            onSelect={(selection) => handleNavigatorSelect(navigator, selection)}
+            results={sourceResults}
+            selectedId={navigatorSelections[navigator.navigationId]}
+            sourceRoles={sourceSpec.data_roles ?? {}}
+          />
+        </Suspense>
       ),
       spec,
     }];
   });
-  const layoutVisuals = [...selectedVisuals, ...navigatorVisuals];
+  const layoutVisuals = [...selectedVisuals, ...concealedPages.get(selectedPage) ?? [], ...navigatorVisuals];
   const usesGeometryLayout = geometryBounds(layoutVisuals) !== null;
   const hasActiveFilters = activeFilterCount > 0 || Object.keys(navigatorSelections).length > 0 || Object.keys(parameterValues).length > 0;
 
@@ -1224,8 +1537,13 @@ export const App: React.FC<AppProps> = ({
     setInteractionRevision((rev) => rev + 1);
   };
 
-  const handleReportAction = (sourceVisualName: string, action: ReportAction) => {
+  const handleReportAction = (sourceVisualName: string, action: ReportAction, choice?: number) => {
     if (!interactionEngine) {return;}
+    if (action.kind === 'bookmark') {
+      const page = action.targetPageId ?? selectedPage;
+      const steps = page === selectedPage && toggled?.steps || [];
+      setToggled({ page, steps: [...steps.filter(({ source }) => source !== sourceVisualName), { ...action, choice, source: sourceVisualName }] });
+    }
     const actionId = `${sourceVisualName}::action`;
     let nextState: ReturnType<InteractionEngine['getState']>;
     if (action.kind === 'back') {
@@ -1236,7 +1554,7 @@ export const App: React.FC<AppProps> = ({
       interactionEngine.navigate({
         action_id: actionId, kind: 'page_nav', target_page_id: action.targetPageId, trigger_source_id: sourceVisualName,
       });
-      const targetVisuals = (pages.get(action.targetPageId) ?? []).map(({ spec }) => spec).filter((spec) => spec.query);
+      const targetVisuals = queriedVisuals(action.targetPageId);
       nextState = interactionEngine.applyFilter({
         filter_id: `drillthrough:${action.targetPageId}`,
         operator: 'in',
@@ -1247,14 +1565,22 @@ export const App: React.FC<AppProps> = ({
       });
       if (targetVisuals.length > 0 && runtimeEndpoint) {void refreshVisuals(targetVisuals);}
     } else if (action.targetPageId) {
-      nextState = interactionEngine.navigate(action.kind === 'page'
-        ? { action_id: actionId, kind: 'page_nav', target_page_id: action.targetPageId, trigger_source_id: sourceVisualName }
-        : { action_id: actionId, kind: 'bookmark', parameters: { page_id: action.targetPageId }, trigger_source_id: sourceVisualName });
+      nextState = interactionEngine.navigate({
+        action_id: actionId, kind: action.kind === 'page' ? 'page_nav' : action.kind, target_page_id: action.targetPageId, trigger_source_id: sourceVisualName,
+      });
     } else {
       return;
     }
     setActivePage(nextState.currentPageId);
     setInteractionRevision((rev) => rev + 1);
+  };
+
+  const handleMarkMenu = (source: VisualSpec, action: MarkAction) => {
+    setMarkSelections((current) => {
+      const selected = current[source.name];
+      return selected ? { ...current, [source.name]: { ...selected, ran: [...selected.ran, action.name] } } : current;
+    });
+    applyMarkEffects(source, [action.effect]);
   };
 
   const handleDetailNavigation = (sourceVisualName: string, targetPage: string) => {
@@ -1270,15 +1596,13 @@ export const App: React.FC<AppProps> = ({
       });
     setActivePage(nextState.currentPageId);
     setInteractionRevision((rev) => rev + 1);
-    const targetVisuals = (pages.get(targetPage) ?? [])
-      .map(({ spec }) => spec)
-      .filter((spec) => spec.query);
+    const targetVisuals = queriedVisuals(targetPage);
     if (targetVisuals.length > 0 && runtimeEndpoint) {
       void refreshVisuals(targetVisuals);
     }
   };
 
-  const handleToggleTooltipPreview = (spec: VisualSpec, ttSpec: TooltipSpec) => {
+  const handleToggleTooltipPreview = (spec: VisualSpec) => {
     if (!interactionEngine) {return;}
     const currentTooltip = interactionEngine.getState().activeTooltip;
     if (currentTooltip?.source_visual_id === spec.name) {
@@ -1286,8 +1610,7 @@ export const App: React.FC<AppProps> = ({
       setInteractionRevision((rev) => rev + 1);
       return;
     }
-    const dataContext = summarizeVisualContext(spec, payload.results.visuals[spec.name], ttSpec.fields);
-    interactionEngine.showTooltip(spec.name, dataContext);
+    interactionEngine.showTooltip(spec.name);
     setInteractionRevision((rev) => rev + 1);
   };
 
@@ -1316,11 +1639,13 @@ export const App: React.FC<AppProps> = ({
     const clearedParameters = Object.fromEntries(payload.plan.visuals.flatMap((visual) => (
       Object.entries(visual.query?.parameters ?? {})
     )));
-    const indicatorUpdates = Object.fromEntries(Object.keys(parameters).map((key) => [key, clearedParameters[key] ?? null]));
+    const indicatorUpdates = Object.fromEntries(Object.keys(parameters).map((key) => [key, parameterDefaults.current[key] ?? clearedParameters[key] ?? null]));
     currentParameters.current = {};
     setParameterValues({});
     setNavigatorSelections({});
     setNavigatorMarkSelections({});
+    setMarkSelections({});
+    setMarkHighlights({});
     setDrillthroughSelection(null);
     setPayload((current) => applyParameterUpdatesToPayload(current, indicatorUpdates));
     setInteractionRevision((value) => value + 1);
@@ -1354,7 +1679,7 @@ export const App: React.FC<AppProps> = ({
     const candidates = payload.plan.visuals.filter((visual) => (
       visual.query
       && visual.page === navigator.pageId
-      && (!sourceDatasource || String(visual.query.from_datasource ?? '') === sourceDatasource)
+      && (!sourceDatasource || readsSource(visual, sourceDatasource))
     ));
     if (navigator.sourceSelection.emitField && sourceSpec) {
       setNavigatorMarkSelections((current) => ({
@@ -1375,7 +1700,7 @@ export const App: React.FC<AppProps> = ({
         interactionEngine.applyFilter({
           filter_id: `hierarchy-navigator:${navigator.navigationId}`,
           is_interactive_slicer: true,
-          name: 'Hierarchy Navigator',
+          name: tr('Navegador de jerarquía', 'Hierarchy Navigator'),
           operator: 'equals',
           scope: 'page',
           target_field: navigator.filter.targetField,
@@ -1398,6 +1723,18 @@ export const App: React.FC<AppProps> = ({
     if (sourceVisual?.query) {void refreshVisuals([sourceVisual]);}
   };
 
+  const navigatorChoices = (name: string): NavigatorChoice[] => {
+    const bookmarks = navigatorBookmarks?.get(name) ?? [];
+    return bookmarks.length ? bookmarks.map(({ action, label }, index) => ({
+      active: toggled?.page === selectedPage && toggled.steps.some((step) => step.source === name && step.choice === index),
+      key: String(index),
+      label,
+      onSelect: () => handleReportAction(name, action.targetPageId === selectedPage ? { ...action, targetPageId: null } : action, index),
+    })) : authoredBookmarks.map((bookmark) => ({
+      active: activeBookmarkId === bookmark.id, key: bookmark.id, label: bookmark.name, onSelect: () => handleApplyBookmark(bookmark),
+    }));
+  };
+
   const handleApplyBookmark = (snapshot: BookmarkSnapshot) => {
     if (!interactionEngine) {return;}
     if (snapshot.scopeKey && bookmarkScopeKey && snapshot.scopeKey !== bookmarkScopeKey) {
@@ -1414,6 +1751,8 @@ export const App: React.FC<AppProps> = ({
     setActiveBookmarkId(snapshot.id);
     setAnalysis(snapshot.analysis ?? {});
     setMapViews(snapshot.mapViews ? structuredClone(snapshot.mapViews) : {});
+    setMarkSelections({});
+    setMarkHighlights({});
     setDrillthroughSelection(null);
     setActivePage(restoredState.currentPageId);
 
@@ -1421,14 +1760,23 @@ export const App: React.FC<AppProps> = ({
       ? { ...snapshot.slicerValues }
       : {};
     for (const [filterId, filter] of Object.entries(restoredState.activeFilters)) {
-      const value = filter.values?.[0];
-      if (filter.is_interactive_slicer && (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')) {
-        restoredSlicers[filterId] = slicerOptionId(value);
+      if (filter.is_interactive_slicer && filter.values?.length) {
+        restoredSlicers[filterId] = slicerShown(filter.target_field, filter.operator, filter.values);
       }
     }
     replacePageSlicers(targetPage, restoredSlicers);
 
     const nextParameters: Record<string, unknown> = { ...snapshot.parameterStates };
+    for (const visual of payload.plan.visuals) {
+      const ref = visual.kind === 'slicer' ? visual.data_roles?.filter_target : undefined;
+      const name = ref?.startsWith('parameter:') ? ref.slice('parameter:'.length) : '';
+      const shown = ref && payload.results.visuals[visual.name]?.[ref];
+      if (name in nextParameters && !(name in currentParameters.current) && !(name in parameterDefaults.current) && shown !== undefined) {
+        parameterDefaults.current[name] = shown;
+      }
+    }
+    const parameterRefreshes = new Set(Object.keys({ ...currentParameters.current, ...nextParameters })
+      .flatMap((name) => [...parameterTargets(payload.plan, name)]));
     currentParameters.current = nextParameters;
     setParameterValues(nextParameters);
     setNavigatorSelections(snapshot.navigatorSelections ? { ...snapshot.navigatorSelections } : {});
@@ -1436,11 +1784,11 @@ export const App: React.FC<AppProps> = ({
       snapshot.navigatorMarkSelections ? structuredClone(snapshot.navigatorMarkSelections) : {},
     );
     setInteractionRevision((rev) => rev + 1);
-    setPayload((current) => applyParameterUpdatesToPayload(current, nextParameters));
+    setPayload((current) => applyParameterUpdatesToPayload(current, { ...parameterDefaults.current, ...nextParameters }));
 
     const restoredTargets = activeInteractionTargets(payload.plan, restoredState);
     const pageCandidates = payload.plan.visuals.filter((spec) => spec.query && (
-      interactionResultTargets.current.has(spec.name) || pendingRefresh.current?.targets.has(spec.name) || restoredTargets.has(spec.name)
+      interactionResultTargets.current.has(spec.name) || pendingRefresh.current?.targets.has(spec.name) || restoredTargets.has(spec.name) || parameterRefreshes.has(spec.name)
       || (spec.kind !== 'slicer' && (spec.page || 'Overview') === targetPage)
     ));
 
@@ -1449,52 +1797,27 @@ export const App: React.FC<AppProps> = ({
 
   const handleBookmarkListChange = (nextBookmarks: BookmarkSnapshot[]) => {
     setSavedBookmarks(nextBookmarks);
-    if (bookmarkScopeKey && storeBookmarks && !useRemoteBookmarks) {
-      saveScopedBookmarks(bookmarkScopeKey, nextBookmarks);
+    if (bookmarkScopeKey && storeBookmarks && !bookmarksError) {
+      void loadBookmarks().then((codec) => codec.saveScopedBookmarks(bookmarkScopeKey, nextBookmarks));
     }
   };
 
-  const handleCreateRemoteBookmark = async (draft: BookmarkSnapshot): Promise<BookmarkSnapshot> => {
+  const remoteActions = async () => {
     if (!runtimeEndpoint) {throw new Error('Runtime endpoint unavailable');}
-    const { createRemoteBookmark } = await loadRuntimeClient();
-    const created = await createRemoteBookmark(
-      { authToken, baseUrl, fetchImpl, runtimeEndpoint },
-      {
-        ...(draft.description ? { description: draft.description } : {}),
-        name: draft.name,
-        state: bookmarkStateToRemotePayload(draft),
-        visibility: 'private',
-      },
-    );
-    const mapped = bookmarkFromRemote(created, bookmarkScopeKey);
-    setSavedBookmarks((current) => [mapped, ...current.filter((item) => item.id !== mapped.id)]);
-    return mapped;
+    const [{ remoteBookmarkActions }, client, codec] = await Promise.all([loadRemoteBookmarks(), loadRuntimeClient(), loadBookmarks()]);
+    return remoteBookmarkActions(client, codec, { authToken, baseUrl, fetchImpl, runtimeEndpoint }, bookmarkScopeKey, setSavedBookmarks);
   };
 
-  const handleDeleteRemoteBookmark = async (bookmarkId: string): Promise<void> => {
-    if (!runtimeEndpoint) {throw new Error('Runtime endpoint unavailable');}
-    const { deleteRemoteBookmark } = await loadRuntimeClient();
-    await deleteRemoteBookmark({ authToken, baseUrl, fetchImpl, runtimeEndpoint }, bookmarkId);
-    setSavedBookmarks((current) => current.filter((item) => item.id !== bookmarkId));
+  const handleCreateRemoteBookmark = async (draft: BookmarkSnapshot) => (await remoteActions()).create(draft);
+
+  const handleDeleteRemoteBookmark = async (bookmarkId: string) => {
+    await (await remoteActions()).remove(bookmarkId);
     setActiveBookmarkId((current) => (current === bookmarkId ? null : current));
   };
 
-  const handleShareRemoteBookmark = async (
-    bookmarkId: string,
-    visibility: BookmarkVisibility,
-    sharedWith: readonly string[],
-  ): Promise<BookmarkSnapshot> => {
-    if (!runtimeEndpoint) {throw new Error('Runtime endpoint unavailable');}
-    const { shareRemoteBookmark } = await loadRuntimeClient();
-    const updated = await shareRemoteBookmark(
-      { authToken, baseUrl, fetchImpl, runtimeEndpoint },
-      bookmarkId,
-      { shared_with: sharedWith, visibility },
-    );
-    const mapped = bookmarkFromRemote(updated, bookmarkScopeKey);
-    setSavedBookmarks((current) => current.map((item) => (item.id === mapped.id ? mapped : item)));
-    return mapped;
-  };
+  const handleShareRemoteBookmark = async (bookmarkId: string, visibility: BookmarkVisibility, sharedWith: readonly string[]) => (
+    (await remoteActions()).share(bookmarkId, visibility, sharedWith)
+  );
 
   let activeTooltipPlan: RenderPlan | undefined;
   if (tooltipPage && tooltipReady) {
@@ -1514,73 +1837,254 @@ export const App: React.FC<AppProps> = ({
   const previousPageName = canNavigateBack ? navigationHistory[navigationHistory.length - 2] : '';
   const canvasState = canvasReady ? dataState : [...canvasPages].some((page) => pageLoads.get(page)) ? 'error' : 'loading';
 
+  const toolbar = (
+    <div className="dv-report-toolbar" role="toolbar" aria-label={tr('Acciones del reporte', 'Report actions')}>
+      {showClearFilters && (
+        <button
+          className="dv-clear-filters"
+          disabled={!hasActiveFilters}
+          onClick={clearFilters}
+          title={hasActiveFilters ? undefined : tr('Sin filtros activos en esta página', 'No active filters on this page')}
+          type="button"
+        >
+          <ActionIcon name="clear" /><span>{tr('Limpiar filtros', 'Clear filters')}</span>
+        </button>
+      )}
+      {canNavigateBack && (
+        <button
+          aria-label={`${tr('Volver a la página anterior', 'Back to previous page')} (${pageTitle(previousPageName)})`}
+          className="dv-report-action-btn"
+          onClick={handleBackNavigation}
+          type="button"
+        >
+          <ActionIcon name="back" /><span>{tr('Volver a', 'Back to')} {pageTitle(previousPageName)}</span>
+        </button>
+      )}
+      <button
+        aria-expanded={bookmarksOpen}
+        aria-haspopup="dialog"
+        aria-label={bookmarkLabel}
+        className="dv-report-action-btn"
+        onClick={(event) => {event.currentTarget.focus(); setBookmarksOpen((open) => !open);}}
+        type="button"
+      >
+        <ActionIcon name="bookmark" /><span>{locale === 'en' ? 'Bookmarks' : 'Marcadores'} ({savedBookmarks.length + authoredBookmarks.length})</span>
+      </button>
+      <button
+        aria-label={locale === 'en' ? 'Print or save as PDF' : 'Imprimir o guardar como PDF del navegador'}
+        className="dv-report-action-btn"
+        disabled={!canvasReady}
+        onClick={() => window.print()}
+        type="button"
+      >
+        <ActionIcon name="print" /><span>{locale === 'en' ? 'Print view (PDF)' : 'Imprimir vista (PDF)'}</span>
+      </button>
+    </div>
+  );
+  const pageNav = pageNames.length > 1 && (
+      <nav
+        aria-label={tr('Páginas del reporte', 'Report pages')}
+        className="dv-page-nav"
+        ref={navRef}
+      >
+        {navWindow.hasOverflow && (
+          <button
+            aria-label={tr('Ir a la página anterior', 'Go to the previous page')}
+            disabled={!navWindow.canPrev}
+            title={navWindow.canPrev ? undefined : tr('Ya estás en la primera página', 'First page')}
+            onClick={() => {
+              const target = pageNames[pageNames.indexOf(selectedPage) - 1];
+              if (target) {navigateToPage(target);}
+            }}
+            type="button"
+          >
+            &lsaquo;
+          </button>
+        )}
+        {navWindow.visible.map((page) => (
+          <button
+            aria-current={page === selectedPage ? 'page' : undefined}
+            key={page}
+            title={pageTitle(page)}
+            onClick={() => navigateToPage(page)}
+            type="button"
+          >
+            {pageTitle(page)}
+          </button>
+        ))}
+        {navWindow.hasOverflow && (
+          <>
+            <button
+              aria-label={tr('Ir a la página siguiente', 'Go to the next page')}
+              disabled={!navWindow.canNext}
+              title={navWindow.canNext ? undefined : tr('Ya estás en la última página', 'Last page')}
+              onClick={() => {
+                const target = pageNames[pageNames.indexOf(selectedPage) + 1];
+                if (target) {navigateToPage(target);}
+              }}
+              type="button"
+            >
+              &rsaquo;
+            </button>
+            <span className="dv-page-nav-status">
+              {tr('Página', 'Page')} {navWindow.position} {tr('de', 'of')} {navWindow.total}
+            </span>
+          </>
+        )}
+      </nav>
+    );
+  const page = (
+    <section aria-busy={canvasState === 'loading'} aria-label={pageTitle(selectedPage)} className="dv-page" data-page={selectedPage} ref={pageRef} tabIndex={-1}>
+      {!shell && <h1>{pageTitle(selectedPage)}</h1>}
+      {canvasReady && <MapViewStateContext.Provider value={mapViewContextValue}>
+        <ImageClientContext.Provider value={imageClient}>
+        <div className="dv-canvas-viewport">
+        <div
+          className={`dv-canvas ${usesGeometryLayout ? 'dv-canvas--geometry' : 'dv-canvas--grid'}`}
+          style={canvasSize(layoutVisuals)}
+        >
+          {selectedVisuals.map(({ spec, element }) => {
+            const reportAction = reportActions.get(spec.name);
+            const detailTarget = reportAction ? undefined : detailTargetsByVisual.get(spec.name);
+            const ttSpec = tooltipSpecsByVisual.get(spec.name);
+            const visualTitle = displayTitle(spec.title ?? '', spec.name);
+            const isTooltipOpen = activeTooltip?.source_visual_id === spec.name;
+            const markMenu = markSelections[spec.name]?.actions.filter((action) => !action.runsOnSelect) ?? [];
+            return (
+              <article
+                className={`dv-visual dv-visual--${layoutRole(spec)}`}
+                data-visual={spec.name}
+                data-visual-kind={spec.kind}
+                key={element.key}
+                style={{ ...geometryStyle(spec, layoutVisuals), ...accentStyle(spec.name) }}
+              >
+                {(detailTarget || ttSpec || markMenu.length > 0) && (
+                  <div className="dv-visual-context-actions">
+                    {markMenu.map((action) => (action.effect.kind === 'url' ? (
+                      <a className="dv-visual-context-btn" href={action.effect.url} key={action.name} rel="noopener noreferrer" target="_blank">
+                        {action.label}
+                      </a>
+                    ) : (
+                      <button className="dv-visual-context-btn" key={action.name} onClick={() => handleMarkMenu(spec, action)} type="button">
+                        {action.label}
+                      </button>
+                    )))}
+                    {detailTarget && (
+                      <button
+                        aria-label={`${tr('Ir a detalle', 'Go to detail')} ${detailTarget} ${tr('desde', 'from')} ${visualTitle}`}
+                        className="dv-visual-context-btn"
+                        onClick={() => handleDetailNavigation(spec.name, detailTarget)}
+                        type="button"
+                      >
+                        {tr('Ir a detalle', 'Go to detail')}: {detailTarget}
+                      </button>
+                    )}
+                    {ttSpec && (
+                      <button
+                        aria-expanded={isTooltipOpen}
+                        aria-haspopup="dialog"
+                        aria-label={`${tr('Vista previa de detalle para', 'Detail preview for')} ${visualTitle}`}
+                        className="dv-visual-context-btn"
+                        onClick={(event) => {event.currentTarget.focus(); handleToggleTooltipPreview(spec);}}
+                        type="button"
+                      >
+                        {ttSpec.target_page_id ? `${tr('Vista previa', 'Preview')}: ${pageTitle(ttSpec.target_page_id)}` : tr('Detalle emergente', 'Detail tooltip')}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {reportAction ? (
+                  <ReportActionButton
+                    action={reportAction}
+                    disabledReason={reportAction.kind === 'page' && !reportAction.targetPageId ? tr('La página de destino está vacía', 'The destination page is empty') : reportAction.kind === 'drillthrough' && !(
+                      drillthroughSelection?.pageId === selectedPage
+                      && reportAction.fields.includes(drillthroughSelection.field)
+                    ) ? `${tr('Selecciona un valor de', 'Select a value of')} ${reportAction.fields.join(tr(' o ', ' or '))} ${tr('para habilitar', 'to enable')}` : undefined}
+                    label={spec.shape?.text ?? (['actionButton', 'basicShape', 'shape'].includes(spec.title ?? '') ? undefined : spec.title)}
+                    onActivate={() => handleReportAction(spec.name, reportAction)}
+                  />
+                ) : ['decomposition_tree', 'key_influencers', 'qna'].includes(spec.kind)
+                  && !hasUnavailableVisualData(payload.results, spec.name) ? (
+                  <React.Suspense fallback={<p role="status">{tr('Cargando análisis…', 'Loading analysis…')}</p>}>
+                    <AnalysisVisual spec={analysisSpec(spec)} plan={payload.plan} data={payload.results.visuals[spec.name]}
+                      state={analysis[spec.name]} analyze={dataState === 'ready' ? analyze : undefined}
+                      onChange={(state) => {
+                        setActiveBookmarkId(null);
+                        setAnalysis((current) => ({ ...current, [spec.name]: state }));
+                      }} />
+                  </React.Suspense>
+                ) : spec.title === 'Page navigator' && !spec.query ? (
+                  <Suspense fallback={null}>
+                    <PageNavigator current={selectedPage} geometry={spec.geometry} onSelect={navigateToPage} pages={pageNames} titleOf={pageTitle} />
+                  </Suspense>
+                ) : isBookmarkNavigator(spec) ? (
+                  <Suspense fallback={null}>
+                    <BookmarkNavigator choices={navigatorChoices(spec.name)} geometry={spec.geometry} />
+                  </Suspense>
+                ) : element}
+              </article>
+            );
+          })}
+          {navigatorVisuals.map(({ spec, element }) => (
+            <article
+              className="dv-visual dv-visual--hierarchy-navigator"
+              data-visual-kind={spec.kind}
+              key={spec.name}
+              style={geometryStyle(spec, layoutVisuals)}
+            >
+              {element}
+            </article>
+          ))}
+        </div>
+      </div></ImageClientContext.Provider></MapViewStateContext.Provider>}
+      {canvasReady && embeddedAppData.map((element) => (
+        <details className="dv-embedded-data" key={element.key}>
+          <summary>{tr('Ver datos de Power Apps', 'Show Power Apps data')}</summary>
+          <div>{element}</div>
+        </details>
+      ))}
+    </section>
+  );
+  const natural = geometryBounds(layoutVisuals) ?? { height: 720, width: 1280 };
+
   return (
-    <main className="dv-runtime">
-      {payload.credential_scan && <CredentialWarningBanner report={payload.credential_scan} />}
-      <p className="dv-report-status" role="status">
-        <strong>{reportContext}</strong> | Datos {DATA_STATE_ES[canvasState]} | {pageTitle(selectedPage)} | Filtros {activeFilterCount}
+    <main className={shell ? 'dv-runtime dv-runtime--shell' : 'dv-runtime'} data-state={canvasState}>
+      <button className="dv-skip" onClick={() => pageRef.current?.focus()} type="button">
+        {locale === 'en' ? 'Skip to report' : 'Saltar al informe'}
+      </button>
+      <p aria-atomic="false" aria-busy={canvasState === 'loading' || canvasState === 'refreshing'} className="dv-report-status" role="status">
+        <strong>{reportContext}</strong> | <span>{dataStateLabel(canvasState)}</span> | <span>{pageTitle(selectedPage)}</span> | <span>{tr('Filtros', 'Filters')} {activeFilterCount}</span>
         {activeFilterLabels.map((label) => <span key={label}>{label}</span>)}
       </p>
-      {filterError && <p className="dv-filter-error" role="alert">Filtro no aplicado: {filterError}</p>}
+      {shell && (
+        <header className="dv-report-bar">
+          <div className="dv-report-heading">
+            <h1 title={pageTitle(selectedPage)}>{pageTitle(selectedPage)}</h1>
+            <span title={reportContext}>{reportContext.replace(/\.(?:twbx?|pbi[xpt])$/i, '')}</span>
+          </div>
+          {toolbar}
+        </header>
+      )}
+      {filterError && <p className="dv-filter-error" role="alert">{tr('Filtro no aplicado:', 'Filter not applied:')} {filterError}</p>}
       {[...new Set(requiredPages)].map((page) => {
         const failure = pageLoads.get(page);
         return failure && (
           <div className="dv-filter-error" key={page} role="alert">
-            {page}: {failure} <button onClick={() => loadPage(page)} type="button">Reintentar</button>
+            {page}: {failure} <button onClick={() => loadPage(page)} type="button">{tr('Reintentar', 'Retry')}</button>
           </div>
         );
       })}
-      <div className="dv-report-toolbar" role="toolbar" aria-label="Acciones del reporte">
-        {showClearFilters && (
-          <button
-            className="dv-clear-filters"
-            disabled={!hasActiveFilters}
-            onClick={clearFilters}
-            title={hasActiveFilters ? undefined : 'Sin filtros activos en esta página'}
-            type="button"
-          >
-            Limpiar filtros
-          </button>
-        )}
-        {canNavigateBack && (
-          <button
-            aria-label={`Volver a la página anterior (${pageTitle(previousPageName)})`}
-            className="dv-report-action-btn"
-            onClick={handleBackNavigation}
-            type="button"
-          >
-            Volver a {pageTitle(previousPageName)}
-          </button>
-        )}
-        <button
-          aria-expanded={bookmarksOpen}
-          aria-label={locale === 'en' ? 'Personal bookmarks' : 'Marcadores personales'}
-          className="dv-report-action-btn"
-          onClick={() => setBookmarksOpen((open) => !open)}
-          type="button"
-        >
-          {locale === 'en' ? 'Bookmarks' : 'Marcadores'} ({savedBookmarks.length + authoredBookmarks.length})
-        </button>
-        <button
-          aria-label={locale === 'en' ? 'Print or save as PDF' : 'Imprimir o guardar como PDF del navegador'}
-          className="dv-report-action-btn"
-          disabled={!canvasReady}
-          onClick={() => {
-            triggerNativeReportPrint({
-              pageTitle: selectedPage,
-              reportTitle: reportContext,
-            });
-          }}
-          type="button"
-        >
-          {locale === 'en' ? 'Print view (PDF)' : 'Imprimir vista (PDF)'}
-        </button>
-      </div>
+      {!shell && toolbar}
       {bookmarksOpen && interactionState && (
         <div
+          aria-label={bookmarkLabel}
           className="dv-report-bookmarks-panel"
+          ref={bookmarksPanel}
+          role="dialog"
+          tabIndex={-1}
           onKeyDown={(e) => {
-            if (e.key === 'Escape') {
+            if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
+              e.stopPropagation();
               setBookmarksOpen(false);
             }
           }}
@@ -1589,7 +2093,7 @@ export const App: React.FC<AppProps> = ({
             <Suspense
               fallback={
                 <p role="status" aria-busy="true">
-                  Cargando marcadores…
+                  {tr('Cargando marcadores…', 'Loading bookmarks…')}
                 </p>
               }
             >
@@ -1609,17 +2113,18 @@ export const App: React.FC<AppProps> = ({
                   slicerValues: filterValues,
                 }}
                 draftName={bookmarkDraftName}
-                error={remoteBookmarksError}
+                error={bookmarksError}
                 initialBookmarks={savedBookmarks}
-                loading={remoteBookmarksLoading}
+                loading={bookmarksLoading}
                 onApplyBookmark={handleApplyBookmark}
                 onBookmarkListChange={handleBookmarkListChange}
                 onCaptured={setActiveBookmarkId}
                 onCreateBookmark={useRemoteBookmarks ? handleCreateRemoteBookmark : undefined}
                 onDeleteBookmark={useRemoteBookmarks ? handleDeleteRemoteBookmark : undefined}
                 onDraftNameChange={setBookmarkDraftName}
-                onRetryLoad={useRemoteBookmarks ? () => setRemoteBookmarksReload((n) => n + 1) : undefined}
+                onRetryLoad={() => setBookmarksReload((n) => n + 1)}
                 onShareBookmark={useRemoteBookmarks ? handleShareRemoteBookmark : undefined}
+                pageTitle={pageTitle}
                 remoteMode={useRemoteBookmarks}
                 scopeKey={bookmarkScopeKey}
               />
@@ -1627,64 +2132,16 @@ export const App: React.FC<AppProps> = ({
           </BookmarkPanelBoundary>
         </div>
       )}
-      {pageNames.length > 1 && (
-        <nav
-          aria-label="Páginas del reporte"
-          className="dv-page-nav"
-          ref={navRef}
-        >
-          {navWindow.hasOverflow && (
-            <button
-              aria-label="Ir a la página anterior"
-              disabled={!navWindow.canPrev}
-              title={navWindow.canPrev ? undefined : 'Ya estás en la primera página'}
-              onClick={() => {
-                const target = pageNames[pageNames.indexOf(selectedPage) - 1];
-                if (target) {navigateToPage(target);}
-              }}
-              type="button"
-            >
-              &lsaquo;
-            </button>
-          )}
-          {navWindow.visible.map((page) => (
-            <button
-              aria-current={page === selectedPage ? 'page' : undefined}
-              key={page}
-              onClick={() => navigateToPage(page)}
-              type="button"
-            >
-              {pageTitle(page)}
-            </button>
-          ))}
-          {navWindow.hasOverflow && (
-            <>
-              <button
-                aria-label="Ir a la página siguiente"
-                disabled={!navWindow.canNext}
-                title={navWindow.canNext ? undefined : 'Ya estás en la última página'}
-                onClick={() => {
-                  const target = pageNames[pageNames.indexOf(selectedPage) + 1];
-                  if (target) {navigateToPage(target);}
-                }}
-                type="button"
-              >
-                &rsaquo;
-              </button>
-              <span aria-live="polite" className="dv-page-nav-status">
-                Página {navWindow.position} de {navWindow.total}
-              </span>
-            </>
-          )}
-        </nav>
-      )}
+      {!shell && pageNav}
       {canvasReady && selectedDrills.length > 0 && (
-        <div aria-label="Navegación de jerarquía" className="dv-drill-bar" role="group">
+        <div aria-label={tr('Navegación de jerarquía', 'Hierarchy navigation')} className="dv-drill-bar" role="group">
           {selectedDrills.map(({ visual, levels }) => {
             const levelIndex = Math.min(interactionState?.activeDrills[visual.spec.name]?.current_level_index ?? 0, levels.length - 1);
             const drillTitle = displayTitle(visual.spec.title || visual.spec.name, visual.spec.name);
             const canDown = levelIndex < levels.length - 1;
             const canUp = levelIndex > 0;
+            const up = tr('Subir nivel', 'Drill up');
+            const down = tr('Bajar nivel', 'Drill down');
             return (
               <div
                 className="dv-drill-control"
@@ -1692,133 +2149,52 @@ export const App: React.FC<AppProps> = ({
               >
                 <span className="dv-drill-title">{drillTitle}</span>
                 <button
-                  aria-label={`Subir nivel ${drillTitle}`}
+                  aria-label={`${up} ${drillTitle}`}
+                  className="dv-report-action-btn"
                   disabled={!canUp}
                   onClick={() => handleDrill(visual.spec.name, 'up')}
-                  title={canUp ? undefined : 'Ya estás en el nivel superior'}
+                  title={canUp ? undefined : tr('Ya estás en el nivel superior', 'Top level')}
                   type="button"
                 >
-                  Subir nivel
+                  {up}
                 </button>
                 <span aria-live="polite" className="dv-drill-level">
-                  Nivel actual: {levels[levelIndex]}
+                  {tr('Nivel actual:', 'Current level:')} {levels[levelIndex]}
                 </span>
                 <button
-                  aria-label={`Bajar nivel ${drillTitle}`}
+                  aria-label={`${down} ${drillTitle}`}
+                  className="dv-report-action-btn"
                   disabled={!canDown}
                   onClick={() => handleDrill(visual.spec.name, 'down')}
-                  title={canDown ? undefined : 'Ya estás en el nivel más profundo'}
+                  title={canDown ? undefined : tr('Ya estás en el nivel más profundo', 'Lowest level')}
                   type="button"
                 >
-                  Bajar nivel
+                  {down}
                 </button>
               </div>
             );
           })}
         </div>
       )}
-      <section aria-busy={canvasState === 'loading'} className="dv-page" data-page={selectedPage}>
-        <h1>{pageTitle(selectedPage)}</h1>
-        {unavailable.size > 0 && <p className="dv-unavailable" role="note">No disponible en esta vista: {[...unavailable].join(', ')}.</p>}
-        {canvasReady && <MapViewStateContext.Provider value={mapViewContextValue}><div className="dv-canvas-viewport">
-          <div
-            className={`dv-canvas ${usesGeometryLayout ? 'dv-canvas--geometry' : 'dv-canvas--grid'}`}
-            style={canvasSize(layoutVisuals)}
-          >
-            {selectedVisuals.map(({ spec, element }) => {
-              const reportAction = reportActions.get(spec.name);
-              const detailTarget = reportAction ? undefined : detailTargetsByVisual.get(spec.name);
-              const ttSpec = tooltipSpecsByVisual.get(spec.name);
-              const visualTitle = displayTitle(spec.title ?? '', spec.name);
-              const isTooltipOpen = activeTooltip?.source_visual_id === spec.name;
-              return (
-                <article
-                  className={`dv-visual dv-visual--${layoutRole(spec)}`}
-                  data-visual-kind={spec.kind}
-                  key={spec.name}
-                  style={geometryStyle(spec, layoutVisuals)}
-                >
-                  {(detailTarget || ttSpec) && (
-                    <div className="dv-visual-context-actions">
-                      {detailTarget && (
-                        <button
-                          aria-label={`Ir a detalle ${detailTarget} desde ${visualTitle}`}
-                          className="dv-visual-context-btn"
-                          onClick={() => handleDetailNavigation(spec.name, detailTarget)}
-                          type="button"
-                        >
-                          Ir a detalle: {detailTarget}
-                        </button>
-                      )}
-                      {ttSpec && (
-                        <button
-                          aria-expanded={isTooltipOpen}
-                          aria-label={`Vista previa de detalle para ${visualTitle}`}
-                          className="dv-visual-context-btn"
-                          onClick={() => handleToggleTooltipPreview(spec, ttSpec)}
-                          type="button"
-                        >
-                          {ttSpec.target_page_id ? `Vista previa: ${ttSpec.target_page_id}` : 'Detalle emergente'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {reportAction ? (
-                    <ReportActionButton
-                      action={reportAction}
-                      disabledReason={reportAction.kind === 'drillthrough' && !(
-                        drillthroughSelection?.pageId === selectedPage
-                        && reportAction.fields.includes(drillthroughSelection.field)
-                      ) ? `Selecciona un valor de ${reportAction.fields.join(' o ')} para habilitar` : undefined}
-                      label={spec.title && spec.title !== 'actionButton' ? spec.title : undefined}
-                      onActivate={() => handleReportAction(spec.name, reportAction)}
-                    />
-                  ) : ['decomposition_tree', 'key_influencers', 'qna'].includes(spec.kind) ? (
-                    <React.Suspense fallback={<p role="status">Cargando análisis…</p>}>
-                      <AnalysisVisual spec={analysisSpec(spec)} plan={payload.plan} data={payload.results.visuals[spec.name]}
-                        state={analysis[spec.name]} analyze={dataState === 'ready' ? analyze : undefined}
-                        onChange={(state) => {
-                          setActiveBookmarkId(null);
-                          setAnalysis((current) => ({ ...current, [spec.name]: state }));
-                        }} />
-                    </React.Suspense>
-                  ) : element}
-                </article>
-              );
-            })}
-            {navigatorVisuals.map(({ spec, element }) => (
-              <article
-                className="dv-visual dv-visual--hierarchy-navigator"
-                data-visual-kind={spec.kind}
-                key={spec.name}
-                style={geometryStyle(spec, layoutVisuals)}
-              >
-                {element}
-              </article>
-            ))}
-          </div>
-        </div></MapViewStateContext.Provider>}
-        {canvasReady && embeddedAppData.map((element) => (
-          <details className="dv-embedded-data" key={element.key}>
-            <summary>Ver datos de Power Apps</summary>
-            <div>{element}</div>
-          </details>
-        ))}
-      </section>
+      {shell ? (
+        <ZoomableViewport footer={pageNav} height={natural.height} locale={locale} width={natural.width}>{page}</ZoomableViewport>
+      ) : page}
       {activeTooltip && (
         <Suspense fallback={null}>
         <PageTooltipOverlay
+          key={activeTooltip.source_visual_id}
           onClose={() => {
             interactionEngine?.hideTooltip();
             setInteractionRevision((rev) => rev + 1);
           }}
+          fields={activeTooltip.fields}
+          sourceSpec={payload.plan.visuals.find((visual) => visual.name === activeTooltip.source_visual_id)}
           state={{
             tooltipId: activeTooltip.tooltip_id,
-            dataContext: activeTooltip.dataPoint,
             isVisible: true,
             position: { x: 100, y: 120 },
             sourceVisualId: activeTooltip.source_visual_id,
-            targetPageId: activeTooltip.target_page_id ?? selectedPage,
+            targetPageId: pageTitle(activeTooltip.target_page_id ?? selectedPage),
           }}
           targetPlan={activeTooltipPlan}
           targetResults={payload.results}

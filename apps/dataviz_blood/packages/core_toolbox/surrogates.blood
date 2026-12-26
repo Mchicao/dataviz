@@ -1,0 +1,112 @@
+namespace dv.core_toolbox
+
+priv struct Surrogate {
+    table: str
+    original: str
+    column: str
+}
+
+priv fn unquoted(token: str) -> str {
+    let value = dv.pycompat.strip(token)
+    if !value.starts_with("'") || !value.ends_with("'") { return value }
+    if value.len() < 2 { return "" }
+    let inner = value[1..value.len() - 1].clone()
+    inner.replace("''", "'")
+}
+
+priv fn after_word(text: str, word: str) -> Option<str> {
+    if !text.starts_with(word) { return .None }
+    let rest = text[word.len()..].clone()
+    let body = dv.pycompat.lstrip(rest)
+    if body.len() == rest.len() { return .None }
+    if !body.is_empty() { return .Some(body) }
+    let last = std.text.char_start_before(rest, rest.len())
+    if last == 0 { .None } else { .Some(rest[last..].clone()) }
+}
+
+priv fn table_name(line: str) -> Option<str> {
+    match after_word(line, "table") {
+        .Some(found) => .Some(unquoted(found)),
+        .None => .None,
+    }
+}
+
+priv fn column_name(line: str) -> Option<str> {
+    let .Some(found) = after_word(dv.pycompat.lstrip(line), "column") else { return .None }
+    let first = std.text.decode_char(found, 0).len
+    let end = (try found.find_from("=", first)).ok() ?? found.len()
+    .Some(unquoted(found[0..end]))
+}
+
+priv fn annotation_value(line: str) -> Option<str> {
+    let .Some(found) = after_word(dv.pycompat.lstrip(line), "annotation") else { return .None }
+    let name = "PBI_Bridge_CaseOriginal"
+    if !found.starts_with(name) { return .None }
+    let rest = dv.pycompat.lstrip(found[name.len()..])
+    if !rest.starts_with("=") || rest.len() == 1 { return .None }
+    let value = dv.pycompat.strip(rest[1..])
+    if !value.is_empty() { return .Some(value) }
+    .Some(rest[std.text.char_start_before(rest, rest.len())..].clone())
+}
+
+priv fn annotation_error(code: str, file: u64, raw: Option<str>) -> Raised {
+    let error = std.json.object()
+    error.push("code", json_text(code))
+    error.push("file_index", std.json.Value.from_u64(file))
+    if raw is .Some(text) { error.push("raw", json_text(text)) }
+    Raised { error: error.finish() }
+}
+
+priv fn original_name(raw: str, file: u64) -> str fails { Raised } {
+    let .Some(value) = dv.tableau_parser.loose_json(raw) else {
+        fail annotation_error("annotation_json", file, .Some(raw.clone()))
+    }
+    let .Some(name) = value.as_str() else { fail annotation_error("annotation_invalid", file, .None) }
+    if name.is_empty() { fail annotation_error("annotation_invalid", file, .None) }
+    name
+}
+
+priv fn case_surrogates(files: Vec<str>) -> std.json.Value fails { Raised } {
+    let order: Vec<Surrogate> = []
+    let positions = std.BTreeMap.new<(str, str), u64>()
+    for file in 0..files.len() {
+        let table = ""
+        let column = ""
+        for line in dv.pycompat.splitlines(files[file]) {
+            if table_name(line) is .Some(name) {
+                table = move name
+                column = ""
+                continue
+            }
+            if column_name(line) is .Some(name) {
+                column = move name
+                continue
+            }
+            let .Some(raw) = annotation_value(line) else { continue }
+            if table.is_empty() || column.is_empty() { continue }
+            let original = original_name(raw, file)?
+            let key = (table.clone(), original.clone())
+            if positions.get_cloned(key) is .Some(index) {
+                if order[index].column != column {
+                    let error = std.json.object()
+                    error.push("code", json_text("ambiguous"))
+                    error.push("table", json_text(table))
+                    error.push("original", json_text(original))
+                    fail Raised { error: error.finish() }
+                }
+                continue
+            }
+            positions.insert(move key, order.len())
+            order.push(Surrogate { table: table.clone(), original: move original, column: column.clone() })
+        }
+    }
+    let items = std.buf.new<std.json.Value>()
+    for found in order {
+        let entry = std.buf.new<std.json.Value>()
+        entry.push(json_text(found.table))
+        entry.push(json_text(found.original))
+        entry.push(json_text(found.column))
+        items.push(.List { items: entry })
+    }
+    .List { items }
+}

@@ -1,0 +1,196 @@
+namespace dv.service_catalog
+
+priv const STATE_KEYS: [str; 11] = [
+    "schema_version", "target_page_id", "active_filters", "active_selections", "parameter_states", "active_drills", "slicer_values",
+    "navigator_selections", "navigator_mark_selections", "analysis", "map_views",
+]
+priv const FILTER_KEYS: [str; 9] = [
+    "filter_id", "name", "target_field", "target_entity", "operator", "values", "scope", "target_visual_ids", "is_interactive_slicer",
+]
+priv const SELECTION_KEYS: [str; 7] = [
+    "selection_id", "source_visual_id", "target_field", "selected_values", "behavior", "mode", "is_cleared_on_deselect",
+]
+priv const DRILL_KEYS: [str; 7] = [
+    "drill_id", "target_visual_id", "hierarchy_levels", "current_level_index", "allow_drill_down", "allow_drill_up", "drill_through_page_id",
+]
+priv const MAP_VIEW_KEYS: [str; 7] = ["mode", "zoom", "centerLon", "center_lon", "centerLat", "center_lat", "clustering"]
+priv const MAP_MODES: [str; 3] = ["polygons", "points", "heatmap"]
+
+priv fn validate_scalar_dict(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid string map in bookmark state.")? {
+        let key = clean_state_key(entry.0)?
+        out.push(key, json_text(state_string(.Some(entry.1), 0, 500, false, true)?))
+    }
+    out.finish()
+}
+
+priv fn validate_parameters(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid parameter_states.")? {
+        let key = clean_state_key(entry.0)?
+        if !is_safe_scalar(entry.1) && !is_scalar_list(entry.1, 0, 128) { fail bookmark_validation_error("Invalid parameter value.") }
+        out.push(key, entry.1)
+    }
+    out.finish()
+}
+
+priv fn validate_filters(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid active_filters.")? {
+        let key = clean_state_key(entry.0)?
+        let item = entry.1
+        only_keys(item, FILTER_KEYS, "Invalid filter entry.")?
+        let clean = std.json.object()
+        let filter_id = state_string(item.get_view("filter_id"), 1, 200, true, false)?
+        let target_field = state_string(item.get_view("target_field"), 1, 200, true, false)?
+        let operator = state_string(item.get_view("operator"), 1, 64, false, false)?
+        clean.push("filter_id", json_text(filter_id))
+        clean.push("target_field", json_text(target_field))
+        clean.push("operator", json_text(operator))
+        copy_string(item, mut clean, "name", 0, 200, false)?
+        copy_string(item, mut clean, "target_entity", 0, 200, true)?
+        copy_string(item, mut clean, "scope", 1, 64, false)?
+        copy_flag(item, mut clean, "is_interactive_slicer", "Invalid filter flag.")?
+        if item.get_view("target_visual_ids") is .Some(ids) {
+            clean.push("target_visual_ids", string_list(ids, 128, false, "Invalid filter target_visual_ids.")?)
+        }
+        if item.get_view("values") is .Some(values) {
+            if !is_scalar_list(values, 0, 128) { fail bookmark_validation_error("Invalid filter values.") }
+            clean.push("values", values)
+        }
+        out.push(key, clean.finish())
+    }
+    out.finish()
+}
+
+priv fn validate_selections(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid active_selections.")? {
+        let key = clean_state_key(entry.0)?
+        let item = entry.1
+        if is_safe_scalar(item) {
+            out.push(key, item)
+            continue
+        }
+        only_keys(item, SELECTION_KEYS, "Invalid selection value.")?
+        let selection_id = state_string(item.get_view("selection_id"), 1, 200, false, false)?
+        let source_visual_id = state_string(item.get_view("source_visual_id"), 1, 200, false, false)?
+        let target_field = state_string(item.get_view("target_field"), 1, 200, true, false)?
+        let .Some(selected) = item.get_view("selected_values") else { fail bookmark_validation_error("Invalid active selection object.") }
+        if !is_scalar_list(selected, 0, 128) { fail bookmark_validation_error("Invalid active selection object.") }
+        let clean = std.json.object()
+        clean.push("selection_id", json_text(selection_id))
+        clean.push("source_visual_id", json_text(source_visual_id))
+        clean.push("target_field", json_text(target_field))
+        clean.push("selected_values", selected)
+        copy_string(item, mut clean, "behavior", 1, 64, false)?
+        copy_string(item, mut clean, "mode", 1, 64, false)?
+        copy_flag(item, mut clean, "is_cleared_on_deselect", "Invalid active selection flag.")?
+        out.push(key, clean.finish())
+    }
+    out.finish()
+}
+
+priv fn validate_drills(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid active_drills.")? {
+        let key = clean_state_key(entry.0)?
+        let item = entry.1
+        only_keys(item, DRILL_KEYS, "Invalid drill entry.")?
+        let drill_id = state_string(item.get_view("drill_id"), 1, 200, false, false)?
+        let target_visual_id = state_string(item.get_view("target_visual_id"), 1, 200, false, false)?
+        let .Some(raw_levels) = item.get_view("hierarchy_levels") else { fail bookmark_validation_error("Invalid drill state.") }
+        if !raw_levels.is_array() || raw_levels.len() > 32 { fail bookmark_validation_error("Invalid drill state.") }
+        let .Some(level_index) = whole_number(item.get_view("current_level_index")) else { fail bookmark_validation_error("Invalid drill state.") }
+        let levels = string_list(raw_levels, 32, true, "Invalid drill state.")?
+        let last = if levels.len() == 0 { 0 } else { levels.len().to_i64() - 1 }
+        if level_index > last { fail bookmark_validation_error("Invalid drill level index.") }
+        let clean = std.json.object()
+        clean.push("drill_id", json_text(drill_id))
+        clean.push("target_visual_id", json_text(target_visual_id))
+        clean.push("hierarchy_levels", levels)
+        clean.push("current_level_index", std.json.Value.from_i64(level_index))
+        copy_flag(item, mut clean, "allow_drill_down", "Invalid drill flag.")?
+        copy_flag(item, mut clean, "allow_drill_up", "Invalid drill flag.")?
+        if item.get_view("drill_through_page_id") is .Some(page) {
+            clean.push("drill_through_page_id", if page.is_null() { .Null } else { json_text(state_string(.Some(page), 1, 200, false, false)?) })
+        }
+        out.push(key, clean.finish())
+    }
+    out.finish()
+}
+
+priv fn validate_nav_marks(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid navigator_mark_selections.")? {
+        let key = clean_state_key(entry.0)?
+        only_keys(entry.1, ["fieldRef", "value"], "Invalid navigator mark.")?
+        let field_ref = state_string(entry.1.get_view("fieldRef"), 1, 200, true, false)?
+        let .Some(value) = entry.1.get_view("value") else { fail bookmark_validation_error("Invalid navigator mark payload.") }
+        if !(value.is_str() || value.is_number()) || !is_safe_scalar(value) { fail bookmark_validation_error("Invalid navigator mark payload.") }
+        let clean = std.json.object()
+        clean.push("fieldRef", json_text(field_ref))
+        clean.push("value", value)
+        out.push(key, clean.finish())
+    }
+    out.finish()
+}
+
+priv fn coordinate(view_state: std.json.Value, camel: str, snake: str) -> Option<f64> {
+    if view_state.get_view(camel) is .Some(found) { return finite_number(.Some(found)) }
+    finite_number(view_state.get_view(snake))
+}
+
+priv fn validate_map_views(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, 32, "Invalid map_views.")? {
+        let key = clean_state_key(entry.0)?
+        let item = entry.1
+        only_keys(item, MAP_VIEW_KEYS, "Invalid map view entry.")?
+        let twice = (item.get_view("centerLon").is_some() && item.get_view("center_lon").is_some())
+            || (item.get_view("centerLat").is_some() && item.get_view("center_lat").is_some())
+        if twice { fail bookmark_validation_error("Duplicate map center coordinates.") }
+        let invalid = "Invalid map view parameters."
+        let mode = member_text(item, "mode") ?? ""
+        let .Some(zoom) = finite_number(item.get_view("zoom")) else { fail bookmark_validation_error(invalid) }
+        let .Some(lon) = coordinate(item, "centerLon", "center_lon") else { fail bookmark_validation_error(invalid) }
+        let .Some(lat) = coordinate(item, "centerLat", "center_lat") else { fail bookmark_validation_error(invalid) }
+        let clustering = match item.get_view("clustering") {
+            .Some(flag) => flag.as_bool() ?? fail bookmark_validation_error(invalid)
+            .None => false
+        }
+        let inside = zoom >= 1.0 && zoom <= 16.0 && lon >= -180.0 && lon <= 180.0 && lat >= -90.0 && lat <= 90.0
+        if !is_one_of(mode, MAP_MODES) || !inside { fail bookmark_validation_error(invalid) }
+        let clean = std.json.object()
+        clean.push("mode", json_text(mode))
+        clean.push("zoom", float_value(zoom))
+        clean.push("centerLon", float_value(lon))
+        clean.push("centerLat", float_value(lat))
+        clean.push("clustering", json_flag(clustering))
+        out.push(key, clean.finish())
+    }
+    out.finish()
+}
+
+pub fn validate_bookmark_state(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    only_keys(raw, STATE_KEYS, "Unexpected keys in bookmark state.")?
+    let target_page_id = clean_text(member_text(raw, "target_page_id"), 1, 200, "target_page_id")?
+    let schema: Option<str> = if raw.get_view("schema_version").is_some() { member_text(raw, "schema_version") } else { Option.Some("1.0.0") }
+    let schema_version = clean_text(schema, 1, 32, "schema_version")?
+    let out = std.json.object()
+    out.push("schema_version", json_text(schema_version))
+    out.push("target_page_id", json_text(target_page_id))
+    out.push("active_filters", validate_filters(raw.get_view("active_filters"))?)
+    out.push("active_selections", validate_selections(raw.get_view("active_selections"))?)
+    out.push("parameter_states", validate_parameters(raw.get_view("parameter_states"))?)
+    out.push("active_drills", validate_drills(raw.get_view("active_drills"))?)
+    out.push("slicer_values", validate_scalar_dict(raw.get_view("slicer_values"))?)
+    out.push("navigator_selections", validate_scalar_dict(raw.get_view("navigator_selections"))?)
+    out.push("navigator_mark_selections", validate_nav_marks(raw.get_view("navigator_mark_selections"))?)
+    out.push("analysis", validate_analysis(raw.get_view("analysis"))?)
+    out.push("map_views", validate_map_views(raw.get_view("map_views"))?)
+    let state = out.finish()
+    if encoded_len(state)? > MAX_BOOKMARK_STATE_BYTES { fail bookmark_validation_error("Bookmark state exceeds maximum size.") }
+    state
+}

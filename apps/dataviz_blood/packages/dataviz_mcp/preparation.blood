@@ -1,0 +1,219 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_STEPS: u64 = 64
+
+priv fn step_catalogue() -> Vec<(str, str)> {
+    [
+        ("rename", "column,to"),
+        ("remove", "columns[]"),
+        ("select", "columns[]"),
+        ("deduplicate", "columns[]"),
+        ("filter", "column,operator:eq|ne|contains|gt|gte|lt|lte|is_null|not_null,value?"),
+        ("replace", "column,from,to"),
+        ("split", "column,delimiter,into[]"),
+        ("combine", "columns[],delimiter,to"),
+        ("change_type", "column,physical_type:string|int64|decimal|date|boolean,nullable?,precision?,scale?"),
+        ("trim", "column"),
+        ("skip", "count"),
+        ("append", "table"),
+        ("join", "table,left_on,right_on,how:inner|left"),
+        ("unpivot", "columns[],attribute,value"),
+        ("pivot", "column,values_from"),
+        ("calculate", "left,right,operator:add|subtract|multiply|divide,to"),
+        ("sort", "column,descending?"),
+    ]
+}
+
+pub fn matching_steps(terms: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let steps = step_catalogue()
+    for i in 0..steps.len() {
+        if terms.contains(steps[i].0) { out.push("op=${steps[i].0},${steps[i].1}") }
+    }
+    out
+}
+
+priv fn is_known_step(op: str) -> bool {
+    let steps = step_catalogue()
+    for i in 0..steps.len() {
+        if steps[i].0 == op { return true }
+    }
+    false
+}
+
+pub fn valid_steps(value: std.json.Value) -> bool {
+    if !value.is_array() || value.len() > MAX_STEPS { return false }
+    for step in items_of(value) {
+        if !is_known_step(text_member(step, "op") ?? "") { return false }
+    }
+    true
+}
+
+priv fn canonical_step(step: std.json.Value) -> std.json.Value {
+    if !is_text(step, "op", "change_type") { return step.clone() }
+    let canonical = match text_member(step, "physical_type") ?? "" {
+        "integer" | "int" | "bigint" => "int64",
+        "number" | "numeric" | "float" | "double" => "decimal",
+        "text" => "string",
+        "bool" => "boolean",
+        _ => return step.clone(),
+    }
+    with_member(step, "physical_type", text(canonical))
+}
+
+pub fn canonical_types(steps: std.json.Value) -> std.json.Value {
+    if !steps.is_array() { return steps.clone() }
+    list([canonical_step(step) for step in items_of(steps)])
+}
+
+priv fn has_type_step(steps: Vec<std.json.Value>, column: std.json.Value) -> bool {
+    for step in steps {
+        if is_text(step, "op", "change_type") && same_json(member(step, "column"), column) { return true }
+    }
+    false
+}
+
+pub fn inferred_steps(preview: std.json.Value, steps: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for field in items_of(member(preview, "schema")) {
+        if !is_text(field, "physical_type", "string") { continue }
+        let suggested = member(field, "suggested_type")
+        let .Some(kind) = text_member(suggested, "physical_type") else { continue }
+        let column = member(field, "name")
+        if kind == "string" || has_type_step(steps, column) { continue }
+        let step = Record.new()
+        step.put("op", text("change_type"))
+        step.put("column", column)
+        for key in ["physical_type", "precision", "scale"] {
+            let entry = member(suggested, key)
+            if !(entry is .Null) { step.put(key, entry) }
+        }
+        out.push(step.finish())
+    }
+    out
+}
+
+priv fn operations_view() -> std.json.Value {
+    let sorted = std.BTreeMap.new<str, str>()
+    let steps = step_catalogue()
+    for i in 0..steps.len() { sorted.insert(steps[i].0.clone(), steps[i].1.clone()) }
+    let entries = sorted.entries_cloned()
+    let held = Record.new()
+    for i in 0..entries.len() { held.put(entries[i].0, text(entries[i].1)) }
+    let out = Record.new()
+    out.put("steps", held.finish())
+    out.put("usage", text("Each step is an object with op and the listed fields. [] means array. ? means optional. Supply tables by alias for join/append. Preview before writing."))
+    out.finish()
+}
+
+priv fn with_inferred_types(token: str, path: Vec<str>, body: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let steps = items_of(member(body, "steps"))
+    let probe = Record.new()
+    probe.put("action", text("preview"))
+    probe.put("csv_text", member(body, "csv_text"))
+    probe.put("steps", list(steps))
+    probe.put("limit", number(1))
+    if has(body, "tables") { probe.put("tables", member(body, "tables")) }
+    let preview = post_json(token, path, probe.finish())?
+    let extra = inferred_steps(preview, steps)
+    if steps.len() + extra.len() > MAX_STEPS { return body.clone() }
+    for step in extra { steps.push(step.clone()) }
+    with_member(body, "steps", list(steps))
+}
+
+priv fn bind_table(token: str, project: str, body: std.json.Value, key: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let call = backend_call("POST", token, ["api", "projects", project.clone(), "tabular-sources", "bind"])
+    call.query = [
+        ("source_id", task_field(body, "entity")?),
+        ("base_version", member(body, "base_version").encode()),
+        ("base_checksum", task_field(body, "base_checksum")?),
+    ]
+    call.payload = .Csv { content: task_field(body, "csv_text")? }
+    call.min_timeout_ms = MAX_LOAD_MS
+    submit_call(call, key)?
+}
+
+priv fn is_saved(result: std.json.Value, project: str) -> bool {
+    let version = member(result, "version")
+    if !is_text(version, "project_id", project) || text_member(version, "id").is_none() { return false }
+    let .Bool { value: replayed } = member(result, "replayed") else { return false }
+    if replayed { return true }
+    let .Some(source) = u64_member(result, "source_rows") else { return false }
+    u64_member(result, "target_rows") is .Some(target) && target == source
+}
+
+priv fn column_types(steps: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    for step in items_of(steps) {
+        if !is_text(step, "op", "change_type") { continue }
+        if text_member(step, "column") is .Some(column) { out.put(column, member(step, "physical_type")) }
+    }
+    out.finish()
+}
+
+priv fn write_table(token: str, action: str, project: str, path: Vec<str>, body: std.json.Value, key: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let sent = if action == "create" { with_inferred_types(token, path, body)? } else { body.clone() }
+    let result = if action == "bind" { bind_table(token, project, sent, key)? } else { submit(token, path, sent, key)? }
+    if !is_saved(result, project) { fail inconsistent_version() }
+    let version = member(result, "version")
+    let out = Record.new()
+    out.put("version_id", member(version, "id"))
+    out.put("base_version", member(version, "version_number"))
+    out.put("base_checksum", member(version, "checksum"))
+    out.put("replayed", member(result, "replayed"))
+    out.put("source_rows", member(result, "source_rows"))
+    out.put("target_rows", member(result, "target_rows"))
+    if action == "create" { out.put("column_types", column_types(member(sent, "steps"))) }
+    if action == "bind" {
+        out.put("next", text("Inspect this draft with runtime_state_get(version_id, first_page=true). For the next missing table use bind with this base_version and base_checksum and a new idempotency_key."))
+    }
+    out.finish()
+}
+
+priv fn is_escaped_csv(content: str) -> bool {
+    !content.contains("\r") && !content.contains("\n") && content.contains("\\n")
+}
+
+priv fn saturating_sum(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+
+pub fn preview_view(raw: std.json.Value, body: std.json.Value, offset: u64) -> std.json.Value fails { ToolFailure } {
+    if !raw.is_object() {
+        if !sdk_result_fits(raw) { fail inconsistent_version() }
+        return raw.clone()
+    }
+    let out = Record.from_value(typed_rows(raw))
+    if whole_i64(out.get("row_count")) is .Some(0) && is_escaped_csv(text_member(body, "csv_text") ?? "") {
+        out.put("warning", text("No line breaks found. Send csv_text as an array of CSV lines, including the header."))
+    }
+    let rows = items_of(out.get("rows"))
+    let shown = out.finish()
+    while !sdk_result_fits(shown) {
+        if !member(shown, "rows").is_array() { fail inconsistent_version() }
+        if rows.len() <= 1 { break }
+        let _ = try rows.pop()
+        shown = with_member(with_member(shown, "rows", list(rows)), "next_offset", number(saturating_sum(offset, rows.len())))
+    }
+    shown
+}
+
+pub fn run_preparation(token: str, action: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    if action == "operations" { return operations_view() }
+    let project = task_field(args, "project_id")?
+    let path: Vec<str> = ["api", "projects", project.clone(), "tabular-sources", "prepare"]
+    let held = Record.from_value(args)
+    let _ = held.swap_remove("project_id")
+    let key = held.swap_remove("idempotency_key")
+    held.put("action", text(action))
+    if held.has("steps") { held.put("steps", canonical_types(held.get("steps"))) }
+    let body = held.finish()
+    scan_forbidden_carriers(body, "preparation")?
+    if !safe_fields(body, token) { fail invalid_argument("Invalid preparation arguments.") }
+    if key is .Str { value: request_key } { return write_table(token, action, project, path, body, request_key)? }
+    let result = post_json(token, path, body)?
+    if action != "preview" { return result }
+    preview_view(result, body, u64_member(body, "offset") ?? 0)?
+}

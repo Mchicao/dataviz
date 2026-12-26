@@ -1,0 +1,130 @@
+namespace dv.service_http
+
+priv const MAX_TARGET_BYTES: u64 = 65534
+priv const MAX_SCHEME_BYTES: u64 = 64
+priv const MAX_AUTHORITY_COLONS: u64 = 8
+
+priv struct Target {
+    authority: str
+    path: str
+    query: str
+}
+
+priv fn is_path_byte(b: u8) -> bool {
+    b >= 128 || b == 0x21 || b == '"' || b >= 0x24 && b <= 0x3B || b == 0x3D || b >= 0x40 && b <= 0x5F || b >= 0x61 && b <= 0x7E
+}
+
+priv fn is_query_byte(b: u8) -> bool {
+    b >= 128 || b == 0x21 || b >= 0x24 && b <= 0x3B || b == 0x3D || b >= 0x3F && b <= 0x7E
+}
+
+priv fn split_path(raw: [u8], authority: str) -> Option<Target> {
+    let mark: Option<u64> = .None
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '#' {
+            end = i
+            break ()
+        }
+        if mark is .None && b == '?' {
+            mark = .Some(i)
+            continue
+        }
+        let allowed = if mark is .None { is_path_byte(b) } else { is_query_byte(b) }
+        if !allowed { return .None }
+    }
+    let path = std.text.from_utf8_lossy(raw[0..mark ?? end])
+    let query = if mark is .Some(at) { std.text.from_utf8_lossy(raw[at + 1..end]) } else { "" }
+    .Some(Target { authority: authority.clone(), path: if path.is_empty() { "/" } else { path }, query })
+}
+
+priv fn is_uri_byte(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        '!' | '#' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | '/' | ':' | ';' | '=' | '?' | '@' | '[' | ']' | '_' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn authority_end(raw: [u8]) -> Option<u64> {
+    let colons: u64 = 0
+    let opened = false
+    let closed = false
+    let percent = false
+    let at_sign: Option<u64> = .None
+    let end = raw.len()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break ()
+        }
+        if b == '%' {
+            percent = true
+            continue
+        }
+        if !is_uri_byte(b) { return .None }
+        if b == ':' {
+            if colons >= MAX_AUTHORITY_COLONS { return .None }
+            colons += 1
+        } else if b == '[' {
+            if percent || opened { return .None }
+            opened = true
+        } else if b == ']' {
+            if !opened || closed { return .None }
+            closed = true
+            colons = 0
+            percent = false
+        } else if b == '@' {
+            at_sign = .Some(i)
+            colons = 0
+            percent = false
+        }
+    }
+    if opened != closed || colons > 1 || percent { return .None }
+    if at_sign is .Some(at) && at + 1 == end { return .None }
+    .Some(end)
+}
+
+priv fn authority_only(raw: [u8]) -> Option<Target> {
+    let .Some(end) = authority_end(raw) else { return .None }
+    if raw.is_empty() || end != raw.len() { return .None }
+    .Some(Target { authority: std.text.from_utf8_lossy(raw), path: "", query: "" })
+}
+
+priv enum SchemeScan {
+    Missing
+    Found { len: u64 }
+    Invalid
+}
+
+priv fn scan_scheme(raw: [u8]) -> SchemeScan {
+    if raw.len() <= 3 { return .Missing }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == ':' {
+            if raw.len() < i + 3 || raw[i + 1] != '/' || raw[i + 2] != '/' { return .Missing }
+            return if i > MAX_SCHEME_BYTES { .Invalid } else { .Found { len: i + 3 } }
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return .Missing }
+    }
+    .Missing
+}
+
+priv fn split_target(raw: [u8]) -> Option<Target> {
+    if raw.is_empty() || raw.len() > MAX_TARGET_BYTES { return .None }
+    if raw.len() == 1 && raw[0] == '*' { return .Some(Target { authority: "", path: "*", query: "" }) }
+    if raw[0] == '/' { return split_path(raw, "") }
+    if raw.len() == 1 { return authority_only(raw) }
+    match scan_scheme(raw) {
+        .Invalid => .None,
+        .Missing => authority_only(raw),
+        .Found { len } => {
+            let rest = raw[len..]
+            let .Some(end) = authority_end(rest) else { return .None }
+            if end == 0 { return .None }
+            split_path(rest[end..], std.text.from_utf8_lossy(rest[0..end]))
+        }
+    }
+}

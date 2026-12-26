@@ -1,0 +1,138 @@
+namespace dv.credential_safety
+
+priv const MAX_SQL_GAP: u64 = 60
+
+@derive(Copy, Eq)
+pub enum UnsafeCarrier {
+    ForbiddenKey
+    Userinfo
+    SecretAssignment
+    PrivateKey
+    ExecutableSql
+    NotAnObject
+}
+
+@derive(Copy)
+pub struct Unsafe {
+    pub carrier: UnsafeCarrier
+}
+
+pub struct CarrierRules {
+    priv userinfo: regex.Matcher
+    priv secret_assignment: regex.Matcher
+    priv private_key: regex.Matcher
+    priv sql_verb: regex.Matcher
+    priv sql_object: regex.Matcher
+}
+
+pub fn CarrierRules.compile() -> CarrierRules fails { regex.Refused } {
+    let names: Vec<str> = [
+        folded("password"),
+        folded("passwd"),
+        folded("pwd"),
+        folded("secret"),
+        folded("token"),
+        folded_parts(["api", "key"], "[_\\-]?"),
+        folded_parts(["connection", "string"], "[_\\-]?"),
+        folded("dsn"),
+    ]
+    let verbs = folded_parts(["select", "insert", "update", "delete", "merge", "create", "drop", "alter", "truncate"], "|")
+    CarrierRules {
+        userinfo: compiled("://[^$SPACE/@]+:[^$SPACE/@]+@")?,
+        secret_assignment: compiled("(?:${std.text.join(names, "|")})[$SPACE]*[:=][$SPACE]*[^$SPACE]")?,
+        private_key: compiled("-----BEGIN [^\\-]+ PRIVATE KEY-----")?,
+        sql_verb: compiled(verbs)?,
+        sql_object: compiled(folded_parts(["from", "into", "table", "values", "set"], "|"))?,
+    }
+}
+
+priv fn is_word(c: u32) -> bool { c == '_' || dv.pycompat.is_alnum(c) }
+
+priv fn starts_word(text: str, offset: u64) -> bool {
+    offset == 0 || !is_word(std.text.decode_char(text, std.text.char_start_before(text, offset)).c)
+}
+
+priv fn ends_word(text: str, offset: u64) -> bool { offset >= text.len() || !is_word(std.text.decode_char(text, offset).c) }
+
+priv fn word_starts(matcher: regex.Matcher, text: str) -> Vec<regex.Span> {
+    let found: Vec<regex.Span> = []
+    let offset: u64 = 0
+    while offset <= text.len() {
+        let .Some(span) = regex.find_at(matcher, text, offset) else { break }
+        if starts_word(text, span.lo) { found.push(span) }
+        offset = next_offset(text, span.lo)
+    }
+    found
+}
+
+priv fn whole_words(matcher: regex.Matcher, text: str) -> Vec<regex.Span> {
+    [span for span in word_starts(matcher, text) if ends_word(text, span.hi)]
+}
+
+priv fn is_short_gap(gap: str) -> bool { !gap.contains(";") && !gap.contains("\n") && gap.char_count() <= MAX_SQL_GAP }
+
+priv fn has_executable_sql(rules: CarrierRules, text: str) -> bool {
+    let verbs = whole_words(rules.sql_verb, text)
+    if verbs.is_empty() { return false }
+    let objects = whole_words(rules.sql_object, text)
+    let next: u64 = 0
+    for verb in verbs {
+        while next < objects.len() && objects[next].lo < verb.hi { next += 1 }
+        if next == objects.len() { return false }
+        if is_short_gap(text[verb.hi..objects[next].lo]) { return true }
+    }
+    false
+}
+
+priv fn refuse(carrier: UnsafeCarrier) -> Unsafe { Unsafe { carrier } }
+
+pub fn CarrierRules.scan_carrier_text(rules: CarrierRules, text: str) fails { Unsafe } {
+    if regex.is_match(rules.userinfo, text) { fail refuse(.Userinfo) }
+    if !word_starts(rules.secret_assignment, text).is_empty() { fail refuse(.SecretAssignment) }
+    if regex.is_match(rules.private_key, text) { fail refuse(.PrivateKey) }
+    if has_executable_sql(rules, text) { fail refuse(.ExecutableSql) }
+}
+
+priv fn is_forbidden_key(key: str) -> bool {
+    match dv.pycompat.casefold(key) {
+        "raw_sql" | "query" | "secret" | "password" | "token" | "connection_string" | "dsn" | "sql" => true,
+        _ => false,
+    }
+}
+
+pub fn CarrierRules.scan_property_value(rules: CarrierRules, value: std.json.Value) fails { Unsafe } {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {}
+        .Str { value: content } => rules.scan_carrier_text(content)?,
+        .List { items } => {
+            for i in 0..items.len() { rules.scan_property_value(items.get(i))? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if is_forbidden_key(keys.get(i)) { fail refuse(.ForbiddenKey) }
+                rules.scan_property_value(values.get(i))?
+            }
+        }
+    }
+}
+
+pub fn CarrierRules.validate_safe_properties(rules: CarrierRules, value: std.json.Value) fails { Unsafe } {
+    if !value.is_object() { fail refuse(.NotAnObject) }
+    rules.scan_property_value(value)?
+}
+
+pub fn CarrierRules.scan_request_strings(rules: CarrierRules, value: std.json.Value) fails { Unsafe } {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {}
+        .Str { value: content } => rules.scan_carrier_text(content)?,
+        .List { items } => {
+            for i in 0..items.len() { rules.scan_request_strings(items.get(i))? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                rules.scan_carrier_text(keys.get(i))?
+                rules.scan_request_strings(values.get(i))?
+            }
+        }
+    }
+}

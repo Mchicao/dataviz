@@ -1,0 +1,170 @@
+namespace dv.service_query_check
+
+priv const DAY_MODEL: str = "{'entities':[{'name':'fact','fields':[{'name':'day'},{'name':'kind'},{'name':'amount'},{'name':'chosen','expression':{'kind':'set_membership','name':'picked','entity':'kind'}}]},{'name':'days','fields':[{'name':'day'},{'name':'month'}]}],'relationships':[{'from_entity':'fact','to_entity':'days','from_fields':['day'],'to_fields':['day'],'cardinality':'many_to_one','cross_filter':'single'}],'parameters':[{'name':'picked','data_type':'string','default_value':['b',null]}]}"
+priv const DAY_FACT: str = "{'columns':['day','kind','amount'],'rows':[{'day':1,'kind':'a','amount':10},{'day':1,'kind':'b','amount':1},{'day':2,'kind':'a','amount':20},{'day':3,'kind':null,'amount':4}]}"
+priv const DAY_DAYS: str = "{'columns':['day','month'],'rows':[{'day':1,'month':'jan'},{'day':2,'month':'jan'},{'day':3,'month':'feb'},{'day':4,'month':'feb'}]}"
+
+priv fn calculated_filters(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(DAY_MODEL, [stored(root, "fact", DAY_FACT)?, stored(root, "days", DAY_DAYS)?])
+    let all = sum("fact", "amount")
+    let kind = field("fact", "kind")
+    let is_a = bin("eq", kind, lit("'a'"))
+    let last = agg("max", field("days", "day"))
+    let month = field("days", "month")
+    let measures: Vec<str> = [
+        picked("month", month), picked("kept", modify("add_filter", "fact", "", [all.clone(), is_a.clone()])),
+        picked("other", modify("add_filter", "fact", "", [all.clone(), "{'kind':'unary','op':'not','children':[$is_a]}"])),
+        picked("running", modify("reset_filter", "days", "", [all.clone(), bin("le", field("days", "day"), last)])),
+        picked("all", modify("remove_filter", "fact", "", [all.clone()])),
+        picked("newest", modify("add_filter", "fact", "", [all.clone(), bin("eq", field("fact", "day"), agg("max", field("fact", "day")))])),
+        picked("mean", "{'kind':'modify','name':'avg_values','children':[$all,$kind]}"),
+        picked("blank", modify("replace_filter", "", "", [all.clone(), func("is_blank", [kind.clone()])])), picked("last", last),
+    ]
+    let q = spec("{'from_datasource':'fact','group_by':[$month],'select':[${listed(measures)}]}")?
+    expect_rows("calculated filters", try ask(root, 10, 100, c, q), "[{'month':'jan','kept':30,'other':1,'running':31,'all':35,'newest':20,'mean':15.5,'blank':null,'last':2},{'month':'feb','kept':null,'other':4,'running':35,'all':35,'newest':4,'mean':4.0,'blank':4,'last':4}]")
+    for entry in [("gte", "4", "", "[{'kind':'a','total':30},{'kind':null,'total':4}]"), ("lte", "1", "", "[{'kind':'b','total':1}]"), ("ne", "30", "", "[{'kind':'b','total':1},{'kind':null,'total':4}]"), ("gte", "1", "true", "[{'kind':'b','total':1},{'kind':null,'total':4}]"), ("gte", "1", "false", "[{'kind':'a','total':30}]")] {
+        let extra = if entry.2 == "" { "" } else { ",{'op':'eq','expression':${field("fact", "chosen")},'values':[${entry.2}]}" }
+        let above = spec("{'from_datasource':'fact','group_by':[$kind],'select':[${picked("kind", kind)},${picked("total", all)}],'filters':[{'op':'${entry.0}','expression':$all,'values':[${entry.1}]}$extra]}")?
+        expect_rows("totals ${entry.0} ${entry.1} chosen ${entry.2}", try ask(root, 10, 100, c, above), entry.3)
+    }
+}
+
+priv fn day_before(days: i64) -> str needs { std.sys.Clock } {
+    std.time.format_date(std.time.civil_from_days(std.sys.Clock.wall().ns / 86400000000000 - days))
+}
+
+priv fn age() -> str {
+    func("date_diff", [func("date_trunc", [col("day"), lit("'day'")]), func("date_trunc", ["{'kind':'func','name':'today','children':[]}", lit("'day'")])])
+}
+
+priv fn date_model() -> str needs { std.sys.Clock } {
+    let measure = "{'kind':'measure_ref','name':'days'}"
+    let number = func("to_string", [col("n")])
+    let tail = func("substring", [number.clone(), bin("sub", func("length", [number]), lit("2")), lit("2")])
+    let old = when([bin("and", bin("gt", measure, lit("5")), bin("le", measure, lit("90"))), lit("'old'"), lit("null")])
+    let band = when([bin("le", measure, lit("5")), lit("'new'"), old])
+    let recent = bin("ge", col("day"), "{'kind':'literal','data_type':'date','value':'${day_before(5)}'}")
+    let later = func("date_diff", [col("day"), func("date_add", [col("day"), lit("'weeks'"), col("n")])])
+    "{'entities':[{'name':'fact','fields':[{'name':'day','data_type':'date'},{'name':'n'},{'name':'age','expression':${age()}},{'name':'recent','expression':$recent},{'name':'later','expression':$later},{'name':'tail','expression':$tail},{'name':'band','expression':$band}]}],'metrics':[{'name':'days','entity':'fact','expression':${agg("sum", age())}},{'name':'units','entity':'fact','expression':${agg("sum", col("n"))}}]}"
+}
+
+priv fn dates_and_today(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let text = "{'columns':['day','n'],'rows':[{'day':'${day_before(1)}','n':3},{'day':'${day_before(40)}','n':1234}],'scalar_encoding_version':1,'scalar_types':{'0':{'day':'date'},'1':{'day':'date'}}}"
+    let c = canned(date_model(), [stored(root, "fact", text)?])
+    let keys: Vec<str> = [col("age"), col("recent"), col("later"), col("tail")]
+    let select: Vec<str> = [picked(name, col(name)) for name in ["age", "recent", "later", "tail"]]
+    let q = spec("{'from_datasource':'fact','group_by':[${listed(keys)}],'select':[${listed(select)}],'sort_by':[{'expression':${col("age")}}]}")?
+    expect_rows("dates compare with today", try ask(root, 10, 1, c, q), "[{'age':1,'recent':true,'later':21,'tail':'3'},{'age':40,'recent':false,'later':8638,'tail':'34'}]")
+    let units = picked("units", "{'kind':'measure_ref','name':'units'}")
+    let bands = spec("{'from_datasource':'fact','group_by':[${col("band")},${col("tail")}],'select':[${picked("band", col("band"))},${picked("tail", col("tail"))},$units],'sort_by':[{'expression':${col("band")}}]}")?
+    expect_rows("a measure decides the band", try ask(root, 10, 1, c, bands), "[{'band':'new','tail':'3','units':3},{'band':'old','tail':'34','units':1234}]")
+}
+
+priv fn text_dates(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let date = "{'kind':'literal','data_type':'date','value':'2024-01-31'}"
+    let known = func("coalesce", [col("day"), "{'kind':'literal','data_type':'date','value':'1899-12-30'}"])
+    let fields: Vec<(str, str)> = [
+        ("month", func("date_trunc", [col("day"), lit("'month'")])), ("year", func("year", [known.clone()])),
+        ("late", bin("ge", known, date)), ("early", bin("lt", col("day"), date)), ("same", bin("eq", col("day"), lit("'2024-01-31T00:00:00'"))),
+    ]
+    let declared: Vec<str> = ["{'name':'day','data_type':'date'}", "{'name':'n'}"]
+    for (name, expression) in fields { declared.push("{'name':'$name','expression':$expression}") }
+    let text = "{'columns':['day','n'],'rows':[{'day':'2024-01-31T00:00:00','n':1},{'day':'2023-12-31T10:30:00','n':2},{'day':null,'n':3}]}"
+    let c = canned("{'entities':[{'name':'fact','fields':[${listed(declared)}]}]}", [stored(root, "fact", text)?])
+    let names = ["n", "month", "year", "late", "early", "same"]
+    let keys: Vec<str> = [col(name) for name in names]
+    let select: Vec<str> = [picked(name, col(name)) for name in names]
+    let q = spec("{'from_datasource':'fact','group_by':[${listed(keys)}],'select':[${listed(select)}],'sort_by':[{'expression':${col("n")}}]}")?
+    expect_rows("dates kept as text", try ask(root, 10, 1, c, q), "[{'n':1,'month':'2024-01-01','year':2024,'late':true,'early':false,'same':true},{'n':2,'month':'2023-12-01','year':2023,'late':false,'early':true,'same':false},{'n':3,'month':null,'year':1899,'late':false,'early':null,'same':false}]")
+}
+
+priv fn has(needle: str) -> str { func("contains", [func("upper", [col("name")]), lit("'$needle'")]) }
+
+priv fn column_model() -> str {
+    let nested = lit("'Other'")
+    for i in 0..120 {
+        let index = 119 - i
+        let digits = "$index"
+        while digits.len() < 3 { digits = "0$digits" }
+        nested = when([has("K$digits"), lit("'Group $index'"), nested])
+    }
+    let doubled = agg("sum", bin("mul", "{'kind':'measure_ref','name':'total'}", lit("2")))
+    let size = when([bin("gt", "{'kind':'measure_ref','name':'double'}", lit("4")), lit("'large'"), lit("'small'")])
+    let clean = func("regexp_replace", [func("trim", [col("name")]), lit("'k0'"), lit("'-'")])
+    let fields: Vec<str> = [
+        "{'name':'name'}", "{'name':'amount'}", "{'name':'family','expression':$nested}",
+        "{'name':'label','expression':{'kind':'lookup_map','name':'name','value':{'k001 b':'Second'}}}",
+        "{'name':'chosen','expression':{'kind':'set_membership','name':'picked','entity':'name'}}",
+        "{'name':'first','expression':${func("split", [col("name"), lit("' '"), lit("2")])}}",
+        "{'name':'within','expression':${func("contains", [col("name"), col("first")])}}",
+        "{'name':'unlike','expression':{'kind':'unary','op':'not','children':[${has("K")}]}}", "{'name':'size','expression':$size}",
+        "{'name':'clean','expression':$clean}",
+    ]
+    "{'entities':[{'name':'fact','fields':[${listed(fields)}]}],'metrics':[{'name':'total','entity':'fact','expression':${agg("sum", col("amount"))}},{'name':'double','entity':'fact','expression':$doubled}],'parameters':[{'name':'picked','data_type':'string','default_value':['k001 b',null]}]}"
+}
+
+priv fn calculated_columns(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(column_model(), [stored(root, "fact", "{'columns':['name','amount'],'rows':[{'name':'k001 a ','amount':1},{'name':'k001 b','amount':2},{'name':'k119 c','amount':4},{'name':null,'amount':8}]}")?])
+    let only = "[{'op':'in','expression':${col("family")},'values':['Group 1']}]"
+    let holding = "[{'op':'contains','expression':${col("clean")},'values':['-01']}]"
+    for entry in [
+        ("family", "[]", "[{'key':'Group 1','total':3},{'key':'Group 119','total':4},{'key':'Other','total':8}]"),
+        ("label", "[]", "[{'key':'Second','total':2},{'key':'k001 a ','total':1},{'key':'k119 c','total':4},{'key':null,'total':8}]"),
+        ("chosen", "[]", "[{'key':false,'total':5},{'key':true,'total':10}]"),
+        ("first", "[]", "[{'key':'a','total':1},{'key':'b','total':2},{'key':'c','total':4},{'key':null,'total':8}]"),
+        ("unlike", "[]", "[{'key':false,'total':7},{'key':true,'total':8}]"),
+        ("within", "[]", "[{'key':false,'total':8},{'key':true,'total':7}]"),
+        ("clean", "[]", "[{'key':'-01 a','total':1},{'key':'-01 b','total':2},{'key':'k119 c','total':4},{'key':null,'total':8}]"),
+        ("size", "[]", "[{'key':'large','total':12},{'key':'small','total':3}]"), ("family", only, "[{'key':'Group 1','total':3}]"),
+        ("family", holding, "[{'key':'Group 1','total':3}]")] {
+        let key = col(entry.0)
+        let q = spec("{'from_datasource':'fact','group_by':[$key],'filters':${entry.1},'select':[${picked("key", key)},${picked("total", agg("sum", col("amount")))}],'sort_by':[{'expression':${col("key")}}]}")?
+        expect_rows("calculated column ${entry.0} ${entry.1}", try ask(root, 10, 1, c, q), entry.2)
+    }
+}
+
+priv fn long_labels(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let data = stored(root, "fact", "{'columns':['name','amount'],'rows':[{'name':'key 3','amount':1},{'name':'key 39','amount':2},{'name':'','amount':4},{'name':'ñ, x','amount':8},{'name':'last','amount':16},{'name':'KEY 3','amount':32},{'name':null,'amount':64}]}")?
+    let key = col("label")
+    let total = agg("sum", col("amount"))
+    let all = modify("remove_filter", "fact", "", [agg("sum", field("fact", "amount"))])
+    for last in ["end", "en\\u001fb"] {
+        let pairs: Vec<str> = ["'key $n':'label ${n % 7}'" for n in 0..40u64]
+        pairs.push("'':'empty','ñ, x':'','last':'$last'")
+        let label = "{'kind':'lookup_map','name':'name','value':{${listed(pairs)}}}"
+        let c = canned("{'entities':[{'name':'fact','fields':[{'name':'name'},{'name':'amount'},{'name':'label','expression':$label}]}]}", [data.clone()])
+        for entry in [("", ""), (",${picked("all", all)}", ",'all':127")] {
+            let q = spec("{'from_datasource':'fact','group_by':[$key],'select':[${picked("key", key)},${picked("total", total)}${entry.0}],'sort_by':[{'expression':${col("key")}}]}")?
+            let rows: Vec<str> = ["{'key':${row.0},'total':${row.1}${entry.1}}" for row in [("''", "8"), ("'KEY 3'", "32"), ("'empty'", "4"), ("'$last'", "16"), ("'label 3'", "1"), ("'label 4'", "2"), ("null", "64")]]
+            expect_rows("long labels $last ${entry.1}", try ask(root, 10, 1, c, q), "[${listed(rows)}]")
+        }
+    }
+}
+
+priv fn exact_integer(name: str) -> str { "{'kind':'func','name':'to_integer','op':'exact','children':[${col(name)}]}" }
+
+priv fn whole_numbers(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let data = stored(root, "fact", "{'columns':['n','decimals','whole','amount'],'rows':[{'n':1,'decimals':'2.7','whole':'42','amount':2.7},{'n':2,'decimals':'-2.7','whole':'07','amount':-4.3},{'n':3,'decimals':'','whole':'','amount':0.5}]}")?
+    let cut = func("to_integer", [col("amount")])
+    let floor = when([bin("lt", col("amount"), cut), bin("sub", cut, lit("1")), cut.clone()])
+    let fields: Vec<(str, str)> = [("rounded", func("to_integer", [col("decimals")])), ("cut", cut), ("floor", floor), ("value", exact_integer("whole")), ("refused", exact_integer("decimals"))]
+    let declared: Vec<str> = ["{'name':'$name'}" for name in ["n", "decimals", "whole", "amount"]]
+    for (name, expression) in fields { declared.push("{'name':'$name','expression':$expression}") }
+    let c = canned("{'entities':[{'name':'fact','fields':[${listed(declared)}]}]}", [data])
+    let names = ["n", "rounded", "cut", "floor", "value"]
+    let keys: Vec<str> = [col(name) for name in names]
+    let select: Vec<str> = [picked(name, col(name)) for name in names]
+    let q = spec("{'from_datasource':'fact','group_by':[${listed(keys)}],'select':[${listed(select)}],'sort_by':[{'expression':${col("n")}}]}")?
+    expect_rows("text and numbers become integers", try ask(root, 10, 1, c, q), "[{'n':1,'rounded':3,'cut':2,'floor':2,'value':42},{'n':2,'rounded':-3,'cut':-4,'floor':-5,'value':7},{'n':3,'rounded':null,'cut':0,'floor':0,'value':null}]")
+    let refused = spec("{'from_datasource':'fact','group_by':[${col("refused")}],'select':[${picked("refused", col("refused"))}]}")?
+    expect_error("text with decimals is not cut", try ask(root, 10, 100, c, refused), 422, "UNSUPPORTED_QUERY", "")
+}
+
+pub fn calculated_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    guard("calculated_filters", try calculated_filters(root))
+    guard("dates_and_today", try dates_and_today(root))
+    guard("text_dates", try text_dates(root))
+    guard("calculated_columns", try calculated_columns(root))
+    guard("long_labels", try long_labels(root))
+    guard("whole_numbers", try whole_numbers(root))
+}

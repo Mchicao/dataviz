@@ -1,0 +1,158 @@
+namespace dv.dataviz_tools
+
+priv const NUMERIC_DIR: str = "output/validation/dataviz_g0_20260829/numeric"
+
+priv struct Judgement {
+    status: str
+    detail: str
+    reason: str
+}
+
+priv fn g0_numeric_flow(inventory_path: str, web_path: str, dax_path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let raw = read_bounded_bytes(inventory_path, DAX_FILE_BYTES, "G0 inventory")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "G0 inventory")?
+    let inventory = parse_json(std.bytes.of_str(content)) catch { problem => fail message("Invalid JSON in $inventory_path: ${problem.text()}") }
+    let root = current_directory()?
+    let case_paths = executable_payloads(inventory, root)
+    if case_paths.is_empty() { fail message("el inventario $inventory_path no lista demos ejecutables con payload") }
+    let source = std.json.object()
+    source.push("path", text(inventory_path))
+    source.push("sha256", text(sha256_lower(raw.view_of())))
+    source.push("package", member(inventory, "package"))
+    source.push("denominator_totals", member(member(inventory, "denominator"), "totals"))
+    let side = std.json.object()
+    side.push("operator_status", text("blocked_pending_operator"))
+    side.push("cause", text("requiere Power BI Desktop (operador Luna)"))
+    side.push("detail", text("la ejecución DAX corresponde al operador UI (Luna); ver reporte de consultas pendientes"))
+    let evaluated = evaluate_web_corpus(case_paths, root)?
+    let web_report = if evaluated.is_object() {
+        with_member(with_member(evaluated, "source_inventory", source.finish()), "dax_side", side.finish())
+    } else {
+        evaluated
+    }
+    let pending = pending_dax_report(case_paths)?
+    write_text_file(web_path, json_pretty(web_report))?
+    write_text_file(dax_path, json_pretty(pending))?
+    say("web oracle -> $web_path")?
+    say("dax pending -> $dax_path")?
+    if has(web_report, "totals") { say(json_pretty(member(web_report, "totals")))? }
+}
+
+priv fn traced_oracle(trace: NumericTrace, visual_id: str) -> std.json.Value {
+    let row = trace.rows.get_cloned(visual_id) ?? .Null
+    oracle_input(text(visual_id), member(row, "measure"), .Null, real(0.001))
+}
+
+priv fn judge(trace: NumericTrace, compared: std.BTreeMap<str, std.json.Value>, visual_id: str, measure: str) -> Judgement {
+    let .Some(row) = trace.rows.get_cloned(visual_id) else {
+        return Judgement { status: "not_evaluable", detail: "", reason: trace.ambiguous.get_cloned(visual_id) ?? "missing trace row" }
+    }
+    let held = text_or(row, "measure", "")
+    if held != measure {
+        let reason = "trace measure ${dv.semantic_authoring.py_str(held)} no coincide con oráculo ${dv.semantic_authoring.py_str(measure)}"
+        return Judgement { status: "not_evaluable", detail: "measure mismatch", reason }
+    }
+    let result = compared.get_cloned(visual_id) ?? .Null
+    let status = text_or(result, "status", "not_evaluable")
+    let cause = text_or(row, "cause", "")
+    let reason = if status != "not_evaluable" { "" } else if cause.is_empty() { "sin oráculo derivable" } else { cause }
+    Judgement { status, detail: text_or(result, "detail", ""), reason }
+}
+
+priv fn numeric_report(trace: NumericTrace, oracles: Vec<std.json.Value>, compared: std.BTreeMap<str, std.json.Value>) -> std.json.Value needs { std.sys.Clock } {
+    let matched: u64 = 0
+    let mismatched: u64 = 0
+    let blind: u64 = 0
+    let comparisons: Vec<std.json.Value> = []
+    for oracle in oracles {
+        let visual_id = text_or(oracle, "visual_id", "")
+        let measure = text_or(oracle, "measure", "")
+        let judged = judge(trace, compared, visual_id, measure)
+        match judged.status {
+            "match" => { matched += 1 }
+            "mismatch" => { mismatched += 1 }
+            _ => { blind += 1 }
+        }
+        let row = std.json.object()
+        row.push("visual_id", text(visual_id))
+        row.push("measure", text(measure))
+        row.push("status", text(judged.status))
+        row.push("detail", text(judged.detail))
+        row.push("reason", text(judged.reason))
+        comparisons.push(row.finish())
+    }
+    let counts = std.json.object()
+    counts.push("match", whole(matched))
+    counts.push("mismatch", whole(mismatched))
+    counts.push("not_evaluable", whole(blind))
+    counts.push("input_errors", whole(trace.input_errors.len()))
+    let out = std.json.object()
+    out.push("generated_at", text(utc_now()))
+    out.push("counts", counts.finish())
+    out.push("comparisons", list(comparisons))
+    out.push("input_errors", list(trace.input_errors))
+    out.push("pending_execution", flag(false))
+    out.finish()
+}
+
+priv fn numeric_parser() -> Parser {
+    Parser {
+        prog: "dataviz-tools validate-dax-numeric",
+        description: "Runner de validacion numerica DAX sobre un trace JSONL de ejecucion.",
+        args: [
+            value_arg(["--trace"], "Execution trace JSONL path."),
+            value_arg(["--report"], "Output numeric validation report JSON path."),
+            value_arg(["--render-plan"], "RenderPlan canonical JSON."),
+            value_arg(["--semantic-ir"], "SemanticModel canonical JSON."),
+            value_arg(["--g0-inventory"], "G0-CORPUS inventory JSON: runs the web oracle and generates pending DAX queries."),
+            value_arg(["--web-oracle-report"], "Output path for web numeric oracle report."),
+            value_arg(["--dax-pending-report"], "Output path for pending DAX queries report."),
+        ],
+    }
+}
+
+pub fn validate_dax_numeric(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = numeric_parser()
+    let matches = parser.parse(args)?
+    if matches.get("--g0-inventory") is .Some(inventory) {
+        g0_numeric_flow(
+            inventory, matches.or("--web-oracle-report", "$NUMERIC_DIR/numeric_web_oracle_20260829.json"),
+            matches.or("--dax-pending-report", "$NUMERIC_DIR/dax_queries_pending_operator_20260829.json"),
+        )?
+        return 0
+    }
+    if matches.get("--trace").is_none() || matches.get("--report").is_none() {
+        fail parser.error("--g0-inventory o --trace/--report son obligatorios")
+    }
+    let planned = matches.get("--render-plan").is_some()
+    if planned != matches.get("--semantic-ir").is_some() { fail parser.error("--render-plan y --semantic-ir deben aparecer juntos") }
+    let trace = read_numeric_trace(matches.text("--trace"))?
+    let oracles: Vec<std.json.Value> = []
+    let queries: Vec<std.json.Value> = []
+    if planned {
+        let plan = read_json_file(matches.text("--render-plan"), DAX_FILE_BYTES, "RenderPlan")?
+        let model = read_json_file(matches.text("--semantic-ir"), DAX_FILE_BYTES, "SemanticModel")?
+        oracles = oracle_inputs(extract_visual_oracles(plan, model)?)
+        queries = query_inputs(generate_dax_queries(plan, model, std.BTreeMap.new<str, Surrogate>())?)
+    }
+    let known = std.BTreeMap.new<str, bool>()
+    for oracle in oracles {
+        if text_of(oracle, "visual_id") is .Some(visual_id) { known.insert(visual_id, true) }
+    }
+    for visual_id in trace.order {
+        if !known.contains(visual_id) { oracles.push(traced_oracle(trace, visual_id)) }
+    }
+    let results = std.json.object()
+    for visual_id in trace.executed {
+        let row = trace.rows.get_cloned(visual_id) ?? .Null
+        if member(row, "value").as_f64() is .Some(number) { results.push(visual_id, real(number)) }
+    }
+    let compared = std.BTreeMap.new<str, std.json.Value>()
+    for item in compare_dax_corpus(oracles, queries, results.finish())? {
+        if text_of(item, "visual_id") is .Some(visual_id) { compared.insert(visual_id, item.clone()) }
+    }
+    let target = matches.text("--report")
+    write_text_file(target, json_pretty(numeric_report(trace, oracles, compared)))?
+    say("report -> $target")?
+    0
+}

@@ -1,0 +1,101 @@
+namespace dv.service_migration
+
+priv fn utf16_bytes(mark: Vec<u8>, text: str, big_endian: bool) -> Vec<u8> {
+    let out = mark.clone()
+    for i in 0..text.len() {
+        if big_endian { out.push(0) }
+        out.push(text.byte(i))
+        if !big_endian { out.push(0) }
+    }
+    out
+}
+
+priv fn expect_layout(raw: Vec<u8>, encoding: str) fails { BadSource } {
+    let decoded = decode_member(raw, "Report/Layout")?
+    assert decoded.text == "{\"sections\": []}"
+    assert decoded.encoding == encoding
+}
+
+test "members are decoded from every supported encoding" {
+    let text = "{\"sections\": []}"
+    expect_layout(std.slice.to_vec<u8>(text), "utf-8")?
+    expect_layout(std.slice.to_vec<u8>("\u{feff}$text"), "utf-8-sig")?
+    expect_layout(utf16_bytes([0xff, 0xfe], text, false), "utf-16-bom")?
+    expect_layout(utf16_bytes([0xfe, 0xff], text, true), "utf-16-bom")?
+    expect_layout(utf16_bytes([], text, false), "utf-16-le")?
+    expect_layout(utf16_bytes([], text, true), "utf-16-be")?
+    assert decode_member([0xff, 0xfe, 0x3d, 0xd8, 0, 0xde], "Report/Layout")?.text == "😀"
+}
+
+priv fn decode_problem(raw: Vec<u8>, part: str) -> str {
+    try { let _ = decode_member(raw, part)?; "" } catch { BadSource { message } => message.clone() }
+}
+
+test "malformed members are refused by name" {
+    for part in ["DataModelSchema", "Report/Layout"] {
+        assert decode_problem([0xff, 0xfe, 0], part) == "$part is not valid UTF-16"
+        assert decode_problem([0xff, 0xfe, 0x3d, 0xd8, 0x41, 0], part) == "$part is not valid UTF-16"
+        assert decode_problem([0xef, 0xbb, 0xbf, 0xff], part) == "$part is not valid UTF-8"
+        assert decode_problem([0x7b, 0xff, 0x7d], part) == "$part is not valid UTF-8"
+    }
+}
+
+test "the size limit covers the decoded text" {
+    let raw: Vec<u8> = [0xff, 0xfe, 0x32, 0x58, 0x32, 0x58, 0x32, 0x58]
+    let enough: u64 = 9
+    assert member_text(raw, "DataModelSchema", mut enough)?.len() == 9
+    assert enough == 0
+    let short: u64 = 8
+    assert (try member_text(raw, "DataModelSchema", mut short)) is .Err(_)
+}
+
+priv fn tags_of(node: SourceNode, mut out: Vec<str>) {
+    out.push("${node.origin_tag}:${node.name}")
+    for child in node.children { tags_of(child, mut out) }
+}
+
+test "model members keep their identity and security roles" {
+    let model = parse_json(r#"{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"double","summarizeBy":"sum","isKey":true},{"name":"Band","dataType":"string","type":"calculated","expression":"1"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])","isHidden":true}],"hierarchies":[{"name":"H","levels":[{"name":"L","column":"Band"}]}]}],"relationships":[{"fromTable":"Sales","fromColumn":"Day","toTable":"Dates","toColumn":"Date","cardinality":"manyToOne","crossFilteringBehavior":"bothDirections","joinOnDateBehavior":"datePartOnly"}],"roles":[{"name":"West","tablePermissions":[{"name":"Sales","filterExpression":"TRUE()"}]}],"expressions":[{"name":"Region","kind":"m","expression":"\"West\""}]}"#)?
+    let node = tom_model_node(model, "pbit", "source")?
+    let tags: Vec<str> = []
+    tags_of(node, mut tags)
+    assert tags == [
+        "data_model:DataModelSchema",
+        "table:Sales",
+        "column:Amount",
+        "calculated_column:Band",
+        "measure:Total",
+        "hierarchy:H",
+        "relationship:Sales_Dates_0",
+        "security_role:West",
+        "expression:Region",
+    ]
+    assert node.children[0].children[0].attributes.encode() == r#"{"data_type_hint":"decimal","tmdl_data_type":"double","summarize_by":"sum","source_column":"Amount","is_key":true}"#
+    let relationship = node.children[1].attributes.clone()
+    assert text_of(relationship, "cardinality") == "many_to_one"
+    assert text_of(relationship, "cross_filter") == "bothdirections"
+    assert text_of(relationship, "join_key_mode") == "date_part"
+}
+
+test "pbix calculated columns are materialized fields" {
+    let model = parse_json(r#"{"tables":[{"name":"Sales","columns":[{"name":"Band","dataType":"string","expression":"1","sourceColumn":"raw"},{"name":"Day","dataType":"dateTime","snapshotWholeDays":true}]}]}"#)?
+    let node = tom_model_node(model, "pbix", "source")?
+    assert text_of(node.children[0].attributes, "source") == "pbix"
+    let band = node.children[0].children[0].clone()
+    assert band.kind == "field" && band.origin_tag == "column"
+    assert text_of(band.attributes, "source_column") == "Band"
+    assert is_true(band.attributes, "materialized_calculation")
+    assert is_true(node.children[0].children[1].attributes, "snapshot_whole_days")
+}
+
+test "unknown date joins are refused" {
+    let model = parse_json(r#"{"relationships":[{"joinOnDateBehavior":"other"}]}"#)?
+    assert (try tom_model_node(model, "pbit", "source")) is .Err(_)
+}
+
+test "node identities follow the origin and path" {
+    assert (try stable_node_id(POWER_BI, [])) is .Err(_)
+    assert (try stable_node_id(POWER_BI, ["a", ""])) is .Err(_)
+    let id = stable_node_id(POWER_BI, ["pbit", "source"])?
+    assert id.starts_with("sn_") && id.len() == 19
+}

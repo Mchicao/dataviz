@@ -154,6 +154,8 @@ pub struct Limits {
     pub max_snapshot_bytes: u64,
     pub max_output_bytes: usize,
     pub batch_rows: usize,
+    pub row_group_rows: Option<usize>,
+    pub row_group_bytes: Option<usize>,
     pub deadline_ms: u64,
 }
 
@@ -170,6 +172,8 @@ impl Default for Limits {
             max_snapshot_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             batch_rows: DEFAULT_BATCH_ROWS,
+            row_group_rows: None,
+            row_group_bytes: None,
             deadline_ms: DEFAULT_DEADLINE_MS,
         }
     }
@@ -1693,6 +1697,8 @@ pub fn prepare_snapshot_internal(
             })?;
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_max_row_group_row_count(limits.row_group_rows)
+            .set_max_row_group_bytes(limits.row_group_bytes)
             .build();
         let mut writer = ArrowWriter::try_new(file, Arc::clone(&arrow_schema), Some(props))
             .map_err(|_| {

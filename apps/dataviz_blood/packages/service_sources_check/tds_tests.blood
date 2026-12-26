@@ -1,0 +1,289 @@
+namespace dv.service_sources_check
+
+priv const MS_TDS_4_4: str = "0401016100000100e31b0001066d0061007300740065007200066d0061007300740065007200ab580045160000020025004300680061006e00670065006400200064006100740061006200610073006500200063006f006e007400650078007400200074006f00200027006d006100730074006500720027002e00000000000000e3080007050904d0003400e31700020a750073005f0065006e0067006c0069007300680000e3130004043400300039003600043400300039003600ab5c0047160000010027004300680061006e0067006500640020006c0061006e00670075006100670065002000730065007400740069006e006700200074006f002000750073005f0065006e0067006c006900730068002e00000000000000ad36000174000004164d006900630072006f0073006f00660074002000530051004c0020005300650072007600650072000000000000000000fd000000000000000000000000"
+priv const MS_TDS_4_7: str = "0401003300000100810100000000002000a703000904d0003403620061007200d10300666f6ffd1000c1000100000000000000"
+priv const DESCRIBE_WITH_MS_TDS_4_9: str = "040100d800000100810300000000000100680109690073005f00680069006400640065006e00000000000100e700010904d0003410730079007300740065006d005f0074007900700065005f006e0061006d0065000000000001002601057300630061006c006500d101010c0062006900670069006e0074000100d10100140076006100720063006800610072002800330029000100d101001c00760061007200620069006e0061007200790028006d006100780029000100ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+
+priv struct TestCertificate {
+    root: Vec<u8>
+    chain: Vec<u8>
+    key: Vec<u8>
+    challenge: str
+}
+
+priv fn cert_for_tds(expired: bool = false, host: str = "tds.example") -> TestCertificate needs { std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let now = std.sys.Clock.wall().ns
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - 259200000000000 }, not_after: std.time.Timestamp { ns: now + 86400000000000 } }
+    let ca = tls.array32(std.sys.Random.bytes(32) catch { _ => fail failed("test root entropy") })
+    let leaf = tls.array32(std.sys.Random.bytes(32) catch { _ => fail failed("test leaf entropy") })
+    let root = tls.cert_ca_p256(tls.CertAuthority { common_name: "Loopback", key: ca, serial: [1; 16], validity }) catch { _ => fail failed("test root") }
+    if expired { validity.not_after = std.time.Timestamp { ns: now - 86400000000000 } }
+    let cert = tls.cert_leaf_p256(host, validity, root.view_of(), ca, leaf, [2; 16]) catch { _ => fail failed("test leaf") }
+    let key = tls.p256_pkcs8_pem(leaf) catch { _ => fail failed("test identity") }
+    let challenge = std.sys.Random.bytes(16) catch { _ => fail failed("test entropy") }
+    TestCertificate { root: tls.cert_pem(root.view_of()), chain: tls.cert_pem(cert.view_of()), key, challenge: std.enc.hex_str(challenge) }
+}
+
+priv fn receive_until(fd: std.os.Fd, mut data: std.bytes.Bytes, length: u64) -> bool needs { std.sys.Net } {
+    while data.len() < length {
+        let left = length - data.len()
+        let n = std.sys.Net.recv_upto(fd, mut data, left) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+    }
+    true
+}
+
+priv fn frame_size(header: [u8]) -> u64 { header[2].to_u64() * 256 + header[3].to_u64() }
+
+priv fn take_prelogin(fd: std.os.Fd, mut payload: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let header = std.bytes.Bytes.new()
+    if !receive_until(fd, mut header, 8) || header.view_of()[0] != 18 { return false }
+    let size = frame_size(header)
+    if size < 8 { return false }
+    let n = payload.len() + size - 8
+    receive_until(fd, mut payload, n)
+}
+
+priv fn send_handshake(fd: std.os.Fd, data: [u8], last: bool = true) -> bool needs { std.sys.Net } {
+    if data.is_empty() { return true }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u16_be(if last { 0x1201 } else { 0x1200 })
+    frame.push_u16_be((8 + data.len()).to_u16())
+    frame.push_u32_be(0x100)
+    frame.push_bytes(data)
+    (try std.sys.Net.send(fd, frame)).is_ok()
+}
+
+priv fn fake_tls(fd: std.os.Fd, mut session: dv.openssl.Session, mode: str) -> bool needs { std.sys.Net, dv.openssl.Sys } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    loop {
+        if !take_prelogin(fd, mut rx) || mode == "abrupt" { return false }
+        let ready = session.step(rx, mut tx) catch { dv.openssl.Error {} => return false }
+        if ready && mode == "tls13" { return tx.is_empty() || (try std.sys.Net.send(fd, tx)).is_ok() }
+        if mode == "split" && tx.len() > 4 {
+            if !send_handshake(fd, tx.view_of()[..4], false) || !send_handshake(fd, tx.view_of()[4..]) { return false }
+        } else if !send_handshake(fd, tx) { return false }
+        if ready { return true }
+        rx.clear()
+        tx.clear()
+    }
+}
+
+priv fn scripted_write(fd: std.os.Fd, mut session: dv.openssl.Session, hex: str) -> bool needs { std.sys.Net, dv.openssl.Sys } {
+    let data = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return false }
+    let tx = std.bytes.Bytes.new()
+    let split = std.num.min<u64>(5, data.len())
+    if (try session.send(data.view_of()[..split], mut tx)).is_err() { return false }
+    if (try session.send(data.view_of()[split..], mut tx)).is_err() { return false }
+    (try std.sys.Net.send(fd, tx)).is_ok()
+}
+
+priv fn encrypted_packet(fd: std.os.Fd, mut session: dv.openssl.Session, kind: u8) -> std.bytes.Bytes needs { std.sys.Net, dv.openssl.Sys } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    while data.len() < 8 || data.len() < frame_size(data) {
+        let ready = session.receive(rx, mut data, mut tx) catch { dv.openssl.Error {} => return std.bytes.Bytes.new() }
+        rx.clear()
+        if !ready {
+            let n = std.sys.Net.recv_upto(fd, mut rx, 32768) catch { std.sys.IoError { .. } => return std.bytes.Bytes.new() }
+            if n == 0 { return std.bytes.Bytes.new() }
+        }
+    }
+    if data.view_of()[0] != kind || data.len() != frame_size(data) { return std.bytes.Bytes.new() }
+    data
+}
+
+priv fn contains_wide(data: [u8], text: str) -> bool {
+    if data.len() < text.len() * 2 { return false }
+    for start in 0..data.len() - 2 * text.len() + 1 {
+        let ok = true
+        for i in 0..text.len() {
+            if data[start + 2 * i] != text.byte(i) || data[start + 2 * i + 1] != 0 { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn verify_login(data: [u8], challenge: str) -> bool {
+    if data.len() < 102 || data[15] != 0x74 || !contains_wide(data, "dataviz") || contains_wide(data, challenge) { return false }
+    let start = 8 + data[52].to_u64() + data[53].to_u64() * 256
+    let units = data[54].to_u64() + data[55].to_u64() * 256
+    if units != challenge.len() || start + 2 * units > data.len() { return false }
+    for i in 0..units {
+        let byte = data[start + 2 * i] ^ 0xa5
+        if (byte / 16 + (byte % 16) * 16) != challenge.byte(i) || data[start + 2 * i + 1] != 0xa5 { return false }
+    }
+    true
+}
+
+priv fn test_exchange(fd: std.os.Fd, mut session: dv.openssl.Session, mode: str, challenge: str) -> str needs { std.sys.Net, dv.openssl.Sys } {
+    let login = encrypted_packet(fd, mut session, 16)
+    let ok = verify_login(login, challenge)
+    login.zeroize()
+    if !ok { return "login" }
+    if mode == "denied" {
+        if !scripted_write(fd, mut session, "0401001900000100aa0e0018480000010e0000000000000000") { return "error" }
+        return "ok"
+    }
+    let ack = if mode == "split" { MS_TDS_4_4.replace("ad36000174000004", "ad36000172090002") } else { MS_TDS_4_4.clone() }
+    if !scripted_write(fd, mut session, ack) { return "login acknowledgement" }
+    let rpc = encrypted_packet(fd, mut session, 3)
+    if rpc.len() < 36 || rpc.view_of()[32] != 10 || !contains_wide(rpc, "EXEC sys.sp_describe_first_result_set @tsql = @P1") || !contains_wide(rpc, "@P1 nvarchar(4000)") || !contains_wide(rpc, "SELECT t0.[bar], t0.[raw] FROM [dbo].[rows] AS t0") { return "rpc" }
+    if !scripted_write(fd, mut session, DESCRIBE_WITH_MS_TDS_4_9) { return "describe" }
+    let sql = encrypted_packet(fd, mut session, 1)
+    let top = if mode == "check" || mode == "rows" { "1" } else { "1000001" }
+    if !contains_wide(sql, "SELECT TOP ($top) CAST(t0.[bar] AS nvarchar(max)) AS c0 FROM [dbo].[rows] AS t0") { return "projection" }
+    if mode == "short" {
+        let _ = scripted_write(fd, mut session, "0401003300000100810100")
+        return "ok"
+    }
+    if mode == "hostile" {
+        let _ = scripted_write(fd, mut session, "0401000000000100")
+        return "ok"
+    }
+    if mode == "large" {
+        if !scripted_write(fd, mut session, "0400002000000100810100000000002000a703000904d0003403620061007200") { return "metadata" }
+        let rows = "d10300666f6f".repeat(400)
+        for i in 0u64..13 {
+            let id = std.enc.hex_str([(i + 2).to_u8()])
+            if !scripted_write(fd, mut session, "040009680000${id}00$rows") { return "row packets" }
+        }
+        if !scripted_write(fd, mut session, "0401001500000f00fd1000c1005014000000000000") { return "done" }
+    } else if mode == "split" {
+        if !scripted_write(fd, mut session, "0400001500000100810100000000002000a7030009") { return "fragment" }
+        if !scripted_write(fd, mut session, "040100260000020004d0003403620061007200d10300666f6ffd1000c1000100000000000000") { return "fragment" }
+    } else if mode != "timeout" && !scripted_write(fd, mut session, MS_TDS_4_7) { return "batch" }
+    if mode == "cancel" || mode == "rows" || mode == "bytes" || mode == "timeout" {
+        if encrypted_packet(fd, mut session, 6).len() != 8 { return "attention" }
+    }
+    "ok"
+}
+
+priv fn tds_serve(listener: std.os.Fd, cert: TestCertificate, mode: str) -> str needs { std.sys.Net, dv.openssl.Sys } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return "accept" }
+    defer std.sys.Net.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    if !take_prelogin(fd, mut data) || data.len() != 39 || data.view_of()[32] != 3 { return "prelogin" }
+    let header = match mode {
+        "downgrade" => "0401000f000001000100060001ff00",
+        "split" => "0400000b000001000100060401000c000002000001ff03",
+        _ => "0401000f000001000100060001ff01",
+    }
+    let answer = std.enc.hex_decode_vec(header) catch { std.Malformed { .. } => return "vector" }
+    std.sys.Net.send(fd, answer.view_of()) catch { std.sys.IoError { .. } => return "negotiation" }
+    if mode == "downgrade" {
+        let n = std.sys.Net.recv_upto(fd, mut data, 1) catch { std.sys.IoError { .. } => return "ok" }
+        return if n == 0 { "ok" } else { "client sent data after downgrade" }
+    }
+    let version: dv.openssl.FixtureProtocol = match mode { "tls11" => .Tls11, "tls13" => .Tls13, _ => .Tls12 }
+    let session = dv.openssl.fixture_server(cert.chain.view_of(), cert.key.view_of(), version) catch { dv.openssl.Error {} => return "fixture" }
+    defer session.close()
+    if !fake_tls(fd, mut session, mode) {
+        return match mode {
+            "name" | "ip" | "untrusted" | "expired" | "tls11" | "abrupt" => "ok",
+            _ => "handshake",
+        }
+    }
+    test_exchange(fd, mut session, mode, cert.challenge)
+}
+
+priv fn tds_request(port: u16, mode: str, challenge: str) -> str needs { dv.service_sources.SqlServerReader, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.TlsRoots, std.sys.Random } {
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse("127.0.0.1")
+    let .Some(addr) = ip else { return "loopback" }
+    let endpoint = dv.service_sources.Endpoint { address: addr, encrypted: mode != "downgrade" && mode != "trust" && mode != "tls11" }
+    let login = dv.service_sources.Login { username: "reader", password: challenge.clone() }
+    let source = dv.store_platform.ExternalSource {
+        server: dv.store_platform.SourceServer { connector: .SqlServer, host: match mode { "name" | "trust" => "other.example", "ip" | "ip-san" => "127.0.0.1", _ => "tds.example" }, port, database: "master", username: "reader" },
+        relation: .Table { schema: "dbo", name: "rows", alias: "t" },
+        columns: [
+            dv.store_platform.SourceColumn { name: "Bar", source: dv.store_platform.ColumnRef { relation: "t", column: "bar" }, types: [.Text] },
+            dv.store_platform.SourceColumn { name: "Raw", source: dv.store_platform.ColumnRef { relation: "t", column: "raw" }, types: [] },
+        ], filters: [], missing: [],
+    }
+    let limits = dv.service_sources.LoadLimits.standard()
+    if mode == "check" {
+        let skipped = dv.service_sources.check_external_source(source, endpoint, login, limits) catch { problem => return problem.code }
+        return if skipped.len() == 1 && skipped[0].name == "Raw" { "ok" } else { "skipped" }
+    }
+    if mode == "bytes" { limits.max_bytes = 10 }
+    if mode == "rows" { limits.max_rows = 0 }
+    if mode == "timeout" { limits.max_millis = 1000 }
+    let loaded = dv.service_sources.load_external_source("Rows", source, endpoint, login, limits, || -> bool { mode == "cancel" }) catch {
+        problem => {
+            if problem.message.contains(login.password) || problem.detail.contains(login.password) { return "redaction" }
+            if mode == "timeout" && problem.message != "The database took too long to answer." { return "timeout message" }
+            if mode == "cancel" && problem.message != "The load was cancelled." { return "cancel message" }
+            if (mode == "rows" || mode == "bytes") && problem.message != "The table is larger than a data source can be. Filter it at the source." { return "limit message" }
+            return problem.code
+        }
+    }
+    if loaded.skipped.len() != 1 || loaded.skipped[0].reason != "its type is not supported" { return "skipped" }
+    if mode == "large" {
+        if loaded.table.row_count != 5200 || loaded.table.batches.len() != 2 || loaded.table.batches[0].rows != 5000 { return "page sizes" }
+        for batch in loaded.table.batches {
+            let .String(values) = batch.columns[0] else { return "text type" }
+            for value in values { if value != .Some("foo") { return "row data" } }
+        }
+        return "ok"
+    }
+    if loaded.table.row_count != 1 || loaded.table.schema.len() != 1 || loaded.table.schema[0].name != "Bar" { return "schema" }
+    if loaded.table.batches[0].columns[0] is .String(v) && v[0] == .Some("foo") { "ok" } else { "data" }
+}
+
+priv fn tds_case(cert: TestCertificate, mode: str, wanted: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks, std.sys.TlsRoots, dv.service_sources.SqlServerReader, dv.openssl.Sys } fails { std.sys.IoError, dv.service_core.ServiceError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    let port = std.sys.Net.local_port(listener) catch { problem => { std.sys.Net.close_quiet(move listener); fail problem } }
+    let (server, result) = scope {
+        let serving: std.tasks.Task<str, std.tasks.NoError> = fork { tds_serve(listener, cert, mode) }
+        let result = tds_request(port, mode, cert.challenge)
+        (serving.join_ok(), result)
+    }
+    std.sys.Net.close_quiet(move listener)
+    if server != "ok" || result != wanted { fail failed("TDS $mode: server $server, client $result, expected $wanted") }
+}
+
+test "TDS encrypted reader exercises MS-TDS 4.4 4.7 4.9 and rejects a downgrade" {
+    provide { std.sys.Host, std.tasks.PoolTasks, dv.openssl.Sys } {
+        let cert = cert_for_tds()?
+        let env = std.sys.EnvMap.from([("SSL_CERT_FILE", "/tds.pem")])?
+        provide { std.sys.Env.Fixed(env), std.sys.MemFs } {
+            std.sys.Fs.write("/tds.pem", cert.root)?
+            provide { dv.service_sources.SqlServerReader.Live } {
+                tds_case(cert, "load", "ok")?
+                tds_case(cert, "tls13", "ok")?
+                tds_case(cert, "large", "ok")?
+                tds_case(cert, "split", "ok")?
+                tds_case(cert, "check", "ok")?
+                for mode in ["downgrade", "name", "ip", "tls11", "abrupt"] { tds_case(cert, mode, "EXTERNAL_SOURCE_UNREACHABLE")? }
+                tds_case(cert, "denied", "EXTERNAL_SOURCE_LOGIN_FAILED")?
+                let second = cert_for_tds()?
+                tds_case(second, "untrusted", "EXTERNAL_SOURCE_UNREACHABLE")?
+                tds_case(second, "trust", "ok")?
+                let expired = cert_for_tds(true)?
+                std.sys.Fs.write("/tds.pem", expired.root)?
+                tds_case(expired, "expired", "EXTERNAL_SOURCE_UNREACHABLE")?
+                let ip = cert_for_tds(false, "127.0.0.1")?
+                std.sys.Fs.write("/tds.pem", ip.root)?
+                tds_case(ip, "ip-san", "ok")?
+            }
+        }
+    }
+}
+
+test "TDS packet truncation, hostile lengths, cancellation, and limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, dv.openssl.Sys } {
+        let cert = cert_for_tds()?
+        let env = std.sys.EnvMap.from([("SSL_CERT_DIR", "/roots")])?
+        provide { std.sys.Env.Fixed(env), std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/roots")?
+            std.sys.Fs.write("/roots/test.pem", cert.root)?
+            provide { dv.service_sources.SqlServerReader.Live } {
+                for mode in ["short", "hostile"] { tds_case(cert, mode, "SOURCE_READ_ERROR")? }
+                for mode in ["rows", "bytes", "cancel", "timeout"] { tds_case(cert, mode, "TABULAR_BUDGET_EXCEEDED")? }
+            }
+        }
+    }
+}

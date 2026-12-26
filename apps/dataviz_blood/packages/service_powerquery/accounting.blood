@@ -1,0 +1,63 @@
+namespace dv.service_powerquery
+
+priv const LINK_KEYS: [str; 7] = ["is_active", "from_table", "to_table", "cardinality", "cross_filter", "from_columns", "to_columns"]
+priv const NANOS_PER_SECOND: f64 = 1000000000.0
+
+struct Accounting {
+    limits: HydrationLimits
+    deadline: u64
+    calls: u64
+    output_bytes: u64
+    rows: u64
+    cells: u64
+}
+
+priv fn over_budget() -> SourceUnavailable { SourceUnavailable.new("hydration_budget") }
+
+fn Accounting.new(limits: HydrationLimits) -> Accounting needs { std.sys.Clock } {
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), (limits.max_seconds * NANOS_PER_SECOND).to_u64())
+    Accounting { limits, deadline, calls: 0, output_bytes: 0, rows: 0, cells: 0 }
+}
+
+fn Accounting.remaining_output(accounting: Accounting) -> u64 {
+    std.u64.saturating_sub(accounting.limits.max_output_bytes, accounting.output_bytes)
+}
+
+fn Accounting.remaining_rows(accounting: Accounting) -> u64 { std.u64.saturating_sub(accounting.limits.max_rows, accounting.rows) }
+
+fn Accounting.remaining_cells(accounting: Accounting) -> u64 { std.u64.saturating_sub(accounting.limits.max_cells, accounting.cells) }
+
+fn Accounting.take_call(mut accounting: Accounting) fails { SourceUnavailable } {
+    if accounting.calls >= accounting.limits.max_decoder_calls { fail over_budget() }
+    accounting.calls += 1
+}
+
+fn Accounting.add_output(mut accounting: Accounting, bytes: u64) fails { SourceUnavailable } {
+    accounting.output_bytes = std.u64.saturating_add(accounting.output_bytes, bytes)
+    if accounting.output_bytes > accounting.limits.max_output_bytes { fail over_budget() }
+}
+
+fn Accounting.decode(mut accounting: Accounting, decoder: EmbeddedMDecoder, expression: str) -> DecodedTable needs { EmbeddedM, std.sys.Clock } fails { SourceUnavailable } {
+    if std.sys.Clock.now() > accounting.deadline { fail SourceUnavailable.new("hydration_deadline") }
+    let remaining = accounting.remaining_output()
+    if remaining == 0 { fail over_budget() }
+    accounting.take_call()?
+    let decoded = decoder.decode(expression, remaining) catch {
+        DecodeFailure.Decoder { reason } => fail SourceUnavailable.new(reason),
+        DecodeFailure.Source { reason } => {
+            if reason == "decoder_output_limit" && remaining < decoder.max_output_bytes { fail over_budget() }
+            fail SourceUnavailable.new(reason)
+        }
+    }
+    accounting.output_bytes = std.u64.saturating_add(accounting.output_bytes, decoded.output_bytes)
+    decoded.table
+}
+
+fn Accounting.admit(mut accounting: Accounting, rows: u64, columns: u64) fails { SourceUnavailable } {
+    let next_rows = std.u64.checked_add(accounting.rows, rows) catch { _ => fail over_budget() }
+    let added = std.u64.checked_mul(rows, columns) catch { _ => fail over_budget() }
+    let next_cells = std.u64.checked_add(accounting.cells, added) catch { _ => fail over_budget() }
+    if next_rows > accounting.limits.max_rows || next_cells > accounting.limits.max_cells { fail over_budget() }
+    accounting.rows = next_rows
+    accounting.cells = next_cells
+}

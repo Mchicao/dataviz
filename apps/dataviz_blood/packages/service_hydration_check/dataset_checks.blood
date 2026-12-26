@@ -1,0 +1,100 @@
+namespace dv.service_hydration_check
+
+priv const SHEET_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const PACKAGE_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+priv const PEOPLE: str = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Ignore</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row>"#
+priv const ORDERS: str = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Order ID</t></is></c><c r="B1" t="inlineStr"><is><t>Order Date</t></is></c><c r="C1" t="inlineStr"><is><t>Sales</t></is></c></row><row r="2"><c r="A2"><v>1</v></c><c r="B2" s="1"><v>46082</v></c><c r="C2"><v>10.5</v></c></row><row r="3"><c r="A3"><v>2</v></c><c r="B3" s="1"><v>46083.5</v></c></row>"#
+priv const AST: str = r#"{"schema_version":"2.0.0","origin_kind":"tableau","root":{"node_id":"root","kind":"document","children":[
+{"node_id":"a","kind":"datasource","name":"Orders","attributes":{"packaged_files":["Data\\orders.csv"]},"children":[
+{"node_id":"a1","kind":"field","name":"[OrderID]","attributes":{"datatype":"integer"}},
+{"node_id":"a2","kind":"field","name":"[Region]","attributes":{"datatype":"string"}},
+{"node_id":"a3","kind":"field","name":"[Sales]","attributes":{"datatype":"real"}},
+{"node_id":"a4","kind":"field","name":"[Sales (Orders 2)]","attributes":{"datatype":"real"}}]},
+{"node_id":"b","kind":"datasource","name":"Book","attributes":{"packaged_files":["Data/book.xlsx"],"federation":{"kind":"table","name":"Orders$"}}}]}}"#
+
+priv fn workbook_bytes() -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("_rels/.rels", "<Relationships xmlns=\"$PACKAGE_NS\"><Relationship Id=\"rId1\" Type=\"$REL_NS/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>", .Deflated)?
+    archive.put("xl/workbook.xml", "<workbook xmlns=\"$SHEET_NS\" xmlns:r=\"$REL_NS\"><sheets><sheet name=\"People\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Orders\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>", .Deflated)?
+    archive.put("xl/_rels/workbook.xml.rels", "<Relationships xmlns=\"$PACKAGE_NS\"><Relationship Id=\"rId1\" Type=\"$REL_NS/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"$REL_NS/worksheet\" Target=\"worksheets/sheet2.xml\"/></Relationships>", .Deflated)?
+    archive.put("xl/styles.xml", "<styleSheet xmlns=\"$SHEET_NS\"><cellXfs count=\"2\"><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>", .Deflated)?
+    archive.put("xl/worksheets/sheet1.xml", "<worksheet xmlns=\"$SHEET_NS\"><sheetData>$PEOPLE</sheetData></worksheet>", .Deflated)?
+    archive.put("xl/worksheets/sheet2.xml", "<worksheet xmlns=\"$SHEET_NS\"><sheetData>$ORDERS</sheetData></worksheet>", .Deflated)?
+    archive.to_bytes()
+}
+
+priv fn write_inputs(root: str) needs { std.sys.Fs } fails { Problem } {
+    let book = workbook_bytes() catch { _ => fail stopped("the workbook could not be built") }
+    try {
+        std.sys.Fs.make_dir_all("$root/package/Data")?
+        std.sys.Fs.write("$root/package/Data/orders.csv", std.slice.to_vec<u8>("\u{feff}OrderID,Region,Sales,Sales2\n1,West,120.5,1\n2, ,80,2\n3.0,East,,3\n"))?
+        std.sys.Fs.write("$root/package/Data/book.xlsx", book)?
+        std.sys.Fs.write("$root/outside.csv", std.slice.to_vec<u8>("a\n1\n"))?
+        std.sys.Fs.symlink("$root/outside.csv", "$root/package/Data/link.csv")?
+    } catch { _ => fail stopped("the inputs could not be written") }
+}
+
+priv fn read_ast(text: str) -> dv.service_hydration.SourceAst fails { Problem } {
+    dv.service_hydration.SourceAst.from_json(text) catch { dv.service_hydration.InvalidAst { message } => fail stopped(message) }
+}
+
+priv fn package_of(root: str) -> dv.service_hydration.TableauPackage {
+    dv.service_hydration.TableauPackage { source_path: "$root/a.twbx", workbook_path: "$root/package/a.twb", data_root: "$root/package", artifact_hash: "synthetic" }
+}
+
+priv fn refusal(ast_text: str, root: str, options: dv.service_hydration.MaterializeOptions) -> str needs { dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let ast = read_ast(ast_text)?
+    if (try dv.service_hydration.materialize_tableau_datasets(ast, package_of(root), options)) is .Err(problem) { "${problem.status} ${problem.code} ${problem.message}" } else { "accepted" }
+}
+
+priv fn path_of(datasets: std.BTreeMap<str, dv.service_hydration.MaterializedDataset>, name: str) -> str fails { Problem } {
+    let .Some(found) = datasets.get_cloned(name) else { fail stopped("the dataset $name is missing") }
+    found.parquet_path.clone()
+}
+
+priv fn dataset_checks(connection: dv.duckdb.Connection, root: str) needs { Report, dv.duckdb.Sys, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    write_inputs(root)?
+    let options = dv.service_hydration.MaterializeOptions.new("$root/datasets")
+    let region_column = dv.store_platform.ColumnRef { relation: "", column: "Region" }
+    let ast = read_ast(AST)?
+    let datasets = dv.service_hydration.materialize_tableau_datasets(ast, package_of(root), options) catch { problem => fail stopped(service_text(problem)) }
+    expect("both sources are written", datasets.len() == 2)
+    let orders = path_of(datasets, "Orders")?
+    expect_text("typed CSV rows with the alias", answer(connection, "SELECT * FROM read_parquet('$orders')")?, "1|West|120.5|1|1\n2|null|80.0|2|2\n3|East|null|3|3")
+    let book = path_of(datasets, "Book")?
+    expect_text("typed Excel rows", answer(connection, "SELECT \"Order ID\", strftime(\"Order Date\", '%Y-%m-%d %H:%M:%S'), \"Sales\" FROM read_parquet('$book')")?, "1|2026-03-01 00:00:00|10.5\n2|2026-03-02 12:00:00|null")
+
+    options.row_filters.insert("Orders", [dv.store_platform.RowFilter.Compare { column: region_column, comparison: .Ne, literal: .Text("West") }])
+    let filtered = dv.service_hydration.materialize_tableau_datasets(ast, package_of(root), options) catch { problem => fail stopped(service_text(problem)) }
+    let kept = path_of(filtered, "Orders")?
+    expect_text("filtered rows", answer(connection, "SELECT OrderID FROM read_parquet('$kept')")?, "2\n3")
+
+    let plain = dv.service_hydration.MaterializeOptions.new("$root/refused")
+    expect_text("a link outside the package", refusal(AST.replace("orders.csv", "link.csv"), root, plain)?, "400 PACKAGED_DATA_ERROR Packaged datasource escapes the extraction root")
+    expect_text("a parent path", refusal(AST.replace("Data\\\\orders.csv", "../outside.csv"), root, plain)?, "400 PACKAGED_DATA_ERROR Unsafe packaged datasource path")
+    let missing = package_of("$root/gone")
+    let gone = try dv.service_hydration.materialize_tableau_datasets(ast, missing, plain)
+    expect_text("a missing root", if gone is .Err(problem) { problem.message.clone() } else { "accepted" }, "Invalid extraction root: No such file or directory (os error 2)")
+}
+
+priv fn hyper_checks(root: str) needs { Report, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    std.sys.Fs.write("$root/package/Data/x.hyper", std.bytes.of_str("Hyper")) catch { _ => fail stopped("the inputs could not be written") }
+    let ast = AST.replace("Data\\\\orders.csv", "Data/x.hyper")
+    let options = dv.service_hydration.MaterializeOptions.new("$root/hyper")
+    expect_text("no engine path", refusal(ast, root, options)?, "400 PACKAGED_DATA_ERROR Hyper extract requires configured hyperd_path")
+    options.hyperd_path = .Some("$root/no-hyperd")
+    expect_text("no engine program", refusal(ast, root, options)?, "400 PACKAGED_DATA_ERROR Failed to start Hyper process: configuration error: Hyper executable not found at: $root/no-hyperd")
+}
+
+priv fn export_checks(root: str) needs { Report, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    let csv = "$root/exports/orders.csv"
+    let _ = dv.service_hydration.export_excel_table("$root/package/Data/book.xlsx", csv, .Some("[orders$]")) catch { problem => fail stopped(service_text(problem)) }
+    let text = std.sys.Fs.read_text(csv) catch { _ => fail stopped("the export cannot be read") }
+    expect_text("Excel export", text, "Order ID,Order Date,Sales\n1,2026-03-01 00:00:00,10.5\n2,2026-03-02 12:00:00,\n")
+    let refused = try dv.service_hydration.LocalExcelConnector.new("$root/package/Data", "../../outside.csv", dv.service_hydration.ConnectorOptions {})
+    expect("the connector stays in its folder", refused is .Err(problem) && problem.message.starts_with("path escapes the connector sandbox"))
+    let connector = dv.service_hydration.LocalExcelConnector.new("$root/package/Data", "book.xlsx", dv.service_hydration.ConnectorOptions { sheet_name: .Some("Orders") }) catch { problem => fail stopped(problem.message) }
+    let found = connector.materialize(.None, dv.service_hydration.ConnectorLimits {}, || false) catch { problem => fail stopped(problem.message) }
+    expect("the connector reads the sheet", found.rows_emitted == 2 && found.stopped_reason == "complete")
+}

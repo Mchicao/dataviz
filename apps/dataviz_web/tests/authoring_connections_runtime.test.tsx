@@ -346,6 +346,29 @@ describe('remoteCanvasRender: identidad estable y datos nunca obsoletos', () => 
   });
 });
 
+describe('imported decorations in the editor', () => {
+  it('shows neither an error nor an internal type name for shapes, and keeps button labels', async () => {
+    const decorations = ['basicShape', 'Drill through to Detail'].map((title, index) =>
+      createVisual('custom_visual', index, { data_roles: {}, id: `decoration-${index}`, name: title, title }));
+    const payload: RuntimePayload = {
+      plan: {
+        schema_version: RENDER_PLAN_SCHEMA_VERSION,
+        visuals: decorations.map(({ id, title }) => ({ data_roles: {}, kind: 'custom_visual', name: id, title })),
+      },
+      results: { schema_version: RUNTIME_RESULTS_SCHEMA_VERSION, visuals: { 'decoration-0': {}, 'decoration-1': {} } },
+    };
+    const { container } = render(<AuthoringCanvas canEdit model={seed.model} onAdd={vi.fn()} onDeselect={vi.fn()}
+      onMove={vi.fn()} onResize={vi.fn()} onSelect={vi.fn()} onVisualContextMenu={vi.fn()} onZoomChange={vi.fn()}
+      presentation={{ ...snapshot, visuals: decorations }} proposalPreview={false}
+      runtime={{ baseline: decorations, modelChanged: false, payload, status: 'ready' }} selectedId={null}
+      viewportRef={React.createRef<HTMLDivElement>()} zoom={100} />);
+    await waitFor(() => { expect(container.querySelectorAll('[data-data-state="decorative"]')).toHaveLength(2); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    const text = [...container.querySelectorAll('[data-data-state="decorative"]')].map((node) => node.textContent);
+    expect(text).toEqual(['', 'Drill through to Detail']);
+  });
+});
+
 describe('AuthoringCanvas analysis preview', () => {
   const questions = createVisual('qna', 0, { id: 'ask', name: 'Preguntas', title: 'Preguntas' });
   const query = { filters: [], from_datasource: 'sales' } as unknown as NonNullable<RuntimePayload['plan']['visuals'][number]['query']>;

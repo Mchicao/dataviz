@@ -1,0 +1,173 @@
+namespace dv.tabular_ingest
+
+priv const BOM: str = "\u{feff}"
+priv const DEADLINE_ROWS: u64 = 256
+
+priv struct Cell {
+    text: str
+    quoted: bool
+}
+
+@derive(Copy)
+priv struct Record {
+    start: u64
+    end: u64
+    newline: bool
+}
+
+priv fn is_line_end(c: u8) -> bool { c == '\n' || c == '\r' }
+
+priv fn byte_at(data: str, at: u64) -> u8 { if at < data.len() { data.byte(at) } else { 0 } }
+
+priv fn take_line_end(data: str, mut at: u64) {
+    let c = data.byte(at)
+    at += 1
+    if c == '\r' && byte_at(data, at) == '\n' { at += 1 }
+}
+
+priv fn read_quoted(data: str, mut at: u64, mut out: str) {
+    at += 1
+    let start = at
+    while at < data.len() {
+        if data.byte(at) != '"' {
+            at += 1
+            continue
+        }
+        out.push(data[start..at])
+        at += 1
+        if byte_at(data, at) != '"' { return }
+        start = at
+        at += 1
+    }
+    out.push(data[start..at])
+}
+
+priv fn read_cell(data: str, mut at: u64) -> str {
+    let out = ""
+    if byte_at(data, at) == '"' { read_quoted(data, mut at, mut out) }
+    let start = at
+    while at < data.len() && data.byte(at) != ',' && !is_line_end(data.byte(at)) { at += 1 }
+    out.push(data[start..at])
+    out
+}
+
+priv fn next_record(data: str, mut at: u64, limits: Limits, mut cells: Vec<Cell>) -> Option<Record> fails { IngestError } {
+    cells.truncate(0)
+    let start = at
+    if at >= data.len() { return .None }
+    if is_line_end(data.byte(at)) {
+        take_line_end(data, mut at)
+        cells.push(Cell { text: "", quoted: false })
+        return .Some(Record { start, end: at, newline: true })
+    }
+    if data[at..].starts_with(BOM) {
+        at += 3
+        while at < data.len() && is_line_end(data.byte(at)) { at += 1 }
+        if at >= data.len() { return .None }
+    }
+    let cell_start = start
+    loop {
+        let quoted = byte_at(data, cell_start) == '"'
+        let text = read_cell(data, mut at)
+        if text.len() > limits.max_cell_bytes {
+            fail budget("cell_budget", "CSV cell exceeds the import cell byte budget.")
+        }
+        if cells.len() >= limits.max_columns { fail budget("column_budget", "CSV exceeds the import column budget.") }
+        cells.push(Cell { text, quoted })
+        if at >= data.len() {
+            let newline = at > cell_start && is_line_end(data.byte(at - 1))
+            return .Some(Record { start, end: at, newline })
+        }
+        if data.byte(at) != ',' {
+            take_line_end(data, mut at)
+            return .Some(Record { start, end: at, newline: true })
+        }
+        at += 1
+        cell_start = at
+    }
+}
+
+priv fn is_blank_record(data: str, record: Record, cells: Vec<Cell>) -> bool {
+    if cells.len() != 1 || cells[0].quoted || !cells[0].text.is_empty() { return false }
+    let raw = data[record.start..record.end]
+    raw == "\n" || raw == "\r\n" || raw == "\r"
+}
+
+priv fn check_header_quotes(header: str) fails { IngestError } {
+    let at: u64 = 0
+    while at < header.len() {
+        if header.byte(at) == '"' {
+            at += 1
+            let closed = false
+            while at < header.len() && !closed {
+                let doubled = header.byte(at) == '"' && byte_at(header, at + 1) == '"'
+                closed = header.byte(at) == '"' && !doubled
+                at += if doubled { 2 } else { 1 }
+            }
+            if !closed { fail bad_header() }
+            if at < header.len() && header.byte(at) != ',' && !is_line_end(header.byte(at)) { fail bad_header() }
+        }
+        while at < header.len() && header.byte(at) != ',' && !is_line_end(header.byte(at)) { at += 1 }
+        if byte_at(header, at) != ',' { return }
+        at += 1
+    }
+}
+
+priv fn prepare_body(body: [u8], limits: Limits) -> str fails { IngestError } {
+    if body.len() > limits.max_bytes { fail budget("byte_budget", "CSV exceeds the import byte budget.") }
+    let marked = body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf
+    let start: u64 = if marked { 3 } else { 0 }
+    std.bytes.to_str(body[start..]) catch {
+        std.Malformed { .. } => fail invalid("csv_malformed", "CSV is malformed or contains invalid UTF-8."),
+    }
+}
+
+priv struct Preview {
+    fields: Vec<Field>
+    rows: u64
+}
+
+priv fn check_carriage_returns(data: str, end: u64) fails { IngestError } {
+    if data.byte(end - 1) != '\r' { return }
+    let at = end
+    while at < data.len() && data.byte(at) != '\n' {
+        if data.byte(at) != '\r' { fail bad_header() }
+        at += 1
+    }
+}
+
+priv fn header_schema(cells: Vec<Cell>, limits: Limits) -> Vec<Field> fails { IngestError } {
+    let items = std.buf.new<std.json.Value>()
+    for cell in cells {
+        let item = std.json.object()
+        item.push("name", .Str { value: cell.text.clone() })
+        item.push("physical_type", .Str { value: "string" })
+        item.push("nullable", .Bool { value: true })
+        items.push(item.finish())
+    }
+    parse_schema(.List { items }, limits.max_columns)?
+}
+
+pub fn preview_csv(body: [u8], limits: Limits) -> Preview fails { IngestError } {
+    if body.len() == 0 || body.len() > limits.max_bytes {
+        fail budget("byte_budget", "CSV exceeds the import byte budget or is empty.")
+    }
+    let deadline = start_deadline(limits.deadline_ms)
+    let data = prepare_body(body, limits)?
+    let at: u64 = 0
+    let cells: Vec<Cell> = []
+    let .Some(header) = next_record(data, mut at, limits, mut cells)? else { fail bad_header() }
+    check_header_quotes(data[header.start..header.end])?
+    check_carriage_returns(data, header.end)?
+    let fields = header_schema(cells, limits)?
+    if !header.newline { fail malformed_csv() }
+    let rows: u64 = 0
+    while next_record(data, mut at, limits, mut cells)? is .Some(record) {
+        if !is_blank_record(data, record, cells) && cells.len() != fields.len() { fail malformed_csv() }
+        rows += 1
+        if rows > limits.max_rows { fail budget("row_budget", "CSV exceeds the import row or time budget.") }
+        if rows % DEADLINE_ROWS == 0 { check_deadline(deadline, "CSV")? }
+    }
+    check_deadline(deadline, "CSV")?
+    Preview { fields, rows }
+}

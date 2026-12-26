@@ -1,0 +1,182 @@
+namespace dv.tableau_importer
+
+priv fn sheet_calcs(d: dv.tableau_parser.xml.Document, mut s: State, view: u64) -> Vec<std.json.Value> fails { Rejected } {
+    let out: Vec<std.json.Value> = []
+    for source in elements(d, view, "datasource-dependencies") {
+        for instance in elements(d, source, "column-instance") {
+            let calcs: Vec<std.json.Value> = []
+            for node in elements(d, instance, "table-calc") { calcs.push(object(table_calc(d, mut s, node)?)) }
+            if calcs.is_empty() { continue }
+            let spec = attributes()
+            put(mut spec, "datasource", text_json(attribute(d, source, "datasource")))
+            put(mut spec, "instance", text_json(attribute(d, instance, "name")))
+            put(mut spec, "column", text_json(attribute(d, instance, "column")))
+            put(mut spec, "derivation", text_json(attribute(d, instance, "derivation")))
+            put(mut spec, "table_calcs", list_json(move calcs))
+            out.push(object(move spec))
+        }
+    }
+    out
+}
+
+priv struct SortShape {
+    tag: str
+    kind: str
+    column: str
+    column_fallback: str
+    measure: str
+    measure_fallback: str
+    has_shelf: bool
+}
+
+priv const SORTS: [SortShape; 7] = [
+    SortShape { tag: "computed-sort", kind: "computed", column: "column", column_fallback: "column", measure: "using", measure_fallback: "using", has_shelf: false },
+    SortShape { tag: "shelf-sort-v2", kind: "shelf", column: "dimension-to-sort", column_fallback: "column", measure: "measure-to-sort-by", measure_fallback: "using", has_shelf: true },
+    SortShape { tag: "shelf-sort", kind: "shelf", column: "dimension-to-sort", column_fallback: "column", measure: "measure-to-sort-by", measure_fallback: "using", has_shelf: true },
+    SortShape { tag: "single-value-per-nest-shelf-sort", kind: "single_value_per_nest", column: "dimension-to-sort", column_fallback: "column", measure: "measure-to-sort-by", measure_fallback: "using", has_shelf: true },
+    SortShape { tag: "alphabetic-sort", kind: "alphabetic", column: "column", column_fallback: "column", measure: "", measure_fallback: "", has_shelf: false },
+    SortShape { tag: "manual-sort", kind: "manual", column: "column", column_fallback: "column", measure: "", measure_fallback: "", has_shelf: false },
+    SortShape { tag: "sort", kind: "sort", column: "column", column_fallback: "dimension-to-sort", measure: "using", measure_fallback: "measure-to-sort-by", has_shelf: false },
+]
+
+priv const MAX_ORDER: u64 = 40
+
+priv fn manual_order(d: dv.tableau_parser.xml.Document, sort: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(dictionary) = child(d, sort, "dictionary") else { return out }
+    for bucket in elements(d, dictionary, "bucket") {
+        let value = trimmed_text(d, bucket)
+        if value.len() > MAX_LAYER_TEXT || out.len() == MAX_ORDER { return [] }
+        out.push(value)
+    }
+    out
+}
+
+priv fn sheet_sorts(d: dv.tableau_parser.xml.Document, mut s: State, all: Vec<u64>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for node in all {
+        for i in 0..SORTS.len() {
+            if !d.has_local_name(node, SORTS[i].tag) { continue }
+            let sort = attributes()
+            put(mut sort, "kind", text_json(SORTS[i].kind))
+            let column = first(d, node, [SORTS[i].column, SORTS[i].column_fallback], "")
+            put(mut sort, "column", text_json(dated(mut s, column, false)))
+            put(mut sort, "direction", text_json(attribute(d, node, "direction")))
+            if !SORTS[i].measure.is_empty() {
+                let measure = first(d, node, [SORTS[i].measure, SORTS[i].measure_fallback], "")
+                put(mut sort, "using", text_json(dated(mut s, measure, false)))
+            }
+            if SORTS[i].kind == "manual" { put(mut sort, "values", texts_json(manual_order(d, node))) }
+            if SORTS[i].has_shelf { put(mut sort, "shelf", text_json(attribute(d, node, "shelf"))) }
+            out.push(object(move sort))
+            break
+        }
+    }
+    out
+}
+
+priv fn sheet_formats(d: dv.tableau_parser.xml.Document, all: Vec<u64>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for node in all {
+        if !d.has_local_name(node, "format") || attribute(d, node, "attr") != "text-format" { continue }
+        let field = attribute(d, node, "field")
+        let .Some(rule) = d.parent(node) else { continue }
+        if field.is_empty() || !d.is_element(rule) || attribute(d, rule, "element") != "cell" { continue }
+        let found = attributes()
+        put(mut found, "field", text_json(field))
+        put(mut found, "format", text_json(attribute(d, node, "value")))
+        out.push(object(move found))
+    }
+    out
+}
+
+priv fn marker_length(run: str) -> u64 {
+    let size = "\u{c6}".len()
+    if !run.starts_with("\u{c6}") { return 0 }
+    for c in run[size..].chars() { return if dv.pycompat.is_space(c) { size } else { 0 } }
+    0
+}
+
+priv fn page_pill(d: dv.tableau_parser.xml.Document, sheet: u64) -> str {
+    let .Some(table) = child(d, sheet, "table") else { return "" }
+    let .Some(pages) = child(d, table, "pages") else { return "" }
+    let .Some(column) = child(d, pages, "column") else { return "" }
+    let pill = dv.tableau_parser.trim(d.leading_text(column))
+    if pill.len() > MAX_LAYER_TEXT { "" } else { pill }
+}
+
+priv fn with_page(title: str, page: str) -> str {
+    let mark = "<Page Name>"
+    let parts = title.split(mark)
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if i <= MAX_LAYERS { page } else { mark }) }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn sheet_title(d: dv.tableau_parser.xml.Document, mut s: State, sheet: u64, name: str) -> str fails { Rejected } {
+    let mark = "<Sheet Name>"
+    for node in walk(d, mut s, sheet)? {
+        if !d.has_local_name(node, "title") { continue }
+        let joined = ""
+        let has_runs = false
+        for i in node..d.subtree_end(node) {
+            if d.has_local_name(i, "run") { has_runs = true }
+        }
+        for i in node..d.subtree_end(node) {
+            if !d.is_text(i) { continue }
+            if has_runs && !(d.parent(i) is .Some(run) && d.has_local_name(run, "run")) { continue }
+            let part = d.text_or(i, "")
+            let skipped = marker_length(part)
+            if joined.len() + part.len() - skipped > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+            joined.push(part[skipped..])
+        }
+        let title = dv.tableau_parser.trim(joined)
+        if title.is_empty() { continue }
+        let matches = title.split(mark).len() - 1
+        if title.len() - matches * mark.len() + matches * name.len() > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+        return with_page(title.replace(mark, name), page_pill(d, sheet))
+    }
+    name.clone()
+}
+
+priv const FORECAST_PERIODS: [(str, str); 5] = [("mn:", "month"), ("qr:", "quarter"), ("wk:", "week"), ("dy:", "day"), ("yr:", "year")]
+
+priv fn direct_text(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> str {
+    let found = elements(d, node, name)
+    for at in found {
+        if !d.is_plain(at) { continue }
+        let text = d.leading_text(at)
+        if !text.is_empty() { return text }
+        break
+    }
+    if found.is_empty() { "" } else { d.leading_text(found[0]) }
+}
+
+priv fn forecast(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, sheet: str, table: u64) -> Node fails { Rejected } {
+    let columns = dv.pycompat.lower(direct_text(d, table, "cols"))
+    let period = "month"
+    for (token, name) in FORECAST_PERIODS {
+        if columns.contains(token) {
+            period = name.clone()
+            break
+        }
+    }
+    let confidence = finite_number(attribute_or(d, node, "band-confidence-level", "95"))?
+    let .Some(ignored) = rust_integer(attribute_or(d, node, "ignore-last", "0")) else { fail rejected("invalid_numeric") }
+    let attrs = attributes()
+    put(mut attrs, "enabled", bool_json(says(d, node, "enabled", "true")))
+    put(mut attrs, "confidence_level", dv.tableau_parser.float_json(confidence))
+    put(mut attrs, "fill_missing", bool_json(attribute(d, node, "fill-type") == "fill-missing"))
+    put(mut attrs, "ignore_last", std.json.Value.from_i64(ignored))
+    put(mut attrs, "model_family", text_json(attribute_or(d, node, "model-type", "auto")))
+    put(mut attrs, "range", text_json(attribute_or(d, node, "range-type", "auto")))
+    put(mut attrs, "prediction_intervals", bool_json(says(d, node, "show-prediction-bands", "true")))
+    put(mut attrs, "aggregate_before_fit", bool_json(says(d, node, "auto-forecast-agg", "true")))
+    put(mut attrs, "period", text_json(period))
+    let payload = raw(d, mut s, node)?
+    let path: Vec<str> = ["worksheet", sheet.clone(), "forecast"]
+    new_node(mut s, path, "forecast", "forecast-specification", "forecast", move attrs, move payload, [])?
+}

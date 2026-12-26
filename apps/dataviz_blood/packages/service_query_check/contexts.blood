@@ -1,0 +1,189 @@
+namespace dv.service_query_check
+
+priv const CONTEXT_MODEL: str = "{'entities':[{'name':'Sales','fields':[{'name':'Day'},{'name':'Item'},{'name':'Amount'}]},{'name':'Date','fields':[{'name':'Day','data_type':'date'},{'name':'Month'}]},{'name':'Product','fields':[{'name':'Item'},{'name':'Color'}]}],'relationships':[{'from_entity':'Sales','to_entity':'Date','from_fields':['Day'],'to_fields':['Day']},{'from_entity':'Sales','to_entity':'Product','from_fields':['Item'],'to_fields':['Item']}]}"
+priv const CONTEXT_SALES: str = "{'columns':['Day','Item','Amount'],'rows':[{'Day':'2023-01-05','Item':1,'Amount':10},{'Day':'2023-01-31','Item':2,'Amount':1},{'Day':'2023-02-05','Item':1,'Amount':20},{'Day':'2023-03-31','Item':2,'Amount':4}],'scalar_encoding_version':1,'scalar_types':{'0':{'Day':'date'},'1':{'Day':'date'},'2':{'Day':'date'},'3':{'Day':'date'}}}"
+priv const CONTEXT_PRODUCT: str = "{'columns':['Item','Color'],'rows':[{'Item':1,'Color':'red'},{'Item':2,'Color':'blue'},{'Item':3,'Color':'blue'}]}"
+
+priv fn total() -> str { sum("Sales", "Amount") }
+priv fn color() -> str { field("Product", "Color") }
+priv fn month() -> str { field("Date", "Month") }
+priv fn rows_of(entity: str) -> str { "{'kind':'agg','name':'sum','entity':'$entity','children':[${lit("1")},${lit("true")}]}" }
+priv fn over(name: str, body: str, rows: str) -> str { modify(name, "", "", [body.clone(), rows.clone()]) }
+
+priv fn calendar() -> str {
+    let rows: Vec<str> = []
+    let types: Vec<str> = []
+    for i in 0..120 {
+        let day = std.time.civil_from_days(19358 + i.to_i64())
+        let text = std.time.format_date(day)
+        rows.push("{'Day':'$text','Month':'${text[5..7]}'}")
+        types.push("'$i':{'Day':'date'}")
+    }
+    "{'columns':['Day','Month'],'rows':[${listed(rows)}],'scalar_encoding_version':1,'scalar_types':{${listed(types)}}}"
+}
+
+priv fn context(root: str, groups: [(str, str)], filters: str, measures: [str]) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "Sales", CONTEXT_SALES)?, stored(root, "Date", calendar())?, stored(root, "Product", CONTEXT_PRODUCT)?]
+    let select: Vec<str> = []
+    let keys: Vec<str> = []
+    for group in groups {
+        select.push(picked(group.0, group.1))
+        keys.push(group.1.clone())
+    }
+    for measure in measures { select.push(measure.clone()) }
+    let q = spec("{'from_datasource':'Sales','group_by':[${listed(keys)}],'filters':$filters,'select':[${listed(select)}]}")?
+    ask(root, 200, 200, canned(CONTEXT_MODEL, snapshots), q)?
+}
+
+priv fn selected_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let known = bin("ne", month(), lit("'02'"))
+    let chosen = "[{'op':'in','expression':${month()},'values':['01','02']}]"
+    let measures: Vec<str> = [
+        picked("chosen", modify("all_selected", "Date", "", [total()])), picked("every", modify("remove_filter", "Date", "", [total()])),
+        picked("others", modify("selected_filter", "Date", "", [total(), known])), picked("visual", modify("all_selected", "", "", [total()])),
+        picked("nothing", modify("remove_filter", "", "", [total()])),
+    ]
+    expect_rows("selected rows keep the other groups", try context(root, [("Color", color()), ("Month", month())], chosen, measures), "[{'Color':'red','Month':'01','chosen':30,'every':30,'others':10,'visual':31,'nothing':35},{'Color':'blue','Month':'01','chosen':1,'every':5,'others':1,'visual':31,'nothing':35},{'Color':'red','Month':'02','chosen':30,'every':30,'others':10,'visual':31,'nothing':35}]")
+}
+
+priv fn removed_filters(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let every: Vec<str> = [picked("every", modify("remove_filter", "", "", [total()]))]
+    expect_rows("a filter every measure removes", try context(root, [], "[{'op':'in','expression':${color()},'values':['blue','red']}]", every), "[{'every':35}]")
+}
+
+priv fn counted_tables(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let either = bin("or", bin("eq", color(), lit("'red'")), bin("eq", field("Product", "Item"), lit("2")))
+    let measures: Vec<str> = [
+        picked("products", rows_of("Product")), picked("sales", rows_of("Sales")), picked("dates", modify("remove_filter", "Date", "", [total()])),
+        picked("pair", modify("replace_filter", "", "", [total(), either])),
+    ]
+    expect_rows("tables are counted on their own", try context(root, [], "[{'op':'eq','expression':${color()},'values':['blue']}]", measures), "[{'products':2,'sales':2,'dates':5,'pair':35}]")
+}
+
+priv fn previous_month(shape: str, condition: Option<str>) -> str {
+    let day = field("Date", "Day")
+    let start = func("date_trunc", [agg("min", day), lit("'month'")])
+    let low = func("date_add", [start.clone(), lit("'months'"), lit("-1")])
+    let range = condition.clone() ?? bin("and", bin("ge", day, low), bin("lt", day, start))
+    modify("reset_filter", "Date", shape, [total(), range])
+}
+
+priv fn shifted_periods(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let shifted: Vec<str> = [picked("before", previous_month("shifted", .None))]
+    expect_rows("shifted periods", try context(root, [("Month", month())], "[]", shifted), "[{'Month':'01','before':null},{'Month':'02','before':11},{'Month':'03','before':20}]")
+    expect("a shift needs contiguous dates", (try context(root, [], "[{'op':'in','expression':${month()},'values':['01','03']}]", shifted)).is_err())
+    let other = previous_month("calendar", .Some(bin("eq", month(), lit("'01'"))))
+    expect("a shift needs a calendar", (try context(root, [], "[]", [picked("before", other)])).is_err())
+}
+
+priv fn january(entity: str) -> str {
+    modify("reset_filter", "Date", "", [modify("remove_filter", entity, "aside", [total()]), bin("eq", month(), lit("'01'"))])
+}
+
+priv fn cleared_contexts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let item = field("Sales", "Item")
+    let chosen = modify("selected_value", "", "", [item.clone(), lit("null")])
+    let measures: Vec<str> = [
+        picked("second", modify("replace_filter", "", "", [chosen, bin("eq", item, lit("2"))])),
+        picked("first", modify("reset_filter", "", "", [total(), bin("eq", item, lit("1"))])),
+    ]
+    expect_rows("cleared contexts forget the group", try context(root, [("Item", item)], "[{'op':'eq','expression':${month()},'values':['01']}]", measures), "[{'Item':1,'second':2,'first':30},{'Item':2,'second':2,'first':30}]")
+    expect_rows("later filters are kept", try context(root, [], "[]", [picked("kept", january("Product"))]), "[{'kept':11}]")
+    expect("a filter aside of its own table is refused", (try context(root, [], "[]", [picked("kept", january("Sales"))])).is_err())
+}
+
+priv fn joined_and_ranked(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let every = modify("table_values", "", "all", [color()])
+    let shown_color = modify("row_value", "", "", [color()])
+    let reversed = modify("descending", "", "", [shown_color.clone()])
+    let separator = lit("', '")
+    let measures: Vec<str> = [
+        picked("every", modify("join_values", "", "", [shown_color.clone(), every.clone(), separator.clone(), shown_color.clone()])),
+        picked("own", modify("join_values", "", "", [shown_color.clone(), color(), separator.clone(), shown_color.clone()])),
+        picked("reversed", modify("join_values", "", "", [shown_color.clone(), every.clone(), separator.clone(), reversed])),
+        picked("place", modify("rank_values", "", "desc_skip", [total(), total(), every.clone()])),
+        picked("last", modify("rank_values", "", "asc_dense", [total(), total(), every.clone()])), picked("mean", over("avg_values", total(), every)),
+    ]
+    expect_rows("values are joined and ranked", try context(root, [("Color", color())], "[]", measures), "[{'Color':'red','every':'blue, red','own':'red','reversed':'red, blue','place':1,'last':2,'mean':17.5},{'Color':'blue','every':'blue, red','own':'blue','reversed':'red, blue','place':2,'last':1,'mean':17.5}]")
+    let unordered = modify("join_values", "", "", [shown_color, every, separator])
+    expect("an unordered join is refused", (try context(root, [], "[]", [picked("every", unordered)])).is_err())
+}
+
+priv fn tied_ranks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let every = modify("table_values", "", "all", [month()])
+    let count = agg("count", field("Sales", "Amount"))
+    let falling = modify("descending", "", "", [count.clone()])
+    let large = modify("filter_values", "", "", [every.clone(), bin("gt", total(), lit("10"))])
+    let measures: Vec<str> = [
+        picked("first", over("sum_values", total(), modify("top_values", "", "", [every.clone(), lit("1"), falling.clone()]))),
+        picked("second", over("sum_values", total(), modify("top_values", "", "", [every.clone(), lit("2"), falling]))),
+        picked("large", over("sum_values", total(), large)), picked("place", modify("rank_values", "", "desc_skip", [count.clone(), count, every])),
+    ]
+    expect_rows("ties share a rank", try context(root, [("Month", month())], "[]", measures), "[{'Month':'01','first':11,'second':35,'large':31,'place':1},{'Month':'02','first':11,'second':35,'large':31,'place':2},{'Month':'03','first':11,'second':35,'large':31,'place':2}]")
+}
+
+priv fn cased(name: str) -> str {
+    let wanted = "{'kind':'binary','op':'eq','data_type':'string','children':[${color()},${lit("'$name'")}]}"
+    modify("total", "", "", [modify("replace_filter", "", "", [total(), wanted]), lit("null")])
+}
+
+priv fn iterated_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let rest = bin("sub", modify("outer_context", "", "", [total()]), total())
+    let first = when([bin("eq", modify("row_value", "", "", [month()]), lit("'01'")), total(), lit("0")])
+    let measures: Vec<str> = [
+        picked("rest", over("max_values", rest, month())), picked("january", over("sum_values", first, month())), picked("cased", cased("RED")),
+        picked("missing", cased("green")),
+    ]
+    expect_rows("iterated rows see the outer context", try context(root, [("Color", color())], "[]", measures), "[{'Color':'red','rest':20,'january':10,'cased':30,'missing':null},{'Color':'blue','rest':4,'january':1,'cased':30,'missing':null}]")
+}
+
+priv fn guarded(op: str) -> str { when([bin(op, total(), lit("0")), total(), modify("unavailable", "", "", [lit("null")])]) }
+
+priv fn rounded_values(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let share = bin("div", total(), lit("8"))
+    let measures: Vec<str> = [
+        picked("rounded", "{'kind':'func','name':'round','op':'away','children':[$share,${lit("2")}]}"),
+        picked("text", modify("fixed_text", "", "", [share.clone(), lit("2"), lit("1")])),
+        picked("percent", modify("fixed_text", "", "", [share, lit("0"), lit("100")])), picked("guarded", guarded("gt")),
+    ]
+    expect_rows("values round away from zero", try context(root, [("Color", color())], "[]", measures), "[{'Color':'red','rounded':3.75,'text':'3.75','percent':'375','guarded':30},{'Color':'blue','rounded':0.63,'text':'0.63','percent':'63','guarded':5}]")
+    expect("an unavailable value fails", (try context(root, [], "[]", [picked("guarded", guarded("lt"))])).is_err())
+}
+
+priv fn listed_values(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let parts: Vec<str> = [total(), lit("7"), lit("null")]
+    let word = func("to_string", [lit("'abcd'")])
+    let cut = "{'kind':'func','name':'substring','op':'counted','children':[$word,${lit("0")},${agg("count", field("Sales", "Amount"))}]}"
+    let last = agg("max", field("Sales", "Day"))
+    let measures: Vec<str> = [
+        picked("largest", modify("largest", "", "", parts)), picked("smallest", modify("smallest", "", "", parts)), picked("mean", modify("mean", "", "", parts)),
+        picked("place", modify("rank_listed", "", "desc", [total(), total(), lit("7"), lit("20")])), picked("cut", cut),
+        picked("month", func("month", [last.clone()])), picked("hour", func("hour", [last])),
+    ]
+    expect_rows("listed values are reduced", try context(root, [("Color", color())], "[]", measures), "[{'Color':'red','largest':30,'smallest':7,'mean':18.5,'place':1,'cut':'ab','month':2,'hour':0},{'Color':'blue','largest':7,'smallest':5,'mean':6.0,'place':3,'cut':'ab','month':3,'hour':0}]")
+    let mixed = modify("rank_listed", "", "desc", [total(), total(), lit("0"), lit("null")])
+    expect("a rank among blanks is refused", (try context(root, [], "[]", [picked("place", mixed)])).is_err())
+}
+
+priv fn grouped_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let pairs = modify("table_values", "Sales", "selected", [color(), month()])
+    let best = modify("top_values", "", "", [pairs, lit("2"), modify("descending", "", "", [total()])])
+    let current = modify("outer_context", "", "", [modify("selected_value", "", "", [color(), lit("null")])])
+    let found = modify("filter_values", "", "", [best.clone(), bin("eq", modify("row_value", "", "", [color()]), current)])
+    let measures: Vec<str> = [picked("found", over("sum_values", lit("1"), found)), picked("best", over("min_values", total(), best))]
+    expect_rows("grouped rows are ranked and searched", try context(root, [("Color", color())], "[{'op':'in','expression':${month()},'values':['01','02']}]", measures), "[{'Color':'red','found':2,'best':10},{'Color':'blue','found':null,'best':10}]")
+}
+
+pub fn context_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    selected_rows(root)
+    counted_tables(root)
+    removed_filters(root)
+    shifted_periods(root)
+    cleared_contexts(root)
+    joined_and_ranked(root)
+    tied_ranks(root)
+    iterated_rows(root)
+    rounded_values(root)
+    listed_values(root)
+    grouped_rows(root)
+}

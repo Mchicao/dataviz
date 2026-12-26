@@ -1,0 +1,150 @@
+namespace dv.relationship_runtime
+
+
+@derive(Copy)
+priv struct Node {
+    child: u64 = 0
+    edge: u64 = 0
+    depth: u64 = 0
+    semijoin: bool = false
+    selected: bool = false
+    secured_path: bool = false
+    required: bool = false
+}
+
+@derive(Copy)
+priv struct Link {
+    child: u64
+    edge: u64
+    unique: bool
+}
+
+priv struct Graph {
+    base: u64
+    adjacent: Vec<Vec<Link>>
+    edges: Vec<(u64, u64)>
+    nodes: Vec<Node>
+    parents: Vec<u64>
+    seen: Vec<bool>
+    order: Vec<u64>
+}
+
+priv fn reaches(g: Graph, target: u64, skip: u64, unique: bool) -> bool {
+    let seen = [false for item in g.nodes]
+    seen[g.base] = true
+    let pending: Vec<u64> = [g.base]
+    while (try pending.pop()).ok() is .Some(parent) {
+        for link in g.adjacent[parent] {
+            if link.edge == skip || (unique && !link.unique) || seen[link.child] { continue }
+            if link.child == target { return true }
+            seen[link.child] = true
+            pending.push(link.child)
+        }
+    }
+    false
+}
+
+priv fn contested(g: Graph) -> bool {
+    let work: u64 = 0
+    for target in 0..g.nodes.len() {
+        if g.nodes[target].depth == 0 || !g.nodes[target].selected { continue }
+        let step = target
+        while step != g.base {
+            let used = g.nodes[step].edge
+            let parent = g.parents[step]
+            work += g.nodes.len() + g.edges.len()
+            if work > 50000000 { return true }
+            for i in 0..g.edges.len() {
+                let edge = g.edges[i]
+                if i != used && (edge.0 == parent || edge.0 == step) && (edge.1 == parent || edge.1 == step) { return true }
+            }
+            if reaches(g, target, used, !g.nodes[target].semijoin) { return true }
+            step = parent
+        }
+    }
+    false
+}
+
+priv fn traverse(mut g: Graph, lookups: bool) {
+    let queue: Vec<u64> = [g.base]
+    queue.append_copy(g.order)
+    let at: u64 = 0
+    while at < queue.len() {
+        let parent = queue[at]
+        at += 1
+        for link in g.adjacent[parent] {
+            let child = link.child
+            if g.seen[child] || (lookups && !link.unique) { continue }
+            g.seen[child] = true
+            g.parents[child] = parent
+            let previous = g.nodes[child]
+            let node = Node { child, edge: link.edge, depth: g.nodes[parent].depth + 1,
+                semijoin: g.nodes[parent].semijoin || !link.unique, ..previous }
+            g.nodes[child] = node
+            g.order.push(child)
+            queue.push(child)
+        }
+    }
+}
+
+priv fn plan(request: std.json.Value) -> std.bytes.Bytes fails { Invalid } {
+    keys(request, ["protocol","op","count","base","edges","references","policies"])?
+    let count = number(request, "count")?
+    let base = number(request, "base")?
+    check(count <= LIMIT && base < count)?
+    let g = Graph { base, adjacent: [], edges: [], nodes: [], parents: [], seen: [], order: [] }
+    for i in 0..count {
+        g.adjacent.push([])
+        g.nodes.push(Node {})
+        g.parents.push(base)
+        g.seen.push(i == base)
+    }
+    for edge in array(field(request, "edges")?, LIMIT)?.view_of() {
+        keys(edge, ["source","target","cardinality","direction"])?
+        let source = number(edge, "source")?
+        let target = number(edge, "target")?
+        let kind = text(edge, "cardinality")?
+        let direction = text(edge, "direction")?
+        check(source < count && target < count && (direction is "single" | "both"))?
+        check(kind is "one_to_one" | "one_to_many" | "many_to_one" | "many_to_many")?
+        let unique_source = kind is "one_to_one" | "one_to_many"
+        let unique_target = kind is "one_to_one" | "many_to_one"
+        let both = direction == "both" || unique_source == unique_target
+        let index = g.edges.len()
+        g.edges.push((source, target))
+        if both || unique_target { g.adjacent[source].push(Link { child: target, edge: index, unique: unique_target }) }
+        if both || unique_source { g.adjacent[target].push(Link { child: source, edge: index, unique: unique_source }) }
+    }
+    for owner in indices(request, "references", LIMIT, count)? { g.nodes[owner].selected = true }
+    let policies = indices(request, "policies", LIMIT, count)?
+    for owner in policies { g.nodes[owner].secured_path = true }
+    traverse(mut g, true)
+    traverse(mut g, false)
+    let connected: u64 = 0
+    for edge in g.edges {
+        if g.seen[edge.0] && g.seen[edge.1] { connected += 1 }
+    }
+    let ambiguous = connected != g.order.len() && (!policies.is_empty() || contested(g))
+    let nodes: Vec<Node> = []
+    for i in 0..g.order.len() {
+        let child = g.order[g.order.len() - 1 - i]
+        let n = g.nodes[child]
+        n.selected = n.selected || n.secured_path
+        n.required = n.required || n.secured_path || (n.selected && n.semijoin)
+        let parent = g.parents[child]
+        if n.selected { g.nodes[parent].selected = true }
+        if n.required { g.nodes[parent].required = true }
+        if n.secured_path { g.nodes[parent].secured_path = true }
+        nodes.push(n)
+    }
+    nodes.sort_by { a, b => if a.depth == b.depth { a.child.cmp(b.child) } else { a.depth.cmp(b.depth) } }
+    let out = std.bytes.Bytes.new()
+    append(mut out, "{\"protocol\":1,\"op\":\"plan_lookups\",\"ambiguous\":$ambiguous,\"nodes\":[")?
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if i > 0 { append(mut out, ",")? }
+        append(mut out, "{\"child\":${n.child},\"edge\":${n.edge},\"depth\":${n.depth},\"semijoin\":${n.semijoin},\"selected\":${n.selected},\"secured_path\":${n.secured_path},\"required\":${n.required}}")?
+    }
+    append(mut out, "]}")?
+    out
+}

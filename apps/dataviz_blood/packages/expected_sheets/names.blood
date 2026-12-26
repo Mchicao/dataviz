@@ -1,0 +1,117 @@
+namespace dv.expected_sheets
+
+@derive(Copy)
+priv struct Mark {
+    code: u32
+    class: u32
+}
+
+priv fn find(keys: [u32], width: u64, code: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = keys.len() / width
+    while low < high {
+        let middle = (low + high) / 2
+        let last = if width == 1 { keys[middle] } else { keys[middle * width + 1] }
+        if code < keys[middle * width] {
+            high = middle
+        } else if code > last {
+            low = middle + 1
+        } else {
+            return .Some(middle * width)
+        }
+    }
+    .None
+}
+
+priv fn combining_class(code: u32) -> u32 {
+    match find(COMBINING, 3, code) {
+        .Some(at) => COMBINING[at + 2],
+        .None => 0,
+    }
+}
+
+priv fn flush(mut out: Vec<u32>, mut held: Vec<Mark>) {
+    held.sort_by { a, b => a.class.cmp(b.class) }
+    for mark in held { out.push(mark.code) }
+    held.clear()
+}
+
+priv fn place(mut out: Vec<u32>, mut held: Vec<Mark>, code: u32) {
+    let class = if code < 0x300 { 0 } else { combining_class(code) }
+    if class != 0 {
+        held.push(Mark { code, class })
+        return
+    }
+    if !held.is_empty() { flush(mut out, mut held) }
+    out.push(code)
+}
+
+priv fn decomposed(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let held: Vec<Mark> = []
+    for c in text.chars() {
+        let code: u32 = c
+        if code >= 0xac00 && code <= 0xd7a3 {
+            let offset = code - 0xac00
+            place(mut out, mut held, 0x1100 + offset / 588)
+            place(mut out, mut held, 0x1161 + offset % 588 / 28)
+            if offset % 28 != 0 { place(mut out, mut held, 0x11a7 + offset % 28) }
+        } else if code >= 0xc0 && find(DECOMPOSED_FROM, 1, code) is .Some(at) {
+            for i in DECOMPOSED_AT[at].to_u64()..DECOMPOSED_AT[at + 1].to_u64() {
+                place(mut out, mut held, DECOMPOSED_TO[i])
+            }
+        } else {
+            place(mut out, mut held, code)
+        }
+    }
+    flush(mut out, mut held)
+    out
+}
+
+pub fn normalized(name: str) -> str {
+    let plain = ""
+    for code in decomposed(name) {
+        if find(NONSPACING, 2, code).is_some() { continue }
+        if std.text.Char.check(code) is .Some(c) { plain.push_char(c) }
+    }
+    dv.pycompat.strip(dv.pycompat.lower(plain)).replace("|", "").replace(".", "").replace(" ", "")
+}
+
+pub fn load_sheets(is_present: bool, is_readable: bool, text: str, defaults: Option<Vec<str>>) -> Vec<str> {
+    let fallback = match defaults {
+        .Some(names) => names.clone(),
+        .None => default_sheets(),
+    }
+    if !is_present || !is_readable { return fallback }
+    let items = dv.json.parse(text, json_limits()) catch { dv.json.ParseError { .. } => return fallback }
+    if !items.is_array() || items.len() == 0 || items.len() > MAX_ITEMS { return fallback }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { return fallback }
+        let .Some(name) = item.as_str() else { return fallback }
+        out.push(move name)
+    }
+    out
+}
+
+pub fn missing_sheets(created: Vec<Option<str>>, expected: Vec<str>) -> Vec<str> {
+    let known = std.BTreeMap.new<str, ()>()
+    for item in created {
+        if item is .Some(name) && !name.is_empty() { known.insert(normalized(name), ()) }
+    }
+    let out: Vec<str> = []
+    for name in expected {
+        if !known.contains(normalized(name)) { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn extra_sheets(created: Vec<Option<str>>, expected: Vec<str>) -> Vec<str> {
+    let known = std.BTreeMap.new<str, ()>()
+    for name in expected { known.insert(normalized(name), ()) }
+    let out: Vec<str> = []
+    for item in created {
+        if item is .Some(name) && !name.is_empty() && !known.contains(normalized(name)) { out.push(name.clone()) }
+    }
+    out
+}

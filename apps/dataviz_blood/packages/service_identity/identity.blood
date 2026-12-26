@@ -1,0 +1,271 @@
+namespace dv.service_identity
+
+priv const TOKEN_ERROR: str = "OIDC token failed boundary validation."
+
+pub struct InvalidConfig {
+    pub message: str
+}
+
+pub struct TokenError {
+    pub message: str
+    pub warning: std.json.Value
+}
+
+priv struct SelectedKey {
+    issuer: str
+    index: u64
+}
+
+priv struct SelectRequest {
+    token_empty: bool
+    error_type: Option<str>
+    allowed_algorithms: Vec<str>
+}
+
+priv struct Boundary {
+    issuers: Vec<str>
+    audiences: Vec<str>
+    clock_skew_seconds: i64
+    now_micros: i64
+}
+
+priv struct Principal {
+    id: str
+    tenant_id: str
+    issuer: str
+    audiences: Vec<str>
+    scopes: Vec<str>
+    roles: Vec<str>
+    email: Option<str>
+    expires_at_micros: i64
+}
+
+priv fn invalid(message: str) -> InvalidConfig { InvalidConfig { message: message.clone() } }
+
+priv fn token_error(message: str) -> TokenError { TokenError { message: message.clone(), warning: .Null } }
+
+priv fn warning(code: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("code", text(code))
+    out
+}
+
+priv fn warned(move details: std.json.ObjectBuilder) -> TokenError {
+    TokenError { message: TOKEN_ERROR.clone(), warning: details.finish() }
+}
+
+priv fn is_none_algorithm(name: str) -> bool { name == "none" || name == "NONE" || name == "None" }
+
+priv fn validate_verifier_config(has_jwks: bool, audiences: Vec<str>, algorithms: Vec<str>) fails { InvalidConfig } {
+    if !has_jwks { fail invalid("jwks_by_issuer must not be empty") }
+    if audiences.is_empty() { fail invalid("trusted_audiences must not be empty") }
+    for name in algorithms {
+        if is_none_algorithm(name) || std.text.ascii_upper_str(name).starts_with("HS") {
+            fail invalid("Algorithm '$name' is explicitly forbidden.")
+        }
+    }
+}
+
+priv fn validate_boundary_config(issuers: Vec<str>, audiences: Vec<str>, clock_skew_seconds: i64) fails { InvalidConfig } {
+    if issuers.is_empty() { fail invalid("trusted_issuers must not be empty") }
+    if audiences.is_empty() { fail invalid("trusted_audiences must not be empty") }
+    if clock_skew_seconds < 0 { fail invalid("clock_skew_seconds must not be negative") }
+}
+
+priv fn python_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value: number } => if dv.pycompat.is_float_text(number.text) { "float" } else { "int" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn key_candidates(keys: std.json.Value, kid: std.json.Value) -> Vec<u64> fails { TokenError } {
+    let out: Vec<u64> = []
+    match kid {
+        .Null => {
+            for i in 0..keys.len() { out.push(i) }
+        }
+        .Str { value: wanted } => {
+            for i in 0..keys.len() {
+                if keys.at_view(i) is .Some(entry) && entry.as_str() is .Some(id) && id == wanted { out.push(i) }
+            }
+        }
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => {
+            let details = warning("invalid_kid_type")
+            details.push("kid_type", text(python_type_name(kid)))
+            fail warned(move details)
+        }
+    }
+    out
+}
+
+priv fn select_jwk(request: SelectRequest, algorithm: std.json.Value, kid: std.json.Value, unverified_issuer: std.json.Value, keys_by_issuer: std.json.Value) -> SelectedKey fails { Rejected, TokenError } {
+    if request.token_empty { fail token_error("Token string must not be empty.") }
+    let permitted = algorithm.as_str() is .Some(name) && !is_none_algorithm(name) && request.allowed_algorithms.contains(name)
+    if !permitted { fail warned(warning("algorithm_not_permitted")) }
+    if request.error_type is .Some(error_type) {
+        let details = warning("signature_validation_failed")
+        details.push("exc_type", text(error_type))
+        fail warned(move details)
+    }
+    let issuer = unverified_issuer.as_str() ?? ""
+    if issuer.is_empty() { fail warned(warning("untrusted_or_missing_issuer")) }
+    let .Some(keys) = keys_by_issuer.get_view(issuer) else { fail warned(warning("untrusted_or_missing_issuer")) }
+    let .List { items } = keys else { fail rejected("bad_key_ids") }
+    for i in 0..items.len() {
+        if !items.get(i).is_null() && !items.get(i).is_str() { fail rejected("bad_key_ids") }
+    }
+    let candidates = key_candidates(keys, kid)?
+    if candidates.len() != 1 {
+        let details = warning("key_lookup_mismatch")
+        details.push("issuer", text(issuer))
+        details.push("candidate_count", std.json.Value.from_u64(candidates.len()))
+        fail warned(move details)
+    }
+    SelectedKey { issuer, index: candidates[0] }
+}
+
+priv fn nonblank(value: Option<view std.json.Value>) -> Option<str> {
+    let .Some(found) = value else { return .None }
+    let .Some(raw) = found.as_str() else { return .None }
+    if dv.pycompat.strip(raw).is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn required_claim(claims: std.json.Value, key: str) -> str fails { TokenError } {
+    let .Some(found) = nonblank(claims.get_view(key)) else {
+        fail token_error("OIDC boundary: missing or empty '$key' claim.")
+    }
+    found
+}
+
+priv fn stripped_set(list: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for i in 0..list.len() {
+        if nonblank(list.at_view(i)) is .Some(raw) { out.insert(dv.pycompat.strip(raw)) }
+    }
+    out
+}
+
+priv fn read_audiences(claims: std.json.Value) -> Vec<str> fails { TokenError } {
+    if nonblank(claims.get_view("aud")) is .Some(raw) { return [dv.pycompat.strip(raw)] }
+    if claims.get_view("aud") is .Some(list) && list.is_array() {
+        let found = stripped_set(list)
+        if !found.is_empty() { return found.to_vec_cloned() }
+    }
+    fail token_error("OIDC boundary: missing or empty 'aud' claim.")
+}
+
+priv fn datetime_claim(claims: std.json.Value, key: str) -> i64 fails { TokenError } {
+    if claims.get_view(key) is .Some(value)
+        && value.get_view("kind") is .Some(kind)
+        && kind.as_str() is .Some(name)
+        && name == "datetime"
+        && value.get_view("micros") is .Some(raw)
+        && raw.as_i64() is .Some(micros) {
+        return micros
+    }
+    fail token_error("OIDC boundary: '$key' claim must be a datetime.")
+}
+
+priv fn optional_datetime(claims: std.json.Value, key: str) -> Option<i64> fails { TokenError } {
+    let .Some(value) = claims.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    .Some(datetime_claim(claims, key)?)
+}
+
+@overflow(wrap)
+priv fn distance(later: i64, earlier: i64) -> u64 { later.to_u64() - earlier.to_u64() }
+
+priv fn exceeds_skew(later: i64, earlier: i64, skew_seconds: i64) -> bool {
+    if later <= earlier { return false }
+    let skew = skew_seconds.to_u64()
+    if skew > std.u64.MAX / 1000000 { return false }
+    distance(later, earlier) > skew * 1000000
+}
+
+priv fn timed(code: str, key: str, value: i64, now: i64) -> TokenError {
+    let details = warning(code)
+    details.push(key, std.json.Value.from_i64(value))
+    details.push("now_micros", std.json.Value.from_i64(now))
+    warned(move details)
+}
+
+priv fn read_scopes(claims: std.json.Value) -> Vec<str> {
+    let .Some(raw) = nonblank(claims.get_view("scope")) else { return [] }
+    let known: Vec<str> = ["dataviz:read", "dataviz:write", "jobs:run", "admin:all"]
+    let out = std.BTreeSet.new<str>()
+    for token in dv.pycompat.split_whitespace(raw) {
+        if known.contains(token) { out.insert(token.clone()) }
+    }
+    out.to_vec_cloned()
+}
+
+priv fn read_roles(claims: std.json.Value) -> Vec<str> {
+    let .Some(value) = claims.get_view("roles") else { return [] }
+    if value.is_array() { return stripped_set(value).to_vec_cloned() }
+    let out = std.BTreeSet.new<str>()
+    for token in dv.pycompat.split_whitespace(value.as_str() ?? "") { out.insert(token.clone()) }
+    out.to_vec_cloned()
+}
+
+priv fn verified_email(claims: std.json.Value) -> Option<str> {
+    let verified = claims.get_view("email_verified")
+    if !(verified is .Some(value) && value.as_bool() is .Some(flag) && flag) { return .None }
+    let .Some(email) = claims.get_view("email") else { return .None }
+    email.as_str()
+}
+
+priv fn has_several(values: Vec<str>) -> bool {
+    for value in values {
+        if value != values[0] { return true }
+    }
+    false
+}
+
+priv fn issuer_scoped_principal_id(issuer: str, subject: str) -> str {
+    "${issuer.replace("%", "%25").replace("#", "%23")}#$subject"
+}
+
+priv fn validate_boundary_claims(boundary: Boundary, claims: std.json.Value) -> Principal fails { InvalidConfig, TokenError } {
+    let skew = boundary.clock_skew_seconds
+    let now = boundary.now_micros
+    validate_boundary_config(boundary.issuers, boundary.audiences, skew)?
+    let raw_subject = required_claim(claims, "sub")?
+    let raw_issuer = required_claim(claims, "iss")?
+    if !boundary.issuers.contains(raw_issuer) {
+        let details = warning("untrusted_issuer")
+        details.push("issuer", text(raw_issuer))
+        fail warned(move details)
+    }
+    let audiences = read_audiences(claims)?
+    if !audiences.any({ audience => boundary.audiences.contains(audience) }) {
+        let details = warning("audience_mismatch")
+        details.push("audiences", text_list(audiences))
+        fail warned(move details)
+    }
+    let expires = datetime_claim(claims, "exp")?
+    if exceeds_skew(now, expires, skew) { fail timed("token_expired", "exp_micros", expires, now) }
+    if optional_datetime(claims, "nbf")? is .Some(starts) && exceeds_skew(starts, now, skew) {
+        fail timed("token_not_yet_valid", "nbf_micros", starts, now)
+    }
+    if optional_datetime(claims, "iat")? is .Some(issued) && exceeds_skew(issued, now, skew) {
+        fail timed("token_issued_in_future", "iat_micros", issued, now)
+    }
+    let .Some(tenant) = nonblank(claims.get_view("tenant_id")) else { fail warned(warning("missing_or_empty_tenant_id")) }
+    let issuer = dv.pycompat.strip(raw_issuer)
+    let subject = dv.pycompat.strip(raw_subject)
+    Principal {
+        id: if has_several(boundary.issuers) { issuer_scoped_principal_id(issuer, subject) } else { subject },
+        tenant_id: dv.pycompat.strip(tenant),
+        issuer,
+        audiences,
+        scopes: read_scopes(claims),
+        roles: read_roles(claims),
+        email: verified_email(claims),
+        expires_at_micros: expires,
+    }
+}

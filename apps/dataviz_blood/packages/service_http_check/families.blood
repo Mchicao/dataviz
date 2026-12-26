@@ -1,0 +1,231 @@
+namespace dv.service_http_check
+
+priv const PRINCIPAL_JOB: str = "\"project_id\":\"p1\",\"tenant_id\":\"tenant-alpha\""
+
+priv fn snapshot() -> std.json.Value {
+    value("{\"snapshot_id\":\"snap\",\"tenant_id\":\"tenant-alpha\",\"project_id\":\"p1\",\"query_hash\":\"q\",\"version_ref\":\"v1\",\"created_at\":\"2026-10-08T00:00:00Z\",\"expires_at\":\"2026-10-08T00:30:00Z\",\"source_refs\":[\"ds\"],\"policy_ref\":\"p\",\"rows\":[{\"total\":3}],\"evidence\":[{\"evidence_id\":\"e1\",\"source_ref\":\"ds\",\"observed_at\":\"2026-10-08T00:00:00Z\",\"content_hash\":\"h\"}]}")
+}
+
+pub layer AnalysisService.Fake: dv.service_http.AnalysisService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn run(principal: dv.service_core.Principal, project: str, specification: std.json.Value, version: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.new("say why", 400, "QUERY_EXECUTION_ERROR") }
+    fn get_snapshot(principal: dv.service_core.Principal, project: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if snapshot_id != "snap" { fail dv.service_core.ServiceError.not_found("Snapshot", snapshot_id) }
+        snapshot()
+    }
+    fn authorize(principal: dv.service_core.Principal, project: str) -> dv.service_http.ResourceRef fails { dv.service_core.ServiceError } { dv.service_http.ResourceRef.project(principal, project) }
+    fn validate_snapshot(principal: dv.service_core.Principal, snapshot: std.json.Value) fails { dv.service_core.ServiceError } {}
+}
+
+pub layer MotionWorker.Fake: dv.service_http.MotionWorker needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn get_snapshot(job_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } { snapshot() }
+    fn metadata(job_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let status = World.seen().motion_status
+        value("{\"job_id\":\"$job_id\",\"principal_id\":\"user-1\",\"status\":\"$status\",\"render_verified\":true,\"spec_hash\":\"h1\"}")
+    }
+    fn get_output(job_id: str, principal: dv.service_core.Principal) -> std.bytes.Bytes fails { dv.service_core.ServiceError } { bytes("mp4") }
+    fn prepare(spec: std.json.Value, snapshot: std.json.Value, principal: dv.service_core.Principal) -> str fails { dv.service_core.ServiceError } { "m1" }
+    fn claim(job_id: str, principal: dv.service_core.Principal) fails { dv.service_core.ServiceError } {}
+    fn release_claim(job_id: str, principal: dv.service_core.Principal) fails { dv.service_core.ServiceError } { World.edit({ mut seen => seen.writes += 1 }) }
+    fn execute(job_id: str, render: bool, principal: dv.service_core.Principal, approval: str) fails { dv.service_core.ServiceError } {
+        expect(render && approval == job_id, "motion approval")
+        World.edit({ mut seen => { seen.motion_status = "completed" } })
+    }
+}
+
+pub layer ConnectorCredentialService.Fake: dv.service_http.ConnectorCredentialService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn save(tenant: str, principal: str, project: str, source: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(dv.service_http.member(payload, "hostname").is_null(), "credential hostname")
+        value("{\"tenant_id\":\"$tenant\",\"project_id\":\"$project\",\"source_id\":\"$source\",\"key_id\":\"k\"}")
+    }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"tenant_id\":\"$tenant\",\"project_id\":\"$project\",\"source_id\":\"s\",\"password\":\"leak\"}")] }
+    fn get(tenant: str, project: str, source: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } { .Some(value("{\"tenant_id\":\"other\",\"project_id\":\"$project\",\"source_id\":\"$source\"}")) }
+    fn delete(tenant: str, project: str, source: str) -> bool fails { dv.service_core.ServiceError } { source == "s" }
+}
+
+pub layer ExternalSourceService.Fake: dv.service_http.ExternalSourceService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn list(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"entity\":\"orders\"}")] }
+    fn warnings(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [] }
+    fn advice(principal: dv.service_core.Principal, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"code\":\"ADVICE_DATE_TABLE\",\"message\":\"Add a calendar.\"}")] }
+    fn connect(principal: dv.service_core.Principal, project: str, server: str, username: str, password: str) fails { dv.service_core.ServiceError } { expect(password == "secret", "password") }
+    fn disconnect(principal: dv.service_core.Principal, project: str, server: str) -> bool fails { dv.service_core.ServiceError } { server == "db" }
+    fn check(principal: dv.service_core.Principal, project: str, entity: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"entity\":\"$entity\"}") }
+    fn load(request: dv.service_http.TabularImport, entities: Vec<str>, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(entities == ["a", "b"] && request.idempotency_key == "once" && request.base_version == 2, "load request")
+        authorize()?
+        value("{\"replayed\":false}")
+    }
+}
+
+pub layer TabularStore.Fake: dv.service_http.TabularStore needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn tabular_source_state(tenant: str, project: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"sources\":[{\"id\":\"s\"}],\"model_tables\":[]}") }
+    fn create_tabular_csv(request: dv.service_http.TabularImport, datasource: str, body: std.bytes.Bytes, schema: std.json.Value, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        authorize()?
+        fail dv.service_core.ServiceError.new("too much", 413, "TABULAR_BUDGET_EXCEEDED")
+    }
+    fn bind_model_csv(request: dv.service_http.TabularImport, entity: str, body: std.bytes.Bytes, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        authorize()?
+        fail dv.service_core.ServiceError.new("Column A is missing.", 400, "INVALID_MODEL_CSV")
+    }
+    fn reimport_tabular_csv(request: dv.service_http.TabularImport, datasource: str, body: std.bytes.Bytes, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(datasource == "s" && std.text.from_utf8_lossy(body.view_of()) == "a\n1\n", "csv body")
+        World.edit({ mut seen => { seen.revoke_at = seen.grant_reads + 2 } })
+        authorize()?
+        value("{\"replayed\":false}")
+    }
+    fn preview_csv(body: std.bytes.Bytes) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"columns\":[\"a\"]}") }
+    fn import_tabular_postgres(request: dv.service_http.TabularImport, profile: str, mode: str, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(request.base_version == 2 && request.idempotency_key == "once", "postgres request")
+        authorize()?
+        match profile {
+            "drift" => fail dv.service_core.ServiceError.bad_request("a column moved"),
+            "down" => fail dv.service_core.ServiceError.new("cannot reach db.internal", 502, "SOURCE_READ_ERROR"),
+            _ => value("{\"replayed\":${mode == "refresh"}}"),
+        }
+    }
+    fn supports_prepare() -> bool { true }
+    fn prepare(principal: dv.service_core.Principal, project: str, key: str, payload: std.json.Value, authorize: () -> Result<(), dv.service_core.ServiceError>) -> dv.service_http.PreparationResult fails { dv.service_core.ServiceError } {
+        authorize()?
+        if dv.service_http.text_of(payload, "step") == "bad" { return .InvalidStep { detail: value("{\"step\":1}") } }
+        .Success { value: value("{\"replayed\":true}") }
+    }
+}
+
+pub layer TabularRefreshService.Fake: dv.service_http.TabularRefreshService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn save(principal: dv.service_core.Principal, project: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { payload.clone() }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"tenant_id\":\"other\",\"project_id\":\"$project\"}")] }
+    fn get(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } { .Some(value("{\"tenant_id\":\"$tenant\",\"project_id\":\"p1\",\"id\":\"$schedule\"}")) }
+    fn cancel(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } { .Some(value("{\"tenant_id\":\"$tenant\",\"project_id\":\"p1\",\"id\":\"$schedule\",\"enabled\":false}")) }
+    fn list_runs(tenant: str, schedule: str, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"project_id\":\"p1\",\"schedule_id\":\"$schedule\",\"limit\":$limit}")] }
+}
+
+pub layer BookmarkService.Fake: dv.service_http.BookmarkService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn list_bookmarks(principal: dv.service_core.Principal, version: str, include_shared: bool, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"limit\":$limit,\"shared\":$include_shared}")] }
+    fn get_bookmark(principal: dv.service_core.Principal, version: str, id: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.not_found("Bookmark", id) }
+    fn create_bookmark(principal: dv.service_core.Principal, version: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { payload.clone() }
+    fn delete_bookmark(principal: dv.service_core.Principal, version: str, id: str) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.internal("disk full at /srv/private") }
+}
+
+pub layer WorkspaceService.Fake: dv.service_http.WorkspaceService needs { World } {
+    fn wired() -> bool { World.wiring().families }
+    fn list_workspaces(principal: dv.service_core.Principal) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"id\":\"w1\"}")] }
+    fn create_project(principal: dv.service_core.Principal, workspace: str, name: str, description: Option<str>, idempotency_key: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value("{\"name\":\"$name\",\"key\":\"$idempotency_key\",\"replayed\":false}")
+    }
+    fn set_member_role(principal: dv.service_core.Principal, workspace: str, project: Option<str>, member: str, role: str, expected: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value("{\"member\":\"$member\",\"role\":\"$role\",\"was\":\"${expected ?? "nobody"}\"}")
+    }
+    fn create_invitation(principal: dv.service_core.Principal, workspace: str, project: Option<str>, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { payload.clone() }
+}
+
+pub fn motion_renders_in_the_background(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1/motion"
+    let drafted = c.post("$base/draft", "admin", "{\"snapshot_id\":\"snap\"}")?
+    drafted.is(200, "motion draft")?
+    let spec = dv.service_http.member(drafted.json(), "spec")
+    require(dv.service_http.text_of(spec, "snapshot_hash").len() == 64, "motion hash")?
+    c.post("$base/draft", "admin", "{\"snapshot_id\":\"snap\",\"spec\":{}}")?.error(400, "INVALID_MOTION_REQUEST")?
+    c.post("$base/m1/render", "admin", "{\"spec_hash\":\"other\"}")?.error(400, "INVALID_MOTION_REQUEST")?
+    c.post("$base/m1/render", "admin", "{\"spec_hash\":\"h1\"}")?.is(200, "motion render")?
+    let waited: u64 = 0
+    while World.seen().writes == 0 && waited < 200 {
+        let _ = try std.tasks.sleep(std.time.millis(25))
+        waited += 1
+    }
+    let job = c.get("$base/m1", "admin")?.json()
+    require(dv.service_http.text_of(job, "status") == "completed", "motion status")?
+    require(dv.service_http.text_of(job, "output_url") == "/api/projects/p1/motion/m1/video", "motion url")?
+    let video = c.get("$base/m1/video", "admin")?
+    require(video.text == "mp4" && (video.header("content-disposition") ?? "") == "attachment; filename=\"dataviz.mp4\"", "motion video")?
+}
+
+pub fn sources_need_connection_rights(c: Client) needs { Calls } fails { Failed } {
+    let own = "/api/projects/p3/connector-credentials"
+    c.get("/api/projects/p1/connector-credentials", "admin")?.error(403, "ACCESS_DENIED")?
+    c.get(own, "admin")?.error(403, "ACCESS_DENIED")?
+    c.get("$own/s", "admin")?.error(404, "RESOURCE_NOT_FOUND")?
+    let refused = c.post("$own/s", "admin", "{\"password\":\"hunter2\"}")?
+    refused.error(400, "INVALID_CONNECTOR_CREDENTIAL")?
+    require(!refused.text.contains("hunter2"), "credential echo")?
+    c.send("DELETE", "$own/s", "admin", "", [])?.equals("{\"deleted\":true}")?
+    c.send("DELETE", "$own/x", "admin", "", [])?.error(404, "RESOURCE_NOT_FOUND")?
+    let external = "/api/projects/p3/data-sources"
+    c.get(external, "admin")?.equals("{\"items\":[{\"entity\":\"orders\"}],\"warnings\":[],\"advice\":[{\"code\":\"ADVICE_DATE_TABLE\",\"message\":\"Add a calendar.\"}]}")?
+    c.post("$external/credentials", "admin", "{\"server\":\"db\",\"username\":\"u\",\"password\":\"secret\"}")?.equals("{\"saved\":true}")?
+    c.post("$external/credentials", "admin", "{\"server\":\"d\\nb\",\"username\":\"u\",\"password\":\"secret\"}")?.error(400, "INVALID_DATA_SOURCE_REQUEST")?
+    let load = "{\"entities\":[\"b\",\"a\",\"b\"],\"base_version\":2,\"base_checksum\":\"${"a".repeat(64)}\"}"
+    c.post("$external/load", "admin", load)?.is(201, "external load")?
+    c.post("$external/load", "admin", load.replace("\"base_version\":2", "\"base_version\":0"))?.error(400, "INVALID_DATA_SOURCE_REQUEST")?
+}
+
+pub fn csv_imports_recheck_access(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1/tabular-sources"
+    let version = "base_version=2&base_checksum=${"a".repeat(64)}"
+    let headers: Vec<(str, str)> = [("content-type", "text/csv"), ("idempotency-key", "once")]
+    c.send("POST", "$base/preview", "writer", "a\n1\n", headers)?.is(200, "csv preview")?
+    c.send("POST", "$base/preview", "writer", "a\n1\n", [])?.error(415, "CSV_CONTENT_TYPE_REQUIRED")?
+    c.send("POST", "$base/other", "writer", "a\n1\n", headers)?.is(404, "csv operation")?
+    c.send("POST", "$base/bind?source_id=x&$version", "writer", "a\n1\n", headers)?.error(403, "ACCESS_DENIED")?
+    let budget = c.send("POST", "$base/create?source_id=x&schema=%7B%7D&$version", "writer", "a\n1\n", headers)?
+    budget.error(413, "TABULAR_INPUT_TOO_LARGE")?
+    require(dv.service_http.text_of(budget.json(), "detail").starts_with("Direct CSV uploads allow 64 MiB"), "csv budget")?
+    c.send("POST", "$base/s/reimport?$version", "writer", "a\n1\n", headers)?.error(403, "ACCESS_DENIED")?
+}
+
+priv fn wait_for_busy_import(c: Client, path: str, headers: Vec<(str, str)>) needs { Calls } fails { Failed } {
+    for _ in 0..200 {
+        let _ = try std.tasks.sleep(std.time.millis(20))
+        let reply = c.send("POST", path, "writer", "a\n1\n", headers)?
+        if reply.status == 429 { return reply.error(429, "DATA_SOURCES_BUSY")? }
+    }
+    fail Failed { what: "a second CSV import was never refused" }
+}
+
+pub fn a_slow_csv_holds_one_tenant_slot(c: Client) needs { Calls } fails { Failed } {
+    let path = "/api/projects/p1/tabular-sources/preview"
+    let headers: Vec<(str, str)> = [("content-type", "text/csv")]
+    let line = dial(c.port)?
+    put(mut line, bytes("${request_head("POST", path, "writer", headers, .Some(4))}a\n").view_of())
+    let refused = try wait_for_busy_import(c, path, headers)
+    put(mut line, bytes("1\n").view_of())
+    let finished = try take_reply(mut line, "POST")
+    hang_up(move line)
+    refused?
+    finished?.is(200, "slow csv")?
+    c.send("POST", path, "writer", "a\n1\n", headers)?.is(200, "csv with a free slot")?
+}
+
+pub fn dataset_schedules_stay_in_their_tenant(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1/dataset-refresh-schedules"
+    c.get(base, "admin")?.error(403, "ACCESS_DENIED")?
+    let made = c.post(base, "writer", "{\"profile_id\":\"pg\",\"interval_seconds\":60}")?
+    made.equals("{\"profile_id\":\"pg\",\"interval_seconds\":60,\"enabled\":true,\"missed_run_policy\":\"coalesce\",\"max_attempts\":3}")?
+    c.post(base, "writer", "{\"profile_id\":\"pg\",\"interval_seconds\":60,\"max_attempts\":6}")?.error(400, "INVALID_REFRESH_SCHEDULE_REQUEST")?
+    c.get("$base/d1/runs?limit=101", "admin")?.error(400, "INVALID_REFRESH_SCHEDULE_REQUEST")?
+    c.get("$base/d1/runs?limit=5", "admin")?.equals("{\"items\":[{\"project_id\":\"p1\",\"schedule_id\":\"d1\",\"limit\":5}]}")?
+}
+
+pub fn bookmarks_and_workspaces_check_their_input(c: Client) needs { Calls } fails { Failed } {
+    let bookmarks = "/api/versions/v1/bookmarks"
+    c.get("$bookmarks?limit=7&include_shared=false", "admin")?.equals("{\"items\":[{\"limit\":7,\"shared\":false}]}")?
+    c.get("$bookmarks/b1", "admin")?.error(403, "ACCESS_DENIED")?
+    c.post(bookmarks, "admin", "{\"name\":\"n\"}")?.error(400, "INVALID_BOOKMARK_REQUEST")?
+    c.post(bookmarks, "admin", "{\"name\":\"n\",\"state\":{},\"visibility\":\"everyone\"}")?.error(400, "INVALID_BOOKMARK_REQUEST")?
+    let failed = c.send("DELETE", "$bookmarks/b1", "admin", "", [])?
+    failed.error(500, "BOOKMARK_REQUEST_FAILED")?
+    require(!failed.text.contains("disk full"), "internal cause")?
+    c.get("/api/workspaces", "admin")?.equals("{\"items\":[{\"id\":\"w1\"}]}")?
+    c.get("/api/workspaces?limit=1", "admin")?.error(400, "INVALID_WORKSPACE_REQUEST")?
+    let projects = "/api/workspaces/w1/projects"
+    c.send("POST", projects, "writer", "{\"name\":\"n\"}", [])?.error(400, "INVALID_IDEMPOTENCY_KEY")?
+    c.post(projects, "writer", "{\"name\":\"n\"}")?.is(201, "project")?
+    c.post(projects, "writer", "{\"name\":\"\"}")?.error(400, "INVALID_WORKSPACE_REQUEST")?
+    c.post("/api/workspaces/w1/invitations", "writer", "{\"role\":\"owner\"}")?.error(400, "INVALID_WORKSPACE_REQUEST")?
+    c.post("/api/workspaces/w1/invitations", "writer", "{\"role\":\"viewer\"}")?.equals("{\"role\":\"viewer\",\"ttl_hours\":72}")?
+}

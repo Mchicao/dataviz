@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::printable::NON_PRINTABLE;
+use dataviz_pycompat::is_printable;
 
 pub const RAW_ATTRS: [&str; 4] = ["raw_sql", "raw_expr", "raw_expression", "python_code"];
 pub const MAX_CALCULATED_VISITS: usize = 4096;
@@ -66,21 +66,6 @@ pub enum PlanOutcome {
         applied: Vec<String>,
     },
     Violation(String),
-}
-
-fn is_printable(ch: char) -> bool {
-    let code = ch as u32;
-    NON_PRINTABLE
-        .binary_search_by(|&(start, end)| {
-            if end < code {
-                std::cmp::Ordering::Less
-            } else if start > code {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_err()
 }
 
 pub fn python_repr(text: &str) -> String {

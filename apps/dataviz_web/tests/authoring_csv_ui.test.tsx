@@ -7,7 +7,11 @@ import {
   VisualAuthoringEditor,
   applyOps,
   createAuthoringDocument,
+  createVisual,
+  getHeadVersion,
+  loadDraft,
 } from '../src/authoring';
+import { visualToIR } from '../src/authoring/presentationBridge';
 
 afterEach(() => {
   cleanup();
@@ -21,6 +25,53 @@ function csvFile(text: string, name = 'ventas.csv'): File {
 }
 
 describe('CSV authoring flow', () => {
+  it('checks canonical bindings even when the editor roles are empty', async () => {
+    const doc = createAuthoringDocument();
+    const ir = getHeadVersion(doc).presentation_ir;
+    const visual = visualToIR(createVisual('bar', 0));
+    visual.properties.editor_data_roles = {};
+    const otherPage = { ...ir.pages[0], page_id: 'other', name: 'Other', display_name: 'Other', visuals: [visual] };
+    const initialDocument = applyOps(doc, [], { presentation_ir: { ...ir, pages: [...ir.pages, otherPage] } });
+    render(<VisualAuthoringEditor initialDocument={initialDocument} />);
+    fireEvent.change(screen.getByLabelText('Importar archivo CSV local'), { target: { files: [csvFile('Quantity\n5')] } });
+    expect((await screen.findByRole('alert')).textContent).toContain('Other');
+  });
+
+  it('refuses replacement before it can invalidate visual bindings on another page', async () => {
+    const storageKey = 'csv-pages';
+    render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey={storageKey} />);
+    const upload = (text: string) => fireEvent.change(screen.getByLabelText('Importar archivo CSV local'), {
+      target: { files: [csvFile(text)] },
+    });
+    upload('Amount\n42');
+    await screen.findByText('Sum_Amount');
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar página' }));
+    fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Canvas' }));
+    const head = () => getHeadVersion(loadDraft(window.localStorage, storageKey)!);
+    const before = head();
+    expect(before.presentation_ir.pages[1].visuals).toHaveLength(1);
+    upload('Quantity\n5');
+    expect((await screen.findByRole('alert')).textContent).toMatch(/otra página/i);
+    expect(head().number).toBe(before.number);
+    expect(head().presentation_ir.pages).toEqual(before.presentation_ir.pages);
+    expect(screen.getByText('Sum_Amount')).toBeTruthy();
+    upload('Amount,Quantity\n6,5');
+    await screen.findByText('Sum_Quantity');
+    expect(head().presentation_ir.pages[1]).toEqual(before.presentation_ir.pages[1]);
+  });
+
+  it('clears the active page on import without removing empty pages', async () => {
+    const storageKey = 'csv-active-page';
+    render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey={storageKey} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar página' }));
+    fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
+    fireEvent.change(screen.getByLabelText('Importar archivo CSV local'), { target: { files: [csvFile('Quantity\n5')] } });
+    await screen.findByText('Sum_Quantity');
+    const head = getHeadVersion(loadDraft(window.localStorage, storageKey)!);
+    expect(head.presentation_ir.pages.map(page => page.visuals)).toEqual([[], []]);
+  });
+
   it('imports local data transactionally, binds new visuals and persists the snapshot', async () => {
     render(
       <VisualAuthoringEditor
@@ -36,7 +87,7 @@ describe('CSV authoring flow', () => {
     await expect(screen.findByText('ventas.csv · 2 filas')).resolves.toBeTruthy();
     expect(screen.getByText('ventas.csv · 2 filas')).toBeTruthy();
     expect(screen.getByText('Sum_Monto')).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     await waitFor(() => expect(window.localStorage.getItem('csv-project.dataset')).toContain('ventas.csv'));
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
@@ -60,7 +111,7 @@ describe('CSV authoring flow', () => {
     });
 
     expect((await screen.findByRole('alert')).textContent).toMatch(/fila 2/i);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     expect(screen.getByText(/0 visuales · 3 métricas/)).toBeTruthy();
   });
 
@@ -81,7 +132,7 @@ describe('CSV authoring flow', () => {
 
     expect((await screen.findByRole('alert')).textContent).toMatch(/supera el límite/);
     expect(read).toBe(false);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
   });
 
   it('warns and blocks governed publication requests when the dataset behind the head version is missing', () => {

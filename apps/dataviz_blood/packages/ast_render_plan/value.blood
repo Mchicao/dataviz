@@ -1,0 +1,225 @@
+namespace dv.ast_render_plan
+
+priv const MAX_VALUE_DEPTH: u64 = 16
+priv const MAX_ITEMS: u64 = 65536
+
+priv struct Pair {
+    key: Py
+    value: Py
+}
+
+priv enum Py {
+    Nothing
+    Bool(bool)
+    Int(str)
+    Float(f64, str)
+    Str(str)
+    List(Vec<Py>)
+    Tuple(Vec<Py>)
+    Map(Vec<Pair>)
+}
+
+priv fn is_integer_text(raw: str) -> bool {
+    let digits = strip_prefix(raw, "-") ?? raw
+    is_ascii_digits(digits) && digits.len() <= 1300 && !(digits.len() > 1 && digits.starts_with("0")) && raw != "-0"
+}
+
+priv fn decode_text(payload: std.json.Value) -> str fails { Fail } {
+    let .Some(text) = payload.as_str() else { fail refused("text value") }
+    text
+}
+
+priv fn decode_items(payload: std.json.Value, depth: u64) -> Vec<Py> fails { Fail } {
+    let .List(items) = payload else { fail refused("value collection") }
+    if items.len() > MAX_ITEMS { fail refused("value collection bound") }
+    let out: Vec<Py> = []
+    for i in 0..items.len() { out.push(decode(items.get(i), depth + 1)?) }
+    out
+}
+
+priv fn decode_pairs(payload: std.json.Value, depth: u64) -> Vec<Pair> fails { Fail } {
+    let .List(items) = payload else { fail refused("value collection") }
+    if items.len() > MAX_ITEMS { fail refused("value collection bound") }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<Pair> = []
+    for i in 0..items.len() {
+        let .List(entry) = items.get(i) else { fail refused("mapping entry") }
+        if entry.len() != 2 { fail refused("mapping entry") }
+        if !seen.insert(entry.get(0).encode()) { fail refused("duplicate mapping key") }
+        out.push(Pair { key: decode(entry.get(0), depth + 1)?, value: decode(entry.get(1), depth + 1)? })
+    }
+    out
+}
+
+priv fn decode(value: std.json.Value, depth: u64) -> Py fails { Fail } {
+    if depth > MAX_VALUE_DEPTH { fail refused("value depth") }
+    let .List(pair) = value else { fail refused("tagged value") }
+    if pair.len() != 2 { fail refused("tagged value") }
+    let tag = decode_text(pair.get(0))?
+    match tag {
+        "null" => {
+            if !pair.get(1).is_null() { fail refused("value tag") }
+            .Nothing
+        }
+        "boolean" => {
+            let .Some(flag) = pair.get(1).as_bool() else { fail refused("boolean value") }
+            .Bool(flag)
+        }
+        "integer" => {
+            let raw = decode_text(pair.get(1))?
+            if !is_integer_text(raw) { fail refused("integer encoding") }
+            .Int(raw)
+        }
+        "decimal" => {
+            let raw = decode_text(pair.get(1))?
+            let .Some(number) = finite_float(raw) else { fail refused("decimal encoding") }
+            if raw.len() > 64 { fail refused("decimal encoding") }
+            .Float(number, raw)
+        }
+        "string" => .Str(decode_text(pair.get(1))?),
+        "sequence" => .List(decode_items(pair.get(1), depth)?),
+        "tuple" => .Tuple(decode_items(pair.get(1), depth)?),
+        "mapping" => .Map(decode_pairs(pair.get(1), depth)?),
+        _ => fail refused("value tag"),
+    }
+}
+
+priv fn encode_items(tag: str, items: Vec<Py>) -> std.json.Value {
+    list_json([text_json(tag), list_json([encode(item) for item in items])])
+}
+
+priv fn encode(value: Py) -> std.json.Value {
+    match value {
+        .Nothing => list_json([text_json("null"), .Null]),
+        .Bool(flag) => list_json([text_json("boolean"), bool_json(flag)]),
+        .Int(raw) => tagged("integer", raw),
+        .Float(_, raw) => tagged("decimal", raw),
+        .Str(text) => tagged("string", text),
+        .List(items) => encode_items("sequence", items),
+        .Tuple(items) => encode_items("tuple", items),
+        .Map(pairs) => list_json([text_json("mapping"), list_json([list_json([encode(pair.key), encode(pair.value)]) for pair in pairs])]),
+    }
+}
+
+priv fn find(value: Py, key: str) -> Option<view Py> from value {
+    let .Map(pairs) = value else { return .None }
+    for i in 0..pairs.len() {
+        if pairs[i].key is .Str(name) && name == key { return .Some(pairs[i].value) }
+    }
+    .None
+}
+
+priv fn attr(value: Py, key: str) -> Py {
+    let .Some(found) = find(value, key) else { return .Nothing }
+    found.to_owned()
+}
+
+priv fn truthy(value: Py) -> bool {
+    match value {
+        .Nothing => false,
+        .Bool(flag) => flag,
+        .Int(raw) => raw != "0",
+        .Float(number, _) => number != 0.0,
+        .Str(text) => !text.is_empty(),
+        .List(items) => !items.is_empty(),
+        .Tuple(items) => !items.is_empty(),
+        .Map(pairs) => !pairs.is_empty(),
+    }
+}
+
+priv fn is_set(value: Py, key: str) -> bool {
+    let .Some(found) = find(value, key) else { return false }
+    truthy(found)
+}
+
+priv fn is_map(value: Py) -> bool { value is .Map(_) }
+
+priv fn is_map_at(value: Py, key: str) -> bool {
+    let .Some(found) = find(value, key) else { return false }
+    is_map(found)
+}
+
+priv fn is_list_at(value: Py, key: str) -> bool {
+    let .Some(found) = find(value, key) else { return false }
+    found is .List(_)
+}
+
+priv fn maybe_text(value: Py) -> Option<str> {
+    match value {
+        .Nothing => .Some("None"),
+        .Bool(flag) => .Some(if flag { "True" } else { "False" }),
+        .Int(raw) => .Some(raw.clone()),
+        .Float(_, raw) => .Some(raw.clone()),
+        .Str(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn maybe_text_at(value: Py, key: str) -> Option<str> {
+    let .Some(found) = find(value, key) else { return .Some("None") }
+    maybe_text(found)
+}
+
+priv fn text_of(value: Py) -> str fails { Fail } {
+    let .Some(text) = maybe_text(value) else { fail refused("string conversion of a collection is unsupported") }
+    text
+}
+
+priv fn raw_text(value: Py, key: str) -> str fails { Fail } {
+    let .Some(found) = find(value, key) else { return "None" }
+    text_of(found)?
+}
+
+priv fn text_or(value: Py, key: str) -> str fails { Fail } {
+    let .Some(found) = find(value, key) else { return "" }
+    if truthy(found) { text_of(found)? } else { "" }
+}
+
+priv fn first_text(value: Py, keys: Vec<str>) -> str fails { Fail } {
+    for key in keys {
+        if is_set(value, key) { return text_or(value, key)? }
+    }
+    ""
+}
+
+priv fn items_at(value: Py, key: str) -> Vec<Py> {
+    let .Some(found) = find(value, key) else { return [] }
+    if found is .List(items) { items.clone() } else { [] }
+}
+
+priv fn pairs_at(value: Py, key: str) -> Vec<Pair> {
+    let .Some(found) = find(value, key) else { return [] }
+    if found is .Map(pairs) { pairs.clone() } else { [] }
+}
+
+priv fn push_texts(mut out: Vec<str>, items: Vec<Py>) fails { Fail } {
+    for item in items {
+        let text = text_of(item)?
+        if !dv.pycompat.strip(text).is_empty() { out.push(text) }
+    }
+}
+
+priv fn texts_of(value: Py) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    match value {
+        .List(items) => push_texts(mut out, items)?,
+        .Tuple(items) => push_texts(mut out, items)?,
+        _ => (),
+    }
+    out
+}
+
+priv fn texts_at(value: Py, key: str) -> Vec<str> fails { Fail } {
+    let .Some(found) = find(value, key) else { return [] }
+    texts_of(found)?
+}
+
+priv fn iterate(value: Py) -> Vec<Py> fails { Fail } {
+    match value {
+        .List(items) => items.clone(),
+        .Tuple(items) => items.clone(),
+        .Str(text) => [Py.Str(std.text.from_scalar(c)) for c in text.chars()],
+        .Map(pairs) => [pair.key.clone() for pair in pairs],
+        _ => fail refused("value is not iterable"),
+    }
+}

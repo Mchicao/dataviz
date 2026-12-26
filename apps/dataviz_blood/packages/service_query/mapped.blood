@@ -1,0 +1,194 @@
+namespace dv.service_query
+
+priv struct MappedColumn {
+    expression: Expression
+    field: PhysicalField
+}
+
+priv struct MapKey {
+    owner: u64
+    name: str
+    alias: str
+}
+
+priv const WORTH_NODES: u64 = 24
+priv const MAX_KEYS: u64 = 8
+
+priv fn is_row_level(e: Expression) -> bool {
+    if !(e.kind is "field_ref" | "literal" | "parameter_ref" | "conditional" | "binary" | "unary" | "func") { return false }
+    for child in e.children {
+        if !is_row_level(child) { return false }
+    }
+    true
+}
+
+priv fn node_total(e: Expression) -> u64 {
+    let total: u64 = 1
+    for child in e.children { total += node_total(child) }
+    total
+}
+
+priv fn text_field(name: str) -> PhysicalField { PhysicalField { name: name.clone(), physical_type: .String } }
+
+priv fn is_text_step(e: Expression) -> bool {
+    e.kind == "func" && e.name is "lower" | "upper" | "trim" | "substring" | "split" | "to_string" | "regexp_replace"
+        && !field_names(e).is_empty()
+}
+
+priv fn collect_texts(e: Expression, mut found: Vec<(Expression, u64)>) {
+    if is_text_step(e) {
+        for i in 0..found.len() {
+            if same_expression(found[i].0, e) {
+                found[i].1 += 1
+                return
+            }
+        }
+        found.push((e.clone(), 1))
+        return
+    }
+    for child in e.children { collect_texts(child, mut found) }
+}
+
+priv fn replace_texts(e: Expression, parts: [Expression]) -> Expression {
+    if position_of(parts, e) is .Some(n) { return Expression.field("__text_$n") }
+    Expression.with_children(e, [replace_texts(c, parts) for c in e.children])
+}
+
+priv fn visit_mapped(e: Expression, sql: Sql, mut columns: Vec<MappedColumn>) -> Expression {
+    if e.children.is_empty() || node_total(e) < WORTH_NODES { return e.clone() }
+    let keys = field_names(e).len()
+    if is_row_level(e) && keys >= 1 && keys <= MAX_KEYS && kind_of(sql, e) is .Some(kind) && !(kind is .Decimal | .Timestamp) {
+        let index = columns.len()
+        for i in 0..columns.len() {
+            if same_expression(columns[i].expression, e) {
+                index = i
+                break
+            }
+        }
+        let name = "__mapped_$index"
+        if index == columns.len() {
+            columns.push(MappedColumn { expression: e.clone(), field: PhysicalField { name: name.clone(), physical_type: kind } })
+        }
+        return Expression.field(name)
+    }
+    Expression.with_children(e, [visit_mapped(c, sql, mut columns) for c in e.children])
+}
+
+priv fn map_keys(plan: Plan, e: Expression) -> Vec<MapKey> fails { dv.service_core.ServiceError } {
+    let keys: Vec<MapKey> = []
+    for alias in field_names(e) {
+        let found: Option<MapKey> = .None
+        for entry in plan.aliases.entries_cloned() {
+            if entry.1 != alias { continue }
+            let .Some(owner) = index_of(plan.owners, entry.0.entity) else { fail unsupported() }
+            found = .Some(MapKey { owner, name: entry.0.name.clone(), alias: alias.clone() })
+            break
+        }
+        let .Some(key) = found else { fail unsupported() }
+        keys.push(key)
+    }
+    keys.sort_by { a, b =>
+        let owner = a.owner.cmp(b.owner)
+        let name = a.name.cmp(b.name)
+        if !(owner is .Equal) { owner } else if !(name is .Equal) { name } else { a.alias.cmp(b.alias) }
+    }
+    keys
+}
+
+priv fn rename_keys(e: Expression, keys: [MapKey]) -> Expression {
+    let out = Expression.with_children(e, [rename_keys(c, keys) for c in e.children])
+    if e.kind == "field_ref" {
+        for n in 0..keys.len() {
+            if keys[n].alias == e.name {
+                out.name = "__key_$n"
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn map_table(e: Expression, rows: str, fields: std.BTreeMap<str, PhysicalField>, mut b: Bindings, q: QuerySpec) -> str fails { dv.service_core.ServiceError } {
+    let found: Vec<(Expression, u64)> = []
+    collect_texts(e, mut found)
+    let parts: Vec<Expression> = [f.0.clone() for f in found if f.1 > 1]
+    let sql = sql_scope(fields, q)
+    let source = rows.clone()
+    let keys: Vec<str> = [name.clone() for name in fields.keys_cloned() if name.starts_with("__key_")]
+    if !parts.is_empty() {
+        let texts = ""
+        for n in 0..parts.len() { texts.push(",${render(sql, mut b, parts[n])?} AS __text_$n") }
+        source = "(SELECT *$texts FROM $rows)"
+        for n in 0..parts.len() { sql.fields.insert("__text_$n", text_field("__text_$n")) }
+    }
+    let value = render(sql, mut b, replace_texts(e, parts))?
+    "SELECT ${joined(keys, ",")},$value AS __value FROM $source"
+}
+
+priv fn param_text(p: dv.duckdb.Param) -> str {
+    match p {
+        .Null => "n",
+        .Bool(v) => "b$v",
+        .Int(v) => "i$v",
+        .Huge(v) => "h${v.text(0)}",
+        .Float(v) => "f${v.to_bits()}",
+        .Text(v) => "t${v.len()}:$v",
+    }
+}
+
+priv fn add_map(mut source: Source, statement: str, own: Bindings) -> str {
+    let text = statement.clone()
+    for p in own.items { text.push("|${param_text(p)}") }
+    let name = "__map_${sha256_hex(text)}"
+    for known in source.maps {
+        if known.name == name { return name }
+    }
+    source.maps.push(ValueMap { name: name.clone(), statement: statement.clone(), params: own.clone() })
+    name
+}
+
+priv fn rewrite_mapped(plan: Plan, mut source: Source, mut b: Bindings) -> Option<QuerySpec> fails { dv.service_core.ServiceError } {
+    let q = plan.query.clone()
+    let sql = sql_scope(source.fields, plan.query)
+    let columns: Vec<MappedColumn> = []
+    for i in 0..q.select.len() { q.select[i].expression = visit_mapped(q.select[i].expression, sql, mut columns) }
+    for i in 0..q.group_by.len() { q.group_by[i] = visit_mapped(q.group_by[i], sql, mut columns) }
+    for i in 0..q.filters.len() { q.filters[i].expression = visit_mapped(q.filters[i].expression, sql, mut columns) }
+    if columns.is_empty() { return .None }
+    let joins = ""
+    let projections = ""
+    for i in 0..columns.len() {
+        let keys = map_keys(plan, columns[i].expression)?
+        let owner = keys[0].owner
+        let alone = keys.all { key => key.owner == owner }
+        let selected: Vec<str> = []
+        let same: Vec<str> = []
+        let fields = std.BTreeMap.new<str, PhysicalField>()
+        for n in 0..keys.len() {
+            let key = "__key_$n"
+            selected.push("${ident(if alone { keys[n].name } else { keys[n].alias })?} AS $key")
+            same.push("__rows.${ident(keys[n].alias)?} IS NOT DISTINCT FROM __map_$i.$key")
+            let .Some(field) = source.fields.get_cloned(keys[n].alias) else { fail unsupported() }
+            field.name = key.clone()
+            fields.insert(key, field)
+        }
+        let from = if alone { "snapshot_rows_$owner" } else { "__secured" }
+        let rows = "(SELECT DISTINCT ${joined(selected, ",")} FROM $from)"
+        let e = rename_keys(columns[i].expression, keys)
+        projections.push(",__map_$i.__value AS ${ident(columns[i].field.name)?}")
+        let table = if alone {
+            let own = Bindings { items: [] }
+            let statement = map_table(e, rows, fields, mut own, plan.query)?
+            add_map(mut source, statement, own)
+        } else {
+            "(${map_table(e, rows, fields, mut b, plan.query)?})"
+        }
+        joins.push(" LEFT JOIN $table AS __map_$i ON ${joined(same, " AND ")}")
+    }
+    source.ctes.push("__mapped AS (SELECT __rows.*$projections FROM __secured AS __rows$joins)")
+    for column in columns {
+        if source.fields.contains(column.field.name) { fail unsupported() }
+        source.fields.insert(column.field.name.clone(), column.field.clone())
+    }
+    .Some(q)
+}

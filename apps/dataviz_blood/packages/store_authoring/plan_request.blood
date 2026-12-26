@@ -1,0 +1,342 @@
+namespace dv.store_authoring
+
+priv fn pick(source: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    for key in keys { out.put(key, dv.semantic_authoring.member(source, key)) }
+    out.finish()
+}
+
+priv fn projected(value: std.json.Value, key: str, keys: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in dv.semantic_authoring.entries(value, key, []) { out.push(pick(item, keys)) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn plan_expression(value: std.json.Value, inline: bool) -> std.json.Value {
+    if value.is_null() { return .Null }
+    let children: Vec<std.json.Value> = []
+    for child in dv.semantic_authoring.entries(value, "children", []) { children.push(plan_expression(child, inline)) }
+    let operand: std.json.Value = .Null
+    if inline && dv.semantic_authoring.text(value, "kind") != "opaque" { operand = dv.semantic_authoring.member(value, "value") }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("kind", dv.semantic_authoring.member(value, "kind"))
+    out.put("name", dv.semantic_authoring.member(value, "name"))
+    out.put("entity", dv.semantic_authoring.member(value, "entity"))
+    out.put("value", operand)
+    out.put("data_type", dv.semantic_authoring.member(value, "data_type"))
+    out.put("op", dv.semantic_authoring.member(value, "op"))
+    out.put("distinct", dv.semantic_authoring.member(value, "distinct"))
+    out.put("children", dv.semantic_authoring.list_value(children))
+    out.finish()
+}
+
+priv fn direct_lookups(model: dv.semantic_authoring.SemanticModel) -> std.json.Value {
+    let seen = std.BTreeMap.new<str, std.BTreeMap<str, bool>>()
+    for relationship in model.section(.Relationship) {
+        if !is_true(relationship, "active") { continue }
+        let fact = dv.semantic_authoring.text(relationship, "from_entity").to_owned()
+        let dimension = dv.semantic_authoring.text(relationship, "to_entity").to_owned()
+        let cardinality = dv.semantic_authoring.text(relationship, "cardinality")
+        let known = seen.get_cloned(fact) ?? std.BTreeMap.new<str, bool>()
+        let ambiguous = known.contains(dimension)
+            || !(cardinality == "many_to_one" || cardinality == "one_to_one")
+            || dv.semantic_authoring.text(relationship, "cross_filter") != "single"
+        known.insert(dimension, ambiguous)
+        seen.insert(fact, known)
+    }
+    let lookups = std.BTreeMap.new<str, Vec<str>>()
+    for fact in seen.keys_cloned() {
+        let direct: Vec<str> = []
+        for entry in (seen.get_cloned(fact) ?? std.BTreeMap.new<str, bool>()).entries_cloned() {
+            if !entry.1 { direct.push(entry.0.clone()) }
+        }
+        if !direct.is_empty() { lookups.insert(fact.clone(), direct) }
+    }
+    let out = dv.semantic_authoring.Record.new()
+    for fact in lookups.keys_cloned() { out.put(fact, text_values(reachable(fact, lookups))) }
+    out.finish()
+}
+
+priv fn reachable(fact: str, lookups: std.BTreeMap<str, Vec<str>>) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    seen.insert(fact.clone(), ())
+    let duplicates = std.BTreeMap.new<str, ()>()
+    let frontier: Vec<str> = [fact.clone()]
+    for _ in 0..4 {
+        let following: Vec<str> = []
+        for parent in frontier {
+            for child in lookups.get_cloned(parent) ?? [] {
+                if seen.contains(child) {
+                    duplicates.insert(child.clone(), ())
+                } else {
+                    seen.insert(child.clone(), ())
+                    following.push(child.clone())
+                }
+            }
+        }
+        frontier = following
+        if frontier.is_empty() { break }
+    }
+    [name.clone() for name in seen.keys_cloned() if name != fact && !duplicates.contains(name)]
+}
+
+priv fn active_links(model: dv.semantic_authoring.SemanticModel) -> Vec<dv.render_plan.Relationship> {
+    let links: Vec<dv.render_plan.Relationship> = []
+    for relationship in model.section(.Relationship) {
+        if !is_true(relationship, "active") { continue }
+        links.push(dv.render_plan.Relationship {
+            from_entity: dv.semantic_authoring.text(relationship, "from_entity").to_owned(),
+            to_entity: dv.semantic_authoring.text(relationship, "to_entity").to_owned(),
+            cardinality: dv.semantic_authoring.text(relationship, "cardinality").to_owned(),
+            cross_filter: dv.semantic_authoring.text(relationship, "cross_filter").to_owned(),
+        })
+    }
+    links
+}
+
+priv fn model_reach(model: dv.semantic_authoring.SemanticModel) -> std.BTreeMap<str, std.BTreeMap<str, ()>> {
+    let entities: Vec<str> = []
+    for entity in model.section(.Entity) { entities.push(dv.semantic_authoring.text(entity, "name").to_owned()) }
+    dv.render_plan.filter_reach(entities, active_links(model))
+}
+
+priv fn reach_value(model: dv.semantic_authoring.SemanticModel) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    for entry in model_reach(model).entries_cloned() { out.put(entry.0, text_values(entry.1.keys_cloned())) }
+    out.finish()
+}
+
+priv fn condition_request(value: std.json.Value) -> std.json.Value {
+    let request = pick(value, ["filter_id", "scope", "target_visual_ids", "target_field", "operator", "values"])
+    if dv.render_plan.is_unselected_slicer(value) {
+        dv.semantic_authoring.with_member(request, "is_unselected", boolean(true))
+    } else {
+        request
+    }
+}
+
+priv fn conditions(value: std.json.Value, key: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in dv.semantic_authoring.entries(value, key, []) { out.push(condition_request(item)) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn is_aggregation(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median" => true,
+        _ => false,
+    }
+}
+
+priv fn aggregated_names(presentation: std.json.Value) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for page in dv.semantic_authoring.entries(presentation, "pages", []) {
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) {
+            if !is_true(visual, "is_visible") && !is_true(dv.semantic_authoring.member(visual, "properties"), "shown_by_action") { continue }
+            for binding in dv.semantic_authoring.entries(visual, "bindings", []) {
+                if is_aggregation(dv.semantic_authoring.text(binding, "aggregation")) {
+                    out.insert(dv.semantic_authoring.text(binding, "field_name").to_owned(), ())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn entity_requests(model: dv.semantic_authoring.SemanticModel) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for entity in model.section(.Entity) {
+        let fields: Vec<std.json.Value> = []
+        for field in dv.semantic_authoring.entries(entity, "fields", []) {
+            let item = dv.semantic_authoring.Record.new()
+            item.put("name", dv.semantic_authoring.member(field, "name"))
+            item.put("hidden", dv.semantic_authoring.member(field, "hidden"))
+            item.put("expression", plan_expression(dv.semantic_authoring.member(field, "expression"), false))
+            fields.push(item.finish())
+        }
+        let item = dv.semantic_authoring.Record.new()
+        item.put("name", dv.semantic_authoring.member(entity, "name"))
+        item.put("hidden", dv.semantic_authoring.member(entity, "hidden"))
+        item.put("fields", dv.semantic_authoring.list_value(fields))
+        out.push(item.finish())
+    }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn metric_requests(ir: CanonicalIr) -> std.json.Value {
+    let aggregated = aggregated_names(ir.presentation)
+    let out: Vec<std.json.Value> = []
+    for metric in ir.semantic.section(.Metric) {
+        let body = dv.semantic_authoring.member(metric, "expression")
+        let inline = aggregated.contains(dv.semantic_authoring.text(metric, "name")) && dv.render_plan.needs_operands(body)
+        let item = dv.semantic_authoring.Record.new()
+        item.put("name", dv.semantic_authoring.member(metric, "name"))
+        item.put("entity", dv.semantic_authoring.member(metric, "entity"))
+        item.put("hidden", dv.semantic_authoring.member(metric, "hidden"))
+        item.put("format_string", dv.semantic_authoring.member(metric, "format_string"))
+        item.put("expression", plan_expression(body, inline))
+        out.push(item.finish())
+    }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn filter_requests(model: dv.semantic_authoring.SemanticModel) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for filter in model.section(.Filter) {
+        let item = dv.semantic_authoring.Record.new()
+        item.put("name", dv.semantic_authoring.member(filter, "name"))
+        item.put("target", plan_expression(dv.semantic_authoring.member(filter, "target"), false))
+        item.put("operator", dv.semantic_authoring.member(filter, "operator"))
+        item.put("values", dv.semantic_authoring.member(filter, "values"))
+        item.put("applies_to", dv.semantic_authoring.member(filter, "applies_to"))
+        if filter.get_view("context") is .Some(context) { item.put("context", context.to_owned()) }
+        out.push(item.finish())
+    }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn semantic_request(ir: CanonicalIr) -> std.json.Value {
+    let parameters: Vec<std.json.Value> = []
+    for parameter in ir.semantic.section(.Parameter) { parameters.push(pick(parameter, ["name"])) }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("schema_version", dv.semantic_authoring.string(dv.semantic_authoring.MODEL_SCHEMA_VERSION))
+    out.put("name", dv.semantic_authoring.string(ir.semantic.name))
+    let lookups = direct_lookups(ir.semantic)
+    out.put("lookups", lookups.clone())
+    if dv.render_plan.related_lookups(lookups, active_links(ir.semantic)) is .Some(related) { out.put("related_lookups", related) }
+    out.put("filter_reach", reach_value(ir.semantic))
+    out.put("entities", entity_requests(ir.semantic))
+    out.put("metrics", metric_requests(ir))
+    out.put("parameters", dv.semantic_authoring.list_value(parameters))
+    out.put("filters", filter_requests(ir.semantic))
+    out.finish()
+}
+
+priv fn visual_request(visual: std.json.Value) -> std.json.Value {
+    let source = dv.semantic_authoring.member(visual, "properties")
+    let properties = dv.semantic_authoring.Record.new()
+    let kept = [
+        "shape", "map_style", "image", "query_limit", "data_reduction", "custom_visual_spec", "sort_by_columns", "pbir_visual_type", "analysis_target", "shown_by_action",
+        "keep_blank_rows", "display_style",
+    ]
+    for key in kept {
+        if source.get_view(key) is .Some(value) { properties.put(key, value.to_owned()) }
+    }
+    if source.get_view("query_unavailable_reason").is_some() { properties.put("query_unavailable_reason", boolean(true)) }
+    let geometry = dv.semantic_authoring.member(visual, "geometry")
+    let out = dv.semantic_authoring.Record.new()
+    out.put("visual_id", dv.semantic_authoring.member(visual, "visual_id"))
+    out.put("intent", dv.semantic_authoring.member(visual, "intent"))
+    out.put("title", dv.semantic_authoring.member(visual, "title"))
+    out.put("is_visible", dv.semantic_authoring.member(visual, "is_visible"))
+    out.put("geometry", pick(geometry, ["x", "y", "width", "height", "z_index", "layout_mode"]))
+    out.put("properties", properties.finish())
+    out.put(
+        "bindings",
+        projected(visual, "bindings", ["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string"]),
+    )
+    out.finish()
+}
+
+priv fn presentation_request(presentation: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in dv.semantic_authoring.entries(presentation, "pages", []) {
+        let visuals: Vec<std.json.Value> = []
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) { visuals.push(visual_request(visual)) }
+        let item = dv.semantic_authoring.Record.new()
+        item.put("page_id", dv.semantic_authoring.member(page, "page_id"))
+        item.put("name", dv.semantic_authoring.member(page, "name"))
+        item.put("display_name", dv.semantic_authoring.member(page, "display_name"))
+        item.put("visuals", dv.semantic_authoring.list_value(visuals))
+        pages.push(item.finish())
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("pages", dv.semantic_authoring.list_value(pages))
+    out.finish()
+}
+
+priv fn interaction_request(interaction: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in dv.semantic_authoring.entries(interaction, "pages", []) {
+        let item = dv.semantic_authoring.Record.new()
+        item.put("page_id", dv.semantic_authoring.member(page, "page_id"))
+        item.put("filters", conditions(page, "filters"))
+        item.put("cross_filters", projected(page, "cross_filters", ["rule_id", "source_visual_id", "target_visual_ids", "behavior"]))
+        item.put("drills", projected(page, "drills", ["drill_id", "target_visual_id"]))
+        item.put("navigations", projected(page, "navigations", ["action_id", "trigger_source_id", "target_page_id", "kind"]))
+        item.put("selections", projected(page, "selections", ["selection_id"]))
+        item.put("tooltips", projected(page, "tooltips", ["tooltip_id"]))
+        pages.push(item.finish())
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("global_filters", conditions(interaction, "global_filters"))
+    out.put("pages", dv.semantic_authoring.list_value(pages))
+    out.finish()
+}
+
+priv fn fold(mut folds: std.BTreeMap<str, str>, alias: str) { folds.insert(alias.clone(), dv.pycompat.casefold(alias)) }
+
+priv fn text_map(entries: std.BTreeMap<str, str>) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    for entry in entries.entries_cloned() { out.put(entry.0, dv.semantic_authoring.string(entry.1)) }
+    out.finish()
+}
+
+priv fn casefolds(ir: CanonicalIr) -> std.json.Value {
+    let folds = std.BTreeMap.new<str, str>()
+    for filter in ir.semantic.section(.Filter) {
+        for token in dv.semantic_authoring.entries(filter, "applies_to", []) {
+            if token.as_str() is .Some(name) { fold(mut folds, dv.pycompat.strip(name)) }
+        }
+    }
+    let number: u64 = 0
+    for page in dv.semantic_authoring.entries(ir.presentation, "pages", []) {
+        number += 1
+        fold(mut folds, dv.semantic_authoring.text(page, "page_id").to_owned())
+        fold(mut folds, dv.semantic_authoring.text(page, "name").to_owned())
+        fold(mut folds, dv.semantic_authoring.text(page, "display_name").to_owned())
+        fold(mut folds, "$number")
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) {
+            fold(mut folds, dv.semantic_authoring.text(visual, "visual_id").to_owned())
+        }
+    }
+    text_map(folds)
+}
+
+priv fn scan_escapes(source: str, mut escapes: std.BTreeMap<str, str>) {
+    for c in source.chars() {
+        if dv.pycompat.is_printable(c) { continue }
+        let key = std.text.from_scalar(c)
+        let rendered = dv.semantic_authoring.py_str(key)
+        escapes.insert(key, rendered[1..rendered.len() - 1].clone())
+    }
+}
+
+priv fn collect_escapes(value: std.json.Value, mut escapes: std.BTreeMap<str, str>) {
+    match value {
+        .Str { value: source } => scan_escapes(source, mut escapes),
+        .List { items } => {
+            for i in 0..items.len() { collect_escapes(items.get(i), mut escapes) }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                scan_escapes(keys.get(i), mut escapes)
+                collect_escapes(values.get(i), mut escapes)
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } => {}
+    }
+}
+
+priv fn render_plan_request(ir: CanonicalIr) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("protocol", dv.semantic_authoring.string(dv.render_plan.PROTOCOL))
+    out.put("model", semantic_request(ir))
+    out.put("presentation", presentation_request(ir.presentation))
+    out.put("interaction", interaction_request(ir.interaction))
+    out.put("casefold", casefolds(ir))
+    let request = out.finish()
+    let escapes = std.BTreeMap.new<str, str>()
+    collect_escapes(request, mut escapes)
+    dv.semantic_authoring.with_member(request, "repr_escapes", text_map(escapes))
+}

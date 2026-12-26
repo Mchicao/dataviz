@@ -1,0 +1,122 @@
+namespace dv.service_insight
+
+priv const PLACEHOLDER_HASHES: [str; 2] = ["0000000000000000000000000000000000000000000000000000000000000000", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]
+
+@derive(Eq)
+pub struct TimeRange {
+    pub start: Instant
+    pub end: Instant
+    pub calendar_grain: CalendarGrain
+}
+
+@derive(Eq)
+pub struct ValueRef {
+    pub value_checksum: str
+    pub locator: str
+}
+
+@derive(Eq)
+pub struct EvidenceArtifact {
+    pub artifact_hash: str
+    pub kind: EvidenceKind
+}
+
+pub struct InsightRecord {
+    pub schema_version: str = "1.0.0"
+    pub insight_id: str
+    pub tenant_id: str
+    pub statement: str
+    pub metric_ref: str
+    pub grain: str
+    pub filter_context: std.json.Value
+    pub time_range: TimeRange
+    pub value_refs: Vec<ValueRef> = []
+    pub ir_version: str
+    pub query_plan_version: str
+    pub evidence: Vec<EvidenceArtifact>
+    pub certification: InsightCertification = .Draft
+    pub certified_by: Option<str> = .None
+    pub certified_at: Option<Instant> = .None
+    pub as_of: Instant
+    pub created_at: Instant
+    pub created_by: str
+}
+
+priv fn check_label(value: str, max: u64, label: str) fails { dv.service_core.ServiceError } {
+    if is_blank(value) || value.char_count() > max { fail bad_request("$label must be a non-empty string (<= $max chars)") }
+    check_scalar_metadata(value, label)?
+}
+
+pub fn InsightRecord.validate(insight: InsightRecord) fails { dv.service_core.ServiceError } {
+    check_schema(insight.schema_version)?
+    check_tenant(insight.tenant_id)?
+    if !is_uuid_lower(insight.insight_id) || !is_uuid_lower(insight.metric_ref) { fail bad_request("insight_id/metric_ref must be lowercase UUID strings") }
+    check_ir_version(insight.ir_version)?
+    check_statement(insight.statement)?
+    check_label(insight.grain, 200, "grain")?
+    check_label(insight.query_plan_version, 128, "query_plan_version")?
+    check_secret_free_node(insight.filter_context, "filter_context")?
+    if insight.time_range.end.is_before(insight.time_range.start) { fail bad_request("time_range.end must not precede time_range.start") }
+    if insight.value_refs.is_empty() { fail bad_request("insights require at least one value_ref") }
+    for entry in insight.value_refs {
+        if !is_sha256_hex(entry.value_checksum) { fail bad_request("value_checksum must be a 64-char lowercase SHA-256 hex") }
+        check_label(entry.locator, 512, "locator")?
+    }
+    if insight.evidence.is_empty() { fail bad_request("insights require at least one evidence artifact") }
+    for artifact in insight.evidence {
+        if !is_sha256_hex(artifact.artifact_hash) || index_of(PLACEHOLDER_HASHES, artifact.artifact_hash).is_some() {
+            fail bad_request("artifact_hash must be a non-placeholder 64-char lowercase SHA-256 hex")
+        }
+    }
+    check_principal(insight.created_by)?
+    if insight.certified_by is .Some(reviewer) { check_principal(reviewer)? }
+    let certificate = Certificate {
+        certified: insight.certification == .Certified, by: insight.certified_by.clone(), at: insight.certified_at, author: insight.created_by.clone(),
+    }
+    check_certificate(certificate, "insights", "insight certification cannot self-certify: reviewer must differ from author")?
+}
+
+priv fn range_value(range: TimeRange) -> std.json.Value {
+    let out = Record.new()
+    out.put("start", zulu_value(range.start))
+    out.put("end", zulu_value(range.end))
+    out.put("calendar_grain", text_value(range.calendar_grain.text()))
+    out.finish()
+}
+
+priv fn value_ref_value(entry: ValueRef) -> std.json.Value {
+    let out = Record.new()
+    out.put("value_checksum", text_value(entry.value_checksum))
+    out.put("locator", text_value(entry.locator))
+    out.finish()
+}
+
+priv fn artifact_value(artifact: EvidenceArtifact) -> std.json.Value {
+    let out = Record.new()
+    out.put("artifact_hash", text_value(artifact.artifact_hash))
+    out.put("kind", text_value(artifact.kind.text()))
+    out.finish()
+}
+
+pub fn InsightRecord.to_value(insight: InsightRecord) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(insight.schema_version))
+    out.put("insight_id", text_value(insight.insight_id))
+    out.put("tenant_id", text_value(insight.tenant_id))
+    out.put("statement", text_value(insight.statement))
+    out.put("metric_ref", text_value(insight.metric_ref))
+    out.put("grain", text_value(insight.grain))
+    out.put("filter_context", insight.filter_context.clone())
+    out.put("time_range", range_value(insight.time_range))
+    out.put("value_refs", list_value([value_ref_value(entry) for entry in insight.value_refs]))
+    out.put("ir_version", text_value(insight.ir_version))
+    out.put("query_plan_version", text_value(insight.query_plan_version))
+    out.put("evidence", list_value([artifact_value(entry) for entry in insight.evidence]))
+    out.put("certification", text_value(insight.certification.text()))
+    out.put("certified_by", optional_value(insight.certified_by))
+    out.put("certified_at", optional_zulu(insight.certified_at))
+    out.put("as_of", zulu_value(insight.as_of))
+    out.put("created_at", zulu_value(insight.created_at))
+    out.put("created_by", text_value(insight.created_by))
+    out.finish()
+}

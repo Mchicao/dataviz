@@ -1,0 +1,157 @@
+namespace dv.store_platform_check
+
+priv shareable service Journal {
+    fn note(text: str)
+    fn take() -> str
+}
+
+priv layer MemoryJournal: Journal {
+    let entries: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn note(text: str) { entries.with { mut held => held.push(text.clone()) } }
+    fn take() -> str {
+        let out = ""
+        entries.with { mut held => { out = drain(mut held) } }
+        out
+    }
+}
+
+priv fn drain(mut held: Vec<str>) -> str {
+    let out = ""
+    for entry in held {
+        if !out.is_empty() { out.push(" ") }
+        out.push(entry)
+    }
+    held.truncate(0)
+    out
+}
+
+priv layer JournalLog: std.Log needs { Journal } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= std.log.Level.Info }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) { Journal.note(msg) }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv layer JournalEvents: dv.store_platform.LifecycleEvents needs { Journal } {
+    fn emit(name: str, tenant_id: str, version_id: str) { Journal.note(name) }
+}
+
+priv layer JournalCache: dv.store_platform.TenantCache needs { Journal } {
+    fn evict_tenant(tenant_id: str) fails { dv.service_core.ServiceError } { Journal.note("evict") }
+    fn close() {}
+}
+
+priv layer BrokenCache: dv.store_platform.TenantCache {
+    fn evict_tenant(tenant_id: str) fails { dv.service_core.ServiceError } { fail broken("cache down") }
+    fn close() {}
+}
+
+@derive(Copy, Eq)
+priv enum Fault {
+    None
+    Fenced
+    ScanMissing
+    ScanBroken
+    BeforeDelete
+    AfterDelete
+    CacheDown
+}
+
+priv fn broken(name: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(name) }
+
+priv layer FakeStorage(fault: Fault): dv.store_platform.SnapshotStorage needs { Journal } {
+    fn available() -> bool { true }
+    fn prepare(tenant_id: str, datasource: str, dataset: std.json.Value) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+        prepared(tenant_id, datasource)?
+    }
+    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail broken("load") }
+    fn normalize_dataset(datasource: str, dataset: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { fail broken("normalize") }
+    fn assert_publication_unfenced(tenant_id: str) fails { dv.service_core.ServiceError } {
+        Journal.note("unfenced")
+        if fault == .Fenced { fail broken("fenced") }
+    }
+    fn scan_unreachable(tenant_id: str, reachable: [str], cutoff: std.time.Timestamp) -> dv.store_platform.SnapshotScan fails { dv.service_core.ServiceError } {
+        Journal.note("scan:${reachable.len()}")
+        if fault == .ScanMissing { fail dv.service_core.ServiceError.not_found("Snapshots", tenant_id) }
+        if fault == .ScanBroken { fail broken("scan broken") }
+        dv.store_platform.SnapshotScan { candidates: [], observed: [] }
+    }
+    fn begin_collection(tenant_id: str) -> str fails { dv.service_core.ServiceError } {
+        Journal.note("begin")
+        "fence-1"
+    }
+    fn collect_unreachable(
+        tenant_id: str,
+        reachable: [str],
+        cutoff: std.time.Timestamp,
+        fence: str,
+        scan: Option<dv.store_platform.SnapshotScan>,
+        before_delete: || -> Result<(), dv.service_core.ServiceError>,
+    ) -> i64 fails { dv.service_core.ServiceError } {
+        Journal.note(if scan.is_some() { "collect:scanned" } else { "collect:unscanned" })
+        if fault == .BeforeDelete { fail broken("before delete") }
+        let guarded = before_delete()
+        if guarded is .Err(problem) { fail problem.clone() }
+        Journal.note("delete")
+        if fault == .AfterDelete { fail broken("after delete") }
+        2
+    }
+    fn finish_collection(tenant_id: str, owner: str) fails { dv.service_core.ServiceError } { Journal.note("finish:$owner") }
+    fn abort_collection(tenant_id: str, owner: str) { Journal.note("abort:$owner") }
+}
+
+priv fn prepared(tenant_id: str, datasource: str) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+    let sum = std.text.repeat("a", 64)
+    let manifest = dv.store_platform.DatasetManifest.from_value(json(
+        "{\"tenant_id\":\"$tenant_id\",\"datasource\":\"$datasource\",\"schema\":[{\"name\":\"id\",\"physical_type\":\"int64\",\"nullable\":false}],\"logical_content_sha256\":\"$sum\",\"files\":[{\"reference\":\"objects/$datasource\",\"sha256\":\"$sum\",\"bytes\":10,\"rows\":2}],\"total_rows\":2,\"provenance_references\":[]}"
+    )?)?
+    let digest = manifest.sha256()?
+    let prefix = dv.store_platform.snapshot_prefix(tenant_id)?
+    dv.store_platform.PreparedSnapshot {
+        manifest, manifest_sha256: digest.clone(), manifest_key: "$prefix/manifests/$digest.json", dataset_name: "Data $datasource",
+    }
+}
+
+priv struct ImageObject {
+    key: str
+    bytes: Vec<u8>
+    uploaded: std.time.Timestamp
+}
+
+priv layer FakeImages(uploaded: std.time.Timestamp): dv.store_platform.ImageObjects {
+    let objects: std.sync.Mutex<Vec<ImageObject>> = std.sync.Mutex.new<Vec<ImageObject>>([])
+
+    fn available() -> bool { true }
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<ImageObject>| -> bool {
+            if held.any(|item| item.key == key) { return false }
+            held.push(ImageObject { key: key.clone(), bytes: std.slice.to_vec(data), uploaded })
+            true
+        })
+    }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found = objects.with(|mut held: Vec<ImageObject>| -> Option<Vec<u8>> {
+            for item in held { if item.key == key { return .Some(item.bytes.clone()) } }
+            .None
+        })
+        found ?? fail dv.service_core.ServiceError.not_found("Object", key)
+    }
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<ImageObject>| { held.retain(|item| item.key != key) })
+    }
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<ImageObject>| -> bool { held.any(|item| item.key == key) })
+    }
+    fn list_uploaded(prefix: str) -> Vec<dv.store_platform.SnapshotCandidate> fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<ImageObject>| -> Vec<dv.store_platform.SnapshotCandidate> {
+            let out: Vec<dv.store_platform.SnapshotCandidate> = []
+            for item in held {
+                if item.key.starts_with(prefix) { out.push(dv.store_platform.SnapshotCandidate { key: item.key.clone(), uploaded: item.uploaded }) }
+            }
+            out
+        })
+    }
+}

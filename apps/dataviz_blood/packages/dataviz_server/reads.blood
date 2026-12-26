@@ -1,0 +1,129 @@
+namespace dv.dataviz_server
+
+priv fn normalized_version(row: dv.store_authoring.QueryVersion) -> dv.service_http.Record fails { dv.service_core.ServiceError } {
+    let out = record_of([("checksum", dv.service_http.string(row.checksum)), ("dataset_binding_sha256", optional_text(row.dataset_binding_sha256)), ("runtime_revision", dv.service_http.string(row.runtime_revision))])
+    if row.semantic_model.is_some() && row.presentation_ir.is_some() && row.interaction_ir.is_some() {
+        let snapshot = dv.store_authoring.canonical_ir_snapshot(row.semantic_model, row.presentation_ir, row.interaction_ir)?
+        if snapshot.checksum != row.checksum { fail dv.store_platform.runtime_materialization("Persisted canonical version checksum does not match its three-IR content.") }
+        out.put("semantic_model", snapshot.ir.semantic.to_value())
+        out.put("presentation_ir", snapshot.ir.presentation)
+        out.put("interaction_ir", snapshot.ir.interaction)
+    } else {
+        out.put("semantic_model", row.semantic_model.clone() ?? .Null)
+        out.put("presentation_ir", row.presentation_ir.clone() ?? .Null)
+        out.put("interaction_ir", row.interaction_ir.clone() ?? .Null)
+    }
+    out
+}
+
+priv fn snapshot_binding(found: Option<dv.store_authoring.SnapshotQueryMetadata>) -> Option<dv.service_query.SnapshotBinding> {
+    let .Some(row) = found else { return .None }
+    let snapshot: Option<dv.service_query.BoundSnapshot> = .None
+    if row.snapshot is .Some(s) {
+        snapshot = .Some(dv.service_query.BoundSnapshot { manifest: s.manifest.to_value(), manifest_sha256: s.manifest_sha256.clone(), dataset_name: s.dataset_name.clone() })
+    }
+    .Some(dv.service_query.SnapshotBinding {
+        runtime_revision: row.runtime_revision.clone(), checksum: .Some(row.checksum.clone()), dataset_binding_sha256: .Some(row.dataset_binding_sha256.clone()),
+        binding_identity: row.binding_identity.clone(), snapshot,
+    })
+}
+
+priv fn snapshot_bindings(t: str, v: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let bindings: Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> = []
+    for row in dv.store_authoring.snapshot_query_metadata_batch(t, v, datasources)? {
+        match row {
+            .Ok(found) => bindings.push(.Ok(snapshot_binding(found)))
+            .Err(problem) => bindings.push(.Err(problem.clone()))
+        }
+    }
+    bindings
+}
+
+priv fn loaded_version(t: str, v: str, known: Option<str>) -> std.sync.Shared<dv.service_query.LoadedVersion> needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    let current = if known.is_some() { known.clone() } else { current_revision(t, v)? }
+    if current is .Some(revision) {
+        match move VersionCache.loaded(t, v, revision) {
+            .Some(found) => return move found
+            .None => ()
+        }
+    }
+    let row = dv.store_authoring.query_version_row(t, v)?
+    let revision = row.runtime_revision.clone()
+    VersionCache.keep_loaded(t, v, revision, dv.service_query.LoadedVersion.new(normalized_version(row)?.finish()))
+}
+
+priv fn legacy_timestamps(data: std.json.Value, name: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Object { keys, values } = field(data, "scalar_types") else { return data.clone() }
+    let tags = dv.service_http.Record.new()
+    let changed = false
+    for i in 0..keys.len() {
+        let entry = values.get(i)
+        if entry is .Object { keys: fields, values: types } {
+            let row = dv.service_http.Record.new()
+            for j in 0..fields.len() {
+                if types.get(j).as_str() == .Some("timestamp") {
+                    changed = true
+                    row.put(fields.get(j), dv.service_http.string("datetime"))
+                } else { row.put(fields.get(j), types.get(j).clone()) }
+            }
+            tags.put(keys.get(i), row.finish())
+        } else { tags.put(keys.get(i), entry.clone()) }
+    }
+    if !changed { return data.clone() }
+    let _ = dv.service_query.decode_dataset(data, name)?
+    replaced(data, "scalar_types", tags.finish())
+}
+
+priv fn legacy_dataset(t: str, v: str, d: str, max: u64) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let row = dv.store_authoring.query_dataset_row(t, v, d, dv.store_platform.DEFAULT_MAX_QUERY_ROWS)?
+    let out = normalized_version(row.version)?
+    let data = row.dataset ?? .Null
+    let status = match row.status {
+        .Ready => if data.get_view("rows") is .Some(rows) && rows is .List { .. } && rows.len() > max { "oversized" } else { "ready" },
+        .Missing => "missing",
+        .Oversized => "oversized",
+        .Malformed => "malformed",
+    }
+    out.put("status", dv.service_http.string(status))
+    out.put("dataset", if status == "ready" { legacy_timestamps(data, d)? } else { data })
+    out.finish()
+}
+
+priv bundle DatabaseHost = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv layer LeasedReads(pool: sql.pg.Pool, options: dv.service_query.SnapshotOptions, leased_tenant: str): dv.service_query.QueryReads needs { DatabaseHost, SnapshotHost, VersionCache } {
+    fn lifecycle_lease(tenant: str) fails { dv.service_core.ServiceError } {
+        if leased_tenant != tenant { fail dv.service_core.ServiceError.access_denied() }
+    }
+    fn end_lifecycle_lease(tenant: str) {}
+    fn version_state(tenant: str, principal: str, version: str) -> dv.service_query.VersionState fails { dv.service_core.ServiceError } {
+        let state = provide { sql.pg.Pooled(pool) } { dv.store_platform.version_state(tenant, principal, version)? }
+        dv.service_query.VersionState { revision: state.revision.clone(), readable: state.readable }
+    }
+    fn query_version_row(tenant: str, version: str, known_revision: Option<str>) -> std.sync.Shared<dv.service_query.LoadedVersion> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { loaded_version(tenant, version, known_revision)? }
+    }
+    fn snapshot_query_metadata(tenant: str, version: str, datasource: str) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options) } { snapshot_binding(dv.store_authoring.snapshot_query_metadata(tenant, version, datasource)?) }
+    }
+    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options) } { snapshot_bindings(tenant, version, datasources)? }
+    }
+    fn query_dataset(tenant: str, version: str, datasource: str, max_query_rows: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { legacy_dataset(tenant, version, datasource, max_query_rows)? }
+    }
+    fn get_version(tenant: str, version: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store.get_version(tenant, version)? }
+    }
+    fn authorization_grants(tenant: str, principal: str, organization: str, project: str, version: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            let grants = dv.store_platform.authorization_grants(tenant, principal, organization, .Some(project.clone()), .Some(version.clone()))?
+            let roles = grants.roles
+            roles.append_move(dv.store_platform.data_roles(tenant, project, principal)?)
+            dv.store_platform.sorted_unique(roles)
+        }
+    }
+    fn runtime_revision(tenant: str, version: str) -> Option<str> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { current_revision(tenant, version)? }
+    }
+}

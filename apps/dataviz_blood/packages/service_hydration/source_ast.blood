@@ -1,0 +1,195 @@
+namespace dv.service_hydration
+
+pub const SOURCE_AST_SCHEMA_VERSION: str = "2.0.0"
+priv const MAX_AST_DEPTH: u64 = 127
+priv const NODE_FIELDS: [str; 8] = ["node_id", "kind", "origin_kind", "origin_tag", "name", "attributes", "raw_payload", "children"]
+priv const AST_FIELDS: [str; 5] = ["schema_version", "origin_kind", "root", "provenance", "metadata"]
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Document
+    Datasource
+    Field
+    Calculation
+    Parameter
+    Filter
+    Page
+    Visual
+    LayoutZone
+    Relationship
+    Forecast
+    Unknown
+}
+
+pub fn NodeKind.parse(text: str) -> Option<NodeKind> {
+    match text {
+        "document" => .Some(.Document)
+        "datasource" => .Some(.Datasource)
+        "field" => .Some(.Field)
+        "calculation" => .Some(.Calculation)
+        "parameter" => .Some(.Parameter)
+        "filter" => .Some(.Filter)
+        "page" => .Some(.Page)
+        "visual" => .Some(.Visual)
+        "layout_zone" => .Some(.LayoutZone)
+        "relationship" => .Some(.Relationship)
+        "forecast" => .Some(.Forecast)
+        "unknown" => .Some(.Unknown)
+        _ => .None
+    }
+}
+
+pub struct SourceNode {
+    pub node_id: str
+    pub kind: NodeKind
+    pub origin_kind: str = ""
+    pub origin_tag: str = ""
+    pub name: str = ""
+    pub attributes: std.json.Value = .Null
+    pub raw_payload: Option<std.json.Value> = .None
+    pub children: Vec<SourceNode> = []
+}
+
+pub struct SourceAst {
+    pub schema_version: str
+    pub origin_kind: str
+    pub root: SourceNode
+    pub provenance: Option<std.json.Value>
+    pub metadata: std.json.Value
+}
+
+pub struct TableauPackage {
+    pub source_path: str
+    pub workbook_path: str
+    pub data_root: str
+    pub artifact_hash: str
+}
+
+@derive(Eq)
+pub struct InvalidAst {
+    pub message: str
+}
+
+priv fn invalid_ast(message: str) -> InvalidAst { InvalidAst { message: message.clone() } }
+
+priv fn invalid_json(reason: str) -> InvalidAst { InvalidAst { message: "Invalid SourceAST JSON: $reason" } }
+
+priv fn members(value: std.json.Value, names: [str]) -> Vec<Option<std.json.Value>> fails { InvalidAst } {
+    let out: Vec<Option<std.json.Value>> = []
+    for _ in names { out.push(.None) }
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            for at in 0..names.len() {
+                if keys[i] == names[at] { out[at] = .Some(values[i].clone()) }
+            }
+        }
+        .List { items } => {
+            if items.len() > names.len() { fail invalid_json("trailing characters") }
+            for i in 0..items.len() { out[i] = .Some(items[i].clone()) }
+        }
+        _ => fail invalid_json("invalid type")
+    }
+    out
+}
+
+priv fn ast_text(found: Option<std.json.Value>, name: str, required: bool) -> str fails { InvalidAst } {
+    let .Some(value) = found else {
+        if required { fail invalid_json("missing field `$name`") }
+        return ""
+    }
+    let .Str { value: text } = value else { fail invalid_json("invalid type, expected a string") }
+    text.clone()
+}
+
+priv fn ast_object(found: Option<std.json.Value>) -> std.json.Value fails { InvalidAst } {
+    let .Some(value) = found else { return std.json.object().finish() }
+    if !value.is_object() { fail invalid_json("invalid type, expected a map") }
+    value.clone()
+}
+
+priv fn optional(found: Option<std.json.Value>) -> Option<std.json.Value> {
+    if found is .Some(value) && !value.is_null() { return .Some(value.clone()) }
+    .None
+}
+
+priv fn read_node(value: std.json.Value) -> SourceNode fails { InvalidAst } {
+    let found = members(value, NODE_FIELDS)?
+    let node_id = ast_text(found[0], "node_id", true)?
+    let label = ast_text(found[1], "kind", true)?
+    let .Some(kind) = NodeKind.parse(label) else { fail invalid_json("unknown variant `$label`") }
+    let children: Vec<SourceNode> = []
+    if found[7] is .Some(list) {
+        let .List { items } = list else { fail invalid_json("invalid type, expected a sequence") }
+        for i in 0..items.len() { children.push(read_node(items[i])?) }
+    }
+    SourceNode {
+        node_id,
+        kind,
+        origin_kind: ast_text(found[2], "origin_kind", false)?,
+        origin_tag: ast_text(found[3], "origin_tag", false)?,
+        name: ast_text(found[4], "name", false)?,
+        attributes: ast_object(found[5])?,
+        raw_payload: optional(found[6]),
+        children,
+    }
+}
+
+priv fn ast_policy() -> dv.json.Policy {
+    dv.json.Policy {
+        big_int: .AsF64,
+        negative_zero: .Float,
+        non_finite: "number out of range",
+        numbers: .Text,
+        duplicates: .LastWins,
+    }
+}
+
+pub fn SourceAst.from_value(value: std.json.Value) -> SourceAst fails { InvalidAst } {
+    let found = members(value, AST_FIELDS)?
+    let schema_version = ast_text(found[0], "schema_version", true)?
+    let origin_kind = ast_text(found[1], "origin_kind", false)?
+    let .Some(root) = found[2].clone() else { fail invalid_json("missing field `root`") }
+    SourceAst {
+        schema_version,
+        origin_kind,
+        root: read_node(root)?,
+        provenance: optional(found[3]),
+        metadata: ast_object(found[4])?,
+    }
+}
+
+pub fn SourceAst.from_json(text: str) -> SourceAst fails { InvalidAst } {
+    let limits = dv.json.Limits {
+        max_depth: MAX_AST_DEPTH,
+        max_nodes: std.u64.MAX,
+        max_string: std.u64.MAX,
+        max_number_len: std.u64.MAX,
+    }
+    let value = dv.json.parse_with(text, limits, ast_policy()) catch { dv.json.ParseError { reason } => fail invalid_json(reason) }
+    let ast = SourceAst.from_value(value)?
+    ast.validate()?
+    ast
+}
+
+priv fn check_node(node: SourceNode, mut seen: std.BTreeSet<str>) fails { InvalidAst } {
+    if node.node_id.is_empty() { fail invalid_ast("node_id must be a non-empty string") }
+    if !seen.insert(node.node_id.clone()) { fail invalid_ast("Duplicate node_id detected: '${node.node_id}'") }
+    let left = node.children.len()
+    while left > 0 {
+        left -= 1
+        check_node(node.children[left], mut seen)?
+    }
+}
+
+pub fn SourceAst.validate(ast: SourceAst) fails { InvalidAst } {
+    if ast.schema_version != SOURCE_AST_SCHEMA_VERSION {
+        fail invalid_ast("Incompatible schema_version: expected '$SOURCE_AST_SCHEMA_VERSION', got '${ast.schema_version}'")
+    }
+    let seen = std.BTreeSet.new<str>()
+    check_node(ast.root, mut seen)?
+}
+
+priv fn view_text(value: std.json.Value, key: str) -> Option<str> {
+    let found = value.get_view(key)?
+    found.as_str()
+}

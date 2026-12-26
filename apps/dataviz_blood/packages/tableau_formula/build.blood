@@ -1,0 +1,114 @@
+namespace dv.tableau_formula
+
+priv const OUTPUT_BYTES: u64 = 4194304
+priv const NODES: u64 = 16384
+priv const AST_DEPTH: u64 = 512
+priv const WORK: u64 = 100000
+priv const DEADLINE_NS: u64 = 4000000000
+priv const NESTED_BRANCHES: u64 = 24
+
+priv struct Parser {
+    text: str
+    pos: u64
+    nest: u64
+    work: u64
+    started_ns: u64
+    sources: std.BTreeMap<str, ()>
+}
+
+priv struct Branch {
+    condition: Node
+    value: Node
+}
+
+priv fn spend(mut p: Parser) fails { Fail } {
+    p.work += 1
+    if p.work > WORK || std.perf.now_ns() - p.started_ns >= DEADLINE_NS { fail .Exhausted }
+}
+
+priv fn node(mut p: Parser, kind: str, move value: std.json.Value, data_type: str, name: str, op: str, move children: Vec<Node>) -> Node fails { Fail } {
+    spend(mut p)?
+    let height: u64 = 0
+    let size: u64 = 1
+    let bytes = shell_len(kind, value, data_type, name, op)
+    for child in children {
+        height = std.num.max(height, child.height)
+        size += child.size
+        bytes += child.bytes
+    }
+    height += 1
+    if height > AST_DEPTH || size > NODES { fail .Exhausted }
+    if children.len() > 1 { bytes += children.len() - 1 }
+    if RESPONSE_RESERVE + bytes + 256 > OUTPUT_BYTES { fail .Exhausted }
+    Node {
+        kind: kind.clone(), value, data_type: data_type.clone(), name: name.clone(), entity: "", op: op.clone(),
+        children, height, size, bytes,
+    }
+}
+
+priv fn exact_copy(source: Node) -> Node {
+    let out = source.clone()
+    out.bytes = exact_bytes(out)
+    out
+}
+
+priv fn literal(mut p: Parser, move value: std.json.Value) -> Node fails { Fail } {
+    node(mut p, "literal", move value, "unknown", "", "", [])?
+}
+
+priv fn null(mut p: Parser) -> Node fails { Fail } { literal(mut p, .Null)? }
+
+priv fn text_literal(mut p: Parser, text: str) -> Node fails { Fail } { literal(mut p, text_value(text))? }
+
+priv fn whole(mut p: Parser, value: i64) -> Node fails { Fail } { literal(mut p, std.json.Value.from_i64(value))? }
+
+priv fn boolean(mut p: Parser, value: bool) -> Node fails { Fail } {
+    node(mut p, "literal", .Bool { value }, "boolean", "", "", [])?
+}
+
+priv fn binary(mut p: Parser, op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    node(mut p, "binary", .Null, "unknown", "", op, [left, right])?
+}
+
+priv fn unary(mut p: Parser, op: str, move inner: Node) -> Node fails { Fail } {
+    node(mut p, "unary", .Null, "unknown", "", op, [inner])?
+}
+
+priv fn named(mut p: Parser, kind: str, name: str, move children: Vec<Node>) -> Node fails { Fail } {
+    node(mut p, kind, .Null, "unknown", name, "", move children)?
+}
+
+priv fn func(mut p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    named(mut p, "func", name, move args)?
+}
+
+priv fn conditional(mut p: Parser, move condition: Node, move yes: Node, move no: Node) -> Node fails { Fail } {
+    named(mut p, "conditional", "", [condition, yes, no])?
+}
+
+priv fn truncated(mut p: Parser, move date: Node, unit: str) -> Node fails { Fail } {
+    let label = text_literal(mut p, unit)?
+    func(mut p, "date_trunc", [date, label])?
+}
+
+priv fn choices(mut p: Parser, move branches: Vec<Branch>, move fallback: Node) -> Node fails { Fail } {
+    let flat = branches.len() > NESTED_BRANCHES
+    for branch in branches {
+        if branch.value.kind != "literal" || is_null(branch.value) { flat = false }
+    }
+    if flat {
+        let options: Vec<Node> = []
+        for branch in move branches {
+            let otherwise = null(mut p)?
+            options.push(conditional(mut p, branch.condition, branch.value, move otherwise)?)
+        }
+        options.push(move fallback)
+        return func(mut p, "coalesce", move options)?
+    }
+    branches.reverse()
+    let out = move fallback
+    for branch in move branches {
+        out = conditional(mut p, branch.condition, branch.value, move out)?
+    }
+    out
+}

@@ -1,0 +1,356 @@
+namespace dv.powerbi_ir_compiler
+
+priv struct Names {
+    entities: std.BTreeSet<str>
+    measures: std.BTreeSet<str>
+    column_types: std.BTreeMap<(str, str), str>
+    snapshot_dates: std.BTreeSet<(str, str)>
+}
+
+priv fn is_column(node: AstNode) -> bool { node.origin_tag == "column" || node.origin_tag == "calculated_column" }
+
+priv fn is_model_measure(node: AstNode) -> bool {
+    node.origin_tag == "measure" && !attr_truthy(node, "neutral_parameter_measure")
+}
+
+priv fn is_model_table(node: AstNode) -> bool {
+    node.kind == "datasource" && node.origin_tag == "table" && !attr_truthy(node, "neutral_parameter_table")
+}
+
+priv fn collect_names(request: Request, mut work: Work) -> Names fails { Fail } {
+    let entities = std.BTreeSet.new<str>()
+    let measures = std.BTreeSet.new<str>()
+    let ambiguous = false
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if is_model_table(node) { entities.insert(node.name.clone()) }
+        if node.kind == "calculation" && is_model_measure(node) && !measures.insert(casefold(request.tables, node.name)?) {
+            ambiguous = true
+        }
+    }
+    if ambiguous { fail dax_error("ambiguous_measure") }
+    Names {
+        entities,
+        measures,
+        column_types: std.BTreeMap.new<(str, str), str>(),
+        snapshot_dates: std.BTreeSet.new<(str, str)>(),
+    }
+}
+
+priv fn collect_columns(request: Request, mut names: Names, mut work: Work) fails { Fail } {
+    let qualified = std.BTreeSet.new<(str, str)>()
+    let calculated = std.BTreeSet.new<(str, str)>()
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if !names.entities.contains(node.name) || node.origin_tag != "table" { continue }
+        for child_index in node.children {
+            let child: view AstNode = request.nodes[child_index]
+            if !is_column(child) && !is_model_measure(child) { continue }
+            let key = (casefold(request.tables, node.name)?, casefold(request.tables, child.name)?)
+            if child.origin_tag == "calculated_column" && !calculated.insert(key.clone()) {
+                fail dax_error("ambiguous_calculated_column")
+            }
+            if is_column(child) {
+                let exact = (node.name.clone(), child.name.clone())
+                if attr_truthy(child, "snapshot_whole_days") { names.snapshot_dates.insert(exact.clone()) }
+                names.column_types.insert(move exact, declared_type(child))
+            }
+            if !qualified.insert(move key) { fail dax_error("ambiguous_reference") }
+        }
+    }
+}
+
+priv fn resolve_expressions(request: Request, names: Names, mut work: Work) -> std.BTreeMap<u64, Option<Expr>> fails { Fail } {
+    let out = std.BTreeMap.new<u64, Option<Expr>>()
+    let measure_indices: Vec<u64> = []
+    let measures: Vec<Measure> = []
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if node.origin_tag != "calculated_column" && node.origin_tag != "measure" { continue }
+        if attr_truthy(node, "neutral_parameter_measure") { continue }
+        let expr: Option<Expr> = .None
+        if expression_text(node).len() <= MAX_FORMULA_BYTES { expr = request.lowered.get_cloned(index) ?? .None }
+        if node.origin_tag == "measure" {
+            measure_indices.push(index)
+            measures.push(Measure { name: node.name.clone(), expression: expr.clone() })
+        }
+        out.insert(index, move expr)
+    }
+    let costs = numeric_measure_costs(measures, names.column_types, mut work)?
+    for i in 0..measures.len() {
+        if measures[i].expression is .Some(expr) {
+            if classify_lowered(expr)?.uses_blank && known_cost(costs, measures[i].name).is_none() {
+                out.insert(measure_indices[i], .None)
+            }
+        } else if !names.snapshot_dates.is_empty() {
+            let formula = expression_text(request.nodes[measure_indices[i]])
+            if formula.len() <= MAX_FORMULA_BYTES {
+                out.insert(measure_indices[i], average_elapsed_days(formula, names.snapshot_dates))
+            }
+        }
+    }
+    out
+}
+
+priv fn known_or(data_type: str, fallback: str) -> str {
+    if data_type != "unknown" { data_type.clone() } else { fallback.clone() }
+}
+
+priv fn build_metric(
+    node: AstNode,
+    entity: str,
+    lowered: Option<Expr>,
+    tables: Tables,
+    mut notes: Vec<str>,
+) -> MetricOut {
+    let raw = expression_text(node)
+    let data_type = declared_type(node)
+    let expression = if raw.is_empty() {
+        blank()
+    } else if lowered is .Some(expr) {
+        expr.clone()
+    } else {
+        notes.push("measure ${repr(tables, node.name)}: DAX not representable in neutral grammar; preserved as opaque DAX")
+        opaque_dax(move raw, data_type)
+    }
+    MetricOut {
+        name: node.name.clone(),
+        expression,
+        entity: entity.clone(),
+        data_type: known_or(data_type, "decimal"),
+        format_string: attr_or_empty(node, "format_string"),
+        description: attr_or_empty(node, "description"),
+        hidden: attr_truthy(node, "is_hidden"),
+    }
+}
+
+priv fn calculated_column(
+    table: str,
+    child: AstNode,
+    lowered: Option<Expr>,
+    fields: std.BTreeMap<str, str>,
+    owner_types: std.BTreeMap<str, str>,
+    tables: Tables,
+    mut notes: Vec<str>,
+    mut work: Work,
+) -> Expr fails { Fail } {
+    try { column_expression(child, lowered, table, fields, owner_types, tables, mut work)? } catch {
+        Fail.Py { class, message } if class == "DaxEngineError" => {
+            let raw = expression_text(child)
+            if dv.pycompat.strip(raw).is_empty() { fail dax_error(message) }
+            notes.push("calculated column $table.${child.name}: DAX is preserved as opaque; dependent queries are unavailable")
+            opaque_dax(move raw, declared_type(child))
+        }
+        _ => ?
+    }
+}
+
+priv fn implicit_metric(table: str, child: AstNode, measures: std.BTreeSet<str>, tables: Tables) -> Option<MetricOut> fails { Fail } {
+    let .Some(name) = aggregation(lower(tables, attr_py_str(child, "summarize_by")?)?) else { return .None }
+    if measures.contains(casefold(tables, child.name)?) { return .None }
+    .Some(MetricOut {
+        name: child.name.clone(),
+        expression: Expr { kind: "agg", name, children: [field_ref(table, child.name)] },
+        entity: table.clone(),
+        data_type: declared_type(child),
+        format_string: text_value(""),
+        description: text_value(""),
+        hidden: false,
+    })
+}
+
+priv fn compile_entity(
+    request: Request,
+    node: AstNode,
+    names: Names,
+    expressions: std.BTreeMap<u64, Option<Expr>>,
+    mut metrics: Vec<MetricOut>,
+    mut notes: Vec<str>,
+    mut work: Work,
+) -> EntityOut fails { Fail } {
+    if node.name.is_empty() { fail value_error("Entity.name is required") }
+    let local_fields = std.BTreeMap.new<str, str>()
+    let owner_types = std.BTreeMap.new<str, str>()
+    for index in node.children {
+        let child: view AstNode = request.nodes[index]
+        if !is_column(child) { continue }
+        local_fields.insert(casefold(request.tables, child.name)?, child.name.clone())
+        if !owner_types.contains(child.name) { owner_types.insert(child.name.clone(), declared_type(child)) }
+    }
+    let fields: Vec<FieldOut> = []
+    let grain_fields: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for index in node.children {
+        tick(mut work)?
+        let child: view AstNode = request.nodes[index]
+        if (child.kind == "field" || child.kind == "calculation") && is_column(child) {
+            if !seen.insert(child.name.clone()) { continue }
+            if child.name.is_empty() { fail value_error("Field.name is required") }
+            let expression: Option<Expr> = .None
+            if child.origin_tag == "calculated_column" {
+                let lowered = expressions.get_cloned(index) ?? .None
+                expression = .Some(calculated_column(
+                    node.name, child, lowered, local_fields, owner_types, request.tables, mut notes, mut work,
+                )?)
+            }
+            let is_key = attr_truthy(child, "is_key")
+            if is_key { grain_fields.push(child.name.clone()) }
+            match move implicit_metric(node.name, child, names.measures, request.tables)? {
+                .Some(metric) => metrics.push(move metric),
+                .None => {}
+            }
+            let source_column = text_value(child.name)
+            if child.attrs.get_view("source_column") is .Some(given) { source_column = given.to_owned() }
+            fields.push(FieldOut {
+                name: child.name.clone(),
+                data_type: declared_type(child),
+                is_key,
+                hidden: attr_truthy(child, "is_hidden"),
+                source_column,
+                expression,
+            })
+        } else if child.kind == "calculation" && is_model_measure(child) {
+            if child.name.is_empty() { fail value_error("Metric.name is required") }
+            metrics.push(build_metric(child, node.name, expressions.get_cloned(index) ?? .None, request.tables, mut notes))
+        }
+    }
+    reject_cycles(fields, request.tables, mut work)?
+    EntityOut { name: node.name.clone(), fields, grain_fields, description: attr_or_empty(node, "description") }
+}
+
+priv fn partition_expression(request: Request, table: Option<u64>) -> str fails { Fail } {
+    let .Some(index) = table else { return "" }
+    for child_index in request.nodes[index].children {
+        let child: view AstNode = request.nodes[child_index]
+        if child.origin_tag != "partition" { continue }
+        if casefold(request.tables, attr_py_str(child, "source_kind")?)? != "calculated" { continue }
+        let .Some(source) = child.attrs.get_view("source_expression") else { continue }
+        if source.is_null() { continue }
+        let text = py_str(source)?
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+priv fn is_open_type(data_type: str) -> bool { data_type == "unknown" || data_type == "variant" }
+
+priv fn infer_entity_types(
+    mut entity: EntityOut,
+    aliases: Aliases,
+    mut known: std.BTreeMap<(str, str), str>,
+    tables: Tables,
+    mut notes: Vec<str>,
+) -> bool fails { Fail } {
+    let changed = false
+    for i in 0..entity.fields.len() {
+        if !is_open_type(entity.fields[i].data_type) { continue }
+        let inferred: Option<str> = .None
+        let provenance = ""
+        if entity.fields[i].source_column.as_str() is .Some(source) {
+            if column_reference(source) is .Some(reference) {
+                inferred = lookup_field_type(known, reference, tables)?
+                provenance = "sourceColumn ${repr(tables, source)}"
+            }
+        }
+        if inferred.is_none() {
+            if aliases.by_name.get_view(entity.fields[i].name) is .Some(alias) {
+                inferred = infer_value_type(alias, known, aliases.source, tables)?
+                provenance = "calculated-table alias ${repr(tables, alias)}"
+            }
+        }
+        let .Some(data_type) = inferred else { continue }
+        known.insert((entity.name.clone(), entity.fields[i].name.clone()), data_type.clone())
+        notes.push("calculated table ${repr(tables, entity.name)} field ${repr(tables, entity.fields[i].name)}: inferred $data_type from $provenance")
+        entity.fields[i].data_type = move data_type
+        changed = true
+    }
+    changed
+}
+
+priv fn infer_types(request: Request, mut entities: Vec<EntityOut>, mut notes: Vec<str>, mut work: Work) fails { Fail } {
+    let known = std.BTreeMap.new<(str, str), str>()
+    for entity in entities {
+        for field in entity.fields {
+            if !is_open_type(field.data_type) {
+                known.insert((entity.name.clone(), field.name.clone()), field.data_type.clone())
+            }
+        }
+    }
+    let tables = std.BTreeMap.new<str, u64>()
+    for index in request.walk_order {
+        if request.nodes[index].kind == "datasource" && request.nodes[index].origin_tag == "table" {
+            tables.insert(request.nodes[index].name.clone(), index)
+        }
+    }
+    for _ in 0..std.num.max(entities.len(), 1) {
+        tick(mut work)?
+        let changed = false
+        for i in 0..entities.len() {
+            let source = partition_expression(request, tables.get_cloned(entities[i].name))?
+            if infer_entity_types(mut entities[i], calculated_table_aliases(source), mut known, request.tables, mut notes)? {
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+
+priv fn standalone_metrics(
+    request: Request,
+    expressions: std.BTreeMap<u64, Option<Expr>>,
+    mut metrics: Vec<MetricOut>,
+    mut notes: Vec<str>,
+    mut work: Work,
+) fails { Fail } {
+    let owned = std.BTreeSet.new<str>()
+    for metric in metrics { owned.insert(metric.name.clone()) }
+    for index in request.walk_order {
+        tick(mut work)?
+        let node: view AstNode = request.nodes[index]
+        if node.kind != "calculation" || !is_model_measure(node) || owned.contains(node.name) { continue }
+        if node.name.is_empty() { fail value_error("Metric.name is required") }
+        metrics.push(build_metric(node, "", expressions.get_cloned(index) ?? .None, request.tables, mut notes))
+    }
+}
+
+priv fn unique_metrics(move metrics: Vec<MetricOut>) -> Vec<MetricOut> {
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<MetricOut> = []
+    for metric in move metrics {
+        if seen.insert(metric.name.clone()) { out.push(move metric) }
+    }
+    out
+}
+
+priv fn check_unique(label: str, names: Vec<str>, tables: Tables) fails { Fail } {
+    let seen = std.BTreeSet.new<str>()
+    for name in names {
+        if !seen.insert(name.clone()) { fail value_error("duplicate $label name: ${repr(tables, name)}") }
+    }
+}
+
+priv fn compile(request: Request, mut notes: Vec<str>, mut work: Work) -> Model fails { Fail } {
+    let names = collect_names(request, mut work)?
+    collect_columns(request, mut names, mut work)?
+    let expressions = resolve_expressions(request, names, mut work)?
+    let entities: Vec<EntityOut> = []
+    let metrics: Vec<MetricOut> = []
+    for index in request.walk_order {
+        tick(mut work)?
+        if !is_model_table(request.nodes[index]) { continue }
+        entities.push(compile_entity(request, request.nodes[index], names, expressions, mut metrics, mut notes, mut work)?)
+    }
+    infer_types(request, mut entities, mut notes, mut work)?
+    standalone_metrics(request, expressions, mut metrics, mut notes, mut work)?
+    metrics = unique_metrics(move metrics)
+    let relationships = compile_relationships(request, names.entities, mut notes, mut work)?
+    let parameters = compile_parameters(request, mut notes, mut work)?
+    check_unique("entity", [entity.name.clone() for entity in entities], request.tables)?
+    check_unique("metric", [metric.name.clone() for metric in metrics], request.tables)?
+    check_unique("parameter", [parameter.name.clone() for parameter in parameters], request.tables)?
+    check_unique("relationship", [relationship.name.clone() for relationship in relationships], request.tables)?
+    Model { entities, relationships, metrics, parameters }
+}

@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App, interactionIRFromPlan } from './app';
 import { InteractionEngine } from './interactions';
 import { fetchRuntime } from './runtime/client';
-import { deriveBookmarkScopeKey, saveScopedBookmarks } from './report';
+import { deriveBookmarkScopeKey } from './report';
+import { saveScopedBookmarks } from './report/bookmarks';
 import type { RuntimeFetch, RuntimePayload } from './runtime/client';
 import { RENDER_PLAN_SCHEMA_VERSION } from './runtime/types';
 import type { VisualSpec } from './runtime/types';
@@ -265,6 +266,20 @@ describe('report interactions', () => {
     render(<App initialPayload={payload} authToken="fixture-token" />);
     expect(screen.getByRole('button', { name: 'Marcadores personales' }).textContent).toContain('Marcadores (0)');
     window.localStorage.removeItem(scope);
+  });
+});
+
+describe('plan styles', () => {
+  it('keeps every style of a visual when the plan is read', async () => {
+    const payload = filterFixture();
+    const styles = {
+      connect_by: 'field:Year', horizontal: true, role_aggregations: { 'measure:Total': 'sum' }, second_axis: { end: 1.5, show: true, start: 0 },
+      selection_mode: 'multi', slicer_style: 'buttons', stacked: true,
+    };
+    const [first, ...others] = payload.plan.visuals;
+    const plan = { ...payload.plan, visuals: [{ ...first, ...styles }, ...others] };
+    const read = await fetchRuntime({ endpoint: 'https://api.example.test/runtime', fetchImpl: async () => response({ ...payload, plan }) });
+    expect(read.plan.visuals[0]).toMatchObject(styles);
   });
 });
 

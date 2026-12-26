@@ -1,0 +1,170 @@
+namespace dv.dax_oracle
+
+priv const PROTOCOL: str = "dataviz.dax_oracle.v1"
+priv struct Unevaluable { reason: str }
+priv fn blocked(reason: str) -> Unevaluable { Unevaluable { reason: reason.clone() } }
+
+priv fn escaped(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 160) || c == 173 || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f)
+        || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb)
+}
+
+priv fn quoted(s: str) -> str {
+    let quote = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in s.chars() {
+        let text = ""
+        if std.text.Char.check(c) is .Some(ch) { text.push_char(ch) }
+        if text == quote || c == '\\' { out.push("\\") }
+        if escaped(c) {
+            let encoded = dv.pycompat.repr(text)
+            out.push(encoded[1..encoded.len() - 1])
+        } else { out.push(text) }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn kind_reason(kind: str) -> str {
+    match kind {
+        "field_ref" => "referencia a campo sin datos o fixtures para evaluarla",
+        "agg" => "agregación dependiente de datos sin fixtures",
+        "measure_ref" => "depende del valor de otra medida",
+        "parameter_ref" => "depende de un parámetro",
+        _ => "expresión no constante: kind=${quoted(kind)}",
+    }
+}
+
+priv fn finite(n: f64) -> f64 fails { Rejected } {
+    if !n.is_finite() { fail reject("nonfinite_result") }
+    n
+}
+
+priv fn literal(value: Scalar) -> f64 fails { Rejected, Unevaluable } {
+    match value {
+        .Int(s) => {
+            let n = std.num.parse_f64(s) catch { std.Malformed { .. } => fail reject("invalid_int_scalar") }
+            finite(n)?
+        }
+        .Float(n) => finite(n)?,
+        .Nonfinite(_) => fail reject("nonfinite_result"),
+        .Null => fail blocked("constante no numérica: None"),
+        .Bool(flag) => fail blocked(if flag { "constante no numérica: True" } else { "constante no numérica: False" }),
+        .Str(s) => fail blocked("constante no numérica: ${quoted(s)}"),
+    }
+}
+
+priv fn fold(expr: Expr, mut work: Work) -> f64 fails { Rejected, Unevaluable } {
+    work.tick()?
+    match expr.kind {
+        "literal" => literal(expr.value)?,
+        "unary" => {
+            if expr.children.len() != 1 { fail reject("invalid_expression_node") }
+            let n = fold(expr.children[0], mut work)?
+            work.tick()?
+            if expr.op != "neg" { fail blocked("operador unario no aritmético: ${quoted(expr.op)}") }
+            finite(-n)?
+        }
+        "binary" => {
+            if expr.children.len() != 2 { fail reject("invalid_expression_node") }
+            let left = fold(expr.children[0], mut work)?
+            work.tick()?
+            let right = fold(expr.children[1], mut work)?
+            work.tick()?
+            let result = match expr.op {
+                "add" => left + right,
+                "sub" => left - right,
+                "mul" => left * right,
+                "div" if right == 0.0 => fail blocked("división por cero en expresión constante"),
+                "div" => left / right,
+                _ => fail blocked("operador binario no aritmético: ${quoted(expr.op)}"),
+            }
+            finite(result)?
+        }
+        _ => fail blocked(kind_reason(expr.kind)),
+    }
+}
+
+priv fn oracle(id: str, measure: str, expressions: std.BTreeMap<str, u64>, metrics: Vec<(str, Expr)>, mut work: Work) -> std.json.Value fails { Rejected } {
+    let reason: std.json.Value = .Null
+    let result = if expressions.get_cloned(measure) is .Some(index) {
+        try { std.json.Value.from_f64(fold(metrics[index].1, mut work)?) } catch {
+            Unevaluable { reason: text } => {
+                reason = std.json.Value.Str(text.clone())
+                std.json.Value.Null
+            }
+            _ => ?,
+        }
+    } else {
+        reason = std.json.Value.Str("medida no declarada en la IR semántica")
+        std.json.Value.Null
+    }
+    let out = std.json.object()
+    out.push("visual_id", .Str(id.clone()))
+    out.push("measure", .Str(measure.clone()))
+    out.push("expected_value", result)
+    out.push("tolerance", std.json.Value.from_f64(0.001))
+    out.push("status", .Str(if result.is_null() { "not_evaluable" } else { "expected" }))
+    out.push("reason", reason)
+    out.finish()
+}
+
+priv fn execute(input: [u8], mut work: Work) -> std.json.Value fails { Rejected } {
+    let root = parse(input, 25165824)?
+    if root.len() != 3 { fail reject("invalid_request_shape") }
+    if (expect_str(root, "protocol") ?? "") != PROTOCOL { fail reject("protocol_mismatch") }
+    let raw_visuals = array(root, "visuals", "invalid_visuals")?
+    let raw_metrics = array(root, "metrics", "invalid_metrics")?
+    let visuals: Vec<(str, str)> = []
+    let metrics: Vec<(str, Expr)> = []
+    for i in 0..raw_visuals.len() {
+        work.tick()?
+        let v = item(raw_visuals, i)?
+        if !v.is_object() || v.len() != 2 { fail reject("invalid_visual") }
+        let name = expect_str(v, "name")?
+        let bindings = roles(field(v, "data_roles", "invalid_visual")?, mut work)?
+        let reference = ""
+        for binding in bindings { if binding.0 == "value" { reference = binding.1.clone() } }
+        visuals.push((name, reference))
+    }
+    for i in 0..raw_metrics.len() {
+        work.tick()?
+        let metric = item(raw_metrics, i)?
+        if !metric.is_object() || metric.len() != 2 { fail reject("invalid_metric") }
+        let name = expect_str(metric, "name")?
+        let expr = expression(field(metric, "expression", "invalid_metric")?, false, 1, mut work)?
+        metrics.push((name, expr))
+    }
+    let index = std.BTreeMap.new<str, u64>()
+    for i in 0..metrics.len() {
+        work.tick()?
+        index.insert(metrics[i].0.clone(), i)
+    }
+    let out = std.buf.new<std.json.Value>()
+    for visual in visuals {
+        work.tick()?
+        if visual.1.starts_with("measure:") {
+            out.push(oracle(visual.0, visual.1[8..], index, metrics, mut work)?)
+        }
+    }
+    .List(out)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let work = budget(10000000)
+    let out = std.json.object()
+    out.push("protocol", .Str(PROTOCOL.clone()))
+    let result = try execute(input, mut work)
+    match result {
+        .Ok(items) => {
+            out.push("status", .Str("ok"))
+            out.push("oracles", items)
+        }
+        .Err(Rejected { reason }) => {
+            out.push("status", .Str("rejected"))
+            out.push("reason", .Str(reason.clone()))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), 16777216)
+}

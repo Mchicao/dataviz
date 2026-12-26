@@ -1,0 +1,400 @@
+namespace dv.store_authoring
+
+pub const PUBLICATION_REVIEW_VERSION: i64 = 2
+pub const PUBLICATION_DATA_EVIDENCE_VERSION: i64 = 1
+
+priv const MANAGED: str = "managed"
+
+@derive(Copy, Eq)
+pub enum PublicationKind {
+    Publish
+    Rollback
+}
+
+pub fn PublicationKind.text(kind: PublicationKind) -> str {
+    match kind {
+        .Publish => "publish"
+        .Rollback => "rollback"
+    }
+}
+
+pub fn PublicationKind.parse(value: str) -> Option<PublicationKind> {
+    match value {
+        "publish" => .Some(.Publish)
+        "rollback" => .Some(.Rollback)
+        _ => .None
+    }
+}
+
+impl sql.FromVal for PublicationKind {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(name) = v.as_str() else { fail sql.Error.Decode }
+        PublicationKind.parse(name) ?? fail sql.Error.Decode
+    }
+}
+
+impl sql.ToVal for PublicationKind {
+    fn to_val(x: Self) -> sql.Val fails { sql.Error } { sql.text(x.text()) }
+}
+
+pub struct PublicationSnapshot {
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: str
+    pub target_version: i64
+    pub checksum: str
+    pub diff_payload: std.json.Value
+}
+
+@derive(sql.Row)
+pub struct PublicationCandidate {
+    pub id: str
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: str
+    pub target_version: i64
+    pub expected_published_version: Option<i64>
+    pub kind: PublicationKind
+    pub target_checksum: str
+    pub diff_sha256: str
+    pub requested_by: str
+    pub requested_at: dv.service_core.Moment
+}
+
+@derive(sql.Row)
+pub struct ApprovalRecord {
+    pub id: str
+    pub candidate_id: str
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: str
+    pub target_version: i64
+    pub kind: PublicationKind
+    pub target_checksum: str
+    pub diff_sha256: str
+    pub approved_by: str
+    pub approved_at: dv.service_core.Moment
+}
+
+@derive(sql.Row)
+pub struct PublicationRecord {
+    pub id: str
+    pub candidate_id: str
+    pub approval_id: str
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: str
+    pub previous_version: Option<i64>
+    pub target_version: i64
+    pub kind: PublicationKind
+    pub target_checksum: str
+    pub diff_sha256: str
+    pub approved_by: str
+    pub approved_at: dv.service_core.Moment
+    pub published_by: str
+    pub published_at: dv.service_core.Moment
+}
+
+priv struct BoundSource {
+    datasource: str
+    manifest_sha256: str
+    dataset_name: str
+    manifest: Option<std.json.Value>
+    logical_content_sha256: Option<str>
+    total_rows: Option<i64>
+}
+
+pub struct PublicationSide {
+    pub version: i64
+    pub ir: std.json.Value
+    pub data: std.json.Value
+}
+
+priv fn put_text(mut out: dv.semantic_authoring.Record, key: str, content: str) { out.put(key, dv.semantic_authoring.string(content)) }
+
+pub fn PublicationSnapshot.to_value(snapshot: PublicationSnapshot) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "tenant_id", snapshot.tenant_id)
+    put_text(mut out, "organization_id", snapshot.organization_id)
+    put_text(mut out, "project_id", snapshot.project_id)
+    out.put("target_version", whole(snapshot.target_version))
+    put_text(mut out, "checksum", snapshot.checksum)
+    out.put("diff_payload", snapshot.diff_payload.clone())
+    out.finish()
+}
+
+pub fn PublicationCandidate.to_value(candidate: PublicationCandidate) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "id", candidate.id)
+    put_text(mut out, "tenant_id", candidate.tenant_id)
+    put_text(mut out, "organization_id", candidate.organization_id)
+    put_text(mut out, "project_id", candidate.project_id)
+    out.put("target_version", whole(candidate.target_version))
+    out.put("expected_published_version", optional_whole(candidate.expected_published_version))
+    put_text(mut out, "kind", candidate.kind.text())
+    put_text(mut out, "target_checksum", candidate.target_checksum)
+    put_text(mut out, "diff_sha256", candidate.diff_sha256)
+    put_text(mut out, "requested_by", candidate.requested_by)
+    out.put("requested_at", moment_value(candidate.requested_at))
+    out.finish()
+}
+
+pub fn ApprovalRecord.to_value(approval: ApprovalRecord) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "id", approval.id)
+    put_text(mut out, "candidate_id", approval.candidate_id)
+    put_text(mut out, "tenant_id", approval.tenant_id)
+    put_text(mut out, "organization_id", approval.organization_id)
+    put_text(mut out, "project_id", approval.project_id)
+    out.put("target_version", whole(approval.target_version))
+    put_text(mut out, "kind", approval.kind.text())
+    put_text(mut out, "target_checksum", approval.target_checksum)
+    put_text(mut out, "diff_sha256", approval.diff_sha256)
+    put_text(mut out, "approved_by", approval.approved_by)
+    out.put("approved_at", moment_value(approval.approved_at))
+    out.finish()
+}
+
+pub fn PublicationRecord.to_value(record: PublicationRecord) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "id", record.id)
+    put_text(mut out, "candidate_id", record.candidate_id)
+    put_text(mut out, "approval_id", record.approval_id)
+    put_text(mut out, "tenant_id", record.tenant_id)
+    put_text(mut out, "organization_id", record.organization_id)
+    put_text(mut out, "project_id", record.project_id)
+    out.put("previous_version", optional_whole(record.previous_version))
+    out.put("target_version", whole(record.target_version))
+    put_text(mut out, "kind", record.kind.text())
+    put_text(mut out, "target_checksum", record.target_checksum)
+    put_text(mut out, "diff_sha256", record.diff_sha256)
+    put_text(mut out, "approved_by", record.approved_by)
+    out.put("approved_at", moment_value(record.approved_at))
+    put_text(mut out, "published_by", record.published_by)
+    out.put("published_at", moment_value(record.published_at))
+    out.finish()
+}
+
+priv fn identifier(value: str) -> str fails { dv.service_core.ServiceError } {
+    let trimmed = dv.pycompat.strip(value)
+    if trimmed.is_empty() { fail dv.service_core.ServiceError.bad_request("identifier must not be empty") }
+    trimmed
+}
+
+priv fn checked_digest(value: str, field_name: str) -> str fails { dv.service_core.ServiceError } {
+    let normalized = dv.pycompat.lower(dv.pycompat.strip(value))
+    if !dv.store_platform.is_sha256(normalized) {
+        fail dv.service_core.ServiceError.bad_request("$field_name must be a lowercase SHA-256 hex digest")
+    }
+    normalized
+}
+
+priv fn positive_version(value: i64) -> i64 fails { dv.service_core.ServiceError } {
+    if value < 1 { fail dv.service_core.ServiceError.bad_request("publication versions must be greater than or equal to 1") }
+    value
+}
+
+pub fn PublicationCandidate.validated(candidate: PublicationCandidate) -> PublicationCandidate fails { dv.service_core.ServiceError } {
+    let id = identifier(candidate.id)?
+    let tenant_id = identifier(candidate.tenant_id)?
+    let organization_id = identifier(candidate.organization_id)?
+    let project_id = identifier(candidate.project_id)?
+    let target_version = positive_version(candidate.target_version)?
+    if candidate.expected_published_version is .Some(expected) { let _ = positive_version(expected)? }
+    PublicationCandidate {
+        id,
+        tenant_id,
+        organization_id,
+        project_id,
+        target_version,
+        expected_published_version: candidate.expected_published_version,
+        kind: candidate.kind,
+        target_checksum: checked_digest(candidate.target_checksum, "target_checksum")?,
+        diff_sha256: checked_digest(candidate.diff_sha256, "diff_sha256")?,
+        requested_by: identifier(candidate.requested_by)?,
+        requested_at: candidate.requested_at,
+    }
+}
+
+priv fn same_identity(left: PublicationCandidate, right: PublicationCandidate) -> bool {
+    left.tenant_id == right.tenant_id
+        && left.organization_id == right.organization_id
+        && left.project_id == right.project_id
+        && left.target_version == right.target_version
+        && left.expected_published_version == right.expected_published_version
+        && left.kind == right.kind
+        && left.target_checksum == right.target_checksum
+        && left.diff_sha256 == right.diff_sha256
+        && left.requested_by == right.requested_by
+}
+
+priv fn validated_snapshot(snapshot: PublicationSnapshot) -> PublicationSnapshot fails { dv.service_core.ServiceError } {
+    PublicationSnapshot {
+        tenant_id: identifier(snapshot.tenant_id)?,
+        organization_id: identifier(snapshot.organization_id)?,
+        project_id: identifier(snapshot.project_id)?,
+        target_version: positive_version(snapshot.target_version)?,
+        checksum: checked_digest(snapshot.checksum, "checksum")?,
+        diff_payload: snapshot.diff_payload.clone(),
+    }
+}
+
+pub fn publication_diff_sha256(diff_payload: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    dv.store_platform.canonical_sha256(diff_payload) catch {
+        _ => fail dv.service_core.ServiceError.bad_request("publication diff must be finite JSON data"),
+    }
+}
+
+priv fn managed_source(tenant_id: str, source: BoundSource) -> Option<std.json.Value> {
+    let .Some(raw) = source.manifest else { return .None }
+    let parsed = (try dv.store_platform.DatasetManifest.from_value(raw)).ok()
+    let .Some(manifest) = parsed else { return .None }
+    let digest = (try manifest.sha256()).ok() ?? ""
+    if manifest.tenant_id != tenant_id
+        || manifest.datasource != source.datasource
+        || digest != source.manifest_sha256
+        || source.logical_content_sha256 != .Some(manifest.logical_content_sha256.clone())
+        || source.total_rows != .Some(manifest.total_rows)
+        || source.dataset_name.is_empty() {
+        return .None
+    }
+    let schema = dv.semantic_authoring.member(manifest.to_value(), "schema")
+    let schema_sha256 = (try dv.store_platform.canonical_sha256(schema)).ok()
+    let .Some(schema_digest) = schema_sha256 else { return .None }
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "datasource", source.datasource)
+    put_text(mut out, "dataset_name", source.dataset_name)
+    put_text(mut out, "manifest_sha256", source.manifest_sha256)
+    put_text(mut out, "logical_content_sha256", manifest.logical_content_sha256)
+    out.put("total_rows", whole(manifest.total_rows))
+    put_text(mut out, "schema_sha256", schema_digest)
+    .Some(out.finish())
+}
+
+priv fn evidence_value(status: str, immutable: bool, binding: std.json.Value, sources: std.json.Value) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("evidence_version", whole(PUBLICATION_DATA_EVIDENCE_VERSION))
+    put_text(mut out, "status", status)
+    out.put("immutable", boolean(immutable))
+    out.put("dataset_binding_sha256", binding.clone())
+    out.put("sources", sources.clone())
+    out.finish()
+}
+
+priv fn managed_sources(tenant_id: str, sources: [BoundSource]) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..sources.len() {
+        if i > 0 && sources[i - 1].datasource == sources[i].datasource { return .None }
+        let .Some(evidence) = managed_source(tenant_id, sources[i]) else { return .None }
+        out.push(evidence.clone())
+    }
+    .Some(out)
+}
+
+priv fn source_identity(source: BoundSource) -> std.json.Value {
+    let parts: Vec<str> = [source.datasource.clone(), source.manifest_sha256.clone(), source.dataset_name.clone()]
+    text_values(parts)
+}
+
+priv fn publication_data_evidence(
+    tenant_id: str,
+    dataset_binding_sha256: Option<str>,
+    has_legacy_data: bool,
+    sources: [BoundSource],
+) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(binding) = dataset_binding_sha256 else {
+        if !sources.is_empty() {
+            fail dv.store_platform.publication_conflict("Version data bindings exist without a binding digest.")
+        }
+        return evidence_value(if has_legacy_data { "legacy_unbound" } else { "absent" }, false, .Null, dv.semantic_authoring.list_value([]))
+    }
+    let ordered = sources.to_vec()
+    ordered.sort_by_key(|source: BoundSource| -> str { source.datasource.clone() })
+    let identity: Vec<std.json.Value> = []
+    for source in ordered { identity.push(source_identity(source)) }
+    if dv.store_platform.canonical_sha256(dv.semantic_authoring.list_value(identity))? != binding {
+        fail dv.store_platform.publication_conflict("Version dataset binding digest mismatch.")
+    }
+    let .Some(evidence) = managed_sources(tenant_id, ordered) else {
+        fail dv.store_platform.publication_conflict("Version dataset binding evidence is invalid or inconsistent.")
+    }
+    evidence_value(MANAGED, true, dv.semantic_authoring.string(binding), dv.semantic_authoring.list_value(evidence.clone()))
+}
+
+priv fn sources_by_name(data: std.json.Value) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for source in dv.semantic_authoring.entries(data, "sources", []) {
+        out.insert(dv.semantic_authoring.text(source, "datasource").to_owned(), source.clone())
+    }
+    out
+}
+
+priv fn is_unmanaged(data: std.json.Value) -> bool { dv.semantic_authoring.text(data, "status") != MANAGED }
+
+priv fn data_changes_value(comparison: str, changes: [std.json.Value]) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    put_text(mut out, "comparison", comparison)
+    out.put("sources", dv.semantic_authoring.list_value([change.clone() for change in changes]))
+    out.finish()
+}
+
+priv fn changed_fields(before: std.json.Value, after: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for field in ["dataset_name", "manifest_sha256", "logical_content_sha256", "total_rows", "schema_sha256"] {
+        if !same_member(before, after, field) { out.push(field.clone()) }
+    }
+    out
+}
+
+priv fn publication_data_changes(base: Option<std.json.Value>, target: std.json.Value) -> std.json.Value {
+    if is_unmanaged(target) || (base is .Some(data) && is_unmanaged(data)) { return data_changes_value("unverifiable", []) }
+    let before = match base {
+        .Some(data) => sources_by_name(data),
+        .None => std.BTreeMap.new<str, std.json.Value>(),
+    }
+    let after = sources_by_name(target)
+    let names = before.keys_cloned()
+    for name in after.keys_cloned() { names.push(name.clone()) }
+    let changes: Vec<std.json.Value> = []
+    for name in dv.store_platform.sorted_unique(names) {
+        let fields: Vec<str> = []
+        let change = "added"
+        if before.get_cloned(name) is .Some(old) {
+            if after.get_cloned(name) is .Some(new) {
+                fields = changed_fields(old, new)
+                change = if fields.is_empty() { "unchanged" } else { "modified" }
+            } else {
+                change = "removed"
+            }
+        }
+        let out = dv.semantic_authoring.Record.new()
+        put_text(mut out, "datasource", name)
+        put_text(mut out, "change", change)
+        out.put("changed_fields", text_values(fields))
+        changes.push(out.finish())
+    }
+    data_changes_value(if base.is_none() { "initial" } else { "verified" }, changes)
+}
+
+priv fn side_value(side: PublicationSide) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("version", whole(side.version))
+    out.put("ir", side.ir.clone())
+    out.put("data", side.data.clone())
+    out.finish()
+}
+
+pub fn publication_version_diff_payload(base: Option<PublicationSide>, target: PublicationSide) -> std.json.Value {
+    let base_data: Option<std.json.Value> = .None
+    let base_value: std.json.Value = .Null
+    if base is .Some(side) {
+        base_data = .Some(side.data.clone())
+        base_value = side_value(side)
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("review_version", whole(PUBLICATION_REVIEW_VERSION))
+    out.put("base", base_value)
+    out.put("target", side_value(target))
+    out.put("data_changes", publication_data_changes(base_data, target.data))
+    out.finish()
+}

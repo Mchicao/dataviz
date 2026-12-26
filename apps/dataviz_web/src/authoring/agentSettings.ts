@@ -1,3 +1,5 @@
+import { tr } from '../uiText';
+
 export const AGENT_MODELS = ['glm-5.3', 'glm-5.3-flash'] as const;
 export const THINKING_LEVELS = ['low', 'high', 'max'] as const;
 export const CHATBOT_MODELS = ['glm-5.3-flash'] as const;
@@ -16,11 +18,11 @@ export function parseSelection(value: unknown): AgentSelection | null {
 
 export async function loadAgentConfig(endpoint: string, signal: AbortSignal): Promise<AgentConfig> {
   const response = await fetch(`${endpoint}/config`, { signal });
-  if (!response.ok) {throw new Error('El servicio de IA no está disponible. Inicia el servidor del asistente.');}
+  if (!response.ok) {throw new Error(tr('El servicio de IA no está disponible. Inicia el servidor del asistente.', 'The AI service is not available. Start the assistant server.'));}
   const body: unknown = await response.json();
   if (typeof body !== 'object' || body === null || !('default_model' in body) || !('default_thinking' in body)
-    || !('configured' in body) || typeof body.configured !== 'boolean') {throw new Error('La configuración del asistente no es válida.');}
+    || !('configured' in body) || typeof body.configured !== 'boolean') {throw new Error(tr('La configuración del asistente no es válida.', 'The assistant configuration is not valid.'));}
   const defaults = parseSelection({ model: body.default_model, thinking: body.default_thinking });
-  if (!defaults) {throw new Error('La selección del asistente no es válida.');}
+  if (!defaults) {throw new Error(tr('La selección del asistente no es válida.', 'The assistant selection is not valid.'));}
   return { configured: body.configured, default_model: defaults.model, default_thinking: defaults.thinking };
 }

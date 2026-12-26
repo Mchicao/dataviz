@@ -1,0 +1,155 @@
+namespace dv.service_insight
+
+priv fn invalid_input(code: str, message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 400, code) }
+
+pub layer AnalysisService.Live(settings: AnalysisSettings): dv.service_http.AnalysisService
+    needs { Authorization, AuthoringStore, AnalysisRecords, SourceObserver, std.sys.Clock, std.sys.Random } {
+    fn wired() -> bool { true }
+    fn run(principal: dv.service_core.Principal, project: str, specification: std.json.Value, version: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let query = QuerySpec.from_value(specification)?
+        run_analysis(settings, principal, project, query, AnalysisSource { version_id: version.clone() })?.to_value()
+    }
+    fn replay(principal: dv.service_core.Principal, project: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        replay_analysis(settings, principal, project, snapshot_id)?.to_value()
+    }
+    fn get_snapshot(principal: dv.service_core.Principal, project: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        get_analysis(settings, principal, project, snapshot_id)?.to_value()
+    }
+    fn authorize(principal: dv.service_core.Principal, project: str) -> dv.service_http.ResourceRef fails { dv.service_core.ServiceError } {
+        authorize_analysis(principal, project, .None)?
+    }
+    fn validate_snapshot(principal: dv.service_core.Principal, snapshot: std.json.Value) fails { dv.service_core.ServiceError } {
+        let parsed = snapshot_from(snapshot) catch { _ => fail bad_request("Invalid analysis snapshot.") }
+        validate_analysis(settings, principal, parsed)?
+    }
+}
+
+pub layer NativeAnalysisAgent.Live(settings: AgentSettings): dv.service_http.NativeAnalysisAgent
+    needs {
+        Authorization, AuthoringStore, AnalysisRecords, SourceObserver, AnalysisProvider, KnowledgeContext, DocumentContext, DashboardProposer, std.sys.Clock,
+        std.sys.Random
+    } {
+    fn wired() -> bool { true }
+    fn answer(principal: dv.service_core.Principal, project: str, question: str, version: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        answer_question(settings, principal, project, question, version)?
+    }
+}
+
+pub layer EnterpriseKnowledgeService.Live: dv.service_http.EnterpriseKnowledgeService needs { Authorization, DocumentRecords, std.sys.Clock } {
+    fn wired() -> bool { true }
+    fn search_passages(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, search: dv.service_http.Search) -> std.json.Value fails { dv.service_core.ServiceError } {
+        search_passages(principal, resource, search)?
+    }
+    fn index_private(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, document: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let input = private_input_from(document) catch { _ => fail invalid_input("INVALID_KNOWLEDGE_DOCUMENT", "Invalid private document.") }
+        index_private(principal, resource, input)?
+    }
+    fn revoke_source(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, source_id: str) fails { dv.service_core.ServiceError } {
+        revoke_source(principal, resource, source_id)?
+    }
+    fn get_document_window(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, window: dv.service_http.DocumentWindow) -> std.json.Value fails { dv.service_core.ServiceError } {
+        get_document_window(principal, resource, window)?
+    }
+}
+
+priv fn page_number(value: i64, field: str) -> u64 fails { dv.service_core.ServiceError } {
+    if value < 0 { fail invalid_input("INVALID_PAGINATION", "Invalid $field.") }
+    value.cast_unsigned()
+}
+
+pub layer KnowledgeReadService.Live: dv.service_http.KnowledgeReadService needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } {
+    fn wired() -> bool { true }
+    fn list_assets(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, kind: Option<str>, limit: i64, offset: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let asked = AssetQuery { limit: 0, offset: 0 }
+        if kind is .Some(raw) { asked.asset_kind = .Some(AssetKind.parse(raw) ?? fail invalid_input("INVALID_ASSET_KIND", "Invalid asset_kind.")) }
+        asked.limit = page_number(limit, "limit")?
+        asked.offset = page_number(offset, "offset")?
+        list_knowledge_assets(principal, resource, asked, resource.project_id)?
+    }
+    fn get_asset(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, asset_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        get_knowledge_asset(principal, resource, asset_id, resource.project_id)?
+    }
+    fn get_metric(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, metric_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        get_knowledge_metric(principal, resource, metric_id, resource.project_id)?
+    }
+}
+
+priv fn invalid_schedule(message: str) -> dv.service_core.ServiceError { invalid_input("INVALID_REFRESH_SCHEDULE", message) }
+
+priv fn schedule_request(project: str, payload: std.json.Value) -> SaveRefreshSchedule fails { dv.service_core.ServiceError } {
+    if !payload.is_object() { fail invalid_schedule("Expected a JSON object.") }
+    let version_id = text_at(payload, "version_id") ?? fail invalid_schedule("Invalid version_id.")
+    let source_id = text_at(payload, "source_id") ?? fail invalid_schedule("Invalid source_id.")
+    let interval = exact_count(member(payload, "interval_seconds")) ?? fail invalid_schedule("Invalid interval_seconds.")
+    if interval > 2147483647 { fail invalid_schedule("Invalid interval_seconds.") }
+    let enabled = true
+    if has(payload, "enabled") { enabled = member(payload, "enabled").as_bool() ?? fail invalid_schedule("Invalid enabled.") }
+    let next_due_at: Option<Instant> = .None
+    let due = member(payload, "next_due_at")
+    if !due.is_null() {
+        let text = due.as_str_view() ?? fail invalid_schedule("Invalid next_due_at.")
+        next_due_at = .Some(Instant.parse(text) ?? fail invalid_schedule("Invalid next_due_at."))
+    }
+    SaveRefreshSchedule { project_id: project.clone(), version_id, source_id, interval_seconds: interval.cast_signed(), next_due_at, enabled }
+}
+
+pub layer RefreshScheduleDirectory.Postgres(pool: sql.pg.Pool): dv.service_http.RefreshScheduleDirectory
+    needs { Authorization, VersionAuthority, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn wired() -> bool { true }
+    fn save(principal: dv.service_core.Principal, project: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let request = schedule_request(project, payload)?
+        provide { sql.pg.Pooled(pool) } { save_refresh_schedule(principal, request)?.to_value() }
+    }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { [schedule.to_value() for schedule in list_refresh_schedules(tenant, project)?] }
+    }
+    fn get(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        let found = provide { sql.pg.Pooled(pool) } { get_refresh_schedule(tenant, schedule)? }
+        if found is .Some(item) { .Some(item.to_value()) } else { .None }
+    }
+}
+
+pub shareable service ProposalReviewStore {
+    fn list_agent_proposals(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError };
+    fn agent_proposal_detail(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn review_agent_proposal(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn reject_agent_proposal(tenant: str, project: str, proposal_id: str, principal_id: str, expected_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError };
+}
+
+priv fn confirmation(decision: std.json.Value, field: str) -> bool fails { dv.service_core.ServiceError } {
+    if !has(decision, field) { return false }
+    member(decision, field).as_bool() ?? fail invalid_input("INVALID_PROPOSAL_DECISION", "Invalid $field.")
+}
+
+priv fn version_value(version: dv.service_core.Version) -> std.json.Value {
+    let out = Record.new()
+    out.put("id", text_value(version.id))
+    out.put("project_id", text_value(version.project_id))
+    out.put("version_number", std.json.Value.from_i64(version.version_number))
+    out.put("checksum", text_value(version.checksum))
+    out.put("is_active", flag_value(version.is_active))
+    out.put("created_at", zulu_value(Instant.of(version.created_at.at)))
+    out.finish()
+}
+
+pub layer ProposalRepository.Reviewed: dv.service_http.ProposalRepository needs { ProposalReviewStore, ProposalApprovals } {
+    fn wired() -> bool { true }
+    fn list_agent_proposals(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { ProposalReviewStore.list_agent_proposals(tenant, project)? }
+    fn agent_proposal_detail(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        ProposalReviewStore.agent_proposal_detail(tenant, project, proposal_id)?
+    }
+    fn review_agent_proposal(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        ProposalReviewStore.review_agent_proposal(tenant, project, proposal_id)?
+    }
+    fn reject_agent_proposal(tenant: str, project: str, proposal_id: str, principal_id: str, expected_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        ProposalReviewStore.reject_agent_proposal(tenant, project, proposal_id, principal_id, expected_sha256)?
+    }
+    fn approve_proposal(principal: dv.service_core.Principal, project: str, proposal_id: str, decision: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if !decision.is_object() { fail invalid_input("INVALID_PROPOSAL_DECISION", "Expected a JSON object.") }
+        let confirm_destructive = confirmation(decision, "confirm_destructive")?
+        let confirm_high_cost = confirmation(decision, "confirm_high_cost")?
+        version_value(approve_proposal(ProposalApproval {
+            tenant_id: principal.tenant_id.clone(), proposal_id: proposal_id.clone(), approver_id: principal.id.clone(), confirm_destructive, confirm_high_cost,
+        })?)
+    }
+}

@@ -1,0 +1,211 @@
+namespace dv.service_identity
+
+priv const PROTOCOL: str = "dataviz.service_identity.v1"
+priv const MAX_REQUEST_BYTES: u64 = 16777216
+priv const MAX_RESPONSE_BYTES: u64 = 16777216
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_STRING: u64 = 16777216
+priv const MAX_ITEMS: u64 = 100000
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items }
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn ok(move result: std.json.ObjectBuilder) -> std.json.Value {
+    let out = envelope("ok")
+    out.push("result", result.finish())
+    out.finish()
+}
+
+priv fn valid() -> std.json.Value {
+    let result = std.json.object()
+    result.push("valid", .Bool { value: true })
+    ok(move result)
+}
+
+priv fn value_error(message: str) -> std.json.Value {
+    let out = envelope("value_error")
+    out.push("error_class", text("ValueError"))
+    out.push("message", text(message))
+    out.finish()
+}
+
+priv fn oidc_token_error(message: str, details: std.json.Value) -> std.json.Value {
+    let out = envelope("oidc_token_error")
+    out.push("error_class", text("OIDCTokenError"))
+    out.push("error_code", text("OIDC_TOKEN_INVALID"))
+    out.push("status_code", std.json.Value.from_u64(401))
+    out.push("message", text(message))
+    out.push("warning", details)
+    out.finish()
+}
+
+priv fn rejection(reason: str) -> std.json.Value {
+    let out = envelope("rejected")
+    out.push("reason", text(reason))
+    out.finish()
+}
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn boolean(request: std.json.Value, key: str) -> bool fails { Rejected } {
+    let .Some(flag) = field(request, key)?.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn integer(request: std.json.Value, key: str) -> i64 fails { Rejected } {
+    let .Some(number) = field(request, key)?.as_i64() else { fail rejected("bad_int_field") }
+    number
+}
+
+priv fn nullable_string(request: std.json.Value, key: str) -> Option<str> fails { Rejected } {
+    let value = field(request, key)?
+    if value.is_null() { return .None }
+    let .Some(found) = value.as_str() else { fail rejected("bad_string_field") }
+    if found.len() > MAX_STRING { fail rejected("string_budget") }
+    .Some(found)
+}
+
+priv fn string_list(request: std.json.Value, key: str) -> Vec<str> fails { Rejected } {
+    let .List { items } = field(request, key)? else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("array_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(found) = items.get(i).as_str() else { fail rejected("bad_array_item") }
+        if found.len() > MAX_STRING { fail rejected("string_budget") }
+        out.push(move found)
+    }
+    out
+}
+
+priv fn object(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let value = field(request, key)?
+    if !value.is_object() { fail rejected("bad_object_field") }
+    value
+}
+
+priv fn answer_verifier(request: std.json.Value) -> std.json.Value fails { Rejected, InvalidConfig } {
+    require_keys(request, ["protocol", "op", "has_jwks", "trusted_audiences", "algorithms"])?
+    let has_jwks = boolean(request, "has_jwks")?
+    let audiences = string_list(request, "trusted_audiences")?
+    validate_verifier_config(has_jwks, audiences, string_list(request, "algorithms")?)?
+    valid()
+}
+
+priv fn answer_boundary(request: std.json.Value) -> std.json.Value fails { Rejected, InvalidConfig } {
+    require_keys(request, ["protocol", "op", "trusted_issuers", "trusted_audiences", "clock_skew_seconds"])?
+    let issuers = string_list(request, "trusted_issuers")?
+    let audiences = string_list(request, "trusted_audiences")?
+    validate_boundary_config(issuers, audiences, integer(request, "clock_skew_seconds")?)?
+    valid()
+}
+
+priv fn answer_select(request: std.json.Value) -> std.json.Value fails { Rejected, TokenError } {
+    require_keys(request, [
+        "protocol", "op", "token_empty", "alg", "kid", "unverified_iss", "unverified_error_type",
+        "allowed_algorithms", "key_ids_by_issuer",
+    ])?
+    let selection = SelectRequest {
+        token_empty: boolean(request, "token_empty")?,
+        error_type: nullable_string(request, "unverified_error_type")?,
+        allowed_algorithms: string_list(request, "allowed_algorithms")?,
+    }
+    let keys = object(request, "key_ids_by_issuer")?
+    let selected = select_jwk(selection, field(request, "alg")?, field(request, "kid")?, field(request, "unverified_iss")?, keys)?
+    let result = std.json.object()
+    result.push("issuer", text(selected.issuer))
+    result.push("key_index", std.json.Value.from_u64(selected.index))
+    ok(move result)
+}
+
+priv fn answer_claims(request: std.json.Value) -> std.json.Value fails { Rejected, InvalidConfig, TokenError } {
+    require_keys(request, [
+        "protocol", "op", "trusted_issuers", "trusted_audiences", "clock_skew_seconds", "now_micros", "claims",
+    ])?
+    let boundary = Boundary {
+        issuers: string_list(request, "trusted_issuers")?,
+        audiences: string_list(request, "trusted_audiences")?,
+        clock_skew_seconds: integer(request, "clock_skew_seconds")?,
+        now_micros: integer(request, "now_micros")?,
+    }
+    let principal = validate_boundary_claims(boundary, object(request, "claims")?)?
+    let result = std.json.object()
+    result.push("id", text(principal.id))
+    result.push("tenant_id", text(principal.tenant_id))
+    result.push("issuer", text(principal.issuer))
+    result.push("audiences", text_list(principal.audiences))
+    result.push("scopes", text_list(principal.scopes))
+    result.push("roles", text_list(principal.roles))
+    result.push("email", match principal.email {
+        .Some(email) => text(email),
+        .None => std.json.Value.Null,
+    })
+    result.push("expires_at_micros", std.json.Value.from_i64(principal.expires_at_micros))
+    ok(move result)
+}
+
+priv fn execute(input: [u8], max_request_bytes: u64) -> std.json.Value fails { Rejected, InvalidConfig, TokenError } {
+    if input.len() > max_request_bytes { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    let protocol = request.get_view("protocol")
+    if !(protocol is .Some(value) && value.as_str() is .Some(found) && found == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(op) = request.get_view("op") else { fail rejected("missing_op") }
+    let .Some(name) = op.as_str() else { fail rejected("missing_op") }
+    match name {
+        "validate_verifier_config" => answer_verifier(request)?,
+        "validate_boundary_config" => answer_boundary(request)?,
+        "select_jwk" => answer_select(request)?,
+        "validate_boundary_claims" => answer_claims(request)?,
+        _ => fail rejected("unsupported_op"),
+    }
+}
+
+pub fn run_with_budgets(input: [u8], max_request_bytes: u64, max_response_bytes: u64) -> std.bytes.Bytes {
+    let response = try { execute(input, max_request_bytes)? } catch {
+        Rejected { reason } => rejection(reason),
+        InvalidConfig { message } => value_error(message),
+        TokenError { message, warning: details } => oidc_token_error(message, details),
+    }
+    dv.json.finish_response(PROTOCOL, response, max_response_bytes)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    run_with_budgets(input, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES)
+}

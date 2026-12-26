@@ -1,0 +1,263 @@
+namespace dv.service_query_planner
+
+priv const PROTOCOL: str = "dataviz.service_query_planner.v1"
+priv const MAX_REQUEST_BYTES: u64 = 16777216
+priv const MAX_RESPONSE_BYTES: u64 = 1048576
+priv const MAX_JSON_DEPTH: u64 = 16
+priv const MAX_JSON_NODES: u64 = 8000000
+priv const MAX_EXPRESSION_NODES: u64 = 1000000
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn envelope(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", .Str { value: PROTOCOL.clone() })
+    out.push("status", .Str { value: status.clone() })
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn string(value: std.json.Value) -> str fails { Rejected } {
+    let .Some(text) = value.as_str() else { fail rejected("bad_string_field") }
+    text
+}
+
+priv fn boolean(value: std.json.Value) -> bool fails { Rejected } {
+    let .Some(flag) = value.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn length(value: std.json.Value) -> u64 fails { Rejected } {
+    if !value.is_array() { fail rejected("bad_array_field") }
+    value.len()
+}
+
+priv fn item(value: std.json.Value, index: u64) -> view std.json.Value from value fails { Rejected } {
+    let .Some(entry) = value.at_view(index) else { fail rejected("bad_array_field") }
+    entry
+}
+
+priv fn tuple(value: std.json.Value, size: u64, reason: str) fails { Rejected } {
+    if length(value)? != size { fail rejected(reason) }
+}
+
+priv fn optional_u64(value: std.json.Value) -> Option<u64> fails { Rejected } {
+    if value.is_null() { return .None }
+    let .Some(number) = value.as_u64() else { fail rejected("bad_integer_field") }
+    .Some(number)
+}
+
+priv fn index(value: std.json.Value, bound: u64) -> u64 fails { Rejected } {
+    let .Some(raw) = value.as_u64() else { fail rejected("bad_node_index") }
+    if raw >= bound { fail rejected("bad_node_index") }
+    raw
+}
+
+priv fn indices(value: std.json.Value, bound: u64) -> Vec<u64> fails { Rejected } {
+    let out: Vec<u64> = []
+    for i in 0..length(value)? { out.push(index(item(value, i)?, bound)?) }
+    out
+}
+
+priv fn string_set(value: std.json.Value) -> std.BTreeMap<str, ()> fails { Rejected } {
+    let out = std.BTreeMap.new<str, ()>()
+    for i in 0..length(value)? {
+        let text = string(item(value, i)?)?
+        if out.contains(text) { fail rejected("duplicate_set_member") }
+        out.insert(move text, ())
+    }
+    out
+}
+
+priv fn read_nodes(value: std.json.Value) -> Vec<Node> fails { Rejected } {
+    let count = length(value)?
+    if count > MAX_EXPRESSION_NODES { fail rejected("expression_node_budget") }
+    let out: Vec<Node> = []
+    for position in 0..count {
+        let entry = item(value, position)?
+        tuple(entry, 4, "bad_node_shape")?
+        out.push(Node {
+            kind: string(item(entry, 0)?)?,
+            name: string(item(entry, 1)?)?,
+            entity: string(item(entry, 2)?)?,
+            children: indices(item(entry, 3)?, position)?,
+        })
+    }
+    out
+}
+
+priv fn read_select(value: std.json.Value, bound: u64) -> Vec<SelectItem> fails { Rejected } {
+    let out: Vec<SelectItem> = []
+    for i in 0..length(value)? {
+        let entry = item(value, i)?
+        tuple(entry, 2, "bad_select_shape")?
+        out.push(SelectItem { alias: string(item(entry, 0)?)?, expression: index(item(entry, 1)?, bound)? })
+    }
+    out
+}
+
+priv fn read_entities(value: std.json.Value) -> Vec<Entity> fails { Rejected } {
+    let out: Vec<Entity> = []
+    for i in 0..length(value)? {
+        let entry = item(value, i)?
+        tuple(entry, 2, "bad_entity_shape")?
+        let source = item(entry, 1)?
+        let fields: Vec<EntityField> = []
+        for j in 0..length(source)? {
+            let pair = item(source, j)?
+            tuple(pair, 2, "bad_field_shape")?
+            fields.push(EntityField { name: string(item(pair, 0)?)?, has_expression: boolean(item(pair, 1)?)? })
+        }
+        out.push(Entity { name: string(item(entry, 0)?)?, fields })
+    }
+    out
+}
+
+priv fn read_metrics(value: std.json.Value, bound: u64) -> Vec<Metric> fails { Rejected } {
+    let out: Vec<Metric> = []
+    for i in 0..length(value)? {
+        let entry = item(value, i)?
+        tuple(entry, 2, "bad_metric_shape")?
+        out.push(Metric { name: string(item(entry, 0)?)?, expression: index(item(entry, 1)?, bound)? })
+    }
+    out
+}
+
+priv fn read_raw_attributes(value: std.json.Value) -> Vec<Vec<str>> fails { Rejected } {
+    let known = raw_attrs()
+    let out: Vec<Vec<str>> = []
+    for i in 0..length(value)? {
+        let entry = item(value, i)?
+        let attributes: Vec<str> = []
+        for j in 0..length(entry)? {
+            let attr = string(item(entry, j)?)?
+            if !known.contains(attr) || attributes.contains(attr) { fail rejected("bad_raw_attribute") }
+            attributes.push(move attr)
+        }
+        out.push(move attributes)
+    }
+    out
+}
+
+priv fn read_policy(value: std.json.Value) -> QueryPolicy fails { Rejected } {
+    if !value.is_object() { fail rejected("bad_policy") }
+    require_keys(value, [
+        "allowed_datasources", "allowed_fields", "denied_fields", "max_limit", "default_limit",
+        "require_non_empty_select", "reject_raw_expressions",
+    ])?
+    QueryPolicy {
+        allowed_datasources: string_set(field(value, "allowed_datasources")?)?,
+        allowed_fields: string_set(field(value, "allowed_fields")?)?,
+        denied_fields: string_set(field(value, "denied_fields")?)?,
+        max_limit: optional_u64(field(value, "max_limit")?)?,
+        default_limit: optional_u64(field(value, "default_limit")?)?,
+        require_non_empty_select: boolean(field(value, "require_non_empty_select")?)?,
+        reject_raw_expressions: boolean(field(value, "reject_raw_expressions")?)?,
+    }
+}
+
+priv fn answer_calculated(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "nodes", "model_present", "entities", "metrics", "select", "filters",
+        "selections", "group_by", "sort_by", "dataset_name",
+    ])?
+    let nodes = read_nodes(field(request, "nodes")?)?
+    let bound = nodes.len()
+    let calculated = has_calculated_query_fields(CalculatedRequest {
+        model_present: boolean(field(request, "model_present")?)?,
+        entities: read_entities(field(request, "entities")?)?,
+        metrics: read_metrics(field(request, "metrics")?, bound)?,
+        select: read_select(field(request, "select")?, bound)?,
+        filters: indices(field(request, "filters")?, bound)?,
+        selections: indices(field(request, "selections")?, bound)?,
+        group_by: indices(field(request, "group_by")?, bound)?,
+        sort_by: indices(field(request, "sort_by")?, bound)?,
+        dataset_name: string(field(request, "dataset_name")?)?,
+        nodes,
+    })
+    let result = std.json.object()
+    result.push("calculated", .Bool { value: calculated })
+    envelope("ok", "result", result.finish())
+}
+
+priv fn answer_plan(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "nodes", "raw_attributes", "policy", "from_datasource", "select", "filters",
+        "selections", "group_by", "limit",
+    ])?
+    let nodes = read_nodes(field(request, "nodes")?)?
+    let bound = nodes.len()
+    let outcome = plan(PlanRequest {
+        raw_attributes: read_raw_attributes(field(request, "raw_attributes")?)?,
+        policy: read_policy(field(request, "policy")?)?,
+        from_datasource: string(field(request, "from_datasource")?)?,
+        select: read_select(field(request, "select")?, bound)?,
+        filters: indices(field(request, "filters")?, bound)?,
+        selections: indices(field(request, "selections")?, bound)?,
+        group_by: indices(field(request, "group_by")?, bound)?,
+        limit: optional_u64(field(request, "limit")?)?,
+        nodes,
+    })?
+    match outcome {
+        .Planned { limit, applied } => {
+            let notes = std.buf.new<std.json.Value>()
+            for note in applied { notes.push(.Str { value: note.clone() }) }
+            let result = std.json.object()
+            result.push("limit", match limit {
+                .Some(value) => std.json.Value.from_u64(value),
+                .None => std.json.Value.Null,
+            })
+            result.push("applied", .List { items: notes })
+            envelope("ok", "result", result.finish())
+        }
+        .Violation(message) => envelope("policy_violation", "message", .Str { value: message.clone() }),
+    }
+}
+
+priv fn execute(input: [u8], max_request_bytes: u64) -> std.json.Value fails { Rejected } {
+    if input.len() > max_request_bytes { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: max_request_bytes,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    let protocol = request.get_view("protocol")
+    if !(protocol is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(op) = request.get_view("op") else { fail rejected("missing_op") }
+    let .Some(name) = op.as_str() else { fail rejected("missing_op") }
+    if name == "has_calculated_query_fields" { return answer_calculated(request)? }
+    if name == "plan" { return answer_plan(request)? }
+    fail rejected("unknown_op")
+}
+
+pub fn run_with_budgets(input: [u8], max_request_bytes: u64, max_response_bytes: u64) -> std.bytes.Bytes {
+    let response = try { execute(input, max_request_bytes)? } catch {
+        Rejected { reason } => envelope("rejected", "reason", .Str { value: reason.clone() }),
+    }
+    dv.json.finish_response(PROTOCOL, response, max_response_bytes)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    run_with_budgets(input, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES)
+}

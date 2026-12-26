@@ -1,0 +1,129 @@
+namespace dv.parquet_writer_check
+
+priv const ROWS: u64 = 200000
+
+priv const DIFFERENT: str = """
+SELECT count(*) FROM (SELECT file_row_number AS i, * FROM read_parquet(?, file_row_number = true)) WHERE id <> i OR nothing IS NOT NULL OR CASE WHEN i % 13 = 5 THEN
+    COALESCE(few::VARCHAR, label, "unique", price::VARCHAR, flag::VARCHAR, day::VARCHAR, micro::VARCHAR, nano::VARCHAR, zoned::VARCHAR, d9::VARCHAR,
+        d18::VARCHAR, d38::VARCHAR, raw::VARCHAR, clock::VARCHAR, milli::VARCHAR, zoned_nano::VARCHAR, d25::VARCHAR) IS NOT NULL
+ELSE few IS DISTINCT FROM i % 7 OR label IS DISTINCT FROM 'etiqueta ñ ' || (i % 5) OR "unique" IS DISTINCT FROM 'row-' || i
+    OR price IS DISTINCT FROM (i - 1000) / 8 OR flag IS DISTINCT FROM (i % 3 = 0) OR day IS DISTINCT FROM DATE '1970-01-01' + (i % 3000 - 1500)::INTEGER
+    OR epoch_us(micro) IS DISTINCT FROM (i - 1000) * 1000003 OR epoch_ns(nano) IS DISTINCT FROM (i - 1000) * 1000000007
+    OR epoch_us(zoned) IS DISTINCT FROM i * 1000003 OR d9 * 100 IS DISTINCT FROM i * 7 - 1000 OR d18 * 1000 IS DISTINCT FROM (i - 500) * 1000000007
+    OR (d38 * 1000000)::HUGEINT IS DISTINCT FROM (i - 500)::HUGEINT * 1000000007 * 4000000007 OR raw IS DISTINCT FROM (i % 11)::VARCHAR::BLOB
+    OR epoch_us(clock) IS DISTINCT FROM i % 86400 * 1000001 OR epoch_ms(milli) IS DISTINCT FROM (i - 1000) * 1003
+    OR epoch_ns(zoned_nano) IS DISTINCT FROM i * 1000000007 OR d25::HUGEINT IS DISTINCT FROM (i - 500)::HUGEINT * 1000000007 END
+"""
+
+priv fn expect(holds: bool, name: str) fails { Failed } {
+    if !holds { fail Failed { message: "failed: $name" } }
+}
+
+priv fn rows_of(connection: dv.duckdb.Connection, sql: str, path: str) -> str needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let out = ""
+    for row in connection.query(sql, [.Text(path.clone())], 1000)?.rows {
+        for cell in row {
+            match cell {
+                .Int(value) => out.push("$value")
+                .Huge(value) => out.push(dv.wide.Wide.text(value, 0))
+                .Text(value) => out.push(value)
+                .Bool(value) => out.push("$value")
+                .Null => out.push("null")
+                _ => out.push("?")
+            }
+            out.push(" ")
+        }
+    }
+    out.trim()
+}
+
+priv fn check_table(connection: dv.duckdb.Connection, path: str, rows: u64, groups: str) needs { dv.duckdb.Sys } fails { dv.duckdb.Error, Failed } {
+    let count = rows_of(connection, "SELECT count(*) FROM read_parquet(?)", path)?
+    expect(count == "$rows", "$path has $count rows")?
+    let different = rows_of(connection, DIFFERENT, path)?
+    expect(different == "0", "$path has $different different rows")?
+    let found = rows_of(connection, "SELECT row_group_num_rows FROM parquet_metadata(?) WHERE column_id = 0 ORDER BY row_group_id", path)?
+    expect(found == groups, "$path has row groups $found")?
+}
+
+priv fn check_types(connection: dv.duckdb.Connection, path: str) needs { dv.duckdb.Sys } fails { dv.duckdb.Error, Failed } {
+    let found = rows_of(connection, "SELECT string_agg(column_type, ',') FROM (DESCRIBE SELECT * FROM read_parquet(?))", path)?
+    let expected = "BIGINT,BIGINT,VARCHAR,VARCHAR,DOUBLE,BOOLEAN,DATE,TIMESTAMP,TIMESTAMP_NS,TIMESTAMP WITH TIME ZONE,DECIMAL(9,2),DECIMAL(18,3),DECIMAL(38,6),BLOB"
+    expect(found.starts_with(expected), "types are $found")?
+}
+
+priv fn check_encodings(connection: dv.duckdb.Connection, path: str) needs { dv.duckdb.Sys } fails { dv.duckdb.Error, Failed } {
+    let sql = "SELECT path_in_schema, count(dictionary_page_offset) FROM parquet_metadata(?) WHERE path_in_schema IN ('few', 'label', 'flag', 'unique') GROUP BY ALL ORDER BY ALL"
+    expect(rows_of(connection, sql, path)? == "few 1 flag 0 label 1 unique 1", "dictionaries")?
+    let bounds = "SELECT stats_min_value, stats_max_value, stats_null_count FROM parquet_metadata(?) WHERE path_in_schema = 'few'"
+    expect(rows_of(connection, bounds, path)? == "0 6 15385", "bounds")?
+    let filtered = rows_of(connection, "SELECT count(*) FROM read_parquet(?) WHERE \"unique\" = 'row-199999' OR label = 'etiqueta ñ 9'", path)?
+    expect(filtered == "1", "filter on text")?
+}
+
+priv fn check_reals(connection: dv.duckdb.Connection, path: str) needs { dv.duckdb.Sys } fails { dv.duckdb.Error, Failed } {
+    let all = rows_of(connection, "SELECT string_agg(v::VARCHAR, ' ') FROM read_parquet(?)", path)?
+    expect(all == "nan inf -inf -0.0 0.0 5e-324 1.7976931348623157e+308", "reals are $all")?
+    let above = rows_of(connection, "SELECT count(*) FILTER (WHERE v > 1), count(*) FILTER (WHERE isnan(v)), count(w) FROM read_parquet(?)", path)?
+    expect(above == "3 1 6", "filters on reals give $above")?
+}
+
+priv fn check_groups(connection: dv.duckdb.Connection, path: str) needs { dv.duckdb.Sys } fails { dv.duckdb.Error, Failed } {
+    for (condition, expected) in [("v > 1", "3"), ("v = 'nan'::DOUBLE", "3"), ("v >= 0.5", "5"), ("v < 0.5", "1"), ("v <= 0.5", "3"), ("v <> 0.5", "4"), ("v IS NOT NULL", "6")] {
+        let found = rows_of(connection, "SELECT count(*) FROM read_parquet(?) WHERE $condition", path)?
+        expect(found == expected, "$condition finds $found rows between NaN")?
+    }
+}
+
+priv fn run_checks(connection: dv.duckdb.Connection, folder: str) needs { dv.duckdb.Sys, std.sys.Fs }
+    fails { dv.duckdb.Error, dv.parquet_writer.WriteError, std.sys.IoError, Failed } {
+    connection.run("SET TimeZone = 'UTC'")?
+    write_table("$folder/snappy.parquet", ROWS, dv.parquet_writer.Options { codec: .Snappy })?
+    check_table(connection, "$folder/snappy.parquet", ROWS, "200000")?
+    check_types(connection, "$folder/snappy.parquet")?
+    check_encodings(connection, "$folder/snappy.parquet")?
+    write_table("$folder/zstd.parquet", ROWS, dv.parquet_writer.Options { codec: .Zstd, group_rows: .Some(122880), group_bytes: .Some(67108864) })?
+    check_table(connection, "$folder/zstd.parquet", ROWS, "122880 77120")?
+    write_table("$folder/empty.parquet", 0, dv.parquet_writer.Options { codec: .Zstd })?
+    check_table(connection, "$folder/empty.parquet", 0, "")?
+    check_types(connection, "$folder/empty.parquet")?
+    write_reals("$folder/reals.parquet")?
+    check_reals(connection, "$folder/reals.parquet")?
+    write_groups("$folder/groups.parquet")?
+    check_groups(connection, "$folder/groups.parquet")?
+    write_long_texts("$folder/texts.parquet")?
+    let texts = rows_of(connection, "SELECT count(*) FROM read_parquet(?, file_row_number = true) WHERE t = repeat('é' || file_row_number || '-', 12000)", "$folder/texts.parquet")?
+    expect(texts == "60", "long texts")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let given = std.os.args()
+    if given.len() != 1 {
+        std.sys.Stdio.eprintln("usage: parquet_writer_check EMPTY_FOLDER")
+        return 2
+    }
+    let problem = provide { dv.duckdb.Sys, std.tasks.PoolTasks } {
+        try {
+            let connection = dv.duckdb.Connection.open(":memory:", [dv.duckdb.Setting { name: "threads", value: "2" }])?
+            defer dv.duckdb.Connection.close(move connection)
+            run_checks(connection, given[0])?
+            ""
+        } catch {
+            dv.duckdb.Error { message } => message.clone()
+            Failed { message } => message.clone()
+            std.sys.IoError { .. } => "a file could not be written"
+            dv.parquet_writer.WriteError.InvalidOptions => "the writer refused its options"
+            dv.parquet_writer.WriteError.InvalidSchema => "the writer refused its schema"
+            dv.parquet_writer.WriteError.InvalidColumn { column } => "the writer refused column $column"
+            dv.parquet_writer.WriteError.InvalidValue { column } => "the writer refused a value of $column"
+            dv.parquet_writer.WriteError.PageTooLarge { column } => "a page of $column is too large"
+            dv.parquet_writer.WriteError.RowWidth => "a row has the wrong width"
+        }
+    }
+    if problem != "" {
+        std.sys.Stdio.eprintln(problem)
+        return 1
+    }
+    std.sys.Stdio.eprintln("Parquet writer checks passed")
+    0
+}

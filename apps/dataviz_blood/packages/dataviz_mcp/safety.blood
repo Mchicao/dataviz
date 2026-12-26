@@ -1,0 +1,269 @@
+namespace dv.dataviz_mcp
+
+pub const MCP_RESULT_MAX_BYTES: u64 = 65536
+pub const MCP_RESULT_RESERVE_BYTES: u64 = 4096
+pub const MAX_WIRE_RESULT_BYTES: u64 = MCP_RESULT_MAX_BYTES - MCP_RESULT_RESERVE_BYTES
+pub const MAX_TOOL_ARGUMENT_BYTES: u64 = 65536
+pub const MAX_HISTORY_LIMIT: u64 = 100
+pub const DEFAULT_HISTORY_LIMIT: u64 = 10
+pub const MAX_HISTORY_CURSOR_LENGTH: u64 = 4096
+pub const MAX_DISCOVERY_ITEMS_BYTES: u64 = 60000
+pub const REDACTED_DESCRIPTION: str = "[redacted by output safety policy]"
+
+priv const SECRET_ASSIGNMENT_KEYS: [str; 17] = [
+    "token", "password", "passwd", "pwd", "secret", "api_key", "api-key", "apikey", "access_token", "access-token",
+    "accesstoken", "refresh_token", "refresh-token", "refreshtoken", "connection_string", "connection-string",
+    "connectionstring",
+]
+
+pub fn is_caller_identity_field(key: str) -> bool {
+    match key {
+        "tenant_id" | "organization_id" | "actor" | "author" | "approver" | "approver_id" | "role" | "roles" | "scope"
+        | "scopes" | "capability" | "capabilities" => true,
+        _ => false,
+    }
+}
+
+priv fn is_server_derived(key: str) -> bool {
+    match key {
+        "render_unit_budget" | "query_cell_budget" | "cost_report" | "estimated_query_cells" | "estimated_render_units"
+        | "requires_user_confirmation" | "acknowledge_high_cost" | "acknowledgement" | "acknowledgment"
+        | "confirm_high_cost" => true,
+        _ => false,
+    }
+}
+
+priv fn is_forbidden_carrier(key: str) -> bool {
+    match key {
+        "raw_sql" | "sql" | "query" | "native_query" | "raw_query" | "python_code" | "script" | "secret" | "password"
+        | "token" | "api_key" | "access_token" | "refresh_token" | "connection_string" | "dsn" | "credentials" => true,
+        _ => false,
+    }
+}
+
+priv fn is_output_secret(key: str) -> bool {
+    match key {
+        "secret" | "password" | "api_key" | "access_token" | "refresh_token" | "connection_string"
+        | "secret_access_key" | "session_token" | "credentials" => true,
+        _ => false,
+    }
+}
+
+pub fn validate_path_id(value: str, field_name: str) -> str fails { ToolFailure } {
+    let name = trimmed(value)
+    if name.is_empty() || name.len() > 512 {
+        fail invalid_argument("$field_name must contain between 1 and 512 characters.")
+    }
+    let bad = name == "." || name.contains("..")
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x20 || b == 0x7f || b == '/' || b == '\\' || b == '?' || b == '#' || b == '%' { bad = true }
+    }
+    if bad { fail invalid_argument("$field_name contains disallowed path characters.") }
+    name
+}
+
+priv fn reject_server_derived_key(key: str) fails { ToolFailure } {
+    if is_server_derived(dv.pycompat.casefold(key)) {
+        fail failure("MCP_SERVER_DERIVED_REJECTED", "Server-derived cost or confirmation parameters are not accepted.")
+    }
+}
+
+pub fn reject_reserved_top_level_keys(args: std.json.Value) fails { ToolFailure } {
+    for key in keys_of(args) {
+        if is_caller_identity_field(key) {
+            fail failure("MCP_IDENTITY_SPOOF_REJECTED", "Caller-supplied identity or capability fields are not accepted.")
+        }
+        reject_server_derived_key(key)?
+    }
+}
+
+pub fn scan_forbidden_carriers(value: std.json.Value, path: str) fails { ToolFailure } { scan_carriers(value, path, false)? }
+
+pub fn scan_authoring_carriers(value: std.json.Value, path: str) fails { ToolFailure } { scan_carriers(value, path, true)? }
+
+priv fn scan_carriers(value: std.json.Value, path: str, authoring: bool) fails { ToolFailure } {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if authoring { reject_server_derived_key(keys.get(i))? }
+                let lowered = std.text.ascii_lower_str(keys.get(i))
+                if is_forbidden_carrier(lowered) { fail invalid_argument("$path contains the forbidden key '$lowered'.") }
+                scan_carriers(values.get(i), "$path.${keys.get(i)}", authoring)?
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { scan_carriers(items.get(i), "$path[$i]", authoring)? }
+        }
+        .Str { value: content } => {
+            if contains_sensitive_text(content) { fail invalid_argument("$path contains secret-bearing material.") }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_hidden_secret(content: str, token: str) -> bool {
+    has_secret_assignment(content) && !has_userinfo(content) && !has_private_key(content) && !has_token(content, token)
+}
+
+priv fn any_secret_description(owner: std.json.Value, key: str, token: str) -> bool {
+    let .Some(.List { items }) = owner.get_view(key) else { return false }
+    for i in 0..items.len() {
+        if items.get(i).get_view("description") is .Some(.Str { value: content }) && is_hidden_secret(content, token) { return true }
+        if key == "entities" && any_secret_description(items.get(i), "fields", token) { return true }
+    }
+    false
+}
+
+priv fn needs_redaction(value: std.json.Value, token: str) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == "semantic" && (any_secret_description(values.get(i), "metrics", token) || any_secret_description(values.get(i), "entities", token)) { return true }
+                if needs_redaction(values.get(i), token) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if needs_redaction(items.get(i), token) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn redact_secret_descriptions(value: std.json.Value, token: str) -> std.json.Value {
+    if needs_redaction(value, token) { redacted(value, token) } else { value.clone() }
+}
+
+priv fn redacted(value: std.json.Value, token: str) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let child = if keys.get(i) == "semantic" {
+                    redact_model_descriptions(values.get(i), token)
+                } else {
+                    values.get(i).clone()
+                }
+                out.push(keys.get(i), redacted(child, token))
+            }
+            out.finish()
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(redacted(items.get(i), token)) }
+            .List { items: out }
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn redact_each(owner: std.json.Value, key: str, token: str, with_fields: bool) -> std.json.Value {
+    if !member(owner, key).is_array() { return owner.clone() }
+    let out: Vec<std.json.Value> = []
+    for entry in items_of(member(owner, key)) {
+        let cleaned = redact_description(entry, token)
+        out.push(if with_fields { redact_each(cleaned, "fields", token, false) } else { cleaned })
+    }
+    with_member(owner, key, list(out))
+}
+
+priv fn redact_model_descriptions(model: std.json.Value, token: str) -> std.json.Value {
+    redact_each(redact_each(model, "metrics", token, false), "entities", token, true)
+}
+
+priv fn redact_description(entry: std.json.Value, token: str) -> std.json.Value {
+    let .Some(content) = text_member(entry, "description") else { return entry.clone() }
+    if is_hidden_secret(content, token) {
+        return with_member(entry, "description", text(REDACTED_DESCRIPTION))
+    }
+    entry.clone()
+}
+
+priv fn has_token(content: str, token: str) -> bool { !token.is_empty() && content.contains(token) }
+
+priv fn output_blocked() -> ToolFailure {
+    failure("MCP_OUTPUT_BLOCKED", "The tool result was blocked by the output safety policy.")
+}
+
+pub fn assert_output_safe(value: std.json.Value, token: str) fails { ToolFailure } {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if is_output_secret(std.text.ascii_lower_str(keys.get(i))) { fail output_blocked() }
+                assert_output_safe(values.get(i), token)?
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { assert_output_safe(items.get(i), token)? }
+        }
+        .Str { value: content } => {
+            if contains_sensitive_text(content) || has_token(content, token) { fail output_blocked() }
+        }
+        _ => {}
+    }
+}
+
+pub fn contains_sensitive_text(content: str) -> bool {
+    has_userinfo(content) || has_private_key(content) || has_secret_assignment(content)
+}
+
+priv fn is_space_byte(b: u8) -> bool { b == ' ' || b == 9 || b == 10 || b == 12 || b == 13 }
+
+priv fn names_user(content: str, start: u64) -> bool {
+    let seen_colon = false
+    for i in start..content.len() {
+        let b = content.byte(i)
+        if is_space_byte(b) || b == '/' { return false }
+        if b == '@' { return seen_colon }
+        if b == ':' { seen_colon = true }
+    }
+    false
+}
+
+priv fn has_userinfo(content: str) -> bool {
+    let from: u64 = 0
+    while std.text.find_sub_in(content, from, content.len(), "://") is .Some(found) {
+        from = found + 3
+        if names_user(content, from) { return true }
+    }
+    false
+}
+
+priv fn has_private_key(content: str) -> bool {
+    if !content.contains("-----") { return false }
+    let upper = std.text.ascii_upper_str(content)
+    let .Some(begin) = std.text.find_sub_in(upper, 0, upper.len(), "-----BEGIN ") else { return false }
+    std.text.find_sub_in(upper, begin, upper.len(), " PRIVATE KEY-----").is_some()
+}
+
+priv fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+priv fn skip_spaces(content: str, from: u64) -> u64 {
+    let at = from
+    while at < content.len() && is_space_byte(content.byte(at)) { at += 1 }
+    at
+}
+
+priv fn assigns_after(lowered: str, after: u64) -> bool {
+    if after < lowered.len() && is_word_byte(lowered.byte(after)) { return false }
+    let sign = skip_spaces(lowered, after)
+    if sign >= lowered.len() || !(lowered.byte(sign) == ':' || lowered.byte(sign) == '=') { return false }
+    skip_spaces(lowered, sign + 1) < lowered.len()
+}
+
+priv fn has_secret_assignment(content: str) -> bool {
+    if !content.contains(":") && !content.contains("=") { return false }
+    let lowered = std.text.ascii_lower_str(content)
+    for key in SECRET_ASSIGNMENT_KEYS {
+        let from: u64 = 0
+        while std.text.find_sub_in(lowered, from, lowered.len(), key) is .Some(at) {
+            from = at + key.len()
+            if (at == 0 || !is_word_byte(lowered.byte(at - 1))) && assigns_after(lowered, from) { return true }
+        }
+    }
+    false
+}

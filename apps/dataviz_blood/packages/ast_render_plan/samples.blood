@@ -1,0 +1,123 @@
+namespace dv.ast_render_plan
+
+priv const SAMPLE: str = "{'protocol':'dataviz.ast_render_plan.v4','origin':'tableau','today':739000,'source':{'schema_version':'1.0.0','origin_kind':'tableau','artifact_path':'C:|x/Book.twb','artifact_hash':'','semantic_schema_version':'1.0.0'},'model':{'metrics':[{'name':'Sales','aggregation':'sum','entity':'ds'}],'parameters':[],'fields':[]},'dashboards':[{'name':'Dash','attributes':null,'zones':[{'name':'Sheet','attributes':null}]}],'worksheets':[{'name':'Sheet','attributes':null,'mark':'bar','forecast':null,'filters':[0]}],'datasources':[{'name':'ds','attributes':null,'fields':[{'name':'[Region]','attributes':null,'unnamed':[]},{'name':'[Sales]','attributes':null,'unnamed':[]}]}],'calculations':[],'parameters':[],'filters':[{'name':'[ds].[none:Region:nk]','attributes':null,'top_n':null}],'actions':[]}"
+
+priv fn read_sample(source: str) -> std.json.Value fails { Fail } {
+    parse(source.replace("'", "\"").replace("~", "\\\"").replace("|", "\\\\"))?
+}
+
+priv fn tag_value(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Null => list_json([text_json("null"), .Null]),
+        .Bool(flag) => list_json([text_json("boolean"), bool_json(flag)]),
+        .Number(number) => tagged("integer", number.text),
+        .Str(text) => if strip_prefix(text, "decimal ") is .Some(raw) { tagged("decimal", raw) } else { tagged("string", text) },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(tag_value(items.get(i))) }
+            list_json([text_json("sequence"), list_json(out)])
+        }
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() { out.push(list_json([tagged("string", keys.get(i)), tag_value(values.get(i))])) }
+            list_json([text_json("mapping"), list_json(out)])
+        }
+    }
+}
+
+priv fn tag(source: str) -> std.json.Value fails { Fail } { tag_value(read_sample(source)?) }
+
+priv fn with_member(value: std.json.Value, path: Vec<str>, depth: u64, new: std.json.Value) -> std.json.Value {
+    if depth == path.len() { return new.clone() }
+    let key = path[depth].clone()
+    if value is .List(items) {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(if "$i" == key { with_member(items.get(i), path, depth + 1, new) } else { items.get(i).clone() }) }
+        if key == "+" { out.push(new.clone()) }
+        return list_json(out)
+    }
+    let out = members()
+    let placed = false
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let is_chosen = keys.get(i) == key
+            if is_chosen { placed = true }
+            put(mut out, keys.get(i), if is_chosen { with_member(values.get(i), path, depth + 1, new) } else { values.get(i).clone() })
+        }
+    }
+    if !placed { put(mut out, key, new.clone()) }
+    finish(move out)
+}
+
+priv fn change(mut value: std.json.Value, path: str, new: std.json.Value) { value = with_member(value, path.split("/"), 0, new) }
+
+priv fn change_text(mut value: std.json.Value, path: str, source: str) fails { Fail } { change(mut value, path, read_sample(source)?) }
+
+priv fn look(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for key in path.split("/") {
+        let next: std.json.Value = .Null
+        if found is .List(items) {
+            for i in 0..items.len() { if "$i" == key { next = items.get(i).clone() } }
+        } else if found.get_view(key) is .Some(member) {
+            next = member.to_owned()
+        }
+        found = next
+    }
+    found
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { look(value, path).encode().replace("\\\"", "~").replace("\"", "'") }
+
+priv fn merged(base: str, extra: str) -> str fails { Fail } {
+    let out = read_sample(base)?
+    if read_sample(extra)? is .Object { keys, values } {
+        for i in 0..keys.len() { change(mut out, keys.get(i), values.get(i).clone()) }
+    }
+    out.encode()
+}
+
+priv fn sample(sheet: str, zone: str, filter: str) -> std.json.Value fails { Fail } {
+    let out = read_sample(SAMPLE)?
+    change(mut out, "dashboards/0/attributes", tag("{'controls':[{'field':'Region','values':['(All)']}]}")?)
+    change(mut out, "dashboards/0/zones/0/attributes", tag(zone)?)
+    change(mut out, "worksheets/0/attributes", tag(sheet)?)
+    change(mut out, "datasources/0/attributes", tag("{'caption':'Orders'}")?)
+    change(mut out, "datasources/0/fields/0/attributes", tag("{'caption':'Area'}")?)
+    change(mut out, "datasources/0/fields/1/attributes", tag("{}")?)
+    change(mut out, "filters/0/attributes", tag(filter)?)
+    out
+}
+
+priv fn add_field(mut request: std.json.Value, name: str) fails { Fail } {
+    change(mut request, "datasources/0/fields/+", object_json([("name", text_json("[$name]")), ("attributes", tag("{}")?), ("unnamed", list_json([]))]))
+}
+
+priv fn add_calculation(mut request: std.json.Value, name: str, formula: str) fails { Fail } {
+    let attributes = object_json([("formula", text_json(formula))])
+    change(mut request, "calculations/+", object_json([
+        ("name", text_json("[$name]")),
+        ("attributes", tag_value(attributes)),
+        ("grouped", bool_json(false)),
+        ("classification", read_sample("{'supported':true,'reason':''}")?),
+    ]))
+}
+
+priv fn notice(output: std.json.Value, kind: str) -> str {
+    for item in every(output, "capabilities") {
+        if is_text_at(item, "kind", kind) { return text_at(item, "reason") ?? "" }
+    }
+    "missing"
+}
+
+priv fn every(value: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if look(value, path) is .List(items) { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+priv fn sheet_notices(output: std.json.Value) -> Vec<str> {
+    [text_at(item, "reason") ?? "" for item in every(output, "capabilities") if is_text_at(item, "kind", "worksheet") && is_text_at(item, "status", "unsupported")]
+}
+
+priv fn is_only(items: Vec<str>, wanted: str) -> bool { items.len() == 1 && items[0] == wanted }

@@ -1,0 +1,225 @@
+namespace dv.service_sources
+
+pub struct ImportRequest {
+    pub tenant_id: str
+    pub project_id: str
+    pub datasource: str
+    pub principal_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub idempotency_key: str
+    pub request_identity: std.json.Value
+    pub create_schema: Option<Vec<PhysicalField>>
+    pub retyped: Vec<PhysicalField>
+    pub preparation: Option<std.json.Value>
+}
+
+pub struct ImportResult {
+    pub version: dv.service_core.Version
+    pub replayed: bool
+    pub source_rows: Option<u64>
+    pub target_rows: Option<u64>
+    pub logical_content_sha256: Option<str>
+}
+
+priv struct Committed {
+    version: dv.service_core.Version
+    replayed: bool
+}
+
+@derive(sql.Row)
+priv struct StoredMutation {
+    request_sha256: str
+    result_version_id: str
+}
+
+@derive(sql.Row)
+priv struct CommitHead {
+    id: str
+    version_number: i64
+    checksum: str
+    semantic_model: str
+    presentation_ir: str
+    interaction_ir: str
+    render_plan: Option<str>
+}
+
+@derive(sql.Row)
+priv struct InheritedBinding {
+    datasource: str
+    manifest_sha256: str
+    dataset_name: str
+    manifest: str
+    manifest_key: str
+}
+
+priv fn conflict(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.idempotency_conflict(message) }
+
+priv fn stale_base() -> dv.service_core.ServiceError { conflict("The import base is stale.") }
+
+pub fn ImportResult.to_json_value(result: ImportResult) -> std.json.Value {
+    let version = std.json.object()
+    version.push("id", text_value(result.version.id))
+    version.push("project_id", text_value(result.version.project_id))
+    version.push("version_number", std.json.Value.from_i64(result.version.version_number))
+    version.push("checksum", text_value(result.version.checksum))
+    version.push("is_active", .Bool { value: result.version.is_active })
+    version.push("created_at", zulu_value(result.version.created_at))
+    let out = std.json.object()
+    out.push("version", version.finish())
+    out.push("replayed", .Bool { value: result.replayed })
+    if result.source_rows is .Some(rows) { out.push("source_rows", std.json.Value.from_u64(rows)) }
+    if result.target_rows is .Some(rows) { out.push("target_rows", std.json.Value.from_u64(rows)) }
+    if result.logical_content_sha256 is .Some(digest) { out.push("logical_content_sha256", text_value(digest)) }
+    out.finish()
+}
+
+priv fn request_sha256(request: ImportRequest) -> str fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    let own: [str; 5] = ["source", "schema", "principal", "base_version", "base_checksum"]
+    if request.request_identity is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let replaced = false
+            for name in own { if name == keys.get(i) && (name != "schema" || request.create_schema.is_some()) { replaced = true } }
+            if !replaced { out.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    out.push("source", text_value(request.datasource))
+    if request.create_schema is .Some(schema) { out.push("schema", full_schema_json(schema)) }
+    out.push("principal", text_value(request.principal_id))
+    out.push("base_version", std.json.Value.from_i64(request.base_version))
+    out.push("base_checksum", text_value(request.base_checksum))
+    sha256_hex(canonical_json_bytes(out.finish())?.view_of())
+}
+
+priv fn find_replay(tx: dv.store.Tenant, request: ImportRequest, request_sha: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<StoredMutation>(
+        "SELECT request_sha256, result_version_id FROM authoring_mutations WHERE tenant_id=$$1::text AND project_id=$$2::text AND idempotency_key=$$3::text",
+        [sql.text(request.tenant_id), sql.text(request.project_id), sql.text(request.idempotency_key)],
+    )?
+    let .Some(stored) = found else { return .None }
+    if stored.request_sha256 != request_sha { fail conflict("Import idempotency key has different content.") }
+    .Some(stored.result_version_id.clone())
+}
+
+priv fn replayed_version(tx: dv.store.Tenant, tenant_id: str, version_id: str) -> dv.service_core.Version needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<dv.service_core.Version>(
+        "SELECT id, project_id, version_number, checksum, is_active, created_at FROM versions WHERE tenant_id=$$1::text AND id=$$2::text",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+    found ?? fail dv.service_core.ServiceError.internal("replayed import version is missing")
+}
+
+priv fn check_replay(
+    request: ImportRequest, request_sha: str, authorize: || -> Result<(), dv.service_core.ServiceError>,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> Option<ImportResult> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let tenant_id = request.tenant_id.clone()
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<dv.service_core.Version> {
+        let .Some(version_id) = find_replay(tx, request, request_sha)? else { return .None }
+        authorize()?
+        let version = replayed_version(tx, request.tenant_id, version_id)?
+        finalize(tx, version, .None)?
+        .Some(version)
+    })?
+    let .Some(version) = found else { return .None }
+    .Some(ImportResult { version, replayed: true, source_rows: .None, target_rows: .None, logical_content_sha256: .None })
+}
+
+priv fn insert_derived(tx: dv.store.Tenant, request: ImportRequest, head: CommitHead, draft_id: str, schema: Vec<PhysicalField>) -> dv.service_core.Version
+    needs { sql.Db, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    let semantic = stored_json(head.semantic_model)?
+    let presentation = stored_json(head.presentation_ir)?
+    let interaction = stored_json(head.interaction_ir)?
+    if VersionRuntimeAdapter.publication_version_checksum(semantic, presentation, interaction)? != request.base_checksum { fail conflict("Canonical import base mismatch.") }
+    for name in VersionRuntimeAdapter.entity_names(semantic)? {
+        if request.create_schema.is_some() && same_folded(name, request.datasource) { fail conflict("Entity already exists.") }
+    }
+    let render_plan: Option<std.json.Value> = if head.render_plan is .Some(text) { .Some(stored_json(text)?) } else { .None }
+    let documents = VersionDocuments { semantic_model: semantic, presentation_ir: presentation, interaction_ir: interaction, render_plan }
+    let derived = VersionRuntimeAdapter.put_entity_and_plan(documents, request.datasource, schema)?
+    let inserted = tx.first<dv.service_core.Version>(
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, is_active, semantic_model, presentation_ir, interaction_ir, parent_version_id, created_by, message, created_at, render_plan, runtime_results, datasets, credential_scan) SELECT tenant_id, project_id, $$1::text, version_number+1, $$2::text, true, $$3::jsonb, $$4::jsonb, $$5::jsonb, id, $$6::text, $$10::text, now(), $$7::jsonb, NULL, '{}'::jsonb, credential_scan FROM versions WHERE tenant_id=$$8::text AND id=$$9::text RETURNING id, project_id, version_number, checksum, is_active, created_at",
+        [
+            sql.text(draft_id), sql.text(derived.checksum), dv.store_platform.json_param(derived.semantic_model), dv.store_platform.json_param(derived.presentation_ir),
+            dv.store_platform.json_param(derived.interaction_ir), sql.text(request.principal_id), dv.store_platform.json_param(derived.render_plan),
+            sql.text(request.tenant_id), sql.text(head.id), sql.text(if request.create_schema.is_some() { "Managed source creation" } else { "Managed source refresh" }),
+        ],
+    )?
+    inserted ?? fail dv.service_core.ServiceError.internal("import base version disappeared")
+}
+
+priv fn insert_refreshed(tx: dv.store.Tenant, request: ImportRequest, head: CommitHead, draft_id: str, changed: Vec<str>) -> dv.service_core.Version
+    needs { sql.Db, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    let entities = std.BTreeSet.new<str>()
+    for name in VersionRuntimeAdapter.entity_names(stored_json(head.semantic_model)?)? { entities.insert(name.clone()) }
+    if request.datasource.is_empty() {
+        for name in changed { if !entities.contains(name) { fail refused("The report no longer uses this data source.") } }
+    }
+    let inserted = tx.first<dv.service_core.Version>(
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, is_active, semantic_model, presentation_ir, interaction_ir, parent_version_id, created_by, message, created_at, render_plan, runtime_results, datasets, credential_scan) SELECT tenant_id, project_id, $$1::text, version_number+1, checksum, true, semantic_model, presentation_ir, interaction_ir, id, $$2::text, 'Managed source refresh', now(), render_plan, NULL, '{}'::jsonb, credential_scan FROM versions WHERE tenant_id=$$3::text AND id=$$4::text RETURNING id, project_id, version_number, checksum, is_active, created_at",
+        [sql.text(draft_id), sql.text(request.principal_id), sql.text(request.tenant_id), sql.text(head.id)],
+    )?
+    inserted ?? fail dv.service_core.ServiceError.internal("import base version disappeared")
+}
+
+priv fn inherited_snapshots(tx: dv.store.Tenant, tenant_id: str, head_id: str, changed: Vec<str>) -> std.BTreeMap<str, dv.store_platform.PreparedSnapshot>
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = tx.all<InheritedBinding>(
+        "SELECT b.datasource, b.manifest_sha256, b.dataset_name, s.manifest, s.manifest_key FROM version_dataset_bindings b JOIN dataset_snapshots s ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 WHERE b.tenant_id=$$1::text AND b.version_id=$$2::text AND b.datasource<>ALL($$3::text[])",
+        [sql.text(tenant_id), sql.text(head_id), dv.store_platform.text_array(changed)],
+    )?
+    let out = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
+    for row in rows {
+        let manifest = dv.store_platform.DatasetManifest.parse_shape(stored_json(row.manifest)?) ?? fail dv.service_core.ServiceError.internal("stored snapshot manifest is invalid")
+        out.insert(
+            row.datasource.clone(),
+            dv.store_platform.PreparedSnapshot {
+                manifest, manifest_sha256: row.manifest_sha256.clone(), manifest_key: row.manifest_key.clone(), dataset_name: row.dataset_name.clone(),
+            },
+        )
+    }
+    out
+}
+
+priv fn commit_draft(
+    request: ImportRequest, request_sha: str, changed: std.BTreeMap<str, dv.store_platform.PreparedSnapshot>, source_rows: u64,
+    entity_schema: Option<Vec<PhysicalField>>, authorize: || -> Result<(), dv.service_core.ServiceError>,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> Committed needs { sql.Db, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    let tenant_id = request.tenant_id.clone()
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Committed {
+        let project = tx.scalar<str>("SELECT id FROM projects WHERE tenant_id=$$1::text AND id=$$2::text FOR UPDATE", [sql.text(request.tenant_id), sql.text(request.project_id)])?
+        if project.is_none() { fail dv.service_core.ServiceError.not_found("Project", request.project_id) }
+        if find_replay(tx, request, request_sha)? is .Some(version_id) {
+            let version = replayed_version(tx, request.tenant_id, version_id)?
+            authorize()?
+            finalize(tx, version, .None)?
+            return Committed { version, replayed: true }
+        }
+        let found = tx.first<CommitHead>(
+            "SELECT id, version_number, checksum, semantic_model, presentation_ir, interaction_ir, render_plan FROM versions WHERE tenant_id=$$1::text AND project_id=$$2::text ORDER BY version_number DESC LIMIT 1 FOR UPDATE",
+            [sql.text(request.tenant_id), sql.text(request.project_id)],
+        )?
+        let .Some(head) = found else { fail stale_base() }
+        if head.version_number != request.base_version || head.checksum != request.base_checksum { fail stale_base() }
+        authorize()?
+        let draft_id = draft_version_id(request.project_id, request.idempotency_key)
+        let names: Vec<str> = [entry.0.clone() for entry in changed.entries_cloned()]
+        let version = if entity_schema is .Some(schema) { insert_derived(tx, request, head, draft_id, schema)? } else { insert_refreshed(tx, request, head, draft_id, names)? }
+        let snapshots = inherited_snapshots(tx, request.tenant_id, head.id, names)?
+        for (name, prepared) in changed.entries_cloned() { snapshots.insert(name.clone(), prepared.clone()) }
+        dv.store_platform.bind_prepared_snapshots(tx, request.tenant_id, draft_id, snapshots)?
+        let _ = tx.exec(
+            "INSERT INTO authoring_mutations(tenant_id, project_id, idempotency_key, request_sha256, base_version, base_checksum, result_version_id, created_by, preparation) VALUES ($$1::text, $$2::text, $$3::text, $$4::text, $$5::bigint, $$6::text, $$7::text, $$8::text, $$9::jsonb)",
+            [
+                sql.text(request.tenant_id), sql.text(request.project_id), sql.text(request.idempotency_key), sql.text(request_sha), sql.int(request.base_version),
+                sql.text(request.base_checksum), sql.text(draft_id), sql.text(request.principal_id),
+                if request.preparation is .Some(preparation) { dv.store_platform.json_param(preparation) } else { sql.null() },
+            ],
+        )?
+        authorize()?
+        finalize(tx, version, .Some(source_rows))?
+        Committed { version, replayed: false }
+    })?
+}

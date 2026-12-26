@@ -1,0 +1,306 @@
+namespace dv.service_connectors
+
+pub const MAX_RESPONSE_BYTES: u64 = 4194304
+
+priv const READ_CHUNK_BYTES: u64 = 65536
+priv const MAX_PAYLOAD_DEPTH: u64 = 127
+priv const NANOS_PER_SECOND: f64 = 1000000000.0
+priv const MAX_WAIT_NS: u64 = 1000000000000000000
+
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: std.BTreeMap<str, str>
+    pub body: Option<std.json.Value>
+}
+
+impl std.Show for HttpRequest {
+    fn show(x: Self, mut s: str) {
+        s.push("HttpRequest { method: ${dv.json.debug_quoted(x.method)}, url: ${dv.json.debug_quoted(x.url)}, .. }")
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub payload: Option<std.json.Value>
+    pub headers: std.BTreeMap<str, str>
+}
+
+impl std.Show for HttpResponse {
+    fn show(x: Self, mut s: str) { s.push("HttpResponse { status: ${x.status}, .. }") }
+}
+
+@derive(Eq)
+pub enum TransportError {
+    InvalidOrigin { message: str }
+    SsrfBlocked { message: str }
+    ResponseTooLarge
+    InvalidJson
+    Timeout { message: str }
+    Unavailable { message: str }
+}
+
+pub fn TransportError.message(problem: TransportError) -> str {
+    match problem {
+        .InvalidOrigin { message } | .SsrfBlocked { message } | .Timeout { message } | .Unavailable { message } => message.clone(),
+        .ResponseTooLarge => "source response exceeds byte budget",
+        .InvalidJson => "source response is not valid JSON",
+    }
+}
+
+pub struct LookupFailed {
+    pub host: str
+}
+
+pub shareable service HttpTransport {
+    fn send(request: HttpRequest, timeout_seconds: f64) -> HttpResponse fails { TransportError };
+}
+
+pub shareable service DnsResolver {
+    fn resolve(host: str, port: u16) -> Vec<std.sys.IpAddr> fails { LookupFailed };
+}
+
+pub layer SystemDns: DnsResolver needs { std.sys.Dns } {
+    fn resolve(host: str, port: u16) -> Vec<std.sys.IpAddr> fails { LookupFailed } {
+        let found = std.sys.Dns.resolve(host) catch { _ => fail LookupFailed { host: "$host:$port" } }
+        let out: Vec<std.sys.IpAddr> = []
+        for text in found {
+            let .Some(address) = parse_address(text) else { fail LookupFailed { host: "$host:$port" } }
+            out.push(address)
+        }
+        out
+    }
+}
+
+pub struct Origin {
+    pub url: str
+    pub host: str
+    pub address: Option<std.sys.IpAddr>
+}
+
+pub struct PinnedTarget {
+    pub url: str
+    pub host: str
+    pub addresses: Vec<std.sys.IpAddr>
+    pub remaining_ns: u64
+}
+
+priv fn invalid_origin(message: str) -> TransportError { TransportError.InvalidOrigin { message: message.clone() } }
+
+priv fn deadline_exceeded() -> TransportError {
+    TransportError.Timeout { message: "source connection deadline exceeded" }
+}
+
+priv fn unavailable(message: str) -> TransportError { TransportError.Unavailable { message: message.clone() } }
+
+priv fn host_text(url: std.url.Url) -> str {
+    if parse_address(url.host) is .Some(address) { address.text() } else { url.host.clone() }
+}
+
+pub fn validate_https_origin(raw_url: str) -> Origin fails { TransportError } {
+    let problem = "source requires an HTTPS origin"
+    if !raw_url.starts_with("https://") { fail invalid_origin(problem) }
+    let rest = raw_url[8..].clone()
+    if rest.is_empty() || rest.starts_with("/") { fail invalid_origin(problem) }
+    let url = std.url.parse(raw_url) catch { std.Malformed { .. } => fail invalid_origin(problem) }
+    if url.host.is_empty() || url.scheme != "https" || url.port.is_some() || !url.userinfo.is_empty() || url.fragment.is_some() {
+        fail invalid_origin(problem)
+    }
+    Origin { url: url.text.clone(), host: host_text(url), address: parse_address(url.host) }
+}
+
+priv fn timeout_ns(timeout_seconds: f64) -> u64 fails { TransportError } {
+    if !std.f64.is_finite(timeout_seconds) || timeout_seconds <= 0.0 { fail deadline_exceeded() }
+    let nanos = timeout_seconds * NANOS_PER_SECOND + 0.5
+    if nanos >= 1000000000000000000.0 { return MAX_WAIT_NS }
+    nanos.to_u64()
+}
+
+priv fn time_left(started: u64, total: u64) -> u64 needs { std.sys.Clock } fails { TransportError } {
+    let elapsed = std.sys.Clock.now() - started
+    if elapsed >= total { fail deadline_exceeded() }
+    total - elapsed
+}
+
+priv fn resolve_in_time(host: str, started: u64, total: u64) -> Vec<std.sys.IpAddr>
+    needs { DnsResolver, std.sys.Clock } fails { TransportError } {
+    let _ = time_left(started, total)?
+    let answer: Result<Vec<std.sys.IpAddr>, LookupFailed> = try DnsResolver.resolve(host, 443)
+    let _ = time_left(started, total)?
+    match move answer {
+        .Ok(found) => {
+            if found.is_empty() { fail unavailable("no source address available") }
+            found
+        }
+        .Err(_) => fail unavailable("source DNS lookup failed"),
+    }
+}
+
+pub fn validate_and_resolve_pinned(raw_url: str, timeout_seconds: f64) -> PinnedTarget
+    needs { DnsResolver, std.sys.Clock } fails { TransportError } {
+    let origin = validate_https_origin(raw_url)?
+    let total = timeout_ns(timeout_seconds)?
+    let started = std.sys.Clock.now()
+    ssrf_validate(raw_url, origin.host, .None)?
+    let addresses: Vec<std.sys.IpAddr> = []
+    if origin.address is .Some(literal) {
+        check_ip_ssrf(literal)?
+        addresses.push(literal)
+    } else {
+        addresses = resolve_in_time(origin.host, started, total)?
+        ssrf_validate(raw_url, origin.host, .Some([address.text() for address in addresses]))?
+        for address in addresses { check_ip_ssrf(address)? }
+    }
+    PinnedTarget { url: origin.url, host: origin.host, addresses, remaining_ns: time_left(started, total)? }
+}
+
+pub fn check_pins(host: str, addresses: Vec<std.sys.IpAddr>, remaining_ns: u64) fails { TransportError } {
+    if host.is_empty() || addresses.is_empty() { fail unavailable("no source address available") }
+    if remaining_ns == 0 { fail deadline_exceeded() }
+    for address in addresses { check_ip_ssrf(address)? }
+}
+
+priv layer PinnedLookup(host: str, addresses: Vec<str>): http.HostLookup {
+    fn resolve(name: str) -> Vec<str> fails { http.FetchError } {
+        let asked = if parse_address(name) is .Some(address) { address.text() } else { name.clone() }
+        if asked != host { fail http.FetchError.NoAddress { host: name.clone() } }
+        addresses.clone()
+    }
+}
+
+priv fn is_sendable_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 0x20 && b != '\t') || b >= 0x7f { return false }
+    }
+    true
+}
+
+pub fn filter_request_headers(headers: std.BTreeMap<str, str>) -> http.ClientHeaders fails { TransportError } {
+    let entries = headers.entries_cloned()
+    let hosts = header_positions([entry.0.clone() for entry in entries], "host") catch {
+        _ => fail invalid_origin("invalid request headers")
+    }
+    let out = http.ClientHeaders.new()
+    for i in 0..entries.len() {
+        if hosts.contains(i) { continue }
+        http.validate_header_name(entries[i].0) catch { _ => fail invalid_origin("invalid request header name") }
+        if !is_sendable_value(entries[i].1) { fail invalid_origin("invalid request header value") }
+        out.set(entries[i].0, entries[i].1) catch { _ => fail invalid_origin("invalid request header value") }
+    }
+    out
+}
+
+priv fn http_method(name: str) -> http.Method fails { TransportError } {
+    match name {
+        "GET" => http.Method.Get,
+        "HEAD" => http.Method.Head,
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "DELETE" => http.Method.Delete,
+        "PATCH" => http.Method.Patch,
+        "OPTIONS" => http.Method.Options,
+        _ => fail invalid_origin("invalid HTTP method"),
+    }
+}
+
+priv fn parse_payload(bytes: [u8]) -> std.json.Value fails { TransportError } {
+    let bound = std.num.max<u64>(bytes.len(), 1)
+    let limits = dv.json.Limits { max_depth: MAX_PAYLOAD_DEPTH, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let standard = dv.json.Policy.standard()
+    let policy = dv.json.Policy {
+        big_int: standard.big_int,
+        negative_zero: standard.negative_zero,
+        non_finite: standard.non_finite,
+        numbers: .Text,
+        duplicates: .LastWins,
+    }
+    dv.json.parse_with(bytes, limits, policy) catch { dv.json.ParseError { .. } => fail TransportError.InvalidJson }
+}
+
+priv fn response_headers(headers: http.ClientHeaders) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    let entries = headers.entries()
+    for i in 0..entries.len() {
+        out.insert(std.text.lower(entries[i].name), std.text.from_utf8_lossy(entries[i].value.view_of()))
+    }
+    out
+}
+
+priv fn timed_out(problem: http.ClientError) -> bool {
+    match problem {
+        .Request { kind, .. } => kind is http.RequestError.Timeout { .. },
+        .Response { .. } => false,
+    }
+}
+
+priv fn read_limited(mut body: http.BodyHandle) -> std.bytes.Bytes needs { http.Client } fails { TransportError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES) catch {
+            problem => fail if timed_out(problem) {
+                TransportError.Timeout { message: "source response timed out" }
+            } else {
+                unavailable("source HTTP response failed")
+            }
+        }
+        if out.len() + chunk.data.len() > MAX_RESPONSE_BYTES { fail TransportError.ResponseTooLarge }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done { return out }
+    }
+}
+
+priv fn exchange(request: http.ClientRequest) -> HttpResponse needs { http.Client } fails { TransportError } {
+    let opened = http.Client.open(request) catch {
+        problem => fail if timed_out(problem) {
+            TransportError.Timeout { message: "source request timed out" }
+        } else {
+            unavailable("source HTTP request failed")
+        }
+    }
+    let (status, headers, body) = opened.into_parts()
+    let received = response_headers(headers)
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        return HttpResponse { status, payload: .None, headers: received }
+    }
+    let outcome: Result<std.bytes.Bytes, TransportError> = try read_limited(mut body)
+    http.Client.close_body_quiet(move body)
+    match move outcome {
+        .Ok(bytes) => HttpResponse { status, payload: .Some(parse_payload(bytes.view_of())?), headers: received },
+        .Err(problem) => fail problem,
+    }
+}
+
+priv fn send_pinned(request: HttpRequest, timeout_seconds: f64) -> HttpResponse
+    needs { DnsResolver, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { TransportError } {
+    let target = validate_and_resolve_pinned(request.url, timeout_seconds)?
+    let headers = filter_request_headers(request.headers)?
+    let method = http_method(request.method)?
+    check_pins(target.host, target.addresses, target.remaining_ns)?
+    let total_ms = (target.remaining_ns + 999999) / 1000000
+    let outgoing = http.ClientRequest {
+        method,
+        url: target.url.clone(),
+        headers,
+        body: match request.body {
+            .Some(value) => http.ClientBody.Json { data: value.encode() },
+            .None => http.ClientBody.Empty,
+        },
+        timeout: http.ClientTimeout { connect_ms: total_ms, headers_ms: total_ms, total_ms, idle_ms: total_ms },
+        max_response_bytes: std.u64.MAX,
+    }
+    let pins: Vec<str> = [address.text() for address in target.addresses]
+    let wide = false
+    for address in target.addresses { if address is .V6(_) { wide = true } }
+    let config = http.ClientReactorConfig.default().with_max_idle_per_host(0).with_allow_private_ips(wide)
+    provide { PinnedLookup(target.host, pins), DualStack, http.Client.Reactor(config) } { exchange(outgoing)? }
+}
+
+pub layer PinnedTransport: HttpTransport
+    needs { DnsResolver, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn send(request: HttpRequest, timeout_seconds: f64) -> HttpResponse fails { TransportError } {
+        send_pinned(request, timeout_seconds)?
+    }
+}

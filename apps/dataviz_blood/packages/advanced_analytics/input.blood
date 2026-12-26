@@ -1,0 +1,114 @@
+namespace dv.advanced_analytics
+
+pub struct Failure {
+    reason: str
+}
+
+priv fn failure(reason: str) -> Failure { Failure { reason: reason.clone() } }
+
+priv fn check_fields(map: std.json.Value, allowed: [str]) fails { Failure } {
+    let .Object { keys, .. } = map else { return }
+    for i in 0..keys.len() {
+        if !contains_name(allowed, keys.get(i)) { fail failure("unknown_field") }
+    }
+}
+
+priv fn contains_name(names: [str], wanted: str) -> bool {
+    for name in names {
+        if name == wanted { return true }
+    }
+    false
+}
+
+priv fn required(map: std.json.Value, key: str) -> view std.json.Value fails { Failure } {
+    let .Some(found) = map.get_view(key) else { fail failure("missing_field") }
+    found
+}
+
+priv fn array(map: std.json.Value, key: str) -> view std.json.Value fails { Failure } {
+    let found = required(map, key)?
+    if !found.is_array() { fail failure("invalid_array") }
+    found
+}
+
+priv fn string(map: std.json.Value, key: str) -> str fails { Failure } {
+    required(map, key)?.as_str() ?? fail failure("invalid_string")
+}
+
+priv fn optional(map: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = map.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn number_or(map: std.json.Value, key: str, default: f64) -> f64 fails { Failure } {
+    let .Some(found) = optional(map, key) else { return default }
+    finite_number(found) ?? fail failure("invalid_number")
+}
+
+priv fn finite_number(value: std.json.Value) -> Option<f64> {
+    let .Number { value: number } = value else { return .None }
+    try std.num.parse_f64(number.text)
+}
+
+priv fn scalar_key(value: std.json.Value) -> Option<str> {
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => .Some(value.encode()),
+        .Str { value: content } => if content.len() <= 1024 { .Some(value.encode()) } else { .None },
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn text_at(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn is_text(value: std.json.Value, key: str, wanted: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    found.as_str() == .Some(wanted.clone())
+}
+
+priv fn is_flag(value: std.json.Value, key: str, wanted: bool) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    found.as_bool() == .Some(wanted)
+}
+
+priv fn field_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+priv fn is_container(value: std.json.Value) -> bool { value.is_array() || value.is_object() }
+
+priv fn same_number(a: str, b: str) -> bool {
+    if a == b { return true }
+    if !dv.pycompat.is_float_text(a) || !dv.pycompat.is_float_text(b) { return false }
+    let x: Option<f64> = try std.num.parse_f64(a)
+    let y: Option<f64> = try std.num.parse_f64(b)
+    (x ?? 0.0) == (y ?? 1.0)
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && same_number(x.text, y.text),
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}

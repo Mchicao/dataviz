@@ -1,0 +1,186 @@
+namespace dv.powerbi_compiler
+
+priv const SORT_UNTRANSLATED: str = "source sort has no exact query translation"
+priv const PBIX_UNAVAILABLE: str = "PBIX projections unavailable for this model"
+
+priv fn has_broken_group(request: Request, index: Index, raw: std.json.Value, mut state: State) -> bool fails { Fail } {
+    for target in group_ref_targets(raw)? {
+        let .Some(column) = target else { return true }
+        let expr: Option<u64> = index.field_expressions.get_cloned((column.entity.clone(), column.name.clone())) ?? .None
+        if !executable(request, expr, mut state.work)? { return true }
+    }
+    false
+}
+
+priv fn read_roles(request: Request, index: Index, node: Node, name: str, kind: str, mut state: State) -> Vec<RoleRef> fails { Fail } {
+    let roles: Vec<RoleRef> = []
+    let pbix = at(node.raw, ["pbix_bindings"])
+    if pbix.is_array() {
+        roles = pbix_roles(items_of(pbix), kind, index, node.raw)
+        if roles.is_empty() {
+            block(mut state, name, PBIX_UNAVAILABLE)
+            note(mut state, "$name: $PBIX_UNAVAILABLE")
+        }
+    } else {
+        roles = visual_roles(node, name, kind, index, request.tables, mut state)?
+    }
+    if has_broken_group(request, index, node.raw, mut state)? {
+        note(mut state, "$name: PBIR GroupRef target has no executable grouping expression; visual bindings unavailable")
+        return []
+    }
+    roles
+}
+
+priv fn read_sort_keys(request: Request, index: Index, raw: std.json.Value, roles: Vec<RoleRef>, name: str, kind: str, mut state: State) -> Vec<SortKey> fails { Fail } {
+    if at(raw, ["pbix_bindings"]).is_array() {
+        if raw.get_view("pbix_order_by") is .Some(order) {
+            if roles.is_empty() { return [] }
+            if pbix_sort_keys(trend_sorts(request, order, name, mut state)?, roles) is .Some(keys) { return keys.clone() }
+            note(mut state, "$name: unsupported PBIX sort preserved in SourceAST; no partial order applied")
+            block(mut state, name, SORT_UNTRANSLATED)
+        } else if is_bar(kind) {
+            note(mut state, "$name: Power BI implicit sort is unavailable; input order preserved")
+        }
+        return []
+    }
+    pbir_sort_keys(request, raw, roles, kind, name, index.tokens, mut state)?
+}
+
+priv fn analysis_target(raw: std.json.Value) -> Option<str> {
+    let drivers = items_of(at(raw, ["visual", "objects", "keyDrivers"]))
+    if drivers.len() != 1 || !has(drivers[0], "properties") { return .None }
+    let properties = at(drivers[0], ["properties"])
+    if has(properties, "numericTargetSelectedKind") { return .None }
+    let .Some(value) = text_at(properties, ["targetValue", "expr", "Literal", "Value"]) else { return .None }
+    if value.len() < 6 || !value.starts_with("'''") || !value.ends_with("'''") { return .None }
+    let label = value[3..value.len() - 3].clone()
+    let size: u64 = 0
+    for _ in label.chars() { size += 1 }
+    if size < 1 || size > 256 { return .None }
+    .Some(label.replace("''", "'"))
+}
+
+priv fn is_ai_visual(pbir_type: str) -> bool {
+    pbir_type == "keyDriversVisual" || pbir_type == "decompositionTreeVisual" || pbir_type == "qnaVisual"
+}
+
+priv fn reduction_properties(pbir_type: str, roles: Vec<RoleRef>, raw: std.json.Value, ordered: bool) -> std.json.Value {
+    let pairs: Vec<(str, str)> = []
+    let aggregates: Vec<Option<str>> = []
+    for entry in roles {
+        pairs.push((entry.role.clone(), entry.reference.clone()))
+        aggregates.push(entry.aggregate.clone())
+    }
+    dv.render_plan.data_reduction(pbir_type, pairs, aggregates, at(raw, ["pbix_data_reduction"]), ordered)
+}
+
+priv fn extend_properties(mut visual: PresVisual, extra: std.json.Value) {
+    let names = keys_of(extra)
+    for i in 0..names.len() { set_member(mut visual.properties, names[i], member_at(extra, i)) }
+}
+
+priv fn keeps_blank_rows(raw: std.json.Value) -> bool {
+    for key in ["pbix_blank_groups_omitted", "pbix_empty_items_omitted"] { if at(raw, [key.clone()]).as_bool() ?? false { return true } }
+    let roles = at(raw, ["visual", "query", "queryState"])
+    for role in keys_of(roles) { if at(roles, [role.clone(), "showAll"]).as_bool() ?? false { return true } }
+    false
+}
+
+priv fn enrich(mut visual: PresVisual, spec: Spec, pbir_type: str, raw: std.json.Value, ordered: bool, mut state: State) {
+    if pbir_type == "image" && has(raw, "dashboard_image") { set_member(mut visual.properties, "image", at(raw, ["dashboard_image"])) }
+    if pbir_type == "keyDriversVisual" {
+        if analysis_target(raw) is .Some(label) { set_member(mut visual.properties, "analysis_target", text_json(label)) }
+    }
+    let style = display_style(pbir_type, raw)
+    if style.len() > 0 { set_member(mut visual.properties, "display_style", style) }
+    if keeps_blank_rows(raw) { set_member(mut visual.properties, "keep_blank_rows", bool_json(true)) }
+    if is_ai_visual(pbir_type) {
+        if spec.kind == "qna" || !has_role(spec.roles, "value") || !has_role(spec.roles, "x_axis") {
+            block(mut state, spec.name, "Power BI AI visual has no reproducible query translation")
+        }
+    } else if !spec.roles.is_empty() {
+        extend_properties(mut visual, reduction_properties(pbir_type, spec.roles, raw, ordered))
+    }
+    if at(raw, ["pbix_query_shape_unsupported"]).as_bool() ?? false {
+        block(mut state, spec.name, "PBIX query requires hidden projections or unsupported grouping semantics")
+    }
+    if at(raw, ["pbix_blank_groups_omitted"]).as_bool() ?? false {
+        note(mut state, "${spec.name}: groups whose suppressed measure is blank are omitted")
+    }
+    if at(raw, ["pbix_empty_items_omitted"]).as_bool() ?? false { note(mut state, "${spec.name}: items without data are omitted") }
+    if at(raw, ["pbix_overlay_omitted"]).as_bool() ?? false {
+        note(mut state, "${spec.name}: forecast and anomaly overlays are omitted; the source series is unchanged")
+    }
+    if spec.kind == "scatter" {
+        for item in items_of(at(raw, ["pbix_bindings"])) {
+            if text_at(item, ["role"]) != .Some("Gradient") { continue }
+            note(mut state, "${spec.name}: the color saturation value is shown in the tooltip")
+            break
+        }
+    }
+}
+
+priv fn qualify_mixed_aggregates(mut roles: Vec<RoleRef>) {
+    let first = std.BTreeMap.new<str, Option<str>>()
+    for i in 0..roles.len() {
+        let reference = roles[i].reference.clone()
+        let aggregate = roles[i].aggregate.clone()
+        if first.get_cloned(reference) is .Some(known) {
+            if known != aggregate { roles[i].reference = "${reference}__${aggregate ?? "value"}" }
+        } else {
+            first.insert(reference, aggregate)
+        }
+    }
+}
+
+priv struct PageVisual {
+    node_index: u64
+    native_id: str
+    spec: Spec
+    presentation: PresVisual
+}
+
+priv fn has_legend(roles: Vec<RoleRef>) -> bool {
+    for entry in roles {
+        if (entry.role == "series" || entry.role == "color") && entry.reference.starts_with("field:") { return true }
+    }
+    false
+}
+
+priv fn page_visual(request: Request, index: Index, node_index: u64, page_id: str, groups: std.BTreeMap<str, std.json.Value>, toggles: Toggles, mut state: State) -> PageVisual fails { Fail } {
+    tick(mut state.work)?
+    let node = request.nodes[node_index].clone()
+    let pbir_type = node.visual_type.clone()
+    let name = "$page_id::${node.visual_id}"
+    let kind = visual_kind(pbir_type)
+    let unknown = pbir_visual_kind(pbir_type).is_none() && family(pbir_type).is_none()
+    if unknown && (at(node.raw, ["pbix_bindings"]).is_array() || at(node.raw, ["visual", "query"]).is_object() || !node.projections.is_null()) { kind = "custom_visual" }
+    if !pbir_type.is_empty() && unknown {
+        note(mut state, "$name: PBIR visualType ${repr(request.tables, pbir_type)} has no direct neutral kind; preserved as an unsupported intent")
+    }
+    let roles: Vec<RoleRef> = []
+    if kind != "shape" && kind != "text_box" { roles = read_roles(request, index, node, name, kind, mut state)? }
+    if pbir_type == "cardVisual" && has_role(roles, "value_2") { kind = "multi_row_card" }
+    let legend = has_legend(roles)
+    if pbir_type == "barChart" && (legend || stacks_measures(roles, "x_axis")) { kind = "stacked_bar" }
+    if pbir_type == "columnChart" && (legend || stacks_measures(roles, "y_axis")) { kind = "stacked_column" }
+    let custom = deneb(pbir_type, node.raw, mut roles)
+    if custom.is_some() { kind = "custom_visual" }
+    let title = node.name.clone()
+    let unnamed = title.is_empty() || title == pbir_type
+    if pbir_type == "aiNarratives" && unnamed { kind = "custom_visual" }
+    if kind == "custom_visual" && unnamed { title = readable_title(pbir_type) }
+    if kind == "shape" { title = "" }
+    let sort_keys = read_sort_keys(request, index, node.raw, roles, name, kind, mut state)?
+    roles = without_unconverted_tooltips(request, roles, sort_keys, name, mut state)?
+    if !roles.is_empty() && request.model.name.is_empty() { fail value_error("from_datasource es obligatorio") }
+    let spec = Spec { name, kind, page: page_id.clone(), title, roles, geometry: read_geometry(node.raw, authored_hidden(node.raw, groups))?, revealed: toggles.revealed.contains(name), format_string: .None }
+    let presentation = presentation_visual(spec, pbir_type, sort_keys, index)?
+    if spec.kind == "shape" { set_member(mut presentation.properties, "shape", shape_spec(node.raw)) }
+    if custom is .Some(found) { set_member(mut presentation.properties, "custom_visual_spec", found.clone()) }
+    if spec.revealed { set_member(mut presentation.properties, "shown_by_action", bool_json(true)) }
+    enrich(mut presentation, spec, pbir_type, node.raw, !sort_keys.is_empty(), mut state)
+    qualify_mixed_aggregates(mut spec.roles)
+    spec.format_string = visual_format(presentation.bindings, spec.kind, index.metric_names)
+    PageVisual { node_index, native_id: node.visual_id.clone(), spec, presentation }
+}

@@ -1,0 +1,161 @@
+namespace dv.dataset_snapshot
+
+priv const JULIAN_EPOCH_DAY: i64 = 2440588
+
+priv struct Deltas {
+    values: Vec<i64>
+    end: u64
+}
+
+priv fn packed_bits(data: [u8], start: u64, width: u64) -> u64 fails { Broken } {
+    if (start + width + 7) / 8 > data.len() { fail Broken { at: start / 8 } }
+    let value: u64 = 0
+    for i in 0..width {
+        let place = start + i
+        value |= ((data[place / 8] >> (place % 8).to_u8()) & 1).to_u64() << i
+    }
+    value
+}
+
+priv fn fits(value: i64, bits: u64) -> bool { bits == 64 || (value >= MIN_I32 && value <= MAX_I32) }
+
+@overflow(wrap)
+priv fn next_value(last: i64, least: i64, extra: u64, bits: u64) -> i64 {
+    let sum = last.cast_unsigned() + least.cast_unsigned() + extra
+    if bits == 64 { sum.cast_signed() } else { (sum & 0xffffffff).to_u32().cast_signed().to_i64() }
+}
+
+priv fn read_block(data: [u8], mut deltas: Deltas, total: u64, minis: u64, size: u64, bits: u64) fails { Broken } {
+    let least = zigzag(data, mut deltas.end)?
+    if !fits(least, bits) || minis > data.len() - deltas.end { fail Broken { at: deltas.end } }
+    let widths = deltas.end
+    deltas.end += minis
+    for i in 0..minis {
+        let left = total - deltas.values.len()
+        if left == 0 { return }
+        let width = data[widths + i].to_u64()
+        if width > bits { fail Broken { at: widths + i } }
+        for at in 0..std.num.min(left, size) {
+            let extra = packed_bits(data, deltas.end * 8 + at * width, width)?
+            deltas.values.push(next_value(deltas.values[deltas.values.len() - 1], least, extra, bits))
+        }
+        deltas.end += width * size / 8
+        if deltas.end > data.len() && deltas.values.len() < total { fail Broken { at: widths } }
+    }
+}
+
+priv fn read_deltas(data: [u8], start: u64, bits: u64, most: u64) -> Deltas fails { Broken } {
+    let at = start
+    let block = varint(data, mut at)?
+    let minis = varint(data, mut at)?
+    let total = varint(data, mut at)?
+    let first = zigzag(data, mut at)?
+    if minis == 0 || block > MAX_RUN || total > most || !fits(first, bits) { fail Broken { at } }
+    if block == 0 && total > 1 { fail Broken { at } }
+    if block % 128 != 0 || block % minis != 0 || block / minis % 32 != 0 { fail Broken { at } }
+    let deltas = Deltas { values: [], end: at }
+    if total == 0 { return deltas }
+    deltas.values.push(first)
+    while deltas.values.len() < total { read_block(data, mut deltas, total, minis, block / minis, bits)? }
+    deltas
+}
+
+priv fn plain_numbers(data: [u8], physical: Physical, most: u64) -> std.bytes.Bytes fails { Broken } {
+    if physical != .Int32 && physical != .Int64 { fail broken() }
+    let deltas = read_deltas(data, 0, if physical == .Int32 { 32 } else { 64 }, most)?
+    let out = std.bytes.Bytes.new()
+    for value in deltas.values {
+        if physical == .Int32 {
+            out.push_u32_le((value.cast_unsigned() & 0xffffffff).to_u32())
+        } else {
+            out.push_u64_le(value.cast_unsigned())
+        }
+    }
+    out
+}
+
+priv fn read_lengths(data: [u8], start: u64, most: u64) -> Deltas fails { Broken } {
+    let lengths = read_deltas(data, start, 32, most)?
+    if lengths.end > data.len() { fail broken() }
+    for value in lengths.values { if value < 0 { fail broken() } }
+    lengths
+}
+
+priv fn plain_lengths(data: [u8], physical: Physical, most: u64) -> std.bytes.Bytes fails { Broken } {
+    if physical != .ByteArray { fail broken() }
+    let lengths = read_lengths(data, 0, most)?
+    let out = std.bytes.Bytes.new()
+    let at = lengths.end
+    for value in lengths.values {
+        let start = at
+        skip_bytes(data, mut at, value.to_u64())?
+        out.push_u32_le(value.to_u32())
+        out.push_bytes(data[start..at])
+    }
+    out
+}
+
+priv fn plain_prefixed(data: [u8], physical: Physical, width: u64, most: u64, max_bytes: u64) -> std.bytes.Bytes fails { Broken } {
+    if physical != .ByteArray && physical != .Fixed { fail broken() }
+    let prefixes = read_lengths(data, 0, most)?
+    let suffixes = read_lengths(data, prefixes.end, most)?
+    if prefixes.values.len() != suffixes.values.len() { fail broken() }
+    let out = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    let at = suffixes.end
+    for i in 0..prefixes.values.len() {
+        let start = at
+        skip_bytes(data, mut at, suffixes.values[i].to_u64())?
+        last.truncate(std.num.min(prefixes.values[i].to_u64(), last.len()))
+        last.push_bytes(data[start..at])
+        if out.len() + last.len() + 4 > max_bytes { fail broken() }
+        if physical == .ByteArray {
+            out.push_u32_le(last.len().to_u32())
+        } else if last.len() != width {
+            fail broken()
+        }
+        out.push_bytes(last.view_of())
+    }
+    out
+}
+
+priv fn plain_streams(data: [u8], physical: Physical, width: u64) -> std.bytes.Bytes fails { Broken } {
+    let size: u64 = match physical {
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .Fixed => width,
+        .Boolean | .Int96 | .ByteArray => fail broken(),
+    }
+    if size == 0 || data.len() % size != 0 { fail broken() }
+    let count = data.len() / size
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for at in 0..count {
+        for i in 0..size { out.push_byte(data[i * count + at]) }
+    }
+    out
+}
+
+priv fn plain_values(encoding: i64, data: [u8], physical: Physical, width: u64, most: u64, max_bytes: u64) -> std.bytes.Bytes
+    fails { Broken } {
+    match encoding {
+        5 => plain_numbers(data, physical, most)?,
+        6 => plain_lengths(data, physical, most)?,
+        7 => plain_prefixed(data, physical, width, most, max_bytes)?,
+        9 => plain_streams(data, physical, width)?,
+        _ => fail broken(),
+    }
+}
+
+priv fn bit_packed_levels(data: [u8], rows: u64) -> Vec<u8> fails { Broken } {
+    if (rows + 7) / 8 > data.len() { fail broken() }
+    let levels: Vec<u8> = []
+    for i in 0..rows { levels.push((data[i / 8] >> (7 - i % 8).to_u8()) & 1) }
+    levels
+}
+
+@overflow(wrap)
+priv fn legacy_timestamp(data: [u8], nanos: bool) -> i64 {
+    let of_day = std.bytes.load_u64_le(data, 0).cast_signed()
+    let days = std.bytes.load_u32_le(data, 8).cast_signed().to_i64() - JULIAN_EPOCH_DAY
+    if nanos { days * 86400000000000 + of_day } else { days * 86400000000 + of_day / 1000 }
+}

@@ -1,0 +1,123 @@
+namespace dv.store_authoring
+
+priv fn materialization_refusal(materialization: Materialization) -> str {
+    match (try validate_materialization(materialization)) {
+        .Ok(_) => "OK"
+        .Err(problem) => problem.message.clone()
+    }
+}
+
+test "job materialization is validated before any write" {
+    let empty = Materialization {}
+    assert materialization_refusal(empty) == "render_plan materialization is required"
+    let valid = Materialization { render_plan: stored_json("{}")? }
+    assert materialization_refusal(valid) == "OK"
+    let listed = Option.Some(stored_json("[]")?)
+    valid.credential_scan = listed.clone()
+    assert materialization_refusal(valid) == "credential_scan materialization is invalid"
+    valid.interaction_ir = listed.clone()
+    assert materialization_refusal(valid) == "interaction_ir materialization is invalid"
+    valid.presentation_ir = listed.clone()
+    assert materialization_refusal(valid) == "presentation_ir materialization is invalid"
+    valid.semantic_model = listed.clone()
+    assert materialization_refusal(valid) == "semantic_model materialization is invalid"
+    valid.datasets = listed.clone()
+    assert materialization_refusal(valid) == "datasets materialization is invalid"
+    valid.runtime_results = listed
+    assert materialization_refusal(valid) == "runtime_results materialization is invalid"
+    let partial = Materialization { render_plan: stored_json("{}")?, semantic_model: .Some(stored_json("{}")?) }
+    let refused = try require_canonical_set(partial)
+    assert refused is .Err(problem) && problem.message == "canonical version materialization requires all three IRs together"
+}
+
+test "the legacy dataset wire requires name, columns and rows" {
+    assert is_legacy_dataset_wire(.None)
+    for content in ["{}", "{\"sales\":{\"name\":\"sales\",\"columns\":[],\"rows\":[]}}"] {
+        assert is_legacy_dataset_wire(.Some(stored_json(content)?))
+    }
+    for content in ["[]", "{\"sales\":[]}", "{\"sales\":{\"name\":\"sales\",\"rows\":[]}}"] {
+        assert !is_legacy_dataset_wire(.Some(stored_json(content)?))
+    }
+}
+
+priv fn viewed(plan: str, presentation: Option<str>, interaction: Option<str>) -> str fails { dv.service_core.ServiceError } {
+    let shown: Option<std.json.Value> = .None
+    let acting: Option<std.json.Value> = .None
+    if presentation is .Some(content) { shown = .Some(stored_json(content)?) }
+    if interaction is .Some(content) { acting = .Some(stored_json(content)?) }
+    viewer_plan(stored_json(plan)?, shown, acting).encode()
+}
+
+test "the viewer plan only exposes navigation metadata" {
+    let interaction = Option.Some(
+        r#"{"pages":[{"page_id":"p","navigations":[{"kind":"url","trigger_source_id":"v"},{"kind":"back","trigger_source_id":"v","x":1}],"drills":[{"target_visual_id":"v","drill_through_page_id":"q"},{"target_visual_id":"w","drill_through_page_id":null}]},{"page_id":"z"}]}"#,
+    )
+    let plan = r#"{"visuals":[],"metadata":{"t":1}}"#
+    assert viewed(plan, .None, interaction)? == r#"{"visuals":[],"metadata":{"t":1,"interaction_ir":{"pages":[{"page_id":"p","navigations":[{"kind":"back","trigger_source_id":"v","target_page_id":null}],"drills":[{"target_visual_id":"v","hierarchy_levels":null,"drill_through_page_id":"q","allow_drill_down":null,"allow_drill_up":null}]}]}}}"#
+    assert viewed(plan, .None, .None)? == plan
+    for unchanged in [r#"{"metadata":{"interaction_ir":{}}}"#, r#"{"metadata":[]}"#, "[]"] {
+        assert viewed(unchanged, .None, interaction)? == unchanged
+    }
+}
+
+test "the viewer plan carries the visuals a bookmark button sets" {
+    let interaction = r#"{"pages":[{"page_id":"p","navigations":[{"kind":"bookmark","trigger_source_id":"a","parameters":{"show":["x"],"hide":[],"other":1}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q","parameters":{}},{"kind":"back","trigger_source_id":"c","parameters":{"show":["x"],"label":"L"}},{"kind":"bookmark","trigger_source_id":"d","parameters":{"label":"Sales","show":["x"],"other":1}},{"kind":"bookmark","trigger_source_id":"e","parameters":{"label":""}}]}]}"#
+    let viewed_plan = viewed(r#"{"visuals":[]}"#, .None, .Some(interaction))?
+    assert viewed_plan.contains(r#""navigations":[{"kind":"bookmark","trigger_source_id":"a","target_page_id":null,"parameters":{"show":["x"],"hide":[]}},{"kind":"bookmark","trigger_source_id":"b","target_page_id":"q"},{"kind":"back","trigger_source_id":"c","target_page_id":null},{"kind":"bookmark","trigger_source_id":"d","target_page_id":null,"parameters":{"label":"Sales","show":["x"],"hide":null}},{"kind":"bookmark","trigger_source_id":"e","target_page_id":null}]"#)
+}
+
+test "the viewer plan carries page names and chosen colors" {
+    let presentation = r#"{"pages":[{"page_id":"resumen","name":"Resumen de Ventas","visuals":[{"visual_id":"default","style":{"primary_color":"\u0023111827","color_palette":["\u00232563eb"]}},{"visual_id":"palette","style":{"primary_color":"\u0023111827","color_palette":["\u00237C3AED"]}},{"visual_id":"primary","style":{"primary_color":"\u0023ff0000","color_palette":["\u00232563EB"]}},{"visual_id":"unsafe","style":{"primary_color":"red;}","color_palette":["url(x)"]}},{"visual_id":"plain"}]},{"page_id":"same","name":"same","visuals":[]}]}"#
+    assert viewed("{\"visuals\":[]}", .Some(presentation), .None)? == "{\"visuals\":[],\"metadata\":{\"page_titles\":{\"resumen\":\"Resumen de Ventas\"},\"visual_accents\":{\"palette\":\"#7C3AED\",\"primary\":\"#ff0000\"}}}"
+}
+
+test "the viewer plan carries the dashboard title" {
+    let named = Option.Some(r#"{"title":"Sales overview","pages":[]}"#)
+    assert viewed("{\"visuals\":[]}", named, .None)? == r#"{"visuals":[],"metadata":{"title":"Sales overview"}}"#
+    let kept = r#"{"visuals":[],"metadata":{"title":"Kept"}}"#
+    assert viewed(kept, named, .None)? == kept
+}
+
+priv fn provenance(origin: str) -> Option<str> {
+    .Some("{\"metadata\":{\"origin\":\"$origin\"},\"pages\":[{\"page_id\":\"a1\",\"name\":\"Sales\",\"display_name\":\"Sales overview\"},{\"page_id\":\"b2\",\"name\":\"Detail\",\"display_name\":\"\"}]}")
+}
+
+test "the viewer plan restores Power BI provenance lost by edits" {
+    let edited = r#"{"visuals":[],"metadata":{"derivation":"d"}}"#
+    assert viewed(edited, provenance("power_bi"), .None)? == r#"{"visuals":[],"metadata":{"derivation":"d","origin":"power_bi","page_titles":{"a1":"Sales overview","b2":"Detail"}}}"#
+    assert viewed(edited, provenance("tableau"), .None)? == r#"{"visuals":[],"metadata":{"derivation":"d","page_titles":{"a1":"Sales overview","b2":"Detail"}}}"#
+    let imported = r#"{"metadata":{"origin":"power_bi","page_titles":{"a1":"Kept"}}}"#
+    assert viewed(imported, provenance("power_bi"), .None)? == imported
+}
+
+priv fn sample_version(semantic: Option<str>) -> QueryVersion fails { dv.service_core.ServiceError } {
+    QueryVersion {
+        semantic_model: json_column(semantic)?,
+        presentation_ir: .None,
+        interaction_ir: .None,
+        checksum: "c",
+        dataset_binding_sha256: .None,
+        runtime_revision: "1:(0,1)",
+    }
+}
+
+priv const SECURED_MODEL: str = r#"{"schema_version":"2.0.0","name":"m","entities":[{"name":"Sales","fields":[{"name":"region","data_type":"string"}]}],"rls_intents":[{"name":"region","entity":"Sales","expression":{"kind":"literal","value":true,"data_type":"boolean"},"roles":["viewer"]}]}"#
+
+test "semantic row level security requires an authenticated principal" {
+    let secured = sample_version(.Some(SECURED_MODEL))?
+    let refused = try secured.semantic_model_for_analytics(false)
+    assert refused is .Err(problem) && problem.status == 403 && problem.code == "SEMANTIC_RLS_UNAVAILABLE"
+    assert secured.semantic_model_for_analytics(true)?.is_some()
+}
+
+test "invalid or mismatched models are never queried" {
+    assert sample_version(.None)?.semantic_model_for_analytics(false)?.is_none()
+    let invalid = try sample_version(.Some("{\"name\":\"m\"}"))?.semantic_model_for_analytics(true)
+    assert invalid is .Err(problem) && problem.message == "Persisted semantic model is invalid."
+    let mismatched = sample_version(.Some("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}"))?
+    mismatched.presentation_ir = .Some(stored_json("{\"schema_version\":\"1.0.0\",\"doc_id\":\"d\"}")?)
+    mismatched.interaction_ir = .Some(stored_json("{\"schema_version\":\"1.1.0\",\"doc_id\":\"d\"}")?)
+    let refused = try mismatched.semantic_model_for_analytics(true)
+    assert refused is .Err(problem) && problem.message == "Persisted canonical version checksum does not match its three-IR content."
+    assert mismatched.identity() == "[\"c\",null,{\"schema_version\":\"2.0.0\",\"name\":\"m\"},{\"schema_version\":\"1.0.0\",\"doc_id\":\"d\"},{\"schema_version\":\"1.1.0\",\"doc_id\":\"d\"}]"
+}

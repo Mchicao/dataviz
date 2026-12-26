@@ -1,0 +1,163 @@
+namespace dv.dax_parser.dates
+
+pub const FIRST_YEAR: i64 = 1
+pub const LAST_YEAR: i64 = 9999
+priv const CHRONO_FIRST_YEAR: i64 = -262143
+priv const CHRONO_LAST_YEAR: i64 = 262142
+priv const MAX_MONTHS: i64 = 4294967295
+priv const MAX_DAYS: i64 = 106751991167
+pub const SECOND: u64 = 1000000000
+pub const DAY_NANOS: u64 = 86400000000000
+
+@derive(Copy, Eq)
+pub struct Moment {
+    pub day: i64
+    pub nanos: u64
+}
+
+@derive(Copy)
+pub struct Parts {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+}
+
+pub fn day_of(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < CHRONO_FIRST_YEAR || year > CHRONO_LAST_YEAR || month < 1 || month > 12 || day < 1 { return .None }
+    let place = std.time.Month(month.to_u8())
+    if day > std.time.days_in_month(year.to_i32(), place).to_i64() { return .None }
+    let date = std.time.date(year.to_i32(), place, std.time.Day(day.to_u8())) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(date))
+}
+
+pub fn parts(day: i64) -> Parts {
+    let date = std.time.civil_from_days(day)
+    Parts { year: date.year.to_i64(), month: date.month.to_i64(), day: date.day.to_i64() }
+}
+
+pub fn in_calendar(day: i64) -> bool {
+    day >= std.time.CIVIL_MIN_DAY && day <= std.time.CIVIL_MAX_DAY && parts(day).year >= FIRST_YEAR && parts(day).year <= LAST_YEAR
+}
+
+pub fn floor_div(value: i64, by: i64) -> i64 {
+    let quotient = value / by
+    if value % by < 0 { quotient - 1 } else { quotient }
+}
+
+pub fn moved(start: i64, months: i64, days: i64) -> Option<i64> {
+    if months > MAX_MONTHS || months < -MAX_MONTHS || days > MAX_DAYS || days < -MAX_DAYS { return .None }
+    let from = parts(start)
+    let total = from.year * 12 + from.month - 1 + months
+    let year = floor_div(total, 12)
+    if year < CHRONO_FIRST_YEAR || year > CHRONO_LAST_YEAR { return .None }
+    let month = total - year * 12 + 1
+    let limit = std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_i64()
+    let .Some(first) = day_of(year, month, std.num.min<i64>(from.day, limit)) else { return .None }
+    let day = first + days
+    if in_calendar(day) { .Some(day) } else { .None }
+}
+
+pub fn calendar_day(year: i64, month: i64, day: i64) -> Option<i64> {
+    let .Some(first) = day_of(1900, 1, 1) else { return .None }
+    let shift: Option<i64> = try {
+        year.checked_sub(1900)?.checked_mul(12)?.checked_add(month.checked_sub(1)?)?
+    }
+    let extra: Option<i64> = try day.checked_sub(1)
+    let .Some(months) = shift else { return .None }
+    let .Some(days) = extra else { return .None }
+    let .Some(found) = moved(first, months, days) else { return .None }
+    if parts(found).year >= 1900 { .Some(found) } else { .None }
+}
+
+pub fn day_text(day: i64) -> str {
+    let found = parts(day)
+    let out = if found.year > LAST_YEAR { "+" } else { "" }
+    std.text.push_u64_pad_start(mut out, found.year.to_u64(), 4, std.text.Char('0'))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, found.month.to_u64(), 2, std.text.Char('0'))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, found.day.to_u64(), 2, std.text.Char('0'))
+    out
+}
+
+pub fn weekday(day: i64) -> u64 { floor_mod(day + 3, 7).to_u64() }
+
+pub fn floor_mod(value: i64, by: i64) -> i64 { value - floor_div(value, by) * by }
+
+pub fn ordinal(day: i64) -> i64 {
+    day - (day_of(parts(day).year, 1, 1) ?? day)
+}
+
+pub fn iso_week(day: i64) -> i64 {
+    let thursday = day - weekday(day).to_i64() + 3
+    ordinal(thursday) / 7 + 1
+}
+
+priv fn push_two(mut out: str, value: u64) {
+    std.text.push_u64_pad_start(mut out, value, 2, std.text.Char('0'))
+}
+
+pub fn stamp_text(moment: Moment) -> str {
+    let out = day_text(moment.day)
+    let seconds = moment.nanos / SECOND
+    out.push("T")
+    push_two(mut out, seconds / 3600)
+    out.push(":")
+    push_two(mut out, seconds / 60 % 60)
+    out.push(":")
+    push_two(mut out, seconds % 60)
+    let nanos = moment.nanos % SECOND
+    if nanos == 0 { return out }
+    out.push(".")
+    if nanos % 1000000 == 0 {
+        std.text.push_u64_pad_start(mut out, nanos / 1000000, 3, std.text.Char('0'))
+    } else if nanos % 1000 == 0 {
+        std.text.push_u64_pad_start(mut out, nanos / 1000, 6, std.text.Char('0'))
+    } else {
+        std.text.push_u64_pad_start(mut out, nanos, 9, std.text.Char('0'))
+    }
+    out
+}
+
+pub fn digits_at(text: str, at: u64, count: u64) -> Option<u64> {
+    if at > text.len() || text.len() - at < count { return .None }
+    let value: u64 = 0
+    for i in at..at + count {
+        let byte = text.byte(i)
+        if byte < '0' || byte > '9' { return .None }
+        value = value * 10 + (byte - '0').to_u64()
+    }
+    .Some(value)
+}
+
+pub fn day_at(text: str, at: u64) -> Option<i64> {
+    let .Some(year) = digits_at(text, at, 4) else { return .None }
+    let .Some(month) = digits_at(text, at + 5, 2) else { return .None }
+    let .Some(day) = digits_at(text, at + 8, 2) else { return .None }
+    if text.byte(at + 4) != '-' || text.byte(at + 7) != '-' { return .None }
+    day_of(year.to_i64(), month.to_i64(), day.to_i64())
+}
+
+pub struct Fraction {
+    pub nanos: u64
+    pub end: u64
+}
+
+pub fn fraction_at(text: str, at: u64) -> Option<Fraction> {
+    if at >= text.len() || text.byte(at) != '.' { return .Some(Fraction { nanos: 0, end: at }) }
+    let end = at + 1
+    let nanos: u64 = 0
+    let scale: u64 = SECOND
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+        scale = scale / 10
+        nanos += (text.byte(end) - '0').to_u64() * scale
+        end += 1
+    }
+    if end == at + 1 { return .None }
+    .Some(Fraction { nanos, end })
+}
+
+pub fn clock_nanos(hour: u64, minute: u64, second: u64, fraction: u64) -> Option<u64> {
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some((hour * 3600 + minute * 60 + second) * SECOND + fraction)
+}

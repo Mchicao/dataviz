@@ -1,0 +1,103 @@
+namespace dv.service_migration
+
+priv struct FieldTitles {
+    titles: std.BTreeMap<str, str>
+    datasources: Vec<str>
+}
+
+priv fn no_titles() -> FieldTitles { FieldTitles { titles: std.BTreeMap.new<str, str>(), datasources: [] } }
+
+priv fn is_bracket(value: u8) -> bool { value == 91 || value == 93 }
+
+priv fn bare_name(name: str) -> str {
+    let start: u64 = 0
+    let end = name.len()
+    while start < end && is_bracket(name.byte(start)) { start += 1 }
+    while end > start && is_bracket(name.byte(end - 1)) { end -= 1 }
+    name[start..end].clone()
+}
+
+priv fn collect_titles(node: SourceNode, mut found: FieldTitles) {
+    if node.kind == "datasource" {
+        found.datasources.push("${node.name}.")
+    } else if node.kind == "field" || node.kind == "calculation" || node.kind == "parameter" {
+        let title = text_of(node.attributes, "caption")
+        let name = bare_name(node.name)
+        if !title.is_empty() && !found.titles.contains(name) { found.titles.insert(name, title) }
+    }
+    for child in node.children { collect_titles(child, mut found) }
+}
+
+priv fn field_titles(document: SourceAst) -> FieldTitles {
+    let found = no_titles()
+    collect_titles(document.root, mut found)
+    found
+}
+
+priv fn field_title(titles: FieldTitles, name: str) -> str {
+    let shown = name.clone()
+    for datasource in titles.datasources {
+        if name.starts_with(datasource) {
+            shown = name[datasource.len()..name.len()].clone()
+            break
+        }
+    }
+    titles.titles.get_cloned(bare_name(shown)) ?? shown
+}
+
+priv fn is_all_digits(value: str) -> bool {
+    for i in 0..value.len() { if value.byte(i) < 48 || value.byte(i) > 57 { return false } }
+    true
+}
+
+priv fn column_start(name: str) -> u64 {
+    let .Ok(at) = try name.rfind("].[") else { return 0 }
+    at + 3
+}
+
+priv fn reference_title(titles: FieldTitles, name: str) -> str {
+    if !name.starts_with("[") { return name.clone() }
+    let start = column_start(name)
+    let column = bare_name(name[start..name.len()].clone())
+    if titles.titles.contains(column) { return field_title(titles, column) }
+    let parts: Vec<str> = []
+    for part in column.split(":") { parts.push(part.clone()) }
+    if parts.len() > 3 && is_all_digits(parts[parts.len() - 1]) { let _ = try parts.pop() }
+    if parts.len() == 2 && parts[0].is_empty() { return parts[1].clone() }
+    if parts.len() < 3 { return field_title(titles, column) }
+    let base: Vec<str> = []
+    for index in 1..parts.len() - 1 { base.push(parts[index].clone()) }
+    field_title(titles, std.text.join(base, ":"))
+}
+
+test "notices name fields as the report shows them" {
+    let titles = no_titles()
+    titles.titles.insert("Calculation_7", "Margin")
+    titles.datasources.push("federated.0ab.")
+    for (reference, shown) in [
+        ("[Calculation_7]", "Margin"),
+        ("[federated.0ab].[usr:Calculation_7:nk:1]", "Margin"),
+        ("[federated.0ab].[sum:Region:qk]", "Region"),
+        ("[federated.0ab].[:Measure Names]", "Measure Names"),
+        ("[federated.0ab].[Region]", "Region"),
+        ("[federated.0ab].[Ámbito año ñ]", "Ámbito año ñ"),
+        ("Calculation_7 by month", "Calculation_7 by month"),
+    ] {
+        assert reference_title(titles, reference) == shown
+    }
+    for (name, shown) in [
+        ("Calculation_7", "Margin"),
+        ("federated.0ab.Calculation_7", "Margin"),
+        ("federated.0ab.Region", "Region"),
+        ("Action (Region)", "Action (Region)"),
+    ] {
+        assert field_title(titles, name) == shown
+    }
+}
+
+test "titles come from the captions of the source document" {
+    let document = SourceAst.from_value(parse_json(r#"{"schema_version":"2.0.0","origin_kind":"tableau","root":{"node_id":"r","kind":"document","origin_kind":"tableau","origin_tag":"workbook","name":"book","attributes":{},"raw_payload":null,"children":[{"node_id":"s","kind":"datasource","origin_kind":"tableau","origin_tag":"datasource","name":"federated.0ab","attributes":{"caption":"Orders"},"raw_payload":null,"children":[{"node_id":"c","kind":"calculation","origin_kind":"tableau","origin_tag":"calculation","name":"[Calculation_7]","attributes":{"caption":"Margin"},"raw_payload":null,"children":[]}]}]},"provenance":null,"metadata":{}}"#)?)?
+    let titles = field_titles(document)
+    assert reference_title(titles, "[federated.0ab].[usr:Calculation_7:nk]") == "Margin"
+    assert field_title(titles, "federated.0ab.Calculation_7") == "Margin"
+}

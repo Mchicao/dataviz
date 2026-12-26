@@ -1,0 +1,353 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_FIXTURE_ROWS: u64 = 100
+priv const OBSERVED_AT: str = "2026-10-30T00:00:00Z"
+priv const SOURCE_REF: str = "version:fixture-v1/datasource:orders"
+
+pub enum FixtureExpr {
+    Field { entity: str, name: str }
+    Aggregate { name: str, children: Vec<FixtureExpr> }
+}
+
+priv struct FixtureSelect {
+    alias: str
+    expression: FixtureExpr
+}
+
+priv struct FixtureFilter {
+    op: str
+    expression: FixtureExpr
+    values: Vec<std.json.Value>
+}
+
+pub struct FixtureQuery {
+    source: str
+    select: Vec<FixtureSelect>
+    filters: Vec<FixtureFilter>
+    group_by: Vec<FixtureExpr>
+    limit: Option<u64>
+}
+
+priv fn parse_expr(value: std.json.Value) -> Option<FixtureExpr> {
+    let kind = text_member(value, "kind")?
+    let name = text_member(value, "name")?
+    if kind == "field_ref" {
+        if !has_only(value, ["kind", "entity", "name"]) { return .None }
+        let entity = text_member(value, "entity")?
+        return .Some(.Field { entity, name })
+    }
+    if kind != "agg" || !has_only(value, ["kind", "name", "children"]) { return .None }
+    let children = parse_exprs(member(value, "children"))?
+    .Some(.Aggregate { name, children })
+}
+
+priv fn parse_exprs(value: std.json.Value) -> Option<Vec<FixtureExpr>> {
+    if !value.is_array() { return .None }
+    let out: Vec<FixtureExpr> = []
+    for entry in items_of(value) {
+        let parsed = parse_expr(entry)?
+        out.push(parsed)
+    }
+    .Some(out)
+}
+
+priv fn list_or_empty(value: std.json.Value, key: str) -> std.json.Value {
+    if has(value, key) { member(value, key) } else { list([]) }
+}
+
+priv fn parse_selects(value: std.json.Value) -> Option<Vec<FixtureSelect>> {
+    if !value.is_array() { return .None }
+    let out: Vec<FixtureSelect> = []
+    for entry in items_of(value) {
+        if !has_only(entry, ["alias", "expression"]) { return .None }
+        let alias = text_member(entry, "alias")?
+        let expression = parse_expr(member(entry, "expression"))?
+        out.push(FixtureSelect { alias, expression })
+    }
+    .Some(out)
+}
+
+priv fn parse_filters(value: std.json.Value) -> Option<Vec<FixtureFilter>> {
+    if !value.is_array() { return .None }
+    let out: Vec<FixtureFilter> = []
+    for entry in items_of(value) {
+        if !has_only(entry, ["op", "expression", "values"]) || !member(entry, "values").is_array() { return .None }
+        let op = text_member(entry, "op")?
+        let expression = parse_expr(member(entry, "expression"))?
+        out.push(FixtureFilter { op, expression, values: items_of(member(entry, "values")) })
+    }
+    .Some(out)
+}
+
+pub fn parse_fixture_query(value: std.json.Value) -> Option<FixtureQuery> {
+    if !has_only(value, ["from_datasource", "select", "filters", "group_by", "limit"]) { return .None }
+    let source = text_member(value, "from_datasource")?
+    let select = parse_selects(member(value, "select"))?
+    let filters = parse_filters(list_or_empty(value, "filters"))?
+    let group_by = parse_exprs(list_or_empty(value, "group_by"))?
+    let limit: Option<u64> = .None
+    if !member(value, "limit").is_null() {
+        let count = u64_member(value, "limit")?
+        limit = .Some(count)
+    }
+    .Some(FixtureQuery { source, select, filters, group_by, limit })
+}
+
+priv fn FixtureExpr.to_json(expr: FixtureExpr) -> std.json.Value {
+    let out = Record.new()
+    match expr {
+        .Field { entity, name } => {
+            out.put("kind", text("field_ref"))
+            out.put("entity", text(entity))
+            out.put("name", text(name))
+        }
+        .Aggregate { name, children } => {
+            out.put("kind", text("agg"))
+            out.put("name", text(name))
+            out.put("children", list([child.to_json() for child in children]))
+        }
+    }
+    out.finish()
+}
+
+priv fn FixtureQuery.to_json(query: FixtureQuery) -> std.json.Value {
+    let selects: Vec<std.json.Value> = []
+    for select in query.select {
+        let entry = Record.new()
+        entry.put("alias", text(select.alias))
+        entry.put("expression", select.expression.to_json())
+        selects.push(entry.finish())
+    }
+    let filters: Vec<std.json.Value> = []
+    for filter in query.filters {
+        let entry = Record.new()
+        entry.put("op", text(filter.op))
+        entry.put("expression", filter.expression.to_json())
+        entry.put("values", list(filter.values))
+        filters.push(entry.finish())
+    }
+    let out = Record.new()
+    out.put("from_datasource", text(query.source))
+    out.put("select", list(selects))
+    out.put("filters", list(filters))
+    out.put("group_by", list([entry.to_json() for entry in query.group_by]))
+    let limit: std.json.Value = match query.limit {
+        .Some(count) => number(count),
+        .None => .Null,
+    }
+    out.put("limit", limit)
+    out.finish()
+}
+
+priv fn FixtureExpr.field(expr: FixtureExpr) -> str fails { Rejected } {
+    if expr is .Field { entity, name } {
+        if entity == "orders" && (name == "region" || name == "amount") { return name.clone() }
+    }
+    fail reject("Expected a known orders field_ref")
+}
+
+priv fn is_aggregate_name(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count" | "min" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn FixtureExpr.check(expr: FixtureExpr) fails { Rejected } {
+    match expr {
+        .Field { .. } => { let _ = expr.field()? }
+        .Aggregate { name, children } => {
+            if !is_aggregate_name(name) || children.len() != 1 { fail reject("Unsupported expression") }
+            let field = children[0].field()?
+            if name != "count" && field != "amount" { fail reject("Numeric aggregate requires amount") }
+        }
+    }
+}
+
+priv fn as_float(value: std.json.Value) -> Option<f64> {
+    let .Number { value: held } = value else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(held.text)
+    let found = parsed?
+    if std.f64.is_finite(found) { .Some(found) } else { .None }
+}
+
+priv fn compare(left: std.json.Value, right: std.json.Value) -> i8 fails { Rejected } {
+    if left.is_number() && right.is_number() {
+        let .Some(a) = as_float(left) else { fail reject("Invalid number") }
+        let .Some(b) = as_float(right) else { fail reject("Invalid number") }
+        return if a < b { -1 } else if a > b { 1 } else { 0 }
+    }
+    let .Some(a) = left.as_str() else { fail reject("Comparison requires matching numbers or strings") }
+    let .Some(b) = right.as_str() else { fail reject("Comparison requires matching numbers or strings") }
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn FixtureFilter.check(filter: FixtureFilter) fails { Rejected } {
+    let field = filter.expression.field()?
+    let known = match filter.op {
+        "eq" | "ne" | "gt" | "lt" | "between" => true,
+        _ => false,
+    }
+    if !known || filter.values.len() != (if filter.op == "between" { 2 } else { 1 }) {
+        fail reject("Unsupported filter or invalid values count")
+    }
+    for value in filter.values {
+        if !(value.is_null() || field == "amount" && value.is_number() || field == "region" && value.as_str().is_some()) {
+            fail reject("Filter value type mismatch")
+        }
+        if value.is_null() && filter.op != "eq" && filter.op != "ne" { fail reject("Ordered filter cannot compare null") }
+    }
+}
+
+priv fn FixtureFilter.accepts(filter: FixtureFilter, row: std.json.Value) -> bool fails { Rejected } {
+    let field = filter.expression.field()?
+    let value = member(row, field)
+    if value.is_null() { return false }
+    let first = filter.values[0].clone()
+    if filter.op == "eq" || filter.op == "ne" {
+        let order: Option<i8> = try compare(value, first)
+        return (order == .Some(0)) == (filter.op == "eq")
+    }
+    let order = compare(value, first)?
+    match filter.op {
+        "gt" => order > 0,
+        "lt" => order < 0,
+        _ => {
+            if order < 0 { return false }
+            compare(value, filter.values[1])? <= 0
+        }
+    }
+}
+
+priv fn evaluate(expr: FixtureExpr, rows: Vec<std.json.Value>) -> std.json.Value fails { Rejected } {
+    let .Aggregate { name, children } = expr else {
+        let field = expr.field()?
+        return if rows.is_empty() { .Null } else { member(rows[0], field) }
+    }
+    let field = children[0].field()?
+    let values: Vec<std.json.Value> = []
+    for row in rows {
+        let value = member(row, field)
+        if !value.is_null() { values.push(value) }
+    }
+    if name == "count" { return number(values.len()) }
+    if values.is_empty() { return .Null }
+    let total: f64 = 0.0
+    let least: f64 = std.f64.INFINITY
+    let most: f64 = std.f64.NEG_INFINITY
+    for value in values {
+        let .Some(found) = as_float(value) else { fail reject("Expected numeric field") }
+        total += found
+        least = std.f64.min(least, found)
+        most = std.f64.max(most, found)
+    }
+    let result = match name {
+        "sum" => total,
+        "avg" => total / values.len().to_f64(),
+        "min" => least,
+        "max" => most,
+        _ => fail reject("Unsupported aggregate"),
+    }
+    if !std.f64.is_finite(result) { fail reject("Non-finite aggregate") }
+    std.json.Value.from_f64(result)
+}
+
+priv fn FixtureQuery.check(query: FixtureQuery) fails { Rejected } {
+    if query.source != "orders" || query.select.is_empty() || query.select.len() > 8 || query.filters.len() > 16
+        || query.group_by.len() > 1 || (query.limit ?? 0) > MAX_FIXTURE_ROWS {
+        fail reject("Unsupported query or exceeded fixture budget")
+    }
+    let group = ""
+    for entry in query.group_by { group = entry.field()? }
+    let aggregated = query.is_aggregated()
+    let aliases: Vec<str> = []
+    for select in query.select {
+        select.expression.check()?
+        if select.alias.is_empty() || select.alias.len() > 256 || aliases.contains(select.alias) {
+            fail reject("Aliases must be unique and nonempty (max 256 bytes)")
+        }
+        aliases.push(select.alias.clone())
+        if select.expression is .Field { .. } {
+            let field = select.expression.field()?
+            if (aggregated || !group.is_empty()) && field != group { fail reject("Selected field must be grouped") }
+        }
+    }
+    for filter in query.filters { filter.check()? }
+}
+
+priv fn FixtureQuery.is_aggregated(query: FixtureQuery) -> bool {
+    for select in query.select {
+        if select.expression is .Aggregate { .. } { return true }
+    }
+    false
+}
+
+priv fn FixtureQuery.groups(query: FixtureQuery) -> Vec<Vec<std.json.Value>> fails { Rejected } {
+    let kept: Vec<std.json.Value> = []
+    for row in items_of(member(fixture_document(), "rows")) {
+        let keep = true
+        for filter in query.filters {
+            if !filter.accepts(row)? { keep = false }
+        }
+        if keep { kept.push(row.clone()) }
+    }
+    if query.group_by.is_empty() {
+        if query.is_aggregated() { return [kept] }
+        return [[row.clone()] for row in kept]
+    }
+    let field = query.group_by[0].field()?
+    let names: Vec<str> = []
+    for row in kept {
+        let name = member(row, field).encode()
+        if !names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    let out: Vec<Vec<std.json.Value>> = []
+    for name in names { out.push([row.clone() for row in kept if member(row, field).encode() == name]) }
+    out
+}
+
+priv fn json_hash(value: std.json.Value) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(value.encode()))) }
+
+pub fn run_fixture_query(query: FixtureQuery) -> std.json.Value fails { Rejected } {
+    query.check()?
+    let rows: Vec<std.json.Value> = []
+    let limit = query.limit ?? MAX_FIXTURE_ROWS
+    for group in query.groups()? {
+        if rows.len() >= limit { break () }
+        let row = Record.new()
+        for select in query.select { row.put(select.alias, evaluate(select.expression, group)?) }
+        rows.push(row.finish())
+    }
+    let content = Record.new()
+    content.put("columns", texts([select.alias.clone() for select in query.select]))
+    content.put("rows", list(rows))
+    let query_hash = json_hash(query.to_json())
+    let content_hash = json_hash(content.finish())
+    let evidence = Record.new()
+    evidence.put("evidence_id", text("query:${query_hash[0..16]}:${content_hash[0..16]}"))
+    evidence.put("source_ref", text(SOURCE_REF))
+    evidence.put("observed_at", text(OBSERVED_AT))
+    evidence.put("content_hash", text(content_hash))
+    evidence.put("query_ref", text(query_hash))
+    let out = Record.new()
+    out.put("schema_version", text("1.0.0"))
+    out.put("snapshot_id", text("fixture-${query_hash[0..16]}"))
+    out.put("tenant_id", text("synthetic-fixture"))
+    out.put("project_id", text("fixture-project"))
+    out.put("query_hash", text(query_hash))
+    out.put("version_ref", text("fixture-v1"))
+    out.put("created_at", text(OBSERVED_AT))
+    out.put("expires_at", text("2026-10-31T00:00:00Z"))
+    out.put("source_refs", texts([SOURCE_REF]))
+    out.put("policy_ref", text("fixture-only-no-authorization"))
+    out.put("columns", texts([select.alias.clone() for select in query.select]))
+    out.put("rows", list(rows))
+    out.put("evidence", list([evidence.finish()]))
+    out.put("freshness", text("unknown"))
+    out.put("source_checked_at", .Null)
+    out.put("source_valid_until", .Null)
+    out.put("lineage_refs", texts(["version:fixture-v1", SOURCE_REF]))
+    out.put("policy_decisions", texts(["embedded-fixture-only"]))
+    out.finish()
+}

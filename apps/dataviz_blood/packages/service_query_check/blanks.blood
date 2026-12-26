@@ -1,0 +1,149 @@
+namespace dv.service_query_check
+
+priv const BLANKS: str = "{'name':'fact','columns':['k','amount','other','note'],'rows':[{'k':'pos','amount':5,'other':1,'note':'b'},{'k':'neg','amount':-3,'other':null,'note':'a'},{'k':'zero','amount':0,'other':null,'note':null},{'k':'void','amount':null,'other':null,'note':'c'},{'k':'half','amount':null,'other':2,'note':null}]}"
+priv const BLANK_MODEL: str = "{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'amount'},{'name':'other'},{'name':'note'}]}]}"
+priv const FLAGS: str = ",'blanks_as_zero':true,'omit_blank_rows':true"
+
+priv struct BlankCase {
+    direction: str
+    has_other: bool
+    rest: str
+    expected: str
+}
+
+priv fn blank_cases() -> Vec<BlankCase> {
+    [
+        BlankCase { direction: "desc", has_other: false, rest: "", expected: "void half pos zero neg" },
+        BlankCase { direction: "asc", has_other: false, rest: "", expected: "neg zero pos void half" },
+        BlankCase { direction: "desc", has_other: false, rest: ",'blanks_as_zero':true", expected: "pos zero void half neg" },
+        BlankCase { direction: "asc", has_other: false, rest: ",'blanks_as_zero':true", expected: "neg void half zero pos" },
+        BlankCase { direction: "desc", has_other: false, rest: ",'omit_blank_rows':true", expected: "pos zero neg" },
+        BlankCase { direction: "desc", has_other: true, rest: ",'omit_blank_rows':true", expected: "half pos zero neg" },
+        BlankCase { direction: "desc", has_other: false, rest: ",'limit':2", expected: "void half" },
+        BlankCase { direction: "desc", has_other: false, rest: "$FLAGS,'limit':2", expected: "pos zero" },
+        BlankCase { direction: "desc", has_other: true, rest: "$FLAGS,'limit':3", expected: "pos zero half" },
+        BlankCase { direction: "asc", has_other: false, rest: "$FLAGS,'limit':5", expected: "neg zero pos" },
+    ]
+}
+
+priv fn grouped_blanks(selected: [str], keys: [str], sort: str, direction: str, rest: str) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    let order = if sort.is_empty() { "" } else { "{'expression':$sort,'direction':'$direction'}" }
+    spec("{'from_datasource':'fact','select':[${listed(selected)}],'group_by':[${listed(keys)}],'sort_by':[$order]$rest}")?
+}
+
+priv fn key_order(result: Result<dv.service_query.Dataset, dv.service_core.ServiceError>) -> str {
+    let data = match result {
+        .Ok(found) => found,
+        .Err(problem) => return problem.message.clone(),
+    }
+    let out = ""
+    for row in data.rows {
+        if !out.is_empty() { out.push(" ") }
+        out.push(if row[0] is .Scalar(.String(name)) { name.clone() } else { "?" })
+    }
+    out
+}
+
+priv fn blanks_in_memory(q: dv.service_query.QuerySpec) -> dv.service_query.Dataset needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.service_query.execute_in_memory(q, model_of(BLANK_MODEL)?, table(BLANKS, "fact")?, person("u"), 50, std.perf.now_ns() + 5000000000)?
+}
+
+priv fn flagged_orders(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", BLANKS)?
+    let cases = blank_cases()
+    let columns: Vec<(str, str)> = [("total", "amount"), ("other", "other")]
+    for in_context in [false, true] {
+        let queries: Vec<dv.service_query.QuerySpec> = []
+        for case in cases {
+            let selected: Vec<str> = [picked("k", col("k"))]
+            for (alias, name) in columns {
+                if alias == "other" && !case.has_other { continue }
+                let plain = agg("sum", col(name))
+                selected.push(picked(alias, if in_context { modify("total", "", "", [plain]) } else { plain }))
+            }
+            queries.push(grouped_blanks(selected, [col("k")], col("total"), case.direction, case.rest)?)
+        }
+        let results = provide { Tally.Memory } { ask_all(root, limits(50), 1, canned(BLANK_MODEL, [snap.clone()]), queries.clone(), .None)? }
+        for i in 0..cases.len() {
+            let title = "blanks ${cases[i].direction}${cases[i].rest} ${cases[i].has_other} $in_context"
+            expect_text(title, key_order(results[i].clone()), cases[i].expected)
+            if !in_context { expect_text("$title in memory", key_order(try blanks_in_memory(queries[i])), cases[i].expected) }
+        }
+    }
+}
+
+priv fn kept_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", BLANKS)?
+    let noted: Vec<str> = [picked("k", col("k")), picked("note", col("note"))]
+    let keys: Vec<str> = [col("k"), col("note")]
+    let other: Vec<str> = [picked("k", col("k")), picked("other", agg("sum", col("other")))]
+    let cases: Vec<(str, dv.service_query.QuerySpec, str)> = [
+        ("text ascending", grouped_blanks(noted, keys, col("note"), "asc", FLAGS)?, "zero half neg pos void"),
+        ("text descending", grouped_blanks(noted, keys, col("note"), "desc", FLAGS)?, "void pos neg zero half"),
+        ("text without the flags", grouped_blanks(noted, keys, col("note"), "asc", "")?, "neg pos void zero half"),
+        ("a hidden sort key is no measure", grouped_blanks(other, [col("k")], agg("sum", col("amount")), "desc", FLAGS)?, "pos half"),
+        ("groups without measures", grouped_blanks([picked("k", col("k"))], [col("k")], "", "", FLAGS)?, "pos neg zero void half"),
+    ]
+    for (title, q, expected) in cases {
+        expect_text(title, key_order(try ask(root, 50, 1, canned(BLANK_MODEL, [snap.clone()]), q)), expected)
+    }
+    let card = spec("{'from_datasource':'fact','omit_blank_rows':true,'select':[${picked("total", agg("sum", col("amount")))}],'filters':[{'op':'eq','expression':${col("k")},'values':['void']}]}")?
+    expect_rows("a blank card stays", try ask(root, 50, 1, canned(BLANK_MODEL, [snap.clone()]), card), "[{'total':null}]")
+    let details = spec("{'from_datasource':'fact','omit_blank_rows':true,'select':[${picked("amount", col("amount"))}]}")?
+    expect("rows without groups stay", ask(root, 50, 1, canned(BLANK_MODEL, [snap]), details)?.rows.len() == 5)
+}
+
+priv fn written_flags() needs { Report } fails { dv.service_core.ServiceError } {
+    let plain = canon(spec("{'from_datasource':'fact'}")?.to_value())
+    let omitted = canon(spec("{'from_datasource':'fact','omit_blank_rows':true}")?.to_value())
+    let ordered = canon(spec("{'from_datasource':'fact','blanks_as_zero':true}")?.to_value())
+    expect("flags are written only when set", !plain.contains("blank") && omitted.contains("\"omit_blank_rows\":true") && ordered.contains("\"blanks_as_zero\":true"))
+    expect("flags separate cached results", plain != omitted && plain != ordered && omitted != ordered)
+}
+
+priv fn merged_flags(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sorted = ",'limit':2,'sort_by':[{'expression':${measured("Online Sales")},'direction':'desc'}]"
+    let north = "{'key':'North','online':15,'stores':100}"
+    expect_rows("merged blanks first", try run_facts(root, "", region_name(), both_sales(), sorted), "[{'key':'East','online':null,'stores':40},$north]")
+    expect_rows("merged blanks as zero", try run_facts(root, "", region_name(), both_sales(), "$sorted$FLAGS"), "[$north,{'key':'South','online':7,'stores':50}]")
+    let share: Vec<str> = [picked("online", measured("Online Sales")), picked("share", bin("div", measured("Online Sales"), measured("Store Sales")))]
+    let shown = run_facts(root, "", region_name(), share, "")?
+    let omitted = run_facts(root, "", region_name(), share, ",'omit_blank_rows':true")?
+    expect("merged rows with one value stay", shown.rows.len() == 4 && rows_text(shown) == rows_text(omitted))
+}
+
+priv fn one_to_one_total(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let fact = stored(root, "fact", "{'name':'fact','columns':['id','amount'],'rows':[{'id':1,'amount':0.1},{'id':2,'amount':0.2},{'id':3,'amount':0.7}]}")?
+    let extra = stored(root, "extra", "{'name':'extra','columns':['id','label'],'rows':[{'id':1,'label':'A'},{'id':2,'label':'B'},{'id':9,'label':'C'}]}")?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'id'},{'name':'amount'}]},{'name':'extra','fields':[{'name':'id'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'extra','from_fields':['id'],'to_fields':['id'],'cardinality':'one_to_one'}]}"
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [fact, extra]
+    let label = field("extra", "label")
+    let total = picked("total", agg("sum", col("amount")))
+    let alone = spec("{'from_datasource':'fact','select':[$total]}")?
+    let joined = spec("{'from_datasource':'fact','select':[$total,${picked("labels", agg("count", label))}]}")?
+    let grouped = spec("{'from_datasource':'fact','group_by':[$label],'select':[${picked("label", label)},$total]}")?
+    expect_rows("a total alone", try ask(root, 50, 1, canned(model, snapshots.clone()), alone), "[{'total':1.0}]")
+    expect_rows("a total with a one-to-one column", try ask(root, 50, 1, canned(model, snapshots.clone()), joined), "[{'total':1.0,'labels':3}]")
+    let filtered = spec("{'from_datasource':'fact','select':[$total],'filters':[{'op':'not_in','expression':$label,'values':['Z']}]}")?
+    expect_rows("a total filtered through a one-to-one column", try ask(root, 50, 1, canned(model, snapshots.clone()), filtered), "[{'total':1.0}]")
+    expect_rows("a total by a one-to-one column", try ask(root, 50, 1, canned(model, snapshots), grouped), "[{'label':'A','total':0.1},{'label':'B','total':0.2},{'label':null,'total':0.7}]")
+}
+
+priv fn written_dates(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let day = func("date_trunc", [col("note"), lit("'day'")])
+    let q = spec("{'from_datasource':'fact','select':[${picked("k", col("k"))},${picked("day", day)}],'sort_by':[{'expression':${col("k")},'direction':'asc'}]}")?
+    let rows = "{'k':'a','note':'9-Dec, 2020'},{'k':'b','note':'December 10, 2020'},{'k':'d','note':' '}"
+    let clear = stored(root, "fact", "{'name':'fact','columns':['k','note'],'rows':[$rows,{'k':'c','note':'2020-12-11'}]}")?
+    expect_rows("written dates", try ask(root, 50, 1, canned(BLANK_MODEL, [clear]), q), "[{'k':'a','day':'2020-12-09'},{'k':'b','day':'2020-12-10'},{'k':'c','day':'2020-12-11'},{'k':'d','day':null}]")
+    let mixed = stored(root, "fact", "{'name':'fact','columns':['k','note'],'rows':[$rows,{'k':'c','note':'03/04/2020'}]}")?
+    expect("ambiguous dates are refused", (try ask(root, 50, 1, canned(BLANK_MODEL, [mixed]), q)).is_err())
+}
+
+pub fn blank_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    expect("flagged orders run", (try flagged_orders(root)).is_ok())
+    expect("kept rows run", (try kept_rows(root)).is_ok())
+    expect("written flags run", (try written_flags()).is_ok())
+    expect("merged flags run", (try merged_flags(root)).is_ok())
+    expect("one-to-one totals run", (try one_to_one_total(root)).is_ok())
+    expect("written dates run", (try written_dates(root)).is_ok())
+}

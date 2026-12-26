@@ -1,0 +1,117 @@
+namespace dv.dataviz_tools
+
+priv const IMPORT_FIXTURES: str = "rust/pbir-importer/tests/fixtures/pbi_import"
+
+priv struct ShowcasePlaces {
+    sources: str
+    output: str
+    ui: str
+}
+
+priv fn fixture_corpus(server: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Failure } {
+    let root = lexical_absolute(IMPORT_FIXTURES)?
+    let sales = run_migration(server, join(root, "synthetic_sales/SyntheticSales.pbip"), .None)?
+    let layout = run_migration(server, join(root, "synthetic_layout.pbix"), .None)?
+    let external = member(sales.validation, "datasets").len() == 0
+    let first = std.json.object()
+    first.push("tables", whole(showcase_list(sales.model, "entities")?.len()))
+    first.push("visuals", whole(showcase_list(sales.plan, "visuals")?.len()))
+    first.push("row_hydration", text(if external { "unavailable; external source declared only" } else { "materialized" }))
+    let second = std.json.object()
+    let keys: Vec<str> = ["mode", "layout", "data_model_member_present"]
+    for key in keys { second.push(key, member(layout.metadata, key)) }
+    let out = std.json.object()
+    out.push("synthetic_sales", first.finish())
+    out.push("synthetic_layout.pbix", second.finish())
+    out.finish()
+}
+
+priv fn is_fast(source: std.json.Value) -> bool {
+    text_is(member(member(source, "timings"), "filter_compile_and_query"), "verdict", "pass")
+}
+
+priv fn acceptance(fast: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("structural", text("partial: native import and compilation"))
+    out.push("numerical", text("pass: independent synthetic row totals and groups"))
+    out.push("runtime", text("pass: local service queries"))
+    out.push("interaction_performance", text(if fast { "pass" } else { "fail" }))
+    out.push("visual", text("requires_manual_review"))
+    out.push("production", text("not_validated"))
+    out.finish()
+}
+
+priv fn staged_sources(server: str, staging: str, rows: Vec<std.json.Value>, repetitions: u64) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Failure } {
+    let _ = generate_showcase(staging)?
+    [
+        migrated_source(server, staging, "powerbi/RetailOperations.pbip", "power_bi", rows, repetitions)?,
+        migrated_source(server, staging, "RetailOperations.twb", "tableau", rows, repetitions)?,
+    ]
+}
+
+pub fn showcase_handoff(server: str, root: str, repetitions: u64) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Failure } {
+    if repetitions < 1 || repetitions > 100 { fail message("Repetitions must be between 1 and 100.") }
+    let files = generate_showcase(root)?
+    let rows = synthetic_rows()?
+    let staging = work_directory()?
+    let built: Result<Vec<std.json.Value>, Failure> = try staged_sources(server, staging, rows, repetitions)
+    let _ = try std.sys.Fs.remove_tree(staging)
+    let sources = (move built)?
+    let fast = true
+    for source in sources {
+        if !is_fast(source) { fast = false }
+    }
+    let corpus = fixture_corpus(server)?
+    let filter = std.json.object()
+    filter.push("field", text("Region"))
+    filter.push("values", texts(["North"]))
+    let out = std.json.object()
+    out.push("schema_version", text("1.0.0"))
+    out.push("artifact_version", text("retail-operations-v1"))
+    out.push("generated_at", text(utc_now()))
+    out.push("origin", text("original_synthetic"))
+    out.push("source_sha256", text(SHOWCASE_HASH))
+    out.push("source_hash_scope", text("ordered file paths, NUL, and raw SHA-256 digests"))
+    out.push("files", files)
+    out.push("rows", list(rows))
+    out.push("default_filter", filter.finish())
+    out.push("sources", list(sources))
+    out.push("corpus", corpus)
+    out.push("acceptance", acceptance(fast))
+    out.push("gaps", texts([
+        "Only packaged CSV and embedded M rows were checked. The PBIX fixture has layout only.",
+        "Selections replace imported Region filters. Import timing includes the initial queries and artifact staging. Filter timings include recompilation and execution.",
+        "Desktop, browser fidelity and hosted operation require separate validation.",
+    ]))
+    out.finish()
+}
+
+priv fn showcase_places(matches: Matches) -> ShowcasePlaces needs { std.sys.Fs } fails { Failure } {
+    let sources = lexical_absolute(matches.or("--sources", "Demos/migration_showcase"))?
+    let output = lexical_absolute(matches.or("--output", ".cache/test_runs/migration/showcase.json"))?
+    let ui = lexical_absolute(matches.or("--ui-output", "apps/dataviz_web/public/migration-showcase.json"))?
+    if output == ui || within(output, sources) || within(ui, sources) { fail message("Choose distinct output files outside the source folder.") }
+    ShowcasePlaces { sources, output, ui }
+}
+
+pub fn build_showcase(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools build-showcase",
+        description: "Build and verify both synthetic migration examples using dataviz-server.",
+        args: [
+            value_arg(["--sources"], "Create or verify the retained synthetic source files here."),
+            value_arg(["--output"], "Write the full JSON handoff here."),
+            value_arg(["--ui-output"], "Destination for the web showcase envelope."),
+            value_arg(["--repetitions"], "Executions per filter case, 1 to 100 (default: 1)."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let repetitions = parser.number(matches, "--repetitions", std.u64.MAX, "integer")? ?? 1
+    let places = showcase_places(matches)?
+    let artifact = showcase_handoff(server_binary(), places.sources, repetitions)?
+    let web = ui_artifact(artifact)?
+    write_json(places.output, artifact)?
+    write_json(places.ui, web)?
+    say("Verified both sources and five region selections. Wrote ${places.output} and ${places.ui}.")?
+    0
+}

@@ -1,0 +1,115 @@
+namespace dv.json
+
+priv const LIMITS: Limits = Limits { max_depth: 4, max_nodes: 16, max_string: 16, max_number_len: 32 }
+
+priv fn outcome(text: str) -> str {
+    try { parse(text, LIMITS)?.encode() } catch { ParseError { reason } => reason.clone() }
+}
+
+test "accepted documents keep order and normalize numbers" {
+    assert outcome(" {\"b\":1.50,\"a\":[true,null,-3]} ") == "{\"b\":1.5,\"a\":[true,null,-3]}"
+    assert outcome("18446744073709551615") == "18446744073709551615"
+    assert outcome("18446744073709551616") == "1.8446744073709552e+19"
+    assert outcome("-0") == "-0.0"
+    assert outcome("\"\\ud83d\\ude00\"") == "\"😀\""
+}
+
+test "rejected documents name the same reason as Rust" {
+    assert outcome("{\"a\":1,\"a\":2}") == "json_duplicate_key"
+    assert outcome("[[[[[]]]]]") == "json_depth_budget"
+    assert outcome("[1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7]") == "json_node_budget"
+    assert outcome("\"12345678901234567\"") == "json_string_budget"
+    assert outcome("1e999") == "json_bad_number"
+    assert outcome("\"\\ud800\"") == "json_lone_surrogate"
+    assert outcome("[1") == "json_truncated"
+    assert outcome("1 2") == "json_trailing_data"
+    assert outcome("nul") == "json_bad_literal"
+    assert outcome("01") == "json_trailing_data"
+}
+
+test "comparison ignores key order and number spelling" {
+    let a = std.json.Value.parse("{\"b\":1.50,\"a\":1}")?
+    let b = std.json.Value.parse("{\"a\":1,\"b\":1.5}")?
+    let c = std.json.Value.parse("{\"a\":1,\"b\":1.6}")?
+    assert same(a, b)
+    assert !same(a, c)
+}
+
+test "oversized responses become a rejection" {
+    let value = std.json.Value.parse("{\"value\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}")?
+    assert finish_response("demo.v1", value, 1024).to_str()? == value.encode()
+    assert finish_response("demo.v1", value, 16).to_str()? == "{\"protocol\":\"demo.v1\",\"status\":\"rejected\",\"reason\":\"output_budget\"}"
+}
+
+priv fn exact(text: str) -> str {
+    let policy = Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins }
+    try { parse_with(text, LIMITS, policy)?.encode() } catch { ParseError { reason } => reason.clone() }
+}
+
+test "exact numbers keep their text and a repeated key keeps its first place and last value" {
+    assert exact("[18446744073709551616,1.50,-0,1e999]") == "[18446744073709551616,1.50,-0,1e999]"
+    assert exact("{\"a\":1,\"b\":2,\"a\":[3]}") == "{\"a\":[3],\"b\":2}"
+    assert exact("{\"a\":{\"a\":1,\"a\":2}}") == "{\"a\":{\"a\":2}}"
+    assert exact("\"\\ud800\"") == "json_lone_surrogate"
+    assert exact("123456789012345678901234567890123") == "json_number_budget"
+}
+
+test "only an unpaired surrogate escape counts as lone" {
+    for text in ["\"\\ud800\"", "\"\\udc00\"", "\"\\ud800x\"", "\"\\ud800\\u0041\"", "\"\\\\\\ud800\"", "{\"\\udfff\":1}"] {
+        assert has_lone_surrogate(text)
+    }
+    for text in ["\"\\ud83d\\ude00\"", "\"\\\\ud800\"", "\"\\u00e9\"", "\"plain\"", ""] {
+        assert !has_lone_surrogate(text)
+    }
+}
+
+test "debug quoting matches the Rust format" {
+    assert debug_quoted("it's \"a\"\\") == "\"it's \\\"a\\\"\\\\\""
+    assert debug_quoted("\u{0}\t\n\r\u{1b}\u{7f}") == "\"\\0\\t\\n\\r\\u{1b}\\u{7f}\""
+    assert debug_quoted("\u{a0}é\u{301}\u{2028}ñ\u{10ffff}") == "\"\\u{a0}é\\u{301}\\u{2028}ñ\\u{10ffff}\""
+}
+
+priv fn budgeted(text: str) -> str {
+    let limits = Limits { max_depth: 4, max_nodes: 16, max_string: 16, max_number_len: 512 }
+    let policy = Policy {
+        big_int: .AsF64, negative_zero: .Integer, non_finite: "json_nonfinite_number",
+        numbers: .CheckedText, max_int_digits: 20, max_items: 2,
+    }
+    let value = parse_with(text, limits, policy) catch { ParseError { reason } => return reason.clone() }
+    value.encode()
+}
+
+test "checked numbers keep their text and fail in document order" {
+    assert budgeted("[1.50,-0]") == "[1.50,0]"
+    assert budgeted("[-12345678901234567890]") == "[-12345678901234567890]"
+    assert budgeted("[123456789012345678901]") == "json_number_budget"
+    let zeros = std.text.repeat("0", 146)
+    assert budgeted("[0.$zeros]") == "[0.$zeros]"
+    assert budgeted("[0.${zeros}0]") == "json_number_budget"
+    assert budgeted("{\"a\":1e309,\"a\":1}") == "json_nonfinite_number"
+    assert budgeted("{\"a\":1,\"a\":1e309}") == "json_nonfinite_number"
+    assert budgeted("{\"a\":1,\"a\":1}") == "json_duplicate_key"
+    assert budgeted("[1,2,3]") == "json_collection_budget"
+    assert budgeted("{\"a\":1,\"b\":2,\"a\":3}") == "json_collection_budget"
+}
+
+test "signed exponents are spelled like the Rust server and other numbers keep their text" {
+    let limits = Limits { max_depth: 4, max_nodes: 16, max_string: 16, max_number_len: 32 }
+    let policy = Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .SignedExponent, duplicates: .LastWins }
+    assert parse_with("[1E5,1.5e5,2e-7,2e+7,-0,1.50,\"3e4\"]", limits, policy)?.encode() == "[1e+5,1.5e+5,2e-7,2e+7,-0,1.50,\"3e4\"]"
+}
+
+test "a repeated key is found in small and large objects" {
+    let limits = Limits { max_depth: 4, max_nodes: 100, max_string: 16, max_number_len: 32 }
+    let policy = Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins }
+    for size in [1u64, 15, 16, 17, 18, 40] {
+        for again in [0u64, size / 2, size - 1] {
+            let members: Vec<str> = ["\"k$i\":$i" for i in 0..size]
+            let text = "{${std.text.join(members, ",")},\"k$again\":99}"
+            assert (try parse(text, limits)) is .Err(problem) && problem.reason == "json_duplicate_key"
+            let value = parse_with(text, limits, policy)?
+            assert value.len() == size
+            for i in 0..size { assert (value.get("k$i") ?? .Null).encode() == (if i == again { "99" } else { "$i" }) }
+        }
+    }
+}

@@ -1,0 +1,146 @@
+namespace dv.dataviz_tools
+
+pub enum TableWork {
+    Settled { value: std.json.Value }
+    Compare { trace: std.json.Value }
+}
+
+priv struct QueryKey {
+    visual_id: str
+    measure: str
+}
+
+pub struct TableEvidence {
+    pub visuals: std.BTreeMap<str, std.json.Value>
+    pub visual_order: Vec<str>
+    pub expected: std.json.Value
+    pub oracles: Option<std.BTreeMap<str, std.json.Value>>
+    pub traces: std.BTreeMap<str, Vec<std.json.Value>>
+    pub trace_order: Vec<QueryKey>
+}
+
+pub fn blind_table(visual_id: str, measure: str, cause: str, rows: u64, oracle_status: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visual_id", text(visual_id))
+    out.push("measure", text(measure))
+    out.push("status", text("not_evaluable"))
+    out.push("cause", text(cause))
+    out.push("expected_rows", whole(0))
+    out.push("actual_rows", whole(rows))
+    out.push("checked_values", whole(0))
+    out.push("missing_groups", list([]))
+    out.push("extra_groups", list([]))
+    out.push("value_mismatches", list([]))
+    if oracle_status is .Some(status) { out.push("oracle_status", text(status)) }
+    out.finish()
+}
+
+pub fn read_oracle_visuals(path: str, case_id: str) -> std.BTreeMap<str, std.json.Value> needs { std.sys.Fs } fails { Failure } {
+    let report = read_json_file(path, DAX_FILE_BYTES, "Web oracle report")?
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for entry in items_of(member(report, "cases")) {
+        if !text_is(entry, "case_id", case_id) { continue }
+        for visual in items_of(member(entry, "visuals")) {
+            if text_of(visual, "visual_id") is .Some(visual_id) { out.insert(visual_id, visual.clone()) }
+        }
+        break
+    }
+    out
+}
+
+pub fn table_evidence(payload: std.json.Value, rows: Vec<std.json.Value>, oracles: Option<std.BTreeMap<str, std.json.Value>>) -> TableEvidence {
+    let visuals = std.BTreeMap.new<str, std.json.Value>()
+    let visual_order: Vec<str> = []
+    for visual in items_of(member(member(payload, "plan"), "visuals")) {
+        let .Some(name) = text_of(visual, "name") else { continue }
+        if !visuals.contains(name) { visual_order.push(name.clone()) }
+        visuals.insert(name, visual.clone())
+    }
+    let found = member(member(payload, "results"), "visuals")
+    let expected = if found.is_object() { found } else { std.json.object().finish() }
+    for visual_id in keys_of(expected) {
+        if !visuals.contains(visual_id) { visual_order.push(visual_id.clone()) }
+    }
+    if oracles is .Some(known) {
+        for visual_id in known.keys_cloned() {
+            let entry = known.get_cloned(visual_id) ?? .Null
+            if !visual_order.contains(visual_id) && text_is(entry, "status", "match") { visual_order.push(visual_id.clone()) }
+        }
+    }
+    let traces = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    let trace_order: Vec<QueryKey> = []
+    for row in rows {
+        let key = QueryKey { visual_id: text_or(row, "visual_id", ""), measure: text_or(row, "measure", "") }
+        let joined = pair_key(key.visual_id, key.measure)
+        let held = traces.remove(joined) ?? []
+        if held.is_empty() { trace_order.push(key) }
+        held.push(row.clone())
+        traces.insert(joined, held)
+    }
+    TableEvidence { visuals, visual_order, expected, oracles: oracles.clone(), traces, trace_order }
+}
+
+pub fn TableEvidence.oracle(it: TableEvidence, visual_id: str) -> Option<std.json.Value> {
+    if it.oracles is .Some(known) { known.get_cloned(visual_id) } else { .None }
+}
+
+priv fn TableEvidence.traced_measure(it: TableEvidence, visual_id: str) -> Option<str> {
+    let found: Option<str> = .None
+    for key in it.trace_order {
+        if key.visual_id != visual_id { continue }
+        if found is .Some(held) && held != key.measure { return .None }
+        found = .Some(key.measure.clone())
+    }
+    found
+}
+
+priv fn duplicated(key: QueryKey, traces: Vec<std.json.Value>, oracle_status: Option<str>) -> TableWork {
+    let rows: u64 = 0
+    for trace in traces { rows = rows.wrapping_add(u64_of(trace, "row_count") ?? 0) }
+    .Settled { value: blind_table(key.visual_id, key.measure, "duplicate DAX trace/query results: ${traces.len()}", rows, oracle_status) }
+}
+
+priv fn TableEvidence.expected_work(it: TableEvidence, visual_id: str, mut handled: std.BTreeMap<str, bool>) -> Option<TableWork> {
+    let result = member(it.expected, visual_id)
+    let columns = measure_columns(result)
+    let oracle = it.oracle(visual_id)
+    let status: Option<str> = if oracle is .Some(entry) { text_of(entry, "status") } else { .None }
+    if columns.is_empty() {
+        if !(status is .Some(shown) && shown == "match") { return .None }
+        let cause = "independent web oracle numeric visual missing expected payload result"
+        return .Some(.Settled { value: blind_table(visual_id, "", cause, 0, status) })
+    }
+    let .Some(visual) = it.visuals.get_cloned(visual_id) else {
+        return .Some(.Settled { value: blind_table(visual_id, "", "expected numeric visual missing from payload plan", 0, status) })
+    }
+    let named = expected_measure(visual, result)
+    let .Some(measure) = (if named.is_some() { named } else { it.traced_measure(visual_id) }) else {
+        let cause = "expected numeric visual has ambiguous measure contract: ${dv.semantic_authoring.py_str_list(columns)}"
+        return .Some(.Settled { value: blind_table(visual_id, "", cause, 0, status) })
+    }
+    let joined = pair_key(visual_id, measure)
+    handled.insert(joined.clone(), true)
+    let traces = it.traces.get_cloned(joined) ?? []
+    if traces.is_empty() {
+        let suffix = if it.oracles.is_some() && oracle.is_none() { "; independent web oracle result missing" } else { "" }
+        let cause = "expected DAX trace/query result missing for numeric visual$suffix"
+        return .Some(.Settled { value: blind_table(visual_id, measure, cause, 0, status) })
+    }
+    if traces.len() > 1 { return .Some(duplicated(QueryKey { visual_id: visual_id.clone(), measure }, traces, status)) }
+    .Some(.Compare { trace: traces[0].clone() })
+}
+
+pub fn TableEvidence.work(it: TableEvidence) -> Vec<TableWork> {
+    let out: Vec<TableWork> = []
+    let handled = std.BTreeMap.new<str, bool>()
+    for visual_id in it.visual_order {
+        if it.expected_work(visual_id, mut handled) is .Some(item) { out.push(item) }
+    }
+    for key in it.trace_order {
+        let joined = pair_key(key.visual_id, key.measure)
+        if handled.contains(joined) { continue }
+        let traces = it.traces.get_cloned(joined) ?? []
+        out.push(if traces.len() == 1 { TableWork.Compare { trace: traces[0].clone() } } else { duplicated(key, traces, .None) })
+    }
+    out
+}

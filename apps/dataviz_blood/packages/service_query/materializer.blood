@@ -1,0 +1,247 @@
+namespace dv.service_query
+
+pub struct MaterializationOptions {
+    pub parameters: std.BTreeMap<str, std.json.Value>
+    pub visual_names: Option<Vec<str>>
+    pub reuse_query_results: bool
+    pub isolate_failures: bool
+    pub anchor: Option<std.time.Date>
+}
+
+priv struct Pass {
+    params: std.BTreeMap<str, std.json.Value>
+    remaining: std.BTreeMap<str, u64>
+    cache: std.BTreeMap<str, Dataset>
+    rows: u64
+    forecasts: Members
+}
+
+priv struct Members {
+    names: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+priv struct Task {
+    visual: u64
+    query: Option<QuerySpec>
+    key: Option<str>
+}
+
+priv const MAX_CACHED_RESULTS: u64 = 8
+priv const MAX_CACHED_ROWS: u64 = 10000
+
+pub fn MaterializationOptions.new() -> MaterializationOptions {
+    MaterializationOptions {
+        parameters: std.BTreeMap.new<str, std.json.Value>(), visual_names: .None, reuse_query_results: false, isolate_failures: false, anchor: .None,
+    }
+}
+
+priv fn set_member(mut m: Members, name: str, value: std.json.Value) {
+    for i in 0..m.names.len() {
+        if m.names[i] == name {
+            m.values[i] = value.clone()
+            return
+        }
+    }
+    m.names.push(name.clone())
+    m.values.push(value.clone())
+}
+
+priv fn members_value(m: Members) -> std.json.Value {
+    let out = json_object()
+    for i in 0..m.names.len() { out.push(m.names[i], m.values[i].clone()) }
+    out.finish()
+}
+
+priv fn unavailable(reason: str) -> std.json.Value {
+    let out = json_object()
+    out.push("status", string_value("data_unavailable"))
+    out.push("reason", string_value(reason))
+    out.finish()
+}
+
+priv fn no_result() -> dv.service_core.ServiceError { material("Visual has no executable result") }
+
+priv fn column_state(v: VisualSpec, data: Option<Dataset>, name: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(found) = data else { fail no_result() }
+    let i = index_of(found.columns, name) ?? fail no_result()
+    let cells: Vec<std.json.Value> = []
+    for row in found.rows {
+        if i >= row.len() { fail invalid() }
+        cells.push(row[i].value()?)
+    }
+    if v.kind is "card" | "kpi" | "text_box" && cells.len() == 1 { return cells[0].clone() }
+    list_value(cells)
+}
+
+priv fn visual_state(v: VisualSpec, data: Option<Dataset>, params: std.BTreeMap<str, std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Object { values, .. } = v.data_roles else { fail unsupported() }
+    let references: Vec<Option<str>> = []
+    for i in 0..values.len() { references.push(values.get(i).as_str()) }
+    if v.query.is_none() && (references.any { r => r is .Some(key) && !key.starts_with("parameter:") }) {
+        return unavailable("query_unavailable")
+    }
+    let out = Members { names: [], values: [] }
+    for reference in references {
+        let .Some(key) = reference else { fail unsupported() }
+        let parts = key.split(":")
+        if parts.len() < 2 || key.len() == parts[0].len() + 1 { fail material("Invalid neutral reference") }
+        let name = key[parts[0].len() + 1..]
+        let value = if parts[0] == "parameter" {
+            params.get_cloned(name) ?? fail material("Parameter is unavailable")
+        } else {
+            column_state(v, data, name)?
+        }
+        set_member(mut out, key, value)
+    }
+    members_value(out)
+}
+
+priv fn pass_data(mut pass: Pass, q: QuerySpec, key: Option<str>) -> Dataset needs { VisualQueryRunner } fails { dv.service_core.ServiceError } {
+    let .Some(name) = key else { return VisualQueryRunner.execute_visual(q)? }
+    let count = pass.remaining.get_cloned(name) ?? fail invalid()
+    pass.remaining.insert(name.clone(), count - 1)
+    let data = match pass.cache.remove(name) {
+        .Some(cached) => {
+            pass.rows -= cached.rows.len()
+            cached
+        }
+        .None => VisualQueryRunner.execute_visual(q)?,
+    }
+    if count > 1 && pass.cache.len() < MAX_CACHED_RESULTS && pass.rows + data.rows.len() <= MAX_CACHED_ROWS {
+        pass.rows += data.rows.len()
+        pass.cache.insert(name.clone(), data.clone())
+    }
+    data
+}
+
+priv fn run_visual(mut pass: Pass, v: VisualSpec, task: Task) -> (std.json.Value, bool) needs { VisualQueryRunner, ForecastRunner } fails { dv.service_core.ServiceError } {
+    let result: Option<Dataset> = .None
+    if task.query is .Some(q) { result = .Some(pass_data(mut pass, q, task.key)?) }
+    let more = result is .Some(data) && data.window is .Some(window) && window.has_more
+    if v.forecast is .Some(forecast) {
+        let .Some(data) = result else { fail material("Visual has a forecast without an executable query") }
+        let (predicted, info) = ForecastRunner.execute_forecast(data, forecast)? ?? fail material("Forecast execution is unavailable.")
+        result = .Some(predicted)
+        set_member(mut pass.forecasts, v.name, info)
+    }
+    (visual_state(v, result, pass.params)?, more)
+}
+
+priv fn is_repeated_parameter(q: QuerySpec, item: SelectItem, params: std.BTreeMap<str, std.json.Value>) -> bool {
+    let e = item.expression.clone()
+    if e.kind != "parameter_ref" || item.alias != e.name { return false }
+    let list = params.get_cloned(e.name) is .Some(value) && value.is_array()
+    list && !(q.sort_by.any { s => s.expression.kind == "parameter_ref" && s.expression.name == e.name })
+}
+
+priv fn drop_list_parameters(mut q: QuerySpec, params: std.BTreeMap<str, std.json.Value>) {
+    let kept: Vec<SelectItem> = []
+    for item in q.select {
+        if !is_repeated_parameter(q, item, params) { kept.push(item.clone()) }
+    }
+    if !kept.is_empty() && kept.len() != q.select.len() { q.select = kept }
+}
+
+priv fn check_runner(model: SemanticModel, principal: Option<dv.service_core.Principal>) needs { VisualQueryRunner } fails { dv.service_core.ServiceError } {
+    if model.rls_intents.is_empty() { return }
+    let .Some(expected) = principal else { fail insecure() }
+    let active = VisualQueryRunner.authorized_principal() ?? fail insecure()
+    if expected.tenant_id != active.tenant_id || expected.id != active.id || expected.email != active.email || expected.issuer != active.issuer {
+        fail insecure()
+    }
+}
+
+priv fn mark_failed(mut visuals: Members, mut failed: Vec<str>, name: str, error: dv.service_core.ServiceError) needs { std.Log } {
+    std.Log.warn("visual_query_failed", [.Str("visual", name), .Str("error_code", error.code), .Str("error", error.message)])
+    set_member(mut visuals, name, unavailable("query_execution_unavailable"))
+    failed.push(name.clone())
+}
+
+priv fn report_slow_visual(name: str, elapsed_ns: u64) needs { std.Log } {
+    if elapsed_ns > SLOW_NS { std.Log.warn("visual_query_slow", [.Str("visual", name), .Uint("seconds", elapsed_ns / SECOND)]) }
+}
+
+pub fn materialize_runtime_results(plan: RenderPlan, model: SemanticModel, principal: Option<dv.service_core.Principal>, options: MaterializationOptions) -> std.json.Value needs { VisualQueryRunner, ForecastRunner, std.Log, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let (value, _) = materialize_runtime_prefix(plan, model, principal, options, |problem: dv.service_core.ServiceError| -> bool { false })?
+    value
+}
+
+pub fn materialize_runtime_prefix(plan: RenderPlan, model: SemanticModel, principal: Option<dv.service_core.Principal>, options: MaterializationOptions, recoverable: (dv.service_core.ServiceError) -> bool) -> (std.json.Value, u64) needs { VisualQueryRunner, ForecastRunner, std.Log, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    validate_runtime_rls_identity(plan, model, principal)?
+    check_runner(model, principal)?
+    let params = std.BTreeMap.new<str, std.json.Value>()
+    for p in model.parameters { params.insert(p.name.clone(), p.default_value.clone()) }
+    for entry in options.parameters.entries_cloned() { params.insert(entry.0.clone(), entry.1.clone()) }
+    let anchor = options.anchor ?? today()
+    let cap = VisualQueryRunner.max_result_rows()
+    let resume = plan.visuals.len()
+    let first_relative = resume
+    let capped = std.BTreeSet.new<str>()
+    let visuals = Members { names: [], values: [] }
+    let failed: Vec<str> = []
+    let tasks: Vec<Task> = []
+    let pass = Pass {
+        params, remaining: std.BTreeMap.new<str, u64>(), cache: std.BTreeMap.new<str, Dataset>(), rows: 0, forecasts: Members { names: [], values: [] },
+    }
+    for i in 0..plan.visuals.len() {
+        let v = plan.visuals[i].clone()
+        if options.visual_names is .Some(names) && !names.contains(v.name) { continue }
+        let .Some(asked) = v.query else {
+            tasks.push(Task { visual: i, query: .None, key: .None })
+            continue
+        }
+        let q = asked.clone()
+        drop_list_parameters(mut q, pass.params)
+        if first_relative == resume && q.has_relative_dates() { first_relative = i }
+        let expanding = try q.expand_relative_dates(model, anchor)
+        if expanding is .Err(problem) {
+            if !options.isolate_failures || !problem.concerns_one_query() { fail problem }
+            mark_failed(mut visuals, mut failed, v.name, problem)
+            continue
+        }
+        if (q.limit ?? std.u64.MAX) > cap {
+            q.limit = .Some(cap)
+            let _ = capped.insert(v.name.clone())
+        }
+        let key: Option<str> = .None
+        if options.reuse_query_results {
+            let name = canonical_json(q.to_value())?
+            pass.remaining.insert(name.clone(), (pass.remaining.get_cloned(name) ?? 0) + 1)
+            key = .Some(name)
+        }
+        tasks.push(Task { visual: i, query: .Some(q), key })
+    }
+    let limited: Vec<str> = []
+    for task in tasks {
+        let v = plan.visuals[task.visual].clone()
+        let forecasts = pass.forecasts.names.len()
+        let timer = std.time.Timer.start()
+        let outcome = try run_visual(mut pass, v, task)
+        report_slow_visual(v.name, timer.elapsed_ns())
+        match move outcome {
+            .Ok(found) => {
+                if found.1 && capped.contains(v.name) { limited.push(v.name.clone()) }
+                set_member(mut visuals, v.name, found.0)
+            }
+            .Err(problem) => {
+                if recoverable(problem) {
+                    pass.forecasts.names.truncate(forecasts)
+                    pass.forecasts.values.truncate(forecasts)
+                    resume = task.visual
+                    break
+                }
+                if !options.isolate_failures || !problem.concerns_one_query() { fail problem }
+                mark_failed(mut visuals, mut failed, v.name, problem)
+            }
+        }
+    }
+    let out = json_object()
+    out.push("schema_version", string_value("2.0.0"))
+    out.push("visuals", members_value(visuals))
+    out.push("forecast_models", members_value(pass.forecasts))
+    if first_relative < resume { out.push("as_of", string_value(std.time.format_date(anchor))) }
+    if !limited.is_empty() { out.push("row_limited", strings_value(limited)) }
+    if !failed.is_empty() { out.push("failed", strings_value(failed)) }
+    (out.finish(), resume)
+}

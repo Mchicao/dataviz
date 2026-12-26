@@ -1,0 +1,69 @@
+namespace dv.service_pbix
+
+priv fn little_endian(value: u64, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..width { out.push((value >> (8 * i) & 255).to_u8()) }
+    out
+}
+
+priv fn named_directory(name: [u8], flags: u64, extra: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fields: Vec<(u64, u64)> = [
+        (0x02014b50, 4), (20, 2), (20, 2), (flags, 2), (0, 2), (0, 4), (0, 4), (0, 4), (0, 4),
+        (name.len, 2), (extra.len, 2), (0, 2), (0, 2), (0, 2), (0, 4), (0, 4),
+    ]
+    for (value, width) in fields { out.append_move(little_endian(value, width)) }
+    out.append_move(name.to_vec())
+    out.append_move(extra.to_vec())
+    let size = out.len()
+    let end: Vec<(u64, u64)> = [(0x06054b50, 4), (0, 4), (1, 2), (1, 2), (size, 4), (0, 4), (0, 2)]
+    for (value, width) in end { out.append_move(little_endian(value, width)) }
+    out
+}
+
+priv fn unicode_path(original: [u8], name: [u8]) -> Vec<u8> {
+    let out = little_endian(0x7075, 2)
+    out.append_move(little_endian(name.len + 5, 2))
+    out.push(1)
+    out.append_move(little_endian(std.hash.crc32(original).to_u64(), 4))
+    out.append_move(name.to_vec())
+    out
+}
+
+priv fn entry_name(name: [u8], flags: u64, extra: [u8]) -> str fails { PbixModelError } {
+    read_zip_directory(named_directory(name, flags, extra).view_of())?[0].name()
+}
+
+test "entry names are UTF-8 when valid and code page 437 otherwise" {
+    let accented: [u8; 3] = ['a', 0xc3, 0xa9]
+    let legacy: [u8; 3] = ['a', 0x82, 0xff]
+    for flags in [0u64, 2048u64] {
+        assert entry_name(accented, flags, [])? == "aé"
+        assert entry_name(legacy, flags, [])? == "aé\u{a0}"
+    }
+}
+
+test "an archive over the limits is not reported as damaged" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        let name: [u8; 1] = ['a']
+        let data = named_directory(name, 0, [])
+        let declared = little_endian(20001, 2)
+        data[data.len() - 12] = declared[0]
+        data[data.len() - 11] = declared[1]
+        let .Err(crowded) = try read_data_model(data.view_of(), mut budget) else { fail PbixModelError.failed("accepted") }
+        assert crowded == PbixModelError.budget("output_limit")
+        let .Err(damaged) = try read_data_model(name, mut budget) else { fail PbixModelError.failed("accepted") }
+        assert damaged == bad_zip()
+    }
+}
+
+test "a unicode path field replaces the name only when it matches" {
+    let legacy: [u8; 2] = ['a', 0x82]
+    let other: [u8; 1] = ['b']
+    let broken: [u8; 2] = ['c', 0xff]
+    let wanted = std.bytes.of_str("año")
+    assert entry_name(legacy, 0, unicode_path(legacy, wanted).view_of())? == "año"
+    assert entry_name(legacy, 0, unicode_path(other, wanted).view_of())? == "aé"
+    assert entry_name(legacy, 0, unicode_path(legacy, broken).view_of())? == "aé"
+}

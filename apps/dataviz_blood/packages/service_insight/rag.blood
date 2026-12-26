@@ -1,0 +1,236 @@
+namespace dv.service_insight
+
+pub const MAX_CANDIDATES: u64 = 512
+pub const DEFAULT_SNIPPET_CHARS: u64 = 480
+priv const INVALID_RETRIEVAL: str = "Invalid knowledge retrieval input."
+
+pub struct PreparedQuery {
+    pub terms: Vec<str>
+    pub identifier: str
+}
+
+pub struct DocumentChunk {
+    pub ordinal: u64
+    pub chunk_id: str
+    pub start_char: u64
+    pub end_char: u64
+    pub heading: str
+    pub body: str
+    pub content_checksum: str
+    pub token_count: u64
+    pub lexemes: Vec<str>
+}
+
+pub struct CandidateRow {
+    pub source_id: str
+    pub document_id: str
+    pub ordinal: u64
+    pub chunk_id: str
+    pub start_char: u64
+    pub title: str
+    pub heading: str
+    pub body: str
+    pub document_checksum: str
+    pub chunk_checksum: str
+}
+
+pub struct RankedHit {
+    pub index: u64
+    pub score: std.json.Value
+    pub snippet: str
+    pub char_start: u64
+    pub char_end: u64
+}
+
+priv fn char_range(text: str, start: u64, end: u64) -> str {
+    let from = text.len()
+    let count: u64 = 0
+    for (at, _) in text.char_indices() {
+        if count == start { from = at }
+        if count == end { return if from < at { text[from..at].clone() } else { "" } }
+        count += 1
+    }
+    text[from..].clone()
+}
+
+priv fn rag_failure(reason: str) -> dv.service_core.ServiceError {
+    match reason {
+        "empty_query" | "query_budget" | "term_budget" | "document_budget" | "candidate_budget" | "ranking_budget" => bad_request(INVALID_RETRIEVAL),
+        _ => internal("knowledge rag rejected: $reason"),
+    }
+}
+
+priv fn ask_rag(op: str, move request: Record) -> std.json.Value fails { dv.service_core.ServiceError } {
+    request.put("protocol", text_value(dv.knowledge_rag.PROTOCOL))
+    request.put("op", text_value(op))
+    dv.knowledge_rag.execute(std.bytes.of_str(request.finish().encode())) catch { problem => fail rag_failure(problem.reason) }
+}
+
+priv fn without_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '"' { start += 1 }
+    while end > start && text.byte(end - 1) == '"' { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn is_word(text: str) -> bool {
+    for c in text.chars() {
+        if !dv.pycompat.is_alnum(c) { return false }
+    }
+    true
+}
+
+pub fn prepare_query(query: str) -> PreparedQuery fails { dv.service_core.ServiceError } {
+    let count = query.char_count()
+    if count == 0 || count > 500 { fail bad_request(INVALID_RETRIEVAL) }
+    let request = Record.new()
+    request.put("query", text_value(query))
+    let result = ask_rag("prepare_query", move request)?
+    let out = PreparedQuery { terms: texts_of(member(result, "terms")), identifier: text_of(result, "identifier") }
+    let sound = !out.terms.is_empty() && out.terms.len() <= 20 && sorted_set(out.terms).len() == out.terms.len()
+        && out.identifier == "@${text_sha256(dv.pycompat.casefold(without_quotes(dv.pycompat.strip(query))))}"
+    for term in out.terms {
+        if term.len() > 384 || !is_word(term) { sound = false }
+    }
+    if !sound { fail internal("Invalid knowledge query response.") }
+    out
+}
+
+priv fn chunk_from(value: std.json.Value) -> DocumentChunk fails { Shape } {
+    let out = DocumentChunk { ordinal: 0, chunk_id: "", start_char: 0, end_char: 0, heading: "", body: "", content_checksum: "", token_count: 0, lexemes: [] }
+    let known: [str; 9] = ["ordinal", "chunk_id", "start_char", "end_char", "heading", "body", "content_checksum", "token_count", "lexemes"]
+    each_member(value, "DocumentChunk", known, false, { index, entry =>
+        match index {
+            0 => out.ordinal = count_from(entry)?,
+            1 => out.chunk_id = string_from(entry)?,
+            2 => out.start_char = count_from(entry)?,
+            3 => out.end_char = count_from(entry)?,
+            4 => out.heading = string_from(entry)?,
+            5 => out.body = string_from(entry)?,
+            6 => out.content_checksum = string_from(entry)?,
+            7 => out.token_count = count_from(entry)?,
+            _ => out.lexemes = strings_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn chunks_from(value: std.json.Value) -> Vec<DocumentChunk> fails { Shape } {
+    let out: Vec<DocumentChunk> = []
+    for entry in list_from(value)? { out.push(chunk_from(entry)?) }
+    out
+}
+
+priv struct ChunkSource {
+    source_id: str
+    document_id: str
+    text: str
+    total: u64
+}
+
+priv fn is_sound_chunk(chunk: DocumentChunk, source: ChunkSource, ordinal: u64, start: u64) -> bool {
+    let max_end = std.num.min<u64>(start + 1600, source.total)
+    if chunk.ordinal != ordinal || chunk.start_char != start || chunk.end_char < start || chunk.end_char > max_end { return false }
+    if source.total > 0 && chunk.end_char == start { return false }
+    let body = char_range(source.text, start, chunk.end_char)
+    let checksum = text_sha256(body)
+    let id = text_sha256("rag-v1\0${source.source_id}\0${source.document_id}\0$ordinal\0$start\0$checksum")
+    if chunk.body != body || chunk.content_checksum != checksum || chunk.chunk_id != id || chunk.heading.char_count() > 200 { return false }
+    for lexeme in chunk.lexemes {
+        if lexeme.is_empty() || lexeme.contains("\0") || lexeme.len() > 384 { return false }
+    }
+    true
+}
+
+pub fn chunk_document(source_id: str, document_id: str, title: str, text: str) -> Vec<DocumentChunk> fails { dv.service_core.ServiceError } {
+    let total = text.char_count()
+    if source_id.is_empty() || source_id.char_count() > 200 || document_id.is_empty() || document_id.char_count() > 512 || source_id.contains("\0")
+        || document_id.contains("\0") || title.is_empty() || title.char_count() > 1000 || total > 100000 {
+        fail bad_request(INVALID_RETRIEVAL)
+    }
+    let document = Record.new()
+    document.put("source_id", text_value(source_id))
+    document.put("document_id", text_value(document_id))
+    document.put("title", text_value(title))
+    document.put("text", text_value(text))
+    let request = Record.new()
+    request.put("document", document.finish())
+    let result = ask_rag("chunk_document", move request)?
+    let chunks = chunks_from(member(result, "chunks")) catch { Shape { .. } => fail internal("Invalid knowledge chunks.") }
+    if chunks.is_empty() || chunks.len() > 128 { fail internal("Invalid knowledge chunks.") }
+    let source = ChunkSource { source_id: source_id.clone(), document_id: document_id.clone(), text: text.clone(), total }
+    let start: u64 = 0
+    for i in 0..chunks.len() {
+        if !is_sound_chunk(chunks[i], source, i, start) { fail internal("Invalid knowledge chunk span.") }
+        start = chunks[i].end_char
+    }
+    if start != total { fail internal("Incomplete knowledge chunks.") }
+    chunks
+}
+
+priv fn candidate_value(row: CandidateRow) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let body_chars = row.body.char_count()
+    if body_chars > 1600 || row.title.char_count() > 1000 || row.heading.char_count() > 200 || row.ordinal >= 128
+        || row.start_char > 100000 - body_chars || row.source_id.char_count() > 200 || row.document_id.char_count() > 512 || row.chunk_id.len() > 128 {
+        fail bad_request(INVALID_RETRIEVAL)
+    }
+    let out = Record.new()
+    out.put("source_id", text_value(row.source_id))
+    out.put("document_id", text_value(row.document_id))
+    out.put("ordinal", count_value(row.ordinal))
+    out.put("chunk_id", text_value(row.chunk_id))
+    out.put("start_char", count_value(row.start_char))
+    out.put("title", text_value(row.title))
+    out.put("heading", text_value(row.heading))
+    out.put("body", text_value(row.body))
+    out.finish()
+}
+
+priv fn hits_from(value: std.json.Value) -> Vec<RankedHit> fails { Shape } {
+    let out: Vec<RankedHit> = []
+    for item in list_from(value)? {
+        let hit = RankedHit { index: 0, score: .Null, snippet: "", char_start: 0, char_end: 0 }
+        each_member(item, "RankedHit", ["index", "score", "snippet", "char_start", "char_end"], false, { index, entry =>
+            match index {
+                0 => hit.index = count_from(entry)?,
+                1 => hit.score = entry.clone(),
+                2 => hit.snippet = string_from(entry)?,
+                3 => hit.char_start = count_from(entry)?,
+                _ => hit.char_end = count_from(entry)?,
+            }
+        })?
+        if !(hit.score is .Number { .. }) { fail mismatch(hit.score, "f64") }
+        out.push(move hit)
+    }
+    out
+}
+
+pub fn rank_and_snippet(query: str, candidates: Vec<CandidateRow>, max_chars: u64) -> Vec<RankedHit> fails { dv.service_core.ServiceError } {
+    let query_chars = query.char_count()
+    if query_chars == 0 || query_chars > 500 || candidates.len() > MAX_CANDIDATES || max_chars < 1 || max_chars > 800 {
+        fail bad_request("Invalid knowledge ranking budget.")
+    }
+    let rows: Vec<std.json.Value> = []
+    for candidate in candidates { rows.push(candidate_value(candidate)?) }
+    let request = Record.new()
+    request.put("query", text_value(query))
+    request.put("candidates", list_value(move rows))
+    request.put("max_chars", count_value(max_chars))
+    let result = ask_rag("rank_and_snippet", move request)?
+    let hits = hits_from(member(result, "hits")) catch { Shape { .. } => fail internal("Invalid knowledge ranking.") }
+    if hits.len() != candidates.len() { fail internal("Invalid knowledge ranking.") }
+    let seen = std.BTreeMap.new<u64, bool>()
+    for hit in hits {
+        if hit.index >= candidates.len() || seen.contains(hit.index) { fail internal("Invalid knowledge ranking index.") }
+        seen.insert(hit.index, true)
+        let row = candidates[hit.index].clone()
+        let size = row.body.char_count()
+        if hit.char_start < row.start_char || hit.char_end < hit.char_start || hit.char_end > row.start_char + size
+            || hit.char_end - hit.char_start != std.num.min<u64>(max_chars, size)
+            || hit.snippet != char_range(row.body, hit.char_start - row.start_char, hit.char_end - row.start_char) {
+            fail internal("Invalid knowledge ranking result.")
+        }
+    }
+    hits
+}

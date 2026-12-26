@@ -1,0 +1,161 @@
+namespace dv.dataviz_mcp
+
+pub struct RpcRequest {
+    pub id: std.json.Value
+    pub method: str
+    pub params: std.json.Value
+    pub meta: std.json.Value
+    pub repeated: Vec<str>
+}
+
+pub enum Incoming {
+    Request { request: RpcRequest }
+    Notification { method: str, params: std.json.Value }
+    Response { id: std.json.Value, result: std.json.Value }
+    ErrorReply { id: Option<std.json.Value>, error: std.json.Value }
+}
+
+pub enum Decoded {
+    Message { message: Incoming }
+    Invalid
+    Skipped
+}
+
+priv fn is_standard_method(name: str) -> bool {
+    match name {
+        "initialize" | "ping" | "server/discover" | "prompts/get" | "prompts/list" | "resources/list" | "resources/read"
+        | "resources/subscribe" | "resources/unsubscribe" | "resources/templates/list" | "subscriptions/listen"
+        | "tools/call" | "tools/list" | "completion/complete" | "elicitation/create" | "logging/setLevel" | "roots/list"
+        | "sampling/createMessage" => true,
+        _ => is_standard_notification(name),
+    }
+}
+
+priv fn is_standard_notification(name: str) -> bool {
+    match name {
+        "notifications/cancelled" | "notifications/initialized" | "notifications/message" | "notifications/progress"
+        | "notifications/prompts/list_changed" | "notifications/resources/list_changed" | "notifications/resources/updated"
+        | "notifications/roots/list_changed" | "notifications/subscriptions/acknowledged" | "notifications/tools/list_changed" => true,
+        _ => false,
+    }
+}
+
+pub fn request_id(value: std.json.Value) -> Option<std.json.Value> {
+    if value.as_str().is_some() { return .Some(value.clone()) }
+    let .Number { value: held } = value else { return .None }
+    if held.text == "-0" { return .Some(std.json.Value.from_i64(0)) }
+    if whole_i64(value) is .Some(whole) { return .Some(std.json.Value.from_i64(whole)) }
+    if whole_u64(value).is_some() { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(held.text)
+    let .Some(shown) = parsed else { return .None }
+    if !std.f64.is_finite(shown) || std.f64.trunc(shown) != shown || std.f64.abs(shown) >= 9007199254740992.0 { return .None }
+    .Some(std.json.Value.from_i64(shown.to_i64()))
+}
+
+priv fn object_or_absent(value: std.json.Value) -> bool { value.is_null() || value.is_object() }
+
+priv fn repeats_member(repeated: Vec<str>) -> bool {
+    for path in repeated {
+        match path {
+            "jsonrpc" | "id" | "method" | "params" | "result" | "error" | "params\n_meta" | "error\ncode" | "error\nmessage"
+            | "error\ndata" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn valid_error(value: std.json.Value) -> Option<Incoming> {
+    let error = member(value, "error")
+    let code = whole_i64(member(error, "code"))?
+    if code < std.i32.MIN.to_i64() || code > std.i32.MAX.to_i64() || !member(error, "message").as_str().is_some() { return .None }
+    let raw = member(value, "id")
+    if raw.is_null() { return .Some(.ErrorReply { id: .None, error }) }
+    let id = request_id(raw)?
+    .Some(.ErrorReply { id: .Some(id), error })
+}
+
+priv fn valid_message(value: std.json.Value, repeated: Vec<str>) -> Option<Incoming> {
+    if !value.is_object() || repeats_member(repeated) || !is_text(value, "jsonrpc", "2.0") { return .None }
+    let has_id = has(value, "id")
+    let has_result = has(value, "result")
+    let has_error = has(value, "error")
+    let params = member(value, "params")
+    if has(value, "method") {
+        if has_result || has_error { return .None }
+        let method = text_member(value, "method")?
+        if !object_or_absent(params) || !object_or_absent(member(params, "_meta")) { return .None }
+        if !has_id { return .Some(.Notification { method, params }) }
+        let id = request_id(member(value, "id"))?
+        let meta = member(params, "_meta")
+        return .Some(.Request { request: RpcRequest { id, method, params, meta, repeated: repeated.clone() } })
+    }
+    if has_result && !has_error {
+        let id = request_id(member(value, "id"))?
+        return .Some(.Response { id, result: member(value, "result") })
+    }
+    if has_error && !has_result { valid_error(value) } else { .None }
+}
+
+pub fn is_ignored(value: std.json.Value) -> bool {
+    let .Some(method) = text_member(value, "method") else { return false }
+    !has(value, "id") && !is_standard_method(method)
+        || method.starts_with("notifications/") && !is_standard_notification(method)
+}
+
+pub fn decode_message(line: [u8]) -> Decoded {
+    let scanned = try scan_json(line, true)
+    let .Ok(repeated) = scanned else { return .Skipped }
+    let .Some(value) = parse_json(line) else { return .Skipped }
+    if valid_message(value, repeated) is .Some(message) { return .Message { message } }
+    if is_ignored(value) { .Skipped } else { .Invalid }
+}
+
+pub fn decode_body(body: [u8]) -> Incoming fails { Rejected } {
+    let scanned = try scan_json(body, true)
+    match scanned {
+        .Ok(repeated) => {
+            if parse_json(body) is .Some(value) {
+                if valid_message(value, repeated) is .Some(message) { return message }
+            }
+            fail reject("unrecognized JSON-RPC message")
+        }
+        .Err(problem) => {
+            if problem.value_end is .Some(end) {
+                let _ = decode_body(body[0..end])?
+            }
+            fail reject(problem.text())
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Rejected {
+    pub reason: str
+}
+
+pub fn reject(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+pub struct RpcFault {
+    pub code: i64
+    pub message: str
+    pub data: std.json.Value
+}
+
+pub fn rpc_fault(code: i64, message: str) -> RpcFault { RpcFault { code, message: message.clone(), data: .Null } }
+
+pub fn result_frame(id: std.json.Value, result: std.json.Value) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":${result.encode()}}"
+}
+
+pub fn fault_frame(id: Option<std.json.Value>, fault: RpcFault) -> str {
+    let error = Record.new()
+    error.put("code", std.json.Value.from_i64(fault.code))
+    error.put("message", text(fault.message))
+    if !fault.data.is_null() { error.put("data", fault.data.clone()) }
+    let shown: str = match id {
+        .Some(found) => "\"id\":${found.encode()},",
+        .None => "",
+    }
+    "{\"jsonrpc\":\"2.0\",$shown\"error\":${error.finish().encode()}}"
+}

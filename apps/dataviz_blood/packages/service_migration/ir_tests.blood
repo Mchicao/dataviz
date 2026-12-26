@@ -1,0 +1,89 @@
+namespace dv.service_migration
+
+priv service DaxProbe {
+    fn formulas() -> Vec<str>;
+    fn contexts() -> u64;
+    fn record(formulas: Vec<str>);
+    fn count_context();
+}
+
+priv layer DaxProbe.Memory: DaxProbe {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn formulas() -> Vec<str> {
+        let out: Vec<str> = []
+        seen.with { mut held => { out = held.clone() } }
+        out
+    }
+
+    fn contexts() -> u64 {
+        let out: u64 = 0
+        count.with { mut held => { out = held } }
+        out
+    }
+
+    fn record(formulas: Vec<str>) { seen.with { mut held => { held = formulas.clone() } } }
+    fn count_context() { count.with { mut held => { held += 1 } } }
+}
+
+priv layer DaxLowering.Recorded: DaxLowering needs { DaxProbe } {
+    fn compile_batch(batch: DaxBatch) -> Vec<Option<std.json.Value>> fails { dv.service_core.ServiceError } {
+        DaxProbe.record(batch.formulas)
+        let out: Vec<Option<std.json.Value>> = []
+        for _ in batch.formulas { out.push(.None) }
+        out
+    }
+
+    fn lower_context(compiled: CompiledModel, culture: Option<str>) -> CompiledModel fails { dv.service_core.ServiceError } {
+        DaxProbe.count_context()
+        DaxProbe.record([culture.clone() ?? "no culture"])
+        compiled.clone()
+    }
+}
+
+priv fn sales_document(measure: str, mode: str) -> SourceAst fails { BadSource, BadJson } {
+    let model = parse_json("{\"tables\":[{\"name\":\"Sales\",\"columns\":[{\"name\":\"Amount\",\"dataType\":\"double\",\"summarizeBy\":\"none\"}],\"measures\":[{\"name\":\"Total\",\"expression\":[\"SUM(\",\"$measure\",\")\"]}]}]}")?
+    let root = SourceNode.power_bi("sn_root", "document", "pbit", "source")
+    if !mode.is_empty() { root.attributes = single("mode", json_text(mode)) }
+    root.children = [tom_model_node(model, "pbit", "source")?]
+    SourceAst { origin_kind: POWER_BI, root, provenance: .None, metadata: empty_object() }
+}
+
+test "a model keeps the declared tables and measures" {
+    provide { DaxProbe.Memory, DaxLowering.Recorded } {
+        let compiled = compile_powerbi_ast(sales_document("Sales[Amount]", "")?)?
+        assert DaxProbe.formulas() == ["SUM(\nSales[Amount]\n)"]
+        assert text_of(compiled.model, "name") == "source"
+        assert names_of(items_of(compiled.model, "entities")) == ["Sales"]
+        assert names_of(items_of(compiled.model, "metrics")) == ["Total"]
+        assert DaxProbe.contexts() == 0
+    }
+}
+
+test "decoded models are lowered with their filter context" {
+    provide { DaxProbe.Memory, DaxLowering.Recorded } {
+        let document = sales_document("Sales[Amount]", "vertipaq")?
+        let _ = compile_powerbi_ast(document)?
+        assert DaxProbe.contexts() == 1 && DaxProbe.formulas() == ["no culture"]
+        let raw = document.root.children[0].raw_payload.clone() ?? .Null
+        document.root.children[0].raw_payload = .Some(with_member(raw, "culture", json_text("en-US")))
+        let _ = compile_powerbi_ast(document)?
+        assert DaxProbe.contexts() == 2 && DaxProbe.formulas() == ["en-US"]
+    }
+}
+
+test "oversized formulas are not sent for lowering" {
+    provide { DaxProbe.Memory, DaxLowering.Recorded } {
+        let _ = compile_powerbi_ast(sales_document(std.text.repeat("x", MAX_FORMULA_BYTES), "")?)?
+        assert DaxProbe.formulas().is_empty()
+    }
+}
+
+test "character tables cover only special characters" {
+    let tables = new_tables()
+    admit(mut tables, "aß٣\n²")
+    assert tables.fold.clone().finish().encode() == "{\"ß\":\"ss\",\"٣\":\"٣\",\"²\":\"²\"}"
+    assert tables.digits.clone().finish().encode() == "{\"٣\":\"3\"}"
+    assert tables.escapes.clone().finish().encode() == "{\"\\n\":\"\\\\n\"}"
+}

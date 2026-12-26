@@ -1,0 +1,117 @@
+namespace dv.tableau_importer
+
+priv fn flight(text: str) -> str { try { preflight(text)?; "ok" } catch { Rejected { code } => code.clone() } }
+
+test "depth is checked before the tree is built" {
+    assert rejection("<workbook>${"<x>".repeat(10000)}${"</x>".repeat(10000)}</workbook>") == "depth_limit"
+    assert rejection("<workbook>${"<x>".repeat(61)}t${"</x>".repeat(61)}</workbook>") == "accepted"
+    assert rejection("<workbook>${"<x>".repeat(62)}t${"</x>".repeat(62)}</workbook>") == "depth_limit"
+    assert rejection("<workbook>${"<x>".repeat(62)}${"</x>".repeat(62)}</workbook>") == "accepted"
+}
+
+test "input, scalar and node limits are independent" {
+    assert rejection("x".repeat(MAX_XML_BYTES + 1)) == "input_limit"
+    assert rejection("<workbook><x a='${"x".repeat(1048577)}'/></workbook>") == "scalar_limit"
+    assert rejection("<workbook>${"<x/>".repeat(4000001)}</workbook>") == "node_limit"
+}
+
+test "output is bounded before the tree is copied" {
+    assert rejection("<workbook>${"<future>${"x".repeat(900000)}</future>".repeat(56)}</workbook>") == "output_limit"
+}
+
+test "repeated traversal is bounded" {
+    assert rejection("<workbook><dashboards><dashboard><zones>${"<zone>".repeat(50)}${"<zone/>".repeat(900000)}${"</zone>".repeat(50)}</zones></dashboard></dashboards></workbook>") == "traversal_limit"
+}
+
+test "attribute budgets come before the tree and the duplicate check" {
+    let attributes = ""
+    for i in 0..1025 { attributes.push(" a$i='x'") }
+    assert rejection("<workbook$attributes/>") == "attribute_limit"
+    assert rejection("<workbook a='1' a='2'/>") == "invalid_xml"
+}
+
+test "the preflight accepts and refuses what the event reader does" {
+    for text in ["", "text", "<a>", "<a/><b/>", "<a b = 'x>'></a >", "<a b='1'c='2'/>", "<!---->", "<!-- - -->", "<![CDATA[]]>", "<?p?>", "<??>", "<?xml?>", "<?xmlx encoding='x'?>", "&amp;", "&;", "\u{feff}<a/>", "<>x</>", "<?xml version='1.0' encoding=\"UTF8\"?>"] {
+        assert flight(text) == "ok"
+    }
+    for text in ["<", "<a", "<a b='>", "</a>", "<a></b>", "<a b></a>", "<a b=c/>", "<a b='1' c/>", "<!-->", "<!--->", "<!-a-->", "<!x>", "<![cdata[]]>", "<!DOCTYP a>", "<!DOCTYPE>", "<!DOCTYPE  >", "<!DOCTYPE a", "<!DOCTYPE a [", "<!DOCTYPE a [<!-- ]>", "<!Dé", "<?>", "<?p", "<?xml a?>", "&", "&a", "&a<b/>", "&a&b;"] {
+        assert flight(text) == "invalid_xml"
+    }
+    for text in ["<!DOCTYPE a>", "<!doctype a>", "<!DOCTYPE a SYSTEM '>'>", "<!DOCTYPE a [<!ENTITY b ']>'><!-- ]> --><?p ]> ?><!ELEMENT a ANY>%c;<!X>] >", "<a><!DOCTYPE a>"] {
+        assert flight(text) == "unsafe_xml"
+    }
+    assert flight("<?xml version='1.0' encoding='latin1'?>") == "unsupported_encoding"
+    assert flight("<a><?xml encoding='x'?>") == "unsupported_encoding"
+    assert flight("<![CDATA[${"x".repeat(1048577)}]]>") == "scalar_limit"
+    assert flight("x".repeat(1048577)) == "scalar_limit"
+    assert flight("${"x".repeat(1048576)}&a;x") == "ok"
+}
+
+priv fn value_of(text: str) -> str { try { literal(text)?.encode() } catch { Rejected { code } => "!$code" } }
+
+test "literals follow the original grammar" {
+    assert value_of(" \"a\\\"b\" ") == "\"a\\\"b\""
+    assert value_of("\"a\\qb\"") == "\"a\\\\qb\""
+    assert value_of("\"") == "\"\""
+    assert value_of("'") == "\"\""
+    assert value_of("'a\\'\\\\\\x'") == "\"a'\\\\\\\\x\""
+    assert value_of("TRUE") == "true"
+    assert value_of("+0012") == "12"
+    assert value_of("-0") == "0"
+    assert value_of("-00099999999999999999999") == "-99999999999999999999"
+    assert value_of("1_0") == "10"
+    assert value_of("1.") == "1.0"
+    assert value_of(".5e1") == "5.0"
+    assert value_of(".") == "\".\""
+    assert value_of(".e5") == "\".e5\""
+    assert value_of("1e16") == "1e+16"
+    assert value_of("1e999") == "!unsupported_literal"
+    assert value_of("1".repeat(4300)) == "1".repeat(4300)
+    assert value_of("1".repeat(4301)) == "!unsupported_literal"
+    assert value_of("٣") == "!unsupported_literal"
+    assert value_of("½1") == "!unsupported_literal"
+    assert value_of("½ cup") == "\"½ cup\""
+    assert value_of("") == "\"\""
+}
+
+test "pills are read like the original patterns" {
+    let state = new_state() catch { Rejected { .. } => { assert false; return } }
+    assert dated(mut state, "[d].[yr:Order Date:ok] [mn:A:B:nk:12] [yr::ok] [zz:A:ok]", true) == "[d].[none:Order Date (year):ok] [none:A:B (month):nk:12] [yr::ok] [zz:A:ok]"
+    assert dated(mut state, "[yr:A:ok] [[my:A:qk]", false) == "[yr:A:ok] [[none:A (month start):qk]"
+    assert state.date_fields.len() == 3
+    assert refs("[a].[b] [c] [] [a].[b] [d") == ["b", "c"]
+    assert refs("[x[y].[z]") == ["z"]
+    assert refs("[Parameters].[[IN]] Deals]") == ["[IN]] Deals"]
+    assert refs("[a]+[ds].[b [USD]]]") == ["a", "b [USD]]"]
+    assert refs("[a][b]") == ["a", "b"]
+    assert refs("[a]] b") == ["a"]
+    assert pill_prefix("[ds].[sum:Sales:qk]") == .Some("sum")
+    assert pill_prefix("[ds].[sum:Sales:qk:2]") == .Some("sum")
+    assert pill_prefix("[ds].[s1:Sales:qk]") == .None
+    assert pill_prefix("[ds].[sum:Sales:qk] ") == .None
+    assert pill_prefix("[sum:qk]") == .None
+    assert is_dimension_pill("[ds].[none:A:nk]")
+    assert !is_dimension_pill("[ds].[sum:A:nk]")
+    assert !is_dimension_pill(":x")
+}
+
+test "removing an attribute moves the last one into its place" {
+    let found = attributes()
+    for i in 0..30 { put(mut found, "k$i", count_json(i)) }
+    assert take(mut found, "k3") is .Some(removed) && removed.encode() == "3"
+    assert found.keys[3] == "k29" && position(found, "k29") == .Some(3) && found.keys.len() == 29
+    assert take(mut found, "k3").is_none()
+    for i in 10..30 { let _ = take(mut found, "k$i") }
+    assert position(found, "k9").is_some() && position(found, "k12").is_none()
+}
+
+test "nested indexes keep growing after the integer range" {
+    assert nested_index("1", 2) == "102"
+    assert nested_index("1", 100) == "200"
+    assert nested_index("184467440737095516", 15) == "18446744073709551615"
+    assert nested_index("184467440737095516", 16) == "18446744073709551616"
+    assert nested_index("184467440737095516", 115) == "184467440737095516115"
+    let index = "1"
+    for _ in 0..30 { index = nested_index(index, 1) }
+    assert index == "1${"01".repeat(30)}"
+}

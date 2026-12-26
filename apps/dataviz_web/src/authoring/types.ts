@@ -2,23 +2,24 @@ import type { InteractionIR } from '../interactions';
 import { validateInteractionValues } from '../interactions/types';
 import { parseCustomVisualSpec, uniqueRolesForSpec } from '../visuals/custom/spec';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
+import type { FigureSpec } from '../runtime/types';
 
 
 
-export interface CanonicalVersionPolicy {
+interface CanonicalVersionPolicy {
   rule: string;
   unknown_major: string;
   additive_minor: string;
 }
 
-export interface CanonicalExpressionConstraint {
+interface CanonicalExpressionConstraint {
   children: string;
   requires?: readonly string[];
   op_enum?: 'unary_ops' | 'binary_ops';
   name_enum?: 'scalar_funcs' | 'agg_funcs' | 'lod_names' | 'window_funcs' | 'opaque_languages';
 }
 
-export interface CanonicalSectionSchema {
+interface CanonicalSectionSchema {
   required: readonly string[];
   optional: readonly string[];
 }
@@ -83,9 +84,11 @@ export const CANONICAL_CONTRACT = {
       "ends_with",
       "equals",
       "greater_than",
+      "greater_than_or_equals",
       "in",
       "is_not_null",
       "less_than",
+      "less_than_or_equals",
       "not_contains",
       "not_ends_with",
       "not_equals",
@@ -167,11 +170,17 @@ export const CANONICAL_CONTRACT = {
       "color",
       "column",
       "comparison_metric",
+      "detail",
       "filter_target",
       "label",
+      "max",
+      "min",
+      "path",
+      "play",
       "row",
       "series",
       "size",
+      "small_multiple",
       "target_metric",
       "tooltip",
       "value",
@@ -190,10 +199,12 @@ export const CANONICAL_CONTRACT = {
       "bar",
       "box_plot",
       "bullet",
+      "circle_view",
       "column",
       "combo",
       "container",
       "custom_visual",
+      "density",
       "donut",
       "funnel",
       "gantt",
@@ -205,22 +216,30 @@ export const CANONICAL_CONTRACT = {
       "line",
       "lollipop",
       "map",
+      "multi_row_card",
       "packed_bubbles",
       "pareto",
+      "percent_stacked_area",
       "percent_stacked_bar",
       "percent_stacked_column",
       "pie",
       "pivot_matrix",
+      "polygon",
+      "radar",
       "ribbon",
+      "sankey",
       "scatter",
+      "shape",
       "slicer_filter",
       "stacked_area",
       "stacked_bar",
       "stacked_column",
+      "sunburst",
       "table",
       "text_box",
       "treemap",
-      "waterfall"
+      "waterfall",
+      "word_cloud"
     ]
   },
   "semantic": {
@@ -401,6 +420,7 @@ export const CANONICAL_CONTRACT = {
         "contains",
         "date_add",
         "date_diff",
+        "date_trunc",
         "day",
         "floor",
         "is_blank",
@@ -526,7 +546,8 @@ export const CANONICAL_CONTRACT = {
           "applies_to",
           "description",
           "viewer_hidden",
-          "viewer_locked"
+          "viewer_locked",
+          "context"
         ],
         "required": [
           "name",
@@ -622,19 +643,16 @@ const CONTRACT: CanonicalContract = CANONICAL_CONTRACT;
 
 
 export type DataType = (typeof CANONICAL_CONTRACT.semantic.data_types)[number];
-export type ExpressionKind = (typeof CANONICAL_CONTRACT.semantic.expression.kinds)[number];
+type ExpressionKind = (typeof CANONICAL_CONTRACT.semantic.expression.kinds)[number];
 export type SemanticFilterOperator = (typeof CANONICAL_CONTRACT.semantic.filter_operators)[number];
 export type Cardinality = (typeof CANONICAL_CONTRACT.semantic.cardinalities)[number];
 export type CrossFilterDirection = (typeof CANONICAL_CONTRACT.semantic.cross_filter_directions)[number];
 export type PresentationVisualIntent = (typeof CANONICAL_CONTRACT.presentation.visual_intents)[number];
 export type PresentationFieldRole = (typeof CANONICAL_CONTRACT.presentation.field_roles)[number];
-export type PresentationLayoutMode = (typeof CANONICAL_CONTRACT.presentation.layout_modes)[number];
+type PresentationLayoutMode = (typeof CANONICAL_CONTRACT.presentation.layout_modes)[number];
 export type OpKind = (typeof CANONICAL_CONTRACT.operations.semantic.kinds)[number];
 export type TargetKind = (typeof CANONICAL_CONTRACT.operations.semantic.targets)[number];
-export type VisualOperationKind = (typeof CANONICAL_CONTRACT.operations.presentation.kinds)[number];
-
-export const MODEL_SCHEMA_VERSION: string = CANONICAL_CONTRACT.semantic.schema_version;
-export const CROSS_LANGUAGE_CONTRACT_VERSION: string = CANONICAL_CONTRACT.contract_version;
+type VisualOperationKind = (typeof CANONICAL_CONTRACT.operations.presentation.kinds)[number];
 
 
 export interface Expression {
@@ -659,7 +677,7 @@ export interface Field {
   expression?: Expression | null;
 }
 
-export interface Grain {
+interface Grain {
   fields: string[];
   description?: string;
 }
@@ -714,6 +732,7 @@ export interface Filter {
   description?: string;
   viewer_hidden?: boolean;
   viewer_locked?: boolean;
+  context?: boolean;
 }
 
 export interface RLSIntent {
@@ -744,7 +763,7 @@ export interface Operation {
   payload?: unknown;
 }
 
-export type ChangeKind = 'added' | 'removed' | 'changed';
+type ChangeKind = 'added' | 'removed' | 'changed';
 
 export interface Change {
   target: TargetKind;
@@ -762,7 +781,7 @@ export interface SemanticDiff {
   changed: Change[];
 }
 
-export type VersionStatus = 'draft' | 'published' | 'superseded';
+type VersionStatus = 'draft' | 'published' | 'superseded';
 
 export interface Version {
   number: number;
@@ -793,9 +812,13 @@ export interface VisualLayoutSpec {
   geometry: VisualGeometry;
   format_settings: VisualFormatSettings;
   custom_spec?: CustomVisualSpec;
+  figure?: FigureSpec;
+  map_style?: 'density';
+  hidden?: true;
+  layer?: number;
 }
 
-export interface VisualGeometry {
+interface VisualGeometry {
   x: number;
   y: number;
   width: number;
@@ -865,7 +888,7 @@ export interface CanonicalThemeConfig {
   shadow_enabled: boolean;
 }
 
-export interface CanonicalVisualGeometry {
+interface CanonicalVisualGeometry {
   x: number;
   y: number;
   width: number;
@@ -885,7 +908,7 @@ export interface CanonicalDataBinding {
   sort_order: string | null;
 }
 
-export interface CanonicalAccessibilityConfig {
+interface CanonicalAccessibilityConfig {
   alt_text: string;
   aria_label: string;
   tab_index: number;
@@ -906,7 +929,7 @@ export interface CanonicalVisualPresentation {
   properties: Record<string, unknown>;
 }
 
-export interface CanonicalPagePresentation {
+interface CanonicalPagePresentation {
   page_id: string;
   name: string;
   display_name: string;
@@ -971,7 +994,7 @@ function requireEnum(value: unknown, allow: readonly string[], label: string): s
 
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)$/;
 
-export function checkCanonicalSchemaVersion(
+function checkCanonicalSchemaVersion(
   received: unknown,
   known: string,
   label = 'schema_version',
@@ -1085,6 +1108,10 @@ export function validateCanonicalExpression(payload: unknown): Expression {
     }
     if (OPAQUE_DAX_FORBIDDEN_LEAD.test(payload.value)) {
       throw new Error('opaque dax expression must not carry SQL/Python source');
+    }
+  } else if (kind === 'window') {
+    if (payload.value !== undefined && payload.value !== null && !isRecord(payload.value)) {
+      throw new TypeError('window value must be an object of table calculation settings or null');
     }
   } else if (payload.value !== undefined && payload.value !== null) {
     throw new Error(`${kind} expression must not have a value`);
@@ -1279,7 +1306,7 @@ function validateCanonicalFilter(payload: unknown): Filter {
   }
   optionalStringArray(payload.applies_to, 'filter.applies_to');
   optionalString(payload.description, 'filter.description');
-  for (const flag of ['viewer_hidden', 'viewer_locked'] as const) {
+  for (const flag of ['viewer_hidden', 'viewer_locked', 'context'] as const) {
     const value = payload[flag];
     if (value !== undefined && typeof value !== 'boolean') {
       throw new Error(`filter.${flag} must be a boolean`);
@@ -1592,7 +1619,8 @@ function validateSafeProperties(props: unknown, context: string): Record<string,
     }
     if (k === 'sort_by_columns' && isRecord(v)
       && Object.values(v).every((target) => typeof target === 'string' && target.length > 0)) {continue;}
-    if (k === 'data_reduction' && isRecord(v) && Object.values(v).every((item) => (
+    if (((k === 'source' && context.endsWith(' metadata')) || k === 'data_reduction' || k === 'image' || k === 'shape') && isRecord(v)
+      && !Object.keys(v).some((item) => FORBIDDEN_CARRIER_KEYS.has(item)) && Object.values(v).every((item) => (
       item === null || typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
     ))) {continue;}
     if (k === 'editor_data_roles' && isRecord(v) && Object.entries(v).every(([role, reference]) => (
@@ -1724,7 +1752,7 @@ export function validateCanonicalVisual(payload: unknown): CanonicalVisualPresen
   return payload as unknown as CanonicalVisualPresentation;
 }
 
-export function validateCanonicalPagePresentation(page: unknown): CanonicalPagePresentation {
+function validateCanonicalPagePresentation(page: unknown): CanonicalPagePresentation {
   if (!isRecord(page)) {throw new Error('page payload must be an object');}
   rejectUnknownKeys(page, ALLOWED_PAGE_PRESENTATION_KEYS, 'page presentation');
   const pageId = requireString(page.page_id, 'page.page_id');
@@ -1783,7 +1811,7 @@ export function validateCanonicalPresentationIR(payload: unknown): PresentationI
   return payload as unknown as PresentationIR;
 }
 
-export function validateCanonicalInteractionFilter(payload: unknown): void {
+function validateCanonicalInteractionFilter(payload: unknown): void {
   if (!isRecord(payload)) {throw new Error('interaction filter payload must be an object');}
   rejectUnknownKeys(payload, ALLOWED_FILTER_CONDITION_KEYS, 'interaction filter');
   requireString(payload.filter_id, 'interaction filter.filter_id');
@@ -1890,7 +1918,7 @@ export function validateCanonicalPageInteraction(page: unknown): unknown {
     }
     optionalStringArray(tooltip.fields, 'tooltip.fields');
     optionalString(tooltip.trigger, 'tooltip.trigger');
-    optionalString(tooltip.target_page_id, 'tooltip.target_page_id');
+    optionalString(tooltip.target_page_id ?? undefined, 'tooltip.target_page_id');
   }
   const navigations = page.navigations === undefined ? [] : page.navigations;
   if (!Array.isArray(navigations)) {
@@ -1906,8 +1934,8 @@ export function validateCanonicalPageInteraction(page: unknown): unknown {
       CONTRACT.interaction.navigation_kinds,
       'navigation.kind',
     );
-    optionalString(navigation.target_page_id, 'navigation.target_page_id');
-    optionalString(navigation.target_url, 'navigation.target_url');
+    optionalString(navigation.target_page_id ?? undefined, 'navigation.target_page_id');
+    optionalString(navigation.target_url ?? undefined, 'navigation.target_url');
     if (navigation.parameters !== undefined) {
       validateSafeProperties(navigation.parameters, 'navigation parameters');
     }
@@ -2425,7 +2453,7 @@ export interface RemoteDurableHead {
   created_at: string;
 }
 
-export interface RemoteDurableHistoryEntry {
+interface RemoteDurableHistoryEntry {
   id: string;
   version_number: number;
   checksum: string;

@@ -1,0 +1,274 @@
+namespace dv.dataviz_server
+
+priv const REFRESH_SCHEDULES_PER_TICK: u64 = 50
+priv const TABULAR_RUNS_PER_POLL: u64 = 2
+priv const TABULAR_SCHEDULES_PER_POLL: u64 = 50
+priv const UNUSABLE_CREDENTIAL: str = "The stored connector credential cannot be used with the configured key."
+
+pub layer LifecycleEvents.Logged: dv.store_platform.LifecycleEvents needs { std.Log } {
+    fn emit(name: str, tenant_id: str, version_id: str) {
+        match name {
+            "snapshot_publication" => std.Log.warn(name, [.Str("tenant", tenant_id), .Str("version", version_id), .Bool("lease_expired", true)]),
+            "snapshot_gc_busy" => std.Log.info(name, [.Str("tenant", tenant_id)]),
+            _ => std.Log.warn(name, [.Str("tenant", tenant_id)]),
+        }
+    }
+}
+
+pub layer ObjectStore.Backed: dv.service_migration.ObjectStore needs { dv.service_query.ObjectBackend } {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.put_if_absent(key, data)? }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.get(key)? }
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        dv.service_query.ObjectBackend.download_to(key, destination, max_bytes)?
+    }
+}
+
+priv fn pending_reference(name: str) -> std.json.Value { record_of([("pending_parquet", dv.service_http.string(name))]).finish() }
+
+pub layer PendingSnapshots(options: dv.service_query.SnapshotOptions, pending: std.BTreeMap<str, dv.service_migration.MaterializedDataset>): dv.store_platform.SnapshotStorage
+    needs { dv.store_platform.SnapshotStorage, SnapshotHost } {
+    fn prepare(tenant_id: str, datasource: str, dataset: std.json.Value) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError } {
+        let .Some(key) = field(dataset, "pending_parquet").as_str().clone() else { return dv.store_platform.SnapshotStorage.prepare(tenant_id, datasource, dataset)? }
+        let .Some(found) = pending.get_cloned(key) else { fail dv.service_core.ServiceError.bad_request("Invalid dataset reference") }
+        stored_snapshot(dv.service_query.prepare_parquet(options, tenant_id, datasource, to_parquet(found)?)?)?
+    }
+    ..
+}
+
+priv fn stored_completion(job: dv.store_platform.Job, lease_token: str, completion: dv.service_migration.VersionJobCompletion) -> dv.store_authoring.VersionJobCompletion {
+    let made = completion.materialization
+    let datasets = dv.service_http.Record.new()
+    for name in made.datasets.keys_cloned() { datasets.put(name, pending_reference(name)) }
+    dv.store_authoring.VersionJobCompletion {
+        job_id: job.id.clone(), lease_token: lease_token.clone(), project_id: job.project_id.clone(), version_id: job.version_id.clone(), result: completion.result.clone(),
+        materialization: dv.store_authoring.Materialization {
+            render_plan: made.render_plan.clone(), runtime_results: .Some(made.runtime_results.clone()), datasets: .Some(datasets.finish()),
+            semantic_model: .Some(made.semantic_model.clone()), presentation_ir: .Some(made.presentation_ir.clone()), interaction_ir: .Some(made.interaction_ir.clone()),
+            credential_scan: .Some(made.credential_scan.clone()),
+        },
+        sources: made.sources.clone(),
+    }
+}
+
+priv fn completed_job(pool: sql.pg.Pool, job: dv.store_platform.Job) -> dv.store_platform.Job needs { DatabaseHost } fails { dv.service_core.ServiceError } {
+    provide { sql.pg.Pooled(pool) } { dv.store_platform.get_job(job.tenant_id, job.id)? }
+}
+
+pub layer VersionPublisher.Live(pool: sql.pg.Pool, runtime: Runtime): dv.service_migration.VersionPublisher
+    needs { DatabaseHost, SnapshotHost, dv.store_platform.Sessions, std.Log } {
+    fn publish(job: dv.store_platform.Job, lease_token: str, completion: dv.service_migration.VersionJobCompletion) -> bool fails { dv.service_core.ServiceError } {
+        let images = [dv.store_platform.ImageFile { digest: digest.clone(), bytes: bytes.clone() } for (digest, bytes) in completion.images.entries_cloned()]
+        let stored = stored_completion(job, lease_token, completion)
+        let observed_at = dv.service_insight.Instant.now()
+        let completed = provide {
+            sql.pg.Pooled(pool), SnapshotStorage.Live(runtime.options), PendingSnapshots(runtime.options, completion.materialization.datasets.clone()), ImageObjects.Live,
+            LifecycleEvents.Logged
+        } { dv.store_authoring.complete_version_job_with_images(runtime.lifecycle, job.tenant_id, stored, images)? }
+        let datasources = completion.materialization.datasets.keys_cloned()
+        if !completed || datasources.is_empty() { return completed }
+        match (try completed_job(pool, job)) {
+            .Ok(found) => record_fresh_sources(found.tenant_id, found.project_id, found.version_id, datasources, observed_at),
+            .Err(problem) => std.Log.warn("source_freshness_not_recorded", [.Str("tenant", job.tenant_id), .Str("job", job.id), .Str("error_code", problem.code)]),
+        }
+        completed
+    }
+}
+
+pub layer JobHandler.Native(runtime: Runtime): dv.service_migration.JobHandler
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys, dv.hyper_bridge.Sys, std.tasks.Tasks, std.Log, dv.service_query.ObjectBackend,
+        dv.service_migration.CheckpointWriter, dv.service_migration.EnterpriseRefresh
+    } {
+    fn handle(run: dv.service_migration.JobRun) -> dv.service_migration.JobCompletion fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+        provide { ObjectStore.Backed } {
+            provide {
+                LocalTables.Memory, dv.service_query.ObjectBackend.Memory, LocalFiles, dv.service_query.SnapshotCache.Memory,
+                dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(runtime.limits, runtime.work)
+            } { run_native_job(runtime, [], run)? }
+        }
+    }
+}
+
+priv layer StoredJobs(pool: sql.pg.Pool): dv.service_insight.JobEnqueuer needs { DatabaseHost } {
+    fn enqueue_job(tenant_id: str, request: dv.service_insight.RefreshJobRequest) -> Option<str> fails { dv.service_core.ServiceError } {
+        if !request.input_payload.is_object() { fail dv.service_core.ServiceError.bad_request("input_payload must be a JSON object.") }
+        provide { sql.pg.Pooled(pool) } {
+            let queued = dv.store_platform.enqueue_job(dv.store_platform.JobRequest {
+                tenant_id: tenant_id.clone(), job_id: request.job_id.clone(), project_id: request.project_id.clone(), version_id: request.version_id.clone(),
+                job_type: request.job_type.clone(), input_payload: request.input_payload.clone(), idempotency_key: request.idempotency_key.clone(),
+                max_attempts: dv.store_platform.DEFAULT_MAX_ATTEMPTS,
+            })?
+            if queued.created { .Some(queued.job.id.clone()) } else { .None }
+        }
+    }
+}
+
+pub layer RefreshScheduler.Stored(pool: sql.pg.Pool): dv.service_migration.RefreshScheduler needs { DatabaseHost, std.Log } {
+    fn enqueue_due(tenant_id: str) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), StoredJobs(pool) } { let _ = dv.service_insight.enqueue_due_refreshes(tenant_id, .None, REFRESH_SCHEDULES_PER_TICK)? }
+    }
+}
+
+priv layer KnowledgeIdentity: dv.service_insight.PrincipalResolver needs { PrincipalIdentityGrants, std.sys.Clock } {
+    fn resolve(tenant_id: str, principal_id: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } {
+        DurablePrincipalResolver.new().resolve(tenant_id, principal_id)?
+    }
+}
+
+priv layer SourceIdentity: dv.service_sources.PrincipalResolver needs { PrincipalIdentityGrants, std.sys.Clock } {
+    fn resolve(tenant_id: str, principal_id: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } {
+        DurablePrincipalResolver.new().resolve(tenant_id, principal_id)?
+    }
+}
+
+priv fn unusable_credential() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(UNUSABLE_CREDENTIAL, 409, dv.service_catalog.CONNECTOR_CREDENTIAL_INVALID) }
+
+priv fn stored_connector(resolved: dv.service_insight.ResolvedConnector) -> dv.service_connectors.EnterpriseConnector fails { dv.service_core.ServiceError } {
+    let info = resolved.binding
+    let binding = dv.service_connectors.EnterpriseBinding.new(
+        info.tenant_id, info.source_id, dv.service_connectors.CredentialRef { value: "stored" }, info.allowed_principals, info.scope, info.ttl_seconds,
+    ) catch { _ => fail unusable_credential() }
+    dv.service_connectors.build_connector(binding, resolved.access.base_url, resolved.access.allowed_hosts, resolved.binding_generation) catch { _ => fail unusable_credential() }
+}
+
+pub fn connector_failure(problem: dv.service_connectors.EnterpriseConnectorError) -> dv.service_core.ServiceError {
+    let (status, code): (u16, str) = match problem.category {
+        .InvalidRequest => (400, "CONNECTOR_INVALID_REQUEST"),
+        .Unsupported => (400, "CONNECTOR_UNSUPPORTED"),
+        .Authentication => (401, "CONNECTOR_AUTH_FAILED"),
+        .Authorization => (403, "ACCESS_DENIED"),
+        .NotFound => (404, "RESOURCE_NOT_FOUND"),
+        .Cancelled => (409, "CONNECTOR_CANCELLED"),
+        .RateLimited => (429, "CONNECTOR_RATE_LIMITED"),
+        .SourceError => (502, "CONNECTOR_SOURCE_ERROR"),
+        .Unavailable => (503, "CONNECTOR_UNAVAILABLE"),
+        .Timeout => (504, "CONNECTOR_TIMEOUT"),
+    }
+    dv.service_core.ServiceError.new(std.text.show(problem), status, code)
+}
+
+priv fn evidence_record(found: dv.service_connectors.EnterpriseEvidence) -> dv.service_insight.EnterpriseEvidenceRecord {
+    dv.service_insight.EnterpriseEvidenceRecord {
+        tenant_id: found.tenant_id.clone(), source_id: found.source_id.clone(), connector_id: found.connector_id.clone(), record_id: found.record_id.clone(),
+        kind: found.kind.text(), title: found.title.clone(), text: found.text.clone(), source_url: found.source_url.clone(),
+        observed_at: dv.service_insight.Instant.of(found.observed_at), source_updated_at: found.source_updated_at.clone(),
+        expires_at: dv.service_insight.Instant.of(found.expires_at), allowed_principals: found.allowed_principals.clone(), scope: found.scope.clone(),
+        content_hash: found.content_hash.clone(),
+    }
+}
+
+priv fn read_checkpoint(source_id: str, found: dv.service_connectors.EnterpriseReadResult) -> std.json.Value {
+    record_of([
+        ("stage", dv.service_http.string("read")), ("source_id", dv.service_http.string(source_id)), ("complete", .Bool(found.complete)),
+        ("stopped_reason", dv.service_http.string(found.stopped_reason.text())), ("pages_read", std.json.Value.from_u64(found.pages_read)),
+    ]).finish()
+}
+
+priv layer EnterpriseConnectors.Stored(pool: sql.pg.Pool, cipher: Option<dv.service_catalog.CredentialCipher>): dv.service_insight.EnterpriseConnectors
+    needs { DatabaseHost, dv.service_connectors.HttpTransport } {
+    fn resolve(tenant_id: str, project_id: str, source_id: str) -> dv.service_insight.ResolvedConnector fails { dv.service_core.ServiceError } {
+        if cipher.is_none() { fail dv.service_migration.unresolved_enterprise_connector() }
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        let found = provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.resolve(tenant_id, project_id, source_id)? }
+        let resolved = dv.service_insight.ResolvedConnector {
+            binding: dv.service_insight.EnterpriseBindingInfo {
+                tenant_id: found.binding.tenant_id.clone(), source_id: found.binding.source_id.clone(), allowed_principals: found.binding.allowed_principals.clone(),
+                scope: found.binding.scope.clone(), ttl_seconds: found.binding.ttl_seconds,
+            },
+            binding_generation: .Some(found.binding_generation),
+            access: dv.service_insight.ConnectorAccess { base_url: found.base_url.clone(), allowed_hosts: found.allowed_hosts.clone(), token: found.token.clone() },
+        }
+        let _ = stored_connector(resolved)?
+        resolved
+    }
+    fn read(
+        connector: dv.service_insight.ResolvedConnector, context: dv.service_insight.EnterpriseReadContext,
+        checkpoint: (std.json.Value) -> Result<(), dv.service_core.ServiceError>, is_cancelled: () -> bool,
+    ) -> dv.service_insight.EnterpriseReadResult fails { dv.service_core.ServiceError } {
+        let source = stored_connector(connector)?
+        let bounds = dv.service_connectors.EnterpriseReadContext.new(context.tenant_id, context.principal_id, context.max_records, context.max_pages) catch {
+            problem => fail dv.service_core.ServiceError.bad_request(problem.message)
+        }
+        let found = provide { dv.service_connectors.TokenSecrets(connector.access.token), dv.service_connectors.SystemClock } {
+            source.read_with_cancel(bounds, is_cancelled) catch { problem => fail connector_failure(problem) }
+        }
+        checkpoint(read_checkpoint(connector.binding.source_id, found))?
+        dv.service_insight.EnterpriseReadResult {
+            records: [evidence_record(record) for record in found.records], complete: found.complete, stopped_reason: found.stopped_reason.text(),
+            pages_read: found.pages_read, warnings: found.warnings.clone(),
+        }
+    }
+}
+
+priv layer RefreshCheckpoint.Leased(run: dv.service_migration.JobRun): dv.service_insight.RefreshCheckpoint
+    needs { dv.service_migration.WorkerShutdown, dv.service_migration.DurableJobStore, dv.service_migration.LeaseWatch } {
+    fn write(payload: std.json.Value) fails { dv.service_core.ServiceError } {
+        provide { dv.service_migration.CheckpointWriter.Leased } {
+            dv.service_migration.CheckpointWriter.checkpoint(run, payload) catch {
+                dv.service_migration.LeaseLost { message } => fail dv.service_core.ServiceError.new(message, 409, "JOB_LEASE_LOST"),
+                problem => fail problem,
+            }
+        }
+    }
+}
+
+pub layer EnterpriseRefresh.Stored(pool: sql.pg.Pool, cipher: Option<dv.service_catalog.CredentialCipher>): dv.service_migration.EnterpriseRefresh
+    needs {
+        dv.service_migration.WorkerShutdown,
+        DatabaseHost, dv.service_connectors.HttpTransport, dv.service_http.AuthorizationRepository, PrincipalIdentityGrants, dv.service_migration.DurableJobStore,
+        dv.service_migration.LeaseWatch
+    } {
+    let waiting: std.sync.Mutex<Option<dv.service_insight.PreparedRefresh>> = std.sync.Mutex.new<Option<dv.service_insight.PreparedRefresh>>(.None)
+
+    fn handle(run: dv.service_migration.JobRun) -> dv.service_migration.JobCompletion fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+        let prepared = provide { sql.pg.Pooled(pool), InsightAuthorization, KnowledgeIdentity, EnterpriseConnectors.Stored(pool, cipher), RefreshCheckpoint.Leased(run) } {
+            dv.service_insight.execute_refresh(run.job, run.input) catch {
+                problem => {
+                    if problem.code == "JOB_LEASE_LOST" { fail dv.service_migration.LeaseLost { message: problem.message.clone() } }
+                    fail problem
+                }
+            }
+        }
+        waiting.with { mut held => held = .Some(prepared.clone()) }
+        dv.service_migration.JobCompletion.EnterpriseRefresh { prepared: prepared.outcome.clone() }
+    }
+    fn commit(run: dv.service_migration.JobRun, prepared: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        let taken = waiting.with { mut held => std.mem.replace<Option<dv.service_insight.PreparedRefresh>>(mut held, .None) }
+        let .Some(refresh) = taken else { fail dv.service_core.ServiceError.internal("the refresh was not prepared") }
+        if refresh.job.id != run.job.id || refresh.job.tenant_id != run.job.tenant_id { fail dv.service_core.ServiceError.internal("the prepared refresh belongs to another job") }
+        provide { sql.pg.Pooled(pool), InsightAuthorization, KnowledgeIdentity, BindingAccess(pool, cipher) } { refresh.commit(run.lease_token)? }
+    }
+}
+
+pub layer TabularRefreshPoller.Managed(pool: sql.pg.Pool, configured: bool): dv.service_migration.TabularRefreshPoller
+    needs { SourceHost, dv.service_http.AuthorizationRepository, PrincipalIdentityGrants, dv.service_sources.TabularRefreshRepository, std.Log } {
+    fn configured() -> bool { configured }
+    fn poll(tenant_id: str) fails { dv.service_core.ServiceError } {
+        let poller = dv.service_sources.TabularRefreshPoller.new(dv.service_sources.TabularRefreshRunner.new(true), TABULAR_RUNS_PER_POLL, TABULAR_SCHEDULES_PER_POLL)?
+        provide { sql.pg.Pooled(pool), SourceAuthorization, SourceIdentity, dv.service_sources.TabularImportExecutor.Managed(managed_sources(), pool) } {
+            let _ = poller.poll(tenant_id)
+        }
+    }
+}
+
+pub layer ExpiredDocuments.Stored(pool: sql.pg.Pool): dv.service_migration.ExpiredDocuments needs { DatabaseHost } {
+    fn purge_documents(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.service_insight.purge_expired_documents(tenant_id, dv.service_insight.Instant.of(as_of))? }
+    }
+}
+
+pub layer ExpiredAnalyses.Stored(pool: sql.pg.Pool): dv.service_migration.ExpiredAnalyses
+    needs { DatabaseHost, dv.store_platform.Sessions, dv.service_query.ObjectBackend, std.Log } {
+    fn purge_analyses(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError } {
+        let tenant = dv.store_platform.safe_segment(tenant_id, "tenant_id")?
+        let session = dv.store_platform.Sessions.open() catch { problem => fail dv.store.checkout_failed(problem) }
+        defer dv.store_platform.Sessions.close(session)
+        let key = dv.store_platform.advisory_key("dataviz:lifecycle:$tenant")
+        let acquired = provide { sql.pg.Pooled(pool), dv.store_platform.LeaseDb(.Some(session)) } {
+            sql.scalar<bool>("SELECT pg_try_advisory_lock($$1::bigint)", [sql.int(key)]) catch { problem => fail dv.store.failed(problem) }
+        }
+        if !acquired { fail dv.store_platform.runtime_materialization("Dataset lifecycle maintenance is active; retry operation.") }
+        provide { InsightObjects } { let _ = dv.service_insight.purge_expired_analyses(tenant, dv.service_insight.Instant.of(as_of))? }
+    }
+}

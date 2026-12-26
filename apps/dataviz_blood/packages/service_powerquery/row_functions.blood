@@ -1,0 +1,116 @@
+namespace dv.service_powerquery
+
+priv struct ColumnChange {
+    index: u64
+    kind: str
+    function: MValue
+}
+
+priv fn record_of(columns: Vec<str>, row: Vec<MValue>) -> MValue {
+    let fields = std.BTreeMap.new<str, MValue>()
+    for i in 0..row.len() { fields.insert(columns[i].clone(), row[i].clone()) }
+    .Record { fields }
+}
+
+priv fn indexed(table: EvalTable, names: Vec<str>, mut changes: Vec<ColumnChange>) fails { PowerQueryError } {
+    let indices = column_indices(table, names)?
+    for i in 0..indices.len() { changes[i].index = indices[i] }
+    changes.sort_by_key { change => change.index }
+}
+
+priv fn changed_types(types: Vec<str>, changes: Vec<ColumnChange>) -> Vec<str> {
+    let out = types.clone()
+    for change in changes { out[change.index] = change.kind.clone() }
+    out
+}
+
+fn Evaluator.row_function(mut e: Evaluator, name: str, mut arguments: Vec<MValue>) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = match name {
+        "Table.SelectRows" => e.filter_rows(mut arguments)?,
+        "Table.AddColumn" => e.add_column(mut arguments)?,
+        _ => e.transform_columns(mut arguments)?,
+    }
+    .Table { table }
+}
+
+fn Evaluator.transform_types(mut e: Evaluator, move source: MValue, move changes: MValue, culture: Option<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    if culture is .Some(found) { if !is_text(found, "en-US") { fail unsupported() } }
+    let table = source.into_table()?
+    let names: Vec<str> = []
+    let targets: Vec<ColumnChange> = []
+    let entries = changes.into_list()?
+    for i in 0..entries.len() {
+        let pair = taken(mut entries, i).into_exact_list(2)?
+        names.push(pair[0].text()?)
+        targets.push(ColumnChange { index: 0, kind: pair[1].type_name()?, function: .SplitByNothing })
+    }
+    indexed(table, names, mut targets)?
+    e.reserve(table.rows.len(), table.columns.len())?
+    let types = changed_types(table.types, targets)
+    let rows = table.rows
+    for i in 0..rows.len() {
+        check_deadline(e.deadline)?
+        for target in targets {
+            let scalar = taken(mut rows[i], target.index).into_scalar()?
+            let converted = convert_scalar(scalar, target.kind)?
+            rows[i][target.index] = .Scalar { scalar: ensure_typed_value(converted, target.kind)? }
+        }
+    }
+    EvalTable { columns: table.columns, types, rows }
+}
+
+priv fn Evaluator.transform_columns(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = taken(mut arguments, 0).into_table()?
+    let names: Vec<str> = []
+    let targets: Vec<ColumnChange> = []
+    let entries = taken(mut arguments, 1).into_list()?
+    for i in 0..entries.len() {
+        let parts = taken(mut entries, i).into_list()?
+        if parts.len() != 2 && parts.len() != 3 { fail invalid() }
+        names.push(parts[0].text()?)
+        let kind = if parts.len() == 3 { parts[2].type_name()? } else { "any" }
+        targets.push(ColumnChange { index: 0, kind, function: taken(mut parts, 1) })
+    }
+    indexed(table, names, mut targets)?
+    e.reserve(table.rows.len(), table.columns.len())?
+    let types = changed_types(table.types, targets)
+    let rows = table.rows
+    for i in 0..rows.len() {
+        check_deadline(e.deadline)?
+        for target in targets {
+            let applied = e.apply(target.function, taken(mut rows[i], target.index))?
+            rows[i][target.index] = .Scalar { scalar: ensure_typed_value(applied.into_scalar()?, target.kind)? }
+        }
+    }
+    EvalTable { columns: table.columns, types, rows }
+}
+
+priv fn Evaluator.filter_rows(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = taken(mut arguments, 0).into_table()?
+    let predicate = taken(mut arguments, 1)
+    e.reserve(table.rows.len(), table.columns.len())?
+    if !(predicate is .Each { .. }) { fail unsupported() }
+    let kept: Vec<Vec<MValue>> = []
+    for row in table.rows {
+        if e.apply(predicate, record_of(table.columns, row))?.logical()? { kept.push(row.clone()) }
+    }
+    EvalTable { columns: table.columns, types: table.types, rows: kept }
+}
+
+priv fn Evaluator.add_column(mut e: Evaluator, mut arguments: Vec<MValue>) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let table = taken(mut arguments, 0).into_table()?
+    let name = arguments[1].text()?
+    if name.is_empty() || table.columns.contains(name) || !(arguments[2] is .Each { .. }) { fail invalid() }
+    let kind = if arguments.len() == 4 { arguments[3].type_name()? } else { "any" }
+    e.reserve(table.rows.len(), table.columns.len() + 1)?
+    let rows = table.rows
+    for i in 0..rows.len() {
+        let value = e.apply(arguments[2], record_of(table.columns, rows[i]))?.into_scalar()?
+        rows[i].push(.Scalar { scalar: ensure_typed_value(value, kind)? })
+    }
+    let columns = table.columns
+    columns.push(name)
+    let types = table.types
+    types.push(kind)
+    EvalTable { columns, types, rows }
+}

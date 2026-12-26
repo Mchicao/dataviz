@@ -1,0 +1,157 @@
+namespace dv.service_hydration
+
+priv const DAY_MICROS: i64 = 86400000000
+priv const MIN_YEAR: i64 = -262143
+priv const MAX_YEAR: i64 = 262142
+priv const MIN_DAY: i64 = -96465292
+priv const MAX_DAY: i64 = 95026236
+
+priv struct TimeParts {
+    seconds: i64
+    nanos: i64
+}
+
+priv struct Digits {
+    text: str
+    at: u64
+}
+
+priv fn Digits.take(mut digits: Digits, wanted: u8) -> bool {
+    if digits.at < digits.text.len() && digits.text.byte(digits.at) == wanted {
+        digits.at += 1
+        return true
+    }
+    false
+}
+
+priv fn Digits.trim(mut digits: Digits) { digits.at = digits.text.len() - std.text.trim_start_view(digits.text[digits.at..]).len() }
+
+priv fn Digits.number(mut digits: Digits, max_width: u64) -> Option<i64> {
+    digits.trim()
+    let value: i64 = 0
+    let start = digits.at
+    while digits.at < digits.text.len() && digits.at - start < max_width {
+        let c = digits.text.byte(digits.at)
+        if !std.text.is_ascii_digit(c) { break }
+        value = value * 10 + (c - '0').to_i64()
+        digits.at += 1
+    }
+    if digits.at == start { .None } else { .Some(value) }
+}
+
+priv fn Digits.year(mut digits: Digits) -> Option<i64> {
+    digits.trim()
+    if digits.take('-') { return .Some(0 - digits.unspaced(18)?) }
+    if digits.take('+') { return digits.unspaced(18) }
+    digits.unspaced(4)
+}
+
+priv fn Digits.unspaced(mut digits: Digits, max_width: u64) -> Option<i64> {
+    if digits.at >= digits.text.len() || !std.text.is_ascii_digit(digits.text.byte(digits.at)) { return .None }
+    digits.number(max_width)
+}
+
+priv fn Digits.fraction(mut digits: Digits) -> Option<i64> {
+    if !digits.take('.') { return .Some(0) }
+    let nanos: i64 = 0
+    let width: u64 = 0
+    while digits.at < digits.text.len() && std.text.is_ascii_digit(digits.text.byte(digits.at)) {
+        if width < 9 { nanos = nanos * 10 + (digits.text.byte(digits.at) - '0').to_i64() }
+        width += 1
+        digits.at += 1
+    }
+    if width == 0 { return .None }
+    for _ in std.num.min(width, 9)..9 { nanos *= 10 }
+    .Some(nanos)
+}
+
+priv fn day_number(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < MIN_YEAR || year > MAX_YEAR || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let .Some(whole_month) = std.time.Month.check(month.to_u8()) else { return .None }
+    let .Some(whole_day) = std.time.Day.check(day.to_u8()) else { return .None }
+    let date: Option<std.time.Date> = try std.time.date(year.to_i32(), whole_month, whole_day)
+    .Some(std.time.days_from_civil(date?))
+}
+
+priv fn read_date(mut digits: Digits) -> Option<i64> {
+    let year = digits.year()?
+    if !digits.take('-') { return .None }
+    let month = digits.number(2)?
+    if !digits.take('-') { return .None }
+    let day = digits.number(2)?
+    day_number(year, month, day)
+}
+
+priv fn read_time(mut digits: Digits) -> Option<TimeParts> {
+    let hour = digits.number(2)?
+    if !digits.take(':') { return .None }
+    let minute = digits.number(2)?
+    if !digits.take(':') { return .None }
+    let second = digits.number(2)?
+    let nanos = digits.fraction()?
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let leap = second == 60
+    .Some(TimeParts {
+        seconds: hour * 3600 + minute * 60 + (if leap { 59 } else { second }),
+        nanos: if leap { nanos + 1000000000 } else { nanos },
+    })
+}
+
+priv fn parse_day(text: str) -> Option<i64> {
+    let digits = Digits { text: text.clone(), at: 0 }
+    let day = read_date(mut digits)?
+    if digits.at == digits.text.len() { .Some(day) } else { .None }
+}
+
+priv fn micros_of(day: i64, time: TimeParts) -> i64 { day * DAY_MICROS + time.seconds * 1000000 + time.nanos / 1000 }
+
+priv fn parse_moment(text: str, separator: u8) -> Option<i64> {
+    let digits = Digits { text: text.clone(), at: 0 }
+    let day = read_date(mut digits)?
+    if separator == ' ' {
+        digits.trim()
+    } else if !digits.take(separator) {
+        return .None
+    }
+    let time = read_time(mut digits)?
+    if digits.at == digits.text.len() { .Some(micros_of(day, time)) } else { .None }
+}
+
+priv fn two(value: i64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+priv fn year_text(year: i64) -> str {
+    let size = if year < 0 { 0 - year } else { year }
+    let body = "$size"
+    while body.len() < 4 { body = "0$body" }
+    if year < 0 { "-$body" } else if year > 9999 { "+$body" } else { body }
+}
+
+priv fn day_text(day: i64) -> str {
+    if day < MIN_DAY || day > MAX_DAY { return "" }
+    let date = std.time.civil_from_days(day)
+    "${year_text(date.year.to_i64())}-${two(date.month.to_i64())}-${two(date.day.to_i64())}"
+}
+
+priv fn floor_div(value: i64, size: i64) -> i64 {
+    let whole = value / size
+    if value % size < 0 { whole - 1 } else { whole }
+}
+
+priv fn time_text(second_of_day: i64) -> str {
+    "${two(second_of_day / 3600)}:${two(second_of_day / 60 % 60)}:${two(second_of_day % 60)}"
+}
+
+priv fn is_chrono_day(day: i64) -> bool { day >= MIN_DAY && day <= MAX_DAY }
+
+priv fn moment_text(micros: i64) -> str {
+    let day = floor_div(micros, DAY_MICROS)
+    if !is_chrono_day(day) { return "" }
+    "${day_text(day)} ${time_text((micros - day * DAY_MICROS) / 1000000)}"
+}
+
+priv fn fraction_text(micros: i64) -> str {
+    let left = micros - floor_div(micros, 1000000) * 1000000
+    if left == 0 { return "" }
+    let digits = "${left + 1000000}"
+    if left % 1000 == 0 { ".${digits[1..4]}" } else { ".${digits[1..7]}" }
+}

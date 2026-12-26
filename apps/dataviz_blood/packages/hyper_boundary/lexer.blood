@@ -1,0 +1,148 @@
+namespace dv.hyper_boundary
+
+pub const PROTOCOL: str = "dataviz.embedded-m.v1"
+pub const MAX_EXPRESSION_BYTES: u64 = 4194304
+pub const MAX_OUTPUT_BYTES: u64 = 67108864
+priv const MAX_DECOMPRESSED_BYTES: u64 = 16777216
+priv const MAX_MATERIALIZED_BYTES: u64 = 67108864
+priv const MAX_WORK: u64 = 4000000
+priv const MAX_ROWS: u64 = 1000000
+priv const MAX_COLUMNS: u64 = 2048
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_INTEGER: i64 = 9007199254740992
+priv const VALUE_BYTES: u64 = 24
+
+@derive(Eq, Show, Copy)
+pub enum DecodeError { Unsupported, Invalid, Budget }
+
+pub fn DecodeError.code(e: DecodeError) -> str {
+    match e { .Unsupported => "unsupported", .Invalid => "invalid", .Budget => "budget" }
+}
+
+@derive(Copy)
+priv struct Budget {
+    operations: u64 = 0
+    materialized: u64 = 0
+    decompressed: u64 = 0
+    rows: u64 = 0
+}
+
+priv fn charge_work(mut b: Budget, n: u64) fails { DecodeError } {
+    if n > MAX_WORK - b.operations { fail DecodeError.Budget }
+    b.operations += n
+}
+
+priv fn charge_bytes(mut b: Budget, n: u64) fails { DecodeError } {
+    if n > MAX_MATERIALIZED_BYTES - b.materialized { fail DecodeError.Budget }
+    b.materialized += n
+}
+
+@derive(Eq, Show)
+priv enum Token {
+    Keyword(str)
+    Ident(str)
+    Quoted(str)
+    Intrinsic(str)
+    Text(str)
+    Number(i64)
+    Punct(u8)
+}
+
+priv fn line_break(c: std.text.Char) -> bool { c is 13 | 10 | 0x85 | 0x2028 | 0x2029 }
+
+priv fn identifier_start(c: std.text.Char) -> bool { c == 95 || std.text.is_alphabetic(c) }
+
+priv fn word(source: str, mut i: u64) -> str {
+    let start = i
+    while i < source.len() {
+        let d = std.text.decode_char(source, i)
+        if d.c == 46 {
+            if i + 1 >= source.len() || !identifier_start(std.text.decode_char(source, i + 1).c) { break }
+        } else if d.c != 95 && !std.text.is_alphanumeric(d.c) { break }
+        i += d.len
+    }
+    source[start..i].clone()
+}
+
+priv fn literal(source: str, mut i: u64) -> str fails { DecodeError } {
+    let start = i
+    while i < source.len() {
+        let d = std.text.decode_char(source, i)
+        i += d.len
+        if d.c == 34 {
+            if i < source.len() && source.byte(i) == '"' { i += 1 }
+            else { return source[start..i - 1].clone().replace("\"\"", "\"") }
+        } else if line_break(d.c) || (d.c == 35 && i < source.len() && source.byte(i) == '(') {
+            fail DecodeError.Unsupported
+        }
+    }
+    fail DecodeError.Invalid
+}
+
+priv fn integer_literal(source: str, mut i: u64) -> i64 fails { DecodeError } {
+    let start = i
+    if source.byte(i) == '-' { i += 1 }
+    while i < source.len() && std.text.is_ascii_digit(source.byte(i)) { i += 1 }
+    if i < source.len() {
+        let c = std.text.decode_char(source, i).c
+        if c == 46 || c == 95 || std.text.is_alphanumeric(c) { fail DecodeError.Unsupported }
+    }
+    let value: Option<i64> = try std.num.parse_i64(source[start..i])
+    let .Some(number) = value else { fail DecodeError.Unsupported }
+    if number < -MAX_INTEGER || number > MAX_INTEGER { fail DecodeError.Unsupported }
+    number
+}
+
+priv fn tokens(source: str, mut b: Budget) -> Vec<Token> fails { DecodeError } {
+    charge_bytes(mut b, source.len())?
+    let result: Vec<Token> = []
+    let i = 0u64
+    while i < source.len() {
+        skip_spaces(source, mut i)
+        if i == source.len() { break }
+        if source[i..].starts_with("//") {
+            i += 2
+            while i < source.len() {
+                let d = std.text.decode_char(source, i)
+                if line_break(d.c) { break }
+                i += d.len
+            }
+            continue
+        }
+        if source[i..].starts_with("/*") {
+            let .Ok(end) = try source.find_from("*/", i + 2) else { fail DecodeError.Invalid }
+            i = end + 2
+            continue
+        }
+        charge_work(mut b, 1)?
+        charge_bytes(mut b, 24)?
+        let c = source.byte(i)
+        let token: Token = if c == '"' {
+            i += 1
+            .Text(literal(source, mut i)?)
+        } else if c == '#' && i + 1 < source.len() {
+            i += 1
+            if source.byte(i) == '"' {
+                i += 1
+                .Quoted(literal(source, mut i)?)
+            } else if std.text.is_alphabetic(std.text.decode_char(source, i).c) {
+                .Intrinsic(word(source, mut i))
+            } else { fail DecodeError.Unsupported }
+        } else if std.text.is_ascii_digit(c) || (c == '-' && i + 1 < source.len() && std.text.is_ascii_digit(source.byte(i + 1))) {
+            .Number(integer_literal(source, mut i)?)
+        } else if identifier_start(std.text.decode_char(source, i).c) {
+            let name = word(source, mut i)
+            match name {
+                "and" | "as" | "each" | "else" | "error" | "false" | "if" | "in" | "is" | "let" |
+                "meta" | "not" | "null" | "or" | "otherwise" | "section" | "shared" | "then" |
+                "true" | "try" | "type" => .Keyword(name.clone()),
+                _ => .Ident(name.clone()),
+            }
+        } else if c is '{' | '}' | '[' | ']' | '(' | ')' | ',' | '=' {
+            i += 1
+            .Punct(c)
+        } else { fail DecodeError.Unsupported }
+        result.push(move token)
+    }
+    result
+}

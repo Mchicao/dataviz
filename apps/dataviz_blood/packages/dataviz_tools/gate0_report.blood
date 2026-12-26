@@ -1,0 +1,191 @@
+namespace dv.dataviz_tools
+
+priv const GATE0_LABEL: str = "Gate 0 coverage"
+priv const GATE0_FILE_BYTES: u64 = 8388608
+priv const GATE0_TOTAL_BYTES: u64 = 20971520
+priv const GATE0_FILES: u64 = 8192
+priv const GATE0_ITEMS: u64 = 65536
+priv const GATE0_PATH_BYTES: u64 = 16384
+
+pub struct RootReader {
+    root: str
+    totals: ReadTotals
+}
+
+pub struct ReportSet {
+    values: std.BTreeMap<str, std.json.Value>
+    resolved: std.json.ObjectBuilder
+    declared: Vec<str>
+}
+
+priv fn gate0_limits() -> ReadLimits {
+    ReadLimits {
+        max_total_bytes: GATE0_TOTAL_BYTES,
+        max_files: GATE0_FILES,
+        max_file_bytes: GATE0_FILE_BYTES,
+        max_path_bytes: GATE0_PATH_BYTES,
+        catch_os_error: true,
+        catch_decode_error: false,
+        label: GATE0_LABEL,
+    }
+}
+
+priv fn refuse_link(path: str) needs { std.sys.Fs } fails { Failure } {
+    if is_link(path) { fail message("$GATE0_LABEL must not traverse symlinks or junctions.") }
+}
+
+priv fn names_of(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let names = list_dir_bounded(dir, GATE0_ITEMS, GATE0_PATH_BYTES, GATE0_LABEL)?
+    names.sort()
+    names
+}
+
+priv fn RootReader.contained(it: RootReader, dir: str, what: str) needs { std.sys.Fs } fails { Failure } {
+    if !within(canonicalize(dir)?, it.root) { fail message("$GATE0_LABEL $what directory escapes root.") }
+}
+
+priv fn RootReader.file(mut it: RootReader, path: str, anchor: str) -> ReadText needs { std.sys.Fs } fails { Failure } {
+    read_bounded_text(path, anchor, it.root, mut it.totals, gate0_limits())?
+}
+
+priv fn RootReader.visuals(mut it: RootReader, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    it.contained(dir, "visuals")?
+    for folder in names_of(dir)? {
+        let visual = join(dir, folder)
+        refuse_link(visual)?
+        if !is_dir(visual) { continue }
+        let path = join(visual, "visual.json")
+        refuse_link(path)?
+        if !exists(path) { continue }
+        let read = it.file(path, visual)?
+        let row = std.json.object()
+        row.push("folder", text(folder))
+        row.push("readable", flag(read.readable))
+        row.push("content", text(read.content))
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+priv fn RootReader.page(mut it: RootReader, page: str, folder: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let path = join(page, "page.json")
+    refuse_link(path)?
+    let read = if exists(path) { it.file(path, page)? } else { unreadable() }
+    let dir = join(page, "visuals")
+    refuse_link(dir)?
+    let present = is_dir(dir)
+    let visuals = if present { it.visuals(dir)? } else { list([]) }
+    let row = std.json.object()
+    row.push("folder", text(folder))
+    row.push("page_json_readable", flag(read.readable))
+    row.push("page_json_content", text(read.content))
+    row.push("visuals_dir_exists", flag(present))
+    row.push("visuals", visuals)
+    row.finish()
+}
+
+priv fn RootReader.report(mut it: RootReader, dir: str, key: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let definition = join(dir, "definition")
+    let pages_dir = join(definition, "pages")
+    refuse_link(definition)?
+    refuse_link(pages_dir)?
+    let present = is_dir(pages_dir)
+    let pages: Vec<std.json.Value> = []
+    if present {
+        it.contained(pages_dir, "pages")?
+        for folder in names_of(pages_dir)? {
+            let page = join(pages_dir, folder)
+            refuse_link(page)?
+            if is_dir(page) { pages.push(it.page(page, folder)?) }
+        }
+    }
+    let out = std.json.object()
+    out.push("key", text(key))
+    out.push("pages_dir_exists", flag(present))
+    out.push("pages", list(pages))
+    out.finish()
+}
+
+priv fn RootReader.declared_report(mut it: RootReader, artifact: std.json.Value, mut reports: ReportSet) needs { std.sys.Fs } fails { Failure } {
+    let path = text_or(member(artifact, "report"), "path", "")
+    if path.is_empty() || reports.declared.contains(path) { return }
+    check_path_budget(path, GATE0_PATH_BYTES, GATE0_LABEL)?
+    let .Some(candidate) = lexical_within_root(it.root, path) else { return }
+    refuse_link(candidate)?
+    let found: Option<str> = try canonical_path(candidate)
+    let .Some(resolved) = found else { return }
+    let .Some(parts) = strip_prefix(resolved, it.root) else { return }
+    if !is_dir(resolved) { return }
+    let key = std.text.join(parts, "/").replace("\\", "/")
+    reports.declared.push(path.clone())
+    reports.resolved.push(path, text(key))
+    if !reports.values.contains(key) { reports.values.insert(key.clone(), it.report(resolved, key)?) }
+}
+
+pub fn RootReader.projects(mut it: RootReader, entries: Vec<str>, mut reports: ReportSet) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for name in entries {
+        if !name.ends_with(".pbip") { continue }
+        let path = join(it.root, name)
+        refuse_link(path)?
+        let read = it.file(path, it.root.clone())?
+        let row = std.json.object()
+        row.push("filename", text(name))
+        row.push("readable", flag(read.readable))
+        row.push("content", text(read.content))
+        out.push(row.finish())
+        if !read.readable { continue }
+        let project: std.json.Value = parse_json(std.bytes.of_str(read.content)) catch { _ => continue }
+        for artifact in items_of(member(project, "artifacts")) { it.declared_report(artifact, mut reports)? }
+    }
+    list(out)
+}
+
+pub fn RootReader.report_folders(mut it: RootReader, entries: Vec<str>, mut reports: ReportSet) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    for name in entries {
+        if !name.ends_with(".Report") { continue }
+        let path = join(it.root, name)
+        refuse_link(path)?
+        if !is_dir(path) { continue }
+        out.push(name.clone())
+        if !reports.values.contains(name) { reports.values.insert(name.clone(), it.report(path, name)?) }
+    }
+    out
+}
+
+pub fn RootReader.tables(mut it: RootReader, entries: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for name in entries {
+        let model = join(it.root, name)
+        if !name.ends_with(".SemanticModel") || is_link(model) || !is_dir(model) { continue }
+        let tables = join(model, "definition/tables")
+        refuse_link(join(model, "definition"))?
+        refuse_link(tables)?
+        if !is_dir(tables) { continue }
+        it.contained(tables, "tables")?
+        for file in names_of(tables)? {
+            if !file.ends_with(".tmdl") { continue }
+            let read = it.file(join(tables, file), tables)?
+            let row = std.json.object()
+            row.push("filename", text("$name/$file"))
+            row.push("readable", flag(read.readable))
+            row.push("content", text(read.content))
+            out.push(row.finish())
+        }
+    }
+    list(out)
+}
+
+pub fn RootReader.manifest(mut it: RootReader) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let dir = join(it.root, "PythonMeasures")
+    let path = join(dir, "measures.manifest.json")
+    refuse_link(dir)?
+    refuse_link(path)?
+    let read = if exists(path) { it.file(path, it.root.clone())? } else { unreadable() }
+    let row = std.json.object()
+    row.push("readable", flag(read.readable))
+    row.push("content", text(read.content))
+    row.finish()
+}

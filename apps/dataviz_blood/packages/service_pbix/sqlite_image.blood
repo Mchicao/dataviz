@@ -1,0 +1,385 @@
+namespace dv.service_pbix
+
+priv const SQLITE_MAGIC: [u8; 16] = [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0]
+priv const FILE_HEADER: u64 = 100
+priv const MAX_TREE_DEPTH: u64 = 20
+priv const SCHEMA_FIELDS: u64 = 5
+
+@derive(Copy)
+priv struct SqliteGeometry {
+    page: u64
+    usable: u64
+    pages: u64
+}
+
+@derive(Copy, std.Eq)
+priv enum TreeKind { Table, Index }
+
+priv struct SqliteCell {
+    start: u64
+    end: u64
+    child: u64
+    body: u64
+    total: u64
+    local: u64
+}
+
+priv struct SqlitePage {
+    base: u64
+    head: u64
+    leaf: bool
+    first: u64
+    cells: Vec<SqliteCell>
+}
+
+priv struct SqliteRecord {
+    bytes: Vec<u8>
+    spans: Vec<(u64, u64)>
+}
+
+priv fn page_number(image: [u8], at: u64) -> u64 { std.bytes.load_u32_be(image, at).to_u64() }
+
+priv fn sqlite_geometry(image: [u8]) -> SqliteGeometry fails { PbixModelError } {
+    if image.len < FILE_HEADER || image[0..16] != SQLITE_MAGIC[0..16] { fail sql_error() }
+    let page = (image[16].to_u64() << 8) | (image[17].to_u64() << 16)
+    if page < 512 || page > 65536 || page & (page - 1) != 0 { fail sql_error() }
+    if image[19] > 1 || image[21] != 64 || image[22] != 32 || image[23] != 32 { fail sql_error() }
+    let usable = page - image[20].to_u64()
+    if usable < 480 || image[47] > 4 || image[59] & 3 > 1 { fail sql_error() }
+    let present = (image.len + page - 1) / page
+    let counted = page_number(image, 28)
+    let trusted = counted != 0 && image[24..28] == image[92..96]
+    if trusted && counted > present { fail sql_error() }
+    SqliteGeometry { page, usable, pages: if trusted { counted } else { present } }
+}
+
+priv fn plain_image(image: [u8], shape: SqliteGeometry) -> Vec<u8> {
+    let size = shape.pages * shape.page
+    let out = Vec.with_capacity<u8>(size)
+    out.push_bytes(image[0..std.num.min(size, image.len)])
+    while out.len() < size { out.push(0) }
+    out[18] = 1
+    out[19] = 1
+    write_u32(mut out, 28, shape.pages)
+    for i in 0..4 { out[92 + i] = out[24 + i] }
+    for i in 32..40 { out[i] = 0 }
+    write_u32(mut out, 44, std.num.max(image[47], 1).to_u64())
+    write_u32(mut out, 52, 0)
+    write_u32(mut out, 56, 1)
+    write_u32(mut out, 64, 0)
+    out
+}
+
+priv fn write_u16(mut out: Vec<u8>, at: u64, value: u64) {
+    out[at] = (value >> 8 & 255).to_u8()
+    out[at + 1] = (value & 255).to_u8()
+}
+
+priv fn write_u32(mut out: Vec<u8>, at: u64, value: u64) {
+    write_u16(mut out, at, value >> 16 & 0xffff)
+    write_u16(mut out, at + 2, value & 0xffff)
+}
+
+priv fn sqlite_varint(bytes: [u8], from: u64, end: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    for i in 0..9 {
+        let at = from + i
+        if at >= end { return .None }
+        let byte = bytes[at].to_u64()
+        if i == 8 { return .Some((value << 8 | byte, at + 1)) }
+        value = value << 7 | (byte & 127)
+        if byte < 128 { return .Some((value, at + 1)) }
+    }
+    .None
+}
+
+priv fn push_sqlite_varint(mut out: Vec<u8>, value: u64) {
+    let shift: u64 = 56
+    while shift > 0 {
+        shift -= 7
+        if value >> shift != 0 && shift > 0 { out.push((value >> shift & 127 | 128).to_u8()) }
+    }
+    out.push((value & 127).to_u8())
+}
+
+priv fn local_size(shape: SqliteGeometry, total: u64, table: bool) -> u64 {
+    let most = if table { shape.usable - 35 } else { (shape.usable - 12) * 64 / 255 - 23 }
+    if total <= most { return total }
+    let least = (shape.usable - 12) * 32 / 255 - 23
+    let extra = least + (total - least) % (shape.usable - 4)
+    if extra <= most { extra } else { least }
+}
+
+priv fn read_cell(page: [u8], shape: SqliteGeometry, start: u64, kind: TreeKind, leaf: bool) -> Option<SqliteCell> {
+    let at = start
+    let child: u64 = 0
+    if !leaf {
+        if start + 4 > shape.page { return .None }
+        child = page_number(page, start)
+        at += 4
+    }
+    let (first, next) = sqlite_varint(page, at, shape.page)?
+    if kind == .Table && !leaf { return .Some(SqliteCell { start, end: next, child, body: next, total: 0, local: 0 }) }
+    let body = if kind == .Table { sqlite_varint(page, next, shape.page)?.1 } else { next }
+    let total = first & 0xffffffff
+    let local = local_size(shape, total, kind == .Table)
+    let end = std.num.max(body + local + if local < total { 4u64 } else { 0u64 }, start + 4)
+    if end > shape.page || (local < total && end > shape.usable) { return .None }
+    .Some(SqliteCell { start, end, child, body, total, local })
+}
+
+priv fn read_tree_page(image: [u8], shape: SqliteGeometry, number: u64, kind: TreeKind) -> Option<SqlitePage> {
+    if number == 0 || number > shape.pages { return .None }
+    let base = (number - 1) * shape.page
+    let page = image[base..base + shape.page]
+    let head = if number == 1 { FILE_HEADER } else { 0u64 }
+    let mark = page[head]
+    let leaf = mark == 13 || mark == 10
+    if mark != (if kind == .Table { if leaf { 13u8 } else { 5u8 } } else { if leaf { 10u8 } else { 2u8 } }) { return .None }
+    let count = std.bytes.load_u16_be(page, head + 3).to_u64()
+    if count > (shape.page - 8) / 6 { return .None }
+    let first = head + if leaf { 8u64 } else { 12u64 }
+    let cells: Vec<SqliteCell> = []
+    for i in 0..count {
+        let start = std.bytes.load_u16_be(page, first + 2 * i).to_u64() & (shape.page - 1)
+        cells.push(read_cell(page, shape, start, kind, leaf)?)
+    }
+    .Some(SqlitePage { base, head, leaf, first, cells })
+}
+
+priv fn read_record(mut image: Vec<u8>, shape: SqliteGeometry, page: SqlitePage, at: u64) -> Option<SqliteRecord> {
+    let cell: view SqliteCell = page.cells[at]
+    let start = page.base + cell.body
+    let bytes = image[start..start + cell.local].to_vec()
+    let spans: Vec<(u64, u64)> = [(start, cell.local)]
+    let rest = cell.total - cell.local
+    if rest == 0 { return .Some(SqliteRecord { bytes, spans }) }
+    let link = start + cell.local
+    let room = shape.usable - 4
+    if (rest + room - 1) / room > shape.pages { return .None }
+    while rest > 0 {
+        let next = page_number(image.view_of(), link)
+        if next == 0 || next > shape.pages { return .None }
+        link = (next - 1) * shape.page
+        let size = std.num.min(rest, room)
+        bytes.push_bytes(image[link + 4..link + 4 + size])
+        spans.push((link + 4, size))
+        rest -= size
+    }
+    if page_number(image.view_of(), link) != 0 { write_u32(mut image, link, 0) }
+    .Some(SqliteRecord { bytes, spans })
+}
+
+priv fn write_record(mut image: Vec<u8>, record: SqliteRecord) {
+    let at: u64 = 0
+    for (start, size) in record.spans {
+        for i in 0..size { image[start + i] = record.bytes[at + i] }
+        at += size
+    }
+}
+
+priv fn serial_size(serial: u64) -> u64 {
+    if serial >= 12 { return (serial - 12) / 2 }
+    match serial {
+        1 | 2 | 3 | 4 => serial
+        5 => 6
+        6 | 7 => 8
+        _ => 0
+    }
+}
+
+priv enum RecordState { Sound, Changed, Short(Vec<u8>), Broken }
+
+priv fn settle_record(mut record: Vec<u8>, first_byte: u8, fields: u64) -> RecordState {
+    if record.is_empty() { return if first_byte == 0 { .Short([1]) } else { .Broken } }
+    let header = sqlite_varint(record.view_of(), 0, record.len())
+    let .Some((size, start)) = header else { return .Broken }
+    if size == 0 { return .Short([1]) }
+    if size > record.len() { return .Broken }
+    if size == start {
+        record[0] = 127
+        return .Changed
+    }
+    let at = start
+    let body = size
+    let seen: u64 = 0
+    let changed = false
+    let cut: Option<(u64, u64)> = .None
+    while at < size {
+        let .Some((raw, next)) = sqlite_varint(record.view_of(), at, record.len()) else { return .Broken }
+        let serial = raw & 0xffffffff
+        if serial == 10 || serial == 11 {
+            if next != at + 1 { return .Broken }
+            record[at] = 0
+            changed = true
+        }
+        body += serial_size(serial)
+        at = next
+        seen += 1
+        if seen == fields && at < size && body <= record.len() { cut = .Some((at, body)) }
+    }
+    if at == size && body == record.len() { return if changed { .Changed } else { .Sound } }
+    let .Some((types_end, body_end)) = cut else { return .Broken }
+    let head = types_end - start + 1
+    if head > 127 { return .Broken }
+    let out: Vec<u8> = [head.to_u8()]
+    out.push_bytes(record[start..types_end])
+    out.push_bytes(record[size..body_end])
+    .Short(out)
+}
+
+priv fn layout_is_strict(page: [u8], shape: SqliteGeometry, sheet: SqlitePage) -> bool {
+    let floor = sheet.first + 2 * sheet.cells.len()
+    let raw = std.bytes.load_u16_be(page, sheet.head + 5).to_u64()
+    if raw == 0 && shape.usable != 65536 { return false }
+    let content = if raw == 0 { 65536u64 } else { raw }
+    let loose = page[sheet.head + 7].to_u64()
+    if content < floor || content > shape.usable || loose > 60 { return false }
+    let spans: Vec<(u64, u64)> = []
+    for i in 0..sheet.cells.len() {
+        if std.bytes.load_u16_be(page, sheet.first + 2 * i).to_u64() != sheet.cells[i].start { return false }
+        spans.push((sheet.cells[i].start, sheet.cells[i].end))
+    }
+    let block = std.bytes.load_u16_be(page, sheet.head + 1).to_u64()
+    let least = content + 1
+    while block != 0 {
+        if block < least || block + 4 > shape.usable { return false }
+        let size = std.bytes.load_u16_be(page, block + 2).to_u64()
+        if size < 4 || block + size > shape.usable { return false }
+        spans.push((block, block + size))
+        least = block + size
+        block = std.bytes.load_u16_be(page, block).to_u64()
+    }
+    spans.sort()
+    let used = loose
+    let last = content
+    for (start, end) in spans {
+        if start < last || end > shape.usable { return false }
+        used += end - start
+        last = end
+    }
+    used == shape.usable - content
+}
+
+priv fn repack_page(mut image: Vec<u8>, shape: SqliteGeometry, sheet: SqlitePage, cells: Vec<Vec<u8>>) {
+    let floor = sheet.first + 2 * cells.len()
+    let needed: u64 = 0
+    for cell in cells { needed += std.num.max(cell.len(), 4) }
+    if floor + needed > shape.usable { return }
+    let at = shape.usable
+    for i in 0..cells.len() {
+        let size = std.num.max(cells[i].len(), 4)
+        at -= size
+        for k in 0..size { image[sheet.base + at + k] = if k < cells[i].len() { cells[i][k] } else { 0 } }
+        write_u16(mut image, sheet.base + sheet.first + 2 * i, at)
+    }
+    write_u16(mut image, sheet.base + sheet.head + 1, 0)
+    write_u16(mut image, sheet.base + sheet.head + 5, at & 0xffff)
+    image[sheet.base + sheet.head + 7] = 0
+}
+
+priv fn settle_page(mut image: Vec<u8>, shape: SqliteGeometry, sheet: SqlitePage, fields: Option<u64>) {
+    let strict = layout_is_strict(image[sheet.base..sheet.base + shape.page], shape, sheet)
+    let shorter: Vec<Option<Vec<u8>>> = []
+    if fields is .Some(wanted) && sheet.leaf {
+        for i in 0..sheet.cells.len() {
+            shorter.push(.None)
+            let .Some(record) = read_record(mut image, shape, sheet, i) else { continue }
+            let following = byte_after(image.view_of(), sheet.base + sheet.cells[i].body)
+            match settle_record(mut record.bytes, following, wanted) {
+                .Changed => write_record(mut image, record)
+                .Short(bytes) => shorter[i] = .Some(bytes)
+                .Sound | .Broken => {}
+            }
+        }
+    }
+    if strict && !shorter.any(|bytes| bytes is .Some) { return }
+    let cells: Vec<Vec<u8>> = []
+    for i in 0..sheet.cells.len() {
+        let cell: view SqliteCell = sheet.cells[i]
+        if i < shorter.len() && shorter[i] is .Some(bytes) {
+            let .Some((_, key)) = sqlite_varint(image.view_of(), sheet.base + cell.start, image.len()) else { return }
+            let out: Vec<u8> = []
+            push_sqlite_varint(mut out, bytes.len())
+            out.push_bytes(image[key..sheet.base + cell.body])
+            out.push_bytes(bytes.view_of())
+            cells.push(out)
+        } else {
+            cells.push(image[sheet.base + cell.start..sheet.base + cell.end].to_vec())
+        }
+    }
+    repack_page(mut image, shape, sheet, cells)
+}
+
+priv fn tree_children(image: [u8], sheet: SqlitePage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sheet.leaf { return out }
+    for cell in sheet.cells { out.push(cell.child) }
+    out.push(page_number(image, sheet.base + sheet.head + 8))
+    out
+}
+
+priv fn row_number(image: [u8], sheet: SqlitePage, at: u64) -> Option<(u64, i64)> {
+    let (_, start) = sqlite_varint(image, sheet.base + sheet.cells[at].start, image.len)?
+    let (number, _) = sqlite_varint(image, start, image.len)?
+    .Some((start, number.to_i64()))
+}
+
+priv fn rows_ascend(image: [u8], shape: SqliteGeometry, leaves: [u64]) -> bool {
+    let last: Option<i64> = .None
+    for number in leaves {
+        let .Some(sheet) = read_tree_page(image, shape, number, .Table) else { return true }
+        for i in 0..sheet.cells.len() {
+            let .Some((_, row)) = row_number(image, sheet, i) else { return true }
+            if last is .Some(before) && row <= before { return false }
+            last = .Some(row)
+        }
+    }
+    true
+}
+
+priv fn number_rows(mut image: Vec<u8>, shape: SqliteGeometry, leaves: [u64]) {
+    if rows_ascend(image.view_of(), shape, leaves) { return }
+    let row: u64 = 0
+    for number in leaves {
+        let .Some(sheet) = read_tree_page(image.view_of(), shape, number, .Table) else { return }
+        let cells: Vec<Vec<u8>> = []
+        for i in 0..sheet.cells.len() {
+            let .Some((start, _)) = row_number(image.view_of(), sheet, i) else { return }
+            row += 1
+            let cell = image[sheet.base + sheet.cells[i].start..start].to_vec()
+            push_sqlite_varint(mut cell, row)
+            let whole = sheet.cells[i].local == sheet.cells[i].total
+            let stop = if whole { sheet.cells[i].body + sheet.cells[i].local } else { sheet.cells[i].end }
+            cell.push_bytes(image[sheet.base + sheet.cells[i].body..sheet.base + stop])
+            cells.push(cell)
+        }
+        repack_page(mut image, shape, sheet, cells)
+    }
+}
+
+priv fn spoil_page(mut image: Vec<u8>, shape: SqliteGeometry, number: u64) {
+    if number > 1 { image[(number - 1) * shape.page] = 0 }
+}
+
+priv fn settle_tree(mut image: Vec<u8>, shape: SqliteGeometry, root: u64, kind: TreeKind, fields: Option<u64>, mut seen: Vec<bool>) -> Vec<u64> {
+    let leaves: Vec<u64> = []
+    let pending: Vec<u64> = [root]
+    while (try pending.pop()) is .Ok(number) {
+        if number == 0 || number > shape.pages || seen[number - 1] { continue }
+        let .Some(sheet) = read_tree_page(image.view_of(), shape, number, kind) else {
+            spoil_page(mut image, shape, number)
+            continue
+        }
+        if sheet.cells.is_empty() && (!sheet.leaf || number != root) {
+            spoil_page(mut image, shape, number)
+            continue
+        }
+        seen[number - 1] = true
+        settle_page(mut image, shape, sheet, fields)
+        if sheet.leaf { leaves.push(number) }
+        let children = tree_children(image.view_of(), sheet)
+        while (try children.pop()) is .Ok(child) { pending.push(child) }
+    }
+    leaves
+}

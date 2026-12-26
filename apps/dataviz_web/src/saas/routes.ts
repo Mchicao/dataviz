@@ -7,7 +7,7 @@ export function isSaaSPath(path: string, callbackPath: unknown = '/auth/callback
 }
 
 export type SaaSRoute = { kind: 'catalog' } | { kind: 'invitation' }
-  | { kind: 'project'; projectId: string; review: boolean } | { kind: 'viewer'; versionId: string }
+  | { kind: 'project'; projectId: string; review: boolean } | { kind: 'viewer'; versionId: string; projectId?: string }
   | { kind: 'not-found' };
 
 function routeId(value: string | null): string | undefined {
@@ -20,7 +20,8 @@ export function saaSRoute(url: URL): SaaSRoute {
   if (path === '/app/invitations/accept') { return { kind: 'invitation' }; }
   if (path === '/app/view') {
     const versionId = routeId(url.searchParams.get('version'));
-    return versionId ? { kind: 'viewer', versionId } : { kind: 'not-found' };
+    const projectId = routeId(url.searchParams.get('project'));
+    return versionId ? { kind: 'viewer', versionId, ...(projectId && { projectId }) } : { kind: 'not-found' };
   }
   const project = /^\/app\/projects\/([^/]+)(\/publication)?$/.exec(path);
   if (project) {

@@ -1,0 +1,116 @@
+namespace dv.pbir_importer
+
+priv fn single_part(dirs: Vec<str>, ending: str) -> Option<str> fails { Error } {
+    let found: Option<str> = .None
+    for dir in dirs {
+        if dv.pycompat.lower(name_of(dir)?).ends_with(ending) {
+            if found.is_some() { fail .Refused("Multiple PBIP parts of one kind are outside the Rust import") }
+            found = .Some(dir.clone())
+        }
+    }
+    found
+}
+
+priv fn artifact_path(root: str, workspace: str, label: str) -> str fails { Error } {
+    let inside = root == workspace || root.starts_with(join(workspace, ""))
+    let path = if inside { relative(workspace, root)?.replace("\\", "/") } else { label.clone() }
+    if path.is_empty() { path = label.clone() }
+    let is_drive = path.len() >= 2 && ascii_letter(path.byte(0)) && path.byte(1) == ':'
+    if dv.pycompat.strip(path).is_empty() || is_drive || (path.contains(":") && path.contains("@")) {
+        fail .Refused("Artifact path is rejected by the provenance contract")
+    }
+    path
+}
+
+priv fn only_entry(listing: Vec<str>) -> str needs { std.sys.Fs } fails { Error } {
+    let found: Vec<str> = []
+    for path in listing { if path.ends_with(".pbip") && metadata(path)?.kind is .File { found.push(path.clone()) } }
+    if found.is_empty() { fail .Refused("No .pbip entry") }
+    if found.len() > 1 { fail .Refused("Ambiguous PBIP project: multiple .pbip entry files found") }
+    found[0].clone()
+}
+
+priv fn declared_report(p: Project, manifest: std.json.Value) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !has(manifest, "artifacts") { return .None }
+    if !get(manifest, "artifacts").is_array() { fail .Refused("Invalid PBIP manifest: artifacts must be a list") }
+    let refs: Vec<str> = []
+    for artifact in array(manifest, "artifacts") {
+        let report = get(artifact, "report")
+        if !has(report, "path") { continue }
+        let .Str(path) = get(report, "path") else { fail .Refused("Invalid PBIP manifest: report.path must be a string") }
+        refs.push(path.clone())
+    }
+    if refs.len() > 1 { fail .Refused("Ambiguous PBIP manifest: multiple report references declared") }
+    if refs.is_empty() { return .None }
+    .Some(part(p, p.root, refs[0], "report")?)
+}
+
+priv fn declared_model(p: Project, report: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let path = join(report, "definition.pbir")
+    if !is_file(p, path)? { return .None }
+    let by_path = get(get(read_json(p, path)?, "datasetReference"), "byPath")
+    if !has(by_path, "path") { return .None }
+    let .Str(model) = get(by_path, "path") else { fail .Refused("Invalid definition.pbir: datasetReference.byPath.path must be a string") }
+    .Some(part(p, report, model, "semantic model")?)
+}
+
+priv fn root_files(p: Project, listing: Vec<str>, mut children: Vec<std.json.Value>) needs { std.sys.Fs } fails { Error } {
+    let count: u64 = 0
+    for path in listing {
+        if !(metadata(path)?.kind is .File) { continue }
+        let file = name_of(path)?
+        if file == ".platform" || dv.pycompat.lower(suffix(file)) == ".pbip" { continue }
+        if file.starts_with(".") && file[1..].clone().contains(".") { fail .Refused("Hidden dotted root files are outside the Rust import") }
+        count += 1
+        children.push(unknown_file(p, ["pbip", "root", file, "$count"], path)?)
+    }
+}
+
+priv fn located(source: str, limits: InputLimits) -> (Project, Option<str>) needs { std.sys.Fs } fails { Error } {
+    let _ = metadata(source)?
+    let path = resolve(source)?
+    if metadata(path)?.kind is .File {
+        if std.text.ascii_lower_str(suffix(name_of(path)?)) != ".pbip" { fail .Refused("Expected .pbip entry") }
+        return (Project { root: resolve(parent(path))?, limits }, .Some(path))
+    }
+    let p = Project { root: path, limits }
+    let extracted = is_file(p, join(p.root, ".pbixproj.json"))?
+        || (is_dir_inside(p, join(p.root, "Model"))? && is_dir_inside(p, join(p.root, "Report"))?)
+    if extracted { fail .Refused("PbixProj projects are outside the Rust PBIP import") }
+    (p, .None)
+}
+
+pub fn import_source_ast_with_limits(source: str, workspace: str, limits: InputLimits) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let place = located(source, limits)?
+    let p = place.0.clone()
+    let hash = folder_hash(p)?
+    let listing = entries(p, p.root)?
+    let entry = if place.1 is .Some(path) { contained(p, path, false)? } else { only_entry(listing)? }
+    let manifest = read_json(p, entry)?
+    let label = name_of(p.root)?
+    let provenance = obj([
+        ("schema_version", .Str("1.0")), ("artifact_path", .Str(artifact_path(p.root, resolve(workspace)?, label)?)),
+        ("artifact_hash", .Str(hash)), ("hash_algorithm", .Str("sha256")), ("origin", .Str("power_bi")),
+    ])
+    let dirs: Vec<str> = []
+    for path in listing { if metadata(path)?.kind is .Dir { dirs.push(path.clone()) } }
+    let report = declared_report(p, manifest)?
+    if report.is_none() { report = single_part(dirs, ".report")? }
+    let model: Option<str> = if report is .Some(dir) { declared_model(p, dir)? } else { .None }
+    if model.is_none() { model = single_part(dirs, ".semanticmodel")? }
+    let sources: Vec<std.json.Value> = []
+    let children: Vec<std.json.Value> = []
+    if model is .Some(dir) { children.push(semantic_model(p, dir, provenance, mut sources)?) }
+    if report is .Some(dir) { children.push(report_node(p, dir)?) }
+    root_files(p, listing, mut children)?
+    let document = node("document", "pbip", label, ["pbip", label.clone()], obj([("format", .Str("pbip"))]), .Null, children)?
+    validate_tree(document)?
+    let details = obj([("source_name", .Str(label)), ("data_sources", arr(sources))])
+    obj([("schema_version", .Str("2.0.0")), ("origin_kind", .Str("power_bi")), ("root", document), ("provenance", provenance), ("metadata", details)])
+}
+
+pub fn import_source_ast(source: str, workspace: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    import_source_ast_with_limits(source, workspace, InputLimits {})?
+}
+
+pub fn import_project(source: str, workspace: str) -> std.json.Value needs { std.sys.Fs } fails { Error } { import_source_ast(source, workspace)? }

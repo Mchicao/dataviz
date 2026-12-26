@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAuthoringDocument, getHeadVersion, VisualAuthoringEditor } from '../src/authoring';
 import type { AuthoringPermission } from '../src/authoring';
 import type { Document } from '../src/authoring/types';
-import { renderPlanForPresentation } from '../src/authoring/preview';
+import { renderPlanForPresentation } from '../src/authoring/presentationPlan';
 import { createVisual } from '../src/authoring/seed';
 import { RenderPlanInterpreter } from '../src/runtime/interpreter';
 import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../src/runtime/types';

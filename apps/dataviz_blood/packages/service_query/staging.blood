@@ -1,0 +1,304 @@
+namespace dv.service_query
+
+pub struct ParquetDataset {
+    pub name: str
+    pub parquet_path: str
+    pub schema: Vec<PhysicalField>
+    pub row_count: u64
+}
+
+priv struct StagedSnapshot {
+    schema: Vec<PhysicalField>
+    logical: str
+    rows: u64
+    path: str
+    sha256: str
+    bytes: u64
+}
+
+priv const PAGE_ROWS: u64 = 65536
+priv const HASH_TASKS: u64 = 8
+
+priv fn estimated_bytes(cell: Cell) -> u64 {
+    match cell {
+        .Timestamp(_) => 24,
+        .Scalar(x) => match x {
+            .Null => 8,
+            .Decimal(d) => 32 + d.coeff.to_str().len(),
+            .String(text) => 32 + text.len(),
+            .DateTime(_) => 24,
+            _ => 16,
+        },
+    }
+}
+
+priv fn builder_bytes(field: PhysicalField, rows: u64) -> u64 {
+    let nulls = (rows + 7) / 8 + 64
+    nulls + match field.physical_type {
+        .Boolean => (rows + 7) / 8,
+        .Int64 | .Float64 | .Timestamp => rows * 8,
+        .Decimal => rows * 16,
+        .Date => rows * 4,
+        .String => rows * 16 + (rows + 1) * 4,
+    }
+}
+
+priv fn residency(schema: Vec<PhysicalField>, rows: Vec<Vec<Cell>>) -> u64 {
+    let total = schema.len() * 64 + list_value([PhysicalField.to_value(f) for f in schema]).encode().len()
+    for f in schema { total += 24 + f.name.len() }
+    for row in rows {
+        total += 24 + row.len() * 24
+        for cell in row { total += estimated_bytes(cell) }
+    }
+    total
+}
+
+priv fn check_rows(data: Dataset, limits: SnapshotLimits, end: u64) fails { dv.service_core.ServiceError } {
+    if data.rows.len() > limits.max_rows || data.columns.len() > limits.max_columns { fail too_large("Dataset exceeds snapshot budget.") }
+    for row in data.rows {
+        check_budget_time(end)?
+        if row.len() != data.columns.len() { fail invalid() }
+        for cell in row {
+            let size = match cell {
+                .Timestamp(text) => text.len(),
+                .Scalar(x) => if x is .String(text) { text.len() } else { 0u64 },
+            }
+            if size > limits.max_cell_bytes { fail too_large("Cell exceeds snapshot budget.") }
+            let _ = cell_kind(cell)?
+        }
+    }
+}
+
+priv fn schema_for(data: Dataset, schema: Option<Vec<PhysicalField>>) -> Vec<PhysicalField> fails { dv.service_core.ServiceError } {
+    let seen = std.BTreeSet.new<str>()
+    for name in data.columns {
+        if name.is_empty() || !seen.insert(name.clone()) { fail broken() }
+    }
+    if data.columns.is_empty() { fail broken() }
+    let .Some(given) = schema else { return infer_schema(data.columns, data.rows)? }
+    if given.len() != data.columns.len() { fail broken() }
+    for i in 0..given.len() {
+        if given[i].name != data.columns[i] { fail broken() }
+    }
+    given.clone()
+}
+
+priv fn write_rows(fd: std.os.Fd, schema: Vec<PhysicalField>, rows: Vec<Vec<Cell>>, limits: SnapshotLimits, end: u64) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let resident = residency(schema, rows)
+    if resident > limits.max_memory_bytes { fail too_large("Dataset exceeds aggregate memory budget.") }
+    let batch: u64 = 0
+    for f in schema { batch += builder_bytes(f, std.num.min(rows.len(), limits.batch_rows)) }
+    let file = new_parquet(schema, limits)?
+    let hash = new_hash(schema)
+    let next: u64 = 0
+    for i in 0..rows.len() {
+        if i % limits.batch_rows == 0 {
+            save_parts(fd, file.take()) catch { _ => fail broken() }
+            if file.written() > limits.max_snapshot_bytes { fail too_large("Snapshot exceeds byte budget") }
+            if resident + batch + file.written() + file.pending() > limits.max_memory_bytes { fail too_large("Snapshot batch exceeds aggregate memory budget.") }
+        }
+        if i % 256 == 0 { check_budget_time(end)? }
+        if i == next { next += file.room(std.num.min(rows.len() - i, limits.batch_rows - i % limits.batch_rows)) catch { _ => fail broken() } }
+        let values: Vec<Datum> = []
+        for c in 0..schema.len() { values.push(datum_of(rows[i][c], schema[c])?) }
+        hash_row(mut hash, schema, values, std.u64.MAX)?
+        add_row(mut file, values) catch { _ => fail broken() }
+    }
+    let parts = file.finish() catch { _ => fail broken() }
+    save_parts(fd, parts) catch { _ => fail broken() }
+    if file.written() > limits.max_snapshot_bytes { fail too_large("Snapshot exceeds byte budget") }
+    finish_hash(mut hash)
+}
+
+priv fn stage_dataset(data: Dataset, schema: Option<Vec<PhysicalField>>, dir: str, limits: SnapshotLimits) -> StagedSnapshot needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let end = snapshot_end(limits)
+    if schema is .Some(fields) { validate_schema(fields)? }
+    check_rows(data, limits, end)?
+    let fields = schema_for(data, schema)?
+    let path = "$dir/data.parquet"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew) catch { _ => fail broken() }
+    let written = try write_rows(fd, fields, data.rows, limits, end)
+    std.sys.Fs.close_quiet(move fd)
+    let logical = written?
+    check_budget_time(end)?
+    let (sha256, bytes) = hash_file(path)?
+    StagedSnapshot { schema: fields, logical, rows: data.rows.len(), path, sha256, bytes }
+}
+
+priv fn copy_source(source: str, path: str, limits: SnapshotLimits) -> (str, u64) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let found = stat_of(source)?
+    if !(found.kind is .File) { fail invalid() }
+    if found.len > limits.max_snapshot_bytes { fail too_large("Snapshot exceeds byte budget") }
+    let copied = std.sys.Fs.copy_file(source, path) catch { _ => fail io_failure() }
+    if copied != found.len || copied == 0 { fail invalid() }
+    hash_file(path)?
+}
+
+priv struct ParquetHash {
+    hash: LogicalHash
+    count: u64
+    page_bytes: u64
+    spare: std.bytes.Bytes
+}
+
+priv fn push_row(chunk: dv.duckdb.Chunk, row: u64, schema: Vec<PhysicalField>, mut spare: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let start = out.len()
+    out.push_u64_be(0)
+    out.push_byte('[')
+    for c in 0..schema.len() {
+        if c > 0 { out.push_byte(',') }
+        if chunk.is_text(c) && !chunk.is_null(c, row) {
+            chunk.push_json_text(c, row, mut spare, mut out)
+        } else {
+            push_datum(datum_from(chunk.cell(c, row), schema[c])?, schema[c], std.u64.MAX, mut out)?
+        }
+    }
+    out.push_byte(']')
+    out.put_u64_be(start, out.len() - start - 8)
+}
+
+priv struct HashSlot {
+    chunk: dv.duckdb.Chunk
+    held: dv.duckdb.HeldChunk
+    first: u64
+    out: std.bytes.Bytes
+    spare: std.bytes.Bytes
+    usable: bool
+    crossed: bool
+    head_bytes: u64
+    tail_bytes: u64
+}
+
+priv fn render_slot(mut slot: HashSlot, input: ParquetDataset, limits: SnapshotLimits, end: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    slot.chunk.reload(slot.held)
+    slot.out.clear()
+    slot.crossed = false
+    slot.head_bytes = 0
+    slot.tail_bytes = 0
+    let columns = input.schema.len()
+    for row in 0..slot.chunk.len() {
+        let place = slot.first + row
+        if row % 256 == 0 { check_deadline(end)? }
+        if place >= input.row_count || !(slot.chunk.cell(columns, row) is .Int(position)) || position != place.to_i64() { fail invalid() }
+        if place % PAGE_ROWS == 0 { slot.crossed = true }
+        let text: u64 = 0
+        for c in 0..columns {
+            let size = slot.chunk.text_len(c, row)
+            if size > limits.max_cell_bytes { fail invalid() }
+            text += size
+        }
+        if slot.crossed { slot.tail_bytes += text } else { slot.head_bytes += text }
+        push_row(slot.chunk, row, input.schema, mut slot.spare, mut slot.out)?
+    }
+}
+
+priv fn hash_chunk(chunk: dv.duckdb.Chunk, input: ParquetDataset, limits: SnapshotLimits, end: u64, mut reading: ParquetHash) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let columns = input.schema.len()
+    for row in 0..chunk.len() {
+        if row % 256 == 0 { check_deadline(end)? }
+        if reading.count >= input.row_count || !(chunk.cell(columns, row) is .Int(position)) || position != reading.count.to_i64() { fail invalid() }
+        if reading.count % PAGE_ROWS == 0 { reading.page_bytes = 0 }
+        for c in 0..columns {
+            let size = chunk.text_len(c, row)
+            if size > limits.max_cell_bytes { fail too_large("Cell exceeds snapshot budget.") }
+            reading.page_bytes += size
+        }
+        if reading.page_bytes > limits.max_memory_bytes { fail too_large("Parquet batch exceeds memory budget.") }
+        push_row(chunk, row, input.schema, mut reading.spare, mut reading.hash.pending) catch { _ => fail invalid() }
+        if reading.hash.pending.len() >= HASH_BATCH_BYTES { flush_hash(mut reading.hash) }
+        reading.count += 1
+    }
+}
+
+priv fn add_slot(slot: HashSlot, input: ParquetDataset, limits: SnapshotLimits, end: u64, mut reading: ParquetHash) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let page = reading.page_bytes + slot.head_bytes
+    let page_fits = slot.first % PAGE_ROWS == 0 || page <= limits.max_memory_bytes
+    if !slot.usable || !page_fits || slot.tail_bytes > limits.max_memory_bytes {
+        hash_chunk(slot.chunk, input, limits, end, mut reading)?
+        return
+    }
+    flush_hash(mut reading.hash)
+    reading.hash.state.update(slot.out.view_of())
+    reading.count += slot.chunk.len()
+    reading.page_bytes = if slot.crossed { slot.tail_bytes } else { page }
+}
+
+priv struct HashWork {
+    slots: Vec<HashSlot>
+    reading: ParquetHash
+}
+
+priv fn hash_held(columns: Vec<dv.duckdb.Column>, held: Vec<dv.duckdb.HeldChunk>, input: ParquetDataset, limits: SnapshotLimits, end: u64, mut work: HashWork) needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let first = work.reading.count
+    for i in 0..held.len() {
+        if i == work.slots.len() {
+            work.slots.push(HashSlot {
+                chunk: dv.duckdb.Chunk.empty(columns), held: held[i], first, out: std.bytes.Bytes.new(), spare: std.bytes.Bytes.new(),
+                usable: false, crossed: false, head_bytes: 0, tail_bytes: 0,
+            })
+        }
+        work.slots[i].held = held[i]
+        work.slots[i].first = first
+        first += held[i].len()
+    }
+    std.tasks.par_for_chunks_mut(mut work.slots.slice_mut(0, held.len()), 1, { _, mut part =>
+        let outcome = try render_slot(mut part[0], input, limits, end)
+        part[0].usable = outcome.is_ok()
+    })
+    for i in 0..held.len() { add_slot(work.slots[i], input, limits, end, mut work.reading)? }
+}
+
+priv fn hash_shared(columns: Vec<dv.duckdb.Column>, held: Vec<dv.duckdb.HeldChunk>, input: ParquetDataset, limits: SnapshotLimits, end: u64, work: std.sync.Mutex<HashWork>) needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let hashed: Result<(), dv.service_core.ServiceError> = work.with { mut state => try hash_held(columns, held, input, limits, end, mut state) }
+    hashed?
+}
+
+priv fn hash_scan(mut scan: dv.duckdb.ChunkScan, input: ParquetDataset, limits: SnapshotLimits, end: u64, work: std.sync.Mutex<HashWork>) needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let columns = scan.columns.clone()
+    let held: Vec<dv.duckdb.HeldChunk> = []
+    defer dv.duckdb.release_chunks(mut held)
+    let ahead: Vec<dv.duckdb.HeldChunk> = []
+    defer dv.duckdb.release_chunks(mut ahead)
+    scan.fetch(HASH_TASKS, mut held) catch { _ => fail invalid() }
+    while !held.is_empty() {
+        let (hashed, fetched) = scope {
+            let hashing = fork { try hash_shared(columns, held, input, limits, end, work) }
+            let fetched = try scan.fetch(HASH_TASKS, mut ahead)
+            (std.tasks.Task.join_ok(move hashing), fetched)
+        }
+        hashed?
+        if fetched.is_err() { fail invalid() }
+        dv.duckdb.release_chunks(mut held)
+        std.mem.swap(mut held, mut ahead)
+    }
+}
+
+priv fn hash_parquet(connection: dv.duckdb.Connection, path: str, input: ParquetDataset, limits: SnapshotLimits, end: u64) -> str needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    check_schema(connection, path, input.schema, input.row_count)?
+    for group in group_sizes(connection, path)? {
+        if group.bytes < 0 || group.bytes.to_u64() > limits.max_memory_bytes { fail too_large("Parquet row group exceeds memory budget.") }
+    }
+    let reading = ParquetHash { hash: new_hash(input.schema), count: 0, page_bytes: 0, spare: std.bytes.Bytes.new() }
+    let sql = "SELECT ${stored_columns(input.schema)?},file_row_number FROM read_parquet(${path_literal(path)?},file_row_number=true,hive_partitioning=false)"
+    let scan = connection.open_scan(sql) catch { _ => fail invalid() }
+    let work = std.sync.Mutex.new(HashWork { slots: [], reading })
+    let outcome = try hash_scan(mut scan, input, limits, end, work)
+    scan.close()
+    let done = std.sync.Mutex.into_inner(move work)
+    outcome?
+    if done.reading.count != input.row_count { fail invalid() }
+    finish_hash(mut done.reading.hash)
+}
+
+priv fn staged_source(dir: str) -> str { "$dir/source.parquet" }
+
+priv fn stage_parquet(connection: dv.duckdb.Connection, input: ParquetDataset, dir: str, limits: SnapshotLimits) -> StagedSnapshot needs { std.sys.Fs, dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let end = snapshot_end(limits)
+    validate_schema(input.schema)?
+    if input.schema.len() > limits.max_columns || input.row_count > limits.max_rows { fail too_large("Dataset exceeds snapshot budget.") }
+    let path = staged_source(dir)
+    let (sha256, bytes) = copy_source(input.parquet_path, path, limits)?
+    check_deadline(end)?
+    let logical = hash_parquet(connection, path, input, limits, end)?
+    StagedSnapshot { schema: input.schema.clone(), logical, rows: input.row_count, path, sha256, bytes }
+}

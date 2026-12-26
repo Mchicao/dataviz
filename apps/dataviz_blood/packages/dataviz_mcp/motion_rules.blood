@@ -1,0 +1,208 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_TIMELINE_SECONDS: f64 = 180.0
+
+priv const SPEC_SCHEMA: str = r##"{
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["motion_id", "snapshot_id", "snapshot_hash", "title", "scenes"],
+    "properties": {
+        "schema_version": {"const": "1.0.0"},
+        "motion_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "snapshot_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "title": {"type": "string", "minLength": 1, "maxLength": 80},
+        "format": {"type": "string", "enum": ["landscape", "portrait", "square"]},
+        "fps": {"type": "integer", "enum": [24, 30, 60]},
+        "background": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+        "foreground": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+        "accent": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+        "audio": {"type": "null"},
+        "scenes": {"type": "array", "minItems": 1, "maxItems": 30, "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["scene_id", "title", "binding"],
+            "properties": {
+                "scene_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+                "kind": {"type": "string", "enum": ["metric", "bar"]},
+                "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                "annotation": {"type": "string", "maxLength": 160},
+                "duration_seconds": {"type": "number", "minimum": 2, "maximum": 12},
+                "binding": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["row", "column", "evidence_id"],
+                    "properties": {
+                        "row": {"type": "integer", "minimum": 0, "maximum": 9999},
+                        "column": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "evidence_id": {"type": "string", "minLength": 1, "maxLength": 256}
+                    }
+                },
+                "bar_maximum": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}]}
+            }
+        }}
+    }
+}"##
+
+pub fn motion_tool() -> Tool {
+    let fields = Record.from_value(literal(r#"{
+    "action": {"type": "string", "enum": ["draft", "prepare", "status", "render", "cancel", "retry"], "description": "draft requires project_id and snapshot_id. prepare requires project_id, snapshot_id and spec. status requires project_id and job_id. render, cancel and retry require project_id, job_id and spec_hash."},
+    "project_id": {"type": "string", "description": "Project identifier in the caller's tenant."},
+    "snapshot_id": {"type": "string", "description": "Analysis snapshot whose numeric cells the video reads."},
+    "job_id": {"type": "string", "description": "Motion job identifier."},
+    "spec_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "spec_hash of the prepared job, as returned by prepare or status."}
+}"#))
+    let guide = "MotionSpec from draft, edited within its typed bounds; snapshot_id and snapshot_hash stay unchanged."
+    fields.put("spec", with_member(literal(SPEC_SCHEMA), "description", text(guide)))
+    make_tool(
+        "manage_motion",
+        "Manage analysis video",
+        "Draft a typed video spec from an analysis snapshot, prepare it as a job, read status, cancel or retry. Only a person can start rendering by approving the prepared job in DataVIZ; render returns that handoff. Verified files return as download links, never binaries.",
+        fields.finish(),
+        ["action", "project_id"],
+        .Write,
+        false,
+    )
+}
+
+pub fn check_closed(value: std.json.Value, required: Vec<str>, optional: Vec<str>, path: str) fails { ToolFailure } {
+    for key in required {
+        if !has(value, key) { fail invalid_argument("$path.$key is required.") }
+    }
+    for key in keys_of(value) {
+        if !required.contains(key) && !optional.contains(key) { fail invalid_argument("$path contains an unknown field.") }
+    }
+}
+
+priv fn check_safe_text(value: std.json.Value, key: str, max: u64, label: str) fails { ToolFailure } {
+    let content = text_member(value, key) ?? ""
+    if content.is_empty() || std.text.char_count(content) > max || contains_sensitive_text(content) {
+        fail invalid_argument("$label must be safe text of 1 to $max characters.")
+    }
+}
+
+pub fn digest_field(value: std.json.Value, key: str, label: str) -> str fails { ToolFailure } {
+    let found = text_member(value, key) ?? ""
+    if !is_sha256(found) { fail invalid_argument("$label must be a lowercase SHA-256 digest.") }
+    found
+}
+
+priv fn check_choice(value: std.json.Value, key: str, allowed: Vec<str>, label: str) fails { ToolFailure } {
+    if !has(value, key) { return () }
+    if text_member(value, key) is .Some(found) && allowed.contains(found) { return () }
+    fail invalid_argument("$label must be one of the listed values.")
+}
+
+pub fn finite_number(value: std.json.Value) -> Option<f64> {
+    let .Number { value: held } = value else { return .None }
+    let parsed: Option<f64> = (try std.num.parse_f64(held.text)).ok()
+    let .Some(found) = parsed else { return .None }
+    if std.f64.is_finite(found) { .Some(found) } else { .None }
+}
+
+priv fn number_within(value: std.json.Value, low: i64, high: i64, label: str) -> f64 fails { ToolFailure } {
+    if finite_number(value) is .Some(found) && found >= low.to_f64() && found <= high.to_f64() { return found }
+    fail invalid_argument("$label must be a number from $low to $high.")
+}
+
+priv fn is_motion_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 || !std.text.is_ascii_lower(value.byte(0)) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+priv fn is_color(value: str) -> bool {
+    if value.len() != 7 || !value.starts_with("#") { return false }
+    for i in 1..value.len() {
+        if !std.text.is_ascii_hexdigit(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn validate_motion_spec(spec: std.json.Value) fails { ToolFailure } {
+    if !spec.is_object() { fail invalid_argument("spec must be a MotionSpec object.") }
+    check_closed(
+        spec,
+        ["motion_id", "snapshot_id", "snapshot_hash", "title", "scenes"],
+        ["schema_version", "format", "fps", "background", "foreground", "accent", "audio"],
+        "spec",
+    )?
+    if has(spec, "schema_version") && !is_text(spec, "schema_version", "1.0.0") {
+        fail invalid_argument("spec.schema_version must be 1.0.0.")
+    }
+    if !is_motion_identifier(text_member(spec, "motion_id") ?? "") {
+        fail invalid_argument("spec.motion_id must match ^[a-z][a-z0-9_]{0,63}$$.")
+    }
+    check_safe_text(spec, "snapshot_id", 256, "spec.snapshot_id")?
+    let _ = digest_field(spec, "snapshot_hash", "spec.snapshot_hash")?
+    check_safe_text(spec, "title", 80, "spec.title")?
+    check_choice(spec, "format", ["landscape", "portrait", "square"], "spec.format")?
+    if has(spec, "fps") {
+        let fps = u64_member(spec, "fps") ?? 0
+        if fps != 24 && fps != 30 && fps != 60 { fail invalid_argument("spec.fps must be 24, 30 or 60.") }
+    }
+    for key in ["background", "foreground", "accent"] {
+        if has(spec, key) && !is_color(text_member(spec, key) ?? "") { fail invalid_argument("spec.$key must be a #RRGGBB color.") }
+    }
+    if !(member(spec, "audio") is .Null) { fail invalid_argument("spec.audio must be null.") }
+    let scenes = member(spec, "scenes")
+    if !scenes.is_array() || scenes.len() < 1 || scenes.len() > 30 {
+        fail invalid_argument("spec.scenes must contain 1 to 30 scenes.")
+    }
+    let ids: Vec<str> = []
+    let duration: f64 = 0.0
+    for scene in items_of(scenes) {
+        duration += validate_scene(scene)?
+        let id = text_member(scene, "scene_id") ?? ""
+        if ids.contains(id) { fail invalid_argument("scene.scene_id must be unique.") }
+        ids.push(id)
+    }
+    if duration > MAX_TIMELINE_SECONDS { fail invalid_argument("The scene timeline cannot exceed 180 seconds.") }
+}
+
+priv fn is_scale(value: std.json.Value) -> bool {
+    if finite_number(value) is .Some(top) { top > 0.0 } else { false }
+}
+
+priv fn validate_binding(binding: std.json.Value) fails { ToolFailure } {
+    if !binding.is_object() { fail invalid_argument("scene.binding must be an object.") }
+    check_closed(binding, ["row", "column", "evidence_id"], [], "scene.binding")?
+    let row = u64_member(binding, "row") ?? std.u64.MAX
+    if row > 9999 { fail invalid_argument("scene.binding.row must be an integer from 0 to 9999.") }
+    check_safe_text(binding, "column", 256, "scene.binding.column")?
+    check_safe_text(binding, "evidence_id", 256, "scene.binding.evidence_id")?
+}
+
+priv fn validate_scene(scene: std.json.Value) -> f64 fails { ToolFailure } {
+    if !scene.is_object() { fail invalid_argument("Each scene must be an object.") }
+    check_closed(
+        scene,
+        ["scene_id", "title", "binding"],
+        ["kind", "annotation", "duration_seconds", "bar_maximum"],
+        "scene",
+    )?
+    if !is_motion_identifier(text_member(scene, "scene_id") ?? "") {
+        fail invalid_argument("scene.scene_id must match ^[a-z][a-z0-9_]{0,63}$$.")
+    }
+    check_safe_text(scene, "title", 80, "scene.title")?
+    if has(scene, "annotation") {
+        let note = text_member(scene, "annotation")
+        let valid = if note is .Some(found) { std.text.char_count(found) <= 160 && !contains_sensitive_text(found) } else { false }
+        if !valid { fail invalid_argument("scene.annotation must be safe text of at most 160 characters.") }
+    }
+    check_choice(scene, "kind", ["metric", "bar"], "scene.kind")?
+    let is_bar = is_text(scene, "kind", "bar")
+    let seconds = if has(scene, "duration_seconds") {
+        number_within(member(scene, "duration_seconds"), 2, 12, "scene.duration_seconds")?
+    } else {
+        4.0
+    }
+    let maximum = member(scene, "bar_maximum")
+    if is_bar && !is_scale(maximum) { fail invalid_argument("Bar scenes need a positive scene.bar_maximum.") }
+    if !is_bar && !(maximum is .Null) { fail invalid_argument("Metric scenes do not use scene.bar_maximum.") }
+    validate_binding(member(scene, "binding"))?
+    seconds
+}

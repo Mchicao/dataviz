@@ -1,0 +1,60 @@
+namespace dv.semantic_oracle
+
+priv fn plan_input(source: str, manifest: std.json.Value) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"op\":\"plan\",\"oracle\":${std.json.encode(source)},\"manifest\":${manifest.encode()}}"
+}
+
+priv fn expect_reject(input: str, reason: str) fails { std.json.Bad } {
+    let out = std.json.Value.parse_bytes(run(input))?
+    assert field(out, "status") is .Str("rejected")
+    assert field(out, "reason").as_str() == Option.Some(reason.clone())
+}
+
+test "schema errors and absent manifest bypass measure parsing" {
+    let one = std.json.Value.parse_bytes(run(plan_input(r#"{"schemaVersion":true,"measures":0}"#, .Null)))?
+    assert field(one, "schemaVersion").as_u64() == Option.Some(1u64)
+    assert field(one, "names").len() == 0
+    let invalid = std.json.Value.parse_bytes(run(plan_input(r#"{"schemaVersion":"2"}"#, .Null)))?
+    assert field(invalid, "status") is .Str("oracle_error")
+    assert field(invalid, "class") is .Str("ValueError")
+    let missing = std.json.Value.parse_bytes(run(plan_input(r#"{"schemaVersion":3}"#, .Str("[{}]"))))?
+    assert field(missing, "class") is .Str("KeyError")
+    expect_reject(plan_input(r#"{"schemaVersion":[]}"#, .Null), "schema_unhashable")?
+    expect_reject(plan_input(r#"{"schemaVersion":1,"measures":0}"#, .Str("[]")), "measures_not_list")?
+    expect_reject(plan_input(r#"{"schemaVersion":1,"measures":[{}]}"#, .Str("[]")), "measure_name_missing")?
+    expect_reject(plan_input(r#"{"schemaVersion":2}"#, .Str("null")), "manifest_not_list")?
+    expect_reject(plan_input("{}", .Str("[]")).replace("\"plan\"", "\"report\""), "bad_request_keys")?
+}
+
+test "strict JSON rejects duplicate keys and normalizes negative zero" {
+    expect_reject(r#"{"a":1,"a":2}"#, "json_duplicate_key")?
+    expect_reject(r#"{"a":18446744073709551616}"#, "json_integer_range")?
+    expect_reject(plan_input(r#"{"a":1,"a":2}"#, .Null), "oracle_json")?
+    expect_reject(plan_input(r#"{"schemaVersion":1}"#, .Str("[")), "manifest_json")?
+    assert repr(document("[-0,-0.0,1e-5]", "bad")?) == "[0, -0.0, 1e-05]"
+}
+
+test "TMDL capture is literal and respects candidate order and whitespace" {
+    let files: Vec<str> = ["measure A.+ = 7", "table X\n\u{a0}measure 'A.+'\u{1e}=  1 + 2 \r\nmeasure B = 0"]
+    assert read_dax("A.+", files, [1, 0])? == Option.Some("1 + 2")
+    assert read_dax("A.+", files, [0, 1])? == Option.Some("7")
+    assert read_dax("A", files, [0, 1])?.is_none()
+    assert squeeze(" \u{2003}1\t +\u{1f} 2") == "1+2"
+}
+
+test "report validates table positions and matches coverage contexts" {
+    let source = r#"{"schemaVersion":3,"measures":[{"name":"M","expected":2,"csv":"m.csv","expectedDax":"1+1","contexts":[{"filters":[1],"groupBy":["K"]}]}],"visuals":[{"name":"V","calculatedMeasures":["M"],"filters":["C"],"groupings":["C"]}]}"#
+    let manifest = r#"[{"name":"M","status":"unsupported"},{"name":"M","status":"supported","function":"f","table":"T"}]"#
+    let plan = build_plan(source, .Some(manifest))?
+    let execution = std.json.Value.parse(r#"{"errors":[],"contexts":[{"name":"C","errors":[]}]}"#)?
+    let ok = report(plan, ["measure M = 1 + 1"], [execution.clone()], [std.json.Value.parse("[0]")?], "o", "m")?
+    assert field(ok, "success") is .Bool(true)
+    assert field(ok, "visualCoverageGaps").len() == 0
+    let bad = report(plan, ["measure M = 3"], [execution.clone()], [std.json.Value.parse("[0]")?], "o", "m")?
+    assert field(bad, "success") is .Bool(false)
+    assert field(bad, "visualCoverageGaps").len() == 1
+    let positions = std.json.Value.parse("[1]")?
+    assert (try report(plan, [], [execution.clone()], [positions], "o", "m")) is .Err(.Reject("bad_table_candidates"))
+    assert (try report(plan, [], [], [], "o", "m")) is .Err(.Reject("report_shape"))
+    assert (try report(plan, [], [std.json.Value.Null], [std.json.Value.List(std.buf.new<std.json.Value>())], "o", "m")) is .Err(.Reject("execution_mismatch"))
+}

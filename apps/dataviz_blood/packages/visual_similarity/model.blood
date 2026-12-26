@@ -1,0 +1,162 @@
+namespace dv.visual_similarity
+
+priv const PROTOCOL: str = "dataviz.visual_similarity.v1"
+priv const MAX_BUFFER_BYTES: u64 = 16777216
+priv const MAX_INPUT_BYTES: u64 = 50331648
+priv const MAX_OUTPUT_BYTES: u64 = 8388608
+priv const MAX_REGIONS: u64 = 4096
+priv const MAX_JSON_DEPTH: u64 = 4
+priv const MAX_JSON_NODES: u64 = 40992
+priv const MAX_JSON_STRING: u64 = 22369624
+priv const MAX_INT_DIGITS: u64 = 20
+priv const MAX_PIXEL_WORK: u64 = 536870912
+
+priv struct Region {
+    name: str
+    x: u64
+    y: u64
+    width: u64
+    height: u64
+    max_mean_difference: f64
+    max_changed_ratio: f64
+    max_ink_loss: f64
+}
+
+priv struct Request {
+    page_id: str
+    width: u64
+    channels: u64
+    changed_channel_delta: u8
+    background_floor: f64
+    reference: Vec<u8>
+    actual: Vec<u8>
+    regions: Vec<Region>
+}
+
+priv fn exact_keys(value: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if !value.is_object() || value.len() != keys.len() { fail rejected("schema") }
+    for key in keys {
+        if value.get_view(key).is_none() { fail rejected("schema") }
+    }
+}
+
+priv fn field(value: std.json.Value, key: str) -> view std.json.Value from value fails { Rejected } {
+    let .Some(found) = value.get_view(key) else { fail rejected("schema") }
+    found
+}
+
+priv fn integer_text(value: std.json.Value) -> Option<str> {
+    let .Number { value: number } = value else { return .None }
+    if dv.pycompat.is_float_text(number.text) { .None } else { .Some(number.text.clone()) }
+}
+
+priv fn uint(value: std.json.Value) -> u64 fails { Rejected } {
+    let .Some(raw) = integer_text(value) else { fail rejected("schema") }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(number) = parsed else { fail rejected("integer_range") }
+    number
+}
+
+priv fn byte(value: std.json.Value, reason: str) -> u8 fails { Rejected } {
+    let number = uint(value)?
+    if number > 255 { fail rejected(reason) }
+    number.to_u8()
+}
+
+priv fn ratio(value: std.json.Value) -> f64 fails { Rejected } {
+    if !value.is_number() { fail rejected("schema") }
+    let number = 0.0
+    if integer_text(value) is .Some(raw) {
+        let parsed: Option<i64> = try std.num.parse_i64(raw)
+        let .Some(whole) = parsed else { fail rejected("invalid_threshold") }
+        number = whole.to_f64()
+    } else {
+        let .Some(parsed) = value.as_f64() else { fail rejected("invalid_threshold") }
+        number = parsed
+    }
+    if !(number >= 0.0 && number <= 1.0) { fail rejected("invalid_threshold") }
+    number
+}
+
+priv fn text(value: std.json.Value) -> str fails { Rejected } {
+    let .Some(found) = value.as_str() else { fail rejected("schema") }
+    found
+}
+
+priv fn buffer(value: std.json.Value) -> Vec<u8> fails { Rejected } {
+    let .Some(encoded) = value.as_str_view() else { fail rejected("schema") }
+    std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => fail rejected("buffer_encoding") }
+}
+
+priv fn read_region(value: std.json.Value, width: u64, height: u64) -> Region fails { Rejected } {
+    exact_keys(value, [
+        "name", "x", "y", "width", "height", "max_mean_difference", "max_changed_ratio", "max_ink_loss",
+    ])?
+    let parsed = Region {
+        name: text(field(value, "name")?)?,
+        x: uint(field(value, "x")?)?,
+        y: uint(field(value, "y")?)?,
+        width: uint(field(value, "width")?)?,
+        height: uint(field(value, "height")?)?,
+        max_mean_difference: ratio(field(value, "max_mean_difference")?)?,
+        max_changed_ratio: ratio(field(value, "max_changed_ratio")?)?,
+        max_ink_loss: ratio(field(value, "max_ink_loss")?)?,
+    }
+    if dv.pycompat.strip(parsed.name).is_empty() || parsed.width == 0 || parsed.height == 0 {
+        fail rejected("invalid_region")
+    }
+    if parsed.width > width || parsed.x > width - parsed.width { fail rejected("region_bounds") }
+    if parsed.height > height || parsed.y > height - parsed.height { fail rejected("region_bounds") }
+    parsed
+}
+
+priv fn buffer_size(width: u64, height: u64, channels: u64) -> u64 fails { Rejected } {
+    if width > MAX_BUFFER_BYTES || height > MAX_BUFFER_BYTES { fail rejected("buffer_budget") }
+    let size = width * height * channels
+    if size > MAX_BUFFER_BYTES { fail rejected("buffer_budget") }
+    size
+}
+
+priv fn parse_request(value: std.json.Value) -> Request fails { Rejected } {
+    let protocol = value.get_view("protocol")
+    if !(protocol is .Some(found) && found.as_str() is .Some(name) && name == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    exact_keys(value, [
+        "protocol", "page_id", "width", "height", "channels", "changed_channel_delta", "background_floor",
+        "reference", "actual", "regions",
+    ])?
+    let width = uint(field(value, "width")?)?
+    let height = uint(field(value, "height")?)?
+    let channels = uint(field(value, "channels")?)?
+    if width == 0 || height == 0 || (channels != 3 && channels != 4) { fail rejected("invalid_geometry") }
+    let expected = buffer_size(width, height, channels)?
+    let reference = buffer(field(value, "reference")?)?
+    let actual = buffer(field(value, "actual")?)?
+    if reference.len() != expected || actual.len() != expected { fail rejected("buffer_length") }
+    let changed_channel_delta = byte(field(value, "changed_channel_delta")?, "invalid_delta")?
+    let background_floor = byte(field(value, "background_floor")?, "invalid_floor")?.to_f64()
+    let items = field(value, "regions")?
+    if !items.is_array() { fail rejected("schema") }
+    if items.len() == 0 { fail rejected("no_regions") }
+    if items.len() > MAX_REGIONS { fail rejected("region_budget") }
+    let regions: Vec<Region> = []
+    let work: u64 = 0
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail rejected("schema") }
+        let parsed = read_region(item, width, height)?
+        work += parsed.width * parsed.height
+        regions.push(move parsed)
+    }
+    if work > MAX_PIXEL_WORK { fail rejected("work_budget") }
+    Request {
+        page_id: text(field(value, "page_id")?)?,
+        width,
+        channels,
+        changed_channel_delta,
+        background_floor,
+        reference,
+        actual,
+        regions,
+    }
+}

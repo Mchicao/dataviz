@@ -1,0 +1,153 @@
+namespace dv.service_query
+
+pub struct CollectionScan {
+    priv tenant: str
+    priv cutoff: std.time.Timestamp
+    pub candidates: std.BTreeMap<str, std.time.Timestamp>
+}
+
+priv struct Retained {
+    uploaded: std.BTreeMap<str, std.time.Timestamp>
+    keys: std.BTreeSet<str>
+}
+
+priv fn fence_body(tenant: str, owner: str) -> str fails { dv.service_core.ServiceError } {
+    let out = json_object()
+    out.push("format_version", std.json.Value.from_u64(1))
+    out.push("tenant_id", string_value(tenant))
+    out.push("owner", string_value(owner))
+    canonical_json(out.finish())?
+}
+
+priv fn hash_in(text: str, before: str, after: str) -> Option<str> {
+    if !text.starts_with(before) || !text.ends_with(after) || text.len() < before.len() + after.len() { return .None }
+    let hash = text[before.len()..text.len() - after.len()].clone()
+    if is_hash(hash) { .Some(hash) } else { .None }
+}
+
+priv fn category(relative: str) -> Option<(u64, str)> {
+    if hash_in(relative, "logical/", ".json") is .Some(hash) { return .Some((0, hash)) }
+    if hash_in(relative, "manifests/", ".json") is .Some(hash) { return .Some((1, hash)) }
+    let prefix = "blobs/sha256/"
+    if !relative.starts_with(prefix) || relative.len() < prefix.len() + 3 || relative.byte(prefix.len() + 2) != '/' { return .None }
+    if relative.byte(prefix.len()) >= 128 || relative.byte(prefix.len() + 1) >= 128 { return .None }
+    let dir = relative[prefix.len()..prefix.len() + 2]
+    let hash = hash_in(relative, "$prefix$dir/", ".parquet")?
+    if hash.starts_with(dir) { .Some((2, hash)) } else { .None }
+}
+
+priv fn verify_fence(tenant: str, owner: str) needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    let expected = fence_body(tenant, owner)?
+    if std.slice.to_vec(std.bytes.of_str(expected)) != ObjectBackend.get(fence_key(tenant)?)? {
+        fail material("Dataset snapshot collection fence ownership mismatch.")
+    }
+}
+
+pub fn begin_collection(tenant: str) -> str needs { ObjectBackend, std.Log, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let owner = "${new_token()?}${new_token()?}"
+    let body = fence_body(tenant, owner)?
+    let placed = try ObjectBackend.put_if_absent(fence_key(tenant)?, std.bytes.of_str(body))
+    if placed is .Ok(false) { fail fenced() }
+    let checked = try {
+        placed?
+        verify_fence(tenant, owner)?
+    }
+    if checked is .Err(problem) {
+        abort_collection(tenant, owner)
+        fail problem
+    }
+    owner
+}
+
+pub fn finish_collection(tenant: str, owner: str) needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    verify_fence(tenant, owner)?
+    ObjectBackend.delete(fence_key(tenant)?)?
+}
+
+pub fn abort_collection(tenant: str, owner: str) needs { ObjectBackend, std.Log, std.sys.Random } {
+    if (try finish_collection(tenant, owner)) is .Err(problem) {
+        if problem.code == "INTERNAL_ERROR" {
+            let correlation = if (try std.Uuid.v4()) is .Ok(id) { id.text() } else { std.Uuid.nil().text() }
+            std.Log.error("internal_error", [.Str("correlation_id", correlation), .Str("error", problem.detail)])
+        }
+        if problem.status != 404 { std.Log.warn("snapshot_gc_fence_cleanup_failed", []) }
+    }
+}
+
+priv fn retained(o: SnapshotOptions, tenant: str, bound: std.BTreeSet<str>, cutoff: std.time.Timestamp) -> Retained needs { ObjectBackend, std.sys.Fs, std.sys.Random, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let prefix = "${snapshot_prefix(tenant)?}/"
+    let uploaded = ObjectBackend.list_uploaded(prefix)?
+    let keys = bound.clone()
+    for entry in uploaded.entries_cloned() {
+        let key = entry.0.clone()
+        if !key.starts_with(prefix) { fail invalid() }
+        let relative = key[prefix.len()..]
+        if bound.contains(key) || entry.1 <= cutoff || !(relative.starts_with("logical/") || relative.starts_with("manifests/")) { continue }
+        let dir = private_directory(o.staging_directory)?
+        defer drop_directory(dir)
+        let path = "$dir/retained"
+        let _ = ObjectBackend.download_to(key, path, o.max_snapshot_bytes)?
+        let (m, data) = stored_manifest(path)?
+        let _ = m.validate()?
+        if m.tenant_id != tenant { fail material("GC retained manifest tenant mismatch") }
+        for file in m.files { let _ = keys.insert(file.reference.clone()) }
+        if relative.starts_with("logical/") { let _ = keys.insert("${prefix}manifests/${sha256_hex(data)}.json") }
+    }
+    Retained { uploaded, keys }
+}
+
+pub fn scan_unreachable(o: SnapshotOptions, tenant: str, reachable: std.BTreeSet<str>, as_of: std.time.Timestamp, grace: std.time.Duration) -> CollectionScan needs { ObjectBackend, std.sys.Fs, std.sys.Random, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if grace.ns < 0 { fail invalid() }
+    let cutoff = std.time.add(as_of, std.time.Duration { ns: -grace.ns }) catch { std.Overflow {} => fail invalid() }
+    let kept = retained(o, tenant, reachable, cutoff)?
+    let dir = private_directory(o.staging_directory)?
+    defer drop_directory(dir)
+    let path = "$dir/verify-gc"
+    let prefix = "${snapshot_prefix(tenant)?}/"
+    let candidates = std.BTreeMap.new<str, std.time.Timestamp>()
+    for entry in kept.uploaded.entries_cloned() {
+        let key = entry.0.clone()
+        if kept.keys.contains(key) || entry.1 > cutoff || !key.starts_with(prefix) { continue }
+        let .Some(found) = category(key[prefix.len()..]) else { continue }
+        let _ = ObjectBackend.download_to(key, path, o.max_snapshot_bytes)?
+        let (actual, size) = hash_file(path)?
+        if found.0 == 0 {
+            let (m, _) = stored_manifest(path)?
+            if m.tenant_id != tenant || m.logical_content_sha256 != found.1 || m.sha256()? != actual { fail material("GC logical index integrity mismatch") }
+            verify_object("${prefix}manifests/$actual.json", actual, size, "$dir/verify-index")?
+        } else if actual != found.1 {
+            fail material("GC object integrity mismatch")
+        }
+        candidates.insert(key, entry.1)
+    }
+    CollectionScan { tenant: tenant.clone(), cutoff, candidates }
+}
+
+priv fn delete_rank(key: str) -> u64 {
+    if key.contains("/logical/") { 0 } else if key.contains("/manifests/") { 1 } else { 2 }
+}
+
+priv fn delete_keys(keys: Vec<str>) -> u64 needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    for key in keys { ObjectBackend.delete(key)? }
+    keys.len()
+}
+
+pub fn collect_unreachable(o: SnapshotOptions, tenant: str, reachable: std.BTreeSet<str>, owner: str, scan: CollectionScan, before_delete: || -> Result<(), dv.service_core.ServiceError>) -> u64 needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    if scan.tenant != tenant { fail invalid() }
+    verify_fence(tenant, owner)?
+    if scan.candidates.is_empty() { return 0 }
+    let kept = retained(o, tenant, reachable, scan.cutoff)?
+    let keys: Vec<str> = []
+    for entry in scan.candidates.entries_cloned() {
+        if kept.uploaded.get_cloned(entry.0) == .Some(entry.1) && !kept.keys.contains(entry.0) { keys.push(entry.0.clone()) }
+    }
+    if keys.is_empty() { return 0 }
+    keys.sort_by { a, b => delete_rank(a).cmp(delete_rank(b)) }
+    evict_snapshots(o, tenant)?
+    verify_fence(tenant, owner)?
+    let ready = before_delete()
+    ready?
+    let result = try delete_keys(keys)
+    evict_snapshots(o, tenant)?
+    result?
+}

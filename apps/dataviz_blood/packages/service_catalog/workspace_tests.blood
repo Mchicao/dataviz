@@ -1,0 +1,192 @@
+namespace dv.service_catalog
+
+priv layer FailingDelivery: InvitationDelivery {
+    fn deliver(invitation: InvitationView, accept_url: Option<str>) -> str fails { dv.service_core.ServiceError } { fail internal("smtp unavailable") }
+}
+
+priv fn seed_workspaces() needs { WorkspaceFixture, std.sys.Clock.TestControl } {
+    set_fixed_now()
+    WorkspaceFixture.add_tenant("tenant_a", "Acme Analytics")
+    WorkspaceFixture.add_tenant("tenant_b", "Other Co")
+    WorkspaceFixture.add_project("tenant_a", "p1", "Revenue", at(0))
+    WorkspaceFixture.add_version("tenant_a", "p1", "ver_p1_1", 1, at(0))
+    WorkspaceFixture.grant_role("tenant_a", "owner", "organization", "tenant_a", .Owner)
+    WorkspaceFixture.grant_role("tenant_a", "vera", "organization", "tenant_a", .Viewer)
+    WorkspaceFixture.grant_role("tenant_b", "owner_b", "organization", "tenant_b", .Owner)
+}
+
+priv fn app() -> WorkspaceService fails { dv.service_core.ServiceError } { WorkspaceService.new().with_accept_url_base(.Some("https://app.example/"))? }
+
+priv fn ask(role: str, invitee: Option<str>) -> CreateInvitationRequest {
+    CreateInvitationRequest { role: role.clone(), ttl_hours: 24, invitee_principal_id: invitee.clone() }
+}
+
+test "the membership lock key matches the Python vector" { assert workspace_lock_key("tenant_a") == -3129752006427803853 }
+
+test "the blank project matches the Python checksum" {
+    let triple = blank_project_triple("prj_test", "Demo Project")?
+    assert member_text(triple.semantic, "schema_version") == Option.Some("2.0.0")
+    assert member_text(triple.semantic, "name") == Option.Some("Demo Project")
+    assert member_text(triple.presentation, "schema_version") == Option.Some("1.0.0")
+    assert member_text(triple.presentation, "doc_id") == Option.Some("prj_test")
+    assert member_text(triple.interaction, "schema_version") == Option.Some("1.1.0")
+    assert member_text(triple.interaction, "doc_id") == Option.Some("prj_test")
+    assert triple.checksum == "2d491c2e53026fd12ad6afe26bf037f060b9130b65bffe749b811a30c8892ef5"
+}
+
+test "a project name cannot break out of the blank document" {
+    let name = "a\",\"entities\":[1],\"x\":\"\\"
+    assert member_text(blank_project_triple("p", name)?.semantic, "name") == Option.Some(name)
+}
+
+test "the last owner is protected" {
+    assert refusal(try check_owner_transition(1, .Some("owner"), .Some("editor"))) == "409 LAST_OWNER"
+    assert refusal(try check_owner_transition(1, .Some("owner"), .None)) == "409 LAST_OWNER"
+    assert refusal(try check_owner_transition(2, .Some("owner"), .Some("editor"))) == "ok"
+    assert refusal(try check_owner_transition(1, .Some("owner"), .Some("owner"))) == "ok"
+    assert refusal(try check_owner_transition(1, .Some("editor"), .None)) == "ok"
+}
+
+test "the accept url refuses fragments and insecure origins" {
+    let service = WorkspaceService.new()
+    for bad in ["http://remote.example/", "https://app.example/#frag", "https://app.example/#", "app.example", "ftp://localhost/", ""] {
+        assert refusal(try service.with_accept_url_base(.Some(bad.clone()))) == "400 BAD_REQUEST"
+    }
+    for good in ["http://localhost:5173/", "http://127.0.0.1/", "https://app.example/"] {
+        assert refusal(try service.with_accept_url_base(.Some(good.clone()))) == "ok"
+    }
+}
+
+test "projects are idempotent and drafts stay hidden from viewers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces } {
+        seed_workspaces()
+        let service = app()?
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        let vera = person("vera", "tenant_a", [.Read])
+        let foreign = person("owner_b", "tenant_b", [.Read, .Write])
+        let created = service.create_project(owner, "tenant_a", "Pipeline", .Some("Ops"), "k1")?
+        assert !created.replayed
+        assert created.project.id == "prj_625a07a4669b8e28baebb05e7fb20d02"
+        assert created.project.capabilities.manage
+        assert created.project.draft is .Some(draft) && draft.version_number == 1 && draft.has_unpublished_changes
+        let replayed = service.create_project(owner, "tenant_a", "Pipeline", .Some("Ops"), "k1")?
+        assert replayed.replayed && replayed.project.id == created.project.id
+        assert refusal(try service.create_project(owner, "tenant_a", "Different", .Some("Ops"), "k1")) == "409 PROJECT_IDEMPOTENCY_CONFLICT"
+        assert refusal(try service.create_project(owner, "tenant_a", "Pipeline", .None, "k1")) == "409 PROJECT_IDEMPOTENCY_CONFLICT"
+        assert refusal(try service.create_project(vera, "tenant_a", "Mine", .None, "k2")) == "403 ACCESS_DENIED"
+        assert refusal(try service.create_project(foreign, "tenant_a", "Mine", .None, "k2")) == "404 WORKSPACE_NOT_FOUND"
+        assert service.list_projects(vera, "tenant_a", 50, .None)?.items.is_empty()
+        WorkspaceFixture.publish("tenant_a", "p1", 1, at(0))
+        let visible = service.list_projects(vera, "tenant_a", 50, .None)?
+        assert visible.items.len() == 1 && visible.items[0].draft.is_none() && visible.items[0].published.is_some()
+        assert refusal(try service.list_projects(foreign, "tenant_a", 50, .None)) == "404 WORKSPACE_NOT_FOUND"
+    }
+}
+
+test "project pages continue from their cursor" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces } {
+        seed_workspaces()
+        let service = app()?
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        let _ = service.create_project(owner, "tenant_a", "Pipeline", .None, "k1")?
+        let first = service.list_projects(owner, "tenant_a", 1, .None)?
+        assert first.items.len() == 1 && first.items[0].name == "Pipeline"
+        let second = service.list_projects(owner, "tenant_a", 1, first.next_cursor)?
+        assert second.items.len() == 1 && second.items[0].name == "Revenue"
+        assert service.list_projects(owner, "tenant_a", 1, second.next_cursor)?.items.is_empty()
+        assert (try service.list_projects(owner, "tenant_a", 1, .Some("not a cursor"))).is_err()
+        assert (try service.list_projects(owner, "tenant_a", 0, .None)).is_err()
+        assert (try service.list_projects(owner, "tenant_a", 101, .None)).is_err()
+        let members = service.list_members(owner, "tenant_a", .None, 1, .None)?
+        assert refusal(try service.list_projects(owner, "tenant_a", 1, members.next_cursor)) == "400 BAD_REQUEST"
+        assert refusal(try service.list_members(owner, "tenant_a", .None, 1, first.next_cursor)) == "400 BAD_REQUEST"
+    }
+}
+
+test "members page, change with a compare and set, and keep the last owner" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces } {
+        seed_workspaces()
+        let service = app()?
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        let vera = person("vera", "tenant_a", [.Read])
+        WorkspaceFixture.grant_role("tenant_a", "reader", "organization", "tenant_a", .Owner)
+        let first = service.list_members(owner, "tenant_a", .None, 2, .None)?
+        assert first.items.len() == 2 && first.items[0].principal_id == "owner" && first.items[1].principal_id == "reader"
+        assert first.items[0].is_self && !first.items[1].is_self
+        assert first.next_cursor.is_some()
+        let second = service.list_members(owner, "tenant_a", .None, 2, first.next_cursor)?
+        assert second.items.len() == 1 && second.items[0].principal_id == "vera" && second.next_cursor.is_none()
+        assert refusal(try service.set_member_role(owner, "tenant_a", .None, "vera", "editor", .Some("owner"))) == "409 MEMBERSHIP_CONFLICT"
+        assert refusal(try service.set_member_role(owner, "tenant_a", .None, "nobody", "editor", .None)) == "404 MEMBER_NOT_FOUND"
+        assert refusal(try service.set_member_role(vera, "tenant_a", .None, "vera", "owner", .Some("viewer"))) == "403 ACCESS_DENIED"
+        assert refusal(try service.remove_member(vera, "tenant_a", .None, "reader", .Some("owner"))) == "403 ACCESS_DENIED"
+        assert refusal(try service.list_members(vera, "tenant_a", .None, 2, .None)) == "403 ACCESS_DENIED"
+        assert WorkspaceFixture.get_role("tenant_a", "vera", "organization", "tenant_a") == Option.Some("viewer")
+        let changed = service.set_member_role(owner, "tenant_a", .None, "vera", "editor", .Some("viewer"))?
+        assert changed.previous_role == Option.Some("viewer") && changed.role == Option.Some("editor")
+        assert refusal(try service.remove_member(owner, "tenant_a", .None, "vera", .Some("viewer"))) == "409 MEMBERSHIP_CONFLICT"
+        assert !service.remove_member(owner, "tenant_a", .None, "vera", .Some("editor"))?.retains_workspace_access
+        assert service.list_workspaces(vera)?.is_empty()
+        let _ = service.remove_member(owner, "tenant_a", .None, "reader", .Some("owner"))?
+        assert refusal(try service.remove_member(owner, "tenant_a", .None, "owner", .Some("owner"))) == "409 LAST_OWNER"
+        assert refusal(try service.set_member_role(owner, "tenant_a", .None, "owner", "viewer", .Some("owner"))) == "409 LAST_OWNER"
+    }
+}
+
+test "invitations are single use, expire, never lower a role and can be revoked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces, ManualInvitationDelivery } {
+        seed_workspaces()
+        let service = app()?
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        let carol = person("carol", "tenant_a", [.Read, .Write])
+        let project: Option<str> = .Some("p1")
+        let request = CreateInvitationRequest { role: "editor", ttl_hours: 24, label: .Some(" Contractor ") }
+        let issued = service.create_invitation(owner, "tenant_a", project, request)?
+        assert issued.delivery == "not_configured"
+        assert issued.accept_url == Option.Some("https://app.example/#invite=${issued.token}")
+        assert issued.invitation.label == Option.Some("Contractor")
+        assert issued.invitation.scope == MembershipScope.Project
+        assert issued.invitation.expires_at.at.ns == FIXED_NOW_NS + 24 * HOUR_NS
+        assert refusal(try service.accept_invitation(person("eve", "tenant_b", [.Read]), issued.token)) == "404 INVITATION_INVALID"
+        let accepted = service.accept_invitation(carol, issued.token)?
+        assert accepted.workspace_id == "tenant_a" && accepted.project_id == Option.Some("p1") && accepted.role == "editor"
+        assert refusal(try service.accept_invitation(carol, issued.token)) == "410 INVITATION_USED"
+        let lower = service.create_invitation(owner, "tenant_a", project, ask("viewer", .Some("carol")))?
+        assert refusal(try service.accept_invitation(person("dave", "tenant_a", [.Read]), lower.token)) == "404 INVITATION_INVALID"
+        assert service.accept_invitation(carol, lower.token)?.role == "editor"
+        let expiring = service.create_invitation(owner, "tenant_a", .None, ask("viewer", .None))?
+        WorkspaceFixture.expire_invitation("tenant_a", expiring.invitation.id, at(0))
+        assert refusal(try service.accept_invitation(carol, expiring.token)) == "410 INVITATION_EXPIRED"
+        let revocable = service.create_invitation(owner, "tenant_a", .None, ask("viewer", .None))?
+        assert refusal(try service.revoke_invitation(carol, "tenant_a", .None, revocable.invitation.id)) == "403 ACCESS_DENIED"
+        assert refusal(try service.revoke_invitation(owner, "tenant_a", project, revocable.invitation.id)) == "404 INVITATION_INVALID"
+        service.revoke_invitation(owner, "tenant_a", .None, revocable.invitation.id)?
+        assert refusal(try service.accept_invitation(carol, revocable.token)) == "410 INVITATION_USED"
+        assert refusal(try service.create_invitation(owner, "tenant_a", .None, ask("owner", .None))) == "400 BAD_REQUEST"
+        assert refusal(try service.create_invitation(carol, "tenant_a", project, ask("viewer", .None))) == "403 ACCESS_DENIED"
+    }
+}
+
+test "pending invitations are limited and a failed delivery keeps the invitation" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces, FailingDelivery } {
+        seed_workspaces()
+        let service = WorkspaceService.new().with_max_pending_invitations(1)
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        let issued = service.create_invitation(owner, "tenant_a", .None, ask("viewer", .None))?
+        assert issued.delivery == "failed" && issued.accept_url.is_none()
+        assert service.list_invitations(owner, "tenant_a", .None, 50)?.len() == 1
+        assert refusal(try service.create_invitation(owner, "tenant_a", .None, ask("viewer", .None))) == "409 INVITATION_LIMIT"
+    }
+}
+
+test "removing a member revokes the invitations they sent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryWorkspaces, ManualInvitationDelivery } {
+        seed_workspaces()
+        let service = app()?
+        let owner = person("owner", "tenant_a", [.Read, .Write])
+        WorkspaceFixture.grant_role("tenant_a", "second", "organization", "tenant_a", .Owner)
+        let issued = service.create_invitation(person("second", "tenant_a", [.Write]), "tenant_a", .None, ask("viewer", .None))?
+        let _ = service.remove_member(owner, "tenant_a", .None, "second", .Some("owner"))?
+        assert refusal(try service.accept_invitation(person("carol", "tenant_a", [.Read]), issued.token)) == "410 INVITATION_USED"
+    }
+}

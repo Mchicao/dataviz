@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { loadLocalDataset } from './datasetStorage';
-import { AUTHORING_STORAGE_KEY, createAuthoringDocument } from './seed';
-import { loadDraft } from './storage';
+import { createAuthoringDocument } from './seed';
+import { AUTHORING_STORAGE_KEY, loadDraft } from './storage';
 import { VisualAuthoringEditor } from './VisualAuthoringEditor';
 import type { AuthoringEntryProps } from './AuthoringEntry';
 

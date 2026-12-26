@@ -1,0 +1,290 @@
+namespace dv.service_query
+
+pub const QUERY_BATCH_LIMIT: u64 = 32
+
+pub struct QueryConfig {
+    pub storage: Option<SnapshotOptions>
+    pub max_query_rows: u64
+}
+
+priv struct Request {
+    tenant: str
+    version: str
+    principal: Option<dv.service_core.Principal>
+    row: view std.json.Value
+    model: view SemanticModel
+    roles: Vec<str>
+    hidden: HiddenEntities
+    anchor: std.time.Date
+    end: u64
+}
+
+priv struct Sources {
+    snapshots: std.BTreeMap<str, PreparedSnapshot>
+    legacy: Option<Dataset>
+    needs_role: bool
+}
+
+pub fn QueryConfig.validate(c: QueryConfig) fails { dv.service_core.ServiceError } {
+    if c.max_query_rows == 0 { fail dv.service_core.ServiceError.bad_request("max_query_rows must be positive") }
+}
+
+priv fn is_expired(p: dv.service_core.Principal) -> bool needs { std.sys.Clock } { p.expires_at <= std.sys.Clock.wall() }
+
+priv fn today() -> std.time.Date needs { std.sys.Clock } { std.time.civil_from_days(std.sys.Clock.wall().ns.div_floor(86400000000000)) }
+
+priv fn version_denied() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("Version access denied.", 403, "ACCESS_DENIED") }
+
+pub fn get_query_semantic_model(tenant: str, version: str, p: dv.service_core.Principal) -> Option<SemanticModel> needs { QueryReads, std.sys.Clock, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if p.tenant_id != tenant || is_expired(p) { fail version_denied() }
+    let state = QueryReads.version_state(tenant, p.id, version)?
+    if !state.readable { fail version_denied() }
+    let held = QueryReads.query_version_row(tenant, version, state.revision)?
+    defer std.sync.Shared.release(move held)
+    let found: Result<Option<SemanticModel>, dv.service_core.ServiceError> = held.with { loaded => try readable_model(loaded, p) }
+    found?
+}
+
+priv fn readable_model(loaded: LoadedVersion, p: dv.service_core.Principal) -> Option<SemanticModel> fails { dv.service_core.ServiceError } {
+    let model = loaded.semantic(.Some(p.clone()))?
+    if member(loaded.row, "semantic_model").is_null() { return .None }
+    .Some(model.to_owned())
+}
+
+priv fn query_roles(tenant: str, version: str, model: SemanticModel, principal: Option<dv.service_core.Principal>) -> Vec<str> needs { QueryReads, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if !uses_roles(model) { return [] }
+    let .Some(p) = principal else { fail insecure() }
+    let stored = QueryReads.get_version(tenant, version)?
+    if stored.id != version { fail insecure() }
+    let roles = std.BTreeSet.new<str>()
+    for role in QueryReads.authorization_grants(tenant, p.id, tenant, stored.project_id, version)? { let _ = roles.insert(role.clone()) }
+    roles.to_vec_cloned()
+}
+
+pub fn execute_query(c: QueryConfig, tenant: str, version: str, q: QuerySpec, principal: Option<dv.service_core.Principal>, token: Option<str>) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let results = execute_query_batch(c, tenant, version, [q.clone()], principal, token)?
+    let last = results.try_pop() ?? fail invalid()
+    last?
+}
+
+pub fn execute_query_batch(c: QueryConfig, tenant: str, version: str, queries: Vec<QuerySpec>, principal: Option<dv.service_core.Principal>, token: Option<str>) -> Vec<Result<Dataset, dv.service_core.ServiceError>> needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    c.validate()?
+    if principal is .Some(p) && p.tenant_id != tenant { fail denied("RLS identity does not belong to the tenant.") }
+    if queries.is_empty() || queries.len() > QUERY_BATCH_LIMIT { fail dv.service_core.ServiceError.bad_request("Invalid query batch size.") }
+    let end = std.perf.now_ns().saturating_add(QueryEngine.limits().deadline_ns)
+    QueryReads.lifecycle_lease(tenant)?
+    defer QueryReads.end_lifecycle_lease(tenant)
+    check_deadline(end)?
+    run_batch(c, tenant, version, queries, principal, token, end)?
+}
+
+priv fn readable_revision(tenant: str, version: str, principal: Option<dv.service_core.Principal>) -> Option<str> needs { QueryReads, std.sys.Clock, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let .Some(p) = principal else { return .None }
+    if is_expired(p) { fail dv.service_core.ServiceError.access_denied() }
+    let state = QueryReads.version_state(tenant, p.id, version)?
+    if !state.readable || is_expired(p) { fail dv.service_core.ServiceError.access_denied() }
+    state.revision
+}
+
+priv fn check_unchanged(tenant: str, version: str, principal: Option<dv.service_core.Principal>, revision: str) needs { QueryReads, std.sys.Clock, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let .Some(p) = principal else {
+        if QueryReads.runtime_revision(tenant, version)? != .Some(revision.clone()) { fail revision_changed() }
+        return
+    }
+    let state = QueryReads.version_state(tenant, p.id, version)?
+    if state.revision != .Some(revision.clone()) { fail revision_changed() }
+    if !state.readable || is_expired(p) { fail dv.service_core.ServiceError.access_denied() }
+}
+
+priv fn ends_batch(e: dv.service_core.ServiceError) -> bool {
+    e.code is "RUNTIME_MATERIALIZATION_CHANGED" | "INTERNAL_ERROR" | "DATABASE_BUSY" | "ACCESS_DENIED" | "RESOURCE_NOT_FOUND"
+}
+
+priv fn run_batch(c: QueryConfig, tenant: str, version: str, queries: Vec<QuerySpec>, principal: Option<dv.service_core.Principal>, token: Option<str>, end: u64) -> Vec<Result<Dataset, dv.service_core.ServiceError>> needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let known = readable_revision(tenant, version, principal)?
+    check_deadline(end)?
+    let held = QueryReads.query_version_row(tenant, version, known)?
+    defer std.sync.Shared.release(move held)
+    check_deadline(end)?
+    let answers: Result<Vec<Result<Dataset, dv.service_core.ServiceError>>, dv.service_core.ServiceError> = held.with { loaded => try run_loaded(c, tenant, version, loaded, queries, principal, token, end) }
+    answers?
+}
+
+priv fn run_loaded(c: QueryConfig, tenant: str, version: str, loaded: LoadedVersion, queries: Vec<QuerySpec>, principal: Option<dv.service_core.Principal>, token: Option<str>, end: u64) -> Vec<Result<Dataset, dv.service_core.ServiceError>> needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let revision = member(loaded.row, "runtime_revision").as_str() ?? fail invalid()
+    if token is .Some(given) && given != runtime_materialization_token(tenant, version, revision) {
+        fail changed("Dashboard materialization is no longer current.")
+    }
+    let source = loaded.semantic(principal)?
+    let roles = query_roles(tenant, version, source, principal)?
+    check_deadline(end)?
+    let results = if source.rls_intents.is_empty() {
+        run_queries(c, tenant, version, loaded.row, source, queries, principal, roles, hidden_entities(source, source, roles), end)?
+    } else {
+        let model = for_viewer(source, roles)
+        run_queries(c, tenant, version, loaded.row, model, queries, principal, roles, hidden_entities(source, model, roles), end)?
+    }
+    check_deadline(end)?
+    if roles != query_roles(tenant, version, source, principal)? { fail denied("RLS roles changed during the request.") }
+    check_unchanged(tenant, version, principal, revision)?
+    check_deadline(end)?
+    results
+}
+
+priv fn run_queries(c: QueryConfig, tenant: str, version: str, row: std.json.Value, model: SemanticModel, queries: Vec<QuerySpec>, principal: Option<dv.service_core.Principal>, roles: Vec<str>, hidden: HiddenEntities, end: u64) -> Vec<Result<Dataset, dv.service_core.ServiceError>> needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let request = Request {
+        tenant: tenant.clone(), version: version.clone(), principal: principal.clone(), row, model, roles: roles.clone(), hidden: hidden.clone(), anchor: today(), end,
+    }
+    let sources = Sources { snapshots: std.BTreeMap.new<str, PreparedSnapshot>(), legacy: .None, needs_role: false }
+    let results: Vec<Result<Dataset, dv.service_core.ServiceError>> = []
+    for q in queries {
+        check_deadline(end)?
+        let result = try answer(request, mut sources, c, q)
+        if result is .Err(problem) && ends_batch(problem) { fail problem.clone() }
+        results.push(move result)
+    }
+    results
+}
+
+priv fn answer(r: Request, mut sources: Sources, c: QueryConfig, asked: QuerySpec) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let q = asked.clone()
+    let hidden = project_sort_keys(mut q)
+    sources.needs_role = false
+    let data = run_query(r, mut sources, c, q) catch {
+        problem => {
+            let named = problem.code is "BAD_REQUEST" | "UNSUPPORTED_QUERY" | "RUNTIME_MATERIALIZATION_ERROR" | "RUNTIME_MATERIALIZATION_CHANGED"
+                | "RUNTIME_NOT_MATERIALIZED" | "SEMANTIC_RLS_UNAVAILABLE"
+            if named && unknown_reference(asked, r.model) is .Some(message) { fail dv.service_core.ServiceError.bad_request(message) }
+            fail problem
+        }
+    }
+    if sources.needs_role { fail role_required() }
+    without_last_columns(data, hidden)
+}
+
+priv fn bound_snapshot(r: Request, mut sources: Sources, owner: str) -> PreparedSnapshot needs { QueryReads, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if sources.snapshots.get_cloned(owner) is .Some(found) { return found }
+    let found = QueryReads.snapshot_query_metadata(r.tenant, r.version, owner)?
+    keep_snapshot(r, mut sources, owner, found)?
+}
+
+priv fn keep_snapshot(r: Request, mut sources: Sources, owner: str, found: Option<SnapshotBinding>) -> PreparedSnapshot fails { dv.service_core.ServiceError } {
+    let .Some(binding) = found else { fail revision_changed() }
+    verify_binding(r.row, binding)?
+    let data = snapshot_metadata(r.tenant, owner, binding)?
+    sources.snapshots.insert(owner.clone(), data.clone())
+    data
+}
+
+priv fn bound_snapshots(r: Request, mut sources: Sources, owners: [str]) -> Vec<PreparedSnapshot> needs { QueryReads, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let missing: Vec<str> = []
+    for owner in owners {
+        if sources.snapshots.get_view(owner).is_none() { missing.push(owner.clone()) }
+    }
+    if missing.len() > 1 {
+        check_deadline(r.end)?
+        let found = QueryReads.snapshot_query_metadata_batch(r.tenant, r.version, missing)?
+        if found.len() != missing.len() { fail invalid() }
+        for i in 0..missing.len() {
+            check_deadline(r.end)?
+            match found[i] {
+                .Ok(binding) => { let _ = keep_snapshot(r, mut sources, missing[i], binding)? }
+                .Err(problem) => fail problem.clone()
+            }
+        }
+    }
+    let snapshots: Vec<PreparedSnapshot> = []
+    for owner in owners {
+        check_deadline(r.end)?
+        snapshots.push(bound_snapshot(r, mut sources, owner)?)
+    }
+    snapshots
+}
+
+priv fn request_access(r: Request) -> Access { Access { tenant: r.tenant.clone(), principal: r.principal.clone(), roles: r.roles.clone() } }
+
+priv fn oversized(owner: str, max: u64) -> dv.service_core.ServiceError { too_large("Dataset '$owner' exceeds the max_query_rows cap ($max).") }
+
+priv fn unbound() -> dv.service_core.ServiceError { material("Relationships require immutable snapshot bindings.") }
+
+priv fn run_query(r: Request, mut sources: Sources, c: QueryConfig, move q: QuerySpec) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    validate(q)?
+    q.expand_relative_dates(r.model, r.anchor)?
+    let plan = plan_relationships(r.model, q.clone(), std.sys.Clock.wall())?
+    sources.needs_role = need_a_role(r.hidden, plan.owners)
+    let cap = QueryEngine.limits().max_result_rows
+    if member(r.row, "dataset_binding_sha256").is_null() {
+        if plan.owners.len() > 1 || plan.context { fail unbound() }
+        let data = legacy_dataset(r, mut sources, q.from_datasource, c.max_query_rows)?
+        return execute_rows(q, r.model, data, request_access(r), cap, r.end)?
+    }
+    let .Some(storage) = c.storage else { fail unbound() }
+    run_bound_query(r, mut sources, c, storage, q, plan, cap)?
+}
+
+priv fn run_bound_query(r: Request, mut sources: Sources, c: QueryConfig, storage: SnapshotOptions, q: QuerySpec, plan: Plan, cap: u64) -> Dataset needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let snapshots = bound_snapshots(r, mut sources, plan.owners)?
+    if snapshots.is_empty() { fail invalid() }
+    let first = snapshots[0].clone()
+    let single = snapshots.len() == 1 && !plan.context
+    let refused = unsupported()
+    if !(single && references_shadow(q, r.model, first.manifest.schema)) {
+        let work = Work {
+            tenant: r.tenant.clone(), model: r.model.to_owned(), principal: r.principal.clone(), roles: r.roles.clone(), plan: plan.clone(),
+            snapshots: snapshots.clone(), end: r.end,
+        }
+        let outcome = try execute_work(storage, move work)
+        match move outcome {
+            .Ok(data) => return data,
+            .Err(problem) => { refused = problem }
+        }
+    }
+    if refused.code != "UNSUPPORTED_QUERY" || compares_moments(plan) { fail refused }
+    if snapshots.len() > 1 && !plan.context && plan.blends.is_empty() { return execute_lookups(r, c, storage, plan, snapshots, cap)? }
+    if !r.model.rls_intents.is_empty() { fail insecure() }
+    if !single { fail refused }
+    if first.manifest.total_rows > c.max_query_rows { fail oversized(q.from_datasource, c.max_query_rows) }
+    affordable(first.manifest)?
+    let data = load_snapshot(storage, r.tenant, first.manifest, first.dataset_name, first.manifest_sha256, true, r.end)?
+    execute_rows(q, r.model, data, request_access(r), cap, r.end)?
+}
+
+priv fn bad_dataset() -> dv.service_core.ServiceError { material("Dataset has an invalid persisted materialization.") }
+
+priv fn legacy_dataset(r: Request, mut sources: Sources, owner: str, max: u64) -> Dataset needs { QueryReads, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    if sources.legacy is .Some(held) && held.name == owner { return held.clone() }
+    let row = QueryReads.query_dataset(r.tenant, r.version, owner, max)?
+    check_deadline(r.end)?
+    verify_version(r.row, row)?
+    match member(row, "status").as_str() ?? "" {
+        "missing" => fail not_materialized(),
+        "oversized" => fail oversized(owner, max),
+        "ready" => {}
+        _ => fail bad_dataset(),
+    }
+    let raw = member(row, "dataset")
+    let rows = member(raw, "rows")
+    if !member(raw, "name").is_str() || !member(raw, "columns").is_array() || !rows.is_array() { fail bad_dataset() }
+    if rows.len() > max { fail too_large("Persisted dataset exceeds the query input budget.") }
+    let data = decode_dataset(raw, owner) catch { _ => fail bad_dataset() }
+    sources.legacy = .Some(data.clone())
+    data
+}
+
+priv fn execute_lookups(r: Request, c: QueryConfig, storage: SnapshotOptions, plan: Plan, sources: Vec<PreparedSnapshot>, cap: u64) -> Dataset needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let max = c.max_query_rows
+    let rows: u64 = 0
+    for source in sources {
+        let m = source.manifest.clone()
+        if m.total_rows > max { fail too_large("Relationship input '${m.datasource}' exceeds max_query_rows ($max).") }
+        rows = rows.saturating_add(m.total_rows)
+        if rows > max { fail too_large("Relationship inputs exceed the combined max_query_rows budget.") }
+    }
+    let datasets = std.BTreeMap.new<str, Dataset>()
+    for source in sources {
+        check_deadline(r.end)?
+        let m = source.manifest.clone()
+        datasets.insert(m.datasource.clone(), load_snapshot(storage, r.tenant, m, m.datasource, source.manifest_sha256, true, r.end)?)
+    }
+    execute_related(plan.clone(), r.model, datasets, request_access(r), cap, r.end)?
+}

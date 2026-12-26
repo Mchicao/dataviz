@@ -1,0 +1,112 @@
+namespace dv.service_sources
+
+pub enum ColumnData {
+    Boolean { values: Vec<Option<bool>> }
+    Int64 { values: Vec<Option<i64>> }
+    Float64 { values: Vec<Option<f64>> }
+    Decimal { values: Vec<Option<dv.wide.Wide>> }
+    String { values: Vec<Option<str>> }
+    Date { values: Vec<Option<i32>> }
+    Timestamp { values: Vec<Option<i64>> }
+}
+
+pub fn ColumnData.kind(column: ColumnData) -> PhysicalType {
+    match column {
+        .Boolean { .. } => .Boolean,
+        .Int64 { .. } => .Int64,
+        .Float64 { .. } => .Float64,
+        .Decimal { .. } => .Decimal,
+        .String { .. } => .String,
+        .Date { .. } => .Date,
+        .Timestamp { .. } => .Timestamp,
+    }
+}
+
+pub fn ColumnData.len(column: ColumnData) -> u64 {
+    match column {
+        .Boolean { values } => values.len(),
+        .Int64 { values } => values.len(),
+        .Float64 { values } => values.len(),
+        .Decimal { values } => values.len(),
+        .String { values } => values.len(),
+        .Date { values } => values.len(),
+        .Timestamp { values } => values.len(),
+    }
+}
+
+pub fn ColumnData.is_null(column: ColumnData, row: u64) -> bool {
+    match column {
+        .Boolean { values } => values[row].is_none(),
+        .Int64 { values } => values[row].is_none(),
+        .Float64 { values } => values[row].is_none(),
+        .Decimal { values } => values[row].is_none(),
+        .String { values } => values[row].is_none(),
+        .Date { values } => values[row].is_none(),
+        .Timestamp { values } => values[row].is_none(),
+    }
+}
+
+pub struct Batch {
+    pub columns: Vec<ColumnData>
+    pub rows: u64
+}
+
+pub fn Batch.new(move columns: Vec<ColumnData>) -> Batch fails { dv.service_core.ServiceError } {
+    let rows: u64 = if columns.is_empty() { 0 } else { columns[0].len() }
+    for column in columns {
+        if column.len() != rows { fail dv.service_core.ServiceError.internal("all columns in a record batch must have the same length") }
+    }
+    Batch { columns, rows }
+}
+
+pub struct TypedTable {
+    pub name: str
+    pub schema: Vec<PhysicalField>
+    pub batches: Vec<Batch>
+    pub row_count: u64
+}
+
+pub fn TypedTable.from_batches(name: str, move schema: Vec<PhysicalField>, move batches: Vec<Batch>) -> TypedTable fails { dv.service_core.ServiceError } {
+    validate_schema_fields(schema)?
+    let row_count: u64 = 0
+    for batch in batches {
+        if batch.columns.len() != schema.len() { fail refused("RecordBatch column count does not match schema.") }
+        for i in 0..schema.len() {
+            if batch.columns[i].kind() != schema[i].physical_type {
+                fail refused("RecordBatch schema does not match declared physical schema.")
+            }
+        }
+        row_count += batch.rows
+    }
+    TypedTable { name: name.clone(), schema, batches, row_count }
+}
+
+pub fn TypedTable.column_names(table: TypedTable) -> Vec<str> { [field.name.clone() for field in table.schema] }
+
+priv fn rounded(bytes: u64) -> u64 { (bytes + 63) / 64 * 64 }
+
+priv fn text_memory(values: Vec<Option<str>>) -> u64 {
+    let bytes: u64 = 0
+    for value in values { if value is .Some(text) { bytes += text.len() } }
+    std.num.max(rounded(bytes), rounded(values.len() * 8)) + rounded((values.len() + 1) * 4)
+}
+
+priv fn column_memory(column: ColumnData) -> u64 {
+    let rows = column.len()
+    let values = match column {
+        .Boolean { .. } => rounded((rows + 7) / 8),
+        .Int64 { .. } | .Float64 { .. } | .Timestamp { .. } => rounded(rows * 8),
+        .Decimal { .. } => rounded(rows * 16),
+        .Date { .. } => rounded(rows * 4),
+        .String { values: texts } => text_memory(texts),
+    }
+    values + rounded((rows + 7) / 8)
+}
+
+pub fn TypedTable.memory_bytes(table: TypedTable) -> u64 {
+    let total: u64 = 0
+    for batch in table.batches {
+        for column in batch.columns { total += column_memory(column) }
+    }
+    total
+}

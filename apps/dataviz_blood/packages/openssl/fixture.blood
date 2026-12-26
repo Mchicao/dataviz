@@ -1,0 +1,45 @@
+namespace dv.openssl
+
+@derive(Copy)
+pub enum FixtureProtocol {
+    Tls11
+    Tls12
+    Tls13
+}
+
+priv fn fixture_identity(ctx: u64, chain: [u8], key: [u8]) needs { Sys } fails { Error } {
+    let input = new_buffer()?
+    defer { let _ = Sys.free_bio(input) }
+    feed(input, chain)?
+    let cert = Sys.pem_cert(input, 0, 0, 0)
+    if cert == 0 { fail Error {} }
+    defer Sys.free_cert(cert)
+    if Sys.use_cert(ctx, cert) != 1 { fail Error {} }
+    let secret = new_buffer()?
+    defer { let _ = Sys.free_bio(secret) }
+    let marker = "-----BEGIN PRIVATE KEY-----"
+    if key.len() < marker.len() || !key[..marker.len()].eq(marker) { fail Error {} }
+    feed(secret, key)?
+    let pkey = Sys.pem_key(secret, 0, 0, 0)
+    if pkey == 0 { fail Error {} }
+    defer Sys.free_key(pkey)
+    if Sys.use_key(ctx, pkey) != 1 || Sys.check_key(ctx) != 1 { fail Error {} }
+}
+
+pub fn fixture_server(chain: [u8], key: [u8], protocol: FixtureProtocol) -> Session needs { Sys } fails { Error } {
+    Sys.clear()
+    defer Sys.clear()
+    let method = Sys.server_method()
+    if method == 0 { fail Error {} }
+    let ctx = Sys.context(method)
+    if ctx == 0 { fail Error {} }
+    defer Sys.free_context(ctx)
+    let version: i64 = match protocol { .Tls11 => 0x0302, .Tls12 => TLS12, .Tls13 => TLS13 }
+    if Sys.control(ctx, MIN_VERSION, version, 0) != 1 || Sys.control(ctx, MAX_VERSION, version, 0) != 1 { fail Error {} }
+    fixture_identity(ctx, chain, key)?
+    let handle = Sys.create(ctx)
+    if handle == 0 { fail Error {} }
+    errdefer Sys.free(handle)
+    Sys.accept(handle)
+    buffers(handle, false)?
+}

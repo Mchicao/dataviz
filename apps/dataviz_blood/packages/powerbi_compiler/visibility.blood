@@ -1,0 +1,174 @@
+namespace dv.powerbi_compiler
+
+priv const AMBIGUOUS: str = "bookmark result depends on earlier bookmarks"
+
+priv struct Layout {
+    page_id: str
+    visuals: std.BTreeMap<str, std.json.Value>
+    groups: std.BTreeMap<str, ()>
+    varying: std.BTreeMap<str, ()>
+}
+
+priv struct BookmarkRequest {
+    trigger: (u64, u64)
+    page_id: str
+    flags: std.BTreeMap<str, bool>
+}
+
+priv struct Changes {
+    hidden: std.BTreeMap<str, bool>
+    ambiguous: bool
+}
+
+priv struct Toggles {
+    actions: std.BTreeMap<(u64, u64), Changes>
+    changing: std.BTreeMap<str, ()>
+    revealed: std.BTreeMap<str, ()>
+}
+
+priv struct ChainState {
+    known: bool
+    hidden: bool
+    kept_hidden: bool
+    open: bool
+}
+
+priv fn is_hidden(visual: std.json.Value) -> bool {
+    (at(visual, ["pbix_hidden"]).as_bool() ?? false) || (at(visual, ["isHidden"]).as_bool() ?? false)
+}
+
+priv fn authored_hidden(visual: std.json.Value, siblings: std.BTreeMap<str, std.json.Value>) -> bool {
+    let current = visual.clone()
+    for _ in 0..siblings.len() + 1 {
+        if is_hidden(current) { return true }
+        let .Some(parent) = siblings.get_cloned(at(current, ["parentGroupName"]).as_str() ?? "") else { return false }
+        current = parent
+    }
+    false
+}
+
+priv fn visual_actions(raw: std.json.Value) -> Vec<(u64, std.json.Value)> {
+    let out: Vec<(u64, std.json.Value)> = []
+    if at(raw, ["pbix_action"]).is_object() { out.push((0, at(raw, ["pbix_action"]))) }
+    let slot: u64 = 0
+    for action in items_of(at(raw, ["pbix_navigator"])) {
+        slot += 1
+        if action.is_object() { out.push((slot, action.clone())) }
+    }
+    out
+}
+
+priv fn bookmark_flags(action: std.json.Value) -> std.BTreeMap<str, bool> {
+    let out = std.BTreeMap.new<str, bool>()
+    for name in items_of(at(action, ["visibility", "shown"])) { if name.as_str() is .Some(found) { out.insert(found, false) } }
+    for name in items_of(at(action, ["visibility", "hidden"])) { if name.as_str() is .Some(found) { out.insert(found, true) } }
+    out
+}
+
+priv fn page_layout(request: Request, page_index: u64, mut requests: Vec<BookmarkRequest>) -> Layout {
+    let page_id = page_id_of(request.nodes[page_index])
+    let layout = Layout {
+        page_id: page_id.clone(), visuals: std.BTreeMap.new<str, std.json.Value>(), groups: std.BTreeMap.new<str, ()>(), varying: std.BTreeMap.new<str, ()>(),
+    }
+    for index in children_of(request, page_index, "visual") {
+        let native = request.nodes[index].visual_id.clone()
+        let raw = request.nodes[index].raw.clone()
+        layout.visuals.insert(native.clone(), raw.clone())
+        if request.nodes[index].visual_type == "visualGroup" { layout.groups.insert(native, ()) }
+        for (slot, action) in visual_actions(raw) {
+            if text_at(action, ["kind"]) != .Some("bookmark") || !at(action, ["reason"]).is_null() { continue }
+            let flags = bookmark_flags(action)
+            if !flags.is_empty() { requests.push(BookmarkRequest { trigger: (index, slot), page_id: text_at(action, ["target_page"]) ?? page_id, flags }) }
+        }
+    }
+    layout
+}
+
+priv fn mark_varying(mut layout: Layout, requests: Vec<BookmarkRequest>) {
+    for entry in requests {
+        if entry.page_id != layout.page_id { continue }
+        for name in entry.flags.keys_cloned() {
+            let .Some(visual) = layout.visuals.get_cloned(name) else { continue }
+            if entry.flags.get_cloned(name) != .Some(is_hidden(visual)) { layout.varying.insert(name.clone(), ()) }
+        }
+    }
+}
+
+priv fn chain_state(layout: Layout, native: str, flags: std.BTreeMap<str, bool>) -> ChainState {
+    let out = ChainState { known: false, hidden: false, kept_hidden: false, open: false }
+    let name = native.clone()
+    for _ in 0..layout.visuals.len() + 1 {
+        let .Some(visual) = layout.visuals.get_cloned(name) else { break }
+        if flags.get_cloned(name) is .Some(hidden) {
+            out.known = true
+            if hidden { out.hidden = true }
+        } else {
+            if is_hidden(visual) { out.kept_hidden = true }
+            if layout.varying.contains(name) { out.open = true }
+        }
+        name = at(visual, ["parentGroupName"]).as_str() ?? ""
+    }
+    out
+}
+
+priv fn bookmark_changes(layout: Layout, flags: std.BTreeMap<str, bool>, mut work: Work) -> Changes fails { Fail } {
+    let out = Changes { hidden: std.BTreeMap.new<str, bool>(), ambiguous: false }
+    for native in layout.visuals.keys_cloned() {
+        tick(mut work)?
+        if layout.groups.contains(native) { continue }
+        let state = chain_state(layout, native, flags)
+        if !state.known { continue }
+        if !state.hidden && state.open { return Changes { hidden: std.BTreeMap.new<str, bool>(), ambiguous: true } }
+        out.hidden.insert(native.clone(), state.hidden || state.kept_hidden)
+    }
+    out
+}
+
+priv fn read_toggles(request: Request, pages: Vec<u64>, mut work: Work) -> Toggles fails { Fail } {
+    let requests: Vec<BookmarkRequest> = []
+    let layouts = std.BTreeMap.new<str, Layout>()
+    for page_index in pages {
+        let layout = page_layout(request, page_index, mut requests)
+        layouts.insert(layout.page_id.clone(), layout)
+    }
+    let out = Toggles { actions: std.BTreeMap.new<(u64, u64), Changes>(), changing: std.BTreeMap.new<str, ()>(), revealed: std.BTreeMap.new<str, ()>() }
+    if requests.is_empty() { return out }
+    for page_id in layouts.keys_cloned() {
+        let .Some(layout) = layouts.get_cloned(page_id) else { continue }
+        mark_varying(mut layout, requests)
+        for entry in requests {
+            if entry.page_id != page_id { continue }
+            let changes = bookmark_changes(layout, entry.flags, mut work)?
+            let named = Changes { hidden: std.BTreeMap.new<str, bool>(), ambiguous: changes.ambiguous }
+            for native in changes.hidden.keys_cloned() {
+                let hidden = changes.hidden.get_cloned(native) ?? false
+                let name = "$page_id::$native"
+                named.hidden.insert(name.clone(), hidden)
+                let authored = authored_hidden(layout.visuals.get_cloned(native) ?? std.json.Value.Null, layout.visuals)
+                if hidden == authored { continue }
+                if authored { out.revealed.insert(name.clone(), ()) }
+                out.changing.insert(name, ())
+            }
+            out.actions.insert(entry.trigger, named)
+        }
+    }
+    out
+}
+
+priv fn bookmark_parameters(toggles: Toggles, trigger: (u64, u64), label: Option<str>) -> std.json.Value fails { Refusal } {
+    let out = members()
+    if label is .Some(found) { put_text(mut out, "label", found) }
+    let .Some(changes) = toggles.actions.get_cloned(trigger) else { return finish(move out) }
+    if changes.ambiguous { fail refused(AMBIGUOUS) }
+    let show: Vec<str> = []
+    let hide: Vec<str> = []
+    for name in changes.hidden.keys_cloned() {
+        if !toggles.changing.contains(name) { continue }
+        if changes.hidden.get_cloned(name) ?? false { hide.push(name.clone()) } else { show.push(name.clone()) }
+    }
+    if !show.is_empty() || !hide.is_empty() {
+        put(mut out, "show", text_list(show))
+        put(mut out, "hide", text_list(hide))
+    }
+    finish(move out)
+}

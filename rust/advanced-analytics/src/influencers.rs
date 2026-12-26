@@ -1,3 +1,5 @@
+mod continuous;
+
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
@@ -9,7 +11,7 @@ use crate::stats::{
 };
 
 const MAX_ROWS: usize = 50_000;
-const MAX_FACTORS: usize = 8;
+pub(super) const MAX_FACTORS: usize = 12;
 const MAX_PARAMETERS: usize = 256;
 const MAX_ITERATIONS: usize = 100;
 const DIVERGENCE: f64 = 30.0;
@@ -29,6 +31,7 @@ struct Cell {
 
 struct Problem {
     factors: Vec<String>,
+    numeric_factors: Vec<Value>,
     levels: Vec<Vec<Level>>,
     cells: Vec<Cell>,
     alpha: f64,
@@ -36,44 +39,21 @@ struct Problem {
     max_depth: usize,
 }
 
-fn parse(input: &Map<String, Value>) -> Result<Problem, &'static str> {
-    let fields = Fields::new(
-        input,
-        &[
-            "operation",
-            "factors",
-            "target",
-            "rows",
-            "alpha",
-            "min_group",
-            "max_depth",
-        ],
-    )?;
-    let factors = fields
-        .array("factors")?
-        .iter()
-        .map(|item| item.as_str().map(str::to_owned).ok_or("invalid_factors"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if factors.is_empty() || factors.len() > MAX_FACTORS {
-        return Err("invalid_factors");
-    }
-    let target = scalar_key(fields.required("target")?).ok_or("invalid_target")?;
-    let alpha = fields.number_or("alpha", 0.05)?;
-    let min_group = fields.number_or("min_group", 10.0)?;
-    let max_depth = fields.number_or("max_depth", 3.0)?;
-    if alpha <= 0.0 || alpha >= 0.5 || !(1.0..=1e9).contains(&min_group) {
-        return Err("invalid_threshold");
-    }
-    if !(1.0..=4.0).contains(&max_depth) || max_depth.fract() != 0.0 {
-        return Err("invalid_depth");
-    }
-    let rows = fields.array("rows")?;
+struct Observation<'a> {
+    members: &'a [Value],
+    count: f64,
+    measure: f64,
+}
+
+fn observations<'a>(
+    rows: &'a [Value],
+    factor_count: usize,
+    evaluate: impl Fn(&Value) -> Option<f64>,
+) -> Result<Vec<Observation<'a>>, &'static str> {
     if rows.len() > MAX_ROWS {
         return Err("too_many_rows");
     }
-    let mut index: Vec<HashMap<String, usize>> = vec![HashMap::new(); factors.len()];
-    let mut levels: Vec<Vec<Level>> = factors.iter().map(|_| Vec::new()).collect();
-    let mut cells: HashMap<Vec<usize>, Cell> = HashMap::new();
+    let mut observations = Vec::with_capacity(rows.len());
     for row in rows {
         let row = row.as_object().ok_or("invalid_row")?;
         if row.len() != 3 {
@@ -84,33 +64,222 @@ fn parse(input: &Map<String, Value>) -> Result<Problem, &'static str> {
             return Err("invalid_count");
         }
         let outcome = row.get("outcome").ok_or("invalid_row")?;
-        let outcome_key = scalar_key(outcome).ok_or("invalid_outcome")?;
+        let measure = if outcome.is_null() {
+            None
+        } else {
+            Some(evaluate(outcome).ok_or("invalid_outcome")?)
+        };
         let members = row
             .get("members")
             .and_then(Value::as_array)
             .ok_or("invalid_row")?;
-        if members.len() != factors.len() {
+        if members.len() != factor_count {
             return Err("invalid_members");
         }
-        if outcome.is_null() {
-            continue;
+        if let Some(measure) = measure.filter(|_| count > 0.0) {
+            observations.push(Observation {
+                members,
+                count,
+                measure,
+            });
         }
-        if count == 0.0 {
-            continue;
+    }
+    Ok(observations)
+}
+
+fn quartile_cuts(rows: &[Observation<'_>], factor: usize) -> Result<Vec<f64>, &'static str> {
+    let mut values = Vec::new();
+    for row in rows {
+        let member = &row.members[factor];
+        if !member.is_null() {
+            let value = finite_number(member).ok_or("invalid_numeric_member")?;
+            values.push((value, row.count));
         }
-        let hit = if outcome_key == target { count } else { 0.0 };
+    }
+    values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut total = 0.0;
+    for (_, count) in &mut values {
+        total += *count;
+        *count = total;
+    }
+    let mut cuts = Vec::new();
+    for quartile in 1..=3 {
+        let target = total * f64::from(quartile) / 4.0;
+        let closest = values
+            .windows(2)
+            .filter(|pair| pair[0].0 != pair[1].0)
+            .map(|pair| pair[0])
+            .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()));
+        if let Some((value, _)) = closest {
+            cuts.push(value);
+        }
+    }
+    cuts.dedup();
+    Ok(cuts)
+}
+
+fn interval(value: f64, cuts: &[f64]) -> Value {
+    let index = cuts.partition_point(|cut| value > *cut);
+    match (cuts[..index].last(), cuts.get(index)) {
+        (None, Some(high)) => json!(format!("≤ {high}")),
+        (Some(low), Some(high)) => json!(format!("({low}, {high}]")),
+        (Some(low), None) => json!(format!("> {low}")),
+        (None, None) => json!(value),
+    }
+}
+
+fn request_fields(input: &Map<String, Value>) -> Result<Fields<'_>, &'static str> {
+    Fields::new(
+        input,
+        &[
+            "operation",
+            "factors",
+            "numeric_factors",
+            "target",
+            "direction",
+            "rows",
+            "alpha",
+            "min_group",
+            "max_depth",
+        ],
+    )
+}
+
+pub(super) fn factor_names(fields: &Fields<'_>) -> Result<Vec<String>, &'static str> {
+    let names = fields.array("factors")?;
+    if names.is_empty() || names.len() > MAX_FACTORS {
+        return Err("invalid_factors");
+    }
+    let factors = names
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned).ok_or("invalid_factors"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if factors
+        .iter()
+        .enumerate()
+        .any(|(i, name)| name.trim().is_empty() || name.len() > 1024 || factors[..i].contains(name))
+    {
+        return Err("invalid_factors");
+    }
+    Ok(factors)
+}
+
+struct Thresholds {
+    alpha: f64,
+    min_group: f64,
+    max_depth: usize,
+}
+
+fn thresholds(fields: &Fields<'_>) -> Result<Thresholds, &'static str> {
+    let alpha = fields.number_or("alpha", 0.05)?;
+    let min_group = fields.number_or("min_group", 10.0)?;
+    let max_depth = fields.number_or("max_depth", 3.0)?;
+    if alpha <= 0.0 || alpha >= 0.5 || !(1.0..=1e9).contains(&min_group) {
+        return Err("invalid_threshold");
+    }
+    if !(1.0..=4.0).contains(&max_depth) || max_depth.fract() != 0.0 {
+        return Err("invalid_depth");
+    }
+    Ok(Thresholds {
+        alpha,
+        min_group,
+        max_depth: max_depth as usize,
+    })
+}
+
+struct Binning {
+    cuts: Vec<Option<Vec<f64>>>,
+    summary: Vec<Value>,
+}
+
+fn bin_factors(
+    fields: &Fields<'_>,
+    factors: &[String],
+    rows: &[Observation<'_>],
+) -> Result<Binning, &'static str> {
+    let mut bins = vec![None; factors.len()];
+    let mut summary = Vec::new();
+    if fields.optional("numeric_factors").is_some() {
+        for name in fields.array("numeric_factors")? {
+            let position = factors
+                .iter()
+                .position(|factor| name.as_str() == Some(factor.as_str()))
+                .ok_or("invalid_factors")?;
+            if bins[position].is_some() {
+                return Err("invalid_factors");
+            }
+            let cuts = quartile_cuts(rows, position)?;
+            summary.push(json!({
+                "factor": name, "method": "weighted_quartiles", "cut_points": cuts,
+            }));
+            bins[position] = Some(cuts);
+        }
+    }
+    Ok(Binning {
+        cuts: bins,
+        summary,
+    })
+}
+
+fn level_position<T>(
+    lookup: &mut HashMap<String, usize>,
+    levels: &mut Vec<T>,
+    cuts: Option<&[f64]>,
+    member: &Value,
+    create: impl FnOnce(String, Value) -> T,
+) -> Result<usize, &'static str> {
+    let grouped = cuts.and_then(|cuts| finite_number(member).map(|number| interval(number, cuts)));
+    let member = grouped.as_ref().unwrap_or(member);
+    let key = scalar_key(member).ok_or("invalid_member")?;
+    if let Some(&position) = lookup.get(&key) {
+        return Ok(position);
+    }
+    let position = levels.len();
+    if position >= MAX_PARAMETERS {
+        return Err("too_many_levels");
+    }
+    levels.push(create(key.clone(), member.clone()));
+    lookup.insert(key, position);
+    Ok(position)
+}
+
+fn parse(fields: &Fields<'_>) -> Result<Problem, &'static str> {
+    let factors = factor_names(fields)?;
+    let target = scalar_key(fields.required("target")?).ok_or("invalid_target")?;
+    let Thresholds {
+        alpha,
+        min_group,
+        max_depth,
+    } = thresholds(fields)?;
+    let rows = observations(fields.array("rows")?, factors.len(), |outcome| {
+        scalar_key(outcome).map(|key| if key == target { 1.0 } else { 0.0 })
+    })?;
+    let binning = bin_factors(fields, &factors, &rows)?;
+    let mut index: Vec<HashMap<String, usize>> = vec![HashMap::new(); factors.len()];
+    let mut levels: Vec<Vec<Level>> = factors.iter().map(|_| Vec::new()).collect();
+    let mut cells: HashMap<Vec<usize>, Cell> = HashMap::new();
+    for Observation {
+        members,
+        count,
+        measure,
+    } in rows
+    {
+        let hit = count * measure;
         let mut key = Vec::with_capacity(members.len());
-        for ((member, lookup), list) in members.iter().zip(&mut index).zip(&mut levels) {
-            let member_key = scalar_key(member).ok_or("invalid_member")?;
-            let position = *lookup.entry(member_key.clone()).or_insert_with(|| {
-                list.push(Level {
-                    key: member_key,
-                    value: member.clone(),
+        for (factor, member) in members.iter().enumerate() {
+            let list = &mut levels[factor];
+            let position = level_position(
+                &mut index[factor],
+                list,
+                binning.cuts[factor].as_deref(),
+                member,
+                |key, value| Level {
+                    key,
+                    value,
                     n: 0.0,
                     hits: 0.0,
-                });
-                list.len() - 1
-            });
+                },
+            )?;
             list[position].n += count;
             list[position].hits += hit;
             key.push(position);
@@ -155,11 +324,12 @@ fn parse(input: &Map<String, Value>) -> Result<Problem, &'static str> {
     cells.sort_by(|a, b| a.levels.cmp(&b.levels));
     Ok(Problem {
         factors,
+        numeric_factors: binning.summary,
         levels,
         cells,
         alpha,
         min_group,
-        max_depth: max_depth as usize,
+        max_depth,
     })
 }
 
@@ -684,7 +854,11 @@ fn segments(problem: &Problem, totals: (f64, f64)) -> Vec<Value> {
 }
 
 pub fn run(input: &Map<String, Value>) -> Result<Value, &'static str> {
-    let problem = parse(input)?;
+    let fields = request_fields(input)?;
+    if let Some(direction) = fields.optional("direction") {
+        return continuous::run(&fields, direction);
+    }
+    let problem = parse(&fields)?;
     let totals = problem
         .cells
         .iter()
@@ -715,6 +889,13 @@ pub fn run(input: &Map<String, Value>) -> Result<Value, &'static str> {
         })
     });
     let usable = model.as_ref().filter(|fit| fit.converged);
+    let constant_factors = problem
+        .factors
+        .iter()
+        .zip(&problem.levels)
+        .filter(|(_, levels)| levels.len() == 1)
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
     Ok(json!({
         "total": totals.0,
         "hits": totals.1,
@@ -722,6 +903,8 @@ pub fn run(input: &Map<String, Value>) -> Result<Value, &'static str> {
         "alpha": problem.alpha,
         "min_group": problem.min_group,
         "model": model_summary,
+        "numeric_factors": problem.numeric_factors,
+        "constant_factors": constant_factors,
         "influencers": influencers(&problem, &design, &separated, usable, totals),
         "segments": segments(&problem, totals),
     }))

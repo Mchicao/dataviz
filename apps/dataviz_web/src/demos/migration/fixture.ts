@@ -4,7 +4,7 @@ import type { Localized, MigrationEvidence, MigrationExample, MigrationShowcaseA
 
 const label = (en: string, es = en): Localized => ({ en, es });
 
-export const SYNTHETIC_ORDERS = [
+const SYNTHETIC_ORDERS = [
   { region: 'North', category: 'Equipment', sales: 18400, orders: 92 },
   { region: 'North', category: 'Supplies', sales: 12600, orders: 126 },
   { region: 'North', category: 'Services', sales: 9000, orders: 30 },

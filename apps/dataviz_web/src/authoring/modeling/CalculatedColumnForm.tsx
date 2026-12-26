@@ -10,6 +10,7 @@ import {
   preflightModelOperations,
   retypeCalculatedColumns,
 } from './expression';
+import { tr } from '../../uiText';
 
 export interface CalculatedColumnDraft {
   editing: { entity: string; name: string } | null;
@@ -28,13 +29,13 @@ export interface CalculatedColumnFormProps {
 const UNADDRESSABLE_NAME = /[.[\]{}]/;
 
 function newColumnNameProblem(model: SemanticModel, entity: Entity, name: string): string | null {
-  if (!name) {return 'Escribe un nombre de columna.';}
-  if (UNADDRESSABLE_NAME.test(name)) {return 'El nombre no puede contener ".", "[", "]", "{" ni "}".';}
+  if (!name) {return tr('Escribe un nombre de columna.', 'Enter a column name.');}
+  if (UNADDRESSABLE_NAME.test(name)) {return tr('El nombre no puede contener ".", "[", "]", "{" ni "}".', 'The name cannot contain ".", "[", "]", "{" or "}".');}
   if (entity.fields.some((field) => field.name === name)) {
-    return `El campo "${name}" ya existe en "${entity.name}".`;
+    return tr(`El campo "${name}" ya existe en "${entity.name}".`, `The field "${name}" already exists in "${entity.name}".`);
   }
   const clash = model.entities.find((other) => other.fields.some((field) => field.name === name && field.expression));
-  return clash ? `Ya existe una columna calculada "${name}" en "${clash.name}".` : null;
+  return clash ? tr(`Ya existe una columna calculada "${name}" en "${clash.name}".`, `A calculated column "${name}" already exists in "${clash.name}".`) : null;
 }
 
 export const CalculatedColumnForm: React.FC<CalculatedColumnFormProps> = ({
@@ -109,7 +110,7 @@ export const CalculatedColumnForm: React.FC<CalculatedColumnFormProps> = ({
   const submit = () => {
     if (!onApplyOperations) {return;}
     if (!entity) {
-      setError('Elige una tabla.');
+      setError(tr('Elige una tabla.', 'Choose a table.'));
       return;
     }
     const trimmedName = editingField ? editingField.name : name.trim();
@@ -136,20 +137,20 @@ export const CalculatedColumnForm: React.FC<CalculatedColumnFormProps> = ({
       return;
     }
     submitted.current = { base: model, draft: latestDraft.current, entity: entity.name, name: trimmedName, printed };
-    onApplyOperations(ops, `${editingField ? 'Actualizar' : 'Crear'} columna calculada ${entity.name}.${trimmedName}`);
+    onApplyOperations(ops, tr(`${editingField ? 'Actualizar' : 'Crear'} columna calculada ${entity.name}.${trimmedName}`, `${editingField ? 'Update' : 'Create'} calculated column ${entity.name}.${trimmedName}`));
   };
 
   const creating = editingField === null;
   return (
     <section className="dv-property-section">
-      <div className="dv-section-heading"><h2>Columnas calculadas</h2><span>{columns.length}</span></div>
+      <div className="dv-section-heading"><h2>{tr('Columnas calculadas', 'Calculated columns')}</h2><span>{columns.length}</span></div>
       {canApply ? (
         <div className="dv-compact-form">
           {model.entities.length > 1 && (
             <label>
-              Tabla de la columna
+              {tr('Tabla de la columna', 'Column table')}
               <select
-                aria-label="Tabla de la columna"
+                aria-label={tr('Tabla de la columna', 'Column table')}
                 disabled={!creating}
                 onChange={(e) => setEntityName(e.target.value)}
                 value={entityName}
@@ -159,61 +160,61 @@ export const CalculatedColumnForm: React.FC<CalculatedColumnFormProps> = ({
             </label>
           )}
           <label>
-            Nombre de columna
+            {tr('Nombre de columna', 'Column name')}
             <input
-              aria-label="Nombre de columna calculada"
+              aria-label={tr('Nombre de columna calculada', 'Calculated column name')}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Margen"
+              placeholder={tr('Margen', 'Margin')}
               readOnly={!creating}
               value={name}
             />
           </label>
           <label>
-            Fórmula fila a fila
+            {tr('Fórmula fila a fila', 'Row-by-row formula')}
             <input
-              aria-label="Fórmula de columna calculada"
+              aria-label={tr('Fórmula de columna calculada', 'Calculated column formula')}
               onChange={(e) => setFormula(e.target.value)}
               placeholder="IF([Sales] = 0, NULL, [Profit] / [Sales])"
               value={formula}
             />
           </label>
           <details>
-            <summary>Sintaxis de columnas calculadas</summary>
+            <summary>{tr('Sintaxis de columnas calculadas', 'Calculated column syntax')}</summary>
             <ul>
-              <li>Se evalúa en cada fila: campos de la misma tabla [campo], parámetros @Nombre, literales y NULL.</li>
-              <li>Operadores + − × ÷, ||, comparaciones, AND, OR, NOT e IF(condición, valor, alternativa).</li>
-              <li>Sin agregaciones, métricas, NOW() ni TODAY(); para agregar usa una métrica sobre la columna.</li>
-              <li>Renombrar o eliminar columnas aún no está disponible.</li>
+              <li>{tr('Se evalúa en cada fila: campos de la misma tabla [campo], parámetros @Nombre, literales y NULL.', 'Evaluated for each row: fields of the same table [field], parameters @Name, literals and NULL.')}</li>
+              <li>{tr('Operadores + − × ÷, ||, comparaciones, AND, OR, NOT e IF(condición, valor, alternativa).', 'Operators + − × ÷, ||, comparisons, AND, OR, NOT and IF(condition, value, alternative).')}</li>
+              <li>{tr('Sin agregaciones, métricas, NOW() ni TODAY(); para agregar usa una métrica sobre la columna.', 'No aggregations, metrics, NOW() or TODAY(); to aggregate, use a metric over the column.')}</li>
+              <li>{tr('Renombrar o eliminar columnas aún no está disponible.', 'Renaming or deleting columns is not available yet.')}</li>
             </ul>
           </details>
           {error && <p className="dv-proposal-error" role="alert">{error}</p>}
           <button disabled={creating && !name.trim()} onClick={submit} type="button">
-            {creating ? 'Crear columna' : 'Guardar columna'}
+            {creating ? tr('Crear columna', 'Create column') : tr('Guardar columna', 'Save column')}
           </button>
-          {!creating && <button onClick={resetForm} type="button">Cancelar</button>}
+          {!creating && <button onClick={resetForm} type="button">{tr('Cancelar', 'Cancel')}</button>}
         </div>
       ) : (
-        <p className="dv-list-empty">Esta vista no puede crear ni editar columnas calculadas.</p>
+        <p className="dv-list-empty">{tr('Esta vista no puede crear ni editar columnas calculadas.', 'This view cannot create or edit calculated columns.')}</p>
       )}
       <ul className="dv-model-list">
-        {columns.length === 0 && <li className="dv-list-empty">No hay columnas calculadas.</li>}
+        {columns.length === 0 && <li className="dv-list-empty">{tr('No hay columnas calculadas.', 'No calculated columns.')}</li>}
         {columns.map(({ entity: owner, field }) => {
           const editable = isEditableRowFormula(field.expression, owner);
           return (
             <li key={`${owner}.${field.name}`}>
               <span>
                 <strong>{owner}.{field.name}</strong>
-                <small>{formulaText(field.expression).text}{editable ? '' : ' · solo lectura'}</small>
+                <small>{formulaText(field.expression).text}{editable ? '' : tr(' · solo lectura', ' · read only')}</small>
               </span>
               <div className="dv-proposal-actions">
                 <button
-                  aria-label={`Editar columna ${owner}.${field.name}`}
+                  aria-label={tr(`Editar columna ${owner}.${field.name}`, `Edit column ${owner}.${field.name}`)}
                   disabled={!canApply || !editable}
                   onClick={() => startEdit(owner, field)}
-                  title={editable ? undefined : 'Expresión importada fuera del subconjunto fila a fila; se conserva sin cambios'}
+                  title={editable ? undefined : tr('Expresión importada fuera del subconjunto fila a fila; se conserva sin cambios', 'Imported expression outside the row-by-row subset; it is kept unchanged')}
                   type="button"
                 >
-                  Editar
+                  {tr('Editar', 'Edit')}
                 </button>
               </div>
             </li>

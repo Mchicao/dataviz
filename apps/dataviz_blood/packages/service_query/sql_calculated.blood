@@ -1,0 +1,175 @@
+namespace dv.service_query
+
+priv const MARKS: str = " !\"#$$%&()*,./:;?@[\\]^_`{|}~+<=>"
+priv const ACCENTED: str = "áàâéèêíìîóòôúùûñçü"
+priv const PLAIN: str = "aaaeeeiiiooouuuncu"
+priv const LONG_RELABEL: u64 = 16
+priv const SEPARATOR: str = "\u{1f}"
+
+priv fn fixed_text(sql: Sql, e: Expression, x: str) -> str fails { dv.service_core.ServiceError } {
+    let digits = whole_within(e, 1, 0, 14)?
+    let factor = whole_within(e, 2, 1, 100)?
+    if factor != 1 && factor != 100 { fail unsupported() }
+    let kind = first_kind(sql, e)
+    let amount = if kind is .Some(.Float64) {
+        shortened("v")
+    } else if kind is .Some(.Int64) | .Some(.Decimal) {
+        "CAST(v AS DECIMAL(38,15))"
+    } else {
+        fail unsupported()
+    }
+    "list_extract(list_transform([$x],lambda v: CASE WHEN v IS NOT NULL THEN CAST(CAST(round($amount*$factor,$digits) AS DECIMAL(38,$digits)) AS VARCHAR) END),1)"
+}
+
+priv fn collated(mut b: Bindings, x: str) -> (str, str) fails { dv.service_core.ServiceError } {
+    let ranks = ""
+    for i in 1..MARKS.len() + 1 { ranks.push(std.text.from_utf8_lossy([i.to_u8()])) }
+    let given = bind(mut b, .String("$ACCENTED$MARKS-'"))?
+    let plain = bind(mut b, .String("$PLAIN$ranks"))?
+    let begin = "CASE WHEN regexp_full_match(lower($x),'[ -~$ACCENTED]*') THEN translate("
+    let text = "lower($x)"
+    let last = "replace(replace(replace(lower($x),'ñ','n'||chr(127)),'ç','c'||chr(127)),'ü','y')"
+    ("$begin$text,$given,$plain) END", "$begin$last,$given,$plain) END")
+}
+
+priv fn rounded(sql: Sql, e: Expression, x: str, count: u64) -> str fails { dv.service_core.ServiceError } {
+    let digits: i64 = if count == 1 { 0 } else { whole_within(e, 1, -15, 15)? }
+    let kind = first_kind(sql, e)
+    if kind is .Some(.Int64) && digits >= 0 { return x.clone() }
+    if kind is .Some(.Float64) { return "round_even($x,$digits)" }
+    fail unsupported()
+}
+
+priv fn rounded_away(sql: Sql, e: Expression, x: str) -> str fails { dv.service_core.ServiceError } {
+    let digits = whole_within(e, 1, -9, 14)?
+    let kind = first_kind(sql, e)
+    if !(kind is .Some(.Float64)) {
+        return if kind is .Some(.Int64) && digits >= 0 { x.clone() } else { "round($x,$digits)" }
+    }
+    let settled = if digits < 0 { "round(v,$digits)" } else { "v" }
+    let bound = 14 - std.num.max(digits, 0)
+    "list_extract(list_transform([$x],lambda v: CASE WHEN v IS NULL THEN NULL WHEN abs(v)>=1e15 THEN $settled WHEN abs(v)>=1e$bound THEN round(v,$digits) WHEN round(v,$digits)=CAST(round(${shortened("v")},$digits) AS DOUBLE) THEN round(v,$digits) ELSE error('Rounding a binary number on an ambiguous tie') END),1)"
+}
+
+priv fn is_listed(e: Expression, args: [str]) -> str {
+    let tests: Vec<str> = []
+    let known: Vec<str> = []
+    let blank = false
+    for i in 1..args.len() {
+        if e.children[i].value.is_null() { blank = true } else { known.push(args[i].clone()) }
+    }
+    if blank { tests.push("(${args[0]}) IS NULL") }
+    if !known.is_empty() { tests.push("coalesce((${args[0]}) IN (${joined(known, ",")}),FALSE)") }
+    if tests.is_empty() { "FALSE" } else { "(${joined(tests, " OR ")})" }
+}
+
+priv fn relabel_lists(sql: Sql, mut b: Bindings, e: Expression) -> Option<(str, str)> fails { dv.service_core.ServiceError } {
+    if e.kind != "func" || e.name != "relabel" || e.children.len() < 1 + 2 * LONG_RELABEL || !is_text(sql, e.children[0]) { return .None }
+    let lists: [std.bytes.Bytes; 2] = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    for n in 0..(e.children.len() - 1) / 2 * 2 {
+        let item: view Expression = e.children[n + 1]
+        if item.kind != "literal" || !is_text(sql, item) { return .None }
+        let .Some(text) = item.value.as_str() else { return .None }
+        if text.contains(SEPARATOR) { return .None }
+        if n > 1 { lists[n % 2].push_str(SEPARATOR) }
+        lists[n % 2].push_str(text)
+    }
+    let keys = bind(mut b, .String(std.text.from_utf8_lossy(lists[0].view_of())))?
+    let labels = bind(mut b, .String(std.text.from_utf8_lossy(lists[1].view_of())))?
+    .Some(("string_split($keys,chr(31))", "string_split($labels,chr(31))"))
+}
+
+priv fn relabeled(x: str, lists: (str, str)) -> str { "coalesce(list_extract(${lists.1},list_position(${lists.0},$x)),$x)" }
+
+priv fn relabel(e: Expression, args: [str]) -> str fails { dv.service_core.ServiceError } {
+    let x = args[0]
+    if args.len() == 1 { return x.clone() }
+    for i in 1..e.children.len() {
+        if !e.children[i].value.is_str() { fail unsupported() }
+    }
+    let out = "CASE $x"
+    let at: u64 = 1
+    while at + 1 < args.len() {
+        out.push(" WHEN ${args[at]} THEN ${args[at + 1]}")
+        at += 2
+    }
+    out.push(" ELSE $x END")
+    out
+}
+
+priv fn date_add(sql: Sql, e: Expression, x: str, n: str) -> str fails { dv.service_core.ServiceError } {
+    let date = is_kind(sql, e.children[0], .Date)
+    let .Some(unit) = words_at(e, 1) else { fail unsupported() }
+    let span = match unit {
+        "days" => "to_days(CAST($n AS INTEGER))",
+        "months" => "to_months(CAST($n AS INTEGER))",
+        "weeks" => "to_days(CAST(7*($n) AS INTEGER))",
+        "hours" => "to_hours($n)",
+        "minutes" => "to_minutes($n)",
+        "seconds" => "to_seconds($n)",
+        _ => fail unsupported(),
+    }
+    if date {
+        if !(unit is "days" | "months" | "weeks") { fail unsupported() }
+        return "CAST($x + $span AS DATE)"
+    }
+    if !is_kind(sql, e.children[0], .Timestamp) { fail unsupported() }
+    "($x + $span)"
+}
+
+priv fn split_part(e: Expression, args: [str]) -> str fails { dv.service_core.ServiceError } {
+    let .Some(n) = whole_at(e, 2) else { fail unsupported() }
+    if n <= 0 { return "CAST(NULL AS VARCHAR)" }
+    if n > 1000 { fail unsupported() }
+    "string_split(${args[0]},${args[1]})[$n]"
+}
+
+priv fn all_text(sql: Sql, items: [Expression]) -> bool {
+    for item in items {
+        if !is_text(sql, item) { return false }
+    }
+    true
+}
+
+priv fn calculated(sql: Sql, e: Expression, args: [str]) -> str fails { dv.service_core.ServiceError } {
+    let n = args.len()
+    if n == 0 { fail unsupported() }
+    let x = args[0]
+    let first = e.children[0]
+    match e.name {
+        "cast" => if n == 1 { return x.clone() },
+        "lower" | "upper" => if n == 1 && is_text(sql, first) { return mapped_text(x, e.name)? },
+        "trim" => if n == 1 && is_text(sql, first) { return trimmed(x) },
+        "length" => if n == 1 && is_text(sql, first) { return "length($x)" },
+        "contains" => if n == 2 && all_text(sql, e.children) { return "coalesce(contains($x,${args[1]}),FALSE)" },
+        "split" => if n == 3 && is_text(sql, first) && !(words_at(e, 1) ?? "").is_empty() { return split_part(e, args)? },
+        "regexp_replace" => {
+            if n == 3 && is_text(sql, first) && words_at(e, 1).is_some() && words_at(e, 2).is_some() {
+                return "regexp_replace($x,${args[1]},${args[2]},'g')"
+            }
+        }
+        "regexp_extract" => {
+            if n >= 2 && is_text(sql, first) && words_at(e, 1).is_some() {
+                let group: i64 = if n == 2 { 1 } else { whole_within(e, 2, 0, 9)? }
+                return "CASE WHEN regexp_matches($x,${args[1]}) THEN regexp_extract($x,${args[1]},$group) END"
+            }
+        }
+        "abs" => if n == 1 && is_number(sql, first) { return "abs($x)" },
+        "floor" | "ceil" => if n == 1 && is_number(sql, first) { return "CAST(${e.name}($x) AS BIGINT)" },
+        "round" => {
+            if e.op != "away" && is_number(sql, first) { return rounded(sql, e, x, n)? }
+            if e.op == "away" && n == 2 && is_number(sql, first) { return rounded_away(sql, e, x)? }
+        }
+        "is_listed" => return is_listed(e, args),
+        "relabel" => if is_text(sql, first) { return relabel(e, args)? },
+        "date_add" => if n == 3 && is_kind(sql, e.children[2], .Int64) { return date_add(sql, e, x, args[2])? },
+        "substring" => {
+            if n == 3 && is_text(sql, first) && is_kind(sql, e.children[1], .Int64)
+                && ((whole_at(e, 2) ?? -1) >= 0 || (e.op == "counted" && is_kind(sql, e.children[2], .Int64))) {
+                return "substr($x,greatest(${args[1]},0)+1,greatest(${args[2]}+least(${args[1]},0),0))"
+            }
+        }
+        _ => {}
+    }
+    fail unsupported()
+}

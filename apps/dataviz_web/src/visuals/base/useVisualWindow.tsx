@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { InterpretedVisual } from '../../runtime/types';
 import { columnForRef } from './data';
+import { tr } from '../../uiText';
 import type { VisualWindow } from './types';
 
 export function useVisualWindow(first: InterpretedVisual, paging?: VisualWindow) {
@@ -52,8 +53,8 @@ export function useVisualWindow(first: InterpretedVisual, paging?: VisualWindow)
     }
   };
   const footer = more && <div role="status" style={{ paddingBlock: '0.35rem' }}>
-    {state === 'loading' ? 'Cargando filas…' : <button type="button" onClick={() => {void next();}}>
-      {state === 'error' ? 'Reintentar carga de filas' : 'Cargar más filas'}
+    {state === 'loading' ? tr('Cargando filas…', 'Loading rows…') : <button type="button" onClick={() => {void next();}}>
+      {state === 'error' ? tr('Reintentar carga de filas', 'Retry loading rows') : tr('Cargar más filas', 'Load more rows')}
     </button>}
   </div>;
   return { footer, onScroll, visual };

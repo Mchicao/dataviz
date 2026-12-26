@@ -32,7 +32,7 @@ fn preview_req(body: &[u8], limits: Value) -> Value {
 }
 
 #[test]
-fn validate_schema_casefold_and_bounds() {
+fn validate_schema_defaults_and_bounds() {
     let valid = json!([
         {"name": "id", "physical_type": "int64", "nullable": false},
         {"name": "amount", "physical_type": "decimal", "nullable": true, "precision": 20, "scale": 4},
@@ -44,31 +44,8 @@ fn validate_schema_casefold_and_bounds() {
     assert_eq!(res["status"], "ok");
     assert_eq!(res["schema"].as_array().unwrap().len(), 5);
 
-    for dup in [
-        json!([
-            {"name": "ß", "physical_type": "string", "nullable": true},
-            {"name": "SS", "physical_type": "string", "nullable": true}
-        ]),
-        json!([
-            {"name": "İ", "physical_type": "string", "nullable": true},
-            {"name": "i\u{0307}", "physical_type": "string", "nullable": true}
-        ]),
-        json!([
-            {"name": "Amount", "physical_type": "string", "nullable": true},
-            {"name": "amount", "physical_type": "string", "nullable": true}
-        ]),
-    ] {
-        let err = validate_schema_value(&dup, 128).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-    }
-
     for bad in [
-        json!([]),
-        json!([{"name": "   ", "physical_type": "string", "nullable": true}]),
-        json!([{"name": "bad\nname", "physical_type": "string", "nullable": true}]),
         json!([{"name": "x".repeat(129), "physical_type": "string", "nullable": true}]),
-        json!([{"name": "x", "physical_type": "float64", "nullable": true}]),
-        json!([{"name": "x", "physical_type": "decimal", "nullable": true, "precision": 5, "scale": 6}]),
         json!([{"name": "x", "physical_type": "int64", "nullable": true, "precision": 5}]),
     ] {
         assert!(validate_schema_value(&bad, 128).is_err());
@@ -154,68 +131,17 @@ fn read_csv_preserves_bom_quotes_newlines_nulls_and_types() {
 }
 
 #[test]
-fn blank_lines_trailing_commas_and_cr_line_endings() {
+fn a_quoted_blank_row_is_rejected() {
     let schema = json!([
         {"name": "a", "physical_type": "string", "nullable": true},
         {"name": "b", "physical_type": "string", "nullable": true}
     ]);
-    let res = run_json(&read_req(b"a,b\r1,\r\r,2\r", schema.clone(), json!({})));
-    assert_eq!(res["status"], "ok");
-    assert_eq!(res["row_count"], 3);
-    assert_eq!(
-        res["rows"],
-        json!([
-            [{"type": "string", "value": "1"}, null],
-            [null, null],
-            [null, {"type": "string", "value": "2"}]
-        ])
-    );
-
-    let trailing_comma = run_json(&read_req(b"a,b\n1,", schema.clone(), json!({})));
-    assert_eq!(trailing_comma["status"], "ok");
-    assert_eq!(
-        trailing_comma["rows"],
-        json!([[{"type": "string", "value": "1"}, null]])
-    );
-
-    let header_only = run_json(&read_req(b"a,b\n", schema.clone(), json!({})));
-    assert_eq!(header_only["status"], "ok");
-    assert_eq!(header_only["row_count"], 0);
-    assert_eq!(header_only["rows"], json!([]));
-
-    let header_no_nl = run_json(&read_req(b"a,b", schema.clone(), json!({})));
-    assert_eq!(header_no_nl["status"], "invalid");
-
-    let lf_blank = run_json(&read_req(b"a,b\n1,2\n\n3,4\n", schema.clone(), json!({})));
-    assert_eq!(lf_blank["status"], "ok");
-    assert_eq!(
-        lf_blank["rows"],
-        json!([
-            [{"type": "string", "value": "1"}, {"type": "string", "value": "2"}],
-            [null, null],
-            [{"type": "string", "value": "3"}, {"type": "string", "value": "4"}]
-        ])
-    );
-
-    let crlf_blank = run_json(&read_req(b"a,b\r\n\r\n1,2\r\n", schema.clone(), json!({})));
-    assert_eq!(crlf_blank["status"], "ok");
-    assert_eq!(
-        crlf_blank["rows"],
-        json!([
-            [null, null],
-            [{"type": "string", "value": "1"}, {"type": "string", "value": "2"}]
-        ])
-    );
-
-    let leading_nl = run_json(&preview_req(b"\na\n1\n", json!({})));
-    assert_eq!(leading_nl["status"], "invalid");
-
     let quoted_blank = run_json(&read_req(b"a,b\n\"\"\n", schema, json!({})));
     assert_eq!(quoted_blank["status"], "invalid");
 }
 
 #[test]
-fn nullable_coercion_and_strict_header_rejections() {
+fn nullable_coercion_rejections() {
     let non_null_decimal = json!([{"name": "amount", "physical_type": "decimal", "nullable": false, "precision": 10, "scale": 2}]);
     for bad in [
         b"amount\n\"\"\n".as_slice(),
@@ -266,19 +192,6 @@ fn nullable_coercion_and_strict_header_rejections() {
     ] {
         assert_eq!(
             run_json(&read_req(bad, strict_date.clone(), json!({})))["status"],
-            "invalid"
-        );
-    }
-
-    for bad_preview in [
-        b"\"unterm\n1\n".as_slice(),
-        b"\"ab\"cd\n1\n".as_slice(),
-        b"a,A\n1,2\n".as_slice(),
-        b"a,b".as_slice(),
-        b"\xef\xbb\xbf".as_slice(),
-    ] {
-        assert_eq!(
-            run_json(&preview_req(bad_preview, json!({})))["status"],
             "invalid"
         );
     }

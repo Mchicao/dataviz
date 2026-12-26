@@ -1,0 +1,221 @@
+namespace dv.dax_parser.dax_lowering
+
+priv fn compiled(request: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let answer = compile_request(request) ?? std.bytes.Bytes.from_vec(std.bytes.of_str("{}"))
+    std.json.Value.parse(answer.to_str() ?? "")?.get("results")?
+}
+
+priv fn quoted(text: str) -> str { json_text(text).encode() }
+
+priv fn lowered(text: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let source = quoted(text)
+    compiled("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"Result\",\"text\":$source}],\"measures\":[\"Total\",\"Result\"],\"fields\":[[\"Sales\",\"Amount\"],[\"Sales\",\"Cost\"],[\"Sales\",\"Kind\"],[\"Calendar\",\"Day\"]]}")?.at(0)?
+}
+
+priv fn typed(text: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    let source = quoted(text)
+    compiled("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"Result\",\"text\":$source}],\"measures\":[\"Total\",\"Result\"],\"fields\":[[\"Sales\",\"Amount\",\"decimal\"],[\"Sales\",\"Units\",\"integer\"],[\"Sales\",\"Kind\",\"string\"],[\"Calendar\",\"Day\",\"date\"],[\"Calendar\",\"Month\",\"string\"],[\"Product\",\"Color\",\"string\"],[\"Product\",\"Size\",\"integer\"]]}")?.at(0)?
+}
+
+priv fn part_text(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn branch(value: std.json.Value, index: u64) -> std.json.Value fails { std.NotFound } {
+    value.get("children")?.at(index)?
+}
+
+priv fn branch_count(value: std.json.Value) -> u64 fails { std.NotFound } { value.get("children")?.len() }
+
+priv fn tree_size(value: std.json.Value) -> u64 fails { std.NotFound } {
+    let size: u64 = 1
+    for index in 0..branch_count(value)? { size += tree_size(branch(value, index)?)? }
+    size
+}
+
+priv fn shown(value: std.json.Value) -> str fails { std.NotFound } {
+    let name = part_text(value, "name")
+    let entity = part_text(value, "entity")
+    let op = part_text(value, "op")
+    let head = match part_text(value, "kind") {
+        "literal" => {
+            let found = value.get("value")?
+            return if found.is_null() { "blank" } else { found.encode() }
+        },
+        "field_ref" => return "$entity[$name]",
+        "measure_ref" => return "[$name]",
+        "conditional" => "if",
+        "binary" => op,
+        "unary" => op,
+        "modify" => "$name${if entity == "" { "" } else { "@$entity" }}${if op == "" { "" } else { "/$op" }}",
+        _ => name,
+    }
+    let args: Vec<str> = []
+    for index in 0..branch_count(value)? { args.push(shown(branch(value, index)?)?) }
+    "$head(${std.text.join(args, ", ")})"
+}
+
+priv fn check(text: str, expected: str) fails { std.json.Bad, std.NotFound } {
+    assert shown(typed(text)?)? == expected
+}
+
+priv fn opaque(text: str) fails { std.json.Bad, std.NotFound } { assert typed(text)?.is_null() }
+
+test "unusable or repeated names never reject the other measures" {
+    let results = compiled(r##"{"protocol":"dataviz.dax_context.v1","expressions":[{"entity":"Sales","name":"Good","text":"CALCULATE([Total], Sales[Kind] = \"a\")"},{"entity":"Sales","name":"Bad","text":"CALCULATE([Twice], Sales[Kind] = \"a\")"}],"measures":["Total","Good","Bad","Twice","TWICE"," "],"fields":[["Sales","Kind"],["Sales"," "]]}"##)?
+    assert results.at(0)?.is_object()
+    assert results.at(1)?.is_null()
+}
+
+test "lists and negations narrow the current rows" {
+    for text in [
+        "CALCULATE([Total], FILTER(Sales, Sales[Kind] IN {\"a\", \"b\"}))",
+        "CALCULATE([Total], FILTER(Sales, NOT(Sales[Kind] IN {\"a\", \"b\"})))",
+        "CALCULATE([Total], FILTER(Sales, NOT Sales[Kind] IN {\"a\"}))",
+        "CALCULATE([Total], KEEPFILTERS(Sales[Kind] = \"a\"))",
+    ] {
+        let result = lowered(text)?
+        assert part_text(result, "name") == "add_filter"
+        assert part_text(result, "entity") == "Sales"
+        assert part_text(branch(result, 0)?, "kind") == "measure_ref"
+    }
+    let replaced = lowered("CALCULATE([Total], Sales[Kind] IN {\"a\", \"b\", \"c\"})")?
+    assert part_text(replaced, "name") == "replace_filter"
+    assert part_text(branch(replaced, 1)?, "op") == "or"
+    assert lowered("CALCULATE([Total], FILTER(Sales, Sales[Kind] IN {}))")?.is_null()
+    assert lowered("CALCULATE([Total], FILTER(Sales, [Total] > 3))")?.is_null()
+}
+
+test "values computed outside the filter keep their context" {
+    let result = lowered("VAR last = MAX(Sales[Amount]) VAR top = CALCULATE([Total], FILTER(Sales, Sales[Amount] = last)) RETURN top")?
+    assert part_text(result, "name") == "add_filter"
+    assert part_text(branch(branch(result, 1)?, 1)?, "name") == "max"
+    let running = lowered("CALCULATE([Total], FILTER(ALL(Calendar), Calendar[Day] <= MAX(Calendar[Day])))")?
+    assert part_text(running, "name") == "reset_filter"
+    assert part_text(running, "entity") == "Calendar"
+    let column = lowered("CALCULATE([Total], FILTER(ALL(Calendar[Day]), Calendar[Day] <= MAX(Calendar[Day])))")?
+    assert part_text(column, "name") == "replace_filter"
+    assert part_text(lowered("CALCULATE([Total], ALL(Sales))")?, "name") == "remove_filter"
+}
+
+test "blank tests and averages over values keep their context" {
+    for text in ["CALCULATE(COUNTROWS(Sales), ISBLANK(Sales[Kind]))", "CALCULATE(COUNTROWS(Sales), NOT ISBLANK(Sales[Kind]))"] {
+        assert part_text(lowered(text)?, "name") == "replace_filter"
+    }
+    let average = lowered("AVERAGEX(VALUES(Sales[Kind]), VAR one = [Total] RETURN IF(one = 0, BLANK(), one))")?
+    assert part_text(average, "name") == "avg_values"
+    assert part_text(branch(average, 1)?, "name") == "Kind"
+    assert part_text(lowered("VAR whole = [Total] RETURN CALCULATE(whole, Sales[Kind] = \"a\")")?, "kind") == "measure_ref"
+}
+
+test "switches and distinct counts have exact shapes" {
+    let result = lowered("SWITCH(SELECTEDVALUE(Sales[Kind]), \"a\", \"x\", \"b\", \"y\", \"z\")")?
+    assert part_text(result, "kind") == "conditional"
+    assert part_text(branch(branch(result, 2)?, 2)?, "value") == "z"
+    assert part_text(lowered("DISTINCTCOUNT(Sales[Kind])")?, "kind") == "conditional"
+    let product = lowered("SUMX(Sales, Sales[Amount] * Sales[Cost])")?
+    assert part_text(product, "kind") == "agg"
+    assert part_text(branch(product, 0)?, "op") == "mul"
+    assert lowered("SWITCH(SELECTEDVALUE(Sales[Kind]), \"a\", 1, \"b\", \"y\")")?.is_null()
+}
+
+test "comparisons treat blanks as the zero of their type" {
+    check("IF([Total] = BLANK(), 1, 2)", "if(eq(coalesce([Total], 0), 0), 1, 2)")?
+    check("SUM(Sales[Units]) > 3", "gt(coalesce(sum(Sales[Units]), 0), 3)")?
+    check("3 < SUM(Sales[Units])", "gt(coalesce(sum(Sales[Units]), 0), 3)")?
+    check("ISBLANK([Total])", "eq([Total], blank)")?
+    check("[Total] == 0", "eq([Total], 0)")?
+    check("CALCULATE([Total], Sales[Amount] < 3)", "replace_filter([Total], lt(coalesce(Sales[Amount], 0), 3))")?
+    check("CALCULATE([Total], Sales[Amount] > 3)", "replace_filter([Total], gt(Sales[Amount], 3))")?
+    check("CALCULATE([Total], Sales[Kind] <> \"\")", "replace_filter([Total], ne(coalesce(Sales[Kind], \"\"), \"\"))")?
+    opaque("CALCULATE([Total], Sales[Kind] < \"b\")")?
+    assert part_text(branch(typed("SUM(Sales[Amount])")?, 0)?, "data_type") == "unknown"
+}
+
+priv fn sum_size(count: u64) -> u64 fails { std.json.Bad, std.NotFound } {
+    let terms: Vec<str> = []
+    for unit in 1..count + 1 { terms.push("CALCULATE([Total], Sales[Units] = $unit)") }
+    tree_size(typed(std.text.join(terms, " + "))?)?
+}
+
+test "long sums grow linearly and stay blank only when every term is" {
+    check("SUM(Sales[Amount]) + SUM(Sales[Units])", "if(eq(coalesce(sum(Sales[Amount]), sum(Sales[Units])), blank), blank, add(coalesce(sum(Sales[Amount]), 0), coalesce(sum(Sales[Units]), 0)))")?
+    check("SUM(Sales[Amount]) + SUM(Sales[Units]) - 1", "sub(add(coalesce(sum(Sales[Amount]), 0), coalesce(sum(Sales[Units]), 0)), 1)")?
+    check("DIVIDE([Total], SUM(Sales[Units]), 0)", "if(eq(coalesce(sum(Sales[Units]), 0), 0), 0, div([Total], sum(Sales[Units])))")?
+    assert sum_size(34)? - sum_size(17)? == sum_size(51)? - sum_size(34)?
+}
+
+test "text and number functions keep exact results" {
+    check("\"Units: \" & SUM(Sales[Units])", "concat(\"Units: \", coalesce(to_string(to_integer(sum(Sales[Units]))), \"\"))")?
+    check("\"\" & LEFT(SELECTEDVALUE(Sales[Kind]), 2)", "concat(\"\", coalesce(substring(to_string(selected_value(Sales[Kind], blank)), 0, 2), \"\"))")?
+    check("SUBSTITUTE(\"a b\", \" \", \"-\")", "regexp_replace(to_string(\"a b\"), \" \", \"-\")")?
+    check("INT(SUM(Sales[Units]))", "sum(Sales[Units])")?
+    check("TRUNC(SUM(Sales[Amount]))", "to_integer(sum(Sales[Amount]))")?
+    check("INT([Total])", "if(lt([Total], to_integer([Total])), sub(to_integer([Total]), 1), to_integer([Total]))")?
+    check("VALUE(MID(\"2.7\", 1, 3))", "to_integer(substring(to_string(\"2.7\"), 0, 3))")?
+    check("ABS([Total])", "if(lt([Total], 0), neg([Total]), [Total])")?
+    check("ROUND([Total], 0)", "if(lt([Total], 0), neg(multiple_round(neg([Total]), 1)), multiple_round([Total], 1))")?
+    check("FORMAT(SUM(Sales[Units]), \"0.00\")", "coalesce(concat(to_string(to_integer(sum(Sales[Units]))), \".00\"), \"\")")?
+    check("COALESCE([Total], 0)", "coalesce([Total], 0)")?
+    check("LEFT(SELECTEDVALUE(Sales[Kind]), 2)", "if(eq(to_string(selected_value(Sales[Kind], blank)), blank), unavailable(blank), substring(to_string(selected_value(Sales[Kind], blank)), 0, 2))")?
+    check("FORMAT([Total], \"0.00\")", "coalesce(fixed_text([Total], 2, 1), \"\")")?
+    check("FORMAT([Total], \"0.0%\")", "coalesce(concat(fixed_text([Total], 1, 100), \"%\"), \"\")")?
+    opaque("\"x\" & [Total]")?
+    opaque("UPPER(\"a\")")?
+}
+
+test "date functions follow the calendar" {
+    check("MAX(Calendar[Day]) - 1", "if(eq(max(Calendar[Day]), blank), \"1899-12-29\", date_add(max(Calendar[Day]), \"days\", -1))")?
+    check("DATE(2023, 14, 1)", "\"2024-02-01\"")?
+    check("DATEVALUE(\"12/31/2099\")", "\"2099-12-31\"")?
+    check("DATEVALUE(\"31/12/2099\")", "\"2099-12-31\"")?
+    check("DATEVALUE(\"2024-02-01\")", "\"2024-02-01\"")?
+    opaque("DATEVALUE(\"02/01/2024\")")?
+    opaque("DATEVALUE(\"2024-02-30\")")?
+    check("EOMONTH(DATE(2024, 1, 15), 1)", "date_add(date_add(date_trunc(\"2024-01-15\", \"month\"), \"months\", 2), \"days\", -1)")?
+    check("YEAR(TODAY())", "year(today())")?
+    check("FORMAT(TODAY(), \"dd/MM/yyyy\")", "coalesce(concat(concat(concat(concat(if(lt(day(today()), 10), concat(\"0\", to_string(day(today()))), to_string(day(today()))), \"/\"), if(lt(month(today()), 10), concat(\"0\", to_string(month(today()))), to_string(month(today())))), \"/\"), to_string(year(today()))), \"\")")?
+    check("DATEDIFF(DATE(2024, 1, 1), TODAY(), DAY)", "date_diff(date_trunc(\"2024-01-01\", \"day\"), date_trunc(today(), \"day\"))")?
+    check("FORMAT(TODAY(), \"yyyy-M\")", "coalesce(concat(concat(to_string(year(today())), \"-\"), to_string(month(today()))), \"\")")?
+    check("DATEDIFF(MIN(Calendar[Day]), TODAY(), DAY)", "if(eq(min(Calendar[Day]), blank), unavailable(blank), date_diff(date_trunc(min(Calendar[Day]), \"day\"), date_trunc(today(), \"day\")))")?
+    check("DATEDIFF(DATE(MAX(Sales[Units]), MAX(Product[Size]), 1), TODAY(), DAY)", "date_diff(date_trunc(date_add(date_add(\"1900-01-01\", \"months\", to_integer(sub(add(mul(if(lt(coalesce(max(Sales[Units]), 0), 1900), unavailable(blank), coalesce(max(Sales[Units]), 0)), 12), coalesce(max(Product[Size]), 0)), 22801))), \"days\", to_integer(sub(1, 1))), \"day\"), date_trunc(today(), \"day\"))")?
+    opaque("FORMAT(TODAY(), \"MMM\")")?
+}
+
+test "variables and mixed filters keep the context they were read in" {
+    check("/* a */ VAR t = [Total] -- b\nRETURN // c\nCALCULATE(DIVIDE([Total], t), Sales[Kind] = \"a\")", "div(replace_filter([Total], eq(Sales[Kind], \"a\")), [Total])")?
+    check("VAR k = SELECTEDVALUE(Sales[Kind]) RETURN CALCULATE([Total], Sales[Kind] = k)", "replace_filter([Total], eq(coalesce(Sales[Kind], \"\"), coalesce(selected_value(Sales[Kind], blank), \"\")))")?
+    check("CALCULATE([Total], Sales[Kind] = \"a\" || Sales[Units] > 3)", "replace_filter([Total], or(eq(Sales[Kind], \"a\"), gt(Sales[Units], 3)))")?
+    check("CALCULATE([Total], ALL(Calendar), KEEPFILTERS(Sales[Kind] = \"a\"), Product[Color] = \"red\", KEEPFILTERS(Sales[Units] > 3))", "remove_filter@Calendar(replace_filter(add_filter@Sales(add_filter@Sales([Total], eq(Sales[Kind], \"a\")), gt(Sales[Units], 3)), eq(Product[Color], \"red\")))")?
+    check("CALCULATE([Total], ALL(Calendar), Calendar[Day] <= MAX(Calendar[Day]))", "reset_filter@Calendar([Total], le(coalesce(Calendar[Day], \"1899-12-30\"), coalesce(max(Calendar[Day]), \"1899-12-30\")))")?
+    check("CALCULATE([Total], ALLSELECTED(Sales[Kind]))", "restore_filter([Total], Sales[Kind])")?
+    check("VAR a\u{f1}o = 1 RETURN a\u{f1}o + 1", "add(1, 1)")?
+    opaque("CALCULATE([Total], Sales[Kind] = \"a\", Sales[Kind] = \"b\")")?
+    opaque("CALCULATE([Total], Sales[Kind] = \"a\" || Product[Color] = \"b\")")?
+    opaque("CALCULATE([Total], FILTER(ALLSELECTED(Sales), Sales[Units] > 1), Product[Color] = \"b\")")?
+    opaque("VAR t = [Total] RETURN SUMX(Sales, Sales[Units] * t)")?
+}
+
+test "date periods reset the calendar" {
+    check("CALCULATE([Total], PREVIOUSMONTH(Calendar[Day]))", "reset_filter@Calendar/calendar([Total], and(ge(Calendar[Day], date_add(date_trunc(min(Calendar[Day]), \"month\"), \"months\", -1)), lt(Calendar[Day], date_trunc(min(Calendar[Day]), \"month\"))))")?
+    check("TOTALMTD([Total], Calendar[Day])", "reset_filter@Calendar/calendar([Total], and(ge(Calendar[Day], date_trunc(max(Calendar[Day]), \"month\")), lt(Calendar[Day], date_add(date_trunc(max(Calendar[Day]), \"day\"), \"days\", 1))))")?
+    check("TOTALYTD([Total], Calendar[Day])", "year_to_date([Total], Calendar[Day])")?
+    opaque("CALCULATE([Total], DATESYTD(Calendar[Month]))")?
+    opaque("CALCULATE([Total], DATEADD(Calendar[Day], [Total], MONTH))")?
+    opaque("CALCULATE([Total], DATESYTD(Calendar[Day], \"06-30\"))")?
+    opaque("CALCULATE([Total], DATESYTD(Calendar[Day]), ALL())")?
+    for (filter, shape) in [
+        ("SAMEPERIODLASTYEAR(Calendar[Day])", "shifted"),
+        ("DATEADD(Calendar[Day], -1, MONTH)", "shifted"),
+        ("DATEADD(Calendar[Day], -7, DAY)", "contiguous"),
+        ("PARALLELPERIOD(Calendar[Day], -1, QUARTER)", "contiguous"),
+        ("DATESYTD(Calendar[Day]), ALL(Calendar)", "calendar"),
+    ] {
+        let result = typed("CALCULATE([Total], $filter)")?
+        assert part_text(result, "op") == shape
+        assert part_text(branch(result, 0)?, "kind") == "measure_ref"
+    }
+    let other = typed("CALCULATE([Total], DATESYTD(Calendar[Day]), ALL(Product), Sales[Units] = 1)")?
+    assert shown(branch(other, 0)?)? == "remove_filter@Product/aside(replace_filter([Total], eq(Sales[Units], 1)))"
+}

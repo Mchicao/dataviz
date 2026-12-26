@@ -1,0 +1,85 @@
+namespace dv.dataviz_tools
+
+priv fn blank_under(expression: std.json.Value, empty_sets: std.BTreeMap<str, bool>) -> bool {
+    match text_or(expression, "kind", "") {
+        "literal" => nothing(expression, "value"),
+        "set_membership" => text_of(expression, "name") is .Some(name) && empty_sets.contains(name),
+        "conditional" => {
+            let children = member(expression, "children")
+            let yes = children.at(1) ?? std.json.Value.Null
+            let no = children.at(2) ?? std.json.Value.Null
+            children.len() == 3 && children.is_array() && blank_under(yes, empty_sets) && blank_under(no, empty_sets)
+        }
+        _ => false,
+    }
+}
+
+priv fn holds_empty_string(expression: std.json.Value) -> bool {
+    if !expression.is_object() { return false }
+    if text_is(expression, "kind", "literal") && text_is(expression, "value", "") { return true }
+    for child in items_of(member(expression, "children")) {
+        if holds_empty_string(child) { return true }
+    }
+    false
+}
+
+priv fn typed_fields(model: std.json.Value, kind: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for entity in items_of(member(model, "entities")) {
+        for field in items_of(member(entity, "fields")) {
+            if text_is(field, "data_type", kind) && !text_or(field, "name", "").is_empty() { out.push(field.clone()) }
+        }
+    }
+    out
+}
+
+pub fn blank_boolean_fields(model: std.json.Value) -> Vec<str> {
+    let empty_sets = std.BTreeMap.new<str, bool>()
+    for parameter in items_of(member(model, "parameters")) {
+        let held = member(parameter, "default_value")
+        let name = text_or(parameter, "name", "")
+        if held.is_array() && held.len() == 0 && !name.is_empty() { empty_sets.insert(name, true) }
+    }
+    let fields = std.BTreeMap.new<str, bool>()
+    for field in typed_fields(model, "boolean") {
+        if blank_under(member(field, "expression"), empty_sets) { fields.insert(text_or(field, "name", ""), true) }
+    }
+    fields.keys_cloned()
+}
+
+pub fn blank_string_fields(model: std.json.Value) -> Vec<str> {
+    let fields = std.BTreeMap.new<str, bool>()
+    for field in typed_fields(model, "string") {
+        if holds_empty_string(member(field, "expression")) { fields.insert(text_or(field, "name", ""), true) }
+    }
+    fields.keys_cloned()
+}
+
+pub fn visual_surrogates(visual: std.json.Value, surrogates: std.BTreeMap<str, Surrogate>) -> std.json.Value {
+    let out = std.json.object().finish()
+    let query = member(visual, "query")
+    let default_entity = text_or(query, "from_datasource", "")
+    for expression in items_of(member(query, "group_by")) {
+        if !text_is(expression, "kind", "field_ref") { continue }
+        let name = text_or(expression, "name", "")
+        let entity = text_or(expression, "entity", "")
+        if entity.is_empty() { entity = default_entity.clone() }
+        if name.is_empty() { continue }
+        if surrogates.get_view(pair_key(entity, name)) is .Some(found) { out = with_member(out, name, text(found.column)) }
+    }
+    out
+}
+
+pub fn measure_columns(result: std.json.Value) -> Vec<str> { [key.clone() for key in keys_of(result) if key.starts_with("measure:")] }
+
+pub fn expected_measure(visual: std.json.Value, result: std.json.Value) -> Option<str> {
+    let role = text_or(member(visual, "data_roles"), "value", "")
+    if role.starts_with("measure:") { return .Some(role[8..].clone()) }
+    for selection in items_of(member(member(visual, "query"), "select")) {
+        let expression = member(selection, "expression")
+        let name = text_or(expression, "name", "")
+        if text_is(expression, "kind", "measure_ref") && !name.is_empty() { return .Some(name) }
+    }
+    let columns = measure_columns(result)
+    if columns.len() == 1 { .Some(columns[0][8..].clone()) } else { .None }
+}

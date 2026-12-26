@@ -1,0 +1,121 @@
+namespace dv.dataviz_server
+
+priv layer FixedDns(addresses: str): dv.service_connectors.DnsResolver {
+    fn resolve(host: str, port: u16) -> Vec<std.sys.IpAddr> fails { dv.service_connectors.LookupFailed } {
+        let out: Vec<std.sys.IpAddr> = []
+        for part in addresses.split(",") {
+            let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse_bytes(part)
+            if parsed is .Some(address) { out.push(address) }
+        }
+        out
+    }
+}
+
+priv fn database_server(host: str) -> dv.store_platform.SourceServer {
+    dv.store_platform.SourceServer { connector: .Postgres, host: host.clone(), port: 5432, database: "shop", username: "" }
+}
+
+priv fn reached(allowed: str, plaintext: str, addresses: str, host: str) -> str {
+    provide { FixedDns(addresses) } {
+        match (try SourceNetwork.new(allowed, plaintext).endpoint(database_server(host))) {
+            .Ok(endpoint) => if endpoint.encrypted { "encrypted" } else { "plain" },
+            .Err(problem) => problem.code.clone(),
+        }
+    }
+}
+
+test "private addresses need an operator decision" {
+    assert reached("", "", "8.8.8.8", "db.test") == "encrypted"
+    let private: Vec<str> = ["10.0.0.4", "8.8.8.8,127.0.0.1", "169.254.169.254", "::1"]
+    for addresses in private { assert reached("other.test", "db.test", addresses, "db.test") == "EXTERNAL_SOURCE_PRIVATE_ADDRESS" }
+    assert reached("", "", "8.8.8.8", "127.0.0.1") == "EXTERNAL_SOURCE_PRIVATE_ADDRESS"
+    assert reached("", "", "", "db.test") == "EXTERNAL_SOURCE_UNREACHABLE"
+    assert reached("DB.test, x", "", "10.0.0.4", "db.test") == "encrypted"
+    assert reached("db.test", "db.test", "10.0.0.4", "db.test") == "plain"
+    assert reached("", "db.test", "8.8.8.8", "db.test") == "encrypted"
+}
+
+test "addresses outside public unicast are refused" {
+    let refused: Vec<str> = ["224.0.0.1", "192.0.0.9", "ff02::1", "::ffff:8.8.8.8", "::ffff:224.0.0.1", "64:ff9b::1"]
+    for address in refused {
+        assert reached("", "", address, "db.test") == "EXTERNAL_SOURCE_PRIVATE_ADDRESS"
+        assert reached("", "", "8.8.8.8", address) == "EXTERNAL_SOURCE_PRIVATE_ADDRESS"
+    }
+    assert reached("db.test", "", "224.0.0.1", "db.test") == "encrypted"
+}
+
+test "a password is bound to its project and server" {
+    let scope = secret_scope("p", "postgres://a:1/b")
+    assert scope != secret_scope("q", "postgres://a:1/b") && scope != secret_scope("p", "postgres://a:1/c")
+    assert secret_scope("p\",\"q", "r") != secret_scope("p", "q\",\"r") && scope.len() <= 200
+}
+
+test "a refused step names its position" {
+    assert invalid_step_detail("Unknown column (step_index=2): 'units'").encode() == "{\"error\":\"Unknown column\",\"step_index\":2,\"message\":\": 'units'\"}"
+    assert invalid_step_detail("Plain").encode() == "{\"error\":\"Plain\"}"
+    assert invalid_step_detail("Open (step_index=2").encode() == "{\"error\":\"Open (step_index=2\"}"
+    assert invalid_step_detail("Odd (step_index=x) y").encode() == "{\"error\":\"Odd (step_index=x) y\"}"
+}
+
+test "schedule requests are checked field by field" {
+    let minimal = schedule_params("p", json("{\"profile_id\":\"sales\",\"interval_seconds\":300}")?)?
+    assert minimal.enabled && minimal.max_attempts == 3 && minimal.missed_run_policy == .Coalesce && minimal.next_due_at.is_none()
+    let full = schedule_params("p", json("{\"profile_id\":\"sales\",\"interval_seconds\":300,\"next_due_at\":\"2026-01-01T00:00:00Z\",\"enabled\":false,\"missed_run_policy\":\"skip\",\"max_attempts\":1}")?)?
+    assert !full.enabled && full.max_attempts == 1 && full.missed_run_policy == .Skip && full.next_due_at.is_some()
+    let refused: Vec<(str, str)> = [
+        ("[]", "Expected a JSON object."), ("{\"interval_seconds\":300}", "Invalid profile_id."), ("{\"profile_id\":\"s\"}", "Invalid interval_seconds."),
+        ("{\"profile_id\":\"s\",\"interval_seconds\":300,\"next_due_at\":\"soon\"}", "Invalid next_due_at."),
+        ("{\"profile_id\":\"s\",\"interval_seconds\":300,\"enabled\":1}", "Invalid enabled."),
+        ("{\"profile_id\":\"s\",\"interval_seconds\":300,\"missed_run_policy\":\"later\"}", "Invalid missed_run_policy."),
+    ]
+    for (payload, said) in refused { assert refusal(try schedule_params("p", json(payload)?)).ends_with(said) }
+}
+
+priv const CATALOG: str = "{\"sources\":[{\"tenant_id\":\"t\",\"project_id\":\"p\",\"profile_id\":\"sales\",\"label\":\"Sales\",\"allowed_principals\":[\"one#owner\"],\"config\":{\"host\":\"db.test\",\"port\":5432,\"database\":\"shop\",\"username\":\"reader\",\"credential_ref\":{\"value\":\"shop/reader\"},\"connect_timeout_seconds\":5,\"sslmode\":\"verify-full\"},\"schema_name\":\"public\",\"table_name\":\"sales\",\"projection\":[{\"name\":\"id\",\"physical_type\":\"int64\",\"nullable\":false}],\"max_rows\":10,\"max_bytes\":4096,\"max_seconds\":5}]}"
+
+priv fn mounted(content: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/secrets/shop")?
+    std.sys.Fs.write("/sources.json", std.slice.to_vec(std.bytes.of_str(content)))?
+    match (try SourceCatalog.load("/sources.json", "/secrets")) {
+        .Ok(catalog) => if catalog.authorities is .Some(trusted) { trusted.clone() } else { "accepted" },
+        .Err(problem) => problem.reason.clone(),
+    }
+}
+
+test "a source catalog is read whole or refused" {
+    provide { std.sys.MemFs } {
+        assert (try SourceCatalog.load("/missing.json", "/secrets")) is .Err(problem) && problem.reason == "DATAVIZ_POSTGRES_SOURCES_FILE could not be read"
+        assert mounted(CATALOG)? == "accepted"
+        std.sys.Fs.write("/secrets/ca.pem", std.slice.to_vec("trusted"))?
+        assert mounted(CATALOG)? == "trusted"
+        let changes: Vec<(str, str)> = [
+            ("\"port\":5432", "\"port\":70000"), ("\"port\":5432", "\"port\":-1"), ("\"nullable\":false", "\"nullable\":0"), ("int64", "integer"),
+            ("\"label\":\"Sales\",", ""), ("\"verify-full\"", "true"), ("}]}", "}],\"more\":1}"), ("[\"one#owner\"]", "\"one#owner\""),
+        ]
+        for (before, after) in changes {
+            assert CATALOG.contains(before)
+            assert mounted(CATALOG.replace(before, after))? == "DATAVIZ_POSTGRES_SOURCES_FILE is not a valid source catalog"
+        }
+        assert mounted(CATALOG.replace("verify-full", "disable"))?.starts_with("DATAVIZ_POSTGRES_SOURCES_FILE: ")
+    }
+}
+
+priv fn mounted_secret(reference: str) -> str needs { std.sys.Fs } {
+    provide { MountedSecrets.Folder("/secrets") } {
+        match (try dv.service_sources.SecretResolver.resolve(dv.service_sources.CredentialRef { value: reference.clone() })) {
+            .Ok(found) => found,
+            .Err(problem) => "refused ${problem.status}",
+        }
+    }
+}
+
+test "mounted secrets lose their line ending and stay in their folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/secrets/shop")?
+        std.sys.Fs.write("/secrets/shop/reader", std.slice.to_vec(" pass word \r\n\n"))?
+        std.sys.Fs.write("/outside", std.slice.to_vec("outside"))?
+        assert mounted_secret("shop/reader") == " pass word "
+        assert mounted_secret("shop/missing") == "refused 500"
+        assert mounted_secret("../outside") == "refused 400" && mounted_secret("shop/../../outside") == "refused 400" && mounted_secret(".hidden") == "refused 400"
+    }
+}

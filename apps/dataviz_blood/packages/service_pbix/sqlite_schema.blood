@@ -1,0 +1,409 @@
+namespace dv.service_pbix
+
+priv const MAX_SQL_COLUMNS: u64 = 2000
+
+pub struct SchemaRow {
+    kind: Vec<u8>
+    name: Vec<u8>
+    table: Vec<u8>
+    root: Option<u64>
+    sql: Vec<u8>
+}
+
+pub struct SchemaTable {
+    name: Vec<u8>
+    root: u64
+    columns: Vec<Vec<u8>>
+    without_rowid: bool
+    keyed: bool
+    implied: u64
+    keys: std.BTreeSet<Vec<u8>>
+    index_roots: Vec<u64>
+}
+
+pub struct SqliteSchema {
+    tables: Vec<SchemaTable>
+    names: std.BTreeMap<Vec<u8>, u64>
+    index_names: std.BTreeSet<Vec<u8>>
+}
+
+pub struct TableDraft {
+    columns: Vec<Vec<u8>>
+    integer: Vec<bool>
+    seen: std.BTreeSet<Vec<u8>>
+    primary: bool
+    autoincrement: bool
+    known_types: bool
+    keyed: bool
+    implied: u64
+    keys: std.BTreeSet<Vec<u8>>
+}
+
+priv fn folded(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len)
+    for i in 0..text.len { out.push(std.text.ascii_lower(text[i])) }
+    out
+}
+
+pub fn TableDraft.new() -> TableDraft {
+    TableDraft {
+        columns: [], integer: [], seen: std.BTreeSet.new<Vec<u8>>(), primary: false, autoincrement: false, known_types: true, keyed: false, implied: 0,
+        keys: std.BTreeSet.new<Vec<u8>>(),
+    }
+}
+
+pub fn TableDraft.add_key(mut draft: TableDraft, names: Vec<Vec<u8>>) {
+    let key: Vec<u8> = []
+    for name in names {
+        key.push_bytes(name.view_of())
+        key.push(0)
+    }
+    if draft.keys.insert(key) { draft.implied += 1 }
+}
+
+pub fn TableDraft.set_primary(mut draft: TableDraft, names: Vec<Vec<u8>>, descending: bool, autoincrement: bool) fails { PbixModelError } {
+    if draft.primary { fail sql_error() }
+    draft.primary = true
+    let alias = false
+    if names.len() == 1 && !descending {
+        for i in 0..draft.columns.len() {
+            if draft.columns[i] == names[0] { alias = draft.integer[i] }
+        }
+    }
+    if alias {
+        draft.keyed = true
+        draft.autoincrement = autoincrement
+        return
+    }
+    if autoincrement { fail sql_error() }
+    draft.add_key(names)
+}
+
+priv fn conflict_clause(mut sql: SqlReader) fails { PbixModelError } {
+    if !sql.take_word("ON") { return }
+    sql.expect_word("CONFLICT")?
+    for word in ["ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"] {
+        if sql.take_word(word) { return }
+    }
+    fail sql_error()
+}
+
+priv fn deferral_clause(mut sql: SqlReader) fails { PbixModelError } {
+    sql.expect_word("DEFERRABLE")?
+    if sql.take_word("INITIALLY") && !sql.take_word("DEFERRED") && !sql.take_word("IMMEDIATE") { fail sql_error() }
+}
+
+priv fn collate_clause(mut sql: SqlReader) fails { PbixModelError } {
+    if !sql.at_type_word() { fail sql_error() }
+    sql.next()
+}
+
+priv fn plain_names(mut sql: SqlReader) -> u64 fails { PbixModelError } {
+    sql.expect_mark('(')?
+    let count: u64 = 0
+    loop {
+        let _ = sql.name()?
+        count += 1
+        if sql.take_word("COLLATE") { collate_clause(mut sql)? }
+        if !sql.take_word("ASC") { let _ = sql.take_word("DESC") }
+        if !sql.take_mark(',') { break }
+    }
+    sql.expect_mark(')')?
+    count
+}
+
+priv fn reference_clause(mut sql: SqlReader, columns: u64) fails { PbixModelError } {
+    let _ = sql.name()?
+    if sql.is_mark('(') && plain_names(mut sql)? != columns { fail sql_error() }
+    loop {
+        if sql.take_word("MATCH") {
+            let _ = sql.name()?
+        } else if sql.take_word("ON") {
+            if !sql.take_word("INSERT") && !sql.take_word("DELETE") && !sql.take_word("UPDATE") { fail sql_error() }
+            if sql.take_word("SET") {
+                if !sql.take_word("NULL") && !sql.take_word("DEFAULT") { fail sql_error() }
+            } else if sql.take_word("NO") {
+                sql.expect_word("ACTION")?
+            } else if !sql.take_word("CASCADE") && !sql.take_word("RESTRICT") {
+                fail sql_error()
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn default_clause(mut sql: SqlReader) fails { PbixModelError } {
+    if sql.is_mark('(') { return sql.skip_group()? }
+    let signed = sql.take_mark('+') || sql.take_mark('-')
+    let literal = sql.token.kind == .Number || sql.token.kind == .Text || sql.token.kind == .Other || sql.is_word("NULL")
+    let named = !signed && (sql.at_type_word() || sql.is_word("INDEXED"))
+    let moment = sql.is_word("CURRENT_DATE") || sql.is_word("CURRENT_TIME") || sql.is_word("CURRENT_TIMESTAMP")
+    if !literal && !named && !moment { fail sql_error() }
+    sql.next()
+}
+
+priv fn sort_order(mut sql: SqlReader) -> bool {
+    if sql.take_word("ASC") { return false }
+    sql.take_word("DESC")
+}
+
+priv fn column_type(mut sql: SqlReader) -> str fails { PbixModelError } {
+    let out = ""
+    let words: u64 = 0
+    while sql.at_type_word() {
+        out = if words == 0 { sql.upper() } else { "custom" }
+        if words == 0 && sql.token.kind != .Word { out = std.text.from_utf8_lossy(sql.identifier().view_of()).upper() }
+        words += 1
+        sql.next()
+    }
+    if words > 0 && sql.take_mark('(') {
+        for i in 0..2 {
+            if i == 1 && !sql.take_mark(',') { break }
+            if !sql.take_mark('+') { let _ = sql.take_mark('-') }
+            if sql.token.kind != .Number { fail sql_error() }
+            sql.next()
+        }
+        sql.expect_mark(')')?
+        out = "custom"
+    }
+    if words > 0 && out.is_empty() { "custom" } else { out }
+}
+
+priv fn column_definition(mut sql: SqlReader, mut draft: TableDraft) fails { PbixModelError } {
+    let name = folded(sql.name()?.view_of())
+    let kind = column_type(mut sql)?
+    if draft.columns.len() >= MAX_SQL_COLUMNS || !draft.seen.insert(name.clone()) { fail sql_error() }
+    draft.columns.push(name.clone())
+    draft.integer.push(kind == "INTEGER")
+    if !" INT INTEGER REAL TEXT BLOB ANY ".contains(" $kind ") { draft.known_types = false }
+    loop {
+        if sql.take_word("CONSTRAINT") {
+            let _ = sql.name()?
+        } else if sql.take_word("DEFAULT") {
+            default_clause(mut sql)?
+        } else if sql.take_word("NULL") {
+            conflict_clause(mut sql)?
+        } else if sql.take_word("NOT") {
+            if sql.take_word("NULL") { conflict_clause(mut sql)? } else { deferral_clause(mut sql)? }
+        } else if sql.take_word("PRIMARY") {
+            sql.expect_word("KEY")?
+            let descending = sort_order(mut sql)
+            conflict_clause(mut sql)?
+            draft.set_primary([name.clone()], descending, sql.take_word("AUTOINCREMENT"))?
+        } else if sql.take_word("UNIQUE") {
+            conflict_clause(mut sql)?
+            draft.add_key([name.clone()])
+        } else if sql.take_word("CHECK") {
+            sql.skip_group_here()?
+        } else if sql.take_word("REFERENCES") {
+            reference_clause(mut sql, 1)?
+        } else if sql.is_word("DEFERRABLE") {
+            deferral_clause(mut sql)?
+        } else if sql.take_word("COLLATE") {
+            collate_clause(mut sql)?
+        } else if sql.is_word("GENERATED") || sql.is_word("AS") {
+            if sql.take_word("GENERATED") { sql.expect_word("ALWAYS")? }
+            sql.expect_word("AS")?
+            sql.skip_group_here()?
+            if !sql.take_word("STORED") { let _ = sql.take_word("VIRTUAL") }
+        } else {
+            return
+        }
+    }
+}
+
+pub fn SqlReader.skip_group_here(mut sql: SqlReader) fails { PbixModelError } {
+    if !sql.is_mark('(') { fail sql_error() }
+    sql.skip_group()?
+}
+
+priv fn key_columns(mut sql: SqlReader, draft: TableDraft) -> (Vec<Vec<u8>>, bool, bool) fails { PbixModelError } {
+    sql.expect_mark('(')?
+    let names: Vec<Vec<u8>> = []
+    let descending = false
+    loop {
+        let name = folded(sql.name()?.view_of())
+        if !draft.seen.contains(name) { fail sql_error() }
+        names.push(name)
+        if sql.take_word("COLLATE") { collate_clause(mut sql)? }
+        if sort_order(mut sql) { descending = true }
+        if !sql.take_mark(',') { break }
+    }
+    let autoincrement = sql.take_word("AUTOINCREMENT")
+    sql.expect_mark(')')?
+    (names, descending, autoincrement)
+}
+
+priv fn at_table_constraint(sql: SqlReader) -> bool {
+    sql.is_word("CONSTRAINT") || sql.is_word("PRIMARY") || sql.is_word("UNIQUE") || sql.is_word("CHECK") || sql.is_word("FOREIGN")
+}
+
+priv fn table_constraint(mut sql: SqlReader, mut draft: TableDraft) fails { PbixModelError } {
+    if sql.take_word("CONSTRAINT") {
+        let _ = sql.name()?
+    } else if sql.take_word("PRIMARY") {
+        sql.expect_word("KEY")?
+        let (names, descending, autoincrement) = key_columns(mut sql, draft)?
+        conflict_clause(mut sql)?
+        draft.set_primary(names, descending, autoincrement)?
+    } else if sql.take_word("UNIQUE") {
+        let (names, _, autoincrement) = key_columns(mut sql, draft)?
+        if autoincrement { fail sql_error() }
+        conflict_clause(mut sql)?
+        draft.add_key(names)
+    } else if sql.take_word("CHECK") {
+        sql.skip_group_here()?
+        conflict_clause(mut sql)?
+    } else {
+        sql.expect_word("FOREIGN")?
+        sql.expect_word("KEY")?
+        let (names, _, autoincrement) = key_columns(mut sql, draft)?
+        if autoincrement { fail sql_error() }
+        sql.expect_word("REFERENCES")?
+        reference_clause(mut sql, names.len())?
+        let _ = sql.take_word("NOT")
+        if sql.is_word("DEFERRABLE") { deferral_clause(mut sql)? }
+    }
+}
+
+priv fn read_table(mut sql: SqlReader, name: Vec<u8>, root: u64) -> SchemaTable fails { PbixModelError } {
+    let draft = TableDraft.new()
+    sql.expect_mark('(')?
+    loop {
+        column_definition(mut sql, mut draft)?
+        if !sql.take_mark(',') { break }
+        if at_table_constraint(sql) {
+            table_constraint(mut sql, mut draft)?
+            while sql.take_mark(',') || at_table_constraint(sql) { table_constraint(mut sql, mut draft)? }
+            break
+        }
+    }
+    sql.expect_mark(')')?
+    let without_rowid = false
+    if sql.at_name() {
+        loop {
+            if sql.take_word("WITHOUT") {
+                if folded(sql.name()?.view_of()).view_of() != b"rowid" { fail sql_error() }
+                without_rowid = true
+            } else if folded(sql.name()?.view_of()).view_of() != b"strict" || !draft.known_types {
+                fail sql_error()
+            }
+            if !sql.take_mark(',') { break }
+        }
+    }
+    if without_rowid && (!draft.primary || draft.autoincrement) { fail sql_error() }
+    sql.finish()?
+    SchemaTable { name: name.clone(), root, columns: draft.columns, without_rowid, keyed: draft.keyed, implied: draft.implied, keys: draft.keys, index_roots: [] }
+}
+
+priv fn skip_if_not_exists(mut sql: SqlReader) fails { PbixModelError } {
+    if !sql.take_word("IF") { return }
+    sql.expect_word("NOT")?
+    sql.expect_word("EXISTS")?
+}
+
+priv fn index_term(mut sql: SqlReader, table: SchemaTable) fails { PbixModelError } {
+    let simple = sql.at_name()
+    let strict = sql.token.kind == .Word || (sql.token.kind == .Quoted && sql.text[sql.token.start] != '"')
+    let known = !simple || table.columns.contains(folded(sql.identifier().view_of()))
+    let first = sql.token.start
+    let words: u64 = 0
+    while !sql.is_mark(',') && !sql.is_mark(')') {
+        if words == 1 && simple && strict && !known && !sql.is_mark('(') { fail sql_error() }
+        if sql.token.kind == .Bad || sql.token.kind == .End || sql.is_mark(';') { fail sql_error() }
+        if sql.is_mark('(') { sql.skip_group()? } else { sql.next() }
+        words += 1
+    }
+    if words == 0 || (words == 1 && simple && strict && !known) || first == sql.token.start { fail sql_error() }
+}
+
+pub fn SqliteSchema.add_index(mut schema: SqliteSchema, mut sql: SqlReader, row: SchemaRow, root: u64) fails { PbixModelError } {
+    skip_if_not_exists(mut sql)?
+    let name = folded(sql.name()?.view_of())
+    sql.expect_word("ON")?
+    let owner = folded(sql.name()?.view_of())
+    if folded(row.kind.view_of()).view_of() != b"index" || folded(row.name.view_of()) != name || folded(row.table.view_of()) != owner { fail sql_error() }
+    let at = schema.names.get_cloned(owner) ?? fail sql_error()
+    if schema.names.contains(name) || schema.tables[at].index_roots.contains(root) || !schema.index_names.insert(name) { fail sql_error() }
+    sql.expect_mark('(')?
+    loop {
+        index_term(mut sql, schema.tables[at])?
+        if !sql.take_mark(',') { break }
+    }
+    sql.expect_mark(')')?
+    if sql.take_word("WHERE") {
+        if sql.token.kind == .End { fail sql_error() }
+        while sql.token.kind != .End && !sql.is_mark(';') {
+            if sql.token.kind == .Bad || sql.is_mark(')') { fail sql_error() }
+            if sql.is_mark('(') { sql.skip_group()? } else { sql.next() }
+        }
+    }
+    sql.finish()?
+    schema.tables[at].index_roots.push(root)
+}
+
+pub fn SqliteSchema.add_implied_index(mut schema: SqliteSchema, row: SchemaRow, root: u64) fails { PbixModelError } {
+    let name = folded(row.name.view_of())
+    for i in 0..schema.tables.len() {
+        for n in 0..schema.tables[i].implied {
+            let wanted = folded(b"sqlite_autoindex_")
+            wanted.push_bytes(schema.tables[i].name.view_of())
+            wanted.push_bytes("_${n + 1}")
+            if wanted != name { continue }
+            if root < 2 || schema.tables[i].index_roots.contains(root) { fail sql_error() }
+            schema.tables[i].index_roots.push(root)
+            return
+        }
+    }
+    fail sql_error()
+}
+
+pub fn SqliteSchema.add_other(mut schema: SqliteSchema, mut sql: SqlReader, row: SchemaRow, kind: [u8], root: u64) fails { PbixModelError } {
+    skip_if_not_exists(mut sql)?
+    let name = folded(sql.name()?.view_of())
+    if folded(row.kind.view_of()).view_of() != kind || folded(row.name.view_of()) != name || root != 0 || sql.token.kind == .End { fail sql_error() }
+    if kind != b"trigger" && (schema.names.contains(name) || !schema.index_names.insert(name)) { fail sql_error() }
+    while sql.token.kind != .End {
+        if sql.token.kind == .Bad { fail sql_error() }
+        sql.next()
+    }
+}
+
+pub fn SqliteSchema.add(mut schema: SqliteSchema, row: SchemaRow, pages: u64) fails { PbixModelError } {
+    let root = row.root ?? fail sql_error()
+    if root > pages { fail sql_error() }
+    let creates = row.sql.len() >= 2 && std.text.ascii_lower(row.sql[0]) == 'c' && std.text.ascii_lower(row.sql[1]) == 'r'
+    if !creates {
+        if !row.sql.is_empty() { fail sql_error() }
+        return schema.add_implied_index(row, root)?
+    }
+    let source = row.sql.clone()
+    let sql = SqlReader.new(move source)
+    sql.expect_word("CREATE")?
+    if sql.take_word("UNIQUE") {
+        sql.expect_word("INDEX")?
+        return schema.add_index(mut sql, row, root)?
+    }
+    if sql.take_word("INDEX") { return schema.add_index(mut sql, row, root)? }
+    if sql.take_word("VIEW") { return schema.add_other(mut sql, row, b"view", root)? }
+    if sql.take_word("TRIGGER") { return schema.add_other(mut sql, row, b"trigger", root)? }
+    if sql.take_word("VIRTUAL") {
+        sql.expect_word("TABLE")?
+        return schema.add_other(mut sql, row, b"table", root)?
+    }
+    sql.expect_word("TABLE")?
+    skip_if_not_exists(mut sql)?
+    let name = folded(sql.name()?.view_of())
+    if folded(row.kind.view_of()).view_of() != b"table" || folded(row.name.view_of()) != name || folded(row.table.view_of()) != name { fail sql_error() }
+    if schema.names.contains(name) || schema.index_names.contains(name) { fail sql_error() }
+    let table = read_table(mut sql, name, root)?
+    schema.names.insert(name, schema.tables.len())
+    schema.tables.push(table)
+}
+
+priv fn sqlite_schema(rows: Vec<SchemaRow>, pages: u64) -> SqliteSchema fails { PbixModelError } {
+    let schema = SqliteSchema { tables: [], names: std.BTreeMap.new<Vec<u8>, u64>(), index_names: std.BTreeSet.new<Vec<u8>>() }
+    for i in 0..rows.len() { schema.add(rows[i], pages)? }
+    schema
+}

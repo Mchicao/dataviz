@@ -1,0 +1,80 @@
+namespace dv.service_http
+
+priv fn numbered(stream: u32) -> Work {
+    Work.Stream { seat: 0, stream, body: 0, request: Request { method: "GET", path: "/", query: "", authority: "", headers: [] } }
+}
+
+priv fn stream_of(turn: Turn) -> Option<u32> { if turn is .Work { item: .Stream { stream, .. } } { .Some(stream) } else { .None } }
+
+priv fn aimed(stream: u32, method: str, path: str) -> Vec<Work> {
+    [Work.Stream { seat: 0, stream, body: 0, request: Request { method: method.clone(), path: path.clone(), query: "", authority: "", headers: [] } }]
+}
+
+priv fn crew_at_work(workers: u64) -> Crew {
+    let crew = new_crew(workers)
+    for worker in 0..workers {
+        assert take_turn(mut crew, worker) is .Wait
+        assert idle_or_queue(mut crew, mut aimed(0, "GET", "/healthz")) == .Some(worker)
+    }
+    crew
+}
+
+test "work goes to one waiting worker and otherwise waits in order" {
+    let crew = crew_at_work(3)
+    assert take_turn(mut crew, 1) is .Wait
+    assert take_turn(mut crew, 2) is .Wait
+    let first: Vec<Work> = [numbered(1)]
+    assert idle_or_queue(mut crew, mut first) == .Some(2) && first.len() == 1
+    assert idle_or_queue(mut crew, mut first) == .Some(1)
+    for stream in [7u32, 8] {
+        let parcel: Vec<Work> = [numbered(stream)]
+        assert idle_or_queue(mut crew, mut parcel) is .None && parcel.is_empty()
+    }
+    crew.closed = true
+    assert stream_of(take_turn(mut crew, 1)) == .Some(7)
+    assert stream_of(take_turn(mut crew, 1)) == .Some(8)
+    assert take_turn(mut crew, 1) is .Stop && crew.idle.is_empty()
+}
+
+test "a worker that never worked is the last choice" {
+    let crew = new_crew(8)
+    assert take_turn(mut crew, 0) is .Wait
+    assert idle_or_queue(mut crew, mut [numbered(1)]) == .Some(0)
+    assert idle_or_queue(mut crew, mut [numbered(2)]) is .None
+    assert stream_of(take_turn(mut crew, 1)) == .Some(2)
+    assert take_turn(mut crew, 1) is .Wait
+    assert take_turn(mut crew, 2) is .Wait
+    assert take_turn(mut crew, 0) is .Wait
+    assert idle_or_queue(mut crew, mut [numbered(3)]) == .Some(0)
+    assert idle_or_queue(mut crew, mut [numbered(4)]) == .Some(1)
+    assert idle_or_queue(mut crew, mut [numbered(5)]) == .Some(2)
+}
+
+test "light requests keep workers of their own and go before the others" {
+    let crew = crew_at_work(8)
+    assert crew.limit == 6
+    for worker in 0..8 { assert take_turn(mut crew, worker) is .Wait }
+    for stream in 0..6 { assert idle_or_queue(mut crew, mut aimed(stream.to_u32(), "GET", "/api/jobs/j")).is_some() }
+    assert idle_or_queue(mut crew, mut aimed(10, "GET", "/api/jobs/j")) is .None && crew.idle.len() == 2
+    assert idle_or_queue(mut crew, mut aimed(11, "GET", "/healthz")) == .Some(1)
+    assert idle_or_queue(mut crew, mut aimed(12, "OPTIONS", "/api/jobs/j")) == .Some(0)
+    assert idle_or_queue(mut crew, mut aimed(13, "GET", "/metrics")) is .None
+    assert stream_of(take_turn(mut crew, 1)) == .Some(13)
+    assert take_turn(mut crew, 0) is .Wait
+    assert stream_of(take_turn(mut crew, 7)) == .Some(10) && crew.running == 6
+    crew.closed = true
+    assert take_turn(mut crew, 1) is .Stop
+    assert take_turn(mut crew, 7) is .Stop && crew.running == 5
+}
+
+test "the workers leave threads for the queries" {
+    assert client_workers(254, 16) == 192
+    assert client_workers(62, 6) == 48
+    assert client_workers(8, 2) == 1 && client_workers(1, 0) == 1
+    assert new_crew(1).limit == 1 && new_crew(3).limit == 3
+}
+
+test "the reason phrases are those of the Rust server" {
+    let named: Vec<(u16, str)> = [(200, "OK"), (404, "Not Found"), (409, "Conflict"), (412, "Precondition Failed"), (413, "Payload Too Large"), (422, "Unprocessable Entity"), (503, "Service Unavailable")]
+    for (status, phrase) in named { assert reason_phrase(status) == phrase }
+}

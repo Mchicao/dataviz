@@ -1,0 +1,264 @@
+namespace dv.powerbi_ir_compiler
+
+priv struct ColumnRef {
+    table: str
+    column: str
+}
+
+priv struct Call {
+    name: str
+    args: Vec<str>
+}
+
+priv struct Aliases {
+    by_name: std.BTreeMap<str, str>
+    source: str
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !dv.pycompat.is_space(decoded.c) { break }
+        at += decoded.len
+    }
+    at
+}
+
+priv fn byte_is(text: str, at: u64, c: u8) -> bool { at < text.len() && text.byte(at) == c }
+
+priv fn quoted_table(text: str, mut at: u64) -> Option<str> {
+    at += 1
+    let start = at
+    loop {
+        if at >= text.len() { return .None }
+        if text.byte(at) != '\'' {
+            at += 1
+        } else if byte_is(text, at + 1, '\'') {
+            at += 2
+        } else {
+            break
+        }
+    }
+    if at == start { return .None }
+    let table = text[start..at].clone().replace("''", "'")
+    at += 1
+    .Some(table)
+}
+
+priv fn bare_table(text: str, mut at: u64) -> Option<str> {
+    let start = at
+    if at >= text.len() || !(std.text.is_ascii_alpha(text.byte(at)) || text.byte(at) == '_') { return .None }
+    while at < text.len() && (std.text.is_ascii_alnum(text.byte(at)) || text.byte(at) == '_' || text.byte(at) == ' ') {
+        at += 1
+    }
+    .Some(text[start..at].clone())
+}
+
+priv fn column_reference(text: str) -> Option<ColumnRef> {
+    let at = skip_space(text, 0)
+    let found = if byte_is(text, at, '\'') { quoted_table(text, mut at) } else { bare_table(text, mut at) }
+    let .Some(table) = found else { return .None }
+    at = skip_space(text, at)
+    if !byte_is(text, at, '[') { return .None }
+    let start = at + 1
+    let end = text.find_from("]", start) ?? start
+    if end == start || skip_space(text, end + 1) != text.len() { return .None }
+    .Some(ColumnRef { table, column: text[start..end].clone() })
+}
+
+priv fn split_arguments(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let paren: u64 = 0
+    let brace: u64 = 0
+    let bracket: u64 = 0
+    let quote: u8 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if quote != 0 {
+            if c == quote {
+                if byte_is(text, at + 1, quote) {
+                    at += 2
+                    continue
+                }
+                quote = 0
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' {
+            paren += 1
+        } else if c == ')' {
+            paren = paren.saturating_sub(1)
+        } else if c == '{' {
+            brace += 1
+        } else if c == '}' {
+            brace = brace.saturating_sub(1)
+        } else if c == '[' {
+            bracket += 1
+        } else if c == ']' {
+            bracket = bracket.saturating_sub(1)
+        } else if c == ',' && paren == 0 && brace == 0 && bracket == 0 {
+            parts.push(dv.pycompat.strip(text[start..at]))
+            start = at + 1
+        }
+        at += 1
+    }
+    let tail = dv.pycompat.strip(text[start..])
+    if !tail.is_empty() || !parts.is_empty() { parts.push(move tail) }
+    parts
+}
+
+priv fn dax_function(text: str) -> Option<Call> {
+    let trimmed = dv.pycompat.strip(text)
+    if trimmed.is_empty() || !std.text.is_ascii_alpha(trimmed.byte(0)) { return .None }
+    let at: u64 = 1
+    while at < trimmed.len()
+        && (std.text.is_ascii_alnum(trimmed.byte(at)) || trimmed.byte(at) == '_' || trimmed.byte(at) == '.') {
+        at += 1
+    }
+    let open = skip_space(trimmed, at)
+    if !byte_is(trimmed, open, '(') || !trimmed.ends_with(")") { return .None }
+    .Some(Call { name: std.text.ascii_upper_str(trimmed[0..at].clone()), args: split_arguments(trimmed[open + 1..trimmed.len() - 1]) })
+}
+
+priv fn average_elapsed_days(text: str, dates: std.BTreeSet<(str, str)>) -> Option<Expr> {
+    let .Some(outer) = dax_function(text) else { return .None }
+    if outer.args.len() != 2 { return .None }
+    let .Some(inner) = dax_function(outer.args[1]) else { return .None }
+    if inner.args.len() != 3 || outer.name != "AVERAGEX" || inner.name != "DATEDIFF"
+        || !std.text.eq_ignore_ascii_case(inner.args[2], "DAY") {
+        return .None
+    }
+    let .Some(owner) = column_reference("${outer.args[0]}[column]") else { return .None }
+    let days = Expr { kind: "func", name: "date_diff" }
+    for i in 0..2u64 {
+        let .Some(key) = column_reference(inner.args[i]) else { return .None }
+        if key.table != owner.table || !dates.contains((key.table.clone(), key.column.clone())) { return .None }
+        days.children.push(field_ref(key.table, key.column))
+    }
+    .Some(Expr { kind: "agg", name: "avg", children: [move days] })
+}
+
+priv fn string_literal(text: str) -> Option<str> {
+    let value = dv.pycompat.strip(text)
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return .None }
+    .Some(value[1..value.len() - 1].clone().replace("\"\"", "\""))
+}
+
+priv fn skip_digits(text: str, mut at: u64, tables: Tables) -> bool {
+    let start = at
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !is_digit(tables, decoded.c) { break }
+        at += decoded.len
+    }
+    at > start
+}
+
+priv fn is_number_token(text: str, tables: Tables) -> bool {
+    let at: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    let found = skip_digits(text, mut at, tables)
+    if byte_is(text, at, '.') {
+        at += 1
+        found = skip_digits(text, mut at, tables) || found
+    }
+    found && at == text.len()
+}
+
+priv fn literal_type(text: str, tables: Tables) -> Option<str> {
+    let token = dv.pycompat.strip(text)
+    if string_literal(token).is_some() { return .Some("string") }
+    let upper = std.text.ascii_upper_str(token)
+    if upper == "TRUE" || upper == "FALSE" || upper == "TRUE()" || upper == "FALSE()" { return .Some("boolean") }
+    if !is_number_token(token, tables) { return .None }
+    .Some(if token.contains(".") { "decimal" } else { "integer" })
+}
+
+priv fn constructor_type(text: str, tables: Tables) -> Option<str> {
+    let value = dv.pycompat.strip(text)
+    if value.len() < 2 || !value.starts_with("{") || !value.ends_with("}") { return .None }
+    let inferred: Option<str> = .None
+    for item in split_arguments(value[1..value.len() - 1]) {
+        let .Some(found) = literal_type(item, tables) else { continue }
+        if inferred is .Some(known) && known != found { return .None }
+        inferred = .Some(found.clone())
+    }
+    inferred
+}
+
+priv fn lookup_field_type(known: std.BTreeMap<(str, str), str>, reference: ColumnRef, tables: Tables) -> Option<str> fails { Fail } {
+    let key = (reference.table.clone(), reference.column.clone())
+    if known.get_cloned(key) is .Some(exact) { return .Some(exact.clone()) }
+    let table = casefold(tables, reference.table)?
+    let column = casefold(tables, reference.column)?
+    let matches: u64 = 0
+    let found = ""
+    for entry in known.entries_cloned() {
+        if casefold(tables, entry.0.0)? == table && casefold(tables, entry.0.1)? == column {
+            matches += 1
+            found = entry.1.clone()
+        }
+    }
+    if matches == 1 { .Some(found) } else { .None }
+}
+
+priv fn one_of(name: str, options: [str]) -> bool {
+    for option in options {
+        if name == option { return true }
+    }
+    false
+}
+
+priv fn infer_value_type(
+    expression: str,
+    known: std.BTreeMap<(str, str), str>,
+    table_source: str,
+    tables: Tables,
+) -> Option<str> fails { Fail } {
+    let current = expression.clone()
+    for _ in 0..MAX_TREE_DEPTH {
+        let text = dv.pycompat.strip(current)
+        if column_reference(text) is .Some(reference) { return lookup_field_type(known, reference, tables)? }
+        if literal_type(text, tables) is .Some(found) { return .Some(found.clone()) }
+        if casefold(tables, text)? == "[value]" && !table_source.is_empty() { return constructor_type(table_source, tables) }
+        let .Some(call) = dax_function(text) else { return .None }
+        if one_of(call.name, ["COUNT", "COUNTA", "COUNTAX", "COUNTBLANK", "COUNTROWS", "DISTINCTCOUNT", "RANKX"]) {
+            return .Some("integer")
+        }
+        if one_of(call.name, ["CALCULATE", "CALCULATETABLE"]) && !call.args.is_empty() {
+            current = call.args[0].clone()
+            continue
+        }
+        if one_of(call.name, ["SUM", "AVERAGE", "AVERAGEX", "MIN", "MAX", "MINX", "MAXX", "VALUES", "SELECTEDVALUE"])
+            && !call.args.is_empty() {
+            let last = if call.name.ends_with("X") { call.args.len() - 1 } else { 0 }
+            current = call.args[last].clone()
+            continue
+        }
+        if one_of(call.name, ["DIVIDE", "PERCENTILEX.INC", "PERCENTILEX.EXC"]) { return .Some("decimal") }
+        if one_of(call.name, ["DATE", "DATEVALUE", "EDATE", "EOMONTH"]) { return .Some("date") }
+        if one_of(call.name, ["YEAR", "MONTH", "DAY", "WEEKDAY", "WEEKNUM"]) { return .Some("integer") }
+        return .None
+    }
+    .None
+}
+
+priv fn calculated_table_aliases(expression: str) -> Aliases {
+    let out = Aliases { by_name: std.BTreeMap.new<str, str>(), source: "" }
+    let .Some(call) = dax_function(expression) else { return out }
+    if call.args.is_empty() { return out }
+    out.source = call.args[0].clone()
+    if !one_of(call.name, ["SELECTCOLUMNS", "ADDCOLUMNS", "SUMMARIZE"]) { return out }
+    let at: u64 = 1
+    while at + 1 < call.args.len() {
+        if string_literal(call.args[at]) is .Some(alias) {
+            out.by_name.insert(alias.clone(), call.args[at + 1].clone())
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    out
+}

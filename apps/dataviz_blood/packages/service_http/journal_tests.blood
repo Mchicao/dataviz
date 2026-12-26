@@ -1,0 +1,37 @@
+namespace dv.service_http
+
+test "only internal errors keep their detail in the journal" {
+    provide { std.sys.Random.Live, std.sys.Stdio.Capture } {
+        provide { Journal.Stderr } {
+            let refused = dv.service_core.ServiceError.new("Not supported", 422, "UNSUPPORTED_QUERY")
+            refused.detail = "synthetic cell"
+            refused.correlated = true
+            let _ = failure(refused)
+            absorbed(refused)
+            absorbed(internal("first"))
+            let _ = failure(internal("second"))
+        }
+        let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert lines[0].contains("\"event\":\"internal_error\"") && lines[0].ends_with("\"error\":\"first\"}")
+        assert lines[1].contains("\"event\":\"internal_error\"") && lines[1].ends_with("\"error\":\"second\"}")
+        assert lines[2] == ""
+    }
+}
+
+test "service events carry their level and the fields of the backend" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Journal.Stderr } {
+            Journal.completed(Completed { request_id: "r1", method: "GET", route: "/healthz", status: 200, elapsed_seconds: 0.5 })
+            Journal.failed("c1", "INTERNAL_ERROR", "synthetic")
+            Journal.upload_failed("disk")
+            Journal.noted("motion_execution_stopped")
+            Journal.warned("motion_claim_release_failed")
+        }
+        let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert lines[0] == "{\"event\":\"http_request\",\"level\":\"info\",\"request_id\":\"r1\",\"method\":\"GET\",\"route\":\"/healthz\",\"status\":200,\"elapsed_seconds\":0.5}"
+        assert lines[1] == "{\"event\":\"internal_error\",\"level\":\"error\",\"correlation_id\":\"c1\",\"code\":\"INTERNAL_ERROR\",\"error\":\"synthetic\"}"
+        assert lines[2] == "{\"event\":\"source upload failed\",\"level\":\"error\",\"cause\":\"disk\"}"
+        assert lines[3] == "{\"event\":\"motion_execution_stopped\",\"level\":\"info\"}"
+        assert lines[4] == "{\"event\":\"motion_claim_release_failed\",\"level\":\"warn\"}"
+    }
+}

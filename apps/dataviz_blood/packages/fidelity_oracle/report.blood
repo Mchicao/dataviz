@@ -1,0 +1,220 @@
+namespace dv.fidelity_oracle
+
+priv const SCHEMA_VERSION: str = "1.0.0"
+
+priv fn assess_values(request: std.json.Value, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    for check in listed(request, "value_checks")? {
+        let subject = element(text(check, "element_kind")?, text(check, "name")?, text(check, "source_id")?)
+        let expected = py_number_text(dv.fidelity_corpus.member(check, "expected")?)
+        let actual = py_number_text(dv.fidelity_corpus.member(check, "actual")?)
+        let values = "(expected=$expected, actual=$actual)"
+        if value_within(context.tolerances, number(check, "expected")?, number(check, "actual")?) {
+            let reason = "value within tolerance but validated in Python, not via DAX execution $values"
+            out.push(approximate(context, subject, "needs_manual_verification", reason, [], true))
+        } else {
+            let verdict = unsupported(subject, "semantic_mismatch", "value outside tolerance $values", [])
+            verdict.confidence = 0.1
+            out.push(verdict)
+        }
+    }
+}
+
+priv fn assess_forecasts(request: std.json.Value, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    for forecast in listed(request, "forecasts")? {
+        let name = text(forecast, "name")?
+        let trace_path = text(forecast, "trace_path")?
+        let algorithm = text(forecast, "algorithm")?
+        let parts: Vec<str> = [
+            "forecast ${shown(context, name)} backed by $algorithm",
+            "fidelity preserved as 'approximate'",
+            "no destination forecast oracle exists; source model values not read",
+        ]
+        for limitation in text_items(forecast, "limitations")? {
+            let line = dv.pycompat.strip(limitation)
+            if !line.is_empty() { parts.push("limitation: $line") }
+        }
+        let evidence = if is_blank(trace_path) {
+            evidence_json("other", "forecast_metadata:$name", "forecast ${shown(context, name)} execution metadata ($algorithm)")
+        } else {
+            evidence_json("calculation_trace", sanitize_path(trace_path)?, "forecast ${shown(context, name)} execution metadata trace")
+        }
+        let subject = element("calculation", name, text(forecast, "source_id")?)
+        out.push(approximate(context, subject, "needs_manual_verification", std.text.join(parts, "; "), [evidence], true))
+    }
+}
+
+priv fn exact_sum(values: Vec<f64>) -> f64 {
+    let partials: Vec<f64> = []
+    for value in values {
+        let x: f64 = value
+        let kept: Vec<f64> = []
+        for partial in partials {
+            let swap = std.f64.abs(x) < std.f64.abs(partial)
+            let large: f64 = if swap { partial } else { x }
+            let small: f64 = if swap { x } else { partial }
+            let high = large + small
+            let low = small - (high - large)
+            if low != 0.0 { kept.push(low) }
+            x = high
+        }
+        if x != 0.0 { kept.push(x) }
+        partials = kept
+    }
+    rounded_partials(partials)
+}
+
+priv fn rounded_partials(partials: Vec<f64>) -> f64 {
+    let left = partials.len()
+    if left == 0 { return 0.0 }
+    left -= 1
+    let high = partials[left]
+    while left > 0 {
+        let x = high
+        left -= 1
+        let y = partials[left]
+        high = x + y
+        let low = y - (high - x)
+        if low == 0.0 { continue }
+        if left > 0 && ((low < 0.0 && partials[left - 1] < 0.0) || (low > 0.0 && partials[left - 1] > 0.0)) {
+            let doubled = low * 2.0
+            let nudged = high + doubled
+            if doubled == nudged - high { high = nudged }
+        }
+        break
+    }
+    high
+}
+
+priv fn count_json(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn count_level(verdicts: Vec<Verdict>, name: str) -> u64 {
+    let total: u64 = 0
+    for verdict in verdicts {
+        if verdict.level == name { total += 1 }
+    }
+    total
+}
+
+priv fn reason_counts(verdicts: Vec<Verdict>) -> std.json.Value {
+    let names: Vec<str> = []
+    let counts = std.BTreeMap.new<str, u64>()
+    for verdict in verdicts {
+        let seen = counts.get_cloned(verdict.reason_code) ?? 0
+        if seen == 0 { names.push(verdict.reason_code.clone()) }
+        counts.insert(verdict.reason_code.clone(), seen + 1)
+    }
+    let out = std.json.object()
+    for name in names { out.push(name, count_json(counts.get_cloned(name) ?? 0)) }
+    out.finish()
+}
+
+priv fn summary_json(verdicts: Vec<Verdict>) -> std.json.Value {
+    let confidences = [verdict.confidence for verdict in verdicts]
+    let lowest: f64 = if confidences.is_empty() { 0.0 } else { confidences[0] }
+    let manual: u64 = 0
+    for verdict in verdicts {
+        lowest = std.f64.min(lowest, verdict.confidence)
+        if verdict.manual_review { manual += 1 }
+    }
+    let mean: f64 = if confidences.is_empty() { 0.0 } else { exact_sum(confidences) / confidences.len().to_f64() }
+    let out = std.json.object()
+    out.push("total", count_json(verdicts.len()))
+    for name in ["native", "extended", "approximate", "unsupported"] { out.push(name, count_json(count_level(verdicts, name))) }
+    out.push("manual_review", count_json(manual))
+    out.push("reason_code_counts", reason_counts(verdicts))
+    out.push("min_confidence", std.json.Value.from_f64(lowest))
+    out.push("mean_confidence", std.json.Value.from_f64(mean))
+    out.finish()
+}
+
+priv fn report_evidence(request: std.json.Value) -> Vec<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    let out: Vec<std.json.Value> = []
+    for item in listed(request, "evidence")? {
+        let kind = text(item, "kind")?
+        let raw = text(item, "locator")?
+        let locator = if is_path_evidence(kind) { sanitize_path(raw)? } else { raw }
+        out.push(evidence_json(kind, locator, text(item, "description")?))
+    }
+    out
+}
+
+priv fn require_unique_sources(verdicts: Vec<Verdict>, context: Context) fails { dv.fidelity_corpus.Failure } {
+    let seen = std.BTreeMap.new<str, ()>()
+    for verdict in verdicts {
+        let id = verdict.element.source_id.clone()
+        if id.is_empty() { continue }
+        if seen.contains(id) { fail invalid("duplicate element source_id in profile: ${shown(context, id)}") }
+        seen.insert(id, ())
+    }
+}
+
+priv fn has_evidence(verdicts: Vec<Verdict>) -> bool {
+    for verdict in verdicts {
+        if !verdict.evidence.is_empty() { return true }
+    }
+    false
+}
+
+priv fn collect_verdicts(request: std.json.Value, context: Context) -> Vec<Verdict> fails { dv.fidelity_corpus.Failure } {
+    let index = build_index(dv.fidelity_corpus.member(request, "project")?)?
+    let model = dv.fidelity_corpus.member(request, "model")?
+    let presentation = dv.fidelity_corpus.member(request, "presentation")?
+    let interaction = dv.fidelity_corpus.member(request, "interaction")?
+    let verdicts: Vec<Verdict> = []
+    assess_structure(model, index, context, mut verdicts)?
+    assess_model_filters(model, index, context, mut verdicts)?
+    assess_presentation(presentation, index, context, mut verdicts)?
+    assess_interaction(interaction, presentation, index, context, mut verdicts)?
+    assess_values(request, context, mut verdicts)?
+    assess_forecasts(request, context, mut verdicts)?
+    verdicts
+}
+
+priv fn assess(request: std.json.Value) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let context = Context {
+        destination: text(request, "destination")?,
+        tolerances: read_tolerances(dv.fidelity_corpus.member(request, "tolerances")?)?,
+        escapes: read_escapes(request)?,
+    }
+    let evidence = report_evidence(request)?
+    let verdicts = collect_verdicts(request, context)?
+    require_unique_sources(verdicts, context)?
+    let accepted = dv.fidelity_corpus.bool_member(request, "accepted")?
+    if accepted && evidence.is_empty() && !has_evidence(verdicts) {
+        fail invalid("an accepted report requires at least one evidence reference (report-level or on a verdict)")
+    }
+    let model_name = text(dv.fidelity_corpus.member(request, "model")?, "name")?
+    let rendered = [verdict_json(verdict, context.destination) for verdict in verdicts]
+    let profile = std.json.object()
+    profile.push("schema_version", json_text(SCHEMA_VERSION))
+    profile.push("destination", json_text(context.destination))
+    profile.push("origin", json_text(text(request, "origin")?))
+    profile.push("description", json_text("Fidelity oracle assessment of ${shown(context, model_name)} against destination ${shown(context, context.destination)}"))
+    profile.push("verdicts", list_json(rendered))
+    let out = std.json.object()
+    out.push("schema_version", json_text(SCHEMA_VERSION))
+    out.push("profile", profile.finish())
+    out.push("summary", summary_json(verdicts))
+    out.push("accepted", .Bool { value: accepted })
+    out.push("evidence", list_json(evidence))
+    out.push("reviewed_by", json_text(text(request, "reviewed_by")?))
+    out.push("notes", json_text(text(request, "notes")?))
+    out.finish()
+}
+
+priv fn assessed(input: [u8]) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let request = parse_request(input)?
+    let budget = Budget { nodes: 0, bytes: 0 }
+    check_budget(request, 0, mut budget)?
+    validate_request(request)?
+    assess(request)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let subject = "fidelity oracle"
+    try { dv.fidelity_corpus.accepted_response(PROTOCOL, "report", assessed(input)?, MAX_BYTES) } catch {
+        dv.fidelity_corpus.Failure.Invalid(message) => dv.fidelity_corpus.failure_response(PROTOCOL, subject, invalid(message), MAX_BYTES),
+        dv.fidelity_corpus.Failure.Bounds => dv.fidelity_corpus.failure_response(PROTOCOL, subject, .Bounds, MAX_BYTES),
+        dv.fidelity_corpus.Failure.Internal => dv.fidelity_corpus.failure_response(PROTOCOL, subject, .Internal, MAX_BYTES),
+    }
+}

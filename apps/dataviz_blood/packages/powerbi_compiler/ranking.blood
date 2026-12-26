@@ -1,0 +1,66 @@
+namespace dv.powerbi_compiler
+
+priv const MAX_RANKING: u64 = 10000
+
+priv fn object_json(move entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = members()
+    for entry in entries { put(mut out, entry.0, entry.1.clone()) }
+    finish(move out)
+}
+
+priv fn source_column(alias: str, property: std.json.Value) -> std.json.Value {
+    let source = object_json([("SourceRef", object_json([("Source", text_json(alias))]))])
+    object_json([("Column", object_json([("Expression", source), ("Property", property.clone())]))])
+}
+
+priv fn ranking_payload(name: str, alias: str, entity: str, query: std.json.Value, column: std.json.Value) -> std.json.Value {
+    let subquery = object_json([("Subquery", object_json([("Query", query.clone())]))])
+    let inner = object_json([("Name", text_json(name)), ("Expression", subquery), ("Type", count_json(2))])
+    let outer = object_json([("Name", text_json(alias)), ("Entity", text_json(entity)), ("Type", count_json(0))])
+    let table = object_json([("SourceRef", object_json([("Source", text_json(name))]))])
+    let membership = object_json([("In", object_json([("Expressions", list_json([column.clone()])), ("Table", table)]))])
+    object_json([
+        ("Version", count_json(2)),
+        ("From", list_json([inner, outer])),
+        ("Where", list_json([object_json([("Condition", membership)])])),
+    ])
+}
+
+priv fn is_plain_query(query: std.json.Value) -> bool {
+    if !object_of_size(query, 5) || !is_int(at(query, ["Version"]), 2) || !at(query, ["From"]).is_array() { return false }
+    for source in items_of(at(query, ["From"])) {
+        if !object_of_size(source, 3) || !is_int(at(source, ["Type"]), 0) { return false }
+    }
+    true
+}
+
+priv fn top_n_semantics(raw: std.json.Value) -> Option<Semantics> {
+    let payload = at(raw, ["filter"])
+    let sources = items_of(at(payload, ["From"]))
+    if sources.len() != 2 { return .None }
+    let query = at(sources[0], ["Expression", "Subquery", "Query"])
+    let selects = items_of(at(query, ["Select"]))
+    let orders = items_of(at(query, ["OrderBy"]))
+    if selects.len() != 1 || orders.len() != 1 { return .None }
+    let .Some(count) = u64_of(at(query, ["Top"])) else { return .None }
+    let .Some(name) = text_at(sources[0], ["Name"]) else { return .None }
+    let .Some(alias) = text_at(sources[1], ["Name"]) else { return .None }
+    let .Some(entity) = text_at(sources[1], ["Entity"]) else { return .None }
+    if is_blank(name) || is_blank(alias) || is_blank(entity) || name == alias || count < 1 || count > MAX_RANKING { return .None }
+    if !is_int(at(orders[0], ["Direction"]), 2) || !object_of_size(orders[0], 2) || !is_plain_query(query) { return .None }
+    let .Some(selected) = text_at(selects[0], ["Name"]) else { return .None }
+    if !object_of_size(selects[0], 2) || selected.is_empty() { return .None }
+    let .Some(bindings) = filter_bindings(.Null, query) else { return .None }
+    let .Some(field) = raw.get_view("field") else { return .None }
+    let .Some(target) = filter_column(field, std.BTreeMap.new<str, str>()) else { return .None }
+    let .Some(metric) = filter_column(at(orders[0], ["Expression"]), bindings.aliases) else { return .None }
+    let column = source_column(alias, at(field, ["Column", "Property"]))
+    let outer = std.BTreeMap.new<str, str>()
+    outer.insert(alias.clone(), entity.clone())
+    let .Some(projected) = filter_column(object_json([("Column", at(selects[0], ["Column"]))]), bindings.aliases) else { return .None }
+    let .Some(filtered) = filter_column(column, outer) else { return .None }
+    let summed = if dv.render_plan.aggregate_filter(metric) is .Some(found) { dv.render_plan.ranks_by_aggregate(found.function) } else { false }
+    if target != projected || target != filtered || !(summed || metric.starts_with("measure:")) { return .None }
+    if !equal(payload, ranking_payload(name, alias, entity, query, column)) { return .None }
+    .Some(Semantics { operator: "top_n", values: [count_json(count), text_json(metric)], clause_target: target })
+}

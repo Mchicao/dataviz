@@ -5,6 +5,9 @@ import type { ConnectionsConfig, ConnectionState } from './api';
 import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
 import { CsvSourceForm } from './CsvSourceForm';
+import { DataPreparation } from './DataPreparation';
+import { ModelCsvForm } from './ModelCsvForm';
+import { MigratedSources } from './MigratedSources';
 import { PostgresSourceForm } from './PostgresSourceForm';
 import { RefreshSchedules } from './RefreshSchedules';
 import './connections.css';
@@ -74,6 +77,20 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
     if (!controller.signal.aborted) { setBusy(false); }
   }
 
+  const replaceBase = (canonical: ConnectionState, message: string) => {
+    setState(canonical);
+    setSourceId((current) => canonical.sources.some((item) => item.id === current) ? current : canonical.sources[0]?.id ?? '');
+    setSelection(null);
+    setError(message);
+  };
+  const acceptImport = async (version: RemoteDurableVersion) => {
+    await onImported(version);
+    const next = await api.discover(active.current?.signal ?? new AbortController().signal);
+    if (active.current?.signal.aborted) { return; }
+    setState(next);
+    setNotice(latestCopy().saved(version.version_number));
+  };
+
   return <section className="dv-connections" aria-label={copy.heading} aria-busy={busy}>
     <div className="dv-connections-heading">
       <h3>{copy.heading}</h3>
@@ -82,26 +99,32 @@ export function DataConnectionsPanel({ apiBaseUrl, projectId, getAccessToken, fe
     {busy && <p role="status">{selection ? copy.importing : copy.loading}</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
+    {state?.status === 'ready' && !!state.model_tables?.length && canImport &&
+      <ModelCsvForm key={`${projectId}-${state.base_version}-${state.base_checksum}`} tables={state.model_tables} api={api} state={state}
+        disabled={busy} locale={locale} onBaseReloaded={replaceBase} onImported={acceptImport} />}
+    {state?.status === 'ready' && (state.migrated_sources ?? state.migration_warnings) !== undefined && <MigratedSources key={`migrated-${projectId}`} api={api} state={state} canImport={canImport && !busy}
+      locale={locale} onBaseReloaded={replaceBase} onImported={acceptImport} />}
     {state?.dataset_refresh_status === 'configured' && <RefreshSchedules key={`refresh-${projectId}-${state.base_version}`} api={api} profiles={state.postgres_profiles ?? []} canManage={canImport} locale={locale} />}
-    {state?.status === 'ready' && <PostgresSourceForm key={`pg-${projectId}-${state.base_version}-${state.base_checksum}`} api={api}
-      state={state} canImport={canImport && !busy} locale={locale} onBaseReloaded={(canonical, message) => {
-        setState(canonical);
-        setSourceId((current) => canonical.sources.some((source) => source.id === current) ? current : canonical.sources[0]?.id ?? '');
-        setSelection(null);
-        setError(message);
-      }} onImported={async (version) => {
-        await onImported(version);
-        const next = await api.discover(active.current?.signal ?? new AbortController().signal);
-        if (active.current?.signal.aborted) { return; }
-        setState(next);
+    {state?.status === 'ready' && (state.postgres_status === 'configured' || !state.migrated_sources) && <PostgresSourceForm key={`pg-${projectId}-${state.base_version}-${state.base_checksum}`} api={api}
+      state={state} canImport={canImport && !busy} locale={locale} onBaseReloaded={replaceBase} onImported={acceptImport} />}
+    {state?.status === 'ready' && canImport && !busy && <details key={`prep-${projectId}-${state.base_version}-${state.base_checksum}`}>
+      <summary>{locale === 'es' ? 'Preparar CSV' : 'Prepare CSV'}</summary>
+      <DataPreparation api={api} state={state} locale={locale} onImported={async (version) => {
+        const signal = active.current?.signal;
+        setError('');
         setNotice(latestCopy().saved(version.version_number));
-      }} />}
+        await onImported(version);
+        if (!signal || signal.aborted) { return; }
+        const next = await api.discover(signal);
+        if (!signal.aborted) { setState(next); setSourceId(next.sources[0]?.id ?? ''); setSelection(null); }
+      }} />
+    </details>}
     {state?.status === 'ready' && <CsvSourceForm key={`${projectId}-${state.base_version}`} api={api}
       state={state} canImport={canImport && !busy} locale={locale} onImported={async (version) => {
         await onImported(version);
         setReload((value) => value + 1);
       }} />}
-    {state && state.sources.length === 0 && <p>{state.status === 'requires_snapshot_backfill'
+    {state && state.sources.length === 0 && (!state.model_tables?.length || state.status !== 'ready') && <p>{state.status === 'requires_snapshot_backfill'
       ? copy.backfill : copy.empty}</p>}
     {source && state && <>
       <label htmlFor={`${id}-source`}>{copy.source}</label>

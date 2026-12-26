@@ -1,0 +1,170 @@
+namespace dv.service_catalog
+
+priv const PROTOTYPE_KEYS: [str; 3] = ["__proto__", "constructor", "prototype"]
+priv const FORBIDDEN_TOKENS: [str; 12] = [
+    "token", "secret", "password", "passwd", "pwd", "api_key", "api-key", "apikey", "authorization", "bearer", "credential", "dsn",
+]
+
+priv fn is_one_of(value: str, options: [str]) -> bool {
+    for option in options {
+        if option == value { return true }
+    }
+    false
+}
+
+priv fn clean_text(value: Option<str>, min_len: u64, max_len: u64, field: str) -> str fails { dv.service_core.ServiceError } {
+    let .Some(text) = value else { fail bookmark_validation_error("Invalid $field.") }
+    let stripped = dv.pycompat.strip(text)
+    let len = stripped.char_count()
+    if len < min_len || len > max_len { fail bookmark_validation_error("Invalid $field length.") }
+    if has_disallowed_control_chars(stripped, false) { fail bookmark_validation_error("Invalid control character in $field.") }
+    stripped
+}
+
+priv fn clean_description(description: Option<str>) -> Option<str> fails { dv.service_core.ServiceError } {
+    let .Some(text) = description else { return .None }
+    if dv.pycompat.strip(text).is_empty() { return .None }
+    .Some(clean_text(description, 1, 500, "description")?)
+}
+
+priv fn validate_bookmark_id(bookmark_id: str) -> str fails { dv.service_core.ServiceError } {
+    if !is_prefixed_hex_id(bookmark_id, "bm_", 32) { fail bookmark_validation_error("Invalid bookmark identifier.") }
+    bookmark_id.clone()
+}
+
+priv fn reject_forbidden(text: str) fails { dv.service_core.ServiceError } {
+    let forbidden = is_one_of(text, PROTOTYPE_KEYS)
+    let lower = std.text.ascii_lower_str(text)
+    for token in FORBIDDEN_TOKENS {
+        if lower.contains(token) { forbidden = true }
+    }
+    if forbidden { fail bookmark_validation_error("Forbidden key in bookmark state.") }
+}
+
+priv fn only_keys(value: std.json.Value, allowed: [str], message: str) fails { dv.service_core.ServiceError } {
+    let .Object { keys, .. } = value else { fail bookmark_validation_error(message) }
+    for i in 0..keys.len() {
+        if !is_one_of(keys.get(i), allowed) { fail bookmark_validation_error(message) }
+    }
+}
+
+priv fn state_entries(raw: Option<view std.json.Value>, max: u64, message: str) -> Vec<(str, std.json.Value)> fails { dv.service_core.ServiceError } {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(value) = raw else { return out }
+    let .Object { keys, values } = value else { fail bookmark_validation_error(message) }
+    if keys.len() > max { fail bookmark_validation_error(message) }
+    for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).clone())) }
+    out
+}
+
+priv fn is_safe_scalar(value: std.json.Value) -> bool {
+    match value {
+        .Null | .Bool { .. } => true
+        .Number { value: number } => if dv.pycompat.is_float_text(number.text) {
+            finite_number(.Some(value)).is_some()
+        } else {
+            dv.store_platform.exact_integer(value).is_some()
+        }
+        .Str { value: text } => text.char_count() <= 1000 && !has_disallowed_control_chars(text, true)
+        .List { .. } | .Object { .. } => false
+    }
+}
+
+priv fn is_scalar_list(value: std.json.Value, min: u64, max: u64) -> bool {
+    let .List { items } = value else { return false }
+    if items.len() < min || items.len() > max { return false }
+    for i in 0..items.len() {
+        if !is_safe_scalar(items.get(i)) { return false }
+    }
+    true
+}
+
+priv fn clean_state_key(key: str) -> str fails { dv.service_core.ServiceError } {
+    let len = key.char_count()
+    if len < 1 || len > 200 || has_disallowed_control_chars(key, false) { fail bookmark_validation_error("Invalid key in bookmark state.") }
+    reject_forbidden(key)?
+    key.clone()
+}
+
+priv fn state_string(value: Option<view std.json.Value>, min_len: u64, max_len: u64, guarded: bool, whitespace: bool) -> str fails { dv.service_core.ServiceError } {
+    let invalid = "Invalid string in bookmark state."
+    let .Some(found) = value else { fail bookmark_validation_error(invalid) }
+    let text = found.as_str() ?? fail bookmark_validation_error(invalid)
+    let len = text.char_count()
+    if len < min_len || len > max_len || has_disallowed_control_chars(text, whitespace) { fail bookmark_validation_error(invalid) }
+    if guarded { reject_forbidden(text)? }
+    text
+}
+
+priv fn copy_string(from: std.json.Value, mut out: std.json.ObjectBuilder, key: str, min_len: u64, max_len: u64, guarded: bool) fails { dv.service_core.ServiceError } {
+    let found = from.get_view(key)
+    if found.is_some() { out.push(key, json_text(state_string(found, min_len, max_len, guarded, false)?)) }
+}
+
+priv fn copy_flag(from: std.json.Value, mut out: std.json.ObjectBuilder, key: str, message: str) fails { dv.service_core.ServiceError } {
+    if from.get_view(key) is .Some(found) { out.push(key, json_flag(found.as_bool() ?? fail bookmark_validation_error(message))) }
+}
+
+priv fn string_list(value: std.json.Value, max: u64, guarded: bool, message: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail bookmark_validation_error(message) }
+    if items.len() > max { fail bookmark_validation_error(message) }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(state_string(.Some(items.get(i)), 1, 200, guarded, false)?) }
+    json_strings(out)
+}
+
+priv fn whole_number(value: Option<view std.json.Value>) -> Option<i64> {
+    let .Some(found) = value else { return .None }
+    let .Some(number) = dv.store_platform.exact_integer(found) else { return .None }
+    if number < 0 { .None } else { .Some(number) }
+}
+
+priv fn finite_number(value: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(found) = value else { return .None }
+    let .Number { value: number } = found else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    let .Some(real) = parsed else { return .None }
+    if std.f64.is_finite(real) { .Some(real) } else { .None }
+}
+
+priv fn float_value(value: f64) -> std.json.Value {
+    .Number { value: std.json.Number { text: dv.pycompat.float_repr(value) } }
+}
+
+priv fn encoded_text_len(text: str) -> u64 {
+    let total: u64 = 2
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\\' || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+            total += 2
+        } else if c < 32 {
+            total += 6
+        } else {
+            total += 1
+        }
+    }
+    total
+}
+
+priv fn encoded_len(value: std.json.Value) -> u64 fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => 4
+        .Bool { value: flag } => if flag { 4 } else { 5 }
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return number.text.len() }
+            let .Some(real) = finite_number(.Some(value)) else { fail bookmark_validation_error("Bookmark state cannot be encoded as JSON.") }
+            dv.pycompat.float_repr(real).len()
+        }
+        .Str { value: text } => encoded_text_len(text)
+        .List { items } => {
+            let total: u64 = if items.len() > 0 { items.len() + 1 } else { 2 }
+            for i in 0..items.len() { total += encoded_len(items.get(i))? }
+            total
+        }
+        .Object { keys, values } => {
+            let total: u64 = if keys.len() > 0 { keys.len() * 2 + 1 } else { 2 }
+            for i in 0..keys.len() { total += encoded_text_len(keys.get(i)) + encoded_len(values.get(i))? }
+            total
+        }
+    }
+}

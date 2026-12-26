@@ -1,0 +1,135 @@
+namespace dv.calculation_extractor
+
+priv const INVALID_CHARREFS: [u32; 34] = [
+    0, 13, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
+    149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+]
+
+priv const CHARREF_TARGETS: [u32; 34] = [
+    65533, 13, 8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143, 144, 8216,
+    8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+]
+
+priv const INVALID_CODEPOINTS: [u32; 126] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 128, 129,
+    130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152,
+    153, 154, 155, 156, 157, 158, 159, 64976, 64977, 64978, 64979, 64980, 64981, 64982, 64983, 64984, 64985, 64986,
+    64987, 64988, 64989, 64990, 64991, 64992, 64993, 64994, 64995, 64996, 64997, 64998, 64999, 65000, 65001, 65002,
+    65003, 65004, 65005, 65006, 65007, 65534, 65535, 131070, 131071, 196606, 196607, 262142, 262143, 327678, 327679,
+    393214, 393215, 458750, 458751, 524286, 524287, 589822, 589823, 655358, 655359, 720894, 720895, 786430, 786431,
+    851966, 851967, 917502, 917503, 983038, 983039, 1048574, 1048575, 1114110, 1114111,
+]
+
+priv const MAX_DECIMAL_DIGITS: u64 = 4300
+priv const MAX_NAME_CHARS: u64 = 32
+
+priv fn refused(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn position(keys: [u32], wanted: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if keys[middle] == wanted { return .Some(middle) }
+        if keys[middle] < wanted { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+priv fn entity(name: str) -> Option<str> {
+    let low: u64 = 0
+    let high = ENTITY_NAMES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match std.text.cmp(ENTITY_NAMES[middle], name) {
+            .Equal => return .Some(ENTITY_TEXTS[middle].clone()),
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+        }
+    }
+    .None
+}
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv struct Reference {
+    end: u64
+    text: str
+}
+
+priv fn code_text(value: u32) -> str {
+    if position(INVALID_CHARREFS, value) is .Some(at) { return std.text.from_scalar(CHARREF_TARGETS[at]) }
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { return "\u{fffd}" }
+    if position(INVALID_CODEPOINTS, value).is_some() { return "" }
+    std.text.from_scalar(value)
+}
+
+priv fn numeric_reference(text: str, hash: u64) -> Option<Reference> fails { Rejected } {
+    let from = hash + 1
+    let radix: u32 = 10
+    if from + 1 < text.len() && (text.byte(from) == 'x' || text.byte(from) == 'X') && hex_value(text.byte(from + 1)).is_some() {
+        radix = 16
+        from += 1
+    }
+    let at = from
+    let value: u32 = 0
+    while at < text.len() && hex_value(text.byte(at)) is .Some(digit) && digit < radix {
+        if value < 0x110000 { value = value * radix + digit }
+        at += 1
+    }
+    if at == from { return .None }
+    if radix == 10 && at - from > MAX_DECIMAL_DIGITS { fail refused("charref_digit_budget") }
+    if at < text.len() && text.byte(at) == ';' { at += 1 }
+    .Some(Reference { end: at, text: code_text(value) })
+}
+
+priv fn named_reference(text: str, from: u64) -> Option<Reference> {
+    let ends: Vec<u64> = []
+    let at = from
+    while at < text.len() && ends.len() < MAX_NAME_CHARS {
+        let c = text.byte(at)
+        if c == 9 || c == 10 || c == 12 || c == ' ' || c == '<' || c == '&' || c == '#' || c == ';' { break }
+        at += std.text.decode_char(text, at).len
+        ends.push(at)
+    }
+    if ends.is_empty() { return .None }
+    if at < text.len() && text.byte(at) == ';' {
+        at += 1
+        ends.push(at)
+    }
+    if entity(text[from..at]) is .Some(found) { return .Some(Reference { end: at, text: found }) }
+    let count = ends.len()
+    while count > 2 {
+        count -= 1
+        let split = ends[count - 1]
+        if entity(text[from..split]) is .Some(found) {
+            return .Some(Reference { end: at, text: "$found${text[split..at]}" })
+        }
+    }
+    .Some(Reference { end: at, text: "&${text[from..at]}" })
+}
+
+pub fn decode_formula(formula: str) -> str fails { Rejected } {
+    let out = ""
+    let from: u64 = 0
+    while (try formula.find_from("&", from)).ok() is .Some(at) {
+        out.push(formula[from..at])
+        let after = at + 1
+        let is_number = after < formula.len() && formula.byte(after) == '#'
+        let found = if is_number { numeric_reference(formula, after)? } else { named_reference(formula, after) }
+        if found is .Some(reference) {
+            out.push(reference.text)
+            from = reference.end
+        } else {
+            out.push("&")
+            from = after
+        }
+    }
+    out.push(formula[from..])
+    out.replace("\r\n", "\n").replace("\r", "\n")
+}

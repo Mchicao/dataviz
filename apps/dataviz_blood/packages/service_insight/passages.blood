@@ -1,0 +1,173 @@
+namespace dv.service_insight
+
+priv const CONTEXT_CHARS: u64 = 240
+
+priv struct Selected {
+    row: CandidateRow
+    hit: RankedHit
+}
+
+priv fn row_reference(row: CandidateRow) -> DocumentRef { DocumentRef { source_id: row.source_id.clone(), document_id: row.document_id.clone() } }
+
+priv fn check_filter(values: Option<Vec<str>>, max_count: u64, max_size: u64) fails { dv.service_core.ServiceError } {
+    let .Some(items) = values else { return () }
+    let sound = !items.is_empty() && items.len() <= max_count
+    for item in items {
+        if is_blank(item) || item.char_count() > max_size || item.contains("\0") { sound = false }
+    }
+    if !sound { fail bad_request("Invalid knowledge filters.") }
+}
+
+priv fn passage_value(document: EnterpriseDocument, chosen: Selected, include_context: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let hit = chosen.hit.clone()
+    let total = document.text.char_count()
+    let meta = document.metadata()
+    if hit.char_start > hit.char_end || hit.char_end > total || !is_text_at(meta, "content_checksum", chosen.row.document_checksum)
+        || char_range(document.text, hit.char_start, hit.char_end) != hit.snippet {
+        fail dv.service_core.ServiceError.access_denied()
+    }
+    let before: Option<str> = .None
+    let after: Option<str> = .None
+    if include_context && hit.char_start > 0 {
+        before = .Some(char_range(document.text, std.u64.saturating_sub(hit.char_start, CONTEXT_CHARS), hit.char_start))
+    }
+    if include_context && hit.char_end < total {
+        after = .Some(char_range(document.text, hit.char_end, std.num.min<u64>(hit.char_end + CONTEXT_CHARS, total)))
+    }
+    let out = Record.new()
+    for key in keys_of(meta) { out.put(key, member(meta, key)) }
+    out.put("id", text_value(document.id))
+    out.put("chunk_id", text_value(chosen.row.chunk_id))
+    out.put("chunk_ix", count_value(chosen.row.ordinal))
+    out.put("score", hit.score.clone())
+    out.put("snippet", text_value(hit.snippet))
+    out.put("char_start", count_value(hit.char_start))
+    out.put("char_end", count_value(hit.char_end))
+    out.put("chunk_checksum", text_value(chosen.row.chunk_checksum))
+    out.put("observed_at", iso_value(document.observed_at))
+    out.put("context_before", optional_value(before))
+    out.put("context_after", optional_value(after))
+    out.finish()
+}
+
+pub fn search_passages(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, search: dv.service_http.Search) -> std.json.Value
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    passages(principal, resource, search, false)?
+}
+
+priv fn passages(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, search: dv.service_http.Search, for_agent: bool) -> std.json.Value
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    authorize_knowledge(principal, resource, .Read)?
+    let project = project_of(resource) ?? fail bad_request("Invalid knowledge search.")
+    if search.limit < 1 || search.limit > 25 { fail bad_request("Invalid knowledge search.") }
+    check_filter(search.source_ids, 20, 200)?
+    check_filter(search.kinds, 10, 64)?
+    let prepared = prepare_query(search.query)?
+    let as_of = Instant.now()
+    let candidates = DocumentRecords.candidates(resource.tenant_id, project, principal.id, CandidateQuery {
+        as_of, terms: prepared.terms.clone(), identifier: prepared.identifier.clone(), source_ids: search.source_ids.clone(), kinds: search.kinds.clone(),
+        require_all: for_agent,
+    })?
+    let truncated = candidates.len() > MAX_CANDIDATES
+    while candidates.len() > MAX_CANDIDATES { let _ = try candidates.pop() }
+    let counts = std.BTreeMap.new<str, u64>()
+    let references: Vec<DocumentRef> = []
+    let selected: Vec<Selected> = []
+    for hit in rank_and_snippet(search.query, candidates, DEFAULT_SNIPPET_CHARS)? {
+        let row = candidates[hit.index].clone()
+        let reference = row_reference(row)
+        let key = reference.key()
+        let count = counts.get_cloned(key) ?? 0
+        if for_agent && count >= 2 {
+            truncated = true
+            continue
+        }
+        if selected.len() == search.limit {
+            truncated = true
+            break
+        }
+        if count == 0 { references.push(reference) }
+        let _ = counts.insert(key, count + 1)
+        selected.push(Selected { row, hit: hit.clone() })
+    }
+    let current = current_documents(principal, resource, references)?
+    let items: Vec<std.json.Value> = []
+    for chosen in selected {
+        let document = current.get_cloned(row_reference(chosen.row).key()) ?? fail dv.service_core.ServiceError.access_denied()
+        items.push(passage_value(document, chosen, search.include_context)?)
+    }
+    authorize_knowledge(principal, resource, .Read)?
+    let out = Record.new()
+    out.put("schema_version", text_value("2.0.0"))
+    out.put("project_id", text_value(project))
+    out.put("as_of", iso_value(as_of))
+    out.put("query", text_value(trimmed(search.query)))
+    out.put("retrieval_version", text_value("rag-v1"))
+    out.put("truncated", flag_value(truncated))
+    out.put("items", list_value(move items))
+    out.finish()
+}
+
+priv struct Window {
+    start: u64
+    stop: u64
+}
+
+priv fn chunk_window(chunks: Vec<DocumentChunk>, index: u64, asked: dv.service_http.DocumentWindow, start: u64) -> Window {
+    let low = chunks[std.u64.saturating_sub(index, asked.neighbor_chunks)].start_char
+    let stop = chunks[std.num.min<u64>(index + asked.neighbor_chunks, chunks.len() - 1)].end_char
+    let target_low = std.num.min<u64>(chunks[index].start_char, std.u64.saturating_sub(chunks[index].end_char, asked.max_chars))
+    let wanted = std.num.max<u64>(start, std.num.max<u64>(low, target_low))
+    Window { start: std.num.min<u64>(stop, wanted), stop }
+}
+
+priv fn chunk_position(chunks: Vec<DocumentChunk>, id: str) -> Option<u64> {
+    for chunk in chunks {
+        if chunk.chunk_id == id { return .Some(chunk.ordinal) }
+    }
+    .None
+}
+
+priv fn is_reference(value: str, max: u64) -> bool { !is_blank(value) && value.char_count() <= max && !value.contains("\0") }
+
+pub fn get_document_window(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, asked: dv.service_http.DocumentWindow) -> std.json.Value
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let missing = dv.service_core.ServiceError.not_found("document", asked.document_id)
+    authorize_knowledge(principal, resource, .Read) catch { _ => fail missing }
+    let project = project_of(resource) ?? fail missing
+    if !is_reference(asked.source_id, 200) || !is_reference(asked.document_id, 512) || !is_reference(asked.chunk_id ?? "x", 512) {
+        fail bad_request("Invalid document reference.")
+    }
+    if asked.neighbor_chunks > 2 || asked.max_chars < 200 || asked.max_chars > 16000 { fail bad_request("Invalid document window.") }
+    let as_of = Instant.now()
+    let reference = DocumentRef { source_id: asked.source_id.clone(), document_id: asked.document_id.clone() }
+    let document = current_documents(principal, resource, [reference.clone()])?.get_cloned(reference.key()) ?? fail missing
+    let chunks = document.chunks()?
+    let total = document.text.char_count()
+    let window = Window { start: std.num.min<u64>(asked.char_start, total), stop: total }
+    if asked.chunk_id is .Some(id) {
+        window = chunk_window(chunks, chunk_position(chunks, id) ?? fail missing, asked, window.start)
+    }
+    let start = window.start
+    let end = std.num.min<u64>(start + asked.max_chars, window.stop)
+    let ids: Vec<str> = []
+    for chunk in chunks {
+        if total == 0 || chunk.start_char < end && chunk.end_char > start { ids.push(chunk.chunk_id.clone()) }
+    }
+    authorize_knowledge(principal, resource, .Read) catch { _ => fail missing }
+    if document.is_expired(Instant.now()) { fail missing }
+    let meta = document.metadata()
+    let out = Record.new()
+    for key in keys_of(meta) { out.put(key, member(meta, key)) }
+    out.put("schema_version", text_value("1.0.0"))
+    out.put("project_id", text_value(project))
+    out.put("as_of", iso_value(as_of))
+    out.put("total_chars", count_value(total))
+    out.put("char_start", count_value(start))
+    out.put("char_end", count_value(end))
+    out.put("chunk_ids", text_list(ids))
+    out.put("text", text_value(char_range(document.text, start, end)))
+    out.put("has_more", flag_value(end < window.stop))
+    out.put("next_char_start", if end < window.stop { count_value(end) } else { .Null })
+    out.finish()
+}

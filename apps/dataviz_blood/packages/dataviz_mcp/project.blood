@@ -1,0 +1,200 @@
+namespace dv.dataviz_mcp
+
+priv fn internal(message: str) -> ToolFailure { failure("MCP_INTERNAL_ERROR", message) }
+
+pub fn authoring_state(token: str, project: str) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    get_json(token, ["api", "projects", project.clone(), "authoring"])?
+}
+
+priv fn head_section(head: std.json.Value, key: str, missing: str) -> std.json.Value fails { ToolFailure } {
+    let held = member(head, key)
+    if !held.is_object() { fail internal(missing) }
+    held
+}
+
+priv fn list_len(value: std.json.Value, key: str) -> u64 {
+    let held = member(value, key)
+    if held.is_array() { held.len() } else { 0 }
+}
+
+priv fn pick_members(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    for key in keys { out.put(key, member(value, key)) }
+    out.finish()
+}
+
+priv fn semantic_summary(semantic: std.json.Value) -> std.json.Value {
+    let counts = Record.new()
+    for key in ["entities", "metrics", "parameters", "filters", "relationships", "rls_intents"] {
+        counts.put(key, number(list_len(semantic, key)))
+    }
+    with_member(pick_members(semantic, ["name", "schema_version"]), "counts", counts.finish())
+}
+
+priv fn presentation_summary(presentation: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(member(presentation, "pages")) {
+        pages.push(with_member(pick_members(page, ["page_id", "name"]), "visual_count", number(list_len(page, "visuals"))))
+    }
+    let out = Record.new()
+    out.put("schema_version", member(presentation, "schema_version"))
+    out.put("page_count", number(pages.len()))
+    out.put("pages", list(pages))
+    out.finish()
+}
+
+priv fn interaction_summary(interaction: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", member(interaction, "schema_version"))
+    out.put("page_count", number(list_len(interaction, "pages")))
+    out.put("global_filter_count", number(list_len(interaction, "global_filters")))
+    out.finish()
+}
+
+pub fn inspect_project(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let head = require_head(authoring_state(token, project)?)?
+    let semantic = head_section(head, "semantic", "Canonical semantic model is missing.")?
+    let presentation = head_section(head, "presentation", "Canonical presentation IR is missing.")?
+    let interaction = head_section(head, "interaction", "Canonical interaction IR is missing.")?
+    if !member(presentation, "pages").is_array() { fail internal("Canonical presentation pages invalid.") }
+    let out = Record.new()
+    out.put("project_id", text(project))
+    out.put("doc_id", member(presentation, "doc_id"))
+    out.put("custom_visual_capabilities", literal(dv.custom_visual.CUSTOM_VISUAL_CAPABILITIES_JSON))
+    out.put("head", pick_members(head, ["id", "version_number", "checksum"]))
+    out.put("semantic", semantic_summary(semantic))
+    out.put("presentation", presentation_summary(presentation))
+    out.put("interaction", interaction_summary(interaction))
+    out.finish()
+}
+
+priv fn section_of_target(target: str) -> str fails { ToolFailure } {
+    match target {
+        "entity" => "entities",
+        "metric" => "metrics",
+        "parameter" => "parameters",
+        "filter" => "filters",
+        "relationship" => "relationships",
+        "rls_intent" => "rls_intents",
+        _ => fail invalid_argument("Unknown semantic target."),
+    }
+}
+
+pub fn inspect_semantic_element(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let target = req_str(args, "target")?
+    let section = section_of_target(target)?
+    let name = req_nonempty_trimmed(args, "name")?
+    let head = require_head(authoring_state(token, project)?)?
+    if !has(head, "version_number") { fail internal("Missing head version number.") }
+    let items = member(member(head, "semantic"), section)
+    if !items.is_array() { fail internal("Missing semantic section.") }
+    for entry in items_of(items) {
+        if !is_text(entry, "name", name) { continue }
+        let out = Record.new()
+        out.put("project_id", text(project))
+        out.put("version_number", member(head, "version_number"))
+        out.put("target", text(target))
+        out.put("name", text(name))
+        out.put("data", entry.clone())
+        return out.finish()
+    }
+    fail failure("MCP_RESOURCE_UNAVAILABLE", "Resource is not available.")
+}
+
+pub fn list_versions(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let state = authoring_state(token, project)?
+    if !member(state, "history").is_array() { fail internal("Version history is invalid.") }
+    let versions: Vec<std.json.Value> = []
+    for row in items_of(member(state, "history")) {
+        if !row.is_object() { continue }
+        versions.push(pick_members(
+            row,
+            ["id", "version_number", "checksum", "parent_version_id", "created_by", "message", "created_at"],
+        ))
+    }
+    let out = Record.new()
+    out.put("project_id", text(project))
+    out.put("published_version", member(state, "published_version"))
+    out.put("versions", list(versions))
+    let result = out.finish()
+    if !sdk_result_fits(result) {
+        fail failure(
+            "MCP_HISTORY_TOO_LARGE",
+            "Version list exceeds the 64 KiB response budget. Use versions with action list.",
+        )
+    }
+    result
+}
+
+priv fn versions_page(token: str, project: str, limit: u64, cursor: Option<str>) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let query: Vec<(str, str)> = [("limit", "$limit")]
+    if cursor is .Some(content) { query.push(("cursor", content.clone())) }
+    get_query(token, ["api", "projects", project.clone(), "authoring", "versions"], query)?
+}
+
+pub fn list_versions_page(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let limit = opt_int(args, "limit", DEFAULT_HISTORY_LIMIT.to_i64())?
+    if limit < 1 || limit > MAX_HISTORY_LIMIT.to_i64() { fail invalid_argument("limit must be an integer between 1 and 100.") }
+    let cursor = opt_nullable_str(args, "cursor")?
+    if cursor is .Some(content) {
+        if content.is_empty() || content.len() > MAX_HISTORY_CURSOR_LENGTH { fail invalid_argument("Invalid history cursor.") }
+    }
+    let whole = versions_page(token, project, limit.to_u64(), cursor)?
+    if sdk_result_fits(whole) { return whole }
+    let low: u64 = 1
+    let over = list_len(whole, "versions")
+    let best: Option<std.json.Value> = .None
+    while low < over {
+        let middle = (low + over - 1) / 2
+        let candidate = versions_page(token, project, middle, cursor)?
+        if sdk_result_fits(candidate) {
+            best = .Some(candidate)
+            low = middle + 1
+        } else {
+            over = middle
+        }
+    }
+    let .Some(found) = best else {
+        fail failure("MCP_HISTORY_TOO_LARGE", "A history identity exceeds the response budget.")
+    }
+    found
+}
+
+pub fn get_authoring_version(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let version = req_id(args, "version_id")?
+    let result = get_json(token, ["api", "projects", project, "authoring", "versions", version])?
+    if !sdk_result_fits(result) {
+        fail failure(
+            "MCP_VERSION_TOO_LARGE",
+            "The complete version exceeds the response budget. Read its model with analysis_context sections and its values with runtime_state_get and visual.",
+        )
+    }
+    result
+}
+
+pub fn connector_capabilities(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let _ = get_json(token, ["api", "projects", project, "access"])?
+    get_json(token, ["api", "connectors"])?
+}
+
+pub fn search_visuals(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let query = opt_nullable_str(args, "query")?
+    if std.text.char_count(query ?? "") > 100 { fail invalid_argument("query must be at most 100 characters.") }
+    let category = opt_nullable_str(args, "category")?
+    let intent = opt_nullable_str(args, "intent")?
+    if std.text.char_count(intent ?? "") > 64 { fail invalid_argument("intent must be at most 64 characters.") }
+    let limit = opt_int(args, "limit", 15)?
+    if limit < 1 || limit > 50 { fail invalid_argument("limit must be between 1 and 50.") }
+    let _ = get_json(token, ["api", "projects", project, "access"])?
+    dv.custom_visual.search_visual_capabilities(query, category, intent, limit.to_u64()) catch {
+        problem => fail invalid_argument(problem.message)
+    }
+}

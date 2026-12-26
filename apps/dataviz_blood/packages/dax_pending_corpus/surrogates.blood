@@ -1,0 +1,80 @@
+namespace dv.dax_pending_corpus
+
+priv fn identifier(token: str) -> str {
+    let value = dv.pycompat.strip(token)
+    if value.starts_with("'") && value.ends_with("'") {
+        if value.len() < 2 { return "" }
+        return value[1..value.len() - 1].clone().replace("''", "'")
+    }
+    value
+}
+
+priv fn after_keyword(s: str, prefix: str, require_second: bool) -> Option<str> {
+    if !s.starts_with(prefix) || s.len() == prefix.len() { return .None }
+    let first = std.text.decode_char(s, prefix.len())
+    if !dv.pycompat.is_space(first.c) || (require_second && s.len() == prefix.len() + first.len) { return .None }
+    .Some(dv.pycompat.lstrip(s[prefix.len()..]))
+}
+
+priv fn column_name(rest: str) -> str {
+    if rest.is_empty() { return "" }
+    let first = std.text.decode_char(rest, 0)
+    let end = rest.find_from("=", first.len) ?? rest.len()
+    identifier(rest[..end])
+}
+
+priv fn annotation(s: str) -> Option<str> {
+    let rest = after_keyword(s, "annotation", false)?
+    let marker = "PBI_Bridge_CaseOriginal"
+    if !rest.starts_with(marker) { return .None }
+    let assignment = dv.pycompat.lstrip(rest[marker.len()..])
+    if !assignment.starts_with("=") || assignment.len() == 1 { return .None }
+    .Some(dv.pycompat.strip(assignment[1..]))
+}
+
+priv fn add_mapping(mut mappings: std.BTreeMap<(str, str), str>, key: (str, str), value: str) fails { dv.dax_oracle.Rejected } {
+    if mappings.get_view(key) is .Some(previous) && previous != value { fail dv.dax_oracle.reject("ambiguous_case_surrogate") }
+    mappings.insert(key.clone(), value.clone())
+}
+
+priv fn original(raw: str) -> str fails { dv.dax_oracle.Rejected } {
+    let limits = dv.json.Limits { max_depth: 200, max_nodes: 1500000, max_string: 4194304, max_number_len: 4400 }
+    let parsed = dv.json.parse(raw, limits) catch {
+        dv.json.ParseError { .. } => fail dv.dax_oracle.reject("invalid_case_surrogate_annotation"),
+    }
+    let .Str(name) = parsed else { fail dv.dax_oracle.reject("invalid_case_surrogate_annotation") }
+    if name.is_empty() { fail dv.dax_oracle.reject("invalid_case_surrogate_annotation") }
+    name.clone()
+}
+
+priv fn discover(files: Vec<str>, mut work: dv.dax_oracle.Work) -> std.BTreeMap<(str, str), str> fails { dv.dax_oracle.Rejected } {
+    let mappings = std.BTreeMap.new<(str, str), str>()
+    for file in files {
+        work.tick()?
+        let table = ""
+        let column = ""
+        let start: u64 = 0
+        for i in 0..=file.len() {
+            if i < file.len() && !(file.byte(i) is '\n' | 28 | 29 | 30) { continue }
+            work.tick()?
+            let end = if i > start && file.byte(i - 1) == '\r' { i - 1 } else { i }
+            let line: view str = file[start..end]
+            start = i + 1
+            if after_keyword(line, "table", true) is .Some(rest) {
+                table = identifier(rest)
+                column = ""
+                continue
+            }
+            let trimmed = dv.pycompat.lstrip(line)
+            if after_keyword(trimmed, "column", true) is .Some(rest) {
+                column = column_name(rest)
+                continue
+            }
+            if !table.is_empty() && !column.is_empty() && annotation(trimmed) is .Some(raw) {
+                let name = original(raw)?
+                add_mapping(mut mappings, (table.clone(), name), column)?
+            }
+        }
+    }
+    mappings
+}

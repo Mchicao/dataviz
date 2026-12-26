@@ -1,0 +1,300 @@
+namespace dv.service_sources
+
+pub const EXTRACT_BATCH_SIZE: u64 = 256
+pub const EXTRACT_CURSOR_NAME: str = "dv_extract_cursor"
+
+priv const FETCH_BATCH_SQL: str = "FETCH FORWARD 256 FROM dv_extract_cursor"
+priv const CLOSE_CURSOR_SQL: str = "CLOSE dv_extract_cursor"
+priv const BEGIN_READ_ONLY_SQL: str = "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"
+priv const SET_TIMEOUT_SQL: str = "SELECT set_config('statement_timeout', $$1::text, true)"
+priv const DISCOVER_SQL: str = "SELECT column_name, data_type, udt_name, is_nullable, numeric_precision, numeric_scale FROM information_schema.columns WHERE table_schema=$$1::text AND table_name=$$2::text ORDER BY ordinal_position LIMIT $$3::bigint"
+priv const ANSWER_GRACE_MILLIS: u64 = 5000
+priv const MAX_TIMEOUT_MILLIS: u64 = 2147483647
+
+pub shareable service PostgresSessions {
+    fn connect(config: PostgresConfig, password: str) -> u64 fails { dv.service_core.ServiceError }
+    fn begin_read_only(session: u64, timeout_ms: u64) fails { dv.service_core.ServiceError }
+    fn refresh_timeout(session: u64, timeout_ms: u64) fails { dv.service_core.ServiceError }
+    fn discover_relation(session: u64, schema_name: str, table_name: str, column_limit: u64) -> PostgresTableInfo fails { dv.service_core.ServiceError }
+    fn open_stream(session: u64, statement: str, params: Vec<PredicateValue>) fails { dv.service_core.ServiceError }
+    fn fetch_batch(session: u64, schema: Vec<PhysicalField>) -> Option<Batch> fails { dv.service_core.ServiceError }
+    fn close(session: u64)
+}
+
+priv linear struct ExtractSession {
+    conn: pg.Conn
+    in_transaction: bool
+    cursor_open: bool
+    expires: u64
+}
+
+priv struct ExtractTable {
+    slots: Vec<Option<ExtractSession>>
+    free: Vec<u64>
+}
+
+priv fn put_extract(table: std.sync.Shared<std.sync.Mutex<ExtractTable>>, wanted: Option<u64>, move session: ExtractSession) -> (u64, Option<ExtractSession>) {
+    std.sync.Shared.with_mutex<ExtractTable, (u64, Option<ExtractSession>)>(table, |mut state: ExtractTable| -> (u64, Option<ExtractSession>) {
+        let reusable = wanted
+        if reusable is .None { reusable = try state.free.pop() }
+        if reusable is .Some(id) {
+            return (id, std.mem.replace<Option<ExtractSession>>(mut state.slots[id], .Some(move session)))
+        }
+        state.slots.push(.Some(move session))
+        (state.slots.len() - 1, .None)
+    })
+}
+
+priv fn take_extract(table: std.sync.Shared<std.sync.Mutex<ExtractTable>>, id: u64, retire: bool) -> Option<ExtractSession> {
+    std.sync.Shared.with_mutex<ExtractTable, Option<ExtractSession>>(table, |mut state: ExtractTable| -> Option<ExtractSession> {
+        if id >= state.slots.len() { return .None }
+        let taken = std.mem.replace<Option<ExtractSession>>(mut state.slots[id], .None)
+        if retire && taken.is_some() { state.free.push(id) }
+        move taken
+    })
+}
+
+priv fn close_extract(move found: Option<ExtractSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move found {
+        .Some(session) => {
+            let open = move session
+            roll_back(mut open)
+            let ExtractSession { conn, .. } = move open
+            pg.Conn.close(move conn)
+        }
+        .None => ()
+    }
+}
+
+priv fn close_extracts(move table: std.sync.Shared<std.sync.Mutex<ExtractTable>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sync.Shared.release_mutex_with<ExtractTable>(move table, |move state: ExtractTable| {
+        let ExtractTable { slots, .. } = move state
+        for slot in move slots { close_extract(move slot) }
+    })
+}
+
+@inline
+priv fn on_extract<T>(
+    table: std.sync.Shared<std.sync.Mutex<ExtractTable>>,
+    id: u64,
+    body: |mut ExtractSession| -> Result<T, dv.service_core.ServiceError> from { body },
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    match move take_extract(table, id, false) {
+        .None => fail unreadable()
+        .Some(found) => {
+            let session = move found
+            let alive = !session.conn.is_closed()
+            let outcome = body(mut session)
+            if alive && session.conn.is_closed() { std.Log.warn("extract_postgres_connection_closed") }
+            let (_, displaced) = put_extract(table, .Some(id), move session)
+            close_extract(move displaced)
+            match move outcome {
+                .Ok(value) => move value
+                .Err(problem) => fail problem
+            }
+        }
+    }
+}
+
+priv fn extraction_stopped() -> dv.service_core.ServiceError { budget_error("Source extraction cancelled or exceeded its time budget.") }
+
+priv fn extract_problem(problem: pg.Error, expires: u64) -> dv.service_core.ServiceError needs { std.sys.Clock } {
+    if server_code(problem) == .Some("57014") || std.sys.Clock.now() >= expires { extraction_stopped() } else { unreadable() }
+}
+
+priv fn roll_back(mut session: ExtractSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let expires = after_millis(ANSWER_GRACE_MILLIS)
+    if session.cursor_open {
+        let _ = before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try session.conn.simple_query(CLOSE_CURSOR_SQL) })
+        session.cursor_open = false
+    }
+    if session.in_transaction {
+        let _ = before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try session.conn.simple_query("ROLLBACK") })
+        session.in_transaction = false
+    }
+}
+
+priv fn run_extract(mut session: ExtractSession, statement: str, params: Vec<pg.Param>) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let expires = session.expires
+    let outcome: Result<pg.QueryResult, pg.Error> = before<pg.QueryResult>(expires, || -> Result<pg.QueryResult, pg.Error> { try session.conn.query(statement, params, 0, .None) })
+    match move outcome {
+        .Ok(found) => move found,
+        .Err(problem) => {
+            let mapped = extract_problem(problem, expires)
+            roll_back(mut session)
+            fail mapped
+        }
+    }
+}
+
+priv fn set_timeout(mut session: ExtractSession, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let millis = std.num.min<u64>(std.num.max<u64>(timeout_ms, 1), MAX_TIMEOUT_MILLIS)
+    session.expires = after_millis(millis + ANSWER_GRACE_MILLIS)
+    let _ = run_extract(mut session, SET_TIMEOUT_SQL, [pg.Param.text("$millis")])?
+}
+
+priv fn begin_extract(mut session: ExtractSession, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let expires = after_millis(std.u64.saturating_add(timeout_ms, ANSWER_GRACE_MILLIS))
+    let started: Result<Vec<pg.QueryResult>, pg.Error> = before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try session.conn.simple_query(BEGIN_READ_ONLY_SQL) })
+    if started is .Err(problem) { fail extract_problem(problem, expires) }
+    session.in_transaction = true
+    set_timeout(mut session, timeout_ms)?
+    let settings = exact_text_settings(session.conn)
+    if settings.is_empty() { return }
+    let applied: Result<Vec<pg.QueryResult>, pg.Error> = before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try session.conn.simple_query(settings) })
+    if applied is .Err(problem) {
+        let mapped = extract_problem(problem, expires)
+        roll_back(mut session)
+        fail mapped
+    }
+}
+
+priv fn text_at(row: Vec<Option<Vec<u8>>>, at: u64) -> Option<str> fails { dv.service_core.ServiceError } {
+    if at >= row.len() { fail unreadable() }
+    let .Some(bytes) = row[at] else { return .None }
+    .Some(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail unreadable() })
+}
+
+priv fn small_number(text: Option<str>) -> Option<u8> {
+    let .Some(found) = text else { return .None }
+    try std.num.parse_u8(found)
+}
+
+priv fn column_info(row: Vec<Option<Vec<u8>>>) -> PostgresColumnInfo fails { dv.service_core.ServiceError } {
+    let name = text_at(row, 0)? ?? fail unreadable()
+    let data_type = text_at(row, 1)?
+    let udt_name = text_at(row, 2)?
+    let is_nullable = text_at(row, 3)? ?? fail unreadable()
+    PostgresColumnInfo {
+        name,
+        neutral_type: neutral_type(data_type, udt_name),
+        source_type: data_type ?? "",
+        nullable: .Some(is_nullable == "YES"),
+        precision: small_number(text_at(row, 4)?),
+        scale: small_number(text_at(row, 5)?),
+    }
+}
+
+priv fn discover(mut session: ExtractSession, schema_name: str, table_name: str, column_limit: u64) -> PostgresTableInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let _ = quote_column(schema_name)?
+    let _ = quote_column(table_name)?
+    if column_limit < 1 || column_limit > 500 { fail refused("Invalid column discovery budget") }
+    let params: Vec<pg.Param> = [pg.Param.text(schema_name), pg.Param.text(table_name), pg.Param.text("${column_limit + 1}")]
+    let found = run_extract(mut session, DISCOVER_SQL, params)?
+    if found.rows.is_empty() || found.rows.len() > column_limit {
+        roll_back(mut session)
+        fail refused("Relation is missing or exceeds the column budget")
+    }
+    let columns: Vec<PostgresColumnInfo> = []
+    for row in found.rows { columns.push(column_info(row)?) }
+    PostgresTableInfo { schema_name: schema_name.clone(), name: table_name.clone(), columns }
+}
+
+priv fn bound(value: PredicateValue) -> pg.Param {
+    match value {
+        .Null => pg.Param.null(),
+        .Bool(flag) => pg.Param.ext(BOOL_OID, false, .Some(std.bytes.of_str(if flag { "t" } else { "f" }))),
+        .Int64(number) => pg.Param.ext(INT8_OID, false, .Some(std.bytes.of_str("$number"))),
+        .Float64(number) => pg.Param.ext(FLOAT8_OID, false, .Some(std.bytes.of_str(dv.pycompat.float_repr(number)))),
+        .String(text) => pg.Param.text(text),
+    }
+}
+
+priv fn open_cursor(mut session: ExtractSession, statement: str, params: Vec<PredicateValue>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if !statement.starts_with("SELECT ") || statement.contains(";") {
+        roll_back(mut session)
+        fail refused("Only a single SELECT statement may be opened as a cursor.")
+    }
+    let values: Vec<pg.Param> = []
+    for param in params { values.push(bound(param)) }
+    let _ = run_extract(mut session, "DECLARE $EXTRACT_CURSOR_NAME NO SCROLL CURSOR FOR $statement", values)?
+    session.cursor_open = true
+}
+
+priv fn fetch_rows(mut session: ExtractSession, schema: Vec<PhysicalField>) -> Option<Batch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if !session.cursor_open { return .None }
+    let found = run_extract(mut session, FETCH_BATCH_SQL, [])?
+    if found.rows.is_empty() { return .None }
+    let pg.QueryResult { fields, rows, .. } = move found
+    let decoded: Result<Batch, dv.service_core.ServiceError> = try batch_from_rows(PgRows { fields, rows }, schema)
+    match move decoded {
+        .Ok(batch) => .Some(batch),
+        .Err(problem) => {
+            roll_back(mut session)
+            fail problem
+        }
+    }
+}
+
+priv fn unreadable_authorities() -> dv.service_core.ServiceError { refused("The additional certificate authorities could not be read") }
+
+priv fn trust_store(authorities: Option<str>) -> tls.TrustStore needs { std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let native: Option<std.sys.RootSource> = try std.sys.TlsRoots.system_roots()
+    let .Some(pem) = authorities else {
+        let .Some(source) = native else { return tls.TrustStore.new() }
+        return tls.TrustStore.from_source(source) catch { _ => tls.TrustStore.new() }
+    }
+    let added = tls.TrustStore.from_pem(pem) catch { _ => fail unreadable_authorities() }
+    if added.len() == 0 { fail unreadable_authorities() }
+    match native {
+        .Some(.Pem { bytes }) => {
+            let joined = std.bytes.Bytes.new()
+            joined.push_str(pem)
+            joined.push_str("\n")
+            joined.push_bytes(bytes.view_of())
+            tls.TrustStore.from_pem(joined.view_of()) catch { _ => fail unreadable_authorities() }
+        }
+        .Some(.Der { certs, .. }) => {
+            for der in certs { let _ = try added.insert_der(der) }
+            added
+        }
+        .None => added
+    }
+}
+
+priv fn connect_extract(config: PostgresConfig, password: str, authorities: Option<str>) -> pg.Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    config.validate()?
+    if config.sslmode != "verify-full" { fail refused("Configured extracts require verified TLS with sslmode=verify-full") }
+    let roots = trust_store(authorities)?
+    let millis = std.num.max<u64>((std.num.min<f64>(config.connect_timeout_seconds, 3600.0) * 1000.0).to_u64(), 1)
+    let expires = after_millis(millis)
+    let addresses: Vec<std.sys.IpAddr> = []
+    let names = std.sys.Dns.resolve(config.host) catch { _ => fail unreadable() }
+    for name in names { addresses.push(std.sys.IpAddr.parse(name) catch { std.Malformed { .. } => fail unreadable() }) }
+    let stream = dial(addresses, config.port, expires) catch { _ => fail unreadable() }
+    let settings = pg.Config {
+        host: config.host.clone(), port: config.port, user: config.username.clone(), password: password.clone(), database: config.database.clone(),
+        sslmode: .Require, connect_timeout_ms: std.num.max<u64>(millis_left(expires), 1),
+    }
+    pg.connect_with_stream_roots(settings, move stream, move roots) catch { _ => fail unreadable() }
+}
+
+pub layer PostgresSessions.VerifiedTls(authorities: Option<str>): PostgresSessions
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    let table: std.sync.Shared<std.sync.Mutex<ExtractTable>> = std.sync.Shared.new_mutex<ExtractTable>(ExtractTable { slots: [], free: [] })
+    defer close_extracts(move table)
+
+    fn connect(config: PostgresConfig, password: str) -> u64 fails { dv.service_core.ServiceError } {
+        let conn = connect_extract(config, password, authorities)?
+        let (id, displaced) = put_extract(table, .None, ExtractSession { conn, in_transaction: false, cursor_open: false, expires: std.u64.MAX })
+        close_extract(move displaced)
+        id
+    }
+    fn begin_read_only(session: u64, timeout_ms: u64) fails { dv.service_core.ServiceError } {
+        on_extract<()>(table, session, |mut open: ExtractSession| -> Result<(), dv.service_core.ServiceError> { try begin_extract(mut open, timeout_ms) })?
+    }
+    fn refresh_timeout(session: u64, timeout_ms: u64) fails { dv.service_core.ServiceError } {
+        on_extract<()>(table, session, |mut open: ExtractSession| -> Result<(), dv.service_core.ServiceError> { try set_timeout(mut open, timeout_ms) })?
+    }
+    fn discover_relation(session: u64, schema_name: str, table_name: str, column_limit: u64) -> PostgresTableInfo fails { dv.service_core.ServiceError } {
+        on_extract<PostgresTableInfo>(table, session, |mut open: ExtractSession| -> Result<PostgresTableInfo, dv.service_core.ServiceError> { try discover(mut open, schema_name, table_name, column_limit) })?
+    }
+    fn open_stream(session: u64, statement: str, params: Vec<PredicateValue>) fails { dv.service_core.ServiceError } {
+        on_extract<()>(table, session, |mut open: ExtractSession| -> Result<(), dv.service_core.ServiceError> { try open_cursor(mut open, statement, params) })?
+    }
+    fn fetch_batch(session: u64, schema: Vec<PhysicalField>) -> Option<Batch> fails { dv.service_core.ServiceError } {
+        on_extract<Option<Batch>>(table, session, |mut open: ExtractSession| -> Result<Option<Batch>, dv.service_core.ServiceError> { try fetch_rows(mut open, schema) })?
+    }
+    fn close(session: u64) { close_extract(move take_extract(table, session, true)) }
+}

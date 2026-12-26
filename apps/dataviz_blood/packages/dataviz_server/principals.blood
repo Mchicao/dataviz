@@ -1,0 +1,58 @@
+namespace dv.dataviz_server
+
+priv const REFRESH_ISSUER: str = "dataviz://worker/refresh"
+priv const REFRESH_AUDIENCE: str = "dataviz-worker"
+priv const DEFAULT_TTL_SECONDS: i64 = 3600
+priv const SECOND_NS: i64 = 1000000000
+
+pub shareable service PrincipalIdentityGrants {
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.service_http.Grants fails { dv.service_core.ServiceError };
+}
+
+@derive(Copy)
+pub struct DurablePrincipalResolver {
+    priv ttl_seconds: i64
+}
+
+pub fn DurablePrincipalResolver.new() -> DurablePrincipalResolver { DurablePrincipalResolver { ttl_seconds: DEFAULT_TTL_SECONDS } }
+
+pub fn DurablePrincipalResolver.with_ttl_seconds(ttl_seconds: i64) -> DurablePrincipalResolver fails { dv.service_core.ServiceError } {
+    if ttl_seconds <= 0 { fail dv.service_core.ServiceError.bad_request("ttl_seconds must be positive.") }
+    DurablePrincipalResolver { ttl_seconds }
+}
+
+priv fn refresh_scopes(grants: dv.service_http.Grants) -> Vec<dv.service_core.Scope> {
+    let owner = grants.roles.contains("owner")
+    let editor = grants.roles.contains("editor")
+    let scopes: Vec<dv.service_core.Scope> = []
+    if owner || editor || grants.roles.contains("viewer") { scopes.push(.Read) }
+    if owner || editor || grants.permissions.contains(dv.service_core.Permission.ManageConnections.text())
+        || grants.permissions.contains(dv.service_core.Permission.Author.text()) {
+        scopes.push(.Write)
+    }
+    if owner { scopes.push(.Admin) }
+    scopes
+}
+
+priv fn expiry(ttl_seconds: i64) -> Option<i64> needs { std.sys.Clock } {
+    try { .Some(std.time.wall_ns().checked_add(ttl_seconds.checked_mul(SECOND_NS)?)?) } catch { _ => .None }
+}
+
+pub fn DurablePrincipalResolver.resolve(resolver: DurablePrincipalResolver, tenant_id: str, principal_id: str) -> dv.service_core.Principal
+    needs { PrincipalIdentityGrants, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let grants = PrincipalIdentityGrants.principal_identity_grants(tenant_id, principal_id)?
+    if grants.roles.is_empty() && grants.permissions.is_empty() {
+        fail dv.service_core.ServiceError.new("The refresh identity no longer exists.", 403, "REFRESH_IDENTITY_REVOKED")
+    }
+    let .Some(ns) = expiry(resolver.ttl_seconds) else { fail dv.service_core.ServiceError.internal("principal ttl overflow") }
+    dv.service_core.Principal {
+        id: principal_id.clone(),
+        tenant_id: tenant_id.clone(),
+        issuer: REFRESH_ISSUER,
+        audiences: [REFRESH_AUDIENCE],
+        scopes: refresh_scopes(grants),
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns },
+    }
+}

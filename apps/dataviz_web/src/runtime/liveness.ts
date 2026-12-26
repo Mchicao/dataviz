@@ -7,7 +7,7 @@ import type {
 } from './types';
 
 function livenessPolicyFor(kind: string): LivenessPolicy {
-  return kind === 'text_box' ? 'decorative' : 'requires_marks';
+  return kind === 'text_box' || kind === 'image' ? 'decorative' : 'requires_marks';
 }
 
 function resultSize(value: QueryResult | undefined): number {

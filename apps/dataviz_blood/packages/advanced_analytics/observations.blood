@@ -1,0 +1,183 @@
+namespace dv.advanced_analytics
+
+pub const MAX_FACTORS: u64 = 12
+priv const MAX_ROWS: u64 = 50000
+priv const MAX_PARAMETERS: u64 = 256
+
+@derive(Copy)
+priv struct Observation {
+    row: u64
+    count: f64
+    measure: f64
+}
+
+@derive(Copy)
+priv struct Thresholds {
+    alpha: f64
+    min_group: f64
+    max_depth: u64
+}
+
+priv struct Factors {
+    names: Vec<str>
+    cuts: Vec<Option<Vec<f64>>>
+    summary: Vec<std.json.Value>
+}
+
+priv struct Lookup {
+    positions: std.BTreeMap<str, u64>
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+priv fn new_lookup() -> Lookup { Lookup { positions: std.BTreeMap.new<str, u64>(), keys: [], values: [] } }
+
+priv fn is_blank(content: str) -> bool {
+    for c in content.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn factor_names(input: std.json.Value) -> Vec<str> fails { Failure } {
+    let names = array(input, "factors")?
+    if names.len() == 0 || names.len() > MAX_FACTORS { fail failure("invalid_factors") }
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let .Some(item) = names.at_view(i) else { break }
+        let name = item.as_str() ?? fail failure("invalid_factors")
+        if is_blank(name) || name.len() > 1024 || out.contains(name) { fail failure("invalid_factors") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn thresholds(input: std.json.Value) -> Thresholds fails { Failure } {
+    let alpha = number_or(input, "alpha", 0.05)?
+    let min_group = number_or(input, "min_group", 10.0)?
+    let depth = number_or(input, "max_depth", 3.0)?
+    if alpha <= 0.0 || alpha >= 0.5 || min_group < 1.0 || min_group > 1e9 { fail failure("invalid_threshold") }
+    if depth < 1.0 || depth > 4.0 || std.f64.fract(depth) != 0.0 { fail failure("invalid_depth") }
+    Thresholds { alpha, min_group, max_depth: depth.to_u64() }
+}
+
+priv fn row_count(row: std.json.Value) -> f64 fails { Failure } {
+    let .Some(raw) = row.get_view("count") else { fail failure("invalid_row") }
+    let count = finite_number(raw) ?? fail failure("invalid_count")
+    if count < 0.0 || std.f64.fract(count) != 0.0 || count > 9007199254740991.0 { fail failure("invalid_count") }
+    count
+}
+
+priv fn outcome_measure(outcome: std.json.Value, target: Option<str>) -> f64 fails { Failure } {
+    let .Some(key) = target else { return finite_number(outcome) ?? fail failure("invalid_outcome") }
+    let found = scalar_key(outcome) ?? fail failure("invalid_outcome")
+    if found == key { 1.0 } else { 0.0 }
+}
+
+priv fn observations(rows: std.json.Value, factor_count: u64, target: Option<str>) -> Vec<Observation> fails { Failure } {
+    if rows.len() > MAX_ROWS { fail failure("too_many_rows") }
+    let out: Vec<Observation> = []
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { break }
+        if !row.is_object() || row.len() != 3 { fail failure("invalid_row") }
+        let count = row_count(row)?
+        let .Some(outcome) = row.get_view("outcome") else { fail failure("invalid_row") }
+        let measure = if outcome.is_null() { 0.0 } else { outcome_measure(outcome, target)? }
+        let .Some(members) = row.get_view("members") else { fail failure("invalid_row") }
+        if !members.is_array() { fail failure("invalid_row") }
+        if members.len() != factor_count { fail failure("invalid_members") }
+        if !outcome.is_null() && count > 0.0 { out.push(Observation { row: i, count, measure }) }
+    }
+    out
+}
+
+priv fn member_at(rows: std.json.Value, row: u64, factor: u64) -> std.json.Value {
+    let .Some(item) = rows.at_view(row) else { return .Null }
+    let .Some(members) = item.get_view("members") else { return .Null }
+    let .Some(member) = members.at_view(factor) else { return .Null }
+    member.to_owned()
+}
+
+@derive(Copy)
+priv struct Weighted {
+    value: f64
+    total: f64
+}
+
+priv fn quartile_cuts(rows: std.json.Value, observed: Vec<Observation>, factor: u64) -> Vec<f64> fails { Failure } {
+    let values: Vec<Weighted> = []
+    for item in observed {
+        let member = member_at(rows, item.row, factor)
+        if member.is_null() { continue }
+        let value = finite_number(member) ?? fail failure("invalid_numeric_member")
+        values.push(Weighted { value, total: item.count })
+    }
+    values.sort_by(|a, b| total_order(a.value, b.value))
+    let total = 0.0
+    let borders: Vec<Weighted> = []
+    for i in 0..values.len() {
+        total += values[i].total
+        if i + 1 < values.len() && values[i].value != values[i + 1].value {
+            borders.push(Weighted { value: values[i].value, total })
+        }
+    }
+    let cuts: Vec<f64> = []
+    for quartile in 1..4u64 {
+        let target = total * quartile.to_f64() / 4.0
+        let best: Option<Weighted> = .None
+        for border in borders {
+            let distance = std.f64.abs(border.total - target)
+            if best is .Some(found) && total_order(distance, std.f64.abs(found.total - target)) != .Less { continue }
+            best = .Some(border)
+        }
+        if best is .Some(found) && (cuts.is_empty() || cuts[cuts.len() - 1] != found.value) { cuts.push(found.value) }
+    }
+    cuts
+}
+
+priv fn bin_factors(input: std.json.Value, rows: std.json.Value, observed: Vec<Observation>, move names: Vec<str>) -> Factors fails { Failure } {
+    let out = Factors { names, cuts: [], summary: [] }
+    for _ in 0..out.names.len() { out.cuts.push(.None) }
+    if optional(input, "numeric_factors").is_none() { return out }
+    let numeric = array(input, "numeric_factors")?
+    for i in 0..numeric.len() {
+        let .Some(item) = numeric.at_view(i) else { break }
+        let name = item.as_str() ?? fail failure("invalid_factors")
+        let position = out.names.len()
+        for j in 0..out.names.len() {
+            if out.names[j] == name { position = j }
+        }
+        if position == out.names.len() || out.cuts[position].is_some() { fail failure("invalid_factors") }
+        let cuts = quartile_cuts(rows, observed, position)?
+        let entry = std.json.object()
+        entry.push("factor", text(name))
+        entry.push("method", text("weighted_quartiles"))
+        entry.push("cut_points", numbers(cuts))
+        out.summary.push(entry.finish())
+        out.cuts[position] = .Some(cuts)
+    }
+    out
+}
+
+priv fn interval(value: f64, cuts: Vec<f64>) -> std.json.Value {
+    let index: u64 = 0
+    while index < cuts.len() && value > cuts[index] { index += 1 }
+    if cuts.is_empty() { return number(value) }
+    if index == 0 { return text("≤ ${display(cuts[0])}") }
+    if index == cuts.len() { return text("> ${display(cuts[index - 1])}") }
+    text("(${display(cuts[index - 1])}, ${display(cuts[index])}]")
+}
+
+priv fn level_position(mut lookup: Lookup, cuts: Option<Vec<f64>>, move member: std.json.Value) -> u64 fails { Failure } {
+    if cuts is .Some(borders) {
+        if finite_number(member) is .Some(value) { member = interval(value, borders) }
+    }
+    let key = scalar_key(member) ?? fail failure("invalid_member")
+    if lookup.positions.get_cloned(key) is .Some(found) { return found }
+    let position = lookup.keys.len()
+    if position >= MAX_PARAMETERS { fail failure("too_many_levels") }
+    lookup.positions.insert(key.clone(), position)
+    lookup.keys.push(key)
+    lookup.values.push(member)
+    position
+}

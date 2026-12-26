@@ -106,6 +106,7 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
     }
     let pages_dir = definition.join("pages");
     if is_contained_dir(&pages_dir, root, false)? {
+        let mut listed = Vec::new();
         let pages_json = pages_dir.join("pages.json");
         if is_contained_file(&pages_json, root)? {
             let data = object(read_json(&pages_json, root, limits)?)?;
@@ -114,6 +115,7 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
                 Some(order @ Value::Array(_)) => order.clone(),
                 Some(_) => return Err("Non-array pageOrder is outside the Rust PBIP import".into()),
             };
+            listed = order.as_array().cloned().unwrap_or_default();
             nodes.push(node(
                 "unknown",
                 "pages_metadata",
@@ -124,10 +126,18 @@ pub(crate) fn report(report: &Path, root: &Path, limits: &InputLimits) -> Result
                 vec![],
             )?);
         }
-        for page in entries(&pages_dir, root, limits)?
+        let mut pages: Vec<_> = entries(&pages_dir, root, limits)?
             .into_iter()
             .filter(|p| p.is_dir())
-        {
+            .collect();
+        pages.sort_by_key(|page| {
+            let id = page.file_name().and_then(|id| id.to_str());
+            listed
+                .iter()
+                .position(|listed| listed.as_str() == id)
+                .unwrap_or(listed.len())
+        });
+        for page in pages {
             nodes.push(page_node(&page, root, report_name, limits)?);
         }
     }
@@ -380,6 +390,50 @@ fn visual_title(data: &Map<String, Value>) -> String {
     }
 }
 
+fn selection_nodes(
+    data: &Map<String, Value>,
+    report: &str,
+    page: &str,
+    id: &str,
+) -> Result<Vec<Value>> {
+    let general = data
+        .get("visual")
+        .and_then(|visual| visual["objects"]["general"].as_array());
+    general
+        .into_iter()
+        .flatten()
+        .map(|entry| &entry["properties"]["filter"])
+        .filter(|saved| {
+            saved["filter"]["Where"]
+                .as_array()
+                .is_some_and(|clauses| !clauses.is_empty())
+        })
+        .enumerate()
+        .map(|(index, saved)| {
+            let index = index.to_string();
+            let path = [
+                "report",
+                report,
+                "page",
+                page,
+                "visual",
+                id,
+                "selection",
+                &index,
+            ];
+            node(
+                "filter",
+                "filter",
+                &format!("selection_{index}"),
+                &path,
+                json!({}),
+                json!({"filter": saved["filter"], "selection": true}),
+                vec![],
+            )
+        })
+        .collect()
+}
+
 fn visual(
     vdir: &Path,
     root: &Path,
@@ -406,7 +460,10 @@ fn visual(
         .find(|text| !text.is_empty())
         .unwrap_or(id)
         .to_owned();
-    let filters = filter_nodes(&data, report, &["page", page, "visual", id])?;
+    let mut filters = filter_nodes(&data, report, &["page", page, "visual", id])?;
+    if matches!(visual_type.as_str(), "slicer" | "advancedSlicerVisual") {
+        filters.extend(selection_nodes(&data, report, page, id)?);
+    }
     node(
         "visual",
         "visual",

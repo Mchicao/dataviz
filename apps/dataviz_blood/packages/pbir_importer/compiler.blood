@@ -1,0 +1,191 @@
+namespace dv.pbir_importer
+
+priv fn diagnostic(kind: str, name: str, page: str, reason: str) -> std.json.Value {
+    obj([("kind", .Str(kind.clone())), ("name", .Str(name.clone())), ("page_id", .Str(page.clone())), ("reason", .Str(reason.clone()))])
+}
+
+priv struct VisualPlan {
+    name: str
+    kind: str
+    page: str = ""
+    title: str = ""
+    roles: std.json.Value
+    geometry: std.json.Value
+    query: std.json.Value
+}
+
+priv fn visual_json(v: VisualPlan) -> std.json.Value {
+    obj([
+        ("name", .Str(v.name.clone())), ("kind", .Str(v.kind.clone())), ("data_roles", v.roles.clone()), ("page", .Str(v.page.clone())),
+        ("title", .Str(v.title.clone())), ("geometry", v.geometry.clone()), ("query", v.query.clone()), ("forecast", .Null),
+    ])
+}
+
+priv fn intent_kind(intent: str) -> str {
+    match intent {
+        "kpi_card" => "kpi",
+        "pivot_matrix" => "matrix",
+        "slicer_filter" => "slicer",
+        "bar" | "stacked_bar" | "percent_stacked_bar" | "column" | "stacked_column" | "percent_stacked_column" | "line"
+        | "area" | "percent_stacked_area" | "multi_row_card" | "shape" | "circle_view" | "density" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon"
+        | "stacked_area" | "ribbon" | "packed_bubbles" | "gantt" | "pie" | "donut" | "scatter" | "treemap"
+        | "heatmap" | "funnel" | "histogram" | "box_plot" | "bullet" | "pareto" | "lollipop" | "combo" | "map" | "table"
+        | "waterfall" | "gauge" | "text_box" | "container" | "image" | "custom_visual" => intent.clone(),
+        _ => "custom_visual",
+    }
+}
+
+priv fn shares_format(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "column" | "combo" | "donut" | "line" | "lollipop" | "matrix" | "percent_stacked_bar"
+        | "percent_stacked_column" | "pie" | "ribbon" | "scatter" | "percent_stacked_area" | "multi_row_card" | "shape" | "circle_view" | "density" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon"
+        | "stacked_area" | "stacked_bar" | "stacked_column"
+        | "table" | "treemap" | "waterfall" | "map" | "gauge" | "funnel" => true,
+        _ => false,
+    }
+}
+
+priv fn first_format(bindings: Vec<std.json.Value>) -> str {
+    for role in ["value", "y_axis", "label"] {
+        for binding in bindings {
+            let format = s(binding, "format_string")
+            if s(binding, "role") == role && !format.is_empty() { return format }
+        }
+    }
+    ""
+}
+
+priv fn visual_format(lookup: ModelLookup, v: std.json.Value, kind: str) -> str {
+    let bindings = array(v, "bindings")
+    if kind == "kpi" { return first_format(bindings) }
+    if !shares_format(kind) { return "" }
+    let formats = std.BTreeSet.new<str>()
+    let quantities = std.BTreeSet.new<(str, str)>()
+    let formatted = std.BTreeSet.new<(str, str)>()
+    for binding in bindings {
+        let name = s(binding, "field_name")
+        let aggregation = s(binding, "aggregation")
+        let counted = aggregation == "count" || aggregation == "count_distinct"
+        if !is_aggregate(aggregation) && (!aggregation.is_empty() || !lookup.metrics.contains(name)) { continue }
+        quantities.insert((name.clone(), aggregation.clone()))
+        let format = s(binding, "format_string")
+        if !counted && !format.is_empty() {
+            formats.insert(format)
+            formatted.insert((name, aggregation))
+        }
+    }
+    if formats.len() != 1 || quantities.len() != formatted.len() { return "" }
+    formats.to_vec_cloned()[0].clone()
+}
+
+priv fn is_false(v: std.json.Value, key: str) -> bool { get(v, key) is .Bool { value: false } }
+
+priv fn fallback_roles(lookup: ModelLookup, v: std.json.Value) -> std.json.Value {
+    let roles = obj([])
+    for binding in array(v, "bindings") {
+        if is_role(s(binding, "role")) { add_role(mut roles, s(binding, "role"), reference_of(lookup, s(binding, "field_name"))) }
+    }
+    roles
+}
+
+priv fn without(v: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { if keys.get(i) != name { out.push((keys.get(i).clone(), values.get(i).clone())) } }
+    obj(out)
+}
+
+priv fn planned_visual(at: Scope, v: std.json.Value, page: str, mut diagnostics: Vec<std.json.Value>, mut budget: CompileBudget) -> std.json.Value fails { Error } {
+    let name = s(v, "visual_id")
+    let compiled = try { compile_query(at, v, page, mut budget)? } catch {
+        error => {
+            if budget.exhausted { fail error }
+            diagnostics.push(diagnostic("query", name, page, "Executable query unavailable: ${message(error)}"))
+            Compiled { roles: fallback_roles(at.lookup, v), query: .Null }
+        }
+    }
+    let kind = intent_kind(s(v, "intent"))
+    try { dv.render_plan.validate_display(v)? } catch { error => fail .Refused(error.message) }
+    let format = visual_format(at.lookup, v, kind)
+    let out = visual_json(VisualPlan { name, kind: kind.clone(), page: page.clone(), title: s(v, "title"), roles: compiled.roles, geometry: without(get(v, "geometry"), "padding"), query: compiled.query })
+    for key in ["shape", "map_style"] {
+        if get(v, "properties").get_view(key) is .Some(value) { put(mut out, key, value.to_owned()) }
+    }
+    dv.render_plan.apply_display(mut out, get(v, "properties"))
+    if kind == "shape" { put(mut out, "liveness_policy", .Str("decorative")) }
+    if !format.is_empty() { put(mut out, "format_string", .Str(format)) }
+    let metrics = at.lookup.metrics.clone()
+    let formats = dv.render_plan.role_formats(v, |field: str| if metrics.contains(field) { .Some("") } else { .None })
+    if formats.len() > 0 { put(mut out, "role_formats", formats) }
+    out
+}
+
+priv fn planned_pages(at: Scope, presentation: std.json.Value, mut diagnostics: Vec<std.json.Value>, mut budget: CompileBudget) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let names = std.BTreeSet.new<str>()
+    for page in array(presentation, "pages") {
+        let page_id = s(page, "page_id")
+        for v in array(page, "visuals") {
+            let name = s(v, "visual_id")
+            if is_false(v, "is_visible") {
+                diagnostics.push(diagnostic("visual", name, page_id, "visual is authored hidden and cannot be represented as a rendered visual"))
+                continue
+            }
+            if trim(name).is_empty() || names.contains(name) { fail .Refused("empty or duplicate visual name") }
+            names.insert(name)
+            if !get(get(v, "properties"), "custom_visual_spec").is_null() { fail .Refused("custom visual specifications are outside experimental compiler scope") }
+            out.push(planned_visual(at, v, page_id, mut diagnostics, mut budget)?)
+        }
+    }
+    out
+}
+
+priv fn semantic_visuals(model: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for metric in array(model, "metrics") {
+        if yes(metric, "hidden") { continue }
+        let name = s(metric, "name")
+        let card = visual_json(VisualPlan { name: "card_$name", kind: "card", roles: obj([("value", .Str("measure:$name"))]), geometry: obj([]), query: .Null })
+        if !s(metric, "format_string").is_empty() { put(mut card, "format_string", get(metric, "format_string")) }
+        out.push(card)
+    }
+    for entity in array(model, "entities") {
+        if yes(entity, "hidden") { continue }
+        let owner = s(entity, "name")
+        let roles = obj([])
+        for field in array(entity, "fields") { if !yes(field, "hidden") { put(mut roles, s(field, "name"), .Str("entity:$owner.${s(field, "name")}")) } }
+        out.push(visual_json(VisualPlan { name: "table_$owner", kind: "table", roles, geometry: obj([]), query: .Null }))
+    }
+    out
+}
+
+pub fn compile(model: std.json.Value, presentation: Option<std.json.Value>, interaction: Option<std.json.Value>, origin: str) -> std.json.Value fails { Error } {
+    let budget = CompileBudget { remaining: MAX_COMPILE_VISITS }
+    visit_input(mut budget, model, 0)?
+    if presentation is .Some(input) { visit_input(mut budget, input, 0)? }
+    if interaction is .Some(input) { visit_input(mut budget, input, 0)? }
+    if has(model, "filters") && !get(model, "filters").is_array() { fail .Refused("semantic model filters must be an array") }
+    if origin != "unknown" && origin != "power_bi" && origin != "tableau" { fail .Refused("unsupported origin") }
+    let visuals: Vec<std.json.Value> = []
+    let interactions: Vec<std.json.Value> = []
+    let description = ""
+    let metadata = std.json.Value.Null
+    if presentation is .Some(pages) {
+        let diagnostics: Vec<std.json.Value> = []
+        let scopes = if length(model, "filters") == 0 { SemanticScopes { targets: std.BTreeMap.new<str, std.BTreeSet<str>>() } } else { semantic_filter_scopes(pages) }
+        visuals = planned_pages(Scope { model: model.clone(), lookup: model_lookup(model), interaction: interaction.clone(), scopes }, pages, mut diagnostics, mut budget)?
+        if interaction is .Some(input) { derive_interactions(input, mut interactions, mut diagnostics) }
+        description = "DataVIZ render plan derived from the durable three-IR snapshot"
+        metadata = obj([("derivation", .Str(if interaction.is_some() { "semantic+presentation+interaction" } else { "semantic+presentation" }))])
+        if !diagnostics.is_empty() { put(mut metadata, "diagnostics", arr(diagnostics)) }
+    } else {
+        if interaction.is_some() { fail .Refused("compile requires presentation when interaction is provided") }
+        visuals = semantic_visuals(model)
+    }
+    let body = obj([("schema_version", .Str(SCHEMA_VERSION)), ("description", .Str(description)), ("visuals", arr(visuals)), ("interactions", arr(interactions))])
+    if !metadata.is_null() { put(mut body, "metadata", metadata) }
+    obj([
+        ("schema_version", .Str("1.0.0")), ("destination", .Str("dataviz_render")), ("origin", .Str(origin.clone())),
+        ("source_model", get(model, "name")), ("source_schema_version", get(model, "schema_version")), ("body", body),
+    ])
+}

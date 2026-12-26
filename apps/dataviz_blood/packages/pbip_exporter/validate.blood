@@ -1,0 +1,204 @@
+namespace dv.pbip_exporter
+
+priv const MAX_EXPR_DEPTH: u64 = 48
+priv const MAX_EXPR_VISITS: u64 = 16384
+priv const MAX_JSON_VALUE_DEPTH: u64 = 64
+priv const MAX_JSON_VALUE_NODES: u64 = 262144
+
+pub fn validate_json_value(value: std.json.Value, depth: u64, mut visits: u64) fails { ExportError } {
+    if depth > MAX_JSON_VALUE_DEPTH { fail bounds("json value depth budget exceeded") }
+    visits += 1
+    if visits > MAX_JSON_VALUE_NODES { fail bounds("json value node budget exceeded") }
+    match value {
+        .Number(number) => { let _ = parsed_number(number.text)? }
+        .List(items) => {
+            for i in 0..items.len() { validate_json_value(items.get(i), depth + 1, mut visits)? }
+        }
+        .Object { values: items, .. } => {
+            for i in 0..items.len() { validate_json_value(items.get(i), depth + 1, mut visits)? }
+        }
+        _ => {}
+    }
+}
+
+pub fn validate_expression(expr: Expression) fails { ExportError } {
+    let visits: u64 = 0
+    let value_visits: u64 = 0
+    validate_node(expr, 0, mut visits, mut value_visits)?
+}
+
+priv fn is_forbidden_lead(content: str) -> bool {
+    let trimmed = trim_start(content)
+    let end: u64 = 0
+    while end < trimmed.len() && is_word_byte(trimmed.byte(end)) { end += 1 }
+    let word = std.text.ascii_lower_str(trimmed[0..end].clone())
+    match word {
+        "select" | "insert" | "update" | "delete" | "create" | "alter" | "drop" | "truncate" | "merge" | "grant" | "revoke"
+        | "execute" | "exec" | "pragma" | "attach" | "detach" | "vacuum" | "import" | "from" | "def" | "class" | "lambda"
+        | "print" | "eval" => true,
+        _ => false,
+    }
+}
+
+pub fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn is_known_kind(kind: str) -> bool {
+    match kind {
+        "literal" | "field_ref" | "parameter_ref" | "measure_ref" | "principal" | "unary" | "binary" | "func" | "agg"
+        | "modify" | "conditional" | "lod" | "window" | "lookup_map" | "set_membership" | "opaque" => true,
+        _ => false,
+    }
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool {
+    match value {
+        .List(_) => false,
+        .Object { .. } => nonfinite_marker(value).is_some(),
+        _ => true,
+    }
+}
+
+priv fn validate_set_value(expr: Expression) fails { ExportError } {
+    if expr.name.is_empty() || expr.entity.is_empty() || !expr.children.is_empty() {
+        fail value_error("set_membership requires set name and target field")
+    }
+    match expr.value {
+        .Null => {}
+        .List(items) => {
+            for i in 0..items.len() {
+                if !is_scalar(items.get(i)) { fail value_error("set_membership value items must be scalars") }
+            }
+        }
+        _ => fail value_error("set_membership value must be a list or tuple of scalars"),
+    }
+}
+
+priv fn is_window_name(name: str) -> bool {
+    name == "lookup" || name == "min" || name == "max" || name == "sum" || name == "size"
+}
+
+priv fn validate_opaque(expr: Expression) fails { ExportError } {
+    if expr.name != "dax" { fail value_error("opaque expression language must be 'dax'") }
+    let content = expr.value.as_str() ?? ""
+    if trim_text(content).is_empty() {
+        fail value_error("opaque dax expression requires a non-empty string value")
+    }
+    if is_forbidden_lead(content) { fail value_error("opaque dax expression must not carry SQL/Python source") }
+    if !expr.children.is_empty() { fail value_error("opaque dax expression must have no children") }
+}
+
+priv fn validate_value(expr: Expression) fails { ExportError } {
+    match expr.kind {
+        "literal" => {
+            if !expr.children.is_empty() { fail value_error("literal must have no children") }
+            if !is_scalar(expr.value) { fail value_error("literal value must be a scalar (bool, int, float, str)") }
+        }
+        "lookup_map" => {
+            if expr.name.is_empty() || !expr.value.is_object() || !expr.children.is_empty() {
+                fail value_error("lookup_map requires a source field name and mapping value")
+            }
+        }
+        "set_membership" => validate_set_value(expr)?,
+        "window" => {
+            if !expr.value.is_null() && !expr.value.is_object() {
+                fail value_error("window value must be a mapping of table-calc metadata or None")
+            }
+            if !is_window_name(expr.name) {
+                fail value_error("window function not allowed: ${dv.pycompat.repr(expr.name)}")
+            }
+        }
+        "opaque" => validate_opaque(expr)?,
+        _ => {
+            if !expr.value.is_null() { fail value_error("${expr.kind} expression must not have a value") }
+        }
+    }
+}
+
+priv fn is_scalar_function(name: str) -> bool {
+    match name {
+        "abs" | "round" | "floor" | "ceil" | "coalesce" | "is_blank" | "lower" | "upper" | "substring" | "length" | "trim"
+        | "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "date_add" | "date_diff" | "date_trunc"
+        | "today" | "now" | "cast" | "contains" | "regexp_extract" | "regexp_replace" | "split" | "to_string"
+        | "to_integer" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_leaf(expr: Expression) fails { ExportError } {
+    if expr.kind != "principal" && expr.name.is_empty() { fail value_error("${expr.kind} requires name") }
+    if !expr.children.is_empty() { fail value_error("${expr.kind} must have no children") }
+}
+
+priv fn validate_operator(expr: Expression) fails { ExportError } {
+    if expr.kind == "unary" {
+        if expr.op != "neg" && expr.op != "not" {
+            fail value_error("unary op not allowed: ${dv.pycompat.repr(expr.op)}")
+        }
+        if expr.children.len() != 1 { fail value_error("unary requires exactly one child") }
+        return
+    }
+    if binary_token(expr.op).is_none() { fail value_error("binary op not allowed: ${dv.pycompat.repr(expr.op)}") }
+    if expr.children.len() != 2 { fail value_error("binary requires exactly two children") }
+}
+
+priv fn validate_call(expr: Expression) fails { ExportError } {
+    let children = expr.children.len()
+    match expr.kind {
+        "func" => {
+            if expr.name == "to_integer" && children != 1 { fail value_error("to_integer requires exactly one argument") }
+            if !is_scalar_function(expr.name) {
+                fail value_error("scalar function not allowed: ${dv.pycompat.repr(expr.name)}")
+            }
+        }
+        "agg" => {
+            if aggregate_name(expr.name).is_none() {
+                fail value_error("aggregation function not allowed: ${dv.pycompat.repr(expr.name)}")
+            }
+            if children != 1 && children != 2 {
+                fail value_error("agg requires one or two children (expression [, filter])")
+            }
+        }
+        "modify" => {
+            if children == 0 { fail value_error("modify requires a body expression") }
+        }
+        "conditional" => {
+            if children != 3 { fail value_error("conditional requires condition, true and false expressions") }
+        }
+        "lod" => {
+            if expr.name != "fixed" && expr.name != "include" && expr.name != "exclude" {
+                fail value_error("lod name not allowed: ${dv.pycompat.repr(expr.name)}")
+            }
+            if children == 0 { fail value_error("lod requires a body expression") }
+        }
+        _ => {}
+    }
+}
+
+priv fn validate_node(expr: Expression, depth: u64, mut visits: u64, mut value_visits: u64) fails { ExportError } {
+    if depth > MAX_EXPR_DEPTH { fail bounds("expression depth budget exceeded") }
+    visits += 1
+    if visits > MAX_EXPR_VISITS { fail bounds("expression node budget exceeded") }
+    if !is_known_kind(expr.kind) { fail value_error("expression kind not allowed: ${dv.pycompat.repr(expr.kind)}") }
+    validate_json_value(expr.value, 0, mut value_visits)?
+    validate_value(expr)?
+    match expr.kind {
+        "field_ref" | "parameter_ref" | "measure_ref" | "principal" => validate_leaf(expr)?,
+        "unary" | "binary" => validate_operator(expr)?,
+        _ => validate_call(expr)?,
+    }
+    for child in expr.children { validate_node(child, depth + 1, mut visits, mut value_visits)? }
+}
+
+priv fn opaque_nodes(expr: Expression) -> u64 {
+    let total: u64 = if expr.kind == "opaque" { 1 } else { 0 }
+    for child in expr.children { total += opaque_nodes(child) }
+    total
+}
+
+pub fn check_opaque(expr: Expression, context: str, allow_root: bool) fails { ExportError } {
+    let found = opaque_nodes(expr)
+    if found == 0 || (allow_root && expr.kind == "opaque" && found == 1) { return }
+    fail value_error("$context: opaque DAX is only allowed as a whole metric or field expression")
+}

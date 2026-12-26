@@ -1,0 +1,142 @@
+namespace dv.service_hydration
+
+priv fn invalid_filter() -> PackagedDataError { packaged("A data source filter has an invalid value") }
+
+priv fn failed_filter(reason: str) -> PackagedDataError { packaged("A data source filter could not be applied: $reason") }
+
+priv enum Target {
+    Text(str)
+    Boolean(bool)
+    Int(i64)
+    Float(f64)
+    Day(i64)
+    Micros(i64)
+}
+
+priv fn order_of(low: bool, same: bool) -> Ordering { if low { .Less } else if same { .Equal } else { .Greater } }
+
+priv fn order_ints(value: Option<i64>, expected: i64) -> Option<Ordering> {
+    let found = value?
+    .Some(order_of(found < expected, found == expected))
+}
+
+priv fn order_floats(value: Option<f64>, expected: f64) -> Option<Ordering> {
+    let found = value?
+    if std.f64.is_nan(found) || std.f64.is_nan(expected) { return .None }
+    .Some(order_of(found < expected, found == expected))
+}
+
+priv fn read_target(column: ColumnData, literal: dv.store_platform.SourceLiteral) -> Option<Target> fails { PackagedDataError } {
+    match literal {
+        .Null => .None
+        .Text(expected) => {
+            if column is .ZonedMicros { zone, .. } { let _ = zone_offset(zone)? }
+            .Some(.Text(expected.clone()))
+        }
+        .Boolean(expected) => .Some(.Boolean(expected))
+        .Number(expected) => {
+            let whole: Option<i64> = try std.num.parse_i64(expected)
+            if column is .Int64 { .. } && whole is .Some(value) { return .Some(.Int(value)) }
+            let real: Option<f64> = try std.num.parse_f64(expected)
+            let .Some(value) = real else { fail invalid_filter() }
+            .Some(.Float(value))
+        }
+        .Date(expected) => {
+            let .Some(day) = parse_day(expected) else { fail invalid_filter() }
+            .Some(if column is .TimestampMicros { .. } | .ZonedMicros { .. } { .Micros(day * DAY_MICROS) } else { .Day(day) })
+        }
+        .DateTime(expected) => {
+            let .Some(micros) = parse_moment(expected.replace("T", " "), ' ') else { fail invalid_filter() }
+            .Some(.Micros(micros))
+        }
+    }
+}
+
+priv fn order_row(column: ColumnData, row: u64, target: Target) -> Option<Ordering> fails { PackagedDataError } {
+    match target {
+        .Text(expected) => {
+            let found = text_of(column, row)?
+            let .Some(value) = found else { return .None }
+            .Some(std.text.cmp(value, expected))
+        }
+        .Boolean(expected) => order_ints(bool_of(column, row), if expected { 1 } else { 0 })
+        .Int(expected) => order_ints(whole_of(column, row), expected)
+        .Float(expected) => order_floats(real_of(column, row), expected)
+        .Day(expected) => order_ints(day_of(column, row), expected)
+        .Micros(expected) => order_ints(micros_at(column, row), expected)
+    }
+}
+
+priv fn keeps(comparison: dv.store_platform.Comparison, order: Option<Ordering>) -> bool {
+    let .Some(found) = order else { return comparison is .Ne }
+    match comparison {
+        .Ne => !(found is .Equal)
+        .Eq => found is .Equal
+        .Lt => found is .Less
+        .Gt => found is .Greater
+        .Le => !(found is .Greater)
+        .Ge => !(found is .Less)
+    }
+}
+
+priv fn combined(table: TypedTable, items: [dv.store_platform.RowFilter], start: bool) -> Vec<bool> fails { PackagedDataError } {
+    let rows: Vec<bool> = []
+    for _ in 0..table.row_count { rows.push(start) }
+    for item in items {
+        let keep = kept_rows(table, item)?
+        for i in 0..rows.len() { rows[i] = if start { rows[i] && keep[i] } else { rows[i] || keep[i] } }
+    }
+    rows
+}
+
+priv fn kept_rows(table: TypedTable, filter: dv.store_platform.RowFilter) -> Vec<bool> fails { PackagedDataError } {
+    match filter {
+        .All { items } => combined(table, items, true)?
+        .Any { items } => combined(table, items, false)?
+        .Compare { column, comparison, literal } => {
+            let .Some(at) = table.column_index(column.column) else { fail failed_filter("its column is missing") }
+            let rows: Vec<bool> = []
+            if literal is .Null {
+                let wanted = match comparison {
+                    .Eq => true
+                    .Ne => false
+                    _ => fail invalid_filter()
+                }
+                for row in 0..table.row_count { rows.push(is_missing(table.data[at], row) == wanted) }
+                return rows
+            }
+            let .Some(target) = read_target(table.data[at], literal)? else { fail invalid_filter() }
+            for row in 0..table.row_count { rows.push(keeps(comparison, order_row(table.data[at], row, target)?)) }
+            rows
+        }
+    }
+}
+
+priv fn is_missing(column: ColumnData, row: u64) -> bool {
+    match column {
+        .Float64 { values } => values[row].is_none()
+        _ => column.is_null(row)
+    }
+}
+
+priv fn usable_filters(columns: Vec<str>, filters: Vec<dv.store_platform.RowFilter>) -> Vec<dv.store_platform.RowFilter> {
+    let names = name_set(columns)
+    let out: Vec<dv.store_platform.RowFilter> = []
+    for filter in filters {
+        let usable = true
+        for column in filter.columns() { if !names.contains(column.column) { usable = false } }
+        if usable { out.push(filter.clone()) }
+    }
+    out
+}
+
+pub fn keep_rows(table: TypedTable, filters: Vec<dv.store_platform.RowFilter>) -> TypedTable fails { PackagedDataError } {
+    let usable = usable_filters(table.columns, filters)
+    if usable.is_empty() { return table.clone() }
+    let rows = combined(table, usable, true)?
+    let indices: Vec<Option<u64>> = []
+    for i in 0..rows.len() { if rows[i] { indices.push(.Some(i)) } }
+    let data: Vec<ColumnData> = []
+    for column in table.data { data.push(column.gather(indices)) }
+    TypedTable.new(table.columns.clone(), move data, indices.len())
+}

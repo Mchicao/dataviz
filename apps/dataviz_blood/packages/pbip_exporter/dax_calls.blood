@@ -1,0 +1,269 @@
+namespace dv.pbip_exporter
+
+priv fn scalar_name(name: str) -> Option<str> {
+    match name {
+        "abs" => .Some("ABS"),
+        "round" => .Some("ROUND"),
+        "floor" => .Some("FLOOR"),
+        "ceil" => .Some("CEILING"),
+        "coalesce" => .Some("COALESCE"),
+        "is_blank" => .Some("ISBLANK"),
+        "lower" => .Some("LOWER"),
+        "upper" => .Some("UPPER"),
+        "substring" => .Some("MID"),
+        "length" => .Some("LEN"),
+        "trim" => .Some("TRIM"),
+        "year" => .Some("YEAR"),
+        "month" => .Some("MONTH"),
+        "day" => .Some("DAY"),
+        "quarter" => .Some("QUARTER"),
+        "hour" => .Some("HOUR"),
+        "minute" => .Some("MINUTE"),
+        "second" => .Some("SECOND"),
+        "date_add" => .Some("DATEADD"),
+        "date_diff" => .Some("DATEDIFF"),
+        "today" => .Some("TODAY"),
+        "now" => .Some("NOW"),
+        "contains" => .Some("CONTAINSSTRING"),
+        _ => .None,
+    }
+}
+
+priv fn truncated_date(date: str, unit: str) -> str fails { ExportError } {
+    match unit {
+        "year" => "DATE(YEAR($date), 1, 1)",
+        "quarter" => "DATE(YEAR($date), (QUARTER($date) - 1) * 3 + 1, 1)",
+        "month" => "DATE(YEAR($date), MONTH($date), 1)",
+        "week_sunday" => "(INT($date) - WEEKDAY($date, 1) + 1)",
+        "week_monday" => "(INT($date) - WEEKDAY($date, 2) + 1)",
+        "day" => "DATE(YEAR($date), MONTH($date), DAY($date))",
+        _ => fail value_error("date_trunc unit is not supported"),
+    }
+}
+
+priv fn special_function(expr: Expression, args: Vec<str>, mut notes: Vec<str>) -> Option<str> fails { ExportError } {
+    match expr.name {
+        "date_trunc" => {
+            let unit: Option<str> = .None
+            if expr.children.len() > 1 { unit = expr.children[1].value.as_str() }
+            let .Some(name) = unit else { fail value_error("date_trunc requires a date and a literal unit") }
+            .Some(truncated_date(args[0], name)?)
+        }
+        "to_string" => {
+            if args.is_empty() { fail value_error("to_string requires at least one argument") }
+            .Some("FORMAT(${args[0]}, \"\")")
+        }
+        "split" if args.len() == 3 => {
+            .Some("PATHITEM(SUBSTITUTE(${args[0]}, ${args[1]}, \"|\"), ${args[2]}, TEXT)")
+        }
+        "regexp_extract" | "regexp_replace" => {
+            notes.push("${expr.name} no tiene equivalente DAX nativo; se emite BLANK explícito")
+            .Some("BLANK()")
+        }
+        _ => .None,
+    }
+}
+
+pub fn function_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    let args: Vec<str> = []
+    for child in expr.children { args.push(translate(child, mut notes, depth + 1)?) }
+    if special_function(expr, args, mut notes)? is .Some(done) { return done }
+    let dax_name = scalar_name(expr.name) ?? ""
+    if dax_name.is_empty() {
+        notes.push("función escalar sin equivalente DAX directo: ${dv.pycompat.repr(expr.name)}")
+        dax_name = dv.pycompat.upper(expr.name)
+    }
+    match expr.name {
+        "round" if args.len() < 2 => {
+            args.push("0")
+            notes.push("round sin decimales: se asume ROUND(x, 0)")
+        }
+        "floor" | "ceil" if args.len() < 2 => {
+            args.push("1")
+            notes.push("${expr.name} sin significancia: se asume significancia 1")
+        }
+        "cast" => notes.push("cast aproximado: DAX no tiene operador cast genérico"),
+        _ => {}
+    }
+    "$dax_name(${std.text.join(args, ", ")})"
+}
+
+priv fn order_field_text(value: std.json.Value) -> str fails { ExportError } {
+    match value {
+        .Str(content) => content.clone(),
+        .Number(number) => python_number(number.text)?,
+        .Bool(content) => if content { "True" } else { "False" },
+        .Null => "None",
+        _ => compact_json(value),
+    }
+}
+
+priv fn window_size(expr: Expression, table: str, mut notes: Vec<str>) -> str fails { ExportError } {
+    if table.is_empty() {
+        notes.push("SIZE Tableau sin entidad de grano; se emite BLANK expl?cito")
+        return "BLANK()"
+    }
+    if expr.value.get_view("order_fields") is .Some(.List(order)) {
+        if order.len() > 0 {
+            let fields: Vec<str> = []
+            for i in 0..order.len() { fields.push("$table${bracket_column(order_field_text(order.get(i))?)}") }
+            return "COUNTROWS(SUMMARIZE(ALLSELECTED($table), ${std.text.join(fields, ", ")}))"
+        }
+    }
+    notes.push("SIZE Tableau aproximado con COUNTROWS(ALLSELECTED(tabla))")
+    "COUNTROWS(ALLSELECTED($table))"
+}
+
+pub fn window_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    let entities: Vec<str> = []
+    collect_entities(expr, mut entities, true)
+    if !expr.entity.is_empty() && !has_text(entities, expr.entity) { entities.push(expr.entity.clone()) }
+    let table = if entities.len() == 1 { quote_table(entities[0]) } else { "" }
+    if expr.name == "size" { return window_size(expr, table, mut notes)? }
+    if expr.name == "lookup" && expr.children.len() >= 2 && expr.children[1].kind == "literal"
+        && same_scalar(expr.children[1].value, int_value(0)) {
+        return translate(expr.children[0], mut notes, depth + 1)?
+    }
+    if (expr.name == "min" || expr.name == "max" || expr.name == "sum") && !expr.children.is_empty() {
+        let inner = translate(expr.children[0], mut notes, depth + 1)?
+        let upper = dv.pycompat.upper(expr.name)
+        if table.is_empty() {
+            notes.push("WINDOW_$upper sin entidad de grano; se conserva la expresión interna")
+            return inner
+        }
+        notes.push("WINDOW_$upper aproximado sobre ALLSELECTED")
+        if upper == "SUM" { return "CALCULATE($inner, ALLSELECTED($table))" }
+        return "${upper}X(ALLSELECTED($table), CALCULATE($inner))"
+    }
+    notes.push("window ${dv.pycompat.repr(expr.name)} sin equivalente DAX exacto")
+    "BLANK()"
+}
+
+priv fn fixed_level(expr: Expression, body: str, dimensions: Vec<str>, mut notes: Vec<str>) -> str {
+    if dimensions.is_empty() { return "CALCULATE($body, REMOVEFILTERS())" }
+    let entities: Vec<str> = []
+    for i in 1..expr.children.len() {
+        let entity = expr.children[i].entity.clone()
+        if !entity.is_empty() && !has_text(entities, entity) { entities.push(entity) }
+    }
+    if entities.len() == 1 {
+        return "CALCULATE($body, ALLEXCEPT(${quote_table(entities[0])}, ${std.text.join(dimensions, ", ")}))"
+    }
+    notes.push("LOD 'fixed' con dimensiones sin una tabla ?nica; aproximaci?n expl?cita")
+    body.clone()
+}
+
+pub fn lod_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    let name = dv.pycompat.repr(expr.name)
+    for i in 1..expr.children.len() {
+        if expr.children[i].kind != "field_ref" {
+            notes.push("LOD $name has a non-column dimension; emitted BLANK instead of dropping semantics")
+            return "BLANK()"
+        }
+    }
+    let body = translate(expr.children[0], mut notes, depth + 1)?
+    let dimensions: Vec<str> = []
+    for i in 1..expr.children.len() { dimensions.push(translate(expr.children[i], mut notes, depth + 1)?) }
+    if expr.name == "fixed" { return fixed_level(expr, body, dimensions, mut notes) }
+    if expr.name == "exclude" && !dimensions.is_empty() {
+        let filters = ["REMOVEFILTERS($dimension)" for dimension in dimensions]
+        return "CALCULATE($body, ${std.text.join(filters, ", ")})"
+    }
+    if expr.name == "include" && !dimensions.is_empty() {
+        notes.push("LOD 'include' has no exact PBIP grain mapping; emitted BLANK")
+        return "BLANK()"
+    }
+    notes.push("LOD $name requiere contexto de grano PBIP; aproximaci?n expl?cita")
+    body
+}
+
+priv fn set_count(expr: Expression, operand: Expression, mut notes: Vec<str>) -> str fails { ExportError } {
+    if expr.entity.is_empty() { fail value_error("COUNT over set membership requires a grain entity") }
+    let table = quote_table(expr.entity)
+    let .List(members) = operand.value else {
+        notes.push("COUNT over dynamic set approximated with COUNTROWS; set selection is not preserved")
+        return "COUNTROWS($table)"
+    }
+    notes.push("COUNT over initial set membership ${dv.pycompat.repr(operand.name)} materialized; interactive mutation is not preserved")
+    if members.len() == 0 { return "0" }
+    "COUNTROWS(FILTER($table, $table${bracket_column(operand.entity)} IN {${literals_to_dax(members)?}}))"
+}
+
+priv fn iterator_name(name: str) -> Option<str> {
+    match name {
+        "sum" => .Some("SUMX"),
+        "avg" => .Some("AVERAGEX"),
+        "min" => .Some("MINX"),
+        "max" => .Some("MAXX"),
+        "median" => .Some("MEDIANX"),
+        "count" => .Some("COUNTX"),
+        _ => .None,
+    }
+}
+
+priv fn fixed_members(operand: Expression, mut notes: Vec<str>, depth: u64) -> Option<str> fails { ExportError } {
+    if operand.kind != "lod" || operand.name != "fixed" || operand.children.len() < 2 { return .None }
+    let entity = operand.children[1].entity.clone()
+    if entity.is_empty() { return .None }
+    let columns: Vec<str> = []
+    for i in 1..operand.children.len() {
+        if operand.children[i].kind != "field_ref" || operand.children[i].entity != entity { return .None }
+    }
+    for i in 1..operand.children.len() { columns.push(translate(operand.children[i], mut notes, depth + 1)?) }
+    .Some("SUMMARIZE(${quote_table(entity)}, ${std.text.join(columns, ", ")})")
+}
+
+priv fn aggregate_core(expr: Expression, inner: str, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    let operand = expr.children[0].clone()
+    if iterator_name(expr.name) is .Some(each) && fixed_members(operand, mut notes, depth)? is .Some(members) { return "$each($members, $inner)" }
+    if operand.kind == "set_membership" && expr.name == "count" { return set_count(expr, operand, mut notes)? }
+    match operand.kind {
+        "field_ref" => return "${aggregate_name(expr.name) ?? dv.pycompat.upper(expr.name)}($inner)",
+        "measure_ref" | "agg" | "lod" | "window" => {
+            notes.push("agregación ${dv.pycompat.repr(expr.name)} exterior conservada como expresión ya agregada")
+            return inner.clone()
+        }
+        _ => {}
+    }
+    let entities: Vec<str> = []
+    collect_entities(operand, mut entities, false)
+    if entities.is_empty() && !expr.entity.is_empty() { entities.push(expr.entity.clone()) }
+    let iterator = iterator_name(expr.name) ?? ""
+    if entities.len() != 1 || iterator.is_empty() {
+        fail value_error("agregación ${dv.pycompat.repr(expr.name)} sobre expresión sin grano de entidad único")
+    }
+    "$iterator(${quote_table(entities[0])}, $inner)"
+}
+
+pub fn aggregate_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    let inner = translate(expr.children[0], mut notes, depth + 1)?
+    let filter = if expr.children.len() == 2 { translate(expr.children[1], mut notes, depth + 1)? } else { "" }
+    let core = aggregate_core(expr, inner, mut notes, depth)?
+    if filter.is_empty() { core } else { "CALCULATE($core, $filter)" }
+}
+
+priv fn operand_of(expr: Expression) -> dv.pbip_dax.Operand {
+    let kinds = [child.kind.clone() for child in expr.children]
+    dv.pbip_dax.Operand { kind: expr.kind.clone(), op: expr.op.clone(), argument_kinds: kinds }
+}
+
+pub fn modify_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    if expr.children.is_empty() { fail invalid("modify requiere un cuerpo") }
+    let function = ""
+    if !expr.name.is_empty() {
+        let operands = [operand_of(child) for child in expr.children]
+        let .Some(found) = dv.pbip_dax.modifier(expr.name, expr.entity, operands) else {
+            fail value_error("unsupported named modify in DAX: ${expr.name}")
+        }
+        function = found
+    }
+    let parts: Vec<str> = []
+    for child in expr.children { parts.push(translate(child, mut notes, depth + 1)?) }
+    if expr.name.is_empty() {
+        if parts.len() == 1 { return parts[0].clone() }
+        return "CALCULATE(${std.text.join(parts, ", ")})"
+    }
+    if parts.len() == 1 { return dv.pbip_dax.unary_modifier(function, expr.entity, parts[0]) }
+    if parts.len() == 3 { return dv.pbip_dax.prior_in_partition(expr.entity, parts[0], parts[1], parts[2]) }
+    dv.pbip_dax.binary_modifier(function, expr.entity, parts[0], parts[1])
+}

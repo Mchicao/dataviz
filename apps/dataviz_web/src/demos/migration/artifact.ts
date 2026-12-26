@@ -2,9 +2,9 @@ import { fetchRuntime } from '../../runtime/client';
 import type { RuntimePayload } from '../../runtime/client';
 
 export interface Localized { en: string; es: string }
-export type MigrationSource = 'power-bi' | 'tableau';
-export type EvidenceStatus = 'not_run' | 'partial' | 'passed' | 'failed' | 'requires_manual_review' | 'blocked';
-export type EvidenceDimension = 'structural' | 'numerical' | 'runtime' | 'visual' | 'operational';
+type MigrationSource = 'power-bi' | 'tableau';
+type EvidenceStatus = 'not_run' | 'partial' | 'passed' | 'failed' | 'requires_manual_review' | 'blocked';
+type EvidenceDimension = 'structural' | 'numerical' | 'runtime' | 'visual' | 'operational';
 
 export interface MigrationEvidence {
   dimension: EvidenceDimension;
@@ -13,7 +13,7 @@ export interface MigrationEvidence {
   reference?: { source: string; sha256: string; timestamp: string };
 }
 
-export interface MigrationPage {
+interface MigrationPage {
   id: string;
   title: Localized;
   width?: number;

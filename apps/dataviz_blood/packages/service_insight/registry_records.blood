@@ -1,0 +1,119 @@
+namespace dv.service_insight
+
+@derive(sql.Row)
+priv struct MetricRow {
+    schema_version: str
+    metric_id: str
+    tenant_id: str
+    asset_id: str
+    ir_version: str
+    node_path: str
+    metric_checksum: str
+    owner: str
+    certification: str
+    certified_by: Option<str>
+    certified_at: Option<Instant>
+    grain: Option<str>
+    default_filter_context: Option<str>
+    created_at: Instant
+    created_by: str
+}
+
+@derive(sql.Row)
+priv struct AssetIdRow {
+    asset_id: str
+}
+
+@derive(sql.Row)
+priv struct VersionIdRow {
+    canonical_version_id: Option<str>
+}
+
+priv fn with_plain_numbers(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return value.clone() }
+            let .Some(parsed) = finite_number(number.text) else { return value.clone() }
+            .Number { value: std.json.Number { text: dv.pycompat.float_repr(parsed) } }
+        }
+        .List { items } => list_value([with_plain_numbers(items.get(i)) for i in 0..items.len()]),
+        .Object { keys, values } => {
+            let out = Record.new()
+            for i in 0..keys.len() { out.put(keys.get(i), with_plain_numbers(values.get(i))) }
+            out.finish()
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn stored_metric(row: MetricRow) -> MetricRegistryEntry fails { dv.service_core.ServiceError } {
+    let level = index_of(METRIC_CERTIFICATIONS, row.certification) ?? fail internal("invalid metric certification")
+    let context: Option<std.json.Value> = .None
+    if row.default_filter_context is .Some(text) {
+        let value = read_internal(text, "default_filter_context")?
+        if value.is_object() { context = .Some(value) }
+    }
+    MetricRegistryEntry {
+        schema_version: row.schema_version.clone(), metric_id: row.metric_id.clone(), tenant_id: row.tenant_id.clone(), asset_id: row.asset_id.clone(),
+        ir_version: row.ir_version.clone(), node_path: row.node_path.clone(), metric_checksum: row.metric_checksum.clone(), owner: row.owner.clone(),
+        certification: metric_certification_at(level), certified_by: row.certified_by.clone(), certified_at: row.certified_at, grain: row.grain.clone(),
+        default_filter_context: context, created_at: row.created_at, created_by: row.created_by.clone(),
+    }
+}
+
+priv fn same_context(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    if a is .Some(x) && b is .Some(y) { return json_equal(x, y) }
+    a.is_none() && b.is_none()
+}
+
+priv fn is_metric_replay(stored: MetricRegistryEntry, metric: MetricRegistryEntry) -> bool {
+    stored.schema_version == metric.schema_version && stored.tenant_id == metric.tenant_id && stored.asset_id == metric.asset_id
+        && stored.ir_version == metric.ir_version && stored.node_path == metric.node_path && stored.metric_checksum == metric.metric_checksum
+        && stored.owner == metric.owner && stored.certification == metric.certification && stored.certified_by == metric.certified_by
+        && stored.certified_at == metric.certified_at && stored.grain == metric.grain && same_context(stored.default_filter_context, metric.default_filter_context)
+}
+
+priv fn check_metric_asset(tx: dv.store.Tenant, metric: MetricRegistryEntry, version_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let unregistered = bad_request("metric registry entry requires a metric KnowledgeAsset")
+    let asset = tx.first<AssetRow>(
+        "SELECT * FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_id=$$2::text FOR SHARE",
+        [sql.text(metric.tenant_id), sql.text(metric.asset_id)],
+    )? ?? fail unregistered
+    if asset.asset_kind != "metric" { fail unregistered }
+    if !(asset.canonical_version_id is .Some(held) && held == version_id) { fail bad_request("metric KnowledgeAsset must reference the same canonical version") }
+    if asset.content_fingerprint != metric.metric_checksum { fail bad_request("metric KnowledgeAsset fingerprint must equal metric_checksum") }
+    let unrooted = bad_request("metric asset natural key must be rooted in canonical semantic asset")
+    let root = tx.first<AssetIdRow>(
+        "SELECT asset_id FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_kind='semantic_model' AND canonical_version_id=$$2::text",
+        [sql.text(metric.tenant_id), sql.text(version_id)],
+    )? ?? fail unrooted
+    if !asset.natural_key.starts_with("${root.asset_id}:") { fail unrooted }
+}
+
+priv fn register_metric_in(tx: dv.store.Tenant, metric: MetricRegistryEntry, verified: VerifiedVersion) -> MetricRegistryEntry
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    metric.validate()?
+    check_version_match(verified, metric.ir_version)?
+    let node = semantic_node(verified.semantic, metric.node_path, "metric") ?? fail bad_request("metric node_path does not resolve in canonical SemanticModel")
+    if metric.metric_checksum != node_checksum(node)? { fail bad_request("metric_checksum does not match canonical metric definition") }
+    check_metric_asset(tx, metric, verified.id)?
+    let context = if metric.default_filter_context is .Some(value) { dv.store_platform.json_param(with_plain_numbers(value)) } else { sql.null() }
+    let _ = tx.exec(
+        "INSERT INTO knowledge_metric_registry(schema_version, metric_id, tenant_id, asset_id, canonical_version_id, ir_version, node_path, metric_checksum, owner, certification, certified_by, certified_at, grain, default_filter_context, created_at, created_by) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::text,$$9::text,$$10::text,$$11::text,$$12::timestamptz,$$13::text,$$14::jsonb,$$15::timestamptz,$$16::text) ON CONFLICT (tenant_id, canonical_version_id, node_path) DO NOTHING",
+        [
+            sql.text(KNOWLEDGE_SCHEMA_VERSION), sql.text(metric.metric_id), sql.text(metric.tenant_id), sql.text(metric.asset_id), sql.text(verified.id),
+            sql.text(metric.ir_version), sql.text(metric.node_path), sql.text(metric.metric_checksum), sql.text(metric.owner),
+            sql.text(metric.certification.text()), dv.store_platform.optional_text(metric.certified_by), optional_instant_param(metric.certified_at),
+            dv.store_platform.optional_text(metric.grain), context, instant_param(metric.created_at), sql.text(metric.created_by),
+        ],
+    )?
+    let row = tx.first<MetricRow>(
+        "SELECT * FROM knowledge_metric_registry WHERE tenant_id=$$1::text AND canonical_version_id=$$2::text AND node_path=$$3::text",
+        [sql.text(metric.tenant_id), sql.text(verified.id), sql.text(metric.node_path)],
+    )? ?? fail internal("the metric was not stored")
+    let stored = stored_metric(row)?
+    if !is_metric_replay(stored, metric) { fail registration_conflict("metric registry replay changed payload") }
+    stored
+}
+
+priv fn has_row_security(semantic: std.json.Value) -> bool { !items_at(semantic, "rls_intents").is_empty() }

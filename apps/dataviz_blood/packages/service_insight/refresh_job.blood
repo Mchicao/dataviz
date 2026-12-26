@@ -1,0 +1,133 @@
+namespace dv.service_insight
+
+pub struct RefreshCompletion {
+    pub job: dv.store_platform.Job
+    pub lease_token: str
+    pub source_id: str
+    pub documents: Vec<EnterpriseDocument>
+    pub result: std.json.Value
+    pub schedule_id: str
+    pub generation: str
+    pub binding_generation: Option<i64>
+}
+
+pub struct PreparedRefresh {
+    pub job: dv.store_platform.Job
+    pub schedule: RefreshSchedule
+    pub principal_id: str
+    pub documents: Vec<EnterpriseDocument>
+    pub outcome: std.json.Value
+    pub binding_generation: Option<i64>
+}
+
+pub shareable service PrincipalResolver {
+    fn resolve(tenant_id: str, principal_id: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError };
+}
+
+pub shareable service RefreshCheckpoint {
+    fn wired() -> bool { true }
+    fn write(payload: std.json.Value) fails { dv.service_core.ServiceError };
+    fn is_cancelled() -> bool { false }
+}
+
+pub layer RefreshCheckpoint.Absent: RefreshCheckpoint {
+    fn wired() -> bool { false }
+    fn write(payload: std.json.Value) fails { dv.service_core.ServiceError } {}
+}
+
+@derive(sql.Row)
+priv struct LeasedJobRow {
+    id: str
+    created_at: Instant
+}
+
+priv fn is_superseded(tx: dv.store.Tenant, completion: RefreshCompletion, created_at: Instant) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<IdRow>(
+        "SELECT id FROM jobs WHERE tenant_id=$$1::text AND project_id=$$2::text AND job_type='ENTERPRISE_REFRESH' AND status='COMPLETED' AND input->>'schedule_id'=$$3::text AND created_at>$$4::timestamptz LIMIT 1",
+        [sql.text(completion.job.tenant_id), sql.text(completion.job.project_id), sql.text(completion.schedule_id), instant_param(created_at)],
+    )?.is_some()
+}
+
+priv fn finish_refresh(tx: dv.store.Tenant, completion: RefreshCompletion) -> bool needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    let job = completion.job.clone()
+    let .Some(leased) = tx.first<LeasedJobRow>(
+        "SELECT id,created_at FROM jobs WHERE tenant_id=$$1::text AND id=$$2::text AND status='RUNNING' AND lease_token=$$3::text AND lease_expires_at>clock_timestamp() FOR UPDATE",
+        [sql.text(job.tenant_id), sql.text(job.id), sql.text(completion.lease_token)],
+    )? else { return false }
+    let schedule = tx.first<IdRow>(
+        "SELECT id FROM enterprise_refresh_schedules WHERE tenant_id=$$1::text AND id=$$2::text AND generation=$$3::text AND enabled AND project_id=$$4::text AND version_id=$$5::text AND source_id=$$6::text FOR SHARE",
+        [
+            sql.text(job.tenant_id), sql.text(completion.schedule_id), sql.text(completion.generation), sql.text(job.project_id), sql.text(job.version_id),
+            sql.text(completion.source_id),
+        ],
+    )?
+    if schedule.is_none() { fail refresh_schedule_changed_error() }
+    if tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(job.tenant_id), sql.text(job.project_id)])?.is_none() { return false }
+    let superseded = is_superseded(tx, completion, leased.created_at)?
+    if !superseded {
+        let source = source_scope(job.tenant_id, job.project_id, completion.source_id)
+        enforce_binding_commit(source, completion.documents, completion.binding_generation)?
+        write_source(tx, source, completion.documents)?
+    }
+    let updated = tx.exec(
+        "UPDATE jobs SET status='COMPLETED',result=$$1::jsonb,completed_at=clock_timestamp(),lease_token=NULL,lease_expires_at=NULL WHERE tenant_id=$$2::text AND id=$$3::text AND lease_expires_at>clock_timestamp()",
+        [dv.store_platform.json_param(with_member(completion.result, "superseded", flag_value(superseded))), sql.text(job.tenant_id), sql.text(job.id)],
+    )?
+    if updated != 1 { fail lease_lost_error("Lease expirado durante la escritura: índice anterior conservado") }
+    true
+}
+
+pub fn complete_refresh_job(completion: RefreshCompletion) -> bool needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    check_snapshot_documents(completion.source_id, completion.documents)?
+    dv.store.tenant(completion.job.tenant_id, |mut tx: dv.store.Tenant| -> bool { finish_refresh(tx, completion)? })?
+}
+
+pub fn PreparedRefresh.commit(prepared: PreparedRefresh, lease_token: str) -> bool
+    needs { sql.Db, Authorization, PrincipalResolver, BindingCredentials, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let current = PrincipalResolver.resolve(prepared.job.tenant_id, prepared.schedule.principal_id)?
+    if current.id != prepared.principal_id || current.tenant_id != prepared.job.tenant_id { fail dv.service_core.ServiceError.access_denied() }
+    authorize_refresh(current, prepared.job.project_id)?
+    complete_refresh_job(RefreshCompletion {
+        job: prepared.job.clone(), lease_token: lease_token.clone(), source_id: prepared.schedule.source_id.clone(), documents: prepared.documents.clone(),
+        result: prepared.outcome.clone(), schedule_id: prepared.schedule.id.clone(), generation: prepared.schedule.generation.clone(),
+        binding_generation: prepared.binding_generation,
+    })?
+}
+
+priv fn ready_checkpoint(source_id: str, count: u64) -> std.json.Value {
+    let out = Record.new()
+    out.put("stage", text_value("ready"))
+    out.put("source_id", text_value(source_id))
+    out.put("documents", count_value(count))
+    out.finish()
+}
+
+pub fn execute_refresh(job: dv.store_platform.Job, input: std.json.Value) -> PreparedRefresh
+    needs { sql.Db, Authorization, PrincipalResolver, EnterpriseConnectors, RefreshCheckpoint, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let wrong = bad_request("Job de refresh inválido")
+    if keys_of(input).len() != 2 { fail wrong }
+    let schedule_id = text_at(input, "schedule_id") ?? fail wrong
+    let generation = text_at(input, "generation") ?? fail wrong
+    let schedule = get_refresh_schedule(job.tenant_id, schedule_id)? ?? fail refresh_schedule_changed_error()
+    if !schedule.enabled || schedule.generation != generation || schedule.project_id != job.project_id || schedule.version_id != job.version_id {
+        fail refresh_schedule_changed_error()
+    }
+    let principal = PrincipalResolver.resolve(job.tenant_id, schedule.principal_id)?
+    if principal.tenant_id != job.tenant_id || principal.id != schedule.principal_id { fail dv.service_core.ServiceError.access_denied() }
+    authorize_refresh(principal, job.project_id)?
+    let connector = EnterpriseConnectors.resolve(job.tenant_id, schedule.project_id, schedule.source_id)?
+    if connector.binding.tenant_id != job.tenant_id || connector.binding.source_id != schedule.source_id { fail dv.service_core.ServiceError.access_denied() }
+    let context = EnterpriseReadContext { tenant_id: job.tenant_id.clone(), principal_id: principal.id.clone() }
+    let found = EnterpriseConnectors.read(connector, context, { payload => try RefreshCheckpoint.write(payload) }, { => RefreshCheckpoint.is_cancelled() })?
+    if !found.complete { fail dv.service_core.ServiceError.new("Lectura parcial: índice anterior conservado", 409, "REFRESH_INCOMPLETE") }
+    let documents = evidence_documents(found.records, job.tenant_id, schedule.source_id, connector.binding.allowed_principals)?
+    if RefreshCheckpoint.wired() { RefreshCheckpoint.write(ready_checkpoint(schedule.source_id, documents.len()))? }
+    let outcome = Record.new()
+    outcome.put("source_id", text_value(schedule.source_id))
+    outcome.put("documents", count_value(documents.len()))
+    outcome.put("pages", count_value(found.pages_read))
+    PreparedRefresh {
+        job: job.clone(), schedule: schedule.clone(), principal_id: principal.id.clone(), documents, outcome: outcome.finish(),
+        binding_generation: connector.binding_generation,
+    }
+}

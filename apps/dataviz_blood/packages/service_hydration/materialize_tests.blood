@@ -1,0 +1,309 @@
+namespace dv.service_hydration
+
+priv fn parsed(text: str) -> std.json.Value fails { dv.json.ParseError } { dv.json.parse(text, dv.json.Limits { max_depth: 127, max_nodes: 1000000, max_string: 1000000, max_number_len: 100 })? }
+
+priv fn field(id: str, name: str, datatype: str) -> SourceNode {
+    let attributes = std.json.object()
+    if !datatype.is_empty() { attributes.push("datatype", .Str { value: datatype.clone() }) }
+    SourceNode { node_id: id.clone(), kind: .Field, origin_tag: "column", name: name.clone(), attributes: attributes.finish() }
+}
+
+priv fn source(name: str, attributes: str, move children: Vec<SourceNode>) -> SourceNode fails { dv.json.ParseError } {
+    SourceNode { node_id: "node-$name", kind: .Datasource, origin_tag: "datasource", name: name.clone(), attributes: parsed(attributes)?, children }
+}
+
+priv fn ast(move children: Vec<SourceNode>) -> SourceAst {
+    SourceAst {
+        schema_version: SOURCE_AST_SCHEMA_VERSION,
+        origin_kind: "tableau",
+        root: SourceNode { node_id: "root", kind: .Document, attributes: std.json.object().finish(), children },
+        provenance: .None,
+        metadata: std.json.object().finish(),
+    }
+}
+
+priv fn package_at(root: str) -> TableauPackage { TableauPackage { source_path: "$root/a.twb", workbook_path: "$root/a.twb", data_root: root.clone(), artifact_hash: "deadbeef" } }
+
+priv fn bytes_of(text: str) -> Vec<u8> { std.slice.to_vec<u8>(text) }
+
+priv fn set_of(names: Vec<str>) -> Option<std.BTreeSet<str>> { .Some(name_set(names)) }
+
+test "the serving mode matches the Python contracts" {
+    let packed = r#"{"packaged_files":["Data/orders.hyper"]}"#
+    let mixed = ast([source("Orders", packed, [])?, source("Live", "{}", [])?])
+    assert tableau_serving_mode(mixed, set_of([])) == "unavailable"
+    assert tableau_serving_mode(mixed, set_of(["Orders"])) == "mixed"
+    assert tableau_serving_mode(ast([source("Orders", packed, [])?]), set_of(["Orders"])) == "extract"
+    let live = ast([source("Live", "{}", [])?, source("Parameters", packed, [])?])
+    assert tableau_serving_mode(live, .None) == "live" && tableau_serving_mode(live, set_of([])) == "live"
+    let partial = ast([source("Orders", packed, [])?, source("Extra", packed, [])?])
+    assert tableau_serving_mode(partial, set_of(["Orders"])) == "partial" && tableau_serving_mode(partial, set_of([])) == "unavailable"
+}
+
+priv fn whole(values: Vec<Option<i64>>) -> ColumnData { .Int64 { values: values.clone() } }
+
+priv fn words(values: Vec<Option<str>>) -> ColumnData { .Utf8 { values: values.clone() } }
+
+priv const ORDERS_JOIN: str = r#"{"kind":"join","join":"left","left":{"kind":"table","name":"Orders"},"right":{"kind":"table","name":"Customers"},"left_table":"Orders","left_field":"CustomerId","right_table":"Customers","right_field":"CustomerId"}"#
+
+test "simple and nested federation preserve keys and labels" {
+    let frames = std.BTreeMap.new<str, TypedTable>()
+    frames.insert("Orders", TypedTable.new(["CustomerId", "Amount"], [whole([.Some(1), .Some(2)]), whole([.Some(10), .Some(20)])], 2))
+    frames.insert("Customers", TypedTable.new(["CustomerId", "Region"], [whole([.Some(1), .Some(2)]), words([.Some("West"), .Some("East")])], 2))
+    let joined = federate_tables(frames, .Some(parsed(ORDERS_JOIN)?), .None)?
+    assert joined.columns == ["CustomerId", "Amount", "CustomerId (Customers)", "Region"] && joined.row_count == 2
+    let abc = std.BTreeMap.new<str, TypedTable>()
+    abc.insert("A", TypedTable.new(["id", "b_id", "a_value"], [whole([.Some(1), .Some(2)]), whole([.Some(10), .Some(20)]), words([.Some("a1"), .Some("a2")])], 2))
+    abc.insert("B", TypedTable.new(["id", "b_value"], [whole([.Some(10), .Some(20)]), words([.Some("b10"), .Some("b20")])], 2))
+    abc.insert("C", TypedTable.new(["id", "c_value"], [whole([.Some(10), .Some(999)]), words([.Some("c10"), .Some("c999")])], 2))
+    let inner = r#"{"kind":"join","join":"inner","left":{"kind":"table","name":"A"},"right":{"kind":"table","name":"B"},"left_table":"A","left_field":"b_id","right_table":"B","right_field":"id"}"#
+    let nested = "{\"kind\":\"join\",\"join\":\"inner\",\"left\":$inner,\"right\":{\"kind\":\"table\",\"name\":\"C\"},\"left_table\":\"B\",\"left_field\":\"id\",\"right_table\":\"C\",\"right_field\":\"id\"}"
+    let found = federate_tables(abc, .Some(parsed(nested)?), .None)?
+    assert found.columns == ["id", "b_id", "a_value", "id (B)", "b_value", "id (C)", "c_value"] && found.row_count == 1
+    let missing = try federate_tables(abc, .Some(parsed(r#"{"kind":"table","name":"MissingAlias"}"#)?), .None)
+    assert missing is .Err(PackagedDataError { message, .. }) && message.contains("alias is absent")
+}
+
+test "a full outer federation keeps unmatched rows inside the row limit" {
+    let frames = std.BTreeMap.new<str, TypedTable>()
+    frames.insert("A", TypedTable.new(["id", "a_value"], [whole([.Some(1), .Some(2), .None]), words([.Some("a1"), .Some("a2"), .Some("anull")])], 3))
+    frames.insert("B", TypedTable.new(["id", "b_value"], [whole([.Some(2), .Some(3), .None]), words([.Some("b2"), .Some("b3"), .Some("bnull")])], 3))
+    let spec = parsed(r#"{"kind":"join","join":"full","left":{"kind":"table","name":"A"},"right":{"kind":"table","name":"B"},"left_table":"A","left_field":"id","right_table":"B","right_field":"id"}"#)?
+    let found = federate_tables(frames, .Some(spec.clone()), .None)?
+    assert found.columns == ["id", "a_value", "id (B)", "b_value"] && found.row_count == 5
+    assert (try federate_tables(frames, .Some(spec), .Some(4))) is .Err(PackagedDataError { message, .. }) && message.contains("row limit")
+}
+
+priv const TYPED_CSV: str = "\u{feff}OrderID,Region,Sales,Active,Raw\n1,West,120.5,true,\n2,  ,80.0,Yes,keep\n3.0,East, ,0,x\n"
+
+priv fn typed_fields() -> Vec<SourceNode> {
+    [
+        field("f1", "[OrderID]", "integer"), field("f2", "[Region]", "string"), field("f3", "[Sales]", "real"),
+        field("f4", "[Active]", "boolean"), field("f5", "[OrderID (table2)]", "integer"),
+    ]
+}
+
+test "a CSV is coerced to its declared types" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/orders.csv", bytes_of(TYPED_CSV))?
+        let node = source("Orders", "{}", typed_fields())?
+        let table = load_csv_table("Orders", "/orders.csv", 10, .Some(node.clone()))?
+        assert table.row_count == 3 && table.columns == ["OrderID", "Region", "Sales", "Active", "Raw"]
+        assert table.data[0] is .Int64 { values: a } && a == [Option<i64>.Some(1), .Some(2), .Some(3)]
+        assert table.data[1] is .Utf8 { values: b } && b == [Option<str>.Some("West"), .None, .Some("East")]
+        assert table.data[2] is .Float64 { values: c } && c == [Option<f64>.Some(120.5), .Some(80.0), .None]
+        assert table.data[3] is .Bool { values: d } && d == [Option<bool>.Some(true), .Some(true), .Some(false)]
+        assert table.data[4] is .Utf8 { values: e } && e == [Option<str>.Some(""), .Some("keep"), .Some("x")]
+        assert (try load_csv_table("Orders", "/orders.csv", 2, .None)) is .Err(limit) && limit.message == "Datasource 'Orders' exceeds the row limit"
+        assert load_csv_table("Orders", "/orders.csv", 3, .None)?.row_count == 3
+        assert (try load_csv_table("Orders", "/gone.csv", 2, .None)) is .Err(gone) && gone.message == "Failed to open CSV: No such file or directory (os error 2)"
+        std.sys.Fs.write("/odd.csv", bytes_of("a,b,a\r\n\"x \"\"y\"\",\nz\"\r\n\r\n1,2,3,4\r"))?
+        let odd = load_csv_table("Odd", "/odd.csv", 9, .None)?
+        assert odd.row_count == 2 && odd.columns == ["a", "b", "a"]
+        assert odd.data[0] is .Utf8 { values: f } && f == [Option<str>.Some("x \"y\",\nz"), .Some("1")]
+        assert odd.data[2] is .Utf8 { values: g } && g == [Option<str>.None, .Some("3")]
+        std.sys.Fs.write("/bad.csv", [97, 10, 0xff, 10])?
+        assert (try load_csv_table("Bad", "/bad.csv", 9, .None)) is .Err(bad) && bad.message.starts_with("Failed to read CSV row: CSV parse error: record 1")
+    }
+}
+
+test "numbered fields point at numbered columns" {
+    let node = source("Orders", "{}", [field("a1", "[Sales (Orders 2)]", "real"), field("a2", "[Region (People)]", "string"), field("a3", "[Sales]", "real")])?
+    let aliases = logical_aliases(["Sales", "Sales2"], node)
+    assert aliases.len() == 1 && aliases.get_cloned("Sales (Orders 2)") == .Some("Sales2")
+    assert numbered_alias("(x 2)") == .None && numbered_alias("a (b) (c 3)") == .Some("a (b)3") && numbered_alias("a (b 2") == .None && numbered_alias("a ()") == .None
+}
+
+priv fn member_refusal(files: str) -> str needs { std.sys.Fs } fails { dv.json.ParseError } {
+    let node = source("Orders", "{\"packaged_files\":$files}", [])?
+    if (try select_member("/data", node)) is .Err(PackagedDataError { message, .. }) { message.clone() } else { "accepted" }
+}
+
+test "packaged members never leave the extraction root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/sub")?
+        for name in ["/data/a.csv", "/data/sub/b.hyper", "/secret.csv"] { std.sys.Fs.write(name, bytes_of("Hyper"))? }
+        std.sys.Fs.symlink("/secret.csv", "/data/link.csv")?
+        let refused = [r#"["../secret.csv"]"#, r#"["/secret.csv"]"#, r#"["C:/secret.csv"]"#, r#"["sub\\..\\..\\secret.csv"]"#, r#"["a.exe"]"#, r#"["a"]"#, r#"["\\\\host\\a.csv"]"#]
+        for files in refused { assert member_refusal(files)? == "Unsafe packaged datasource path" }
+        assert member_refusal("[3]")? == "Unsafe packaged datasource path: 3"
+        assert member_refusal(r#"["link.csv"]"#)? == "Packaged datasource escapes the extraction root"
+        assert member_refusal(r#"["a.csv", "sub/../../x.csv"]"#)? == "Unsafe packaged datasource path"
+        let node = source("Orders", r#"{"packaged_files":["a.csv","gone.csv","sub\\b.hyper"]}"#, [])?
+        assert select_member("/data", node)? == .Some("/data/sub/b.hyper")
+        assert select_member("/data", source("Orders", r#"{"packaged_files":["gone.csv","./a.csv"]}"#, [])?)? == .Some("/data/a.csv")
+        assert select_member("/data", source("Orders", "{}", [])?)? == .None
+        assert (try select_member("/gone", node)) is .Err(PackagedDataError { message, .. }) && message == "Invalid extraction root: No such file or directory (os error 2)"
+    }
+}
+
+test "referenced sheets are matched without case or dollars" {
+    let sheets: Vec<str> = ["People", "Orders"]
+    assert referenced_excel_sheets(sheets, .None)? == ["People"]
+    assert referenced_excel_sheets(sheets, .Some(parsed(r#"{"kind":"table","name":"ORDERS$"}"#)?))? == ["Orders"]
+    assert referenced_excel_sheets(["Only"], .Some(parsed(r#"{"kind":"table","name":"Other$"}"#)?))? == ["Only"]
+    assert (try referenced_excel_sheets(sheets, .Some(parsed(r#"{"kind":"table","name":"Other"}"#)?))) is .Err(absent) && absent.message == "Federation table alias is absent from a multi-sheet workbook"
+    assert (try referenced_excel_sheets(sheets, .Some(parsed(r#"{"kind":"union"}"#)?))) is .Err(kind) && kind.message == "Unsupported federation node"
+    assert (try referenced_excel_sheets([], .None)).is_err()
+}
+
+test "datasets are written once, inside their limits" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/orders.csv", bytes_of(TYPED_CSV))?
+        std.sys.Fs.write("/data/small.csv", bytes_of("a\n1\n"))?
+        let tree = ast([source("Orders", r#"{"packaged_files":["orders.csv"]}"#, typed_fields())?, source("Small", r#"{"packaged_files":["small.csv"]}"#, [])?])
+        let options = MaterializeOptions.new("/out")
+        let found = materialize_tableau_datasets(tree, package_at("/data"), options)?
+        let .Some(orders) = found.get_cloned("Orders") else { fail packaged("the data source is missing") }
+        assert orders.row_count == 3 && orders.schema.len() == 5 && orders.aliases.is_empty() && orders.parquet_path == "/out/${dataset_parquet_filename("Orders", 0)}"
+        let meta = parquet.read_metadata_slice(std.sys.Fs.read(orders.parquet_path)?)?
+        assert meta.num_rows == 3 && meta.leaves.len() == 5
+        assert std.sys.Fs.list("/out")?.len() == 2
+        options.max_cells = .Some(10)
+        let refused = try materialize_tableau_datasets(tree, package_at("/data"), options)
+        assert refused is .Err(problem) && problem.message == "Datasource 'Orders' exceeds the cell limit" && problem.status == 400 && problem.code == "PACKAGED_DATA_ERROR"
+        options.skip_oversized = true
+        let kept = materialize_tableau_datasets(tree, package_at("/data"), options)?
+        assert kept.len() == 1 && kept.contains("Small")
+        options.max_cells = .Some(0)
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)) is .Err(zero) && zero.message == "max_cells must be positive"
+        options.max_rows = 0
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)) is .Err(rows) && rows.message == "max_rows must be positive"
+    }
+}
+
+test "only a real limit stops the migration" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/bad.xlsx", modern_file([("row limit", "<worksheet xmlns=\"$SHEET_NS\"><sheetData>")], [])?)?
+        std.sys.Fs.write("/data/small.csv", bytes_of("a\n1\n2\n"))?
+        let refused = try load_excel_sheets("Bad", "/data/bad.xlsx", ["row limit"], 10)
+        assert refused is .Err(broken) && broken.message.contains("row limit") && broken.kind == PackagedErrorKind.Other
+        let tree = ast([source("Bad", r#"{"packaged_files":["bad.xlsx"]}"#, [])?, source("Small", r#"{"packaged_files":["small.csv"]}"#, [])?])
+        let options = MaterializeOptions.new("/out")
+        let kept = materialize_tableau_datasets(tree, package_at("/data"), options)?
+        assert kept.len() == 1 && kept.contains("Small")
+        options.max_rows = 1
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)) is .Err(limit) && limit.message == "Datasource 'Small' exceeds the row limit"
+    }
+}
+
+test "rows outside a data source filter are not kept" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/orders.csv", bytes_of("OrderID,Region\n1,West\n2,East\n3,West\n"))?
+        let tree = ast([source("Orders", r#"{"packaged_files":["orders.csv"]}"#, [field("f1", "[OrderID]", "integer"), field("f2", "[Region]", "string")])?])
+        let options = MaterializeOptions.new("/out")
+        let west: dv.store_platform.RowFilter = .Compare { column: dv.store_platform.ColumnRef { relation: "", column: "Region" }, comparison: .Eq, literal: .Text("West") }
+        options.row_filters.insert("Orders", [west])
+        let .Some(orders) = materialize_tableau_datasets(tree, package_at("/data"), options)?.get_cloned("Orders") else { fail packaged("the data source is missing") }
+        let file = std.sys.Fs.read(orders.parquet_path)?
+        let meta = parquet.read_metadata_slice(file)?
+        assert orders.row_count == 2 && meta.num_rows == 2
+        let sum = parquet.sum_column_slice(file, meta, 0)?
+        assert sum.count == 2 && sum.nulls == 0
+    }
+}
+
+test "aliases are extra columns" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/a.csv", bytes_of("Sales,Sales2\n1,2\n"))?
+        let tree = ast([source("S", r#"{"packaged_files":["a.csv"]}"#, [field("f", "[Sales (Orders 2)]", "real")])?])
+        let .Some(found) = materialize_tableau_datasets(tree, package_at("/data"), MaterializeOptions.new("/out"))?.get_cloned("S") else { fail packaged("the data source is missing") }
+        assert found.schema.len() == 3 && found.schema[2].name == "Sales (Orders 2)" && found.aliases.len() == 1
+    }
+}
+
+test "the extract the workbook names is read" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        for name in ["/data/a.hyper", "/data/b.hyper"] { std.sys.Fs.write(name, bytes_of("Hyper"))? }
+        assert select_member("/data", source("X", r#"{"packaged_files":["a.hyper","b.hyper"],"extract_files":["b.hyper"]}"#, [])?)? == .Some("/data/b.hyper")
+        assert select_member("/data", source("X", r#"{"packaged_files":["a.hyper"]}"#, [])?)? == .Some("/data/a.hyper")
+        assert select_member("/data", source("X", r#"{"packaged_files":["a.hyper","gone.hyper"],"extract_files":["gone.hyper"]}"#, [])?)? == .Some("/data/a.hyper")
+        let unclear = [
+            r#"{"packaged_files":["a.hyper","b.hyper"]}"#,
+            r#"{"packaged_files":["a.hyper","b.hyper"],"extract_files":["a.hyper","b.hyper"]}"#,
+            r#"{"packaged_files":["a.hyper","b.hyper"],"extract_files":["gone.hyper"]}"#,
+        ]
+        for attributes in unclear {
+            let node = source("X", attributes, [])?
+            assert (try select_member("/data", node)) is .Err(PackagedDataError { message, .. }) && message == UNCLEAR_EXTRACT
+            assert materialize_tableau_datasets(ast([node]), package_at("/data"), MaterializeOptions.new("/out"))?.len() == 0
+        }
+    }
+}
+
+test "a Hyper extract needs a configured engine" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live, HyperUnavailable } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write("/data/x.hyper", bytes_of("Hyper"))?
+        let tree = ast([source("X", r#"{"packaged_files":["x.hyper"]}"#, [])?])
+        let options = MaterializeOptions.new("/out")
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)) is .Err(none) && none.message == "Hyper extract requires configured hyperd_path"
+        options.hyperd_path = .Some("/hyperd")
+        assert (try materialize_tableau_datasets(tree, package_at("/data"), options)) is .Err(problem) && problem.message == "Failed to start Hyper process: configuration error: Hyper executable not found at: /hyperd" && problem.code == "PACKAGED_DATA_ERROR"
+    }
+}
+
+test "a failed write leaves no partial file" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Empty, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/out/a.parquet/taken")?
+        let table = TypedTable.new(["n"], [whole([.Some(1)])], 1)
+        assert (try write_parquet_batches("/out/a.parquet", table.schema(), table.data, [table.clone()])).is_err()
+        assert std.sys.Fs.list("/out")?.len() == 1
+        assert write_parquet_batches("/new/dir/b.parquet", table.schema(), table.data, [table.clone(), table.clone()])? == 2
+        assert std.sys.Fs.list("/new/dir")?.len() == 1
+    }
+}
+
+test "the source tree is checked before use" {
+    let good = r#"{"schema_version":"2.0.0","root":{"node_id":"r","kind":"document","children":[{"node_id":"a","kind":"datasource","name":"X"}]}}"#
+    assert SourceAst.from_json(good)?.root.children[0].name == "X"
+    let refused = [good.replace("2.0.0", "1.0.0"), good.replace("\"node_id\":\"a\"", "\"node_id\":\"r\""), good.replace("\"node_id\":\"a\"", "\"node_id\":\"\""), good.replace("datasource", "nothing"), "{}", "["]
+    for text in refused { assert (try SourceAst.from_json(text)).is_err() }
+    let deep = "${std.text.repeat("[", 200)}${std.text.repeat("]", 200)}"
+    assert (try SourceAst.from_json(deep)).is_err()
+}
+
+test "a source tree already in memory has no depth limit" {
+    let node = r#"{"node_id":"z","kind":"layout_zone"}"#
+    for i in 0..100 { node = "{\"node_id\":\"n$i\",\"kind\":\"page\",\"children\":[$node]}" }
+    let text = "{\"schema_version\":\"2.0.0\",\"root\":$node}"
+    assert (try SourceAst.from_json(text)).is_err()
+    let limits = dv.json.Limits { max_depth: 1000, max_nodes: 10000, max_string: 1000, max_number_len: 100 }
+    let value = dv.json.parse_with(text, limits, ast_policy())?
+    let depth: u64 = 0
+    let at = SourceAst.from_value(value)?.root
+    while !at.children.is_empty() {
+        let child = at.children[0].clone()
+        at = child
+        depth += 1
+    }
+    assert depth == 100 && at.kind == NodeKind.LayoutZone
+}
+
+priv fn csv_failure(data: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/bad.csv", data)?
+    if (try load_csv_table("Sales", "/bad.csv", 10, .None)) is .Err(PackagedDataError { message, .. }) { message.clone() } else { "accepted" }
+}
+
+test "byte order marks are dropped and do not move error positions" {
+    provide { std.sys.MemFs } {
+        let mark: Vec<u8> = [0xef, 0xbb, 0xbf]
+        let bad: Vec<u8> = ['a', '\n', 'x', '\n', 0xff, '\n']
+        let marked = mark.clone()
+        marked.append_cloned(bad)
+        let twice = mark.clone()
+        twice.append_cloned(marked)
+        let reason = "Failed to read CSV row: CSV parse error: record 2 (line 3, field: 0, byte: 4): invalid utf-8: invalid UTF-8 in field 0 near byte index 0"
+        assert csv_failure(bad)? == reason && csv_failure(marked)? == reason
+        assert csv_failure(twice)? == reason.replace("byte: 4", "byte: 7")
+        twice.truncate(8)
+        std.sys.Fs.write("/good.csv", twice)?
+        assert load_csv_table("Sales", "/good.csv", 10, .None)?.columns == ["a"]
+    }
+}

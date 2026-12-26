@@ -1,0 +1,177 @@
+namespace dv.dataviz_mcp
+
+priv fn feed_text(mut framer: LineFramer, content: str) -> Vec<Framed> { framer.feed(std.bytes.of_str(content)) }
+
+priv fn is_broken_once(frames: Vec<Framed>) -> bool { frames.len() == 1 && frames[0] is .Broken }
+
+priv fn framed_line(frames: Vec<Framed>) -> str {
+    if frames.len() != 1 { return "" }
+    if frames[0] is .Line { bytes } { std.text.from_utf8_lossy(bytes.view_of()) } else { "" }
+}
+
+test "damaged lines are answered once and preserve the stream" {
+    let framer = LineFramer.new()
+    assert is_broken_once(feed_text(mut framer, "\n \t\r\n{\"id\":7,\r\n"))
+    assert framed_line(feed_text(mut framer, "{\"id\":1}\r\n")) == "{\"id\":1}"
+    assert is_broken_once(feed_text(mut framer, "{broken}\n"))
+    let invalid: Vec<u8> = [0x7b, 0x22, 0xff, 0x22, 0x3a, 0x31, 0x7d, 0x0a]
+    assert is_broken_once(framer.feed(invalid.view_of()))
+    assert feed_text(mut framer, "{\"id\"").is_empty() && framed_line(feed_text(mut framer, ":2}\n")) == "{\"id\":2}"
+}
+
+test "a line over sixteen mebibytes is discarded and the next one is read" {
+    let framer = LineFramer.new()
+    let chunk = std.bytes.of_str(" ".repeat(4194304))
+    let refused: u64 = 0
+    for _ in 0..4 { refused += framer.feed(chunk).len() }
+    assert refused == 0
+    for framed in feed_text(mut framer, "   {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n") {
+        assert framed is .Broken
+        refused += 1
+    }
+    assert refused == 1
+    assert framed_line(feed_text(mut framer, "{\"id\":3}\n")) == "{\"id\":3}"
+}
+
+priv fn step_frame(mut talk: Conversation, host: McpHost, line: str) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    match talk.accept(host, std.bytes.of_str(line)) {
+        .Reply { frame } => doc(frame),
+        .Spawn { session, request } => doc(host.answer(session, request)),
+        .Quiet => text("quiet"),
+        .Cancel { .. } => text("cancel"),
+        .Refuse { message } => text(message),
+    }
+}
+
+priv fn tool_line(id: u64, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+priv fn fixture_tools_are_closed(listed: std.json.Value) {
+    let tools = at(listed, "result.tools")
+    assert tools.len() == 2
+    for tool in items_of(tools) {
+        assert at(tool, "description").as_str().is_some() && at(tool, "annotations.readOnlyHint") == flag(true)
+        assert text_at(tool, "inputSchema.type") == "object" && at(tool, "inputSchema.additionalProperties") == flag(false)
+        let queries = text_at(tool, "name") == "analysis_query"
+        assert queries || text_at(tool, "name") == "inspect_project"
+        assert sorted_keys(at(tool, "inputSchema.properties")) == (if queries { "project_id query version_id" } else { "project_id" })
+        assert same(at(tool, "inputSchema.required"), if queries { r#"["project_id","query"]"# } else { r#"["project_id"]"# })
+    }
+}
+
+priv fn fixture_calls(mut talk: Conversation) needs { Backend, std.tasks.Tasks } {
+    let inspection = step_frame(mut talk, .Fixture, tool_line(3, "inspect_project", r#"{"project_id":"fixture-project"}"#))
+    assert at(inspection, "result.isError") == flag(false) && at(inspection, "result.structuredContent.head.version_number") == number(1)
+    let analysis = step_frame(mut talk, .Fixture, tool_line(4, "analysis_query", r#"{"project_id":"fixture-project","version_id":"fixture-v1","query":{"from_datasource":"orders","select":[{"alias":"total","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"orders","name":"amount"}]}}],"limit":1}}"#))
+    assert at(analysis, "id") == number(4) && at(analysis, "result.isError") == flag(false)
+    assert same(at(analysis, "result.structuredContent.rows"), r#"[{"total":60.0}]"#)
+    assert text_at(analysis, "result.content.0.type") == "text"
+    assert same_json(doc(text_at(analysis, "result.content.0.text")), at(analysis, "result.structuredContent"))
+    for (name, args) in [
+        ("inspect_project", r#"{"project_id":"fixture-project","tenant_id":"forged"}"#),
+        ("analysis_query", r#"{"project_id":"fixture-project","query":{"raw_sql":"select 1"}}"#),
+        ("analysis_query", r#"{"project_id":"fixture-project","tenant_id":"forged","query":{"from_datasource":"orders","select":[{"alias":"amount","expression":{"kind":"field_ref","entity":"orders","name":"amount"}}]}}"#),
+    ] {
+        let rejected = step_frame(mut talk, .Fixture, tool_line(5, name, args))
+        assert at(rejected, "result.isError") == flag(true) && !has(rejected, "error")
+        assert text_at(rejected, "result.content.0.text").starts_with("MCP_INVALID_ARGUMENT:")
+    }
+    let unknown = step_frame(mut talk, .Fixture, tool_line(7, "unknown", "{}"))
+    assert at(unknown, "error.code") == std.json.Value.from_i64(-32601) && !has(unknown, "result")
+}
+
+priv const INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"parity-test","version":"1"}}}"#
+
+priv fn fixture_session() needs { Backend, std.tasks.Tasks } {
+    let talk = Conversation.new()
+    let initialized = step_frame(mut talk, .Fixture, INITIALIZE)
+    assert !has(initialized, "error") && text_at(initialized, "result.protocolVersion") == "2025-03-26"
+    let capabilities = at(initialized, "result.capabilities")
+    assert has(capabilities, "tools") && !has(capabilities, "prompts") && !has(capabilities, "resources")
+    assert at(capabilities, "tools.listChanged") != flag(true)
+    assert step_frame(mut talk, .Fixture, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == text("quiet")
+    let listed = step_frame(mut talk, .Fixture, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    assert at(listed, "id") == number(2)
+    fixture_tools_are_closed(listed)
+    fixture_calls(mut talk)
+    assert same(step_frame(mut talk, .Fixture, r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#), r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)
+}
+
+test "the fixture session follows the wire contract" {
+    provide { Backend.Unused, std.tasks.PoolTasks } { fixture_session() }
+}
+
+priv fn early_and_cancelled() needs { Backend, std.tasks.Tasks } {
+    let early = Conversation.new()
+    let refused = step_frame(mut early, .Fixture, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    assert (refused.as_str() ?? "").starts_with("expect initialized request, but received: ")
+    let talk = Conversation.new()
+    let _ = step_frame(mut talk, .Fixture, INITIALIZE)
+    assert step_frame(mut talk, .Fixture, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9,"reason":"late"}}"#) == text("cancel")
+}
+
+test "a session opens with initialize and accepts cancellations" {
+    provide { Backend.Unused, std.tasks.PoolTasks } { early_and_cancelled() }
+}
+
+test "a lenient reader skips a byte order mark" {
+    let marked: Vec<u8> = [0xef, 0xbb, 0xbf, 0x7b, 0x7d, 0x0a]
+    let strict = LineFramer.new()
+    let lenient = LineFramer.lenient()
+    assert is_broken_once(strict.feed(marked.view_of()))
+    assert framed_line(lenient.feed(marked.view_of())) == "{}"
+}
+
+priv shareable service Pace {
+    fn begin();
+    fn begun() -> bool;
+    fn finish();
+    fn finished() -> bool;
+}
+
+priv layer Pace.Memory: Pace {
+    let started: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let ended: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn begin() { started.store(true, .SeqCst) }
+    fn begun() -> bool { started.load(.SeqCst) }
+    fn finish() { ended.store(true, .SeqCst) }
+    fn finished() -> bool { ended.load(.SeqCst) }
+}
+
+priv layer Backend.Sleepy: Backend needs { Pace, std.tasks.Tasks } {
+    fn send(_call: BackendCall) -> BackendReply fails { BackendFault } {
+        Pace.begin()
+        let rested = try std.tasks.sleep(std.time.Duration { ns: 3000000000 })
+        if rested.is_ok() { Pace.finish() }
+        fail BackendFault.Unreachable
+    }
+}
+
+priv fn waiting_job(id: u64) -> Job {
+    Job {
+        session: Session { peer_version: .Some("2025-03-26"), metadata_required: false, token: .None },
+        request: RpcRequest { id: number(id), method: "tools/call", params: doc(r#"{"name":"inspect_project","arguments":{"project_id":"p"}}"#), meta: doc("{}"), repeated: [] },
+    }
+}
+
+priv fn cancelled_call() needs { Backend, Pace, std.tasks.Tasks } {
+    let host = McpHost.Service { toolbox: toolbox(.Compact, 5000), identity: .Configured { token: "synthetic-token-value" } }
+    let board = std.sync.Mutex.new<Board>(Board.new())
+    let job = waiting_job(4)
+    let skipped = run_call(host, job, board).is_none() && !Pace.begun()
+    board.with({ mut held: Board => held.open(job.request.id) })
+    let answered = scope {
+        let task = fork { run_call(host, job, board).is_some() }
+        while !Pace.begun() { let _ = try std.tasks.sleep(std.time.Duration { ns: 1000000 }) }
+        board.with({ mut held: Board => held.cancel(job.request.id) })
+        task.join_ok()
+    }
+    let _ = board.into_inner()
+    assert skipped && !answered && !Pace.finished()
+}
+
+test "a cancelled call stops its backend request and is never answered" {
+    provide { std.tasks.PoolTasks, Pace.Memory } { provide { Backend.Sleepy } { cancelled_call() } }
+}

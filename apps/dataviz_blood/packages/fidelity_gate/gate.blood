@@ -1,0 +1,188 @@
+namespace dv.fidelity_gate
+
+priv struct Findings {
+    blockers: Vec<str>
+    pending: Vec<str>
+    warnings: Vec<str>
+}
+
+priv fn aware_micros(value: str, label: str) -> i64 fails { dv.fidelity_corpus.Failure } {
+    let .Some(stamp) = parse_timestamp(value) else {
+        fail dv.fidelity_corpus.invalid("$label must be an ISO-8601 timestamp")
+    }
+    if !stamp.aware { fail dv.fidelity_corpus.invalid("$label must include a timezone") }
+    stamp.utc_micros
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hash_problems(evidence: Evidence) -> Vec<str> {
+    let .Object { keys, values } = evidence.expected else { return ["expected hashes are missing"] }
+    if keys.len() == 0 { return ["expected hashes are missing"] }
+    let problems = ["missing expected hash: $name" for name in ["dataset", "ir", "render_plan", "source"] if evidence.expected.get_view(name).is_none()]
+    for i in 0..keys.len() {
+        let wanted = ascii_lower(values.get(i).as_str() ?? "")
+        let actual = evidence.hashes.get_view(keys.get(i))
+        let same = actual is .Some(value) && value.as_str() is .Some(digest) && digest == wanted
+        if !same { problems.push("hash mismatch: ${keys.get(i)}") }
+    }
+    problems
+}
+
+priv fn evidence_problems(evidence: Evidence, request: Request, clock_micros: i64) -> Vec<str> fails { dv.fidelity_corpus.Failure } {
+    let problems = hash_problems(evidence)
+    let now = if request.now is .Some(value) { aware_micros(value, "now")? } else { clock_micros }
+    let age = now - aware_micros(evidence.captured_at, "captured_at")?
+    if age < 0 {
+        problems.push("evidence timestamp is in the future")
+    } else if age > request.max_age_micros {
+        problems.push("evidence is stale")
+    }
+    problems
+}
+
+priv fn missing_captures(expected: Vec<str>, present: Vec<str>, subject: str) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    for id in present { seen.insert(id.clone(), ()) }
+    ["$id: $subject" for id in expected if !seen.contains(id)]
+}
+
+priv fn assess_liveness(request: Request, mut findings: Findings) {
+    let subject = "visual liveness capture pending"
+    if request.liveness.is_empty() { findings.pending.push(subject.clone()) }
+    let present = [record.visual_id.clone() for record in request.liveness]
+    for message in missing_captures(request.expected_visual_ids, present, subject) { findings.pending.push(message.clone()) }
+    for record in request.liveness {
+        let error = dv.pycompat.strip(record.error)
+        if !error.is_empty() {
+            findings.blockers.push("${record.visual_id}: $error")
+        } else if record.policy == "requires_marks" && record.mark_count == 0 {
+            findings.blockers.push("${record.visual_id}: displayed visual has no marks")
+        }
+    }
+}
+
+priv fn priority(item: Degradation) -> u8 {
+    if item.severity == "blocking" { return if item.waiver_id.is_empty() { 3 } else { 2 } }
+    if item.severity == "warning" { 1 } else { 0 }
+}
+
+priv fn degradation_key(item: Degradation) -> str {
+    let out = ""
+    for part in [item.category.clone(), item.element_id.clone(), item.reason.clone(), item.source_ref.clone()] {
+        out.push("${part.len()}:$part")
+    }
+    out
+}
+
+priv fn worst_degradations(items: Vec<Degradation>) -> Vec<Degradation> {
+    let ordered: Vec<Degradation> = []
+    let positions = std.BTreeMap.new<str, u64>()
+    for item in items {
+        let key = degradation_key(item)
+        if positions.get_cloned(key) is .Some(position) {
+            if priority(item) > priority(ordered[position]) { ordered[position] = item.clone() }
+        } else {
+            positions.insert(key, ordered.len())
+            ordered.push(item.clone())
+        }
+    }
+    ordered
+}
+
+priv fn assess_degradations(items: Vec<Degradation>, mut findings: Findings) {
+    for item in items {
+        let message = "${item.element_id}: ${item.reason}"
+        if item.severity == "blocking" && item.waiver_id.is_empty() {
+            findings.blockers.push(message)
+        } else if item.severity != "info" {
+            findings.warnings.push(message)
+        }
+    }
+}
+
+priv fn assess_comparisons(request: Request, mut findings: Findings) {
+    let subject = "visual comparison pending"
+    if request.comparisons.is_empty() { findings.pending.push(subject.clone()) }
+    let present = [item.page_id.clone() for item in request.comparisons]
+    for message in missing_captures(request.expected_page_ids, present, subject) { findings.pending.push(message.clone()) }
+    for item in request.comparisons {
+        let page = if item.page_id.is_empty() { "<page>" } else { item.page_id.clone() }
+        let message = "$page: visual comparison ${item.status}"
+        if item.status == "failed" {
+            findings.blockers.push(message)
+        } else if item.status == "pending" {
+            findings.pending.push(message)
+        } else if item.status == "warning" {
+            findings.warnings.push(message)
+        }
+    }
+}
+
+priv fn unique_json(messages: Vec<str>) -> std.json.Value {
+    let seen = std.BTreeMap.new<str, ()>()
+    let items = std.buf.new<std.json.Value>()
+    for message in messages {
+        if seen.contains(message) { continue }
+        seen.insert(message.clone(), ())
+        items.push(.Str { value: message.clone() })
+    }
+    .List { items }
+}
+
+priv fn decision(status: str, findings: Findings, degradation_count: u64, source_accepted: bool) -> std.json.Value {
+    let metadata = std.json.object()
+    metadata.push("source_report_accepted", .Bool { value: source_accepted })
+    let out = std.json.object()
+    out.push("status", .Str { value: status.clone() })
+    out.push("accepted", .Bool { value: status == "accepted" })
+    out.push("blockers", unique_json(findings.blockers))
+    out.push("pending", unique_json(findings.pending))
+    out.push("warnings", unique_json(findings.warnings))
+    out.push("degradation_count", std.json.Value.from_u64(degradation_count))
+    out.push("metadata", metadata.finish())
+    out.finish()
+}
+
+priv fn assess(request: Request, clock_micros: i64) -> std.json.Value fails { dv.fidelity_corpus.Failure } {
+    let findings = Findings { blockers: [], pending: [], warnings: [] }
+    let report = request.report
+    if report.total == 0 {
+        findings.pending.push("no assessed capability verdicts")
+        return decision("planned", findings, 0, report.accepted)
+    }
+    findings.blockers = if request.evidence is .Some(evidence) {
+        evidence_problems(evidence, request, clock_micros)?
+    } else {
+        ["evidence envelope is missing"]
+    }
+    if report.unsupported > 0 { findings.blockers.push("${report.unsupported} unsupported capability verdict(s)") }
+    if report.manual_review > 0 { findings.blockers.push("${report.manual_review} verdict(s) require manual review") }
+    assess_liveness(request, mut findings)
+    let degradations = worst_degradations(request.degradations)
+    assess_degradations(degradations, mut findings)
+    assess_comparisons(request, mut findings)
+    let clean = findings.blockers.is_empty() && findings.pending.is_empty()
+    if report.accepted && !clean { findings.warnings.push("self-reported accepted flag was not trusted") }
+    let status = if !findings.blockers.is_empty() { "blocked" } else if clean { "accepted" } else { "ready" }
+    decision(status, findings, degradations.len(), report.accepted)
+}
+
+pub fn run(input: [u8], clock_micros: i64) -> std.bytes.Bytes {
+    let subject = "fidelity gate"
+    try {
+        let result = assess(read_request(parse_request(input)?)?, clock_micros)?
+        dv.fidelity_corpus.accepted_response(PROTOCOL, "decision", result, MAX_BYTES)
+    } catch {
+        dv.fidelity_corpus.Failure.Invalid(message) => dv.fidelity_corpus.failure_response(PROTOCOL, subject, dv.fidelity_corpus.invalid(message), MAX_BYTES),
+        dv.fidelity_corpus.Failure.Bounds => dv.fidelity_corpus.failure_response(PROTOCOL, subject, .Bounds, MAX_BYTES),
+        dv.fidelity_corpus.Failure.Internal => dv.fidelity_corpus.failure_response(PROTOCOL, subject, .Internal, MAX_BYTES),
+    }
+}

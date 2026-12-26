@@ -1,15 +1,18 @@
 use crate::dax::{expression_to_dax, quote_table};
 use crate::model::{
     Dataset, Entity, ExportError, Expression, Field, JoinKeyMode, Metric, Parameter, SemanticModel,
-    py_repr_str, py_splitlines, sanitize_nonfinite_to_null, sha256_hex,
+    decode_nonfinite_marker, py_repr_str, py_splitlines, sanitize_nonfinite_to_null, sha256_hex,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use flate2::write::GzEncoder;
 use flate2::{Compression, GzBuilder};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+
+const TIME_ONLY_DATE: &str = "1899-12-30";
 
 fn tmdl_type(neutral_type: &str) -> (&'static str, Option<String>) {
     match neutral_type {
@@ -161,7 +164,7 @@ fn gzip_compress_mtime0(raw: &[u8]) -> Result<Vec<u8>, ExportError> {
     let mut encoder: GzEncoder<Vec<u8>> = GzBuilder::new()
         .mtime(0)
         .operating_system(255)
-        .write(Vec::new(), Compression::best());
+        .write(Vec::new(), Compression::default());
     encoder
         .write_all(raw)
         .map_err(|e| ExportError::invalid(format!("gzip write failed: {e}")))?;
@@ -170,27 +173,98 @@ fn gzip_compress_mtime0(raw: &[u8]) -> Result<Vec<u8>, ExportError> {
         .map_err(|e| ExportError::invalid(format!("gzip finish failed: {e}")))
 }
 
+struct FiniteValue<'a>(&'a Value);
+
+impl Serialize for FiniteValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if decode_nonfinite_marker(self.0).is_some() {
+            return serializer.serialize_unit();
+        }
+        match self.0 {
+            Value::Array(items) => serializer.collect_seq(items.iter().map(FiniteValue)),
+            Value::Object(map) => {
+                serializer.collect_map(map.iter().map(|(key, value)| (key, FiniteValue(value))))
+            }
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
+fn is_time_of_day(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    bytes.len() >= 8
+        && (0..8).all(|at| match at {
+            2 | 5 => bytes[at] == b':',
+            _ => bytes[at].is_ascii_digit(),
+        })
+        && (bytes.len() == 8 || bytes[8] == b'.' && is_digits(&bytes[9..]))
+}
+
+struct Cell<'a> {
+    value: &'a Value,
+    is_moment: bool,
+}
+
+impl Serialize for Cell<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.value {
+            Value::String(text) if self.is_moment && is_time_of_day(text) => {
+                serializer.collect_str(&format_args!("{TIME_ONLY_DATE}T{text}"))
+            }
+            value => FiniteValue(value).serialize(serializer),
+        }
+    }
+}
+
+struct RecordRow<'a> {
+    columns: &'a [String],
+    moments: &'a [bool],
+    row: &'a [Value],
+}
+
+impl Serialize for RecordRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.columns.iter().zip(
+                self.row
+                    .iter()
+                    .zip(self.moments)
+                    .map(|(value, &is_moment)| Cell { value, is_moment }),
+            ),
+        )
+    }
+}
+
 fn partition_block(
     entity: &Entity,
     dataset: &Dataset,
     parameter_definition: Option<&Parameter>,
 ) -> Result<Vec<String>, ExportError> {
     let name = quote_table(&entity.name);
-    let mut records = Vec::with_capacity(dataset.rows.len());
-    for row in &dataset.rows {
-        let mut obj = Map::with_capacity(dataset.columns.len());
-        for col in &dataset.columns {
-            let val = row
-                .get(col)
-                .map(sanitize_nonfinite_to_null)
-                .unwrap_or(Value::Null);
-            obj.insert(col.clone(), val);
-        }
-        records.push(Value::Object(obj));
-    }
-    let raw = serde_json::to_string(&records)
+    let moments: Vec<bool> = dataset
+        .columns
+        .iter()
+        .map(|column| {
+            entity.fields.iter().any(|field| {
+                field.name == *column
+                    && field.expression.is_none()
+                    && matches!(field.data_type.as_str(), "date" | "datetime" | "time")
+            })
+        })
+        .collect();
+    let records: Vec<RecordRow> = dataset
+        .rows
+        .iter()
+        .map(|row| RecordRow {
+            columns: &dataset.columns,
+            moments: &moments,
+            row,
+        })
+        .collect();
+    let raw = serde_json::to_vec(&records)
         .map_err(|e| ExportError::invalid(format!("partition json failed: {e}")))?;
-    let compressed = gzip_compress_mtime0(raw.as_bytes())?;
+    let compressed = gzip_compress_mtime0(&raw)?;
     let payload = BASE64_STANDARD.encode(compressed);
 
     let columns = dataset
@@ -232,8 +306,7 @@ fn partition_block(
 
     let direct_empty_parameter = parameter_definition.is_some()
         && dataset.columns.as_slice() == ["Value"]
-        && dataset.rows.len() == 1
-        && dataset.rows[0].get("Value") == Some(&Value::String(String::new()));
+        && matches!(dataset.rows.as_slice(), [row] if matches!(row.as_slice(), [Value::String(text)] if text.is_empty()));
 
     let mut lines = vec![
         format!("\tpartition {name} = m"),
@@ -273,16 +346,17 @@ fn partition_block(
 
 fn measure_block(measure: &Metric) -> Result<(Vec<String>, Vec<String>), ExportError> {
     let (dax_body, notes) = expression_to_dax(&measure.expression, &measure.entity)?;
+    let name = quote_table(&measure.name);
     let use_block = dax_body.contains('\n') || dax_body.chars().count() > 80;
     let mut lines = Vec::new();
     if use_block {
-        lines.push(format!("\tmeasure '{}' = ```", measure.name));
+        lines.push(format!("\tmeasure {name} = ```"));
         for line in py_splitlines(&dax_body) {
             lines.push(format!("\t\t{line}"));
         }
         lines.push("\t\t```".to_string());
     } else {
-        lines.push(format!("\tmeasure '{}' = {dax_body}", measure.name));
+        lines.push(format!("\tmeasure {name} = {dax_body}"));
     }
     lines.push(format!(
         "\t\tlineageTag: {}",
@@ -304,6 +378,7 @@ fn measure_block(measure: &Metric) -> Result<(Vec<String>, Vec<String>), ExportE
 
 fn parameter_measure_block(parameter: &Parameter) -> Result<Vec<String>, ExportError> {
     let table = quote_table(&format!("_Parameter_{}", parameter.name));
+    let name = quote_table(&parameter.name);
     let default = if parameter.default_value.is_array() {
         Value::Null
     } else {
@@ -321,10 +396,7 @@ fn parameter_measure_block(parameter: &Parameter) -> Result<Vec<String>, ExportE
     };
     let (default_dax, _) = expression_to_dax(&lit_expr, "")?;
     Ok(vec![
-        format!(
-            "\tmeasure '{}' = SELECTEDVALUE({table}[Value], {default_dax})",
-            parameter.name
-        ),
+        format!("\tmeasure {name} = SELECTEDVALUE({table}[Value], {default_dax})"),
         format!(
             "\t\tlineageTag: {}",
             stable_uuid(&["parameter-measure", &parameter.name])
@@ -572,4 +644,26 @@ pub fn render_model_tmdl(
     let joined = lines.join("\n");
     let trimmed = joined.trim_end();
     Ok((format!("{trimmed}\n"), notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_bare_time_is_a_time_of_day() {
+        for text in ["00:12:24", "23:59:59.000997"] {
+            assert!(is_time_of_day(text), "{text}");
+        }
+        for text in [
+            "",
+            "00:12",
+            "00:12:24.",
+            "00:12:24Z",
+            "2024-01-01T00:12:24",
+            "00-12-24",
+        ] {
+            assert!(!is_time_of_day(text), "{text}");
+        }
+    }
 }

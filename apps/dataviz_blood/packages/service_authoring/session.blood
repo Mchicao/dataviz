@@ -1,0 +1,179 @@
+namespace dv.service_authoring
+
+@derive(Copy, Eq, Show)
+pub enum ProposalOrigin {
+    ExternalAgent
+    NativeAgent
+}
+
+pub fn ProposalOrigin.label(origin: ProposalOrigin) -> str {
+    match origin {
+        .ExternalAgent => "external_agent",
+        .NativeAgent => "native_agent",
+    }
+}
+
+pub struct McpSession {
+    pub principal: dv.service_core.Principal
+    pub origin: ProposalOrigin
+    priv quota_charged: bool
+}
+
+pub fn mcp_tool_names() -> Vec<str> {
+    [
+        "inspect_project", "inspect_semantic_element", "search_semantic_elements", "list_versions", "list_versions_page",
+        "get_authoring_version", "knowledge_list_assets", "knowledge_get_asset", "knowledge_get_metric", "connector_capabilities",
+        "search_visual_capabilities", "validate_operations", "preview_operations", "request_authoring_proposal", "analysis_query",
+        "analysis_propose_dashboard", "analysis_get_snapshot", "analysis_replay", "analysis_context", "analysis_answer",
+        "knowledge_search", "knowledge_get_document",
+    ]
+}
+
+pub fn mcp_durable_write_tools() -> Vec<str> { ["analysis_propose_dashboard", "request_authoring_proposal"] }
+
+pub fn mcp_authoring_preview_tools() -> Vec<str> { ["validate_operations", "preview_operations"] }
+
+priv fn operation_keys() -> Vec<str> { ["semantic_ops", "presentation_ops", "interaction_ops"] }
+
+pub fn open_session(principal: dv.service_core.Principal, origin: ProposalOrigin) -> McpSession {
+    McpSession { principal: principal.clone(), origin, quota_charged: false }
+}
+
+pub fn already_charged(session: McpSession) -> McpSession {
+    McpSession { principal: session.principal.clone(), origin: session.origin, quota_charged: true }
+}
+
+priv fn check_active(session: McpSession) needs { Clock } fails { dv.service_core.ServiceError } {
+    if session.principal.expires_at.ns <= Clock.now().ns { fail expired() }
+}
+
+priv fn resource_of(session: McpSession, project: str) -> ResourceRef fails { dv.service_core.ServiceError } {
+    let project_id = dv.pycompat.strip(project)
+    if project_id.is_empty() { fail invalid() }
+    ResourceRef {
+        tenant_id: session.principal.tenant_id.clone(), organization_id: session.principal.tenant_id.clone(), project_id, version_id: .None,
+    }
+}
+
+priv fn charge_quota(session: McpSession) needs { McpStore } fails { dv.service_core.ServiceError } {
+    if session.origin != .NativeAgent && !session.quota_charged { McpStore.consume_api_request(session.principal.tenant_id, session.principal.id)? }
+}
+
+priv fn authorize(session: McpSession, project: str, permission: dv.service_core.Permission) -> ResourceRef needs { Authorization } fails { dv.service_core.ServiceError } {
+    let scope: dv.service_core.Scope = if permission == .Author { .Write } else { .Read }
+    session.principal.authorize([scope], session.principal.tenant_id)?
+    let resource = resource_of(session, project)?
+    Authorization.authorize(session.principal, permission, resource)?
+    resource
+}
+
+priv fn charge_and_authorize(session: McpSession, project: str, permission: dv.service_core.Permission) -> ResourceRef needs { Authorization, McpStore } fails { dv.service_core.ServiceError } {
+    charge_quota(session)?
+    authorize(session, project, permission)?
+}
+
+pub fn McpSession.authorize_authoring_delivery(session: McpSession, project: str) needs { Clock, Authorization } fails { dv.service_core.ServiceError } {
+    check_active(session) catch { _ => fail dv.service_core.ServiceError.access_denied() }
+    match (try authorize(session, project, .Author)) {
+        .Ok(_) => (),
+        .Err(problem) => fail sanitize(problem),
+    }
+}
+
+priv fn version_belongs(session: McpSession, id: Option<str>, project: str) -> bool needs { McpStore } fails { dv.service_core.ServiceError } {
+    let wanted = id ?? ""
+    if wanted.is_empty() { return false }
+    match (try McpStore.get_version(session.principal.tenant_id, wanted)) {
+        .Ok(version) => version.project_id == project,
+        .Err(problem) => {
+            if problem.code != "RESOURCE_NOT_FOUND" { fail problem.clone() }
+            false
+        }
+    }
+}
+
+priv fn argument_names(name: str) -> (Vec<str>, Vec<str>) {
+    match name {
+        "inspect_semantic_element" => (["target", "name"], []),
+        "search_semantic_elements" => ([], ["search", "target", "entity", "limit", "offset", "version_id"]),
+        "list_versions_page" => ([], ["limit", "cursor"]),
+        "get_authoring_version" => (["version_id"], []),
+        "knowledge_list_assets" => ([], ["asset_kind", "limit", "offset"]),
+        "knowledge_get_asset" => (["asset_id"], []),
+        "knowledge_get_metric" => (["metric_id"], []),
+        "search_visual_capabilities" => ([], ["query", "category", "intent", "limit"]),
+        "validate_operations" => ([], operation_keys()),
+        "preview_operations" => ([], [
+            "semantic_ops", "presentation_ops", "interaction_ops", "expected_base_version_id", "expected_base_version",
+            "expected_base_checksum",
+        ]),
+        "request_authoring_proposal" => ([], [
+            "semantic_ops", "presentation_ops", "interaction_ops", "message", "expected_base_version_id", "expected_base_version",
+            "expected_base_checksum",
+        ]),
+        "analysis_query" => (["query"], ["version_id"]),
+        "analysis_propose_dashboard" => (["query", "title"], ["version_id"]),
+        "analysis_get_snapshot" | "analysis_replay" => (["snapshot_id"], []),
+        "analysis_answer" => (["question"], ["version_id"]),
+        "analysis_context" => ([], ["version_id"]),
+        "knowledge_search" => (["search"], ["limit", "source_ids", "kinds", "top_k", "include_context"]),
+        "knowledge_get_document" => (["source_id", "document_id"], ["chunk_id", "neighbor_chunks", "char_start", "max_chars"]),
+        _ => ([], []),
+    }
+}
+
+priv fn check_arguments(name: str, args: std.json.Value) fails { dv.service_core.ServiceError } {
+    let (required, extra) = argument_names(name)
+    let .Object { keys, .. } = args else { fail invalid() }
+    for key in required {
+        if args.get_view(key).is_none() { fail invalid() }
+    }
+    for i in 0..keys.len() {
+        if !required.contains(keys.get(i)) && !extra.contains(keys.get(i)) { fail invalid() }
+    }
+}
+
+pub fn McpSession.call(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { Tools } fails { dv.service_core.ServiceError } {
+    if !mcp_tool_names().contains(name) { fail error("Tool is not available.", 404, "MCP_TOOL_NOT_ALLOWED") }
+    reject_reserved_top_level_keys(args)?
+    check_active(session)?
+    check_arguments(name, args)?
+    match (try delivered(session, project, name, args)) {
+        .Ok(result) => result.clone(),
+        .Err(problem) => fail sanitize(problem),
+    }
+}
+
+priv fn delivered(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { Tools } fails { dv.service_core.ServiceError } {
+    let result = dispatch(session, project, name, args)?
+    assert_output_safe(result)?
+    if name == "list_versions_page" || name == "get_authoring_version" {
+        let version: Option<str> = .None
+        if name == "get_authoring_version" { version = .Some(text_argument(dv.semantic_authoring.member(result, "version"), "id")?) }
+        session.authorize_read_delivery(text_argument(result, "project_id")?, version)?
+    }
+    result
+}
+
+priv fn dispatch(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { Tools } fails { dv.service_core.ServiceError } {
+    match name {
+        "inspect_project" => session.inspect_project(project)?,
+        "inspect_semantic_element" => inspect_semantic_element(session, project, args)?,
+        "search_semantic_elements" => search_semantic_elements(session, project, args)?,
+        "list_versions" => list_versions(session, project)?,
+        "list_versions_page" => list_versions_page(session, project, args)?,
+        "get_authoring_version" => get_authoring_version(session, project, text_argument(args, "version_id")?)?,
+        "knowledge_search" => knowledge_search(session, project, args)?,
+        "knowledge_get_document" => knowledge_get_document(session, project, args)?,
+        "knowledge_list_assets" | "knowledge_get_metric" | "knowledge_get_asset" => knowledge_read(session, project, name, args)?,
+        "connector_capabilities" => {
+            let _ = charge_and_authorize(session, project, .Read)?
+            ConnectorRegistry.to_registry_dict()?
+        }
+        "search_visual_capabilities" => search_visual_capabilities(session, project, args)?,
+        "validate_operations" => session.validate_operations(project, args)?,
+        "preview_operations" => session.preview_operations(project, args)?,
+        "request_authoring_proposal" => session.request_authoring_proposal(project, args, .None)?,
+        _ => analysis_tool(session, project, name, args)?,
+    }
+}

@@ -1,0 +1,119 @@
+namespace dv.fidelity_oracle
+
+priv fn table_named(index: Index, name: str) -> Option<Table> {
+    for table in index.tables {
+        if table.name == name { return .Some(table.clone()) }
+    }
+    .None
+}
+
+priv fn assess_fields(entity: str, fields: Vec<str>, table: Table, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    for name in fields {
+        let subject = element("layout", "$entity.$name", "field:$entity:$name")
+        let evidence = audit(table.file_path, "column '$entity.$name' present")?
+        if table.columns.contains(name) {
+            out.push(native(context, subject, evidence))
+        } else {
+            out.push(unsupported(subject, "semantic_mismatch", "column $entity.${shown(context, name)} not found in table", evidence))
+        }
+    }
+}
+
+priv fn assess_entities(model: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    for entity in listed(model, "entities")? {
+        let name = text(entity, "name")?
+        let subject = element("datasource", name, "entity:$name")
+        let .Some(table) = table_named(index, name) else {
+            out.push(unsupported(subject, "no_native_equivalent", "entity ${shown(context, name)} has no table in the generated model", []))
+            continue
+        }
+        let evidence = audit(table.file_path, "table '$name' structural audit")?
+        let fields: Vec<str> = []
+        for item in listed(entity, "fields")? { fields.push(text(item, "name")?) }
+        let missing = [field.clone() for field in fields if !table.columns.contains(field)]
+        if missing.is_empty() {
+            out.push(native(context, subject, evidence))
+        } else {
+            out.push(Verdict {
+                element: subject,
+                level: "extended",
+                reason_code: "partial_support",
+                reason: "entity ${shown(context, name)} present but ${missing.len()} field(s) missing: [${py_repr_items(missing, context.escapes)}]",
+                confidence: context.tolerances.extended,
+                manual_review: false,
+                evidence,
+            })
+        }
+        assess_fields(name, fields, table, context, mut out)?
+    }
+}
+
+priv fn first_present(first: str, second: str) -> str { if first.is_empty() { second.clone() } else { first.clone() } }
+
+priv fn assess_metrics(model: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let file = first_present(index.measure_file, index.model_file)
+    for metric in listed(model, "metrics")? {
+        let name = text(metric, "name")?
+        let subject = element("calculated_field", name, "measure:$name")
+        let evidence = optional_audit(file, "measure '$name' structural audit")?
+        if index.measures.contains(name) {
+            out.push(native(context, subject, evidence))
+        } else {
+            out.push(unsupported(subject, "no_native_equivalent", "measure ${shown(context, name)} not declared in the generated model", evidence))
+        }
+    }
+}
+
+priv fn has_link(index: Index, from_entity: str, to_entity: str) -> bool {
+    for link in index.links {
+        if link.from_entity == from_entity && link.to_entity == to_entity { return true }
+    }
+    false
+}
+
+priv fn assess_links(model: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let file = first_present(index.relationship_file, index.model_file)
+    for relationship in listed(model, "relationships")? {
+        let name = text(relationship, "name")?
+        let from_entity = text(relationship, "from_entity")?
+        let to_entity = text(relationship, "to_entity")?
+        let subject = element("relationship", name, "relationship:$name")
+        let evidence = optional_audit(file, "relationship '$name' audit")?
+        if has_link(index, from_entity, to_entity) {
+            out.push(native(context, subject, evidence))
+        } else {
+            let reason = "relationship ${shown(context, name)} ($from_entity->$to_entity) not declared in relationships.tmdl/model.tmdl"
+            out.push(unsupported(subject, "semantic_mismatch", reason, evidence))
+        }
+    }
+}
+
+priv fn assess_structure(model: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    assess_entities(model, index, context, mut out)?
+    assess_metrics(model, index, context, mut out)?
+    assess_links(model, index, context, mut out)?
+    for parameter in listed(model, "parameters")? {
+        let name = text(parameter, "name")?
+        let reason = "parameter ${shown(context, name)} has no native PBIP slot emitted; requires manual authoring"
+        out.push(approximate(context, element("parameter", name, "parameter:$name"), "target_limitation", reason, [], true))
+    }
+}
+
+priv fn assess_model_filters(model: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let preserved = std.BTreeMap.new<str, ()>()
+    add_labels(mut preserved, index.report_labels)
+    for group in index.page_labels { add_labels(mut preserved, group.labels) }
+    for group in index.visual_labels { add_labels(mut preserved, group.labels) }
+    for item in listed(model, "filters")? {
+        let name = text(item, "name")?
+        let check = FilterCheck {
+            name: name.clone(),
+            operator: text(item, "operator")?,
+            source_id: "filter:$name",
+            subject: "filter",
+            missing: "filter ${shown(context, name)} not emitted in PBIR filterConfig",
+        }
+        let evidence = optional_audit(index.report_file, "filter '$name' preservation audit")?
+        out.push(filter_verdict(context, check, preserved, evidence))
+    }
+}

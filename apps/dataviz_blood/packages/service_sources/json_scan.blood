@@ -1,0 +1,214 @@
+namespace dv.service_sources
+
+priv struct JsonBudget {
+    limits: JsonLimits
+    started: u64
+    nodes: u64
+    work: u64
+    memory: u64
+}
+
+priv enum JsonScalar {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+priv fn malformed(message: str) -> dv.service_core.ServiceError { refused("invalid JSON: $message") }
+
+priv fn over_budget(what: str) -> dv.service_core.ServiceError { budget_error("JSON exceeds the import $what budget.") }
+
+priv fn new_budget(size: u64, limits: JsonLimits) -> JsonBudget fails { dv.service_core.ServiceError } {
+    let work = std.num.max<u64>((size + 63) / 64, 1)
+    if work > limits.max_work_units { fail over_budget("work") }
+    if size > limits.max_memory_bytes { fail over_budget("memory") }
+    JsonBudget { limits, started: std.perf.now_ns(), nodes: 0, work, memory: size }
+}
+
+priv fn check_json_deadline(budget: JsonBudget) fails { dv.service_core.ServiceError } {
+    if std.perf.now_ns().saturating_sub(budget.started) / 1000000 >= budget.limits.deadline_ms { fail over_budget("time") }
+}
+
+priv fn admit_bytes(mut budget: JsonBudget, bytes: u64) fails { dv.service_core.ServiceError } {
+    budget.memory += bytes
+    if budget.memory > budget.limits.max_memory_bytes { fail over_budget("memory") }
+}
+
+priv fn admit_node(mut budget: JsonBudget, bytes: u64) fails { dv.service_core.ServiceError } {
+    budget.nodes += 1
+    if budget.nodes > budget.limits.max_nodes { fail over_budget("node") }
+    admit_bytes(mut budget, bytes)?
+    budget.work += 1
+    if budget.work > budget.limits.max_work_units { fail over_budget("work") }
+    if budget.work % 1024 == 0 { check_json_deadline(budget)? }
+}
+
+priv fn json_byte(data: str, at: u64) -> u8 { if at < data.len() { data.byte(at) } else { 0 } }
+
+priv fn json_peek(data: str, mut at: u64) -> Option<u8> {
+    while at < data.len() {
+        let c = data.byte(at)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return .Some(c) }
+        at += 1
+    }
+    .None
+}
+
+priv fn json_mark(data: str, mut at: u64, wanted: u8, message: str) fails { dv.service_core.ServiceError } {
+    if json_peek(data, mut at) != .Some(wanted) { fail malformed(message) }
+    at += 1
+}
+
+priv fn hex_unit(data: str, mut at: u64) -> u32 fails { dv.service_core.ServiceError } {
+    if at + 4 > data.len() { fail malformed("incomplete unicode escape") }
+    let value: u32 = 0
+    for i in at..at + 4 {
+        let .Some(digit) = std.enc.hex_nibble(data.byte(i)) else { fail malformed("invalid hex digit in unicode escape") }
+        value = value * 16 + digit.to_u32()
+    }
+    at += 4
+    value
+}
+
+priv fn unicode_escape(data: str, mut at: u64) -> str fails { dv.service_core.ServiceError } {
+    let code = hex_unit(data, mut at)?
+    let unpaired = code >= 0xdc00 && code < 0xe000
+    if code >= 0xd800 && code < 0xdc00 {
+        if json_byte(data, at) != '\\' || json_byte(data, at + 1) != 'u' { fail refused("JSON contains an unpaired UTF-16 surrogate.") }
+        at += 2
+        let low = hex_unit(data, mut at)?
+        unpaired = low < 0xdc00 || low >= 0xe000
+        if !unpaired { code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00) }
+    }
+    if unpaired { fail refused("JSON contains an unpaired UTF-16 surrogate.") }
+    let .Some(c) = std.text.Char.check(code) else { fail refused("JSON contains an invalid Unicode scalar.") }
+    let out = ""
+    out.push_char(c)
+    out
+}
+
+priv fn json_escape(data: str, mut at: u64) -> str fails { dv.service_core.ServiceError } {
+    at += 1
+    if at >= data.len() { fail malformed("unterminated escape") }
+    let c = data.byte(at)
+    at += 1
+    match c {
+        '"' => "\"",
+        '\\' => "\\",
+        '/' => "/",
+        'b' => "\u{8}",
+        'f' => "\u{c}",
+        'n' => "\n",
+        'r' => "\r",
+        't' => "\t",
+        'u' => unicode_escape(data, mut at)?,
+        _ => fail malformed("invalid escape sequence"),
+    }
+}
+
+priv fn json_string(data: str, mut at: u64, max_bytes: u64) -> str fails { dv.service_core.ServiceError } {
+    if json_byte(data, at) != '"' { fail malformed("expected string") }
+    at += 1
+    let out = ""
+    while at < data.len() {
+        let c = data.byte(at)
+        if c == '"' {
+            at += 1
+            return out
+        }
+        if c < 32 { fail malformed("unescaped control character") }
+        if c == '\\' {
+            out.push(json_escape(data, mut at)?)
+        } else {
+            let start = at
+            while at < data.len() && data.byte(at) >= 32 && data.byte(at) != '"' && data.byte(at) != '\\' { at += 1 }
+            out.push(data[start..at])
+        }
+        if out.len() > max_bytes { fail budget_error("JSON string exceeds the import string byte budget.") }
+    }
+    fail malformed("unterminated string")
+}
+
+priv fn json_literal(data: str, mut at: u64, literal: str) fails { dv.service_core.ServiceError } {
+    if !data[at..].starts_with(literal) { fail malformed("unexpected literal") }
+    at += literal.len()
+}
+
+priv fn non_finite() -> dv.service_core.ServiceError { refused("non-finite JSON number is unsupported") }
+
+priv fn refuse_non_finite(data: str, at: u64) fails { dv.service_core.ServiceError } {
+    for word in ["NaN", "Infinity", "-Infinity"] {
+        if !data[at..].starts_with(word) { continue }
+        let end = at + word.len()
+        if end == data.len() { fail non_finite() }
+        match data.byte(end) {
+            ' ' | '\t' | '\n' | '\r' | ',' | '}' | ']' => fail non_finite(),
+            _ => {}
+        }
+    }
+}
+
+priv fn json_digits(data: str, mut at: u64) -> u64 {
+    let start = at
+    while std.text.is_ascii_digit(json_byte(data, at)) { at += 1 }
+    at - start
+}
+
+priv fn check_int_bits(digits: str, max_bits: u64) fails { dv.service_core.ServiceError } {
+    let problem = budget_error("JSON integer exceeds bit budget.")
+    if digits.len() > 4300 { fail problem }
+    let parsed: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse(digits)
+    let .Some(value) = parsed else { fail malformed("malformed integer") }
+    if value.bit_len() > max_bits { fail problem }
+}
+
+priv fn json_number(data: str, mut at: u64, max_int_bits: u64) -> JsonScalar fails { dv.service_core.ServiceError } {
+    refuse_non_finite(data, at)?
+    let start = at
+    if json_byte(data, at) == '-' { at += 1 }
+    let first = at
+    let count = json_digits(data, mut at)
+    if count == 0 { fail malformed("malformed number") }
+    if count > 1 && data.byte(first) == '0' { fail malformed("leading zero in number") }
+    let end = at
+    if json_byte(data, at) == '.' {
+        at += 1
+        if json_digits(data, mut at) == 0 { fail malformed("expected fractional digits") }
+    }
+    if json_byte(data, at) == 'e' || json_byte(data, at) == 'E' {
+        at += 1
+        if json_byte(data, at) == '+' || json_byte(data, at) == '-' { at += 1 }
+        if json_digits(data, mut at) == 0 { fail malformed("expected exponent digits") }
+    }
+    let token = data[start..at].clone()
+    if at > end {
+        let value: Option<f64> = try std.num.parse_f64(token)
+        let .Some(float) = value else { fail malformed("malformed float") }
+        if !std.f64.is_finite(float) { fail non_finite() }
+        return .Float { value: float }
+    }
+    check_int_bits(data[first..end], max_int_bits)?
+    let value: Option<i64> = try std.num.parse_i64(token)
+    if value is .Some(int) { .Int { value: int } } else { .Text { value: token } }
+}
+
+priv fn json_scalar(data: str, mut at: u64, mut budget: JsonBudget, c: u8) -> JsonScalar fails { dv.service_core.ServiceError } {
+    let out: JsonScalar = .Null
+    if c == '"' {
+        out = .Text { value: json_string(data, mut at, budget.limits.max_string_bytes)? }
+    } else if c == 't' {
+        json_literal(data, mut at, "true")?
+        out = .Bool { value: true }
+    } else if c == 'f' {
+        json_literal(data, mut at, "false")?
+        out = .Bool { value: false }
+    } else if c == 'n' {
+        json_literal(data, mut at, "null")?
+    } else {
+        out = json_number(data, mut at, budget.limits.max_int_bits)?
+    }
+    admit_node(mut budget, if out is .Text { value } { 24 + value.len() } else { 16 })?
+    out
+}

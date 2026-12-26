@@ -1,0 +1,300 @@
+namespace dv.service_query
+
+priv struct Binding {
+    resolver: Resolver
+    base: str
+    keys: Vec<Expression>
+    aliases: std.BTreeMap<Slot, str>
+    blends: Vec<Blend>
+    context: bool
+    average: bool
+}
+
+priv const CONTEXT_CALLS: [str; 28] = [
+    "replace_filter", "add_filter", "remove_filter", "reset_filter", "selected_filter", "avg_values", "sum_values",
+    "min_values", "max_values", "year_to_date", "selected_value", "multiple_round", "in_scope", "is_filtered",
+    "is_cross_filtered", "restore_filter", "join_values", "fixed_text", "rank_values", "total", "largest", "smallest",
+    "mean", "rank_listed", "unavailable", "average_rows", "all_selected", "prior_in_partition",
+]
+
+priv fn note_calls(e: Expression, mut binding: Binding) {
+    if e.kind == "modify" && (listed_in(CONTEXT_CALLS, e.name) || e.name == "rank_desc") {
+        binding.context = true
+        if e.name == "average_rows" { binding.average = true }
+    }
+    for child in e.children { note_calls(child, mut binding) }
+}
+
+priv fn bind_names(mut binding: Binding, e: Expression) -> Expression fails { dv.service_core.ServiceError } {
+    let resolved = resolve(mut binding.resolver, e, binding.base, 1, false)?
+    note_calls(resolved, mut binding)
+    let detached = detach(resolved, binding.resolver.model, binding.keys, mut binding.aliases, mut binding.blends)?
+    lower_fields(detached, mut binding.aliases)
+}
+
+priv fn is_post_filter(e: Expression) -> bool {
+    e.kind is "measure_ref" | "agg" || (e.kind == "modify" && e.name == "rank_desc")
+}
+
+priv fn bind_query(mut binding: Binding, mut q: QuerySpec) -> Vec<Predicate> fails { dv.service_core.ServiceError } {
+    for i in 0..q.select.len() {
+        q.select[i].alias = item_name(q.select[i]).to_owned()
+        q.select[i].expression = bind_names(mut binding, q.select[i].expression)?
+    }
+    for i in 0..q.group_by.len() { q.group_by[i] = bind_names(mut binding, q.group_by[i])? }
+    for p in q.selections {
+        if p.expression.kind == "measure_ref" { fail unsupported() }
+    }
+    let given = q.filters.clone()
+    given.append_cloned(q.selections)
+    q.selections = []
+    q.filters = []
+    let having: Vec<Predicate> = []
+    for original in given {
+        let p = set_members(binding.resolver.model, q.parameters, q.from_datasource, original) ?? original.clone()
+        let post = is_post_filter(p.expression)
+        p.expression = bind_names(mut binding, p.expression)?
+        if post { having.push(p) } else { q.filters.push(p) }
+    }
+    having
+}
+
+priv fn add_row_columns(mut binding: Binding, model: SemanticModel) fails { dv.service_core.ServiceError } {
+    let .Some(entity) = find_entity(model, binding.base) else { fail unsupported() }
+    for f in entity.fields {
+        if f.expression.is_none() {
+            let _ = alias_for(mut binding.aliases, Slot { entity: binding.base.clone(), name: physical_name(f) })
+        }
+    }
+}
+
+priv fn related_names(edges: [Relationship]) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for r in edges {
+        let _ = out.insert(r.from_entity.clone())
+        let _ = out.insert(r.to_entity.clone())
+    }
+    out
+}
+
+priv fn name_index(names: Vec<str>, name: str) -> u64 fails { dv.service_core.ServiceError } {
+    names.binary_search(name) catch { _ => fail insecure() }
+}
+
+priv fn lookup_plan(model: SemanticModel, base: str, names: Vec<str>, edges: [Relationship], refs: [str]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let links: Vec<std.json.Value> = []
+    for e in edges {
+        let link = json_object()
+        link.push("source", std.json.Value.from_u64(name_index(names, e.from_entity)?))
+        link.push("target", std.json.Value.from_u64(name_index(names, e.to_entity)?))
+        link.push("cardinality", string_value(e.cardinality))
+        link.push("direction", string_value(e.cross_filter))
+        links.push(link.finish())
+    }
+    let guarded = std.BTreeSet.new<u64>()
+    for policy in model.rls_intents {
+        if !is_viewer_only(policy) { let _ = guarded.insert(name_index(names, policy.entity)?) }
+    }
+    let policies: Vec<std.json.Value> = [std.json.Value.from_u64(i) for i in guarded.to_vec_cloned()]
+    let references: Vec<std.json.Value> = []
+    for name in refs { references.push(std.json.Value.from_u64(name_index(names, name)?)) }
+    let request = json_object()
+    request.push("protocol", std.json.Value.from_u64(1))
+    request.push("op", string_value("plan_lookups"))
+    request.push("count", std.json.Value.from_u64(names.len()))
+    request.push("base", std.json.Value.from_u64(name_index(names, base)?))
+    request.push("edges", list_value(links))
+    request.push("references", list_value(references))
+    request.push("policies", list_value(policies))
+    let raw = dv.relationship_runtime.run(std.bytes.of_str(request.finish().encode()))
+    let reply = std.json.decode_value_bytes(raw, 32) catch { std.json.Bad { .. } => fail insecure() }
+    if !(reply.get_view("ambiguous") is .Some(flag) && flag.as_bool() is .Some(false)) {
+        if model.rls_intents.is_empty() { fail refused("Ambiguous or cyclic active relationship paths are unsupported.") }
+        fail denied("RLS propagation path is unsupported.")
+    }
+    reply
+}
+
+priv fn node_count(node: std.json.Value, key: str) -> u64 fails { dv.service_core.ServiceError } {
+    let .Some(found) = node.get_view(key) else { fail insecure() }
+    let .Some(n) = found.as_u64() else { fail insecure() }
+    n
+}
+
+priv fn node_flag(node: std.json.Value, key: str) -> bool fails { dv.service_core.ServiceError } {
+    let .Some(found) = node.get_view(key) else { fail insecure() }
+    let .Some(flag) = found.as_bool() else { fail insecure() }
+    flag
+}
+
+priv fn step_from(node: std.json.Value, edges: [Relationship], names: Vec<str>, mut owners: Vec<str>) -> Step fails { dv.service_core.ServiceError } {
+    let edge = node_count(node, "edge")?
+    let index = node_count(node, "child")?
+    if edge >= edges.len() || index >= names.len() { fail insecure() }
+    let r = edges[edge]
+    let forward = names[index] == r.to_entity
+    let parent_name = if forward { r.from_entity.clone() } else { r.to_entity.clone() }
+    let left = if forward { r.from_fields.clone() } else { r.to_fields.clone() }
+    let right = if forward { r.to_fields.clone() } else { r.from_fields.clone() }
+    if left.is_empty() || left.len() != right.len() { fail invalid() }
+    let .Some(parent) = index_of(owners, parent_name) else { fail insecure() }
+    let child = owners.len()
+    owners.push(names[index].clone())
+    let one = r.cardinality == "one_to_one"
+    let parent_unique = one || r.cardinality == (if forward { "one_to_many" } else { "many_to_one" })
+    let child_unique = one || r.cardinality == (if forward { "many_to_one" } else { "one_to_many" })
+    let semi = node_flag(node, "semijoin")?
+    let required = node_flag(node, "required")?
+    let date_part = r.join_key_mode == "date_part"
+    let single = r.cross_filter == "single"
+    if date_part && (semi || !single || one || left.len() != 1) { fail unsupported() }
+    Step { parent, child, parent_keys: left, child_keys: right, parent_unique, child_unique, semi, required, date_part, single }
+}
+
+priv fn relationship_steps(model: SemanticModel, base: str, edges: [Relationship], refs: [str], mut owners: Vec<str>) -> Vec<Step> fails { dv.service_core.ServiceError } {
+    let steps: Vec<Step> = []
+    let foreign = false
+    for name in refs { foreign = foreign || name != base }
+    if edges.is_empty() || (!foreign && model.rls_intents.is_empty()) { return steps }
+    let known = std.BTreeSet.new<str>()
+    let _ = known.insert(base.clone())
+    for e in model.entities { let _ = known.insert(e.name.clone()) }
+    let names = known.to_vec_cloned()
+    let reply = lookup_plan(model, base, names, edges, refs)?
+    let .Some(nodes) = reply.get_view("nodes") else { fail insecure() }
+    if !nodes.is_array() { fail insecure() }
+    for i in 0..nodes.len() {
+        let .Some(node) = nodes.at_view(i) else { fail insecure() }
+        if node.get_view("selected") is .Some(flag) && flag.as_bool() is .Some(false) { continue }
+        if node_count(node, "depth")? > 8 || steps.len() >= 32 {
+            fail too_large("Relationship plan exceeds the lookup join budget.")
+        }
+        steps.push(step_from(node, edges, names, mut owners)?)
+    }
+    steps
+}
+
+priv fn reads_any(e: Expression, aliases: std.BTreeMap<Slot, str>, owner: str) -> bool {
+    listed_in(owners_read(aliases, read_by(e)), owner)
+}
+
+priv fn check_semi(plan: Plan) fails { dv.service_core.ServiceError } {
+    for step in plan.steps {
+        if !step.semi { continue }
+        let owner = plan.owners[step.child]
+        for s in plan.query.select {
+            if reads_any(s.expression, plan.aliases, owner) { fail unsupported() }
+        }
+        for e in plan.query.group_by {
+            if reads_any(e, plan.aliases, owner) { fail unsupported() }
+        }
+        for p in plan.having {
+            if reads_any(p.expression, plan.aliases, owner) { fail unsupported() }
+        }
+    }
+}
+
+priv fn check_aggregate(plan: Plan, e: Expression, related: std.BTreeSet<str>, mut context: bool) fails { dv.service_core.ServiceError } {
+    if e.kind == "agg" && !e.children.is_empty() {
+        let arg = e.children[0]
+        let allowed = e.name is "min" | "max" && position_of(plan.query.group_by, arg).is_some()
+        let sources = owners_read(plan.aliases, read_by(e))
+        let foreign = false
+        for owner in sources { foreign = foreign || (related.contains(owner) && owner != plan.query.from_datasource) }
+        if !allowed && foreign {
+            if sources.len() != 1 || !is_standalone(plan.steps, index_of(plan.owners, sources[0]) ?? std.u64.MAX) { fail unsupported() }
+            context = true
+        }
+    }
+    for child in e.children { check_aggregate(plan, child, related, mut context)? }
+}
+
+priv fn plan_relationships(model: SemanticModel, move q: QuerySpec, now: std.time.Timestamp) -> Plan fails { dv.service_core.ServiceError } {
+    validate(q)?
+    if !q.facts.is_empty() { return plan_facts(model, move q, now)? }
+    q.sort_by_outputs()
+    check_sort_names(q)?
+    let base = q.from_datasource.clone()
+    let resolver = Resolver { model: model.clone(), parameters: q.parameters.clone(), now, budget: MAX_NODES }
+    let keys: Vec<Expression> = []
+    for e in q.group_by { keys.push(resolve(mut resolver, e, base, 1, false)?) }
+    let binding = Binding {
+        resolver, base: base.clone(), keys, aliases: std.BTreeMap.new<Slot, str>(), blends: [], context: false, average: false,
+    }
+    let having = bind_query(mut binding, mut q)?
+    if binding.average { add_row_columns(mut binding, model)? }
+    for p in model.parameters {
+        if !q.parameters.contains(p.name) { q.parameters.insert(p.name.clone(), p.default_value.clone()) }
+    }
+    let context = binding.context || !having.is_empty()
+    let every = std.BTreeSet.new<str>()
+    binding.aliases.for_each { slot, _ => let _ = every.insert(slot.entity.clone()) }
+    let refs = every.to_vec_cloned()
+    if !binding.blends.is_empty() {
+        q.filters = claim_filters(q.filters, binding.aliases, mut binding.blends)?
+        refs = direct_owners(q, having, binding.aliases)
+    }
+    let edges: Vec<Relationship> = [r.clone() for r in model.relationships if r.active]
+    let related = related_names(edges)
+    let owners: Vec<str> = [base.clone()]
+    let steps = relationship_steps(model, base, edges, refs, mut owners)?
+    let detached: Vec<u64> = []
+    for owner in refs {
+        if listed_in(owners, owner) { continue }
+        if related.contains(owner) || find_entity(model, owner).is_none() { fail unsupported() }
+        detached.push(owners.len())
+        owners.push(owner.clone())
+        context = true
+    }
+    if context && !binding.blends.is_empty() {
+        fail refused("Blended values cannot be combined with aggregate filters or changed filter contexts.")
+    }
+    let secondary = std.BTreeSet.new<str>()
+    for blend in binding.blends { let _ = secondary.insert(blend.entity.clone()) }
+    for owner in secondary.to_vec_cloned() {
+        if listed_in(owners, owner) || (related.contains(owner) && !model.rls_intents.is_empty()) {
+            fail refused("A blended source cannot also be related to the primary source of the visual.")
+        }
+        detached.push(owners.len())
+        owners.push(owner.clone())
+    }
+    if owners.len() > 33 || (q.select.is_empty() && owners.len() > 1) { fail unsupported() }
+    let plan = Plan {
+        query: q, views: [i for i in 0..owners.len()], owners, steps, detached, having, context, aliases: binding.aliases.clone(),
+        blends: binding.blends.clone(), parts: [], counted: [],
+    }
+    check_semi(plan)?
+    for item in plan.query.select { check_aggregate(plan, item.expression, related, mut context)? }
+    plan.context = context
+    plan
+}
+
+priv fn has_moment(e: Expression) -> bool {
+    if e.kind == "literal" && e.data_type is "date" | "timestamp" { return true }
+    for child in e.children {
+        if has_moment(child) { return true }
+    }
+    false
+}
+
+priv fn compares_moments(plan: Plan) -> bool {
+    for s in plan.query.select {
+        if has_moment(s.expression) { return true }
+    }
+    for e in plan.query.group_by {
+        if has_moment(e) { return true }
+    }
+    for p in plan.query.filters {
+        if has_moment(p.expression) { return true }
+    }
+    for p in plan.having {
+        if has_moment(p.expression) { return true }
+    }
+    for blend in plan.blends {
+        if has_moment(blend.body) { return true }
+        for p in blend.filters {
+            if has_moment(p.expression) { return true }
+        }
+    }
+    false
+}

@@ -380,7 +380,7 @@ describe('App — controles de navegación sin causa muerta', () => {
     }
   });
 
-  it('sincroniza Hierarchy Navigator al seleccionar una fila cuando dashboard listeners estan habilitados', () => {
+  it('sincroniza Hierarchy Navigator al seleccionar una fila cuando dashboard listeners estan habilitados', async () => {
     const { container } = render(
       <App initialPayload={{
         plan: {
@@ -425,11 +425,11 @@ describe('App — controles de navegación sin causa muerta', () => {
     const rows = container.querySelectorAll('tbody tr');
     expect(rows).toHaveLength(3);
     fireEvent.click(rows[1]);
-    expect(screen.getByRole('button', { name: 'EVP 1' }).getAttribute('aria-current')).toBe('true');
+    expect((await screen.findByRole('button', { name: 'EVP 1' })).getAttribute('aria-current')).toBe('true');
     expect(rows[1].getAttribute('aria-selected')).toBe('true');
-    expect((screen.getByRole('combobox', { name: 'Selected ID' }) as HTMLSelectElement).value).toBe('10');
-    expect((screen.getByRole('combobox', { name: 'Selected Name' }) as HTMLSelectElement).value).toBe('EVP 1');
-    expect(screen.getByText('Department equals Sales')).toBeTruthy();
+    expect((screen.getByRole('textbox', { name: 'Selected ID' }) as HTMLInputElement).value).toBe('10');
+    expect((screen.getByRole('textbox', { name: 'Selected Name' }) as HTMLInputElement).value).toBe('EVP 1');
+    expect(screen.getByText('Department: Sales')).toBeTruthy();
   });
 
   it('no renderiza controles de drill cuando ningún visual tiene jerarquía', () => {

@@ -1,0 +1,107 @@
+namespace dv.dataviz_mcp
+
+priv const CALLER: str = "test-caller"
+priv const SECRET_TOKEN: str = "oidc-jwt-secret-should-never-leak-9911"
+
+pub struct Route {
+    pub line: str
+    pub status: u16
+    pub body: str
+    pub fault: Option<BackendFault>
+}
+
+pub struct Sent {
+    pub line: str
+    pub token: str
+    pub key: Option<str>
+    pub body: str
+}
+
+pub shareable service Journal {
+    fn note(sent: Sent);
+    fn all() -> Vec<Sent>;
+}
+
+pub layer Journal.Memory: Journal {
+    let held: std.sync.Mutex<Vec<Sent>> = std.sync.Mutex.new<Vec<Sent>>([])
+
+    fn note(sent: Sent) { held.with { mut seen => seen.push(sent.clone()) } }
+    fn all() -> Vec<Sent> { held.with { mut seen => seen.clone() } }
+}
+
+priv fn sent_body(payload: Payload) -> str {
+    match payload {
+        .Empty => "",
+        .Json { value } => value.encode(),
+        .Csv { content } => content.clone(),
+        .File { data } => std.text.from_utf8_lossy(data.view_of()),
+    }
+}
+
+priv fn route_for(routes: Vec<Route>, line: str) -> Route {
+    let bare: str = match cut_first(line, "?") {
+        .Some(parts) => parts.0.clone(),
+        .None => line.clone(),
+    }
+    for route in routes {
+        if route.line == line || route.line == bare || route.line == "*" { return route.clone() }
+    }
+    Route { line: line.clone(), status: 404, body: r#"{"error":"NOT_FOUND"}"#, fault: .None }
+}
+
+pub layer Scripted(routes: Vec<Route>): Backend needs { Journal } {
+    fn send(call: BackendCall) -> BackendReply fails { BackendFault } {
+        let line = "${call.method} ${build_url("", call.segments, call.query)}"
+        Journal.note(Sent { line: line.clone(), token: call.token.clone(), key: call.idempotency_key.clone(), body: sent_body(call.payload) })
+        let route = route_for(routes, line)
+        if route.fault is .Some(problem) { fail problem.clone() }
+        BackendReply { status: route.status, retry_after: .None, body: std.bytes.of_str(route.body) }
+    }
+}
+
+priv fn on(line: str, body: str) -> Route { Route { line: line.clone(), status: 200, body: body.clone(), fault: .None } }
+
+priv fn refusing(line: str, status: u16, code: str) -> Route {
+    Route { line: line.clone(), status, body: "{\"error\":\"$code\"}", fault: .None }
+}
+
+priv fn wrapped(name: str, args: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    out.put("name", text(name))
+    out.put("arguments", args.clone())
+    out.finish()
+}
+
+priv fn call_as(mode: ToolsMode, token: str, name: str, args: std.json.Value) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    match (try call_tool_by_name(toolbox(mode, 5000), name, args, token)) {
+        .Ok(reply) => tool_result(reply, false),
+        .Err(problem) => single("error", text(problem.message)),
+    }
+}
+
+priv fn call(name: str, args: std.json.Value) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    call_as(.Compact, CALLER, "tool_call", wrapped(name, args))
+}
+
+priv fn failed_with(result: std.json.Value, code: str) -> bool {
+    at(result, "isError") == flag(true)
+        && text_at(result, "structuredContent.code") == code
+        && text_at(result, "content.0.text") == "$code: ${text_at(result, "structuredContent.message")}"
+}
+
+priv fn observed(name: str, args: str, line: str, body: str) -> std.json.Value needs { Backend, Journal, std.tasks.Tasks } {
+    let result = call(name, doc(args))
+    let seen = Journal.all()
+    assert seen.len() == 1
+    assert seen[0].line == line
+    assert seen[0].token == CALLER
+    if body.is_empty() { assert seen[0].body.is_empty() } else { assert same(doc(seen[0].body), body) }
+    assert at(result, "isError") == flag(false)
+    at(result, "structuredContent")
+}
+
+priv fn routed(name: str, args: str, line: str, body: str, reply: str) -> std.json.Value needs { std.tasks.Tasks } {
+    provide { Journal.Memory } {
+        provide { Scripted([on("*", reply)]) } { observed(name, args, line, body) }
+    }
+}

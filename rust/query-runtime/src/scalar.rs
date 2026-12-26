@@ -2,7 +2,10 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTim
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::Hash;
 
@@ -19,16 +22,62 @@ pub struct DecimalValue {
     pub exp: i32,
 }
 
+const POW10_U128: [u128; 39] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000_000_000_000_000,
+];
+
 fn decimal_digits_len(v: &BigUint) -> usize {
-    if v.is_zero() {
-        1
+    if let Some(n) = v.to_u128() {
+        if n == 0 { 1 } else { (n.ilog10() + 1) as usize }
     } else {
         v.to_str_radix(10).len()
     }
 }
 
 fn pow10(n: usize) -> BigUint {
-    BigUint::from(10u32).pow(n as u32)
+    if let Some(&value) = POW10_U128.get(n) {
+        BigUint::from(value)
+    } else {
+        BigUint::from(10u32).pow(n as u32)
+    }
 }
 
 fn round_half_even_digits(
@@ -784,6 +833,16 @@ fn canonical_num_key(num: BigInt, mut pow2: i32, mut pow5: i32) -> CanonicalKey 
 }
 
 impl Scalar {
+    pub fn timestamp(raw: &str) -> Result<Self, &'static str> {
+        if raw
+            .split_once('.')
+            .is_some_and(|(_, tail)| tail.bytes().take_while(u8::is_ascii_digit).count() > 9)
+        {
+            return Err("invalid");
+        }
+        parse_iso_datetime(raw).map(Self::DateTime).ok_or("invalid")
+    }
+
     pub fn canonical_key(&self) -> CanonicalKey {
         match self {
             Scalar::Null => CanonicalKey::Null,
@@ -864,7 +923,9 @@ impl Scalar {
             Scalar::String(s) => s.clone(),
             Scalar::Date(d) => d.format("%Y-%m-%d").to_string(),
             Scalar::DateTime(DateTimeKind::Naive(dt)) => {
-                if dt.and_utc().timestamp_subsec_micros() == 0 {
+                if !dt.and_utc().timestamp_subsec_nanos().is_multiple_of(1000) {
+                    dt.format("%Y-%m-%d %H:%M:%S%.9f").to_string()
+                } else if dt.and_utc().timestamp_subsec_micros() == 0 {
                     dt.format("%Y-%m-%d %H:%M:%S").to_string()
                 } else {
                     dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
@@ -876,7 +937,9 @@ impl Scalar {
                 let abs_off = off.abs();
                 let oh = abs_off / 3600;
                 let om = (abs_off % 3600) / 60;
-                let base = if dt.timestamp_subsec_micros() == 0 {
+                let base = if !dt.timestamp_subsec_nanos().is_multiple_of(1000) {
+                    dt.format("%Y-%m-%d %H:%M:%S%.9f").to_string()
+                } else if dt.timestamp_subsec_micros() == 0 {
                     dt.format("%Y-%m-%d %H:%M:%S").to_string()
                 } else {
                     dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
@@ -972,18 +1035,78 @@ pub fn as_numeric(scalar: &Scalar) -> Option<NumOperand<'_>> {
     }
 }
 
+enum NumRef<'a> {
+    Bool(bool),
+    Int(&'a BigInt),
+    Float(f64),
+    Decimal(&'a DecimalValue),
+}
+
+fn as_num_ref(scalar: &Scalar) -> Option<NumRef<'_>> {
+    match scalar {
+        Scalar::Bool(b) => Some(NumRef::Bool(*b)),
+        Scalar::Int(i) => Some(NumRef::Int(i)),
+        Scalar::Float(f) => Some(NumRef::Float(*f)),
+        Scalar::Decimal(d) => Some(NumRef::Decimal(d)),
+        _ => None,
+    }
+}
+
+fn cmp_bool_bigint(b: bool, i: &BigInt) -> Ordering {
+    match i.sign() {
+        Sign::Minus => Ordering::Greater,
+        Sign::NoSign => {
+            if b {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        Sign::Plus => {
+            if !b {
+                Ordering::Less
+            } else if i.bits() == 1 {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
+        }
+    }
+}
+
+fn cmp_bool_decimal(b: bool, d: &DecimalValue) -> Ordering {
+    if b {
+        cmp_bigint_decimal(&BigInt::one(), d)
+    } else if d.is_zero() {
+        Ordering::Equal
+    } else if d.sign {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    }
+}
+
 pub fn cmp_scalars(left: &Scalar, right: &Scalar) -> Result<Ordering, &'static str> {
-    if let (Some(nl), Some(nr)) = (as_numeric(left), as_numeric(right)) {
+    if let (Some(nl), Some(nr)) = (as_num_ref(left), as_num_ref(right)) {
         return Ok(match (nl, nr) {
-            (NumOperand::Int(a), NumOperand::Int(b)) => a.cmp(&b),
-            (NumOperand::Float(a), NumOperand::Float(b)) => a.partial_cmp(&b).ok_or("invalid")?,
-            (NumOperand::Decimal(a), NumOperand::Decimal(b)) => a.cmp_numeric(b),
-            (NumOperand::Float(a), NumOperand::Int(b)) => cmp_f64_bigint(a, &b),
-            (NumOperand::Int(a), NumOperand::Float(b)) => cmp_f64_bigint(b, &a).reverse(),
-            (NumOperand::Float(a), NumOperand::Decimal(b)) => cmp_f64_decimal(a, b),
-            (NumOperand::Decimal(a), NumOperand::Float(b)) => cmp_f64_decimal(b, a).reverse(),
-            (NumOperand::Int(a), NumOperand::Decimal(b)) => cmp_bigint_decimal(&a, b),
-            (NumOperand::Decimal(a), NumOperand::Int(b)) => cmp_bigint_decimal(&b, a).reverse(),
+            (NumRef::Bool(a), NumRef::Bool(b)) => a.cmp(&b),
+            (NumRef::Bool(a), NumRef::Int(b)) => cmp_bool_bigint(a, b),
+            (NumRef::Int(a), NumRef::Bool(b)) => cmp_bool_bigint(b, a).reverse(),
+            (NumRef::Bool(a), NumRef::Float(b)) => {
+                cmp_f64_bigint(b, &BigInt::from(u8::from(a))).reverse()
+            }
+            (NumRef::Float(a), NumRef::Bool(b)) => cmp_f64_bigint(a, &BigInt::from(u8::from(b))),
+            (NumRef::Bool(a), NumRef::Decimal(b)) => cmp_bool_decimal(a, b),
+            (NumRef::Decimal(a), NumRef::Bool(b)) => cmp_bool_decimal(b, a).reverse(),
+            (NumRef::Int(a), NumRef::Int(b)) => a.cmp(b),
+            (NumRef::Float(a), NumRef::Float(b)) => a.partial_cmp(&b).ok_or("invalid")?,
+            (NumRef::Decimal(a), NumRef::Decimal(b)) => a.cmp_numeric(b),
+            (NumRef::Float(a), NumRef::Int(b)) => cmp_f64_bigint(a, b),
+            (NumRef::Int(a), NumRef::Float(b)) => cmp_f64_bigint(b, a).reverse(),
+            (NumRef::Float(a), NumRef::Decimal(b)) => cmp_f64_decimal(a, b),
+            (NumRef::Decimal(a), NumRef::Float(b)) => cmp_f64_decimal(b, a).reverse(),
+            (NumRef::Int(a), NumRef::Decimal(b)) => cmp_bigint_decimal(a, b),
+            (NumRef::Decimal(a), NumRef::Int(b)) => cmp_bigint_decimal(b, a).reverse(),
         });
     }
     match (left, right) {
@@ -1072,8 +1195,40 @@ pub fn parse_wire_date(raw: &str) -> Option<NaiveDate> {
     }
 }
 
+fn parse_naive_datetime_19(raw: &str) -> Option<NaiveDateTime> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = i32::try_from(ascii_digits(bytes, 0, 4)?).ok()?;
+    let month = ascii_digits(bytes, 5, 2)?;
+    let day = ascii_digits(bytes, 8, 2)?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    if !in_python_date_range(date) {
+        return None;
+    }
+    date.and_hms_opt(
+        ascii_digits(bytes, 11, 2)?,
+        ascii_digits(bytes, 14, 2)?,
+        ascii_digits(bytes, 17, 2)?,
+    )
+}
+
 pub fn parse_iso_datetime(raw: &str) -> Option<DateTimeKind> {
-    let normalized = raw.replace(' ', "T");
+    if let Some(dt) = parse_naive_datetime_19(raw) {
+        return Some(DateTimeKind::Naive(dt));
+    }
+    let normalized: Cow<'_, str> = if raw.contains(' ') {
+        Cow::Owned(raw.replace(' ', "T"))
+    } else {
+        Cow::Borrowed(raw)
+    };
     if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
         return Some(DateTimeKind::Fixed(dt));
     }
@@ -1120,6 +1275,70 @@ pub fn parse_date_diff_operand(raw: &str) -> Option<DateTimeKind> {
     parse_iso_datetime(raw)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarTag {
+    Null,
+    Bool,
+    Int,
+    Float,
+    Decimal,
+    String,
+    Date,
+    DateTime,
+    Time,
+    Unknown,
+}
+
+impl ScalarTag {
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "null" => Self::Null,
+            "bool" => Self::Bool,
+            "int" => Self::Int,
+            "float" => Self::Float,
+            "decimal" => Self::Decimal,
+            "string" => Self::String,
+            "date" => Self::Date,
+            "datetime" | "timestamp" => Self::DateTime,
+            "time" => Self::Time,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub fn parse_tagged_scalar_cow(
+    tag: ScalarTag,
+    raw: Cow<'_, str>,
+    max_cell_bytes: usize,
+) -> Result<Scalar, &'static str> {
+    if raw.len() > max_cell_bytes.min(MAX_SCALAR_BYTES) {
+        return Err("bounds");
+    }
+    match tag {
+        ScalarTag::Int => {
+            let digits_count = raw.trim_start_matches(['+', '-']).len();
+            if digits_count == 0 || digits_count > MAX_BIGINT_DIGITS {
+                return Err("bounds");
+            }
+            let parsed = raw.parse::<BigInt>().map_err(|_| "invalid")?;
+            Ok(Scalar::Int(parsed))
+        }
+        ScalarTag::Float => {
+            let parsed = raw.parse::<f64>().map_err(|_| "invalid")?;
+            if !parsed.is_finite() {
+                return Err("invalid");
+            }
+            Ok(Scalar::Float(parsed))
+        }
+        ScalarTag::Decimal => Ok(Scalar::Decimal(DecimalValue::parse(&raw)?)),
+        ScalarTag::String => Ok(Scalar::String(raw.into_owned())),
+        ScalarTag::Date => parse_wire_date(&raw).map(Scalar::Date).ok_or("invalid"),
+        ScalarTag::DateTime => Scalar::timestamp(&raw),
+        ScalarTag::Time => parse_iso_time(&raw).map(Scalar::Time).ok_or("invalid"),
+        ScalarTag::Null | ScalarTag::Bool | ScalarTag::Unknown => Err("invalid"),
+    }
+}
+
 pub fn parse_tagged_scalar(
     value: &Value,
     max_cell_bytes: usize,
@@ -1157,33 +1376,156 @@ pub fn parse_tagged_scalar(
         });
     }
     let raw = inner.as_str().ok_or("invalid")?;
-    if raw.len() > max_cell_bytes.min(MAX_SCALAR_BYTES) {
-        return Err("bounds");
+    parse_tagged_scalar_cow(
+        ScalarTag::from_tag(kind),
+        Cow::Borrowed(raw),
+        max_cell_bytes,
+    )
+}
+
+fn format_date(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+fn format_datetime_naive(dt: &NaiveDateTime) -> String {
+    if !dt.and_utc().timestamp_subsec_nanos().is_multiple_of(1000) {
+        dt.format("%Y-%m-%dT%H:%M:%S%.9f").to_string()
+    } else if dt.and_utc().timestamp_subsec_micros() == 0 {
+        dt.format("%Y-%m-%dT%H:%M:%S").to_string()
+    } else {
+        dt.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
     }
-    match kind {
-        "int" => {
-            let digits_count = raw.trim_start_matches(['+', '-']).len();
-            if digits_count == 0 || digits_count > MAX_BIGINT_DIGITS {
-                return Err("bounds");
-            }
-            let parsed = raw.parse::<BigInt>().map_err(|_| "invalid")?;
-            Ok(Scalar::Int(parsed))
+}
+
+fn format_datetime_fixed(dt: &DateTime<FixedOffset>) -> String {
+    if !dt.timestamp_subsec_nanos().is_multiple_of(1000) {
+        dt.format("%Y-%m-%dT%H:%M:%S%.9f%:z").to_string()
+    } else if dt.timestamp_subsec_micros() == 0 {
+        dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    } else {
+        dt.format("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string()
+    }
+}
+
+fn format_time(t: NaiveTime) -> String {
+    if t.and_utc_micros_zero() {
+        t.format("%H:%M:%S").to_string()
+    } else {
+        t.format("%H:%M:%S%.6f").to_string()
+    }
+}
+
+pub struct TaggedScalar<'a> {
+    scalar: &'a Scalar,
+    failure: &'a Cell<Option<&'static str>>,
+}
+
+impl<'a> TaggedScalar<'a> {
+    pub fn new(scalar: &'a Scalar, failure: &'a Cell<Option<&'static str>>) -> Self {
+        Self { scalar, failure }
+    }
+}
+
+struct TaggedScalarSeq<'a> {
+    items: &'a [Scalar],
+    failure: &'a Cell<Option<&'static str>>,
+}
+
+impl Serialize for TaggedScalarSeq<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
+        for item in self.items {
+            seq.serialize_element(&TaggedScalar::new(item, self.failure))?;
         }
-        "float" => {
-            let parsed = raw.parse::<f64>().map_err(|_| "invalid")?;
-            if !parsed.is_finite() {
-                return Err("invalid");
+        seq.end()
+    }
+}
+
+fn serialize_tagged_pair<S: Serializer>(
+    serializer: S,
+    tag: &str,
+    value: &str,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(2))?;
+    map.serialize_entry("type", tag)?;
+    map.serialize_entry("value", value)?;
+    map.end()
+}
+
+fn ser_fail<E: ser::Error>(failure: &Cell<Option<&'static str>>, code: &'static str) -> E {
+    failure.set(Some(code));
+    E::custom(code)
+}
+
+impl Serialize for TaggedScalar<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.scalar {
+            Scalar::Null => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("type", "null")?;
+                map.end()
             }
-            Ok(Scalar::Float(parsed))
+            Scalar::Bool(b) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "bool")?;
+                map.serialize_entry("value", b)?;
+                map.end()
+            }
+            Scalar::Int(i) => {
+                let s = i.to_string();
+                if s.trim_start_matches('-').len() > MAX_BIGINT_DIGITS {
+                    return Err(ser_fail(self.failure, "bounds"));
+                }
+                serialize_tagged_pair(serializer, "int", &s)
+            }
+            Scalar::Float(f) => {
+                if !f.is_finite() {
+                    return Err(ser_fail(self.failure, "invalid"));
+                }
+                serialize_tagged_pair(serializer, "float", &format_python_float(*f))
+            }
+            Scalar::Decimal(d) => {
+                serialize_tagged_pair(serializer, "decimal", &d.to_python_string())
+            }
+            Scalar::String(s) => {
+                if s.len() > MAX_SCALAR_BYTES {
+                    return Err(ser_fail(self.failure, "bounds"));
+                }
+                serialize_tagged_pair(serializer, "string", s.as_str())
+            }
+            Scalar::Date(d) => serialize_tagged_pair(serializer, "date", &format_date(*d)),
+            Scalar::DateTime(DateTimeKind::Naive(dt)) => {
+                serialize_tagged_pair(serializer, "datetime", &format_datetime_naive(dt))
+            }
+            Scalar::DateTime(DateTimeKind::Fixed(dt)) => {
+                serialize_tagged_pair(serializer, "datetime", &format_datetime_fixed(dt))
+            }
+            Scalar::Time(t) => serialize_tagged_pair(serializer, "time", &format_time(*t)),
+            Scalar::List(items) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "list")?;
+                map.serialize_entry(
+                    "value",
+                    &TaggedScalarSeq {
+                        items,
+                        failure: self.failure,
+                    },
+                )?;
+                map.end()
+            }
+            Scalar::Tuple(items) => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("type", "tuple")?;
+                map.serialize_entry(
+                    "value",
+                    &TaggedScalarSeq {
+                        items,
+                        failure: self.failure,
+                    },
+                )?;
+                map.end()
+            }
         }
-        "decimal" => Ok(Scalar::Decimal(DecimalValue::parse(raw)?)),
-        "string" => Ok(Scalar::String(raw.to_owned())),
-        "date" => parse_wire_date(raw).map(Scalar::Date).ok_or("invalid"),
-        "datetime" => parse_iso_datetime(raw)
-            .map(Scalar::DateTime)
-            .ok_or("invalid"),
-        "time" => parse_iso_time(raw).map(Scalar::Time).ok_or("invalid"),
-        _ => Err("invalid"),
     }
 }
 
@@ -1225,37 +1567,19 @@ pub fn encode_tagged_scalar(scalar: &Scalar) -> Result<Value, &'static str> {
         }
         Scalar::Date(d) => {
             map.insert("type".to_owned(), Value::String("date".to_owned()));
-            map.insert(
-                "value".to_owned(),
-                Value::String(d.format("%Y-%m-%d").to_string()),
-            );
+            map.insert("value".to_owned(), Value::String(format_date(*d)));
         }
         Scalar::DateTime(DateTimeKind::Naive(dt)) => {
-            let s = if dt.and_utc().timestamp_subsec_micros() == 0 {
-                dt.format("%Y-%m-%dT%H:%M:%S").to_string()
-            } else {
-                dt.format("%Y-%m-%dT%H:%M:%S%.6f").to_string()
-            };
             map.insert("type".to_owned(), Value::String("datetime".to_owned()));
-            map.insert("value".to_owned(), Value::String(s));
+            map.insert("value".to_owned(), Value::String(format_datetime_naive(dt)));
         }
         Scalar::DateTime(DateTimeKind::Fixed(dt)) => {
-            let s = if dt.timestamp_subsec_micros() == 0 {
-                dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string()
-            } else {
-                dt.format("%Y-%m-%dT%H:%M:%S%.6f%:z").to_string()
-            };
             map.insert("type".to_owned(), Value::String("datetime".to_owned()));
-            map.insert("value".to_owned(), Value::String(s));
+            map.insert("value".to_owned(), Value::String(format_datetime_fixed(dt)));
         }
         Scalar::Time(t) => {
-            let s = if t.and_utc_micros_zero() {
-                t.format("%H:%M:%S").to_string()
-            } else {
-                t.format("%H:%M:%S%.6f").to_string()
-            };
             map.insert("type".to_owned(), Value::String("time".to_owned()));
-            map.insert("value".to_owned(), Value::String(s));
+            map.insert("value".to_owned(), Value::String(format_time(*t)));
         }
         Scalar::List(items) => {
             let mut out = Vec::with_capacity(items.len());

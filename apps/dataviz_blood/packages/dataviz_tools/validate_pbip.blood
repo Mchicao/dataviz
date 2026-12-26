@@ -1,0 +1,304 @@
+namespace dv.dataviz_tools
+
+priv const PBIP_LABEL: str = "Validate PBIP output"
+priv const PBIP_TOTAL_BYTES: u64 = 12582912
+priv const PBIP_FILES: u64 = 4096
+priv const PBIP_ITEMS: u64 = dv.validate_pbip_output.MAX_ITEMS
+priv const PBIP_PATH_BYTES: u64 = dv.validate_pbip_output.MAX_PATH_BYTES
+
+priv struct ProjectReader {
+    dir: str
+    root: str
+    totals: ReadTotals
+}
+
+priv fn pbip_limits(lenient: bool) -> ReadLimits {
+    ReadLimits {
+        max_total_bytes: PBIP_TOTAL_BYTES,
+        max_files: PBIP_FILES,
+        max_file_bytes: dv.validate_pbip_output.MAX_FILE_BYTES,
+        max_path_bytes: PBIP_PATH_BYTES,
+        catch_os_error: true,
+        catch_decode_error: lenient,
+        label: PBIP_LABEL,
+    }
+}
+
+priv fn refuse_pbip_link(path: str) needs { std.sys.Fs } fails { Failure } {
+    if is_link(path) { fail message("$PBIP_LABEL must not traverse symlinks or junctions.") }
+}
+
+priv fn pbip_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    list_dir_bounded(dir, PBIP_ITEMS, PBIP_PATH_BYTES, PBIP_LABEL)?
+}
+
+priv fn check_report_path(path: str) fails { Failure } {
+    check_path_budget(path, PBIP_PATH_BYTES, PBIP_LABEL)?
+    if path.starts_with("/") || path.starts_with("\\") { fail message("PBIP report path must be relative.") }
+    if components(path).contains("..") { fail message("PBIP report path must not escape project root.") }
+}
+
+priv fn ProjectReader.contained(it: ProjectReader, dir: str, what: str) needs { std.sys.Fs } fails { Failure } {
+    if !within(canonicalize(dir)?, it.root) { fail message("$PBIP_LABEL $what directory escapes root.") }
+}
+
+priv fn ProjectReader.file(mut it: ProjectReader, path: str, anchor: str, lenient: bool) -> ReadText needs { std.sys.Fs } fails { Failure } {
+    read_bounded_text(path, anchor, it.root, mut it.totals, pbip_limits(lenient))?
+}
+
+priv fn ProjectReader.visuals(mut it: ProjectReader, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for folder in pbip_names(dir)? {
+        let visual = join(dir, folder)
+        refuse_pbip_link(visual)?
+        let path = join(visual, "visual.json")
+        refuse_pbip_link(path)?
+        let present = exists(path)
+        let read = if present { it.file(path, dir, true)? } else { unreadable() }
+        let row = std.json.object()
+        row.push("folder", text(folder))
+        row.push("is_dir", flag(is_dir(visual)))
+        row.push("visual_json_exists", flag(present))
+        row.push("readable", flag(read.readable))
+        row.push("content", text(read.content))
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+priv fn ProjectReader.display_name(mut it: ProjectReader, path: str, page: str, mut present: bool) -> str needs { std.sys.Fs } fails { Failure } {
+    check_no_symlink_chain(path, page, PBIP_LABEL)?
+    present = exists(path)
+    if !present { return "" }
+    let read = it.file(path, page, false)?
+    if !read.readable { return "" }
+    let page_json: std.json.Value = parse_json(std.bytes.of_str(read.content)) catch { _ => return "" }
+    text_or(page_json, "displayName", "")
+}
+
+priv fn ProjectReader.pages(mut it: ProjectReader, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for folder in pbip_names(dir)? {
+        let page = join(dir, folder)
+        refuse_pbip_link(page)?
+        if !is_dir(page) { continue }
+        let present = false
+        let name = it.display_name(join(page, "page.json"), page, mut present)?
+        let visuals_dir = join(page, "visuals")
+        refuse_pbip_link(visuals_dir)?
+        let has_visuals = is_dir(visuals_dir)
+        let visuals = if has_visuals { it.visuals(visuals_dir)? } else { list([]) }
+        let row = std.json.object()
+        row.push("folder", text(folder))
+        row.push("page_json_exists", flag(present))
+        row.push("display_name", text(name))
+        row.push("normalized_display_name", text(dv.expected_sheets.normalized(name)))
+        row.push("visuals_dir_exists", flag(has_visuals))
+        row.push("visuals", visuals)
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+priv fn ProjectReader.candidate(mut it: ProjectReader, key: str, referenced: bool) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let report = join(it.dir, key)
+    check_no_symlink_chain(report, it.dir, PBIP_LABEL)?
+    let present = is_dir(report)
+    let pages_dir = join(report, "definition/pages")
+    check_path_budget(pages_dir, PBIP_PATH_BYTES, PBIP_LABEL)?
+    check_no_symlink_chain(pages_dir, it.dir, PBIP_LABEL)?
+    let has_pages = is_dir(pages_dir)
+    let has_order = false
+    let pages = list([])
+    if has_pages {
+        it.contained(pages_dir, "pages")?
+        let order = join(pages_dir, "pages.json")
+        refuse_pbip_link(order)?
+        has_order = exists(order)
+        pages = it.pages(pages_dir)?
+    }
+    let out = std.json.object()
+    out.push("key", text(key))
+    out.push("is_pbip_ref", flag(referenced))
+    out.push("is_dir", flag(present))
+    out.push("pages_path", text(pages_dir))
+    out.push("pages_dir_exists", flag(has_pages))
+    out.push("pages_json_exists", flag(has_order))
+    out.push("pages", pages)
+    out.finish()
+}
+
+priv fn ProjectReader.project_file(mut it: ProjectReader, name: str, mut seen: Vec<str>, mut candidates: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let path = join(it.dir, name)
+    refuse_pbip_link(path)?
+    let read = it.file(path, it.dir.clone(), false)?
+    let row = std.json.object()
+    row.push("filename", text(name))
+    row.push("readable", flag(read.readable))
+    row.push("content", text(read.content))
+    if read.readable {
+        let project: std.json.Value = parse_json(std.bytes.of_str(read.content)) catch { _ => .Null }
+        for artifact in items_of(member(project, "artifacts")) {
+            let report = text_or(member(artifact, "report"), "path", "")
+            if report.is_empty() { continue }
+            check_report_path(report)?
+            if seen.contains(report) { continue }
+            seen.push(report.clone())
+            let target = join(it.dir, report)
+            check_no_symlink_chain(target, it.dir, PBIP_LABEL)?
+            if is_dir(target) { candidates.push(it.candidate(report, true)?) }
+        }
+    }
+    row.finish()
+}
+
+priv fn ProjectReader.semantic_model(mut it: ProjectReader, name: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let model = join(it.dir, name)
+    let tables = join(model, "definition/tables")
+    refuse_pbip_link(model)?
+    refuse_pbip_link(join(model, "definition"))?
+    refuse_pbip_link(tables)?
+    let present = exists(tables)
+    let entries: Vec<str> = []
+    let files: Vec<std.json.Value> = []
+    if present {
+        if !is_dir(tables) { fail message("Semantic tables path must be a directory.") }
+        it.contained(tables, "tables")?
+        entries = pbip_names(tables)?
+        let sorted = entries.clone()
+        sorted.sort()
+        for file in sorted {
+            if !file.ends_with(".tmdl") { continue }
+            let read = it.file(join(tables, file), tables, false)?
+            let row = std.json.object()
+            row.push("filename", text(file))
+            row.push("readable", flag(read.readable))
+            row.push("content", text(read.content))
+            files.push(row.finish())
+        }
+    }
+    let bim = join(model, "model.bim")
+    refuse_pbip_link(bim)?
+    model_json(true, present, entries, files, exists(bim))
+}
+
+priv fn model_json(found: bool, tables: bool, entries: Vec<str>, files: Vec<std.json.Value>, bim: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("found", flag(found))
+    out.push("tables_dir_exists", flag(tables))
+    out.push("tables_entries", texts(entries))
+    out.push("tmdl_files", list(files))
+    out.push("model_bim_exists", flag(bim))
+    out.finish()
+}
+
+priv fn first_with(names: Vec<str>, suffix: str) -> Option<str> {
+    for name in names {
+        if name.ends_with(suffix) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn expected_rows(pages: Vec<str>, paired: bool) -> std.json.Value fails { Failure } {
+    if pages.is_empty() { return .Null }
+    if pages.len() > PBIP_ITEMS { fail message(if paired { "expected_pages budget exceeded." } else { "expected_empty_pages budget exceeded." }) }
+    let out: Vec<std.json.Value> = []
+    for page in pages {
+        check_path_budget(page, PBIP_PATH_BYTES, PBIP_LABEL)?
+        if page.is_empty() { continue }
+        let normalized = text(dv.expected_sheets.normalized(page))
+        if !paired {
+            out.push(normalized)
+            continue
+        }
+        let row = std.json.object()
+        row.push("raw", text(page))
+        row.push("normalized", normalized)
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+priv fn project_place(path: str, mut selected: Option<str>) -> str {
+    if !ascii_lower(path).ends_with(".pbip") { return path.clone() }
+    selected = file_name(path)
+    let above = parent(path) ?? ""
+    if above.is_empty() { "." } else { above }
+}
+
+pub fn validate_project(path: str, expected: Vec<str>, expected_empty: Vec<str>) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    check_path_budget(path, PBIP_PATH_BYTES, PBIP_LABEL)?
+    let expected_pages = expected_rows(expected, true)?
+    let empty_pages = expected_rows(expected_empty, false)?
+    let selected: Option<str> = .None
+    let dir = project_place(path, mut selected)
+    refuse_pbip_link(dir)?
+    let present = !dir.is_empty() && exists(dir)
+    let entries: Vec<str> = []
+    let files: Vec<std.json.Value> = []
+    let candidates: Vec<std.json.Value> = []
+    let model = model_json(false, false, [], [], false)
+    if present {
+        if !is_dir(dir) { fail message("Project path must be a directory.") }
+        let reader = ProjectReader { root: canonicalize(dir)?, dir, totals: ReadTotals {} }
+        entries = pbip_names(reader.dir)?
+        entries.sort()
+        let seen: Vec<str> = []
+        if selected is .Some(name) {
+            files.push(reader.project_file(name, mut seen, mut candidates)?)
+        } else {
+            for name in entries {
+                if name.ends_with(".pbip") { files.push(reader.project_file(name, mut seen, mut candidates)?) }
+            }
+        }
+        if candidates.is_empty() && first_with(entries, ".Report") is .Some(name) { candidates.push(reader.candidate(name, false)?) }
+        if first_with(entries, ".SemanticModel") is .Some(name) { model = reader.semantic_model(name)? }
+    }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.validate_pbip_output.v1"))
+    request.push("op", text("validar_proyecto"))
+    request.push("project_exists", flag(present))
+    request.push("root_entries", texts(entries))
+    request.push("selected_pbip", if selected is .Some(name) { text(name) } else { std.json.Value.Null })
+    request.push("pbip_files", list(files))
+    request.push("report_candidates", list(candidates))
+    request.push("semantic_model", model)
+    request.push("expected_pages", expected_pages)
+    request.push("expected_empty_pages", empty_pages)
+    let encoded = request.finish().encode()
+    if encoded.len() > dv.validate_pbip_output.MAX_BYTES { fail message("$PBIP_LABEL request exceeds byte budget.") }
+    let response = answer(dv.validate_pbip_output.run(std.bytes.of_str(encoded)), PBIP_LABEL)?
+    if !accepted(response) { fail message("$PBIP_LABEL rejected: ${text_or(response, "reason", "unknown")}") }
+    if !has(response, "resultado") { fail message("$PBIP_LABEL response missing resultado.") }
+    member(response, "resultado")
+}
+
+pub fn validate_pbip(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-pbip",
+        description: "Validate a PBIP output project structure and bindings.",
+        args: [
+            positional_arg(["ruta_proyecto"], "PBIP project directory or .pbip file path."),
+            append_arg(["--expected-page"], "Expected page name (repeatable)."),
+            append_arg(["--expected-empty-page"], "Page allowed to have empty visuals (repeatable)."),
+            flag_arg(["--json"], "Emit raw validation JSON instead of summary text."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let result = validate_project(matches.text("ruta_proyecto"), matches.all("--expected-page"), matches.all("--expected-empty-page"))?
+    let passed = member(result, "exito").as_bool() ?? false
+    if matches.flag("--json") {
+        say(json_pretty(result))?
+        return if passed { 0 } else { 1 }
+    }
+    let bar = "============================================================"
+    say("\n$bar")?
+    say("RESULTADO: ${if passed { "EXITO" } else { "FALLO" }}")?
+    say(bar)?
+    say("Mensaje: ${text_or(result, "mensaje", "")}")?
+    say("Paginas: ${u64_of(result, "total_creadas") ?? 0}")?
+    say("Visuales: ${u64_of(result, "total_visuales") ?? 0}")?
+    let problems = member(result, "errores")
+    if problems.is_array() && problems.len() > 0 { say("Errores/Advertencias: ${problems.encode()}")? }
+    if passed { 0 } else { 1 }
+}

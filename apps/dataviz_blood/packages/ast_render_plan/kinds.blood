@@ -1,0 +1,146 @@
+namespace dv.ast_render_plan
+
+priv struct Shelves {
+    rows: Vec<str>
+    columns: Vec<str>
+    measures: Vec<str>
+    channels: std.BTreeSet<str>
+    encoded: Vec<str>
+}
+
+priv fn mark_kind(mark: str) -> Option<str> {
+    match mark {
+        "bar" | "column" | "line" | "area" | "pie" | "donut" | "scatter" | "heatmap" => .Some(mark.clone()),
+        "map" | "multipolygon" => .Some("map"),
+        "textbox" | "text" => .Some("text_box"),
+        _ => .None,
+    }
+}
+
+priv fn intent(kind: str) -> str {
+    match kind {
+        "bar" | "column" | "line" | "area" | "pie" | "donut" | "scatter" | "heatmap" | "treemap" | "map" | "table" | "text_box" | "image" => kind.clone(),
+        "box_plot" | "bullet" | "circle_view" | "combo" | "density" | "gantt" | "histogram" | "lollipop" | "packed_bubbles" | "pareto" => kind.clone(),
+        "percent_stacked_area" | "percent_stacked_bar" | "percent_stacked_column" | "polygon" | "radar" | "sankey" => kind.clone(),
+        "stacked_area" | "stacked_bar" | "stacked_column" | "sunburst" | "waterfall" | "word_cloud" => kind.clone(),
+        "kpi" | "card" => "kpi_card",
+        "matrix" => "pivot_matrix",
+        "slicer" => "slicer_filter",
+        _ => "custom_visual",
+    }
+}
+
+priv fn is_selectable(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "circle_view" | "column" | "line" | "map" | "scatter" | "table" => true,
+        "percent_stacked_area" | "percent_stacked_bar" | "percent_stacked_column" | "stacked_area" | "stacked_bar" | "stacked_column" => true,
+        _ => false,
+    }
+}
+
+priv fn is_highlighted(kind: str) -> bool {
+    match kind {
+        "bar" | "column" | "percent_stacked_bar" | "percent_stacked_column" | "stacked_bar" | "stacked_column" | "table" => true,
+        _ => false,
+    }
+}
+
+priv fn bar_kind(roles: Vec<Role>) -> str {
+    for role in roles { if role_family(role.name) == "y_axis" && role.reference.starts_with("measure:") { return "column" } }
+    "bar"
+}
+
+priv fn text_mark_kind(roles: Vec<Role>) -> Option<str> {
+    let references = std.BTreeSet.new<str>()
+    for role in roles {
+        if !role.reference.starts_with("parameter:") { references.insert(role.reference.clone()) }
+    }
+    if references.is_empty() { return .None }
+    let first = references.first_cloned() ?? ""
+    .Some(if references.len() == 1 && first.starts_with("measure:") { "kpi" } else { "table" })
+}
+
+priv fn read_shelves(attrs: Py) -> Shelves fails { Fail } {
+    let out = Shelves {
+        rows: texts_at(attrs, "rows")?,
+        columns: texts_at(attrs, "columns")?,
+        measures: texts_at(attrs, "measures")?,
+        channels: std.BTreeSet.new<str>(),
+        encoded: [],
+    }
+    for channel in pairs_at(attrs, "encodings") {
+        let values = texts_of(channel.value)?
+        if !values.is_empty() { out.channels.insert(lower(text_of(channel.key)?)) }
+        for value in values { out.encoded.push(value.clone()) }
+    }
+    out
+}
+
+priv fn joined(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(" ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn is_geographic(rows: str, columns: str) -> bool {
+    (rows.contains("latitude") && columns.contains("longitude")) || (rows.contains("longitude") && columns.contains("latitude"))
+}
+
+priv fn has_quantity(items: Vec<str>) -> bool {
+    for item in items {
+        if is_quantitative(lower(item)) { return true }
+    }
+    false
+}
+
+priv fn has_folded_quantity(items: Vec<str>) -> bool {
+    for item in items {
+        if is_quantitative(fold(item)) { return true }
+    }
+    false
+}
+
+priv fn channels_within(shelves: Shelves, allowed: Vec<str>) -> bool {
+    for channel in shelves.channels.to_vec_cloned() {
+        if !holds_text(allowed, channel) { return false }
+    }
+    true
+}
+
+priv fn shelf_kind(raw: str, shelves: Shelves) -> Option<str> {
+    let rows = fold(joined(shelves.rows))
+    let columns = fold(joined(shelves.columns))
+    if is_geographic(rows, columns) || shelves.channels.contains("geometry") { return .Some("map") }
+    let has_detail = shelves.channels.contains("lod") || shelves.channels.contains("detail")
+    let is_scatter = raw == "circle" || raw == "shape" || (raw == "automatic" && has_detail)
+    if is_scatter && is_quantitative(rows) && is_quantitative(columns) { return .Some("scatter") }
+    if shelves.channels.contains("size") { return .Some("treemap") }
+    if has_quantity(shelves.rows) || has_quantity(shelves.columns) { .Some("bar") } else { .None }
+}
+
+priv fn empty_shelf_kind(attrs: Py, roles: Vec<Role>, shelves: Shelves) -> str fails { Fail } {
+    let has_measure = has_folded_quantity(shelves.encoded)
+    for role in roles { if role.reference.starts_with("measure:") { has_measure = true } }
+    if has_measure && channels_within(shelves, ["text", "label", "lod", "color"]) { return "kpi" }
+    if !shelves.channels.is_empty() && channels_within(shelves, ["text", "label"]) { return "text_box" }
+    if shelves.channels.contains("label") && shelves.channels.contains("color") { return "kpi" }
+    let title = dv.pycompat.strip(text_or(attrs, "title")?)
+    if !title.is_empty() && shelves.measures.is_empty() && shelves.channels.is_empty() { return "text_box" }
+    if shelves.measures.is_empty() { "table" } else { "kpi" }
+}
+
+priv fn visual_kind(mark: str, attrs: Py, roles: Vec<Role>) -> str fails { Fail } {
+    let raw = lower(if mark.is_empty() { text_or(attrs, "mark_type")? } else { mark.clone() })
+    if raw == "text" || raw == "textbox" {
+        if text_mark_kind(roles) is .Some(kind) { return kind.clone() }
+    }
+    if mark_kind(raw) is .Some(kind) { return kind.clone() }
+    let shelves = read_shelves(attrs)?
+    if shelf_kind(raw, shelves) is .Some(kind) { return kind.clone() }
+    if shelves.rows.is_empty() && shelves.columns.is_empty() { return empty_shelf_kind(attrs, roles, shelves)? }
+    let _ = text_or(attrs, "title")?
+    "table"
+}

@@ -1,0 +1,321 @@
+namespace dv.powerbi_compiler
+
+priv struct LevelColumn {
+    level: str
+    column: Option<str>
+}
+
+priv struct Node {
+    kind: str
+    tag: str
+    name: str
+    id: str
+    page_id: str
+    width: f64
+    height: f64
+    visual_type: str
+    visual_id: str
+    format: Option<str>
+    sort_by: Option<str>
+    raw: std.json.Value
+    projections: std.json.Value
+    level_columns: Vec<LevelColumn>
+    kids: Vec<u64>
+}
+
+priv struct ExprNode {
+    kind: str
+    name: str
+    entity: str
+    kids: Vec<u64>
+}
+
+priv struct Field {
+    name: str
+    expr: Option<u64>
+}
+
+priv struct Entity {
+    name: str
+    fields: Vec<Field>
+}
+
+priv struct Metric {
+    name: str
+    entity: str
+    format_string: str
+    expr: u64
+}
+
+priv struct Model {
+    name: str
+    schema_version: str
+    relationships: u64
+    lookups: std.json.Value
+    related_lookups: std.json.Value
+    filter_reach: std.json.Value
+    entities: Vec<Entity>
+    metrics: Vec<Metric>
+    parameters: Vec<str>
+    arena: Vec<ExprNode>
+}
+
+priv struct Source {
+    origin: str
+    artifact_path: str
+    artifact_hash: str
+    schema_version: str
+}
+
+priv struct VariationLevel {
+    parts: Vec<str>
+    entity: str
+    field: str
+}
+
+priv struct Request {
+    destination: str
+    origin: str
+    doc_name: str
+    source: Source
+    model: Model
+    semantic_notes: Vec<str>
+    nodes: Vec<Node>
+    variation_levels: Vec<VariationLevel>
+    tables: Tables
+}
+
+priv fn take(map: std.json.Value, key: str) -> view std.json.Value from map fails { Fail } {
+    let .Some(found) = map.get_view(key) else { fail rejected("request_missing_field") }
+    found
+}
+
+priv fn string_of(value: std.json.Value) -> str fails { Fail } {
+    let .Str(text) = value else { fail rejected("request_shape") }
+    text.clone()
+}
+
+priv fn list_of(value: std.json.Value) -> [std.json.Value] from value fails { Fail } {
+    let .List(items) = value else { fail rejected("request_shape") }
+    std.buf.view_of(items)
+}
+
+priv fn index_of(value: std.json.Value) -> u64 fails { Fail } {
+    let .Some(found) = u64_of(value) else { fail rejected("request_shape") }
+    found
+}
+
+priv fn require_object(value: std.json.Value) fails { Fail } {
+    if !value.is_object() { fail rejected("request_shape") }
+}
+
+priv fn take_str(map: std.json.Value, key: str) -> str fails { Fail } { string_of(take(map, key)?)? }
+
+priv fn take_list(map: std.json.Value, key: str) -> [std.json.Value] from map fails { Fail } { list_of(take(map, key)?)? }
+
+priv fn take_object(map: std.json.Value, key: str) -> view std.json.Value from map fails { Fail } {
+    let found = take(map, key)?
+    require_object(found)?
+    found
+}
+
+priv fn index_list(value: std.json.Value, limit: u64, floor: u64) -> Vec<u64> fails { Fail } {
+    let out: Vec<u64> = []
+    let items = list_of(value)?
+    for i in 0..items.len() {
+        let index = index_of(items[i])?
+        if index >= limit || index <= floor { fail rejected("request_index") }
+        out.push(index)
+    }
+    out
+}
+
+priv fn only_scalar(key: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for c in key.chars() {
+        if found.is_some() { return .None }
+        found = .Some(c)
+    }
+    found
+}
+
+priv fn char_table(map: std.json.Value) -> std.BTreeMap<u32, str> fails { Fail } {
+    let out = std.BTreeMap.new<u32, str>()
+    if map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(code) = only_scalar(keys.get(i)) else { fail rejected("request_shape") }
+            out.insert(code, string_of(values.get(i))?)
+        }
+    }
+    out
+}
+
+priv fn parse_expression(item: std.json.Value, position: u64) -> ExprNode fails { Fail } {
+    let parts = list_of(item)?
+    if parts.len() != 4 { fail rejected("request_shape") }
+    let kind = string_of(parts[0])?
+    let name = string_of(parts[1])?
+    let entity = string_of(parts[2])?
+    ExprNode { kind, name, entity, kids: index_list(parts[3], std.u64.MAX, position)? }
+}
+
+priv fn optional_expression(value: std.json.Value, total: u64) -> Option<u64> fails { Fail } {
+    if value.is_null() { return .None }
+    let index = index_of(value)?
+    if index >= total { fail rejected("request_index") }
+    .Some(index)
+}
+
+priv fn parse_entity(item: std.json.Value, total: u64) -> Entity fails { Fail } {
+    require_object(item)?
+    let name = take_str(item, "name")?
+    let fields: Vec<Field> = []
+    let listed = take_list(item, "fields")?
+    for i in 0..listed.len() {
+        let field = listed[i]
+        require_object(field)?
+        let field_name = take_str(field, "name")?
+        fields.push(Field { name: field_name, expr: optional_expression(take(field, "expr")?, total)? })
+    }
+    Entity { name, fields }
+}
+
+priv fn parse_metric(item: std.json.Value, total: u64) -> Metric fails { Fail } {
+    require_object(item)?
+    let .Some(expr) = optional_expression(take(item, "expr")?, total)? else { fail rejected("request_shape") }
+    let name = take_str(item, "name")?
+    let entity = take_str(item, "entity")?
+    Metric { name, entity, format_string: take_str(item, "format_string")?, expr }
+}
+
+priv fn string_list(items: [std.json.Value]) -> Vec<str> fails { Fail } {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(string_of(items[i])?) }
+    out
+}
+
+priv fn parse_model(map: std.json.Value) -> Model fails { Fail } {
+    let arena: Vec<ExprNode> = []
+    let listed = take_list(map, "nodes")?
+    for i in 0..listed.len() { arena.push(parse_expression(listed[i], i)?) }
+    let total = arena.len()
+    for node in arena {
+        for kid in node.kids {
+            if kid >= total { fail rejected("request_index") }
+        }
+    }
+    let entities: Vec<Entity> = []
+    let listed_entities = take_list(map, "entities")?
+    for i in 0..listed_entities.len() { entities.push(parse_entity(listed_entities[i], total)?) }
+    let metrics: Vec<Metric> = []
+    let listed_metrics = take_list(map, "metrics")?
+    for i in 0..listed_metrics.len() { metrics.push(parse_metric(listed_metrics[i], total)?) }
+    let parameters = string_list(take_list(map, "parameters")?)?
+    let name = take_str(map, "name")?
+    let schema_version = take_str(map, "schema_version")?
+    let relationships = index_of(take(map, "relationships")?)?
+    Model {
+        name,
+        schema_version,
+        relationships,
+        lookups: at(map, ["lookups"]),
+        related_lookups: at(map, ["related_lookups"]),
+        filter_reach: at(map, ["filter_reach"]),
+        entities,
+        metrics,
+        parameters,
+        arena,
+    }
+}
+
+priv fn attribute_number(attrs: std.json.Value, key: str) -> f64 fails { Fail } {
+    let .Some(value) = attrs.get_view(key) else { return 0.0 }
+    if value.is_null() { return 0.0 }
+    let .Number(number) = value else { fail rejected("request_shape") }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    let found = parsed ?? std.f64.INFINITY
+    if !std.f64.is_finite(found) { fail rejected("request_shape") }
+    found
+}
+
+priv fn attribute_text(attrs: std.json.Value, key: str) -> Option<str> fails { Fail } {
+    let .Some(value) = attrs.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    .Some(string_of(value)?)
+}
+
+priv fn parse_level_columns(attrs: std.json.Value) -> Vec<LevelColumn> fails { Fail } {
+    let out: Vec<LevelColumn> = []
+    let .Some(value) = attrs.get_view("level_columns") else { return out }
+    if value.is_null() { return out }
+    let items = list_of(value)?
+    for i in 0..items.len() {
+        let pair = list_of(items[i])?
+        if pair.len() != 2 { fail rejected("request_shape") }
+        let level = string_of(pair[0])?
+        let column: Option<str> = if pair[1].is_null() { .None } else { .Some(string_of(pair[1])?) }
+        out.push(LevelColumn { level, column })
+    }
+    out
+}
+
+priv fn parse_node(map: std.json.Value, index: u64, total: u64) -> Node fails { Fail } {
+    require_object(map)?
+    let attrs = take_object(map, "a")?
+    let format = attribute_text(attrs, "format")?
+    let sort_by = attribute_text(attrs, "sort_by")?
+    let width = attribute_number(attrs, "width")?
+    let height = attribute_number(attrs, "height")?
+    let page_id = attribute_text(attrs, "page_id")? ?? ""
+    let visual_type = attribute_text(attrs, "visual_type")? ?? ""
+    let visual_id = attribute_text(attrs, "visual_id")? ?? ""
+    let projections = at(attrs, ["projections"])
+    let level_columns = parse_level_columns(attrs)?
+    let raw = take(map, "r")?.to_owned()
+    let kind = take_str(map, "k")?
+    let tag = take_str(map, "t")?
+    let name = take_str(map, "n")?
+    let id = take_str(map, "i")?
+    let kids = index_list(take(map, "c")?, total, index)?
+    Node { kind, tag, name, id, page_id, width, height, visual_type, visual_id, format, sort_by, raw, projections, level_columns, kids }
+}
+
+priv fn parse_source(map: std.json.Value) -> Source fails { Fail } {
+    let origin = take_str(map, "origin")?
+    let artifact_path = take_str(map, "artifact_path")?
+    let artifact_hash = take_str(map, "artifact_hash")?
+    Source { origin, artifact_path, artifact_hash, schema_version: take_str(map, "source_ast_schema_version")? }
+}
+
+priv fn parse_variation_levels(items: [std.json.Value]) -> Vec<VariationLevel> fails { Fail } {
+    let out: Vec<VariationLevel> = []
+    for i in 0..items.len() {
+        let parts = string_list(list_of(items[i])?)?
+        if parts.len() != 7 { fail rejected("request_shape") }
+        let entity = parts[5].clone()
+        let field = parts[6].clone()
+        parts.truncate(5)
+        out.push(VariationLevel { parts, entity, field })
+    }
+    out
+}
+
+priv fn parse_request(map: std.json.Value) -> Request fails { Fail } {
+    require_object(map)?
+    if take_str(map, "protocol")? != PROTOCOL { fail rejected("protocol_mismatch") }
+    let source = parse_source(take_object(map, "source")?)?
+    let listed = take_list(map, "nodes")?
+    let nodes: Vec<Node> = []
+    for i in 0..listed.len() { nodes.push(parse_node(listed[i], i, listed.len())?) }
+    if nodes.is_empty() { fail rejected("request_shape") }
+    let semantic_notes = string_list(take_list(map, "semantic_notes")?)?
+    let variation_levels = parse_variation_levels(take_list(map, "variation_levels")?)?
+    let fold = char_table(take_object(map, "fold")?)?
+    let lower = char_table(take_object(map, "lower")?)?
+    let escapes = char_table(take_object(map, "escapes")?)?
+    let destination = take_str(map, "destination")?
+    let origin = take_str(map, "origin")?
+    let doc_name = take_str(map, "doc_name")?
+    let model = parse_model(take_object(map, "model")?)?
+    Request { destination, origin, doc_name, source, model, semantic_notes, nodes, variation_levels, tables: Tables { fold, lower, escapes } }
+}

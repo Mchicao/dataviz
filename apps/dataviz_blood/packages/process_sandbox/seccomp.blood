@@ -1,0 +1,109 @@
+namespace dv.process_sandbox
+
+priv const NUMBER_OFFSET: u32 = 0
+priv const ARCHITECTURE_OFFSET: u32 = 4
+priv const FIRST_ARGUMENT_OFFSET: u32 = 16
+priv const FIRST_X32_CALL: u32 = 0x40000000
+priv const NAMESPACES: u32 = 0x7e020000
+priv const LOCAL_FAMILY: u32 = 1
+priv const CLONE3: u32 = 435
+
+priv const LOAD: u16 = 0x20
+priv const RETURN: u16 = 0x06
+priv const IF_EQUAL: u16 = 0x15
+priv const IF_AT_LEAST: u16 = 0x35
+priv const IF_ANY_BIT: u16 = 0x45
+
+priv const KILL_PROCESS: u32 = 0x80000000
+priv const REFUSE: u32 = 0x00050000
+priv const ALLOW: u32 = 0x7fff0000
+priv const NOT_PERMITTED: u32 = 1
+priv const NO_SUCH_CALL: u32 = 38
+priv const NO_SUCH_FAMILY: u32 = 97
+
+priv const SET_FILTER: u64 = 1
+priv const EVERY_THREAD: u64 = 1
+
+priv const X86_64_REFUSED: [u32; 48] = [
+    101, 310, 311, 440, 448, 438, 312, 321, 298, 323, 425, 165, 166, 429, 428, 430, 431, 432, 433, 442, 155, 161, 272, 308,
+    250, 248, 249, 246, 320, 175, 313, 176, 167, 168, 169, 163, 179, 443, 303, 304, 212, 135, 112, 109, 170, 171, 164, 227,
+]
+priv const AARCH64_REFUSED: [u32; 48] = [
+    117, 270, 271, 440, 448, 438, 272, 280, 241, 282, 425, 40, 39, 429, 428, 430, 431, 432, 433, 442, 41, 51, 97, 268,
+    219, 217, 218, 104, 294, 105, 273, 106, 224, 225, 142, 89, 60, 443, 264, 265, 18, 92, 157, 154, 161, 162, 170, 112,
+]
+
+priv struct Calls {
+    architecture: u32
+    has_x32: bool
+    socket: u32
+    socketpair: u32
+    clone: u32
+    seccomp: i64
+    refused: Vec<u32>
+}
+
+priv fn calls_of(cpu: std.os.CpuArch) -> Calls {
+    match cpu {
+        .X86_64 => Calls { architecture: 0xc000003e, has_x32: true, socket: 41, socketpair: 53, clone: 56, seccomp: 317, refused: [call for call in X86_64_REFUSED] },
+        .Aarch64 => Calls { architecture: 0xc00000b7, has_x32: false, socket: 198, socketpair: 199, clone: 220, seccomp: 277, refused: [call for call in AARCH64_REFUSED] },
+    }
+}
+
+@derive(Copy)
+priv struct FilterStep {
+    code: u16
+    matched: u8
+    other: u8
+    value: u32
+}
+
+priv fn load(offset: u32) -> FilterStep { FilterStep { code: LOAD, matched: 0, other: 0, value: offset } }
+
+priv fn answer(value: u32) -> FilterStep { FilterStep { code: RETURN, matched: 0, other: 0, value } }
+
+priv fn refuse(error: u32) -> FilterStep { answer(REFUSE | error) }
+
+priv fn jump(code: u16, value: u32, matched: u8, other: u8) -> FilterStep { FilterStep { code, matched, other, value } }
+
+priv fn filter_steps(calls: Calls) -> Vec<FilterStep> {
+    let steps: Vec<FilterStep> = [load(ARCHITECTURE_OFFSET), jump(IF_EQUAL, calls.architecture, 1, 0), answer(KILL_PROCESS), load(NUMBER_OFFSET)]
+    if calls.has_x32 {
+        steps.push(jump(IF_AT_LEAST, FIRST_X32_CALL, 0, 1))
+        steps.push(refuse(NO_SUCH_CALL))
+    }
+    steps.push(jump(IF_EQUAL, CLONE3, 0, 1))
+    steps.push(refuse(NO_SUCH_CALL))
+    for call in calls.refused {
+        steps.push(jump(IF_EQUAL, call, 0, 1))
+        steps.push(refuse(NOT_PERMITTED))
+    }
+    for call in [calls.socket, calls.socketpair] {
+        steps.push(jump(IF_EQUAL, call, 0, 4))
+        steps.push(load(FIRST_ARGUMENT_OFFSET))
+        steps.push(jump(IF_EQUAL, LOCAL_FAMILY, 0, 1))
+        steps.push(answer(ALLOW))
+        steps.push(refuse(NO_SUCH_FAMILY))
+    }
+    steps.push(jump(IF_EQUAL, calls.clone, 0, 3))
+    steps.push(load(FIRST_ARGUMENT_OFFSET))
+    steps.push(jump(IF_ANY_BIT, NAMESPACES, 0, 1))
+    steps.push(refuse(NOT_PERMITTED))
+    steps.push(answer(ALLOW))
+    steps
+}
+
+priv fn restrict_calls(calls: Calls) needs { Sys } fails { Unconfined } {
+    let steps = filter_steps(calls)
+    let encoded = std.bytes.Bytes.new()
+    for step in steps {
+        encoded.push_u16_le(step.code)
+        encoded.push_byte(step.matched)
+        encoded.push_byte(step.other)
+        encoded.push_u32_le(step.value)
+    }
+    let raw = std.bytes.Bytes.into_vec(move encoded)
+    let filter = FilterProgram { length: steps.len(), steps: Sys.address(mut raw, 0, 0) }
+    let applied = Sys.seccomp(calls.seccomp, SET_FILTER, EVERY_THREAD, filter, raw) catch { std.os.Errno { code } => fail failed("seccomp", code) }
+    if applied != 0 { fail Unconfined { reason: "seccomp: thread $applied was not covered" } }
+}

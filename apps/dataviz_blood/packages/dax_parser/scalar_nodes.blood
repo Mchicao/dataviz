@@ -1,0 +1,250 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const LONGEST: i64 = 2147483647
+priv const MAX_SHIFT: i64 = 100000
+
+priv fn func(name: str, move args: Vec<Node>) -> Node fails { Fail } { named("func", name, move args)? }
+
+priv fn whole_literal(node: Node) -> Option<i64> {
+    if !is_literal(node) || node.data_type != "integer" { return .None }
+    dv.dax_parser.serde.number_i64(node.value)
+}
+
+priv fn day_node(day: i64) -> Node fails { Fail } {
+    if !dv.dax_parser.dates.in_calendar(day) { fail .Unsupported }
+    literal(json_text(dv.dax_parser.dates.day_text(day)), "date")?
+}
+
+priv fn origin() -> i64 fails { Fail } {
+    let .Some(day) = dv.dax_parser.dates.day_of(1899, 12, 30) else { fail .Unsupported }
+    day
+}
+
+priv fn zero_of(kind: ScalarType) -> Option<Node> fails { Fail } {
+    match kind {
+        .Number | .Integer => .Some(number_node(0)?),
+        .Text => .Some(text_node("")?),
+        .Boolean => .Some(boolean_node(false)?),
+        .Date => .Some(day_node(origin()?)?),
+        .Blank | .Unknown => .None,
+    }
+}
+
+priv fn coalesced(move given: Node, move fallback: Node) -> Node fails { Fail } {
+    if solid(given) { return given }
+    func("coalesce", [given, fallback])?
+}
+
+priv fn solid(node: Node) -> bool {
+    match node.kind {
+        "literal" => !node.value.is_null(),
+        "modify" => match node.name {
+            "unavailable" | "rank_values" | "rank_listed" => true,
+            "total" | "largest" | "smallest" | "mean" => any_solid(node.children),
+            _ => false,
+        },
+        "func" => {
+            if node.name == "coalesce" { return any_solid(node.children) }
+            (node.name != "to_integer" || first_type(node) == .Some(ScalarType.Integer)) && every_solid(node.children)
+        }
+        "unary" => node.op == "not" || every_solid(node.children),
+        "binary" => match node.op {
+            "eq" | "ne" => true,
+            "div" => false,
+            _ => every_solid(node.children),
+        },
+        "conditional" => {
+            for i in 1..node.children.len() { if !solid(node.children[i]) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn any_solid(nodes: Vec<Node>) -> bool {
+    for node in nodes { if solid(node) { return true } }
+    false
+}
+
+priv fn unsettled(node: Node) -> bool {
+    match node.kind {
+        "func" => (node.name == "substring" || node.name == "regexp_replace") && node.children.len() > 0 && !solid(node.children[0]),
+        "conditional" => {
+            for i in 1..node.children.len() { if unsettled(node.children[i]) { return true } }
+            false
+        }
+        "modify" => node.children.len() > 0 && unsettled(node.children[0]),
+        _ => false,
+    }
+}
+
+priv fn settle(move value: Node) -> Node fails { Fail } {
+    if !unsettled(value) { return value }
+    if value.kind == "func" { return known([child(value, 0)?], move value)? }
+    if value.kind != "conditional" || value.children.len() != 3 { fail .Unsupported }
+    when(child(value, 0)?, settle(child(value, 1)?)?, settle(child(value, 2)?)?)?
+}
+
+priv fn unavailable() -> Node fails { Fail } { modified("unavailable", "", [blank()?])? }
+
+priv fn known(tested: Vec<Node>, move value: Node) -> Node fails { Fail } {
+    if tested.is_empty() { return value }
+    let missing = binary("eq", tested[0].clone(), blank()?)?
+    for i in 1..tested.len() { missing = binary("or", move missing, binary("eq", tested[i].clone(), blank()?)?)? }
+    when(move missing, unavailable()?, move value)?
+}
+
+priv fn piece(move part: Node) -> Node fails { Fail } {
+    let shown = match scalar_type(part) ?? ScalarType.Unknown {
+        .Blank | .Text => part,
+        .Integer => if whole_literal(part) is .Some(value) { text_node("$value")? } else { shown_text(move part)? },
+        _ => fail .Unsupported,
+    }
+    coalesced(move shown, text_node("")?)?
+}
+
+priv fn separated(rows: Vec<Listed>, tests: Vec<Node>, separator: str) -> Node fails { Fail } {
+    let parts: Vec<Node> = []
+    for row in rows {
+        let part = binary("concat", text_node(separator)?, row.text.clone())?
+        parts.push(if is_true(row.guard) { part } else { when(row.guard.clone(), move part, text_node("")?)? })
+    }
+    let skipped = std.text.char_count(separator).to_i64()
+    let shown = func("substring", [balanced("concat", move parts)?, number_node(skipped)?, number_node(LONGEST)?])?
+    for guard in tests { if is_true(guard) { return shown } }
+    when(balanced("or", tests.clone())?, move shown, blank()?)?
+}
+
+priv fn joined(move parts: Vec<Node>) -> Node fails { Fail } {
+    let certain = any_solid(parts)
+    let given: Vec<Node> = []
+    let shown: Vec<Node> = []
+    for part in move parts {
+        if is_blank(part) { continue }
+        shown.push(piece(part.clone())?)
+        if !certain {
+            let present = binary("ne", move part, blank()?)?
+            given.push(when(move present, number_node(1)?, blank()?)?)
+        }
+    }
+    let whole = balanced("concat", move shown)?
+    if certain { return whole }
+    known([func("coalesce", move given)?], move whole)?
+}
+
+priv fn extreme(name: str, op: str, move values: Vec<Node>) -> Node fails { Fail } {
+    if values.len() > 2 { return modified(name, "", move values)? }
+    let right = only(mut values)?
+    if values.is_empty() { return right }
+    let left = only(mut values)?
+    let alone = binary("eq", right.clone(), blank()?)?
+    let ahead = binary(op, left.clone(), right.clone())?
+    when(binary("or", move alone, move ahead)?, move left, move right)?
+}
+
+priv fn below(given: Node, limit: i64) -> Node fails { Fail } { binary("lt", given.clone(), number_node(limit)?)? }
+
+priv fn is_whole(node: Node) -> bool { is_type(node, .Integer) }
+
+priv fn rounded(move given: Node) -> Node fails { Fail } { modified("multiple_round", "", [given, number_node(1)?])? }
+
+priv fn nearest(move given: Node) -> Node fails { Fail } {
+    if is_whole(given) { return given }
+    let low = below(given, 0)?
+    let opposite = negative(rounded(negative(given.clone())?)?)?
+    when(move low, move opposite, rounded(move given)?)?
+}
+
+priv fn floored(move given: Node) -> Node fails { Fail } {
+    if is_whole(given) { return given }
+    let whole = func("to_integer", [given.clone()])?
+    let guard = binary("lt", move given, whole.clone())?
+    when(move guard, binary("sub", whole.clone(), number_node(1)?)?, move whole)?
+}
+
+priv fn shown_text(move given: Node) -> Node fails { Fail } {
+    let shown = if is_type(given, .Text) {
+        given
+    } else if is_type(given, .Integer) {
+        func("to_integer", [given])?
+    } else {
+        fail .Unsupported
+    }
+    func("to_string", [shown])?
+}
+
+priv fn length_of(given: Node) -> Node fails { Fail } {
+    coalesced(func("length", [shown_text(given.clone())?])?, number_node(0)?)?
+}
+
+priv fn cut(move given: Node, move start: Node, move count: Node) -> Node fails { Fail } {
+    let shape = if whole_literal(count).is_some() { "" } else { "counted" }
+    node("func", .Null, "unknown", "substring", "", shape, [shown_text(move given)?, start, count])?
+}
+
+priv fn least_test(count: Node, least: i64, mut wrong: Vec<Node>) fails { Fail } {
+    if whole_literal(count) is .Some(value) {
+        if value < least || value > LONGEST { fail .Unsupported }
+        return
+    }
+    if !is_whole(count) { fail .Unsupported }
+    if !solid(count) { wrong.push(binary("eq", count.clone(), blank()?)?) }
+    wrong.push(below(count, least)?)
+}
+
+priv fn unless(move wrong: Vec<Node>, move value: Node) -> Node fails { Fail } {
+    if wrong.is_empty() { return value }
+    when(balanced("or", move wrong)?, unavailable()?, move value)?
+}
+
+priv fn ending(move given: Node, count: Node) -> Node fails { Fail } {
+    let size = length_of(given)?
+    if count.children.len() == 2 && count.op == "sub" && same(count.children[0], size)
+        && dv.dax_parser.serde.number_i64(count.children[1].value) is .Some(skipped) && skipped >= 0 {
+        let shown = cut(move given, number_node(skipped)?, number_node(LONGEST)?)?
+        return when(below(size, skipped)?, unavailable()?, move shown)?
+    }
+    let start = when(
+        binary("lt", size.clone(), count.clone())?,
+        number_node(0)?,
+        binary("sub", move size, count.clone())?,
+    )?
+    let shown = cut(move given, move start, number_node(LONGEST)?)?
+    let wrong: Vec<Node> = []
+    least_test(count, 0, mut wrong)?
+    unless(move wrong, move shown)?
+}
+
+priv fn replaced(move given: Node, pattern: str, replacement: str) -> Node fails { Fail } {
+    func("regexp_replace", [given, text_node(pattern)?, text_node(replacement)?])?
+}
+
+priv fn is_date(node: Node) -> bool { is_type(node, .Date) || is_type(node, .Unknown) }
+
+priv fn dated(move given: Node) -> Node fails { Fail } {
+    if !is_date(given) { fail .Unsupported }
+    coalesced(move given, day_node(origin()?)?)?
+}
+
+priv fn moved(move given: Node, unit: str, count: i64) -> Node fails { Fail } {
+    if count > MAX_SHIFT || count < -MAX_SHIFT { fail .Unsupported }
+    func("date_add", [given, text_node(unit)?, number_node(count)?])?
+}
+
+priv fn shifted(move given: Node, unit: str, count: i64) -> Node fails { Fail } {
+    if !is_date(given) { fail .Unsupported }
+    let result = moved(given.clone(), unit, count)?
+    if solid(given) { return result }
+    let months: i64 = if unit == "days" { 0 } else { count }
+    let days: i64 = if unit == "days" { count } else { 0 }
+    let .Some(empty) = dv.dax_parser.dates.moved(origin()?, months, days) else { fail .Unsupported }
+    when(binary("eq", move given, blank()?)?, day_node(empty)?, move result)?
+}
+
+priv fn start_of(move given: Node, unit: str) -> Node fails { Fail } { func("date_trunc", [given, text_node(unit)?])? }
+
+priv fn month_end(move given: Node, months: i64) -> Node fails { Fail } {
+    if months >= MAX_SHIFT { fail .Unsupported }
+    let next = moved(start_of(move given, "month")?, "months", months + 1)?
+    moved(move next, "days", -1)?
+}

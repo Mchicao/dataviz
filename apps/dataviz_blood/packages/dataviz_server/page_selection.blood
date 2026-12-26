@@ -1,0 +1,188 @@
+namespace dv.dataviz_server
+
+pub struct SourceCompilation {
+    pub semantic_model: std.json.Value
+    pub capability_report: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub render_plan: std.json.Value
+}
+
+priv struct Selection {
+    pages: Vec<str>
+    visuals: Vec<str>
+}
+
+pub fn invalid_migration_input(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 422, "INVALID_MIGRATION_INPUT") }
+
+priv fn page_key(name: str) -> str { dv.pycompat.strip(dv.pycompat.casefold(name)) }
+
+pub fn requested_keys(pages: Vec<str>) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if pages.is_empty() { fail invalid_migration_input("Page selection requires at least one page name.") }
+    let keys: Vec<str> = []
+    for page in pages {
+        let key = page_key(page)
+        if key.is_empty() { fail invalid_migration_input("Page names must not be blank.") }
+        if !keys.contains(key) { keys.push(key) }
+    }
+    keys
+}
+
+priv fn text(value: std.json.Value, key: str) -> str { dv.service_http.text_of(value, key) }
+
+priv fn list_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if value.get_view(key) is .Some(found) { list_of(found) } else { [] }
+}
+
+priv fn replaced(value: std.json.Value, key: str, move content: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = dv.service_http.Record.new()
+    let found = false
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            found = true
+            out.put(key, content.clone())
+        } else {
+            out.put(keys.get(i), values.get(i).clone())
+        }
+    }
+    if !found { out.put(key, move content) }
+    out.finish()
+}
+
+priv fn filtered(value: std.json.Value, key: str, keep: (std.json.Value) -> Option<std.json.Value>) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return value.clone() }
+    if !found.is_array() { return value.clone() }
+    let out: Vec<std.json.Value> = []
+    for entry in list_of(found) {
+        if keep(entry) is .Some(kept) { out.push(kept.clone()) }
+    }
+    replaced(value, key, dv.service_http.list_value(move out))
+}
+
+priv fn kept(entry: std.json.Value, holds: bool) -> Option<std.json.Value> { if holds { .Some(entry.clone()) } else { .None } }
+
+priv fn story_of(name: str) -> Option<str> {
+    let parts = name.split("::point_")
+    if parts.len() < 2 { return .None }
+    let last = parts[parts.len() - 1].len() + "::point_".len()
+    .Some(name[0..name.len() - last].clone())
+}
+
+priv fn page_matches(page: std.json.Value, keys: Vec<str>) -> bool {
+    let name = text(page, "name")
+    if keys.contains(page_key(name)) || keys.contains(page_key(text(page, "display_name"))) { return true }
+    story_of(name) is .Some(story) && keys.contains(page_key(story))
+}
+
+priv fn no_page_found(requested: Vec<str>, pages: Vec<std.json.Value>) -> dv.service_core.ServiceError {
+    let wanted = [dv.pycompat.strip(name) for name in requested]
+    let available = [text(page, "name") for page in pages]
+    let listed = if available.is_empty() { "(none)" } else { std.text.join(available, ", ") }
+    invalid_migration_input("None of the requested pages exist in the workbook: ${std.text.join(wanted, ", ")}. Available pages: $listed.")
+}
+
+priv fn Selection.resolve(compilation: SourceCompilation, keys: Vec<str>, requested: Vec<str>) -> Selection fails { dv.service_core.ServiceError } {
+    let all_pages = items(compilation.presentation_ir, "pages")
+    let pages: Vec<str> = []
+    let visuals: Vec<str> = []
+    for page in all_pages {
+        if !page_matches(page, keys) { continue }
+        pages.push(text(page, "page_id"))
+        for visual in items(page, "visuals") { visuals.push(text(visual, "visual_id")) }
+    }
+    if pages.is_empty() { fail no_page_found(requested, all_pages) }
+    for visual in items(compilation.render_plan, "visuals") {
+        if pages.contains(text(visual, "page")) { visuals.push(text(visual, "name")) }
+    }
+    Selection { pages, visuals }
+}
+
+priv fn Selection.has_visual(selection: Selection, id: str) -> bool { selection.visuals.contains(id) }
+
+priv fn Selection.is_dangling(selection: Selection, value: std.json.Value, key: str) -> bool {
+    let page = text(value, key)
+    !page.is_empty() && !selection.pages.contains(page)
+}
+
+priv fn Selection.with_targets(selection: Selection, rule: std.json.Value) -> Option<std.json.Value> {
+    let targets = items(rule, "target_visual_ids")
+    if targets.is_empty() { return .Some(rule.clone()) }
+    let left: Vec<std.json.Value> = []
+    for target in targets {
+        if target.as_str() is .Some(id) && selection.has_visual(id) { left.push(target.clone()) }
+    }
+    if left.is_empty() { return .None }
+    .Some(replaced(rule, "target_visual_ids", dv.service_http.list_value(move left)))
+}
+
+priv fn Selection.without_dangling(selection: Selection, entry: std.json.Value, visual_key: str, page_key: str) -> Option<std.json.Value> {
+    if !selection.has_visual(text(entry, visual_key)) { return .None }
+    if selection.is_dangling(entry, page_key) { return .Some(replaced(entry, page_key, .Null)) }
+    .Some(entry.clone())
+}
+
+priv fn Selection.interaction_page(selection: Selection, page: std.json.Value) -> std.json.Value {
+    let chosen = filtered(page, "selections", { entry => kept(entry, selection.has_visual(text(entry, "source_visual_id"))) })
+    let narrowed = filtered(chosen, "filters", { entry => selection.with_targets(entry) })
+    let crossed = filtered(narrowed, "cross_filters", { entry =>
+        if selection.has_visual(text(entry, "source_visual_id")) { selection.with_targets(entry) } else { .None }
+    })
+    let drilled = filtered(crossed, "drills", { entry => selection.without_dangling(entry, "target_visual_id", "drill_through_page_id") })
+    let tipped = filtered(drilled, "tooltips", { entry => selection.without_dangling(entry, "source_visual_id", "target_page_id") })
+    filtered(tipped, "navigations", { entry =>
+        let trigger = text(entry, "trigger_source_id")
+        kept(entry, (trigger.is_empty() || selection.has_visual(trigger)) && !selection.is_dangling(entry, "target_page_id"))
+    })
+}
+
+priv fn Selection.interactions(selection: Selection, interaction: std.json.Value) -> std.json.Value {
+    let global = filtered(interaction, "global_filters", { entry => selection.with_targets(entry) })
+    filtered(global, "pages", { page =>
+        if selection.pages.contains(text(page, "page_id")) { .Some(selection.interaction_page(page)) } else { .None }
+    })
+}
+
+priv fn Selection.plan(selection: Selection, plan: std.json.Value) -> std.json.Value {
+    let visuals = filtered(plan, "visuals", { entry => kept(entry, selection.has_visual(text(entry, "name"))) })
+    let linked = filtered(visuals, "interactions", { entry =>
+        let target = text(entry, "target")
+        kept(entry, selection.has_visual(text(entry, "source")) && (selection.has_visual(target) || selection.pages.contains(target)))
+    })
+    let .Some(metadata) = linked.get_view("metadata") else { return linked.clone() }
+    let contracts = filtered(metadata, "navigation_contracts", { entry => kept(entry, selection.pages.contains(text(entry, "page_id"))) })
+    replaced(linked, "metadata", contracts)
+}
+
+priv fn Selection.keeps_scope(selection: Selection, entry: std.json.Value) -> bool {
+    let .Some(name) = entry.as_str() else { return true }
+    !name.starts_with("visual:") || selection.has_visual(name["visual:".len()..].clone())
+}
+
+priv fn Selection.scoped(selection: Selection, entry: std.json.Value) -> Option<std.json.Value> {
+    let scopes = items(entry, "applies_to")
+    if scopes.is_empty() { return .Some(entry.clone()) }
+    let left: Vec<std.json.Value> = []
+    for applied in scopes {
+        if selection.keeps_scope(applied) { left.push(applied.clone()) }
+    }
+    if left.is_empty() { return .None }
+    .Some(replaced(entry, "applies_to", dv.service_http.list_value(move left)))
+}
+
+pub fn filter_compilation(mut compilation: SourceCompilation, pages: Vec<str>) fails { dv.service_core.ServiceError } {
+    let keys = requested_keys(pages)?
+    let selection = Selection.resolve(compilation, keys, pages)?
+    compilation.presentation_ir = filtered(compilation.presentation_ir, "pages", { page => kept(page, page_matches(page, keys)) })
+    compilation.interaction_ir = selection.interactions(compilation.interaction_ir)
+    compilation.render_plan = selection.plan(compilation.render_plan)
+    compilation.semantic_model = filtered(compilation.semantic_model, "filters", { entry => selection.scoped(entry) })
+}

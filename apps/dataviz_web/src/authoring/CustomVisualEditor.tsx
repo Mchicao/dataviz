@@ -19,6 +19,7 @@ import type {
   CustomVisualSpec,
   Side,
 } from '../visuals/custom/spec';
+import { tr } from '../uiText';
 
 type CustomVisualEditorProps = Pick<InspectorPanelProps, 'model' | 'onUpdateVisual'> & {
   selected: VisualLayoutSpec;
@@ -28,7 +29,7 @@ type LayerDraft = Record<string, unknown>;
 type AxisFormat = NonNullable<CustomAxis['format']>;
 type PaletteKind = NonNullable<CustomVisualSpec['palette']>;
 
-const ALL_MARKS: readonly CustomLayerMark[] = ['bar', 'line', 'area', 'point', 'text', 'rect', 'rule'];
+const ALL_MARKS: readonly CustomLayerMark[] = ['bar', 'line', 'area', 'point', 'text', 'rect', 'rule', 'arc'];
 const PALETTES: readonly PaletteKind[] = ['categorical', 'sequential', 'diverging'];
 const AXIS_FORMATS: readonly AxisFormat[] = ['number', 'currency', 'percent', 'compact'];
 const POSITIONS = ['group', 'stack', 'overlay'] as const;
@@ -68,8 +69,7 @@ function ensureRoleBindings(
   dataRoles: Record<string, string>,
   model: SemanticModel,
 ): Record<string, string> {
-  const bound = new Set(boundCanonicalRoles(dataRoles));
-  const needed = uniqueRolesForSpec(spec).filter((role) => !bound.has(role));
+  const needed = uniqueRolesForSpec(spec).filter((role) => !dataRoles[role]);
   if (needed.length === 0) {return dataRoles;}
   const next = { ...dataRoles };
   const fields = model.entities.flatMap((e) => e.fields);
@@ -80,7 +80,13 @@ function ensureRoleBindings(
   const numericRef = firstMetric ? `measure:${firstMetric}` : firstNum ? `field:${firstNum}` : undefined;
   const catRef = firstCat ? `field:${firstCat}` : numericRef;
   for (const role of needed) {
-    const ref = MEASURE_ROLES.has(role) ? numericRef ?? catRef : catRef;
+    if (role === 'x_axis' && next.category) {
+      next.x_axis = next.category;
+      delete next.category;
+      continue;
+    }
+    const numeric = MEASURE_ROLES.has(role) || spec.layers.some((layer) => layer.mark === 'arc' && layer.theta_role === role);
+    const ref = numeric ? numericRef ?? catRef : catRef;
     if (ref) {next[role] = ref;}
   }
   return next;
@@ -92,7 +98,7 @@ function normalizeDraftSpec(selected: VisualLayoutSpec): Record<string, unknown>
     return {
       ...existing,
       schema_version: CUSTOM_VISUAL_SPEC_SCHEMA_VERSION_V2,
-      layers: existing.layers.map((layer) => ({ axis: 'left', ...layer })),
+      layers: existing.layers.map((layer) => layer.mark === 'arc' ? layer : { axis: 'left', ...layer }),
     };
   }
   const { x, y } = defaultRolesFor(selected.data_roles);
@@ -116,8 +122,15 @@ function convertLayerMark(
   nextMark: CustomLayerMark,
   defaults: { x: CanonicalLayerRole; y: CanonicalLayerRole },
 ): LayerDraft {
-  const base: LayerDraft = { axis: layer.axis === 'right' ? 'right' : 'left', mark: nextMark };
+  const base: LayerDraft = { mark: nextMark };
   if (typeof layer.color === 'string') {base.color = layer.color;}
+  if (nextMark === 'arc') {
+    for (const key of ['label_role', 'tooltip_role']) {
+      if (typeof layer[key] === 'string') {base[key] = layer[key];}
+    }
+    return { ...base, theta_role: layer.y_role ?? defaults.y, color_role: layer.color_role ?? layer.x_role ?? defaults.x };
+  }
+  base.axis = layer.axis === 'right' ? 'right' : 'left';
   if (nextMark === 'rule') {
     return { ...base, value: typeof layer.value === 'number' && Number.isFinite(layer.value) ? layer.value : 0 };
   }
@@ -126,8 +139,8 @@ function convertLayerMark(
     const yMax = typeof layer.y_max === 'number' && Number.isFinite(layer.y_max) ? Math.max(yMin, layer.y_max) : yMin + 100;
     return { ...base, y_min: yMin, y_max: yMax };
   }
-  const xRole = typeof layer.x_role === 'string' ? layer.x_role : defaults.x;
-  const yRole = typeof layer.y_role === 'string' ? layer.y_role : defaults.y;
+  const xRole = layer.mark === 'arc' ? layer.color_role : layer.x_role ?? defaults.x;
+  const yRole = layer.theta_role ?? layer.y_role ?? defaults.y;
   const next: LayerDraft = { ...base, x_role: xRole, y_role: yRole };
   for (const ch of ['series_role', 'color_role', 'tooltip_role', 'size_role', 'label_role'] as const) {
     if (typeof layer[ch] === 'string') {next[ch] = layer[ch];}
@@ -180,13 +193,14 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
 
   const defaults = defaultRolesFor(selected.data_roles);
   const layers = Array.isArray(draft.layers) ? (draft.layers as LayerDraft[]) : [];
+  const polar = layers[0]?.mark === 'arc';
 
   let parsed: CustomVisualSpec | null = null;
   let liveError = error;
   try {
     parsed = parseCustomVisualSpec(cleanSpecCandidate(draft));
   } catch (error_: unknown) {
-    liveError = error_ instanceof Error ? error_.message : 'Especificación inválida';
+    liveError = error_ instanceof Error ? error_.message : tr('Especificación inválida', 'Invalid specification');
   }
   const cost = parsed ? estimateStructuralCost(parsed) : null;
   const selectableRoles = parsed ? uniqueRolesForSpec(parsed) : [];
@@ -212,7 +226,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
     } catch (error_: unknown) {
       setState({
         draft: cleaned,
-        error: error_ instanceof Error ? error_.message : 'Especificación inválida',
+        error: error_ instanceof Error ? error_.message : tr('Especificación inválida', 'Invalid specification'),
         key: specKey,
       });
     }
@@ -228,13 +242,22 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
     }, message);
   };
 
+  const changeMark = (index: number, mark: CustomLayerMark) => {
+    const convert = (layer: LayerDraft) => convertLayerMark(layer, mark, defaults);
+    if ((mark === 'arc') !== polar && layers.length > 1) {
+      commitDraft((prev) => ({ ...prev, layers: layers.map(convert) }), tr('Cambiar marca de todas las capas', 'Change mark of all layers'));
+    } else {
+      patchLayer(index, convert, tr(`Cambiar marca de capa ${index + 1}`, `Change mark of layer ${index + 1}`));
+    }
+  };
+
   const addLayer = () => {
     if (layers.length >= CUSTOM_MAX_LAYERS) {return;}
     commitDraft((prev) => {
       const prevLayers = Array.isArray(prev.layers) ? (prev.layers as LayerDraft[]) : [];
-      const added: LayerDraft = { axis: 'left', mark: 'line', x_role: defaults.x, y_role: defaults.y };
+      const added = convertLayerMark({}, polar ? 'arc' : 'line', defaults);
       return { ...prev, layers: [...prevLayers, added] };
-    }, 'Agregar capa de visual personalizado');
+    }, tr('Agregar capa de visual personalizado', 'Add custom visual layer'));
   };
 
   const removeLayer = (index: number) => {
@@ -242,7 +265,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
     commitDraft((prev) => {
       const prevLayers = Array.isArray(prev.layers) ? (prev.layers as LayerDraft[]) : [];
       return { ...prev, layers: prevLayers.filter((_, i) => i !== index) };
-    }, 'Eliminar capa de visual personalizado');
+    }, tr('Eliminar capa de visual personalizado', 'Delete custom visual layer'));
   };
 
   const moveLayer = (index: number, delta: -1 | 1) => {
@@ -253,7 +276,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
       const [moved] = prevLayers.splice(index, 1);
       prevLayers.splice(target, 0, moved);
       return { ...prev, layers: prevLayers };
-    }, 'Reordenar capas de visual personalizado');
+    }, tr('Reordenar capas de visual personalizado', 'Reorder custom visual layers'));
   };
 
   const patchAxisFormat = (side: Side, format: string) => {
@@ -263,7 +286,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
       const nextSide: CustomAxis = { ...prevSide };
       if (format) {nextSide.format = format as AxisFormat;} else {delete nextSide.format;}
       return { ...prev, axes: { ...prevAxes, [side]: nextSide } };
-    }, `Cambiar formato de eje ${side === 'left' ? 'izquierdo' : 'derecho'}`);
+    }, tr(`Cambiar formato de eje ${side === 'left' ? 'izquierdo' : 'derecho'}`, `Change ${side} axis format`));
   };
 
   const axesDraft = (draft.axes && typeof draft.axes === 'object' ? draft.axes : {}) as Partial<Record<Side, CustomAxis>>;
@@ -272,49 +295,49 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
     : '') ?? '';
 
   return (
-    <section className="dv-property-section" aria-label="Editor de capas personalizado">
+    <section className="dv-property-section" aria-label={tr('Editor de capas personalizado', 'Custom layer editor')}>
       <div className="dv-section-heading">
-        <h2>Capas personalizadas (v2)</h2>
+        <h2>{tr('Capas personalizadas (v2)', 'Custom layers (v2)')}</h2>
         <span>{`${layers.length}/${CUSTOM_MAX_LAYERS}`}</span>
       </div>
 
       <div className="dv-property-grid">
         <label>
-          Máx. puntos
+          {tr('Máx. puntos', 'Max. points')}
           <input
-            aria-label="Máximo de puntos"
+            aria-label={tr('Máximo de puntos', 'Maximum points')}
             max={CUSTOM_MAX_DATA_POINTS}
             min={1}
             onChange={(e) => commitDraft(
               (prev) => ({ ...prev, max_data_points: Number(e.currentTarget.value) }),
-              'Cambiar máximo de puntos',
+              tr('Cambiar máximo de puntos', 'Change maximum points'),
             )}
             type="number"
             value={typeof draft.max_data_points === 'number' && Number.isFinite(draft.max_data_points) ? draft.max_data_points : ''}
           />
         </label>
         <label>
-          Paleta
+          {tr('Paleta', 'Palette')}
           <select
-            aria-label="Paleta de colores"
+            aria-label={tr('Paleta de colores', 'Color palette')}
             onChange={(e) => commitDraft((prev) => {
               const next = { ...prev };
               if (e.currentTarget.value) {next.palette = e.currentTarget.value;} else {delete next.palette;}
               return next;
-            }, 'Cambiar paleta')}
+            }, tr('Cambiar paleta', 'Change palette'))}
             value={typeof draft.palette === 'string' ? draft.palette : ''}
           >
-            <option value="">Predeterminada</option>
+            <option value="">{tr('Predeterminada', 'Default')}</option>
             {PALETTES.map((p) => <option key={p} value={p}>{p}</option>)}
           </select>
         </label>
       </div>
 
-      <div className="dv-property-grid">
+      {!polar && <div className="dv-property-grid">
         <label>
-          Eje izquierdo
+          {tr('Eje izquierdo', 'Left axis')}
           <select
-            aria-label="Formato eje izquierdo"
+            aria-label={tr('Formato eje izquierdo', 'Left axis format')}
             onChange={(e) => patchAxisFormat('left', e.currentTarget.value)}
             value={axesDraft.left?.format ?? ''}
           >
@@ -323,9 +346,9 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
           </select>
         </label>
         <label>
-          Eje derecho
+          {tr('Eje derecho', 'Right axis')}
           <select
-            aria-label="Formato eje derecho"
+            aria-label={tr('Formato eje derecho', 'Right axis format')}
             onChange={(e) => patchAxisFormat('right', e.currentTarget.value)}
             value={axesDraft.right?.format ?? ''}
           >
@@ -333,20 +356,20 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
             {AXIS_FORMATS.map((f) => <option key={f} value={f}>{f}</option>)}
           </select>
         </label>
-      </div>
+      </div>}
 
       <label>
-        Rol de selección
+        {tr('Rol de selección', 'Selection role')}
         <select
-          aria-label="Rol de selección"
+          aria-label={tr('Rol de selección', 'Selection role')}
           onChange={(e) => commitDraft((prev) => {
             const next = { ...prev };
             if (e.currentTarget.value) {next.selection = { role: e.currentTarget.value };} else {delete next.selection;}
             return next;
-          }, 'Cambiar rol de selección')}
+          }, tr('Cambiar rol de selección', 'Change selection role'))}
           value={selectionRole}
         >
-          <option value="">Sin selección</option>
+          <option value="">{tr('Sin selección', 'No selection')}</option>
           {selectableRoles.map((role) => <option key={role} value={role}>{role}</option>)}
         </select>
       </label>
@@ -355,7 +378,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
 
       {cost && (
         <div
-          aria-label="Estimación de costo"
+          aria-label={tr('Estimación de costo', 'Cost estimate')}
           data-cost-over-budget={!cost.within_render_budget || !cost.within_query_budget ? 'true' : 'false'}
           style={{
             background: !cost.within_render_budget || !cost.within_query_budget ? '#fff5f5' : '#f4f7fa',
@@ -367,7 +390,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
             padding: '6px 8px',
           }}
         >
-          {`Render: ${cost.render_units} / ${CUSTOM_RENDER_BUDGET_UNITS} · Celdas: ${cost.query_cells} / ${CUSTOM_QUERY_CELL_BUDGET}`}
+          {tr(`Render: ${cost.render_units} / ${CUSTOM_RENDER_BUDGET_UNITS} · Celdas: ${cost.query_cells} / ${CUSTOM_QUERY_CELL_BUDGET}`, `Render: ${cost.render_units} / ${CUSTOM_RENDER_BUDGET_UNITS} · Cells: ${cost.query_cells} / ${CUSTOM_QUERY_CELL_BUDGET}`)}
         </div>
       )}
 
@@ -379,16 +402,32 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
           const hasColor = typeof layer.color === 'string' && /^#[0-9a-f]{6}$/i.test(layer.color);
           const showPosition = mark === 'bar' || mark === 'area';
           const showPoints = mark === 'line' || mark === 'area';
+          const roleSelect = (key: string, label: string, fallback?: CanonicalLayerRole) => (
+            <label style={{ minWidth: 0 }}>
+              {label}
+              <select
+                aria-label={tr(`${label} capa ${index + 1}`, `${label} layer ${index + 1}`)}
+                onChange={(e) => patchLayer(index, (prev) => {
+                  if (e.currentTarget.value) {prev[key] = e.currentTarget.value;} else {delete prev[key];}
+                  return prev;
+                }, tr(`Cambiar ${label.toLowerCase()} de capa ${index + 1}`, `Change ${label.toLowerCase()} of layer ${index + 1}`))}
+                value={typeof layer[key] === 'string' ? layer[key] : fallback ?? ''}
+              >
+                {!fallback && <option value="">{tr('Ninguno', 'None')}</option>}
+                {CANONICAL_LAYER_ROLES.map((role) => <option key={role} value={role}>{role}</option>)}
+              </select>
+            </label>
+          );
           return (
             <fieldset
               key={index}
               style={{ border: '1px solid #d4dde5', borderRadius: 6, margin: 0, padding: '8px' }}
             >
               <div style={{ alignItems: 'center', display: 'flex', gap: 4, justifyContent: 'space-between', marginBottom: 6 }}>
-                <strong style={{ fontSize: 11 }}>{`Capa ${index + 1}`}</strong>
+                <strong style={{ fontSize: 11 }}>{tr(`Capa ${index + 1}`, `Layer ${index + 1}`)}</strong>
                 <div style={{ display: 'flex', gap: 3 }}>
                   <button
-                    aria-label={`Subir capa ${index + 1}`}
+                    aria-label={tr(`Subir capa ${index + 1}`, `Move layer ${index + 1} up`)}
                     disabled={index === 0}
                     onClick={() => moveLayer(index, -1)}
                     type="button"
@@ -396,7 +435,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
                     ↑
                   </button>
                   <button
-                    aria-label={`Bajar capa ${index + 1}`}
+                    aria-label={tr(`Bajar capa ${index + 1}`, `Move layer ${index + 1} down`)}
                     disabled={index === layers.length - 1}
                     onClick={() => moveLayer(index, 1)}
                     type="button"
@@ -404,7 +443,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
                     ↓
                   </button>
                   <button
-                    aria-label={`Eliminar capa ${index + 1}`}
+                    aria-label={tr(`Eliminar capa ${index + 1}`, `Delete layer ${index + 1}`)}
                     disabled={layers.length <= 1}
                     onClick={() => removeLayer(index)}
                     type="button"
@@ -415,46 +454,66 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
               </div>
 
               <div className="dv-property-grid">
-                <label>
-                  Marca
+                <label style={{ minWidth: 0 }}>
+                  {tr('Marca', 'Mark')}
                   <select
-                    aria-label={`Marca capa ${index + 1}`}
-                    onChange={(e) => patchLayer(
-                      index,
-                      (prev) => convertLayerMark(prev, e.currentTarget.value as CustomLayerMark, defaults),
-                      `Cambiar marca de capa ${index + 1}`,
-                    )}
+                    aria-label={tr(`Marca capa ${index + 1}`, `Mark layer ${index + 1}`)}
+                    onChange={(e) => changeMark(index, e.currentTarget.value as CustomLayerMark)}
                     value={mark}
                   >
-                    {ALL_MARKS.map((m) => <option key={m} value={m}>{m}</option>)}
+                    {ALL_MARKS.map((m) => <option key={m} value={m}>
+                      {m}{layers.length > 1 && (m === 'arc') !== polar ? tr(' (todas las capas)', ' (all layers)') : ''}
+                    </option>)}
                   </select>
                 </label>
-                <label>
-                  Eje
+                {polar ? <label style={{ minWidth: 0 }}>
+                  {tr('Radio interior', 'Inner radius')}
+                  <input
+                    aria-label={tr(`Radio interior capa ${index + 1}`, `Inner radius layer ${index + 1}`)}
+                    max={0.9}
+                    min={0}
+                    onChange={(e) => patchLayer(index, (prev) => {
+                      if (e.currentTarget.value) {prev.inner_radius = e.currentTarget.valueAsNumber;} else {delete prev.inner_radius;}
+                      return prev;
+                    }, tr(`Cambiar radio interior de capa ${index + 1}`, `Change inner radius of layer ${index + 1}`))}
+                    placeholder="0"
+                    step="any"
+                    type="number"
+                    value={typeof layer.inner_radius === 'number' ? layer.inner_radius : ''}
+                  />
+                </label> : <label>
+                  {tr('Eje', 'Axis')}
                   <select
-                    aria-label={`Eje capa ${index + 1}`}
+                    aria-label={tr(`Eje capa ${index + 1}`, `Axis layer ${index + 1}`)}
                     onChange={(e) => patchLayer(
                       index,
                       (prev) => ({ ...prev, axis: e.currentTarget.value }),
-                      `Cambiar eje de capa ${index + 1}`,
+                      tr(`Cambiar eje de capa ${index + 1}`, `Change axis of layer ${index + 1}`),
                     )}
                     value={layer.axis === 'right' ? 'right' : 'left'}
                   >
                     <option value="left">left</option>
                     <option value="right">right</option>
                   </select>
-                </label>
+                </label>}
               </div>
 
-              {constRule ? (
+              {polar ? (
+                <div className="dv-property-grid">
+                  {roleSelect('theta_role', tr('Rol angular', 'Angle role'), defaults.y)}
+                  {roleSelect('color_role', tr('Rol de color', 'Color role'), defaults.x)}
+                  {roleSelect('label_role', tr('Rol de etiqueta', 'Label role'))}
+                  {roleSelect('tooltip_role', tr('Rol de tooltip', 'Tooltip role'))}
+                </div>
+              ) : constRule ? (
                 <label>
-                  Valor constante
+                  {tr('Valor constante', 'Constant value')}
                   <input
-                    aria-label={`Valor constante capa ${index + 1}`}
+                    aria-label={tr(`Valor constante capa ${index + 1}`, `Constant value layer ${index + 1}`)}
                     onChange={(e) => patchLayer(
                       index,
                       (prev) => ({ ...prev, value: Number(e.currentTarget.value) }),
-                      `Cambiar valor de capa ${index + 1}`,
+                      tr(`Cambiar valor de capa ${index + 1}`, `Change value of layer ${index + 1}`),
                     )}
                     type="number"
                     value={typeof layer.value === 'number' && Number.isFinite(layer.value) ? layer.value : ''}
@@ -463,26 +522,26 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
               ) : constRect ? (
                 <div className="dv-property-grid">
                   <label>
-                    Y mín
+                    {tr('Y mín', 'Y min')}
                     <input
-                      aria-label={`Y mínimo capa ${index + 1}`}
+                      aria-label={tr(`Y mínimo capa ${index + 1}`, `Y minimum layer ${index + 1}`)}
                       onChange={(e) => patchLayer(
                         index,
                         (prev) => ({ ...prev, y_min: Number(e.currentTarget.value) }),
-                        `Cambiar y_min de capa ${index + 1}`,
+                        tr(`Cambiar y_min de capa ${index + 1}`, `Change y_min of layer ${index + 1}`),
                       )}
                       type="number"
                       value={typeof layer.y_min === 'number' && Number.isFinite(layer.y_min) ? layer.y_min : ''}
                     />
                   </label>
                   <label>
-                    Y máx
+                    {tr('Y máx', 'Y max')}
                     <input
-                      aria-label={`Y máximo capa ${index + 1}`}
+                      aria-label={tr(`Y máximo capa ${index + 1}`, `Y maximum layer ${index + 1}`)}
                       onChange={(e) => patchLayer(
                         index,
                         (prev) => ({ ...prev, y_max: Number(e.currentTarget.value) }),
-                        `Cambiar y_max de capa ${index + 1}`,
+                        tr(`Cambiar y_max de capa ${index + 1}`, `Change y_max of layer ${index + 1}`),
                       )}
                       type="number"
                       value={typeof layer.y_max === 'number' && Number.isFinite(layer.y_max) ? layer.y_max : ''}
@@ -491,52 +550,24 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
                 </div>
               ) : (
                 <div className="dv-property-grid">
-                  {mark !== 'rule' && (
-                    <label>
-                      Rol X
-                      <select
-                        aria-label={`Rol X capa ${index + 1}`}
-                        onChange={(e) => patchLayer(
-                          index,
-                          (prev) => ({ ...prev, x_role: e.currentTarget.value }),
-                          `Cambiar rol X de capa ${index + 1}`,
-                        )}
-                        value={typeof layer.x_role === 'string' ? layer.x_role : defaults.x}
-                      >
-                        {CANONICAL_LAYER_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
-                      </select>
-                    </label>
-                  )}
-                  <label>
-                    Rol Y
-                    <select
-                      aria-label={`Rol Y capa ${index + 1}`}
-                      onChange={(e) => patchLayer(
-                        index,
-                        (prev) => ({ ...prev, y_role: e.currentTarget.value }),
-                        `Cambiar rol Y de capa ${index + 1}`,
-                      )}
-                      value={typeof layer.y_role === 'string' ? layer.y_role : defaults.y}
-                    >
-                      {CANONICAL_LAYER_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
-                    </select>
-                  </label>
+                  {mark !== 'rule' && roleSelect('x_role', tr('Rol X', 'X role'), defaults.x)}
+                  {roleSelect('y_role', tr('Rol Y', 'Y role'), defaults.y)}
                 </div>
               )}
 
               {showPosition && (
                 <label>
-                  Posición
+                  {tr('Posición', 'Position')}
                   <select
-                    aria-label={`Posición capa ${index + 1}`}
+                    aria-label={tr(`Posición capa ${index + 1}`, `Position layer ${index + 1}`)}
                     onChange={(e) => patchLayer(index, (prev) => {
                       const next = { ...prev };
                       if (e.currentTarget.value) {next.position = e.currentTarget.value;} else {delete next.position;}
                       return next;
-                    }, `Cambiar posición de capa ${index + 1}`)}
+                    }, tr(`Cambiar posición de capa ${index + 1}`, `Change position of layer ${index + 1}`))}
                     value={typeof layer.position === 'string' ? layer.position : ''}
                   >
-                    <option value="">Predeterminada</option>
+                    <option value="">{tr('Predeterminada', 'Default')}</option>
                     {POSITIONS.map((p) => <option key={p} value={p}>{p}</option>)}
                   </select>
                 </label>
@@ -546,11 +577,11 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
                 <label style={{ alignItems: 'center', display: 'flex', gap: 6, margin: 0 }}>
                   Color
                   <input
-                    aria-label={`Color capa ${index + 1}`}
+                    aria-label={tr(`Color capa ${index + 1}`, `Color layer ${index + 1}`)}
                     onChange={(e) => patchLayer(
                       index,
                       (prev) => ({ ...prev, color: e.currentTarget.value }),
-                      `Cambiar color de capa ${index + 1}`,
+                      tr(`Cambiar color de capa ${index + 1}`, `Change color of layer ${index + 1}`),
                     )}
                     type="color"
                     value={hasColor ? (layer.color as string) : '#4e79a7'}
@@ -558,12 +589,12 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
                 </label>
                 {hasColor && (
                   <button
-                    aria-label={`Restablecer color capa ${index + 1}`}
+                    aria-label={tr(`Restablecer color capa ${index + 1}`, `Reset color layer ${index + 1}`)}
                     onClick={() => patchLayer(index, (prev) => {
                       const next = { ...prev };
                       delete next.color;
                       return next;
-                    }, `Restablecer color de capa ${index + 1}`)}
+                    }, tr(`Restablecer color de capa ${index + 1}`, `Reset color of layer ${index + 1}`))}
                     type="button"
                   >
                     Auto
@@ -574,16 +605,16 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
               {showPoints && (
                 <label className="dv-check-row">
                   <input
-                    aria-label={`Mostrar puntos capa ${index + 1}`}
+                    aria-label={tr(`Mostrar puntos capa ${index + 1}`, `Show points layer ${index + 1}`)}
                     checked={layer.show_points === true}
                     onChange={(e) => patchLayer(
                       index,
                       (prev) => ({ ...prev, show_points: e.currentTarget.checked }),
-                      `Cambiar puntos de capa ${index + 1}`,
+                      tr(`Cambiar puntos de capa ${index + 1}`, `Change points of layer ${index + 1}`),
                     )}
                     type="checkbox"
                   />
-                  Mostrar puntos
+                  {tr('Mostrar puntos', 'Show points')}
                 </label>
               )}
             </fieldset>
@@ -598,7 +629,7 @@ export default function CustomVisualEditor({ model, onUpdateVisual, selected }: 
         style={{ marginTop: 8, width: '100%' }}
         type="button"
       >
-        Agregar capa
+        {tr('Agregar capa', 'Add layer')}
       </button>
     </section>
   );

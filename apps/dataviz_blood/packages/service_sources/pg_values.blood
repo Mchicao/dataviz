@@ -1,0 +1,262 @@
+namespace dv.service_sources
+
+priv const BOOL_OID: u32 = 16
+priv const NAME_OID: u32 = 19
+priv const INT8_OID: u32 = 20
+priv const INT2_OID: u32 = 21
+priv const INT4_OID: u32 = 23
+priv const TEXT_OID: u32 = 25
+priv const JSON_OID: u32 = 114
+priv const FLOAT4_OID: u32 = 700
+priv const FLOAT8_OID: u32 = 701
+priv const UNKNOWN_OID: u32 = 705
+priv const BPCHAR_OID: u32 = 1042
+priv const VARCHAR_OID: u32 = 1043
+priv const DATE_OID: u32 = 1082
+priv const TIMESTAMP_OID: u32 = 1114
+priv const TIMESTAMPTZ_OID: u32 = 1184
+priv const NUMERIC_OID: u32 = 1700
+priv const UUID_OID: u32 = 2950
+priv const JSONB_OID: u32 = 3802
+
+priv const MICROS: i64 = 1000000
+priv const MAX_DIGITS: u64 = 38
+
+pub struct PgRows {
+    pub fields: Vec<pg.FieldDesc>
+    pub rows: Vec<Vec<Option<Vec<u8>>>>
+}
+
+priv fn unreadable() -> dv.service_core.ServiceError { source_read_error("Configured PostgreSQL source could not be read.") }
+
+priv fn decimal_overflow() -> dv.service_core.ServiceError { refused("Decimal precision/scale overflow") }
+
+@overflow(wrap)
+priv fn wide_from_digits(digits: str, negative: bool) -> dv.wide.Wide {
+    let limbs: [u64; 4] = [0; 4]
+    for at in 0..digits.len() {
+        let carry = (digits.byte(at) - '0').to_u64()
+        for i in 0..4u64 {
+            let next = limbs[i] * 10 + carry
+            limbs[i] = next & 0xffffffff
+            carry = next >> 32
+        }
+    }
+    let low = (limbs[1] << 32) | limbs[0]
+    let high = (limbs[3] << 32) | limbs[2]
+    if !negative { return dv.wide.Wide { low, high: high.cast_signed() } }
+    let flipped = ~low + 1
+    dv.wide.Wide { low: flipped, high: (~high + if flipped == 0 { 1 } else { 0 }).cast_signed() }
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+pub fn decimal_from_text(text: str, precision: u8, scale: u8) -> dv.wide.Wide fails { dv.service_core.ServiceError } {
+    let negative = text.starts_with("-")
+    let body = if negative { text[1..].clone() } else { text.clone() }
+    let point = std.text.find(body, ".") ?? body.len()
+    let whole = body[..point].clone()
+    let fraction = if point < body.len() { body[point + 1..].clone() } else { "" }
+    if whole.is_empty() || !all_digits(whole) || !all_digits(fraction) { fail unreadable() }
+    if precision < 1 || precision > 38 || scale > precision { fail decimal_overflow() }
+    let kept = fraction.len()
+    while kept > 0 && fraction.byte(kept - 1) == '0' { kept -= 1 }
+    if kept > scale.to_u64() { fail decimal_overflow() }
+    let digits = "$whole${fraction[..kept]}${"0".repeat(scale.to_u64() - kept)}"
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if digits.len() - first > std.num.min<u64>(precision.to_u64(), MAX_DIGITS) { fail decimal_overflow() }
+    if first == digits.len() { return dv.wide.Wide.from_i64(0) }
+    wide_from_digits(digits[first..], negative)
+}
+
+priv fn epoch_days(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year }
+    let era = dv.dax_parser.dates.floor_div(shifted, 400)
+    let of_era = shifted - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+priv struct Reader {
+    text: str
+    at: u64
+}
+
+priv fn take_number(mut reader: Reader, least: u64, most: u64) -> i64 fails { dv.service_core.ServiceError } {
+    let start = reader.at
+    let value: i64 = 0
+    while reader.at < reader.text.len() && reader.at - start < most && reader.text.byte(reader.at) >= '0' && reader.text.byte(reader.at) <= '9' {
+        value = value * 10 + (reader.text.byte(reader.at) - '0').to_i64()
+        reader.at += 1
+    }
+    if reader.at - start < least { fail unreadable() }
+    value
+}
+
+priv fn take_mark(mut reader: Reader, mark: u8) -> bool {
+    let found = reader.at < reader.text.len() && reader.text.byte(reader.at) == mark
+    if found { reader.at += 1 }
+    found
+}
+
+priv fn expect_mark(mut reader: Reader, mark: u8) fails { dv.service_core.ServiceError } {
+    if !take_mark(mut reader, mark) { fail unreadable() }
+}
+
+priv fn era_reader(text: str) -> (Reader, bool) {
+    let ancient = text.ends_with(" BC")
+    (Reader { text: if ancient { text[..text.len() - 3].clone() } else { text.clone() }, at: 0 }, ancient)
+}
+
+priv fn take_day(mut reader: Reader, ancient: bool) -> i64 fails { dv.service_core.ServiceError } {
+    let year = take_number(mut reader, 4, 7)?
+    expect_mark(mut reader, '-')?
+    let month = take_number(mut reader, 2, 2)?
+    expect_mark(mut reader, '-')?
+    let day = take_number(mut reader, 2, 2)?
+    if month < 1 || month > 12 || day < 1 || day > 31 { fail unreadable() }
+    epoch_days(if ancient { 1 - year } else { year }, month, day)
+}
+
+pub fn date_from_text(text: str) -> i32 fails { dv.service_core.ServiceError } {
+    let (reader, ancient) = era_reader(text)
+    let day = take_day(mut reader, ancient)?
+    if reader.at != reader.text.len() { fail unreadable() }
+    day.to_i32()
+}
+
+priv fn take_micros(mut reader: Reader) -> i64 fails { dv.service_core.ServiceError } {
+    if !take_mark(mut reader, '.') { return 0 }
+    let start = reader.at
+    let value = take_number(mut reader, 1, 6)?
+    for _ in reader.at - start..6 { value *= 10 }
+    value
+}
+
+priv fn take_offset(mut reader: Reader, aware: bool) -> i64 fails { dv.service_core.ServiceError } {
+    if !aware { return 0 }
+    let west = take_mark(mut reader, '-')
+    if !west { expect_mark(mut reader, '+')? }
+    let total = take_number(mut reader, 2, 2)? * 3600
+    if take_mark(mut reader, ':') { total += take_number(mut reader, 2, 2)? * 60 }
+    if take_mark(mut reader, ':') { total += take_number(mut reader, 2, 2)? }
+    if west { -total } else { total }
+}
+
+pub fn timestamp_from_text(text: str, aware: bool) -> i64 fails { dv.service_core.ServiceError } {
+    let (reader, ancient) = era_reader(text)
+    let day = take_day(mut reader, ancient)?
+    expect_mark(mut reader, ' ')?
+    let hour = take_number(mut reader, 2, 2)?
+    expect_mark(mut reader, ':')?
+    let minute = take_number(mut reader, 2, 2)?
+    expect_mark(mut reader, ':')?
+    let second = take_number(mut reader, 2, 2)?
+    let micros = take_micros(mut reader)?
+    let offset = take_offset(mut reader, aware)?
+    if reader.at != reader.text.len() || day > 106751991 || day < -106751991 { fail unreadable() }
+    (day * 86400 + hour * 3600 + minute * 60 + second - offset) * MICROS + micros
+}
+
+priv fn float_from_text(text: str) -> f64 fails { dv.service_core.ServiceError } {
+    match text {
+        "NaN" => return std.f64.NAN,
+        "Infinity" => return std.f64.INFINITY,
+        "-Infinity" => return -std.f64.INFINITY,
+        _ => (),
+    }
+    std.num.parse_f64(text) catch { std.Malformed { .. } => fail unreadable() }
+}
+
+priv fn integer_from_text(text: str) -> i64 fails { dv.service_core.ServiceError } {
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed ?? fail unreadable()
+}
+
+priv fn accepts(field: PhysicalField, oid: u32) -> bool {
+    match field.physical_type {
+        .Boolean => oid == BOOL_OID,
+        .Int64 => oid == INT2_OID || oid == INT4_OID || oid == INT8_OID,
+        .Decimal => oid == NUMERIC_OID,
+        .Float64 => oid == FLOAT8_OID,
+        .String => oid == TEXT_OID || oid == VARCHAR_OID || oid == BPCHAR_OID || oid == NAME_OID || oid == UNKNOWN_OID,
+        .Date => oid == DATE_OID,
+        .Timestamp => oid == if field.timezone == .Some("UTC") { TIMESTAMPTZ_OID } else { TIMESTAMP_OID },
+    }
+}
+
+priv fn cell(found: PgRows, row: u64, column: u64, field: PhysicalField) -> Option<str> fails { dv.service_core.ServiceError } {
+    if column >= found.rows[row].len() { fail unreadable() }
+    match found.rows[row][column] {
+        .Some(bytes) => .Some(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail unreadable() }),
+        .None => {
+            if !field.nullable { fail refused("Non-nullable field ${dv.json.debug_quoted(field.name)}") }
+            .None
+        }
+    }
+}
+
+priv fn decimal_values(found: PgRows, at: u64, field: PhysicalField) -> Vec<Option<dv.wide.Wide>> fails { dv.service_core.ServiceError } {
+    let .Some(precision) = field.precision else { fail refused("Invalid decimal precision/scale") }
+    let .Some(scale) = field.scale else { fail refused("Invalid decimal precision/scale") }
+    let out: Vec<Option<dv.wide.Wide>> = []
+    for row in 0..found.rows.len() {
+        if cell(found, row, at, field)? is .Some(text) { out.push(.Some(decimal_from_text(text, precision, scale)?)) } else { out.push(.None) }
+    }
+    out
+}
+
+priv fn timestamp_values(found: PgRows, at: u64, field: PhysicalField) -> Vec<Option<i64>> fails { dv.service_core.ServiceError } {
+    if field.time_unit != .Some(.Us) { fail refused("Configured extracts require exact types and microsecond timestamps") }
+    let aware = field.timezone == .Some("UTC")
+    let out: Vec<Option<i64>> = []
+    for row in 0..found.rows.len() {
+        if cell(found, row, at, field)? is .Some(text) { out.push(.Some(timestamp_from_text(text, aware)?)) } else { out.push(.None) }
+    }
+    out
+}
+
+@inline
+priv fn mapped<T>(found: PgRows, at: u64, field: PhysicalField, read: |str| -> T from { read } fails E) -> Vec<Option<T>> fails { dv.service_core.ServiceError, E } {
+    let out: Vec<Option<T>> = []
+    for row in 0..found.rows.len() {
+        if cell(found, row, at, field)? is .Some(text) { out.push(.Some(read(text)?)) } else { out.push(.None) }
+    }
+    out
+}
+
+priv fn boolean_from_text(text: str) -> bool fails { dv.service_core.ServiceError } {
+    match text {
+        "t" => true,
+        "f" => false,
+        _ => fail unreadable(),
+    }
+}
+
+pub fn column_from_rows(found: PgRows, at: u64, field: PhysicalField) -> ColumnData fails { dv.service_core.ServiceError } {
+    if !found.rows.is_empty() && !accepts(field, found.fields[at].type_oid) { fail unreadable() }
+    match field.physical_type {
+        .Boolean => .Boolean { values: mapped<bool>(found, at, field, |text: str| boolean_from_text(text)?)? },
+        .Int64 => .Int64 { values: mapped<i64>(found, at, field, |text: str| integer_from_text(text)?)? },
+        .Float64 => .Float64 { values: mapped<f64>(found, at, field, |text: str| float_from_text(text)?)? },
+        .Decimal => .Decimal { values: decimal_values(found, at, field)? },
+        .String => .String { values: mapped<str>(found, at, field, |text: str| text.clone())? },
+        .Date => .Date { values: mapped<i32>(found, at, field, |text: str| date_from_text(text)?)? },
+        .Timestamp => .Timestamp { values: timestamp_values(found, at, field)? },
+    }
+}
+
+pub fn batch_from_rows(found: PgRows, schema: Vec<PhysicalField>) -> Batch fails { dv.service_core.ServiceError } {
+    validate_schema_fields(schema)?
+    if !found.rows.is_empty() {
+        if found.fields.len() != schema.len() { fail refused("Source projection changed.") }
+        for i in 0..schema.len() { if found.fields[i].name != schema[i].name { fail refused("Source projection changed.") } }
+    }
+    let columns: Vec<ColumnData> = []
+    for i in 0..schema.len() { columns.push(column_from_rows(found, i, schema[i])?) }
+    Batch.new(columns)?
+}

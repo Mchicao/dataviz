@@ -1,0 +1,162 @@
+namespace dv.store_authoring
+
+priv fn stored_json(content: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: std.u64.MAX, max_string: std.u64.MAX, max_number_len: std.u64.MAX }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    try { dv.json.parse_with(std.bytes.of_str(content), limits, policy)? } catch {
+        _ => fail dv.service_core.ServiceError.internal("stored JSON could not be read"),
+    }
+}
+
+priv fn json_column(content: Option<str>) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+    let .Some(stored) = content else { return .None }
+    let value = stored_json(stored)?
+    if value.is_null() { .None } else { .Some(value) }
+}
+
+priv fn optional_json(value: Option<std.json.Value>) -> sql.Val {
+    match value {
+        .Some(found) => dv.store_platform.json_param(found),
+        .None => sql.null(),
+    }
+}
+
+priv fn optional_int(value: Option<i64>) -> sql.Val {
+    match value {
+        .Some(found) => sql.int(found),
+        .None => sql.null(),
+    }
+}
+
+priv fn conflict(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.idempotency_conflict(message) }
+
+priv fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn whole(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+
+priv fn optional_whole(value: Option<i64>) -> std.json.Value {
+    match value {
+        .Some(found) => whole(found),
+        .None => .Null,
+    }
+}
+
+priv fn optional_string(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(found) => dv.semantic_authoring.string(found),
+        .None => .Null,
+    }
+}
+
+priv fn text_values(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(dv.semantic_authoring.string(item)) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn char_count(content: str) -> u64 {
+    let total: u64 = 0
+    for _ in content.chars() { total += 1 }
+    total
+}
+
+pub fn moment_text(moment: dv.service_core.Moment) -> str {
+    let base = std.time.format_civil(std.time.utc(moment.at), "%Y-%m-%dT%H:%M:%S")
+    let nanos = std.i64.rem_floor(moment.at.ns, 1000000000)
+    if nanos == 0 { return "${base}Z" }
+    let (amount, width): (i64, u64) = if nanos % 1000000 == 0 {
+        (nanos / 1000000, 3)
+    } else if nanos % 1000 == 0 {
+        (nanos / 1000, 6)
+    } else {
+        (nanos, 9)
+    }
+    let digits = std.text.show(amount)
+    "$base.${std.text.repeat("0", width - digits.len())}${digits}Z"
+}
+
+priv fn moment_value(moment: dv.service_core.Moment) -> std.json.Value { dv.semantic_authoring.string(moment_text(moment)) }
+
+priv fn identical(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => right.is_null(),
+        .Bool { value: a } => right is .Bool { value: b } && a == b,
+        .Number { value: a } => right is .Number { value: b } && a.text == b.text,
+        .Str { value: a } => right is .Str { value: b } && a == b,
+        .List { items: a } => {
+            let .List { items: b } = right else { return false }
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !identical(a.get(i), b.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !right.is_object() || right.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = right.get_view(keys.get(i)) else { return false }
+                if !identical(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn same_member(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    identical(dv.semantic_authoring.member(left, key), dv.semantic_authoring.member(right, key))
+}
+
+priv fn is_true(value: std.json.Value, key: str) -> bool { value.get_view(key) is .Some(.Bool { value: flag }) && flag }
+
+priv struct Fields {
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+priv fn no_fields() -> Fields { Fields { keys: [], values: [] } }
+
+priv fn fields_of(value: std.json.Value) -> Fields {
+    let out = no_fields()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.keys.push(keys.get(i).clone())
+            out.values.push(values.get(i).clone())
+        }
+    }
+    out
+}
+
+priv fn field_position(fields: Fields, key: str) -> Option<u64> {
+    for i in 0..fields.keys.len() {
+        if fields.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn set_field(mut fields: Fields, key: str, move value: std.json.Value) {
+    if field_position(fields, key) is .Some(position) {
+        fields.values[position] = value
+    } else {
+        fields.keys.push(key.clone())
+        fields.values.push(value)
+    }
+}
+
+priv fn remove_field(mut fields: Fields, key: str) {
+    let .Some(position) = field_position(fields, key) else { return }
+    let last = fields.keys.len() - 1
+    if position != last {
+        fields.keys[position] = fields.keys[last].clone()
+        fields.values[position] = fields.values[last].clone()
+    }
+    let _ = (try fields.keys.pop()).ok()
+    let _ = (try fields.values.pop()).ok()
+}
+
+priv fn fields_value(fields: Fields) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    for i in 0..fields.keys.len() { out.put(fields.keys[i], fields.values[i].clone()) }
+    out.finish()
+}

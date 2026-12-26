@@ -1,0 +1,131 @@
+namespace dv.dataviz_server
+
+priv layer VerifyVisual: dv.service_insight.RoundTripVerifier {
+    fn compile_visual_query(request: dv.service_insight.VisualQueryRequest) -> Option<dv.service_insight.QuerySpec> fails { dv.service_core.ServiceError } {
+        let page_id = text(request.page, "page_id")
+        let presentation = record_of([
+            ("schema_version", dv.service_http.string("1.0.0")), ("doc_id", dv.service_http.string(request.project_id)),
+            ("title", dv.service_http.string(field(request.page, "name").as_str() ?? request.project_id)), ("pages", dv.service_http.list_value([request.page.clone()])),
+        ]).finish()
+        let interaction = request.inherited_interaction.clone()
+        if interaction.is_object() {
+            if interaction.get_view("schema_version").is_none() { interaction = replaced(interaction, "schema_version", dv.service_http.string("1.1.0")) }
+            if interaction.get_view("doc_id").is_none() { interaction = replaced(interaction, "doc_id", dv.service_http.string(request.project_id)) }
+            if interaction.get_view("pages").is_none() || field(interaction, "pages") is .List { .. } {
+                let pages = items(interaction, "pages")
+                let found = false
+                for page in mut pages {
+                    if text(page, "page_id") == page_id {
+                        page = replaced(page, "filters", dv.service_http.list_value(request.filters.clone()))
+                        found = true
+                        break
+                    }
+                }
+                if !found { pages.push(record_of([("page_id", dv.service_http.string(page_id)), ("filters", dv.service_http.list_value(request.filters.clone()))]).finish()) }
+                interaction = replaced(interaction, "pages", dv.service_http.list_value(pages))
+            }
+        }
+        let ir = dv.store_authoring.CanonicalIr.parse(request.semantic, presentation, interaction) catch { problem => fail dv.service_core.ServiceError.bad_request(problem.message) }
+        let plan = dv.store_authoring.compile_render_plan(ir)?
+        for visual in items(plan, "visuals") {
+            if text(visual, "name") == request.visual_id || text(visual, "visual_id") == request.visual_id {
+                let query = field(visual, "query")
+                if !query.is_object() { return .None }
+                return .Some(dv.service_insight.QuerySpec.from_value(query)?)
+            }
+        }
+        .None
+    }
+}
+
+priv fn preview_fields(request: dv.service_insight.OperationsPreview) -> dv.service_http.Record {
+    let out = dv.service_http.Record.new()
+    if request.semantic_ops is .Some(group) { out.put("semantic_ops", dv.service_http.list_value(group.clone())) }
+    if request.presentation_ops is .Some(group) { out.put("presentation_ops", dv.service_http.list_value(group.clone())) }
+    if request.interaction_ops is .Some(group) { out.put("interaction_ops", dv.service_http.list_value(group.clone())) }
+    if request.expected_base is .Some(head) {
+        out.put("expected_base_version_id", dv.service_http.string(head.version_id))
+        out.put("expected_base_version", whole(head.version_number))
+        out.put("expected_base_checksum", dv.service_http.string(head.checksum))
+    }
+    out
+}
+
+priv bundle ToolHost = { RuntimeHost, dv.service_http.AuthorizationRepository, dv.service_http.AuthoringReadStore, AnalysisHost }
+
+priv layer ProposalSession(pool: sql.pg.Pool, options: dv.service_query.SnapshotOptions, current: Option<dv.service_authoring.McpSession>): dv.service_insight.AuthoringAdapter needs { ToolHost } {
+    fn inspect_project(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let session = current ?? dv.service_authoring.open_session(principal, .NativeAgent)
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live, ToolStore, ToolAuthorization, dv.service_authoring.Clock.System, dv.service_authoring.HeadCache.Memory } {
+            session.inspect_project(project_id)?
+        }
+    }
+    fn authoring_head_context(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let session = current ?? dv.service_authoring.open_session(principal, .NativeAgent)
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live, ToolStore, ToolAuthorization, dv.service_authoring.Clock.System, dv.service_authoring.HeadCache.Memory } {
+            session.authoring_head_context(project_id)?
+        }
+    }
+    fn preview_operations(principal: dv.service_core.Principal, request: dv.service_insight.OperationsPreview) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let session = current ?? dv.service_authoring.open_session(principal, .NativeAgent)
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live, ToolStore, ToolAuthorization, dv.service_authoring.Clock.System, dv.service_authoring.HeadCache.Memory } {
+            session.preview_operations(request.project_id, preview_fields(request).finish())?
+        }
+    }
+    fn request_authoring_proposal(principal: dv.service_core.Principal, request: dv.service_insight.AuthoringProposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let session = current ?? dv.service_authoring.open_session(principal, .NativeAgent)
+        let args = preview_fields(request.operations)
+        args.put("message", dv.service_http.string(request.message))
+        let snapshot: Option<std.json.Value> = if request.analysis_snapshot is .Some(s) { .Some(s.to_value()) } else { .None }
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live, ToolStore, ToolAuthorization, dv.service_authoring.Clock.System, dv.service_authoring.HeadCache.Memory, ToolAnalysis } {
+            session.request_authoring_proposal(request.operations.project_id, args.finish(), snapshot)?
+        }
+    }
+}
+
+priv layer ToolDashboard(pool: sql.pg.Pool, options: dv.service_query.SnapshotOptions): dv.service_authoring.DashboardBridge needs { ToolHost } {
+    fn available() -> bool { true }
+    fn prepare(session: dv.service_authoring.McpSession, project_id: str, planned: std.json.Value, title: str, version_id: Option<str>) -> dv.service_authoring.PreparedDashboard fails { dv.service_core.ServiceError } {
+        let q = dv.service_insight.QuerySpec.from_value(planned)?
+        let ready = provide { ProposalSession(pool, options, .Some(session.clone())), VerifyVisual } {
+            dv.service_insight.prepare_dashboard(session.principal, project_id, q, title, version_id)?
+        }
+        let draft = record_of([
+            ("project", dv.service_http.string(project_id)), ("title", dv.service_http.string(title)), ("query", ready.query.to_value()),
+            ("number", whole(ready.head.version_number)), ("checksum", dv.service_http.string(ready.head.checksum)), ("page", ready.page), ("filters", dv.service_http.list_value(ready.filters)),
+        ])
+        dv.service_authoring.PreparedDashboard { version_id: ready.head.version_id, draft: draft.finish() }
+    }
+    fn submit(session: dv.service_authoring.McpSession, prepared: dv.service_authoring.PreparedDashboard, snapshot: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let draft = prepared.draft.clone()
+        let project = read_text(draft, "project")?
+        let query = dv.service_insight.QuerySpec.from_value(field(draft, "query"))?
+        let ready = dv.service_insight.PreparedDashboard {
+            project_id: project.clone(), query: query.clone(), filters: items(draft, "filters"), page: field(draft, "page"),
+            head: dv.service_insight.HeadExpectation { version_id: prepared.version_id.clone(), version_number: read_whole(draft, "number")?, checksum: read_text(draft, "checksum")? },
+        }
+        let observed = dv.service_insight.ObservedQuery { query, snapshot: dv.service_insight.AnalysisSnapshot.from_value(snapshot)? }
+        provide { ProposalSession(pool, options, .Some(session.clone())), VerifyVisual } {
+            dv.service_insight.submit_dashboard(session.principal, project, observed, read_text(draft, "title")?, .Some(ready))?
+        }
+    }
+}
+
+priv layer HttpTools(pool: sql.pg.Pool, options: dv.service_query.SnapshotOptions): dv.service_http.McpStore needs { ToolHost } {
+    fn wired() -> bool { true }
+    fn call(principal: dv.service_core.Principal, project_id: str, name: str, arguments: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let args = dv.service_authoring.authoring_request(name, arguments)?
+        let session = dv.service_authoring.already_charged(dv.service_authoring.open_session(principal, .ExternalAgent))
+        provide {
+            sql.pg.Pooled(pool), SnapshotStorage.Live(options), RuntimeResults.Live, ToolStore, ToolAuthorization, ToolRegistry,
+            dv.service_authoring.Clock.System, dv.service_authoring.HeadCache.Memory, ToolAnalysis, ToolDashboard(pool, options),
+            dv.service_authoring.KnowledgeRepository.Absent, dv.service_authoring.KnowledgeRead.Absent, dv.service_authoring.DocumentSearch.Absent,
+            dv.service_authoring.EnterpriseSearch.Absent, dv.service_authoring.KnowledgeSearch.Absent, dv.service_authoring.AnalysisAgent.Absent
+        } { session.call(project_id, name, args)? }
+    }
+    fn authorize_authoring_delivery(principal: dv.service_core.Principal, project_id: str) fails { dv.service_core.ServiceError } {
+        provide { ToolAuthorization, dv.service_authoring.Clock.System } {
+            dv.service_authoring.open_session(principal, .ExternalAgent).authorize_authoring_delivery(project_id)?
+        }
+    }
+}

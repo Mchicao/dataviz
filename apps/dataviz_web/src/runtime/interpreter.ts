@@ -15,6 +15,7 @@ import {
 } from './types';
 import { parseCustomVisualSpec } from '../visuals/custom/spec';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
+import { fieldLabel } from '../visuals/base/title';
 
 const SUPPORTED: ReadonlySet<string> = new Set(SUPPORTED_VISUAL_KINDS);
 
@@ -47,44 +48,57 @@ export class RenderPlanInterpreter {
         )}"`,
       );
     }
-    const seen = new Set<string>();
-    const out: InterpretedVisual[] = [];
-    for (const spec of plan.visuals) {
-      out.push(this.interpretVisual(spec, seen));
-    }
-    return out;
+    const labelled = plan.metadata?.origin === 'power_bi';
+    return plan.visuals.map((spec) => this.interpretVisual(labelled ? { ...spec, role_labels: { ...qualifiedLabels(spec), ...spec.role_labels } } : spec));
   }
 
-  private interpretVisual(spec: VisualSpec, seen: Set<string>): InterpretedVisual {
+  private interpretVisual(spec: VisualSpec): InterpretedVisual {
     const name = (spec.name ?? '').trim();
-    if (!name) {throw new Error('visual.name is required');}
-    if (seen.has(name)) {throw new Error(`duplicate visual name: "${name}"`);}
-    seen.add(name);
-
-    const rawTitle = spec.title;
+    const { 'shape': figure, image, map_style, title: rawTitle, ...rest } = spec;
     return {
+      ...rest,
       custom_spec: safeParseCustomSpec(spec.custom_spec),
+      forecast: spec.forecast ?? undefined,
       format_string: spec.format_string ?? undefined,
       geometry: { ...spec.geometry },
-      kind: spec.kind,
+      ...(image && { image }),
+      ...(figure && { figure }),
+      ...(map_style && { map_style }),
       name,
       properties: pickRenderProperties(spec.properties),
-      roles: RenderPlanInterpreter.resolveRoles(spec.data_roles ?? {}, this.results.visuals[name] ?? {}),
+      roles: RenderPlanInterpreter.resolveRoles(spec, this.results.visuals[name] ?? {}),
       supported: SUPPORTED.has(spec.kind),
       title: rawTitle || titleFromName(name),
     };
   }
 
   private static resolveRoles(
-    dataRoles: Record<string, string>,
+    spec: VisualSpec,
     results: QueryResults,
   ): Record<string, InterpretedRole> {
     const roles: Record<string, InterpretedRole> = {};
-    for (const [roleName, ref] of Object.entries(dataRoles)) {
-      roles[roleName] = { data: results[ref], ref };
+    const select = Array.isArray(spec.query?.select) ? spec.query.select : [];
+    const aggregated = new Set(select.flatMap((item: { alias?: string; expression?: { kind?: string } }) =>
+      (item.expression?.kind === 'agg' ? [`field:${item.alias}`] : [])));
+    for (const [roleName, ref] of Object.entries(spec.data_roles ?? {})) {
+      const data = results[ref];
+      roles[roleName] = { data: ref.startsWith('measure:') || aggregated.has(ref) ? decimalNumbers(data) : data, ref };
     }
     return roles;
   }
+}
+
+function qualifiedLabels(spec: VisualSpec): Record<string, string> {
+  return Object.fromEntries(Object.values(spec.data_roles ?? {})
+    .map((ref) => [ref, fieldLabel(ref)]).filter(([ref, label]) => !ref.endsWith(`:${label}`)));
+}
+
+const DECIMAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+
+function decimalNumbers(data: InterpretedRole['data']): InterpretedRole['data'] {
+  if (!Array.isArray(data)) {return DECIMAL.test(String(data)) ? Number(data) : data;}
+  return data.every((value) => value === null || DECIMAL.test(String(value)))
+    ? data.map((value) => (value === null ? null : Number(value))) : data;
 }
 
 function pickRenderProperties(properties: VisualRenderProperties | undefined): VisualRenderProperties | undefined {
@@ -95,7 +109,7 @@ function pickRenderProperties(properties: VisualRenderProperties | undefined): V
   return Object.keys(picked).length > 0 ? picked : undefined;
 }
 
-export function titleFromName(name: string): string {
+function titleFromName(name: string): string {
   return name.replaceAll(/[_-]+/g, ' ').replaceAll(/\s+/g, ' ').trim();
 }
 

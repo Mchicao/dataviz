@@ -1,0 +1,81 @@
+namespace dv.service_catalog_check
+
+priv fn bookmark(name: str, visibility: dv.service_catalog.BookmarkVisibility, shared_with: Vec<str>) -> dv.service_catalog.BookmarkCreateRequest fails { dv.service_core.ServiceError } {
+    dv.service_catalog.BookmarkCreateRequest {
+        name: name.clone(), state: json("{\"target_page_id\":\"Overview\"}")?, description: .None, visibility, shared_with: shared_with.clone(),
+    }
+}
+
+priv fn bookmarks_are_isolated() needs { sql.Db, dv.service_catalog.BookmarkRepository, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let service = dv.service_catalog.BookmarkService.with_limit(2)?
+    let smoke = bookmark("Smoke", .Private, [])?
+    refused(try service.create_bookmark(person("alice", "missing-tenant"), "missing-version", smoke), 403, "ACCESS_DENIED", "a missing version")?
+    let run = seed()?
+    let tenant = run.tenant.clone()
+    project(tenant, "p1")?
+    let id = "${run.tenant}-v1"
+    version(tenant, "p1", id, 1)?
+    for name in ["alice", "bob", "carol"] { role(tenant, name, "version", id, "viewer")? }
+    let alice = person("alice", tenant)
+    let bob = person("bob", tenant)
+    let carol = person("carol", tenant)
+    refused(try service.create_bookmark(alice, id, bookmark("Stranger", .Shared, ["mallory"])?), 400, "INVALID_BOOKMARK_REQUEST", "a recipient without access")?
+    let made = service.create_bookmark(alice, id, bookmark("Shared", .Shared, ["bob"])?)?
+    expect(service.get_bookmark(bob, id, made.id)?.shared_with.is_empty(), "recipients are hidden from readers")?
+    refused(try service.get_bookmark(carol, id, made.id), 403, "ACCESS_DENIED", "a reader outside the share")?
+    refused(try service.get_bookmark(person("bob", run.other), id, made.id), 403, "ACCESS_DENIED", "another tenant reads")?
+    refused(try service.delete_bookmark(bob, id, made.id), 403, "ACCESS_DENIED", "a reader deletes")?
+    refused(try service.share_bookmark(bob, id, made.id, .Version, []), 403, "ACCESS_DENIED", "a reader shares")?
+    let _ = service.share_bookmark(alice, id, made.id, .Version, [])?
+    expect(service.list_bookmarks(carol, id, true, 100)?.len() == 1, "a version bookmark reaches every reader")?
+    expect(service.list_bookmarks(carol, id, false, 100)?.is_empty(), "own bookmarks exclude shared ones")?
+    let _ = service.create_bookmark(alice, id, bookmark("Second", .Private, [])?)?
+    refused(try service.create_bookmark(alice, id, bookmark("Third", .Private, [])?), 409, "BOOKMARK_LIMIT_EXCEEDED", "the bookmark limit")?
+    service.delete_bookmark(alice, id, made.id)?
+    refused(try service.get_bookmark(alice, id, made.id), 403, "ACCESS_DENIED", "a deleted bookmark")?
+    dv.store_platform.delete_role_assignment(tenant, "bob", "version", id)?
+    refused(try service.list_bookmarks(bob, id, true, 100), 403, "ACCESS_DENIED", "a revoked reader")?
+    change(tenant, "UPDATE tenants SET status='suspended' WHERE id=$$1", [sql.text(tenant)])?
+    refused(try service.list_bookmarks(alice, id, true, 100), 403, "ACCESS_DENIED", "a suspended tenant")?
+}
+
+priv fn cipher(seed: u8) -> dv.service_catalog.CredentialCipher fails { dv.service_core.ServiceError } {
+    let key: Vec<u8> = []
+    for _ in 0..32 { key.push(seed) }
+    let keys = std.BTreeMap.new<str, Vec<u8>>()
+    keys.insert(dv.service_catalog.DEFAULT_KEY_ID.clone(), move key)
+    dv.service_catalog.CredentialCipher.new(move keys, dv.service_catalog.DEFAULT_KEY_ID)?
+}
+
+priv fn secret() -> dv.service_catalog.ConnectorCredentialSecret fails { dv.service_core.ServiceError } {
+    dv.service_catalog.ConnectorCredentialSecret.validate(json("{\"base_url\":\"https://source.example\",\"allowed_principals\":[\"alice\"],\"scope\":\"OPS\",\"ttl_seconds\":300,\"auth_kind\":\"token_ref\",\"token\":\"synthetic-token\"}")?)?
+}
+
+priv fn credentials_follow_their_binding() needs { sql.Db, dv.service_catalog.ConnectorCredentialRecords, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let service = dv.service_catalog.ConnectorCredentialService.new(.Some(cipher(1)?))
+    defer dv.service_catalog.ConnectorCredentialService.close(move service)
+    refused(try service.save("missing-tenant", "alice", "missing-project", "jira-a", secret()?), 404, "RESOURCE_NOT_FOUND", "a missing project")?
+    let run = seed()?
+    let tenant = run.tenant.clone()
+    project(tenant, "p1")?
+    let saved = service.save(tenant, "alice", "p1", "jira-a", secret()?)?
+    expect(saved.binding_generation == 1 && saved.ciphertext.is_none(), "a saved credential starts at generation one")?
+    expect(service.resolve(tenant, "p1", "jira-a")?.token == "synthetic-token", "a credential resolves")?
+    let plain = read_text(tenant, "SELECT (position('synthetic-token'::bytea in ciphertext))::text FROM connector_credentials", [])?
+    expect(plain == "0", "the token is stored encrypted")?
+    refused(try service.resolve(run.other, "p1", "jira-a"), 409, "REFRESH_CONNECTOR_UNRESOLVED", "another tenant resolves")?
+    let wrong = dv.service_catalog.ConnectorCredentialService.new(.Some(cipher(2)?))
+    defer dv.service_catalog.ConnectorCredentialService.close(move wrong)
+    refused(try wrong.resolve(tenant, "p1", "jira-a"), 409, "CONNECTOR_CREDENTIAL_INVALID", "a wrong key")?
+    expect(service.validate_commit(tenant, "p1", "jira-a", 1, [["alice"]])? == 1, "a current commit passes")?
+    refused(try service.validate_commit(tenant, "p1", "jira-a", 1, [["alice", "bob"]]), 409, "CONNECTOR_BINDING_STALE", "a widened commit")?
+    expect(service.save(tenant, "alice", "p1", "jira-a", secret()?)?.binding_generation == 2, "a second save advances the generation")?
+    refused(try service.validate_commit(tenant, "p1", "jira-a", 1, [["alice"]]), 409, "CONNECTOR_BINDING_STALE", "a stale commit")?
+    expect(service.disallowed_sources_for_reader(tenant, "p1", "bob")?.contains("jira-a"), "an unlisted reader is blocked")?
+    expect(service.invalidate_binding(tenant, "p1", "jira-a")? == 3, "invalidating advances the generation")?
+    refused(try service.resolve(tenant, "p1", "jira-a"), 409, "REFRESH_CONNECTOR_UNRESOLVED", "an invalidated binding")?
+    expect(service.list(tenant, "p1")?.len() == 1 && service.list(run.other, "p1")?.is_empty(), "credentials are listed per tenant")?
+    expect(service.delete(tenant, "p1", "jira-a")?, "a credential is deleted")?
+    expect(!service.delete(tenant, "p1", "jira-a")?, "a second delete finds nothing")?
+    expect(service.binding_generation(tenant, "p1", "jira-a")? == 4, "deleting advances the generation")?
+}

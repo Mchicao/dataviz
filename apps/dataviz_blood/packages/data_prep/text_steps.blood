@@ -1,0 +1,132 @@
+namespace dv.data_prep
+
+priv struct Replacement {
+    from: str
+    to: str
+}
+
+priv fn replace(mut table: Table, column: str, change: Replacement, limit: u64) fails { PrepError } {
+    let index = index_of(table, column)?
+    require_string(table, index)?
+    if change.from.is_empty() { fail invalid_step("The text to replace must not be empty.") }
+    let estimate = estimated_bytes(table)
+    for row in table.rows {
+        if row[index] is .Some(content) {
+            let count = content.count(change.from)
+            estimate = left_from(estimate + count * change.to.len(), count * change.from.len())
+        }
+    }
+    ensure_budget(estimate, limit)?
+    for row in mut table.rows {
+        let replaced: Option<str> = .None
+        if row[index] is .Some(content) {
+            let next = content.replace(change.from, change.to)
+            if !next.is_empty() { replaced = .Some(next) }
+        }
+        row[index] = replaced
+    }
+}
+
+priv fn split_cell(cell: Option<str>, delimiter: str, parts: u64) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    if cell is .Some(content) {
+        for piece in content.splitn(delimiter, parts) { out.push(if piece.is_empty() { .None } else { .Some(piece.clone()) }) }
+    }
+    for _ in out.len()..parts { out.push(.None) }
+    out
+}
+
+priv fn split(mut table: Table, column: str, delimiter: str, into: Vec<str>, limit: u64) fails { PrepError } {
+    let index = index_of(table, column)?
+    require_string(table, index)?
+    if delimiter.is_empty() { fail invalid_step("The delimiter must not be empty.") }
+    if into.is_empty() { fail invalid_step("At least one output column is required.") }
+    if table.columns.len() - 1 + into.len() > MAX_COLUMNS { fail column_limit() }
+    for i in 0..into.len() {
+        if !valid_name(into[i]) { fail invalid_column_name() }
+        let existing = find_column(table.columns, into[i])
+        if existing is .Some(found) && found != index { fail duplicate_column() }
+        for j in 0..i {
+            if into[j] == into[i] { fail duplicate_column() }
+        }
+    }
+    let extra = (into.len() - 1) * CELL_OVERHEAD * table.rows.len()
+    ensure_budget(estimated_bytes(table) + extra, limit)?
+    let columns: Vec<Column> = []
+    for i in 0..table.columns.len() {
+        if i != index {
+            columns.push(table.columns[i].clone())
+            continue
+        }
+        for name in into { columns.push(string_column(name)) }
+    }
+    table.columns = columns
+    for row in mut table.rows {
+        let next: Vec<Option<str>> = []
+        let at: u64 = 0
+        for cell in move std.mem.take(mut row) {
+            if at == index { next.append_move(split_cell(cell, delimiter, into.len())) } else { next.push(cell) }
+            at += 1
+        }
+        row = next
+    }
+}
+
+priv fn join_cells(row: Vec<Option<str>>, sources: Vec<u64>, delimiter: str) -> Option<str> {
+    let out = ""
+    let first = true
+    for index in sources {
+        if row[index] is .Some(content) {
+            if !first { out.push(delimiter) }
+            out.push(content)
+            first = false
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn combine(mut table: Table, columns: Vec<str>, delimiter: str, to: str, limit: u64) fails { PrepError } {
+    let sources = require_columns(table, columns)?
+    if !valid_name(to) { fail invalid_column_name() }
+    let keep = other_columns(table, sources)
+    let kept = pick_columns(table.columns, keep)
+    if find_column(kept, to).is_some() { fail duplicate_column() }
+    let estimate = estimated_bytes(table)
+    for row in table.rows {
+        estimate += CELL_OVERHEAD
+        for index in sources {
+            if row[index] is .Some(content) { estimate += content.len() + delimiter.len() }
+        }
+    }
+    ensure_budget(estimate, limit)?
+    let position: u64 = 0
+    while position < keep.len() && !sources.contains(position) { position += 1 }
+    let next_columns: Vec<Column> = []
+    for i in 0..kept.len() + 1 {
+        if i == position { next_columns.push(string_column(to)) }
+        if i < kept.len() { next_columns.push(kept[i].clone()) }
+    }
+    for row in mut table.rows {
+        let combined = join_cells(row, sources, delimiter)
+        let next: Vec<Option<str>> = []
+        for j in 0..keep.len() + 1 {
+            if j == position { next.push(combined.clone()) }
+            if j < keep.len() { next.push(std.mem.replace(mut row[keep[j]], .None)) }
+        }
+        row = next
+    }
+    table.columns = next_columns
+}
+
+priv fn trim(mut table: Table, column: str) fails { PrepError } {
+    let index = index_of(table, column)?
+    require_string(table, index)?
+    for row in mut table.rows {
+        let trimmed: Option<str> = .None
+        if row[index] is .Some(content) {
+            let next = trim_space(content)
+            if !next.is_empty() { trimmed = .Some(next) }
+        }
+        row[index] = trimmed
+    }
+}

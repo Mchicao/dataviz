@@ -1,0 +1,84 @@
+namespace dv.dataviz_server_check
+
+priv layer StoredObjects: dv.service_insight.Objects needs { dv.service_query.ObjectBackend } {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.put_if_absent(key, data)? }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.get(key)? }
+    fn delete(key: str) fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.delete(key)? }
+    fn list(prefix: str) -> Vec<str> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.list_uploaded(prefix)?.keys_cloned() }
+}
+
+priv fn analysed(client: Client, seed: Seed, version: str, who: str) -> Reply needs { Calls } fails { Failed } {
+    let query = "{\"from_datasource\":\"orders\",\"select\":[{\"expression\":{\"kind\":\"agg\",\"name\":\"count\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"units\"}]},\"alias\":\"total\"}]}"
+    let found = client.post("/api/projects/${seed.project}/analysis", who, "{\"query\":$query,\"version_id\":\"$version\"}")?
+    found.is(200, "analysis")?
+    found
+}
+
+priv fn drafted(client: Client, root: str, snapshot: str, who: str) -> str needs { Calls } fails { Failed } {
+    let draft = client.post("$root/draft", who, "{\"snapshot_id\":\"$snapshot\"}")?
+    draft.is(200, "draft")?
+    "{\"snapshot_id\":\"$snapshot\",\"spec\":${dv.service_http.member(draft.json(), "spec").encode()}}"
+}
+
+priv fn forget_sources(seed: Seed, version: str) needs { dv.service_query.ObjectBackend } fails { Failed } {
+    let removed: u64 = 0
+    for key in stored(try dv.service_query.ObjectBackend.list_uploaded("${seed.tenant}/"))?.keys_cloned() {
+        if key.contains(version) && key.contains("source-observation-") {
+            stored(try dv.service_query.ObjectBackend.delete(key))?
+            removed += 1
+        }
+    }
+    require(removed == 1, "the import records one observation: $removed")?
+}
+
+priv fn observe_expired_source(seed: Seed, version: str) needs { Calls, dv.service_query.ObjectBackend } fails { Failed } {
+    let checked_at = dv.service_insight.Instant.now().plus_seconds(-2 * dv.service_insight.SOURCE_VALIDITY_SECONDS)
+    let seen = dv.service_insight.SourceObservation.materialized(version, "orders", checked_at)
+    provide { StoredObjects } { stored(try dv.service_insight.record_observation(person(seed.tenant, "owner"), seed.project, seen))? }
+}
+
+priv fn motion_refuses(client: Client, seed: Seed, version: str, who: str, freshness: str) needs { Calls } fails { Failed } {
+    let root = "/api/projects/${seed.project}/motion"
+    let evidence = analysed(client, seed, version, who)?
+    require(said(evidence, "freshness") == freshness, "the source is $freshness: ${evidence.text}")?
+    client.post(root, who, drafted(client, root, said(evidence, "snapshot_id"), who)?)?.error(403, "ACCESS_DENIED")?
+}
+
+priv fn motion_needs_fresh_evidence(client: Client) needs { Calls, dv.service_query.ObjectBackend } fails { Failed } {
+    let seed = seed_canonical()?
+    grant_role(seed, "one#owner", "owner")?
+    grant_role(seed, "one#second", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let second = token(seed.tenant, "second", FULL)
+    let project = "/api/projects/${seed.project}"
+    let root = "$project/motion"
+    let schema = query_text(dv.service_http.member(send_csv(client, "$project/tabular-sources/preview", owner, "p", SALES)?.json(), "schema").encode())
+    let created = send_csv(client, "$project/tabular-sources/create?source_id=orders&${based(current_base(client, project, owner)?)}&schema=$schema", owner, "create", SALES)?
+    created.is(201, "create")?
+    let version = new_version(created)
+    let evidence = analysed(client, seed, version, owner)?
+    require(said(evidence, "freshness") == "fresh", "an imported source is fresh: ${evidence.text}")?
+    let fresh = said(evidence, "snapshot_id")
+    client.post("$root/draft", second, "{\"snapshot_id\":\"$fresh\"}")?.error(404, "RESOURCE_NOT_FOUND")?
+    client.post("$root/draft", token(seed.tenant, "mallory", FULL), "{\"snapshot_id\":\"$fresh\"}")?.error(403, "ACCESS_DENIED")?
+    let request = drafted(client, root, fresh, owner)?
+    let prepared = client.post(root, owner, request)?
+    prepared.is(200, "prepare")?
+    let id = said(prepared, "job_id")
+    let spec = said(prepared, "spec_hash")
+    require(said(prepared, "status") == "prepared" && spec.len() == 64, "a prepared job: ${prepared.text}")?
+    let review = client.get("$root/$id/review", owner)?
+    review.is(200, "review")?
+    require(review.text.contains(spec) && review.text.contains(fresh), "the review shows its evidence")?
+    client.get("$root/$id", second)?.error(403, "ACCESS_DENIED")?
+    client.get("$root/$id/review", second)?.error(403, "ACCESS_DENIED")?
+    client.post("$root/$id/render", owner, "{\"spec_hash\":\"${std.text.repeat("0", 64)}\"}")?.is(400, "another spec cannot be rendered")?
+    client.post("$root/$id/cancel", second, "{\"spec_hash\":\"$spec\"}")?.error(403, "ACCESS_DENIED")?
+    let cancelled = client.post("$root/$id/cancel", owner, "{\"spec_hash\":\"$spec\"}")?
+    cancelled.is(200, "cancel")?
+    require(said(cancelled, "status") == "cancelled", "a cancelled job says so")?
+    forget_sources(seed, version)?
+    motion_refuses(client, seed, version, owner, "unknown")?
+    observe_expired_source(seed, version)?
+    motion_refuses(client, seed, version, owner, "stale")?
+}

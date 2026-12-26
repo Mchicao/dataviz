@@ -1,0 +1,277 @@
+namespace dv.store_platform_check
+
+priv fn enabled() -> dv.store_platform.LifecycleSettings { dv.store_platform.LifecycleSettings { enabled: true } }
+
+priv fn bindings_are_write_once() needs { sql.Db, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    let copy = "${seed.project}-v2"
+    let legacy = "${seed.project}-v3"
+    empty_version(seed, copy, 2)?
+    empty_version(seed, legacy, 3)?
+    provide { FakeStorage(.None) } {
+        let datasets = json("{\"b\":{},\"a\":{}}")?
+        let .Some(items) = dv.store_platform.prepare_snapshots(seed.tenant, .Some(datasets))? else {
+            fail dv.service_core.ServiceError.internal("failed: datasets are prepared")
+        }
+        dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+            dv.store_platform.bind_prepared_snapshots(tx, seed.tenant, seed.version, items)?
+            dv.store_platform.bind_prepared_snapshots(tx, seed.tenant, seed.version, items)?
+            dv.store_platform.inherit_dataset_bindings(tx, seed.tenant, seed.version, copy)?
+            dv.store_platform.inherit_dataset_bindings(tx, seed.tenant, legacy, legacy)?
+        })?
+        let digests = read_text(
+            seed.tenant,
+            "SELECT count(DISTINCT dataset_binding_sha256)::text || ':' || (SELECT count(*) FROM version_dataset_bindings WHERE tenant_id=$$1) FROM versions WHERE tenant_id=$$1 AND id IN ($$2,$$3)",
+            [sql.text(seed.tenant), sql.text(seed.version), sql.text(copy)],
+        )?
+        expect(digests == "1:4", "a copy inherits every binding")?
+        let .Some(fewer) = dv.store_platform.prepare_snapshots(seed.tenant, .Some(json("{\"a\":{}}")?))? else {
+            fail dv.service_core.ServiceError.internal("failed: datasets are prepared")
+        }
+        refused(try dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+            dv.store_platform.bind_prepared_snapshots(tx, seed.tenant, seed.version, fewer)?
+        }), 409, "write-once")?
+        refused(try dv.store.tenant(other.tenant, |mut tx: dv.store.Tenant| {
+            dv.store_platform.bind_prepared_snapshots(tx, other.tenant, other.version, items)?
+        }), 400, "Snapshot binding identity mismatch")?
+        refused(try dv.store.tenant(other.tenant, |mut tx: dv.store.Tenant| {
+            dv.store_platform.inherit_dataset_bindings(tx, other.tenant, seed.version, other.version)?
+        }), 404, "")?
+        refused(try dv.store_platform.prepare_snapshots(seed.tenant, .Some(json("[]")?)), 400, "datasets materialization is invalid")?
+    }
+    let reachable = dv.store_platform.reachable_snapshot_keys(seed.tenant)?
+    expect(reachable.len() == 5, "two manifests, two files and one logical document are reachable")?
+    expect(dv.store_platform.reachable_snapshot_keys(other.tenant)?.is_empty(), "another tenant reaches nothing")?
+    expect((try change(seed.tenant, "UPDATE dataset_snapshots SET manifest_key='elsewhere' WHERE tenant_id=$$1", [sql.text(seed.tenant)])).is_err(), "a stored snapshot is immutable")?
+    let forged = prepared(other.tenant, "a")?
+    let _ = change(
+        other.tenant,
+        "INSERT INTO dataset_snapshots(tenant_id,manifest_sha256,manifest_key,manifest,logical_content_sha256,total_rows,physical_bytes) VALUES ($$1,$$2,'elsewhere',$$3,$$2,2,10)",
+        [sql.text(other.tenant), sql.text(forged.manifest_sha256), sql.text(forged.manifest.to_value().encode())],
+    )?
+    expect(dv.store_platform.reachable_snapshot_keys(other.tenant)?.is_empty(), "an unbound snapshot is not reachable")?
+    let _ = change(
+        other.tenant,
+        "INSERT INTO version_dataset_bindings(tenant_id,version_id,datasource,manifest_sha256,dataset_name) VALUES ($$1,$$2,'a',$$3,'Data a')",
+        [sql.text(other.tenant), sql.text(other.version), sql.text(forged.manifest_sha256)],
+    )?
+    refused(try dv.store_platform.reachable_snapshot_keys(other.tenant), 500, "Invalid retained snapshot identity.")?
+}
+
+priv fn lock_key(tenant_id: str) -> sql.Val { sql.int(dv.store_platform.advisory_key("dataviz:lifecycle:$tenant_id")) }
+
+priv fn lock_is_free(tenant_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    for _ in 0..100 {
+        let free = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<bool> {
+            tx.scalar<bool>("SELECT pg_try_advisory_xact_lock($$1::bigint)", [lock_key(tenant_id)])?
+        })?
+        if free == .Some(true) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn hold_exclusive(tenant_id: str) -> u64 needs { sql.Db, dv.store_platform.Sessions } fails { dv.service_core.ServiceError } {
+    try {
+        let session = dv.store_platform.Sessions.open()?
+        let held = provide { dv.store_platform.LeaseDb(.Some(session)) } {
+            sql.scalar<bool>("SELECT pg_try_advisory_lock($$1::bigint)", [lock_key(tenant_id)])?
+        }
+        if !held { fail sql.Error.Busy }
+        session
+    } catch { e => fail dv.store.failed(e) }
+}
+
+priv fn leases_exclude_maintenance() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    provide { JournalEvents, JournalCache, FakeStorage(.None), dv.store_platform.ImageObjects.Absent } {
+        let _ = Journal.take()
+        let first = dv.store_platform.lifecycle_lease(enabled(), seed.tenant)?
+        let shared = try beside_a_lease(seed, other, first)
+        dv.store_platform.finish_lease(enabled(), move first, true)?
+        if shared is .Err(problem) { fail problem }
+        expect(lock_is_free(seed.tenant)?, "finished leases release the lock")?
+
+        let holder = hold_exclusive(seed.tenant)?
+        refused(try open_and_release(enabled(), seed.tenant), 500, "maintenance is active")?
+        refused(try open_and_release(enabled(), "a/b"), 400, "Invalid artifact key segment")?
+        refused(try open_publication(enabled(), seed, .None), 500, "maintenance is active")?
+        let foreign = dv.store_platform.lifecycle_lease(enabled(), other.tenant)?
+        foreign.release()
+        open_and_release(dv.store_platform.LifecycleSettings {}, seed.tenant)?
+        dv.store_platform.Sessions.close(holder)
+        expect(lock_is_free(seed.tenant)?, "a closed session releases the lock")?
+        refused(try open_publication(enabled(), seed, .Some(Fault.Fenced)), 500, "fenced")?
+        expect(lock_is_free(seed.tenant)?, "a fenced publication releases the lock")?
+    }
+}
+
+priv fn beside_a_lease(seed: Seed, other: Seed, first: dv.store_platform.LifecycleLease) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.TenantCache, dv.store_platform.LifecycleEvents, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let second = dv.store_platform.publication_lease(enabled(), seed.tenant, seed.version)?
+    let own_session = second.session_for(seed.tenant)
+    let foreign_session = second.session_for(other.tenant)
+    let opened = Journal.take()
+    let collecting = try dv.store_platform.collect_snapshot_garbage(enabled(), seed.tenant, wall())
+    dv.store_platform.finish_lease(enabled(), move second, true)?
+    expect(opened == "unfenced", "only a publication checks the fence")?
+    expect(collecting is .Ok(deleted) && deleted == 0, "collection yields to shared leases")?
+    expect(Journal.take() == "scan:0 snapshot_gc_busy", "a busy collection never starts")?
+    expect(first.session_for(seed.tenant) is .None, "a lifecycle lease has no transaction of its own")?
+    expect(own_session.is_some() && foreign_session is .None, "a publication lease serves only its tenant")?
+}
+
+priv fn open_and_release(settings: dv.store_platform.LifecycleSettings, tenant_id: str) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.lifecycle_lease(settings, tenant_id)?
+    lease.release()
+}
+
+priv fn open_publication(settings: dv.store_platform.LifecycleSettings, seed: Seed, fault: Option<Fault>) needs { sql.Db, dv.store_platform.Sessions, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    provide { FakeStorage(fault ?? .None) } {
+        let lease = dv.store_platform.publication_lease(settings, seed.tenant, seed.version)?
+        lease.release()
+    }
+}
+
+priv fn overdue() -> dv.store_platform.LifecycleSettings { dv.store_platform.LifecycleSettings { enabled: true, lease_seconds: 0.0 } }
+
+priv fn finish_overdue(seed: Seed, finished: bool) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.publication_lease(overdue(), seed.tenant, seed.version)?
+    dv.store_platform.finish_lease(overdue(), move lease, finished)?
+}
+
+priv fn finish_overdue_maintenance(seed: Seed) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.lifecycle_lease(overdue(), seed.tenant)?
+    dv.store_platform.finish_lease(overdue(), move lease, false)?
+}
+
+priv fn overdue_leases_need_a_bound_version() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    provide { JournalEvents, FakeStorage(.None) } {
+        let _ = Journal.take()
+        refused(try finish_overdue(seed, false), 500, "Dataset lifecycle lease budget exceeded.")?
+        refused(try finish_overdue_maintenance(seed), 500, "Dataset lifecycle lease budget exceeded.")?
+        expect(Journal.take() == "unfenced", "a refused lease is not reported as published")?
+        finish_overdue(seed, true)?
+        expect(Journal.take() == "unfenced snapshot_publication", "a finished publication is reported")?
+        let _ = change(seed.tenant, "UPDATE versions SET dataset_binding_sha256=$$3 WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed.tenant), sql.text(seed.version), sql.text(std.text.repeat("a", 64))])?
+        finish_overdue(seed, false)?
+        expect(Journal.take() == "unfenced snapshot_publication", "a bound version keeps its publication")?
+    }
+}
+
+priv fn a_lost_session_loses_the_lease() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    provide { JournalEvents, FakeStorage(.None) } {
+        let lease = dv.store_platform.publication_lease(enabled(), seed.tenant, seed.version)?
+        let session = lease.session_for(seed.tenant)
+        let used = try use_and_kill(seed, session)
+        let _ = Journal.take()
+        let retried = try leased_write(seed, session)
+        let again = try leased_write(seed, session)
+        let reported = Journal.take()
+        let finished = try dv.store_platform.finish_lease(enabled(), move lease, true)
+        if used is .Err(problem) { fail problem }
+        expect(retried.is_err() && again.is_err(), "a lost session never reconnects")?
+        expect(reported == "dedicated_postgres_connection_closed", "a lost session is reported once, got $reported")?
+        expect(finished.is_err(), "a lost lease cannot finish")?
+        expect(lock_is_free(seed.tenant)?, "a lost session frees the lock")?
+    }
+}
+
+priv fn leased_write(seed: Seed, session: Option<u64>) -> str needs { sql.Db, dv.store_platform.Sessions } fails { dv.service_core.ServiceError } {
+    provide { dv.store_platform.LeaseDb(session) } {
+        dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| -> str {
+            tx.scalar<str>("SELECT pg_backend_pid()::text || ':' || current_setting('app.tenant_id')", [])? ?? ""
+        })?
+    }
+}
+
+priv fn use_and_kill(seed: Seed, session: Option<u64>) needs { sql.Db, dv.store_platform.Sessions } fails { dv.service_core.ServiceError } {
+    let first = leased_write(seed, session)?
+    expect(first == leased_write(seed, session)?, "every leased transaction uses one connection")?
+    expect(first.ends_with(":${seed.tenant}"), "a leased transaction carries its tenant")?
+    let pid = std.text.replace(first, ":${seed.tenant}", "")
+    let _ = read_text(seed.tenant, "SELECT pg_terminate_backend($$1::text::int)::text", [sql.text(pid)])?
+}
+
+priv fn collected(seed: Seed, fault: Fault) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.ImageObjects, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let _ = Journal.take()
+    provide { JournalEvents, FakeStorage(fault) } {
+        let outcome = if fault == .CacheDown {
+            provide { BrokenCache } { try dv.store_platform.collect_snapshot_garbage(enabled(), seed.tenant, wall()) }
+        } else {
+            provide { JournalCache } { try dv.store_platform.collect_snapshot_garbage(enabled(), seed.tenant, wall()) }
+        }
+        expect(lock_is_free(seed.tenant)?, "collection always releases its lock")?
+        match outcome {
+            .Ok(deleted) => "$deleted ${Journal.take()}"
+            .Err(problem) => "${problem.status} ${Journal.take()}"
+        }
+    }
+}
+
+priv fn collection_is_fenced_and_ordered() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    provide { dv.store_platform.ImageObjects.Absent } {
+        let cases: [(Fault, str); 6] = [
+            (.None, "2 scan:0 begin collect:scanned evict delete finish:fence-1"),
+            (.ScanMissing, "2 scan:0 begin collect:unscanned evict delete finish:fence-1"),
+            (.ScanBroken, "500 scan:0"),
+            (.BeforeDelete, "500 scan:0 begin collect:scanned abort:fence-1"),
+            (.CacheDown, "500 scan:0 begin collect:scanned abort:fence-1"),
+            (.AfterDelete, "500 scan:0 begin collect:scanned evict delete"),
+        ]
+        for case in cases {
+            let seen = collected(seed, case.0)?
+            expect(seen == case.1, "collection order: expected '${case.1}', got '$seen'")?
+        }
+        provide { JournalEvents, JournalCache } {
+            provide { FakeStorage(.None) } {
+                let disabled = try dv.store_platform.collect_snapshot_garbage(dv.store_platform.LifecycleSettings {}, seed.tenant, wall())
+                refused(disabled, 500, "GC requires lifecycle coordination")?
+            }
+            provide { dv.store_platform.SnapshotStorage.Absent } {
+                let missing = try dv.store_platform.collect_snapshot_garbage(enabled(), seed.tenant, wall())
+                refused(missing, 500, "Snapshot storage is not configured")?
+            }
+        }
+    }
+}
+
+priv fn put_image(tenant_id: str, project_id: str, content: str) -> str needs { dv.store_platform.ImageObjects } fails { dv.service_core.ServiceError } {
+    let digest = dv.store.sha256_hex(content)
+    dv.store_platform.persist_image(tenant_id, project_id, digest, content)?
+    digest
+}
+
+priv fn images_follow_their_versions() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, Journal } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_canonical()?
+    let old = std.time.Timestamp { ns: std.time.wall_ns() - 7200000000000 }
+    provide { FakeImages(old) } {
+        let used = put_image(seed.tenant, seed.project, "used")?
+        let unused = put_image(seed.tenant, seed.project, "unused")?
+        let foreign = put_image(other.tenant, other.project, "unused")?
+        let created = dv.service_core.Version {
+            id: seed.version.clone(), project_id: seed.project.clone(), version_number: 1, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        }
+        let plan = "{\"visuals\":[{\"kind\":\"image\",\"image\":{\"sha256\":\"$used\"}}]}"
+        dv.store.create_version(seed.tenant, created, .Some(plan), .None)?
+        expect(dv.store.sha256_hex(dv.store_platform.version_image(seed.tenant, seed.version, used)?) == used, "a referenced image is served")?
+        refused(try dv.store_platform.version_image(seed.tenant, seed.version, unused), 404, "")?
+        refused(try dv.store_platform.version_image(other.tenant, seed.version, used), 404, "")?
+        let seen = collected(seed, .None)?
+        expect(seen.starts_with("3 "), "two snapshots and one image are deleted, got '$seen'")?
+        expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, used)?)?, "a referenced image is kept")?
+        expect(!dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, unused)?)?, "an unused image is deleted")?
+        expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(other.tenant, other.project, foreign)?)?, "another tenant keeps its image")?
+    }
+    provide { FakeImages(wall()) } {
+        let recent = put_image(seed.tenant, seed.project, "recent")?
+        expect(collected(seed, .None)?.starts_with("2 "), "a recent image waits for the grace period")?
+        expect(dv.store_platform.ImageObjects.exists(dv.store_platform.image_key(seed.tenant, seed.project, recent)?)?, "a recent image is kept")?
+    }
+}

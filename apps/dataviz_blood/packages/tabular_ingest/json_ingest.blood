@@ -1,0 +1,184 @@
+namespace dv.tabular_ingest
+
+priv struct JsonColumn {
+    name: str
+    has_bool: bool
+    has_int: bool
+    has_float: bool
+    has_text: bool
+    values: Vec<Scalar>
+}
+
+priv struct JsonTable {
+    columns: Vec<JsonColumn>
+    index: std.BTreeMap<str, u64>
+    rows: u64
+    cells: u64
+    keep: bool
+}
+
+priv fn observe(mut column: JsonColumn, scalar: Scalar) {
+    match scalar {
+        .Null => {}
+        .Bool { .. } => column.has_bool = true,
+        .Int { .. } => column.has_int = true,
+        .Float { .. } => column.has_float = true,
+        .Text { .. } => column.has_text = true,
+    }
+}
+
+priv fn neutral_type(column: JsonColumn) -> str {
+    if column.has_text || (!column.has_bool && !column.has_int && !column.has_float) { return "string" }
+    if column.has_float { return "float" }
+    if column.has_int { "integer" } else { "boolean" }
+}
+
+priv fn column_index(mut table: JsonTable, key: str, mut tracker: Tracker) -> u64 fails { IngestError } {
+    if table.index.get_cloned(key) is .Some(found) { return found }
+    let next = table.columns.len()
+    if next >= tracker.limits.max_columns { fail over("column_budget", "column") }
+    if (table.rows + 1) * (next + 1) > tracker.limits.max_cells { fail over("cell_budget", "cell") }
+    admit_memory(mut tracker, 64 + key.len() + table.rows * 16)?
+    table.index.insert(key.clone(), next)
+    let column = JsonColumn { name: key.clone(), has_bool: false, has_int: false, has_float: false, has_text: false, values: [] }
+    if table.keep {
+        for _ in 0..table.rows { column.values.push(.Null) }
+    }
+    table.columns.push(column)
+    next
+}
+
+priv fn read_member_value(mut scanner: Scanner, data: str, mut tracker: Tracker) -> Scalar fails { IngestError } {
+    let .Some(c) = peek(mut scanner, data) else { fail bad_json("expected value") }
+    if c != '{' && c != '[' { return scan_scalar(mut scanner, data, mut tracker, c)? }
+    let nested = scan_value(mut scanner, data, mut tracker, 0)?
+    let out = ""
+    canonical(mut out, nested, mut tracker)?
+    .Text { value: out }
+}
+
+priv struct RowCell {
+    column: u64
+    value: Scalar
+}
+
+priv fn read_members(mut scanner: Scanner, data: str, mut tracker: Tracker, mut table: JsonTable) -> Vec<RowCell> fails { IngestError } {
+    let out: Vec<RowCell> = []
+    if peek(mut scanner, data) == .Some('}') {
+        scanner.at += 1
+        return out
+    }
+    let seen = std.BTreeMap.new<str, ()>()
+    loop {
+        if peek(mut scanner, data) != .Some('"') { fail bad_json("expected object key") }
+        let key = scan_string(mut scanner, data, tracker.limits.max_string_bytes)?
+        admit_node(mut tracker, 24 + key.len())?
+        if seen.contains(key) { fail duplicate_key() }
+        seen.insert(key.clone(), ())
+        require(mut scanner, data, ':', "expected colon")?
+        let column = column_index(mut table, key, mut tracker)?
+        table.cells += 1
+        if table.cells > tracker.limits.max_cells { fail over("cell_budget", "cell") }
+        let value = read_member_value(mut scanner, data, mut tracker)?
+        observe(mut table.columns[column], value)
+        if table.keep { out.push(RowCell { column, value }) }
+        let next = peek(mut scanner, data)
+        if next != .Some(',') && next != .Some('}') { fail bad_json("expected comma or object end") }
+        scanner.at += 1
+        if next == .Some('}') { return out }
+    }
+}
+
+priv fn read_row(mut scanner: Scanner, data: str, mut tracker: Tracker, mut table: JsonTable) fails { IngestError } {
+    let .Some(c) = peek(mut scanner, data) else { fail bad_json("unterminated root array") }
+    if c != '{' { fail invalid("json_element_not_object", "element ${table.rows} is not a JSON object") }
+    if table.rows >= tracker.limits.max_rows { fail over("row_budget", "row") }
+    if tracker.limits.max_depth < 2 { fail over("depth_budget", "nesting depth") }
+    admit_node(mut tracker, 48)?
+    scanner.at += 1
+    let cells = read_members(mut scanner, data, mut tracker, mut table)?
+    table.rows += 1
+    if table.rows * table.columns.len() > tracker.limits.max_cells { fail over("cell_budget", "cell") }
+    if !table.keep { return }
+    admit_memory(mut tracker, table.columns.len() * 16)?
+    for column in mut table.columns { column.values.push(.Null) }
+    for cell in move cells { table.columns[cell.column].values[table.rows - 1] = cell.value }
+}
+
+priv fn read_table(data: str, mut tracker: Tracker, keep: bool) -> JsonTable fails { IngestError } {
+    let scanner = Scanner { at: 0 }
+    let table = JsonTable { columns: [], index: std.BTreeMap.new<str, u64>(), rows: 0, cells: 0, keep }
+    let .Some(root) = peek(mut scanner, data) else { fail bad_json("empty document") }
+    if root != '[' { fail invalid("json_root_not_array", "root JSON must be an array of objects") }
+    admit_node(mut tracker, 32)?
+    scanner.at += 1
+    let done = peek(mut scanner, data) == .Some(']')
+    if done { scanner.at += 1 }
+    while !done {
+        read_row(mut scanner, data, mut tracker, mut table)?
+        let next = peek(mut scanner, data)
+        if next != .Some(',') && next != .Some(']') { fail bad_json("expected comma or array end") }
+        scanner.at += 1
+        done = next == .Some(']')
+    }
+    if peek(mut scanner, data).is_some() { fail bad_json("trailing data") }
+    check_deadline(tracker.deadline, "JSON")?
+    table
+}
+
+priv fn cell_json(scalar: Scalar, kind: str) -> str {
+    if scalar is .Null { return "null" }
+    if kind == "string" { return quoted(raw_text(scalar)) }
+    match scalar {
+        .Bool { value } => {
+            if kind == "boolean" { return raw_text(scalar) }
+            if kind == "integer" { return if value { "\"1\"" } else { "\"0\"" } }
+            if value { "1.0" } else { "0.0" }
+        }
+        .Int { value } => if kind == "integer" { "\"$value\"" } else { dv.pycompat.float_repr(value.to_f64()) },
+        .Null | .Float { .. } | .Text { .. } => raw_text(scalar),
+    }
+}
+
+priv fn check_output(size: u64, limits: JsonLimits) fails { IngestError } {
+    if size > limits.max_output_bytes { fail budget("output_budget", "JSON output exceeds the output byte budget.") }
+}
+
+priv fn json_response(table: JsonTable, tracker: Tracker) -> str fails { IngestError } {
+    let names: Vec<str> = [quoted(column.name) for column in table.columns]
+    let kinds: Vec<str> = [quoted(neutral_type(column)) for column in table.columns]
+    let out = "{\"protocol\":1,\"status\":\"ok\",\"op\":\"prepare_json\",\"json_version\":1,\"columns\":[${std.text.join(names, ",")}]"
+    out.push(",\"column_types\":[${std.text.join(kinds, ",")}],\"row_count\":${table.rows},\"column_values\":[")
+    if table.keep {
+        for i in 0..table.columns.len() {
+            let kind = neutral_type(table.columns[i])
+            out.push(if i > 0 { ",[" } else { "[" })
+            for j in 0..table.columns[i].values.len() {
+                if j > 0 { out.push(",") }
+                if j % 1024 == 0 {
+                    check_output(out.len(), tracker.limits)?
+                    check_deadline(tracker.deadline, "JSON")?
+                }
+                out.push(cell_json(table.columns[i].values[j], kind))
+            }
+            out.push("]")
+        }
+    }
+    out.push("]}")
+    out
+}
+
+pub fn prepare_json(body: [u8], include_values: bool, limits: JsonLimits) -> str fails { IngestError } {
+    if body.len() > limits.max_bytes { fail over("byte_budget", "byte") }
+    if body.len() >= 3 && body[0] == 0xef && body[1] == 0xbb && body[2] == 0xbf {
+        fail invalid("json_bom_unsupported", "invalid JSON: unexpected UTF-8 BOM")
+    }
+    let data = std.bytes.to_str(body) catch {
+        std.Malformed { .. } => fail invalid("json_invalid_utf8", "JSON file is not valid UTF-8"),
+    }
+    let tracker = new_tracker(body.len(), limits)?
+    let table = read_table(data, mut tracker, include_values)?
+    let out = json_response(table, tracker)?
+    check_output(out.len(), limits)?
+    out
+}

@@ -1,0 +1,108 @@
+namespace dv.service_http
+
+priv fn told(text: str) -> str {
+    let scanned: u64 = 0
+    match scan_head(std.bytes.of_str(text), mut scanned) {
+        .Partial => "partial",
+        .Refused { status } => "$status",
+        .Whole { head } => {
+            let body = if head.chunked { "chunked" } else { "${head.content_length}" }
+            "${head.request.method} ${head.request.authority}|${head.request.path}|${head.request.query} $body ${head.keep_alive}"
+        }
+    }
+}
+
+priv fn with_lines(lines: str) -> str { told("POST / HTTP/1.1\r\n$lines\r\n") }
+
+test "request targets take every form the Rust server takes" {
+    let cases: Vec<(str, str)> = [
+        ("/a/b?x=1&y={2}", "GET |/a/b|x=1&y={2} 0 true"),
+        ("/a\"{b}|~", "GET |/a\"{b}|~| 0 true"),
+        ("/a#b", "GET |/a| 0 true"),
+        ("/?", "GET |/| 0 true"),
+        ("*", "GET |*| 0 true"),
+        ("http://Host:80", "GET Host:80|/| 0 true"),
+        ("HTTPS://u:p%40@h/p?q", "GET u:p%40@h|/p|q 0 true"),
+        ("http://h?q", "GET h|/|q 0 true"),
+        ("ftp://h/p", "GET h|/p| 0 true"),
+        ("host:443", "GET host:443|| 0 true"),
+        ("[::1]:80", "GET [::1]:80|| 0 true"),
+        ("/\u{e9}", "GET |/\u{e9}| 0 true"),
+        ("/a^b", "GET |/a^b| 0 true"),
+        ("/a<b", "400"),
+        ("/a`b", "400"),
+        ("a:1:2", "400"),
+        ("h%41", "400"),
+        ("http://", "400"),
+        ("http://a@/", "400"),
+        ("x/y", "400"),
+    ]
+    for (target, expected) in cases { assert told("GET $target HTTP/1.1\r\n\r\n") == expected }
+}
+
+test "request lines are as strict as the Rust server" {
+    assert told("BREW / HTTP/1.1\r\n\r\n") == "BREW |/| 0 true"
+    assert told("\r\n\nGET / HTTP/1.1\nhost: a\n\n") == "GET |/| 0 true"
+    assert told("GET / HTTP/1.0\r\n\r\n") == "GET |/| 0 false"
+    let refused = [
+        "GET  / HTTP/1.1\r\n\r\n", " GET / HTTP/1.1\r\n\r\n", "G(T / HTTP/1.1\r\n\r\n", "GET / HTTP/1.2\r\n\r\n", "GET / HTTP/2.0\r\n\r\n",
+        "GET /\r\n\r\n", "GET / HTTP/1.1 \r\n\r\n", "GET / HTTP/1.1\r\n a: b\r\n\r\n", "GET / HTTP/1.1\r\na : b\r\n\r\n",
+        "GET / HTTP/1.1\r\na: b\r\n c\r\n\r\n", "GET / HTTP/1.1\r\na: b\rc\r\n\r\n", "GET / HTTP/1.1\r\nab\r\n\r\n",
+    ]
+    for text in refused { assert told(text) == "400" }
+    let partial = ["\r\n", "GE", "GET /", "GET / HTTP/1", "GET / HTTP/1.1\r\n", "GET / HTTP/1.1\r\nhost: a\r\n"]
+    for text in partial { assert told(text) == "partial" }
+}
+
+test "body framing follows the Rust server" {
+    assert with_lines("content-length: 5\r\n") == "POST |/| 5 true"
+    assert with_lines("content-length: 5\r\ncontent-length: 5\r\n") == "POST |/| 5 true"
+    assert with_lines("content-length: 5\r\ncontent-length: 6\r\n") == "400"
+    assert with_lines("content-length: +5\r\n") == "400"
+    assert with_lines("content-length: 5, 5\r\n") == "400"
+    assert with_lines("content-length:\r\n") == "400"
+    assert with_lines("content-length: 18446744073709551615\r\n") == "431"
+    assert with_lines("content-length: 18446744073709551616\r\n") == "400"
+    assert with_lines("transfer-encoding: gzip, Chunked\r\n") == "POST |/| chunked true"
+    assert with_lines("transfer-encoding: chunked, gzip\r\n") == "400"
+    assert with_lines("content-length: 5\r\ntransfer-encoding: chunked\r\n") == "POST |/| chunked false"
+    assert with_lines("transfer-encoding: chunked\r\ncontent-length: 5\r\n") == "POST |/| chunked false"
+    assert told("POST / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n") == "400"
+}
+
+test "connection options decide whether the connection stays" {
+    assert with_lines("connection: x, Close\r\nconnection: keep-alive\r\n") == "POST |/| 0 false"
+    assert told("GET / HTTP/1.0\r\nconnection: Keep-Alive\r\n\r\n") == "GET |/| 0 true"
+}
+
+test "head limits are those of the Rust server" {
+    let hundred = "a: b\r\n".repeat(100)
+    assert with_lines(hundred) == "POST |/| 0 true"
+    assert with_lines("${hundred}c: d\r\n") == "431"
+    let long = "x".repeat(300000)
+    assert with_lines("authorization: $long\r\n") == "POST |/| 0 true"
+    let most = "x".repeat(65533)
+    assert told("GET /$most HTTP/1.1\r\n\r\n").starts_with("GET ")
+    assert told("GET /${most}x HTTP/1.1\r\n\r\n") == "414"
+    let endless = "x".repeat(417792)
+    assert told("GET / HTTP/1.1\r\na: $endless") == "431"
+}
+
+test "a head may arrive one byte at a time" {
+    let text = "GET /p?q HTTP/1.1\r\nhost: a\r\n\r\nrest"
+    let raw = std.bytes.of_str(text)
+    let scanned: u64 = 0
+    let end: u64 = 0
+    for size in 1..raw.len() + 1 {
+        match scan_head(raw[0..size], mut scanned) {
+            .Partial => {}
+            .Refused { .. } => { assert false }
+            .Whole { head } => {
+                end = head.end
+                assert head.request.headers.len() == 1
+                break ()
+            }
+        }
+    }
+    assert end == text.len() - 4
+}

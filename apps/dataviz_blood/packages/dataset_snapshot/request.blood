@@ -1,0 +1,202 @@
+namespace dv.dataset_snapshot
+
+priv fn check_json_budgets(bytes: [u8], max_depth: u64, max_nodes: u64) fails { SnapshotError } {
+    let depth: u64 = 0
+    let nodes: u64 = 0
+    let quoted = false
+    let escaped = false
+    for byte in bytes {
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+            continue
+        }
+        if byte == '{' || byte == '[' {
+            depth += 1
+            if depth > max_depth { fail budget("depth_budget", "Snapshot request exceeds JSON depth budget.") }
+        }
+        if byte == '"' { quoted = true }
+        if (byte == '}' || byte == ']') && depth > 0 { depth -= 1 }
+        if byte == '"' || byte == '{' || byte == '[' || byte == ',' || byte == ':' {
+            nodes += 1
+            if nodes > max_nodes { fail budget("node_budget", "Snapshot request exceeds JSON node budget.") }
+        }
+    }
+}
+
+priv fn parse_document(input: [u8]) -> std.json.Value fails { SnapshotError } {
+    let limits = dv.json.Limits {
+        max_depth: DEFAULT_MAX_DEPTH, max_nodes: input.len() + 1, max_string: input.len(), max_number_len: input.len(),
+    }
+    let policy = dv.json.Policy.standard()
+    policy.duplicates = .LastWins
+    dv.json.parse_with(input, limits, policy) catch {
+        dv.json.ParseError { .. } => fail protocol_invalid("Invalid JSON request.")
+    }
+}
+
+priv fn list_field(request: std.json.Value, key: str) -> view std.json.Value from request fails { SnapshotError } {
+    let .Some(found) = request.get_view(key) else { fail protocol_invalid("Missing $key.") }
+    if !found.is_array() { fail protocol_invalid("Missing $key.") }
+    found
+}
+
+priv fn parse_columns(request: std.json.Value, limits: Limits) -> Vec<str> fails { SnapshotError } {
+    let raw = list_field(request, "columns")?
+    if raw.len() == 0 { fail schema_invalid(MANIFEST_REQUIRED) }
+    if raw.len() > limits.max_columns { fail budget("column_budget", "Dataset exceeds column budget.") }
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let named = item_str(raw, i)
+        let .Some(name) = named else { fail schema_invalid("Column name must be string.") }
+        if name.len() > limits.max_cell_bytes { fail budget("cell_budget", "Column name exceeds cell budget.") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn spend(mut used: u64, amount: u64, limits: Limits) fails { SnapshotError } {
+    used += amount
+    if used > limits.max_memory_bytes { fail budget("memory_budget", "Dataset exceeds memory budget.") }
+}
+
+priv fn parse_rows(request: std.json.Value, width: u64, limits: Limits, deadline: Deadline) -> Vec<Vec<CellInput>>
+    needs { std.sys.Clock } fails { SnapshotError } {
+    let raw = list_field(request, "rows")?
+    if raw.len() > limits.max_rows { fail budget("row_budget", "Dataset exceeds row budget.") }
+    let used: u64 = 0
+    spend(mut used, raw.len() * 24, limits)?
+    let out: Vec<Vec<CellInput>> = []
+    for i in 0..raw.len() {
+        let .Some(row) = raw.at_view(i) else { continue }
+        if !row.is_array() { fail protocol_invalid("Row must be JSON array.") }
+        if row.len() != width { fail invalid("row_width_mismatch", "Dataset row/schema mismatch") }
+        spend(mut used, row.len() * 24, limits)?
+        let cells: Vec<CellInput> = []
+        for at in 0..row.len() {
+            let .Some(item) = row.at_view(at) else { continue }
+            let cell = parse_cell(item, limits.max_cell_bytes)?
+            spend(mut used, estimated_bytes(cell), limits)?
+            cells.push(cell)
+        }
+        out.push(cells)
+        if i % 256 == 0 { deadline.check()? }
+    }
+    out
+}
+
+priv fn prepare_request(request: std.json.Value, limits: Limits, deadline: Deadline) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let allowed: Vec<str> = ["protocol", "op", "staging_dir", "columns", "schema", "rows", "limits"]
+    only_keys(request, allowed, "protocol_invalid", "Unexpected request key.")?
+    let staging = validate_staging_dir(given_text(request, "staging_dir") ?? fail protocol_invalid("Missing staging_dir."))?
+    let columns = parse_columns(request, limits)?
+    let explicit: Option<Vec<PhysicalField>> = match request.get_view("schema") {
+        .Some(raw) => if raw.is_null() { .None } else { .Some(parse_schema_list(raw, limits.max_columns)?) },
+        .None => .None,
+    }
+    let rows = parse_rows(request, columns.len(), limits, deadline)?
+    let result = prepare_snapshot(staging, columns, explicit, rows, limits, deadline)?
+    let out = std.json.object()
+    out.push("file_bytes", whole(result.file_bytes))
+    out.push("file_name", string(result.file_name))
+    out.push("file_sha256", string(result.file_sha256))
+    out.push("logical_content_sha256", string(result.logical_content_sha256))
+    out.push("protocol", whole(PROTOCOL_VERSION))
+    out.push("row_count", whole(result.row_count))
+    out.push("schema", schema_json(result.schema))
+    out.push("source_row_count", whole(result.source_row_count))
+    out.push("status", string("ok"))
+    out.finish()
+}
+
+priv fn parse_file(raw: std.json.Value) -> LoadFileInput needs { std.sys.Fs } fails { SnapshotError } {
+    if !raw.is_object() { fail protocol_invalid("File entry must be object.") }
+    only_keys(raw, ["path", "sha256", "bytes", "rows"], "protocol_invalid", "Unexpected file entry key.")?
+    let path = validate_input_file(given_text(raw, "path") ?? fail protocol_invalid("Missing file path."))?
+    let sha256 = given_text(raw, "sha256") ?? fail protocol_invalid("Missing file sha256.")
+    LoadFileInput { path, sha256, bytes: count(raw, "bytes", "Missing file bytes.")?, rows: count(raw, "rows", "Missing file rows.")? }
+}
+
+priv fn count(owner: std.json.Value, key: str, message: str) -> u64 fails { SnapshotError } {
+    let number = field_u64(owner, key)
+    number ?? fail protocol_invalid(message)
+}
+
+priv fn load_request(request: std.json.Value, limits: Limits, deadline: Deadline) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let allowed: Vec<str> = [
+        "protocol", "op", "output_dir", "schema", "logical_content_sha256", "total_rows", "files", "limits",
+    ]
+    only_keys(request, allowed, "protocol_invalid", "Unexpected request key.")?
+    let output = validate_staging_dir(given_text(request, "output_dir") ?? fail protocol_invalid("Missing output_dir."))?
+    let .Some(raw_schema) = request.get_view("schema") else { fail protocol_invalid("Missing schema.") }
+    let schema = parse_schema_list(raw_schema, limits.max_columns)?
+    let logical = given_text(request, "logical_content_sha256") ?? fail protocol_invalid("Missing logical_content_sha256.")
+    let total_rows = count(request, "total_rows", "Invalid total_rows.")?
+    let raw_files = list_field(request, "files")?
+    if raw_files.len() == 0 { fail invalid("files_required", MANIFEST_REQUIRED) }
+    let files: Vec<LoadFileInput> = []
+    for i in 0..raw_files.len() {
+        if raw_files.at_view(i) is .Some(item) { files.push(parse_file(item)?) }
+    }
+    let result = load_snapshot(output, schema, logical, total_rows, files, limits, deadline)?
+    let out = std.json.object()
+    out.push("ipc_bytes", whole(result.ipc_bytes))
+    out.push("ipc_name", string(result.ipc_name))
+    out.push("ipc_sha256", string(result.ipc_sha256))
+    out.push("logical_content_sha256", string(result.logical_content_sha256))
+    out.push("protocol", whole(PROTOCOL_VERSION))
+    out.push("row_count", whole(result.row_count))
+    out.push("schema", schema_json(result.schema))
+    out.push("status", string("ok"))
+    out.finish()
+}
+
+priv fn too_long() -> SnapshotError { budget("input_budget", "Request exceeds input byte budget.") }
+
+priv fn handle(input: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    if input.len() > MAX_INPUT_BYTES_HARD { fail too_long() }
+    check_json_budgets(input, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES)?
+    let request = parse_document(input)?
+    if !request.is_object() { fail protocol_invalid("Request must be JSON object.") }
+    if count(request, "protocol", "Missing protocol version.")? != PROTOCOL_VERSION {
+        fail unsupported("unsupported_protocol", "Unsupported protocol version.")
+    }
+    let op = given_text(request, "op") ?? fail protocol_invalid("Missing operation.")
+    let limits = parse_limits(request.get_view("limits"))?
+    if input.len() > limits.max_input_bytes { fail too_long() }
+    check_json_budgets(input, limits.max_depth, limits.max_nodes)?
+    let deadline = Deadline.start(limits.deadline_ms)
+    let answer = match op {
+        "prepare" => prepare_request(request, limits, deadline)?,
+        "load" => load_request(request, limits, deadline)?,
+        _ => fail unsupported("unsupported_op", "Unsupported snapshot operation."),
+    }
+    let text = answer.encode()
+    if text.len() > limits.max_output_bytes { fail budget("output_budget", "Snapshot output exceeds output byte budget.") }
+    text
+}
+
+priv fn render_error(error: SnapshotError) -> str {
+    let status = match error.kind {
+        .Budget => "budget",
+        .Invalid => "invalid",
+        .Unsupported => "unsupported",
+    }
+    let out = std.json.object()
+    out.push("code", string(error.code))
+    out.push("message", string(error.message))
+    out.push("protocol", whole(PROTOCOL_VERSION))
+    out.push("status", string(status))
+    out.finish().encode()
+}
+
+pub fn process(input: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } {
+    handle(input) catch { SnapshotError { kind, code, message } => render_error(SnapshotError { kind, code: code.clone(), message: message.clone() }) }
+}

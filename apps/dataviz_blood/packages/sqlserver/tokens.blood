@@ -1,0 +1,105 @@
+namespace dv.sqlserver
+
+priv enum Token {
+    Login
+    Columns { fields: Vec<Column> }
+    Row { values: Vec<Value> }
+    Done { more: bool }
+    PacketSize { size: u64 }
+    Transaction { id: u64 }
+    Other
+}
+
+priv fn environment(data: [u8]) -> Token fails { Error } {
+    let at: u64 = 0
+    let tag = byte(data, mut at)?
+    match tag {
+        4 => {
+            let value = label(data, mut at, 1)?
+            let size = std.num.parse_u64(value) catch { _ => fail .Protocol }
+            if size < 512 || size > 32767 { fail .Protocol }
+            .PacketSize(size)
+        }
+        8 | 11 => {
+            if byte(data, mut at)? != 8 { fail .Protocol }
+            .Transaction(number(data, mut at, 8)?)
+        }
+        9 | 10 | 12 | 17 => .Transaction(0),
+        20 => fail .Protocol,
+        _ => .Other,
+    }
+}
+
+priv fn sized_token(tag: u8, data: [u8]) -> Token fails { Error } {
+    let at: u64 = 0
+    match tag {
+        0xad => {
+            if data.len() < 10 || data[0] > 1 || data.len() != 10 + 2 * data[5].to_u64() { fail .Protocol }
+            let version = big_pair(data, 1) * 65536 + big_pair(data, 3)
+            if version != 0x74000004 && version != 0x730b0003 && version != 0x730a0003 && version != 0x72090002 { fail .Protocol }
+            let _ = unicode(data[6..data.len() - 4])?
+            .Login
+        }
+        0xaa | 0xab => {
+            let code = number(data, mut at, 4)?.to_u32()
+            let _ = take(data, mut at, 2)?
+            for width in [2u64, 1, 1] {
+                let _ = label(data, mut at, width)?
+            }
+            let _ = take(data, mut at, 4)?
+            if at != data.len() { fail .Protocol }
+            if tag == 0xaa { fail .Server(code) }
+            .Other
+        }
+        0xe3 => environment(data)?,
+        0xa9 => {
+            if data.len() % 2 != 0 { fail .Protocol }
+            .Other
+        }
+        _ => .Other,
+    }
+}
+
+priv fn token(bytes: [u8], mut at: u64, fields: Vec<Column>, limit: u64) -> Token fails { Error } {
+    let tag = byte(bytes, mut at)?
+    match tag {
+        0x81 => .Columns(columns(bytes, mut at)?),
+        0xd1 | 0xd2 => .Row(row(bytes, mut at, fields, tag == 0xd2, limit)?),
+        0xfd | 0xfe | 0xff => {
+            let flags = number(bytes, mut at, 2)?
+            let _ = take(bytes, mut at, 10)?
+            if (flags & 0x122) != 0 { fail .Protocol }
+            .Done((flags & 1) != 0)
+        }
+        0x79 => {
+            let _ = take(bytes, mut at, 4)?
+            .Other
+        }
+        0xac => {
+            let _ = take(bytes, mut at, 2)?
+            let _ = label(bytes, mut at, 1)?
+            let _ = take(bytes, mut at, 7)?
+            let col = metadata(bytes, mut at)?
+            let _ = cell(bytes, mut at, col, limit)?
+            .Other
+        }
+        0xa4 | 0xa5 | 0xa9 | 0xaa | 0xab | 0xad | 0xe3 | 0xe4 => {
+            let size = number(bytes, mut at, if tag == 0xe4 { 4 } else { 2 })?
+            if size > 1048576 { fail .Protocol }
+            let data = take(bytes, mut at, size)?
+            sized_token(tag, data) catch {
+                Error.Incomplete => fail .Protocol,
+                problem => fail problem,
+            }
+        }
+        0xae => {
+            while byte(bytes, mut at)? != 255 {
+                let size = number(bytes, mut at, 4)?
+                if size > 1048576 { fail .Protocol }
+                let _ = take(bytes, mut at, size)?
+            }
+            .Other
+        }
+        _ => fail .Protocol,
+    }
+}

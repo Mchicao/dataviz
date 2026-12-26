@@ -1,0 +1,157 @@
+namespace dv.dataviz_server
+
+priv struct ForecastSpec {
+    time: str
+    value: str
+    period: str
+    horizon: u64
+    confidence: f64
+    ignore: u64
+    fill: bool
+    seasonal: bool
+    intervals: bool
+}
+
+priv fn bad_forecast() -> dv.service_core.ServiceError { dv.store_platform.runtime_materialization("Invalid forecast specification.") }
+priv fn large_forecast() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("Forecast exceeds the result row budget.", 413, "QUERY_RESULT_TOO_LARGE") }
+
+priv fn forecast_flag(raw: std.json.Value, key: str, fallback: bool) -> bool fails { dv.service_core.ServiceError } {
+    let .Some(value) = raw.get_view(key) else { return fallback }
+    let .Bool(flag) = value else { fail materialization_failed() }
+    flag
+}
+
+priv fn forecast_count(raw: std.json.Value, key: str) -> u64 fails { dv.service_core.ServiceError } {
+    let .Number(number) = field(raw, key) else { fail materialization_failed() }
+    std.num.parse_u64(number.text) catch { _ => fail materialization_failed() }
+}
+
+priv fn forecast_options(raw: std.json.Value) -> ForecastSpec fails { dv.service_core.ServiceError } {
+    let .Object { keys, .. } = raw else { fail materialization_failed() }
+    for i in 0..keys.len() {
+        if !(keys.get(i) is "time_field" | "value_field" | "period" | "horizon" | "confidence_level" | "ignore_last" | "fill_missing" | "seasonal" | "prediction_intervals") { fail materialization_failed() }
+    }
+    ForecastSpec {
+        time: read_text(raw, "time_field")?, value: read_text(raw, "value_field")?, period: read_text(raw, "period")?, horizon: forecast_count(raw, "horizon")?,
+        confidence: if raw.get_view("confidence_level") is .Some(c) { c.as_f64() ?? fail materialization_failed() } else { 95.0 },
+        ignore: if raw.get_view("ignore_last").is_some() { forecast_count(raw, "ignore_last")? } else { 0 },
+        fill: forecast_flag(raw, "fill_missing", false)?, seasonal: forecast_flag(raw, "seasonal", true)?, intervals: forecast_flag(raw, "prediction_intervals", true)?,
+    }
+}
+
+priv fn bucket(period: str, raw: std.json.Value) -> Option<i64> {
+    let stamp = raw.as_str()?
+    if stamp.len() < 10 || !stamp.is_char_boundary(10) { return .None }
+    let date = std.time.parse_date(stamp[..10]) catch { std.Malformed { .. } => return .None }
+    let day = std.time.days_from_civil(date)
+    match period {
+        "day" => .Some(day),
+        "week" => .Some(day + ((4 - day) % 7 + 7) % 7),
+        "month" => .Some(day - date.day.to_i64() + 1),
+        "quarter" => .Some(std.time.days_from_civil(std.time.add_months_checked(std.time.Date { day: std.time.Day(1), ..date }, -((date.month.to_i64() - 1) % 3))?)),
+        "year" => .Some(std.time.days_from_civil(std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) })),
+        _ => .None,
+    }
+}
+
+priv fn next_period(period: str, days: i64) -> i64 fails { dv.service_core.ServiceError } {
+    let date = std.time.civil_from_days(days)
+    let result: Option<std.time.Date> = match period {
+        "day" => std.time.add_days_checked(date, 1),
+        "week" => std.time.add_days_checked(date, 7),
+        "month" => std.time.add_months_checked(date, 1),
+        "quarter" => std.time.add_months_checked(date, 3),
+        "year" => std.time.add_months_checked(date, 12),
+        _ => .None,
+    }
+    std.time.days_from_civil(result ?? fail bad_forecast())
+}
+
+priv fn forecast_index(data: dv.service_query.Dataset, field_name: str) -> u64 fails { dv.service_core.ServiceError } {
+    for i in 0..data.columns.len() { if data.columns[i] == field_name { return i } }
+    fail dv.store_platform.runtime_materialization("forecast fields are absent from the query result")
+}
+
+priv fn training_series(data: dv.service_query.Dataset, spec: ForecastSpec, max: u64) -> Vec<(i64, f64)> fails { dv.service_core.ServiceError } {
+    let x = forecast_index(data, spec.time)?
+    let y = forecast_index(data, spec.value)?
+    let totals = std.BTreeMap.new<i64, (f64, f64)>()
+    for row in data.rows {
+        if x >= row.len() { fail bad_forecast() }
+        let .Some(day) = bucket(spec.period, row[x].value()?) else { continue }
+        if y >= row.len() { fail bad_forecast() }
+        let numeric = row[y].value()?
+        let v = numeric.as_f64() ?? (std.num.parse_f64(dv.service_http.trimmed(numeric.as_str() ?? "")) catch { std.Malformed { .. } => continue })
+        if !v.is_finite() { continue }
+        let (sum, correction) = totals.get_cloned(day) ?? (0.0, 0.0)
+        let adjusted = v - correction
+        let updated = sum + adjusted
+        totals.insert(day, (updated, (updated - sum) - adjusted))
+    }
+    let train: Vec<(i64, f64)> = []
+    for entry in totals.entries_cloned() {
+        let date = entry.0
+        let amount = entry.1.0
+        if spec.fill && !train.is_empty() {
+            let base = train.len()
+            let (start, previous) = train[base - 1]
+            let day = next_period(spec.period, start)?
+            while day < date {
+                if train.len() >= max { fail large_forecast() }
+                train.push((day, 0.0))
+                day = next_period(spec.period, day)?
+            }
+            let count = (1 + train.len() - base).to_f64()
+            for i in base..train.len() { train[i].1 = previous + (amount - previous) * (i + 1 - base).to_f64() / count }
+        }
+        if train.len() >= max { fail large_forecast() }
+        train.push((date, amount))
+    }
+    if train.is_empty() { fail dv.store_platform.runtime_materialization("forecast series has no numeric dated observations") }
+    train.truncate(train.len().saturating_sub(spec.ignore))
+    if train.len() < 4 { fail dv.store_platform.runtime_materialization("forecast requires at least four training periods") }
+    if spec.horizon > max - train.len() { fail large_forecast() }
+    train
+}
+
+priv fn period_cell(day: i64) -> dv.service_query.Cell { .Scalar(.String("${std.time.format_date(std.time.civil_from_days(day))}T00:00:00")) }
+
+priv fn forecast(data: dv.service_query.Dataset, spec: ForecastSpec, limits: dv.service_query.DuckDBLimits) -> (dv.service_query.Dataset, std.json.Value) fails { dv.service_core.ServiceError } {
+    if spec.horizon == 0 || spec.confidence <= 0.0 || spec.confidence >= 100.0 || spec.value == spec.time { fail bad_forecast() }
+    let end = std.perf.now_ns().checked_add(limits.deadline_ns) catch { _ => fail bad_forecast() }
+    let m: u64 = match spec.period { "day" => 7, "week" => 52, "month" => 12, "quarter" => 4, "year" => 1, _ => fail bad_forecast() }
+    let train = training_series(data, spec, limits.max_result_rows)?
+    let n = train.len()
+    let date = train[n - 1].0
+    let y = [point.1 for point in train]
+    let best = fit(y, 1, end)?
+    if spec.seasonal && m > 1 && n >= 2 * m {
+        if (try fit(y, m, end)) is .Ok(other) && aic(other, n) < aic(best, n) { best = other.clone() }
+    }
+    let z = quantile(spec.confidence)
+    let rows: Vec<Vec<dv.service_query.Cell>> = []
+    for point in train { rows.push([period_cell(point.0), .Scalar(.Float(point.1)), .Scalar(.String("Actual")), .Scalar(.Null), .Scalar(.Null)]) }
+    for step in 1..=spec.horizon {
+        date = next_period(spec.period, date)?
+        let (mean, deviation) = estimate(best, n, step)
+        if !mean.is_finite() || !deviation.is_finite() { fail convergence() }
+        let lower: dv.service_query.Cell = if spec.intervals { .Scalar(.Float(mean - z * deviation)) } else { .Scalar(.Null) }
+        let upper: dv.service_query.Cell = if spec.intervals { .Scalar(.Float(mean + z * deviation)) } else { .Scalar(.Null) }
+        rows.push([period_cell(date), .Scalar(.Float(mean)), .Scalar(.String("Estimate")), lower, upper])
+    }
+    let columns: Vec<str> = [spec.time.clone(), spec.value.clone(), "Forecast Indicator", "Forecast Lower", "Forecast Upper"]
+    let result = dv.service_query.Dataset { name: "${data.name}__forecast", columns, rows, window: .None }
+    let metadata = record_of([
+        ("algorithm", dv.service_http.string("statsmodels.ETSModel")), ("selection", dv.service_http.string("minimum_aic")),
+        ("model", dv.service_http.string("additive_error_additive_trend")), ("seasonal_periods", if best.season.len() > 1 { std.json.Value.from_u64(m) } else { .Null }),
+        ("training_periods", std.json.Value.from_u64(n)), ("horizon", std.json.Value.from_u64(spec.horizon)), ("confidence_level", std.json.Value.from_f64(spec.confidence)),
+        ("fidelity", dv.service_http.string("approximate")), ("limitations", dv.service_http.list_value([dv.service_http.string("Tableau auto-season model selection is proprietary."), dv.service_http.string("DataVIZ selects documented ETS candidates deterministically by AIC.")])),
+    ])
+    (result, metadata.finish())
+}
+
+pub layer ForecastRunner.Live(limits: dv.service_query.DuckDBLimits): dv.service_query.ForecastRunner {
+    fn execute_forecast(data: dv.service_query.Dataset, raw: std.json.Value) -> Option<(dv.service_query.Dataset, std.json.Value)> fails { dv.service_core.ServiceError } {
+        .Some(forecast(data, forecast_options(raw)?, limits)?)
+    }
+}

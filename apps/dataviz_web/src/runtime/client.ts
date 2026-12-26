@@ -9,30 +9,14 @@ import type { HttpRequestError, RuntimeFetch } from './http';
 import {
   RENDER_PLAN_SCHEMA_VERSION,
   RUNTIME_RESULTS_SCHEMA_VERSION,
+  FIGURE_FORMS,
 } from './types';
 import type { RemoteBookmarkStatePayload } from './types';
 import { isVersionRuntimeEndpoint, runtimeEndpointFor } from './endpoints';
+import { tr } from '../uiText';
 
 export type { RuntimeFetch, RuntimeFetchInit, RuntimeResponse } from './http';
 export { isVersionRuntimeEndpoint, runtimeEndpointFor } from './endpoints';
-
-export interface CredentialFinding {
-  readonly kind: string;
-  readonly severity: string;
-  readonly source: string;
-  readonly line: number | null;
-  readonly message: string;
-}
-
-export interface CredentialScanReport {
-  readonly status: string;
-  readonly has_credential_risk: boolean;
-  readonly finding_count: number;
-  readonly redaction_count: number;
-  readonly scanned_file_count: number;
-  readonly sanitized: boolean;
-  readonly findings: readonly CredentialFinding[];
-}
 
 const RUNTIME_ERROR_CODES = [
   'config',
@@ -43,6 +27,7 @@ const RUNTIME_ERROR_CODES = [
   'server',
   'client',
   'materialization_changed',
+  'not_materialized',
   'response',
 ] as const;
 
@@ -60,7 +45,11 @@ export function bookmarksEndpointForRuntime(runtimeEndpoint: string): string {
   return runtimeEndpoint.replace(/\/runtime(?:[?#].*)?$/, '/bookmarks');
 }
 
-type RuntimePageSelection = 'first' | { readonly id: string; readonly materializationToken?: string };
+type RuntimePageSelection = 'first' | {
+  readonly id: string;
+  readonly materializationToken?: string;
+  readonly knownPlan?: RuntimePayload['plan'];
+};
 
 export interface FetchRuntimeOptions {
   readonly endpoint?: string;
@@ -75,6 +64,7 @@ export interface FetchRuntimeOptions {
 }
 
 const ScalarSchema = Schema.Union([Schema.Finite, Schema.String, Schema.Boolean, Schema.Null]);
+const ParameterValueSchema = Schema.Union([Schema.Finite, Schema.String, Schema.Boolean]);
 const RowSchema = Schema.Record(Schema.String, ScalarSchema);
 const QueryResultSchema = Schema.Union([
   ScalarSchema,
@@ -104,7 +94,25 @@ const ForecastSpecSchema = Schema.Struct({
   time_field: Schema.NonEmptyString,
   value_field: Schema.NonEmptyString,
 });
+const FigureSchema = Schema.Struct({
+  fill: Schema.optional(Schema.NullOr(Schema.String)),
+  fill_opacity: Schema.optional(Schema.NullOr(Schema.Finite)),
+  form: Schema.Literals(FIGURE_FORMS),
+  rotation: Schema.optional(Schema.NullOr(Schema.Finite)),
+  stroke: Schema.optional(Schema.NullOr(Schema.String)),
+  stroke_width: Schema.optional(Schema.NullOr(Schema.Finite)),
+  text: Schema.optional(Schema.NullOr(Schema.String)),
+});
 const VisualSpecSchema = Schema.Struct({
+  'shape': Schema.optional(Schema.NullOr(FigureSchema)),
+  map_style: Schema.optional(Schema.NullOr(Schema.String)),
+  image: Schema.optional(Schema.Struct({
+    alt: Schema.optional(Schema.String),
+    content_type: Schema.optional(Schema.String),
+    fit: Schema.optional(Schema.Literals(['contain', 'cover', 'fill', 'none'])),
+    href: Schema.optional(Schema.String),
+    sha256: Schema.optional(Schema.String),
+  })),
   custom_spec: Schema.optional(Schema.NullOr(Schema.declare((value): value is CustomVisualSpec => {
     try {
       parseCustomVisualSpec(value);
@@ -114,6 +122,8 @@ const VisualSpecSchema = Schema.Struct({
     }
   }))),
   data_roles: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  analysis_target: Schema.optional(Schema.NonEmptyString),
+  blended_sources: Schema.optional(Schema.Array(Schema.NonEmptyString)),
   explain_by: Schema.optional(Schema.Array(Schema.Struct({
     alias: Schema.NonEmptyString, entity: Schema.NonEmptyString, name: Schema.NonEmptyString,
   }))),
@@ -124,6 +134,7 @@ const VisualSpecSchema = Schema.Struct({
     Schema.Union([Schema.Number, Schema.String]),
   )),
   kind: Schema.NonEmptyString,
+  labels: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   liveness_policy: Schema.optional(Schema.Literals([
     'requires_marks',
     'allows_empty_state',
@@ -131,11 +142,32 @@ const VisualSpecSchema = Schema.Struct({
   ])),
   name: Schema.NonEmptyString,
   page: Schema.optional(Schema.String),
+  parameter_domain: Schema.optional(Schema.Struct({
+    options: Schema.optional(Schema.Array(Schema.Struct({ label: Schema.String, value: ParameterValueSchema }))),
+    range: Schema.optional(Schema.Struct({
+      max: Schema.optional(ParameterValueSchema),
+      min: Schema.optional(ParameterValueSchema),
+      step: Schema.optional(ParameterValueSchema),
+    })),
+  })),
   properties: Schema.optional(Schema.Struct({
     show_category_labels: Schema.optional(Schema.Boolean),
     show_data_labels: Schema.optional(Schema.Boolean),
   })),
   query: Schema.optional(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
+  role_formats: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  role_labels: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  selection_mode: Schema.optional(Schema.Literals(['single', 'multi', 'range', 'literal_list'])),
+  connect_by: Schema.optional(Schema.String),
+  horizontal: Schema.optional(Schema.Boolean),
+  role_aggregations: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  second_axis: Schema.optional(Schema.NullOr(Schema.Struct({
+    end: Schema.optional(Schema.NullOr(Schema.Finite)),
+    show: Schema.optional(Schema.NullOr(Schema.Boolean)),
+    start: Schema.optional(Schema.NullOr(Schema.Finite)),
+  }))),
+  slicer_style: Schema.optional(Schema.Literals(['buttons', 'dropdown', 'list', 'range'])),
+  stacked: Schema.optional(Schema.Boolean),
   title: Schema.optional(Schema.String),
 });
 const InteractionSpecSchema = Schema.Struct({
@@ -190,24 +222,7 @@ const decodeRemoteBookmark = Schema.decodeUnknownEffect(RemoteBookmarkSchema);
 const decodeRemoteBookmarkList = Schema.decodeUnknownEffect(RemoteBookmarkListSchema);
 const decodeRemoteBookmarkDelete = Schema.decodeUnknownEffect(RemoteBookmarkDeleteSchema);
 
-const CredentialFindingSchema = Schema.Struct({
-  kind: Schema.String,
-  line: Schema.NullOr(PositiveIntegerSchema),
-  message: Schema.String,
-  severity: Schema.String,
-  source: Schema.String,
-});
-const CredentialScanReportSchema = Schema.Struct({
-  finding_count: NonNegativeIntegerSchema,
-  findings: Schema.Array(CredentialFindingSchema),
-  has_credential_risk: Schema.Boolean,
-  redaction_count: NonNegativeIntegerSchema,
-  sanitized: Schema.Boolean,
-  scanned_file_count: NonNegativeIntegerSchema,
-  status: Schema.String,
-});
 const RuntimePayloadSchema = Schema.Struct({
-  credential_scan: Schema.optional(CredentialScanReportSchema),
   materialization_token: Schema.optional(Schema.NonEmptyString),
   page_id: Schema.optional(Schema.NonEmptyString),
   plan: Schema.Struct({
@@ -225,10 +240,16 @@ const RuntimePayloadSchema = Schema.Struct({
       Schema.String,
       Schema.Record(Schema.String, Schema.Unknown),
     )),
+    row_limited: Schema.optional(Schema.Array(Schema.String)),
   }),
 });
 export type RuntimePayload = Schema.Schema.Type<typeof RuntimePayloadSchema>;
 const decodeRuntimePayload = Schema.decodeUnknownEffect(RuntimePayloadSchema);
+const decodePageResults = Schema.decodeUnknownEffect(Schema.Struct({
+  materialization_token: RuntimePayloadSchema.fields.materialization_token,
+  page_id: RuntimePayloadSchema.fields.page_id,
+  results: RuntimePayloadSchema.fields.results,
+}));
 
 function endpointEffect(options: FetchRuntimeOptions) {
   if (options.endpoint) {return Effect.succeed(options.endpoint);}
@@ -239,7 +260,7 @@ function endpointEffect(options: FetchRuntimeOptions) {
   }));
 }
 
-function endpointForPage(endpoint: string, page: RuntimePageSelection | undefined): string {
+function endpointForPage(endpoint: string, page: RuntimePageSelection | undefined, resultsOnly: boolean): string {
   if (!page) {return endpoint;}
   const hashIndex = endpoint.indexOf('#');
   const fragment = hashIndex === -1 ? '' : endpoint.slice(hashIndex);
@@ -250,10 +271,12 @@ function endpointForPage(endpoint: string, page: RuntimePageSelection | undefine
   params.delete('page');
   params.delete('first_page');
   params.delete('materialization_token');
+  params.delete('results_only');
   if (page === 'first') {params.set('first_page', 'true');}
   else {
     params.set('page', page.id);
     if (page.materializationToken) {params.set('materialization_token', page.materializationToken);}
+    if (resultsOnly) {params.set('results_only', 'true');}
   }
   return `${path}?${params}${fragment}`;
 }
@@ -275,6 +298,8 @@ function runtimeErrorFromHttp(error: HttpRequestError): RuntimeClientError {
       ? 'not_found'
       : status === 412
         ? 'materialization_changed'
+      : status === 409 && error.errorCode === 'RUNTIME_NOT_MATERIALIZED'
+        ? 'not_materialized'
       : status >= 500
         ? 'server'
         : 'client';
@@ -288,7 +313,10 @@ function runtimeErrorFromHttp(error: HttpRequestError): RuntimeClientError {
 
 export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: FetchRuntimeOptions) =>
   Effect.gen(function* runFetchRuntime() {
-    const endpoint = endpointForPage(yield* endpointEffect(options), options.page);
+    const page = options.page === 'first' ? undefined : options.page;
+    const expectedToken = page?.materializationToken;
+    const knownPlan = expectedToken ? page?.knownPlan : undefined;
+    const endpoint = endpointForPage(yield* endpointEffect(options), options.page, !!knownPlan);
     const headers = {
       Accept: 'application/json',
       ...options.headers,
@@ -304,7 +332,10 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
       signal: options.signal,
     }).pipe(Effect.mapError(runtimeErrorFromHttp));
 
-    const runtime = yield* decodeRuntimePayload(body).pipe(
+    const decoded = knownPlan && typeof body === 'object' && body !== null && !('plan' in body)
+      ? decodePageResults(body).pipe(Effect.map((data) => ({ ...data, plan: knownPlan })))
+      : decodeRuntimePayload(body);
+    const runtime = yield* decoded.pipe(
       Effect.mapError((cause) => new RuntimeClientError({
         cause,
         code: 'response',
@@ -315,7 +346,6 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
     const expectedPage = options.page === 'first'
       ? runtime.plan.visuals[0] && (runtime.plan.visuals[0].page || 'Overview')
       : options.page?.id;
-    const expectedToken = options.page === 'first' ? undefined : options.page?.materializationToken;
     if (expectedToken && runtime.materialization_token !== expectedToken) {
       return yield* new RuntimeClientError({
         code: 'materialization_changed', endpoint, message: 'runtime materialization changed',
@@ -330,6 +360,30 @@ export const fetchRuntimeEffect = Effect.fn('DataViz.fetchRuntime')((options: Fe
     return runtime;
   }),
 );
+
+export async function fetchDashboardImage(options: FetchRuntimeOptions, digest: string, mime: string): Promise<Blob> {
+  if (!/^[a-f0-9]{64}$/.test(digest) || !/^image\/(png|gif|jpeg|webp|svg\+xml)$/.test(mime)) {
+    throw new Error('Invalid image reference');
+  }
+  const runtime = options.endpoint?.split(/[?#]/, 1)[0] ?? '';
+  const remote = isVersionRuntimeEndpoint(runtime);
+  if (!remote && options.authToken) {throw new Error('Invalid image endpoint');}
+  const endpoint = remote ? runtime.replace(/\/runtime$/, `/images/${digest}`)
+    : `${runtime.slice(0, runtime.lastIndexOf('/') + 1)}images/${digest}`;
+  const response = await Effect.runPromise(requestJsonEffect({
+    endpoint,
+    trustedApiBaseUrl: options.trustedApiBaseUrl ?? options.baseUrl,
+    fetchImpl: options.fetchImpl,
+    headers: { Accept: mime, ...(options.authToken && { Authorization: `Bearer ${options.authToken}` }) },
+    responseType: 'blob',
+    signal: options.signal,
+  }));
+  if (!(response instanceof Blob) || !response.size || response.size > 8 * 1024 * 1024
+    || (remote && response.type.split(';')[0] !== mime)) {
+    throw new Error('Invalid image response');
+  }
+  return remote ? response : response.slice(0, response.size, mime);
+}
 
 export function fetchRuntime(options: FetchRuntimeOptions): Promise<RuntimePayload> {
   return Effect.runPromise(fetchRuntimeEffect(options));
@@ -556,28 +610,23 @@ export function describeRuntimeError(error: unknown): string {
         return '';
       }
       case 'auth': {
-        return 'Se requiere autenticación o el alcance es insuficiente.';
+        return tr('Inicia sesión de nuevo o solicita acceso a este informe.', 'Sign in again or ask for access to this report.');
       }
       case 'not_found': {
-        return 'No se encontró la versión solicitada.';
+        return tr('No se encontró la versión solicitada.', 'The requested version was not found.');
       }
+      case 'client':
+      case 'config':
+      case 'network':
+      case 'response':
       case 'server': {
-        return 'El servicio de runtime no está disponible. Intenta de nuevo más tarde.';
-      }
-      case 'network': {
-        return 'No se pudo contactar el servicio de runtime.';
+        return tr('El servicio de datos no está disponible. Inténtalo de nuevo más tarde.', 'The data service is unavailable. Try again later.');
       }
       case 'materialization_changed': {
-        return 'El reporte se actualizó.';
+        return tr('El informe se actualizó.', 'The report was updated.');
       }
-      case 'response': {
-        return 'El runtime devolvió una respuesta inválida.';
-      }
-      case 'client': {
-        return 'La solicitud al runtime fue rechazada por el servicio.';
-      }
-      case 'config': {
-        return 'El cliente de runtime está mal configurado.';
+      case 'not_materialized': {
+        return tr('Esta versión todavía no tiene datos.', 'This version has no data yet.');
       }
       default: {
         return error.message;

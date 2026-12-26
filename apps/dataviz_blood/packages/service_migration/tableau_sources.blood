@@ -1,0 +1,391 @@
+namespace dv.service_migration
+
+priv const MAX_JOIN_DEPTH: u64 = 32
+priv const LOCAL_CLASSES: [str; 9] = ["hyper", "dataengine", "excel-direct", "excel", "textscan", "msaccess", "semistructpassivestore-direct", "ogrdirect", "webdata-direct"]
+priv const CALCULATED_FILTER: str = "a data source filter uses a calculated column"
+priv const COMPLEX_FILTER: str = "a data source filter is too complex"
+
+priv struct TableauConnection {
+    id: str
+    server: Option<dv.store_platform.SourceServer>
+    reason: str
+    schema: str
+}
+
+priv fn is_local_class(class: str) -> bool {
+    for known in LOCAL_CLASSES {
+        if class == known { return true }
+    }
+    false
+}
+
+priv fn connection_server(doc: dv.tableau_parser.xml.Document, node: u64) -> dv.store_platform.SourceServer fails { Unsupported } {
+    let class = xml_attr(doc, node, "class")
+    let connector: dv.store_platform.SourceConnector = match class {
+        "postgres" => .Postgres,
+        "redshift" => .Redshift,
+        "sqlserver" | "azure_sqldb" | "azure_sql_dw" => .SqlServer,
+        "mysql" => .MySql,
+        "sqlproxy" => fail unsupported("it uses a data source published on Tableau Server; migrate that data source as well"),
+        _ => {
+            if is_local_class(class) { fail unsupported("it reads a local file; upload that file as a data source") }
+            fail unsupported("the \"$class\" connector is not available")
+        }
+    }
+    if !trimmed(xml_attr(doc, node, "one-time-sql")).is_empty() { fail unsupported("it runs initial SQL when it connects") }
+    source_server(connector, xml_attr(doc, node, "server"), xml_attr(doc, node, "port"), xml_attr(doc, node, "dbname"), xml_attr(doc, node, "username"))?
+}
+
+priv fn tableau_connection(doc: dv.tableau_parser.xml.Document, id: str, node: u64) -> TableauConnection {
+    let schema = xml_attr(doc, node, "schema")
+    match (try connection_server(doc, node)) {
+        .Ok(server) => TableauConnection { id: id.clone(), server: .Some(server), reason: "", schema },
+        .Err(refused) => TableauConnection { id: id.clone(), server: .None, reason: refused.reason.clone(), schema },
+    }
+}
+
+priv fn server_of(connection: TableauConnection) -> dv.store_platform.SourceServer fails { Unsupported } {
+    if connection.server is .Some(server) { return server.clone() }
+    fail unsupported(connection.reason)
+}
+
+priv struct RelationReader {
+    connections: Vec<TableauConnection>
+    used: Option<u64>
+    aliases: std.BTreeSet<str>
+}
+
+priv fn use_connection(mut reader: RelationReader, doc: dv.tableau_parser.xml.Document, node: u64) -> TableauConnection fails { Unsupported } {
+    let id = xml_attr(doc, node, "connection")
+    let found: Option<u64> = .None
+    if id.is_empty() && reader.connections.len() == 1 {
+        found = .Some(0)
+    } else {
+        for i in 0..reader.connections.len() {
+            if found.is_none() && reader.connections[i].id == id { found = .Some(i) }
+        }
+    }
+    let .Some(at) = found else { fail unsupported("one of its tables has no connection") }
+    if reader.used is .Some(used) {
+        if reader.connections[used].id != reader.connections[at].id { fail unsupported("it joins tables from different databases") }
+    }
+    reader.used = .Some(at)
+    reader.connections[at].clone()
+}
+
+priv fn relation_alias(mut reader: RelationReader, doc: dv.tableau_parser.xml.Document, node: u64) -> str fails { Unsupported } {
+    let alias = xml_attr(doc, node, "name")
+    if alias.is_empty() || !reader.aliases.insert(alias.clone()) { fail unsupported("its tables do not have unique names") }
+    alias
+}
+
+priv fn read_relation(mut reader: RelationReader, doc: dv.tableau_parser.xml.Document, node: u64, depth: u64) -> dv.store_platform.Relation fails { Unsupported } {
+    if depth > MAX_JOIN_DEPTH { fail unsupported("it joins too many tables") }
+    let kind = xml_attr(doc, node, "type")
+    match kind {
+        "table" => {
+            let connection = use_connection(mut reader, doc, node)?
+            let server = server_of(connection)?
+            let parts = brackets(xml_attr(doc, node, "table"))
+            if parts.is_empty() || parts.len() > 3 { fail unsupported("one of its tables has no name") }
+            if parts.len() == 3 && parts[0] != server.database { fail unsupported("one of its tables is in another database") }
+            let schema = if parts.len() == 1 { connection.schema.clone() } else { parts[parts.len() - 2].clone() }
+            .Table { schema, name: parts[parts.len() - 1].clone(), alias: relation_alias(mut reader, doc, node)? }
+        }
+        "text" => {
+            let _ = server_of(use_connection(mut reader, doc, node)?)?
+            let raw = doc.text_or(node, "").to_owned()
+            if raw.contains("<[") { fail unsupported("its custom SQL uses a Tableau parameter") }
+            let sql = std.text.replace(std.text.replace(raw, "<<", "<"), ">>", ">")
+            .Query { sql: custom_sql(sql)?, alias: relation_alias(mut reader, doc, node)? }
+        }
+        "join" => {
+            let requested = ascii_lower(xml_attr(doc, node, "join"))
+            let join: dv.store_platform.JoinKind = match requested {
+                "" | "inner" => .Inner,
+                "left" => .Left,
+                "right" => .Right,
+                "full" => .Full,
+                _ => fail unsupported("the \"$requested\" join is not supported"),
+            }
+            let sides = xml_children(doc, node, "relation")
+            if sides.len() != 2 { fail unsupported("one of its joins does not have two sides") }
+            let left = read_relation(mut reader, doc, sides[0], depth + 1)?
+            let right = read_relation(mut reader, doc, sides[1], depth + 1)?
+            let on: Vec<dv.store_platform.ColumnPair> = []
+            for expression in xml_grandchildren(doc, node, "clause", "expression") { join_columns(doc, expression, mut on)? }
+            if on.is_empty() { fail unsupported("one of its joins has no condition") }
+            .Join { join, sides: [left, right], on }
+        }
+        "collection" => {
+            let tables = xml_children(doc, node, "relation")
+            if tables.len() != 1 { fail unsupported("it relates several tables instead of joining them") }
+            read_relation(mut reader, doc, tables[0], depth + 1)?
+        }
+        "union" => fail unsupported("it unites several tables"),
+        _ => fail unsupported("the \"$kind\" table type is not supported"),
+    }
+}
+
+priv fn joined_column(doc: dv.tableau_parser.xml.Document, node: u64) -> dv.store_platform.ColumnRef fails { Unsupported } {
+    let source = xml_attr(doc, node, "op")
+    let parts = brackets(source)
+    if parts.len() == 2 && source.starts_with("[") && source.ends_with("]") && xml_children(doc, node, "expression").is_empty() {
+        return column_ref(parts[0], parts[1])
+    }
+    fail unsupported("one of its joins uses a calculation")
+}
+
+priv fn join_columns(doc: dv.tableau_parser.xml.Document, node: u64, mut on: Vec<dv.store_platform.ColumnPair>) fails { Unsupported } {
+    let sides = xml_children(doc, node, "expression")
+    let operator = std.text.ascii_upper_str(xml_attr(doc, node, "op"))
+    if operator == "AND" {
+        for side in sides { join_columns(doc, side, mut on)? }
+        return
+    }
+    if operator != "=" { fail unsupported("one of its joins compares columns with something other than \"=\"") }
+    if sides.len() != 2 { fail unsupported("one of its joins is incomplete") }
+    let left = joined_column(doc, sides[0])?
+    let right = joined_column(doc, sides[1])?
+    on.push(dv.store_platform.ColumnPair { left, right })
+}
+
+priv fn named_connections(doc: dv.tableau_parser.xml.Document, node: u64) -> Vec<TableauConnection> {
+    if xml_attr(doc, node, "class") != "federated" { return [tableau_connection(doc, "", node)] }
+    let out: Vec<TableauConnection> = []
+    for named in xml_grandchildren(doc, node, "named-connections", "named-connection") {
+        let inner = xml_children(doc, named, "connection")
+        if !inner.is_empty() { out.push(tableau_connection(doc, xml_attr(doc, named, "name"), inner[0])) }
+    }
+    out
+}
+
+priv fn column_map(doc: dv.tableau_parser.xml.Document, node: u64) -> std.BTreeMap<str, dv.store_platform.ColumnRef> {
+    let columns = std.BTreeMap.new<str, dv.store_platform.ColumnRef>()
+    for map in xml_grandchildren(doc, node, "cols", "map") {
+        let parts = brackets(xml_attr(doc, map, "value"))
+        if parts.len() == 2 { columns.insert(bare(xml_attr(doc, map, "key")), column_ref(parts[0], parts[1])) }
+    }
+    for record in xml_grandchildren(doc, node, "metadata-records", "metadata-record") {
+        let remote = xml_child_text(doc, record, "remote-name")
+        let local = bare(xml_child_text(doc, record, "local-name"))
+        if xml_attr(doc, record, "class") != "column" || remote.is_empty() || local.is_empty() || columns.contains(local) { continue }
+        columns.insert(local, column_ref(bare(xml_child_text(doc, record, "parent-name")), remote))
+    }
+    columns
+}
+
+priv fn plain_column(reference: str) -> str fails { Unsupported } {
+    let names = brackets(reference)
+    if names.is_empty() { fail unsupported("a data source filter has no column") }
+    let name = names[names.len() - 1].clone()
+    let parts = name.split(":")
+    if parts.len() == 1 { return name }
+    if parts.len() == 3 && parts[0] == "none" && among(["nk", "ok", "qk"], parts[2].clone()) { return parts[1].clone() }
+    fail unsupported("a data source filter uses a derived column")
+}
+
+priv fn is_quoted(raw: str, mark: str) -> bool { raw.len() >= 2 && raw.starts_with(mark) && raw.ends_with(mark) }
+
+priv fn filter_literal(raw: str) -> dv.store_platform.SourceLiteral fails { Unsupported } {
+    if is_quoted(raw, "\"") { return .Text(std.text.replace(raw[1..raw.len() - 1].clone(), "\"\"", "\"")) }
+    if is_quoted(raw, "#") {
+        let date = raw[1..raw.len() - 1].clone()
+        return if date.len() <= 10 { .Date(date) } else { .DateTime(date) }
+    }
+    match raw {
+        "%null%" => .Null,
+        "true" => .Boolean(true),
+        "false" => .Boolean(false),
+        _ => {
+            let parsed: Option<f64> = try std.num.parse_f64(raw)
+            if parsed is .Some(number) && std.f64.is_finite(number) { return .Number(raw.clone()) }
+            fail unsupported("a data source filter has a value that is not supported")
+        }
+    }
+}
+
+priv struct FilterColumns {
+    known: std.BTreeMap<str, dv.store_platform.ColumnRef>
+    any: bool
+}
+
+priv fn compare_column(columns: FilterColumns, reference: str, comparison: dv.store_platform.Comparison, raw: str) -> dv.store_platform.RowFilter fails { Unsupported } {
+    let name = plain_column(reference)?
+    let column = if columns.any { column_ref("", name) } else { columns.known.get_cloned(name) ?? fail unsupported(CALCULATED_FILTER) }
+    .Compare { column, comparison, literal: filter_literal(raw)? }
+}
+
+priv fn group_filter(columns: FilterColumns, doc: dv.tableau_parser.xml.Document, node: u64, outer: str, keep: bool) -> Option<dv.store_platform.RowFilter> fails { Unsupported } {
+    let own = xml_attr(doc, node, "level")
+    let level = if own.is_empty() { outer.clone() } else { own }
+    let nested = xml_children(doc, node, "groupfilter")
+    let function = xml_attr(doc, node, "function")
+    if function == "level-members" && nested.is_empty() && keep { return .None }
+    if function == "member" && nested.is_empty() {
+        let raw = xml_attr(doc, node, "member")
+        if raw == "%all%" && keep { return .None }
+        return .Some(compare_column(columns, level, if keep { .Eq } else { .Ne }, raw)?)
+    }
+    if function == "union" && !nested.is_empty() {
+        let items: Vec<dv.store_platform.RowFilter> = []
+        for item in nested {
+            let .Some(found) = group_filter(columns, doc, item, level, keep)? else { return .None }
+            items.push(found)
+        }
+        return .Some(if keep { .Any { items } } else { .All { items } })
+    }
+    if function == "except" && nested.len() == 2 && keep && xml_attr(doc, nested[0], "function") == "level-members" {
+        return group_filter(columns, doc, nested[1], level, false)?
+    }
+    if function == "range" && nested.is_empty() && keep {
+        let items: Vec<dv.store_platform.RowFilter> = []
+        let from = xml_attr(doc, node, "from")
+        if !from.is_empty() { items.push(compare_column(columns, level, .Ge, from)?) }
+        let to = xml_attr(doc, node, "to")
+        if !to.is_empty() { items.push(compare_column(columns, level, .Le, to)?) }
+        return .Some(.All { items })
+    }
+    fail unsupported(COMPLEX_FILTER)
+}
+
+priv fn read_filter(columns: FilterColumns, doc: dv.tableau_parser.xml.Document, node: u64) -> Vec<dv.store_platform.RowFilter> fails { Unsupported } {
+    let column = xml_attr(doc, node, "column")
+    let class = xml_attr(doc, node, "class")
+    let out: Vec<dv.store_platform.RowFilter> = []
+    if class.is_empty() || class == "categorical" {
+        for group in xml_children(doc, node, "groupfilter") {
+            if group_filter(columns, doc, group, column, true)? is .Some(found) { out.push(found.clone()) }
+        }
+        return out
+    }
+    if class == "quantitative" && among(["", "in-range"], xml_attr(doc, node, "included-values")) {
+        let low = xml_child_text(doc, node, "min")
+        if !low.is_empty() { out.push(compare_column(columns, column, .Ge, low)?) }
+        let high = xml_child_text(doc, node, "max")
+        if !high.is_empty() { out.push(compare_column(columns, column, .Le, high)?) }
+        return out
+    }
+    fail unsupported(COMPLEX_FILTER)
+}
+
+priv fn secured_key(datasource: str, column: str) -> str { "$datasource\0$column" }
+
+priv fn read_datasource(doc: dv.tableau_parser.xml.Document, datasource: u64, entity: std.json.Value, secured: std.BTreeSet<str>) -> dv.store_platform.ExternalSource fails { Unsupported } {
+    let opened = xml_children(doc, datasource, "connection")
+    if opened.is_empty() { fail unsupported("it has no connection") }
+    let node = opened[0]
+    let connections = named_connections(doc, node)
+    let relation: Option<dv.store_platform.Relation> = .None
+    let server: Option<dv.store_platform.SourceServer> = .None
+    for child in doc.child_elements(node) {
+        let tag = doc.name(child).to_owned()
+        if tag != "relation" && !tag.ends_with("...relation") { continue }
+        let reader = RelationReader { connections: connections.clone(), used: .None, aliases: std.BTreeSet.new<str>() }
+        let current = read_relation(mut reader, doc, child, 0)?
+        let .Some(used) = reader.used else { fail unsupported("it has no connection") }
+        let host = server_of(reader.connections[used])?
+        if relation is .Some(before) && server is .Some(earlier) {
+            if before != current || earlier != host { fail unsupported("it describes its tables in two different ways") }
+        }
+        relation = .Some(current)
+        server = .Some(host)
+    }
+    let .Some(rows) = relation else {
+        for connection in connections {
+            if connection.server.is_none() { fail unsupported(connection.reason) }
+        }
+        fail unsupported("it does not list its tables")
+    }
+    let .Some(host) = server else { fail unsupported("it has no connection") }
+    if !xml_grandchildren(doc, datasource, "extract", "filter").is_empty() { fail unsupported("its extract keeps only part of the rows") }
+    let aliases = rows.aliases()
+    let known = std.BTreeMap.new<str, dv.store_platform.ColumnRef>()
+    let locations = std.BTreeMap.new<str, Located>()
+    let mapped = column_map(doc, node)
+    for name in mapped.keys_cloned() {
+        let .Some(column) = mapped.get_cloned(name) else { continue }
+        let owner = if aliases.len() == 1 { aliases[0].clone() } else { column.relation.clone() }
+        if !among(aliases, owner) { continue }
+        let source = column_ref(owner, column.column)
+        known.insert(name.clone(), source.clone())
+        locations.insert(name.clone(), Located { source, types: [] })
+    }
+    let owner = datasource_name(doc, datasource)
+    let columns = FilterColumns { known, any: false }
+    let filters: Vec<dv.store_platform.RowFilter> = []
+    for filter in xml_children(doc, datasource, "filter") {
+        if secured.contains(secured_key(owner, xml_attr(doc, filter, "column"))) { continue }
+        for found in read_filter(columns, doc, filter)? { filters.push(found.clone()) }
+    }
+    bind_columns(entity, Dataset { server: host, relation: rows, filters }, locations)?
+}
+
+pub struct DataSourceFilter {
+    pub datasource: str
+    pub label: str
+    pub column: str
+    pub rows: Vec<dv.store_platform.RowFilter>
+    pub refused: Option<str>
+}
+
+pub fn DataSourceFilter.obstacle(f: DataSourceFilter, packaged: std.BTreeSet<str>) -> Option<str> {
+    if f.refused is .Some(reason) { return .Some(reason.clone()) }
+    for row in f.rows {
+        for column in row.columns() {
+            if !packaged.contains(column.column) { return .Some(CALCULATED_FILTER) }
+        }
+    }
+    .None
+}
+
+pub fn data_source_filters(xml: str, secured: std.BTreeSet<str>) -> Vec<DataSourceFilter> fails { dv.service_core.ServiceError } {
+    let doc = parse_workbook(xml)?
+    let columns = FilterColumns { known: std.BTreeMap.new<str, dv.store_platform.ColumnRef>(), any: true }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<DataSourceFilter> = []
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        if !seen.insert(name.clone()) { continue }
+        let caption = xml_attr(doc, datasource, "caption")
+        let label = if caption.is_empty() { name.clone() } else { caption }
+        for filter in xml_children(doc, datasource, "filter") {
+            let column = xml_attr(doc, filter, "column")
+            if secured.contains(secured_key(name, column)) { continue }
+            match (try read_filter(columns, doc, filter)) {
+                .Ok(rows) => out.push(DataSourceFilter { datasource: name.clone(), label: label.clone(), column, rows, refused: .None }),
+                .Err(error) => out.push(DataSourceFilter { datasource: name.clone(), label: label.clone(), column, rows: [], refused: .Some(error.reason.clone()) }),
+            }
+        }
+    }
+    out
+}
+
+priv fn reads_local_file(doc: dv.tableau_parser.xml.Document, datasource: u64) -> bool {
+    for node in xml_children(doc, datasource, "connection") {
+        for at in node..doc.subtree_end(node) {
+            if doc.has_local_name(at, "connection") && is_local_class(xml_attr(doc, at, "class")) { return true }
+        }
+    }
+    false
+}
+
+pub fn tableau_sources(xml: str, semantic_model: std.json.Value, secured: std.BTreeSet<str>, with_data: std.BTreeSet<str>) -> Vec<dv.store_platform.EntitySource> fails { dv.service_core.ServiceError } {
+    let doc = parse_workbook(xml)?
+    let entities = items_of(semantic_model, "entities")
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<dv.store_platform.EntitySource> = []
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        for entity in entities {
+            if text_of(entity, "name") != name { continue }
+            if !seen.insert(name.clone()) || with_data.contains(name) && reads_local_file(doc, datasource) { break }
+            match (try read_datasource(doc, datasource, entity, secured)) {
+                .Ok(found) => out.push(ready_source(name, found)),
+                .Err(refused) => out.push(refused_source(name, refused.reason)),
+            }
+            break
+        }
+    }
+    out
+}

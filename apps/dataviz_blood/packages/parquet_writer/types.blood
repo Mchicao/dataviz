@@ -1,0 +1,120 @@
+namespace dv.parquet_writer
+
+@derive(Copy, Eq)
+pub enum Codec {
+    Snappy
+    Zstd
+}
+
+@derive(Copy, Eq)
+pub enum TimeUnit {
+    Millis
+    Micros
+    Nanos
+}
+
+@derive(Eq)
+pub enum Kind {
+    Null
+    Boolean
+    Int64
+    Float64
+    Text
+    Binary
+    Date
+    Time { unit: TimeUnit }
+    Timestamp { unit: TimeUnit, timezone: Option<str> }
+    Decimal { precision: u8, scale: u8 }
+    Interval
+}
+
+@derive(Eq)
+pub struct Column {
+    pub name: str
+    pub kind: Kind
+    pub nullable: bool
+}
+
+@derive(Copy)
+pub struct Options {
+    pub codec: Codec
+    pub group_rows: Option<u64> = .Some(1048576)
+    pub group_bytes: Option<u64> = .None
+}
+
+@derive(Eq)
+pub enum WriteError {
+    InvalidOptions
+    InvalidSchema
+    InvalidColumn { column: str }
+    InvalidValue { column: str }
+    PageTooLarge { column: str }
+    RowWidth
+}
+
+@derive(Copy, Eq)
+enum Shape {
+    Boolean
+    Narrow
+    Word
+    Real
+    Raw
+    Fixed { width: u64 }
+}
+
+priv fn decimal_width(precision: u8) -> u64 {
+    let limits: [u8; 7] = [21, 23, 26, 28, 31, 33, 35]
+    for i in 0..7u64 {
+        if precision <= limits[i] { return i + 9 }
+    }
+    16
+}
+
+priv fn shape_of(kind: Kind) -> Shape {
+    match kind {
+        .Boolean => .Boolean,
+        .Null | .Date => .Narrow,
+        .Int64 | .Time { .. } | .Timestamp { .. } => .Word,
+        .Float64 => .Real,
+        .Text | .Binary => .Raw,
+        .Decimal { precision, .. } => if precision <= 9 { .Narrow } else if precision <= 18 { .Word } else { .Fixed { width: decimal_width(precision) } },
+        .Interval => .Fixed { width: 12 },
+    }
+}
+
+priv fn arrow_unit(unit: TimeUnit) -> arrow.TimeUnit {
+    match unit {
+        .Millis => .Millisecond,
+        .Micros => .Microsecond,
+        .Nanos => .Nanosecond,
+    }
+}
+
+priv fn arrow_type(kind: Kind) -> Option<arrow.DataType> {
+    let found: arrow.DataType = match kind {
+        .Null => .Null,
+        .Boolean => .Boolean,
+        .Int64 => .Int64,
+        .Float64 => .Float64,
+        .Text => .Utf8,
+        .Binary => .Binary,
+        .Date => .Date32,
+        .Time { unit } => .Time64 { unit: arrow_unit(unit) },
+        .Timestamp { unit, timezone } => .Timestamp { unit: arrow_unit(unit), timezone: timezone.clone() },
+        .Decimal { precision, scale } => .Decimal128 { precision, scale: scale.to_i8() },
+        .Interval => { return .None }
+    }
+    .Some(found)
+}
+
+priv fn embedded_schema(columns: Vec<Column>) -> Option<str> fails { WriteError } {
+    let fields: Vec<arrow.Field> = []
+    for column in columns {
+        let .Some(found) = arrow_type(column.kind) else { return .None }
+        fields.push(arrow.Field.new(column.name, found, column.nullable))
+    }
+    let schema = arrow.Schema.new(fields)
+    let message = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut message, schema, arrow.IpcWriteOptions {}) catch { _ => fail WriteError.InvalidSchema }
+    .Some(std.enc.base64_str(message.view_of(), .Standard))
+}

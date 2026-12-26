@@ -1,0 +1,164 @@
+namespace dv.service_catalog
+
+priv const ANALYSIS_KEYS: [str; 6] = ["path", "tree", "mode", "target", "question", "context"]
+priv const CONTEXT_KEYS: [str; 4] = ["measure", "group_by", "filters", "top"]
+
+priv fn require_list(value: std.json.Value, max: u64, message: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail bookmark_validation_error(message) }
+    if items.len() > max { fail bookmark_validation_error(message) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+priv fn copy_scalar(from: std.json.Value, mut out: std.json.ObjectBuilder, message: str) fails { dv.service_core.ServiceError } {
+    if from.get_view("value") is .Some(value) {
+        if !is_safe_scalar(value) { fail bookmark_validation_error(message) }
+        out.push("value", value)
+    }
+}
+
+priv fn require_object(value: std.json.Value, message: str) fails { dv.service_core.ServiceError } {
+    if !value.is_object() { fail bookmark_validation_error(message) }
+}
+
+priv fn check_tree(parents: std.BTreeMap<str, Option<str>>) fails { dv.service_core.ServiceError } {
+    for entry in parents.entries_cloned() {
+        if entry.1 is .Some(parent) && !parents.contains(parent) { fail bookmark_validation_error("Analysis tree references unknown parent.") }
+        let visited = std.BTreeSet.new<str>()
+        let _ = visited.insert(entry.0.clone())
+        let cursor = entry.1.clone()
+        while cursor is .Some(current) {
+            let key = current.clone()
+            if !visited.insert(key.clone()) { fail bookmark_validation_error("Analysis tree contains a cycle.") }
+            cursor = match parents.get_view(key) {
+                .Some(next) => next.to_owned()
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn validate_tree(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let nodes: Vec<std.json.Value> = []
+    let parents = std.BTreeMap.new<str, Option<str>>()
+    for item in require_list(raw, MAX_ANALYSIS_TREE_NODES, "Invalid analysis tree.")? {
+        require_object(item, "Invalid analysis tree node.")?
+        only_keys(item, ["key", "alias", "value", "parent"], "Unexpected analysis tree node key.")?
+        let key = state_string(item.get_view("key"), 1, 120, true, false)?
+        let alias = state_string(item.get_view("alias"), 1, 200, true, false)?
+        if parents.contains(key) { fail bookmark_validation_error("Duplicate analysis tree node key.") }
+        let parent: Option<str> = .None
+        if item.get_view("parent") is .Some(found) && !found.is_null() { parent = .Some(state_string(.Some(found), 1, 120, false, false)?) }
+        let clean = std.json.object()
+        clean.push("key", json_text(key))
+        clean.push("alias", json_text(alias))
+        copy_scalar(item, mut clean, "Invalid analysis tree node value.")?
+        if parent is .Some(name) { clean.push("parent", json_text(name)) }
+        parents.insert(key, parent)
+        nodes.push(clean.finish())
+    }
+    check_tree(parents)?
+    json_list(move nodes)
+}
+
+priv fn reference(raw: std.json.Value, allowed: [str]) -> std.json.ObjectBuilder fails { dv.service_core.ServiceError } {
+    only_keys(raw, allowed, "Invalid analysis field reference.")?
+    let name = state_string(raw.get_view("name"), 1, 256, true, false)?
+    let entity = state_string(raw.get_view("entity"), 0, 256, true, false)?
+    let out = std.json.object()
+    out.push("entity", json_text(entity))
+    out.push("name", json_text(name))
+    out
+}
+
+priv fn validate_group(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = reference(raw, ["name", "entity", "grain"])?
+    let grain = member_text(raw, "grain")
+    let absent = match raw.get_view("grain") {
+        .Some(found) => found.is_null()
+        .None => true
+    }
+    if !absent && !is_one_of(grain ?? "", ["year", "quarter", "month"]) { fail bookmark_validation_error("Invalid analysis context group_by grain.") }
+    out.push("grain", json_optional(grain))
+    out.finish()
+}
+
+priv fn validate_context_filter(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = reference(raw, ["name", "entity", "values"])?
+    let .Some(values) = raw.get_view("values") else { fail bookmark_validation_error("Invalid analysis context filter values.") }
+    if !is_scalar_list(values, 1, 500) { fail bookmark_validation_error("Invalid analysis context filter values.") }
+    out.push("values", values)
+    out.finish()
+}
+
+priv fn validate_top(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(top) = raw else { return .Null }
+    if top.is_null() { return .Null }
+    only_keys(top, ["count", "direction"], "Invalid analysis context top.")?
+    let count = whole_number(top.get_view("count")) ?? 0
+    let direction = member_text(top, "direction") ?? ""
+    if count < 1 || count > 1000 || !is_one_of(direction, ["asc", "desc"]) { fail bookmark_validation_error("Invalid analysis context top parameters.") }
+    let out = std.json.object()
+    out.push("count", std.json.Value.from_i64(count))
+    out.push("direction", json_text(direction))
+    out.finish()
+}
+
+priv fn validate_context(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    only_keys(raw, CONTEXT_KEYS, "Invalid analysis question context.")?
+    let missing = "Missing required keys in analysis question context."
+    let .Some(measure) = raw.get_view("measure") else { fail bookmark_validation_error(missing) }
+    let .Some(group_by) = raw.get_view("group_by") else { fail bookmark_validation_error(missing) }
+    let .Some(filters) = raw.get_view("filters") else { fail bookmark_validation_error(missing) }
+    let clean_measure = reference(measure, ["name", "entity"])?.finish()
+    let groups: Vec<std.json.Value> = []
+    for item in require_list(group_by, 2, "Invalid analysis context group_by.")? { groups.push(validate_group(item)?) }
+    let clean_filters: Vec<std.json.Value> = []
+    for item in require_list(filters, 16, "Invalid analysis context filters.")? { clean_filters.push(validate_context_filter(item)?) }
+    let top = validate_top(raw.get_view("top"))?
+    let out = std.json.object()
+    out.push("measure", clean_measure)
+    out.push("group_by", json_list(move groups))
+    out.push("filters", json_list(move clean_filters))
+    out.push("top", top)
+    out.finish()
+}
+
+priv fn validate_path(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let steps: Vec<std.json.Value> = []
+    for step in require_list(raw, MAX_ANALYSIS_TREE_NODES, "Invalid analysis path.")? {
+        only_keys(step, ["alias", "value"], "Invalid analysis path step.")?
+        let clean = std.json.object()
+        clean.push("alias", json_text(state_string(step.get_view("alias"), 1, 200, true, false)?))
+        copy_scalar(step, mut clean, "Invalid analysis path value.")?
+        steps.push(clean.finish())
+    }
+    json_list(move steps)
+}
+
+priv fn validate_analysis(raw: Option<view std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    for entry in state_entries(raw, MAX_BOOKMARK_STATE_ENTRIES, "Invalid analysis state.")? {
+        let key = clean_state_key(entry.0)?
+        let item = entry.1
+        require_object(item, "Invalid analysis entry.")?
+        only_keys(item, ANALYSIS_KEYS, "Unexpected key in analysis entry.")?
+        let clean = std.json.object()
+        if item.get_view("path") is .Some(path) { clean.push("path", validate_path(path)?) }
+        if item.get_view("tree") is .Some(tree) { clean.push("tree", validate_tree(tree)?) }
+        if item.get_view("mode").is_some() {
+            let mode = member_text(item, "mode") ?? ""
+            if !is_one_of(mode, ["high", "low"]) { fail bookmark_validation_error("Invalid analysis mode.") }
+            clean.push("mode", json_text(mode))
+        }
+        copy_string(item, mut clean, "target", 0, 1024, false)?
+        if item.get_view("question") is .Some(question) {
+            clean.push("question", json_text(state_string(.Some(question), 0, 500, false, true)?))
+        }
+        if item.get_view("context") is .Some(context) { clean.push("context", validate_context(context)?) }
+        let state = clean.finish()
+        if state.len() > 0 { out.push(key, state) }
+    }
+    out.finish()
+}

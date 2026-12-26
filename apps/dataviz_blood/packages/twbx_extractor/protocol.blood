@@ -1,0 +1,175 @@
+namespace dv.twbx_extractor
+
+priv const PROTOCOL: str = "dataviz.twbx_extractor.v1"
+priv const MAX_INPUT_BYTES: u64 = 16777216
+priv const MAX_OUTPUT_BYTES: u64 = 16777216
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_JSON_NODES: u64 = 1500000
+priv const MAX_STRING: u64 = 1048576
+priv const MAX_ENTRIES: u64 = 100000
+
+priv struct Rejected {
+    reason: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn answer(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", .Str { value: PROTOCOL.clone() })
+    out.push("status", .Str { value: status.clone() })
+    out
+}
+
+priv fn require_keys(request: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if request.len() != keys.len() { fail rejected("bad_request_keys") }
+    for key in keys {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn string(request: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_str_field") }
+    let .Some(text) = value.as_str() else { fail rejected("bad_str_field") }
+    if text.len() > MAX_STRING { fail rejected("string_budget") }
+    text
+}
+
+priv fn filled_string(request: std.json.Value, key: str, reason: str) -> str fails { Rejected } {
+    let text = string(request, key)?
+    if text.is_empty() || text.contains("\0") { fail rejected(reason) }
+    text
+}
+
+priv fn boolean(request: std.json.Value, key: str) -> bool fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_bool_field") }
+    let .Some(flag) = value.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn signed(request: std.json.Value, key: str) -> i64 fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_int_field") }
+    let .Some(number) = value.as_i64() else { fail rejected("bad_int_field") }
+    number
+}
+
+priv fn unsigned(request: std.json.Value, key: str) -> u64 fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_uint_field") }
+    let .Some(number) = value.as_u64() else { fail rejected("bad_uint_field") }
+    number
+}
+
+priv fn finite(request: std.json.Value, key: str) -> f64 fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_float_field") }
+    let .Some(number) = value.as_f64() else { fail rejected("bad_float_field") }
+    if !std.f64.is_finite(number) { fail rejected("non_finite_float") }
+    number
+}
+
+priv fn read_references(request: std.json.Value) -> Vec<str> fails { Rejected } {
+    let .Some(items) = request.get_view("referenced_paths") else { fail rejected("bad_list_field") }
+    if !items.is_array() { fail rejected("bad_list_field") }
+    if items.len() > MAX_ENTRIES { fail rejected("entries_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail rejected("bad_str_field") }
+        let .Some(text) = item.as_str() else { fail rejected("bad_str_field") }
+        if text.len() > MAX_STRING || text.contains("\0") { fail rejected("string_budget") }
+        out.push(move text)
+    }
+    out
+}
+
+priv fn read_entries(request: std.json.Value) -> Vec<Entry> fails { Rejected } {
+    let .Some(items) = request.get_view("entries") else { fail rejected("bad_entries_field") }
+    if !items.is_array() { fail rejected("bad_entries_field") }
+    if items.len() > MAX_ENTRIES { fail rejected("entries_budget") }
+    let out: Vec<Entry> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail rejected("bad_entry_item") }
+        if !item.is_object() { fail rejected("bad_entry_item") }
+        require_keys(item, ["filename", "external_attr", "file_size", "compress_size", "is_dir"])?
+        out.push(Entry {
+            filename: string(item, "filename")?,
+            external_attr: unsigned(item, "external_attr")?,
+            file_size: unsigned(item, "file_size")?,
+            compress_size: unsigned(item, "compress_size")?,
+            is_dir: boolean(item, "is_dir")?,
+        })
+    }
+    out
+}
+
+priv fn operation_keys(op: str) -> Vec<str> fails { Rejected } {
+    let out: Vec<str> = ["protocol", "op", "output_dir", "is_windows", "archive_size", "max_ratio", "max_ratio_text", "entries"]
+    let extra: Vec<str> = if op == "plan_extract" {
+        ["max_size_bytes"]
+    } else if op == "plan_selective_twb" {
+        ["max_archive_bytes", "max_members", "max_twb_bytes", "max_file_bytes", "max_total_bytes"]
+    } else if op == "plan_selective_members" {
+        ["max_archive_bytes", "max_members", "max_file_bytes", "max_total_bytes", "referenced_paths"]
+    } else {
+        fail rejected("unsupported_op")
+    }
+    out.append_cloned(extra)
+    out
+}
+
+priv fn read_limits(request: std.json.Value, op: str) -> Limits fails { Rejected } {
+    let _ = filled_string(request, "output_dir", "bad_output_dir")?
+    let is_windows = boolean(request, "is_windows")?
+    let archive_size = unsigned(request, "archive_size")?
+    let whole = op == "plan_extract"
+    let max_archive_bytes = if whole { MAX_ARCHIVE_BYTES } else { signed(request, "max_archive_bytes")? }
+    let max_members = if whole { MAX_MEMBERS } else { signed(request, "max_members")? }
+    let max_twb_bytes = if op == "plan_selective_twb" { signed(request, "max_twb_bytes")? } else { std.i64.MAX }
+    let max_file_bytes = if whole { std.i64.MAX } else { signed(request, "max_file_bytes")? }
+    let max_total_bytes = signed(request, if whole { "max_size_bytes" } else { "max_total_bytes" })?
+    let max_ratio = finite(request, "max_ratio")?
+    let max_ratio_text = filled_string(request, "max_ratio_text", "bad_max_ratio_text")?
+    Limits {
+        is_windows, archive_size, max_archive_bytes, max_members, max_twb_bytes, max_file_bytes, max_total_bytes,
+        max_ratio, max_ratio_text,
+    }
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejected, OracleFail } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request") }
+    if !(request.get_view("protocol") is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail rejected("protocol_mismatch")
+    }
+    let .Some(named) = request.get_view("op") else { fail rejected("missing_op") }
+    let .Some(op) = named.as_str() else { fail rejected("missing_op") }
+    require_keys(request, operation_keys(op)?)?
+    let budgets = read_limits(request, op)?
+    let references: Vec<str> = if op == "plan_selective_members" { read_references(request)? } else { [] }
+    let entries = read_entries(request)?
+    if op == "plan_extract" { return plan_extract(entries, budgets)? }
+    if op == "plan_selective_twb" { return plan_selective_twb(entries, budgets)? }
+    plan_selective_members(entries, references, budgets)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { execute(input)? } catch {
+        OracleFail { class, message } => {
+            let out = answer("oracle_error")
+            out.push("class", .Str { value: class.clone() })
+            out.push("message", .Str { value: message.clone() })
+            out.finish()
+        }
+        Rejected { reason } => {
+            let out = answer("rejected")
+            out.push("reason", .Str { value: reason.clone() })
+            out.finish()
+        }
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

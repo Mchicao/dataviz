@@ -15,6 +15,26 @@ test('proposes a canvas title as a text box without data bindings', () => {
   expect(proposal.presentation.pages[0].visuals.at(-1)?.title).toBe('Resumen ejecutivo');
 });
 
+test.each([
+  ['en', 'finance', (value: number) => value.toLocaleString('en-US'), 'glm'],
+  ['es', 'finance', (value: number) => value.toLocaleString('de-DE'), 'glm'],
+  ['en', 'revenue', (value: number) => value.toFixed(1), 'glm'],
+  ['es', 'revenue', (value: number) => value.toFixed(1).replace('.', ','), 'glm'],
+  ['en', 'finance', () => '0', 'local_fallback'],
+])('checks the figures of a specialist answer in %s for %s', async (lang, agent_id, format, mode) => {
+  const id = agent_id === 'finance' ? 'collected' : 'cancellation_rate';
+  const provider = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const { evidence } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content) as { evidence: { id: string; value: number }[] };
+    const { value } = evidence.find((metric) => metric.id === id)!;
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ message: `Total ${format(value)}.`, evidence_ids: [id] }) } }] });
+  });
+  const response = await handleRequest(new Request('https://demo.example/api/agents/chat', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://demo.example', 'CF-Connecting-IP': '192.0.2.1' },
+    body: JSON.stringify({ profile: 'direction', agent_id, prompt: lang === 'en' ? 'Summary' : 'Resumen', branch: '', month: '', lang }),
+  }), { ASSETS: assets, ZAI_API_KEY: 'test-only', AI_PER_IP: limiter(), AI_GLOBAL: limiter() }, provider);
+  await expect(response.json()).resolves.toMatchObject({ mode });
+});
+
 test('sends prior turns to the provider while keeping server rules first', async () => {
   const body = { ...requestBody(), history: [
     { role: 'user', content: 'Use the title Operations' },
@@ -61,6 +81,7 @@ test('switching an agent-proposed key influencers visual to bars restores a nume
   expect(switched.accessibility.alt_text).toBe('Drivers chart');
   expect(switched.subtitle).toBe('Kept');
 });
+
 const assets = { fetch: async () => new Response('<html>Studio</html>') };
 const requestBody = () => {
   const version = createClinicDemo().document.versions[0];

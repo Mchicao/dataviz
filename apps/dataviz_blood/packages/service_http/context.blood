@@ -1,0 +1,132 @@
+namespace dv.service_http
+
+pub bundle Backend = {
+    std.sys.Clock, std.sys.Random, std.sys.Fs, dv.service_core.Callers, Journal, Metrics, Slots, MotionJobs, TokenVerifier, AuthorizationRepository, RuntimeStore,
+    ReadinessChecks, QueryPlanner, AuthoringReadStore, PublicationService, McpStore, ProposalRepository, KnowledgeReadService,
+    EnterpriseKnowledgeService, AnalysisService, NativeAnalysisAgent, AdvancedAnalytics, MotionWorker, RefreshScheduleDirectory,
+    TabularRefreshService, ConnectorCredentialService, PostgresSourceDirectory, ExternalSourceService, TabularStore, UploadStore,
+    WorkspaceService, BookmarkService
+}
+
+pub struct Context {
+    p: dv.service_core.Principal
+    endpoint: Endpoint
+    method: str
+    headers: Vec<Header>
+    path: Vec<PathValue>
+    params: Vec<Parameter>
+    authorizer: Authorizer
+    origin: str
+}
+
+pub fn Context.path_value(context: Context, key: str) -> Option<str> {
+    for entry in context.path {
+        if entry.name == key { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+pub fn Context.id(context: Context, key: str) -> str { context.path_value(key) ?? "" }
+
+pub fn Context.project(context: Context) -> str { context.id("project_id") }
+
+pub fn Context.version(context: Context) -> str { context.id("version_id") }
+
+pub fn Context.resource(context: Context) -> ResourceRef { ResourceRef.project(context.p, context.project()) }
+
+pub fn Context.param_values(context: Context, key: str) -> Vec<str> {
+    for entry in context.params {
+        if entry.name == key { return entry.values.clone() }
+    }
+    []
+}
+
+pub fn Context.param(context: Context, key: str) -> Option<str> {
+    let values = context.param_values(key)
+    if values.is_empty() { .None } else { .Some(values[values.len() - 1].clone()) }
+}
+
+pub fn Context.is(context: Context, method: str) -> bool { context.method == method }
+
+pub fn Context.query_keys(context: Context, allowed: Vec<str>, code: str) fails { dv.service_core.ServiceError } {
+    for entry in context.params {
+        if !allowed.contains(entry.name) || entry.values.len() != 1 { fail invalid(code) }
+    }
+}
+
+pub fn Context.scope(context: Context, required: Vec<dv.service_core.Scope>) fails { dv.service_core.ServiceError } {
+    if (try context.p.authorize(required, context.p.tenant_id)) is .Err(_) { fail denied() }
+}
+
+pub fn Context.unexpired(context: Context) needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if context.p.expires_at.ns <= std.time.wall_ns() { fail denied() }
+}
+
+pub fn Context.authorize(context: Context, permission: dv.service_core.Permission) needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    context.authorizer.authorize(context.p, permission, context.resource())?
+}
+
+pub fn Context.consume(context: Context, units: u64) needs { RuntimeStore } fails { dv.service_core.ServiceError } {
+    RuntimeStore.consume_api_request(context.p.tenant_id, context.p.id, units)?
+}
+
+pub fn Context.json(context: Context, code: str) -> std.json.Value needs { RequestBody, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    read_json(context.headers, MAX_JSON_BODY_BYTES, code)?
+}
+
+pub fn Context.access(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.scope([.Read])?
+    context.query_keys([], "INVALID_PROJECT_ACCESS_REQUEST")?
+    let permissions = context.authorizer.effective_permissions(context.p, context.resource())?
+    if !permissions.contains(dv.service_core.Permission.Read) { fail denied() }
+    let project = RuntimeStore.get_project(context.p.tenant_id, context.project()) catch { problem => fail hide_missing(problem) }
+    if project.tenant_id != context.p.tenant_id || project.id != context.project() { fail denied() }
+    let write = (try context.scope([.Write])) is .Ok(_)
+    let names: Vec<str> = []
+    for permission in permissions {
+        if write || permission == dv.service_core.Permission.Read || permission == dv.service_core.Permission.Consume {
+            names.push(permission.text())
+        }
+    }
+    names.sort()
+    let principal = Record.new()
+    principal.put("id", string(context.p.id))
+    principal.put("tenant_id", string(context.p.tenant_id))
+    principal.put("organization_id", string(context.p.tenant_id))
+    let out = Record.new()
+    out.put("schema_version", string("1.0"))
+    out.put("project_id", string(project.id))
+    out.put("project_name", string(project.name))
+    out.put("principal", principal.finish())
+    out.put("permissions", texts(names))
+    ok(out.finish())?
+}
+
+pub fn Context.answer(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if !(context.endpoint is .Batch | .Advanced | .History | .Detail) { context.consume(1)? }
+    match context.endpoint {
+        .Connectors => {
+            context.scope([.Read])?
+            ok(connectors()?)?
+        }
+        .Access => context.access()?,
+        .Runtime | .Image | .Query | .Batch | .Advanced => context.queries()?,
+        .State | .History | .Detail | .Draft | .Rollback | .Publish | .PublishRollback | .Review | .Approve | .Activate | .Validate
+        | .Preview | .Propose | .DashboardProposal | .ProposalDetail | .Decision => context.authoring()?,
+        .Upload => context.upload()?,
+        .UploadLinks => context.create_link()?,
+        .UploadLinkStatus => context.link_status()?,
+        .SubmitJob => context.submit_job()?,
+        .Job | .CancelJob => context.job()?,
+        .Analysis | .Snapshot | .Replay | .AgentAnalysis | .KnowledgeSearch | .PrivateDocument | .RevokeSource | .Document | .Assets
+        | .Asset | .Metric => context.insight()?,
+        .Bookmarks | .Bookmark | .Share => context.bookmark()?,
+        .DataRoles => context.data_roles()?,
+        .DataSources | .DataSourceLogin | .DataSourceTest | .DataSourceLoad => context.external_sources()?,
+        .Workspaces | .Projects | .Members | .Role | .Remove | .Invitations | .Revoke | .Accept => context.workspace()?,
+        .MotionDraft | .Motion | .MotionJob | .MotionAction => context.motion()?,
+        .Schedules | .Schedule | .Credentials | .Credential | .Tabular | .Postgres | .Prepare | .Csv | .DatasetSchedules
+        | .DatasetCancel | .DatasetRuns => context.sources()?,
+        .Health | .Database | .Ready | .Metrics | .UploadLinkFile => fail denied(),
+    }
+}

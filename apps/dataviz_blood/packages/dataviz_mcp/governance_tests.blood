@@ -1,0 +1,200 @@
+namespace dv.dataviz_mcp
+
+test "mixed actions advertise conservative annotations" {
+    let tools = business_tools()
+    for (name, read, destructive) in [
+        ("inspect_connections", true, false),
+        ("inspect_permissions", true, false),
+        ("manage_publication", false, false),
+        ("import_dashboard", false, true),
+        ("manage_members", false, true),
+        ("manage_knowledge", false, true),
+        ("migrated_connections", false, false),
+    ] {
+        let hints = at(named(tools, name).to_json(), "annotations")
+        assert at(hints, "readOnlyHint") == flag(read)
+        assert at(hints, "idempotentHint") == flag(read)
+        assert at(hints, "destructiveHint") == flag(destructive)
+    }
+}
+
+test "a version batch keeps order and uses one authenticated post" {
+    provide { std.tasks.PoolTasks } {
+        let queries = r#"[{"from_datasource":"x","limit":1},{"from_datasource":"y","select":[{"expression":{"kind":"field_ref","name":"region"}}]}]"#
+        let answer = r#"{"results":[{"status":200,"dataset":{"rows":[]}},{"status":400,"error":"INVALID_QUERY"}]}"#
+        let got = routed("analysis_query", "{\"queries\":$queries,\"version_id\":\"v\"}", "POST /api/versions/v/queries", "{\"queries\":$queries}", answer)
+        assert same(got, answer)
+    }
+}
+
+test "migrated databases and roles reach their routes without logins" {
+    provide { std.tasks.PoolTasks } {
+        let listed = routed("migrated_connections", r#"{"action":"list","project_id":"p"}"#, "GET /api/projects/p/data-sources", "", r#"{"items":[{"entity":"Orders","status":"connected","host":"db.example.com","username":"reader","password":"hidden"}],"warnings":[{"code":"DATA_SOURCE_FILTER_NOT_APPLIED","message":"A filter is missing."}],"advice":[{"code":"ADVICE_DATE_TABLE","message":"Add a calendar."}]}"#)
+        assert text_at(listed, "next").contains("manage_data_sources")
+        assert same(without_member(listed, "next"), r#"{"sources":[{"entity":"Orders","status":"connected","host":"db.example.com"}],"warnings":["A filter is missing."],"advice":["Add a calendar."]}"#)
+        let saved = r#"{"replayed":false,"rows":{"Orders":3}}"#
+        let load = routed("migrated_connections", r#"{"entities":["Orders"],"base_version":2,"base_checksum":"<a64>","action":"load","project_id":"p","idempotency_key":"k"}"#, "POST /api/projects/p/data-sources/load", r#"{"entities":["Orders"],"base_version":2,"base_checksum":"<a64>"}"#, saved)
+        assert same(load, saved)
+        let roles = r#"{"items":[{"role":"West","members":["ana"]}]}"#
+        let changed = routed("manage_data_roles", r#"{"action":"change","project_id":"p","data_role":"West","add":["ana"]}"#, "POST /api/projects/p/data-roles", r#"{"role":"West","add":["ana"]}"#, roles)
+        assert same(changed, roles)
+    }
+}
+
+priv fn send_upload(workbook: str) -> std.json.Value needs { Backend, Journal, std.tasks.Tasks } {
+    let args = doc(r#"{"action":"upload","project_id":"p1","source_name":"Q1 & Q2.twb"}"#)
+    let encoded = std.enc.base64_str(std.bytes.of_str(workbook), .Standard)
+    let result = call("import_dashboard", with_member(args, "content_base64", text(encoded)))
+    let seen = Journal.all()
+    assert seen.len() == 1 && seen[0].line == "POST /api/projects/p1/uploads?name=Q1+%26+Q2.twb"
+    assert seen[0].body == workbook && seen[0].token == CALLER
+    at(result, "structuredContent")
+}
+
+priv fn uploaded(workbook: str, answer: str) -> std.json.Value needs { std.tasks.Tasks } {
+    provide { Journal.Memory } {
+        provide { Scripted([on("*", answer)]) } { send_upload(workbook) }
+    }
+}
+
+test "an agent uploads a dashboard file as raw bytes" {
+    provide { std.tasks.PoolTasks } {
+        let workbook = "<?xml version='1.0'?><workbook/>${" ".repeat(300000)}"
+        let shown = uploaded(workbook, "{\"source_key\":\"tenant/uploads/p1/actor/file.twb\",\"source_name\":\"Q1 & Q2.twb\",\"source_kind\":\"tableau\",\"size_bytes\":${workbook.len()}}").encode()
+        for needle in ["tenant/uploads/p1/actor/file.twb", "Q1 & Q2.twb", "tableau"] { assert shown.contains(needle) }
+    }
+}
+
+test "an agent gets a link for a large file and reads its status" {
+    provide { std.tasks.PoolTasks } {
+        let secret = "dGVuYW50.${"A".repeat(43)}"
+        let made = "{\"link_id\":\"l1\",\"source_name\":\"Q1 & Q2.twbx\",\"source_kind\":\"tableau\",\"upload_url\":\"https://app.test/api/upload-links/file\",\"browser_url\":\"https://app.test/upload#$secret\",\"token\":\"$secret\",\"expires_at\":\"2026-12-25T10:15:00Z\",\"max_bytes\":1073741824}"
+        let link = routed("import_dashboard", r#"{"action":"upload_link","project_id":"p1","source_name":"Q1 & Q2.twbx"}"#, "POST /api/projects/p1/upload-links", r#"{"source_name":"Q1 & Q2.twbx"}"#, made)
+        assert text_at(link, "curl") == "curl -sS -X POST -T \"FILE_PATH\" -H \"X-Upload-Link: $secret\" \"https://app.test/api/upload-links/file\""
+        assert text_at(link, "next").contains("link_status")
+        assert same(without_member(without_member(link, "curl"), "next"), made)
+        let status = r#"{"link_id":"l1","status":"completed","source_key":"tenant/uploads/p1/actor/file.twbx","source_name":"Q1 & Q2.twbx","source_kind":"tableau","size_bytes":5}"#
+        let read = routed("import_dashboard", r#"{"action":"link_status","project_id":"p1","link_id":"l1"}"#, "GET /api/projects/p1/upload-links/l1", "", status)
+        assert same(read, status)
+    }
+}
+
+test "only uploads may exceed the argument budget" {
+    let content = text("A".repeat(100000))
+    provide { Backend.Unused, std.tasks.PoolTasks } {
+        for (name, args) in [
+            ("import_dashboard", with_member(doc(r#"{"action":"status","job_id":"j1"}"#), "content_base64", content.clone())),
+            ("import_dashboard", with_member(doc(r#"{"action":"upload","source_name":"a.twb","content_base64":"AAAA"}"#), "project_id", content.clone())),
+            ("manage_projects", with_member(doc(r#"{"action":"upload"}"#), "content_base64", content.clone())),
+        ] {
+            assert call(name, args).encode().contains("maximum byte budget")
+        }
+    }
+}
+
+test "metadata and review discard raw upstream fields before output checks" {
+    provide { std.tasks.PoolTasks } {
+        let record = r#"{"source_id":"s","project_id":"p","binding_generation":2,"tenant_id":"hidden","key_id":"hidden","token":"hidden","password":"hidden","ciphertext":"hidden"}"#
+        let expected = r#"{"source_id":"s","project_id":"p","binding_generation":2}"#
+        let listed = routed("inspect_connections", r#"{"project_id":"p","action":"list"}"#, "GET /api/projects/p/connector-credentials", "", "{\"credentials\":[$record]}")
+        assert same(listed, "{\"connections\":[$expected]}")
+        let one = routed("inspect_connections", r#"{"project_id":"p","action":"get","source_id":"s"}"#, "GET /api/projects/p/connector-credentials/s", "", record)
+        assert same(one, expected)
+        let candidate = r#"{"id":"c","target_version":2,"requested_by":"hidden","diff_sha256":"digest"}"#
+        for (action, path) in [("request", "publication-requests"), ("request_rollback", "publication-rollback-requests")] {
+            let result = routed("manage_publication", "{\"action\":\"$action\",\"project_id\":\"p\",\"target_version\":2}", "POST /api/projects/p/$path", r#"{"target_version":2}"#, candidate)
+            assert text_at(result, "id") == "c" && !result.encode().contains("hidden")
+        }
+        let raw = "{\"candidate\":$candidate,\"diff_sha256\":\"digest\",\"published_version\":1,\"diff\":{\"target\":{\"password\":\"hidden\",\"ir\":\"${"x".repeat(80000)}\"},\"data_changes\":{\"comparison\":\"verified\",\"sources\":[{\"datasource\":\"hidden\",\"change\":\"modified\"}]}}}"
+        let review = routed("manage_publication", r#"{"action":"review","candidate_id":"c"}"#, "GET /api/publication-candidates/c", "", raw)
+        assert at(review, "source_counts.modified") == number(1) && at(review, "diff_redacted") == flag(true)
+        assert !review.encode().contains("hidden") && !has(review, "diff")
+    }
+}
+
+test "open requests and proposals are listed without people" {
+    provide { std.tasks.PoolTasks } {
+        let requests = routed("manage_publication", r#"{"action":"list","project_id":"p"}"#, "GET /api/projects/p/publication-requests", "", r#"{"items":[{"candidate_id":"c","target_version":2,"kind":"publish","status":"pending","approved":false,"requested_by":"hidden"}]}"#)
+        assert same(at(requests, "items"), r#"[{"candidate_id":"c","target_version":2,"kind":"publish","status":"pending","approved":false}]"#)
+        let proposals = routed("versions", r#"{"action":"list_proposals","project_id":"p"}"#, "GET /api/projects/p/agent/proposals", "", r#"{"items":[{"proposal_id":"a","status":"approved","current":false,"change_count":1,"draft_version_id":"v3","author":"hidden","changes":[{"name":"hidden"}]}]}"#)
+        assert same(at(proposals, "items"), r#"[{"proposal_id":"a","status":"approved","current":false,"change_count":1,"draft_version_id":"v3"}]"#)
+    }
+}
+
+test "jobs invitations and enterprise schedules use distinct routes" {
+    provide { std.tasks.PoolTasks } {
+        let schedule = r#"{"version_id":"v","source_id":"s","interval_seconds":60,"enabled":false}"#
+        for (name, args, line, body, reply) in [
+            ("import_dashboard", r#"{"action":"cancel","job_id":"j"}"#, "POST /api/jobs/j/cancel", "", r#"{"status":"cancelled"}"#),
+            ("inspect_permissions", r#"{"action":"invitations","workspace_id":"w","project_id":"p","limit":4}"#, "GET /api/workspaces/w/projects/p/invitations?limit=4", "", r#"{"items":[]}"#),
+            ("inspect_permissions", r#"{"action":"invitations","workspace_id":"w"}"#, "GET /api/workspaces/w/invitations?limit=10", "", r#"{"items":[]}"#),
+            ("manage_knowledge", r#"{"action":"list_schedules","project_id":"p"}"#, "GET /api/projects/p/refresh-schedules", "", r#"{"schedules":[]}"#),
+            ("manage_knowledge", r#"{"action":"get_schedule","project_id":"p","schedule_id":"r"}"#, "GET /api/projects/p/refresh-schedules/r", "", r#"{"id":"r"}"#),
+            ("manage_knowledge", r#"{"action":"save_schedule","project_id":"p","version_id":"v","source_id":"s","interval_seconds":60,"enabled":false}"#, "POST /api/projects/p/refresh-schedules", schedule, r#"{"id":"r"}"#),
+            ("manage_knowledge", r#"{"action":"revoke_source","project_id":"p","source_id":"jira"}"#, "POST /api/projects/p/knowledge/sources/jira/revoke", "", r#"{"revoked":true}"#),
+        ] {
+            let _ = routed(name, args, line, body, reply)
+        }
+    }
+}
+
+test "member changes carry the expected role and stay below owner" {
+    provide { std.tasks.PoolTasks } {
+        let done = r#"{"changed":true}"#
+        for (args, line, body) in [
+            (r#"{"action":"set_access","workspace_id":"w","project_id":"p","member_id":"ana","access_level":"viewer","current_access":"none"}"#, "POST /api/workspaces/w/projects/p/members/role", r#"{"principal_id":"ana","role":"viewer","expected_role":null}"#),
+            (r#"{"action":"set_access","workspace_id":"w","member_id":"ana","access_level":"editor","current_access":"viewer"}"#, "POST /api/workspaces/w/members/role", r#"{"principal_id":"ana","role":"editor","expected_role":"viewer"}"#),
+            (r#"{"action":"remove","workspace_id":"w","member_id":"ana","current_access":"editor"}"#, "POST /api/workspaces/w/members/remove", r#"{"principal_id":"ana","expected_role":"editor"}"#),
+            (r#"{"action":"revoke_invitation","workspace_id":"w","project_id":"p","invitation_id":"i"}"#, "POST /api/workspaces/w/projects/p/invitations/i/revoke", ""),
+        ] {
+            assert same(routed("manage_members", args, line, body, done), done)
+        }
+        provide { Backend.Unused } {
+            for (level, current) in [("owner", "viewer"), ("viewer", "owner")] {
+                let args = doc("{\"action\":\"set_access\",\"workspace_id\":\"w\",\"member_id\":\"ana\",\"access_level\":\"$level\",\"current_access\":\"$current\"}")
+                assert failed_with(call_as(.Compact, CALLER, "manage_members", args), "MCP_INVALID_ARGUMENT")
+            }
+        }
+    }
+}
+
+test "mixed actions and invalid batches are refused before any request" {
+    let query = r#"{"from_datasource":"x"}"#
+    let crowd = std.text.join([query.clone() for _ in 0..33], ",")
+    provide { Backend.Unused, std.tasks.PoolTasks } {
+        for (name, args) in [
+            ("analysis_query", "{\"queries\":[$query]}"),
+            ("analysis_query", "{\"version_id\":\"v\",\"query\":$query,\"queries\":[$query]}"),
+            ("analysis_query", r#"{"version_id":"v","queries":[]}"#),
+            ("analysis_query", "{\"version_id\":\"v\",\"queries\":[$crowd]}"),
+            ("analysis_query", r#"{"version_id":"v","queries":["select 1"]}"#),
+            ("analysis_query", r#"{"version_id":"v","queries":[{"from_datasource":"x","parameters":{"sql":"select 1"}}]}"#),
+            ("analysis_query", r#"{"version_id":"v","queries":[{"from_datasource":"x","parameters":{"tenant_id":"t"}}]}"#),
+            ("analysis_query", r#"{"version_id":"v","queries":[{"from_datasource":"x","parameters":{"name":"test-caller"}}]}"#),
+            ("manage_publication", r#"{"action":"approve","candidate_id":"c"}"#),
+            ("manage_publication", r#"{"action":"activate","candidate_id":"c"}"#),
+            ("manage_publication", r#"{"action":"request","project_id":"p","target_version":0}"#),
+            ("inspect_connections", r#"{"action":"get","project_id":"p","source_id":"../s"}"#),
+            ("inspect_connections", r#"{"action":"save","project_id":"p","source_id":"s"}"#),
+            ("inspect_permissions", r#"{"action":"invitations","workspace_id":"w","cursor":"a"}"#),
+            ("import_dashboard", r#"{"action":"cancel","job_id":"j","project_id":"p"}"#),
+            ("manage_knowledge", r#"{"action":"save_schedule","project_id":"p","version_id":"v","source_id":"s","interval_seconds":59}"#),
+            ("manage_knowledge", r#"{"action":"revoke_source","project_id":"p","source_id":"../s"}"#),
+        ] {
+            assert failed_with(call_as(.Compact, CALLER, name, doc(args)), "MCP_INVALID_ARGUMENT")
+        }
+    }
+}
+
+test "governance changes stay out of the agent catalog" {
+    let forbidden: Vec<str> = ["credential", "credentials", "secret", "secrets", "publish", "approve", "activate", "rls"]
+    for tool in business_tools() {
+        let names: Vec<str> = [tool.name.clone()]
+        for action in items_of(at(tool.input_schema, "properties.action.enum")) {
+            if action is .Str { value } { names.push(value.clone()) }
+        }
+        for name in names {
+            for part in name.split("_") { assert !forbidden.contains(part) }
+        }
+    }
+}

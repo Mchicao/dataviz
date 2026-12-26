@@ -1,0 +1,207 @@
+namespace dv.service_migration
+
+@derive(Copy, Eq)
+priv enum EntryKind {
+    Missing
+    File
+    Directory
+}
+
+priv struct ProjectEntry {
+    name: str
+    path: str
+    kind: EntryKind
+}
+
+priv fn internal(detail: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(detail) }
+
+priv fn entry_kind(path: str) -> EntryKind needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let found = std.sys.Fs.lstat(path) catch {
+        error => {
+            if error.kind is std.sys.IoKind.NotFound { return .Missing }
+            fail io_failure(error)
+        }
+    }
+    match found.kind {
+        .File => .File,
+        .Dir => .Directory,
+        .Symlink => fail internal("Symlinked or junctioned Power BI artifact is not allowed"),
+        .Other => fail internal("Non-regular Power BI artifact is not allowed"),
+    }
+}
+
+priv fn contained_kind(root: str, path: str) -> EntryKind needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let .Some(relative) = posix_relative(path, root) else { fail internal("Power BI artifact escapes project root") }
+    let current = root.clone()
+    let kind = entry_kind(current)?
+    for part in relative.split("/") {
+        if part.is_empty() { continue }
+        current = join_path(current, part)
+        kind = entry_kind(current)?
+        if kind == EntryKind.Missing { break }
+    }
+    kind
+}
+
+priv fn holds_file(root: str, path: str) -> bool needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    contained_kind(root, path)? == EntryKind.File
+}
+
+priv fn holds_directory(root: str, path: str) -> bool needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    contained_kind(root, path)? == EntryKind.Directory
+}
+
+priv fn sorted_entries(root: str) -> Vec<ProjectEntry> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let entries: Vec<ProjectEntry> = []
+    for found in list_directory(root)? {
+        let path = join_path(root, found.name)
+        entries.push(ProjectEntry { name: found.name.clone(), path, kind: entry_kind(path)? })
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    entries
+}
+
+priv fn read_project_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let raw = std.sys.Fs.read(path) catch { error => fail io_failure(error) }
+    let start: u64 = if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { 3 } else { 0 }
+    let text = std.bytes.to_str(raw[start..raw.len()]) catch { _ => fail internal("PBIP project file is not UTF-8") }
+    let content = dv.pycompat.strip(text)
+    if content.is_empty() { return empty_object() }
+    parse_json(content) catch { _ => fail internal("Invalid JSON in PBIP project") }
+}
+
+pub fn looks_like_pbixproj(root: str) -> bool needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    holds_file(root, join_path(root, ".pbixproj.json"))?
+        || holds_directory(root, join_path(root, "Model"))? && holds_directory(root, join_path(root, "Report"))?
+}
+
+pub fn pbip_model_cache(project: str) -> Option<str> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if entry_kind(project)? != EntryKind.Directory || looks_like_pbixproj(project)? { return .None }
+    let .Some(semantic_model) = locate_semantic_model(project)? else { return .None }
+    let cache = join_path(semantic_model, ".pbi/cache.abf")
+    if holds_file(project, cache)? { .Some(cache) } else { .None }
+}
+
+priv fn resolve_pbip_entry(root: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let found: Vec<str> = []
+    for entry in sorted_entries(root)? {
+        if entry.kind == EntryKind.File && suffix(entry.name) == ".pbip" { found.push(entry.path.clone()) }
+    }
+    if found.is_empty() { fail internal("Directory is not a PBIP project: no .pbip entry file found") }
+    if found.len() > 1 { fail internal("Ambiguous PBIP project: multiple .pbip entry files found") }
+    found[0].clone()
+}
+
+priv fn names_drive(text: str) -> bool {
+    let first = std.text.decode_char(text, 0).len
+    first < text.len() && text.byte(first) == ':'
+}
+
+priv fn resolve_contained_part(root: str, base: str, raw: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let escapes = "PBIP reference escapes project root"
+    let reference = std.text.replace(dv.pycompat.strip(raw), "\\", "/")
+    if reference.is_empty() { fail internal("Unresolved PBIP reference") }
+    if reference.starts_with("/") || names_drive(reference) { fail internal(escapes) }
+    let current = base.clone()
+    for segment in reference.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            if current == root { fail internal(escapes) }
+            current = parent_of(current)
+            continue
+        }
+        if segment.contains(":") { fail internal(escapes) }
+        current = join_path(current, segment)
+        let _ = entry_kind(current)?
+    }
+    if current == root || posix_relative(current, root).is_none() { fail internal(escapes) }
+    if !holds_directory(root, current)? { fail internal("Unresolved PBIP reference") }
+    current
+}
+
+priv fn only_sibling(root: str, extension: str, ambiguous: str) -> Option<str> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let found: Option<str> = .None
+    for entry in sorted_entries(root)? {
+        if entry.kind != EntryKind.Directory || !dv.pycompat.lower(entry.name).ends_with(extension) { continue }
+        if found.is_some() { fail internal(ambiguous) }
+        found = .Some(entry.path.clone())
+    }
+    found
+}
+
+priv fn manifest_report(root: str, manifest: std.json.Value) -> Option<str> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let .Some(artifacts) = manifest.get_view("artifacts") else { return .None }
+    if !artifacts.is_array() { fail internal("Invalid PBIP manifest: artifacts must be a list") }
+    let references: Vec<str> = []
+    for artifact in list_items(artifacts) {
+        let report = member(artifact, "report")
+        let .Some(path) = report.get_view("path") else { continue }
+        references.push(path.as_str() ?? fail internal("Invalid PBIP manifest: report.path must be a string"))
+    }
+    if references.is_empty() { return .None }
+    if references.len() > 1 { fail internal("Ambiguous PBIP manifest: multiple report references declared") }
+    .Some(resolve_contained_part(root, root, references[0])?)
+}
+
+priv fn locate_report(root: str) -> Option<str> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let manifest = read_project_json(resolve_pbip_entry(root)?)?
+    if manifest_report(root, manifest)? is .Some(report) { return .Some(report.clone()) }
+    only_sibling(root, ".report", "Ambiguous PBIP project: multiple .Report directories found")?
+}
+
+priv fn locate_semantic_model(root: str) -> Option<str> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if locate_report(root)? is .Some(report) {
+        let definition = join_path(report, "definition.pbir")
+        if holds_file(root, definition)? {
+            let by_path = member(member(read_project_json(definition)?, "datasetReference"), "byPath")
+            if by_path.get_view("path") is .Some(found) {
+                let path = found.as_str() ?? fail internal("Invalid definition.pbir: datasetReference.byPath.path must be a string")
+                return .Some(resolve_contained_part(root, report, path)?)
+            }
+        }
+    }
+    only_sibling(root, ".semanticmodel", "Ambiguous PBIP project: multiple .SemanticModel directories found")?
+}
+
+priv fn write_under(root: str, relative: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join_path(root, relative)
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    std.sys.Fs.write_atomic(path, std.slice.to_vec<u8>(content))?
+}
+
+priv fn sample_project(root: str, reference: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_under(root, "Sales.pbip", r#"{"artifacts": [{"report": {"path": "Sales.Report"}}]}"#)?
+    write_under(root, "Sales.Report/definition.pbir", "{\"datasetReference\": {\"byPath\": {\"path\": \"$reference\"}}}")?
+    write_under(root, "Sales.SemanticModel/.pbi/cache.abf", "model-cache")?
+}
+
+test "a project offers the model cache its report references" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-pbip") { dir =>
+            sample_project(dir, "../Sales.SemanticModel")?
+            let cache = pbip_model_cache(dir)? ?? ""
+            assert std.sys.Fs.read_text(cache)? == "model-cache"
+        }?
+    }
+}
+
+test "model references cannot leave the project" {
+    provide { std.sys.Host } {
+        for reference in ["../../outside", "/outside", "C:/outside", "..", "../Missing"] {
+            std.test.with_temp_dir("dv-pbip") { dir =>
+                sample_project(dir, reference)?
+                assert (try pbip_model_cache(dir)) is .Err(_)
+            }?
+        }
+    }
+}
+
+test "extracted projects have no model cache" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-pbip") { dir =>
+            std.sys.Fs.make_dir_all(join_path(dir, "Model"))?
+            std.sys.Fs.make_dir_all(join_path(dir, "Report"))?
+            assert pbip_model_cache(dir)? == .None
+        }?
+    }
+}

@@ -1,0 +1,61 @@
+namespace dv.powerbi_compiler
+
+priv fn field_index(roles: Vec<RoleRef>, field: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..roles.len() {
+        let name = after_colon(roles[i].reference)
+        if name == field || name.ends_with(".$field") {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn assign_channel(mut assigned: Vec<str>, index: u64, role: str) -> Option<str> {
+    if !assigned[index].is_empty() { return .Some(assigned[index].clone()) }
+    for candidate in [role.clone(), "comparison_metric", "value", "row", "column", "series", "detail"] {
+        if !assigned.contains(candidate) {
+            assigned[index] = candidate.clone()
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+priv fn deneb(native: str, raw: std.json.Value, mut roles: Vec<RoleRef>) -> Option<std.json.Value> {
+    if !std.text.ascii_lower_str(native).contains("deneb") || roles.is_empty() { return .None }
+    let source = if text_at(raw, ["deneb_spec"]) is .Some(token) { unquote_literal(token) } else { visual_property(raw, "vega", "jsonSpec")? }
+    if source.len() > 65536 { return .None }
+    let parsed: Option<std.json.Value> = try parse_input(source)
+    let spec = parsed?
+    if (text_at(spec, ["$$schema"]) ?? "").contains("/vega/") || has_any(spec, ["marks", "transform"]) { return .None }
+    let layers: Vec<std.json.Value> = [spec.clone()]
+    if has(spec, "layer") { layers = items_of(at(spec, ["layer"])) }
+    if layers.len() > 6 { return .None }
+    let assigned: Vec<str> = []
+    for _ in roles { assigned.push("") }
+    let out: Vec<std.json.Value> = []
+    for layer in layers {
+        if has(layer, "transform") { return .None }
+        let mark = text_at(layer, ["mark"]) ?? text_at(layer, ["mark", "type"]) ?? ""
+        let result = members()
+        put_text(mut result, "mark", if mark == "circle" { "point" } else { mark.clone() })
+        for pair in [("x", "x_axis"), ("y", "y_axis"), ("y2", "comparison_metric"), ("color", "color"), ("size", "size"), ("theta", "value"), ("text", "label")] {
+            let channel = pair.0.clone()
+            let encoding = if has(at(layer, ["encoding"]), channel) { at(layer, ["encoding"]) } else { at(spec, ["encoding"]) }
+            if !has(encoding, channel) { continue }
+            let enc = at(encoding, [channel.clone()])
+            if has_any(enc, ["aggregate", "bin", "timeUnit", "condition", "expr"]) { return .None }
+            let index = field_index(roles, text_at(enc, ["field"])?)?
+            let key = if channel == "text" { "label" } else { channel.clone() }
+            put_text(mut result, "${key}_role", assign_channel(mut assigned, index, pair.1)?)
+        }
+        out.push(finish(move result))
+    }
+    let candidate = object_json([("schema_version", text_json("2.0.0")), ("max_data_points", count_json(1000)), ("layers", list_json(move out))])
+    let normalized: Option<std.json.Value> = try { dv.render_plan.custom_spec(candidate)?.normalized }
+    let checked = normalized?
+    for i in 0..roles.len() { roles[i].role = if assigned[i].is_empty() { "tooltip_$i" } else { assigned[i].clone() } }
+    .Some(checked)
+}

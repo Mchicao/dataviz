@@ -1,0 +1,326 @@
+namespace dv.tableau_formula
+
+priv const REST: i64 = 1073741824
+priv const GUARDED_CONDITION_NODES: u64 = 256
+
+priv fn next(mut args: Vec<Node>) -> Node fails { Fail } {
+    args.pop() catch { NotFound { .. } => fail .Unsupported }
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for c in text.chars() { count += 1 }
+    count
+}
+
+priv fn months_per(unit: str) -> i64 {
+    match unit {
+        "month" => 1,
+        "quarter" => 3,
+        _ => 12,
+    }
+}
+
+priv fn date_part(mut p: Parser, unit: str, move date: Node) -> Node fails { Fail } {
+    match unit {
+        "year" | "quarter" | "month" | "day" | "hour" | "minute" | "second" => func(mut p, unit, [date])?,
+        "weekday" => {
+            let source = date.clone()
+            let start = truncated(mut p, move source, "week_sunday")?
+            let day = truncated(mut p, move date, "day")?
+            let days = func(mut p, "date_diff", [start, day])?
+            let one = whole(mut p, 1)?
+            binary(mut p, "add", move days, move one)?
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn date_add(mut p: Parser, unit: str, move count: Node, move date: Node) -> Node fails { Fail } {
+    let plural = match unit {
+        "day" => "days",
+        "week" => "weeks",
+        "month" | "quarter" | "year" => "months",
+        "hour" => "hours",
+        "minute" => "minutes",
+        "second" => "seconds",
+        _ => fail .Unsupported,
+    }
+    let amount = move count
+    if unit == "quarter" || unit == "year" {
+        let times = whole(mut p, months_per(unit))?
+        amount = binary(mut p, "mul", move amount, move times)?
+    }
+    let label = text_literal(mut p, plural)?
+    func(mut p, "date_add", [date, label, amount])?
+}
+
+priv fn part_difference(mut p: Parser, unit: str, move start: Node, move end: Node) -> Node fails { Fail } {
+    let earlier = func(mut p, unit, [start])?
+    let later = func(mut p, unit, [end])?
+    binary(mut p, "sub", move later, move earlier)?
+}
+
+priv fn date_difference(mut p: Parser, unit: str, move start: Node, move end: Node) -> Node fails { Fail } {
+    match unit {
+        "day" => {
+            let from = truncated(mut p, move start, "day")?
+            let to = truncated(mut p, move end, "day")?
+            func(mut p, "date_diff", [from, to])?
+        }
+        "week" => {
+            let from = truncated(mut p, move start, "week_sunday")?
+            let to = truncated(mut p, move end, "week_sunday")?
+            let days = func(mut p, "date_diff", [from, to])?
+            let week = whole(mut p, 7)?
+            let weeks = binary(mut p, "div", move days, move week)?
+            func(mut p, "to_integer", [weeks])?
+        }
+        "year" => part_difference(mut p, "year", move start, move end)?,
+        "quarter" | "month" => {
+            let from = start.clone()
+            let to = end.clone()
+            let years = part_difference(mut p, "year", move from, move to)?
+            let count = whole(mut p, 12 / months_per(unit))?
+            let base = binary(mut p, "mul", move years, move count)?
+            let rest = part_difference(mut p, unit, move start, move end)?
+            binary(mut p, "add", move base, move rest)?
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn date_function(mut p: Parser, function: str, move args: Vec<Node>) -> Node fails { Fail } {
+    args.reverse()
+    let .Some(text) = literal_text(next(mut args)?) else { fail .Unsupported }
+    let unit = std.text.ascii_lower_str(text)
+    let first = next(mut args)?
+    let out = if function == "datepart" {
+        date_part(mut p, unit, move first)?
+    } else {
+        let second = next(mut args)?
+        if function == "dateadd" {
+            date_add(mut p, unit, move first, move second)?
+        } else {
+            date_difference(mut p, unit, move first, move second)?
+        }
+    }
+    if !args.is_empty() { fail .Unsupported }
+    out
+}
+
+priv fn mid(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    if count > 3 { fail .Unsupported }
+    args.reverse()
+    let text = next(mut args)?
+    let position = next(mut args)?
+    let .Some(from) = position.value.as_i64() else { fail .Unsupported }
+    if position.kind != "literal" || from < 1 { fail .Unsupported }
+    let start = whole(mut p, from - 1)?
+    let length = if count == 3 { next(mut args)? } else { whole(mut p, REST)? }
+    if length.value.as_u64().is_none() { fail .Unsupported }
+    func(mut p, "substring", [text, start, length])?
+}
+
+priv fn text_function(mut p: Parser, function: str, move args: Vec<Node>) -> Node fails { Fail } {
+    if args.len() < 2 { fail .Unsupported }
+    if function == "mid" { return mid(mut p, move args)? }
+    if args.len() != 2 || args[1].kind != "literal" { fail .Unsupported }
+    let second = next(mut args)?
+    let text = next(mut args)?
+    let length: i64 = 0
+    if function == "right" {
+        let .Some(value) = second.value.as_i64() else { fail .Unsupported }
+        if value < 0 { fail .Unsupported }
+        length = value
+    } else {
+        let .Some(pattern) = second.value.as_str() else { fail .Unsupported }
+        if pattern.is_empty() { fail .Unsupported }
+        length = char_count(pattern).to_i64()
+    }
+    let size = whole(mut p, length)?
+    let start = if function == "startswith" {
+        whole(mut p, 0)?
+    } else {
+        let source = text.clone()
+        let total = func(mut p, "length", [source])?
+        let taken = whole(mut p, length)?
+        binary(mut p, "sub", move total, move taken)?
+    }
+    let part = func(mut p, "substring", [text, start, size])?
+    if function == "right" { return part }
+    binary(mut p, "eq", move part, move second)?
+}
+
+priv fn replace_function(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
+    if args.len() != 3 { fail .Unsupported }
+    let .Some(search) = args[1].value.as_str() else { fail .Unsupported }
+    if search.is_empty() { fail .Unsupported }
+    let .Some(replace) = args[2].value.as_str() else { fail .Unsupported }
+    let escaped = ""
+    for c in search.chars() {
+        let part = std.text.from_scalar(c)
+        if "\\.^$$*+?{}[]()|".contains(part) { escaped.push("\\") }
+        escaped.push(part)
+    }
+    let pattern = text_literal(mut p, escaped)?
+    let replacement = text_literal(mut p, replace.replace("\\", "\\\\"))?
+    args.truncate(1)
+    let text = next(mut args)?
+    func(mut p, "regexp_replace", [text, pattern, replacement])?
+}
+
+priv fn unknown_guard(mut p: Parser, condition: Node) -> Option<Node> fails { Fail } {
+    if condition.op != "eq" && condition.op != "ne" {
+        let empty = null(mut p)?
+        let source = condition.clone()
+        return .Some(binary(mut p, "eq", move source, move empty)?)
+    }
+    if is_null(condition.children[1]) { return .None }
+    let empty = null(mut p)?
+    let first = exact_copy(condition.children[0])
+    let left = binary(mut p, "eq", move first, empty.clone())?
+    let second = exact_copy(condition.children[1])
+    let right = binary(mut p, "eq", move second, move empty)?
+    .Some(binary(mut p, "or", move left, move right)?)
+}
+
+priv fn iif(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    if count < 3 || count > 4 || args[0].size > GUARDED_CONDITION_NODES { fail .Unsupported }
+    let guard = unknown_guard(mut p, args[0])?
+    let unknown: Option<Node> = if count == 4 { .Some(next(mut args)?) } else { .None }
+    let choice = named(mut p, "conditional", "", move args)?
+    match move guard {
+        .None => choice,
+        .Some(missing) => {
+            let otherwise = match move unknown {
+                .Some(value) => value,
+                .None => null(mut p)?,
+            }
+            conditional(mut p, move missing, move otherwise, move choice)?
+        }
+    }
+}
+
+priv fn date_trunc(mut p: Parser, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    if count < 2 || count > 3 { fail .Unsupported }
+    let unit = std.text.ascii_lower_str(literal_text(args[0]) ?? "")
+    let first_day = if count == 3 { std.text.ascii_lower_str(literal_text(args[2]) ?? "") } else { "" }
+    let label = if count == 2 && (unit == "year" || unit == "quarter" || unit == "month" || unit == "day") {
+        unit.clone()
+    } else if unit == "week" && (count == 2 || first_day == "sunday") {
+        "week_sunday"
+    } else if (unit == "week" && first_day == "monday") || (unit == "iso-week" && count == 2) {
+        "week_monday"
+    } else {
+        fail .Unsupported
+    }
+    let target = text_literal(mut p, label)?
+    args.truncate(2)
+    let date = next(mut args)?
+    func(mut p, "date_trunc", [date, target])?
+}
+
+priv fn row_extreme(mut p: Parser, function: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let right = next(mut args)?
+    let left = next(mut args)?
+    let a = left.clone()
+    let b = right.clone()
+    let keeps = binary(mut p, if function == "min" { "le" } else { "ge" }, move a, move b)?
+    let c = left.clone()
+    let d = right.clone()
+    let changes = binary(mut p, if function == "min" { "gt" } else { "lt" }, move c, move d)?
+    let empty = null(mut p)?
+    let otherwise = conditional(mut p, move changes, move right, move empty)?
+    conditional(mut p, move keeps, move left, move otherwise)?
+}
+
+priv fn is_aggregate(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median" => true,
+        _ => false,
+    }
+}
+
+priv fn is_window(name: str) -> bool {
+    match name {
+        "lookup" | "min" | "max" | "sum" | "size" => true,
+        _ => false,
+    }
+}
+
+priv fn is_scalar(name: str) -> bool {
+    match name {
+        "abs" | "round" | "floor" | "ceil" | "coalesce" | "is_blank" | "lower" | "upper" | "substring" | "length" => true,
+        "trim" | "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "date_add" | "date_diff" => true,
+        "date_trunc" | "today" | "now" | "cast" | "contains" | "regexp_extract" | "regexp_replace" | "split" => true,
+        "to_string" | "to_integer" => true,
+        _ => false,
+    }
+}
+
+priv fn function_call(mut p: Parser, function: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    match function {
+        "replace" => return replace_function(mut p, move args)?,
+        "iif" => return iif(mut p, move args)?,
+        "left" => {
+            if count != 2 || args[1].value.as_u64().is_none() { fail .Unsupported }
+            let start = whole(mut p, 0)?
+            let length = next(mut args)?
+            let text = next(mut args)?
+            return func(mut p, "substring", [text, start, length])?
+        }
+        "datetrunc" => return date_trunc(mut p, move args)?,
+        "date" => {
+            if count != 1 || (args[0].kind == "literal" && args[0].data_type == "unknown") { fail .Unsupported }
+            let value = next(mut args)?
+            return truncated(mut p, move value, "day")?
+        }
+        "zn" => {
+            if count != 1 { fail .Unsupported }
+            args.push(whole(mut p, 0)?)
+            return func(mut p, "coalesce", move args)?
+        }
+        "isnull" => {
+            if count != 1 { fail .Unsupported }
+            let empty = null(mut p)?
+            return binary(mut p, "eq", next(mut args)?, move empty)?
+        }
+        "size" => return named(mut p, "window", "size", [])?,
+        "startswith" | "endswith" | "right" | "mid" => return text_function(mut p, function, move args)?,
+        _ => {}
+    }
+    if count == 0 {
+        if function == "today" || function == "now" { return func(mut p, function, move args)? }
+        fail .Unsupported
+    }
+    if count >= 2 && (function == "datediff" || function == "dateadd" || function == "datepart") {
+        return date_function(mut p, function, move args)?
+    }
+    if count == 2 && (function == "min" || function == "max") { return row_extreme(mut p, function, move args)? }
+    let aggregate = if function == "countd" { "count_distinct" } else { function.clone() }
+    if is_aggregate(aggregate) {
+        if count > 1 { fail .Unsupported }
+        return named(mut p, "agg", aggregate, move args)?
+    }
+    if function.starts_with("window_") {
+        let window = function["window_".len()..].clone()
+        if !is_window(window) { fail .Unsupported }
+        return named(mut p, "window", window, move args)?
+    }
+    if function == "lookup" { return named(mut p, "window", "lookup", move args)? }
+    let mapped = match function {
+        "int" | "to_integer" => if count == 1 { "to_integer" } else { fail .Unsupported },
+        "ifnull" => "coalesce",
+        "len" => "length",
+        "regexp_extract_nth" => "regexp_extract",
+        "str" => "to_string",
+        _ => function.clone(),
+    }
+    if !is_scalar(mapped) { fail .Unsupported }
+    func(mut p, mapped, move args)?
+}

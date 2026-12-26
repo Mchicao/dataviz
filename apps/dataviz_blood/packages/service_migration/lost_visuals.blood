@@ -1,0 +1,96 @@
+namespace dv.service_migration
+
+priv const LOST_FIELD: str = "the data source no longer has a field that this visual uses"
+
+priv fn loaded_model(semantic_model: std.json.Value, datasets: std.BTreeMap<str, MaterializedDataset>) -> std.json.Value {
+    let entities: Vec<std.json.Value> = []
+    for entity in items_of(semantic_model, "entities") {
+        let .Some(dataset) = datasets.get_cloned(text_of(entity, "name")) else {
+            entities.push(entity.clone())
+            continue
+        }
+        let columns = std.BTreeSet.new<str>()
+        for column in dataset.schema { let _ = columns.insert(column.name.clone()) }
+        let kept = [field.clone() for field in items_of(entity, "fields") if member(field, "expression").is_object() || columns.contains(text_of(field, "name"))]
+        entities.push(with_member(entity, "fields", json_list(move kept)))
+    }
+    without_orphan_calculations(with_member(semantic_model, "entities", json_list(move entities)))
+}
+
+priv fn query_resolves(names: ModelNames, query: std.json.Value) -> bool {
+    for part in ["select", "filters", "sort_by"] {
+        for item in items_of(query, part) { if !names_resolve(names, member(item, "expression")) { return false } }
+    }
+    for key in items_of(query, "group_by") { if !names_resolve(names, key) { return false } }
+    true
+}
+
+priv fn refuse_lost_visuals(counted: CountedOnce, datasets: std.BTreeMap<str, MaterializedDataset>, titles: FieldTitles) -> CountedOnce {
+    let names = model_names(loaded_model(counted.semantic_model, datasets))
+    let lost = std.BTreeSet.new<str>()
+    let visuals: Vec<std.json.Value> = []
+    for visual in items_of(counted.render_plan, "visuals") {
+        let query = member(visual, "query")
+        if !datasets.contains(text_of(query, "from_datasource")) || query_resolves(names, query) {
+            visuals.push(visual.clone())
+            continue
+        }
+        let _ = lost.insert(text_of(visual, "name"))
+        visuals.push(with_member(visual, "query", .Null))
+    }
+    let out = counted.clone()
+    out.warnings = []
+    if lost.is_empty() { return out }
+    out.render_plan = with_member(counted.render_plan, "visuals", json_list(move visuals))
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(counted.presentation, "pages") {
+        let shown: Vec<std.json.Value> = []
+        for visual in items_of(page, "visuals") {
+            let is_lost = lost.contains(text_of(visual, "visual_id")) && !has_member(member(visual, "properties"), "query_unavailable_reason")
+            shown.push(if is_lost { unavailable_visual(visual, LOST_FIELD) } else { visual.clone() })
+        }
+        pages.push(if has_member(page, "visuals") { with_member(page, "visuals", json_list(move shown)) } else { page.clone() })
+    }
+    out.presentation = with_member(counted.presentation, "pages", json_list(move pages))
+    let listed = listed_names([reference_title(titles, name) for name in lost.to_vec_cloned()])
+    out.warnings = [not_migrated("Not migrated from Tableau: sheets that use a field that could not be loaded or converted are not shown ($listed).")]
+    out
+}
+
+priv fn lost_sample_field(name: str) -> str { "{\"kind\":\"field_ref\",\"name\":\"$name\",\"entity\":\"\",\"children\":[]}" }
+
+priv fn lost_sample_measure(name: str) -> str { "{\"kind\":\"measure_ref\",\"name\":\"$name\",\"children\":[]}" }
+
+priv fn lost_sample_total(name: str) -> str { "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[${lost_sample_field(name)}]}" }
+
+priv fn lost_sample_visual(name: str, shown: str, source: str) -> str { "{\"name\":\"$name\",\"query\":{\"from_datasource\":\"$source\",\"select\":[{\"alias\":\"a\",\"expression\":$shown}],\"group_by\":[],\"filters\":[],\"sort_by\":[]}}" }
+
+test "visuals over lost fields are refused before they run" {
+    let fields = "{\"name\":\"Region\",\"expression\":null},{\"name\":\"Photo\",\"expression\":null},{\"name\":\"Label\",\"expression\":${lost_sample_field("Photo")}}"
+    let metrics = "{\"name\":\"Total\",\"expression\":${lost_sample_total("Region")}},{\"name\":\"Broken\",\"expression\":${lost_sample_total("Unconverted")}},{\"name\":\"Deep\",\"expression\":${lost_sample_measure("Broken")}}"
+    let model = parse_json("{\"entities\":[{\"name\":\"Sales\",\"fields\":[$fields]}],\"metrics\":[$metrics],\"parameters\":[]}")?
+    let good = lost_sample_visual("good", lost_sample_measure("Total"), "Sales")
+    let photo = lost_sample_visual("photo", lost_sample_field("Photo"), "Sales")
+    let label = lost_sample_visual("label", lost_sample_field("Label"), "Sales")
+    let deep = lost_sample_visual("deep", lost_sample_measure("Deep"), "Sales")
+    let live = lost_sample_visual("live", lost_sample_field("Photo"), "Elsewhere")
+    let plan = parse_json("{\"visuals\":[$good,$photo,$label,$deep,$live]}")?
+    let presentation = parse_json(r#"{"pages":[{"name":"empty"},{"visuals":[{"visual_id":"good","properties":{}},{"visual_id":"photo","properties":{}},{"visual_id":"label","properties":{}},{"visual_id":"deep","properties":{}},{"visual_id":"live","properties":{}}]}]}"#)?
+    let datasets = std.BTreeMap.new<str, MaterializedDataset>()
+    datasets.insert("Sales", MaterializedDataset {
+        name: "Sales", parquet_path: "unused.parquet", schema: [DatasetColumn { name: "Region", data_type: "string", nullable: true }], row_count: 1, aliases: std.BTreeMap.new<str, str>(),
+    })
+    let found = refuse_lost_visuals(CountedOnce { semantic_model: model, render_plan: plan, presentation, warnings: [] }, datasets, no_titles())
+    let queries = items_of(found.render_plan, "visuals")
+    let pages = items_of(found.presentation, "pages")
+    let shown = items_of(pages[1], "visuals")
+    let index: u64 = 0
+    for is_kept in [true, false, false, false, true] {
+        assert member(queries[index], "query").is_object() == is_kept
+        assert has_member(member(shown[index], "properties"), "query_unavailable_reason") != is_kept
+        index += 1
+    }
+    assert !has_member(pages[0], "visuals")
+    assert found.warnings.len() == 1
+    assert text_of(found.warnings[0], "message").contains("deep, label, photo")
+}

@@ -1,0 +1,168 @@
+namespace dv.pbir_importer
+
+priv fn is_nonzero(text: str) -> bool {
+    let value = std.num.parse_f64(text) catch { _ => return true }
+    !std.f64.is_finite(value) || value != 0.0
+}
+
+priv fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => is_nonzero(value.text),
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+priv fn label_of(v: std.json.Value, fallback: str) -> str fails { Error } {
+    if !truthy(v) { return fallback.clone() }
+    let .Str(text) = v else { fail .Refused("Non-string presentation labels are outside the Rust PBIP import") }
+    text.clone()
+}
+
+priv fn read_object(p: Project, path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let data = read_json(p, path)?
+    if !data.is_object() { fail .Refused("Non-object PBIR documents are outside the Rust PBIP import") }
+    data
+}
+
+priv fn optional_object(p: Project, path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    if is_file(p, path)? { read_object(p, path)? } else { obj([]) }
+}
+
+priv fn raw_or_null(data: std.json.Value) -> std.json.Value { if data.len() == 0 { .Null } else { data.clone() } }
+
+priv fn filter_items(data: std.json.Value) -> Vec<std.json.Value> {
+    let config = get(data, "filterConfig")
+    if config.get_view("filters") is .Some(.List { .. }) { array(config, "filters") } else { array(data, "filters") }
+}
+
+priv fn scoped(report: str, scope: Vec<str>, kind: str, index: u64) -> Vec<str> {
+    let path: Vec<str> = ["report", report.clone()]
+    for part in scope { path.push(part.clone()) }
+    path.push(kind.clone())
+    path.push("$index")
+    path
+}
+
+priv fn filter_nodes(data: std.json.Value, report: str, scope: Vec<str>) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    for item in filter_items(data) {
+        if !item.is_object() { fail .Refused("Non-object filters are outside the Rust PBIP import") }
+        let index = out.len()
+        let shown = get(item, "displayName")
+        let label = label_of(if truthy(shown) { shown } else { get(item, "name") }, "filter_$index")?
+        out.push(node("filter", "filter", label, scoped(report, scope, "filter", index), obj([]), item, [])?)
+    }
+    out
+}
+
+priv fn page_ranks(order: std.json.Value) -> std.BTreeMap<str, u64> {
+    let ranks = std.BTreeMap.new<str, u64>()
+    if order is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(id) { if !ranks.contains(id) { ranks.insert(id.clone(), i) } }
+        }
+    }
+    ranks
+}
+
+priv fn subfolders(p: Project, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    for path in entries(p, dir)? { if metadata(path)?.kind is .Dir { out.push(path.clone()) } }
+    out
+}
+
+priv fn page_nodes(p: Project, dir: str, report: str, mut nodes: Vec<std.json.Value>) needs { std.sys.Fs } fails { Error } {
+    let order = arr([])
+    let listing = join(dir, "pages.json")
+    if is_file(p, listing)? {
+        let data = read_object(p, listing)?
+        if has(data, "pageOrder") { order = get(data, "pageOrder") }
+        if !order.is_array() { fail .Refused("Non-array pageOrder is outside the Rust PBIP import") }
+        nodes.push(node("unknown", "pages_metadata", "pages.json", ["report", report.clone(), "pages"], obj([("page_order", order.clone())]), data, [])?)
+    }
+    let ranks = page_ranks(order)
+    let last = 18446744073709551615u64
+    let pages = subfolders(p, dir)?
+    pages.sort_by(|a: str, b: str| (ranks.get_cloned(leaf(a)) ?? last).cmp(ranks.get_cloned(leaf(b)) ?? last))
+    for page in pages { nodes.push(page_node(p, page, report)?) }
+}
+
+priv fn report_node(p: Project, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let root = contained(p, dir, false)?
+    let report = name_of(root)?
+    let definition = join(root, "definition")
+    if !is_dir_inside(p, definition)? { fail .Refused("PbixProj report layouts are outside the Rust PBIP import") }
+    let nodes: Vec<std.json.Value> = []
+    let config = join(definition, "report.json")
+    if is_file(p, config)? {
+        let data = read_object(p, config)?
+        let filters = filter_nodes(data, report, ["report"])?
+        nodes.push(node("unknown", "report_config", "report.json", ["report", report.clone(), "config"], obj([]), data, [])?)
+        for item in filters { nodes.push(item.clone()) }
+    }
+    let pages = join(definition, "pages")
+    if is_dir_inside(p, pages)? { page_nodes(p, pages, report, mut nodes)? }
+    node("datasource", "report", report, ["report", report.clone()], obj([("format", .Str("pbir"))]), .Null, nodes)?
+}
+
+priv fn page_node(p: Project, page: str, report: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let id = name_of(page)?
+    let data = optional_object(p, join(page, "page.json"))?
+    let label = label_of(get(data, "displayName"), id)?
+    let children: Vec<std.json.Value> = []
+    let visuals = join(page, "visuals")
+    if is_dir_inside(p, visuals)? {
+        for dir in subfolders(p, visuals)? { children.push(visual_node(p, dir, report, id)?) }
+    }
+    for item in filter_nodes(data, report, ["page", id.clone()])? { children.push(item.clone()) }
+    let attrs = obj([("page_id", .Str(id.clone())), ("width", get(data, "width")), ("height", get(data, "height"))])
+    node("page", "page", label, ["report", report.clone(), "page", id.clone()], attrs, raw_or_null(data), children)?
+}
+
+priv fn visual_title(data: std.json.Value) -> str {
+    let titles = array(get(get(data, "visual"), "visualContainerObjects"), "title")
+    if titles.is_empty() { return "" }
+    let value = titles[0].clone()
+    for key in ["properties", "text", "expr", "Literal"] { value = get(value, key) }
+    let text = s(value, "Value")
+    if text.len() >= 2 && text.starts_with("'") && text.ends_with("'") { text[1..text.len() - 1].clone().replace("''", "'") } else { "" }
+}
+
+priv fn selection_nodes(data: std.json.Value, report: str, scope: Vec<str>) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    for entry in array(get(get(data, "visual"), "objects"), "general") {
+        let saved = get(get(get(entry, "properties"), "filter"), "filter")
+        if length(saved, "Where") == 0 { continue }
+        let index = out.len()
+        let raw = obj([("filter", saved), ("selection", flag_json(true))])
+        out.push(node("filter", "filter", "selection_$index", scoped(report, scope, "selection", index), obj([]), raw, [])?)
+    }
+    out
+}
+
+priv fn visual_type(data: std.json.Value) -> str fails { Error } {
+    let visual = get(data, "visual")
+    if !visual.is_object() || !has(visual, "visualType") { return "" }
+    let .Str(kind) = get(visual, "visualType") else { fail .Refused("Non-string visualType is outside the Rust PBIP import") }
+    kind.clone()
+}
+
+priv fn visual_node(p: Project, dir: str, report: str, page: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let id = name_of(dir)?
+    let data = optional_object(p, join(dir, "visual.json"))?
+    if projection_config(data)? is .Some(config) { put(mut data, "config", config.clone()) }
+    let kind = visual_type(data)?
+    let title = visual_title(data)
+    let label = if !title.is_empty() { title } else if !kind.is_empty() { kind.clone() } else { id.clone() }
+    let scope: Vec<str> = ["page", page.clone(), "visual", id.clone()]
+    let filters = filter_nodes(data, report, scope)?
+    if kind == "slicer" || kind == "advancedSlicerVisual" {
+        for item in selection_nodes(data, report, scope)? { filters.push(item.clone()) }
+    }
+    let attrs = obj([("visual_id", .Str(id.clone())), ("visual_type", .Str(kind))])
+    node("visual", "visual", label, ["report", report.clone(), "page", page.clone(), "visual", id.clone()], attrs, raw_or_null(data), filters)?
+}

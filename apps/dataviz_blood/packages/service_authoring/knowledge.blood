@@ -1,0 +1,147 @@
+namespace dv.service_authoring
+
+priv fn is_asset_kind(kind: str) -> bool {
+    match kind {
+        "source_artifact" | "connection" | "dataset" | "semantic_model" | "dashboard" | "report_page" | "visual" | "metric" | "column"
+        | "table" | "insight" => true,
+        _ => false,
+    }
+}
+
+priv fn name_list(args: std.json.Value, key: str, max_items: u64, max_chars: u64) -> Option<Vec<str>> fails { dv.service_core.ServiceError } {
+    let found = dv.semantic_authoring.member(args, key)
+    if found.is_null() { return .None }
+    let items = list_argument(found)?
+    if items.len() > max_items { fail invalid() }
+    let cleaned: Vec<str> = []
+    for item in items {
+        let name = dv.pycompat.strip(required_text(item)?)
+        if name.is_empty() || char_count(name) > max_chars { fail invalid() }
+        if !cleaned.contains(name) { cleaned.push(name) }
+    }
+    if cleaned.is_empty() { .None } else { .Some(cleaned) }
+}
+
+priv fn include_context(args: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+    match args.get_view("include_context") {
+        .None => false,
+        .Some(found) => found.as_bool() ?? fail invalid(),
+    }
+}
+
+priv fn found_passages(session: McpSession, project: str, resource: ResourceRef, args: std.json.Value) -> std.json.Value needs { DocumentSearch, EnterpriseSearch, KnowledgeSearch } fails { dv.service_core.ServiceError } {
+    let query = bounded_argument(args, "search", 500)?
+    let limit = number_argument(args, "limit", 20, 1, 100)?
+    let top_k: Option<u64> = .None
+    if !dv.semantic_authoring.member(args, "top_k").is_null() { top_k = .Some(number_argument(args, "top_k", 0, 1, 25)?) }
+    let with_context = include_context(args)?
+    let source_ids = name_list(args, "source_ids", 20, 200)?
+    let kinds = name_list(args, "kinds", 10, 64)?
+    if DocumentSearch.available() {
+        return DocumentSearch.search_passages(session.principal, resource, PassageSearch {
+            query, limit: top_k ?? std.num.min(limit, 25), source_ids, kinds, include_context: with_context,
+        })?
+    }
+    if EnterpriseSearch.available() { return EnterpriseSearch.search(session.principal, resource.project_id, query, top_k ?? limit)? }
+    if KnowledgeSearch.available() { return KnowledgeSearch.search(session.principal, project, query, top_k ?? limit)? }
+    fail search_unavailable()
+}
+
+priv fn knowledge_search(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Knowledge } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let resource = charge_and_authorize(session, project, .Read)?
+    let found = found_passages(session, project, resource, args)?
+    if !found.is_object() { fail invalid() }
+    let result = trim_knowledge_search_budget(filter_unsafe_knowledge_items(found)?)?
+    check_active(session)?
+    let _ = authorize(session, project, .Read)?
+    result
+}
+
+priv fn document_window(session: McpSession, resource: ResourceRef, request: DocumentWindow) -> std.json.Value needs { DocumentSearch } fails { dv.service_core.ServiceError } {
+    if !DocumentSearch.available() { fail search_unavailable() }
+    match (try DocumentSearch.get_document_window(session.principal, resource, request)) {
+        .Ok(found) => found.clone(),
+        .Err(problem) => {
+            if problem.code == "RESOURCE_NOT_FOUND" || problem.code == "KEY_ERROR" { fail document_missing() }
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn knowledge_get_document(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Knowledge } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let resource = charge_and_authorize(session, project, .Read)?
+    let request = DocumentWindow {
+        source_id: bounded_argument(args, "source_id", 200)?,
+        document_id: bounded_argument(args, "document_id", 512)?,
+        chunk_id: optional_bounded(args, "chunk_id", 512)?,
+        neighbor_chunks: number_argument(args, "neighbor_chunks", 1, 0, 2)?,
+        char_start: number_argument(args, "char_start", 0, 0, std.u64.MAX)?,
+        max_chars: number_argument(args, "max_chars", 8000, 200, 16000)?,
+    }
+    let found = document_window(session, resource, request)?
+    assert_output_safe(found)?
+    let result = trim_document_window_budget(found)?
+    check_active(session)?
+    let _ = authorize(session, project, .Read)?
+    result
+}
+
+priv fn put_members(source: std.json.Value, keys: Vec<str>, mut out: dv.semantic_authoring.Record) {
+    for key in keys { out.put(key, dv.semantic_authoring.member(source, key)) }
+}
+
+priv fn listed_assets(session: McpSession, resource: ResourceRef, args: std.json.Value) -> std.json.Value needs { KnowledgeRead } fails { dv.service_core.ServiceError } {
+    let kind = optional_argument(args, "asset_kind")?
+    if kind is .Some(name) && !is_asset_kind(name) { fail invalid() }
+    let limit = 50u64
+    if args.get_view("limit") is .Some(raw) {
+        let .Some(amount) = as_whole(raw) else { fail invalid() }
+        limit = if amount < 1 { 1 } else if amount > 100 { 100 } else { amount.to_u64() }
+    }
+    let offset = number_argument(args, "offset", 0, 0, std.u64.MAX)?
+    let found = KnowledgeRead.list_assets(session.principal, resource, kind, limit, offset)?
+    let out = dv.semantic_authoring.Record.new()
+    put_members(found, ["schema_version", "as_of"], mut out)
+    out.put("project_id", dv.semantic_authoring.string(resource.project_id))
+    put_members(found, ["asset_kind"], mut out)
+    out.put("limit", dv.semantic_authoring.count(limit))
+    out.put("offset", dv.semantic_authoring.count(offset))
+    put_members(found, ["has_more", "items"], mut out)
+    out.finish()
+}
+
+priv fn asset_detail(session: McpSession, resource: ResourceRef, args: std.json.Value) -> std.json.Value needs { McpStore, KnowledgeRepository, KnowledgeRead } fails { dv.service_core.ServiceError } {
+    if !KnowledgeRepository.available() { fail knowledge_unavailable() }
+    let asset_id = text_argument(args, "asset_id")?
+    let version = KnowledgeRepository.get_asset_version_ref(session.principal.tenant_id, asset_id)?
+    if !version_belongs(session, version, resource.project_id)? { fail missing() }
+    let found = KnowledgeRead.get_asset(session.principal, resource, asset_id)?
+    let out = dv.semantic_authoring.Record.new()
+    put_members(found, ["schema_version", "as_of"], mut out)
+    out.put("project_id", dv.semantic_authoring.string(resource.project_id))
+    put_members(found, ["asset"], mut out)
+    out.finish()
+}
+
+priv fn metric_detail(session: McpSession, resource: ResourceRef, args: std.json.Value) -> std.json.Value needs { McpStore, KnowledgeRead } fails { dv.service_core.ServiceError } {
+    let found = KnowledgeRead.get_metric(session.principal, resource, text_argument(args, "metric_id")?)?
+    let version = dv.semantic_authoring.member(dv.semantic_authoring.member(found, "metric"), "canonical_version_id").as_str()
+    if !version_belongs(session, version, resource.project_id)? { fail missing() }
+    let out = dv.semantic_authoring.Record.new()
+    put_members(found, ["schema_version", "as_of"], mut out)
+    out.put("project_id", dv.semantic_authoring.string(resource.project_id))
+    put_members(found, ["metric", "used_by", "business_rules", "insights", "lineage_depth", "lineage_truncated"], mut out)
+    out.finish()
+}
+
+priv fn knowledge_read(session: McpSession, project: str, name: str, args: std.json.Value) -> std.json.Value needs { Knowledge } fails { dv.service_core.ServiceError } {
+    let resource = charge_and_authorize(session, project, .Read)?
+    if !KnowledgeRead.available() { fail knowledge_unavailable() }
+    match name {
+        "knowledge_list_assets" => listed_assets(session, resource, args)?,
+        "knowledge_get_asset" => asset_detail(session, resource, args)?,
+        _ => metric_detail(session, resource, args)?,
+    }
+}

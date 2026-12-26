@@ -1,0 +1,145 @@
+namespace dv.service_http
+
+pub const MAX_UPLOAD_BYTES: u64 = 1073741824
+priv const MAX_UPLOAD_NS: u64 = 1800000000000
+priv const RENEW_CLAIM_NS: u64 = 20000000000
+priv const SIGNATURE_BYTES: u64 = 64
+priv const UPLOAD_CHUNK_BYTES: u64 = 65536
+
+priv struct UploadFormat {
+    extension: str
+    kind: str
+}
+
+priv struct Received {
+    size: u64
+    start: Vec<u8>
+}
+
+priv fn upload_format(name: str) -> UploadFormat fails { dv.service_core.ServiceError } {
+    let length = std.text.char_count(name)
+    if length < 1 || length > 255 || trimmed(name) != name || name.contains("/") || name.contains("\\") || has_control(name) {
+        fail invalid("UPLOAD_NAME_INVALID")
+    }
+    let parts = name.split(".")
+    let extension = if parts.len() < 2 || parts.len() == 2 && parts[0].is_empty() {
+        ""
+    } else {
+        std.text.ascii_lower_str(parts[parts.len() - 1])
+    }
+    let kind = match extension {
+        "twb" | "twbx" => "tableau",
+        "pbix" | "pbit" | "zip" => "power_bi",
+        _ => fail error(415, "UPLOAD_TYPE_UNSUPPORTED"),
+    }
+    UploadFormat { extension, kind }
+}
+
+priv fn starts_with_bytes(data: [u8], at: u64, prefix: [u8]) -> bool {
+    if data.len() < at + prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[at + i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn content_matches(format: UploadFormat, start: [u8]) -> bool {
+    if format.extension != "twb" { return starts_with_bytes(start, 0, b"PK\x03\x04") }
+    let at: u64 = if starts_with_bytes(start, 0, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while at < start.len() && is_json_space(start[at]) { at += 1 }
+    at < start.len() && start[at] == '<'
+}
+
+priv fn upload_failed(cause: str) -> dv.service_core.ServiceError needs { Journal } {
+    Journal.upload_failed(cause)
+    error(500, "UPLOAD_FAILED")
+}
+
+priv fn receive(headers: Vec<Header>, limit: u64, file: std.os.Fd, claim: Option<LinkClaim>) -> Received
+    needs { RequestBody, RuntimeStore, std.sys.Clock, std.sys.Fs, Journal } fails { dv.service_core.ServiceError } {
+    check_length(headers, limit)?
+    let renewed = std.sys.Clock.now()
+    let finish = renewed + MAX_UPLOAD_NS
+    let start: Vec<u8> = []
+    let size: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let deadline = std.num.min(finish, std.sys.Clock.now() + MAX_SILENCE_NS)
+        let got = try { RequestBody.read(mut chunk, UPLOAD_CHUNK_BYTES, deadline)? } catch {
+            BodyFault.Timeout => fail error(408, "REQUEST_TIMEOUT"),
+            BodyFault.Broken => fail invalid("BAD_REQUEST"),
+        }
+        if got == 0 { break () }
+        let data = chunk.view_of()
+        if data.len() > limit - size { fail too_large() }
+        size += data.len()
+        let wanted = std.num.min(data.len(), SIGNATURE_BYTES - start.len())
+        start.push_bytes(data[0..wanted])
+        std.sys.Fs.write_all(file, data) catch { problem => fail upload_failed("$problem") }
+        if claim is .Some(held) && std.sys.Clock.now() - renewed >= RENEW_CLAIM_NS {
+            renewed = std.sys.Clock.now()
+            if !(RuntimeStore.hold_upload_link(held, CLAIM_SECONDS) ?? true) { fail link_busy() }
+        }
+    }
+    Received { size, start }
+}
+
+priv fn receive_into(headers: Vec<Header>, path: str, claim: Option<LinkClaim>) -> Received
+    needs { RequestBody, RuntimeStore, std.sys.Clock, std.sys.Fs, Journal } fails { dv.service_core.ServiceError } {
+    let file = std.sys.Fs.open(path, .CreateNew) catch { problem => fail upload_failed("$problem") }
+    let outcome = try receive(headers, MAX_UPLOAD_BYTES, file, claim)
+    let closed = try std.sys.Fs.close(move file)
+    let received = outcome?
+    if closed is .Err(problem) { fail upload_failed("$problem") }
+    received
+}
+
+priv struct StoredUpload {
+    key: str
+    size: u64
+}
+
+priv fn stored_reply(name: str, format: UploadFormat, stored: StoredUpload) -> Response fails { dv.service_core.ServiceError } {
+    let out = Record.new()
+    out.put("source_key", string(stored.key))
+    out.put("source_name", string(name))
+    out.put("source_kind", string(format.kind))
+    out.put("size_bytes", std.json.Value.from_u64(stored.size))
+    reply(201, out.finish())?
+}
+
+pub fn Context.store_upload(context: Context, format: UploadFormat, path: str, claim: Option<LinkClaim>) -> StoredUpload needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let received = receive_into(context.headers, path, claim)?
+    if received.size == 0 { fail invalid("UPLOAD_EMPTY") }
+    if !content_matches(format, received.start) { fail invalid("UPLOAD_CONTENT_INVALID") }
+    context.unexpired()?
+    context.authorize(.Write)?
+    if claim is .Some(held) {
+        if !RuntimeStore.hold_upload_link(held, STORAGE_SECONDS)? { fail link_busy() }
+    }
+    let owner = sha256_hex(std.bytes.of_str(context.p.id))
+    let key = "${context.p.tenant_id}/uploads/${context.project()}/$owner/${new_id()}.${format.extension}"
+    if !UploadStore.put_file_if_absent(key, path, received.size)? { fail upload_failed("generated upload key already exists") }
+    StoredUpload { key, size: received.size }
+}
+
+pub fn Context.receive_upload(context: Context, format: UploadFormat, claim: Option<LinkClaim>) -> StoredUpload needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let staging = UploadStore.staging()
+    std.sys.Fs.make_dir_all(staging) catch { problem => fail upload_failed("$problem") }
+    let path = "$staging/upload-${new_id()}"
+    let outcome = try context.store_upload(format, path, claim)
+    let _ = try std.sys.Fs.remove(path)
+    outcome?
+}
+
+pub fn Context.upload(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Write, .Run])?
+    context.authorize(.Write)?
+    context.query_keys(["name"], "UPLOAD_NAME_INVALID")?
+    let name = context.param("name") ?? ""
+    let format = upload_format(name)?
+    if !UploadStore.wired() { fail unavailable("UPLOADS_UNAVAILABLE") }
+    if !Slots.try_upload(context.p.tenant_id) { fail error(429, "UPLOADS_BUSY") }
+    defer Slots.end_upload(context.p.tenant_id)
+    stored_reply(name, format, context.receive_upload(format, .None)?)?
+}

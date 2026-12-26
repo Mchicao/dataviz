@@ -1,0 +1,78 @@
+namespace dv.store_platform_check
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok $name") }
+
+priv fn scenarios(config: sql.pg.PoolConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio, Journal } fails { dv.service_core.ServiceError } {
+    leases_fence_completion()?
+    passed("job leases fence completion and enqueue is idempotent")
+    expired_leases_are_recovered()?
+    passed("expired leases are recovered")
+    a_failed_job_waits()?
+    passed("a failed job waits before its next attempt")
+    imports_need_an_untouched_version()?
+    passed("imports need an untouched version")
+    job_quotas_and_suspension()?
+    passed("job quotas and suspension")
+    readers_only_reach_published_versions()?
+    passed("readers only reach published versions")
+    access_and_request_quotas()?
+    passed("access checks and request quotas")
+    data_roles_belong_to_members()?
+    passed("data roles belong to members")
+    single_reads_adopt_their_tenant()?
+    passed("single reads adopt their tenant")
+    row_level_security_isolates_tenants()?
+    passed("row level security isolates tenants")
+    retention_keeps_what_replays_need()?
+    passed("retention keeps what replays need")
+    settled_proposals_lose_their_candidate()?
+    passed("settled proposals lose their candidate")
+    external_sources_keep_their_secrets()?
+    passed("external sources keep their secrets")
+    bindings_are_write_once()?
+    passed("dataset bindings are write once")
+    leases_exclude_maintenance()?
+    passed("leases exclude maintenance")
+    overdue_leases_need_a_bound_version()?
+    passed("overdue leases need a bound version")
+    a_lost_session_loses_the_lease()?
+    passed("a lost session loses the lease")
+    collection_is_fenced_and_ordered()?
+    passed("collection is fenced and ordered")
+    images_follow_their_versions()?
+    passed("images follow their versions")
+    upload_links_are_claimed_once(config)?
+    passed("upload links are claimed once and survive a dead server")
+    open_upload_links_are_limited()?
+    passed("open upload links are limited, expire and are pruned")
+    many_tenants_at_once(config)?
+    passed("many tenants at once only reach their own rows")
+}
+
+priv fn journaled(config: sql.pg.PoolConfig) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio, Journal } fails { dv.service_core.ServiceError } { scenarios(config)? }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), dv.service_core.ServiceError> = provide { std.tasks.PoolTasks } { try check() }
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("store platform checks passed: 22 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.message} ${problem.detail}")
+            1
+        }
+    }
+}
+
+priv fn check() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let config = dv.store.pool_config(dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")?, 4)?
+    let migrations = dv.store.load_migrations(dv.service_core.variable("DATAVIZ_MIGRATIONS"))?
+    dv.store.migrate(config.pg, migrations)?
+    let outcome = try {
+        provide { sql.pg.Open(config) } {
+            provide { MemoryJournal, JournalLog, dv.store_platform.Sessions.Dedicated(config) } { try journaled(config) }
+        }
+    } catch { e => .Err(dv.store.failed(e)) }
+    if outcome is .Err(problem) { fail problem }
+}

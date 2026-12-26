@@ -1,0 +1,152 @@
+namespace dv.service_powerquery
+
+priv const SHEET_QUERY: str = "Excel.Workbook(File.Contents(\"b.xlsx\")){[Item=\"Sheet\", Kind=\"Sheet\"]}[Data]"
+priv const TABLE_QUERY: str = "Excel.Workbook(File.Contents(\"b.xlsx\")){[Item=\"Sales\", Kind=\"Table\"]}[Data]"
+priv const STYLES: str = r#"<styleSheet><numFmts count="3">
+  <numFmt numFmtId="164" formatCode="yyyy\-mm\-dd"/><numFmt numFmtId="165" formatCode="[h]:mm"/><numFmt numFmtId="166" formatCode="0.00&quot;d&quot;"/>
+</numFmts><cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs>
+  <xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/>
+</cellXfs></styleSheet>"#
+priv const SHARED_STRINGS: str = r#"<sst><si><t>plain</t></si><si><r><t xml:space="preserve">two </t></r><r><t>runs</t></r><rPh sb="0" eb="1"><t>no</t></rPh></si><si><t>a_x000D_&amp;b</t></si></sst>"#
+priv const TABLE_XML: str = r#"<table name="Sales" displayName="Sales" ref="$B$2:C4" totalsRowCount="1"><tableColumns count="2"><tableColumn id="1" name="Id"/><tableColumn id="2" name="Na&amp;me"/></tableColumns></table>"#
+priv const SHEET_RELS: str = r#"<Relationships><Relationship Id="rId1" Type="table" Target="../tables/table1.xml"/></Relationships>"#
+
+priv fn read_book(parts: Vec<Part>, query: str) -> str needs { std.sys.Clock } fails { zip.Error } {
+    let e = evaluator_of(one_input("b.xlsx", zipped(parts)?), .None, no_queries())
+    let outcome = try evaluated(mut e, query)
+    match outcome {
+        .Ok(text) => text.clone(),
+        .Err(error) => error.reason.clone(),
+    }
+}
+
+priv fn read_rows(rows: str) -> str needs { std.sys.Clock } fails { zip.Error } { read_book(workbook_parts(sheet_of(rows)), SHEET_QUERY)? }
+
+priv fn read_cell_xml(cell: str) -> str needs { std.sys.Clock } fails { zip.Error } { read_rows("<row r=\"1\">$cell</row>")? }
+
+test "cells keep their type and refuse what Rust refuses" {
+    provide { std.sys.Clock.Live } {
+        for (cell, expected) in [
+            ("<c r=\"A1\"><v>1.5</v></c>", "float:1.5"),
+            ("<c r=\"A1\"><v>3</v></c>", "float:3.0"),
+            ("<c r=\"A1\" t=\"b\"><v>1</v></c>", "bool:true"),
+            ("<c r=\"A1\" t=\"str\"><v>x &lt; y</v></c>", "text:x < y"),
+            ("<c r=\"A1\"><v>text</v></c>", "text:text"),
+            ("<c r=\"A1\" t=\"inlineStr\"><is><t>a_x0041_</t></is></c>", "text:aA"),
+            ("<c r=\"B1\"><v>2</v></c>", "null|float:2.0"),
+            ("<c><v>1</v></c><c><v>2</v></c>", "float:1.0|float:2.0"),
+            ("<c r=\"A1\" t=\"n\"><v>text</v></c>", "excel_input_invalid"),
+            ("<c r=\"A1\" t=\"zz\"><v>1</v></c>", "excel_input_invalid"),
+            ("<c r=\"A1\" t=\"e\"><v>#N/A</v></c>", "excel_cell_unsupported"),
+            ("<c r=\"A1\"><f>1+1</f><v>2</v></c>", "excel_cell_unsupported"),
+            ("<c r=\"A1\"><v>9007199254740994</v></c>", "m_invalid"),
+            ("<c r=\"XFE1\"><v>1</v></c>", "excel_input_invalid"),
+            ("<c r=\"A0\"><v>1</v></c>", "excel_input_invalid"),
+            ("<c r=\"A1\" t=\"s\"><v>0</v></c>", "excel_input_invalid"),
+        ] { assert (cell.clone(), read_cell_xml(cell)?) == (cell.clone(), expected.clone()) }
+    }
+}
+
+test "an array formula covers every cell of its range" {
+    provide { std.sys.Clock.Live } {
+        let rows = "<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:A2\">B1</f><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>1</v></c></row>"
+        assert read_rows(rows)? == "excel_cell_unsupported"
+        let shared = "<row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A2\" si=\"0\">B1</f><v>1</v></c><c r=\"C1\"><f t=\"shared\" si=\"0\"/><v>1</v></c></row>"
+        assert read_rows(shared)? == "excel_cell_unsupported"
+    }
+}
+
+test "shared strings and date styles are resolved" {
+    provide { std.sys.Clock.Live } {
+        let row = r#"<row r="1"><c r="A1" t="s"><v>1</v></c><c r="B1" s="1"><v>45292.5</v></c><c r="C1" s="2"><v>1</v></c><c r="D1" s="4"><v>1</v></c></row>"#
+        let parts = workbook_parts(sheet_of(row))
+        parts.push(part("xl/sharedStrings.xml", SHARED_STRINGS))
+        parts.push(part("xl/styles.xml", STYLES))
+        assert read_book(parts, SHEET_QUERY)? == "text:two runs|dt:2024-01-01T12:00:00|dt:1900-01-01T00:00:00|float:1.0"
+        parts[2].body = WORKBOOK_XML.replace("<sheets>", "<workbookPr date1904=\"1\"/><sheets>")
+        assert read_book(parts, SHEET_QUERY)? == "text:two runs|dt:2028-01-02T12:00:00|dt:1904-01-02T00:00:00|float:1.0"
+        parts[4].body = sheet_of(r#"<row r="1"><c r="A1" s="3"><v>1</v></c></row>"#)
+        assert read_book(parts, SHEET_QUERY)? == "excel_cell_unsupported"
+    }
+}
+
+priv fn table_book(table: str) -> Vec<Part> {
+    let rows = r#"<row r="2"><c r="B2" t="str"><v>Id</v></c></row><row r="3"><c r="B3"><v>7</v></c><c r="C3" t="str"><v>n</v></c></row><row r="4"><c r="B4"><v>99</v></c></row>"#
+    let parts = workbook_parts(sheet_of(rows))
+    parts.push(part("xl/worksheets/_rels/sheet1.xml.rels", SHEET_RELS))
+    parts.push(part("xl/tables/table1.xml", table))
+    parts
+}
+
+test "named tables use their own range, names and totals row" {
+    provide { std.sys.Clock.Live } {
+        assert read_book(table_book(TABLE_XML), TABLE_QUERY)? == "float:7.0|text:n"
+        let e = evaluator_of(one_input("b.xlsx", zipped(table_book(TABLE_XML))?), .None, no_queries())
+        let table = e.evaluate(TABLE_QUERY)?
+        assert table.columns == ["Id", "Na&me"]
+        assert table.types == ["any", "text"]
+        assert read_book(table_book(TABLE_XML.replace("totalsRowCount=\"1\"", "headerRowCount=\"0\"")), TABLE_QUERY)? == "m_unsupported"
+        assert read_book(table_book(TABLE_XML.replace("totalsRowCount=\"1\"", "totalsRowCount=\"2\"")), TABLE_QUERY)? == "m_unsupported"
+        assert read_book(table_book(TABLE_XML.replace("C4", "A4")), TABLE_QUERY)? == "m_invalid"
+        assert read_book(table_book(TABLE_XML), TABLE_QUERY.replace("Sales", "sales"))? == "excel_item_missing"
+        assert read_book(table_book(TABLE_XML), SHEET_QUERY.replace("Item=\"Sheet\"", "Item=\"Absent\""))? == "excel_item_missing"
+    }
+}
+
+test "archives with markup declarations or no workbook are refused" {
+    provide { std.sys.Clock.Live } {
+        let parts = workbook_parts(sheet_of(""))
+        parts.push(part("custom/other.xml", "<!DOCTYPE x><x/>"))
+        assert read_book(parts, SHEET_QUERY)? == "excel_input_invalid"
+        parts[5].body = "plain"
+        assert read_book(parts, SHEET_QUERY)? != "excel_input_invalid"
+        let e = evaluator_of(one_input("b.xlsx", std.bytes.of_str("not a zip")), .None, no_queries())
+        assert failure(mut e, SHEET_QUERY) == "excel_input_invalid"
+    }
+}
+
+test "file and web bindings accept only plain workbook locations" {
+    provide { std.sys.Clock.Live } {
+        let e = plain_evaluator()
+        for (call, reason) in [
+            ("File.Contents(\"b.xlsx\")", "excel_input_not_authorized"),
+            ("File.Contents(\"b.XLSX\")", "excel_input_not_authorized"),
+            ("File.Contents(\"b.csv\")", "m_unsupported"),
+            ("File.Contents(\"//host/b.xlsx\")", "m_unsupported"),
+            ("File.Contents(\"\\\\\\\\host\\\\b.xlsx\")", "m_unsupported"),
+            ("File.Contents(\"ftp://host/b.xlsx\")", "m_unsupported"),
+            ("Web.Contents(\"https://example.invalid/b\")", "excel_input_not_authorized"),
+            ("Web.Contents(\"https://user:pw@example.invalid/b\")", "m_unsupported"),
+            ("Web.Contents(\"ftp://example.invalid/b\")", "m_unsupported"),
+            ("Web.Contents(\"b.xlsx\")", "m_unsupported"),
+        ] {
+            let source = "Excel.Workbook($call){[Item=\"Sheet\", Kind=\"Sheet\"]}[Data]"
+            assert (call.clone(), failure(mut e, source)) == (call.clone(), reason.clone())
+        }
+    }
+}
+
+test "json documents are strict and bound to a declared parameter" {
+    provide { std.sys.Clock.Live } {
+        let query = "Table.FromList(Json.Document(File.Contents(Log)), Splitter.SplitByNothing(), null, null, ExtraValues.Error)"
+        for (payload, expected) in [
+            ("[1,\"a\",null,true]", "int:1\ntext:a\nnull\nbool:true"),
+            ("[1,1]x", "json_input_invalid"),
+            ("[{\"a\":1,\"a\":2}]", "json_input_invalid"),
+            ("[9007199254740993]", "json_input_invalid"),
+            ("[NaN]", "json_input_invalid"),
+            ("[1.5]", "m_invalid"),
+            ("{}", "m_invalid"),
+        ] {
+            let e = evaluator_of(no_inputs(), .Some(one_input("Log", std.bytes.of_str(payload))), no_queries())
+            let outcome = try evaluated(mut e, query)
+            let shown_result = match outcome { .Ok(text) => text.clone(), .Err(error) => error.reason.clone() }
+            assert (payload.clone(), shown_result) == (payload.clone(), expected.clone())
+        }
+        let e = evaluator_of(no_inputs(), .Some(one_input("Log", std.bytes.of_str("[1]"))), no_queries())
+        assert failure(mut e, "let Log = 1 in $query") == "m_unsupported"
+        assert failure(mut e, query.replace("(Log)", "(\"Log\")")) == "m_unsupported"
+        let missing = plain_evaluator()
+        assert failure(mut missing, query) == "json_input_not_authorized"
+    }
+}

@@ -1,0 +1,61 @@
+namespace dv.dax_parser.power_query_syntax
+
+pub const PROTOCOL: str = "dataviz.power_query_syntax.v1"
+pub const REQUEST_BYTES: u64 = 1048576
+pub const RESPONSE_BYTES: u64 = 2097152
+priv const REQUEST_FIELDS: [str; 2] = ["protocol", "source"]
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub fn parse_source(source: str) -> Vec<Node> fails { Rejected } {
+    let parsed = try parse_raw(source)
+    match move parsed {
+        .Ok(nodes) => nodes,
+        .Err(error) => fail Rejected { reason: error.code() },
+    }
+}
+
+priv fn parse_request(input: [u8]) -> Vec<Node> fails { Rejected } {
+    if input.len() > REQUEST_BYTES { fail Rejected { reason: "request_budget" } }
+    let source = try {
+        let request = dv.dax_parser.serde.parse(input)?
+        dv.dax_parser.serde.check_record(request, REQUEST_FIELDS)?
+        let protocol = dv.dax_parser.serde.text(request, REQUEST_FIELDS, 0)?
+        let source = dv.dax_parser.serde.text(request, REQUEST_FIELDS, 1)?
+        if protocol != PROTOCOL { fail Rejected { reason: "invalid_request" } }
+        source
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => fail Rejected { reason: "invalid_request" },
+        Rejected { reason } => fail Rejected { reason: reason.clone() },
+    }
+    parse_source(source)?
+}
+
+pub fn Node.to_json(node: Node) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(dv.dax_parser.serde.text_value(node.kind.label()))
+    items.push(dv.dax_parser.serde.text_value(node.value))
+    items.push(std.json.Value.from_u64(node.children))
+    .List { items }
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let response = std.json.object()
+    response.push("protocol", dv.dax_parser.serde.text_value(PROTOCOL))
+    let parsed = try parse_request(input)
+    match parsed {
+        .Ok(nodes) => {
+            let items = std.buf.new<std.json.Value>()
+            for node in nodes { items.push(node.to_json()) }
+            response.push("status", dv.dax_parser.serde.text_value("ok"))
+            response.push("nodes", .List { items })
+        }
+        .Err(error) => {
+            response.push("status", dv.dax_parser.serde.text_value("rejected"))
+            response.push("reason", dv.dax_parser.serde.text_value(error.reason))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, response.finish(), RESPONSE_BYTES)
+}

@@ -1,0 +1,399 @@
+namespace dv.service_migration
+
+priv const MAX_M_TOKENS: u64 = 50000
+priv const MAX_M_DEPTH: u64 = 64
+priv const M_SYNTAX: str = "its query uses syntax that is not supported"
+priv const M_CALCULATES: str = "its query calculates values before loading them"
+
+priv struct Unsupported {
+    reason: str
+}
+
+priv fn unsupported(reason: str) -> Unsupported { Unsupported { reason: reason.clone() } }
+
+priv struct NamedExpr {
+    name: str
+    value: Expr
+}
+
+priv enum Expr {
+    Null
+    Bool(bool)
+    Number(str)
+    Text(str)
+    Name(str)
+    Type(str)
+    List(Vec<Expr>)
+    Record(Vec<NamedExpr>)
+    Call { function: Vec<Expr>, arguments: Vec<Expr> }
+    Field { owner: Vec<Expr>, name: str }
+    Row(str)
+    Item { owner: Vec<Expr>, key: Vec<Expr> }
+    Binary { operator: str, sides: Vec<Expr> }
+    Each(Vec<Expr>)
+    Let { steps: Vec<NamedExpr>, result: Vec<Expr> }
+}
+
+@derive(Eq)
+priv enum MToken {
+    Word(str)
+    Quoted(str)
+    Text(str)
+    Number(str)
+    Mark(str)
+}
+
+priv const M_MARKS: [str; 20] = ["=>", "<=", ">=", "<>", "..", "(", ")", "[", "]", "{", "}", ",", "=", "&", "<", ">", "+", "-", "*", "/"]
+
+priv struct Literal {
+    text: str
+    end: u64
+}
+
+priv fn text_literal(source: str, start: u64) -> Literal fails { Unsupported } {
+    let raw = ""
+    let at = start
+    while true {
+        let end = std.text.find_byte_in(source, at, source.len(), '"')
+        if end >= source.len() { fail unsupported("a text in its query is not closed") }
+        raw.push(source[at..end])
+        at = end + 1
+        if at >= source.len() || source.byte(at) != '"' { break }
+        raw.push("\"")
+        at += 1
+    }
+    Literal { text: unescaped(raw)?, end: at }
+}
+
+priv fn hex_scalar(code: str) -> Option<u32> {
+    if code.len() != 4 && code.len() != 8 { return .None }
+    let value: u64 = 0
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else if c == '+' && i == 0 {
+            0
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+    }
+    if value == 0 || value > 0x10ffff || value >= 0xd800 && value <= 0xdfff { return .None }
+    .Some(value.to_u32())
+}
+
+priv fn unescaped(raw: str) -> str fails { Unsupported } {
+    let invalid = "a text in its query has an invalid escape"
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_sub_in(raw, at, raw.len(), "#(") is .Some(start) {
+        out.push(raw[at..start])
+        let end = std.text.find_byte_in(raw, start + 2, raw.len(), ')')
+        if end >= raw.len() { fail unsupported(invalid) }
+        for part in raw[start + 2..end].clone().split(",") {
+            match trimmed(part) {
+                "lf" => out.push("\n"),
+                "cr" => out.push("\r"),
+                "tab" => out.push("\t"),
+                "#" => out.push("#"),
+                code => {
+                    let .Some(c) = hex_scalar(code) else { fail unsupported(invalid) }
+                    out.push_scalar(c)
+                }
+            }
+        }
+        at = end + 1
+    }
+    out.push(raw[at..])
+    out
+}
+
+priv fn scalar_at(source: str, at: u64) -> u32 { if at < source.len() { std.text.decode_char(source, at).c } else { 0 } }
+
+priv fn is_ascii_digit_scalar(c: u32) -> bool { c >= 48 && c <= 57 }
+
+priv fn is_name_part(c: u32) -> bool { dv.pycompat.is_alpha(c) || dv.pycompat.is_numeric(c) || c == '_' }
+
+priv fn number_end(source: str, start: u64) -> u64 {
+    let at = start
+    let after_exponent = false
+    while at < source.len() {
+        let c = scalar_at(source, at)
+        let next = scalar_at(source, at + std.text.scalar_len(source.byte(at)))
+        let exponent = c == 'e' || c == 'E'
+        let part = is_ascii_digit_scalar(c)
+            || c == '.' && is_ascii_digit_scalar(next)
+            || exponent && (is_ascii_digit_scalar(next) || next == '-')
+            || c == '-' && after_exponent
+        if !part { break }
+        after_exponent = exponent
+        at += 1
+    }
+    at
+}
+
+priv fn word_end(source: str, start: u64) -> u64 {
+    let at = start + std.text.scalar_len(source.byte(start))
+    while at < source.len() {
+        let c = scalar_at(source, at)
+        let next = scalar_at(source, at + std.text.scalar_len(source.byte(at)))
+        if !is_name_part(c) && !(c == '.' && (dv.pycompat.is_alpha(next) || next == '_')) { break }
+        at += std.text.scalar_len(source.byte(at))
+    }
+    at
+}
+
+priv fn mark_at(source: str, at: u64) -> str fails { Unsupported } {
+    for mark in M_MARKS {
+        if at + mark.len() <= source.len() && std.text.find_sub_in(source, at, at + mark.len(), mark).is_some() { return mark.clone() }
+    }
+    fail unsupported(M_SYNTAX)
+}
+
+priv fn begins(source: str, at: u64, wanted: str) -> bool {
+    at + wanted.len() <= source.len() && std.text.find_sub_in(source, at, at + wanted.len(), wanted).is_some()
+}
+
+priv fn m_tokens(source: str) -> Vec<MToken> fails { Unsupported } {
+    let found: Vec<MToken> = []
+    let at: u64 = 0
+    while begins(source, at, "\u{feff}") { at += 3 }
+    while at < source.len() {
+        let first = scalar_at(source, at)
+        if is_rust_space(first) {
+            at += std.text.scalar_len(source.byte(at))
+            continue
+        }
+        if found.len() >= MAX_M_TOKENS { fail unsupported("its query is too long") }
+        if begins(source, at, "//") {
+            at = std.text.find_byte_in(source, at, source.len(), '\n')
+        } else if begins(source, at, "/*") {
+            let .Some(end) = std.text.find_sub_in(source, at, source.len(), "*/") else { fail unsupported("a comment in its query is not closed") }
+            at = end + 2
+        } else if begins(source, at, "#\"") {
+            let quoted = text_literal(source, at + 2)?
+            found.push(.Quoted(quoted.text.clone()))
+            at = quoted.end
+        } else if first == '"' {
+            let quoted = text_literal(source, at + 1)?
+            found.push(.Text(quoted.text.clone()))
+            at = quoted.end
+        } else if is_ascii_digit_scalar(first) {
+            let end = number_end(source, at)
+            found.push(.Number(source[at..end].clone()))
+            at = end
+        } else if dv.pycompat.is_alpha(first) || first == '_' || first == '#' {
+            let end = word_end(source, at)
+            found.push(.Word(source[at..end].clone()))
+            at = end
+        } else {
+            let mark = mark_at(source, at)?
+            at += mark.len()
+            found.push(.Mark(mark))
+        }
+    }
+    found
+}
+
+priv struct MParser {
+    tokens: Vec<MToken>
+    at: u64
+    depth: u64
+}
+
+priv fn parse_m(source: str) -> Expr fails { Unsupported } {
+    let parser = MParser { tokens: m_tokens(source)?, at: 0, depth: 0 }
+    let found = m_expression(mut parser)?
+    if take_word(mut parser, "meta") { let _ = m_expression(mut parser)? }
+    if parser.at != parser.tokens.len() { fail unsupported(M_SYNTAX) }
+    found
+}
+
+priv fn next_token(parser: MParser) -> Option<MToken> { parser.tokens.get_cloned(parser.at) }
+
+priv fn take_mark(mut parser: MParser, wanted: str) -> bool {
+    let found = next_token(parser) == .Some(.Mark(wanted.clone()))
+    if found { parser.at += 1 }
+    found
+}
+
+priv fn take_word(mut parser: MParser, wanted: str) -> bool {
+    let found = next_token(parser) == .Some(.Word(wanted.clone()))
+    if found { parser.at += 1 }
+    found
+}
+
+priv fn need_mark(mut parser: MParser, wanted: str) fails { Unsupported } {
+    if !take_mark(mut parser, wanted) { fail unsupported(M_SYNTAX) }
+}
+
+priv fn m_expression(mut parser: MParser) -> Expr fails { Unsupported } {
+    parser.depth += 1
+    if parser.depth > MAX_M_DEPTH { fail unsupported("its query is nested too deeply") }
+    let found: Expr = if take_word(mut parser, "let") {
+        m_bindings(mut parser)?
+    } else if take_word(mut parser, "each") {
+        Expr.Each([m_expression(mut parser)?])
+    } else {
+        m_binary(mut parser, 0)?
+    }
+    parser.depth -= 1
+    found
+}
+
+priv fn m_bindings(mut parser: MParser) -> Expr fails { Unsupported } {
+    let steps: Vec<NamedExpr> = []
+    while true {
+        let name = match next_token(parser) {
+            .Some(.Word(word)) => word.clone(),
+            .Some(.Quoted(word)) => word.clone(),
+            _ => fail unsupported(M_SYNTAX),
+        }
+        parser.at += 1
+        need_mark(mut parser, "=")?
+        steps.push(NamedExpr { name, value: m_expression(mut parser)? })
+        if !take_mark(mut parser, ",") { break }
+    }
+    if !take_word(mut parser, "in") { fail unsupported(M_SYNTAX) }
+    .Let { steps, result: [m_expression(mut parser)?] }
+}
+
+priv fn m_field_name(mut parser: MParser) -> str fails { Unsupported } {
+    let parts: Vec<str> = []
+    while true {
+        match next_token(parser) {
+            .None => break,
+            .Some(.Mark(mark)) => {
+                if mark == "]" || mark == "=" { break }
+                fail unsupported(M_SYNTAX)
+            }
+            .Some(.Word(part)) => parts.push(part.clone()),
+            .Some(.Quoted(part)) => parts.push(part.clone()),
+            .Some(.Number(part)) => parts.push(part.clone()),
+            .Some(.Text(_)) => fail unsupported(M_SYNTAX),
+        }
+        parser.at += 1
+    }
+    let name = std.text.join(parts, " ")
+    if name.is_empty() { fail unsupported(M_SYNTAX) }
+    name
+}
+
+priv fn m_operator(mut parser: MParser, level: u64) -> Option<str> {
+    let words: Vec<str> = if level == 0 { ["or"] } else if level == 1 { ["and"] } else { [] }
+    let marks: Vec<str> = if level == 2 { ["=", "<>", "<=", ">=", "<", ">"] } else if level == 3 { ["&"] } else { [] }
+    for word in words {
+        if take_word(mut parser, word) { return .Some(word.clone()) }
+    }
+    for mark in marks {
+        if take_mark(mut parser, mark) { return .Some(mark.clone()) }
+    }
+    .None
+}
+
+priv fn m_binary(mut parser: MParser, level: u64) -> Expr fails { Unsupported } {
+    if level > 3 { return m_postfix(mut parser)? }
+    let left = m_binary(mut parser, level + 1)?
+    while m_operator(mut parser, level) is .Some(operator) {
+        let right = m_binary(mut parser, level + 1)?
+        left = Expr.Binary { operator: operator.clone(), sides: [left, right] }
+    }
+    left
+}
+
+priv fn m_list(mut parser: MParser, end: str) -> Vec<Expr> fails { Unsupported } {
+    let found: Vec<Expr> = []
+    if take_mark(mut parser, end) { return found }
+    while true {
+        found.push(m_expression(mut parser)?)
+        if take_mark(mut parser, end) { break }
+        need_mark(mut parser, ",")?
+    }
+    found
+}
+
+priv fn m_postfix(mut parser: MParser) -> Expr fails { Unsupported } {
+    let found = m_primary(mut parser)?
+    while true {
+        if take_mark(mut parser, "(") {
+            let arguments = m_list(mut parser, ")")?
+            found = Expr.Call { function: [found], arguments }
+        } else if take_mark(mut parser, "{") {
+            let key = m_expression(mut parser)?
+            need_mark(mut parser, "}")?
+            found = Expr.Item { owner: [found], key: [key] }
+        } else if take_mark(mut parser, "[") {
+            let name = m_field_name(mut parser)?
+            need_mark(mut parser, "]")?
+            found = Expr.Field { owner: [found], name }
+        } else {
+            break
+        }
+    }
+    found
+}
+
+priv fn m_word(mut parser: MParser, word: str) -> Expr fails { Unsupported } {
+    match word {
+        "null" => .Null,
+        "true" => .Bool(true),
+        "false" => .Bool(false),
+        "type" => {
+            if next_token(parser) is .Some(.Word(name)) && name != "table" {
+                parser.at += 1
+                return .Type(name.clone())
+            }
+            fail unsupported("its query declares a type that is not supported")
+        }
+        "if" | "try" | "error" | "not" | "section" => fail unsupported(M_CALCULATES),
+        _ => .Name(word.clone()),
+    }
+}
+
+priv fn m_primary(mut parser: MParser) -> Expr fails { Unsupported } {
+    let .Some(token) = next_token(parser) else { fail unsupported(M_SYNTAX) }
+    parser.at += 1
+    match token {
+        .Text(content) => .Text(content.clone()),
+        .Number(number) => .Number(number.clone()),
+        .Quoted(name) => .Name(name.clone()),
+        .Word(word) => m_word(mut parser, word)?,
+        .Mark(mark) => match mark {
+            "-" => {
+                if next_token(parser) is .Some(.Number(number)) {
+                    parser.at += 1
+                    return .Number("-$number")
+                }
+                fail unsupported(M_CALCULATES)
+            }
+            "(" => {
+                let found = m_expression(mut parser)?
+                need_mark(mut parser, ")")?
+                if take_mark(mut parser, "=>") { fail unsupported("its query defines a function") }
+                found
+            }
+            "{" => .List(m_list(mut parser, "}")?),
+            "[" => m_record(mut parser)?,
+            _ => fail unsupported(M_SYNTAX),
+        },
+    }
+}
+
+priv fn m_record(mut parser: MParser) -> Expr fails { Unsupported } {
+    let fields: Vec<NamedExpr> = []
+    if take_mark(mut parser, "]") { return .Record(fields) }
+    while true {
+        let name = m_field_name(mut parser)?
+        if fields.is_empty() && take_mark(mut parser, "]") { return .Row(name) }
+        need_mark(mut parser, "=")?
+        fields.push(NamedExpr { name, value: m_expression(mut parser)? })
+        if take_mark(mut parser, "]") { break }
+        need_mark(mut parser, ",")?
+    }
+    .Record(fields)
+}

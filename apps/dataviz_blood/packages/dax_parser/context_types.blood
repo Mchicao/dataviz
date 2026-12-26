@@ -1,0 +1,331 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const OUTER: str = "outer_value"
+priv const OVER_VALUES: str = "FILTER VALUES"
+
+@derive(Copy, Eq)
+priv enum ScalarType {
+    Number
+    Integer
+    Text
+    Boolean
+    Date
+    Blank
+    Unknown
+}
+
+priv fn declared_type(data_type: str) -> ScalarType {
+    match data_type {
+        "string" => .Text,
+        "integer" => .Integer,
+        "decimal" => .Number,
+        "boolean" => .Boolean,
+        "date" | "datetime" => .Date,
+        _ => .Unknown,
+    }
+}
+
+priv fn first_type(node: Node) -> Option<ScalarType> {
+    if node.children.is_empty() { return .None }
+    scalar_type(node.children[0])
+}
+
+priv fn summed_type(node: Node, count: u64) -> ScalarType {
+    for i in 0..std.num.min<u64>(count, node.children.len()) {
+        let found = scalar_type(node.children[i])
+        if found != .Some(ScalarType.Integer) && found != .Some(ScalarType.Blank) { return .Number }
+    }
+    .Integer
+}
+
+priv fn shared_type(nodes: Vec<Node>, from: u64) -> Option<ScalarType> {
+    if from > nodes.len() { return .None }
+    let found = ScalarType.Blank
+    for i in from..nodes.len() {
+        let .Some(next) = scalar_type(nodes[i]) else { return .None }
+        let .Some(common) = common_type(found, next) else { return .None }
+        found = common
+    }
+    .Some(found)
+}
+
+priv fn aggregate_type(node: Node) -> Option<ScalarType> {
+    match node.name {
+        "min" | "max" => first_type(node),
+        "count" | "count_distinct" => .Some(.Integer),
+        "sum" => if node.children.is_empty() { .None } else { .Some(summed_type(node, 1)) },
+        _ => .Some(.Number),
+    }
+}
+
+priv fn function_type(node: Node) -> Option<ScalarType> {
+    match node.name {
+        "substring" | "regexp_replace" | "to_string" => .Some(.Text),
+        "round" => .Some(.Number),
+        "to_integer" | "length" | "year" | "quarter" | "month" | "day" | "date_diff" => .Some(.Integer),
+        "date_trunc" | "date_add" | "today" | "now" => .Some(.Date),
+        "is_blank" => .Some(.Boolean),
+        "coalesce" => shared_type(node.children, 0),
+        _ => .None,
+    }
+}
+
+priv fn modified_type(node: Node) -> Option<ScalarType> {
+    match node.name {
+        "in_scope" | "is_filtered" | "is_cross_filtered" => .Some(.Boolean),
+        "multiple_round" | "average_rows" | "avg_values" | "mean" => .Some(.Number),
+        "total" | "largest" | "smallest" => .Some(summed_type(node, node.children.len())),
+        "rank_values" | "rank_listed" => .Some(.Integer),
+        "join_values" | "fixed_text" => .Some(.Text),
+        "unavailable" => .Some(.Blank),
+        "min_values" | "max_values" => {
+            let .Some(found) = first_type(node) else { return .None }
+            if found == ScalarType.Date { .Some(.Date) } else { .Some(summed_type(node, 1)) }
+        }
+        "sum_values" => if node.children.is_empty() { .None } else { .Some(summed_type(node, 1)) },
+        "selected_value" => .Some(shared_type(node.children, 0) ?? ScalarType.Unknown),
+        "replace_filter" | "add_filter" | "remove_filter" | "reset_filter" | "selected_filter" | "restore_filter"
+            | "year_to_date" | "all_selected" | "prior_in_partition" | "row_value" | "outer_context" | "outer_value" => {
+            first_type(node)
+        }
+        _ => .None,
+    }
+}
+
+priv fn scalar_type(node: Node) -> Option<ScalarType> {
+    match node.kind {
+        "literal" => if node.value.is_null() { .Some(.Blank) } else { .Some(declared_type(node.data_type)) },
+        "field_ref" | "measure_ref" => .Some(declared_type(node.data_type)),
+        "captured" => first_type(node),
+        "agg" => aggregate_type(node),
+        "binary" => match node.op {
+            "concat" => .Some(.Text),
+            "add" | "sub" | "mul" => .Some(summed_type(node, node.children.len())),
+            "div" => .Some(.Number),
+            _ => .Some(.Boolean),
+        },
+        "unary" => if node.op == "not" { .Some(.Boolean) } else { .Some(summed_type(node, node.children.len())) },
+        "func" => function_type(node),
+        "modify" => modified_type(node),
+        "conditional" => shared_type(node.children, 1),
+        _ => .None,
+    }
+}
+
+priv fn common_type(left: ScalarType, right: ScalarType) -> Option<ScalarType> {
+    if left == ScalarType.Blank { return .Some(right) }
+    if right == ScalarType.Blank { return .Some(left) }
+    if left == ScalarType.Unknown || right == ScalarType.Unknown { return .Some(.Unknown) }
+    if left == right { return .Some(left) }
+    let numbers = (left == ScalarType.Integer && right == ScalarType.Number) || (left == ScalarType.Number && right == ScalarType.Integer)
+    if numbers { .Some(.Number) } else { .None }
+}
+
+priv fn compared_type(left: Node, right: Node) -> Option<ScalarType> {
+    let .Some(first) = scalar_type(left) else { return .None }
+    let .Some(second) = scalar_type(right) else { return .None }
+    if first == ScalarType.Unknown && second == ScalarType.Blank && left.kind == "measure_ref" { return .Some(.Number) }
+    if first == ScalarType.Unknown { return .Some(second) }
+    if second == ScalarType.Unknown { return .Some(first) }
+    common_type(first, second)
+}
+
+priv fn numeric(node: Node) -> bool {
+    match scalar_type(node) {
+        .Some(found) => found == ScalarType.Number || found == ScalarType.Integer || found == ScalarType.Blank
+            || found == ScalarType.Unknown,
+        .None => false,
+    }
+}
+
+priv fn is_type(node: Node, wanted: ScalarType) -> bool { scalar_type(node) == .Some(wanted) }
+
+priv fn is_predicate(node: Node) -> bool { is_type(node, .Boolean) }
+
+priv fn supported_scope(node: Node, row_entity: Option<str>) -> bool {
+    match node.kind {
+        "field_ref" => return row_entity is .Some(entity) && node.entity == entity,
+        "agg" => return true,
+        "modify" => {
+            if node.name == OUTER { return row_entity.is_some() }
+            return node.name == "selected_value" || row_entity.is_none()
+        }
+        "measure_ref" | "captured" => return row_entity.is_none(),
+        _ => {}
+    }
+    for child in node.children { if !supported_scope(child, row_entity) { return false } }
+    true
+}
+
+priv fn measure(node: Node) -> bool { scalar_type(node).is_some() && supported_scope(node, .None) }
+
+priv fn calculated(node: Node) -> bool {
+    match node.kind {
+        "agg" | "modify" | "measure_ref" | "captured" => return true,
+        _ => {}
+    }
+    for child in node.children { if calculated(child) { return true } }
+    false
+}
+
+priv fn unwrap_outer(node: Node) -> Node {
+    if node.kind == "modify" && node.name == OUTER { return node.children[0].clone() }
+    let children: Vec<Node> = []
+    for child in node.children { children.push(unwrap_outer(child)) }
+    with_children(node, move children)
+}
+
+priv fn outer_free_fields(node: Node, mut found: Vec<Node>) {
+    if node.kind == "agg" || node.kind == "modify" || node.kind == "measure_ref" { return }
+    if node.kind == "field_ref" && !holds(found, node) { found.push(node.clone()) }
+    for child in node.children { outer_free_fields(child, mut found) }
+}
+
+priv fn nullable(move given: Node) -> Node {
+    let out = move given
+    out.class = .Nullable
+    out
+}
+
+priv fn shaped(name: str, entity: str, shape: str, move args: Vec<Node>) -> Node fails { Fail } {
+    nullable(node("modify", .Null, "unknown", name, entity, shape, move args)?)
+}
+
+priv fn modified(name: str, entity: str, move args: Vec<Node>) -> Node fails { Fail } {
+    shaped(name, entity, "", move args)?
+}
+
+priv fn aggregate(name: str, entity: str, move args: Vec<Node>) -> Node fails { Fail } {
+    nullable(node("agg", .Null, "unknown", name, entity, "", move args)?)
+}
+
+priv fn balanced(op: str, move given: Vec<Node>) -> Node fails { Fail } {
+    let parts = move given
+    while parts.len() > 1 {
+        let next: Vec<Node> = []
+        parts.reverse()
+        while parts.len() > 1 {
+            let left = only(mut parts)?
+            let right = only(mut parts)?
+            next.push(binary(op, move left, move right)?)
+        }
+        if !parts.is_empty() { next.push(only(mut parts)?) }
+        parts = next
+    }
+    only(mut parts)?
+}
+
+priv fn negated(move inner: Node) -> Node fails { Fail } {
+    if !is_predicate(inner) { fail .Unsupported }
+    node("unary", .Null, "unknown", "", "", "not", [inner])?
+}
+
+priv fn distinct_values(move field: Node) -> Node fails { Fail } {
+    let entity = field.entity.clone()
+    let missing = binary("eq", field.clone(), blank()?)?
+    let blanks = aggregate("sum", entity, [number_node(1)?, missing])?
+    let present = aggregate("count_distinct", entity, [field])?
+    let extra = binary("add", present.clone(), number_node(1)?)?
+    nullable(when(named("func", "is_blank", [blanks])?, move present, move extra)?)
+}
+
+priv fn negative(move given: Node) -> Node fails { Fail } {
+    if is_literal(given) && given.value.is_number() {
+        if given.data_type == "integer" {
+            let .Some(whole) = dv.dax_parser.serde.number_i64(given.value) else { fail .Unsupported }
+            let opposite: Option<i64> = try whole.checked_neg()
+            let .Some(value) = opposite else { fail .Unsupported }
+            return number_node(value)?
+        }
+        let .Some(real) = dv.dax_parser.serde.number_f64(given.value) else { fail .Unsupported }
+        return literal(std.json.Value.from_f64(-real), "decimal")?
+    }
+    if !numeric(given) { fail .Unsupported }
+    node("unary", .Null, "unknown", "", "", "neg", [given])?
+}
+
+priv fn and_filter(move left: Node, move right: Node) -> Node fails { Fail } {
+    if is_true(left) { return right }
+    if is_true(right) { return left }
+    binary("and", move left, move right)?
+}
+
+priv fn logical(op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    if !is_predicate(left) || !is_predicate(right) { fail .Unsupported }
+    binary(op, move left, move right)?
+}
+
+priv fn chosen(move guard: Node, move value: Node) -> Node fails { Fail } {
+    if is_true(guard) { return value }
+    when(move guard, move value, blank()?)?
+}
+
+priv fn mirrored(op: str) -> str {
+    match op {
+        "lt" => "gt",
+        "le" => "ge",
+        "gt" => "lt",
+        "ge" => "le",
+        _ => op.clone(),
+    }
+}
+
+priv fn order_passes(op: str, order: Ordering) -> bool {
+    match op {
+        "eq" => order is .Equal,
+        "ne" => !(order is .Equal),
+        "lt" => order is .Less,
+        "le" => !(order is .Greater),
+        "gt" => order is .Greater,
+        _ => !(order is .Less),
+    }
+}
+
+priv fn zero_passes(op: str, zero: std.json.Value, given: std.json.Value) -> bool {
+    if zero.is_number() && given.is_number() {
+        let .Some(left) = dv.dax_parser.serde.number_f64(zero) else { return false }
+        let .Some(right) = dv.dax_parser.serde.number_f64(given) else { return false }
+        return order_passes(op, if left < right { Ordering.Less } else if left > right { Ordering.Greater } else { Ordering.Equal })
+    }
+    if zero.as_str() is .Some(left) && given.as_str() is .Some(right) { return order_passes(op, left.cmp(right)) }
+    if zero.as_bool() is .Some(left) && given.as_bool() is .Some(right) {
+        return order_passes(op, if left == right { Ordering.Equal } else if right { Ordering.Less } else { Ordering.Greater })
+    }
+    false
+}
+
+priv fn cased(node: Node) -> bool {
+    if !is_literal(node) { return true }
+    let .Some(text) = node.value.as_str() else { return false }
+    for c in text.chars() {
+        if std.text.Char.check(c) is .Some(valid) && std.text.is_alphabetic(valid) { return true }
+    }
+    false
+}
+
+priv fn equal(op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    let .Some(common) = compared_type(left, right) else { fail .Unsupported }
+    let data_type = if common == ScalarType.Text && cased(left) && cased(right) { "string" } else { "unknown" }
+    node("binary", .Null, data_type, "", "", op, [left, right])?
+}
+
+priv fn compared(op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    if is_literal(left) && !is_literal(right) { return compared(mirrored(op), move right, move left)? }
+    let equality = op == "eq" || op == "ne"
+    let .Some(common) = compared_type(left, right) else { fail .Unsupported }
+    if common == ScalarType.Text && !equality { fail .Unsupported }
+    let .Some(zero) = zero_of(common)? else {
+        if common == ScalarType.Blank { fail .Unsupported }
+        return binary(op, move left, move right)?
+    }
+    let first = if is_blank(left) { zero.clone() } else { left }
+    let second = if is_blank(right) { zero.clone() } else { right }
+    let unaffected = is_literal(second) && (equality || !measure(first))
+        && zero_passes(op, zero.value, second.value) == (op == "ne")
+    if !unaffected {
+        first = coalesced(move first, zero.clone())?
+        second = coalesced(move second, zero.clone())?
+    }
+    if equality { return equal(op, move first, move second)? }
+    binary(op, move first, move second)?
+}

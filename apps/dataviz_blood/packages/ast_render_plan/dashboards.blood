@@ -1,0 +1,279 @@
+namespace dv.ast_render_plan
+
+priv struct Output {
+    visuals: Vec<Visual>
+    interactions: Vec<std.json.Value>
+    presentation_pages: Vec<std.json.Value>
+    interaction_pages: Vec<std.json.Value>
+    actions: std.BTreeMap<u64, Option<str>>
+    pages: std.BTreeSet<str>
+}
+
+priv struct Drawn {
+    visual: Visual
+    presented: std.json.Value
+    source: Option<str>
+}
+
+priv struct Placement {
+    name: str
+    sheet: str
+    page: str
+    geometry: Geometry
+}
+
+priv struct PageState {
+    visuals: Vec<std.json.Value>
+    sheets: Vec<str>
+    datasources: std.BTreeSet<str>
+    aggregates: Vec<std.json.Value>
+    navigations: Vec<std.json.Value>
+}
+
+priv struct ZoneVisual {
+    kind: str
+    suffix: str
+    image: Option<std.json.Value>
+}
+
+priv fn add_actions(mut output: Output, actions: PageActions) {
+    for interaction in actions.interactions { output.interactions.push(interaction.clone()) }
+    for outcome in actions.outcomes {
+        let known: Option<str> = output.actions.get_cloned(outcome.index) ?? .None
+        output.actions.insert(outcome.index, if known.is_some() { known } else { outcome.reason.clone() })
+    }
+}
+
+priv fn missing_worksheet() -> Worksheet { Worksheet { name: "", attrs: .Map([]), mark: "", forecast: .None, filters: [] } }
+
+priv fn is_forecast(worksheet: Worksheet) -> bool {
+    let .Some(attrs) = worksheet.forecast else { return false }
+    is_set(attrs, "enabled")
+}
+
+priv fn draw_sheet(c: Compiler, worksheet: Worksheet, place: Placement, mut work: u64) -> Drawn fails { Fail } {
+    let datasource = worksheet_datasource(c, worksheet.attrs)?
+    let enabled = is_forecast(worksheet)
+    let sheet = read_sheet(c, worksheet, datasource, enabled, mut work)?
+    let chart = sheet.chart.clone()
+    let bindings = sheet.bindings.clone()
+    let query = visual_query(c, chart.attrs, bindings, worksheet.filters, enabled, mut work)?
+    let source: Option<str> = if query is .Some(found) { .Some(found.datasource.clone()) } else { .None }
+    let unavailable = unavailable_reason(c, bindings, query)
+    if unavailable.is_some() { query = .None }
+    arrange(mut chart, mut bindings)
+    let forecast: Option<std.json.Value> = .None
+    if enabled && unavailable.is_none() { forecast = read_forecast(c, worksheet.forecast ?? .Nothing, datasource, mut bindings.roles)? }
+    let kind = "line"
+    if forecast.is_none() { kind = if sheet.is_bar { bar_kind(bindings.roles) } else { chart.kind ?? visual_kind(worksheet.mark, chart.attrs, bindings.roles)? } }
+    let title = display_title(text_or(worksheet.attrs, "title")?, place.sheet, c.lookups.parameter_values, c.lookups)
+    let shown = visual_format(c, kind, bindings, datasource, chart.attrs)
+    let visual = plain_visual(place.name, kind, place.page, title, place.geometry, liveness_of(c, kind, place.geometry, worksheet.filters))
+    visual.sheet = place.sheet.clone()
+    visual.roles = bindings.roles.clone()
+    visual.query = query
+    visual.map_style = chart.map_style
+    visual.has_second_axis = kind == "combo" && chart.has_second_axis
+    if kind == "circle_view" {
+        visual.is_horizontal = chart.is_horizontal
+        if chart.connector is .Some(path) {
+            for reference in references_of(sheet.bindings, path) {
+                if reference.starts_with("field:") { visual.connect_by = .Some(reference.clone()) }
+                break
+            }
+        }
+    }
+    visual.custom_spec = chart.spec
+    visual.forecast = forecast
+    visual.format = shown.format.clone()
+    visual.role_formats = shown.role_formats.clone()
+    visual.role_labels = role_labels(c, bindings.roles, bindings.projections, datasource)
+    code_formats(c, bindings.roles, bindings.projections, datasource, mut visual.role_formats)
+    visual.unavailable = unavailable
+    Drawn { presented: presentation(c, visual, bindings.projections, mut work)?, visual, source }
+}
+
+priv fn aggregate_condition(c: Compiler, visual: Visual, datasource: str, predicate: Predicate, index: u64) -> std.json.Value {
+    let name = text_at(predicate.target, "name") ?? ""
+    let field = "measure:${c.request.entities.get_cloned(name) ?? ""}.$name"
+    if is_text_at(predicate.target, "kind", "agg") {
+        let source = text_at(first_child(predicate.target), "name") ?? ""
+        field = "aggregate:$name:$datasource.$source"
+        name = source
+    }
+    object_json([
+        ("filter_id", text_json("${visual.name}::filter_$index")),
+        ("name", text_json(name)),
+        ("target_field", text_json(field)),
+        ("operator", text_json(if predicate.op == "gte" { "greater_than_or_equals" } else if predicate.op == "lte" { "less_than_or_equals" } else { predicate.op.clone() })),
+        ("values", list_json(predicate.values.clone())),
+        ("scope", text_json("visual")),
+        ("target_visual_ids", text_list([visual.name.clone()])),
+        ("is_interactive_slicer", bool_json(false)),
+    ])
+}
+
+priv fn aggregate_conditions(c: Compiler, visual: Visual) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(query) = visual.query else { return out }
+    for index in 0..query.filters.len() {
+        if is_aggregate(query.filters[index]) { out.push(aggregate_condition(c, visual, query.datasource, query.filters[index], index)) }
+    }
+    out
+}
+
+priv fn button_page(c: Compiler, zone: Zone, pages: std.BTreeSet<str>) -> Option<str> fails { Fail } {
+    let sheet = if find(zone.attrs, "button") is .Some(button) { text_or(button, "sheet")? } else { "" }
+    let .Some(page) = c.page_ids.get_cloned(sheet) else { return .None }
+    if pages.contains(page) { .Some(page) } else { .None }
+}
+
+priv fn is_worksheet_zone(c: Compiler, zone: Zone) -> bool fails { Fail } {
+    let kind = zone_kind(zone)?
+    let name = zone_name(zone)?
+    kind == "worksheet" || (kind.is_empty() && c.by_name.contains(name))
+}
+
+priv fn place_sheets(c: Compiler, dashboard: Dashboard, normalized: Option<PageSize>, mut state: PageState, mut output: Output, mut work: u64) fails { Fail } {
+    let taken = std.BTreeSet.new<str>()
+    for zone in dashboard.zones {
+        if !is_worksheet_zone(c, zone)? { continue }
+        spend(mut work, 1)?
+        let sheet = zone_name(zone)?
+        let id: Option<str> = if find(zone.attrs, "id") is .Some(value) { .Some(text_of(value)?) } else { .None }
+        let name = unique_name(mut taken, "${dashboard.name}::$sheet", id)
+        state.sheets.push(name.clone())
+        let worksheet = missing_worksheet()
+        if c.by_name.get_cloned(sheet) is .Some(index) { worksheet = c.request.worksheets[index].clone() }
+        let drawn = draw_sheet(c, worksheet, Placement { name, sheet, page: dashboard.name.clone(), geometry: read_geometry(zone.attrs, normalized)? }, mut work)?
+        if drawn.source is .Some(source) { state.datasources.insert(source.clone()) }
+        state.visuals.push(drawn.presented.clone())
+        for condition in aggregate_conditions(c, drawn.visual) { state.aggregates.push(condition.clone()) }
+        output.visuals.push(drawn.visual.clone())
+    }
+}
+
+priv fn image_reference(image: Py) -> std.json.Value {
+    let out = members()
+    for key in ["sha256", "content_type", "fit", "alt", "href"] {
+        if attr(image, key) is .Str(value) { put_text(mut out, key, value) }
+    }
+    finish(move out)
+}
+
+priv fn zone_visual(zone: Zone, content: str, opens_page: bool) -> Option<ZoneVisual> fails { Fail } {
+    let kind = zone_kind(zone)?
+    if opens_page { return .Some(ZoneVisual { kind: "custom_visual", suffix: "button", image: .None }) }
+    if kind == "text" && !content.is_empty() { return .Some(ZoneVisual { kind: "text_box", suffix: "text", image: .None }) }
+    if (kind != "bitmap" && kind != "web") || !is_map_at(zone.attrs, "dashboard_image") { return .None }
+    .Some(ZoneVisual { kind: "image", suffix: "image", image: .Some(image_reference(attr(zone.attrs, "dashboard_image"))) })
+}
+
+priv fn navigation_json(id: str, name: str, page: str) -> std.json.Value {
+    object_json([("action_id", text_json(id)), ("trigger_source_id", text_json(name)), ("target_page_id", text_json(page))])
+}
+
+priv fn button_title(zone: Zone) -> str fails { Fail } {
+    let button = attr(zone.attrs, "button")
+    if is_set(button, "label") { text_or(button, "label")? } else { raw_text(button, "sheet")? }
+}
+
+priv fn place_zones(c: Compiler, dashboard: Dashboard, normalized: Option<PageSize>, mut state: PageState, mut output: Output, mut work: u64) fails { Fail } {
+    for index in 0..dashboard.zones.len() {
+        let zone = dashboard.zones[index].clone()
+        let title = dv.pycompat.strip(parameter_text(text_or(zone.attrs, "text_content")?, c.lookups))
+        let page = button_page(c, zone, output.pages)?
+        let .Some(shown) = zone_visual(zone, title, page.is_some())? else { continue }
+        spend(mut work, 1)?
+        let name = "${dashboard.name}::${shown.suffix}_$index"
+        if page is .Some(target) {
+            let id = "$name::open"
+            output.interactions.push(interaction_json(id, name, target, "page_navigation", "", []))
+            state.navigations.push(navigation_json(id, name, target))
+            title = button_title(zone)?
+        }
+        let visual = plain_visual(name, shown.kind, dashboard.name, title, read_geometry(zone.attrs, normalized)?, "decorative")
+        visual.image = shown.image.clone()
+        state.visuals.push(presentation(c, visual, std.BTreeMap.new<str, Projection>(), mut work)?)
+        output.visuals.push(visual)
+    }
+}
+
+priv fn place_controls(c: Compiler, dashboard: Dashboard, normalized: Option<PageSize>, mut state: PageState, mut output: Output, mut work: u64) -> Vec<std.json.Value> fails { Fail } {
+    let controls = read_controls(c, dashboard, state.sheets, normalized, state.datasources, mut work)?
+    for control in controls.visuals {
+        let visual = control.clone()
+        if state.datasources.len() == 1 && visual.query.is_none() { materialize(mut visual, state.datasources.first_cloned() ?? "") }
+        state.visuals.push(presentation(c, visual, std.BTreeMap.new<str, Projection>(), mut work)?)
+        output.visuals.push(visual)
+    }
+    for interaction in controls.interactions { output.interactions.push(interaction.clone()) }
+    let conditions = controls.conditions.clone()
+    for condition in state.aggregates { conditions.push(condition.clone()) }
+    conditions
+}
+
+priv fn rule_json(rule: Rule) -> std.json.Value {
+    object_json([
+        ("rule_id", text_json(rule.id)),
+        ("source_visual_id", text_json(rule.source)),
+        ("target_visual_ids", text_list(rule.targets)),
+        ("behavior", text_json(rule.behavior)),
+    ])
+}
+
+priv fn page_json(id: str, title: str, move visuals: Vec<std.json.Value>) -> std.json.Value {
+    object_json([("page_id", text_json(id)), ("name", text_json(id)), ("display_name", text_json(title)), ("visuals", list_json(move visuals))])
+}
+
+priv fn add_drills(page: str, declared: Vec<DrillPath>, visuals: Vec<Visual>, mut output: Output, mut work: u64) -> std.json.Value fails { Fail } {
+    let out: Vec<std.json.Value> = []
+    for drill in page_drills(page, visuals, declared, mut work)? {
+        out.push(drill_json(drill))
+        output.interactions.push(interaction_json(drill.id, drill.visual, drill.visual, "drill", "", []))
+    }
+    list_json(out)
+}
+
+priv fn draw_dashboard(c: Compiler, dashboard: Dashboard, declared: Vec<DrillPath>, mut output: Output, mut work: u64) fails { Fail } {
+    let normalized = normalized_layout(dashboard)?
+    let state = PageState { visuals: [], sheets: [], datasources: std.BTreeSet.new<str>(), aggregates: [], navigations: [] }
+    place_sheets(c, dashboard, normalized, mut state, mut output, mut work)?
+    place_zones(c, dashboard, normalized, mut state, mut output, mut work)?
+    let conditions = place_controls(c, dashboard, normalized, mut state, mut output, mut work)?
+    let actions = page_actions(c, dashboard, output.visuals, mut work)?
+    add_actions(mut output, actions)
+    for rule in actions.rules {
+        for target in rule.targets {
+            spend(mut work, 1)?
+            output.interactions.push(interaction_json("${rule.id}->$target", rule.source, target, rule.behavior, rule.field, []))
+        }
+    }
+    output.presentation_pages.push(page_json(dashboard.name, dashboard.title, state.visuals))
+    let page = members()
+    put_text(mut page, "page_id", dashboard.name)
+    put(mut page, "filters", list_json(conditions))
+    put(mut page, "cross_filters", list_json([rule_json(rule) for rule in actions.rules]))
+    let visuals = output.visuals.clone()
+    put(mut page, "drills", add_drills(dashboard.name, declared, visuals, mut output, mut work)?)
+    if !state.navigations.is_empty() { put(mut page, "navigations", list_json(state.navigations)) }
+    output.interaction_pages.push(finish(move page))
+}
+
+priv fn draw_standalone(c: Compiler, worksheet: Worksheet, declared: Vec<DrillPath>, mut output: Output, mut work: u64) fails { Fail } {
+    spend(mut work, 1)?
+    let sheet = worksheet.name.clone()
+    let name = c.page_ids.get_cloned(sheet) ?? sheet.clone()
+    let geometry = Geometry { x: 0.0, y: 0.0, width: 1000.0, height: 700.0, z: 0, floating: false, hidden: false, full: true }
+    let drawn = draw_sheet(c, worksheet, Placement { name: name.clone(), sheet: sheet.clone(), page: name.clone(), geometry }, mut work)?
+    output.presentation_pages.push(page_json(name, sheet, [drawn.presented.clone()]))
+    let page = members()
+    put_text(mut page, "page_id", name)
+    put(mut page, "filters", list_json(aggregate_conditions(c, drawn.visual)))
+    put(mut page, "cross_filters", list_json([]))
+    put(mut page, "drills", add_drills(name, declared, [drawn.visual.clone()], mut output, mut work)?)
+    output.interaction_pages.push(finish(move page))
+    output.visuals.push(drawn.visual.clone())
+    let sheet_page = Dashboard { name, title: sheet.clone(), source: sheet, is_sheet: true, attrs: .Map([]), zones: [] }
+    add_actions(mut output, page_actions(c, sheet_page, output.visuals, mut work)?)
+}

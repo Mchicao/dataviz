@@ -1,0 +1,139 @@
+namespace dv.service_migration
+
+pub struct SourceAstCompilation {
+    pub semantic_model: std.json.Value
+    pub capability_report: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub render_plan: std.json.Value
+}
+
+pub struct PbipFile {
+    pub relative_path: str
+    pub content: str
+}
+
+pub struct PbipProjectRequest {
+    pub semantic_model: std.json.Value
+    pub datasets: std.BTreeMap<str, MaterializedDataset>
+    pub origin: str
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+    pub display_name: str
+    pub relationship_strategy: str
+}
+
+pub service TableauPackageReader {
+    fn extract_twb_from_twbx(source: str, destination: str) -> str fails { dv.service_core.ServiceError };
+}
+
+pub service SourceAstCompiler {
+    fn compile_source_ast(document: SourceAst) -> SourceAstCompilation fails { dv.service_core.ServiceError };
+}
+
+pub struct SourceRowFilters {
+    pub datasource: str
+    pub rows: Vec<dv.store_platform.RowFilter>
+}
+
+pub service TableauDatasetMaterializer {
+    fn materialize_tableau_datasets(document: SourceAst, package: TableauPackage, max_rows: u64, output_dir: str, row_filters: Vec<SourceRowFilters>) -> std.BTreeMap<str, MaterializedDataset> fails { dv.service_core.ServiceError };
+}
+
+pub service PbipProjectBuilder {
+    fn build_project(request: PbipProjectRequest) -> Vec<PbipFile> fails { dv.service_core.ServiceError };
+}
+
+pub enum RuntimeFailure {
+    OpaqueDax
+    Runtime { message: str }
+    Service { error: dv.service_core.ServiceError }
+}
+
+pub fn RuntimeFailure.concerns_one_query(failure: RuntimeFailure) -> bool {
+    match failure {
+        .OpaqueDax | .Runtime { message: _ } => true,
+        .Service { error } => error.concerns_one_query(),
+    }
+}
+
+pub fn RuntimeFailure.to_service_error(failure: RuntimeFailure) -> dv.service_core.ServiceError {
+    match failure {
+        .OpaqueDax => internal("opaque DAX execution is unavailable"),
+        .Runtime { message: _ } => internal("runtime results could not be computed"),
+        .Service { error } => error.clone(),
+    }
+}
+
+pub struct RuntimeResultsRequest {
+    pub render_plan: std.json.Value
+    pub semantic_model: std.json.Value
+    pub datasets: std.BTreeMap<str, MaterializedDataset>
+    pub anchor: Option<std.time.Date>
+    pub isolate_failures: bool
+}
+
+pub service RuntimeResultsMaterializer {
+    fn materialize_runtime_results(request: RuntimeResultsRequest) -> std.json.Value fails { RuntimeFailure };
+    fn materialize_with_runner(request: RuntimeResultsRequest, runner: ParquetQueryRunner) -> std.json.Value fails { RuntimeFailure };
+}
+
+pub enum HydrationFailure {
+    DecoderUnavailable
+    Service { error: dv.service_core.ServiceError }
+}
+
+pub service PowerBiDatasetHydrator {
+    fn hydrate_powerbi_datasets(document: SourceAst, limits: HydrationLimits, output_dir: str) -> PowerBiHydration fails { HydrationFailure };
+    fn hydrate_pbip_model_cache(document: SourceAst, model_cache: Option<str>, hydration: PowerBiHydration, limits: HydrationLimits, output_dir: str) -> PowerBiHydration fails { HydrationFailure };
+}
+
+pub service PbixImporter {
+    fn import_pbix_with_security(source: str, workspace_root: str, archive: ArchiveLimits, hydration: HydrationLimits, output_dir: str) -> PowerBiImport fails { PbixImportFailure };
+}
+
+pub struct PowerBiCompilation {
+    pub semantic_model: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub render_plan: std.json.Value
+    pub notes: Vec<str>
+}
+
+pub service PowerBiRenderPlanCompiler {
+    fn compile_native(document: SourceAst, compiled: CompiledModel) -> PowerBiCompilation fails { dv.service_core.ServiceError };
+}
+
+pub struct LookupPlan {
+    pub entities: Vec<str>
+    pub contextual: bool
+    pub plan: std.json.Value
+}
+
+@derive(Copy, Eq)
+pub struct QueryLimits {
+    pub deadline_seconds: f64
+    pub max_result_rows: u64
+    pub max_snapshot_bytes: u64
+}
+
+pub enum SnapshotQueryFailure {
+    Unsupported
+    Execution { message: str }
+    Runtime { failure: RuntimeFailure }
+}
+
+pub struct SnapshotQuery {
+    pub semantic_model: std.json.Value
+    pub query: std.json.Value
+    pub limits: QueryLimits
+    pub work_dir: str
+}
+
+pub service LocalQueryExecutor {
+    fn plan_lookups(semantic_model: std.json.Value, query: std.json.Value) -> Option<LookupPlan> fails { RuntimeFailure };
+    fn execute_relationships(plan: LookupPlan, sources: std.BTreeMap<str, LocalSnapshot>, query: SnapshotQuery) -> std.json.Value fails { SnapshotQueryFailure };
+    fn execute_snapshot(source: LocalSnapshot, query: SnapshotQuery) -> std.json.Value fails { SnapshotQueryFailure };
+    fn execute_lookup_rows(semantic_model: std.json.Value, plan: LookupPlan, datasets: std.BTreeMap<str, MaterializedDataset>) -> std.json.Value fails { RuntimeFailure };
+    fn execute_rows(semantic_model: std.json.Value, query: std.json.Value, dataset: MaterializedDataset) -> std.json.Value fails { RuntimeFailure };
+}

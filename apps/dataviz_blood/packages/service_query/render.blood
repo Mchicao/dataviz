@@ -1,0 +1,119 @@
+namespace dv.service_query
+
+pub struct VisualSpec {
+    pub name: str
+    pub kind: str
+    pub data_roles: std.json.Value
+    pub shape: Option<std.json.Value>
+    pub map_style: Option<str>
+    pub query: Option<QuerySpec>
+    pub forecast: Option<std.json.Value>
+}
+
+pub struct RenderPlan {
+    pub visuals: Vec<VisualSpec>
+}
+
+pub shareable service ForecastRunner {
+    fn execute_forecast(data: Dataset, forecast: std.json.Value) -> Option<(Dataset, std.json.Value)> fails { dv.service_core.ServiceError };
+}
+
+pub shareable service VisualQueryRunner {
+    fn authorized_principal() -> Option<dv.service_core.Principal>;
+    fn execute_visual(q: QuerySpec) -> Dataset fails { dv.service_core.ServiceError };
+    fn max_result_rows() -> u64;
+}
+
+pub layer ForecastRunner.Unavailable: ForecastRunner {
+    fn execute_forecast(data: Dataset, forecast: std.json.Value) -> Option<(Dataset, std.json.Value)> { .None }
+}
+
+pub layer VisualQueryRunner.Published(config: QueryConfig, principal: dv.service_core.Principal, version: str, token: str): VisualQueryRunner needs { std.Log, QueryReads, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } {
+    fn authorized_principal() -> Option<dv.service_core.Principal> { .Some(principal.clone()) }
+    fn execute_visual(q: QuerySpec) -> Dataset fails { dv.service_core.ServiceError } {
+        execute_query(config, principal.tenant_id, version, q, .Some(principal.clone()), .Some(token.clone()))?
+    }
+    fn max_result_rows() -> u64 { QueryEngine.limits().max_result_rows }
+}
+
+pub layer VisualQueryRunner.Memory(model: SemanticModel, datasets: std.BTreeMap<str, Dataset>, parameters: std.BTreeMap<str, std.json.Value>, limits: DuckDBLimits): VisualQueryRunner needs { std.sys.Clock } {
+    fn authorized_principal() -> Option<dv.service_core.Principal> { .None }
+    fn execute_visual(q: QuerySpec) -> Dataset fails { dv.service_core.ServiceError } { execute_held(model, datasets, parameters, limits, q)? }
+    fn max_result_rows() -> u64 { limits.max_result_rows }
+}
+
+priv fn optional_value(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = member(value, key)
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn visual_from(value: std.json.Value) -> VisualSpec fails { Malformed } {
+    let roles = json_object().finish()
+    if value.get_view("data_roles") is .Some(found) {
+        if !found.is_object() { fail malformed("data_roles must be an object") }
+        roles = found.to_owned()
+    }
+    let query: Option<QuerySpec> = .None
+    if optional_value(value, "query") is .Some(found) { query = .Some(QuerySpec.from_value(found)?) }
+    VisualSpec { name: text_at(value, "name", .None)?, kind: text_at(value, "kind", .None)?, data_roles: roles, query,
+        shape: optional_value(value, "shape"), map_style: member(value, "map_style").as_str(), forecast: optional_value(value, "forecast") }
+}
+
+pub fn RenderPlan.from_value(value: std.json.Value) -> RenderPlan fails { Malformed } {
+    let visuals: Vec<VisualSpec> = []
+    for i in 0..size_at(value, "visuals", true)? { visuals.push(visual_from(entry_at(value, "visuals", i)?)?) }
+    RenderPlan { visuals }
+}
+
+priv fn execute_held(model: SemanticModel, datasets: std.BTreeMap<str, Dataset>, parameters: std.BTreeMap<str, std.json.Value>, limits: DuckDBLimits, asked: QuerySpec) -> Dataset needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if !model.rls_intents.is_empty() { fail denied("RLS materialization requires an authorized query runner.") }
+    limits.validate()?
+    let end = std.perf.now_ns().saturating_add(limits.deadline_ns)
+    let q = asked.clone()
+    for entry in parameters.entries_cloned() {
+        if !q.parameters.contains(entry.0) { q.parameters.insert(entry.0.clone(), entry.1.clone()) }
+    }
+    let access = Access { tenant: "", principal: .None, roles: [] }
+    let data = datasets.get_cloned(q.from_datasource) ?? fail material("Datasource is not materialized")
+    let hidden = project_sort_keys(mut q)
+    let plan = plan_relationships(model, q.clone(), std.sys.Clock.wall())?
+    let result = if plan.owners.len() > 1 {
+        execute_related(plan, model, datasets, access, limits.max_result_rows, end)?
+    } else {
+        execute_rows(q, model, data, access, limits.max_result_rows, end)?
+    }
+    without_last_columns(result, hidden)
+}
+
+priv fn missing_attribute(e: Expression, p: dv.service_core.Principal) -> bool {
+    if e.kind == "principal" {
+        let missing = match e.name {
+            "" | "id" => is_blank_text(p.id),
+            "tenant_id" => is_blank_text(p.tenant_id),
+            "email" => is_blank_text(p.email.clone() ?? ""),
+            _ => !is_data_role(e.name),
+        }
+        if missing { return true }
+    }
+    for child in e.children {
+        if missing_attribute(child, p) { return true }
+    }
+    false
+}
+
+pub fn validate_runtime_rls_identity(plan: RenderPlan, model: SemanticModel, principal: Option<dv.service_core.Principal>) needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if model.rls_intents.is_empty() { return }
+    let .Some(p) = principal else { fail insecure() }
+    let owners = std.BTreeSet.new<str>()
+    for v in plan.visuals {
+        let .Some(q) = v.query else { continue }
+        if find_entity(model, q.from_datasource).is_none() { fail denied("RLS datasource has no canonical entity.") }
+        for owner in plan_relationships(model, q.clone(), std.sys.Clock.wall())?.owners { let _ = owners.insert(owner.clone()) }
+    }
+    for owner in owners.to_vec_cloned() {
+        require_physical_rls_identity(model, owner)?
+        for policy in model.rls_intents {
+            if policy.entity == owner && missing_attribute(policy.expression, p) { fail denied("A required RLS identity attribute is missing.") }
+        }
+    }
+}

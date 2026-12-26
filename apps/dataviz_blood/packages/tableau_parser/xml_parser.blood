@@ -1,0 +1,626 @@
+namespace dv.tableau_parser.xml
+
+@derive(Copy)
+pub struct Options {
+    pub allow_dtd: bool = false
+    pub max_nodes: u64 = 4294967295
+}
+
+priv const XML_URI: str = "http://www.w3.org/XML/1998/namespace"
+priv const XMLNS_URI: str = "http://www.w3.org/2000/xmlns/"
+priv const MAX_NAMESPACES: u64 = 65536
+priv const MAX_POSITION: u64 = 4294967294
+priv const MAX_ENTITY_DEPTH: u64 = 10
+priv const MAX_ENTITY_REFERENCES: u64 = 255
+
+priv struct PendingAttribute {
+    prefix: Span
+    local: Span
+    value: Span
+    start: u64
+}
+
+@derive(Copy)
+priv struct Entity {
+    name: Span
+    value: Span
+}
+
+@derive(Copy)
+priv struct Tag {
+    prefix: Span
+    name: Span
+    start: u64
+}
+
+@derive(Copy, Eq)
+priv enum Ending {
+    Open
+    Empty
+    Close { prefix: Span, local: Span }
+}
+
+priv struct Context {
+    text: str
+    pool: str
+    nodes: Vec<Node>
+    attributes: Vec<Attribute>
+    namespaces: Vec<Namespace>
+    known: std.BTreeMap<(str, str), u32>
+    tree_order: Vec<u32>
+    max_nodes: u64
+    namespace_start: u64
+    pending: Vec<PendingAttribute>
+    awaiting: Vec<u32>
+    prefixes: Vec<Span>
+    entities: Vec<Entity>
+    after_text: Vec<Span>
+    parent: u64
+    tag: Tag
+    depth: u64
+    references: u64
+}
+
+priv fn piece(c: Context, span: Span) -> view str from c {
+    if span.pooled { c.pool[span.start..span.end] } else { c.text[span.start..span.end] }
+}
+
+priv fn owned(c: Context, span: Span) -> str { piece(c, span).to_owned() }
+
+priv fn keep(mut c: Context, text: str) -> Span {
+    let start = c.pool.len()
+    c.pool.push(text)
+    Span { start, end: c.pool.len(), pooled: true }
+}
+
+priv fn located(c: Context, before: str, at: u64) -> XmlError { bad("$before${position(c.text, at)}") }
+
+priv fn append_node(mut c: Context, kind: NodeKind, text: Span, start: u64, end: u64) -> u64 fails { XmlError } {
+    if c.nodes.len() >= c.max_nodes { fail XmlError { fault: .NodesLimit, message: "nodes limit reached" } }
+    let id = c.nodes.len()
+    let last = c.nodes[c.parent].last_child
+    c.nodes.push(Node {
+        kind,
+        parent: c.parent.to_u32(),
+        previous: last,
+        next_subtree: NO_NODE,
+        last_child: NO_NODE,
+        namespace_at: NO_NAMESPACE,
+        text,
+        attributes: Range { start: 0, end: 0 },
+        namespaces: Range { start: 0, end: 0 },
+        start: start.to_u32(),
+        end: end.to_u32(),
+    })
+    let parent = c.parent
+    c.nodes[parent].last_child = id.to_u32()
+    for i in 0..c.awaiting.len() {
+        let waiting = c.awaiting[i].to_u64()
+        c.nodes[waiting].next_subtree = id.to_u32()
+    }
+    c.awaiting.clear()
+    if kind != NodeKind.Element { c.awaiting.push(id.to_u32()) }
+    id
+}
+
+priv fn append_text(mut c: Context, text: Span, start: u64, end: u64) fails { XmlError } {
+    if c.after_text.is_empty() { let _ = append_node(mut c, .Text, text, start, end)? }
+    c.after_text.push(text)
+}
+
+priv fn reset_after_text(mut c: Context) {
+    if c.after_text.len() > 1 {
+        let joined = ""
+        for i in 0..c.after_text.len() { joined.push(piece(c, c.after_text[i])) }
+        let span = keep(mut c, joined)
+        let last = c.nodes.len() - 1
+        c.nodes[last].text = span
+    }
+    c.after_text.clear()
+}
+
+priv fn enter_entity(mut c: Context, s: Stream) fails { XmlError } {
+    if c.depth > 0 {
+        if c.references == MAX_ENTITY_REFERENCES {
+            fail located(c, "a possible entity reference loop is detected at ", s.pos)
+        }
+        c.references += 1
+    }
+    if c.depth >= MAX_ENTITY_DEPTH { fail located(c, "a possible entity reference loop is detected at ", s.pos) }
+    c.depth += 1
+}
+
+priv fn leave_entity(mut c: Context) {
+    if c.depth > 0 { c.depth -= 1 }
+    if c.depth == 0 { c.references = 0 }
+}
+
+priv fn entity_value(c: Context, name: Span, at: u64) -> Span fails { XmlError } {
+    let wanted = piece(c, name)
+    for entity in c.entities {
+        if piece(c, entity.name) == wanted { return entity.value }
+    }
+    fail located(c, "unknown entity reference '${owned(c, name)}' at ", at)
+}
+
+priv fn push_attribute_byte(mut out: std.bytes.Bytes, c: u8, next: Option<u8>) {
+    if c == '\r' && next is .Some(following) && following == '\n' { return }
+    out.push_byte(if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+}
+
+priv fn normalize_value(mut c: Context, value: Span, mut out: std.bytes.Bytes) fails { XmlError } {
+    let s = Stream { pos: value.start, end: value.end }
+    while !at_end(s) {
+        let b = c.text.byte(s.pos)
+        if b != '&' {
+            s.pos += 1
+            let next: Option<u8> = if at_end(s) { .None } else { .Some(c.text.byte(s.pos)) }
+            push_attribute_byte(mut out, b, next)
+            continue
+        }
+        let start = s.pos
+        match consume_reference(c.text, mut s) {
+            .Char(code) => {
+                if c.depth == 0 {
+                    out.push_str(std.text.from_scalar(code))
+                } else {
+                    if code == '<' { fail located(c, "unescaped '<' found at ", start) }
+                    let text = std.text.from_scalar(code)
+                    for i in 0..text.len() { push_attribute_byte(mut out, text.byte(i), .None) }
+                }
+            }
+            .Entity(name) => {
+                let definition = entity_value(c, name, start)?
+                enter_entity(mut c, s)?
+                normalize_value(mut c, definition, mut out)?
+                leave_entity(mut c)
+            }
+            .Malformed => fail located(c, "malformed entity reference at ", start),
+        }
+    }
+}
+
+priv fn finished(out: std.bytes.Bytes) -> str fails { XmlError } {
+    out.to_str() catch { std.Malformed { .. } => fail bad("invalid UTF-8 text") }
+}
+
+priv fn normalize_attribute(mut c: Context, value: Span) -> Span fails { XmlError } {
+    let clean = for i in value.start..value.end {
+        let b = c.text.byte(i)
+        if b == '&' || b == '\t' || b == '\n' || b == '\r' { break false }
+    } else { true }
+    if clean { return value }
+    let out = std.bytes.Bytes.new()
+    normalize_value(mut c, value, mut out)?
+    keep(mut c, finished(out)?)
+}
+
+priv fn declared(c: Context, name: str) -> bool {
+    for i in c.namespace_start..c.tree_order.len() {
+        if piece(c, c.namespaces[c.tree_order[i].to_u64()].name) == name { return true }
+    }
+    false
+}
+
+priv fn declare(mut c: Context, name: Span, uri: Span) fails { XmlError } {
+    let key = (owned(c, name), owned(c, uri))
+    if c.known.get_cloned(key) is .Some(at) {
+        c.tree_order.push(at)
+        return
+    }
+    if c.namespaces.len() >= MAX_NAMESPACES { fail bad("more than 2^16 unique namespaces were parsed") }
+    let at = c.namespaces.len().to_u32()
+    c.namespaces.push(Namespace { name, uri })
+    c.known.insert(move key, at)
+    c.tree_order.push(at)
+}
+
+priv fn add_attribute(mut c: Context, name: QName, raw: Span, start: u64) fails { XmlError } {
+    let value = normalize_attribute(mut c, raw)?
+    let prefix = owned(c, name.prefix)
+    let local = owned(c, name.local)
+    let is_xml = piece(c, value) == XML_URI
+    let is_xmlns = piece(c, value) == XMLNS_URI
+    if prefix == "xmlns" {
+        if is_xmlns { fail bad("the 'xmlns' URI is used at ${position(c.text, start)}, but it must not be declared") }
+        if local == "xml" {
+            if !is_xml { fail located(c, "'xml' namespace prefix mapped to wrong URI at ", start) }
+        } else if is_xml {
+            fail located(c, "the 'xml' namespace URI is used for not 'xml' prefix at ", start)
+        }
+        if declared(c, local) { fail bad("namespace '$local' at ${position(c.text, start)} is already defined") }
+        if !is_xml { declare(mut c, name.local, value)? }
+    } else if local == "xmlns" {
+        if is_xml { fail located(c, "the 'xml' namespace URI is used for not 'xml' prefix at ", start) }
+        if is_xmlns { fail bad("the 'xmlns' URI is used at ${position(c.text, start)}, but it must not be declared") }
+        declare(mut c, input_span(0, 0), value)?
+    } else {
+        c.pending.push(PendingAttribute { prefix: name.prefix, local: name.local, value, start })
+    }
+}
+
+priv fn resolve_namespaces(mut c: Context) -> Range {
+    if c.nodes[c.parent].kind == NodeKind.Element {
+        let inherited = c.nodes[c.parent].namespaces
+        if c.namespace_start == c.tree_order.len() { return inherited }
+        for i in inherited.start.to_u64()..inherited.end.to_u64() {
+            let at = c.tree_order[i]
+            if !declared(c, piece(c, c.namespaces[at.to_u64()].name)) { c.tree_order.push(at) }
+        }
+    }
+    Range { start: c.namespace_start.to_u32(), end: c.tree_order.len().to_u32() }
+}
+
+priv fn namespace_of(c: Context, scope: Range, prefix: Span, at: u64) -> u32 fails { XmlError } {
+    let wanted = piece(c, prefix)
+    for i in scope.start.to_u64()..scope.end.to_u64() {
+        let found = c.tree_order[i]
+        if piece(c, c.namespaces[found.to_u64()].name) == wanted { return found }
+    }
+    if !wanted.is_empty() { fail located(c, "an unknown namespace prefix '${owned(c, prefix)}' at ", at) }
+    NO_NAMESPACE
+}
+
+priv fn same_namespace(c: Context, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == NO_NAMESPACE || b == NO_NAMESPACE { return false }
+    piece(c, c.namespaces[a.to_u64()].uri) == piece(c, c.namespaces[b.to_u64()].uri)
+}
+
+priv fn resolve_attributes(mut c: Context, scope: Range) -> Range fails { XmlError } {
+    if c.pending.is_empty() { return Range { start: 0, end: 0 } }
+    if c.attributes.len() + c.pending.len() >= 0xffffffff { fail bad("more than 2^32 attributes were parsed") }
+    let start = c.attributes.len()
+    for i in 0..c.pending.len() {
+        let item = c.pending[i].clone()
+        let namespace_at = if piece(c, item.prefix) == "xml" {
+            0u32
+        } else if item.prefix.start == item.prefix.end {
+            NO_NAMESPACE
+        } else {
+            namespace_of(c, scope, item.prefix, item.start)?
+        }
+        for j in start..c.attributes.len() {
+            if same_namespace(c, c.attributes[j].namespace_at, namespace_at)
+                && piece(c, c.attributes[j].name) == piece(c, item.local) {
+                fail bad("attribute '${owned(c, item.local)}' at ${position(c.text, item.start)} is already defined")
+            }
+        }
+        c.attributes.push(Attribute { namespace_at, name: item.local, value: item.value, start: item.start.to_u32() })
+    }
+    c.pending.clear()
+    Range { start: start.to_u32(), end: c.attributes.len().to_u32() }
+}
+
+priv fn qualified(c: Context, prefix: Span, local: Span) -> str {
+    if prefix.start == prefix.end { return owned(c, local) }
+    "${owned(c, prefix)}:${owned(c, local)}"
+}
+
+priv fn close_element(mut c: Context, prefix: Span, local: Span, start: u64, end: u64) fails { XmlError } {
+    let parent = c.parent
+    let expected = c.prefixes[c.prefixes.len() - 1]
+    c.nodes[parent].end = end.to_u32()
+    if c.nodes[parent].kind == NodeKind.Element {
+        let name = c.nodes[parent].text
+        if piece(c, prefix) != piece(c, expected) || piece(c, local) != piece(c, name) {
+            fail located(c, "expected '${qualified(c, expected, name)}' tag, not '${qualified(c, prefix, local)}' at ", start)
+        }
+    }
+    c.awaiting.push(parent.to_u32())
+    if c.nodes[parent].parent == NO_NODE { fail located(c, "unexpected close tag at ", start) }
+    c.parent = c.nodes[parent].parent.to_u64()
+    c.prefixes.truncate(c.prefixes.len() - 1)
+}
+
+priv fn finish_tag(mut c: Context, ending: Ending, start: u64, end: u64) fails { XmlError } {
+    reset_after_text(mut c)
+    if c.tag.name.start == c.tag.name.end { fail located(c, "unexpected close tag at ", start) }
+    let scope = resolve_namespaces(mut c)
+    c.namespace_start = c.tree_order.len()
+    let attributes = resolve_attributes(mut c, scope)?
+    if ending is .Close { prefix, local } {
+        close_element(mut c, prefix, local, start, end)?
+        return
+    }
+    let tag = c.tag
+    let namespace_at = namespace_of(c, scope, tag.prefix, tag.start + 1)?
+    let id = append_node(mut c, .Element, tag.name, tag.start, end)?
+    c.nodes[id].namespace_at = namespace_at
+    c.nodes[id].attributes = attributes
+    c.nodes[id].namespaces = scope
+    if ending == Ending.Empty {
+        c.awaiting.push(id.to_u32())
+    } else {
+        c.parent = id
+        c.prefixes.push(tag.prefix)
+    }
+}
+
+priv fn push_text_byte(mut out: std.bytes.Bytes, c: u8, last: bool) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) == '\r' {
+        out.truncate(n - 1)
+        out.push_byte('\n')
+        if last && c == '\r' {
+            out.push_byte('\n')
+        } else if c != '\n' {
+            out.push_byte(c)
+        }
+    } else {
+        out.push_byte(if last && c == '\r' { '\n' } else { c })
+    }
+}
+
+priv fn flush_text(mut c: Context, mut out: std.bytes.Bytes, start: u64, end: u64) fails { XmlError } {
+    if out.is_empty() { return }
+    let span = keep(mut c, finished(out)?)
+    out.clear()
+    append_text(mut c, span, start, end)?
+}
+
+priv fn add_text(mut c: Context, span: Span) fails { XmlError } {
+    let clean = for i in span.start..span.end {
+        let b = c.text.byte(i)
+        if b == '&' || b == '\r' { break false }
+    } else { true }
+    if clean {
+        append_text(mut c, span, span.start, span.end)?
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let raw_next = false
+    let s = Stream { pos: span.start, end: span.end }
+    while !at_end(s) {
+        let b = c.text.byte(s.pos)
+        if b != '&' {
+            s.pos += 1
+            if raw_next {
+                out.push_byte(b)
+                raw_next = false
+            } else {
+                push_text_byte(mut out, b, at_end(s))
+            }
+            continue
+        }
+        let start = s.pos
+        match consume_reference(c.text, mut s) {
+            .Char(code) => {
+                let text = std.text.from_scalar(code)
+                if c.depth == 0 {
+                    out.push_str(text)
+                    raw_next = true
+                } else {
+                    for i in 0..text.len() { push_text_byte(mut out, text.byte(i), at_end(s)) }
+                }
+            }
+            .Entity(name) => {
+                let value = entity_value(c, name, start)?
+                raw_next = false
+                flush_text(mut c, mut out, span.start, span.end)?
+                enter_entity(mut c, s)?
+                let previous = c.tag
+                c.tag = Tag { prefix: input_span(0, 0), name: input_span(0, 0), start: 0 }
+                let inner = Stream { pos: value.start, end: value.end }
+                parse_content(mut c, mut inner)?
+                c.tag = previous
+                leave_entity(mut c)
+            }
+            .Malformed => fail located(c, "malformed entity reference at ", start),
+        }
+    }
+    flush_text(mut c, mut out, span.start, span.end)?
+}
+
+priv fn add_cdata(mut c: Context, span: Span, start: u64, end: u64) fails { XmlError } {
+    let raw = owned(c, span)
+    if !raw.contains("\r") {
+        append_text(mut c, span, start, end)?
+        return
+    }
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let kept = keep(mut c, text)
+    append_text(mut c, kept, start, end)?
+}
+
+priv fn parse_tag(mut c: Context, mut s: Stream) -> bool fails { XmlError } {
+    let start = s.pos
+    s.pos += 1
+    let name = consume_qname(c.text, mut s)?
+    reset_after_text(mut c)
+    if piece(c, name.prefix) == "xmlns" {
+        fail bad("the 'xmlns' prefix is used at ${position(c.text, start + 1)}, but it must not be")
+    }
+    c.tag = Tag { prefix: name.prefix, name: name.local, start }
+    while !at_end(s) {
+        let spaced = at_space(c.text, s)
+        skip_spaces(c.text, mut s)
+        let from = s.pos
+        let b = current(c.text, s)?
+        if b == '/' {
+            s.pos += 1
+            consume_byte(c.text, mut s, '>')?
+            finish_tag(mut c, .Empty, from, s.pos)?
+            return false
+        }
+        if b == '>' {
+            s.pos += 1
+            finish_tag(mut c, .Open, from, s.pos)?
+            return true
+        }
+        if !spaced { consume_spaces(c.text, mut s)? }
+        let attribute = consume_qname(c.text, mut s)?
+        consume_eq(c.text, mut s)?
+        let quote = consume_quote(c.text, mut s)?
+        let value_start = s.pos
+        while !at_end(s) && c.text.byte(s.pos) != quote && c.text.byte(s.pos) != '<' { s.pos += 1 }
+        if at_end(s) { fail end_of_stream() }
+        for i in value_start..s.pos {
+            let v = c.text.byte(i)
+            if v < 0x20 || v == 0xef { check_char(c.text, i)? }
+        }
+        let value = input_span(value_start, s.pos)
+        consume_byte(c.text, mut s, quote)?
+        add_attribute(mut c, attribute, value, from)?
+    }
+    false
+}
+
+priv fn parse_comment(mut c: Context, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    s.pos += 4
+    let from = s.pos
+    skip_chars_until(c.text, mut s, "-->")?
+    let body = input_span(from, s.pos)
+    skip_string(c.text, mut s, "-->")?
+    if piece(c, body).contains("--") || piece(c, body).ends_with("-") {
+        fail bad("comment at ${position(c.text, start)} contains '--'")
+    }
+    reset_after_text(mut c)
+    let _ = append_node(mut c, .Comment, body, start, s.pos)?
+}
+
+priv fn parse_instruction(mut c: Context, mut s: Stream) fails { XmlError } {
+    if starts_with(c.text, s, "<?xml ") { fail located(c, "unexpected XML declaration at ", s.pos) }
+    let start = s.pos
+    s.pos += 2
+    let target = consume_name(c.text, mut s)?
+    skip_spaces(c.text, mut s)
+    skip_chars_until(c.text, mut s, "?>")?
+    skip_string(c.text, mut s, "?>")?
+    reset_after_text(mut c)
+    let _ = append_node(mut c, .Instruction, target, start, s.pos)?
+}
+
+priv fn parse_cdata(mut c: Context, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    s.pos += 9
+    let from = s.pos
+    skip_chars_until(c.text, mut s, "]]>")?
+    let body = input_span(from, s.pos)
+    skip_string(c.text, mut s, "]]>")?
+    add_cdata(mut c, body, start, s.pos)?
+}
+
+priv fn parse_close(mut c: Context, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    s.pos += 2
+    let name = consume_qname(c.text, mut s)?
+    skip_spaces(c.text, mut s)
+    consume_byte(c.text, mut s, '>')?
+    finish_tag(mut c, .Close { prefix: name.prefix, local: name.local }, start, s.pos)?
+}
+
+priv fn parse_text(mut c: Context, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    skip_chars_until(c.text, mut s, "<")?
+    let span = input_span(start, s.pos)
+    if piece(c, span).contains("]]>") {
+        fail bad("']]>' at ${position(c.text, s.pos)} is not allowed inside a character data")
+    }
+    add_text(mut c, span)?
+}
+
+priv fn parse_content(mut c: Context, mut s: Stream) fails { XmlError } {
+    let open: u64 = 1
+    while !at_end(s) {
+        if c.text.byte(s.pos) != '<' {
+            parse_text(mut c, mut s)?
+            continue
+        }
+        if s.pos + 1 >= s.end { fail located(c, "unknown token at ", s.pos) }
+        let next = c.text.byte(s.pos + 1)
+        if next == '!' {
+            if starts_with(c.text, s, "<!--") {
+                parse_comment(mut c, mut s)?
+            } else if starts_with(c.text, s, "<![CDATA[") {
+                parse_cdata(mut c, mut s)?
+            } else {
+                fail located(c, "unknown token at ", s.pos)
+            }
+        } else if next == '?' {
+            parse_instruction(mut c, mut s)?
+        } else if next == '/' {
+            parse_close(mut c, mut s)?
+            open -= 1
+            if open == 0 { return }
+        } else if parse_tag(mut c, mut s)? {
+            open += 1
+        }
+    }
+}
+
+priv fn parse_document(mut c: Context, allow_dtd: bool) fails { XmlError } {
+    let s = Stream { pos: 0, end: c.text.len() }
+    parse_declaration(c.text, mut s)?
+    parse_misc(mut c, mut s)?
+    skip_spaces(c.text, mut s)
+    if starts_with(c.text, s, "<!DOCTYPE") {
+        if !allow_dtd { fail XmlError { fault: .DtdDetected, message: "XML with DTD detected" } }
+        parse_doctype(mut c, mut s)?
+        parse_misc(mut c, mut s)?
+    }
+    skip_spaces(c.text, mut s)
+    if !at_end(s) && c.text.byte(s.pos) == '<' {
+        if parse_tag(mut c, mut s)? { parse_content(mut c, mut s)? }
+    }
+    parse_misc(mut c, mut s)?
+    if !at_end(s) { fail located(c, "unknown token at ", s.pos) }
+}
+
+pub fn parse(text: str, options: Options) -> Document fails { XmlError } {
+    if text.len() > MAX_POSITION { fail bad("input is too long") }
+    let nothing = Range { start: 0, end: 0 }
+    let empty = input_span(0, 0)
+    let c = Context {
+        text: text.clone(),
+        pool: "",
+        nodes: [Node {
+            kind: .Root,
+            parent: NO_NODE,
+            previous: NO_NODE,
+            next_subtree: NO_NODE,
+            last_child: NO_NODE,
+            namespace_at: NO_NAMESPACE,
+            text: empty,
+            attributes: nothing,
+            namespaces: nothing,
+            start: 0,
+            end: text.len().to_u32(),
+        }],
+        attributes: [],
+        namespaces: [],
+        known: std.BTreeMap.new<(str, str), u32>(),
+        tree_order: [],
+        max_nodes: std.num.min(options.max_nodes, 4294967295),
+        namespace_start: 1,
+        pending: [],
+        awaiting: [],
+        prefixes: [empty],
+        entities: [],
+        after_text: [],
+        parent: 0,
+        tag: Tag { prefix: empty, name: empty, start: 0 },
+        depth: 0,
+        references: 0,
+    }
+    let xml_name = keep(mut c, "xml")
+    let xml_uri = keep(mut c, XML_URI)
+    declare(mut c, xml_name, xml_uri)?
+    parse_document(mut c, options.allow_dtd)?
+    let rooted = false
+    let at = if c.nodes[0].last_child == NO_NODE { NO_NODE } else { 1u32 }
+    while at != NO_NODE && !rooted {
+        rooted = c.nodes[at.to_u64()].kind == NodeKind.Element
+        at = c.nodes[at.to_u64()].next_subtree
+    }
+    if !rooted { fail bad("the document does not have a root node") }
+    if c.prefixes.len() > 1 { fail bad("the root node was opened but never closed") }
+    Document {
+        text: std.mem.take(mut c.text),
+        pool: std.mem.take(mut c.pool),
+        nodes: std.mem.take(mut c.nodes),
+        attributes: std.mem.take(mut c.attributes),
+        namespaces: std.mem.take(mut c.namespaces),
+    }
+}

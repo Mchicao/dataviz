@@ -1,0 +1,355 @@
+namespace dv.service_query_check
+
+priv fn batches_and_revocation(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let first = totals()?
+    first.limit = .Some(1)
+    let next = first.clone()
+    next.offset = .Some(1)
+    for revoke in [false, true] {
+        let c = canned(SECURITY, [snap.clone()])
+        c.revoke_roles = revoke
+        provide { Tally.Memory } {
+            let result = try ask_all(root, limits(1), 1, c, [first.clone(), next.clone(), totals()?], .Some(person("u")))
+            expect("one metadata read per batch", Tally.count("reads") == 1)
+            expect("the lease is returned", Tally.count("lease") == 1 && Tally.count("release") == 1)
+            if revoke {
+                expect_error("roles revoked during the request", result, 403, "SEMANTIC_RLS_UNAVAILABLE", "RLS roles changed during the request.")
+            } else {
+                let batch = result?
+                expect_rows("first window", batch[0].clone(), "[{'k':'b','total':5}]")
+                expect("first window has more", batch[0] is .Ok(d) && d.window is .Some(w) && w.has_more && w.total.is_none())
+                expect_rows("second window", batch[1].clone(), "[{'k':'a','total':5}]")
+                expect("second window is last", batch[1] is .Ok(d) && d.window is .Some(w) && !w.has_more && w.total == .Some(2))
+                expect_error("more rows than the cap", batch[2].clone(), 413, "QUERY_RESULT_TOO_LARGE", "Query exceeds max_result_rows (1).")
+            }
+        }
+    }
+}
+
+priv fn all_columns(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let q = spec("{'from_datasource':'fact','filters':[{'expression':${col("k")},'op':'eq','values':['b']}]}")?
+    let data = ask(root, 10, 1, canned(SECURITY, [snap]), q)?
+    expect_text("all columns with a filter and a policy", canon(data.to_value()?), canon(j("{'name':'fact__result','columns':['k','amount','owner'],'rows':[{'k':'b','amount':2,'owner':'u'},{'k':'b','amount':3,'owner':'u'}]}")))
+}
+
+priv fn compared_text(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", "{'columns':['left','right','amount'],'rows':[{'left':'a','right':'a','amount':7},{'left':'A','right':'a','amount':5},{'left':'b','right':'a','amount':3}]}")?
+    let c = canned("{'entities':[{'name':'fact','fields':[{'name':'left'},{'name':'right'},{'name':'amount'}]}]}", [snap])
+    let cases: Vec<(str, str)> = [("string", "[{'total':12}]"), ("unknown", "[{'total':7}]")]
+    for (data_type, wanted) in cases {
+        let same = "{'kind':'binary','op':'eq','data_type':'$data_type','children':[${col("left")},${col("right")}]}"
+        let total = picked("total", "{'kind':'agg','name':'sum','children':[${col("amount")},$same]}")
+        for filters in ["", "{'op':'is_not_null','expression':${col("amount")},'values':[]}"] {
+            let q = spec("{'from_datasource':'fact','select':[$total],'filters':[$filters]}")?
+            expect_rows("text compared as $data_type with filters [$filters]", try ask(root, 10, 1, c, q), wanted)
+        }
+    }
+}
+
+priv fn shared_names(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let own = stored(root, "fact", "{'columns':['id','name'],'rows':[{'id':1,'name':'a'},{'id':2,'name':'b'},{'id':3,'name':'c'}]}")?
+    let other = stored(root, "dim", "{'columns':['id','name'],'rows':[{'id':1,'name':'y'},{'id':2,'name':'z'},{'id':3,'name':'x'}]}")?
+    let c = canned("{'entities':[{'name':'fact','fields':[{'name':'id'},{'name':'name'}]},{'name':'dim','fields':[{'name':'id'},{'name':'name'}]}],'relationships':[{'from_entity':'fact','to_entity':'dim','from_fields':['id'],'to_fields':['id']}]}", [own, other])
+    let sorted = "'limit':2,'sort_by':[{'expression':${field("dim", "name")},'direction':'asc'}]"
+    let plain = spec("{'from_datasource':'fact','select':[{'expression':${field("fact", "name")}},{'expression':${field("dim", "name")}}],$sorted}")?
+    expect_error("a sort name two tables share", try ask(root, 10, 10, c, plain), 422, "UNSUPPORTED_QUERY", "Several selected values are named 'name'")
+    let named = spec("{'from_datasource':'fact','select':[${picked("own", field("fact", "name"))},${picked("other", field("dim", "name"))}],$sorted}")?
+    expect_rows("a shared name sorted by its alias", try ask(root, 10, 10, c, named), "[{'own':'c','other':'x'},{'own':'a','other':'y'}]")
+}
+
+priv fn missing_names(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'owner'},{'name':'k'},{'name':'amount'}]}]}"
+    let unknown = totals()?
+    unknown.select[0].expression = dv.service_query.Expression.field("nope")
+    unknown.group_by[0] = dv.service_query.Expression.field("nope")
+    expect_error("unknown field", try ask(root, 10, 1, canned(model, [snap.clone()]), unknown), 400, "BAD_REQUEST", "Field 'nope' is not defined in 'fact'.")
+    let elsewhere = totals()?
+    elsewhere.from_datasource = "elsewhere"
+    expect_error("unknown source", try ask(root, 10, 1, canned(model, [snap]), elsewhere), 400, "BAD_REQUEST", "Data source 'elsewhere' is not defined in the model.")
+}
+
+priv fn many_rows(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows: Vec<Vec<dv.service_query.Cell>> = []
+    for n in 0..9994 {
+        let parity: dv.service_query.Cell = .Scalar(.Int(std.bigint.BigInt.from_u64(n % 2)))
+        rows.push([parity, .Scalar(.Int(std.bigint.BigInt.from_u64(n)))])
+    }
+    let data = dv.service_query.Dataset { name: "fact", columns: ["k", "amount"], rows, window: .None }
+    let snap = dv.service_query.prepare_snapshot(options(root), "tenant", "fact", data, .None)?
+    let small = options(root)
+    small.limits.max_memory_bytes = 200000
+    expect_error("rows over the memory budget", try dv.service_query.load_snapshot(small, "tenant", snap.manifest, "fact", snap.manifest_sha256, false, std.u64.MAX), 413, "QUERY_INPUT_TOO_LARGE", "Decoded snapshot exceeds memory budget.")
+    dv.service_query.verify_contents(small, "tenant", snap.manifest, snap.manifest_sha256, std.u64.MAX)?
+    let q = totals()?
+    q.sort_by = []
+    let grouped = q.clone()
+    grouped.select.push(dv.service_query.SelectItem { expression: dv.service_query.Expression { kind: "window", name: "sum", children: [q.select[1].expression.clone()] }, alias: "all" })
+    let results = provide { Tally.Memory } { ask_all(root, limits(2), 1, canned("null", [snap]), [q, grouped], .None)? }
+    expect_rows("aggregates read every stored row", results[0].clone(), "[{'k':0,'total':24965012},{'k':1,'total':24970009}]")
+    expect_rows("window totals", results[1].clone(), "[{'k':0,'total':24965012,'all':49935021},{'k':1,'total':24970009,'all':49935021}]")
+}
+
+priv fn nanoseconds(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let second = "2026-01-02T03:04:05.123456790+00:00"
+    let text = "{'name':'fact','columns':['ts','amount'],'rows':[{'ts':'2026-01-02T03:04:05.123456789+00:00','amount':'10.125'},{'ts':'$second','amount':'20.250'}],'scalar_encoding_version':1,'scalar_types':{'0':{'ts':'timestamp','amount':'decimal'},'1':{'ts':'timestamp','amount':'decimal'}}}"
+    let snap = stored(root, "fact", text)?
+    let loaded = dv.service_query.load_snapshot(options(root), "tenant", snap.manifest, "fact", snap.manifest_sha256, false, std.u64.MAX)?
+    expect_text("stored nanoseconds and decimals", canon(loaded.to_value()?), canon(j(text)))
+    let q = spec("{'from_datasource':'fact','select':[{'expression':${col("ts")}},{'expression':${col("amount")}}],'filters':[{'op':'eq','expression':${col("ts")},'values':['$second']}]}")?
+    expect_rows("adjacent nanoseconds stay distinct", try ask(root, 10, 1, canned("null", [snap]), q), "[{'ts':'$second','amount':'20.250'}]")
+}
+
+priv fn exclusive_end(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let text = "{'name':'fact','columns':['ts','n'],'rows':[{'ts':'2024-03-31T23:59:59','n':1},{'ts':'2024-04-01T00:00:00','n':2},{'ts':'2024-04-30T18:00:00','n':4},{'ts':'2024-05-01T00:00:00','n':8}],'scalar_encoding_version':1,'scalar_types':{'0':{'ts':'datetime'},'1':{'ts':'datetime'},'2':{'ts':'datetime'},'3':{'ts':'datetime'}}}"
+    let snap = stored(root, "fact", text)?
+    for item in [("2024-04-01", "6"), ("2024-04-30", "4")] {
+        let q = spec("{'from_datasource':'fact','select':[${picked("total", agg("sum", col("n")))}],'filters':[{'op':'gte','expression':${col("ts")},'values':['${item.0}']},{'op':'lt','expression':${col("ts")},'values':['2024-05-01']}]}")?
+        expect_rows("the last day is whole from ${item.0}", try ask(root, 10, 1, canned("null", [snap.clone()]), q), "[{'total':${item.1}}]")
+    }
+}
+
+priv fn removed_context(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let first = modify("all_selected", "fact", "", [agg("sum", col("amount"))])
+    let q = spec("{'from_datasource':'fact','select':[${picked("first", first)}]}")?
+    expect_rows("context change keeps the policy", try ask(root, 10, 1, canned(SECURITY, [snap.clone()]), q), "[{'first':10}]")
+    let extra = "'rls_intents':[{'entity':'fact','roles':['other'],'expression':{'kind':'literal','value':'yes'}},"
+    let broken = SECURITY.replace("'rls_intents':[", extra)
+    expect_error("an inactive invalid policy still refuses", try ask(root, 10, 1, canned(broken, [snap]), q), 403, "SEMANTIC_RLS_UNAVAILABLE", "")
+}
+
+priv fn lod_keys(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    for name in ["exclude", "include"] {
+        let found: Vec<str> = []
+        for entity in ["", "fact"] {
+            let key = field(entity, "k")
+            let total = agg("sum", col("amount"))
+            let lod = "{'kind':'lod','name':'$name','children':[$total,{'kind':'field_ref','name':'k','data_type':'string'}]}"
+            let q = spec("{'from_datasource':'fact','select':[${picked("k", key)},${picked("group", total)},${picked("lod", lod)}],'group_by':[$key],'sort_by':[{'expression':${col("k")},'direction':'asc'}]}")?
+            found.push(rows_text(ask(root, 10, 10, canned("null", [snap.clone()]), q)?))
+        }
+        let wanted = if name == "exclude" {
+            "[{'k':'a','group':5,'lod':611},{'k':'b','group':605,'lod':611},{'k':null,'group':1,'lod':611}]"
+        } else {
+            "[{'k':'a','group':5,'lod':5},{'k':'b','group':605,'lod':605},{'k':null,'group':1,'lod':1}]"
+        }
+        expect_text("lod $name", found[0], canon(j(wanted)))
+        expect_text("lod $name with a qualified key", found[1], found[0])
+    }
+}
+
+priv fn mixed_rows(keys: [str], value: str, duplicate: bool) -> str {
+    let rows: Vec<str> = []
+    for i in 0..keys.len { rows.push("{'id':${keys[i]},'$value':$i}") }
+    if duplicate { rows.push(rows[0].clone()) }
+    "{'columns':['id','$value'],'rows':[${listed(rows)}]}"
+}
+
+priv fn mixed_lookup_keys(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let q = spec("{'from_datasource':'fact','select':[{'expression':${col("pos")}},{'expression':${field("dim", "label")}}]}")?
+    for text_fact in [false, true] {
+        let left = if text_fact { "string" } else { "integer" }
+        let right = if text_fact { "integer" } else { "string" }
+        let model = "{'entities':[{'name':'fact','fields':[{'name':'id','data_type':'$left'},{'name':'pos'}]},{'name':'dim','fields':[{'name':'id','data_type':'$right'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'dim','from_fields':['id'],'to_fields':['id']}]}"
+        let texts: Vec<str> = ["'7'","'-2'","'0'","'8'","null","'07'","' 7'","'7 '","'+7'","'-0'","'7.0'","'7e0'","'bad'","'9223372036854775808'"]
+        let numbers: Vec<str> = ["7","-2","0","9","null"]
+        let facts = if text_fact { texts.clone() } else { numbers.clone() }
+        let labels = if text_fact { numbers.clone() } else { texts.clone() }
+        let fact = mixed_rows(facts, "pos", false)
+        let expected: Vec<str> = []
+        for i in 0..facts.len() {
+            let label = if i < 3 { "$i" } else { "null" }
+            expected.push("{'pos':$i,'label':$label}")
+        }
+        for duplicate in [false, true] {
+            let dim = mixed_rows(labels, "label", duplicate)
+            let data = held("fact", fact)?
+            data.insert("dim", table(dim, "dim")?)
+            let memory = provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, data, no_parameters(), limits(20)) } {
+                try dv.service_query.VisualQueryRunner.execute_visual(q)
+            }
+            let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "fact", fact)?, stored(root, "dim", dim)?]
+            let snapshot = try ask(root, 20, 1, canned(model, snapshots), q)
+            for result in [memory, snapshot] {
+                if duplicate {
+                    expect("duplicate $right key", result is .Err(e) && e.message == "Duplicate lookup key would cause aggregate fanout.")
+                } else {
+                    expect_rows("canonical $left to $right", result.clone(), "[${listed(expected)}]")
+                }
+            }
+        }
+    }
+}
+
+priv fn fixed_totals(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let rows = "{'region':'N','customer':'a','n':1},{'region':'N','customer':'a','n':2},{'region':'N','customer':'b','n':4},{'region':'S','customer':'a','n':8},{'region':'S','customer':'c','n':16}"
+    let snap = stored(root, "fact", "{'name':'fact','columns':['region','customer','n'],'rows':[$rows]}")?
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'region'},{'name':'customer'},{'name':'n'}]}]}"
+    let total = agg("sum", col("n"))
+    let customer = "{'kind':'lod','name':'fixed','children':[$total,${col("customer")}]}"
+    let everyone = "{'kind':'lod','name':'fixed','children':[$total]}"
+    let others = "{'kind':'lod','name':'exclude','children':[$total,${col("region")}]}"
+    let north = "{'op':'eq','expression':${col("region")},'values':['N']"
+    let adjusted = bin("add", total, lit("1"))
+    let label = bin("concat", lit("'total='"), func("to_string", ["{'kind':'measure_ref','name':'total'}"]))
+    let labelled = "{'entities':[{'name':'fact','fields':[{'name':'n'}]}],'metrics':[{'name':'total','expression':$adjusted},{'name':'label','expression':${agg("sum", label)}}]}"
+    let label_query = spec("{'from_datasource':'fact','select':[{'alias':'label','expression':{'kind':'measure_ref','name':'label'}}]}")?
+    expect_rows("format an aggregate measure", try ask(root, 10, 10, canned(labelled, [snap.clone()]), label_query), "[{'label':'total=32'}]")
+    let large_customers = "{'op':'eq','expression':${bin("gt", customer, lit("4"))},'values':[true],'context':true}"
+    let mixed = spec("{'from_datasource':'fact','select':[${picked("v", everyone)}],'filters':[$large_customers,$north,'context':true}]}")?
+    expect_error("a set and another filter in context", try ask(root, 10, 10, canned(model, [snap.clone()]), mixed), 422, "UNSUPPORTED_QUERY", "")
+    let cases: Vec<(str, str, bool, str, str)> = [
+        ("sum", agg("sum", customer), false, "", "[{'v':31}]"),
+        ("each region", agg("sum", customer), true, "", "[{'v':15,'region':'N'},{'v':27,'region':'S'}]"),
+        ("average", agg("avg", customer), true, "", "[{'v':7.5,'region':'N'},{'v':13.5,'region':'S'}]"),
+        ("filled", agg("sum", func("coalesce", [customer.clone(), lit("0")])), true, "", "[{'v':15,'region':'N'},{'v':27,'region':'S'}]"),
+        ("everyone", agg("sum", everyone), true, "", "[{'v':31,'region':'N'},{'v':31,'region':'S'}]"),
+        ("bare", everyone.clone(), true, "", "[{'v':31,'region':'N'},{'v':31,'region':'S'}]"),
+        ("difference", bin("sub", agg("max", everyone), total), true, "", "[{'v':24,'region':'N'},{'v':7,'region':'S'}]"),
+        ("share of everything", bin("sub", agg("sum", everyone), "{'kind':'window','name':'sum','children':[$total]}"), false, "", "[{'v':0}]"),
+        ("share of the table", bin("sub", "{'kind':'window','name':'sum','children':[${agg("sum", customer)}]}", agg("sum", customer)), true, "", "[{'v':27,'region':'N'},{'v':15,'region':'S'}]"),
+        ("each row", agg("sum", bin("sub", customer, col("n"))), true, "", "[{'v':19,'region':'N'},{'v':3,'region':'S'}]"),
+        ("without region", agg("sum", others), true, "", "[{'v':31,'region':'N'},{'v':31,'region':'S'}]"),
+        ("filtered", agg("sum", customer), false, "$north}", "[{'v':15}]"),
+        ("filtered everyone", everyone.clone(), true, "$north}", "[{'v':31,'region':'N'}]"),
+        ("context", agg("sum", customer), false, "$north,'context':true}", "[{'v':7}]"),
+        ("filter by total", total.clone(), false, "{'op':'gte','expression':$customer,'values':[10]}", "[{'v':27}]"),
+        ("context membership before other fixed totals", agg("sum", everyone), false, large_customers, "[{'v':27}]"),
+    ]
+    for (name, value, by_region, filters, wanted) in cases {
+        let extra = if by_region { ",${picked("region", col("region"))}" } else { "" }
+        let group = if by_region { col("region") } else { "" }
+        let sort = if by_region { "{'expression':${col("region")},'direction':'asc'}" } else { "" }
+        let q = spec("{'from_datasource':'fact','select':[${picked("v", value)}$extra],'filters':[$filters],'group_by':[$group],'sort_by':[$sort]}")?
+        expect_rows("fixed total: $name", try ask(root, 10, 10, canned(model, [snap.clone()]), q), wanted)
+    }
+    let q = spec("{'from_datasource':'fact','select':[${picked("v", agg("sum", everyone))},${picked("empty", lit("null"))}]}")?
+    expect_rows("fixed total beside an empty value", try ask(root, 10, 10, canned(model, [snap.clone()]), q), "[{'v':31,'empty':null}]")
+}
+
+priv fn sorted_by_total(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let data = "{'name':'fact','columns':['k','part','amount'],'rows':[{'k':'a','part':'x','amount':9},{'k':'a','part':'y','amount':1},{'k':'b','part':'x','amount':4},{'k':'b','part':'y','amount':8},{'k':'c','part':'x','amount':1}]}"
+    let total = agg("sum", col("amount"))
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'part'},{'name':'amount'}]}],'metrics':[{'name':'Total','entity':'fact','expression':$total}]}"
+    let lod = "{'kind':'lod','name':'exclude','children':[{'kind':'measure_ref','name':'Total'},${col("part")}]}"
+    let sorts = "[{'expression':$lod,'direction':'desc'},{'expression':${col("k")},'direction':'asc'},{'expression':${col("part")},'direction':'asc'}]"
+    let q = spec("{'from_datasource':'fact','select':[${picked("k", col("k"))},${picked("part", col("part"))},${picked("amount", total)}],'group_by':[${col("k")},${col("part")}],'sort_by':$sorts}")?
+    let wanted = "[{'k':'b','part':'x','amount':4},{'k':'b','part':'y','amount':8},{'k':'a','part':'x','amount':9},{'k':'a','part':'y','amount':1},{'k':'c','part':'x','amount':1}]"
+    let snap = stored(root, "fact", data)?
+    expect_rows("sorted by a dimension total", try ask(root, 10, 10, canned(model, [snap]), q), wanted)
+    let held = std.BTreeMap.new<str, dv.service_query.Dataset>()
+    held.insert("fact", table(data, "fact")?)
+    provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, held, std.BTreeMap.new<str, std.json.Value>(), limits(10000)) } {
+        expect_rows("sorted by a dimension total in memory", try dv.service_query.VisualQueryRunner.execute_visual(q), wanted)
+    }
+}
+
+priv fn text_mappings() needs { Report, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let connection = dv.duckdb.Connection.open(":memory:", []) catch { e => fail dv.service_core.ServiceError.internal(e.message) }
+    defer dv.duckdb.Connection.close(move connection)
+    for entry in [("lower", "İ", "i̇"), ("upper", "straße", "STRASSE"), ("casefold", "µςſ", "μσs")] {
+        let expr = dv.service_query.mapped_text("$$1", entry.0)?
+        let found: Option<dv.duckdb.Table> = try connection.query("SELECT $expr", [.Text(entry.1.clone())], 1)
+        expect("mapped ${entry.0}", found is .Some(t) && t.rows[0][0] == dv.duckdb.Cell.Text(entry.2.clone()))
+    }
+    let expr = dv.service_query.mapped_text("$$1", "lower")?
+    let refused = try connection.query("SELECT $expr", [.Text("ΟΣ")], 1)
+    expect("final sigma is refused", refused.is_err())
+}
+
+priv fn unicode_policies(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let owner = col("owner")
+    let same = bin("eq", func("upper", [func("trim", [owner.clone()])]), "{'kind':'principal'}")
+    let holds = func("contains", [func("lower", [owner.clone()]), lit("'straße'")])
+    let policy = bin("or", bin("and", same, holds), func("is_blank", [owner.clone()]))
+    let model = "{'entities':[{'name':'fact','fields':[{'name':'owner'},{'name':'k'},{'name':'amount'}]}],'rls_intents':[{'entity':'fact','roles':['owners'],'expression':$policy}]}"
+    let snap = stored(root, "fact", "{'name':'fact','columns':['amount','owner'],'rows':[{'amount':0,'owner':' Straße '},{'amount':1,'owner':'STRASSE'},{'amount':2,'owner':'other'},{'amount':3,'owner':null},{'amount':4,'owner':''}]}")?
+    let every = spec("{'from_datasource':'fact','select':[{'expression':${col("amount")}}]}")?
+    let some = spec("{'from_datasource':'fact','select':[{'expression':${col("amount")}}],'filters':[{'op':'contains','expression':$owner,'values':['STRASSE']}]}")?
+    let results = provide { Tally.Memory } { ask_all(root, limits(10), 1, canned(model, [snap]), [every, some], .Some(person("STRASSE")))? }
+    expect_rows("unicode policy", results[0].clone(), "[{'amount':0},{'amount':3},{'amount':4}]")
+    expect_rows("unicode filter", results[1].clone(), "[{'amount':0}]")
+}
+
+priv fn star_model(names: [str]) -> str {
+    let entities: Vec<str> = ["{'name':'fact','fields':[{'name':'k'}]}"]
+    let links: Vec<str> = []
+    for name in names {
+        entities.push("{'name':'$name','fields':[{'name':'k'},{'name':'label'}]}")
+        links.push("{'from_entity':'fact','to_entity':'$name','from_fields':['k'],'to_fields':['k']}")
+    }
+    "{'entities':[${listed(entities)}],'relationships':[${listed(links)}]}"
+}
+
+priv fn star_query(names: [str]) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    let items: Vec<str> = [picked("k", col("k"))]
+    for name in names { items.push(picked(name, field(name, "label"))) }
+    spec("{'from_datasource':'fact','select':[${listed(items)}]}")?
+}
+
+priv fn related_tables_are_read_together(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let model = star_model(["dim", "far"])
+    let snapshots: Vec<dv.service_query.PreparedSnapshot> = [stored(root, "fact", "{'columns':['k'],'rows':[{'k':'a'}]}")?]
+    for name in ["dim", "far"] { snapshots.push(stored(root, name, "{'columns':['k','label'],'rows':[{'k':'a','label':'A'}]}")?) }
+    let one = star_query([])?
+    let two = star_query(["dim"])?
+    let three = star_query(["dim", "far"])?
+    let cases: Vec<(str, Vec<dv.service_query.QuerySpec>, u64, u64, u64)> = [
+        ("one table", [one.clone(), one.clone()], 1, 0, 0),
+        ("two tables", [two.clone(), two.clone()], 0, 1, 2),
+        ("one more table", [one.clone(), two.clone()], 2, 0, 0),
+        ("two more tables", [one, three], 1, 1, 2),
+    ]
+    for (name, queries, reads, batches, batched) in cases {
+        provide { Tally.Memory } {
+            for result in ask_all(root, limits(10), 10, canned(model, snapshots), queries, .Some(person("u")))? { expect("$name: answered", result.is_ok()) }
+            expect("$name: single reads", Tally.count("reads") == reads)
+            expect("$name: batched reads", Tally.count("batches") == batches && Tally.count("batched") == batched)
+            if reads > 0 { expect("$name: a known table is not read again", Tally.count("batched fact") == 0) }
+        }
+    }
+}
+
+priv fn the_first_table_decides_the_error(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let model = star_model(["dim"])
+    for (unbound, damaged, status, code) in [("fact", "dim", 409u16, "RUNTIME_NOT_MATERIALIZED"), ("dim", "fact", 500u16, "RUNTIME_MATERIALIZATION_ERROR")] {
+        let c = canned(model, [])
+        c.unbound = [unbound.clone()]
+        c.damaged = [damaged.clone()]
+        expect_error("$unbound is unbound and $damaged is damaged", try ask(root, 10, 10, c, star_query(["dim"])?), status, code, "")
+    }
+    let names: Vec<str> = []
+    for i in 0..32 { names.push("d$i") }
+    let c = canned(star_model(names), [])
+    c.unbound = names.clone()
+    c.unbound.push("fact")
+    provide { Tally.Memory } {
+        let results = ask_all(root, limits(10), 10, c, [star_query(names)?], .Some(person("u")))?
+        expect_error("the largest plan without data", results[0].clone(), 409, "RUNTIME_NOT_MATERIALIZED", "")
+        expect("the largest plan is one read", Tally.count("batches") == 1 && Tally.count("batched") == 33 && Tally.count("reads") == 0)
+    }
+}
+
+pub fn query_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    guard("batches_and_revocation", try batches_and_revocation(root))
+    guard("related_tables_are_read_together", try related_tables_are_read_together(root))
+    guard("the_first_table_decides_the_error", try the_first_table_decides_the_error(root))
+    guard("all_columns", try all_columns(root))
+    guard("compared_text", try compared_text(root))
+    guard("shared_names", try shared_names(root))
+    guard("missing_names", try missing_names(root))
+    guard("many_rows", try many_rows(root))
+    guard("nanoseconds", try nanoseconds(root))
+    guard("exclusive_end", try exclusive_end(root))
+    guard("removed_context", try removed_context(root))
+    guard("lod_keys", try lod_keys(root))
+    guard("mixed_lookup_keys", try mixed_lookup_keys(root))
+    guard("fixed_totals", try fixed_totals(root))
+    guard("sorted_by_total", try sorted_by_total(root))
+    guard("text_mappings", try text_mappings())
+    guard("unicode_policies", try unicode_policies(root))
+}

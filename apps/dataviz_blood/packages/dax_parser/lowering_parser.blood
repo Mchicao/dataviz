@@ -1,0 +1,418 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const PARSE_DEPTH: u64 = 32
+priv const WHOLE_LIMIT: u64 = 9223372036854775806
+
+priv struct Variable {
+    node: Node
+    shifted: u64
+}
+
+priv struct Scope {
+    row: Option<str>
+    entity: str
+    variables: std.BTreeMap<str, Variable>
+    shifted: u64
+    filtering: bool
+    frames: Vec<Vec<Node>>
+    barrier: u64
+}
+
+priv struct Parser {
+    context: Context
+    tokens: Vec<Token>
+    pos: u64
+    depth: u64
+    visits: u64
+    contextual: bool
+    scope: Scope
+}
+
+priv struct Term {
+    op: str
+    node: Node
+}
+
+priv fn new_scope(entity: str) -> Scope {
+    Scope {
+        row: .None,
+        entity: entity.clone(),
+        variables: std.BTreeMap.new<str, Variable>(),
+        shifted: 0,
+        filtering: false,
+        frames: [],
+        barrier: 0,
+    }
+}
+
+priv fn new_parser(move context: Context) -> Parser {
+    Parser { context, tokens: [], pos: 0, depth: 0, visits: 0, contextual: false, scope: new_scope("") }
+}
+
+priv fn begin(mut p: Parser, text: str, contextual: bool, entity: str) fails { Fail } {
+    p.tokens = tokenize(text, contextual, mut p.context)?
+    p.pos = 0
+    p.depth = 0
+    p.visits = 0
+    p.contextual = contextual
+    p.scope = new_scope(entity)
+}
+
+priv fn peek(p: Parser, text: str) -> bool {
+    p.pos < p.tokens.len() && p.tokens[p.pos].kind == TokenKind.Symbol && p.tokens[p.pos].text == text
+}
+
+priv fn accept(mut p: Parser, text: str) -> bool {
+    if !peek(p, text) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn close(mut p: Parser) fails { Fail } {
+    if !accept(mut p, ")") { fail .Unsupported }
+}
+
+priv fn token_kind(p: Parser) -> Option<TokenKind> {
+    if p.pos < p.tokens.len() { .Some(p.tokens[p.pos].kind) } else { .None }
+}
+
+priv fn inside(text: str) -> str { text[1..text.len() - 1].clone() }
+
+priv fn table_name(text: str) -> str { inside(text).replace("''", "'") }
+
+priv fn expression(mut p: Parser) -> Node fails { Fail } {
+    if p.contextual { logical_or(mut p)? } else { concatenation(mut p)? }
+}
+
+priv fn concatenation(mut p: Parser) -> Node fails { Fail } {
+    let left = additive(mut p)?
+    if !p.contextual {
+        while accept(mut p, "&") {
+            let right = additive(mut p)?
+            left = binary("concat", move left, move right)?
+        }
+        return left
+    }
+    let parts: Vec<Node> = [left]
+    while accept(mut p, "&") { parts.push(additive(mut p)?) }
+    if parts.len() == 1 { return parts.pop() catch { NotFound { .. } => fail .Unsupported } }
+    joined(move parts)?
+}
+
+priv fn additive_operator(mut p: Parser) -> Option<str> {
+    if accept(mut p, "+") { return .Some("add") }
+    if accept(mut p, "-") { return .Some("sub") }
+    .None
+}
+
+priv fn additive(mut p: Parser) -> Node fails { Fail } {
+    let left = multiplicative(mut p)?
+    let rest: Vec<Term> = []
+    while additive_operator(mut p) is .Some(op) {
+        let right = multiplicative(mut p)?
+        if p.contextual {
+            rest.push(Term { op: op.clone(), node: right })
+        } else {
+            left = arithmetic(mut p, op, move left, move right)?
+        }
+    }
+    accumulated(mut p, move left, move rest)?
+}
+
+priv fn multiplicative(mut p: Parser) -> Node fails { Fail } {
+    let left = primary(mut p)?
+    while peek(p, "*") || peek(p, "/") {
+        let op = if peek(p, "*") { "mul" } else { "div" }
+        p.pos += 1
+        let right = primary(mut p)?
+        left = checked_binary(p, op, move left, move right)?
+    }
+    left
+}
+
+priv fn checked_binary(p: Parser, op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    if p.contextual && (!numeric(left) || !numeric(right)) { fail .Unsupported }
+    binary(op, move left, move right)?
+}
+
+priv fn primary(mut p: Parser) -> Node fails { Fail } {
+    spend(mut p.context)?
+    p.visits += 1
+    p.depth += 1
+    if p.depth > PARSE_DEPTH || p.visits > VISITS { fail .Unsupported }
+    let result = primary_inner(mut p)?
+    p.depth -= 1
+    result
+}
+
+priv fn primary_inner(mut p: Parser) -> Node fails { Fail } {
+    if accept(mut p, "(") {
+        let inner = expression(mut p)?
+        close(mut p)?
+        return inner
+    }
+    if accept(mut p, "-") {
+        let inner = primary(mut p)?
+        if p.contextual { return negative(move inner)? }
+        return node("unary", .Null, "unknown", "", "", "neg", [inner])?
+    }
+    if p.contextual && peek(p, "{") { return constructed(mut p)? }
+    if p.pos >= p.tokens.len() { fail .Unsupported }
+    let kind = p.tokens[p.pos].kind
+    let text = p.tokens[p.pos].text.clone()
+    p.pos += 1
+    if kind == TokenKind.Name && accept(mut p, "(") { return function(mut p, text)? }
+    if p.contextual && (kind == TokenKind.Name || kind == TokenKind.Table) && token_kind(p) == .Some(TokenKind.Column) {
+        let table = if kind == TokenKind.Name { text.clone() } else { table_name(text) }
+        let column = inside(p.tokens[p.pos].text)
+        let reference = resolved_reference(p, table, column)?
+        p.pos += 1
+        return date_level(mut p, move reference)?
+    }
+    match kind {
+        .Text => text_node(inside(text).replace("\"\"", "\""))?,
+        .Number => number(p, text)?,
+        .Name => match std.text.ascii_upper_str(text) {
+            "TRUE" => boolean_node(true)?,
+            "FALSE" => boolean_node(false)?,
+            "BLANK" | "NULL" => blank()?,
+            _ => {
+                if !p.contextual { fail .Unsupported }
+                contextual_identifier(mut p, text)?
+            }
+        },
+        .Table => contextual_identifier(mut p, table_name(text))?,
+        .Column => column(mut p, text)?,
+        .Quoted | .Unquoted => {
+            let found = reference(p, kind, text)?
+            date_level(mut p, move found)?
+        }
+        .Symbol | .Comment => fail .Unsupported,
+    }
+}
+
+priv fn column(mut p: Parser, text: str) -> Node fails { Fail } {
+    let name = inside(text)
+    if p.contextual {
+        if p.scope.row.clone() is .Some(owner) {
+            let found = try resolved_reference(p, owner, name)
+            if found is .Ok(reference) { return reference.clone() }
+            return contextual_identifier(mut p, text)?
+        }
+        if p.scope.variables.contains(folded(p.context, text)) { return contextual_identifier(mut p, text)? }
+    }
+    let key = folded(p.context, name)
+    if p.context.measures.get_cloned(key) is .Some(measure) {
+        let known = p.context.types.get_cloned(key) ?? "unknown"
+        return node("measure_ref", .Null, known, measure, "", "", [])?
+    }
+    if !p.contextual { return node("field_ref", .Null, "unknown", name, "", "", [])? }
+    if row_key(p, key) is .Some(found) { return fresh(move found)? }
+    resolved_reference(p, p.scope.entity, name)?
+}
+
+priv fn row_key(p: Parser, key: str) -> Option<Node> {
+    let at = p.scope.frames.len()
+    while at > p.scope.barrier {
+        at -= 1
+        let place = p.scope.frames[at].len()
+        while place > 0 {
+            place -= 1
+            if folded(p.context, p.scope.frames[at][place].name) == key { return .Some(p.scope.frames[at][place].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn number(p: Parser, text: str) -> Node fails { Fail } {
+    let normalized = ""
+    for c in text.chars() {
+        let code: u32 = c
+        let digit = p.context.digits.get_cloned(code) ?? code
+        if digit >= 0x80 { fail .Unsupported }
+        std.text.push_scalar(mut normalized, digit)
+    }
+    if normalized.contains(".") {
+        let real = std.num.parse_f64("0$normalized") catch { std.Malformed { .. } => fail .Unsupported }
+        if !std.f64.is_finite(real) { fail .Unsupported }
+        return literal(std.json.Value.from_f64(real), "decimal")?
+    }
+    let start: u64 = 0
+    while start < normalized.len() && normalized.byte(start) == '0' { start += 1 }
+    if normalized.len() - start > 19 { fail .Unsupported }
+    if start == normalized.len() { return number_node(0)? }
+    let whole = std.num.parse_u64(normalized[start..]) catch {
+        std.Malformed { .. } => fail .Unsupported,
+        std.Overflow { .. } => fail .Unsupported,
+    }
+    if whole > WHOLE_LIMIT { fail .Unsupported }
+    number_node(whole.to_i64())?
+}
+
+priv fn reference(p: Parser, kind: TokenKind, text: str) -> Node fails { Fail } {
+    let split = if kind == TokenKind.Quoted {
+        dv.dax_parser.chars.quoted_end(text, 0, '\'')
+    } else {
+        let found: Option<u64> = try text.find("[")
+        found
+    }
+    let .Some(end) = split else { fail .Unsupported }
+    let raw = text[0..dv.dax_parser.chars.trim_end_at(text, end)].clone()
+    let table = if raw.starts_with("'") { table_name(raw) } else { raw }
+    let open = dv.dax_parser.chars.trim_start_at(text, end)
+    if open + 1 >= text.len() || text.byte(open) != '[' { fail .Unsupported }
+    resolved_reference(p, table, text[open + 1..text.len() - 1])?
+}
+
+priv fn resolved_reference(p: Parser, table: str, name: str) -> Node fails { Fail } {
+    let key = folded(p.context, name)
+    let found = p.context.references.get_view(reference_key(folded(p.context, table), key))
+    let .Some(stored) = found else { fail .Unsupported }
+    let out: Node = stored.to_owned()
+    let measure = out.kind == "measure_ref"
+    if measure { out.data_type = p.context.types.get_cloned(key) ?? out.data_type.clone() }
+    out.height = 1
+    out.size = 1
+    out.bytes = exact_bytes(out)
+    out.class = if measure { Class.Reference } else { Class.Other }
+    out
+}
+
+priv fn function(mut p: Parser, name: str) -> Node fails { Fail } {
+    let upper = std.text.ascii_upper_str(name)
+    if upper != "FILTER" || !p.contextual { return called(mut p, upper)? }
+    let start = p.pos
+    let depth = p.depth
+    let scope = p.scope.clone()
+    return called(mut p, upper) catch {
+        Fail.Exhausted => fail .Exhausted,
+        Fail.Unsupported => {
+            p.pos = start
+            p.depth = depth
+            p.scope = scope
+            called(mut p, OVER_VALUES)?
+        }
+    }
+}
+
+priv fn takes_own_column(upper: str) -> bool {
+    match upper {
+        "SUM" | "MIN" | "MAX" | "AVERAGE" | "COUNT" | "COUNTA" | "DISTINCTCOUNT" | "DISTINCTCOUNTNOBLANK" | "VALUES"
+            | "DISTINCT" | "HASONEVALUE" | "SELECTEDVALUE" => true,
+        _ => false,
+    }
+}
+
+priv fn first_argument(mut p: Parser, upper: str) -> Node fails { Fail } {
+    if p.contextual && takes_own_column(upper) && token_kind(p) == .Some(TokenKind.Column) {
+        let found = resolved_reference(p, p.scope.entity, inside(p.tokens[p.pos].text))?
+        p.pos += 1
+        return found
+    }
+    argument(mut p, upper, 0, .None)?
+}
+
+priv fn next_argument(mut p: Parser, upper: str, mut args: Vec<Node>) fails { Fail } {
+    let ranked = upper == "RANKX" && p.contextual
+    let position = if ranked && args.len() > 1 { args.len() - 1 } else { args.len() }
+    let iterated = row_keys(p, upper, position, args)?
+    if ranked && position == 1 {
+        let start = p.pos
+        args.push(argument(mut p, "", 0, .None)?)
+        p.pos = start
+    }
+    let row = p.scope.row.clone()
+    if upper == "FILTER" && p.contextual { p.scope.row = .Some(args[0].name.clone()) }
+    args.push(argument(mut p, upper, position, move iterated)?)
+    p.scope.row = row
+}
+
+priv fn called(mut p: Parser, upper: str) -> Node fails { Fail } {
+    let args: Vec<Node> = []
+    if !peek(p, ")") {
+        args.push(first_argument(mut p, upper)?)
+        while accept(mut p, ",") {
+            if args.len() == 1 && args[0].kind == "constructed" {
+                let result = over_rows(mut p, upper, args[0])?
+                close(mut p)?
+                return result
+            }
+            if upper == "TOPN" && args.len() == 2 && args[1].kind == "constructed" {
+                let result = best_rows(mut p, args[0], args[1])?
+                close(mut p)?
+                return result
+            }
+            if p.contextual && (peek(p, ",") || peek(p, ")")) {
+                args.push(named("omitted", "", [])?)
+                continue
+            }
+            next_argument(mut p, upper, mut args)?
+        }
+    }
+    close(mut p)?
+    if p.contextual { return contextual_function(mut p, upper, move args)? }
+    plain_function(upper, move args)?
+}
+
+priv fn only(mut args: Vec<Node>) -> Node fails { Fail } {
+    args.pop() catch { NotFound { .. } => fail .Unsupported }
+}
+
+priv fn plain_function(upper: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    match upper {
+        "TRUE" | "FALSE" if count == 0 => boolean_node(upper == "TRUE")?,
+        "BLANK" if count == 0 => blank()?,
+        "ISBLANK" if count == 1 => {
+            if args[0].kind != "literal" && args[0].kind != "field_ref" { fail .Unsupported }
+            binary("eq", only(mut args)?, blank()?)?
+        }
+        "SWITCH" => lower_switch(move args)?,
+        "COUNT" | "COUNTA" | "COUNTBLANK" if count == 1 => lower_count(upper, only(mut args)?)?,
+        "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" => {
+            if count != 1 || args[0].kind != "field_ref" { fail .Unsupported }
+            let name = match upper {
+                "AVERAGE" | "AVG" => "avg",
+                "SUM" => "sum",
+                "MIN" => "min",
+                _ => "max",
+            }
+            node("agg", .Null, "unknown", name, "", "", move args)?
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn lower_count(name: str, move field: Node) -> Node fails { Fail } {
+    let blanks = name == "COUNTBLANK"
+    let column = field.column_type
+    if field.kind != "field_ref" || (name != "COUNTA" && column == ColumnType.Unknown)
+        || (name == "COUNT" && column == ColumnType.Boolean) {
+        fail .Unsupported
+    }
+    let missing = if blanks && column == ColumnType.Text {
+        let null = binary("eq", field.clone(), blank()?)?
+        let empty = binary("eq", move field, text_node("")?)?
+        binary("or", move null, move empty)?
+    } else {
+        binary("eq", move field, blank()?)?
+    }
+    let one = number_node(1)?
+    let indicator = if blanks {
+        when(move missing, move one, blank()?)?
+    } else {
+        when(move missing, blank()?, move one)?
+    }
+    node("agg", .Null, "unknown", "sum", "", "", [indicator])?
+}
+
+priv fn lower_switch(move args: Vec<Node>) -> Node fails { Fail } {
+    if args.len() < 3 || !is_true(args[0]) { fail .Unsupported }
+    let fallback = if args.len() % 2 == 0 { only(mut args)? } else { blank()? }
+    while args.len() > 1 {
+        let result = only(mut args)?
+        let condition = only(mut args)?
+        fallback = when(move condition, move result, move fallback)?
+    }
+    fallback
+}

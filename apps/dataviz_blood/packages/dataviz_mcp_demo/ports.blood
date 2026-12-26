@@ -1,0 +1,128 @@
+namespace dv.dataviz_mcp_demo
+
+priv const NO_READS: str = "Bounded authoring reads are not supported by this store."
+
+priv fn read_unavailable() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(NO_READS, 503, "AUTHORING_READ_UNAVAILABLE") }
+
+priv fn state_of(head: std.json.Value) -> std.json.Value { dv.dataviz_mcp.single("head", head.clone()) }
+
+pub layer DemoAuthority: dv.service_authoring.Authorization needs { DemoWorld } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_authoring.ResourceRef) fails { dv.service_core.ServiceError } {
+        DemoWorld.authorize(principal, permission, resource.tenant_id, resource.project_id)?
+    }
+    fn is_apply_authoring_authorized(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef) -> bool fails { dv.service_core.ServiceError } { false }
+    fn authorize_apply_authoring(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef) fails { dv.service_core.ServiceError } { fail denied() }
+}
+
+pub layer DemoRegistry: dv.service_authoring.ConnectorRegistry {
+    fn to_registry_dict() -> std.json.Value fails { dv.service_core.ServiceError } { dv.dataviz_mcp.Record.new().finish() }
+}
+
+pub layer DemoStore: dv.service_authoring.McpStore needs { DemoWorld } {
+    fn consume_api_request(tenant_id: str, principal_id: str) fails { dv.service_core.ServiceError } { DemoWorld.check(tenant_id, DemoWorld.project())? }
+    fn get_version(tenant_id: str, version_id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } { DemoWorld.version(tenant_id, version_id)? }
+    fn save_agent_proposal(proposal: dv.service_authoring.Proposal) -> dv.service_authoring.Proposal fails { dv.service_core.ServiceError } {
+        let head = DemoWorld.head(proposal.tenant_id, proposal.project_id)?
+        if proposal.status != "pending" || !DemoWorld.principal().has_scope(.Write) { fail denied() }
+        if (dv.dataviz_mcp.text_member(head, "checksum") ?? "") != proposal.base_checksum || proposal.base_version != 1 {
+            fail dv.service_core.ServiceError.idempotency_conflict("Demo head changed")
+        }
+        DemoWorld.keep_proposal(proposal)
+        proposal.clone()
+    }
+    fn apply_authoring_operations_to_draft(tenant_id: str, project_id: str, request: dv.service_authoring.ApplyRequest) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+        fail denied()
+    }
+    fn broken_visuals(base: dv.service_authoring.Documents, candidate: dv.service_authoring.Documents) -> Vec<str> fails { dv.service_core.ServiceError } { [] }
+    fn get_authoring_head(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { DemoWorld.head(tenant_id, project_id)? }
+    fn get_authoring_history_summaries(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        state_of(DemoWorld.head(tenant_id, project_id)?)
+    }
+    fn get_authoring_history_context(tenant_id: str, project_id: str, anchor_id: Option<str>, anchor_number: Option<i64>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        fail read_unavailable()
+    }
+    fn list_authoring_version_metadata(tenant_id: str, project_id: str, anchor_number: i64, before_number: Option<i64>, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        fail read_unavailable()
+    }
+    fn get_authoring_version_detail(tenant_id: str, project_id: str, version_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail read_unavailable() }
+}
+
+pub layer DemoInsightAuthority: dv.service_insight.Authorization needs { DemoWorld } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        DemoWorld.authorize(principal, permission, resource.tenant_id, resource.project_id ?? "")?
+    }
+}
+
+priv fn insight_dataset(found: dv.service_query.Dataset) -> dv.service_insight.DatasetResult fails { dv.service_core.ServiceError } {
+    let rows: Vec<std.json.Value> = []
+    for row in found.rows {
+        let entry = std.json.object()
+        for i in 0..std.num.min<u64>(row.len(), found.columns.len()) { entry.push(found.columns[i], row[i].value()?) }
+        rows.push(entry.finish())
+    }
+    let more = if found.window is .Some(window) { window.has_more } else { false }
+    dv.service_insight.DatasetResult { name: found.name.clone(), columns: found.columns.clone(), rows, has_more: more }
+}
+
+pub layer DemoInsightStore: dv.service_insight.AuthoringStore needs { DemoWorld } {
+    fn get_authoring_state(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { state_of(DemoWorld.head(tenant_id, project_id)?) }
+    fn get_authoring_head(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        DemoWorld.head(principal.tenant_id, project_id)?
+    }
+    fn get_version(tenant_id: str, version_id: str) -> dv.service_insight.VersionRecord fails { dv.service_core.ServiceError } {
+        let version = DemoWorld.version(tenant_id, version_id)?
+        let head = DemoWorld.head(tenant_id, version.project_id)?
+        dv.service_insight.VersionRecord {
+            id: version.id,
+            project_id: version.project_id,
+            version_number: 1,
+            checksum: version.checksum,
+            semantic_model: try head.get("semantic"),
+            presentation_ir: try head.get("presentation"),
+            interaction_ir: try head.get("interaction"),
+        }
+    }
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal) -> dv.service_insight.DatasetResult fails { dv.service_core.ServiceError } {
+        let _ = DemoWorld.version(tenant_id, version_id)?
+        DemoWorld.authorize(principal, .Read, tenant_id, DemoWorld.project())?
+        insight_dataset(DemoWorld.execute(query, principal)?)?
+    }
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        DemoWorld.check(tenant_id, project_id ?? "")?
+        let owner = DemoWorld.principal()
+        if tenant_id != organization_id || owner.id != principal_id { fail denied() }
+        if version_id is .Some(id) { let _ = DemoWorld.version(tenant_id, id)? }
+        dv.service_http.Grants { roles: [if owner.has_scope(.Write) { "editor" } else { "viewer" }], permissions: [] }
+    }
+}
+
+priv bundle AnalysisHost = {
+    DemoWorld, dv.service_insight.Authorization, dv.service_insight.AuthoringStore, dv.service_insight.AnalysisRecords, dv.service_insight.SourceObserver, std.sys.Clock,
+    std.sys.Random
+}
+
+pub layer DemoAnalysis: dv.service_authoring.AnalysisService needs { AnalysisHost } {
+    fn available() -> bool { true }
+    fn persistence_enabled() -> bool { true }
+    fn parse_query(query: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_insight.QuerySpec.from_value(query)?.to_value() }
+    fn plan_query(parsed: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        DemoWorld.analysis().policy.plan(dv.service_insight.QuerySpec.from_value(parsed)?)?.query.to_value()
+    }
+    fn run(parsed: std.json.Value, principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let source = dv.service_insight.AnalysisSource { version_id: version_id.clone() }
+        dv.service_insight.run_analysis(DemoWorld.analysis().settings, principal, project_id, dv.service_insight.QuerySpec.from_value(parsed)?, source)?.to_value()
+    }
+    fn validate_snapshot(principal: dv.service_core.Principal, snapshot: std.json.Value) fails { dv.service_core.ServiceError } {
+        let found = dv.service_insight.AnalysisSnapshot.from_value(snapshot) catch { _ => fail bad_request("Invalid analysis snapshot payload.") }
+        dv.service_insight.validate_analysis(DemoWorld.analysis().settings, principal, found)?
+    }
+    fn get_snapshot(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_insight.get_analysis(DemoWorld.analysis().settings, principal, project_id, snapshot_id)?.to_value()
+    }
+    fn replay(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_insight.replay_analysis(DemoWorld.analysis().settings, principal, project_id, snapshot_id)?.to_value()
+    }
+    fn context(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_insight.analysis_context(principal, project_id, version_id)?
+    }
+}

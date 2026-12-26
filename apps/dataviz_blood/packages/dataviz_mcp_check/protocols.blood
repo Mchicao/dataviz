@@ -1,0 +1,234 @@
+namespace dv.dataviz_mcp_check
+
+priv struct Talker {
+    line: Line
+    conn: http.H2Conn
+    outgoing: std.bytes.Bytes
+    replies: Vec<(u32, u16, str)>
+    resets: Vec<u32>
+    away: bool
+}
+
+priv fn head_lines(port: u16) -> str {
+    "host: 127.0.0.1:$port\r\nauthorization: $ALPHA\r\naccept: application/json, text/event-stream\r\ncontent-type: application/json\r\nmcp-protocol-version: 2025-06-18\r\n"
+}
+
+priv fn hex(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let high = value / 16
+    let low = value % 16
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+priv fn listed(message: Message, what: str) fails { Failed } {
+    expect(message.head.starts_with("HTTP/1.1 200") && message.body.contains("\"tools\""), "$what, got ${message.head}")?
+}
+
+priv fn closes(mut line: Line, what: str) needs { Wires } fails { Failed } {
+    expect(line.received.is_empty() && !more(mut line), "$what closes the connection")?
+}
+
+priv fn plain_turns(port: u16, mut line: Line) needs { Wires } fails { Failed } {
+    let one = "POST /mcp HTTP/1.1\r\n${head_lines(port)}content-length: ${LISTING.len()}\r\n\r\n$LISTING"
+    put(mut line, "\r\n$one$one")
+    listed(take_message(mut line)?, "the first pipelined request")?
+    listed(take_message(mut line)?, "the second pipelined request")?
+    let bare = head_lines(port).replace("\r\n", "\n")
+    put(mut line, "POST http://127.0.0.1:$port/mcp?x=1 HTTP/1.1\n${bare}transfer-encoding: chunked\n\n10;note=1\r\n${LISTING[0..16]}\r\n${hex(LISTING.len() - 16)}\r\n${LISTING[16..]}\r\n0\r\ntrailer: x\r\n\r\n")
+    listed(take_message(mut line)?, "bare line feeds, an absolute target and a chunked body")?
+    put(mut line, "POST /mcp HTTP/1.1\r\n${head_lines(port)}expect: 100-Continue\r\ncontent-length: ${LISTING.len()}\r\n\r\n")
+    expect(take_message(mut line)?.head == "HTTP/1.1 100 Continue", "the body is asked for")?
+    put(mut line, LISTING)
+    listed(take_message(mut line)?, "a request with an expectation")?
+    put(mut line, "POST /mcp HTTP/1.1\r\n${head_lines(port)}transfer-encoding: chunked\r\ncontent-length: 3\r\n\r\n0\r\n\r\n")
+    let both = take_message(mut line)?
+    expect(both.head.starts_with("HTTP/1.1 415") && header_of(both.head, "connection") == "close", "two framings close the connection, got ${both.head}")?
+    closes(mut line, "a request with two framings")?
+}
+
+priv fn on_line(port: u16, sent: str, wanted: str) needs { Wires } fails { Failed } {
+    let line = dial(port)?
+    put(mut line, sent)
+    let outcome = try take_message(mut line)
+    let ended = try closes(mut line, wanted)
+    hang_up(move line)
+    let head = outcome?.head
+    expect(head.starts_with(wanted), "expected $wanted, got $head")?
+    ended?
+}
+
+priv fn old_client(port: u16) needs { Wires } fails { Failed } {
+    let line = dial(port)?
+    let asked = "POST /mcp HTTP/1.0\r\n${head_lines(port)}connection: keep-alive\r\ncontent-length: ${LISTING.len()}\r\n\r\n$LISTING"
+    put(mut line, asked)
+    let first = try take_message(mut line)
+    put(mut line, asked)
+    let second = try take_message(mut line)
+    hang_up(move line)
+    let kept = first?
+    expect(kept.head.starts_with("HTTP/1.0 200") && header_of(kept.head, "connection") == "keep-alive", "HTTP/1.0 may keep the connection, got ${kept.head}")?
+    expect(second?.head.starts_with("HTTP/1.0 200"), "HTTP/1.0 is served twice")?
+}
+
+pub fn http1_forms(port: u16) needs { Wires } fails { Failed } {
+    let line = dial(port)?
+    let turns = try plain_turns(port, mut line)
+    hang_up(move line)
+    turns?
+    old_client(port)?
+    on_line(port, "POST /mcp HTTP/1.1\r\nhost : x\r\n\r\n", "HTTP/1.1 400")?
+    on_line(port, "POST /mcp HTTP/1.1\r\nhost: a\r\n folded\r\n\r\n", "HTTP/1.1 400")?
+    on_line(port, "PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n", "HTTP/1.1 400")?
+    on_line(port, "GET /${"a".repeat(65534)} HTTP/1.1\r\n\r\n", "HTTP/1.1 414")?
+    on_line(port, "GET / HTTP/1.1\r\n${"a: b\r\n".repeat(129)}\r\n", "HTTP/1.1 431")?
+    on_line(port, "POST /mcp HTTP/1.1\r\n${head_lines(port)}transfer-encoding: chunked\r\n\r\nzz\r\n", "HTTP/1.1 400")?
+    on_line(port, "POST /mcp HTTP/1.1\r\n${head_lines(port)}content-length: 4000000\r\n\r\n{", "HTTP/1.1 413")?
+}
+
+priv fn Talker.push(mut talker: Talker) needs { Wires } {
+    let _ = try { talker.line.socket.write_all(talker.outgoing.view_of(), std.sys.Clock.now() + WAIT_NS)?; true } catch { _ => false }
+    talker.outgoing.clear()
+}
+
+priv fn talk_to(port: u16) -> Talker needs { Wires } fails { Failed } {
+    let line = dial(port)?
+    let outgoing = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Client, http.H2Config { max_header_list: 1048576, max_header_fields: 4096, max_body: 4194304, max_buffered: 8388608 }, mut outgoing)
+    let talker = Talker { line, conn, outgoing, replies: [], resets: [], away: false }
+    talker.push()
+    talker
+}
+
+priv fn Talker.ask(mut talker: Talker, port: u16, authorization: str, extra: Vec<(str, str)>, body: str) -> u32 needs { Wires } fails { Failed } {
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "http"), http.H2Field.new(":authority", "127.0.0.1:$port"), http.H2Field.new(":path", "/mcp"),
+        http.H2Field.new("authorization", authorization), http.H2Field.new("accept", "application/json, text/event-stream"),
+        http.H2Field.new("content-type", "application/json"), http.H2Field.new("mcp-protocol-version", "2025-06-18"),
+    ]
+    for (name, value) in extra { headers.push(http.H2Field.new(name, value)) }
+    let message = http.H2Message { headers, body: std.bytes.of_str(body) }
+    let id = talker.conn.request(move message, mut talker.outgoing) catch { problem => fail Failed { what: "request: $problem" } }
+    talker.push()
+    id
+}
+
+priv fn Talker.absorb(mut talker: Talker) {
+    let at: u64 = 0
+    while at < talker.line.received.len() {
+        match (try talker.conn.receive(talker.line.received.view_of(), mut at, mut talker.outgoing)) {
+            .Ok(.Some(.Message { stream, message })) => {
+                let status = std.num.parse_u64(std.text.from_utf8_lossy(message.headers[0].value.view_of())) ?? 0
+                talker.replies.push((stream, status.to_u16(), std.text.from_utf8_lossy(message.body.view_of())))
+            }
+            .Ok(.Some(.Reset { stream, .. })) => talker.resets.push(stream),
+            .Ok(.Some(.GoAway { .. })) => talker.away = true,
+            _ => {}
+        }
+    }
+    talker.line.received.clear()
+}
+
+priv fn Talker.answer(mut talker: Talker, id: u32) -> (u16, str) needs { Wires } fails { Failed } {
+    loop {
+        for (stream, status, body) in talker.replies {
+            if stream == id { return (status, body.clone()) }
+        }
+        if talker.resets.contains(id) { fail Failed { what: "stream $id was reset" } }
+        if !more(mut talker.line) { fail Failed { what: "the server closed before stream $id was answered" } }
+        talker.absorb()
+        talker.push()
+    }
+}
+
+priv fn Talker.leave(move talker: Talker) needs { Wires } {
+    let Talker { line, .. } = move talker
+    hang_up(move line)
+}
+
+priv fn h2_turns(port: u16, mut talker: Talker) needs { Wires } fails { Failed } {
+    let started = std.sys.Clock.now()
+    let slow = [talker.ask(port, "Bearer tok-slow", [], LISTING)?, talker.ask(port, "Bearer tok-slow", [], LISTING)?]
+    let quick = talker.ask(port, ALPHA, [], LISTING)?
+    let first = talker.answer(quick)?
+    expect(first.0 == 200 && first.1.contains("\"tools\""), "a stream is answered, got ${first.0}")?
+    expect(talker.replies.len() == 1, "a quick stream does not wait for slow ones")?
+    for id in slow { expect(talker.answer(id)?.0 == 200, "a slow stream is answered")? }
+    let waited = (std.sys.Clock.now() - started) / 1000000
+    expect(waited < 780, "streams run at the same time, waited $waited ms")?
+    let anonymous = talker.ask(port, "Basic x", [], LISTING)?
+    expect(talker.answer(anonymous)? == (401, "{\"error\":\"OIDC_TOKEN_INVALID\"}"), "a token is required")?
+    let foreign = talker.ask(port, ALPHA, [("origin", "http://evil.example")], LISTING)?
+    expect(talker.answer(foreign)?.0 == 403, "a foreign origin is refused")?
+    let padded = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"pad\":\"${"a".repeat(1000000)}\"}}"
+    for _ in 0..2 {
+        let large = talker.ask(port, ALPHA, [], padded)?
+        expect(talker.answer(large)?.0 == 200, "bodies larger than the connection window are read")?
+    }
+    let huge = talker.ask(port, ALPHA, [], "x".repeat(1100000))?
+    expect(talker.answer(huge)?.0 == 413, "an oversized body is refused")?
+    let after = talker.ask(port, ALPHA, [], LISTING)?
+    expect(talker.answer(after)?.0 == 200, "the connection survives a refused body")?
+}
+
+pub fn http2_streams(port: u16) needs { Wires } fails { Failed } {
+    let talker = talk_to(port)?
+    let outcome = try h2_turns(port, mut talker)
+    talker.leave()
+    outcome?
+}
+
+priv const SLOW_CALL: str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect_project","arguments":{"project_id":"proj-slow"}}}"#
+
+priv fn slow_request(port: u16) -> str {
+    "POST /mcp HTTP/1.1\r\n${head_lines(port)}content-length: ${SLOW_CALL.len()}\r\n\r\n$SLOW_CALL"
+}
+
+priv fn stop_turns(port: u16, load: dv.dataviz_mcp.Load, mut idle: Line, mut busy: Line, mut talker: Talker)
+    needs { Wires, std.tasks.Tasks } fails { Failed } {
+    put(mut busy, slow_request(port))
+    let id = talker.ask(port, ALPHA, [], SLOW_CALL)?
+    pause(300000000)
+    load.request_stop()
+    let ended = talker.answer(id)?
+    expect(ended.0 == 200 && ended.1.contains("\"id\":7"), "a running stream finishes when the server stops, got ${ended.0} ${ended.1}")?
+    let message = take_message(mut busy)?
+    expect(message.head.starts_with("HTTP/1.1 200") && message.body.contains("\"id\":7") && header_of(message.head, "connection") == "close", "a running request finishes when the server stops")?
+    expect(!more(mut idle), "idle connections are closed")?
+}
+
+pub fn stopping(port: u16, load: dv.dataviz_mcp.Load) needs { Wires, std.tasks.Tasks } fails { Failed } {
+    let talker = talk_to(port)?
+    let idle = try dial(port)
+    let busy = try dial(port)
+    let outcome: Result<(), Failed> = match move idle {
+        .Ok(first) => match move busy {
+            .Ok(second) => {
+                let turns = try stop_turns(port, load, mut first, mut second, mut talker)
+                hang_up(move first)
+                hang_up(move second)
+                turns
+            }
+            .Err(problem) => {
+                hang_up(move first)
+                .Err(problem)
+            }
+        },
+        .Err(problem) => {
+            if move busy is .Ok(second) { hang_up(move second) }
+            .Err(problem)
+        }
+    }
+    talker.leave()
+    outcome?
+}
+
+pub fn departures(port: u16) needs { Wires, std.tasks.Tasks } fails { Failed } {
+    let line = dial(port)?
+    put(mut line, slow_request(port))
+    pause(200000000)
+    let during = try status_of(port, ALPHA, "", LISTING)
+    hang_up(move line)
+    pause(500000000)
+    expect(during? == 429, "the slow request holds the only place")?
+    expect(status_of(port, ALPHA, "", LISTING)? == 200, "a client that leaves frees its place")?
+}

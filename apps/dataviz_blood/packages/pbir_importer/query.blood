@@ -1,0 +1,248 @@
+namespace dv.pbir_importer
+
+priv struct Compiled {
+    roles: std.json.Value
+    query: std.json.Value
+}
+
+priv struct Selected {
+    roles: std.json.Value
+    aliases: Vec<str>
+    expressions: Vec<std.json.Value>
+    sort_by: Vec<std.json.Value>
+}
+
+priv struct Scope {
+    model: std.json.Value
+    lookup: ModelLookup
+    interaction: Option<std.json.Value>
+    scopes: SemanticScopes
+}
+
+priv fn add_role(mut roles: std.json.Value, role: str, reference: str) {
+    if roles is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if (keys.get(i) == role || keys.get(i).starts_with("${role}_")) && values.get(i).as_str() == .Some(reference.clone()) { return }
+        }
+    }
+    let key = role.clone()
+    let number: u64 = 1
+    while has(roles, key) {
+        number += 1
+        key = "${role}_$number"
+    }
+    put(mut roles, key, .Str(reference.clone()))
+}
+
+priv fn sort_direction(binding: std.json.Value) -> str fails { Error } {
+    let order = get(binding, "sort_order")
+    if order.is_null() { return "" }
+    let direction = order.as_str() ?? ""
+    if direction != "asc" && direction != "desc" { fail .Refused("binding sort_order must be asc or desc") }
+    direction
+}
+
+priv fn position(aliases: Vec<str>, alias: str) -> Option<u64> {
+    for i in 0..aliases.len() { if aliases[i] == alias { return .Some(i) } }
+    .None
+}
+
+priv fn is_taken(chosen: Selected, alias: str, expression: std.json.Value) -> bool {
+    let .Some(at) = position(chosen.aliases, alias) else { return false }
+    !dv.json.same(chosen.expressions[at], expression)
+}
+
+priv fn bound_expression(lookup: ModelLookup, binding: std.json.Value, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget) -> std.json.Value fails { Error } {
+    let found = resolve_name(lookup, s(binding, "field_name"), std.BTreeSet.new<str>(), mut sources, mut budget, 0)?
+    let aggregation = s(binding, "aggregation")
+    if aggregation.is_empty() { return found }
+    if !is_aggregate(aggregation) || s(found, "kind") != "field_ref" { fail .Refused("binding aggregation requires an allowed aggregate over a field") }
+    expression_of("agg", aggregation, "", [found])
+}
+
+priv fn select_binding(lookup: ModelLookup, binding: std.json.Value, mut chosen: Selected, mut sorted: std.BTreeSet<str>, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget) fails { Error } {
+    let direction = sort_direction(binding)?
+    let role = s(binding, "role")
+    if !is_role(role) {
+        if !direction.is_empty() { fail .Refused("sort requires a supported binding role") }
+        return
+    }
+    let expression = bound_expression(lookup, binding, mut sources, mut budget)?
+    let reference = reference_of(lookup, s(binding, "field_name"))
+    if s(expression, "kind") == "parameter_ref" {
+        if !direction.is_empty() { fail .Refused("sort requires a projected field or measure, not a parameter") }
+        add_role(mut chosen.roles, role, reference)
+        return
+    }
+    let alias = s(binding, "field_name")
+    if is_taken(chosen, alias, expression) {
+        let aggregation = s(binding, "aggregation")
+        alias = "${alias}__${if aggregation.is_empty() { "value" } else { aggregation }}"
+        if is_taken(chosen, alias, expression) { fail .Refused("binding aliases collide") }
+        reference = "field:$alias"
+    }
+    if !direction.is_empty() {
+        let key = expression.encode()
+        if sorted.contains(key) { fail .Refused("duplicate binding sort key") }
+        sorted.insert(key)
+        chosen.sort_by.push(obj([("expression", expression.clone()), ("direction", .Str(direction))]))
+    }
+    if position(chosen.aliases, alias).is_none() {
+        chosen.aliases.push(alias)
+        chosen.expressions.push(expression)
+    }
+    add_role(mut chosen.roles, role, reference)
+}
+
+priv fn sort_name(expression: std.json.Value) -> str {
+    let kind = s(expression, "kind")
+    if kind == "field_ref" || kind == "measure_ref" { s(expression, "name") } else { "" }
+}
+
+priv fn check_sorts(chosen: Selected) fails { Error } {
+    for key in chosen.sort_by {
+        let wanted = get(key, "expression")
+        for expression in chosen.expressions {
+            if sort_name(expression) == sort_name(wanted) && !dv.json.same(expression, wanted) {
+                fail .Refused("sort expression has ambiguous projected runtime identity")
+            }
+        }
+    }
+}
+
+priv fn is_data_type(v: std.json.Value) -> bool {
+    match v.as_str() ?? "" {
+        "string" | "integer" | "decimal" | "boolean" | "date" | "datetime" | "time" | "binary" | "variant" | "unknown" => true,
+        _ => false,
+    }
+}
+
+priv fn semantic_target(lookup: ModelLookup, filter: std.json.Value, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget) -> std.json.Value fails { Error } {
+    let target = get(filter, "target")
+    let kind = s(target, "kind")
+    let none = std.BTreeSet.new<str>()
+    if kind == "measure_ref" { return resolve_name(lookup, s(target, "name"), none, mut sources, mut budget, 0)? }
+    if kind != "field_ref" { fail .Refused("filter ${py_repr(s(filter, "name"))} has unsupported target kind ${py_repr(kind)}") }
+    let resolved = resolve_field(lookup, field_name(target), none, mut sources, mut budget, 0)?
+    if has(target, "data_type") {
+        let data_type = get(target, "data_type")
+        if !is_data_type(data_type) { fail .Refused("semantic filter data_type is not a known DataType") }
+        put(mut resolved, "data_type", data_type)
+    }
+    resolved
+}
+
+priv fn semantic_filters(at: Scope, visual: str, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    for filter in array(at.model, "filters") {
+        if !semantic_filter_applies(filter, visual, at.scopes)? { continue }
+        let target = semantic_target(at.lookup, filter, mut sources, mut budget)?
+        if is_aggregated(at.lookup, target, std.BTreeSet.new<str>(), mut budget, 0)? {
+            fail .Refused("filter ${py_repr(s(filter, "name"))} requires an aggregate predicate; row filters cannot represent it exactly")
+        }
+        if has(filter, "values") && !get(filter, "values").is_array() { fail .Refused("semantic filter values must be an array") }
+        out.push(semantic_predicate(s(filter, "operator"), target, array(filter, "values"))?)
+    }
+    out
+}
+
+priv fn query_operator(operator: str) -> str fails { Error } {
+    match operator {
+        "equals" => "eq",
+        "not_equals" => "ne",
+        "greater_than" => "gt",
+        "less_than" => "lt",
+        "greater_than_or_equals" => "gte",
+        "less_than_or_equals" => "lte",
+        "is_not_null" | "relative_date" | "in" | "not_in" | "between" | "contains" | "not_contains" | "starts_with"
+        | "not_starts_with" | "ends_with" | "not_ends_with" => operator.clone(),
+        _ => fail .Refused("filter operator ${py_repr(operator)} has no exact query translation"),
+    }
+}
+
+priv fn conditions(interaction: std.json.Value, page: str) -> Vec<std.json.Value> {
+    let out = array(interaction, "global_filters")
+    for p in array(interaction, "pages") {
+        for c in array(p, "filters") { if s(p, "page_id") == page || s(c, "scope") == "workbook" { out.push(c.clone()) } }
+    }
+    out
+}
+
+priv fn names_visual(targets: Vec<std.json.Value>, visual: str) -> bool {
+    for target in targets { if target.as_str() == .Some(visual.clone()) { return true } }
+    false
+}
+
+priv fn interaction_filters(at: Scope, page: str, visual: str, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let .Some(interaction) = at.interaction else { return out }
+    for c in conditions(interaction, page) {
+        let targets = array(c, "target_visual_ids")
+        if s(c, "scope") == "visual" && targets.is_empty() { fail .Refused("visual filter requires explicit target visual ids") }
+        if !targets.is_empty() && !names_visual(targets, visual) { continue }
+        let op = query_operator(s(c, "operator"))?
+        let name = s(c, "target_field")
+        let none = std.BTreeSet.new<str>()
+        let expression = if op == "relative_date" || op == "is_not_null" || name.contains(".") {
+            resolve_field(at.lookup, name, none, mut sources, mut budget, 0)?
+        } else {
+            resolve_name(at.lookup, name, none, mut sources, mut budget, 0)?
+        }
+        out.push(semantic_predicate(op, expression, array(c, "values"))?)
+    }
+    out
+}
+
+priv fn is_u64(v: std.json.Value) -> bool {
+    let .Number { value } = v else { return false }
+    for i in 0..value.text.len() { if !digit(value.text.byte(i)) { return false } }
+    let parsed: Option<u64> = try std.num.parse_u64(value.text)
+    parsed.is_some()
+}
+
+priv fn visual_facts(at: Scope, read: std.BTreeMap<str, ()>, group_by: Vec<std.json.Value>, measured: bool, mut budget: CompileBudget) -> Vec<str> fails { Error } {
+    if !measured { fail .Refused(dv.render_plan.NO_SINGLE_ENTITY) }
+    let groups = std.BTreeMap.new<str, ()>()
+    for expression in group_by { walk_resolve(at.lookup, expression, std.BTreeSet.new<str>(), mut groups, mut budget, 0)? }
+    dv.render_plan.query_facts(read, groups, get(at.model, "lookups")) catch { dv.render_plan.Failure { message } => fail .Refused(message) }
+}
+
+priv fn compile_query(at: Scope, visual: std.json.Value, page: str, mut budget: CompileBudget) -> Compiled fails { Error } {
+    let properties = get(visual, "properties")
+    if has(properties, "query_unavailable_reason") { fail .Refused("source query has no exact translation") }
+    let chosen = Selected { roles: obj([]), aliases: [], expressions: [], sort_by: [] }
+    let sorted = std.BTreeSet.new<str>()
+    let read = std.BTreeMap.new<str, ()>()
+    for binding in array(visual, "bindings") { select_binding(at.lookup, binding, mut chosen, mut sorted, mut read, mut budget)? }
+    if chosen.aliases.is_empty() { return Compiled { roles: chosen.roles, query: .Null } }
+    check_sorts(chosen)?
+    let sources = read.clone()
+    let id = s(visual, "visual_id")
+    let filters = semantic_filters(at, id, mut sources, mut budget)?
+    for item in interaction_filters(at, page, id, mut sources, mut budget)? { filters.push(item.clone()) }
+    let entities = array(at.model, "entities")
+    if sources.is_empty() && entities.len() == 1 { sources.insert(s(entities[0], "name"), ()) }
+    let limit = get(properties, "query_limit")
+    if !limit.is_null() && !is_u64(limit) { fail .Refused("query_limit must be a non-negative integer") }
+    let group_by: Vec<std.json.Value> = []
+    let select: Vec<std.json.Value> = []
+    for i in 0..chosen.aliases.len() {
+        let expression = chosen.expressions[i].clone()
+        if !is_aggregated(at.lookup, expression, std.BTreeSet.new<str>(), mut budget, 0)? { group_by.push(expression.clone()) }
+        select.push(obj([("alias", .Str(chosen.aliases[i].clone())), ("expression", expression)]))
+    }
+    let facts: Vec<str> = []
+    let source = match dv.render_plan.query_source(sources, get(at.model, "lookups")) {
+        .Some(found) => found.clone(),
+        .None => {
+            facts = visual_facts(at, read, group_by, group_by.len() < chosen.aliases.len(), mut budget)?
+            facts[0].clone()
+        }
+    }
+    let query = obj([
+        ("from_datasource", .Str(source.clone())), ("select", arr(select)), ("group_by", arr(group_by)), ("filters", arr(filters)),
+        ("sort_by", arr(chosen.sort_by)), ("limit", limit), ("parameters", obj([])), ("selections", arr([])),
+    ])
+    if !facts.is_empty() { put(mut query, "facts", arr([std.json.Value.Str { value: fact.clone() } for fact in facts])) }
+    Compiled { roles: chosen.roles, query: dv.render_plan.initial_window(query, get(properties, "data_reduction")) }
+}

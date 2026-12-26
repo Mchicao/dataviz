@@ -1,0 +1,97 @@
+namespace dv.service_insight
+
+priv const AGENT_CONTEXT_BUDGET_BYTES: u64 = 24000
+
+priv fn context_reference(principal: dv.service_core.Principal, project_id: str, items: Vec<std.json.Value>) -> str {
+    let identity = list_value([text_value(principal.tenant_id), text_value(project_id), text_value(principal.id), list_value(items.clone())])
+    "documents:${text_sha256(python_json(identity, true, false))}"
+}
+
+pub fn document_context(principal: dv.service_core.Principal, project_id: str, query: str) -> std.json.Value
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let resource = dv.service_http.ResourceRef.project(principal, project_id)
+    let search = dv.service_http.Search { query: query.clone(), limit: 10, source_ids: .None, kinds: .None, include_context: false }
+    let payload = passages(principal, resource, search, true)?
+    let truncated = is_true_at(payload, "truncated")
+    let used: u64 = 0
+    let kept: Vec<std.json.Value> = []
+    for item in items_at(payload, "items") {
+        let entry = with_member(item, "text", member(item, "snippet"))
+        used += python_json(entry, false, false).len() + 2
+        if used > AGENT_CONTEXT_BUDGET_BYTES {
+            truncated = true
+            break
+        }
+        kept.push(entry)
+    }
+    let out = Record.new()
+    out.put("kind", text_value("enterprise_documents"))
+    out.put("reference", text_value(context_reference(principal, project_id, kept)))
+    out.put("evidence_available", flag_value(!kept.is_empty()))
+    out.put("payload", with_member(with_member(payload, "items", list_value(kept)), "truncated", flag_value(truncated)))
+    out.finish()
+}
+
+priv fn is_sound_envelope(context: std.json.Value, payload: std.json.Value, project_id: str) -> bool {
+    !project_id.is_empty() && is_text_at(context, "kind", "enterprise_documents") && is_text_at(payload, "project_id", project_id)
+        && is_text_at(payload, "schema_version", "2.0.0") && is_text_at(payload, "retrieval_version", "rag-v1")
+}
+
+priv fn item_reference(item: std.json.Value) -> Option<DocumentRef> {
+    let .Some(source_id) = text_at(item, "source_id") else { return .None }
+    let .Some(document_id) = text_at(item, "document_id") else { return .None }
+    .Some(DocumentRef { source_id, document_id })
+}
+
+priv fn is_absent(value: std.json.Value, key: str) -> bool { member(value, key).is_null() }
+
+priv fn is_current_item(item: std.json.Value, document: EnterpriseDocument, chunk: DocumentChunk) -> bool {
+    let meta = document.metadata()
+    for key in keys_of(meta) {
+        if !has(item, key) || !json_equal(member(item, key), member(meta, key)) { return false }
+    }
+    if !is_text_at(item, "id", document.id) || !is_text_at(item, "observed_at", document.observed_at.iso()) { return false }
+    let .Some(start) = exact_count(member(item, "char_start")) else { return false }
+    let .Some(end) = exact_count(member(item, "char_end")) else { return false }
+    if !is_text_at(item, "chunk_id", chunk.chunk_id) || !is_text_at(item, "chunk_checksum", chunk.content_checksum) { return false }
+    if start < chunk.start_char || end < start || end > chunk.end_char || end > document.text.char_count() { return false }
+    if end - start != std.num.min<u64>(DEFAULT_SNIPPET_CHARS, chunk.body.char_count()) { return false }
+    let expected = char_range(document.text, start, end)
+    is_text_at(item, "snippet", expected) && is_text_at(item, "text", expected) && is_absent(item, "context_before") && is_absent(item, "context_after")
+}
+
+priv fn exact_count(value: std.json.Value) -> Option<u64> { try count_from(value) }
+
+pub fn validate_document_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value)
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let resource = dv.service_http.ResourceRef.project(principal, project_id)
+    authorize_knowledge(principal, resource, .Read)?
+    let denied = dv.service_core.ServiceError.access_denied()
+    let payload = member(context, "payload")
+    if !payload.is_object() || !is_sound_envelope(context, payload, project_id) || !(member(payload, "items") is .List { .. }) { fail denied }
+    let items = items_at(payload, "items")
+    if items.len() > 10 || member(context, "evidence_available").as_bool() != .Some(!items.is_empty()) { fail denied }
+    let references: Vec<DocumentRef> = []
+    let counts = std.BTreeMap.new<str, u64>()
+    for item in items {
+        let reference = item_reference(item) ?? fail denied
+        let key = reference.key()
+        let count = counts.get_cloned(key) ?? 0
+        if count == 0 { references.push(reference) }
+        if count == 2 { fail denied }
+        let _ = counts.insert(key, count + 1)
+    }
+    let current = current_documents(principal, resource, references)?
+    let seen: Vec<str> = []
+    for item in items {
+        let reference = item_reference(item) ?? fail denied
+        let document = current.get_cloned(reference.key()) ?? fail denied
+        let chunks = document.chunks()?
+        let index = exact_count(member(item, "chunk_ix")) ?? fail denied
+        let mark = "${reference.key()}\0$index"
+        if index >= chunks.len() || seen.contains(mark) || !is_current_item(item, document, chunks[index]) { fail denied }
+        seen.push(mark)
+    }
+    if !is_text_at(context, "reference", context_reference(principal, project_id, items)) { fail denied }
+    authorize_knowledge(principal, resource, .Read)?
+}

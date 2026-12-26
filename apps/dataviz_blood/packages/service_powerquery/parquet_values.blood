@@ -1,0 +1,115 @@
+namespace dv.service_powerquery
+
+priv const SECONDS_PER_DAY: i64 = 86400
+priv const NANOS_PER_TICK: i64 = 1000000000
+
+@derive(Copy, Eq, Show)
+enum ColumnKind { Missing, Int64, Float64, Boolean, Date, Timestamp, TimestampUtc, Text }
+
+priv enum Cell {
+    Missing
+    Whole { value: i64 }
+    Real { value: f64 }
+    Flag { value: bool }
+    Text { value: str }
+}
+
+fn ColumnKind.data_type(kind: ColumnKind) -> str {
+    match kind {
+        .Missing => "null",
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Boolean => "boolean",
+        .Date => "date",
+        .Timestamp => "timestamp",
+        .TimestampUtc => "timestamptz(UTC)",
+        .Text => "string",
+    }
+}
+
+priv fn internal(detail: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(detail) }
+
+priv fn infer_kind(rows: Vec<Vec<Scalar>>, column: u64) -> ColumnKind {
+    let found: ColumnKind = .Missing
+    for row in rows {
+        let next: ColumnKind = match row[column] {
+            .Null => continue,
+            .Int { .. } => .Int64,
+            .Float { .. } => .Float64,
+            .Bool { .. } => .Boolean,
+            .Text { .. } => .Text,
+            .Date { .. } => .Date,
+            .DateTime { .. } => .Timestamp,
+            .DateTimeZone { .. } => .TimestampUtc,
+        }
+        if found == .Missing || found == next {
+            found = next
+        } else if (found == .Int64 || found == .Float64) && (next == .Int64 || next == .Float64) {
+            found = .Float64
+        } else {
+            return .Text
+        }
+    }
+    found
+}
+
+priv fn column_kind(table: BoundTable, column: u64) -> ColumnKind {
+    match table.types[column] {
+        "any" => infer_kind(table.rows, column),
+        "null" => .Missing,
+        "int64" => .Int64,
+        "number" => .Float64,
+        "logical" => .Boolean,
+        "date" => .Date,
+        "datetime" => .Timestamp,
+        "datetimezone" => .TimestampUtc,
+        _ => .Text,
+    }
+}
+
+priv fn epoch_nanos(at: dv.dax_parser.timestamps.Timestamp) -> i64 fails { dv.service_core.ServiceError } {
+    let days = std.i64.checked_mul(at.day, SECONDS_PER_DAY) catch { _ => fail internal("timestamp out of nanosecond range") }
+    let seconds = std.i64.checked_add(days, at.second) catch { _ => fail internal("timestamp out of nanosecond range") }
+    let nanos = std.i64.checked_mul(seconds, NANOS_PER_TICK) catch { _ => fail internal("timestamp out of nanosecond range") }
+    std.i64.checked_add(nanos, at.nanos.to_i64()) catch { _ => fail internal("timestamp out of nanosecond range") }
+}
+
+priv fn cell_of(kind: ColumnKind, scalar: Scalar) -> Cell fails { dv.service_core.ServiceError } {
+    if scalar is .Null || kind == .Missing { return .Missing }
+    if kind == .Text { return .Text { value: cell_text(scalar) } }
+    match scalar {
+        .Int { value } => {
+            if kind == .Int64 { return .Whole { value } }
+            if kind == .Float64 { return .Real { value: value.to_f64() } }
+        }
+        .Float { value } => {
+            if kind == .Float64 { return .Real { value } }
+            if kind == .Int64 && std.f64.is_finite(value) && std.f64.fract(value) == 0.0 { return .Whole { value: value.to_i64() } }
+        }
+        .Bool { value } => { if kind == .Boolean { return .Flag { value } } }
+        .Date { day } => {
+            if kind == .Date { return .Whole { value: day } }
+            if kind == .Timestamp { return .Whole { value: epoch_nanos(midnight(day))? } }
+        }
+        .DateTime { at } => {
+            if kind == .Date { return .Whole { value: at.day } }
+            if kind == .Timestamp { return .Whole { value: epoch_nanos(at)? } }
+        }
+        .DateTimeZone { at } => { if kind == .Timestamp || kind == .TimestampUtc { return .Whole { value: epoch_nanos(at)? } } }
+        _ => (),
+    }
+    fail internal("unexpected scalar in a ${kind.data_type()} column")
+}
+
+priv fn cell_text(scalar: Scalar) -> str {
+    match scalar {
+        .Null => "",
+        .Text { value } => value.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => "$value",
+        .Float { value } => dv.pycompat.float_repr(value),
+        .Date { day } => day_text(day),
+        .DateTime { at } => moment_text(at),
+        .DateTimeZone { at } => zoned_text(at),
+    }
+}

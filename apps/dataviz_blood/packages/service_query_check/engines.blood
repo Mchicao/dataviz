@@ -1,0 +1,151 @@
+namespace dv.service_query_check
+
+priv const ENDLESS: str = "SELECT sum(a.range * b.range) FROM range(10000000) a, range(1000000) b"
+
+priv fn soon(ms: u64) -> u64 { std.perf.now_ns() + ms * 1000000 }
+
+priv fn session_steps(connection: dv.duckdb.Connection, allowed: str) needs { Report, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    dv.service_query.lock_queries(connection, [allowed.clone()])?
+    for sql in [
+        "SELECT * FROM read_csv('/etc/passwd')", "SELECT * FROM read_text('/etc/hostname')", "SELECT * FROM glob('/etc/*')",
+        "COPY (SELECT 1) TO '$allowed.copy'", "ATTACH '/tmp/other.db' AS other", "INSTALL httpfs", "LOAD httpfs", "SET enable_external_access=true",
+        "SET lock_configuration=false", "SET threads=64", "SET memory_limit='64GB'", "SET allowed_paths=['/etc/passwd']", "SET allowed_configs=['threads']",
+        "SET temp_directory='/tmp'", "RESET memory_limit"] {
+        expect("locked session refuses $sql", (try dv.service_query.run_sql(connection, sql)).is_err())
+    }
+    dv.service_query.run_sql(connection, "SELECT * FROM read_parquet('$allowed')")?
+    let start = std.perf.now_ns()
+    dv.service_query.limit_time(connection, soon(300))?
+    expect_error("a running statement stops at the deadline", try dv.service_query.run_sql(connection, ENDLESS), 504, "QUERY_DEADLINE_EXCEEDED", "")
+    let spent = (std.perf.now_ns() - start) / 1000000
+    Report.check("the deadline is prompt", spent >= 290 && spent < 3000, "took $spent ms")
+    expect_error("no statement starts after the deadline", try dv.service_query.limit_time(connection, std.perf.now_ns()), 504, "QUERY_DEADLINE_EXCEEDED", "")
+    dv.service_query.limit_time(connection, soon(20000))?
+    dv.service_query.run_sql(connection, "SELECT 1")?
+    expect_error("the memory limit holds", try dv.service_query.run_sql(connection, "SELECT count(*) FROM (SELECT range, repeat('x', 200) || range AS t FROM range(5000000) ORDER BY t)"), 413, "QUERY_INPUT_TOO_LARGE", "DuckDB memory limit exceeded")
+}
+
+priv fn leave_after(ms: u64) needs { std.tasks.Tasks, dv.service_core.Callers } {
+    let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+    dv.service_core.Callers.leave(1, false)
+}
+
+priv fn abandoned_reads(root: str) needs { Report, dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let connection = dv.service_query.open_configured(limits(10), root)?
+    let start = std.perf.now_ns()
+    let cut = provide { dv.service_core.Callers.Seated } {
+        let _ = dv.service_core.Callers.arrive(1)
+        scope {
+            let leaver = fork { leave_after(200) }
+            let outcome = dv.service_query.until_deadline(connection, soon(60000)) { try dv.service_query.run_sql(connection, ENDLESS) }
+            leaver.join_ok()
+            outcome
+        }
+    }
+    let spent = (std.perf.now_ns() - start) / 1000000
+    dv.duckdb.Connection.close(move connection)
+    Report.check("a read stops when its caller leaves", cut.is_err() && spent >= 200 && spent < 3000, "took $spent ms")
+}
+
+priv fn interrupted_reads(root: str) needs { Report, dv.duckdb.Sys, std.tasks.Tasks, dv.service_core.Callers } fails { dv.service_core.ServiceError } {
+    let connection = dv.service_query.open_configured(limits(10), root)?
+    let start = std.perf.now_ns()
+    let cut = dv.service_query.until_deadline(connection, soon(300)) { try dv.service_query.run_sql(connection, ENDLESS) }
+    let spent = (std.perf.now_ns() - start) / 1000000
+    let early = dv.service_query.until_deadline(connection, soon(60000)) { try dv.service_query.run_sql(connection, "SELECT 1") }
+    let total = (std.perf.now_ns() - start) / 1000000
+    let after = try dv.service_query.run_sql(connection, "SELECT count(*) FROM range(1000000)")
+    dv.duckdb.Connection.close(move connection)
+    expect_error("the handle stops a read without an engine time limit", cut, 504, "QUERY_DEADLINE_EXCEEDED", "")
+    Report.check("the handle stops it promptly", spent >= 300 && spent < 3000, "took $spent ms")
+    expect("a read that ends early keeps its answer", early.is_ok())
+    Report.check("a finished read does not wait for its deadline", total < 10000, "took $total ms")
+    expect("no interrupt reaches the next read", after.is_ok())
+}
+
+priv fn locked_session(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let path = "$root/locked.parquet"
+    let _ = dv.service_query.ObjectBackend.download_to(snap.manifest.files[0].reference, path, snap.manifest.files[0].bytes)?
+    let l = limits(10)
+    l.memory_limit = "32MiB"
+    l.max_spill_bytes = 1048576
+    let connection = dv.service_query.open_configured(l, root)?
+    let outcome = try session_steps(connection, path)
+    dv.duckdb.Connection.close(move connection)
+    outcome?
+}
+
+priv fn turns(root: str) needs { Report, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let l = limits(10)
+    l.max_concurrent_queries = 2
+    l.max_tenant_queries = 1
+    provide { dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(l, "$root/turns") } {
+        let _ = dv.service_query.QueryEngine.enter("a", soon(1000))?
+        expect_error("one tenant cannot pass its share", try dv.service_query.QueryEngine.enter("a", soon(50)), 504, "QUERY_DEADLINE_EXCEEDED", "")
+        let _ = dv.service_query.QueryEngine.enter("b", soon(1000))?
+        expect_error("the engine is full", try dv.service_query.QueryEngine.enter("c", soon(50)), 504, "QUERY_DEADLINE_EXCEEDED", "")
+        dv.service_query.QueryEngine.leave("a")
+        expect("a freed turn is used", (try dv.service_query.QueryEngine.enter("a", soon(1000))).is_ok())
+        dv.service_query.QueryEngine.leave("a")
+        dv.service_query.QueryEngine.leave("b")
+        dv.service_query.QueryEngine.close()
+        expect_error("a closed engine refuses", try dv.service_query.QueryEngine.enter("a", soon(60000)), 504, "QUERY_DEADLINE_EXCEEDED", "")
+    }
+}
+
+priv fn request_deadline(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(SECURITY, [stored(root, "fact", FACT)?])
+    let l = limits(10)
+    l.deadline_ns = 1
+    provide { Tally.Memory } {
+        expect_error("an expired request", try ask_all(root, l, 1, c, [totals()?], .Some(person("u"))), 504, "QUERY_DEADLINE_EXCEEDED", "")
+        expect("an expired request returns its lease", Tally.count("lease") == Tally.count("release"))
+    }
+}
+
+priv fn reused_sessions(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(SECURITY, [stored(root, "fact", FACT)?])
+    let o = options(root)
+    let config = dv.service_query.QueryConfig { storage: .Some(o.clone()), max_query_rows: 1 }
+    let wanted = "[{'k':'a','total':5},{'k':'b','total':5}]"
+    let q = totals()?
+    q.sort_by = [dv.service_query.SortKey { expression: dv.service_query.Expression.field("k"), direction: "asc" }]
+    provide { Tally.Memory } {
+        provide { std.Log.Null, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(limits(10), "$root/reused"), dv.service_query.QueryReads.Canned(c) } {
+            for step in 0..4 {
+                if step == 2 { dv.service_query.QueryEngine.evict_tenant("tenant") }
+                if step == 3 { dv.service_query.evict_snapshots(o, "tenant")? }
+                expect_rows("session step $step", try dv.service_query.execute_query(config, "tenant", "v1", q, .Some(person("u")), .None), wanted)
+            }
+            expect_rows("another person on a reused session", try dv.service_query.execute_query(config, "tenant", "v1", q, .Some(person("v")), .None), "[{'k':'b','total':600}]")
+        }
+    }
+}
+
+priv fn input_budgets(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let snap = stored(root, "fact", FACT)?
+    let shadow = "{'entities':[{'name':'fact','fields':[{'name':'k'},{'name':'owner'},{'name':'amount','expression':${bin("add", col("owner"), lit("1"))}}]}]}"
+    let q = totals()?
+    expect_error("the row engine has a row budget", try ask(root, 10, 4, canned(shadow, [snap.clone()]), q), 413, "QUERY_INPUT_TOO_LARGE", "Dataset 'fact' exceeds the max_query_rows cap (4).")
+    let o = options(root)
+    o.max_snapshot_bytes = 64
+    let config = dv.service_query.QueryConfig { storage: .Some(o), max_query_rows: 10 }
+    provide { Tally.Memory } {
+        provide { std.Log.Null, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(limits(10), "$root/bytes"), dv.service_query.QueryReads.Canned(canned(SECURITY, [snap])) } {
+            expect("a snapshot over the byte budget", (try dv.service_query.execute_query(config, "tenant", "v1", q, .Some(person("u")), .None)).is_err())
+        }
+    }
+    let blank = try dv.service_query.check_engine(limits(10), "  ")
+    expect_error("a work directory is required", blank, 400, "BAD_REQUEST", "DuckDB work directory is required")
+}
+
+pub fn engine_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    guard("locked_session", try locked_session(root))
+    guard("interrupted_reads", provide { dv.service_core.Callers.Present } { try interrupted_reads(root) })
+    guard("abandoned_reads", try abandoned_reads(root))
+    guard("turns", try turns(root))
+    guard("request_deadline", try request_deadline(root))
+    guard("reused_sessions", try reused_sessions(root))
+    guard("input_budgets", try input_budgets(root))
+}

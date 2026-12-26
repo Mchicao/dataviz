@@ -1,6 +1,8 @@
 import type { Document } from './types';
 import { upgradeDocumentContracts, validateDocument } from './versioning';
 
+export const AUTHORING_STORAGE_KEY = 'dataviz.authoring.project.v1';
+
 export function loadDraft(storage: Storage, key: string): Document | null {
   let raw: string | null;
   try {

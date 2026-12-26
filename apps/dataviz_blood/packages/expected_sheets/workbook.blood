@@ -1,0 +1,132 @@
+namespace dv.expected_sheets
+
+priv const MAX_XML_BYTES: u64 = 16777216
+priv const MAX_XML_DEPTH: u64 = 256
+priv const MAX_XML_NODES: u64 = 250000
+
+pub struct Refused {
+    pub reason: str
+}
+
+priv fn refused(reason: str) -> Refused { Refused { reason: reason.clone() } }
+
+priv fn is_hidden(doc: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    std.text.eq_ignore_ascii_case(dv.tableau_parser.trim(doc.attr_or(node, "hidden", "")), "true")
+}
+
+priv fn check_size(doc: dv.tableau_parser.xml.Document) fails { Refused } {
+    if doc.len() > MAX_XML_NODES { fail refused("xml_budget") }
+    let depths: Vec<u64> = [1]
+    for node in 1..doc.len() {
+        let depth = 1 + if doc.parent(node) is .Some(parent) { depths[parent] } else { 0 }
+        if depth > MAX_XML_DEPTH && doc.is_element(node) { fail refused("xml_budget") }
+        depths.push(depth)
+    }
+}
+
+priv fn elements(doc: dv.tableau_parser.xml.Document, from: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for node in from..doc.subtree_end(from) {
+        if doc.is_element(node) && doc.has_local_name(node, name) { out.push(node) }
+    }
+    out
+}
+
+priv struct Windows {
+    order: std.BTreeMap<str, u64>
+    dashboards: std.BTreeMap<str, ()>
+    worksheets: std.BTreeMap<str, ()>
+}
+
+priv fn read_windows(doc: dv.tableau_parser.xml.Document) -> Windows {
+    let out = Windows {
+        order: std.BTreeMap.new<str, u64>(),
+        dashboards: std.BTreeMap.new<str, ()>(),
+        worksheets: std.BTreeMap.new<str, ()>(),
+    }
+    let index: u64 = 0
+    for window in elements(doc, 0, "window") {
+        let class = std.text.ascii_lower_str(dv.tableau_parser.trim(doc.attr_or(window, "class", "")))
+        let name = doc.attr_or(window, "name", "").to_owned()
+        if !name.is_empty() {
+            if class == "dashboard" { out.order.insert(name.clone(), index) }
+            if is_hidden(doc, window) {
+                if class == "dashboard" {
+                    out.dashboards.insert(name.clone(), ())
+                } else if class.is_empty() || class == "worksheet" {
+                    out.worksheets.insert(name.clone(), ())
+                }
+            }
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn is_sheet_zone(doc: dv.tableau_parser.xml.Document, zone: u64) -> bool {
+    let newer = doc.attr_or(zone, "type-v2", "")
+    if newer == "filter" || newer == "paramctrl" || newer == "legend" || newer == "title" { return false }
+    let older = doc.attr_or(zone, "type", "")
+    older.is_empty() || older == "worksheet"
+}
+
+priv fn zones_of(doc: dv.tableau_parser.xml.Document, dashboard: u64) -> Option<u64> {
+    for child in doc.child_elements(dashboard) {
+        if doc.has_local_name(child, "zones") { return .Some(child) }
+    }
+    .None
+}
+
+priv struct Dashboard {
+    name: str
+    order: u64
+}
+
+pub fn expected_sheets(text: str) -> Vec<str> fails { Refused } {
+    if text.len() > MAX_XML_BYTES { fail refused("xml_budget") }
+    let folded = std.text.ascii_lower_str(text)
+    if folded.contains("<!doctype") || folded.contains("<!entity") { fail refused("xml_dtd_forbidden") }
+    let options = dv.tableau_parser.xml.Options {}
+    let doc = dv.tableau_parser.xml.parse(text, options) catch {
+        dv.tableau_parser.xml.XmlError { .. } => fail refused("invalid_xml")
+    }
+    if !doc.has_local_name(doc.root_element(), "workbook") { fail refused("not_workbook") }
+    check_size(doc)?
+    let worksheets = elements(doc, 0, "worksheet")
+    let known = std.BTreeMap.new<str, ()>()
+    for node in worksheets { known.insert(doc.attr_or(node, "name", "").to_owned(), ()) }
+    let windows = read_windows(doc)
+    let used = std.BTreeMap.new<str, ()>()
+    let dashboards: Vec<Dashboard> = []
+    for node in elements(doc, 0, "dashboard") {
+        let .Some(zones) = zones_of(doc, node) else { continue }
+        for zone in elements(doc, zones, "zone") {
+            let name = doc.attr_or(zone, "name", "").to_owned()
+            if !name.is_empty() && known.contains(name) && is_sheet_zone(doc, zone) { used.insert(move name, ()) }
+        }
+        let name = doc.attr_or(node, "name", "").to_owned()
+        if name.is_empty() { name = "Dashboard Sin Nombre" }
+        if is_hidden(doc, node) || windows.dashboards.contains(name) { continue }
+        let order = windows.order.get_cloned(name) ?? windows.order.len()
+        dashboards.push(Dashboard { name: move name, order })
+    }
+    dashboards.sort_by { a, b => a.order.cmp(b.order) }
+    let seen = std.BTreeMap.new<str, ()>()
+    let out: Vec<str> = []
+    for dashboard in dashboards {
+        if seen.contains(dashboard.name) { continue }
+        seen.insert(dashboard.name.clone(), ())
+        out.push(dashboard.name.clone())
+    }
+    for node in worksheets {
+        let name = doc.attr_or(node, "name", "").to_owned()
+        if name.is_empty() || used.contains(name) || is_hidden(doc, node) || windows.worksheets.contains(name) { continue }
+        if name.starts_with("tooltip") || name.starts_with("Tooltip") || name.starts_with("TOOLTIP") || name.starts_with("__") {
+            continue
+        }
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), ())
+        out.push(move name)
+    }
+    out
+}

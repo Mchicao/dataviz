@@ -1,0 +1,185 @@
+namespace dv.fidelity_corpus
+
+priv const MAX_BYTES: u64 = 16777216
+priv const MAX_FILE_BYTES: u64 = 8388608
+priv const MAX_B64_BYTES: u64 = 12582912
+priv const MAX_NODES: u64 = 200000
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_STRING: u64 = 16384
+priv const MAX_FILES: u64 = 4096
+priv const MAX_ITEMS: u64 = 8192
+priv const PRECISE_NUMBER: str = "$$serde_json::private::Number"
+
+@derive(Copy)
+priv struct Place {
+    depth: u64
+    max_string: u64
+    in_files: bool
+    in_file_entry: bool
+}
+
+@derive(Copy)
+priv struct Reader {
+    pos: u64
+    nodes: u64
+}
+
+@derive(Copy, Eq)
+priv enum Refusal {
+    Syntax
+    Budget
+}
+
+priv fn plain_place(depth: u64) -> Place {
+    Place { depth, max_string: MAX_STRING, in_files: false, in_file_entry: false }
+}
+
+priv fn read_string(bytes: [u8], mut reader: Reader) -> str fails { Refusal } {
+    try { unescape(raw_string(bytes, mut reader.pos)?)? } catch { std.Malformed { .. } => fail .Syntax }
+}
+
+priv fn expect(bytes: [u8], mut reader: Reader, wanted: u8) fails { Refusal } {
+    skip_ws(bytes, mut reader.pos)
+    take(bytes, mut reader.pos, wanted) catch { std.Malformed { .. } => fail .Syntax }
+}
+
+priv fn next_is(bytes: [u8], mut reader: Reader, wanted: u8) -> bool {
+    skip_ws(bytes, mut reader.pos)
+    if reader.pos < bytes.len() && bytes[reader.pos] == wanted {
+        reader.pos += 1
+        return true
+    }
+    false
+}
+
+priv fn precise_number(text: str) -> std.json.Value fails { Refusal } {
+    let unsigned = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if text.starts_with("+") && (unsigned.starts_with("-") || unsigned.starts_with("+")) { fail .Syntax }
+    let whole: Option<i64> = try std.num.parse_i64(unsigned)
+    if whole is .Some(value) { return std.json.Value.from_i64(value) }
+    let large: Option<u64> = try std.num.parse_u64(unsigned)
+    if large is .Some(value) { return std.json.Value.from_u64(value) }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let allowed = std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E'
+        if !allowed { fail .Syntax }
+    }
+    let .Some(value) = dv.pycompat.parse_float(text) else { fail .Syntax }
+    if !std.f64.is_finite(value) { fail .Syntax }
+    std.json.Value.from_f64(value)
+}
+
+priv fn read_list(bytes: [u8], mut reader: Reader, depth: u64) -> std.json.Value fails { Refusal } {
+    if depth > MAX_DEPTH { fail .Budget }
+    let items = std.buf.new<std.json.Value>()
+    if next_is(bytes, mut reader, ']') { return .List { items } }
+    loop {
+        let value = read_value(bytes, mut reader, plain_place(depth))?
+        if items.len() >= MAX_ITEMS { fail .Budget }
+        items.push(move value)
+        if next_is(bytes, mut reader, ']') { return .List { items } }
+        expect(bytes, mut reader, ',')?
+    }
+}
+
+priv fn read_object(bytes: [u8], mut reader: Reader, place: Place) -> std.json.Value fails { Refusal } {
+    let depth = place.depth + 1
+    if depth > MAX_DEPTH { fail .Budget }
+    let cap = if place.in_files { MAX_FILES } else { MAX_ITEMS }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    let seen = std.BTreeMap.new<str, ()>()
+    if next_is(bytes, mut reader, '}') { return .Object { keys, values } }
+    loop {
+        skip_ws(bytes, mut reader.pos)
+        let key = read_string(bytes, mut reader)?
+        if key.len() > MAX_STRING || keys.len() >= cap { fail .Budget }
+        if key == PRECISE_NUMBER && keys.len() == 0 {
+            expect(bytes, mut reader, ':')?
+            skip_ws(bytes, mut reader.pos)
+            let number = precise_number(read_string(bytes, mut reader)?)?
+            expect(bytes, mut reader, '}')?
+            return number
+        }
+        if seen.contains(key) { fail .Syntax }
+        expect(bytes, mut reader, ':')?
+        let child = Place {
+            depth,
+            max_string: if place.in_file_entry && key == "raw_b64" { MAX_B64_BYTES } else { MAX_STRING },
+            in_files: place.depth == 0 && key == "files",
+            in_file_entry: place.in_files,
+        }
+        let value = read_value(bytes, mut reader, child)?
+        seen.insert(key.clone(), ())
+        keys.push(move key)
+        values.push(move value)
+        if next_is(bytes, mut reader, '}') { return .Object { keys, values } }
+        expect(bytes, mut reader, ',')?
+    }
+}
+
+priv fn read_word(bytes: [u8], mut reader: Reader, word: str) fails { Refusal } {
+    take_word(bytes, mut reader.pos, word) catch { std.Malformed { .. } => fail .Syntax }
+}
+
+priv fn read_value(bytes: [u8], mut reader: Reader, place: Place) -> std.json.Value fails { Refusal } {
+    skip_ws(bytes, mut reader.pos)
+    if reader.pos >= bytes.len() { fail .Syntax }
+    let c = bytes[reader.pos]
+    reader.nodes += 1
+    let over_budget = reader.nodes > MAX_NODES
+    if c == '{' || c == '[' {
+        if over_budget { fail .Budget }
+        reader.pos += 1
+        return if c == '{' { read_object(bytes, mut reader, place)? } else { read_list(bytes, mut reader, place.depth + 1)? }
+    }
+    let value: std.json.Value = .Null
+    if c == '"' {
+        let text = read_string(bytes, mut reader)?
+        if text.len() > place.max_string { fail .Budget }
+        value = .Str { value: text }
+    } else if c == 't' {
+        read_word(bytes, mut reader, "true")?
+        value = .Bool { value: true }
+    } else if c == 'f' {
+        read_word(bytes, mut reader, "false")?
+        value = .Bool { value: false }
+    } else if c == 'n' {
+        read_word(bytes, mut reader, "null")?
+    } else {
+        value = try { number_value(raw_number(bytes, mut reader.pos)?)? } catch { std.Malformed { .. } => fail .Syntax }
+    }
+    if over_budget { fail .Budget }
+    value
+}
+
+priv fn read_document(bytes: [u8]) -> std.json.Value fails { Refusal } {
+    let reader = Reader { pos: 0, nodes: 0 }
+    let value = read_value(bytes, mut reader, plain_place(0))?
+    skip_ws(bytes, mut reader.pos)
+    if reader.pos != bytes.len() { fail .Syntax }
+    value
+}
+
+priv fn parse_document(bytes: [u8], syntax: Failure) -> std.json.Value fails { Failure } {
+    match preflight(bytes, MAX_BYTES, MAX_DEPTH, MAX_NODES) {
+        .Accepted => {}
+        .TooLarge | .TooComplex => fail .Bounds,
+        .BadNesting | .Unbalanced => fail syntax.clone(),
+    }
+    read_document(bytes) catch {
+        Refusal.Budget => fail .Bounds,
+        Refusal.Syntax => fail syntax.clone(),
+    }
+}
+
+priv fn parse_request(input: [u8]) -> std.json.Value fails { Failure } {
+    parse_document(input, .Internal)?
+}
+
+priv fn parse_artifact(bytes: [u8], message: str) -> std.json.Value fails { Failure } {
+    if bytes.len() == 0 { fail invalid(message) }
+    let readable = std.bytes.is_valid_utf8(bytes)
+    if !readable && preflight(bytes, MAX_BYTES, MAX_DEPTH, MAX_NODES) == Preflight.Accepted { fail invalid(message) }
+    parse_document(bytes, invalid(message))?
+}

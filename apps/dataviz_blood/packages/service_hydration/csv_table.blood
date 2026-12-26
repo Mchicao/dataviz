@@ -1,0 +1,141 @@
+namespace dv.service_hydration
+
+priv const MAX_POWER: i64 = 2147483647
+
+pub fn load_csv_table(name: str, path: str, max_rows: u64, datasource: Option<SourceNode>) -> TypedTable needs { std.sys.Fs } fails { PackagedDataError } {
+    let datatypes = column_datatypes(datasource)
+    let data = std.sys.Fs.read(path) catch {
+        problem => {
+            let step = if problem.kind is .IsDir { "read" } else { "open" }
+            fail packaged("Failed to $step CSV: ${io_text(problem)}")
+        }
+    }
+    let reader = CsvReader.new(data)
+    let first = reader.next(data) catch { PackagedDataError { message, .. } => fail packaged("Failed to read CSV headers: $message") }
+    let headers: Vec<str> = if first is .Some(row) { row.fields.clone() } else { [] }
+    let raw: Vec<Vec<Option<str>>> = []
+    for _ in headers { raw.push([]) }
+    let count: u64 = 0
+    while true {
+        let found = reader.next(data) catch { PackagedDataError { message, .. } => fail packaged("Failed to read CSV row: $message") }
+        let .Some(row) = found else { break }
+        if count >= max_rows { fail size_limit("Datasource '$name' exceeds the row limit") }
+        for i in 0..raw.len() { raw[i].push(if i < row.fields.len() { Option<str>.Some(row.fields[i].clone()) } else { Option<str>.None }) }
+        count += 1
+    }
+    let columns: Vec<ColumnData> = []
+    for i in 0..headers.len() {
+        columns.push(if datatypes.get_cloned(headers[i]) is .Some(datatype) { coerce_column(raw[i], datatype) } else { ColumnData.Utf8 { values: raw[i].clone() } })
+    }
+    TypedTable.new(headers, move columns, count)
+}
+
+priv fn column_datatypes(datasource: Option<SourceNode>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(node) = datasource else { return out }
+    for child in node.children {
+        if child.kind != NodeKind.Field { continue }
+        let datatype = dv.pycompat.lower(view_text(child.attributes, "datatype") ?? "")
+        let name = dv.pycompat.strip_brackets(child.name)
+        if !datatype.is_empty() && !out.contains(name) { out.insert(name, datatype) }
+    }
+    out
+}
+
+priv fn coerce_column(values: Vec<Option<str>>, datatype: str) -> ColumnData {
+    match datatype {
+        "real" | "float" | "decimal" => {
+            let out: Vec<Option<f64>> = []
+            for value in values {
+                let text = dv.pycompat.strip(value ?? "")
+                let parsed: Option<f64> = if text.is_empty() { .None } else { dv.pycompat.parse_float(text) }
+                if !text.is_empty() && parsed.is_none() { return stripped_texts(values) }
+                out.push(parsed)
+            }
+            .Float64 { values: out }
+        }
+        "integer" | "int" | "long" => {
+            let out: Vec<Option<i64>> = []
+            for value in values {
+                let text = dv.pycompat.strip(value ?? "")
+                let parsed: Option<i64> = if text.is_empty() { .None } else { parse_integral(text) }
+                if !text.is_empty() && parsed.is_none() { return stripped_texts(values) }
+                out.push(parsed)
+            }
+            .Int64 { values: out }
+        }
+        "boolean" => {
+            let out: Vec<Option<bool>> = []
+            for value in values {
+                let text = dv.pycompat.lower(dv.pycompat.strip(value ?? ""))
+                out.push(if text.is_empty() { Option<bool>.None } else { Option<bool>.Some(text == "true" || text == "1" || text == "yes") })
+            }
+            .Bool { values: out }
+        }
+        _ => stripped_texts(values)
+    }
+}
+
+priv fn stripped_texts(values: Vec<Option<str>>) -> ColumnData {
+    let out: Vec<Option<str>> = []
+    for value in values {
+        out.push(if dv.pycompat.strip(value ?? "").is_empty() { Option<str>.None } else { value.clone() })
+    }
+    .Utf8 { values: out }
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn parse_power(text: str) -> Option<i64> {
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let value = parsed?
+    if value > MAX_POWER || value < -MAX_POWER - 1 { .None } else { .Some(value) }
+}
+
+priv fn parse_integral(text: str) -> Option<i64> {
+    let direct: Option<i64> = try std.num.parse_i64(text)
+    if direct.is_some() { return direct }
+    let trimmed = std.text.trim(text)
+    if trimmed.is_empty() { return .None }
+    let negative = trimmed.starts_with("-")
+    let signs: u64 = if negative || trimmed.starts_with("+") { 1 } else { 0 }
+    let rest = trimmed[signs..].clone()
+    let mantissa = rest.clone()
+    let power: i64 = 0
+    for i in 0..rest.len() {
+        if rest.byte(i) == 'e' || rest.byte(i) == 'E' {
+            mantissa = rest[0..i].clone()
+            power = parse_power(rest[i + 1..])?
+            break
+        }
+    }
+    let whole = mantissa.clone()
+    let fraction = ""
+    let point: Option<u64> = try mantissa.find(".")
+    if point is .Some(at) {
+        whole = mantissa[0..at].clone()
+        fraction = mantissa[at + 1..].clone()
+    }
+    if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) { return .None }
+    let digits = "$whole$fraction"
+    let scale = fraction.len().to_i64() - power
+    if scale > 0 {
+        let cut = scale.to_u64()
+        let kept = if cut >= digits.len() { 0 } else { digits.len() - cut }
+        for i in kept..digits.len() { if digits.byte(i) != '0' { return .None } }
+        if cut >= digits.len() { return .Some(0) }
+        digits = digits[0..kept].clone()
+    } else if scale < 0 {
+        if scale < -32 { return .None }
+        digits.push(std.text.repeat("0", (-scale).to_u64()))
+    }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return .Some(0) }
+    let canonical = digits[start..].clone()
+    let result: Option<i64> = try std.num.parse_i64(if negative { "-$canonical" } else { canonical })
+    result
+}

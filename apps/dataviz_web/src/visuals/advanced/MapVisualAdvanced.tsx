@@ -1,4 +1,5 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import './map.css';
 import { MapViewStateContext } from './mapViewState';
 import type { InterpretedRole, InterpretedVisual, Row, Scalar } from '../../runtime/types';
 import type { VisualProps } from '../base/types';
@@ -11,7 +12,10 @@ import type {
   UnresolvedMapRegion,
 } from './types';
 import { displayTitle } from '../base/title';
-import { columnForRef, formatScalar } from '../base/data';
+import { formatAxis, roleLabel } from '../base/chartPrimitives';
+import { addition, sumNote } from '../base/RowTotals';
+import { columnForRef, formatScalar, roleFormat } from '../base/data';
+import { measureShade } from '../base/measureColor';
 import { TableVisual } from '../base/TableVisual';
 import {
   inferGeographicScope,
@@ -19,9 +23,9 @@ import {
   resolveGeographicLocation,
 } from './geography';
 import type { GeographicPolygonAtlas } from './geography';
+import { tr } from '../../uiText';
 
 export { MapViewStateContext } from './mapViewState';
-export type { MapViewStateContextValue } from './mapViewState';
 
 export interface MapCapabilityOptions {
   tileServerConfigured?: boolean;
@@ -37,12 +41,13 @@ export interface MapCluster {
   readonly bounds: readonly [number, number, number, number];
 }
 
-export interface MapRegionAggregate {
+interface MapRegionAggregate {
   readonly regionId: string;
   readonly canonicalName: string;
   readonly locationNames: readonly string[];
   readonly primaryLocationName: string;
   readonly value: number | null;
+  readonly colorValue: number | null;
   readonly count: number;
   readonly fieldRef?: string;
 }
@@ -50,6 +55,8 @@ export interface MapRegionAggregate {
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 16;
 const DEFAULT_CLUSTER_THRESHOLD = 12;
+const CELLS_ACROSS = 30;
+const TOUCHING = 0.9;
 const COLLAPSED_LOCATION_LIMIT = 4;
 const CHOROPLETH_SCALE = ['#d2e7f7', '#94c5ea', '#4a98d4', '#1d6cb0', '#0b4478'] as const;
 
@@ -70,14 +77,25 @@ function isLongitudeRole(name: string, role: InterpretedRole): boolean {
 function locationRoleScore([name, role]: [string, InterpretedRole]): number {
   const key = name.toLowerCase();
   const ref = role.ref.toLowerCase();
+  if (ref.startsWith('measure:') || key.startsWith('tooltip')) {return 0;}
   if (key === 'location' || ref.endsWith('.location')) {return 100;}
   if (ref.includes('state') || ref.includes('province') || ref.includes('estado')) {return 90;}
   if (ref.includes('city') || ref.includes('ciudad')) {return 85;}
   if (key === 'label') {return 75;}
   if (key === 'detail') {return 65;}
   if (ref.includes('country') || ref.includes('region') || ref.includes('pais')) {return 55;}
-  if (key === 'x_axis') {return 40;}
+  if (['category', 'x_axis'].includes(key)) {return 40;}
   return 0;
+}
+
+function mapValueRole(visual: InterpretedVisual): InterpretedRole | undefined {
+  const { size, value, color, y_axis: yAxis } = visual.roles;
+  return size ?? value ?? color ?? (yAxis?.ref.startsWith('measure:') ? yAxis : undefined);
+}
+
+function mapColorRole(visual: InterpretedVisual): InterpretedRole | undefined {
+  const { color } = visual.roles;
+  return color?.ref.startsWith('measure:') && color !== mapValueRole(visual) ? color : undefined;
 }
 
 function numericCoordinate(value: Scalar): { present: boolean; value: number | null } {
@@ -117,7 +135,7 @@ function resolvePoint(
         longitude: null,
         locationName,
         resolution: 'unresolved',
-        unresolvedDetail: `Coordenadas fuera de rango (${String(rawLat)}, ${String(rawLon)}).`,
+        unresolvedDetail: tr(`Coordenadas fuera de rango (${String(rawLat)}, ${String(rawLon)}).`, `Coordinates out of range (${String(rawLat)}, ${String(rawLon)}).`),
         unresolvedReason: 'invalid_coordinates',
         value,
       };
@@ -173,7 +191,7 @@ function pointsFromRows(rows: Row[]): MapDataPoint[] {
     : undefined;
   const inferredScope = inferGeographicScope(names, sampleField);
   return rows.map((row, index) => {
-    const locationName = names[index] || `Location ${index + 1}`;
+    const locationName = names[index] || tr(`Ubicación ${index + 1}`, `Location ${index + 1}`);
     const matchedKey = Object.keys(row).find((key) => String(row[key] ?? '') === locationName) ?? sampleField;
     return resolvePoint(
       locationName,
@@ -191,7 +209,9 @@ function pointsFromColumns(
   longitudeRole: InterpretedRole | undefined,
   locationRole: InterpretedRole | undefined,
   valueRole: InterpretedRole | undefined,
+  colorRole: InterpretedRole | undefined,
 ): MapDataPoint[] {
+  const colors = colorRole ? columnForRef(colorRole.ref, colorRole.data) : [];
   const latitudes = latitudeRole ? columnForRef(latitudeRole.ref, latitudeRole.data) : [];
   const longitudes = longitudeRole ? columnForRef(longitudeRole.ref, longitudeRole.data) : [];
   const locations = locationRole ? columnForRef(locationRole.ref, locationRole.data) : [];
@@ -200,15 +220,17 @@ function pointsFromColumns(
   const locationStrings = Array.from({ length: count }, (_, index) => String(locations[index] ?? ''));
   const inferredScope = inferGeographicScope(locationStrings, locationRole?.ref);
   return Array.from({ length: count }, (_, index) => {
-    const locationName = locationStrings[index] || `Location ${index + 1}`;
-    return resolvePoint(
+    const locationName = locationStrings[index] || tr(`Ubicación ${index + 1}`, `Location ${index + 1}`);
+    const point = resolvePoint(
       locationName,
       latitudes[index] ?? null,
       longitudes[index] ?? null,
-      locationRole?.ref,
+      locationStrings[index] ? locationRole?.ref : undefined,
       inferredScope,
       values[index] ?? null,
     );
+    const color = colors[index];
+    return typeof color === 'number' && Number.isFinite(color) ? { ...point, colorValue: color } : point;
   });
 }
 
@@ -221,24 +243,22 @@ export function detectMapCapability(
   const entries = Object.entries(visual.roles);
   const latitudeRole = entries.find(([name, role]) => name === 'row' || isLatitudeRole(name, role));
   const longitudeRole = entries.find(([name, role]) => name === 'column' || isLongitudeRole(name, role));
-  const locationRole = [...entries]
+  const locationRole = entries.filter((entry) => entry !== latitudeRole && entry !== longitudeRole)
     .sort((left, right) => locationRoleScore(right) - locationRoleScore(left))
     .find((entry) => locationRoleScore(entry) > 0);
-  const valueRole = entries.find(([name, role]) => (
-    role.ref.startsWith('measure:') || ['value', 'size', 'color'].includes(name)
-  ));
+  const valueRole = mapValueRole(visual);
   const rowRole = entries.find(([, role]) => Array.isArray(role.data)
     && role.data.some((value) => typeof value === 'object' && value !== null && !Array.isArray(value)));
 
   const points = rowRole
     ? pointsFromRows(rowRole[1].data as Row[])
-    : pointsFromColumns(latitudeRole?.[1], longitudeRole?.[1], locationRole?.[1], valueRole?.[1]);
+    : pointsFromColumns(latitudeRole?.[1], longitudeRole?.[1], locationRole?.[1], valueRole, mapColorRole(visual));
   const validCoordCount = points.filter((point) => point.latitude !== null && point.longitude !== null).length;
   const resolvedPolygonCount = points.filter((point) => Boolean(point.regionId)).length;
   const unresolvedRegions: UnresolvedMapRegion[] = points
     .filter((point) => point.latitude === null || point.longitude === null)
     .map((point) => ({
-      detail: point.unresolvedDetail ?? `Sin coordenadas para ${point.locationName}.`,
+      detail: point.unresolvedDetail ?? tr(`Sin coordenadas para ${point.locationName}.`, `No coordinates for ${point.locationName}.`),
       locationName: point.locationName,
       reason: point.unresolvedReason ?? 'unknown_region',
       value: point.value,
@@ -248,14 +268,11 @@ export function detectMapCapability(
   const hasLoc = Boolean(locationRole || points.length > 0);
 
   let status: MapCapabilityStatus = 'ready';
-  let message = 'Geocoded coordinates are available for a deterministic geographic plot.';
 
   if (!tileServerConfigured) {
     status = 'placeholder_unconfigured_tiles';
-    message = 'Map tile server is unconfigured or offline. Rendering fallback map placeholder.';
   } else if (!hasCoords) {
     status = 'placeholder_missing_coords';
-    message = 'Geocoded coordinates (latitude/longitude) are missing or incomplete. Rendering fallback map placeholder.';
   }
 
   return {
@@ -263,7 +280,6 @@ export function detectMapCapability(
     hasLocationName: hasLoc,
     hasRegionPolygons: resolvedPolygonCount > 0,
     hasTileServer: tileServerConfigured,
-    message,
     pointCount: points.length,
     points,
     resolvedPolygonCount,
@@ -278,7 +294,7 @@ export function clusterMapPoints(
   cellDegrees: number,
 ): MapCluster[] {
   const valid = points.filter((point) => point.latitude !== null && point.longitude !== null);
-  const size = Math.max(0.25, cellDegrees);
+  const size = Math.max(1e-6, cellDegrees);
   const buckets = new Map<string, MapDataPoint[]>();
 
   for (const point of valid) {
@@ -292,8 +308,16 @@ export function clusterMapPoints(
     buckets.set(key, list);
   }
 
+  const joined: { id: string; lat: number; lon: number; members: MapDataPoint[] }[] = [];
+  for (const [id, members] of [...buckets].sort(([, left], [, right]) => right.length - left.length)) {
+    const lon = members.reduce((sum, point) => sum + Number(point.longitude), 0) / members.length;
+    const lat = members.reduce((sum, point) => sum + Number(point.latitude), 0) / members.length;
+    const touching = joined.find((other) => Math.hypot(other.lon - lon, other.lat - lat) < size * TOUCHING);
+    if (touching) {touching.members.push(...members);} else {joined.push({ id, lat, lon, members });}
+  }
+
   const clusters: MapCluster[] = [];
-  for (const [id, members] of buckets.entries()) {
+  for (const { id, members } of joined) {
     let sumLat = 0;
     let sumLon = 0;
     let totalValue = 0;
@@ -329,9 +353,10 @@ export function clusterMapPoints(
   return clusters;
 }
 
-export function aggregateRegions(points: readonly MapDataPoint[]): MapRegionAggregate[] {
+function aggregateRegions(points: readonly MapDataPoint[], adds: boolean): MapRegionAggregate[] {
   const byRegion = new Map<string, {
     canonicalName: string;
+    colorTotal: number | null;
     count: number;
     fieldRef?: string;
     hasNumeric: boolean;
@@ -347,6 +372,7 @@ export function aggregateRegions(points: readonly MapDataPoint[]): MapRegionAggr
     if (existing) {
       existing.count += 1;
       existing.locationNames.add(point.locationName);
+      if (point.colorValue !== undefined) {existing.colorTotal = (existing.colorTotal ?? 0) + point.colorValue;}
       if (numeric !== null) {
         existing.hasNumeric = true;
         existing.total += numeric;
@@ -354,6 +380,7 @@ export function aggregateRegions(points: readonly MapDataPoint[]): MapRegionAggr
     } else {
       byRegion.set(point.regionId, {
         canonicalName: point.canonicalName ?? point.locationName,
+        colorTotal: point.colorValue ?? null,
         count: 1,
         fieldRef: point.fieldRef,
         hasNumeric: numeric !== null,
@@ -366,12 +393,13 @@ export function aggregateRegions(points: readonly MapDataPoint[]): MapRegionAggr
 
   return [...byRegion.entries()].map(([regionId, agg]) => ({
     canonicalName: agg.canonicalName,
+    colorValue: agg.colorTotal,
     count: agg.count,
     fieldRef: agg.fieldRef,
     locationNames: [...agg.locationNames],
     primaryLocationName: agg.primaryLocationName,
     regionId,
-    value: agg.hasNumeric ? agg.total : null,
+    value: agg.hasNumeric && (adds || agg.count === 1) ? agg.total : null,
   }));
 }
 
@@ -379,6 +407,19 @@ function colorForRatio(ratio: number): string {
   const clamped = clamp(ratio, 0, 1);
   const index = Math.min(CHOROPLETH_SCALE.length - 1, Math.floor(clamped * CHOROPLETH_SCALE.length));
   return CHOROPLETH_SCALE[index];
+}
+
+const OUTLYING_STATES: ReadonlySet<string> = new Set(['US-AK', 'US-HI']);
+const isOutlying = (point: MapDataPoint): boolean => OUTLYING_STATES.has(point.regionId ?? '');
+
+function isUnitedStates(points: readonly MapDataPoint[]): boolean {
+  const located = points.filter((point) => point.latitude !== null);
+  return located.length > 0 && located.every((point) => point.regionLevel === 'us_state');
+}
+
+function outlyingStates(points: readonly MapDataPoint[], atlas: GeographicPolygonAtlas | null): string[] {
+  if (!atlas || !isUnitedStates(points) || !points.some((point) => point.regionId && !isOutlying(point))) {return [];}
+  return [...new Set(points.filter(isOutlying).map((point) => point.regionId ?? ''))].filter((id) => atlas.regions[id]).sort();
 }
 
 function dataExtent(
@@ -417,8 +458,10 @@ function dataExtent(
   if (!found) {
     return { centerLat: 15, centerLon: 0, spanLat: 150, spanLon: 320 };
   }
-  const spanLon = Math.max(12, (east - west) * 1.18);
-  const spanLat = Math.max(8, (north - south) * 1.24);
+  const [marginLon, marginLat] = mode === 'polygons' && isUnitedStates(points) ? [1.02, 1.04] : [1.18, 1.24];
+  const scattered = east > west || north > south;
+  const spanLon = Math.max(scattered ? 0.05 : 12, (east - west) * marginLon);
+  const spanLat = Math.max(scattered ? 0.03 : 8, (north - south) * marginLat);
   return {
     centerLat: (south + north) / 2,
     centerLon: (west + east) / 2,
@@ -429,7 +472,7 @@ function dataExtent(
 
 function defaultModeFor(visual: InterpretedVisual, report: MapCapabilityReport): MapLayerMode {
   const hint = `${visual.title} ${visual.name}`.toLowerCase();
-  if (hint.includes('heat') || hint.includes('calor') || hint.includes('density')) {
+  if (visual.map_style === 'density' || hint.includes('heat') || hint.includes('calor') || hint.includes('density')) {
     return 'heatmap';
   }
   if (report.hasRegionPolygons && report.points.every((point) => point.approximate !== false || Boolean(point.regionId))) {
@@ -440,10 +483,10 @@ function defaultModeFor(visual: InterpretedVisual, report: MapCapabilityReport):
 
 function unresolvedReasonLabel(reason: UnresolvedMapRegion['reason']): string {
   switch (reason) {
-    case 'ambiguous': {return 'Ambigua';}
-    case 'unsupported_granularity': {return 'Sin coordenadas (ciudad/CP)';}
-    case 'invalid_coordinates': {return 'Coordenadas inválidas';}
-    default: {return 'No reconocida';}
+    case 'ambiguous': {return tr('Ambigua', 'Ambiguous');}
+    case 'unsupported_granularity': {return tr('Sin coordenadas (ciudad/CP)', 'No coordinates (city/postal code)');}
+    case 'invalid_coordinates': {return tr('Coordenadas inválidas', 'Invalid coordinates');}
+    default: {return tr('No reconocida', 'Not recognized');}
   }
 }
 
@@ -461,6 +504,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
   initialAtlas,
   loadAtlas,
   onDataSelect,
+  selectedFieldRef,
   selectedValue,
   viewState,
   onViewStateChange,
@@ -479,6 +523,11 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
   const [showUnresolved, setShowUnresolved] = useState(false);
   const [missingOutline, setMissingOutline] = useState(false);
   const [mode, setMode] = useState<MapLayerMode>(() => effectiveViewState?.mode ?? defaultModeFor(visual, report));
+  const [mapStyle, setMapStyle] = useState(visual.map_style);
+  if (mapStyle !== visual.map_style) {
+    setMapStyle(visual.map_style);
+    setMode(defaultModeFor(visual, report));
+  }
   const [clustering, setClustering] = useState<boolean>(
     () => effectiveViewState?.clustering ?? report.validPointCount >= DEFAULT_CLUSTER_THRESHOLD,
   );
@@ -517,13 +566,14 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
   }, [effectiveViewState]);
 
   const effectiveMode: MapLayerMode = mode === 'polygons' && !report.hasRegionPolygons ? 'points' : mode;
+  const insets = useMemo(() => outlyingStates(report.points, atlas), [report.points, atlas]);
   const extent = useMemo(
-    () => dataExtent(report.points, atlas, effectiveMode),
-    [report.points, atlas, effectiveMode],
+    () => dataExtent(insets.length > 0 ? report.points.filter((point) => !isOutlying(point)) : report.points, atlas, effectiveMode),
+    [report.points, atlas, effectiveMode, insets],
   );
   const centerLon = hasCustomCenter ? panOffset.lon : extent.centerLon;
   const centerLat = hasCustomCenter ? panOffset.lat : extent.centerLat;
-  const baseScale = Math.max(0.08, extent.spanLon / 320, extent.spanLat / 150);
+  const baseScale = Math.max(extent.spanLon / 320, extent.spanLat / 150);
   const scale = baseScale / zoom;
   const viewWidth = 360 * scale;
   const viewHeight = 180 * scale;
@@ -577,7 +627,9 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
   ));
   const table = hasColumns && (showTable || !canPlot);
 
-  const regionAggregates = useMemo(() => aggregateRegions(report.points), [report.points]);
+  const valueRef = mapValueRole(visual)?.ref;
+  const adding = valueRef?.startsWith('measure:') ? addition(visual, valueRef) : 'yes';
+  const regionAggregates = useMemo(() => aggregateRegions(report.points, adding !== 'no'), [adding, report.points]);
   const regionStats = useMemo(() => {
     const numeric = regionAggregates
       .map((agg) => agg.value)
@@ -605,16 +657,30 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
 
   const clusters = useMemo(() => {
     if (effectiveMode !== 'points' || !clustering) {return [];}
-    const cellDegrees = Math.max(0.5, viewWidth / 14);
-    return clusterMapPoints(validPoints, cellDegrees);
-  }, [effectiveMode, clustering, validPoints, viewWidth]);
+    return clusterMapPoints(insets.length > 0 ? validPoints.filter((point) => !isOutlying(point)) : validPoints, viewWidth / CELLS_ACROSS);
+  }, [effectiveMode, clustering, insets, validPoints, viewWidth]);
 
-  const valueRef = useMemo(
-    () => Object.entries(visual.roles).find(([name, role]) => (
-      role.ref.startsWith('measure:') || ['value', 'size', 'color'].includes(name)
-    ))?.[1].ref,
-    [visual.roles],
-  );
+  const valueFormat = roleFormat(visual, valueRef) ?? undefined;
+  const colorRef = mapColorRole(visual)?.ref;
+  const colorFormat = visual.role_formats?.[colorRef ?? ''];
+  const regionColor = useMemo(() => {
+    if (!colorRef || (addition(visual, colorRef) === 'no' && regionAggregates.some((agg) => agg.count > 1))) {return null;}
+    const values = regionAggregates.flatMap((agg) => (agg.colorValue === null ? [] : [agg.colorValue]));
+    const min = Math.min(...values);
+    const max = Math.max(...values);
+    return values.length > 1 && max > min ? { max, min, ref: colorRef, ...measureShade(min, max) } : null;
+  }, [colorRef, regionAggregates, visual]);
+  const regionLegend = regionColor
+    ? {
+        bar: { background: `linear-gradient(90deg, ${[0, 0.25, 0.5, 0.75, 1].map((step) => regionColor.shade(regionColor.min + (regionColor.max - regionColor.min) * step)).join(', ')})` },
+        max: formatAxis(regionColor.max, regionColor.ref, colorFormat),
+        min: `${roleLabel(visual, regionColor.ref)}: ${formatAxis(regionColor.min, regionColor.ref, colorFormat)}`,
+      }
+    : {
+        bar: undefined,
+        max: formatScalar(regionStats.max, valueRef, valueFormat),
+        min: formatScalar(regionStats.min, valueRef, valueFormat),
+      };
 
   const polygonEntries = useMemo(() => {
     if (!atlas) {return { base: [] as { id: string; d: string }[], matched: [] as { agg: MapRegionAggregate; d: string }[] };}
@@ -634,19 +700,37 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
     return { base, matched };
   }, [atlas, regionAggregates]);
 
-  const handleSelectPoint = (point: MapDataPoint) => {
-    if (!onDataSelect || !point.fieldRef || !point.fieldRef.startsWith('field:')) {return;}
-    onDataSelect(visual, point.fieldRef, point.locationName);
+  const mapButtonProps = (activate: () => void) => ({
+    'data-map-interactive': 'true',
+    onClick: activate,
+    onKeyDown: (event: React.KeyboardEvent<SVGElement>) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat) {activate();}
+      }
+    },
+    role: 'button',
+    style: { cursor: 'pointer' },
+    tabIndex: 0,
+  });
+
+  const selectionProps = (fieldRef: string | undefined, value: string, pressed: boolean) => {
+    if (!onDataSelect || !fieldRef?.startsWith('field:')) {return {};}
+    return { ...mapButtonProps(() => onDataSelect(visual, fieldRef, value)), 'aria-pressed': pressed };
   };
 
-  const handleSelectRegion = (agg: MapRegionAggregate) => {
-    if (!onDataSelect || !agg.fieldRef || !agg.fieldRef.startsWith('field:')) {return;}
-    onDataSelect(visual, agg.fieldRef, agg.primaryLocationName);
+  const pointLabel = (point: MapDataPoint) => {
+    const coords = `${point.latitude}, ${point.longitude}`;
+    const value = point.value === null || point.value === undefined
+      ? '' : ` · ${formatScalar(point.value, valueRef, valueFormat)}`;
+    return `${point.locationName}: ${coords}${value}`;
   };
+  const isPointSelected = (point: MapDataPoint) => selectedFieldRef === point.fieldRef
+    && selectedValue === point.locationName;
 
   const handleZoomToCluster = (cluster: MapCluster) => {
     const [west, south, east, north] = cluster.bounds;
-    const span = Math.max(east - west, north - south, 0.5);
+    const span = Math.max(east - west, north - south, extent.spanLon / 100);
     const targetZoom = clamp(Math.max(zoom * 2, (extent.spanLon / span) * 0.6), MIN_ZOOM, MAX_ZOOM);
     applyZoom(targetZoom, { lat: cluster.latitude, lon: cluster.longitude });
   };
@@ -656,14 +740,14 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
       <div
         className="dataviz-map-placeholder"
         role="note"
-        aria-label={`${title} - Map Placeholder`}
+        aria-label={tr(`${title}: mapa no disponible`, `${title} - Map Placeholder`)}
       >
         <div className="dataviz-map-placeholder-header">
           <h4>{title}</h4>
           <span className="dataviz-map-status-badge">
             {report.status === 'placeholder_missing_coords'
-              ? `Mapa: ${report.pointCount} ubicaciones sin coordenadas`
-              : 'Mapa: servicio sin conexión'}
+              ? report.pointCount === 0 ? tr('Sin datos', 'No data') : tr(`Mapa: ${report.pointCount} ubicaciones sin coordenadas`, `Map: ${report.pointCount} locations without coordinates`)
+              : tr('Mapa: servicio sin conexión', 'Map: service offline')}
           </span>
         </div>
         {report.unresolvedRegions.length > 0 && (
@@ -672,7 +756,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
               .map((region) => `${region.locationName} (${unresolvedReasonLabel(region.reason)})`)
               .concat(
                 report.unresolvedRegions.length > COLLAPSED_LOCATION_LIMIT
-                  ? [`+${report.unresolvedRegions.length - COLLAPSED_LOCATION_LIMIT} más`]
+                  ? [tr(`+${report.unresolvedRegions.length - COLLAPSED_LOCATION_LIMIT} más`, `+${report.unresolvedRegions.length - COLLAPSED_LOCATION_LIMIT} more`)]
                   : [],
               )
               .join(' · ')}
@@ -731,6 +815,109 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
   const approximate = report.points.some((point) => point.approximate);
   const heatGradientId = `dv-map-heat-${visual.name.replaceAll(/[^a-zA-Z0-9_-]/g, '_')}`;
 
+  const regionMark = ({ agg, d }: { agg: MapRegionAggregate; d: string }, markScale: number, isInert = false) => {
+    const ratio = agg.value !== null && regionStats.max > regionStats.min
+      ? (agg.value - regionStats.min) / (regionStats.max - regionStats.min)
+      : 0.6;
+    const isSelected = selectedFieldRef === agg.fieldRef && typeof selectedValue === 'string'
+      && agg.locationNames.includes(selectedValue);
+    const shaded = regionColor && agg.colorValue !== null ? agg.colorValue : null;
+    const formatted = `${agg.value === null
+      ? adding === 'no' ? tr(`${agg.count} filas; el valor no se puede sumar`, `${agg.count} rows; the value cannot be added up`) : agg.count
+      : formatScalar(agg.value, valueRef, valueFormat)}${agg.value !== null && agg.count > 1 && adding === 'unknown' ? ` · ${sumNote(agg.count)}` : ''}${regionColor && shaded !== null
+      ? ` · ${roleLabel(visual, regionColor.ref)}: ${formatAxis(shaded, regionColor.ref, colorFormat)}` : ''}`;
+    return (
+      <path
+        key={agg.regionId}
+        {...(isInert ? { 'aria-hidden': true } : {
+          ...selectionProps(agg.fieldRef, agg.primaryLocationName, isSelected),
+          'aria-label': `${agg.canonicalName}: ${formatted}`,
+          'data-region-id': agg.regionId,
+        })}
+        d={d}
+        fill={regionColor && shaded !== null ? regionColor.shade(shaded) : colorForRatio(ratio)}
+        stroke={isSelected ? '#0b3a66' : '#ffffff'}
+        strokeWidth={(isSelected ? 0.9 : 0.35) * markScale}
+      >
+        <title>{`${agg.canonicalName}: ${formatted}`}</title>
+      </path>
+    );
+  };
+
+  const pointMark = (point: MapDataPoint, key: React.Key, markScale: number, isInert = false) => {
+    const numeric = typeof point.value === 'number' ? Math.max(point.value, 0) : 0;
+    const radius = maxPointValue > 0 ? 2.5 + Math.sqrt(numeric / maxPointValue) * 4.5 : 4;
+    const isSelected = isPointSelected(point);
+    const label = pointLabel(point);
+    return (
+      <circle
+        key={key}
+        {...(isInert ? { 'aria-hidden': true } : { ...selectionProps(point.fieldRef, point.locationName, isSelected), 'aria-label': label })}
+        cx={Number(point.longitude)}
+        cy={-Number(point.latitude)}
+        fill={isSelected ? '#0b4478' : '#1677b8'}
+        fillOpacity="0.82"
+        r={radius * markScale}
+        stroke="#ffffff"
+        strokeWidth={markScale}
+      >
+        <title>{label}</title>
+      </circle>
+    );
+  };
+
+  const heatMark = (point: MapDataPoint, key: React.Key, markScale: number, isInert = false) => {
+    const weight = typeof point.value === 'number' && maxPointValue > 0
+      ? 0.45 + 0.55 * (Math.abs(point.value) / maxPointValue)
+      : 0.75;
+    return (
+      <circle
+        key={key}
+        {...(isInert ? { 'aria-hidden': true } : {
+          ...selectionProps(point.fieldRef, point.locationName, isPointSelected(point)),
+          'aria-label': tr(`Densidad ${point.locationName}: ${point.value ?? 1}`, `Density ${point.locationName}: ${point.value ?? 1}`),
+        })}
+        cx={Number(point.longitude)}
+        cy={-Number(point.latitude)}
+        r={(8 + weight * 12) * markScale}
+        fill={`url(#${heatGradientId})`}
+        fillOpacity={weight}
+      >
+        <title>{`${point.locationName}: ${point.value ?? `${point.latitude}, ${point.longitude}`}`}</title>
+      </circle>
+    );
+  };
+
+  const isInset = (point: MapDataPoint) => insets.includes(point.regionId ?? '');
+
+  const insetMap = (id: string) => {
+    const region = atlas?.regions[id];
+    if (!region) {return null;}
+    const [west, south, east, north] = region.b;
+    const span = Math.max(east - west, (north - south) * 1.6);
+    const padding = span * 0.08;
+    const markScale = span / 60;
+    const agg = regionAggregates.find((entry) => entry.regionId === id);
+    const mark = effectiveMode === 'heatmap' ? heatMark : pointMark;
+    return (
+      <svg
+        aria-label={agg?.canonicalName}
+        className="dataviz-map-inset"
+        data-map-inset={id}
+        key={id}
+        role="group"
+        viewBox={`${west - padding} ${-north - padding} ${east - west + padding * 2} ${north - south + padding * 2}`}
+      >
+        {effectiveMode === 'polygons' && agg
+          ? regionMark({ agg, d: region.d }, markScale)
+          : <>
+              <path aria-hidden="true" d={region.d} fill="#dde8f0" stroke="#a9bfcf" strokeWidth={0.2 * markScale} />
+              {validPoints.map((point, index) => (point.regionId === id ? mark(point, index, markScale) : null))}
+            </>}
+      </svg>
+    );
+  };
+
   return (
     <div
       className="dataviz-map-canvas"
@@ -741,7 +928,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
     >
       <div className="dataviz-map-header">
         <h4>{title}</h4>
-        <div className="dataviz-map-controls" role="toolbar" aria-label={`Controles de mapa para ${title}`}>
+        <div className="dataviz-map-controls" role="toolbar" aria-label={tr(`Controles de mapa para ${title}`, `Map controls for ${title}`)}>
           {canPlot && !table && (
             <>
               {report.hasRegionPolygons && (
@@ -751,7 +938,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                   aria-pressed={effectiveMode === 'polygons'}
                   onClick={() => changeMode('polygons')}
                 >
-                  Regiones
+                  {tr('Regiones', 'Regions')}
                 </button>
               )}
               <button
@@ -760,7 +947,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                 aria-pressed={effectiveMode === 'points'}
                 onClick={() => changeMode('points')}
               >
-                Puntos
+                {tr('Puntos', 'Points')}
               </button>
               <button
                 type="button"
@@ -768,7 +955,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                 aria-pressed={effectiveMode === 'heatmap'}
                 onClick={() => changeMode('heatmap')}
               >
-                Calor
+                {tr('Calor', 'Heat')}
               </button>
               {effectiveMode === 'points' && validPoints.length > 1 && (
                 <button
@@ -777,7 +964,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                   aria-pressed={clustering}
                   onClick={toggleClustering}
                 >
-                  Agrupar
+                  {tr('Agrupar', 'Cluster')}
                 </button>
               )}
             </>
@@ -788,14 +975,14 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
               className="dv-report-action-btn dataviz-map-btn"
               onClick={() => setShowTable(!showTable)}
             >
-              {table ? 'Ver mapa' : 'Ver datos'}
+              {table ? tr('Ver mapa', 'Show map') : tr('Ver datos', 'Show data')}
             </button>
           )}
         </div>
       </div>
 
       {table && !canPlot && (
-        <small>Mapa no disponible: {report.hasTileServer ? 'faltan coordenadas válidas' : 'servicio sin conexión'}.</small>
+        <small>{tr('Mapa no disponible:', 'Map not available:')} {report.hasTileServer ? tr('faltan coordenadas válidas', 'valid coordinates are missing') : tr('servicio sin conexión', 'service offline')}.</small>
       )}
 
       {table ? (
@@ -811,8 +998,8 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
             width="100%"
             height="100%"
             preserveAspectRatio="xMidYMid meet"
-            role="img"
-            aria-label={`Mapa (${effectiveMode}) con ${report.validPointCount} ubicaciones`}
+            role="group"
+            aria-label={tr(`Mapa (${effectiveMode}) con ${report.validPointCount} ubicaciones`, `Map (${effectiveMode}) with ${report.validPointCount} locations`)}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -849,126 +1036,38 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                     strokeWidth={0.2 * scale}
                   />
                 ))}
-                {polygonEntries.matched.map(({ agg, d }) => {
-                  const ratio = agg.value !== null && regionStats.max > regionStats.min
-                    ? (agg.value - regionStats.min) / (regionStats.max - regionStats.min)
-                    : 0.6;
-                  const isSelected = selectedValue !== undefined && agg.locationNames.includes(String(selectedValue));
-                  const formatted = agg.value === null
-                    ? `${agg.count}`
-                    : formatScalar(agg.value, valueRef, visual.format_string ?? undefined);
-                  return (
-                    <path
-                      key={agg.regionId}
-                      data-map-interactive="true"
-                      data-region-id={agg.regionId}
-                      d={d}
-                      fill={colorForRatio(ratio)}
-                      stroke={isSelected ? '#0b3a66' : '#ffffff'}
-                      strokeWidth={(isSelected ? 0.9 : 0.35) * scale}
-                      style={{ cursor: onDataSelect ? 'pointer' : 'default' }}
-                      role={onDataSelect ? 'button' : undefined}
-                      aria-label={`${agg.canonicalName}: ${formatted}`}
-                      onClick={() => handleSelectRegion(agg)}
-                    >
-                      <title>{`${agg.canonicalName}: ${formatted}`}</title>
-                    </path>
-                  );
-                })}
+                {polygonEntries.matched.map((entry) => regionMark(entry, scale, insets.includes(entry.agg.regionId)))}
               </g>
             )}
 
             {effectiveMode === 'polygons' && (!atlas || polygonEntries.matched.length === 0) && (
               <g data-map-layer="polygons-fallback">
-                {validPoints.map((point, index) => {
-                  const numeric = typeof point.value === 'number' ? Math.max(point.value, 0) : 0;
-                  const radius = maxPointValue > 0 ? 2.5 + Math.sqrt(numeric / maxPointValue) * 4.5 : 4;
-                  return (
-                    <circle
-                      key={index}
-                      data-map-interactive="true"
-                      aria-label={`${point.locationName}: ${point.latitude}, ${point.longitude}${point.value === null || point.value === undefined ? '' : `, ${String(point.value)}`}`}
-                      cx={Number(point.longitude)}
-                      cy={-Number(point.latitude)}
-                      fill="#1677b8"
-                      fillOpacity="0.82"
-                      r={radius * scale}
-                      stroke="#ffffff"
-                      strokeWidth={scale}
-                      onClick={() => handleSelectPoint(point)}
-                    >
-                      <title>{`${point.locationName}: ${point.value ?? `${point.latitude}, ${point.longitude}`}`}</title>
-                    </circle>
-                  );
-                })}
+                {validPoints.map((point, index) => pointMark(point, index, scale))}
               </g>
             )}
 
             {effectiveMode === 'heatmap' && (
               <g data-map-layer="heatmap">
-                {validPoints.map((point, index) => {
-                  const weight = typeof point.value === 'number' && maxPointValue > 0
-                    ? 0.45 + 0.55 * (Math.abs(point.value) / maxPointValue)
-                    : 0.75;
-                  const radius = (8 + weight * 12) * scale;
-                  return (
-                    <circle
-                      key={index}
-                      cx={Number(point.longitude)}
-                      cy={-Number(point.latitude)}
-                      r={radius}
-                      fill={`url(#${heatGradientId})`}
-                      fillOpacity={weight}
-                      aria-label={`Densidad ${point.locationName}: ${point.value ?? 1}`}
-                    >
-                      <title>{`${point.locationName}: ${point.value ?? `${point.latitude}, ${point.longitude}`}`}</title>
-                    </circle>
-                  );
-                })}
+                {validPoints.map((point, index) => heatMark(point, index, scale, isInset(point)))}
               </g>
             )}
 
             {effectiveMode === 'points' && clustering && (
               <g data-map-layer="clusters">
+                {validPoints.map((point, index) => (isInset(point) ? pointMark(point, index, scale, true) : null))}
                 {clusters.map((cluster) => {
                   const isSingle = cluster.points.length === 1;
-                  if (isSingle) {
-                    const point = cluster.points[0];
-                    const numeric = typeof point.value === 'number' ? Math.max(point.value, 0) : 0;
-                    const radius = maxPointValue > 0 ? 2.5 + Math.sqrt(numeric / maxPointValue) * 4.5 : 4;
-                    const isSelected = selectedValue !== undefined && String(selectedValue) === point.locationName;
-                    return (
-                      <circle
-                        key={cluster.id}
-                        data-map-interactive="true"
-                        aria-label={`${point.locationName}: ${point.latitude}, ${point.longitude}${point.value === null || point.value === undefined ? '' : `, ${String(point.value)}`}`}
-                        cx={Number(point.longitude)}
-                        cy={-Number(point.latitude)}
-                        fill={isSelected ? '#0b4478' : '#1677b8'}
-                        fillOpacity="0.86"
-                        r={radius * scale}
-                        stroke="#ffffff"
-                        strokeWidth={scale}
-                        style={{ cursor: onDataSelect ? 'pointer' : 'default' }}
-                        onClick={() => handleSelectPoint(point)}
-                      >
-                        <title>{`${point.locationName}: ${point.value ?? `${point.latitude}, ${point.longitude}`}`}</title>
-                      </circle>
-                    );
-                  }
-                  const radius = (4.8 + Math.min(6, Math.log2(cluster.points.length) * 1.9)) * scale;
-                  const label = cluster.hasNumericValue
-                    ? `Grupo de ${cluster.points.length} ubicaciones (${formatScalar(cluster.totalValue, valueRef, visual.format_string ?? undefined)})`
-                    : `Grupo de ${cluster.points.length} ubicaciones`;
+                  if (isSingle) {return pointMark(cluster.points[0], cluster.id, scale);}
+                  const radius = (4.6 + Math.min(3, Math.log2(cluster.points.length) * 0.7)) * scale;
+                  const label = cluster.hasNumericValue && adding !== 'no'
+                    ? tr(`Grupo de ${cluster.points.length} ubicaciones (${formatScalar(cluster.totalValue, valueRef, valueFormat)})`, `Group of ${cluster.points.length} locations (${formatScalar(cluster.totalValue, valueRef, valueFormat)})`)
+                    : tr(`Grupo de ${cluster.points.length} ubicaciones`, `Group of ${cluster.points.length} locations`);
                   return (
                     <g
                       key={cluster.id}
-                      data-map-interactive="true"
+                      {...mapButtonProps(() => handleZoomToCluster(cluster))}
                       data-map-cluster={cluster.points.length}
-                      role="button"
                       aria-label={label}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => handleZoomToCluster(cluster)}
                     >
                       <circle
                         cx={cluster.longitude}
@@ -980,17 +1079,16 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
                         strokeWidth={scale}
                       />
                       <text
-                        x={cluster.longitude}
-                        y={-cluster.latitude}
+                        transform={`translate(${cluster.longitude} ${-cluster.latitude}) scale(${scale})`}
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill="#ffffff"
-                        fontSize={radius * 0.9}
+                        fontSize={(radius / scale) * (cluster.points.length > 99 ? 0.85 : 1.1)}
                         fontWeight="600"
                       >
                         {cluster.points.length}
                       </text>
-                      <title>{`${label} — clic para acercar`}</title>
+                      <title>{tr(`${label} — Acercar mapa`, `${label} — Zoom in`)}</title>
                     </g>
                   );
                 })}
@@ -999,38 +1097,18 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
 
             {effectiveMode === 'points' && !clustering && (
               <g data-map-layer="points">
-                {validPoints.map((point, index) => {
-                  const numeric = typeof point.value === 'number' ? Math.max(point.value, 0) : 0;
-                  const radius = maxPointValue > 0 ? 2.5 + Math.sqrt(numeric / maxPointValue) * 4.5 : 4;
-                  const isSelected = selectedValue !== undefined && String(selectedValue) === point.locationName;
-                  return (
-                    <circle
-                      key={index}
-                      data-map-interactive="true"
-                      aria-label={`${point.locationName}: ${point.latitude}, ${point.longitude}${point.value === null || point.value === undefined ? '' : `, ${String(point.value)}`}`}
-                      cx={Number(point.longitude)}
-                      cy={-Number(point.latitude)}
-                      fill={isSelected ? '#0b4478' : '#1677b8'}
-                      fillOpacity="0.82"
-                      r={radius * scale}
-                      stroke="#ffffff"
-                      strokeWidth={scale}
-                      style={{ cursor: onDataSelect ? 'pointer' : 'default' }}
-                      onClick={() => handleSelectPoint(point)}
-                    >
-                      <title>{`${point.locationName}: ${point.value ?? `${point.latitude}, ${point.longitude}`}`}</title>
-                    </circle>
-                  );
-                })}
+                {validPoints.map((point, index) => pointMark(point, index, scale, isInset(point)))}
               </g>
             )}
           </svg>
 
-          <div className="dataviz-map-zoom-hud" role="group" aria-label="Zoom del mapa">
+          {insets.length > 0 && <div className="dataviz-map-insets">{insets.map(insetMap)}</div>}
+
+          <div className="dataviz-map-zoom-hud" role="group" aria-label={tr('Zoom del mapa', 'Map zoom')}>
             <button
               type="button"
               className="dataviz-map-zoom-btn"
-              aria-label="Acercar mapa"
+              aria-label={tr('Acercar mapa', 'Zoom in map')}
               disabled={zoom >= MAX_ZOOM}
               onClick={() => applyZoom(zoom * 1.5)}
             >
@@ -1040,7 +1118,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
             <button
               type="button"
               className="dataviz-map-zoom-btn"
-              aria-label="Alejar mapa"
+              aria-label={tr('Alejar mapa', 'Zoom out map')}
               disabled={zoom <= MIN_ZOOM}
               onClick={() => applyZoom(zoom / 1.5)}
             >
@@ -1050,7 +1128,7 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
               <button
                 type="button"
                 className="dataviz-map-zoom-btn"
-                aria-label="Restablecer vista del mapa"
+                aria-label={tr('Restablecer vista del mapa', 'Reset map view')}
                 onClick={resetView}
               >
                 ↺
@@ -1060,29 +1138,29 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
         </div>
       )}
 
-      {!table && effectiveMode === 'polygons' && regionStats.max > regionStats.min && (
-        <div className="dataviz-map-legend" aria-label="Escala de regiones">
-          <span>{formatScalar(regionStats.min, valueRef, visual.format_string ?? undefined)}</span>
-          <span className="dataviz-map-legend-bar dataviz-map-legend-bar--choropleth" />
-          <span>{formatScalar(regionStats.max, valueRef, visual.format_string ?? undefined)}</span>
+      {!table && effectiveMode === 'polygons' && (regionColor || regionStats.max > regionStats.min) && (
+        <div className="dataviz-map-legend" aria-label={tr('Escala de regiones', 'Region scale')}>
+          <span>{regionLegend.min}</span>
+          <span className="dataviz-map-legend-bar dataviz-map-legend-bar--choropleth" style={regionLegend.bar} />
+          <span>{regionLegend.max}</span>
         </div>
       )}
 
       {!table && effectiveMode === 'heatmap' && (
-        <div className="dataviz-map-legend" aria-label="Escala de calor">
-          <span>Menor intensidad</span>
+        <div className="dataviz-map-legend" aria-label={tr('Escala de calor', 'Heat scale')}>
+          <span>{tr('Menor intensidad', 'Lower intensity')}</span>
           <span className="dataviz-map-legend-bar dataviz-map-legend-bar--heat" />
-          <span>Mayor intensidad</span>
+          <span>{tr('Mayor intensidad', 'Higher intensity')}</span>
         </div>
       )}
 
-      {!table && missingOutline && <small>Contornos no disponibles. Solo se muestran coordenadas.</small>}
+      {!table && missingOutline && <small>{tr('Contornos no disponibles. Solo se muestran coordenadas.', 'Outlines not available. Only coordinates are shown.')}</small>}
 
       {!table && (approximate || report.unresolvedRegions.length > 0) && (
         <div className="dataviz-map-footer">
           <small>
-            {approximate ? 'Ubicaciones offline resueltas' : 'Ubicaciones con coordenadas'} · {report.validPointCount} de {report.pointCount}
-            {report.unresolvedRegions.length > 0 && ` · Sin ubicar: ${report.unresolvedRegions.length}`}
+            {approximate ? tr('Ubicaciones offline resueltas', 'Approximate locations') : tr('Ubicaciones con coordenadas', 'Locations with coordinates')} · {report.validPointCount} {tr('de', 'of')} {report.pointCount}
+            {report.unresolvedRegions.length > 0 && tr(` · Sin ubicar: ${report.unresolvedRegions.length}`, ` · Not located: ${report.unresolvedRegions.length}`)}
           </small>
           {report.unresolvedRegions.length > 0 && (
             <button
@@ -1091,20 +1169,20 @@ export const MapVisualAdvanced: React.FC<MapVisualAdvancedProps> = ({
               aria-expanded={showUnresolved}
               onClick={() => setShowUnresolved((open) => !open)}
             >
-              {showUnresolved ? 'Ocultar sin ubicar' : `Ver sin ubicar (${report.unresolvedRegions.length})`}
+              {showUnresolved ? tr('Ocultar sin ubicar', 'Hide not located') : tr(`Ver sin ubicar (${report.unresolvedRegions.length})`, `Show not located (${report.unresolvedRegions.length})`)}
             </button>
           )}
         </div>
       )}
 
       {!table && showUnresolved && report.unresolvedRegions.length > 0 && (
-        <ul className="dataviz-map-unresolved-list" aria-label="Regiones sin ubicar">
+        <ul className="dataviz-map-unresolved-list" aria-label={tr('Regiones sin ubicar', 'Regions not located')}>
           {report.unresolvedRegions.map((region, index) => (
             <li key={`${region.locationName}-${index}`}>
               <strong>{region.locationName}</strong>
               <span>{region.detail}</span>
               {region.value !== null && region.value !== undefined && (
-                <span>{formatScalar(region.value, valueRef, visual.format_string ?? undefined)}</span>
+                <span>{formatScalar(region.value, valueRef, valueFormat)}</span>
               )}
             </li>
           ))}

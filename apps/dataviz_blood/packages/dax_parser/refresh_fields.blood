@@ -1,0 +1,115 @@
+namespace dv.dax_parser.refresh_plan
+
+pub const CONFLICT: str = "field_identity_conflict"
+pub const INVALID: str = "calculation_invalid"
+priv const SOURCE_MISSING: str = "source_column_missing"
+priv const TYPE_UNSUPPORTED: str = "column_type_unsupported"
+priv const REDACTED: str = "[REDACTED]"
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub struct Binding {
+    pub key: str
+    pub name: str
+    pub kind: str
+}
+
+priv struct Field {
+    name: str
+    definition: std.json.Value
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn member(value: std.json.Value, name: str) -> std.json.Value {
+    if !value.is_object() { return .Null }
+    let .Some(found) = value.get_view(name) else { return .Null }
+    found.to_owned()
+}
+
+priv fn member_text(value: std.json.Value, name: str) -> Option<str> { member(value, name).as_str() }
+
+priv fn fold(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let one = ""
+        one.push_char(c)
+        if c == 0x131 {
+            out.push(one)
+        } else {
+            let lowered = dv.pycompat.lower(one)
+            let raised = dv.pycompat.upper(lowered)
+            for d in raised.chars() {
+                let part = ""
+                part.push_char(d)
+                out.push(dv.pycompat.lower(part))
+            }
+        }
+    }
+    out
+}
+
+priv fn field_kind(field: Field) -> str fails { Rejected } {
+    let .Some(declared) = member_text(field.definition, "dataType") else { fail rejected(TYPE_UNSUPPORTED) }
+    match dv.pycompat.lower(declared) {
+        "int64" => "int64",
+        "string" => "text",
+        "boolean" => "logical",
+        "double" => "number",
+        "datetime" => "datetime",
+        _ => fail rejected(TYPE_UNSUPPORTED),
+    }
+}
+
+priv fn source_column(field: Field) -> str fails { Rejected } {
+    let .Some(source) = member_text(field.definition, "sourceColumn") else { fail rejected(SOURCE_MISSING) }
+    let .Some(inner) = dv.dax_parser.chars.enclosed(source, "[", "]") else { fail rejected(SOURCE_MISSING) }
+    inner.replace("]]", "]")
+}
+
+priv fn field_binding(field: Field) -> Binding fails { Rejected } {
+    Binding { key: field.name.clone(), name: field.name.clone(), kind: field_kind(field)? }
+}
+
+priv fn select(fields: std.json.Value, kind: str) -> Vec<Field> fails { Rejected } {
+    let .List { items } = fields else { fail rejected(INVALID) }
+    for i in 0..items.len() { if !items.get(i).is_object() { fail rejected(INVALID) } }
+    let selected: Vec<Field> = []
+    for i in 0..items.len() {
+        let definition = items.get(i)
+        if member_text(definition, "type") != .Some(kind.clone()) { continue }
+        let .Some(name) = member_text(definition, "name") else { fail rejected(INVALID) }
+        if name.is_empty() { fail rejected(INVALID) }
+        selected.push(Field { name, definition: definition.clone() })
+    }
+    let names = std.BTreeMap.new<str, ()>()
+    for field in selected {
+        let key = fold(field.name)
+        if names.contains(key) { fail rejected(CONFLICT) }
+        names.insert(key, ())
+    }
+    selected
+}
+
+priv fn formulas(fields: Vec<Field>) -> Vec<dv.dax_parser.tables.Calculation> fails { Rejected } {
+    let out: Vec<dv.dax_parser.tables.Calculation> = []
+    for field in fields {
+        let .Some(expression) = member_text(field.definition, "expression") else { fail rejected(INVALID) }
+        if dv.dax_parser.chars.after_space(expression, 0) == expression.len() || expression.contains(REDACTED) { fail rejected(INVALID) }
+        out.push(dv.dax_parser.tables.Calculation { name: field.name.clone(), expression })
+    }
+    out
+}
+
+priv fn formulas_json(formulas: Vec<dv.dax_parser.tables.Calculation>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for formula in formulas {
+        let out = std.json.object()
+        out.push("expression", dv.dax_parser.serde.text_value(formula.expression))
+        out.push("name", dv.dax_parser.serde.text_value(formula.name))
+        items.push(out.finish())
+    }
+    .List { items }
+}

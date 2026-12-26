@@ -1,0 +1,250 @@
+namespace dv.powerbi_source_diagnosis
+
+priv const HEAD: str = "{\"protocol\":\"dataviz.powerbi_source_diagnosis.v1\",\"connector_schema_version\":\"1.0.0\""
+
+priv fn respond(request: str) -> std.json.Value {
+    std.json.Value.parse_bytes(run(request)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn classify(source_kind: str, m_text: str) -> std.json.Value {
+    let request = "$HEAD,\"op\":\"classify_partition\",\"name\":\"Sales\",\"table\":\"Sales\""
+    request.push(",\"source_kind\":${std.json.encode(source_kind)},\"m_text\":${std.json.encode(m_text)}}")
+    let response = respond(request)
+    let entries = response.get("entries") ?? std.json.Value.Null
+    entries.at(0) ?? std.json.Value.Null
+}
+
+priv fn at(entry: std.json.Value, key: str) -> str {
+    let .Some(value) = entry.get_view(key) else { return "missing" }
+    value.as_str() ?? value.encode()
+}
+
+priv fn reference(m_text: str) -> str { at(classify("m", m_text), "connection_ref") }
+
+priv fn code(request: str) -> str { at(respond(request), "code") }
+
+test "comments and text literals are ignored" {
+    for text in [
+        "// Sql.Database(\"unused\", \"unused\")\n#table({\"x\"}, {{1}})",
+        "/* Web.Contents(\"https://unused.example\") */ #table({\"x\"}, {{1}})",
+        "let note = \"Sql.Database(\"\"unused\"\", \"\"unused\"\")\" in #table({\"x\"}, {{1}})",
+        "let #\"Sql.Database(fake)\" = 1 in #table({\"x\"}, {{1}})",
+    ] {
+        let result = classify("m", text)
+        assert at(result, "status") == "declared"
+        assert at(result, "connection_functions") == "[]"
+        assert at(result, "connection_ref") == "null"
+    }
+}
+
+test "identity uses the real call and its direct arguments" {
+    for gap in ["", "/* connection comment */", "// connection comment\n"] {
+        let text = "/* Sql.Database(\"wrong\", \"wrong\") */ Sql.Database$gap(/* \"not-a-server\" */ \"actual.example\", // \"not-a-database\"\n \"ActualDB\")"
+        assert reference(text) == "{\"server\":\"actual.example\",\"database\":\"ActualDB\"}"
+    }
+}
+
+test "dynamic identity does not borrow later literals" {
+    for expression in ["serverParameter", "\"prefix\" & serverParameter", "Text.Combine({\"wrong\", \"wrong\"})"] {
+        let result = classify("m", "Sql.Database($expression, \"ActualDB\")")
+        assert at(result, "requires_connection") == "true"
+        assert at(result, "connection_ref") == "null"
+    }
+}
+
+test "a function suffix is not a connection" {
+    for prefix in ["Other", "_", "1", "Namespace.", "é", "名", "a\u{301}", "a\u{203f}", "a\u{200d}"] {
+        let result = classify("m", "${prefix}Sql.Database(\"unused\", \"unused\")")
+        assert at(result, "connection_functions") == "[]"
+        assert at(result, "status") == "declared"
+    }
+    for function in ["Sql.DatabaseExtra", "Sql.Database.Other", "IBM.Db2.DatabaseExtra"] {
+        assert at(classify("m", "$function(\"unused\", \"unused\")"), "connection_functions") == "[]"
+    }
+}
+
+test "a call after a comment works with each M newline" {
+    for newline in ["\r", "\n", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let text = "let 名 = 1, Source = // Sql.Database(\"wrong\", \"wrong\")${newline}Sql.Database// call gap${newline}(// argument gap${newline}\"actual.example\", // database gap${newline}\"ActualDB\") in Source"
+        assert at(classify("m", text), "connection_functions") == "[\"Sql.Database\"]"
+        assert reference(text) == "{\"server\":\"actual.example\",\"database\":\"ActualDB\"}"
+    }
+}
+
+test "a call keeps Unicode and token context" {
+    for text in [
+        "let café = Sql.Database(\"srv\", \"db\") in café",
+        "let 名 = () => Sql.Database(\"srv\", \"db\") in 名()",
+        "{0..Sql.Database(\"srv\", \"db\")}",
+        "@Sql.Database(\"srv\", \"db\")",
+        "/* outer /* inner */ Sql.Database(\"srv\", \"db\")",
+        "let #\"Sql.Database(\"\"wrong\"\", \"\"wrong\"\")\" = \"Sql.Database(\"\"wrong\"\", \"\"wrong\"\")\", Source = Sql.Database(\"srv\", \"db\") in Source",
+    ] {
+        assert at(classify("m", text), "connection_functions") == "[\"Sql.Database\"]"
+        assert reference(text) == "{\"server\":\"srv\",\"database\":\"db\"}"
+    }
+}
+
+test "full qualification and direct arguments are kept" {
+    let text = "let Source = IBM.Db2.Database /* call */ (\"host\"), Other = Sql.Database(\"srv\", \"db\" & suffix), Again = Sql.Database(\"later\", \"later\") in Source"
+    assert at(classify("m", text), "connection_functions") == "[\"IBM.Db2.Database\",\"Sql.Database\"]"
+    assert reference(text) == "{\"ref\":\"host\"}"
+    assert reference("Sql.Database(\"srv\", \"db\" & suffix)") == "{\"server\":\"srv\"}"
+    assert reference("Sql.Database(\"srv\"") == "null"
+    assert reference("Sql.Database(\"a\"\"b\")") == "{\"server\":\"a\\\"b\"}"
+}
+
+test "a long dotted identifier does not hide a later connection" {
+    let head = "let Value = ${"segment.".repeat(7680)}member"
+    assert at(classify("m", head), "connection_functions") == "[]"
+    assert reference("$head, Source = Sql.Database(\"srv\", \"db\") in Source") == "{\"server\":\"srv\",\"database\":\"db\"}"
+}
+
+test "recognized sources map to canonical connectors" {
+    let verdict = classify("m", "Sql.Database(\"srv\", \"db\")")
+    assert at(verdict, "connector_id") == "sqlserver"
+    assert at(verdict, "connector_contract_version") == "1.0.0"
+    assert at(verdict, "source_support") == "recognized"
+    assert at(verdict, "connection_state") == "pending_connection"
+    assert at(verdict, "status") == "pending_credentials"
+    assert at(verdict, "cause") == "credentials_not_available"
+    assert at(verdict, "native_query") == "false"
+    assert at(classify("m", "PostgreSQL.Database(\"h\", \"d\")"), "connector_id") == "postgresql"
+    let databases = classify("m", "let\n  Source = Sql.Databases(\"synthetic-server.example\")\nin\n  Source")
+    assert at(databases, "connector_id") == "sqlserver"
+    assert at(databases, "connection_ref") == "{\"ref\":\"synthetic-server.example\"}"
+    let native = classify("m", "Value.NativeQuery(Sql.Database(\"srv\", \"db\"), \"select 1\")")
+    assert at(native, "native_query") == "true"
+    assert at(native, "connection_ref") == "{\"server\":\"srv\",\"database\":\"db\"}"
+}
+
+test "unsupported, unknown and declared partitions stay apart" {
+    let snowflake = classify("m", "Snowflake.Databases(\"acct\", \"wh\")")
+    assert at(snowflake, "requires_connection") == "true"
+    assert at(snowflake, "connector_id") == "null"
+    assert at(snowflake, "connector_contract_version") == "null"
+    assert at(snowflake, "source_support") == "unsupported"
+    assert at(snowflake, "connection_state") == "unsupported"
+    assert at(snowflake, "manual_review_cause") == "unsupported_source_type"
+    let unknown = classify("m", "let\n  Source = Weird.UnknownFn(\"host\")\nin\n  Source")
+    assert at(unknown, "requires_connection") == "false"
+    assert at(unknown, "source_support") == "not_applicable"
+    assert at(unknown, "connection_state") == "declared"
+    assert at(unknown, "manual_review_required") == "false"
+    assert at(classify("sql", ""), "status") == "pending_credentials"
+    assert at(classify("\u{a0} CalculationGroup ", ""), "kind") == "CalculationGroup"
+    assert at(classify("  ", ""), "status") == "declared"
+}
+
+test "file contents map to CSV and Parquet" {
+    assert at(classify("m", "File.Contents(\"data/sales.csv\")"), "connector_id") == "csv"
+    assert at(classify("m", "File.Contents(\"DATA\\\\Sales.Parquet\")"), "connector_id") == "parquet"
+    for path in ["data/sales.json", ".csv", "archive.tar.gz", "dir.csv/file", "sales."] {
+        assert at(classify("m", "File.Contents(\"$path\")"), "connector_id") == "null"
+    }
+}
+
+test "secret literals never reach an entry" {
+    let secret = "Sup3rS3cretPassword!"
+    let verdict = classify("m", "Sql.Database(\"srv\", \"db\", [Password=\"$secret\"])")
+    assert !verdict.encode().contains(secret)
+    assert at(verdict, "connection_ref") == "{\"server\":\"srv\",\"database\":\"db\"}"
+    assert reference("Web.Contents(\"https://api.example/data?apikey=$secret\")") == "{\"url\":\"https://api.example/data\"}"
+    assert reference("Web.Contents(\"https://user:$secret@api.example:8443/v1/data\")")
+        == "{\"url\":\"https://api.example:8443/v1/data\"}"
+    assert reference("Sql.Database(\"srv?password=abc123SECRET\", \"db\")")
+        == "{\"server\":\"srv?password=[REDACTED]\",\"database\":\"db\"}"
+}
+
+test "sensitive query parameters are dropped and benign ones kept" {
+    assert reference("Web.Contents(\"https://api.example/report/export?format=pdf&sig=abc123SECRET&pageSize=50\")")
+        == "{\"url\":\"https://api.example/report/export?format=pdf&pageSize=50\"}"
+    assert reference("SharePoint.Files(\"https://tenant.sharepoint.com/sites/Finance\")")
+        == "{\"url\":\"https://tenant.sharepoint.com/sites/Finance\"}"
+    assert filter_query("a=b+c&&SIG=x&%53ig=y&n&e=%C3%A9%zz") == "a=b+c&n=&e=%C3%A9%25zz"
+    assert unquote_plus("%ff%e2%82") == "\u{fffd}\u{fffd}"
+}
+
+test "invalid ports and authorities stay safe" {
+    for port in [":invalid", ":70000", ":0", ":"] {
+        let text = "Web.Contents(\"https://user:synthetic-secret@api.example$port/data?token=synthetic-token&page=2\")"
+        assert reference(text) == "{\"url\":\"https://api.example/data?page=2\"}"
+    }
+    assert reference("Web.Contents(\"https://user:synthetic-secret@[2001:db8::1]:8443/data?token=synthetic-token&page=2\")")
+        == "{\"url\":\"https://[2001:db8::1]:8443/data?page=2\"}"
+    assert reference("Web.Contents(\"https://user:synthetic-secret@[broken/data?token=synthetic-token\")")
+        == "{\"url\":\"[REDACTED]\"}"
+    assert sanitize_url_identity("HTTPS://Ex\tample.COM/P?q=1#top") == "https://example.com/P?q=1#top"
+    assert sanitize_url_identity("a b://x") == "a b://x"
+}
+
+test "text redaction matches the Rust expressions" {
+    let patterns = compile_patterns()?
+    assert sanitize_text("password=\"a b\"; x", patterns) == "password=[REDACTED]; x"
+    assert sanitize_text("apikey: \"a b\"; x", patterns) == "apikey: \"[REDACTED]\"; x"
+    assert sanitize_text("apikey=\"a b\"; x", patterns) == "apikey=[REDACTED] b\"; x"
+    assert sanitize_text("Token: 'abc'", patterns) == "Token: '[REDACTED]'"
+    assert sanitize_text("User ID=joe; Pwd=one two;Db=x", patterns) == "User ID=[REDACTED]; Pwd=[REDACTED];Db=x"
+    assert sanitize_text("Authorization Bearer abcdefgh12", patterns) == "Authorization Bearer [REDACTED]"
+    assert sanitize_text("Bearer short", patterns) == "Bearer short"
+    assert sanitize_text("password=***;secret=null;token=<value>;pwd=your-password", patterns)
+        == "password=***;secret=null;token=<value>;pwd=your-password"
+    assert sanitize_text("paſſword=abc", patterns) == "paſſword=[REDACTED]"
+    assert sanitize_text("clave=abc", patterns) == "clave=abc"
+}
+
+test "diagnosis walks partitions and data source blocks" {
+    let targets = "{\"origin_tag\":\"partition\",\"kind\":\"unknown\",\"name\":\"Targets\",\"attributes\":{\"table\":\"Targets\",\"source_kind\":\"m\",\"source_expression\":\"#table({}, {})\"},\"children\":[]}"
+    let sales = "{\"origin_tag\":\"partition\",\"kind\":\"unknown\",\"name\":\"Sales\",\"attributes\":{\"table\":\"Sales\",\"source_kind\":\"m\",\"source_expression\":\"Sql.Database(\\\"srv\\\", \\\"db\\\")\"},\"children\":[$targets]}"
+    let provider = "{\"origin_tag\":\"provider_data_source\",\"kind\":\"unknown\",\"name\":\"Snowflake\",\"attributes\":{\"kind\":true}}"
+    let response = respond("$HEAD,\"op\":\"diagnose_sources\",\"root\":{\"children\":[$sales,$provider,1]}}")
+    let entries = response.get("entries")?
+    assert entries.len() == 3
+    assert at(entries.at(0)?, "datasource") == "Sales/Sales"
+    assert at(entries.at(1)?, "datasource") == "Targets/Targets"
+    assert at(entries.at(1)?, "status") == "declared"
+    assert at(entries.at(2)?, "element") == "provider_data_source"
+    assert at(entries.at(2)?, "kind") == "true"
+    assert at(entries.at(2)?, "table") == "null"
+    assert at(entries.at(2)?, "source_support") == "unsupported"
+}
+
+test "malformed and oversized requests are refused" {
+    assert code("{\"protocol\":\"other\",\"op\":\"classify_partition\"}") == "malformed_input"
+    assert code("$HEAD,\"op\":\"classify_partition\",\"name\":\"P\"}") == "malformed_input"
+    assert code("$HEAD,\"op\":\"nope\"}") == "malformed_input"
+    assert code("$HEAD,\"op\":\"diagnose_sources\"}") == "malformed_input"
+    assert code("$HEAD,\"op\":\"diagnose_sources\",\"root\":[]}") == "malformed_input"
+    assert code("[]") == "malformed_input"
+    assert code("{") == "malformed_input"
+    assert code("$HEAD,\"op\":\"diagnose_sources\",\"root\":{},\"x\":\"\\ud800\"}") == "malformed_input"
+    assert at(respond("$HEAD,\"op\":\"diagnose_sources\",\"root\":{},\"x\":\"\\ud83d\\ude00\\\\\"}"), "status") == "ok"
+    let long = "x".repeat(3145728)
+    assert code("$HEAD,\"op\":\"classify_partition\",\"name\":\"P\",\"table\":\"T\",\"source_kind\":\"m\",\"m_text\":\"$long\"}") == "input_limit"
+    assert code("$HEAD,\"op\":\"diagnose_sources\",\"root\":{\"origin_tag\":\"partition\",\"attributes\":{\"source_expression\":\"$long\"}}}") == "input_limit"
+    assert code(" ".repeat(8388609)) == "input_limit"
+}
+
+test "nesting follows the JSON recursion limit" {
+    let deep = "${"[".repeat(126)}${"]".repeat(126)}"
+    assert at(respond("$HEAD,\"op\":\"diagnose_sources\",\"root\":{},\"x\":$deep}"), "status") == "ok"
+    assert code("$HEAD,\"op\":\"diagnose_sources\",\"root\":{},\"x\":[$deep]}") == "malformed_input"
+}
+
+test "the tree walk stops at the node and depth limits" {
+    let patterns = compile_patterns()?
+    let walk = Walk { nodes: 100000, entries: std.buf.new<std.json.Value>() }
+    assert (try collect_entries(std.json.object().finish(), "1", 0, patterns, mut walk)).is_err()
+    let fresh = Walk { nodes: 0, entries: std.buf.new<std.json.Value>() }
+    assert (try collect_entries(std.json.object().finish(), "1", 129, patterns, mut fresh)).is_err()
+    assert (try collect_entries(std.json.object().finish(), "1", 128, patterns, mut fresh)).is_ok()
+}
+
+test "numbers beyond a double are refused anywhere" {
+    let head = "$HEAD,\"op\":\"diagnose_sources\",\"root\":"
+    assert code("$head{},\"x\":1e309}") == "malformed_input"
+    assert code("$head{\"children\":[{\"a\":[-1e309]}]}}") == "malformed_input"
+    let source = "{\"origin_tag\":\"data_source\",\"kind\":\"unknown\",\"attributes\":{\"kind\":1.50}}"
+    let entries = respond("$head{\"children\":[$source]}}").get("entries")?
+    assert at(entries.at(0)?, "kind") == "1.5"
+}

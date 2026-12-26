@@ -4,7 +4,7 @@ export const ANALYSIS_PBIR_TYPES: Readonly<Record<string, string>> = {
   qna: 'qnaVisual',
 };
 
-export const MAX_EXPLAIN_BY = 3;
+const MAX_EXPLAIN_BY = 3;
 
 const EXPLAINER_SOURCES = /^(?:category|series|row|column)(?:_(\d+))?$/;
 
@@ -16,7 +16,7 @@ export function analysisKindForPbirType(pbirType: unknown): string | undefined {
   return Object.keys(ANALYSIS_PBIR_TYPES).find((kind) => ANALYSIS_PBIR_TYPES[kind] === pbirType);
 }
 
-export function explainRole(index: number): string {
+function explainRole(index: number): string {
   return index === 0 ? 'category' : `category_${index + 1}`;
 }
 
@@ -57,6 +57,31 @@ export function normalizeAnalysisRoles(
   return normalized;
 }
 
+function levelRoles(kind: string, roles: Readonly<Record<string, string>>, fields: readonly string[]): Record<string, string> {
+  const second = kind === 'sankey' ? 'column' : 'row_2';
+  const first = roles.row ?? roles.category ?? fields[0];
+  const next = roles[second] ?? roles.column ?? roles.series ?? fields.find((ref) => ref !== first);
+  return {
+    ...(first ? { row: first } : {}),
+    ...(next ? { [second]: next } : {}),
+    ...(roles.value ? { value: roles.value } : {}),
+  };
+}
+
+function pointRoles(
+  kind: string, roles: Readonly<Record<string, string>>, fields: readonly string[], numericRefs: readonly string[],
+): Record<string, string> {
+  const numbers = numericRefs.filter((ref) => ref.startsWith('field:'));
+  const x = roles.x_axis && numericRefs.includes(roles.x_axis) ? roles.x_axis : numbers[0] ?? numericRefs[0];
+  const y = roles.y_axis && numericRefs.includes(roles.y_axis) ? roles.y_axis : numbers.find((ref) => ref !== x) ?? numericRefs.find((ref) => ref !== x);
+  const group = roles.series ?? roles.category ?? fields[0];
+  return {
+    ...(x ? { x_axis: x } : {}),
+    ...(y ? { y_axis: y } : {}),
+    ...(kind === 'polygon' && group ? { series: group } : {}),
+  };
+}
+
 export function rolesForKindChange(
   fromKind: string,
   toKind: string,
@@ -65,6 +90,15 @@ export function rolesForKindChange(
   numericRefs: readonly string[] = [],
 ): Record<string, string> {
   if (isAnalysisKind(toKind)) {return normalizeAnalysisRoles(toKind, roles, categoricalFields);}
+  if (toKind === 'shape') {return {};}
+  if (fromKind === 'shape') {
+    return rolesForKindChange('bar', toKind, {
+      ...(categoricalFields[0] ? { category: categoricalFields[0] } : {}),
+      ...(numericRefs[0] ? { value: numericRefs[0] } : {}),
+    }, categoricalFields, numericRefs);
+  }
+  if (toKind === 'sankey' || toKind === 'sunburst') {return levelRoles(toKind, roles, categoricalFields);}
+  if (toKind === 'density' || toKind === 'polygon') {return pointRoles(toKind, roles, categoricalFields, numericRefs);}
   if (!isAnalysisKind(fromKind)) {return { ...roles };}
   const next = Object.fromEntries(Object.entries(roles).filter(([role]) => !/^category_\d+$/.test(role)));
   if (next.value === undefined || next.value.startsWith('measure:') || numericRefs.includes(next.value)) {return next;}

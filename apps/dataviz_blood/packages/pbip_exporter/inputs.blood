@@ -1,0 +1,223 @@
+namespace dv.pbip_exporter
+
+priv const MAX_ENTITIES: u64 = 512
+priv const MAX_DATASETS: u64 = 1024
+priv const MAX_FIELDS_PER_ENTITY: u64 = 2048
+priv const MAX_RELATIONSHIPS: u64 = 4096
+priv const MAX_RLS_INTENTS: u64 = 2048
+priv const MAX_ROWS_PER_DATASET: u64 = 1000000
+priv const MAX_TOTAL_ROWS: u64 = 1000000
+priv const MAX_METRICS: u64 = 4096
+priv const MAX_PARAMETERS: u64 = 1024
+priv const MAX_FILTERS: u64 = 2048
+priv const MAX_CROSS_FILTERS: u64 = 4096
+priv const MAX_PAGES: u64 = 256
+priv const MAX_VISUALS_PER_PAGE: u64 = 512
+priv const MAX_BINDINGS_PER_VISUAL: u64 = 2048
+priv const MAX_FILTER_VALUES: u64 = 65536
+priv const MAX_ALLOWED_VALUES: u64 = 65536
+
+pub struct Names {
+    seen: std.BTreeMap<str, ()>
+}
+
+pub fn Names.new() -> Names { Names { seen: std.BTreeMap.new<str, ()>() } }
+
+pub fn Names.claim(mut n: Names, name: str) -> bool {
+    if n.seen.contains(name) { return false }
+    n.seen.insert(name.clone(), ())
+    true
+}
+
+priv fn within(count: u64, limit: u64, what: str) fails { ExportError } {
+    if count > limit { fail bounds("$what budget exceeded") }
+}
+
+priv fn check_values(values: Vec<std.json.Value>, mut visits: u64) fails { ExportError } {
+    for value in values { validate_json_value(value, 0, mut visits)? }
+}
+
+priv fn check_settings(request: ExportRequest, model: SemanticModel) fails { ExportError } {
+    if request.origin != "tableau" && request.origin != "power_bi" && request.origin != "unknown" {
+        fail value_error("origin must be one of ['power_bi', 'tableau', 'unknown'], got ${dv.pycompat.repr(request.origin)}")
+    }
+    let strategy = request.relationship_strategy.clone()
+    if !strategy.is_empty() && strategy != "materialized_federation" {
+        fail value_error("unsupported relationship strategy: ${dv.pycompat.repr(strategy)}")
+    }
+    if model.schema_version != MODEL_SCHEMA_VERSION {
+        fail value_error("schema_version incompatible: expected '$MODEL_SCHEMA_VERSION', received ${dv.pycompat.repr(model.schema_version)}")
+    }
+    if model.name.is_empty() { fail value_error("SemanticModel.name is required") }
+    if !strategy.is_empty() && !model.relationships.is_empty() {
+        fail value_error("relationship strategy cannot coexist with canonical model relationships")
+    }
+    within(model.entities.len(), MAX_ENTITIES, "SemanticModel entities")?
+    within(model.relationships.len(), MAX_RELATIONSHIPS, "SemanticModel relationships")?
+    within(model.metrics.len(), MAX_METRICS, "SemanticModel metrics")?
+    within(model.parameters.len(), MAX_PARAMETERS, "SemanticModel parameters")?
+    within(model.filters.len(), MAX_FILTERS, "SemanticModel filters")?
+    within(model.rls_expressions.len(), MAX_RLS_INTENTS, "SemanticModel rls_intents")?
+    within(request.datasets.len(), MAX_DATASETS, "datasets")?
+}
+
+priv fn check_entities(entities: Vec<Entity>) fails { ExportError } {
+    let names = Names.new()
+    for entity in entities {
+        if entity.name.is_empty() { fail value_error("Entity.name is required") }
+        if !names.claim(entity.name) { fail value_error("duplicate entity name: ${dv.pycompat.repr(entity.name)}") }
+        within(entity.fields.len(), MAX_FIELDS_PER_ENTITY, "Entity fields")?
+        let fields = Names.new()
+        for field in entity.fields {
+            if field.name.is_empty() { fail value_error("Field.name is required") }
+            if !fields.claim(field.name) {
+                fail value_error("duplicate field names in entity ${dv.pycompat.repr(entity.name)}")
+            }
+            for expr in field.expression {
+                validate_expression(expr)?
+                check_opaque(expr, "field ${entity.name}.${field.name}", true)?
+            }
+        }
+    }
+}
+
+priv fn check_metrics(metrics: Vec<Metric>) fails { ExportError } {
+    let names = Names.new()
+    for metric in metrics {
+        if metric.name.is_empty() { fail value_error("Metric.name is required") }
+        let shown = dv.pycompat.repr(metric.name)
+        if !names.claim(metric.name) { fail value_error("duplicate metric name: $shown") }
+        validate_expression(metric.expression)?
+        check_opaque(metric.expression, "metric $shown", true)?
+    }
+}
+
+priv fn check_parameters(parameters: Vec<Parameter>, mut visits: u64) fails { ExportError } {
+    let names = Names.new()
+    for parameter in parameters {
+        if parameter.name.is_empty() { fail value_error("Parameter.name is required") }
+        let shown = dv.pycompat.repr(parameter.name)
+        if !names.claim(parameter.name) { fail value_error("duplicate parameter name: $shown") }
+        within(parameter.allowed_values.len(), MAX_ALLOWED_VALUES, "Parameter allowed_values")?
+        validate_json_value(parameter.default_value, 0, mut visits)?
+        check_values(parameter.allowed_values, mut visits)?
+        for expr in parameter.expression {
+            validate_expression(expr)?
+            check_opaque(expr, "parameter $shown", false)?
+        }
+    }
+}
+
+priv fn check_filters(filters: Vec<Filter>, mut visits: u64) fails { ExportError } {
+    let names = Names.new()
+    for filter in filters {
+        if filter.name.is_empty() { fail value_error("Filter.name is required") }
+        let shown = dv.pycompat.repr(filter.name)
+        if !names.claim(filter.name) { fail value_error("duplicate filter name: $shown") }
+        within(filter.values.len(), MAX_FILTER_VALUES, "Filter values")?
+        check_values(filter.values, mut visits)?
+        validate_expression(filter.target)?
+        check_opaque(filter.target, "filter $shown", false)?
+    }
+}
+
+priv fn check_datasets(datasets: Vec<Dataset>) fails { ExportError } {
+    let total: u64 = 0
+    for dataset in datasets {
+        if dataset.name.is_empty() { fail value_error("Dataset.name es obligatorio") }
+        let shown = dv.pycompat.repr(dataset.name)
+        within(dataset.columns.len(), MAX_FIELDS_PER_ENTITY, "dataset columns")?
+        let names = Names.new()
+        for column in dataset.columns {
+            if !names.claim(column) { fail value_error("columnas duplicadas en dataset $shown") }
+        }
+        within(dataset.rows.len(), MAX_ROWS_PER_DATASET, "dataset row")?
+        total += dataset.rows.len()
+        within(total, MAX_TOTAL_ROWS, "total row")?
+        for i in 0..dataset.rows.len() {
+            if dataset.rows[i].len() != dataset.columns.len() {
+                fail value_error("fila $i no coincide con las columnas de $shown")
+            }
+            for cell in dataset.rows[i] {
+                let visits: u64 = 0
+                validate_json_value(cell, 0, mut visits)?
+            }
+        }
+    }
+}
+
+priv fn is_page_size(value: f64) -> bool { std.f64.is_finite(value) && value > 0.0 && value < 9e18 }
+
+priv fn is_coordinate(value: f64) -> bool { std.f64.is_finite(value) && value.abs() < 9e18 }
+
+priv fn check_version(received: str, expected: str) fails { ExportError } {
+    if received != expected {
+        fail value_error("Incompatible schema_version: expected '$expected', got ${dv.pycompat.repr(received)}")
+    }
+}
+
+priv fn check_visuals(page: Page) fails { ExportError } {
+    let names = Names.new()
+    for visual in page.visuals {
+        if visual.visual_id.is_empty() { fail value_error("visual_id must be a non-empty string") }
+        if !names.claim(visual.visual_id) {
+            fail value_error("Duplicate visual_id ${dv.pycompat.repr(visual.visual_id)} in page ${dv.pycompat.repr(page.page_id)}")
+        }
+        within(visual.bindings.len(), MAX_BINDINGS_PER_VISUAL, "visual bindings")?
+        let shape = visual.geometry
+        if !is_coordinate(shape.x) || !is_coordinate(shape.y) || !is_coordinate(shape.width) || !is_coordinate(shape.height) {
+            fail value_error("visual geometry must be finite")
+        }
+    }
+}
+
+priv fn check_presentation(presentation: Presentation) fails { ExportError } {
+    check_version(presentation.schema_version, PRES_SCHEMA_VERSION)?
+    within(presentation.pages.len(), MAX_PAGES, "presentation page")?
+    let names = Names.new()
+    for page in presentation.pages {
+        if page.page_id.is_empty() || page.name.is_empty() { fail value_error("page_id and name are required") }
+        if !is_page_size(page.width) || !is_page_size(page.height) {
+            fail value_error("page width and height must be positive finite numbers")
+        }
+        if !names.claim(page.page_id) { fail value_error("Duplicate page_id detected: ${dv.pycompat.repr(page.page_id)}") }
+        within(page.visuals.len(), MAX_VISUALS_PER_PAGE, "visuals per page")?
+        check_visuals(page)?
+    }
+}
+
+priv fn check_conditions(conditions: Vec<Condition>, mut visits: u64) fails { ExportError } {
+    for condition in conditions {
+        within(condition.values.len(), MAX_FILTER_VALUES, "filter values")?
+        check_values(condition.values, mut visits)?
+    }
+}
+
+priv fn check_interaction(interaction: Interaction, mut visits: u64) fails { ExportError } {
+    check_version(interaction.schema_version, INTER_SCHEMA_VERSION)?
+    within(interaction.pages.len(), MAX_PAGES, "interaction page")?
+    within(interaction.global_filters.len(), MAX_FILTERS, "interaction global_filters")?
+    check_conditions(interaction.global_filters, mut visits)?
+    let names = Names.new()
+    for page in interaction.pages {
+        if page.page_id.is_empty() { fail value_error("page_id must be a non-empty string") }
+        if !names.claim(page.page_id) { fail value_error("Duplicate page_id detected: ${dv.pycompat.repr(page.page_id)}") }
+        within(page.filters.len(), MAX_FILTERS, "page filters")?
+        within(page.cross_filters.len(), MAX_CROSS_FILTERS, "page cross_filters")?
+        check_conditions(page.filters, mut visits)?
+    }
+}
+
+pub fn validate_inputs(request: ExportRequest) fails { ExportError } {
+    let .Some(model) = request.model.get_view(0) else { fail invalid("missing model for build_project") }
+    check_settings(request, model)?
+    check_entities(model.entities)?
+    check_metrics(model.metrics)?
+    let visits: u64 = 0
+    check_parameters(model.parameters, mut visits)?
+    check_filters(model.filters, mut visits)?
+    for expr in model.rls_expressions { validate_expression(expr)? }
+    check_datasets(request.datasets)?
+    for presentation in request.presentation { check_presentation(presentation)? }
+    for interaction in request.interaction { check_interaction(interaction, mut visits)? }
+}

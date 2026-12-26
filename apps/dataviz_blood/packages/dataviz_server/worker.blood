@@ -1,0 +1,123 @@
+namespace dv.dataviz_server
+
+priv const WORKER_START_FAILED: str = "Could not initialize worker runtime"
+priv const WORKER_FAILED: str = "Worker failed"
+priv const DROP_AFTER_NS: u64 = 1000000000
+priv const DROP_SLICE_NS: u64 = 10000000
+
+pub layer WorkerShutdown.Flag(stopping: std.sync.Atomic<bool>): dv.service_migration.WorkerShutdown {
+    fn requested() -> bool { stopping.load(.SeqCst) }
+}
+
+pub struct WorkerService {
+    pub runtime: Runtime
+    pub settings: dv.service_migration.WorkerSettings
+    pub sources: SourceCatalog
+    pub cipher: Option<dv.service_catalog.CredentialCipher>
+    pub isolated: bool
+}
+
+pub fn WorkerService.new(move runtime: Runtime) -> WorkerService needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.Log } fails { Refused } {
+    let settings = provide { dv.service_migration.Configuration.Environment } { dv.service_migration.worker_settings() catch { problem => fail refuse(problem.message) } }
+    let cipher = dv.service_catalog.CredentialCipher.from_environment() catch { problem => fail startup_refused(problem, problem.message) }
+    let sources = SourceCatalog.from_environment()?
+    WorkerService { runtime, settings, sources, cipher, isolated: false }
+}
+
+pub bundle WorkerHost = { ServerHost, std.sys.Env, dv.service_query.ObjectBackend, dv.service_connectors.HttpTransport, dv.service_migration.WorkerShutdown, std.Log }
+
+pub fn WorkerService.run(worker: WorkerService, pool: sql.pg.Pool) needs { WorkerHost } fails { Refused } { worker.run_task(pool, .None)? }
+
+priv fn WorkerService.run_task(worker: WorkerService, pool: sql.pg.Pool, ticket: Option<JobTicket>) needs { WorkerHost } fails { Refused } {
+    let runtime = worker.runtime.clone()
+    let configured = worker.sources.directory.is_some()
+    let listener = runtime.database.pg.clone()
+    provide {
+        dv.store_platform.Sessions.Dedicated(runtime.database), dv.service_query.SnapshotCache.Memory, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(runtime.limits, runtime.work),
+        AuthorizationRepository.Postgres(pool), MountedSecrets.Folder(worker.sources.secrets), dv.service_sources.PostgresSessions.VerifiedTls(worker.sources.authorities.clone()),
+        SourceDirectory.Catalog(worker.sources.directory.clone()), SourceSnapshots.Live(runtime.options), VersionRuntime.Canonical, SourceLeases.Postgres(pool, runtime), SourceFreshness.Artifacts,
+        dv.service_sources.TabularRefreshRepository.Postgres(pool), VersionPublisher.Live(pool, runtime),
+        dv.service_migration.DurableJobStore.Postgres(pool), dv.service_migration.LeaseWatch.Memory, dv.service_migration.CheckpointWriter.Leased, EnterpriseRefresh.Stored(pool, worker.cipher), JobHandler.Native(runtime), RefreshScheduler.Stored(pool),
+        TabularRefreshPoller.Managed(pool, configured), ExpiredDocuments.Stored(pool), ExpiredAnalyses.Stored(pool), dv.service_migration.WorkerClock.Monotonic,
+        dv.service_migration.JobListener.Postgres(listener), sql.pg.Pooled(pool), SnapshotStorage.Live(runtime.options), ImageObjects.Live, TenantCache.Live(runtime.options),
+        LifecycleEvents.Logged, dv.service_migration.MaintenanceStore.Postgres(runtime.lifecycle), ClaimRunner.Chosen(worker.isolated)
+    } {
+        if ticket is .Some(found) { return answer_ticket(found)? }
+        dv.service_migration.run_worker(worker.settings) catch { problem => fail refuse(problem.message) }
+    }
+}
+
+priv fn report_abandoned() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.Log } {
+    let configured = std.sys.Env.var("TMPDIR") ?? ""
+    let removed = dv.service_migration.remove_abandoned_directories(if configured.is_empty() { "/tmp" } else { configured })
+    if removed > 0 { std.Log.info("abandoned_directories_removed", [.Uint("removed", removed)]) }
+    let staging = dv.pycompat.strip(std.sys.Env.var("DATAVIZ_SNAPSHOT_STAGING_DIRECTORY") ?? "")
+    let uploads = dv.service_migration.remove_abandoned_uploads("${if staging.is_empty() { ".cache/dataset_snapshots" } else { staging }}/uploads")
+    if uploads > 0 { std.Log.info("abandoned_uploads_removed", [.Uint("removed", uploads)]) }
+}
+
+priv fn work_and_mark(worker: WorkerService, pool: sql.pg.Pool, stopping: std.sync.Atomic<bool>, ended: std.sync.Atomic<bool>) -> Result<(), Refused>
+    needs { ServerHost, std.sys.Env, dv.service_query.ObjectBackend } {
+    let outcome = provide { ServiceLog.Stderr, WorkerShutdown.Flag(stopping), dv.service_connectors.SystemDns, dv.service_connectors.PinnedTransport } { try worker.run(pool) }
+    ended.store(true, .SeqCst)
+    outcome
+}
+
+priv fn drop_running_job(ended: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let expires = std.sys.Clock.now() + DROP_AFTER_NS
+    while !ended.load(.SeqCst) {
+        if std.sys.Clock.now() >= expires {
+            provide { ServiceLog.Stderr } { std.Log.info("worker_loop_stopped") }
+            std.sys.Process.exit(0)
+            return
+        }
+        std.sys.Clock.sleep(std.time.nanos(DROP_SLICE_NS))
+    }
+}
+
+priv fn work_until_signal(worker: WorkerService, pool: sql.pg.Pool, watcher: std.sys.SignalWatcher) needs { Host, std.sys.Signals, dv.service_query.ObjectBackend } fails { Refused } {
+    let stopping = std.sync.Atomic.new<bool>(false)
+    let ended = std.sync.Atomic.new<bool>(false)
+    let outcome = scope {
+        let working = fork { work_and_mark(worker, pool, stopping, ended) }
+        while !ended.load(.SeqCst) {
+            match (try std.sys.Signals.wait(watcher, .Some(SIGNAL_SLICE_NS))) {
+                .Ok(.None) => {}
+                _ => break (),
+            }
+        }
+        stopping.store(true, .SeqCst)
+        drop_running_job(ended)
+        working.join_ok()
+    }
+    if outcome is .Err(_) { fail refuse(WORKER_FAILED) }
+}
+
+priv fn start_worker(storage: S3Settings, database_url: str, watcher: std.sys.SignalWatcher, attended: bool) needs { Host, std.sys.Signals, std.Log } fails { Refused } {
+    let objects = storage.options()?
+    let runtime = Runtime.from_environment(database_url) catch { _ => fail refuse(WORKER_START_FAILED) }
+    let pool = open_runtime_pool(database_url) catch { problem => fail startup_refused(problem, WORKER_START_FAILED) }
+    defer sql.pg.Pool.close(move pool)
+    if attended { report_abandoned() }
+    let worker = WorkerService.new(move runtime) catch { _ => fail refuse(WORKER_FAILED) }
+    worker.isolated = attended
+    let client = objects.client()
+    provide { http.DnsLookup, dv.service_connectors.DualStack, dv.service_connectors.SystemProxy(dv.service_connectors.ProxyRules.from_environment(), storage.endpoint_url.starts_with("https://")), http.Client.Reactor(client), Client.StoreHops(storage.allow_http), dv.service_query.ObjectBackend.S3(objects) } {
+        if attended { work_until_signal(worker, pool, watcher)? } else { run_ticket(worker, pool)? }
+    }
+}
+
+priv fn run_ticket(worker: WorkerService, pool: sql.pg.Pool) needs { ServerHost, std.sys.Env, dv.service_query.ObjectBackend } fails { Refused } {
+    let ticket = read_ticket()?
+    provide { ServiceLog.Stderr, dv.service_migration.WorkerShutdown.Never, dv.service_connectors.SystemDns, dv.service_connectors.PinnedTransport } { worker.run_task(pool, .Some(ticket))? }
+}
+
+pub fn worker_command() needs { Host, std.sys.Signals } fails { Refused } {
+    let database_url = secret("DATAVIZ_DATABASE_URL")?
+    let storage = S3Settings.from_environment()?
+    let _ = storage.options()?
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { _ => fail refuse(WORKER_START_FAILED) }
+    let outcome = provide { ServiceLog.Stderr } { try start_worker(storage, database_url, watcher, std.sys.Env.var(JOB_PROCESS_VARIABLE) != .Some("1")) }
+    let _ = try watcher.close()
+    outcome?
+}

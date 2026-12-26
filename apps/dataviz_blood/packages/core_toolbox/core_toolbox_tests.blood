@@ -1,0 +1,135 @@
+namespace dv.core_toolbox
+
+priv const SEED: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+priv fn call(op: str, given: str) -> str {
+    let reply = run("{\"protocol\":\"$PROTOCOL\",\"op\":\"$op\",\"args\":$given}").to_str() ?? ""
+    let start = "{\"protocol\":\"$PROTOCOL\",\"status\":"
+    assert reply.starts_with(start)
+    reply[start.len()..reply.len() - 1].clone()
+}
+
+priv fn discover(file: str) -> str { call("discover_case_surrogates", "{\"files\":[${std.json.encode(file)}]}") }
+
+priv fn report(content: str) -> std.json.Value {
+    let text = run("{\"protocol\":\"$PROTOCOL\",\"op\":\"report_json_generate_legacy\",\"args\":{\"content\":${std.json.encode(content)},\"id_seed\":\"$SEED\"}}").to_str() ?? ""
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split("/") {
+        let next = if step.byte(0) >= '0' && step.byte(0) <= '9' {
+            current.at_view(std.num.parse_u64(step) ?? 0)
+        } else {
+            current.get_view(step)
+        }
+        let .Some(found) = next else { return .Null }
+        current = found.to_owned()
+    }
+    current
+}
+
+priv fn config(value: std.json.Value) -> std.json.Value {
+    let text = at(value, "result/sections/0/visualContainers/0/config").as_str() ?? ""
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+test "Tableau marks map to visual types" {
+    assert call("visual_mapper_map_type", "{\"tipo\":\"Bar\"}") == "\"ok\",\"result\":\"clusteredColumnChart\""
+    assert call("visual_mapper_map_type", "{\"tipo\":null}") == "\"ok\",\"result\":\"columnChart\""
+    assert call("visual_mapper_map_type", "{\"tipo\":1}") == "\"rejected\",\"reason\":\"bad_visual_type\""
+    assert visual_type("HEATMAP") == "pivotTable"
+    assert visual_type("Gantt") == "table"
+}
+
+test "identifiers lose their quotes" {
+    assert unquoted(" 'It''s' ") == "It's"
+    assert unquoted("'") == ""
+    assert unquoted("''") == ""
+    assert unquoted("'a") == "'a"
+    assert call("pbip_case_surrogates_identifier", "{\"token\":1}") == "\"rejected\",\"reason\":\"bad_string_argument\""
+}
+
+test "case surrogates follow tables, columns and annotations" {
+    let file = "table 'My T'\n\tcolumn 'Sales A' = 1 = 2\n\t\tannotation PBI_Bridge_CaseOriginal = \"sales a\"  \n\tcolumn B\n\t\tannotation PBI_Bridge_CaseOriginal=\"b\"\n\t\tannotation Other = 1\n"
+    assert discover(file) == "\"ok\",\"result\":[[\"My T\",\"sales a\",\"Sales A\"],[\"My T\",\"b\",\"B\"]]"
+    assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal = \"x\"\nannotation PBI_Bridge_CaseOriginal = \"x\"\ncolumn B\nannotation PBI_Bridge_CaseOriginal = \"x\"") == "\"raised\",\"error\":{\"code\":\"ambiguous\",\"table\":\"T\",\"original\":\"x\"}"
+    assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal = x") == "\"raised\",\"error\":{\"code\":\"annotation_json\",\"file_index\":0,\"raw\":\"x\"}"
+    assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal =  ") == "\"raised\",\"error\":{\"code\":\"annotation_json\",\"file_index\":0,\"raw\":\" \"}"
+    assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal =") == "\"ok\",\"result\":[]"
+    for raw in ["\"\"", "1", "null", "{\"a\":1,\"a\":2}", "1e999"] {
+        assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal = $raw") == "\"raised\",\"error\":{\"code\":\"annotation_invalid\",\"file_index\":0}"
+    }
+    for raw in ["\"\\ud800\"", "[1,]", "\"a\" b", "01"] {
+        assert discover("table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal = $raw").contains("annotation_json")
+    }
+    assert discover("column A\nannotation PBI_Bridge_CaseOriginal = \"x\"") == "\"ok\",\"result\":[]"
+    assert discover(" table T\ncolumn A\nannotation PBI_Bridge_CaseOriginal = \"x\"") == "\"ok\",\"result\":[]"
+}
+
+test "lines match like the original patterns" {
+    assert table_name("table") == .None
+    assert table_name("table ") == .None
+    assert table_name("table  ") == .Some("")
+    assert table_name("tables x") == .None
+    assert column_name("  column = x") == .Some("= x")
+    assert column_name("column == x") == .Some("=")
+    assert column_name("column a\u{a0}=b") == .Some("a")
+    assert annotation_value("annotation PBI_Bridge_CaseOriginalX = 1") == .None
+}
+
+test "a dashboard becomes a page with its sheets" {
+    let value = report("<workbook><worksheet name='S'><table><rows>[ds].[none:Region:nk]</rows><cols>[ds].[sum:Sales.X:qk] [ds].[:Measure Names]</cols><datasource name='ds' caption='My.[Data]'/><mark class='Line'/><encoding><column name='[ds].[sum:Profit:qk]'/></encoding></table></worksheet><worksheet name='tooltip a'/><worksheet name='Free'/><dashboard name='D'><zone name='S' x='100' w='5' h='90000'/><zone name='gone'/></dashboard></workbook>")
+    assert at(value, "status").as_str() == .Some("ok")
+    assert at(value, "result/sections").len() == 2
+    assert at(value, "result/sections/0/displayName").as_str() == .Some("D")
+    let visual = at(value, "result/sections/0/visualContainers/0")
+    assert at(visual, "x").encode() == "1.0"
+    assert at(visual, "y").encode() == "100.0"
+    assert at(visual, "width").encode() == "100"
+    assert at(visual, "height").encode() == "900.0"
+    assert at(visual, "z").encode() == "0.0"
+    let inner = config(value)
+    assert at(inner, "singleVisual/visualType").as_str() == .Some("lineChart")
+    assert at(inner, "singleVisual/projections").encode() == "{\"Category\":[{\"queryRef\":\"MyData.sum\",\"active\":true}],\"Y\":[{\"queryRef\":\"MyData.Region\"}]}"
+    assert at(inner, "singleVisual/prototypeQuery/From/0").encode() == "{\"Name\":\"m\",\"Entity\":\"MyData\",\"Type\":0}"
+    assert at(inner, "singleVisual/vcObjects/title/0/properties/text/expr/Literal/Value").as_str() == .Some("'S'")
+    assert at(value, "result/sections/1/displayName").as_str() == .Some("Free")
+    assert at(value, "result/sections/1/visualContainers/0/x").encode() == "20"
+    assert (at(value, "result/sections/1/visualContainers/0/config").as_str() ?? "").contains("\"position\": {\"x\": 20, \"y\": 100, \"z\": 0, \"width\": 600")
+}
+
+test "identifiers derive from the seed and a counter" {
+    let ids = Ids { seed: seed_bytes(SEED) catch { Rejected { .. } => { assert false; return } }, counter: 0 }
+    let first = next_id(mut ids)
+    let second = next_id(mut ids)
+    assert first == "a9d6e500293a48bdb8cb"
+    assert second == "6061c4386d7a4788ba52"
+}
+
+test "tables become matrices and cards take one measure" {
+    let fields = Fields { rows: ["a"], cols: [], measures: ["m"], table: "T'x" }
+    let .Some(plain) = query_of("tableEx", fields) else { assert false; return }
+    assert plain.projections.encode() == "{\"Rows\":[{\"queryRef\":\"Tx.a\",\"active\":true}],\"Values\":[{\"queryRef\":\"Tx.a\"},{\"queryRef\":\"Tx.m\"}]}"
+    let .Some(card) = query_of("card", fields) else { assert false; return }
+    assert card.projections.encode() == "{\"Data\":[{\"queryRef\":\"Tx.m\"}]}"
+    let .Some(chart) = query_of("lineChart", Fields { rows: ["a"], cols: ["a"], measures: ["m"], table: "" }) else { assert false; return }
+    assert chart.projections.encode() == "{\"Category\":[{\"queryRef\":\".a\",\"active\":true}],\"Y\":[{\"queryRef\":\".m\"}]}"
+    assert chart.prototype.encode().contains("\"Name\":\"t\",\"Entity\":\"\"")
+    assert query_of("card", Fields { rows: [], cols: [], measures: [], table: "T" }).is_none()
+}
+
+test "unsafe or broken reports are refused" {
+    assert at(report("<a>"), "error/code").as_str() == .Some("xml_parse")
+    assert at(report("<!DOCTYPE a [<!ATTLIST a b CDATA 'x'>]><a/>"), "reason").as_str() == .Some("dtd_attribute_defaults")
+    assert at(report("<!DOCTYPE a [<!ENTITY e 'x'>]><a>&e;</a>"), "status").as_str() == .Some("ok")
+    assert at(report("<!-- 5% --><a/>"), "reason").as_str() == .Some("dtd_attribute_defaults")
+    assert at(report("<!DOCTYPE a [<!ENTITY a '&b;'><!ENTITY b '&a;'>]><a>&a;</a>"), "error/code").as_str() == .Some("xml_parse")
+    assert at(report("<w><dashboard><zone name=\"it's\"/></dashboard></w>"), "error").encode() == "{\"code\":\"xpath_name\",\"name\":\"it's\"}"
+    let sized = "<w><worksheet name='S'><t/></worksheet><dashboard><zone name='S' x='SIZE'/></dashboard></w>"
+    assert at(report(sized.replace("SIZE", "abc")), "error").encode() == "{\"code\":\"float_value\",\"value\":\"abc\"}"
+    assert at(report(sized.replace("SIZE", "inf")), "reason").as_str() == .Some("non_finite_number")
+    assert at(report(sized.replace("SIZE", " 1_0 ")), "result/sections/0/visualContainers/0/x").encode() == "0.1"
+    assert call("report_json_generate_legacy", "{\"content\":\"<a/>\",\"id_seed\":\"00\"}").contains("bad_hex_argument")
+}

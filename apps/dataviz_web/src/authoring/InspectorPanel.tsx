@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Filter, Metric, Operation, PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './types';
+import { modelLabel } from './modelLabel';
 import type { ModelInspectorPaneProps, ModelPaneDraftState } from './modeling/ModelInspectorPane';
+import { tr } from '../uiText';
 
 const VisualProperties = React.lazy(() => import('./VisualProperties'));
 
 export interface InspectorPanelProps {
   canvas: PresentationSnapshot['canvas'];
+  hidden?: boolean;
+  narrow?: boolean;
   model: SemanticModel;
   selected: VisualLayoutSpec | null;
   onAddVisual: (kind: string) => void;
@@ -22,20 +26,24 @@ export interface InspectorPanelProps {
 let cachedModelPane: React.ComponentType<ModelInspectorPaneProps> | null = null;
 const defaultLoadModelPane = () => import('./modeling/ModelInspectorPane');
 
-const VISUAL_KINDS = [
-  ['card', 'KPI'], ['bar', 'Barras'], ['stacked_bar', 'Barras apiladas'],
-  ['percent_stacked_bar', 'Barras 100%'], ['column', 'Columnas'],
-  ['stacked_column', 'Columnas apiladas'], ['percent_stacked_column', 'Columnas 100%'],
-  ['line', 'Línea'], ['area', 'Área'], ['stacked_area', 'Área apilada'],
-  ['combo', 'Combinado'], ['ribbon', 'Cintas'], ['pie', 'Torta'], ['donut', 'Dona'],
-  ['scatter', 'Dispersión'], ['lollipop', 'Paleta'], ['table', 'Tabla'], ['matrix', 'Matriz'],
-  ['treemap', 'Treemap'], ['heatmap', 'Mapa de calor'], ['histogram', 'Histograma'],
-  ['box_plot', 'Caja y bigotes'], ['bullet', 'Bullet'], ['pareto', 'Pareto'],
-  ['waterfall', 'Cascada'], ['funnel', 'Embudo'], ['gauge', 'Indicador'],
-  ['packed_bubbles', 'Burbujas'], ['gantt', 'Gantt'],
-  ['map', 'Mapa'], ['slicer', 'Segmentador'],
-  ['decomposition_tree', 'Árbol de descomposición'], ['key_influencers', 'Influenciadores clave'],
-  ['qna', 'Preguntas y respuestas'],
+const visualKinds = () => [
+  ['card', 'KPI'], ['bar', tr('Barras', 'Bars')], ['stacked_bar', tr('Barras apiladas', 'Stacked bars')],
+  ['percent_stacked_bar', tr('Barras 100%', '100% bars')], ['column', tr('Columnas', 'Columns')],
+  ['stacked_column', tr('Columnas apiladas', 'Stacked columns')], ['percent_stacked_column', tr('Columnas 100%', '100% columns')],
+  ['line', tr('Línea', 'Line')], ['area', tr('Área', 'Area')], ['stacked_area', tr('Área apilada', 'Stacked area')],
+  ['percent_stacked_area', tr('Área 100%', '100% area')], ['multi_row_card', tr('Tarjeta de varias filas', 'Multi-row card')],
+  ['combo', tr('Combinado', 'Combo')], ['ribbon', tr('Cintas', 'Ribbon')], ['pie', tr('Torta', 'Pie')], ['donut', tr('Dona', 'Donut')],
+  ['scatter', tr('Dispersión', 'Scatter')], ['lollipop', tr('Paleta', 'Lollipop')], ['table', tr('Tabla', 'Table')], ['matrix', tr('Matriz', 'Matrix')],
+  ['treemap', 'Treemap'], ['heatmap', tr('Mapa de calor', 'Heatmap')], ['histogram', tr('Histograma', 'Histogram')],
+  ['box_plot', tr('Caja y bigotes', 'Box plot')], ['bullet', 'Bullet'], ['pareto', 'Pareto'],
+  ['waterfall', tr('Cascada', 'Waterfall')], ['funnel', tr('Embudo', 'Funnel')], ['gauge', tr('Indicador', 'Gauge')],
+  ['packed_bubbles', tr('Burbujas', 'Bubbles')], ['gantt', 'Gantt'],
+  ['circle_view', tr('Círculos', 'Circles')], ['density', tr('Densidad', 'Density')], ['radar', 'Radar'], ['sankey', 'Sankey'],
+  ['sunburst', tr('Proyección solar', 'Sunburst')], ['word_cloud', tr('Nube de palabras', 'Word cloud')], ['polygon', tr('Polígonos', 'Polygons')],
+  ['shape', tr('Forma', 'Shape')],
+  ['map', tr('Mapa', 'Map')], ['slicer', tr('Segmentador', 'Slicer')],
+  ['decomposition_tree', tr('Árbol de descomposición', 'Decomposition tree')], ['key_influencers', tr('Influenciadores clave', 'Key influencers')],
+  ['qna', tr('Preguntas y respuestas', 'Questions and answers')],
 ] as const;
 
 const R = (x: number, y: number, width: number, height: number, fillOpacity?: number, extra?: React.SVGProps<SVGRectElement>) => (
@@ -82,6 +90,16 @@ const VISUAL_ICONS: Record<string, React.ReactNode> = {
   stacked_column: <>{R(2, 2.5, 3.6, 6)}{R(2, 9, 3.6, 6, 0.55)}{R(7, 4.5, 3.6, 4)}{R(7, 9, 3.6, 7, 0.55)}{R(12, 2.5, 3.6, 8)}{R(12, 11, 3.6, 3, 0.55)}</>,
   table: <>{R(2, 2, 12, 12, undefined, { fill: 'none', rx: 1, strokeWidth: 1.5 })}{L(2, 6, 14, 6)}{L(8, 6, 8, 14)}</>,
   treemap: <>{R(1.5, 1.5, 7, 6)}{R(9, 1.5, 6, 6, 0.55)}{R(1.5, 8.5, 4, 6, 0.55)}{R(6.5, 8.5, 9, 6)}</>,
+  circle_view: <>{C(4, 4, 1.7)}{C(4, 9, 1.7, { fillOpacity: 0.55 })}{C(4, 13, 1.7)}{C(11, 3, 1.7)}{C(11, 7, 1.7, { fillOpacity: 0.55 })}{C(11, 12, 1.7)}</>,
+  density: <>{C(8, 8, 6.5, { fillOpacity: 0.25, stroke: 'none' })}{C(7, 8, 4, { fillOpacity: 0.45, stroke: 'none' })}{C(6.5, 8, 2, { stroke: 'none' })}</>,
+  multi_row_card: <>{R(1.5, 1.5, 13, 5.5, undefined, { fill: 'none', rx: 1, strokeWidth: 1.4 })}{R(1.5, 9, 13, 5.5, undefined, { fill: 'none', rx: 1, strokeWidth: 1.4 })}{L(4, 4.2, 9, 4.2, 1.4)}{L(4, 11.7, 9, 11.7, 1.4)}</>,
+  percent_stacked_area: <><polygon points="1,1.5 15,1.5 15,7 10,9 6,6 1,8" /><polygon fillOpacity="0.5" points="1,14 1,8 6,6 10,9 15,7 15,14" /></>,
+  polygon: <polygon fillOpacity="0.6" points="2,5 8,1.5 14,6 11,14 4,12" />,
+  radar: <><polygon fill="none" points="8,1.5 14.5,6.5 12,14 4,14 1.5,6.5" strokeWidth="1.2" /><polygon points="8,4 12,7 10,11.5 5.5,12 4,7.5" stroke="none" /></>,
+  sankey: <><path d="M1 3 C8 3 8 2 15 2 V6 C8 6 8 8 1 8 Z" stroke="none" /><path d="M1 9 C8 9 8 9 15 9 V14 C8 14 8 12 1 12 Z" fillOpacity="0.5" stroke="none" /></>,
+  shape: <>{R(1.5, 1.5, 8, 8)}{C(10.5, 10.5, 4, { fillOpacity: 0.5 })}</>,
+  sunburst: <>{C(8, 8, 2.6, { fill: 'none', strokeWidth: 2 })}<path d="M8 1.5 A6.5 6.5 0 0 1 14.5 8" fill="none" strokeWidth="2.4" /><path d="M13 12 A6.5 6.5 0 0 1 2 10.5" fill="none" strokeOpacity="0.55" strokeWidth="2.4" /></>,
+  word_cloud: <>{R(2, 6.5, 12, 3.4)}{R(4, 2.5, 6, 2, 0.6)}{R(7, 11.8, 7, 2, 0.6)}{R(1.5, 11.8, 4, 1.6, 0.4)}</>,
   waterfall: <>{R(1, 2, 3.2, 3)}{R(4.8, 6, 3.2, 3, 0.55)}{R(8.6, 10, 3.2, 3)}{R(12.4, 5, 3.2, 3, 0.55)}</>,
 };
 
@@ -93,6 +111,8 @@ const VisualIcon: React.FC<{ kind: string }> = ({ kind }) => (
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   canvas,
+  hidden,
+  narrow,
   model,
   selected,
   onAddVisual,
@@ -126,7 +146,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         if (cancelled) {return;}
         const resolved = mod.default ?? mod.ModelInspectorPane ?? null;
         if (!resolved) {
-          setModelPaneError('No se pudo cargar el editor de modelo.');
+          setModelPaneError(tr('No se pudo cargar el editor de modelo.', 'The model editor could not be loaded.'));
           return;
         }
         if (!loadModelPane) {cachedModelPane = resolved;}
@@ -134,7 +154,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       })
       .catch((error: unknown) => {
         if (cancelled) {return;}
-        setModelPaneError(error instanceof Error ? error.message : 'No se pudo cargar el editor de modelo.');
+        setModelPaneError(error instanceof Error ? error.message : tr('No se pudo cargar el editor de modelo.', 'The model editor could not be loaded.'));
       });
     return () => {
       cancelled = true;
@@ -144,7 +164,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const fields = tab === 'model' ? model.entities.flatMap((entity) => entity.fields.map((field) => ({
     entity: entity.name,
     key: `${entity.name}.${field.name}`,
-    label: field.name,
+    label: modelLabel(field),
+    name: field.name,
   }))) : [];
   const selectedFilterField = fields.find((f) => f.key === filterField) ?? fields[0];
 
@@ -152,18 +173,32 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     event: React.KeyboardEvent<HTMLButtonElement>,
     current: 'visual' | 'model',
   ) => {
-    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {return;}
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {return;}
     event.preventDefault();
-    const next = current === 'visual' ? 'model' : 'visual';
+    const next = event.key === 'Home' ? 'visual' : event.key === 'End' ? 'model' : current === 'visual' ? 'model' : 'visual';
     setTab(next);
     document.getElementById(`dv-inspector-tab-${next}`)?.focus();
   };
 
+  const picker = tab === 'visual' && (
+    <div aria-label={tr('Agregar visual', 'Add visual')} className="dv-visual-picker" role="group">
+      {visualKinds().map(([kind, label]) => (
+        <button key={kind} onClick={() => onAddVisual(kind)} title={tr(`Agregar ${label}`, `Add ${label}`)} type="button">
+          <VisualIcon kind={kind} />
+          <span>{label}</span>
+        </button>
+      ))}
+    </div>
+  );
+
   return (
-    <aside className="dv-inspector" aria-label="Propiedades y modelo">
+    <aside className="dv-inspector" aria-label={tr('Propiedades y modelo', 'Properties and model')} hidden={hidden}>
       <div
         className="dv-inspector-head dv-clickable-pane-header"
-        aria-label="Minimizar visualizaciones"
+        hidden={narrow}
+        aria-label={tr('Minimizar visualizaciones', 'Minimize visualizations')}
+        aria-expanded="true"
+        data-pane-toggle="visual"
         onClick={onCollapse}
         onKeyDown={(event) => {
           if (event.key === 'Enter' || event.key === ' ') {
@@ -173,39 +208,34 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         }}
         role="button"
         tabIndex={0}
-        title="Minimizar panel de visualizaciones"
+        title={tr('Minimizar panel de visualizaciones', 'Minimize visualizations panel')}
       >
-        <span className="dv-pane-title"><span aria-hidden="true" className="dv-pane-icon">▤</span><strong>Visualizaciones</strong></span>
+        <span className="dv-pane-title"><span aria-hidden="true" className="dv-pane-icon">▤</span><strong>{tr('Visualizaciones', 'Visualizations')}</strong></span>
         {onCollapse && (
           <span aria-hidden="true" className="dv-pane-collapse">»</span>
         )}
       </div>
       <div className="dv-inspector-tabs" role="tablist" aria-label="Inspector">
         <button aria-controls="dv-inspector-panel-visual" aria-selected={tab === 'visual'} id="dv-inspector-tab-visual" onClick={() => setTab('visual')} onKeyDown={(e) => selectTabFromKeyboard(e, 'visual')} role="tab" tabIndex={tab === 'visual' ? 0 : -1} type="button">Visual</button>
-        <button aria-controls="dv-inspector-panel-model" aria-selected={tab === 'model'} id="dv-inspector-tab-model" onClick={() => setTab('model')} onKeyDown={(e) => selectTabFromKeyboard(e, 'model')} role="tab" tabIndex={tab === 'model' ? 0 : -1} type="button">Modelo</button>
+        <button aria-controls="dv-inspector-panel-model" aria-selected={tab === 'model'} id="dv-inspector-tab-model" onClick={() => setTab('model')} onKeyDown={(e) => selectTabFromKeyboard(e, 'model')} role="tab" tabIndex={tab === 'model' ? 0 : -1} type="button">{tr('Modelo', 'Model')}</button>
       </div>
 
       {tab === 'visual' && (
-        <div aria-labelledby="dv-inspector-tab-visual" className="dv-inspector-body" id="dv-inspector-panel-visual" role="tabpanel">
+        <div aria-labelledby="dv-inspector-tab-visual" className="dv-inspector-body" id="dv-inspector-panel-visual" key={narrow ? selected?.id : undefined} role="tabpanel">
           <section className="dv-property-section">
-            <div className="dv-section-heading"><h2>Visualizaciones</h2></div>
-            <div aria-label="Agregar visual" className="dv-visual-picker" role="group">
-              {VISUAL_KINDS.map(([kind, label]) => (
-                <button key={kind} onClick={() => onAddVisual(kind)} title={`Agregar ${label}`} type="button">
-                  <VisualIcon kind={kind} />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
+            {narrow && selected ? <details><summary>{tr('Agregar visual', 'Add visual')}</summary>{picker}</details> : <>
+              <div className="dv-section-heading"><h2>{narrow ? tr('Agregar visual', 'Add visual') : tr('Visualizaciones', 'Visualizations')}</h2></div>
+              {picker}
+            </>}
           </section>
           {selected ? (
-            <React.Suspense fallback={<p role="status">Cargando propiedades…</p>}>
-              <VisualProperties canvas={canvas} kinds={VISUAL_KINDS} model={model} onUpdateVisual={onUpdateVisual} selected={selected} />
+            <React.Suspense fallback={<p role="status">{tr('Cargando propiedades…', 'Loading properties…')}</p>}>
+              <VisualProperties canvas={canvas} kinds={visualKinds()} model={model} onUpdateVisual={onUpdateVisual} selected={selected} />
             </React.Suspense>
-          ) : (
+          ) : !narrow && (
             <div className="dv-inspector-empty">
-              <strong>Selecciona un visual</strong>
-              <p>Haz clic en el canvas para editar tipo, datos, posición, tamaño y color.</p>
+              <strong>{tr('Selecciona un visual', 'Select a visual')}</strong>
+              <p>{tr('Haz clic en el lienzo para editar tipo, datos, posición, tamaño y color.', 'Click on the canvas to edit type, data, position, size and color.')}</p>
             </div>
           )}
         </div>
@@ -224,29 +254,29 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           ) : modelPaneError ? (
             <section className="dv-property-section" role="alert">
               <p className="dv-proposal-error">{modelPaneError}</p>
-              <button onClick={() => setModelPaneRetry((n) => n + 1)} type="button">Reintentar</button>
+              <button onClick={() => setModelPaneRetry((n) => n + 1)} type="button">{tr('Reintentar', 'Retry')}</button>
             </section>
           ) : (
             <section className="dv-property-section" role="status" aria-busy="true">
-              <p>Cargando editor de modelo…</p>
+              <p>{tr('Cargando editor de modelo…', 'Loading model editor…')}</p>
             </section>
           )}
 
           <section className="dv-property-section">
-            <div className="dv-section-heading"><h2>Filtros</h2><span>{model.filters.length}</span></div>
+            <div className="dv-section-heading"><h2>{tr('Filtros', 'Filters')}</h2><span>{model.filters.length}</span></div>
             <div className="dv-compact-form">
-              <label>Nombre<input value={filterName} onChange={(e) => setFilterName(e.target.value)} placeholder="SoloNorte" /></label>
-              <label>Campo<select value={selectedFilterField?.key ?? ''} onChange={(e) => setFilterField(e.target.value)}>{fields.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></label>
-              <label>Valor<input value={filterValue} onChange={(e) => setFilterValue(e.target.value)} /></label>
+              <label>{tr('Nombre', 'Name')}<input value={filterName} onChange={(e) => setFilterName(e.target.value)} placeholder="SoloNorte" /></label>
+              <label>{tr('Campo', 'Field')}<select value={selectedFilterField?.key ?? ''} onChange={(e) => setFilterField(e.target.value)}>{fields.map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}</select></label>
+              <label>{tr('Valor', 'Value')}<input value={filterValue} onChange={(e) => setFilterValue(e.target.value)} /></label>
               <button disabled={!filterName.trim() || !selectedFilterField} onClick={() => {
                 if (!selectedFilterField) {return;}
-                onAddFilter({ name: filterName.trim(), operator: 'eq', target: { entity: selectedFilterField.entity, kind: 'field_ref', name: selectedFilterField.label }, values: [filterValue] });
+                onAddFilter({ name: filterName.trim(), operator: 'eq', target: { entity: selectedFilterField.entity, kind: 'field_ref', name: selectedFilterField.name }, values: [filterValue] });
                 setFilterName('');
-              }} type="button">Crear filtro</button>
+              }} type="button">{tr('Crear filtro', 'Create filter')}</button>
             </div>
             <ul className="dv-model-list">
-              {model.filters.length === 0 && <li className="dv-list-empty">No hay filtros persistentes.</li>}
-              {model.filters.map((f) => <li key={f.name}><span><strong>{f.name}</strong><small>{f.operator} · {String(f.values?.[0] ?? '')}</small></span><button aria-label={`Eliminar filtro ${f.name}`} onClick={() => onRemoveFilter(f.name)} type="button">Eliminar</button></li>)}
+              {model.filters.length === 0 && <li className="dv-list-empty">{tr('No hay filtros persistentes.', 'No saved filters.')}</li>}
+              {model.filters.map((f) => <li key={f.name}><span><strong>{f.name}</strong><small>{f.operator} · {String(f.values?.[0] ?? '')}</small></span><button aria-label={tr(`Eliminar filtro ${f.name}`, `Delete filter ${f.name}`)} onClick={() => onRemoveFilter(f.name)} type="button">{tr('Eliminar', 'Delete')}</button></li>)}
             </ul>
           </section>
         </div>

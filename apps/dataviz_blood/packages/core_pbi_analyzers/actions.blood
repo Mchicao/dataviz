@@ -1,0 +1,412 @@
+namespace dv.core_pbi_analyzers
+
+priv const TOOLTIP_PAGE: i64 = 1
+priv const NAVIGATOR_BUTTONS: u64 = 100
+priv const UNSUPPORTED_STATE: str = "bookmark state is not supported"
+priv const DATA_STATE: str = "bookmark changes data state"
+priv const DISPLAY_STATE: str = "bookmark changes display state"
+priv const MISSING_PAGE: str = "bookmark page is missing"
+priv const OTHER_PAGE: str = "bookmark changes a page that it does not open"
+
+priv struct Section {
+    kind: i64
+    drillthrough: Option<Vec<std.json.Value>>
+}
+
+priv struct Report {
+    sections: std.BTreeMap<str, Section>
+    pages: Vec<std.json.Value>
+    bookmarks: std.json.Value
+}
+
+priv struct Scope {
+    data: bool
+    display: bool
+    targets: Option<std.BTreeSet<str>>
+}
+
+priv struct BookmarkEffect {
+    target: Option<str>
+    shown: std.BTreeSet<str>
+    hidden: std.BTreeSet<str>
+}
+
+priv struct StateError {
+    reason: str
+}
+
+priv fn state_error(reason: str) -> StateError { StateError { reason: reason.clone() } }
+
+priv fn literal(value: std.json.Value) -> Option<str> { along(value, ["expr", "Literal", "Value"]).as_str() }
+
+priv fn literal_text(value: std.json.Value) -> Option<str> {
+    let inner = unquoted(literal(value)?)?
+    if inner.len() <= 1024 && !inner.contains("\0") { .Some(inner.replace("''", "'")) } else { .None }
+}
+
+priv fn drillthrough_fields(page: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    let seen: std.BTreeSet<(str, str)> = std.BTreeSet.new<(str, str)>()
+    for filter in list_or_empty(embedded(at(page, "filters"))?) {
+        if as_u64(at(filter, "howCreated")) != .Some(5) { continue }
+        let column = along(filter, ["expression", "Column"])
+        let entity = identifier(along(column, ["Expression", "SourceRef", "Entity"]))?
+        let property = identifier(at(column, "Property"))?
+        if seen.insert((entity.clone(), property.clone())) {
+            out.push(record([("entity", text(entity)), ("property", text(property))]))
+        }
+    }
+    .Some(out)
+}
+
+priv fn section(page: std.json.Value) -> Section {
+    let config = embedded(at(page, "config")) ?? std.json.Value.Null
+    Section { kind: as_i64(at(config, "type")) ?? 0, drillthrough: drillthrough_fields(page) }
+}
+
+priv fn find_bookmark(items: std.json.Value, name: str, depth: u64) -> Option<std.json.Value> {
+    if depth > 8 { return .None }
+    for item in list(items)? {
+        if is_text(at(item, "name"), name) { return .Some(item.clone()) }
+        if find_bookmark(at(item, "children"), name, depth + 1) is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn has_neutral_filters(value: std.json.Value) -> bool {
+    if value.is_null() { return true }
+    let .Object { values, .. } = value else { return false }
+    for i in 0..values.len() {
+        let .Some(items) = list(values.get(i)) else { return false }
+        for item in items { if !item.is_object() || !at(item, "filter").is_null() { return false } }
+    }
+    true
+}
+
+priv fn is_empty_object(value: std.json.Value) -> bool { value.is_object() && value.len() == 0 }
+
+priv fn bookmark_targets(options: std.json.Value) -> Option<std.BTreeSet<str>> fails { StateError } {
+    if !is_bool(at(options, "applyOnlyToTargetVisuals"), true) { return .None }
+    let .Some(names) = list(at(options, "targetVisualNames")) else { fail state_error(UNSUPPORTED_STATE) }
+    let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for name in names {
+        let .Some(found) = name.as_str() else { fail state_error(UNSUPPORTED_STATE) }
+        out.insert(found)
+    }
+    .Some(out)
+}
+
+priv fn authored_visuals(report: Report, page_id: str) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    let index: u64 = 0
+    for page in report.pages {
+        if label(at(page, "name"), "section_$index") == .Some(page_id.clone()) {
+            for visual in list_or_empty(at(page, "visualContainers")) {
+                let config = embedded(at(visual, "config")) ?? std.json.Value.Null
+                if at(config, "name").as_str() is .Some(name) && has(config, "singleVisual") { out.insert(name, at(config, "singleVisual")) }
+            }
+            return out
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn is_authored(authored: std.json.Value, card: str, entry: std.json.Value, name: str, value: std.json.Value) -> bool {
+    for item in list_or_empty(along(authored, ["objects", card.clone()])) {
+        if has(item, "selector") != has(entry, "selector") || !dv.json.same(at(item, "selector"), at(entry, "selector")) { continue }
+        if at(item, "properties").get_view(name) is .Some(found) && dv.json.same(found.to_owned(), value) { return true }
+    }
+    false
+}
+
+priv fn check_objects(objects: std.json.Value, authored: std.json.Value, scope: Scope) fails { StateError } {
+    let .Object { keys: operations, values: changes } = objects else { fail state_error(UNSUPPORTED_STATE) }
+    for i in 0..operations.len() {
+        if operations.get(i) != "merge" {
+            if scope.display { fail state_error(DISPLAY_STATE) }
+            continue
+        }
+        let .Object { keys: cards, values: groups } = changes.get(i) else { fail state_error(UNSUPPORTED_STATE) }
+        for j in 0..cards.len() {
+            let .Some(entries) = list(groups.get(j)) else { fail state_error(UNSUPPORTED_STATE) }
+            for entry in entries {
+                let .Object { keys: names, values } = at(entry, "properties") else { fail state_error(UNSUPPORTED_STATE) }
+                for k in 0..names.len() {
+                    if cards.get(j) == "general" && names.get(k) == "filter" {
+                        if scope.data { fail state_error(DATA_STATE) }
+                        continue
+                    }
+                    if scope.display && !is_authored(authored, cards.get(j), entry, names.get(k), values.get(k)) { fail state_error(DISPLAY_STATE) }
+                }
+            }
+        }
+    }
+}
+
+priv fn single_visual_state(value: std.json.Value, authored: std.json.Value, scope: Scope) -> bool fails { StateError } {
+    let .Object { keys, values } = value else { fail state_error(UNSUPPORTED_STATE) }
+    let hidden = false
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "visualType" => {}
+            "objects" => if (scope.data || scope.display) && !is_empty_object(values.get(i)) { check_objects(values.get(i), authored, scope)? },
+            "display" => if scope.display {
+                if !is_text(at(values.get(i), "mode"), "hidden") { fail state_error(DISPLAY_STATE) }
+                hidden = true
+            },
+            "activeProjections" | "orderBy" | "expansionStates" => if scope.data { fail state_error(DATA_STATE) },
+            _ => fail state_error(UNSUPPORTED_STATE),
+        }
+    }
+    hidden
+}
+
+priv fn visual_state(visual: std.json.Value, authored: std.json.Value, scope: Scope) -> bool fails { StateError } {
+    let .Object { keys, values } = visual else { fail state_error(UNSUPPORTED_STATE) }
+    let hidden = false
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) { fail state_error(DATA_STATE) },
+            "singleVisual" => { hidden = single_visual_state(values.get(i), authored, scope)? }
+            _ => fail state_error(UNSUPPORTED_STATE),
+        }
+    }
+    hidden
+}
+
+priv fn set_flag(mut effect: BookmarkEffect, name: str, hidden: bool) {
+    let _ = if hidden { effect.hidden.insert(name.clone()) } else { effect.shown.insert(name.clone()) }
+}
+
+priv fn is_target(scope: Scope, name: str) -> bool {
+    if scope.targets is .Some(targets) { targets.contains(name) } else { true }
+}
+
+priv fn group_state(groups: std.json.Value, scope: Scope, depth: u64, mut effect: BookmarkEffect) fails { StateError } {
+    if depth > 64 { fail state_error(UNSUPPORTED_STATE) }
+    let .Object { keys, values } = groups else { fail state_error(UNSUPPORTED_STATE) }
+    for i in 0..keys.len() {
+        let group = values.get(i)
+        let .Object { keys: parts, .. } = group else { fail state_error(UNSUPPORTED_STATE) }
+        for j in 0..parts.len() { if parts.get(j) != "isHidden" && parts.get(j) != "children" { fail state_error(DISPLAY_STATE) } }
+        if is_target(scope, keys.get(i)) { set_flag(mut effect, keys.get(i), is_bool(at(group, "isHidden"), true)) }
+        if has(group, "children") { group_state(at(group, "children"), scope, depth + 1, mut effect)? }
+    }
+}
+
+priv fn section_visuals(value: std.json.Value, name: str, report: Report, scope: Scope, mut effect: BookmarkEffect) fails { StateError } {
+    let .Object { keys, values } = value else { fail state_error(UNSUPPORTED_STATE) }
+    let authored: Option<std.BTreeMap<str, std.json.Value>> = .None
+    for i in 0..keys.len() {
+        if !is_target(scope, keys.get(i)) { continue }
+        let visual = values.get(i)
+        let own = std.json.Value.Null
+        let objects = along(visual, ["singleVisual", "objects"])
+        if (scope.data || scope.display) && objects.is_object() && !is_empty_object(objects) {
+            if authored.is_none() { authored = .Some(authored_visuals(report, name)) }
+            if authored is .Some(found) { own = found.get_cloned(keys.get(i)) ?? std.json.Value.Null }
+        }
+        let hidden = visual_state(visual, own, scope)?
+        if scope.display { set_flag(mut effect, keys.get(i), hidden) }
+    }
+}
+
+priv fn section_state(entry: std.json.Value, name: str, report: Report, scope: Scope, mut effect: BookmarkEffect) fails { StateError } {
+    let .Object { keys, values } = entry else { fail state_error(UNSUPPORTED_STATE) }
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "visualContainers" => section_visuals(values.get(i), name, report, scope, mut effect)?,
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) { fail state_error(DATA_STATE) },
+            "visualContainerGroups" => if scope.display { group_state(values.get(i), scope, 0, mut effect)? },
+            _ => fail state_error(UNSUPPORTED_STATE),
+        }
+    }
+}
+
+priv fn changes_only_filter_pane(value: std.json.Value) -> bool {
+    let .Object { keys, values } = value else { return false }
+    for i in 0..keys.len() {
+        if keys.get(i) != "merge" { return false }
+        let .Object { keys: names, .. } = values.get(i) else { return false }
+        for j in 0..names.len() { if names.get(j) != "outspacePane" { return false } }
+    }
+    true
+}
+
+priv fn sections_state(value: std.json.Value, report: Report, scope: Scope, mut effect: BookmarkEffect) -> Vec<str> fails { StateError } {
+    let .Object { keys, values } = value else { fail state_error(UNSUPPORTED_STATE) }
+    let changed: Vec<str> = []
+    for i in 0..keys.len() {
+        if !report.sections.contains(keys.get(i)) { fail state_error(MISSING_PAGE) }
+        let before = effect.shown.len() + effect.hidden.len()
+        section_state(values.get(i), keys.get(i), report, scope, mut effect)?
+        if effect.shown.len() + effect.hidden.len() > before { changed.push(keys.get(i).clone()) }
+    }
+    changed
+}
+
+priv fn bookmark_effect(bookmark: std.json.Value, report: Report, page_id: str) -> BookmarkEffect fails { StateError } {
+    if has(bookmark, "children") { fail state_error(UNSUPPORTED_STATE) }
+    let state = at(bookmark, "explorationState")
+    let .Object { keys, values } = state else { fail state_error(UNSUPPORTED_STATE) }
+    let options = at(bookmark, "options")
+    let scope = Scope {
+        data: !is_bool(at(options, "suppressData"), true),
+        display: !is_bool(at(options, "suppressDisplay"), true),
+        targets: bookmark_targets(options)?,
+    }
+    let effect = BookmarkEffect { target: .None, shown: std.BTreeSet.new<str>(), hidden: std.BTreeSet.new<str>() }
+    let changed: Vec<str> = []
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "version" | "activeSection" => {}
+            "filters" => if scope.data && !has_neutral_filters(values.get(i)) { fail state_error(DATA_STATE) },
+            "objects" => if scope.display && !changes_only_filter_pane(values.get(i)) { fail state_error(DISPLAY_STATE) },
+            "sections" => { changed = sections_state(values.get(i), report, scope, mut effect)? }
+            _ => fail state_error(UNSUPPORTED_STATE),
+        }
+    }
+    if !is_bool(at(options, "suppressActiveSection"), true) {
+        let target = at(state, "activeSection").as_str() ?? { fail state_error(MISSING_PAGE) }
+        if !is_visible_page(report, target) { fail state_error(MISSING_PAGE) }
+        effect.target = .Some(target)
+    }
+    let opened = effect.target ?? page_id
+    for page in changed { if page != opened { fail state_error(OTHER_PAGE) } }
+    effect
+}
+
+priv fn is_visible_page(report: Report, name: str) -> bool {
+    report.sections.get_cloned(name) is .Some(found) && found.kind != TOOLTIP_PAGE
+}
+
+priv fn action(kind: str, target: Option<str>, fields: Vec<std.json.Value>, reason: Option<str>) -> std.json.Value {
+    record([
+        ("kind", text(kind)),
+        ("target_page", optional_text(target)),
+        ("fields", array(fields.clone())),
+        ("reason", optional_text(reason)),
+    ])
+}
+
+priv fn refused_action(kind: str, reason: str) -> std.json.Value { action(kind, .None, [], .Some(reason.clone())) }
+
+priv fn link_property(entries: Vec<std.json.Value>, key: str) -> std.json.Value {
+    let out = std.json.Value.Null
+    for entry in entries {
+        if has(entry, "selector") { continue }
+        if at(entry, "properties").get_view(key) is .Some(found) { out = found.to_owned() }
+    }
+    out
+}
+
+priv fn drillthrough_action(target: Option<str>, report: Report) -> std.json.Value {
+    let .Some(name) = target else { return refused_action("drillthrough", "drillthrough page is missing") }
+    let .Some(page) = report.sections.get_cloned(name) else { return refused_action("drillthrough", "drillthrough page is missing") }
+    let .Some(fields) = page.drillthrough else { return refused_action("drillthrough", "drillthrough field is not supported") }
+    if fields.is_empty() { return refused_action("drillthrough", "drillthrough page has no drillthrough fields") }
+    action("drillthrough", .Some(name.clone()), fields, .None)
+}
+
+priv fn name_list(names: std.BTreeSet<str>) -> std.json.Value { array([text(name) for name in names.to_vec_cloned()]) }
+
+priv fn applied_bookmark(bookmark: std.json.Value, report: Report, page_id: str) -> std.json.Value fails { StateError } {
+    let effect = bookmark_effect(bookmark, report, page_id)?
+    let found = action("bookmark", effect.target, [], .None)
+    if effect.shown.is_empty() && effect.hidden.is_empty() { return found }
+    with_member(found, "visibility", record([("shown", name_list(effect.shown)), ("hidden", name_list(effect.hidden))]))
+}
+
+priv fn bookmark_action(name: Option<str>, report: Report, page_id: str) -> std.json.Value {
+    let .Some(wanted) = name else { return refused_action("bookmark", "bookmark is missing") }
+    let .Some(bookmark) = find_bookmark(report.bookmarks, wanted, 0) else { return refused_action("bookmark", "bookmark is missing") }
+    try { applied_bookmark(bookmark, report, page_id)? } catch {
+        StateError { reason } => refused_action("bookmark", reason),
+    }
+}
+
+priv fn bookmark_leaves(items: std.json.Value, depth: u64, mut out: Vec<std.json.Value>) {
+    for item in list_or_empty(items) {
+        if list(at(item, "children")).is_none() {
+            out.push(item.clone())
+        } else if depth < 8 {
+            bookmark_leaves(at(item, "children"), depth + 1, mut out)
+        }
+    }
+}
+
+priv fn bookmark_label(bookmark: std.json.Value) -> Option<str> {
+    for key in ["displayName", "name"] {
+        if at(bookmark, key).as_str() is .Some(found) && !found.trim().is_empty() { return .Some(found.clone()) }
+    }
+    .None
+}
+
+priv fn navigator_actions(visual: std.json.Value, report: Report, page_id: str) -> Vec<std.json.Value> {
+    let group = literal_text(along(head(along(visual, ["objects", "bookmarks"])), ["properties", "bookmarkGroup"])) ?? ""
+    let leaves: Vec<std.json.Value> = []
+    if group.is_empty() {
+        bookmark_leaves(report.bookmarks, 0, mut leaves)
+    } else if find_bookmark(report.bookmarks, group, 0) is .Some(found) {
+        bookmark_leaves(at(found, "children"), 0, mut leaves)
+    }
+    let out: Vec<std.json.Value> = []
+    let visited: u64 = 0
+    for bookmark in leaves {
+        if visited == NAVIGATOR_BUTTONS { break }
+        visited += 1
+        let .Some(name) = bookmark_label(bookmark) else { continue }
+        let found = try { applied_bookmark(bookmark, report, page_id)? } catch {
+            StateError { reason } => refused_action("bookmark", reason),
+        }
+        out.push(with_member(found, "label", text(name)))
+    }
+    out
+}
+
+pub fn pbir_navigator(visual: std.json.Value, bookmarks: std.json.Value, pages: Vec<(str, bool)>, page_id: str) -> Vec<std.json.Value> {
+    let sections = std.BTreeMap.new<str, Section>()
+    for (id, tooltip) in pages {
+        sections.insert(id.clone(), Section { kind: if tooltip { TOOLTIP_PAGE } else { 0 }, drillthrough: .None })
+    }
+    navigator_actions(visual, Report { sections, pages: [], bookmarks: bookmarks.clone() }, page_id)
+}
+
+priv fn visual_action(single: std.json.Value, report: Report, page_id: str) -> Option<std.json.Value> {
+    let entries = list(along(single, ["vcObjects", "visualLink"]))?
+    if literal(link_property(entries, "show")) != .Some("true") { return .None }
+    let .Some(kind) = literal_text(link_property(entries, "type")) else {
+        return .Some(refused_action("unsupported", "action type is not a literal"))
+    }
+    .Some(match kind {
+        "Back" => action("back", .None, [], .None),
+        "PageNavigation" => {
+            let target = literal_text(link_property(entries, "navigationSection"))
+            if target is .Some(name) && is_visible_page(report, name) {
+                action("page", .Some(name.clone()), [], .None)
+            } else {
+                refused_action("page", "navigation page is missing")
+            }
+        }
+        "Drillthrough" => drillthrough_action(literal_text(link_property(entries, "drillthroughSection")), report),
+        "Bookmark" => bookmark_action(literal_text(link_property(entries, "bookmark")), report, page_id),
+        "WebUrl" => refused_action("web_url", "external actions are not supported"),
+        _ => refused_action("unsupported", "action type is not supported"),
+    })
+}
+
+priv fn page_interactions(page: std.json.Value) -> std.json.Value {
+    let .Some(config) = embedded(at(page, "config")) else { return .Null }
+    let rules: Vec<std.json.Value> = []
+    for rule in list_or_empty(at(config, "relationships")) {
+        let kind = match as_u64(at(rule, "type")) ?? 0 {
+            1 => "DataFilter",
+            2 => "HighlightFilter",
+            3 => "NoFilter",
+            _ => continue,
+        }
+        rules.push(record([("source", at(rule, "source")), ("target", at(rule, "target")), ("type", text(kind))]))
+    }
+    if rules.is_empty() { .Null } else { record([("visualInteractions", array(rules))]) }
+}

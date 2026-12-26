@@ -1,0 +1,229 @@
+namespace dv.service_migration
+
+priv const PG: str = "<named-connections><named-connection name='pg.1'><connection class='postgres' server='DB.example.com' port='6432' dbname='shop' username='report' schema='public'/></named-connection></named-connections>"
+
+priv struct ModelField {
+    name: str
+    kind: str
+    column: str
+}
+
+priv fn field_of(name: str, kind: str, column: str) -> ModelField { ModelField { name: name.clone(), kind: kind.clone(), column: column.clone() } }
+
+priv fn source_model(entity: str, fields: Vec<ModelField>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for field in fields {
+        let made = Members.new()
+        made.push("name", json_text(field.name))
+        made.push("data_type", json_text(field.kind))
+        made.push("source_column", json_text(field.column))
+        made.push("expression", .Null)
+        out.push(made.finish())
+    }
+    let owner = Members.new()
+    owner.push("name", json_text(entity))
+    owner.push("fields", json_list(move out))
+    let model = Members.new()
+    model.push("entities", json_list([owner.finish()]))
+    model.finish()
+}
+
+priv fn ready_of(sources: Vec<dv.store_platform.EntitySource>) -> dv.store_platform.ExternalSource {
+    match sources[0].outcome {
+        .Ready { source } => source.clone(),
+        .Unsupported { reason } => dv.store_platform.ExternalSource {
+            server: dv.store_platform.SourceServer { connector: .MySql, host: "refused", port: 0, database: "", username: "" },
+            relation: plain_table("", reason, ""),
+            columns: [dv.store_platform.SourceColumn { name: "refused", source: column_ref("", ""), types: [] }],
+            filters: [],
+            missing: [],
+        },
+    }
+}
+
+priv fn reason_of(sources: Vec<dv.store_platform.EntitySource>) -> str {
+    match sources[0].outcome {
+        .Ready { source: _ } => "ready",
+        .Unsupported { reason } => reason.clone(),
+    }
+}
+
+priv fn plain_table(schema: str, name: str, alias: str) -> dv.store_platform.Relation {
+    .Table { schema: schema.clone(), name: name.clone(), alias: alias.clone() }
+}
+
+priv fn compare_with(relation: str, column: str, comparison: dv.store_platform.Comparison, literal: dv.store_platform.SourceLiteral) -> dv.store_platform.RowFilter {
+    .Compare { column: column_ref(relation, column), comparison, literal: literal.clone() }
+}
+
+priv fn workbook(connection: str, rest: str) -> str {
+    "<workbook><datasources><datasource name='federated.1' caption='Sales'><connection class='federated'>$connection</connection>$rest</datasource></datasources></workbook>"
+}
+
+priv fn read_tableau(xml: str, model: std.json.Value) -> Vec<dv.store_platform.EntitySource> {
+    if (try tableau_sources(xml, model, std.BTreeSet.new<str>(), std.BTreeSet.new<str>())) is .Ok(found) { found } else { [] }
+}
+
+test "a tableau join keeps its tables and original columns" {
+    let xml = workbook("$PG<relation join='left' type='join'><clause type='join'><expression op='AND'><expression op='='><expression op='[orders].[customer]'/><expression op='[customers].[id]'/></expression><expression op='='><expression op='[orders].[country]'/><expression op='[customers].[country]'/></expression></expression></clause><relation connection='pg.1' name='orders' table='[sales].[orders]' type='table'/><relation connection='pg.1' name='customers' table='[customers]' type='table'/></relation><cols><map key='[Amount]' value='[orders].[amount_usd]'/><map key='[country (customers)]' value='[customers].[country]'/></cols>", "")
+    let model = source_model("federated.1", [field_of("Revenue", "decimal", "Amount"), field_of("country (customers)", "string", "country (customers)"), field_of("Gone", "string", "Gone")])
+    let source = ready_of(read_tableau(xml, model))
+    assert source.server.host == "db.example.com"
+    assert source.server.port == 6432
+    assert source.server.username == "report"
+    let expected: dv.store_platform.Relation = .Join {
+        join: .Left,
+        sides: [plain_table("sales", "orders", "orders"), plain_table("public", "customers", "customers")],
+        on: [
+            dv.store_platform.ColumnPair { left: column_ref("orders", "customer"), right: column_ref("customers", "id") },
+            dv.store_platform.ColumnPair { left: column_ref("orders", "country"), right: column_ref("customers", "country") },
+        ],
+    }
+    assert source.relation == expected
+    assert source.columns[0].name == "Amount"
+    assert source.columns[0].source == column_ref("orders", "amount_usd")
+    let decimal: Vec<dv.store_platform.ColumnType> = [.Decimal]
+    assert source.columns[0].types == decimal
+    assert source.missing == ["Gone"]
+}
+
+test "tableau custom sql and data source filters are kept" {
+    let xml = workbook("$PG<relation connection='pg.1' name='Custom SQL Query' type='text'>SELECT * FROM t WHERE a &lt;&lt; 3;</relation><metadata-records><metadata-record class='column'><remote-name>region</remote-name><local-name>[Region]</local-name><parent-name>[Custom SQL Query]</parent-name></metadata-record></metadata-records>", "<filter class='categorical' column='[Region]'><groupfilter function='except'><groupfilter function='level-members' level='[Region]'/><groupfilter function='union'><groupfilter function='member' level='[Region]' member='&quot;North&quot;'/><groupfilter function='member' level='[Region]' member='%null%'/></groupfilter></groupfilter></filter>")
+    let source = ready_of(read_tableau(xml, source_model("federated.1", [field_of("Region", "string", "Region")])))
+    let query: dv.store_platform.Relation = .Query { sql: "SELECT * FROM t WHERE a < 3", alias: "Custom SQL Query" }
+    assert source.relation == query
+    let expected: Vec<dv.store_platform.RowFilter> = [.All { items: [
+        compare_with("Custom SQL Query", "region", .Ne, .Text("North")),
+        compare_with("Custom SQL Query", "region", .Ne, .Null),
+    ] }]
+    assert source.filters == expected
+}
+
+priv fn member_filter(column: str) -> str {
+    "<filter class='categorical' column='$column'><groupfilter function='member' level='$column' member='&quot;West&quot;'/></filter>"
+}
+
+test "data source filters of packaged data name what they cannot apply" {
+    let xml = workbook("", "${member_filter("[Region]")}${member_filter("[Calculation_1]")}${member_filter("[Owner]")}<filter class='relative-date' column='[Day]' first-period='-1'/>")
+    let secured = std.BTreeSet.new<str>()
+    let _ = secured.insert(secured_key("federated.1", "[Owner]"))
+    let filters = data_source_filters(xml, secured)?
+    let packaged = std.BTreeSet.new<str>()
+    let _ = packaged.insert("Region")
+    let _ = packaged.insert("Day")
+    assert [filter.column.clone() for filter in filters] == ["[Region]", "[Calculation_1]", "[Day]"]
+    assert filters[0].datasource == "federated.1"
+    assert filters[0].label == "Sales"
+    assert filters[0].obstacle(packaged).is_none()
+    assert (filters[1].obstacle(packaged) ?? "") == "a data source filter uses a calculated column"
+    assert (filters[2].obstacle(packaged) ?? "") == "a data source filter is too complex"
+    let expected: Vec<dv.store_platform.RowFilter> = [compare_with("", "Region", .Eq, .Text("West"))]
+    assert filters[0].rows == expected
+}
+
+test "tableau sources that would load other rows are refused" {
+    let one = "$PG<relation connection='pg.1' name='orders' table='[orders]' type='table'/><metadata-records><metadata-record class='column'><remote-name>id</remote-name><local-name>[Id]</local-name><parent-name>[orders]</parent-name></metadata-record></metadata-records>"
+    let model = source_model("federated.1", [field_of("Id", "integer", "Id")])
+    assert ready_of(read_tableau(workbook(one, ""), model)).columns[0].source == column_ref("orders", "id")
+    let refused = [
+        (workbook(one, "<extract><filter column='[Id]'/></extract>"), "only part of the rows"),
+        (workbook(one, "<filter class='categorical' column='[Other]'><groupfilter function='member' level='[Other]' member='1'/></filter>"), "calculated column"),
+        (workbook("$PG<relation type='collection'><relation connection='pg.1' name='a' table='[a]' type='table'/><relation connection='pg.1' name='b' table='[b]' type='table'/></relation>", ""), "relates several tables"),
+        (workbook("$PG<relation connection='pg.1' name='q' type='text'>SELECT &lt;[Parameters].[P]&gt;</relation>", ""), "Tableau parameter"),
+        (workbook(std.text.replace(one, "class='postgres'", "class='saphana'"), ""), "\"saphana\" connector"),
+    ]
+    for (xml, expected) in refused { assert reason_of(read_tableau(xml, model)).contains(expected) }
+}
+
+priv fn tom_node(kind: str, tag: str, name: str, attributes: std.json.Value, children: Vec<SourceNode>) -> SourceNode {
+    SourceNode {
+        node_id: "sn_${tag}_$name",
+        kind: kind.clone(),
+        origin_kind: "power_bi",
+        origin_tag: tag.clone(),
+        name: name.clone(),
+        attributes: attributes.clone(),
+        raw_payload: .None,
+        children: children.clone(),
+    }
+}
+
+priv fn shared_query(name: str, expression: str) -> SourceNode {
+    tom_node("parameter", "expression", name, with_member(empty_object(), "expression", json_text(expression)), [])
+}
+
+priv fn read_powerbi(query: str, model: std.json.Value) -> Vec<dv.store_platform.EntitySource> {
+    let partition = Members.new()
+    partition.push("source_kind", json_text("m"))
+    partition.push("source_expression", json_text(query))
+    let table = tom_node("datasource", "table", "Sales", empty_object(), [tom_node("parameter", "partition", "p", partition.finish(), [])])
+    let root = tom_node("parameter", "document", "root", empty_object(), [
+        table,
+        shared_query("Server Name", "\"sql.example.com\" meta [IsParameterQuery=true, Type=\"Text\"]"),
+        shared_query("RangeStart", "#datetime(2020, 1, 1, 0, 0, 0)"),
+        shared_query("Loop", "Loop"),
+    ])
+    powerbi_sources(SourceAst { origin_kind: "power_bi", root, provenance: .None, metadata: empty_object() }, model)
+}
+
+test "a power query table is followed back to the database" {
+    let query = r##"let
+        // opens the warehouse
+        Source = Sql.Database(#"Server Name", "Shop"),
+        dbo_Orders = Source{[Schema="dbo",Item="Orders"]}[Data],
+        #"Removed Columns" = Table.RemoveColumns(dbo_Orders,{"Notes"}),
+        #"Renamed Columns" = Table.RenameColumns(#"Removed Columns",{{"ord_dt", "Order Date"}, {"amt", "Amount"}}),
+        #"Changed Type" = Table.TransformColumnTypes(#"Renamed Columns",{{"Order Date", type date}, {"Amount", type number}}),
+        #"Filtered Rows" = Table.SelectRows(#"Changed Type", each [Status] <> "Void" and ([Amount] >= 10 or [Amount] = null))
+    in
+        #"Filtered Rows""##
+    let model = source_model("Sales", [field_of("Order Date", "datetime", "Order Date"), field_of("Total", "decimal", "Amount"), field_of("Status", "string", "Status"), field_of("Notes", "string", "Notes")])
+    let source = ready_of(read_powerbi(query, model))
+    assert source.server.connector == dv.store_platform.SourceConnector.SqlServer
+    assert source.server.host == "sql.example.com"
+    assert source.relation == plain_table("dbo", "Orders", "source")
+    assert source.columns[0].source == column_ref("source", "ord_dt")
+    let types: Vec<dv.store_platform.ColumnType> = [.Date, .DateTime]
+    assert source.columns[0].types == types
+    assert source.columns[1].name == "Amount"
+    assert source.columns[1].source == column_ref("source", "amt")
+    assert source.missing == ["Notes"]
+    let expected: Vec<dv.store_platform.RowFilter> = [.All { items: [
+        compare_with("source", "Status", .Ne, .Text("Void")),
+        .Any { items: [compare_with("source", "amt", .Ge, .Number("10")), compare_with("source", "amt", .Eq, .Null)] },
+    ] }]
+    assert source.filters == expected
+}
+
+priv fn reaches(query: str, connector: dv.store_platform.SourceConnector, port: u16, relation: dv.store_platform.Relation) -> bool {
+    let source = ready_of(read_powerbi(query, source_model("Sales", [field_of("id", "integer", "id")])))
+    source.server.connector == connector && source.server.port == port && source.relation == relation
+}
+
+test "power query navigation and sql reach every supported database" {
+    assert reaches(r#"let s = PostgreSQL.Database("pg.example.com:6543", "shop"), t = s{[Schema="public",Item="orders"]}[Data] in t"#, .Postgres, 6543, plain_table("public", "orders", "source"))
+    assert reaches(r#"let s = AmazonRedshift.Database("rs.example.com","dw"), p = s{[Name="sales"]}[Data], t = p{[Name="orders"]}[Data] in t"#, .Redshift, 5439, plain_table("sales", "orders", "source"))
+    assert reaches(r#"Sql.Databases("sql.example.com,1444"){[Name="shop"]}[Data]{[Schema="dbo",Item="orders"]}[Data]"#, .SqlServer, 1444, plain_table("dbo", "orders", "source"))
+    assert reaches(r#"Sql.Database("sql.example.com\SALES,1533", "shop"){[Schema="dbo",Item="orders"]}[Data]"#, .SqlServer, 1533, plain_table("dbo", "orders", "source"))
+    assert reaches(r#"let año = PostgreSQL.Database("pg.example.com", "shop"), é = año{[Schema="public",Item="orders"]}[Data], 表 = é in 表"#, .Postgres, 5432, plain_table("public", "orders", "source"))
+    assert reaches(r#"MySQL.Database("my.example.com", "shop", [ReturnSingleDatabase=true, Query="SELECT id#(lf)FROM orders"])"#, .MySql, 3306, .Query { sql: "SELECT id\nFROM orders", alias: "source" })
+    assert reaches(r#"Value.NativeQuery(PostgreSQL.Database("pg.example.com", "shop"), "SELECT id FROM orders", null, [EnableFolding=true])"#, .Postgres, 5432, .Query { sql: "SELECT id FROM orders", alias: "source" })
+}
+
+test "power query steps that cannot be reproduced are refused" {
+    let model = source_model("Sales", [field_of("id", "integer", "id")])
+    let orders = r#"Sql.Database("a.example.com","b"){[Schema="dbo",Item="o"]}[Data]"#
+    let cases = [
+        ("Table.Group($orders, {\"id\"}, {})", "Table.Group"),
+        ("Table.SelectRows($orders, each [d] >= RangeStart)", "incremental refresh"),
+        ("Table.SelectRows($orders, each Text.Length([d]) > 2)", "calculation"),
+        ("Snowflake.Databases(\"x.example.com\",\"w\")", "Snowflake.Databases"),
+        (r#"Sql.Database("sql.example.com\SALES", "shop"){[Schema="dbo",Item="o"]}[Data]"#, "named instance"),
+        ("Table.FirstN($orders, 1é)", "syntax that is not supported"),
+        ("Loop", "too complex"),
+        (r#"Sql.Database("a.example.com","b",[Query="DELETE FROM o"])"#, "single SELECT"),
+        (r#"Sql.Database("a.example.com","b",[Query="SELECT 1; DROP TABLE o"])"#, "single SELECT"),
+        (r#"Sql.Database("http://a.example.com/x","b"){[Schema="dbo",Item="o"]}[Data]"#, "server"),
+    ]
+    for (query, expected) in cases { assert reason_of(read_powerbi(query, model)).contains(expected) }
+}

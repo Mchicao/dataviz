@@ -1,0 +1,191 @@
+namespace dv.service_migration
+
+priv const SECRET_WORDS: [str; 6] = ["password", "passwd", "pwd", "secret", "api_key", "access_key"]
+
+priv struct Located {
+    source: dv.store_platform.ColumnRef
+    types: Vec<dv.store_platform.ColumnType>
+}
+
+priv struct Dataset {
+    server: dv.store_platform.SourceServer
+    relation: dv.store_platform.Relation
+    filters: Vec<dv.store_platform.RowFilter>
+}
+
+priv fn column_ref(relation: str, column: str) -> dv.store_platform.ColumnRef {
+    dv.store_platform.ColumnRef { relation: relation.clone(), column: column.clone() }
+}
+
+priv fn ready_source(entity: str, source: dv.store_platform.ExternalSource) -> dv.store_platform.EntitySource {
+    dv.store_platform.EntitySource { entity: entity.clone(), outcome: .Ready { source: source.clone() } }
+}
+
+priv fn refused_source(entity: str, reason: str) -> dv.store_platform.EntitySource {
+    dv.store_platform.EntitySource { entity: entity.clone(), outcome: .Unsupported { reason: reason.clone() } }
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+priv fn ascii_lower(text: str) -> str { std.text.ascii_lower_str(text) }
+
+priv fn split_address(address: str, port: str, with_comma: bool) -> (str, str) {
+    let at = address.len()
+    while at > 0 {
+        let c = address.byte(at - 1)
+        if c == ':' || with_comma && c == ',' { return (trimmed(address[0..at - 1]), trimmed(address[at..])) }
+        at -= 1
+    }
+    (address.clone(), trimmed(port))
+}
+
+priv fn port_number(text: str) -> Option<u16> {
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 65535 { return .None }
+    }
+    if value == 0 { .None } else { .Some(value.to_u16()) }
+}
+
+priv fn is_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn has_control_scalar(text: str) -> bool {
+    for c in text.chars() {
+        if is_control(c) { return true }
+    }
+    false
+}
+
+priv fn source_server(connector: dv.store_platform.SourceConnector, raw_address: str, raw_port: str, raw_database: str, username: str) -> dv.store_platform.SourceServer fails { Unsupported } {
+    let is_sql_server = connector == dv.store_platform.SourceConnector.SqlServer
+    let address = trimmed(raw_address)
+    if address.starts_with("tcp:") { address = address[4..].clone() }
+    let (host, port) = split_address(address, raw_port, is_sql_server)
+    if is_sql_server && host.contains("\\") {
+        if port.is_empty() { fail unsupported("the server is a named instance without a port") }
+        host = host.split("\\")[0].clone()
+    }
+    let number = if port.is_empty() {
+        connector.default_port()
+    } else {
+        port_number(port) ?? fail unsupported("the server port is not valid")
+    }
+    if !is_host(host) { fail unsupported("the server address is not a host name") }
+    let database = trimmed(raw_database)
+    if database.is_empty() || database.len() > 128 || has_control_scalar(database) { fail unsupported("the database name is missing") }
+    let user = ""
+    let taken: u64 = 0
+    for c in trimmed(username).chars() {
+        if is_control(c) { continue }
+        if taken == 128 { break }
+        user.push_scalar(c)
+        taken += 1
+    }
+    dv.store_platform.SourceServer { connector, host: ascii_lower(host), port: number, database, username: user }
+}
+
+priv fn custom_sql(source: str) -> str fails { Unsupported } {
+    let statement = trimmed(source)
+    while statement.ends_with(";") { statement = statement[0..statement.len() - 1].clone() }
+    statement = trimmed(statement)
+    let end: u64 = 0
+    while end < statement.len() && std.text.is_ascii_alpha(statement.byte(end)) { end += 1 }
+    let first = ascii_lower(statement[0..end].clone())
+    if first != "select" && first != "with" || statement.contains(";") || statement.contains("\0") {
+        fail unsupported("the custom SQL is not a single SELECT")
+    }
+    if statement.len() > dv.store_platform.MAX_CUSTOM_SQL_BYTES { fail unsupported("the custom SQL is too long") }
+    let lower = ascii_lower(statement)
+    for word in SECRET_WORDS {
+        if lower.contains(word) { fail unsupported("the custom SQL may contain a credential") }
+    }
+    statement
+}
+
+priv fn column_type(data_type: str) -> Option<dv.store_platform.ColumnType> {
+    match data_type {
+        "string" => .Some(.Text),
+        "integer" => .Some(.Integer),
+        "decimal" => .Some(.Decimal),
+        "boolean" => .Some(.Boolean),
+        "date" => .Some(.Date),
+        "datetime" => .Some(.DateTime),
+        _ => .None,
+    }
+}
+
+priv struct WantedColumn {
+    name: str
+    data_type: str
+}
+
+priv fn wanted_columns(entity: std.json.Value) -> Vec<WantedColumn> {
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<WantedColumn> = []
+    for field in items_of(entity, "fields") {
+        if !member(field, "expression").is_null() { continue }
+        let source = text_of(field, "source_column")
+        let name = if source.is_empty() { text_of(field, "name") } else { source }
+        if name.is_empty() || !seen.insert(name.clone()) { continue }
+        out.push(WantedColumn { name, data_type: text_of(field, "data_type") })
+    }
+    out
+}
+
+priv fn bind_columns(entity: std.json.Value, dataset: Dataset, locations: std.BTreeMap<str, Located>) -> dv.store_platform.ExternalSource fails { Unsupported } {
+    let columns: Vec<dv.store_platform.SourceColumn> = []
+    let missing: Vec<str> = []
+    for wanted in wanted_columns(entity) {
+        let .Some(found) = locations.get_cloned(wanted.name) else {
+            missing.push(wanted.name.clone())
+            continue
+        }
+        let types = found.types.clone()
+        if column_type(wanted.data_type) is .Some(expected) {
+            if types.is_empty() || types[types.len() - 1] != expected { types.push(expected) }
+        }
+        columns.push(dv.store_platform.SourceColumn { name: wanted.name.clone(), source: found.source.clone(), types })
+    }
+    if columns.is_empty() { fail unsupported("none of its columns could be matched to the source") }
+    if columns.len() > dv.store_platform.MAX_SOURCE_COLUMNS { fail unsupported("it has too many columns") }
+    dv.store_platform.ExternalSource {
+        server: dataset.server.clone(),
+        relation: dataset.relation.clone(),
+        columns,
+        filters: dataset.filters.clone(),
+        missing,
+    }
+}
+
+pub fn source_summary(sources: [dv.store_platform.EntitySource]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for source in sources {
+        let entry = Members.new()
+        entry.push("entity", json_text(source.entity))
+        match source.outcome {
+            .Ready { source: found } => {
+                entry.push("status", json_text("ready"))
+                entry.push("connector", json_text(found.server.connector.text()))
+                entry.push("missing_columns", json_texts(found.missing))
+            }
+            .Unsupported { reason } => {
+                entry.push("status", json_text("unsupported"))
+                entry.push("reason", json_text(reason))
+            }
+        }
+        out.push(entry.finish())
+    }
+    json_list(move out)
+}

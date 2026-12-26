@@ -1,0 +1,122 @@
+namespace dv.dataviz_mcp_demo
+
+priv const REVENUE_PROFILE: str = r#"{"source_sha256":"<a64>","minimum_group_size":20,"shares_rounded_to":0.1,"extracts":[{"extract_index":2,"extract_sha256":"<b64>","tables":[{"columns":[{"name":"amount"},{"name":"clinic"},{"name":"episode"},{"name":"date"}],"profiles":[{"field":"amount","role":"financial_amount","magnitude_shares":{"abs_1e9_plus":0.5,"abs_below_1e1":0.5},"sign_shares":{"negative":0.25,"positive":0.75}},{"field":"clinic","role":"category","categories_at_least_20":3},{"field":"episode","role":"episode_identifier","distinct_rounded_20":20},{"field":"date","role":"date_candidate","supported_month_span":["2025-01","2025-06"]}],"row_count":100}]}]}"#
+
+priv fn revenue_profile() -> str { REVENUE_PROFILE.replace("<a64>", "a".repeat(64)).replace("<b64>", "b".repeat(64)) }
+
+priv fn structure_profile(fixture: str) -> str {
+    let views = dv.dataviz_mcp.member(dv.dataviz_mcp.literal(fixture), "views")
+    "{\"kind\":\"structure_only_profile\",\"source_hashes\":[\"${"a".repeat(64)}\"],\"views\":${views.encode()}}"
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(content)))?
+}
+
+priv fn digest_of(content: Content) -> str {
+    if content.fingerprint is .Some(found) { dv.dataviz_mcp.text_member(found, "sha256") ?? "" } else { "" }
+}
+
+priv fn from_profile(flag: str, profile: str) -> Option<Generated> needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file("/profile.json", profile)?
+    let .Some(options) = parse_options(["healthcare", flag.clone(), "/profile.json", "--rows", "41"]) else { return .None }
+    options.profiles.generate(options.seed)
+}
+
+test "profile fingerprints match the independent generators" {
+    for (flag, profile, digest) in [
+        ("--source-profile", revenue_profile(), "7e89ebdeb0c8ee4726699a7ef4c80881ff8d9dd29ea0544782b7f3e9955ff23a"),
+        ("--supply-chain-profile", structure_profile(SUPPLY_FIXTURE), "2bea23f5d3895499a94fbccfef7c23bbeffac95b8376ca9f875727b81cae9fb2"),
+        ("--camadas-profile", structure_profile(CAMADAS_FIXTURE), "faa7871a14bad20e277f74c06e0fdada1c07be9c938f24d5ca5aad47dfd81423"),
+    ] {
+        provide { std.sys.MemFs } {
+            write_file("/profile.json", profile)?
+            let options = parse_options(["healthcare", flag.clone(), "/profile.json", "--rows", "41"]) ?? Options.standard(false)
+            let content = demo_content(options)?
+            assert digest_of(content) == digest
+            let rows: u64 = 0
+            content.datasets.for_each { _, data => rows += data.rows.len() }
+            assert rows == 41
+        }
+    }
+}
+
+test "damaged profiles are refused instead of trapping" {
+    let revenue = revenue_profile()
+    let supply = structure_profile(SUPPLY_FIXTURE)
+    provide { std.sys.MemFs } {
+        assert from_profile("--source-profile", revenue)?.is_some()
+        for (from, into) in [
+            ("\"minimum_group_size\":20", "\"minimum_group_size\":19"),
+            ("\"shares_rounded_to\":0.1", "\"shares_rounded_to\":0"),
+            ("\"shares_rounded_to\":0.1", "\"shares_rounded_to\":0.26"),
+            ("\"extract_index\":2", "\"extract_index\":10000"),
+            ("\"row_count\":100", "\"row_count\":0"),
+            ("\"row_count\":100", "\"row_count\":-1"),
+            ("{\"name\":\"clinic\"}", "{\"name\":\"amount\"}"),
+            ("\"field\":\"clinic\"", "\"field\":\"amount\""),
+            ("\"abs_1e9_plus\":0.5", "\"abs_1e5_to_1e4\":0.5"),
+            ("\"abs_1e9_plus\":0.5", "\"abs_1e5_to_1e10\":0.5"),
+            ("\"abs_1e9_plus\":0.5", "\"abs_1e9_plus\":1.5"),
+            ("\"negative\":0.25", "\"sideways\":0.25"),
+            ("\"categories_at_least_20\":3", "\"categories_at_least_20\":100001"),
+            ("\"categories_at_least_20\":3", "\"categories_at_least_20\":null"),
+            ("[\"2025-01\",\"2025-06\"]", "[\"2025-06\",\"2025-01\"]"),
+            ("[\"2025-01\",\"2025-06\"]", "[\"2025-13\",\"2025-14\"]"),
+            ("[\"2025-01\",\"2025-06\"]", "[\"1700-01\",\"2025-06\"]"),
+            ("[\"2025-01\",\"2025-06\"]", "[\"2025-01\"]"),
+            ("b".repeat(64), "b".repeat(63)),
+        ] {
+            let changed = revenue.replace(from, into)
+            assert changed != revenue && from_profile("--source-profile", changed)?.is_none()
+        }
+        for (from, into) in [
+            ("structure_only_profile", "other"),
+            ("\"stock_units\"", "\"stock_unit\""),
+            ("\"source_hashes\":[", "\"sites\":25,\"source_hashes\":["),
+            ("\"source_hashes\":[", "\"sites\":0,\"source_hashes\":["),
+            ("\"source_hashes\":[", "\"sites\":\"4\",\"source_hashes\":["),
+        ] {
+            let changed = supply.replace(from, into)
+            assert changed != supply && from_profile("--supply-chain-profile", changed)?.is_none()
+        }
+        assert from_profile("--supply-chain-profile", "{")?.is_none()
+    }
+}
+
+test "accents and marks are dropped only from letters that decompose" {
+    assert plain_lower("Código CLÍNICA") == "codigo clinica"
+    assert plain_lower("cli\u{301}nic") == "clinic" && plain_lower("ø") == "ø"
+}
+
+test "allocation keeps the total and gives remainders to the largest fractions" {
+    assert allocate([1.0, 1.0, 1.0], 41, 20) == [14, 14, 13]
+    assert allocate([5.0, 1.0], 10, 2) == [7, 3]
+    assert allocate([], 10, 1).is_empty()
+}
+
+priv fn accepts(args: Vec<str>) -> bool needs { std.sys.Fs } { parse_options(args).is_some() }
+
+test "the command line accepts the legacy launch and refuses an invalid scope" {
+    provide { std.sys.MemFs } {
+        write_file("/program", "synthetic")?
+        let options = parse_options(["healthcare", "/program", "--seed=0", "--days", "366"]) ?? Options.standard(false)
+        assert options.seed == 0 && options.days == 366 && options.healthcare
+        for line in [
+            "intelligence",
+            "healthcare --days 0",
+            "healthcare --days 367",
+            "healthcare --seed 4294967296",
+            "healthcare --clinic synthetic-network",
+            "healthcare --relationships-profile unused",
+            "healthcare --metadata-profile unused",
+            "healthcare /missing --seed 1",
+            "healthcare --seed",
+            "healthcare --unknown 1",
+            "intelligence --audit-log a --seed 1",
+            "other",
+        ] { assert !accepts(std.text.split(line, " ")) }
+        assert !accepts([]) && accepts(["healthcare"]) && accepts(["healthcare", "--seed", "+7", "--clinic=CLINIC-B"])
+        assert accepts(["intelligence", "--audit-log", "calls.jsonl"])
+    }
+}

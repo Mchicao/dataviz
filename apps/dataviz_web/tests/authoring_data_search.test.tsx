@@ -12,7 +12,7 @@ describe('Data pane search', () => {
     expect(pane.getAllByText('Profit')).toHaveLength(2);
     expect(pane.queryByText('Region')).toBeNull();
     expect(pane.queryByText('Orders')).toBeNull();
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     fireEvent.click(pane.getByRole('button', { name: 'Limpiar búsqueda' }));
     expect(pane.getByText('Region')).toBeTruthy();
     expect(pane.getByText('Orders')).toBeTruthy();

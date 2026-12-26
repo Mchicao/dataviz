@@ -15,7 +15,7 @@ export function takeInviteToken(location: Pick<Location, 'hash' | 'pathname' | '
   return /^[A-Za-z0-9_-]{32,128}$/.test(token) ? token : '';
 }
 
-export interface InvitationAcceptProps {
+interface InvitationAcceptProps {
   api: WorkspaceApi;
   locale: WorkspaceLocale;
   readToken?: () => string | null;
@@ -58,7 +58,7 @@ export function InvitationAccept({ api, locale, readToken = takeInviteToken, con
       <button type="button" className="dv-ws-primary" disabled={state.status === 'accepting'} onClick={accept}>{state.status === 'accepting' ? t.accepting : t.accept}</button>
     </>}
     {state.status === 'accepted' && <>
-      <p role="status">{state.result.scope === 'project' ? t.acceptedProject(roleName(t, state.result.role).toLowerCase()) : t.acceptedWorkspace(roleName(t, state.result.role).toLowerCase())}</p>
+      <p role="status">{state.result.scope === 'project' ? t.acceptedProject(roleName(t, state.result.role).toLowerCase(), state.result.project_name) : t.acceptedWorkspace(roleName(t, state.result.role).toLowerCase(), state.result.workspace_name)}</p>
       {continueHref && <a className="dv-ws-primary" href={continueHref}>{t.continue}</a>}
     </>}
     {state.status === 'error' && <div role="alert" className="dv-ws-error">

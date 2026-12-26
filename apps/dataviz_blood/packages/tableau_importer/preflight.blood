@@ -1,0 +1,258 @@
+namespace dv.tableau_importer
+
+priv const MAX_SCALAR_BYTES: u64 = 1048576
+priv const MAX_NODES: u64 = 4000000
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_ELEMENT_ATTRIBUTES: u64 = 1024
+priv const MAX_ATTRIBUTES: u64 = 8000000
+
+pub struct Rejected {
+    pub code: str
+}
+
+priv fn rejected(code: str) -> Rejected { Rejected { code: code.clone() } }
+
+@derive(Copy)
+priv struct Name {
+    start: u64
+    end: u64
+}
+
+priv struct Scan {
+    at: u64
+    nodes: u64
+    attributes: u64
+    open: Vec<Name>
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn skip_blanks(text: str, from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && is_blank(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn name_end(text: str, from: u64, end: u64) -> u64 {
+    let at = from
+    while at < end && !is_blank(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn seek(text: str, wanted: str, from: u64) -> u64 { (try text.find_from(wanted, from)).ok() ?? text.len() }
+
+priv fn invalid_xml() -> Rejected { rejected("invalid_xml") }
+
+priv fn markup_end(text: str, from: u64) -> u64 fails { Rejected } {
+    let quote: u8 = 0
+    for i in from..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '>' {
+            return i
+        } else if c == '"' || c == '\'' {
+            quote = c
+        }
+    }
+    fail invalid_xml()
+}
+
+priv fn subset_markup(text: str, at: u64) -> u64 fails { Rejected } {
+    if text.matches_at(at, "?") {
+        let end = seek(text, "?>", at + 1)
+        if end == text.len() { fail invalid_xml() }
+        return end + 1
+    }
+    if text.matches_at(at, "!--") {
+        let end = seek(text, "-->", at + 3)
+        if end == text.len() { fail invalid_xml() }
+        return end + 2
+    }
+    if text.matches_at(at, "!ENTITY") { return markup_end(text, at + 7)? }
+    if text.matches_at(at, "!ATTLIST") { return markup_end(text, at + 8)? }
+    if text.matches_at(at, "!NOTATION") { return markup_end(text, at + 9)? }
+    let end = seek(text, ">", at)
+    if end == text.len() { fail invalid_xml() }
+    end + 1
+}
+
+priv fn doctype_end(text: str, from: u64) -> u64 fails { Rejected } {
+    let at = from
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '>' { return at }
+        if c == '"' || c == '\'' {
+            at = seek(text, if c == '"' { "\"" } else { "'" }, at + 1) + 1
+            continue
+        }
+        at += 1
+        if c != '[' { continue }
+        while at < text.len() && text.byte(at) != ']' {
+            at = if text.byte(at) == '<' { subset_markup(text, at + 1)? } else { at + 1 }
+        }
+        let end = seek(text, ">", at)
+        if end < text.len() { return end }
+        break
+    }
+    fail invalid_xml()
+}
+
+priv fn check_doctype(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    let end = doctype_end(text, start)?
+    if end - start < 9 || !std.bytes.eq_ignore_ascii_case(text, start, start + 9, "<!DOCTYPE") { fail invalid_xml() }
+    if skip_blanks(text, start + 9, end) == end { fail invalid_xml() }
+    count_event(mut scan)?
+    fail rejected("unsafe_xml")
+}
+
+@derive(Copy)
+priv struct Pair {
+    key: Name
+    value: Name
+    next: u64
+}
+
+priv fn next_attribute(text: str, from: u64, end: u64) -> Pair fails { Rejected } {
+    let stop = from + 1
+    while stop < end && text.byte(stop) != '=' && !is_blank(text.byte(stop)) { stop += 1 }
+    let equals = skip_blanks(text, stop, end)
+    if equals == end || text.byte(equals) != '=' { fail invalid_xml() }
+    let open = skip_blanks(text, equals + 1, end)
+    if open == end { fail invalid_xml() }
+    let quote = text.byte(open)
+    if quote != '"' && quote != '\'' { fail invalid_xml() }
+    for i in open + 1..end {
+        if text.byte(i) == quote {
+            return Pair { key: Name { start: from, end: stop }, value: Name { start: open + 1, end: i }, next: i + 1 }
+        }
+    }
+    fail invalid_xml()
+}
+
+priv fn check_element(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    let close = markup_end(text, start)?
+    scan.at = close + 1
+    let is_empty = close > start + 1 && text.byte(close - 1) == '/'
+    let end = if is_empty { close - 1 } else { close }
+    let stop = name_end(text, start + 1, end)
+    count_event(mut scan)?
+    if scan.open.len() + 2 > MAX_DEPTH { fail rejected("depth_limit") }
+    if stop - start - 1 > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+    let count: u64 = 0
+    let at = skip_blanks(text, stop, end)
+    while at < end {
+        count += 1
+        scan.attributes += 1
+        if count > MAX_ELEMENT_ATTRIBUTES || scan.attributes > MAX_ATTRIBUTES { fail rejected("attribute_limit") }
+        let found = next_attribute(text, at, end)?
+        if found.value.end - found.value.start > MAX_SCALAR_BYTES || found.key.end - found.key.start > MAX_SCALAR_BYTES {
+            fail rejected("scalar_limit")
+        }
+        at = skip_blanks(text, found.next, end)
+    }
+    if !is_empty { scan.open.push(Name { start: start + 1, end: stop }) }
+}
+
+priv fn check_closing(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    let close = markup_end(text, start)?
+    scan.at = close + 1
+    let end = close
+    while end > start + 2 && is_blank(text.byte(end - 1)) { end -= 1 }
+    if end == start + 2 { end = close }
+    let .Some(open) = scan.open.try_pop() else { fail invalid_xml() }
+    if text[start + 2..end] != text[open.start..open.end] { fail invalid_xml() }
+    count_event(mut scan)?
+}
+
+priv fn check_declaration(text: str, start: u64, end: u64) fails { Rejected } {
+    let at = skip_blanks(text, start, end)
+    while at < end {
+        let found = next_attribute(text, at, end)?
+        if text[found.key.start..found.key.end] == "encoding" {
+            let encoding = std.text.ascii_lower_str(text[found.value.start..found.value.end].clone())
+            if encoding != "utf-8" && encoding != "utf8" { fail rejected("unsupported_encoding") }
+            return
+        }
+        at = skip_blanks(text, found.next, end)
+    }
+}
+
+priv fn check_instruction(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    let close = seek(text, "?>", start + 1)
+    if close == text.len() || close == start + 1 { fail invalid_xml() }
+    count_event(mut scan)?
+    scan.at = close + 2
+    if !text.matches_at(start + 2, "xml") || close < start + 5 { return }
+    if close > start + 5 && !is_blank(text.byte(start + 5)) { return }
+    check_declaration(text, start + 5, close)?
+}
+
+priv fn check_comment(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    if !text.matches_at(start, "<!--") { fail invalid_xml() }
+    let end = seek(text, "-->", start + 4)
+    if end == text.len() { fail invalid_xml() }
+    count_event(mut scan)?
+    scan.at = end + 3
+}
+
+priv fn check_cdata(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    let end = seek(text, "]]>", start + 2)
+    if end == text.len() || !text.matches_at(start, "<![CDATA[") { fail invalid_xml() }
+    count_event(mut scan)?
+    scan.at = end + 3
+    if end - start - 9 > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+}
+
+priv fn check_markup(text: str, start: u64, mut scan: Scan) fails { Rejected } {
+    if start + 1 == text.len() { fail invalid_xml() }
+    let c = text.byte(start + 1)
+    if c == '/' {
+        check_closing(text, start, mut scan)?
+    } else if c == '?' {
+        check_instruction(text, start, mut scan)?
+    } else if c != '!' {
+        check_element(text, start, mut scan)?
+    } else if text.matches_at(start + 2, "[") {
+        check_cdata(text, start, mut scan)?
+    } else if text.matches_at(start + 2, "-") {
+        check_comment(text, start, mut scan)?
+    } else if text.matches_at(start + 2, "D") || text.matches_at(start + 2, "d") {
+        check_doctype(text, start, mut scan)?
+    } else {
+        fail invalid_xml()
+    }
+}
+
+priv fn text_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != '<' && text.byte(at) != '&' { at += 1 }
+    at
+}
+
+priv fn count_event(mut scan: Scan) fails { Rejected } {
+    scan.nodes += 1
+    if scan.nodes > MAX_NODES * 2 { fail rejected("node_limit") }
+}
+
+pub fn preflight(text: str) fails { Rejected } {
+    let scan = Scan { at: if text.starts_with("\u{feff}") { 3 } else { 0 }, nodes: 0, attributes: 0, open: [] }
+    while scan.at < text.len() {
+        let start = scan.at
+        let c = text.byte(start)
+        if c == '<' {
+            check_markup(text, start, mut scan)?
+        } else if c == '&' {
+            let end = start + 1
+            while end < text.len() && text.byte(end) != ';' && text.byte(end) != '&' && text.byte(end) != '<' { end += 1 }
+            if end == text.len() || text.byte(end) != ';' { fail invalid_xml() }
+            count_event(mut scan)?
+            scan.at = end + 1
+        } else {
+            scan.at = text_end(text, start)
+            count_event(mut scan)?
+            if scan.at - start > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+        }
+    }
+    count_event(mut scan)?
+}

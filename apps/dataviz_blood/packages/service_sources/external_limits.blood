@@ -1,0 +1,119 @@
+namespace dv.service_sources
+
+priv const PAGE_ROWS: u64 = 5000
+priv const PAGE_BYTES: u64 = 8388608
+priv const VALUE_BYTES: u64 = 8
+
+@derive(Copy)
+pub struct LoadLimits {
+    pub max_rows: u64
+    pub max_bytes: u64
+    pub max_millis: u64
+}
+
+pub fn LoadLimits.standard() -> LoadLimits { LoadLimits { max_rows: 1000000, max_bytes: 536870912, max_millis: 120000 } }
+
+@derive(Eq)
+pub struct SkippedColumn {
+    pub name: str
+    pub reason: str
+}
+
+pub struct LoadedTable {
+    pub table: TypedTable
+    pub skipped: Vec<SkippedColumn>
+}
+
+pub fn connector_available(connector: dv.store_platform.SourceConnector) -> bool { connector != .MySql }
+
+priv fn connector_unavailable() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("This database cannot be read yet.", 422, "EXTERNAL_CONNECTOR_UNAVAILABLE")
+}
+
+priv fn require_connector(connector: dv.store_platform.SourceConnector) fails { dv.service_core.ServiceError } {
+    if !connector_available(connector) { fail connector_unavailable() }
+}
+
+priv struct Meter {
+    limits: LoadLimits
+    rows: u64
+    bytes: u64
+    page_rows: u64
+    page_bytes: u64
+}
+
+priv fn new_meter(limits: LoadLimits) -> Meter { Meter { limits, rows: 0, bytes: 0, page_rows: 0, page_bytes: 0 } }
+
+priv fn page_is_full(mut meter: Meter, columns: u64, text_bytes: u64) -> bool fails { dv.service_core.ServiceError } {
+    let bytes = std.u64.saturating_add(columns * VALUE_BYTES, text_bytes)
+    meter.rows += 1
+    meter.bytes = std.u64.saturating_add(meter.bytes, bytes)
+    if meter.rows > meter.limits.max_rows || meter.bytes > meter.limits.max_bytes { fail too_large() }
+    meter.page_rows += 1
+    meter.page_bytes = std.u64.saturating_add(meter.page_bytes, bytes)
+    let full = meter.page_rows >= PAGE_ROWS || meter.page_bytes >= PAGE_BYTES
+    if full {
+        meter.page_rows = 0
+        meter.page_bytes = 0
+    }
+    full
+}
+
+priv fn unreachable_source() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(
+        "The database did not accept the connection. Check its address, its TLS certificate and its firewall.",
+        502,
+        "EXTERNAL_SOURCE_UNREACHABLE",
+    )
+}
+
+priv fn login_failed() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("The database rejected the user name or password.", 422, "EXTERNAL_SOURCE_LOGIN_FAILED")
+}
+
+priv fn source_forbidden() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("This user cannot read one of the tables.", 422, "EXTERNAL_SOURCE_FORBIDDEN")
+}
+
+priv fn source_changed() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("The database no longer has one of the tables or columns of this report.", 422, "EXTERNAL_SOURCE_CHANGED")
+}
+
+priv fn rejected_query() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("The database could not run the query of this data source.", 422, "EXTERNAL_SOURCE_INVALID")
+}
+
+priv fn too_slow() -> dv.service_core.ServiceError { budget_error("The database took too long to answer.") }
+
+priv fn too_large() -> dv.service_core.ServiceError {
+    budget_error("The table is larger than a data source can be. Filter it at the source.")
+}
+
+priv struct Projected {
+    columns: Vec<Projection>
+    skipped: Vec<SkippedColumn>
+}
+
+priv fn projections(source: dv.store_platform.ExternalSource, statement: Statement, found: Vec<NativeType>) -> Projected fails { dv.service_core.ServiceError } {
+    if found.len() != source.columns.len() { fail source_read_error("The database returned other columns.") }
+    let out = Projected { columns: [], skipped: [] }
+    for i in 0..found.len() {
+        let column = source.columns[i].clone()
+        let origin = statement.column(column.source)?
+        let result = try convert(statement.dialect, origin, found[i], column.types)
+        match result {
+            .Ok(converted) => out.columns.push(Projection { name: column.name.clone(), sql: converted.sql.clone(), physical: converted.physical }),
+            .Err(problem) => out.skipped.push(SkippedColumn { name: column.name.clone(), reason: problem.reason.clone() }),
+        }
+    }
+    if out.columns.is_empty() {
+        fail dv.service_core.ServiceError.new("None of the columns can be loaded.", 422, "EXTERNAL_SOURCE_INCOMPATIBLE")
+    }
+    out
+}
+
+priv fn projected_field(column: Projection) -> PhysicalField {
+    let field = PhysicalField.new(column.name, column.physical, true)
+    if column.physical == .Timestamp { field.time_unit = .Some(.Us) }
+    field
+}

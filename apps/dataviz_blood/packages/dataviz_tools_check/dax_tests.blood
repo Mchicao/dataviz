@@ -1,0 +1,177 @@
+namespace dv.dataviz_tools_check
+
+test "the pending report counts oracles and queries" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxreport")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "plan.json", "{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"card_constant\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}},{\"name\":\"card_total\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:total_amount\"}}]}")?
+        put(root, "model.json", "{\"schema_version\":\"2.0.0\",\"name\":\"demo\",\"entities\":[{\"name\":\"sales\",\"fields\":[{\"name\":\"region\",\"data_type\":\"string\"},{\"name\":\"amount\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"constant_ratio\",\"expression\":{\"kind\":\"literal\",\"value\":42,\"op\":\"\",\"children\":[]}},{\"name\":\"total_amount\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"op\":\"\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"amount\",\"op\":\"\",\"children\":[]}]}}]}")?
+        let args: Vec<str> = ["dax-report", "--render-plan", "$root/plan.json", "--semantic-ir", "$root/model.json", "--out", "$root/report.json"]
+        assert invoke(args).code == 0
+        let report = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(report, ["pending_execution"]).as_bool() == .Some(true)
+        assert at(report, ["oracles"]).as_u64() == .Some(2) && at(report, ["queries"]).as_u64() == .Some(2)
+        assert at(report, ["comparisons"]).len() == 2
+        assert at(report, ["comparisons", "0", "visual_id"]).as_str() == .Some("card_constant")
+        assert at(report, ["comparisons", "1", "visual_id"]).as_str() == .Some("card_total")
+        for index in ["0", "1"] {
+            assert at(report, ["comparisons", index.clone(), "status"]).as_str() == .Some("not_evaluable")
+            assert at(report, ["comparisons", index.clone(), "reason"]).as_str() == .Some("dax execution channel pending")
+        }
+        put(root, "plan.json", "{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"table_sales\",\"kind\":\"table\",\"data_roles\":{\"rows\":\"entity:sales.region\"}}]}")?
+        assert invoke(args).code == 0
+        let empty = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(empty, ["oracles"]).as_u64() == .Some(0) && at(empty, ["queries"]).as_u64() == .Some(0) && at(empty, ["comparisons"]).encode() == "[]"
+    }
+}
+
+test "validation queries are printed" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxqueries")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "plan.json", "{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"card_constant\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}}]}")?
+        put(root, "model.json", "{\"schema_version\":\"2.0.0\",\"name\":\"demo\",\"entities\":[{\"name\":\"sales\",\"fields\":[{\"name\":\"region\",\"data_type\":\"string\"},{\"name\":\"amount\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"constant_ratio\",\"expression\":{\"kind\":\"literal\",\"value\":42,\"op\":\"\",\"children\":[]}},{\"name\":\"total_amount\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"op\":\"\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"amount\",\"op\":\"\",\"children\":[]}]}}]}")?
+        let ran = invoke(["dax-queries", "--render-plan", "$root/plan.json", "--semantic-ir", "$root/model.json"])
+        assert ran.code == 0
+        let queries = parsed(ran.out)
+        assert queries.len() == 1 && at(queries, ["0", "visual_id"]).as_str() == .Some("card_constant")
+        assert at(queries, ["0", "measure"]).as_str() == .Some("constant_ratio") && (at(queries, ["0", "dax"]).as_str() ?? "").starts_with("EVALUATE")
+    }
+}
+
+test "numeric traces give matches, mismatches and input errors" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxnumeric")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "plan.json", "{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"card_match\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}},{\"name\":\"card_mismatch\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}},{\"name\":\"card_error\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:total_amount\"}},{\"name\":\"card_skipped\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:total_amount\"}},{\"name\":\"card_missing\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}}]}")?
+        put(root, "model.json", "{\"schema_version\":\"2.0.0\",\"name\":\"demo\",\"entities\":[{\"name\":\"sales\",\"fields\":[{\"name\":\"region\",\"data_type\":\"string\"},{\"name\":\"amount\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"constant_ratio\",\"expression\":{\"kind\":\"literal\",\"value\":42,\"op\":\"\",\"children\":[]}},{\"name\":\"total_amount\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"op\":\"\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"amount\",\"op\":\"\",\"children\":[]}]}}]}")?
+        put(root, "trace.jsonl", "{\"visual_id\": \"card_match\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"executed\", \"value\": 42.0, \"cause\": null}\n{\"visual_id\": \"card_mismatch\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"executed\", \"value\": 99.0, \"cause\": null}\n{\"visual_id\": \"card_error\", \"measure\": \"total_amount\", \"query\": \"EVALUATE ROW(\\\"value\\\", [total_amount])\", \"status\": \"error\", \"value\": null, \"cause\": \"timeout PBID\"}\n{\"visual_id\": \"card_skipped\", \"measure\": \"total_amount\", \"query\": \"EVALUATE ROW(\\\"value\\\", [total_amount])\", \"status\": \"skipped\", \"value\": null, \"cause\": \"sin canal\"}\n{no es json\n{\"visual_id\": \"card_badstatus\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"weird\", \"value\": 42.0, \"cause\": null}\n{\"visual_id\": \"card_no_value\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"executed\", \"value\": null, \"cause\": null}\n")?
+        let args: Vec<str> = [
+            "validate-dax-numeric", "--trace", "$root/trace.jsonl", "--report", "$root/report.json", "--render-plan", "$root/plan.json",
+            "--semantic-ir", "$root/model.json",
+        ]
+        assert invoke(args).code == 0
+        let report = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(report, ["pending_execution"]).as_bool() == .Some(false) && (at(report, ["generated_at"]).as_str() ?? "").contains("T")
+        assert at(report, ["counts"]).encode() == "{\"match\":1,\"mismatch\":1,\"not_evaluable\":3,\"input_errors\":3}"
+        assert at(report, ["comparisons"]).len() == 5
+        assert at(report, ["comparisons", "0", "status"]).as_str() == .Some("match")
+        assert at(report, ["comparisons", "1", "status"]).as_str() == .Some("mismatch")
+        assert (at(report, ["comparisons", "1", "detail"]).as_str() ?? "").contains("expected=42.0")
+        assert at(report, ["comparisons", "2", "status"]).as_str() == .Some("not_evaluable")
+        assert at(report, ["comparisons", "2", "reason"]).as_str() == .Some("timeout PBID")
+        assert at(report, ["comparisons", "3", "reason"]).as_str() == .Some("sin canal")
+        assert at(report, ["comparisons", "4", "reason"]).as_str() == .Some("missing trace row")
+    }
+}
+
+test "numeric traces without a usable oracle stay not evaluable" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxedges")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "trace.jsonl", "{\"visual_id\": \"card_match\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"executed\", \"value\": 42.0, \"cause\": null}\n")?
+        let args: Vec<str> = ["validate-dax-numeric", "--trace", "$root/trace.jsonl", "--report", "$root/report.json"]
+        assert invoke(args).code == 0
+        let blind = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(blind, ["counts"]).encode() == "{\"match\":0,\"mismatch\":0,\"not_evaluable\":1,\"input_errors\":0}"
+        assert (at(blind, ["comparisons", "0", "reason"]).as_str() ?? "").contains("oráculo")
+        args.push("--render-plan")
+        args.push("$root/plan.json")
+        let half = invoke(args)
+        assert half.code == 2 && half.err.contains("--render-plan y --semantic-ir")
+        args.push("--semantic-ir")
+        args.push("$root/model.json")
+        put(root, "plan.json", "{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"card_a\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:constant_ratio\"}}]}")?
+        put(root, "model.json", "{\"schema_version\":\"2.0.0\",\"name\":\"demo\",\"entities\":[{\"name\":\"sales\",\"fields\":[{\"name\":\"region\",\"data_type\":\"string\"},{\"name\":\"amount\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"constant_ratio\",\"expression\":{\"kind\":\"literal\",\"value\":42,\"op\":\"\",\"children\":[]}},{\"name\":\"total_amount\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"op\":\"\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"amount\",\"op\":\"\",\"children\":[]}]}}]}")?
+        put(root, "trace.jsonl", "{\"visual_id\": \"card_a\", \"measure\": \"constant_ratio\", \"query\": \"EVALUATE ROW(\\\"value\\\", [constant_ratio])\", \"status\": \"executed\", \"value\": 42.0, \"cause\": null}\n{\"visual_id\": \"card_a\", \"measure\": \"total_amount\", \"query\": \"EVALUATE ROW(\\\"value\\\", [total_amount])\", \"status\": \"executed\", \"value\": 7.0, \"cause\": null}\n")?
+        assert invoke(args).code == 0
+        let ambiguous = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(ambiguous, ["comparisons", "0", "status"]).as_str() == .Some("not_evaluable")
+        assert (at(ambiguous, ["comparisons", "0", "reason"]).as_str() ?? "").contains("ambiguous")
+        put(root, "trace.jsonl", "{\"visual_id\": \"card_a\", \"measure\": \"total_amount\", \"query\": \"EVALUATE ROW(\\\"value\\\", [total_amount])\", \"status\": \"executed\", \"value\": 42.0, \"cause\": null}\n")?
+        assert invoke(args).code == 0
+        let crossed = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(crossed, ["comparisons", "0", "status"]).as_str() == .Some("not_evaluable")
+        assert at(crossed, ["comparisons", "0", "detail"]).as_str() == .Some("measure mismatch")
+    }
+}
+
+test "an inventory runs the web oracle and lists pending queries" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxg0")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "demo-fake/payload.json", "{\"plan\":{\"schema_version\":\"1.0.0\",\"visuals\":[{\"name\":\"card_a\",\"page\":\"p1\",\"kind\":\"card\",\"data_roles\":{\"value\":\"measure:total_amount\"},\"forecast\":null,\"geometry\":{\"x\":0.0,\"y\":0.0,\"width\":1.0,\"height\":1.0,\"z_index\":0},\"liveness_policy\":\"requires_marks\",\"title\":\"card_a\",\"query\":{\"from_datasource\":\"sales\",\"filters\":[],\"group_by\":[],\"select\":[{\"alias\":\"total_amount\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"total_amount\",\"children\":[],\"entity\":\"\",\"op\":\"\",\"value\":null,\"data_type\":\"unknown\",\"distinct\":false}}],\"sort_by\":[],\"limit\":null}}]},\"results\":{\"visuals\":{}}}")?
+        put(root, "demo-fake/query_context.json", "{\"datasets\":{\"sales\":{\"rows\":[{\"amount\":10.0},{\"amount\":15.0}]}},\"semantic_model\":{\"schema_version\":\"2.0.0\",\"name\":\"demo\",\"entities\":[{\"name\":\"sales\",\"fields\":[{\"name\":\"amount\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"total_amount\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"amount\",\"children\":[]}]}}]}}")?
+        put(root, "inventory.json", "{\"package\":\"G0-CORPUS\",\"denominator\":{\"totals\":{\"demos\":1,\"visuals_unique\":1}},\"artifacts\":[{\"case_id\":\"demo-fake\",\"type\":\"web_payload\",\"executable\":true,\"path\":\"ROOT/demo-fake/payload.json\"}]}".replace("ROOT", root))?
+        let ran = invoke([
+            "validate-dax-numeric", "--g0-inventory", "$root/inventory.json", "--web-oracle-report", "$root/web.json", "--dax-pending-report", "$root/dax.json",
+        ])
+        assert ran.code == 0 && ran.out.starts_with("web oracle -> $root/web.json\ndax pending -> $root/dax.json\n{\n")
+        let web = parsed(std.sys.Fs.read_text("$root/web.json")?)
+        assert at(web, ["totals", "visuals"]).as_u64() == .Some(1)
+        assert at(web, ["dax_side", "operator_status"]).as_str() == .Some("blocked_pending_operator")
+        let dax = parsed(std.sys.Fs.read_text("$root/dax.json")?)
+        assert at(dax, ["operator_status"]).as_str() == .Some("blocked_pending_operator")
+        let demo = at(dax, ["demos", "demo-fake"])
+        assert at(demo, ["status"]).as_str() == .Some("blocked_pending_operator") && at(demo, ["queries"]).len() == 1
+        assert (at(demo, ["queries", "0", "dax"]).as_str() ?? "").starts_with("EVALUATE")
+        assert at(web, ["cases", "0", "case_id"]).as_str() == .Some("demo-fake")
+
+        for name in ["payload.json", "query_context.json"] {
+            put(root, "renamed-folder/$name", std.sys.Fs.read_text("$root/demo-fake/$name")?)?
+        }
+        put(root, "inventory.json", std.sys.Fs.read_text("$root/inventory.json")?.replace("/demo-fake/", "/renamed-folder/"))?
+        let renamed = invoke([
+            "validate-dax-numeric", "--g0-inventory", "$root/inventory.json", "--web-oracle-report", "$root/web.json", "--dax-pending-report", "$root/dax.json",
+        ])
+        assert renamed.code == 0
+        let relabeled = parsed(std.sys.Fs.read_text("$root/web.json")?)
+        assert at(relabeled, ["cases", "0", "case_id"]).as_str() == .Some("demo-fake")
+        assert at(relabeled, ["totals", "visuals"]).as_u64() == .Some(1)
+    }
+}
+
+test "grouped table traces are compared with runtime results" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("daxtable")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "payload.json", "{\"plan\":{\"visuals\":[{\"name\":\"bar_sales\",\"data_roles\":{\"value\":\"measure:total_amount\"},\"query\":{\"from_datasource\":\"sales\",\"select\":[{\"alias\":\"total_amount\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"total_amount\"}}],\"group_by\":[{\"kind\":\"field_ref\",\"entity\":\"sales\",\"name\":\"region\"}],\"filters\":[]}}]},\"results\":{\"visuals\":{\"bar_sales\":{\"field:region\":[\"North\",\"South\"],\"measure:total_amount\":[10.0,20.0]}}}}")?
+        put(root, "trace.jsonl", "{\"visual_id\": \"bar_sales\", \"measure\": \"total_amount\", \"status\": \"executed\", \"row_count\": 2, \"rows\": [{\"sales[region]\": \"North\", \"[value]\": 10.0}, {\"sales[region]\": \"South\", \"[value]\": 20.0}]}\n")?
+        let args: Vec<str> = [
+            "validate-dax-table", "--case-id", "demo-case", "--payload", "$root/payload.json", "--trace", "$root/trace.jsonl", "--report", "$root/report.json",
+        ]
+        let ran = invoke(args)
+        assert ran.code == 0
+        assert ran.out == "{\"case_id\":\"demo-case\",\"match\":1,\"mismatch\":0,\"not_evaluable\":0,\"checked_values\":2}\n"
+        let report = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(report, ["counts"]).encode() == "{\"match\":1,\"mismatch\":0,\"not_evaluable\":0}" && at(report, ["checked_values"]).as_u64() == .Some(2)
+        put(root, "trace.jsonl", "{\"visual_id\": \"bar_sales\", \"measure\": \"total_amount\", \"status\": \"executed\", \"row_count\": 2, \"rows\": [{\"sales[region]\": \"North\", \"[value]\": 10.0}, {\"sales[region]\": \"South\", \"[value]\": 20.0}]}\n{\"visual_id\": \"bar_sales\", \"measure\": \"total_amount\", \"status\": \"executed\", \"row_count\": 2, \"rows\": [{\"sales[region]\": \"North\", \"[value]\": 10.0}, {\"sales[region]\": \"South\", \"[value]\": 20.0}]}\n")?
+        assert invoke(args).code == 1
+        let doubled = parsed(std.sys.Fs.read_text("$root/report.json")?)
+        assert at(doubled, ["comparisons", "0", "cause"]).as_str() == .Some("duplicate DAX trace/query results: 2")
+        assert at(doubled, ["comparisons", "0", "actual_rows"]).as_u64() == .Some(4)
+        put(root, "payload.json", "{\"plan\":{\"visuals\":[]},\"results\":{\"visuals\":{}}}")?
+        put(root, "trace.jsonl", "")?
+        assert invoke(args).code == 1
+        assert at(parsed(std.sys.Fs.read_text("$root/report.json")?), ["counts", "match"]).as_u64() == .Some(0)
+    }
+}
+
+test "every new command advertises its help" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let commands: Vec<str> = [
+            "validate-migration-oracle", "migration-manifest", "dax-queries", "dax-report", "validate-dax-numeric", "validate-dax-table",
+            "rescore-visual", "compare-visual", "validate-fidelity-corpus", "validate-migration",
+        ]
+        for command in commands {
+            let ran = invoke([command.clone(), "--help"])
+            assert ran.code == 0 && ran.out.contains("usage:")
+        }
+    }
+}

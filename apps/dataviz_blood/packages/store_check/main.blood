@@ -1,0 +1,65 @@
+namespace dv.store_check
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn missing<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> bool {
+    match outcome {
+        .Err(problem) => problem.status == 404
+        .Ok(_) => false
+    }
+}
+
+priv fn catalog(run: str) needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let now = dv.service_core.Moment.now()
+    let mine = "tenant_$run"
+    let other = "other_$run"
+    dv.store.create_tenant(dv.service_core.Tenant { id: mine.clone(), name: "Store tenant", status: "active", quotas: "{}", created_at: now })?
+    dv.store.create_tenant(dv.service_core.Tenant { id: other.clone(), name: "Other tenant", status: "active", quotas: "{}", created_at: now })?
+    let project = dv.service_core.Project {
+        id: "project_$run", tenant_id: mine.clone(), name: "Ventas México", description: .None, created_at: now,
+    }
+    dv.store.create_project(project)?
+    let listed = dv.store.list_projects(mine)?
+    expect(listed.len() == 1, "one project")?
+    expect(listed[0].name == "Ventas México" && listed[0].description is .None, "project fields")?
+    expect(listed[0].created_at == now, "timestamps keep microseconds")?
+    expect(dv.store.get_project(mine, project.id)?.id == project.id, "project by id")?
+    expect(dv.store.list_projects(other)?.is_empty(), "other tenant sees no project")?
+    expect(missing(try dv.store.get_project(other, project.id)), "other tenant gets not found")?
+    let version = dv.service_core.Version {
+        id: "version_$run", project_id: project.id.clone(), version_number: 1, checksum: std.text.repeat("0", 64), is_active: true, created_at: now,
+    }
+    dv.store.create_version(mine, version, .Some("{\"visuals\":[]}"), .None)?
+    expect(dv.store.get_version(mine, version.id)?.version_number == 1, "version by id")?
+    expect((try dv.store.create_project(project)).is_err(), "a duplicate project is refused")?
+    expect(dv.store.list_projects(mine)?.len() == 1, "the pool still answers after a failure")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), dv.service_core.ServiceError> = try check()
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("store checks passed")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.detail}")
+            1
+        }
+    }
+}
+
+priv fn check() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let dsn = dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")?
+    let config = dv.store.pool_config(dsn, 4)?
+    let migrations = dv.store.load_migrations(dv.service_core.variable("DATAVIZ_MIGRATIONS"))?
+    expect(migrations.len() == 31, "31 migrations")?
+    dv.store.migrate(config.pg, migrations)?
+    dv.store.migrate(config.pg, migrations)?
+    let outcome = try {
+        provide { sql.pg.Open(config) } { try catalog(std.text.show(std.time.wall_ns())) }
+    } catch { e => .Err(dv.store.failed(e)) }
+    if outcome is .Err(problem) { fail problem }
+}

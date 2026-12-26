@@ -4,16 +4,17 @@ use crate::protocol::{
 use crate::scalar::{
     CanonicalKey, DEFAULT_DECIMAL_PREC, DateTimeKind, DecimalValue, MAX_BIGINT_DIGITS, Scalar,
     add_timedelta_to_date, add_timedelta_to_datetime, bigint_to_f64, bigint_true_div_f64,
-    cmp_scalars, eq_scalars, format_python_float, parse_date_diff_operand,
+    cmp_scalars, eq_scalars, format_python_float, parse_date_diff_operand, parse_iso_datetime,
     python_date_fromisoformat,
 };
 use crate::text::{python_casefold, python_lower, python_strip, python_upper};
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate, Timelike};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_long;
 use std::time::{Duration, Instant};
@@ -152,17 +153,22 @@ impl<'r> Buckets<'r> {
         mark: usize,
         row: &'r [Scalar],
     ) -> Result<(), RuntimeError> {
-        if let Some(&index) = self.index.get(&key) {
-            drop(key);
-            mem.restore(mark);
-            return mem.push(&mut self.rows[index], row);
+        match self.index.entry(key) {
+            Entry::Occupied(existing) => {
+                let index = *existing.get();
+                mem.restore(mark);
+                mem.push(&mut self.rows[index], row)
+            }
+            Entry::Vacant(slot) => {
+                mem.map_entry::<Vec<CanonicalKey>, usize>(0)?;
+                let mut bucket = Vec::new();
+                mem.push(&mut bucket, row)?;
+                let index = self.rows.len();
+                mem.push(&mut self.rows, bucket)?;
+                slot.insert(index);
+                Ok(())
+            }
         }
-        mem.map_entry::<Vec<CanonicalKey>, usize>(0)?;
-        let mut bucket = Vec::new();
-        mem.push(&mut bucket, row)?;
-        mem.push(&mut self.rows, bucket)?;
-        self.index.insert(key, self.rows.len() - 1);
-        Ok(())
     }
 }
 
@@ -174,7 +180,7 @@ fn lod_dimension_key<'e>(req: &'e ExecuteRequest, expr: &'e ExprNode) -> Option<
             Some(calc) if calc.kind == "set_membership" => {
                 Some((true, calc.name.as_str(), calc.entity.as_str()))
             }
-            _ => Some((false, expr.entity.as_str(), expr.name.as_str())),
+            _ => Some((false, expr.name.as_str(), "")),
         },
         "set_membership" => Some((true, expr.name.as_str(), expr.entity.as_str())),
         _ => None,
@@ -332,7 +338,12 @@ fn python_builtin_sum(values: &[Scalar]) -> Result<Scalar, RuntimeError> {
         let Some(item) = items.next() else {
             return Ok(Scalar::Int(BigInt::from(small)));
         };
-        if let Some(b) = integer_operand(item).and_then(|i| i.to_i64())
+        let small_item = match item {
+            Scalar::Bool(b) => Some(i64::from(*b)),
+            Scalar::Int(i) => i.to_i64(),
+            _ => None,
+        };
+        if let Some(b) = small_item
             && item_range.contains(&b)
             && let Some(next) = isize::try_from(b).ok().and_then(|b| small.checked_add(b))
         {
@@ -349,12 +360,11 @@ fn python_builtin_sum(values: &[Scalar]) -> Result<Scalar, RuntimeError> {
             };
             let x = match item {
                 Scalar::Float(x) => *x,
-                other => match integer_operand(other) {
-                    Some(i) => int_to_f64(&i)?,
-                    None => {
-                        break python_numeric_add(&Scalar::Float(compensated(hi, lo)), other)?;
-                    }
-                },
+                Scalar::Bool(b) => f64::from(u8::from(*b)),
+                Scalar::Int(i) => int_to_f64(i)?,
+                other => {
+                    break python_numeric_add(&Scalar::Float(compensated(hi, lo)), other)?;
+                }
             };
             let t = hi + x;
             if hi.abs() >= x.abs() {
@@ -384,6 +394,7 @@ struct Engine<'a> {
     query_relation: (usize, usize),
     lod_partitions: HashMap<Vec<usize>, LodPartitions>,
     lod_results: HashMap<(usize, Vec<usize>), LodResults>,
+    window_results: HashMap<(usize, Vec<usize>), Scalar>,
 }
 
 type LodPartitions = HashMap<Vec<CanonicalKey>, Vec<usize>>;
@@ -394,6 +405,14 @@ struct Ctx<'r> {
     row: Option<&'r [Scalar]>,
     all_rows: &'r [&'r [Scalar]],
     group_by: &'r [&'r ExprNode],
+}
+
+fn expression_key(expr: &ExprNode, group_by: &[&ExprNode]) -> (usize, Vec<usize>) {
+    let address = |item: &ExprNode| std::ptr::from_ref(item).addr();
+    (
+        address(expr),
+        group_by.iter().map(|item| address(item)).collect(),
+    )
 }
 
 fn scalar_opt_eq(a: Option<&Scalar>, b: Option<&Scalar>) -> bool {
@@ -492,14 +511,31 @@ fn is_supported_func(name: &str) -> bool {
             | "month"
             | "day"
             | "quarter"
+            | "hour"
+            | "minute"
+            | "second"
             | "date_add"
             | "date_diff"
+            | "date_trunc"
             | "cast"
             | "contains"
             | "split"
             | "to_string"
             | "to_integer"
     )
+}
+
+fn truncate_date(date: NaiveDate, unit: &str) -> Option<NaiveDate> {
+    let since = |days: u32| date.checked_sub_signed(chrono::TimeDelta::days(i64::from(days)));
+    match unit {
+        "year" => date.with_day(1)?.with_month(1),
+        "quarter" => date.with_day(1)?.with_month((date.month() - 1) / 3 * 3 + 1),
+        "month" => date.with_day(1),
+        "week_sunday" => since(date.weekday().num_days_from_sunday()),
+        "week_monday" => since(date.weekday().num_days_from_monday()),
+        "day" => Some(date),
+        _ => None,
+    }
 }
 
 fn is_supported_agg(name: &str) -> bool {
@@ -798,8 +834,13 @@ fn sum_values(values: &[Scalar]) -> Result<Scalar, RuntimeError> {
     };
     let mut bounds: Option<(i32, i32)> = None;
     for value in values {
-        let decimal = to_decimal(value)?;
-        let (adjusted, exponent) = (decimal.adjusted(), decimal.exp);
+        let (adjusted, exponent) = match value {
+            Scalar::Decimal(decimal) => (decimal.adjusted(), decimal.exp),
+            _ => {
+                let decimal = to_decimal(value)?;
+                (decimal.adjusted(), decimal.exp)
+            }
+        };
         bounds = Some(match bounds {
             Some((max_adj, min_exp)) => (max_adj.max(adjusted), min_exp.min(exponent)),
             None => (adjusted, exponent),
@@ -816,9 +857,11 @@ fn sum_values(values: &[Scalar]) -> Result<Scalar, RuntimeError> {
     let prec = precision.max(DEFAULT_DECIMAL_PREC as i32) as usize;
     let mut acc = DecimalValue::zero_with_exp(false, 0);
     for value in values {
-        acc = acc
-            .add_with_prec(&to_decimal(value)?, prec)
-            .map_err(decimal_error)?;
+        acc = match value {
+            Scalar::Decimal(decimal) => acc.add_with_prec(decimal, prec),
+            _ => acc.add_with_prec(&to_decimal(value)?, prec),
+        }
+        .map_err(decimal_error)?;
     }
     Ok(Scalar::Decimal(acc))
 }
@@ -826,7 +869,9 @@ fn sum_values(values: &[Scalar]) -> Result<Scalar, RuntimeError> {
 fn float_operand(s: &Scalar) -> Result<Option<f64>, RuntimeError> {
     match s {
         Scalar::Float(f) => Ok(Some(*f)),
-        other => integer_operand(other).map(|i| int_to_f64(&i)).transpose(),
+        Scalar::Bool(b) => Ok(Some(f64::from(u8::from(*b)))),
+        Scalar::Int(i) => int_to_f64(i).map(Some),
+        _ => Ok(None),
     }
 }
 
@@ -1124,7 +1169,7 @@ impl<'a> Engine<'a> {
                 }
             }
             "func" => {
-                if !is_supported_func(&expr.name) {
+                if !is_supported_func(&expr.name) || (expr.name == "round" && expr.op == "away") {
                     return Err(RuntimeError::unsupported(format!(
                         "unsupported scalar function {:?}",
                         expr.name
@@ -1151,6 +1196,7 @@ impl<'a> Engine<'a> {
                     ));
                 }
             }
+            "modify" if !expr.name.is_empty() => return Err(unsupported_kind(expr)),
             "lod" | "modify" => {
                 if expr.children.is_empty() {
                     return Err(RuntimeError::invalid_request(format!(
@@ -1231,21 +1277,6 @@ impl<'a> Engine<'a> {
         Ok(false)
     }
 
-    fn reusable_window(&self, expr: &ExprNode) -> bool {
-        let mut node = expr;
-        let mut seen = HashSet::new();
-        while node.kind == "measure_ref" {
-            if !seen.insert(node.name.as_str()) {
-                return false;
-            }
-            let Some(metric) = self.req.metrics.get(&node.name) else {
-                return false;
-            };
-            node = &metric.expression;
-        }
-        node.kind == "window" && matches!(node.name.as_str(), "min" | "max" | "sum" | "size")
-    }
-
     fn row_key(
         &mut self,
         items: &[&ExprNode],
@@ -1297,7 +1328,11 @@ impl<'a> Engine<'a> {
         {
             return python_date_fromisoformat(s)
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| Cow::Owned(Scalar::DateTime(DateTimeKind::Naive(d))));
+                .map(DateTimeKind::Naive)
+                .or_else(|| {
+                    parse_iso_datetime(s).filter(|moment| matches!(moment, DateTimeKind::Naive(_)))
+                })
+                .map(|moment| Cow::Owned(Scalar::DateTime(moment)));
         }
         Some(Cow::Borrowed(operand))
     }
@@ -1342,36 +1377,50 @@ impl<'a> Engine<'a> {
                 matches
             });
         }
-        let filtered_vals: Vec<Option<Cow<'_, Scalar>>> = pred
-            .values
-            .iter()
-            .map(|o| Self::filter_operand(&value, o))
-            .collect();
         match op {
-            "eq" => Ok(matches!(
-                filtered_vals.first(),
-                Some(Some(op0)) if eq_scalars(&value, op0.as_ref())
-            )),
-            "ne" => Ok(match filtered_vals.first() {
-                Some(Some(op0)) => !eq_scalars(&value, op0.as_ref()),
-                Some(None) => true,
+            "eq" => Ok(match pred.values.first() {
+                Some(raw) => matches!(
+                    Self::filter_operand(&value, raw),
+                    Some(op0) if eq_scalars(&value, op0.as_ref())
+                ),
                 None => false,
             }),
-            "in" => Ok(filtered_vals
-                .iter()
-                .any(|opt| matches!(opt, Some(o) if eq_scalars(&value, o.as_ref())))),
-            "not_in" => Ok(!filtered_vals
-                .iter()
-                .any(|opt| matches!(opt, Some(o) if eq_scalars(&value, o.as_ref())))),
+            "ne" => Ok(match pred.values.first() {
+                Some(raw) => match Self::filter_operand(&value, raw) {
+                    Some(op0) => !eq_scalars(&value, op0.as_ref()),
+                    None => true,
+                },
+                None => false,
+            }),
+            "in" => Ok(pred.values.iter().any(|raw| {
+                matches!(
+                    Self::filter_operand(&value, raw),
+                    Some(op0) if eq_scalars(&value, op0.as_ref())
+                )
+            })),
+            "not_in" => Ok(!pred.values.iter().any(|raw| {
+                matches!(
+                    Self::filter_operand(&value, raw),
+                    Some(op0) if eq_scalars(&value, op0.as_ref())
+                )
+            })),
             _ => {
                 if value.is_null() {
                     return Ok(false);
                 }
                 if op == "between" {
-                    let Some(Some(lo)) = filtered_vals.first() else {
+                    let Some(Some(lo)) = pred
+                        .values
+                        .first()
+                        .map(|raw| Self::filter_operand(&value, raw))
+                    else {
                         return Ok(false);
                     };
-                    let Some(Some(hi)) = filtered_vals.get(1) else {
+                    let Some(Some(hi)) = pred
+                        .values
+                        .get(1)
+                        .map(|raw| Self::filter_operand(&value, raw))
+                    else {
                         return Ok(false);
                     };
                     if lo.as_ref().is_null() || hi.as_ref().is_null() {
@@ -1387,7 +1436,11 @@ impl<'a> Engine<'a> {
                         )
                     ));
                 }
-                let Some(Some(op0)) = filtered_vals.first() else {
+                let Some(Some(op0)) = pred
+                    .values
+                    .first()
+                    .map(|raw| Self::filter_operand(&value, raw))
+                else {
                     return Ok(false);
                 };
                 if op0.as_ref().is_null() {
@@ -1444,7 +1497,7 @@ impl<'a> Engine<'a> {
             "agg" => self.evaluate_agg(expr, ctx),
             "conditional" => self.evaluate_conditional(expr, ctx),
             "lod" => self.evaluate_lod(expr, ctx),
-            "window" => self.evaluate_window(expr, ctx),
+            "window" => self.window_value(expr, ctx),
             "lookup_map" => self.evaluate_lookup_map(expr, ctx),
             "set_membership" => self.evaluate_set_membership(expr, ctx),
             "modify" => self.evaluate_modify(expr, ctx),
@@ -1521,11 +1574,9 @@ impl<'a> Engine<'a> {
                 ));
             }
         };
-        if members.iter().any(|m| eq_scalars(&source, m)) {
-            Ok(Scalar::Bool(true))
-        } else {
-            Ok(Scalar::Null)
-        }
+        Ok(Scalar::Bool(
+            members.iter().any(|member| eq_scalars(&source, member)),
+        ))
     }
 
     fn evaluate_unary(&mut self, expr: &ExprNode, ctx: &Ctx<'_>) -> Result<Scalar, RuntimeError> {
@@ -1547,7 +1598,7 @@ impl<'a> Engine<'a> {
             self.mem.hold(&value)?;
             vals.push(value);
         }
-        self.eval_func(&expr.name, &vals)
+        self.eval_func(&expr.name, &expr.op, &vals)
     }
 
     fn field_value(&mut self, name: &str, ctx: &Ctx<'_>) -> Result<Scalar, RuntimeError> {
@@ -1637,7 +1688,7 @@ impl<'a> Engine<'a> {
         rows: &[&[Scalar]],
     ) -> Result<AggInput, RuntimeError> {
         let mut count = 0usize;
-        let mut distinct: HashSet<CanonicalKey> = HashSet::new();
+        let mut distinct: HashMap<CanonicalKey, ()> = HashMap::new();
         let mut values = Vec::new();
         for &row in rows {
             let value = self.eval_row_scoped(&expr.children[0], row)?;
@@ -1649,10 +1700,10 @@ impl<'a> Engine<'a> {
                 "count" => {}
                 "count_distinct" => {
                     let key = value.canonical_key();
-                    if !distinct.contains(&key) {
+                    if let Entry::Vacant(slot) = distinct.entry(key) {
                         self.mem
-                            .map_entry::<CanonicalKey, ()>(key_heap_bytes(&key))?;
-                        distinct.insert(key);
+                            .map_entry::<CanonicalKey, ()>(key_heap_bytes(slot.key()))?;
+                        slot.insert(());
                     }
                 }
                 _ => {
@@ -1713,6 +1764,10 @@ impl<'a> Engine<'a> {
         Ok(value)
     }
 
+    fn is_query_relation(&self, rows: &[&[Scalar]]) -> bool {
+        rows.len() > 1 && self.query_relation == (rows.as_ptr().addr(), rows.len())
+    }
+
     fn lod_partition_value(
         &mut self,
         expr: &ExprNode,
@@ -1722,17 +1777,8 @@ impl<'a> Engine<'a> {
     ) -> Result<Scalar, RuntimeError> {
         let body = &expr.children[0];
         let lod_mark = self.mem.used;
-        let cacheable =
-            all_rows.len() > 1 && self.query_relation == (all_rows.as_ptr().addr(), all_rows.len());
-        if cacheable {
-            let retained_key: Vec<usize> = retained
-                .iter()
-                .map(|item| std::ptr::from_ref::<ExprNode>(item).addr())
-                .collect();
-            let result_key = (
-                std::ptr::from_ref::<ExprNode>(expr).addr(),
-                retained_key.clone(),
-            );
+        if self.is_query_relation(all_rows) {
+            let result_key = expression_key(expr, retained);
             let current = self.lod_partition_key(retained, row, all_rows)?;
             if let Some(cached) = self
                 .lod_results
@@ -1744,6 +1790,7 @@ impl<'a> Engine<'a> {
                 self.mem.restore(lod_mark);
                 return Ok(cached);
             }
+            let retained_key = result_key.1.clone();
             let selected = self.lod_select_for_key(retained, &retained_key, &current, all_rows)?;
             let lod_ctx = Ctx {
                 rows: &selected,
@@ -1945,6 +1992,32 @@ impl<'a> Engine<'a> {
         Ok(buckets)
     }
 
+    fn window_value(&mut self, expr: &ExprNode, ctx: &Ctx<'_>) -> Result<Scalar, RuntimeError> {
+        let shared = match expr.name.as_str() {
+            "min" | "max" | "sum" => true,
+            "size" => !ctx.group_by.is_empty(),
+            _ => false,
+        };
+        if !shared || !self.is_query_relation(ctx.all_rows) {
+            return self.evaluate_window(expr, ctx);
+        }
+        let key = expression_key(expr, ctx.group_by);
+        if let Some(value) = self.window_results.get(&key) {
+            return Ok(value.clone());
+        }
+        let mark = self.mem.used;
+        let value = self.evaluate_window(expr, ctx)?;
+        self.mem.restore(mark);
+        self.mem.map_entry::<(usize, Vec<usize>), Scalar>(
+            value
+                .memory_bytes()
+                .saturating_add(std::mem::size_of_val(key.1.as_slice())),
+        )?;
+        self.mem.pin(mark);
+        self.window_results.insert(key, value.clone());
+        Ok(value)
+    }
+
     fn evaluate_window(&mut self, expr: &ExprNode, ctx: &Ctx<'_>) -> Result<Scalar, RuntimeError> {
         match expr.name.as_str() {
             "size" => self.window_size(ctx),
@@ -2142,7 +2215,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn eval_func(&self, name: &str, values: &[Scalar]) -> Result<Scalar, RuntimeError> {
+    fn eval_func(&self, name: &str, op: &str, values: &[Scalar]) -> Result<Scalar, RuntimeError> {
         let first = values.first().unwrap_or(&Scalar::Null);
         match name {
             "abs" => match first {
@@ -2297,6 +2370,19 @@ impl<'a> Engine<'a> {
                 };
                 Ok(Scalar::Int(BigInt::from(val)))
             }
+            "hour" | "minute" | "second" => {
+                let time = match first {
+                    Scalar::Null => return Ok(Scalar::Null),
+                    Scalar::DateTime(crate::scalar::DateTimeKind::Naive(dt)) => dt.time(),
+                    Scalar::DateTime(crate::scalar::DateTimeKind::Fixed(dt)) => dt.time(),
+                    _ => return Err(RuntimeError::evaluation("time part requires a datetime")),
+                };
+                Ok(Scalar::Int(BigInt::from(match name {
+                    "hour" => time.hour(),
+                    "minute" => time.minute(),
+                    _ => time.second(),
+                })))
+            }
             "date_add" => {
                 if first.is_null() {
                     return Ok(Scalar::Null);
@@ -2353,6 +2439,27 @@ impl<'a> Engine<'a> {
                 })?;
                 Ok(Scalar::Int(BigInt::from(days)))
             }
+            "date_trunc" => {
+                if first.is_null() {
+                    return Ok(Scalar::Null);
+                }
+                let date = match first {
+                    Scalar::Date(date) => *date,
+                    Scalar::DateTime(DateTimeKind::Naive(moment)) => moment.date(),
+                    Scalar::DateTime(DateTimeKind::Fixed(moment)) => moment.naive_local().date(),
+                    _ => {
+                        return Err(RuntimeError::evaluation(
+                            "date_trunc requires a date or datetime",
+                        ));
+                    }
+                };
+                let Some(Scalar::String(unit)) = values.get(1) else {
+                    return Err(RuntimeError::invalid_request("date_trunc requires a unit"));
+                };
+                truncate_date(date, unit).map(Scalar::Date).ok_or_else(|| {
+                    RuntimeError::invalid_request("date_trunc unit is not supported")
+                })
+            }
             "cast" => Ok(first.clone()),
             "contains" => {
                 if values.len() < 2 {
@@ -2360,7 +2467,7 @@ impl<'a> Engine<'a> {
                         "contains requires 2 arguments",
                     ));
                 }
-                if first.is_null() {
+                if first.is_null() || values[1].is_null() {
                     return Ok(Scalar::Bool(false));
                 }
                 let as_text = |s: &Scalar| {
@@ -2404,11 +2511,13 @@ impl<'a> Engine<'a> {
                     ));
                 }
                 let integer = match first {
-                    Scalar::String(raw) => raw
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .and_then(|n| n.round_ties_even().to_i64()),
+                    Scalar::String(raw) => {
+                        let number = raw.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+                        if op == "exact" && number.is_some_and(|n| n.fract() != 0.0) {
+                            return Err(RuntimeError::unsupported("text has a fractional part"));
+                        }
+                        number.and_then(|n| n.round_ties_even().to_i64())
+                    }
                     _ => python_int_argument(first).ok(),
                 };
                 Ok(integer.map_or(Scalar::Null, |n| Scalar::Int(n.into())))
@@ -2450,6 +2559,7 @@ pub fn execute_request(
         query_relation: (0, 0),
         lod_partitions: HashMap::new(),
         lod_results: HashMap::new(),
+        window_results: HashMap::new(),
     };
     let input_bytes = req.rows.iter().fold(0usize, |total, row| {
         row.iter().map(Scalar::memory_bytes).fold(
@@ -2534,12 +2644,6 @@ pub fn execute_request(
             let key = engine.row_key(&group_by_refs, row, Some((&secured_rows, &group_by_refs)))?;
             buckets.insert(&mut engine.mem, key, mark, row)?;
         }
-        let reusable: Vec<bool> = select
-            .iter()
-            .map(|item| engine.reusable_window(&item.expression))
-            .collect();
-        let mut cached: Vec<Option<Scalar>> = engine.mem.vec(select.len())?;
-        cached.resize(select.len(), None);
         let groups: Box<dyn Iterator<Item = &[&[Scalar]]>> = if group_by_refs.is_empty() {
             Box::new(std::iter::once(secured_rows.as_slice()))
         } else {
@@ -2547,24 +2651,14 @@ pub fn execute_request(
         };
         for bucket in groups {
             let mut out_row = engine.mem.vec(select.len())?;
-            for (index, item) in select.iter().enumerate() {
-                let val = match &cached[index] {
-                    Some(value) => value.clone(),
-                    None => {
-                        let group_ctx = Ctx {
-                            rows: bucket,
-                            row: bucket.first().copied(),
-                            all_rows: &secured_rows,
-                            group_by: &group_by_refs,
-                        };
-                        let value = engine.evaluate(&item.expression, &group_ctx)?;
-                        if reusable[index] {
-                            engine.mem.hold(&value)?;
-                            cached[index] = Some(value.clone());
-                        }
-                        value
-                    }
-                };
+            let group_ctx = Ctx {
+                rows: bucket,
+                row: bucket.first().copied(),
+                all_rows: &secured_rows,
+                group_by: &group_by_refs,
+            };
+            for item in select {
+                let val = engine.evaluate(&item.expression, &group_ctx)?;
                 engine.mem.hold(&val)?;
                 out_row.push(val);
             }

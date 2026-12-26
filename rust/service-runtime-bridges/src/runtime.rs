@@ -45,17 +45,6 @@ pub(crate) fn visual_selections<'a>(
         .collect()
 }
 
-pub(crate) fn job_transition(action: &str) -> Option<(&'static str, &'static str)> {
-    Some(match action {
-        "claim" => ("queued", "running"),
-        "heartbeat" => ("running", "running"),
-        "recover" => ("running", "queued"),
-        "succeeded" => ("running", "succeeded"),
-        "failed" => ("running", "failed"),
-        _ => return None,
-    })
-}
-
 pub(crate) fn http_outcome(status: i64, attempt: i64, max_retries: i64) -> &'static str {
     match status {
         429 | 502 | 503 | 504 if attempt < max_retries => "retry",

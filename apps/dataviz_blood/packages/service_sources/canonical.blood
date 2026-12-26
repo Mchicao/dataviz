@@ -1,0 +1,226 @@
+namespace dv.service_sources
+
+pub const CANONICAL_FRAME_MAGIC: str = "dataviz-dataset-v1\n"
+priv const FIRST_DAY: i64 = -719162
+priv const LAST_DAY: i64 = 2932896
+priv const DAY_SECONDS: i64 = 86400
+priv const URL_NAMESPACE: str = "6ba7b8119dad11d180b400c04fd430c8"
+
+pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+pub fn validate_sha256(value: str) fails { dv.service_core.ServiceError } {
+    if !dv.store_platform.is_sha256(value) { fail refused("Invalid SHA-256 digest") }
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, text: str) fails { dv.service_core.ServiceError } {
+    if !dv.pycompat.is_float_text(text) {
+        out.push_str(text)
+        return
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    let .Some(value) = parsed else { fail refused("Invalid JSON number.") }
+    if !std.f64.is_finite(value) { fail refused("Out of range float values are not JSON compliant.") }
+    out.push_str(dv.pycompat.float_repr(value))
+}
+
+priv fn push_canonical(mut out: std.bytes.Bytes, value: std.json.Value) fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" }),
+        .Number { value: number } => push_number(mut out, number.text)?,
+        .Str { value: text } => std.json.push_str(mut out, text),
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                push_canonical(mut out, items.get(i))?
+            }
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            let sorted = std.BTreeMap.new<str, u64>()
+            for i in 0..keys.len() { sorted.insert(keys.get(i).clone(), i) }
+            let first = true
+            out.push_str("{")
+            for (key, at) in sorted.entries_cloned() {
+                if !first { out.push_str(",") }
+                first = false
+                std.json.push_str(mut out, key)
+                out.push_str(":")
+                push_canonical(mut out, values.get(at))?
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+pub fn canonical_json_bytes(value: std.json.Value) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+    let out = std.bytes.Bytes.new()
+    push_canonical(mut out, value)?
+    out
+}
+
+pub fn draft_version_id(project_id: str, idempotency_key: str) -> str {
+    let digest = sha256_hex("$project_id:$idempotency_key")
+    "import-${digest[..32]}"
+}
+
+pub struct Binding {
+    pub datasource: str
+    pub manifest_sha256: str
+    pub dataset_name: str
+}
+
+pub fn binding_digest(bindings: Vec<Binding>) -> str fails { dv.service_core.ServiceError } {
+    let rows = std.buf.new<std.json.Value>()
+    for binding in bindings {
+        let row = std.buf.new<std.json.Value>()
+        row.push(text_value(binding.datasource))
+        row.push(text_value(binding.manifest_sha256))
+        row.push(text_value(binding.dataset_name))
+        rows.push(.List { items: row })
+    }
+    sha256_hex(canonical_json_bytes(.List { items: rows })?.view_of())
+}
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = "$value"
+    if digits.len() >= width { digits } else { "${"0".repeat(width - digits.len())}$digits" }
+}
+
+pub fn format_date_days(day: i64) -> str fails { dv.service_core.ServiceError } {
+    if day < FIRST_DAY || day > LAST_DAY { fail refused("Date outside the representable calendar range") }
+    dv.dax_parser.dates.day_text(day)
+}
+
+pub fn format_timestamp_scalar(value: i64, unit: TimestampUnit, aware: bool) -> str fails { dv.service_core.ServiceError } {
+    let scale: i64 = if unit == .Us { 1000000 } else { 1000000000 }
+    let seconds = dv.dax_parser.dates.floor_div(value, scale)
+    let fraction = dv.dax_parser.dates.floor_mod(value, scale).to_u64()
+    let day = dv.dax_parser.dates.floor_div(seconds, DAY_SECONDS)
+    if day < FIRST_DAY || day > LAST_DAY { fail refused("Timestamp outside the representable calendar range") }
+    let clock = dv.dax_parser.dates.floor_mod(seconds, DAY_SECONDS).to_u64()
+    let digits = padded(fraction, if unit == .Us { 6 } else { 9 })
+    let suffix = if aware { "Z" } else { "" }
+    "${dv.dax_parser.dates.day_text(day)}T${padded(clock / 3600, 2)}:${padded(clock / 60 % 60, 2)}:${padded(clock % 60, 2)}.$digits$suffix"
+}
+
+priv fn length_prefix(length: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 { out[i] = ((length >> ((7 - i) * 8)) & 0xff).to_u8() }
+    out
+}
+
+pub fn canonical_schema_frame(schema: Vec<PhysicalField>) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+    let body = canonical_json_bytes(full_schema_json(schema))?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(length_prefix(body.len()))
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn canonical_frames_header_len(schema: Vec<PhysicalField>) -> u64 fails { dv.service_core.ServiceError } {
+    CANONICAL_FRAME_MAGIC.len() + canonical_schema_frame(schema)?.len()
+}
+
+priv fn float_cell(value: f64) -> str fails { dv.service_core.ServiceError } {
+    if !std.f64.is_finite(value) { fail refused("Non-finite float") }
+    std.enc.hex_str(length_prefix(std.f64.to_bits(if value == 0.0 { 0.0 } else { value })))
+}
+
+priv fn decimal_cell(field: PhysicalField, value: dv.wide.Wide) -> str fails { dv.service_core.ServiceError } {
+    let .Some(scale) = field.scale else { fail refused("Invalid decimal precision/scale") }
+    let .Some(precision) = field.precision else { fail refused("Invalid decimal precision/scale") }
+    let digits = value.text(0)
+    let count = if digits.starts_with("-") { digits.len() - 1 } else { digits.len() }
+    if count > precision.to_u64() { fail refused("Decimal precision/scale overflow") }
+    value.text(scale)
+}
+
+priv fn timestamp_cell(field: PhysicalField, value: i64) -> str fails { dv.service_core.ServiceError } {
+    let .Some(unit) = field.time_unit else { fail refused("Invalid timestamp semantics") }
+    format_timestamp_scalar(value, unit, field.timezone == .Some("UTC"))?
+}
+
+priv fn cell_text(field: PhysicalField, column: ColumnData, row: u64) -> str fails { dv.service_core.ServiceError } {
+    match column {
+        .Boolean { values } => if values[row] == .Some(true) { "true" } else { "false" },
+        .Int64 { values } => "${values[row] ?? 0}",
+        .Float64 { values } => float_cell(values[row] ?? 0.0)?,
+        .Decimal { values } => decimal_cell(field, values[row] ?? dv.wide.Wide.from_i64(0))?,
+        .String { values } => values[row].clone() ?? "",
+        .Date { values } => format_date_days((values[row] ?? 0).to_i64())?,
+        .Timestamp { values } => timestamp_cell(field, values[row] ?? 0)?,
+    }
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, schema: Vec<PhysicalField>, batch: Batch, row: u64) fails { dv.service_core.ServiceError } {
+    out.push_str("[")
+    for i in 0..schema.len() {
+        if i > 0 { out.push_str(",") }
+        if batch.columns[i].is_null(row) {
+            if !schema[i].nullable { fail refused("Non-nullable field ${dv.json.debug_quoted(schema[i].name)}") }
+            out.push_str("null")
+            continue
+        }
+        if batch.columns[i].kind() != schema[i].physical_type { fail refused("Value incompatible with ${schema[i].physical_type.text()}") }
+        let text = cell_text(schema[i], batch.columns[i], row)?
+        if schema[i].physical_type == .Boolean { out.push_str(text) } else { std.json.push_str(mut out, text) }
+    }
+    out.push_str("]")
+}
+
+priv fn hash_batch(mut hasher: std.crypto.Sha256, schema: Vec<PhysicalField>, batch: Batch) -> u64 fails { dv.service_core.ServiceError } {
+    if batch.columns.len() != schema.len() { fail refused("Dataset row/schema mismatch") }
+    let total: u64 = 0
+    for row in 0..batch.rows {
+        let frame = std.bytes.Bytes.new()
+        push_row(mut frame, schema, batch, row)?
+        hasher.update(length_prefix(frame.len()))
+        hasher.update(frame.view_of())
+        total += 8 + frame.len()
+    }
+    total
+}
+
+pub fn hash_batch_canonical_bytes(schema: Vec<PhysicalField>, batch: Batch) -> u64 fails { dv.service_core.ServiceError } {
+    let hasher = std.crypto.Sha256.new()
+    hash_batch(mut hasher, schema, batch)?
+}
+
+pub struct FramesDigest {
+    pub sha256: str
+    pub bytes: u64
+}
+
+pub fn canonical_frames_digest(schema: Vec<PhysicalField>, batches: Vec<Batch>) -> FramesDigest fails { dv.service_core.ServiceError } {
+    let hasher = std.crypto.Sha256.new()
+    let header = canonical_schema_frame(schema)?
+    hasher.update(CANONICAL_FRAME_MAGIC)
+    hasher.update(header.view_of())
+    let bytes = CANONICAL_FRAME_MAGIC.len() + header.len()
+    for batch in batches { bytes += hash_batch(mut hasher, schema, batch)? }
+    FramesDigest { sha256: std.enc.hex_32(hasher.finish()), bytes }
+}
+
+pub fn uuid_v5_url(name: str) -> str {
+    let hasher = std.crypto.Sha1.new()
+    let namespace_bytes: [u8; 16] = [0; 16]
+    let written = try std.enc.hex_decode(URL_NAMESPACE, mut namespace_bytes)
+    assert written.is_ok()
+    hasher.update(namespace_bytes)
+    hasher.update(name)
+    let digest = hasher.finish()
+    digest[6] = (digest[6] & 0x0f) | 0x50
+    digest[8] = (digest[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(digest[..16])
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}
+
+pub fn is_pgsrc_id(datasource: str) -> bool { datasource.starts_with("pgsrc_") && dv.store_platform.is_sha256(datasource[6..]) }
+
+pub fn is_valid_source_name(name: str) -> bool {
+    if dv.dax_parser.chars.is_blank_text(name) || name.char_count() > 128 { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 { return false } }
+    true
+}

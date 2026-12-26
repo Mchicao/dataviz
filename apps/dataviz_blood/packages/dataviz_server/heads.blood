@@ -1,0 +1,62 @@
+namespace dv.dataviz_server
+
+priv const VERSION_COLUMNS: str = "id, version_number, checksum, parent_version_id, created_by, message, created_at, versions.xmin::text || ':' || versions.ctid::text AS revision"
+priv const SUMMARY_SQL: str = "SELECT p.published_version, v.*, (p.published_version IS NULL OR EXISTS (SELECT 1 FROM versions t WHERE t.tenant_id=$$1 AND t.project_id=$$2 AND t.version_number=p.published_version)) AS pointer_resolves FROM projects p LEFT JOIN LATERAL ((SELECT $VERSION_COLUMNS, true AS is_head FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND (NOT $$3::boolean OR version_number=p.published_version) ORDER BY version_number DESC LIMIT 1) UNION ALL (SELECT $VERSION_COLUMNS, false AS is_head FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND (NOT $$3::boolean OR EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id=versions.tenant_id AND r.project_id=versions.project_id AND r.target_version=versions.version_number)) ORDER BY version_number DESC LIMIT $$4::bigint)) v ON true WHERE p.tenant_id=$$1 AND p.id=$$2 ORDER BY v.is_head DESC, v.version_number"
+
+@derive(sql.Row)
+priv struct SummaryRow {
+    published_version: Option<i64>
+    pointer_resolves: bool
+    id: Option<str>
+    version_number: Option<i64>
+    checksum: Option<str>
+    parent_version_id: Option<str>
+    created_by: Option<str>
+    message: Option<str>
+    created_at: Option<dv.service_core.Moment>
+    revision: Option<str>
+    is_head: Option<bool>
+}
+
+priv fn listed_version(row: SummaryRow) -> Option<dv.store_authoring.VersionMetadata> {
+    let .Some(id) = row.id else { return .None }
+    let .Some(version_number) = row.version_number else { return .None }
+    let .Some(checksum) = row.checksum else { return .None }
+    let .Some(created_at) = row.created_at else { return .None }
+    .Some(dv.store_authoring.VersionMetadata {
+        id: id.clone(), version_number, checksum: checksum.clone(), parent_version_id: row.parent_version_id.clone(),
+        created_by: row.created_by.clone(), message: row.message.clone(), created_at,
+    })
+}
+
+priv fn project_summary(tenant: str, project: str, published_only: bool) -> dv.store_authoring.AuthoringStateSummary needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.read_all<SummaryRow>(
+        tenant, SUMMARY_SQL,
+        [sql.text(tenant), sql.text(project), sql.bool(published_only), sql.int(dv.store_authoring.MAX_HISTORY_LIMIT)],
+    )?
+    if !rows.is_empty() && rows[0].pointer_resolves && rows[0].is_head == .Some(true) && rows[0].revision is .Some(revision) && listed_version(rows[0]) is .Some(metadata) {
+        match move VersionCache.documents(tenant, metadata.id, revision) {
+            .Some(found) => {
+                defer std.sync.Shared.release(move found)
+                let documents = found.with { held => held.clone() }
+                let history: Vec<dv.store_authoring.VersionMetadata> = []
+                for row in rows {
+                    if row.is_head == .Some(false) && listed_version(row) is .Some(entry) { history.push(entry.clone()) }
+                }
+                if !history.is_empty() {
+                    return dv.store_authoring.AuthoringStateSummary {
+                        project_id: project.clone(), published_version: rows[0].published_version, history,
+                        head: dv.store_authoring.AuthoringHead { metadata: metadata.clone(), documents },
+                    }
+                }
+            }
+            .None => ()
+        }
+        let summary = dv.store_authoring.get_authoring_state_summary(tenant, project, published_only)?
+        if summary.head.metadata.id == metadata.id {
+            std.sync.Shared.release(VersionCache.keep_documents(tenant, metadata.id, revision, summary.head.documents.clone()))
+        }
+        return summary
+    }
+    dv.store_authoring.get_authoring_state_summary(tenant, project, published_only)?
+}

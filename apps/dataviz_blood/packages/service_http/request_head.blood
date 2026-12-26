@@ -1,0 +1,254 @@
+namespace dv.service_http
+
+priv const MAX_REQUEST_HEADERS: u64 = 100
+priv const MAX_HEAD_BUFFER: u64 = 417792
+priv const MAX_HEADER_NAME: u64 = 65536
+priv const BAD_HEAD: u16 = 400
+priv const TARGET_TOO_LONG: u16 = 414
+priv const HEAD_TOO_LARGE: u16 = 431
+
+priv struct RequestHead {
+    request: Request
+    end: u64
+    modern: bool
+    keep_alive: bool
+    chunked: bool
+    content_length: u64
+    wants_continue: bool
+}
+
+priv enum HeadScan {
+    Whole { head: RequestHead }
+    Partial
+    Refused { status: u16 }
+}
+
+@derive(Copy)
+priv enum HeadStop {
+    Partial
+    Refused { status: u16 }
+}
+
+priv fn bad_head() -> HeadStop { HeadStop.Refused { status: BAD_HEAD } }
+
+priv fn next_byte(raw: [u8], mut at: u64) -> u8 fails { HeadStop } {
+    if at >= raw.len() { fail HeadStop.Partial }
+    at += 1
+    raw[at - 1]
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn is_value_byte(b: u8) -> bool { b == 9 || b >= 32 && b != 127 }
+
+priv fn expect_line_feed(raw: [u8], mut at: u64) fails { HeadStop } {
+    if next_byte(raw, mut at)? != '\n' { fail bad_head() }
+}
+
+priv fn skip_blank_lines(raw: [u8], mut at: u64) fails { HeadStop } {
+    loop {
+        if at >= raw.len() { fail HeadStop.Partial }
+        if raw[at] == '\r' {
+            at += 1
+            expect_line_feed(raw, mut at)?
+        } else if raw[at] == '\n' {
+            at += 1
+        } else {
+            return ()
+        }
+    }
+}
+
+priv fn take_method(raw: [u8], mut at: u64) -> str fails { HeadStop } {
+    let start = at
+    loop {
+        let b = next_byte(raw, mut at)?
+        if b == ' ' && at > start + 1 { return std.text.from_utf8_lossy(raw[start..at - 1]) }
+        if !is_token_byte(b) { fail bad_head() }
+    }
+}
+
+priv fn take_target(raw: [u8], mut at: u64) -> (u64, u64) fails { HeadStop } {
+    let start = at
+    loop {
+        let b = next_byte(raw, mut at)?
+        if b > 32 && b != 127 { continue }
+        if b != ' ' || at == start + 1 || (try std.text.from_utf8_slice(raw[start..at - 1])) is .Err(_) { fail bad_head() }
+        return (start, at - 1)
+    }
+}
+
+priv fn take_version(raw: [u8], mut at: u64) -> bool fails { HeadStop } {
+    let known = b"HTTP/1."
+    for i in 0..known.len() {
+        if next_byte(raw, mut at)? != known[i] { fail bad_head() }
+    }
+    let minor = next_byte(raw, mut at)?
+    if minor != '0' && minor != '1' { fail bad_head() }
+    minor == '1'
+}
+
+priv fn end_line(raw: [u8], mut at: u64) fails { HeadStop } {
+    let b = next_byte(raw, mut at)?
+    if b == '\r' { expect_line_feed(raw, mut at)? } else if b != '\n' { fail bad_head() }
+}
+
+priv fn take_header(raw: [u8], mut at: u64) -> Option<Header> fails { HeadStop } {
+    let start = at
+    let first = next_byte(raw, mut at)?
+    if first == '\r' {
+        expect_line_feed(raw, mut at)?
+        return .None
+    }
+    if first == '\n' { return .None }
+    if !is_token_byte(first) { fail bad_head() }
+    loop {
+        let b = next_byte(raw, mut at)?
+        if b == ':' { break () }
+        if !is_token_byte(b) { fail bad_head() }
+    }
+    let name = raw[start..at - 1]
+    let from = at
+    loop {
+        let b = next_byte(raw, mut at)?
+        if is_value_byte(b) { continue }
+        let end = at - 1
+        if b == '\r' { expect_line_feed(raw, mut at)? } else if b != '\n' { fail bad_head() }
+        while from < end && (raw[from] == ' ' || raw[from] == 9) { from += 1 }
+        while end > from && (raw[end - 1] == ' ' || raw[end - 1] == 9) { end -= 1 }
+        return .Some(Header { name: std.text.ascii_lower_str(std.text.from_utf8_lossy(name)), value: std.slice.to_vec(raw[from..end]) })
+    }
+}
+
+priv fn value_parts(header: Header) -> Vec<str> {
+    let shown = header.text() ?? ""
+    [std.text.ascii_lower_str(trimmed(part)) for part in shown.split(",")]
+}
+
+priv fn is_chunked_last(header: Header) -> bool {
+    let parts = value_parts(header)
+    !parts.is_empty() && parts[parts.len() - 1] == "chunked"
+}
+
+priv fn parse_length(value: Vec<u8>) -> Option<u64> {
+    if value.is_empty() { return .None }
+    let total: u64 = 0
+    for b in value {
+        if !std.text.is_ascii_digit(b) { return .None }
+        let digit = (b - '0').to_u64()
+        if total > (std.u64.MAX - digit) / 10 { return .None }
+        total = total * 10 + digit
+    }
+    .Some(total)
+}
+
+priv fn read_framing(mut head: RequestHead, found: Vec<Header>) fails { HeadStop } {
+    let coded = false
+    let sized: Option<u64> = .None
+    let saw_length = false
+    let saw_close = false
+    for header in found {
+        match header.name {
+            "transfer-encoding" => {
+                if !head.modern { fail bad_head() }
+                coded = true
+                remove_header(mut head.request.headers, "content-length")
+                head.chunked = is_chunked_last(header)
+            }
+            "content-length" => {
+                saw_length = true
+                if coded { continue }
+                let .Some(size) = parse_length(header.value) else { fail bad_head() }
+                if sized is .Some(before) {
+                    if before != size { fail bad_head() }
+                    continue
+                }
+                if size > std.u64.MAX - 2 { fail HeadStop.Refused { status: HEAD_TOO_LARGE } }
+                sized = .Some(size)
+            }
+            "connection" => {
+                let parts = value_parts(header)
+                if saw_close || parts.contains("close") {
+                    saw_close = true
+                    head.keep_alive = false
+                } else if !head.keep_alive {
+                    head.keep_alive = parts.contains("keep-alive")
+                }
+            }
+            "expect" => {
+                head.wants_continue = head.modern && std.text.ascii_lower_str(header.text() ?? "") == "100-continue"
+            }
+            _ => {}
+        }
+        head.request.headers.push(header.clone())
+    }
+    if coded && !head.chunked { fail bad_head() }
+    if coded && saw_length { head.keep_alive = false }
+    head.content_length = if coded { 0 } else { sized ?? 0 }
+}
+
+priv fn parse_head(raw: [u8]) -> RequestHead fails { HeadStop } {
+    let at: u64 = 0
+    skip_blank_lines(raw, mut at)?
+    let method = take_method(raw, mut at)?
+    let (start, end) = take_target(raw, mut at)?
+    let modern = take_version(raw, mut at)?
+    end_line(raw, mut at)?
+    let found: Vec<Header> = []
+    loop {
+        let .Some(header) = take_header(raw, mut at)? else { break () }
+        if found.len() == MAX_REQUEST_HEADERS { fail HeadStop.Refused { status: HEAD_TOO_LARGE } }
+        found.push(header)
+    }
+    if end - start > MAX_TARGET_BYTES { fail HeadStop.Refused { status: TARGET_TOO_LONG } }
+    for header in found {
+        if header.name.len() >= MAX_HEADER_NAME { fail HeadStop.Refused { status: HEAD_TOO_LARGE } }
+    }
+    let .Some(target) = split_target(raw[start..end]) else { fail bad_head() }
+    let Target { authority, path, query } = target
+    let head = RequestHead {
+        request: Request { method, path, query, authority, headers: [] },
+        end: at,
+        modern,
+        keep_alive: modern,
+        chunked: false,
+        content_length: 0,
+        wants_continue: false,
+    }
+    read_framing(mut head, found)?
+    head
+}
+
+priv fn ends_head(raw: [u8], from: u64) -> bool {
+    let at = from
+    while at < raw.len() {
+        let line = std.bytes.find(raw, at, raw.len(), b"\n")
+        if line + 1 < raw.len() && raw[line + 1] == '\n' { return true }
+        if line + 2 < raw.len() && raw[line + 1] == '\r' && raw[line + 2] == '\n' { return true }
+        at = line + 1
+    }
+    false
+}
+
+priv fn scan_head(raw: [u8], mut scanned: u64) -> HeadScan {
+    if raw.is_empty() { return .Partial }
+    if scanned == 0 || ends_head(raw, if scanned > 3 { scanned - 3 } else { 0 }) {
+        try {
+            let head = parse_head(raw)?
+            scanned = 0
+            return .Whole { head: move head }
+        } catch {
+            HeadStop.Refused { status } => return .Refused { status },
+            HeadStop.Partial => {}
+        }
+    }
+    if raw.len() >= MAX_HEAD_BUFFER { return .Refused { status: HEAD_TOO_LARGE } }
+    scanned = raw.len()
+    .Partial
+}

@@ -1,0 +1,283 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_RESULTS: u64 = 3
+priv const MAX_QUERY_CHARS: u64 = 128
+
+priv const CONTEXT_BRIEF: str = "Read the semantic schema before planning a query. Omit section for the full model. fields needs entity. Page with next_offset and version_id. See tool_search for constraints."
+priv const SUMMARY_NOTE: str = "Workspace, refresh and runtime steps return summaries; use a single call for full detail."
+
+pub fn is_direct_tool(name: str) -> bool {
+    match name {
+        "inspect_project" | "analysis_context" | "analysis_query" | "preview_operations" | "request_authoring_proposal"
+        | "knowledge_search" => true,
+        _ => false,
+    }
+}
+
+pub fn is_wrapper_tool(name: str) -> bool { name == "tool_search" || name == "tool_call" || name == "tool_chain" }
+
+priv fn direct_tools(mode: ToolsMode) -> Vec<str> {
+    match mode {
+        .Compact => [
+            "inspect_project",
+            "analysis_context",
+            "analysis_query",
+            "preview_operations",
+            "request_authoring_proposal",
+            "knowledge_search",
+        ],
+        .Adaptive => ["analysis_context", "analysis_query"],
+        _ => [],
+    }
+}
+
+priv fn brief_signature(tool: Tool) -> Tool {
+    let out = tool.clone()
+    let schema = Record.from_value(tool.input_schema)
+    let fields = Record.from_value(schema.get("properties"))
+    if tool.name == "analysis_context" {
+        for i in 0..fields.values.len() {
+            if fields.values[i].is_object() { fields.values[i] = without_member(fields.values[i], "description") }
+        }
+        schema.put("properties", fields.finish())
+        out.description = CONTEXT_BRIEF.clone()
+    } else if tool.name == "analysis_query" {
+        let _ = schema.swap_remove("oneOf")
+        let query = Record.new()
+        query.put("type", text("object"))
+        query.put("description", text("QuerySpec. Example: $QUERY_EXAMPLE"))
+        fields.put("query", query.finish())
+        schema.put("properties", fields.finish())
+    }
+    out.input_schema = schema.finish()
+    out.declares_output = false
+    out
+}
+
+priv fn brief_operations(description: str) -> std.json.Value {
+    let out = Record.from_value(literal(r#"{"anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}], "default": null}"#))
+    out.put("description", text(description))
+    out.finish()
+}
+
+pub fn brief_authoring(tool: Tool) -> Tool {
+    let fields = Record.from_value(member(tool.input_schema, "properties"))
+    fields.put(
+        "semantic_ops",
+        brief_operations("Ops: {kind: add|update|remove, target: entity|filter|metric|parameter|relationship|rls_intent, name, payload?}."),
+    )
+    fields.put(
+        "presentation_ops",
+        brief_operations("Ops: {kind: add|update|remove, target: page|visual, name, page_id?, payload?}; call search_visual_capabilities(intent=...) first and copy its example_operation."),
+    )
+    fields.put(
+        "interaction_ops",
+        brief_operations("Ops: {kind: add|update|remove, target: page|global_filter, name, payload?}."),
+    )
+    let out = tool.clone()
+    out.input_schema = with_member(tool.input_schema, "properties", fields.finish())
+    out
+}
+
+priv fn search_tool(mode: ToolsMode) -> Tool {
+    let properties = Record.from_value(literal(r#"{
+    "query": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S"},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 3, "default": 3},
+    "detail": {"type": "string", "enum": ["index", "brief", "full"]},
+    "action": {"type": "string", "maxLength": 64}
+}"#))
+    let detail = if mode is .Compact { "full" } else { "brief" }
+    properties.put("detail", with_member(properties.get("detail"), "default", text(detail)))
+    Tool {
+        name: "tool_search",
+        title: .None,
+        description: "Find by name or English/Spanish keywords. Prefer detail=brief; detail=full for constraints. Use action with exact grouped name. For CSV include step names in query (e.g. CSV preview trim rename) for syntax.",
+        input_schema: closed_schema(properties.finish(), ["query"]),
+        declares_output: false,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+    }
+}
+
+priv fn call_tool() -> Tool {
+    Tool {
+        name: "tool_call",
+        title: .None,
+        description: "Use names and arguments from tool_search. Check target permissions first. Calls can change or delete data.",
+        input_schema: closed_schema(
+            literal(r#"{"name": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-z][a-z0-9_]*$"}, "arguments": {"type": "object"}}"#),
+            ["name", "arguments"],
+        ),
+        declares_output: false,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+    }
+}
+
+priv fn code_call_tool(chain: Tool) -> Tool {
+    let out = call_tool()
+    out.description = "Prefer steps for reads: batch independent AND dependent reads together. ${chain.description} For all other actions use name + arguments instead (may write/delete; check tool_search)."
+    let schema = Record.from_value(out.input_schema)
+    let _ = schema.swap_remove("required")
+    let properties = Record.from_value(schema.get("properties"))
+    let steps = member(chain.input_schema, "properties")
+    for key in keys_of(steps) { properties.put(key, member(steps, key)) }
+    schema.put("properties", properties.finish())
+    schema.put("oneOf", literal(r#"[
+    {"required":["name","arguments"],"not":{"anyOf":[{"required":["steps"]},{"required":["return"]},{"required":["parallel"]},{"required":["continue_on_error"]}]}},
+    {"required":["steps"],"not":{"anyOf":[{"required":["name"]},{"required":["arguments"]}]}}
+]"#))
+    out.input_schema = schema.finish()
+    out
+}
+
+pub fn profile_tools(all: Vec<Tool>, mode: ToolsMode) -> Vec<Tool> {
+    if mode is .Full { return all.clone() }
+    let out: Vec<Tool> = []
+    for name in direct_tools(mode) {
+        let .Some(tool) = find_tool(all, name) else { continue }
+        let authoring = name == "preview_operations" || name == "request_authoring_proposal"
+        out.push(if mode is .Adaptive { brief_signature(tool) } else if authoring { brief_authoring(tool) } else { tool })
+    }
+    let chain = chain_tool()
+    if !(mode is .Compact) { chain.description = "${chain.description} $SUMMARY_NOTE" }
+    out.push(search_tool(mode))
+    if mode is .Code {
+        out.push(code_call_tool(chain))
+    } else {
+        out.push(call_tool())
+        out.push(chain)
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Relevance {
+    index: u64
+    hits: u64
+    score: u64
+}
+
+priv fn relevance(tool: Tool, index: u64, terms: Vec<str>) -> Option<Relevance> {
+    let name = words_of(tool.name)
+    let title = words_of(std.text.ascii_lower_str(tool.title ?? ""))
+    let description = words_of(std.text.ascii_lower_str(tool.description))
+    let hits: u64 = 0
+    let score: u64 = 0
+    for term in terms {
+        let weight: u64 = if name.contains(term) { 4 } else if title.contains(term) { 2 } else if description.contains(term) { 1 } else { 0 }
+        if weight == 0 { continue }
+        hits += 1
+        score += weight
+    }
+    if hits == 0 { .None } else { .Some(Relevance { index, hits, score }) }
+}
+
+priv fn placement(tool: Tool) -> str {
+    let direct = if is_direct_tool(tool.name) { "1" } else { "0" }
+    let list = if tool.name.ends_with("_list") { "0" } else { "1" }
+    let write = if tool.read_only { "0" } else { "1" }
+    let parts = std.text.count(tool.name, "_")
+    "$direct$list$write$parts ${tool.name}"
+}
+
+priv fn rank_order(all: Vec<Tool>, left: Relevance, right: Relevance) -> std.Ordering {
+    if left.hits != right.hits { return if left.hits > right.hits { .Less } else { .Greater } }
+    if left.score != right.score { return if left.score > right.score { .Less } else { .Greater } }
+    std.text.cmp(placement(all[left.index]), placement(all[right.index]))
+}
+
+priv fn describe_tool(tool: Tool, detail: str, action: Option<str>, terms: Vec<str>) -> std.json.Value
+    fails { ToolFailure } {
+    if detail == "full" {
+        let definition = tool.to_json()
+        if action is .Some(name) { return with_member(definition, "inputSchema", action_schema(tool.name, name)?) }
+        return definition
+    }
+    let view = Record.new()
+    view.put("name", text(tool.name))
+    view.put("readOnly", flag(tool.read_only))
+    view.put("destructive", flag(tool.destructive))
+    if detail == "index" {
+        view.put("title", if tool.title is .Some(title) { text(title) } else { .Null })
+        return view.finish()
+    }
+    view.put("description", text(tool.description))
+    if task_signatures(tool.name, action, terms)? is .Some(actions) {
+        view.put("actions", actions)
+    } else {
+        view.put("inputSchema", tool.input_schema.clone())
+    }
+    view.finish()
+}
+
+priv fn search_query(args: std.json.Value) -> str fails { ToolFailure } {
+    let content = text_member(args, "query") ?? ""
+    if std.text.char_count(content) > MAX_QUERY_CHARS || is_blank(content) || has_control(content) || contains_sensitive_text(content) {
+        fail invalid_argument("Expected a nonblank search query up to 128 characters.")
+    }
+    std.text.lower(trimmed(content))
+}
+
+priv fn search_limit(args: std.json.Value) -> u64 fails { ToolFailure } {
+    if !has(args, "limit") { return MAX_RESULTS }
+    let limit = u64_member(args, "limit") ?? 0
+    if limit == 0 { fail invalid_argument("limit must be an integer from 1 to 3.") }
+    std.num.min<u64>(limit, MAX_RESULTS)
+}
+
+priv fn search_detail(args: std.json.Value, mode: ToolsMode) -> str fails { ToolFailure } {
+    if !has(args, "detail") { return if mode is .Compact && !has(args, "action") { "full" } else { "brief" } }
+    match text_member(args, "detail") ?? "" {
+        "index" => "index",
+        "brief" => "brief",
+        "full" => "full",
+        _ => fail invalid_argument("detail must be index, brief or full."),
+    }
+}
+
+priv fn found_tools(items: Vec<std.json.Value>) -> std.json.Value { single("tools", list(items)) }
+
+priv fn best_matches(all: Vec<Tool>, terms: Vec<str>, limit: u64) -> Vec<u64> {
+    let ranked: Vec<Relevance> = []
+    for i in 0..all.len() {
+        if is_wrapper_tool(all[i].name) { continue }
+        if relevance(all[i], i, terms) is .Some(entry) { ranked.push(entry) }
+    }
+    ranked.sort_by(|a, b| rank_order(all, a, b))
+    let out: Vec<u64> = []
+    for entry in ranked {
+        if entry.hits != ranked[0].hits || out.len() == limit { break }
+        out.push(entry.index)
+    }
+    out
+}
+
+pub fn search_tools(all: Vec<Tool>, args: std.json.Value, mode: ToolsMode) -> std.json.Value fails { ToolFailure } {
+    for key in keys_of(args) {
+        if key != "query" && key != "limit" && key != "detail" && key != "action" {
+            fail invalid_argument("Expected query, limit, detail (index, brief or full) or action.")
+        }
+    }
+    let query = search_query(args)?
+    let limit = search_limit(args)?
+    let detail = search_detail(args, mode)?
+    let action = text_member(args, "action")
+    if has(args, "action") {
+        let name = action ?? ""
+        if detail == "index" || name.is_empty() || name.len() > 64 {
+            fail invalid_argument("Use action with brief or full detail and an exact tool name.")
+        }
+    }
+    if !is_wrapper_tool(query) {
+        if find_tool(all, query) is .Some(tool) { return found_tools([describe_tool(tool, detail, action, [])?]) }
+    }
+    if action.is_some() { fail invalid_argument("Use an exact tool name with action.") }
+    let terms = search_terms(query)
+    if terms.is_empty() || is_wrapper_tool(query) { return found_tools([]) }
+    let out: Vec<std.json.Value> = []
+    for index in best_matches(all, terms, limit) { out.push(describe_tool(all[index], detail, .None, terms)?) }
+    found_tools(out)
+}

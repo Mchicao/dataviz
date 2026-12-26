@@ -1,0 +1,59 @@
+namespace dv.semantic_authoring
+
+priv const BATCH_MODEL: str = r#"{"schema_version":"2.0.0","name":"synthetic","entities":[{"name":"orders","fields":[{"name":"Region"},{"name":"Sales"}]}],"metrics":[{"name":"Big","expression":{"kind":"literal","value":1180591620717411303424}},{"name":"Flag","expression":{"kind":"literal","value":true}}]}"#
+priv const BATCH_REPORT: str = r#"{"schema_version":"1.0.0","doc_id":"doc","pages":[{"page_id":"p1","name":"p1","visuals":[{"visual_id":"v1","intent":"bar","geometry":{"x":1,"y":2.5},"bindings":[{"binding_id":"v1-b","field_name":"Region","role":"x_axis"}],"properties":{"ratio":1.0,"count":1}},{"visual_id":"v2","intent":"bar","geometry":{"x":1,"y":2.5},"bindings":[{"binding_id":"v2-b","field_name":"Region","role":"x_axis"}],"properties":{"ratio":1.0,"count":1}}]}]}"#
+priv const ADD_EXTRA: str = r#"[{"kind":"add","target":"metric","name":"Extra","payload":{"name":"Extra","expression":{"kind":"literal","value":2.0}}}]"#
+priv const REMOVE_V2: str = r#"[{"kind":"remove","target":"visual","name":"v2","page_id":"p1","payload":null}]"#
+priv const CLEAR_TARGETS: str = r#"[{"kind":"update","target":"page","name":"p1","payload":{"page_id":"p1","cross_filters":[{"rule_id":"c1","source_visual_id":"v1","target_visual_ids":[]}]}}]"#
+
+priv fn cross_filters(targets: str) -> str {
+    interaction_text("{\"page_id\":\"p1\",\"cross_filters\":[{\"rule_id\":\"c1\",\"source_visual_id\":\"v1\",\"target_visual_ids\":[$targets]}]}")
+}
+
+priv fn batch_text(presentation: str, interaction: str, semantic_ops: str, presentation_ops: str, interaction_ops: str) -> str {
+    request_text(
+        "materialize_batch",
+        ",\"semantic\":$BATCH_MODEL,\"presentation\":$presentation,\"interaction\":$interaction,\"semantic_ops\":$semantic_ops,\"presentation_ops\":$presentation_ops,\"interaction_ops\":$interaction_ops",
+    )
+}
+
+priv fn batch_answer(presentation_ops: str, interaction_ops: str, budget: Budget) -> std.json.Value fails { std.json.Bad } {
+    answer_with(batch_text(BATCH_REPORT, cross_filters("\"v2\""), ADD_EXTRA, presentation_ops, interaction_ops), budget)?
+}
+
+test "a batch applies every document in order and checks the final snapshot" {
+    let response = batch_answer(REMOVE_V2, CLEAR_TARGETS, DEFAULT_BUDGET)?
+    assert verdict(response) == "ok/"
+    let .Object { keys, .. } = response else { assert false; return }
+    let names: Vec<str> = [keys.get(i).clone() for i in 0..keys.len()]
+    assert std.text.join(names, ",") == "protocol,status,semantic,presentation,interaction,checked"
+    assert shown(response, ["semantic", "metrics", "0", "expression", "value"]) == "1180591620717411303424"
+    assert shown(response, ["semantic", "metrics", "1", "expression", "value"]) == "true"
+    assert shown(response, ["semantic", "metrics", "2", "expression", "value"]) == "2.0"
+    assert shown(response, ["presentation", "pages", "0", "visuals", "0", "properties"]) == r#"{"ratio":1.0,"count":1}"#
+    assert shown(response, ["presentation", "pages", "0", "visuals", "0", "geometry", "x"]) == "1"
+    assert shown(response, ["checked"]) == r#"{"pages":1,"visuals":1,"bindings":1,"interaction_pages":1,"global_filters":0}"#
+    let semantic_only = answer_with(batch_text("null", "null", "[]", "[]", "[]"), DEFAULT_BUDGET)?
+    assert verdict(semantic_only) == "ok/"
+    assert shown(semantic_only, ["presentation"]) == "null"
+    assert shown(semantic_only, ["checked"]) == "null"
+}
+
+test "a batch rejects with the first failure in apply order" {
+    let transient = batch_answer(REMOVE_V2, "[]", DEFAULT_BUDGET)?
+    assert verdict_text(transient) == "rejected/coherence/Cross filter 'c1' references nonexistent target visual(s): ['v2'] on page 'p1'"
+    let remove_page = r#"[{"kind":"remove","target":"page","name":"p1","page_id":null,"payload":null}]"#
+    let missing = answer_with(batch_text("null", cross_filters(""), "[]", remove_page, "[]"), DEFAULT_BUDGET)?
+    assert verdict_text(missing) == "rejected/missing_document/presentation_ops require a PresentationIR on the document head"
+    let remove_metric = r#"[{"kind":"remove","target":"metric","name":"Nope","payload":null}]"#
+    let first = answer_with(batch_text("null", cross_filters(""), remove_metric, remove_page, "[]"), DEFAULT_BUDGET)?
+    assert verdict(first) == "rejected/missing_identity"
+}
+
+test "the combined operation budget applies across lists before parsing" {
+    let tight = Budget { max_operations: 2, ..DEFAULT_BUDGET }
+    let garbage = answer_with(batch_text(BATCH_REPORT, cross_filters(""), "[1]", "[2]", "[3]"), tight)?
+    assert verdict(garbage) == "bounds/operations"
+    assert verdict(batch_answer(REMOVE_V2, CLEAR_TARGETS, tight)?) == "bounds/operations"
+    assert verdict(batch_answer("[]", "[]", tight)?) == "ok/"
+}

@@ -1,52 +1,15 @@
+mod canonical;
+mod golden;
+mod runtime;
+
 use pbir_importer::compiler::{compile, compile_imported};
 use pbir_importer::import_source_ast;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::Path};
 
 type Case<'a> = (&'a str, Value, Vec<(&'a str, &'a str)>);
 
 const REPRESENTABLE: &str = r#"SWITCH(TRUE(), ISBLANK(Sales[Category]), "Missing", "Present")"#;
-
-fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let path = workspace()
-            .join(".cache/test_runs/rust-pbip-integration/group-ref")
-            .join(format!(
-                "{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path.canonicalize().unwrap())
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let removed = fs::remove_dir_all(&self.0);
-        if !std::thread::panicking() {
-            removed.unwrap();
-        }
-    }
-}
 
 fn group(entity: &str, target: &str, grouped: &[&str]) -> Value {
     let columns: Vec<Value> = grouped
@@ -105,47 +68,12 @@ fn find_visual(node: &Value) -> Option<&Value> {
     node["children"].as_array()?.iter().find_map(find_visual)
 }
 
-fn python_json(script: &str, args: &[&Path], input: &Value) -> Value {
-    let mut child = Command::new("uv")
-        .args(["run", "--frozen", "--no-sync", "python", "-c", script])
-        .args(args)
-        .current_dir(workspace())
-        .env("UV_OFFLINE", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONPATH", workspace())
-        .env(
-            "DATAVIZ_POWERBI_RUST_IMPORTER_PATH",
-            Path::new(env!("CARGO_BIN_EXE_import"))
-                .canonicalize()
-                .unwrap(),
-        )
-        .env_remove("DATAVIZ_POWERBI_IMPORT_ENGINE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(input).unwrap())
-        .unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    serde_json::from_slice(&result.stdout).unwrap()
-}
-
 #[test]
 fn group_ref_import_preserves_payload_and_synthesizes_grouping_identity() {
-    let scratch = Scratch::new();
-    let root = scratch.0.join("retail");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("retail");
     let payload = project(&root, &group("Sales", "Segment", &["Category"]), &[]);
-    let ast = import_source_ast(&root, &workspace()).unwrap();
+    let ast = import_source_ast(&root, scratch.path()).unwrap();
     let visual = find_visual(&ast["root"]).unwrap();
     assert_eq!(visual["raw_payload"]["visual"], payload["visual"]);
     assert_eq!(
@@ -161,15 +89,15 @@ fn group_ref_import_preserves_payload_and_synthesizes_grouping_identity() {
 
 #[test]
 fn group_ref_import_resolves_owner_scoped_identity_beside_namesake_columns() {
-    let scratch = Scratch::new();
-    let root = scratch.0.join("namesakes");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("namesakes");
     let namesakes = "table Other\n\tcolumn Category\n\t\tdataType: string\n\tcolumn Segment\n\t\tdataType: string\n\t\tsummarizeBy: none\n";
     let payload = project(
         &root,
         &group("Sales", "Segment", &["Category"]),
         &[("Other", namesakes)],
     );
-    let ast = import_source_ast(&root, &workspace()).unwrap();
+    let ast = import_source_ast(&root, scratch.path()).unwrap();
     let visual = find_visual(&ast["root"]).unwrap();
     assert_eq!(visual["raw_payload"]["visual"], payload["visual"]);
     assert_eq!(
@@ -180,7 +108,7 @@ fn group_ref_import_resolves_owner_scoped_identity_beside_namesake_columns() {
 
 #[test]
 fn group_ref_malformed_and_undeclared_identities_fail_closed() {
-    let scratch = Scratch::new();
+    let scratch = tempfile::tempdir().unwrap();
     let valid = group("Sales", "Segment", &["Category"]);
     let mutate = |path: &[&str], value: Option<Value>| {
         let mut field = valid.clone();
@@ -327,9 +255,9 @@ fn group_ref_malformed_and_undeclared_identities_fail_closed() {
         ),
     ];
     for (name, field, extra) in cases {
-        let root = scratch.0.join(name);
+        let root = scratch.path().join(name);
         project(&root, &field, &extra);
-        let error = import_source_ast(&root, &workspace())
+        let error = import_source_ast(&root, scratch.path())
             .err()
             .unwrap_or_else(|| panic!("{name} was accepted"))
             .to_string();
@@ -341,37 +269,12 @@ fn group_ref_malformed_and_undeclared_identities_fail_closed() {
 }
 
 #[test]
-fn group_ref_real_python_caller_matches_rust_and_refuses_malformed_identity() {
-    let scratch = Scratch::new();
-    let valid = scratch.0.join("valid");
+fn group_ref_import_matches_golden_ast() {
+    let scratch = tempfile::tempdir().unwrap();
+    let valid = scratch.path().join("valid");
     project(&valid, &group("Sales", "Segment", &["Category"]), &[]);
-    let malformed = scratch.0.join("malformed");
-    project(&malformed, &group("Sales", "Category", &["Amount"]), &[]);
-    let result = python_json(
-        r#"
-import json, os, sys
-from core.importers.powerbi.importer import import_powerbi_with_outcome
-valid, malformed, workspace = sys.argv[1:4]
-outcomes = {}
-for mode in ("shadow", "rust"):
-    os.environ["DATAVIZ_POWERBI_IMPORT_ENGINE"] = mode
-    outcomes[mode] = import_powerbi_with_outcome(valid, workspace_root=workspace)[1].as_log()
-    try:
-        import_powerbi_with_outcome(malformed, workspace_root=workspace)
-        outcomes[mode + "_malformed"] = "accepted"
-    except ValueError:
-        outcomes[mode + "_malformed"] = "rejected"
-print(json.dumps(outcomes))
-"#,
-        &[&valid, &malformed, &workspace()],
-        &json!(null),
-    );
-    assert_eq!(result["shadow"]["engine"], "python", "{result}");
-    assert_eq!(result["shadow"]["status"], "match", "{result}");
-    assert_eq!(result["rust"]["engine"], "rust", "{result}");
-    assert_eq!(result["rust"]["status"], "selected", "{result}");
-    assert_eq!(result["shadow_malformed"], "rejected");
-    assert_eq!(result["rust_malformed"], "rejected");
+    let ast = import_source_ast(&valid, scratch.path()).unwrap();
+    canonical::assert_ast(&ast, &golden::load("group_ast"));
 }
 
 #[test]
@@ -410,7 +313,16 @@ fn group_ref_canonical_three_ir_route_executes_independent_grouped_totals() {
         {"name":"Segment","data_type":"string","expression":segment}]}],
         "metrics":[{"name":"Total","data_type":"decimal","expression":{"kind":"agg","name":"sum",
             "children":[{"kind":"field_ref","entity":"Sales","name":"Amount"}]}}]});
-    let mut cases = Vec::new();
+    let golden_plans = golden::load("group_plans");
+    let columns = json!(["Category", "Amount"]);
+    let dataset = json!([
+        [{"type":"string","value":"A"}, {"type":"decimal","value":"1"}],
+        [{"type":"null"}, {"type":"decimal","value":"2"}],
+        [{"type":"string","value":"B"}, {"type":"decimal","value":"4"}],
+        [{"type":"null"}, {"type":"decimal","value":"8"}],
+        [{"type":"string","value":"C"}, {"type":"decimal","value":"16"}]
+    ]);
+    let mut executed = 0;
     for (direction, expected) in [
         ("asc", json!([["Missing", "10"], ["Present", "21"]])),
         ("desc", json!([["Present", "21"], ["Missing", "10"]])),
@@ -422,40 +334,19 @@ fn group_ref_canonical_three_ir_route_executes_independent_grouped_totals() {
                     {"binding_id":"g","field_name":"Segment","role":"x_axis","sort_order":direction},
                     {"binding_id":"t","field_name":"Total","role":"y_axis"}]}]}]});
         let plan = compile(&model, Some(&presentation), None, "power_bi").unwrap();
+        assert_eq!(plan, golden_plans[direction]);
         let query = &plan["body"]["visuals"][0]["query"];
         assert_eq!(query["sort_by"][0]["direction"], direction);
         assert_eq!(query["sort_by"][0]["expression"]["name"], "Segment");
-        cases.push(
-            json!({"model":model,"presentation":presentation,"plan":plan,"expected":expected}),
-        );
+        let rows = runtime::execute(&model, query, &columns, &dataset).unwrap();
+        let actual: Vec<Value> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["Segment"], row["Total"]]))
+            .collect();
+        assert_eq!(Value::Array(actual), expected);
+        executed += 1;
     }
-    let result = python_json(
-        r#"
-import json, sys
-from decimal import Decimal
-from apps.dataviz_service.runtime.executor import QueryExecutor
-from core.compilers.render_plan import DataVIZRenderPlanCompiler, RenderPlan
-from core.contracts.dataset import Dataset
-from core.contracts.presentation_ir import PresentationIR
-from core.contracts.semantic_ir import SemanticModel
-dataset = Dataset.from_records('Sales', [
-    {'Category': category, 'Amount': Decimal(amount)}
-    for category, amount in [('A', '1'), (None, '2'), ('B', '4'), (None, '8'), ('C', '16')]
-])
-executed = 0
-for case in json.load(sys.stdin):
-    model = SemanticModel.from_dict(case['model'])
-    python_plan = DataVIZRenderPlanCompiler(origin='power_bi').compile(
-        model, PresentationIR.from_dict(case['presentation'])).to_dict()
-    assert json.loads(json.dumps(python_plan)) == case['plan']
-    query = RenderPlan.from_dict(case['plan']['body']).visuals[0].query
-    rows = QueryExecutor(model).execute(query, dataset).rows
-    assert [[row['Segment'], str(row['Total'])] for row in rows] == case['expected'], rows
-    executed += 1
-print(json.dumps({'executed': executed}))
-"#,
-        &[],
-        &json!(cases),
-    );
-    assert_eq!(result["executed"], 2);
+    assert_eq!(executed, 2);
 }

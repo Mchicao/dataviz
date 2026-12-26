@@ -1,0 +1,192 @@
+namespace dv.service_insight
+
+pub const MAX_PROVIDER_CONTEXT_BYTES: u64 = 262144
+pub const MAX_KNOWLEDGE_CONTEXT_BYTES: u64 = 64000
+priv const MAX_EXCERPT_ROWS: u64 = 50
+
+pub struct AgentSettings {
+    analysis: AnalysisSettings
+    max_steps: u64
+}
+
+pub fn AgentSettings.new(analysis: AnalysisSettings, max_steps: u64) -> AgentSettings fails { dv.service_core.ServiceError } {
+    if max_steps < 1 || max_steps > 12 { fail bad_request("max_steps debe estar entre 1 y 12.") }
+    AgentSettings { analysis: analysis.clone(), max_steps }
+}
+
+pub fn AgentSettings.standard() -> AgentSettings fails { dv.service_core.ServiceError } { AgentSettings.new(AnalysisSettings.new(QueryPolicy {}, 300)?, 6)? }
+
+pub fn validate_provider_context_size(context: std.json.Value) fails { dv.service_core.ServiceError } {
+    if context.encode().len() > MAX_PROVIDER_CONTEXT_BYTES {
+        fail assistant_error("El contexto analítico supera 256 KiB. Reduce el modelo, las columnas o el contenido consultado.", 413)
+    }
+}
+
+priv struct Investigation {
+    version_id: str
+    context: std.json.Value
+    snapshots: Vec<AnalysisSnapshot> = []
+    queries: Vec<QuerySpec> = []
+    knowledge: Vec<std.json.Value> = []
+    references: Vec<str> = []
+    has_evidence: bool = false
+    proposals: Vec<std.json.Value> = []
+}
+
+priv fn observe(mut state: Investigation, kind: str, payload: std.json.Value) {
+    let entry = Record.new()
+    entry.put("kind", text_value(kind))
+    entry.put("payload", payload.clone())
+    let observations = items_at(state.context, "observations")
+    observations.push(entry.finish())
+    state.context = with_member(state.context, "observations", list_value(observations))
+}
+
+priv fn revalidate(settings: AgentSettings, principal: dv.service_core.Principal, project_id: str, state: Investigation)
+    needs { Authorization, AuthoringStore, KnowledgeContext, DocumentContext, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    for snapshot in state.snapshots { validate_analysis(settings.analysis, principal, snapshot)? }
+    for result in state.knowledge {
+        if is_text_at(result, "kind", "enterprise_documents") && DocumentContext.wired() {
+            DocumentContext.validate_context(principal, project_id, result)?
+        } else {
+            if !KnowledgeContext.wired() { fail revalidation_unavailable() }
+            KnowledgeContext.validate_context(principal, project_id, result)?
+        }
+    }
+}
+
+priv fn has_values(rows: Vec<std.json.Value>) -> bool {
+    for row in rows {
+        for key in keys_of(row) {
+            if !member(row, key).is_null() { return true }
+        }
+    }
+    false
+}
+
+priv fn snapshot_excerpt(snapshot: AnalysisSnapshot) -> std.json.Value {
+    let excerpt: Vec<std.json.Value> = []
+    for row in snapshot.rows {
+        if excerpt.len() >= MAX_EXCERPT_ROWS { break }
+        excerpt.push(row.clone())
+    }
+    let out = with_member(snapshot.to_value(), "rows", list_value(excerpt))
+    out = with_member(out, "returned_rows", count_value(snapshot.rows.len()))
+    with_member(out, "excerpt_truncated", flag_value(snapshot.rows.len() > MAX_EXCERPT_ROWS))
+}
+
+priv fn run_query_step(settings: AgentSettings, principal: dv.service_core.Principal, project_id: str, mut state: Investigation, decision: AnalysisDecision)
+    needs { Authorization, AuthoringStore, AnalysisRecords, SourceObserver, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let query = QuerySpec.from_value(decision.query ?? .Null)?
+    let snapshot = run_analysis(settings.analysis, principal, project_id, query, AnalysisSource { version_id: .Some(state.version_id.clone()) })?
+    state.queries.push(settings.analysis.policy.plan(query)?.query.clone())
+    for item in snapshot.evidence { state.references.push(item.evidence_id.clone()) }
+    if has_values(snapshot.rows) { state.has_evidence = true }
+    observe(mut state, "analysis", snapshot_excerpt(snapshot))
+    state.snapshots.push(snapshot)
+}
+
+priv fn read_knowledge(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value
+    needs { KnowledgeContext, DocumentContext } fails { dv.service_core.ServiceError } {
+    if decision.search is .Some(search) && DocumentContext.wired() { return DocumentContext.read_context(principal, project_id, search)? }
+    if !KnowledgeContext.wired() { fail knowledge_unavailable() }
+    KnowledgeContext.read_context(principal, project_id, decision)?
+}
+
+priv fn knowledge_step(principal: dv.service_core.Principal, project_id: str, mut state: Investigation, decision: AnalysisDecision)
+    needs { Authorization, KnowledgeContext, DocumentContext, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let result = read_knowledge(principal, project_id, decision)?
+    let _ = authorize_analysis(principal, project_id, .Some(state.version_id.clone()))?
+    let reference = text_of(result, "reference")
+    if reference.is_empty() { fail bad_request("El conocimiento necesita una referencia verificable.") }
+    if result.encode().len() > MAX_KNOWLEDGE_CONTEXT_BYTES { fail bad_request("El contexto de conocimiento supera el límite.") }
+    if member(result, "evidence_available").as_bool() ?? true {
+        state.references.push(reference)
+        state.has_evidence = true
+    }
+    observe(mut state, "knowledge", result)
+    state.knowledge.push(result)
+}
+
+priv fn snapshot_position(state: Investigation, id: str) -> Option<u64> {
+    for i in 0..state.snapshots.len() {
+        if state.snapshots[i].snapshot_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dashboard_step(settings: AgentSettings, principal: dv.service_core.Principal, project_id: str, mut state: Investigation, decision: AnalysisDecision)
+    needs { Authorization, AuthoringStore, KnowledgeContext, DocumentContext, DashboardProposer, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if !DashboardProposer.wired() { fail proposals_unavailable() }
+    let unobserved = bad_request("La propuesta requiere un snapshot observado con resultados.")
+    let at = snapshot_position(state, decision.snapshot_id ?? "") ?? fail unobserved
+    let snapshot = state.snapshots[at].clone()
+    if snapshot.rows.is_empty() { fail unobserved }
+    for item in state.proposals {
+        if is_text_at(item, "snapshot_id", snapshot.snapshot_id) { fail bad_request("Ya existe una propuesta para este snapshot en el análisis.") }
+    }
+    revalidate(settings, principal, project_id, state)?
+    let proposal = DashboardProposer.propose_dashboard(principal, project_id, snapshot, state.queries[at], decision.title ?? "")?
+    let _ = authorize_analysis(principal, project_id, .Some(state.version_id.clone()))?
+    revalidate(settings, principal, project_id, state)?
+    let entry = with_member(empty_object(), "snapshot_id", text_value(snapshot.snapshot_id))
+    for key in keys_of(proposal) { entry = with_member(entry, key, member(proposal, key)) }
+    observe(mut state, "dashboard_proposal", entry)
+    state.proposals.push(entry)
+}
+
+priv fn check_citations(state: Investigation, citations: Vec<str>) fails { dv.service_core.ServiceError } {
+    if state.has_evidence && citations.is_empty() {
+        fail assistant_error("La respuesta debe citar la evidencia observada mediante sus evidence_id.", 502)
+    }
+    for citation in citations {
+        if !state.references.contains(citation) { fail assistant_error("Las citas deben referenciar sólo evidence_id de la evidencia observada.", 502) }
+    }
+}
+
+priv fn final_reply(state: Investigation, decision: AnalysisDecision, step: u64) -> std.json.Value needs { AnalysisProvider } {
+    let answer = if state.has_evidence { (decision.answer ?? "").clone() } else { "No hay evidencia observada suficiente para responder esta pregunta." }
+    let out = Record.new()
+    out.put("answer", text_value(answer))
+    out.put("status", text_value(if state.has_evidence { "answered" } else { "insufficient_evidence" }))
+    out.put("citations", text_list(decision.citations))
+    out.put("snapshots", list_value([snapshot.to_value() for snapshot in state.snapshots]))
+    out.put("knowledge", list_value(state.knowledge.clone()))
+    out.put("steps", count_value(step))
+    out.put("provider", text_value(AnalysisProvider.name()))
+    out.put("text_validation", text_value("citations_checked"))
+    out.put("dashboard_proposals", list_value(state.proposals.clone()))
+    out.finish()
+}
+
+pub fn answer_question(settings: AgentSettings, principal: dv.service_core.Principal, project_id: str, question: str, version_id: Option<str>) -> std.json.Value
+    needs {
+        Authorization, AuthoringStore, AnalysisRecords, SourceObserver, AnalysisProvider, KnowledgeContext, DocumentContext, DashboardProposer, std.sys.Clock,
+        std.sys.Random
+    } fails { dv.service_core.ServiceError } {
+    let asked = trimmed(question)
+    if asked.is_empty() || question.char_count() > 2000 { fail bad_request("question debe tener entre 1 y 2000 caracteres.") }
+    let context = with_member(analysis_context(principal, project_id, version_id)?, "question", text_value(asked))
+    context = with_member(context, "observations", list_value([]))
+    context = with_member(context, "dashboard_proposals_enabled", flag_value(DashboardProposer.wired()))
+    let state = Investigation { version_id: text_of(context, "version_id"), context }
+    for step in 1..settings.max_steps + 1 {
+        let _ = authorize_analysis(principal, project_id, .Some(state.version_id.clone()))?
+        revalidate(settings, principal, project_id, state)?
+        validate_provider_context_size(state.context)?
+        let decision = AnalysisProvider.decide(state.context)?
+        decision.validate()?
+        match decision.action {
+            "query" => run_query_step(settings, principal, project_id, mut state, decision)?,
+            "knowledge" => knowledge_step(principal, project_id, mut state, decision)?,
+            "dashboard" => dashboard_step(settings, principal, project_id, mut state, decision)?,
+            _ => {
+                check_citations(state, decision.citations)?
+                let _ = authorize_analysis(principal, project_id, .Some(state.version_id.clone()))?
+                revalidate(settings, principal, project_id, state)?
+                return final_reply(state, decision, step)
+            }
+        }
+    }
+    fail assistant_error("El agente alcanzó el límite de pasos sin una respuesta final.", 409)
+}

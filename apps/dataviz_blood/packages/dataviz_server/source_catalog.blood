@@ -1,0 +1,150 @@
+namespace dv.dataviz_server
+
+pub const SOURCES_FILE: str = "DATAVIZ_POSTGRES_SOURCES_FILE"
+pub const SECRETS_DIRECTORY: str = "DATAVIZ_POSTGRES_SOURCES_SECRETS_DIR"
+priv const AUTHORITIES_FILE: str = "ca.pem"
+priv const DEFAULT_SECRETS_DIRECTORY: str = "/run/secrets"
+
+priv struct Unreadable {}
+
+pub struct SourceCatalog {
+    pub directory: Option<dv.service_sources.PostgresSourceDirectory>
+    pub secrets: str
+    pub authorities: Option<str>
+}
+
+priv fn unreadable() -> Unreadable { Unreadable {} }
+
+priv fn entry(source: std.json.Value, key: str) -> std.json.Value fails { Unreadable } {
+    if !source.is_object() { fail unreadable() }
+    let .Some(found) = source.get_view(key) else { fail unreadable() }
+    found.to_owned()
+}
+
+priv fn entry_text(source: std.json.Value, key: str) -> str fails { Unreadable } { entry(source, key)?.as_str().clone() ?? fail unreadable() }
+
+priv fn entry_count(source: std.json.Value, key: str) -> u64 fails { Unreadable } {
+    let number = dv.store_platform.exact_integer(entry(source, key)?) ?? fail unreadable()
+    if number < 0 { fail unreadable() }
+    number.to_u64()
+}
+
+priv fn entry_number(source: std.json.Value, key: str) -> f64 fails { Unreadable } { entry(source, key)?.as_f64() ?? fail unreadable() }
+
+priv fn entry_list(source: std.json.Value, key: str) -> Vec<std.json.Value> fails { Unreadable } {
+    if !entry(source, key)?.is_array() { fail unreadable() }
+    items(source, key)
+}
+
+priv fn optional_entry(source: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = field(source, key)
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn small_entry(source: std.json.Value, key: str) -> Option<u8> fails { Unreadable } {
+    if optional_entry(source, key).is_none() { return .None }
+    let number = entry_count(source, key)?
+    if number > 255 { fail unreadable() }
+    .Some(number.to_u8())
+}
+
+priv fn catalog_field(source: std.json.Value) -> dv.service_sources.PhysicalField fails { Unreadable } {
+    let unit: Option<dv.service_sources.TimestampUnit> = .None
+    if optional_entry(source, "time_unit") is .Some(named) {
+        unit = match named.as_str() ?? "" {
+            "us" => .Some(.Us),
+            "ns" => .Some(.Ns),
+            _ => fail unreadable(),
+        }
+    }
+    let zone: Option<str> = if optional_entry(source, "timezone").is_some() { .Some(entry_text(source, "timezone")?) } else { .None }
+    dv.service_sources.PhysicalField {
+        name: entry_text(source, "name")?, physical_type: dv.service_sources.PhysicalType.parse(entry_text(source, "physical_type")?) ?? fail unreadable(),
+        nullable: entry(source, "nullable")?.as_bool() ?? fail unreadable(), precision: small_entry(source, "precision")?, scale: small_entry(source, "scale")?,
+        time_unit: unit, timezone: zone,
+    }
+}
+
+priv fn catalog_config(source: std.json.Value) -> dv.service_sources.PostgresConfig fails { Unreadable } {
+    let port = entry_count(source, "port")?
+    if port > 65535 { fail unreadable() }
+    dv.service_sources.PostgresConfig {
+        host: entry_text(source, "host")?, port: port.to_u16(), database: entry_text(source, "database")?, username: entry_text(source, "username")?,
+        credential_ref: dv.service_sources.CredentialRef { value: entry_text(entry(source, "credential_ref")?, "value")? },
+        connect_timeout_seconds: entry_number(source, "connect_timeout_seconds")?, sslmode: entry_text(source, "sslmode")?,
+    }
+}
+
+priv fn catalog_profile(source: std.json.Value) -> dv.service_sources.PostgresSourceProfile fails { Unreadable } {
+    let principals: Vec<str> = []
+    for allowed in entry_list(source, "allowed_principals")? { principals.push(allowed.as_str().clone() ?? fail unreadable()) }
+    let projection: Vec<dv.service_sources.PhysicalField> = []
+    for column in entry_list(source, "projection")? { projection.push(catalog_field(column)?) }
+    dv.service_sources.PostgresSourceProfile {
+        tenant_id: entry_text(source, "tenant_id")?, project_id: entry_text(source, "project_id")?, profile_id: entry_text(source, "profile_id")?,
+        label: entry_text(source, "label")?, allowed_principals: principals, config: catalog_config(entry(source, "config")?)?,
+        schema_name: entry_text(source, "schema_name")?, table_name: entry_text(source, "table_name")?, projection,
+        max_rows: entry_count(source, "max_rows")?, max_bytes: entry_count(source, "max_bytes")?, max_seconds: entry_number(source, "max_seconds")?,
+    }
+}
+
+priv fn catalog_profiles(content: str) -> Vec<dv.service_sources.PostgresSourceProfile> fails { Unreadable } {
+    let catalog = try { std.json.Value.parse(content)? } catch { _ => fail unreadable() }
+    let profiles: Vec<dv.service_sources.PostgresSourceProfile> = []
+    for source in entry_list(catalog, "sources")? { profiles.push(catalog_profile(source)?) }
+    if catalog is .Object { keys, .. } && keys.len() != 1 { fail unreadable() }
+    profiles
+}
+
+pub fn SourceCatalog.empty() -> SourceCatalog { SourceCatalog { directory: .None, secrets: DEFAULT_SECRETS_DIRECTORY, authorities: .None } }
+
+pub fn SourceCatalog.load(path: str, secrets: str) -> SourceCatalog needs { std.sys.Fs } fails { Refused } {
+    let content = std.sys.Fs.read_text(path) catch { _ => fail refuse("$SOURCES_FILE could not be read") }
+    let profiles = catalog_profiles(content) catch { _ => fail refuse("$SOURCES_FILE is not a valid source catalog") }
+    let directory = dv.service_sources.PostgresSourceDirectory.new(profiles) catch { problem => fail refuse("$SOURCES_FILE: ${problem.message}") }
+    let trusted = "$secrets/$AUTHORITIES_FILE"
+    let authorities: Option<str> = .None
+    if (try std.sys.Fs.exists(trusted)).ok() ?? false {
+        authorities = .Some(std.sys.Fs.read_text(trusted) catch { _ => fail refuse("The additional certificate authorities could not be read") })
+    }
+    SourceCatalog { directory: .Some(directory), secrets: secrets.clone(), authorities }
+}
+
+pub fn SourceCatalog.from_environment() -> SourceCatalog needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let path = std.sys.Env.var(SOURCES_FILE) ?? ""
+    if path.is_empty() { return SourceCatalog.empty() }
+    SourceCatalog.load(path, std.sys.Env.var(SECRETS_DIRECTORY) ?? DEFAULT_SECRETS_DIRECTORY)?
+}
+
+pub layer MountedSecrets.Folder(folder: str): dv.service_sources.SecretResolver needs { std.sys.Fs } {
+    fn resolve(reference: dv.service_sources.CredentialRef) -> str fails { dv.service_core.ServiceError } {
+        for part in reference.value.split("/") {
+            if part.starts_with(".") { fail dv.service_core.ServiceError.bad_request("Invalid credential reference") }
+        }
+        let content = std.sys.Fs.read_text("$folder/${reference.value}") catch { _ => fail dv.service_core.ServiceError.internal("a mounted secret could not be read") }
+        let end = content.len()
+        while end > 0 && (content.byte(end - 1) == '\n' || content.byte(end - 1) == '\r') { end -= 1 }
+        content[0..end].clone()
+    }
+}
+
+priv fn unconfigured() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("PostgreSQL sources are not configured.", 503, "POSTGRES_SOURCES_UNCONFIGURED") }
+
+pub layer SourceDirectory.Catalog(known: Option<dv.service_sources.PostgresSourceDirectory>): dv.service_sources.SourceDirectory
+    needs { dv.service_sources.SecretResolver, dv.service_sources.PostgresSessions, std.sys.Clock } {
+    fn available(tenant_id: str, project_id: str, principal_id: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let .Some(directory) = known else { fail unconfigured() }
+        directory.available(tenant_id, project_id, principal_id)?
+    }
+    fn resolve(tenant_id: str, project_id: str, principal_id: str, profile_id: str) -> dv.service_sources.PostgresSourceProfile fails { dv.service_core.ServiceError } {
+        let .Some(directory) = known else { fail unconfigured() }
+        directory.resolve(tenant_id, project_id, principal_id, profile_id)?
+    }
+    fn read(
+        profile: dv.service_sources.PostgresSourceProfile, schema: Vec<dv.service_sources.PhysicalField>, max_rows: u64,
+        authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool,
+    ) -> dv.service_sources.TypedTable fails { dv.service_core.ServiceError } {
+        let .Some(directory) = known else { fail unconfigured() }
+        directory.read(profile, schema, max_rows, authorize, cancelled)?
+    }
+}

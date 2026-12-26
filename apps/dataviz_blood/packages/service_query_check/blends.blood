@@ -1,0 +1,75 @@
+namespace dv.service_query_check
+
+priv const SALES: str = "[{'region':'North','product':'A','day':'2026-01-10','code':1,'amount':10,'owner':'u'},{'region':'North','product':'B','day':'2026-02-11','code':1,'amount':5,'owner':'u'},{'region':'South','product':'A','day':'2026-01-12','code':2,'amount':7,'owner':'u'},{'region':'West','product':'A','day':'2026-02-13','code':3,'amount':3,'owner':'u'},{'region':null,'product':'A','day':'2026-02-14','code':4,'amount':2,'owner':'u'},{'region':'North','product':'A','day':'2026-01-15','code':1,'amount':100,'owner':'v'}]"
+priv const TARGETS: str = "[{'region':'North','type':'x','day':'2026-01-01','code':'1','goal':20,'owner':'u'},{'region':'North','type':'y','day':'2026-02-01','code':'1','goal':30,'owner':'u'},{'region':'South','type':'x','day':'2026-01-01','code':'2','goal':8,'owner':'u'},{'region':'East','type':'x','day':'2026-01-01','code':'5','goal':99,'owner':'u'},{'region':null,'type':'x','day':'2026-01-01','code':'4','goal':50,'owner':'u'},{'region':'South','type':'x','day':'2026-01-01','code':'2','goal':1000,'owner':'v'}]"
+
+priv fn blend(body: str, links: [str]) -> str {
+    let children: Vec<str> = [body.clone()]
+    for name in links { children.push(bin("eq", field("Sales", name), field("Targets", name))) }
+    modify("blend", "Targets", "", children)
+}
+
+priv fn goal() -> str { blend(sum("Targets", "goal"), ["region", "month"]) }
+
+priv fn month_field(entity: str) -> str {
+    "{'name':'month','expression':${func("date_trunc", [field(entity, "day"), "{'kind':'literal','value':'month','data_type':'string'}"])}}"
+}
+
+priv fn blend_model(secured: [str]) -> str {
+    let policies: Vec<str> = []
+    for entity in secured { policies.push("{'entity':'$entity','roles':['owners'],'expression':${bin("eq", col("owner"), "{'kind':'principal'}")}}") }
+    let sales = "{'name':'Sales','fields':[{'name':'region'},{'name':'product'},{'name':'day'},{'name':'code'},{'name':'amount'},{'name':'owner'},${month_field("Sales")}]}"
+    let targets = "{'name':'Targets','fields':[{'name':'region'},{'name':'type'},{'name':'day'},{'name':'code'},{'name':'goal'},{'name':'owner'},${month_field("Targets")}]}"
+    "{'entities':[$sales,$targets],'metrics':[{'name':'Goal in Sales','entity':'Sales','expression':${goal()}}],'rls_intents':[${listed(policies)}]}"
+}
+
+priv fn dated(name: str, columns: str, rows: str) -> str {
+    let types: Vec<str> = ["'$i':{'day':'date'}" for i in 0..6]
+    "{'name':'$name','columns':[$columns],'rows':$rows,'scalar_encoding_version':1,'scalar_types':{${listed(types)}}}"
+}
+
+priv fn run_blend(root: str, secured: [str], dimension: str, values: [str], filters: [str]) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sales = stored(root, "Sales", dated("Sales", "'region','product','day','code','amount','owner'", SALES))?
+    let targets = stored(root, "Targets", dated("Targets", "'region','type','day','code','goal','owner'", TARGETS))?
+    let key = field("Sales", dimension)
+    let q = spec("{'from_datasource':'Sales','select':[${picked("key", key)},${listed(values)}],'group_by':[$key],'filters':[${listed(filters)}]}")?
+    ask(root, 50, 100, canned(blend_model(secured), [sales, targets]), q)?
+}
+
+priv fn both() -> Vec<str> { [picked("amount", sum("Sales", "amount")), picked("goal", "{'kind':'measure_ref','name':'Goal in Sales'}")] }
+
+priv fn matches(entity: str, name: str, value: str) -> str { "{'op':'eq','expression':${field(entity, name)},'values':['$value']}" }
+
+priv fn refused_blends(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let first_day = blend(agg("min", field("Targets", "day")), ["region"])
+    let having = "{'op':'gt','expression':${sum("Sales", "amount")},'values':[5]}"
+    let none: Vec<str> = []
+    let row_level = blend(field("Targets", "goal"), ["region"])
+    let foreign = blend(sum("Sales", "amount"), ["region"])
+    let mismatched = blend(sum("Targets", "goal"), ["code"])
+    expect_error("blend with aggregate filters", try run_blend(root, none, "region", both(), [having]), 422, "UNSUPPORTED_QUERY", "aggregate filters")
+    expect_error("blend of a row value", try run_blend(root, none, "region", [picked("goal", row_level)], none), 422, "UNSUPPORTED_QUERY", "plain aggregate")
+    expect_error("blend of the wrong source", try run_blend(root, none, "region", [picked("goal", foreign)], none), 422, "UNSUPPORTED_QUERY", "plain aggregate")
+    expect_error("blend of unlike keys", try run_blend(root, none, "code", [picked("goal", mismatched)], none), 422, "UNSUPPORTED_QUERY", "same type")
+    expect_error("blend of a date", try run_blend(root, none, "region", [picked("goal", first_day)], none), 422, "UNSUPPORTED_QUERY", "must be a number")
+}
+
+pub fn blend_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let secured: Vec<str> = ["Sales", "Targets"]
+    let none: Vec<str> = []
+    expect_rows("blend by region", try run_blend(root, secured, "region", both(), none), "[{'key':'North','amount':15,'goal':50},{'key':'South','amount':7,'goal':8},{'key':'West','amount':3,'goal':null},{'key':null,'amount':2,'goal':null}]")
+    expect_rows("blend by month", try run_blend(root, secured, "month", both(), none), "[{'key':'2026-01-01','amount':17,'goal':177},{'key':'2026-02-01','amount':10,'goal':30}]")
+    expect_rows("blend without a link", try run_blend(root, secured, "product", both(), none), "[{'key':'A','amount':22,'goal':207},{'key':'B','amount':5,'goal':207}]")
+    let sales_only: Vec<str> = ["Sales"]
+    let targets_only: Vec<str> = ["Targets"]
+    for entry in [(secured.clone(), 15u64, 8u64), (sales_only, 15, 1008), (targets_only, 115, 8), (none.clone(), 115, 1008)] {
+        let wanted = "[{'key':'North','amount':${entry.1},'goal':50},{'key':'South','amount':7,'goal':${entry.2}},{'key':'West','amount':3,'goal':null},{'key':null,'amount':2,'goal':null}]"
+        expect_rows("each blended source keeps its policy", try run_blend(root, entry.0, "region", both(), none), wanted)
+    }
+    expect_rows("filter on the main source", try run_blend(root, secured, "region", both(), [matches("Sales", "product", "B")]), "[{'key':'North','amount':5,'goal':50}]")
+    expect_rows("filter on the blended source", try run_blend(root, secured, "region", both(), [matches("Targets", "type", "y")]), "[{'key':'North','amount':15,'goal':30},{'key':'South','amount':7,'goal':null},{'key':'West','amount':3,'goal':null},{'key':null,'amount':2,'goal':null}]")
+    let ratio = picked("ratio", bin("div", sum("Sales", "amount"), goal()))
+    let filled = picked("filled", func("coalesce", [goal(), "{'kind':'literal','value':0,'data_type':'integer'}"]))
+    expect_rows("mixed aggregates", try run_blend(root, secured, "region", [ratio, filled], none), "[{'key':'North','ratio':0.3,'filled':50},{'key':'South','ratio':0.875,'filled':8},{'key':'West','ratio':null,'filled':0},{'key':null,'ratio':null,'filled':0}]")
+    refused_blends(root)
+}

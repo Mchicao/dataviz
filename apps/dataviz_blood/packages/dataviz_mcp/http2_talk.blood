@@ -1,0 +1,258 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_STREAMS: u32 = 200
+priv const STREAM_WINDOW: u32 = 1048576
+priv const MAX_HEADER_LIST: u64 = 16384
+priv const READ_HEADER_LIST: u64 = 65536
+priv const HEADER_OVERHEAD: u64 = 32
+priv const MAX_CONTINUATIONS: u32 = 5
+priv const MAX_RESETS: u64 = 1024
+priv const MAX_IDLE_FRAMES: u64 = 8192
+priv const MAX_SEND_BODY: u64 = 67108864
+priv const MAX_SEND_BUFFERED: u64 = 268435456
+priv const DATE_PREFIX: u64 = 6
+
+@derive(Copy, Eq)
+priv enum Stage { Verifying, Collecting, Answering }
+
+priv struct Exchange {
+    id: u32
+    request: HttpRequest
+    token: str
+    body: std.bytes.Bytes
+    held: u64
+    complete: bool
+    stage: Stage
+    deadline: u64
+}
+
+pub struct Talk {
+    conn: http.H2Conn
+    pub out: std.bytes.Bytes
+    exchanges: Vec<Exchange>
+    pub jobs: Vec<HttpJob>
+    pub cancelled: Vec<u32>
+    closing: Vec<u32>
+    pub dead: bool
+}
+
+pub fn http2_config() -> http.H2Config {
+    http.H2Config {
+        mode: .Streaming,
+        max_streams: MAX_STREAMS,
+        max_body: std.u64.MAX,
+        max_send_body: MAX_SEND_BODY,
+        max_send_buffered: MAX_SEND_BUFFERED,
+        max_header_list: READ_HEADER_LIST,
+        max_header_fields: READ_HEADER_LIST / HEADER_OVERHEAD,
+        max_continuations: MAX_CONTINUATIONS,
+        max_idle_frames: MAX_IDLE_FRAMES,
+        max_resets: MAX_RESETS,
+        initial_stream_window: STREAM_WINDOW,
+        connection_window: STREAM_WINDOW,
+    }
+}
+
+pub fn Talk.open(key: std.crypto.SipKey) -> Talk {
+    let out = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open_with_key(.Server, http2_config(), key, mut out)
+    Talk { conn, out, exchanges: [], jobs: [], cancelled: [], closing: [], dead: false }
+}
+
+pub fn list_size(fields: Vec<http.H2Field>) -> u64 {
+    let size: u64 = 0
+    for field in fields { size += field.name.len() + field.value.len() + HEADER_OVERHEAD }
+    size
+}
+
+pub fn request_from(fields: Vec<http.H2Field>) -> Option<HttpRequest> {
+    let method = ""
+    let path = ""
+    let authority = ""
+    let headers: Vec<HttpHeader> = []
+    for field in fields {
+        let name = std.text.from_utf8_lossy(field.name.view_of())
+        match name {
+            ":method" => method = std.text.from_utf8_lossy(field.value.view_of()),
+            ":path" => {
+                let raw = field.value.view_of()
+                path = if raw.len() == 1 && raw[0] == '*' { "*" } else { request_path(raw)? }
+            }
+            ":authority" => {
+                authority = visible_text(field.value)?
+                if !is_authority(authority) { return .None }
+            }
+            ":scheme" => {}
+            _ => headers.push(HttpHeader { name, value: field.value.clone() }),
+        }
+    }
+    .Some(HttpRequest { method, path, authority, headers })
+}
+
+priv fn Talk.position(talk: Talk, id: u32) -> Option<u64> {
+    for i in 0..talk.exchanges.len() {
+        if talk.exchanges[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Talk.forget(mut talk: Talk, id: u32, load: Load) {
+    let .Some(at) = talk.position(id) else { return () }
+    if talk.exchanges[at].stage != .Collecting { talk.cancelled.push(id) }
+    let _ = talk.exchanges.try_remove(at)
+    load.leave()
+}
+
+priv fn reply_fields(reply: HttpReply, date: str) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [http.H2Field.new(":status", "${reply.status}")]
+    for (name, value) in reply.headers {
+        if http.is_valid_header_bytes(name, std.bytes.of_str(value).view_of()) { fields.push(http.H2Field.new(name, value)) }
+    }
+    if !reply.body.is_empty() { fields.push(http.H2Field.new("content-length", "${reply.body.len()}")) }
+    fields.push(http.H2Field.new("date", date))
+    fields
+}
+
+priv fn date_text() -> str needs { std.sys.Clock } {
+    let line = std.text.from_utf8_lossy(http.date_header(std.sys.Clock.wall()))
+    line[DATE_PREFIX..].trim().clone()
+}
+
+priv fn Talk.reply(mut talk: Talk, id: u32, reply: HttpReply, is_head: bool, complete: bool) needs { std.sys.Clock } {
+    let ends = is_head || reply.body.is_empty()
+    let sent = try {
+        talk.conn.send_headers(id, reply_fields(reply, date_text()), ends, mut talk.out)?
+        if !ends { talk.conn.send_data(id, std.bytes.of_str(reply.body).view_of(), true, mut talk.out)? }
+    }
+    if sent.is_err() { talk.conn.reset(id, .Internal, mut talk.out) } else if !complete { talk.closing.push(id) }
+}
+
+priv fn Talk.finish(mut talk: Talk, id: u32, reply: HttpReply, load: Load) needs { std.sys.Clock } {
+    let .Some(at) = talk.position(id) else { return () }
+    let is_head = talk.exchanges[at].request.method == "HEAD"
+    let complete = talk.exchanges[at].complete
+    talk.reply(id, reply.secured(), is_head, complete)
+    talk.forget(id, load)
+}
+
+priv fn Talk.collect(mut talk: Talk, id: u32, config: HttpServerConfig, load: Load) needs { std.sys.Clock } {
+    let .Some(at) = talk.position(id) else { return () }
+    if talk.exchanges[at].stage != .Collecting { return () }
+    if talk.exchanges[at].body.len() > config.max_request_body_bytes {
+        talk.finish(id, json_error(413, "PAYLOAD_TOO_LARGE"), load)
+        return ()
+    }
+    if talk.exchanges[at].complete {
+        talk.exchanges[at].stage = .Answering
+        talk.exchanges[at].deadline = std.sys.Clock.now() + answer_limit_ms(config) * NS_PER_MILLISECOND
+        talk.jobs.push(HttpJob {
+            stream: id,
+            request: talk.exchanges[at].request.clone(),
+            errand: .Answer { token: talk.exchanges[at].token.clone(), body: std.slice.to_vec(talk.exchanges[at].body.view_of()) },
+        })
+        return ()
+    }
+    let held = talk.exchanges[at].held
+    talk.exchanges[at].held = 0
+    if (try talk.conn.release_stream_capacity(id, held, mut talk.out)) is .Err(_) { talk.conn.reset(id, .Internal, mut talk.out) }
+}
+
+priv fn Talk.begin(mut talk: Talk, id: u32, fields: Vec<http.H2Field>, complete: bool, config: HttpServerConfig, load: Load, room: Room)
+    needs { std.sys.Clock } {
+    if list_size(fields) > MAX_HEADER_LIST {
+        talk.reply(id, plain_reply(431, ""), true, complete)
+        return ()
+    }
+    let .Some(request) = request_from(fields) else {
+        talk.conn.reset(id, .Protocol, mut talk.out)
+        return ()
+    }
+    let is_head = request.method == "HEAD"
+    if !load.enter(room) {
+        talk.reply(id, json_error(429, "RATE_LIMITED").secured(), is_head, complete)
+        return ()
+    }
+    match (try check_request(config, request)) {
+        .Ok(token) => {
+            talk.jobs.push(HttpJob { stream: id, request: request.clone(), errand: .Verify { token: token.clone() } })
+            talk.exchanges.push(Exchange {
+                id, request, token: token.clone(), body: std.bytes.Bytes.new(), held: 0, complete, stage: .Verifying, deadline: std.u64.MAX,
+            })
+        }
+        .Err(reply) => {
+            load.leave()
+            talk.reply(id, reply.secured(), is_head, complete)
+        }
+    }
+}
+
+priv fn Talk.on_event(mut talk: Talk, event: http.H2StreamEvent, config: HttpServerConfig, load: Load, room: Room) needs { std.sys.Clock } {
+    match event {
+        .Headers { stream, headers, end_stream } => talk.begin(stream, headers, end_stream, config, load, room),
+        .Data { stream, bytes, end_stream } => {
+            let .Some(at) = talk.position(stream) else { return () }
+            talk.exchanges[at].body.push_bytes(bytes.view_of())
+            talk.exchanges[at].held += bytes.len()
+            talk.exchanges[at].complete = end_stream
+            talk.collect(stream, config, load)
+        }
+        .Trailers { stream, .. } => {
+            let .Some(at) = talk.position(stream) else { return () }
+            talk.exchanges[at].complete = true
+            talk.collect(stream, config, load)
+        }
+        .Reset { stream, .. } => talk.forget(stream, load),
+        .Informational { .. } | .GoAway { .. } => {}
+    }
+}
+
+pub fn Talk.feed(mut talk: Talk, raw: [u8], config: HttpServerConfig, load: Load, room: Room) needs { std.sys.Clock } {
+    let at: u64 = 0
+    while at < raw.len() && !talk.dead {
+        match (try talk.conn.receive_stream(raw, mut at, mut talk.out)) {
+            .Ok(.Some(event)) => talk.on_event(event, config, load, room),
+            .Ok(.None) => {}
+            .Err(problem) => if problem.stream == 0 { talk.dead = true } else { talk.forget(problem.stream, load) },
+        }
+    }
+}
+
+pub fn Talk.on_verdict(mut talk: Talk, id: u32, verdict: Verdict, config: HttpServerConfig, load: Load) needs { std.sys.Clock } {
+    let .Some(at) = talk.position(id) else { return () }
+    match verdict {
+        .Admitted => {
+            talk.exchanges[at].stage = .Collecting
+            talk.exchanges[at].deadline = std.sys.Clock.now() + config.timeout_ms * NS_PER_MILLISECOND
+            talk.collect(id, config, load)
+        }
+        .Replied { reply } => talk.finish(id, reply, load),
+    }
+}
+
+pub fn Talk.expire(mut talk: Talk, load: Load) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if load.stops() { talk.conn.drain(mut talk.out) }
+    let late = [one.id for one in talk.exchanges if now >= one.deadline]
+    for id in late { talk.finish(id, timed_out_reply(), load) }
+}
+
+pub fn Talk.settle_closed(mut talk: Talk) {
+    let waiting: Vec<u32> = []
+    for id in talk.closing {
+        if talk.conn.stream_pending(id) == 0 { talk.conn.reset(id, .NoError, mut talk.out) } else { waiting.push(id) }
+    }
+    talk.closing = waiting
+}
+
+pub fn Talk.next_deadline(talk: Talk, latest: u64) -> u64 {
+    let soonest = latest
+    for one in talk.exchanges { soonest = std.num.min<u64>(soonest, one.deadline) }
+    soonest
+}
+
+pub fn Talk.is_over(talk: Talk) -> bool { talk.dead || talk.conn.draining() && talk.conn.active() == 0 && talk.exchanges.is_empty() }
+
+pub fn Talk.abandon(mut talk: Talk, load: Load) {
+    let ids = [one.id for one in talk.exchanges]
+    for id in ids { talk.forget(id, load) }
+}

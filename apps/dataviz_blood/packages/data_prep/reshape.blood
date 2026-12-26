@@ -1,0 +1,178 @@
+namespace dv.data_prep
+
+priv fn unpivot(mut table: Table, columns: Vec<str>, attribute: str, value: str, limit: u64) fails { PrepError } {
+    let pivoted = require_columns(table, columns)?
+    let keep = other_columns(table, pivoted)
+    let kept = pick_columns(table.columns, keep)
+    for name in [attribute.clone(), value.clone()] {
+        if !valid_name(name) { fail invalid_column_name() }
+        if find_column(kept, name).is_some() { fail duplicate_column() }
+    }
+    if attribute == value { fail duplicate_column() }
+    if keep.len() + 2 > MAX_COLUMNS { fail column_limit() }
+    let ty = table.columns[pivoted[0]].ty
+    for index in pivoted {
+        if !same_domain(table.columns[index].ty, ty) { ty = string_type() }
+    }
+    ty.nullable = true
+    check_unpivot(table, keep, pivoted, limit)?
+    let names: Vec<str> = [table.columns[index].name.clone() for index in pivoted]
+    let rows: Vec<Vec<Option<str>>> = []
+    for row in mut table.rows {
+        let base = take_cells(mut row, keep)
+        for j in 0..pivoted.len() {
+            let cell = std.mem.replace(mut row[pivoted[j]], .None)
+            if cell.is_none() { continue }
+            let next = base.clone()
+            next.push(.Some(names[j].clone()))
+            next.push(cell)
+            rows.push(next)
+        }
+    }
+    kept.push(string_column(attribute))
+    kept.push(Column { name: value.clone(), ty })
+    table.columns = kept
+    table.rows = rows
+}
+
+priv fn check_unpivot(table: Table, keep: Vec<u64>, pivoted: Vec<u64>, limit: u64) fails { PrepError } {
+    let total: u64 = 0
+    let estimate = schema_bytes(table)
+    for row in table.rows {
+        let base = ROW_OVERHEAD + 2 * CELL_OVERHEAD
+        for index in keep { base += cell_bytes(row[index]) }
+        for index in pivoted {
+            if row[index] is .Some(content) {
+                total += 1
+                estimate += base + table.columns[index].name.len() + content.len()
+            }
+        }
+        if total > MAX_ROWS { fail row_limit() }
+        ensure_budget(estimate, limit)?
+    }
+}
+
+priv struct Pivot {
+    keys: Vec<u64>
+    names: Vec<str>
+    slots: Vec<u64>
+    groups: Vec<u64>
+    group_count: u64
+}
+
+priv fn add_slot(mut plan: Pivot, table: Table, attribute: str) -> u64 fails { PrepError } {
+    if !valid_name(attribute) { fail invalid_column_name() }
+    for index in plan.keys {
+        if table.columns[index].name == attribute { fail duplicate_column() }
+    }
+    if plan.keys.len() + plan.names.len() + 1 > MAX_COLUMNS { fail column_limit() }
+    plan.names.push(attribute.clone())
+    plan.names.len() - 1
+}
+
+priv fn plan_pivot(table: Table, attribute_index: u64, value_index: u64) -> Pivot fails { PrepError } {
+    let plan = Pivot {
+        keys: other_columns(table, [attribute_index, value_index]), names: [], slots: [], groups: [], group_count: 0,
+    }
+    let slots = std.BTreeMap.new<str, u64>()
+    let groups = std.BTreeMap.new<str, u64>()
+    for row in table.rows {
+        let .Some(attribute) = row[attribute_index] else { fail invalid_step("Pivot attribute values must not be null.") }
+        let known = slots.get_cloned(attribute)
+        let slot = if known is .Some(found) { found } else { add_slot(mut plan, table, attribute)? }
+        if known.is_none() { slots.insert(attribute.clone(), slot) }
+        let key = row_key(row, plan.keys)
+        let group = groups.get_cloned(key) ?? plan.group_count
+        if group == plan.group_count {
+            groups.insert(key, group)
+            plan.group_count += 1
+        }
+        plan.slots.push(slot)
+        plan.groups.push(group)
+    }
+    plan
+}
+
+priv fn pivot(mut table: Table, column: str, values_from: str, limit: u64) fails { PrepError } {
+    let attribute_index = index_of(table, column)?
+    let value_index = index_of(table, values_from)?
+    if attribute_index == value_index { fail invalid_step("The pivot and value columns must differ.") }
+    let plan = plan_pivot(table, attribute_index, value_index)?
+    let width = plan.keys.len() + plan.names.len()
+    let estimate = text_bytes(table) + schema_bytes(table) + plan.group_count * (ROW_OVERHEAD + width * CELL_OVERHEAD)
+    ensure_budget(estimate, limit)?
+    let filled: Vec<bool> = [false for _ in 0..plan.group_count * plan.names.len()]
+    let rows: Vec<Vec<Option<str>>> = []
+    for i in 0..table.rows.len() {
+        let group = plan.groups[i]
+        let slot = plan.slots[i]
+        if group == rows.len() {
+            let next = take_cells(mut table.rows[i], plan.keys)
+            for _ in 0..plan.names.len() { next.push(.None) }
+            rows.push(next)
+        }
+        let flag = group * plan.names.len() + slot
+        if filled[flag] { fail problem("pivot_conflict", "Pivot found more than one value for the same output cell.") }
+        filled[flag] = true
+        rows[group][plan.keys.len() + slot] = std.mem.replace(mut table.rows[i][value_index], .None)
+    }
+    let ty = table.columns[value_index].ty
+    ty.nullable = true
+    let columns = pick_columns(table.columns, plan.keys)
+    for name in plan.names { columns.push(Column { name: name.clone(), ty }) }
+    table.columns = columns
+    table.rows = rows
+}
+
+priv fn sort_rank(left: Option<Typed>, right: Option<Typed>, descending: bool) -> std.Ordering {
+    let .Some(a) = left else { return if right.is_none() { .Equal } else { .Greater } }
+    let .Some(b) = right else { return .Less }
+    if descending { compare_typed(b, a) } else { compare_typed(a, b) }
+}
+
+priv fn sort(mut table: Table, column: str, descending: bool) fails { PrepError } {
+    let index = index_of(table, column)?
+    let physical = table.columns[index].ty.physical
+    let keys: Vec<Option<Typed>> = []
+    for row in table.rows {
+        keys.push(if row[index] is .Some(content) { typed_value(content, physical) } else { .None })
+    }
+    let order: Vec<u64> = [i for i in 0..keys.len()]
+    order.sort_by(|a, b| sort_rank(keys[a], keys[b], descending))
+    let rows: Vec<Vec<Option<str>>> = Vec.with_capacity(order.len())
+    for position in order { rows.push(std.mem.take(mut table.rows[position])) }
+    table.rows = rows
+}
+
+priv fn result_scale(left: ColumnType, right: ColumnType, operator: ArithmeticOperator) -> u64 {
+    let a = (left.scale ?? 0).to_u64()
+    let b = (right.scale ?? 0).to_u64()
+    match operator {
+        .Add | .Subtract => std.num.max(a, b),
+        .Multiply => std.num.min(a + b, MAX_DECIMAL_PRECISION),
+        .Divide => std.num.min(std.num.max(std.num.max(a, b), 6), MAX_DECIMAL_PRECISION),
+    }
+}
+
+priv fn calculate(mut table: Table, left: str, right: str, operator: ArithmeticOperator, to: str) fails { PrepError } {
+    let left_index = index_of(table, left)?
+    let right_index = index_of(table, right)?
+    require_new_name(table, to)?
+    if table.columns.len() >= MAX_COLUMNS { fail column_limit() }
+    let left_type = table.columns[left_index].ty
+    let right_type = table.columns[right_index].ty
+    if !is_numeric(left_type) || !is_numeric(right_type) { fail type_mismatch() }
+    let integer = left_type.physical == .Int64 && right_type.physical == .Int64 && operator != .Divide
+    let scale = result_scale(left_type, right_type, operator)
+    for i in 0..table.rows.len() {
+        let result: Option<str> = .None
+        if table.rows[i][left_index] is .Some(a) && table.rows[i][right_index] is .Some(b) {
+            result = if integer { .Some(integer_operation(a, b, operator)?) } else { decimal_operation(a, b, operator, scale)? }
+        }
+        table.rows[i].push(result)
+    }
+    let ty = if integer { simple_type(.Int64, true) } else {
+        ColumnType { physical: .Decimal, nullable: true, precision: .Some(38), scale: .Some(scale.to_u8()) }
+    }
+    table.columns.push(Column { name: to.clone(), ty })
+}

@@ -1,0 +1,89 @@
+namespace dv.ast_render_plan
+
+priv const STORY_POINT: str = "::point_"
+
+priv fn zone_kind(zone: Zone) -> str fails { Fail } { lower(first_text(zone.attrs, ["type-v2", "type"])?) }
+
+priv fn story_points(dashboard: Dashboard) -> Vec<Py> {
+    let out: Vec<Py> = []
+    for zone in dashboard.zones { for point in items_at(zone.attrs, "story_points") { out.push(point.clone()) } }
+    out
+}
+
+priv fn named_dashboard(request: Request, name: str) -> Option<Dashboard> {
+    for dashboard in request.dashboards {
+        if dashboard.name == name { return .Some(dashboard.clone()) }
+    }
+    .None
+}
+
+priv fn is_worksheet_name(request: Request, name: str) -> bool {
+    for worksheet in request.worksheets {
+        if worksheet.name == name { return true }
+    }
+    false
+}
+
+priv fn text_pair(key: str, value: str) -> Pair { Pair { key: .Str(key.clone()), value: .Str(value.clone()) } }
+
+priv fn point_zone(sheet: str, title: str, is_sheet: bool) -> Zone {
+    let attrs: Vec<Pair> = [text_pair("type", if is_sheet { "worksheet" } else { "text" })]
+    if !is_sheet { attrs.push(text_pair("text_content", title)) }
+    for side in [("x", "0"), ("y", "0"), ("w", "1000"), ("h", "700")] { attrs.push(Pair { key: .Str(side.0.clone()), value: .Int(side.1.clone()) }) }
+    Zone { name: sheet.clone(), attrs: .Map(attrs) }
+}
+
+priv fn point_page(request: Request, dashboard: Dashboard, point: Py, position: u64) -> Dashboard fails { Fail } {
+    let caption = dv.pycompat.strip(text_or(point, "caption")?)
+    let title = if caption.is_empty() { "${dashboard.name} $position" } else { caption }
+    let sheet = text_or(point, "sheet")?
+    let name = "${dashboard.name}$STORY_POINT$position"
+    if named_dashboard(request, sheet) is .Some(captured) {
+        return Dashboard { name, title, source: captured.source.clone(), is_sheet: captured.is_sheet, attrs: captured.attrs.clone(), zones: captured.zones.clone() }
+    }
+    let is_sheet = is_worksheet_name(request, sheet)
+    let zone = point_zone(sheet, title, is_sheet)
+    Dashboard { name, title, source: sheet, is_sheet, attrs: .Map([]), zones: [zone] }
+}
+
+priv fn story_pages(request: Request) -> Vec<Dashboard> fails { Fail } {
+    let pages: Vec<Dashboard> = []
+    for dashboard in request.dashboards {
+        let points = story_points(dashboard)
+        if points.is_empty() { pages.push(dashboard.clone()) }
+        for i in 0..points.len() { pages.push(point_page(request, dashboard, points[i], i + 1)?) }
+    }
+    pages
+}
+
+priv fn shown_page_name(name: str) -> str {
+    let .Some(parts) = split_once(name, STORY_POINT) else { return name.clone() }
+    parts.0.clone()
+}
+
+priv fn unique_name(mut taken: std.BTreeSet<str>, base: str, id: Option<str>) -> str {
+    let key = dv.pycompat.strip(base)
+    if !taken.contains(key) {
+        taken.insert(key)
+        return base.clone()
+    }
+    let name = "$key::${if id is .Some(found) { dv.pycompat.strip(found) } else { "1" }}"
+    let index: u64 = 1
+    while taken.contains(name) {
+        index += 1
+        name = "$key::$index"
+    }
+    taken.insert(name.clone())
+    name
+}
+
+priv fn page_ids(request: Request, pages: Vec<Dashboard>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    let taken = std.BTreeSet.new<str>()
+    for worksheet in request.worksheets { out.insert(worksheet.name.clone(), unique_name(mut taken, worksheet.name, .None)) }
+    for page in pages {
+        let shown = shown_page_name(page.name)
+        if !out.contains(shown) { out.insert(shown, page.name.clone()) }
+    }
+    out
+}

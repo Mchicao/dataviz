@@ -1,0 +1,241 @@
+namespace dv.service_powerquery
+
+priv const NUMBER_FIELD: str = "$$serde_json::private::Number"
+priv const PARAMETER_TOKENS: [str; 15] = ["[", "IsParameterQuery", "=", "true", ",", "Type", "=", "\"Text\"", ",", "IsParameterQueryRequired", "=", "true", "]", "", ""]
+
+priv fn is_text_parameter(query: str) -> bool {
+    let text = dv.dax_parser.chars.trimmed(query)
+    if !text.starts_with("\"") { return false }
+    let .Some(quoted) = closing_quote(text) else { return false }
+    let at = dv.dax_parser.chars.trim_start_at(text, quoted)
+    if at == quoted || !text[at..].starts_with("meta") { return false }
+    at += 4
+    let next = dv.dax_parser.chars.trim_start_at(text, at)
+    if next == at { return false }
+    at = next
+    for token in PARAMETER_TOKENS {
+        if token.is_empty() { break }
+        at = dv.dax_parser.chars.trim_start_at(text, at)
+        if !text[at..].starts_with(token) { return false }
+        at += token.len()
+    }
+    at == text.len()
+}
+
+priv fn closing_quote(text: str) -> Option<u64> {
+    let at: u64 = 1
+    while at < text.len() {
+        if text.byte(at) == '"' {
+            if at + 1 == text.len() || text.byte(at + 1) != '"' { return .Some(at + 1) }
+            at += 1
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < 32 { return true } }
+    false
+}
+
+priv fn local_file(value: MValue) -> MValue fails { PowerQueryError } {
+    let key = value.text()?
+    let is_xlsx = std.text.ascii_lower_str(key).ends_with(".xlsx")
+    if has_control(key) || key.starts_with("//") || key.starts_with("\\\\") || key.contains("://") || !is_xlsx { fail unsupported() }
+    .LocalFile { key }
+}
+
+priv fn web_file(value: MValue) -> MValue fails { PowerQueryError } {
+    let key = value.text()?
+    if has_control(key) { fail unsupported() }
+    let parsed = std.url.parse(key) catch { _ => fail unsupported() }
+    if parsed.scheme != "http" && parsed.scheme != "https" { fail unsupported() }
+    if parsed.host.is_empty() { fail unsupported() }
+    if !parsed.username().is_empty() || !parsed.password().is_empty() || authority(key).contains("@") { fail unsupported() }
+    .LocalFile { key }
+}
+
+priv fn authority(key: str) -> str {
+    let found: Option<u64> = try key.find("://")
+    let .Some(mark) = found else { return "" }
+    let end = mark + 3
+    while end < key.len() && !(key.byte(end) is '/' | '?' | '#') { end += 1 }
+    key[mark + 3..end].clone()
+}
+
+fn Evaluator.open_workbook(mut e: Evaluator, source: MValue, use_headers: Option<MValue>, delay_types: Option<MValue>) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .LocalFile { key } = source else { fail invalid() }
+    let promote = optional_flag(use_headers)?
+    let _ = optional_flag(delay_types)?
+    if e.workbook_indices.get_cloned(key) is .Some(index) { return .Workbook { index, promote } }
+    let .Some(raw) = e.inputs.get_cloned(key) else { fail PowerQueryError.new("excel_input_not_authorized") }
+    e.source_bytes = std.u64.checked_add(e.source_bytes, raw.len()) catch { _ => fail budget() }
+    if raw.len() > MAX_FILE_BYTES || e.source_bytes > e.max_source_bytes { fail budget() }
+    let book = LoadedWorkbook.load(raw.view_range(0, raw.len()), e.deadline, mut e.inflated_bytes)?
+    let index = e.workbooks.len()
+    e.workbooks.push(book)
+    e.workbook_indices.insert(key.clone(), index)
+    .Workbook { index, promote }
+}
+
+priv fn optional_flag(value: Option<MValue>) -> bool fails { PowerQueryError } {
+    let .Some(found) = value else { return false }
+    match found {
+        .Scalar { scalar: .Null } => false,
+        .Scalar { scalar: .Bool { value: flag } } => flag,
+        _ => fail unsupported(),
+    }
+}
+
+fn Evaluator.select_item(mut e: Evaluator, source: MValue, selector: MValue) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Workbook { index, promote } = source else { fail invalid() }
+    let .Record { fields } = selector else { fail invalid() }
+    let .Some(item) = fields.get_view("Item") else { fail unsupported() }
+    let .Some(shape) = fields.get_view("Kind") else { fail unsupported() }
+    if fields.len() != 2 { fail unsupported() }
+    let name = item.text()?
+    let table = match shape.text()? {
+        "Sheet" => e.sheet_table(index, name, promote)?,
+        "Table" => e.named_table(index, name)?,
+        _ => fail unsupported(),
+    }
+    let out = std.BTreeMap.new<str, MValue>()
+    out.insert("Data", .Table { table })
+    .Record { fields: out }
+}
+
+priv fn missing_item() -> PowerQueryError { PowerQueryError.new("excel_item_missing") }
+
+priv fn Evaluator.sheet_table(mut e: Evaluator, index: u64, name: str, promote: bool) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    if !e.workbooks[index].has_sheet(name) { fail missing_item() }
+    let cells = e.workbooks[index].sheet_cells(name, e.deadline)?
+    let bounds = Bounds { first_column: 1, first_row: 1, last_column: cells.end.column + 1, last_row: cells.end.row + 1 }
+    let table = e.read_cells(cells, bounds)?
+    if promote { e.promote_headers(.Table { table }, .None)? } else { table }
+}
+
+priv fn Evaluator.named_table(mut e: Evaluator, index: u64, name: str) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Some(meta) = e.workbooks[index].tables.get_view(name) else { fail missing_item() }
+    let bounds = validate_table_meta(meta)?
+    let columns = meta.columns.clone()
+    let cells = e.workbooks[index].sheet_cells(meta.sheet_name, e.deadline)?
+    let table = e.read_cells(cells, bounds)?
+    check_columns(columns)?
+    if columns.len() != table.columns.len() { fail invalid() }
+    EvalTable { columns, types: table.types, rows: table.rows }
+}
+
+priv fn Evaluator.read_cells(mut e: Evaluator, cells: SheetCells, bounds: Bounds) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    if bounds.last_column < bounds.first_column { fail invalid() }
+    let width = bounds.last_column - bounds.first_column + 1
+    let height = if bounds.last_row < bounds.first_row { 0 } else { bounds.last_row - bounds.first_row + 1 }
+    e.reserve(std.num.max<u64>(height, 1), width)?
+    let has_text = Vec.filled<bool>(width, false)
+    let has_other = Vec.filled<bool>(width, false)
+    let rows: Vec<Vec<MValue>> = []
+    for r in 0..height {
+        check_deadline(e.deadline)?
+        let row: Vec<MValue> = []
+        for c in 0..width {
+            let key = cell_key(CellAt { row: bounds.first_row + r - 1, column: bounds.first_column + c - 1 })
+            if cells.formulas.contains(key) { fail unsupported_cell() }
+            let scalar: Scalar = .Null
+            if cells.values.get_view(key) is .Some(cell) { scalar = cell.scalar()? }
+            if scalar is .Text { .. } { has_text[c] = true } else if !(scalar is .Null) { has_other[c] = true }
+            row.push(.Scalar { scalar })
+        }
+        rows.push(row)
+    }
+    let types: Vec<str> = []
+    for c in 0..width { types.push(if has_text[c] && !has_other[c] { "text" } else { "any" }) }
+    EvalTable { columns: numbered_columns(width), types, rows }
+}
+
+fn Evaluator.json_document(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.count(node) != 2 { fail unsupported() }
+    let call = e.child(node, 1)
+    if e.syntax.nodes[call].kind != .Call || e.count(call) != 2 { fail unsupported() }
+    let loader = e.child(call, 0)
+    let key = e.child(call, 1)
+    let plain = e.syntax.nodes[loader].kind == .Name && e.syntax.nodes[key].kind == .Name
+    if !plain || e.label(loader) != "File.Contents" || e.is_bound(scope, "File.Contents") { fail unsupported() }
+    let name = e.label(key)
+    if e.is_bound(scope, name) { fail unsupported() }
+    for builtin in BUILTIN_NAMES { if builtin == name { fail unsupported() } }
+    e.read_json(name)?
+}
+
+priv fn invalid_json() -> PowerQueryError { PowerQueryError.new("json_input_invalid") }
+
+priv fn Evaluator.read_json(mut e: Evaluator, key: str) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Some(raw) = e.json_input(key) else { fail PowerQueryError.new("json_input_not_authorized") }
+    e.source_bytes = std.u64.checked_add(e.source_bytes, raw.len()) catch { _ => fail budget() }
+    if raw.len() > MAX_FILE_BYTES || e.source_bytes > e.max_source_bytes { fail budget() }
+    let marked = raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf
+    let start: u64 = if marked { 3 } else { 0 }
+    let .Some(parsed) = strict_json(raw.view_range(start, raw.len())) else { fail invalid_json() }
+    let value = json_value(parsed)?
+    check_deadline(e.deadline)?
+    value
+}
+
+priv fn Evaluator.json_input(e: Evaluator, key: str) -> Option<Vec<u8>> {
+    match e.json_inputs {
+        .Some(inputs) => inputs.get_cloned(key),
+        .None => .None,
+    }
+}
+
+priv fn strict_json(bytes: [u8]) -> Option<std.json.Value> {
+    let bound = bytes.len + 1
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .Reject }
+    let parsed: Option<std.json.Value> = try dv.json.parse_with(bytes, limits, policy)
+    parsed
+}
+
+@derive(Copy)
+priv enum JsonNumber {
+    Integer { value: i64 }
+    Large
+    Other
+}
+
+priv fn json_number(text: str) -> JsonNumber {
+    if text == "-0" || text.contains(".") || text.contains("e") || text.contains("E") { return .Other }
+    let signed: Option<i64> = try std.num.parse_i64(text)
+    if signed is .Some(value) { return .Integer { value } }
+    let unsigned: Option<u64> = try std.num.parse_u64(text)
+    if unsigned.is_some() { .Large } else { .Other }
+}
+
+priv fn json_value(value: std.json.Value) -> MValue fails { PowerQueryError } {
+    match value {
+        .Null => null_value(),
+        .Bool { value: flag } => bool_value(flag),
+        .Str { value: text } => text_value(text),
+        .Number { value: number } => match json_number(number.text) {
+            .Integer { value: found } => {
+                if !is_exact(found) { fail invalid_json() }
+                int_value(found)
+            }
+            .Large => fail invalid_json(),
+            .Other => {
+                let fields = std.BTreeMap.new<str, MValue>()
+                fields.insert(NUMBER_FIELD.clone(), text_value(number.text))
+                .Record { fields }
+            }
+        },
+        .List { items } => {
+            let out: Vec<MValue> = []
+            for i in 0..items.len() { out.push(json_value(items.get(i))?) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let fields = std.BTreeMap.new<str, MValue>()
+            for i in 0..values.len() { fields.insert(keys.get(i).clone(), json_value(values.get(i))?) }
+            .Record { fields }
+        }
+    }
+}

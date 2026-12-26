@@ -1,0 +1,207 @@
+namespace dv.dataset_snapshot
+
+pub const PROTOCOL_VERSION: u64 = 1
+pub const MAX_INPUT_BYTES_HARD: u64 = 134217728
+pub const DEFAULT_MAX_DEPTH: u64 = 16
+pub const DEFAULT_MAX_NODES: u64 = 20000000
+priv const PARQUET_NAME: str = "data.parquet"
+priv const IPC_NAME: str = "verified.ipc"
+priv const CANONICAL_MAGIC: str = "dataviz-dataset-v1\n"
+
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Budget
+    Invalid
+    Unsupported
+}
+
+@derive(Eq)
+pub struct SnapshotError {
+    pub kind: ErrorKind
+    pub code: str
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub enum PhysicalType {
+    Boolean
+    Int64
+    Float64
+    Decimal
+    String
+    Date
+    Timestamp
+}
+
+@derive(Copy, Eq)
+pub enum TimestampUnit {
+    Us
+    Ns
+}
+
+@derive(Eq)
+pub struct PhysicalField {
+    pub name: str
+    pub nullable: bool
+    pub physical_type: PhysicalType
+    pub precision: Option<u8>
+    pub scale: Option<u8>
+    pub time_unit: Option<TimestampUnit>
+    pub timezone: Option<str>
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub max_input_bytes: u64 = 67108864
+    pub max_rows: u64 = 250000
+    pub max_columns: u64 = 512
+    pub max_cell_bytes: u64 = 1048576
+    pub max_nodes: u64 = DEFAULT_MAX_NODES
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+    pub max_memory_bytes: u64 = 268435456
+    pub max_snapshot_bytes: u64 = 536870912
+    pub max_output_bytes: u64 = 1048576
+    pub batch_rows: u64 = 8192
+    pub row_group_rows: Option<u64> = .None
+    pub row_group_bytes: Option<u64> = .None
+    pub deadline_ms: u64 = 30000
+}
+
+@derive(Copy)
+pub struct Deadline {
+    started: u64
+    limit_ms: u64
+}
+
+pub struct PrepareResult {
+    pub schema: Vec<PhysicalField>
+    pub logical_content_sha256: str
+    pub row_count: u64
+    pub source_row_count: u64
+    pub file_name: str
+    pub file_sha256: str
+    pub file_bytes: u64
+}
+
+pub struct LoadFileInput {
+    pub path: str
+    pub sha256: str
+    pub bytes: u64
+    pub rows: u64
+}
+
+pub struct LoadResult {
+    pub schema: Vec<PhysicalField>
+    pub logical_content_sha256: str
+    pub row_count: u64
+    pub ipc_name: str
+    pub ipc_sha256: str
+    pub ipc_bytes: u64
+}
+
+pub fn budget(code: str, message: str) -> SnapshotError {
+    SnapshotError { kind: .Budget, code: code.clone(), message: message.clone() }
+}
+
+pub fn invalid(code: str, message: str) -> SnapshotError {
+    SnapshotError { kind: .Invalid, code: code.clone(), message: message.clone() }
+}
+
+pub fn unsupported(code: str, message: str) -> SnapshotError {
+    SnapshotError { kind: .Unsupported, code: code.clone(), message: message.clone() }
+}
+
+pub fn PhysicalType.label(kind: PhysicalType) -> str {
+    match kind {
+        .Boolean => "boolean",
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Decimal => "decimal",
+        .String => "string",
+        .Date => "date",
+        .Timestamp => "timestamp",
+    }
+}
+
+pub fn physical_type(label: str) -> Option<PhysicalType> {
+    match label {
+        "boolean" => .Some(.Boolean),
+        "int64" => .Some(.Int64),
+        "float64" => .Some(.Float64),
+        "decimal" => .Some(.Decimal),
+        "string" => .Some(.String),
+        "date" => .Some(.Date),
+        "timestamp" => .Some(.Timestamp),
+        _ => .None,
+    }
+}
+
+pub fn TimestampUnit.label(unit: TimestampUnit) -> str {
+    match unit {
+        .Us => "us",
+        .Ns => "ns",
+    }
+}
+
+pub fn Deadline.start(limit_ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { started: std.perf.now_ns(), limit_ms }
+}
+
+pub fn Deadline.check(deadline: Deadline) needs { std.sys.Clock } fails { SnapshotError } {
+    let elapsed = std.perf.now_ns().saturating_sub(deadline.started)
+    if elapsed / 1000000 >= deadline.limit_ms {
+        fail budget("deadline_exceeded", "Snapshot preparation exceeded time budget.")
+    }
+}
+
+priv fn is_utc(field: PhysicalField) -> bool { field.timezone is .Some(zone) && zone == "UTC" }
+
+priv fn is_nanos(field: PhysicalField) -> bool { field.time_unit is .Some(.Ns) }
+
+priv fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn whole(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn small(value: Option<u8>) -> std.json.Value {
+    match value {
+        .Some(found) => whole(found.to_u64()),
+        .None => .Null,
+    }
+}
+
+priv fn field_json(field: PhysicalField) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", string(field.name))
+    out.push("nullable", .Bool { value: field.nullable })
+    out.push("physical_type", string(field.physical_type.label()))
+    out.push("precision", small(field.precision))
+    out.push("scale", small(field.scale))
+    out.push("time_unit", if field.time_unit is .Some(unit) { string(unit.label()) } else { .Null })
+    out.push("timezone", if field.timezone is .Some(zone) { string(zone) } else { .Null })
+    out.finish()
+}
+
+priv fn schema_json(schema: Vec<PhysicalField>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for field in schema { items.push(field_json(field)) }
+    .List { items }
+}
+
+priv fn arrow_type(field: PhysicalField) -> arrow.DataType {
+    match field.physical_type {
+        .Boolean => .Boolean,
+        .Int64 => .Int64,
+        .Float64 => .Float64,
+        .Decimal => .Decimal128 { precision: field.precision ?? 38, scale: (field.scale ?? 0).to_i8() },
+        .String => .Utf8,
+        .Date => .Date32,
+        .Timestamp => .Timestamp {
+            unit: if is_nanos(field) { arrow.TimeUnit.Nanosecond } else { arrow.TimeUnit.Microsecond },
+            timezone: field.timezone.clone(),
+        },
+    }
+}
+
+priv fn arrow_schema(schema: Vec<PhysicalField>) -> arrow.Schema {
+    arrow.Schema.new([arrow.Field.new(field.name, arrow_type(field), field.nullable) for field in schema])
+}

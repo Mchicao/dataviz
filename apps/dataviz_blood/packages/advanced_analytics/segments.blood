@@ -1,0 +1,115 @@
+namespace dv.advanced_analytics
+
+priv struct Node {
+    cells: Vec<u64>
+    conditions: Vec<std.json.Value>
+    depth: u64
+}
+
+@derive(Copy)
+priv struct Split {
+    p: f64
+    factor: u64
+    level: u64
+}
+
+@derive(Copy)
+priv struct Search {
+    best: Option<Split>
+    tests: u64
+}
+
+priv struct Leaf {
+    conditions: Vec<std.json.Value>
+    sample: Sample
+    p: f64
+}
+
+priv fn best_split(problem: Problem, node: Node, sample: Sample) -> Search {
+    let sums: Vec<Vec<Sample>> = [[empty_sample() for _ in 0..levels.len()] for levels in problem.levels]
+    for i in node.cells {
+        for factor in 0..sums.len() {
+            let level = problem.cells[i].levels[factor]
+            grow(mut sums[factor][level], problem.cells[i].sample.n, problem.cells[i].sample.hits)
+        }
+    }
+    let out = Search { best: .None, tests: 0 }
+    let minimum = problem.limits.min_group
+    for factor in 0..sums.len() {
+        for level in 0..sums[factor].len() {
+            let part = sums[factor][level]
+            let rest = Sample { n: sample.n - part.n, hits: sample.hits - part.hits }
+            if part.n < minimum || rest.n < minimum { continue }
+            out.tests += 1
+            let p = chi2_two_by_two_p(part, rest)
+            if out.best is .Some(found) && !(p < found.p) { continue }
+            out.best = .Some(Split { p, factor, level })
+        }
+    }
+    out
+}
+
+priv fn condition(problem: Problem, split: Split, op: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("factor", text(problem.factors.names[split.factor]))
+    out.push("op", text(op))
+    out.push("value", problem.levels[split.factor][split.level].value.clone())
+    out.finish()
+}
+
+priv fn leaf_json(leaf: Leaf, total: Sample, p_adjusted: f64, alpha: f64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("conditions", list(leaf.conditions.clone()))
+    out.push("count", number(leaf.sample.n))
+    out.push("hits", number(leaf.sample.hits))
+    out.push("rate", number(leaf.sample.hits / leaf.sample.n))
+    out.push("rest_rate", number((total.hits - leaf.sample.hits) / (total.n - leaf.sample.n)))
+    out.push("population_share", number(leaf.sample.n / total.n))
+    out.push("p_value", number(leaf.p))
+    out.push("p_adjusted", number(p_adjusted))
+    out.push("significant", flag(p_adjusted < alpha))
+    out.finish()
+}
+
+priv fn node_sample(problem: Problem, cells: Vec<u64>) -> Sample {
+    let out = empty_sample()
+    for i in cells { grow(mut out, problem.cells[i].sample.n, problem.cells[i].sample.hits) }
+    out
+}
+
+priv fn find_leaves(problem: Problem, total: Sample) -> Vec<Leaf> {
+    let limits = problem.limits
+    let leaves: Vec<Leaf> = []
+    let stack: Vec<Node> = [Node { cells: [i for i in 0..problem.cells.len()], conditions: [], depth: 0 }]
+    loop {
+        let popped: Option<Node> = try stack.pop()
+        let .Some(node) = popped else { break }
+        let sample = node_sample(problem, node.cells)
+        let search = Search { best: .None, tests: 0 }
+        if node.depth < limits.max_depth && sample.n >= 2.0 * limits.min_group { search = best_split(problem, node, sample) }
+        if search.best is .Some(split) && split.p * search.tests.to_f64() < limits.alpha {
+            let inside: Vec<u64> = [i for i in node.cells if problem.cells[i].levels[split.factor] == split.level]
+            let outside: Vec<u64> = [i for i in node.cells if problem.cells[i].levels[split.factor] != split.level]
+            let matching = node.conditions.clone()
+            matching.push(condition(problem, split, "eq"))
+            let other = node.conditions.clone()
+            other.push(condition(problem, split, "ne"))
+            stack.push(Node { cells: outside, conditions: other, depth: node.depth + 1 })
+            stack.push(Node { cells: inside, conditions: matching, depth: node.depth + 1 })
+        } else if !node.conditions.is_empty() && sample.n >= limits.min_group && total.n - sample.n > 0.0 {
+            let p = two_proportion_p(sample, Sample { n: total.n - sample.n, hits: total.hits - sample.hits })
+            leaves.push(Leaf { conditions: node.conditions.clone(), sample, p })
+        }
+    }
+    leaves
+}
+
+priv fn segments(problem: Problem, total: Sample) -> Vec<std.json.Value> {
+    let leaves = find_leaves(problem, total)
+    let adjusted = benjamini_hochberg([leaf.p for leaf in leaves])
+    let order: Vec<u64> = [i for i in 0..leaves.len()]
+    order.sort_by(|a, b| {
+        total_order(leaves[b].sample.hits / leaves[b].sample.n, leaves[a].sample.hits / leaves[a].sample.n)
+    })
+    [leaf_json(leaves[i], total, adjusted[i], problem.limits.alpha) for i in order]
+}

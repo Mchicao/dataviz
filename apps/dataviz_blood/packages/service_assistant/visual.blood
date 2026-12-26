@@ -1,0 +1,82 @@
+namespace dv.service_assistant
+
+priv const VISUAL_INTENTS: [str; 10] = ["bar", "column", "line", "area", "pie", "donut", "kpi_card", "table", "text_box", "custom_visual"]
+priv const QUANTITATIVE_ROLES: [str; 5] = ["value", "y_axis", "size", "label", "comparison_metric"]
+
+priv struct Refused {}
+
+priv fn number_of(value: std.json.Value, key: str) -> f64 {
+    let .Number { value: number } = dv.semantic_authoring.member(value, key) else { return std.f64.NAN }
+    std.num.parse_f64(number.text) ?? std.f64.NAN
+}
+
+priv fn inside_canvas(geometry: std.json.Value, page: std.json.Value) -> bool {
+    let x = number_of(geometry, "x")
+    let y = number_of(geometry, "y")
+    let width = number_of(geometry, "width")
+    let height = number_of(geometry, "height")
+    for value in [x, y, width, height] {
+        if !std.f64.is_finite(value) { return false }
+    }
+    width > 0.0 && height > 0.0 && x >= 0.0 && y >= 0.0 && x + width <= number_of(page, "width") && y + height <= number_of(page, "height")
+}
+
+priv fn data_roles(visual: std.json.Value, custom: bool, context: Context) -> std.json.Value fails { Refused } {
+    let roles = dv.semantic_authoring.Record.new().finish()
+    for binding in dv.semantic_authoring.list_items(visual, "bindings") {
+        let field = dv.semantic_authoring.text(binding, "field_name").to_owned()
+        let role = dv.semantic_authoring.text(binding, "role").to_owned()
+        let is_field = context.fields.contains(field)
+        let is_measure = context.measures.contains(field)
+        if !is_field && !is_measure { fail Refused {} }
+        let key = if role == "x_axis" && !custom { "category" } else { role.clone() }
+        let source = if is_measure && (is_one_of(QUANTITATIVE_ROLES, role) || !is_field) { "measure" } else { "field" }
+        roles = dv.semantic_authoring.with_member(roles, key, dv.semantic_authoring.string("$source:$field"))
+    }
+    roles
+}
+
+priv fn editor_name(visual_id: str, page: std.json.Value) -> std.json.Value {
+    for existing in dv.semantic_authoring.list_items(page, "visuals") {
+        if dv.semantic_authoring.text(existing, "visual_id") != visual_id { continue }
+        let properties = dv.semantic_authoring.member(existing, "properties")
+        if properties.get_view("editor_name") is .Some(found) { return found.to_owned() }
+        break ()
+    }
+    dv.semantic_authoring.string(visual_id)
+}
+
+priv fn shows_title(supplied: std.json.Value, intent: str) -> bool {
+    let .Some(shown) = supplied.get_view("editor_show_title") else { return intent != "text_box" }
+    !(shown is .Bool { value: false })
+}
+
+priv fn prepared_visual(visual: std.json.Value, context: Context) -> std.json.Value fails { Refused } {
+    let intent = dv.semantic_authoring.text(visual, "intent").to_owned()
+    if !is_one_of(VISUAL_INTENTS, intent) { fail Refused {} }
+    let supplied = dv.semantic_authoring.member(visual, "properties")
+    let .Object { keys, values } = supplied else { fail Refused {} }
+    let custom = intent == "custom_visual"
+    if custom {
+        let spec = dv.semantic_authoring.member(supplied, dv.custom_visual.CUSTOM_VISUAL_SPEC_PROPERTY)
+        if (try dv.custom_visual.parse_spec(spec)) is .Err(_) { fail Refused {} }
+    }
+    let roles = data_roles(visual, custom, context)?
+    if !inside_canvas(dv.semantic_authoring.member(visual, "geometry"), context.page) { fail Refused {} }
+    let properties = dv.semantic_authoring.Record.new()
+    for i in 0..keys.len() {
+        if !keys.get(i).starts_with("editor_") { properties.put(keys.get(i), values.get(i).clone()) }
+    }
+    properties.put("editor_name", editor_name(dv.semantic_authoring.text(visual, "visual_id").to_owned(), context.page))
+    properties.put("editor_data_roles", roles)
+    properties.put("editor_show_title", flag(shows_title(supplied, intent)))
+    dv.semantic_authoring.with_member(visual, "properties", properties.finish())
+}
+
+priv fn prepared_operation(raw: std.json.Value, page_id: str, context: Context) -> dv.semantic_authoring.PresentationOperation fails { Refused } {
+    let operation = dv.semantic_authoring.PresentationOperation.parse(raw) catch { _ => fail Refused {} }
+    if !(operation.target is .Visual { page_id: owner } && owner == page_id) { fail Refused {} }
+    let payload: Option<std.json.Value> = .None
+    if operation.payload is .Some(visual) { payload = .Some(prepared_visual(visual, context)?) }
+    dv.semantic_authoring.PresentationOperation { kind: operation.kind, target: operation.target, name: operation.name, payload }
+}

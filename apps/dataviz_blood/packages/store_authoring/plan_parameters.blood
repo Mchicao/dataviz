@@ -1,0 +1,82 @@
+namespace dv.store_authoring
+
+priv struct ParameterUse {
+    definitions: std.BTreeMap<str, Vec<std.json.Value>>
+    defaults: std.BTreeMap<str, std.json.Value>
+}
+
+priv fn define(mut definitions: std.BTreeMap<str, Vec<std.json.Value>>, kind: str, item: std.json.Value) {
+    let expression = dv.semantic_authoring.member(item, "expression")
+    if !expression.is_object() { return }
+    let key = "$kind:${dv.semantic_authoring.text(item, "name")}"
+    let known = definitions.get_cloned(key) ?? []
+    known.push(expression)
+    definitions.insert(key, known)
+}
+
+priv fn parameter_use(model: std.json.Value) -> ParameterUse {
+    let definitions = std.BTreeMap.new<str, Vec<std.json.Value>>()
+    for metric in dv.semantic_authoring.entries(model, "metrics", []) { define(mut definitions, "measure_ref", metric) }
+    for entity in dv.semantic_authoring.entries(model, "entities", []) {
+        for field in dv.semantic_authoring.entries(entity, "fields", []) { define(mut definitions, "field_ref", field) }
+    }
+    let defaults = std.BTreeMap.new<str, std.json.Value>()
+    for parameter in dv.semantic_authoring.entries(model, "parameters", []) {
+        let default = dv.semantic_authoring.member(parameter, "default_value")
+        if !is_true(parameter, "is_set") && !default.is_null() {
+            defaults.insert(dv.semantic_authoring.text(parameter, "name").to_owned(), default)
+        }
+    }
+    ParameterUse { definitions, defaults }
+}
+
+priv struct ParameterWalk {
+    found: Fields
+    seen: std.BTreeMap<str, ()>
+    pending: Vec<std.json.Value>
+}
+
+priv fn visit_references(value: std.json.Value, usage: ParameterUse, mut walk: ParameterWalk) {
+    let kind = dv.semantic_authoring.text(value, "kind")
+    let name = dv.semantic_authoring.text(value, "name").to_owned()
+    if kind == "parameter_ref" {
+        if usage.defaults.get_cloned(name) is .Some(default) { set_field(mut walk.found, name, default) }
+    } else if kind == "measure_ref" || kind == "field_ref" {
+        let key = "$kind:$name"
+        if !walk.seen.contains(key) && usage.definitions.get_cloned(key) is .Some(expressions) {
+            walk.seen.insert(key, ())
+            for expression in expressions { walk.pending.push(expression.clone()) }
+        }
+    }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { visit_references(items.get(i), usage, mut walk) }
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() { visit_references(values.get(i), usage, mut walk) }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {}
+    }
+}
+
+priv fn defaults_for(usage: ParameterUse, query: std.json.Value) -> std.json.Value {
+    let walk = ParameterWalk { found: no_fields(), seen: std.BTreeMap.new<str, ()>(), pending: [query.clone()] }
+    while (try walk.pending.pop()).ok() is .Some(start) { visit_references(start, usage, mut walk) }
+    fields_value(walk.found)
+}
+
+pub fn declare_parameters(plan: std.json.Value, model: std.json.Value) -> std.json.Value {
+    if !dv.semantic_authoring.member(plan, "visuals").is_array() { return plan.clone() }
+    let usage = parameter_use(model)
+    let visuals: Vec<std.json.Value> = []
+    for visual in dv.semantic_authoring.entries(plan, "visuals", []) {
+        let query = dv.semantic_authoring.member(visual, "query")
+        if query.is_object() {
+            let declared = dv.semantic_authoring.with_member(query, "parameters", defaults_for(usage, query))
+            visuals.push(dv.semantic_authoring.with_member(visual, "query", declared))
+        } else {
+            visuals.push(visual.clone())
+        }
+    }
+    dv.semantic_authoring.with_member(plan, "visuals", dv.semantic_authoring.list_value(visuals))
+}

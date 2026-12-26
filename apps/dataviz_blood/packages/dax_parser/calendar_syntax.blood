@@ -1,0 +1,460 @@
+namespace dv.dax_parser.calendar_table
+
+priv const DEPTH: u64 = 64
+priv const TOKENS: u64 = 4096
+priv const COLUMNS: u64 = 256
+priv const EXPRESSION_BYTES: u64 = 65536
+
+priv enum Op {
+    Constant { value: Scalar }
+    Date
+    Today
+    Variable { slot: u64 }
+    If
+    Sign { negative: bool }
+    Binary { operator: Binary }
+    Call { function: Function }
+}
+
+priv struct Node {
+    op: Op
+    args: Vec<Node>
+    height: u64
+}
+
+priv struct Column {
+    name: str
+    node: Node
+}
+
+priv struct Table {
+    start: i64
+    end: i64
+    outer: Vec<Scalar>
+    bindings: Vec<Node>
+    columns: Vec<Column>
+}
+
+priv struct NamedTable {
+    name: str
+    table: Table
+}
+
+priv struct Range {
+    low: Scalar
+    high: Scalar
+}
+
+priv struct Parser {
+    tokens: Vec<str>
+    position: u64
+    today: Option<Scalar>
+    budget: u64
+    extremes: std.BTreeMap<u64, Range>
+    names: Vec<str>
+    variables: Vec<Scalar>
+    tables: Vec<NamedTable>
+    in_row: bool
+}
+
+priv struct Ranked {
+    operator: Binary
+    priority: u64
+}
+
+priv fn token_end(text: str, at: u64) -> Option<u64> {
+    let byte = text.byte(at)
+    if dv.dax_parser.chars.has_at(text, at, "//") || dv.dax_parser.chars.has_at(text, at, "--") {
+        return .Some(dv.dax_parser.tokens.line_end(text, at))
+    }
+    if dv.dax_parser.chars.has_at(text, at, "/*") {
+        let close: Option<u64> = try text.find_from("*/", at + 2)
+        if close is .Some(found) { return .Some(found + 2) }
+    }
+    if byte == '"' { return dv.dax_parser.tokens.delimited_end(text, at, dv.dax_parser.tokens.Quotes { close: '"', multiline: true, required: false }) }
+    if byte == '\'' { return dv.dax_parser.tokens.delimited_end(text, at, dv.dax_parser.tokens.Quotes { close: '\'', multiline: false, required: true }) }
+    if byte == '[' { return dv.dax_parser.tokens.delimited_end(text, at, dv.dax_parser.tokens.Quotes { close: ']', multiline: false, required: true }) }
+    if dv.dax_parser.tokens.starts_word(byte) { return .Some(dv.dax_parser.tokens.word_end(text, at)) }
+    if dv.dax_parser.tokens.is_digit(byte) { return .Some(dv.dax_parser.tokens.number_end(text, at)) }
+    for wide in ["&&", "||", "<=", ">=", "<>"] {
+        if dv.dax_parser.chars.has_at(text, at, wide) { return .Some(at + 2) }
+    }
+    if dv.dax_parser.tokens.is_symbol(byte, "-=<>&+*/(),") { .Some(at + 1) } else { .None }
+}
+
+priv fn is_comment(token: str) -> bool { token.starts_with("//") || token.starts_with("--") || token.starts_with("/*") }
+
+priv fn tokenize(text: str) -> Vec<str> fails { Unsupported } {
+    if text.len() > EXPRESSION_BYTES { fail Unsupported {} }
+    let tokens: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        at = dv.dax_parser.chars.trim_start_at(text, at)
+        if at >= text.len() { return tokens }
+        let .Some(end) = token_end(text, at) else { fail Unsupported {} }
+        if tokens.len() >= TOKENS { fail Unsupported {} }
+        let token: str = text[at..end].clone()
+        at = end
+        if !is_comment(token) { tokens.push(token) }
+    }
+}
+
+priv fn new_node(move op: Op, move args: Vec<Node>) -> Node fails { Unsupported } {
+    let height: u64 = 0
+    for arg in args { height = std.num.max<u64>(height, arg.height) }
+    if height >= DEPTH { fail Unsupported {} }
+    Node { op, args, height: height + 1 }
+}
+
+priv fn constant_node(move value: Scalar) -> Node { Node { op: .Constant(value), args: [], height: 1 } }
+
+priv fn is_word_token(token: str) -> bool { !token.is_empty() && dv.dax_parser.tokens.starts_word(token.byte(0)) }
+
+priv fn quoted_token(token: str) -> str fails { Unsupported } {
+    let .Some(inner) = dv.dax_parser.chars.enclosed(token, "\"", "\"") else { fail Unsupported {} }
+    inner.replace("\"\"", "\"")
+}
+
+priv fn bracketed_token(token: str) -> str fails { Unsupported } {
+    let .Some(inner) = dv.dax_parser.chars.enclosed(token, "[", "]") else { fail Unsupported {} }
+    inner.replace("]]", "]")
+}
+
+priv fn operator_of(token: str) -> Option<Ranked> {
+    match token {
+        "||" => .Some(Ranked { operator: .Or, priority: 1 }),
+        "&&" => .Some(Ranked { operator: .And, priority: 2 }),
+        "=" => .Some(Ranked { operator: .Equal, priority: 3 }),
+        "<>" => .Some(Ranked { operator: .NotEqual, priority: 3 }),
+        "<" => .Some(Ranked { operator: .Less, priority: 3 }),
+        "<=" => .Some(Ranked { operator: .LessEqual, priority: 3 }),
+        ">" => .Some(Ranked { operator: .Greater, priority: 3 }),
+        ">=" => .Some(Ranked { operator: .GreaterEqual, priority: 3 }),
+        "&" => .Some(Ranked { operator: .Concat, priority: 4 }),
+        "+" => .Some(Ranked { operator: .Add, priority: 5 }),
+        "-" => .Some(Ranked { operator: .Subtract, priority: 5 }),
+        "*" => .Some(Ranked { operator: .Multiply, priority: 6 }),
+        "/" => .Some(Ranked { operator: .Divide, priority: 6 }),
+        _ => .None,
+    }
+}
+
+priv fn extremes(source: dv.dax_parser.tables.Source, index: u64) -> Range fails { Unsupported } {
+    let range = Range { low: .Blank, high: .Blank }
+    for row in source.rows {
+        let value: Scalar = match row[index] {
+            .Null => continue,
+            .Str { value: raw } => parse_date(raw)?,
+            .Number { .. } => checked_int(dv.dax_parser.serde.number_i64(row[index]))?,
+            _ => fail Unsupported {},
+        }
+        if range.low is .Blank {
+            range = Range { low: value.clone(), high: value }
+        } else if order(value, range.low)? == Ordering.Less {
+            range.low = value
+        } else if order(value, range.high)? == Ordering.Greater {
+            range.high = value
+        }
+    }
+    range
+}
+
+priv fn peek_is(p: Parser, offset: u64, expected: str) -> bool {
+    p.position + offset < p.tokens.len() && dv.dax_parser.chars.same_ascii(p.tokens[p.position + offset], expected)
+}
+
+priv fn next_token(mut p: Parser) -> str fails { Unsupported } {
+    if p.position >= p.tokens.len() { fail Unsupported {} }
+    let token = p.tokens[p.position].clone()
+    p.position += 1
+    token
+}
+
+priv fn take(mut p: Parser, expected: str) -> bool {
+    let found = peek_is(p, 0, expected)
+    if found { p.position += 1 }
+    found
+}
+
+priv fn require(mut p: Parser, expected: str) fails { Unsupported } {
+    if !take(mut p, expected) { fail Unsupported {} }
+}
+
+priv fn at_call(p: Parser, name: str) -> bool { peek_is(p, 0, name) && peek_is(p, 1, "(") }
+
+priv fn open_call(mut p: Parser, name: str) -> bool {
+    let found = at_call(p, name)
+    if found { p.position += 2 }
+    found
+}
+
+priv fn name_index(names: Vec<str>, wanted: str) -> Option<u64> {
+    for index in 0..names.len() { if dv.dax_parser.chars.same_ascii(names[index], wanted) { return .Some(index) } }
+    .None
+}
+
+priv fn table_index(p: Parser, wanted: str) -> Option<u64> {
+    for index in 0..p.tables.len() { if dv.dax_parser.chars.same_ascii(p.tables[index].name, wanted) { return .Some(index) } }
+    .None
+}
+
+priv fn variable_name(mut p: Parser, source: dv.dax_parser.tables.Source) -> str fails { Unsupported } {
+    let name = next_token(mut p)?
+    let taken = dv.dax_parser.chars.same_ascii(name, "VAR") || dv.dax_parser.chars.same_ascii(name, "RETURN")
+        || dv.dax_parser.chars.same_ascii(name, source.table) || name_index(p.names, name).is_some() || table_index(p, name).is_some()
+    if taken || !is_word_token(name) { fail Unsupported {} }
+    name
+}
+
+priv fn constant(mut p: Parser, node: Node) -> Scalar fails { Unsupported } {
+    let budget = p.budget
+    let value = evaluate(node, Row { today: p.today.clone(), date: .None, variables: p.variables.clone() }, mut budget)?
+    p.budget = budget
+    value
+}
+
+priv fn table_variable(p: Parser) -> Option<Table> {
+    if p.position >= p.tokens.len() { return .None }
+    let .Some(index) = table_index(p, p.tokens[p.position]) else { return .None }
+    .Some(p.tables[index].table.clone())
+}
+
+priv fn at_table(p: Parser) -> bool {
+    table_variable(p).is_some() || at_call(p, "CALENDAR") || at_call(p, "GENERATE") || at_call(p, "ADDCOLUMNS")
+}
+
+priv fn program(mut p: Parser, source: dv.dax_parser.tables.Source) -> Table fails { Unsupported } {
+    let declared = false
+    while take(mut p, "VAR") {
+        declared = true
+        let name = variable_name(mut p, source)?
+        require(mut p, "=")?
+        if at_table(p) {
+            let table = read_table(mut p, source)?
+            p.tables.push(NamedTable { name, table })
+        } else {
+            let node = scalar(mut p, source, 0, 0)?
+            let value = constant(mut p, node)?
+            p.names.push(name)
+            p.variables.push(value)
+        }
+    }
+    if declared { require(mut p, "RETURN")? }
+    let table = read_table(mut p, source)?
+    if p.position < p.tokens.len() { fail Unsupported {} }
+    table
+}
+
+priv fn read_table(mut p: Parser, source: dv.dax_parser.tables.Source) -> Table fails { Unsupported } {
+    let generate = open_call(mut p, "GENERATE")
+    if !generate && !open_call(mut p, "ADDCOLUMNS") {
+        if table_variable(p) is .Some(found) {
+            p.position += 1
+            return found.clone()
+        }
+        return calendar(mut p, source)?
+    }
+    let table = calendar(mut p, source)?
+    require(mut p, ",")?
+    table.outer = p.variables.clone()
+    p.in_row = true
+    if generate {
+        let outer = p.names.len()
+        while take(mut p, "VAR") {
+            let name = variable_name(mut p, source)?
+            require(mut p, "=")?
+            table.bindings.push(scalar(mut p, source, 0, 0)?)
+            p.names.push(name)
+        }
+        if !table.bindings.is_empty() { require(mut p, "RETURN")? }
+        require(mut p, "ROW")?
+        require(mut p, "(")?
+        table.columns = read_columns(mut p, source)?
+        require(mut p, ")")?
+        p.names.truncate(outer)
+    } else {
+        table.columns = read_columns(mut p, source)?
+    }
+    p.in_row = false
+    table
+}
+
+priv fn calendar(mut p: Parser, source: dv.dax_parser.tables.Source) -> Table fails { Unsupported } {
+    if !open_call(mut p, "CALENDAR") {
+        let .Some(table) = table_variable(p) else { fail Unsupported {} }
+        p.position += 1
+        if !table.columns.is_empty() { fail Unsupported {} }
+        return table
+    }
+    let start = bound(mut p, source)?
+    require(mut p, ",")?
+    let end = bound(mut p, source)?
+    require(mut p, ")")?
+    if start > end { fail Unsupported {} }
+    Table { start, end, outer: [], bindings: [], columns: [] }
+}
+
+priv fn bound(mut p: Parser, source: dv.dax_parser.tables.Source) -> i64 fails { Unsupported } {
+    let node = scalar(mut p, source, 0, 0)?
+    let .Date { value: serial } = constant(mut p, node)? else { fail Unsupported {} }
+    if std.f64.trunc(serial) != serial { fail Unsupported {} }
+    serial.to_i64()
+}
+
+priv fn is_column_name(name: str) -> bool {
+    dv.dax_parser.chars.is_name(name) && !name.contains("[") && !name.contains("]")
+}
+
+priv fn read_columns(mut p: Parser, source: dv.dax_parser.tables.Source) -> Vec<Column> fails { Unsupported } {
+    let used = std.BTreeMap.new<str, ()>()
+    used.insert("date", ())
+    let columns: Vec<Column> = []
+    loop {
+        let name = quoted_token(next_token(mut p)?)?
+        let key = dv.pycompat.lower(name)
+        if !is_column_name(name) || used.contains(key) || columns.len() >= COLUMNS { fail Unsupported {} }
+        used.insert(key, ())
+        require(mut p, ",")?
+        columns.push(Column { name, node: scalar(mut p, source, 0, 0)? })
+        if take(mut p, ")") { return columns }
+        require(mut p, ",")?
+    }
+}
+
+priv fn next_operator(p: Parser) -> Option<Ranked> {
+    if p.position >= p.tokens.len() { return .None }
+    operator_of(p.tokens[p.position])
+}
+
+priv fn scalar(mut p: Parser, source: dv.dax_parser.tables.Source, depth: u64, minimum: u64) -> Node fails { Unsupported } {
+    let left = operand(mut p, source, depth)?
+    while next_operator(p) is .Some(found) && found.priority >= minimum {
+        p.position += 1
+        let right = scalar(mut p, source, depth + 1, found.priority + 1)?
+        let args: Vec<Node> = [left, right]
+        left = new_node(.Binary(found.operator), move args)?
+    }
+    left
+}
+
+priv fn number_node(token: str) -> Node fails { Unsupported } {
+    if token.contains(".") {
+        let .Some(real) = dv.dax_parser.reals.parsed(token) else { fail Unsupported {} }
+        return constant_node(checked_real(real)?)
+    }
+    let whole: Option<i64> = try std.num.parse_i64(token)
+    constant_node(checked_int(whole)?)
+}
+
+priv fn operand(mut p: Parser, source: dv.dax_parser.tables.Source, depth: u64) -> Node fails { Unsupported } {
+    if depth >= DEPTH { fail Unsupported {} }
+    let token = next_token(mut p)?
+    let first = token.byte(0)
+    if first == '(' {
+        let node = scalar(mut p, source, depth + 1, 0)?
+        require(mut p, ")")?
+        return node
+    }
+    if first == '+' || first == '-' {
+        let args: Vec<Node> = [operand(mut p, source, depth + 1)?]
+        return new_node(.Sign(first == '-'), move args)?
+    }
+    if first == '"' {
+        let text = quoted_token(token)?
+        if text.len() > TEXT { fail Unsupported {} }
+        return constant_node(.Text(text))
+    }
+    if dv.dax_parser.tokens.is_digit(first) { return number_node(token)? }
+    if first == '[' {
+        if !p.in_row || !dv.dax_parser.chars.same_ascii(bracketed_token(token)?, "Date") { fail Unsupported {} }
+        return new_node(.Date, [])?
+    }
+    if !is_word_token(token) { fail Unsupported {} }
+    if take(mut p, "(") { return call(mut p, source, std.text.ascii_upper_str(token), depth)? }
+    let .Some(slot) = name_index(p.names, token) else { fail Unsupported {} }
+    new_node(.Variable(slot), [])?
+}
+
+priv fn interval_token(mut p: Parser) -> Interval fails { Unsupported } {
+    match std.text.ascii_upper_str(next_token(mut p)?) {
+        "DAY" => .Day,
+        "MONTH" => .Month,
+        "QUARTER" => .Quarter,
+        "YEAR" => .Year,
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn function_of(name: str, count: u64) -> Function fails { Unsupported } {
+    let expected: u64 = match name {
+        "BLANK" => 0,
+        "ISBLANK" | "YEAR" | "QUARTER" | "MONTH" | "DAY" | "INT" => 1,
+        "WEEKDAY" | "WEEKNUM" | "FORMAT" | "LEFT" | "RIGHT" | "ROUNDDOWN" => 2,
+        "DATE" => 3,
+        _ => fail Unsupported {},
+    }
+    if count != expected { fail Unsupported {} }
+    match name {
+        "BLANK" => .Blank,
+        "ISBLANK" => .IsBlank,
+        "DATE" => .Date,
+        "YEAR" => .Year,
+        "QUARTER" => .Quarter,
+        "MONTH" => .Month,
+        "DAY" => .Day,
+        "WEEKDAY" => .Weekday,
+        "WEEKNUM" => .Weeknum,
+        "FORMAT" => .Format,
+        "LEFT" => .Left,
+        "RIGHT" => .Right,
+        "ROUNDDOWN" => .RoundDown,
+        _ => .Int,
+    }
+}
+
+priv fn call(mut p: Parser, source: dv.dax_parser.tables.Source, name: str, depth: u64) -> Node fails { Unsupported } {
+    if name == "MIN" || name == "MAX" { return aggregated(mut p, source, name == "MAX")? }
+    let args: Vec<Node> = []
+    if !take(mut p, ")") {
+        loop {
+            if name == "DATEDIFF" && args.len() == 2 {
+                let interval = interval_token(mut p)?
+                require(mut p, ")")?
+                return new_node(.Call(.Difference(interval)), move args)?
+            }
+            args.push(scalar(mut p, source, depth + 1, 0)?)
+            if take(mut p, ")") { break }
+            require(mut p, ",")?
+        }
+    }
+    if args.len() == 1 && (name == "WEEKDAY" || name == "WEEKNUM" || name == "LEFT" || name == "RIGHT") {
+        args.push(constant_node(.Int(1)))
+    }
+    if args.is_empty() {
+        if name == "TODAY" { return new_node(.Today, move args)? }
+        if name == "TRUE" { return constant_node(.Bool(true)) }
+        if name == "FALSE" { return constant_node(.Bool(false)) }
+    }
+    if name == "IF" && (args.len() == 2 || args.len() == 3) { return new_node(.If, move args)? }
+    let function = function_of(name, args.len())?
+    new_node(.Call(function), move args)?
+}
+
+priv fn aggregated(mut p: Parser, source: dv.dax_parser.tables.Source, maximum: bool) -> Node fails { Unsupported } {
+    let token = next_token(mut p)?
+    let table: str = if token.starts_with("'") {
+        let .Some(inner) = dv.dax_parser.chars.enclosed(token, "'", "'") else { fail Unsupported {} }
+        inner.replace("''", "'")
+    } else if is_word_token(token) {
+        token
+    } else {
+        fail Unsupported {}
+    }
+    let column = bracketed_token(next_token(mut p)?)?
+    require(mut p, ")")?
+    if !dv.dax_parser.chars.same_ascii(table, source.table) { fail Unsupported {} }
+    let .Some(index) = name_index(source.columns, column) else { fail Unsupported {} }
+    if !p.extremes.contains(index) { p.extremes.insert(index, extremes(source, index)?) }
+    let .Some(range) = p.extremes.get_cloned(index) else { fail Unsupported {} }
+    constant_node(if maximum { range.high.clone() } else { range.low.clone() })
+}

@@ -1,0 +1,109 @@
+namespace dv.render_plan
+
+priv const MAX_REFERENCES: u64 = 16
+
+priv fn reads_only(expression: std.json.Value, owner: str, source: str) -> bool {
+    let named = text(expression, "entity").to_owned()
+    let entity = if named.is_empty() { owner.clone() } else { named }
+    if text(expression, "kind") == "field_ref" && !entity.is_empty() && entity != source { return false }
+    for child in array(expression, "children") { if !reads_only(child, owner, source) { return false } }
+    true
+}
+
+priv fn plain_aggregation(expression: std.json.Value, owner: str, source: str) -> Option<str> {
+    let name = text(expression, "name").to_owned()
+    let is_distinct = is_true(expression, "distinct")
+    match name {
+        "count_distinct" | "min" | "max" | "avg" => .Some(name),
+        "count" if is_distinct => .Some("count_distinct"),
+        "sum" if is_distinct => .None,
+        "sum" | "count" => if reads_only(expression, owner, source) { .Some(name) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn aggregation_of(expression: std.json.Value, owner: str, source: str, metrics: std.BTreeMap<str, std.json.Value>, depth: u64) -> Option<str> {
+    if depth > MAX_REFERENCES { return .None }
+    let kind = text(expression, "kind").to_owned()
+    if kind == "measure_ref" {
+        let .Some(metric) = metrics.get_cloned(text(expression, "name").to_owned()) else { return .None }
+        return aggregation_of(member_copy(metric, "expression"), text(metric, "entity").to_owned(), source, metrics, depth + 1)
+    }
+    if kind == "agg" { return plain_aggregation(expression, owner, source) }
+    let children = array(expression, "children")
+    let op = text(expression, "op").to_owned()
+    if kind != "binary" || children.len() != 2 || (op != "mul" && op != "div") { return .None }
+    let .Some(left) = aggregation_of(children[0], owner, source, metrics, depth + 1) else { return .None }
+    if text(children[1], "kind") == "literal" && member_copy(children[1], "value") is .Number { .. } {
+        return if left == "sum" || left == "count" { .Some("sum") } else { .None }
+    }
+    if op == "div" && aggregation_of(children[1], owner, source, metrics, depth + 1).is_some() { .Some("ratio") } else { .None }
+}
+
+priv fn known_aggregations(visual: std.json.Value, metrics: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = members()
+    let query = member_copy(visual, "query")
+    let source = text(query, "from_datasource").to_owned()
+    let seen = std.BTreeMap.new<str, ()>()
+    if member_copy(visual, "data_roles") is .Object { values, .. } {
+        for i in 0..values.len() {
+            let reference = values.get(i).as_str() ?? ""
+            let .Ok(colon) = (try reference.find(":")) else { continue }
+            if seen.contains(reference) { continue }
+            seen.insert(reference.clone(), ())
+            let alias = reference[colon + 1..].clone()
+            for item in array(query, "select") {
+                if text(item, "alias") != alias { continue }
+                if aggregation_of(member_copy(item, "expression"), "", source, metrics, 0) is .Some(name) { put_text(mut out, reference, name) }
+                break
+            }
+        }
+    }
+    finish(move out)
+}
+
+pub fn with_role_aggregations(plan: std.json.Value, model: std.json.Value) -> std.json.Value {
+    if !(member_copy(plan, "visuals") is .List { .. }) { return plan.clone() }
+    let metrics = std.BTreeMap.new<str, std.json.Value>()
+    for metric in array(model, "metrics") { metrics.insert(text(metric, "name").to_owned(), metric.clone()) }
+    let visuals: Vec<std.json.Value> = []
+    for visual in array(plan, "visuals") {
+        let known = known_aggregations(visual, metrics)
+        let shown = visual.clone()
+        if known.len() > 0 { set_member(mut shown, "role_aggregations", known) }
+        visuals.push(shown)
+    }
+    let out = plan.clone()
+    set_member(mut out, "visuals", list_json(move visuals))
+    out
+}
+
+priv fn sample_field(entity: str) -> str { "{\"kind\":\"field_ref\",\"name\":\"x\",\"entity\":\"$entity\"}" }
+
+priv fn sample_agg(name: str, entity: str) -> str { "{\"kind\":\"agg\",\"name\":\"$name\",\"children\":[${sample_field(entity)}]}" }
+
+priv fn sample_binary(op: str, left: str, right: str) -> str { "{\"kind\":\"binary\",\"op\":\"$op\",\"children\":[$left,$right]}" }
+
+test "measures say how they were added up" {
+    let hundred = "{\"kind\":\"literal\",\"value\":100}"
+    let cases: Vec<(str, str, str, str)> = [
+        ("Sales", "ds", sample_agg("sum", ""), "sum"), ("Orders", "ds", sample_agg("count", "ds"), "count"),
+        ("Clients", "ds", sample_agg("count_distinct", ""), "count_distinct"), ("Mean", "ds", sample_agg("avg", ""), "avg"),
+        ("Goal", "ds", sample_agg("sum", "other"), ""), ("Best", "ds", sample_agg("max", "other"), "max"), ("Middle", "ds", sample_agg("median", ""), ""),
+        ("Cents", "ds", sample_binary("mul", sample_agg("sum", ""), hundred), "sum"), ("Points", "ds", sample_binary("mul", sample_agg("avg", ""), hundred), ""),
+        ("Share", "ds", sample_binary("div", sample_agg("sum", ""), sample_agg("sum", "")), "ratio"), ("Net", "ds", sample_binary("sub", sample_agg("sum", ""), sample_agg("sum", "")), ""),
+        ("Blend", "ds", "{\"kind\":\"modify\",\"name\":\"blend\",\"children\":[${sample_agg("sum", "")}]}", ""),
+        ("Away", "other", sample_agg("sum", ""), ""), ("Loop", "", "{\"kind\":\"measure_ref\",\"name\":\"Loop\"}", ""),
+    ]
+    let metrics = std.text.join([ "{\"name\":\"$name\",\"entity\":\"$entity\",\"expression\":$body}" for (name, entity, body, _) in cases ], ",")
+    let model = std.json.Value.parse("{\"metrics\":[$metrics]}")?
+    for (name, _, _, expected) in cases {
+        let select = "{\"alias\":\"x\",\"expression\":${sample_field("")}},{\"alias\":\"x__min\",\"expression\":${sample_agg("min", "")}},{\"alias\":\"$name\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"$name\"}}"
+        let drawn = "{\"data_roles\":{\"x_axis\":\"field:x\",\"y_axis\":\"measure:$name\",\"size\":\"field:x__min\"},\"query\":{\"from_datasource\":\"ds\",\"select\":[$select]}}"
+        let plan = std.json.Value.parse("{\"visuals\":[$drawn,{\"data_roles\":{\"value\":\"parameter:p\"},\"query\":null}]}")?
+        let found = array(with_role_aggregations(plan, model), "visuals")
+        let known = member_copy(found[0], "role_aggregations")
+        assert text(known, "field:x__min") == "min" && text(known, "measure:$name") == expected
+        assert member_copy(found[1], "role_aggregations").is_null()
+    }
+}

@@ -1,0 +1,241 @@
+namespace dv.service_insight
+
+pub const MAX_CONTINGENCY_ROWS: u64 = 50000
+pub const CONTINGENCY_WINDOW: u64 = 10000
+pub const MAX_BRANCH_MEMBERS: u64 = 10000
+pub const MAX_ANSWER_ROWS: u64 = 1000
+pub const MAX_ANALYSIS_OUTPUT_BYTES: u64 = 8388608
+
+pub fn analysis_error(code: str, status: u16) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(code, status, code) }
+
+priv fn invalid_request() -> dv.service_core.ServiceError { analysis_error("INVALID_ANALYSIS_REQUEST", 400) }
+
+priv fn query_failed() -> dv.service_core.ServiceError { analysis_error("ANALYSIS_QUERY_FAILED", 502) }
+
+priv fn input_truncated() -> dv.service_core.ServiceError { analysis_error("ANALYSIS_INPUT_TRUNCATED", 413) }
+
+priv fn engine_error(reason: str) -> dv.service_core.ServiceError {
+    let code = std.text.upper(reason)
+    match reason {
+        "invalid_analysis_request" | "invalid_analysis_query" => analysis_error(code, 400),
+        "model_unavailable" | "no_measures" => analysis_error("ANALYSIS_$code", 409),
+        "too_many_levels" | "too_many_rows" | "input_budget" | "output_budget" => analysis_error("ANALYSIS_$code", 413),
+        _ => analysis_error("ANALYSIS_$code", 400),
+    }
+}
+
+pub fn compute_analysis(request: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if request.encode().len() > dv.advanced_analytics.MAX_INPUT_BYTES { fail analysis_error("ANALYSIS_INPUT_BUDGET", 413) }
+    let result = dv.advanced_analytics.execute(request) catch { problem => fail engine_error(problem.reason) }
+    if result.encode().len() > MAX_ANALYSIS_OUTPUT_BYTES { fail analysis_error("ANALYSIS_OUTPUT_BUDGET", 413) }
+    result
+}
+
+priv fn checked_scalar(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !is_scalar(value) { fail analysis_error("ANALYSIS_NON_SCALAR_RESULT", 400) }
+    value.clone()
+}
+
+priv fn outcome_scalar(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let scalar = checked_scalar(value)?
+    let .Number { value: number } = scalar else { return scalar }
+    if !dv.pycompat.is_float_text(number.text) { return scalar }
+    let .Some(found) = finite_number(number.text) else { return scalar }
+    if std.f64.trunc(found) != found || std.f64.abs(found) >= 9007199254740992.0 { return scalar }
+    std.json.Value.from_i64(found.to_i64())
+}
+
+priv fn request_query(raw: std.json.Value) -> QuerySpec fails { dv.service_core.ServiceError } {
+    QuerySpec.from_value(raw) catch { _ => fail analysis_error("INVALID_ANALYSIS_QUERY", 400) }
+}
+
+priv fn planned_query(raw: std.json.Value) -> QuerySpec fails { dv.service_core.ServiceError } { QuerySpec.from_value(raw) catch { _ => fail query_failed() } }
+
+priv fn query_shape(query: QuerySpec) -> std.json.Value {
+    let shape = query.clone()
+    shape.sort_by = []
+    shape.parameters = empty_object()
+    let out = shape.to_value()
+    for key in ["filters", "selections"] {
+        out = with_member(out, key, list_value([without_member(predicate, "values") for predicate in items_at(out, key)]))
+    }
+    out
+}
+
+priv fn model_fields(model: std.json.Value, datasource: str, required: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for entity in items_at(model, "entities") {
+        if text_of(entity, "name") != datasource { continue }
+        for field in items_at(entity, "fields") {
+            let name = text_of(field, "name")
+            if !required.contains(name) { continue }
+            let entry = Record.new()
+            entry.put("entity", text_value(datasource))
+            entry.put("name", text_value(name))
+            entry.put("data_type", text_value(text_of(field, "data_type")))
+            entry.put("calculated", flag_value(!member(field, "expression").is_null()))
+            out.push(entry.finish())
+        }
+    }
+    list_value(move out)
+}
+
+priv struct Plan {
+    query: QuerySpec
+    plan: std.json.Value
+}
+
+priv fn planned(body: std.json.Value, operation: str, model: Option<std.json.Value>) -> Plan fails { dv.service_core.ServiceError } {
+    if !is_text_at(body, "operation", operation) || !has(body, "query") { fail invalid_request() }
+    let query = request_query(member(body, "query"))?
+    let packet = Record.new()
+    packet.put("operation", text_value("plan"))
+    packet.put("body", with_member(body, "query", query_shape(query)))
+    let request = packet.finish()
+    let plan = compute_analysis(request)?
+    if member(plan, "required_fields") is .List { .. } {
+        let required = texts_of(member(plan, "required_fields"))
+        let fields: std.json.Value = if model is .Some(semantic) { model_fields(semantic, query.from_datasource, required) } else { .Null }
+        plan = compute_analysis(with_member(request, "model", fields))?
+    }
+    Plan { query, plan }
+}
+
+priv fn run_batch(queries: Vec<std.json.Value>, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> Vec<DatasetResult>
+    fails { dv.service_core.ServiceError } {
+    let count = queries.len()
+    let results = match run(queries) {
+        .Ok(found) => found,
+        .Err(problem) => fail problem,
+    }
+    if results.len() != count { fail query_failed() }
+    results
+}
+
+priv fn contingency_rows(query: QuerySpec, window: u64, max_rows: u64, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> Vec<std.json.Value>
+    fails { dv.service_core.ServiceError } {
+    let ordered = query.clone()
+    ordered.limit = .Some(window)
+    ordered.offset = .Some(0)
+    let first = run_batch([ordered.to_value()], run)?
+    if first[0].rows.len() > window { fail input_truncated() }
+    if !first[0].has_more && first[0].rows.len() < window { return first[0].rows.clone() }
+    let windows: Vec<std.json.Value> = []
+    let start: u64 = 0
+    while start < max_rows {
+        ordered.offset = .Some(start)
+        windows.push(ordered.to_value())
+        start += window
+    }
+    let pages = run_batch(windows, run)?
+    let rows: Vec<std.json.Value> = []
+    for i in 0..pages.len() {
+        let size = pages[i].rows.len()
+        if size > window || size > 0 && rows.len() != i * window { fail input_truncated() }
+        if pages[i].has_more && (size != window || i + 1 == pages.len() || pages[i + 1].rows.is_empty()) { fail input_truncated() }
+        for row in pages[i].rows { rows.push(row.clone()) }
+    }
+    if rows.len() == max_rows && (pages.is_empty() || pages[pages.len() - 1].has_more) { fail input_truncated() }
+    rows
+}
+
+pub fn key_influencers(body: std.json.Value, model: Option<std.json.Value>, window: u64, max_rows: u64, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    let prepared = planned(body, "key_influencers", model)?
+    let projection = planned_query(member(prepared.plan, "query"))?
+    let paged = prepared.query.clone()
+    paged.select = projection.select.clone()
+    paged.group_by = projection.group_by.clone()
+    paged.sort_by = projection.sort_by.clone()
+    let records = contingency_rows(paged, window, max_rows, run)?
+    let request = member(prepared.plan, "request")
+    if !request.is_object() { fail query_failed() }
+    request = with_member(request, "target", outcome_scalar(member(request, "target"))?)
+    let factors = texts_of(member(request, "factors"))
+    let outcome_key = text_of(body, "outcome")
+    let count_key = text_of(body, "count")
+    let rows: Vec<std.json.Value> = []
+    for row in records {
+        let entry = Record.new()
+        entry.put("outcome", outcome_scalar(member(row, outcome_key))?)
+        let members: Vec<std.json.Value> = []
+        for factor in factors { members.push(checked_scalar(member(row, factor))?) }
+        entry.put("members", list_value(move members))
+        let count = checked_scalar(member(row, count_key))?
+        entry.put("count", if count.is_null() { count_value(0) } else { count })
+        rows.push(entry.finish())
+    }
+    let out = Record.new()
+    out.put("operation", text_value("key_influencers"))
+    out.put("result", compute_analysis(with_member(request, "rows", list_value(move rows)))?)
+    out.put("input_rows", count_value(records.len()))
+    out.finish()
+}
+
+priv fn path_filters(plan: std.json.Value, body: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let steps = items_at(body, "path")
+    if !(member(plan, "filters") is .List { .. }) { fail query_failed() }
+    let filters = items_at(plan, "filters")
+    if filters.len() != steps.len() { fail invalid_request() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..filters.len() {
+        if is_text_at(filters[i], "op", "eq") {
+            out.push(with_member(filters[i], "values", list_value([member(steps[i], "value")])))
+        } else {
+            out.push(filters[i].clone())
+        }
+    }
+    out
+}
+
+pub fn decomposition(body: std.json.Value, run: (Vec<std.json.Value>) -> Result<Vec<DatasetResult>, dv.service_core.ServiceError>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    let prepared = planned(body, "decomposition", .None)?
+    let filters = path_filters(prepared.plan, body)?
+    let path = Record.new()
+    path.put("from_datasource", text_value(prepared.query.from_datasource))
+    path.put("filters", list_value(move filters))
+    let path_query = planned_query(path.finish())?
+    if !(member(prepared.plan, "queries") is .List { .. }) { fail query_failed() }
+    let aliases: Vec<str> = []
+    let queries: Vec<std.json.Value> = []
+    for branch in items_at(prepared.plan, "queries") {
+        let projection = planned_query(branch)?
+        let combined = prepared.query.clone()
+        for predicate in path_query.filters { combined.filters.push(predicate.clone()) }
+        combined.group_by = projection.group_by.clone()
+        combined.sort_by = projection.sort_by.clone()
+        combined.select = projection.select.clone()
+        for item in prepared.query.select { combined.select.push(item.clone()) }
+        combined.limit = .Some(MAX_BRANCH_MEMBERS + 1)
+        aliases.push(if combined.select.is_empty() { "" } else { combined.select[0].alias.clone() })
+        queries.push(combined.to_value())
+    }
+    let results = run_batch(queries, run)?
+    for result in results {
+        if result.rows.len() > MAX_BRANCH_MEMBERS { fail input_truncated() }
+    }
+    let value_key = text_of(body, "value")
+    let candidates: Vec<std.json.Value> = []
+    for i in 0..results.len() {
+        let members: Vec<std.json.Value> = []
+        for row in results[i].rows {
+            let entry = Record.new()
+            entry.put("value", checked_scalar(member(row, aliases[i]))?)
+            entry.put("metric", checked_scalar(member(row, value_key))?)
+            members.push(entry.finish())
+        }
+        let candidate = Record.new()
+        candidate.put("alias", text_value(aliases[i]))
+        candidate.put("members", list_value(move members))
+        candidates.push(candidate.finish())
+    }
+    let request = Record.new()
+    request.put("operation", text_value("decomposition"))
+    request.put("mode", member(prepared.plan, "mode"))
+    request.put("candidates", list_value(move candidates))
+    let out = Record.new()
+    out.put("operation", text_value("decomposition"))
+    out.put("result", compute_analysis(request.finish())?)
+    out.finish()
+}

@@ -1,0 +1,53 @@
+namespace dv.dataviz_server_check
+
+priv const READ: str = "dataviz:read"
+priv const RUN: str = "dataviz:read jobs:run"
+priv const FULL: str = "dataviz:read dataviz:write jobs:run"
+
+priv fn value(content: str) -> std.json.Value { std.json.Value.parse(content) ?? .Null }
+
+priv fn encoded(content: str) -> str { std.enc.base64_str(std.bytes.of_str(content), .UrlNoPad) }
+
+priv fn signer() -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = (i + 1).to_u8() }
+    out
+}
+
+priv fn der_part(der: [u8], mut at: u64) -> Vec<u8> {
+    let len = der[at + 1].to_u64()
+    let found = std.slice.to_vec(der[at + 2..at + 2 + len])
+    at += 2 + len
+    if found.len() > 32 { found = std.slice.to_vec(found[found.len() - 32..found.len()]) }
+    let out: Vec<u8> = []
+    for _ in found.len()..32 { out.push(0) }
+    out.push_bytes(found)
+    out
+}
+
+priv fn signed(claims: str) -> str {
+    let message = "${encoded("{\"alg\":\"ES256\",\"kid\":\"k\"}")}.${encoded(claims)}"
+    let digest: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(std.bytes.of_str(message), mut digest)
+    let der = tls.ecdsa_p256_sign(signer(), digest)
+    let at: u64 = 2
+    let raw = der_part(der, mut at)
+    for b in der_part(der, mut at) { raw.push(b) }
+    "$message.${std.enc.base64_str(raw, .UrlNoPad)}"
+}
+
+priv fn issuer_keys() -> std.json.Value {
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(signer(), mut point)
+    let x = std.enc.base64_str(point.view_range(1, 33), .UrlNoPad)
+    let y = std.enc.base64_str(point.view_range(33, 65), .UrlNoPad)
+    let keys = "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"$x\",\"y\":\"$y\",\"kid\":\"k\"}]}"
+    value("{\"one\":$keys,\"two\":$keys}")
+}
+
+priv fn issued(issuer: str, tenant: str, who: str, scope: str, lifetime: i64) -> str needs { std.sys.Clock } {
+    let expiry = std.time.wall_ns() / 1000000000 + lifetime
+    signed("{\"iss\":\"$issuer\",\"aud\":\"aud\",\"sub\":\"$who\",\"tenant_id\":\"$tenant\",\"scope\":\"$scope\",\"exp\":$expiry}")
+}
+
+priv fn token(tenant: str, who: str, scope: str) -> str needs { std.sys.Clock } { issued("one", tenant, who, scope, 3600) }

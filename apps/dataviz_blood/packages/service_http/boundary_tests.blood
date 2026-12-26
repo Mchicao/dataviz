@@ -1,0 +1,112 @@
+namespace dv.service_http
+
+priv fn asked(headers: Vec<(str, str)>) -> Request {
+    Request {
+        method: "GET", path: "/", query: "", authority: "",
+        headers: [Header.new(pair.0, pair.1) for pair in headers],
+    }
+}
+
+test "only explicit origins and hosts are accepted" {
+    assert (try Settings.new(["*", " "], ["host"])) is .Err(_)
+    assert (try Settings.new(["https://a"], ["*"])) is .Err(_)
+    assert (try Settings.new(["https://a"], ["a*b"])) is .Err(_)
+    assert (try Settings.new(["https://a"], ["*.example.com"])) is .Ok(_)
+}
+
+test "a trusted host is one exact name or a stated suffix" {
+    let hosts: Vec<str> = ["testserver", "*.example.com", "[::1]"]
+    for (host, expected) in [
+        ("testserver", true), ("testserver:8000", true), ("testserver.invalid", false), ("a.example.com", true),
+        ("example.com", false), ("user@testserver", false), ("testserver:80:81", false), ("[::1]:80", true),
+        ("testserver/x", false), ("Testserver", false), ("", false), ("[::1", false),
+    ] {
+        assert is_trusted(asked([("host", host.clone())]), hosts) == expected
+    }
+    assert !is_trusted(asked([]), hosts)
+    assert !is_trusted(asked([("host", "testserver"), ("host", "testserver")]), hosts)
+}
+
+test "preflight names every reason it was refused" {
+    let accepted = preflight(asked([
+        ("access-control-request-method", "POST"), ("access-control-request-headers", "authorization, content-type"),
+    ]).headers, true)
+    assert accepted.status == 200 && accepted.header("vary") == .Some("Origin")
+    let refused = preflight(asked([
+        ("access-control-request-method", "PUT"), ("access-control-request-headers", "x-other"),
+    ]).headers, false)
+    assert refused.status == 400
+    assert refused.body.to_str()? == "Disallowed CORS origin, method, headers"
+}
+
+test "api answers are private and keep one vary header" {
+    let response = plain(200, "x")
+    set_header(mut response.headers, "access-control-allow-origin", "*")
+    protect(mut response, "/api/x", .Some("https://a"), "id")
+    assert response.header("access-control-allow-origin") == .Some("https://a")
+    assert response.header("cache-control") == .Some("private, no-store")
+    assert response.header("vary") == .Some("Origin, Authorization")
+    assert response.header("x-request-id") == .Some("id")
+}
+
+test "metrics render sorted labels and escape their values" {
+    provide { Metrics.Memory } {
+        observe("GET", "/a", 204, 0.5)
+        observe("GET", "/a", 200, 0.25)
+        Metrics.inc("b", [("z", "q\"\\\n"), ("a", "1")], 1.0)?
+        assert (try Metrics.inc("b", [], -1.0)) is .Err(_)
+        assert Metrics.render() == "# TYPE b counter\nb{a=\"1\",z=\"q\\\"\\\\\\n\"} 1\n# TYPE dataviz_http_request_latency_seconds_count counter\ndataviz_http_request_latency_seconds_count{method=\"GET\",route=\"/a\"} 2\n# TYPE dataviz_http_request_latency_seconds_sum counter\ndataviz_http_request_latency_seconds_sum{method=\"GET\",route=\"/a\"} 0.75\n# TYPE dataviz_http_requests_total counter\ndataviz_http_requests_total{method=\"GET\",route=\"/a\",status_class=\"2xx\"} 2\n"
+    }
+}
+
+test "routes prefer fixed segments and refuse encoded slashes" {
+    let found = find_route("/api/projects/p1/tabular-sources/postgres", { _ => true })
+    assert found is .Some(hit) && hit.route.endpoint == Endpoint.Postgres
+    let custom = find_route("/api/projects/p%201/tabular-sources/preview", { _ => true })
+    assert custom is .Some(hit) && hit.route.endpoint == Endpoint.Csv && hit.path is .Some(values)
+        && values[0].value == "p 1" && values[1].name == "operation"
+    let slash = find_route("/api/projects/a%2Fb/access", { _ => true })
+    assert slash is .Some(hit) && hit.path is .None
+    assert find_route("/api/projects//access", { _ => true }) is .None
+    assert find_route("/healthz/", { _ => true }) is .None
+    assert find_route("/healthz", { endpoint => endpoint != Endpoint.Health }) is .None
+    assert routes().len() == 82
+}
+
+test "query text decodes like a form and keeps repeats" {
+    let found = parse_query("a=1&b=x+y%20z&a=2&&c&%zz=%C3%B1")
+    assert found.len() == 4 && found[0].values.len() == 2 && found[1].values[0] == "x y z"
+    assert found[2].values[0] == "" && found[3].name == "%zz" && found[3].values[0] == "ñ"
+}
+
+test "connector registry is valid" { assert connectors()?.is_object() }
+
+test "rendered numbers and text match the service encoder" {
+    let value = parse_json(std.bytes.of_str("{\"name\":\"ñ\",\"fraction\":1e-7}"), "X")?
+    let expected = "{\"name\":\"ñ\",\"fraction\":1e-07}"
+    assert render_json(value, .Some(expected.len()))?.to_str()? == expected
+    assert (try render_json(value, .Some(expected.len() - 1))) is .Err(problem) && problem.status == 413
+    assert render_json(string("a\u{8}\u{c}\n\t\u{1}\"\\/\u{7f}"), .None)?.to_str()? == "\"a\\b\\f\\n\\t\\u0001\\\"\\\\/\u{7f}\""
+}
+
+test "a body length must be one plain number within the limit" {
+    assert (try check_length(asked([("content-length", "4")]).headers, 4)) is .Ok(_)
+    let cases: Vec<(str, u16)> = [("5", 413), ("", 400), ("+1", 400), ("99999999999999999999999", 413)]
+    for (length, status) in cases {
+        assert (try check_length(asked([("content-length", length.clone())]).headers, 4)) is .Err(problem) && problem.status == status
+    }
+    assert (try check_length(asked([("content-length", "1"), ("content-length", "1")]).headers, 4)) is .Err(problem) && problem.status == 400
+    assert (try check_length(asked([("content-length", "1"), ("transfer-encoding", "chunked")]).headers, 4)) is .Err(problem) && problem.status == 400
+}
+
+test "error bodies reveal a message only for explained codes" {
+    provide { std.sys.Random.Live, Journal.Silent } {
+        assert failure(explained(400, "INVALID_QUERY", "why")).body.to_str()? == "{\"error\":\"INVALID_QUERY\",\"detail\":\"why\"}"
+        assert failure(explained(400, "OTHER", "why")).body.to_str()? == "{\"error\":\"OTHER\"}"
+        let refused = dv.service_core.ServiceError.new("why", 400, "CONNECTOR_MULTI_SECRET_UNSUPPORTED")
+        assert failure(credential_refusal(refused, "OTHER")).body.to_str()? == "{\"error\":\"CONNECTOR_MULTI_SECRET_UNSUPPORTED\",\"detail\":\"why\"}"
+        assert failure(credential_refusal(dv.service_core.ServiceError.bad_request("why"), "OTHER")).body.to_str()? == "{\"error\":\"OTHER\"}"
+        let hidden = failure(internal("secret cause")).body.to_str()?
+        assert hidden.starts_with("{\"error\":\"INTERNAL_SERVER_ERROR\",\"correlation_id\":\"") && !hidden.contains("secret")
+    }
+}

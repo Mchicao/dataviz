@@ -1,0 +1,122 @@
+namespace dv.dataviz_tools
+
+priv const INVENTORY_ENTRIES: u64 = 100000
+priv const PROJECT_FILES: u64 = 4096
+priv const MEMBER_XML_NODES: u64 = 4294967295
+
+pub fn inventory(root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    check_no_linked_ancestors(root, "Corpus")?
+    let files: Vec<str> = []
+    let pending: Vec<str> = [root.clone()]
+    let count: u64 = 0
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? ""
+        let listing = std.sys.Fs.list_lossless(dir) catch { problem => fail os_failure(problem) }
+        if !listing.invalid.is_empty() { fail message("Unsafe source entry") }
+        for entry in listing.entries {
+            count += 1
+            if count > INVENTORY_ENTRIES { fail message("Inventory budget exceeded") }
+            let path = join(dir, entry.name)
+            if is_link(path) { fail message("Unsafe source entry") }
+            if is_dir(path) {
+                pending.push(path)
+            } else if is_file(path) {
+                files.push(path)
+            } else {
+                fail message("Unsafe source entry")
+            }
+        }
+    }
+    sort_paths(mut files)
+    files
+}
+
+priv fn project_place_in(root: str, relative: str, problem: str) -> str fails { Failure } {
+    let found = lexical_within_root(root, relative) ?? fail message(problem)
+    if compare_paths(found, root) == .Equal { fail message(problem) }
+    found
+}
+
+priv fn nested_text(value: std.json.Value, path: Vec<str>) -> Option<str> {
+    let current = value.clone()
+    for key in path { current = member(current, key) }
+    current.as_str()
+}
+
+priv fn pbip_members(source: str, root: str, mut files: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    let manifest = read_evidence(source)?
+    let stem = file_stem(source) ?? fail message("Invalid project name")
+    let first = member(manifest, "artifacts").at(0) ?? .Null
+    let named = nested_text(first, ["report", "path"])
+    let report_name = if named is .Some(name) { std.text.replace(name, "\\", "/") } else { "$stem.Report" }
+    let report = project_place_in(root, report_name, "Invalid PBIP report path")?
+    for path in inventory(report)? { files.push(path.clone()) }
+    let definition = join(report, "definition.pbir")
+    let pbir: std.json.Value = if exists(definition) { read_evidence(definition)? } else { .Null }
+    let model_name = "$stem.SemanticModel"
+    if nested_text(pbir, ["datasetReference", "byPath", "path"]) is .Some(raw) {
+        let path = std.text.replace(raw, "\\", "/")
+        if path.starts_with("/") || path.contains(":") { fail message("Invalid model path") }
+        model_name = "$report_name/$path"
+    }
+    let model = project_place_in(root, model_name, "Invalid PBIP model path")?
+    if exists(model) {
+        for path in inventory(model)? { files.push(path.clone()) }
+    }
+}
+
+priv fn is_data_file(path: str) -> bool {
+    match lower_extension(path) {
+        "csv" | "hyper" | "xlsx" | "xls" => true,
+        _ => false,
+    }
+}
+
+priv fn workbook_members(source: str, root: str, mut files: Vec<str>) needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(source, EVIDENCE_BYTES, "Workbook")?
+    let xml = raw.to_str() catch { std.Malformed { .. } => fail message("Invalid TWB encoding") }
+    let d = dv.tableau_parser.xml.parse(xml, dv.tableau_parser.xml.Options { max_nodes: MEMBER_XML_NODES }) catch {
+        _ => fail message("Invalid TWB")
+    }
+    let attributes: Vec<str> = ["filename", "dbname"]
+    for node in 0..d.len() {
+        if !d.is_element(node) || !d.has_local_name(node, "connection") { continue }
+        for attribute in attributes {
+            let .Some(held) = d.attr(node, attribute) else { continue }
+            let name = std.text.replace(held.to_owned(), "\\", "/")
+            if name.contains(":") || name.starts_with("/") { continue }
+            let .Some(path) = lexical_within_root(root, name) else { continue }
+            if !is_data_file(path) { continue }
+            check_no_linked_ancestors(path, "Workbook data")?
+            if is_file(path) { files.push(path) }
+        }
+    }
+}
+
+pub fn project_members(source: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let root = parent(source) ?? fail message("No project folder")
+    let files: Vec<str> = [source.clone()]
+    match lower_extension(source) {
+        "pbip" => pbip_members(source, root, mut files)?,
+        "twb" => workbook_members(source, root, mut files)?,
+        _ => {}
+    }
+    sort_paths(mut files)
+    let unique: Vec<str> = []
+    for path in files {
+        if unique.is_empty() || compare_paths(unique[unique.len() - 1], path) != .Equal { unique.push(path.clone()) }
+    }
+    if unique.len() > PROJECT_FILES { fail message("Too many project files") }
+    unique
+}
+
+pub fn check_archive(raw: [u8], budget: u64) fails { Failure } {
+    let entries = read_zip_directory(raw) catch { _ => fail message("Invalid archive") }
+    if entries.len() > PROJECT_FILES { fail message("Too many archive members") }
+    let remaining = budget
+    for entry in entries {
+        let _ = entry.data_start(raw) catch { _ => fail message("Invalid archive member") }
+        if entry.size > remaining { fail message("Expanded archive exceeds byte limit") }
+        remaining -= entry.size
+    }
+}

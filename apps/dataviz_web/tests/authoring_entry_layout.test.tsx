@@ -55,7 +55,7 @@ describe('AuthoringEntry permissions wiring', () => {
   it('sin el parámetro permissions autoría local funciona', async () => {
     render(<AuthoringEntry initialDocument={createAuthoringDocument()} />);
     fireEvent.click(await screen.findByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Vista' })).toBeTruthy();
   });
 
@@ -70,20 +70,20 @@ describe('AuthoringEntry permissions wiring', () => {
     expect(screen.queryAllByRole('button', { name: /Redimensionar/ })).toHaveLength(0);
     fireEvent.keyDown(frame, { key: 'ArrowRight' });
     fireEvent.keyDown(frame, { key: 'Delete' });
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Editar / })).toBeTruthy();
 
     expect(screen.getByRole('link', { name: 'Vista' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
     expect(screen.getByRole('alert').textContent).toMatch(/permiso para crear o modificar/);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('un valor desconocido de permissions cae al perfil local completo', async () => {
     window.history.replaceState({}, '', '/?permissions=nonsense');
     render(<AuthoringEntry initialDocument={createAuthoringDocument()} />);
     fireEvent.click(await screen.findByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Vista' })).toBeTruthy();
   });
 
@@ -92,7 +92,7 @@ describe('AuthoringEntry permissions wiring', () => {
     render(<AuthoringEntry initialDocument={createAuthoringDocument()} permissions={['author']} />);
     expect((await screen.findByText('Vista')).getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 });
 

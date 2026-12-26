@@ -68,6 +68,37 @@ function decode(visual: object, results: object = {}, plan: object = {}) {
   });
 }
 
+test('accepts results without a plan only for the requested page and pinned revision', async () => {
+  const { plan, results } = await decode({});
+  const materializationToken = 'a'.repeat(64);
+  const page = { id: 'Detail', materializationToken, knownPlan: plan };
+  const body = { page_id: page.id, materialization_token: materializationToken, results };
+  const response = (value: unknown) => ({ json: async () => value, ok: true, status: 200, statusText: '' });
+  const options = {
+    endpoint: '/runtime?results_only=true&first_page=true#report',
+    fetchImpl: async () => response(body),
+  };
+  const next = await fetchRuntime({ ...options, page });
+  expect(next.plan).toBe(plan);
+  expect(next.results).toEqual(results);
+  await expect(fetchRuntime({ ...options, page: 'first' })).rejects.toMatchObject({
+    code: 'response', endpoint: '/runtime?first_page=true#report',
+  });
+  await expect(fetchRuntime({ ...options, page: { id: page.id, materializationToken } })).rejects.toMatchObject({
+    code: 'response', endpoint: `/runtime?page=Detail&materialization_token=${materializationToken}#report`,
+  });
+  await expect(fetchRuntime({ ...options, page: { id: page.id, knownPlan: plan } })).rejects.toMatchObject({
+    code: 'response', endpoint: '/runtime?page=Detail#report',
+  });
+  await expect(fetchRuntime({ ...options, page: { ...page, id: 'Other' } })).rejects.toMatchObject({ code: 'response' });
+  await expect(fetchRuntime({ ...options, page: { ...page, materializationToken: 'b'.repeat(64) } }))
+    .rejects.toMatchObject({ code: 'materialization_changed' });
+  for (const invalid of [{ ...body, results: {} }, { ...body, plan: null }, { ...body, page_id: undefined }]) {
+    await expect(fetchRuntime({ ...options, page, fetchImpl: async () => response(invalid) }))
+      .rejects.toMatchObject({ code: 'response' });
+  }
+});
+
 test('strips undeclared structured fields while retaining opaque analytical metadata', async () => {
   const query = { dimensions: ['Region'], extension: { filter: { values: [true, null, 1.5] } } };
   const metadata = { lineage: { version: 'v1' }, extensions: ['public', { owner: 'synthetic' }] };

@@ -1,0 +1,123 @@
+namespace dv.dax_parser.dax_lowering
+
+@derive(Copy, Eq)
+priv enum Part {
+    Left
+    Right
+}
+
+priv enum Plan {
+    Use { part: Part }
+    Zero
+    Blank
+    Make { kind: str, op: str, children: Vec<Plan> }
+}
+
+priv struct Operands {
+    left: Node
+    right: Node
+}
+
+@derive(Copy)
+priv struct Cost {
+    size: u64
+    height: u64
+    bytes: u64
+}
+
+priv fn operand(operands: Operands, part: Part) -> view Node {
+    match part {
+        .Left => operands.left,
+        .Right => operands.right,
+    }
+}
+
+priv fn plan_cost(plan: Plan, operands: Operands) -> Cost fails { Fail } {
+    match plan {
+        .Use(part) => {
+            let used = operand(operands, part)
+            Cost { size: used.size, height: used.height, bytes: used.bytes }
+        }
+        .Zero => Cost { size: 1, height: 1, bytes: number_node(0)?.bytes },
+        .Blank => Cost { size: 1, height: 1, bytes: blank()?.bytes },
+        .Make { kind, op, children } => {
+            let shell = node(kind, .Null, "unknown", "", "", op, [])?.bytes
+            let cost = Cost { size: 1, height: 1, bytes: shell + children.len() - 1 }
+            for child in children {
+                let part = plan_cost(child, operands)?
+                cost.size += part.size
+                cost.height = std.num.max<u64>(cost.height, part.height + 1)
+                cost.bytes += part.bytes
+            }
+            cost
+        }
+    }
+}
+
+priv fn plan_build(plan: Plan, operands: Operands) -> Node fails { Fail } {
+    match plan {
+        .Use(part) => operand(operands, part).to_owned(),
+        .Zero => number_node(0)?,
+        .Blank => blank()?,
+        .Make { kind, op, children } => {
+            let built: Vec<Node> = []
+            for child in children { built.push(plan_build(child, operands)?) }
+            node(kind, .Null, "unknown", "", "", op, move built)?
+        }
+    }
+}
+
+priv fn blank_test(part: Part) -> Plan {
+    .Make { kind: "binary", op: "eq", children: [Plan.Use(part), Plan.Blank] }
+}
+
+priv fn zero_filled(part: Part) -> Plan {
+    .Make { kind: "conditional", op: "", children: [blank_test(part), Plan.Zero, Plan.Use(part)] }
+}
+
+priv fn pair(op: str, move left: Plan, move right: Plan) -> Plan {
+    .Make { kind: "binary", op: op.clone(), children: [left, right] }
+}
+
+priv fn blank_guarded(op: str, part: Part, zero_left: bool) -> Plan {
+    let computed = if zero_left { pair(op, .Zero, .Use(part)) } else { pair(op, .Use(part), .Zero) }
+    .Make { kind: "conditional", op: "", children: [blank_test(part), Plan.Blank, computed] }
+}
+
+priv struct Planned {
+    plan: Plan
+    nullable: bool
+}
+
+priv fn planned_arithmetic(op: str, left: Class, right: Class) -> Planned {
+    let dense_left = left == Class.Const || left == Class.Dense
+    let dense_right = right == Class.Const || right == Class.Dense
+    if left == Class.Blank && dense_right { return Planned { plan: pair(op, .Zero, .Use(.Right)), nullable: false } }
+    if left == Class.Blank { return Planned { plan: blank_guarded(op, .Right, true), nullable: true } }
+    if right == Class.Blank && dense_left { return Planned { plan: pair(op, .Use(.Left), .Zero), nullable: false } }
+    if right == Class.Blank { return Planned { plan: blank_guarded(op, .Left, false), nullable: true } }
+    if dense_left { return Planned { plan: pair(op, .Use(.Left), zero_filled(.Right)), nullable: false } }
+    if dense_right { return Planned { plan: pair(op, zero_filled(.Left), .Use(.Right)), nullable: false } }
+    let filled = pair(op, .Use(.Left), zero_filled(.Right))
+    let guarded = blank_guarded(op, .Right, true)
+    Planned { plan: .Make { kind: "conditional", op: "", children: [blank_test(.Left), guarded, filled] }, nullable: true }
+}
+
+priv fn arithmetic(mut p: Parser, op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    spend(mut p.context)?
+    let dense_left = left.class == Class.Const || left.class == Class.Dense
+    let dense_right = right.class == Class.Const || right.class == Class.Dense
+    if left.class == Class.Other || right.class == Class.Other || (dense_left && dense_right) {
+        return binary(op, move left, move right)?
+    }
+    if left.class == Class.Blank && right.class == Class.Blank { return blank()? }
+    let planned = planned_arithmetic(op, left.class, right.class)
+    let operands = Operands { left, right }
+    let cost = plan_cost(planned.plan, operands)?
+    if cost.size > VISITS || cost.height > TREE_DEPTH { fail .Unsupported }
+    let room: u64 = if p.context.output < OUTPUT_BYTES { OUTPUT_BYTES - p.context.output } else { 0 }
+    if cost.bytes > room { fail .Exhausted }
+    let built = plan_build(planned.plan, operands)?
+    if planned.nullable { built.class = .Nullable }
+    built
+}

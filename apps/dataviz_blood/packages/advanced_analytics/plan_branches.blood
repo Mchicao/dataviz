@@ -1,0 +1,181 @@
+namespace dv.advanced_analytics
+
+priv struct FieldName {
+    entity: str
+    name: str
+}
+
+priv fn read_field(value: std.json.Value) -> FieldName fails { Failure } {
+    if !value.is_object() { fail failure(REQUEST) }
+    request_fields(value, ["entity", "name"])?
+    let name = request_string(value, "name")?
+    if name.is_empty() { fail failure(REQUEST) }
+    let entity = if value.get_view("entity").is_some() { request_string(value, "entity")? } else { "" }
+    FieldName { entity, name }
+}
+
+priv fn field_reference(field: FieldName) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text("field_ref"))
+    out.push("name", text(field.name))
+    out.push("entity", text(field.entity))
+    out.finish()
+}
+
+priv fn projection(field: FieldName, source: str, alias: str) -> std.json.ObjectBuilder {
+    let item = std.json.object()
+    item.push("expression", field_reference(field))
+    item.push("alias", text(alias))
+    let out = std.json.object()
+    out.push("from_datasource", text(source))
+    out.push("select", list([item.finish()]))
+    out.push("group_by", list([field_reference(field)]))
+    out
+}
+
+priv fn branch_mode(body: std.json.Value) -> str fails { Failure } {
+    let .Some(mode) = body.get_view("mode") else { return "high" }
+    mode.as_str() ?? fail failure(REQUEST)
+}
+
+priv fn read_step(step: std.json.Value) -> FieldName fails { Failure } {
+    if !step.is_object() || step.len() != 2 { fail failure(REQUEST) }
+    let field = read_field(field_or_null(step, "field"))?
+    let .Some(member) = step.get_view("value") else { fail failure(REQUEST) }
+    if is_container(member) { fail failure(REQUEST) }
+    field
+}
+
+priv fn plan_branches(body: std.json.Value) -> std.json.Value fails { Failure } {
+    request_fields(body, ["operation", "query", "value", "candidates", "path", "mode"])?
+    let query = parse_query(body)?
+    let source = text_at(query, "from_datasource")
+    let .Some(raw) = body.get_view("value") else { fail failure(REQUEST) }
+    let value = raw.as_str() ?? fail failure(QUERY)
+    let select = members_of(query, "select")
+    if select.len() != 1 || !members_of(query, "group_by").is_empty() { fail failure(QUERY) }
+    let kind = text_at(expression_of(select, value)?, "kind")
+    if kind != "agg" && kind != "measure_ref" { fail failure(QUERY) }
+    let mode = branch_mode(body)?
+    let candidates = request_array(body, "candidates")?
+    let path = request_array(body, "path")?
+    let known = mode == "high" || mode == "low"
+    if !known || candidates.len() == 0 || candidates.len() > MAX_FACTORS || path.len() > 16 { fail failure(REQUEST) }
+    let used = std.BTreeMap.new<str, ()>()
+    let filters: Vec<std.json.Value> = []
+    for i in 0..path.len() {
+        let .Some(step) = path.at_view(i) else { break }
+        let field = read_step(step)?
+        used.insert("${field.entity.len()}:${field.entity}${field.name}", ())
+        let filter = std.json.object()
+        filter.push("op", text(if field_or_null(step, "value").is_null() { "is_null" } else { "eq" }))
+        filter.push("expression", field_reference(field))
+        filters.push(filter.finish())
+    }
+    let aliases = std.BTreeMap.new<str, ()>()
+    aliases.insert(value, ())
+    let queries: Vec<std.json.Value> = []
+    for i in 0..candidates.len() {
+        let .Some(candidate) = candidates.at_view(i) else { break }
+        if !candidate.is_object() || candidate.len() != 2 { fail failure(REQUEST) }
+        let field = read_field(field_or_null(candidate, "field"))?
+        let alias = request_string(candidate, "alias")?
+        let reused = used.contains("${field.entity.len()}:${field.entity}${field.name}")
+        if reused || aliases.contains(alias) { fail failure(REQUEST) }
+        aliases.insert(alias.clone(), ())
+        queries.push(projection(field, source, alias).finish())
+    }
+    let out = std.json.object()
+    out.push("mode", text(mode))
+    out.push("queries", list(queries))
+    out.push("filters", list(filters))
+    out.finish()
+}
+
+priv fn scoped(entity: std.json.Value, source: str) -> std.json.Value {
+    if entity.as_str() == .Some(source.clone()) { text("") } else { entity.clone() }
+}
+
+priv struct Lookups {
+    fields: Vec<std.json.Value>
+    queries: Vec<std.json.Value>
+}
+
+priv fn add_field(mut out: Lookups, field: std.json.Value, entity: std.json.Value, source: str) fails { Failure } {
+    let .Some(raw) = field.get_view("name") else { fail failure(REQUEST) }
+    let name = raw.as_str() ?? fail failure(REQUEST)
+    if name.starts_with("__") { return }
+    let kind = text_at(field, "data_type")
+    let visible = entity.as_str() == .Some("") && (kind == "string" || kind == "boolean")
+    if out.queries.len() < 24 && visible {
+        let query = projection(FieldName { entity: "", name: name.clone() }, source, "member")
+        query.push("limit", whole(201))
+        let lookup = std.json.object()
+        lookup.push("index", whole(out.fields.len()))
+        lookup.push("query", query.finish())
+        out.queries.push(lookup.finish())
+    }
+    let item = std.json.object()
+    item.push("name", text(name))
+    item.push("entity", entity)
+    item.push("data_type", field_or_null(field, "data_type"))
+    item.push("synonyms", field_or_null(field, "synonyms"))
+    out.fields.push(item.finish())
+}
+
+priv fn plan_measures(model: std.json.Value, source: str) -> Vec<std.json.Value> fails { Failure } {
+    let metrics = request_array(model, "metrics")?
+    let out: Vec<std.json.Value> = []
+    for i in 0..std.num.min(metrics.len(), MAX_MEASURES) {
+        let .Some(measure) = metrics.at_view(i) else { break }
+        let item = std.json.object()
+        item.push("name", field_or_null(measure, "name"))
+        item.push("entity", scoped(field_or_null(measure, "entity"), source))
+        item.push("synonyms", field_or_null(measure, "synonyms"))
+        out.push(item.finish())
+    }
+    if out.is_empty() { fail failure("no_measures") }
+    out
+}
+
+priv fn plan_lookups(entities: Vec<std.json.Value>, source: str) -> Lookups fails { Failure } {
+    let out = Lookups { fields: [], queries: [] }
+    for entity in entities {
+        let scope = scoped(field_or_null(entity, "name"), source)
+        let fields = request_array(entity, "fields")?
+        for i in 0..fields.len() {
+            let .Some(field) = fields.at_view(i) else { break }
+            add_field(mut out, field, scope, source)?
+            if out.fields.len() == MAX_FIELDS { return out }
+        }
+    }
+    out
+}
+
+priv fn plan_catalog(body: std.json.Value, model: Option<view std.json.Value>) -> std.json.Value fails { Failure } {
+    request_fields(body, ["operation", "question", "datasource", "context"])?
+    let question = request_string(body, "question")?
+    let source = request_string(body, "datasource")?
+    if !is_valid_question(question, source) { fail failure(REQUEST) }
+    let .Some(found) = model else { fail failure("model_unavailable") }
+    let _ = request_array(found, "entities")?
+    let entities = members_of(found, "entities")
+    let known = entities.len() == 1
+    for entity in entities {
+        if is_text(entity, "name", source) { known = true }
+    }
+    if !known { fail failure("unknown_datasource") }
+    let measures = plan_measures(found, source)?
+    let lookups = plan_lookups(entities, source)?
+    let request = std.json.object()
+    request.push("operation", text("ask"))
+    request.push("question", text(question))
+    request.push("datasource", text(source))
+    request.push("measures", list(measures))
+    request.push("fields", list(lookups.fields))
+    request.push("context", field_or_null(body, "context"))
+    let out = std.json.object()
+    out.push("lookups", list(lookups.queries))
+    out.push("request", request.finish())
+    out.finish()
+}

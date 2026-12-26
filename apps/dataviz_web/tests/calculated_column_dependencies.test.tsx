@@ -70,6 +70,15 @@ test('emits one update including every changed dependent type', () => {
   expect(materialize(model, ops).entities[0].fields.slice(1).every((field) => field.data_type === 'decimal')).toBe(true);
 });
 
+test('resolves unqualified references against the owning entity before other entities', () => {
+  const { model } = fixture();
+  model.entities.push({ fields: [{ data_type: 'integer', name: 'A' }], name: 'other' });
+  const expression = { children: [{ kind: 'field_ref', name: 'A' }], kind: 'agg', name: 'sum' } as const;
+  const withMetric = (entity?: string) => ({ ...model, metrics: [{ entity, expression, name: 'Total' }] }) as unknown as typeof model;
+  expect(() => materialize(withMetric('sales'), [])).not.toThrow();
+  expect(() => materialize(withMetric(), [])).toThrow(/ambiguous field_ref "A"/);
+});
+
 test('rejects an affected imported dependent in another entity', () => {
   const { model } = fixture();
   model.entities.push({ name: 'other', fields: [{ name: 'Foreign', data_type: 'integer', expression: { kind: 'field_ref', entity: 'sales', name: 'A' } }] });

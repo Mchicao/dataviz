@@ -1,0 +1,234 @@
+namespace dv.service_authorization
+
+@derive(Copy, Eq, Ord)
+priv enum Permission {
+    Read
+    Write
+    Delete
+    Manage
+    Consume
+    Author
+    RequestPublish
+    Publish
+    Revert
+    ManageConnections
+    ManageSecurity
+    ManageRls
+}
+
+@derive(Copy, Eq)
+priv enum Scope {
+    Organization
+    Project
+    Version
+}
+
+priv struct Principal {
+    id: str
+    tenant_id: str
+}
+
+priv struct Target {
+    tenant_id: str
+    project_id: Option<str>
+    version_id: Option<str>
+}
+
+priv struct Grant {
+    tenant_id: str
+    principal_id: str
+    issuer: Option<str>
+    scope: str
+    resource_id: str
+    value: str
+}
+
+priv struct GrantQuery {
+    tenant_id: str
+    principal_id: str
+    issuer: Option<str>
+    organization_id: str
+    project_id: Option<str>
+    version_id: Option<str>
+}
+
+priv struct Granted {
+    roles: Vec<str>
+    permissions: Vec<str>
+    scope: Scope
+}
+
+priv struct Effective {
+    permissions: std.BTreeSet<Permission>
+    scope: Scope
+}
+
+pub struct InvalidRole {
+    pub message: str
+}
+
+pub struct AccessDenied {
+    pub reason: str
+    pub message: str
+}
+
+priv const ROLE_DENIED: str = "Access denied: insufficient role for this resource."
+priv const APPLY_DENIED: str = "Access denied: direct application requires the apply_authoring permission."
+
+priv fn all_permissions() -> Vec<Permission> {
+    [
+        .Read, .Write, .Delete, .Manage, .Consume, .Author, .RequestPublish, .Publish, .Revert, .ManageConnections,
+        .ManageSecurity, .ManageRls,
+    ]
+}
+
+priv fn permission_name(permission: Permission) -> str {
+    match permission {
+        .Read => "read",
+        .Write => "write",
+        .Delete => "delete",
+        .Manage => "manage",
+        .Consume => "consume",
+        .Author => "author",
+        .RequestPublish => "request_publish",
+        .Publish => "publish",
+        .Revert => "revert",
+        .ManageConnections => "manage_connections",
+        .ManageSecurity => "manage_security",
+        .ManageRls => "manage_rls",
+    }
+}
+
+priv fn parse_permission(value: str) -> Option<Permission> {
+    for permission in all_permissions() {
+        if permission_name(permission) == value { return .Some(permission) }
+    }
+    .None
+}
+
+priv fn parse_action(value: str) -> Option<Permission> {
+    if value == "read" || value == "write" || value == "delete" || value == "manage" { return .None }
+    parse_permission(value)
+}
+
+priv fn role_permissions(role: str) -> Option<Vec<Permission>> {
+    match role {
+        "viewer" => .Some([.Read, .Consume]),
+        "editor" => .Some([.Read, .Write, .Consume, .Author, .RequestPublish]),
+        "owner" => .Some(all_permissions()),
+        _ => .None,
+    }
+}
+
+priv fn scope_name(scope: Scope) -> str {
+    match scope {
+        .Organization => "organization",
+        .Project => "project",
+        .Version => "version",
+    }
+}
+
+priv fn optional_id(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    let trimmed = dv.pycompat.strip(raw)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn required_id(value: str) -> str fails { Rejected } {
+    let trimmed = dv.pycompat.strip(value)
+    if trimmed.is_empty() { fail rejected("empty_identifier") }
+    trimmed
+}
+
+priv fn effective_principal_id(principal_id: str, issuer: Option<str>) -> str {
+    let .Some(cleaned) = optional_id(issuer) else { return principal_id.clone() }
+    let prefix = "${cleaned.replace("%", "%25").replace("#", "%23")}#"
+    if principal_id.starts_with(prefix) { principal_id.clone() } else { "$prefix$principal_id" }
+}
+
+priv fn target_scope(project_id: Option<str>, version_id: Option<str>) -> Scope {
+    if version_id.is_some() { return .Version }
+    if project_id.is_some() { .Project } else { .Organization }
+}
+
+priv fn read_target(tenant_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> Target fails { Rejected } {
+    required_id(organization_id)?
+    Target {
+        tenant_id: required_id(tenant_id)?,
+        project_id: optional_id(project_id),
+        version_id: optional_id(version_id),
+    }
+}
+
+priv fn is_covered(grant: Grant, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> bool {
+    match grant.scope {
+        "organization" => grant.resource_id == organization_id,
+        "project" => project_id is .Some(id) && id == grant.resource_id,
+        "version" => version_id is .Some(id) && id == grant.resource_id,
+        _ => false,
+    }
+}
+
+priv fn evaluate_grants(query: GrantQuery, roles: Vec<Grant>, permissions: Vec<Grant>) -> Granted fails { Rejected } {
+    let tenant = required_id(query.tenant_id)?
+    let principal = effective_principal_id(required_id(query.principal_id)?, query.issuer)
+    let organization = required_id(query.organization_id)?
+    let project = optional_id(query.project_id)
+    let version = optional_id(query.version_id)
+    let granted_roles = std.BTreeSet.new<str>()
+    for grant in roles {
+        if grant.tenant_id == tenant
+            && effective_principal_id(grant.principal_id, grant.issuer) == principal
+            && is_covered(grant, organization, project, version) {
+            granted_roles.insert(grant.value.clone())
+        }
+    }
+    let granted_permissions = std.BTreeSet.new<str>()
+    for grant in permissions {
+        if grant.tenant_id == tenant
+            && effective_principal_id(grant.principal_id, grant.issuer) == principal
+            && is_covered(grant, organization, project, version) {
+            granted_permissions.insert(grant.value.clone())
+        }
+    }
+    Granted {
+        roles: granted_roles.to_vec_cloned(),
+        permissions: granted_permissions.to_vec_cloned(),
+        scope: target_scope(project, version),
+    }
+}
+
+priv fn principal_tenant(principal: Principal) -> str fails { Rejected } {
+    required_id(principal.id)?
+    required_id(principal.tenant_id)?
+}
+
+priv fn effective_permissions(principal: Principal, target: Target, roles: Vec<str>, permissions: Vec<str>) -> Effective fails { Rejected, InvalidRole } {
+    let tenant = principal_tenant(principal)?
+    let scope = target_scope(target.project_id, target.version_id)
+    let out = std.BTreeSet.new<Permission>()
+    if tenant != target.tenant_id { return Effective { permissions: out, scope } }
+    for value in permissions {
+        if parse_permission(value) is .Some(permission) { out.insert(permission) }
+    }
+    for role in roles {
+        let .Some(granted) = role_permissions(role) else { fail InvalidRole { message: "'$role' is not a valid Role" } }
+        for permission in granted { out.insert(permission) }
+    }
+    Effective { permissions: out, scope }
+}
+
+priv fn denied(reason: str, message: str) -> AccessDenied {
+    AccessDenied { reason: reason.clone(), message: message.clone() }
+}
+
+priv fn authorize(principal: Principal, target: Target, permission: Permission, roles: Vec<str>, permissions: Vec<str>) fails { Rejected, InvalidRole, AccessDenied } {
+    if principal_tenant(principal)? != target.tenant_id { fail denied("cross_tenant_denied", ROLE_DENIED) }
+    let effective = effective_permissions(principal, target, roles, permissions)?
+    if !effective.permissions.contains(permission) { fail denied("insufficient_role", ROLE_DENIED) }
+}
+
+priv fn authorize_apply_authoring(principal: Principal, target: Target, permissions: Vec<str>) fails { Rejected, AccessDenied } {
+    if principal_tenant(principal)? != target.tenant_id { fail denied("cross_tenant_denied", APPLY_DENIED) }
+    if !permissions.contains("apply_authoring") { fail denied("missing_apply_authoring", APPLY_DENIED) }
+}

@@ -1,0 +1,134 @@
+namespace dv.visual_origin_oracle
+
+priv fn parsed(input: str) -> std.json.Value {
+    std.json.Value.parse(run(input).to_str() ?? "") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn requested(xml: str) -> std.json.Value {
+    parsed("{\"protocol\":\"$PROTOCOL\",\"op\":\"extract_origin_plan\",\"xml\":${std.json.encode(xml)},\"workbook_member\":\"book.twb\"}")
+}
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split("/") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next = if index is .Some(i) { current.at_view(i) } else { current.get_view(step) }
+        let .Some(found) = next else { return .Null }
+        current = found.to_owned()
+    }
+    current
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { at(value, path).encode() }
+
+priv fn plan_of(xml: str) -> std.json.Value { at(requested(xml), "plan") }
+
+priv fn reason_of(answer: std.json.Value) -> str { at(answer, "reason").as_str() ?? "accepted" }
+
+priv fn reason(xml: str) -> str { reason_of(requested(xml)) }
+
+test "duplicate keys, unknown operations and extra keys are refused" {
+    let start = "{\"protocol\":\"$PROTOCOL\",\"op\":\"parameter_captions\",\"xml\":\"<a/>\""
+    assert reason_of(parsed("$start,\"xml\":\"<b/>\"}")) == "json_duplicate_key"
+    assert reason_of(parsed("$start,\"x\":1}")) == "bad_request_keys"
+    assert reason_of(parsed("{\"protocol\":\"$PROTOCOL\",\"op\":\"nope\"}")) == "unsupported_op"
+    assert reason_of(parsed("{\"protocol\":\"$PROTOCOL\",\"op\":1}")) == "missing_op"
+    assert reason_of(parsed("{\"protocol\":\"other\",\"op\":\"parameter_captions\",\"xml\":\"<a/>\"}")) == "protocol_mismatch"
+    assert reason_of(parsed("[[[[[[1]]]]]]")) == "json_depth_budget"
+    assert reason_of(parsed("[]")) == "bad_request"
+    let member = "{\"protocol\":\"$PROTOCOL\",\"op\":\"extract_origin_plan\",\"xml\":\"<a/>\",\"workbook_member\":\"${"m".repeat(4097)}\"}"
+    assert reason_of(parsed(member)) == "string_budget"
+}
+
+test "document types and malformed XML are refused" {
+    for xml in ["<!DOCTYPE w [<!ENTITY a \"b\">]><workbook>&a;</workbook>", "<workbook>", "<workbook>&#1;</workbook>", "<p:workbook/>", "<!DOCTYPE workbook><workbook/>", "<a b='>", "<!-- <a/>", "<![CDATA[", "<?p", "", "</a"] {
+        assert reason(xml) == "invalid_xml"
+    }
+}
+
+test "element text skips comments and stops at the first child" {
+    let out = plan_of("<workbook><worksheets><worksheet name='W'><table><rows>[d].[sum:<!--c-->Sales:qk]</rows><cols>[d].[none:<![CDATA[Re]]>gion:nk]<x/>[d].[none:Late:nk]</cols></table></worksheet></worksheets></workbook>")
+    assert shown(out, "visuals/0/data_roles") == "{\"x_axis\":\"field:Region\",\"y_axis\":\"measure:Sales\"}"
+    assert shown(out, "visuals/0/kind") == "\"bar\""
+}
+
+test "namespaced attributes do not match plain names" {
+    let out = plan_of("<workbook xmlns:p='urn:x-test'><worksheets><worksheet p:name='Hidden' name='Shown'/></worksheets></workbook>")
+    assert shown(out, "visuals/0") == "{\"name\":\"Shown\",\"kind\":\"\",\"page\":\"Shown\",\"title\":\"Shown\",\"data_roles\":{},\"geometry\":{}}"
+}
+
+priv fn nested(depth: u64) -> str {
+    let open = "<zone type-v2='layout-flow' title='a>b'><!-- <x> --><![CDATA[<y>]]><?p <z>?>"
+    "<workbook><dashboards><dashboard name='D'><zones>${open.repeat(depth)}${"<leaf/></zone>".repeat(depth)}</zones></dashboard></dashboards></workbook>"
+}
+
+test "deep nesting is bounded" {
+    assert shown(plan_of(nested(1020)), "pages/0/visuals_count") == "0"
+    assert reason(nested(1021)) == "xml_depth_budget"
+    assert reason(nested(100000)) == "xml_depth_budget"
+}
+
+priv fn zoned(attrs: str) -> str {
+    "<workbook><worksheets><worksheet name='W'/></worksheets><dashboards><dashboard name='D'><zones><zone name='W' $attrs/></zones></dashboard></dashboards></workbook>"
+}
+
+test "zone numbers follow Python floats" {
+    assert shown(plan_of(zoned("x=' 1_0 ' y='٣' w='5' h='6' z-order='' z_order='9'")), "visuals/0/geometry") == "{\"x\":10.0,\"y\":3.0,\"width\":5.0,\"height\":6.0,\"z_index\":0,\"layout_mode\":\"tiled\"}"
+    let floating = plan_of(zoned("x='0' y='0' width='5' height='6' z_order='-2.9' floating='Yes'"))
+    assert shown(floating, "visuals/0/geometry") == "{\"x\":0.0,\"y\":0.0,\"width\":5.0,\"height\":6.0,\"z_index\":-2,\"layout_mode\":\"floating\"}"
+    assert shown(plan_of(zoned("x='0' y='0' w='5' h='6' z-order='nan'")), "visuals/0/geometry") == "{}"
+    assert reason(zoned("x='0' y='0' w='0' h='6' z-order='inf'")) == "z_index_overflow"
+    assert reason(zoned("x='0' y='0' w='5' h='6' z-order='1e30'")) == "z_index_budget"
+    assert reason(zoned("x='0' y='0' w='5' h='6' z-order='9223372036854775808'")) == "z_index_budget"
+    assert shown(plan_of(zoned("x='0' y='0' w='5' h='6' z-order='-9223372036854775808'")), "visuals/0/geometry/z_index") == "-9223372036854775808"
+    assert reason(zoned("x='inf' y='0' w='5' h='6'")) == "non_finite_geometry"
+    assert reason(zoned("x='0' y='0' w='nan' h='6'")) == "non_finite_geometry"
+    let scaled = plan_of(zoned("x='50000' y='0' w='100000' h='100000'"))
+    assert shown(scaled, "visuals/0/geometry/x") == "640.0" && shown(scaled, "visuals/0/geometry/height") == "720.0"
+}
+
+test "case folding follows Python" {
+    let out = plan_of("<workbook><worksheets><worksheet name='W'><table><panes><pane><mark class='STRAßE'/></pane><pane><mark class='strasse'/></pane></panes><rows>[d].[ſum:Sales:q\u{212a}]</rows><cols>[d].[none:Region:nk]</cols></table></worksheet></worksheets></workbook>")
+    assert shown(out, "visuals/0/kind") == "\"table\""
+    assert shown(out, "visuals/0/data_roles") == "{\"x_axis\":\"field:Region\",\"y_axis\":\"field:Sales\"}"
+    assert !shown(out, "metadata/not_evaluable").contains("\"visual.kind\"")
+}
+
+test "captions keep the first position and the last value" {
+    let xml = "<workbook><column name='[P1]' caption='A' param-domain-type='list'/><column name='[P2]' caption='B' param-domain-type='list'/><column name='[P1]' caption=' C ' param-domain-type='range'/><column name='[P3]' caption='D'/></workbook>"
+    let out = parsed("{\"protocol\":\"$PROTOCOL\",\"op\":\"parameter_captions\",\"xml\":\"$xml\"}")
+    assert shown(out, "captions") == "{\"P1\":\"C\",\"P2\":\"B\"}"
+}
+
+test "serialized pills need a known prefix, a name and a suffix" {
+    assert logical_field_name("sum:a:b:qk") == "a:b"
+    assert logical_field_name(" fval:TWK: Date :oK ") == "Date"
+    assert logical_field_name("sum::qk") == "sum::qk"
+    assert logical_field_name("sum:a\nb:qk") == "sum:a\nb:qk"
+    assert logical_field_name("sun:a:qk") == "sun:a:qk"
+    assert logical_field_name("m\u{131}n:a:nk") == "a"
+    assert serialized_field("m\u{130}n:a:nk") is .Some(found) && found.prefix == "mi\u{307}n"
+    assert field_tokens("[a].[b] [c]") == ["b"]
+    assert field_tokens("[a].[] [ b ] [b] [] [[c]") == ["a", "b", "[c"]
+    assert field_tokens("[[x]].[a].[y") == ["[x", "a"]
+}
+
+test "titles show the single value of a parameter" {
+    let values = std.BTreeMap.new<str, str>()
+    values.insert("P", "ten")
+    assert rendered_title("a < [PARAMETERS].[ P ]\u{1c}> b", values) == "a ten b"
+    assert rendered_title("<<[Parameterſ].[P]>", values) == "<ten"
+    assert rendered_title("<[Parameters].[Q]> <[Parameters].[]> <[Parameters].[P] x>", values) == "<[Parameters].[Q]> <[Parameters].[]> <[Parameters].[P] x>"
+}
+
+test "repeated roles, sheets and virtual fields stay distinct" {
+    let out = plan_of("<workbook><worksheets><worksheet name='W'><table><cols>[d].[none:A:nk] [d].[none:B:nk] [d].[:Measure__Names]</cols><mark class='Bar'/></table></worksheet></worksheets><dashboards><dashboard name='D'><zones><zone name='W'/><zone name='W' id='7'/><zone name='W'/><zone type='worksheet' name='Lost' id='8'/><zone type='web' id='9'/><zone type='paramctrl' param='[Parameters].[P]'/></zones></dashboard></dashboards><stories><story/></stories></workbook>")
+    assert shown(out, "visuals/0/data_roles") == "{\"x_axis\":\"field:A\",\"x_axis_2\":\"field:B\"}"
+    assert shown(out, "visuals/1/name") == "\"D::W::7\"" && shown(out, "visuals/2/name") == "\"D::W::2\""
+    assert shown(out, "visuals/3/data_roles") == "{\"filter_target\":\"parameter:P\"}"
+    assert shown(out, "pages") == "[{\"name\":\"D\",\"page_id\":\"D\",\"visuals_count\":4}]"
+    let issues = shown(out, "metadata/not_evaluable")
+    assert issues.contains("rol x_axis omitido: el campo virtual Tableau ':Measure__Names' no tiene una referencia neutral exacta")
+    assert issues.contains("la zona referencia una worksheet no declarada: Lost") && issues.contains("zona Tableau 'web' sin")
+    assert issues.contains("\"scope\":\"story\"")
+}

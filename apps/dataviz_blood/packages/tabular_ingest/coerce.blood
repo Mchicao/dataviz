@@ -1,0 +1,188 @@
+namespace dv.tabular_ingest
+
+priv fn trim_blanks(content: str) -> str {
+    let start: u64 = 0
+    let end = content.len()
+    while start < end && (content.byte(start) == ' ' || content.byte(start) == '\t') { start += 1 }
+    while end > start && (content.byte(end - 1) == ' ' || content.byte(end - 1) == '\t') { end -= 1 }
+    content[start..end].clone()
+}
+
+priv fn all_digits(content: str) -> bool {
+    for i in 0..content.len() {
+        if !std.text.is_ascii_digit(content.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn strip_zeros(content: str) -> str {
+    let start: u64 = 0
+    while start < content.len() && content.byte(start) == '0' { start += 1 }
+    content[start..].clone()
+}
+
+priv fn strip_end_zeros(content: str) -> str {
+    let end = content.len()
+    while end > 0 && content.byte(end - 1) == '0' { end -= 1 }
+    content[..end].clone()
+}
+
+priv fn parse_int64(raw: str) -> Option<i64> {
+    let trimmed = trim_blanks(raw)
+    let digits = if trimmed.starts_with("-") { trimmed[1..] } else { trimmed[..] }
+    if digits.is_empty() || !all_digits(digits) { return .None }
+    try std.num.parse_i64(trimmed)
+}
+
+priv fn month_days(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+priv fn digits_value(content: str) -> Option<u64> {
+    if !all_digits(content) { return .None }
+    try std.num.parse_u64(content)
+}
+
+priv fn parse_date(raw: str) -> Option<str> {
+    let trimmed = trim_blanks(raw)
+    if trimmed.len() != 10 || trimmed.byte(4) != '-' || trimmed.byte(7) != '-' { return .None }
+    for i in 0..10u64 {
+        if i != 4 && i != 7 && !std.text.is_ascii_digit(trimmed.byte(i)) { return .None }
+    }
+    let year = digits_value(trimmed[0..4])?
+    let month = digits_value(trimmed[5..7])?
+    let day = digits_value(trimmed[8..10])?
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > month_days(year, month) { return .None }
+    .Some(trimmed)
+}
+
+priv fn parse_exponent(raw: str) -> Option<i64> {
+    let negative = raw.starts_with("-")
+    let digits = if negative || raw.starts_with("+") { raw[1..] } else { raw[..] }
+    if digits.is_empty() || !all_digits(digits) { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64("0${strip_zeros(digits)}")
+    let magnitude = parsed ?? 2147483648
+    if magnitude > 2147483647 { return .None }
+    .Some(if negative { 0 - magnitude } else { magnitude })
+}
+
+priv fn parse_decimal(raw: str, precision: u64, scale: u64) -> Option<str> {
+    let trimmed = trim_blanks(raw)
+    let negative = trimmed.starts_with("-")
+    let body = if negative || trimmed.starts_with("+") { trimmed[1..] } else { trimmed[..] }
+    let marker = std.num.min(body.find("e") ?? body.len(), body.find("E") ?? body.len())
+    let mantissa = body[..marker]
+    let point = mantissa.find(".") ?? mantissa.len()
+    let whole = mantissa[..point]
+    let part = if point < mantissa.len() { mantissa[point + 1..] } else { mantissa[point..] }
+    if (whole.is_empty() && part.is_empty()) || !all_digits(whole) || !all_digits(part) { return .None }
+    let exponent: i64 = if marker < body.len() { parse_exponent(body[marker + 1..])? } else { 0 }
+    let fraction = strip_end_zeros(part)
+    let digits = strip_zeros("$whole$fraction")
+    if digits.is_empty() { return .Some(if scale == 0 { "0" } else { "0.${"0".repeat(scale)}" }) }
+    let significant = strip_end_zeros(digits)
+    let power = exponent - fraction.len().to_i64() + (digits.len() - significant.len()).to_i64()
+    let shift = power + scale.to_i64()
+    if shift < 0 || significant.len().to_i64() + shift > precision.to_i64() { return .None }
+    let unscaled = "$significant${"0".repeat(shift.to_u64())}"
+    let sign = if negative { "-" } else { "" }
+    if scale == 0 { return .Some("$sign$unscaled") }
+    if unscaled.len() <= scale { unscaled = "${"0".repeat(scale + 1 - unscaled.len())}$unscaled" }
+    let split = unscaled.len() - scale
+    .Some("$sign${unscaled[..split]}.${unscaled[split..]}")
+}
+
+priv fn typed(kind: str, content: str) -> str { "{\"type\":\"$kind\",\"value\":\"$content\"}" }
+
+priv fn nullability(field: Field) -> IngestError {
+    invalid("csv_nullability_error", "Non-nullable field ${dv.json.debug_quoted(field.name)}")
+}
+
+priv fn convert(field: Field, content: str) -> Option<str> {
+    match field.kind {
+        "int64" => .Some("${parse_int64(content)?}"),
+        "decimal" => parse_decimal(content, field.precision, field.scale),
+        "boolean" => if content == "true" || content == "false" { .Some(content.clone()) } else { .None },
+        "date" => parse_date(content),
+        _ => .None,
+    }
+}
+
+priv fn estimate(field: Field, content: str) -> u64 {
+    match field.kind {
+        "int64" => 48,
+        "decimal" => 30 + content.len(),
+        "boolean" => 24 + content.len(),
+        "date" => 37,
+        _ => 28 + content.len(),
+    }
+}
+
+priv fn push_cell(mut out: str, field: Field, cell: Cell) -> u64 fails { IngestError } {
+    if !cell.quoted && cell.text.is_empty() {
+        if !field.nullable { fail nullability(field) }
+        out.push("null")
+        return 4
+    }
+    if field.kind == "string" {
+        out.push("{\"type\":\"string\",\"value\":${quoted(cell.text)}}")
+        return estimate(field, cell.text)
+    }
+    let .Some(content) = convert(field, cell.text) else { fail coercion() }
+    out.push(if field.kind == "boolean" { "{\"type\":\"boolean\",\"value\":$content}" } else { typed(field.kind, content) })
+    estimate(field, content)
+}
+
+priv struct Rows {
+    json: str
+    count: u64
+}
+
+priv fn check_header(cells: Vec<Cell>, fields: Vec<Field>) fails { IngestError } {
+    let matches = cells.len() == fields.len()
+    for i in 0..fields.len() {
+        if matches && cells[i].text != fields[i].name { matches = false }
+    }
+    if !matches {
+        fail invalid("csv_schema_mismatch", "CSV columns must exactly match the managed source schema and order.")
+    }
+}
+
+priv fn push_row(mut out: str, fields: Vec<Field>, cells: Vec<Cell>, blank: bool) -> u64 fails { IngestError } {
+    if !blank && cells.len() != fields.len() { fail malformed_csv() }
+    let total: u64 = 0
+    for i in 0..fields.len() {
+        out.push(if i > 0 { "," } else { "[" })
+        total += push_cell(mut out, fields[i], if blank { cells[0] } else { cells[i] })? + 1
+    }
+    out.push("]")
+    total
+}
+
+pub fn read_csv(body: [u8], fields: Vec<Field>, limits: Limits) -> Rows fails { IngestError } {
+    if body.len() == 0 { fail invalid("csv_empty", "CSV is empty.") }
+    let deadline = start_deadline(limits.deadline_ms)
+    let data = prepare_body(body, limits)?
+    let at: u64 = 0
+    let cells: Vec<Cell> = []
+    let .Some(header) = next_record(data, mut at, limits, mut cells)? else { fail malformed_csv() }
+    if !header.newline { fail malformed_csv() }
+    check_header(cells, fields)?
+    let rows = Rows { json: "[", count: 0 }
+    let estimated: u64 = 256
+    while next_record(data, mut at, limits, mut cells)? is .Some(record) {
+        if rows.count >= limits.max_rows { fail budget("row_budget", "CSV exceeds the import row or time budget.") }
+        if rows.count > 0 { rows.json.push(",") }
+        estimated += push_row(mut rows.json, fields, cells, is_blank_record(data, record, cells))?
+        if estimated > limits.max_output_bytes { fail budget("output_budget", "CSV output exceeds the output byte budget.") }
+        rows.count += 1
+        if rows.count % DEADLINE_ROWS == 0 { check_deadline(deadline, "CSV")? }
+    }
+    check_deadline(deadline, "CSV")?
+    rows.json.push("]")
+    rows
+}

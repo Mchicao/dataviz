@@ -1,0 +1,222 @@
+namespace dv.store
+
+priv const LOCK_NAME: str = "dataviz_schema_migrations"
+priv const MAX_MIGRATION_BYTES: u64 = 4194304
+priv const HASH_COLUMN_SQL: str = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='schema_migrations' AND column_name='sha256')"
+
+pub struct Migration {
+    pub version: i64
+    pub source: str
+    pub sha256: str
+    pub legacy: Vec<str>
+}
+
+pub fn normalized(source: str) -> str {
+    std.text.replace(std.text.replace(source, "\r\n", "\n"), "\r", "\n")
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let out = ""
+    for byte in digest { out.push(std.text.fmt_hex_u64(byte.to_u64(), 2)) }
+    out
+}
+
+pub fn migration(version: i64, source: str, compatibility: std.json.Value) -> Migration {
+    let text = normalized(source)
+    let sha256 = sha256_hex(text)
+    let legacy: Vec<str> = []
+    if compatibility.get_view(std.text.show(version)) is .Some(known) {
+        let reviewed = match known.get_view("source_sha256") {
+            .Some(value) => value.as_str() ?? ""
+            .None => ""
+        }
+        if reviewed == sha256 && known.get_view("legacy_sha256") is .Some(items) {
+            for index in 0..items.len() {
+                if items.at_view(index) is .Some(item) && item.as_str() is .Some(digest) { legacy.push(digest) }
+            }
+        }
+    }
+    Migration { version, source: text, sha256, legacy }
+}
+
+pub fn Migration.accepts(known: Migration, digest: str) -> bool {
+    if digest == known.sha256 { return true }
+    for legacy in known.legacy {
+        if legacy == digest { return true }
+    }
+    false
+}
+
+pub fn embedded_migrations() -> Vec<Migration> fails { dv.service_core.ServiceError } {
+    let compatibility = std.json.Value.parse(compatibility_source()) catch {
+        _ => fail dv.service_core.ServiceError.internal("source_compatibility.json is invalid")
+    }
+    [migration(version, source, compatibility) for (version, source) in embedded_sources()]
+}
+
+pub fn migration_names(directory: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(directory)? {
+        if entry.name.len() > 9 && entry.name.ends_with(".sql") && entry.name.byte(4) == '_' && !entry.name.starts_with("rollback_") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+pub fn load_migrations(directory: str) -> Vec<Migration> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    try {
+        let compatibility = std.json.Value.parse(std.sys.Fs.read_regular_bounded("$directory/source_compatibility.json", MAX_MIGRATION_BYTES)?.to_str()?)?
+        let out: Vec<Migration> = []
+        for name in migration_names(directory)? {
+            let version = std.num.parse_u64(name[0..4])?.cast_signed()
+            let source = std.sys.Fs.read_regular_bounded("$directory/$name", MAX_MIGRATION_BYTES)?.to_str()?
+            out.push(migration(version, source, compatibility))
+        }
+        out
+    } catch {
+        _ => fail dv.service_core.ServiceError.internal("migrations could not be read")
+    }
+}
+
+priv struct Applied {
+    version: i64
+    sha256: Option<str>
+}
+
+priv fn refused(e: pg.Error) -> dv.service_core.ServiceError {
+    match e {
+        .Server(server) => dv.service_core.ServiceError.internal("postgres ${server.code}")
+        _ => dv.service_core.ServiceError.internal("postgres transport")
+    }
+}
+
+priv fn cells(mut connection: pg.Conn, statement: str) -> Vec<Vec<Option<str>>> needs { std.sys.Net, std.sys.Poll } fails { dv.service_core.ServiceError } {
+    try {
+        let result = connection.query(statement, [], 0, .None)?
+        let rows: Vec<Vec<Option<str>>> = []
+        for row in result.rows {
+            let out: Vec<Option<str>> = []
+            for cell in row {
+                out.push(match cell {
+                    .Some(raw) => .Some(std.text.from_utf8_lossy(raw))
+                    .None => .None
+                })
+            }
+            rows.push(out)
+        }
+        rows
+    } catch { e => fail refused(e) }
+}
+
+priv fn holds(mut connection: pg.Conn, statement: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { dv.service_core.ServiceError } {
+    let rows = cells(mut connection, statement)?
+    rows.len() == 1 && rows[0].len() == 1 && rows[0][0] == .Some("t")
+}
+
+priv fn recorded(mut connection: pg.Conn, with_hash: bool) -> Vec<Applied> needs { std.sys.Net, std.sys.Poll } fails { dv.service_core.ServiceError } {
+    let hash = if with_hash { "sha256" } else { "NULL::text" }
+    let out: Vec<Applied> = []
+    for row in cells(mut connection, "SELECT version::bigint::text, $hash FROM schema_migrations ORDER BY version::bigint")? {
+        let number = row[0].clone() ?? ""
+        let version = try { std.num.parse_i64(number)? } catch {
+            _ => fail dv.service_core.ServiceError.internal("migration version is invalid")
+        }
+        out.push(Applied { version, sha256: row[1].clone() })
+    }
+    out
+}
+
+priv fn padded(version: i64) -> str {
+    let out = ""
+    out.push_pad_start(std.text.show(version), 4, std.text.Char(48))
+    out
+}
+
+priv fn drift(version: i64) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.internal("migration ${padded(version)} checksum drift detected")
+}
+
+priv fn known_as(migrations: [Migration], version: i64) -> Option<u64> {
+    for index in 0..migrations.len() {
+        if migrations[index].version == version { return .Some(index) }
+    }
+    .None
+}
+
+priv fn run_migrations(mut connection: pg.Conn, migrations: [Migration]) needs { std.sys.Net, std.sys.Poll } fails { dv.service_core.ServiceError } {
+    let applied: Vec<Applied> = []
+    if holds(mut connection, "SELECT to_regclass('public.schema_migrations') IS NOT NULL")? {
+        let hashed = holds(mut connection, HASH_COLUMN_SQL)?
+        applied = recorded(mut connection, hashed)?
+        if hashed { verify_applied(applied, migrations)? }
+    }
+    for next in migrations {
+        let done = false
+        for entry in applied {
+            if entry.version == next.version { done = true }
+        }
+        if done { continue }
+        let _ = try { connection.simple_query(next.source)? } catch { e => fail refused(e) }
+        if !holds(mut connection, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version::bigint=${next.version})")? {
+            fail dv.service_core.ServiceError.internal("migration ${padded(next.version)} did not record completion")
+        }
+    }
+    if !holds(mut connection, HASH_COLUMN_SQL)? {
+        fail dv.service_core.ServiceError.internal("schema_migrations.sha256 is required after migration 0012")
+    }
+    for next in migrations {
+        let _ = try {
+            connection.exec(
+                "UPDATE schema_migrations SET sha256=$$1 WHERE version::bigint=$$2 AND sha256 IS NULL",
+                [pg.Param.text(next.sha256), pg.Param.text(std.text.show(next.version))], 0, .None,
+            )?
+        } catch { e => fail refused(e) }
+    }
+    let final = recorded(mut connection, true)?
+    verify_complete(final, migrations)?
+}
+
+priv fn verify_applied(applied: [Applied], migrations: [Migration]) fails { dv.service_core.ServiceError } {
+    for entry in applied {
+        let .Some(index) = known_as(migrations, entry.version) else {
+            fail dv.service_core.ServiceError.internal("database contains unknown migration ${padded(entry.version)}")
+        }
+        if entry.sha256 is .Some(digest) && !migrations[index].accepts(digest) { fail drift(entry.version) }
+    }
+}
+
+priv fn verify_complete(applied: [Applied], migrations: [Migration]) fails { dv.service_core.ServiceError } {
+    for next in migrations {
+        let held: Option<Applied> = .None
+        for entry in applied {
+            if entry.version == next.version { held = .Some(entry.clone()) }
+        }
+        let .Some(found) = held else { fail dv.service_core.ServiceError.internal("migration ${padded(next.version)} is missing after migration run") }
+        if !(found.sha256 is .Some(digest) && next.accepts(digest)) { fail drift(next.version) }
+    }
+    if applied.len() != migrations.len() {
+        fail dv.service_core.ServiceError.internal("database migration set does not match the application manifest")
+    }
+}
+
+pub fn migrate(config: pg.Config, migrations: [Migration]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    provide { std.Log.Null } { migrate_logged(config, migrations)? }
+}
+
+pub fn migrate_logged(config: pg.Config, migrations: [Migration]) needs { std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let connection = try { pg.connect(config)? } catch { e => fail refused(e) }
+    defer pg.Conn.close(move connection)
+    let _ = try { connection.exec("SELECT pg_advisory_lock(hashtext($$1::text))", [pg.Param.text(LOCK_NAME)], 0, .None)? } catch {
+        e => {
+            if connection.is_closed() { std.Log.warn("dedicated_postgres_connection_closed") }
+            fail refused(e)
+        }
+    }
+    let outcome = try run_migrations(mut connection, migrations)
+    if (try connection.exec("SELECT pg_advisory_unlock(hashtext($$1::text))", [pg.Param.text(LOCK_NAME)], 0, .None)).is_err() { std.Log.warn("migration_unlock_failed") }
+    if connection.is_closed() { std.Log.warn("dedicated_postgres_connection_closed") }
+    if outcome is .Err(problem) { fail problem }
+}

@@ -1,0 +1,291 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_LINE_BYTES: u64 = 16777216
+
+priv const READ_BYTES: u64 = 65536
+priv const WORKERS: u64 = 16
+priv const DRAIN_NS: u64 = 5000000000
+priv const DRAIN_SLICE_NS: i64 = 5000000
+priv const CANCEL_SLICE_NS: u64 = 10000000
+priv const PARSE_ERROR: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+
+pub struct StdioLabels {
+    pub transport: str
+    pub runtime: str
+    pub answers_damaged: bool = true
+}
+
+pub enum Framed {
+    Line { bytes: Vec<u8> }
+    Broken
+}
+
+pub struct LineFramer {
+    line: Vec<u8>
+    discarding: bool
+    skips_mark: bool
+}
+
+pub fn LineFramer.new() -> LineFramer { LineFramer { line: [], discarding: false, skips_mark: false } }
+
+pub fn LineFramer.lenient() -> LineFramer { LineFramer { line: [], discarding: false, skips_mark: true } }
+
+priv fn without_mark(line: [u8]) -> Vec<u8> {
+    let marked = line.len() >= 3 && line[0] == 0xef && line[1] == 0xbb && line[2] == 0xbf
+    let start: u64 = if marked { 3 } else { 0 }
+    std.slice.to_vec(line[start..])
+}
+
+priv fn is_blank_line(line: [u8]) -> bool {
+    for b in line {
+        if !(b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c) { return false }
+    }
+    true
+}
+
+priv fn is_json_line(line: [u8]) -> bool {
+    (try std.text.from_utf8_slice(line)).is_ok() && (try scan_json(line, false)).is_ok()
+}
+
+priv fn LineFramer.finish_line(mut framer: LineFramer, mut out: Vec<Framed>) {
+    if !framer.discarding {
+        if !framer.line.is_empty() && framer.line[framer.line.len() - 1] == '\r' { let _ = try framer.line.pop() }
+        if framer.skips_mark && framer.line.len() <= MAX_LINE_BYTES { framer.line = without_mark(framer.line.view_of()) }
+        if framer.line.len() > MAX_LINE_BYTES {
+            out.push(.Broken)
+        } else if !is_blank_line(framer.line) {
+            out.push(if is_json_line(framer.line) { .Line { bytes: framer.line.clone() } } else { .Broken })
+        }
+    }
+    framer.line = []
+    framer.discarding = false
+}
+
+pub fn LineFramer.feed(mut framer: LineFramer, chunk: [u8]) -> Vec<Framed> {
+    let out: Vec<Framed> = []
+    let start: u64 = 0
+    while start < chunk.len() {
+        let end = std.bytes.find(chunk, start, chunk.len(), b"\n")
+        if !framer.discarding {
+            if framer.line.len() + end - start > MAX_LINE_BYTES + 1 {
+                framer.discarding = true
+                framer.line = []
+                out.push(.Broken)
+            } else {
+                for i in start..end { framer.line.push(chunk[i]) }
+            }
+        }
+        if end >= chunk.len() { return out }
+        framer.finish_line(mut out)
+        start = end + 1
+    }
+    out
+}
+
+pub struct Board {
+    waiting: std.BTreeMap<str, bool>
+    running: u64
+}
+
+pub fn Board.new() -> Board { Board { waiting: std.BTreeMap.new<str, bool>(), running: 0 } }
+
+pub fn Board.open(mut board: Board, id: std.json.Value) {
+    board.waiting.insert(id.encode(), true)
+    board.running += 1
+}
+
+pub fn Board.cancel(mut board: Board, id: std.json.Value) { let _ = board.waiting.remove(id.encode()) }
+
+pub fn Board.expects(board: Board, id: std.json.Value) -> bool { board.waiting.contains(id.encode()) }
+
+pub fn Board.close(mut board: Board, id: std.json.Value) -> bool { board.waiting.remove(id.encode()).is_some() }
+
+priv struct Job {
+    session: Session
+    request: RpcRequest
+}
+
+pub enum TalkStep {
+    Reply { frame: str }
+    Spawn { session: Session, request: RpcRequest }
+    Cancel { id: std.json.Value }
+    Quiet
+    Refuse { message: str }
+}
+
+pub struct Conversation {
+    session: Session
+    ready: bool
+}
+
+pub fn Conversation.new() -> Conversation {
+    Conversation { session: Session { peer_version: .None, metadata_required: false, token: .None }, ready: false }
+}
+
+priv fn Session.snapshot(session: Session) -> Session {
+    Session { peer_version: session.peer_version.clone(), metadata_required: session.metadata_required, token: session.token.clone() }
+}
+
+priv fn Conversation.open_session(mut talk: Conversation, host: McpHost, request: RpcRequest) -> TalkStep
+    needs { Backend, std.tasks.Tasks } {
+    if request.method == "ping" { return .Reply { frame: result_frame(request.id, Record.new().finish()) } }
+    let typed = is_typed_request(request)
+    if typed && request.method == "initialize" {
+        let frame = host.answer(talk.session, request)
+        talk.session.peer_version = .Some(negotiate_version(text_member(request.params, "protocolVersion") ?? ""))
+        talk.ready = true
+        return .Reply { frame }
+    }
+    let missing = missing_metadata(request)
+    if !missing.is_empty() { return .Reply { frame: fault_frame(.Some(request.id.clone()), missing_metadata_fault(missing)) } }
+    if typed && request.method == "server/discover" { return .Reply { frame: host.answer(talk.session, request) } }
+    let version = meta_version(request) ?? ""
+    if !is_known_version(version) {
+        return .Reply { frame: fault_frame(.Some(request.id.clone()), unsupported_version_fault(version)) }
+    }
+    talk.session.metadata_required = true
+    talk.ready = true
+    .Spawn { session: talk.session.snapshot(), request: request.clone() }
+}
+
+priv fn Conversation.route(mut talk: Conversation, host: McpHost, request: RpcRequest) -> TalkStep
+    needs { Backend, std.tasks.Tasks } {
+    if !talk.ready { return talk.open_session(host, request) }
+    if request.method == "initialize" && is_typed_request(request) {
+        let frame = host.answer(talk.session, request)
+        talk.session.peer_version = text_member(request.params, "protocolVersion")
+        return .Reply { frame }
+    }
+    .Spawn { session: talk.session.snapshot(), request: request.clone() }
+}
+
+pub fn Conversation.accept(mut talk: Conversation, host: McpHost, line: [u8]) -> TalkStep
+    needs { Backend, std.tasks.Tasks } {
+    match decode_message(line) {
+        .Skipped => .Quiet,
+        .Invalid => .Reply { frame: fault_frame(.None, rpc_fault(-32600, "Invalid request")) },
+        .Message { message } => {
+            if message is .Request { request } { return talk.route(host, request) }
+            if !talk.ready {
+                return .Refuse { message: "expect initialized request, but received: Some(${debug_incoming(message)})" }
+            }
+            if message is .Notification { method, params } {
+                if method == "notifications/cancelled" {
+                    if cancelled_id(params) is .Some(id) { return .Cancel { id } }
+                }
+            }
+            .Quiet
+        }
+    }
+}
+
+priv fn emit(output: std.sync.Mutex<u64>, frame: str) needs { std.sys.Stdio } {
+    output.with({ mut written: u64 =>
+        if (try std.sys.Stdio.write_out(std.bytes.of_str("$frame\n"))).is_ok() { written += 1 }
+    })
+}
+
+priv fn is_wanted(board: std.sync.Mutex<Board>, id: std.json.Value) -> bool {
+    let wanted = false
+    board.with({ mut held: Board => wanted = held.expects(id) })
+    wanted
+}
+
+priv fn run_call(host: McpHost, job: Job, board: std.sync.Mutex<Board>) -> Option<str> needs { Backend, std.tasks.Tasks } {
+    if !is_wanted(board, job.request.id) { return .None }
+    let done = std.sync.WaitFlag.new()
+    let frame: Option<str> = scope {
+        let task = fork {
+            let found = host.answer(job.session, job.request)
+            done.notify_all()
+            found
+        }
+        let finished = loop {
+            if done.wait_cancel(.Some(CANCEL_SLICE_NS)) { break true }
+            if std.tasks.scope_cancelled() || !is_wanted(board, job.request.id) { break false }
+        }
+        if finished { .Some(task.join_ok()) } else {
+            task.cancel()
+            .None
+        }
+    }
+    done.close()
+    frame
+}
+
+priv fn answer_jobs(host: McpHost, jobs: std.sync.Channel<Job>, board: std.sync.Mutex<Board>, output: std.sync.Mutex<u64>)
+    needs { Backend, std.sys.Stdio, std.tasks.Tasks } {
+    loop {
+        let .Ok(job) = try jobs.recv() else { return () }
+        if run_call(host, job, board) is .Some(frame) {
+            let wanted = false
+            board.with({ mut held: Board => wanted = held.close(job.request.id) })
+            if wanted { emit(output, frame) }
+        }
+        board.with({ mut held: Board => held.running -= 1 })
+    }
+}
+
+priv fn read_lines(host: McpHost, jobs: std.sync.Channel<Job>, board: std.sync.Mutex<Board>, output: std.sync.Mutex<u64>, answers_damaged: bool)
+    needs { Backend, std.sys.Stdio, std.tasks.Tasks } fails { Rejected } {
+    let talk = Conversation.new()
+    let framer = if answers_damaged { LineFramer.new() } else { LineFramer.lenient() }
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in_max(mut chunk, READ_BYTES) catch { problem => fail reject("$problem") }
+        if count == 0 { return () }
+        for framed in framer.feed(chunk.view_of()) {
+            let .Line { bytes } = framed else {
+                if answers_damaged { emit(output, PARSE_ERROR) }
+                continue
+            }
+            match talk.accept(host, bytes) {
+                .Reply { frame } => emit(output, frame),
+                .Spawn { session, request } => {
+                    board.with({ mut held: Board => held.open(request.id) })
+                    let _ = jobs.send(Job { session, request })
+                }
+                .Cancel { id } => board.with({ mut held: Board => held.cancel(id) }),
+                .Refuse { message } => fail reject(message),
+                .Quiet => {}
+            }
+        }
+    }
+}
+
+priv fn drain_board(board: std.sync.Mutex<Board>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + DRAIN_NS
+    loop {
+        let running: u64 = 0
+        board.with({ mut held: Board => running = held.running })
+        if running == 0 { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: DRAIN_SLICE_NS })
+    }
+}
+
+pub fn serve_stdio(host: McpHost, labels: StdioLabels) -> u8
+    needs { Backend, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let output = std.sync.Mutex.new<u64>(0)
+    let board = std.sync.Mutex.new<Board>(Board.new())
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let code: u8 = 0
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { workers.push_linear(fork { answer_jobs(host, jobs, board, output) }) }
+        let outcome: Result<(), Rejected> = try read_lines(host, jobs, board, output, labels.answers_damaged)
+        if outcome is .Err(problem) {
+            if !labels.transport.is_empty() { std.sys.Stdio.eprintln("${labels.transport}: ${problem.reason}") }
+            code = 1
+        }
+        let drained = drain_board(board)
+        jobs.close()
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) {
+            move task => if drained { task.join_ok() } else { task.cancel() }
+        }
+    }
+    jobs.release()
+    let _ = output.into_inner()
+    let _ = board.into_inner()
+    code
+}

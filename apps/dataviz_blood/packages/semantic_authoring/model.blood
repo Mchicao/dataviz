@@ -1,0 +1,239 @@
+namespace dv.semantic_authoring
+
+pub const MODEL_SCHEMA_VERSION: str = "2.0.0"
+
+pub struct SemanticModel {
+    pub name: str
+    pub description: str
+    pub sections: Vec<Vec<std.json.Value>>
+}
+
+priv struct ReferenceScope {
+    entity_fields: std.BTreeMap<str, std.BTreeMap<str, ()>>
+    all_fields: std.BTreeMap<str, ()>
+    measures: std.BTreeMap<str, ()>
+    parameters: std.BTreeMap<str, Option<std.json.Value>>
+}
+
+pub fn SemanticModel.parse(raw: std.json.Value) -> SemanticModel fails { Invalid } {
+    require_object(raw, "semantic model")?
+    check_keys(raw, [
+        "schema_version", "name", "description", "entities", "relationships", "metrics", "parameters", "filters",
+        "rls_intents",
+    ], "semantic model")?
+    if text(raw, "schema_version") != MODEL_SCHEMA_VERSION {
+        let received = py_repr(member(raw, "schema_version"))
+        fail invalid("schema_version incompatible: expected ${py_str(MODEL_SCHEMA_VERSION)}, received $received")
+    }
+    let name = required_str(raw, "name", "semantic model")?
+    let description = optional_str(raw, "description", "semantic model")?
+    let sections: Vec<Vec<std.json.Value>> = [[], [], [], [], [], []]
+    let order: Vec<Target> = [.Entity, .Relationship, .Metric, .Parameter, .Filter, .RlsIntent]
+    for target in order {
+        let .Some(found) = raw.get_view(target.section()) else { continue }
+        let .List { items } = found else { fail invalid("semantic model ${target.section()} must be a list") }
+        let parsed: Vec<std.json.Value> = []
+        for i in 0..items.len() { parsed.push(target.parse_item(items.get(i))?) }
+        sections[target.index()] = parsed
+    }
+    let model = SemanticModel { name, description, sections }
+    model.validate()?
+    model
+}
+
+pub fn SemanticModel.section(model: SemanticModel, target: Target) -> [std.json.Value] from { model } {
+    model.sections[target.index()].view_of()
+}
+
+pub fn SemanticModel.to_value(model: SemanticModel) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", string(MODEL_SCHEMA_VERSION))
+    out.put("name", string(model.name))
+    let order: Vec<Target> = [.Entity, .Relationship, .Metric, .Parameter, .Filter, .RlsIntent]
+    for target in order { out.put(target.section(), list_value(model.sections[target.index()].clone())) }
+    out.put("description", string(model.description))
+    out.finish()
+}
+
+pub fn SemanticModel.validate(model: SemanticModel) fails { Invalid } {
+    if model.name == "" { fail invalid("SemanticModel.name is required") }
+    for target in Target.all() {
+        let seen = std.BTreeMap.new<str, ()>()
+        for item in model.section(target) {
+            let name = text(item, "name")
+            if seen.contains(name) { fail invalid("duplicate ${target.label()} name: ${py_str(name)}") }
+            seen.insert(name.to_owned(), ())
+        }
+    }
+    let scope = reference_scope(model)
+    for relationship in model.section(.Relationship) { check_relationship(model, scope, relationship)? }
+    for rls in model.section(.RlsIntent) {
+        let entity = text(rls, "entity")
+        if !scope.entity_fields.contains(entity) {
+            fail invalid("rls_intent ${py_str(text(rls, "name"))}: unknown entity ${py_str(entity)}")
+        }
+    }
+    check_expression_references(model, scope)?
+}
+
+priv fn check_relationship(model: SemanticModel, scope: ReferenceScope, relationship: std.json.Value) fails { Invalid } {
+    let name = py_str(text(relationship, "name"))
+    let sides: Vec<str> = ["from", "to"]
+    for side in sides {
+        let entity = text(relationship, "${side}_entity")
+        if !scope.entity_fields.contains(entity) {
+            fail invalid("relationship $name: unknown ${side}_entity ${py_str(entity)}")
+        }
+    }
+    for side in sides {
+        let entity = text(relationship, "${side}_entity")
+        let .Some(known) = scope.entity_fields.get_view(entity) else { continue }
+        if known.is_empty() { continue }
+        for field in string_list(relationship, "${side}_fields", "relationship")? {
+            if !known.contains(field) {
+                fail invalid("relationship $name: unknown ${side}_field $entity.$field")
+            }
+        }
+    }
+    if text(relationship, "join_key_mode") != "date_part" { return }
+    for side in sides {
+        let entity = text(relationship, "${side}_entity")
+        let fields = string_list(relationship, "${side}_fields", "relationship")?
+        let field = fields.get_cloned(0) ?? ""
+        if !is_physical_temporal(model, entity, field) {
+            fail invalid("relationship $name: date_part requires physical date or datetime endpoints, got $entity.$field")
+        }
+    }
+}
+
+priv fn is_physical_temporal(model: SemanticModel, entity: str, field: str) -> bool {
+    for candidate in model.section(.Entity) {
+        if text(candidate, "name") != entity { continue }
+        let .Some(.List { items }) = candidate.get_view("fields") else { return false }
+        for i in 0..items.len() {
+            let found = items.get(i)
+            if text(found, "name") != field { continue }
+            let kind = text(found, "data_type")
+            return present(found, "expression").is_none() && (kind == "date" || kind == "datetime")
+        }
+        return false
+    }
+    false
+}
+
+priv fn reference_scope(model: SemanticModel) -> ReferenceScope {
+    let entity_fields = std.BTreeMap.new<str, std.BTreeMap<str, ()>>()
+    let all_fields = std.BTreeMap.new<str, ()>()
+    for entity in model.section(.Entity) {
+        let fields = std.BTreeMap.new<str, ()>()
+        if entity.get_view("fields") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let name = text(items.get(i), "name")
+                fields.insert(name.to_owned(), ())
+                all_fields.insert(name.to_owned(), ())
+            }
+        }
+        entity_fields.insert(text(entity, "name").to_owned(), fields)
+    }
+    let measures = std.BTreeMap.new<str, ()>()
+    for metric in model.section(.Metric) { measures.insert(text(metric, "name").to_owned(), ()) }
+    let parameters = std.BTreeMap.new<str, Option<std.json.Value>>()
+    for parameter in model.section(.Parameter) {
+        let is_set = member(parameter, "is_set").as_bool() ?? false
+        let default_value: Option<std.json.Value> = if is_set { .Some(member(parameter, "default_value")) } else { .None }
+        parameters.insert(text(parameter, "name").to_owned(), default_value)
+    }
+    ReferenceScope { entity_fields, all_fields, measures, parameters }
+}
+
+priv fn check_expression_references(model: SemanticModel, scope: ReferenceScope) fails { Invalid } {
+    for metric in model.section(.Metric) {
+        let name = py_str(text(metric, "name"))
+        let entity = text(metric, "entity")
+        if entity != "" && !scope.entity_fields.contains(entity) {
+            fail invalid("metric $name: unknown entity ${py_str(entity)}")
+        }
+        check_expression(scope, metric, "expression", "metric $name", true)?
+    }
+    for entity in model.section(.Entity) {
+        let .Some(.List { items }) = entity.get_view("fields") else { continue }
+        for i in 0..items.len() {
+            let field = items.get(i)
+            check_expression(scope, field, "expression", "field ${text(entity, "name")}.${text(field, "name")}", true)?
+        }
+    }
+    for parameter in model.section(.Parameter) {
+        check_expression(scope, parameter, "expression", "parameter ${py_str(text(parameter, "name"))}", false)?
+    }
+    for filter in model.section(.Filter) {
+        check_expression(scope, filter, "target", "filter ${py_str(text(filter, "name"))}", false)?
+    }
+    for rls in model.section(.RlsIntent) {
+        check_expression(scope, rls, "expression", "rls_intent ${py_str(text(rls, "name"))}", false)?
+    }
+}
+
+priv fn check_expression(scope: ReferenceScope, owner: std.json.Value, key: str, context: str, allow_opaque_root: bool) fails { Invalid } {
+    let .Some(expression) = present(owner, key) else { return }
+    let opaque = count_opaque(expression)
+    if opaque > 0 && !(allow_opaque_root && opaque == 1 && text(expression, "kind") == "opaque") {
+        fail invalid("$context: opaque DAX is only allowed as a whole metric or field expression")
+    }
+    check_references(scope, expression, context)?
+}
+
+priv fn count_opaque(node: std.json.Value) -> u64 {
+    let total: u64 = if text(node, "kind") == "opaque" { 1 } else { 0 }
+    if node.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { total += count_opaque(items.get(i)) }
+    }
+    total
+}
+
+priv fn check_references(scope: ReferenceScope, node: std.json.Value, context: str) fails { Invalid } {
+    let name = text(node, "name")
+    let entity = text(node, "entity")
+    match text(node, "kind") {
+        "field_ref" => if entity != "" {
+            let .Some(fields) = scope.entity_fields.get_view(entity) else {
+                fail invalid("$context: references unknown entity ${py_str(entity)}")
+            }
+            if !fields.contains(name) { fail invalid("$context: references unknown field $entity.$name") }
+        },
+        "lookup_map" => if !scope.all_fields.contains(name) {
+            fail invalid("$context: references unknown field ${py_str(name)}")
+        },
+        "set_membership" => check_set_membership(scope, node, context)?,
+        "measure_ref" => if !scope.measures.contains(name) {
+            fail invalid("$context: references unknown measure ${py_str(name)}")
+        },
+        "parameter_ref" => if !scope.parameters.contains(name) {
+            fail invalid("$context: references unknown parameter ${py_str(name)}")
+        },
+        _ => {}
+    }
+    if node.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { check_references(scope, items.get(i), context)? }
+    }
+}
+
+priv fn check_set_membership(scope: ReferenceScope, node: std.json.Value, context: str) fails { Invalid } {
+    let name = py_str(text(node, "name"))
+    let entity = text(node, "entity")
+    let .Some(parameter) = scope.parameters.get_view(text(node, "name")) else {
+        fail invalid("$context: references unknown set parameter $name")
+    }
+    if !scope.all_fields.contains(entity) { fail invalid("$context: references unknown set field ${py_str(entity)}") }
+    let .Some(default) = parameter else {
+        fail invalid("$context: set_membership $name does not reference a set parameter (is_set=True)")
+    }
+    let snapshot = member(node, "value")
+    let shown = py_tuple(snapshot)
+    let expected = py_tuple(default)
+    if snapshot.is_null() != default.is_null() {
+        fail invalid("$context: set_membership $name selection snapshot disagrees with set parameter $name default (snapshot=$shown, default=$expected)")
+    }
+    if !snapshot.is_null() && !values_equal(snapshot, default, .Python) {
+        fail invalid("$context: set_membership value snapshot $shown diverges from set parameter $name default $expected")
+    }
+}

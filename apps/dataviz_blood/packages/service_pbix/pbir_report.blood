@@ -1,0 +1,211 @@
+namespace dv.service_pbix
+
+priv const DEFINITION_PREFIX: str = "report/definition/"
+priv const BAD_MEMBER: str = "Invalid PBIR report member"
+priv const BAD_PAGES: str = "Missing or ambiguous PBIR pages"
+
+priv struct PbirMembers {
+    indexes: std.BTreeMap<str, u64>
+    pages: std.BTreeMap<str, str>
+    visuals: std.BTreeMap<str, std.BTreeMap<str, str>>
+    bookmarks: std.BTreeMap<str, u64>
+}
+
+pub struct EmbeddedReport {
+    pub root: dv.service_migration.SourceNode
+    pub members: u64
+}
+
+priv fn definition_key(raw_path: str) -> Option<str> {
+    if raw_path.len() <= DEFINITION_PREFIX.len() || !raw_path.is_char_boundary(DEFINITION_PREFIX.len()) { return .None }
+    if std.text.ascii_lower_str(raw_path[0..DEFINITION_PREFIX.len()].clone()) != DEFINITION_PREFIX { return .None }
+    .Some(raw_path[DEFINITION_PREFIX.len()..].clone())
+}
+
+priv fn PbirMembers.accepts(mut members: PbirMembers, key: str) -> bool {
+    let parts = key.split("/")
+    if key == "report.json" || key == "pages/pages.json" { return true }
+    if parts.len() == 3 && parts[0] == "pages" && parts[2] == "page.json" {
+        members.pages.insert(parts[1].clone(), key.clone())
+        return true
+    }
+    if parts.len() == 5 && parts[0] == "pages" && parts[2] == "visuals" && parts[4] == "visual.json" {
+        let listed = members.visuals.remove(parts[1]) ?? std.BTreeMap.new<str, str>()
+        listed.insert(parts[3].clone(), key.clone())
+        members.visuals.insert(parts[1].clone(), listed)
+        return true
+    }
+    false
+}
+
+priv fn index_definition(archive: PbixArchive) -> PbirMembers fails { PbixModelError } {
+    let members = PbirMembers {
+        indexes: std.BTreeMap.new<str, u64>(), pages: std.BTreeMap.new<str, str>(), visuals: std.BTreeMap.new<str, std.BTreeMap<str, str>>(),
+        bookmarks: std.BTreeMap.new<str, u64>(),
+    }
+    let total: u64 = 0
+    let bookmark_size: u64 = 0
+    for i in 0..archive.entries.len() {
+        let .Some(key) = definition_key(archive.entries[i].name().replace("\\", "/")) else { continue }
+        if key.starts_with("bookmarks/") && key.split("/").len() == 2 {
+            bookmark_size = std.u64.saturating_add(bookmark_size, archive.entries[i].size)
+            if bookmark_size <= MAX_JSON_BYTES { members.bookmarks.insert(key, i) }
+            continue
+        }
+        if !members.accepts(key) { continue }
+        if members.indexes.contains(key) { fail invalid("Duplicate PBIR report member") }
+        members.indexes.insert(key, i)
+        total = add_within(total, archive.entries[i].size, MAX_JSON_BYTES, "output_limit")?
+    }
+    members
+}
+
+priv fn read_embedded_member(archive: PbixArchive, members: PbirMembers, key: str, identity: Option<str>) -> std.json.Value fails { PbixModelError } {
+    read_definition_json(archive, members.indexes, key, identity)?
+}
+
+priv fn read_definition_json(archive: PbixArchive, indexes: std.BTreeMap<str, u64>, key: str, identity: Option<str>) -> std.json.Value fails { PbixModelError } {
+    let index = indexes.get_cloned(key) ?? fail invalid("Missing PBIX report layout")
+    let raw = read_archive_json(archive, index)?
+    let marked = raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf
+    let start: u64 = if marked { 3 } else { 0 }
+    let text = std.text.from_utf8_slice(raw.view_of()[start..]) catch { _ => fail value_error() }
+    let data = parse_json_text(text)?
+    if !data.is_object() { fail invalid(BAD_MEMBER) }
+    if identity.is_some() && text_field(data, "name") != identity { fail invalid(BAD_MEMBER) }
+    data
+}
+
+priv fn page_order(metadata: std.json.Value, members: PbirMembers) -> Vec<str> fails { PbixModelError } {
+    let order: Vec<str> = []
+    let unique = std.BTreeSet.new<str>()
+    for item in list_field(metadata, "pageOrder") ?? fail invalid(BAD_PAGES) {
+        let page = item.as_str() ?? fail invalid(BAD_PAGES)
+        unique.insert(page.clone())
+        order.push(page)
+    }
+    if order.len() != members.pages.len() || unique.to_vec_cloned() != members.pages.keys_cloned() { fail invalid(BAD_PAGES) }
+    for page in members.visuals.keys_cloned() {
+        if !members.pages.contains(page) { fail invalid(BAD_PAGES) }
+    }
+    order
+}
+
+priv fn check_visual(data: std.json.Value) fails { PbixModelError } {
+    let .Object { keys, .. } = data else { fail invalid(BAD_MEMBER) }
+    for i in 0..keys.len() {
+        if keys.get(i).starts_with("pbix_") || keys.get(i) == "config" || keys.get(i) == "original_query" { fail invalid("Reserved PBIR visual property") }
+    }
+    let body = if data.get_view("visual").is_some() { field_of(data, "visual") } else { field_of(data, "visualGroup") }
+    if !body.is_object() || !field_of(data, "position").is_object() { fail invalid("Invalid PBIR visual") }
+}
+
+priv fn visual_node(report: str, page: str, id: str, move data: std.json.Value) -> dv.service_migration.SourceNode {
+    let kind = text_field(field_of(data, "visual"), "visualType") ?? ""
+    let name = if !kind.is_empty() { kind.clone() } else if data.get_view("visualGroup").is_some() { "visualGroup" } else { id.clone() }
+    let node = pbix_node(["report", report.clone(), "page", page.clone(), "visual", id.clone()], "visual", "visual", name)
+    let attributes = std.json.object()
+    put_text(mut attributes, "visual_id", id)
+    put_text(mut attributes, "visual_type", kind)
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(data)
+    node
+}
+
+priv fn page_title(data: std.json.Value, page: str) -> str fails { PbixModelError } {
+    let .Some(found) = data.get_view("displayName") else { return page.clone() }
+    let title = found.as_str() ?? fail invalid("Invalid PBIR page title")
+    if title.is_empty() { page.clone() } else { title }
+}
+
+priv fn page_node(archive: PbixArchive, members: PbirMembers, report: str, page: str) -> dv.service_migration.SourceNode fails { PbixModelError } {
+    let children: Vec<dv.service_migration.SourceNode> = []
+    let visuals = members.visuals.get_cloned(page) ?? std.BTreeMap.new<str, str>()
+    for (id, key) in visuals.entries_cloned() {
+        let data = read_embedded_member(archive, members, key, .Some(id.clone()))?
+        check_visual(data)?
+        children.push(visual_node(report, page, id, data))
+    }
+    let key = members.pages.get_cloned(page) ?? fail invalid(BAD_PAGES)
+    let data = read_embedded_member(archive, members, key, .Some(page.clone()))?
+    let node = pbix_node(["report", report.clone(), "page", page.clone()], "page", "page", page_title(data, page)?)
+    let attributes = std.json.object()
+    put_text(mut attributes, "page_id", page)
+    put(mut attributes, "width", field_of(data, "width"))
+    put(mut attributes, "height", field_of(data, "height"))
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(data)
+    node.children = children
+    node
+}
+
+priv fn is_navigator(node: dv.service_migration.SourceNode) -> bool { text_field(node.attributes, "visual_type") == .Some("bookmarkNavigator") }
+
+priv fn read_bookmark(archive: PbixArchive, members: PbirMembers, id: std.json.Value) -> std.json.Value {
+    let name = id.as_str() ?? ""
+    read_definition_json(archive, members.bookmarks, "bookmarks/$name.bookmark.json", .Some(name.clone())) catch {
+        _ => single_member("name", .Str { value: name })
+    }
+}
+
+priv fn bookmark_tree(archive: PbixArchive, members: PbirMembers) -> std.json.Value {
+    let listing = read_definition_json(archive, members.bookmarks, "bookmarks/bookmarks.json", .None) catch { _ => return .Null }
+    let items: Vec<std.json.Value> = []
+    for item in list_field(listing, "items") ?? [] {
+        let .Some(children) = list_field(item, "children") else {
+            items.push(read_bookmark(archive, members, field_of(item, "name")))
+            continue
+        }
+        let group = std.json.object()
+        put(mut group, "name", field_of(item, "name"))
+        put(mut group, "displayName", field_of(item, "displayName"))
+        put(mut group, "children", json_list(children, |id| read_bookmark(archive, members, id)))
+        items.push(group.finish())
+    }
+    json_list(items, |item| item.clone())
+}
+
+priv fn add_navigators(archive: PbixArchive, members: PbirMembers, mut nodes: Vec<dv.service_migration.SourceNode>) {
+    let used = false
+    let pages: Vec<(str, bool)> = []
+    for page in nodes {
+        let tooltip = if page.raw_payload is .Some(raw) { text_field(raw, "type") == .Some("Tooltip") } else { false }
+        pages.push((text_field(page.attributes, "page_id") ?? "", tooltip))
+        for node in page.children { if is_navigator(node) { used = true } }
+    }
+    if !used { return }
+    let bookmarks = bookmark_tree(archive, members)
+    for i in 0..nodes.len() {
+        for j in 0..nodes[i].children.len() {
+            if !is_navigator(nodes[i].children[j]) { continue }
+            let .Some(raw) = nodes[i].children[j].raw_payload else { continue }
+            let actions = dv.core_pbi_analyzers.pbir_navigator(field_of(raw, "visual"), bookmarks, pages, pages[i].0)
+            nodes[i].children[j].raw_payload = .Some(with_entry(raw, "pbix_navigator", json_list(actions, |item| item.clone())))
+        }
+    }
+}
+
+pub fn read_embedded_report(archive: PbixArchive, name: str) -> EmbeddedReport fails { PbixModelError } {
+    let members = index_definition(archive)?
+    let metadata = read_embedded_member(archive, members, "pages/pages.json", .None)?
+    let order = page_order(metadata, members)?
+    let listing = pbix_node(["report", name.clone(), "pages"], "unknown", "pages_metadata", "pages.json")
+    listing.attributes = single_member("page_order", json_list(order, |page| .Str { value: page.clone() }))
+    listing.raw_payload = .Some(metadata)
+    let pages: Vec<dv.service_migration.SourceNode> = []
+    for page in order { pages.push(page_node(archive, members, name, page)?) }
+    add_navigators(archive, members, mut pages)
+    let config = pbix_node(["report", name.clone(), "config"], "unknown", "report_config", "report.json")
+    config.raw_payload = .Some(read_embedded_member(archive, members, "report.json", .None)?)
+    let report = pbix_node(["report", name.clone()], "datasource", "report", name)
+    report.attributes = single_member("format", .Str { value: "pbir" })
+    report.children = [config, listing]
+    report.children.append_move(move pages)
+    let root = pbix_node(["pbix", name.clone()], "document", "pbix", name)
+    let attributes = std.json.object()
+    put_text(mut attributes, "format", "pbix")
+    put_text(mut attributes, "mode", "layout_only")
+    root.attributes = attributes.finish()
+    root.children = [report]
+    EmbeddedReport { root, members: members.indexes.len() }
+}

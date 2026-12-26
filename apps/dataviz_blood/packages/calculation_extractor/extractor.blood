@@ -1,0 +1,156 @@
+namespace dv.calculation_extractor
+
+pub const MAX_XML_NODES: u64 = 2000000
+pub const MAX_XML_DEPTH: u64 = 256
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv struct Calculation {
+    name: str = ""
+    caption: str
+    formula: str
+    datatype: str = ""
+    calc_type: str
+    referenced_columns: Vec<str>
+    complexity: i64
+    source: str = ""
+    used_by: Vec<str> = []
+    referenced_parameters: Vec<str> = []
+}
+
+priv struct Parameter {
+    name: str = ""
+    caption: str
+    datatype: str
+    default_value: Option<str>
+    allowable_values: Vec<str>
+    min_value: Option<str> = .None
+    max_value: Option<str> = .None
+    source: str = ""
+    used_by: Vec<str> = []
+    referenced_by: Vec<str> = []
+}
+
+priv struct Analysis {
+    file_path: str
+    calculations: Vec<Calculation>
+    parameters: Vec<Parameter>
+    fields: Usage
+    unresolved: Usage
+    filters: Usage
+}
+
+priv fn empty_analysis(file_path: str) -> Analysis {
+    Analysis {
+        file_path: file_path.clone(),
+        calculations: [],
+        parameters: [],
+        fields: empty_usage(),
+        unresolved: empty_usage(),
+        filters: empty_usage(),
+    }
+}
+
+priv fn owned_attr(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> Option<str> {
+    match doc.attr(node, name) {
+        .Some(value) => .Some(value.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn read_parameter(
+    doc: dv.tableau_parser.xml.Document, column: u64, source: str, mut seen: std.BTreeSet<str>,
+) -> Option<Parameter> {
+    let name = trim_square(doc.attr_or(column, "name", "").to_owned())
+    if name.is_empty() || !seen.insert(name.clone()) { return .None }
+    let default_value: Option<str> = .None
+    if doc.first_named_child(column, "calculation") is .Some(node) {
+        default_value = .Some(trim_quotes(doc.attr_or(node, "formula", "").to_owned()))
+    }
+    let allowable_values: Vec<str> = []
+    if doc.first_named_child(column, "members") is .Some(members) {
+        for member in doc.children(members, "member") {
+            if doc.filled_attr(member, "value") is .Some(value) { allowable_values.push(trim_quotes(value.to_owned())) }
+        }
+    }
+    let range = doc.first_named_child(column, "range")
+    .Some(Parameter {
+        name: name.clone(),
+        caption: owned_attr(doc, column, "caption") ?? name,
+        datatype: owned_attr(doc, column, "datatype") ?? "string",
+        default_value,
+        allowable_values,
+        min_value: if range is .Some(node) { owned_attr(doc, node, "min") } else { .None },
+        max_value: if range is .Some(node) { owned_attr(doc, node, "max") } else { .None },
+        source: source.clone(),
+    })
+}
+
+priv fn read_calculation(
+    doc: dv.tableau_parser.xml.Document, column: u64, source: str, mut seen: std.BTreeSet<str>,
+) -> Option<Calculation> fails { Rejected } {
+    if doc.filled_attr(column, "param-domain-type").is_some() { return .None }
+    let .Some(node) = doc.first_named_child(column, "calculation") else { return .None }
+    let raw = doc.attr_or(node, "formula", "").to_owned()
+    if raw.is_empty() { return .None }
+    let name = trim_square(doc.attr_or(column, "name", "").to_owned())
+    if !seen.insert(name.clone()) { return .None }
+    let formula = decode_formula(raw)?
+    let calc_type = if doc.attr_or(node, "class", "") == "bin" { "bin" } else { classify_calculation(formula) }
+    let parameters = extract_referenced_parameters(formula)
+    for part in doc.attr_or(node, "size-parameter", "").to_owned().split(",") {
+        for found in extract_referenced_parameters(part) { parameters.push(found.clone()) }
+    }
+    .Some(Calculation {
+        name: name.clone(),
+        caption: owned_attr(doc, column, "caption") ?? name,
+        datatype: owned_attr(doc, column, "datatype") ?? "string",
+        referenced_columns: extract_referenced_columns(formula),
+        complexity: calculate_complexity(formula, calc_type),
+        calc_type,
+        source: source.clone(),
+        referenced_parameters: sorted_unique(parameters),
+        formula,
+    })
+}
+
+priv fn check_depth(doc: dv.tableau_parser.xml.Document) fails { Rejected } {
+    let depths: Vec<u64> = [1]
+    for node in 1..doc.len() {
+        let depth = 1 + if doc.parent(node) is .Some(parent) { depths[parent] } else { 0 }
+        if depth > MAX_XML_DEPTH { fail refused("xml_depth_budget") }
+        depths.push(depth)
+    }
+}
+
+priv fn extract_calculations(file_path: str, xml: str) -> Analysis fails { Rejected } {
+    let options = dv.tableau_parser.xml.Options { max_nodes: MAX_XML_NODES }
+    let doc = dv.tableau_parser.xml.parse(xml, options) catch {
+        dv.tableau_parser.xml.XmlError { fault, .. } => {
+            fail refused(if fault == dv.tableau_parser.xml.Fault.NodesLimit { "xml_node_budget" } else { "invalid_xml" })
+        }
+    }
+    check_depth(doc)?
+    let root = doc.root_element()
+    let analysis = empty_analysis(file_path)
+    analysis.fields = field_usage(doc, root)
+    analysis.filters = filter_usage(doc, root)
+    let seen_calculations = std.BTreeSet.new<str>()
+    let seen_parameters = std.BTreeSet.new<str>()
+    for node in datasources(doc, root) {
+        let source = doc.attr_or(node, "name", "").to_owned()
+        let is_parameters = source.contains("Parameters")
+        for column in doc.descendants(node, "column") {
+            if is_parameters {
+                if read_parameter(doc, column, source, mut seen_parameters) is .Some(found) { analysis.parameters.push(found) }
+            } else if read_calculation(doc, column, source, mut seen_calculations)? is .Some(found) {
+                analysis.calculations.push(found)
+            }
+        }
+    }
+    assign_usage(mut analysis)
+    analysis.calculations.sort_by { a, b => b.complexity.cmp(a.complexity) }
+    analysis
+}

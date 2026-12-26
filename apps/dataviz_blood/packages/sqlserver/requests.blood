@@ -1,0 +1,187 @@
+namespace dv.sqlserver
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Protocol
+    Incomplete
+    Timeout
+    Cancelled
+    Limit
+    Server { number: u32 }
+}
+
+priv const PACKET_SIZE: u64 = 4096
+
+priv fn packet(kind: u8, id: u8, last: bool, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8 + body.len())
+    b.push_byte(kind)
+    b.push_byte(if last { 1 } else { 0 })
+    b.push_u16_be((8 + body.len()).to_u16())
+    b.push_u16_le(0)
+    b.push_byte(id)
+    b.push_byte(0)
+    b.push_bytes(body)
+    b
+}
+
+priv fn prelogin() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let sizes: [u16; 5] = [6, 1, 1, 4, 1]
+    let offset: u16 = 26
+    for i in 0..sizes.len() {
+        b.push_byte(i.to_u8())
+        b.push_u16_be(offset)
+        b.push_u16_be(sizes[i])
+        offset += sizes[i]
+    }
+    b.push_byte(255)
+    b.push_u32_be(0x00010000)
+    b.push_u16_be(0)
+    b.push_byte(3)
+    b.push_byte(0)
+    b.push_u32_be(0)
+    b.push_byte(0)
+    packet(18, 1, true, b)
+}
+
+priv fn big_pair(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() * 256 + bytes[at + 1].to_u64() }
+
+priv fn encryption_required(bytes: [u8]) fails { Error } {
+    let pos: u64 = 0
+    let seen: u32 = 0
+    let first = bytes.len()
+    while pos < bytes.len() {
+        let key = bytes[pos]
+        if key == 255 {
+            if pos >= first || (seen & 2) == 0 { fail .Protocol }
+            return
+        }
+        if key > 7 || pos + 5 > bytes.len() { fail .Protocol }
+        let mask: u32 = 1 << key.to_u32()
+        if (seen & mask) != 0 { fail .Protocol }
+        seen |= mask
+        let offset = big_pair(bytes, pos + 1)
+        let size = big_pair(bytes, pos + 3)
+        if offset + size > bytes.len() { fail .Protocol }
+        if size > 0 { first = std.num.min<u64>(first, offset) }
+        let valid = match key {
+            0 => size == 6,
+            1 => size == 1 && (bytes[offset] == 1 || bytes[offset] == 3),
+            2 => size > 0 && bytes[offset + size - 1] == 0,
+            3 => size == 0 || size == 4,
+            4 | 6 => size == 1,
+            5 => size == 20,
+            _ => size == 32,
+        }
+        if !valid { fail .Protocol }
+        pos += 5
+    }
+    fail .Protocol
+}
+
+priv fn unit(mut b: std.bytes.Bytes, code: u16, obfuscate: bool) {
+    if obfuscate {
+        let swapped = ((code & 0x0f0f) << 4) | ((code & 0xf0f0) >> 4)
+        b.push_u16_le(swapped ^ 0xa5a5)
+    } else { b.push_u16_le(code) }
+}
+
+priv fn wide(mut b: std.bytes.Bytes, s: str, obfuscate: bool = false) {
+    for scalar in s.chars() {
+        if scalar < 65536 { unit(mut b, scalar.to_u16(), obfuscate) }
+        else {
+            let pair = scalar - 65536
+            unit(mut b, (0xd800 + (pair >> 10)).to_u16(), obfuscate)
+            unit(mut b, (0xdc00 + (pair & 1023)).to_u16(), obfuscate)
+        }
+    }
+}
+
+priv fn login_part(mut header: std.bytes.Bytes, mut data: std.bytes.Bytes, value: str, obfuscate: bool) fails { Error } {
+    if value.len() > 65535 { fail .Protocol }
+    let start = data.len()
+    wide(mut data, value, obfuscate)
+    let end = data.len()
+    if end + 94 > 65535 { fail .Protocol }
+    header.push_u16_le((94 + start).to_u16())
+    header.push_u16_le(((end - start) / 2).to_u16())
+}
+
+priv fn login7(server: Server, user: str, password: str) -> std.bytes.Bytes fails { Error } {
+    let h = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    defer data.truncate_zeroize(0)
+    h.push_u32_le(0x74000004)
+    h.push_u32_le(PACKET_SIZE.to_u32())
+    h.push_u32_le(0x00010000)
+    h.push_u64_le(0)
+    h.push_u32_le(0x08000360)
+    h.push_u64_le(0)
+    login_part(mut h, mut data, "dataviz", false)?
+    login_part(mut h, mut data, user, false)?
+    login_part(mut h, mut data, password, true)?
+    login_part(mut h, mut data, "dataviz", false)?
+    login_part(mut h, mut data, server.host, false)?
+    h.push_u32_le(0)
+    login_part(mut h, mut data, "Blood", false)?
+    login_part(mut h, mut data, "", false)?
+    login_part(mut h, mut data, server.database, false)?
+    h.push_u32_le(0)
+    h.push_u16_le(0)
+    for _ in 0u64..3 { login_part(mut h, mut data, "", false)? }
+    h.push_u32_le(0)
+    let out = std.bytes.Bytes.with_capacity(94 + data.len())
+    out.push_u32_le((94 + data.len()).to_u32())
+    out.push_bytes(h)
+    out.push_bytes(data)
+    out
+}
+
+priv fn headers(transaction: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(22)
+    out.push_u32_le(18)
+    out.push_u16_le(2)
+    out.push_u64_le(transaction)
+    out.push_u32_le(1)
+    out
+}
+
+priv fn parameter(mut b: std.bytes.Bytes, name: str, text: str) fails { Error } {
+    if text.len() > 1073741823 { fail .Limit }
+    b.push_byte(name.len().to_u8())
+    wide(mut b, name)
+    b.push_byte(0)
+    b.push_byte(0xe7)
+    let data = std.bytes.Bytes.new()
+    wide(mut data, text)
+    let plp = text.len() > 4000
+    b.push_u16_le(if plp { 65535 } else { 8000 })
+    b.push_u32_le(0)
+    b.push_byte(0)
+    if plp {
+        b.push_u64_le(data.len())
+        b.push_u32_le(data.len().to_u32())
+        b.push_bytes(data)
+        b.push_u32_le(0)
+    } else {
+        b.push_u16_le(data.len().to_u16())
+        b.push_bytes(data)
+    }
+}
+
+priv fn rpc(transaction: u64, sql: str, params: Vec<str>) -> std.bytes.Bytes fails { Error } {
+    let b = headers(transaction)
+    b.push_u16_le(65535)
+    b.push_u16_le(10)
+    b.push_u16_le(0)
+    let definitions: Vec<str> = []
+    for i in 0..params.len() {
+        let size = if params[i].len() <= 4000 { "4000" } else { "max" }
+        definitions.push("@P${i + 1} nvarchar($size)")
+    }
+    parameter(mut b, "stmt", sql)?
+    parameter(mut b, "params", std.text.join(definitions, ","))?
+    for i in 0..params.len() { parameter(mut b, "@P${i + 1}", params[i])? }
+    b
+}

@@ -1,0 +1,195 @@
+namespace dv.service_migration
+
+priv struct RelatedTable {
+    name: str
+    key: Option<str>
+    fields: std.BTreeSet<str>
+    is_repeated: bool
+    is_unmatched: bool
+}
+
+priv struct RelatedObject {
+    id: str
+    title: str
+    names: std.BTreeSet<str>
+}
+
+priv struct LeftOutRows {
+    table: str
+    is_repeated: bool
+}
+
+priv struct ObjectEdge {
+    first: str
+    second: str
+    keys: Option<Vec<str>>
+}
+
+priv fn left_out_rows(name: str) -> Option<LeftOutRows> {
+    let parts = brackets(name)
+    if parts.len() != 2 || (parts[1] != "repeated rows" && parts[1] != "unmatched rows") { return .None }
+    .Some(LeftOutRows { table: parts[0].clone(), is_repeated: parts[1] == "repeated rows" })
+}
+
+priv fn relation_names(doc: dv.tableau_parser.xml.Document, node: u64, mut found: std.BTreeSet<str>) {
+    let name = xml_attr(doc, node, "name")
+    if !name.is_empty() { let _ = found.insert(dv.pycompat.casefold(name)) }
+    for nested in relations(doc, node) { relation_names(doc, nested, mut found) }
+}
+
+priv fn related_objects(doc: dv.tableau_parser.xml.Document, graph: u64) -> Vec<RelatedObject> {
+    let out: Vec<RelatedObject> = []
+    for object in xml_grandchildren(doc, graph, "objects", "object") {
+        let id = xml_attr(doc, object, "id")
+        let names = std.BTreeSet.new<str>()
+        let _ = names.insert(dv.pycompat.casefold(id))
+        let title = id.clone()
+        for properties in xml_children(doc, object, "properties") {
+            if !xml_attr(doc, properties, "context").is_empty() { continue }
+            let found = relations(doc, properties)
+            if !found.is_empty() {
+                relation_names(doc, found[0], mut names)
+                let name = xml_attr(doc, found[0], "name")
+                if !name.is_empty() { title = name }
+            }
+            break
+        }
+        out.push(RelatedObject { id, title, names })
+    }
+    out
+}
+
+priv fn object_edges(doc: dv.tableau_parser.xml.Document, graph: u64) -> Vec<ObjectEdge> {
+    let out: Vec<ObjectEdge> = []
+    for edge in xml_grandchildren(doc, graph, "relationships", "relationship") {
+        let first = xml_children(doc, edge, "first-end-point")
+        let second = xml_children(doc, edge, "second-end-point")
+        if first.is_empty() || second.is_empty() { continue }
+        let expressions = xml_children(doc, edge, "expression")
+        let keys: Option<Vec<str>> = if expressions.is_empty() { .None } else { operands(doc, expressions[0]) }
+        out.push(ObjectEdge { first: xml_attr(doc, first[0], "object-id"), second: xml_attr(doc, second[0], "object-id"), keys })
+    }
+    out
+}
+
+priv fn base_object(document: SourceAst, name: str, objects: Vec<RelatedObject>) -> str {
+    let federation: std.json.Value = .Null
+    for node in document.root.children {
+        if node.kind == "datasource" && node.name == name {
+            federation = member(node.attributes, "federation")
+            break
+        }
+    }
+    let is_described = text_of(federation, "kind") == "files"
+    let table = if is_described { member(federation, "root") } else { federation.clone() }
+    if text_of(table, "kind") != "table" { return "" }
+    let wanted = text_of(table, "name")
+    let key = dv.pycompat.casefold(wanted)
+    let found: Vec<str> = []
+    for object in objects {
+        let id = dv.pycompat.casefold(object.id)
+        let is_base = if is_described { object.title == wanted } else { id == key || id.starts_with("${key}_") }
+        if is_base { found.push(object.id.clone()) }
+    }
+    if found.len() == 1 { found[0].clone() } else { "" }
+}
+
+priv fn main_object(edges: Vec<ObjectEdge>, base: str) -> Option<str> {
+    if edges.is_empty() { return .None }
+    for id in [base.clone(), edges[0].first.clone(), edges[0].second.clone()] {
+        let is_shared = true
+        for edge in edges { if edge.first != id && edge.second != id { is_shared = false } }
+        if is_shared { return .Some(id.clone()) }
+    }
+    .None
+}
+
+priv fn recorded_owners(doc: dv.tableau_parser.xml.Document, datasource: u64, objects: Vec<RelatedObject>) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for connection in xml_grandchildren(doc, datasource, "extract", "connection") {
+        for record in xml_grandchildren(doc, connection, "metadata-records", "metadata-record") {
+            if xml_attr(doc, record, "class") != "column" { continue }
+            let .Some(field) = last_bracket(xml_child_text(doc, record, "local-name")) else { continue }
+            if out.contains(field) { continue }
+            let table = dv.pycompat.casefold(bare(xml_child_text(doc, record, "parent-name")))
+            for at in 0..objects.len() {
+                if objects[at].names.contains(table) {
+                    out.insert(field, at)
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn field_owners(doc: dv.tableau_parser.xml.Document, datasource: u64, objects: Vec<RelatedObject>) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for cols in doc.descendants(datasource, "cols") {
+        for map in xml_children(doc, cols, "map") {
+            let value = brackets(xml_attr(doc, map, "value"))
+            let .Some(field) = last_bracket(xml_attr(doc, map, "key")) else { continue }
+            if value.len() != 2 || out.contains(field) { continue }
+            let table = dv.pycompat.casefold(value[0])
+            for at in 0..objects.len() {
+                if objects[at].names.contains(table) {
+                    out.insert(field, at)
+                    break
+                }
+            }
+        }
+    }
+    if out.is_empty() { recorded_owners(doc, datasource, objects) } else { out }
+}
+
+priv fn related_key(edges: Vec<ObjectEdge>, main: str, id: str) -> Option<str> {
+    let found: Vec<ObjectEdge> = []
+    for edge in edges { if edge.first == id || edge.second == id { found.push(edge.clone()) } }
+    if found.len() != 1 { return .None }
+    let keys = found[0].keys.clone()?
+    .Some(bare(if found[0].first == main { keys[1] } else { keys[0] }))
+}
+
+priv fn has_left_out(dataset: MaterializedDataset, object: RelatedObject, is_repeated: bool) -> bool {
+    for name in dataset.omitted_columns {
+        if left_out_rows(name) is .Some(rows) && rows.is_repeated == is_repeated && object.names.contains(dv.pycompat.casefold(rows.table)) { return true }
+    }
+    false
+}
+
+priv fn tables_related_in(doc: dv.tableau_parser.xml.Document, datasource: u64, document: SourceAst, dataset: MaterializedDataset) -> Option<Vec<RelatedTable>> {
+    let graph = object_graph(doc, datasource)?
+    let edges = object_edges(doc, graph)
+    let objects = related_objects(doc, graph)
+    let main = main_object(edges, base_object(document, datasource_name(doc, datasource), objects))?
+    let owners = field_owners(doc, datasource, objects)
+    let loaded = std.BTreeSet.new<str>()
+    for column in dataset.schema { let _ = loaded.insert(column.name.clone()) }
+    let out: Vec<RelatedTable> = []
+    for at in 0..objects.len() {
+        let object = objects[at]
+        if object.id == main { continue }
+        let fields = std.BTreeSet.new<str>()
+        for (field, owner) in owners.entries_cloned() { if owner == at && loaded.contains(field) { let _ = fields.insert(field.clone()) } }
+        if fields.is_empty() { continue }
+        let key = related_key(edges, main, object.id)
+        if key is .Some(name) && !fields.contains(name) { key = .None }
+        out.push(RelatedTable {
+            name: object.title.clone(), key, fields,
+            is_repeated: has_left_out(dataset, object, true), is_unmatched: has_left_out(dataset, object, false),
+        })
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn related_tables_of(workbook: str, document: SourceAst, datasets: std.BTreeMap<str, MaterializedDataset>) -> std.BTreeMap<str, Vec<RelatedTable>> {
+    let out = std.BTreeMap.new<str, Vec<RelatedTable>>()
+    let doc = parse_workbook(workbook) catch { _ => return out }
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        if name == "Parameters" { continue }
+        let .Some(dataset) = datasets.get_cloned(name) else { continue }
+        if tables_related_in(doc, datasource, document, dataset) is .Some(found) { out.insert(name, found.clone()) }
+    }
+    out
+}

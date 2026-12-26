@@ -1,0 +1,240 @@
+namespace dv.service_insight
+
+pub const CONNECTOR_BINDING_STALE: str = "CONNECTOR_BINDING_STALE"
+priv const PROJECT_LOCK_SQL: str = "SELECT id FROM projects WHERE tenant_id=$$1::text AND id=$$2::text FOR UPDATE"
+priv const CANDIDATES_SQL: str = "SELECT c.source_id,c.document_id,c.ordinal,c.chunk_id,c.start_char,c.heading,c.body,c.document_checksum,c.content_checksum AS chunk_checksum,d.payload->>'title' AS title FROM enterprise_documents d JOIN enterprise_document_chunks c USING (tenant_id,project_id,source_id,document_id) WHERE d.tenant_id=$$1::text AND d.project_id=$$2::text AND $$3::text=ANY(d.readers) AND (d.expires_at IS NULL OR d.expires_at>$$4::timestamptz) AND NOT (d.source_id=ANY($$5::text[])) AND c.search_vector @@ $$6::text::tsquery AND (NOT $$7::boolean OR d.source_id=ANY($$8::text[])) AND (NOT $$9::boolean OR d.payload->>'kind'=ANY($$10::text[])) ORDER BY c.source_id COLLATE \"C\",c.document_id COLLATE \"C\",c.ordinal,c.chunk_id COLLATE \"C\" LIMIT $$11::bigint"
+
+pub struct ProjectSource {
+    pub tenant_id: str
+    pub project_id: str
+    pub source_id: str
+}
+
+pub struct TextList {
+    pub items: Vec<str>
+}
+
+impl sql.FromVal for TextList {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(text) = v.as_str() else { fail sql.Error.Decode }
+        let parsed = try { pg.TextArray.parse(text)? } catch { _ => fail sql.Error.Decode }
+        TextList { items: parsed.items.clone() }
+    }
+}
+
+@derive(sql.Row)
+priv struct DocumentRow {
+    payload: str
+    readers: TextList
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    id: str
+}
+
+@derive(sql.Row)
+priv struct ChunkRow {
+    source_id: str
+    document_id: str
+    ordinal: i64
+    chunk_id: str
+    start_char: i64
+    heading: str
+    body: str
+    document_checksum: str
+    chunk_checksum: str
+    title: Option<str>
+}
+
+pub fn lease_lost_error(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 409, "LEASE_LOST") }
+
+pub fn refresh_schedule_changed_error() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("Refresh deshabilitado o modificado", 409, "REFRESH_SCHEDULE_CHANGED")
+}
+
+priv fn stored_document(payload: str, readers: Vec<str>) -> EnterpriseDocument fails { dv.service_core.ServiceError } {
+    let value = read_internal(payload, "enterprise_documents payload")?
+    if !value.is_object() { fail internal("enterprise_documents payload not object") }
+    document_from(with_member(value, "readers", text_list(readers))) catch { _ => fail internal("enterprise_documents payload invalid") }
+}
+
+priv fn enforce_binding_commit(source: ProjectSource, documents: Vec<EnterpriseDocument>, expected: Option<i64>)
+    needs { BindingCredentials } fails { dv.service_core.ServiceError } {
+    let readers: Vec<Vec<str>> = [document.readers.clone() for document in documents]
+    if expected is .Some(generation) {
+        if !BindingCredentials.wired() {
+            fail dv.service_core.ServiceError.new("Connector credential binding generation is stale or revoked.", 409, CONNECTOR_BINDING_STALE)
+        }
+        BindingCredentials.validate_commit(source.tenant_id, source.project_id, source.source_id, generation, readers)?
+        return ()
+    }
+    if !BindingCredentials.wired() { return () }
+    let current = BindingCredentials.binding_generation(source.tenant_id, source.project_id, source.source_id)?
+    if current > 0 { BindingCredentials.validate_commit(source.tenant_id, source.project_id, source.source_id, current, readers)? }
+}
+
+priv fn source_allows_reader(source: ProjectSource, principal_id: str) -> bool needs { BindingCredentials } fails { dv.service_core.ServiceError } {
+    if !BindingCredentials.wired() || BindingCredentials.binding_generation(source.tenant_id, source.project_id, source.source_id)? == 0 { return true }
+    let allowed = BindingCredentials.allowed_principals(source.tenant_id, source.project_id, source.source_id)?
+    allowed is .Some(list) && list.contains(principal_id)
+}
+
+priv fn insert_chunk(tx: dv.store.Tenant, source: ProjectSource, document_id: str, checksum: str, chunk: DocumentChunk) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec(
+        "INSERT INTO enterprise_document_chunks (tenant_id,project_id,source_id,document_id,ordinal,chunk_id,start_char,end_char,heading,body,document_checksum,content_checksum,token_count,search_vector) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::int,$$6::text,$$7::int,$$8::int,$$9::text,$$10::text,$$11::text,$$12::text,$$13::int,array_to_tsvector($$14::text[]))",
+        [
+            sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id), sql.text(document_id), sql.int(chunk.ordinal.cast_signed()),
+            sql.text(chunk.chunk_id), sql.int(chunk.start_char.cast_signed()), sql.int(chunk.end_char.cast_signed()), sql.text(chunk.heading),
+            sql.text(chunk.body), sql.text(checksum), sql.text(chunk.content_checksum), sql.int(chunk.token_count.cast_signed()),
+            dv.store_platform.text_array(chunk.lexemes),
+        ],
+    )?
+}
+
+priv fn write_source(tx: dv.store.Tenant, source: ProjectSource, documents: Vec<EnterpriseDocument>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec(
+        "DELETE FROM enterprise_documents WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text",
+        [sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id)],
+    )?
+    for item in documents {
+        item.validate()?
+        let checksum = item.content_checksum()
+        let _ = tx.exec(
+            "INSERT INTO enterprise_documents (tenant_id,project_id,source_id,document_id,payload,readers,search_text,expires_at) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::jsonb,$$6::text[],$$7::text,$$8::timestamptz)",
+            [
+                sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id), sql.text(item.id),
+                dv.store_platform.json_param(item.to_value()), dv.store_platform.text_array(item.readers), sql.text(search_text_of(item)),
+                optional_instant_param(item.expires_at),
+            ],
+        )?
+        for chunk in item.chunks()? { insert_chunk(tx, source, item.id, checksum, chunk)? }
+    }
+}
+
+pub fn replace_source_with_generation(source: ProjectSource, documents: Vec<EnterpriseDocument>, expected: Option<i64>)
+    needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    check_snapshot_documents(source.source_id, documents)?
+    enforce_binding_commit(source, documents, expected)?
+    dv.store.tenant(source.tenant_id, |mut tx: dv.store.Tenant| -> () {
+        if tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?.is_none() {
+            fail bad_request("Proyecto de conocimiento inexistente")
+        }
+        enforce_binding_commit(source, documents, expected)?
+        write_source(tx, source, documents)?
+    })?
+}
+
+pub fn write_private_document(source: ProjectSource, document: EnterpriseDocument, expected: Option<str>) needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(source.tenant_id, |mut tx: dv.store.Tenant| -> () {
+        if tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?.is_none() { fail bad_request("Unknown project.") }
+        if BindingCredentials.wired() && BindingCredentials.binding_generation(source.tenant_id, source.project_id, source.source_id)? != 0 {
+            fail bad_request("Reserved document source.")
+        }
+        let rows = tx.all<DocumentRow>(
+            "SELECT payload,readers FROM enterprise_documents WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text LIMIT 2 FOR UPDATE",
+            [sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id)],
+        )?
+        let existing: Vec<EnterpriseDocument> = []
+        for row in rows { existing.push(stored_document(row.payload, row.readers.items)?) }
+        check_private_write(existing, document, expected)?
+        write_source(tx, source, [document.clone()])?
+    })?
+}
+
+priv fn tsquery_of(query: CandidateQuery) -> str fails { dv.service_core.ServiceError } {
+    let bare = if query.identifier.starts_with("@") { query.identifier[1..].clone() } else { query.identifier.clone() }
+    let sound = !query.terms.is_empty() && !bare.is_empty() && is_word(bare)
+    for term in query.terms {
+        if term.is_empty() || !is_word(term) { sound = false }
+    }
+    if !sound { fail bad_request("Invalid search terms.") }
+    let quoted: Vec<str> = ["'$term'" for term in query.terms]
+    "(${joined(quoted, if query.require_all { " & " } else { " | " })}) | '${query.identifier}'"
+}
+
+priv fn candidate_from(row: ChunkRow) -> CandidateRow {
+    CandidateRow {
+        source_id: row.source_id.clone(), document_id: row.document_id.clone(), ordinal: std.num.max<i64>(row.ordinal, 0).cast_unsigned(),
+        chunk_id: row.chunk_id.clone(), start_char: std.num.max<i64>(row.start_char, 0).cast_unsigned(), title: (row.title ?? "").clone(),
+        heading: row.heading.clone(), body: row.body.clone(), document_checksum: row.document_checksum.clone(), chunk_checksum: row.chunk_checksum.clone(),
+    }
+}
+
+priv fn denied_sources(project: ProjectSource, sources: Vec<str>, principal_id: str) -> Vec<str> needs { BindingCredentials } fails { dv.service_core.ServiceError } {
+    let out: Vec<str> = []
+    for source_id in sorted_set(sources) {
+        let source = ProjectSource { tenant_id: project.tenant_id.clone(), project_id: project.project_id.clone(), source_id: source_id.clone() }
+        if !source_allows_reader(source, principal_id)? { out.push(source_id.clone()) }
+    }
+    out
+}
+
+priv fn with_denied(blocked: Vec<str>, denied: Vec<str>) -> Vec<str> {
+    let out = blocked.clone()
+    for source_id in denied { out.push(source_id.clone()) }
+    sorted_set(out)
+}
+
+pub fn document_candidates(project: ProjectSource, principal_id: str, query: CandidateQuery) -> Vec<CandidateRow> needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    let expression = tsquery_of(query)?
+    let blocked = sorted_set(BindingCredentials.disallowed_sources_for_reader(project.tenant_id, project.project_id, principal_id)?)
+    loop {
+        let rows = dv.store.tenant(project.tenant_id, |mut tx: dv.store.Tenant| -> Vec<ChunkRow> {
+            tx.all<ChunkRow>(CANDIDATES_SQL, [
+                sql.text(project.tenant_id), sql.text(project.project_id), sql.text(principal_id), instant_param(query.as_of),
+                dv.store_platform.text_array(blocked), sql.text(expression), sql.bool(query.source_ids.is_some()),
+                dv.store_platform.text_array(query.source_ids ?? []), sql.bool(query.kinds.is_some()), dv.store_platform.text_array(query.kinds ?? []),
+                sql.int((MAX_CANDIDATES + 1).cast_signed()),
+            ])?
+        })?
+        let denied = denied_sources(project, [row.source_id.clone() for row in rows], principal_id)?
+        if denied.is_empty() { return [candidate_from(row) for row in rows] }
+        blocked = with_denied(blocked, denied)
+    }
+}
+
+pub fn revoke_stored_source(source: ProjectSource) needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    if BindingCredentials.wired() { BindingCredentials.invalidate_binding(source.tenant_id, source.project_id, source.source_id)? }
+    dv.store.tenant(source.tenant_id, |mut tx: dv.store.Tenant| -> () {
+        let params = [sql.text(source.tenant_id), sql.text(source.project_id), sql.text(source.source_id)]
+        let _ = tx.exec("UPDATE enterprise_refresh_schedules SET enabled=false WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text", params)?
+        let _ = tx.first<IdRow>(PROJECT_LOCK_SQL, [sql.text(source.tenant_id), sql.text(source.project_id)])?
+        let _ = tx.exec("DELETE FROM enterprise_documents WHERE tenant_id=$$1::text AND project_id=$$2::text AND source_id=$$3::text", params)?
+    })?
+}
+
+pub fn get_stored_documents(project: ProjectSource, principal_id: str, references: Vec<DocumentRef>) -> Vec<EnterpriseDocument> needs { sql.Db, BindingCredentials } fails { dv.service_core.ServiceError } {
+    if references.len() > MAX_DOCUMENT_RESULTS { fail too_many_references() }
+    if references.is_empty() { return [] }
+    let sources: Vec<str> = []
+    let ids: Vec<str> = []
+    for reference in references {
+        let source = ProjectSource { tenant_id: project.tenant_id.clone(), project_id: project.project_id.clone(), source_id: reference.source_id.clone() }
+        if source_allows_reader(source, principal_id)? {
+            sources.push(reference.source_id.clone())
+            ids.push(reference.document_id.clone())
+        }
+    }
+    if sources.is_empty() { return [] }
+    let rows = dv.store.tenant(project.tenant_id, |mut tx: dv.store.Tenant| -> Vec<DocumentRow> {
+        tx.all<DocumentRow>(
+            "SELECT payload,readers FROM enterprise_documents WHERE tenant_id=$$1::text AND project_id=$$2::text AND $$3::text=ANY(readers) AND (source_id,document_id) IN (SELECT * FROM unnest($$4::text[],$$5::text[]))",
+            [sql.text(project.tenant_id), sql.text(project.project_id), sql.text(principal_id), dv.store_platform.text_array(sources), dv.store_platform.text_array(ids)],
+        )?
+    })?
+    let out: Vec<EnterpriseDocument> = []
+    for row in rows {
+        let document = stored_document(row.payload, row.readers.items)?
+        let source = ProjectSource { tenant_id: project.tenant_id.clone(), project_id: project.project_id.clone(), source_id: document.source_id.clone() }
+        if source_allows_reader(source, principal_id)? { out.push(document) }
+    }
+    out
+}
+
+pub fn purge_expired_documents(tenant_id: str, as_of: Instant) -> u64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let deleted = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 {
+        tx.exec("DELETE FROM enterprise_documents WHERE tenant_id=$$1::text AND expires_at<=$$2::timestamptz", [sql.text(tenant_id), instant_param(as_of)])?
+    })?
+    std.num.max<i64>(deleted, 0).cast_unsigned()
+}

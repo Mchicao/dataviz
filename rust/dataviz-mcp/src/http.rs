@@ -1,26 +1,22 @@
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
-use hyper::body::Body;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited, combinators::BoxBody};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
-use hyper_util::server::graceful::GracefulShutdown;
-use hyper_util::service::TowerToHyperService;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 use serde_json::json;
 use std::convert::Infallible;
-use std::future::Future;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio_util::sync::CancellationToken;
-use tower_service::Service as TowerService;
 use url::Url;
 
 use crate::client::{BackendClient, HttpAuthError};
@@ -29,8 +25,19 @@ use crate::service::{DataVizMcpService, VerifiedBearerToken};
 
 const MAX_INBOUND_HEADERS: usize = 128;
 const MAX_BEARER_TOKEN_BYTES: usize = 65_536;
+const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 type HttpResponse = Response<BoxBody<Bytes, Infallible>>;
+type Rejection = (StatusCode, &'static str);
+
+const INVALID_HOST: Rejection = (StatusCode::BAD_REQUEST, "INVALID_HOST");
+const HOST_NOT_ALLOWED: Rejection = (StatusCode::FORBIDDEN, "HOST_NOT_ALLOWED");
+const ORIGIN_NOT_ALLOWED: Rejection = (StatusCode::FORBIDDEN, "ORIGIN_NOT_ALLOWED");
+const INVALID_REQUEST: Rejection = (StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+const INVALID_TOKEN: Rejection = (StatusCode::UNAUTHORIZED, "OIDC_TOKEN_INVALID");
+const PAYLOAD_TOO_LARGE: Rejection = (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE");
+const RATE_LIMITED: Rejection = (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
+const REQUEST_TIMEOUT: Rejection = (StatusCode::GATEWAY_TIMEOUT, "REQUEST_TIMEOUT");
 
 pub struct HttpServerHandle {
     local_addr: SocketAddr,
@@ -56,26 +63,31 @@ struct HttpRouterState {
     semaphore: Arc<Semaphore>,
 }
 
-#[derive(Clone)]
-struct HttpMcpRouter(Arc<HttpRouterState>);
+struct RunningRequest(Arc<watch::Sender<usize>>);
 
-impl<B> TowerService<Request<B>> for HttpMcpRouter
-where
-    B: Body + Send + 'static,
-    B::Data: Send,
-    B::Error: std::fmt::Display + Send + Sync,
-{
-    type Response = HttpResponse;
-    type Error = Infallible;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+impl RunningRequest {
+    fn start(running: &Arc<watch::Sender<usize>>) -> Self {
+        running.send_modify(|count| *count += 1);
+        Self(Arc::clone(running))
     }
+}
 
-    fn call(&mut self, req: Request<B>) -> Self::Future {
-        let state = Arc::clone(&self.0);
-        Box::pin(async move { Ok(handle_http_request(state, req).await) })
+impl Drop for RunningRequest {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
+async fn without_requests_for(running: &watch::Sender<usize>, limit: Duration) {
+    let mut changes = running.subscribe();
+    loop {
+        drop(changes.wait_for(|count| *count == 0).await);
+        if tokio::time::timeout(limit, changes.changed())
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
 }
 
@@ -83,6 +95,7 @@ pub async fn start_http_server(
     config: HttpServerConfig,
     shutdown: CancellationToken,
 ) -> Result<HttpServerHandle, String> {
+    let requests = CancellationToken::new();
     let mcp_service = DataVizMcpService::for_http(&config)?;
     let auth_client = mcp_service.client().clone();
     let rmcp_config = StreamableHttpServerConfig::default()
@@ -94,7 +107,7 @@ pub async fn start_http_server(
         .with_allowed_origins(config.allowed_origins.clone())
         .enforce_origin_validation()
         .with_max_request_body_bytes(config.max_request_body_bytes)
-        .with_cancellation_token(shutdown.clone());
+        .with_cancellation_token(requests.clone());
 
     let rmcp_service = Arc::new(StreamableHttpService::new(
         move || Ok(mcp_service.clone()),
@@ -118,7 +131,8 @@ pub async fn start_http_server(
 
     let ct = shutdown.clone();
     let task = tokio::spawn(async move {
-        let connections = Arc::new(Semaphore::new(state.config.max_concurrent_requests * 2));
+        let max_connections = state.config.max_concurrent_requests * 2;
+        let connections = Arc::new(Semaphore::new(max_connections));
         let mut builder = AutoConnBuilder::new(TokioExecutor::new());
         builder
             .http1()
@@ -128,16 +142,23 @@ pub async fn start_http_server(
             .keep_alive(true);
         builder.http2().timer(TokioTimer::new());
 
-        let graceful = GracefulShutdown::new();
-        let router = HttpMcpRouter(Arc::clone(&state));
-
         loop {
             let stream = tokio::select! {
                 _ = ct.cancelled() => break,
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => stream,
-                        Err(_) => continue,
+                        Err(error) => {
+                            if !matches!(
+                                error.kind(),
+                                ErrorKind::ConnectionAborted
+                                    | ErrorKind::ConnectionRefused
+                                    | ErrorKind::ConnectionReset
+                            ) {
+                                tokio::time::sleep(ACCEPT_RETRY_PAUSE).await;
+                            }
+                            continue;
+                        }
                     }
                 }
             };
@@ -145,18 +166,46 @@ pub async fn start_http_server(
                 drop(stream);
                 continue;
             };
-            let hyper_svc = TowerToHyperService::new(router.clone());
-            let conn =
-                builder.serve_connection_with_upgrades(TokioIo::new(Box::pin(stream)), hyper_svc);
-            let fut = graceful.watch(conn.into_owned());
+            let running = Arc::new(watch::Sender::new(0));
+            let service = service_fn({
+                let state = Arc::clone(&state);
+                let running = Arc::clone(&running);
+                move |req| {
+                    let state = Arc::clone(&state);
+                    let request = RunningRequest::start(&running);
+                    async move {
+                        let _request = request;
+                        let response = handle_http_request(state, req).await;
+                        Ok::<_, Infallible>(response.unwrap_or_else(rejected))
+                    }
+                }
+            });
+            let conn = builder
+                .serve_connection_with_upgrades(TokioIo::new(Box::pin(stream)), service)
+                .into_owned();
+            let ct = ct.clone();
+            let idle_timeout = state.config.header_timeout;
+            let close_timeout = state.config.timeout;
             tokio::spawn(async move {
                 let _connection_permit = connection_permit;
-                let _ = fut.await;
+                tokio::pin!(conn);
+                tokio::select! {
+                    _ = conn.as_mut() => return,
+                    () = ct.cancelled() => {}
+                    () = without_requests_for(&running, idle_timeout) => {}
+                }
+                conn.as_mut().graceful_shutdown();
+                tokio::select! {
+                    _ = conn => {}
+                    () = without_requests_for(&running, close_timeout) => {}
+                }
             });
         }
 
         let drain_timeout = state.config.timeout.saturating_add(Duration::from_secs(2));
-        let _ = tokio::time::timeout(drain_timeout, graceful.shutdown()).await;
+        let drained = connections.acquire_many(max_connections as u32);
+        let _ = tokio::time::timeout(drain_timeout, drained).await;
+        requests.cancel();
     });
 
     Ok(HttpServerHandle {
@@ -196,210 +245,135 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn handle_http_request<B>(state: Arc<HttpRouterState>, mut req: Request<B>) -> HttpResponse
-where
-    B: Body + Send + 'static,
-    B::Error: std::fmt::Display,
-{
+async fn handle_http_request(
+    state: Arc<HttpRouterState>,
+    req: Request<Incoming>,
+) -> Result<HttpResponse, Rejection> {
     let Ok(_permit) = state.semaphore.clone().try_acquire_owned() else {
-        return json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", &[]);
+        return Err(RATE_LIMITED);
     };
 
     if req.headers().len() > MAX_INBOUND_HEADERS {
-        return json_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", &[]);
+        return Err(INVALID_REQUEST);
     }
-
-    if let Err(resp) = validate_host_and_origin(&req, &state.config) {
-        return *resp;
-    }
-
+    validate_host_and_origin(&req, &state.config)?;
     if req.uri().path() != state.config.path {
-        return json_error(StatusCode::NOT_FOUND, "NOT_FOUND", &[]);
+        return Err((StatusCode::NOT_FOUND, "NOT_FOUND"));
     }
-
-    if let Err(resp) = validate_content_length(req.headers(), state.config.max_request_body_bytes) {
-        return *resp;
-    }
-
-    let token = match extract_bearer_token(req.headers()) {
-        Ok(tok) => tok,
-        Err(resp) => return *resp,
-    };
+    validate_content_length(req.headers(), state.config.max_request_body_bytes)?;
+    let token = extract_bearer_token(req.headers())?;
 
     match state.auth_client.verify_http_token(&token).await {
-        Ok(()) => {
-            req.extensions_mut().insert(VerifiedBearerToken::new(token));
-        }
-        Err(HttpAuthError::InvalidToken) => {
-            return json_error(
-                StatusCode::UNAUTHORIZED,
-                "OIDC_TOKEN_INVALID",
-                &[(header::WWW_AUTHENTICATE, "Bearer")],
-            );
-        }
-        Err(HttpAuthError::AccessDenied) => {
-            return json_error(StatusCode::FORBIDDEN, "ACCESS_DENIED", &[]);
-        }
+        Ok(()) => {}
+        Err(HttpAuthError::InvalidToken) => return Err(INVALID_TOKEN),
+        Err(HttpAuthError::AccessDenied) => return Err((StatusCode::FORBIDDEN, "ACCESS_DENIED")),
         Err(HttpAuthError::RateLimited(retry_after)) => {
-            if let Some(secs) = retry_after {
-                return json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "RATE_LIMITED",
-                    &[(header::RETRY_AFTER, &secs)],
-                );
+            let mut response = rejected(RATE_LIMITED);
+            if let Some(seconds) = retry_after.and_then(|value| value.parse().ok()) {
+                response.headers_mut().insert(header::RETRY_AFTER, seconds);
             }
-            return json_error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", &[]);
+            return Ok(response);
         }
         Err(HttpAuthError::ServiceUnavailable) => {
-            return json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "AUTH_SERVICE_UNAVAILABLE",
-                &[],
-            );
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "AUTH_SERVICE_UNAVAILABLE"));
         }
     }
 
-    match tokio::time::timeout(state.config.timeout, state.rmcp_service.handle(req)).await {
-        Ok(resp) => with_security_headers(resp),
-        Err(_) => json_error(StatusCode::GATEWAY_TIMEOUT, "REQUEST_TIMEOUT", &[]),
-    }
-}
+    let (parts, body) = req.into_parts();
+    let body = Limited::new(body, state.config.max_request_body_bytes).collect();
+    let body = match tokio::time::timeout(state.config.timeout, body).await {
+        Ok(Ok(body)) => Full::new(body.to_bytes()),
+        Ok(Err(error)) if error.is::<LengthLimitError>() => {
+            return Err(PAYLOAD_TOO_LARGE);
+        }
+        Ok(Err(_)) => return Err(INVALID_REQUEST),
+        Err(_) => return Err(REQUEST_TIMEOUT),
+    };
+    let mut req = Request::from_parts(parts, body);
+    req.extensions_mut().insert(VerifiedBearerToken::new(token));
 
-fn boxed_json_error(
-    status: StatusCode,
-    code: &str,
-    extra_headers: &[(header::HeaderName, &str)],
-) -> Box<HttpResponse> {
-    Box::new(json_error(status, code, extra_headers))
+    let deadline = state
+        .config
+        .timeout
+        .max(crate::tasks::MAX_LOAD)
+        .saturating_add(Duration::from_secs(5));
+    let response = tokio::time::timeout(deadline, state.rmcp_service.handle(req))
+        .await
+        .map_err(|_| REQUEST_TIMEOUT)?;
+    Ok(with_security_headers(response))
 }
 
 fn validate_host_and_origin<B>(
     req: &Request<B>,
     config: &HttpServerConfig,
-) -> Result<(), Box<HttpResponse>> {
+) -> Result<(), Rejection> {
     let host_headers: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
     if host_headers.len() > 1 {
-        return Err(boxed_json_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_HOST",
-            &[],
-        ));
+        return Err(INVALID_HOST);
     }
-    let host_authority = if let Some(raw_host) = host_headers.first() {
-        let host_str = raw_host
+    let (host, port) = if let Some(raw_host) = host_headers.first() {
+        let authority: http::uri::Authority = raw_host
             .to_str()
-            .map_err(|_| boxed_json_error(StatusCode::BAD_REQUEST, "INVALID_HOST", &[]))?;
-        let authority: http::uri::Authority = host_str
-            .parse()
-            .map_err(|_| boxed_json_error(StatusCode::BAD_REQUEST, "INVALID_HOST", &[]))?;
-        (normalize_host(authority.host()), authority.port_u16())
-    } else if let Some(authority) = req.uri().authority() {
+            .ok()
+            .and_then(|host| host.parse().ok())
+            .ok_or(INVALID_HOST)?;
         (normalize_host(authority.host()), authority.port_u16())
     } else {
-        return Err(boxed_json_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_HOST",
-            &[],
-        ));
+        let authority = req.uri().authority().ok_or(INVALID_HOST)?;
+        (normalize_host(authority.host()), authority.port_u16())
     };
-
-    if !host_allowed(&host_authority.0, host_authority.1, &config.allowed_hosts) {
-        return Err(boxed_json_error(
-            StatusCode::FORBIDDEN,
-            "HOST_NOT_ALLOWED",
-            &[],
-        ));
+    if !host_allowed(&host, port, &config.allowed_hosts) {
+        return Err(HOST_NOT_ALLOWED);
     }
 
     let origin_headers: Vec<_> = req.headers().get_all(header::ORIGIN).iter().collect();
-    if origin_headers.len() > 1 {
-        return Err(boxed_json_error(
-            StatusCode::FORBIDDEN,
-            "ORIGIN_NOT_ALLOWED",
-            &[],
-        ));
-    }
-    if let Some(raw_origin) = origin_headers.first() {
-        if config.allowed_origins.is_empty() {
-            return Err(boxed_json_error(
-                StatusCode::FORBIDDEN,
-                "ORIGIN_NOT_ALLOWED",
-                &[],
-            ));
-        }
-        let origin_str = raw_origin
+    let allowed = match origin_headers[..] {
+        [] => true,
+        [origin] => origin
             .to_str()
-            .map_err(|_| boxed_json_error(StatusCode::FORBIDDEN, "ORIGIN_NOT_ALLOWED", &[]))?;
-        if !origin_allowed(origin_str, &config.allowed_origins) {
-            return Err(boxed_json_error(
-                StatusCode::FORBIDDEN,
-                "ORIGIN_NOT_ALLOWED",
-                &[],
-            ));
-        }
+            .is_ok_and(|origin| origin_allowed(origin, &config.allowed_origins)),
+        _ => false,
+    };
+    if !allowed {
+        return Err(ORIGIN_NOT_ALLOWED);
     }
     Ok(())
 }
 
-fn validate_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Box<HttpResponse>> {
+fn validate_content_length(headers: &HeaderMap, max_bytes: usize) -> Result<(), Rejection> {
     let values: Vec<_> = headers.get_all(header::CONTENT_LENGTH).iter().collect();
     if values.len() > 1 {
-        return Err(boxed_json_error(
-            StatusCode::BAD_REQUEST,
-            "INVALID_REQUEST",
-            &[],
-        ));
+        return Err(INVALID_REQUEST);
     }
     if let Some(raw) = values.first() {
         let parsed = raw
             .to_str()
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .ok_or_else(|| boxed_json_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST", &[]))?;
+            .ok_or(INVALID_REQUEST)?;
         if parsed > max_bytes as u64 {
-            return Err(boxed_json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "PAYLOAD_TOO_LARGE",
-                &[],
-            ));
+            return Err(PAYLOAD_TOO_LARGE);
         }
     }
     Ok(())
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Result<String, Box<HttpResponse>> {
+fn extract_bearer_token(headers: &HeaderMap) -> Result<String, Rejection> {
     let auth_headers: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
     if auth_headers.len() != 1 {
-        return Err(boxed_json_error(
-            StatusCode::UNAUTHORIZED,
-            "OIDC_TOKEN_INVALID",
-            &[(header::WWW_AUTHENTICATE, "Bearer")],
-        ));
+        return Err(INVALID_TOKEN);
     }
-    let raw = auth_headers[0].to_str().map_err(|_| {
-        boxed_json_error(
-            StatusCode::UNAUTHORIZED,
-            "OIDC_TOKEN_INVALID",
-            &[(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-    })?;
-    let Some((scheme, token)) = raw.split_once(' ') else {
-        return Err(boxed_json_error(
-            StatusCode::UNAUTHORIZED,
-            "OIDC_TOKEN_INVALID",
-            &[(header::WWW_AUTHENTICATE, "Bearer")],
-        ));
-    };
+    let (scheme, token) = auth_headers[0]
+        .to_str()
+        .ok()
+        .and_then(|raw| raw.split_once(' '))
+        .ok_or(INVALID_TOKEN)?;
     if !scheme.eq_ignore_ascii_case("bearer")
         || token.is_empty()
         || token.len() > MAX_BEARER_TOKEN_BYTES
         || token.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
-        return Err(boxed_json_error(
-            StatusCode::UNAUTHORIZED,
-            "OIDC_TOKEN_INVALID",
-            &[(header::WWW_AUTHENTICATE, "Bearer")],
-        ));
+        return Err(INVALID_TOKEN);
     }
     Ok(token.to_string())
 }
@@ -470,24 +444,19 @@ fn origin_allowed(origin_raw: &str, allowed_origins: &[String]) -> bool {
     })
 }
 
-fn json_error(
-    status: StatusCode,
-    code: &str,
-    extra_headers: &[(header::HeaderName, &str)],
-) -> HttpResponse {
+fn rejected((status, code): Rejection) -> HttpResponse {
     let payload = json!({ "error": code }).to_string();
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json");
-    for (name, val) in extra_headers {
-        if let Ok(hv) = HeaderValue::from_str(val) {
-            builder = builder.header(name.clone(), hv);
-        }
+    let mut response = Response::new(Full::new(Bytes::from(payload)).boxed());
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
-    let resp = builder
-        .body(Full::new(Bytes::from(payload)).boxed())
-        .expect("valid json error response");
-    with_security_headers(resp)
+    with_security_headers(response)
 }
 
 fn with_security_headers(mut resp: HttpResponse) -> HttpResponse {
@@ -503,4 +472,25 @@ fn with_security_headers(mut resp: HttpResponse) -> HttpResponse {
     );
     headers.remove("mcp-session-id");
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_is_idle_only_without_running_requests() {
+        let running = Arc::new(watch::Sender::new(0));
+        let request = RunningRequest::start(&running);
+        let brief = Duration::from_millis(1);
+        let busy = without_requests_for(&running, brief);
+        assert!(tokio::time::timeout(brief * 20, busy).await.is_err());
+        drop(request);
+        let idle = without_requests_for(&running, brief);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), idle)
+                .await
+                .is_ok()
+        );
+    }
 }

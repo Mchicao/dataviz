@@ -1,9 +1,10 @@
 import type { RemoteDurableHead, RemoteHistoryPage, RemoteVersionMetadata } from './types';
 import { validateCanonicalInteractionIR, validateCanonicalPresentationIR, validateCanonicalSemanticModel } from './types';
 import { isRemoteChecksum, remoteHeadDocument } from './versioning';
+import { tr } from '../uiText';
 
 function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) { throw new Error('Respuesta de historial inválida.'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) { throw new Error(tr('Respuesta de historial inválida.', 'Invalid history response.')); }
   return value as Record<string, unknown>;
 }
 function positive(value: unknown): value is number { return Number.isSafeInteger(value) && Number(value) > 0; }
@@ -13,7 +14,7 @@ function metadata(value: unknown): RemoteVersionMetadata {
     || typeof row.checksum !== 'string' || !isRemoteChecksum(row.checksum)
     || typeof row.created_at !== 'string' || !Number.isFinite(Date.parse(row.created_at))
     || ![row.message, row.created_by, row.parent_version_id].every((item) => item === null || typeof item === 'string')) {
-    throw new Error('Metadatos de versión inválidos.');
+    throw new Error(tr('Metadatos de versión inválidos.', 'Invalid version metadata.'));
   }
   return row as unknown as RemoteVersionMetadata;
 }
@@ -78,10 +79,12 @@ export class RemoteHistory {
         this.detailRecency.clear();
         this.update({ details: new Map(), page: null });
       }
-      throw new Error(`No se pudo leer el historial (${String(record(body).error ?? `HTTP ${response.status}`)}). Reintenta o recarga desde el servicio.`);
+      const detail = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' && body.error.trim()
+        ? body.error : `HTTP ${response.status}`;
+      throw new Error(tr(`No se pudo leer el historial (${detail}). Reintenta o recarga desde el servicio.`, `The history could not be read (${detail}). Retry or reload from the service.`));
     }
     const envelope = record(body);
-    if (envelope.schema_version !== '1.0' || envelope.project_id !== this.project) { throw new Error('Respuesta de historial incompatible con este proyecto.'); }
+    if (envelope.schema_version !== '1.0' || envelope.project_id !== this.project) { throw new Error(tr('Respuesta de historial incompatible con este proyecto.', 'The history response does not match this project.')); }
     return envelope;
   }
   private async page(cursor: string | null, epoch: number): Promise<RemoteHistoryPage> {
@@ -94,7 +97,7 @@ export class RemoteHistory {
       || (body.has_more ? typeof body.next_cursor !== 'string' || !body.next_cursor || !rows.length : body.next_cursor !== null)
       || (body.published_version === null ? body.published_version_id !== null : !positive(body.published_version) || typeof body.published_version_id !== 'string')
       || rows.some((row, i) => !anchor || row.version_number > Number(anchor.version_number) || (i > 0 && row.version_number >= rows[i - 1].version_number))
-      || new Set(rows.map((row) => row.id)).size !== rows.length) { throw new Error('Página de historial inválida.'); }
+      || new Set(rows.map((row) => row.id)).size !== rows.length) { throw new Error(tr('Página de historial inválida.', 'Invalid history page.')); }
     return { ...body, versions: rows } as unknown as RemoteHistoryPage;
   }
   async bootstrap(): Promise<RemoteDurableHead> {
@@ -104,7 +107,7 @@ export class RemoteHistory {
     this.update({ details: new Map(), error: '', loading: true, pending: new Set(), retry: null });
     try {
       const page = await this.page(null, epoch);
-      if (!page.anchor || page.versions[0]?.id !== page.anchor.id || page.versions[0].version_number !== page.anchor.version_number) { throw new Error('El proyecto no tiene un head canónico disponible.'); }
+      if (!page.anchor || page.versions[0]?.id !== page.anchor.id || page.versions[0].version_number !== page.anchor.version_number) { throw new Error(tr('El proyecto no tiene un head canónico disponible.', 'The project has no current version available.')); }
       const head = await this.detail(page.versions[0], epoch);
       this.current(epoch);
       this.update({ loading: false, page });
@@ -123,11 +126,11 @@ export class RemoteHistory {
       const page = await this.page(previous.next_cursor, epoch);
       if (page.anchor?.id !== previous.anchor?.id || page.anchor?.version_number !== previous.anchor?.version_number
         || page.next_cursor === previous.next_cursor
-        || page.versions.some((row) => row.version_number >= previous.versions.at(-1)!.version_number)) { throw new Error('El ancla del historial cambió. Recarga desde el servicio.'); }
+        || page.versions.some((row) => row.version_number >= previous.versions.at(-1)!.version_number)) { throw new Error(tr('El ancla del historial cambió. Recarga desde el servicio.', 'The history changed. Reload from the service.')); }
       const seen = new Set(previous.versions.map((row) => row.id));
       this.update({ page: { ...page, versions: [...previous.versions, ...page.versions.filter((row) => !seen.has(row.id))] } });
     } catch (error) {
-      if (this.active() && epoch === this.epoch) { this.update({ error: error instanceof Error ? error.message : 'No se pudo leer el historial.', retry: () => { void this.more(); } }); }
+      if (this.active() && epoch === this.epoch) { this.update({ error: error instanceof Error ? error.message : tr('No se pudo leer el historial.', 'The history could not be read.'), retry: () => { void this.more(); } }); }
     } finally {
       if (this.active() && epoch === this.epoch) { this.update({ loading: false }); }
     }
@@ -136,7 +139,7 @@ export class RemoteHistory {
     this.current(epoch);
     const cached = this.state.details.get(selector.id);
     if (cached) {
-      if (cached.version_number !== selector.version_number || (selector.checksum && cached.checksum !== selector.checksum)) { throw new Error('El detalle no coincide con la versión solicitada.'); }
+      if (cached.version_number !== selector.version_number || (selector.checksum && cached.checksum !== selector.checksum)) { throw new Error(tr('El detalle no coincide con la versión solicitada.', 'The detail does not match the requested version.')); }
       this.markRecent(selector.id);
       return cached;
     }
@@ -148,9 +151,9 @@ export class RemoteHistory {
         const body = await this.read(`/${encodeURIComponent(selector.id)}`, epoch);
         const row = metadata(body.version);
         const raw = record(body.version);
-        if (row.id !== selector.id || row.version_number !== selector.version_number || (selector.checksum && row.checksum !== selector.checksum)) { throw new Error('El detalle no coincide con la versión solicitada.'); }
+        if (row.id !== selector.id || row.version_number !== selector.version_number || (selector.checksum && row.checksum !== selector.checksum)) { throw new Error(tr('El detalle no coincide con la versión solicitada.', 'The detail does not match the requested version.')); }
         const detail: RemoteDurableHead = { ...row, interaction: validateCanonicalInteractionIR(raw.interaction), presentation: validateCanonicalPresentationIR(raw.presentation), semantic: validateCanonicalSemanticModel(raw.semantic) };
-        if (detail.interaction.doc_id !== detail.presentation.doc_id) { throw new Error('El detalle canónico no coincide con su documento.'); }
+        if (detail.interaction.doc_id !== detail.presentation.doc_id) { throw new Error(tr('El detalle canónico no coincide con su documento.', 'The version detail does not match its document.')); }
         remoteHeadDocument({ head: detail, history: [], project_id: this.project, published_version: null });
         this.current(epoch);
         this.cacheDetail(detail);
@@ -172,7 +175,7 @@ export class RemoteHistory {
     this.update({ error: '', retry: null });
     try { await this.detail(selector, epoch); }
     catch (error) {
-      if (this.active() && epoch === this.epoch) { this.update({ error: error instanceof Error ? error.message : 'No se pudo leer la versión.', retry: () => { void this.inspect(selector); } }); }
+      if (this.active() && epoch === this.epoch) { this.update({ error: error instanceof Error ? error.message : tr('No se pudo leer la versión.', 'The version could not be read.'), retry: () => { void this.inspect(selector); } }); }
     }
   }
 }

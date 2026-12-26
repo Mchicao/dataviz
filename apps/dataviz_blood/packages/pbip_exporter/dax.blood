@@ -1,0 +1,227 @@
+namespace dv.pbip_exporter
+
+pub fn quote_table(name: str) -> str { "'${name.replace("'", "''")}'" }
+
+pub fn bracket_column(name: str) -> str {
+    let clean = if name.len() >= 2 && name.starts_with("[") && name.ends_with("]") {
+        name[1..name.len() - 1].clone()
+    } else {
+        name.clone()
+    }
+    "[${clean.replace("]", "]]")}]"
+}
+
+priv fn quoted_text(content: str) -> str { "\"${content.replace("\"", "\"\"")}\"" }
+
+pub fn literal_to_dax(value: std.json.Value) -> str fails { ExportError } {
+    if nonfinite_marker(value) is .Some(tag) { return tag }
+    match value {
+        .Null => "BLANK()",
+        .Bool(content) => if content { "TRUE" } else { "FALSE" },
+        .Number(number) => python_number(number.text)?,
+        .Str(content) => quoted_text(content),
+        _ => quoted_text(compact_json(value)),
+    }
+}
+
+priv fn literals_to_dax(items: buf<std.json.Value>) -> str fails { ExportError } {
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(literal_to_dax(items.get(i))?) }
+    std.text.join(out, ", ")
+}
+
+priv fn moment_part(content: str) -> Option<str> {
+    let digits = if content.starts_with("+") { content[1..].clone() } else { content.clone() }
+    if digits.is_empty() { return .None }
+    let total: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        total = total * 10 + (c - '0').to_u64()
+        if total > 4294967295 { return .None }
+    }
+    .Some("$total")
+}
+
+priv fn moment_to_dax(value: std.json.Value) -> str fails { ExportError } {
+    let content = value.as_str() ?? ""
+    let parts: Vec<str> = []
+    for part in content.replace(" ", "-").replace(":", "-").split("-") {
+        let .Some(number) = moment_part(part) else { fail value_error("invalid date literal") }
+        parts.push(number)
+    }
+    if parts.len() == 3 { return "DATE(${std.text.join(parts, ", ")})" }
+    if parts.len() != 6 { fail value_error("invalid date literal") }
+    "(DATE(${parts[0]}, ${parts[1]}, ${parts[2]}) + TIME(${parts[3]}, ${parts[4]}, ${parts[5]}))"
+}
+
+priv fn field_to_dax(entity: str, name: str) -> str {
+    if entity.is_empty() { bracket_column(name) } else { "${quote_table(entity)}${bracket_column(name)}" }
+}
+
+priv fn with_entity(expr: Expression, entity: str) -> Expression {
+    let out = expr.clone()
+    out.children = [with_entity(child, entity) for child in expr.children]
+    if (out.kind == "field_ref" || out.kind == "agg" || out.kind == "window") && out.entity.is_empty() {
+        out.entity = entity.clone()
+    }
+    out
+}
+
+pub struct Translation {
+    pub dax: str
+    pub notes: Vec<str>
+}
+
+pub fn expression_to_dax(expr: Expression, default_entity: str) -> Translation fails { ExportError } {
+    validate_expression(expr)?
+    let notes: Vec<str> = []
+    let dax = if default_entity.is_empty() {
+        translate(expr, mut notes, 0)?
+    } else {
+        translate(with_entity(expr, default_entity), mut notes, 0)?
+    }
+    Translation { dax, notes }
+}
+
+pub fn aggregate_name(name: str) -> Option<str> {
+    match name {
+        "sum" => .Some("SUM"),
+        "avg" => .Some("AVERAGE"),
+        "count" => .Some("COUNT"),
+        "count_distinct" => .Some("DISTINCTCOUNT"),
+        "min" => .Some("MIN"),
+        "max" => .Some("MAX"),
+        "median" => .Some("MEDIAN"),
+        _ => .None,
+    }
+}
+
+pub fn binary_token(op: str) -> Option<str> {
+    match op {
+        "add" => .Some("+"),
+        "sub" => .Some("-"),
+        "mul" => .Some("*"),
+        "div" => .Some("/"),
+        "concat" => .Some("&"),
+        "eq" => .Some("="),
+        "ne" => .Some("<>"),
+        "lt" => .Some("<"),
+        "le" => .Some("<="),
+        "gt" => .Some(">"),
+        "ge" => .Some(">="),
+        "and" => .Some("&&"),
+        "or" => .Some("||"),
+        _ => .None,
+    }
+}
+
+pub fn collect_entities(expr: Expression, mut out: Vec<str>, include_aggregates: bool) {
+    let counts = expr.kind == "field_ref" || (include_aggregates && expr.kind == "agg")
+    if counts && !expr.entity.is_empty() && !has_text(out, expr.entity) { out.push(expr.entity.clone()) }
+    for child in expr.children { collect_entities(child, mut out, include_aggregates) }
+}
+
+priv fn is_blank_literal(expr: Expression) -> bool { expr.kind == "literal" && expr.value.is_null() }
+
+priv fn is_numeric(expr: Expression) -> bool { expr.data_type == "integer" || expr.data_type == "decimal" }
+
+priv fn formatted(operand: str, data_type: str) -> str {
+    "FORMAT($operand, \"${if data_type == "integer" { "0" } else { "0.################" }}\")"
+}
+
+priv fn binary_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    if expr.children.len() != 2 { fail value_error("binary requires exactly two children") }
+    let left_blank = is_blank_literal(expr.children[0])
+    if (expr.op == "eq" || expr.op == "ne") && (left_blank || is_blank_literal(expr.children[1])) {
+        let inner = translate(expr.children[if left_blank { 1 } else { 0 }], mut notes, depth + 1)?
+        return if expr.op == "eq" { "ISBLANK($inner)" } else { "NOT ISBLANK($inner)" }
+    }
+    let left = translate(expr.children[0], mut notes, depth + 1)?
+    let right = translate(expr.children[1], mut notes, depth + 1)?
+    let compares = match expr.op {
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => true,
+        _ => false,
+    }
+    if compares && is_numeric(expr.children[0]) && expr.children[1].data_type == "string" {
+        left = formatted(left, expr.children[0].data_type)
+        notes.push("integer/string comparison coerced by formatting numeric left operand")
+    } else if compares && is_numeric(expr.children[1]) && expr.children[0].data_type == "string" {
+        right = formatted(right, expr.children[1].data_type)
+        notes.push("integer/string comparison coerced by formatting numeric right operand")
+    }
+    let .Some(token) = binary_token(expr.op) else {
+        fail value_error("binary op not allowed: ${dv.pycompat.repr(expr.op)}")
+    }
+    "($left $token $right)"
+}
+
+priv fn conditional_to_dax(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    if expr.children.len() != 3 { fail value_error("conditional requires condition, true and false expressions") }
+    let parts: Vec<str> = []
+    for child in expr.children { parts.push(translate(child, mut notes, depth + 1)?) }
+    "IF(${std.text.join(parts, ", ")})"
+}
+
+priv fn lookup_map_to_dax(expr: Expression) -> str fails { ExportError } {
+    let .Object { keys, values } = expr.value else {
+        fail value_error("lookup_map requires a source field name and mapping value")
+    }
+    let source = bracket_column(expr.name)
+    let parts: Vec<str> = [source.clone()]
+    let typed = keys.len() == 1 && keys.get(0) == "__typed_entries__" && values.get(0).is_array()
+    if typed {
+        for i in 0..values.get(0).len() {
+            let .Some(.List(pair)) = values.get(0).at_view(i) else { fail invalid("invalid lookup_map typed entry") }
+            if pair.len() != 2 { fail invalid("invalid lookup_map typed pair") }
+            parts.push(literals_to_dax(pair)?)
+        }
+    } else {
+        for i in 0..keys.len() { parts.push("${quoted_text(keys.get(i))}, ${literal_to_dax(values.get(i))?}") }
+    }
+    parts.push(source)
+    "SWITCH(${std.text.join(parts, ", ")})"
+}
+
+priv fn set_to_dax(expr: Expression, mut notes: Vec<str>) -> str fails { ExportError } {
+    let name = dv.pycompat.repr(expr.name)
+    let .List(members) = expr.value else {
+        notes.push("set din?mico $name: PBIP no conserva la selecci?n interactiva inicial")
+        return "FALSE()"
+    }
+    notes.push("initial set membership $name materialized; interactive mutation is not preserved")
+    if members.len() == 0 { return "BLANK()" }
+    "IF(${bracket_column(expr.entity)} IN {${literals_to_dax(members)?}}, TRUE(), BLANK())"
+}
+
+pub fn translate(expr: Expression, mut notes: Vec<str>, depth: u64) -> str fails { ExportError } {
+    if depth > MAX_EXPR_DEPTH { fail bounds("expression depth budget exceeded") }
+    match expr.kind {
+        "literal" => if expr.data_type == "date" || expr.data_type == "timestamp" { moment_to_dax(expr.value)? } else { literal_to_dax(expr.value)? },
+        "opaque" => expr.value.as_str() ?? compact_json(expr.value),
+        "field_ref" => field_to_dax(expr.entity, expr.name),
+        "parameter_ref" | "measure_ref" => bracket_column(expr.name),
+        "principal" => "USERPRINCIPALNAME()",
+        "unary" => {
+            if expr.children.is_empty() { fail value_error("unary requires exactly one child") }
+            let operand = translate(expr.children[0], mut notes, depth + 1)?
+            if expr.op == "neg" && operand.starts_with("-") {
+                "-($operand)"
+            } else if expr.op == "neg" {
+                "-$operand"
+            } else {
+                "NOT $operand"
+            }
+        }
+        "binary" => binary_to_dax(expr, mut notes, depth)?,
+        "func" => function_to_dax(expr, mut notes, depth)?,
+        "agg" => aggregate_to_dax(expr, mut notes, depth)?,
+        "modify" => modify_to_dax(expr, mut notes, depth)?,
+        "conditional" => conditional_to_dax(expr, mut notes, depth)?,
+        "lookup_map" => lookup_map_to_dax(expr)?,
+        "set_membership" => set_to_dax(expr, mut notes)?,
+        "window" => window_to_dax(expr, mut notes, depth)?,
+        "lod" => lod_to_dax(expr, mut notes, depth)?,
+        _ => fail invalid("expression kind no cubierto: ${dv.pycompat.repr(expr.kind)}"),
+    }
+}

@@ -1,0 +1,185 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const FORMULA_BYTES: u64 = 16384
+priv const SCALAR_BYTES: u64 = 4096
+priv const TOKENS: u64 = 2048
+priv const REQUEST_WORK: u64 = 1048576
+priv const DEADLINE_NANOS: u64 = 4000000000
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Text
+    Number
+    Quoted
+    Unquoted
+    Column
+    Name
+    Symbol
+    Comment
+    Table
+}
+
+priv struct Token {
+    kind: TokenKind
+    text: str
+}
+
+@derive(Copy)
+priv struct Lexeme {
+    kind: TokenKind
+    end: u64
+}
+
+priv struct Context {
+    measures: std.BTreeMap<str, str>
+    references: std.BTreeMap<str, Node>
+    folds: std.BTreeMap<u32, str>
+    digits: std.BTreeMap<u32, u32>
+    types: std.BTreeMap<str, str>
+    tables: std.BTreeMap<str, str>
+    english: bool
+    calendars: std.BTreeMap<str, str>
+    expires: u64
+    work: u64
+    output: u64
+}
+
+priv fn new_context() -> Context {
+    Context {
+        measures: std.BTreeMap.new<str, str>(),
+        references: std.BTreeMap.new<str, Node>(),
+        folds: std.BTreeMap.new<u32, str>(),
+        digits: std.BTreeMap.new<u32, u32>(),
+        types: std.BTreeMap.new<str, str>(),
+        tables: std.BTreeMap.new<str, str>(),
+        english: false,
+        calendars: std.BTreeMap.new<str, str>(),
+        expires: std.perf.now_ns() + DEADLINE_NANOS,
+        work: 0,
+        output: 128,
+    }
+}
+
+priv fn reference_key(table: str, name: str) -> str { "${table.len()}:$table$name" }
+
+priv fn folded(context: Context, text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x80 {
+            dv.dax_parser.chars.push_lower(mut out, c)
+        } else if context.folds.get_view(c) is .Some(mapped) {
+            out.push(mapped)
+        } else {
+            dv.dax_parser.chars.push_lower(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn spend(mut context: Context) fails { Fail } {
+    context.work += 1
+    if context.work > REQUEST_WORK || std.perf.now_ns() >= context.expires { fail .Exhausted }
+}
+
+priv fn bracketed_end(text: str, open: u64) -> Option<u64> {
+    if open >= text.len() || text.byte(open) != '[' { return .None }
+    let at = open + 1
+    while at < text.len() && text.byte(at) != ']' { at += 1 }
+    if at == open + 1 || at >= text.len() { return .None }
+    .Some(at + 1)
+}
+
+priv fn number_lexeme(text: str, start: u64) -> Option<u64> {
+    let whole = dv.dax_parser.chars.after_decimals(text, start)
+    if whole < text.len() && text.byte(whole) == '.' {
+        let fraction = dv.dax_parser.chars.after_decimals(text, whole + 1)
+        if fraction > whole + 1 { return .Some(fraction) }
+    }
+    if whole > start { .Some(whole) } else { .None }
+}
+
+priv fn comment_end(text: str, start: u64) -> Option<u64> {
+    if dv.dax_parser.chars.has_at(text, start, "--") || dv.dax_parser.chars.has_at(text, start, "//") {
+        let at = start + 2
+        while at < text.len() && text.byte(at) != '\r' && text.byte(at) != '\n' { at += 1 }
+        return .Some(at)
+    }
+    if !dv.dax_parser.chars.has_at(text, start, "/*") { return .None }
+    let close: Option<u64> = try text.find_from("*/", start + 2)
+    let .Some(at) = close else { return .None }
+    .Some(at + 2)
+}
+
+priv fn table_lexeme(text: str, start: u64, contextual: bool) -> Lexeme fails { Fail } {
+    let .Some(end) = dv.dax_parser.chars.quoted_end(text, start, '\'') else { fail .Unsupported }
+    let open = if contextual { dv.dax_parser.chars.trim_start_at(text, end) } else { end }
+    if bracketed_end(text, open) is .Some(close) { return Lexeme { kind: .Quoted, end: close } }
+    if !contextual { fail .Unsupported }
+    Lexeme { kind: .Table, end }
+}
+
+priv fn name_end(text: str, start: u64, contextual: bool) -> u64 {
+    if contextual { return dv.dax_parser.chars.after_word(text, start) }
+    let at = start
+    while at < text.len() && dv.dax_parser.chars.is_ascii_word(text.byte(at).to_u32()) { at += 1 }
+    at
+}
+
+priv fn starts_name(c: u32, contextual: bool) -> bool {
+    if c < 0x80 || !contextual { return dv.dax_parser.chars.is_ascii_start(c) }
+    dv.pycompat.is_alpha(c)
+}
+
+priv fn symbol_lexeme(text: str, start: u64, contextual: bool) -> Lexeme fails { Fail } {
+    let first = text.byte(start)
+    if contextual {
+        for wide in ["&&", "||", "==", "<>", "<=", ">="] {
+            if dv.dax_parser.chars.has_at(text, start, wide) { return Lexeme { kind: .Symbol, end: start + 2 } }
+        }
+    }
+    let known = match first {
+        '+' | '-' | '*' | '/' | '&' | '(' | ')' | ',' => true,
+        '=' | '<' | '>' | '{' | '}' | '.' => contextual,
+        _ => false,
+    }
+    if !known { fail .Unsupported }
+    Lexeme { kind: .Symbol, end: start + 1 }
+}
+
+priv fn lexeme(text: str, start: u64, contextual: bool) -> Lexeme fails { Fail } {
+    if contextual && comment_end(text, start) is .Some(end) { return Lexeme { kind: .Comment, end } }
+    let first = text.byte(start)
+    if first == '"' {
+        let .Some(end) = dv.dax_parser.chars.quoted_end(text, start, '"') else { fail .Unsupported }
+        return Lexeme { kind: .Text, end }
+    }
+    if number_lexeme(text, start) is .Some(end) { return Lexeme { kind: .Number, end } }
+    if first == '\'' { return table_lexeme(text, start, contextual)? }
+    if first == '[' {
+        let .Some(end) = bracketed_end(text, start) else { fail .Unsupported }
+        return Lexeme { kind: .Column, end }
+    }
+    if starts_name(std.text.decode_char(text, start).c, contextual) {
+        let end = name_end(text, start, contextual)
+        if !contextual && bracketed_end(text, end) is .Some(close) { return Lexeme { kind: .Unquoted, end: close } }
+        return Lexeme { kind: .Name, end }
+    }
+    symbol_lexeme(text, start, contextual)?
+}
+
+priv fn tokenize(text: str, contextual: bool, mut context: Context) -> Vec<Token> fails { Fail } {
+    if text.len() > FORMULA_BYTES { fail .Unsupported }
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    loop {
+        at = dv.dax_parser.chars.after_space(text, at)
+        if at >= text.len() { return tokens }
+        spend(mut context)?
+        let found = lexeme(text, at, contextual)?
+        let start = at
+        at = found.end
+        if found.kind == TokenKind.Comment { continue }
+        if found.end - start > SCALAR_BYTES || tokens.len() >= TOKENS { fail .Unsupported }
+        tokens.push(Token { kind: found.kind, text: text[start..found.end].clone() })
+    }
+}

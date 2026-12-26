@@ -1,0 +1,71 @@
+namespace dv.pbir_importer
+
+priv fn only_text(v: std.json.Value, key: str) -> Option<str> {
+    let items = array(v, key)
+    if items.len() != 1 { return .None }
+    items[0].as_str()
+}
+
+priv fn only_table(t: Tree, name: str) -> Option<TableInfo> {
+    let .Some(found) = t.tables.get_cloned(name) else { return .None }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn count_columns(table: TableInfo, name: str) -> u64 {
+    let count: u64 = 0
+    for c in table.columns { if c.name == name { count += 1 } }
+    count
+}
+
+priv fn is_local_date_table(t: Tree, fact: str, column: str, local: str, date: str, target: str) -> bool {
+    let .Some(table) = only_table(t, local) else { return false }
+    let marks: Vec<str> = []
+    for item in table.annotations { if item.0 == "__PBI_LocalDateTable" { marks.push(item.1.clone()) } }
+    let dates: Vec<ColumnInfo> = []
+    for c in table.columns { if c.name == date && !c.calculated { dates.push(c.clone()) } }
+    if marks.len() != 1 || table.partitions.len() != 1 || dates.len() != 1 { return false }
+    let quoted = "'${fact.replace("'", "''")}'[$column]"
+    let calendar = "Calendar(Date(Year(MIN($quoted)), 1, 1), Date(Year(MAX($quoted)), 12, 31))"
+    dv.pycompat.lower(dv.pycompat.strip(marks[0])) == "true"
+        && dv.pycompat.lower(table.partitions[0].0) == "calculated"
+        && std.text.join(dv.pycompat.split_whitespace(table.partitions[0].1), " ") == calendar
+        && dates[0].hint == "datetime"
+        && count_columns(table, target) == 1
+}
+
+priv fn date_target(t: Tree, fact: str, column: ColumnInfo, variation: std.json.Value, level: HierarchyLevel) -> Option<(str, str)> {
+    let .Some(links) = t.relationships.get_view(s(variation, "relationship")) else { return .None }
+    if links.len() != 1 { return .None }
+    let attrs = links[0].0.clone()
+    let properties = links[0].1.clone()
+    let .Some(date) = only_text(attrs, "to_columns") else { return .None }
+    let .Some(target) = level.column else { return .None }
+    let cross = s(attrs, "cross_filter")
+    let cardinality = s(attrs, "cardinality")
+    let valid = s(attrs, "from_table") == fact && only_text(attrs, "from_columns") == .Some(column.name.clone())
+        && s(attrs, "to_table") == level.table && yes(attrs, "is_active")
+        && (cross == "single" || cross == "oneDirection") && (cardinality.is_empty() || cardinality == "many_to_one")
+        && s(properties, "joinOnDateBehavior") == "datePartOnly" && (column.hint == "datetime" || column.hint == "date")
+    if valid && is_local_date_table(t, fact, column.name, level.table, date, target) { .Some((level.table.clone(), target.clone())) } else { .None }
+}
+
+priv fn auto_date_levels(t: Tree) -> std.BTreeMap<str, Option<(str, str)>> {
+    let resolved = std.BTreeMap.new<str, Option<(str, str)>>()
+    let levels = [entry.1.clone() for entry in t.levels.entries_cloned()]
+    for column in t.columns {
+        for variation in column.variations {
+            let .Some(name) = get(variation, "name").as_str() else { continue }
+            let .Some(fallback) = get(variation, "default_hierarchy").as_str() else { continue }
+            let count: u64 = 0
+            for other in column.variations { if s(other, "name") == name { count += 1 } }
+            let place = split_property_ref(fallback)
+            for level in levels {
+                if level.table != place.0 || level.hierarchy != place.1 || level.column.is_none() { continue }
+                let key = path_key([column.table.clone(), column.name.clone(), name.clone(), place.1.clone(), level.level.clone()])
+                let value: Option<(str, str)> = if count == 1 && !resolved.contains(key) { date_target(t, column.table, column, variation, level) } else { .None }
+                resolved.insert(key, value)
+            }
+        }
+    }
+    resolved
+}

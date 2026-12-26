@@ -1,0 +1,313 @@
+namespace dv.pbip_exporter
+
+priv fn text(value: std.json.Value, key: str, fallback: str) -> str {
+    match value.get_view(key) {
+        .Some(found) => found.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn flag(value: std.json.Value, key: str, fallback: bool) -> bool {
+    match value.get_view(key) {
+        .Some(found) => found.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn real(value: std.json.Value, key: str, fallback: f64) -> f64 {
+    match value.get_view(key) {
+        .Some(.Number(number)) => std.num.parse_f64(number.text) catch { std.Malformed { .. } => fallback },
+        _ => fallback,
+    }
+}
+
+priv fn whole(value: std.json.Value, key: str) -> i64 {
+    match value.get_view(key) {
+        .Some(found) => found.as_i64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn any_value(value: std.json.Value, key: str) -> std.json.Value {
+    match value.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn values(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+        }
+    }
+    out
+}
+
+priv fn count(value: std.json.Value, key: str) -> u64 {
+    match value.get_view(key) {
+        .Some(list) => list.len(),
+        .None => 0,
+    }
+}
+
+priv fn texts(value: std.json.Value, key: str) -> Vec<str> { [item.as_str() ?? "" for item in values(value, key)] }
+
+priv fn built<T>(value: std.json.Value, key: str, build: fn(std.json.Value) -> T) -> Vec<T> {
+    let out: Vec<T> = []
+    if value.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(build(item)) }
+        }
+    }
+    out
+}
+
+priv fn optional<T>(value: std.json.Value, key: str, build: fn(std.json.Value) -> T) -> Vec<T> {
+    let out: Vec<T> = []
+    if value.get_view(key) is .Some(found) {
+        if !found.is_null() { out.push(build(found)) }
+    }
+    out
+}
+
+priv fn build_expressions(value: std.json.Value, key: str) -> Vec<Expression> {
+    let out: Vec<Expression> = []
+    if value.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(build_expression(item)) }
+        }
+    }
+    out
+}
+
+priv fn build_optional_expression(value: std.json.Value) -> Vec<Expression> {
+    let out: Vec<Expression> = []
+    if value.get_view("expression") is .Some(found) {
+        if !found.is_null() { out.push(build_expression(found)) }
+    }
+    out
+}
+
+pub fn build_expression(value: std.json.Value) -> Expression {
+    Expression {
+        kind: text(value, "kind", ""),
+        value: any_value(value, "value"),
+        data_type: text(value, "data_type", "unknown"),
+        name: text(value, "name", ""),
+        entity: text(value, "entity", ""),
+        op: text(value, "op", ""),
+        children: build_expressions(value, "children"),
+    }
+}
+
+priv fn build_field(value: std.json.Value) -> Field {
+    Field {
+        name: text(value, "name", ""),
+        data_type: text(value, "data_type", "unknown"),
+        is_key: flag(value, "is_key", false),
+        hidden: flag(value, "hidden", false),
+        description: text(value, "description", ""),
+        expression: build_optional_expression(value),
+    }
+}
+
+priv fn build_entity(value: std.json.Value) -> Entity {
+    Entity {
+        name: text(value, "name", ""),
+        fields: built(value, "fields", build_field),
+        hidden: flag(value, "hidden", false),
+    }
+}
+
+priv fn build_relationship(value: std.json.Value) -> Relationship {
+    Relationship {
+        name: text(value, "name", ""),
+        from_entity: text(value, "from_entity", ""),
+        from_fields: texts(value, "from_fields"),
+        to_entity: text(value, "to_entity", ""),
+        to_fields: texts(value, "to_fields"),
+        cardinality: text(value, "cardinality", "many_to_one"),
+        cross_filter: text(value, "cross_filter", "single"),
+        active: flag(value, "active", true),
+        date_part: text(value, "join_key_mode", "exact") == "date_part",
+    }
+}
+
+priv fn build_metric(value: std.json.Value) -> Metric {
+    Metric {
+        name: text(value, "name", ""),
+        expression: build_expression(any_value(value, "expression")),
+        entity: text(value, "entity", ""),
+        format_string: text(value, "format_string", ""),
+        hidden: flag(value, "hidden", false),
+    }
+}
+
+priv fn build_parameter(value: std.json.Value) -> Parameter {
+    Parameter {
+        name: text(value, "name", ""),
+        data_type: text(value, "data_type", ""),
+        is_set: flag(value, "is_set", false),
+        default_value: any_value(value, "default_value"),
+        allowed_values: values(value, "allowed_values"),
+        expression: build_optional_expression(value),
+        description: text(value, "description", ""),
+    }
+}
+
+priv fn build_filter(value: std.json.Value) -> Filter {
+    Filter {
+        name: text(value, "name", ""),
+        target: build_expression(any_value(value, "target")),
+        operator: text(value, "operator", ""),
+        values: values(value, "values"),
+        applies_to: texts(value, "applies_to"),
+        context: flag(value, "context", false),
+    }
+}
+
+priv fn build_rls_expression(value: std.json.Value) -> Expression { build_expression(any_value(value, "expression")) }
+
+pub fn build_model(value: std.json.Value) -> SemanticModel {
+    SemanticModel {
+        schema_version: text(value, "schema_version", ""),
+        name: text(value, "name", ""),
+        entities: built(value, "entities", build_entity),
+        relationships: built(value, "relationships", build_relationship),
+        metrics: built(value, "metrics", build_metric),
+        parameters: built(value, "parameters", build_parameter),
+        filters: built(value, "filters", build_filter),
+        rls_expressions: built(value, "rls_intents", build_rls_expression),
+    }
+}
+
+priv fn build_row(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(cell) { out.push(cell.to_owned()) }
+    }
+    out
+}
+
+priv fn build_datasets(value: std.json.Value) -> Vec<Dataset> {
+    let out: Vec<Dataset> = []
+    let .Some(.Object { keys, values: items }) = value.get_view("datasets") else { return out }
+    for i in 0..keys.len() {
+        let source = items.get(i)
+        out.push(Dataset {
+            key: keys.get(i).clone(),
+            name: text(source, "name", ""),
+            columns: texts(source, "columns"),
+            rows: built(source, "rows", build_row),
+        })
+    }
+    out
+}
+
+priv fn build_binding(value: std.json.Value) -> Binding {
+    let aggregation: Option<str> = .None
+    if value.get_view("aggregation") is .Some(found) { aggregation = found.as_str() }
+    Binding {
+        field_name: text(value, "field_name", ""),
+        role: text(value, "role", ""),
+        aggregation,
+        display_name: text(value, "display_name", ""),
+    }
+}
+
+priv fn build_geometry(value: std.json.Value) -> Geometry {
+    Geometry {
+        x: real(value, "x", 0.0),
+        y: real(value, "y", 0.0),
+        width: real(value, "width", 400.0),
+        height: real(value, "height", 300.0),
+        z_index: whole(value, "z_index"),
+    }
+}
+
+pub fn build_visual(value: std.json.Value) -> Visual {
+    Visual {
+        visual_id: text(value, "visual_id", ""),
+        intent: text(value, "intent", ""),
+        title: text(value, "title", ""),
+        geometry: build_geometry(any_value(value, "geometry")),
+        bindings: built(value, "bindings", build_binding),
+        is_visible: flag(value, "is_visible", true),
+    }
+}
+
+pub fn build_page(value: std.json.Value) -> Page {
+    Page {
+        page_id: text(value, "page_id", ""),
+        name: text(value, "name", ""),
+        display_name: text(value, "display_name", ""),
+        width: real(value, "width", 1280.0),
+        height: real(value, "height", 720.0),
+        visuals: built(value, "visuals", build_visual),
+    }
+}
+
+priv fn build_presentation(value: std.json.Value) -> Presentation {
+    Presentation { schema_version: text(value, "schema_version", ""), pages: built(value, "pages", build_page) }
+}
+
+priv fn build_condition(value: std.json.Value) -> Condition {
+    Condition {
+        filter_id: text(value, "filter_id", ""),
+        name: text(value, "name", ""),
+        target_field: text(value, "target_field", ""),
+        operator: text(value, "operator", ""),
+        values: values(value, "values"),
+        scope: text(value, "scope", "page"),
+        target_visual_ids: texts(value, "target_visual_ids"),
+        is_interactive_slicer: flag(value, "is_interactive_slicer", false),
+    }
+}
+
+priv fn build_cross_filter(value: std.json.Value) -> CrossFilter {
+    CrossFilter {
+        rule_id: text(value, "rule_id", ""),
+        source_visual_id: text(value, "source_visual_id", ""),
+        target_visual_ids: texts(value, "target_visual_ids"),
+        behavior: text(value, "behavior", "filter"),
+        bidirectional: flag(value, "bidirectional", false),
+    }
+}
+
+priv fn build_page_interaction(value: std.json.Value) -> PageInteraction {
+    PageInteraction {
+        page_id: text(value, "page_id", ""),
+        selections: count(value, "selections"),
+        filters: built(value, "filters", build_condition),
+        cross_filters: built(value, "cross_filters", build_cross_filter),
+        drills: count(value, "drills"),
+        tooltips: count(value, "tooltips"),
+        navigations: count(value, "navigations"),
+    }
+}
+
+priv fn build_interaction(value: std.json.Value) -> Interaction {
+    Interaction {
+        schema_version: text(value, "schema_version", ""),
+        global_filters: built(value, "global_filters", build_condition),
+        pages: built(value, "pages", build_page_interaction),
+    }
+}
+
+pub fn build_request(value: std.json.Value) -> ExportRequest {
+    ExportRequest {
+        protocol: text(value, "protocol", ""),
+        operation: text(value, "operation", ""),
+        origin: text(value, "origin", "unknown"),
+        display_name: text(value, "display_name", ""),
+        relationship_strategy: text(value, "relationship_strategy", ""),
+        model: optional(value, "model", build_model),
+        datasets: build_datasets(value),
+        presentation: optional(value, "presentation", build_presentation),
+        interaction: optional(value, "interaction", build_interaction),
+        expression: build_optional_expression(value),
+        default_entity: text(value, "default_entity", ""),
+    }
+}

@@ -1,0 +1,180 @@
+namespace dv.dataviz_mcp
+
+pub fn find_group(name: str) -> Option<Group> {
+    for group in task_groups() {
+        if group.name == name { return .Some(group.clone()) }
+    }
+    .None
+}
+
+pub fn find_action(group: Group, name: str) -> Option<Action> {
+    for action in group.actions {
+        if action.name == name { return .Some(action.clone()) }
+    }
+    .None
+}
+
+pub fn recognizes_task(name: str) -> bool { find_group(name).is_some() }
+
+pub fn action_signature(action: Action) -> str {
+    let fields = action.required.clone()
+    for key in action.optional { fields.push("$key?") }
+    "${action.name}(${std.text.join(fields, ",")})"
+}
+
+priv fn signatures_of(actions: Vec<Action>) -> Vec<str> { [action_signature(action) for action in actions] }
+
+pub fn task_usage(name: str) -> Option<str> {
+    let .Some(group) = find_group(name) else { return .None }
+    .Some("$name action=${std.text.join(signatures_of(group.actions), " | ")}")
+}
+
+pub fn action_schema(name: str, action: str) -> std.json.Value fails { ToolFailure } {
+    let problem = "Unknown grouped action. Omit action to discover the tool."
+    let .Some(group) = find_group(name) else { fail invalid_argument(problem) }
+    let .Some(selected) = find_action(group, action) else { fail invalid_argument(problem) }
+    let fields = Record.new()
+    let choice = Record.new()
+    choice.put("type", text("string"))
+    choice.put("const", text(selected.name))
+    fields.put("action", choice.finish())
+    let required: Vec<str> = ["action"]
+    for key in selected.required {
+        fields.put(key, task_property(key, name))
+        required.push(key.clone())
+    }
+    for key in selected.optional { fields.put(key, task_property(key, name)) }
+    closed_schema(fields.finish(), required)
+}
+
+pub fn task_signatures(name: str, action: Option<str>, terms: Vec<str>) -> Option<std.json.Value> fails { ToolFailure } {
+    let .Some(group) = find_group(name) else {
+        if action.is_some() { fail invalid_argument("Use detail=full for this tool.") }
+        return .None
+    }
+    let matching: Vec<Action> = []
+    for candidate in group.actions {
+        let kept = match action {
+            .Some(key) => key == candidate.name,
+            .None => true,
+        }
+        if kept { matching.push(candidate.clone()) }
+    }
+    if matching.is_empty() { fail invalid_argument("Unknown action. Omit action to list available signatures.") }
+    let out = Record.new()
+    out.put("required", text("action"))
+    out.put("signatures", texts(signatures_of(matching)))
+    out.put("optional", text("?"))
+    let takes_steps = false
+    for candidate in matching {
+        if candidate.optional.contains("steps") || candidate.required.contains("steps") { takes_steps = true }
+    }
+    if name == "manage_data_sources" && takes_steps {
+        out.put("example_step", literal(r#"{"op":"rename","column":"old","to":"new"}"#))
+        let steps = matching_steps(terms)
+        if !steps.is_empty() { out.put("steps", texts(steps)) }
+    }
+    .Some(out.finish())
+}
+
+priv fn property_source(key: str, group: str) -> str {
+    match key {
+        "csv_text" =>
+            r#"{"oneOf":[{"type":"array","items":{"type":"string","pattern":"^[^\\r\\n]*$"},"minItems":1},{"type":"string","minLength":1,"maxLength":60000}],"description":"Inline UTF-8 CSV including header, max 60000 characters in MCP. The web app accepts 64 MiB and 1,000,000 rows per direct upload. Prefer lines like [\"a,b\",\"x,1\"] to avoid shell escaping. No paths or URLs."}"#,
+        "tables" =>
+            r#"{"type":"object","additionalProperties":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string","pattern":"^[^\\r\\n]*$"},"minItems":1}]},"description":"Named CSV strings or line arrays for append/join."}"#,
+        "steps" =>
+            r#"{"type":"array","maxItems":64,"items":{"type":"object","required":["op"]},"description":"Ordered steps, e.g. {\"op\":\"rename\",\"column\":\"old\",\"to\":\"new\"}. Fetch recipe before reimport or send [] for unchanged input."}"#,
+        "source_id" => if group == "manage_data_sources" {
+            r#"{"type":"string","maxLength":128}"#
+        } else {
+            r#"{"type":"string","maxLength":200}"#
+        },
+        "target_version" => r#"{"type":"integer","minimum":1}"#,
+        "entity" => if group == "migrated_connections" || group == "manage_data_sources" {
+            r#"{"type":"string","maxLength":500}"#
+        } else {
+            r#"{"type":"string"}"#
+        },
+        "entities" =>
+            r#"{"type":"array","minItems":1,"maxItems":50,"items":{"type":"string","minLength":1,"maxLength":500},"description":"Table names from list."}"#,
+        "version_id" => if group == "manage_knowledge" {
+            r#"{"type":"string","maxLength":200}"#
+        } else {
+            r#"{"type":"string"}"#
+        },
+        "target" =>
+            r#"{"type":"string","enum":["entity","field","metric","parameter","filter","relationship","rls_intent"],"description":"Search accepts entity, field or metric. Inspect accepts all except field."}"#,
+        "access_level" => r#"{"type":"string","enum":["viewer","editor"]}"#,
+        "current_access" => r#"{"type":"string","enum":["none","viewer","editor"]}"#,
+        "member_id" | "display_name" | "search" => r#"{"type":"string","maxLength":200}"#,
+        "source_kind" => r#"{"type":"string","enum":["tableau","power_bi"]}"#,
+        "source_name" => r#"{"type":"string","maxLength":255}"#,
+        "content_base64" =>
+            r#"{"type":"string","maxLength":900000,"description":"Whole .twb, .twbx, .pbix, .pbit or zipped PBIP file in standard base64. Use upload_link for larger files."}"#,
+        "profile_id" => r#"{"type":"string","maxLength":128}"#,
+        "title" => r#"{"type":"string","maxLength":1000}"#,
+        "source_key" => r#"{"type":"string","description":"Existing authorized upload key, never a URL or local path."}"#,
+        "section" => r#"{"type":"string","enum":["semantic","presentation","interaction"]}"#,
+        "idempotency_key" =>
+            r#"{"type":"string","maxLength":255,"description":"Unique request ID. Reuse only for the same request."}"#,
+        "base_checksum" | "content_checksum" => r#"{"type":"string","pattern":"^[a-f0-9]{64}$"}"#,
+        "base_version" => r#"{"type":"integer","minimum":1,"maximum":999999999}"#,
+        "interval_seconds" => r#"{"type":"integer","minimum":60,"maximum":604800}"#,
+        "next_due_at" => r#"{"type":"string","format":"date-time"}"#,
+        "missed_run_policy" => r#"{"type":"string","enum":["coalesce","skip"]}"#,
+        "max_attempts" => r#"{"type":"integer","minimum":1,"maximum":5}"#,
+        "enabled" => r#"{"type":"boolean"}"#,
+        "offset" => r#"{"type":"integer","minimum":0}"#,
+        "limit" => if group == "export_dashboard" {
+            r#"{"type":"integer","minimum":1,"maximum":2048,"description":"JSON characters per page."}"#
+        } else {
+            r#"{"type":"integer","minimum":1,"maximum":100}"#
+        },
+        "document_id" => r#"{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,100}$"}"#,
+        "text" => r#"{"type":"string","minLength":1,"maxLength":32000}"#,
+        "source_url" =>
+            r#"{"type":"string","description":"HTTPS citation without credentials, query or fragment."}"#,
+        _ => r#"{"type":"string"}"#,
+    }
+}
+
+pub fn task_property(key: str, group: str) -> std.json.Value { literal(property_source(key, group)) }
+
+priv fn is_shared_field(group: Group, key: str) -> bool {
+    for action in group.actions {
+        if !action.required.contains(key) { return false }
+    }
+    true
+}
+
+priv fn group_tool(group: Group) -> Tool {
+    let fields = Record.new()
+    let choice = Record.new()
+    choice.put("type", text("string"))
+    choice.put("enum", texts([action.name.clone() for action in group.actions]))
+    choice.put(
+        "description",
+        text("Only these fields (? optional): ${std.text.join(signatures_of(group.actions), "; ")}"),
+    )
+    fields.put("action", choice.finish())
+    for action in group.actions {
+        for key in action.required { fields.put(key, task_property(key, group.name)) }
+        for key in action.optional { fields.put(key, task_property(key, group.name)) }
+    }
+    let required: Vec<str> = ["action"]
+    for key in group.actions[0].required {
+        if is_shared_field(group, key) { required.push(key.clone()) }
+    }
+    make_tool(
+        group.name,
+        group.title,
+        group.description,
+        fields.finish(),
+        required,
+        group.access,
+        group.access is .Read,
+    )
+}
+
+pub fn task_tools() -> Vec<Tool> { [group_tool(group) for group in task_groups()] }

@@ -1,0 +1,278 @@
+namespace dv.service_http_check
+
+pub shareable service Stopper {
+    fn stop();
+    fn reset();
+}
+
+pub layer Stopper.Memory: Stopper, dv.service_http.Shutdown {
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn requested() -> bool { stopped.load(.SeqCst) }
+    fn stop() { stopped.store(true, .SeqCst) }
+    fn reset() { stopped.store(false, .SeqCst) }
+}
+
+priv struct Multiplex {
+    line: Line
+    codec: http.H2Conn
+    out: std.bytes.Bytes
+}
+
+priv struct StreamReply {
+    status: str
+    length: str
+    body: std.bytes.Bytes
+    ended: bool
+    reset: Option<u32>
+}
+
+priv fn new_stream_reply() -> StreamReply {
+    StreamReply { status: "", length: "", body: std.bytes.Bytes.new(), ended: false, reset: .None }
+}
+
+priv fn multiplex(port: u16) -> Multiplex needs { std.sys.Net, std.sys.Poll } fails { Failed } {
+    let line = dial(port)?
+    let out = std.bytes.Bytes.new()
+    let codec = http.H2Conn.open(.Client, http.H2Config { mode: .Streaming, max_body: 67108864 }, mut out)
+    Multiplex { line, codec, out }
+}
+
+priv fn field(name: str, value: str) -> http.H2Field { http.H2Field.new(std.bytes.of_str(name), std.bytes.of_str(value)) }
+
+priv fn ask(mut talk: Multiplex, method: str, path: str, extra: Vec<(str, str)>, ends: bool) -> u32 fails { Failed } {
+    let fields: Vec<http.H2Field> = [field(":method", method), field(":scheme", "http"), field(":authority", "testserver"), field(":path", path), field("authorization", "Bearer reader")]
+    for (name, value) in extra { fields.push(field(name, value)) }
+    talk.codec.open_stream(fields, ends, mut talk.out) catch { problem => fail Failed { what: "open stream: ${problem.stream}" } }
+}
+
+priv fn send(mut talk: Multiplex) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    put(mut talk.line, talk.out.view_of())
+    talk.out.clear()
+}
+
+priv fn note(mut replies: std.BTreeMap<u32, StreamReply>, mut talk: Multiplex, event: http.H2StreamEvent) {
+    match event {
+        .Headers { stream, headers, end_stream } => {
+            let found = replies.remove(stream) ?? new_stream_reply()
+            found.status = http.h2_text(headers, ":status") ?? ""
+            found.length = http.h2_text(headers, "content-length") ?? ""
+            found.ended = end_stream
+            replies.insert(stream, found)
+        }
+        .Data { stream, bytes, end_stream } => {
+            let found = replies.remove(stream) ?? new_stream_reply()
+            found.body.push_bytes(bytes.view_of())
+            found.ended = end_stream
+            replies.insert(stream, found)
+            let _ = try talk.codec.release_stream_capacity(stream, bytes.len(), mut talk.out)
+        }
+        .Reset { stream, code } => {
+            let found = replies.remove(stream) ?? new_stream_reply()
+            found.reset = .Some(code)
+            replies.insert(stream, found)
+        }
+        _ => {}
+    }
+}
+
+priv fn listen_until(mut talk: Multiplex, mut replies: std.BTreeMap<u32, StreamReply>, ended: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    loop {
+        let at: u64 = 0
+        loop {
+            match (try talk.codec.receive_stream(talk.line.received.view_of(), mut at, mut talk.out)) {
+                .Ok(.Some(event)) => note(mut replies, mut talk, event),
+                .Ok(.None) => break (),
+                .Err(problem) => fail Failed { what: "HTTP/2 error on stream ${problem.stream}" },
+            }
+        }
+        talk.line.received.consume(at)
+        send(mut talk)
+        let count: u64 = 0
+        replies.for_each({ _, reply => if reply.ended || reply.reset.is_some() { count += 1 } })
+        if count >= ended { return () }
+        if !more(mut talk.line) { fail Failed { what: "the server closed an HTTP/2 connection" } }
+    }
+}
+
+priv fn leave(move talk: Multiplex) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Multiplex { line, .. } = move talk
+    hang_up(move line)
+}
+
+priv fn told(replies: std.BTreeMap<u32, StreamReply>, id: u32) -> StreamReply { replies.get_cloned(id) ?? new_stream_reply() }
+
+priv fn converse(mut talk: Multiplex) needs { Calls } fails { Failed } {
+    let read = ask(mut talk, "GET", RUNTIME, [], true)?
+    let head = ask(mut talk, "HEAD", RUNTIME, [], true)?
+    let query = ask(mut talk, "POST", SINGLE, [("content-type", "application/json")], false)?
+    let half = QUERY.len() / 2
+    let _ = try talk.codec.send_data(query, std.bytes.of_str(QUERY[0..half]), false, mut talk.out)
+    send(mut talk)
+    let replies = std.BTreeMap.new<u32, StreamReply>()
+    listen_until(mut talk, mut replies, 2)?
+    require(told(replies, read).status == "200", "GET over HTTP/2: ${told(replies, read).status}")?
+    require(told(replies, read).length == "${told(replies, read).body.len()}", "length over HTTP/2")?
+    require(told(replies, head).status == "200" && told(replies, head).body.is_empty(), "HEAD over HTTP/2")?
+    require(!told(replies, query).ended, "an answer came before the whole body")?
+    let _ = try talk.codec.send_data(query, std.bytes.of_str(QUERY[half..]), true, mut talk.out)
+    send(mut talk)
+    listen_until(mut talk, mut replies, 3)?
+    let text = std.text.from_utf8_lossy(told(replies, query).body.view_of())
+    require(same(value(text), value(json_text(dataset(0)))), "query over HTTP/2: $text")?
+    let long = "x".repeat(17000)
+    let heavy = ask(mut talk, "GET", RUNTIME, [("x-long", long)], true)?
+    let refused = ask(mut talk, "POST", SINGLE, [("content-length", "2097153")], false)?
+    send(mut talk)
+    listen_until(mut talk, mut replies, 5)?
+    require(told(replies, heavy).status == "431", "oversized fields: ${told(replies, heavy).status}")?
+    require(told(replies, refused).status == "413", "oversized body: ${told(replies, refused).status}")?
+}
+
+pub fn requests_share_an_http2_connection(c: Client) needs { Calls } fails { Failed } {
+    let talk = multiplex(c.port)?
+    let outcome = try converse(mut talk)
+    leave(move talk)
+    outcome?
+}
+
+pub fn heads_are_as_large_as_in_rust(c: Client) needs { Calls } fails { Failed } {
+    let long = "x".repeat(200000)
+    c.send("GET", RUNTIME, "reader", "", [("cookie", long)])?.is(200, "a long header")?
+    let many: Vec<(str, str)> = [("x-$i", "1") for i in 0..90]
+    c.send("GET", RUNTIME, "reader", "", many)?.is(200, "ninety headers")?
+    for i in 0..20 { many.push(("y-$i", "1")) }
+    let refused = c.send("GET", RUNTIME, "reader", "", many)?
+    refused.is(431, "too many headers")?
+    require(refused.text.is_empty() && (refused.header("connection") ?? "") == "close", "a refusal has no body")?
+    c.send("BREW", RUNTIME, "reader", "", [])?.is(405, "an unknown method")?
+    c.exchange(bytes("GET http://testserver/healthz HTTP/1.1\r\n\r\n"), "GET")?.is(200, "an absolute target")?
+    let old = c.exchange(bytes("GET /healthz HTTP/1.0\r\nhost: testserver\r\nconnection: keep-alive\r\n\r\n"), "GET")?
+    require(old.head.starts_with("HTTP/1.0 200") && (old.header("connection") ?? "") == "keep-alive", "an HTTP/1.0 request")?
+}
+
+pub fn slow_clients_do_not_hold_workers(c: Client) needs { Calls } fails { Failed } {
+    let slow = Vec.new_linear<Line>()
+    for _ in 0..80 {
+        match (try dial(c.port)) {
+            .Ok(line) => {
+                put(mut line, bytes("GET /healthz HTTP/1.1\r\nhost: test").view_of())
+                slow.push_linear(move line)
+            }
+            .Err(_) => {}
+        }
+    }
+    let beside = try c.get("/healthz", "")
+    let answered: u64 = 0
+    Vec.drain_with<Line>(move slow) { move line =>
+        put(mut line, bytes("server\r\n\r\n").view_of())
+        if (try take_reply(mut line, "GET")) is .Ok(reply) && reply.status == 200 { answered += 1 }
+        hang_up(move line)
+    }
+    beside?.is(200, "health beside slow clients")?
+    require(answered == 80, "$answered of 80 slow clients were answered")?
+}
+
+pub fn unread_answers_do_not_hold_workers(c: Client) needs { Calls } fails { Failed } {
+    let lines = Vec.new_linear<Line>()
+    let requests = "GET /metrics HTTP/1.1\r\nhost: testserver\r\n\r\n".repeat(400)
+    for _ in 0..4 {
+        match (try dial(c.port)) {
+            .Ok(line) => {
+                put(mut line, bytes(requests).view_of())
+                lines.push_linear(move line)
+            }
+            .Err(_) => {}
+        }
+    }
+    let beside = try c.get("/healthz", "")
+    let answered: u64 = 0
+    Vec.drain_with<Line>(move lines) { move line =>
+        for _ in 0..400 {
+            if (try take_reply(mut line, "GET")) is .Ok(reply) && reply.status == 200 { answered += 1 }
+        }
+        hang_up(move line)
+    }
+    beside?.is(200, "health beside clients that do not read")?
+    require(answered == 1600, "$answered of 1600 pipelined requests were answered")?
+}
+
+pub fn clients_that_leave_free_their_requests(c: Client) needs { Calls } fails { Failed } {
+    let clients: u64 = 300
+    let lines = Vec.new_linear<Line>()
+    let request = "${request_head("POST", SINGLE, "reader", [], .Some(QUERY.len()))}$QUERY"
+    for _ in 0..clients {
+        if (try dial(c.port)) is .Ok(line) {
+            put(mut line, bytes(request).view_of())
+            lines.push_linear(move line)
+        }
+    }
+    let _ = try std.tasks.sleep(std.time.millis(300))
+    let running = World.seen().single
+    let started = std.sys.Clock.now()
+    while move (try lines.pop_linear()) is .Ok(line) { hang_up(move line) }
+    Vec.drain_with<Line>(move lines) { move line => hang_up(move line) }
+    let health = c.get("/healthz", "")?
+    let spent = (std.sys.Clock.now() - started) / 1000000
+    let _ = try std.tasks.sleep(std.time.millis(200))
+    let seen = World.seen()
+    health.is(200, "health after the clients left")?
+    require(running > 0 && running < clients, "$running of $clients requests ran at once")?
+    require(spent < 2000, "a new client waited $spent ms")?
+    require(seen.abandoned == running, "${seen.abandoned} of $running requests noticed")?
+    require(seen.single == running, "${seen.single - running} abandoned requests started")?
+}
+
+priv fn is_closed(mut line: Line) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    !more(mut line) && std.sys.Clock.now() - started < WAIT_NS / 2
+}
+
+priv fn finish_while_stopping(mut idle: Line, mut busy: Line, mut talk: Multiplex, port: u16) needs { Calls, Stopper } fails { Failed } {
+    put(mut idle, bytes(request_head("GET", "/healthz", "", [], .None)).view_of())
+    take_reply(mut idle, "GET")?.is(200, "request before the stop")?
+    let half = QUERY.len() / 2
+    put(mut busy, bytes("${request_head("POST", SINGLE, "reader", [], .Some(QUERY.len()))}${QUERY[0..half]}").view_of())
+    let query = ask(mut talk, "POST", SINGLE, [("content-type", "application/json")], false)?
+    let _ = try talk.codec.send_data(query, std.bytes.of_str(QUERY[0..half]), false, mut talk.out)
+    send(mut talk)
+    let _ = try std.tasks.sleep(std.time.millis(300))
+    Stopper.stop()
+    require(is_closed(mut idle), "an idle connection outlived the stop")?
+    let late = dial(port)?
+    let refused = is_closed(mut late)
+    hang_up(move late)
+    require(refused, "a stopping server took a new client")?
+    put(mut busy, std.bytes.of_str(QUERY[half..]))
+    let answer = take_reply(mut busy, "POST")?
+    answer.is(200, "a request in progress")?
+    require((answer.header("connection") ?? "") == "close", "the last answer closes its connection")?
+    let _ = try talk.codec.send_data(query, std.bytes.of_str(QUERY[half..]), true, mut talk.out)
+    send(mut talk)
+    let replies = std.BTreeMap.new<u32, StreamReply>()
+    listen_until(mut talk, mut replies, 1)?
+    require(told(replies, query).status == "200", "a stream in progress")?
+    require(is_closed(mut talk.line), "an HTTP/2 connection outlived the stop")?
+}
+
+priv fn stop_beside(mut idle: Line, mut busy: Line, port: u16) needs { Calls, Stopper } fails { Failed } {
+    let talk = multiplex(port)?
+    let outcome = try finish_while_stopping(mut idle, mut busy, mut talk, port)
+    leave(move talk)
+    outcome?
+}
+
+priv fn stop_with_idle(mut idle: Line, port: u16) needs { Calls, Stopper } fails { Failed } {
+    let busy = dial(port)?
+    let outcome = try stop_beside(mut idle, mut busy, port)
+    hang_up(move busy)
+    outcome?
+}
+
+pub fn a_stop_finishes_what_started(c: Client) needs { Calls, Stopper } fails { Failed } {
+    let idle = dial(c.port)?
+    let outcome = try stop_with_idle(mut idle, c.port)
+    hang_up(move idle)
+    outcome?
+}

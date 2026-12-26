@@ -1,0 +1,261 @@
+namespace dv.service_query
+
+priv const EXAMPLE_TIME: std.time.Timestamp = std.time.Timestamp { ns: 1369353600000000000 }
+
+priv fn example_signature(method: str, path: str, query: str, extra: Vec<(str, str)>, hash: str) -> str {
+    let headers = std.BTreeMap.new<str, str>()
+    for entry in extra { headers.insert(entry.0.clone(), entry.1.clone()) }
+    let signer = Signer { access: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", zone: "us-east-1" }
+    let u = Unsigned { method: method.clone(), host: "examplebucket.s3.amazonaws.com", path: path.clone(), query: query.clone(), headers, payload_hash: hash.clone() }
+    let text = sign_request(signer, u, EXAMPLE_TIME).get_cloned("authorization") ?? ""
+    let parts = text.split("Signature=")
+    parts[parts.len() - 1].clone()
+}
+
+test "signatures match the published AWS examples" {
+    assert example_signature("GET", "/test.txt", "", [("range", "bytes=0-9")], EMPTY_HASH) == "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+    assert example_signature("GET", "/", canonical_query([("prefix", "J"), ("max-keys", "2")]), [], EMPTY_HASH) == "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+    let body = sha256_hex(std.bytes.of_str("Welcome to Amazon S3."))
+    let extra: Vec<(str, str)> = [("date", "Fri, 24 May 2013 00:00:00 GMT"), ("x-amz-storage-class", "REDUCED_REDUNDANCY")]
+    assert example_signature("PUT", "/${strict_encoded("test$$file.text", true)}", "", extra, body) == "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+}
+
+test "names are encoded strictly and queries are ordered" {
+    assert strict_encoded("a b/ñ~+", true) == "a%20b/%C3%B1~%2B"
+    assert strict_encoded("a/b", false) == "a%2Fb"
+    assert canonical_query([("uploads", "")]) == "uploads="
+    assert canonical_query([("uploadId", "a+b"), ("partNumber", "1")]) == "partNumber=1&uploadId=a%2Bb"
+    assert spaced("  a   b ") == "a b"
+}
+
+priv fn refusal(endpoint: str, plain: bool) -> str {
+    let outcome = try S3Options.new("bucket", endpoint, "test", "test", "us-east-1", plain)
+    match outcome {
+        .Ok(_) => "accepted",
+        .Err(problem) => problem.message,
+    }
+}
+
+test "endpoints need explicit transport and no identity" {
+    let explicit = "S3 endpoint must be an explicit HTTPS URL"
+    let clean = "S3 endpoint must not contain credentials, query or fragment"
+    for url in ["http://localhost", "file:///tmp/datasets", "example.test", "https:/example.test", "", "https://"] { assert refusal(url, false) == explicit }
+    assert refusal("ftp://example.test", true) == explicit
+    for url in ["https://someone@example.test", "https://:pw@example.test", "https://example.test/path?query=1", "https://example.test/#value", "https://example.test/?"] {
+        assert refusal(url, false) == clean
+    }
+    assert refusal("http://localhost:9000", true) == "accepted"
+    assert refusal("https://example.test//", false) == "accepted"
+    for missing in 0..3 {
+        let bucket = if missing == 0 { "" } else { "b" }
+        let access = if missing == 1 { "" } else { "a" }
+        let secret = if missing == 2 { "" } else { "s" }
+        assert (try S3Options.new(bucket, "https://example.test", access, secret, "r", false)) is .Err(e) && e.message == "S3 bucket and credentials are required"
+    }
+}
+
+priv fn store() -> S3Options fails { dv.service_core.ServiceError } { S3Options.new("bucket", "https://store.test:8443/base/", "test", "hidden", "us-east-1", false)? }
+
+priv fn reply(status: u16, extra: Vec<(str, str)>, body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for entry in extra { headers.set(entry.0, entry.1)? }
+    http.StubReply.Ok { status, headers, body: std.slice.to_vec(std.bytes.of_str(body)) }
+}
+
+priv fn answer_with(method: http.Method, target: str, status: u16, extra: Vec<(str, str)>, body: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    http.ClientStubCtrl.add_route(http.StubRoute { method: .Some(method), matcher: http.StubMatch.Target { target: target.clone() }, reply: reply(status, extra, body)? })
+}
+
+priv fn sent(index: u64, name: str) -> str needs { http.ClientStubCtrl } { http.ClientStubCtrl.requests()[index].headers.get(name) ?? "" }
+
+priv fn failure_of<T>(outcome: Result<T, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "none",
+        .Err(e) => "${e.status} ${e.code} ${e.message}",
+    }
+}
+
+priv const STORE_FAILURE: str = "500 INTERNAL_ERROR Internal service error."
+
+test "a small object is written once" {
+    let o = store()?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Live } {
+        provide { ObjectBackend.S3(o) } {
+            answer_with(.Put, "/base/bucket/a/b%20c", 200, [("etag", "x")], "")?
+            assert ObjectBackend.put_if_absent("a/b c", std.bytes.of_str("abc"))?
+            assert sent(0, "if-none-match") == "*"
+            assert sent(0, "x-amz-checksum-sha256") == "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+            assert sent(0, "x-amz-content-sha256") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            assert sent(0, "authorization").contains("SignedHeaders=content-type;host;if-none-match;x-amz-checksum-sha256;x-amz-content-sha256;x-amz-date,")
+            assert !sent(0, "authorization").contains("hidden")
+            for status in [304u16, 409, 412] {
+                http.ClientStubCtrl.clear_routes()
+                answer_with(.Put, "/base/bucket/k", status, [], "")?
+                assert !ObjectBackend.put_if_absent("k", std.bytes.of_str("abc"))?
+            }
+            for status in [403u16, 404, 500] {
+                http.ClientStubCtrl.clear_routes()
+                answer_with(.Put, "/base/bucket/k", status, [], "")?
+                assert failure_of(try ObjectBackend.put_if_absent("k", std.bytes.of_str("abc"))) == STORE_FAILURE
+            }
+            http.ClientStubCtrl.clear_routes()
+            answer_with(.Put, "/base/bucket/k", 200, [], "")?
+            assert failure_of(try ObjectBackend.put_if_absent("k", std.bytes.of_str("abc"))) == STORE_FAILURE
+        }
+    }
+}
+
+test "invalid keys never reach the store" {
+    let o = store()?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Live } {
+        provide { ObjectBackend.S3(o) } {
+            for key in ["", "/a", "a/", "a//b", ".", "a/../b", "a\nb", "a\u{7f}"] {
+                let wanted = "400 BAD_REQUEST Invalid object key"
+                assert failure_of(try ObjectBackend.put_if_absent(key, std.bytes.of_str("x"))) == wanted
+                assert failure_of(try ObjectBackend.get(key)) == wanted
+                assert failure_of(try ObjectBackend.exists(key)) == wanted
+                assert failure_of(try ObjectBackend.delete(key)) == wanted
+                assert failure_of(try ObjectBackend.put_file_if_absent(key, "/none", 1)) == wanted
+                assert failure_of(try ObjectBackend.download_to(key, "/none", 1)) == wanted
+            }
+            assert failure_of(try ObjectBackend.list_uploaded("/x")) == "400 BAD_REQUEST Invalid object key"
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "objects are read, checked and deleted" {
+    let o = store()?
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(2)), std.sys.MemFs, std.sys.Clock.Live } {
+        provide { ObjectBackend.S3(o) } {
+            answer_with(.Get, "/base/bucket/k", 200, [("content-length", "5")], "hello")?
+            answer_with(.Get, "/base/bucket/gone", 404, [], "")?
+            answer_with(.Get, "/base/bucket/closed", 403, [], "")?
+            answer_with(.Head, "/base/bucket/k", 200, [("content-length", "5")], "")?
+            answer_with(.Head, "/base/bucket/gone", 404, [], "")?
+            answer_with(.Head, "/base/bucket/closed", 403, [], "")?
+            answer_with(.Delete, "/base/bucket/k", 204, [], "")?
+            assert std.text.from_utf8_lossy(ObjectBackend.get("k")?) == "hello"
+            assert (try ObjectBackend.get("gone")) is .Err(e) && e.status == 404
+            assert failure_of(try ObjectBackend.get("closed")) == STORE_FAILURE
+            assert ObjectBackend.exists("k")?
+            assert !ObjectBackend.exists("gone")?
+            assert failure_of(try ObjectBackend.exists("closed")) == STORE_FAILURE
+            ObjectBackend.delete("k")?
+            assert (try ObjectBackend.delete("gone")) is .Err(e) && e.status == 404
+            assert ObjectBackend.download_to("k", "/out", 5)? == 5
+            assert std.sys.Fs.read_text("/out")? == "hello"
+            assert failure_of(try ObjectBackend.download_to("k", "/over", 4)) == "400 BAD_REQUEST Object exceeds download budget"
+            assert !std.sys.Fs.exists("/over")?
+            assert (try ObjectBackend.download_to("gone", "/out", 5)) is .Err(e) && e.status == 404
+            http.ClientStubCtrl.clear_routes()
+            answer_with(.Get, "/base/bucket/k", 200, [("content-length", "3")], "hello")?
+            assert failure_of(try ObjectBackend.download_to("k", "/over", 4)) == "400 BAD_REQUEST Object exceeds download budget"
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+priv fn listing(keys: Vec<str>, next: str) -> str {
+    let items = ["<Contents><Key>$key</Key><LastModified>2024-03-01T10:00:00.000Z</LastModified><Size>3</Size></Contents>" for key in keys]
+    "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name>${joined(items, "")}$next</ListBucketResult>"
+}
+
+test "listing follows every page and keeps the prefix" {
+    let o = store()?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Live } {
+        provide { ObjectBackend.S3(o) } {
+            let more = "<NextContinuationToken>t+1</NextContinuationToken>"
+            answer_with(.Get, "/base/bucket?list-type=2&prefix=a%2F", 200, [], listing(["a/x1", "a/y", "a/x&amp;2"], more))?
+            answer_with(.Get, "/base/bucket?continuation-token=t%2B1&list-type=2&prefix=a%2F", 200, [], listing(["a/x3"], ""))?
+            let found = ObjectBackend.list_uploaded("a/x")?
+            assert found.len() == 3 && found.contains("a/x&2") && found.contains("a/x3")
+            assert found.get_cloned("a/x1") is .Some(at) && at.ns == 1709287200000000000
+            assert !ObjectBackend.ready()
+            answer_with(.Get, "/base/bucket?list-type=2", 200, [], listing([], ""))?
+            assert ObjectBackend.ready()
+            assert ObjectBackend.list_uploaded("a")?.is_empty()
+        }
+    }
+}
+
+test "broken listings are refused" {
+    for text in ["", "<a>", "<a></b>", "<a/></a>", listing(["a//b"], ""), listing(["a"], "").replace("<Size>3</Size>", ""), listing(["a"], "").replace("2024-03-01T", "x")] {
+        assert (try listed_page(std.bytes.of_str(text))).is_err()
+    }
+    assert required_leaf(std.bytes.of_str("<R><UploadId>j&lt;b</UploadId></R>"), "UploadId")? == "j<b"
+    assert (try required_leaf(std.bytes.of_str("<R><UploadId>a</UploadId><UploadId>b</UploadId></R>"), "UploadId")).is_err()
+    let body = completion_body([("\"e&1\"", .Some("sum=")), ("two", .None)])
+    let leaves = xml_leaves(std.bytes.of_str(body))?
+    assert leaves[0].path == "Part/ETag" && leaves[0].text == "\"e&1\"" && leaves[2].text == "sum=" && leaves[5].text == "2"
+}
+
+priv const PART: str = "/base/bucket/key?partNumber=1&uploadId=job"
+priv const FINISH: str = "/base/bucket/key?uploadId=job"
+
+priv fn uploads(part_status: u16, finish_status: u16, finish: str, abort_status: u16) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    answer_with(.Post, "/base/bucket/key?uploads=", 200, [], "<InitiateMultipartUploadResult><UploadId>job</UploadId></InitiateMultipartUploadResult>")?
+    answer_with(.Put, PART, part_status, [("etag", "\"one\""), ("x-amz-checksum-sha256", "c1")], "")?
+    answer_with(.Put, "/base/bucket/key?partNumber=2&uploadId=job", 200, [("etag", "two")], "")?
+    answer_with(.Post, FINISH, finish_status, [], finish)?
+    answer_with(.Delete, FINISH, abort_status, [], "")?
+}
+
+priv fn sent_method(index: u64) -> str needs { http.ClientStubCtrl } { http.method_name(http.ClientStubCtrl.requests()[index].method) }
+
+test "large files are sent in parts and finished once" {
+    let o = store()?
+    let size = MIN_PART_BYTES + 3
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.write("/big", Vec.filled<u8>(size, 7))?
+        provide { ObjectBackend.S3(o) } {
+            let done = "<CompleteMultipartUploadResult><ETag>all</ETag></CompleteMultipartUploadResult>"
+            uploads(200, 200, done, 204)?
+            assert ObjectBackend.put_file_if_absent("key", "/big", size)?
+            assert http.ClientStubCtrl.request_count() == 4
+            assert sent(3, "if-none-match") == "*" && sent(0, "x-amz-checksum-algorithm") == "SHA256"
+            assert http.ClientStubCtrl.requests()[1].body.len() == MIN_PART_BYTES && http.ClientStubCtrl.requests()[2].body.len() == 3
+            assert http.ClientStubCtrl.requests()[3].body is .Bytes { data } && std.text.from_utf8_lossy(data).contains("<ChecksumSHA256>c1</ChecksumSHA256>")
+            for status in [409u16, 412] {
+                uploads(200, status, "", 204)?
+                assert !ObjectBackend.put_file_if_absent("key", "/big", size)?
+                assert http.ClientStubCtrl.request_count() == 5 && sent_method(4) == "DELETE"
+            }
+            for body in ["<Error><Code>InternalError</Code></Error>", "<Error><Code>SlowDown</Code></Error>", "<Other/>"] {
+                uploads(200, 200, body, 204)?
+                assert failure_of(try ObjectBackend.put_file_if_absent("key", "/big", size)) == STORE_FAILURE
+                assert sent_method(4) == "DELETE"
+            }
+            uploads(500, 200, done, 204)?
+            assert failure_of(try ObjectBackend.put_file_if_absent("key", "/big", size)) == STORE_FAILURE
+            assert http.ClientStubCtrl.request_count() == 3 && sent_method(2) == "DELETE"
+            uploads(200, 412, "", 500)?
+            assert failure_of(try ObjectBackend.put_file_if_absent("key", "/big", size)) == STORE_FAILURE
+        }
+    }
+}
+
+test "a file of another size is refused before it is sent" {
+    let o = store()?
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.write("/small", std.slice.to_vec(std.bytes.of_str("abc")))?
+        provide { ObjectBackend.S3(o) } {
+            for size in [0u64, 2, 4] {
+                assert failure_of(try ObjectBackend.put_file_if_absent("key", "/small", size)) == "400 BAD_REQUEST Object size mismatch"
+            }
+            assert failure_of(try ObjectBackend.put_file_if_absent("key", "/none", 3)) == STORE_FAILURE
+            assert http.ClientStubCtrl.request_count() == 0
+            answer_with(.Put, "/base/bucket/key", 200, [("etag", "x")], "")?
+            assert ObjectBackend.put_file_if_absent("key", "/small", 3)?
+        }
+    }
+    assert part_bytes(0) == MIN_PART_BYTES && part_bytes(83886080000) == MIN_PART_BYTES && part_bytes(83886080001) == MIN_PART_BYTES + 1
+}
+
+test "the client allows plain transport only when asked" {
+    let secure = http.ClientReactorConfig.default().with_allow_private_ips(true)
+    assert store()?.client() == secure
+    assert S3Options.new("bucket", "http://localhost", "test", "test", "us-east-1", true)?.client() == secure.with_allow_http(true)
+}

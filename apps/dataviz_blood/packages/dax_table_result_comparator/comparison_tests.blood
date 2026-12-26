@@ -1,0 +1,62 @@
+namespace dv.dax_table_result_comparator
+
+priv fn request(groups: str, values: str, rows: str) -> str {
+    """
+    {"protocol":"$PROTOCOL","measure":"Total","visual_id":"v",
+     "visual":{"query":{"group_by":[{"kind":"field_ref","name":"N"}]}},
+     "expected_result":{"field:N":$groups,"measure:Total":$values},"actual_rows":$rows,
+     "absolute_tolerance":0.125,"relative_tolerance":0.01,
+     "blank_false_group_fields":["N"],"blank_empty_string_group_fields":["N"],"case_surrogate_group_fields":{}}
+    """
+}
+
+test "diagnostics escape only the comparator control ranges" {
+    assert repr_field("a'b") == "\"a'b\""
+    assert repr_field("\u{200b}\u{2007}") == "'\\u200b\u{2007}'"
+}
+
+test "canonical grouping rounds 28 decimal digits to nearest even" {
+    assert decimal_token("10000000000000000000000000005")? == decimal_token("1e28")?
+    assert decimal_token("10000000000000000000000000015")? == decimal_token("10000000000000000000000000020")?
+    assert decimal_token("99999999999999999999999999995")? == decimal_token("1e29")?
+    assert decimal_token("-0.000")? == decimal_token("0")?
+    assert !canonical_number("01") && !canonical_number("1e3") && canonical_number("-0.2")
+}
+
+test "DAX date normalization strips literal midnight suffix before DMY conversion" {
+    assert normalize_str("1-2-2020 00:00:00") == "1-2-2020"
+    assert normalize_str("29-2-2020 0:0:0.000") == "2020-02-29"
+    assert normalize_str("29-2-1900 0:0:0.0") == "29-2-1900 0:0:0.0"
+    assert normalize_str(" 3-02-2021\t00:00:00.000000") == "2021-02-03"
+    assert normalize_str("x-1-2020 0:0:0") == "x-1-2020 0:0:0"
+}
+
+test "booleans and integer floats share keys while adjacent large integers remain distinct" {
+    let raw = request("[1,true,1.0,9007199254740992.0,9007199254740993]", "[1,2,3,4,5]", r#"[{"[N]":1,"value":3}]"#)
+    let out = run(raw).to_str()?
+    assert out.contains(r#""duplicate_expected_groups":[[true],[1.0]]"#)
+    assert out.contains(r#""checked_values":1"#) && out.contains(r#""value_mismatches":[]"#)
+    assert out.contains("9007199254740993")
+}
+
+test "ambiguous coercion keeps the original group and forecast drops predicted rows" {
+    let raw = request(r#"[1,"1"]"#, "[1,2]", r#"[{"[N]":"1.00","value":1}]"#)
+    assert run(raw).to_str()?.contains(r#""extra_groups":[["1.00"]]"#)
+    let forecast = raw.replace("\"query\":", "\"forecast\":{},\"query\":").replace("\"field:N\":", "\"field:Forecast Indicator\":[\"Actual\",\"Predicted\"],\"field:N\":")
+    let out = run(forecast).to_str()?
+    assert out.contains(r#""status":"match""#) && out.contains(r#""ignored_forecast_rows":1"#)
+}
+
+test "blank coercion is directional and tolerances include the boundary" {
+    let raw = request(r#"[null,""]"#, "[1,100]", r#"[{"[N]":false,"value":1.125},{"[N]":null,"value":101}]"#)
+    let partial = request("[null]", "[1]", r#"[{"[N]":false,"value":1.125}]"#)
+    assert run(partial).to_str()?.contains(r#""status":"match""#)
+    assert run(raw).to_str()?.contains(r#""duplicate_actual_groups":[[null]]"#)
+    assert run(request("[1]", "[100]", r#"[{"[N]":1,"value":101}]"#)).to_str()?.contains(r#""status":"match""#)
+}
+
+test "invalid group keys and enormous numeric values fail closed" {
+    assert run(request("[[]]", "[0]", "[]")).to_str()?.contains("unhashable_group_key")
+    assert run(request("[1]", "9".repeat(400), r#"[{"[N]":1,"value":1}]"#)).to_str()?.contains("float_overflow")
+    assert run(request("[1,2]", "[1]", "[]")).to_str()?.contains("inconsistent lengths")
+}

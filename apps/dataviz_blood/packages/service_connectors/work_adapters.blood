@@ -1,0 +1,175 @@
+namespace dv.service_connectors
+
+priv fn is_jira_scope(value: str) -> bool {
+    if value.is_empty() || value.len() > 50 || !is_upper_letter(value.byte(0)) { return false }
+    for i in 1..value.len() {
+        let b = value.byte(i)
+        if !is_upper_letter(b) && !is_digit(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn jira_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let scope = query.binding.scope.clone()
+    if !is_jira_scope(scope) { fail invalid_value("Jira scope must be an explicit project key") }
+    let body = std.json.object()
+    body.push("jql", json_text("project = \"$scope\" ORDER BY key ASC"))
+    body.push("maxResults", std.json.Value.from_u64(query.size))
+    body.push("fields", json_texts(["summary", "description", "status", "updated", "project", "issuelinks"]))
+    if next_page(query.cursor) is .Some(token) { body.push("nextPageToken", json_text(token)) }
+    post_request(query, "/rest/api/3/search/jql", body.finish())
+}
+
+priv fn is_flag(object: std.json.Value, key: str, wanted: bool) -> bool {
+    let .Some(value) = object.get_view(key) else { return false }
+    value.as_bool() == .Some(wanted)
+}
+
+priv fn jira_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    let cursor = some_text(data, "nextPageToken")
+    if is_flag(data, "isLast", false) && cursor.is_none() {
+        fail invalid_value("incomplete Jira page without continuation")
+    }
+    RecordPage { records: object_list(required_field(data, "issues")?)?, cursor }
+}
+
+priv fn linked_issues(fields: std.json.Value) -> Vec<str> fails { ConnectorInputError } {
+    let out: Vec<str> = []
+    let .Some(links) = fields.get_view("issuelinks") else { return out }
+    for link in object_list(links)? {
+        let inward = link.get_view("inwardIssue")
+        if inward is .Some(issue) {
+            require_object(issue)?
+            out.push(member_text(issue, "key"))
+        }
+        let outward = link.get_view("outwardIssue")
+        if outward is .Some(issue) {
+            require_object(issue)?
+            out.push(member_text(issue, "key"))
+        }
+    }
+    out
+}
+
+priv fn jira_evidence(base_url: str, scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    let fields = required_object(item, "fields")?
+    let project = required_object(fields, "project")?
+    if project.get_view("key") is .None || member_text(project, "key") != scope {
+        fail invalid_value("Jira returned an issue outside the authorized project")
+    }
+    let key = required_text(item, "key")?
+    let summary = member_text(fields, "summary")
+    let status = member_text(object_member(fields, "status")?, "name")
+    let links = std.text.join(linked_issues(fields)?, ", ")
+    let description = member_rich_text(fields, "description")
+    EvidenceInput {
+        record_id: key.clone(),
+        kind: EvidenceKind.Document,
+        title: summary.clone(),
+        content: "$summary\nstatus: $status\n$description\nrelated issues: $links",
+        url: "$base_url/browse/${resource_id(key)?}",
+        updated: some_text(fields, "updated"),
+    }
+}
+
+priv fn is_dynatrace_scope(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    for i in 0..value.len() {
+        if !is_word(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn dynatrace_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let scope = query.binding.scope.clone()
+    if !is_dynatrace_scope(scope) { fail invalid_value("Dynatrace scope must be an explicit management-zone ID") }
+    let params: Vec<(str, str)> = []
+    if next_page(query.cursor) is .Some(key) {
+        params.push(("nextPageKey", key))
+    } else {
+        params.push(("pageSize", std.text.show(query.size)))
+        params.push(("from", "now-2h"))
+        params.push(("to", "now"))
+        params.push(("problemSelector", "managementZoneIds(\"$scope\")"))
+    }
+    get_request(query, "/api/v2/problems", params)
+}
+
+priv fn dynatrace_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    require_object(data)?
+    RecordPage { records: object_list(required_field(data, "problems")?)?, cursor: some_text(data, "nextPageKey") }
+}
+
+priv fn in_zone(item: std.json.Value, scope: str) -> bool fails { ConnectorInputError } {
+    let .Some(zones) = item.get_view("managementZones") else { return false }
+    for zone in object_list(zones)? {
+        if member_text(zone, "id") == scope { return true }
+    }
+    false
+}
+
+priv fn dynatrace_evidence(base_url: str, scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    if !in_zone(item, scope)? { fail invalid_value("problem outside authorized management zone") }
+    let record_id = required_text(item, "problemId")?
+    let title = member_text(item, "title")
+    let names: Vec<str> = ["status", "severityLevel", "impactLevel", "startTime", "endTime"]
+    let details = std.json.object()
+    for name in names { details.push(name, item.get(name) ?? std.json.Value.Null) }
+    let encoded = python_json_dumps(details.finish(), true, false)?
+    EvidenceInput {
+        record_id: record_id.clone(),
+        kind: EvidenceKind.Event,
+        title: title.clone(),
+        content: "$title\n$encoded",
+        url: "$base_url/api/v2/problems/${resource_id(record_id)?}",
+        updated: .None,
+    }
+}
+
+priv fn is_trello_credential(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_alphanumeric(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn trello_authorization(secrets: std.BTreeMap<str, str>) -> str fails { ConnectorInputError } {
+    let key = secret(secrets, "api_key")?
+    let token = secret(secrets, "token")?
+    if !is_trello_credential(key) || !is_trello_credential(token) { fail invalid_value("invalid Trello credentials") }
+    "OAuth oauth_consumer_key=\"$key\", oauth_token=\"$token\""
+}
+
+priv fn trello_request(query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    let params: Vec<(str, str)> = [("limit", std.text.show(query.size)), ("filter", "all")]
+    if next_page(query.cursor) is .Some(before) { params.push(("before", before)) }
+    get_request(query, "/1/boards/${resource_id(query.binding.scope)?}/actions", params)
+}
+
+priv fn trello_page(data: std.json.Value) -> RecordPage fails { ConnectorInputError } {
+    let records = object_list(data)?
+    let cursor: Option<str> = if records.is_empty() { .None } else { .Some(required_text(records[records.len() - 1], "id")?) }
+    RecordPage { records, cursor }
+}
+
+priv fn trello_evidence(scope: str, item: std.json.Value) -> EvidenceInput fails { ConnectorInputError } {
+    let data = object_member(item, "data")?
+    let board = object_member(data, "board")?
+    if board.get_view("id") is .None || member_text(board, "id") != scope {
+        fail invalid_value("Trello action outside authorized board")
+    }
+    let card = object_member(data, "card")?
+    let item_type = member_text(item, "type")
+    let card_name = member_text(card, "name")
+    EvidenceInput {
+        record_id: required_text(item, "id")?,
+        kind: EvidenceKind.Event,
+        title: if card_name.is_empty() { item_type.clone() } else { card_name.clone() },
+        content: joined([item_type.clone(), card_name.clone(), member_text(data, "text")], "\n"),
+        url: "https://trello.com/b/${resource_id(scope)?}",
+        updated: some_text(item, "date"),
+    }
+}

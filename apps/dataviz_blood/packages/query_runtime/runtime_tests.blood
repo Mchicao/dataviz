@@ -1,0 +1,81 @@
+namespace dv.query_runtime
+
+
+priv const COMPACT: str = """
+{"protocol":1,"op":"execute_query","dataset_name":"sales",
+"columns":["region","active","amount","price","note"],"row_format":"compact",
+"rows":[["east",true,10,{"type":"decimal","value":"12.50"},null],
+["east",true,20,{"type":"decimal","value":"7.50"},"ok"],
+["west",false,-5,{"type":"decimal","value":"1.00"},null]],
+"query":{"from_datasource":"sales","select":[
+{"expression":{"kind":"field_ref","name":"region"},"alias":"region"},
+{"expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"amount"}]},"alias":"total"}],
+"filters":[],"group_by":[{"kind":"field_ref","name":"region"}],
+"sort_by":[{"expression":{"kind":"field_ref","name":"region"},"direction":"asc"}],"limit":null},
+"calculated_fields":{},"metrics":{},"parameters":{}}
+"""
+
+test "compact rows accept native and tagged scalars" {
+    let out = std.json.Value.parse_bytes(run(COMPACT))?
+    assert out.get("columns")?.encode() == r#"["region","total"]"#
+    assert out.get("rows")?.encode() == r#"[[{"type":"string","value":"east"},{"type":"int","value":"30"}],[{"type":"string","value":"west"},{"type":"int","value":"-5"}]]"#
+}
+
+test "default tagged rows reject bare scalars" {
+    let input = r#"{"protocol":1,"op":"execute_query","dataset_name":"sales","columns":["region"],"rows":[["east"]],"query":{"from_datasource":"sales","select":[{"expression":{"kind":"field_ref","name":"region"},"alias":"region"}],"filters":[],"group_by":[],"sort_by":[],"limit":null},"calculated_fields":{},"metrics":{},"parameters":{}}"#
+    assert (try parse_request(input)).is_err()
+}
+
+test "row budgets and duplicate keys are rejected" {
+    let limited = COMPACT.replace("\"rows\":", "\"limits\":{\"max_rows\":2},\"rows\":")
+    assert run(limited).to_str()?.contains("row count exceeds max_rows")
+    assert run(COMPACT.replace("\"rows\":", "\"limits\":{\"max_cells\":14},\"rows\":")).to_str()?.contains("cell count exceeds max_cells")
+    assert run("{\"rows\":[],\"columns\":[]}").to_str()?.contains("columns must precede rows")
+    assert run("{\"op\":\"a\",\"op\":\"b\"}").to_str()?.contains("duplicate JSON key")
+    assert run(COMPACT.replace("\"rows\":", "\"limits\":{\"max_memory_bytes\":1},\"rows\":")).to_str()?.contains("input rows exceed memory budget")
+}
+
+priv fn part(name: str) -> str {
+    "{\"expression\":{\"kind\":\"func\",\"name\":\"$name\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"at\"}]},\"alias\":\"$name\"}"
+}
+
+priv fn time_parts(cell: str) -> str {
+    let (hour, minute, second) = (part("hour"), part("minute"), part("second"))
+    let request = "{\"protocol\":1,\"op\":\"execute_query\",\"dataset_name\":\"log\",\"columns\":[\"at\"],\"rows\":[[$cell]],\"query\":{\"from_datasource\":\"log\",\"select\":[$hour,$minute,$second],\"filters\":[],\"group_by\":[],\"sort_by\":[],\"limit\":null},\"calculated_fields\":{},\"metrics\":{},\"parameters\":{}}"
+    std.text.from_utf8_lossy(run(request).view_of())
+}
+
+test "time parts of a timestamp are integers" {
+    for offset in ["", "+02:00"] {
+        assert time_parts("{\"type\":\"timestamp\",\"value\":\"2017-11-08T23:07:59.5$offset\"}").contains(r#"[{"type":"int","value":"23"},{"type":"int","value":"7"},{"type":"int","value":"59"}]"#)
+    }
+    assert time_parts(r#"{"type":"date","value":"2017-11-08"}"#).contains("time part requires a datetime")
+}
+
+priv fn whole_number(op: str, cell: str) -> str {
+    let request = "{\"protocol\":1,\"op\":\"execute_query\",\"dataset_name\":\"log\",\"columns\":[\"at\"],\"rows\":[[$cell]],\"query\":{\"from_datasource\":\"log\",\"select\":[{\"expression\":{\"kind\":\"func\",\"name\":\"to_integer\",\"op\":\"$op\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"at\"}]},\"alias\":\"whole\"}],\"filters\":[],\"group_by\":[],\"sort_by\":[],\"limit\":null},\"calculated_fields\":{},\"metrics\":{},\"parameters\":{}}"
+    std.text.from_utf8_lossy(run(request).view_of())
+}
+
+test "text becomes an integer by rounding or only when it is whole" {
+    assert whole_number("", r#"{"type":"string","value":"2.7"}"#).contains(r#"{"type":"int","value":"3"}"#)
+    assert whole_number("", r#"{"type":"float","value":"2.7"}"#).contains(r#"{"type":"int","value":"2"}"#)
+    for text in ["42", " 42.0 "] {
+        assert whole_number("exact", "{\"type\":\"string\",\"value\":\"$text\"}").contains(r#"{"type":"int","value":"42"}"#)
+    }
+    for text in ["2.7", "-0.5"] {
+        assert whole_number("exact", "{\"type\":\"string\",\"value\":\"$text\"}").contains("text has a fractional part")
+    }
+}
+
+test "typed rows and encoded rows give the same answer" {
+    let (root, rows) = read_root(COMPACT)?
+    let .Some(found) = rows else { return }
+    let (columns, answer) = execute_rows(root, move found)?
+    let encoded = std.json.Value.parse_bytes(run(COMPACT))?
+    assert std.json.encode(columns) == encoded.get("columns")?.encode()
+    assert answer.len() == 2 && answer[0].len() == 2
+    for r in 0..2 {
+        for c in 0..2 { assert encode_scalar(answer[r][c])?.encode() == encoded.get("rows")?.at(r)?.at(c)?.encode() }
+    }
+}

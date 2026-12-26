@@ -1,0 +1,211 @@
+namespace dv.dax_parser.calendar_table
+
+priv const REFUSED: str = "{\"error\":\"unsupported\"}"
+priv const CALENDAR: str = r##"
+VAR StartDate =
+    DATE ( YEAR ( MIN ( Orders[Closed] ) ), 1, 1 )
+VAR EndDate =
+    DATE ( YEAR (
+        IF (
+            ISBLANK ( MAX (  Orders[Closed] ) ),
+            TODAY (),
+            MAX (  'Orders'[closed] )
+        )
+    ), 12, 31 )
+VAR BASECALENDAR =
+    CALENDAR ( StartDate, EndDate )
+RETURN
+    GENERATE (
+        BASECALENDAR,
+        VAR DateSequence = DATEDIFF ( StartDate, [DATE], DAY ) + 1
+        VAR BASEDATE = [DATE]
+        VAR YEARDATE = YEAR ( BASEDATE )
+        VAR MONTHNUMBER = MONTH ( BASEDATE )
+        VAR YEARWEEK = YEARDATE & "-W" & RIGHT ( "0" & WEEKNUM ( BASEDATE ), 2 )
+        VAR DayNumberOfWeek = WEEKDAY ( [Date] )
+        VAR StartOfWeek = [Date] - ( 1 * DayNumberOfWeek ) // previous Saturday
+        VAR StartOfRelativeWeek = [Date] - WEEKDAY ( [Date] ) + 1
+        VAR StartOfCurrentWeek = TODAY () - WEEKDAY ( TODAY () ) + 1
+        var RelativeWeek = ( StartOfRelativeWeek - StartOfCurrentWeek ) / 7
+        var Relative7 = ROUNDDOWN(([Date] - TODAY())/7,0) + IF([Date]<TODAY(),+1,+2)
+        var Relative30 = ROUNDDOWN(([Date] - TODAY())/30,0) + IF([Date]>TODAY(),1,0)
+        RETURN
+            ROW (
+                "DAY", BASEDATE,
+                "Seq", DateSequence,
+                "YEAR", YEARDATE,
+                "MONTH NUMBER", MONTHNUMBER,
+                "MONTH", FORMAT ( BASEDATE, "MMMM" ),
+                "YEAR MONTH NUMBER", YEARDATE * 12 + ( MONTHNUMBER - 1 ),
+                "YEAR MONTH", FORMAT ( BASEDATE, "MMM YYYY" ),
+                "YEAR WEEK", YEARWEEK,
+                "WEEK", StartOfWeek,
+                "RELATIVE MONTH", DATEDIFF(TODAY(),[Date],MONTH),
+                "RELATIVE WEEK", RelativeWeek,
+                "RELATIVE DAY", BASEDATE - TODAY(),
+                "RELATIVE 07", Relative7,
+                "RELATIVE 30", Relative30
+            )
+    )"##
+priv const ORDERS: str = r##"{"table":"Orders","columns":["Key","Closed","Stamp","Empty","Note"],"rows":[[7,"2026-06-01T13:30:00","2025-01-02T06:00:00",null,"a"],[9,null,null,null,"b"],[8,"2025-03-04","2025-01-03",null,"c"]]}"##
+
+priv fn quoted(text: str) -> str { dv.dax_parser.serde.text_value(text).encode() }
+
+priv fn answer(input: str) -> str fails { std.Malformed } { respond(std.bytes.of_str(input)).to_str()? }
+
+priv fn request(expression: str, today: str, source: str, max_rows: str) -> str {
+    "{\"expression\":${quoted(expression)},\"today\":$today,\"source\":$source,\"max_rows\":$max_rows}"
+}
+
+priv fn send(expression: str) -> str fails { std.Malformed } { answer(request(expression, "\"2026-12-19\"", ORDERS, "1000"))? }
+
+priv fn single(expression: str) -> str fails { std.Malformed } {
+    let response = send("ADDCOLUMNS(CALENDAR(DATE(2024,12,29),DATE(2024,12,29)),\"Result\",$expression)")?
+    if response == REFUSED { return "refused" }
+    let prefix = "{\"columns\":[\"Date\",\"Result\"],\"rows\":[[\"2024-12-29T00:00:00\","
+    assert response.starts_with(prefix)
+    response[prefix.len()..response.len() - 3].clone()
+}
+
+priv fn row_count(response: str) -> u64 {
+    let total: u64 = 1
+    for i in 2..response.len() { if response.byte(i) == '[' && response.byte(i - 1) == ',' && response.byte(i - 2) == ']' { total += 1 } }
+    total
+}
+
+test "calendar partition matches reference rows" {
+    let response = send(CALENDAR)?
+    assert response.starts_with(r##"{"columns":["Date","DAY","Seq","YEAR","MONTH NUMBER","MONTH","YEAR MONTH NUMBER","YEAR MONTH","YEAR WEEK","WEEK","RELATIVE MONTH","RELATIVE WEEK","RELATIVE DAY","RELATIVE 07","RELATIVE 30"],"rows":[["2025-01-01T00:00:00","2025-01-01T00:00:00",1,2025,1,"January",24300,"Jan 2025","2025-W01","2024-12-28T00:00:00",-23,-102.0,"1898-01-12T00:00:00",-101.0,-23.0],["##)
+    assert row_count(response) == 730
+    for (day, sequence, week, start, tail) in [
+        ("2026-12-18", "717", "51", "2026-12-12", "0.0,\"1899-12-29T00:00:00\",1.0,0.0]"),
+        ("2026-12-19", "718", "51", "2026-12-12", "0.0,\"1899-12-30T00:00:00\",2.0,0.0]"),
+        ("2026-12-20", "719", "52", "2026-12-19", "1.0,\"1899-12-31T00:00:00\",2.0,1.0]"),
+        ("2026-12-31", "730", "53", "2026-12-26", "2.0,\"1900-01-11T00:00:00\",3.0,1.0]"),
+    ] {
+        assert response.contains("[\"${day}T00:00:00\",\"${day}T00:00:00\",$sequence,2026,12,\"December\",24323,\"Dec 2026\",\"2026-W$week\",\"${start}T00:00:00\",0,$tail")
+    }
+}
+
+test "table forms and source bounds" {
+    assert send("CALENDAR(DATE(2024, 2, 28), DATE(2024, 3, 1)) -- leap year")? == "{\"columns\":[\"Date\"],\"rows\":[[\"2024-02-28T00:00:00\"],[\"2024-02-29T00:00:00\"],[\"2024-03-01T00:00:00\"]]}"
+    let variable = send("VAR Days = ADDCOLUMNS(CALENDAR(MIN(Orders[Closed]), DATE(2025, 3, 4)), \"Year\", YEAR([Date])) RETURN Days")?
+    assert variable.ends_with("\"rows\":[[\"2025-03-04T00:00:00\",2025]]}")
+    let source = r##"{"table":"Sales 'A'","columns":["Key]"],"rows":[["2025-01-01"]]}"##
+    let quoted_name = "CALENDAR(MIN('Sales ''A'''[Key]]]), MAX('Sales ''A'''[Key]]]))"
+    assert answer(request(quoted_name, "null", source, "10"))?.ends_with("\"rows\":[[\"2025-01-01T00:00:00\"]]}")
+}
+
+test "scalar semantics" {
+    for (expression, expected) in [
+        ("WEEKDAY([Date])", "1"),
+        ("WEEKDAY([Date], 2)", "7"),
+        ("WEEKDAY([Date], 3)", "6"),
+        ("WEEKNUM([Date])", "53"),
+        ("WEEKNUM([Date], 2)", "52"),
+        ("WEEKNUM([Date], 21)", "52"),
+        ("QUARTER([Date]) * 10 + DAY([Date])", "69"),
+        ("DATEDIFF(DATE(2025, 3, 1), [Date], QUARTER)", "-1"),
+        ("DATEDIFF([Date], DATE(2025, 1, 1), YEAR)", "1"),
+        ("DATE(2024, 14, 0)", "\"2025-01-31T00:00:00\""),
+        ("[Date] + 0.5", "\"2024-12-29T12:00:00\""),
+        ("MAX(Orders[Closed])", "\"2026-06-01T13:30:00\""),
+        ("MAX(Orders[Key]) - MIN(Orders[Key])", "2"),
+        ("INT([Date])", "45655"),
+        ("INT(-7 / 2)", "-4"),
+        ("ROUNDDOWN(-7 / 2, 0)", "-3.0"),
+        ("ROUNDDOWN(-1 / 2, 0)", "0.0"),
+        ("1 + 2 * 3 - 4", "3"),
+        ("1 + 1 & \"x\"\"y\"", "\"2x\\\"y\""),
+        ("FORMAT([Date], \"ddd dd/mm/yy\")", "\"Sun 29/12/24\""),
+        ("FORMAT(MONTH([Date]) - 5, \"00\")", "\"07\""),
+        ("LEFT(FORMAT([Date], \"dddd\"), 3)", "\"Sun\""),
+        ("IF(ISBLANK(MIN(Orders[Empty])) = TRUE() && 1 <> 2, \"y\", \"n\")", "\"y\""),
+        ("IF(1 > 2 || 2 <= 1, 1)", "null"),
+    ] {
+        assert single(expression)? == expected
+    }
+}
+
+test "unsupported tables fail closed" {
+    for expression in [
+        "",
+        "1",
+        "CALENDARAUTO()",
+        "CALENDAR(DATE(2025,1,2),DATE(2025,1,1))",
+        "CALENDAR(DATE(2025,1,1),DATE(2025,1,2)) + 1",
+        "CALENDAR(MIN(Orders[Stamp]),DATE(2025,1,9))",
+        "CALENDAR(MIN(Orders[Empty]),DATE(2025,1,9))",
+        "CALENDAR(MIN(Orders[Missing]),DATE(2025,1,9))",
+        "CALENDAR(MIN(Other[Closed]),DATE(2025,1,9))",
+        "CALENDAR(DATE(1899,1,1),DATE(2025,1,9))",
+        "CALENDAR(DATE(2025,1,1),DATE(2025,1,2)) /* open",
+        "VAR a = 1 CALENDAR(DATE(2025,1,1),DATE(2025,1,2))",
+        "VAR a = 1 VAR A = 2 RETURN CALENDAR(DATE(2025,1,1),DATE(2025,1,2))",
+        "VAR a = [Date] RETURN CALENDAR(DATE(2025,1,1),DATE(2025,1,2))",
+        "ADDCOLUMNS(CALENDAR(DATE(2025,1,1),DATE(2025,1,2)),\"A\",1,\"a\",2)",
+        "ADDCOLUMNS(CALENDAR(DATE(2025,1,1),DATE(2025,1,2)),\"date\",1)",
+        "ADDCOLUMNS(CALENDAR(DATE(2025,1,1),DATE(2025,1,2)),\"A\",IF(DAY([Date])=1,1,\"x\"))",
+        "GENERATE(CALENDAR(DATE(2025,1,1),DATE(2025,1,2)),VAR x = 1 ROW(\"A\",x))",
+        "GENERATE(CALENDAR(DATE(2025,1,1),DATE(2025,1,2)),ROW(\"A\",x))",
+    ] {
+        assert send(expression)? == REFUSED
+    }
+}
+
+test "unsupported scalars fail closed" {
+    for expression in [
+        "1 / 0",
+        "[Other]",
+        "Orders[Closed]",
+        "MIN(Orders[Note])",
+        "SUM(Orders[Key])",
+        "1 < 2 < 3",
+        "BLANK() + 1",
+        "+\"1\"",
+        "2 ^ 2",
+        "1 == 1",
+        "9223372036854775807 + 1",
+        "ROUNDDOWN(1.25, 1)",
+        "DATEDIFF([Date], TODAY(), WEEK)",
+        "WEEKDAY([Date], 4)",
+        "FORMAT([Date], \"d\")",
+        "FORMAT([Date], \"hh:mm\")",
+        "FORMAT([Date], \"General Date\")",
+        "IF(1, 2, 3)",
+    ] {
+        assert single(expression)? == "refused"
+    }
+}
+
+test "request validation and limits" {
+    let today = "\"2026-12-19\""
+    assert answer(request(CALENDAR, today, ORDERS, "729"))? == REFUSED
+    assert row_count(answer(request(CALENDAR, today, ORDERS, "730"))?) == 730
+    assert answer(request(CALENDAR, "null", ORDERS, "1000"))? == REFUSED
+    assert answer(request("CALENDAR(DATE(2025,1,1),IF(FALSE(),TODAY(),DATE(2025,1,1)))", "null", ORDERS, "1000"))? == "{\"columns\":[\"Date\"],\"rows\":[[\"2025-01-01T00:00:00\"]]}"
+    let valid = "CALENDAR(DATE(2025,1,1),DATE(2025,1,1))"
+    assert send(valid)? != REFUSED
+    for (day, source, max_rows) in [
+        ("\"2026-02-30\"", ORDERS.clone(), "10"),
+        ("\"2026-12-19T00:00:00\"", ORDERS.clone(), "10"),
+        (today.clone(), ORDERS.clone(), "-1"),
+        (today.clone(), ORDERS.clone(), "10,\"extra\":1"),
+        (today.clone(), ORDERS.replace("[9,null,null,null,\"b\"]", "[1]"), "10"),
+        (today.clone(), ORDERS.replace("[9,", "[[1],"), "10"),
+        (today.clone(), ORDERS.replace("\"Closed\"", "\"KEY\""), "10"),
+        (today.clone(), ORDERS.replace("\"Orders\"", "\"\""), "10"),
+    ] {
+        assert answer(request(valid, day, source, max_rows))? == REFUSED
+    }
+    let zoned = ORDERS.replace("2026-06-01T13:30:00", "2025-01-01T00:00:00Z")
+    assert answer(request("CALENDAR(MIN(Orders[Closed]),DATE(2026,1,1))", today, zoned, "1000"))? == REFUSED
+}
+
+test "nesting is bounded" {
+    let ones: Vec<str> = ["1" for _ in 0..500]
+    for nested in ["${"(".repeat(500)}1${")".repeat(500)}", std.text.join(ones, "+"), "${"+".repeat(3000)}1"] {
+        assert single(nested)? == "refused"
+    }
+    assert single("${"(".repeat(20)}1${")".repeat(20)}")? == "1"
+}

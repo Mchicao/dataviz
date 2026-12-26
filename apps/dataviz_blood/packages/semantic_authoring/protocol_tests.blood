@@ -1,0 +1,215 @@
+namespace dv.semantic_authoring
+
+priv const BASE_ENTITIES: str = r#"[{"name":"sales","fields":[{"name":"raw","data_type":"decimal","expression":null},{"name":"other","data_type":"decimal","expression":null}]}]"#
+priv const BASE_METRICS: str = r#"[{"name":"Total","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"sales","name":"raw"}]}}]"#
+priv const RAW_REF: str = r#"{"kind":"field_ref","entity":"sales","name":"raw"}"#
+
+priv fn answer_with(request: str, budget: Budget) -> std.json.Value fails { std.json.Bad } {
+    let response = handle_request(std.bytes.of_str(request), budget)
+    std.json.decode_value_bytes(response, 2000)?
+}
+
+priv fn verdict(response: std.json.Value) -> str { "${text(response, "status")}/${text(response, "code")}" }
+
+priv fn verdict_text(response: std.json.Value) -> str { "${verdict(response)}/${text(response, "message")}" }
+
+priv fn shown(response: std.json.Value, path: [str]) -> str {
+    let current = response.clone()
+    for step in path {
+        let next: std.json.Value = .Null
+        if current.is_array() {
+            let index = step.parse_u64() ?? 0
+            next = (current.at_view(index) ?? current).to_owned()
+        } else {
+            next = member(current, step)
+        }
+        current = next
+    }
+    current.encode()
+}
+
+priv fn quoted(value: str) -> str { string(value).encode() }
+
+priv fn request_text(operation: str, rest: str) -> str {
+    "{\"protocol\":${quoted(PROTOCOL)},\"operation\":${quoted(operation)}$rest}"
+}
+
+priv fn model_text(entities: str, metrics: str) -> str {
+    "{\"schema_version\":\"2.0.0\",\"name\":\"synthetic\",\"entities\":$entities,\"metrics\":$metrics}"
+}
+
+priv fn base_model() -> str { model_text(BASE_ENTITIES, BASE_METRICS) }
+
+priv fn materialized(model: str, ops: str) -> std.json.Value fails { std.json.Bad } {
+    answer_with(request_text("materialize", ",\"model\":$model,\"ops\":$ops"), DEFAULT_BUDGET)?
+}
+
+priv fn metric_text(name: str, expression: str) -> str { "{\"name\":${quoted(name)},\"expression\":$expression}" }
+
+priv fn op_text(kind: str, target: str, name: str, payload: str) -> str {
+    "{\"kind\":${quoted(kind)},\"target\":${quoted(target)},\"name\":${quoted(name)},\"payload\":$payload}"
+}
+
+priv fn metric_op(kind: str, name: str, expression: str) -> str { op_text(kind, "metric", name, metric_text(name, expression)) }
+
+priv fn field_text(name: str, expression: str) -> str {
+    "{\"name\":${quoted(name)},\"data_type\":\"decimal\",\"expression\":$expression}"
+}
+
+priv fn entity_text(name: str, fields: str) -> str { "{\"name\":${quoted(name)},\"fields\":[$fields]}" }
+
+priv fn ref_text(entity: str, name: str) -> str {
+    "{\"kind\":\"field_ref\",\"entity\":${quoted(entity)},\"name\":${quoted(name)}}"
+}
+
+test "materialize preserves large integers and bool literals" {
+    let big = metric_op("add", "Big", r#"{"kind":"literal","value":123456789012345678901234567890}"#)
+    let flag = metric_op("add", "Flag", r#"{"kind":"literal","value":true}"#)
+    let response = materialized(base_model(), "[$big,$flag]")?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["model", "metrics", "1", "expression", "value"]) == "123456789012345678901234567890"
+    assert shown(response, ["model", "metrics", "2", "expression", "value"]) == "true"
+}
+
+test "duplicate and missing identities are rejected" {
+    let duplicate = materialized(base_model(), "[${metric_op("add", "Total", RAW_REF)}]")?
+    assert verdict_text(duplicate) == "rejected/duplicate_identity/cannot add metric 'Total': already exists"
+    let missing = materialized(base_model(), r#"[{"kind":"remove","target":"filter","name":"Nope"}]"#)?
+    assert verdict_text(missing) == "rejected/missing_identity/cannot remove filter 'Nope': not found"
+}
+
+test "remove then add appends like Python dicts" {
+    let a = entity_text("a", field_text("x", "null"))
+    let b = entity_text("b", field_text("y", "null"))
+    let ops = "[{\"kind\":\"remove\",\"target\":\"entity\",\"name\":\"a\"},${op_text("add", "entity", "a", a)}]"
+    let response = materialized(model_text("[$a,$b]", "[]"), ops)?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["model", "entities", "0", "name"]) == "\"b\""
+    assert shown(response, ["model", "entities", "1", "name"]) == "\"a\""
+}
+
+priv fn opaque_text(body: str) -> str { "{\"kind\":\"opaque\",\"name\":\"dax\",\"value\":${quoted(body)}}" }
+
+test "opaque bodies are preserved but never introduced or modified" {
+    let legacy = model_text("[${entity_text("sales", field_text("raw", "null"))}]", "[${metric_text("Legacy", opaque_text("SUM(sales[raw])"))}]")
+    let kept = "{\"name\":\"Legacy\",\"expression\":${opaque_text("SUM(sales[raw])")},\"description\":\"kept\"}"
+    assert verdict(materialized(legacy, "[${op_text("update", "metric", "Legacy", kept)}]")?) == "ok/"
+    let modified = metric_op("update", "Legacy", opaque_text("SUM(sales[raw]) * 2"))
+    assert verdict(materialized(legacy, "[$modified]")?) == "rejected/opaque_guard"
+    let introduced = metric_op("add", "New", opaque_text("SUM(sales[raw])"))
+    assert verdict(materialized(legacy, "[$introduced]")?) == "rejected/opaque_guard"
+    let injected = op_text("update", "entity", "sales", entity_text("sales", field_text("raw", opaque_text("1"))))
+    assert verdict(materialized(legacy, "[$injected]")?) == "rejected/opaque_guard"
+    let sql = metric_op("add", "Sql", opaque_text("  SELECT * FROM t"))
+    assert verdict(materialized(legacy, "[$sql]")?) == "invalid/invalid_operation"
+}
+
+priv fn pair_ops(a_ref: str, b_ref: str) -> str {
+    let a = entity_text("a", "${field_text("raw", "null")},${field_text("v", a_ref)}")
+    let b = entity_text("b", "${field_text("raw", "null")},${field_text("v", b_ref)}")
+    "[${op_text("add", "entity", "a", a)},${op_text("add", "entity", "b", b)}]"
+}
+
+test "cycles distinguish cross-entity fields with the same name" {
+    assert verdict(materialized(base_model(), pair_ops(ref_text("b", "v"), ref_text("b", "raw")))?) == "ok/"
+    let cyclic = materialized(base_model(), pair_ops(ref_text("b", "v"), ref_text("a", "v")))?
+    assert verdict(cyclic) == "rejected/cycle"
+    assert text(cyclic, "message").starts_with("Cyclic expression dependency: [")
+    let unqualified = materialized(base_model(), pair_ops(r#"{"kind":"field_ref","name":"v"}"#, ref_text("b", "raw")))?
+    assert verdict(unqualified) == "rejected/cycle"
+}
+
+test "unqualified metric references fan out and set membership uses the target field" {
+    let entities = "[${entity_text("sales", field_text("raw", "null"))}]"
+    let calculated = "${field_text("raw", "null")},${field_text("calc", r#"{"kind":"measure_ref","name":"M"}"#)}"
+    let fanout = "[${metric_op("add", "M", r#"{"kind":"field_ref","name":"calc"}"#)},${op_text("update", "entity", "sales", entity_text("sales", calculated))}]"
+    assert verdict(materialized(model_text(entities, "[]"), fanout)?) == "rejected/cycle"
+    let with_set = "{\"schema_version\":\"2.0.0\",\"name\":\"synthetic\",\"entities\":$entities,\"parameters\":[{\"name\":\"picked\",\"data_type\":\"string\",\"is_set\":true,\"default_value\":[\"x\"]}]}"
+    let membership = r#"{"kind":"set_membership","name":"picked","entity":"flag","value":["x"]}"#
+    let own = entity_text("sales", "${field_text("raw", "null")},${field_text("flag", membership)}")
+    assert verdict(materialized(with_set, "[${op_text("update", "entity", "sales", own)}]")?) == "rejected/cycle"
+}
+
+test "untouched legacy cycles survive until an operation reaches them" {
+    let fields = "${field_text("raw", "null")},${field_text("a", ref_text("sales", "b"))},${field_text("b", ref_text("sales", "a"))}"
+    let legacy = model_text("[${entity_text("sales", fields)}]", "[]")
+    assert verdict(materialized(legacy, "[${metric_op("add", "Total", RAW_REF)}]")?) == "ok/"
+    assert verdict(materialized(legacy, "[${metric_op("add", "Uses", ref_text("sales", "a"))}]")?) == "rejected/cycle"
+}
+
+test "model invariants after an operation reject dangling references" {
+    let response = materialized(base_model(), r#"[{"kind":"remove","target":"entity","name":"sales"}]"#)?
+    assert verdict_text(response) == "rejected/model_invariant/metric 'Total': references unknown entity 'sales'"
+}
+
+priv fn with_literal(value: str) -> str {
+    model_text("[]", "[${metric_text("M", "{\"kind\":\"literal\",\"value\":$value}")}]")
+}
+
+test "diff distinguishes bool from number but not int from float" {
+    let changed = answer_with(request_text("diff", ",\"before\":${with_literal("1")},\"after\":${with_literal("true")}"), DEFAULT_BUDGET)?
+    assert shown(changed, ["changes"]) == r#"[{"target":"metric","name":"M","kind":"changed"}]"#
+    let same = answer_with(request_text("diff", ",\"before\":${with_literal("1")},\"after\":${with_literal("1.0")}"), DEFAULT_BUDGET)?
+    assert shown(same, ["changes"]) == "[]"
+}
+
+test "noncanonical and unknown inputs fail closed" {
+    let extra = r#"{"schema_version":"2.0.0","name":"synthetic","entities":[],"metrics":[],"evidence":{"kept":false}}"#
+    assert verdict(materialized(extra, "[]")?) == "invalid/invalid_model"
+    let hidden = op_text("update", "entity", "sales", r#"{"name":"sales","fields":[{"name":"raw","hidden":"yes"}]}"#)
+    assert verdict(materialized(base_model(), "[$hidden]")?) == "invalid/invalid_operation"
+    assert verdict(answer_with(r#"{"protocol":"other","operation":"diff"}"#, DEFAULT_BUDGET)?) == "invalid/invalid_protocol"
+    assert verdict(answer_with(r#"{"protocol":"#, DEFAULT_BUDGET)?) == "invalid/invalid_json"
+    assert verdict(answer_with(r#"{"protocol":"\ud800"}"#, DEFAULT_BUDGET)?) == "invalid/invalid_json"
+}
+
+priv fn nested_negations(depth: u64, leaf: str) -> str {
+    "${std.text.repeat(r#"{"kind":"unary","op":"neg","children":["#, depth)}$leaf${std.text.repeat("]}", depth)}"
+}
+
+test "budgets are enforced before semantic work" {
+    let deep = metric_op("add", "Deep", nested_negations(200, RAW_REF))
+    assert verdict(materialized(base_model(), "[$deep]")?) == "bounds/depth"
+    let two = "[${metric_op("add", "A", RAW_REF)},${metric_op("add", "B", RAW_REF)}]"
+    let request = request_text("materialize", ",\"model\":${base_model()},\"ops\":$two")
+    assert verdict(answer_with(request, Budget { max_operations: 1, ..DEFAULT_BUDGET })?) == "bounds/operations"
+    assert verdict(answer_with(request, Budget { max_input_bytes: 16, ..DEFAULT_BUDGET })?) == "bounds/input_bytes"
+    assert verdict(answer_with(request, Budget { max_output_bytes: 64, ..DEFAULT_BUDGET })?) == "bounds/output_bytes"
+    assert verdict(answer_with(request, Budget { max_nodes: 8, ..DEFAULT_BUDGET })?) == "bounds/nodes"
+}
+
+test "preview returns the model and ordered changes" {
+    let ops = "[${metric_op("add", "New", RAW_REF)},${metric_op("update", "Total", "{\"kind\":\"agg\",\"name\":\"max\",\"children\":[$RAW_REF]}")}]"
+    let response = answer_with(request_text("preview", ",\"model\":${base_model()},\"ops\":$ops"), DEFAULT_BUDGET)?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["changes"]) == r#"[{"target":"metric","name":"New","kind":"added"},{"target":"metric","name":"Total","kind":"changed"}]"#
+    assert list_len(member(response, "model"), "metrics") == 2
+}
+
+test "a request keeps exact numbers and the last value of a repeated key" {
+    let literal = metric_text("M", r#"{"kind":"literal","value":0,"value":1E5}"#)
+    let response = materialized(model_text("[]", "[$literal]"), "[]")?
+    assert shown(response, ["model", "metrics", "0", "expression", "value"]) == "1e+5"
+}
+
+priv fn context_filter(extra: str) -> str {
+    "{\"name\":\"recent\",\"target\":${ref_text("sales", "raw")},\"operator\":\"gte\",\"values\":[1]$extra}"
+}
+
+test "a context filter keeps its flag through edits" {
+    let added = materialized(base_model(), "[${op_text("add", "filter", "recent", context_filter(",\"context\":true"))}]")?
+    assert verdict(added) == "ok/"
+    assert shown(added, ["model", "filters", "0", "context"]) == "true"
+    let edit = op_text("update", "filter", "recent", context_filter(",\"context\":true,\"viewer_locked\":true"))
+    let edited = materialized(shown(added, ["model"]), "[$edit]")?
+    assert verdict(edited) == "ok/"
+    assert shown(edited, ["model", "filters", "0", "context"]) == "true"
+    assert shown(edited, ["model", "filters", "0", "viewer_locked"]) == "true"
+    for normal in ["", ",\"context\":false"] {
+        let response = materialized(base_model(), "[${op_text("add", "filter", "recent", context_filter(normal))}]")?
+        assert verdict(response) == "ok/"
+        assert !shown(response, ["model", "filters", "0"]).contains("\"context\"")
+    }
+    let refused = materialized(base_model(), "[${op_text("add", "filter", "recent", context_filter(",\"context\":\"true\""))}]")?
+    assert verdict_text(refused).contains("context must be a boolean")
+}

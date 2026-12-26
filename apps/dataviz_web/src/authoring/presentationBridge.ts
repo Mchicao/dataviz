@@ -9,11 +9,13 @@ import type {
   VisualFormatSettings,
   VisualLayoutSpec,
 } from './types';
+import { FIGURE_FORMS } from '../runtime/types';
+import type { FigureSpec } from '../runtime/types';
 import { parseCustomVisualSpec } from '../visuals/custom/spec';
 import { ANALYSIS_PBIR_TYPES, analysisKindForPbirType } from './analysisRoles';
 import type { CustomVisualSpec } from '../visuals/custom/spec';
 
-export const PRESENTATION_IR_SCHEMA_VERSION = '1.0.0' as const;
+const PRESENTATION_IR_SCHEMA_VERSION = '1.0.0' as const;
 
 const DEFAULT_PALETTE = ['#2563EB', '#10B981', '#F59E0B', '#EF4444', '#8B5CF6'];
 const KIND_TO_INTENT: Record<string, PresentationVisualIntent> = {
@@ -52,6 +54,16 @@ const KIND_TO_INTENT: Record<string, PresentationVisualIntent> = {
   text_box: 'text_box',
   treemap: 'treemap',
   waterfall: 'waterfall',
+  circle_view: 'circle_view',
+  density: 'density',
+  multi_row_card: 'multi_row_card',
+  percent_stacked_area: 'percent_stacked_area',
+  polygon: 'polygon',
+  radar: 'radar',
+  sankey: 'sankey',
+  shape: 'shape',
+  sunburst: 'sunburst',
+  word_cloud: 'word_cloud',
 };
 const QUERY_METADATA_KEYS = ['query_limit', 'data_reduction', 'sort_by_columns', 'query_unavailable_reason'] as const;
 
@@ -70,6 +82,12 @@ const EDITOR_ROLE_TO_CANONICAL: Record<string, PresentationFieldRole> = {
   value: 'value',
   x_axis: 'x_axis',
   y_axis: 'y_axis',
+  detail: 'detail',
+  max: 'max',
+  min: 'min',
+  path: 'path',
+  play: 'play',
+  small_multiple: 'small_multiple',
 };
 
 function theme(overrides: Partial<CanonicalThemeConfig> = {}): CanonicalThemeConfig {
@@ -145,7 +163,7 @@ function reuseBindings(
   return { bindings, unchanged: false };
 }
 
-const EDITOR_OWNED_PROPERTIES = ['custom_visual_spec', 'show_data_labels', 'show_category_labels'] as const;
+const EDITOR_OWNED_PROPERTIES = ['custom_visual_spec', 'map_style', 'shape', 'show_data_labels', 'show_category_labels'] as const;
 
 function carriedProperties(
   base: CanonicalVisualPresentation | undefined,
@@ -189,6 +207,8 @@ export function visualToIR(visual: VisualLayoutSpec, base?: CanonicalVisualPrese
       editor_show_category_labels: visual.format_settings.show_category_labels ?? true,
       ...(analysisTag ? { pbir_visual_type: analysisTag } : {}),
       ...(visual.custom_spec ? { custom_visual_spec: visual.custom_spec } : {}),
+      ...(visual.kind === 'shape' && visual.figure ? { 'shape': visual.figure } : {}),
+      ...(visual.kind === 'map' && visual.map_style ? { map_style: visual.map_style } : {}),
     },
     style: theme({
       ...(baseStyle ? { ...baseStyle, color_palette: [...baseStyle.color_palette] } : {}),
@@ -212,6 +232,10 @@ function readStringRecord(value: unknown): Record<string, string> | null {
   return Object.fromEntries(entries) as Record<string, string>;
 }
 
+function isFigure(value: unknown): value is FigureSpec {
+  return typeof value === 'object' && value !== null && 'form' in value && FIGURE_FORMS.some((form) => form === value.form);
+}
+
 export function visualFromIR(visual: CanonicalVisualPresentation): VisualLayoutSpec {
   const properties = visual.properties ?? {};
   const kind = typeof properties.editor_kind === 'string'
@@ -227,7 +251,7 @@ export function visualFromIR(visual: CanonicalVisualPresentation): VisualLayoutS
             : visual.intent;
   const storedRoles = readStringRecord(properties.editor_data_roles);
   const dataRoles = storedRoles ?? visual.bindings.reduce<Record<string, string>>((roles, binding) => {
-    const role = binding.role === 'x_axis' && kind !== 'custom_visual' ? 'category' : binding.role;
+    const role = binding.role === 'x_axis' && !['custom_visual', 'density', 'polygon'].includes(kind) ? 'category' : binding.role;
     let key = role;
     for (let index = 2; key in roles; index += 1) {key = `${role}_${index}`;}
     roles[key] = `field:${binding.field_name}`;
@@ -269,6 +293,10 @@ export function visualFromIR(visual: CanonicalVisualPresentation): VisualLayoutS
     name: typeof properties.editor_name === 'string' ? properties.editor_name : visual.visual_id,
     title: visual.title,
     ...(custom_spec ? { custom_spec } : {}),
+    ...(isFigure(properties.shape) ? { figure: properties.shape } : {}),
+    ...(properties.map_style === 'density' ? { map_style: properties.map_style } : {}),
+    ...(visual.is_visible === false ? { hidden: true as const } : {}),
+    ...(visual.geometry.z_index ? { layer: visual.geometry.z_index } : {}),
   };
 }
 

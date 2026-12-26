@@ -1,0 +1,88 @@
+namespace dv.process_supervisor
+
+priv const SUPERVISOR_VARIABLE: str = "DATAVIZ_SERVER_SUPERVISOR"
+priv const PANIC_CODE: u8 = 101
+priv const SUPERVISOR_SLICE_NS: u64 = 100000000
+priv const STEADY_NS: u64 = 10000000000
+priv const FIRST_PAUSE_NS: u64 = 100000000
+priv const MAX_PAUSE_STEPS: u64 = 5
+
+priv enum Served {
+    Ended { code: u8 }
+    Crashed { cause: str }
+}
+
+priv fn served(status: std.sys.Exit, stopping: bool) -> Served {
+    match status {
+        .Code { code } => if code == PANIC_CODE && !stopping { .Crashed { cause: "exit code $code" } } else { .Ended { code } },
+        .Signal { number } => if stopping { .Ended { code: 1 } } else { .Crashed { cause: "signal $number" } },
+        .Unknown => if stopping { .Ended { code: 1 } } else { .Crashed { cause: "unknown exit" } },
+    }
+}
+
+priv fn server_environment() -> Vec<str> needs { std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = ["$SUPERVISOR_VARIABLE=${std.sys.Process.pid()}"]
+    for (name, value) in std.sys.Env.vars() {
+        if name != SUPERVISOR_VARIABLE { out.push("$name=$value") }
+    }
+    out
+}
+
+priv fn watch_server(mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher) -> Served needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let requests: u64 = 0
+    loop {
+        if child.try_wait()? is .Some(status) { return served(status, requests > 0) }
+        if (try std.sys.Signals.wait(watcher, .Some(SUPERVISOR_SLICE_NS))) is .Ok(.None) { continue }
+        requests += 1
+        if requests > 1 { return .Ended { code: 1 } }
+        let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number())
+    }
+}
+
+priv fn run_server(program: str, arguments: Vec<str>, watcher: std.sys.SignalWatcher) -> Served needs { std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let launch = std.sys.Command {
+        program: program.clone(), args: arguments.clone(), cwd: "", env: .Some(server_environment()), stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(launch, options)?
+    let outcome = try watch_server(mut child, watcher)
+    child.abort()
+    outcome?
+}
+
+priv fn supervise(program: str, arguments: Vec<str>, watcher: std.sys.SignalWatcher, report: |str, u64| -> () from { report }) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let early: u64 = 0
+    loop {
+        let started = std.sys.Clock.now()
+        match run_server(program, arguments, watcher)? {
+            .Ended { code } => return code,
+            .Crashed { cause } => {
+                early = if std.sys.Clock.now() - started < STEADY_NS { std.num.min<u64>(early + 1, MAX_PAUSE_STEPS) } else { 0 }
+                report(cause, early)
+                if early > 0 && !((try std.sys.Signals.wait(watcher, .Some(FIRST_PAUSE_NS << (early - 1)))) is .Ok(.None)) { return 0 }
+            }
+        }
+    }
+}
+
+pub fn supervisor() -> Option<u64> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(SUPERVISOR_VARIABLE) else { return .None }
+    (try std.text.parse_u64(text)).ok()
+}
+
+pub fn abandoned(owner: Option<u64>) -> bool needs { std.sys.Process } {
+    let .Some(pid) = owner else { return false }
+    (try std.sys.Process.kill(pid, 0)).is_err()
+}
+
+pub fn supervise_self(arguments: Vec<str>, report: |str, u64| -> () from { report }) -> u8
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let outcome = try supervise(program, arguments, watcher, report)
+    let _ = try watcher.close()
+    outcome?
+}

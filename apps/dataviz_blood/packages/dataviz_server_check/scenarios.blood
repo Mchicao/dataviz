@@ -1,0 +1,168 @@
+namespace dv.dataviz_server_check
+
+priv bundle Calls = { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+
+priv fn health_and_identity(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    grant_role(seed, "one#alice", "viewer")?
+    client.get("/healthz", "")?.equals("{\"status\":\"ok\"}")?
+    client.get("/health", "")?.equals("{\"status\":\"ok\"}")?
+    let ready = client.get("/readyz", "")?
+    ready.is(200, "readiness with object storage")?
+    ready.equals("{\"status\":\"ready\"}")?
+    let path = "/api/projects/${seed.project}/access"
+    let alice = token(seed.tenant, "alice", READ)
+    client.get(path, alice)?.is(200, "a signed token")?
+    client.get(path, "")?.error(401, "OIDC_TOKEN_INVALID")?
+    let refused: Vec<str> = [
+        "${alice}x", issued("three", seed.tenant, "alice", READ, 3600), issued("one", seed.tenant, "alice", READ, -3600),
+    ]
+    for bad in refused { client.get(path, bad)?.error(401, "OIDC_TOKEN_INVALID")? }
+    client.send("GET", path, alice, "", [("host", "evil.test")])?.is(400, "an untrusted host")?
+}
+
+priv fn access_follows_the_grants(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    grant_role(seed, "one#alice", "viewer")?
+    grant_role(other, "one#mallory", "owner")?
+    let path = "/api/projects/${seed.project}/access"
+    let alice = token(seed.tenant, "alice", READ)
+    let first = client.get(path, alice)?
+    first.is(200, "a viewer")?
+    require(dv.service_http.text_of(first.json(), "project_id") == seed.project, "the project is named")?
+    require(dv.service_http.member(first.json(), "permissions").encode().contains("\"read\""), "a viewer reads")?
+    let denied = client.get(path, token(seed.tenant, "bob", FULL))?
+    denied.error(403, "ACCESS_DENIED")?
+    let outsiders: Vec<str> = [
+        token(other.tenant, "mallory", FULL), token(seed.tenant, "mallory", FULL), issued("two", seed.tenant, "alice", FULL, 3600),
+        token(seed.tenant, "alice", "jobs:run"),
+    ]
+    for outsider in outsiders {
+        let answer = client.get(path, outsider)?
+        answer.is(403, "an outsider")?
+        answer.equals(denied.text)?
+    }
+    client.get("/api/projects/missing/access", alice)?.equals(denied.text)?
+    revoke_role(seed, "one#alice")?
+    client.get(path, alice)?.error(403, "ACCESS_DENIED")?
+}
+
+priv fn job_body(seed: Seed, name: str) -> str {
+    "{\"source_key\":\"${seed.tenant}/uploads/${seed.project}/$name\",\"source_name\":\"$name\"}"
+}
+
+priv fn jobs_are_durable(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    grant_role(seed, "one#editor", "editor")?
+    grant_role(seed, "one#viewer", "viewer")?
+    grant_role(other, "one#editor", "owner")?
+    let path = "/api/projects/${seed.project}/versions/${seed.version}/jobs"
+    let editor = token(seed.tenant, "editor", RUN)
+    let viewer = token(seed.tenant, "viewer", RUN)
+    let outsider = token(other.tenant, "editor", RUN)
+    let body = job_body(seed, "book.twbx")
+    client.post(path, viewer, body)?.error(403, "ACCESS_DENIED")?
+    client.post(path, token(seed.tenant, "editor", READ), body)?.error(403, "ACCESS_DENIED")?
+    client.post(path, editor, job_body(other, "book.twbx"))?.error(400, "INVALID_JOB_REQUEST")?
+    let smuggled = "{\"source_key\":\"${other.tenant}/uploads/${seed.project}/book.twbx\",\"source_name\":\"book.twbx\"}"
+    client.post(path, outsider, smuggled)?.error(403, "ACCESS_DENIED")?
+    let created = client.post(path, editor, body)?
+    created.is(201, "a new job")?
+    let id = dv.service_http.text_of(created.json(), "id")
+    require(dv.service_http.text_of(created.json(), "tenant_id") == seed.tenant, "the job belongs to the tenant")?
+    let again = client.post(path, editor, body)?
+    again.is(200, "a replayed job")?
+    again.equals(created.text)?
+    client.post(path, editor, job_body(seed, "other.twbx"))?.is(409, "a reused key with another input")?
+    client.get("/api/jobs/$id", editor)?.equals(created.text)?
+    client.get("/api/jobs/$id", outsider)?.error(403, "ACCESS_DENIED")?
+    client.get("/api/jobs/missing", editor)?.error(403, "ACCESS_DENIED")?
+    client.post("/api/jobs/$id/cancel", viewer, "")?.error(403, "ACCESS_DENIED")?
+    client.post("/api/jobs/$id/cancel", outsider, "")?.error(403, "ACCESS_DENIED")?
+    let cancelled = client.post("/api/jobs/$id/cancel", editor, "")?
+    cancelled.is(200, "a cancelled job")?
+    let state = dv.service_http.text_of(cancelled.json(), "status")
+    require(state == dv.service_core.JobStatus.Cancelled.text(), "the job is $state")?
+    client.post("/api/jobs/$id/cancel", editor, "")?.equals(cancelled.text)?
+}
+
+priv fn data_roles_need_an_owner(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    grant_role(seed, "one#owner", "owner")?
+    grant_role(seed, "one#editor", "editor")?
+    grant_role(other, "one#owner", "owner")?
+    let path = "/api/projects/${seed.project}/data-roles"
+    let owner = token(seed.tenant, "owner", FULL)
+    client.get(path, owner)?.equals("{\"items\":[]}")?
+    client.get(path, token(seed.tenant, "editor", FULL))?.error(403, "ACCESS_DENIED")?
+    let added = "{\"role\":\"West\",\"add\":[\"bo\",\"ana\"],\"remove\":[]}"
+    client.post(path, token(seed.tenant, "editor", FULL), added)?.error(403, "ACCESS_DENIED")?
+    client.post(path, token(other.tenant, "owner", FULL), added)?.error(403, "ACCESS_DENIED")?
+    client.post(path, owner, added)?.equals("{\"items\":[{\"role\":\"West\",\"members\":[\"ana\",\"bo\"]}]}")?
+    client.post(path, owner, "{\"role\":\"West\",\"add\":[\"ana\"],\"remove\":[\"ana\"]}")?.error(400, "INVALID_DATA_ROLE_REQUEST")?
+    client.post(path, owner, "{\"role\":\"West\",\"remove\":[\"ana\"]}")?.equals("{\"items\":[{\"role\":\"West\",\"members\":[\"bo\"]}]}")?
+}
+
+priv fn quotas_and_suspension_apply(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    grant_role(seed, "one#alice", "owner")?
+    let alice = token(seed.tenant, "alice", FULL)
+    let analysis = "/api/versions/${seed.version}/analysis"
+    change(
+        seed.tenant,
+        "INSERT INTO api_quotas(tenant_id, requests_per_minute, requests_per_day) VALUES ($$1, 0, 2)",
+        [sql.text(seed.tenant)],
+    )?
+    for _ in 0..2 { client.post(analysis, alice, "{}")?.error(400, "INVALID_ANALYSIS_REQUEST")? }
+    client.post(analysis, alice, "{}")?.is(429, "a spent quota")?
+    let authored = seed_canonical()?
+    grant_role(authored, "one#alice", "owner")?
+    let author = token(authored.tenant, "alice", FULL)
+    change(
+        authored.tenant,
+        "INSERT INTO api_quotas(tenant_id, requests_per_minute, requests_per_day) VALUES ($$1, 0, 3)",
+        [sql.text(authored.tenant)],
+    )?
+    let project = "/api/projects/${authored.project}"
+    let operations = "{\"semantic_ops\":[$REGION]}"
+    client.post("$project/authoring/operations/validate", author, operations)?.is(200, "a validation costs one request")?
+    client.post("$project/authoring/operations/preview", author, operations)?.is(200, "a preview costs one request")?
+    client.post("$project/agent/proposals", author, operations)?.is(201, "a proposal costs one request")?
+    client.post("$project/authoring/operations/validate", author, operations)?.error(429, "QUOTA_EXCEEDED")?
+    change(seed.tenant, "UPDATE tenants SET status='suspended' WHERE id=$$1", [sql.text(seed.tenant)])?
+    client.post(analysis, alice, "{}")?.is(403, "a suspended tenant")?
+    client.post("/api/versions/${seed.version}/query", alice, "{\"from_datasource\":\"orders\"}")?.error(403, "ACCESS_DENIED")?
+}
+
+priv fn unwired_services_say_so(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    grant_role(seed, "one#owner", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let project = "/api/projects/${seed.project}"
+    let version = "/api/versions/${seed.version}"
+    let reads: Vec<(str, u16, str)> = [
+        ("$version/runtime", 409, "RUNTIME_NOT_MATERIALIZED"),
+        ("$project/motion/job", 503, "MOTION_UNAVAILABLE"),
+    ]
+    let wrong: Vec<str> = []
+    for (path, status, code) in reads {
+        let found = client.get(path, owner)?
+        if found.status != status || dv.service_http.text_of(found.json(), "error") != code { wrong.push("$path ${found.status} ${found.text}") }
+    }
+    let schedules = client.get("$project/dataset-refresh-schedules", owner)?
+    if schedules.status != 404 { wrong.push("schedules ${schedules.status} ${schedules.text}") }
+    let state = client.get("$project/tabular-sources", owner)?
+    if said(state, "postgres_status") != "unconfigured" || said(state, "dataset_refresh_status") != "unconfigured" { wrong.push("sources ${state.status} ${state.text}") }
+    let base = current_base(client, project, owner)?
+    let request = "{\"profile_id\":\"$PROFILE\",\"mode\":\"import\",\"base_version\":${base.version},\"base_checksum\":\"${base.checksum}\"}"
+    let unconfigured = client.post("$project/tabular-sources/postgres", owner, request)?
+    if unconfigured.status != 503 || said(unconfigured, "error") != "POSTGRES_SOURCES_UNCONFIGURED" { wrong.push("postgres ${unconfigured.status} ${unconfigured.text}") }
+    if !wrong.is_empty() { fail Failed { what: std.text.join(wrong, " | ") } }
+    client.post("$version/query", owner, "{\"from_datasource\":\"Sales\"}")?.error(409, "RUNTIME_NOT_MATERIALIZED")?
+    let missing = client.post("$version/query", owner, "{\"from_datasource\":\"orders\"}")?
+    missing.error(400, "QUERY_EXECUTION_ERROR")?
+    require(said(missing, "detail") == "Data source 'orders' is not defined in the model.", "unknown source detail")?
+}

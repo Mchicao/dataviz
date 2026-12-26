@@ -1,0 +1,246 @@
+namespace dv.tableau_importer
+
+priv const READ_CHANNELS: [str; 9] = ["color", "detail", "geometry", "label", "lod", "path", "size", "text", "wedge-size"]
+
+priv struct Channel {
+    name: str
+    fields: Vec<str>
+}
+
+priv struct Sheet {
+    name: str
+    attrs: Attributes
+    children: Vec<Node>
+    count: u64
+    is_forecast: bool
+    blend: Option<Blend>
+    channels: Vec<Channel>
+    shelves: Vec<str>
+    measures: Vec<str>
+    unread: Vec<str>
+}
+
+priv fn sheet_fields(mut s: State, sheet: Sheet, reference: str) -> Vec<str> {
+    if sheet.is_forecast { return owned_refs(reference, sheet.blend) }
+    owned_refs(dated(mut s, reference, false), sheet.blend)
+}
+
+priv fn add_channel(mut sheet: Sheet, name: str, fields: Vec<str>) {
+    if fields.is_empty() { return }
+    for i in 0..sheet.channels.len() {
+        if sheet.channels[i].name == name {
+            sheet.channels[i].fields.append_cloned(fields)
+            return
+        }
+    }
+    sheet.channels.push(Channel { name: name.clone(), fields: fields.clone() })
+}
+
+priv fn mark_node(d: dv.tableau_parser.xml.Document, mut s: State, pane: u64, index: u64, sheet: Sheet) -> Node fails { Rejected } {
+    let mark = match child(d, pane, "mark") {
+        .Some(at) => attribute(d, at, "class"),
+        .None => attribute_or(d, pane, "mark-class", "automatic"),
+    }
+    let attrs = read_attributes(d, mut s, pane)?
+    let payload = raw(d, mut s, pane)?
+    let path: Vec<str> = ["worksheet", sheet.name.clone(), "mark", "$index", "${sheet.count}"]
+    new_node(mut s, path, "visual", "mark", if mark.is_empty() { "automatic" } else { mark }, move attrs, move payload, [])?
+}
+
+priv fn read_pane(d: dv.tableau_parser.xml.Document, mut s: State, pane: u64, mut sheet: Sheet) -> str fails { Rejected } {
+    let detail = std.BTreeMap.new<str, ()>()
+    for node in walk(d, mut s, pane)? {
+        let channel = dv.pycompat.lower(tag(d, node))
+        let is_read = listed(READ_CHANNELS, channel)
+        let is_encoding = parent_is(d, node, "encodings")
+        if !is_read && !is_encoding { continue }
+        let reference = first(d, node, ["column", "field"], "")
+        let pills = if is_read { sheet_fields(mut s, sheet, reference) } else { owned_refs(reference, sheet.blend) }
+        if is_encoding {
+            for pill in pills {
+                if is_dimension_pill(pill) { detail.insert(pill.clone(), ()) }
+            }
+            if !is_read { sheet.unread.append_cloned(pills) }
+        }
+        if is_read { add_channel(mut sheet, channel, pills) }
+    }
+    let key = ""
+    for (pill, _) in detail.entries_cloned() {
+        key.push(pill)
+        key.push("\0")
+    }
+    key
+}
+
+priv fn read_panes(d: dv.tableau_parser.xml.Document, mut s: State, panes: u64, mut sheet: Sheet) fails { Rejected } {
+    let detail: Option<str> = .None
+    let is_mixed = false
+    let index: u64 = 0
+    for pane in d.child_elements(panes) {
+        sheet.count += 1
+        sheet.children.push(mark_node(d, mut s, pane, index, sheet)?)
+        let found = read_pane(d, mut s, pane, mut sheet)?
+        if detail is .Some(known) {
+            if known != found { is_mixed = true }
+        } else {
+            detail = .Some(found)
+        }
+        index += 1
+    }
+    if !sheet.unread.is_empty() { put(mut sheet.attrs, "unread_pills", texts_json(unique(sheet.unread))) }
+    if is_mixed { put(mut sheet.attrs, "mixed_detail", bool_json(true)) }
+}
+
+priv fn read_view(d: dv.tableau_parser.xml.Document, mut s: State, view: u64, mut sheet: Sheet) fails { Rejected } {
+    let sources: Vec<str> = []
+    for source in elements(d, view, "datasource-dependencies") {
+        let name = attribute(d, source, "datasource")
+        if !name.is_empty() { sources.push(name.clone()) }
+        for node in elements(d, source, "column-instance") {
+            if attribute(d, node, "type") == "quantitative" { sheet.measures.push("[$name].${attribute(d, node, "name")}") }
+        }
+    }
+    if !sources.is_empty() { put(mut sheet.attrs, "datasources", texts_json(unique(sources))) }
+    if child(d, view, "aggregation") is .Some(at) && says(d, at, "value", "false") {
+        put(mut sheet.attrs, "disaggregated", bool_json(true))
+    }
+    let calcs = sheet_calcs(d, mut s, view)?
+    if !calcs.is_empty() { put(mut sheet.attrs, "table_calcs", list_json(move calcs)) }
+}
+
+priv fn read_shelf(d: dv.tableau_parser.xml.Document, mut s: State, all: Vec<u64>, shelf: str, mut sheet: Sheet) fails { Rejected } {
+    let at = all.len()
+    while at > 0 {
+        at -= 1
+        let node = all[at]
+        if dv.pycompat.lower(tag(d, node)) != shelf { continue }
+        let text = trimmed_text(d, node)
+        if text.is_empty() { continue }
+        sheet.count += 1
+        let attrs = attributes()
+        put(mut attrs, "text", text_json(text))
+        let found = read_attributes(d, mut s, node)?
+        for i in 0..found.keys.len() { put(mut attrs, found.keys[i], found.values[i].clone()) }
+        let fields = sheet_fields(mut s, sheet, text)
+        put(mut sheet.attrs, if shelf == "cols" { "columns" } else { "rows" }, texts_json(fields))
+        sheet.shelves.append_cloned(fields)
+        let path: Vec<str> = ["worksheet", sheet.name.clone(), "shelf", shelf.clone(), "${sheet.count}"]
+        sheet.children.push(new_node(mut s, path, "layout_zone", "shelf", shelf, move attrs, .Null, [])?)
+        return
+    }
+}
+
+priv fn read_filters(
+    d: dv.tableau_parser.xml.Document, mut s: State, all: Vec<u64>, shared: Vec<u64>, mut sheet: Sheet,
+) fails { Rejected } {
+    let filters: Vec<u64> = []
+    let filtered = std.BTreeMap.new<str, ()>()
+    let slices = std.BTreeMap.new<str, ()>()
+    for node in all {
+        if d.has_local_name(node, "filter") {
+            filters.push(node)
+            filtered.insert(attribute(d, node, "column"), ())
+        } else if d.has_local_name(node, "column") && parent_is(d, node, "slices") {
+            slices.insert(trimmed_text(d, node), ())
+        }
+    }
+    for node in shared {
+        let column = attribute(d, node, "column")
+        if slices.contains(column) && !filtered.contains(column) { filters.push(node) }
+    }
+    for node in filters {
+        sheet.count += 1
+        sheet.children.append_move(split_filters(d, mut s, node, sheet.name, "worksheet", sheet.count)?)
+    }
+}
+
+priv fn read_table(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, shared: Vec<u64>, mut sheet: Sheet) fails { Rejected } {
+    known_structure(d, mut s, table, TABLE_TAGS, RETAINED_TABLE_TAGS)?
+    if child(d, table, "forecast-specification") is .Some(node) {
+        sheet.children.push(forecast(d, mut s, node, sheet.name, table)?)
+        sheet.is_forecast = says(d, node, "enabled", "true")
+    }
+    sheet.blend = read_blend(d, mut s, table)?
+    if sheet.blend is .Some(blend) {
+        let spec = attributes()
+        put(mut spec, "primary", text_json(blend.primary))
+        put(mut spec, "unplaced", texts_json(unplaced_links(d, mut s, table, blend)?))
+        put(mut sheet.attrs, "blend", object(move spec))
+    }
+    if child(d, table, "panes") is .Some(panes) { read_panes(d, mut s, panes, mut sheet)? }
+    if child(d, table, "pages") is .Some(pages) {
+        for column in elements(d, pages, "column") { add_channel(mut sheet, "pages", sheet_fields(mut s, sheet, trimmed_text(d, column))) }
+    }
+    let layers = sheet_layers(d, mut s, table, sheet)
+    if child(d, table, "view") is .Some(view) { read_view(d, mut s, view, mut sheet)? }
+    let all = walk(d, mut s, table)?
+    let sorts = sheet_sorts(d, mut s, all)
+    if !sorts.is_empty() { put(mut sheet.attrs, "sorts", list_json(move sorts)) }
+    let formats = sheet_formats(d, all)
+    if !formats.is_empty() { put(mut sheet.attrs, "formats", list_json(move formats)) }
+    read_shelf(d, mut s, all, "rows", mut sheet)?
+    read_shelf(d, mut s, all, "cols", mut sheet)?
+    if child(d, table, "view") is .Some(view) { add_shares(d, mut s, view, mut sheet, mut layers) }
+    if layers.keys.len() > 0 { put(mut sheet.attrs, "panes", object(move layers)) }
+    read_filters(d, mut s, all, shared, mut sheet)?
+}
+
+priv fn is_value_list(field: str) -> bool {
+    let name = dv.tableau_parser.trim_start_byte(field, ':')
+    name == "Multiple Values" || name == "Measure Values"
+}
+
+priv fn shows_values(sheet: Sheet) -> bool {
+    for field in sheet.shelves {
+        if is_value_list(field) { return true }
+    }
+    for channel in sheet.channels {
+        for field in channel.fields {
+            if is_value_list(field) { return true }
+        }
+    }
+    false
+}
+
+priv fn worksheet(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, index: u64, shared: Vec<u64>) -> Node fails { Rejected } {
+    let name = first(d, node, ["name"], "sheet_$index")
+    let sheet = Sheet {
+        name: name.clone(),
+        attrs: read_attributes(d, mut s, node)?,
+        children: [],
+        count: 0,
+        is_forecast: false,
+        blend: .None,
+        channels: [],
+        shelves: [],
+        measures: [],
+        unread: [],
+    }
+    put(mut sheet.attrs, "title", text_json(sheet_title(d, mut s, node, name)?))
+    if child(d, node, "table") is .Some(table) { read_table(d, mut s, table, shared, mut sheet)? }
+    if shows_values(sheet) { put(mut sheet.attrs, "measure_values", texts_json(unique(sheet.measures))) }
+    if !sheet.channels.is_empty() {
+        let encodings = attributes()
+        for channel in sheet.channels { put(mut encodings, channel.name, texts_json(unique(channel.fields))) }
+        put(mut sheet.attrs, "encodings", object(move encodings))
+    }
+    for next in d.child_elements(node) {
+        if d.has_local_name(next, "table") { continue }
+        sheet.count += 1
+        if d.has_local_name(next, "filter") {
+            sheet.children.append_move(split_filters(d, mut s, next, name, "worksheet", sheet.count)?)
+        } else {
+            sheet.children.push(unknown(d, mut s, next, "worksheet", name, sheet.count)?)
+        }
+    }
+    new_node(mut s, ["worksheet", name.clone()], "page", "worksheet", name, move sheet.attrs, .Null, move sheet.children)?
+}
+
+priv fn worksheets(d: dv.tableau_parser.xml.Document, mut s: State, container: u64, shared: Vec<u64>) -> Vec<Node> fails { Rejected } {
+    let out: Vec<Node> = []
+    for node in d.child_elements(container) {
+        if !d.has_local_name(node, "worksheet") { fail rejected("unsupported_structure") }
+        out.push(worksheet(d, mut s, node, out.len(), shared)?)
+    }
+    out
+}

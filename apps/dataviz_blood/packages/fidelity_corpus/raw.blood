@@ -1,0 +1,197 @@
+namespace dv.fidelity_corpus
+
+priv const MAX_NUMBER_TEXT: u64 = 1024
+priv const LOOSE_DEPTH: u64 = 127
+priv const RAW_VALUE: str = "$$serde_json::private::RawValue"
+
+@derive(Copy)
+pub struct WalkLimits {
+    pub max_depth: u64
+    pub max_nodes: u64
+    pub max_items: u64
+    pub max_string: u64
+    pub max_key: u64
+    pub keep_number_text: bool
+}
+
+priv enum Raw {
+    Text { raw: str }
+    Number { raw: str }
+    Word { value: std.json.Value }
+    List { items: Vec<Raw> }
+    Object { keys: Vec<str>, values: Vec<Raw> }
+}
+
+priv fn next_byte_is(bytes: [u8], mut pos: u64, wanted: u8) -> bool {
+    skip_ws(bytes, mut pos)
+    if pos >= bytes.len() || bytes[pos] != wanted { return false }
+    pos += 1
+    true
+}
+
+priv fn raw_word(bytes: [u8], mut pos: u64, word: str, value: std.json.Value) -> Raw fails { std.Malformed } {
+    take_word(bytes, mut pos, word)?
+    .Word { value: value.clone() }
+}
+
+priv fn raw_list(bytes: [u8], mut pos: u64, depth: u64) -> Raw fails { std.Malformed } {
+    let items: Vec<Raw> = []
+    if next_byte_is(bytes, mut pos, ']') { return .List { items } }
+    loop {
+        items.push(raw_value(bytes, mut pos, depth)?)
+        if next_byte_is(bytes, mut pos, ']') { return .List { items } }
+        take(bytes, mut pos, ',')?
+    }
+}
+
+priv fn raw_object(bytes: [u8], mut pos: u64, depth: u64) -> Raw fails { std.Malformed } {
+    let keys: Vec<str> = []
+    let values: Vec<Raw> = []
+    if next_byte_is(bytes, mut pos, '}') { return .Object { keys, values } }
+    loop {
+        skip_ws(bytes, mut pos)
+        keys.push(raw_string(bytes, mut pos)?)
+        skip_ws(bytes, mut pos)
+        take(bytes, mut pos, ':')?
+        values.push(raw_value(bytes, mut pos, depth)?)
+        if next_byte_is(bytes, mut pos, '}') { return .Object { keys, values } }
+        take(bytes, mut pos, ',')?
+    }
+}
+
+priv fn raw_value(bytes: [u8], mut pos: u64, depth: u64) -> Raw fails { std.Malformed } {
+    skip_ws(bytes, mut pos)
+    if pos >= bytes.len() { fail std.Malformed { at: pos } }
+    if depth == 0 && (bytes[pos] == '{' || bytes[pos] == '[') { fail std.Malformed { at: pos } }
+    match bytes[pos] {
+        '{' => {
+            pos += 1
+            raw_object(bytes, mut pos, depth - 1)?
+        }
+        '[' => {
+            pos += 1
+            raw_list(bytes, mut pos, depth - 1)?
+        }
+        '"' => .Text { raw: raw_string(bytes, mut pos)? },
+        't' => raw_word(bytes, mut pos, "true", .Bool { value: true })?,
+        'f' => raw_word(bytes, mut pos, "false", .Bool { value: false })?,
+        'n' => raw_word(bytes, mut pos, "null", .Null)?,
+        _ => .Number { raw: raw_number(bytes, mut pos)? },
+    }
+}
+
+priv fn raw_document(bytes: [u8], depth: u64) -> Raw fails { std.Malformed } {
+    let pos: u64 = 0
+    let tree = raw_value(bytes, mut pos, depth)?
+    skip_ws(bytes, mut pos)
+    if pos != bytes.len() { fail std.Malformed { at: pos } }
+    tree
+}
+
+priv fn precise_text(raw: str) -> str {
+    let text = raw.replace("E", "e")
+    if !text.contains("e") || text.contains("e+") || text.contains("e-") { text } else { text.replace("e", "e+") }
+}
+
+priv fn walk_number(raw: str, limits: WalkLimits) -> std.json.Value fails { Failure } {
+    if !limits.keep_number_text {
+        return number_value(raw) catch { std.Malformed { .. } => fail .Internal }
+    }
+    let text = precise_text(raw)
+    if text.len() > MAX_NUMBER_TEXT { fail .Bounds }
+    if dv.pycompat.is_float_text(text) && !std.f64.is_finite(std.num.parse_f64(text) ?? std.f64.NAN) { fail invalid("nonfinite") }
+    .Number { value: std.json.Number { text } }
+}
+
+priv fn walk(node: Raw, depth: u64, mut nodes: u64, limits: WalkLimits) -> std.json.Value fails { Failure } {
+    nodes += 1
+    if depth > limits.max_depth || nodes > limits.max_nodes { fail .Bounds }
+    match node {
+        .Text { raw } => {
+            let value = unescape(raw) catch { std.Malformed { .. } => fail .Internal }
+            if value.len() > limits.max_string { fail .Bounds }
+            .Str { value }
+        }
+        .Number { raw } => walk_number(raw, limits)?,
+        .Word { value } => value.clone(),
+        .List { items } => {
+            if items.len() > limits.max_items { fail .Bounds }
+            let out = std.buf.new<std.json.Value>()
+            for item in items { out.push(walk(item, depth + 1, mut nodes, limits)?) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let seen = std.BTreeMap.new<str, ()>()
+            for raw in keys {
+                let key = unescape(raw) catch { std.Malformed { .. } => fail .Internal }
+                if key.len() > limits.max_key || seen.contains(key) { fail .Internal }
+                seen.insert(key.clone(), ())
+                names.push(move key)
+            }
+            let out = std.buf.new<std.json.Value>()
+            for value in values { out.push(walk(value, depth + 1, mut nodes, limits)?) }
+            .Object { keys: names, values: out }
+        }
+    }
+}
+
+pub fn parse_walked(input: [u8], max_bytes: u64, limits: WalkLimits) -> std.json.Value fails { Failure } {
+    match preflight(input, max_bytes, limits.max_depth, limits.max_nodes) {
+        .Accepted => {}
+        .TooLarge | .TooComplex | .BadNesting => fail .Bounds,
+        .Unbalanced => fail .Internal,
+    }
+    if !std.bytes.is_valid_utf8(input) { fail .Internal }
+    let tree = raw_document(input, limits.max_depth) catch { std.Malformed { .. } => fail .Internal }
+    let nodes: u64 = 0
+    walk(tree, 0, mut nodes, limits)?
+}
+
+priv fn number_from_text(text: str) -> std.json.Value fails { std.Malformed } {
+    let pos: u64 = 0
+    let raw = raw_number(text, mut pos)?
+    if pos != text.len() { fail std.Malformed { at: pos } }
+    .Number { value: std.json.Number { text: precise_text(raw) } }
+}
+
+priv fn loose_object(raw_keys: Vec<str>, raw_values: Vec<Raw>) -> std.json.Value fails { std.Malformed } {
+    let names: Vec<str> = []
+    for raw in raw_keys { names.push(unescape(raw)?) }
+    if names.len() > 0 && (names[0] == PRECISE_NUMBER || names[0] == RAW_VALUE) {
+        if names.len() != 1 { fail std.Malformed { at: 0 } }
+        let .Text { raw } = raw_values[0] else { fail std.Malformed { at: 0 } }
+        let text = unescape(raw)?
+        return if names[0] == RAW_VALUE { parse_loose(text)? } else { number_from_text(text)? }
+    }
+    let parsed: Vec<std.json.Value> = []
+    for value in raw_values { parsed.push(loose(value)?) }
+    let last = std.BTreeMap.new<str, u64>()
+    for i in 0..names.len() { last.insert(names[i].clone(), i) }
+    let seen = std.BTreeMap.new<str, ()>()
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for name in names {
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), ())
+        keys.push(name.clone())
+        values.push(parsed[last.get_cloned(name) ?? 0].clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn loose(node: Raw) -> std.json.Value fails { std.Malformed } {
+    match node {
+        .Text { raw } => .Str { value: unescape(raw)? },
+        .Number { raw } => .Number { value: std.json.Number { text: precise_text(raw) } },
+        .Word { value } => value.clone(),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items { out.push(loose(item)?) }
+            .List { items: out }
+        }
+        .Object { keys, values } => loose_object(keys, values)?,
+    }
+}
+
+pub fn parse_loose(text: str) -> std.json.Value fails { std.Malformed } { loose(raw_document(text, LOOSE_DEPTH)?)? }

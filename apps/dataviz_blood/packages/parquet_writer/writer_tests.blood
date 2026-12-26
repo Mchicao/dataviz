@@ -1,0 +1,340 @@
+namespace dv.parquet_writer
+
+priv fn column(name: str, kind: Kind) -> Column { Column { name: name.clone(), kind: kind.clone(), nullable: true } }
+
+priv fn joined(parts: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in parts { out.push_bytes(part.view_of()) }
+    out
+}
+
+priv fn every_kind() -> Vec<Column> {
+    [
+        column("null", .Null), column("flag", .Boolean), column("whole", .Int64), column("real", .Float64), column("text", .Text),
+        column("raw", .Binary), column("day", .Date), column("clock", .Time { unit: .Micros }),
+        column("milli", .Timestamp { unit: .Millis, timezone: .None }), column("micro", .Timestamp { unit: .Micros, timezone: .None }),
+        column("nano", .Timestamp { unit: .Nanos, timezone: .Some("UTC") }), column("small", .Decimal { precision: 9, scale: 2 }),
+        column("middle", .Decimal { precision: 18, scale: 4 }), column("large", .Decimal { precision: 38, scale: 10 }),
+    ]
+}
+
+priv fn push_all(mut writer: ParquetWriter, sign: i64) fails { WriteError } {
+    let whole = dv.wide.Wide.from_i64(sign * 1234567)
+    writer.push_null(0)?
+    writer.push_boolean(1, sign > 0)?
+    writer.push_whole(2, sign * 9007199254740993)?
+    writer.push_real(3, sign.to_f64() * 1.5)?
+    writer.push_text(4, if sign > 0 { "zebra" } else { "ábaco" })?
+    writer.push_binary(5, if sign > 0 { [255u8, 0, 1] } else { [0u8, 254, 7] })?
+    writer.push_whole(6, sign * 20000)?
+    writer.push_whole(7, 43200000000 + sign)?
+    writer.push_whole(8, sign * 1700000000123)?
+    writer.push_whole(9, sign * 1700000000123456)?
+    writer.push_whole(10, sign * 1700000000123456789)?
+    writer.push_decimal(11, whole)?
+    writer.push_decimal(12, whole)?
+    writer.push_decimal(13, whole)?
+    writer.end_rows(1)?
+}
+
+priv fn every_kind_file(codec: Codec) -> std.bytes.Bytes fails { WriteError } {
+    let writer = ParquetWriter.new(every_kind(), Options { codec })?
+    push_all(mut writer, 1)?
+    for i in 0..14u64 { writer.push_null(i)? }
+    writer.end_rows(1)?
+    push_all(mut writer, -1)?
+    joined(writer.finish()?)
+}
+
+priv fn whole_file(values: Vec<Option<i64>>, options: Options) -> std.bytes.Bytes fails { WriteError } {
+    let writer = ParquetWriter.new([column("n", .Int64)], options)?
+    let at: u64 = 0
+    while at < values.len() {
+        let rows = writer.room(values.len() - at)?
+        for i in at..at + rows {
+            if values[i] is .Some(value) { writer.push_whole(0, value)? } else { writer.push_null(0)? }
+        }
+        writer.end_rows(rows)?
+        at += rows
+    }
+    joined(writer.finish()?)
+}
+
+priv fn only_chunk(meta: parquet.FileMetaData, column: u64) -> parquet.ColumnMetaData fails { std.NotFound } {
+    let group = meta.row_groups.get(0)?
+    group.columns.get(column)?.meta_data.clone() ?? fail std.NotFound {}
+}
+
+test "every kind is stored with its type, bounds and nulls" {
+    for codec in [Codec.Snappy, Codec.Zstd] {
+        let file = every_kind_file(codec)?
+        let meta = parquet.read_metadata_slice(file.view_of())?
+        assert meta.num_rows == 3 && meta.leaves.len() == 14 && meta.row_groups.len() == 1
+        assert [leaf.type_length for leaf in meta.leaves][13] == 16
+        let large = only_chunk(meta, 13)?
+        assert large.num_values == 3 && large.statistics is .Some(bounds) && bounds.null_count == .Some(1) && bounds.min_value.len() == 16
+        let flag = only_chunk(meta, 1)?
+        assert flag.num_values == 3 && flag.statistics is .Some(bounds) && bounds.null_count == .Some(1) && bounds.max_value == [1u8]
+        for i in [0u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            let found = parquet.stats_column_slice(file.view_of(), meta, i)?
+            assert found.count == (if i == 0 { 0u64 } else { 2u64 }) && found.nulls == (if i == 0 { 3u64 } else { 1u64 })
+        }
+        let whole = parquet.stats_column_slice(file.view_of(), meta, 2)?
+        assert whole.min_int == -9007199254740993 && whole.max_int == 9007199254740993
+        let real = parquet.stats_column_slice(file.view_of(), meta, 3)?
+        assert real.min_float == -1.5 && real.max_float == 1.5
+        let text = parquet.stats_column_slice(file.view_of(), meta, 4)?
+        assert text.min_bytes == std.bytes.of_str("zebra") && text.max_bytes == std.bytes.of_str("ábaco")
+        let nano = parquet.stats_column_slice(file.view_of(), meta, 10)?
+        assert nano.min_int == -1700000000123456789 && nano.max_int == 1700000000123456789
+    }
+}
+
+test "an empty table keeps its schema and has no row groups" {
+    let writer = ParquetWriter.new(every_kind(), Options { codec: .Zstd })?
+    let file = joined(writer.finish()?)
+    let meta = parquet.read_metadata_slice(file.view_of())?
+    assert meta.num_rows == 0 && meta.row_groups.is_empty() && meta.leaves.len() == 14
+    assert meta.key_value_metadata.len() == 1 && meta.key_value_metadata[0].key == "ARROW:schema"
+}
+
+test "row groups split at the row limit" {
+    let values: Vec<Option<i64>> = []
+    for i in 0..2500i64 { values.push(if i % 10 == 0 { .None } else { .Some(i) }) }
+    let file = whole_file(values, Options { codec: .Snappy, group_rows: .Some(1000) })?
+    let meta = parquet.read_metadata_slice(file.view_of())?
+    assert [group.num_rows for group in meta.row_groups] == [1000i64, 1000, 500]
+    let found = parquet.stats_column_slice(file.view_of(), meta, 0)?
+    assert found.nulls == 250 && found.count == 2250 && found.min_int == 1 && found.max_int == 2499
+}
+
+test "row groups split at the byte limit from the average row size" {
+    let writer = ParquetWriter.new([column("t", .Text)], Options { codec: .Snappy, group_rows: .None, group_bytes: .Some(10000) })?
+    assert writer.room(50)? == 50
+    for i in 0..50u64 { writer.push_text(0, "${i + 100}${"x".repeat(93)}")? }
+    writer.end_rows(50)?
+    let used = writer.pending()
+    assert used > 5000 && used < 5100
+    assert writer.room(1000)? == (10000 - used) / (used / 50)
+    for i in 0..51u64 { writer.push_text(0, "${i + 500}${"x".repeat(100)}")? }
+    writer.end_rows(51)?
+    assert writer.pending() == 0 && writer.groups.len() == 1 && writer.room(1000)? == 1000
+}
+
+test "few distinct values stay in a dictionary and many fall back to plain" {
+    let few: Vec<Option<i64>> = []
+    let many: Vec<Option<i64>> = []
+    for i in 0..150000i64 {
+        few.push(.Some(i % 5 * 1000000007))
+        many.push(.Some(i * 1000000007))
+    }
+    let small = whole_file(few, Options { codec: .Snappy })?
+    let small_chunk = only_chunk(parquet.read_metadata_slice(small.view_of())?, 0)?
+    assert small.len() < 80000 && small_chunk.dictionary_page_offset == .Some(4) && small_chunk.encodings.len() == 3
+    let large = whole_file(many, Options { codec: .Snappy })?
+    let meta = parquet.read_metadata_slice(large.view_of())?
+    assert only_chunk(meta, 0)?.dictionary_page_offset == .Some(4)
+    let found = parquet.stats_column_slice(large.view_of(), meta, 0)?
+    assert found.count == 150000 && found.min_int == 0 && found.max_int == 149999 * 1000000007
+    assert parquet.sum_column_slice(large.view_of(), meta, 0)?.count == 150000
+}
+
+test "a crowded dictionary falls back to plain values" {
+    let writer = ParquetWriter.new([column("n", .Int64)], Options { codec: .Zstd })?
+    writer.columns[0].dictionary.slots = Vec.filled<u64>(FIRST_SLOTS, 1)
+    for i in 0..10i64 { writer.push_whole(0, i)? }
+    writer.end_rows(10)?
+    let file = joined(writer.finish()?)
+    let meta = parquet.read_metadata_slice(file.view_of())?
+    assert only_chunk(meta, 0)?.dictionary_page_offset.is_none()
+    assert parquet.stats_column_slice(file.view_of(), meta, 0)?.max_int == 9
+}
+
+test "bounds skip NaN, order signed zeros and count NaN like Rust" {
+    let writer = ParquetWriter.new([column("a", .Float64), column("b", .Float64), column("c", .Float64), column("d", .Float64)], Options { codec: .Snappy })?
+    let zero: f64 = 0.0
+    let nan = std.f64.abs(zero / zero)
+    let values: Vec<(f64, f64, f64, f64)> = [(nan, 1.0 / zero, 0.0, nan), (1.0, -1.0 / zero, -0.0, -nan), (nan, 2.0, 0.0, nan)]
+    for (a, b, c, d) in values {
+        writer.push_real(0, a)?
+        writer.push_real(1, b)?
+        writer.push_real(2, c)?
+        writer.push_real(3, d)?
+        writer.end_rows(1)?
+    }
+    let _ = writer.finish()?
+    let chunks = writer.groups[0].chunks
+    assert [chunk.nans() for chunk in chunks] == [2u64, 0, 0, 3]
+    let expected: Vec<(f64, f64)> = [(1.0, 1.0), (-1.0 / zero, 1.0 / zero), (-0.0, 0.0), (-nan, nan)]
+    for i in 0..4u64 {
+        let (low, high) = expected[i]
+        assert chunks[i].pages[0].low == real_bytes(low) && chunks[i].pages[0].high == real_bytes(high)
+        let .Some((below, above)) = chunks[i].bounds.limits(.Real, false) else { fail std.NotFound {} }
+        assert below.bytes == real_bytes(low) && above.bytes == real_bytes(high)
+    }
+}
+
+priv fn owners() -> ParquetWriter fails { WriteError } {
+    let columns: Vec<Column> = [column("owner", .Text), Column { name: "amount", kind: .Int64, nullable: false }, Column { name: "region", kind: .Text, nullable: false }]
+    let writer = ParquetWriter.new(columns, Options { codec: .Zstd })?
+    let rows: Vec<(str, i64, str)> = [("alice", 10, "North"), ("bob", 900, "South"), ("alice", 20, "South"), ("", 5000, "North")]
+    for (owner, amount, place) in rows {
+        if owner == "" { writer.push_null(0)? } else { writer.push_text(0, owner)? }
+        writer.push_whole(1, amount)?
+        writer.push_text(2, place)?
+    }
+    writer.end_rows(4)?
+    writer
+}
+
+test "column indexes are the bytes that the Rust writer stores" {
+    let writer = owners()?
+    let file = joined(writer.finish()?)
+    let expected: Vec<Vec<u8>> = [
+        [25, 18, 2, 25, 24, 5, 97, 108, 105, 99, 101, 25, 24, 3, 98, 111, 98, 21, 2, 25, 22, 2, 41, 38, 2, 6, 0],
+        [25, 18, 2, 25, 24, 8, 10, 0, 0, 0, 0, 0, 0, 0, 25, 24, 8, 136, 19, 0, 0, 0, 0, 0, 0, 21, 2, 25, 22, 0, 0],
+        [25, 18, 2, 25, 24, 5, 78, 111, 114, 116, 104, 25, 24, 5, 83, 111, 117, 116, 104, 21, 2, 25, 22, 0, 0],
+    ]
+    let raw: Vec<u64> = [13, 0, 20]
+    let end = writer.groups[0].chunks[0].column_index.0
+    for i in 0..3u64 {
+        let chunk = writer.groups[0].chunks[i]
+        let (start, size) = chunk.column_index
+        assert start == end && std.slice.to_vec(file.view_range(start, start + size)) == expected[i]
+        end += size
+        assert chunk.pages.len() == 1 && chunk.pages[0].raw_bytes == raw[i]
+    }
+    for i in 0..3u64 {
+        let chunk = writer.groups[0].chunks[i]
+        let (start, size) = chunk.offset_index
+        assert start == end && std.slice.eq(file.view_range(start, start + size), offset_index(writer.columns[i], chunk).view_of())
+        end += size
+    }
+    let sizes = Thrift.new()
+    sizes.last[0] = 13
+    write_sizes(mut sizes, writer.columns[0], writer.groups[0].chunks[0])
+    assert std.slice.to_vec(sizes.out.view_of()) == [60u8, 22, 26, 41, 38, 2, 6, 0]
+    let absent = Thrift.new()
+    write_sizes(mut absent, writer.columns[1], writer.groups[0].chunks[1])
+    assert absent.out.is_empty()
+}
+
+priv fn word_bytes(value: i64) -> Vec<u8> { exact_bytes(dv.wide.Wide.from_i64(value), .Word) }
+
+test "every page has its place, its rows and its own bounds" {
+    let rising: Vec<Option<i64>> = []
+    let falling: Vec<Option<i64>> = []
+    let mixed: Vec<Option<i64>> = []
+    for i in 0..45000i64 {
+        rising.push(if i / 20000 == 1 { .None } else { .Some(i / 100) })
+        falling.push(.Some(-i))
+        mixed.push(.Some(i % 7))
+    }
+    let writer = ParquetWriter.new([column("a", .Int64), column("b", .Int64), column("c", .Int64), column("d", .Text)], Options { codec: .Snappy })?
+    for i in 0..45000u64 {
+        if rising[i] is .Some(value) { writer.push_whole(0, value)? } else { writer.push_null(0)? }
+        writer.push_whole(1, falling[i] ?? 0)?
+        writer.push_whole(2, mixed[i] ?? 0)?
+        writer.push_text(3, if i == 30000 { "c" } else { if i / 20000 == 1 { "b" } else { "bb" } })?
+    }
+    writer.end_rows(45000)?
+    let file = joined(writer.finish()?)
+    let chunks = writer.groups[0].chunks
+    assert [chunk.ascending for chunk in chunks] == [true, false, true, false] && [chunk.descending for chunk in chunks] == [false, true, true, false]
+    for i in 0..4u64 {
+        let chunk = chunks[i]
+        assert [page.first_row for page in chunk.pages] == [0u64, 20000, 40000] && [page.rows for page in chunk.pages] == [20000u64, 20000, 5000]
+        let next = chunk.offset + chunk.dictionary_bytes
+        for page in chunk.pages {
+            assert chunk.offset + chunk.dictionary_bytes + page.start == next && file.byte(next) == 21 && file.byte(next + 1) == 0
+            next += page.size
+        }
+        assert next == chunk.offset + chunk.stored_bytes
+    }
+    assert [page.nulls for page in chunks[0].pages] == [0u64, 20000, 0] && chunks[0].pages[1].low.is_empty() && chunks[0].pages[1].high.is_empty()
+    assert chunks[0].pages[0].high == word_bytes(199) && chunks[0].pages[2].low == word_bytes(400) && chunks[0].pages[2].high == word_bytes(449)
+    for page in chunks[2].pages { assert page.low == word_bytes(0) && page.high == word_bytes(6) }
+    assert chunks[1].pages[1].low == word_bytes(-39999) && chunks[1].pages[1].high == word_bytes(-20000)
+    assert [page.raw_bytes for page in chunks[3].pages] == [40000u64, 20000, 10000] && chunks[3].pages[1].high == std.bytes.of_str("c")
+}
+
+test "an interval column can only be stored without rows" {
+    let writer = single(.Interval)?
+    assert is_refused(try writer.push_null(0)) && is_refused(try writer.push_whole(0, 1)) && is_refused(try writer.push_decimal(0, dv.wide.Wide.from_i64(1)))
+    let file = joined(writer.finish()?)
+    let meta = parquet.read_metadata_slice(file.view_of())?
+    assert meta.num_rows == 0 && [leaf.type_length for leaf in meta.leaves] == [12i32] && meta.key_value_metadata.is_empty()
+}
+
+test "long bounds are cut like Rust cuts them" {
+    let long = "${"a".repeat(63)}é tail"
+    let low = low_limit(std.slice.to_vec(std.bytes.of_str(long)), true)
+    let high = high_limit(std.slice.to_vec(std.bytes.of_str(long)), true)
+    assert low.bytes == std.bytes.of_str("a".repeat(63)) && !low.exact
+    assert high.bytes == std.bytes.of_str("${"a".repeat(62)}b") && !high.exact
+    let top = "${"b"}${"\u{10ffff}".repeat(20)}"
+    assert high_limit(std.slice.to_vec(std.bytes.of_str(top)), true).bytes == std.bytes.of_str("c")
+    let full = Vec.filled<u8>(70, 255)
+    let kept = high_limit(full, false)
+    assert kept.bytes == full && kept.exact
+    let raised = Vec.filled<u8>(70, 255)
+    raised[3] = 7
+    assert high_limit(raised, false).bytes.view_of()[0..5] == std.slice.to_vec([255u8, 255, 255, 8, 0]).view_of()
+}
+
+priv fn single(kind: Kind) -> ParquetWriter fails { WriteError } { ParquetWriter.new([column("c", kind)], Options { codec: .Snappy })? }
+
+priv fn is_refused(outcome: Result<(), WriteError>) -> bool { outcome is .Err(.InvalidValue { column }) && column == "c" }
+
+test "values that do not fit their column are refused" {
+    let strict = ParquetWriter.new([Column { name: "c", kind: .Int64, nullable: false }], Options { codec: .Snappy })?
+    assert is_refused(try strict.push_null(0)) && !is_refused(try strict.push_whole(0, 1))
+    let whole = single(.Int64)?
+    assert is_refused(try whole.push_text(0, "1")) && is_refused(try whole.push_real(0, 1.0)) && is_refused(try whole.push_boolean(0, true))
+    let text = single(.Text)?
+    assert is_refused(try text.push_binary(0, [1u8])) && is_refused(try text.push_whole(0, 1))
+    let empty = single(.Null)?
+    assert is_refused(try empty.push_whole(0, 1))
+    let day = single(.Date)?
+    assert is_refused(try day.push_whole(0, 2147483648)) && !is_refused(try day.push_whole(0, -2147483648))
+    let decimal = single(.Decimal { precision: 3, scale: 1 })?
+    assert is_refused(try decimal.push_decimal(0, dv.wide.Wide.from_i64(1000))) && is_refused(try decimal.push_whole(0, 1))
+    assert !is_refused(try decimal.push_decimal(0, dv.wide.Wide.from_i64(-999)))
+}
+
+test "columns, options and rows that cannot be stored are refused" {
+    let kinds: Vec<Kind> = [.Decimal { precision: 39, scale: 1 }, .Decimal { precision: 3, scale: 4 }, .Decimal { precision: 0, scale: 0 }, .Time { unit: .Millis }]
+    for kind in kinds { assert (try single(kind)) is .Err(.InvalidColumn { .. }) }
+    assert (try ParquetWriter.new([], Options { codec: .Snappy, group_rows: .Some(0) })) is .Err(.InvalidOptions)
+    assert (try ParquetWriter.new([], Options { codec: .Snappy, group_bytes: .Some(0) })) is .Err(.InvalidOptions)
+    let writer = single(.Int64)?
+    assert (try writer.push_null(1)) is .Err(.RowWidth)
+    assert (try writer.end_rows(1)) is .Err(.RowWidth)
+    writer.push_null(0)?
+    assert (try writer.finish()) is .Err(.RowWidth)
+}
+
+test "finished row groups leave memory as they are written" {
+    let writer = ParquetWriter.new([column("n", .Int64)], Options { codec: .Snappy, group_rows: .Some(5000) })?
+    let most: u64 = 0
+    let taken: u64 = 0
+    for step in 0..20i64 {
+        for i in 0..2500i64 { writer.push_whole(0, step * 1000003 + i * 7919)? }
+        writer.end_rows(2500)?
+        most = std.num.max(most, writer.pending())
+        for part in writer.take() { taken += part.len() }
+        assert taken == writer.written()
+    }
+    assert most < 60000 && taken > 200000
+}
+
+test "the first refused column is reported when columns are written apart" {
+    let columns: Vec<Column> = [Column { name: "a", kind: .Int64, nullable: false }, Column { name: "b", kind: .Int64, nullable: false }]
+    let writer = ParquetWriter.new(columns, Options { codec: .Snappy })?
+    let part = writer.open_columns(2)?
+    for at in [1u64, 0] {
+        let outcome = try part[at].push_null()
+        part[at].note(move outcome)
+    }
+    assert (try writer.check_columns()) is .Err(problem) && problem == WriteError.InvalidValue { column: "a" }
+}

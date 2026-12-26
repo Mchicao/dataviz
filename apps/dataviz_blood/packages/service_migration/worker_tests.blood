@@ -1,0 +1,589 @@
+namespace dv.service_migration
+
+priv struct JournalState {
+    notes: std.BTreeMap<str, Vec<str>>
+    queue: Vec<dv.store_platform.Job>
+    now: f64
+    stopped: bool
+    cancelled: bool
+}
+
+priv fn empty_journal() -> JournalState {
+    JournalState { notes: std.BTreeMap.new<str, Vec<str>>(), queue: [], now: 0.0, stopped: false, cancelled: false }
+}
+
+priv shareable service Journal {
+    fn note(list: str, text: str);
+    fn notes(list: str) -> Vec<str>;
+    fn enqueue(id: str, tenant_id: str, job_type: str);
+    fn next_job(tenant_id: str) -> Option<dv.store_platform.Job>;
+    fn now() -> f64;
+    fn advance(seconds: f64) -> f64;
+    fn stop();
+    fn stopped() -> bool;
+    fn cancel();
+    fn held() -> bool;
+}
+
+priv fn running_job(id: str, tenant_id: str, job_type: str) -> dv.store_platform.Job {
+    dv.store_platform.Job {
+        id: id.clone(),
+        tenant_id: tenant_id.clone(),
+        project_id: "project-a",
+        version_id: "version-a",
+        job_type: job_type.clone(),
+        status: .Running,
+        idempotency_key: "request-1",
+        created_at: dv.service_core.Moment { at: std.time.Timestamp { ns: 1767225600000000000 } },
+        started_at: .None,
+        completed_at: .None,
+        error_code: .None,
+        error_message: .None,
+    }
+}
+
+priv fn take_job(mut state: JournalState, tenant_id: str) -> Option<dv.store_platform.Job> {
+    let found: Option<dv.store_platform.Job> = .None
+    let rest: Vec<dv.store_platform.Job> = []
+    for job in state.queue {
+        if found.is_none() && job.tenant_id == tenant_id { found = .Some(job.clone()) } else { rest.push(job.clone()) }
+    }
+    state.queue = rest
+    found
+}
+
+priv layer Journal.Memory: Journal {
+    let state: std.sync.Mutex<JournalState> = std.sync.Mutex.new<JournalState>(empty_journal())
+
+    fn note(list: str, text: str) {
+        state.with { mut held =>
+            let found = held.notes.get_cloned(list) ?? []
+            found.push(text.clone())
+            held.notes.insert(list.clone(), found)
+        }
+    }
+
+    fn notes(list: str) -> Vec<str> {
+        let out: Vec<str> = []
+        state.with { mut held => { out = held.notes.get_cloned(list) ?? [] } }
+        out
+    }
+
+    fn enqueue(id: str, tenant_id: str, job_type: str) { state.with { mut held => held.queue.push(running_job(id, tenant_id, job_type)) } }
+
+    fn next_job(tenant_id: str) -> Option<dv.store_platform.Job> {
+        let out: Option<dv.store_platform.Job> = .None
+        state.with { mut held => { out = take_job(mut held, tenant_id) } }
+        out
+    }
+
+    fn now() -> f64 {
+        let out = 0.0
+        state.with { mut held => { out = held.now } }
+        out
+    }
+
+    fn advance(seconds: f64) -> f64 {
+        let out = 0.0
+        state.with { mut held =>
+            held.now += seconds
+            out = held.now
+        }
+        out
+    }
+
+    fn stop() { state.with { mut held => { held.stopped = true } } }
+
+    fn stopped() -> bool {
+        let out = false
+        state.with { mut held => { out = held.stopped } }
+        out
+    }
+
+    fn cancel() { state.with { mut held => { held.cancelled = true } } }
+
+    fn held() -> bool {
+        let out = true
+        state.with { mut held => { out = !held.cancelled } }
+        out
+    }
+}
+
+priv struct StoreScript {
+    persisted: Option<std.json.Value> = .None
+    cancel_at_checkpoint: u64 = 0
+    lose_lease_on_complete: bool = false
+}
+
+priv layer DurableJobStore.Scripted(script: StoreScript): DurableJobStore needs { Journal } {
+    fn recover_expired_jobs(tenant_id: str) -> dv.store_platform.Recovered fails { dv.service_core.ServiceError } {
+        Journal.note("events", "recover:$tenant_id")
+        dv.store_platform.Recovered { requeued: 0, failed: 0 }
+    }
+    fn claim_job(tenant_id: str, lease_seconds: u32) -> Option<dv.store_platform.Claim> fails { dv.service_core.ServiceError } {
+        Journal.note("events", "claim:$tenant_id:$lease_seconds")
+        Journal.note("claims", tenant_id)
+        let .Some(job) = Journal.next_job(tenant_id) else { return .None }
+        .Some(dv.store_platform.Claim { job, lease_token: "lease" })
+    }
+    fn get_job_input(tenant_id: str, job_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + job_id.len()
+        single("source", json_text("artifact-1"))
+    }
+    fn get_job_checkpoint(tenant_id: str, job_id: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        Journal.note("events", "load_checkpoint:$tenant_id:$job_id")
+        script.persisted.clone()
+    }
+    fn heartbeat_job(tenant_id: str, job_id: str, lease_token: str, lease_seconds: u32) -> bool fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + job_id.len() + lease_token.len() + lease_seconds.to_u64()
+        Journal.held()
+    }
+    fn checkpoint_job(tenant_id: str, job_id: str, lease_token: str, checkpoint: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + job_id.len() + lease_token.len() + checkpoint.len()
+        Journal.note("events", "checkpoint")
+        Journal.note("checkpoints", "written")
+        if Journal.notes("checkpoints").len() == script.cancel_at_checkpoint { Journal.cancel() }
+        Journal.held()
+    }
+    fn complete_job(tenant_id: str, job_id: str, lease_token: str, result: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + job_id.len() + lease_token.len() + result.len()
+        Journal.note("events", "complete")
+        !script.lose_lease_on_complete && Journal.held()
+    }
+    fn complete_version_job(job: dv.store_platform.Job, lease_token: str, completion: VersionJobCompletion) -> bool fails { dv.service_core.ServiceError } {
+        let _ = job.id.len() + lease_token.len() + completion.result.len()
+        Journal.note("events", "complete_version")
+        !script.lose_lease_on_complete && Journal.held()
+    }
+    fn fail_job(tenant_id: str, job_id: str, lease_token: str, failure: JobFailureRecord) -> bool fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + job_id.len() + lease_token.len()
+        Journal.note("events", "fail:${failure.code}:${failure.retryable}")
+        Journal.note("failures", failure.message)
+        Journal.held()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HandlerOutcome {
+    Succeeds
+    Breaks
+    Rejects
+}
+
+priv layer JobHandler.Scripted(checkpoints: u64, outcome: HandlerOutcome): JobHandler needs { Journal, CheckpointWriter } {
+    fn handle(run: JobRun) -> JobCompletion fails { LeaseLost, dv.service_core.ServiceError } {
+        assert text_of(run.input, "source") == "artifact-1"
+        Journal.note("resumed", if run.resume is .Some(found) { found.encode() } else { "none" })
+        Journal.note("handled", "${run.job.id}@${Journal.now()}")
+        for index in 0..checkpoints { CheckpointWriter.checkpoint(run, single("step", json_count(index)))? }
+        match outcome {
+            .Succeeds => JobCompletion.Result { value: single("ok", json_flag(true)) },
+            .Breaks => fail dv.service_core.ServiceError.internal("secret detail"),
+            .Rejects => fail invalid_migration_input("Wrong file."),
+        }
+    }
+}
+
+priv layer WorkerShutdown.Scripted: WorkerShutdown needs { Journal } {
+    fn requested() -> bool { Journal.stopped() }
+}
+
+priv layer WorkerClock.Scripted(interrupt: bool): WorkerClock needs { Journal } {
+    fn now() -> f64 { Journal.now() }
+    fn sleep(seconds: f64) {
+        Journal.note("sleeps", "$seconds")
+        if interrupt { Journal.stop() } else { let _ = Journal.advance(seconds) }
+    }
+}
+
+priv layer BeforePoll.Ticks: BeforePoll needs { Journal } {
+    fn before_poll(tenant_id: str) fails { dv.service_core.ServiceError } { Journal.note("ticks", tenant_id) }
+}
+
+priv layer JobListener.Deadline(at_deadline: Vec<str>): JobListener needs { Journal } {
+    fn available() -> bool { true }
+    fn connect() fails { ListenerError } {}
+    fn wait(timeout_seconds: f64) -> Vec<str> fails { ListenerError } {
+        Journal.note("timeouts", "$timeout_seconds")
+        let turn = Journal.notes("timeouts").len()
+        if turn == 1 {
+            let _ = Journal.advance(1.0)
+            return ["tenant-foreign", " tenant-a", ""]
+        }
+        if turn == 2 {
+            let _ = Journal.advance(1.0)
+            Journal.enqueue("one", "tenant-b", "compile")
+            Journal.enqueue("two", "tenant-b", "compile")
+            return ["tenant-b", "tenant-b"]
+        }
+        if turn == 5 {
+            let _ = Journal.advance(58.0)
+            return at_deadline.clone()
+        }
+        if turn > 5 { Journal.stop() }
+        []
+    }
+    fn close() { Journal.note("closed", "closed") }
+}
+
+priv layer JobListener.Reconnecting: JobListener needs { Journal } {
+    fn available() -> bool { true }
+    fn connect() fails { ListenerError } {
+        Journal.note("attempts", "${Journal.now()}")
+        let count = Journal.notes("attempts").len()
+        if count == 1 { return }
+        assert Journal.notes("closed").len() == 1
+        if count < 4 {
+            Journal.enqueue("offline-$count", "tenant-a", "compile")
+            fail ListenerError.Unreachable
+        }
+        Journal.enqueue("missed-notification", "tenant-b", "compile")
+    }
+    fn wait(timeout_seconds: f64) -> Vec<str> fails { ListenerError } {
+        if Journal.notes("attempts").len() == 1 { fail ListenerError.Disconnected }
+        if timeout_seconds > 0.0 { Journal.stop() }
+        []
+    }
+    fn close() { Journal.note("closed", "closed") }
+}
+
+priv fn run_outcome(tenant_id: str) -> str
+    needs { ClaimRunner, WorkerShutdown, DurableJobStore, LeaseWatch, std.Log, std.sys.Random, std.tasks.Tasks } {
+    let job = run_once(tenant_id, WorkerIntervals { lease_seconds: 10, heartbeat_seconds: 1 }) catch {
+        LeaseLost { message: _ } => return "lease lost"
+        error => return "error ${error.code}"
+    }
+    if job is .Some(found) { found.id.clone() } else { "nothing" }
+}
+
+priv fn shown(values: [f64]) -> Vec<str> { ["$value" for value in values] }
+
+test "the worker recovers, claims, checkpoints and completes" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(1, .Succeeds), ClaimRunner.InProcess } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "job-1"
+        assert Journal.notes("events") == ["recover:tenant-a", "claim:tenant-a:10", "load_checkpoint:tenant-a:job-1", "checkpoint", "complete"]
+        assert run_outcome("tenant-a") == "nothing"
+    }
+}
+
+test "unexpected failures are retried without exposing them" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Breaks), ClaimRunner.InProcess } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "job-1"
+        let events = Journal.notes("events")
+        assert events[events.len() - 1] == "fail:INTERNAL_JOB_ERROR:true"
+        assert Journal.notes("failures") == ["The job failed unexpectedly."]
+    }
+}
+
+test "sanitized failures are not retried" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Rejects), ClaimRunner.InProcess } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "job-1"
+        let events = Journal.notes("events")
+        assert events[events.len() - 1] == "fail:INVALID_MIGRATION_INPUT:false"
+        assert Journal.notes("failures") == ["Wrong file."]
+    }
+}
+
+test "a job is not completed after its lease is lost" {
+    let script = StoreScript { lose_lease_on_complete: true }
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "lease lost"
+        assert Journal.notes("failures").is_empty()
+    }
+}
+
+test "the persisted checkpoint reaches the handler" {
+    for persisted in ["", "neutral_ir"] {
+        let script = StoreScript { persisted: if persisted.is_empty() { .None } else { .Some(step(persisted)) } }
+        provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess } {
+            Journal.enqueue("job-1", "tenant-a", "compile")
+            assert run_outcome("tenant-a") == "job-1"
+            assert Journal.notes("resumed") == [if persisted.is_empty() { "none" } else { r#"{"step":"neutral_ir"}"# }]
+        }
+    }
+}
+
+test "a cancellation is observed at the next checkpoint" {
+    let script = StoreScript { cancel_at_checkpoint: 2 }
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, WorkerShutdown.Scripted, DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(3, .Succeeds), ClaimRunner.InProcess } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "lease lost"
+        assert Journal.notes("checkpoints").len() == 2
+        assert !Journal.notes("events").contains("complete")
+    }
+}
+
+priv layer JobHandler.Interrupted(at_checkpoint: bool, breaks: bool): JobHandler needs { Journal, CheckpointWriter } {
+    fn handle(run: JobRun) -> JobCompletion fails { LeaseLost, dv.service_core.ServiceError } {
+        Journal.stop()
+        if at_checkpoint { CheckpointWriter.checkpoint(run, single("step", json_count(0)))? }
+        if breaks { fail dv.service_core.ServiceError.internal("late failure") }
+        JobCompletion.Result { value: single("ok", json_flag(true)) }
+    }
+}
+
+priv layer ClaimRunner.Crashed: ClaimRunner {
+    fn run(claim: dv.store_platform.Claim) fails { JobFailure } { fail JobFailure.Service { error: dv.service_core.ServiceError.internal("job ${claim.job.id} panicked") } }
+}
+
+test "a crashed job is settled for another attempt" {
+    provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, WorkerShutdown.Scripted, DurableJobStore.Scripted(StoreScript {}), ClaimRunner.Crashed } {
+        Journal.enqueue("job-1", "tenant-a", "compile")
+        assert run_outcome("tenant-a") == "job-1"
+        assert Journal.notes("events") == ["recover:tenant-a", "claim:tenant-a:10", "fail:INTERNAL_JOB_ERROR:true"]
+        assert Journal.notes("failures") == ["The job failed unexpectedly."]
+    }
+}
+
+test "a stopping worker drops its running job without settling it" {
+    for (at_checkpoint, breaks) in [(true, false), (false, false), (false, true)] {
+        provide {
+            std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Nothing, JobListener.Absent, WorkerShutdown.Scripted,
+            WorkerClock.Scripted(true), DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Interrupted(at_checkpoint, breaks), ClaimRunner.InProcess
+        } {
+            Journal.enqueue("job-a", "tenant-a", "compile")
+            Journal.enqueue("job-b", "tenant-a", "compile")
+            run_worker_loop(WorkerPlan { tenants: ["tenant-a"] })?
+            assert Journal.notes("events") == ["recover:tenant-a", "claim:tenant-a:300", "load_checkpoint:tenant-a:job-a"]
+        }
+    }
+}
+
+test "the heartbeat must fit inside the lease" {
+    for heartbeat in [0u32, 10, 11] {
+        assert (try check_intervals(WorkerIntervals { lease_seconds: 10, heartbeat_seconds: heartbeat })).is_err()
+    }
+    check_intervals(WorkerIntervals { lease_seconds: 10, heartbeat_seconds: 9 })?
+}
+
+test "the loop rotates fairly and sleeps only when idle" {
+    provide {
+        std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Nothing, JobListener.Absent, WorkerShutdown.Scripted,
+        WorkerClock.Scripted(true), DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess
+    } {
+        Journal.enqueue("job-a", "tenant-a", "compile")
+        Journal.enqueue("job-b", "tenant-b", "compile")
+        run_worker_loop(WorkerPlan { tenants: ["tenant-a", "tenant-b"] })?
+        assert Journal.notes("claims") == ["tenant-a", "tenant-b", "tenant-b", "tenant-a"]
+        assert Journal.notes("sleeps") == shown([5.0])
+    }
+}
+
+test "the loop continues after a lost lease" {
+    let script = StoreScript { lose_lease_on_complete: true }
+    provide {
+        std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Nothing, JobListener.Absent, WorkerShutdown.Scripted,
+        WorkerClock.Scripted(true), DurableJobStore.Scripted(script), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess
+    } {
+        Journal.enqueue("job-a", "tenant-a", "compile")
+        run_worker_loop(WorkerPlan { tenants: ["tenant-a"] })?
+        assert Journal.notes("claims") == ["tenant-a"]
+        assert Journal.notes("sleeps") == shown([5.0])
+    }
+}
+
+test "the loop refuses missing tenants and invalid intervals" {
+    provide {
+        std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Nothing, JobListener.Absent, WorkerShutdown.Scripted,
+        WorkerClock.Scripted(true), DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess
+    } {
+        assert (try run_worker_loop(WorkerPlan { tenants: [] })).is_err()
+        assert (try run_worker_loop(WorkerPlan { tenants: ["tenant-a"], idle_seconds: 61.0 })).is_err()
+        assert (try run_worker_loop(WorkerPlan { tenants: ["tenant-a"], fallback_seconds: 1.0 / 0.0 })).is_err()
+        assert Journal.notes("claims").is_empty()
+    }
+}
+
+test "notifications target one tenant and keep the fallback deadline" {
+    let payloads: Vec<Vec<str>> = [[], ["tenant-b"]]
+    for at_deadline in payloads {
+        provide {
+            std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Ticks, JobListener.Deadline(at_deadline), WorkerShutdown.Scripted,
+            WorkerClock.Scripted(false), DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess
+        } {
+            run_worker_loop(WorkerPlan { tenants: ["tenant-a", "tenant-b"] })?
+            assert Journal.notes("timeouts") == shown([60.0, 59.0, 0.0, 0.0, 58.0, 60.0])
+            let expected: Vec<str> = ["tenant-a", "tenant-b", "tenant-b", "tenant-b", "tenant-b", "tenant-a", "tenant-b"]
+            assert Journal.notes("claims") == expected
+            assert Journal.notes("ticks") == expected
+            assert Journal.notes("handled") == ["one@${2.0f64}", "two@${2.0f64}"]
+            assert Journal.notes("sleeps").is_empty()
+            assert Journal.notes("closed").len() == 1
+        }
+    }
+}
+
+test "the loop polls while disconnected and subscribes again before catching up" {
+    provide {
+        std.sys.Host, std.Log.Null, std.tasks.PoolTasks, Journal.Memory, LeaseWatch.Memory, EnterpriseRefresh.Absent, BeforePoll.Nothing, JobListener.Reconnecting, WorkerShutdown.Scripted,
+        WorkerClock.Scripted(false), DurableJobStore.Scripted(StoreScript {}), CheckpointWriter.Leased, JobHandler.Scripted(0, .Succeeds), ClaimRunner.InProcess
+    } {
+        run_worker_loop(WorkerPlan { tenants: ["tenant-a", "tenant-b"], idle_seconds: 1.0 })?
+        assert Journal.notes("attempts") == shown([0.0, 1.0, 3.0, 7.0])
+        assert Journal.notes("sleeps") == shown([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        assert Journal.notes("handled") == ["offline-2@${2.0f64}", "offline-3@${4.0f64}", "missed-notification@${7.0f64}"]
+        assert Journal.notes("closed").len() == 2
+    }
+}
+
+priv layer MaintenanceStore.Recorded: MaintenanceStore needs { Journal } {
+    fn prune_terminal_jobs(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        let _ = now.ns
+        Journal.note("passes", "jobs:$tenant_id:${older_than == std.time.nanos(60000000000)}")
+        if tenant_id == "tenant-a" { fail dv.service_core.ServiceError.internal("unreachable") }
+        1
+    }
+    fn prune_settled_proposals(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        let _ = (now.ns, older_than == std.time.nanos(0))
+        Journal.note("passes", "proposals:$tenant_id")
+        0
+    }
+    fn prune_api_usage(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        let _ = now.ns
+        Journal.note("passes", "api_usage:$tenant_id:${older_than.ns}")
+        0
+    }
+    fn collect_snapshot_garbage(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError } {
+        let _ = as_of.ns
+        Journal.note("passes", "gc:$tenant_id")
+    }
+    fn collect_abandoned_uploads(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        let _ = as_of.ns
+        Journal.note("passes", "uploads_gc:$tenant_id")
+        if tenant_id == "tenant-a" { fail dv.service_core.ServiceError.internal("unreachable") }
+        2
+    }
+    fn clean_abandoned_staging() -> u64 fails { dv.service_core.ServiceError } {
+        Journal.note("passes", "staging_gc")
+        1
+    }
+}
+
+priv layer ExpiredDocuments.Recorded: ExpiredDocuments needs { Journal } {
+    fn purge_documents(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        let _ = as_of.ns
+        Journal.note("passes", "purge:$tenant_id")
+        0
+    }
+}
+
+priv layer RefreshScheduler.Failing: RefreshScheduler needs { Journal } {
+    fn enqueue_due(tenant_id: str) fails { dv.service_core.ServiceError } {
+        Journal.note("refreshes", tenant_id)
+        fail dv.service_core.ServiceError.internal("unreachable")
+    }
+}
+
+priv layer PrincipalIdentityStore.Fixed(roles: Vec<str>, permissions: Vec<str>): PrincipalIdentityStore {
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.store_platform.Grants fails { dv.service_core.ServiceError } {
+        let _ = tenant_id.len() + principal_id.len()
+        dv.store_platform.Grants { roles: roles.clone(), permissions: permissions.clone() }
+    }
+}
+
+priv fn check_due_passes() needs { BeforePoll, Journal } fails { dv.service_core.ServiceError } {
+    BeforePoll.before_poll("tenant-a")?
+    let first: Vec<str> = ["purge:tenant-a", "purge:tenant-b", "jobs:tenant-a:true", "jobs:tenant-b:true"]
+    assert Journal.notes("passes") == first
+    let _ = Journal.advance(59.0)
+    BeforePoll.before_poll("tenant-a")?
+    assert Journal.notes("passes").len() == 4
+    let _ = Journal.advance(1.0)
+    BeforePoll.before_poll("tenant-b")?
+    let passes = Journal.notes("passes")
+    assert passes.len() == 6
+    assert passes[4] == "jobs:tenant-a:true"
+    assert passes[5] == "jobs:tenant-b:true"
+    assert Journal.notes("refreshes") == ["tenant-a", "tenant-a", "tenant-b"]
+}
+
+priv fn run_maintenance(maintenance: MaintenancePass) needs { Journal, std.Log, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    provide {
+        WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+        TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
+    } {
+        check_due_passes()?
+    }
+}
+
+test "maintenance runs only the configured passes when they are due" {
+    let maintenance = MaintenancePass.new(["tenant-a", "tenant-b"], MaintenanceIntervals { jobs_seconds: .Some(60.0), purge_seconds: .Some(100.0) })?
+    provide { std.sys.Host, Journal.Memory } {
+        provide { std.sys.Stdio.Capture } {
+            provide { PlanLog.Recorded } { run_maintenance(maintenance)? }
+            let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+            assert lines[0].starts_with("error internal_error correlation_id=") && lines[0].ends_with(" error=unreachable")
+            assert lines[1] == "error refresh_schedule_tick_failed tenant=tenant-a error_code=INTERNAL_ERROR"
+            let failed = [at for at in 0..lines.len() if lines[at].starts_with("error maintenance_prune_failed table=")]
+            assert failed.len() == 2
+            for at in failed { assert lines[at - 1].starts_with("error internal_error correlation_id=") }
+        }
+    }
+}
+
+test "api usage is purged after seven days unless the environment overrides it" {
+    let cases: Vec<(str, f64, str)> = [
+        ("DATAVIZ_WORKER_IDLE_SECONDS", 604800.0, "api_usage:tenant-a:604800000000000"),
+        ("DATAVIZ_MAINTENANCE_API_USAGE_SECONDS", 60.0, "api_usage:tenant-a:60000000000"),
+    ]
+    for (name, seconds, pass) in cases {
+        provide { std.sys.Host, Journal.Memory, std.Log.Null } {
+            let settings = given(with_tenants(name, "60"))?
+            let maintenance = MaintenancePass.new(settings.tenants, settings.maintenance)?
+            provide {
+                WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+                TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
+            } {
+                BeforePoll.before_poll("tenant-a")?
+                assert Journal.notes("passes") == [pass.clone()]
+                let _ = Journal.advance(seconds - 1.0)
+                BeforePoll.before_poll("tenant-a")?
+                assert Journal.notes("passes").len() == 1
+                let _ = Journal.advance(1.0)
+                BeforePoll.before_poll("tenant-a")?
+                assert Journal.notes("passes") == [pass.clone(), pass.clone()]
+            }
+        }
+    }
+}
+
+test "maintenance refuses intervals that are not positive" {
+    assert (try MaintenancePass.new(["tenant-a"], MaintenanceIntervals { jobs_seconds: .Some(0.0) })).is_err()
+    assert (try MaintenancePass.new(["tenant-a"], MaintenanceIntervals { gc_seconds: .Some(0.5) })).is_err()
+}
+
+test "gc maintenance runs abandoned upload and staging cleanup per tenant" {
+    let maintenance = MaintenancePass.new(["tenant-a", "tenant-b"], MaintenanceIntervals { gc_seconds: .Some(30.0) })?
+    provide { std.sys.Host, Journal.Memory, std.Log.Null } {
+        provide {
+            WorkerClock.Scripted(false), MaintenanceStore.Recorded, ExpiredDocuments.Recorded, ExpiredAnalyses.Absent, RefreshScheduler.Failing,
+            TabularRefreshPoller.Absent, BeforePoll.Tick(maintenance)
+        } {
+            BeforePoll.before_poll("tenant-a")?
+            let expected: Vec<str> = ["gc:tenant-a", "uploads_gc:tenant-a", "gc:tenant-b", "uploads_gc:tenant-b", "staging_gc"]
+            assert Journal.notes("passes") == expected
+            let _ = Journal.advance(29.0)
+            BeforePoll.before_poll("tenant-a")?
+            assert Journal.notes("passes").len() == 5
+            let _ = Journal.advance(1.0)
+            BeforePoll.before_poll("tenant-b")?
+            assert Journal.notes("passes").len() == 10
+        }
+    }
+}
+
+test "a refresh identity keeps only the scopes that it still holds" {
+    provide { std.sys.Host, PrincipalIdentityStore.Fixed(["viewer"], ["author"]) } {
+        let principal = resolve_principal("tenant-a", "user-1")?
+        assert [scope.text() for scope in principal.scopes] == ["dataviz:read", "dataviz:write"]
+        assert principal.tenant_id == "tenant-a"
+    }
+    provide { std.sys.Host, PrincipalIdentityStore.Fixed([], []) } {
+        let refused = try resolve_principal("tenant-a", "user-1")
+        assert refused is .Err(error) && error.code == "REFRESH_IDENTITY_REVOKED"
+    }
+}

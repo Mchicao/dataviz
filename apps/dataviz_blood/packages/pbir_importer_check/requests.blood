@@ -1,0 +1,131 @@
+namespace dv.pbir_importer_check
+
+priv const MAX_CASES_BYTES: u64 = 1073741824
+
+pub enum Problem {
+    Unsafe
+    Malformed
+    Io
+}
+
+priv fn parsed(text: str) -> std.json.Value fails { Problem } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: text.len() + 1, max_string: text.len() + 1, max_number_len: text.len() + 1 }
+    let policy = dv.json.Policy.standard()
+    policy.numbers = .Text
+    policy.duplicates = .LastWins
+    dv.json.parse_with(text, limits, policy) catch { _ => fail .Malformed }
+}
+
+priv fn object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for entry in entries { out.push(entry.0, entry.1.clone()) }
+    out.finish()
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+priv fn text(v: std.json.Value, key: str) -> str { member(v, key).as_str() ?? "" }
+
+priv fn given(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = member(v, key)
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn number(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Number { value } = member(v, key) else { return fallback }
+    std.num.parse_u64(value.text) ?? fallback
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let data = std.sys.Fs.read_regular_bounded(path, MAX_CASES_BYTES) catch { _ => fail .Io }
+    data.to_str() catch { _ => fail .Malformed }
+}
+
+priv fn scratch_path(root: str, name: str) -> str fails { Problem } {
+    if name.is_empty() || name.contains(":") || name.contains("\u{0}") { fail .Unsafe }
+    for part in name.split("/") { if part.is_empty() || part == "." || part == ".." { fail .Unsafe } }
+    "$root/$name"
+}
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: u8 = 0
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        let digit: u8 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if i % 2 == 0 { high = digit } else { out.push(high * 16 + digit) }
+    }
+    out
+}
+
+priv fn write_file(path: str, content: std.json.Value) needs { std.sys.Fs } fails { Problem } {
+    let data = if content is .Str(raw) {
+        std.slice.to_vec<u8>(raw)
+    } else if !member(content, "size").is_null() {
+        Vec.filled(number(content, "size", 0), 0u8)
+    } else {
+        hex_bytes(text(content, "hex"))
+    }
+    std.sys.Fs.write(path, data) catch { _ => fail .Io }
+}
+
+priv fn write_files(root: str, files: std.json.Value) needs { std.sys.Fs } fails { Problem } {
+    let .Object { keys, values } = files else { fail .Malformed }
+    for i in 0..keys.len() {
+        let path = scratch_path(root, keys.get(i))?
+        let is_folder = member(values.get(i), "dir") is .Bool { value: true }
+        let folder = if is_folder { path.clone() } else { path[0..path.rfind("/") ?? 0].clone() }
+        std.sys.Fs.make_dir_all(folder) catch { _ => fail .Io }
+        if !is_folder { write_file(path, values.get(i))? }
+    }
+}
+
+priv fn refusal(error: dv.pbir_importer.Error, root: str) -> std.json.Value {
+    let said = if error is .Refused(message) { message.replace(root, "<scratch>").replace("\\", "/") } else { "" }
+    object([("code", .Str(dv.pbir_importer.rejection_code(error))), ("message", .Str(said))])
+}
+
+priv fn imported(request: std.json.Value, root: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    write_files(root, member(request, "files"))?
+    let given_limits = member(request, "limits")
+    let known = dv.pbir_importer.InputLimits {}
+    let limits = dv.pbir_importer.InputLimits {
+        max_file_bytes: number(given_limits, "max_file_bytes", known.max_file_bytes),
+        max_total_bytes: number(given_limits, "max_total_bytes", known.max_total_bytes),
+        max_entries: number(given_limits, "max_entries", known.max_entries),
+        max_depth: number(given_limits, "max_depth", known.max_depth),
+    }
+    let source = "$root/${text(request, "source")}"
+    let workspace = "$root/${text(request, "workspace")}"
+    let ast = dv.pbir_importer.import_source_ast_with_limits(source, workspace, limits) catch { error => return refusal(error, root) }
+    let compiled = dv.pbir_importer.compile_imported(ast) catch { error => refusal(error, root) }
+    object([("ast", ast), ("compiled", compiled)])
+}
+
+priv fn answer(request: std.json.Value, root: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    match text(request, "op") {
+        "import" => imported(request, root)?,
+        "compile" => {
+            dv.pbir_importer.compile(member(request, "model"), given(request, "presentation"), given(request, "interaction"), text(request, "origin")) catch {
+                error => refusal(error, root)
+            }
+        }
+        "compile_imported" => dv.pbir_importer.compile_imported(member(request, "ast")) catch { error => refusal(error, root) },
+        "resolve" => {
+            let place = dv.pbir_importer.resolve_entity_field(member(request, "model"), text(request, "name")) catch { error => return refusal(error, root) }
+            let out = std.buf.new<std.json.Value>()
+            out.push(.Str(place.0.clone()))
+            out.push(.Str(place.1.clone()))
+            .List { items: out }
+        }
+        _ => fail .Malformed,
+    }
+}
+
+priv fn answered(request: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let value = parsed(request)?
+    std.test.with_temp_dir("pbir-check") { dir =>
+        let root = std.sys.Fs.resolve(dir)?
+        answer(value, root)?.encode()
+    }?
+}

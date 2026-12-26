@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { libraryVisuals } from './scripts/libraryVisuals.ts';
 
 const domTests = [
+  'tests/a11y_keyboard_aria.test.tsx',
   'tests/agent_connection.test.tsx',
   'tests/analysis_proposal_ui.test.tsx',
   'tests/analysis_ui.test.tsx',
@@ -26,22 +27,30 @@ const domTests = [
   'tests/authoring_resize.test.tsx',
   'tests/authoring_shell_pbi.test.tsx',
   'tests/authoring_studio.test.tsx',
+  'tests/bar_label_room.test.tsx',
   'tests/bundle_assistant_boundary.test.tsx',
+  'tests/bundle_and_lazy_visuals.test.tsx',
   'tests/calculated_column_dependencies.test.tsx',
   'tests/calculated_columns.test.tsx',
   'tests/cartesian-density.test.tsx',
   'tests/cartesian_null_category.test.tsx',
   'tests/clinic_studio.test.tsx',
   'tests/connections.test.tsx',
-  'tests/credential_warning.test.tsx',
+  'tests/data_preparation.test.tsx',
   'tests/custom_visual_render.test.tsx',
+  'tests/dashboard_images.test.tsx',
   'tests/dashboard_zoom.test.tsx',
   'tests/dataset_storage.test.ts',
   'tests/demo_preservation.test.tsx',
   'tests/filters_typed_operands.test.tsx',
   'tests/hierarchy-navigator.test.tsx',
+  'tests/import_dashboard.test.tsx',
+  'tests/knowledge_panel.test.tsx',
+  'tests/mark_actions.test.tsx',
+  'tests/migrated_sources.test.tsx',
   'tests/migration_showcase_entry.test.tsx',
   'tests/migration_showcase_interaction.test.tsx',
+  'tests/mobile_authoring.test.tsx',
   'tests/modeling_authoring.test.tsx',
   'tests/modeling_pending.test.tsx',
   'tests/motion_ui.test.tsx',
@@ -54,12 +63,26 @@ const domTests = [
   'tests/refresh_schedules.test.tsx',
   'tests/report_consumption.test.tsx',
   'tests/saas_shell.test.tsx',
+  'tests/slicer_exclusive_range.test.tsx',
   'tests/studio_recovery.test.tsx',
   'tests/undo_labels.test.tsx',
+  'tests/upload_link.test.tsx',
   'tests/viewer_page_switch_efficiency.test.tsx',
+  'tests/new_visual_kinds.test.tsx',
+  'tests/visual_review_fixes.test.tsx',
   'tests/visual_kinds_extended.test.tsx',
   'tests/workspaces.test.tsx',
   'src/**/*.test.{ts,tsx}',
+];
+
+const isolatedDomTests = [
+  'tests/auth_bfcache.test.ts',
+  'tests/saas_shell.test.tsx',
+];
+
+const performanceTests = [
+  'tests/performance.compute.test.ts',
+  'tests/performance.viewer.test.tsx',
 ];
 
 export default defineConfig(({ command }) => ({
@@ -106,17 +129,44 @@ export default defineConfig(({ command }) => ({
         test: {
           name: 'dom',
           environment: 'jsdom',
+          setupFiles: ['tests/fixtures/domSetup.ts'],
+          pool: 'vmThreads',
+          vmMemoryLimit: '1GB',
           globals: true,
           include: domTests,
+          exclude: [...isolatedDomTests, ...performanceTests],
+        },
+      },
+      {
+        test: {
+          name: 'dom-isolated',
+          environment: 'jsdom',
+          setupFiles: ['tests/fixtures/domSetup.ts'],
+          pool: 'threads',
+          globals: true,
+          include: isolatedDomTests,
         },
       },
       {
         test: {
           name: 'node',
           environment: 'node',
+          pool: 'threads',
           globals: true,
           include: ['tests/**/*.test.{ts,tsx}', '../../tests/e2e/web/**/*.test.{ts,tsx}'],
-          exclude: domTests,
+          exclude: [...domTests, ...performanceTests],
+        },
+      },
+      {
+        test: {
+          name: 'performance',
+          environment: 'jsdom',
+          setupFiles: ['tests/fixtures/domSetup.ts'],
+          pool: 'threads',
+          fileParallelism: false,
+          sequence: { groupOrder: 1 },
+          globals: true,
+          include: performanceTests,
         },
       },
     ],

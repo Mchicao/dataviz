@@ -1,0 +1,211 @@
+namespace dv.dataviz_server
+
+pub const IMPORT_COMMAND: str = "import-file"
+
+priv const INPUT_FOLDER: str = "input"
+priv const WORK_FOLDER: str = "work"
+priv const IMPORT_STEPS: [str; 3] = ["source_ast", "neutral_ir", "runtime_results"]
+priv const LONGEST_STEP: u64 = 15
+priv const IMPORT_FAILED: u8 = 3
+priv const IMPORT_NOT_CONFINED: u8 = 78
+priv const IMPORT_TRAPPED: u8 = 101
+priv const MAX_IMPORT_SOURCE_BYTES: u64 = 1073741824
+priv const DEFAULT_IMPORT_SECONDS: u64 = 3600
+priv const MAX_IMPORT_SECONDS: u64 = 86400
+priv const IMPORT_SANDBOX_VARIABLE: str = "DATAVIZ_IMPORT_SANDBOX"
+priv const IMPORT_TIMEOUT_VARIABLE: str = "DATAVIZ_IMPORT_TIMEOUT_SECONDS"
+priv const HYPERD_VARIABLE: str = "DATAVIZ_HYPERD_PATH"
+priv const IMPORT_SLICE_NS: u64 = 100000000
+priv const IMPORT_PAUSE_NS: u64 = 20000000
+priv const IMPORT_DRAIN_NS: u64 = 5000000000
+priv const IMPORT_SECOND_NS: u64 = 1000000000
+priv const PASSED_VARIABLES: [str; 11] = [
+    "MALLOC_ARENA_MAX", "RUST_LOG", "RUST_BACKTRACE", "TZ", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PATH", "SystemRoot", "SYSTEMROOT", "NUMBER_OF_PROCESSORS",
+]
+priv const HOST_FOLDERS: [str; 2] = ["DATAVIZ_DUCKDB_WORK_DIR", "DATAVIZ_SNAPSHOT_STAGING_DIRECTORY"]
+
+@derive(Copy, Eq)
+pub enum ImportSandbox {
+    Required
+    Development
+}
+
+@derive(Copy)
+pub struct ImportSettings {
+    pub sandbox: ImportSandbox
+    pub timeout_seconds: u64
+}
+
+pub fn ImportSandbox.parse(value: Option<str>) -> ImportSandbox fails { Refused } {
+    match dv.service_http.trimmed(value ?? "") {
+        "" | "required" => .Required,
+        "development" => .Development,
+        _ => fail refuse("$IMPORT_SANDBOX_VARIABLE must be required or development"),
+    }
+}
+
+priv fn ImportSandbox.name(sandbox: ImportSandbox) -> str { if sandbox == .Development { "development" } else { "required" } }
+
+priv fn import_settings() -> ImportSettings needs { std.sys.Env } fails { Refused } {
+    let sandbox = ImportSandbox.parse(std.sys.Env.var(IMPORT_SANDBOX_VARIABLE))?
+    let .Some(raw) = std.sys.Env.var(IMPORT_TIMEOUT_VARIABLE) else { return ImportSettings { sandbox, timeout_seconds: DEFAULT_IMPORT_SECONDS } }
+    let seconds = unsigned(dv.service_http.trimmed(raw)) ?? 0
+    if seconds < 1 || seconds > MAX_IMPORT_SECONDS { fail refuse("$IMPORT_TIMEOUT_VARIABLE must be between 1 and $MAX_IMPORT_SECONDS") }
+    ImportSettings { sandbox, timeout_seconds: seconds }
+}
+
+priv fn is_import(job_type: str) -> bool {
+    job_type == dv.service_migration.JOB_TYPE_TABLEAU_IMPORT || job_type == dv.service_migration.JOB_TYPE_TABLEAU_TO_PBIP || job_type == dv.service_migration.JOB_TYPE_POWER_BI_IMPORT
+}
+
+priv fn is_passed(name: str) -> bool {
+    for known in PASSED_VARIABLES { if known == name { return true } }
+    for folder in HOST_FOLDERS { if folder == name { return false } }
+    name.starts_with("DATAVIZ_DUCKDB_") || name.starts_with("DATAVIZ_SNAPSHOT_")
+}
+
+priv fn import_environment(work: str, sandbox: ImportSandbox) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = ["TMPDIR=$work", "TEMP=$work", "TMP=$work", "$IMPORT_SANDBOX_VARIABLE=${sandbox.name()}"]
+    for (name, value) in std.sys.Env.vars() {
+        if is_passed(name) { out.push("$name=$value") }
+    }
+    if std.sys.Env.var(HYPERD_VARIABLE) is .Some(hyperd) {
+        let absolute = (try std.sys.Fs.resolve(hyperd)).ok() ?? hyperd
+        out.push("$HYPERD_VARIABLE=$absolute")
+    }
+    out
+}
+
+pub struct ImportSteps {
+    next: u64
+    line: Vec<u8>
+}
+
+pub fn ImportSteps.take(mut steps: ImportSteps, bytes: [u8]) -> Vec<str> {
+    let reported: Vec<str> = []
+    for i in 0..bytes.len() {
+        if bytes[i] != '\n' {
+            if steps.line.len() <= LONGEST_STEP { steps.line.push(bytes[i]) }
+            continue
+        }
+        if steps.next < IMPORT_STEPS.len() && steps.line.view_of() == std.bytes.of_str(IMPORT_STEPS[steps.next]) {
+            reported.push(IMPORT_STEPS[steps.next].clone())
+            steps.next += 1
+        }
+        steps.line.clear()
+    }
+    reported
+}
+
+pub bundle ImportWatch = { std.sys.Clock, std.sys.Process, dv.process_sandbox.Sys, dv.service_migration.CheckpointWriter, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown }
+
+priv fn save_steps(mut child: std.sys.IoChild, mut steps: ImportSteps, run: dv.service_migration.JobRun) -> bool
+    needs { dv.service_migration.CheckpointWriter } fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+    let received = std.bytes.Bytes.new()
+    match (try child.read_stdout_within(mut received, IMPORT_SLICE_NS)) {
+        .Ok(0) => return false,
+        .Ok(_) => {}
+        .Err(problem) => { if problem.kind != std.sys.IoKind.TimedOut { fail exchange_failed(problem) } }
+    }
+    for step in steps.take(received.view_of()) { dv.service_migration.CheckpointWriter.checkpoint(run, record_of([("step", dv.service_http.string(step))]).finish())? }
+    true
+}
+
+priv fn watch_import(mut child: std.sys.IoChild, run: dv.service_migration.JobRun, timeout_seconds: u64) -> std.sys.Exit
+    needs { ImportWatch } fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+    let leader = child.pid()
+    let deadline = std.sys.Clock.now() + timeout_seconds * IMPORT_SECOND_NS
+    let steps = ImportSteps { next: 0, line: [] }
+    let open = true
+    loop {
+        if dv.service_migration.WorkerShutdown.requested() { fail dv.service_migration.LeaseLost { message: "The worker is stopping" } }
+        if dv.service_migration.LeaseWatch.is_lost(run.lease_token) { fail dv.service_migration.LeaseLost { message: "Job lease was lost while running" } }
+        if open { open = save_steps(mut child, mut steps, run)? } else { std.sys.Clock.sleep(std.time.nanos(IMPORT_PAUSE_NS)) }
+        if dv.process_sandbox.has_ended(leader) catch { problem => fail dv.service_core.ServiceError.internal(std.text.show(problem)) } { break }
+        if std.sys.Clock.now() >= deadline { fail dv.service_migration.import_timed_out() }
+    }
+    dv.process_sandbox.stop_group(leader)
+    let drained = std.sys.Clock.now() + IMPORT_DRAIN_NS
+    while open && std.sys.Clock.now() < drained { open = save_steps(mut child, mut steps, run)? }
+    let status = child.try_wait() catch { problem => fail exchange_failed(problem) }
+    status ?? fail dv.service_core.ServiceError.internal("the import process has no exit status")
+}
+
+priv fn judge_import(status: std.sys.Exit, work: str) needs { std.sys.Fs, std.Log } fails { dv.service_core.ServiceError } {
+    let code: i64 = if status is .Code { code: found } { found.to_i64() } else { -1 }
+    if code == 0 { return }
+    if code == IMPORT_FAILED.to_i64() { fail read_failure(work) }
+    let shown = if status is .Signal { number } { "signal $number" } else { "exit code $code" }
+    std.Log.warn("import_process_ended", [.Str("status", shown)])
+    if code == IMPORT_NOT_CONFINED.to_i64() { fail dv.service_migration.import_sandbox_unavailable() }
+    if code == IMPORT_TRAPPED.to_i64() { fail dv.service_core.ServiceError.internal("the import process panicked") }
+    fail dv.service_migration.import_process_failed()
+}
+
+priv fn run_import(program: str, folder: str, settings: ImportSettings, run: dv.service_migration.JobRun)
+    needs { ImportWatch, std.sys.Env, std.sys.Fs, std.Log } fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+    let work = "$folder/$WORK_FOLDER"
+    let launch = std.sys.Command {
+        program: program.clone(), args: [IMPORT_COMMAND, folder.clone(), "${std.sys.Process.pid()}"], cwd: work.clone(), env: .Some(import_environment(work, settings.sandbox)),
+        stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(launch, options) catch { problem => fail exchange_failed(problem) }
+    let leader = child.pid()
+    let status = watch_import(mut child, run, settings.timeout_seconds) catch {
+        problem => {
+            child.abort()
+            dv.process_sandbox.reap_group(leader)
+            fail problem
+        }
+    }
+    child.abort()
+    dv.process_sandbox.reap_group(leader)
+    judge_import(status, work)?
+}
+
+priv fn without_source_keys(input: std.json.Value) -> std.json.Value {
+    let out = dv.service_http.Record.new()
+    if input is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != "source_key" && keys.get(i) != "source_actor_id" { out.put(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    out.finish()
+}
+
+pub layer JobHandler.Isolated(program: str, settings: ImportSettings): dv.service_migration.JobHandler
+    needs { ImportWatch, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, std.Log, dv.service_migration.ObjectStore } {
+    fn handle(run: dv.service_migration.JobRun) -> dv.service_migration.JobCompletion fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+        let job = run.job
+        let key = dv.service_migration.validate_migration_source(job.tenant_id, job.project_id, field(run.input, "source_key"), field(run.input, "source_actor_id"))?
+        let name = dv.service_migration.input_text(run.input, "source_name")
+        let suffix = if job.job_type == dv.service_migration.JOB_TYPE_POWER_BI_IMPORT { dv.service_migration.powerbi_suffix(name)? } else { dv.service_migration.tableau_suffix(name)? }
+        let folder = std.sys.Fs.resolve(run.dataset_dir) catch { problem => fail exchange_failed(problem) }
+        let work = "$folder/$WORK_FOLDER"
+        for path in ["$folder/$INPUT_FOLDER", work.clone()] { std.sys.Fs.create_dir_mode(path, 448) catch { problem => fail exchange_failed(problem) } }
+        let source = "source$suffix"
+        dv.service_migration.download_source(key, "$work/$source", MAX_IMPORT_SOURCE_BYTES)?
+        ImportRequest {
+            source, job_type: job.job_type.clone(), input: without_source_keys(run.input), is_resumed: run.resume.is_some(),
+            cpu_seconds: settings.timeout_seconds * std.os.cpu_count(),
+        }.write("$folder/$INPUT_FOLDER")?
+        run_import(program, folder, settings, run)?
+        let read = read_completion(work)?
+        let keys = dv.service_migration.stage_artifacts(job, read.staged)?
+        dv.service_migration.CheckpointWriter.checkpoint(run, record_of([("step", dv.service_http.string("staged")), ("artifact_count", std.json.Value.from_u64(keys.len()))]).finish())?
+        let completion = read.completion
+        completion.result = replaced(completion.result, "artifact_keys", dv.service_http.list_value([dv.service_http.string(staged) for staged in keys]))
+        dv.service_migration.JobCompletion.Version { completion }
+    }
+}
+
+priv fn prepare_worker() needs { std.sys.Env, std.sys.Stdio, dv.process_sandbox.Sys } fails { Refused } {
+    dv.process_sandbox.protect_credentials() catch { problem => fail refuse("Could not protect worker credentials: ${problem.reason}") }
+    let settings = import_settings()?
+    if settings.sandbox == .Development && std.sys.Env.var(JOB_PROCESS_VARIABLE) != .Some("1") {
+        provide { ServiceLog.Stderr } { std.Log.warn("import_sandbox_not_required") }
+    }
+}

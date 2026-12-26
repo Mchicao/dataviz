@@ -1,0 +1,76 @@
+namespace dv.service_domain_core
+
+priv const NO_IDENTIFIER: str = "A nonempty identifier is required"
+priv const BAD_HISTORY_CURSOR: str = "Invalid history cursor"
+priv const BAD_CURSOR_VERSION: str = "Invalid cursor version number"
+priv const MAX_CURSOR_LENGTH: u64 = 4096
+
+priv fn trimmed_identifier(value: std.json.Value) -> str fails { DomainError } {
+    let .Some(found) = value.as_str() else { fail value_error(NO_IDENTIFIER) }
+    let trimmed = dv.pycompat.strip(found)
+    if trimmed.is_empty() || found.contains("\0") { fail value_error(NO_IDENTIFIER) }
+    trimmed
+}
+
+priv fn cursor_identity(value: std.json.Value) -> str fails { DomainError } {
+    let trimmed = trimmed_identifier(value)?
+    if trimmed != (value.as_str() ?? "") { fail value_error("Invalid cursor identity") }
+    trimmed
+}
+
+priv fn cursor_payload(source: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let out = std.json.object()
+    for key in ["tenant_id", "project_id", "anchor_id"] { out.push(key, text(cursor_identity(field(source, key)?)?)) }
+    let anchor = bounded(field(source, "anchor_number")?, 2147483647, BAD_CURSOR_VERSION)?
+    let before = bounded(field(source, "before_number")?, 2147483647, BAD_CURSOR_VERSION)?
+    if before > anchor { fail value_error("Invalid cursor range") }
+    out.push("anchor_number", std.json.Value.from_i64(anchor))
+    out.push("before_number", std.json.Value.from_i64(before))
+    out.finish()
+}
+
+priv fn authoring_identifier(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "value"])?
+    text(trimmed_identifier(field(request, "value")?)?)
+}
+
+priv fn validate_history_limit(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let message = "limit must be an integer between 1 and 100"
+    require_keys(request, ["protocol", "op", "is_exact_int", "limit"])?
+    if !boolean(request, "is_exact_int")? { fail value_error(message) }
+    std.json.Value.from_i64(bounded(field(request, "limit")?, 100, message)?)
+}
+
+priv fn encode_history_cursor(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "tenant_id", "project_id", "anchor_id", "anchor_number", "before_number"])?
+    let raw = dump(cursor_payload(request)?, Style { sort_keys: false, ascii: true })
+    let cursor = "v1.${std.enc.base64_str(raw, .UrlNoPad)}"
+    if cursor.len() > MAX_CURSOR_LENGTH { fail value_error("History cursor exceeds the supported identity size") }
+    text(cursor)
+}
+
+priv fn read_history_cursor(encoded: str) -> Option<std.json.Value> {
+    let raw = std.enc.base64_decode_vec_with(encoded, .UrlNoPad, .Strict) catch { std.Malformed { .. } => return .None }
+    if std.enc.base64_str(raw, .UrlNoPad) != encoded { return .None }
+    let parsed = parse_exact(raw, limits()) catch { dv.json.ParseError { .. } => return .None }
+    if !parsed.is_object() || parsed.len() != 5 { return .None }
+    try { .Some(cursor_payload(parsed)?) } catch {
+        Rejected { .. } => .None,
+        DomainError { .. } => .None,
+    }
+}
+
+priv fn decode_history_cursor(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "value", "tenant_id", "project_id"])?
+    let tenant = string(request, "tenant_id")?
+    let project = string(request, "project_id")?
+    let .Some(value) = field(request, "value")?.as_str() else { fail value_error(BAD_HISTORY_CURSOR) }
+    if value.len() > MAX_CURSOR_LENGTH || value.len() < 4 || !value.starts_with("v1.") || !is_token(value[3..]) {
+        fail value_error(BAD_HISTORY_CURSOR)
+    }
+    let .Some(cursor) = read_history_cursor(value[3..]) else { fail value_error(BAD_HISTORY_CURSOR) }
+    if string(cursor, "tenant_id")? != tenant || string(cursor, "project_id")? != project {
+        fail value_error("History cursor scope does not match the request")
+    }
+    cursor
+}

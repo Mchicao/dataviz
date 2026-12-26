@@ -1,0 +1,302 @@
+namespace dv.tableau_parser.xml
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub pooled: bool
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Root
+    Element
+    Instruction
+    Comment
+    Text
+}
+
+@derive(Copy)
+priv struct Range {
+    start: u32
+    end: u32
+}
+
+priv struct Node {
+    kind: NodeKind
+    parent: u32
+    previous: u32
+    next_subtree: u32
+    last_child: u32
+    namespace_at: u32
+    text: Span
+    attributes: Range
+    namespaces: Range
+    start: u32
+    end: u32
+}
+
+@derive(Copy)
+priv struct Attribute {
+    namespace_at: u32
+    name: Span
+    value: Span
+    start: u32
+}
+
+@derive(Copy)
+priv struct Namespace {
+    name: Span
+    uri: Span
+}
+
+pub struct Document {
+    priv text: str
+    priv pool: str
+    priv nodes: Vec<Node>
+    priv attributes: Vec<Attribute>
+    priv namespaces: Vec<Namespace>
+}
+
+priv const NO_NAMESPACE: u32 = 0xffffffff
+priv const NO_NODE: u32 = 0xffffffff
+
+priv fn input_span(start: u64, end: u64) -> Span { Span { start, end, pooled: false } }
+
+priv fn slice(d: Document, span: Span) -> view str from d {
+    if span.pooled { d.pool[span.start..span.end] } else { d.text[span.start..span.end] }
+}
+
+pub fn Document.len(d: Document) -> u64 { d.nodes.len() }
+
+pub fn Document.input(d: Document) -> view str from d { d.text[0..] }
+
+pub fn Document.kind(d: Document, node: u64) -> NodeKind { d.nodes[node].kind }
+
+pub fn Document.is_element(d: Document, node: u64) -> bool { d.nodes[node].kind == NodeKind.Element }
+
+pub fn Document.is_text(d: Document, node: u64) -> bool { d.nodes[node].kind == NodeKind.Text }
+
+pub fn Document.start(d: Document, node: u64) -> u64 { d.nodes[node].start.to_u64() }
+
+pub fn Document.end(d: Document, node: u64) -> u64 { d.nodes[node].end.to_u64() }
+
+pub fn Document.name(d: Document, node: u64) -> view str from d {
+    if d.nodes[node].kind != NodeKind.Element { return d.text[0..0] }
+    slice(d, d.nodes[node].text)
+}
+
+pub fn Document.is_plain(d: Document, node: u64) -> bool { d.nodes[node].namespace_at == NO_NAMESPACE }
+
+pub fn Document.namespace(d: Document, node: u64) -> Option<view str> from d {
+    let at = d.nodes[node].namespace_at
+    if at == NO_NAMESPACE { return .None }
+    .Some(slice(d, d.namespaces[at.to_u64()].uri))
+}
+
+pub fn Document.is_named(d: Document, node: u64, name: str) -> bool {
+    d.nodes[node].kind == NodeKind.Element && d.is_plain(node) && slice(d, d.nodes[node].text) == name
+}
+
+pub fn Document.has_local_name(d: Document, node: u64, name: str) -> bool {
+    d.nodes[node].kind == NodeKind.Element && slice(d, d.nodes[node].text) == name
+}
+
+pub fn Document.parent(d: Document, node: u64) -> Option<u64> {
+    let at = d.nodes[node].parent
+    if at == NO_NODE { .None } else { .Some(at.to_u64()) }
+}
+
+pub fn Document.first_child(d: Document, node: u64) -> Option<u64> {
+    if d.nodes[node].last_child == NO_NODE { .None } else { .Some(node + 1) }
+}
+
+pub fn Document.next_sibling(d: Document, node: u64) -> Option<u64> {
+    let at = d.nodes[node].next_subtree
+    if at == NO_NODE || d.nodes[at.to_u64()].previous.to_u64() != node { .None } else { .Some(at.to_u64()) }
+}
+
+pub fn Document.previous_sibling(d: Document, node: u64) -> Option<u64> {
+    let at = d.nodes[node].previous
+    if at == NO_NODE { .None } else { .Some(at.to_u64()) }
+}
+
+pub fn Document.subtree_end(d: Document, node: u64) -> u64 {
+    let at = d.nodes[node].next_subtree
+    if at == NO_NODE { d.nodes.len() } else { at.to_u64() }
+}
+
+pub fn Document.root_element(d: Document) -> u64 {
+    let at: u64 = 1
+    while !d.is_element(at) { at = d.nodes[at].next_subtree.to_u64() }
+    at
+}
+
+pub fn Document.text(d: Document, node: u64) -> Option<view str> from d {
+    match d.nodes[node].kind {
+        .Text | .Comment => .Some(slice(d, d.nodes[node].text)),
+        .Element => {
+            if d.nodes[node].last_child == NO_NODE || d.nodes[node + 1].kind != NodeKind.Text { return .None }
+            .Some(slice(d, d.nodes[node + 1].text))
+        }
+        _ => .None,
+    }
+}
+
+pub fn Document.text_or(d: Document, node: u64, fallback: view str) -> view str from d, fallback {
+    match d.text(node) {
+        .Some(found) => found,
+        .None => fallback,
+    }
+}
+
+pub fn Document.attribute_count(d: Document, node: u64) -> u64 {
+    (d.nodes[node].attributes.end - d.nodes[node].attributes.start).to_u64()
+}
+
+pub fn Document.attribute_name(d: Document, node: u64, index: u64) -> view str from d {
+    slice(d, d.attributes[d.nodes[node].attributes.start.to_u64() + index].name)
+}
+
+pub fn Document.attribute_value(d: Document, node: u64, index: u64) -> view str from d {
+    slice(d, d.attributes[d.nodes[node].attributes.start.to_u64() + index].value)
+}
+
+pub fn Document.attribute_is_plain(d: Document, node: u64, index: u64) -> bool {
+    d.attributes[d.nodes[node].attributes.start.to_u64() + index].namespace_at == NO_NAMESPACE
+}
+
+pub fn Document.attribute_namespace(d: Document, node: u64, index: u64) -> Option<view str> from d {
+    let at = d.attributes[d.nodes[node].attributes.start.to_u64() + index].namespace_at
+    if at == NO_NAMESPACE { return .None }
+    .Some(slice(d, d.namespaces[at.to_u64()].uri))
+}
+
+pub fn Document.attr(d: Document, node: u64, name: str) -> Option<view str> from d {
+    for i in d.nodes[node].attributes.start.to_u64()..d.nodes[node].attributes.end.to_u64() {
+        if d.attributes[i].namespace_at == NO_NAMESPACE && slice(d, d.attributes[i].name) == name {
+            return .Some(slice(d, d.attributes[i].value))
+        }
+    }
+    .None
+}
+
+pub fn Document.any_attr(d: Document, node: u64, name: str) -> Option<view str> from d {
+    for i in d.nodes[node].attributes.start.to_u64()..d.nodes[node].attributes.end.to_u64() {
+        if slice(d, d.attributes[i].name) == name { return .Some(slice(d, d.attributes[i].value)) }
+    }
+    .None
+}
+
+pub fn Document.attr_or(d: Document, node: u64, name: str, fallback: view str) -> view str from d, fallback {
+    match d.attr(node, name) {
+        .Some(found) => found,
+        .None => fallback,
+    }
+}
+
+pub fn Document.filled_attr(d: Document, node: u64, name: str) -> Option<view str> from d {
+    match d.attr(node, name) {
+        .Some(found) => if found.is_empty() { .None } else { .Some(found) },
+        .None => .None,
+    }
+}
+
+pub fn Document.descendants(d: Document, node: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in node + 1..d.subtree_end(node) {
+        if d.is_named(i, name) { out.push(i) }
+    }
+    out
+}
+
+pub fn Document.first_descendant(d: Document, node: u64, name: str) -> Option<u64> {
+    for i in node + 1..d.subtree_end(node) {
+        if d.is_named(i, name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Document.child_nodes(d: Document, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = d.first_child(node)
+    while next is .Some(child) {
+        out.push(child)
+        next = d.next_sibling(child)
+    }
+    out
+}
+
+pub fn Document.child_elements(d: Document, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = d.first_child(node)
+    while next is .Some(child) {
+        if d.is_element(child) { out.push(child) }
+        next = d.next_sibling(child)
+    }
+    out
+}
+
+pub fn Document.children(d: Document, node: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = d.first_child(node)
+    while next is .Some(child) {
+        if d.is_named(child, name) { out.push(child) }
+        next = d.next_sibling(child)
+    }
+    out
+}
+
+pub fn Document.first_named_child(d: Document, node: u64, name: str) -> Option<u64> {
+    let next = d.first_child(node)
+    while next is .Some(child) {
+        if d.is_named(child, name) { return .Some(child) }
+        next = d.next_sibling(child)
+    }
+    .None
+}
+
+pub fn Document.child_path(d: Document, nodes: Vec<u64>, names: Vec<str>) -> Vec<u64> {
+    let current: Vec<u64> = nodes.clone()
+    for name in names {
+        let next: Vec<u64> = []
+        for node in current { next.append_copy(d.children(node, name)) }
+        current = move next
+    }
+    current
+}
+
+pub fn Document.with_attr(d: Document, nodes: Vec<u64>, name: str, value: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for node in nodes {
+        if d.attr(node, name) is .Some(found) && found == value { out.push(node) }
+    }
+    out
+}
+
+pub fn Document.inner_text(d: Document, node: u64) -> str {
+    let out = ""
+    for i in node..d.subtree_end(node) {
+        if d.is_text(i) { out.push(slice(d, d.nodes[i].text)) }
+    }
+    out
+}
+
+pub fn Document.leading_text(d: Document, node: u64) -> str {
+    let out = ""
+    let next = d.first_child(node)
+    while next is .Some(child) && !d.is_element(child) {
+        if d.is_text(child) { out.push(slice(d, d.nodes[child].text)) }
+        next = d.next_sibling(child)
+    }
+    out
+}
+
+pub fn Document.has_child_elements(d: Document, node: u64) -> bool {
+    let next = d.first_child(node)
+    while next is .Some(child) {
+        if d.is_element(child) { return true }
+        next = d.next_sibling(child)
+    }
+    false
+}

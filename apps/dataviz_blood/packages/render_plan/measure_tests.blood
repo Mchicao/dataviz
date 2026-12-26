@@ -1,0 +1,114 @@
+namespace dv.render_plan
+
+test "a single measure in a chart, table or matrix gives its format" {
+    for (intent, format) in [("bar", "$$#,##0"), ("table", "0.0%"), ("pivot_matrix", "$$#,##0")] {
+        assert format_of(intent, [bind("region", "x_axis", "", "@"), bind("revenue", "y_axis", "", format)])? == format
+    }
+}
+
+test "measures without a binding format use their own" {
+    let metrics = std.text.join([
+        metric("revenue", "$$#,##0", total()), metric("cost", "", total()), metric("margin", "0.0%", total()), metric("units", "", total()),
+    ], ",")
+    let bindings = std.text.join([bind("revenue", "y_axis", "", ""), bind("margin", "tooltip", "", "0%"), bind("cost", "tooltip", "count", "")], ",")
+    let output = compiled(source_of(formatted_with("table", bindings, metrics)))?
+    assert shows(output, "visuals/0/role_formats", "{\"measure:revenue\":\"$$#,##0\",\"measure:margin\":\"0%\"}")?
+    let card = compiled(source_of(formatted_with("kpi_card", bind("revenue", "value", "", ""), metrics)))?
+    assert shows(card, "visuals/0/format_string", "\"$$#,##0\"")?
+}
+
+test "measures with different formats keep their own" {
+    let bindings = std.text.join([
+        bind("region", "x_axis", "", "@"), bind("revenue", "y_axis", "", "$$#,##0"), bind("margin", "tooltip", "", "0.0%"),
+        bind("units", "tooltip", "", ""), bind("amount", "tooltip", "sum", "#,##0"), bind("amount", "tooltip", "avg", "#,##0.0"),
+    ], ",")
+    let visual = at(compiled(source_of(formatted("table", bindings)))?, "visuals/0")
+    assert visual.get_view("format_string").is_none()
+    assert shows(visual, "role_formats", "{\"measure:revenue\":\"$$#,##0\",\"measure:margin\":\"0.0%\",\"field:amount\":\"#,##0\",\"field:amount__avg\":\"#,##0.0\"}")?
+    let shown = at(visual, "data_roles").encode()
+    for reference in ["measure:revenue", "measure:margin", "field:amount", "field:amount__avg"] {
+        assert shown.contains(":\"$reference\"")
+    }
+}
+
+priv fn measure_filter(field: str) -> str {
+    let bindings = std.text.join([bind("region", "row", "", ""), bind("revenue", "value", "", "")], ",")
+    let synthetic = formatted("table", bindings)
+    synthetic.interaction = "{\"global_filters\":[],\"pages\":[{\"page_id\":\"summary\",\"cross_filters\":[],\"drills\":[],\"navigations\":[],\"selections\":[],\"tooltips\":[],\"filters\":[{\"filter_id\":\"f\",\"scope\":\"visual\",\"target_visual_ids\":[\"regions\"],\"target_field\":\"$field\",\"operator\":\"greater_than_or_equals\",\"values\":[1000]}]}]}"
+    source_of(synthetic).replace("\"name\":\"sales\"", "\"name\":\"federated.x\"").replace("\"entity\":\"sales\"", "\"entity\":\"federated.x\"")
+}
+
+test "a measure filter finds its table when the name has dots" {
+    let output = compiled(measure_filter("measure:federated.x.revenue"))?
+    assert shows(output, "visuals/0/query/filters/0/op", "\"gte\"")?
+    assert shows(output, "visuals/0/query/filters/0/values", "[1000]")?
+    let other = compiled(measure_filter("measure:federated.revenue"))?
+    assert at(other, "visuals/0/query").is_null()
+}
+
+test "a shared measure format is inherited across bindings" {
+    assert format_of("line", [
+        bind("region", "x_axis", "", ""), bind("revenue", "y_axis", "", "$$#,##0"), bind("cost", "y_axis", "", "$$#,##0"),
+        bind("revenue", "tooltip", "", ""), bind("amount", "label", "sum", "$$#,##0"),
+    ])? == "$$#,##0"
+}
+
+test "ambiguous or unformatted quantities omit the format" {
+    let revenue = bind("revenue", "y_axis", "", "$$#,##0")
+    assert format_of("combo", [revenue.clone(), bind("margin", "y_axis", "", "0.0%")])? == "<none>"
+    assert format_of("combo", [revenue.clone(), bind("units", "tooltip", "", "")])? == "<none>"
+    assert format_of("combo", [revenue.clone(), bind("amount", "tooltip", "count", "$$#,##0")])? == "<none>"
+    assert format_of("combo", [bind("region", "x_axis", "", "@")])? == "<none>"
+}
+
+test "single value kinds carry their format and slicers do not" {
+    assert format_of("kpi_card", [bind("margin", "label", "", "0.0%"), bind("revenue", "value", "", "$$#,##0")])? == "$$#,##0"
+    assert format_of("gauge", [bind("revenue", "value", "", "$$#,##0")])? == "$$#,##0"
+    assert format_of("slicer_filter", [bind("revenue", "value", "", "$$#,##0")])? == "<none>"
+}
+
+test "a binding aggregation replaces the one of a row level measure" {
+    let two = node("literal", "", "", "", "").replace("\"value\":null", "\"value\":2")
+    let double = node("binary", "", "", "mul", "${node("field_ref", "amount", "sales", "", "")},$two")
+    let bindings = std.text.join([bind("region", "row", "", ""), bind("revenue", "value", "min", "")], ",")
+    let output = compiled(source_of(formatted_with("table", bindings, metric("revenue", "", node("agg", "sum", "", "", double)))))?
+    assert shows(output, "visuals/0/query/select/1/expression/name", "\"min\"")?
+    assert shows(output, "visuals/0/query/select/1/expression/children", "[$double]")?
+    let owned = compiled(source_of(formatted_with("table", bindings, metric("revenue", "", node("agg", "sum", "sales", "", double)))))?
+    assert at(owned, "visuals/0/query").is_null()
+}
+
+priv fn blended(row: str, filters: str) -> str {
+    let same_region = node("binary", "", "", "eq", "${node("field_ref", "region", "sales", "", "")},${node("field_ref", "region", "targets", "", "")}")
+    let sum = node("agg", "sum", "", "", node("field_ref", "goal", "targets", "", ""))
+    let goal = node("modify", "blend", "targets", "", "$sum,$same_region")
+    let extra = ",{\"name\":\"goal\",\"hidden\":false,\"expression\":null},{\"name\":\"type\",\"hidden\":false,\"expression\":null}"
+    let bindings = "{\"field_name\":\"$row\",\"role\":\"row\",\"aggregation\":null,\"sort_order\":null,\"format_string\":null},{\"field_name\":\"Goal\",\"role\":\"value\",\"aggregation\":null,\"sort_order\":null,\"format_string\":null}"
+    source_of(Synthetic {
+        entities: "${entity("sales", FIELDS)},${entity("targets", "$FIELDS$extra")}",
+        metrics: metric("Goal", "", goal),
+        filters: filters.clone(),
+        presentation: page("table", "{}", bindings),
+    })
+}
+
+test "blended measures keep the primary source and their own filters" {
+    let target = node("field_ref", "type", "targets", "", "")
+    let filter = "{\"name\":\"kind\",\"target\":$target,\"operator\":\"eq\",\"values\":[\"x\"],\"applies_to\":[\"visual:regions\"]}"
+    let output = compiled(blended("sales.region", filter))?
+    assert shows(output, "visuals/0/query/from_datasource", "\"sales\"")?
+    assert at(output, "visuals/0/query/group_by").len() == 1
+    assert shows(output, "visuals/0/query/group_by/0/entity", "\"sales\"")?
+    assert shows(output, "visuals/0/query/filters/0/expression/entity", "\"targets\"")?
+    assert shows(output, "visuals/0/blended_sources", "[\"targets\"]")?
+}
+
+test "secondary dimensions and aggregate filters are not guessed" {
+    let target = node("measure_ref", "Goal", "", "", "")
+    let aggregate = "{\"name\":\"goal\",\"operator\":\"gt\",\"values\":[1],\"applies_to\":[\"visual:regions\"],\"target\":$target}"
+    for source in [blended("targets.type", ""), blended("sales.region", aggregate)] {
+        let output = compiled(source)?
+        assert at(output, "visuals/0/query").is_null()
+        assert shows(output, "metadata/diagnostics/0/kind", "\"query\"")?
+    }
+}

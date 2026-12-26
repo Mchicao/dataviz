@@ -1,0 +1,224 @@
+namespace dv.query_runtime
+
+
+@derive(Copy)
+priv struct Context {
+    rows: [u64]
+    all: [u64]
+    groups: [u64]
+    shared: bool
+    whole: bool
+}
+
+priv struct Engine {
+    max_work: u64
+    max_memory: u64
+    deadline: u64
+    work: u64 = 0
+    calls: u64 = 0
+    used: u64 = 0
+    pinned: u64 = 0
+    depth: u64 = 0
+    active: std.BTreeMap<u64, ()>
+    partitions: std.BTreeMap<str, Buckets>
+    results: std.BTreeMap<str, Scalar>
+    windows: std.BTreeMap<str, Scalar>
+}
+
+priv fn tick(mut e: Engine, cost: u64) fails { Error } {
+    e.work += cost
+    if e.work > e.max_work { fail .Resource("query execution exceeded work unit budget") }
+    e.calls += 1
+    if e.calls % 1024 == 0 && std.perf.now_ns() > e.deadline { fail .Resource("query execution exceeded wall-time budget") }
+}
+
+priv fn reserve(mut e: Engine, bytes: u64) fails { Error } {
+    e.used += bytes
+    if e.used + e.pinned > e.max_memory { fail .Resource("query execution exceeded memory budget") }
+}
+
+priv fn pin(mut e: Engine, mark: u64) {
+    e.pinned += e.used - mark
+    e.used = mark
+}
+
+priv fn grow(mut e: Engine, count: u64, width: u64) fails { Error } {
+    if count == 0 { reserve(mut e, 4 * width)? }
+    else if count >= 4 && (count & (count - 1)) == 0 { reserve(mut e, count * width)? }
+}
+
+priv fn append_value(mut e: Engine, mut values: Vec<Scalar>, move x: Scalar) fails { Error } {
+    if x is .Null { return }
+    reserve(mut e, heap_bytes(x))?
+    grow(mut e, values.len(), 40)?
+    values.push(move x)
+}
+
+priv fn evaluate(q: Query, mut e: Engine, id: u64, ctx: Context) -> Scalar fails { Error } {
+    tick(mut e, 1)?
+    if e.depth >= 128 { fail depth_error() }
+    e.depth += 1
+    let mark = e.used
+    let result = evaluate_node(q, mut e, id, q.nodes[id], ctx)?
+    e.used = mark
+    e.depth -= 1
+    result
+}
+
+priv fn row_value(q: Query, mut e: Engine, id: u64, row: u64) -> Scalar fails { Error } {
+    let rows: [u64; 1] = [row]
+    let groups: Vec<u64> = []
+    evaluate(q, mut e, id, Context { rows, all: rows, groups, shared: false, whole: false })?
+}
+
+priv fn reference(q: Query, mut e: Engine, id: u64, label: str, name: str, ctx: Context) -> Scalar fails { Error } {
+    reserve(mut e, 80 + name.len())?
+    if e.active.contains(id) { fail .Unknown("Cyclic expression reference: $label ${quoted(name)}.") }
+    e.active.insert(id, ())
+    let value = evaluate(q, mut e, id, ctx)?
+    let _ = e.active.remove(id)
+    value
+}
+
+priv fn field_value(q: Query, mut e: Engine, name: str, ctx: Context) -> Scalar fails { Error } {
+    if q.calculated.get_cloned(name) is .Some(id) { return reference(q, mut e, id, "field", name, ctx)? }
+    if ctx.rows.len() > 0 && q.index.get_cloned(name) is .Some(index) { return q.rows[ctx.rows[0]][index].clone() }
+    .Null
+}
+
+priv fn evaluate_node(q: Query, mut e: Engine, id: u64, node: Node, ctx: Context) -> Scalar fails { Error } {
+    let maximum = q.limits.max_cell_bytes
+    match node.kind {
+        "literal" => node.value.clone() ?? Scalar.Null,
+        "field_ref" => field_value(q, mut e, node.name, ctx)?,
+        "measure_ref" => {
+            let .Some(target) = q.metrics.get_cloned(node.name) else { fail .Unknown("medida desconocida: ${quoted(node.name)}") }
+            reference(q, mut e, target, "metric", node.name, ctx)?
+        }
+        "parameter_ref" => {
+            let .Some(v) = q.parameters.get_view(node.name) else { fail .Unknown("unknown parameter") }
+            if v is .Sequence(_, _) { fail .Unsupported("sequence parameters are only supported through set membership") }
+            v.to_owned()
+        }
+        "lookup_map" => {
+            let source = field_value(q, mut e, node.name, ctx)?
+            let key = as_text(source, false) catch { _ => fail .Invalid("lookup_map source must be scalar") }
+            if node.lookup is .Some(pairs) {
+                for i in 0..pairs.len() {
+                    let pair = pairs[pairs.len() - 1 - i]
+                    if pair.0 is .String(s) && s == key { return pair.1.clone() }
+                }
+            }
+            source
+        }
+        "set_membership" => {
+            let source = field_value(q, mut e, node.entity, ctx)?
+            if q.parameters.get_view(node.name) is .Some(v) {
+                let .Sequence(_, members) = v else { fail .Unsupported("non-sequence set parameters are not supported natively") }
+                for item in members {
+                    if equal(source, item) { return .Bool(true) }
+                }
+            }
+            .Bool(false)
+        }
+        "conditional" => {
+            let cond = evaluate(q, mut e, node.children[0], ctx)?
+            let index: u64 = if truth(cond) { 1 } else { 2 }
+            evaluate(q, mut e, node.children[index], ctx)?
+        }
+        "unary" => {
+            let value = evaluate(q, mut e, node.children[0], ctx)?
+            if node.op == "not" { .Bool(!truth(value)) } else { unary_number(value, true)? }
+        }
+        "binary" => {
+            let left = evaluate(q, mut e, node.children[0], ctx)?
+            reserve(mut e, heap_bytes(left))?
+            let right = evaluate(q, mut e, node.children[1], ctx)?
+            binary(node.op, left, right, maximum)?
+        }
+        "func" => {
+            reserve(mut e, node.children.len() * 40)?
+            let args: Vec<Scalar> = []
+            for child in node.children {
+                let value = evaluate(q, mut e, child, ctx)?
+                reserve(mut e, heap_bytes(value))?
+                args.push(move value)
+            }
+            function(node.name, node.op, args, maximum)?
+        }
+        "agg" => aggregate(q, mut e, node, ctx)?,
+        "modify" => modify(q, mut e, node, ctx)?,
+        "lod" => lod(q, mut e, id, ctx)?,
+        "window" => window(q, mut e, id, ctx)?,
+        _ => fail .Unsupported("unsupported expression kind ${quoted(node.kind)}"),
+    }
+}
+
+priv fn modify(q: Query, mut e: Engine, node: Node, ctx: Context) -> Scalar fails { Error } {
+    let groups: Vec<u64> = []
+    if node.children.len() == 1 {
+        return evaluate(q, mut e, node.children[0], Context { rows: ctx.rows, all: ctx.rows, groups, shared: ctx.whole, whole: ctx.whole })?
+    }
+    tick(mut e, ctx.rows.len())?
+    reserve(mut e, ctx.rows.len() * 16)?
+    let selected: Vec<u64> = []
+    for row in ctx.rows { selected.push(row) }
+    for i in 1..node.children.len() {
+        let kept: u64 = 0
+        for j in 0..selected.len() {
+            tick(mut e, 1)?
+            let row = selected[j]
+            if truth(row_value(q, mut e, node.children[i], row)?) {
+                selected[kept] = row
+                kept += 1
+            }
+        }
+        selected.truncate(kept)
+    }
+    evaluate(q, mut e, node.children[0], Context { rows: selected, all: selected, groups, shared: false, whole: false })?
+}
+
+priv fn distinct_insert(mut e: Engine, mut distinct: std.BTreeMap<str, ()>, value: Scalar) fails { Error } {
+    let key = canonical_key(value)
+    if !distinct.contains(key) {
+        reserve(mut e, 112 + key_heap_bytes(value))?
+        distinct.insert(move key, ())
+    }
+}
+
+priv fn aggregate(q: Query, mut e: Engine, node: Node, ctx: Context) -> Scalar fails { Error } {
+    let filtered: Vec<u64> = []
+    if node.children.len() > 1 {
+        for row in ctx.rows {
+            if truth(row_value(q, mut e, node.children[1], row)?) {
+                grow(mut e, filtered.len(), 16)?
+                filtered.push(row)
+            }
+        }
+    }
+    let selected: [u64] = if node.children.len() > 1 { filtered.view_of() } else { ctx.rows }
+    let id = node.children[0]
+    let operand = q.nodes[id]
+    let count: u64 = 0
+    let distinct = std.BTreeMap.new<str, ()>()
+    let values: Vec<Scalar> = []
+    if operand.kind == "lod" && operand.name == "include" {
+        let dims = retained(q, mut e, operand, ctx.groups)?
+        values = include_values(q, mut e, id, dims, selected, ctx)?
+        count = values.len()
+        if node.name == "count_distinct" {
+            for v in values { distinct_insert(mut e, mut distinct, v)? }
+        }
+    } else {
+        for row in selected {
+            let value = row_value(q, mut e, id, row)?
+            if value is .Null { continue }
+            count += 1
+            if node.name == "count_distinct" { distinct_insert(mut e, mut distinct, value)? }
+            else if node.name != "count" { append_value(mut e, mut values, move value)? }
+        }
+    }
+    if node.name == "count" { return integer(count.to_i64()) }
+    if node.name == "count_distinct" { return integer(distinct.len().to_i64()) }
+    finish_values(node.name, move values, false)?
+}

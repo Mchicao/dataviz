@@ -1,0 +1,271 @@
+namespace dv.service_query
+
+pub struct SnapshotOptions {
+    pub staging_directory: str = ".cache/dataset_snapshots"
+    pub max_snapshot_bytes: u64 = 1073741824
+    pub max_cache_bytes: u64 = 67108864
+    pub max_cache_entries: u64 = 32
+    pub max_disk_cache_bytes: u64 = 4294967296
+    pub max_disk_cache_entries: u64 = 1024
+    pub limits: SnapshotLimits = SnapshotLimits {}
+}
+
+pub linear struct Files {
+    priv dir: str
+    priv lease: Option<std.os.Fd>
+    pub paths: Vec<str>
+}
+
+priv linear struct Index {
+    guard: std.os.Fd
+    root: str
+    owner: str
+    epoch: str
+}
+
+priv struct IndexEntry {
+    path: str
+    name: str
+    digest: str
+    bytes: u64
+    used: i64
+}
+
+priv const PRIVATE_MODE: u32 = 448
+priv const LOCK_WAIT_NS: u64 = 10000000000
+priv const LOCK_STEP_NS: i64 = 2000000
+
+priv fn new_token() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail io_failure() }
+    id.text().replace("-", "")
+}
+
+priv fn parent_of(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    while at > 0 && path.byte(at - 1) == '/' { at -= 1 }
+    path[..at].clone()
+}
+
+priv fn make_private(path: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if path.is_empty() { return }
+    let there = std.sys.Fs.exists(path) catch { _ => fail io_failure() }
+    if there { return }
+    make_private(parent_of(path))?
+    std.sys.Fs.create_dir_mode(path, PRIVATE_MODE) catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        _ => fail io_failure(),
+    }
+}
+
+priv fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.stat(path) catch { _ => fail io_failure() }
+}
+
+priv fn ensure_directory(path: str, private: bool) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    make_private(path)?
+    let found = stat_of(path)?
+    if !(found.kind is .Dir) { fail invalid() }
+    let refused: u32 = if private { 63 } else { 18 }
+    if found.mode.to_u32() & refused != 0 { fail invalid() }
+}
+
+priv fn regular_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let found = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail io_failure(),
+    }
+    if !(found.kind is .File) { fail invalid() }
+    let record = std.os.lstat(path) catch { _ => fail io_failure() }
+    if std.sys.stat_nlink(record) != 1 || std.sys.stat_ino(record) != found.inode { fail invalid() }
+    .Some(found)
+}
+
+priv fn needed_file(path: str) -> std.sys.Stat needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    regular_file(path)? ?? fail invalid()
+}
+
+priv fn open_lock(path: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let _ = regular_file(path)?
+    std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { _ => fail io_failure() }
+}
+
+priv fn try_lock(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.lock(fd, how) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false,
+        _ => fail io_failure(),
+    }
+    true
+}
+
+priv fn await_lock(fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let end = std.perf.now_ns() + LOCK_WAIT_NS
+    while !try_lock(fd, .ExclusiveNonBlocking)? {
+        if std.perf.now_ns() >= end { fail late() }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOCK_STEP_NS })
+    }
+}
+
+priv fn all_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn read_epoch(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let .Some(found) = regular_file(path)? else { return "0".repeat(32) }
+    if found.len != 32 { fail invalid() }
+    let token = std.sys.Fs.read_text(path) catch { _ => fail io_failure() }
+    if token.len() != 32 || !all_hex(token) { fail invalid() }
+    token
+}
+
+priv fn locked_index(root: str, guard: std.os.Fd, owner: str) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { dv.service_core.ServiceError } {
+    await_lock(guard)?
+    read_epoch("$root/$owner.generation")?
+}
+
+priv fn open_index(o: SnapshotOptions, tenant: str) -> Index needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { dv.service_core.ServiceError } {
+    ensure_directory(o.staging_directory, false)?
+    let root = "${o.staging_directory}/verified-rust-v1"
+    ensure_directory(root, true)?
+    let owner = sha256_hex(std.bytes.of_str(tenant))
+    let guard = open_lock("$root/index.lock")?
+    let epoch = locked_index(root, guard, owner) catch {
+        problem => {
+            std.sys.Fs.close_quiet(move guard)
+            fail problem
+        }
+    }
+    Index { guard: move guard, root, owner, epoch }
+}
+
+priv fn close_index(move index: Index) needs { std.sys.Fs } {
+    let Index { guard, .. } = move index
+    std.sys.Fs.close_quiet(move guard)
+}
+
+priv fn index_path(index: Index, hash: str, bytes: u64) -> str { "${index.root}/${index.owner}-${index.epoch}-$hash-$bytes" }
+
+priv fn index_handle(index: Index, hash: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    if !is_hash(hash) { fail invalid() }
+    open_lock("${index.root}/${hash[..3]}.lock")?
+}
+
+priv fn listed(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.list(dir) catch { _ => fail io_failure() }
+}
+
+priv fn index_entries(index: Index) -> Vec<IndexEntry> needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let out: Vec<IndexEntry> = []
+    for item in listed(index.root)? {
+        if !(item.kind is .Dir) { continue }
+        let parts = item.name.split("-")
+        if parts.len() != 4 || !is_hash(parts[0]) || !is_hash(parts[2]) || parts[1].len() != 32 || !all_hex(parts[1]) { continue }
+        let .Some(bytes) = (try std.num.parse_u64(parts[3])).ok() else { continue }
+        let path = "${index.root}/${item.name}"
+        let used = needed_file("$path/verified")?.modified.ns
+        out.push(IndexEntry { path, name: item.name.clone(), digest: parts[2].clone(), bytes, used })
+    }
+    out
+}
+
+priv fn is_part_name(name: str) -> bool {
+    if !name.starts_with("part-") || !name.ends_with(".parquet") || name.len() < 14 { return false }
+    (try std.num.parse_u64(name[5..name.len() - 8])).ok().is_some()
+}
+
+priv fn remove_entry(path: str) needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let paths: Vec<str> = []
+    for item in listed(path)? {
+        if item.name != "verified" && !is_part_name(item.name) { fail invalid() }
+        let inside = "$path/${item.name}"
+        let _ = needed_file(inside)?
+        paths.push(inside)
+    }
+    for inside in paths { std.sys.Fs.remove(inside) catch { _ => fail io_failure() } }
+    std.sys.Fs.remove(path) catch { _ => fail io_failure() }
+}
+
+priv fn index_remove_idle(index: Index, entry: IndexEntry) -> bool needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let handle = index_handle(index, entry.digest)?
+    defer std.sys.Fs.close_quiet(move handle)
+    if !try_lock(handle, .ExclusiveNonBlocking)? { return false }
+    remove_entry(entry.path)?
+    true
+}
+
+priv fn index_revoke(index: Index) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let token = new_token()?
+    std.sys.Fs.write_atomic("${index.root}/${index.owner}.generation", std.bytes.of_str(token)) catch { _ => fail io_failure() }
+    for entry in index_entries(index)? {
+        if entry.name.starts_with(index.owner) { let _ = index_remove_idle(index, entry)? }
+    }
+}
+
+priv fn leased_paths(handle: std.os.Fd, path: str, hash: str, count: u64) -> Vec<str> needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    if !try_lock(handle, .SharedNonBlocking)? { fail io_failure() }
+    let marker = "$path/verified"
+    if needed_file(marker)?.len != 64 { fail invalid() }
+    let text = std.sys.Fs.read_text(marker) catch { _ => fail io_failure() }
+    if text != hash { fail invalid() }
+    std.sys.Fs.set_times(marker, .Omit, .Now) catch { _ => fail io_failure() }
+    let paths: Vec<str> = ["$path/part-$i.parquet" for i in 0..count]
+    for part in paths { let _ = needed_file(part)? }
+    paths
+}
+
+priv fn index_get(index: Index, hash: str, bytes: u64, count: u64) -> Option<Files> needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let path = index_path(index, hash, bytes)
+    let there = std.sys.Fs.exists(path) catch { _ => fail io_failure() }
+    if !there { return .None }
+    ensure_directory(path, true)?
+    let handle = index_handle(index, hash)?
+    let paths = leased_paths(handle, path, hash, count) catch {
+        problem => {
+            std.sys.Fs.close_quiet(move handle)
+            fail problem
+        }
+    }
+    .Some(Files { dir: "", lease: .Some(move handle), paths })
+}
+
+priv fn index_make_room(index: Index, o: SnapshotOptions, bytes: u64) -> bool needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let entries = index_entries(index)?
+    let used: u64 = 0
+    for entry in entries { used = used.checked_add(entry.bytes) catch { std.Overflow { .. } => fail invalid() } }
+    let count = entries.len()
+    let room = o.max_disk_cache_bytes - bytes
+    entries.sort_by { a, b => a.used.cmp(b.used) }
+    for entry in entries {
+        if used <= room && count < o.max_disk_cache_entries { break }
+        if index_remove_idle(index, entry)? {
+            used -= entry.bytes
+            count -= 1
+        }
+    }
+    used <= room && count < o.max_disk_cache_entries
+}
+
+priv fn index_put(index: Index, o: SnapshotOptions, hash: str, bytes: u64, dir: str, paths: Vec<str>) -> Files needs { std.sys.Fs, std.os.Libc } fails { dv.service_core.ServiceError } {
+    if index_get(index, hash, bytes, paths.len())? is .Some(found) {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return found
+    }
+    if !index_make_room(index, o, bytes)? { return Files { dir: dir.clone(), lease: .None, paths: paths.clone() } }
+    std.sys.Fs.write_atomic("$dir/verified", std.bytes.of_str(hash)) catch { _ => fail io_failure() }
+    std.sys.Fs.rename(dir, index_path(index, hash, bytes)) catch { _ => fail io_failure() }
+    index_get(index, hash, bytes, paths.len())? ?? fail invalid()
+}
+
+pub fn close_files(move files: Files) needs { std.sys.Fs } {
+    let Files { dir, lease, .. } = move files
+    match move lease {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+    if !dir.is_empty() { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+priv fn is_reusable(files: Files) -> bool { files.lease.is_some() }

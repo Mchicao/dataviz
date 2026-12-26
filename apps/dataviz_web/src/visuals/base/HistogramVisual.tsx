@@ -1,129 +1,134 @@
 import React from 'react';
+import type { InterpretedVisual } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { formatScalar, getRole } from './data';
+import { formatScalar, getRole, roleFormat } from './data';
 import {
-  ACCENT_COLOR,
-  AXIS_TEXT,
-  ChartFrame,
-  EmptyVisual,
-  GRID_COLOR,
-  formatAxis,
-  niceMax,
-  roleColumn,
-  useVisualMeta,
+  ACCENT_COLOR, AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, minOf, niceMax, roleColumn, roleLabel, tr, useVisualMeta,
 } from './chartPrimitives';
+import { MUTED_OPACITY, PlotAxes, familyRole, isNumber, markSelection } from './markPrimitives';
 
 interface Bin {
   count: number;
   from: number;
-  to: number;
+  row: number;
 }
 
-function buildBins(values: number[]): Bin[] {
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  if (max === min) {
-    return [{ count: values.length, from: min - 0.5, to: max + 0.5 }];
-  }
-  const nBins = Math.max(4, Math.min(16, Math.ceil(Math.sqrt(values.length))));
-  const width = (max - min) / nBins;
-  const bins: Bin[] = Array.from({ length: nBins }, (_, index) => ({
-    count: 0,
-    from: min + index * width,
-    to: min + (index + 1) * width,
-  }));
-  for (const value of values) {
-    const bin = bins[Math.min(bins.length - 1, Math.floor((value - min) / width))];
-    if (bin) {bin.count += 1;}
-  }
-  return bins;
+interface Bins {
+  bins: Bin[];
+  step: number;
 }
 
-export const HistogramVisual: React.FC<VisualProps> = ({ visual }) => {
+function buildBins(values: number[]): Bins {
+  const min = minOf(values);
+  const max = maxOf(values);
+  if (max === min) {return { bins: [{ count: values.length, from: min - 0.5, row: -1 }], step: 1 };}
+  const size = Math.max(4, Math.min(16, Math.ceil(Math.sqrt(values.length))));
+  const step = (max - min) / size;
+  const bins = Array.from({ length: size }, (_, index) => ({ count: 0, from: min + index * step, row: -1 }));
+  for (const value of values) {bins[Math.min(size - 1, Math.floor((value - min) / step))].count += 1;}
+  return { bins, step };
+}
+
+function readBins(visual: InterpretedVisual) {
+  const start = familyRole(visual, ['x_axis']);
+  const count = familyRole(visual, ['y_axis', 'value'], (role) => role.ref !== start?.ref);
+  const starts = roleColumn(start);
+  const counts = roleColumn(count);
+  if (!start || !count || !starts.some(isNumber) || !counts.some(isNumber)) {return null;}
+  const found = new Map<number, Bin>();
+  for (const [row, from] of starts.entries()) {
+    const value = counts[row];
+    if (!isNumber(from) || !isNumber(value)) {continue;}
+    const bin = found.get(from);
+    if (bin) {bin.count += value;} else {found.set(from, { count: value, from, row });}
+  }
+  const bins = [...found.values()].sort((one, other) => one.from - other.from);
+  if (bins.length === 0) {return null;}
+  const gaps = bins.slice(1).map((bin, index) => bin.from - bins[index].from);
+  return { bins, count, start, step: gaps.length > 0 ? minOf(gaps) : 1 };
+}
+
+export const HistogramVisual: React.FC<VisualProps> = (props) => {
+  const { visual } = props;
   const frame = useVisualMeta(visual);
-  const { sid, title, typeScale } = frame;
+  const { sid, title, typeScale, width, height } = frame;
 
-  const valueRole = getRole(visual, ['value', 'y_axis', 'y', 'x_axis']);
-  const values = roleColumn(valueRole).filter((cell): cell is number => typeof cell === 'number' && Number.isFinite(cell));
-
-  if (values.length === 0) {
-    return <EmptyVisual className="dv-histogram" reason="no data" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
+  const ready = readBins(visual);
+  const valueRole = ready?.start ?? getRole(visual, ['value', 'y_axis', 'y', 'x_axis']);
+  const values = ready ? [] : roleColumn(valueRole).filter(isNumber);
+  if (!ready && values.length === 0) {
+    return <EmptyVisual className="dv-histogram" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
-  const format = visual.format_string;
-  const bins = buildBins(values);
-  const binValueWidth = bins.length > 1 && bins[1] ? bins[1].to - bins[1].from : (bins[0]?.to ?? 1) - (bins[0]?.from ?? 0);
+  const { bins, step } = ready ?? buildBins(values);
   const valueRef = valueRole?.ref ?? '';
-  const max = niceMax(Math.max(...bins.map((bin) => bin.count)));
-  const left = Math.max(38, Math.max(...bins.map((bin) => String(bin.count).length), 2) * 6.2 + 16);
-  const right = 14;
+  const format = ready ? visual.role_formats?.[valueRef] : roleFormat(visual, valueRef);
+  const countRef = ready?.count.ref ?? '';
+  const countFormat = ready ? roleFormat(visual, countRef) : undefined;
+  const countText = (value: number) => (ready ? formatDetail(value, countRef, countFormat) : formatScalar(value));
+  const edge = (value: number) => {
+    const tidy = Number(value.toPrecision(12));
+    return format ? formatScalar(tidy, valueRef, format) : formatScalar(Math.round(tidy * 100) / 100, valueRef);
+  };
+  const total = bins.reduce((sum, bin) => sum + bin.count, 0);
+  const first = bins[0].from;
+  const span = (bins.at(-1)?.from ?? first) + step - first;
+  const max = niceMax(maxOf(bins.map((bin) => bin.count), 0));
+  const fontSize = Math.max(7, 10 * typeScale);
   const top = 14;
-  const bottom = 34;
-  const innerWidth = frame.width - left - right;
-  const innerHeight = frame.height - top - bottom;
-  const binWidth = innerWidth / bins.length;
-  const baseline = frame.height - bottom;
-  const yAt = (count: number) => baseline - (count / max) * innerHeight;
-  const tickCount = Math.max(2, Math.min(6, Math.floor(innerHeight / 26)));
-  const ticks = Array.from({ length: tickCount }, (_, i) => (max * i) / (tickCount - 1));
-  const labelStride = Math.max(1, Math.ceil(bins.length / Math.floor(innerWidth / 64)));
+  const right = 18;
+  const baseline = height - fontSize - 14;
+  const tickCount = Math.max(2, Math.min(6, Math.floor((baseline - top) / 26)));
+  const ticks = Array.from({ length: tickCount }, (_, index) => (max * index) / (tickCount - 1));
+  const tickText = (tick: number) => (ready ? formatAxis(tick, countRef, countFormat) : formatScalar(tick));
+  const left = Math.max(38, maxOf(ticks.map((tick) => tickText(tick).length)) * 6.2 + 16);
+  const innerWidth = width - left - right;
+  const xAt = (value: number) => left + ((value - first) / span) * innerWidth;
+  const yAt = (count: number) => baseline - (Math.max(0, count) / max) * (baseline - top);
+  const slots = Math.round(span / step);
+  const labelStride = Math.max(1, Math.ceil(slots / Math.max(1, Math.floor(innerWidth / 58))));
+  const marks = Array.from({ length: Math.floor(slots / labelStride) + 1 }, (_, index) => first + index * labelStride * step);
+  const selection = markSelection(props);
 
   return (
     <ChartFrame
       className="dv-histogram"
-      desc={`histogram of ${valueRef}: ${values.length} values in ${bins.length} bins of width ${formatScalar(binValueWidth, valueRef, format)}, range ${formatScalar(Math.min(...values), valueRef, format)} to ${formatScalar(Math.max(...values), valueRef, format)}.`}
-      height={frame.height}
+      desc={chartSummary(tr('histograma', 'histogram'), valueRef, ready ? bins.length : values.length, ready ? `${edge(first)} – ${edge(first + span)}` : `${formatScalar(minOf(values), valueRef, format)} – ${formatScalar(maxOf(values), valueRef, format)}`)}
+      height={height}
       ref={frame.ref}
-      sectionProps={{ 'data-bin-count': bins.length }}
+      sectionProps={{ 'data-bin-count': bins.length, 'data-bin-total': total }}
       sid={sid}
       title={title}
       typeScale={typeScale}
-      width={frame.width}
+      width={width}
     >
-      {ticks.map((tick) => {
-        const y = yAt(tick);
-        return (
-          <g key={tick}>
-            <line x1={left} y1={y} x2={frame.width - right} y2={y} stroke={GRID_COLOR} strokeDasharray={tick === 0 ? undefined : '3 3'} />
-            <text x={left - 6} y={y + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={Math.max(7, 10 * typeScale)}>
-              {formatScalar(tick)}
-            </text>
-          </g>
-        );
-      })}
+      <PlotAxes bottom={baseline} fontSize={fontSize} left={left} right={width - right} top={top} y={{ at: yAt, format: tickText, ticks }} />
       {bins.map((bin, index) => {
-        const x = left + index * binWidth;
-        const barHeight = baseline - yAt(bin.count);
+        const x = xAt(bin.from);
+        const range = `${edge(bin.from)} – ${edge(bin.from + step)}`;
         return (
-          <g key={`${bin.from}-${index}`}>
-            <rect
-              className="dv-histogram-bin"
-              data-histogram-bin={index}
-              fill={ACCENT_COLOR}
-              height={Math.max(bin.count > 0 ? 1 : 0, barHeight)}
-              rx="1.5"
-              width={Math.max(1, binWidth - 2)}
-              x={x + 1}
-              y={yAt(bin.count)}
-            >
-              <title>{`${formatScalar(format ? bin.from : Math.round(bin.from * 100) / 100, valueRef, format)} – ${formatScalar(format ? bin.to : Math.round(bin.to * 100) / 100, valueRef, format)}: ${bin.count} valores`}</title>
-            </rect>
-            {index % labelStride === 0 && (
-              <text
-                fill={AXIS_TEXT}
-                fontSize={Math.max(7, 9.5 * typeScale)}
-                textAnchor="middle"
-                x={x + binWidth / 2}
-                y={baseline + 14}
-              >
-                {formatAxis(bin.from, valueRef, format)}
-              </text>
-            )}
-          </g>
+          <rect
+            className="dv-histogram-bin"
+            data-histogram-bin={index}
+            data-histogram-count={bin.count}
+            fill={ACCENT_COLOR}
+            fillOpacity={selection.muted(bin.row) ? MUTED_OPACITY : undefined}
+            height={Math.max(bin.count > 0 ? 1 : 0, baseline - yAt(bin.count))}
+            key={bin.from}
+            width={Math.max(1, xAt(bin.from + step) - x - 1)}
+            x={x + 0.5}
+            y={yAt(bin.count)}
+            {...selection.attrs(ready?.start, bin.row, range)}
+          >
+            <title>{`${range}: ${countText(bin.count)} ${ready ? roleLabel(visual, countRef) : tr('valores', 'values')}`}</title>
+          </rect>
         );
       })}
-      <line x1={left} y1={baseline} x2={frame.width - right} y2={baseline} stroke="var(--dv-axis-line, #b9c2cb)" />
+      {marks.map((mark) => (
+        <text data-axis-label="true" fill={AXIS_TEXT} fontSize={fontSize} key={mark} textAnchor="middle" x={xAt(mark)} y={baseline + fontSize + 5}>
+          {formatAxis(Number(mark.toPrecision(format || Number.isInteger(step) ? 12 : 3)), valueRef, format)}
+        </text>
+      ))}
     </ChartFrame>
   );
 };
-

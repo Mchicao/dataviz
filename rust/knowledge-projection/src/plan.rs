@@ -10,12 +10,6 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-    Sqlite,
-    Postgres,
-}
-
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct PlannedAsset {
     pub schema_version: &'static str,
@@ -76,8 +70,6 @@ pub struct ProjectionResponse {
     pub metric_assets: Vec<PlannedAsset>,
     pub semantic_entities: Vec<PlannedSemanticEntity>,
     pub metric_entries: Vec<PlannedMetricEntry>,
-    pub formula_node_paths: Vec<String>,
-    pub dimension_node_paths: Vec<String>,
 }
 
 const REQUEST_KEYS: &[&str] = &[
@@ -160,6 +152,7 @@ const FILTER_KEYS: &[&str] = &[
     "description",
     "viewer_hidden",
     "viewer_locked",
+    "context",
 ];
 const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
 const EXPRESSION_KEYS: &[&str] = &[
@@ -309,9 +302,6 @@ const NAVIGATION_KEYS: &[&str] = &[
     "parameters",
 ];
 
-const OPAQUE_PREFIX: &str = "Opaque DAX calculated column; neutral execution unavailable.";
-const OPAQUE_MAX_SUFFIX_CHARS: usize = 4000 - 61;
-
 struct ResourceTracker {
     deadline: Instant,
     work_units: usize,
@@ -423,11 +413,7 @@ fn is_valid_origin(value: &str) -> bool {
 }
 
 fn is_valid_node_path(value: &str) -> bool {
-    let char_count = value.chars().count();
-    (1..=512).contains(&char_count)
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'[' | b']' | b'-')
-        })
+    (1..=512).contains(&value.chars().count()) && !value.chars().any(char::is_control)
 }
 
 fn is_valid_lowercase_uuid(value: &str) -> bool {
@@ -982,16 +968,12 @@ pub fn plan_projection_with_stats(
         ));
     }
 
-    let source_kind = match require_str(req, "source_kind", "invalid_source_kind")? {
-        "sqlite" => SourceKind::Sqlite,
-        "postgres" => SourceKind::Postgres,
-        _ => {
-            return Err(ProjectionError::unsupported(
-                "unsupported_source_kind",
-                "source_kind must be sqlite or postgres",
-            ));
-        }
-    };
+    if require_str(req, "source_kind", "invalid_source_kind")? != "postgres" {
+        return Err(ProjectionError::unsupported(
+            "unsupported_source_kind",
+            "source_kind must be postgres",
+        ));
+    }
 
     let tenant_id = require_str(req, "tenant_id", "invalid_tenant")?;
     if !is_valid_tenant(tenant_id) {
@@ -1119,58 +1101,36 @@ pub fn plan_projection_with_stats(
 
     validate_semantic_optional_collections(semantic_obj, budget.max_ast_depth, &mut tracker)?;
 
-    let (pres_opt, inter_opt) = match source_kind {
-        SourceKind::Sqlite => {
-            if canonical_version_id.is_some() {
-                return Err(ProjectionError::invalid(
-                    "invalid_version_id",
-                    "canonical_version_id is not supported for sqlite source",
-                ));
-            }
-            if req.get("presentation_ir").is_some_and(|v| !v.is_null())
-                || req.get("interaction_ir").is_some_and(|v| !v.is_null())
-            {
-                return Err(ProjectionError::invalid(
-                    "unexpected_ir",
-                    "presentation_ir and interaction_ir must be null for sqlite source",
-                ));
-            }
-            (None, None)
-        }
-        SourceKind::Postgres => {
-            let ver_id = canonical_version_id.ok_or_else(|| {
-                ProjectionError::invalid(
-                    "missing_version_id",
-                    "canonical_version_id is required for postgres source",
-                )
-            })?;
-            if ver_id.trim().is_empty() || ver_id.len() > 256 {
-                return Err(ProjectionError::invalid(
-                    "invalid_version_id",
-                    "canonical_version_id must be a bounded non-empty string",
-                ));
-            }
-            let pres_val = req.get("presentation_ir").ok_or_else(|| {
-                ProjectionError::invalid("missing_presentation", "presentation_ir is required")
-            })?;
-            let inter_val = req.get("interaction_ir").ok_or_else(|| {
-                ProjectionError::invalid("missing_interaction", "interaction_ir is required")
-            })?;
-            let pres_obj = require_object(pres_val, "invalid_presentation")?;
-            let inter_obj = require_object(inter_val, "invalid_interaction")?;
-            validate_presentation_ir(pres_obj, &mut tracker)?;
-            validate_interaction_ir(inter_obj, &mut tracker)?;
-            let pres_doc = require_str(pres_obj, "doc_id", "invalid_doc_id")?;
-            let inter_doc = require_str(inter_obj, "doc_id", "invalid_doc_id")?;
-            if pres_doc != inter_doc {
-                return Err(ProjectionError::rejected(
-                    "doc_id_mismatch",
-                    "canonical version presentation/interaction document identity mismatch",
-                ));
-            }
-            (Some(pres_val), Some(inter_val))
-        }
-    };
+    let ver_id = canonical_version_id.ok_or_else(|| {
+        ProjectionError::invalid(
+            "missing_version_id",
+            "canonical_version_id is required for postgres source",
+        )
+    })?;
+    if ver_id.trim().is_empty() || ver_id.len() > 256 {
+        return Err(ProjectionError::invalid(
+            "invalid_version_id",
+            "canonical_version_id must be a bounded non-empty string",
+        ));
+    }
+    let pres_val = req.get("presentation_ir").ok_or_else(|| {
+        ProjectionError::invalid("missing_presentation", "presentation_ir is required")
+    })?;
+    let inter_val = req.get("interaction_ir").ok_or_else(|| {
+        ProjectionError::invalid("missing_interaction", "interaction_ir is required")
+    })?;
+    let pres_obj = require_object(pres_val, "invalid_presentation")?;
+    let inter_obj = require_object(inter_val, "invalid_interaction")?;
+    validate_presentation_ir(pres_obj, &mut tracker)?;
+    validate_interaction_ir(inter_obj, &mut tracker)?;
+    let pres_doc = require_str(pres_obj, "doc_id", "invalid_doc_id")?;
+    let inter_doc = require_str(inter_obj, "doc_id", "invalid_doc_id")?;
+    if pres_doc != inter_doc {
+        return Err(ProjectionError::rejected(
+            "doc_id_mismatch",
+            "canonical version presentation/interaction document identity mismatch",
+        ));
+    }
 
     let num_assets = 1usize
         .saturating_add(entities.len())
@@ -1195,53 +1155,23 @@ pub fn plan_projection_with_stats(
         .saturating_add(total_fields.saturating_mul(48));
     tracker.reserve_memory(planned_heap_bytes)?;
 
-    let ir_checksum = match source_kind {
-        SourceKind::Sqlite => {
-            let computed = canonical_sha256_bounded(
-                semantic_val,
-                true,
-                tracker.deadline,
-                &mut tracker.work_units,
-                tracker.max_work_units,
-                tracker.max_memory_bytes,
-            )?;
-            if let Some(expected) = expected_ir_version
-                && expected != computed
-            {
-                return Err(ProjectionError::rejected(
-                    "checksum_mismatch",
-                    "ir_version does not match the canonical SemanticModel checksum",
-                ));
-            }
-            computed
-        }
-        SourceKind::Postgres => {
-            let pres_val = pres_opt.ok_or_else(|| {
-                ProjectionError::invalid("missing_presentation", "presentation_ir is required")
-            })?;
-            let inter_val = inter_opt.ok_or_else(|| {
-                ProjectionError::invalid("missing_interaction", "interaction_ir is required")
-            })?;
-            let computed = canonical_pg_three_ir_sha256(
-                semantic_val,
-                pres_val,
-                inter_val,
-                tracker.deadline,
-                &mut tracker.work_units,
-                tracker.max_work_units,
-                tracker.max_memory_bytes,
-            )?;
-            if let Some(expected) = expected_ir_version
-                && expected != computed
-            {
-                return Err(ProjectionError::rejected(
-                    "checksum_mismatch",
-                    "canonical version checksum does not match its durable three-IR content",
-                ));
-            }
-            computed
-        }
-    };
+    let ir_checksum = canonical_pg_three_ir_sha256(
+        semantic_val,
+        pres_val,
+        inter_val,
+        tracker.deadline,
+        &mut tracker.work_units,
+        tracker.max_work_units,
+        tracker.max_memory_bytes,
+    )?;
+    if let Some(expected) = expected_ir_version
+        && expected != ir_checksum
+    {
+        return Err(ProjectionError::rejected(
+            "checksum_mismatch",
+            "canonical version checksum does not match its durable three-IR content",
+        ));
+    }
 
     let ctx = ProjectionContext {
         tenant_id,
@@ -1252,12 +1182,7 @@ pub fn plan_projection_with_stats(
     let semantic_natural_key = format!("semantic:{ir_checksum}");
     let semantic_asset_id = match semantic_asset_id_override {
         Some(override_id) => override_id.to_owned(),
-        None => match source_kind {
-            SourceKind::Sqlite => {
-                stable_uuid(&[tenant_id, "semantic_model", &semantic_natural_key])
-            }
-            SourceKind::Postgres => stable_uuid(&[tenant_id, "semantic_model", &ir_checksum]),
-        },
+        None => stable_uuid(&[tenant_id, "semantic_model", &ir_checksum]),
     };
     let semantic_extra_bytes = model_name
         .len()
@@ -1277,8 +1202,6 @@ pub fn plan_projection_with_stats(
     let mut tables = Vec::with_capacity(entities.len());
     let mut columns = Vec::with_capacity(total_fields);
     let mut semantic_entities = Vec::with_capacity(num_semantic_entities);
-    let mut formula_node_paths = Vec::new();
-    let mut dimension_node_paths = Vec::new();
 
     for entity_val in entities {
         tracker.tick(1)?;
@@ -1371,39 +1294,17 @@ pub fn plan_projection_with_stats(
                 ));
             }
             let raw_desc = optional_description(field_obj, "description")?;
-            let expr_opt = match field_obj.get("expression") {
-                None | Some(Value::Null) => None,
-                Some(expr_val) => {
-                    validate_expression_ast(expr_val, budget.max_ast_depth, &mut tracker)?;
-                    Some(expr_val)
-                }
-            };
-            let is_opaque =
-                expr_opt.and_then(|v| v.get("kind")).and_then(Value::as_str) == Some("opaque");
-            let column_desc = match source_kind {
-                SourceKind::Sqlite if is_opaque => match raw_desc {
-                    Some(ref text) => {
-                        if text.chars().count() > OPAQUE_MAX_SUFFIX_CHARS {
-                            return Err(ProjectionError::rejected(
-                                "description_too_long",
-                                "description exceeds 4000 chars",
-                            ));
-                        }
-                        Some(format!("{OPAQUE_PREFIX} {text}"))
-                    }
-                    None => Some(OPAQUE_PREFIX.to_owned()),
-                },
-                _ => raw_desc,
-            };
-
+            if let Some(expr_val) = field_obj.get("expression").filter(|value| !value.is_null()) {
+                validate_expression_ast(expr_val, budget.max_ast_depth, &mut tracker)?;
+            }
             let field_key = format!("{semantic_asset_id}:{field_path}");
             let field_extra = field_key
                 .len()
                 .saturating_add(field_name.len())
                 .saturating_add(field_path.len().saturating_mul(2))
-                .saturating_add(column_desc.as_ref().map_or(0, String::len));
+                .saturating_add(raw_desc.as_ref().map_or(0, String::len));
             tracker.reserve_output(field_extra)?;
-            tracker.reserve_memory(column_desc.as_ref().map_or(0, String::len))?;
+            tracker.reserve_memory(raw_desc.as_ref().map_or(0, String::len))?;
 
             columns.push(build_asset(
                 &ctx,
@@ -1411,7 +1312,7 @@ pub fn plan_projection_with_stats(
                 "column",
                 field_key,
                 field_name.to_owned(),
-                column_desc,
+                raw_desc,
                 field_fp,
             ));
             semantic_entities.push(PlannedSemanticEntity {
@@ -1425,13 +1326,6 @@ pub fn plan_projection_with_stats(
                 created_at: observed_at.to_owned(),
                 created_by: created_by.to_owned(),
             });
-            if source_kind == SourceKind::Sqlite {
-                if expr_opt.is_none() {
-                    dimension_node_paths.push(field_path);
-                } else {
-                    formula_node_paths.push(format!("{field_path}/expression"));
-                }
-            }
         }
     }
 
@@ -1562,8 +1456,6 @@ pub fn plan_projection_with_stats(
         metric_assets,
         semantic_entities,
         metric_entries,
-        formula_node_paths,
-        dimension_node_paths,
     })
 }
 
@@ -1580,4 +1472,21 @@ pub fn plan_projection(
             work_units: 0,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_node_path;
+
+    #[test]
+    fn node_paths_accept_business_names_and_reject_control_characters() {
+        for name in ["Secretaría", "Create Date", "Token count", "Margin % (net)"] {
+            assert!(is_valid_node_path(&format!("entities/Sales/fields/{name}")));
+        }
+        for path in ["", "metrics/a\0b", "metrics/a\u{1b}b", "metrics/a\nb"] {
+            assert!(!is_valid_node_path(path));
+        }
+        assert!(is_valid_node_path(&"é".repeat(512)));
+        assert!(!is_valid_node_path(&"é".repeat(513)));
+    }
 }

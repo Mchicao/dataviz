@@ -1,0 +1,93 @@
+namespace dv.dataviz_server
+
+priv fn semantic_type(kind: dv.service_sources.PhysicalType) -> str fails { dv.service_core.ServiceError } {
+    match kind {
+        .String => "string",
+        .Int64 => "integer",
+        .Decimal => "decimal",
+        .Boolean => "boolean",
+        .Date => "date",
+        .Timestamp => "datetime",
+        .Float64 => fail dv.service_core.ServiceError.bad_request("Unsupported physical type 'float64' for managed semantic entity."),
+    }
+}
+
+priv fn parsed_model(semantic: std.json.Value) -> dv.semantic_authoring.SemanticModel fails { dv.service_core.ServiceError } {
+    dv.semantic_authoring.SemanticModel.parse(semantic) catch { problem => fail dv.service_core.ServiceError.bad_request(problem.message) }
+}
+
+priv fn model_entities(semantic: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let names: Vec<str> = []
+    for entity in parsed_model(semantic)?.section(.Entity) {
+        if field(entity, "name").as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn retyped_field(entry: std.json.Value, schema: Vec<dv.service_sources.PhysicalField>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let column = text(entry, "source_column")
+    if column.is_empty() { column = field(entry, "name").as_str().clone() ?? return entry.clone() }
+    for typed in schema {
+        if typed.name == column {
+            let changed = dv.semantic_authoring.with_member(entry, "data_type", dv.service_http.string(semantic_type(typed.physical_type)?))
+            return dv.semantic_authoring.with_member(changed, "nullable", .Bool { value: typed.nullable })
+        }
+    }
+    entry.clone()
+}
+
+priv fn retyped_model(semantic: std.json.Value, datasource: str, schema: Vec<dv.service_sources.PhysicalField>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let entities: Vec<std.json.Value> = []
+    for entity in items(semantic, "entities") {
+        if field(entity, "name").as_str() != .Some(datasource.clone()) || !field(entity, "fields").is_array() {
+            entities.push(entity.clone())
+            continue
+        }
+        let fields: Vec<std.json.Value> = []
+        for entry in items(entity, "fields") { fields.push(retyped_field(entry, schema)?) }
+        entities.push(dv.semantic_authoring.with_member(entity, "fields", dv.service_http.list_value(fields)))
+    }
+    dv.semantic_authoring.with_member(semantic, "entities", dv.service_http.list_value(entities))
+}
+
+priv fn extended_model(semantic: std.json.Value, datasource: str, schema: Vec<dv.service_sources.PhysicalField>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let fields: Vec<std.json.Value> = []
+    for added in schema {
+        fields.push(record_of([
+            ("name", dv.service_http.string(added.name)), ("data_type", dv.service_http.string(semantic_type(added.physical_type)?)),
+            ("nullable", .Bool { value: added.nullable }), ("source_column", dv.service_http.string(added.name)),
+        ]).finish())
+    }
+    let operation = dv.semantic_authoring.Operation {
+        kind: .Add, target: .Entity, name: datasource.clone(),
+        payload: .Some(record_of([("name", dv.service_http.string(datasource)), ("fields", dv.service_http.list_value(fields))]).finish()),
+    }
+    let base = parsed_model(semantic)?
+    let updated = dv.semantic_authoring.materialize(base, [operation], dv.semantic_authoring.DEFAULT_BUDGET) catch { problem => fail dv.service_core.ServiceError.bad_request(problem.message) }
+    updated.to_value()
+}
+
+priv fn derived_version(documents: dv.service_sources.VersionDocuments, updated: std.json.Value) -> dv.service_sources.DerivedVersionPayload fails { dv.service_core.ServiceError } {
+    let presentation = documents.presentation_ir
+    let interaction = documents.interaction_ir
+    let snapshot = dv.store_authoring.canonical_ir_snapshot(.Some(updated.clone()), .Some(presentation.clone()), .Some(interaction.clone()))?
+    let base = dv.store_authoring.canonical_ir_snapshot(.Some(documents.semantic_model.clone()), .Some(presentation.clone()), .Some(interaction.clone()))?
+    let render_plan = dv.store_authoring.recompile_render_plan(base.ir, documents.render_plan, snapshot.ir)?
+    dv.service_sources.DerivedVersionPayload {
+        semantic_model: snapshot.ir.semantic.to_value(), presentation_ir: snapshot.ir.presentation.clone(), interaction_ir: snapshot.ir.interaction.clone(),
+        render_plan, checksum: snapshot.checksum.clone(),
+    }
+}
+
+pub layer VersionRuntime.Canonical: dv.service_sources.VersionRuntimeAdapter {
+    fn publication_version_checksum(semantic_model: std.json.Value, presentation_ir: std.json.Value, interaction_ir: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+        dv.service_insight.publication_version_checksum(semantic_model, presentation_ir, interaction_ir)?
+    }
+    fn entity_names(semantic_model: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } { model_entities(semantic_model)? }
+    fn put_entity_and_plan(documents: dv.service_sources.VersionDocuments, datasource: str, schema: Vec<dv.service_sources.PhysicalField>) -> dv.service_sources.DerivedVersionPayload
+        fails { dv.service_core.ServiceError } {
+        let known = model_entities(documents.semantic_model)?.contains(datasource)
+        let updated = if known { retyped_model(documents.semantic_model, datasource, schema)? } else { extended_model(documents.semantic_model, datasource, schema)? }
+        derived_version(documents, updated)?
+    }
+}

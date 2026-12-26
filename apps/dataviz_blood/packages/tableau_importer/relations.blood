@@ -1,0 +1,224 @@
+namespace dv.tableau_importer
+
+priv const PACKAGED_SUFFIXES: [str; 4] = ["csv", "hyper", "xls", "xlsx"]
+
+priv struct Join {
+    spec: std.json.Value
+    leaves: u64
+}
+
+priv fn is_relation(d: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    let name = d.name(node)
+    name == "relation" || name.ends_with("...relation")
+}
+
+priv fn packaged_path(raw: str) -> Option<str> {
+    let value = dv.tableau_parser.trim(raw.replace("\\", "/"))
+    if value.is_empty() || value.starts_with("/") { return .None }
+    if value.len() > 2 && value.byte(1) == ':' && value.byte(2) == '/' && std.text.is_ascii_alpha(value.byte(0)) { return .None }
+    let name = ""
+    for part in value.split("/") {
+        if part == ".." { return .None }
+        if !part.is_empty() && part != "." { name = part.clone() }
+    }
+    let .Some(dot) = last(name, ".") else { return .None }
+    if dot == 0 || !listed(PACKAGED_SUFFIXES, dv.pycompat.lower(name[dot + 1..].clone())) { return .None }
+    .Some(value)
+}
+
+priv fn packaged(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Vec<str> fails { Rejected } {
+    let out: Vec<str> = []
+    for found in walk(d, mut s, node)? {
+        if !d.has_local_name(found, "connection") { continue }
+        if packaged_path(attribute(d, found, "dbname")) is .Some(path) { out.push(path) }
+        if packaged_path(attribute(d, found, "filename")) is .Some(path) { out.push(path) }
+    }
+    unique(out)
+}
+
+priv fn mapped_columns(d: dv.tableau_parser.xml.Document, connection: u64) -> Attributes fails { Rejected } {
+    let out = attributes()
+    for cols in elements(d, connection, "cols") {
+        for mapping in elements(d, cols, "map") {
+            let key = attribute(d, mapping, "key")
+            let value = attribute(d, mapping, "value")
+            if key.is_empty() || value.is_empty() { continue }
+            let logical = dv.pycompat.strip_brackets(key)
+            if string_at(out, logical) is .Some(old) && old != value { fail rejected("conflicting_bindings") }
+            put(mut out, logical, text_json(value))
+        }
+    }
+    out
+}
+
+priv fn is_hyper(file: str) -> bool { dv.pycompat.lower(file).ends_with(".hyper") }
+
+priv fn extract_files(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, files: Vec<str>) -> Vec<str> fails { Rejected } {
+    let count: u64 = 0
+    for file in files { if is_hyper(file) { count += 1 } }
+    if count < 2 { return [] }
+    let origins: Vec<u64> = []
+    for extract in elements(d, node, "extract") { if says(d, extract, "enabled", "true") { origins.push(extract) } }
+    if origins.is_empty() { origins = elements(d, node, "connection") }
+    let out: Vec<str> = []
+    for origin in origins {
+        for file in packaged(d, mut s, origin)? { if is_hyper(file) { out.push(file.clone()) } }
+    }
+    unique(out)
+}
+
+priv fn is_collection(d: dv.tableau_parser.xml.Document, connection: u64) -> bool {
+    for node in d.child_elements(connection) {
+        if !is_relation(d, node) || attribute(d, node, "type") != "collection" { continue }
+        let tables: u64 = 0
+        for table in d.child_elements(node) { if is_relation(d, table) { tables += 1 } }
+        if tables > 1 { return true }
+    }
+    false
+}
+
+priv fn recorded_columns(d: dv.tableau_parser.xml.Document, connection: u64) -> Attributes {
+    let out = attributes()
+    if !is_collection(d, connection) { return out }
+    for records in elements(d, connection, "metadata-records") {
+        for record in elements(d, records, "metadata-record") {
+            if attribute(d, record, "class") != "column" { continue }
+            let logical = dv.pycompat.strip_brackets(dv.tableau_parser.trim(direct_text(d, record, "local-name")))
+            let table = dv.tableau_parser.trim(direct_text(d, record, "parent-name"))
+            let column = dv.tableau_parser.trim(direct_text(d, record, "remote-name"))
+            if logical.is_empty() || !table.starts_with("[") || column.is_empty() { continue }
+            let source = "$table.[${column.replace("]", "]]")}]"
+            if string_at(out, logical) is .Some(old) && old != source { return attributes() }
+            put(mut out, logical, text_json(source))
+        }
+    }
+    out
+}
+
+priv fn bindings(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Attributes fails { Rejected } {
+    let out = attributes()
+    for extract in elements(d, node, "extract") {
+        for connection in elements(d, extract, "connection") {
+            let columns = mapped_columns(d, connection)?
+            if columns.keys.len() == 0 { columns = recorded_columns(d, connection) }
+            if columns.keys.len() == 0 { continue }
+            let found = object(move columns)
+            let encoded = found.encode()
+            for member in packaged(d, mut s, connection)? {
+                if position(out, member) is .Some(at) && !dv.json.same(out.values[at], found) { fail rejected("conflicting_bindings") }
+                charge(mut s, encoded.len())?
+                put(mut out, member, found.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn root_relations(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Vec<u64> fails { Rejected } {
+    let out: Vec<u64> = []
+    let at = node + 1
+    let end = d.subtree_end(node)
+    while at < end {
+        if !d.is_element(at) {
+            at += 1
+            continue
+        }
+        visit(mut s)?
+        if is_relation(d, at) {
+            out.push(at)
+            at = d.subtree_end(at)
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn operand(d: dv.tableau_parser.xml.Document, node: u64) -> Option<Reference> {
+    let text = attribute(d, node, "op")
+    let .Some(found) = qualified(text) else { return .None }
+    if found.start == 0 && found.end == text.len() { .Some(found) } else { .None }
+}
+
+priv fn table_name(d: dv.tableau_parser.xml.Document, node: u64) -> Option<Join> {
+    let name = dv.pycompat.strip_brackets(first(d, node, ["name", "table"], ""))
+    if name.is_empty() { return .None }
+    let spec = attributes()
+    put(mut spec, "kind", text_json("table"))
+    put(mut spec, "name", text_json(name))
+    .Some(Join { spec: object(move spec), leaves: 1 })
+}
+
+priv fn relation_spec(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Option<Join> fails { Rejected } {
+    if !is_relation(d, node) { return .None }
+    charge(mut s, 128)?
+    let kind = attribute(d, node, "type")
+    if kind == "table" { return table_name(d, node) }
+    if !kind.is_empty() && kind != "join" { return .None }
+    let relations = d.child_elements(node)
+    relations.retain { x => is_relation(d, x) }
+    if relations.len() != 2 { return .None }
+    let clauses = elements(d, node, "clause")
+    if clauses.is_empty() { return .None }
+    let expressions = d.child_elements(clauses[0])
+    if expressions.is_empty() { return .None }
+    if !d.has_local_name(expressions[0], "expression") || attribute(d, expressions[0], "op") != "=" { return .None }
+    let operands = d.child_elements(expressions[0])
+    if operands.len() != 2 { return .None }
+    for side in operands {
+        if !d.has_local_name(side, "expression") || d.has_child_elements(side) { return .None }
+    }
+    let .Some(left_ref) = operand(d, operands[0]) else { return .None }
+    let .Some(right_ref) = operand(d, operands[1]) else { return .None }
+    let left_spec = relation_spec(d, mut s, relations[0])?
+    let right_spec = relation_spec(d, mut s, relations[1])?
+    let .Some(left) = left_spec else { return .None }
+    let .Some(right) = right_spec else { return .None }
+    let spec = attributes()
+    put(mut spec, "kind", text_json("join"))
+    put(mut spec, "join", text_json(dv.pycompat.lower(attribute_or(d, node, "join", "inner"))))
+    put(mut spec, "left", left.spec.clone())
+    put(mut spec, "right", right.spec.clone())
+    put(mut spec, "left_table", text_json(left_ref.owner ?? ""))
+    put(mut spec, "left_field", text_json(left_ref.name))
+    put(mut spec, "right_table", text_json(right_ref.owner ?? ""))
+    put(mut spec, "right_field", text_json(right_ref.name))
+    .Some(Join { spec: object(move spec), leaves: left.leaves + right.leaves })
+}
+
+priv fn federation(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Option<std.json.Value> fails { Rejected } {
+    let roots = root_relations(d, mut s, node)?
+    if roots.is_empty() { return .None }
+    let best: Option<Join> = .None
+    for root in roots {
+        let .Some(found) = relation_spec(d, mut s, root)? else { continue }
+        let known: u64 = if best is .Some(kept) { kept.leaves } else { 0 }
+        if found.leaves > known { best = .Some(move found) }
+    }
+    if best is .Some(found) { return .Some(found.spec.clone()) }
+    let out = attributes()
+    put(mut out, "kind", text_json("unsupported"))
+    .Some(object(move out))
+}
+
+priv fn nested_index(parent: str, position: u64) -> str {
+    let padded = if position < 10 { "0$position" } else { "$position" }
+    let index = std.num.parse_u64(parent) catch { _ => return "$parent$padded" }
+    if index > (std.u64.MAX - position) / 100 { "$parent$padded" } else { "${index * 100 + position}" }
+}
+
+priv fn relation(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, source: str, index: str) -> Node fails { Rejected } {
+    known_structure(d, mut s, node, RELATION_TAGS, NO_TAGS)?
+    let name = first(d, node, ["name", "table"], "rel_$index")
+    let children: Vec<Node> = []
+    for next in d.child_elements(node) {
+        if !d.has_local_name(next, "relation") && !d.has_local_name(next, "connection") { continue }
+        let at = nested_index(index, children.len() + 1)
+        children.push(relation(d, mut s, next, source, at)?)
+    }
+    let attrs = read_attributes(d, mut s, node)?
+    let text = trimmed_text(d, node)
+    if !text.is_empty() { put(mut attrs, "text", text_json(text)) }
+    let path: Vec<str> = ["datasource", source.clone(), "relation", name.clone(), index.clone()]
+    new_node(mut s, path, "relationship", "relation", name, move attrs, .Null, move children)?
+}

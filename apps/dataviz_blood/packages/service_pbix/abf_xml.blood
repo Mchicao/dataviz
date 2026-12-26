@@ -1,0 +1,135 @@
+namespace dv.service_pbix
+
+priv const MAX_XML_NODES: u64 = 200000
+priv const MAX_XML_DEPTH: u64 = 64
+
+pub struct XmlElement {
+    tag: str
+    text: str
+    children: Vec<XmlElement>
+}
+
+pub fn XmlElement.child_text(element: XmlElement, name: str) -> Option<str> {
+    for child in element.children {
+        if child.tag == name { return .Some(child.text.clone()) }
+    }
+    .None
+}
+
+pub fn XmlElement.number(element: XmlElement, name: str) -> u64 fails { PbixModelError } {
+    let text = element.child_text(name) ?? fail invalid("abf_xml_field")
+    parse_unsigned(trim_white(text), 10, std.u64.MAX) ?? fail invalid("abf_xml_field")
+}
+
+priv fn entity_char(entity: str) -> std.text.Char fails { PbixModelError } {
+    match entity {
+        "lt" => return std.text.Char('<')
+        "gt" => return std.text.Char('>')
+        "amp" => return std.text.Char('&')
+        "apos" => return std.text.Char('\'')
+        "quot" => return std.text.Char('"')
+        _ => {}
+    }
+    let code: Option<u64> = if entity.starts_with("#x") || entity.starts_with("#X") {
+        parse_unsigned(entity[2..], 16, 0xffffffff)
+    } else if entity.starts_with("#") {
+        parse_unsigned(entity[1..], 10, 0xffffffff)
+    } else {
+        .None
+    }
+    let value = code ?? fail invalid("abf_xml_entity")
+    std.text.Char.check(value.to_u32()) ?? fail invalid("abf_xml_entity")
+}
+
+priv fn unescape_into(raw: str, mut out: str) fails { PbixModelError } {
+    let at: u64 = 0
+    while at < raw.len() {
+        let amp = std.text.find_from(raw, "&", at) ?? raw.len()
+        out.push(raw[at..amp])
+        if amp == raw.len() { return }
+        let semi = std.text.find_from(raw, ";", amp + 1) ?? fail invalid("abf_xml_entity")
+        out.push_char(entity_char(raw[amp + 1..semi])?)
+        at = semi + 1
+    }
+}
+
+priv fn close_element(mut stack: Vec<XmlElement>, mut root: Option<XmlElement>, move element: XmlElement) {
+    if stack.is_empty() {
+        root = .Some(element)
+    } else {
+        let top = stack.len() - 1
+        stack[top].children.push(element)
+    }
+}
+
+priv fn xml_position(input: str, needle: str, from: u64) -> u64 fails { PbixModelError } {
+    std.text.find_from(input, needle, from) ?? fail invalid("abf_xml_malformed")
+}
+
+priv fn element_name(header: str) -> str fails { PbixModelError } {
+    let end: u64 = 0
+    while end < header.len() {
+        let b = header.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c { break }
+        end += 1
+    }
+    if end == 0 { fail invalid("abf_xml_malformed") }
+    header[0..end].clone()
+}
+
+priv fn parse_abf_xml(input: str) -> XmlElement fails { PbixModelError } {
+    let at: u64 = 0
+    let nodes: u64 = 0
+    let stack: Vec<XmlElement> = []
+    let root: Option<XmlElement> = .None
+    while at < input.len() {
+        let open = std.text.find_from(input, "<", at) ?? input.len()
+        if open == input.len() { break }
+        if open > at && !stack.is_empty() {
+            let top = stack.len() - 1
+            unescape_into(input[at..open], mut stack[top].text)?
+        }
+        let rest: view str = input[open..]
+        if rest.starts_with("<?") {
+            at = xml_position(input, "?>", open)? + 2
+            continue
+        }
+        if rest.starts_with("<!--") {
+            at = xml_position(input, "-->", open)? + 3
+            continue
+        }
+        if rest.starts_with("<!") { fail invalid("abf_xml_doctype") }
+        let end = xml_position(input, ">", open)?
+        at = end + 1
+        if rest.starts_with("</") {
+            let element = stack.pop() catch { _ => fail invalid("abf_xml_malformed") }
+            if element.tag != trim_white(input[open + 2..end]) { fail invalid("abf_xml_mismatch") }
+            close_element(mut stack, mut root, move element)
+            continue
+        }
+        let inner = trim_white(input[open + 1..end])
+        let closed = inner.ends_with("/")
+        let header = if closed { trim_white(inner[0..inner.len() - 1]) } else { inner.clone() }
+        let element = XmlElement { tag: element_name(header)?, text: "", children: [] }
+        nodes += 1
+        if nodes > MAX_XML_NODES || stack.len() >= MAX_XML_DEPTH { fail PbixModelError.budget("output_limit") }
+        if closed { close_element(mut stack, mut root, move element) } else { stack.push(element) }
+    }
+    if !stack.is_empty() { fail invalid("abf_xml_malformed") }
+    match root {
+        .Some(element) => element
+        .None => fail invalid("abf_xml_empty")
+    }
+}
+
+priv fn decode_abf_xml(bytes: [u8]) -> str fails { PbixModelError } {
+    if bytes.len < 2 { fail invalid("abf_xml_encoding") }
+    let little = bytes[0] == 0xff && bytes[1] == 0xfe
+    let big = bytes[0] == 0xfe && bytes[1] == 0xff
+    let body = if little || big { bytes[2..] } else { bytes }
+    if body.len % 2 != 0 { fail invalid("abf_xml_encoding") }
+    let text = utf16_strict(body, big, "abf_xml_encoding")?
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 0 { end -= 1 }
+    text[0..end].clone()
+}

@@ -1,0 +1,412 @@
+namespace dv.service_migration
+
+priv const RUNTIME_VERSION: str = "2.0.0"
+priv const PBIX_MODEL_PROTOCOL: str = "dataviz.pbix-model.v4"
+priv const EMBEDDED_M_PROTOCOL: str = "dataviz.embedded-m.v1"
+priv const OPAQUE_DAX: str = "opaque_dax_execution_unavailable"
+priv const QUERY_UNAVAILABLE: str = "executable_query_unavailable"
+priv const QUERY_FAILED: str = "query_execution_unavailable"
+priv const EXTERNAL_SOURCE: str = "external_datasource_requires_connector"
+priv const SLOW_QUERY_NS: u64 = 5000000000
+
+pub struct RuntimeOutcome {
+    pub render_plan: std.json.Value
+    pub results: std.json.Value
+}
+
+pub struct ServedRuntime {
+    pub results: std.json.Value
+    pub serving: std.json.Value
+}
+
+priv fn data_unavailable(reason: str) -> std.json.Value {
+    let out = Members.new()
+    out.push("status", json_text("data_unavailable"))
+    out.push("reason", json_text(reason))
+    out.finish()
+}
+
+priv fn requiring_dax(state: std.json.Value) -> std.json.Value { with_member(state, "required_capabilities", json_texts(["dax_execution"])) }
+
+priv fn with_diagnostics(results: std.json.Value, warnings: Vec<std.json.Value>) -> std.json.Value {
+    if warnings.is_empty() { return results.clone() }
+    let diagnostics = items_of(results, "diagnostics")
+    for found in warnings { diagnostics.push(found.clone()) }
+    with_member(results, "diagnostics", json_list(move diagnostics))
+}
+
+priv fn with_row_limits(results: std.json.Value, visuals: Vec<std.json.Value>) -> std.json.Value {
+    if visuals.is_empty() { return results.clone() }
+    let notice = warning("VISUAL_ROWS_LIMITED", "${visuals.len()} visuals return more rows than one query may load, so they show the first ones.")
+    with_diagnostics(with_member(results, "row_limited", json_list(visuals.clone())), [notice])
+}
+
+priv fn opaque_dax_diagnostic() -> std.json.Value {
+    warning(
+        "OPAQUE_DAX_EXECUTION_UNAVAILABLE",
+        "One or more visuals require opaque DAX execution; the neutral runtime will not evaluate it without an authorized DAX execution capability.",
+    )
+}
+
+priv fn runtime_document(move visuals: std.json.Value, move forecasts: std.json.Value, move diagnostics: Vec<std.json.Value>) -> std.json.Value {
+    let out = Members.new()
+    out.push("schema_version", json_text(RUNTIME_VERSION))
+    out.push("visuals", move visuals)
+    out.push("forecast_models", move forecasts)
+    out.push("diagnostics", json_list(move diagnostics))
+    out.finish()
+}
+
+priv fn opaque_metrics(model: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for metric in items_of(model, "metrics") {
+        if text_of(member(metric, "expression"), "kind") == "opaque" { let _ = out.insert(text_of(metric, "name")) }
+    }
+    out
+}
+
+priv fn role_measures(visual: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    if member(visual, "data_roles") is .Object { keys: _, values } {
+        for i in 0..values.len() {
+            let reference = values.get(i).as_str() ?? continue
+            if reference.starts_with("measure:") { let _ = out.insert(reference[8..].clone()) }
+        }
+    }
+    out
+}
+
+priv fn query_measures(visual: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    let pending: Vec<std.json.Value> = []
+    for selected in items_of(member(visual, "query"), "select") { pending.push(member(selected, "expression")) }
+    while pending.try_pop() is .Some(expression) {
+        if text_of(expression, "kind") == "measure_ref" { let _ = out.insert(text_of(expression, "name")) }
+        for child in items_of(expression, "children") { pending.push(child.clone()) }
+    }
+    out
+}
+
+priv fn overlaps(left: std.BTreeSet<str>, right: std.BTreeSet<str>) -> bool {
+    for name in left.to_vec_cloned() {
+        if right.contains(name) { return true }
+    }
+    false
+}
+
+pub fn layout_only_runtime(plan: std.json.Value) -> ServedRuntime fails { dv.service_core.ServiceError } {
+    let declared = items_of(plan, "visuals")
+    let names = std.BTreeSet.new<str>()
+    let visuals = Members.new()
+    let unavailable: u64 = 0
+    for visual in declared {
+        let name = text_of(visual, "name")
+        let _ = names.insert(name.clone())
+        if text_of(visual, "kind") == "image" {
+            visuals.push(name, empty_object())
+        } else {
+            unavailable += 1
+            visuals.push(name, data_unavailable("data_model_absent"))
+        }
+    }
+    if declared.is_empty() || names.len() != declared.len() {
+        fail invalid_migration_input("The PBIX report has missing or ambiguous visual identities.")
+    }
+    let counts = Members.new()
+    counts.push("total", json_count(declared.len()))
+    counts.push("data_unavailable", json_count(unavailable))
+    let serving = Members.new()
+    serving.push("mode", json_text("layout_only"))
+    serving.push("extractor", json_text("rust_pbix_layout"))
+    serving.push("data_model_member_present", json_flag(false))
+    serving.push("materialized_datasources", empty_list())
+    serving.push("cache", json_text("idempotency_result"))
+    serving.push("visuals", counts.finish())
+    let diagnostics: Vec<std.json.Value> = [
+        warning("PBIX_LAYOUT_ONLY", "Only report layout was imported. Data, calculations and model security were not imported."),
+    ]
+    ServedRuntime { results: runtime_document(visuals.finish(), empty_object(), move diagnostics), serving: serving.finish() }
+}
+
+pub fn unmaterialized_runtime(plan: std.json.Value, model: std.json.Value, decoder_missing: bool) -> std.json.Value {
+    let opaque = opaque_metrics(model)
+    let reason = if decoder_missing { "decoder_not_configured" } else { EXTERNAL_SOURCE }
+    let requires_dax = false
+    let visuals = Members.new()
+    for visual in items_of(plan, "visuals") {
+        let state = empty_object()
+        if text_of(visual, "kind") != "image" {
+            state = data_unavailable(reason)
+            if overlaps(role_measures(visual), opaque) || overlaps(query_measures(visual), opaque) {
+                state = requiring_dax(state)
+                requires_dax = true
+            }
+        }
+        set_entry(mut visuals, text_of(visual, "name"), move state)
+    }
+    let diagnostics: Vec<std.json.Value> = []
+    if decoder_missing {
+        diagnostics.push(warning("DECODER_NOT_CONFIGURED", "Power BI partitions were not evaluated because the embedded M decoder is not configured."))
+    } else {
+        diagnostics.push(warning("EXTERNAL_DATA_REQUIRED", "Power BI model metadata imported; runtime data requires a configured connector."))
+    }
+    if requires_dax { diagnostics.push(opaque_dax_diagnostic()) }
+    runtime_document(visuals.finish(), empty_object(), move diagnostics)
+}
+
+priv fn visual_names(plan: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    for visual in items_of(plan, "visuals") { names.push(text_of(visual, "name")) }
+    names.sort_by { a, b => a.cmp(b) }
+    names
+}
+
+priv fn unbound_visuals(presentation: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for visual in all_visuals(presentation) {
+        let properties = member(visual, "properties")
+        if items_of(visual, "bindings").is_empty() && has_member(properties, "query_unavailable_reason") && text_of(properties, "pbir_visual_type") != "qnaVisual" {
+            let _ = out.insert(text_of(visual, "visual_id"))
+        }
+    }
+    out
+}
+
+priv fn has_relative_dates(query: std.json.Value) -> bool {
+    for key in ["filters", "selections"] {
+        for condition in items_of(query, key) {
+            if text_of(condition, "op") == "relative_date" { return true }
+        }
+    }
+    false
+}
+
+priv fn executable_plan(compilation: PowerBiCompilation) -> Option<std.json.Value> needs { std.Log } fails { dv.service_core.ServiceError } {
+    match (try derive_render_plan(compilation.semantic_model, compilation.presentation_ir, compilation.interaction_ir)) {
+        .Ok(derived) => if visual_names(derived) == visual_names(compilation.render_plan) { .Some(derived.clone()) } else { .None },
+        .Err(.Invalid) => .None,
+        .Err(failure) => {
+            if failure is .Compiler { reason } { std.Log.error("render_plan_compilation_failed", [.Str("reason", reason)]) }
+            fail failure.to_service_error()
+        }
+    }
+}
+
+priv struct VisualRun {
+    states: Members
+    forecasts: Members
+    reasons: std.BTreeSet<str>
+    relative: bool
+    row_limited: Vec<std.json.Value>
+}
+
+priv fn single_visual_plan(derived: std.json.Value, visual: std.json.Value) -> std.json.Value {
+    let visuals: Vec<std.json.Value> = [visual.clone()]
+    let plan = Members.new()
+    plan.push("schema_version", member(derived, "schema_version"))
+    plan.push("visuals", json_list(move visuals))
+    plan.push("interactions", empty_list())
+    plan.push("description", json_text(""))
+    plan.finish()
+}
+
+priv fn unavailable_source(hydration: PowerBiHydration, source: str) -> str {
+    if hydration.source(source) is .Some(state) && state.reason is .Some(reason) && !reason.is_empty() { return reason.clone() }
+    EXTERNAL_SOURCE
+}
+
+priv fn keep_results(mut run: VisualRun, name: str, results: std.json.Value) fails { dv.service_core.ServiceError } {
+    let states = member(results, "visuals")
+    if !has_member(states, name) { fail internal("runtime results are missing a visual") }
+    set_entry(mut run.states, name, member(states, name))
+    for limited in items_of(results, "row_limited") { run.row_limited.push(limited.clone()) }
+    let models = member(results, "forecast_models")
+    for key in member_names(models) { set_entry(mut run.forecasts, key, member(models, key)) }
+}
+
+priv fn failed_visual(failure: RuntimeFailure, has_query: bool) -> str needs { std.Log } fails { dv.service_core.ServiceError } {
+    match failure {
+        .OpaqueDax => OPAQUE_DAX,
+        .Runtime { message } => {
+            if !has_query { return QUERY_UNAVAILABLE }
+            std.Log.warn("visual_query_failed", [.Str("failure", message)])
+            QUERY_FAILED
+        }
+        .Service { error } => {
+            if !failure.concerns_one_query() { fail error.clone() }
+            let shown = "${error.code}: ${error.message}"
+            std.Log.warn("visual_query_failed", [.Str("failure", shown)])
+            QUERY_FAILED
+        }
+    }
+}
+
+pub fn hydrated_runtime(compilation: PowerBiCompilation, hydration: PowerBiHydration) -> RuntimeOutcome
+    needs { RuntimeResultsMaterializer, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { dv.service_core.ServiceError } {
+    hydrated_runtime_at(compilation, hydration, std.time.utc(dv.service_core.Moment.now().at).date)?
+}
+
+pub fn hydrated_runtime_at(compilation: PowerBiCompilation, hydration: PowerBiHydration, anchor: std.time.Date) -> RuntimeOutcome
+    needs { RuntimeResultsMaterializer, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { dv.service_core.ServiceError } {
+    let .Some(derived) = executable_plan(compilation)? else {
+        let results = unmaterialized_runtime(compilation.render_plan, compilation.semantic_model, false)
+        let mismatch = warning("RENDER_PLAN_DERIVATION_MISMATCH", "The executable render plan does not match the imported visuals.")
+        return RuntimeOutcome { render_plan: compilation.render_plan.clone(), results: with_diagnostics(results, [mismatch]) }
+    }
+    let work_dir = temporary_directory("dataviz-pbix-duck-")?
+    defer discard_directory(work_dir)
+    let runner = ParquetQueryRunner.new(compilation.semantic_model, hydration.datasets, work_dir)?
+    let opaque = opaque_metrics(compilation.semantic_model)
+    let unbound = unbound_visuals(compilation.presentation_ir)
+    let run = VisualRun { states: Members.new(), forecasts: Members.new(), reasons: std.BTreeSet.new<str>(), relative: false, row_limited: [] }
+    let request = RuntimeResultsRequest {
+        render_plan: .Null,
+        semantic_model: compilation.semantic_model.clone(),
+        datasets: hydration.datasets.clone(),
+        anchor: .Some(anchor),
+        isolate_failures: false,
+    }
+    for visual in items_of(derived, "visuals") {
+        let name = text_of(visual, "name")
+        let query = member(visual, "query")
+        let missing: Option<str> = .None
+        for source in dv.render_plan.query_sources(query) {
+            if missing.is_none() && !hydration.datasets.contains(source) { missing = .Some(source.clone()) }
+        }
+        let unavailable = ""
+        if unbound.contains(name) {
+            unavailable = QUERY_UNAVAILABLE
+        } else if overlaps(role_measures(visual), opaque) {
+            unavailable = OPAQUE_DAX
+        } else if !query.is_null() && missing is .Some(source) {
+            unavailable = unavailable_source(hydration, source)
+        } else {
+            run.relative = run.relative || has_relative_dates(query)
+            request.render_plan = single_visual_plan(derived, visual)
+            let timer = std.time.Timer.start()
+            let outcome = try RuntimeResultsMaterializer.materialize_with_runner(request, runner)
+            let elapsed = timer.elapsed_ns()
+            if elapsed > SLOW_QUERY_NS { std.Log.warn("visual_query_slow", [.Str("visual", name), .Uint("seconds", elapsed / 1000000000)]) }
+            match outcome {
+                .Ok(results) => {
+                    keep_results(mut run, name, results)?
+                    continue
+                }
+                .Err(failure) => { unavailable = failed_visual(failure, !query.is_null())? }
+            }
+        }
+        let state = data_unavailable(unavailable)
+        if unavailable == OPAQUE_DAX { state = requiring_dax(state) }
+        set_entry(mut run.states, name, move state)
+        let _ = run.reasons.insert(unavailable)
+    }
+    RuntimeOutcome { render_plan: derived.clone(), results: finished_results(move run, hydration, anchor) }
+}
+
+priv fn finished_results(move run: VisualRun, hydration: PowerBiHydration, anchor: std.time.Date) -> std.json.Value {
+    let diagnostics: Vec<std.json.Value> = []
+    for found in hydration.sources {
+        if found.state.is_materialized() { continue }
+        let reason = found.state.reason.clone() ?? "None"
+        diagnostics.push(warning("POWER_BI_SOURCE_UNAVAILABLE", "Table ${dv.pycompat.repr(found.name)} was not materialized: $reason."))
+    }
+    if run.reasons.contains(OPAQUE_DAX) { diagnostics.push(opaque_dax_diagnostic()) }
+    if run.reasons.contains(QUERY_FAILED) || run.reasons.contains(QUERY_UNAVAILABLE) {
+        diagnostics.push(warning("QUERY_EXECUTION_UNAVAILABLE", "One or more visual queries cannot run on the materialized tables."))
+    }
+    let relative = run.relative
+    let VisualRun { states, forecasts, row_limited, .. } = move run
+    let results = with_row_limits(runtime_document(states.finish(), forecasts.finish(), move diagnostics), row_limited)
+    if relative { with_member(results, "as_of", json_text(std.time.format_date(anchor))) } else { results }
+}
+
+priv fn unavailable_states(results: std.json.Value) -> u64 {
+    let count: u64 = 0
+    if member(results, "visuals") is .Object { keys: _, values } {
+        for i in 0..values.len() {
+            if text_of(values.get(i), "status") == "data_unavailable" { count += 1 }
+        }
+    }
+    count
+}
+
+pub fn powerbi_serving(hydration: PowerBiHydration, results: std.json.Value, vertipaq: bool) -> std.json.Value {
+    let unavailable_visuals = unavailable_states(results)
+    let unavailable: Vec<str> = []
+    let sources = Members.new()
+    for found in hydration.sources {
+        if !found.state.is_materialized() { unavailable.push(found.name.clone()) }
+        set_entry(mut sources, found.name, found.state.to_value())
+    }
+    unavailable.sort_by { a, b => a.cmp(b) }
+    let mode = if hydration.datasets.is_empty() {
+        "external_data_required"
+    } else if !unavailable.is_empty() || unavailable_visuals > 0 {
+        "partial"
+    } else {
+        "extract"
+    }
+    let counts = Members.new()
+    counts.push("total", json_count(member_names(member(results, "visuals")).len()))
+    counts.push("data_unavailable", json_count(unavailable_visuals))
+    let decoder = Members.new()
+    decoder.push("protocol", json_text(if vertipaq { PBIX_MODEL_PROTOCOL } else { EMBEDDED_M_PROTOCOL }))
+    decoder.push("sha256", json_optional(hydration.decoder_sha256))
+    if vertipaq { decoder.push("versions", hydration.decoder_versions.clone() ?? .Null) }
+    let out = Members.new()
+    out.push("mode", json_text(mode))
+    out.push("materialized_datasources", json_texts(hydration.datasets.keys_cloned()))
+    out.push("unavailable_datasources", json_texts(unavailable))
+    out.push("sources", sources.finish())
+    out.push("visuals", counts.finish())
+    out.push("decoder", decoder.finish())
+    out.push("cache", json_text("idempotency_result"))
+    out.finish()
+}
+
+priv fn two_visuals() -> std.json.Value fails { BadJson } {
+    parse_json(r#"{"visuals":[{"name":"card","data_roles":{"value":"measure:Opaque"},"query":null},{"name":"table","data_roles":{"value":"entity:Sales.Amount"},"query":null}]}"#)?
+}
+
+test "opaque DAX is reported and never evaluated" {
+    let model = parse_json(r#"{"metrics":[{"name":"Opaque","expression":{"kind":"opaque"}}]}"#)?
+    let runtime = unmaterialized_runtime(two_visuals()?, model, false)
+    assert reach(runtime, ["visuals", "card"]).encode() == r#"{"status":"data_unavailable","reason":"external_datasource_requires_connector","required_capabilities":["dax_execution"]}"#
+    assert !has_member(reach(runtime, ["visuals", "table"]), "required_capabilities")
+    let diagnostics = items_of(runtime, "diagnostics")
+    assert diagnostics.len() == 2
+    assert text_of(diagnostics[0], "code") == "EXTERNAL_DATA_REQUIRED"
+    assert text_of(diagnostics[1], "code") == "OPAQUE_DAX_EXECUTION_UNAVAILABLE"
+}
+
+test "measures inside queries also require DAX" {
+    let visual = parse_json(r#"{"query":{"select":[{"expression":{"kind":"binary","children":[{"kind":"measure_ref","name":"Opaque"}]}}]}}"#)?
+    assert query_measures(visual).to_vec_cloned() == ["Opaque"]
+}
+
+test "layout images do not require an embedded data model" {
+    let served = layout_only_runtime(parse_json(r#"{"visuals":[{"name":"Logo","kind":"image"},{"name":"Sales","kind":"card"}]}"#)?)?
+    assert reach(served.results, ["visuals", "Logo"]).encode() == "{}"
+    assert reach(served.serving, ["visuals", "data_unavailable"]).as_u64() == .Some(1)
+}
+
+test "layout imports require unique visuals" {
+    let served = layout_only_runtime(two_visuals()?)?
+    assert reach(served.results, ["visuals", "card", "reason"]).as_str() == .Some("data_model_absent")
+    assert text_of(served.serving, "mode") == "layout_only"
+    for visuals in ["[]", r#"[{"name":"a"},{"name":"a"}]"#] {
+        assert (try layout_only_runtime(parse_json("{\"visuals\":$visuals}")?)) is .Err(error) && error.code == "INVALID_MIGRATION_INPUT"
+    }
+}
+
+test "serving lists the sources that have no data" {
+    let state = SourceStatus { status: "data_unavailable", reason: .Some("decoder_not_configured"), rows: .None, partitions: 1 }
+    let hydration = PowerBiHydration.new()
+    hydration.sources.push(HydratedSource { name: "Sales", state })
+    let serving = powerbi_serving(hydration, unmaterialized_runtime(two_visuals()?, empty_object(), true), false)
+    assert text_of(serving, "mode") == "external_data_required"
+    assert member(serving, "unavailable_datasources").encode() == r#"["Sales"]"#
+    assert member(serving, "decoder").encode() == r#"{"protocol":"dataviz.embedded-m.v1","sha256":null}"#
+}

@@ -1,0 +1,154 @@
+namespace dv.dataviz_server_check
+
+priv const SCENARIOS: u64 = 23
+
+priv fn bench_variables(bench: Bench) -> Vec<(str, str)> {
+    [
+        ("DATAVIZ_POSTGRES_SOURCES_FILE", "${bench.folder}/sources.json"), ("DATAVIZ_POSTGRES_SOURCES_SECRETS_DIR", "${bench.folder}/secrets"),
+        ("DATAVIZ_SOURCE_PRIVATE_HOSTS", "localhost"), ("DATAVIZ_SOURCE_PLAINTEXT_HOSTS", "localhost"), ("DATAVIZ_MOTION_ROOT", "${bench.folder}/motion"),
+        ("DATAVIZ_MOTION_FONT_FILE", "${bench.folder}/font.ttf"), ("DATAVIZ_MOTION_CARGO_LOCK", "${bench.folder}/Cargo.lock"),
+    ]
+}
+
+priv fn service_variables(database_url: str, bench: Option<Bench>) -> Vec<(str, str)> {
+    let variables: Vec<(str, str)> = [
+        ("DATAVIZ_DATABASE_URL", database_url.clone()), ("DATAVIZ_JWKS_JSON", issuer_keys().encode()), ("DATAVIZ_OIDC_AUDIENCES", "aud"),
+        ("DATAVIZ_CORS_ORIGINS", "https://app.test"), ("DATAVIZ_ALLOWED_HOSTS", "testserver"), ("DATAVIZ_S3_ENDPOINT_URL", "https://s3.test"),
+        ("DATAVIZ_S3_BUCKET", "bucket"), ("DATAVIZ_S3_ACCESS_KEY_ID", "synthetic"), ("DATAVIZ_S3_SECRET_ACCESS_KEY", "synthetic"),
+        ("DATAVIZ_WORKSPACE_ACCEPT_URL", "https://app.test/join"),
+        (dv.service_catalog.MASTER_KEY_VARIABLE.clone(), std.enc.base64_str(signer(), .Standard)),
+    ]
+    if bench is .Some(found) {
+        for entry in bench_variables(found) { variables.push(entry.clone()) }
+    }
+    variables
+}
+
+priv fn api(database_url: str, migrations: Vec<dv.store.Migration>, bench: Option<Bench>) -> dv.dataviz_server.Api needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { Failed } {
+    let held = std.sys.EnvMap.from(service_variables(database_url, bench)) catch { _ => fail Failed { what: "environment" } }
+    provide { std.Log.Null, std.sys.Env.Fixed(held) } {
+        let settings = dv.dataviz_server.ServiceSettings.from_environment() catch { problem => fail Failed { what: problem.reason } }
+        let runtime = dv.dataviz_server.Runtime.from_environment(database_url) catch { problem => fail Failed { what: problem.reason } }
+        stored(try dv.dataviz_server.Api.new(settings, migrations, move runtime))?
+    }
+}
+
+priv fn record(name: str, outcome: Result<(), Failed>) -> bool needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ok $name")
+            true
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("FAILED $name: ${problem.what}")
+            false
+        }
+    }
+}
+
+priv fn over_http(client: Client, bench: Bench) -> Vec<bool> needs { Calls, std.sys.Stdio, dv.service_query.ObjectBackend } {
+    [
+        record("health and identity", try health_and_identity(client)),
+        record("access follows the stored grants", try access_follows_the_grants(client)),
+        record("jobs are durable and idempotent", try jobs_are_durable(client)),
+        record("data roles need an owner", try data_roles_need_an_owner(client)),
+        record("quotas and suspension apply", try quotas_and_suspension_apply(client)),
+        record("drafts are durable", try drafts_are_durable(client)),
+        record("publications need two people", try publications_need_two_people(client)),
+        record("proposals are decided once", try proposals_are_decided_once(client)),
+        record("bookmarks stay private", try bookmarks_stay_private(client)),
+        record("workspaces are shared by invitation", try workspaces_are_shared_by_invitation(client)),
+        record("credentials are never revealed", try credentials_are_never_revealed(client)),
+        record("private documents and schedules follow project grants", try private_documents(client)),
+        record("imported files answer queries", try imported_files_answer_queries(client)),
+        record("external databases need a login", try external_databases_need_a_login(client, bench)),
+        record("configured sources are imported over verified tls", try configured_sources_are_imported(client, bench)),
+        record("uploads are checked", try uploads_are_checked(client)),
+        record("motion needs fresh evidence and its owner", try motion_needs_fresh_evidence(client)),
+    ]
+}
+
+priv fn scenarios(client: Client, database_url: str, runtime: dv.dataviz_server.Runtime, pool: sql.pg.Pool, bench: Option<Bench>) -> Vec<bool>
+    needs { Calls, dv.dataviz_server.Host, dv.service_query.ObjectBackend } {
+    let .Some(found) = bench else { return [record("unwired services say so", try unwired_services_say_so(client))] }
+    let results = over_http(client, found)
+    results.push(record("snapshot queries enforce grants, roles and revision", try secured_runtime(client, runtime, pool)))
+    results.push(record("the worker refreshes sources and wakes for new jobs", try worker_keeps_sources_fresh(client, database_url, pool, found)))
+    results
+}
+
+priv fn served(database_url: str, pool: sql.pg.Pool, migrations: Vec<dv.store.Migration>, bench: Option<Bench>) -> Vec<bool> needs { sql.Db, dv.dataviz_server.Host } fails { Failed } {
+    let wiring = api(database_url, migrations, bench)?
+    let listener = dv.service_http.listen(0) catch { problem => fail Failed { what: "listen: $problem" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { problem => fail Failed { what: "port: $problem" } }
+    provide { dv.service_http.Shutdown.Switch, dv.service_query.ObjectBackend.Memory, dv.service_motion.MotionMemory, dv.service_motion.SystemMotionClock } {
+        let motion = stored(try wiring.open_motion())?
+        scope {
+            let server = fork { dv.dataviz_server.serve_api(wiring, motion, pool, listener) }
+            let results = scenarios(Client { port }, database_url, wiring.runtime, pool, bench)
+            dv.service_http.ShutdownSwitch.request()
+            let _ = server.join()
+            results
+        }
+    }
+}
+
+priv fn with_login(admin_url: str, login: Login, migrations: Vec<dv.store.Migration>) -> u64 needs { sql.Db, dv.dataviz_server.Host } fails { Failed } {
+    let pool = dv.dataviz_server.open_runtime_pool(login.url) catch { problem => fail failed(problem) }
+    defer sql.pg.Pool.close(move pool)
+    let bench = open_bench(admin_url)?
+    let configured = try served(login.url, pool, migrations, .Some(bench.clone()))
+    close_bench(bench)
+    let results = configured?
+    for held in served(login.url, pool, migrations, .None)? { results.push(held) }
+    results.push(record("grants reach the store", try grants_reach_the_store(pool)))
+    results.push(record("agents cannot approve", try agents_cannot_approve(pool)))
+    results.push(record("logins and schema are checked", try logins_and_schema_are_checked(admin_url, login, pool, migrations)))
+    let passed: u64 = 0
+    for held in results {
+        if held { passed += 1 }
+    }
+    passed
+}
+
+priv fn migrated(admin_url: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    let held = std.sys.EnvMap.from([("DATAVIZ_ADMIN_DATABASE_URL", admin_url.clone())]) catch {
+        _ => fail Failed { what: "environment" }
+    }
+    provide { std.sys.Env.Fixed(held) } {
+        for _ in 0..2 { dv.dataviz_server.migrate_schema() catch { problem => fail Failed { what: problem.reason } } }
+    }
+}
+
+priv fn with_database(admin_url: str, migrations: Vec<dv.store.Migration>) -> u64 needs { sql.Db, dv.dataviz_server.Host } fails { Failed } {
+    let login = create_login(admin_url)?
+    let outcome = try with_login(admin_url, login, migrations)
+    drop_login(login)?
+    outcome?
+}
+
+priv fn check() -> u64 needs { dv.dataviz_server.Host } fails { Failed } {
+    let admin_url = stored(try dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL"))?
+    migrated(admin_url)?
+    let migrations = stored(try dv.store.embedded_migrations())?
+    let config = stored(try dv.store.pool_config(admin_url, 2))?
+    let outcome: Result<u64, Failed> = try {
+        provide { sql.pg.Open(config) } { try with_database(admin_url, migrations) }
+    } catch { _ => .Err(Failed { what: "the test database is unreachable" }) }
+    outcome?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome = provide { std.tasks.PoolTasks, dv.duckdb.Sys, dv.hyper_bridge.Sys, std.os.Libc, dv.openssl.Sys, dv.service_connectors.ProxyTls.OpenSsl, dv.process_sandbox.Sys } { try check() }
+    match outcome {
+        .Ok(passed) => {
+            std.sys.Stdio.eprintln("dataviz server checks passed: $passed of $SCENARIOS")
+            if passed == SCENARIOS { 0 } else { 1 }
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("dataviz server checks stopped: ${problem.what}")
+            1
+        }
+    }
+}

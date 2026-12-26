@@ -1,0 +1,55 @@
+namespace dv.store_authoring_check
+
+priv const WIDE_PARAMETER: str = "{\"name\":\"Limit\",\"data_type\":\"decimal\",\"allowed_values\":[1e16,1e300,-0.0]}"
+
+priv fn wide_operation() -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError } {
+    semantic_op("{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Limit\",\"payload\":$WIDE_PARAMETER}")?
+}
+
+priv fn wide_head(seed: Seed, version_number: i64) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let state = dv.store_authoring.get_authoring_state(seed.tenant, seed.project)?
+    expect(state.head.metadata.version_number == version_number, "the head with wide numbers is readable")?
+    let wide = "1${std.text.repeat("0", 300)}.0"
+    let stored = shown(state.head.documents.semantic, "parameters.0.allowed_values")
+    expect(stored == "[10000000000000000.0,$wide,0.0]", "wide numbers stay decimal")?
+    state.head.metadata.checksum.clone()
+}
+
+priv fn wide_numbers_survive_an_edit() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let created = apply(seed, request(seed, "wide", [wide_operation()?]))?
+    expect(wide_head(seed, 2)? == created.checksum, "the edited checksum is stable")?
+    let next = request(seed, "after-wide", [metric("Revenue")?])
+    next.base_version = 2
+    next.base_checksum = created.checksum.clone()
+    let following = apply(seed, next)?
+    expect(wide_head(seed, 3)? == following.checksum, "the next edit builds on wide numbers")?
+}
+
+priv fn wide_numbers_survive_an_import() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    expect(dv.store_platform.enqueue_job(job(seed, "wide", seed.version)?)?.created, "the import is queued")?
+    let claimed = claim(seed)?
+    let finished = completion(seed, claimed.job.id, claimed.lease_token, seed.version)?
+    let semantic = document(canonical("imported")?, "semantic")
+    finished.materialization.semantic_model = .Some(dv.semantic_authoring.with_member(semantic, "parameters", json("[$WIDE_PARAMETER]")?))
+    expect(complete(seed, finished)?, "the import with wide numbers completes")?
+    let _ = wide_head(seed, 2)?
+}
+
+priv fn wide_numbers_survive_a_proposal_approval() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, "human-1")?
+    let wide = proposal(seed, "agent-1")?
+    wide.semantic_ops = [wide_operation()?]
+    wide.candidate = .Some(dv.store_authoring.materialize_authoring_candidate(canonical("v1")?.ir, wide.semantic_ops, [], [])?)
+    let digest = wide.sha256()?
+    let saved = dv.store_authoring.save_agent_proposal(wide)?
+    expect(saved.sha256()? == digest, "the saved proposal keeps its digest")?
+    let _ = dv.store_authoring.save_agent_proposal(wide)?
+    let reviewed = dv.store_authoring.agent_proposal_detail(seed.tenant, seed.project, wide.proposal_id)?
+    expect(shown(reviewed, "proposal_sha256") == "\"$digest\"", "the reviewed digest is the proposal digest")?
+    let created = approve(seed, wide, "human-1")?
+    expect(wide_head(seed, 2)? == created.checksum, "the approved checksum is stable")?
+}

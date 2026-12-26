@@ -1,0 +1,246 @@
+namespace dv.dataviz_mcp
+
+priv const MOTION_SPEC: str = r##"{"schema_version":"1.0.0","motion_id":"motion_1","snapshot_id":"snapshot-1","snapshot_hash":"<a64>","title":"Análisis DataVIZ","format":"landscape","fps":30,"background":"#111827","foreground":"#f8fafc","accent":"#38bdf8","audio":null,"scenes":[{"scene_id":"scene_0","kind":"metric","title":"Total","annotation":"","duration_seconds":4.0,"bar_maximum":null,"binding":{"row":0,"column":"total","evidence_id":"evidence-1"}}]}"##
+priv const MOTION_JOB: str = r#"{"job_id":"job-1","principal_id":"hidden","tenant_id":"hidden","spec_hash":"<b64>","status":"prepared","attempts":0,"error":null,"schema_version":"1.0.0","engine":"fframes","engine_version":"1.2.0","motion_id":"motion_1","snapshot_id":"snapshot-1","snapshot_hash":"<a64>","project_id":"project-1","query_hash":"<c64>","version_ref":"v1","policy_ref":"hidden","source_refs":["hidden"],"freshness":"fresh","expires_at":"2026-12-17T00:00:00Z","bindings":[{"scene_id":"scene_0","row":0,"column":"total","evidence_id":"evidence-1"}],"duration_seconds":4.0,"width":1920,"height":1080,"fps":30,"render_verified":false,"audio_expected":false,"audio":null}"#
+
+priv fn edited(path: str, source: str) -> std.json.Value { with_at(doc(MOTION_SPEC), path, doc(source)) }
+
+priv fn job_as(status: str) -> std.json.Value { with_at(doc(MOTION_JOB), "status", text(status)) }
+
+priv fn scene_named(id: str) -> std.json.Value { with_at(at(doc(MOTION_SPEC), "scenes.0"), "scene_id", text(id)) }
+
+priv fn plan_code(source: str, token: str) -> str {
+    let args = doc(source.replace("<spec>", MOTION_SPEC))
+    match (try plan_motion(args, token)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+priv fn spec_code(spec: std.json.Value) -> str {
+    match (try validate_motion_spec(spec)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+priv fn job_code(job: std.json.Value, project: str, expected: Option<str>, hash: Option<str>) -> str {
+    match (try motion_job(job, project, expected, hash)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+test "the motion tool is a closed write tool with the typed spec" {
+    let tool = motion_tool()
+    assert tool.name == "manage_motion" && tool.title == .Some("Manage analysis video")
+    assert !tool.read_only && !tool.destructive && !tool.idempotent
+    assert at(tool.to_json(), "annotations.openWorldHint") == flag(false)
+    let schema = tool.input_schema
+    assert at(schema, "additionalProperties") == flag(false)
+    assert same(at(schema, "required"), r#"["action","project_id"]"#)
+    assert same(at(schema, "properties.action.enum"), r#"["draft","prepare","status","render","cancel","retry"]"#)
+    assert sorted_keys(at(schema, "properties")) == "action job_id project_id snapshot_id spec spec_hash"
+    let spec = at(schema, "properties.spec")
+    assert at(spec, "additionalProperties") == flag(false)
+    assert same(at(spec, "required"), r#"["motion_id","snapshot_id","snapshot_hash","title","scenes"]"#)
+    assert at(spec, "properties.scenes.maxItems") == number(30)
+    for path in ["properties.scenes.items", "properties.scenes.items.properties.binding"] {
+        assert at(spec, "$path.additionalProperties") == flag(false)
+    }
+    assert same(at(spec, "properties.audio"), r#"{"type":"null"}"#)
+    assert tool.description.len() < 300
+}
+
+test "a motion plan closes its arguments per action" {
+    let draft = plan_motion(doc(r#"{"action":"draft","project_id":"p","snapshot_id":"s"}"#), "")?
+    assert draft == MotionPlan { action: "draft", project: "p", snapshot: "s", job: "", hash: "" }
+    let prepare = plan_motion(doc(r#"{"action":"prepare","project_id":"p","snapshot_id":"snapshot-1","spec":<spec>}"#.replace("<spec>", MOTION_SPEC)), "")?
+    assert prepare == MotionPlan { action: "prepare", project: "p", snapshot: "snapshot-1", job: "", hash: "" }
+    let status = plan_motion(doc(r#"{"action":"status","project_id":"p","job_id":"j"}"#), "")?
+    assert status == MotionPlan { action: "status", project: "p", snapshot: "", job: "j", hash: "" }
+    for action in ["render", "cancel", "retry"] {
+        let plan = plan_motion(doc("{\"action\":\"$action\",\"project_id\":\"p\",\"job_id\":\"j\",\"spec_hash\":\"$HASH\"}"), "")?
+        assert plan == MotionPlan { action: action.clone(), project: "p", snapshot: "", job: "j", hash: HASH }
+    }
+}
+
+test "a motion plan refuses fields of other actions" {
+    let short = "b".repeat(63)
+    let upper = "B".repeat(64)
+    for source in [
+        "{}",
+        r#"{"action":"approve","project_id":"p","job_id":"j"}"#,
+        r#"{"action":"render","project_id":"p","job_id":"j"}"#,
+        r#"{"action":"render","project_id":"p","job_id":"j","spec_hash":"<b64>","confirm":true}"#,
+        r#"{"action":"render","project_id":"p","job_id":"j","spec_hash":"<b64>","requires_user_confirmation":true}"#,
+        r#"{"action":"status","project_id":"p","job_id":"j","spec_hash":"<b64>"}"#,
+        r#"{"action":"draft","project_id":"p","snapshot_id":"s","spec":<spec>}"#,
+        r#"{"action":"draft","project_id":"p","snapshot_id":"s","job_id":"j"}"#,
+        r#"{"action":"prepare","project_id":"p","snapshot_id":"s"}"#,
+        r#"{"action":"prepare","project_id":"p","snapshot_id":"s","spec":"fn main() {}"}"#,
+        r#"{"action":"prepare","project_id":"p","snapshot_id":"other","spec":<spec>}"#,
+        r#"{"action":"status","project_id":"p"}"#,
+        r#"{"action":"status","project_id":"p","job_id":"../j"}"#,
+        r#"{"action":"status","project_id":" p","job_id":"j"}"#,
+        r#"{"action":"status","project_id":"p","job_id":7}"#,
+        "{\"action\":\"cancel\",\"project_id\":\"p\",\"job_id\":\"j\",\"spec_hash\":\"$upper\"}",
+        "{\"action\":\"cancel\",\"project_id\":\"p\",\"job_id\":\"j\",\"spec_hash\":\"$short\"}",
+        r#"{"action":1,"project_id":"p","snapshot_id":"s"}"#,
+    ] {
+        assert plan_code(source, "") == "MCP_INVALID_ARGUMENT"
+    }
+    let prepare = doc(r#"{"action":"prepare","project_id":"p","snapshot_id":"snapshot-1"}"#)
+    let coded = with_member(prepare, "spec", edited("rust_source", r#""fn main() {}""#))
+    assert (try plan_motion(coded, "")) is .Err(problem) && problem.code == "MCP_INVALID_ARGUMENT"
+    let leaked = with_member(prepare, "spec", edited("scenes.0.annotation", r#""approved by bearer-value""#))
+    assert (try plan_motion(leaked, "")).is_ok()
+    assert (try plan_motion(leaked, "bearer-value")) is .Err(problem) && problem.code == "MCP_INVALID_ARGUMENT"
+}
+
+test "a motion spec accepts the typed contract" {
+    assert spec_code(doc(r#"{"motion_id":"sales","snapshot_id":"snapshot-1","snapshot_hash":"<a64>","title":"Ventas","scenes":[{"scene_id":"first","title":"Total","binding":{"row":0,"column":"Sales","evidence_id":"evidence-1"}}]}"#)) == ""
+    let scenes = [doc("{\"scene_id\":\"scene_$i\",\"kind\":\"bar\",\"title\":\"Total\",\"duration_seconds\":6,\"bar_maximum\":100.5,\"binding\":{\"row\":9999,\"column\":\"Sales\",\"evidence_id\":\"evidence-1\"}}") for i in 0..30]
+    let full = with_at(edited("fps", "60"), "format", text("portrait"))
+    assert spec_code(with_at(full, "scenes", list(scenes))) == ""
+}
+
+test "a motion spec refuses everything outside the contract" {
+    for (path, source) in [
+        ("rust_source", r#""fn main() {}""#),
+        ("scenes.0.src", r#""fn main() {}""#),
+        ("schema_version", r#""2.0.0""#),
+        ("motion_id", r#""Motion""#),
+        ("title", r#""""#),
+        ("format", r#""wide""#),
+        ("fps", "25"),
+        ("fps", "30.0"),
+        ("accent", r##""#38BDF""##),
+        ("accent", "null"),
+        ("audio", "1"),
+        ("audio", "{}"),
+        ("audio", r#"{"asset_id":"soundtrack","sha256":"<e64>"}"#),
+        ("scenes", "[]"),
+        ("scenes.0.scene_id", r#""1scene""#),
+        ("scenes.0.kind", r#""pie""#),
+        ("scenes.0.kind", r#""bar""#),
+        ("scenes.0.bar_maximum", "10"),
+        ("scenes.0.duration_seconds", "1.9"),
+        ("scenes.0.duration_seconds", "12.5"),
+        ("scenes.0.duration_seconds", r#""4""#),
+        ("scenes.0.binding.row", "-1"),
+        ("scenes.0.binding.row", "10000"),
+        ("scenes.0.binding.row", "1.0"),
+        ("scenes.0.binding", r#"{"column":"total","evidence_id":"evidence-1"}"#),
+        ("scenes.0.binding.column", r#""""#),
+        ("scenes.0.annotation", r#""password=hunter2""#),
+        ("title", r#""https://user:pass@example.test""#),
+    ] {
+        assert spec_code(edited(path, source)) == "MCP_INVALID_ARGUMENT"
+    }
+    let base = doc(MOTION_SPEC)
+    assert spec_code(with_at(base, "snapshot_hash", text("A".repeat(64)))) == "MCP_INVALID_ARGUMENT"
+    assert spec_code(with_at(base, "title", text("t".repeat(81)))) == "MCP_INVALID_ARGUMENT"
+    assert spec_code(with_at(base, "scenes.0.annotation", text("a".repeat(161)))) == "MCP_INVALID_ARGUMENT"
+    assert spec_code(with_at(edited("scenes.0.kind", r#""bar""#), "scenes.0.bar_maximum", number(0))) == "MCP_INVALID_ARGUMENT"
+    assert spec_code(with_at(base, "scenes", list([scene_named("a") for _ in 0..31]))) == "MCP_INVALID_ARGUMENT"
+    assert spec_code(with_at(base, "scenes", list([scene_named("first"), scene_named("first")]))) == "MCP_INVALID_ARGUMENT"
+    let slow = [with_at(scene_named("scene_$i"), "duration_seconds", number(12)) for i in 0..16]
+    assert spec_code(with_at(base, "scenes", list(slow))) == "MCP_INVALID_ARGUMENT"
+}
+
+test "job results keep closed fields and verified downloads" {
+    let prepared = motion_job(job_as("prepared"), "project-1", .Some("job-1"), .Some(HASH))?
+    assert text_at(prepared, "status") == "prepared" && text_at(prepared, "scenes.0.column") == "total"
+    assert at(prepared, "attempts") == number(0)
+    assert !prepared.encode().contains("hidden")
+    assert same(at(prepared, "downloads.captions"), r#"{"api_path":"/api/projects/project-1/motion/job-1/captions","media_type":"text/vtt"}"#)
+    assert !has(at(prepared, "downloads"), "video")
+
+    let done = with_at(with_at(job_as("completed"), "render_verified", flag(true)), "output_sha256", text("d".repeat(64)))
+    done = with_at(with_at(done, "output_url", text("https://untrusted.invalid/video")), "probe", doc(r#"{"streams":[{"codec_type":"video"}]}"#))
+    done = with_at(done, "audio_analysis", doc(r#"{"report":{"hidden":true}}"#))
+    let result = motion_job(done, "project-1", .Some("job-1"), .None)?
+    assert at(result, "render_verified") == flag(true) && text_at(result, "output_sha256") == "d".repeat(64)
+    assert same(at(result, "downloads.video"), r#"{"api_path":"/api/projects/project-1/motion/job-1/video","media_type":"video/mp4","sha256":"<d64>"}"#)
+    assert !result.encode().contains("untrusted") && !result.encode().contains("hidden")
+    for (path, source) in [("render_verified", "false"), ("output_sha256", r#""short""#)] {
+        let view = motion_job(with_at(done, path, doc(source)), "project-1", .Some("job-1"), .None)?
+        assert !has(at(view, "downloads"), "video")
+    }
+}
+
+test "inconsistent jobs are refused" {
+    let prepared = job_as("prepared")
+    for status in ["paused", "", "PREPARED"] { assert job_code(job_as(status), "project-1", .Some("job-1"), .None) == "MCP_INTERNAL_ERROR" }
+    for (path, source) in [("attempts", r#"{"nested":true}"#), ("bindings.0.row", "null")] {
+        assert job_code(with_at(prepared, path, doc(source)), "project-1", .Some("job-1"), .None) == "MCP_INTERNAL_ERROR"
+    }
+    assert job_code(with_at(prepared, "job_id", text("../job-1")), "project-1", .None, .None) == "MCP_INTERNAL_ERROR"
+    assert job_code(prepared, "project-2", .Some("job-1"), .None) == "MCP_INTERNAL_ERROR"
+    assert job_code(prepared, "project-1", .Some("job-2"), .None) == "MCP_INTERNAL_ERROR"
+    assert job_code(prepared, "project-1", .None, .Some("e".repeat(64))) == "MCP_INTERNAL_ERROR"
+}
+
+priv fn review_of(status: str, spec: std.json.Value) -> std.json.Value {
+    let review = Record.new()
+    review.put("job", job_as(status))
+    review.put("spec", spec.clone())
+    review.finish()
+}
+
+priv fn handoff_code(review: std.json.Value, hash: str) -> str {
+    match (try motion_handoff(review, "project-1", "job-1", hash)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+test "a render handoff points to DataVIZ and never starts a render" {
+    let spec = doc(MOTION_SPEC)
+    let handoff = at(motion_handoff(review_of("prepared", spec), "project-1", "job-1", HASH)?, "handoff")
+    assert text_at(handoff, "kind") == "motion_render_review" && text_at(handoff, "target") == "DataVIZ"
+    assert text_at(handoff, "state") == "awaiting_human_approval" && at(handoff, "render_started") == flag(false)
+    assert text_at(handoff, "job.status") == "prepared" && text_at(handoff, "job.spec_hash") == HASH
+    assert text_at(handoff, "job.downloads.captions.media_type") == "text/vtt"
+    assert text_at(handoff, "spec.title") == "Análisis DataVIZ"
+    for needle in ["cannot start it", "job-1", "snapshot-1", "project-1", "ID del trabajo preparado", "Revisar trabajo", "Generar video"] {
+        assert text_at(handoff, "instructions").contains(needle)
+    }
+    assert items_of(at(handoff, "requirements")).len() == 3
+    for status in ["queued", "building", "inspecting", "rendering", "completed", "failed", "cancelled", "interrupted"] {
+        assert handoff_code(review_of(status, spec), HASH) == "MCP_STATE_CONFLICT"
+    }
+    assert handoff_code(review_of("prepared", spec), "e".repeat(64)) == "MCP_INVALID_ARGUMENT"
+    assert handoff_code(review_of("prepared", edited("rust_source", r#""fn main() {}""#)), HASH) == "MCP_INVALID_ARGUMENT"
+    assert handoff_code(review_of("prepared", edited("snapshot_id", r#""other""#)), HASH) == "MCP_INTERNAL_ERROR"
+}
+
+priv fn draft_code(draft: std.json.Value, snapshot: str) -> str {
+    match (try motion_draft(draft, snapshot)) {
+        .Ok(_) => "",
+        .Err(problem) => problem.code.clone(),
+    }
+}
+
+test "a draft view returns only the typed spec" {
+    let spec = single("spec", doc(MOTION_SPEC))
+    let draft = with_member(with_member(spec, "tenant_id", text("hidden")), "output_url", text("hidden"))
+    assert same_json(motion_draft(draft, "snapshot-1")?, spec)
+    assert draft_code(draft, "other") == "MCP_INTERNAL_ERROR"
+    assert draft_code(single("spec", edited("rust_source", r#""fn main() {}""#)), "snapshot-1") == "MCP_INVALID_ARGUMENT"
+    assert draft_code(doc("{}"), "snapshot-1") == "MCP_INTERNAL_ERROR"
+}
+
+test "invalid motion arguments are refused before any backend request" {
+    provide { Backend.Unused } {
+        for source in [
+            r#"{"action":"render","project_id":"p","job_id":"j"}"#,
+            r#"{"action":"render","project_id":"p","job_id":"j","spec_hash":"<b64>","confirm":true}"#,
+            r#"{"action":"cancel","project_id":"p","job_id":"caller-token","spec_hash":"<b64>"}"#,
+            r#"{"action":"approve","project_id":"p","job_id":"j","spec_hash":"<b64>"}"#,
+        ] {
+            assert (try run_motion("caller-token", doc(source))) is .Err(problem) && problem.code == "MCP_INVALID_ARGUMENT"
+        }
+    }
+}

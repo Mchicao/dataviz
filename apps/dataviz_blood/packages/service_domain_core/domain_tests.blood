@@ -1,0 +1,297 @@
+namespace dv.service_domain_core
+
+priv fn send(request: str) -> str {
+    let response = run(request).to_str() ?? ""
+    let parsed = std.json.Value.parse(response) catch { std.json.Bad { .. } => return "bad response" }
+    if parsed.get_view("class") is .Some(class) && parsed.get_view("message") is .Some(message) {
+        let shown = message.as_str() ?? ""
+        return if shown.is_empty() { class.as_str() ?? "" } else { shown }
+    }
+    for key in ["result", "reason"] {
+        if parsed.get_view(key) is .Some(value) { return value.as_str() ?? value.encode() }
+    }
+    "no answer"
+}
+
+priv fn call(op: str, tail: str) -> str { send("{\"protocol\":\"dataviz.service_domain_core.v1\",\"op\":\"$op\",$tail}") }
+
+priv fn encoded(raw: str) -> str { std.enc.base64_str(raw, .UrlNoPad) }
+
+test "the request envelope is checked before the operation" {
+    assert send("[]") == "bad_request_type"
+    assert send("{\"protocol\":\"other\"}") == "bad_protocol"
+    assert send("{\"protocol\":1}") == "bad_string_field"
+    assert send("{\"a\":1,\"a\":2}") == "json_duplicate_key"
+    assert send("{\"a\":1e999}") == "json_non_finite_number"
+    assert call("other", "\"a\":1") == "unsupported_op"
+    assert call("workspace_page_size", "\"limit\":1,\"x\":1") == "bad_request_keys"
+}
+
+priv fn transition(count: str, current: str, new: str) -> str {
+    call("workspace_check_owner_transition", "\"owner_count\":$count,\"current\":$current,\"new\":$new")
+}
+
+test "the last owner cannot leave the role" {
+    for count in ["1", "0", "-4", "true", "false", "-0"] { assert transition(count, "\"owner\"", "\"editor\"") == "LastOwnerError" }
+    assert transition("1", "\"owner\"", "null") == "LastOwnerError"
+    assert transition("2", "\"owner\"", "null") == "null"
+    assert transition("1", "\"owner\"", "\"owner\"") == "null"
+    assert transition("1", "\"editor\"", "null") == "null"
+    assert transition("99999999999999999999999", "\"owner\"", "null") == "null"
+    for count in ["1.0", "null", "\"1\""] { assert transition(count, "\"editor\"", "null") == "bad_owner_count" }
+}
+
+priv fn identifier(value: str, max: str) -> str { call("workspace_identifier", "\"value\":$value,\"max_length\":$max") }
+
+test "workspace identifiers refuse padding, controls and long values" {
+    assert identifier("\"a b\"", "3") == "a b"
+    assert identifier("\"\u{e9}\u{e9}\"", "2") == "\u{e9}\u{e9}"
+    for value in ["\"\"", "\" a\"", "\"a\\u00a0\"", "\"a\\u0001b\"", "\"a\\u007fb\"", "\"abcd\"", "1", "null"] {
+        assert identifier(value, "3") == "Invalid identifier"
+    }
+    assert identifier("\"a\"", "-1") == "Invalid identifier"
+    assert identifier("\"a\"", "1.0") == "bad_max_length"
+    assert identifier("1", "99999999999999999999") == "bad_max_length"
+}
+
+priv fn page(cursor: str) -> str { call("workspace_decode_cursor", "\"cursor\":\"$cursor\"") }
+
+test "page cursors decode as python does" {
+    assert call("workspace_decode_cursor", "\"cursor\":null") == "null"
+    for cursor in ["1", "\"\"", "\"${std.text.repeat("a", 601)}\""] { assert call("workspace_decode_cursor", "\"cursor\":$cursor") == "Invalid cursor" }
+    assert page("\u{e9}") == "string argument should contain only ASCII characters"
+    assert page(encoded("{\"a\":1,\"b\":2,\"a\":[-0,1.50]}")) == "{\"a\":[0,1.50],\"b\":2}"
+    assert page("W!z~Fd") == "[1]"
+    assert page("WzFd====") == "[1]"
+    assert page("WzE=XQ") == "Invalid cursor"
+    assert page("WzFdQ") == "Invalid cursor"
+    assert page("====") == "Invalid cursor"
+    assert page(std.enc.base64_str("[\"\u{3bf}?>\"]", .Standard)) == "[\"\u{3bf}?>\"]"
+    let nested = "${std.text.repeat("[", 220)}${std.text.repeat("]", 220)}"
+    let request = "{\"protocol\":\"dataviz.service_domain_core.v1\",\"op\":\"workspace_decode_cursor\",\"cursor\":\"${encoded(nested)}\"}"
+    assert (run(request).to_str() ?? "").ends_with("\"result\":$nested}")
+    for raw in [
+        "[1e999]", "{\"a\":1e999,\"a\":1}", "[01]", "[1] 2", "\"\\ud800\"", "\"\\udc00x\"", "\"\u{1}\"", "\"\\x\"", "[1,]", "nul", " ", "NaN",
+    ] {
+        assert page(encoded(raw)) == "Invalid cursor"
+    }
+    assert page(encoded("[\"\\ud83d\\ude00\\\\ud800\"]")) == "[\"\u{1f600}\\\\ud800\"]"
+    assert page("Iv8i") == "Invalid cursor"
+}
+
+test "page cursors keep key order and python floats" {
+    assert call("workspace_encode_cursor", "\"value\":{\"b\":1.0,\"a\":[\"\\u00e9\\u0001\",1E16,12345678901234567890123]}") == encoded("{\"b\":1.0,\"a\":[\"\u{e9}\\u0001\",1e+16,12345678901234567890123]}")
+}
+
+test "limits accept exact integers only" {
+    assert call("workspace_page_size", "\"limit\":100") == "100"
+    for limit in ["0", "101", "1.0", "true", "\"1\"", "null", "99999999999999999999"] {
+        assert call("workspace_page_size", "\"limit\":$limit") == "Invalid limit"
+        assert call("authoring_validate_history_limit", "\"is_exact_int\":true,\"limit\":$limit") == "limit must be an integer between 1 and 100"
+    }
+    assert call("authoring_validate_history_limit", "\"is_exact_int\":false,\"limit\":1") == "limit must be an integer between 1 and 100"
+    assert call("authoring_validate_history_limit", "\"is_exact_int\":1,\"limit\":1") == "bad_bool_field"
+}
+
+priv fn membership(member: str, required: str, role: str, expected: str) -> str {
+    call("workspace_validate_membership_change", "\"member_id\":$member,\"require_role\":$required,\"role\":$role,\"role_repr\":\"R\",\"expected_role\":$expected,\"expected_role_repr\":\"E\"")
+}
+
+test "membership changes accept known roles only" {
+    assert membership("\"m\"", "true", "\"owner\"", "null") == "null"
+    assert membership("\"m\"", "false", "\"x\"", "null") == "null"
+    assert membership("\" m\"", "true", "\"x\"", "null") == "Invalid identifier"
+    assert membership("\"m\"", "true", "1", "null") == "R is not a valid Role"
+    assert membership("\"m\"", "true", "\"Owner\"", "null") == "'Owner' is not a valid Role"
+    assert membership("\"m\"", "true", "\"owner\"", "2") == "E is not a valid Role"
+    assert membership("\"m\"", "true", "\"owner\"", "\"it's\"") == "\"it's\" is not a valid Role"
+    assert membership("\"m\"", "1", "\"owner\"", "null") == "bad_bool_field"
+}
+
+test "python quoting escapes only controls and spaces" {
+    assert python_quoted("a'b\"c\\") == "'a\\'b\"c\\\\'"
+    assert python_quoted("\t\n\r\u{0}\u{7f}\u{85}\u{a0}\u{ad}") == "'\\t\\n\\r\\x00\\x7f\\x85\\xa0\\xad'"
+    assert python_quoted("\u{2028}\u{3000}\u{200b}\u{e9}") == "'\\u2028\\u3000\u{200b}\u{e9}'"
+}
+
+priv struct Invitation {
+    role: str = "\"viewer\""
+    ttl: str = "168"
+    invitee: str = "null"
+    label: str = "null"
+}
+
+priv fn invite(i: Invitation) -> str {
+    call("workspace_validate_invitation_create", "\"role\":${i.role},\"ttl_hours\":${i.ttl},\"invitee_principal_id\":${i.invitee},\"label\":${i.label}")
+}
+
+test "invitations never grant ownership" {
+    assert invite(Invitation {}) == "{\"label\":null}"
+    for role in ["\"owner\"", "\"\"", "null", "1"] { assert invite(Invitation { role: role.clone(), ttl: "0" }) == "Invitations grant viewer or editor only" }
+    for ttl in ["0", "169", "1.0", "true"] { assert invite(Invitation { ttl: ttl.clone(), invitee: "1" }) == "Invalid invitation lifetime" }
+    assert invite(Invitation { invitee: "1", label: "1" }) == "Invalid identifier"
+    assert invite(Invitation { label: "1" }) == "bad_label"
+    assert invite(Invitation { label: "\"  \"" }) == "{\"label\":null}"
+    assert invite(Invitation { label: "\" a \"" }) == "{\"label\":\"a\"}"
+    assert invite(Invitation { label: "\"a\\u0001b\"" }) == "Invalid label"
+    assert invite(Invitation { label: "\"${std.text.repeat("\u{e9}", 120)}\"" }).contains("\u{e9}")
+    assert invite(Invitation { label: "\"${std.text.repeat("a", 121)}\"" }) == "Invalid label"
+}
+
+test "invitation ids and tokens need their exact shape" {
+    let hex = std.text.repeat("0a", 16)
+    assert call("workspace_validate_invitation_id", "\"invitation_id\":\"inv_$hex\"") == "null"
+    for id in ["\"inv_${hex}0\"", "\"inv_${std.text.repeat("0A", 16)}\"", "\"xnv_$hex\"", "\"inv_$hex\\n\"", "null", "1"] {
+        assert call("workspace_validate_invitation_id", "\"invitation_id\":$id") == "InvitationInvalidError"
+    }
+    assert call("workspace_validate_invitation_token", "\"token\":\"$hex\"") == sha256_hex(hex)
+    for token in ["\"${hex[1..]}\"", "\"${std.text.repeat("a", 129)}\"", "\"$hex=\"", "\"$hex\\n\"", "null"] {
+        assert call("workspace_validate_invitation_token", "\"token\":$token") == "InvitationInvalidError"
+    }
+}
+
+priv struct Project {
+    name: str = "\" n \""
+    description: str = "null"
+    key: str = "\"k\""
+    tenant: str = "\"t\""
+}
+
+priv fn project(p: Project) -> str {
+    call("workspace_validate_project_create", "\"tenant_id\":${p.tenant},\"principal_id\":\"p\",\"name\":${p.name},\"description\":${p.description},\"idempotency_key\":${p.key}")
+}
+
+test "project creation derives its id from tenant, principal and key" {
+    let digest = std.text.to_hex(std.crypto.sha256([116u8, 0, 112, 0, 107]).to_vec())
+    assert project(Project {}) == "{\"name\":\"n\",\"description\":null,\"project_id\":\"prj_${digest[0..32]}\"}"
+    assert project(Project { key: "\" k\"", name: "1" }) == "Invalid identifier"
+    assert project(Project { name: "1" }) == "bad_string_field"
+    assert project(Project { name: "\" \"" }) == "Project name must be 1-100 characters"
+    assert project(Project { name: "\"${std.text.repeat("a", 101)}\"" }) == "Project name must be 1-100 characters"
+    assert project(Project { description: "1", tenant: "1" }) == "bad_description"
+    assert project(Project { description: "\"${std.text.repeat("a", 501)}\"" }) == "Project description must be at most 500 characters"
+    assert project(Project { tenant: "1" }) == "bad_string_field"
+}
+
+priv fn history(tenant: str, anchor: str, before: str) -> str {
+    call("authoring_encode_cursor", "\"tenant_id\":$tenant,\"project_id\":\"p\",\"anchor_id\":\"a\",\"anchor_number\":$anchor,\"before_number\":$before")
+}
+
+priv fn read(value: str) -> str { call("authoring_decode_cursor", "\"value\":$value,\"tenant_id\":\"t\",\"project_id\":\"p\"") }
+
+priv fn read_raw(raw: str) -> str { read("\"v1.${encoded(raw)}\"") }
+
+priv fn raw_cursor(tenant: str, before: str) -> str {
+    "{\"tenant_id\":\"$tenant\",\"project_id\":\"p\",\"anchor_id\":\"a\",\"anchor_number\":3,\"before_number\":$before}"
+}
+
+test "history cursors are written with escaped text and checked identities" {
+    assert history("\"\u{e9}\u{1f600}\u{7f}\"", "3", "2") == "v1.${encoded(raw_cursor("\\u00e9\\ud83d\\ude00\u{7f}", "2"))}"
+    assert history("\" t\"", "3", "2") == "Invalid cursor identity"
+    assert history("\" \"", "3", "2") == "A nonempty identifier is required"
+    assert history("\"a\\u0000b\"", "3", "2") == "A nonempty identifier is required"
+    assert history("1", "3", "2") == "A nonempty identifier is required"
+    assert history("\"t\"", "2147483648", "2") == "Invalid cursor version number"
+    assert history("\"t\"", "3", "0") == "Invalid cursor version number"
+    assert history("\"t\"", "3", "4") == "Invalid cursor range"
+    assert history("\"${std.text.repeat("t", 4000)}\"", "3", "2") == "History cursor exceeds the supported identity size"
+}
+
+test "history cursors of another tenant or shape are refused" {
+    let scope = "History cursor scope does not match the request"
+    assert read_raw(raw_cursor("t", "2")) == raw_cursor("t", "2")
+    assert read_raw(raw_cursor("u", "2")) == scope
+    for raw in [raw_cursor("t", "4"), raw_cursor("t", "1.0"), raw_cursor(" t", "2"), raw_cursor("t", "2,\"x\":1"), raw_cursor("t", "2,\"before_number\":2"), "[]", "{}"] {
+        assert read_raw(raw) == "Invalid history cursor"
+    }
+    for value in ["1", "null", "\"\"", "\"v1.\"", "\"v2.e30\"", "\"v1.e30=\"", "\"v1.e31\"", "\"v1.e3\"", "\"v1.e30\\n\"", "\"v1.\u{e9}\"", "\"v1.${std.text.repeat("a", 4094)}\""] {
+        assert read(value) == "Invalid history cursor"
+    }
+    assert call("authoring_decode_cursor", "\"value\":1,\"tenant_id\":1,\"project_id\":\"p\"") == "bad_string_field"
+}
+
+test "authoring identifiers are trimmed" {
+    assert call("authoring_identifier", "\"value\":\" a \"") == "a"
+    assert call("authoring_identifier", "\"value\":\"a\\u0000\"") == "A nonempty identifier is required"
+}
+
+priv fn approval(tenant: str, proposal: str, destructive: str, cost: str) -> str {
+    call("agent_validate_approval", "\"tenant_id\":$tenant,\"proposal_id\":$proposal,\"approver_id\":\" c \",\"confirm_destructive_is_bool\":$destructive,\"confirm_high_cost_is_bool\":$cost")
+}
+
+test "agent approvals need every identity and real booleans" {
+    assert approval("\"a\"", "\"b\"", "true", "true") == "{\"tenant_id\":\"a\",\"proposal_id\":\"b\",\"approver_id\":\"c\"}"
+    assert approval("\" \"", "1", "false", "true") == "tenant_id is required"
+    assert approval("\"a\"", "1", "false", "true") == "proposal_id is required"
+    assert approval("\"a\"", "\"b\"", "false", "false") == "confirm_destructive must be a bool"
+    assert approval("\"a\"", "\"b\"", "true", "false") == "confirm_high_cost must be a bool"
+    assert approval("\"a\"", "\"b\"", "true", "1") == "bad_bool_field"
+}
+
+priv fn proposal(origin: str, presentation: str) -> str {
+    call("proposal_identity_payload", "\"proposal_id\":1,\"proposal_type\":2,\"tenant_id\":3,\"project_id\":4,\"doc_id\":5,\"base_version\":6,\"base_checksum\":7,\"head_checksum\":8,\"author\":9,\"origin\":$origin,\"message\":10,\"semantic_ops\":[],\"presentation_ops\":[],\"interaction_ops\":[],\"candidate_semantic\":{},\"candidate_presentation\":$presentation,\"candidate_interaction\":{}")
+}
+
+test "proposal payloads hash complete candidates and name only native agents" {
+    let digest = sha256_hex("{\"interaction\":{},\"presentation\":{\"a\":1},\"semantic\":{}}")
+    assert proposal("\"native_agent\"", "{\"a\":1}").contains("\"candidate_checksum\":\"$digest\",\"author\":9,\"origin\":\"native_agent\",")
+    assert proposal("\"other\"", "null").contains("\"candidate_checksum\":null,\"author\":9,\"message\":10,")
+    assert proposal("1", "null") == "bad_string_field"
+    for op in ["proposal_identity_payload", "proposal_canonical_sha256", "dashboard_query_fingerprint"] {
+        assert call(op, "\"payload_error\":true") == "Out of range float values are not JSON compliant"
+        assert call(op, "\"payload_error\":false") == "bad_request_keys"
+    }
+    assert call("proposal_canonical_sha256", "\"payload\":{\"b\":1,\"a\":2.0}") == sha256_hex("{\"a\":2.0,\"b\":1}")
+}
+
+priv fn fingerprint(select: str, group: str, filters: str) -> str {
+    call("dashboard_query_fingerprint", "\"from_datasource\":\"d\",\"select\":$select,\"group_by\":$group,\"filters\":$filters,\"limit\":5")
+}
+
+priv fn expression(kind: str, children: str) -> str {
+    "{\"kind\":\"$kind\",\"name\":\"n\",\"entity\":null,\"op\":null,\"value\":7,\"children\":$children,\"extra\":1}"
+}
+
+test "query fingerprints drop values outside literals" {
+    let literal = "{\"children\":[],\"entity\":null,\"kind\":\"literal\",\"name\":\"n\",\"op\":null,\"value\":7}"
+    let call_node = "{\"children\":[$literal],\"entity\":null,\"kind\":\"call\",\"name\":\"n\",\"op\":null,\"value\":null}"
+    let expected = "{\"filters\":[{\"expression\":$literal,\"op\":\"eq\",\"values\":[1]}],\"from_datasource\":\"d\",\"group_by\":[],\"limit\":5,\"select\":[$call_node]}"
+    let leaf = expression("literal", "[]")
+    let filter = "[{\"op\":\"eq\",\"expression\":$leaf,\"values\":[1],\"more\":2}]"
+    assert fingerprint("[${expression("call", "[$leaf]")}]", "[]", filter) == sha256_hex(expected)
+}
+
+test "query fingerprints refuse malformed parts in order" {
+    assert fingerprint("[1]", "1", "1") == "bad_group_by"
+    assert fingerprint("[1]", "[]", "1") == "bad_filters"
+    assert fingerprint("1", "1", "1") == "bad_select"
+    assert fingerprint("[1]", "[]", "[1]") == "bad_expression"
+    assert fingerprint("[${expression("call", "1")}]", "[]", "[]") == "bad_expression"
+    assert fingerprint("[${expression("call", "[{}]")}]", "[]", "[]") == "bad_expression"
+    assert fingerprint("[]", "[]", "[1]") == "bad_filter"
+    assert fingerprint("[]", "[]", "[{\"op\":1}]") == "bad_filter"
+    assert fingerprint("[]", "[]", "[{\"op\":1,\"expression\":1}]") == "bad_expression"
+    assert fingerprint("[]", "[]", "[{\"op\":1,\"expression\":${expression("x", "[]")}}]") == "bad_filter"
+}
+
+priv fn element(name: str) -> str { call("toolkit_validate_element_name", "\"name\":$name") }
+
+test "element names refuse injection characters" {
+    assert element("\"Sales (YTD) - 5%/a.b&c\"") == "null"
+    assert element("1") == "name must be a string"
+    assert element("\"\"") == "name must not be empty"
+    assert element("\"${std.text.repeat("\u{e9}", 513)}\"") == "name exceeds maximum length"
+    assert element("\" a\"") == "name contains disallowed characters: ' a'"
+    assert element("\"a\\n\"") == "name contains disallowed characters: 'a\\n'"
+    assert element("\"a;b\"") == "name contains disallowed characters: 'a;b'"
+    assert element("\"\u{e9}\"") == "name contains disallowed characters: '\u{e9}'"
+    assert element("\"__class__\"") == "dunder names are not allowed: '__class__'"
+}
+
+test "targets outside the allowlist are refused" {
+    let tail = "allowlist=['entity', 'filter', 'metric', 'parameter', 'relationship', 'rls_intent']"
+    assert call("toolkit_validate_target", "\"target\":\"metric\",\"target_repr\":1") == "null"
+    assert call("toolkit_validate_target", "\"target\":\"sql\",\"target_repr\":1") == "target not allowed: 'sql'; $tail"
+    assert call("toolkit_validate_target", "\"target\":null,\"target_repr\":\"None\"") == "target not allowed: None; $tail"
+    assert call("toolkit_validate_target", "\"target\":null,\"target_repr\":1") == "bad_string_field"
+}

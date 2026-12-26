@@ -1,0 +1,443 @@
+namespace dv.dataset_snapshot
+
+priv const HEADER_WINDOW: u64 = 8192
+priv const MAX_HEADER_BYTES: u64 = 16777216
+priv const MAX_RUN: u64 = 4294967295
+
+@derive(Copy)
+priv struct Hybrid {
+    at: u64
+    end: u64
+    width: u64
+    left: u64
+    packed: bool
+    value: u64
+    bit: u64
+}
+
+@derive(Copy, Eq)
+priv enum PageKind {
+    Plain
+    Indexed
+    Runs
+}
+
+struct ColumnReader {
+    physical: Physical
+    kind: PhysicalType
+    width: u64
+    nullable: bool
+    codec: i64
+    at: u64
+    end: u64
+    left: u64
+    raw_left: u64
+    dictionary: Vec<u8>
+    starts: Vec<u64>
+    page: Vec<u8>
+    page_left: u64
+    page_kind: PageKind
+    levels: Hybrid
+    indexes: Hybrid
+    value_at: u64
+    bit_at: u64
+}
+
+struct Decoded {
+    kind: PhysicalType
+    width: u64
+    nanos: bool
+    rows: u64
+    valid: std.bytes.Bytes
+    values: std.bytes.Bytes
+    ends: Vec<u64>
+}
+
+priv struct PageHeader {
+    kind: i64
+    raw: u64
+    stored_size: u64
+    head: u64
+    node: Node
+}
+
+priv fn Hybrid.over(at: u64, end: u64, width: u64) -> Hybrid {
+    Hybrid { at, end, width, left: 0, packed: false, value: 0, bit: 0 }
+}
+
+priv fn Hybrid.start_run(mut runs: Hybrid, data: [u8]) fails { Broken } {
+    let head = varint(data[0..runs.end], mut runs.at)?
+    let size = head >> 1
+    if size == 0 || size > MAX_RUN { fail Broken { at: runs.at } }
+    runs.packed = head & 1 == 1
+    if runs.packed {
+        runs.left = size * 8
+        runs.bit = runs.at * 8
+        runs.at = std.num.min(runs.at + size * runs.width, runs.end)
+        return
+    }
+    runs.left = size
+    runs.value = 0
+    for i in 0..(runs.width + 7) / 8 {
+        runs.value |= next_byte(data[0..runs.end], mut runs.at)?.to_u64() << (i * 8)
+    }
+}
+
+priv fn Hybrid.next(mut runs: Hybrid, data: [u8]) -> u64 fails { Broken } {
+    if runs.left == 0 { runs.start_run(data)? }
+    runs.left -= 1
+    if !runs.packed { return runs.value }
+    if (runs.bit + runs.width + 7) / 8 > runs.end { fail Broken { at: runs.at } }
+    let value: u64 = 0
+    for i in 0..runs.width {
+        let place = runs.bit + i
+        value |= ((data[place / 8] >> (place % 8).to_u8()) & 1).to_u64() << i
+    }
+    runs.bit += runs.width
+    value
+}
+
+fn ColumnReader.open(leaf: Leaf, kind: PhysicalType, chunk: ChunkMeta, rows: u64, size: u64, max_raw: u64) -> ColumnReader
+    fails { Broken } {
+    if chunk.stored_bytes < 0 { fail broken() }
+    let stored_size = chunk.stored_bytes.to_u64()
+    if chunk.start > size || stored_size > size - chunk.start { fail broken() }
+    ColumnReader {
+        physical: leaf.physical, kind, width: leaf.width, nullable: leaf.nullable, codec: chunk.codec, at: chunk.start,
+        end: chunk.start + stored_size, left: rows, raw_left: max_raw, dictionary: [], starts: [], page: [],
+        page_left: 0, page_kind: .Plain, levels: Hybrid.over(0, 0, 1), indexes: Hybrid.over(0, 0, 0), value_at: 0, bit_at: 0,
+    }
+}
+
+priv fn page_header_at(fd: std.os.Fd, at: u64, end: u64) -> PageHeader needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    let window = HEADER_WINDOW
+    loop {
+        let size = std.num.min(window, end - at)
+        let raw = std.sys.Fs.read_exact_at(fd, at, size)?
+        let used: u64 = 0
+        let parsed: Option<Node> = try read_node(raw.view_of(), mut used, THRIFT_STRUCT, 0)
+        if parsed is .Some(node) {
+            check_node(node, .Page)?
+            return PageHeader { kind: node.need(1)?, raw: node.size(2)?, stored_size: node.size(3)?, head: used, node }
+        }
+        if size == end - at || window >= MAX_HEADER_BYTES { fail Broken { at } }
+        window *= 8
+    }
+}
+
+priv fn unpacked(codec: i64, body: [u8], raw: u64) -> Vec<u8> fails { Broken } {
+    let out: Vec<u8> = match codec {
+        0 => std.slice.to_vec(body),
+        6 => {
+            if raw == 0 && body.is_empty() { return [] }
+            std.compress.zstd.decompress(body, raw) catch { _ => fail broken() }
+        }
+        _ => fail broken(),
+    }
+    if out.len() != raw { fail broken() }
+    out
+}
+
+priv fn plain_size(column: ColumnReader, data: [u8], at: u64) -> u64 fails { Broken } {
+    let size: u64 = match column.physical {
+        .Int32 => 4,
+        .Int64 | .Double => 8,
+        .Fixed => column.width,
+        .ByteArray => {
+            if data.len() - at < 4 { fail Broken { at } }
+            4 + std.bytes.load_u32_le(data, at).to_u64()
+        }
+        .Int96 => 12,
+        .Boolean | .Float => fail Broken { at },
+    }
+    if size > data.len() - at { fail Broken { at } }
+    size
+}
+
+priv fn ColumnReader.set_dictionary(mut column: ColumnReader, header: PageHeader, move data: Vec<u8>) fails { Broken } {
+    let .Some(info) = header.node.get(7) else { fail broken() }
+    let encoding = info.need(2)?
+    if !column.dictionary.is_empty() || !column.starts.is_empty() || (encoding != 0 && encoding != 2) { fail broken() }
+    let at: u64 = 0
+    for _ in 0..info.size(1)? {
+        column.starts.push(at)
+        at += plain_size(column, data.view_of(), at)?
+    }
+    column.dictionary = move data
+}
+
+priv fn ColumnReader.set_values(mut column: ColumnReader, encoding: i64, start: u64) fails { Broken } {
+    let size = column.page.len()
+    column.value_at = start
+    column.bit_at = start * 8
+    match encoding {
+        0 => { column.page_kind = .Plain }
+        2 | 8 => {
+            column.page_kind = .Indexed
+            let width: u64 = if start < size { column.page[start].to_u64() } else { 0 }
+            if width > 32 { fail broken() }
+            column.indexes = Hybrid.over(std.num.min(start + 1, size), size, width)
+        }
+        3 => {
+            if column.physical != .Boolean || size - start < 4 { fail broken() }
+            let length = std.bytes.load_u32_le(column.page.view_of(), start).to_u64()
+            if length > size - start - 4 { fail broken() }
+            column.page_kind = .Runs
+            column.indexes = Hybrid.over(start + 4, start + 4 + length, 1)
+        }
+        _ => {
+            let raw = column.page.view_of()
+            let plain = plain_values(encoding, raw[start..], column.physical, column.width, column.page_left, column.raw_left)?
+            let page = std.bytes.Bytes.with_capacity(start + plain.len())
+            page.push_bytes(raw[0..start])
+            page.push_bytes(plain.view_of())
+            column.page = page.into_vec()
+            column.page_kind = .Plain
+        }
+    }
+}
+
+priv fn packed_levels(levels: Vec<u8>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let groups = (levels.len() + 7) / 8
+    let head = (groups << 1) | 1
+    while head >= 0x80 {
+        out.push_byte((head & 0x7f).to_u8() | 0x80)
+        head = head >> 7
+    }
+    out.push_byte(head.to_u8())
+    for group in 0..groups {
+        let packed: u8 = 0
+        for i in 0..8u64 {
+            let at = group * 8 + i
+            if at < levels.len() && levels[at] == 1 { packed = packed | (1u8 << i.to_u8()) }
+        }
+        out.push_byte(packed)
+    }
+    out
+}
+
+priv fn ColumnReader.widen_levels(mut column: ColumnReader) fails { Broken } {
+    let used = (column.page_left + 7) / 8
+    let levels = packed_levels(bit_packed_levels(column.page.view_of(), column.page_left)?)
+    let page = std.bytes.Bytes.with_capacity(column.page.len() + 16)
+    page.push_u32_le(levels.len().to_u32())
+    page.push_bytes(levels.view_of())
+    page.push_bytes(column.page.view_of()[used..])
+    column.page = page.into_vec()
+}
+
+priv fn ColumnReader.set_page(mut column: ColumnReader, header: PageHeader, body: [u8]) fails { Broken } {
+    let .Some(info) = header.node.get(5) else { fail broken() }
+    column.page = unpacked(column.codec, body, header.raw)?
+    column.page_left = info.size(1)?
+    if column.page_left > column.left { fail broken() }
+    let start: u64 = 0
+    if column.nullable {
+        if info.need(3)? == 4 { column.widen_levels()? } else if info.need(3)? != 3 { fail broken() }
+        if column.page.len() < 4 { fail broken() }
+        let length = std.bytes.load_u32_le(column.page.view_of(), 0).to_u64()
+        if length > column.page.len() - 4 { fail broken() }
+        start = 4 + length
+        column.levels = Hybrid.over(4, start, 1)
+    }
+    column.set_values(info.need(2)?, start)?
+}
+
+priv fn ColumnReader.set_page_v2(mut column: ColumnReader, header: PageHeader, body: [u8]) fails { Broken } {
+    let .Some(info) = header.node.get(8) else { fail broken() }
+    let levels = info.size(5)?
+    let _ = info.size(2)?
+    let _ = info.size(3)?
+    if info.size(6)? != 0 || levels > body.len() || levels > header.raw { fail broken() }
+    if !column.nullable && levels != 0 { fail broken() }
+    let packed = info.flag(7) ?? true
+    let values = unpacked(if packed { column.codec } else { 0 }, body[levels..], header.raw - levels)?
+    let page = std.bytes.Bytes.with_capacity(header.raw)
+    page.push_bytes(body[0..levels])
+    page.push_bytes(values.view_of())
+    column.page = page.into_vec()
+    column.page_left = info.size(1)?
+    if column.page_left > column.left { fail broken() }
+    column.levels = Hybrid.over(0, levels, 1)
+    column.set_values(info.need(4)?, levels)?
+}
+
+priv fn ColumnReader.load_page(mut column: ColumnReader, fd: std.os.Fd) needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    if column.at >= column.end { fail broken() }
+    let header = page_header_at(fd, column.at, column.end)?
+    let start = column.at + header.head
+    if header.stored_size > column.end - start || header.raw > column.raw_left { fail broken() }
+    column.raw_left -= header.raw
+    column.at = start + header.stored_size
+    if header.kind == 1 { return }
+    let body = std.sys.Fs.read_exact_at(fd, start, header.stored_size)?
+    match header.kind {
+        0 => { column.set_page(header, body.view_of())? }
+        2 => { column.set_dictionary(header, unpacked(column.codec, body.view_of(), header.raw)?)? }
+        3 => { column.set_page_v2(header, body.view_of())? }
+        _ => fail broken(),
+    }
+}
+
+priv fn ColumnReader.next_page(mut column: ColumnReader, fd: std.os.Fd) needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    while column.page_left == 0 { column.load_page(fd)? }
+}
+
+fn ColumnReader.finish(mut column: ColumnReader, fd: std.os.Fd) needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    if column.left > 0 { fail broken() }
+    while column.at < column.end {
+        column.load_page(fd)?
+        if column.page_left != 0 { fail broken() }
+    }
+}
+
+fn Decoded.new(field: PhysicalField) -> Decoded {
+    let kind = field.physical_type
+    let width: u64 = match kind {
+        .Boolean => 1,
+        .Int64 | .Float64 | .Timestamp => 8,
+        .Decimal => 16,
+        .Date => 4,
+        .String => 0,
+    }
+    Decoded { kind, width, nanos: is_nanos(field), rows: 0, valid: std.bytes.Bytes.new(), values: std.bytes.Bytes.new(), ends: [] }
+}
+
+fn Decoded.memory(decoded: Decoded) -> u64 {
+    let bits = (decoded.rows + 7) / 8
+    let values = if decoded.kind == .Boolean { bits } else { decoded.values.len() }
+    values + bits + decoded.ends.len() * 4 + 128
+}
+
+priv fn Decoded.add_null(mut decoded: Decoded) {
+    decoded.rows += 1
+    decoded.valid.push_byte(0)
+    for _ in 0..decoded.width { decoded.values.push_byte(0) }
+    if decoded.kind == .String { decoded.ends.push(decoded.values.len()) }
+}
+
+priv fn push_signed(mut out: std.bytes.Bytes, value: i64) {
+    out.push_u64_le(value.cast_unsigned())
+    out.push_u64_le(if value < 0 { std.u64.MAX } else { 0 })
+}
+
+priv fn push_reversed(mut out: std.bytes.Bytes, data: [u8]) fails { Broken } {
+    if data.is_empty() || data.len() > 16 { fail broken() }
+    for i in 0..data.len() { out.push_byte(data[data.len() - 1 - i]) }
+    let fill: u8 = if data[0] >= 0x80 { 0xff } else { 0 }
+    for _ in data.len()..16 { out.push_byte(fill) }
+}
+
+priv fn Decoded.add(mut decoded: Decoded, physical: Physical, data: [u8]) fails { Broken } {
+    if decoded.kind == .Decimal {
+        match physical {
+            .Int32 => { push_signed(mut decoded.values, std.bytes.load_u32_le(data, 0).cast_signed().to_i64()) }
+            .Int64 => { push_signed(mut decoded.values, std.bytes.load_u64_le(data, 0).cast_signed()) }
+            .ByteArray => { push_reversed(mut decoded.values, data[4..])? }
+            .Fixed => { push_reversed(mut decoded.values, data)? }
+            .Boolean | .Int96 | .Float | .Double => fail broken(),
+        }
+    } else if decoded.kind == .String {
+        if physical != .ByteArray || !std.bytes.is_valid_utf8(data[4..]) { fail broken() }
+        decoded.values.push_bytes(data[4..])
+        decoded.ends.push(decoded.values.len())
+    } else if physical == .Int96 && decoded.kind == .Timestamp {
+        decoded.values.push_u64_le(legacy_timestamp(data, decoded.nanos).cast_unsigned())
+    } else {
+        if data.len() != decoded.width { fail broken() }
+        decoded.values.push_bytes(data)
+    }
+    decoded.rows += 1
+    decoded.valid.push_byte(1)
+}
+
+priv fn Decoded.add_flag(mut decoded: Decoded, value: bool) {
+    decoded.values.push_byte(if value { 1 } else { 0 })
+    decoded.rows += 1
+    decoded.valid.push_byte(1)
+}
+
+priv fn ColumnReader.add_boolean(mut column: ColumnReader, mut decoded: Decoded) fails { Broken } {
+    if column.page_kind == .Runs {
+        decoded.add_flag(column.indexes.next(column.page.view_of())? == 1)
+        return
+    }
+    if column.page_kind != .Plain || column.bit_at / 8 >= column.page.len() { fail broken() }
+    let byte = column.page[column.bit_at / 8]
+    decoded.add_flag((byte >> (column.bit_at % 8).to_u8()) & 1 == 1)
+    column.bit_at += 1
+}
+
+priv fn ColumnReader.add_value(mut column: ColumnReader, mut decoded: Decoded) fails { Broken } {
+    if column.physical == .Boolean { return column.add_boolean(mut decoded)? }
+    if column.page_kind == .Plain {
+        let size = plain_size(column, column.page.view_of(), column.value_at)?
+        decoded.add(column.physical, column.page[column.value_at..column.value_at + size])?
+        column.value_at += size
+        return
+    }
+    let index = column.indexes.next(column.page.view_of())?
+    if index >= column.starts.len() { fail broken() }
+    let start = column.starts[index]
+    let size = plain_size(column, column.dictionary.view_of(), start)?
+    decoded.add(column.physical, column.dictionary[start..start + size])?
+}
+
+fn ColumnReader.pull(mut column: ColumnReader, fd: std.os.Fd, count: u64, mut decoded: Decoded)
+    needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    if count > column.left { fail broken() }
+    for _ in 0..count {
+        if column.page_left == 0 { column.next_page(fd)? }
+        if column.nullable && column.levels.next(column.page.view_of())? == 0 {
+            decoded.add_null()
+        } else {
+            column.add_value(mut decoded)?
+        }
+        column.page_left -= 1
+        column.left -= 1
+    }
+}
+
+fn Decoded.slot(decoded: Decoded, at: u64) -> Slot {
+    if decoded.valid.byte(at) == 0 { return .Null }
+    let values = decoded.values.view_of()
+    match decoded.kind {
+        .Boolean => .Flag { value: values[at] == 1 },
+        .Int64 | .Timestamp => .Whole { value: std.bytes.load_u64_le(values, at * 8).cast_signed() },
+        .Date => .Whole { value: std.bytes.load_u32_le(values, at * 4).cast_signed().to_i64() },
+        .Float64 => .Real { value: std.f64.from_bits(std.bytes.load_u64_le(values, at * 8)) },
+        .Decimal => .Exact {
+            value: dv.wide.Wide {
+                low: std.bytes.load_u64_le(values, at * 16),
+                high: std.bytes.load_u64_le(values, at * 16 + 8).cast_signed(),
+            },
+        },
+        .String => {
+            let start = if at == 0 { 0 } else { decoded.ends[at - 1] }
+            .Text { value: std.text.from_utf8_lossy(values[start..decoded.ends[at]]) }
+        }
+    }
+}
+
+fn Decoded.into_array(move decoded: Decoded, field: PhysicalField) -> arrow.Array fails { arrow.Error } {
+    if decoded.kind == .Boolean {
+        let flags = arrow.BooleanBuilder.with_capacity(decoded.rows)
+        for i in 0..decoded.rows {
+            if decoded.valid.byte(i) == 1 { flags.append(decoded.values.byte(i) == 1) } else { flags.append_null() }
+        }
+        return flags.finish()
+    }
+    if decoded.kind == .String {
+        let texts = arrow.StringBuilder.with_capacity(decoded.rows, decoded.values.len())
+        for i in 0..decoded.rows {
+            if decoded.slot(i) is .Text { value } { texts.append(value)? } else { texts.append_null() }
+        }
+        return texts.finish()
+    }
+    let nulls = arrow.NullBuilder.with_capacity(decoded.rows)
+    for i in 0..decoded.rows { if decoded.valid.byte(i) == 1 { nulls.append_valid() } else { nulls.append_null() } }
+    let rows = decoded.rows
+    let values = arrow.Buffer.from_bytes(move decoded.values)
+    .Primitive(arrow.PrimitiveArray.from_parts(arrow_type(field), values, nulls.finish(), 0, rows)?)
+}

@@ -1,0 +1,239 @@
+namespace dv.dataviz_mcp
+
+priv const FRESH_TURNS: u64 = 2
+priv const STARTED_TURNS: u64 = 1
+
+pub struct Wire {
+    link: Link
+    remaining: u64
+    chunks: Option<ChunkReader>
+    wants_continue: bool
+    broken: bool
+    started: bool
+}
+
+pub enum Arrival {
+    Whole { head: RequestHead }
+    Refused { status: u16 }
+    Gone
+}
+
+pub fn Wire.over(move link: Link) -> Wire { Wire { link, remaining: 0, chunks: .None, wants_continue: false, broken: false, started: false } }
+
+pub fn Wire.close(move wire: Wire) needs { std.sys.Net, std.sys.Poll } {
+    let Wire { link, .. } = move wire
+    link.close()
+}
+
+pub fn Wire.next_request(mut wire: Wire, config: HttpServerConfig, load: Load) -> Arrival needs { Wires } {
+    let deadline = std.sys.Clock.now() + config.header_timeout_ms * NS_PER_MILLISECOND
+    let seen: u64 = 0
+    let fresh = !wire.link.received.is_empty()
+    loop {
+        if fresh {
+            fresh = false
+            match read_head(wire.link.received.view_of(), mut seen) {
+                .Whole { head } => {
+                    wire.link.received.consume(head.size)
+                    wire.remaining = head.length
+                    wire.chunks = if head.chunked { .Some(ChunkReader.new()) } else { .None }
+                    wire.wants_continue = head.wants_continue
+                    wire.started = false
+                    return .Whole { head: head.clone() }
+                }
+                .Refused { status } => return .Refused { status },
+                .Dropped => return .Gone,
+                .More => {}
+            }
+        }
+        let now = std.sys.Clock.now()
+        if wire.link.ended || now >= deadline || load.stops() && wire.link.received.is_empty() { return .Gone }
+        match wire.link.wait(true, false, std.num.min<u64>(deadline, now + WIRE_SLICE_NS)) {
+            .Readable => fresh = wire.link.receive(MAX_HEAD_BYTES - wire.link.received.len()) > 0,
+            .Cancelled => return .Gone,
+            _ => {}
+        }
+    }
+}
+
+priv fn Wire.has_unread_body(wire: Wire) -> bool { wire.chunks.is_some() || wire.remaining > 0 }
+
+priv fn Wire.take_received(mut wire: Wire, mut body: std.bytes.Bytes, limit: u64) fails { HttpReply } {
+    let .Some(reader) = wire.chunks.clone() else {
+        let taken = std.num.min<u64>(wire.remaining, wire.link.received.len())
+        body.push_bytes(wire.link.received.view_of()[0..taken])
+        wire.link.received.consume(taken)
+        wire.remaining -= taken
+        if body.len() > limit { fail json_error(413, "PAYLOAD_TOO_LARGE") }
+        return ()
+    }
+    let used: u64 = 0
+    let outcome: Result<(), ChunkProblem> = try reader.feed(wire.link.received.view_of(), mut used, mut body, limit)
+    wire.link.received.consume(used)
+    wire.chunks = if reader.is_done() { .None } else { .Some(reader) }
+    match outcome {
+        .Ok(_) => {}
+        .Err(.TooLarge) => fail json_error(413, "PAYLOAD_TOO_LARGE"),
+        .Err(.Malformed) => {
+            wire.broken = true
+            fail json_error(400, "INVALID_REQUEST")
+        }
+    }
+}
+
+priv fn Wire.skip_body(mut wire: Wire) needs { std.sys.Net } {
+    if wire.broken || !wire.has_unread_body() { return () }
+    if wire.link.received.is_empty() { let _ = wire.link.receive(WIRE_READ_BYTES) }
+    if wire.chunks.clone() is .Some(reader) {
+        let used: u64 = 0
+        let outcome: Result<(), ChunkProblem> = try reader.skip(wire.link.received.view_of(), mut used, if wire.started { STARTED_TURNS } else { FRESH_TURNS })
+        wire.link.received.consume(used)
+        wire.broken = outcome.is_err()
+        wire.chunks = if reader.is_done() { .None } else { .Some(reader) }
+        return ()
+    }
+    let taken = std.num.min<u64>(wire.remaining, wire.link.received.len())
+    wire.link.received.consume(taken)
+    wire.remaining -= taken
+}
+
+priv fn Wire.interrupted(mut wire: Wire) -> HttpReply {
+    wire.broken = true
+    json_error(400, "INVALID_REQUEST")
+}
+
+priv fn Wire.collect_body(mut wire: Wire, config: HttpServerConfig) -> std.bytes.Bytes needs { Wires } fails { HttpReply } {
+    let deadline = std.sys.Clock.now() + config.timeout_ms * NS_PER_MILLISECOND
+    let body = std.bytes.Bytes.new()
+    wire.started = true
+    if wire.wants_continue {
+        wire.wants_continue = false
+        let go_on = std.bytes.Bytes.new()
+        go_on.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        if !wire.link.write_all(go_on) { fail wire.interrupted() }
+    }
+    loop {
+        wire.take_received(mut body, config.max_request_body_bytes)?
+        if !wire.has_unread_body() { return body }
+        if wire.link.ended { fail wire.interrupted() }
+        match wire.link.wait(true, false, deadline) {
+            .Readable => { let _ = wire.link.receive(WIRE_READ_BYTES) }
+            .Expired => fail timed_out_reply(),
+            _ => fail wire.interrupted(),
+        }
+    }
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    match status {
+        202 => "Accepted",
+        406 => "Not Acceptable",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        _ => http.reason(status),
+    }
+}
+
+priv fn Wire.send(mut wire: Wire, reply: HttpReply, method: str, keeps: bool, is_old: bool) -> bool needs { Wires } {
+    let close = !keeps || wire.has_unread_body() || wire.broken
+    let out = std.bytes.Bytes.new()
+    out.push_str(if is_old { "HTTP/1.0 " } else { "HTTP/1.1 " })
+    out.push_str("${reply.status} ${reason_phrase(reply.status)}\r\n")
+    for (name, value) in reply.headers {
+        if http.is_valid_header_bytes(name, std.bytes.of_str(value).view_of()) { out.push_str("$name: $value\r\n") }
+    }
+    out.push_str("content-length: ${reply.body.len()}\r\n")
+    if !keeps && !is_old { out.push_str("connection: close\r\n") }
+    if keeps && is_old { out.push_str("connection: keep-alive\r\n") }
+    out.push_bytes(http.date_header(std.sys.Clock.wall()))
+    out.push_str("\r\n")
+    if method != "HEAD" { out.push_str(reply.body) }
+    let sent = wire.link.write_all(out)
+    if sent && close { wire.link.linger() }
+    sent && !close
+}
+
+priv fn Wire.client_left(mut wire: Wire) -> bool needs { std.sys.Net } {
+    let _ = wire.link.receive(WIRE_READ_BYTES)
+    wire.link.ended
+}
+
+priv fn Wire.attend(mut wire: Wire, server: HttpServer, load: Load, job: HttpJob) -> Option<Verdict>
+    needs { Backend, Wires, std.tasks.Tasks } {
+    let .Some(signal) = wire.link.signal() else { return .None }
+    let answers = job.errand is .Answer { .. }
+    let deadline = std.sys.Clock.now() + answer_limit_ms(server.config) * NS_PER_MILLISECOND
+    let verdict: Option<Verdict> = scope {
+        let task = fork {
+            let found = run_job(server, load, job)
+            let _ = signal.signal()
+            found
+        }
+        let wake = loop {
+            let watches = !wire.has_unread_body() && wire.link.received.is_empty()
+            let now = std.sys.Clock.now()
+            match wire.link.wait(watches, true, std.num.min<u64>(deadline, now + WIRE_SLICE_NS)) {
+                .Finished => break Wake.Finished,
+                .Readable => if wire.client_left() { break Wake.Cancelled },
+                .Cancelled => break Wake.Cancelled,
+                .Expired => if answers && now >= deadline { break Wake.Expired },
+            }
+        }
+        if wake == .Finished { .Some(task.join_ok()) } else {
+            task.cancel()
+            if wake == .Cancelled { .None } else {
+                .Some(Verdict.Replied { reply: timed_out_reply() })
+            }
+        }
+    }
+    std.sync.InboxSignal.release(move signal)
+    verdict
+}
+
+priv fn Wire.settle(mut wire: Wire, server: HttpServer, load: Load, request: HttpRequest) -> Option<HttpReply>
+    needs { Backend, Wires, std.tasks.Tasks } fails { HttpReply } {
+    let token = check_request(server.config, request)?
+    let verify = HttpJob { stream: 0, request: request.clone(), errand: .Verify { token: token.clone() } }
+    match wire.attend(server, load, verify) {
+        .Some(.Admitted) => {}
+        .Some(.Replied { reply }) => return .Some(reply.clone()),
+        .None => return .None,
+    }
+    let body = wire.collect_body(server.config)?
+    let answer = HttpJob { stream: 0, request: request.clone(), errand: .Answer { token, body: std.slice.to_vec(body.view_of()) } }
+    match wire.attend(server, load, answer) {
+        .Some(.Replied { reply }) => .Some(reply.clone()),
+        _ => .None,
+    }
+}
+
+priv fn Wire.respond(mut wire: Wire, server: HttpServer, load: Load, room: Room, request: HttpRequest) -> Option<HttpReply>
+    needs { Backend, Wires, std.tasks.Tasks } {
+    if !load.enter(room) { return .Some(json_error(429, "RATE_LIMITED")) }
+    let outcome = try wire.settle(server, load, request)
+    load.leave()
+    match outcome {
+        .Ok(reply) => reply.clone(),
+        .Err(reply) => .Some(reply.clone()),
+    }
+}
+
+pub fn converse_http1(server: HttpServer, load: Load, room: Room, move link: Link) needs { Backend, Wires, std.tasks.Tasks } {
+    let wire = Wire.over(move link)
+    loop {
+        match wire.next_request(server.config, load) {
+            .Whole { head } => {
+                let .Some(reply) = wire.respond(server, load, room, head.request) else { break () }
+                wire.skip_body()
+                if !wire.send(reply.secured(), head.request.method, head.keeps && !load.stops(), head.is_old) { break () }
+            }
+            .Refused { status } => {
+                let _ = wire.send(plain_reply(status, ""), "", false, false)
+                break ()
+            }
+            .Gone => break (),
+        }
+    }
+    wire.close()
+}

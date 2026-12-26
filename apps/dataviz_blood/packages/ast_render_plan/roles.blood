@@ -1,0 +1,157 @@
+namespace dv.ast_render_plan
+
+@derive(Copy)
+priv struct Axis {
+    vertical: bool
+    index: u64
+}
+
+priv struct Level {
+    index: u64
+    field: str
+}
+
+priv fn encoding_role(channel: str) -> str {
+    match channel {
+        "color" => "color",
+        "geometry" => "shape",
+        "label" | "text" => "label",
+        "pages" => "play",
+        "path" => "series",
+        "size" => "size",
+        "wedge-size" => "value",
+        _ => "detail",
+    }
+}
+
+priv fn field_role(family: str) -> Option<str> {
+    match family {
+        "x_axis" | "y_axis" | "value" | "series" | "color" | "size" | "label" | "filter_target" | "tooltip" | "row" | "column" | "target_metric" | "comparison_metric" | "path" | "play" => .Some(family.clone()),
+        _ => .None,
+    }
+}
+
+priv fn presented_role(kind: str, family: str) -> Option<str> {
+    if family != "detail" { return field_role(family) }
+    match kind {
+        "table" => .Some("row"),
+        "box_plot" | "circle_view" | "density" | "packed_bubbles" | "polygon" | "sankey" | "word_cloud" => .Some("detail"),
+        _ => .None,
+    }
+}
+
+priv fn has_role(roles: Vec<Role>, name: str) -> bool {
+    for role in roles {
+        if role.name == name { return true }
+    }
+    false
+}
+
+priv fn add_role(mut roles: Vec<Role>, name: str, reference: str) {
+    if reference.is_empty() { return }
+    for role in roles {
+        if role.reference == reference && (role.name == name || role.name.starts_with("${name}_")) { return }
+    }
+    let key = name.clone()
+    let index: u64 = 1
+    while has_role(roles, key) {
+        index += 1
+        key = "${name}_$index"
+    }
+    roles.push(Role { name: key, reference: reference.clone() })
+}
+
+priv fn set_role(mut roles: Vec<Role>, name: str, reference: str) {
+    for i in 0..roles.len() {
+        if roles[i].name == name {
+            roles[i].reference = reference.clone()
+            return
+        }
+    }
+    roles.push(Role { name: name.clone(), reference: reference.clone() })
+}
+
+priv fn role_family(role: str) -> str {
+    let .Some(parts) = rsplit_once(role, "_") else { return role.clone() }
+    if is_ascii_digits(parts.1) { parts.0.clone() } else { role.clone() }
+}
+
+priv fn axis_role(role: str) -> Option<Axis> {
+    let vertical = role.starts_with("y_axis")
+    if !vertical && !role.starts_with("x_axis") { return .None }
+    let rest = role[6..].clone()
+    if rest.is_empty() { return .Some(Axis { vertical, index: 0 }) }
+    let .Some(digits) = strip_prefix(rest, "_") else { return .None }
+    if !is_ascii_digits(digits) { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(index) = parsed else { return .None }
+    .Some(Axis { vertical, index })
+}
+
+priv fn axis_levels(visual: Visual) -> Vec<str> {
+    let horizontal: Vec<Level> = []
+    let vertical: Vec<Level> = []
+    for role in visual.roles {
+        let .Some(axis) = axis_role(role.name) else { continue }
+        let .Some(field) = strip_prefix(role.reference, "field:") else { continue }
+        let level = Level { index: axis.index, field }
+        if axis.vertical { vertical.push(level) } else { horizontal.push(level) }
+    }
+    let chosen = if vertical.len() >= horizontal.len() { vertical } else { horizontal }
+    if chosen.len() < 2 { return [] }
+    chosen.sort_by { a, b => if a.index == b.index { a.field.cmp(b.field) } else { a.index.cmp(b.index) } }
+    let ordered: Vec<str> = []
+    for level in chosen {
+        if !holds_text(ordered, level.field) { ordered.push(level.field.clone()) }
+    }
+    if ordered.len() >= 2 { ordered } else { [] }
+}
+
+priv fn belongs(levels: Vec<str>, declared: Vec<str>) -> bool {
+    let cursor: u64 = 0
+    for level in levels {
+        while cursor < declared.len() && declared[cursor] != level { cursor += 1 }
+        if cursor >= declared.len() { return false }
+        cursor += 1
+    }
+    true
+}
+
+priv fn pill_operation(prefix: str) -> Option<str> {
+    match prefix {
+        "sum" | "avg" | "min" | "max" | "median" | "count" => .Some(prefix.clone()),
+        "med" => .Some("median"),
+        "cnt" => .Some("count"),
+        "cntd" | "ctd" => .Some("count_distinct"),
+        _ => .None,
+    }
+}
+
+priv fn is_statistic(prefix: str) -> bool {
+    prefix == "std" || prefix == "stp" || prefix == "var" || prefix == "vrp" || (prefix.starts_with("p") && is_ascii_digits(prefix[1..]))
+}
+
+priv fn is_virtual(name: str) -> bool {
+    match name {
+        "Forecast Indicator" | "Geometry (generated)" | "Latitude (generated)" | "Longitude (generated)" | "Measure Names" | "Measure Values" | "Multiple Values" => true,
+        _ => false,
+    }
+}
+
+priv fn is_measure_values(field: str) -> bool {
+    let name = logical(field)
+    name == "Measure Values" || name == "Multiple Values"
+}
+
+priv fn is_quantitative(text: str) -> bool {
+    for marker in [":qk", "sum:", "avg:", "min:", "max:"] {
+        if text.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn instance(pill: str) -> str { dv.pycompat.strip_brackets(last_segment(dv.pycompat.strip(pill))) }
+
+priv fn binding_sources() -> Vec<(str, str)> {
+    [("columns", "x_axis"), ("rows", "y_axis"), ("measures", "value"), ("measure_columns", "series"), ("measure_rows", "value")]
+}

@@ -1,0 +1,172 @@
+namespace dv.dax_parser.calendar_table
+
+pub const BYTES: u64 = 33554432
+priv const CELLS: u64 = 4000000
+priv const ROWS: u64 = 100000
+priv const STEPS: u64 = 50000000
+priv const REQUEST_FIELDS: [str; 4] = ["expression", "today", "source", "max_rows"]
+
+pub struct Request {
+    pub expression: str
+    pub today: Option<str>
+    pub source: dv.dax_parser.tables.Source
+    pub max_rows: u64
+}
+
+priv struct Row {
+    today: Option<Scalar>
+    date: Option<Scalar>
+    variables: Vec<Scalar>
+}
+
+priv fn known(value: Option<Scalar>) -> Scalar fails { Unsupported } {
+    let .Some(found) = value else { fail Unsupported {} }
+    found.clone()
+}
+
+priv fn condition(node: Node, row: Row, mut budget: u64) -> bool fails { Unsupported } {
+    let .Bool { value: flag } = evaluate(node, row, mut budget)? else { fail Unsupported {} }
+    flag
+}
+
+priv fn computed(node: Node, row: Row, mut budget: u64) -> Scalar fails { Unsupported } {
+    match node.op {
+        .Constant { value } => value.clone(),
+        .Date => known(row.date)?,
+        .Today => known(row.today)?,
+        .Variable { slot } => {
+            if slot >= row.variables.len() { fail Unsupported {} }
+            row.variables[slot].clone()
+        }
+        .If => {
+            let branch: u64 = if condition(node.args[0], row, mut budget)? { 1 } else { 2 }
+            if branch < node.args.len() { evaluate(node.args[branch], row, mut budget)? } else { .Blank }
+        }
+        .Sign { negative } => signed(negative, evaluate(node.args[0], row, mut budget)?)?,
+        .Binary { operator } => {
+            if operator == Binary.And || operator == Binary.Or {
+                let left = condition(node.args[0], row, mut budget)?
+                if left == (operator == Binary.Or) { return .Bool(left) }
+                return .Bool(condition(node.args[1], row, mut budget)?)
+            }
+            let left = evaluate(node.args[0], row, mut budget)?
+            let right = evaluate(node.args[1], row, mut budget)?
+            binary(operator, left, right)?
+        }
+        .Call { function } => {
+            let args: Vec<Scalar> = []
+            for arg in node.args { args.push(evaluate(arg, row, mut budget)?) }
+            apply(function, args)?
+        }
+    }
+}
+
+priv fn evaluate(node: Node, row: Row, mut budget: u64) -> Scalar fails { Unsupported } {
+    let result = computed(node, row, mut budget)?
+    let cost: u64 = if result is .Text { value: text } { 1 + text.len() / 64 } else { 1 }
+    if cost > budget { fail Unsupported {} }
+    budget -= cost
+    result
+}
+
+priv fn table_rows(table: Table, today: Option<Scalar>, max_rows: u64, given: u64) -> Vec<Vec<std.json.Value>> fails { Unsupported } {
+    let count = (table.end - table.start + 1).to_u64()
+    if count > max_rows || count * (table.columns.len() + 1) > CELLS { fail Unsupported {} }
+    let budget = given
+    let kinds: Vec<Option<u64>> = []
+    for column in table.columns { kinds.push(.None) }
+    let remaining = BYTES
+    let rows: Vec<Vec<std.json.Value>> = []
+    let row = Row { today: today.clone(), date: .None, variables: table.outer.clone() }
+    for serial in table.start..table.end + 1 {
+        let date: Scalar = .Date(serial.to_f64())
+        row.date = .Some(date.clone())
+        row.variables.truncate(table.outer.len())
+        for binding in table.bindings {
+            let value = evaluate(binding, row, mut budget)?
+            row.variables.push(value)
+        }
+        let cells: Vec<std.json.Value> = [to_json(date)]
+        for index in 0..table.columns.len() {
+            let value = evaluate(table.columns[index].node, row, mut budget)?
+            if kind_of(value) is .Some(kind) {
+                if kinds[index] is .Some(expected) && expected != kind { fail Unsupported {} }
+                kinds[index] = .Some(kind)
+            }
+            if value is .Text { value: text } {
+                if text.len() > remaining { fail Unsupported {} }
+                remaining -= text.len()
+            }
+            cells.push(to_json(value))
+        }
+        rows.push(cells)
+    }
+    rows
+}
+
+priv fn is_valid_source(source: dv.dax_parser.tables.Source) -> bool {
+    let width = source.columns.len()
+    if source.table.is_empty() || (width > 0 && source.rows.len() > CELLS / width) { return false }
+    let names = std.BTreeMap.new<str, ()>()
+    for name in source.columns {
+        let key = dv.pycompat.lower(name)
+        if name.is_empty() || names.contains(key) { return false }
+        names.insert(key, ())
+    }
+    for row in source.rows {
+        if row.len() != width { return false }
+        for cell in row { if cell.is_array() || cell.is_object() { return false } }
+    }
+    true
+}
+
+priv fn compute(request: Request) -> dv.dax_parser.tables.Response fails { Unsupported } {
+    if !is_valid_source(request.source) { fail Unsupported {} }
+    let today: Option<Scalar> = .None
+    if request.today is .Some(raw) {
+        if raw.len() != 10 { fail Unsupported {} }
+        today = .Some(parse_date(raw)?)
+    }
+    let parser = Parser {
+        tokens: tokenize(request.expression)?,
+        position: 0,
+        today: today.clone(),
+        budget: STEPS,
+        extremes: std.BTreeMap.new<u64, Range>(),
+        names: [],
+        variables: [],
+        tables: [],
+        in_row: false,
+    }
+    let table = program(mut parser, request.source)?
+    let rows = table_rows(table, today, std.num.min<u64>(request.max_rows, ROWS), parser.budget)?
+    let columns: Vec<str> = ["Date"]
+    for column in table.columns { columns.push(column.name.clone()) }
+    dv.dax_parser.tables.Response { columns, rows }
+}
+
+pub fn compute_typed(request: Request) -> Option<dv.dax_parser.tables.Response> {
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request)
+    response
+}
+
+pub fn read_request(value: std.json.Value) -> Request fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(value, REQUEST_FIELDS)?
+    Request {
+        expression: dv.dax_parser.serde.text(value, REQUEST_FIELDS, 0)?,
+        today: dv.dax_parser.serde.optional_text(value, REQUEST_FIELDS, 1)?,
+        source: dv.dax_parser.tables.source(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 2)?)?,
+        max_rows: dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 3)?)?,
+    }
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    if input.len() > BYTES { return dv.dax_parser.tables.unsupported() }
+    let response = try {
+        compute(read_request(dv.dax_parser.serde.parse(input)?)?)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return dv.dax_parser.tables.unsupported(),
+        Unsupported { .. } => return dv.dax_parser.tables.unsupported(),
+    }
+    dv.dax_parser.tables.encoded(response, BYTES)
+}

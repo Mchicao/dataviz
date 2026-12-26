@@ -8,7 +8,6 @@ import { isSaaSPath } from './saas/routes';
 import './route.css';
 
 const AuthoringEntry = React.lazy(() => import('./authoring/AuthoringEntry'));
-const LandingEntry = React.lazy(() => import('./landing/LandingEntry'));
 const ViewerEntry = React.lazy(() => import('./ViewerEntry'));
 const AnalysisEntry = React.lazy(() => import('./analysis/AnalysisEntry'));
 const demos = {
@@ -18,6 +17,7 @@ const demos = {
   studio: () => import('./demos/ClinicStudio'),
 };
 const SaaSEntry = React.lazy(() => import('./saas/SaaSEntry'));
+const UploadPage = React.lazy(() => import('./connections/UploadPage'));
 
 const rootElement = document.querySelector('#root');
 if (!rootElement) {throw new Error('DataVIZ Studio requires a #root element');}
@@ -25,6 +25,7 @@ if (!rootElement) {throw new Error('DataVIZ Studio requires a #root element');}
   const query = new URL(window.location.href).searchParams;
   const route = query.get('mode') === 'viewer' && query.has('localVersion') ? undefined : demoRoute(window.location.pathname);
   const lang = getDemoLang();
+  document.documentElement.lang = lang;
   const Demo = route && React.lazy(async () => {
     const [, { DEMO_TEXTS }, entry] = await Promise.all([
       import('./demos/demos.css'), import('./demos/demoLang'), demos[route](),
@@ -33,11 +34,7 @@ if (!rootElement) {throw new Error('DataVIZ Studio requires a #root element');}
     document.title = `${route === 'agents' ? copy.agents : route === 'dashboard' ? copy.view_dashboard : route === 'migration' ? copy.migration : copy.create_dashboards} · ${copy.clinic_title} · DataVIZ`;
     return entry;
   });
-  if (route) {
-    document.documentElement.dataset.demoRoute = route;
-    document.documentElement.lang = lang;
-  }
-  const landing = optionalQueryValue(query, 'landing');
+  if (route) {document.documentElement.dataset.demoRoute = route;}
   const versionId = optionalQueryValue(query, 'version');
   const endpoint = optionalQueryValue(query, 'endpoint');
   const localVersion = optionalQueryValue(query, 'localVersion');
@@ -61,19 +58,18 @@ if (!rootElement) {throw new Error('DataVIZ Studio requires a #root element');}
   const authoring = mode === 'authoring';
   const analysisConfig = sessionConfig.__DATAVIZ_CONFIG__?.analysis;
   const saas = isSaaSPath(window.location.pathname, sessionConfig.__DATAVIZ_CONFIG__?.auth?.callbackPath);
-  document.documentElement.dataset.dvMode = mode;
+  const uploading = /^\/upload\/?$/.test(window.location.pathname);
+  document.documentElement.dataset.dvMode = uploading ? 'upload' : mode;
   ReactDOM.createRoot(rootElement).render(
     <React.StrictMode>
       <RouteErrorBoundary>
         <React.Suspense fallback={<p className="dv-runtime-loading">{LOADING_TEXT[lang]}</p>}>
-          {saas ? <SaaSEntry /> : Demo ? <Demo />
-            : landing === undefined
-            ? mode === 'analysis'
+          {uploading ? <UploadPage locale={lang} /> : saas ? <SaaSEntry /> : Demo ? <Demo />
+            : mode === 'analysis'
               ? <AnalysisEntry authToken={analysisConfig?.authToken ?? (analysisConfig?.baseUrl ? undefined : sharedAuthToken)} baseUrl={analysisConfig?.baseUrl} projectId={projectId ?? analysisConfig?.projectId ?? ''} versionId={versionId ?? analysisConfig?.versionId} />
               : authoring
               ? <AuthoringEntry endpoint={endpoint} projectId={projectId} />
-              : <ViewerEntry baseUrl={viewerConfig?.authToken ? viewerConfig.baseUrl : undefined} endpoint={endpoint} localVersion={localVersion} localStorageKey={optionalQueryValue(query, 'localDraft')} versionId={versionId} authToken={viewerConfig?.authToken ?? sharedAuthToken} />
-            : <LandingEntry value={landing} />}
+              : <ViewerEntry baseUrl={viewerConfig?.authToken ? viewerConfig.baseUrl : undefined} endpoint={endpoint} localVersion={localVersion} localStorageKey={optionalQueryValue(query, 'localDraft')} versionId={versionId} authToken={viewerConfig?.authToken ?? sharedAuthToken} />}
         </React.Suspense>
       </RouteErrorBoundary>
     </React.StrictMode>

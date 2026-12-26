@@ -1,0 +1,339 @@
+namespace dv.service_query
+
+priv const MIN_PART_BYTES: u64 = 8388608
+priv const MAX_PART_BYTES: u64 = 5368709120
+priv const MAX_PARTS: u64 = 10000
+priv const STORE_READ_BYTES: u64 = 1048576
+priv const SHA256_CHECKSUM: str = "x-amz-checksum-sha256"
+
+pub struct S3Options {
+    priv origin: str
+    priv host: str
+    priv base: str
+    priv signer: Signer
+    priv allow_http: bool
+}
+
+priv struct StoreCall {
+    method: http.Method
+    name: str
+    path: str
+    params: Vec<(str, str)> = []
+    headers: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    body: Vec<u8> = []
+}
+
+priv struct StoreAnswer {
+    status: u16
+    headers: http.ClientHeaders
+    body: Vec<u8>
+}
+
+priv fn store_failure(cause: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("object storage operation failed: $cause") }
+
+priv fn is_store_key(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    for part in value.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn check_store_key(value: str) fails { dv.service_core.ServiceError } {
+    if !is_store_key(value) { fail dv.service_core.ServiceError.bad_request("Invalid object key") }
+}
+
+priv fn listed_key(value: str) -> str fails { dv.service_core.ServiceError } {
+    let from = if value.starts_with("/") { 1 } else { 0 }
+    let to = if value.len() > from + 1 && value.ends_with("/") { value.len() - 1 } else { value.len() }
+    let key = value[from..to].clone()
+    if !key.is_empty() && !is_store_key(key) { fail store_failure("invalid listed key") }
+    key
+}
+
+priv fn decimal_length(text: str) -> Option<u64> { (try std.num.parse_u64(text)).ok() }
+
+pub fn S3Options.new(bucket: str, endpoint: str, access: str, secret: str, zone: str, allow_http: bool) -> S3Options fails { dv.service_core.ServiceError } {
+    let explicit = dv.service_core.ServiceError.bad_request("S3 endpoint must be an explicit HTTPS URL")
+    let parsed = std.url.parse(endpoint) catch { _ => fail explicit }
+    let allowed = parsed.scheme == "https" || (allow_http && parsed.scheme == "http")
+    if parsed.host.is_empty() || !allowed || !endpoint.contains("://") { fail explicit }
+    if !parsed.userinfo.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        fail dv.service_core.ServiceError.bad_request("S3 endpoint must not contain credentials, query or fragment")
+    }
+    if bucket.is_empty() || access.is_empty() || secret.is_empty() {
+        fail dv.service_core.ServiceError.bad_request("S3 bucket and credentials are required")
+    }
+    let last = endpoint.len()
+    while last > 0 && endpoint.byte(last - 1) == '/' { last -= 1 }
+    let full = std.url.parse("${endpoint[0..last]}/$bucket") catch { _ => fail store_failure("invalid bucket URL") }
+    let host = if full.port is .Some(port) { "${full.host}:$port" } else { full.host.clone() }
+    S3Options {
+        origin: "${full.scheme}://$host", host, base: full.path.clone(), allow_http,
+        signer: Signer { access: access.clone(), secret: secret.clone(), zone: zone.clone() },
+    }
+}
+
+pub fn S3Options.client(o: S3Options) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(o.allow_http).with_allow_private_ips(true)
+}
+
+priv fn S3Options.object(o: S3Options, key: str) -> str { "${o.base}/${strict_encoded(key, true)}" }
+
+priv fn client_problem(problem: http.ClientError) -> dv.service_core.ServiceError {
+    match problem {
+        .Request { kind, .. } => store_failure(std.text.show(kind)),
+        .Response { kind, .. } => store_failure(std.text.show(kind)),
+    }
+}
+
+priv fn open_call(o: S3Options, move c: StoreCall) -> http.OpenedResponse needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let query = canonical_query(c.params)
+    if !c.body.is_empty() { c.headers.insert("content-type", "application/octet-stream") }
+    let hash = if c.body.is_empty() { EMPTY_HASH.clone() } else { sha256_hex(c.body) }
+    let unsigned = Unsigned { method: c.name.clone(), host: o.host.clone(), path: c.path.clone(), query: query.clone(), headers: c.headers.clone(), payload_hash: hash }
+    let headers = http.ClientHeaders.new()
+    for entry in sign_request(o.signer, unsigned, std.sys.Clock.wall()).entries_cloned() {
+        headers.set(entry.0, entry.1) catch { _ => fail store_failure("invalid request header") }
+    }
+    let request = http.ClientRequest {
+        method: c.method,
+        url: if query.is_empty() { "${o.origin}${c.path}" } else { "${o.origin}${c.path}?$query" },
+        headers,
+        body: if c.body.is_empty() { http.ClientBody.Empty } else { http.ClientBody.Bytes { data: c.body } },
+        timeout: http.ClientTimeout { connect_ms: 5000, headers_ms: 0, total_ms: 30000, idle_ms: 0 },
+        max_response_bytes: std.u64.MAX,
+    }
+    http.Client.open(request) catch { problem => fail client_problem(problem) }
+}
+
+priv fn read_whole(mut body: http.BodyHandle) -> Vec<u8> needs { http.Client } fails { dv.service_core.ServiceError } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut body, STORE_READ_BYTES) catch { problem => fail client_problem(problem) }
+        out.append_cloned(chunk.data)
+        if chunk.done { return out }
+    }
+}
+
+priv fn call_store(o: S3Options, move c: StoreCall) -> StoreAnswer needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let (status, headers, body) = open_call(o, c)?.into_parts()
+    let outcome = try read_whole(mut body)
+    http.Client.close_body_quiet(move body)
+    StoreAnswer { status, headers, body: outcome? }
+}
+
+priv fn is_success(status: u16) -> bool { status >= 200 && status < 300 }
+
+priv fn status_failure(status: u16) -> dv.service_core.ServiceError { store_failure("HTTP status $status") }
+
+priv fn read_failure(status: u16, key: str) -> dv.service_core.ServiceError {
+    if status == 404 { missing_object(key) } else { status_failure(status) }
+}
+
+priv fn payload_checksum(data: [u8]) -> str { std.enc.base64_str(std.crypto.sha256(data), .Standard) }
+
+priv fn store_etag(a: StoreAnswer) -> str fails { dv.service_core.ServiceError } { a.headers.get("etag") ?? fail store_failure("missing ETag") }
+
+priv fn put_small(o: S3Options, key: str, move data: Vec<u8>) -> bool needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    check_store_key(key)?
+    let c = StoreCall { method: .Put, name: "PUT", path: o.object(key) }
+    c.headers.insert(SHA256_CHECKSUM.clone(), payload_checksum(data))
+    c.headers.insert("if-none-match", "*")
+    c.body = data
+    let a = call_store(o, c)?
+    if a.status is 304 | 409 | 412 { return false }
+    if !is_success(a.status) { fail status_failure(a.status) }
+    let _ = store_etag(a)?
+    true
+}
+
+priv fn content_length(headers: http.ClientHeaders) -> u64 fails { dv.service_core.ServiceError } {
+    let text = headers.get("content-length") ?? fail store_failure("missing content length")
+    decimal_length(text) ?? fail store_failure("invalid content length")
+}
+
+priv fn object_exists(o: S3Options, key: str) -> bool needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    check_store_key(key)?
+    let a = call_store(o, StoreCall { method: .Head, name: "HEAD", path: o.object(key) })?
+    if a.status == 404 { return false }
+    if !is_success(a.status) { fail status_failure(a.status) }
+    let _ = content_length(a.headers)?
+    true
+}
+
+priv fn list_page(o: S3Options, folder: str, token: str) -> ListedPage needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let c = StoreCall { method: .Get, name: "GET", path: o.base.clone(), params: [("list-type", "2")] }
+    if !token.is_empty() { c.params.push(("continuation-token", token.clone())) }
+    if !folder.is_empty() { c.params.push(("prefix", folder.clone())) }
+    let a = call_store(o, c)?
+    if !is_success(a.status) { fail status_failure(a.status) }
+    listed_page(a.body)?
+}
+
+priv fn start_upload(o: S3Options, key: str) -> str needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let c = StoreCall { method: .Post, name: "POST", path: o.object(key), params: [("uploads", "")] }
+    c.headers.insert("x-amz-checksum-algorithm", "SHA256")
+    let a = call_store(o, c)?
+    if !is_success(a.status) { fail status_failure(a.status) }
+    required_leaf(a.body, "UploadId")?
+}
+
+priv fn put_part(o: S3Options, key: str, upload: str, number: u64, move data: Vec<u8>) -> (str, Option<str>) needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let c = StoreCall { method: .Put, name: "PUT", path: o.object(key), params: [("partNumber", "$number"), ("uploadId", upload.clone())] }
+    c.headers.insert(SHA256_CHECKSUM.clone(), payload_checksum(data))
+    c.body = data
+    let a = call_store(o, c)?
+    if !is_success(a.status) { fail status_failure(a.status) }
+    (store_etag(a)?, a.headers.get(SHA256_CHECKSUM))
+}
+
+priv fn complete_upload(o: S3Options, key: str, upload: str, parts: Vec<(str, Option<str>)>) -> bool needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let c = StoreCall { method: .Post, name: "POST", path: o.object(key), params: [("uploadId", upload.clone())] }
+    c.headers.insert("if-none-match", "*")
+    c.body = std.slice.to_vec(std.bytes.of_str(completion_body(parts)))
+    let a = call_store(o, c)?
+    if a.status is 409 | 412 { return false }
+    if !is_success(a.status) { fail status_failure(a.status) }
+    let text = std.text.from_utf8_lossy(a.body)
+    if text.contains("InternalError") || text.contains("SlowDown") { fail store_failure("error in a completed upload") }
+    let _ = required_leaf(a.body, "ETag")?
+    true
+}
+
+priv fn abort_upload(o: S3Options, key: str, upload: str) needs { http.Client, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let a = call_store(o, StoreCall { method: .Delete, name: "DELETE", path: o.object(key), params: [("uploadId", upload.clone())] })?
+    if !is_success(a.status) { fail status_failure(a.status) }
+}
+
+priv fn read_exact(fd: std.os.Fd, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let data = std.bytes.Bytes.with_capacity(size)
+    while data.len() < size {
+        let n = std.sys.Fs.read_at(fd, at + data.len(), size - data.len(), mut data) catch { _ => fail size_mismatch() }
+        if n == 0 { fail size_mismatch() }
+    }
+    data.into_vec()
+}
+
+priv fn check_end(fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let extra = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, size, 1, mut extra) catch { problem => fail store_failure(std.text.show(problem)) }
+    if n != 0 { fail size_mismatch() }
+}
+
+priv fn upload_parts(o: S3Options, key: str, upload: str, fd: std.os.Fd, size: u64, part: u64) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let sent: u64 = 0
+    let parts: Vec<(str, Option<str>)> = []
+    while sent < size {
+        let n = std.num.min(part, size - sent)
+        let data = read_exact(fd, sent, n)?
+        parts.push(put_part(o, key, upload, parts.len() + 1, data)?)
+        sent += n
+    }
+    check_end(fd, size)?
+    complete_upload(o, key, upload, parts)?
+}
+
+priv fn part_bytes(size: u64) -> u64 { std.num.max(MIN_PART_BYTES, size / MAX_PARTS + (if size % MAX_PARTS == 0 { 0 } else { 1 })) }
+
+priv fn put_file(o: S3Options, key: str, fd: std.os.Fd, size: u64) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let part = part_bytes(size)
+    let actual = std.sys.Fs.size(fd) catch { problem => fail store_failure(std.text.show(problem)) }
+    if actual != size || part > MAX_PART_BYTES { fail size_mismatch() }
+    if size < part {
+        let data = read_exact(fd, 0, size)?
+        check_end(fd, size)?
+        return put_small(o, key, data)?
+    }
+    let upload = start_upload(o, key)?
+    let outcome = try upload_parts(o, key, upload, fd, size, part)
+    if !(outcome is .Ok(true)) { abort_upload(o, key, upload)? }
+    outcome?
+}
+
+priv fn save_body(mut body: http.BodyHandle, destination: str, max_bytes: u64) -> u64 needs { http.Client, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let fd = std.sys.Fs.open(destination, .Truncate) catch { problem => fail store_failure(std.text.show(problem)) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let total: u64 = 0
+    loop {
+        let chunk = http.Client.read_body(mut body, STORE_READ_BYTES) catch { problem => fail client_problem(problem) }
+        total = total.saturating_add(chunk.data.len())
+        if total > max_bytes { fail over_budget() }
+        std.sys.Fs.write_all(fd, chunk.data) catch { problem => fail store_failure(std.text.show(problem)) }
+        if chunk.done { return total }
+    }
+}
+
+priv fn receive(status: u16, headers: http.ClientHeaders, mut body: http.BodyHandle, key: str, destination: str, max_bytes: u64) -> u64 needs { http.Client, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if !is_success(status) { fail read_failure(status, key) }
+    if content_length(headers)? > max_bytes { fail over_budget() }
+    save_body(mut body, destination, max_bytes)?
+}
+
+pub layer ObjectBackend.S3(o: S3Options): ObjectBackend needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } { put_small(o, key, std.slice.to_vec(data))? }
+
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        check_store_key(key)?
+        let a = call_store(o, StoreCall { method: .Get, name: "GET", path: o.object(key) })?
+        if !is_success(a.status) { fail read_failure(a.status, key) }
+        let _ = content_length(a.headers)?
+        a.body
+    }
+
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        if !object_exists(o, key)? { fail missing_object(key) }
+        let a = call_store(o, StoreCall { method: .Delete, name: "DELETE", path: o.object(key) })?
+        if !is_success(a.status) { fail read_failure(a.status, key) }
+    }
+
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } { object_exists(o, key)? }
+
+    fn list_uploaded(prefix: str) -> std.BTreeMap<str, std.time.Timestamp> fails { dv.service_core.ServiceError } {
+        let cut: Option<u64> = try prefix.rfind("/")
+        let folder = ""
+        if cut is .Some(at) {
+            check_store_key(prefix[0..at])?
+            folder = prefix[0..at + 1].clone()
+        }
+        let out = std.BTreeMap.new<str, std.time.Timestamp>()
+        let token = ""
+        loop {
+            let page = list_page(o, folder, token)?
+            for entry in page.objects {
+                if entry.0.starts_with(prefix) { out.insert(entry.0.clone(), entry.1) }
+            }
+            token = page.next ?? ""
+            if token.is_empty() { return out }
+        }
+    }
+
+    fn put_file_if_absent(key: str, source: str, size: u64) -> bool fails { dv.service_core.ServiceError } {
+        check_store_key(key)?
+        let fd = std.sys.Fs.open(source, .Read) catch { problem => fail store_failure(std.text.show(problem)) }
+        defer std.sys.Fs.close_quiet(move fd)
+        put_file(o, key, fd, size)?
+    }
+
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        check_store_key(key)?
+        let (status, headers, body) = open_call(o, StoreCall { method: .Get, name: "GET", path: o.object(key) })?.into_parts()
+        let outcome = try receive(status, headers, mut body, key, destination, max_bytes)
+        http.Client.close_body_quiet(move body)
+        outcome?
+    }
+
+    fn ready() -> bool {
+        let token = ""
+        loop {
+            let page: Option<ListedPage> = try list_page(o, "", token)
+            let .Some(found) = page else { return false }
+            token = found.next ?? ""
+            if !found.objects.is_empty() || token.is_empty() { return true }
+        }
+    }
+}

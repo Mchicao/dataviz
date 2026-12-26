@@ -1,0 +1,96 @@
+namespace dv.service_query_check
+
+priv const ONLINE: str = "[{'region_id':1,'product_id':1,'amount':10},{'region_id':1,'product_id':2,'amount':5},{'region_id':2,'product_id':1,'amount':7},{'region_id':3,'product_id':1,'amount':3},{'region_id':5,'product_id':1,'amount':2}]"
+priv const STORES: str = "[{'region_id':1,'amount':100},{'region_id':2,'amount':50},{'region_id':4,'amount':40},{'region_id':5,'amount':20},{'region_id':5,'amount':1}]"
+priv const REGIONS: str = "[{'id':1,'name':'North','area':'EU'},{'id':2,'name':'South','area':'EU'},{'id':3,'name':'West','area':'US'},{'id':4,'name':'East','area':'US'},{'id':5,'name':null,'area':'US'},{'id':6,'name':'Nowhere','area':'EU'}]"
+priv const PRODUCTS: str = "[{'id':1,'name':'A'},{'id':2,'name':'B'}]"
+
+priv const FACT_ENTITIES: str = "{'name':'Online','fields':[{'name':'region_id'},{'name':'product_id'},{'name':'amount'}]},{'name':'Stores','fields':[{'name':'region_id'},{'name':'amount'}]},{'name':'Region','fields':[{'name':'id'},{'name':'name'},{'name':'area'}]},{'name':'Product','fields':[{'name':'id'},{'name':'name'}]}"
+priv const FACT_LINKS: str = "{'from_entity':'Online','to_entity':'Region','from_fields':['region_id'],'to_fields':['id']},{'from_entity':'Stores','to_entity':'Region','from_fields':['region_id'],'to_fields':['id']},{'from_entity':'Online','to_entity':'Product','from_fields':['product_id'],'to_fields':['id']}"
+
+priv fn measured(name: str) -> str { "{'kind':'measure_ref','name':'$name'}" }
+
+priv fn facts_model(policies: str) -> str {
+    let online = "{'name':'Online Sales','entity':'Online','expression':${sum("Online", "amount")}}"
+    let stores = "{'name':'Store Sales','entity':'Stores','expression':${sum("Stores", "amount")}}"
+    let combined = modify("total", "", "", [measured("Online Sales"), measured("Store Sales")])
+    let total = "{'name':'Total Sales','entity':'Online','expression':$combined}"
+    "{'entities':[$FACT_ENTITIES],'relationships':[$FACT_LINKS],'metrics':[$online,$stores,$total],'rls_intents':[$policies]}"
+}
+
+priv fn facts_table(name: str, columns: str, rows: str) -> str { "{'name':'$name','columns':[$columns],'rows':$rows}" }
+
+priv fn run_facts(root: str, policies: str, group: Option<str>, measures: [str], rest: str) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let online = stored(root, "Online", facts_table("Online", "'region_id','product_id','amount'", ONLINE))?
+    let stores = stored(root, "Stores", facts_table("Stores", "'region_id','amount'", STORES))?
+    let regions = stored(root, "Region", facts_table("Region", "'id','name','area'", REGIONS))?
+    let product = stored(root, "Product", facts_table("Product", "'id','name'", PRODUCTS))?
+    let select: Vec<str> = []
+    if group is .Some(key) { select.push(picked("key", key)) }
+    for measure in measures { select.push(measure.clone()) }
+    let q = spec("{'from_datasource':'Online','facts':['Online','Stores'],'select':[${listed(select)}],'group_by':[${group ?? ""}]$rest}")?
+    ask(root, 50, 100, canned(facts_model(policies), [online, stores, regions, product]), q)?
+}
+
+priv fn decimal_keys(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let plan = stored(root, "Plan", facts_table("Plan", "'region_id','goal'", "[{'region_id':1.0,'goal':10},{'region_id':2.0,'goal':20},{'region_id':2.5,'goal':40}]"))?
+    let regions = stored(root, "Region", facts_table("Region", "'id','name','area'", REGIONS))?
+    let model = "{'entities':[{'name':'Plan','fields':[{'name':'region_id'},{'name':'goal'}]},{'name':'Region','fields':[{'name':'id'},{'name':'name'}]}],'relationships':[{'from_entity':'Plan','to_entity':'Region','from_fields':['region_id'],'to_fields':['id']}]}"
+    let name = field("Region", "name")
+    let grouped = spec("{'from_datasource':'Plan','select':[${picked("key", name)},${picked("goal", sum("Plan", "goal"))}],'group_by':[$name]}")?
+    let wanted = "[{'key':'North','goal':10},{'key':'South','goal':20},{'key':null,'goal':40}]"
+    expect_rows("decimal keys meet whole keys", try ask(root, 50, 100, canned(model, [plan, regions]), grouped), wanted)
+    let data = held("Plan", "{'columns':['region_id','goal'],'rows':[{'region_id':1.0,'goal':10},{'region_id':2.0,'goal':20},{'region_id':2.5,'goal':40}]}")?
+    data.insert("Region", table("{'columns':['id','name','area'],'rows':$REGIONS}", "Region")?)
+    let memory = provide { dv.service_query.VisualQueryRunner.Memory(model_of(model)?, data, no_parameters(), limits(20)) } {
+        try dv.service_query.VisualQueryRunner.execute_visual(grouped)
+    }
+    expect_rows("decimal keys meet whole keys in memory", memory, wanted)
+}
+
+priv fn both_sales() -> Vec<str> { [picked("online", measured("Online Sales")), picked("stores", measured("Store Sales"))] }
+
+priv fn region_name() -> Option<str> { .Some(field("Region", "name")) }
+
+priv fn only(op: str, expression: str, value: str) -> str { ",'filters':[{'op':'$op','expression':$expression,'values':[$value]}]" }
+
+priv fn refused_facts(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    expect_error("a group one fact cannot reach", try run_facts(root, "", .Some(field("Product", "name")), both_sales(), ""), 422, "UNSUPPORTED_QUERY", "needs one active many-to-one path from 'Stores'")
+    let mixed = picked("mixed", agg("sum", bin("mul", field("Online", "amount"), field("Stores", "amount"))))
+    expect_error("rows of two facts together", try run_facts(root, "", region_name(), [mixed], ""), 422, "UNSUPPORTED_QUERY", "each fact table must be aggregated on its own")
+    let twice: Vec<str> = [picked("amount", measured("Online Sales")), picked("amount", measured("Store Sales"))]
+    let by_amount = ",'sort_by':[{'expression':${col("amount")},'direction':'desc'}]"
+    expect_error("a sort name two facts share", try run_facts(root, "", region_name(), twice, by_amount), 422, "UNSUPPORTED_QUERY", "Several selected values are named 'amount'")
+    let one_fact = "{'from_datasource':'Online','facts':['Online'],'select':[${picked("online", measured("Online Sales"))}]}"
+    let checked = try {
+        let q = spec(one_fact)?
+        ask(root, 50, 100, canned(facts_model(""), []), q)?
+    }
+    expect_error("one listed fact", checked, 422, "UNSUPPORTED_QUERY", "query.facts must list 2 to 8 different tables")
+}
+
+pub fn fact_checks(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    let all = "{'key':'East','online':null,'stores':40},{'key':'North','online':15,'stores':100},{'key':'South','online':7,'stores':50},{'key':'West','online':3,'stores':null},{'key':null,'online':2,'stores':21}"
+    expect_rows("two facts by a shared dimension", try run_facts(root, "", region_name(), both_sales(), ""), "[$all]")
+    let area = only("eq", field("Region", "area"), "'EU'")
+    let europe = "[{'key':'North','online':15,'stores':100},{'key':'South','online':7,'stores':50}]"
+    expect_rows("a filter that reaches both facts", try run_facts(root, "", region_name(), both_sales(), area), europe)
+    let product = only("eq", field("Product", "name"), "'B'")
+    expect_rows("a filter that reaches one fact", try run_facts(root, "", region_name(), both_sales(), product), "[{'key':'East','online':null,'stores':40},{'key':'North','online':5,'stores':100},{'key':'South','online':null,'stores':50},{'key':null,'online':null,'stores':21}]")
+    let ordered = ",'sort_by':[{'expression':${measured("Total Sales")},'direction':'desc'}],'limit':3"
+    let combined: Vec<str> = [picked("total", measured("Total Sales"))]
+    expect_rows("order and limit of the merged result", try run_facts(root, "", region_name(), combined, ordered), "[{'key':'North','total':115},{'key':'South','total':57},{'key':'East','total':40}]")
+    expect_rows("a combined measure", try run_facts(root, "", region_name(), combined, ""), "[{'key':'East','total':40},{'key':'North','total':115},{'key':'South','total':57},{'key':'West','total':3},{'key':null,'total':23}]")
+    let large = only("gt", measured("Total Sales"), "50")
+    expect_rows("a filter on a combined measure", try run_facts(root, "", region_name(), both_sales(), large), europe)
+    expect_rows("a card over two facts", try run_facts(root, "", .None, [picked("online", measured("Online Sales")), picked("total", measured("Total Sales"))], ""), "[{'online':27,'total':238}]")
+    expect_rows("a filtered card", try run_facts(root, "", .None, combined, area), "[{'total':172}]")
+    let policy = "{'entity':'Region','roles':['owners'],'expression':${bin("eq", col("area"), "{'kind':'literal','value':'EU','data_type':'string'}")}}"
+    expect_rows("a policy on the shared dimension", try run_facts(root, policy, region_name(), both_sales(), ""), europe)
+    let counts: Vec<str> = [picked("online", agg("count", field("Online", "region_id"))), picked("stores", agg("count", field("Stores", "region_id")))]
+    expect_rows("counts of a missing group are blank", try run_facts(root, "", region_name(), counts, ""), "[{'key':'East','online':null,'stores':1},{'key':'North','online':2,'stores':1},{'key':'South','online':1,'stores':1},{'key':'West','online':1,'stores':null},{'key':null,'online':1,'stores':2}]")
+    let american = modify("reset_filter", "", "", [measured("Total Sales"), bin("eq", field("Region", "area"), lit("'US'"))])
+    expect_rows("a filter around a combined measure", try run_facts(root, "", .None, [picked("total", measured("Total Sales")), picked("american", american)], area), "[{'total':172,'american':66}]")
+    expect("decimal keys run", (try decimal_keys(root)).is_ok())
+    refused_facts(root)
+}

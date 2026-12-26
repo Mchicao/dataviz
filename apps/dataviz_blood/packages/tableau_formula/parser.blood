@@ -1,0 +1,493 @@
+namespace dv.tableau_formula
+
+priv const SCALAR_BYTES: u64 = 16384
+priv const NEST_DEPTH: u64 = 200
+
+priv fn byte_at(p: Parser, at: u64) -> u8 { if at < p.text.len() { p.text.byte(at) } else { 0 } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_name_start(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+priv fn skip_ws(mut p: Parser) {
+    loop {
+        let c = byte_at(p, p.pos)
+        if c != ' ' && c != '\t' && c != 0x0c && c != '\r' && c != '\n' { return }
+        p.pos += 1
+    }
+}
+
+priv fn peek(mut p: Parser) -> u8 {
+    skip_ws(mut p)
+    byte_at(p, p.pos)
+}
+
+priv fn eat(mut p: Parser, c: u8) -> bool {
+    if peek(mut p) != c { return false }
+    p.pos += 1
+    true
+}
+
+priv fn ident_here(mut p: Parser) -> Option<str> {
+    let start = p.pos
+    while p.pos < p.text.len() {
+        let next = std.text.decode_char(p.text, p.pos)
+        let allowed = next.c == 95 || if p.pos == start { std.text.is_alphabetic(next.c) } else { std.text.is_alphanumeric(next.c) }
+        if !allowed { break }
+        p.pos += next.len
+    }
+    if p.pos == start { return .None }
+    .Some(p.text[start..p.pos].clone())
+}
+
+priv fn keyword_at(mut p: Parser, keyword: str) -> bool {
+    skip_ws(mut p)
+    let save = p.pos
+    let ident = ident_here(mut p) ?? ""
+    if std.text.eq_ignore_ascii_case(ident, keyword) { return true }
+    p.pos = save
+    false
+}
+
+priv fn expect_keyword(mut p: Parser, keyword: str) fails { Fail } {
+    if !keyword_at(mut p, keyword) { fail .Unsupported }
+    spend(mut p)?
+}
+
+priv fn enter(mut p: Parser) fails { Fail } {
+    p.nest += 1
+    if p.nest > NEST_DEPTH { fail .Exhausted }
+}
+
+priv fn skip_digits(mut p: Parser) {
+    while is_digit(byte_at(p, p.pos)) { p.pos += 1 }
+}
+
+priv fn scan_number(mut p: Parser) -> str {
+    let start = p.pos
+    if byte_at(p, p.pos) == '+' || byte_at(p, p.pos) == '-' { p.pos += 1 }
+    skip_digits(mut p)
+    if byte_at(p, p.pos) == '.' {
+        p.pos += 1
+        skip_digits(mut p)
+    }
+    if byte_at(p, p.pos) == 'e' || byte_at(p, p.pos) == 'E' {
+        let probe = p.pos + 1
+        if byte_at(p, probe) == '+' || byte_at(p, probe) == '-' { probe += 1 }
+        if is_digit(byte_at(p, probe)) {
+            p.pos = probe
+            skip_digits(mut p)
+        }
+    }
+    p.text[start..p.pos].clone()
+}
+
+priv fn number_literal(mut p: Parser) -> Node fails { Fail } {
+    let text = scan_number(mut p)
+    spend(mut p)?
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        let number = std.num.parse_f64(text) catch { std.Malformed { .. } => fail .Unsupported }
+        if !std.f64.is_finite(number) { fail .Exhausted }
+        return literal(mut p, std.json.Value.from_f64(number))?
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(value) = parsed else { fail .Exhausted }
+    whole(mut p, value)?
+}
+
+priv fn scan_string(mut p: Parser) -> str fails { Fail } {
+    let quote = byte_at(p, p.pos)
+    let start = p.pos
+    p.pos += 1
+    while p.pos < p.text.len() {
+        let c = byte_at(p, p.pos)
+        if c == '\\' {
+            p.pos += 1
+            if p.pos >= p.text.len() { fail .Unsupported }
+            p.pos += 1
+            while byte_at(p, p.pos) & 0xc0 == 0x80 { p.pos += 1 }
+        } else if c == quote {
+            p.pos += 1
+            if p.pos - start > SCALAR_BYTES { fail .Exhausted }
+            let mark = if quote == '"' { "\"" } else { "'" }
+            let raw = p.text[start + 1..p.pos - 1].clone()
+            return raw.replace("\\$mark", mark).replace("\\\\", "\\")
+        } else {
+            p.pos += 1
+        }
+    }
+    fail .Unsupported
+}
+
+priv fn scan_to_rsb(mut p: Parser) -> str fails { Fail } {
+    skip_ws(mut p)
+    let start = p.pos
+    let .Some(end) = name_end(p.text, start) else { fail .Unsupported }
+    let name = dv.pycompat.strip_brackets(p.text[start..end])
+    if name.is_empty() { fail .Unsupported }
+    if name.len() > SCALAR_BYTES { fail .Exhausted }
+    p.pos = end + 1
+    name
+}
+
+priv fn bracket_name(mut p: Parser) -> str fails { Fail } {
+    if byte_at(p, p.pos) != '[' { fail .Unsupported }
+    p.pos += 1
+    scan_to_rsb(mut p)?
+}
+
+priv fn expression(mut p: Parser) -> Node fails { Fail } {
+    if keyword_at(mut p, "IF") { return if_expr(mut p)? }
+    if keyword_at(mut p, "CASE") { return case_expr(mut p)? }
+    or_expr(mut p)?
+}
+
+priv fn fallback_and_end(mut p: Parser) -> Node fails { Fail } {
+    let fallback = if keyword_at(mut p, "ELSE") { expression(mut p)? } else { null(mut p)? }
+    expect_keyword(mut p, "END")?
+    fallback
+}
+
+priv fn branch(mut p: Parser) -> Branch fails { Fail } {
+    let condition = expression(mut p)?
+    expect_keyword(mut p, "THEN")?
+    Branch { condition, value: expression(mut p)? }
+}
+
+priv fn if_expr(mut p: Parser) -> Node fails { Fail } {
+    let branches: Vec<Branch> = [branch(mut p)?]
+    while keyword_at(mut p, "ELSEIF") {
+        spend(mut p)?
+        branches.push(branch(mut p)?)
+    }
+    let fallback = fallback_and_end(mut p)?
+    choices(mut p, move branches, move fallback)?
+}
+
+priv fn case_expr(mut p: Parser) -> Node fails { Fail } {
+    let selector = expression(mut p)?
+    if !keyword_at(mut p, "WHEN") { fail .Unsupported }
+    spend(mut p)?
+    let branches: Vec<Branch> = []
+    loop {
+        spend(mut p)?
+        branches.push(branch(mut p)?)
+        if !keyword_at(mut p, "WHEN") { break }
+    }
+    let fallback = fallback_and_end(mut p)?
+    let tests: Vec<Branch> = []
+    for item in move branches {
+        let subject = selector.clone()
+        tests.push(Branch { condition: binary(mut p, "eq", move subject, item.condition)?, value: item.value })
+    }
+    choices(mut p, move tests, move fallback)?
+}
+
+priv fn or_expr(mut p: Parser) -> Node fails { Fail } {
+    let left = and_expr(mut p)?
+    while keyword_at(mut p, "OR") {
+        spend(mut p)?
+        let right = and_expr(mut p)?
+        left = binary(mut p, "or", move left, move right)?
+    }
+    left
+}
+
+priv fn and_expr(mut p: Parser) -> Node fails { Fail } {
+    let left = negation(mut p)?
+    while keyword_at(mut p, "AND") {
+        spend(mut p)?
+        let right = negation(mut p)?
+        left = binary(mut p, "and", move left, move right)?
+    }
+    left
+}
+
+priv fn negation(mut p: Parser) -> Node fails { Fail } {
+    if !keyword_at(mut p, "NOT") { return comparison(mut p)? }
+    enter(mut p)?
+    spend(mut p)?
+    let inner = negation(mut p)?
+    p.nest -= 1
+    unary(mut p, "not", move inner)?
+}
+
+priv fn listed(mut p: Parser, tested: Node) -> Node fails { Fail } {
+    if !eat(mut p, '(') { fail .Unsupported }
+    let tests: Vec<Node> = []
+    loop {
+        let option = expression(mut p)?
+        if is_null(option) { fail .Unsupported }
+        let subject = tested.clone()
+        tests.push(binary(mut p, "eq", move subject, move option)?)
+        if !eat(mut p, ',') { break }
+    }
+    if !eat(mut p, ')') { fail .Unsupported }
+    while tests.len() > 1 {
+        let pairs: Vec<Node> = []
+        let waiting: Option<Node> = .None
+        for option in move tests {
+            match move waiting {
+                .Some(left) => {
+                    pairs.push(binary(mut p, "or", move left, option)?)
+                    waiting = .None
+                }
+                .None => waiting = .Some(option),
+            }
+        }
+        if move waiting is .Some(last) { pairs.push(last) }
+        tests = move pairs
+    }
+    next(mut tests)?
+}
+
+priv fn comparison_operator(mut p: Parser) -> Option<str> {
+    let first = peek(mut p)
+    let second = byte_at(p, p.pos + 1)
+    let wide = if (first == '<' && second == '>') || (first == '!' && second == '=') {
+        "ne"
+    } else if first == '<' && second == '=' {
+        "le"
+    } else if first == '>' && second == '=' {
+        "ge"
+    } else {
+        ""
+    }
+    if !wide.is_empty() {
+        p.pos += 2
+        return .Some(wide)
+    }
+    let narrow = if first == '=' { "eq" } else if first == '<' { "lt" } else if first == '>' { "gt" } else { return .None }
+    p.pos += if first == '=' && second == '=' { 2 } else { 1 }
+    .Some(narrow)
+}
+
+priv fn comparison(mut p: Parser) -> Node fails { Fail } {
+    let left = sum_expr(mut p)?
+    if keyword_at(mut p, "IN") {
+        spend(mut p)?
+        return listed(mut p, left)?
+    }
+    let .Some(op) = comparison_operator(mut p) else { return left }
+    spend(mut p)?
+    let right = sum_expr(mut p)?
+    binary(mut p, op, move left, move right)?
+}
+
+priv fn sum_expr(mut p: Parser) -> Node fails { Fail } {
+    let left = product(mut p)?
+    loop {
+        let c = peek(mut p)
+        if c != '+' && c != '-' { break }
+        p.pos += 1
+        spend(mut p)?
+        let right = product(mut p)?
+        let op = if c == '-' { "sub" } else if is_text(left) || is_text(right) { "concat" } else { "add" }
+        left = binary(mut p, op, move left, move right)?
+    }
+    left
+}
+
+priv fn product(mut p: Parser) -> Node fails { Fail } {
+    let left = unary_expr(mut p)?
+    loop {
+        let c = peek(mut p)
+        if c != '*' && c != '/' { break }
+        p.pos += 1
+        spend(mut p)?
+        let right = unary_expr(mut p)?
+        left = binary(mut p, if c == '*' { "mul" } else { "div" }, move left, move right)?
+    }
+    left
+}
+
+priv fn unary_expr(mut p: Parser) -> Node fails { Fail } {
+    enter(mut p)?
+    let out = unary_inner(mut p)?
+    p.nest -= 1
+    out
+}
+
+priv fn unary_inner(mut p: Parser) -> Node fails { Fail } {
+    if peek(mut p) == '-' && !signed_number_next(p) {
+        p.pos += 1
+        spend(mut p)?
+        let inner = unary_expr(mut p)?
+        return unary(mut p, "neg", move inner)?
+    }
+    if keyword_at(mut p, "NOT") {
+        spend(mut p)?
+        let inner = unary_expr(mut p)?
+        return unary(mut p, "not", move inner)?
+    }
+    atom(mut p)?
+}
+
+priv fn signed_number_next(p: Parser) -> bool {
+    let next = byte_at(p, p.pos + 1)
+    is_digit(next) || (next == '.' && is_digit(byte_at(p, p.pos + 2)))
+}
+
+priv fn atom(mut p: Parser) -> Node fails { Fail } {
+    spend(mut p)?
+    let c = peek(mut p)
+    if c == '(' {
+        enter(mut p)?
+        p.pos += 1
+        let inner = expression(mut p)?
+        if !eat(mut p, ')') { fail .Unsupported }
+        p.nest -= 1
+        return inner
+    }
+    if c == '[' { return reference(mut p)? }
+    if c == '{' { return lod_expr(mut p)? }
+    if c == '#' { return moment(mut p)? }
+    if c == '\'' || c == '"' {
+        let text = scan_string(mut p)?
+        return text_literal(mut p, text)?
+    }
+    if is_digit(c)
+        || ((c == '-' || c == '+') && signed_number_next(p))
+        || (c == '.' && is_digit(byte_at(p, p.pos + 1))) {
+        return number_literal(mut p)?
+    }
+    if is_name_start(c) || c >= 0x80 { return name_atom(mut p)? }
+    fail .Unsupported
+}
+
+priv fn is_reserved(word: str) -> bool {
+    match word {
+        "abs" | "acos" | "and" | "area" | "asc" | "ascii" | "asin" | "atan" | "atan2" | "attr" | "avg" => true,
+        "buffer" | "ceil" | "ceiling" | "char" | "collect" | "contains" | "corr" | "cos" | "cot" => true,
+        "count" | "countd" | "covar" | "covarp" | "date" | "dateadd" | "datediff" | "datename" => true,
+        "dateparse" | "datepart" | "datetime" | "datetrunc" | "day" | "degrees" | "desc" | "difference" => true,
+        "distance" | "div" | "else" | "elseif" | "end" | "endswith" | "exclude" | "exp" | "find" => true,
+        "findnth" | "first" | "fixed" | "float" | "floor" | "fullname" | "hexbinx" | "hexbiny" | "hour" => true,
+        "ifnull" | "iif" | "in" | "include" | "index" | "int" | "intersection" | "intersects" => true,
+        "iscurrentuser" | "isdate" | "ismemberof" | "isnull" | "isoquarter" | "isoweek" | "isoweekday" => true,
+        "isoyear" | "isusername" | "last" | "left" | "len" | "length" | "ln" | "log" | "lookup" | "lower" => true,
+        "ltrim" | "makedate" | "makedatetime" | "makeline" | "makepoint" | "maketime" | "max" | "median" => true,
+        "mid" | "min" | "minute" | "month" | "not" | "now" | "or" | "outline" | "percentile" | "pi" => true,
+        "power" | "previous_value" | "proper" | "quarter" | "radians" | "rank" | "regexp_extract" => true,
+        "regexp_extract_nth" | "regexp_match" | "regexp_replace" | "replace" | "right" | "round" => true,
+        "rtrim" | "second" | "shapetype" | "sign" | "sin" | "size" | "space" | "split" | "sqrt" => true,
+        "square" | "startswith" | "stdev" | "stdevp" | "str" | "sum" | "symdifference" | "tan" | "then" => true,
+        "to_integer" | "today" | "total" | "trim" | "upper" | "userattribute" | "userattributeincludes" => true,
+        "userdomain" | "username" | "validate" | "var" | "varp" | "week" | "when" | "year" | "zn" => true,
+        _ => word.starts_with("model_")
+            || word.starts_with("rank_")
+            || word.starts_with("rawsql")
+            || word.starts_with("running_")
+            || word.starts_with("script_")
+            || word.starts_with("window_"),
+    }
+}
+
+priv fn bare_field(mut p: Parser, name: str) -> Node fails { Fail } {
+    if is_reserved(std.text.ascii_lower_str(name)) { fail .Unsupported }
+    if name.len() > SCALAR_BYTES { fail .Exhausted }
+    named(mut p, "field_ref", name, [])?
+}
+
+priv fn name_atom(mut p: Parser) -> Node fails { Fail } {
+    let .Some(ident) = ident_here(mut p) else { fail .Unsupported }
+    let function = std.text.ascii_lower_str(ident)
+    match function {
+        "if" => return if_expr(mut p)?,
+        "case" => return case_expr(mut p)?,
+        "true" => return boolean(mut p, true)?,
+        "false" => return boolean(mut p, false)?,
+        "null" => return null(mut p)?,
+        _ => {}
+    }
+    if !eat(mut p, '(') { return bare_field(mut p, ident)? }
+    enter(mut p)?
+    let args: Vec<Node> = []
+    if !eat(mut p, ')') {
+        args.push(expression(mut p)?)
+        while eat(mut p, ',') { args.push(expression(mut p)?) }
+        if !eat(mut p, ')') { fail .Unsupported }
+    }
+    p.nest -= 1
+    function_call(mut p, function, move args)?
+}
+
+priv fn matches_pattern(text: str, pattern: str) -> bool {
+    if text.len() != pattern.len() { return false }
+    for i in 0..text.len() {
+        let expected = pattern.byte(i)
+        if expected == '0' {
+            if !is_digit(text.byte(i)) { return false }
+        } else if text.byte(i) != expected {
+            return false
+        }
+    }
+    true
+}
+
+priv fn moment(mut p: Parser) -> Node fails { Fail } {
+    let start = p.pos + 1
+    let end = p.text.find_from("#", start) catch { NotFound { .. } => fail .Unsupported }
+    let text = trim(p.text[start..end])
+    p.pos = end + 1
+    spend(mut p)?
+    let data_type = if matches_pattern(text, "0000-00-00") {
+        "date"
+    } else if matches_pattern(text, "0000-00-00 00:00:00") {
+        "timestamp"
+    } else {
+        fail .Unsupported
+    }
+    node(mut p, "literal", text_value(text), data_type, "", "", [])?
+}
+
+priv fn reference(mut p: Parser) -> Node fails { Fail } {
+    p.pos += 1
+    skip_ws(mut p)
+    let save = p.pos
+    if ident_here(mut p) is .Some(word) && std.text.eq_ignore_ascii_case(word, "parameters") && byte_at(p, p.pos) == ']' {
+        p.pos += 1
+        if !eat(mut p, '.') { fail .Unsupported }
+        skip_ws(mut p)
+        let name = bracket_name(mut p)?
+        return named(mut p, "parameter_ref", name, [])?
+    }
+    p.pos = save
+    let name = scan_to_rsb(mut p)?
+    if byte_at(p, p.pos) == '.' && byte_at(p, p.pos + 1) == '[' && p.sources.contains(name) {
+        p.pos += 1
+        let field = bracket_name(mut p)?
+        let out = named(mut p, "field_ref", field, [])?
+        out.bytes += name.len() * ENTITY_RESERVE
+        out.entity = move name
+        return out
+    }
+    named(mut p, "field_ref", name, [])?
+}
+
+priv fn lod_expr(mut p: Parser) -> Node fails { Fail } {
+    enter(mut p)?
+    p.pos += 1
+    skip_ws(mut p)
+    spend(mut p)?
+    let start = p.pos
+    let kind = std.text.ascii_lower_str(ident_here(mut p) ?? "")
+    if kind != "fixed" && kind != "include" && kind != "exclude" {
+        p.pos = start
+        let body = expression(mut p)?
+        if !eat(mut p, '}') { fail .Unsupported }
+        p.nest -= 1
+        return named(mut p, "lod", "fixed", [body])?
+    }
+    let fields: Vec<Node> = []
+    if peek(mut p) != ':' {
+        fields.push(expression(mut p)?)
+        while eat(mut p, ',') { fields.push(expression(mut p)?) }
+    }
+    if !eat(mut p, ':') { fail .Unsupported }
+    let children: Vec<Node> = [expression(mut p)?]
+    if !eat(mut p, '}') { fail .Unsupported }
+    p.nest -= 1
+    children.append_move(move fields)
+    named(mut p, "lod", kind, move children)?
+}

@@ -1,0 +1,99 @@
+namespace dv.store_platform_check
+
+priv fn uploader(seed: Seed, id: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: id.clone(),
+        tenant_id: seed.tenant.clone(),
+        issuer: "https://auth.dataviz.test",
+        audiences: [],
+        scopes: [],
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns: std.time.wall_ns() + 3600000000000 },
+    }
+}
+
+priv fn digest_of(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+priv fn usable_id(tenant_id: str, digest: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store_platform.usable_upload_link(tenant_id, digest)?
+    if found is .Some(link) { link.id.clone() } else { "" }
+}
+
+priv fn link_state(seed: Seed, person: dv.service_core.Principal, id: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store_platform.upload_link(person, seed.project, id)?
+    if found is .Some(link) { link.state.clone() } else { "missing" }
+}
+
+priv fn claim_alone(config: sql.pg.PoolConfig, tenant_id: str, id: str, claim: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<bool, dv.service_core.ServiceError> = try {
+        provide { sql.pg.Open(config) } { try dv.store_platform.claim_upload_link(tenant_id, id, claim, 60) }
+    } catch { problem => .Err(dv.store.failed(problem)) }
+    match outcome {
+        .Ok(won) => if won { "won" } else { "lost" }
+        .Err(problem) => "${problem.status} ${problem.message} ${problem.detail}"
+    }
+}
+
+priv fn upload_links_are_claimed_once(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    let person = uploader(seed, "uploader")
+    let digest = digest_of("secret token")
+    let link = dv.store_platform.create_upload_link(person, seed.project, "Sales.twb", digest)?
+    let id = link.id.clone()
+    let left = link.expires_at.at.ns - std.time.wall_ns()
+    expect(link.state == "open" && left > 840000000000 && left < 960000000000, "a new link is open for 15 minutes")?
+    refused(try dv.store_platform.create_upload_link(person, other.project, "Sales.twb", digest_of("other")), 403, "")?
+    expect(usable_id(seed.tenant, digest)? == id, "a link is found by its digest")?
+    expect(usable_id(other.tenant, digest)?.is_empty(), "another tenant finds nothing")?
+    expect(usable_id(seed.tenant, digest_of("unknown"))?.is_empty(), "an unknown token finds nothing")?
+    let row = read_text(seed.tenant, "SELECT upload_links::text FROM upload_links WHERE tenant_id=$$1", [sql.text(seed.tenant)])?
+    expect(row.contains(digest) && !row.contains("secret token"), "only the digest is stored")?
+
+    let outcomes = scope {
+        let a: std.tasks.Task<str, std.tasks.NoError> = fork { claim_alone(config, seed.tenant, id, "a") }
+        let b: std.tasks.Task<str, std.tasks.NoError> = fork { claim_alone(config, seed.tenant, id, "b") }
+        [(std.tasks.Task.join<str, std.tasks.NoError>(move a)).ok() ?? "", (std.tasks.Task.join<str, std.tasks.NoError>(move b)).ok() ?? ""]
+    }
+    let first = outcomes[0] == "won"
+    expect(if first { outcomes[1] == "lost" } else { outcomes[0] == "lost" && outcomes[1] == "won" }, "one claim wins: ${outcomes[0]} ${outcomes[1]}")?
+    let winner = if first { "a" } else { "b" }
+    let loser = if first { "b" } else { "a" }
+    expect(link_state(seed, person, id)? == "uploading", "a claimed link is uploading")?
+    expect(!dv.store_platform.release_upload_link(seed.tenant, id, loser)?, "a loser releases nothing")?
+    expect(dv.store_platform.release_upload_link(seed.tenant, id, winner)?, "the winner releases its claim")?
+    expect(link_state(seed, person, id)? == "open", "a released link is open")?
+
+    expect(dv.store_platform.claim_upload_link(seed.tenant, id, "dead", 0)?, "a claim that ends at once")?
+    expect(dv.store_platform.claim_upload_link(seed.tenant, id, "alive", 60)?, "a dead claim is replaced")?
+    expect(!dv.store_platform.hold_upload_link(seed.tenant, id, "dead", 60)?, "a dead claim is not renewed")?
+    expect(!dv.store_platform.complete_upload_link(seed.tenant, id, "dead", "tenant/uploads/file.twb", 11)?, "a dead claim completes nothing")?
+    expect(dv.store_platform.complete_upload_link(seed.tenant, id, "alive", "tenant/uploads/file.twb", 11)?, "the claim completes the link")?
+    expect(!dv.store_platform.complete_upload_link(seed.tenant, id, "alive", "tenant/uploads/file.twb", 11)?, "a link completes once")?
+    expect(!dv.store_platform.claim_upload_link(seed.tenant, id, "again", 60)?, "a used link is not claimed")?
+    expect(usable_id(seed.tenant, digest)?.is_empty(), "a used link is not found")?
+    let .Some(done) = dv.store_platform.upload_link(person, seed.project, id)? else { fail dv.service_core.ServiceError.internal("failed: a used link keeps its status") }
+    expect(done.state == "completed" && done.source_key == .Some("tenant/uploads/file.twb") && done.size_bytes == .Some(11), "a used link reports its file")?
+    expect(link_state(seed, uploader(seed, "stranger"), id)? == "missing", "another person sees no link")?
+}
+
+priv fn open_upload_links_are_limited() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let person = uploader(seed, "uploader")
+    for number in 0..10u64 {
+        let _ = dv.store_platform.create_upload_link(person, seed.project, "Sales.twb", digest_of("token-$number"))?
+    }
+    refused(try dv.store_platform.create_upload_link(person, seed.project, "Sales.twb", digest_of("one more")), 429, "Too many open upload links.")?
+    let _ = dv.store_platform.create_upload_link(uploader(seed, "stranger"), seed.project, "Sales.twb", digest_of("another person"))?
+    let _ = change(
+        seed.tenant,
+        "UPDATE upload_links SET created_at=now() - interval '2 days', expires_at=now() - interval '1 day' WHERE tenant_id=$$1 AND principal_id=$$2",
+        [sql.text(seed.tenant), sql.text(person.id)],
+    )?
+    expect(usable_id(seed.tenant, digest_of("token-0"))?.is_empty(), "an expired link is not found")?
+    let _ = dv.store_platform.create_upload_link(person, seed.project, "Sales.twb", digest_of("one more"))?
+    let _ = dv.store_platform.prune_api_usage(seed.tenant, hours(1), wall())?
+    let left = read_text(seed.tenant, "SELECT count(*)::text FROM upload_links WHERE tenant_id=$$1", [sql.text(seed.tenant)])?
+    expect(left == "2", "expired links are pruned")?
+}

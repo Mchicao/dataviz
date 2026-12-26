@@ -1,0 +1,140 @@
+namespace dv.service_ssrf
+
+priv struct Probe {
+    url: str = "\"https://api.example.com/\""
+    scheme: str = "\"https\""
+    host: str = "\"api.example.com\""
+    ips: str = "null"
+    schemes: str = "[\"http\",\"https\"]"
+    domains: str = "null"
+}
+
+priv fn request(probe: Probe) -> str {
+    let out = "{\"protocol\":\"dataviz.service_ssrf.v1\",\"op\":\"validate_url\",\"url\":"
+    out.push(probe.url)
+    out.push(",\"parsed_scheme\":${probe.scheme},\"parsed_hostname\":${probe.host},\"resolved_ips\":${probe.ips}")
+    out.push(",\"allowed_schemes\":${probe.schemes},\"allowed_domains\":${probe.domains}}")
+    out
+}
+
+priv fn answer(text: str) -> str {
+    let response = std.json.Value.parse(run(text).to_str() ?? "") catch { std.json.Bad { .. } => return "bad response" }
+    for key in ["reason", "error_message", "cleaned_url"] {
+        if response.get_view(key) is .Some(value) && value.as_str() is .Some(found) { return found }
+    }
+    "no answer"
+}
+
+priv fn host(name: str) -> str { answer(request(Probe { host: std.json.encode(name) })) }
+
+test "public destinations are allowed with a trimmed URL" {
+    assert answer(request(Probe { url: "\"  https://api.example.com/v1/data  \"" })) == "https://api.example.com/v1/data"
+    assert host("8.8.8.8") == "https://api.example.com/"
+    assert host("2606:4700:4700::1111") == "https://api.example.com/"
+    assert host("1.2.3.4.5") == "Forbidden destination host."
+    assert host("0xzz.example") == "https://api.example.com/"
+}
+
+test "mapped IPv6 and NAT64 addresses are blocked" {
+    assert host("::ffff:127.0.0.1") == "Destination IP '127.0.0.1' is in a restricted range."
+    assert host("::ffff:8.8.8.8") == "Destination IP '::ffff:8.8.8.8' is in a restricted range."
+    assert host("64:ff9b::127.0.0.1") == "Destination IP '64:ff9b::7f00:1' is in a restricted range."
+    assert host("fe80::1%eth0") == "Destination IP 'fe80::1%eth0' is in a restricted range."
+}
+
+test "restricted and noncanonical IP hosts are blocked without DNS" {
+    for name in [
+        "100.64.0.1", "192.0.0.8", "198.19.0.1", "64:ff9b:1::1", "2002::1", "2001::1", "::192.0.2.1", "ff02::1",
+        "ff0e::1", "0.1.2.3", "127.9.9.9", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.0.1",
+        "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "fc00::1", "fdff::1", "febf::1", "10.0.0.1.",
+    ] {
+        assert host(name).starts_with("Destination IP '")
+    }
+    for name in ["127.1", "0x7f000001", "0177.0.0.1", "2130706433", "0x", "256.1.1.1", "0x7F.1", "1234.1.1.1"] {
+        assert host(name) == "Forbidden destination host."
+    }
+}
+
+test "the edges of each blocked range stay reachable" {
+    for name in [
+        "1.0.0.0", "9.255.255.255", "11.0.0.0", "100.63.255.255", "100.128.0.0", "126.255.255.255", "128.0.0.0",
+        "169.253.255.255", "172.15.255.255", "172.32.0.0", "192.0.1.0", "192.167.255.255", "198.17.255.255",
+        "198.20.0.0", "223.255.255.255", "2001:1::", "2003::", "fbff::", "fec0::", "64:ff9b:2::",
+    ] {
+        assert host(name) == "https://api.example.com/"
+    }
+}
+
+test "blocked names cover case, padding, trailing dots and suffixes" {
+    for name in [
+        "localhost", "LOCALHOST", " localhost.. ", "loopback", "0", "0.0.0.0", "metadata.google.internal",
+        "169.254.169.254", "metadata", "instance-data", "printer.local", "db.internal", "db.INTERNAL.",
+    ] {
+        assert host(name) == "Forbidden destination host."
+    }
+}
+
+test "schemes and hostnames that are missing or forbidden are denied in order" {
+    assert answer(request(Probe { url: "null" })) == "URL must not be empty."
+    assert answer(request(Probe { url: "\" \\t\"", scheme: "\"file\"" })) == "URL must not be empty."
+    assert answer(request(Probe { scheme: "\"File\"", host: "\"localhost\"" })) == "Forbidden URL scheme 'File'."
+    assert answer(request(Probe { scheme: "null" })) == "Forbidden URL scheme ''."
+    assert answer(request(Probe { host: "null" })) == "URL hostname could not be parsed."
+    assert answer(request(Probe { host: "\"\"" })) == "URL hostname could not be parsed."
+    assert answer(request(Probe { schemes: "[]" })) == "Forbidden URL scheme 'https'."
+}
+
+test "the destination allowlist matches whole labels only" {
+    let blocked = "Host not permitted by destination allowlist."
+    assert answer(request(Probe { domains: "[\"EXAMPLE.com\"]" })) == "https://api.example.com/"
+    assert answer(request(Probe { domains: "[\"ple.com\"]" })) == blocked
+    assert answer(request(Probe { domains: "[]" })) == blocked
+    assert answer(request(Probe { domains: "[\"8.8.8.8\"]", host: "\"10.0.0.1\"" })) == blocked
+    assert answer(request(Probe { domains: "[\"10.0.0.1\"]", host: "\"10.0.0.1\"" })) == "Destination IP '10.0.0.1' is in a restricted range."
+    let unicode = Probe {
+        url: "\"https://\u{16ea0}Σ-example.test/data\"",
+        host: "\"\u{16ea0}Σ-example.test\"",
+        schemes: "[\"HTTPS\"]",
+        domains: "[\"\u{16ea0}σ-example.test\"]",
+    }
+    assert answer(request(unicode)) == "https://\u{16ea0}Σ-example.test/data"
+}
+
+test "every resolved address must be public" {
+    assert answer(request(Probe { ips: "[\"8.8.8.8\"]" })) == "https://api.example.com/"
+    assert answer(request(Probe { ips: "[]" })) == "https://api.example.com/"
+    assert answer(request(Probe { ips: "[\"8.8.8.8\",\"10.1.2.3\"]" })) == "Destination IP '10.1.2.3' is in a restricted range."
+    assert answer(request(Probe { ips: "[\"8.8.8.8\",\"host\"]" })) == "bad_resolved_ip"
+    assert answer(request(Probe { ips: "[\"10.1.2.3\",\"host\"]" })) == "Destination IP '10.1.2.3' is in a restricted range."
+    assert answer(request(Probe { ips: "[\"010.1.2.3\"]" })) == "bad_resolved_ip"
+}
+
+test "malformed requests are rejected with the Rust reason" {
+    assert answer("[]") == "bad_request_type"
+    assert answer("{\"protocol\":\"x\"}") == "bad_protocol"
+    assert answer("{}") == "bad_string_field"
+    assert answer("{\"protocol\":\"${std.text.repeat("x", 65)}\"}") == "string_budget"
+    assert answer("{\"protocol\":\"dataviz.service_ssrf.v1\",\"op\":\"other\"}") == "unsupported_op"
+    assert answer("{\"protocol\":\"dataviz.service_ssrf.v1\",\"op\":\"validate_url\"}") == "bad_request_keys"
+    assert answer("{\"protocol\":\"a\",\"protocol\":\"a\"}") == "json_duplicate_key"
+    assert answer(request(Probe { url: "1" })) == "bad_optional_string"
+    assert answer(request(Probe { ips: "1" })) == "bad_array_field"
+    assert answer(request(Probe { schemes: "null" })) == "bad_array_field"
+    assert answer(request(Probe { schemes: "[1]" })) == "bad_string_item"
+    assert answer(std.text.repeat(" ", 1048577)) == "input_budget"
+}
+
+test "IPv6 text follows the standard library of Rust" {
+    let cases = [
+        ("1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8"), ("1:0:0:2:0:0:0:3", "1:0:0:2::3"), ("1:0:2:3:4:5:6:7", "1:0:2:3:4:5:6:7"),
+        ("1:0:0:2:3:0:0:4", "1::2:3:0:0:4"), ("::", "::"), ("1::", "1::"), ("::8", "::8"), ("ABCD::0012", "abcd::12"),
+        ("1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:0"), ("::ffff:1.2.3.4", "::ffff:1.2.3.4"), ("1:2:3:4:5:6:1.2.3.4", "1:2:3:4:5:6:102:304"),
+    ]
+    for pair in cases {
+        let shown = if parse_ipv6(pair.0) is .Some(bits) { ipv6_text(bits) } else { "none" }
+        assert shown == pair.1
+    }
+    for bad in ["", ":", ":::", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "12345::", "1.2.3.4::", "::1::", "1::2:3:4:5:6:7:8", "::1 ", "1:2:3:4:5:6:7:1.2.3.4", "::01.2.3.4"] {
+        assert parse_ipv6(bad).is_none()
+    }
+}

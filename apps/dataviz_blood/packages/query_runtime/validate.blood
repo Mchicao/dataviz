@@ -1,0 +1,194 @@
+namespace dv.query_runtime
+
+
+priv fn depth_error() -> Error { .Resource("expression nesting exceeds the evaluation depth budget") }
+
+priv fn expression_name(node: Node) -> str {
+    if node.kind is "field_ref" | "measure_ref" { node.name.clone() } else { "" }
+}
+
+priv fn output_name(q: Query, item: (u64, str)) -> str fails { Error } {
+    if !item.1.is_empty() { return item.1.clone() }
+    let name = expression_name(q.nodes[item.0])
+    if name.is_empty() { fail .Unknown("cada proyección calculada requiere alias") }
+    name
+}
+
+priv fn output_names(q: Query) -> Vec<str> fails { Error } {
+    let counts = std.BTreeMap.new<str, u64>()
+    let out: Vec<str> = []
+    for item in q.select {
+        let name = output_name(q, item)?
+        let index = counts.get_cloned(name) ?? 0
+        out.push(if index == 0 { name.clone() } else { "${name}_$index" })
+        counts.insert(move name, index + 1)
+    }
+    out
+}
+
+priv fn function_supported(name: str) -> bool {
+    name is "abs" | "round" | "floor" | "ceil" | "coalesce" | "is_blank" | "lower" | "upper" | "substring"
+        | "length" | "trim" | "year" | "month" | "day" | "quarter" | "hour" | "minute" | "second" | "date_add" | "date_diff" | "date_trunc"
+        | "cast" | "contains" | "split" | "to_string" | "to_integer"
+}
+
+priv fn validate_node(q: Query, node: Node) -> Option<u64> fails { Error } {
+    let size = node.children.len()
+    match node.kind {
+        "literal" | "window" => {}
+        "field_ref" | "lookup_map" | "set_membership" => {
+            if node.kind == "field_ref" && !node.entity.is_empty() && node.entity != q.dataset && node.entity != q.source {
+                fail .Unknown("Qualified field requires a resolved relationship input.")
+            }
+            let name = if node.kind == "set_membership" { node.entity.clone() } else { node.name.clone() }
+            if !q.index.contains(name) && !q.calculated.contains(name) {
+                fail .Unknown("campo ${quoted(name)} no existe en dataset ${quoted(q.dataset)}")
+            }
+            if node.kind == "lookup_map" && node.lookup.is_none() { fail .Invalid("lookup_map requires lookup_entries") }
+            return q.calculated.get_cloned(name)
+        }
+        "measure_ref" => {
+            let .Some(id) = q.metrics.get_cloned(node.name) else { fail .Unknown("medida desconocida: ${quoted(node.name)}") }
+            return .Some(id)
+        }
+        "parameter_ref" => {
+            if !q.parameters.contains(node.name) { fail .Unknown("parámetro desconocido: ${quoted(node.name)}") }
+        }
+        "unary" => {
+            if !(node.op is "not" | "neg") { fail .Unsupported("unsupported unary op ${quoted(node.op)}") }
+            if size != 1 { fail .Invalid("unary requires exactly one child") }
+        }
+        "binary" => {
+            if !(node.op is "add" | "sub" | "mul" | "div" | "concat" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "and" | "or") {
+                fail .Unsupported("unsupported binary op ${quoted(node.op)}")
+            }
+            if size != 2 { fail .Invalid("binary requires exactly two children") }
+        }
+        "func" => {
+            if !function_supported(node.name) || (node.name == "round" && node.op == "away") {
+                fail .Unsupported("unsupported scalar function ${quoted(node.name)}")
+            }
+        }
+        "agg" => {
+            if !(node.name is "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median") {
+                fail .Unsupported("unsupported aggregate ${quoted(node.name)}")
+            }
+            if size == 0 || size > 2 { fail .Invalid("agg requires one or two children") }
+        }
+        "conditional" => {
+            if size != 3 { fail .Invalid("conditional requires three children") }
+        }
+        "modify" | "lod" => {
+            if node.kind == "modify" && !node.name.is_empty() { fail .Unsupported("unsupported expression kind ${quoted(node.kind)}") }
+            if size == 0 { fail .Invalid("${node.kind} requires a body expression") }
+        }
+        "opaque" | "principal" => fail .Unsupported("expression kind ${quoted(node.kind)} is not supported natively"),
+        _ => fail .Unsupported("unknown expression kind ${quoted(node.kind)}"),
+    }
+    .None
+}
+
+priv fn validate_expr(q: Query, id: u64, mut seen: std.BTreeMap<u64, ()>, depth: u64) fails { Error } {
+    if depth > 128 { fail depth_error() }
+    if validate_node(q, q.nodes[id])? is .Some(target) && !seen.contains(target) {
+        seen.insert(target, ())
+        validate_expr(q, target, mut seen, depth + 1)?
+    }
+    for child in q.nodes[id].children { validate_expr(q, child, mut seen, depth + 1)? }
+}
+
+priv fn validate(q: Query) fails { Error } {
+    let outputs = std.BTreeMap.new<str, ()>()
+    if q.select.is_empty() {
+        for name in q.columns { outputs.insert(name.clone(), ()) }
+    } else {
+        for item in q.select { outputs.insert(output_name(q, item)?, ()) }
+    }
+    let seen = std.BTreeMap.new<u64, ()>()
+    for item in q.select { validate_expr(q, item.0, mut seen, 1)? }
+    for pred in q.filters {
+        if !(pred.op is "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "in" | "not_in" | "between" | "is_null" | "is_not_null") && !text_filter(pred.op) {
+            fail .Unknown("operador no implementado: ${quoted(pred.op)}")
+        }
+        validate_expr(q, pred.node, mut seen, 1)?
+    }
+    for id in q.groups { validate_expr(q, id, mut seen, 1)? }
+    for key in q.order {
+        let node = q.nodes[key.0]
+        if !(node.kind == "field_ref" && node.entity.is_empty() && outputs.contains(node.name)) {
+            validate_expr(q, key.0, mut seen, 1)?
+        }
+    }
+}
+
+priv fn includes(q: Query, id: u64, aggregate: bool, mut seen: std.BTreeMap<u64, ()>, depth: u64) -> bool fails { Error } {
+    if depth > 128 { fail depth_error() }
+    let node = q.nodes[id]
+    if aggregate && node.kind == "agg" { return true }
+    if !aggregate && (node.kind is "field_ref" | "lookup_map") { return true }
+    if node.kind == "measure_ref" && q.metrics.get_cloned(node.name) is .Some(target) && !seen.contains(target) {
+        seen.insert(target, ())
+        if includes(q, target, aggregate, mut seen, depth + 1)? { return true }
+    }
+    for child in node.children {
+        if includes(q, child, aggregate, mut seen, depth + 1)? { return true }
+    }
+    false
+}
+
+priv fn same_scalar(a: Scalar, b: Scalar, strict: bool) -> bool {
+    if !strict { return equal(a, b) }
+    match (a, b) {
+        (.Decimal(x), .Decimal(y)) => x.sign == y.sign && x.exp == y.exp && x.coeff == y.coeff,
+        (.Bool(_), .Bool(_)) | (.Int(_), .Int(_)) | (.Float(_), .Float(_)) => equal(a, b),
+        (.Bool(_), _) | (.Int(_), _) | (.Float(_), _) | (.Decimal(_), _) => false,
+        _ => equal(a, b),
+    }
+}
+
+priv fn same_expr(q: Query, left: u64, right: u64, strict: bool) -> bool {
+    let a = q.nodes[left]
+    let b = q.nodes[right]
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op || a.distinct != b.distinct
+        || a.children.len() != b.children.len() || a.value.is_some() != b.value.is_some()
+        || a.members.is_some() != b.members.is_some() || a.lookup.is_some() != b.lookup.is_some() { return false }
+    if a.value is .Some(x) && b.value is .Some(y) && !same_scalar(x, y, strict) { return false }
+    for i in 0..a.children.len() {
+        if !same_expr(q, a.children[i], b.children[i], strict) { return false }
+    }
+    if a.lookup is .Some(x) && b.lookup is .Some(y) {
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() {
+            if !same_scalar(x[i].0, y[i].0, strict) || !same_scalar(x[i].1, y[i].1, strict) { return false }
+        }
+    }
+    if a.members is .Some(x) && b.members is .Some(y) {
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() {
+            if !same_scalar(x[i], y[i], strict) { return false }
+        }
+    }
+    true
+}
+
+priv fn grouped_query(q: Query) -> bool fails { Error } {
+    let grouped = for item in q.select {
+        let seen = std.BTreeMap.new<u64, ()>()
+        if includes(q, item.0, true, mut seen, 1)? {
+            break true
+        }
+    } else { false }
+    if grouped {
+        for item in q.select {
+            let seen = std.BTreeMap.new<u64, ()>()
+            let refs = std.BTreeMap.new<u64, ()>()
+            if includes(q, item.0, true, mut seen, 1)? || !includes(q, item.0, false, mut refs, 1)? { continue }
+            let found = false
+            for group in q.groups {
+                if same_expr(q, item.0, group, false) { found = true }
+            }
+            if !found { fail .Unknown("cada proyección no agregada debe pertenecer a group_by") }
+        }
+    }
+    grouped || !q.groups.is_empty()
+}

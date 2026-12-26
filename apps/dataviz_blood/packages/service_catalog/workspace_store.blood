@@ -1,0 +1,235 @@
+namespace dv.service_catalog
+
+@derive(sql.Row)
+priv struct OverviewRow {
+    id: str
+    name: str
+    roles: TextList
+    permissions: TextList
+    has_grant: bool
+}
+
+@derive(sql.Row)
+priv struct ProjectRecord {
+    id: str
+    name: str
+    description: Option<str>
+    created_at: dv.service_core.Moment
+    published_version: Option<i64>
+    published_version_id: Option<str>
+    published_at: Option<dv.service_core.Moment>
+    project_roles: TextList
+    project_permissions: TextList
+    head_version_id: Option<str>
+    head_version_number: Option<i64>
+    head_created_at: Option<dv.service_core.Moment>
+}
+
+@derive(sql.Row)
+priv struct ExistingProject {
+    id: str
+    name: str
+    description: Option<str>
+    created_at: dv.service_core.Moment
+}
+
+priv fn overview_row(tenant_id: str, principal_id: str) -> Option<OverviewRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_first<OverviewRow>(
+        tenant_id,
+        "SELECT t.id, t.name, ARRAY(SELECT role FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id) AS roles, ARRAY(SELECT permission FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text AND scope = 'organization' AND resource_id = t.id ORDER BY permission) AS permissions, (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = t.id AND principal_id = $$2::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = t.id AND principal_id = $$2::text)) AS has_grant FROM tenants t WHERE t.id = $$1::text",
+        [sql.text(tenant_id), sql.text(principal_id)],
+    )?
+}
+
+priv fn project_records(tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, project_id: Option<str>) -> Vec<ProjectRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let after_name = sql.null()
+    let after_id = sql.null()
+    if after is .Some(cursor) {
+        after_name = sql.text(cursor.0)
+        after_id = sql.text(cursor.1)
+    }
+    dv.store.read_all<ProjectRecord>(
+        tenant_id,
+        "SELECT p.id, p.name, p.description, p.created_at, p.published_version, pv.id AS published_version_id, pr.published_at, ARRAY(SELECT ra.role FROM role_assignments ra WHERE ra.tenant_id = p.tenant_id AND ra.principal_id = $$2::text AND ra.scope = 'project' AND ra.resource_id = p.id) AS project_roles, ARRAY(SELECT pa.permission FROM permission_assignments pa WHERE pa.tenant_id = p.tenant_id AND pa.principal_id = $$2::text AND pa.scope = 'project' AND pa.resource_id = p.id ORDER BY pa.permission) AS project_permissions, head.id AS head_version_id, head.version_number AS head_version_number, head.created_at AS head_created_at FROM projects p LEFT JOIN publication_records pr ON pr.tenant_id = p.tenant_id AND pr.id = p.published_record_id LEFT JOIN versions pv ON pv.tenant_id = p.tenant_id AND pv.project_id = p.id AND pv.version_number = p.published_version LEFT JOIN LATERAL ( SELECT v.id, v.version_number, v.created_at FROM versions v WHERE v.tenant_id = p.tenant_id AND v.project_id = p.id ORDER BY v.version_number DESC LIMIT 1) head ON true WHERE p.tenant_id = $$1::text AND ($$3::text IS NULL OR p.id = $$3::text) AND ($$4::text IS NULL OR (p.name, p.id) > ($$4::text, $$5::text)) AND (EXISTS (SELECT 1 FROM role_assignments ra WHERE ra.tenant_id = p.tenant_id AND ra.principal_id = $$2::text AND ((ra.scope = 'organization' AND ra.resource_id = p.tenant_id) OR (ra.scope = 'project' AND ra.resource_id = p.id))) OR EXISTS (SELECT 1 FROM permission_assignments pa WHERE pa.tenant_id = p.tenant_id AND pa.principal_id = $$2::text AND pa.permission = 'read' AND ((pa.scope = 'organization' AND pa.resource_id = p.tenant_id) OR (pa.scope = 'project' AND pa.resource_id = p.id)))) AND (p.published_version IS NOT NULL OR EXISTS (SELECT 1 FROM role_assignments ra WHERE ra.tenant_id = p.tenant_id AND ra.principal_id = $$2::text AND ra.role IN ('editor', 'owner') AND ((ra.scope = 'organization' AND ra.resource_id = p.tenant_id) OR (ra.scope = 'project' AND ra.resource_id = p.id))) OR EXISTS (SELECT 1 FROM permission_assignments pa WHERE pa.tenant_id = p.tenant_id AND pa.principal_id = $$2::text AND pa.permission = 'author' AND ((pa.scope = 'organization' AND pa.resource_id = p.tenant_id) OR (pa.scope = 'project' AND pa.resource_id = p.id)))) ORDER BY p.name, p.id LIMIT $$6::bigint",
+        [sql.text(tenant_id), sql.text(principal_id), dv.store_platform.optional_text(project_id), after_name, after_id, sql.int(limit)],
+    )?
+}
+
+priv fn project_row(record: ProjectRecord) -> ProjectRow {
+    ProjectRow {
+        id: record.id.clone(), name: record.name.clone(), description: record.description.clone(), created_at: record.created_at,
+        published_version: record.published_version, published_version_id: record.published_version_id.clone(), published_at: record.published_at,
+        project_roles: record.project_roles.items.clone(), project_permissions: record.project_permissions.items.clone(),
+        head_version_id: record.head_version_id.clone(), head_version_number: record.head_version_number, head_created_at: record.head_created_at,
+    }
+}
+
+priv fn create_project_in(tx: dv.store.Tenant, tenant_id: str, principal_id: str, params: CreateProject) -> CreatedRow needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    require_permission(tx, tenant_id, principal_id, ORGANIZATION, tenant_id, .Write)?
+    let now = dv.store_platform.moment_param(params.now.at)
+    let inserted = tx.scalar<str>(
+        "INSERT INTO projects(tenant_id, id, name, description, created_at) VALUES ($$1::text, $$2::text, $$3::text, $$4::text, $$5::timestamptz) ON CONFLICT (tenant_id, id) DO NOTHING RETURNING id",
+        [sql.text(tenant_id), sql.text(params.project_id), sql.text(params.name), dv.store_platform.optional_text(params.description), now.clone()],
+    )?
+    if inserted.is_none() {
+        let existing = tx.first<ExistingProject>(
+            "SELECT id, name, description, created_at FROM projects WHERE tenant_id = $$1::text AND id = $$2::text",
+            [sql.text(tenant_id), sql.text(params.project_id)],
+        )? ?? fail internal("the existing project is missing")
+        return CreatedRow {
+            id: existing.id.clone(), name: existing.name.clone(), description: existing.description.clone(), created_at: existing.created_at, created: false,
+        }
+    }
+    let _ = tx.exec(
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, is_active, semantic_model, presentation_ir, interaction_ir, created_by, message, created_at) VALUES ($$1::text, $$2::text, $$3::text, 1, $$4::text, true, $$5::jsonb, $$6::jsonb, $$7::jsonb, $$8::text, $$9::text, $$10::timestamptz)",
+        [
+            sql.text(tenant_id), sql.text(params.project_id), sql.text(params.version_id), sql.text(params.documents.checksum),
+            dv.store_platform.json_param(params.documents.semantic), dv.store_platform.json_param(params.documents.presentation),
+            dv.store_platform.json_param(params.documents.interaction), sql.text(principal_id), sql.text("Project created"), now,
+        ],
+    )?
+    let _ = tx.exec(
+        "INSERT INTO role_assignments(tenant_id, principal_id, scope, resource_id, role) VALUES ($$1::text, $$2::text, 'project', $$3::text, 'owner') ON CONFLICT (tenant_id, principal_id, scope, resource_id) DO NOTHING",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(params.project_id)],
+    )?
+    CreatedRow { id: params.project_id.clone(), name: params.name.clone(), description: params.description.clone(), created_at: params.now, created: true }
+}
+
+priv fn members_in(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: str, limit: i64, after: Option<str>) -> Vec<MemberRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    require_resource(tx, tenant_id, scope, resource_id)?
+    tx.all<MemberRow>(
+        "SELECT principal_id, r.role, COALESCE(r.created_at, pa.granted_at) AS granted_at, COALESCE(pa.permissions, ARRAY[]::text[]) AS permissions FROM (SELECT principal_id, role, created_at FROM role_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text) r FULL JOIN (SELECT principal_id, array_agg(permission ORDER BY permission) AS permissions, min(created_at) AS granted_at FROM permission_assignments WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text GROUP BY principal_id) pa USING (principal_id) WHERE ($$4::text IS NULL OR principal_id > $$4::text) ORDER BY principal_id LIMIT $$5::bigint",
+        [sql.text(tenant_id), sql.text(scope), sql.text(resource_id), dv.store_platform.optional_text(after), sql.int(limit)],
+    )?
+}
+
+priv fn store_role(tx: dv.store.Tenant, tenant_id: str, principal_id: str, scope: str, resource_id: str, role: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec(
+        "INSERT INTO role_assignments(tenant_id, principal_id, scope, resource_id, role) VALUES ($$1::text, $$2::text, $$3::text, $$4::text, $$5::text) ON CONFLICT (tenant_id, principal_id, scope, resource_id) DO UPDATE SET role = EXCLUDED.role",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id), sql.text(role)],
+    )?
+}
+
+priv fn set_role_in(tx: dv.store.Tenant, tenant_id: str, params: SetMemberRole) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    require_resource(tx, tenant_id, params.scope, params.resource_id)?
+    require_permission(tx, tenant_id, params.actor_id, params.scope, params.resource_id, .Manage)?
+    let known = answer(
+        tx,
+        "SELECT (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text)) AS known",
+        [sql.text(tenant_id), sql.text(params.principal_id)],
+    )?
+    if !known { fail member_not_found_error() }
+    let current = current_role(tx, tenant_id, params.principal_id, params.scope, params.resource_id)?
+    if current != params.expected_role { fail membership_conflict_error() }
+    if params.scope == ORGANIZATION { check_owner_transition(owner_count(tx, tenant_id)?, current, .Some(params.role.clone()))? }
+    store_role(tx, tenant_id, params.principal_id, params.scope, params.resource_id, params.role)?
+    current
+}
+
+priv fn remove_everywhere(tx: dv.store.Tenant, tenant_id: str, params: RemoveMember) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let member: Vec<sql.Val> = [sql.text(tenant_id), sql.text(params.principal_id)]
+    let _ = tx.exec("DELETE FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text", member)?
+    let _ = tx.exec("DELETE FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text", member)?
+    let _ = tx.exec("DELETE FROM data_role_members WHERE tenant_id = $$1::text AND principal_id = $$2::text", member)?
+    let _ = tx.exec(
+        "UPDATE workspace_invitations SET revoked_by = $$3::text, revoked_at = $$4::timestamptz WHERE tenant_id = $$1::text AND created_by = $$2::text AND accepted_at IS NULL AND revoked_at IS NULL",
+        [sql.text(tenant_id), sql.text(params.principal_id), sql.text(params.actor_id), dv.store_platform.moment_param(params.now.at)],
+    )?
+}
+
+priv fn remove_from_project(tx: dv.store.Tenant, tenant_id: str, params: RemoveMember) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let member: Vec<sql.Val> = [sql.text(tenant_id), sql.text(params.principal_id), sql.text(params.resource_id)]
+    let _ = tx.exec(
+        "DELETE FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND ((scope = 'project' AND resource_id = $$3::text) OR (scope = 'version' AND resource_id IN ( SELECT id FROM versions WHERE tenant_id = $$1::text AND project_id = $$3::text)))",
+        member,
+    )?
+    let _ = tx.exec(
+        "DELETE FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND ((scope = 'project' AND resource_id = $$3::text) OR (scope = 'version' AND resource_id IN ( SELECT id FROM versions WHERE tenant_id = $$1::text AND project_id = $$3::text)))",
+        member,
+    )?
+    let _ = tx.exec("DELETE FROM data_role_members WHERE tenant_id = $$1::text AND principal_id = $$2::text AND project_id = $$3::text", member)?
+    let _ = tx.exec(
+        "UPDATE workspace_invitations SET revoked_by = $$4::text, revoked_at = $$5::timestamptz WHERE tenant_id = $$1::text AND created_by = $$2::text AND scope = 'project' AND resource_id = $$3::text AND accepted_at IS NULL AND revoked_at IS NULL",
+        [
+            sql.text(tenant_id), sql.text(params.principal_id), sql.text(params.resource_id), sql.text(params.actor_id),
+            dv.store_platform.moment_param(params.now.at),
+        ],
+    )?
+}
+
+priv fn remove_member_in(tx: dv.store.Tenant, tenant_id: str, params: RemoveMember) -> RemovedMember needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    require_resource(tx, tenant_id, params.scope, params.resource_id)?
+    require_permission(tx, tenant_id, params.actor_id, params.scope, params.resource_id, .Manage)?
+    let current = current_role(tx, tenant_id, params.principal_id, params.scope, params.resource_id)?
+    let has_permissions = answer(
+        tx,
+        "SELECT EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND scope = $$3::text AND resource_id = $$4::text) AS has_permissions",
+        [sql.text(tenant_id), sql.text(params.principal_id), sql.text(params.scope), sql.text(params.resource_id)],
+    )?
+    if current.is_none() && !has_permissions { fail member_not_found_error() }
+    if current != params.expected_role { fail membership_conflict_error() }
+    if params.scope == ORGANIZATION {
+        check_owner_transition(owner_count(tx, tenant_id)?, current, .None)?
+        remove_everywhere(tx, tenant_id, params)?
+    } else {
+        remove_from_project(tx, tenant_id, params)?
+    }
+    let retains = answer(
+        tx,
+        "SELECT (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND scope = 'organization' AND resource_id = $$1::text) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = $$1::text AND principal_id = $$2::text AND permission = 'read' AND scope = 'organization' AND resource_id = $$1::text)) AS retains",
+        [sql.text(tenant_id), sql.text(params.principal_id)],
+    )?
+    RemovedMember { previous_role: current, retains_workspace_access: retains }
+}
+
+pub layer WorkspaceRepository.Postgres: WorkspaceRepository needs { sql.Db } {
+    fn overview(tenant_id: str, principal_id: str) -> Option<WorkspaceOverview> fails { dv.service_core.ServiceError } {
+        let row = overview_row(tenant_id, principal_id)?
+        let .Some(found) = row else { return .None }
+        .Some(WorkspaceOverview {
+            id: found.id.clone(), name: found.name.clone(), roles: found.roles.items.clone(), permissions: found.permissions.items.clone(),
+            has_grant: found.has_grant,
+        })
+    }
+    fn list_projects(tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, project_id: Option<str>) -> Vec<ProjectRow> fails { dv.service_core.ServiceError } {
+        let rows = project_records(tenant_id, principal_id, limit, after, project_id)?
+        let out: Vec<ProjectRow> = []
+        for row in rows { out.push(project_row(row)) }
+        out
+    }
+    fn create_project(tenant_id: str, principal_id: str, params: CreateProject) -> CreatedRow fails { dv.service_core.ServiceError } {
+        if triple_checksum(params.documents.semantic, params.documents.presentation, params.documents.interaction)? != params.documents.checksum {
+            fail dv.service_core.ServiceError.bad_request("Blank project snapshot checksum mismatch")
+        }
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> CreatedRow { create_project_in(tx, tenant_id, principal_id, params)? })?
+    }
+    fn list_members(tenant_id: str, scope: str, resource_id: str, limit: i64, after: Option<str>) -> Vec<MemberRow> fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<MemberRow> { members_in(tx, tenant_id, scope, resource_id, limit, after)? })?
+    }
+    fn set_member_role(tenant_id: str, params: SetMemberRole) -> Option<str> fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> { set_role_in(tx, tenant_id, params)? })?
+    }
+    fn remove_member(tenant_id: str, params: RemoveMember) -> RemovedMember fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> RemovedMember { remove_member_in(tx, tenant_id, params)? })?
+    }
+    fn create_invitation(tenant_id: str, invitation: NewInvitation, max_pending: i64, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> () { create_invitation_in(tx, tenant_id, invitation, max_pending, now)? })?
+    }
+    fn list_invitations(tenant_id: str, scope: str, resource_id: str, now: dv.service_core.Moment, limit: i64) -> Vec<InvitationView> fails { dv.service_core.ServiceError } {
+        let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<InvitationRow> {
+            invitations_in(tx, tenant_id, scope, resource_id, now, limit)?
+        })?
+        let out: Vec<InvitationView> = []
+        for row in rows { out.push(invitation_view(row)?) }
+        out
+    }
+    fn revoke_invitation(tenant_id: str, scope: str, resource_id: str, invitation_id: str, actor_id: str, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> () { revoke_in(tx, tenant_id, scope, resource_id, invitation_id, actor_id, now)? })?
+    }
+    fn accept_invitation(tenant_id: str, token_sha256: str, principal_id: str, now: dv.service_core.Moment) -> AcceptedRow fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> AcceptedRow { accept_in(tx, tenant_id, token_sha256, principal_id, now)? })?
+    }
+}

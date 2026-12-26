@@ -1,0 +1,130 @@
+namespace dv.service_assistant_check
+
+priv const WAIT_NS: u64 = 20000000000
+priv const SLICE_NS: u64 = 50000000
+
+pub struct Failed { what: str }
+
+pub struct Answer {
+    status: u16 = 200
+    body: str
+    delay_ms: u64 = 0
+}
+
+pub shareable service Upstream {
+    fn plan(answer: Answer);
+    fn planned() -> Answer;
+    fn record(request: str);
+    fn requests() -> Vec<str>;
+}
+
+pub layer Upstream.Memory: Upstream {
+    let answer: std.sync.Mutex<Answer> = std.sync.Mutex.new<Answer>(Answer { body: "" })
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn plan(next: Answer) {
+        answer.with { mut held => { held = next.clone() } }
+        seen.with { mut held => { held = [] } }
+    }
+    fn planned() -> Answer { answer.with { mut held => held.clone() } }
+    fn record(request: str) { seen.with { mut held => held.push(request.clone()) } }
+    fn requests() -> Vec<str> { seen.with { mut held => held.clone() } }
+}
+
+pub bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv struct Line { socket: http.Socket, received: std.bytes.Bytes }
+
+priv fn line_from(move fd: std.os.Fd) -> Line needs { std.sys.Net, std.sys.Poll } fails { Failed } {
+    let socket = http.Socket.from_fd(move fd) catch { problem => fail Failed { what: "socket: $problem" } }
+    Line { socket, received: std.bytes.Bytes.new() }
+}
+
+priv fn hang_up(move line: Line) needs { Wires } {
+    let Line { socket, .. } = move line
+    socket.close()
+}
+
+priv fn more(mut line: Line) -> bool needs { Wires } {
+    try { line.socket.read(mut line.received, 65536, std.sys.Clock.now() + WAIT_NS)? > 0 } catch { _ => false }
+}
+
+priv fn put(mut line: Line, text: str) needs { Wires } {
+    let _ = try { line.socket.write_all(std.bytes.of_str(text), std.sys.Clock.now() + WAIT_NS)?; true } catch { _ => false }
+}
+
+priv fn header_of(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        if line[0..colon].eq_ignore_ascii_case(name) { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}
+
+priv struct Message {
+    head: str
+    body: str
+}
+
+priv fn take_message(mut line: Line) -> Message needs { Wires } fails { Failed } {
+    let end = loop {
+        let at = std.bytes.find(line.received.view_of(), 0, line.received.len(), b"\r\n\r\n")
+        if at < line.received.len() { break at }
+        if !more(mut line) { fail Failed { what: "the peer closed before a whole head" } }
+    }
+    let head = std.text.from_utf8_lossy(line.received.view_of()[0..end])
+    line.received.consume(end + 4)
+    let length = std.num.parse_u64(header_of(head, "content-length")) ?? 0
+    while line.received.len() < length {
+        if !more(mut line) { fail Failed { what: "the peer closed inside a body" } }
+    }
+    Message { head, body: std.text.from_utf8_lossy(line.received.view_of()[0..length]) }
+}
+
+priv fn pause(ms: u64) needs { std.tasks.Tasks, dv.service_http.Shutdown } {
+    let left = ms
+    while left > 0 && !dv.service_http.Shutdown.requested() {
+        let step = std.num.min<u64>(left, 50)
+        std.tasks.sleep(std.time.Duration { ns: step.cast_signed() * 1000000 }) catch { std.tasks.Cancelled {} => return () }
+        left -= step
+    }
+}
+
+priv fn reply_to(mut line: Line) needs { Wires, Upstream, std.tasks.Tasks, dv.service_http.Shutdown } {
+    let .Ok(message) = try take_message(mut line) else { return () }
+    Upstream.record("${message.head}\r\n\r\n${message.body}")
+    let answer = Upstream.planned()
+    pause(answer.delay_ms)
+    let place = if answer.status == 307 { "location: http://127.0.0.1:1/elsewhere\r\n" } else { "" }
+    put(mut line, "HTTP/1.1 ${answer.status} Planned\r\ncontent-type: application/json\r\n${place}content-length: ${answer.body.len()}\r\nconnection: close\r\n\r\n${answer.body}")
+}
+
+pub fn run_upstream(listener: std.os.Fd) needs { Wires, Upstream, std.tasks.Tasks, dv.service_http.Shutdown } {
+    while !dv.service_http.Shutdown.requested() {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => {
+                if move (try line_from(move peer)) is .Ok(line) {
+                    reply_to(mut line)
+                    hang_up(move line)
+                }
+            }
+            .Err(_) => pause(10),
+        }
+    }
+}
+
+pub struct Reply {
+    status: u16
+    body: str
+}
+
+pub fn exchange(port: u16, request: str) -> Reply needs { Wires } fails { Failed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { problem => fail Failed { what: "connect: $problem" } }
+    let line = line_from(move fd)?
+    put(mut line, request)
+    let outcome = try take_message(mut line)
+    hang_up(move line)
+    let message = outcome?
+    if message.head.len() < 12 { fail Failed { what: "short head" } }
+    Reply { status: (std.num.parse_u64(message.head[9..12].clone()) ?? 0).to_u16(), body: message.body.clone() }
+}

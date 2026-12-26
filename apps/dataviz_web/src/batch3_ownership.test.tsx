@@ -76,25 +76,25 @@ describe('authoring session history', () => {
     };
     render(<VisualAuthoringEditor initialDocument={doc} labels={{ canvas: 'Canvas', versions: 'History' }} remote={{ endpoint: 'https://api.example.test', projectId: 'project', fetchImpl }} />);
     await screen.findByText('Guardado en el servicio');
-    await screen.findByText(/Head v1\b/);
+    await screen.findByText(/Versión de trabajo v1\b/);
     const undo = screen.getByRole<HTMLButtonElement>('button', { name: /Ctrl \+ Z/ });
     const redo = screen.getByRole<HTMLButtonElement>('button', { name: /Ctrl \+ Y/ });
     for (const version of [2, 3]) {
       fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-      await screen.findByText(new RegExp(`Head v${version}\\b`));
+      await screen.findByText(new RegExp(`Versión de trabajo v${version}\\b`));
       await waitFor(() => expect(undo.disabled).toBe(false));
     }
     for (const [button, version] of [[undo, 4], [undo, 5], [redo, 6], [redo, 7]] as const) {
       await waitFor(() => expect(button.disabled).toBe(false));
       fireEvent.click(button);
-      await screen.findByText(new RegExp(`Head v${version}\\b`));
+      await screen.findByText(new RegExp(`Versión de trabajo v${version}\\b`));
     }
     expect(rollbacks.map((request) => [request.base_version, request.target_version])).toEqual([[3, 2], [4, 1], [5, 2], [6, 3]]);
     await waitFor(() => expect(undo.disabled).toBe(false));
     fireEvent.click(screen.getByRole('button', { name: /History/ }));
     head += 1;
     fireEvent.click(await screen.findByRole('button', { name: 'Actualizar historial' }));
-    await screen.findByText(/Head v8\b/);
+    await screen.findByText(/Versión de trabajo v8\b/);
     fireEvent.click(screen.getByRole('button', { name: 'Canvas' }));
     expect(undo.disabled).toBe(true);
     expect(redo.disabled).toBe(true);
@@ -200,10 +200,28 @@ function issuedInvitation(token: string): IssuedInvitation {
 }
 
 describe('workspace access ownership', () => {
+  it('assigns people to migrated data roles', async () => {
+    const api = new WorkspaceApi({ apiBaseUrl: '', getAccessToken: () => '' });
+    vi.spyOn(api, 'listMembers').mockResolvedValue({ items: [], next_cursor: null });
+    vi.spyOn(api, 'listInvitations').mockResolvedValue([]);
+    vi.spyOn(api, 'listDataRoles').mockResolvedValue([{ members: [], role: 'West' }]);
+    const change = vi.spyOn(api, 'changeDataRole').mockResolvedValueOnce([{ members: ['ana'], role: 'West' }]).mockResolvedValueOnce([{ members: [], role: 'West' }]);
+    render(<AccessPanel api={api} locale="en" target={{ workspaceId: 'workspace', projectId: 'project' }} onClose={() => {}} title="Access" />);
+    fireEvent.change(await screen.findByLabelText('User ID for West'), { target: { value: ' ana ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    const remove = await screen.findByRole('button', { name: 'Remove ana from West' });
+    remove.focus();
+    fireEvent.click(remove);
+    await screen.findByText('No members');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('User ID for West')));
+    expect(change.mock.calls.map((call) => call[1])).toEqual([{ add: ['ana'], role: 'West' }, { remove: ['ana'], role: 'West' }]);
+  });
+
   it('clears issued invitations and discards an old mutation when its project changes', async () => {
     const api = new WorkspaceApi({ apiBaseUrl: '', getAccessToken: () => '' });
     vi.spyOn(api, 'listMembers').mockResolvedValue({ items: [], next_cursor: null });
     vi.spyOn(api, 'listInvitations').mockResolvedValue([]);
+    vi.spyOn(api, 'listDataRoles').mockResolvedValue([]);
     const late = deferred<IssuedInvitation>();
     const create = vi.spyOn(api, 'createInvitation')
       .mockResolvedValueOnce(issuedInvitation('first-link'))
@@ -213,16 +231,16 @@ describe('workspace access ownership', () => {
     const panel = (projectId: string) => <AccessPanel api={api} locale="en" target={{ workspaceId: 'workspace', projectId }} onClose={onClose} title="Access" />;
     const view = render(panel('old'));
     fireEvent.click(await screen.findByRole('button', { name: 'Create invitation link' }));
-    await screen.findByDisplayValue('first-link');
+    await screen.findByDisplayValue(`${location.origin}/app/invitations/accept#invite=first-link`);
     fireEvent.click(screen.getByRole('button', { name: 'Create invitation link' }));
     expect(create).toHaveBeenCalledTimes(2);
 
     view.rerender(panel('new'));
-    expect(screen.queryByDisplayValue('first-link')).toBeNull();
+    expect(screen.queryByDisplayValue(`${location.origin}/app/invitations/accept#invite=first-link`)).toBeNull();
     expect(create.mock.calls[1][2]?.aborted).toBe(true);
     await act(async () => late.resolve(issuedInvitation('late-link')));
-    expect(screen.queryByDisplayValue('late-link')).toBeNull();
+    expect(screen.queryByDisplayValue(`${location.origin}/app/invitations/accept#invite=late-link`)).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Create invitation link' }));
-    await screen.findByDisplayValue('new-link');
+    await screen.findByDisplayValue(`${location.origin}/app/invitations/accept#invite=new-link`);
   });
 });

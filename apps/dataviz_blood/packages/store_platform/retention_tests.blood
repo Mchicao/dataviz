@@ -1,0 +1,82 @@
+namespace dv.store_platform
+
+priv fn identity_json() -> str {
+    let sum = std.text.repeat("a", 64)
+    "{\"proposal_id\":\"p1\",\"proposal_type\":\"authoring\",\"tenant_id\":\"t1\",\"project_id\":\"project\",\"doc_id\":\"project\",\"base_version\":1,\"base_checksum\":\"$sum\",\"head_checksum\":\"$sum\",\"candidate_checksum\":\"$sum\",\"author\":\"agent\",\"message\":\"\",\"semantic_ops\":[{\"kind\":\"add\"}],\"presentation_ops\":[],\"interaction_ops\":[]}"
+}
+
+priv fn payload_json(identity: str, candidate_checksum: str) -> str {
+    "{\"identity\":$identity,\"candidate\":{\"semantic\":{}},\"candidate_checksum\":\"$candidate_checksum\"}"
+}
+
+priv fn stored_row() -> ProposalRow fails { dv.service_core.ServiceError } {
+    let sum = std.text.repeat("a", 64)
+    ProposalRow {
+        proposal_id: "p1",
+        proposal_type: .Some("authoring"),
+        tenant_id: .Some("t1"),
+        project_id: .Some("project"),
+        doc_id: .Some("project"),
+        author: .Some("agent"),
+        base_version: 1,
+        base_checksum: .Some(sum.clone()),
+        head_checksum: .Some(sum),
+        proposal_sha256: .Some(canonical_sha256(stored_json(identity_json())?)?),
+        proposal_payload: "{}",
+        decided_at: dv.service_core.Moment { at: std.time.Timestamp { ns: 0 } },
+    }
+}
+
+test "verified proposals drop only the candidate" {
+    let sum = std.text.repeat("a", 64)
+    let payload = stored_json(payload_json(identity_json(), sum))?
+    let .Some(retained) = retained_proposal_payload(stored_row()?, payload) else { assert false; return }
+    assert retained.encode() == "{\"identity\":${identity_json()},\"candidate_checksum\":\"$sum\"}"
+}
+
+test "unverifiable proposals are left untouched" {
+    let sum = std.text.repeat("a", 64)
+    let changes: [(str, str); 7] = [
+        ("\"author\":\"agent\"", "\"author\":\"other\""),
+        ("\"base_version\":1", "\"base_version\":true"),
+        ("\"base_version\":1", "\"base_version\":1.0"),
+        ("\"message\":\"\"", "\"message\":\"tampered\""),
+        ("\"semantic_ops\":[{\"kind\":\"add\"}]", "\"semantic_ops\":[\"add\"]"),
+        ("\"head_checksum\":\"$sum\"", "\"head_checksum\":\"A\""),
+        ("\"presentation_ops\":[]", "\"presentation_ops\":{}"),
+    ]
+    for change in changes {
+        let edited = std.text.replace(identity_json(), change.0, change.1)
+        assert edited != identity_json()
+        assert retained_proposal_payload(stored_row()?, stored_json(payload_json(edited, sum))?) is .None
+    }
+    assert retained_proposal_payload(stored_row()?, stored_json(payload_json(identity_json(), "b"))?) is .None
+    assert retained_proposal_payload(stored_row()?, stored_json("[]")?) is .None
+}
+
+test "only refresh jobs retain their schedule" {
+    let input = stored_json("{\"schedule_id\":\"s1\",\"secret\":\"x\"}")?
+    assert retained_job_input("ENTERPRISE_REFRESH", input).encode() == "{\"schedule_id\":\"s1\"}"
+    assert retained_job_input("TABLEAU_IMPORT", input).encode() == "{}"
+}
+
+test "upload collection preserves references, safe age and foreign tenants" {
+    let now = std.time.Timestamp { ns: 1000000000000000000 }
+    let limit = upload_gc_limit(LifecycleSettings { enabled: true, gc_grace_seconds: 60.0 }, now)?
+    assert now.ns - limit.ns == 86400000000000
+    let old = std.time.Timestamp { ns: limit.ns - 60000000000 }
+    let fresh = std.time.Timestamp { ns: limit.ns + 60000000000 }
+    let key = "tenant-a/uploads/project-1/owner/file.twbx"
+    let foreign = "tenant-b/uploads/project-1/owner/file.twbx"
+    let referenced = std.BTreeMap.new<str, bool>()
+    referenced.insert(key.clone(), true)
+    assert !expired_upload("tenant-a", key, old, limit, referenced)
+    let empty = std.BTreeMap.new<str, bool>()
+    assert !expired_upload("tenant-a", key, fresh, limit, empty)
+    assert !expired_upload("tenant-a", key, limit, limit, empty)
+    assert !expired_upload("tenant-a", foreign, old, limit, empty)
+    assert !expired_upload("tenant-a", "tenant-a/images/project-1/file", old, limit, empty)
+    assert !expired_upload("tenant-a", "tenant-a/uploads/only-one", old, limit, empty)
+    assert !expired_upload("tenant-a", "tenant-a/uploads/../escape/file.twbx", old, limit, empty)
+    assert expired_upload("tenant-a", key, old, limit, empty)
+}

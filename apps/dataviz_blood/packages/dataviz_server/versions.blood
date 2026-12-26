@@ -1,0 +1,151 @@
+namespace dv.dataviz_server
+
+priv const MAX_VERSIONS: u64 = 4
+
+priv linear struct VersionEntry<T> {
+    tenant: str
+    version: str
+    revision: str
+    value: std.sync.Shared<T>
+}
+
+priv linear struct VersionTable<T> {
+    entries: Vec<Option<VersionEntry<T>>>
+}
+
+priv fn new_table<T: std.Portable + std.Shareable>() -> VersionTable<T> { VersionTable<T> { entries: [] } }
+
+priv fn is_version<T: std.Portable + std.Shareable>(entry: Option<VersionEntry<T>>, tenant: str, version: str) -> bool {
+    entry is .Some(found) && found.tenant == tenant && found.version == version
+}
+
+priv fn find_version<T: std.Portable + std.Shareable>(mut table: VersionTable<T>, tenant: str, version: str, revision: str) -> Option<std.sync.Shared<T>> {
+    for i in 0..table.entries.len() {
+        if table.entries[i] is .Some(found) && found.tenant == tenant && found.version == version && found.revision == revision {
+            let value = found.value.share()
+            for next in i + 1..table.entries.len() { table.entries.swap(next - 1, next) }
+            return .Some(move value)
+        }
+    }
+    .None
+}
+
+priv fn keep_version<T: std.Portable + std.Shareable>(mut table: VersionTable<T>, move entry: VersionEntry<T>) -> Option<VersionEntry<T>> {
+    let slot = table.entries.len()
+    for i in 0..table.entries.len() {
+        if is_version(table.entries[i], entry.tenant, entry.version) { slot = i }
+    }
+    if slot == MAX_VERSIONS { slot = 0 }
+    if slot == table.entries.len() {
+        table.entries.push(.Some(move entry))
+        return .None
+    }
+    let displaced = std.mem.replace<Option<VersionEntry<T>>>(mut table.entries[slot], .Some(move entry))
+    for next in slot + 1..table.entries.len() { table.entries.swap(next - 1, next) }
+    move displaced
+}
+
+priv fn drop_entry<T: std.Portable + std.Shareable>(move entry: Option<VersionEntry<T>>) {
+    match move entry {
+        .None => ()
+        .Some(found) => {
+            let VersionEntry { value, .. } = move found
+            std.sync.Shared.release(move value)
+        }
+    }
+}
+
+priv fn drop_table<T: std.Portable + std.Shareable>(move table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>) {
+    std.sync.Shared.release_mutex_with<VersionTable<T>>(move table, |move held: VersionTable<T>| {
+        let VersionTable { entries } = move held
+        for entry in move entries { drop_entry(move entry) }
+    })
+}
+
+priv fn cached<T: std.Portable + std.Shareable>(table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>, tenant: str, version: str, revision: str) -> Option<std.sync.Shared<T>> {
+    std.sync.Shared.with_mutex<VersionTable<T>, Option<std.sync.Shared<T>>>(table, |mut held: VersionTable<T>| -> Option<std.sync.Shared<T>> { find_version(mut held, tenant, version, revision) })
+}
+
+priv fn cache<T: std.Portable + std.Shareable>(table: std.sync.Shared<std.sync.Mutex<VersionTable<T>>>, tenant: str, version: str, revision: str, move value: T) -> std.sync.Shared<T> {
+    let kept = std.sync.Shared.new<T>(move value)
+    let entry = VersionEntry<T> { tenant: tenant.clone(), version: version.clone(), revision: revision.clone(), value: kept.share() }
+    let displaced = std.sync.Shared.with_mutex<VersionTable<T>, Option<VersionEntry<T>>>(table, |mut held: VersionTable<T>| -> Option<VersionEntry<T>> { keep_version(mut held, move entry) })
+    drop_entry(move displaced)
+    kept
+}
+
+pub struct VersionModel {
+    priv authored: Option<dv.semantic_authoring.SemanticModel>
+    priv queried: dv.service_query.SemanticModel
+    priv refusal: Option<dv.service_core.ServiceError>
+}
+
+pub fn VersionModel.new(move authored: Option<dv.semantic_authoring.SemanticModel>) -> VersionModel {
+    let queried = dv.service_query.SemanticModel.empty()
+    let refusal: Option<dv.service_core.ServiceError> = .None
+    if authored is .Some(source) {
+        match (try query_model(source.to_value())) {
+            .Ok(found) => { queried = found.clone() }
+            .Err(problem) => { refusal = .Some(problem.clone()) }
+        }
+    }
+    VersionModel { authored, queried, refusal }
+}
+
+pub fn VersionModel.queryable(version: VersionModel) -> view dv.service_query.SemanticModel fails { dv.service_core.ServiceError } {
+    if version.refusal is .Some(problem) { fail problem.clone() }
+    version.queried
+}
+
+pub shareable service VersionCache {
+    fn loaded(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.service_query.LoadedVersion>>;
+    fn keep_loaded(tenant: str, version: str, revision: str, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion>;
+    fn model(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<VersionModel>>;
+    fn keep_model(tenant: str, version: str, revision: str, move value: VersionModel) -> std.sync.Shared<VersionModel>;
+    fn documents(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.IrDocuments>>;
+    fn keep_documents(tenant: str, version: str, revision: str, move value: dv.store_authoring.IrDocuments) -> std.sync.Shared<dv.store_authoring.IrDocuments>;
+    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimeRow>>;
+    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimeRow) -> std.sync.Shared<dv.store_authoring.RuntimeRow>;
+}
+
+priv fn drop_rows(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.service_query.LoadedVersion>>>) { drop_table<dv.service_query.LoadedVersion>(move table) }
+
+priv fn drop_models(move table: std.sync.Shared<std.sync.Mutex<VersionTable<VersionModel>>>) { drop_table<VersionModel>(move table) }
+
+priv fn drop_documents(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.IrDocuments>>>) { drop_table<dv.store_authoring.IrDocuments>(move table) }
+
+priv fn drop_pages(move table: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimeRow>>>) { drop_table<dv.store_authoring.RuntimeRow>(move table) }
+
+pub layer VersionCache.Memory: VersionCache {
+    let rows: std.sync.Shared<std.sync.Mutex<VersionTable<dv.service_query.LoadedVersion>>> = std.sync.Shared.new_mutex<VersionTable<dv.service_query.LoadedVersion>>(new_table<dv.service_query.LoadedVersion>())
+    defer drop_rows(move rows)
+    let models: std.sync.Shared<std.sync.Mutex<VersionTable<VersionModel>>> = std.sync.Shared.new_mutex<VersionTable<VersionModel>>(new_table<VersionModel>())
+    defer drop_models(move models)
+    let heads: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.IrDocuments>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.IrDocuments>>(new_table<dv.store_authoring.IrDocuments>())
+    defer drop_documents(move heads)
+    let pages: std.sync.Shared<std.sync.Mutex<VersionTable<dv.store_authoring.RuntimeRow>>> = std.sync.Shared.new_mutex<VersionTable<dv.store_authoring.RuntimeRow>>(new_table<dv.store_authoring.RuntimeRow>())
+    defer drop_pages(move pages)
+
+    fn loaded(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.service_query.LoadedVersion>> { cached<dv.service_query.LoadedVersion>(rows, tenant, version, revision) }
+    fn keep_loaded(tenant: str, version: str, revision: str, move value: dv.service_query.LoadedVersion) -> std.sync.Shared<dv.service_query.LoadedVersion> {
+        cache<dv.service_query.LoadedVersion>(rows, tenant, version, revision, move value)
+    }
+    fn model(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<VersionModel>> { cached<VersionModel>(models, tenant, version, revision) }
+    fn keep_model(tenant: str, version: str, revision: str, move value: VersionModel) -> std.sync.Shared<VersionModel> {
+        cache<VersionModel>(models, tenant, version, revision, move value)
+    }
+    fn documents(tenant: str, version: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.IrDocuments>> { cached<dv.store_authoring.IrDocuments>(heads, tenant, version, revision) }
+    fn keep_documents(tenant: str, version: str, revision: str, move value: dv.store_authoring.IrDocuments) -> std.sync.Shared<dv.store_authoring.IrDocuments> {
+        cache<dv.store_authoring.IrDocuments>(heads, tenant, version, revision, move value)
+    }
+    fn page(tenant: str, page: str, revision: str) -> Option<std.sync.Shared<dv.store_authoring.RuntimeRow>> { cached<dv.store_authoring.RuntimeRow>(pages, tenant, page, revision) }
+    fn keep_page(tenant: str, page: str, revision: str, move value: dv.store_authoring.RuntimeRow) -> std.sync.Shared<dv.store_authoring.RuntimeRow> {
+        cache<dv.store_authoring.RuntimeRow>(pages, tenant, page, revision, move value)
+    }
+}
+
+priv const REVISION: str = "SELECT xmin::text || ':' || ctid::text FROM versions WHERE tenant_id=$$1 AND id=$$2"
+
+priv fn current_revision(tenant: str, version: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_scalar<str>(tenant, REVISION, [sql.text(tenant), sql.text(version)])?
+}

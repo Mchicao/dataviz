@@ -1,0 +1,58 @@
+namespace dv.service_catalog_check
+
+priv const CLAIM_ROUNDS: u64 = 20
+
+priv fn racing_claim(config: sql.pg.PoolConfig, tenants: [str], gate: std.sync.Barrier) -> Vec<str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let outcome = try {
+        provide { sql.pg.Open(config) } { claim_rounds(tenants, gate) }
+    } catch { e => .Err(dv.store.failed(e)) }
+    match outcome {
+        .Ok(tokens) => tokens.clone()
+        .Err(problem) => fail problem
+    }
+}
+
+priv fn claim_rounds(tenants: [str], gate: std.sync.Barrier) -> Result<Vec<str>, dv.service_core.ServiceError> needs { sql.Db, std.sys.Random } {
+    let tokens: Vec<str> = []
+    let problem: Option<dv.service_core.ServiceError> = .None
+    for tenant in tenants {
+        let warm: Result<i64, dv.service_core.ServiceError> = try dv.store_platform.count_jobs_by_status(tenant, "PENDING")
+        if warm is .Err(e) { problem = .Some(e.clone()) }
+        let _ = gate.wait()
+        let claimed: Result<Option<dv.store_platform.Claim>, dv.service_core.ServiceError> = try dv.store_platform.claim_job(tenant, 60)
+        match claimed {
+            .Ok(.Some(claim)) => tokens.push(claim.lease_token.clone())
+            .Ok(.None) => tokens.push("")
+            .Err(e) => { problem = .Some(e.clone()) }
+        }
+    }
+    if problem is .Some(e) { return .Err(e.clone()) }
+    .Ok(tokens)
+}
+
+priv fn one_connection_wins_a_claim(config: sql.pg.PoolConfig) needs { sql.Db, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let tenants: Vec<str> = []
+    for _ in 0..CLAIM_ROUNDS {
+        let tenant = new_tenant()?
+        project(tenant, "p1")?
+        version(tenant, "p1", "$tenant-v1", 1)?
+        let queued = dv.store_platform.enqueue_job(dv.store_platform.JobRequest {
+            tenant_id: tenant.clone(), job_id: "$tenant-job", project_id: "p1", version_id: "$tenant-v1", job_type: "ENTERPRISE_REFRESH",
+            input_payload: json("{}")?, idempotency_key: "only", max_attempts: 3,
+        })?
+        expect(queued.created, "a job is queued")?
+        tenants.push(tenant)
+    }
+    let gate = std.sync.Barrier.new(2)
+    let (left, right) = all { racing_claim(config, tenants, gate)?, racing_claim(config, tenants, gate)? }
+    for i in 0..CLAIM_ROUNDS {
+        expect(left[i].is_empty() != right[i].is_empty(), "exactly one connection claims job $i")?
+        let winner = if left[i].is_empty() { right[i].clone() } else { left[i].clone() }
+        let stored = read_text(
+            tenants[i],
+            "SELECT status || ':' || attempt::text || ':' || lease_token FROM jobs WHERE tenant_id = $$1",
+            [sql.text(tenants[i])],
+        )?
+        expect(stored == "RUNNING:1:$winner", "the winner holds the only lease of job $i")?
+    }
+}

@@ -1,0 +1,163 @@
+namespace dv.service_assistant
+
+priv const KEY: str = "TEST_KEY_MUST_NOT_LEAVE_SERVER"
+priv const PROPOSALS: str = "/api/assistant/proposals"
+priv const CONFIG: str = "/api/assistant/config"
+priv const INVALID_ANSWER: str = "La respuesta del modelo no produjo una propuesta válida. No se aplicó ningún cambio."
+
+priv const REQUEST: str = r#"{"prompt":"hola","model":"glm-5.3","thinking":"high","base_version":1,"page_id":"canvas","semantic_model":{"schema_version":"2.0.0","name":"demo","entities":[{"name":"sales","fields":[{"name":"Sales","data_type":"decimal"},{"name":"Region","data_type":"string"}]}],"metrics":[{"name":"Sales","data_type":"decimal","expression":{"kind":"literal","value":100}}]},"presentation":{"schema_version":"1.0.0","doc_id":"demo","pages":[{"page_id":"canvas","name":"Canvas","width":1200,"height":760}]}}"#
+
+priv const KPI: str = r#"{"kind":"add","target":"visual","name":"sales-kpi","page_id":"canvas","payload":{"visual_id":"sales-kpi","intent":"kpi_card","title":"Ventas totales","geometry":{"x":24,"y":24,"width":360,"height":180},"bindings":[{"binding_id":"sales-value","field_name":"Sales","role":"value"}]}}"#
+
+priv const CUSTOM: str = r#"{"kind":"add","target":"visual","name":"custom-mix","page_id":"canvas","payload":{"visual_id":"custom-mix","intent":"custom_visual","title":"Mixto declarativo","geometry":{"x":24,"y":220,"width":400,"height":300},"bindings":[{"binding_id":"bx","field_name":"Region","role":"x_axis"},{"binding_id":"by","field_name":"Sales","role":"y_axis"}],"properties":{"custom_visual_spec":{"schema_version":"1.0.0","max_data_points":2000,"layers":[{"mark":"line","x_role":"x_axis","y_role":"y_axis","show_points":true}]}}}}"#
+
+priv struct Seen {
+    payloads: Vec<std.json.Value> = []
+    lines: Vec<str> = []
+}
+
+priv shareable service Record {
+    fn call(payload: std.json.Value);
+    fn line(text: str);
+    fn seen() -> Seen;
+}
+
+priv layer Record.Memory: Record {
+    let state: std.sync.Mutex<Seen> = std.sync.Mutex.new<Seen>(Seen {})
+
+    fn call(payload: std.json.Value) { state.with({ mut held => held.payloads.push(payload.clone()) }) }
+    fn line(text: str) { state.with({ mut held => held.lines.push(text.clone()) }) }
+    fn seen() -> Seen { state.with(|mut held: Seen| -> Seen { held.clone() }) }
+}
+
+priv layer ModelProvider.Fake(answer: Result<std.json.Value, dv.service_core.ServiceError>): dv.service_insight.ModelProvider needs { Record } {
+    fn complete(settings: dv.service_insight.ZaiSettings, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        Record.call(payload)
+        answer.clone()?
+    }
+}
+
+priv layer Log.Recorded: std.Log needs { Record } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = msg.clone()
+        for i in 0..fields.len() {
+            let (key, value) = field_entry(fields[i])
+            out.push(" $key=${value.encode()}")
+        }
+        Record.line(out)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv struct Pending {
+    bytes: std.bytes.Bytes
+    broken: bool
+}
+
+priv fn take(mut held: Pending, mut into: std.bytes.Bytes, max: u64) -> Result<u64, dv.service_http.BodyFault> {
+    if held.bytes.is_empty() && held.broken { return .Err(dv.service_http.BodyFault.Broken) }
+    let size = std.num.min(std.num.min(max, 100000), held.bytes.len())
+    into.push_bytes(held.bytes.view_of()[0..size])
+    held.bytes.consume(size)
+    .Ok(size)
+}
+
+priv layer RequestBody.Text(text: str, broken: bool): dv.service_http.RequestBody {
+    let state: std.sync.Mutex<Pending> = pending(text, broken)
+
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { dv.service_http.BodyFault } {
+        let outcome: Result<u64, dv.service_http.BodyFault> = state.with(|mut held: Pending| -> Result<u64, dv.service_http.BodyFault> {
+            take(mut held, mut into, max)
+        })
+        outcome?
+    }
+}
+
+priv fn pending(text: str, broken: bool) -> std.sync.Mutex<Pending> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    std.sync.Mutex.new<Pending>(Pending { bytes, broken })
+}
+
+priv struct Reply {
+    status: u16
+    raw: str
+    cache: Option<str>
+    allow: Option<str>
+    seen: Seen
+}
+
+priv fn body_of(reply: Reply) -> std.json.Value { json(reply.raw) }
+
+priv fn json(text: str) -> std.json.Value { read_json(std.bytes.of_str(text)) ?? .Null }
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for part in path.split("/") {
+        found = match found {
+            .List { items } => {
+                let index = std.num.parse_u64(part) ?? items.len()
+                if index < items.len() { items.get(index).clone() } else { .Null }
+            }
+            _ => dv.semantic_authoring.member(found, part),
+        }
+    }
+    found
+}
+
+priv fn changed(value: std.json.Value, path: str, replacement: std.json.Value) -> std.json.Value {
+    let split = path.find("/") ?? path.len()
+    let key = path[..split].clone()
+    let inner = if split == path.len() { replacement.clone() } else { changed(at(value, key), path[split + 1..], replacement) }
+    let .List { items } = value else { return dv.semantic_authoring.with_member(value, key, inner) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(if "$i" == key { inner.clone() } else { items.get(i).clone() }) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn with(text: str, path: str, replacement: str) -> str { changed(json(text), path, json(replacement)).encode() }
+
+priv fn model_result(operations: str) -> std.json.Value {
+    let content = "{\"reply\":\"Propuesta lista\",\"presentation_ops\":$operations}"
+    let quoted = std.json.encode(content)
+    json("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":$quoted,\"reasoning_content\":\"INTERNAL_REASONING_MUST_NOT_LEAVE_SERVER\"}}]}")
+}
+
+priv fn settings_with(key: str) -> dv.service_insight.ZaiSettings { dv.service_insight.ZaiSettings { api_key: key.clone() } }
+
+priv fn request_to(method: str, path: str, headers: Vec<(str, str)>) -> dv.service_http.Request {
+    dv.service_http.Request {
+        method: method.clone(), path: path.clone(), query: "", authority: "127.0.0.1",
+        headers: [dv.service_http.Header.new(header.0, header.1) for header in headers],
+    }
+}
+
+priv struct Sent {
+    request: dv.service_http.Request
+    body: str
+    broken: bool = false
+}
+
+priv fn json_request(body: str) -> Sent {
+    Sent { request: request_to("POST", PROPOSALS, [("content-type", "application/json")]), body: body.clone() }
+}
+
+priv fn send(result: Result<std.json.Value, dv.service_core.ServiceError>, sent: Sent) -> Reply {
+    let reply = provide { Record.Memory, ModelProvider.Fake(result.clone()), Log.Recorded, RequestBody.Text(sent.body, sent.broken), std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let response = answer(settings_with(KEY), sent.request)
+        let raw = std.text.from_utf8_lossy(response.body.view_of())
+        Reply { status: response.status, raw, cache: response.header("cache-control"), allow: response.header("allow"), seen: Record.seen() }
+    }
+    assert !reply.raw.contains(KEY)
+    reply
+}
+
+priv fn propose_with(operations: str, body: str) -> Reply { send(.Ok(model_result(operations)), json_request(body)) }
+
+priv fn is_error(reply: Reply, status: u16, message: str) -> bool {
+    reply.status == status && reply.raw == "{\"error\":${std.json.encode(message)}}" && reply.cache.is_none()
+}

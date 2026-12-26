@@ -92,7 +92,7 @@ describe('Conexión del asistente de DataVIZ', () => {
     expect(sent).toMatchObject({ base_version: 1, model: 'glm-5.3-flash', prompt: 'hola', thinking: 'max' });
     expect(sent).not.toHaveProperty('api_key');
     expect(sent).not.toHaveProperty('rows');
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     expect(screen.queryAllByRole('button', { name: /Editar / })).toHaveLength(0);
     expect(screen.queryByRole('button', { name: 'Aplicar propuesta' })).toBeNull();
     expect(JSON.parse(localStorage.getItem('dataviz.agent.selection.v1')!)).toEqual({ model: 'glm-5.3-flash', thinking: 'max' });
@@ -112,9 +112,9 @@ describe('Conexión del asistente de DataVIZ', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enviar' }));
     await screen.findByRole('button', { name: 'Aplicar propuesta' });
     await waitFor(() => expect(screen.getByRole('button', { name: /Editar Ventas totales/ }).textContent).toContain('1,430,000'));
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Aplicar propuesta' }));
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('conserva el mensaje ante error de cuota y no usa reglas locales como fallback', async () => {
@@ -127,7 +127,7 @@ describe('Conexión del asistente de DataVIZ', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toMatch(/cuota/));
     expect((screen.getByLabelText('Describe el dashboard') as HTMLTextAreaElement).value).toBe('Diseña un resumen ejecutivo');
     expect(screen.queryAllByRole('button', { name: /Editar / })).toHaveLength(0);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
   });
 
   it.each(['cancel', 'edit'])('descarta respuestas tardías después de %s', async (action) => {

@@ -1,0 +1,60 @@
+namespace dv.service_insight
+
+priv fn authorize_knowledge(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, permission: dv.service_core.Permission)
+    needs { Authorization, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let required: dv.service_core.Scope = if permission == dv.service_core.Permission.Read { .Read } else { .Write }
+    require_active_and_scope(principal, required, Instant.now())?
+    Authorization.authorize(principal, permission, resource)?
+}
+
+priv fn project_of(resource: dv.service_http.ResourceRef) -> Option<str> {
+    if resource.project_id is .Some(project) && !project.is_empty() { .Some(project.clone()) } else { .None }
+}
+
+pub fn index_private(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, input: PrivateDocumentInput) -> std.json.Value
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    authorize_knowledge(principal, resource, .ManageConnections)?
+    authorize_knowledge(principal, resource, .Read)?
+    input.validate()?
+    let project = project_of(resource) ?? fail bad_request("Expected a project, title and text.")
+    if is_blank(input.title) || is_blank(input.text) { fail bad_request("Expected a project, title and text.") }
+    let document = EnterpriseDocument {
+        id: input.document_id.clone(), source_id: private_source(principal, resource, input.document_id), title: input.title.clone(),
+        text: input.text.clone(), source_url: input.source_url.clone(), observed_at: Instant.now(), readers: [principal.id.clone()],
+    }
+    DocumentRecords.write_private(resource.tenant_id, project, document, input.content_checksum)?
+    document.metadata()
+}
+
+pub fn synchronize(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, source_id: str, documents: Vec<EnterpriseDocument>, complete: bool)
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    authorize_knowledge(principal, resource, .ManageConnections)?
+    if !complete { fail bad_request("Snapshot parcial: no puede reemplazar el índice") }
+    if is_reserved_source(source_id) { fail bad_request("Reserved document source.") }
+    let project = project_of(resource) ?? fail bad_request("Origen vacío o límite de ingestión excedido")
+    if is_blank(source_id) || documents.len() > 10000 { fail bad_request("Origen vacío o límite de ingestión excedido") }
+    DocumentRecords.replace_source(resource.tenant_id, project, source_id, documents)?
+}
+
+pub fn revoke_source(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, source_id: str)
+    needs { Authorization, DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    authorize_knowledge(principal, resource, .ManageConnections)?
+    let project = project_of(resource) ?? fail bad_request("Revocación requiere proyecto")
+    if is_blank(source_id) || source_id.char_count() > 200 || source_id.contains("\0") || is_reserved_source(source_id) {
+        fail bad_request("Invalid knowledge source.")
+    }
+    DocumentRecords.revoke_source(resource.tenant_id, project, source_id)?
+}
+
+priv fn current_documents(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, references: Vec<DocumentRef>) -> std.BTreeMap<str, EnterpriseDocument>
+    needs { DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let documents = DocumentRecords.get_documents(resource.tenant_id, resource.project_id ?? "", principal.id, references)?
+    let now = Instant.now()
+    let out = std.BTreeMap.new<str, EnterpriseDocument>()
+    for document in documents {
+        if !document.readers.contains(principal.id) || document.is_expired(now) { continue }
+        if is_reserved_source(document.source_id) && document.source_id != private_source(principal, resource, document.id) { continue }
+        out.insert(document.reference().key(), document.clone())
+    }
+    out
+}

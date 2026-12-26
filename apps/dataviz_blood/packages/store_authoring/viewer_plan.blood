@@ -1,0 +1,147 @@
+namespace dv.store_authoring
+
+priv fn projection(source: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    for key in keys { out.put(key, dv.semantic_authoring.member(source, key)) }
+    out.finish()
+}
+
+priv fn page_titles(presentation: std.json.Value) -> Fields {
+    let out = no_fields()
+    for page in dv.semantic_authoring.entries(presentation, "pages", []) {
+        let title = dv.semantic_authoring.text(page, "display_name").to_owned()
+        if title.is_empty() { title = dv.semantic_authoring.text(page, "name").to_owned() }
+        set_field(mut out, dv.semantic_authoring.text(page, "page_id").to_owned(), dv.semantic_authoring.string(title))
+    }
+    out
+}
+
+priv fn renamed_pages(titles: Fields) -> Fields {
+    let out = no_fields()
+    for i in 0..titles.keys.len() {
+        let title = titles.values[i].as_str() ?? ""
+        if title != "" && title != titles.keys[i] { set_field(mut out, titles.keys[i], titles.values[i].clone()) }
+    }
+    out
+}
+
+priv fn is_hex(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+priv fn chosen_color(color: std.json.Value, default: str) -> Option<str> {
+    let .Some(name) = color.as_str() else { return .None }
+    if dv.pycompat.lower(name) == dv.pycompat.lower(default) || name.len() != 7 || name.byte(0) != '#' { return .None }
+    for i in 1..7 {
+        if !is_hex(name.byte(i)) { return .None }
+    }
+    .Some(name)
+}
+
+priv fn visual_accent(visual: std.json.Value) -> Option<str> {
+    let style = dv.semantic_authoring.member(visual, "style")
+    let primary = chosen_color(dv.semantic_authoring.member(style, "primary_color"), "#111827")
+    if primary.is_some() { return primary }
+    let palette = dv.semantic_authoring.entries(style, "color_palette", [])
+    if palette.is_empty() { return .None }
+    chosen_color(palette[0], "#2563EB")
+}
+
+priv fn visual_accents(presentation: std.json.Value) -> Fields {
+    let out = no_fields()
+    for page in dv.semantic_authoring.entries(presentation, "pages", []) {
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) {
+            if visual_accent(visual) is .Some(accent) {
+                set_field(mut out, dv.semantic_authoring.text(visual, "visual_id").to_owned(), dv.semantic_authoring.string(accent))
+            }
+        }
+    }
+    out
+}
+
+priv fn presented_additions(presentation: std.json.Value, metadata: Fields, mut additions: Fields) {
+    let origin = dv.semantic_authoring.member(dv.semantic_authoring.member(presentation, "metadata"), "origin")
+    if origin.as_str() == .Some("power_bi") && field_position(metadata, "origin").is_none() {
+        set_field(mut additions, "origin", dv.semantic_authoring.string("power_bi"))
+        set_field(mut additions, "page_titles", fields_value(page_titles(presentation)))
+    }
+    let title = dv.semantic_authoring.text(presentation, "title").to_owned()
+    if !title.is_empty() && field_position(metadata, "title").is_none() {
+        set_field(mut additions, "title", dv.semantic_authoring.string(title))
+    }
+    let titles = renamed_pages(page_titles(presentation))
+    if !titles.keys.is_empty() && field_position(metadata, "page_titles").is_none() && field_position(additions, "page_titles").is_none() {
+        set_field(mut additions, "page_titles", fields_value(titles))
+    }
+    let accents = visual_accents(presentation)
+    if !accents.keys.is_empty() { set_field(mut additions, "visual_accents", fields_value(accents)) }
+}
+
+priv fn exposed_navigation(action: std.json.Value, kind: str) -> std.json.Value {
+    let exposed = projection(action, ["kind", "trigger_source_id", "target_page_id"])
+    let parameters = dv.semantic_authoring.member(action, "parameters")
+    if kind != "bookmark" { return exposed }
+    let labeled = dv.semantic_authoring.text(parameters, "label") != ""
+    if !labeled && dv.semantic_authoring.entries(parameters, "show", []).is_empty() && dv.semantic_authoring.entries(parameters, "hide", []).is_empty() { return exposed }
+    let out = fields_of(exposed)
+    if labeled {
+        set_field(mut out, "parameters", projection(parameters, ["label", "show", "hide"]))
+    } else {
+        set_field(mut out, "parameters", projection(parameters, ["show", "hide"]))
+    }
+    fields_value(out)
+}
+
+priv fn exposed_page(page: std.json.Value) -> Option<std.json.Value> {
+    let navigations: Vec<std.json.Value> = []
+    for action in dv.semantic_authoring.entries(page, "navigations", []) {
+        let kind = dv.semantic_authoring.text(action, "kind")
+        if kind == "back" || kind == "page_nav" || kind == "bookmark" {
+            navigations.push(exposed_navigation(action, kind))
+        }
+    }
+    let drills: Vec<std.json.Value> = []
+    for drill in dv.semantic_authoring.entries(page, "drills", []) {
+        if dv.pycompat.truthy(dv.semantic_authoring.member(drill, "drill_through_page_id")) {
+            drills.push(projection(drill, ["target_visual_id", "hierarchy_levels", "drill_through_page_id", "allow_drill_down", "allow_drill_up"]))
+        }
+    }
+    if navigations.is_empty() && drills.is_empty() { return .None }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("page_id", dv.semantic_authoring.member(page, "page_id"))
+    out.put("navigations", dv.semantic_authoring.list_value(navigations))
+    out.put("drills", dv.semantic_authoring.list_value(drills))
+    .Some(out.finish())
+}
+
+priv fn exposed_interaction(interaction: std.json.Value) -> Option<std.json.Value> {
+    let pages: Vec<std.json.Value> = []
+    for page in dv.semantic_authoring.entries(interaction, "pages", []) {
+        if exposed_page(page) is .Some(exposed) { pages.push(exposed.clone()) }
+    }
+    if pages.is_empty() { return .None }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("pages", dv.semantic_authoring.list_value(pages))
+    .Some(out.finish())
+}
+
+pub fn viewer_plan(
+    plan: std.json.Value,
+    presentation: Option<std.json.Value>,
+    interaction: Option<std.json.Value>,
+) -> std.json.Value {
+    if !plan.is_object() { return plan.clone() }
+    let metadata = no_fields()
+    if plan.get_view("metadata") is .Some(held) {
+        if !held.is_object() { return plan.clone() }
+        metadata = fields_of(held)
+    }
+    let additions = no_fields()
+    if presentation is .Some(document) { presented_additions(document, metadata, mut additions) }
+    if interaction is .Some(document) && field_position(metadata, "interaction_ir").is_none() {
+        if exposed_interaction(document) is .Some(exposed) { set_field(mut additions, "interaction_ir", exposed.clone()) }
+    }
+    if additions.keys.is_empty() { return plan.clone() }
+    for i in 0..additions.keys.len() { set_field(mut metadata, additions.keys[i], additions.values[i].clone()) }
+    dv.semantic_authoring.with_member(plan, "metadata", fields_value(metadata))
+}

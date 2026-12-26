@@ -1,0 +1,177 @@
+namespace dv.dax_query_generator
+
+@derive(Copy)
+priv struct Skip {}
+
+priv fn symbol(op: str, filter: bool) -> str fails { Skip } {
+    match op {
+        "eq" => "=",
+        "ne" => "<>",
+        "gt" => ">",
+        "lt" => "<",
+        "gte" if filter => ">=",
+        "lte" if filter => "<=",
+        _ if filter => fail Skip {},
+        "add" => "+",
+        "sub" => "-",
+        "mul" => "*",
+        "div" => "/",
+        "concat" => "&",
+        "le" => "<=",
+        "ge" => ">=",
+        "and" => "&&",
+        "or" => "||",
+        _ => fail Skip {},
+    }
+}
+
+priv fn function_name(name: str, aggregate: bool) -> str fails { Skip } {
+    if aggregate {
+        return match name {
+            "sum" | "count" | "min" | "max" | "median" => dv.pycompat.upper(name),
+            "avg" => "AVERAGE",
+            "count_distinct" => "DISTINCTCOUNT",
+            _ => fail Skip {},
+        }
+    }
+    match name {
+        "abs" | "round" | "floor" | "coalesce" | "lower" | "upper" | "trim" | "year" | "month"
+            | "day" | "quarter" | "today" | "now" => dv.pycompat.upper(name),
+        "ceil" => "CEILING",
+        "is_blank" => "ISBLANK",
+        "substring" => "MID",
+        "length" => "LEN",
+        "date_add" => "DATEADD",
+        "date_diff" => "DATEDIFF",
+        "contains" => "CONTAINSSTRING",
+        "to_string" => "FORMAT",
+        _ => fail Skip {},
+    }
+}
+
+priv fn quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+priv fn literal(value: dv.dax_oracle.Scalar) -> str {
+    match value {
+        .Null => "BLANK()",
+        .Bool(flag) => if flag { "TRUE()" } else { "FALSE()" },
+        .Int(raw) => raw.clone(),
+        .Float(n) => dv.pycompat.float_repr(n),
+        .Nonfinite(s) => s.clone(),
+        .Str(s) => {
+            let escaped = s.replace("\"", "\"\"")
+            "\"$escaped\""
+        }
+    }
+}
+
+priv fn column(entity: str, name: str) -> str {
+    if entity.is_empty() { "[$name]" } else { "${quote(entity)}[$name]" }
+}
+
+priv fn modified(expr: dv.dax_oracle.Expr, mut work: dv.dax_oracle.Work) -> str fails { Skip, dv.dax_oracle.Rejected } {
+    if expr.children.is_empty() { fail dv.dax_oracle.reject("invalid_modify_expr") }
+    let body = expression(expr.children[0], mut work)?
+    if expr.name.is_empty() {
+        if expr.children.len() == 1 { return body }
+        let filters: Vec<str> = []
+        for i in 1..expr.children.len() { filters.push(expression(expr.children[i], mut work)?) }
+        return "CALCULATE($body, ${std.text.join(filters, ", ")})"
+    }
+    let args: Vec<dv.pbip_dax.Operand> = []
+    for child in expr.children {
+        args.push(dv.pbip_dax.Operand {
+            kind: child.kind.clone(),
+            op: child.op.clone(),
+            argument_kinds: [arg.kind.clone() for arg in child.children],
+        })
+    }
+    let .Some(func) = dv.pbip_dax.modifier(expr.name, expr.entity, args) else { fail dv.dax_oracle.reject("invalid_modify_expr") }
+    if args.len() == 1 { return dv.pbip_dax.unary_modifier(func, expr.entity, body) }
+    let arg = expression(expr.children[1], mut work)?
+    if args.len() == 3 {
+        let order = expression(expr.children[2], mut work)?
+        return dv.pbip_dax.prior_in_partition(expr.entity, body, arg, order)
+    }
+    dv.pbip_dax.binary_modifier(func, expr.entity, body, arg)
+}
+
+priv fn expression(expr: dv.dax_oracle.Expr, mut work: dv.dax_oracle.Work) -> str fails { Skip, dv.dax_oracle.Rejected } {
+    work.tick()?
+    match expr.kind {
+        "literal" => literal(expr.value),
+        "field_ref" => column(expr.entity, expr.name),
+        "parameter_ref" | "measure_ref" => "[${expr.name}]",
+        "unary" => {
+            if expr.children.is_empty() { fail dv.dax_oracle.reject("invalid_unary_expr") }
+            let operand = expression(expr.children[0], mut work)?
+            if expr.op == "neg" { "-$operand" } else { "NOT $operand" }
+        }
+        "binary" => {
+            if expr.children.len() != 2 { fail Skip {} }
+            let a = expression(expr.children[0], mut work)?
+            let b = expression(expr.children[1], mut work)?
+            let op = symbol(expr.op, false)?
+            "($a $op $b)"
+        }
+        "func" | "conditional" => {
+            if expr.kind == "conditional" && expr.children.len() != 3 { fail Skip {} }
+            let name = if expr.kind == "conditional" { "IF" } else { function_name(expr.name, false)? }
+            let args: Vec<str> = []
+            for child in expr.children { args.push(expression(child, mut work)?) }
+            "$name(${std.text.join(args, ", ")})"
+        }
+        "agg" => {
+            let name = function_name(expr.name, true)?
+            if expr.children.is_empty() { fail dv.dax_oracle.reject("invalid_agg_expr") }
+            let arg = expression(expr.children[0], mut work)?
+            let agg = "$name($arg)"
+            if expr.children.len() == 2 {
+                let filter = expression(expr.children[1], mut work)?
+                return "CALCULATE($agg, $filter)"
+            }
+            agg
+        }
+        "modify" => modified(expr, mut work)?,
+        _ => fail Skip {},
+    }
+}
+
+priv fn first(pred: Predicate) -> str fails { dv.dax_oracle.Rejected } {
+    if pred.values.is_empty() { fail dv.dax_oracle.reject("invalid_predicate_values") }
+    literal(pred.values[0])
+}
+
+priv fn condition(pred: Predicate, source: str, mut work: dv.dax_oracle.Work) -> str fails { Skip, dv.dax_oracle.Rejected } {
+    work.tick()?
+    let col = if pred.expression.kind == "field_ref" && pred.expression.entity.is_empty() && !source.is_empty() {
+        column(source, pred.expression.name)
+    } else { expression(pred.expression, mut work)? }
+    match pred.op {
+        "in" | "not_in" => {
+            let values = [literal(v) for v in pred.values]
+            let test_text = "$col IN {${std.text.join(values, ", ")}}"
+            if pred.op == "in" { test_text } else { "NOT $test_text" }
+        }
+        "between" => {
+            if pred.values.len() != 2 { fail Skip {} }
+            "$col >= ${literal(pred.values[0])} && $col <= ${literal(pred.values[1])}"
+        }
+        "is_null" => "ISBLANK($col)",
+        "is_not_null" => "NOT ISBLANK($col)",
+        "contains" | "not_contains" | "starts_with" | "ends_with" => {
+            let s = first(pred)?
+            match pred.op {
+                "starts_with" => "LEFT($col, LEN($s)) = $s",
+                "ends_with" => "RIGHT($col, LEN($s)) = $s",
+                "contains" => "CONTAINSSTRING($col, $s)",
+                _ => "NOT CONTAINSSTRING($col, $s)",
+            }
+        }
+        _ => {
+            let op = symbol(pred.op, true)?
+            let s = first(pred)?
+            "$col $op $s"
+        }
+    }
+}

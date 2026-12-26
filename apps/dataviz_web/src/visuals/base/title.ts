@@ -1,3 +1,5 @@
+import type { RenderPlan, VisualSpec } from '../../runtime/types';
+import { CARD_VALUE_ROLES } from './data';
 
 const QUALIFIED_EXPR = /\[([^\][]+)\]\.\[([^\][]+)\]/g;
 const FIELD_EXPR = /\[([^\][]+)\]/g;
@@ -45,21 +47,52 @@ export function displayTitle(raw: string, fallbackName = ''): string {
   return cleaned || base;
 }
 
-const ROLE_LABELS: Readonly<Record<string, string>> = {
-  filter_target: 'Filter',
-  x_axis: 'Category',
-  x_axis_2: 'Breakdown',
-  y_axis: 'Value',
-  y_axis_2: 'Series',
-  y_axis_3: 'Detail',
-};
+const POWER_BI_TYPE = /^(?:[a-z][A-Za-z]*(?:Card|Chart|Ex|Map|Slicer|Table|Visual)|card|funnel|gauge|kpi|map|matrix|slicer|treemap)$/;
 
-export function friendlyRoleName(roleName: string): string {
-  const mapped = ROLE_LABELS[roleName];
-  if (mapped) {return mapped;}
-  return roleName
-    .replaceAll(/[_-]+/g, ' ')
-    .replaceAll(/\s+/g, ' ')
-    .trim()
-    .replaceAll(/\b\w/g, (ch) => ch.toUpperCase());
+export const DECORATION_TYPES = new Set(['actionButton', 'basicShape', 'image', 'shape', 'textbox', 'visualGroup']);
+const TYPE_SUFFIX = /_?(?:PBI_CV_)?(?:[0-9A-F]{8}(?:_?[0-9A-F]{4}){3}_?[0-9A-F]{12}|\d{10,})$/;
+
+export function visualTypeName(title: string): string {
+  const name = title.replace(TYPE_SUFFIX, '');
+  return name === title ? title : name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+export function fieldLabel(ref: string): string {
+  return ref.slice(ref.indexOf(':') + 1).replace(/^[^.]{2,}\.(?=\S)/, '');
+}
+
+function readableType(title: string): string {
+  const words = visualTypeName(title).replace(/(?:Visual|Ex)$/, '').replaceAll(/([a-z])([A-Z])/g, (_match, end: string, start: string) => `${end} ${start.toLowerCase()}`);
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export function undrawnDecoration(spec: VisualSpec): 'label' | 'unnamed' | undefined {
+  if (spec.kind !== 'custom_visual' || spec.query || spec.custom_spec || Object.keys(spec.data_roles ?? {}).length > 0) {return undefined;}
+  const title = spec.title ?? '';
+  if (!title || DECORATION_TYPES.has(title)) {return 'unnamed';}
+  return visualTypeName(title) === title ? 'label' : undefined;
+}
+
+export function importedVisualTitle(
+  spec: VisualSpec,
+  origin: NonNullable<RenderPlan['metadata']>['origin'],
+): string | undefined {
+  const title = spec.title;
+  if (origin !== 'power_bi' || spec.kind === 'text_box' || spec.kind === 'custom_visual' || !title
+    || !(POWER_BI_TYPE.test(title) || TYPE_SUFFIX.test(title))) {
+    return title;
+  }
+  const roles = spec.data_roles ?? {};
+  if (spec.kind === 'card' || spec.kind === 'kpi') {
+    const primary = CARD_VALUE_ROLES.map((role) => roles[role]).find(Boolean) ?? Object.values(roles)[0];
+    return primary ? fieldLabel(primary) : readableType(title);
+  }
+  const refs = [...new Set(Object.entries(roles)
+    .filter(([role]) => !/^tooltip(?:_\d+)?$/.test(role))
+    .map(([, ref]) => ref))];
+  const measures = refs.filter((ref) => ref.startsWith('measure:'));
+  const fields = refs.filter((ref) => ref.startsWith('field:'));
+  return [...measures.slice(0, 2), ...fields.slice(0, measures.length ? 1 : 2)]
+    .map(fieldLabel)
+    .join(' · ') || readableType(title);
 }

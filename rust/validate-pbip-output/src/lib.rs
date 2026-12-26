@@ -983,71 +983,6 @@ fn parse_str_array(val: &Value, err_code: &'static str) -> Result<Vec<String>, &
     Ok(out)
 }
 
-fn parse_binding_pages(val: &Value) -> Result<Vec<PageSnapshot>, &'static str> {
-    let arr = val.as_array().ok_or("invalid_pages")?;
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let obj = item.as_object().ok_or("invalid_page")?;
-        if obj.len() != 4 {
-            return Err("invalid_page_keys");
-        }
-        let folder = obj
-            .get("folder")
-            .and_then(Value::as_str)
-            .ok_or("invalid_page_folder")?
-            .to_owned();
-        let display_name = obj
-            .get("display_name")
-            .and_then(Value::as_str)
-            .ok_or("invalid_page_display_name")?
-            .to_owned();
-        let normalized_display_name = obj
-            .get("normalized_display_name")
-            .and_then(Value::as_str)
-            .ok_or("invalid_page_normalized_display_name")?
-            .to_owned();
-        let visuals_arr = obj
-            .get("visuals")
-            .and_then(Value::as_array)
-            .ok_or("invalid_page_visuals")?;
-        let mut visuals = Vec::with_capacity(visuals_arr.len());
-        for v in visuals_arr {
-            let vobj = v.as_object().ok_or("invalid_visual")?;
-            if vobj.len() != 3 {
-                return Err("invalid_visual_keys");
-            }
-            let _vfolder = vobj
-                .get("folder")
-                .and_then(Value::as_str)
-                .ok_or("invalid_visual_folder")?;
-            let readable = vobj
-                .get("readable")
-                .and_then(Value::as_bool)
-                .ok_or("invalid_visual_readable")?;
-            let content = vobj
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or("invalid_visual_content")?
-                .to_owned();
-            visuals.push(VisualSnapshot {
-                is_dir: true,
-                visual_json_exists: true,
-                readable,
-                content,
-            });
-        }
-        out.push(PageSnapshot {
-            folder,
-            page_json_exists: true,
-            display_name,
-            normalized_display_name,
-            visuals_dir_exists: true,
-            visuals,
-        });
-    }
-    Ok(out)
-}
-
 fn parse_project_pages(val: &Value) -> Result<Vec<PageSnapshot>, &'static str> {
     let arr = val.as_array().ok_or("invalid_pages")?;
     let mut out = Vec::with_capacity(arr.len());
@@ -1251,64 +1186,6 @@ fn handle_request(obj: &Map<String, Value>) -> Result<Value, &'static str> {
     let op = obj.get("op").and_then(Value::as_str).ok_or("invalid_op")?;
 
     match op {
-        "check_tmdl_residual_syntax" => {
-            if obj.len() != 4 {
-                return Err("invalid_request_keys");
-            }
-            let tables_dir_exists = obj
-                .get("tables_dir_exists")
-                .and_then(Value::as_bool)
-                .ok_or("invalid_tables_dir_exists")?;
-            let tmdl_files = parse_tmdl_files(obj.get("tmdl_files").ok_or("missing_tmdl_files")?)?;
-            if !tables_dir_exists && !tmdl_files.is_empty() {
-                return Err("unexpected_tmdl_files");
-            }
-            let residuals = check_tmdl_residual_syntax_impl(tables_dir_exists, &tmdl_files);
-            Ok(json!({
-                "protocol": PROTOCOL,
-                "status": "ok",
-                "residuals": residuals,
-            }))
-        }
-        "check_semantic_bindings" => {
-            if obj.len() != 7 {
-                return Err("invalid_request_keys");
-            }
-            let tables_dir_exists = obj
-                .get("tables_dir_exists")
-                .and_then(Value::as_bool)
-                .ok_or("invalid_tables_dir_exists")?;
-            let tmdl_files = parse_tmdl_files(obj.get("tmdl_files").ok_or("missing_tmdl_files")?)?;
-            if !tables_dir_exists && !tmdl_files.is_empty() {
-                return Err("unexpected_tmdl_files");
-            }
-            let pages_dir_exists = obj
-                .get("pages_dir_exists")
-                .and_then(Value::as_bool)
-                .ok_or("invalid_pages_dir_exists")?;
-            let pages = parse_binding_pages(obj.get("pages").ok_or("missing_pages")?)?;
-            if !pages_dir_exists && !pages.is_empty() {
-                return Err("unexpected_pages");
-            }
-            let expected_empty_pages = parse_optional_str_array(
-                obj.get("expected_empty_pages")
-                    .ok_or("missing_expected_empty_pages")?,
-                "invalid_expected_empty_pages",
-            )?;
-            let (errors, paginas_vacias_esperadas) = check_semantic_bindings_impl(
-                tables_dir_exists,
-                &tmdl_files,
-                pages_dir_exists,
-                &pages,
-                expected_empty_pages.as_deref(),
-            )?;
-            Ok(json!({
-                "protocol": PROTOCOL,
-                "status": "ok",
-                "errors": errors,
-                "paginas_vacias_esperadas": paginas_vacias_esperadas,
-            }))
-        }
         "validar_proyecto" => {
             if obj.len() != 10 {
                 return Err("invalid_request_keys");

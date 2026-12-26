@@ -1,0 +1,212 @@
+namespace dv.static_semantic_audit
+
+pub const PROTOCOL: str = "dataviz.static_semantic_audit.v1"
+
+priv struct Request {
+    model_count: u64
+    model_path: str
+    table_files: Vec<str>
+    all_tmdl_files: Vec<str>
+}
+
+priv struct Home {
+    table: str
+    is_unique: bool
+}
+
+priv struct Audit {
+    errors: buf<std.json.Value>
+    graph: Graph
+    references: u64
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn text_values(items: [str]) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(text_value(item)) }
+    .List { items: out }
+}
+
+priv fn reference_error(code: str, source: str, target: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("code", text_value(code))
+    out.push("source", text_value(source))
+    out.push("target", text_value(target))
+    out.finish()
+}
+
+priv fn object_homes(model: Model) -> std.BTreeMap<str, Home> {
+    let out = std.BTreeMap.new<str, Home>()
+    for table in model.tables {
+        for name in table.names {
+            let is_unique = !out.contains(name)
+            out.insert(name.clone(), Home { table: table.name.clone(), is_unique })
+        }
+    }
+    out
+}
+
+priv fn check_expression(
+    model: Model,
+    homes: std.BTreeMap<str, Home>,
+    table: Table,
+    slot: u64,
+    word: regex.Matcher,
+    mut audit: Audit,
+) {
+    let source = "${table.name}.${table.names[slot]}"
+    let searchable = mask_literals(table.expressions[slot])
+    let qualified = qualified_references(searchable, word)
+    for reference in qualified {
+        audit.references += 1
+        let target = "${reference.table}.${reference.name}"
+        if has_object(model, reference.table, reference.name) {
+            connect(mut audit.graph, source, target)
+        } else {
+            audit.errors.push(reference_error("MISSING_QUALIFIED_REFERENCE", source, target))
+        }
+    }
+    for name in unqualified_references(searchable, qualified, word) {
+        audit.references += 1
+        if table.objects.contains(name) {
+            connect(mut audit.graph, source, "${table.name}.$name")
+            continue
+        }
+        if homes.get_cloned(name) is .Some(home) && home.is_unique {
+            connect(mut audit.graph, source, "${home.table}.$name")
+        } else {
+            audit.errors.push(reference_error("MISSING_UNQUALIFIED_REFERENCE", source, name))
+        }
+    }
+}
+
+priv fn check_endpoint(model: Model, id: str, table: str, column: str, mut audit: Audit) {
+    if has_object(model, table, column) { return }
+    let out = std.json.object()
+    out.push("code", text_value("INVALID_RELATIONSHIP_ENDPOINT"))
+    out.push("relationship", text_value(id))
+    out.push("target", text_value("$table.$column"))
+    audit.errors.push(out.finish())
+}
+
+priv fn count_report(model_count: u64) -> std.json.Value {
+    let error = std.json.object()
+    error.push("code", text_value("SEMANTIC_MODEL_COUNT"))
+    error.push("actual", std.json.Value.from_u64(model_count))
+    let errors = std.buf.new<std.json.Value>()
+    errors.push(error.finish())
+    let out = std.json.object()
+    out.push("ok", .Bool { value: false })
+    out.push("evidence", text_value("static_tmdl_only"))
+    out.push("errors", .List { items: errors })
+    out.push("limits", text_values(["No ejecuta DAX ni abre el modelo en Analysis Services."]))
+    out.finish()
+}
+
+priv fn audit_model(request: Request) -> std.json.Value fails { Rejection } {
+    if request.model_count != 1 { return count_report(request.model_count) }
+    let word = word_matcher()?
+    let model = read_model(request.table_files)
+    let homes = object_homes(model)
+    let audit = Audit {
+        errors: std.buf.new<std.json.Value>(),
+        graph: Graph { index: std.BTreeMap.new<str, u64>(), edges: [] },
+        references: 0,
+    }
+    let objects: u64 = 0
+    for table in model.tables {
+        objects += table.names.len()
+        for slot in 0..table.names.len() {
+            if !table.expressions[slot].is_empty() { check_expression(model, homes, table, slot, word, mut audit) }
+        }
+    }
+    let relationships = read_relationships(request.all_tmdl_files)
+    for relationship in relationships {
+        check_endpoint(model, relationship.id, relationship.from_table, relationship.from_column, mut audit)
+        check_endpoint(model, relationship.id, relationship.to_table, relationship.to_column, mut audit)
+    }
+    if find_cycle(audit.graph) is .Some(path) {
+        let cycle = std.json.object()
+        cycle.push("code", text_value("DEPENDENCY_CYCLE"))
+        cycle.push("path", text_values(path))
+        audit.errors.push(cycle.finish())
+    }
+    let summary = std.json.object()
+    summary.push("tables", std.json.Value.from_u64(model.tables.len()))
+    summary.push("objects", std.json.Value.from_u64(objects))
+    summary.push("expressionReferences", std.json.Value.from_u64(audit.references))
+    summary.push("relationships", std.json.Value.from_u64(relationships.len()))
+    let out = std.json.object()
+    out.push("ok", .Bool { value: audit.errors.len() == 0 })
+    out.push("evidence", text_value("static_tmdl_only"))
+    out.push("model", text_value(request.model_path))
+    out.push("summary", summary.finish())
+    out.push("errors", .List { items: audit.errors.clone() })
+    out.push("limits", text_values([
+        "No ejecuta DAX ni demuestra tipos, contexto de filtro o resultados.",
+        "No valida carga/refresh del modelo ni fidelidad visual del reporte.",
+        "Power BI Modeling MCP y SemanticOps requieren un modelo hospedado/conectado; no abren PBIP/TMDL offline.",
+    ]))
+    out.finish()
+}
+
+priv fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn file_contents(request: std.json.Value, key: str) -> Vec<str> fails { Rejection } {
+    let .Some(.List { items }) = request.get_view(key) else { fail rejection("invalid_file_list") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if !entry.is_object() || entry.len() != 2 || entry.get_view("path").is_none() || entry.get_view("content").is_none() {
+            fail rejection("invalid_file_entry")
+        }
+        if text_member(entry, "path").is_none() { fail rejection("invalid_file_path") }
+        out.push(text_member(entry, "content") ?? { fail rejection("invalid_file_content") })
+    }
+    out
+}
+
+priv fn read_request(input: [u8]) -> Request fails { Rejection } {
+    let request = parse_request(input)?
+    if !request.is_object() { fail rejection("invalid_request") }
+    if request.len() != 5 { fail rejection("invalid_request_keys") }
+    for key in ["protocol", "semantic_model_count", "model_path", "table_files", "all_tmdl_files"] {
+        if request.get_view(key).is_none() { fail rejection("invalid_request_keys") }
+    }
+    if (text_member(request, "protocol") ?? "") != PROTOCOL { fail rejection("protocol_mismatch") }
+    let .Some(count) = request.get_view("semantic_model_count") else { fail rejection("invalid_request_keys") }
+    let model_count = count.as_u64() ?? { fail rejection("invalid_model_count") }
+    let model_path = text_member(request, "model_path") ?? { fail rejection("invalid_model_path") }
+    let table_files = file_contents(request, "table_files")?
+    let all_tmdl_files = file_contents(request, "all_tmdl_files")?
+    if model_count != 1 && (!table_files.is_empty() || !all_tmdl_files.is_empty()) {
+        fail rejection("unexpected_files_for_model_count")
+    }
+    if model_count == 1 && model_path.is_empty() { fail rejection("missing_model_path") }
+    Request { model_count, model_path, table_files, all_tmdl_files }
+}
+
+priv fn encoded(status: str, key: str, value: std.json.Value) -> str {
+    let out = std.json.object()
+    out.push("protocol", text_value(PROTOCOL))
+    out.push("status", text_value(status))
+    out.push(key, value)
+    out.finish().encode()
+}
+
+priv fn execute(input: [u8]) -> str fails { Rejection } {
+    let answer = encoded("ok", "report", audit_model(read_request(input)?)?)
+    if answer.len() > MAX_BYTES { fail rejection("response_budget_exceeded") }
+    answer
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let answer = execute(input) catch { Rejection { reason } => encoded("rejected", "reason", text_value(reason)) }
+    let out = std.bytes.Bytes.new()
+    out.push_str(answer)
+    out
+}

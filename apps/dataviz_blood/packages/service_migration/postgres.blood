@@ -1,0 +1,65 @@
+namespace dv.service_migration
+
+pub shareable service VersionPublisher {
+    fn publish(job: dv.store_platform.Job, lease_token: str, completion: VersionJobCompletion) -> bool fails { dv.service_core.ServiceError };
+}
+
+pub layer DurableJobStore.Postgres(pool: sql.pg.Pool): DurableJobStore
+    needs { VersionPublisher, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn recover_expired_jobs(tenant_id: str) -> dv.store_platform.Recovered fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.recover_expired_jobs(tenant_id)? }
+    }
+    fn claim_job(tenant_id: str, lease_seconds: u32) -> Option<dv.store_platform.Claim> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.claim_job(tenant_id, lease_seconds.to_i64())? }
+    }
+    fn get_job_input(tenant_id: str, job_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.get_job_input(tenant_id, job_id)? }
+    }
+    fn get_job_checkpoint(tenant_id: str, job_id: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.get_job_checkpoint(tenant_id, job_id)? }
+    }
+    fn heartbeat_job(tenant_id: str, job_id: str, lease_token: str, lease_seconds: u32) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.heartbeat_job(tenant_id, job_id, lease_token, lease_seconds.to_i64())? }
+    }
+    fn checkpoint_job(tenant_id: str, job_id: str, lease_token: str, checkpoint: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.checkpoint_job(tenant_id, job_id, lease_token, checkpoint)? }
+    }
+    fn complete_job(tenant_id: str, job_id: str, lease_token: str, result: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.complete_job(tenant_id, job_id, lease_token, result)? }
+    }
+    fn complete_version_job(job: dv.store_platform.Job, lease_token: str, completion: VersionJobCompletion) -> bool fails { dv.service_core.ServiceError } {
+        VersionPublisher.publish(job, lease_token, completion)?
+    }
+    fn fail_job(tenant_id: str, job_id: str, lease_token: str, failure: JobFailureRecord) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.fail_job(tenant_id, job_id, lease_token, failure.code, failure.message, failure.retryable)? }
+    }
+}
+
+pub layer MaintenanceStore.Postgres(settings: dv.store_platform.LifecycleSettings): MaintenanceStore
+    needs {
+        sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.TenantCache,
+        dv.store_platform.LifecycleEvents, std.sys.Clock, std.sys.Env, std.sys.Fs
+    } {
+    fn prune_terminal_jobs(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        dv.store_platform.prune_terminal_jobs(tenant_id, older_than, now)?
+    }
+    fn prune_settled_proposals(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        dv.store_platform.prune_settled_proposals(tenant_id, older_than, now)?
+    }
+    fn prune_api_usage(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        std.num.max(dv.store_platform.prune_api_usage(tenant_id, older_than, now)?, 0).cast_unsigned()
+    }
+    fn collect_snapshot_garbage(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError } {
+        let _ = dv.store_platform.collect_snapshot_garbage(settings, tenant_id, as_of)?
+    }
+    fn collect_abandoned_uploads(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError } {
+        std.num.max(dv.store_platform.collect_abandoned_uploads(settings, tenant_id, as_of)?, 0).cast_unsigned()
+    }
+    fn clean_abandoned_staging() -> u64 fails { dv.service_core.ServiceError } {
+        let temp_dir = std.sys.Env.var("TMPDIR") ?? ""
+        let temp_root = if temp_dir.is_empty() { "/tmp" } else { temp_dir }
+        let configured = dv.pycompat.strip(std.sys.Env.var("DATAVIZ_SNAPSHOT_STAGING_DIRECTORY") ?? "")
+        let staging_root = if configured.is_empty() { ".cache/dataset_snapshots" } else { configured }
+        remove_abandoned_directories(temp_root) + remove_abandoned_uploads(join_path(staging_root, "uploads"))
+    }
+}

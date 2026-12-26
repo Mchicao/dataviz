@@ -1,0 +1,293 @@
+namespace dv.service_connectors
+
+priv const PAGE_SIZE: u64 = 100
+priv const CANCEL_STRIDE: u64 = 64
+
+@derive(Eq)
+pub struct EnterpriseConnectorError {
+    pub category: ErrorCategory
+    pub connector_id: str
+    pub status: Option<u16>
+}
+
+impl std.Show for EnterpriseConnectorError {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.connector_id}: ${x.category.text()}")
+        if x.status is .Some(status) && status != 0 { s.push(" (HTTP $status)") }
+    }
+}
+
+pub struct SecretUnavailable {
+    pub reason: str
+}
+
+pub service SecretResolver {
+    fn secrets(reference: CredentialRef) -> std.BTreeMap<str, str> fails { SecretUnavailable };
+}
+
+pub layer TokenSecrets(token: str): SecretResolver {
+    fn secrets(reference: CredentialRef) -> std.BTreeMap<str, str> fails { SecretUnavailable } {
+        let out = std.BTreeMap.new<str, str>()
+        out.insert("token", token.clone())
+        out
+    }
+}
+
+pub service ConnectorClock {
+    fn monotonic() -> f64;
+    fn now() -> std.time.Timestamp;
+    fn sleep(seconds: f64);
+}
+
+pub layer SystemClock: ConnectorClock needs { std.sys.Clock } {
+    fn monotonic() -> f64 { std.sys.Clock.now().to_f64() / NANOS_PER_SECOND }
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn sleep(seconds: f64) {
+        if std.f64.is_finite(seconds) && seconds > 0.0 {
+            let nanos = std.num.min<f64>(seconds * NANOS_PER_SECOND, 1000000000000000000.0)
+            std.sys.Clock.sleep(std.time.nanos(nanos.to_u64()))
+        }
+    }
+}
+
+pub struct EnterpriseConnector {
+    pub binding: EnterpriseBinding
+    pub base_url: str
+    pub adapter: Adapter
+    pub binding_generation: Option<i64>
+}
+
+pub fn EnterpriseConnector.new(
+    binding: EnterpriseBinding,
+    base_url: str,
+    allowed_hosts: Vec<str>,
+    adapter: Adapter,
+    binding_generation: Option<i64> = .None,
+) -> EnterpriseConnector fails { ConnectorInputError } {
+    let problem = "base URL must be an explicitly allowed HTTPS origin"
+    let url = std.url.parse(base_url) catch { std.Malformed { .. } => fail invalid_value(problem) }
+    let allowed = !url.host.is_empty() && allowed_hosts.contains(host_text(url))
+    if url.scheme != "https" || !allowed || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() || url.port.is_some() {
+        fail invalid_value(problem)
+    }
+    let end = base_url.len()
+    while end > 0 && base_url.byte(end - 1) == '/' { end -= 1 }
+    EnterpriseConnector { binding: binding.clone(), base_url: base_url[0..end].clone(), adapter, binding_generation }
+}
+
+pub fn build_connector(
+    binding: EnterpriseBinding,
+    base_url: str,
+    allowed_hosts: Vec<str>,
+    binding_generation: Option<i64>,
+) -> EnterpriseConnector fails { ConnectorInputError } {
+    let adapter = adapter_for(binding.source_id) ?? Adapter.Unimplemented
+    EnterpriseConnector.new(binding, base_url, allowed_hosts, adapter, binding_generation)?
+}
+
+pub fn EnterpriseConnector.connector_id(connector: EnterpriseConnector) -> str { connector.adapter.connector_id() }
+
+priv fn failure(connector: EnterpriseConnector, category: ErrorCategory, status: Option<u16> = .None) -> EnterpriseConnectorError {
+    EnterpriseConnectorError { category, connector_id: connector.connector_id(), status }
+}
+
+priv fn input_failure(connector: EnterpriseConnector, problem: ConnectorInputError) -> EnterpriseConnectorError {
+    failure(connector, if problem is .Unsupported { .. } { ErrorCategory.Unsupported } else { ErrorCategory.SourceError })
+}
+
+priv fn transport_failure(connector: EnterpriseConnector, problem: TransportError) -> EnterpriseConnectorError {
+    failure(connector, match problem {
+        .Timeout { .. } => ErrorCategory.Timeout,
+        .Unavailable { .. } => ErrorCategory.Unavailable,
+        .InvalidOrigin { .. } | .SsrfBlocked { .. } | .ResponseTooLarge | .InvalidJson => ErrorCategory.SourceError,
+    })
+}
+
+pub fn EnterpriseConnector.authorize(connector: EnterpriseConnector, context: EnterpriseReadContext) fails { EnterpriseConnectorError } {
+    let same_tenant = context.tenant_id == connector.binding.tenant_id
+    if !same_tenant || !connector.binding.allowed_principals.contains(context.principal_id) {
+        fail failure(connector, ErrorCategory.Authorization)
+    }
+}
+
+pub fn EnterpriseConnector.normalize(
+    connector: EnterpriseConnector,
+    item: std.json.Value,
+    observed: std.time.Timestamp,
+) -> EnterpriseEvidence fails { ConnectorInputError } {
+    connector.adapter.normalize(connector.base_url, connector.binding, item, observed)?
+}
+
+priv struct PageState {
+    started: f64
+    observed: std.time.Timestamp
+    page: u64
+    cursor: Option<str>
+    page_size: u64
+    headers: std.BTreeMap<str, str>
+}
+
+priv enum PageStep {
+    Stop { reason: StoppedReason, pages_read: u64 }
+    Continue { cursor: Option<str> }
+}
+
+priv struct Fetched {
+    response: HttpResponse
+    outcome: str
+}
+
+priv enum Attempt {
+    Answered { found: Fetched }
+    Stopped { reason: StoppedReason }
+}
+
+priv fn stop(reason: StoppedReason, pages_read: u64) -> PageStep { PageStep.Stop { reason, pages_read } }
+
+priv fn stopped(records: Vec<EnterpriseEvidence>, reason: StoppedReason, pages_read: u64) -> EnterpriseReadResult {
+    EnterpriseReadResult {
+        records: records.clone(),
+        complete: reason == StoppedReason.Complete,
+        stopped_reason: reason,
+        pages_read,
+        warnings: [],
+    }
+}
+
+priv fn request_headers(connector: EnterpriseConnector) -> std.BTreeMap<str, str>
+    needs { SecretResolver } fails { EnterpriseConnectorError } {
+    let secrets = SecretResolver.secrets(connector.binding.credential_ref) catch {
+        SecretUnavailable { .. } => fail failure(connector, ErrorCategory.Authentication)
+    }
+    let authorization = connector.adapter.auth_headers(secrets) catch {
+        _ => fail failure(connector, ErrorCategory.Authentication)
+    }
+    let out = std.BTreeMap.new<str, str>()
+    out.insert("Accept", "application/json")
+    out.insert("Content-Type", "application/json")
+    for entry in authorization.entries_cloned() { out.insert(entry.0.clone(), entry.1.clone()) }
+    out
+}
+
+pub fn EnterpriseConnector.read(connector: EnterpriseConnector, context: EnterpriseReadContext) -> EnterpriseReadResult
+    needs { HttpTransport, SecretResolver, ConnectorClock } fails { EnterpriseConnectorError } {
+    connector.read_with_cancel(context, || false)?
+}
+
+pub fn EnterpriseConnector.read_with_cancel(
+    connector: EnterpriseConnector,
+    context: EnterpriseReadContext,
+    cancelled: || -> bool,
+) -> EnterpriseReadResult needs { HttpTransport, SecretResolver, ConnectorClock } fails { EnterpriseConnectorError } {
+    connector.authorize(context)?
+    let records: Vec<EnterpriseEvidence> = []
+    if cancelled() { return stopped(records, StoppedReason.Cancelled, 0) }
+    let started = ConnectorClock.monotonic()
+    let observed = ConnectorClock.now()
+    let headers = request_headers(connector)?
+    let cursor: Option<str> = .None
+    let seen: Vec<str> = []
+    for page in 0..context.max_pages {
+        if cancelled() { return stopped(records, StoppedReason.Cancelled, page) }
+        let room = context.max_records - std.num.min<u64>(records.len(), context.max_records)
+        let state = PageState {
+            started,
+            observed,
+            page,
+            cursor: cursor.clone(),
+            page_size: std.num.min<u64>(PAGE_SIZE, room),
+            headers: headers.clone(),
+        }
+        match read_page(connector, context, state, cancelled, mut records)? {
+            .Stop { reason, pages_read } => return stopped(records, reason, pages_read),
+            .Continue { cursor: next } => {
+                let .Some(token) = next else { return stopped(records, StoppedReason.Complete, page + 1) }
+                if records.len() >= context.max_records { return stopped(records, StoppedReason.RecordLimit, page + 1) }
+                let repeated = cursor_repeated(token, seen) catch {
+                    _ => fail failure(connector, ErrorCategory.SourceError)
+                }
+                if repeated { fail failure(connector, ErrorCategory.SourceError) }
+                seen.push(token.clone())
+                cursor = .Some(token)
+            }
+        }
+    }
+    stopped(records, StoppedReason.PageLimit, context.max_pages)
+}
+
+priv fn seconds_left(context: EnterpriseReadContext, started: f64) -> f64 needs { ConnectorClock } {
+    context.timeout_seconds - (ConnectorClock.monotonic() - started)
+}
+
+priv fn is_late(context: EnterpriseReadContext, started: f64) -> bool needs { ConnectorClock } {
+    ConnectorClock.monotonic() - started >= context.timeout_seconds
+}
+
+priv fn fetch(
+    connector: EnterpriseConnector,
+    context: EnterpriseReadContext,
+    request: HttpRequest,
+    started: f64,
+    cancelled: || -> bool,
+) -> Attempt needs { HttpTransport, ConnectorClock } fails { EnterpriseConnectorError } {
+    let attempt: u64 = 0
+    loop {
+        let remaining = seconds_left(context, started)
+        if remaining <= 0.0 { return Attempt.Stopped { reason: StoppedReason.TimeLimit } }
+        if cancelled() { return Attempt.Stopped { reason: StoppedReason.Cancelled } }
+        let response = HttpTransport.send(request, remaining) catch { problem => fail transport_failure(connector, problem) }
+        if response.status == 200 { return Attempt.Answered { found: Fetched { response, outcome: "" } } }
+        let outcome = http_outcome(response.status.to_i64(), attempt.to_i64(), context.max_retries.to_i64()) catch {
+            problem => fail input_failure(connector, problem)
+        }
+        if outcome != "retry" { return Attempt.Answered { found: Fetched { response, outcome } } }
+        let delay = retry_delay(response.headers, attempt.to_i64(), ConnectorClock.now()) catch {
+            problem => fail input_failure(connector, problem)
+        }
+        if delay >= seconds_left(context, started) { return Attempt.Stopped { reason: StoppedReason.TimeLimit } }
+        ConnectorClock.sleep(delay)
+        attempt += 1
+    }
+}
+
+priv fn read_page(
+    connector: EnterpriseConnector,
+    context: EnterpriseReadContext,
+    state: PageState,
+    cancelled: || -> bool,
+    mut records: Vec<EnterpriseEvidence>,
+) -> PageStep needs { HttpTransport, ConnectorClock } fails { EnterpriseConnectorError } {
+    let query = PageQuery {
+        base_url: connector.base_url.clone(),
+        binding: connector.binding.clone(),
+        cursor: state.cursor.clone(),
+        size: state.page_size,
+        headers: state.headers.clone(),
+        now: ConnectorClock.now(),
+    }
+    let request = connector.adapter.page_request(query) catch { problem => fail input_failure(connector, problem) }
+    let found = match move fetch(connector, context, request, state.started, cancelled)? {
+        .Stopped { reason } => return stop(reason, state.page),
+        .Answered { found } => found,
+    }
+    let after = state.page + 1
+    if is_late(context, state.started) { return stop(StoppedReason.TimeLimit, after) }
+    if cancelled() { return stop(StoppedReason.Cancelled, after) }
+    if found.response.status != 200 {
+        let category = ErrorCategory.parse(found.outcome) catch { ContractError { .. } => ErrorCategory.SourceError }
+        fail failure(connector, category, .Some(found.response.status))
+    }
+    let page = connector.adapter.parse_page(found.response.payload) catch { problem => fail input_failure(connector, problem) }
+    for i in 0..page.records.len() {
+        if i % CANCEL_STRIDE == 0 && cancelled() { return stop(StoppedReason.Cancelled, after) }
+        if is_late(context, state.started) { return stop(StoppedReason.TimeLimit, after) }
+        if records.len() >= context.max_records { return stop(StoppedReason.RecordLimit, after) }
+        let evidence = connector.normalize(page.records[i], state.observed) catch {
+            problem => fail input_failure(connector, problem)
+        }
+        records.push(evidence)
+    }
+    if is_late(context, state.started) { return stop(StoppedReason.TimeLimit, after) }
+    if cancelled() { return stop(StoppedReason.Cancelled, after) }
+    PageStep.Continue { cursor: page.cursor.clone() }
+}

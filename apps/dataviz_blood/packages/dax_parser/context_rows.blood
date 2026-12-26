@@ -1,0 +1,283 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const MAX_ADDED: u64 = 8
+
+priv struct Listed {
+    guard: Node
+    text: Node
+    keys: Vec<Node>
+}
+
+priv struct Ranked {
+    key: Node
+    row: Listed
+}
+
+priv fn row_tests(table: Node) -> Vec<Node> fails { Fail } {
+    let tests: Vec<Node> = []
+    for row in table.children { tests.push(child(row, 0)?) }
+    tests
+}
+
+priv fn retested(table: Node, tests: Vec<Node>, passing: Vec<Node>) -> Node fails { Fail } {
+    let rows: Vec<Node> = []
+    for i in 0..table.children.len() {
+        let cells: Vec<Node> = [and_filter(tests[i].clone(), passing[i].clone())?]
+        for k in 1..table.children[i].children.len() { cells.push(child(table.children[i], k)?) }
+        rows.push(named("row", "", move cells)?)
+    }
+    listing("constructed", column_names(table), move rows)?
+}
+
+priv fn falling(name: str) -> bool fails { Fail } {
+    match name {
+        "DESC" | "FALSE" | "0" => true,
+        "ASC" | "TRUE" | "1" => false,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn ranked_wholes(move given: Vec<Ranked>, descending: bool) -> Vec<Listed> {
+    let rows = move given
+    rows.sort_by { a, b =>
+        let first = whole_literal(a.key) ?? 0
+        let second = whole_literal(b.key) ?? 0
+        if descending { second.cmp(first) } else { first.cmp(second) }
+    }
+    let out: Vec<Listed> = []
+    for item in move rows {
+        let Ranked { row, .. } = item
+        out.push(row)
+    }
+    out
+}
+
+priv fn ranked(move rows: Vec<Listed>, descending: bool) -> Vec<Listed> fails { Fail } {
+    let given: Vec<Ranked> = []
+    let wholes = true
+    let predicates = true
+    for item in move rows {
+        let row = item
+        let key = only(mut row.keys)?
+        wholes = wholes && whole_literal(key).is_some()
+        predicates = predicates && is_predicate(key)
+        given.push(Ranked { key, row })
+    }
+    if wholes { return ranked_wholes(move given, descending) }
+    if !predicates { fail .Unsupported }
+    let sorted: Vec<Listed> = []
+    for passing in [descending, !descending] {
+        for item in given {
+            let key = coalesced(item.key.clone(), boolean_node(false)?)?
+            if !passing { key = negated(move key)? }
+            let guard = and_filter(item.row.guard.clone(), move key)?
+            sorted.push(Listed { guard, text: item.row.text.clone(), keys: item.row.keys.clone() })
+        }
+    }
+    sorted
+}
+
+priv fn per_row(mut p: Parser, table: Node) -> Vec<Node> fails { Fail } {
+    let start = p.pos
+    let outer = p.scope.variables.clone()
+    let level = p.scope.shifted
+    let names = column_names(table)
+    let found: Vec<Node> = []
+    for row in table.children {
+        for i in 0..std.num.min<u64>(names.len(), row.children.len() - 1) {
+            p.scope.variables.insert(names[i].clone(), Variable { node: child(row, i + 1)?, shifted: level })
+        }
+        p.pos = start
+        let parsed = argument(mut p, "", 0, .None)?
+        let body = placed(p, move parsed)?
+        if !measure(body) { fail .Unsupported }
+        found.push(body)
+    }
+    p.scope.variables = outer
+    found
+}
+
+priv fn direction(mut p: Parser, fallback: bool) -> bool fails { Fail } {
+    if !accept(mut p, ",") { return fallback }
+    falling(argument(mut p, "CONCATENATEX", 4, .None)?.name)?
+}
+
+priv fn every_predicate(nodes: Vec<Node>) -> bool {
+    for node in nodes { if !is_predicate(node) { return false } }
+    true
+}
+
+priv fn every_numeric(nodes: Vec<Node>) -> bool {
+    for node in nodes { if !numeric(node) { return false } }
+    true
+}
+
+priv fn over_rows(mut p: Parser, name: str, table: Node) -> Node fails { Fail } {
+    if name == "ADDCOLUMNS" { return with_columns(mut p, table)? }
+    if name == "CONCATENATEX" { return listed(mut p, table)? }
+    let tests = row_tests(table)?
+    let bodies = per_row(mut p, table)?
+    if name == "FILTER" && every_predicate(bodies) { return retested(table, tests, bodies)? }
+    let rows: Vec<Node> = []
+    if name == "COUNTX" || name == "COUNTAX" {
+        for i in 0..bodies.len() {
+            if unsettled(bodies[i]) { fail .Unsupported }
+            let present = binary("ne", bodies[i].clone(), blank()?)?
+            rows.push(chosen(and_filter(tests[i].clone(), move present)?, number_node(1)?)?)
+        }
+        return totalled(mut p, move rows)?
+    }
+    if !every_numeric(bodies) { fail .Unsupported }
+    for i in 0..bodies.len() { rows.push(chosen(tests[i].clone(), bodies[i].clone())?) }
+    match name {
+        "SUMX" => totalled(mut p, move rows)?,
+        "AVERAGEX" => modified("mean", "", move rows)?,
+        "MAXX" => extreme("largest", "gt", move rows)?,
+        "MINX" => extreme("smallest", "lt", move rows)?,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn with_columns(mut p: Parser, table: Node) -> Node fails { Fail } {
+    let names = column_names(table)
+    let rows: Vec<Vec<Node>> = []
+    for row in table.children {
+        let cells: Vec<Node> = []
+        for i in 0..row.children.len() { cells.push(child(row, i)?) }
+        rows.push(cells)
+    }
+    loop {
+        let given = argument(mut p, "", 0, .None)?
+        let name = column_name(p, given, names)?
+        if !accept(mut p, ",") { fail .Unsupported }
+        let added = per_row(mut p, table)?
+        for i in 0..rows.len() { rows[i].push(added[i].clone()) }
+        names.push(name)
+        if !accept(mut p, ",") { break }
+    }
+    let shown: Vec<Node> = []
+    for cells in move rows { shown.push(named("row", "", move cells)?) }
+    listing("constructed", names, move shown)?
+}
+
+priv fn column_name(p: Parser, given: Node, taken: Vec<str>) -> str fails { Fail } {
+    let .Some(text) = given.value.as_str() else { fail .Unsupported }
+    if text.is_empty() || text.contains("]") { fail .Unsupported }
+    let name = folded(p.context, "[$text]")
+    if taken.contains(name) { fail .Unsupported }
+    name
+}
+
+priv fn listed(mut p: Parser, table: Node) -> Node fails { Fail } {
+    let tests = row_tests(table)?
+    let texts = per_row(mut p, table)?
+    let separator = if accept(mut p, ",") && !peek(p, ",") { argument(mut p, "", 0, .None)? } else { text_node("")? }
+    let .Some(given) = separator.value.as_str() else { fail .Unsupported }
+    let rows: Vec<Listed> = []
+    for i in 0..texts.len() { rows.push(Listed { guard: tests[i].clone(), text: piece(texts[i].clone())?, keys: [] }) }
+    let directions: Vec<bool> = []
+    while accept(mut p, ",") {
+        let keys = per_row(mut p, table)?
+        for i in 0..rows.len() { rows[i].keys.push(keys[i].clone()) }
+        directions.push(direction(mut p, false)?)
+    }
+    while directions.len() > 0 {
+        let descending = directions[directions.len() - 1]
+        directions.truncate(directions.len() - 1)
+        rows = ranked(move rows, descending)?
+    }
+    separated(rows, tests, given)?
+}
+
+priv fn best_rows(mut p: Parser, count: Node, table: Node) -> Node fails { Fail } {
+    let tests = row_tests(table)?
+    let keys = per_row(mut p, table)?
+    let descending = direction(mut p, true)?
+    let certain = true
+    for guard in tests { certain = certain && is_true(guard) }
+    if !is_type(count, .Integer) || !measure(count) || !certain || !every_numeric(keys) { fail .Unsupported }
+    let passing: Vec<Node> = []
+    for key in keys {
+        let given: Vec<Node> = [key.clone()]
+        given.append_cloned(keys)
+        let place = shaped("rank_listed", "", if descending { "desc" } else { "asc" }, move given)?
+        let limit = coalesced(count.clone(), number_node(0)?)?
+        passing.push(binary("le", move place, move limit)?)
+    }
+    retested(table, tests, passing)?
+}
+
+priv fn every_solid(nodes: Vec<Node>) -> bool {
+    for node in nodes { if !solid(node) { return false } }
+    true
+}
+
+priv fn totalled(mut p: Parser, move rows: Vec<Node>) -> Node fails { Fail } {
+    if rows.len() > MAX_ADDED || (rows.len() > 1 && !every_solid(rows)) { return modified("total", "", move rows)? }
+    rows.reverse()
+    let first = only(mut rows)?
+    let rest: Vec<Term> = []
+    while !rows.is_empty() { rest.push(Term { op: "add", node: only(mut rows)? }) }
+    accumulated(mut p, move first, move rest)?
+}
+
+priv fn total_days(rest: Vec<Term>) -> Option<i64> {
+    let days: i64 = 0
+    for term in rest {
+        let .Some(count) = whole_literal(term.node) else { return .None }
+        let next: Option<i64> = if term.op == "add" { try days.checked_add(count) } else { try days.checked_sub(count) }
+        let .Some(sum) = next else { return .None }
+        days = sum
+    }
+    .Some(days)
+}
+
+priv fn sort_term(node: Node, mut open: Vec<Node>, mut dense: bool) fails { Fail } {
+    if !numeric(node) { fail .Unsupported }
+    if solid(node) { dense = true } else if !is_blank(node) { open.push(node.clone()) }
+}
+
+priv fn accumulated(mut p: Parser, move first: Node, move rest: Vec<Term>) -> Node fails { Fail } {
+    if rest.is_empty() { return first }
+    if is_type(first, .Date) {
+        let .Some(days) = total_days(rest) else { fail .Unsupported }
+        return shifted(move first, "days", days)?
+    }
+    let open: Vec<Node> = []
+    let dense = false
+    sort_term(first, mut open, mut dense)?
+    for term in rest { sort_term(term.node, mut open, mut dense)? }
+    if rest.len() == 1 && open.len() < 2 {
+        return arithmetic(mut p, rest[0].op, guarded(move first), guarded(rest[0].node.clone()))?
+    }
+    let total = zero_filled_term(move first)?
+    for term in rest {
+        spend(mut p.context)?
+        total = binary(term.op, move total, zero_filled_term(term.node.clone())?)?
+    }
+    if dense {
+        total.class = .Dense
+        return total
+    }
+    let present = if open.len() > 1 {
+        func("coalesce", move open)?
+    } else if open.is_empty() {
+        blank()?
+    } else {
+        only(mut open)?
+    }
+    let missing = binary("eq", move present, blank()?)?
+    nullable(when(move missing, blank()?, move total)?)
+}
+
+priv fn guarded(move given: Node) -> Node {
+    let term = move given
+    if !is_blank(term) { term.class = if solid(term) { Class.Dense } else { Class.Nullable } }
+    term
+}
+
+priv fn zero_filled_term(move term: Node) -> Node fails { Fail } {
+    let zero = number_node(0)?
+    if is_blank(term) { return zero }
+    coalesced(move term, move zero)?
+}

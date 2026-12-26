@@ -1,0 +1,156 @@
+namespace dv.service_migration
+
+priv const MAX_RECONNECT_SECONDS: f64 = 60.0
+priv const SLEEP_SLICE_NS: u64 = 200000000
+
+pub service WorkerClock {
+    fn now() -> f64;
+    fn sleep(seconds: f64);
+}
+
+priv fn to_nanoseconds(seconds: f64) -> u64 {
+    if !(seconds > 0.0) { return 0 }
+    if seconds >= 9000000000.0 { 9000000000000000000 } else { (seconds * 1000000000.0).to_u64() }
+}
+
+pub layer WorkerClock.Monotonic: WorkerClock needs { std.sys.Clock, WorkerShutdown } {
+    let origin: std.time.Timer = std.time.Timer.start()
+
+    fn now() -> f64 { origin.elapsed_ns().to_f64() / 1000000000.0 }
+
+    fn sleep(seconds: f64) {
+        let remaining = to_nanoseconds(seconds)
+        while remaining > 0 && !WorkerShutdown.requested() {
+            let slice = std.num.min(remaining, SLEEP_SLICE_NS)
+            std.time.sleep(std.time.nanos(slice))
+            remaining -= slice
+        }
+    }
+}
+
+pub service BeforePoll {
+    fn before_poll(tenant_id: str) fails { dv.service_core.ServiceError };
+}
+
+pub layer BeforePoll.Nothing: BeforePoll {
+    fn before_poll(tenant_id: str) fails { dv.service_core.ServiceError } { let _ = tenant_id }
+}
+
+pub struct WorkerPlan {
+    pub tenants: Vec<str>
+    pub idle_seconds: f64 = DEFAULT_IDLE_SECONDS
+    pub fallback_seconds: f64 = DEFAULT_FALLBACK_SECONDS
+    pub intervals: WorkerIntervals = WorkerIntervals {}
+}
+
+priv struct Wakeup {
+    tenants: std.BTreeSet<str>
+    idle_seconds: f64
+    fallback_seconds: f64
+    connected: bool
+    full_sweep_at: f64
+    reconnect_at: f64
+    reconnect_delay: f64
+}
+
+priv fn listener_failed(mut wakeup: Wakeup, error: ListenerError) needs { JobListener, WorkerClock, std.Log } {
+    if wakeup.connected { JobListener.close() }
+    wakeup.connected = false
+    wakeup.reconnect_at = WorkerClock.now() + wakeup.reconnect_delay
+    wakeup.reconnect_delay = std.num.min(wakeup.reconnect_delay * 2.0, MAX_RECONNECT_SECONDS)
+    std.Log.warn("worker_listener_failed", [.Str("error", error.text())])
+}
+
+priv fn full_sweep(mut wakeup: Wakeup) -> std.BTreeSet<str> needs { WorkerClock } {
+    wakeup.full_sweep_at = WorkerClock.now() + wakeup.fallback_seconds
+    wakeup.tenants.clone()
+}
+
+priv fn next_sweep(mut wakeup: Wakeup, progressed: std.BTreeSet<str>) -> std.BTreeSet<str> needs { JobListener, WorkerClock, WorkerShutdown, std.Log } {
+    if !wakeup.connected && JobListener.available() && WorkerClock.now() >= wakeup.reconnect_at {
+        match (try JobListener.connect()) {
+            .Ok(_) => {
+                wakeup.connected = true
+                wakeup.reconnect_delay = 1.0
+                return full_sweep(mut wakeup)
+            }
+            .Err(error) => listener_failed(mut wakeup, error),
+        }
+    }
+    while !WorkerShutdown.requested() {
+        let remaining = wakeup.full_sweep_at - WorkerClock.now()
+        if !wakeup.connected {
+            if progressed.is_empty() { WorkerClock.sleep(wakeup.idle_seconds) }
+            return wakeup.tenants.clone()
+        }
+        if remaining <= 0.0 { return full_sweep(mut wakeup) }
+        let payloads = JobListener.wait(if progressed.is_empty() { remaining } else { 0.0 }) catch {
+            error => {
+                listener_failed(mut wakeup, error)
+                return wakeup.tenants.clone()
+            }
+        }
+        let active = progressed.clone()
+        for payload in payloads {
+            if wakeup.tenants.contains(payload) && valid_tenant_payload(payload) { let _ = active.insert(payload.clone()) }
+        }
+        if active.is_empty() { continue }
+        return if WorkerClock.now() >= wakeup.full_sweep_at { full_sweep(mut wakeup) } else { active }
+    }
+    std.BTreeSet.new<str>()
+}
+
+priv fn poll_tenant(tenant_id: str, intervals: WorkerIntervals) -> bool
+    needs { BeforePoll, ClaimRunner, DurableJobStore, LeaseWatch, WorkerShutdown, std.Log, std.sys.Random, std.tasks.Tasks } {
+    if (try BeforePoll.before_poll(tenant_id)) is .Err(error) {
+        dv.store_platform.log_internal(error)
+        std.Log.error("worker_poll_failed", [.Str("tenant", tenant_id), .Str("error_code", error.code)])
+        return false
+    }
+    let job = run_once(tenant_id, intervals) catch {
+        LeaseLost { message: _ } => {
+            std.Log.warn("job_lease_lost_in_loop", [.Str("tenant", tenant_id)])
+            return false
+        }
+        error => {
+            dv.store_platform.log_internal(error)
+            std.Log.error("worker_poll_failed", [.Str("tenant", tenant_id), .Str("error_code", error.code)])
+            return false
+        }
+    }
+    job.is_some()
+}
+
+pub fn run_worker_loop(plan: WorkerPlan)
+    needs { BeforePoll, ClaimRunner, DurableJobStore, JobListener, LeaseWatch, WorkerClock, WorkerShutdown, std.Log, std.sys.Random, std.tasks.Tasks }
+    fails { Misconfigured } {
+    if plan.tenants.is_empty() { fail misconfigured("At least one tenant is required") }
+    if !(plan.idle_seconds > 0.0 && plan.idle_seconds <= 60.0) { fail misconfigured("idle_seconds must be in (0, 60]") }
+    if !(plan.fallback_seconds >= 1.0 && plan.fallback_seconds <= MAX_FALLBACK_SECONDS) { fail misconfigured("fallback_seconds must be in [1, 300]") }
+    check_intervals(plan.intervals)?
+    let tenants = std.BTreeSet.new<str>()
+    for tenant in plan.tenants { let _ = tenants.insert(tenant.clone()) }
+    let progressed = tenants.clone()
+    let wakeup = Wakeup {
+        tenants,
+        idle_seconds: plan.idle_seconds,
+        fallback_seconds: plan.fallback_seconds,
+        connected: false,
+        full_sweep_at: 0.0,
+        reconnect_at: -1.0,
+        reconnect_delay: 1.0,
+    }
+    let rotation: u64 = 0
+    while !WorkerShutdown.requested() {
+        let active = next_sweep(mut wakeup, progressed)
+        progressed = std.BTreeSet.new<str>()
+        for offset in 0..plan.tenants.len() {
+            if WorkerShutdown.requested() { break }
+            let tenant_id = plan.tenants[(rotation + offset) % plan.tenants.len()].clone()
+            if active.contains(tenant_id) && poll_tenant(tenant_id, plan.intervals) { let _ = progressed.insert(tenant_id.clone()) }
+        }
+        rotation = (rotation + 1) % plan.tenants.len()
+    }
+    std.Log.info("worker_loop_stopped")
+    if wakeup.connected { JobListener.close() }
+}

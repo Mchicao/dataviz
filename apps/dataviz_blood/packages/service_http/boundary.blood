@@ -1,0 +1,151 @@
+namespace dv.service_http
+
+priv const CORS_HEADERS: str = "Accept, Accept-Language, Authorization, Content-Language, Content-Type, Idempotency-Key, X-Upload-Link"
+priv const CORS_METHODS: str = "GET, POST, DELETE"
+priv const IMAGE_CACHE: str = "private, max-age=31536000, immutable"
+
+pub struct Settings {
+    priv origins: Vec<str>
+    priv hosts: Vec<str>
+    pub issuer_scoped: bool
+    pub helper_threads: u64 = 0
+}
+
+priv fn explicit(values: Vec<str>) -> Vec<str> { [value.clone() for value in values if !is_blank(value) && value != "*"] }
+
+pub fn Settings.new(allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Settings fails { dv.service_core.ServiceError } {
+    let origins = explicit(allowed_origins)
+    let hosts = explicit(allowed_hosts)
+    if origins.is_empty() {
+        fail dv.service_core.ServiceError.bad_request("At least one explicit CORS origin is required")
+    }
+    let wildcard = false
+    for host in hosts {
+        let inner = if host.starts_with("*.") { host[2..].clone() } else { host.clone() }
+        if inner.contains("*") { wildcard = true }
+    }
+    if hosts.is_empty() || wildcard {
+        fail dv.service_core.ServiceError.bad_request("At least one explicit trusted host is required")
+    }
+    Settings { origins, hosts, issuer_scoped: false }
+}
+
+priv fn public_origin(settings: Settings) -> str {
+    let origin = settings.origins[0]
+    if origin.ends_with("/") { origin[0..origin.len() - 1].clone() } else { origin.clone() }
+}
+
+priv fn is_authority_byte(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | '-' | '.' | ':' | ';' | '=' | '@' | '[' | ']' | '_' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn authority_host(text: str) -> Option<str> {
+    if text.is_empty() || text.contains("@") { return .None }
+    for i in 0..text.len() {
+        if !is_authority_byte(text.byte(i)) { return .None }
+    }
+    if text.byte(0) == '[' {
+        let .Ok(end) = try text.find("]") else { return .None }
+        let rest = text[end + 1..]
+        if rest.contains("[") || rest.contains("]") || rest.count(":") > 1 || text[1..].contains("[") { return .None }
+        return .Some(text[0..end + 1].clone())
+    }
+    if text.contains("[") || text.contains("]") || text.count(":") > 1 { return .None }
+    let end = std.text.find_byte_in(text, 0, text.len(), ':')
+    .Some(text[0..std.num.min(end, text.len())].clone())
+}
+
+priv fn is_trusted(request: Request, hosts: Vec<str>) -> bool {
+    let values = header_values(request.headers, "host")
+    if values.len() > 1 { return false }
+    let raw: Option<str> = if values.is_empty() {
+        if request.authority.is_empty() { .None } else { .Some(request.authority.clone()) }
+    } else {
+        values[0].clone()
+    }
+    let .Some(authority) = raw else { return false }
+    let .Some(name) = authority_host(authority) else { return false }
+    for pattern in hosts {
+        if pattern == name || pattern.starts_with("*") && name.ends_with(pattern[1..]) { return true }
+    }
+    false
+}
+
+priv fn vary(mut headers: Vec<Header>, name: str) {
+    let parts: Vec<str> = []
+    for value in header_values(headers, "vary") {
+        if value is .Some(text) {
+            for part in text.split(",") {
+                let cleaned = std.text.trim(part)
+                if cleaned.eq_ignore_ascii_case(name) { return () }
+                if !cleaned.is_empty() { parts.push(move cleaned) }
+            }
+        }
+    }
+    parts.push(name.clone())
+    set_header(mut headers, "vary", std.text.join(parts, ", "))
+}
+
+priv fn allowed_cors_headers(value: Option<str>) -> bool {
+    let .Some(text) = value else { return false }
+    let allowed = CORS_HEADERS.split(", ")
+    for wanted in text.split(",") {
+        let name = std.text.trim(wanted)
+        if !allowed.any({ known => known.eq_ignore_ascii_case(name) }) { return false }
+    }
+    true
+}
+
+priv fn preflight(headers: Vec<Header>, trusted_origin: bool) -> Response {
+    let failures: Vec<str> = []
+    if !trusted_origin { failures.push("origin") }
+    if !CORS_METHODS.split(", ").contains(header_value(headers, "access-control-request-method")) { failures.push("method") }
+    for value in header_values(headers, "access-control-request-headers") {
+        if !allowed_cors_headers(value) {
+            failures.push("headers")
+            break
+        }
+    }
+    let response = if failures.is_empty() {
+        plain(200, "OK")
+    } else {
+        plain(400, "Disallowed CORS ${std.text.join(failures, ", ")}")
+    }
+    set_header(mut response.headers, "access-control-allow-methods", CORS_METHODS)
+    set_header(mut response.headers, "access-control-allow-headers", CORS_HEADERS)
+    set_header(mut response.headers, "access-control-max-age", "600")
+    vary(mut response.headers, "Origin")
+    response
+}
+
+priv fn trusted_origin(request: Request, origins: Vec<str>) -> Option<str> {
+    let values = header_values(request.headers, "origin")
+    if values.is_empty() { return .None }
+    let .Some(origin) = values[0] else { return .None }
+    if origins.contains(origin) { .Some(origin.clone()) } else { .None }
+}
+
+priv fn metric_method(method: str) -> str {
+    match method {
+        "GET" | "POST" | "HEAD" | "PATCH" | "PUT" | "DELETE" | "OPTIONS" => method.clone(),
+        _ => "OTHER",
+    }
+}
+
+priv fn protect(mut response: Response, path: str, origin: Option<str>, request_id: str) {
+    remove_header(mut response.headers, "access-control-allow-credentials")
+    remove_header(mut response.headers, "access-control-allow-origin")
+    if origin is .Some(allowed) {
+        set_header(mut response.headers, "access-control-allow-origin", allowed)
+        vary(mut response.headers, "Origin")
+    }
+    if path.starts_with("/api/") {
+        set_header(mut response.headers, "cache-control", if response.immutable { IMAGE_CACHE } else { "private, no-store" })
+        vary(mut response.headers, "Authorization")
+    }
+    set_header(mut response.headers, "x-request-id", request_id)
+}

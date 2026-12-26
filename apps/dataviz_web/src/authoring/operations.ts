@@ -12,8 +12,8 @@ import type {
   TargetKind,
 } from './types';
 
-export const VALID_OP_KINDS: readonly OpKind[] = ['add', 'update', 'remove'];
-export const VALID_TARGET_KINDS: readonly TargetKind[] = [
+const VALID_OP_KINDS: readonly OpKind[] = ['add', 'update', 'remove'];
+const VALID_TARGET_KINDS: readonly TargetKind[] = [
   'entity',
   'metric',
   'parameter',
@@ -22,7 +22,7 @@ export const VALID_TARGET_KINDS: readonly TargetKind[] = [
   'rls_intent',
 ];
 
-export function validateOperation(op: Operation): void {
+function validateOperation(op: Operation): void {
   if (!VALID_OP_KINDS.includes(op.kind)) {
     throw new Error(`Invalid op kind: ${String(op.kind)}`);
   }
@@ -67,7 +67,6 @@ export const removeMetric = (name: string): Operation => makeOp('remove', 'metri
 export const addFilter = (filter: Filter): Operation => makeOp('add', 'filter', filter.name, filter);
 export const updateFilter = (filter: Filter): Operation => makeOp('update', 'filter', filter.name, filter);
 export const removeFilter = (name: string): Operation => makeOp('remove', 'filter', name);
-export const addParameter = (parameter: Parameter): Operation => makeOp('add', 'parameter', parameter.name, parameter);
 export const removeParameter = (name: string): Operation => makeOp('remove', 'parameter', name);
 export const removeRelationship = (name: string): Operation => makeOp('remove', 'relationship', name);
 export const removeRLSIntent = (name: string): Operation => makeOp('remove', 'rls_intent', name);
@@ -155,6 +154,7 @@ export function materialize(model: SemanticModel, ops: Operation[]): SemanticMod
         assertOpaqueScope(field.expression, `field "${entity.name}.${field.name}"`);
         validateExpression(field.expression, {
           fieldsByEntity,
+          homeEntity: entity.name,
           metricSet,
           owner: `field "${entity.name}.${field.name}"`,
           parameterSet,
@@ -166,6 +166,7 @@ export function materialize(model: SemanticModel, ops: Operation[]): SemanticMod
     assertOpaqueScope(metric.expression, `metric "${metric.name}"`, true);
     validateExpression(metric.expression, {
       fieldsByEntity,
+      homeEntity: metric.entity,
       metricSet,
       owner: `metric "${metric.name}"`,
       ownerMetric: metric.name,
@@ -199,6 +200,7 @@ export function materialize(model: SemanticModel, ops: Operation[]): SemanticMod
     assertOpaqueScope(rls.expression, `rls_intent "${rls.name}"`);
     validateExpression(rls.expression, {
       fieldsByEntity,
+      homeEntity: rls.entity,
       metricSet,
       owner: `rls_intent "${rls.name}"`,
       parameterSet,
@@ -241,6 +243,7 @@ function assertOpaqueScope(expression: Expression, owner: string, allowMetricRoo
 
 interface ExpressionContext {
   fieldsByEntity: Map<string, Set<string>>;
+  homeEntity?: string;
   metricSet: Set<string>;
   parameterSet: Set<string>;
   owner: string;
@@ -276,6 +279,7 @@ function assertFieldReference(expression: Expression, context: ExpressionContext
     }
     return;
   }
+  if (context.homeEntity && context.fieldsByEntity.get(context.homeEntity)?.has(name)) {return;}
   const matches = [...context.fieldsByEntity.values()].filter((fields) => fields.has(name));
   if (matches.length !== 1) {
     const reason = matches.length === 0 ? 'unknown' : 'ambiguous';

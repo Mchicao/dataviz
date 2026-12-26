@@ -1,0 +1,102 @@
+namespace dv.service_migration
+
+@derive(Copy, Eq)
+pub struct JsonStyle {
+    pub ensure_ascii: bool
+    pub compact: bool
+}
+
+pub const CONTRACT_JSON: JsonStyle = JsonStyle { ensure_ascii: false, compact: false }
+pub const ASCII_JSON: JsonStyle = JsonStyle { ensure_ascii: true, compact: false }
+pub const CANONICAL_JSON: JsonStyle = JsonStyle { ensure_ascii: false, compact: true }
+
+pub fn sorted_json(value: std.json.Value, style: JsonStyle) -> str fails { dv.service_core.ServiceError } {
+    let out = ""
+    write_value(value, style, mut out)?
+    out
+}
+
+priv fn write_value(value: std.json.Value, style: JsonStyle, mut out: str) fails { dv.service_core.ServiceError } {
+    let separator = if style.compact { "," } else { ", " }
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => out.push(artifact_number(number.text)?),
+        .Str { value: content } => write_string(content, style.ensure_ascii, mut out),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(separator) }
+                write_value(items.get(i), style, mut out)?
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let order = std.BTreeMap.new<str, u64>()
+            for i in 0..keys.len() { order.insert(keys.get(i).clone(), i) }
+            let first = true
+            out.push("{")
+            for key in order.keys_cloned() {
+                if !first { out.push(separator) }
+                first = false
+                write_string(key, style.ensure_ascii, mut out)
+                out.push(if style.compact { ":" } else { ": " })
+                write_value(values.get(order.get_cloned(key) ?? 0), style, mut out)?
+            }
+            out.push("}")
+        }
+    }
+}
+
+priv fn artifact_number(text: str) -> str fails { dv.service_core.ServiceError } {
+    if text.contains(".") || text.contains("e") || text.contains("E") {
+        if dv.pycompat.parse_float(text) is .Some(value) && std.f64.is_finite(value) { return dv.pycompat.float_repr(value) }
+        fail dv.service_core.ServiceError.internal("artifact number is not finite")
+    }
+    if text == "-0" { "0" } else { text.clone() }
+}
+
+priv fn push_unit(mut out: str, unit: u32) {
+    out.push("\\u")
+    for shift in [12u32, 8, 4, 0] { out.push_byte("0123456789abcdef".byte(((unit >> shift) & 15).to_u64()) & 127) }
+}
+
+priv fn write_string(text: str, ensure_ascii: bool, mut out: str) {
+    out.push("\"")
+    for c in text.chars() {
+        match c {
+            34 => out.push("\\\""),
+            92 => out.push("\\\\"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            9 => out.push("\\t"),
+            8 => out.push("\\b"),
+            12 => out.push("\\f"),
+            _ => {
+                if c >= 32 && c <= 126 || !ensure_ascii && c >= 32 {
+                    out.push_scalar(c)
+                } else if c > 0xffff {
+                    push_unit(mut out, 0xd800 + ((c - 0x10000) >> 10))
+                    push_unit(mut out, 0xdc00 + ((c - 0x10000) & 0x3ff))
+                } else {
+                    push_unit(mut out, c)
+                }
+            }
+        }
+    }
+    out.push("\"")
+}
+
+test "artifact text matches Python json.dumps" {
+    let value = parse_json(r#"{"b":[1,1.0,1e16,-0.0,-0,0.1],"a":"é\u0001\u007f😀\"\\\n","é":null,"Z":true}"#)?
+    assert sorted_json(value, ASCII_JSON)? == r#"{"Z": true, "a": "\u00e9\u0001\u007f\ud83d\ude00\"\\\n", "b": [1, 1.0, 1e+16, -0.0, 0, 0.1], "\u00e9": null}"#
+    assert sorted_json(value, CONTRACT_JSON)? == "{\"Z\": true, \"a\": \"é\\u0001\u{7f}😀\\\"\\\\\\n\", \"b\": [1, 1.0, 1e+16, -0.0, 0, 0.1], \"é\": null}"
+    assert sorted_json(parse_json(r#"{"b":1,"a":[1,2]}"#)?, CANONICAL_JSON)? == r#"{"a":[1,2],"b":1}"#
+}
+
+test "text representation matches Python repr" {
+    assert dv.pycompat.repr("Sales") == "'Sales'"
+    assert dv.pycompat.repr("it's") == "\"it's\""
+    assert dv.pycompat.repr("it's \"x\"") == "'it\\'s \"x\"'"
+    assert dv.pycompat.repr("a\n\u{1}\u{200b}\\é") == "'a\\n\\x01\\u200b\\\\é'"
+}

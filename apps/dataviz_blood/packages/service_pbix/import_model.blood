@@ -1,0 +1,132 @@
+namespace dv.service_pbix
+
+priv fn whole_day_column(column: std.json.Value, days: std.BTreeSet<str>) -> std.json.Value {
+    if text_field(column, "dataType") != .Some("dateTime") { return column.clone() }
+    let .Some(name) = text_field(column, "name") else { return column.clone() }
+    if days.contains(name) { with_entry(column, "snapshotWholeDays", .Bool { value: true }) } else { column.clone() }
+}
+
+priv fn mark_whole_days(table: std.json.Value, datasets: std.BTreeMap<str, MaterializedDataset>) -> std.json.Value {
+    let .Some(dataset) = datasets.get_view(text_field(table, "name") ?? "") else { return table.clone() }
+    let .Some(columns) = list_field(table, "columns") else { return table.clone() }
+    with_member(table, "columns", json_list(columns, |column| whole_day_column(column, dataset.whole_day_columns)))
+}
+
+priv fn collect_invalid_measures(table: std.json.Value, mut summary: Vec<InvalidMeasureSummary>) {
+    let owner = text_field(table, "name") ?? ""
+    for measure in list_field(table, "measures") ?? [] {
+        let .Some(name) = text_field(measure, "name") else { continue }
+        let .Some(reason) = text_field(measure, "invalidReason") else { continue }
+        summary.push(InvalidMeasureSummary { table: owner.clone(), name, reason })
+    }
+}
+
+priv fn invalid_measure_json(item: InvalidMeasureSummary) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "table", item.table)
+    put_text(mut out, "name", item.name)
+    put_text(mut out, "reason", item.reason)
+    out.finish()
+}
+
+priv fn collect_omitted_columns(table: std.json.Value, mut summary: Vec<std.json.Value>) {
+    for column in list_field(table, "omittedColumns") ?? [] {
+        let .Some(name) = text_field(column, "name") else { continue }
+        let .Some(data_type) = text_field(column, "dataType") else { continue }
+        let out = std.json.object()
+        put_text(mut out, "table", text_field(table, "name") ?? "")
+        put_text(mut out, "name", name)
+        put_text(mut out, "data_type", data_type)
+        summary.push(out.finish())
+    }
+}
+
+priv fn without_member(value: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        if keys.get(i) != name { put(mut out, keys.get(i), values.get(i).clone()) }
+    }
+    out.finish()
+}
+
+priv fn combined_scan(layout: CredentialScanReport, model: CredentialScanReport) -> CredentialScanReport {
+    let findings: Vec<CredentialFinding> = []
+    let seen = std.BTreeSet.new<((str, str, str), (u64, str))>()
+    for report in [layout.clone(), model.clone()] {
+        for finding in report.findings {
+            let line = if finding.line is .Some(at) { std.u64.saturating_add(at, 1) } else { 0 }
+            let key = ((finding.kind.clone(), finding.severity.clone(), finding.source.clone()), (line, finding.message.clone()))
+            if seen.insert(key) { findings.push(finding.clone()) }
+        }
+    }
+    CredentialScanReport {
+        findings, scanned_files: std.u64.saturating_add(layout.scanned_files, 1),
+        redactions: std.u64.saturating_add(layout.redactions, model.redactions), skipped_files: std.u64.saturating_sub(layout.skipped_files, 1),
+    }
+}
+
+priv fn note_visual_calculations(mut metadata: std.json.Value, names: Vec<str>) {
+    if !names.is_empty() { metadata = with_entry(metadata, "visual_calculations", json_list(names, |name| std.json.Value.Str { value: name.clone() })) }
+}
+
+priv fn attach_model(stem: str, mut report: ImportedReport, decoded: PbixModelOutput) fails { PbixModelError } {
+    let verified = verify_model_scan(decoded.model, decoded.hydration.model_scan)?
+    let model = without_member(verified.value, "calculationGroups")
+    if verified.value.get_view("calculationGroups") is .Some(groups) {
+        report.ast.metadata = with_entry(report.ast.metadata, "calculation_groups", groups.to_owned())
+    }
+    let summary: Vec<InvalidMeasureSummary> = []
+    let omitted: Vec<std.json.Value> = []
+    if list_field(model, "tables") is .Some(tables) {
+        for table in tables {
+            collect_invalid_measures(table, mut summary)
+            collect_omitted_columns(table, mut omitted)
+        }
+        model = with_member(model, "tables", json_list(tables, |table| mark_whole_days(without_member(table, "omittedColumns"), decoded.hydration.datasets)))
+    }
+    let node = build_tom_model_node(stem, model)?
+    note_visual_calculations(mut report.ast.metadata, bind_embedded_report(mut report.ast.root, .Some(node.clone())))
+    report.ast.root.children.push(node)
+    report.ast.root.attributes = with_entry(report.ast.root.attributes, "mode", .Str { value: "vertipaq" })
+    report.ast.metadata = with_entry(report.ast.metadata, "mode", .Str { value: "vertipaq" })
+    if !summary.is_empty() { report.ast.metadata = with_entry(report.ast.metadata, "invalid_measures", json_list(summary, invalid_measure_json)) }
+    if !omitted.is_empty() { report.ast.metadata = with_entry(report.ast.metadata, "omitted_columns", json_list(omitted, |item| item.clone())) }
+    report.scan = combined_scan(report.scan, verified.report)
+}
+
+pub fn import_pbix_with_security_sync(path: str, options: PbixImportOptions, staging_dir: Option<str>) -> PbixImportOutput
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let info = std.sys.Fs.stat(path) catch { _ => fail invalid_path() }
+    if !(info.kind is .File) || !is_pbix_path(path) { fail invalid_path() }
+    let data = load_archive(path)?
+    let report = import_layout_bytes(path, data.view_of(), options, true)?
+    if !(report.ast.metadata.get_view("data_model_member_present") is .Some(.Bool { value: true })) {
+        note_visual_calculations(mut report.ast.metadata, bind_embedded_report(mut report.ast.root, .None))
+        return PbixImportOutput { ast: report.ast, scan: report.scan, hydration: PbixModelHydration.empty() }
+    }
+    let decoded = decode_pbix_model(data.view_of(), options.limits, staging_dir)?
+    attach_model(path_stem(path), mut report, decoded) catch {
+        problem => {
+            decoded.hydration.release()
+            fail problem
+        }
+    }
+    PbixImportOutput { ast: report.ast, scan: report.scan, hydration: decoded.hydration }
+}
+
+priv fn log_invalid_measures(metadata: std.json.Value) needs { std.Log } {
+    let .Some(measures) = list_field(metadata, "invalid_measures") else { return }
+    let reasons = std.BTreeSet.new<str>()
+    for measure in measures {
+        if text_field(measure, "reason") is .Some(reason) { reasons.insert(reason) }
+    }
+    std.Log.info("pbix_model_invalid_measures", [.Uint("count", measures.len()), .Str("reasons", std.text.join(reasons.to_vec_cloned(), ","))])
+}
+
+pub fn import_pbix_with_security(path: str, options: PbixImportOptions, staging_dir: Option<str>) -> PbixImportOutput
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.Log, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let imported = import_pbix_with_security_sync(path, options, staging_dir) catch { problem => fail problem.to_service_error() }
+    log_invalid_measures(imported.ast.metadata)
+    imported
+}

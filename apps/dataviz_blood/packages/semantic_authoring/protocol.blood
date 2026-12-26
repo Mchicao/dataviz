@@ -1,0 +1,330 @@
+namespace dv.semantic_authoring
+
+pub const PROTOCOL: str = "dataviz.semantic_authoring.v1"
+
+pub struct BatchRequest {
+    pub semantic: SemanticModel
+    pub presentation: Option<std.json.Value>
+    pub interaction: Option<std.json.Value>
+    pub semantic_ops: Vec<Operation>
+    pub presentation_ops: Vec<PresentationOperation>
+    pub interaction_ops: Vec<InteractionOperation>
+}
+
+pub struct Batch {
+    pub semantic: SemanticModel
+    pub presentation: Option<std.json.Value>
+    pub interaction: Option<std.json.Value>
+    pub checked: Option<std.json.Value>
+}
+
+priv fn bad_request(message: str) -> EngineError { EngineError.invalid("invalid_request", message) }
+
+priv fn prescan(bytes: [u8], budget: Budget) fails { EngineError } {
+    if bytes.len() > budget.max_input_bytes {
+        fail EngineError.bounds("input_bytes", "request exceeds the input byte budget")
+    }
+    let depth: u64 = 0
+    let nodes: u64 = 1
+    let in_string = false
+    let escaped = false
+    for byte in bytes {
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if byte == '"' {
+            in_string = true
+            nodes += 1
+        } else if byte == '{' || byte == '[' {
+            depth += 1
+            nodes += 1
+            if depth > budget.max_depth { fail EngineError.bounds("depth", "request exceeds the nesting depth budget") }
+        } else if byte == '}' || byte == ']' {
+            if depth > 0 { depth -= 1 }
+        } else if byte == ',' {
+            nodes += 1
+        }
+        if nodes > budget.max_nodes { fail EngineError.bounds("nodes", "request exceeds the node budget") }
+    }
+}
+
+priv fn canonical_number(content: str) -> str {
+    let lowered = std.text.replace(content, "E", "e")
+    let position = lowered.find("e") catch { NotFound { .. } => return lowered }
+    let sign = lowered.byte(position + 1)
+    if sign == '+' || sign == '-' { return lowered }
+    "${lowered[0..position]}e+${lowered[position + 1..]}"
+}
+
+priv fn canonical(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Number { value: number } => .Number { value: std.json.Number { text: canonical_number(number.text) } },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(canonical(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                out_keys.push(keys.get(i).clone())
+                out_values.push(canonical(values.get(i)))
+            }
+            .Object { keys: out_keys, values: out_values }
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+pub fn parse_json(bytes: [u8], budget: Budget) -> std.json.Value fails { EngineError } {
+    prescan(bytes, budget)?
+    let bound = bytes.len() + 1
+    let limits = dv.json.Limits { max_depth: std.json.MAX_VALUE_DEPTH, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    try { canonical(dv.json.parse_with(bytes, limits, policy)?) } catch {
+        dv.json.ParseError { .. } => fail EngineError.invalid("invalid_json", "request is not valid JSON"),
+    }
+}
+
+priv fn required_value(object: std.json.Value, key: str) -> view std.json.Value from object fails { EngineError } {
+    let .Some(found) = object.get_view(key) else { fail bad_request("request $key is required") }
+    found
+}
+
+priv fn required_text(object: std.json.Value, key: str) -> str fails { EngineError } {
+    required_value(object, key)?.as_str() ?? fail bad_request("request $key must be a string")
+}
+
+priv fn required_model(object: std.json.Value, key: str) -> SemanticModel fails { EngineError } {
+    let raw = required_value(object, key)?
+    SemanticModel.parse(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_model", message) }
+}
+
+priv fn operation_count(object: std.json.Value, key: str) -> u64 fails { EngineError } {
+    if object.get_view(key) is .Some(.List { items }) { return items.len() }
+    fail bad_request("request $key must be a list")
+}
+
+priv fn parsed_operations<T, E>(
+    object: std.json.Value,
+    key: str,
+    budget: Budget,
+    parse: (std.json.Value) -> T fails E,
+) -> Vec<T> fails { EngineError, E } {
+    check_operation_count(operation_count(object, key)?, budget)?
+    let out: Vec<T> = []
+    for raw in entries(object, key, []) {
+        out.push(parse(raw)?)
+    }
+    out
+}
+
+priv fn semantic_operations(object: std.json.Value, key: str, budget: Budget) -> Vec<Operation> fails { EngineError } {
+    parsed_operations<Operation, EngineError>(object, key, budget, { raw =>
+        Operation.parse(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_operation", message) }
+    })?
+}
+
+priv fn presentation_operations(object: std.json.Value, key: str, budget: Budget) -> Vec<PresentationOperation> fails { EngineError } {
+    parsed_operations<PresentationOperation, EngineError>(object, key, budget, { raw =>
+        PresentationOperation.parse(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_operation", message) }
+    })?
+}
+
+priv fn interaction_operations(object: std.json.Value, key: str, budget: Budget) -> Vec<InteractionOperation> fails { EngineError } {
+    parsed_operations<InteractionOperation, EngineError>(object, key, budget, { raw =>
+        InteractionOperation.parse(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_operation", message) }
+    })?
+}
+
+priv fn presentation_document(object: std.json.Value) -> Option<std.json.Value> fails { EngineError } {
+    let raw = required_value(object, "presentation")?
+    if raw.is_null() { return .None }
+    .Some(parse_presentation(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_presentation", message) })
+}
+
+priv fn interaction_document(object: std.json.Value) -> Option<std.json.Value> fails { EngineError } {
+    let raw = required_value(object, "interaction")?
+    if raw.is_null() { return .None }
+    .Some(parse_interaction(raw) catch { Invalid { message } => fail EngineError.invalid("invalid_interaction", message) })
+}
+
+priv fn request_keys(operation: str) -> Vec<str> fails { EngineError } {
+    let keys: Vec<str> = match operation {
+        "materialize" | "preview" => ["model", "ops"],
+        "diff" => ["before", "after"],
+        "materialize_presentation" => ["presentation", "ops"],
+        "materialize_interactions" => ["interaction", "ops"],
+        "coherence" => ["semantic", "presentation", "interaction"],
+        "estimate_custom_visual" => [
+            "spec", "page_id", "visual_id", "operation_kind", "render_unit_budget", "query_cell_budget",
+        ],
+        "estimate_presentation_operations" => ["ops", "render_unit_budget", "query_cell_budget"],
+        "materialize_batch" => [
+            "semantic", "presentation", "interaction", "semantic_ops", "presentation_ops", "interaction_ops",
+        ],
+        _ => fail bad_request("request operation is not supported"),
+    }
+    keys.append_move(["protocol", "operation"])
+    keys
+}
+
+priv fn changes_value(changes: Vec<Change>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for change in changes {
+        let entry = Record.new()
+        entry.put("target", string(change.target.label()))
+        entry.put("name", string(change.name))
+        entry.put("kind", string(change.kind.label()))
+        out.push(entry.finish())
+    }
+    list_value(out)
+}
+
+pub fn materialize_batch(request: BatchRequest, budget: Budget) -> Batch fails { EngineError } {
+    check_operation_count(
+        request.semantic_ops.len() + request.presentation_ops.len() + request.interaction_ops.len(), budget,
+    )?
+    let semantic = materialize(request.semantic, request.semantic_ops, budget)?
+    let presentation = request.presentation.clone()
+    if !request.presentation_ops.is_empty() {
+        let .Some(document) = request.presentation else {
+            fail EngineError.rejected("missing_document", "presentation_ops require a PresentationIR on the document head")
+        }
+        presentation = .Some(materialize_presentation(document, request.presentation_ops, budget)?)
+    }
+    let interaction = request.interaction.clone()
+    if !request.interaction_ops.is_empty() {
+        let .Some(document) = request.interaction else {
+            fail EngineError.rejected("missing_document", "interaction_ops require an InteractionIR on the document head")
+        }
+        interaction = .Some(materialize_interactions(document, request.interaction_ops, budget)?)
+    }
+    let checked: Option<std.json.Value> = .None
+    if presentation.is_some() || interaction.is_some() {
+        checked = .Some(validate_coherence(semantic, presentation, interaction)?)
+    }
+    Batch { semantic, presentation, interaction, checked }
+}
+
+priv fn answer_batch(object: std.json.Value, budget: Budget, mut response: Record) fails { EngineError } {
+    let total = operation_count(object, "semantic_ops")?
+    total += operation_count(object, "presentation_ops")?
+    total += operation_count(object, "interaction_ops")?
+    check_operation_count(total, budget)?
+    let semantic_ops = semantic_operations(object, "semantic_ops", budget)?
+    let presentation_ops = presentation_operations(object, "presentation_ops", budget)?
+    let interaction_ops = interaction_operations(object, "interaction_ops", budget)?
+    let semantic = required_model(object, "semantic")?
+    let presentation = presentation_document(object)?
+    let interaction = interaction_document(object)?
+    let batch = materialize_batch(
+        BatchRequest { semantic, presentation, interaction, semantic_ops, presentation_ops, interaction_ops }, budget,
+    )?
+    response.put("semantic", batch.semantic.to_value())
+    response.put("presentation", batch.presentation.unwrap_or(.Null))
+    response.put("interaction", batch.interaction.unwrap_or(.Null))
+    response.put("checked", batch.checked.unwrap_or(.Null))
+}
+
+priv fn answer(operation: str, object: std.json.Value, budget: Budget, mut response: Record) fails { EngineError } {
+    match operation {
+        "diff" => {
+            let before = required_model(object, "before")?
+            let after = required_model(object, "after")?
+            response.put("changes", changes_value(diff(before, after)))
+        }
+        "materialize_presentation" => {
+            let operations = presentation_operations(object, "ops", budget)?
+            let .Some(document) = presentation_document(object)? else { fail bad_request("request presentation is required") }
+            response.put("presentation", materialize_presentation(document, operations, budget)?)
+        }
+        "materialize_interactions" => {
+            let operations = interaction_operations(object, "ops", budget)?
+            let .Some(document) = interaction_document(object)? else { fail bad_request("request interaction is required") }
+            response.put("interaction", materialize_interactions(document, operations, budget)?)
+        }
+        "coherence" => {
+            let semantic = required_model(object, "semantic")?
+            let presentation = presentation_document(object)?
+            let interaction = interaction_document(object)?
+            response.put("checked", validate_coherence(semantic, presentation, interaction)?)
+        }
+        "estimate_custom_visual" => {
+            let spec = required_value(object, "spec")?
+            let page_id = required_text(object, "page_id")?
+            let visual_id = required_text(object, "visual_id")?
+            let kind = required_text(object, "operation_kind")?
+            let budgets = parse_budgets(object)?
+            cost_preflight_value(spec, budget)?
+            response.put("estimate", estimate_custom_visual(spec, page_id, visual_id, kind, budgets)?)
+        }
+        "estimate_presentation_operations" => {
+            let operations = presentation_operations(object, "ops", budget)?
+            let budgets = parse_budgets(object)?
+            cost_preflight_operations(operations, budget)?
+            response.put("report", estimate_presentation_operations(operations, budgets)?)
+        }
+        "materialize_batch" => answer_batch(object, budget, mut response)?,
+        _ => {
+            let operations = semantic_operations(object, "ops", budget)?
+            let model = required_model(object, "model")?
+            let after = materialize(model, operations, budget)?
+            response.put("model", after.to_value())
+            if operation == "preview" { response.put("changes", changes_value(diff(model, after))) }
+        }
+    }
+}
+
+priv fn execute(bytes: [u8], budget: Budget) -> std.json.Value fails { EngineError } {
+    let request = parse_json(bytes, budget)?
+    if !request.is_object() { fail bad_request("request must be an object") }
+    if text(request, "protocol") != PROTOCOL {
+        fail EngineError.invalid("invalid_protocol", "request protocol is not supported")
+    }
+    let operation = member(request, "operation").as_str() ?? ""
+    let allowed = request_keys(operation)?
+    check_keys(request, allowed, "request") catch { Invalid { message } => fail bad_request(message) }
+    let response = Record.new()
+    response.put("protocol", string(PROTOCOL))
+    response.put("status", string("ok"))
+    answer(operation, request, budget, mut response)?
+    response.finish()
+}
+
+priv fn encoded(value: std.json.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(value.encode())
+    out
+}
+
+pub fn error_response(error: EngineError) -> std.bytes.Bytes {
+    let out = Record.new()
+    out.put("protocol", string(PROTOCOL))
+    out.put("status", string(error.status))
+    out.put("code", string(error.code))
+    out.put("message", string(error.message))
+    encoded(out.finish())
+}
+
+pub fn handle_request(bytes: [u8], budget: Budget) -> std.bytes.Bytes {
+    try {
+        let out = encoded(execute(bytes, budget)?)
+        if out.len() > budget.max_output_bytes {
+            fail EngineError.bounds("output_bytes", "response exceeds the output byte budget")
+        }
+        out
+    } catch { error => error_response(error) }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { handle_request(input, DEFAULT_BUDGET) }

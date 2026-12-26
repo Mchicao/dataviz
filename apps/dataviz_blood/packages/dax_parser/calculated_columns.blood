@@ -1,0 +1,139 @@
+namespace dv.dax_parser.calculated_columns
+
+pub const INPUT_BYTES: u64 = 16777216
+pub const OUTPUT_BYTES: u64 = 16777216
+priv const ROWS: u64 = 1048576
+priv const COLUMNS: u64 = 1024
+priv const CALCULATED: u64 = 256
+priv const WORK: u64 = 134217728
+priv const POLL_ROWS: u64 = 1024
+priv const DEADLINE_NANOS: u64 = 10000000000
+
+priv fn today_of(request: dv.dax_parser.tables.Request) -> Option<dv.dax_parser.dates.Moment> fails { dv.dax_parser.format_pattern.Unsupported } {
+    let .Some(text) = request.today else { return .None }
+    if text.len() != 10 { fail refused() }
+    let .Some(found) = moment(text) else { fail refused() }
+    .Some(found)
+}
+
+priv fn is_satisfied(formula: Formula, inputs: u64, ready: Vec<bool>) -> bool {
+    for reference in formula.references {
+        if reference >= inputs && !ready[reference - inputs] { return false }
+    }
+    true
+}
+
+priv fn dependency_order(formulas: Vec<Formula>, inputs: u64) -> Vec<u64> fails { dv.dax_parser.format_pattern.Unsupported } {
+    let order: Vec<u64> = []
+    let ready: Vec<bool> = [false for _ in 0..formulas.len()]
+    while order.len() < formulas.len() {
+        let before = order.len()
+        for index in 0..formulas.len() {
+            if !ready[index] && is_satisfied(formulas[index], inputs, ready) {
+                ready[index] = true
+                order.push(index)
+            }
+        }
+        if order.len() == before { fail refused() }
+    }
+    order
+}
+
+priv fn input_column(rows: Vec<Vec<std.json.Value>>, index: u64) -> Vec<Scalar> fails { dv.dax_parser.format_pattern.Unsupported } {
+    let values: Vec<Scalar> = []
+    for row in rows { values.push(from_json(row[index])?) }
+    load(move values)?
+}
+
+priv fn has_valid_shape(request: dv.dax_parser.tables.Request) -> bool {
+    let inputs = request.columns.len()
+    if request.table.is_empty() || inputs > COLUMNS || request.rows.len() > ROWS || request.calculated.len() > CALCULATED {
+        return false
+    }
+    for row in request.rows { if row.len() != inputs { return false } }
+    true
+}
+
+priv fn read_formulas(request: dv.dax_parser.tables.Request) -> Vec<Formula> fails { dv.dax_parser.format_pattern.Unsupported } {
+    let names = request.columns.clone()
+    for column in request.calculated { names.push(column.name.clone()) }
+    let catalog = new_catalog(request.table, names, today_of(request)?)?
+    let formulas: Vec<Formula> = []
+    for column in request.calculated { formulas.push(parse_formula(column.expression, catalog)?) }
+    let cost: u64 = 0
+    for formula in formulas { cost += formula.cost }
+    if !request.rows.is_empty() && cost > WORK / request.rows.len() { fail refused() }
+    formulas
+}
+
+priv fn is_referenced(formulas: Vec<Formula>, index: u64) -> bool {
+    for formula in formulas { if references_column(formula.references, index) { return true } }
+    false
+}
+
+priv fn compute_columns(request: dv.dax_parser.tables.Request, expires: u64) -> Vec<Vec<Scalar>> fails { dv.dax_parser.format_pattern.Unsupported } {
+    if !has_valid_shape(request) { fail refused() }
+    let inputs = request.columns.len()
+    let formulas = read_formulas(request)?
+    let order = dependency_order(formulas, inputs)?
+    let columns: Vec<Vec<Scalar>> = []
+    for index in 0..inputs {
+        let values: Vec<Scalar> = if is_referenced(formulas, index) { input_column(request.rows, index)? } else { [] }
+        columns.push(values)
+    }
+    for formula in formulas {
+        let empty: Vec<Scalar> = []
+        columns.push(empty)
+    }
+    let text_bytes: u64 = 0
+    for index in order {
+        let values: Vec<Scalar> = []
+        for row in 0..request.rows.len() {
+            if row % POLL_ROWS == 0 && std.perf.now_ns() >= expires { fail refused() }
+            let value = evaluate(formulas[index].expression, columns, row)?
+            if value is .Text { value: text } {
+                text_bytes += text.len()
+                if text_bytes > OUTPUT_BYTES { fail refused() }
+            }
+            values.push(value)
+        }
+        columns[inputs + index] = unify(move values)?
+    }
+    columns
+}
+
+priv fn compute(request: dv.dax_parser.tables.Request, expires: u64) -> dv.dax_parser.tables.Response fails { dv.dax_parser.format_pattern.Unsupported } {
+    let columns = compute_columns(request, expires)?
+    let rows: Vec<Vec<std.json.Value>> = []
+    for row in 0..request.rows.len() {
+        let cells: Vec<std.json.Value> = []
+        for index in request.columns.len()..columns.len() { cells.push(to_json(columns[index][row])?) }
+        rows.push(cells)
+    }
+    dv.dax_parser.tables.Response { columns: [column.name.clone() for column in request.calculated], rows }
+}
+
+pub fn compute_typed(request: dv.dax_parser.tables.Request) -> Option<dv.dax_parser.tables.Response> {
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request, std.perf.now_ns() + DEADLINE_NANOS)
+    response
+}
+
+pub fn compute_typed_with_deadline(request: dv.dax_parser.tables.Request, deadline: u64) -> Option<dv.dax_parser.tables.Response> {
+    let now = std.perf.now_ns()
+    if deadline < now { return .None }
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request, std.num.min<u64>(deadline, now + DEADLINE_NANOS))
+    response
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let expires = std.perf.now_ns() + DEADLINE_NANOS
+    if input.len() > INPUT_BYTES { return dv.dax_parser.tables.unsupported() }
+    let response = try {
+        let request = dv.dax_parser.tables.request(dv.dax_parser.serde.parse(input)?)?
+        compute(request, expires)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return dv.dax_parser.tables.unsupported(),
+        dv.dax_parser.format_pattern.Unsupported { .. } => return dv.dax_parser.tables.unsupported(),
+    }
+    dv.dax_parser.tables.encoded(response, OUTPUT_BYTES)
+}

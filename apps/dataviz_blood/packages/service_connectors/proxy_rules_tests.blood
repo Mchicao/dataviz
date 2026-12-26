@@ -1,0 +1,65 @@
+namespace dv.service_connectors
+
+priv fn rules_from(values: Vec<(str, str)>) -> ProxyRules {
+    ProxyRules.from_lookup(|name: str| -> Option<str> {
+        for (key, value) in values { if key == name { return .Some(value.clone()) } }
+        .None
+    })
+}
+
+priv fn routed(values: Vec<(str, str)>, secure: bool, host: str) -> str {
+    let .Some(proxy) = rules_from(values).route(secure, host) else { return "direct" }
+    "${proxy.scheme} ${authority_of(proxy.host, proxy.port)} ${proxy.authorization}".trim().clone()
+}
+
+test "each scheme has its own proxy and falls back to the shared one" {
+    assert routed([], true, "api.z.ai") == "direct"
+    assert routed([("HTTP_PROXY", "http://plain.test:1")], true, "api.z.ai") == "direct"
+    assert routed([("HTTP_PROXY", "http://plain.test:1")], false, "api.z.ai") == "http plain.test:1"
+    let mixed: Vec<(str, str)> = [("ALL_PROXY", "shared.test:3128"), ("https_proxy", "http://secure.test")]
+    assert routed(mixed, true, "api.z.ai") == "http secure.test:80"
+    assert routed(mixed, false, "api.z.ai") == "http shared.test:3128"
+    assert routed([("all_proxy", "http://shared.test:3128/path")], true, "api.z.ai") == "http shared.test:3128"
+    assert routed([("HTTPS_PROXY", "http://upper.test:1"), ("https_proxy", "http://lower.test:2")], true, "api.z.ai") == "http upper.test:1"
+    assert routed([("HTTPS_PROXY", ""), ("https_proxy", "http://lower.test:2")], true, "api.z.ai") == "direct"
+    assert routed([("HTTPS_PROXY", "http://upper.test:1"), ("REQUEST_METHOD", "GET")], true, "api.z.ai") == "direct"
+}
+
+test "proxy addresses are read like the native client" {
+    let cases: Vec<(str, str)> = [
+        ("proxy.test", "http proxy.test:80"),
+        ("HTTP://proxy.test:8080", "http proxy.test:8080"),
+        ("https://proxy.test", "https proxy.test:443"),
+        ("socks5://proxy.test:1080", "socks5 proxy.test:1080"),
+        ("http://[::1]:3128", "http [::1]:3128"),
+        ("http://Aladdin:open%20sesame@proxy.test:3128", "http proxy.test:3128 Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="),
+        ("http://Aladdin@proxy.test:3128", "http proxy.test:3128 Basic QWxhZGRpbjo="),
+        ("ftp://proxy.test", "direct"),
+        ("http://", "direct"),
+        (" http://proxy.test", "direct"),
+        ("proxy.test/path", "direct"),
+        ("::1", "direct"),
+    ]
+    for (text, wanted) in cases { assert routed([("HTTPS_PROXY", text.clone())], true, "api.z.ai") == wanted }
+}
+
+test "exempt hosts stay off the proxy" {
+    let cases: Vec<(str, str, bool)> = [
+        ("z.ai", "api.z.ai", true), (".z.ai", "api.z.ai", true), (".z.ai", "z.ai", true), ("Z.AI", "api.z.ai", true), ("other.test, api.z.ai", "api.z.ai", true),
+        ("*", "api.z.ai", true), ("i.z.ai", "api.z.ai", false), ("api.z.ai:443", "api.z.ai", false), ("", "api.z.ai", false), (",", "api.z.ai", false),
+        ("10.0.0.0/9", "10.127.0.1", true), ("10.0.0.0/9", "10.128.0.1", false), ("10.0.0.7", "10.0.0.7", true), ("*", "10.0.0.7", false),
+        ("0.0.0.0/0", "10.0.0.7", true), ("10.0.0.0/33", "10.0.0.0", false), ("2001:db8::/32", "[2001:db8::7]", true), ("2001:db8::/32", "2001:db9::7", false), ("10.0.0.0/8", "::1", false),
+    ]
+    for (list, host, exempt) in cases {
+        assert (routed([("HTTPS_PROXY", "proxy.test"), ("NO_PROXY", list.clone())], true, host) == "direct") == exempt
+    }
+    assert routed([("HTTPS_PROXY", "proxy.test"), ("no_proxy", "z.ai")], true, "api.z.ai") == "direct"
+    assert routed([("HTTPS_PROXY", "proxy.test"), ("NO_PROXY", ""), ("no_proxy", "z.ai")], true, "api.z.ai") == "http proxy.test:80"
+}
+
+test "proxy credentials are never shown" {
+    let rules = rules_from([("HTTPS_PROXY", "http://user:secret@proxy.test:3128")])
+    let .Some(proxy) = rules.route(true, "api.z.ai") else { assert false; return () }
+    assert "$proxy" == "Proxy { place: http://proxy.test:3128, authenticated: true }"
+    assert "$rules" == "ProxyRules { plain: false, secure: true }"
+}

@@ -1,0 +1,105 @@
+namespace dv.dataviz_mcp_demo
+
+priv const QUERY_ROWS: u64 = 1000
+priv const QUERY_NS: u64 = 30000000000
+priv const HOUR_NS: i64 = 3600000000000
+
+pub struct AnalysisSetup {
+    pub policy: dv.service_insight.QueryPolicy
+    pub settings: dv.service_insight.AnalysisSettings
+}
+
+pub struct DemoState {
+    pub analysis: AnalysisSetup
+    pub principal: dv.service_core.Principal
+    pub project: str
+    pub head: std.json.Value
+    pub fingerprint: Option<std.json.Value>
+    pub model: dv.service_query.SemanticModel
+    pub datasets: std.BTreeMap<str, dv.service_query.Dataset>
+}
+
+pub shareable service DemoWorld {
+    fn analysis() -> AnalysisSetup
+    fn principal() -> dv.service_core.Principal
+    fn project() -> str
+    fn fingerprint() -> Option<std.json.Value>
+    fn proposals() -> Vec<dv.service_authoring.Proposal>
+    fn keep_proposal(proposal: dv.service_authoring.Proposal)
+    fn check(tenant: str, project: str) fails { dv.service_core.ServiceError }
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, tenant: str, project: str) fails { dv.service_core.ServiceError }
+    fn head(tenant: str, project: str) -> std.json.Value fails { dv.service_core.ServiceError }
+    fn version(tenant: str, id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError }
+    fn execute(query: std.json.Value, principal: dv.service_core.Principal) -> dv.service_query.Dataset fails { dv.service_core.ServiceError }
+}
+
+priv fn denied() -> dv.service_core.ServiceError { dv.service_core.ServiceError.access_denied() }
+
+pub fn demo_principal(options: Options) -> dv.service_core.Principal needs { std.sys.Clock } {
+    let id: str = if options.healthcare { options.clinic.clone() ?? "synthetic-network" } else { "reader" }
+    dv.service_core.Principal {
+        id,
+        tenant_id: if options.healthcare { "synthetic-demo" } else { "tenant" },
+        issuer: if options.healthcare { "https://synthetic.invalid" } else { "https://issuer.invalid" },
+        audiences: ["dataviz"],
+        scopes: if options.healthcare { [dv.service_core.Scope.Read, dv.service_core.Scope.Write] } else { [dv.service_core.Scope.Read] },
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns: dv.service_core.Moment.now().at.ns + HOUR_NS },
+    }
+}
+
+priv fn check_place(state: DemoState, tenant: str, project: str) fails { dv.service_core.ServiceError } {
+    if tenant != state.principal.tenant_id || project != state.project { fail denied() }
+}
+
+priv fn found_version(state: DemoState, tenant: str, id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+    check_place(state, tenant, state.project)?
+    if state.project == "project" && id == "foreign" { fail denied() }
+    if (dv.dataviz_mcp.text_member(state.head, "id") ?? "") != id { fail dv.service_core.ServiceError.not_found("version", id) }
+    dv.service_core.Version {
+        id: id.clone(),
+        project_id: state.project.clone(),
+        version_number: 1,
+        checksum: dv.dataviz_mcp.text_member(state.head, "checksum") ?? "",
+        is_active: true,
+        created_at: dv.service_core.Moment { at: std.time.Timestamp { ns: state.principal.expires_at.ns - HOUR_NS } },
+    }
+}
+
+priv fn executed(state: DemoState, raw: std.json.Value, principal: dv.service_core.Principal) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+    let spec = dv.service_query.QuerySpec.from_value(raw) catch { _ => fail bad_request("Invalid query") }
+    let data = state.datasets.get_cloned(spec.from_datasource) ?? fail dv.service_core.ServiceError.not_found("datasource", spec.from_datasource)
+    dv.service_query.execute_in_memory(spec, state.model, data, principal, QUERY_ROWS, std.perf.now_ns() + QUERY_NS)?
+}
+
+pub layer DemoWorld.Memory(state: DemoState): DemoWorld needs { std.sys.Clock } {
+    let saved: std.sync.Mutex<Vec<dv.service_authoring.Proposal>> = std.sync.Mutex.new<Vec<dv.service_authoring.Proposal>>([])
+
+    fn analysis() -> AnalysisSetup { state.analysis.clone() }
+    fn principal() -> dv.service_core.Principal { state.principal.clone() }
+    fn project() -> str { state.project.clone() }
+    fn fingerprint() -> Option<std.json.Value> { state.fingerprint.clone() }
+    fn proposals() -> Vec<dv.service_authoring.Proposal> {
+        let out: Vec<dv.service_authoring.Proposal> = []
+        saved.with { mut held => { out = held.clone() } }
+        out
+    }
+    fn keep_proposal(proposal: dv.service_authoring.Proposal) { saved.with { mut held => held.push(proposal.clone()) } }
+    fn check(tenant: str, project: str) fails { dv.service_core.ServiceError } { check_place(state, tenant, project)? }
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, tenant: str, project: str) fails { dv.service_core.ServiceError } {
+        check_place(state, tenant, project)?
+        let expired = principal.expires_at.ns <= dv.service_core.Moment.now().at.ns
+        let allowed = permission == dv.service_core.Permission.Read
+            || permission == dv.service_core.Permission.Author && state.principal.has_scope(.Write)
+        if principal.id != state.principal.id || principal.tenant_id != tenant || expired || !allowed { fail denied() }
+    }
+    fn head(tenant: str, project: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        check_place(state, tenant, project)?
+        state.head.clone()
+    }
+    fn version(tenant: str, id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } { found_version(state, tenant, id)? }
+    fn execute(query: std.json.Value, principal: dv.service_core.Principal) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+        executed(state, query, principal)?
+    }
+}

@@ -1,0 +1,94 @@
+namespace dv.hyper_bridge
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..hex.len() / 2 { out.push(digit(hex.byte(i * 2)) * 16 + digit(hex.byte(i * 2 + 1))) }
+    out
+}
+
+priv fn shape_in(hex: str) -> Shape fails { dv.service_hydration.HyperFault } {
+    let reply = reply_of(bytes_of("01000000$hex"))
+    let shape = read_shape(mut reply)?
+    finish(reply)?
+    shape
+}
+
+priv fn column_in(shape: str, rows: str) -> dv.service_hydration.ColumnData fails { dv.service_hydration.HyperFault } {
+    let reply = reply_of(bytes_of("01020000000000000001000000$rows"))
+    let shapes = shape_in(shape)?.shapes
+    let found = read_batch(mut reply, shapes)?
+    let .Some(table) = found else { fail malformed() }
+    if table.row_count != 2 || table.data.len() != 1 || !table.columns.is_empty() { fail malformed() }
+    table.data[0].clone()
+}
+
+test "every type reads the layout the Rust bridge writes" {
+    assert column_in("0001000000000000", "00")? is .Null { rows } && rows == 2
+    assert column_in("0101000000000000", "0101010100")? is .Bool { values } && values == [Option<bool>.Some(true), Option<bool>.None]
+    assert column_in("0201000000000000", "0201020000000000000000feffffffffffffff")? is .Int64 { values } && values == [Option<i64>.None, Option<i64>.Some(-2)]
+    assert column_in("0301000000000000", "0300000000000000f83f000000000000e0bf")? is .Float64 { values } && values == [Option<f64>.Some(1.5), Option<f64>.Some(-0.5)]
+    assert column_in("0401000000000000", "0401010200000000000000c3b1")? is .Utf8 { values } && values == [Option<str>.Some("ñ"), Option<str>.None]
+    assert column_in("0501000000000000", "0500ffffffff01000000")? is .Date32 { values } && values == [Option<i32>.Some(-1), Option<i32>.Some(1)]
+    assert column_in("0601000000000000", "060040420f0000000000c0bdf0ffffffffff")? is .TimestampMicros { values } && values == [Option<i64>.Some(1000000), Option<i64>.Some(-1000000)]
+}
+
+test "decimals keep their sign, precision and scale" {
+    let found = column_in("0701140300000000", "070101fbffffffffffffffffffffffffffffff00000000000000000000000000000000")?
+    assert found.data_type() == "decimal(20,3)" && found.is_null(1)
+    assert found is .Decimal { values, .. } && values[0] == .Some(dv.wide.Wide.from_i64(-5))
+}
+
+test "bytes, times and zoned moments keep their type" {
+    let bytes = column_in("0801000000000000", "0801010200000000000000ff00")?
+    assert bytes.data_type() == "binary" && bytes is .Binary { values } && values == [Option<Vec<u8>>.Some([255, 0]), Option<Vec<u8>>.None]
+    let times = column_in("0901000000000000", "0901024042000000000000feffffffffffffff")?
+    assert times.data_type() == "time" && times is .TimeMicros { values } && values == [Option<i64>.None, Option<i64>.Some(-2)]
+    let moments = column_in("0a01000003000000555443", "0a0040420f0000000000c0bdf0ffffffffff")?
+    assert moments.data_type() == "timestamptz(UTC)" && moments is .ZonedMicros { values, .. } && values == [Option<i64>.Some(1000000), Option<i64>.Some(-1000000)]
+    let spans = column_in("0b01000000000000", "0b01020000000000000000000000000000000001000000feffffff0300000000000000")?
+    let expected = dv.service_hydration.CalendarSpan { months: 1, days: -2, nanos: 3 }
+    assert spans.data_type() == "Interval(MonthDayNano)" && spans is .Interval { values } && values == [Option<dv.service_hydration.CalendarSpan>.None, .Some(expected)]
+    assert (try shape_in("0c01000000000000")).is_err()
+}
+
+test "a damaged reply is refused at every length" {
+    let shapes = shape_in("0401000000000000")?.shapes
+    let good = bytes_of("010200000000000000010000000401010200000000000000c3b1")
+    let complete = reply_of(good.clone())
+    assert read_batch(mut complete, shapes)?.is_some()
+    for size in 0..good.len() {
+        let short = reply_of(good.slice(0, size))
+        assert (try read_batch(mut short, shapes)).is_err()
+    }
+    let refused = [
+        "010200000000000000010000000401010200000000000000c3b100",
+        "010200000000000000010000000401030100000001000000c3b1",
+        "01ffffffffffffffff010000000400",
+        "01ffffffffffffffff010000000401",
+        "010000000000000000010000000200",
+        "010000000000000000020000000400",
+        "0001",
+        "02",
+    ]
+    for hex in refused {
+        let damaged = reply_of(bytes_of(hex))
+        assert (try read_batch(mut damaged, shapes)).is_err()
+    }
+    let ended = reply_of(bytes_of("00"))
+    assert read_batch(mut ended, shapes)?.is_none()
+}
+
+test "names and definitions are read in order" {
+    let names = reply_of(bytes_of("02000000010000006100000000"))
+    assert read_texts(mut names)? == ["a", ""]
+    finish(names)?
+    let columns = reply_of(bytes_of("0100000002000000696406000000424947494e5400"))
+    let found = read_columns(mut columns)?
+    assert found.len() == 1 && found[0] == dv.service_hydration.HyperColumn { name: "id", type_name: "BIGINT", nullable: false }
+}
+
+test "parameters are packed as sized pairs" {
+    assert packed([("ab", "c"), ("d", "")]) == bytes_of("0200000061620100000063010000006400000000")
+}

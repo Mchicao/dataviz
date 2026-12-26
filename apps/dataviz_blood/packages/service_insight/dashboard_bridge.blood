@@ -1,0 +1,198 @@
+namespace dv.service_insight
+
+pub struct HeadExpectation {
+    pub version_id: str
+    pub version_number: i64
+    pub checksum: str
+}
+
+pub struct OperationsPreview {
+    pub project_id: str
+    pub semantic_ops: Option<Vec<std.json.Value>> = .None
+    pub presentation_ops: Option<Vec<std.json.Value>> = .None
+    pub interaction_ops: Option<Vec<std.json.Value>> = .None
+    pub expected_base: Option<HeadExpectation> = .None
+}
+
+pub struct AuthoringProposal {
+    pub message: str
+    pub operations: OperationsPreview
+    pub analysis_snapshot: Option<AnalysisSnapshot> = .None
+}
+
+pub shareable service AuthoringAdapter {
+    fn inspect_project(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn authoring_head_context(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn preview_operations(principal: dv.service_core.Principal, request: OperationsPreview) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn request_authoring_proposal(principal: dv.service_core.Principal, request: AuthoringProposal) -> std.json.Value fails { dv.service_core.ServiceError };
+}
+
+pub struct VisualQueryRequest {
+    pub semantic: std.json.Value
+    pub inherited_interaction: std.json.Value
+    pub project_id: str
+    pub page: std.json.Value
+    pub visual_id: str
+    pub filters: Vec<std.json.Value>
+}
+
+pub shareable service RoundTripVerifier {
+    fn wired() -> bool { true }
+    fn compile_visual_query(request: VisualQueryRequest) -> Option<QuerySpec> fails { dv.service_core.ServiceError };
+}
+
+pub layer RoundTripVerifier.Absent: RoundTripVerifier {
+    fn wired() -> bool { false }
+    fn compile_visual_query(request: VisualQueryRequest) -> Option<QuerySpec> fails { dv.service_core.ServiceError } { .None }
+}
+
+pub shareable service DashboardProposer {
+    fn wired() -> bool { true }
+    fn propose_dashboard(principal: dv.service_core.Principal, project_id: str, snapshot: AnalysisSnapshot, query: QuerySpec, title: str) -> std.json.Value
+        fails { dv.service_core.ServiceError };
+}
+
+pub layer DashboardProposer.Absent: DashboardProposer {
+    fn wired() -> bool { false }
+    fn propose_dashboard(principal: dv.service_core.Principal, project_id: str, snapshot: AnalysisSnapshot, query: QuerySpec, title: str) -> std.json.Value
+        fails { dv.service_core.ServiceError } { fail proposals_unavailable() }
+}
+
+pub layer DashboardProposer.Bridge: DashboardProposer needs { AuthoringAdapter, RoundTripVerifier, std.sys.Random } {
+    fn propose_dashboard(principal: dv.service_core.Principal, project_id: str, snapshot: AnalysisSnapshot, query: QuerySpec, title: str) -> std.json.Value
+        fails { dv.service_core.ServiceError } { submit_dashboard(principal, project_id, ObservedQuery { snapshot: snapshot.clone(), query: query.clone() }, title, .None)? }
+}
+
+priv fn proposals_unavailable() -> dv.service_core.ServiceError { assistant_error("Las propuestas de dashboard no están configuradas.", 503) }
+
+pub struct PreparedDashboard {
+    pub project_id: str
+    pub head: HeadExpectation
+    pub query: QuerySpec
+    pub page: std.json.Value
+    pub filters: Vec<std.json.Value>
+}
+
+pub struct ObservedQuery {
+    pub snapshot: AnalysisSnapshot
+    pub query: QuerySpec
+}
+
+priv fn conflict(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.idempotency_conflict(message) }
+
+priv fn whole_at(value: std.json.Value, key: str) -> Option<i64> {
+    let .Number { value: number } = member(value, key) else { return .None }
+    let digits = if number.text.starts_with("-") { number.text[1..].clone() } else { number.text.clone() }
+    if !digits_only(digits) || digits == "0" && number.text != "0" { return .None }
+    try std.text.parse_i64(number.text)
+}
+
+priv fn head_expectation(inspected: std.json.Value) -> HeadExpectation fails { dv.service_core.ServiceError } {
+    let head = member(inspected, "head")
+    if !head.is_object() { fail bad_request("authoring head is missing") }
+    HeadExpectation {
+        version_id: text_at(head, "id") ?? fail bad_request("authoring head id is missing"),
+        version_number: whole_at(head, "version_number") ?? fail bad_request("authoring head version_number is missing"),
+        checksum: text_at(head, "checksum") ?? fail bad_request("authoring head checksum is missing"),
+    }
+}
+
+priv fn check_round_trip(query: QuerySpec, request: VisualQueryRequest) needs { RoundTripVerifier } fails { dv.service_core.ServiceError } {
+    let compiled = RoundTripVerifier.compile_visual_query(request)? ?? fail bad_request(
+        "El visual propuesto no compila a una consulta ejecutable equivalente al análisis observado.",
+    )
+    let policy = QueryPolicy {}
+    if query_fingerprint(policy.plan(query)?.query)? != query_fingerprint(policy.plan(compiled)?.query)? {
+        fail bad_request("La consulta que ejecutaría el visual difiere de la consulta del análisis observado; propuesta rechazada.")
+    }
+}
+
+pub fn prepare_dashboard(principal: dv.service_core.Principal, project_id: str, query: QuerySpec, title: str, version_id: Option<str>) -> PreparedDashboard
+    needs { AuthoringAdapter, RoundTripVerifier, std.sys.Random } fails { dv.service_core.ServiceError } {
+    validate_dashboard_query(query)?
+    let inspected = AuthoringAdapter.inspect_project(principal, project_id)?
+    let head = head_expectation(inspected)?
+    if version_id is .Some(expected) && head.version_id != expected { fail conflict("El análisis requiere la versión vigente para proponer cambios.") }
+    let context = AuthoringAdapter.authoring_head_context(principal, project_id)?
+    let semantic = member(context, "semantic")
+    let interaction = member(context, "interaction")
+    if !semantic.is_object() || !interaction.is_object() { fail bad_request("La propuesta requiere el modelo y la interacción del head canónico completo.") }
+    let rechecked = AuthoringAdapter.inspect_project(principal, project_id)?
+    if !json_equal(member(rechecked, "head"), member(inspected, "head")) { fail conflict("La versión cambió durante el preflight.") }
+    let drawn = dashboard_page(query, title, "analysis-${random_uuid()?.replace("-", "")}")?
+    if RoundTripVerifier.wired() {
+        check_round_trip(query, VisualQueryRequest {
+            semantic, inherited_interaction: interaction, project_id: project_id.clone(), page: drawn.page.clone(), visual_id: drawn.visual_id.clone(),
+            filters: drawn.filters.clone(),
+        })?
+    }
+    PreparedDashboard { project_id: project_id.clone(), head, query: query.clone(), page: drawn.page.clone(), filters: drawn.filters.clone() }
+}
+
+priv fn matched_query(observed: ObservedQuery) -> QuerySpec fails { dv.service_core.ServiceError } {
+    if analysis_checksum(observed.query.to_value())? == observed.snapshot.query_hash { return observed.query.clone() }
+    let planned = QueryPolicy {}.plan(observed.query)?.query.clone()
+    if analysis_checksum(planned.to_value())? != observed.snapshot.query_hash { fail bad_request("La consulta no corresponde a la evidencia del snapshot.") }
+    planned
+}
+
+priv fn evidenced_page(page: std.json.Value, snapshot: AnalysisSnapshot) -> std.json.Value {
+    let visuals = items_at(page, "visuals")
+    if visuals.is_empty() || !member(visuals[0], "properties").is_object() { return page.clone() }
+    let properties = with_member(member(visuals[0], "properties"), "analysis_snapshot_id", text_value(snapshot.snapshot_id))
+    properties = with_member(properties, "analysis_query_hash", text_value(snapshot.query_hash))
+    properties = with_member(properties, "source_version_ref", text_value(snapshot.version_ref))
+    properties = with_member(properties, "analysis_freshness", text_value(snapshot.freshness.text()))
+    properties = with_member(properties, "evidence_refs", text_list([item.evidence_id.clone() for item in snapshot.evidence]))
+    visuals[0] = with_member(visuals[0], "properties", properties)
+    with_member(page, "visuals", list_value(visuals))
+}
+
+priv fn add_page(page_id: str, move payload: std.json.Value) -> Vec<std.json.Value> {
+    let out = Record.new()
+    out.put("kind", text_value("add"))
+    out.put("target", text_value("page"))
+    out.put("name", text_value(page_id))
+    out.put("payload", move payload)
+    [out.finish()]
+}
+
+priv fn page_filters(page_id: str, filters: Vec<std.json.Value>) -> std.json.Value {
+    let out = Record.new()
+    out.put("page_id", text_value(page_id))
+    out.put("filters", list_value(filters.clone()))
+    out.finish()
+}
+
+pub fn submit_dashboard(principal: dv.service_core.Principal, project_id: str, observed: ObservedQuery, title: str, given: Option<PreparedDashboard>) -> std.json.Value
+    needs { AuthoringAdapter, RoundTripVerifier, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let snapshot = observed.snapshot.clone()
+    if snapshot.tenant_id != principal.tenant_id || snapshot.project_id != project_id { fail bad_request("El snapshot no pertenece a este proyecto.") }
+    validate_dashboard_query(observed.query)?
+    let query = matched_query(observed)?
+    let prepared = if given is .Some(found) { found.clone() } else { prepare_dashboard(principal, project_id, query, title, .Some(snapshot.version_ref.clone()))? }
+    if prepared.project_id != project_id || prepared.head.version_id != snapshot.version_ref || !json_equal(prepared.query.to_value(), query.to_value()) {
+        fail conflict("El candidato no corresponde al análisis observado.")
+    }
+    if snapshot.rows.is_empty() { fail bad_request("La propuesta requiere resultados observados.") }
+    if query.group_by.is_empty() && snapshot.rows.len() != 1 { fail needs_aggregation() }
+    let page = evidenced_page(prepared.page, snapshot)
+    let page_id = text_of(page, "page_id")
+    let operations = OperationsPreview {
+        project_id: project_id.clone(), presentation_ops: .Some(add_page(page_id, page)),
+        interaction_ops: .Some(add_page(page_id, page_filters(page_id, prepared.filters))), expected_base: .Some(prepared.head.clone()),
+    }
+    let preview = AuthoringAdapter.preview_operations(principal, operations)?
+    let checksum = text_of(preview, "base_checksum")
+    if checksum != prepared.head.checksum || (whole_at(preview, "base_version") ?? -1) != prepared.head.version_number {
+        fail conflict("La versión cambió después del preflight.")
+    }
+    let proposal = AuthoringAdapter.request_authoring_proposal(principal, AuthoringProposal {
+        message: first_chars("Dashboard desde análisis: $title", 500), operations, analysis_snapshot: .Some(snapshot),
+    })?
+    if !is_text_at(proposal, "base_checksum", checksum) { fail conflict("La versión cambió entre preview y propuesta.") }
+    let out = Record.new()
+    out.put("preview", preview)
+    out.put("proposal", proposal)
+    out.finish()
+}

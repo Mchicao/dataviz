@@ -1,0 +1,167 @@
+namespace dv.dataviz_server
+
+priv const POOL_CONNECTIONS: u64 = 10
+priv const SIGNAL_SLICE_NS: u64 = 500000000
+priv const RUNTIME_FAILED: str = "Could not initialize service runtime"
+priv const SERVICES_FAILED: str = "Could not initialize API services"
+
+pub bundle ServerHost = { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DatabaseHost, dv.duckdb.Sys, dv.hyper_bridge.Sys, dv.process_sandbox.Sys, std.os.Libc, dv.openssl.Sys, dv.service_connectors.ProxyTls }
+
+pub bundle Host = { ServerHost, std.sys.Env }
+
+pub layer ReadinessChecks.Objects: dv.service_http.ReadinessChecks needs { dv.service_query.ObjectBackend } {
+    fn check() -> bool { dv.service_query.ObjectBackend.ready() }
+}
+
+pub fn S3Settings.options(s: S3Settings) -> dv.service_query.S3Options fails { Refused } {
+    dv.service_query.S3Options.new(s.bucket, s.endpoint_url, s.access_key_id, s.secret_access_key, "us-east-1", s.allow_http) catch { _ => fail refuse("Invalid object storage configuration") }
+}
+
+pub struct Api {
+    pub runtime: Runtime
+    rules: dv.service_http.Settings
+    keys: dv.service_http.VerifierKeys
+    migrations: Vec<dv.store.Migration>
+    workspaces: dv.service_catalog.WorkspaceService
+    cipher: Option<dv.service_catalog.CredentialCipher>
+    analysis: dv.service_insight.AnalysisSettings
+    agent: dv.service_insight.AgentSettings
+    provider: dv.service_insight.ZaiSettings
+    sources: SourceCatalog
+    external: ExternalAccess
+    motion: Option<MotionSettings>
+    uploads: str
+}
+
+pub fn Api.new(settings: ServiceSettings, migrations: Vec<dv.store.Migration>, move runtime: Runtime) -> Api needs { std.sys.Env, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let sources = SourceCatalog.from_environment() catch { problem => fail dv.service_core.ServiceError.internal(problem.reason) }
+    let keys = dv.service_http.VerifierKeys.new(settings.jwks_by_issuer, settings.audiences)?
+    let rules = dv.service_http.Settings.new(settings.cors_origins, settings.allowed_hosts)?
+    rules.helper_threads = runtime.limits.max_concurrent_queries
+    let workspaces = dv.service_catalog.WorkspaceService.new().with_accept_url_base(settings.workspace_accept_url)?
+    let cipher = dv.service_catalog.CredentialCipher.from_environment()?
+    let analysis = dv.service_insight.AnalysisSettings.new(dv.service_insight.QueryPolicy {}, 300)?
+    let provider = dv.service_insight.ZaiSettings.from_env()?
+    let agent = dv.service_insight.AgentSettings.new(analysis, 6)?
+    let external = ExternalAccess { cipher: cipher.clone(), network: SourceNetwork.from_environment(), trust: trust_variables()? }
+    let uploads = "${runtime.options.staging_directory}/uploads"
+    Api { rules, keys, migrations: migrations.clone(), workspaces, cipher, runtime, analysis, agent, provider, sources, external, motion: settings.motion.clone(), uploads }
+}
+
+priv fn check_login(pool: sql.pg.Pool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    provide { sql.pg.Pooled(pool) } { dv.store_platform.assert_restricted_runtime_login()? }
+}
+
+pub fn open_runtime_pool(database_url: str) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    dv.store_platform.validate_store_bounds(1, POOL_CONNECTIONS, dv.store_platform.DEFAULT_MAX_QUERY_ROWS)?
+    let config = dv.store.pool_config(database_url, POOL_CONNECTIONS)?
+    let pool = sql.pg.Pool.open(config) catch { problem => fail dv.store.failed(problem) }
+    let checked = try check_login(pool)
+    if checked is .Err(problem) {
+        sql.pg.Pool.close(move pool)
+        fail problem
+    }
+    pool
+}
+
+priv bundle ServingHost = {
+    ServerHost, dv.service_http.Shutdown, dv.service_query.ObjectBackend, dv.service_motion.MotionState, dv.service_motion.MotionClock, dv.service_motion.JobRunner,
+    dv.store_platform.Sessions, dv.service_core.Callers, std.Log
+}
+
+pub fn Api.open_motion(api: Api) -> Option<dv.service_motion.MotionWorker>
+    needs { dv.service_motion.MotionState, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env } fails { dv.service_core.ServiceError } { start_motion(api.motion)? }
+
+pub fn serve_api(api: Api, motion: Option<dv.service_motion.MotionWorker>, pool: sql.pg.Pool, listener: std.os.Fd)
+    needs { ServerHost, dv.service_motion.MotionState, dv.service_motion.MotionClock, dv.service_http.Shutdown, dv.service_query.ObjectBackend } {
+    provide { ServiceLog.Stderr, dv.service_core.Callers.Seated, dv.service_motion.ProcessRunner, dv.store_platform.Sessions.Dedicated(api.runtime.database) } { serve_wired(api, motion, pool, listener) }
+}
+
+priv fn serve_wired(api: Api, motion: Option<dv.service_motion.MotionWorker>, pool: sql.pg.Pool, listener: std.os.Fd) needs { ServingHost } {
+    let configured = api.sources.directory.is_some()
+    provide {
+        dv.service_query.QueryEngine.Live(api.runtime.limits, api.runtime.work), dv.service_query.SnapshotCache.Memory, VersionCache.Memory, ForecastRunner.Live(api.runtime.limits),
+        MountedSecrets.Folder(api.sources.secrets), dv.service_sources.PostgresSessions.VerifiedTls(api.sources.authorities.clone()),
+        SourceDirectory.Catalog(api.sources.directory.clone()), SourceSnapshots.Live(api.runtime.options), VersionRuntime.Canonical,
+        dv.service_sources.TabularRefreshRepository.Postgres(pool),
+        dv.service_http.Journal.Stderr, SourceLeases.Postgres(pool, api.runtime), SourceFreshness.Artifacts, dv.service_http.Metrics.Memory, dv.service_http.Slots.Fixed, dv.service_http.MotionJobs.Queue,
+        dv.service_http.TokenVerifier.Jwt(api.keys.clone()), AuthorizationRepository.Postgres(pool), RuntimeStore.Postgres(pool, api.migrations, api.runtime),
+        ReadinessChecks.Objects, QueryPlanner.Live, AuthoringReadStore.Postgres(pool),
+        PublicationService.Postgres(pool), ProposalRepository.Postgres(pool, api.runtime.options),
+        InsightAuthorization, InsightStore(pool), InsightObjects, dv.service_insight.AnalysisRecords.Artifacts, dv.service_insight.SourceObserver.Artifacts,
+        dv.service_insight.AnalysisService.Live(api.analysis), AgentApi(pool, api), HttpTools(pool, api.runtime.options),
+        dv.service_insight.KnowledgeRecords.Postgres(pool), BindingAccess(pool, api.cipher), dv.service_insight.DocumentRecords.Postgres(pool),
+        dv.service_insight.KnowledgeReadService.Live, dv.service_insight.EnterpriseKnowledgeService.Live, dv.service_insight.RefreshScheduleDirectory.Postgres(pool),
+        dv.service_insight.AdvancedAnalytics.Engine, MotionWorker.Local(motion), TabularRefreshService.Scheduled(configured),
+        ConnectorCredentialService.Postgres(pool, api.cipher.clone()), PostgresSourceDirectory.Catalog(configured),
+        ExternalSourceService.Managed(pool, api.external), TabularStore.Managed(pool), UploadStore.Objects(api.uploads),
+        WorkspaceService.Postgres(pool, api.workspaces.clone()), BookmarkService.Postgres(pool)
+    } { dv.service_http.serve(api.rules, listener) }
+}
+
+priv fn serve_and_mark(api: Api, motion: Option<dv.service_motion.MotionWorker>, pool: sql.pg.Pool, listener: std.os.Fd, ended: std.sync.Atomic<bool>)
+    needs { ServerHost, dv.service_motion.MotionState, dv.service_motion.MotionClock, dv.service_http.Shutdown, dv.service_query.ObjectBackend } {
+    serve_api(api, motion, pool, listener)
+    ended.store(true, .SeqCst)
+}
+
+pub fn serve_until_signal(api: Api, pool: sql.pg.Pool, listener: std.os.Fd, watcher: std.sys.SignalWatcher) needs { Host, std.sys.Signals, dv.service_query.ObjectBackend, std.Log } fails { Refused } {
+    let ended = std.sync.Atomic.new<bool>(false)
+    provide { dv.service_http.Shutdown.Switch, dv.service_motion.MotionMemory, dv.service_motion.SystemMotionClock } {
+        let motion = api.open_motion() catch { problem => fail startup_refused(problem, SERVICES_FAILED) }
+        scope {
+            let server = fork { serve_and_mark(api, motion, pool, listener, ended) }
+            let owner = dv.process_supervisor.supervisor()
+            while !ended.load(.SeqCst) && !dv.process_supervisor.abandoned(owner) {
+                match (try std.sys.Signals.wait(watcher, .Some(SIGNAL_SLICE_NS))) {
+                    .Ok(.None) => {}
+                    _ => break (),
+                }
+            }
+            dv.service_http.ShutdownSwitch.request()
+            let _ = server.join()
+        }
+    }
+}
+
+pub fn migrate_schema() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Refused } {
+    let url = secret("DATAVIZ_ADMIN_DATABASE_URL")?
+    provide { ServiceLog.Stderr } {
+        let config = dv.store.pool_config(url, 1) catch { problem => fail startup_refused(problem, "Could not initialize migration store") }
+        let migrations = dv.store.embedded_migrations() catch { problem => fail startup_refused(problem, "Schema migration failed") }
+        dv.store.migrate_logged(config.pg, migrations) catch { problem => fail startup_refused(problem, "Schema migration failed") }
+    }
+}
+
+priv fn serve_settings(settings: ServiceSettings, port: u16, watcher: std.sys.SignalWatcher) needs { Host, std.sys.Signals, std.Log } fails { Refused } {
+    let objects = settings.s3.options()?
+    let runtime = Runtime.from_environment(settings.database_url) catch { _ => fail refuse(RUNTIME_FAILED) }
+    let migrations = dv.store.embedded_migrations() catch { problem => fail startup_refused(problem, RUNTIME_FAILED) }
+    let pool = open_runtime_pool(settings.database_url) catch { problem => fail startup_refused(problem, RUNTIME_FAILED) }
+    defer sql.pg.Pool.close(move pool)
+    let api = Api.new(settings, migrations, move runtime) catch {
+        problem => fail startup_refused(problem, SERVICES_FAILED)
+    }
+    let listener = dv.service_http.listen_on_every_address(port) catch { problem => fail refuse("Cannot bind API listener: $problem") }
+    defer std.sys.Net.close_quiet(move listener)
+    let client = objects.client()
+    provide { http.DnsLookup, dv.service_connectors.DualStack, dv.service_connectors.SystemProxy(dv.service_connectors.ProxyRules.from_environment(), settings.s3.endpoint_url.starts_with("https://")), http.Client.Reactor(client), Client.StoreHops(settings.s3.allow_http), dv.service_query.ObjectBackend.S3(objects) } {
+        serve_until_signal(api, pool, listener, watcher)?
+    }
+}
+
+pub fn supervised_serve(arguments: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    provide { ServiceLog.Stderr } {
+        dv.process_supervisor.supervise_self(arguments, |cause: str, early: u64| {
+            std.Log.error("server_restarted", [.Str("cause", cause), .Uint("early_crashes", early)])
+        }) catch { _ => fail refuse("HTTP server failed") }
+    }
+}
+
+pub fn serve_command(port: Option<u16>) needs { Host, std.sys.Signals } fails { Refused } {
+    let settings = ServiceSettings.from_environment()?
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { _ => fail refuse("HTTP server failed") }
+    let outcome = provide { ServiceLog.Stderr } { try serve_settings(settings, port ?? settings.port, watcher) }
+    let _ = try watcher.close()
+    outcome?
+}

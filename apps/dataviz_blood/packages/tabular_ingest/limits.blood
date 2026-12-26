@@ -1,0 +1,121 @@
+namespace dv.tabular_ingest
+
+pub const MAX_IMPORT_BYTES: u64 = 8388608
+pub const MAX_IMPORT_ROWS: u64 = 100000
+pub const MAX_IMPORT_COLUMNS: u64 = 128
+pub const DEFAULT_MAX_CELL_BYTES: u64 = 1048576
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 67108864
+pub const MAX_DEADLINE_MS: u64 = 30000
+pub const DEFAULT_DEADLINE_MS: u64 = 10000
+
+priv const CSV_KEYS: [str; 6] = [
+    "max_bytes", "max_rows", "max_columns", "max_cell_bytes", "max_output_bytes", "deadline_ms",
+]
+priv const JSON_KEYS: [str; 12] = [
+    "max_bytes", "max_rows", "max_columns", "max_cells", "max_nodes", "max_depth", "max_string_bytes",
+    "max_int_bits", "max_work_units", "max_memory_bytes", "max_output_bytes", "deadline_ms",
+]
+
+@derive(Copy)
+pub struct Limits {
+    max_bytes: u64
+    max_rows: u64
+    max_columns: u64
+    max_cell_bytes: u64
+    max_output_bytes: u64
+    deadline_ms: u64
+}
+
+pub struct JsonLimits {
+    max_bytes: u64
+    max_rows: u64
+    max_columns: u64
+    max_cells: u64
+    max_nodes: u64
+    max_depth: u64
+    max_string_bytes: u64
+    max_int_bits: u64
+    max_work_units: u64
+    max_memory_bytes: u64
+    max_output_bytes: u64
+    deadline_ms: u64
+}
+
+priv struct Range {
+    code: str
+    low: u64
+    high: u64
+    default: u64
+}
+
+priv fn as_u64(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    try std.num.parse_u64(number.text)
+}
+
+priv fn check_keys(value: std.json.Value, allowed: [str], message: str) fails { IngestError } {
+    let .Object { keys, .. } = value else { return }
+    for i in 0..keys.len() {
+        let known = false
+        for name in allowed {
+            if name == keys.get(i) { known = true }
+        }
+        if !known { fail protocol_error(message) }
+    }
+}
+
+priv fn limit(value: std.json.Value, name: str, range: Range) -> u64 fails { IngestError } {
+    let .Some(found) = value.get_view(name) else { return range.default }
+    let message = "Invalid $name."
+    let .Some(number) = as_u64(found) else { fail protocol_error(message) }
+    if number < range.low || number > range.high { fail budget(range.code, message) }
+    number
+}
+
+priv fn range(code: str, low: u64, high: u64, default: u64) -> Range { Range { code: code.clone(), low, high, default } }
+
+pub fn parse_limits(value: std.json.Value) -> Limits fails { IngestError } {
+    check_keys(value, CSV_KEYS, "Invalid limits field.")?
+    Limits {
+        max_bytes: limit(value, "max_bytes", range("byte_budget", 1, MAX_IMPORT_BYTES, MAX_IMPORT_BYTES))?,
+        max_rows: limit(value, "max_rows", range("row_budget", 0, MAX_IMPORT_ROWS, MAX_IMPORT_ROWS))?,
+        max_columns: limit(value, "max_columns", range("column_budget", 1, MAX_IMPORT_COLUMNS, MAX_IMPORT_COLUMNS))?,
+        max_cell_bytes: limit(value, "max_cell_bytes", range("cell_budget", 1, MAX_IMPORT_BYTES, DEFAULT_MAX_CELL_BYTES))?,
+        max_output_bytes: limit(
+            value, "max_output_bytes", range("output_budget", 128, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_BYTES),
+        )?,
+        deadline_ms: limit(value, "deadline_ms", range("deadline_exceeded", 1, MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS))?,
+    }
+}
+
+pub fn parse_json_limits(value: std.json.Value) -> JsonLimits fails { IngestError } {
+    check_keys(value, JSON_KEYS, "Invalid JSON limits field.")?
+    JsonLimits {
+        max_bytes: limit(value, "max_bytes", range("byte_budget", 1, 8388608, 8388608))?,
+        max_rows: limit(value, "max_rows", range("row_budget", 0, 100000, 100000))?,
+        max_columns: limit(value, "max_columns", range("column_budget", 1, 4096, 1024))?,
+        max_cells: limit(value, "max_cells", range("cell_budget", 0, 2000000, 2000000))?,
+        max_nodes: limit(value, "max_nodes", range("node_budget", 1, 2000000, 2000000))?,
+        max_depth: limit(value, "max_depth", range("depth_budget", 1, 128, 64))?,
+        max_string_bytes: limit(value, "max_string_bytes", range("string_budget", 1, 8388608, 4194304))?,
+        max_int_bits: limit(value, "max_int_bits", range("int_bit_budget", 1, 14284, 14284))?,
+        max_work_units: limit(value, "max_work_units", range("work_budget", 1, 8000000, 4000000))?,
+        max_memory_bytes: limit(value, "max_memory_bytes", range("memory_budget", 256, 134217728, 134217728))?,
+        max_output_bytes: limit(value, "max_output_bytes", range("output_budget", 128, 67108864, 67108864))?,
+        deadline_ms: limit(value, "deadline_ms", range("deadline_exceeded", 1, MAX_DEADLINE_MS, DEFAULT_DEADLINE_MS))?,
+    }
+}
+
+@derive(Copy)
+priv struct Deadline {
+    started: u64
+    limit_ms: u64
+}
+
+priv fn start_deadline(limit_ms: u64) -> Deadline { Deadline { started: std.perf.now_ns(), limit_ms } }
+
+priv fn check_deadline(deadline: Deadline, kind: str) fails { IngestError } {
+    if std.perf.now_ns().saturating_sub(deadline.started) / 1000000 >= deadline.limit_ms {
+        fail budget("deadline_exceeded", "$kind exceeds the import time budget.")
+    }
+}

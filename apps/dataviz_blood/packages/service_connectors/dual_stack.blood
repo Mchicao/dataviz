@@ -1,0 +1,77 @@
+namespace dv.service_connectors
+
+priv const FIRST_ALIAS: u32 = 4026531841
+priv const MAX_ALIASES: u64 = 65536
+
+priv struct AliasBook {
+    held: Vec<std.sys.Ipv6Addr>
+    next: u64
+}
+
+priv fn alias_for(mut book: AliasBook, address: std.sys.Ipv6Addr) -> std.sys.Ipv4Addr {
+    for i in 0..book.held.len() {
+        if book.held[i] == address { return std.sys.Ipv4Addr.from_bits(FIRST_ALIAS + i.to_u32()) }
+    }
+    let slot = book.next
+    if slot < book.held.len() { book.held[slot] = address } else { book.held.push(address) }
+    book.next = (slot + 1) % MAX_ALIASES
+    std.sys.Ipv4Addr.from_bits(FIRST_ALIAS + slot.to_u32())
+}
+
+priv fn aliased(mut book: AliasBook, text: str) -> str {
+    let parsed: Option<std.sys.IpAddr> = (try std.sys.IpAddr.parse(text)).ok()
+    if parsed is .Some(address) && address is .V6(wide) { alias_for(mut book, wide).text() } else { text.clone() }
+}
+
+priv fn narrow_first(found: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [text.clone() for text in found if !text.contains(":")]
+    for text in found { if text.contains(":") { out.push(text.clone()) } }
+    out
+}
+
+priv fn dialed(book: AliasBook, address: std.sys.SocketAddr) -> std.sys.SocketAddr {
+    let .V4 { ip, port } = address else { return address }
+    let bits = ip.bits()
+    if bits < FIRST_ALIAS || (bits - FIRST_ALIAS).to_u64() >= book.held.len() { return address }
+    std.sys.SocketAddr.V6 { ip: book.held[(bits - FIRST_ALIAS).to_u64()], port }
+}
+
+pub layer DualStack: http.HostLookup, std.sys.Net needs { http.HostLookup, std.sys.Net } {
+    let book: std.sync.Mutex<AliasBook> = std.sync.Mutex.new<AliasBook>(AliasBook { held: [], next: 0 })
+
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = http.HostLookup.resolve(host)?
+        book.with { mut known => [aliased(mut known, text) for text in narrow_first(found)] }
+    }
+
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(book.with { mut known => dialed(known, addr) }, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(book.with { mut known => dialed(known, addr) })?
+    }
+
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.socket(family, kind)? }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } { std.sys.Net.try_sendfile_os(fd, file, offset, len)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { std.sys.Net.native_fd(fd) }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.bind(fd, addr)? }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_to(fd, addr, bytes)? }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { std.sys.Net.recv_from(fd, mut into, max)? }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } { std.sys.Net.local_addrs()? }
+    fn join_multicast_v4(fd: std.os.Fd, multiaddr: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr) fails { std.sys.IoError } { std.sys.Net.join_multicast_v4(fd, multiaddr, interface)? }
+    fn set_mark(fd: std.os.Fd, mark: u32) fails { std.sys.IoError } { std.sys.Net.set_mark(fd, mark)? }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } { std.sys.Net.connect_fd(fd, addr)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}

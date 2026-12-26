@@ -1,0 +1,140 @@
+namespace dv.service_hydration
+
+priv const UNSAFE_PATH: str = "Unsafe packaged datasource path"
+priv const HYPER_MAGIC: str = "Hyper"
+priv const UNCLEAR_EXTRACT: str = "The data source has several packaged extracts and the workbook does not name one of them"
+priv const ESCAPED_ROOT: str = "Packaged datasource escapes the extraction root"
+
+priv fn member_parts(raw: str) -> Vec<str> fails { PackagedDataError } {
+    let normalized = raw.replace("\\", "/")
+    if normalized.starts_with("/") || has_drive_letter(normalized) { fail packaged(UNSAFE_PATH) }
+    let out: Vec<str> = []
+    for part in normalized.split("/") {
+        if part == ".." { fail packaged(UNSAFE_PATH) }
+        if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    match file_extension(normalized) {
+        ".csv" | ".hyper" | ".tab" | ".tsv" | ".txt" | ".xls" | ".xlsx" => {}
+        _ => fail packaged(UNSAFE_PATH)
+    }
+    out
+}
+
+priv fn canonical_root(root: str) -> str needs { std.sys.Fs } fails { PackagedDataError } {
+    canonical_path(root) catch { problem => fail packaged("Invalid extraction root: ${io_text(problem)}") }
+}
+
+priv fn resolve_member(root: str, base: str, raw: str) -> Option<str> needs { std.sys.Fs } fails { PackagedDataError } {
+    let candidate = join_path(root, std.text.join(member_parts(raw)?, "/"))
+    if !path_exists(candidate) { return .None }
+    let resolved = canonical_path(candidate) catch { problem => fail packaged("$UNSAFE_PATH: ${io_text(problem)}") }
+    if resolved == base || !is_inside(resolved, base) { fail packaged(ESCAPED_ROOT) }
+    .Some(resolved)
+}
+
+priv fn is_readable_member(path: str) -> bool needs { std.sys.Fs } {
+    if file_extension(path) != ".hyper" { return true }
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(fd, 0, HYPER_MAGIC.len(), mut header) catch { std.sys.IoError { .. } => return false }
+    let found: Option<str> = try std.bytes.to_str(header.view_of())
+    size == HYPER_MAGIC.len() && found == .Some(HYPER_MAGIC)
+}
+
+priv fn existing_members(root: str, base: str, datasource: SourceNode, key: str) -> Vec<str> needs { std.sys.Fs } fails { PackagedDataError } {
+    let existing: Vec<str> = []
+    let .Some(files) = list_at(datasource.attributes, key) else { return existing }
+    for entry in files {
+        let .Some(raw) = entry.as_str() else { fail packaged("$UNSAFE_PATH: ${std.json.encode(entry)}") }
+        let .Some(path) = resolve_member(root, base, raw)? else { continue }
+        if is_readable_member(path) && position(existing, path).is_none() { existing.push(path) }
+    }
+    existing
+}
+
+pub fn select_member(root: str, datasource: SourceNode) -> Option<str> needs { std.sys.Fs } fails { PackagedDataError } {
+    if list_at(datasource.attributes, "packaged_files").is_none() { return .None }
+    let base = canonical_root(root)?
+    let existing = existing_members(root, base, datasource, "packaged_files")?
+    let extracts = [path.clone() for path in existing if file_extension(path) == ".hyper"]
+    if extracts.len() > 1 {
+        let named: Vec<str> = []
+        for path in existing_members(root, base, datasource, "extract_files")? {
+            if position(extracts, path).is_some() { named.push(path.clone()) }
+        }
+        if named.len() != 1 { fail packaged(UNCLEAR_EXTRACT) }
+        return .Some(named[0].clone())
+    }
+    if !extracts.is_empty() { return .Some(extracts[0].clone()) }
+    if existing.is_empty() { .None } else { .Some(existing[0].clone()) }
+}
+
+pub fn logical_aliases(columns: Vec<str>, datasource: SourceNode) -> std.BTreeMap<str, str> {
+    let physical = name_set(columns)
+    let out = std.BTreeMap.new<str, str>()
+    for child in datasource.children {
+        if child.kind != NodeKind.Field { continue }
+        let desired = dv.pycompat.strip_brackets(child.name)
+        if physical.contains(desired) || out.contains(desired) { continue }
+        if numbered_alias(desired) is .Some(candidate) && physical.contains(candidate) { out.insert(desired, candidate.clone()) }
+    }
+    out
+}
+
+priv fn numbered_alias(desired: str) -> Option<str> {
+    let found: Option<u64> = try desired.rfind(" (")
+    let open = found?
+    if open == 0 || !desired.ends_with(")") || desired.len() < open + 3 { return .None }
+    let inside = desired[open + 2..desired.len() - 1].clone()
+    if inside.contains(")") { return .None }
+    let start = inside.len()
+    while start > 0 && inside.byte(start - 1) >= '0' && inside.byte(start - 1) <= '9' { start -= 1 }
+    if start == inside.len() { return .None }
+    .Some("${desired[0..open]}${inside[start..]}")
+}
+
+priv fn sheet_key(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '$' { end -= 1 }
+    dv.pycompat.casefold(name[0..end])
+}
+
+pub fn referenced_excel_sheets(available_sheets: Vec<str>, federation: Option<std.json.Value>) -> Vec<str> fails { PackagedDataError } {
+    if available_sheets.is_empty() { fail packaged("The workbook contains no data tables") }
+    if federation is .Some(spec) {
+        let kind = view_text(spec, "kind") ?? ""
+        if kind != "table" && kind != "join" { fail packaged("Unsupported federation node") }
+    }
+    let leaves = relation_leaves(federation)
+    if leaves.is_empty() { return [available_sheets[0].clone()] }
+    let by_name = std.BTreeMap.new<str, str>()
+    for sheet in available_sheets { by_name.insert(sheet_key(sheet), sheet.clone()) }
+    let out: Vec<str> = []
+    for leaf in leaves {
+        let sheet = available_sheets[0].clone()
+        if by_name.get_cloned(sheet_key(leaf)) is .Some(found) {
+            sheet = found.clone()
+        } else if available_sheets.len() != 1 {
+            fail packaged("Federation table alias is absent from a multi-sheet workbook")
+        }
+        if position(out, sheet).is_none() { out.push(sheet) }
+    }
+    out
+}
+
+priv fn find_extract_bindings(datasource: SourceNode, data_root: str, member: str) -> std.BTreeMap<str, str> needs { std.sys.Fs } {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(all) = object_at(datasource.attributes, "extract_column_bindings") else { return out }
+    let .Object { keys, values } = all else { return out }
+    for i in 0..keys.len() {
+        let candidate = data_root.clone()
+        for part in keys[i].replace("\\", "/").split("/") { if !part.is_empty() && part != "." { candidate = join_path(candidate, part) } }
+        if !((try canonical_path(candidate)) is .Ok(resolved) && resolved == member) { continue }
+        if values[i] is .Object { keys: names, values: targets } {
+            for j in 0..names.len() { if targets[j].as_str() is .Some(target) { out.insert(names[j].clone(), target.clone()) } }
+        }
+        return out
+    }
+    out
+}

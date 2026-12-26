@@ -1,0 +1,164 @@
+namespace dv.ast_render_plan
+
+priv const FAILED: str = "{\"protocol\":\"dataviz.ast_render_plan.v4\",\"status\":\"error\"}"
+
+priv fn answer(input: [u8]) -> str { run(input).to_str() catch { std.Malformed { .. } => "malformed" } }
+
+test "a control starts with the filter saved in its sheets" {
+    let input = sample(PLAIN, PLACED, "{'operator':'eq','values':['East']}")?
+    change(mut input, "dashboards/0/attributes", tag("{'controls':[{'field':'Region'}]}")?)
+    assert shown(compile(input)?, "interaction_pages/0/filters/0/values") == "[['string','East']]"
+    change_text(mut input, "worksheets/0/filters", "[]")?
+    assert shown(compile(input)?, "interaction_pages/0/filters/0/values") == "[]"
+}
+
+test "pages keep their size texts and hidden sheets" {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':50000,'h':100000,'type-v2':'worksheet'}", "{}")?
+    change(mut input, "dashboards/0/attributes", tag("{'size':{'width':'1400','height':'800'}}")?)
+    for item in [("1", "{'type-v2':'text','text_content':'How to read'}"), ("2", "{'type-v2':'bitmap'}"), ("3", "{'type-v2':'text','text_content':'Next story point','hidden':'true'}")] {
+        change(mut input, "dashboards/0/zones/+", object_json([("name", text_json(item.0)), ("attributes", tag(item.1)?)]))
+    }
+    let hidden = look(input, "worksheets/0")
+    change(mut hidden, "name", text_json("Tooltip"))
+    change(mut hidden, "attributes", tag("{'hidden_window':true}")?)
+    change(mut input, "worksheets/+", hidden)
+    let output = compile(input)?
+    assert every(output, "visuals").len() == 3
+    assert look(output, "visuals/1/geometry/visibility").is_null()
+    assert shown(output, "visuals/2/geometry/visibility") == "'hidden'"
+    assert shown(output, "visuals/0/geometry/x") == "700.0"
+    assert shown(output, "visuals/0/geometry/height") == "800.0"
+    assert shown(output, "visuals/1/kind") == "'text_box'"
+    assert shown(output, "visuals/1/title") == "'How to read'"
+    assert shown(output, "capabilities/1/status") == "'unsupported'"
+}
+
+test "relative dates and layout normalization" {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", "{'x':50000,'w':100000,'h':100000,'name':'Sheet','z_order':'2'}", "{'relative_date':{'period':'MONTH','first_period':-1,'last_period':'0'},'filter_kind':'relative_date'}")?
+    let output = compile(input)?
+    assert shown(output, "visuals/0/geometry/x") == "640.0"
+    assert shown(output, "visuals/0/geometry/height") == "720.0"
+    assert shown(output, "visuals/0/geometry/z_index") == "2"
+    assert iso(739000)? == "2024-04-24"
+    assert every(output, "visuals/0/query/filters").len() == 2
+    assert shown(output, "visuals/0/query/filters/0/op") == "'gte'"
+    assert shown(output, "visuals/0/query/filters/0/values") == "[['string','2024-03-01']]"
+    assert shown(output, "visuals/0/query/filters/1/op") == "'lt'"
+    assert shown(output, "visuals/0/query/filters/1/values") == "[['string','2024-05-01']]"
+    assert shown(output, "capabilities/3/status") == "'supported'"
+}
+
+priv fn is_out_of_range(ordinal: i64, period: str, count: i64) -> bool {
+    let _ = shift_period(ordinal, period, count) catch { Fail { .. } => return true }
+    false
+}
+
+test "ordinal round trip and bounds" {
+    let ordinals: Vec<i64> = [1, 59, 60, 365, 366, 730120, 739000, MAX_ORDINAL]
+    for ordinal in ordinals {
+        let date = from_ordinal(ordinal)?
+        assert to_ordinal(date.year, date.month, date.day)? == ordinal
+    }
+    assert iso(1)? == "0001-01-01"
+    assert iso(MAX_ORDINAL)? == "9999-12-31"
+    assert is_out_of_range(MAX_ORDINAL, "day", 1)
+    assert is_out_of_range(1, "year", -1)
+    assert is_out_of_range(1, "month", -1)
+    assert is_out_of_range(0, "day", 0)
+}
+
+test "rejects unsupported coercions and shapes" {
+    assert answer(sample("{}", "{}", "{}")?.encode()).starts_with("{\"protocol\":\"dataviz.ast_render_plan.v4\",\"status\":\"ok\"")
+    assert answer(sample("{}", "{'x':[1]}", "{}")?.encode()) == FAILED
+    assert answer(sample("{'title':['x']}", "{}", "{}")?.encode()) == FAILED
+    for item in [("extra", "1"), ("worksheets/0/filters", "[5]"), ("today", "0"), ("today", "3652060"), ("protocol", "'x'"), ("filters/0/top_n", "'other'"), ("worksheets/0/forecast", "['string','x']"), ("calculations", "[{'name':'a','attributes':['mapping',[]],'grouped':true,'classification':{'supported':true,'reason':''}}]"), ("datasources/0/fields/0/unnamed", "[['null',null],['null',null]]"), ("model/parameters", "[{'name':'p','is_set':false,'default':'full'}]")] {
+        let bad = sample("{}", "{}", "{}")?
+        change_text(mut bad, item.0, item.1)?
+        assert answer(bad.encode()) == FAILED
+    }
+}
+
+test "roles dedupe and axis levels" {
+    let roles: Vec<Role> = []
+    add_role(mut roles, "x_axis", "field:A")
+    add_role(mut roles, "x_axis", "field:A")
+    add_role(mut roles, "x_axis", "field:B")
+    add_role(mut roles, "y_axis", "field:A")
+    assert roles.len() == 3
+    assert roles[1].name == "x_axis_2"
+    assert role_family("x_axis_2") == "x_axis"
+    assert role_family("lower_bound") == "lower_bound"
+    assert belongs(["A", "C"], ["A", "B", "C"])
+    assert !belongs(["C", "A"], ["A", "B", "C"])
+}
+
+priv fn is_decoded(source: str) -> bool {
+    let value = read_sample(source) catch { Fail { .. } => return false }
+    let _ = decode(value, 0) catch { Fail { .. } => return false }
+    true
+}
+
+test "tagged values keep their limits" {
+    for source in ["['null',null]", "['integer','0']", "['integer','-5']", "['decimal','.5']", "['decimal','5.']", "['decimal','+1e5']", "['tuple',[]]", "['mapping',[[['integer','1'],['null',null]],[['string','1'],['null',null]]]]"] { assert is_decoded(source) }
+    for source in ["['null',0]", "['integer','-0']", "['integer','01']", "['integer','+1']", "['integer',1]", "['decimal','inf']", "['decimal','nan']", "['decimal','1_0']", "['decimal','1e999']", "['decimal','.']", "['set',[]]", "['string']", "['mapping',[[['string','a']]]]", "['mapping',[[['string','a'],['null',null]],[['string','a'],['null',null]]]]"] { assert !is_decoded(source) }
+    let digits = "1"
+    for _ in 1..1300u64 { digits.push("1") }
+    assert is_decoded("['integer','$digits']")
+    assert !is_decoded("['integer','${digits}1']")
+    assert is_decoded("['decimal','${digits[0..64]}']")
+    assert !is_decoded("['decimal','${digits[0..65]}']")
+    let nested = "['null',null]"
+    for _ in 0..16u64 { nested = "['sequence',[$nested]]" }
+    assert is_decoded(nested)
+    assert !is_decoded("['sequence',[$nested]]")
+    let items = "['null',null]"
+    for _ in 0..16u64 { items = "$items,$items" }
+    assert is_decoded("['sequence',[$items]]")
+    assert !is_decoded("['sequence',[$items,['null',null]]]")
+}
+
+priv fn is_parsed(source: str) -> bool {
+    let _ = parse(source) catch { Fail { .. } => return false }
+    true
+}
+
+test "input keeps its byte depth string and number limits" {
+    for source in ["", "{", "]", "[1.0]", "[1e2]", "[-9223372036854775809]", "[18446744073709551616]", "[1,]", "[\"\\ud800\"]", "{\"a\":1,\"a\":1}", "[1] x"] { assert !is_parsed(source) }
+    for source in ["[-9223372036854775808]", "[18446744073709551615]", " [-0] ", "[\"\\ud83d\\ude00\"]"] { assert is_parsed(source) }
+    let nested = "1"
+    for _ in 0..120u64 { nested = "[$nested]" }
+    assert is_parsed(nested)
+    assert !is_parsed("[$nested]")
+    let long = "aaaaaaaaaaaaaaaa"
+    for _ in 0..14u64 { long = "$long$long" }
+    assert long.len() == MAX_STRING
+    assert is_parsed("\"$long\"")
+    assert !is_parsed("\"${long}a\"")
+    let spaces = Vec.filled(MAX_BYTES + 1, 32u8)
+    assert answer(spaces) == FAILED
+}
+
+test "work stops at its budget" {
+    let work: u64 = MAX_WORK - 2
+    spend(mut work, 2)?
+    let refused_work = false
+    spend(mut work, 1) catch { Fail { .. } => refused_work = true }
+    assert refused_work
+}
+
+test "titles and names follow the source text" {
+    let values = std.BTreeMap.new<str, str>()
+    values.insert("Zone", "East")
+    let input = sample("{}", "{}", "{}")?
+    change(mut input, "datasources/0/fields/+", object_json([("name", text_json("[Calculation_7]")), ("attributes", tag("{'caption':'Margin'}")?), ("unnamed", list_json([]))]))
+    let lookups = build_lookups(read_request(input)?)?
+    for item in [("<[Parameters].[Zone]>", "Sheet", "East"), ("<[ds].[none:Region:nk]>", "Sheet", "Sheet"), ("A::12", "", "A"), ("12::3", "", "12::3"), ("yr:Order Date:ok", "", "Order Date"), ("Total [Zone]  by\n x", "", "Total East by x"), ("Top: <[ds].[usr:Calculation_7:qk:3]>", "Sheet", "Top: Margin"), ("By <[gone].[yr:Calculation_7:ok]>", "", "By Margin"), ("none:Calculation_7:nk", "", "Margin"), ("<>", "", "<>"), (" > ", "", ">"), ("", "", "")] {
+        assert display_title(item.0, item.1, values, lookups) == item.2
+    }
+    for item in [("0.050000000000000003", "0.05"), ("-0.40000000000000002", "-0.4"), ("0.05", "0.05"), ("2024.01.02.03.04.05.06", "2024.01.02.03.04.05.06"), ("12345678901234567890", "12345678901234567890")] { assert short_number(item.0) == item.1 }
+    for item in [("[ds].[sum:Sales:qk:2]", "Sales"), ("[ds].[:Measure Names]", "Measure Names"), ("pcto:sum:Sales:QK", "Sales"), ("a:b:c", "a:b:c"), ("[ds].[avg:F: Rate (%):qk:1]", "F: Rate (%)"), ("pcto:sum:F: Rate:qk", "F: Rate")] { assert logical(item.0) == item.1 }
+    assert pill_prefixes("[ds].[avg:F: Rate (%):qk]").len() == 1 && pill_prefixes("pcto:sum:F: Rate:qk").len() == 2
+    assert lower("ÉİK") == "\u{fffd}i\u{307}k"
+    assert upper("ßé") == "SS\u{fffd}"
+    assert fold("ßſA") == "sssa"
+}

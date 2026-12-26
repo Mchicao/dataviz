@@ -1,0 +1,166 @@
+namespace dv.dax_parser.refresh_plan
+
+priv const LINK: str = r##"{"is_active":true,"from_table":"Tasks","to_table":"Derived","cardinality":"many_to_one","cross_filter":"onedirection","from_columns":["Group"],"to_columns":["Key"]}"##
+priv const GROUPED: str = "ADDCOLUMNS(VALUES(Tasks[Id]), \"N\", 1)"
+
+priv fn quoted(text: str) -> str { dv.dax_parser.serde.text_value(text).encode() }
+
+priv fn answer(input: str) -> str fails { std.Malformed } { respond(std.bytes.of_str(input)).to_str()? }
+
+priv fn refusal(reason: str) -> str { "{\"error\":\"$reason\"}" }
+
+priv fn calculated_field(name: str, kind: str, expression: str) -> str {
+    "{\"type\":\"calculated\",\"name\":${quoted(name)},\"dataType\":\"$kind\",\"expression\":${quoted(expression)}}"
+}
+
+priv fn projected_field(name: str, source: str) -> str {
+    "{\"type\":\"calculatedTableColumn\",\"name\":${quoted(name)},\"dataType\":\"int64\",\"sourceColumn\":${quoted(source)}}"
+}
+
+priv fn columns_plan(fields: str, existing: str) -> str fails { std.Malformed } {
+    answer("{\"calculated_columns\":{\"table\":\"Facts\",\"fields\":$fields,\"today\":\"2026-08-15\",\"columns\":$existing}}")?
+}
+
+priv fn table_with(expression: str, fields: str, relationships: str, remaining: str) -> str fails { std.Malformed } {
+    answer("{\"calculated_table\":{\"table\":\"Derived\",\"expression\":${quoted(expression)},\"fields\":$fields,\"today\":\"2026-08-15\",\"datasets\":[\"Job's log\",\"Tasks\"],\"relationships\":$relationships,$remaining}}")?
+}
+
+priv fn table_plan(expression: str, fields: str) -> str fails { std.Malformed } {
+    table_with(expression, fields, "[$LINK]", "\"remaining_rows\":100,\"remaining_cells\":99")?
+}
+
+test "column plans keep declared order types and formulas" {
+    let fields: Vec<str> = [
+        "{\"type\":\"data\",\"name\":\"Raw\",\"dataType\":\"variant\"}",
+        calculated_field("B", "Double", "[A] + 1"),
+        calculated_field("A", "dateTime", "TODAY()"),
+        calculated_field("C", "boolean", "TRUE()"),
+        calculated_field("D", "string", "\"x\""),
+    ]
+    assert columns_plan("[${std.text.join(fields, ",")}]", "[\"Raw\"]")? == r##"{"plan":{"worker":"calculated_columns","request":{"calculated":[{"expression":"[A] + 1","name":"B"},{"expression":"TODAY()","name":"A"},{"expression":"TRUE()","name":"C"},{"expression":"\"x\"","name":"D"}],"table":"Facts","today":"2026-08-15"},"bindings":[{"key":"B","name":"B","kind":"number"},{"key":"A","name":"A","kind":"datetime"},{"key":"C","name":"C","kind":"logical"},{"key":"D","name":"D","kind":"text"}],"source":null,"next":null}}"##
+    assert columns_plan("[]", "[\"Raw\"]")? == "{\"plan\":null}"
+}
+
+test "event functions select the event worker for the whole table" {
+    for (expression, worker) in [
+        ("path ([Id], [Parent])", "event_columns"),
+        ("1+PATHITEM([P], 1)", "event_columns"),
+        ("PATHLENGTH\n([P])", "event_columns"),
+        ("RankX\u{1f}(Facts, [A])", "event_columns"),
+        ("LOOKUPVALUE([A], [B], 1)", "event_columns"),
+        ("LOO\u{212a}UPVALUE([A], [B], 1)", "event_columns"),
+        ("MYPATH([A])", "calculated_columns"),
+        ("_PATH([A])", "calculated_columns"),
+        ("\u{e9}PATH([A])", "calculated_columns"),
+        ("[PATH] + 1", "calculated_columns"),
+    ] {
+        let response = columns_plan("[${calculated_field("One", "int64", "1")},${calculated_field("X", "int64", expression)}]", "[]")?
+        assert response.starts_with("{\"plan\":{\"worker\":\"$worker\",")
+    }
+}
+
+test "column failures keep their precedence" {
+    let valid = calculated_field("A", "int64", "1")
+    for (fields, reason) in [
+        ("null", "calculation_invalid"),
+        ("[$valid,null]", "calculation_invalid"),
+        ("[${calculated_field("", "int64", "1")}]", "calculation_invalid"),
+        ("[{\"type\":\"calculated\",\"name\":1}]", "calculation_invalid"),
+        ("[$valid,${calculated_field("a", "decimal", "")}]", "field_identity_conflict"),
+        ("[${calculated_field("Stra\u{df}e", "int64", "1")},${calculated_field("STRASSE", "int64", "1")}]", "field_identity_conflict"),
+        ("[${calculated_field("RAW", "decimal", "")}]", "column_type_unsupported"),
+        ("[{\"type\":\"calculated\",\"name\":\"A\",\"expression\":\"1\"}]", "column_type_unsupported"),
+        ("[${calculated_field("RAW", "int64", "")}]", "field_identity_conflict"),
+        ("[${calculated_field("A", "int64", " \u{1f}\n")}]", "calculation_invalid"),
+        ("[${calculated_field("A", "int64", "\"[REDACTED]\"")}]", "calculation_invalid"),
+    ] {
+        assert columns_plan(fields, "[\"Raw\"]")? == refusal(reason)
+    }
+    assert columns_plan("[${calculated_field("\u{131}", "int64", "1")}]", "[\"I\"]")?.starts_with("{\"plan\":{")
+}
+
+test "tables dispatch by expression and bind escaped sources" {
+    let fields = "[${projected_field("Amount", "[Va]]lue]")},${projected_field("Other", "[Other]")}]"
+    for (expression, worker, source, before, after) in [
+        (" {1}", "constructed_table", "null", "", ""),
+        ("\n generateseries (1, 2)", "constructed_table", "null", "", ""),
+        ("CALENDAR(MIN('Job''s log'[Day]), TODAY())", "calendar_table", "\"Job's log\"", "", ",\"today\":\"2026-08-15\""),
+        ("SELECTCOLUMNS(FILTER( Tasks , [Id] = 1), \"Id\", [Id])", "project_table", "\"Tasks\"", "\"calculated\":[],", ",\"relationship\":null"),
+    ] {
+        let wanted = "{\"plan\":{\"worker\":\"$worker\",\"request\":{$before\"expression\":${quoted(expression)},\"max_rows\":49$after},\"bindings\":[{\"key\":\"Va]lue\",\"name\":\"Amount\",\"kind\":\"int64\"},{\"key\":\"Other\",\"name\":\"Other\",\"kind\":\"int64\"}],\"source\":$source,\"next\":null}}"
+        assert table_plan(expression, fields)? == wanted
+    }
+}
+
+test "grouped tables carry the relationship and calculated fields" {
+    let expression = "ADDCOLUMNS(VALUES(Tasks[Group]), \"N\", 1)"
+    let key = projected_field("Renamed", "[Key]")
+    let response = table_plan(expression, "[$key,${calculated_field("Total", "double", "SUM(Tasks[Id])")}]")?
+    assert response == "{\"plan\":{\"worker\":\"project_table\",\"request\":{\"calculated\":[{\"expression\":\"SUM(Tasks[Id])\",\"name\":\"Total\"}],\"expression\":${quoted(expression)},\"max_rows\":99,\"relationship\":[\"Key\",\"Group\"]},\"bindings\":[{\"key\":\"Key\",\"name\":\"Renamed\",\"kind\":\"int64\"},{\"key\":\"Total\",\"name\":\"Total\",\"kind\":\"number\"}],\"source\":\"Tasks\",\"next\":null}}"
+    assert table_plan(expression, "[$key,${calculated_field("Key", "bad", "1")}]")? == refusal("field_identity_conflict")
+}
+
+test "ambiguous or unsupported relationships are refused" {
+    let fields = "[${projected_field("Key", "[Key]")}]"
+    let limits = "\"remaining_rows\":100,\"remaining_cells\":99"
+    let variants: Vec<str> = ["[]", "[null]", "[$LINK,$LINK]"]
+    for (given, changed) in [
+        ("\"is_active\":true", "\"is_active\":1"),
+        ("\"from_table\":\"Tasks\"", "\"from_table\":\"tasks\""),
+        ("\"to_table\":\"Derived\"", "\"to_table\":null"),
+        ("many_to_one", "one_to_one"),
+        ("onedirection", "bothdirections"),
+        ("[\"Key\"]", "[\"A\",\"B\"]"),
+        ("[\"Group\"]", "\"Group\""),
+        ("[\"Group\"]", "[1]"),
+    ] {
+        assert LINK.contains(given)
+        variants.push("[${LINK.replace(given, changed)}]")
+    }
+    for relationships in variants { assert table_with(GROUPED, fields, relationships, limits)? == refusal("calculation_relationship_unsupported") }
+    let inactive = LINK.replace("true", "false")
+    assert table_with(GROUPED, fields, "[$inactive,$LINK]", limits)?.starts_with("{\"plan\":{")
+}
+
+test "appended column failures wait until the table is built" {
+    let amount = projected_field("Amount", "[Value]")
+    let clash = table_plan("{1}", "[$amount,${calculated_field("AMOUNT", "int64", "1")}]")?
+    assert clash.starts_with("{\"plan\":{\"worker\":\"constructed_table\",")
+    assert clash.ends_with(",\"next\":{\"error\":\"field_identity_conflict\"}}}")
+    let ranked = table_plan("{1}", "[$amount,${calculated_field("Rank", "int64", "RANKX(Derived, [Amount])")}]")?
+    assert ranked.contains(",\"next\":{\"plan\":{\"worker\":\"event_columns\",")
+}
+
+test "table failures keep their precedence" {
+    let valid = "[${projected_field("A", "[A]")}]"
+    let plan = table_plan("FILTER(Tasks)", valid)?
+    assert plan.starts_with("{\"plan\":{\"worker\":\"project_table\",\"request\":{\"calculated\":[],\"expression\":\"FILTER(Tasks)\",")
+    assert plan.contains("\"source\":\"Tasks\"")
+    for (expression, fields, reason) in [
+        ("{1}", "[]", "source_columns_undeclared"),
+        ("{1}", "[${projected_field("A", "A")}]", "source_column_missing"),
+        ("{1}", "[${projected_field("A", "[")}]", "source_column_missing"),
+        ("{1}", "[${projected_field("A", "[]")}]", "field_identity_conflict"),
+        ("{1}", "[${projected_field("A", "[A]")},${projected_field("B", "[A]")}]", "field_identity_conflict"),
+        ("ROW(\"A\", 1)", valid.clone(), "calculation_unsupported"),
+        ("CALENDAR(1, 2)", valid.clone(), "calculation_unsupported"),
+        ("FILTER()", valid.clone(), "calculation_unsupported"),
+        ("FILTER('Tasks)", valid.clone(), "calculation_unsupported"),
+        ("FILTER('', TRUE())", valid.clone(), "calculation_unsupported"),
+        ("FILTER(Absent, TRUE())", valid.clone(), "calculation_dependency_missing"),
+        ("ADDCOLUMNS(FILTER(Absent, TRUE()), \"N\", 1)", valid.clone(), "calculation_dependency_missing"),
+    ] {
+        assert table_plan(expression, fields)? == refusal(reason)
+    }
+}
+
+test "malformed and oversized requests are refused" {
+    for input in ["", "{}", "[]", "{\"other\":{}}", "{\"calculated_columns\":{\"table\":\"T\"}}", "\"calculated_columns\""] {
+        assert answer(input)? == refusal("calculation_invalid")
+    }
+    let fields = "[${projected_field("Key", "[Key]")}]"
+    for limits in ["\"remaining_rows\":100,\"remaining_cells\":99,\"extra\":1", "\"remaining_rows\":-1,\"remaining_cells\":99", "\"remaining_rows\":1"] {
+        assert table_with(GROUPED, fields, "[$LINK]", limits)? == refusal("calculation_invalid")
+    }
+    assert answer(" ".repeat(BYTES + 1))? == refusal("hydration_budget")
+}

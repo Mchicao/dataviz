@@ -126,8 +126,12 @@ const SCALAR_FUNCS: &[&str] = &[
     "month",
     "day",
     "quarter",
+    "hour",
+    "minute",
+    "second",
     "date_add",
     "date_diff",
+    "date_trunc",
     "today",
     "now",
     "cast",
@@ -237,6 +241,7 @@ const FILTER_KEYS: &[&str] = &[
     "description",
     "viewer_hidden",
     "viewer_locked",
+    "context",
 ];
 const RLS_KEYS: &[&str] = &["name", "entity", "expression", "roles", "description"];
 const MODEL_KEYS: &[&str] = &[
@@ -812,6 +817,7 @@ fn parse_filter(raw: &Value) -> Result<Value, String> {
     let applies_to = string_list(object, "applies_to", "filter")?;
     let viewer_hidden = optional_bool(object, "viewer_hidden", false, "filter")?;
     let viewer_locked = optional_bool(object, "viewer_locked", false, "filter")?;
+    let context = optional_bool(object, "context", false, "filter")?;
     let name = required_str(object, "name", "filter")?;
     let target = parse_expression(target_raw)?;
     let operator = required_str(object, "operator", "filter")?;
@@ -846,7 +852,7 @@ fn parse_filter(raw: &Value) -> Result<Value, String> {
         _ if count != 1 => return Err(format!("{operator} requires exactly one value")),
         _ => {}
     }
-    Ok(ordered(vec![
+    let mut filter = vec![
         ("name", string(name)),
         ("target", target),
         ("operator", string(operator)),
@@ -855,7 +861,11 @@ fn parse_filter(raw: &Value) -> Result<Value, String> {
         ("description", string(description)),
         ("viewer_hidden", Value::Bool(viewer_hidden)),
         ("viewer_locked", Value::Bool(viewer_locked)),
-    ]))
+    ];
+    if context {
+        filter.push(("context", Value::Bool(true)));
+    }
+    Ok(ordered(filter))
 }
 
 fn parse_rls(raw: &Value) -> Result<Value, String> {

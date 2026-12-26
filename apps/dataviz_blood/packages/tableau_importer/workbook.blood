@@ -1,0 +1,179 @@
+namespace dv.tableau_importer
+
+priv struct Windows {
+    positions: std.BTreeMap<(str, str), u64>
+    hidden: std.BTreeMap<(str, str), ()>
+}
+
+priv struct Page {
+    order: u64
+    node: Node
+}
+
+priv fn read_windows(d: dv.tableau_parser.xml.Document, mut s: State, root: u64) -> Windows {
+    let out = Windows { positions: std.BTreeMap.new<(str, str), u64>(), hidden: std.BTreeMap.new<(str, str), ()>() }
+    let .Some(container) = child(d, root, "windows") else { return out }
+    let index: u64 = 0
+    for window in d.child_elements(container) {
+        let key = (attribute(d, window, "class"), attribute(d, window, "name"))
+        if says(d, window, "hidden", "true") { out.hidden.insert(key.clone(), ()) }
+        if child(d, window, "simple-id") is .Some(id) {
+            s.window_names.insert(dv.pycompat.upper(attribute(d, id, "uuid")), key.1.clone())
+        }
+        if !out.positions.contains(key) { out.positions.insert(key, index) }
+        index += 1
+    }
+    out
+}
+
+priv fn arranged(windows: Windows, class: str, move nodes: Vec<Node>) -> Vec<Node> {
+    let pages: Vec<Page> = []
+    for node in move nodes {
+        let key = (class.clone(), node.name.clone())
+        if windows.hidden.contains(key) { put(mut node.attributes, "hidden_window", bool_json(true)) }
+        pages.push(Page { order: windows.positions.get_cloned(key) ?? std.u64.MAX, node: move node })
+    }
+    pages.sort_by { a, b => a.order.cmp(b.order) }
+    let out: Vec<Node> = []
+    for page in move pages { out.push(page.node) }
+    out
+}
+
+priv fn date_columns(mut s: State, source: str, week_start: str, columns: Vec<Node>) -> Vec<Node> fails { Rejected } {
+    let titles = std.BTreeMap.new<str, str>()
+    for column in columns {
+        let key = dv.pycompat.strip_brackets(column.name)
+        if !titles.contains(key) { titles.insert(key, string_at(column.attributes, "caption") ?? "") }
+    }
+    let out: Vec<Node> = []
+    let names = std.BTreeMap.new<str, ()>()
+    for (field, _) in s.date_fields.entries_cloned() {
+        let (base, at) = field
+        let part = DATE_PARTS[at].clone()
+        let name = "$base (${part.label})"
+        let .Some(caption) = titles.get_cloned(dv.pycompat.strip_brackets(base)) else { continue }
+        if titles.contains(dv.pycompat.strip_brackets("[$name]")) || names.contains(name) { continue }
+        names.insert(name.clone(), ())
+        let title = if caption.is_empty() { base } else { caption }
+        let datatype = if part.formula.starts_with("DATETRUNC") { "date" } else { "integer" }
+        let formula = part.formula.replace("{}", "[$base]").replace("<start>", week_start)
+        out.push(derived_node(mut s, DerivedColumn {
+            source: source.clone(),
+            group: "date part",
+            name: name.clone(),
+            path_name: "[$name]",
+            caption: "${part.caption} $title",
+            datatype,
+            formula,
+            scale: "ordinal",
+        })?)
+    }
+    out
+}
+
+priv fn starts_monday(d: dv.tableau_parser.xml.Document, all: Vec<u64>) -> bool {
+    for node in all {
+        if d.has_local_name(node, "date-options") { return says(d, node, "start-of-week", "monday") }
+    }
+    false
+}
+
+priv fn add_dependencies(
+    d: dv.tableau_parser.xml.Document, mut s: State, dependencies: Vec<u64>, mut source: Node,
+) fails { Rejected } {
+    let existing = std.BTreeMap.new<str, ()>()
+    for column in source.children {
+        if column.kind == "field" || column.kind == "calculation" || column.kind == "parameter" {
+            existing.insert(column.name.clone(), ())
+        }
+    }
+    for i in 0..dependencies.len() {
+        let name = first(d, dependencies[i], ["name", "caption"], "")
+        if name.is_empty() || existing.contains(name) { continue }
+        existing.insert(move name, ())
+        source.children.push(column(d, mut s, dependencies[i], source.name, 100000 + i)?)
+    }
+}
+
+priv fn add_derived(mut s: State, move linked: Vec<Node>, week_start: str, mut source: Node) fails { Rejected } {
+    source.children.append_move(move linked)
+    let derived = date_columns(mut s, source.name, week_start, source.children)?
+    source.children.append_move(move derived)
+    let shares = share_columns(mut s, source.name, source.children)?
+    source.children.append_move(move shares)
+}
+
+priv fn shared_filters(d: dv.tableau_parser.xml.Document, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(views) = child(d, root, "shared-views") else { return out }
+    for view in d.child_elements(views) { out.append_copy(elements(d, view, "filter")) }
+    out
+}
+
+priv fn read_children(d: dv.tableau_parser.xml.Document, mut s: State, root: u64, name: str) -> Vec<Node> fails { Rejected } {
+    let out: Vec<Node> = []
+    let count: u64 = 0
+    let windows = read_windows(d, mut s, root)
+    let shared = shared_filters(d, root)
+    for node in d.child_elements(root) {
+        let kind = tag(d, node)
+        if kind == "datasources" {
+            out.append_move(datasources(d, mut s, node)?)
+        } else if kind == "worksheets" {
+            let pages = worksheets(d, mut s, node, shared)?
+            out.append_move(arranged(windows, "worksheet", move pages))
+        } else if kind == "dashboards" {
+            let pages = dashboards(d, mut s, node)?
+            out.append_move(arranged(windows, "dashboard", move pages))
+        } else if kind == "actions" {
+            out.append_move(actions(d, mut s, node, name, "workbook")?)
+        } else if kind == "datasource-relationships" {
+            known_structure(d, mut s, node, LINK_TAGS, NO_TAGS)?
+        } else {
+            count += 1
+            out.push(unknown(d, mut s, node, "workbook", name, count)?)
+        }
+    }
+    out
+}
+
+priv fn workbook(d: dv.tableau_parser.xml.Document, mut s: State, name: str) -> Node fails { Rejected } {
+    let root = d.root_element()
+    let children = read_children(d, mut s, root, name)?
+    let all = walk(d, mut s, root)?
+    let links = blend_links(d, mut s, all)
+    let week_start = if starts_monday(d, all) { "monday" } else { "sunday" }
+    let positions = std.BTreeMap.new<str, u64>()
+    let dependencies: Vec<Vec<u64>> = []
+    for node in all {
+        if !d.has_local_name(node, "datasource-dependencies") { continue }
+        let source = attribute(d, node, "datasource")
+        if source.is_empty() { continue }
+        let at = positions.get_cloned(source) ?? dependencies.len()
+        if at == dependencies.len() {
+            positions.insert(move source, at)
+            dependencies.push([])
+        }
+        dependencies[at].append_copy(elements(d, node, "column"))
+    }
+    for i in 0..children.len() {
+        if children[i].kind != "datasource" { continue }
+        let columns: Vec<u64> = if positions.get_cloned(children[i].name) is .Some(at) { dependencies[at].clone() } else { [] }
+        add_dependencies(d, mut s, columns, mut children[i])?
+    }
+    for i in 0..children.len() {
+        if children[i].kind != "datasource" { continue }
+        let linked = link_columns(d, mut s, all, children, children[i].name)?
+        add_derived(mut s, move linked, week_start, mut children[i])?
+    }
+    choose_empty_values(mut s, mut children)?
+    read_set_values(mut children)
+    let attrs = attributes()
+    put(mut attrs, "version", text_json(attribute(d, root, "version")))
+    put(mut attrs, "attrib", object(read_attributes(d, mut s, root)?))
+    if !links.is_empty() { put(mut attrs, "blend_links", list_json(move links)) }
+    let unrecognized: Vec<str> = []
+    for (found, _) in s.unrecognized.entries_cloned() { unrecognized.push(found.clone()) }
+    if !unrecognized.is_empty() { put(mut attrs, "unrecognized_elements", texts_json(unrecognized)) }
+    new_node(mut s, ["workbook", name.clone()], "document", "workbook", name, move attrs, .Null, move children)?
+}

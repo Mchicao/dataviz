@@ -78,6 +78,21 @@ describe('offline geographic resolution', () => {
 });
 
 describe('MapVisualAdvanced polygons, heatmap, clustering, zoom, and unresolved regions', () => {
+  it('opens a density map as heat and follows a style change', () => {
+    const select = vi.fn();
+    const visual: InterpretedVisual = {
+      geometry: {}, kind: 'map', name: 'orders', supported: true, title: 'Orders',
+      roles: { location: { data: ['California', 'Texas'], ref: 'field:State' }, value: { data: [5, 3], ref: 'measure:Orders' } },
+    };
+    const { container, rerender } = render(<MapVisualAdvanced initialAtlas={SAMPLE_ATLAS} visual={visual} onDataSelect={select} />);
+    expect(container.querySelector('[data-map-layer="heatmap"]')).toBeNull();
+    rerender(<MapVisualAdvanced initialAtlas={SAMPLE_ATLAS} visual={{ ...visual, map_style: 'density' }} onDataSelect={select} />);
+    const heat = container.querySelector('[data-map-layer="heatmap"]');
+    expect(heat).not.toBeNull();
+    fireEvent.click(heat!.querySelector('[role="button"]')!);
+    expect(select.mock.calls[0].slice(1, 3)).toEqual(['field:State', 'California']);
+  });
+
   it('renders choropleth polygons, cross-filters on click, switches to heatmap, zooms, and exposes unresolved regions', () => {
     const onDataSelect = vi.fn();
     const visual: InterpretedVisual = {
@@ -92,16 +107,22 @@ describe('MapVisualAdvanced polygons, heatmap, clustering, zoom, and unresolved 
       title: 'Sales by State',
     };
 
-    const { container } = render(
+    const { container, rerender } = render(
       <MapVisualAdvanced visual={visual} initialAtlas={SAMPLE_ATLAS} onDataSelect={onDataSelect} />,
     );
 
     const polygonLayer = container.querySelector('[data-map-layer="polygons"]');
     expect(polygonLayer).not.toBeNull();
-    const caPath = container.querySelector('[data-region-id="US-CA"]');
-    expect(caPath).not.toBeNull();
-    fireEvent.click(caPath as Element);
+    const caPath = screen.getByRole('button', { name: /^California:/ });
+    expect(caPath.tabIndex).toBe(0);
+    expect(caPath.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(caPath);
     expect(onDataSelect).toHaveBeenCalledWith(visual, 'field:State', 'California');
+    fireEvent.keyDown(caPath, { key: 'Enter' });
+    expect(onDataSelect).toHaveBeenCalledTimes(2);
+    rerender(<MapVisualAdvanced visual={visual} initialAtlas={SAMPLE_ATLAS} onDataSelect={onDataSelect}
+      selectedFieldRef="field:State" selectedValue="California" />);
+    expect(caPath.getAttribute('aria-pressed')).toBe('true');
 
     fireEvent.click(screen.getByRole('button', { name: 'Ver sin ubicar (1)' }));
     expect(screen.getByRole('list', { name: 'Regiones sin ubicar' }).textContent).toContain('Atlantis');
@@ -216,6 +237,7 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
       plan: {
         bookmarks: [{ id: 'authored-1', name: 'Authored Baseline', target_page_id: 'Overview' }],
         interactions: [],
+        metadata: { page_titles: { Overview: 'Sales overview' } },
         schema_version: RENDER_PLAN_SCHEMA_VERSION,
         visuals: [
           {
@@ -309,20 +331,21 @@ describe('SaaS remoteBookmarks wiring without localStorage fallback', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
     await expect(screen.findByText('Authored Baseline')).resolves.toBeTruthy();
     expect(screen.getByText('Colleague View')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Delete bookmark Authored Baseline' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Delete bookmark Colleague View' })).toBeNull();
+    expect(screen.getAllByText(/Página: Sales overview \| Filtros: 0/)).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'Eliminar marcador Authored Baseline' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Eliminar marcador Colleague View' })).toBeNull();
 
-    fireEvent.change(screen.getByLabelText('New bookmark name'), { target: { value: 'My Cloud View' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    fireEvent.change(screen.getByLabelText('Nombre del marcador nuevo'), { target: { value: 'My Cloud View' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
     await screen.findByText('My Cloud View');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Share bookmark My Cloud View' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Compartir marcador My Cloud View' }));
     fireEvent.change(screen.getByLabelText('Visibilidad del marcador'), { target: { value: 'shared' } });
     fireEvent.change(screen.getByLabelText('Usuarios autorizados'), { target: { value: 'carol' } });
     fireEvent.click(screen.getByRole('button', { name: 'Guardar uso compartido' }));
     await waitFor(() => expect(calls.some((call) => call.url.endsWith('/share'))).toBe(true));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete bookmark My Cloud View' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Eliminar marcador My Cloud View' }));
     await waitFor(() => expect(screen.queryByText('My Cloud View')).toBeNull());
 
     expect(window.localStorage).toHaveLength(0);

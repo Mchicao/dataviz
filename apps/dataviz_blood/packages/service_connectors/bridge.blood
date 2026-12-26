@@ -1,0 +1,71 @@
+namespace dv.service_connectors
+
+@derive(Eq)
+pub enum ConnectorInputError {
+    Value { message: str }
+    Key { message: str }
+    Overflow { message: str }
+    Unsupported { message: str }
+    Bridge { message: str }
+}
+
+pub fn ConnectorInputError.message(problem: ConnectorInputError) -> str {
+    match problem {
+        .Value { message } | .Key { message } | .Overflow { message } | .Unsupported { message } | .Bridge { message } => message.clone(),
+    }
+}
+
+priv fn invalid_value(message: str) -> ConnectorInputError { ConnectorInputError.Value { message: message.clone() } }
+
+priv fn missing_key(name: str) -> ConnectorInputError { ConnectorInputError.Key { message: name.clone() } }
+
+priv fn member_text(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+pub fn header_positions(keys: Vec<str>, name: str) -> Vec<u64> fails { ConnectorInputError } {
+    [i for i in 0..keys.len() if std.text.lower(dv.pycompat.lower(keys[i])) == name]
+}
+
+priv fn parse_retry_after(raw: str, now: std.time.Timestamp) -> Option<f64> {
+    if dv.pycompat.parse_float(raw) is .Some(value) { return .Some(value) }
+    let .Some(date) = parse_http_date(raw) else { return .None }
+    .Some(seconds_until(date, now))
+}
+
+priv fn power_of_two(exponent: i64) -> f64 {
+    if exponent < -1023 { return 0.0 }
+    let out: f64 = 1.0
+    let factor: f64 = if exponent < 0 { 0.5 } else { 2.0 }
+    let steps = if exponent < 0 { 0 - exponent } else { exponent }
+    for i in 0..steps { out = out * factor }
+    out
+}
+
+pub fn retry_delay(headers: std.BTreeMap<str, str>, attempt: i64, now: std.time.Timestamp) -> f64 fails { ConnectorInputError } {
+    let entries = headers.entries_cloned()
+    let found = header_positions([entry.0.clone() for entry in entries], "retry-after")?
+    let retry_after = if found.is_empty() { "1" } else { entries[found[0]].1.clone() }
+    if parse_retry_after(retry_after, now) is .Some(seconds) { return if seconds > 0.0 { seconds } else { 0.0 } }
+    if attempt > 1023 { fail ConnectorInputError.Overflow { message: "int too large to convert to float" } }
+    power_of_two(attempt)
+}
+
+pub fn http_outcome(status: i64, attempt: i64, max_retries: i64) -> str fails { ConnectorInputError } {
+    if (status == 429 || status == 502 || status == 503 || status == 504) && attempt < max_retries { return "retry" }
+    match status {
+        401 => "authentication",
+        403 => "authorization",
+        404 => "not_found",
+        429 => "rate_limited",
+        _ => "source_error",
+    }
+}
+
+pub fn cursor_repeated(cursor: str, seen: Vec<str>) -> bool fails { ConnectorInputError } { seen.contains(cursor) }
+
+pub fn cursor_repeated_bytes(cursor: [u8], seen: Vec<Vec<u8>>) -> bool fails { ConnectorInputError } {
+    for i in 0..seen.len() { if seen[i].view_of() == cursor { return true } }
+    false
+}

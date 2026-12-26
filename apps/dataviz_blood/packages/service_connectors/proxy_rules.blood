@@ -1,0 +1,175 @@
+namespace dv.service_connectors
+
+pub struct Proxy {
+    priv scheme: str
+    priv host: str
+    priv port: u16
+    priv authorization: str
+}
+
+impl std.Show for Proxy {
+    fn show(x: Self, mut s: str) { s.push("Proxy { place: ${x.scheme}://${authority_of(x.host, x.port)}, authenticated: ${!x.authorization.is_empty()} }") }
+}
+
+pub struct ProxyRules {
+    priv plain: Option<Proxy>
+    priv secure: Option<Proxy>
+    priv exempt: str
+    priv roots: Vec<(str, str)> = []
+}
+
+impl std.Show for ProxyRules {
+    fn show(x: Self, mut s: str) { s.push("ProxyRules { plain: ${x.plain.is_some()}, secure: ${x.secure.is_some()} }") }
+}
+
+pub fn ProxyRules.none() -> ProxyRules { ProxyRules { plain: .None, secure: .None, exempt: "" } }
+
+pub fn ProxyRules.from_lookup(environment: (str) -> Option<str>) -> ProxyRules {
+    if environment("REQUEST_METHOD").is_some() { return ProxyRules.none() }
+    let shared = parse_proxy(environment("ALL_PROXY") ?? environment("all_proxy") ?? "")
+    let plain = parse_proxy(environment("HTTP_PROXY") ?? environment("http_proxy") ?? "")
+    let secure = parse_proxy(environment("HTTPS_PROXY") ?? environment("https_proxy") ?? "")
+    ProxyRules {
+        plain: if plain.is_some() { plain } else { shared.clone() },
+        secure: if secure.is_some() { secure } else { shared },
+        exempt: environment("NO_PROXY") ?? environment("no_proxy") ?? "",
+        roots: [(name.clone(), environment(name) ?? "") for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] if environment(name).is_some()],
+    }
+}
+
+pub fn ProxyRules.from_environment() -> ProxyRules needs { std.sys.Env } { ProxyRules.from_lookup({ name => std.sys.Env.var(name) }) }
+
+pub fn ProxyRules.route(rules: ProxyRules, secure: bool, host: str) -> Option<Proxy> {
+    let chosen = if secure { rules.secure.clone() } else { rules.plain.clone() }
+    if chosen.is_none() || is_exempt(rules.exempt, bare_host(host)) { .None } else { chosen }
+}
+
+priv fn bare_host(host: str) -> str {
+    if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+}
+
+priv fn authority_of(host: str, port: u16) -> str { if host.contains(":") { "[$host]:$port" } else { "$host:$port" } }
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn percent_decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '%' && at + 2 < text.len() && hex_digit(text.byte(at + 1)) is .Some(high) && hex_digit(text.byte(at + 2)) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            at += 3
+        } else {
+            out.push_byte(text.byte(at))
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn basic_authorization(userinfo: str) -> str {
+    let split: Option<u64> = try userinfo.find(":")
+    let user = percent_decoded(userinfo[..split ?? userinfo.len()])
+    let password = if split is .Some(at) { percent_decoded(userinfo[at + 1..]) } else { "" }
+    "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password"), .Standard)}"
+}
+
+priv fn is_proxy_scheme(scheme: str) -> bool {
+    match scheme {
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" => true,
+        _ => false,
+    }
+}
+
+priv fn authority_end(text: str) -> u64 {
+    for i in 0..text.len() {
+        if text.byte(i) is '/' | '?' | '#' { return i }
+    }
+    text.len()
+}
+
+priv fn split_port(place: str) -> Option<(str, str)> {
+    if place.starts_with("[") {
+        let closing: Option<u64> = try place.find("]")
+        let .Some(end) = closing else { return .None }
+        let rest = place[end + 1..].clone()
+        if !rest.is_empty() && !rest.starts_with(":") { return .None }
+        return .Some((place[1..end].clone(), if rest.is_empty() { "" } else { rest[1..].clone() }))
+    }
+    let colon: Option<u64> = try place.find(":")
+    let .Some(at) = colon else { return .Some((place.clone(), "")) }
+    if place[at + 1..].contains(":") { return .None }
+    .Some((place[..at].clone(), place[at + 1..].clone()))
+}
+
+priv fn parse_proxy(text: str) -> Option<Proxy> {
+    for i in 0..text.len() {
+        if text.byte(i) <= 0x20 || text.byte(i) >= 0x7f { return .None }
+    }
+    let marker: Option<u64> = try text.find("://")
+    let scheme = if marker is .Some(at) { std.text.ascii_lower_str(text[..at].clone()) } else { "http" }
+    if !is_proxy_scheme(scheme) { return .None }
+    let rest = if marker is .Some(at) { text[at + 3..].clone() } else { text.clone() }
+    let end = authority_end(rest)
+    if marker.is_none() && end < rest.len() { return .None }
+    let authority = rest[..end].clone()
+    let at_sign: Option<u64> = try authority.find("@")
+    let place = if at_sign is .Some(at) { authority[at + 1..].clone() } else { authority.clone() }
+    let .Some((host, port)) = split_port(place) else { return .None }
+    if host.is_empty() { return .None }
+    let number: Option<u16> = try std.num.parse_u16(port)
+    let usual: u16 = if scheme == "https" { 443 } else { 80 }
+    .Some(Proxy { scheme, host, port: number ?? usual, authorization: if at_sign is .Some(at) { basic_authorization(authority[..at]) } else { "" } })
+}
+
+priv fn address_bytes(address: std.sys.IpAddr) -> Vec<u8> {
+    match address {
+        .V4(narrow) => std.slice.to_vec(narrow.octets()),
+        .V6(wide) => std.slice.to_vec(wide.octets()),
+    }
+}
+
+priv fn read_address(text: str) -> Option<std.sys.IpAddr> { try std.sys.IpAddr.parse(text) }
+
+priv fn in_network(rule: str, address: std.sys.IpAddr) -> bool {
+    let slash: Option<u64> = try rule.find("/")
+    let .Some(network) = read_address(rule[..slash ?? rule.len()]) else { return false }
+    let base = address_bytes(network)
+    let bytes = address_bytes(address)
+    if base.len() != bytes.len() { return false }
+    let whole = base.len() * 8
+    let prefix = if slash is .Some(at) { std.num.parse_u64(rule[at + 1..].clone()) ?? whole + 1 } else { whole }
+    if prefix > whole { return false }
+    for i in 0..prefix {
+        let shift = (7 - i % 8).to_u8()
+        if ((base[i / 8] ^ bytes[i / 8]) >> shift) & 1 != 0 { return false }
+    }
+    true
+}
+
+priv fn in_domain(rule: str, host: str) -> bool {
+    if rule == "*" { return true }
+    let name = if rule.starts_with(".") { rule[1..].clone() } else { rule.clone() }
+    if name.is_empty() { return false }
+    host == name || host.ends_with(".$name")
+}
+
+priv fn is_exempt(list: str, host: str) -> bool {
+    let address = read_address(host)
+    let name = std.text.ascii_lower_str(host)
+    for part in list.split(",") {
+        let rule = std.text.ascii_lower_str(part.trim())
+        if rule.is_empty() { continue }
+        if address is .Some(found) {
+            if in_network(rule, found) { return true }
+        } else if in_domain(rule, name) {
+            return true
+        }
+    }
+    false
+}

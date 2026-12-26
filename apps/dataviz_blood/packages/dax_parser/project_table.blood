@@ -1,0 +1,191 @@
+namespace dv.dax_parser.project_table
+
+pub const BYTES: u64 = 8388608
+priv const CELLS: u64 = 250000
+priv const INPUT_TEXT: u64 = 65536
+priv const REQUEST_FIELDS: [str; 5] = ["expression", "source", "max_rows", "calculated", "relationship"]
+
+pub struct Relationship {
+    pub target: str
+    pub foreign: str
+}
+
+pub struct Request {
+    pub expression: str
+    pub source: dv.dax_parser.tables.Source
+    pub max_rows: u64
+    pub calculated: Vec<dv.dax_parser.tables.Calculation>
+    pub relationship: Option<Relationship>
+}
+
+priv struct Projection {
+    filter: Option<Expr>
+    extra: Vec<Expr>
+    select: Vec<Expr>
+}
+
+priv fn add_name(mut columns: Vec<str>, name: str) fails { Unsupported } {
+    if !dv.dax_parser.chars.is_name(name) || columns.len() >= 256 || index_of(columns, name).is_some() { fail Unsupported {} }
+    columns.push(name.clone())
+}
+
+priv fn read_input(mut p: Parser, source: dv.dax_parser.tables.Source) -> Option<Expr> fails { Unsupported } {
+    let filter = take(mut p, "FILTER")
+    if filter { require(mut p, "(")? }
+    let values = take(mut p, "VALUES")
+    if values { require(mut p, "(")? }
+    table_token(mut p, source)?
+    if values { require(mut p, ")")? }
+    if !filter { return .None }
+    require(mut p, ",")?
+    let predicate = expression(mut p, source, source.columns)?
+    require(mut p, ")")?
+    .Some(predicate)
+}
+
+priv fn read_pairs(mut p: Parser, source: dv.dax_parser.tables.Source, fields: Vec<str>, mut names: Vec<str>) -> Vec<Expr> fails { Unsupported } {
+    let expressions: Vec<Expr> = []
+    loop {
+        require(mut p, ",")?
+        add_name(mut names, name_token(mut p)?)?
+        require(mut p, ",")?
+        expressions.push(expression(mut p, source, fields)?)
+        if take(mut p, ")") { return expressions }
+    }
+}
+
+priv fn read_projection(mut p: Parser, source: dv.dax_parser.tables.Source, mut columns: Vec<str>) -> Projection fails { Unsupported } {
+    let fields = source.columns.clone()
+    let filter: Option<Expr> = .None
+    let extra: Vec<Expr> = []
+    if take(mut p, "VAR") {
+        let variable = variable_token(mut p)?
+        sequence(mut p, ["=", "ADDCOLUMNS", "("])?
+        filter = read_input(mut p, source)?
+        extra = read_pairs(mut p, source, source.columns, mut fields)?
+        sequence(mut p, ["RETURN", "SELECTCOLUMNS", "(", variable])?
+    } else {
+        sequence(mut p, ["SELECTCOLUMNS", "("])?
+        filter = read_input(mut p, source)?
+    }
+    let names: Vec<str> = []
+    let select = read_pairs(mut p, source, fields, mut names)?
+    if columns.is_empty() {
+        columns = names
+    } else if names.len() != columns.len() {
+        fail Unsupported {}
+    }
+    Projection { filter, extra, select }
+}
+
+priv fn is_accepted_cell(value: std.json.Value) -> bool {
+    match value {
+        .List { .. } => false,
+        .Object { .. } => false,
+        .Number { value: found } => found.text.len() <= NUMBER_TEXT && dv.dax_parser.serde.number_f64(value).is_some(),
+        .Str { value: found } => found.len() <= INPUT_TEXT,
+        _ => true,
+    }
+}
+
+priv fn is_valid_request(request: Request) -> bool {
+    let width = request.source.columns.len()
+    if !dv.dax_parser.chars.is_name(request.source.table) || width == 0 || width > 256 || request.source.rows.len() > CELLS / width
+        || request.max_rows == 0 || request.calculated.len() > 32 {
+        return false
+    }
+    for i in 0..width {
+        let name = request.source.columns[i]
+        if !dv.dax_parser.chars.is_name(name) || index_of(request.source.columns, name) != .Some(i) { return false }
+    }
+    for row in request.source.rows {
+        if row.len() != width { return false }
+        for cell in row { if !is_accepted_cell(cell) { return false } }
+    }
+    true
+}
+
+priv fn project(plan: Projection, given: Vec<std.json.Value>, mut budget: Budget, mut remaining: u64) -> Vec<std.json.Value> fails { Unsupported } {
+    let row = given.clone()
+    for expr in plan.extra {
+        let value = evaluate(expr, row, mut budget)?
+        row.push(value)
+    }
+    let projected: Vec<std.json.Value> = []
+    for expr in plan.select {
+        let value = evaluate(expr, row, mut budget)?
+        if value is .Str { value: found } {
+            if found.len() > remaining { fail Unsupported {} }
+            remaining -= found.len()
+        }
+        projected.push(value)
+    }
+    projected
+}
+
+priv fn compute(request: Request) -> dv.dax_parser.tables.Response fails { Unsupported } {
+    if !is_valid_request(request) { fail Unsupported {} }
+    let p = new_parser(request.expression)?
+    let output = dv.dax_parser.tables.Response { columns: [], rows: [] }
+    let union = take(mut p, "UNION")
+    if union { require(mut p, "(")? }
+    let plans: Vec<Projection> = [read_projection(mut p, request.source, mut output.columns)?]
+    if union {
+        while take(mut p, ",") { plans.push(read_projection(mut p, request.source, mut output.columns)?) }
+        if plans.len() < 2 { fail Unsupported {} }
+        require(mut p, ")")?
+    }
+    done(p)?
+    let budget = Budget { steps: STEPS, text: COPIED_BYTES }
+    let limit = std.num.min<u64>(request.max_rows, CELLS / (output.columns.len() + request.calculated.len()))
+    let remaining = BYTES
+    for plan in plans {
+        for row in request.source.rows {
+            if plan.filter is .Some(filter) && !truth(evaluate(filter, row, mut budget)?)? { continue }
+            if output.rows.len() >= limit { fail Unsupported {} }
+            output.rows.push(project(plan, row, mut budget, mut remaining)?)
+        }
+    }
+    if request.relationship is .Some(relation) {
+        if request.calculated.is_empty() || union { fail Unsupported {} }
+        calculate(mut output, request.source, relation, request.calculated, mut budget)?
+    } else if !request.calculated.is_empty() {
+        fail Unsupported {}
+    }
+    output
+}
+
+pub fn compute_typed(request: Request) -> Option<dv.dax_parser.tables.Response> {
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request)
+    response
+}
+
+priv fn read_relationship(value: std.json.Value) -> Option<Relationship> fails { dv.dax_parser.serde.Invalid } {
+    let .Some(found) = dv.dax_parser.serde.slot(value, REQUEST_FIELDS, 4) else { return .None }
+    if found.is_null() { return .None }
+    let names = dv.dax_parser.serde.text_list(found)?
+    if names.len() != 2 { fail dv.dax_parser.serde.Invalid {} }
+    .Some(Relationship { target: names[0].clone(), foreign: names[1].clone() })
+}
+
+pub fn read_request(value: std.json.Value) -> Request fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(value, REQUEST_FIELDS)?
+    Request {
+        expression: dv.dax_parser.serde.text(value, REQUEST_FIELDS, 0)?,
+        source: dv.dax_parser.tables.source(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 1)?)?,
+        max_rows: dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 2)?)?,
+        calculated: dv.dax_parser.tables.calculations(dv.dax_parser.serde.required(value, REQUEST_FIELDS, 3)?)?,
+        relationship: read_relationship(value)?,
+    }
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    if input.len() > BYTES { return dv.dax_parser.tables.unsupported() }
+    let response = try {
+        compute(read_request(dv.dax_parser.serde.parse(input)?)?)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return dv.dax_parser.tables.unsupported(),
+        Unsupported { .. } => return dv.dax_parser.tables.unsupported(),
+    }
+    dv.dax_parser.tables.encoded(response, BYTES)
+}

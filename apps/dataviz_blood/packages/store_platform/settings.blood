@@ -1,0 +1,94 @@
+namespace dv.store_platform
+
+pub const DEFAULT_MAX_QUERY_ROWS: i64 = 10000
+
+@derive(Copy, Eq, Show)
+pub struct LifecycleSettings {
+    pub enabled: bool = false
+    pub lease_seconds: f64 = 300.0
+    pub gc_grace_seconds: f64 = 3600.0
+}
+
+priv fn lifecycle_seconds(name: str) -> Option<f64> needs { std.sys.Env } fails { dv.service_core.ServiceError } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    let parsed = dv.pycompat.parse_float(raw)
+    if parsed is .Some(seconds) && !std.f64.is_nan(seconds) && !std.f64.is_infinite(seconds) && seconds >= 1.0 {
+        return .Some(seconds)
+    }
+    fail dv.service_core.ServiceError.internal("$name must be finite and >= 1")
+}
+
+pub fn LifecycleSettings.from_env() -> LifecycleSettings needs { std.sys.Env } fails { dv.service_core.ServiceError } {
+    let defaults = LifecycleSettings {}
+    let collection = lifecycle_seconds("DATAVIZ_MAINTENANCE_GC_SECONDS")?
+    let lease = lifecycle_seconds("DATAVIZ_SNAPSHOT_LEASE_SECONDS")?
+    let grace = lifecycle_seconds("DATAVIZ_SNAPSHOT_GC_GRACE_SECONDS")?
+    LifecycleSettings {
+        enabled: collection.is_some(),
+        lease_seconds: lease ?? defaults.lease_seconds,
+        gc_grace_seconds: grace ?? defaults.gc_grace_seconds,
+    }
+}
+
+pub fn validate_store_bounds(min_connections: u64, max_connections: u64, max_query_rows: i64) fails { dv.service_core.ServiceError } {
+    if min_connections < 1 || max_connections < min_connections {
+        fail dv.service_core.ServiceError.internal("Invalid PostgreSQL pool bounds")
+    }
+    if max_query_rows < 1 { fail dv.service_core.ServiceError.internal("max_query_rows must be positive") }
+}
+
+priv const RESTRICTED_LOGIN_SQL: str = """
+    SELECT r.rolname::text AS name, r.rolcanlogin AS can_login,
+           (r.rolsuper OR r.rolbypassrls OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication
+            OR has_schema_privilege(r.rolname, 'public', 'CREATE')
+            OR has_database_privilege(r.rolname, current_database(), 'CREATE')
+            OR EXISTS (
+                SELECT 1 FROM pg_namespace n
+                WHERE n.nspname='public' AND n.nspowner=r.oid
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='public'
+                  AND c.relkind IN ('r','p','v','m','S','f')
+                  AND c.relowner=r.oid
+            )
+            OR EXISTS (
+                SELECT 1 FROM pg_roles inherited
+                WHERE inherited.oid <> r.oid
+                  AND (inherited.rolsuper
+                       OR inherited.rolbypassrls
+                       OR inherited.rolcreaterole
+                       OR inherited.rolcreatedb
+                       OR inherited.rolreplication)
+                  AND pg_has_role(r.rolname, inherited.oid, 'MEMBER')
+            )) AS privileged
+    FROM pg_roles r
+    WHERE r.rolname = session_user
+    """
+
+@derive(sql.Row)
+priv struct RuntimeLogin {
+    name: str
+    can_login: bool
+    privileged: bool
+}
+
+pub fn assert_restricted_runtime_login() needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = try { sql.query_opt<RuntimeLogin>(RESTRICTED_LOGIN_SQL, [])? } catch {
+        _ => fail dv.service_core.ServiceError.internal("PostgreSQL runtime login could not be verified")
+    }
+    let .Some(login) = found else {
+        fail dv.service_core.ServiceError.internal("PostgreSQL session_user is not a known login role")
+    }
+    if login.privileged || !login.can_login {
+        fail dv.service_core.ServiceError.internal("PostgreSQL role ${dv.pycompat.repr(login.name)} is not a restricted runtime login; requires LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION, no privileged memberships/ownership, and no effective CREATE privilege. Use a separate admin DSN for migrations.")
+    }
+}
+
+pub fn schema_version() -> Option<i64> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { sql.scalar_opt<i64>("SELECT max(version)::bigint FROM schema_migrations", [])? } catch {
+        e => fail dv.store.checkout_failed(e)
+    }
+}

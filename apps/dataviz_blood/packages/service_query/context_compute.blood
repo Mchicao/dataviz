@@ -1,0 +1,320 @@
+namespace dv.service_query
+
+priv fn is_shown(name: str) -> bool { name is "in_scope" | "is_filtered" | "is_cross_filtered" }
+
+priv fn decided(mut c: Compiler, e: Expression, terms: Vec<Term>) -> Option<bool> fails { dv.service_core.ServiceError } {
+    if e.kind == "literal" { return e.value.as_bool() }
+    if e.kind == "modify" {
+        let inner = e.name == "outer_context"
+        for child in e.children { inner = inner && is_shown(child.name) }
+        if !is_shown(e.name) && !inner { return .None }
+        return match ctx_render(mut c, e, terms)? {
+            "TRUE" => .Some(true),
+            "FALSE" => .Some(false),
+            _ => .None,
+        }
+    }
+    if e.kind == "unary" && e.op == "not" && e.children.len() == 1 {
+        return match decided(mut c, e.children[0], terms)? {
+            .Some(passes) => .Some(!passes),
+            .None => .None,
+        }
+    }
+    if e.kind == "binary" && e.op is "and" | "or" && e.children.len() == 2 {
+        let ending = e.op == "or"
+        let left = decided(mut c, e.children[0], terms)?
+        let right = decided(mut c, e.children[1], terms)?
+        if (left is .Some(x) && x == ending) || (right is .Some(y) && y == ending) { return .Some(ending) }
+        if left.is_some() && right.is_some() { return .Some(!ending) }
+    }
+    .None
+}
+
+priv fn period(mut c: Compiler, shape: str, fields: [str], check: str, terms: [Term]) -> str fails { dv.service_core.ServiceError } {
+    if fields.len() != 1 || !is_calendar(c.plan, c.model, fields[0]) { fail unsupported() }
+    let whole = match shape {
+        "calendar" => return check.clone(),
+        "contiguous" => "",
+        "shifted" => " AND (a=b OR (a<last_day(a) AND (b<last_day(b) OR day(a)=1)))",
+        _ => fail unsupported(),
+    }
+    let .Some(owner) = alias_owner(c.plan, fields[0]) else { fail unsupported() }
+    let day = "CAST(${ident(fields[0])?} AS DATE)"
+    let where = conditions(c.plan, terms, .Some(owner))?
+    let valid = lift(mut c, "(SELECT coalesce(days=b-a+1$whole,TRUE) FROM (SELECT min($day) AS a,max($day) AS b,count(DISTINCT $day) AS days FROM dimension_$owner$where))")
+    "CASE WHEN $valid THEN $check ELSE error('Shifted periods require contiguous dates') END"
+}
+
+priv fn ctx_aggregate(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let owners: Vec<u64> = []
+    for alias in field_names(e) {
+        let .Some(owner) = alias_owner(c.plan, alias) else { fail unsupported() }
+        if !owners.contains(owner) { owners.push(owner) }
+    }
+    if owners.is_empty() && find_entity(c.model, e.entity).is_some() {
+        let .Some(owner) = index_of(c.plan.owners, e.entity) else { fail unsupported() }
+        if owner != 0 && !c.plan.detached.contains(owner) && !is_standalone(c.plan.steps, owner) { fail unsupported() }
+        owners.push(owner)
+    }
+    let chosen: Option<u64> = .None
+    let away = false
+    for owner in owners {
+        let detached = c.plan.detached.contains(owner)
+        if !detached && !is_standalone(c.plan.steps, owner) { continue }
+        chosen = .Some(owner)
+        away = away || (detached && !c.plan.query.group_by.is_empty())
+    }
+    if chosen.is_some() && (owners.len() != 1 || away) { fail unsupported() }
+    let source = table_of(chosen)
+    "(SELECT ${render(c.sql, mut c.b, e)?} FROM $source${conditions(c.plan, terms, chosen)?})"
+}
+
+priv fn table_of(domain: Option<u64>) -> str {
+    match domain {
+        .Some(i) => "dimension_$i",
+        .None => "__secured",
+    }
+}
+
+priv fn ctx_compute(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    if position_of(c.plan.query.group_by, e) is .Some(i) { return "g.k$i" }
+    if e.kind == "agg" { return ctx_aggregate(mut c, e, terms)? }
+    if e.kind == "field_ref" { fail unsupported() }
+    if e.kind == "modify" { return modify(mut c, e, terms)? }
+    if e.kind == "conditional" && e.children.len() == 3 && decided(mut c, e.children[0], terms)? is .Some(passes) {
+        let chosen: u64 = if passes { 1 } else { 2 }
+        return ctx_render(mut c, e.children[chosen], terms)?
+    }
+    if relabel_lists(c.sql, mut c.b, e)? is .Some(lists) { return relabeled(ctx_render(mut c, e.children[0], terms)?, lists) }
+    let args: Vec<str> = []
+    for i in 0..e.children.len() { args.push(if is_constant(e, i) { "" } else { ctx_render(mut c, e.children[i], terms)? }) }
+    combine(c.sql, mut c.b, e, args)?
+}
+
+priv fn only_columns(items: [Expression]) -> bool {
+    for item in items {
+        if item.kind != "field_ref" { return false }
+    }
+    true
+}
+
+priv fn names_of(items: [Expression]) -> Vec<str> { [item.name.clone() for item in items] }
+
+priv fn only_fact(plan: Plan, e: Expression) -> bool {
+    for alias in field_names(e) {
+        if !(alias_owner(plan, alias) is .Some(owner) && owner == 0) { return false }
+    }
+    true
+}
+
+priv fn modify(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let n = e.children.len()
+    if n == 0 { fail unsupported() }
+    let first = e.children[0]
+    match e.name {
+        "all_selected" | "restore_filter" | "add_filter" | "reset_filter" | "selected_filter" | "remove_filter" | "replace_filter"
+            | "year_to_date" => {
+            let next = changed_terms(mut c, e, terms)?
+            ctx_render(mut c, first, next)?
+        }
+        "prior_in_partition" => if n == 3 { prior_in_partition(mut c, e, terms)? } else { fail unsupported() },
+        "average_rows" => if n == 1 { average_rows(mut c, e, terms)? } else { fail unsupported() },
+        "avg_values" | "sum_values" | "min_values" | "max_values" => {
+            if n != 2 { fail unsupported() }
+            let rows = ctx_rows(mut c, e.children[1], terms)?
+            let opened = open_frame(mut c, rows, terms)?
+            let value = ctx_render(mut c, first, opened.1)?
+            close_frame(mut c)
+            "(SELECT ${e.name[..3]}(value) FROM (SELECT $value AS value FROM (${rows.sql}) r${opened.0}))"
+        }
+        "join_values" => if n >= 3 { join_values(mut c, e, terms)? } else { fail unsupported() },
+        "rank_values" => if n == 3 { rank_values(mut c, e, terms)? } else { fail unsupported() },
+        "row_value" => if n == 1 && first.kind == "field_ref" { row_value(c, first.name)? } else { fail unsupported() },
+        "outer_context" => {
+            if n != 1 { fail unsupported() }
+            let outer = step_outside(mut c)?
+            let out = ctx_render(mut c, first, outer.1)?
+            c.frame = .Some(outer.0)
+            out
+        }
+        "fixed_text" => {
+            if n != 3 { fail unsupported() }
+            let amount = ctx_render(mut c, first, terms)?
+            fixed_text(c.sql, e, amount)?
+        }
+        "total" | "largest" | "smallest" | "mean" => {
+            let list = match e.name {
+                "total" => "list_sum",
+                "largest" => "list_max",
+                "smallest" => "list_min",
+                _ => "list_avg",
+            }
+            let parts: Vec<str> = []
+            for part in e.children { parts.push(ctx_render(mut c, part, terms)?) }
+            "$list([${joined(parts, ",")}])"
+        }
+        "rank_listed" => if n > 1 { rank_listed(mut c, e, terms)? } else { fail unsupported() },
+        "unavailable" => if n == 1 { "error('This value has no exact result for blank or undefined arguments')" } else { fail unsupported() },
+        "in_scope" => {
+            if n != 1 || first.kind != "field_ref" { fail unsupported() }
+            if position_of(c.plan.query.group_by, first).is_some() { "TRUE" } else { "FALSE" }
+        }
+        "is_filtered" | "is_cross_filtered" => if n == 1 && first.kind == "field_ref" { filter_state(c, e, terms)? } else { fail unsupported() },
+        "selected_value" => if n == 2 { selected_value(mut c, first, e.children[1], terms)? } else { fail unsupported() },
+        "multiple_round" => {
+            if n != 2 { fail unsupported() }
+            let x = ctx_render(mut c, first, terms)?
+            let y = ctx_render(mut c, e.children[1], terms)?
+            "list_extract(list_transform([struct_pack(n:=$x,s:=$y)],lambda v: CASE WHEN v.s=0 THEN 0 WHEN sign(v.n)*sign(v.s)<0 THEN error('MROUND requires the same sign') ELSE round(v.n/v.s)*v.s END),1)"
+        }
+        _ => fail unsupported(),
+    }
+}
+
+priv fn changed_terms(mut c: Compiler, e: Expression, terms: Vec<Term>) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    let n = e.children.len()
+    let fields = e.children[1..]
+    if e.name == "all_selected" {
+        if n != 1 { fail unsupported() }
+        if e.entity.is_empty() {
+            if c.frame.is_some() { fail unsupported() }
+            return aside(c, e.op, terms, c.filtered.clone())?
+        }
+        return aside(c, e.op, terms, reselected(c, terms, table_fields(c.plan, c.model, e.entity)?)?)?
+    }
+    if e.name == "restore_filter" {
+        if n < 2 || !only_columns(fields) { fail unsupported() }
+        return reselected(c, terms, names_of(fields))?
+    }
+    if e.name == "remove_filter" {
+        if (n > 1 && !e.entity.is_empty()) || !only_columns(fields) { fail unsupported() }
+        let next = if n == 1 { cleared(c, terms, e.entity)? } else { without(terms, names_of(fields))? }
+        return aside(c, e.op, terms, next)?
+    }
+    if n != 2 { fail unsupported() }
+    if e.name == "year_to_date" { return year_to_date(c, e.children[1], terms)? }
+    if e.name == "selected_filter" && e.entity.is_empty() { fail unsupported() }
+    let target = row_fields(e.children[1])
+    if e.name is "add_filter" | "replace_filter" && target.is_empty() { fail unsupported() }
+    if e.name == "replace_filter" {
+        for alias in target {
+            if !(alias_owner(c.plan, alias) is .Some(i) && !c.plan.detached.contains(i)) { fail unsupported() }
+        }
+    }
+    let check = ctx_row(mut c, e.children[1], terms)?
+    if e.name is "reset_filter" | "selected_filter" && !e.op.is_empty() { check = period(mut c, e.op, target, check, terms)? }
+    let next = match e.name {
+        "add_filter" => terms.clone(),
+        "replace_filter" => without(terms, target)?,
+        "reset_filter" => cleared(c, terms, e.entity)?,
+        _ => reselected(c, terms, table_fields(c.plan, c.model, e.entity)?)?,
+    }
+    next.push(Term { fields: target, sql: check })
+    next
+}
+
+priv fn year_to_date(c: Compiler, key: Expression, terms: Vec<Term>) -> Vec<Term> fails { dv.service_core.ServiceError } {
+    if key.kind != "field_ref" || !is_calendar(c.plan, c.model, key.name) { fail unsupported() }
+    let .Some(i) = alias_owner(c.plan, key.name) else { fail unsupported() }
+    let columns: Vec<str> = []
+    for entry in c.plan.aliases.entries_cloned() {
+        if alias_owner(c.plan, entry.1) is .Some(owner) && owner == i { columns.push(entry.1.clone()) }
+    }
+    let next = without(terms, columns)?
+    let day = "CAST(${ident(key.name)?} AS DATE)"
+    let anchor = "(SELECT MAX($day) FROM dimension_$i${conditions(c.plan, terms, .Some(i))?})"
+    next.push(Term { fields: columns, sql: "$day BETWEEN CAST(date_trunc('year',$anchor) AS DATE) AND $anchor" })
+    next
+}
+
+priv fn prior_in_partition(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let agg = e.children[0]
+    if e.entity != c.plan.query.from_datasource || agg.kind != "agg" || !only_fact(c.plan, e) || !only_columns(e.children[1..]) {
+        fail unsupported()
+    }
+    let k = ident(e.children[1].name)?
+    let rank = ident(e.children[2].name)?
+    let bounds = "SELECT CASE WHEN count(distinct $k)=1 AND count($k)=count(*) THEN min($k) END AS part_key,min($rank) AS cutoff FROM __secured${conditions(c.plan, terms, .None)?}"
+    "(SELECT ${render(c.sql, mut c.b, agg)?} FROM __secured CROSS JOIN ($bounds) bounds WHERE part_key IS NULL OR ($k=part_key AND coalesce($rank,0)<coalesce(cutoff,0)))"
+}
+
+priv fn average_rows(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let agg = e.children[0]
+    if e.entity != c.plan.query.from_datasource || agg.kind != "agg" || !only_fact(c.plan, e) || !(agg.name is "sum" | "min" | "max" | "avg") {
+        fail unsupported()
+    }
+    let keys: Vec<str> = []
+    for entry in c.plan.aliases.entries_cloned() {
+        if entry.0.entity == e.entity { keys.push(ident(entry.1)?) }
+    }
+    if keys.is_empty() { fail unsupported() }
+    "(SELECT avg(row_value) FROM (SELECT ${render(c.sql, mut c.b, agg)?} OVER (PARTITION BY ${joined(keys, ",")}) AS row_value FROM __secured${conditions(c.plan, terms, .None)?}))"
+}
+
+priv fn rank_values(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let ahead = match e.op {
+        "desc_skip" | "desc_dense" => ">",
+        "asc_skip" | "asc_dense" => "<",
+        _ => fail unsupported(),
+    }
+    let count = if e.op.ends_with("_skip") { "count(*)" } else { "count(DISTINCT value)" }
+    let current = score(mut c, e.children[1], terms)?
+    let rows = ctx_rows(mut c, e.children[2], terms)?
+    let opened = open_frame(mut c, rows, terms)?
+    let value = score(mut c, e.children[0], opened.1)?
+    close_frame(mut c)
+    let found = lift(mut c, "(SELECT $count FROM (SELECT $value AS value FROM (${rows.sql}) r${opened.0}) WHERE value$ahead$current)")
+    "(coalesce($found,0)+1)"
+}
+
+priv fn rank_listed(mut c: Compiler, e: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    let ahead = match e.op {
+        "desc" => ">",
+        "asc" => "<",
+        _ => fail unsupported(),
+    }
+    let current = compared(mut c, e.children[0], terms)?
+    let parts: Vec<str> = []
+    for i in 1..e.children.len() { parts.push(compared(mut c, e.children[i], terms)?) }
+    "list_extract(list_transform([struct_pack(n:=$current,l:=[${joined(parts, ",")}])],lambda v: CASE WHEN list_contains(v.l,0) AND list_count(v.l)<len(v.l) THEN error('Tied rows mix blanks and zeros') ELSE 1+len(list_filter(v.l,lambda x: coalesce(x,0)${ahead}coalesce(v.n,0))) END),1)"
+}
+
+priv fn row_value(c: Compiler, name: str) -> str fails { dv.service_core.ServiceError } {
+    for k in 0..c.frames.len() {
+        let frame = c.frames[c.frames.len() - k - 1]
+        if index_of(frame.keys, name) is .Some(i) { return "r${frame.alias}.x$i" }
+    }
+    fail unsupported()
+}
+
+priv fn filter_state(c: Compiler, e: Expression, terms: [Term]) -> str fails { dv.service_core.ServiceError } {
+    let name = e.children[0].name
+    let target: Vec<str> = [name.clone()]
+    if e.name == "is_filtered" {
+        let given: Vec<Expression> = c.plan.query.group_by.clone()
+        for p in c.plan.query.filters { given.push(p.expression.clone()) }
+        for item in given {
+            if item.kind != "field_ref" && listed_in(field_names(item), name) { fail unsupported() }
+        }
+    } else {
+        let .Some(owner) = alias_owner(c.plan, name) else { fail unsupported() }
+        target = table_fields(c.plan, c.model, c.plan.owners[owner])?
+    }
+    for t in terms {
+        if shares(t.fields, target) { return "TRUE" }
+    }
+    "FALSE"
+}
+
+priv fn selected_value(mut c: Compiler, key: Expression, alternate: Expression, terms: Vec<Term>) -> str fails { dv.service_core.ServiceError } {
+    if key.kind != "field_ref" || !field_names(alternate).is_empty() { fail unsupported() }
+    if position_of(c.plan.query.group_by, key) is .Some(i) && has_term(terms, c.current[c.filtered.len() + i].sql) { return "g.k$i" }
+    let .Some(owner) = alias_owner(c.plan, key.name) else { fail unsupported() }
+    let chosen: Option<u64> = .None
+    if owner != 0 {
+        if !c.plan.detached.contains(owner) && !is_standalone(c.plan.steps, owner) { fail unsupported() }
+        chosen = .Some(owner)
+    }
+    let x = ident(key.name)?
+    "(SELECT CASE WHEN COUNT(DISTINCT $x)+coalesce(max(($x IS NULL)::INT),0)=1 THEN min($x) ELSE ${render(c.sql, mut c.b, alternate)?} END FROM ${table_of(chosen)}${conditions(c.plan, terms, chosen)?})"
+}

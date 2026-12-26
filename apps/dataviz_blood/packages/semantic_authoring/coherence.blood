@@ -1,0 +1,240 @@
+namespace dv.semantic_authoring
+
+priv enum Failure {
+    Value { message: str }
+    Type { message: str }
+}
+
+priv fn broken(message: str) -> Failure { .Value(message.clone()) }
+
+priv fn id_set(items: [std.json.Value], key: str) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for item in items { out.insert(text(item, key).to_owned(), ()) }
+    out
+}
+
+priv fn sorted_missing(wanted: [str], present_ids: std.BTreeMap<str, ()>) -> Vec<str> {
+    let missing = std.BTreeMap.new<str, ()>()
+    for item in wanted {
+        if !present_ids.contains(item) { missing.insert(item.clone(), ()) }
+    }
+    missing.keys_cloned()
+}
+
+priv fn missing_targets(owner: std.json.Value, visuals: std.BTreeMap<str, ()>) -> Vec<str> {
+    let wanted: Vec<str> = []
+    for item in entries(owner, "target_visual_ids", []) {
+        if item.as_str() is .Some(id) { wanted.push(id) }
+    }
+    sorted_missing(wanted, visuals)
+}
+
+priv fn check_page_reference(value: std.json.Value, pages: std.BTreeMap<str, u64>, context: str) fails { Failure } {
+    if !truthy(value) { return }
+    let known = match value {
+        .Str { value: page_id } => pages.contains(page_id),
+        .List { .. } | .Object { .. } => {
+            let kind = python_type_name(value)
+            fail Failure.Type("cannot use '$kind' as a dict key (unhashable type: '$kind')")
+        }
+        _ => false,
+    }
+    if !known { fail broken("$context ${py_repr(value)}") }
+}
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { .. } => numeric(value) != 0.0,
+        _ => value.len() > 0,
+    }
+}
+
+priv fn check_page_links(presentation: std.json.Value, interaction: std.json.Value) fails { Failure } {
+    let presentation_id = text(presentation, "doc_id")
+    let interaction_id = text(interaction, "doc_id")
+    if presentation_id != "" && interaction_id != "" && presentation_id != interaction_id {
+        fail broken("PresentationIR doc_id ${py_str(presentation_id)} and InteractionIR doc_id ${py_str(interaction_id)} do not match")
+    }
+    let presentation_pages = entries(presentation, "pages", [])
+    let pages = std.BTreeMap.new<str, u64>()
+    for i in 0..presentation_pages.len() { pages.insert(text(presentation_pages[i], "page_id").to_owned(), i) }
+    let page_ids = id_set(entries(interaction, "pages", []), "page_id").keys_cloned()
+    let orphans = sorted_missing(page_ids, id_set(presentation_pages, "page_id"))
+    if !orphans.is_empty() {
+        fail broken("InteractionIR references nonexistent presentation page(s): ${py_str_list(orphans)}")
+    }
+    for page in entries(interaction, "pages", []) {
+        let position = pages.get_cloned(text(page, "page_id")) ?? 0
+        let visuals = id_set(entries(presentation_pages[position], "visuals", []), "visual_id")
+        check_page(page, visuals, pages)?
+    }
+    let all_visuals = std.BTreeMap.new<str, ()>()
+    for page in presentation_pages {
+        for visual in entries(page, "visuals", []) { all_visuals.insert(text(visual, "visual_id").to_owned(), ()) }
+    }
+    for filter in entries(interaction, "global_filters", []) {
+        let missing = missing_targets(filter, all_visuals)
+        if !missing.is_empty() {
+            fail broken("Global filter ${py_str(text(filter, "filter_id"))} references nonexistent visual(s): ${py_str_list(missing)}")
+        }
+    }
+}
+
+priv fn require_visual(owner: std.json.Value, key: str, visuals: std.BTreeMap<str, ()>, context: str, page: str) fails { Failure } {
+    let id = text(owner, key)
+    if !visuals.contains(id) { fail broken("$context ${py_str(id)} on page $page") }
+}
+
+priv fn check_page(page: std.json.Value, visuals: std.BTreeMap<str, ()>, pages: std.BTreeMap<str, u64>) fails { Failure } {
+    let shown = py_str(text(page, "page_id"))
+    for filter in entries(page, "filters", []) {
+        let missing = missing_targets(filter, visuals)
+        if !missing.is_empty() {
+            fail broken("Filter ${py_str(text(filter, "filter_id"))} on page $shown references nonexistent visual(s): ${py_str_list(missing)}")
+        }
+    }
+    for rule in entries(page, "cross_filters", []) {
+        let id = py_str(text(rule, "rule_id"))
+        require_visual(rule, "source_visual_id", visuals, "Cross filter $id references nonexistent source visual", shown)?
+        let missing = missing_targets(rule, visuals)
+        if !missing.is_empty() {
+            fail broken("Cross filter $id references nonexistent target visual(s): ${py_str_list(missing)} on page $shown")
+        }
+    }
+    for drill in entries(page, "drills", []) {
+        let id = py_str(text(drill, "drill_id"))
+        require_visual(drill, "target_visual_id", visuals, "Drill $id references nonexistent target visual", shown)?
+        let context = "Drill $id references nonexistent drill_through_page_id"
+        check_page_reference(member(drill, "drill_through_page_id"), pages, context)?
+    }
+    for tooltip in entries(page, "tooltips", []) {
+        let id = py_str(text(tooltip, "tooltip_id"))
+        require_visual(tooltip, "source_visual_id", visuals, "Tooltip $id references nonexistent source visual", shown)?
+        let context = "Tooltip $id references nonexistent target_page_id"
+        check_page_reference(member(tooltip, "target_page_id"), pages, context)?
+    }
+    for navigation in entries(page, "navigations", []) {
+        let context = "Navigation ${py_str(text(navigation, "action_id"))} references nonexistent target_page_id"
+        check_page_reference(member(navigation, "target_page_id"), pages, context)?
+    }
+    for selection in entries(page, "selections", []) {
+        let id = py_str(text(selection, "selection_id"))
+        require_visual(selection, "source_visual_id", visuals, "Selection $id references nonexistent source visual", shown)?
+    }
+}
+
+priv fn custom_spec(visual: std.json.Value) -> Option<std.json.Value> {
+    let .Some(properties) = visual.get_view("properties") else { return .None }
+    let .Some(spec) = present(properties, dv.custom_visual.CUSTOM_VISUAL_SPEC_PROPERTY) else { return .None }
+    .Some(spec.to_owned())
+}
+
+priv fn check_custom_visuals(presentation: std.json.Value) fails { Failure } {
+    for page in entries(presentation, "pages", []) {
+        for visual in entries(page, "visuals", []) {
+            let .Some(raw_spec) = custom_spec(visual) else { continue }
+            let where_ = "${py_str(text(visual, "visual_id"))} on page ${py_str(text(page, "page_id"))}"
+            if text(visual, "intent") != "custom_visual" {
+                fail broken("Visual $where_ is not a custom_visual intent but carries ${dv.custom_visual.CUSTOM_VISUAL_SPEC_PROPERTY}")
+            }
+            let spec = dv.custom_visual.parse_spec(raw_spec) catch {
+                dv.custom_visual.Error.Value(message) => fail broken(message),
+                dv.custom_visual.Error.Type(message) => fail Failure.Type(message.clone()),
+            }
+            let missing = sorted_missing(spec.roles.keys_cloned(), id_set(entries(visual, "bindings", []), "role"))
+            if !missing.is_empty() {
+                fail broken("Custom visual $where_ references binding role(s) ${py_str_list(missing)} not present in its bindings")
+            }
+        }
+    }
+}
+
+priv fn available_names(semantic: SemanticModel) -> std.BTreeMap<str, ()> {
+    let names = std.BTreeMap.new<str, ()>()
+    for entity in semantic.section(.Entity) {
+        for field in entries(entity, "fields", []) {
+            names.insert(text(field, "name").to_owned(), ())
+            names.insert("${text(entity, "name")}.${text(field, "name")}", ())
+        }
+    }
+    for metric in semantic.section(.Metric) { names.insert(text(metric, "name").to_owned(), ()) }
+    for parameter in semantic.section(.Parameter) { names.insert(text(parameter, "name").to_owned(), ()) }
+    names
+}
+
+priv fn check_names(items: [std.json.Value], id: str, key: str, names: std.BTreeMap<str, ()>, label: str) fails { Failure } {
+    for item in items {
+        let name = text(item, key)
+        if name != "" && !names.contains(name) {
+            fail broken("$label ${py_str(text(item, id))} references nonexistent semantic field ${py_str(name)}")
+        }
+    }
+}
+
+priv fn check_semantic_names(
+    semantic: SemanticModel,
+    presentation: Option<std.json.Value>,
+    interaction: Option<std.json.Value>,
+) fails { Failure } {
+    let names = available_names(semantic)
+    if presentation is .Some(document) {
+        for page in entries(document, "pages", []) {
+            for visual in entries(page, "visuals", []) {
+                for binding in entries(visual, "bindings", []) {
+                    let name = text(binding, "field_name")
+                    if name == "" || names.contains(name) { continue }
+                    fail broken("Visual ${py_str(text(visual, "visual_id"))} references nonexistent semantic field or metric ${py_str(name)}")
+                }
+            }
+        }
+    }
+    if interaction is .Some(document) {
+        check_names(entries(document, "global_filters", []), "filter_id", "target_field", names, "Global filter")?
+        for page in entries(document, "pages", []) {
+            check_names(entries(page, "filters", []), "filter_id", "target_field", names, "Filter")?
+            check_names(entries(page, "selections", []), "selection_id", "target_field", names, "Selection")?
+        }
+    }
+}
+
+priv fn traversal_counts(presentation: Option<std.json.Value>, interaction: Option<std.json.Value>) -> std.json.Value {
+    let pages: u64 = 0
+    let visuals: u64 = 0
+    let bindings: u64 = 0
+    if presentation is .Some(document) {
+        for page in entries(document, "pages", []) {
+            pages += 1
+            for visual in entries(page, "visuals", []) {
+                visuals += 1
+                bindings += list_len(visual, "bindings")
+            }
+        }
+    }
+    let out = Record.new()
+    out.put("pages", count(pages))
+    out.put("visuals", count(visuals))
+    out.put("bindings", count(bindings))
+    out.put("interaction_pages", count(if interaction is .Some(document) { list_len(document, "pages") } else { 0 }))
+    out.put("global_filters", count(if interaction is .Some(document) { list_len(document, "global_filters") } else { 0 }))
+    out.finish()
+}
+
+pub fn validate_coherence(
+    semantic: SemanticModel,
+    presentation: Option<std.json.Value>,
+    interaction: Option<std.json.Value>,
+) -> std.json.Value fails { EngineError } {
+    try {
+        if presentation is .Some(document) {
+            if interaction is .Some(other) { check_page_links(document, other)? }
+            check_custom_visuals(document)?
+        }
+        check_semantic_names(semantic, presentation, interaction)?
+    } catch {
+        Failure.Value(message) => fail EngineError.rejected("coherence", message),
+        Failure.Type(message) => fail EngineError.rejected("coherence_type", message),
+    }
+    traversal_counts(presentation, interaction)
+}

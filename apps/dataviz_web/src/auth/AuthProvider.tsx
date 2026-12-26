@@ -57,7 +57,11 @@ export function SignInPanel({ locale = 'en', returnPath }: { locale?: AuthLocale
 }
 
 export function RequireAuth({ children, locale = 'en', returnPath }: { children: ReactNode; locale?: AuthLocale; returnPath?: string }) {
-  const { snapshot } = useAuth();
+  const { controller, snapshot } = useAuth();
+  const canRestore = snapshot.status === 'signed-out' && snapshot.reason === 'initial';
+  useEffect(() => {
+    if (canRestore) {void controller.restoreSession(returnPath);}
+  }, [canRestore, controller, returnPath]);
   if (snapshot.status === 'authenticated' || snapshot.status === 'local-demo') {return <>{children}</>;}
   return <SignInPanel locale={locale} returnPath={returnPath} />;
 }
@@ -65,7 +69,10 @@ export function RequireAuth({ children, locale = 'en', returnPath }: { children:
 export function SignOutButton({ locale = 'en' }: { locale?: AuthLocale }) {
   const { controller, snapshot } = useAuth();
   if (snapshot.status !== 'authenticated') {return null;}
-  return <button type="button" className="dv-auth-signout" onClick={() => { void controller.signOut(); }}>{authCopy(locale).signOut}</button>;
+  const { displayName, email } = snapshot.identity;
+  const identity = displayName ?? email;
+  return <>{identity && <span className="dv-auth-identity" title={email ?? identity}>{identity}</span>}
+    <button type="button" className="dv-auth-signout" onClick={() => { void controller.signOut(); }}>{authCopy(locale).signOut}</button></>;
 }
 
 interface AuthCallbackPageProps {
@@ -95,7 +102,8 @@ export function AuthCallbackPage({ locale = 'en', onComplete, callbackUrl, repla
     replace(controller.config.kind === 'oidc' ? controller.config.callbackPath : home);
     void pending.then((result) => {
       if (!active) {return;}
-      if (result.ok) {handlers.current.onComplete(result.returnPath);} else {setFailure(result.code);}
+      if (result.returnPath !== undefined) {handlers.current.onComplete(result.returnPath);}
+      else if (!result.ok) {setFailure(result.code);}
     });
     return () => { active = false; };
   }, [controller, href]);

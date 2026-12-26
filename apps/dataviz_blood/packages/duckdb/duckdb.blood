@@ -1,0 +1,298 @@
+namespace dv.duckdb
+
+@derive(std.Show)
+pub struct Error {
+    pub message: str
+}
+
+pub struct Setting {
+    pub name: str
+    pub value: str
+}
+
+pub enum Param {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Huge { value: dv.wide.Wide }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+@derive(Copy, Eq)
+pub enum ColumnType {
+    Null
+    Boolean
+    TinyInt
+    SmallInt
+    Integer
+    BigInt
+    UTinyInt
+    USmallInt
+    UInteger
+    UBigInt
+    Float
+    Double
+    Varchar
+    Date
+    Timestamp
+    TimestampTz
+    TimestampNs
+    TimestampS
+    TimestampMs
+    TimestampTzNs
+    Time
+    HugeInt
+    Decimal { scale: u8, storage: i32 }
+}
+
+pub struct Column {
+    pub name: str
+    pub kind: ColumnType
+}
+
+@derive(Eq)
+pub enum Cell {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Huge { value: dv.wide.Wide }
+    Float { value: f64 }
+    Text { value: str }
+    Date { days: i32 }
+    Timestamp { ticks: i64 }
+    Decimal { value: dv.wide.Wide, scale: u8 }
+}
+
+pub struct Table {
+    pub columns: Vec<Column>
+    pub rows: Vec<Vec<Cell>>
+}
+
+pub linear struct Connection {
+    priv database: u64
+    priv handle: u64
+    priv live: std.sync.Shared<Interrupter>
+}
+
+priv fn failed(message: str) -> Error { Error { message: message.clone() } }
+
+priv fn copied(address: u64, size: u64) -> Vec<u8> needs { Sys } {
+    let out = Vec.filled<u8>(size, 0)
+    if size > 0 { let _ = Sys.copy(mut out, address, size) }
+    out
+}
+
+priv fn text_at(address: u64) -> str needs { Sys } {
+    if address == 0 { return "" }
+    std.text.from_utf8_lossy(copied(address, Sys.text_length(address)))
+}
+
+priv fn word(bytes: [u8], at: u64, width: u64) -> u64 {
+    match width {
+        8 => std.bytes.load_u64_le(bytes, at),
+        4 => std.bytes.load_u32_le(bytes, at).to_u64(),
+        2 => std.bytes.load_u16_le(bytes, at).to_u64(),
+        _ => bytes[at].to_u64(),
+    }
+}
+
+@overflow(wrap)
+priv fn signed(bytes: [u8], at: u64, width: u64) -> i64 {
+    let value = word(bytes, at, width)
+    let unused = 64 - width * 8
+    (value << unused).cast_signed() >> unused.to_i64()
+}
+
+priv fn wide(bytes: [u8], at: u64) -> dv.wide.Wide {
+    dv.wide.Wide { low: word(bytes, at, 8), high: signed(bytes, at + 8, 8) }
+}
+
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail failed("text contains a NUL byte") }
+}
+
+pub fn version() -> str needs { Sys } { text_at(Sys.library_version()) }
+
+pub fn Connection.open(path: str, settings: Vec<Setting>) -> Connection needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let config: u64 = 0
+        if Sys.create_config(mut config) != 0 { fail failed("could not create a configuration") }
+        defer Sys.destroy_config(mut config)
+        for setting in settings {
+            if Sys.set_config(config, c_text(setting.name)?, c_text(setting.value)?) != 0 {
+                fail failed("setting ${setting.name} was refused")
+            }
+        }
+        let database: u64 = 0
+        let message: u64 = 0
+        if Sys.open_ext(c_text(path)?, mut database, config, mut message) != 0 {
+            let reason = text_at(message)
+            Sys.free(message)
+            fail failed(reason)
+        }
+        let handle: u64 = 0
+        if Sys.connect(database, mut handle) != 0 {
+            Sys.close(mut database)
+            fail failed("could not connect")
+        }
+        Connection { database, handle, live: new_interrupter(handle) }
+    }
+}
+
+pub fn Connection.close(move connection: Connection) needs { Sys } {
+    let Connection { database, live, .. } = move connection
+    live.with { target => disconnect(target) }
+    live.release()
+    Sys.close(mut database)
+}
+
+pub fn Connection.interrupt(connection: Connection) needs { Sys } { Sys.interrupt(connection.handle) }
+
+pub fn Connection.run(connection: Connection, sql: str) needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let result = empty_result()
+        let state = Sys.query(connection.handle, c_text(sql)?, mut result)
+        defer Sys.destroy_result(mut result)
+        if state != 0 { fail failed(text_at(Sys.result_error(mut result))) }
+    }
+}
+
+priv fn empty_result() -> RawResult {
+    RawResult { column_count: 0, row_count: 0, rows_changed: 0, columns: 0, error_message: 0, internal: 0 }
+}
+
+priv fn bind(statement: u64, index: u64, param: Param) -> i32 needs { Sys } {
+    match param {
+        .Null => Sys.bind_null(statement, index),
+        .Bool(value) => Sys.bind_boolean(statement, index, value),
+        .Int(value) => Sys.bind_int64(statement, index, value),
+        .Huge(value) => Sys.bind_hugeint(statement, index, value),
+        .Float(value) => Sys.bind_double(statement, index, value),
+        .Text(value) => Sys.bind_varchar(statement, index, value),
+    }
+}
+
+priv fn prepare(connection: Connection, sql: str, params: Vec<Param>, mut statement: u64) needs { Sys } fails { Error } {
+    provide { std.mem.Arena } {
+        let prepared = Sys.prepare(connection.handle, c_text(sql)?, mut statement)
+        if prepared != 0 { fail failed(text_at(Sys.prepare_error(statement))) }
+    }
+    for i in 0..params.len() {
+        if bind(statement, i + 1, params[i]) != 0 { fail failed("parameter ${i + 1} was refused") }
+    }
+}
+
+fn Chunk.add_rows(chunk: Chunk, mut rows: Vec<Vec<Cell>>) needs { Sys } {
+    let first = rows.len()
+    for _ in 0..chunk.size { rows.push(Vec.with_capacity<Cell>(chunk.columns.len())) }
+    for c in 0..chunk.columns.len() {
+        for i in 0..chunk.size { rows[first + i].push(chunk.cell(c, i)) }
+    }
+}
+
+pub fn Connection.query(connection: Connection, sql: str, params: Vec<Param>, max_rows: u64) -> Table needs { Sys } fails { Error } {
+    let statement: u64 = 0
+    defer Sys.destroy_prepare(mut statement)
+    prepare(connection, sql, params, mut statement)?
+    let result = empty_result()
+    let state = Sys.execute_prepared(statement, mut result)
+    defer Sys.destroy_result(mut result)
+    if state != 0 { fail failed(text_at(Sys.result_error(mut result))) }
+    let chunk = Chunk.new(read_columns(mut result)?)
+    let rows: Vec<Vec<Cell>> = []
+    loop {
+        let address = Sys.fetch_chunk(move result)
+        if address == 0 { break }
+        defer Sys.destroy_chunk(mut address)
+        let size = Sys.chunk_size(address)
+        if size == 0 { break }
+        if rows.len() + size > max_rows { fail failed("the result exceeds $max_rows rows") }
+        chunk.load(address, size)
+        chunk.add_rows(mut rows)
+    }
+    Table { columns: chunk.columns, rows }
+}
+
+priv fn read_columns(mut result: RawResult) -> Vec<Column> needs { Sys } fails { Error } {
+    let out: Vec<Column> = []
+    for i in 0..Sys.column_count(mut result) {
+        let kind = Sys.column_logical_type(mut result, i)
+        defer Sys.destroy_logical_type(mut kind)
+        let name = text_at(Sys.column_name(mut result, i))
+        let id = Sys.get_type_id(kind)
+        let column: ColumnType = match id {
+            1 => .Boolean,
+            2 => .TinyInt,
+            3 => .SmallInt,
+            4 => .Integer,
+            5 => .BigInt,
+            6 => .UTinyInt,
+            7 => .USmallInt,
+            8 => .UInteger,
+            9 => .UBigInt,
+            10 => .Float,
+            11 => .Double,
+            12 => .Timestamp,
+            13 => .Date,
+            14 => .Time,
+            16 => .HugeInt,
+            17 => .Varchar,
+            19 => .Decimal { scale: Sys.decimal_scale(kind), storage: Sys.decimal_internal_type(kind) },
+            20 => .TimestampS,
+            21 => .TimestampMs,
+            22 => .TimestampNs,
+            31 => .TimestampTz,
+            42 => .TimestampTzNs,
+            36 => .Null,
+            _ => fail failed("column $name has unsupported type $id"),
+        }
+        out.push(Column { name, kind: column })
+    }
+    out
+}
+
+priv fn width(kind: ColumnType) -> u64 {
+    match kind {
+        .Null => 0,
+        .Boolean | .TinyInt | .UTinyInt => 1,
+        .SmallInt | .USmallInt => 2,
+        .Integer | .UInteger | .Float | .Date => 4,
+        .BigInt | .UBigInt | .Double | .Timestamp | .TimestampTz | .TimestampNs | .TimestampS | .TimestampMs | .TimestampTzNs | .Time => 8,
+        .Varchar | .HugeInt => 16,
+        .Decimal { storage, .. } => match storage {
+            3 => 2,
+            4 => 4,
+            5 => 8,
+            _ => 16,
+        },
+    }
+}
+
+priv fn read_text(data: [u8], at: u64) -> str needs { Sys } {
+    let length = word(data, at, 4)
+    if length <= INLINE_TEXT { return std.text.from_utf8_lossy(data[at + 4..at + 4 + length]) }
+    std.text.from_utf8_lossy(copied(word(data, at + 8, 8), length))
+}
+
+priv fn read_cell(kind: ColumnType, data: [u8], index: u64) -> Cell needs { Sys } {
+    let size = width(kind)
+    let at = index * size
+    match kind {
+        .Null => .Null,
+        .Boolean => .Bool(data[at] != 0),
+        .TinyInt | .SmallInt | .Integer | .BigInt => .Int(signed(data, at, size)),
+        .UTinyInt | .USmallInt | .UInteger => .Int(word(data, at, size).to_i64()),
+        .UBigInt => .Huge(dv.wide.Wide { low: word(data, at, size), high: 0 }),
+        .HugeInt => .Huge(wide(data, at)),
+        .Float => .Float(std.f32.from_bits(word(data, at, size).to_u32()).to_f64()),
+        .Double => .Float(std.f64.from_bits(word(data, at, size))),
+        .Varchar => .Text(read_text(data, at)),
+        .Date => .Date(signed(data, at, size).to_i32()),
+        .Timestamp | .TimestampTz | .TimestampNs | .TimestampS | .TimestampMs | .TimestampTzNs | .Time => .Timestamp(signed(data, at, size)),
+        .Decimal { scale, .. } => .Decimal {
+            value: if size == 16 { wide(data, at) } else { dv.wide.Wide.from_i64(signed(data, at, size)) },
+            scale,
+        },
+    }
+}

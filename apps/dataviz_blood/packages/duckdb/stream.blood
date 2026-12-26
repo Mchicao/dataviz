@@ -1,0 +1,96 @@
+namespace dv.duckdb
+
+pub fn Connection.scan(connection: Connection, sql: str, params: Vec<Param>, body: |Chunk| -> bool from { body } fails E) -> Vec<Column> needs { Sys } fails { Error, E } {
+    let statement: u64 = 0
+    defer Sys.destroy_prepare(mut statement)
+    prepare(connection, sql, params, mut statement)?
+    let result = empty_result()
+    let state = Sys.execute_streaming(statement, mut result)
+    defer Sys.destroy_result(mut result)
+    if state != 0 { fail failed(text_at(Sys.result_error(mut result))) }
+    let chunk = Chunk.new(read_columns(mut result)?)
+    loop {
+        let address = Sys.fetch_chunk(move result)
+        if address == 0 {
+            let reason = text_at(Sys.result_error(mut result))
+            if reason != "" { fail failed(reason) }
+            break
+        }
+        defer Sys.destroy_chunk(mut address)
+        let size = Sys.chunk_size(address)
+        if size == 0 { continue }
+        chunk.load(address, size)
+        if !body(chunk)? { break }
+    }
+    chunk.columns
+}
+
+@derive(Copy)
+pub struct HeldChunk {
+    priv address: u64
+    priv size: u64
+}
+
+pub fn HeldChunk.len(held: HeldChunk) -> u64 { held.size }
+
+pub fn Chunk.empty(columns: Vec<Column>) -> Chunk { Chunk.new(columns.clone()) }
+
+pub fn Chunk.reload(mut chunk: Chunk, held: HeldChunk) needs { Sys } { chunk.load(held.address, held.size) }
+
+pub fn release_chunks(mut held: Vec<HeldChunk>) needs { Sys } {
+    for chunk in held {
+        let address = chunk.address
+        Sys.destroy_chunk(mut address)
+    }
+    held.clear()
+}
+
+pub struct ChunkScan {
+    pub columns: Vec<Column>
+    priv statement: u64
+    priv result: RawResult
+    priv ended: bool
+}
+
+pub fn ChunkScan.close(mut scan: ChunkScan) needs { Sys } {
+    Sys.destroy_result(mut scan.result)
+    Sys.destroy_prepare(mut scan.statement)
+}
+
+priv fn started(mut scan: ChunkScan, connection: Connection, sql: str) needs { Sys } fails { Error } {
+    prepare(connection, sql, [], mut scan.statement)?
+    if Sys.execute_streaming(scan.statement, mut scan.result) != 0 { fail failed(text_at(Sys.result_error(mut scan.result))) }
+    scan.columns = read_columns(mut scan.result)?
+}
+
+pub fn Connection.open_scan(connection: Connection, sql: str) -> ChunkScan needs { Sys } fails { Error } {
+    let scan = ChunkScan { columns: [], statement: 0, result: empty_result(), ended: false }
+    started(mut scan, connection, sql) catch {
+        problem => {
+            scan.close()
+            fail problem
+        }
+    }
+    scan
+}
+
+pub fn ChunkScan.fetch(mut scan: ChunkScan, most: u64, mut held: Vec<HeldChunk>) needs { Sys } fails { Error } {
+    while !scan.ended && held.len() < most {
+        let address = Sys.fetch_chunk(scan.result)
+        if address == 0 {
+            scan.ended = true
+            let reason = text_at(Sys.result_error(mut scan.result))
+            if reason != "" { fail failed(reason) }
+            return
+        }
+        held.push(HeldChunk { address, size: Sys.chunk_size(address) })
+    }
+}
+
+pub fn Connection.stream(connection: Connection, sql: str, params: Vec<Param>, body: |Table| -> bool from { body } fails E) -> Vec<Column> needs { Sys } fails { Error, E } {
+    connection.scan(sql, params, { chunk =>
+        let rows: Vec<Vec<Cell>> = []
+        chunk.add_rows(mut rows)
+        body(Table { columns: chunk.columns.clone(), rows })?
+    })?
+}

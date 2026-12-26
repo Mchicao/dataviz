@@ -1,0 +1,151 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_BATCH: u64 = 32
+
+pub fn is_text(value: std.json.Value, key: str, expected: str) -> bool {
+    value.get_view(key) is .Some(.Str { value: held }) && held == expected
+}
+
+pub fn is_scalar(value: std.json.Value) -> bool { !value.is_object() && !value.is_array() }
+
+pub fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && x.text == y.text,
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_json(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same_json(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn is_identity_key(key: str) -> bool {
+    match key {
+        "principal" | "principal_id" | "user_id" | "actor_id" | "identity" | "rls_identity" | "authorization" => true,
+        _ => is_caller_identity_field(key),
+    }
+}
+
+pub fn safe_fields(value: std.json.Value, token: str) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if is_identity_key(std.text.ascii_lower_str(key)) { return false }
+                if !token.is_empty() && key.contains(token) { return false }
+                if !safe_fields(values.get(i), token) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !safe_fields(items.get(i), token) { return false }
+            }
+            true
+        }
+        .Str { value: content } => token.is_empty() || !content.contains(token),
+        _ => true,
+    }
+}
+
+priv fn is_expression_kind(kind: str) -> bool {
+    match kind {
+        "literal" | "field_ref" | "parameter_ref" | "measure_ref" | "unary" | "binary" | "func" | "agg" | "modify"
+            | "conditional" | "lod" | "window" | "lookup_map" | "set_membership" => true,
+        _ => false,
+    }
+}
+
+priv fn are_expressions(items: std.json.Value) -> bool {
+    if !items.is_array() { return false }
+    for entry in items_of(items) {
+        if !is_expression(entry) { return false }
+    }
+    true
+}
+
+priv fn is_expression(value: std.json.Value) -> bool {
+    if !is_expression_kind(text_member(value, "kind") ?? "") { return false }
+    !has(value, "children") || are_expressions(member(value, "children"))
+}
+
+priv fn hold_expressions(items: std.json.Value) -> bool {
+    if !items.is_array() { return false }
+    for entry in items_of(items) {
+        if !is_expression(member(entry, "expression")) { return false }
+    }
+    true
+}
+
+priv fn are_names(items: std.json.Value) -> bool {
+    for entry in items_of(items) {
+        if !entry.is_str() { return false }
+    }
+    true
+}
+
+pub fn is_typed_query(query: std.json.Value) -> bool {
+    if is_blank(text_member(query, "from_datasource") ?? "") { return false }
+    for key in keys_of(query) {
+        let entry = member(query, key)
+        let accepted = match key {
+            "from_datasource" => true,
+            "facts" => entry.is_array() && are_names(entry),
+            "parameters" => entry.is_object(),
+            "offset" | "limit" => entry is .Null || whole_u64(entry).is_some(),
+            "omit_blank_rows" | "blanks_as_zero" => entry.is_bool(),
+            "group_by" => are_expressions(entry),
+            "select" | "filters" | "selections" | "sort_by" => hold_expressions(entry),
+            _ => false,
+        }
+        if !accepted { return false }
+    }
+    true
+}
+
+pub fn untyped_query() -> ToolFailure {
+    invalid_argument("query must be a valid QuerySpec with from_datasource and typed expression clauses. Example: $QUERY_EXAMPLE")
+}
+
+priv fn invalid_batch() -> ToolFailure {
+    invalid_argument("Provide version_id and 1 to 32 typed QuerySpecs in queries only. A QuerySpec accepts only from_datasource, select, filters, selections, group_by, sort_by, limit, offset, parameters, facts, omit_blank_rows and blanks_as_zero. QuerySpec example: $QUERY_EXAMPLE")
+}
+
+priv fn are_typed_queries(queries: std.json.Value) -> bool {
+    let items = items_of(queries)
+    if items.is_empty() || items.len() > MAX_BATCH { return false }
+    for entry in items {
+        if !is_typed_query(entry) { return false }
+    }
+    true
+}
+
+pub fn task_field(args: std.json.Value, key: str) -> str fails { ToolFailure } {
+    let .Some(found) = text_member(args, key) else { fail invalid_argument("Missing $key.") }
+    found
+}
+
+pub fn run_batch(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let version = task_field(args, "version_id")?
+    if !has(args, "queries") || args.len() != 2 { fail invalid_batch() }
+    let queries = member(args, "queries")
+    if validate_path_id(version, "version_id")? != version { fail invalid_batch() }
+    if contains_sensitive_text(version) || !token.is_empty() && version.contains(token) { fail invalid_batch() }
+    if !are_typed_queries(queries) || !safe_fields(queries, token) { fail invalid_batch() }
+    scan_authoring_carriers(queries, "queries") catch { _ => fail invalid_batch() }
+    post_json(token, ["api", "versions", version, "queries"], single("queries", queries))?
+}

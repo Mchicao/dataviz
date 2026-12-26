@@ -4,6 +4,7 @@ import { addMetric, updateMetric } from '../operations';
 import { jsonEqual } from '../jsonEqual';
 import { CANONICAL_CONTRACT } from '../types';
 import { formulaText, parseFormula, preflightModelOperations, scopeFromModel } from './expression';
+import { tr } from '../../uiText';
 
 export interface MetricFormulaDraft {
   editingName: string | null;
@@ -57,7 +58,7 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
     setName(metric.name);
     setFormula(printable.editable ? printable.text : '');
     setFormat(metric.format_string ?? '');
-    setError(printable.editable ? '' : `${metric.name}: expresión no compatible con el editor de fórmulas.`);
+    setError(printable.editable ? '' : tr(`${metric.name}: expresión no compatible con el editor de fórmulas.`, `${metric.name}: expression not supported by the formula editor.`));
   };
 
   const resetForm = () => {
@@ -84,7 +85,7 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
   const submit = () => {
     const trimmedName = name.trim();
     if (!editing && !trimmedName) {
-      setError('Escribe un nombre de métrica.');
+      setError(tr('Escribe un nombre de métrica.', 'Enter a metric name.'));
       return;
     }
     let expression;
@@ -106,9 +107,9 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
     }
     if (onApplyOperations) {
       submitted.current = { base: model, draft: latestDraft.current, metric };
-      onApplyOperations(ops, `${editing ? 'Actualizar' : 'Crear'} métrica ${metric.name}`);
+      onApplyOperations(ops, tr(`${editing ? 'Actualizar' : 'Crear'} métrica ${metric.name}`, `${editing ? 'Update' : 'Create'} metric ${metric.name}`));
     } else if (editing) {
-      setError('Esta vista no puede actualizar métricas.');
+      setError(tr('Esta vista no puede actualizar métricas.', 'This view cannot update metrics.'));
       return;
     } else {
       submitted.current = { base: model, draft: latestDraft.current, metric };
@@ -119,48 +120,48 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
   const creating = editing === null;
   return (
     <section className="dv-property-section">
-      <div className="dv-section-heading"><h2>Métricas</h2><span>{model.metrics.length}</span></div>
+      <div className="dv-section-heading"><h2>{tr('Métricas', 'Metrics')}</h2><span>{model.metrics.length}</span></div>
       <div className="dv-compact-form">
         <label>
-          Nombre de métrica
+          {tr('Nombre de métrica', 'Metric name')}
           <input
-            aria-label="Nombre de métrica"
+            aria-label={tr('Nombre de métrica', 'Metric name')}
             onChange={(e) => setName(e.target.value)}
-            placeholder="TicketPromedio"
+            placeholder={tr('TicketPromedio', 'AverageTicket')}
             readOnly={!creating}
             value={name}
           />
         </label>
         <label>
-          Fórmula
+          {tr('Fórmula', 'Formula')}
           <input
-            aria-label="Fórmula"
+            aria-label={tr('Fórmula', 'Formula')}
             onChange={(e) => setFormula(e.target.value)}
             placeholder="IF(SUM([sales.Sales]) = 0, 0, SUM([sales.Profit]) / SUM([sales.Sales]))"
             value={formula}
           />
         </label>
         <label>
-          Formato
-          <input aria-label="Formato" onChange={(e) => setFormat(e.target.value)} placeholder="#,##0" value={format} />
+          {tr('Formato', 'Format')}
+          <input aria-label={tr('Formato', 'Format')} onChange={(e) => setFormat(e.target.value)} placeholder="#,##0" value={format} />
         </label>
         <details>
-          <summary>Sintaxis de fórmulas</summary>
+          <summary>{tr('Sintaxis de fórmulas', 'Formula syntax')}</summary>
           <ul>
-            <li>Campos [tabla.campo], métricas {'{Nombre}'}, parámetros @Nombre; califica el campo cuando exista en varias tablas.</li>
-            <li>Comparaciones, + − × ÷, ||, AND, OR, NOT; condicional IF(condición, valor, alternativa).</li>
-            <li>Agregaciones: {[...CANONICAL_CONTRACT.semantic.expression.agg_funcs].join(', ')}.</li>
-            <li>Funciones: {[...CANONICAL_CONTRACT.semantic.expression.scalar_funcs].join(', ')}.</li>
+            <li>{tr('Campos [tabla.campo], métricas', 'Fields [table.field], metrics')} {tr('{Nombre}', '{Name}')}{tr(', parámetros @Nombre; califica el campo cuando exista en varias tablas.', ', parameters @Name; qualify the field when it exists in several tables.')}</li>
+            <li>{tr('Comparaciones, + − × ÷, ||, AND, OR, NOT; condicional IF(condición, valor, alternativa).', 'Comparisons, + − × ÷, ||, AND, OR, NOT; conditional IF(condition, value, alternative).')}</li>
+            <li>{tr('Agregaciones:', 'Aggregations:')} {[...CANONICAL_CONTRACT.semantic.expression.agg_funcs].join(', ')}.</li>
+            <li>{tr('Funciones:', 'Functions:')} {[...CANONICAL_CONTRACT.semantic.expression.scalar_funcs].join(', ')}.</li>
           </ul>
         </details>
         {error && <p className="dv-proposal-error" role="alert">{error}</p>}
         <button disabled={creating && !name.trim()} onClick={submit} type="button">
-          {creating ? 'Crear métrica' : 'Guardar métrica'}
+          {creating ? tr('Crear métrica', 'Create metric') : tr('Guardar métrica', 'Save metric')}
         </button>
-        {!creating && <button onClick={resetForm} type="button">Cancelar</button>}
+        {!creating && <button onClick={resetForm} type="button">{tr('Cancelar', 'Cancel')}</button>}
       </div>
       <ul className="dv-model-list">
-        {model.metrics.length === 0 && <li className="dv-list-empty">No hay métricas.</li>}
+        {model.metrics.length === 0 && <li className="dv-list-empty">{tr('No hay métricas.', 'No metrics.')}</li>}
         {model.metrics.map((metric) => {
           const printable = formulaText(metric.expression);
           return (
@@ -171,15 +172,15 @@ export const MetricFormulaForm: React.FC<MetricFormulaFormProps> = ({
               </span>
               <div className="dv-proposal-actions">
                 <button
-                  aria-label={`Editar métrica ${metric.name}`}
+                  aria-label={tr(`Editar métrica ${metric.name}`, `Edit metric ${metric.name}`)}
                   disabled={!onApplyOperations || !printable.editable}
                   onClick={() => startEdit(metric)}
-                  title={printable.editable ? undefined : 'La expresión usa construcciones que el editor de fórmulas no admite'}
+                  title={printable.editable ? undefined : tr('La expresión usa construcciones que el editor de fórmulas no admite', 'The expression uses constructs the formula editor does not support')}
                   type="button"
                 >
-                  Editar
+                  {tr('Editar', 'Edit')}
                 </button>
-                <button aria-label={`Eliminar métrica ${metric.name}`} onClick={() => onRemoveMetric(metric.name)} type="button">Eliminar</button>
+                <button aria-label={tr(`Eliminar métrica ${metric.name}`, `Delete metric ${metric.name}`)} onClick={() => onRemoveMetric(metric.name)} type="button">{tr('Eliminar', 'Delete')}</button>
               </div>
             </li>
           );

@@ -1,0 +1,211 @@
+namespace dv.fidelity_corpus
+
+priv const STATUSES: [str; 4] = ["blocked", "missing", "not_evaluated", "observed"]
+priv const TWO_POW_63: f64 = 9223372036854775808.0
+priv const TWO_POW_64: f64 = 18446744073709551616.0
+
+priv fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn boolean(flag: bool) -> std.json.Value { .Bool { value: flag } }
+
+priv fn has(owner: std.json.Value, key: str) -> bool { owner.get_view(key).is_some() }
+
+priv fn field(owner: std.json.Value, key: str) -> std.json.Value {
+    match owner.get_view(key) {
+        .Some(value) => value.to_owned(),
+        .None => .Null,
+    }
+}
+
+priv fn as_mapping(value: Option<view std.json.Value>, label: str) -> view std.json.Value from value fails { Failure } {
+    let .Some(found) = value else { fail invalid("$label must be an object") }
+    if !found.is_object() { fail invalid("$label must be an object") }
+    found
+}
+
+priv fn mapping(owner: std.json.Value, key: str, label: str) -> view std.json.Value from owner fails { Failure } {
+    let .Some(found) = owner.get_view(key) else { fail invalid("$label must be an object") }
+    if !found.is_object() { fail invalid("$label must be an object") }
+    found
+}
+
+priv fn required_text(owner: std.json.Value, key: str, label: str) -> str fails { Failure } {
+    let value = owner.get_view(key)
+    let text = if value is .Some(found) { found.as_str() ?? "" } else { "" }
+    if dv.pycompat.strip(text).is_empty() { fail invalid("$label must be a non-empty string") }
+    text
+}
+
+priv fn text_is(owner: std.json.Value, key: str, wanted: str) -> bool {
+    let value = owner.get_view(key)
+    value is .Some(found) && found.as_str() is .Some(text) && text == wanted
+}
+
+priv fn quoted_list(items: Vec<str>) -> str {
+    let quoted = ["'$item'" for item in items]
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+priv fn status_names() -> Vec<str> { [name.clone() for name in STATUSES] }
+
+priv fn status_index(status: str) -> u64 {
+    for i in 0..STATUSES.len() {
+        if STATUSES[i] == status { return i }
+    }
+    0
+}
+
+priv fn status(owner: std.json.Value, label: str) -> str fails { Failure } {
+    let result = required_text(owner, "status", "$label.status")?
+    if !status_names().contains(result) {
+        fail invalid("$label.status must be one of ${quoted_list(status_names())}")
+    }
+    result
+}
+
+priv fn relative_path(owner: std.json.Value, label: str) -> str fails { Failure } {
+    let raw = required_text(owner, "path", label)?
+    let drive = raw.len() >= 2 && std.text.is_ascii_alpha(raw.byte(0)) && raw.byte(1) == ':'
+    if raw.contains("\0") || raw.starts_with("/") || raw.starts_with("\\") || drive {
+        fail invalid("$label must be relative to the corpus root")
+    }
+    let parts: Vec<str> = []
+    for segment in raw.replace("\\", "/").split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." { fail invalid("$label must be relative to the corpus root") }
+        parts.push(segment.clone())
+    }
+    if parts.is_empty() { "." } else { std.text.join(parts, "/") }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn digest(owner: std.json.Value, label: str) -> str fails { Failure } {
+    let result = ascii_lower(required_text(owner, "sha256", label)?)
+    if result.len() != 64 || !std.enc.is_lower_hex(result) {
+        fail invalid("$label must be a lowercase SHA-256 digest")
+    }
+    result
+}
+
+priv fn is_whole(text: str) -> bool { !dv.pycompat.is_float_text(text) }
+
+priv fn number_from(value: Option<view std.json.Value>, label: str) -> f64 fails { Failure } {
+    let .Some(found) = value else { fail invalid("$label must be numeric") }
+    if !found.is_number() { fail invalid("$label must be numeric") }
+    let .Some(number) = found.as_f64() else { fail invalid("$label must be finite") }
+    number
+}
+
+priv fn float_equals_whole(number: f64, whole: str) -> bool {
+    if !std.f64.is_finite(number) || std.f64.trunc(number) != number { return false }
+    if whole.starts_with("-") {
+        if number >= 0.0 || number < -TWO_POW_63 { return false }
+        let parsed: Option<i64> = try std.num.parse_i64(whole)
+        return parsed is .Some(value) && number.to_i64() == value
+    }
+    if number < 0.0 || number >= TWO_POW_64 { return false }
+    let parsed: Option<u64> = try std.num.parse_u64(whole)
+    parsed is .Some(value) && number.to_u64() == value
+}
+
+priv fn number_equal(left: str, right: str) -> bool {
+    let left_float = std.num.parse_f64(left) ?? std.f64.NAN
+    let right_float = std.num.parse_f64(right) ?? std.f64.NAN
+    if is_whole(left) {
+        if is_whole(right) { left == right } else { float_equals_whole(right_float, left) }
+    } else if is_whole(right) {
+        float_equals_whole(left_float, right)
+    } else {
+        left_float == right_float
+    }
+}
+
+priv fn py_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => right.is_null(),
+        .Bool { value: a } => match right {
+            .Bool { value: b } => a == b,
+            .Number { value: b } => number_equal(b.text, if a { "1" } else { "0" }),
+            .Null | .Str { .. } | .List { .. } | .Object { .. } => false,
+        },
+        .Number { value: a } => match right {
+            .Bool { value: b } => number_equal(a.text, if b { "1" } else { "0" }),
+            .Number { value: b } => number_equal(a.text, b.text),
+            .Null | .Str { .. } | .List { .. } | .Object { .. } => false,
+        },
+        .Str { value: a } => right is .Str { value: b } && a == b,
+        .List { items: a } => {
+            let .List { items: b } = right else { return false }
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !py_equal(a.get(i), b.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !right.is_object() || keys.len() != right.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = right.get_view(keys.get(i)) else { return false }
+                if !py_equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn is_close(a: f64, b: f64, relative: f64, absolute: f64) -> bool {
+    if a == b { return true }
+    if std.f64.is_infinite(a) || std.f64.is_infinite(b) { return false }
+    let difference = std.f64.abs(b - a)
+    difference <= std.f64.abs(relative * b) || difference <= std.f64.abs(relative * a) || difference <= absolute
+}
+
+priv fn tolerance_value(tolerance: std.json.Value, key: str, label: str) -> f64 fails { Failure } {
+    if !has(tolerance, key) { return 0.0 }
+    number_from(tolerance.get_view(key), "$label.tolerance.$key")?
+}
+
+priv fn matches_value(expected: std.json.Value, observed: std.json.Value, tolerance: std.json.Value, label: str) -> bool fails { Failure } {
+    match expected {
+        .Number { .. } => {
+            let wanted = number_from(.Some(expected), label)?
+            let actual = number_from(.Some(observed), "$label.observed")?
+            let absolute = tolerance_value(tolerance, "absolute", label)?
+            let relative = tolerance_value(tolerance, "relative", label)?
+            if absolute < 0.0 || relative < 0.0 { fail invalid("$label.tolerance values must be non-negative") }
+            is_close(wanted, actual, relative, absolute)
+        }
+        .Object { keys, values } => {
+            if !observed.is_object() || keys.len() != observed.len() { return false }
+            for i in 0..keys.len() {
+                if !has(observed, keys.get(i)) { return false }
+            }
+            for i in 0..keys.len() {
+                let .Some(other) = observed.get_view(keys.get(i)) else { return false }
+                if !matches_value(values.get(i), other, tolerance, "$label.${keys.get(i)}")? { return false }
+            }
+            true
+        }
+        .List { items } => {
+            if !observed.is_array() || items.len() != observed.len() { return false }
+            for i in 0..items.len() {
+                let .Some(other) = observed.at_view(i) else { return false }
+                if !matches_value(items.get(i), other, tolerance, "$label[$i]")? { return false }
+            }
+            true
+        }
+        .Null | .Bool { .. } | .Str { .. } => py_equal(expected, observed),
+    }
+}
+
+priv fn matches_fields(owner: std.json.Value, tolerance: std.json.Value, label: str) -> bool fails { Failure } {
+    matches_value(field(owner, "expected"), field(owner, "observed"), tolerance, label)?
+}

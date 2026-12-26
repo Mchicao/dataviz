@@ -1,0 +1,235 @@
+namespace dv.data_prep
+
+priv fn run_steps(move table: Table, steps: Vec<Step>, mut sources: Sources) -> Table fails { PrepError } {
+    for i in 0..steps.len() {
+        table = apply_checked(move table, steps[i], mut sources) catch {
+            PrepError { code, message, .. } => fail PrepError { code, message, step_index: .Some(i) },
+        }
+    }
+    table
+}
+
+priv fn apply_checked(move table: Table, step: Step, mut sources: Sources) -> Table fails { PrepError } {
+    let out = apply(move table, step, mut sources)?
+    check_shape(out, available(sources))?
+    out
+}
+
+priv fn apply(move table: Table, step: Step, mut sources: Sources) -> Table fails { PrepError } {
+    let limit = available(sources)
+    match step {
+        .Rename { column, to } => rename(mut table, column, to)?,
+        .Remove { columns } => remove(mut table, columns)?,
+        .Select { columns } => project(mut table, require_columns(table, columns)?),
+        .Deduplicate { columns } => deduplicate(mut table, columns)?,
+        .Filter { column, operator, value } => filter(mut table, column, operator, value)?,
+        .Replace { column, from, to } => replace(mut table, column, Replacement { from: from.clone(), to: to.clone() }, limit)?,
+        .Split { column, delimiter, into } => split(mut table, column, delimiter, into, limit)?,
+        .Combine { columns, delimiter, to } => combine(mut table, columns, delimiter, to, limit)?,
+        .ChangeType { change } => change_type(mut table, change)?,
+        .Trim { column } => trim(mut table, column)?,
+        .Skip { count } => skip(mut table, count),
+        .Append { alias } => append(mut table, alias, mut sources)?,
+        .Join { join: plan } => join(mut table, plan, mut sources)?,
+        .Unpivot { columns, attribute, value } => unpivot(mut table, columns, attribute, value, limit)?,
+        .Pivot { column, values_from } => pivot(mut table, column, values_from, limit)?,
+        .Calculate { left, right, operator, to } => calculate(mut table, left, right, operator, to)?,
+        .Sort { column, descending } => sort(mut table, column, descending ?? false)?,
+    }
+    table
+}
+
+priv fn ensure_budget(estimate: u64, limit: u64) fails { PrepError } {
+    if estimate > limit { fail memory_limit() }
+}
+
+priv fn require_string(table: Table, index: u64) fails { PrepError } {
+    if table.columns[index].ty.physical != .String { fail type_mismatch() }
+}
+
+priv fn resolve_columns(table: Table, names: Vec<str>) -> Vec<u64> fails { PrepError } {
+    let out: Vec<u64> = []
+    for name in names {
+        let index = index_of(table, name)?
+        if out.contains(index) { fail invalid_step("A column is listed more than once.") }
+        out.push(index)
+    }
+    out
+}
+
+priv fn require_columns(table: Table, names: Vec<str>) -> Vec<u64> fails { PrepError } {
+    if names.is_empty() { fail invalid_step("At least one column is required.") }
+    resolve_columns(table, names)?
+}
+
+priv fn other_columns(table: Table, excluded: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..table.columns.len() {
+        if !excluded.contains(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn take_cells(mut row: Vec<Option<str>>, indices: Vec<u64>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.with_capacity(indices.len())
+    for index in indices { out.push(std.mem.replace(mut row[index], .None)) }
+    out
+}
+
+priv fn pick_columns(columns: Vec<Column>, indices: Vec<u64>) -> Vec<Column> { [columns[i].clone() for i in indices] }
+
+priv fn project(mut table: Table, indices: Vec<u64>) {
+    table.columns = pick_columns(table.columns, indices)
+    for row in mut table.rows { row = take_cells(mut row, indices) }
+}
+
+priv fn rename(mut table: Table, column: str, to: str) fails { PrepError } {
+    let index = index_of(table, column)?
+    if column == to { return }
+    require_new_name(table, to)?
+    table.columns[index].name = to.clone()
+}
+
+priv fn require_new_name(table: Table, name: str) fails { PrepError } {
+    if !valid_name(name) { fail invalid_column_name() }
+    if find_column(table.columns, name).is_some() { fail duplicate_column() }
+}
+
+priv fn remove(mut table: Table, columns: Vec<str>) fails { PrepError } {
+    let keep = other_columns(table, require_columns(table, columns)?)
+    if keep.is_empty() { fail invalid_step("A table must keep at least one column.") }
+    project(mut table, keep)
+}
+
+priv fn row_key(row: Vec<Option<str>>, indices: Vec<u64>) -> str {
+    let out = ""
+    for index in indices {
+        if row[index] is .Some(content) { out.push("${content.len()}:$content") } else { out.push("n") }
+    }
+    out
+}
+
+priv fn keep_rows(mut table: Table, keep: Vec<bool>) {
+    let rows: Vec<Vec<Option<str>>> = []
+    let at: u64 = 0
+    for row in move std.mem.take(mut table.rows) {
+        if keep[at] { rows.push(row) }
+        at += 1
+    }
+    table.rows = rows
+}
+
+priv fn deduplicate(mut table: Table, columns: Vec<str>) fails { PrepError } {
+    let indices = if columns.is_empty() { other_columns(table, []) } else { resolve_columns(table, columns)? }
+    let seen = std.BTreeMap.new<str, ()>()
+    let keep: Vec<bool> = []
+    for row in table.rows {
+        let key = row_key(row, indices)
+        let fresh = !seen.contains(key)
+        if fresh { seen.insert(key, ()) }
+        keep.push(fresh)
+    }
+    keep_rows(mut table, keep)
+}
+
+priv fn accepts(operator: FilterOperator, ordering: std.Ordering) -> bool {
+    match operator {
+        .Eq => ordering is .Equal,
+        .Ne => !(ordering is .Equal),
+        .Gt => ordering is .Greater,
+        .Gte => !(ordering is .Less),
+        .Lt => ordering is .Less,
+        .Lte => !(ordering is .Greater),
+        .Contains | .IsNull | .NotNull => false,
+    }
+}
+
+priv fn filter(mut table: Table, column: str, operator: FilterOperator, wanted: Option<str>) fails { PrepError } {
+    let index = index_of(table, column)?
+    if operator == .IsNull || operator == .NotNull {
+        if wanted.is_some() { fail invalid_step("Null checks do not take a value.") }
+        keep_rows(mut table, [row[index].is_none() == (operator == .IsNull) for row in table.rows])
+        return
+    }
+    let .Some(raw) = wanted else { fail invalid_step("The filter operator requires a value.") }
+    if operator == .Contains {
+        require_string(table, index)?
+        keep_rows(mut table, [row[index] is .Some(content) && content.contains(raw) for row in table.rows])
+        return
+    }
+    let physical = table.columns[index].ty.physical
+    let .Some(target) = typed_value(raw, physical) else {
+        fail problem("invalid_filter_value", "The filter value does not match the column type.")
+    }
+    let keep: Vec<bool> = []
+    for row in table.rows { keep.push(row[index] is .Some(content) && matches_target(content, physical, operator, target)) }
+    keep_rows(mut table, keep)
+}
+
+priv fn matches_target(content: str, physical: PhysicalType, operator: FilterOperator, target: Typed) -> bool {
+    typed_value(content, physical) is .Some(cell) && accepts(operator, compare_typed(cell, target))
+}
+
+priv fn decimal_shape(table: Table, column: str) -> (u8, u8) fails { PrepError } {
+    let index = index_of(table, column)?
+    let digits: u64 = 0
+    let scale: u64 = 0
+    for row in table.rows {
+        if row[index] is .Some(content) {
+            let .Some(parts) = parse_parts(content) else { fail conversion_failed() }
+            digits = std.num.max(digits, parts.integer.len())
+            scale = std.num.max(scale, parts.fraction.len())
+        }
+    }
+    let precision = std.num.max(digits + scale, 1)
+    if precision > MAX_DECIMAL_PRECISION { fail conversion_failed() }
+    (precision.to_u8(), scale.to_u8())
+}
+
+priv fn column_type(change: TypeChange) -> ColumnType fails { PrepError } {
+    let nullable = change.nullable ?? true
+    if change.physical != .Decimal {
+        if change.precision.is_some() || change.scale.is_some() {
+            fail invalid_step("Only decimal types take precision and scale.")
+        }
+        return simple_type(change.physical, nullable)
+    }
+    let message = "Decimal types take precision and scale together."
+    let .Some(precision) = change.precision else { fail invalid_step(message) }
+    let .Some(scale) = change.scale else { fail invalid_step(message) }
+    if precision == 0 || precision.to_u64() > MAX_DECIMAL_PRECISION || scale > precision {
+        fail invalid_step("Decimal precision or scale is out of range.")
+    }
+    ColumnType { physical: .Decimal, nullable, precision: .Some(precision), scale: .Some(scale) }
+}
+
+priv fn convert_cell(cell: Option<str>, ty: ColumnType) -> Option<str> fails { PrepError } {
+    let .Some(content) = cell else {
+        if ty.nullable { return .None }
+        fail null_violation()
+    }
+    let converted = canonicalize(content, ty)
+    if converted.is_none() { fail conversion_failed() }
+    converted
+}
+
+priv fn change_type(mut table: Table, requested: TypeChange) fails { PrepError } {
+    let change = requested.clone()
+    if change.physical == .Decimal && change.precision.is_none() && change.scale.is_none() {
+        let (precision, scale) = decimal_shape(table, change.column)?
+        change.precision = .Some(precision)
+        change.scale = .Some(scale)
+    }
+    let ty = column_type(change)?
+    let index = index_of(table, change.column)?
+    for i in 0..table.rows.len() {
+        let converted = convert_cell(table.rows[i][index], ty)?
+        table.rows[i][index] = converted
+    }
+    table.columns[index].ty = ty
+}
+
+priv fn skip(mut table: Table, count: u64) {
+    if count == 0 { return }
+    keep_rows(mut table, [i >= count for i in 0..table.rows.len()])
+}

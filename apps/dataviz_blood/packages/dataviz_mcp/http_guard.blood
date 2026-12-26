@@ -1,0 +1,218 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_INBOUND_HEADERS: u64 = 128
+
+priv const MAX_BEARER_TOKEN_BYTES: u64 = 65536
+
+pub struct HttpHeader {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub authority: str
+    pub headers: Vec<HttpHeader>
+}
+
+pub struct HttpReply {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+pub fn HttpReply.with_header(reply: HttpReply, name: str, value: str) -> HttpReply {
+    let headers = reply.headers.clone()
+    headers.push((name.clone(), value.clone()))
+    HttpReply { status: reply.status, headers, body: reply.body.clone() }
+}
+
+pub fn HttpReply.secured(reply: HttpReply) -> HttpReply {
+    reply.with_header("cache-control", "private, no-store").with_header("vary", "Authorization")
+        .with_header("x-content-type-options", "nosniff")
+}
+
+pub fn plain_reply(status: u16, body: str) -> HttpReply { HttpReply { status, headers: [], body: body.clone() } }
+
+pub fn json_reply(status: u16, body: str) -> HttpReply {
+    HttpReply { status, headers: [("content-type", "application/json")], body: body.clone() }
+}
+
+pub fn json_error(status: u16, code: str) -> HttpReply { json_reply(status, single("error", text(code)).encode()) }
+
+pub fn HttpRequest.values(request: HttpRequest, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for header in request.headers {
+        if header.name == name { out.push(header.value.clone()) }
+    }
+    out
+}
+
+pub fn visible_text(value: Vec<u8>) -> Option<str> {
+    for b in value {
+        if b != '\t' && (b < 0x20 || b >= 0x7f) { return .None }
+    }
+    (try std.text.from_utf8_slice(value.view_of())).ok()
+}
+
+pub fn HttpRequest.first_text(request: HttpRequest, name: str) -> Option<str> {
+    let values = request.values(name)
+    if values.is_empty() { .None } else { visible_text(values[0]) }
+}
+
+priv struct HostName {
+    host: str
+    port: Option<u16>
+}
+
+priv fn normalized_host(host: str) -> str {
+    let start: u64 = 0
+    let end = host.len()
+    while start < end && host.byte(start) == '[' { start += 1 }
+    while end > start && host.byte(end - 1) == '[' { end -= 1 }
+    while start < end && host.byte(start) == ']' { start += 1 }
+    while end > start && host.byte(end - 1) == ']' { end -= 1 }
+    let bare = host[start..end].clone()
+    std.text.ascii_lower_str(bare)
+}
+
+priv fn host_name(authority: str) -> HostName {
+    HostName { host: normalized_host(authority_host(authority)), port: authority_port(authority) }
+}
+
+priv fn port_matches(expected: Option<u16>, given: Option<u16>) -> bool {
+    let .Some(wanted) = expected else { return true }
+    let .Some(found) = given else { return false }
+    wanted == found
+}
+
+priv fn is_host_allowed(asked: HostName, allowed_hosts: Vec<str>) -> bool {
+    for entry in allowed_hosts {
+        if !is_authority(entry) { continue }
+        let allowed = host_name(entry)
+        if allowed.host == asked.host && port_matches(allowed.port, asked.port) { return true }
+    }
+    false
+}
+
+priv fn requested_host(request: HttpRequest) -> HostName fails { HttpReply } {
+    let values = request.values("host")
+    if values.len() > 1 { fail json_error(400, "INVALID_HOST") }
+    if values.is_empty() {
+        if request.authority.is_empty() { fail json_error(400, "INVALID_HOST") }
+        return host_name(request.authority)
+    }
+    let .Some(shown) = visible_text(values[0]) else { fail json_error(400, "INVALID_HOST") }
+    if !is_authority(shown) { fail json_error(400, "INVALID_HOST") }
+    host_name(shown)
+}
+
+priv fn check_host(request: HttpRequest, config: HttpServerConfig) fails { HttpReply } {
+    if !is_host_allowed(requested_host(request)?, config.allowed_hosts) { fail json_error(403, "HOST_NOT_ALLOWED") }
+}
+
+priv fn known_port(url: std.url.Url) -> Option<u16> {
+    if url.port.is_some() { return url.port }
+    match url.scheme {
+        "http" => .Some(80),
+        "https" => .Some(443),
+        _ => .None,
+    }
+}
+
+priv fn same_port(left: Option<u16>, right: Option<u16>) -> bool { left == right }
+
+priv fn is_null_origin(content: str) -> bool { std.text.ascii_lower_str(content) == "null" }
+
+priv fn is_origin_listed(raw: str, allowed_origins: Vec<str>) -> bool {
+    let origin = trimmed(raw)
+    if origin.is_empty() { return false }
+    let is_null = is_null_origin(origin)
+    let parsed: Option<std.url.Url> = if is_null { .None } else { (try std.url.parse(origin)).ok() }
+    if parsed is .Some(url) {
+        let is_web = url.scheme == "http" || url.scheme == "https"
+        if !is_web || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some()
+            || !(url.path.is_empty() || url.path == "/") || url.host.is_empty() {
+            return false
+        }
+    }
+    for entry in allowed_origins {
+        if is_null_origin(entry) {
+            if is_null { return true }
+            continue
+        }
+        let .Some(url) = parsed else { continue }
+        let .Ok(allowed) = try std.url.parse(entry) else { continue }
+        if allowed.scheme == url.scheme && normalized_host(allowed.host) == normalized_host(url.host)
+            && same_port(known_port(allowed), known_port(url)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_origin(request: HttpRequest, config: HttpServerConfig) fails { HttpReply } {
+    let values = request.values("origin")
+    if values.is_empty() { return () }
+    if values.len() > 1 || config.allowed_origins.is_empty() { fail json_error(403, "ORIGIN_NOT_ALLOWED") }
+    let .Some(origin) = visible_text(values[0]) else { fail json_error(403, "ORIGIN_NOT_ALLOWED") }
+    if !is_origin_listed(origin, config.allowed_origins) { fail json_error(403, "ORIGIN_NOT_ALLOWED") }
+}
+
+priv fn declared_length(raw: Vec<u8>) -> Option<u64> {
+    let content = trimmed(visible_text(raw)?)
+    let digits = if content.starts_with("+") { content[1..].clone() } else { content.clone() }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    (try std.text.parse_u64(digits)).ok()
+}
+
+priv fn check_length(request: HttpRequest, max_bytes: u64) fails { HttpReply } {
+    let values = request.values("content-length")
+    if values.is_empty() { return () }
+    if values.len() > 1 { fail json_error(400, "INVALID_REQUEST") }
+    let .Some(length) = declared_length(values[0]) else { fail json_error(400, "INVALID_REQUEST") }
+    if length > max_bytes { fail json_error(413, "PAYLOAD_TOO_LARGE") }
+}
+
+priv fn token_refused() -> HttpReply { json_error(401, "OIDC_TOKEN_INVALID").with_header("www-authenticate", "Bearer") }
+
+pub fn bearer_token(request: HttpRequest) -> str fails { HttpReply } {
+    let values = request.values("authorization")
+    if values.len() != 1 { fail token_refused() }
+    let .Some(raw) = visible_text(values[0]) else { fail token_refused() }
+    let split: Option<(str, str)> = cut_first(raw, " ")
+    let .Some((scheme, token)) = split else { fail token_refused() }
+    if std.text.ascii_lower_str(scheme) != "bearer" || token.is_empty() || token.len() > MAX_BEARER_TOKEN_BYTES || has_blank_byte(token) {
+        fail token_refused()
+    }
+    token
+}
+
+priv fn refused_token_reply(problem: HttpAuthError) -> HttpReply {
+    match problem {
+        .InvalidToken => token_refused(),
+        .AccessDenied => json_error(403, "ACCESS_DENIED"),
+        .RateLimited { retry_after } => {
+            let reply = json_error(429, "RATE_LIMITED")
+            if retry_after is .Some(seconds) { reply.with_header("retry-after", seconds) } else { reply }
+        }
+        .ServiceUnavailable => json_error(503, "AUTH_SERVICE_UNAVAILABLE"),
+    }
+}
+
+pub fn check_request(config: HttpServerConfig, request: HttpRequest) -> str fails { HttpReply } {
+    if request.headers.len() > MAX_INBOUND_HEADERS { fail json_error(400, "INVALID_REQUEST") }
+    check_host(request, config)?
+    check_origin(request, config)?
+    if request.path != config.path { fail json_error(404, "NOT_FOUND") }
+    check_length(request, config.max_request_body_bytes)?
+    bearer_token(request)?
+}
+
+pub fn verify_token(token: str) needs { Backend } fails { HttpReply } {
+    verify_http_token(token) catch { problem => fail refused_token_reply(problem) }
+}

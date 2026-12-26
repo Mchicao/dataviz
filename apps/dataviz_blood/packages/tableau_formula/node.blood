@@ -1,0 +1,87 @@
+namespace dv.tableau_formula
+
+priv const SHELL: str = "{\"kind\":,\"value\":,\"data_type\":,\"name\":,\"entity\":\"\",\"op\":,\"distinct\":false,\"children\":[]}"
+priv const ENTITY_RESERVE: u64 = 6
+
+@derive(Copy)
+priv enum Fail {
+    Unsupported
+    Exhausted
+}
+
+priv struct Node {
+    kind: str
+    value: std.json.Value
+    data_type: str
+    name: str
+    entity: str
+    op: str
+    children: Vec<Node>
+    height: u64
+    size: u64
+    bytes: u64
+}
+
+priv fn json_len(text: str) -> u64 { std.json.encode(text).len() }
+
+priv fn shell_len(kind: str, value: std.json.Value, data_type: str, name: str, op: str) -> u64 {
+    SHELL.len() + json_len(kind) + value.encode().len() + json_len(data_type) + json_len(name) + json_len(op)
+}
+
+priv fn exact_bytes(node: Node) -> u64 {
+    let total = shell_len(node.kind, node.value, node.data_type, node.name, node.op) + json_len(node.entity) - 2
+    for child in node.children { total += exact_bytes(child) }
+    if node.children.len() > 1 { total += node.children.len() - 1 }
+    total
+}
+
+priv fn is_null(node: Node) -> bool { node.kind == "literal" && node.value.is_null() }
+
+priv fn text_children(node: Node, from: u64) -> bool {
+    let found = false
+    for i in from..node.children.len() {
+        if is_text(node.children[i]) {
+            found = true
+        } else if !is_null(node.children[i]) {
+            return false
+        }
+    }
+    found
+}
+
+priv fn is_text(node: Node) -> bool {
+    match node.kind {
+        "literal" => node.value.is_str() && node.data_type == "unknown",
+        "func" => match node.name {
+            "coalesce" => text_children(node, 0),
+            "to_string" | "lower" | "upper" | "trim" | "substring" | "split" | "regexp_replace" | "regexp_extract" => true,
+            _ => false,
+        },
+        "binary" => node.op == "concat",
+        "conditional" => text_children(node, 1),
+        _ => false,
+    }
+}
+
+priv fn literal_text(node: Node) -> Option<str> {
+    if node.kind != "literal" { return .None }
+    node.value.as_str()
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn to_json(node: Node) -> std.json.Value {
+    let children = std.buf.new<std.json.Value>()
+    for child in node.children { children.push(to_json(child)) }
+    let keys = std.buf.new<str>()
+    for key in ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"] { keys.push(key.clone()) }
+    let values = std.buf.new<std.json.Value>()
+    values.push(text_value(node.kind))
+    values.push(node.value.clone())
+    for text in [node.data_type.clone(), node.name.clone(), node.entity.clone(), node.op.clone()] {
+        values.push(text_value(text))
+    }
+    values.push(.Bool { value: false })
+    values.push(.List { items: children })
+    .Object { keys, values }
+}

@@ -1,0 +1,150 @@
+namespace dv.render_plan
+
+pub const PROTOCOL: str = "dataviz.render_plan.v1"
+pub const MAX_BYTES: u64 = 67108864
+pub const MAX_NODES: u64 = 4000000
+pub const MAX_DEPTH: u64 = 120
+pub const MAX_STRING: u64 = 262144
+priv const MAX_NUMBER: u64 = 1024
+priv const MAX_MEMORY_ESTIMATE: u64 = 1610612736
+priv const SMALL_OBJECT: u64 = 16
+
+@derive(Copy)
+priv struct Usage {
+    nodes: u64
+    bytes: u64
+}
+
+pub fn preflight(input: [u8]) fails { Failure } {
+    if input.len() == 0 || input.len() > MAX_BYTES { fail failure("byte bound") }
+    let quoted = false
+    let escaped = false
+    let depth: u64 = 0
+    let nodes: u64 = 1
+    for i in 0..input.len() {
+        let c = input[i]
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                quoted = false
+            }
+        } else {
+            if c == '"' {
+                quoted = true
+            } else if c == '{' || c == '[' {
+                depth += 1
+                nodes += 1
+            } else if c == '}' || c == ']' {
+                if depth == 0 { fail failure("invalid nesting") }
+                depth -= 1
+            } else if c == ',' || c == ':' {
+                nodes += 1
+            }
+            if depth > MAX_DEPTH || nodes > MAX_NODES { fail failure("structural bound") }
+        }
+    }
+    if quoted || depth != 0 { fail failure("invalid JSON") }
+}
+
+priv fn has_duplicate_keys(value: std.json.Value) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    if keys.len() <= SMALL_OBJECT {
+        for i in 0..keys.len() {
+            for j in 0..i {
+                if keys.get(i) == keys.get(j) { return true }
+            }
+        }
+        return false
+    }
+    let seen = std.BTreeMap.new<str, ()>()
+    for i in 0..keys.len() {
+        if seen.contains(keys.get(i)) { return true }
+        seen.insert(keys.get(i).clone(), ())
+    }
+    false
+}
+
+priv fn check_unique(value: std.json.Value) fails { Failure } {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { check_unique(items.get(i))? }
+        }
+        .Object { values, .. } => {
+            if has_duplicate_keys(value) { fail failure("invalid object") }
+            for i in 0..values.len() { check_unique(values.get(i))? }
+        }
+        _ => {}
+    }
+}
+
+priv fn value_budget(value: std.json.Value, depth: u64, mut usage: Usage) fails { Failure } {
+    usage.nodes += 1
+    if depth > MAX_DEPTH || usage.nodes > MAX_NODES { fail failure("value budget") }
+    match value {
+        .Str { value: found } => {
+            if found.len() > MAX_STRING { fail failure("string budget") }
+            usage.bytes += found.len()
+        }
+        .Number { value: number } => {
+            let raw = number.text.len()
+            if raw > MAX_NUMBER || (dv.pycompat.is_float_text(number.text) && value.as_f64().is_none()) {
+                fail failure("number budget")
+            }
+            usage.bytes += raw
+        }
+        .List { items } => {
+            for i in 0..items.len() { value_budget(items.get(i), depth + 1, mut usage)? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i).len() > MAX_STRING { fail failure("key budget") }
+                usage.bytes += keys.get(i).len()
+                value_budget(values.get(i), depth + 1, mut usage)?
+            }
+        }
+        _ => {}
+    }
+    if usage.bytes > MAX_BYTES || usage.nodes * 256 + usage.bytes * 8 > MAX_MEMORY_ESTIMATE {
+        fail failure("memory estimate")
+    }
+}
+
+pub fn parse(input: [u8]) -> std.json.Value fails { Failure } {
+    preflight(input)?
+    std.json.Doc.parse_bytes_with(input, std.json.ParseOptions { max_depth: MAX_DEPTH, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail failure("invalid JSON")
+    }
+    let value = std.json.decode_value_bytes(input, MAX_DEPTH) catch { std.json.Bad { .. } => fail failure("invalid JSON") }
+    check_unique(value)?
+    let usage = Usage { nodes: 0, bytes: 0 }
+    value_budget(value, 0, mut usage)?
+    value
+}
+
+pub fn compile(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let usage = Usage { nodes: 0, bytes: 0 }
+    value_budget(request, 0, mut usage)?
+    validate(request)?
+    compile_plan(request)?
+}
+
+priv fn answer(input: [u8]) -> str fails { Failure } {
+    let request = parse(input)?
+    let out = members()
+    put_text(mut out, "protocol", PROTOCOL)
+    put_text(mut out, "status", "ok")
+    put(mut out, "body", compile(request)?)
+    let encoded = finish(move out).encode()
+    if encoded.len() > MAX_BYTES { fail failure("output bound") }
+    encoded
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let encoded = try { answer(input)? } catch {
+        Failure { .. } => "{\"protocol\":\"dataviz.render_plan.v1\",\"status\":\"error\"}"
+    }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(encoded))
+}

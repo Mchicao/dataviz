@@ -1,0 +1,99 @@
+namespace dv.core_pbi_analyzers
+
+priv struct Source {
+    query: std.json.Value
+    binding: std.json.Value
+}
+
+priv fn table_column(table: std.json.Value, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    for column in list(at(table, "Columns"))? {
+        let expression = at(column, "Expression")
+        if !is_text(at(expression, "Name"), name) { continue }
+        if found.is_some() { return .None }
+        found = .Some(expression)
+    }
+    found
+}
+
+priv fn overlay_transform(query: std.json.Value) -> Option<std.json.Value> {
+    let transforms = list(at(query, "Transform"))?
+    if transforms.len() != 1 { return .None }
+    let algorithm = at(transforms[0], "Algorithm").as_str()?
+    let known = algorithm == "SampleAndDetectAnomaly" || algorithm == "Forecast"
+    let named = is_text(along(transforms[0], ["Input", "Table", "Name"]), "input0")
+        && is_text(along(transforms[0], ["Output", "Table", "Name"]), "output0")
+    if known && named { .Some(transforms[0].clone()) } else { .None }
+}
+
+priv fn overlay_source(transform: std.json.Value, name: str) -> Option<std.json.Value> {
+    let column = table_column(along(transform, ["Output", "Table"]), name)?
+    if has(column, "TransformOutputRoleRef") { return .Some(.Null) }
+    let body = at(column, "Column")
+    if !is_text(along(body, ["Expression", "TransformTableRef", "Source"]), "input0") { return .None }
+    table_column(along(transform, ["Input", "Table"]), at(body, "Property").as_str()?)
+}
+
+priv fn without_indexes(items: std.json.Value, dropped: std.BTreeSet<u64>) -> std.json.Value {
+    let .Some(entries) = list(items) else { return items.clone() }
+    let kept: Vec<std.json.Value> = []
+    for entry in entries {
+        if !(as_u64(entry) is .Some(index) && dropped.contains(index)) { kept.push(entry.clone()) }
+    }
+    array(kept)
+}
+
+priv fn without_projections(binding: std.json.Value, dropped: std.BTreeSet<u64>) -> std.json.Value {
+    let out = binding.clone()
+    if has(out, "SuppressedJoinPredicates") {
+        out = with_member(out, "SuppressedJoinPredicates", without_indexes(at(out, "SuppressedJoinPredicates"), dropped))
+    }
+    for axis in ["Primary", "Secondary"] {
+        let .Some(groupings) = list(along(out, [axis.clone(), "Groupings"])) else { continue }
+        let kept: Vec<std.json.Value> = []
+        for grouping in groupings { kept.push(with_member(grouping, "Projections", without_indexes(at(grouping, "Projections"), dropped))) }
+        out = with_member(out, axis, with_member(at(out, axis), "Groupings", array(kept)))
+    }
+    out
+}
+
+priv fn without_overlay(query: std.json.Value, binding: std.json.Value) -> Option<Source> {
+    let transform = overlay_transform(query)?
+    let select: Vec<std.json.Value> = []
+    let dropped: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    for item in list(at(query, "Select"))? {
+        let .Some(table) = along(item, ["Column", "Expression"]).get_view("TransformTableRef") else {
+            select.push(item.clone())
+            continue
+        }
+        if !is_text(at(table, "Source"), "output0") { return .None }
+        let source = overlay_source(transform, along(item, ["Column", "Property"]).as_str()?)?
+        if source.is_null() {
+            let _ = dropped.insert(select.len())
+            select.push(item.clone())
+        } else {
+            select.push(with_member(source, "Name", at(item, "Name")))
+        }
+    }
+    if dropped.is_empty() { return .None }
+    .Some(Source { query: with_member(query, "Select", array(select)), binding: without_projections(binding, dropped) })
+}
+
+priv fn is_bound_of(bound: Field, column: Field) -> bool {
+    (bound.aggregation == .Some("min") || bound.aggregation == .Some("max"))
+        && bound.kind == column.kind && bound.entity == column.entity && bound.property == column.property
+}
+
+priv fn range_slicer(query: std.json.Value, binding: std.json.Value) -> Option<std.json.Value> {
+    let aliases = sources(query)?
+    let select = list(at(query, "Select"))?
+    let groupings = list(along(binding, ["Primary", "Groupings"]))?
+    if select.len() < 2 || groupings.len() != 1 || has(binding, "Secondary") { return .None }
+    let column = projection(select[0], aliases)?
+    if column.kind != "Column" || column.aggregation.is_some() { return .None }
+    let asked = projection_indexes(binding, select.len())?
+    if asked.contains(0) || asked.len() != select.len() - 1 { return .None }
+    for i in 1..select.len() { if !is_bound_of(projection(select[i], aliases)?, column) { return .None } }
+    let shown = with_member(groupings[0], "Projections", array([count(0)]))
+    .Some(with_member(binding, "Primary", with_member(at(binding, "Primary"), "Groupings", array([shown]))))
+}

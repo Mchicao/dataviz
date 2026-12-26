@@ -1,0 +1,58 @@
+namespace dv.dataviz_mcp_demo
+
+pub bundle DemoMachine = { std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+pub struct DemoSetup {
+    pub state: DemoState
+    pub documents: Vec<std.json.Value>
+}
+
+pub fn prepare_demo(options: Options) -> DemoSetup needs { std.sys.Fs, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let principal = demo_principal(options)
+    let content = demo_content(options)?
+    let model = dv.service_query.SemanticModel.from_value(dv.dataviz_mcp.member(content.head, "semantic")) catch {
+        _ => fail dv.service_core.ServiceError.internal("invalid demo model")
+    }
+    let policy = if options.healthcare {
+        dv.service_insight.QueryPolicy { allowed_datasources: content.datasets.keys_cloned(), default_limit: .Some(100), max_limit: .Some(100) }
+    } else {
+        dv.service_insight.QueryPolicy {}
+    }
+    let settings = dv.service_insight.AnalysisSettings.new(policy, 300)?
+    let project: str = if options.healthcare { HEALTHCARE_PROJECT } else { "project" }
+    let state = DemoState { analysis: AnalysisSetup { policy, settings }, principal, project, head: content.head, fingerprint: content.fingerprint, model, datasets: content.datasets }
+    DemoSetup { state, documents: content.documents }
+}
+
+priv fn serve_ready(healthcare: bool) -> u8 needs { DemoHost, std.sys.Stdio, std.tasks.Tasks } {
+    let server = demo_server(healthcare)
+    provide { DemoBackend(server.tools.clone()) } {
+        dv.dataviz_mcp.serve_stdio(.Local { server }, dv.dataviz_mcp.StdioLabels { transport: "", runtime: "", answers_damaged: false })
+    }
+}
+
+priv fn serve(options: Options) -> u8 needs { DemoMachine, std.sys.Stdio, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let setup = prepare_demo(options)?
+    let audit = options.audit ?? ""
+    if options.audit.is_some() { create_audit_log(audit) catch { _ => fail dv.service_core.ServiceError.internal("audit log") } }
+    provide { DemoWorld.Memory(setup.state), dv.service_insight.DocumentRecords.Memory } {
+        load_documents(setup.documents)?
+        provide {
+            DemoAuthority, DemoRegistry, DemoStore, DemoInsightAuthority, DemoInsightStore, dv.service_insight.Objects.Memory, dv.service_insight.AnalysisRecords.Artifacts,
+            dv.service_insight.SourceObserver.Absent, DemoAnalysis, DemoKnowledge, dv.service_authoring.Clock.System,
+            dv.service_authoring.HeadCache.Memory, dv.service_authoring.KnowledgeRepository.Absent, dv.service_authoring.KnowledgeRead.Absent,
+            dv.service_authoring.EnterpriseSearch.Absent, dv.service_authoring.KnowledgeSearch.Absent, dv.service_authoring.AnalysisAgent.Absent, DemoDashboard
+        } {
+            if options.audit.is_some() {
+                provide { AuditLog.File(audit) } { serve_ready(options.healthcare) }
+            } else {
+                provide { AuditLog.Off } { serve_ready(options.healthcare) }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(options) = parse_options(std.os.args()) else { return 1 }
+    provide { std.tasks.PoolTasks } { serve(options) catch { _ => 1 } }
+}

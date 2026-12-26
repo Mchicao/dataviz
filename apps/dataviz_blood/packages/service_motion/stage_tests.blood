@@ -1,0 +1,177 @@
+namespace dv.service_motion
+
+priv const VIDEO_STREAM: str = "{\"codec_type\":\"video\",\"width\":1920,\"height\":1080,\"nb_frames\":\"120\",\"duration\":\"4.000000\"}"
+priv const BASE_SECONDS: i64 = 1791417600
+priv const LATE: str = "2026-10-08T00:30:00Z"
+priv const SOON: str = "2026-10-08T00:00:30Z"
+priv const INVALID_CODE: str = "400 INVALID_MOTION_REQUEST "
+priv const DENIED_CODE: str = "403 PERMISSION_DENIED "
+priv const UNAVAILABLE_CODE: str = "503 MOTION_DEPENDENCY_UNAVAILABLE "
+
+@derive(Copy, Eq)
+priv enum Fault {
+    Nothing
+    BuildFails
+    BuildWritesNothing
+    TimedOut
+    OutputLimit
+    ProbeTimedOut
+    InspectFails
+}
+
+priv struct Script {
+    allowed: bool
+    approvals: u64
+    offset_seconds: i64
+    fault: Fault
+    has_video: bool
+    probe: str
+    commands: Vec<JobCommand>
+}
+
+priv fn script() -> Script {
+    Script {
+        allowed: true,
+        approvals: 0,
+        offset_seconds: 0,
+        fault: Fault.Nothing,
+        has_video: true,
+        probe: "{\"streams\":[$VIDEO_STREAM]}",
+        commands: [],
+    }
+}
+
+priv fn staged(initial: Script) -> std.sync.Mutex<Script> { std.sync.Mutex.new<Script>(initial.clone()) }
+
+priv fn some<T>(move value: Option<T>) -> T fails { FixtureError } { move value ?? fail FixtureError { what: "nothing found" } }
+
+priv shareable service Stage {
+    fn change(body: |mut Script| -> ());
+}
+
+priv fn done(returncode: i32, stdout: str) -> CompletedProcess {
+    CompletedProcess {
+        returncode,
+        stdout: std.slice.to_vec(std.bytes.of_str(stdout)),
+        stderr: std.slice.to_vec(std.bytes.of_str("scripted")),
+    }
+}
+
+priv fn scripted_build(command: JobCommand, fault: Fault) -> CompletedProcess needs { std.sys.Fs } fails { RunError } {
+    if fault == Fault.TimedOut { fail RunError.TimedOut }
+    if fault == Fault.OutputLimit { fail RunError.OutputLimit }
+    if fault == Fault.BuildFails { return done(1, "") }
+    if fault == Fault.BuildWritesNothing { return done(0, "") }
+    let release = join_path(command.arguments[command.arguments.len() - 1], "release")
+    std.sys.Fs.make_dir_all(release) catch { problem => fail io_failure(problem) }
+    write_bytes(join_path(release, ENGINE_BINARY), std.bytes.of_str("scripted engine")) catch { problem => fail io_failure(problem) }
+    done(0, "")
+}
+
+priv fn scripted_run(command: JobCommand, plan: Script) -> CompletedProcess needs { std.sys.Fs } fails { RunError } {
+    let verb = command.arguments[0].clone()
+    if verb == "build" { return scripted_build(command, plan.fault)? }
+    if verb == "inspect" { return done(if plan.fault == Fault.InspectFails { 1 } else { 0 }, "{}\r\n") }
+    if verb == "render" {
+        if plan.has_video {
+            write_bytes(join_path(command.directory, "out.mp4"), std.bytes.of_str("scripted video")) catch { problem => fail io_failure(problem) }
+        }
+        return done(0, "")
+    }
+    if verb == "-v" {
+        if plan.fault == Fault.ProbeTimedOut { fail RunError.TimedOut }
+        return done(0, plan.probe)
+    }
+    done(2, "")
+}
+
+priv layer ScriptedStage(initial: Script): Stage, SnapshotAuthorizer, RenderApproval, MotionClock, JobRunner needs { std.sys.Fs } {
+    let state: std.sync.Mutex<Script> = staged(initial)
+
+    fn change(body: |mut Script| -> ()) { state.with(body) }
+
+    fn authorize(snapshot: AnalysisSnapshot) -> bool {
+        let allowed = false
+        state.with(|mut held| { allowed = held.allowed })
+        allowed
+    }
+
+    fn approve_render(job_id: str) -> bool {
+        let approved = false
+        state.with(|mut held| {
+            approved = held.approvals > 0
+            if approved { held.approvals -= 1 }
+        })
+        approved
+    }
+
+    fn now() -> std.time.Timestamp {
+        let offset: i64 = 0
+        state.with(|mut held| { offset = held.offset_seconds })
+        std.time.Timestamp { ns: (BASE_SECONDS + offset) * 1000000000 }
+    }
+
+    fn run(command: JobCommand) -> CompletedProcess fails { RunError } {
+        let plan = script()
+        state.with(|mut held| {
+            held.commands.push(command.clone())
+            plan = held.clone()
+        })
+        scripted_run(command, plan)?
+    }
+}
+
+priv fn install() needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.make_dir_all("/w/bin") catch { problem => fail from_io(problem) }
+    write_text("/w/bin/cargo", "cargo")?
+    write_text("/w/bin/ffprobe", "ffprobe")?
+    write_text("/w/font.ttf", "fixture font")?
+    write_text("/w/Cargo.lock", "version = 4\n")?
+}
+
+priv fn stage_options() -> MotionWorkerOptions {
+    MotionWorkerOptions {
+        cargo_lock: .Some("/w/Cargo.lock"),
+        program_directories: ["/w/bin"],
+        ..MotionWorkerOptions.standard("/w/jobs", "/w/font.ttf")
+    }
+}
+
+priv fn timed_snapshot(expires_at: str, freshness: str) -> AnalysisSnapshot fails { FixtureError, dv.service_core.ServiceError } {
+    let value = with_field(single_snapshot()?.to_value(), "expires_at", "\"$expires_at\"")?
+    AnalysisSnapshot.from_value(with_field(value, "freshness", "\"$freshness\"")?)?
+}
+
+priv fn shown<T>(outcome: Result<T, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(problem) => "${problem.status} ${problem.code} ${problem.message}",
+    }
+}
+
+priv fn field(worker: MotionWorker, job_id: str, key: str) -> std.json.Value
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    member(worker.metadata(job_id)?, key)
+}
+
+priv fn status(worker: MotionWorker, job_id: str) -> str
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    field(worker, job_id, "status")?.as_str() ?? ""
+}
+
+priv fn directory_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(path)?.len() }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+priv layer DrawnRandom: std.sys.Random {
+    let drawn: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = 0
+        drawn.with(|mut held: u64| {
+            held += 1
+            seed = held
+        })
+        std.rand.stream_bytes(seed, n)
+    }
+}

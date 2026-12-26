@@ -4,7 +4,6 @@ mod py;
 use roxmltree::{Document, ParsingOptions};
 use serde_json::{Map, Value, json};
 
-use parser::DatasourceMap;
 use py::Outcome;
 
 pub const PROTOCOL: &str = "dataviz.tableau_parser.v1";
@@ -61,23 +60,6 @@ fn parse_xml(text: &str) -> Outcome<Document<'_>> {
     })
 }
 
-fn datasource_map(value: Option<&Value>) -> Outcome<DatasourceMap> {
-    let object = value
-        .and_then(Value::as_object)
-        .ok_or("bad_datasource_map")?;
-    if object.len() > MAX_DATASOURCES {
-        return Err("datasource_map_budget");
-    }
-    object
-        .iter()
-        .map(|(key, item)| {
-            item.as_str()
-                .map(|caption| (key.clone(), caption.to_owned()))
-                .ok_or("bad_datasource_map")
-        })
-        .collect()
-}
-
 fn workbook_operation(request: &Map<String, Value>, op: &str) -> Outcome<Value> {
     let keys: &[&str] = if op == "workbook_ir" {
         &["protocol", "op", "xml", "typed"]
@@ -88,9 +70,7 @@ fn workbook_operation(request: &Map<String, Value>, op: &str) -> Outcome<Value> 
     let document = parse_xml(xml_field(request, "xml")?)?;
     let root = document.root_element();
     Ok(match op {
-        "datasources" => json!(parser::datasources(root)),
         "detailed_datasources" => json!(parser::detailed_datasources(root)),
-        "dashboards_structure" => json!(parser::dashboards_structure(root)),
         _ => {
             let typed = request
                 .get("typed")
@@ -99,40 +79,6 @@ fn workbook_operation(request: &Map<String, Value>, op: &str) -> Outcome<Value> 
             parser::workbook_ir(root, typed)?
         }
     })
-}
-
-fn worksheet_operation(request: &Map<String, Value>) -> Outcome<Value> {
-    require_keys(
-        request,
-        &[
-            "protocol",
-            "op",
-            "worksheet_xml",
-            "datasources",
-            "workbook_xml",
-        ],
-    )?;
-    let mapa = datasource_map(request.get("datasources"))?;
-    let worksheet = parse_xml(xml_field(request, "worksheet_xml")?)?;
-    let workbook = match request.get("workbook_xml") {
-        Some(Value::Null) => None,
-        Some(_) => Some(parse_xml(xml_field(request, "workbook_xml")?)?),
-        None => return Err("bad_request_keys"),
-    };
-    let info = parser::worksheet_info(
-        worksheet.root_element(),
-        &mapa,
-        workbook.as_ref().map(Document::root_element),
-    )?;
-    Ok(info.unwrap_or(Value::Null))
-}
-
-fn title_operation(request: &Map<String, Value>) -> Outcome<Value> {
-    require_keys(request, &["protocol", "op", "dashboard_xml", "zones_xml"])?;
-    let dashboard = parse_xml(xml_field(request, "dashboard_xml")?)?;
-    let zones = parse_xml(xml_field(request, "zones_xml")?)?;
-    let title = parser::dashboard_title(dashboard.root_element(), zones.root_element())?;
-    Ok(title.unwrap_or(Value::Null))
 }
 
 fn handle(input: &[u8]) -> Outcome<Value> {
@@ -155,11 +101,7 @@ fn handle(input: &[u8]) -> Outcome<Value> {
         .and_then(Value::as_str)
         .ok_or("bad_operation")?;
     match op {
-        "datasources" | "detailed_datasources" | "dashboards_structure" | "workbook_ir" => {
-            workbook_operation(request, op)
-        }
-        "worksheet_info" => worksheet_operation(request),
-        "dashboard_title" => title_operation(request),
+        "detailed_datasources" | "workbook_ir" => workbook_operation(request, op),
         _ => Err("unsupported_operation"),
     }
 }

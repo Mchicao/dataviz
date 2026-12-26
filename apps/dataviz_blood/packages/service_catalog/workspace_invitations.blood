@@ -1,0 +1,95 @@
+namespace dv.service_catalog
+
+@derive(sql.Row)
+priv struct InvitationRow {
+    id: str
+    scope: str
+    resource_id: str
+    role: str
+    label: Option<str>
+    invitee_principal_id: Option<str>
+    created_by: str
+    created_at: dv.service_core.Moment
+    expires_at: dv.service_core.Moment
+}
+
+@derive(sql.Row)
+priv struct ClaimRow {
+    id: str
+    scope: str
+    resource_id: str
+    role: str
+    invitee_principal_id: Option<str>
+    expires_at: dv.service_core.Moment
+    accepted_at: Option<dv.service_core.Moment>
+    revoked_at: Option<dv.service_core.Moment>
+}
+
+priv fn create_invitation_in(tx: dv.store.Tenant, tenant_id: str, invitation: NewInvitation, max_pending: i64, now: dv.service_core.Moment) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    require_resource(tx, tenant_id, invitation.scope, invitation.resource_id)?
+    require_permission(tx, tenant_id, invitation.created_by, invitation.scope, invitation.resource_id, .Manage)?
+    let pending = tx.scalar<i64>(
+        "SELECT count(*) AS pending FROM workspace_invitations WHERE tenant_id = $$1::text AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $$2::timestamptz",
+        [sql.text(tenant_id), dv.store_platform.moment_param(now.at)],
+    )?
+    if (pending ?? fail internal("the pending count is missing")) >= max_pending { fail invitation_limit_error() }
+    let _ = tx.exec(
+        "INSERT INTO workspace_invitations(tenant_id, id, scope, resource_id, role, token_sha256, invitee_principal_id, label, created_by, created_at, expires_at) VALUES ($$1::text, $$2::text, $$3::text, $$4::text, $$5::text, $$6::text, $$7::text, $$8::text, $$9::text, $$10::timestamptz, $$11::timestamptz)",
+        [
+            sql.text(tenant_id), sql.text(invitation.id), sql.text(invitation.scope), sql.text(invitation.resource_id), sql.text(invitation.role),
+            sql.text(invitation.token_sha256), dv.store_platform.optional_text(invitation.invitee_principal_id),
+            dv.store_platform.optional_text(invitation.label), sql.text(invitation.created_by),
+            dv.store_platform.moment_param(invitation.created_at.at), dv.store_platform.moment_param(invitation.expires_at.at),
+        ],
+    )?
+}
+
+priv fn invitations_in(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: str, now: dv.service_core.Moment, limit: i64) -> Vec<InvitationRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    require_resource(tx, tenant_id, scope, resource_id)?
+    tx.all<InvitationRow>(
+        "SELECT id, scope, resource_id, role, label, invitee_principal_id, created_by, created_at, expires_at FROM workspace_invitations WHERE tenant_id = $$1::text AND scope = $$2::text AND resource_id = $$3::text AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $$4::timestamptz ORDER BY created_at DESC, id DESC LIMIT $$5::bigint",
+        [sql.text(tenant_id), sql.text(scope), sql.text(resource_id), dv.store_platform.moment_param(now.at), sql.int(limit)],
+    )?
+}
+
+priv fn invitation_view(row: InvitationRow) -> InvitationView fails { dv.service_core.ServiceError } {
+    InvitationView {
+        id: row.id.clone(), scope: MembershipScope.parse(row.scope) ?? fail internal("invalid stored invitation scope"),
+        resource_id: row.resource_id.clone(), role: row.role.clone(), label: row.label.clone(),
+        invitee_principal_id: row.invitee_principal_id.clone(), created_by: row.created_by.clone(), created_at: row.created_at,
+        expires_at: row.expires_at,
+    }
+}
+
+priv fn revoke_in(tx: dv.store.Tenant, tenant_id: str, scope: str, resource_id: str, invitation_id: str, actor_id: str, now: dv.service_core.Moment) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    require_permission(tx, tenant_id, actor_id, scope, resource_id, .Manage)?
+    let revoked = tx.scalar<str>(
+        "UPDATE workspace_invitations SET revoked_by = $$1::text, revoked_at = $$2::timestamptz WHERE tenant_id = $$3::text AND id = $$4::text AND scope = $$5::text AND resource_id = $$6::text AND accepted_at IS NULL AND revoked_at IS NULL RETURNING id",
+        [
+            sql.text(actor_id), dv.store_platform.moment_param(now.at), sql.text(tenant_id), sql.text(invitation_id), sql.text(scope),
+            sql.text(resource_id),
+        ],
+    )?
+    if revoked.is_none() { fail invitation_invalid_error() }
+}
+
+priv fn accept_in(tx: dv.store.Tenant, tenant_id: str, token_sha256: str, principal_id: str, now: dv.service_core.Moment) -> AcceptedRow needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    let found = tx.first<ClaimRow>(
+        "SELECT id, scope, resource_id, role, invitee_principal_id, expires_at, accepted_at, revoked_at FROM workspace_invitations WHERE tenant_id = $$1::text AND token_sha256 = $$2::text FOR UPDATE",
+        [sql.text(tenant_id), sql.text(token_sha256)],
+    )?
+    let .Some(item) = found else { fail invitation_invalid_error() }
+    check_acceptable(item.invitee_principal_id, principal_id, item.accepted_at.is_some() || item.revoked_at.is_some(), item.expires_at, now)?
+    require_resource(tx, tenant_id, item.scope, item.resource_id)?
+    let current = current_role(tx, tenant_id, principal_id, item.scope, item.resource_id)?
+    let role = accepted_role(current, item.role)
+    if current != Option.Some(role.clone()) { store_role(tx, tenant_id, principal_id, item.scope, item.resource_id, role)? }
+    let _ = tx.exec(
+        "UPDATE workspace_invitations SET accepted_by = $$1::text, accepted_at = $$2::timestamptz WHERE tenant_id = $$3::text AND id = $$4::text",
+        [sql.text(principal_id), dv.store_platform.moment_param(now.at), sql.text(tenant_id), sql.text(item.id)],
+    )?
+    AcceptedRow { scope: item.scope.clone(), resource_id: item.resource_id.clone(), role }
+}

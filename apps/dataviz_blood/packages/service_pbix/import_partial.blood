@@ -1,0 +1,66 @@
+namespace dv.service_pbix
+
+priv fn unsupported_layout(cause: str) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "element", "report_layout")
+    put_text(mut out, "status", "unsupported")
+    put_text(mut out, "cause", cause)
+    out.finish()
+}
+
+priv fn partial_layout_meta(present: bool, encoding: Option<str>) -> std.json.Value {
+    let out = std.json.object()
+    put_bool(mut out, "member_present", present)
+    put(mut out, "encoding", if encoding is .Some(name) { .Str { value: name.clone() } } else { .Null })
+    put(mut out, "pages", std.json.Value.from_u64(0))
+    put(mut out, "visuals", std.json.Value.from_u64(0))
+    out.finish()
+}
+
+priv fn safe_layout(raw: [u8], mut encoding: Option<str>) -> std.json.Value fails { PbixModelError } {
+    let decoded = decode_layout_bytes(raw)?
+    encoding = .Some(decoded.encoding.clone())
+    let parsed = parse_json_text(decoded.text)?
+    if !parsed.is_object() { fail value_error() }
+    sanitize_layout(parsed)?
+}
+
+priv fn read_partial_report(data: [u8], name: str) -> PartialReport fails { PbixModelError } {
+    let report = PartialReport { name: name.clone(), layout: .None, layout_meta: partial_layout_meta(false, .None), unsupported: [], model_present: false }
+    let opened = try open_bounded_archive(data, MAX_ARCHIVE_FILES, MAX_ARCHIVE_EXPANDED_BYTES)
+    let .Ok(archive) = opened else {
+        report.unsupported.push(unsupported_layout("bad_zip_file: BadZipFile"))
+        return report
+    }
+    let members = validate_and_index_members(archive, false)?
+    report.model_present = members.model_present
+    let .Some(index) = members.layout else { return report }
+    let raw = read_archive_json(archive, index)?
+    let encoding: Option<str> = .None
+    if (try safe_layout(raw.view_of(), mut encoding)) is .Ok(safe) {
+        report.layout = .Some(safe.clone())
+    } else {
+        report.unsupported.push(unsupported_layout("layout_unreadable: ValueError"))
+    }
+    report.layout_meta = partial_layout_meta(true, encoding)
+    report
+}
+
+pub fn import_powerbi_pbix_partial_sync(path: str, workspace_root: Option<str>) -> dv.service_migration.SourceAst
+    needs { std.sys.Fs } fails { PbixModelError } {
+    if !is_pbix_path(path) { fail invalid_path() }
+    let data = load_archive(path)?
+    let digest = hash_archive(data.view_of())?
+    let stem = path_stem(path)
+    let report = read_partial_report(data.view_of(), sanitize_text(stem, "source_name")?.text)?
+    let tree = build_partial_ast(stem, report)?
+    let metadata = sanitize_json_value(tree.metadata, "metadata")?.value
+    if !metadata.is_object() { fail value_error() }
+    let safe_path = sanitize_text(sanitize_path(path, workspace_root), "artifact_path")?.text
+    power_bi_ast(tree.root, safe_path, digest, metadata)
+}
+
+pub fn import_powerbi_pbix_partial(path: str, workspace_root: Option<str>) -> dv.service_migration.SourceAst
+    needs { std.sys.Fs, std.Log } fails { dv.service_core.ServiceError } {
+    import_powerbi_pbix_partial_sync(path, workspace_root) catch { problem => fail problem.to_service_error() }
+}

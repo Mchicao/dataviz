@@ -1,0 +1,182 @@
+namespace dv.ast_render_plan
+
+priv struct Controls {
+    visuals: Vec<Visual>
+    interactions: Vec<std.json.Value>
+    conditions: Vec<std.json.Value>
+}
+
+priv struct Target {
+    field: str
+    datasource: str
+    reference: str
+}
+
+priv fn only_source(c: Compiler) -> str {
+    let names = [item.name.clone() for item in c.request.datasources if item.name != "Parameters"]
+    if names.len() == 1 { names[0].clone() } else { "" }
+}
+
+priv fn datasource_for_reference(c: Compiler, value: str) -> str fails { Fail } {
+    let raw = dv.pycompat.strip(value)
+    if raw.is_empty() { return "" }
+    for item in c.request.datasources { if item.name == raw { return raw } }
+    let captioned: Vec<str> = []
+    for item in c.request.datasources {
+        if dv.pycompat.strip(text_or(item.attrs, "caption")?) == raw { captioned.push(item.name.clone()) }
+    }
+    if captioned.len() == 1 { return captioned[0].clone() }
+    for worksheet in c.request.worksheets {
+        if worksheet.name != raw { continue }
+        let sources = texts_at(worksheet.attrs, "datasources")?
+        if sources.len() == 1 { return sources[0].clone() }
+        break
+    }
+    only_source(c)
+}
+
+priv fn zone_name(zone: Zone) -> str fails { Fail } { if is_set(zone.attrs, "name") { text_or(zone.attrs, "name")? } else { zone.name.clone() } }
+
+priv fn same_values(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !dv.json.same(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn selected_values(c: Compiler, dashboard: Dashboard, name: str, mut work: u64) -> Vec<std.json.Value> fails { Fail } {
+    let field = logical(name)
+    let selected: Option<Vec<std.json.Value>> = .None
+    for zone in dashboard.zones {
+        let .Some(index) = c.by_name.get_cloned(zone_name(zone)?) else { continue }
+        for position in c.request.worksheets[index].filters {
+            spend(mut work, 1)?
+            let filter = c.request.filters[position].clone()
+            let operator = text_or(filter.attrs, "operator")?
+            if !is_list_at(filter.attrs, "values") || filter.logical != field { continue }
+            if (operator != "eq" && operator != "in") || is_aggregate_filter(filter)? { continue }
+            let values = [encode(value) for value in items_at(filter.attrs, "values")]
+            if selected is .Some(known) && !same_values(known, values) { return [] }
+            selected = .Some(values)
+        }
+    }
+    selected ?? []
+}
+
+priv fn field_owner(c: Compiler, field: str, page_datasources: std.BTreeSet<str>) -> str {
+    let clean = logical(field)
+    let owners: Vec<str> = []
+    if !field.is_empty() {
+        for source in c.lookups.fields.keys_cloned() {
+            let name: Option<str> = .Some(source.clone())
+            if exact_field(c.lookups, name, field).is_some() || exact_field(c.lookups, name, clean).is_some() { owners.push(source.clone()) }
+        }
+    }
+    if owners.len() == 1 && !owners[0].is_empty() { return owners[0].clone() }
+    if page_datasources.len() == 1 { page_datasources.first_cloned() ?? "" } else { "" }
+}
+
+priv fn control_target(c: Compiler, raw: Py, page_datasources: std.BTreeSet<str>) -> Target fails { Fail } {
+    let field = dv.pycompat.strip(first_text(raw, ["field", "parameter"])?)
+    let datasource = ""
+    if is_set(raw, "field") {
+        datasource = datasource_for_reference(c, text_or(raw, "datasource")?)?
+        if datasource.is_empty() { datasource = field_owner(c, field, page_datasources) }
+        if !datasource.is_empty() { field = exact_field(c.lookups, .Some(datasource.clone()), field) ?? field }
+    }
+    let source: Option<str> = if datasource.is_empty() { .None } else { .Some(datasource.clone()) }
+    let reference = if field.is_empty() { "" } else { neutral_ref(c, logical(field), source) }
+    Target { field, datasource, reference }
+}
+
+priv fn control_title(c: Compiler, raw: Py, field: str, datasource: str) -> str fails { Fail } {
+    let title = display_title(first_text(raw, ["title", "type"])?, field, std.BTreeMap.new<str, str>(), c.lookups)
+    let authored = dv.pycompat.strip(text_or(raw, "title")?)
+    let clean = logical(field)
+    if !authored.is_empty() && logical(authored).replace("]]", "]") != clean.replace("]]", "]") { return title }
+    caption_of(c.lookups, if is_set(raw, "field") { datasource } else { "Parameters" }, clean) ?? title
+}
+
+priv fn materialize(mut visual: Visual, datasource: str) {
+    for role in visual.roles {
+        if role.name != "filter_target" { continue }
+        if strip_prefix(role.reference, "field:") is .Some(name) { visual.query = .Some(control_query(datasource, name)) }
+        return
+    }
+}
+
+priv fn control_visual(c: Compiler, dashboard: Dashboard, raw: Py, name: str, target: Target, normalized: Option<PageSize>) -> Visual fails { Fail } {
+    let geometry = no_geometry()
+    if find(raw, "layout") is .Some(layout) && is_map(layout) { geometry = read_geometry(layout, normalized)? }
+    let title = control_title(c, raw, target.field, target.datasource)?
+    let visual = plain_visual(name, "slicer", dashboard.name, title, geometry, control_liveness(c, target.reference))
+    if !target.reference.is_empty() { visual.roles.push(Role { name: "filter_target", reference: target.reference.clone() }) }
+    if is_set(raw, "set_parameter") { visual.roles.push(Role { name: "value", reference: "parameter:${text_or(raw, "set_parameter")?}" }) }
+    let source: Option<str> = if target.datasource.is_empty() { .None } else { .Some(target.datasource.clone()) }
+    let projections = std.BTreeMap.new<str, Projection>()
+    visual.role_labels = role_labels(c, visual.roles, projections, source)
+    code_formats(c, visual.roles, projections, source, mut visual.role_formats)
+    if !target.datasource.is_empty() { materialize(mut visual, target.datasource) }
+    visual
+}
+
+priv fn selects_everything(values: Vec<Py>) -> bool {
+    if values.len() != 1 { return false }
+    let .Str(text) = values[0] else { return false }
+    match fold(dv.pycompat.strip(text)) {
+        "all" | "(all)" | "%all%" | "*" => true,
+        _ => false,
+    }
+}
+
+priv fn add_control(c: Compiler, dashboard: Dashboard, raw: Py, index: u64, sheets: Vec<str>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut out: Controls, mut work: u64) fails { Fail } {
+    let id = "${dashboard.name}::control_$index"
+    let target = control_target(c, raw, sources)?
+    let visual = control_visual(c, dashboard, raw, id, target, normalized)?
+    let title = visual.title.clone()
+    out.visuals.push(visual)
+    let present = [value.clone() for value in items_at(raw, "values") if !(value is .Nothing)]
+    let values: Vec<std.json.Value> = []
+    if is_list_at(raw, "values") {
+        values = [encode(value) for value in present]
+    } else if is_set(raw, "field") {
+        values = selected_values(c, dashboard, target.field, mut work)?
+    }
+    for sheet in sheets {
+        spend(mut work, 1)?
+        out.interactions.push(interaction_json("$id->$sheet", id, sheet, "filter", target.reference, values))
+    }
+    let chosen: Vec<std.json.Value> = if selects_everything(present) { [] } else { values }
+    let field = if chosen.is_empty() || target.field.starts_with("none:") { logical(target.field) } else { target.field.clone() }
+    out.conditions.push(object_json([
+        ("filter_id", text_json(id)),
+        ("name", text_json(title)),
+        ("target_field", text_json(if field.is_empty() { id.clone() } else { field })),
+        ("operator", text_json(if chosen.len() > 1 { "in" } else { "equals" })),
+        ("values", list_json(chosen)),
+        ("scope", text_json("page")),
+        ("target_visual_ids", text_list(sheets)),
+        ("is_interactive_slicer", bool_json(true)),
+    ]))
+}
+
+priv fn read_controls(c: Compiler, dashboard: Dashboard, sheets: Vec<str>, normalized: Option<PageSize>, sources: std.BTreeSet<str>, mut work: u64) -> Controls fails { Fail } {
+    let out = Controls { visuals: [], interactions: [], conditions: [] }
+    let controls = items_at(dashboard.attrs, "controls")
+    for index in 0..controls.len() {
+        if is_map(controls[index]) { add_control(c, dashboard, controls[index], index, sheets, normalized, sources, mut out, mut work)? }
+    }
+    out
+}
+
+priv fn interaction_json(name: str, source: str, target: str, kind: str, data_role: str, values: Vec<std.json.Value>) -> std.json.Value {
+    object_json([
+        ("name", text_json(name)),
+        ("source", text_json(source)),
+        ("target", text_json(target)),
+        ("kind", text_json(kind)),
+        ("data_role", text_json(data_role)),
+        ("values", list_json(values.clone())),
+    ])
+}

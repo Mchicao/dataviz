@@ -1,0 +1,167 @@
+namespace dv.tableau_importer
+
+priv const SET_VALUES: str = " (In/Out)"
+
+priv struct SetPill {
+    source: str
+    name: str
+    has_values: bool
+}
+
+priv fn inner_name(name: str) -> Option<str> {
+    if name.len() < 2 || !name.starts_with("[") || !name.ends_with("]") { return .None }
+    .Some(name[1..name.len() - 1].clone())
+}
+
+priv fn note_level(mut levels: std.BTreeMap<str, ()>, level: str) { levels.insert(level.clone(), ()) }
+
+priv fn lists_members(d: dv.tableau_parser.xml.Document, node: u64, mut levels: std.BTreeMap<str, ()>) -> bool {
+    if !d.has_local_name(node, "groupfilter") || !attribute(d, node, "expression").is_empty() { return false }
+    let parts = d.child_elements(node)
+    match attribute(d, node, "function") {
+        "member" => {
+            note_level(mut levels, attribute(d, node, "level"))
+            parts.is_empty() && !attribute(d, node, "member").is_empty()
+        }
+        "empty-level" => {
+            note_level(mut levels, first(d, node, ["level", "member"], ""))
+            parts.is_empty()
+        }
+        "union" => {
+            for part in parts { if !lists_members(d, part, mut levels) { return false } }
+            !parts.is_empty()
+        }
+        _ => false,
+    }
+}
+
+priv fn has_fixed_members(d: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    let rules = d.child_elements(node)
+    if rules.len() != 1 || identity_set(d, node) { return false }
+    let levels = std.BTreeMap.new<str, ()>()
+    if group_rule(d, rules[0], "except") {
+        let parts = d.child_elements(rules[0])
+        if parts.len() < 2 || !group_rule(d, parts[0], "level-members") || d.has_child_elements(parts[0]) { return false }
+        note_level(mut levels, attribute(d, parts[0], "level"))
+        for i in 1..parts.len() { if !lists_members(d, parts[i], mut levels) { return false } }
+    } else if !lists_members(d, rules[0], mut levels) {
+        return false
+    }
+    let count: u64 = 0
+    for (level, _) in levels.entries_cloned() {
+        count += 1
+        if level.is_empty() || (!level.starts_with("[none:") && level.contains(":")) { return false }
+    }
+    count == 1
+}
+
+priv fn is_set_shown(s: State, name: str) -> bool {
+    for mark in ["&", "<", ">", "\"", "'"] { if name.contains(mark) { return true } }
+    s.xml.contains("io:$name:")
+}
+
+priv fn set_values(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, source: str) -> Vec<Node> fails { Rejected } {
+    let out: Vec<Node> = []
+    let name = attribute(d, node, "name")
+    let .Some(shown) = inner_name(name) else { return out }
+    if !is_set_shown(s, shown) || !has_fixed_members(d, node) { return out }
+    let caption = first(d, node, ["caption"], shown)
+    charge(mut s, 256 + 6 * (name.len() + caption.len()))?
+    out.push(derived_node(mut s, DerivedColumn {
+        source: source.clone(),
+        group: "set values",
+        name: "$shown$SET_VALUES",
+        path_name: name.clone(),
+        caption: "In/Out($caption)",
+        datatype: "boolean",
+        formula: name.clone(),
+        scale: "nominal",
+    })?)
+    out
+}
+
+priv fn set_pills(children: Vec<Node>) -> Vec<SetPill> {
+    let out: Vec<SetPill> = []
+    for source in children {
+        if source.kind != "datasource" { continue }
+        let names = std.BTreeMap.new<str, ()>()
+        for column in source.children { names.insert(column.name.clone(), ()) }
+        for column in source.children {
+            if position(column.attributes, "set_target").is_none() { continue }
+            let .Some(name) = inner_name(column.name) else { continue }
+            let values = "[$name$SET_VALUES]"
+            out.push(SetPill { source: source.name.clone(), name, has_values: names.contains(values) })
+        }
+    }
+    out
+}
+
+priv fn is_near(pill: SetPill, scope: Option<str>) -> bool {
+    if scope is .Some(source) { source == pill.source } else { true }
+}
+
+priv fn is_clear_pill(pills: Vec<SetPill>, pill: SetPill, scope: Option<str>) -> bool {
+    for other in pills { if other.name == pill.name && !other.has_values && is_near(other, scope) { return false } }
+    is_near(pill, scope)
+}
+
+priv fn read_set_text(text: str, pills: Vec<SetPill>, scope: Option<str>) -> str {
+    if !text.contains("io:") { return text.clone() }
+    let out = text.clone()
+    for pill in pills {
+        if !pill.has_values { continue }
+        let body = "io:${pill.name}"
+        out = out.replace("[${pill.source}].[$body:", "[${pill.source}].[$body$SET_VALUES:")
+        if !is_clear_pill(pills, pill, scope) { continue }
+        for open in ["", "["] {
+            let start = "$open$body"
+            if out.starts_with("$start:") { out = "$start$SET_VALUES${out[start.len()..]}" }
+        }
+    }
+    out
+}
+
+priv fn read_set_value(value: std.json.Value, pills: Vec<SetPill>, scope: Option<str>) -> std.json.Value {
+    match value {
+        .Str { value: text } => text_json(read_set_text(text, pills, scope)),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(read_set_value(items.get(i), pills, scope)) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..values.len() { out.push(read_set_value(values.get(i), pills, scope)) }
+            .Object { keys: keys.clone(), values: out }
+        }
+        _ => value.clone(),
+    }
+}
+
+priv fn read_set_node(mut node: Node, pills: Vec<SetPill>, scope: Option<str>) {
+    node.name = read_set_text(node.name, pills, scope)
+    for i in 0..node.attributes.values.len() {
+        node.attributes.values.set(i, read_set_value(node.attributes.values[i], pills, scope))
+    }
+    for i in 0..node.children.len() { read_set_node(mut node.children[i], pills, scope) }
+}
+
+priv fn sheet_scope(node: Node) -> Option<str> {
+    let .Some(at) = position(node.attributes, "datasources") else { return .None }
+    let .List { items } = node.attributes.values[at] else { return .None }
+    let found: Vec<str> = []
+    for i in 0..items.len() { if items.get(i).as_str() is .Some(name) { if name != "Parameters" { found.push(name) } } }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+priv fn read_set_values(mut children: Vec<Node>) {
+    let pills = set_pills(children)
+    let has_values = false
+    for pill in pills { if pill.has_values { has_values = true } }
+    if !has_values { return }
+    for i in 0..children.len() {
+        if children[i].kind == "datasource" { continue }
+        let scope = sheet_scope(children[i])
+        read_set_node(mut children[i], pills, scope)
+    }
+}

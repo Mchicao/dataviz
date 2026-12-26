@@ -1,0 +1,319 @@
+namespace dv.dataviz_server
+
+priv const REQUEST_FILE: str = "request.json"
+priv const OUTPUT_FOLDER: str = "output"
+priv const STAGED_FOLDER: str = "staged"
+priv const IMAGES_FOLDER: str = "images"
+priv const MANIFEST_FILE: str = "manifest.json"
+priv const FAILURE_FILE: str = "failure.json"
+priv const EXCHANGE_PROTOCOL: i64 = 1
+
+priv const MAX_REQUEST_BYTES: u64 = 16777216
+priv const MAX_FAILURE_BYTES: u64 = 65536
+priv const MAX_MESSAGE_CHARACTERS: u64 = 4000
+priv const MAX_DOCUMENT_BYTES: u64 = 268435456
+priv const MAX_STAGED_BYTES: u64 = 536870912
+priv const MAX_STAGED_FILES: u64 = 20000
+priv const MAX_IMPORT_IMAGE_BYTES: u64 = 8388608
+priv const MAX_IMPORT_IMAGES_BYTES: u64 = 67108864
+priv const MAX_IMPORT_IMAGES: u64 = 512
+priv const MAX_IMPORT_DATASETS: u64 = 20000
+priv const MAX_DATASETS_BYTES: u64 = 68719476736
+priv const MAX_EXCHANGE_PATH_BYTES: u64 = 1024
+
+pub struct ExchangeRejected {
+    reason: str
+}
+
+pub struct ImportRequest {
+    source: str
+    job_type: str
+    input: std.json.Value
+    is_resumed: bool
+    cpu_seconds: u64
+}
+
+priv struct PlainFile {
+    path: str
+    size: u64
+}
+
+priv struct ReadCompletion {
+    completion: dv.service_migration.VersionJobCompletion
+    staged: Vec<dv.service_migration.StagedFile>
+}
+
+priv fn unusable(reason: str) -> ExchangeRejected { ExchangeRejected { reason: reason.clone() } }
+
+priv fn exchange_failed(problem: std.sys.IoError) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(std.text.show(problem)) }
+
+priv fn write_document(path: str, value: std.json.Value) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    create_file(path, std.slice.to_vec(std.bytes.of_str(value.encode()))) catch { problem => fail exchange_failed(problem) }
+}
+
+priv fn plain_file(root: str, relative: str) -> PlainFile needs { std.sys.Fs } fails { ExchangeRejected } {
+    if relative.is_empty() || relative.len() > MAX_EXCHANGE_PATH_BYTES { fail unusable("a file path has an invalid length") }
+    let parts = relative.split("/")
+    let path = root.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." || part.contains("\0") { fail unusable("a file path leaves its folder") }
+        path = "$path/$part"
+        let found = std.sys.Fs.lstat(path) catch { _ => fail unusable("a file is missing") }
+        if i + 1 < parts.len() {
+            if found.kind != std.sys.FileKind.Dir { fail unusable("a folder is not a plain folder") }
+        } else if found.kind == std.sys.FileKind.File {
+            return PlainFile { path, size: found.len }
+        }
+    }
+    fail unusable("a file is not a plain file")
+}
+
+priv fn read_plain(root: str, relative: str, mut budget: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { ExchangeRejected } {
+    let found = plain_file(root, relative)?
+    if found.size > budget { fail unusable("a file is too large") }
+    budget -= found.size
+    std.sys.Fs.read_regular_bounded_nofollow(found.path, found.size) catch { _ => fail unusable("a file cannot be read") }
+}
+
+priv fn read_document(root: str, relative: str, mut budget: u64) -> std.json.Value needs { std.sys.Fs } fails { ExchangeRejected } {
+    let raw = read_plain(root, relative, mut budget)?
+    dv.service_migration.parse_json_bytes(raw.view_of()) catch { _ => fail unusable("a document is not valid") }
+}
+
+priv fn read_object(root: str, relative: str, mut budget: u64) -> std.json.Value needs { std.sys.Fs } fails { ExchangeRejected } {
+    let found = read_document(root, relative, mut budget)?
+    if !found.is_object() { fail unusable("a document is not an object") }
+    found
+}
+
+priv fn has_only(value: std.json.Value, names: Vec<str>) -> bool {
+    let .Object { keys, values: _ } = value else { return false }
+    if keys.len() != names.len() { return false }
+    for name in names {
+        if value.get_view(name).is_none() { return false }
+    }
+    true
+}
+
+priv fn needed_text(value: std.json.Value, key: str) -> str fails { ExchangeRejected } { field(value, key).as_str().clone() ?? fail unusable("a document is not valid") }
+
+priv fn needed_count(value: std.json.Value, key: str) -> u64 fails { ExchangeRejected } {
+    let found = dv.store_platform.exact_integer(field(value, key)) ?? fail unusable("a document is not valid")
+    if found < 0 { fail unusable("a document is not valid") }
+    found.to_u64()
+}
+
+priv fn needed_flag(value: std.json.Value, key: str) -> bool fails { ExchangeRejected } { field(value, key).as_bool() ?? fail unusable("a document is not valid") }
+
+priv fn needed_list(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { ExchangeRejected } {
+    let found = field(value, key)
+    if !found.is_array() { fail unusable("a document is not valid") }
+    list_of(found)
+}
+
+priv fn needed_texts(value: std.json.Value, key: str) -> Vec<str> fails { ExchangeRejected } {
+    let out: Vec<str> = []
+    for item in needed_list(value, key)? { out.push(item.as_str().clone() ?? fail unusable("a document is not valid")) }
+    out
+}
+
+pub fn ImportRequest.write(request: ImportRequest, folder: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    write_document("$folder/$REQUEST_FILE", record_of([
+        ("source", dv.service_http.string(request.source)), ("job_type", dv.service_http.string(request.job_type)), ("input", request.input.clone()),
+        ("is_resumed", .Bool(request.is_resumed)), ("cpu_seconds", std.json.Value.from_u64(request.cpu_seconds)),
+    ]).finish())?
+}
+
+priv fn read_import_request(folder: str) -> ImportRequest needs { std.sys.Fs } fails { ExchangeRejected } {
+    let budget = MAX_REQUEST_BYTES
+    let found = read_object(folder, REQUEST_FILE, mut budget)?
+    let input = field(found, "input")
+    if !input.is_object() { fail unusable("the import request is not valid") }
+    ImportRequest {
+        source: needed_text(found, "source")?, job_type: needed_text(found, "job_type")?, input, is_resumed: needed_flag(found, "is_resumed")?,
+        cpu_seconds: needed_count(found, "cpu_seconds")?,
+    }
+}
+
+priv fn dataset_value(dataset: dv.service_migration.MaterializedDataset, relative: str) -> std.json.Value {
+    let aliases = dv.service_http.Record.new()
+    for (name, alias) in dataset.aliases.entries_cloned() { aliases.put(name, dv.service_http.string(alias)) }
+    let schema = [record_of([
+        ("name", dv.service_http.string(column.name)), ("data_type", dv.service_http.string(column.data_type)), ("nullable", .Bool(column.nullable)),
+    ]).finish() for column in dataset.schema]
+    record_of([
+        ("name", dv.service_http.string(dataset.name)), ("parquet_path", dv.service_http.string(relative)), ("schema", dv.service_http.list_value(schema)),
+        ("row_count", std.json.Value.from_u64(dataset.row_count)), ("aliases", aliases.finish()),
+    ]).finish()
+}
+
+priv fn read_dataset(value: std.json.Value, path: str) -> dv.service_migration.MaterializedDataset fails { ExchangeRejected } {
+    let schema: Vec<dv.service_migration.DatasetColumn> = []
+    for column in needed_list(value, "schema")? {
+        schema.push(dv.service_migration.DatasetColumn {
+            name: needed_text(column, "name")?, data_type: needed_text(column, "data_type")?, nullable: needed_flag(column, "nullable")?,
+        })
+    }
+    let aliases = std.BTreeMap.new<str, str>()
+    let .Object { keys, values } = field(value, "aliases") else { fail unusable("a document is not valid") }
+    for i in 0..keys.len() { let _ = aliases.insert(keys.get(i).clone(), values.get(i).as_str().clone() ?? fail unusable("a document is not valid")) }
+    dv.service_migration.MaterializedDataset { name: needed_text(value, "name")?, parquet_path: path.clone(), schema, row_count: needed_count(value, "row_count")?, aliases }
+}
+
+priv fn write_completion(work: str, completion: dv.service_migration.VersionJobCompletion, staged: Vec<str>) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let output = "$work/$OUTPUT_FOLDER"
+    std.sys.Fs.create_dir_mode("$output/$IMAGES_FOLDER", 448) catch { problem => fail exchange_failed(problem) }
+    let images: Vec<std.json.Value> = []
+    for (digest, bytes) in completion.images.entries_cloned() {
+        create_file("$output/$IMAGES_FOLDER/$digest", bytes) catch { problem => fail exchange_failed(problem) }
+        images.push(dv.service_http.string(digest))
+    }
+    let made = completion.materialization
+    write_document("$output/render_plan.json", made.render_plan)?
+    write_document("$output/runtime_results.json", made.runtime_results)?
+    write_document("$output/semantic_model.json", made.semantic_model)?
+    write_document("$output/presentation_ir.json", made.presentation_ir)?
+    write_document("$output/interaction_ir.json", made.interaction_ir)?
+    write_document("$output/credential_scan.json", made.credential_scan)?
+    let root = std.sys.Fs.resolve(work) catch { problem => fail exchange_failed(problem) }
+    let datasets = dv.service_http.Record.new()
+    for (name, dataset) in made.datasets.entries_cloned() {
+        let path = std.sys.Fs.resolve(dataset.parquet_path) catch { problem => fail exchange_failed(problem) }
+        if !path.starts_with("$root/") { fail dv.service_core.ServiceError.internal("a table was written outside the job folder") }
+        datasets.put(name, dataset_value(dataset, path[root.len() + 1..].clone()))
+    }
+    write_document("$output/$MANIFEST_FILE", record_of([
+        ("protocol", std.json.Value.from_i64(EXCHANGE_PROTOCOL)), ("result", completion.result.clone()),
+        ("sources", dv.service_http.list_value([source.to_value() for source in made.sources])), ("datasets", datasets.finish()),
+        ("images", dv.service_http.list_value(images)), ("staged", dv.service_http.list_value([dv.service_http.string(path) for path in staged])),
+    ]).finish())?
+}
+
+priv fn write_failure(work: str, problem: dv.service_core.ServiceError) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let message = ""
+    let count: u64 = 0
+    for c in problem.message.chars() {
+        if count == MAX_MESSAGE_CHARACTERS { break }
+        message.push_scalar(c)
+        count += 1
+    }
+    write_document("$work/$OUTPUT_FOLDER/$FAILURE_FILE", record_of([
+        ("message", dv.service_http.string(message)), ("status", std.json.Value.from_u64(problem.status.to_u64())), ("code", dv.service_http.string(problem.code)),
+    ]).finish())?
+}
+
+priv fn import_result_rejected(reason: str) -> dv.service_core.ServiceError needs { std.Log } {
+    std.Log.warn("import_result_rejected", [.Str("reason", reason)])
+    dv.service_migration.import_process_failed()
+}
+
+priv fn is_failure_code(code: str) -> bool {
+    if code.is_empty() || code.len() > 64 { return false }
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    true
+}
+
+priv fn parse_failure(work: str) -> dv.service_core.ServiceError needs { std.sys.Fs } fails { ExchangeRejected } {
+    let budget = MAX_FAILURE_BYTES
+    let found = read_object(work, "$OUTPUT_FOLDER/$FAILURE_FILE", mut budget)?
+    if !has_only(found, ["message", "status", "code"]) { fail unusable("a document is not valid") }
+    let message = needed_text(found, "message")?
+    let status = needed_count(found, "status")?
+    let code = needed_text(found, "code")?
+    let length: u64 = 0
+    for _ in message.chars() { length += 1 }
+    if !is_failure_code(code) || status < 400 || status >= 600 || length > MAX_MESSAGE_CHARACTERS { fail unusable("the failure is not valid") }
+    dv.service_core.ServiceError.new(message, status.to_u16(), code)
+}
+
+priv fn read_failure(work: str) -> dv.service_core.ServiceError needs { std.sys.Fs, std.Log } {
+    parse_failure(work) catch { ExchangeRejected { reason } => import_result_rejected(reason) }
+}
+
+priv fn is_staged_path(path: str) -> bool {
+    if path.len() > MAX_EXCHANGE_PATH_BYTES || !(path.starts_with("neutral/") || path.starts_with("pbip/")) || path.contains("\\") { return false }
+    for c in path.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn read_datasets(work: str, value: std.json.Value) -> std.BTreeMap<str, dv.service_migration.MaterializedDataset> needs { std.sys.Fs } fails { ExchangeRejected } {
+    let out = std.BTreeMap.new<str, dv.service_migration.MaterializedDataset>()
+    let .Object { keys, values } = value else { fail unusable("a document is not valid") }
+    if keys.len() > MAX_IMPORT_DATASETS { fail unusable("the result has too many files") }
+    let size: u64 = 0
+    for i in 0..keys.len() {
+        let file = plain_file(work, needed_text(values.get(i), "parquet_path")?)?
+        size = std.u64.saturating_add(size, file.size)
+        let _ = out.insert(keys.get(i).clone(), read_dataset(values.get(i), file.path)?)
+    }
+    if size > MAX_DATASETS_BYTES { fail unusable("the tables are too large") }
+    out
+}
+
+priv fn read_images(work: str, digests: Vec<str>) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } fails { ExchangeRejected } {
+    let out = std.BTreeMap.new<str, Vec<u8>>()
+    let budget = MAX_IMPORT_IMAGES_BYTES
+    for digest in digests {
+        if !dv.store_platform.is_sha256(digest) { fail unusable("an image name is not valid") }
+        let bytes = read_plain(work, "$OUTPUT_FOLDER/$IMAGES_FOLDER/$digest", mut budget)?
+        if bytes.len() > MAX_IMPORT_IMAGE_BYTES || std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != digest { fail unusable("an image is not valid") }
+        let _ = out.insert(digest.clone(), std.slice.to_vec(bytes.view_of()))
+    }
+    out
+}
+
+priv fn read_staged(work: str, paths: Vec<str>) -> Vec<dv.service_migration.StagedFile> needs { std.sys.Fs } fails { ExchangeRejected } {
+    let out: Vec<dv.service_migration.StagedFile> = []
+    let budget = MAX_STAGED_BYTES
+    for i in 0..paths.len() {
+        if !is_staged_path(paths[i]) { fail unusable("an artifact path is not valid") }
+        let raw = read_plain(work, "$OUTPUT_FOLDER/$STAGED_FOLDER/$i", mut budget)?
+        let content = std.bytes.Bytes.into_str(move raw) catch { _ => fail unusable("an artifact is not text") }
+        out.push(dv.service_migration.StagedFile { path: paths[i].clone(), content })
+    }
+    out
+}
+
+priv fn parse_completion(work: str) -> ReadCompletion needs { std.sys.Fs } fails { ExchangeRejected } {
+    let budget = MAX_DOCUMENT_BYTES
+    let manifest = read_object(work, "$OUTPUT_FOLDER/$MANIFEST_FILE", mut budget)?
+    let result = field(manifest, "result")
+    if !has_only(manifest, ["protocol", "result", "sources", "datasets", "images", "staged"]) || !result.is_object() || dv.store_platform.exact_integer(field(manifest, "protocol")) != .Some(EXCHANGE_PROTOCOL) {
+        fail unusable("the manifest is not valid")
+    }
+    let digests = needed_texts(manifest, "images")?
+    let paths = needed_texts(manifest, "staged")?
+    if paths.len() > MAX_STAGED_FILES || digests.len() > MAX_IMPORT_IMAGES { fail unusable("the result has too many files") }
+    let render_plan = read_object(work, "$OUTPUT_FOLDER/render_plan.json", mut budget)?
+    let runtime_results = read_object(work, "$OUTPUT_FOLDER/runtime_results.json", mut budget)?
+    let semantic_model = read_object(work, "$OUTPUT_FOLDER/semantic_model.json", mut budget)?
+    let presentation_ir = read_object(work, "$OUTPUT_FOLDER/presentation_ir.json", mut budget)?
+    let interaction_ir = read_object(work, "$OUTPUT_FOLDER/interaction_ir.json", mut budget)?
+    let credential_scan = read_object(work, "$OUTPUT_FOLDER/credential_scan.json", mut budget)?
+    let sources: Vec<dv.store_platform.EntitySource> = []
+    for source in needed_list(manifest, "sources")? {
+        sources.push(dv.store_platform.EntitySource.from_value(source) catch { _ => fail unusable("a source is not valid") })
+    }
+    let datasets = read_datasets(work, field(manifest, "datasets"))?
+    let images = read_images(work, digests)?
+    let staged = read_staged(work, paths)?
+    let materialization = dv.service_migration.VersionMaterialization {
+        render_plan, runtime_results, datasets, semantic_model, presentation_ir, interaction_ir, credential_scan, sources,
+    }
+    ReadCompletion { completion: dv.service_migration.VersionJobCompletion { images, result, materialization }, staged }
+}
+
+priv fn read_completion(work: str) -> ReadCompletion needs { std.sys.Fs, std.Log } fails { dv.service_core.ServiceError } {
+    let read = parse_completion(work) catch { ExchangeRejected { reason } => fail import_result_rejected(reason) }
+    let _ = try std.sys.Fs.remove_tree("$work/$OUTPUT_FOLDER")
+    read
+}

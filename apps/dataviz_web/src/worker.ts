@@ -180,8 +180,7 @@ Si la pregunta no se resuelve con la evidencia, explica la limitación. Cita al 
             throw new Error('Unverifiable explanation');
           }
           const numbersInText = (reply.message.match(/\b\d+(?:[.,]\d+)*\b/g) ?? [])
-            .map((s) => Number(s.replace(/\./g, '').replace(',', '.')))
-            .filter((n) => Number.isFinite(n) && n > 0);
+            .map((text) => Number(query.lang === 'en' ? text.replaceAll(',', '') : text.replaceAll('.', '').replace(',', '.')));
           const evidenceNumbers = new Set(answer.evidence.flatMap((m) => [
             Math.round(m.value),
             Math.floor(m.value),

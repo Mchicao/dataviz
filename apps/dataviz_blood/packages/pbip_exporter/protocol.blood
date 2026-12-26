@@ -1,0 +1,158 @@
+namespace dv.pbip_exporter
+
+priv const MAX_INPUT_BYTES: u64 = 1073741824
+priv const MAX_OUTPUT_BYTES: u64 = 536870912
+priv const MAX_ESCAPE_BYTES: u64 = 6
+priv const RECORD_BYTES: u64 = 256
+priv const DATASET_KEYS: str = ":{\"name\":,\"columns\":,\"rows\":}"
+
+priv fn error_response(code: str, message: str, is_value_error: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    write_compact(mut out, object_value([
+        ("protocol", string_value(PROTOCOL)),
+        ("status", string_value("error")),
+        ("code", string_value(code)),
+        ("message", string_value(message)),
+        ("value_error", bool_value(is_value_error)),
+    ]))
+    out
+}
+
+priv fn write_project(mut out: std.bytes.Bytes, project: Project) {
+    out.push_str("{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"project\":{\"schema_version\":\"$PBIP_SCHEMA_VERSION\",\"display_name\":")
+    std.json.push_str(mut out, project.display_name)
+    out.push_str(",\"origin\":")
+    std.json.push_str(mut out, project.origin)
+    out.push_str(",\"source_model\":")
+    std.json.push_str(mut out, project.source_model)
+    out.push_str(",\"files\":[")
+    for i in 0..project.files.len() {
+        out.push_str(if i == 0 { "{\"relative_path\":" } else { ",{\"relative_path\":" })
+        std.json.push_str(mut out, project.files[i].relative_path)
+        out.push_str(",\"content\":")
+        std.json.push_str(mut out, project.files[i].content)
+        out.push_str(",\"kind\":")
+        std.json.push_str(mut out, project.files[i].kind)
+        out.push_str("}")
+    }
+    out.push_str("],\"approximations\":[")
+    for i in 0..project.approximations.len() {
+        out.push_str(if i == 0 { "{\"category\":" } else { ",{\"category\":" })
+        std.json.push_str(mut out, project.approximations[i].category)
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, project.approximations[i].detail)
+        out.push_str(",\"source\":")
+        std.json.push_str(mut out, project.approximations[i].source)
+        out.push_str("}")
+    }
+    out.push_str("]}}")
+}
+
+priv fn write_expression(mut out: std.bytes.Bytes, translation: Translation) {
+    let notes = [string_value(note) for note in translation.notes]
+    write_compact(mut out, object_value([
+        ("protocol", string_value(PROTOCOL)),
+        ("status", string_value("ok")),
+        ("dax", string_value(translation.dax)),
+        ("notes", list_value(notes)),
+    ]))
+}
+
+priv fn read_request(input: [u8]) -> ExportRequest fails { ExportError } {
+    if input.len() > MAX_INPUT_BYTES { fail input_limit() }
+    let decoded = decode(input, request_schema(), REQUEST) catch {
+        Fault { message, line, column } => {
+            let shown = (Fault { message, line, column }).text()
+            if shown.contains("recursion limit exceeded") { fail bounds("expression depth budget exceeded") }
+            fail invalid("invalid request json: $shown")
+        }
+    }
+    let request = build_request(decoded)
+    if request.protocol != PROTOCOL { fail invalid("unsupported protocol: ${dv.pycompat.repr(request.protocol)}") }
+    request
+}
+
+priv fn input_limit() -> ExportError { ExportError { code: .InputLimit, message: "input byte budget exceeded" } }
+
+priv fn text_size(content: str, exact: bool, mut spare: std.bytes.Bytes) -> u64 {
+    if !exact { return content.len() * MAX_ESCAPE_BYTES + 2 }
+    spare.clear()
+    std.json.push_str(mut spare, content)
+    spare.len()
+}
+
+priv fn cell_size(value: std.json.Value, exact: bool, mut spare: std.bytes.Bytes) -> u64 {
+    match value {
+        .Number(number) => number.text.len(),
+        .Str(content) => text_size(content, exact, mut spare),
+        _ => {
+            spare.clear()
+            write_compact(mut spare, value)
+            spare.len()
+        }
+    }
+}
+
+priv fn separators(count: u64) -> u64 { if count == 0 { 2 } else { count + 1 } }
+
+priv fn datasets_size(datasets: Vec<Dataset>, exact: bool) -> u64 {
+    let spare = std.bytes.Bytes.new()
+    let total = separators(datasets.len())
+    for dataset in datasets {
+        total += DATASET_KEYS.len() + text_size(dataset.key, exact, mut spare) + text_size(dataset.name, exact, mut spare)
+        total += separators(dataset.columns.len()) + separators(dataset.rows.len())
+        for column in dataset.columns { total += text_size(column, exact, mut spare) }
+        for row in dataset.rows {
+            total += separators(row.len())
+            for cell in row { total += cell_size(cell, exact, mut spare) }
+        }
+    }
+    total
+}
+
+priv fn project_bound(project: Project) -> u64 {
+    let total = (project.display_name.len() + project.origin.len() + project.source_model.len()) * MAX_ESCAPE_BYTES + RECORD_BYTES
+    for file in project.files { total += (file.relative_path.len() + file.content.len() + file.kind.len()) * MAX_ESCAPE_BYTES + RECORD_BYTES }
+    for note in project.approximations { total += (note.category.len() + note.detail.len() + note.source.len()) * MAX_ESCAPE_BYTES + RECORD_BYTES }
+    total
+}
+
+pub fn build_files(input: [u8], move datasets: Vec<Dataset>) -> Vec<ProjectFile> fails { ExportError } {
+    let request = read_request(input)?
+    let left = MAX_INPUT_BYTES - input.len()
+    if datasets_size(datasets, false) > left && datasets_size(datasets, true) > left { fail input_limit() }
+    request.datasets = datasets
+    if request.model.is_empty() { fail invalid("missing model for build_project") }
+    let project = build_project(move request)?
+    if project_bound(project) > MAX_OUTPUT_BYTES {
+        let out = std.bytes.Bytes.new()
+        write_project(mut out, project)
+        if out.len() > MAX_OUTPUT_BYTES { fail ExportError { code: .OutputLimit, message: "output byte budget exceeded" } }
+    }
+    project.files
+}
+
+pub fn refusal(error: ExportError) -> std.bytes.Bytes { error_response(error.code.text(), error.message, error.is_value_error) }
+
+pub fn process(input: [u8]) -> std.bytes.Bytes fails { ExportError } {
+    let request = read_request(input)?
+    let out = std.bytes.Bytes.new()
+    match request.operation {
+        "build_project" => {
+            if request.model.is_empty() { fail invalid("missing model for build_project") }
+            write_project(mut out, build_project(move request)?)
+        }
+        "expression_to_dax" => {
+            if request.expression.is_empty() { fail invalid("missing expression for expression_to_dax") }
+            write_expression(mut out, expression_to_dax(request.expression[0], request.default_entity)?)
+        }
+        _ => fail invalid("unsupported operation: ${dv.pycompat.repr(request.operation)}"),
+    }
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = process(input) catch { problem => return refusal(problem) }
+    if response.len() > MAX_OUTPUT_BYTES { return error_response("output_limit", "output byte budget exceeded", false) }
+    response
+}

@@ -1,0 +1,108 @@
+namespace dv.service_pbix
+
+priv const COLUMN_SQL: str = "SELECT ID, COALESCE(ExplicitName,InferredName), Type, State, ExplicitDataType, InferredDataType, SourceColumn, Expression, IsHidden, IsKey, FormatString, SummarizeBy, SortByColumnID FROM [Column] WHERE TableID=?1 AND Type<>3 ORDER BY ID"
+priv const PARTITION_SQL: str = "SELECT p.Name,p.Type,p.Mode,p.State, CASE WHEN p.Type<>1 THEN p.QueryDefinition END,s.RecordCount FROM Partition p LEFT JOIN PartitionStorage ps ON ps.ID=p.PartitionStorageID LEFT JOIN SegmentMapStorage s ON s.ID=ps.SegmentMapStorageID WHERE p.TableID=?1 ORDER BY ps.StoragePosition"
+
+priv fn code_at(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { PbixModelError } {
+    cell_integer(rows, row, column)? ?? -1
+}
+
+priv fn column_code(rows: bsqlite.RowSet, row: u64) -> i64 fails { PbixModelError } {
+    let explicit = code_at(rows, row, 4)?
+    if explicit == 1 { code_at(rows, row, 5)? } else { explicit }
+}
+
+priv fn read_column(rows: bsqlite.RowSet, row: u64, table_id: i64, mut names: std.BTreeMap<(i64, i64), str>) -> ColumnRecord fails { PbixModelError } {
+    let id = cell_integer(rows, row, 0)? ?? fail sql_error()
+    let raw_name = cell_text(rows, row, 1)?
+    let kind = code_at(rows, row, 2)?
+    let state = code_at(rows, row, 3)?
+    let source = cell_text(rows, row, 6)?
+    let expression = cell_text(rows, row, 7)?
+    let hidden = (cell_integer(rows, row, 8)? ?? 0) != 0
+    let is_key = (cell_integer(rows, row, 9)? ?? 0) != 0
+    let format = cell_text(rows, row, 10)? ?? ""
+    if state != 1 { fail PbixModelError.unsupported(column_state_reason(state)) }
+    if kind != 1 && kind != 2 && kind != 4 { fail PbixModelError.unsupported("column_type_other") }
+    let code = column_code(rows, row)?
+    let data_type = type_name(code) ?? fail PbixModelError.unsupported(unsupported_type_reason(code))
+    let summary = summary_name(code_at(rows, row, 11)?) ?? fail PbixModelError.unsupported("column_summarize_by")
+    let name = required_text(raw_name)?
+    names.insert((table_id, id), name.clone())
+    let column = ColumnRecord {
+        name, data_type, hidden, is_key, format, summary, kind: .None, source: .None, expression: .None, sort_by: .None,
+    }
+    if kind == 2 {
+        column.expression = .Some(required_text(expression)?)
+        column.kind = .Some("calculated")
+        return column
+    }
+    let given = source ?? ""
+    column.source = .Some(if given.is_empty() { column.name.clone() } else { given })
+    if kind == 4 { column.kind = .Some("calculatedTableColumn") }
+    column
+}
+
+priv fn extract_columns(
+    mut db: bsqlite.Database, mut table: TableRecord, mut names: std.BTreeMap<(i64, i64), str>, mut omitted: std.BTreeSet<(i64, i64)>,
+) needs { std.sys.Fs } fails { PbixModelError } {
+    let table_id = table.id
+    let rows = query_rows(mut db, COLUMN_SQL, [bsqlite.OwnedVal.Int(table_id)])?
+    let columns: Vec<ColumnRecord> = []
+    let sorts: Vec<i64> = []
+    for row in 0..rows.len() {
+        if column_code(rows, row)? == BINARY_DATA_TYPE {
+            omitted.insert((table_id, cell_integer(rows, row, 0)? ?? fail sql_error()))
+            table.omitted.push(required_text(cell_text(rows, row, 1)?)?)
+            continue
+        }
+        columns.push(read_column(rows, row, table_id, mut names)?)
+        sorts.push(cell_integer(rows, row, 12)? ?? 0)
+    }
+    for at in 0..columns.len() {
+        let sort_by = sorts[at]
+        if sort_by == 0 || omitted.contains((table_id, sort_by)) { continue }
+        columns[at].sort_by = .Some(names.get_cloned((table_id, sort_by)) ?? fail invalid("missing_sort_by_column"))
+    }
+    let listed = table.omitted.clone()
+    for column in columns { listed.push(column.name.clone()) }
+    ensure_unique_names(listed)?
+    table.columns = columns
+}
+
+priv fn partition_source(kind: i64, has_columns: bool) -> str fails { PbixModelError } {
+    match kind {
+        1 => if has_columns { "query" } else { fail PbixModelError.unsupported(partition_type_reason(kind)) }
+        2 => "calculated"
+        4 => "m"
+        _ => fail PbixModelError.unsupported(partition_type_reason(kind))
+    }
+}
+
+priv fn extract_partitions(mut db: bsqlite.Database, mut table: TableRecord) -> u64 needs { std.sys.Fs } fails { PbixModelError } {
+    let rows = query_rows(mut db, PARTITION_SQL, [bsqlite.OwnedVal.Int(table.id)])?
+    let has_columns = !table.columns.is_empty()
+    let names: Vec<str> = []
+    let total: u64 = 0
+    for row in 0..rows.len() {
+        let name = cell_text(rows, row, 0)? ?? ""
+        let kind = code_at(rows, row, 1)?
+        let mode = code_at(rows, row, 2)?
+        let state = code_at(rows, row, 3)?
+        let query = cell_text(rows, row, 4)?
+        let source_type = partition_source(kind, has_columns)?
+        if mode != 0 && mode != 2 { fail PbixModelError.unsupported(partition_mode_reason(mode)) }
+        if state != 1 { fail PbixModelError.unsupported(partition_state_reason(state)) }
+        if has_columns {
+            let count = cell_integer(rows, row, 5)? ?? -1
+            if count < 0 { fail invalid("partition_record_count") }
+            total = add_within(total, count.to_u64(), std.u64.MAX, "max_rows")?
+        }
+        let expression = if kind == 1 { "" } else { required_text(query)? }
+        names.push(name.clone())
+        table.partitions.push(PartitionRecord { name, source_type, expression })
+    }
+    if table.partitions.is_empty() { fail PbixModelError.unsupported("table_no_partitions") }
+    ensure_unique_names(names)?
+    total
+}

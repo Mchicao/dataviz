@@ -1,0 +1,108 @@
+namespace dv.render_plan
+
+priv const DEFAULT_REDUCTION_COUNT: u64 = 1000
+
+priv struct ReductionDefault {
+    algorithm: str
+    count: Option<u64>
+}
+
+priv fn default_count(algorithm: str, count: u64) -> Option<ReductionDefault> {
+    .Some(ReductionDefault { algorithm: algorithm.clone(), count: .Some(count) })
+}
+
+priv fn reduction_default(pbir_type: str) -> Option<ReductionDefault> {
+    match pbir_type {
+        "tableEx" | "matrix" | "pivotTable" | "barChart" | "clusteredBarChart" | "stackedBarChart"
+        | "hundredPercentStackedBarChart" | "columnChart" | "clusteredColumnChart" | "stackedColumnChart"
+        | "hundredPercentStackedColumnChart" | "lineStackedColumnComboChart" | "lineClusteredColumnComboChart"
+        | "ribbonChart" => default_count("window", 500),
+        "slicer" | "multiRowCard" => default_count("window", 200),
+        "pieChart" | "donutChart" => default_count("top", 1000),
+        "filledMap" | "shapeMap" | "treemap" => default_count("top", 500),
+        "map" | "funnel" | "waterfallChart" => default_count("top", 3500),
+        "azureMap" => default_count("top", 30000),
+        "kpi" => default_count("bottom", 3500),
+        "scatterChart" => default_count("high_density_sampling", 3500),
+        "lineChart" | "areaChart" | "stackedAreaChart" | "hundredPercentStackedAreaChart" =>
+            .Some(ReductionDefault { algorithm: "line_sampling", count: .None }),
+        _ => .None,
+    }
+}
+
+priv fn is_secondary_role(role: str) -> bool {
+    let at = role.rfind("_") ?? role.len()
+    let numbered = at + 1 < role.len()
+    for i in at + 1..std.num.max(role.len(), at + 1) {
+        if !std.text.is_ascii_digit(role.byte(i)) { numbered = false }
+    }
+    let base = if numbered { role[0..at].clone() } else { role.clone() }
+    match base {
+        "series" | "color" | "column" | "tooltip" | "size" | "label" => true,
+        _ => false,
+    }
+}
+
+pub fn initial_window(query: std.json.Value, reduction: std.json.Value) -> std.json.Value {
+    let out = query.clone()
+    if is_true(reduction, "paged") { set_member(mut out, "offset", std.json.Value.from_u64(0)) }
+    out
+}
+
+pub fn data_reduction(pbir_type: str, roles: Vec<(str, str)>, aggregates: Vec<Option<str>>, saved: std.json.Value, ordered: bool) -> std.json.Value {
+    let output = members()
+    let dimensions: u64 = 0
+    let secondary = false
+    for i in 0..roles.len() {
+        let aggregated = i < aggregates.len() && aggregates[i].is_some()
+        if roles[i].1.starts_with("field:") && !aggregated {
+            dimensions += 1
+            if is_secondary_role(roles[i].0) { secondary = true }
+        }
+    }
+    if dimensions == 0 { return finish(move output) }
+    let fallback = reduction_default(pbir_type)
+    let algorithm = std.json.Value.Null
+    let count = std.json.Value.Null
+    let source = "documented_default"
+    if saved.is_object() {
+        source = "saved"
+        algorithm = member_copy(saved, "algorithm")
+        count = member_copy(saved, "count")
+        if is_true(saved, "secondary") { secondary = true }
+        if count.is_null() {
+            let known = if fallback is .Some(found) { found.count } else { Option<u64>.None }
+            count = std.json.Value.from_u64(known ?? DEFAULT_REDUCTION_COUNT)
+        }
+    } else {
+        let .Some(found) = fallback else { return finish(move output) }
+        algorithm = text_json(found.algorithm)
+        if found.count is .Some(limit) { count = std.json.Value.from_u64(limit) }
+    }
+    let name = algorithm.as_str() ?? ""
+    let reason = if name != "window" && name != "top" {
+        "data reduction algorithm has no exact query translation"
+    } else if secondary {
+        "data reduction over several grouping axes has no exact query translation"
+    } else if dimensions > 1 && pbir_type != "tableEx" {
+        "data reduction over a grouping hierarchy has no exact query translation"
+    } else if !ordered {
+        "data reduction without a source sort has no deterministic query translation"
+    } else {
+        ""
+    }
+    let reduction = members()
+    put(mut reduction, "algorithm", algorithm.clone())
+    put(mut reduction, "count", count.clone())
+    put_text(mut reduction, "source", source)
+    put(mut reduction, "applied", .Bool { value: reason.is_empty() })
+    if reason.is_empty() {
+        put(mut reduction, "paged", .Bool { value: name == "window" })
+        put(mut output, "data_reduction", finish(move reduction))
+        put(mut output, "query_limit", move count)
+    } else {
+        put_text(mut reduction, "reason", reason)
+        put(mut output, "data_reduction", finish(move reduction))
+    }
+    finish(move output)
+}

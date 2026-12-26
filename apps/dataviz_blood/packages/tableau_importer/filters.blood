@@ -1,0 +1,278 @@
+namespace dv.tableau_importer
+
+priv const AGGREGATED_FILTER: str = "filters on an aggregated value are not applied"
+priv const JOINED_FILTER: str = "filters that combine the members of several fields in other ways than all of them are not applied"
+priv const PERIOD_KEYS: [str; 4] = ["first-period", "last-period", "period-type", "period-type-v2"]
+
+priv struct FilterParts {
+    range: Option<u64>
+    groups: Vec<u64>
+}
+
+priv fn is_exclusive(d: dv.tableau_parser.xml.Document, group: u64) -> bool {
+    if attribute(d, group, "function") == "except" { return true }
+    d.any_attr(group, "ui-enumeration") is .Some(found) && std.text.eq_ignore_ascii_case(found.to_owned(), "exclusive")
+}
+
+priv fn dated_member(prefix: str, value: std.json.Value) -> std.json.Value {
+    if !(prefix is "my" | "mdy") { return value.clone() }
+    let .Some(number) = value.as_u64() else { return value.clone() }
+    if number > 99999999 { return value.clone() }
+    let packed = if prefix == "my" { number * 100 + 1 } else { number }
+    let year = packed / 10000
+    let month = packed / 100 % 100
+    let day = packed % 100
+    if year < 1000 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return value.clone() }
+    let month_zero = if month < 10 { "0" } else { "" }
+    let day_zero = if day < 10 { "0" } else { "" }
+    text_json("$year-$month_zero$month-$day_zero$day")
+}
+
+priv fn read_members(d: dv.tableau_parser.xml.Document, groups: Vec<u64>, prefix: str, mut attrs: Attributes) fails { Rejected } {
+    let members: Vec<std.json.Value> = []
+    let exclusive = false
+    for group in groups {
+        if is_exclusive(d, group) { exclusive = true }
+        if attribute(d, group, "function") != "member" { continue }
+        if optional_attribute(d, group, "member") is .Some(member) { members.push(dated_member(prefix, filter_literal(literal(member)?))) }
+    }
+    if members.is_empty() { return }
+    let operator = if members.len() == 1 {
+        if exclusive { "ne" } else { "eq" }
+    } else if exclusive {
+        "not_in"
+    } else {
+        "in"
+    }
+    put(mut attrs, "operator", text_json(operator))
+    put(mut attrs, "values", list_json(move members))
+}
+
+priv fn bound(d: dv.tableau_parser.xml.Document, node: u64, range: Option<u64>, from: str, to: str) -> Option<str> {
+    let found: Option<str> = .None
+    if range is .Some(at) {
+        found = optional_attribute(d, at, from)
+        if found.is_none() { found = optional_attribute(d, at, to) }
+    }
+    if found.is_none() && child(d, node, to) is .Some(at) { found = .Some(d.leading_text(at)) }
+    let value = dv.tableau_parser.trim(found ?? "")
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn read_range(
+    d: dv.tableau_parser.xml.Document, node: u64, parts: FilterParts, is_aggregated: bool, mut attrs: Attributes,
+) fails { Rejected } {
+    let is_quantitative = says(d, node, "class", "quantitative")
+    let included = first(d, node, ["included-values"], "in-range")
+    if is_quantitative && is_aggregated && included != "in-range" {
+        if included == "non-null" {
+            put(mut attrs, "operator", text_json("is_not_null"))
+            put(mut attrs, "values", list_json([]))
+            put(mut attrs, "filter_kind", text_json("aggregate"))
+        } else if included == "all" {
+            put(mut attrs, "filter_kind", text_json("aggregate"))
+        } else {
+            put(mut attrs, "manual_reason", text_json(AGGREGATED_FILTER))
+        }
+        return
+    }
+    if parts.range.is_none() && !is_quantitative { return }
+    if is_quantitative && included == "all" { return }
+    let lower = bound(d, node, parts.range, "from", "min")
+    let upper = bound(d, node, parts.range, "to", "max")
+    let has_bounds = lower.is_some() || upper.is_some()
+    if has_bounds {
+        let operator = if lower.is_none() { "lte" } else if upper.is_none() { "gte" } else { "between" }
+        put(mut attrs, "operator", text_json(operator))
+        let values: Vec<std.json.Value> = []
+        if lower is .Some(value) { values.push(filter_literal(literal(value)?)) }
+        if upper is .Some(value) { values.push(filter_literal(literal(value)?)) }
+        put(mut attrs, "values", list_json(move values))
+        put(mut attrs, "filter_kind", text_json(if is_aggregated { "aggregate" } else { "range" }))
+    }
+    let chooses_empty = included == "non-null" || included == "null" || (included == "in-range-or-null" && has_bounds)
+    if is_quantitative && chooses_empty { put(mut attrs, "empty_values", text_json(included)) }
+}
+
+priv fn read_top(d: dv.tableau_parser.xml.Document, mut s: State, groups: Vec<u64>, mut attrs: Attributes) fails { Rejected } {
+    for top in groups {
+        if attribute(d, top, "function") != "end" { continue }
+        let direction = ""
+        let expression = ""
+        for found in walk(d, mut s, top)? {
+            if !d.has_local_name(found, "groupfilter") || attribute(d, found, "function") != "order" { continue }
+            direction = attribute_or(d, found, "direction", "None")
+            expression = attribute_or(d, found, "expression", "None")
+            break
+        }
+        put(mut attrs, "filter_kind", text_json("top_n"))
+        let spec = attributes()
+        put(mut spec, "end", text_json(dv.pycompat.lower(first(d, top, ["end"], "top"))))
+        put(mut spec, "count", literal(attribute(d, top, "count"))?)
+        put(mut spec, "units", text_json(dv.pycompat.lower(first(d, top, ["units"], "records"))))
+        put(mut spec, "direction", text_json(dv.pycompat.lower(direction)))
+        put(mut spec, "expression", text_json(expression))
+        put(mut attrs, "top_n", object(move spec))
+        put(mut attrs, "manual_reason", text_json("top_n execution pending"))
+        return
+    }
+}
+
+priv fn read_relative_date(d: dv.tableau_parser.xml.Document, node: u64, mut attrs: Attributes) {
+    let is_relative = std.text.eq_ignore_ascii_case(first(d, node, ["class", "filter_type"], ""), "relative-date")
+    for key in PERIOD_KEYS {
+        if d.attr(node, key).is_some() { is_relative = true }
+    }
+    if !is_relative { return }
+    let period = optional_attribute(d, node, "period-type-v2")
+    if period.is_none() { period = optional_attribute(d, node, "period-type") }
+    let spec = attributes()
+    put(mut spec, "first_period", optional_json(optional_attribute(d, node, "first-period")))
+    put(mut spec, "last_period", optional_json(optional_attribute(d, node, "last-period")))
+    put(mut spec, "period", optional_json(period))
+    put(mut attrs, "filter_kind", text_json("relative_date"))
+    put(mut attrs, "relative_date", object(move spec))
+    put(mut attrs, "manual_reason", text_json("relative-date execution pending"))
+}
+
+priv fn read_wildcard(rules: Rules, expression: str, mut attrs: Attributes) fails { Rejected } {
+    let value = dv.tableau_parser.trim(expression)
+    let negated = false
+    if regex.find(rules.negation, value) is .Some(span) {
+        negated = true
+        value = value[span.hi..].clone()
+    }
+    if value.starts_with("(") && value.ends_with(")") { value = dv.tableau_parser.trim(inner_text(value)) }
+    if rules.wildcard.captures(value) is .Some(found) {
+        if found.get(1) is .Some(name) && found.get(2) is .Some(quoted) {
+            let word = dv.pycompat.upper(value[name.lo..name.hi].clone())
+            let operator = if word == "CONTAINS" { "contains" } else if word == "STARTSWITH" { "starts_with" } else { "ends_with" }
+            put(mut attrs, "operator", text_json(if negated { "not_$operator" } else { operator }))
+            let shown = literal_text(literal(value[quoted.lo..quoted.hi].clone())?)
+            put(mut attrs, "values", texts_json([shown]))
+            put(mut attrs, "filter_kind", text_json("wildcard"))
+            return
+        }
+    }
+    if regex.is_match(rules.any_wildcard, expression) {
+        put(mut attrs, "filter_kind", text_json("wildcard"))
+        put(mut attrs, "manual_reason", text_json("unparseable wildcard expression"))
+    }
+}
+
+priv fn only_group(d: dv.tableau_parser.xml.Document, node: u64) -> Option<u64> {
+    let found = elements(d, node, "groupfilter")
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+priv fn joined_part(d: dv.tableau_parser.xml.Document, part: u64) -> Option<(str, bool)> {
+    let level = ""
+    let has_members = false
+    let has_all = false
+    for i in part..d.subtree_end(part) {
+        if !d.is_element(i) { continue }
+        let function = attribute(d, i, "function")
+        let own = attribute(d, i, "level")
+        if function == "union" && own.is_empty() { continue }
+        if own.is_empty() || (!level.is_empty() && own != level) { return .None }
+        level = own
+        if function == "member" {
+            has_members = true
+        } else if function == "level-members" {
+            has_all = true
+        } else {
+            return .None
+        }
+    }
+    if level.is_empty() || (has_members && has_all) { .None } else { .Some((level, has_members)) }
+}
+
+priv fn joined_levels(d: dv.tableau_parser.xml.Document, node: u64) -> Option<Vec<u64>> {
+    let root = only_group(d, node)
+    while root is .Some(at) {
+        if attribute(d, at, "function") != "reorder-dimensionality" { break }
+        root = only_group(d, at)
+    }
+    let .Some(joined) = root else { return .None }
+    if attribute(d, joined, "function") != "crossjoin" { return .None }
+    let levels: Vec<str> = []
+    let parts: Vec<u64> = []
+    for part in d.child_elements(joined) {
+        let .Some(found) = joined_part(d, part) else { return .None }
+        for level in levels {
+            if level == found.0 { return .None }
+        }
+        levels.push(found.0.clone())
+        if found.1 { parts.push(part) }
+    }
+    for i in node..d.subtree_end(node) {
+        if !d.is_element(i) { continue }
+        if d.any_attr(i, "ui-enumeration") is .Some(found) && std.text.eq_ignore_ascii_case(found.to_owned(), "exclusive") { return .None }
+    }
+    .Some(parts)
+}
+
+priv fn is_joined(d: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    for i in node..d.subtree_end(node) {
+        if d.is_element(i) && group_rule(d, i, "crossjoin") { return true }
+    }
+    false
+}
+
+priv fn split_filters(
+    d: dv.tableau_parser.xml.Document, mut s: State, node: u64, owner: str, owner_kind: str, index: u64,
+) -> Vec<Node> fails { Rejected } {
+    if !is_joined(d, node) { return [filter(d, mut s, node, .None, owner, owner_kind, index)?] }
+    let .Some(parts) = joined_levels(d, node) else {
+        let kept = filter(d, mut s, node, .None, owner, owner_kind, index)?
+        if take(mut kept.attributes, "operator").is_some() {
+            let _ = take(mut kept.attributes, "values")
+            put(mut kept.attributes, "manual_reason", text_json(JOINED_FILTER))
+        }
+        return [move kept]
+    }
+    if parts.is_empty() { return [filter(d, mut s, node, .None, owner, owner_kind, index)?] }
+    let out: Vec<Node> = []
+    for part in parts { out.push(filter(d, mut s, node, .Some(part), owner, owner_kind, index)?) }
+    out
+}
+
+priv fn joined_source(d: dv.tableau_parser.xml.Document, part: u64, source: str) -> str {
+    let level = ""
+    for i in part..d.subtree_end(part) {
+        if level.is_empty() && d.is_element(i) { level = attribute(d, i, "level") }
+    }
+    match last(source, "].[") {
+        .Some(at) => "${source[0..at + 2]}$level",
+        .None => level,
+    }
+}
+
+priv fn filter(
+    d: dv.tableau_parser.xml.Document, mut s: State, node: u64, part: Option<u64>, owner: str, owner_kind: str, index: u64,
+) -> Node fails { Rejected } {
+    let source = first(d, node, ["column", "name"], "filter_$index")
+    let attrs = read_attributes(d, mut s, node)?
+    if part is .Some(at) {
+        source = joined_source(d, at, source)
+        put(mut attrs, "column", text_json(source))
+    }
+    let name = dated(mut s, source, true)
+    let parts = FilterParts { range: .None, groups: [] }
+    for found in walk(d, mut s, part ?? node)? {
+        if d.has_local_name(found, "groupfilter") { parts.groups.push(found) }
+        if parts.range.is_none() && d.has_local_name(found, "range") { parts.range = .Some(found) }
+    }
+    read_members(d, parts.groups, pill_prefix(source) ?? "none", mut attrs)?
+    let is_aggregated = pill_prefix(source) is .Some(prefix) && prefix != "none" && date_part(prefix).is_none()
+    read_range(d, node, parts, is_aggregated, mut attrs)?
+    read_top(d, mut s, parts.groups, mut attrs)?
+    read_relative_date(d, node, mut attrs)
+    for group in parts.groups {
+        let expression = attribute(d, group, "expression")
+        if attribute(d, group, "function") == "filter" && !expression.is_empty() { read_wildcard(s.rules, expression, mut attrs)? }
+    }
+    let payload = raw(d, mut s, node)?
+    let path: Vec<str> = [owner_kind.clone(), owner.clone(), "filter", name.clone(), "$index"]
+    new_node(mut s, path, "filter", "filter", name, move attrs, move payload, [])?
+}

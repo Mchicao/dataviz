@@ -1,0 +1,158 @@
+namespace dv.knowledge_projection
+
+priv fn is_float_token(token: str) -> bool {
+    token.contains(".") || token.contains("e") || token.contains("E")
+}
+
+priv fn check_size(out: std.bytes.Bytes, tracker: Tracker) fails { ProjectionError } {
+    if out.len() > tracker.max_memory_bytes {
+        fail bounds("memory_budget", "canonical encoding exceeded byte budget")
+    }
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, content: str) {
+    let bytes: [u8] = content
+    out.push_byte('"')
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte >= 0x20 && byte != '"' && byte != '\\' { continue }
+        out.push_bytes(bytes[start..i])
+        start = i + 1
+        out.push_byte('\\')
+        match byte {
+            '"' | '\\' => out.push_byte(byte),
+            8 => out.push_byte('b'),
+            9 => out.push_byte('t'),
+            10 => out.push_byte('n'),
+            12 => out.push_byte('f'),
+            13 => out.push_byte('r'),
+            _ => {
+                out.push_str("u00")
+                out.push_str(std.enc.hex_str(bytes[i..i + 1]))
+            }
+        }
+    }
+    out.push_bytes(bytes[start..])
+    out.push_byte('"')
+}
+
+priv fn write_number(mut out: std.bytes.Bytes, token: str) fails { ProjectionError } {
+    if token == "-0" {
+        out.push_byte('0')
+    } else if is_float_token(token) {
+        let value = std.num.parse_f64(token) catch {
+            std.Malformed { .. } => fail invalid("invalid_number", "invalid float token"),
+        }
+        if !std.f64.is_finite(value) { fail invalid("nonfinite_number", "non-finite float token is rejected") }
+        out.push_str(dv.pycompat.float_repr(value))
+    } else {
+        out.push_str(token)
+    }
+}
+
+priv fn sorted_positions(map: std.json.Value) -> Vec<u64> {
+    let .Object { keys, .. } = map else { return [] }
+    let order = [i for i in 0..keys.len()]
+    order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) }
+    order
+}
+
+priv fn write_value(mut out: std.bytes.Bytes, value: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    hash_step(mut tracker)?
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" }),
+        .Number { value: number } => write_number(mut out, number.text)?,
+        .Str { value: content } => write_string(mut out, content),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_value(mut out, items.get(i), mut tracker)?
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let first = true
+            for i in sorted_positions(value) {
+                if !first { out.push_byte(',') }
+                first = false
+                write_string(mut out, keys.get(i))
+                out.push_byte(':')
+                write_value(mut out, values.get(i), mut tracker)?
+            }
+            out.push_byte('}')
+        }
+    }
+    check_size(out, tracker)?
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_str(digest[..])
+}
+
+priv fn canonical_sha256(value: std.json.Value, mut tracker: Tracker) -> str fails { ProjectionError } {
+    let out = std.bytes.Bytes.new()
+    write_value(mut out, value, mut tracker)?
+    sha256_hex(out.view_of())
+}
+
+@derive(Copy)
+priv struct Documents {
+    semantic: view std.json.Value
+    presentation: view std.json.Value
+    interaction: view std.json.Value
+}
+
+priv fn documents_sha256(documents: Documents, mut tracker: Tracker) -> str fails { ProjectionError } {
+    hash_step(mut tracker)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"interaction\":")
+    write_value(mut out, documents.interaction, mut tracker)?
+    out.push_str(",\"presentation\":")
+    write_value(mut out, documents.presentation, mut tracker)?
+    out.push_str(",\"semantic\":")
+    write_value(mut out, documents.semantic, mut tracker)?
+    out.push_byte('}')
+    check_size(out, tracker)?
+    sha256_hex(out.view_of())
+}
+
+priv struct EntityHashes {
+    entity: str
+    fields: Vec<str>
+}
+
+priv fn entity_sha256(entity: std.json.Value, mut tracker: Tracker) -> EntityHashes fails { ProjectionError } {
+    hash_step(mut tracker)?
+    let out = std.bytes.Bytes.new()
+    let hashes: Vec<str> = []
+    let .Object { keys, values } = entity else { fail invalid("invalid_entity", "expected JSON object") }
+    out.push_byte('{')
+    let first = true
+    for i in sorted_positions(entity) {
+        if !first { out.push_byte(',') }
+        first = false
+        write_string(mut out, keys.get(i))
+        out.push_byte(':')
+        if keys.get(i) == "fields" && values.get(i) is .List { items } {
+            hash_step(mut tracker)?
+            out.push_byte('[')
+            for at in 0..items.len() {
+                if at > 0 { out.push_byte(',') }
+                let start = out.len()
+                write_value(mut out, items.get(at), mut tracker)?
+                hashes.push(sha256_hex(out.view_of()[start..]))
+            }
+            out.push_byte(']')
+        } else {
+            write_value(mut out, values.get(i), mut tracker)?
+        }
+    }
+    out.push_byte('}')
+    check_size(out, tracker)?
+    EntityHashes { entity: sha256_hex(out.view_of()), fields: hashes }
+}

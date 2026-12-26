@@ -1,0 +1,306 @@
+namespace dv.service_runtime_bridges
+
+priv const PROTOCOL: str = "dataviz.service_runtime_bridges.v1"
+priv const MAX_RESPONSE: u64 = 8388608
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items }
+}
+
+priv fn index_list(values: Vec<u64>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(std.json.Value.from_u64(value)) }
+    .List { items }
+}
+
+priv fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn invalid() -> Rejected { rejected("invalid_argument") }
+
+priv fn require_keys(args: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if args.len() != allowed.len() { fail invalid() }
+    for key in allowed {
+        if args.get_view(key).is_none() { fail invalid() }
+    }
+}
+
+priv fn field(args: std.json.Value, key: str) -> view std.json.Value from args fails { Rejected } {
+    let .Some(value) = args.get_view(key) else { fail invalid() }
+    value
+}
+
+priv fn string(value: std.json.Value) -> str fails { Rejected } {
+    let .Some(found) = value.as_str() else { fail invalid() }
+    found
+}
+
+priv fn optional_string(value: std.json.Value) -> Option<str> fails { Rejected } {
+    if value.is_null() { return .None }
+    .Some(string(value)?)
+}
+
+priv fn boolean(value: std.json.Value) -> bool fails { Rejected } {
+    let .Some(found) = value.as_bool() else { fail invalid() }
+    found
+}
+
+priv fn unsigned(value: std.json.Value) -> u64 fails { Rejected } {
+    let .Some(found) = value.as_u64() else { fail invalid() }
+    found
+}
+
+priv fn signed(value: std.json.Value) -> i64 fails { Rejected } {
+    let .Some(found) = value.as_i64() else { fail invalid() }
+    found
+}
+
+priv fn require_list(value: std.json.Value) fails { Rejected } {
+    if !value.is_array() { fail invalid() }
+}
+
+priv fn item(value: std.json.Value, index: u64) -> view std.json.Value from value fails { Rejected } {
+    let .Some(entry) = value.at_view(index) else { fail invalid() }
+    entry
+}
+
+priv fn tuple(value: std.json.Value, size: u64) fails { Rejected } {
+    require_list(value)?
+    if value.len() != size { fail invalid() }
+}
+
+priv fn strings(value: std.json.Value) -> Vec<str> fails { Rejected } {
+    require_list(value)?
+    let out: Vec<str> = []
+    for i in 0..value.len() { out.push(string(item(value, i)?)?) }
+    out
+}
+
+priv fn authorize(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["tenant", "resource_tenant", "scopes", "required"])?
+    let tenant = string(field(args, "tenant")?)?
+    let resource_tenant = string(field(args, "resource_tenant")?)?
+    let scopes = strings(field(args, "scopes")?)?
+    let required = strings(field(args, "required")?)?
+    if tenant != resource_tenant { return text("tenant") }
+    text(if has_scope(scopes, required) { "allowed" } else { "scope" })
+}
+
+priv fn answer_scope(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["scopes", "required"])?
+    flag(has_scope(strings(field(args, "scopes")?)?, strings(field(args, "required")?)?))
+}
+
+priv fn physical_rls_identity(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["entity", "fields", "references"])?
+    let entity = string(field(args, "entity")?)?
+    let source = field(args, "fields")?
+    require_list(source)?
+    let fields = std.BTreeMap.new<str, FieldIdentity>()
+    for i in 0..source.len() {
+        let entry = item(source, i)?
+        tuple(entry, 3)?
+        let name = string(item(entry, 0)?)?
+        fields.insert(name, FieldIdentity {
+            source: optional_string(item(entry, 1)?)?,
+            calculated: boolean(item(entry, 2)?)?,
+        })
+    }
+    let pairs = field(args, "references")?
+    require_list(pairs)?
+    let references: Vec<Reference> = []
+    for i in 0..pairs.len() {
+        let entry = item(pairs, i)?
+        tuple(entry, 2)?
+        references.push(Reference { owner: string(item(entry, 0)?)?, name: string(item(entry, 1)?)? })
+    }
+    flag(is_physical_identity(entity, fields, references))
+}
+
+priv fn visual_selections(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["references", "columns", "parameters", "visual_kind", "row_count"])?
+    let references = strings(field(args, "references")?)?
+    let columns = text_set(strings(field(args, "columns")?)?)
+    let parameters = text_set(strings(field(args, "parameters")?)?)
+    let kind = string(field(args, "visual_kind")?)?
+    let rows = unsigned(field(args, "row_count")?)?
+    let scalar = rows == 1 && (kind == "card" || kind == "kpi" || kind == "text_box")
+    let items = std.buf.new<std.json.Value>()
+    for reference in references {
+        let selected = select_reference(reference, columns, parameters, scalar)
+        items.push(text_list([selected.kind.clone(), selected.name.clone()]))
+    }
+    .List { items }
+}
+
+priv fn planned_source(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["schema_version", "connector_id", "auth", "query_kind", "description"])?
+    let auth = std.json.object()
+    auth.push("kinds", text_list(strings(field(args, "auth")?)?))
+    let query = std.json.object()
+    query.push("kind", text(string(field(args, "query_kind")?)?))
+    query.push("support", text("unsupported"))
+    let out = std.json.object()
+    out.push("schema_version", text(string(field(args, "schema_version")?)?))
+    out.push("connector_id", text(string(field(args, "connector_id")?)?))
+    out.push("auth", auth.finish())
+    out.push("query", query.finish())
+    out.push("description", text(string(field(args, "description")?)?))
+    out.push("implementation", text("unsupported"))
+    out.push("schema_discovery", text("none"))
+    out.push("supported_types", text_list([]))
+    out.push("execution_modes", text_list([]))
+    out.push("requires_network", flag(false))
+    out.finish()
+}
+
+priv fn source_registry(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["schema_version", "sources"])?
+    let version = string(field(args, "schema_version")?)?
+    let .Object { keys, values } = field(args, "sources")? else { fail invalid() }
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..keys.len() { positions.insert(keys.get(i).clone(), i) }
+    let sources = std.json.object()
+    for entry in positions.entries_cloned() { sources.push(entry.0, values.get(entry.1).clone()) }
+    let out = std.json.object()
+    out.push("schema_version", text(version))
+    out.push("sources", sources.finish())
+    out.finish()
+}
+
+priv fn answer_terms(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["folded", "length"])?
+    let folded = string(field(args, "folded")?)?
+    match document_terms(folded, unsigned(field(args, "length")?)?) {
+        .Some(terms) => text_list(terms),
+        .None => .Null,
+    }
+}
+
+priv fn answer_page(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["principal", "terms", "rows"])?
+    let principal = string(field(args, "principal")?)?
+    let terms = strings(field(args, "terms")?)?
+    let source = field(args, "rows")?
+    require_list(source)?
+    let rows: Vec<Document> = []
+    for i in 0..source.len() {
+        let entry = item(source, i)?
+        tuple(entry, 4)?
+        rows.push(Document {
+            group: string(item(entry, 0)?)?,
+            id: string(item(entry, 1)?)?,
+            readers: strings(item(entry, 2)?)?,
+            text: string(item(entry, 3)?)?,
+        })
+    }
+    index_list(document_page(principal, terms, rows))
+}
+
+priv fn header_positions(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["keys", "name"])?
+    let keys = strings(field(args, "keys")?)?
+    let name = string(field(args, "name")?)?
+    index_list([i for i in 0..keys.len() if rust_lower(keys[i]) == name])
+}
+
+priv fn answer_delay(args: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let has_seconds = args.get_view("seconds").is_some()
+    require_keys(args, if has_seconds { ["attempt", "seconds"] } else { ["attempt"] })?
+    let attempt = signed(field(args, "attempt")?)?
+    let seconds: Option<f64> = .None
+    if args.get_view("seconds") is .Some(value) && !value.is_null() {
+        let .Some(number) = value.as_f64() else { fail invalid() }
+        seconds = .Some(number)
+    }
+    std.json.Value.from_f64(retry_delay(attempt, seconds)?)
+}
+
+priv fn answer_http(args: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(args, ["status", "attempt", "max_retries"])?
+    let status = signed(field(args, "status")?)?
+    let attempt = signed(field(args, "attempt")?)?
+    text(http_outcome(status, attempt, signed(field(args, "max_retries")?)?))
+}
+
+priv fn dispatch(op: str, args: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    match op {
+        "authorize" => authorize(args)?,
+        "has_scope" => answer_scope(args)?,
+        "physical_rls_identity" => physical_rls_identity(args)?,
+        "visual_selections" => visual_selections(args)?,
+        "planned_source" => planned_source(args)?,
+        "source_registry" => source_registry(args)?,
+        "document_terms" => answer_terms(args)?,
+        "document_page" => answer_page(args)?,
+        "read_timestamp" => {
+            require_keys(args, ["aware"])?
+            flag(boolean(field(args, "aware")?)?)
+        }
+        "read_tenant" => {
+            require_keys(args, ["tenant"])?
+            text(dv.pycompat.strip(string(field(args, "tenant")?)?))
+        }
+        "header_positions" => header_positions(args)?,
+        "retry_delay" => answer_delay(args)?,
+        "http_outcome" => answer_http(args)?,
+        "cursor_repeated" => {
+            require_keys(args, ["cursor", "seen"])?
+            let cursor = string(field(args, "cursor")?)?
+            flag(strings(field(args, "seen")?)?.contains(cursor))
+        }
+        _ => fail rejected("unknown_operation"),
+    }
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejected, DomainError } {
+    if input.len() > MAX_REQUEST { fail rejected("request_limit") }
+    check_structure(input)?
+    let request = read_request(input)?
+    if request.protocol != PROTOCOL { fail rejected("protocol") }
+    let args = parse_json(input[request.args_from..request.args_to])?
+    if !args.is_object() { fail malformed() }
+    dispatch(request.op, args)?
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn rejection(reason: str) -> std.json.Value {
+    let out = envelope("rejected")
+    out.push("reason", text(reason))
+    out.finish()
+}
+
+priv fn succeeded(result: std.json.Value) -> std.json.Value {
+    let out = envelope("ok")
+    out.push("result", result)
+    out.finish()
+}
+
+priv fn domain_error(class: str, message: str) -> std.json.Value {
+    let out = envelope("error")
+    out.push("class", text(class))
+    out.push("message", text(message))
+    out.finish()
+}
+
+pub fn run_with_budget(input: [u8], max_response: u64) -> std.bytes.Bytes {
+    let response = try { succeeded(execute(input)?) } catch {
+        DomainError { class, message } => domain_error(class, message),
+        Rejected { reason } => rejection(reason),
+    }
+    let encoded = response.encode()
+    let out = std.bytes.Bytes.new()
+    out.push_str(if encoded.len() > max_response { rejection("output_limit").encode() } else { encoded })
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { run_with_budget(input, MAX_RESPONSE) }

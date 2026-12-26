@@ -1,0 +1,318 @@
+namespace dv.dax_parser.dax_lowering
+
+pub const CONTEXT_PROTOCOL: str = "dataviz.dax_context.v1"
+priv const FIELDS: u64 = 65536
+priv const TYPE_ROUNDS: u64 = 4
+
+priv struct Given {
+    key: str
+    entity: str
+    expression: std.json.Value
+}
+
+priv struct Item {
+    entity: str
+    key: str
+    text: str
+}
+
+priv fn context_name(value: std.json.Value) -> Option<str> {
+    let .Some(name) = value.as_str() else { return .None }
+    if name.len() > SCALAR_BYTES || dv.dax_parser.chars.is_blank_text(name) { return .None }
+    .Some(name)
+}
+
+priv fn known_type(data_type: str) -> str {
+    match data_type {
+        "string" | "integer" | "decimal" | "boolean" | "date" | "datetime" => data_type.clone(),
+        _ => "unknown",
+    }
+}
+
+priv fn read_fields(request: std.json.Value, mut context: Context) -> std.BTreeMap<str, ()> fails { Refused } {
+    let ambiguous = std.BTreeMap.new<str, ()>()
+    let .List { items } = member(request, "fields")? else { fail Refused {} }
+    for i in 0..items.len() {
+        let .List { items: parts } = items.get(i) else { fail Refused {} }
+        if parts.len() != 2 && parts.len() != 3 { fail Refused {} }
+        let given = "unknown"
+        if parts.len() == 3 {
+            let .Some(named) = parts.get(2).as_str() else { fail Refused {} }
+            given = named
+        }
+        let .Some(table) = context_name(parts.get(0)) else { continue }
+        let .Some(field) = context_name(parts.get(1)) else { continue }
+        let table_key = folded(context, table)
+        let key = reference_key(table_key, folded(context, field))
+        if !context.tables.contains(table_key) { context.tables.insert(table_key, table.clone()) }
+        let value = node("field_ref", .Null, known_type(given), field, table, "", []) catch { _ => fail Refused {} }
+        if context.references.get_view(key) is .Some(previous) && !same(previous, value) { ambiguous.insert(key.clone(), ()) }
+        context.references.insert(key, value)
+    }
+    ambiguous
+}
+
+priv fn read_context_measures(request: std.json.Value, mut context: Context) -> Vec<Given> fails { Refused } {
+    let given: Vec<Given> = []
+    let ambiguous = std.BTreeMap.new<str, ()>()
+    let .List { items } = member(request, "measures")? else { fail Refused {} }
+    for i in 0..items.len() {
+        let defined = items.get(i).is_array() && items.get(i).len() == 3
+        let name = if defined {
+            let .Some(first) = items.get(i).at_view(0) else { fail Refused {} }
+            context_name(first)
+        } else {
+            context_name(items.get(i))
+        }
+        let .Some(measure) = name else { continue }
+        let key = folded(context, measure)
+        if defined && items.get(i) is .List { items: parts } {
+            given.push(Given { key: key.clone(), entity: parts.get(1).as_str() ?? "", expression: parts.get(2).clone() })
+        }
+        if context.measures.get_view(key) is .Some(previous) && previous != measure { ambiguous.insert(key.clone(), ()) }
+        context.measures.insert(key, measure)
+    }
+    for key in ambiguous.keys_cloned() { let _ = context.measures.remove(key) }
+    for item in given {
+        let key = reference_key(folded(context, item.entity), item.key)
+        let canonical = context.measures.get_cloned(item.key)
+        if canonical is .Some(name) && !context.references.contains(key) {
+            let value = named("measure_ref", name, []) catch { _ => fail Refused {} }
+            context.references.insert(key, value)
+        }
+    }
+    given
+}
+
+priv fn read_items(request: std.json.Value, mut context: Context) -> Vec<Item> fails { Refused } {
+    let found: Vec<Item> = []
+    let .List { items } = member(request, "expressions")? else { fail Refused {} }
+    for i in 0..items.len() {
+        if !items.get(i).is_object() || items.get(i).len() != 3 { fail Refused {} }
+        let .Some(entity) = context_name(member(items.get(i), "entity")?) else { fail Refused {} }
+        let .Some(measure) = context_name(member(items.get(i), "name")?) else { fail Refused {} }
+        let .Some(text) = member(items.get(i), "text")?.as_str() else { fail Refused {} }
+        let measure_key = folded(context, measure)
+        let key = reference_key(folded(context, entity), measure_key)
+        let canonical = context.measures.get_cloned(measure_key)
+        found.push(Item { entity, key: measure_key, text })
+        if canonical is .Some(name) && !context.references.contains(key) {
+            let value = named("measure_ref", name, []) catch { _ => fail Refused {} }
+            context.references.insert(key, value)
+        }
+    }
+    found
+}
+
+priv fn context_formula(mut p: Parser, text: str, entity: str) -> Node fails { Fail } {
+    begin(mut p, text, true, entity)?
+    let result = formula(mut p)?
+    if p.pos != p.tokens.len() || !measure(result) || captures(result) { fail .Unsupported }
+    settle(move result)?
+}
+
+priv fn mentioned(text: str, mut context: Context) -> std.BTreeMap<str, ()> fails { Refused } {
+    let names = std.BTreeMap.new<str, ()>()
+    let tokens = tokenize(text, true, mut context) catch {
+        Fail.Unsupported => return names,
+        Fail.Exhausted => fail Refused {},
+    }
+    for token in tokens {
+        if token.kind != TokenKind.Column && token.kind != TokenKind.Quoted { continue }
+        let end = token.text.len()
+        while end > 0 && token.text.byte(end - 1) == ']' { end -= 1 }
+        let found: Option<u64> = try token.text[0..end].rfind("[")
+        let start = if found is .Some(at) { at + 1 } else { 0 }
+        names.insert(folded(context, token.text[start..end]), ())
+    }
+    names
+}
+
+priv fn learn(mut context: Context, key: str, found: Option<ScalarType>) {
+    let .Some(kind) = found else { return }
+    let name = match kind {
+        .Number => "decimal",
+        .Integer => "integer",
+        .Text => "string",
+        .Boolean => "boolean",
+        .Date => "date",
+        .Blank | .Unknown => return,
+    }
+    if !context.types.contains(key) { context.types.insert(key.clone(), name.clone()) }
+}
+
+priv fn typed_expression(item: Given, context: Context) -> Option<ScalarType> {
+    scalar_type(typed_node(item.expression, item.entity, context))
+}
+
+priv fn learn_given(mut context: Context, given: Vec<Given>) {
+    for round in 0..TYPE_ROUNDS {
+        let before = context.types.len()
+        for item in given {
+            if context.measures.contains(item.key) && !context.types.contains(item.key) {
+                learn(mut context, item.key, typed_expression(item, context))
+            }
+        }
+        if context.types.len() == before { return }
+    }
+}
+
+priv fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn lacks_needed_text(kind: str, value: std.json.Value) -> bool {
+    match kind {
+        "agg" | "func" | "modify" => text_member(value, "name").is_none(),
+        "binary" => text_member(value, "op").is_none(),
+        _ => false,
+    }
+}
+
+priv fn typed_node(value: std.json.Value, owner: str, context: Context) -> Node {
+    let kind = text_member(value, "kind") ?? ""
+    let name = text_member(value, "name") ?? ""
+    let entity = text_member(value, "entity") ?? ""
+    let data_type = text_member(value, "data_type") ?? ""
+    let children: Vec<Node> = []
+    match kind {
+        "field_ref" => {
+            let key = reference_key(folded(context, if entity.is_empty() { owner } else { entity }), folded(context, name))
+            data_type = "unknown"
+            if context.references.get_view(key) is .Some(field) { data_type = field.data_type.clone() }
+        }
+        "measure_ref" => data_type = context.types.get_cloned(folded(context, name)) ?? "unknown",
+        _ => if value.get_view("children") is .Some(listed) && listed is .List { items } {
+            for i in 0..items.len() { children.push(typed_node(items.get(i), owner, context)) }
+        },
+    }
+    let literal_value: std.json.Value = .Null
+    if value.get_view("value") is .Some(found) { literal_value = found.to_owned() }
+    Node {
+        kind: if lacks_needed_text(kind, value) { "" } else { kind },
+        value: literal_value,
+        data_type,
+        name,
+        entity,
+        op: text_member(value, "op") ?? "",
+        distinct: false,
+        children,
+        slot: "value",
+        height: 1,
+        size: 1,
+        bytes: 0,
+        class: .Other,
+        column_type: .Unknown,
+    }
+}
+
+priv fn settled_results(lowered: Vec<Option<Node>>) -> std.json.Value fails { Refused } {
+    let results = std.buf.new<std.json.Value>()
+    let visits: u64 = 0
+    let output: u64 = 128
+    for item in lowered {
+        let .Some(result) = item else {
+            results.push(.Null)
+            continue
+        }
+        visits += result.size
+        output += result.bytes + 1
+        if visits > MODEL_VISITS || output > OUTPUT_BYTES { fail Refused {} }
+        results.push(to_json(result, true))
+    }
+    let out = std.json.object()
+    out.push("protocol", json_text(CONTEXT_PROTOCOL))
+    out.push("results", .List { items: results })
+    out.finish()
+}
+
+priv fn overlaps(names: std.BTreeMap<str, ()>, mentions: std.BTreeMap<str, ()>) -> bool {
+    for name in names.keys_cloned() { if mentions.contains(name) { return true } }
+    false
+}
+
+priv fn lower_items(mut p: Parser, items: Vec<Item>, given: Vec<Given>) -> Vec<Option<Node>> fails { Refused } {
+    let lowered: Vec<Option<Node>> = []
+    let mentions: Vec<std.BTreeMap<str, ()>> = []
+    for item in items {
+        lowered.push(.None)
+        mentions.push(mentioned(item.text, mut p.context)?)
+    }
+    learn_given(mut p.context, given)
+    let learned = std.BTreeMap.new<str, ()>()
+    for round in 0..TYPE_ROUNDS {
+        for i in 0..items.len() {
+            if round > 0 && !overlaps(learned, mentions[i]) { continue }
+            let exhausted = false
+            let result: Option<Node> = try { .Some(context_formula(mut p, items[i].text, items[i].entity)?) } catch {
+                Fail.Unsupported => .None,
+                Fail.Exhausted => {
+                    exhausted = true
+                    .None
+                }
+            }
+            if exhausted {
+                if round == 0 { fail Refused {} }
+                return lowered
+            }
+            lowered[i] = result
+        }
+        let before = p.context.types.clone()
+        for i in 0..items.len() {
+            if lowered[i] is .Some(result) && p.context.measures.contains(items[i].key) {
+                learn(mut p.context, items[i].key, scalar_type(result))
+            }
+        }
+        learn_given(mut p.context, given)
+        learned = std.BTreeMap.new<str, ()>()
+        for name in p.context.types.keys_cloned() { if !before.contains(name) { learned.insert(name.clone(), ()) } }
+        if learned.is_empty() { break }
+    }
+    lowered
+}
+
+priv fn is_english(culture: str) -> bool {
+    let folded = std.text.ascii_lower_str(culture)
+    folded == "en" || folded.starts_with("en-")
+}
+
+priv fn read_calendars(request: std.json.Value, mut context: Context) fails { Refused } {
+    let .List { items } = member(request, "calendars")? else { fail Refused {} }
+    if items.len() > FIELDS { fail Refused {} }
+    for i in 0..items.len() {
+        let .List { items: parts } = items.get(i) else { fail Refused {} }
+        if parts.len() != 3 { fail Refused {} }
+        let .Some(table) = context_name(parts.get(0)) else { fail Refused {} }
+        let .Some(column) = context_name(parts.get(1)) else { fail Refused {} }
+        let .Some(calendar) = context_name(parts.get(2)) else { fail Refused {} }
+        context.calendars.insert(reference_key(folded(context, table), folded(context, column)), calendar)
+    }
+}
+
+priv fn compile_context(request: std.json.Value) -> std.json.Value fails { Refused } {
+    if !request.is_object() { fail Refused {} }
+    let english = false
+    let expected: u64 = 4
+    if request.get_view("culture") is .Some(given) {
+        let .Some(culture) = given.as_str() else { fail Refused {} }
+        english = is_english(culture)
+        expected += 1
+    }
+    let linked = request.get_view("calendars").is_some()
+    if linked { expected += 1 }
+    if request.len() != expected { fail Refused {} }
+    if list_len(request, "expressions")? > EXPRESSIONS || list_len(request, "measures")? > REFERENCES
+        || list_len(request, "fields")? > FIELDS {
+        fail Refused {}
+    }
+    let context = new_context()
+    context.english = english
+    if linked { read_calendars(request, mut context)? }
+    let ambiguous = read_fields(request, mut context)?
+    let given = read_context_measures(request, mut context)?
+    let items = read_items(request, mut context)?
+    for key in ambiguous.keys_cloned() { let _ = context.references.remove(key) }
+    let p = new_parser(move context)
+    settled_results(lower_items(mut p, items, given)?)?
+}

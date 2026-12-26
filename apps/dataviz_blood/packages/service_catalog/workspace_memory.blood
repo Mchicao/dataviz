@@ -1,0 +1,441 @@
+namespace dv.service_catalog
+
+priv const ORGANIZATION: str = "organization"
+priv const PROJECT: str = "project"
+priv const VERSION: str = "version"
+
+pub service WorkspaceFixture {
+    fn add_tenant(tenant_id: str, name: str)
+    fn add_project(tenant_id: str, project_id: str, name: str, created_at: dv.service_core.Moment)
+    fn add_version(tenant_id: str, project_id: str, version_id: str, number: i64, created_at: dv.service_core.Moment)
+    fn publish(tenant_id: str, project_id: str, number: i64, at: dv.service_core.Moment)
+    fn grant_role(tenant_id: str, principal_id: str, scope: str, resource_id: str, role: Role)
+    fn grant_permission(tenant_id: str, principal_id: str, scope: str, resource_id: str, permission: dv.service_core.Permission)
+    fn get_role(tenant_id: str, principal_id: str, scope: str, resource_id: str) -> Option<str>
+    fn expire_invitation(tenant_id: str, invitation_id: str, at: dv.service_core.Moment)
+}
+
+priv struct StoredProject {
+    id: str
+    name: str
+    description: Option<str>
+    created_at: dv.service_core.Moment
+    published_version: Option<i64>
+    published_at: Option<dv.service_core.Moment>
+}
+
+priv struct StoredVersion {
+    id: str
+    project_id: str
+    version_number: i64
+    created_at: dv.service_core.Moment
+}
+
+priv struct StoredInvitation {
+    invitation: NewInvitation
+    accepted: bool
+    revoked: bool
+}
+
+priv struct WorkspaceMemory {
+    tenants: std.BTreeMap<str, str>
+    projects: std.BTreeMap<(str, str), StoredProject>
+    versions: std.BTreeMap<(str, str), StoredVersion>
+    invitations: std.BTreeMap<(str, str), StoredInvitation>
+    roles: std.BTreeMap<(str, str, str, str), str>
+    permissions: std.BTreeSet<((str, str, str, str), str)>
+}
+
+priv struct HeldGrants {
+    roles: Vec<str>
+    permissions: Vec<str>
+}
+
+priv fn empty_workspaces() -> WorkspaceMemory {
+    WorkspaceMemory {
+        tenants: std.BTreeMap.new<str, str>(), projects: std.BTreeMap.new<(str, str), StoredProject>(),
+        versions: std.BTreeMap.new<(str, str), StoredVersion>(), invitations: std.BTreeMap.new<(str, str), StoredInvitation>(),
+        roles: std.BTreeMap.new<(str, str, str, str), str>(), permissions: std.BTreeSet.new<((str, str, str, str), str)>(),
+    }
+}
+
+priv fn grant_key(tenant_id: str, principal_id: str, scope: str, resource_id: str) -> (str, str, str, str) {
+    (tenant_id.clone(), principal_id.clone(), scope.clone(), resource_id.clone())
+}
+
+priv fn grants_at(held: WorkspaceMemory, tenant_id: str, principal_id: str, scope: str, resource_id: str) -> HeldGrants {
+    let key = grant_key(tenant_id, principal_id, scope, resource_id)
+    let roles: Vec<str> = []
+    if held.roles.get_cloned(key) is .Some(role) { roles.push(role.clone()) }
+    let permissions: Vec<str> = []
+    for entry in held.permissions.to_vec_cloned() {
+        if entry.0 == key { permissions.push(entry.1.clone()) }
+    }
+    HeldGrants { roles, permissions }
+}
+
+priv fn has_any_grant(held: WorkspaceMemory, tenant_id: str, principal_id: str) -> bool {
+    for key in held.roles.keys_cloned() {
+        if key.0 == tenant_id && key.1 == principal_id { return true }
+    }
+    for entry in held.permissions.to_vec_cloned() {
+        if entry.0.0 == tenant_id && entry.0.1 == principal_id { return true }
+    }
+    false
+}
+
+priv fn project_versions(held: WorkspaceMemory, tenant_id: str, project_id: str) -> Vec<StoredVersion> {
+    let out: Vec<StoredVersion> = []
+    for entry in held.versions.entries_cloned() {
+        if entry.0.0 == tenant_id && entry.1.project_id == project_id { out.push(entry.1.clone()) }
+    }
+    out.sort_by(|a: StoredVersion, b: StoredVersion| a.version_number.cmp(b.version_number))
+    out
+}
+
+priv fn memory_resource(held: WorkspaceMemory, tenant_id: str, scope: str, resource_id: str) fails { dv.service_core.ServiceError } {
+    if scope == ORGANIZATION && resource_id != tenant_id { fail dv.service_core.ServiceError.not_found("Workspace", resource_id) }
+    if scope == PROJECT && !held.projects.contains((tenant_id.clone(), resource_id.clone())) {
+        fail dv.service_core.ServiceError.not_found("Project", resource_id)
+    }
+}
+
+priv fn covers(held: WorkspaceMemory, tenant_id: str, actor_id: str, scope: str, resource_id: str, permission: dv.service_core.Permission) -> bool {
+    let grants = grants_at(held, tenant_id, actor_id, scope, resource_id)
+    let roles = roles_with_permission(permission)
+    grants.permissions.contains(permission.text()) || grants.roles.any(|role| roles.contains(role))
+}
+
+priv fn memory_permission(held: WorkspaceMemory, tenant_id: str, actor_id: str, scope: str, resource_id: str, permission: dv.service_core.Permission) fails { dv.service_core.ServiceError } {
+    let allowed = covers(held, tenant_id, actor_id, ORGANIZATION, tenant_id, permission)
+        || (scope == PROJECT && covers(held, tenant_id, actor_id, PROJECT, resource_id, permission))
+    if !allowed { fail dv.service_core.ServiceError.access_denied() }
+}
+
+priv fn owner_total(held: WorkspaceMemory, tenant_id: str) -> i64 {
+    let total: i64 = 0
+    for entry in held.roles.entries_cloned() {
+        let key = entry.0
+        if key.0 == tenant_id && key.2 == ORGANIZATION && key.3 == tenant_id && entry.1 == "owner" { total += 1 }
+    }
+    total
+}
+
+priv fn memory_overview(held: WorkspaceMemory, tenant_id: str, principal_id: str) -> Option<WorkspaceOverview> {
+    let .Some(name) = held.tenants.get_cloned(tenant_id) else { return .None }
+    let grants = grants_at(held, tenant_id, principal_id, ORGANIZATION, tenant_id)
+    .Some(WorkspaceOverview {
+        id: tenant_id.clone(), name, roles: grants.roles.clone(), permissions: grants.permissions.clone(),
+        has_grant: has_any_grant(held, tenant_id, principal_id),
+    })
+}
+
+priv fn follows(project: StoredProject, after: Option<(str, str)>) -> bool {
+    let .Some(cursor) = after else { return true }
+    project.name > cursor.0 || (project.name == cursor.0 && project.id > cursor.1)
+}
+
+priv fn authors(roles: [str], permissions: [str]) -> bool {
+    is_one_of("editor", roles) || is_one_of("owner", roles) || is_one_of("author", permissions)
+}
+
+priv fn memory_projects(held: WorkspaceMemory, tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, only: Option<str>) -> Vec<ProjectRow> {
+    let org = grants_at(held, tenant_id, principal_id, ORGANIZATION, tenant_id)
+    let candidates: Vec<StoredProject> = []
+    for entry in held.projects.entries_cloned() {
+        let project = entry.1
+        let wanted = match only {
+            .Some(id) => project.id == id
+            .None => true
+        }
+        if entry.0.0 == tenant_id && wanted && follows(project, after) { candidates.push(project.clone()) }
+    }
+    candidates.sort_by(|a: StoredProject, b: StoredProject| if a.name == b.name { a.id.cmp(b.id) } else { a.name.cmp(b.name) })
+    let out: Vec<ProjectRow> = []
+    for project in candidates {
+        let grants = grants_at(held, tenant_id, principal_id, PROJECT, project.id)
+        let readable = !org.roles.is_empty() || org.permissions.contains("read") || !grants.roles.is_empty() || grants.permissions.contains("read")
+        let edits = authors(org.roles, org.permissions) || authors(grants.roles, grants.permissions)
+        if !readable || (project.published_version.is_none() && !edits) { continue }
+        out.push(memory_project_row(held, tenant_id, project, grants))
+        if out.len().to_i64() == limit { break }
+    }
+    out
+}
+
+priv fn memory_project_row(held: WorkspaceMemory, tenant_id: str, project: StoredProject, grants: HeldGrants) -> ProjectRow {
+    let row = ProjectRow {
+        id: project.id.clone(), name: project.name.clone(), description: project.description.clone(), created_at: project.created_at,
+        published_version: project.published_version, published_version_id: .None, published_at: project.published_at,
+        project_roles: grants.roles.clone(), project_permissions: grants.permissions.clone(), head_version_id: .None, head_version_number: .None,
+        head_created_at: .None,
+    }
+    for version in project_versions(held, tenant_id, project.id) {
+        if project.published_version is .Some(number) && number == version.version_number { row.published_version_id = .Some(version.id.clone()) }
+        row.head_version_id = .Some(version.id.clone())
+        row.head_version_number = .Some(version.version_number)
+        row.head_created_at = .Some(version.created_at)
+    }
+    row
+}
+
+priv fn memory_create_project(mut held: WorkspaceMemory, tenant_id: str, principal_id: str, params: CreateProject) -> CreatedRow fails { dv.service_core.ServiceError } {
+    memory_permission(held, tenant_id, principal_id, ORGANIZATION, tenant_id, .Write)?
+    let key = (tenant_id.clone(), params.project_id.clone())
+    if held.projects.get_cloned(key) is .Some(existing) {
+        return CreatedRow {
+            id: existing.id.clone(), name: existing.name.clone(), description: existing.description.clone(), created_at: existing.created_at, created: false,
+        }
+    }
+    held.projects.insert(key, StoredProject {
+        id: params.project_id.clone(), name: params.name.clone(), description: params.description.clone(), created_at: params.now,
+        published_version: .None, published_at: .None,
+    })
+    held.versions.insert((tenant_id.clone(), params.version_id.clone()), StoredVersion {
+        id: params.version_id.clone(), project_id: params.project_id.clone(), version_number: 1, created_at: params.now,
+    })
+    held.roles.insert(grant_key(tenant_id, principal_id, PROJECT, params.project_id), "owner")
+    CreatedRow { id: params.project_id.clone(), name: params.name.clone(), description: params.description.clone(), created_at: params.now, created: true }
+}
+
+priv fn memory_members(held: WorkspaceMemory, tenant_id: str, scope: str, resource_id: str, limit: i64, after: Option<str>) -> Vec<MemberRow> fails { dv.service_core.ServiceError } {
+    memory_resource(held, tenant_id, scope, resource_id)?
+    let principals = std.BTreeSet.new<str>()
+    for key in held.roles.keys_cloned() {
+        if key.0 == tenant_id && key.2 == scope && key.3 == resource_id { let _ = principals.insert(key.1.clone()) }
+    }
+    for entry in held.permissions.to_vec_cloned() {
+        if entry.0.0 == tenant_id && entry.0.2 == scope && entry.0.3 == resource_id { let _ = principals.insert(entry.0.1.clone()) }
+    }
+    let out: Vec<MemberRow> = []
+    for principal_id in principals.to_vec_cloned() {
+        if after is .Some(last) && principal_id <= last { continue }
+        let grants = grants_at(held, tenant_id, principal_id, scope, resource_id)
+        out.push(MemberRow {
+            principal_id: principal_id.clone(), role: held.roles.get_cloned(grant_key(tenant_id, principal_id, scope, resource_id)), granted_at: .None, permissions: TextList { items: grants.permissions.clone() },
+        })
+        if out.len().to_i64() == limit { break }
+    }
+    out
+}
+
+priv fn memory_set_role(mut held: WorkspaceMemory, tenant_id: str, params: SetMemberRole) -> Option<str> fails { dv.service_core.ServiceError } {
+    memory_resource(held, tenant_id, params.scope, params.resource_id)?
+    memory_permission(held, tenant_id, params.actor_id, params.scope, params.resource_id, .Manage)?
+    if !has_any_grant(held, tenant_id, params.principal_id) { fail member_not_found_error() }
+    let key = grant_key(tenant_id, params.principal_id, params.scope, params.resource_id)
+    let current = held.roles.get_cloned(key)
+    if current != params.expected_role { fail membership_conflict_error() }
+    if params.scope == ORGANIZATION { check_owner_transition(owner_total(held, tenant_id), current, .Some(params.role.clone()))? }
+    held.roles.insert(key, params.role.clone())
+    current
+}
+
+priv fn memory_remove_member(mut held: WorkspaceMemory, tenant_id: str, params: RemoveMember) -> RemovedMember fails { dv.service_core.ServiceError } {
+    memory_resource(held, tenant_id, params.scope, params.resource_id)?
+    memory_permission(held, tenant_id, params.actor_id, params.scope, params.resource_id, .Manage)?
+    let grants = grants_at(held, tenant_id, params.principal_id, params.scope, params.resource_id)
+    let current = held.roles.get_cloned(grant_key(tenant_id, params.principal_id, params.scope, params.resource_id))
+    if current.is_none() && grants.permissions.is_empty() { fail member_not_found_error() }
+    if current != params.expected_role { fail membership_conflict_error() }
+    let whole = params.scope == ORGANIZATION
+    let versions: Vec<str> = []
+    if whole {
+        check_owner_transition(owner_total(held, tenant_id), current, .None)?
+    } else {
+        for version in project_versions(held, tenant_id, params.resource_id) { versions.push(version.id.clone()) }
+    }
+    for key in held.roles.keys_cloned() {
+        if is_removed(key, tenant_id, params, versions) { let _ = held.roles.remove(key) }
+    }
+    for entry in held.permissions.to_vec_cloned() {
+        if is_removed(entry.0, tenant_id, params, versions) { let _ = held.permissions.remove(entry) }
+    }
+    for entry in held.invitations.entries_cloned() {
+        let item = entry.1.clone()
+        let covered = whole || (item.invitation.scope == PROJECT && item.invitation.resource_id == params.resource_id)
+        if entry.0.0 == tenant_id && item.invitation.created_by == params.principal_id && !item.accepted && covered {
+            item.revoked = true
+            held.invitations.insert(entry.0.clone(), item)
+        }
+    }
+    let left = grants_at(held, tenant_id, params.principal_id, ORGANIZATION, tenant_id)
+    RemovedMember { previous_role: current, retains_workspace_access: !left.roles.is_empty() || left.permissions.contains("read") }
+}
+
+priv fn is_removed(key: (str, str, str, str), tenant_id: str, params: RemoveMember, versions: Vec<str>) -> bool {
+    let covered = params.scope == ORGANIZATION || (key.2 == PROJECT && key.3 == params.resource_id) || (key.2 == VERSION && versions.contains(key.3))
+    key.0 == tenant_id && key.1 == params.principal_id && covered
+}
+
+priv fn is_pending(item: StoredInvitation, now: dv.service_core.Moment) -> bool {
+    !item.accepted && !item.revoked && item.invitation.expires_at.at.ns > now.at.ns
+}
+
+priv fn memory_create_invitation(mut held: WorkspaceMemory, tenant_id: str, invitation: NewInvitation, max_pending: i64, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+    memory_resource(held, tenant_id, invitation.scope, invitation.resource_id)?
+    memory_permission(held, tenant_id, invitation.created_by, invitation.scope, invitation.resource_id, .Manage)?
+    let pending: i64 = 0
+    for entry in held.invitations.entries_cloned() {
+        if entry.0.0 == tenant_id && is_pending(entry.1, now) { pending += 1 }
+    }
+    if pending >= max_pending { fail invitation_limit_error() }
+    held.invitations.insert((tenant_id.clone(), invitation.id.clone()), StoredInvitation { invitation: invitation.clone(), accepted: false, revoked: false })
+}
+
+priv fn memory_invitations(held: WorkspaceMemory, tenant_id: str, scope: str, resource_id: str, now: dv.service_core.Moment, limit: i64) -> Vec<InvitationView> fails { dv.service_core.ServiceError } {
+    memory_resource(held, tenant_id, scope, resource_id)?
+    let out: Vec<InvitationView> = []
+    for entry in held.invitations.entries_cloned() {
+        let item = entry.1.invitation
+        if entry.0.0 != tenant_id || item.scope != scope || item.resource_id != resource_id || !is_pending(entry.1, now) { continue }
+        out.push(InvitationView {
+            id: item.id.clone(), scope: MembershipScope.parse(item.scope) ?? fail internal("invalid stored invitation scope"),
+            resource_id: item.resource_id.clone(), role: item.role.clone(), label: item.label.clone(),
+            invitee_principal_id: item.invitee_principal_id.clone(), created_by: item.created_by.clone(), created_at: item.created_at,
+            expires_at: item.expires_at,
+        })
+    }
+    out.sort_by(|a: InvitationView, b: InvitationView| newest_first(a.created_at, a.id, b.created_at, b.id))
+    out.truncate(if limit < 0 { 0 } else { limit.to_u64() })
+    out
+}
+
+priv fn memory_revoke(mut held: WorkspaceMemory, tenant_id: str, scope: str, resource_id: str, invitation_id: str, actor_id: str) fails { dv.service_core.ServiceError } {
+    memory_permission(held, tenant_id, actor_id, scope, resource_id, .Manage)?
+    let key = (tenant_id.clone(), invitation_id.clone())
+    let .Some(item) = held.invitations.get_cloned(key) else { fail invitation_invalid_error() }
+    if item.invitation.scope != scope || item.invitation.resource_id != resource_id || item.accepted || item.revoked { fail invitation_invalid_error() }
+    item.revoked = true
+    held.invitations.insert(key, item)
+}
+
+priv fn memory_accept(mut held: WorkspaceMemory, tenant_id: str, token_sha256: str, principal_id: str, now: dv.service_core.Moment) -> AcceptedRow fails { dv.service_core.ServiceError } {
+    let found: Option<StoredInvitation> = .None
+    for entry in held.invitations.entries_cloned() {
+        if entry.0.0 == tenant_id && entry.1.invitation.token_sha256 == token_sha256 { found = .Some(entry.1.clone()) }
+    }
+    let .Some(item) = found else { fail invitation_invalid_error() }
+    let invitation = item.invitation.clone()
+    check_acceptable(invitation.invitee_principal_id, principal_id, item.accepted || item.revoked, invitation.expires_at, now)?
+    memory_resource(held, tenant_id, invitation.scope, invitation.resource_id)?
+    let key = grant_key(tenant_id, principal_id, invitation.scope, invitation.resource_id)
+    let role = accepted_role(held.roles.get_cloned(key), invitation.role)
+    held.roles.insert(key, role.clone())
+    item.accepted = true
+    held.invitations.insert((tenant_id.clone(), invitation.id.clone()), item)
+    AcceptedRow { scope: invitation.scope.clone(), resource_id: invitation.resource_id.clone(), role }
+}
+
+priv fn check_acceptable(invitee: Option<str>, principal_id: str, settled: bool, expires_at: dv.service_core.Moment, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+    if invitee is .Some(id) && id != principal_id { fail invitation_invalid_error() }
+    if settled { fail invitation_used_error() }
+    if expires_at.at.ns <= now.at.ns { fail invitation_expired_error() }
+}
+
+priv fn memory_authorize(held: WorkspaceMemory, principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef) -> bool {
+    if principal.tenant_id != resource.tenant_id { return false }
+    if covers(held, principal.tenant_id, principal.id, ORGANIZATION, resource.organization_id, permission) { return true }
+    if resource.project_id is .Some(id) && covers(held, principal.tenant_id, principal.id, PROJECT, id, permission) { return true }
+    resource.version_id is .Some(id) && covers(held, principal.tenant_id, principal.id, VERSION, id, permission)
+}
+
+pub layer MemoryWorkspaces: WorkspaceRepository, WorkspaceAuthorizer, WorkspaceFixture {
+    let state: std.sync.Mutex<WorkspaceMemory> = std.sync.Mutex.new(empty_workspaces())
+
+    fn overview(tenant_id: str, principal_id: str) -> Option<WorkspaceOverview> fails { dv.service_core.ServiceError } {
+        state.with(|mut held: WorkspaceMemory| -> Option<WorkspaceOverview> { memory_overview(held, tenant_id, principal_id) })
+    }
+    fn list_projects(tenant_id: str, principal_id: str, limit: i64, after: Option<(str, str)>, project_id: Option<str>) -> Vec<ProjectRow> fails { dv.service_core.ServiceError } {
+        state.with(|mut held: WorkspaceMemory| -> Vec<ProjectRow> { memory_projects(held, tenant_id, principal_id, limit, after, project_id) })
+    }
+    fn create_project(tenant_id: str, principal_id: str, params: CreateProject) -> CreatedRow fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<CreatedRow, dv.service_core.ServiceError> {
+            try memory_create_project(mut held, tenant_id, principal_id, params)
+        }))?
+    }
+    fn list_members(tenant_id: str, scope: str, resource_id: str, limit: i64, after: Option<str>) -> Vec<MemberRow> fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<Vec<MemberRow>, dv.service_core.ServiceError> {
+            try memory_members(held, tenant_id, scope, resource_id, limit, after)
+        }))?
+    }
+    fn set_member_role(tenant_id: str, params: SetMemberRole) -> Option<str> fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<Option<str>, dv.service_core.ServiceError> { try memory_set_role(mut held, tenant_id, params) }))?
+    }
+    fn remove_member(tenant_id: str, params: RemoveMember) -> RemovedMember fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<RemovedMember, dv.service_core.ServiceError> {
+            try memory_remove_member(mut held, tenant_id, params)
+        }))?
+    }
+    fn create_invitation(tenant_id: str, invitation: NewInvitation, max_pending: i64, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<(), dv.service_core.ServiceError> {
+            try memory_create_invitation(mut held, tenant_id, invitation, max_pending, now)
+        }))?
+    }
+    fn list_invitations(tenant_id: str, scope: str, resource_id: str, now: dv.service_core.Moment, limit: i64) -> Vec<InvitationView> fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<Vec<InvitationView>, dv.service_core.ServiceError> {
+            try memory_invitations(held, tenant_id, scope, resource_id, now, limit)
+        }))?
+    }
+    fn revoke_invitation(tenant_id: str, scope: str, resource_id: str, invitation_id: str, actor_id: str, now: dv.service_core.Moment) fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<(), dv.service_core.ServiceError> {
+            try memory_revoke(mut held, tenant_id, scope, resource_id, invitation_id, actor_id)
+        }))?
+    }
+    fn accept_invitation(tenant_id: str, token_sha256: str, principal_id: str, now: dv.service_core.Moment) -> AcceptedRow fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: WorkspaceMemory| -> Result<AcceptedRow, dv.service_core.ServiceError> {
+            try memory_accept(mut held, tenant_id, token_sha256, principal_id, now)
+        }))?
+    }
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef) fails { dv.service_core.ServiceError } {
+        let allowed = state.with(|mut held: WorkspaceMemory| -> bool { memory_authorize(held, principal, permission, resource) })
+        if !allowed { fail dv.service_core.ServiceError.access_denied() }
+    }
+    fn add_tenant(tenant_id: str, name: str) { state.with(|mut held: WorkspaceMemory| { held.tenants.insert(tenant_id.clone(), name.clone()) }) }
+    fn add_project(tenant_id: str, project_id: str, name: str, created_at: dv.service_core.Moment) {
+        state.with(|mut held: WorkspaceMemory| {
+            held.projects.insert((tenant_id.clone(), project_id.clone()), StoredProject {
+                id: project_id.clone(), name: name.clone(), description: .None, created_at, published_version: .None, published_at: .None,
+            })
+        })
+    }
+    fn add_version(tenant_id: str, project_id: str, version_id: str, number: i64, created_at: dv.service_core.Moment) {
+        state.with(|mut held: WorkspaceMemory| {
+            held.versions.insert((tenant_id.clone(), version_id.clone()), StoredVersion {
+                id: version_id.clone(), project_id: project_id.clone(), version_number: number, created_at,
+            })
+        })
+    }
+    fn publish(tenant_id: str, project_id: str, number: i64, at: dv.service_core.Moment) {
+        state.with(|mut held: WorkspaceMemory| {
+            let key = (tenant_id.clone(), project_id.clone())
+            if held.projects.get_cloned(key) is .Some(project) {
+                let next = project.clone()
+                next.published_version = .Some(number)
+                next.published_at = .Some(at)
+                held.projects.insert(key, next)
+            }
+        })
+    }
+    fn grant_role(tenant_id: str, principal_id: str, scope: str, resource_id: str, role: Role) {
+        state.with(|mut held: WorkspaceMemory| { held.roles.insert(grant_key(tenant_id, principal_id, scope, resource_id), role.text()) })
+    }
+    fn grant_permission(tenant_id: str, principal_id: str, scope: str, resource_id: str, permission: dv.service_core.Permission) {
+        state.with(|mut held: WorkspaceMemory| {
+            let _ = held.permissions.insert((grant_key(tenant_id, principal_id, scope, resource_id), permission.text()))
+        })
+    }
+    fn get_role(tenant_id: str, principal_id: str, scope: str, resource_id: str) -> Option<str> {
+        state.with(|mut held: WorkspaceMemory| -> Option<str> { held.roles.get_cloned(grant_key(tenant_id, principal_id, scope, resource_id)) })
+    }
+    fn expire_invitation(tenant_id: str, invitation_id: str, at: dv.service_core.Moment) {
+        state.with(|mut held: WorkspaceMemory| {
+            let key = (tenant_id.clone(), invitation_id.clone())
+            if held.invitations.get_cloned(key) is .Some(item) {
+                let next = item.clone()
+                next.invitation.expires_at = at
+                held.invitations.insert(key, next)
+            }
+        })
+    }
+}

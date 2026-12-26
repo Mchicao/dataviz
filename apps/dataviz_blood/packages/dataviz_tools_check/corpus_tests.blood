@@ -1,0 +1,162 @@
+namespace dv.dataviz_tools_check
+
+priv const CORPUS_PLAN: str = "{\"visuals\":[{\"name\":\"By category\",\"query\":{\"from_datasource\":\"demo\",\"group_by\":[{\"kind\":\"field_ref\",\"name\":\"Category\"}],\"select\":[{\"alias\":\"Category\",\"expression\":{\"kind\":\"field_ref\",\"name\":\"Category\"}},{\"alias\":\"Sales\",\"expression\":{\"kind\":\"measure_ref\",\"name\":\"Sales\"}}]}}]}"
+priv const CORPUS_MODEL: str = "{\"metrics\":[{\"name\":\"Sales\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"Sales\"}]}}]}"
+priv const CORPUS_ROWS: str = "{\"datasets\":{\"demo\":{\"rows\":[{\"Category\":\"A\",\"Sales\":10.0},{\"Category\":\"A\",\"Sales\":5.5},{\"Category\":\"B\",\"Sales\":3.0}]}}}"
+
+priv fn put_answer(root: str, second: str) needs { std.sys.Fs } fails { dv.dataviz_tools.Failure } {
+    put(root, "answer/validation.json", CORPUS_ROWS)?
+    put(root, "answer/run/neutral/semantic_model.json", CORPUS_MODEL)?
+    put(root, "answer/run/neutral/render_plan.json", CORPUS_PLAN)?
+    put(root, "answer/run/neutral/presentation_ir.json", "{}")?
+    put(root, "answer/run/neutral/interaction_ir.json", "{}")?
+    put(root, "answer/run/neutral/runtime_results.json", "{\"visuals\":{\"By category\":{\"field:Category\":[\"A\",\"B\"],\"measure:Sales\":[15.5,$second]}}}")?
+}
+
+priv fn put_server(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_program("$root/server", ["cp \"$$3\" $root/seen", "env > $root/env", "cp -r $root/answer/. \"$$5\"", "echo '{\"ok\":true}'"])?
+}
+
+test "a corpus of readable workbooks reports matched cells" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "cases/deep/Private.twb", sample_workbook())?
+        put_answer(root, "3")?
+        put_server(root)?
+        let args: Vec<str> = ["$root/cases", "--report", "$root/report.json"]
+        let ran = corpus_through("$root/server", args)
+        assert ran.err == ""
+        assert ran.out == "Supported cells matched in 1 of 1 sources. Visual review remains blocked.\n"
+        assert ran.code == 0
+        let id = dv.dataviz_tools.sha256_lower("deep/Private.twb")
+        let hash = dv.dataviz_tools.sha256_lower(sample_workbook())
+        assert std.sys.Fs.read_text("$root/report.json")? == "{\"schema_version\":\"1.0.0\",\"mode\":\"execute\",\"case_count\":1,\"cases\":[{\"structural\":\"compiled\",\"numeric\":\"matched_supported_cells\",\"runtime\":\"executed\",\"visual\":\"blocked\",\"source_sha256\":\"$hash\",\"reference\":\"independent_arithmetic_on_hydrated_rows\",\"checked_values\":2,\"executed_queries\":1,\"visual_count\":1,\"id\":\"$id\",\"format\":\"twb\",\"query_execution\":\"executed\"}]}\n"
+        assert std.sys.Fs.read_text("$root/env")?.contains("DATAVIZ_LOCAL_VALIDATION_DIR=")
+        put_answer(root, "4")?
+        assert corpus_through("$root/server", args).code == 1
+        assert at(parsed(std.sys.Fs.read_text("$root/report.json")?), ["cases", "0", "numeric"]).as_str() == .Some("mismatch")
+        put(root, "answer/validation.json", "{}")?
+        assert corpus_through("$root/server", args).code == 1
+        assert at(parsed(std.sys.Fs.read_text("$root/report.json")?), ["cases", "0", "blocker"]).as_str() == .Some("preflight_or_migration")
+    }
+}
+
+test "a workbook travels with its relative data files" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let workbook = "<workbook><connection filename=\"data\\orders.CSV\"/><connection dbname=\"../out.csv\"/><connection filename=\"C:/x.csv\"/><connection filename=\"notes.txt\"/></workbook>"
+        put(root, "cases/Book.twb", workbook)?
+        put(root, "cases/data/orders.CSV", "a\n1\n")?
+        put(root, "cases/notes.txt", "n")?
+        put(root, "out.csv", "secret")?
+        assert dv.dataviz_tools.project_members("$root/cases/Book.twb")? == ["$root/cases/Book.twb", "$root/cases/data/orders.CSV"]
+        put_answer(root, "3")?
+        put_server(root)?
+        assert corpus_through("$root/server", ["$root/cases", "--report", "$root/report.json"]).code == 0
+        let archive = zip.Archive.from_bytes(std.sys.Fs.read("$root/seen")?)?
+        assert archive.entries().len() == 2
+        assert dv.dataviz_tools.sha256_lower(archive.bytes("data/orders.CSV", zip.Options.default())?) == dv.dataviz_tools.sha256_lower("a\n1\n")
+        let hashed = std.bytes.Bytes.new()
+        hashed.push_str("Book.twb")
+        hashed.push_byte(0)
+        hashed.push_bytes(std.crypto.sha256(workbook))
+        hashed.push_str("data/orders.CSV")
+        hashed.push_byte(0)
+        hashed.push_bytes(std.crypto.sha256("a\n1\n"))
+        let wanted = dv.dataviz_tools.sha256_lower(hashed.view_of())
+        assert at(parsed(std.sys.Fs.read_text("$root/report.json")?), ["cases", "0", "source_sha256"]).as_str() == .Some(wanted)
+    }
+}
+
+test "project members follow the report and model references" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "Demo.pbip", "{\"artifacts\":[{\"report\":{\"path\":\"Named.Report\"}}]}")?
+        put(root, "Named.Report/definition.pbir", "\u{feff}{\"datasetReference\":{\"byPath\":{\"path\":\"../Other.SemanticModel\"}}}")?
+        put(root, "Other.SemanticModel/model.tmdl", "m")?
+        put(root, "Demo.SemanticModel/model.tmdl", "x")?
+        assert dv.dataviz_tools.project_members("$root/Demo.pbip")? == ["$root/Demo.pbip", "$root/Named.Report/definition.pbir", "$root/Other.SemanticModel/model.tmdl"]
+        for bad in ["/abs", "C:/model", "../../up"] {
+            put(root, "Named.Report/definition.pbir", "{\"datasetReference\":{\"byPath\":{\"path\":\"$bad\"}}}")?
+            let refused: Option<Vec<str>> = try dv.dataviz_tools.project_members("$root/Demo.pbip")
+            assert refused.is_none()
+        }
+        std.sys.Fs.symlink("$root/Demo.pbip", "$root/Other.SemanticModel/link")?
+        let linked: Option<Vec<str>> = try dv.dataviz_tools.inventory(root)
+        assert linked.is_none()
+    }
+}
+
+test "the expanded limit counts all archive members" {
+    let archive = zip.Archive.new()
+    let zeros = std.bytes.of_str(std.text.repeat("\0", 4096))
+    archive.put("source.twb", zeros.view_of(), .Deflated)?
+    archive.put("orders.csv", zeros.view_of(), .Deflated)?
+    let raw = archive.to_bytes()
+    assert raw.len() < 4096
+    let small: Option<()> = try dv.dataviz_tools.check_archive(raw, 8191)
+    assert small.is_none()
+    dv.dataviz_tools.check_archive(raw, 8192)?
+}
+
+test "unreadable sources are blocked without echoing private names" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        for suffix in ["PBIX", "pbip", "twb", "csv"] { put(root, "cases/nested/PrivateReport.$suffix", "private content")? }
+        let archive = zip.Archive.new()
+        archive.put("sample.twb", std.text.repeat("A", 1024), .Stored)?
+        let raw = archive.to_bytes()
+        let central: u64 = 0
+        while raw[central] != 80 || raw[central + 1] != 75 || raw[central + 2] != 1 || raw[central + 3] != 2 { central += 1 }
+        raw[central + 24] = 0
+        raw[central + 25] = 163
+        raw[central + 26] = 225
+        raw[central + 27] = 17
+        dv.dataviz_tools.write_bytes("$root/cases/nested/PrivateReport.twbx", raw)?
+        let ran = invoke(["validate-corpus", "$root/cases", "--report", "$root/report.json"])
+        assert ran.code == 1
+        assert ran.err == ""
+        assert ran.out == "Supported cells matched in 0 of 4 sources. Visual review remains blocked.\n"
+        let raw_report = std.sys.Fs.read_text("$root/report.json")?
+        let report = parsed(raw_report)
+        assert at(report, ["case_count"]).as_u64() == .Some(4)
+        for i in 0..4 {
+            assert (at(report, ["cases", "$i", "id"]).as_str() ?? "").len() == 64
+            for kind in ["numeric", "runtime", "visual", "structural"] { assert at(report, ["cases", "$i", kind.clone()]).as_str() == .Some("blocked") }
+        }
+        assert !raw_report.contains("PrivateReport") && !raw_report.contains("private content")
+    }
+}
+
+test "reports inside a checkout must be ignored by git" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        std.sys.Fs.make_dir_all("$root/cases")?
+        std.sys.Fs.make_dir_all("$root/.git")?
+        put(root, "report.json", "preserve")?
+        let refusal = "Use a Git-ignored JSON report path or a location outside a checkout.\n"
+        assert invoke(["validate-corpus", "$root/cases", "-o", "$root/report.json"]).err == refusal
+        assert std.sys.Fs.read_text("$root/report.json")? == "preserve"
+        std.sys.Fs.remove_tree("$root/.git")?
+        let init = std.sys.command("git")
+        init.args = ["init", "-q", root.clone()]
+        assert std.sys.Process.run_status(init)?.status is .Code { code: 0 }
+        put(root, ".gitignore", "private/\n")?
+        for name in ["report.json", ".git/report.json", "private/report.txt"] {
+            assert invoke(["validate-corpus", "$root/cases", "-o", "$root/$name"]).err == refusal
+        }
+        let ignored = invoke(["validate-corpus", "$root/cases", "-o", "$root/private/report.json"])
+        assert ignored.code == 1 && ignored.err == ""
+        assert std.sys.Fs.read_text("$root/private/report.json")? == "{\"schema_version\":\"1.0.0\",\"mode\":\"execute\",\"case_count\":0,\"cases\":[]}\n"
+    }
+}

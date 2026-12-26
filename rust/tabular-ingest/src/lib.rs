@@ -1015,6 +1015,25 @@ pub fn read_csv_bytes(
     schema: &[PhysicalField],
     limits: &Limits,
 ) -> Result<ReadResult, IngestError> {
+    let mut rows = Vec::new();
+    let count = visit_csv_rows(body, schema, limits, |row| {
+        rows.push(row);
+        Ok(())
+    })?;
+    Ok(ReadResult {
+        columns: schema.iter().map(|f| f.name.clone()).collect(),
+        row_count: count,
+        source_row_count: count,
+        rows,
+    })
+}
+
+pub fn visit_csv_rows(
+    body: &[u8],
+    schema: &[PhysicalField],
+    limits: &Limits,
+    mut visit: impl FnMut(Vec<CellValue>) -> Result<(), IngestError>,
+) -> Result<usize, IngestError> {
     if body.is_empty() {
         return Err(IngestError::invalid("csv_empty", "CSV is empty."));
     }
@@ -1083,8 +1102,7 @@ pub fn read_csv_bytes(
             ));
         }
     }
-    let columns: Vec<String> = schema.iter().map(|f| f.name.clone()).collect();
-    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut count = 0usize;
     let mut estimated_output = 256usize;
     let col_count = schema.len();
     while let Some((rec_start, rec_end, _)) = read_record_csv_core(
@@ -1099,7 +1117,7 @@ pub fn read_csv_bytes(
             && !raw_fields[0].1
             && raw_fields[0].0.is_empty()
             && matches!(&data[rec_start..rec_end], b"\n" | b"\r\n" | b"\r");
-        if rows.len() >= limits.max_rows {
+        if count >= limits.max_rows {
             return Err(IngestError::budget(
                 "row_budget",
                 "CSV exceeds the import row or time budget.",
@@ -1136,19 +1154,14 @@ pub fn read_csv_bytes(
                 "CSV output exceeds the output byte budget.",
             ));
         }
-        rows.push(row);
-        if rows.len().is_multiple_of(256) {
+        visit(row)?;
+        count += 1;
+        if count.is_multiple_of(256) {
             deadline.check()?;
         }
     }
     deadline.check()?;
-    let count = rows.len();
-    Ok(ReadResult {
-        columns,
-        row_count: count,
-        source_row_count: count,
-        rows,
-    })
+    Ok(count)
 }
 
 fn parse_limits(obj: Option<&Map<String, Value>>) -> Result<Limits, IngestError> {

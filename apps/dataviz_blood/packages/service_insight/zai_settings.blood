@@ -1,0 +1,167 @@
+namespace dv.service_insight
+
+pub const CODING_ENDPOINT: str = "https://api.z.ai/api/coding/paas/v4"
+pub const MODELS: [str; 2] = ["glm-5.3", "glm-5.3-flash"]
+pub const THINKING_LEVELS: [str; 3] = ["low", "high", "max"]
+
+pub struct ZaiSettings {
+    pub api_key: str = ""
+    pub model: str = "glm-5.3"
+    pub thinking: str = "high"
+    pub proxies: Option<dv.service_connectors.ProxyRules> = .None
+}
+
+impl std.Show for ZaiSettings {
+    fn show(x: Self, mut s: str) { s.push("ZaiSettings { configured: ${!x.api_key.is_empty()}, model: ${dv.json.debug_quoted(x.model)}, thinking: ${dv.json.debug_quoted(x.thinking)} }") }
+}
+
+pub struct ZaiOptions {
+    pub base_url: Option<str> = .None
+    pub api_key: str = ""
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+}
+
+pub fn assistant_error(message: str, status: u16) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, status, "ASSISTANT_ERROR") }
+
+priv fn without_trailing_slashes(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+pub fn ZaiSettings.from_options(options: ZaiOptions) -> ZaiSettings fails { dv.service_core.ServiceError } {
+    if without_trailing_slashes(options.base_url ?? CODING_ENDPOINT) != CODING_ENDPOINT {
+        fail bad_request("ZAI_BASE_URL debe ser el endpoint de Coding Plan; no hay fallback de pago.")
+    }
+    let out = ZaiSettings { api_key: trimmed(options.api_key), model: (options.model ?? "glm-5.3").clone(), thinking: (options.thinking ?? "high").clone() }
+    if index_of(MODELS, out.model).is_none() || index_of(THINKING_LEVELS, out.thinking).is_none() { fail bad_request("Modelo o razonamiento de Z.ai no admitido.") }
+    out
+}
+
+pub fn ZaiSettings.from_env() -> ZaiSettings needs { std.sys.Env } fails { dv.service_core.ServiceError } {
+    let out = ZaiSettings.from_options(ZaiOptions {
+        base_url: std.sys.Env.var("ZAI_BASE_URL"), api_key: std.sys.Env.var("ZAI_API_KEY") ?? "", model: std.sys.Env.var("ZAI_MODEL"),
+        thinking: std.sys.Env.var("ZAI_REASONING_EFFORT"),
+    })?
+    out.proxies = .Some(dv.service_connectors.ProxyRules.from_environment())
+    out
+}
+
+pub fn ZaiSettings.public_config(settings: ZaiSettings) -> std.json.Value {
+    let out = Record.new()
+    out.put("configured", flag_value(!settings.api_key.is_empty()))
+    out.put("models", list_value([text_value(model) for model in MODELS]))
+    out.put("thinking_levels", list_value([text_value(level) for level in THINKING_LEVELS]))
+    out.put("default_model", text_value(settings.model))
+    out.put("default_thinking", text_value(settings.thinking))
+    out.finish()
+}
+
+pub struct AssistantMessage {
+    pub role: str
+    pub content: str
+}
+
+pub struct AssistantRequest {
+    pub prompt: str
+    pub model: str
+    pub thinking: str
+    pub base_version: u64
+    pub page_id: str
+    pub selected_visual_id: Option<str> = .None
+    pub semantic_model: std.json.Value
+    pub presentation: std.json.Value
+    pub history: Vec<AssistantMessage> = []
+}
+
+priv fn is_sized(text: str, max: u64) -> bool { !text.is_empty() && text.char_count() <= max }
+
+pub fn AssistantMessage.validate(message: AssistantMessage) fails { dv.service_core.ServiceError } {
+    if message.role != "user" && message.role != "assistant" { fail bad_request("Invalid assistant message role.") }
+    if !is_sized(message.content, 6000) { fail bad_request("Assistant message content must be 1..=6000 chars.") }
+}
+
+pub fn AssistantRequest.validate(request: AssistantRequest) fails { dv.service_core.ServiceError } {
+    if !is_sized(request.prompt, 2000) { fail bad_request("prompt must be 1..=2000 chars.") }
+    if index_of(MODELS, request.model).is_none() { fail bad_request("Unsupported model.") }
+    if index_of(THINKING_LEVELS, request.thinking).is_none() { fail bad_request("Unsupported thinking level.") }
+    if request.base_version < 1 { fail bad_request("base_version must be >= 1.") }
+    if !is_sized(request.page_id, 512) { fail bad_request("page_id must be 1..=512 chars.") }
+    if request.selected_visual_id is .Some(visual) && visual.char_count() > 512 { fail bad_request("selected_visual_id exceeds 512 chars.") }
+    if request.history.len() > 20 { fail bad_request("history exceeds 20 messages.") }
+    for message in request.history { message.validate()? }
+}
+
+pub struct ModelReply {
+    pub reply: str
+    pub presentation_ops: Vec<std.json.Value>
+}
+
+pub fn ModelReply.validate(reply: ModelReply) fails { dv.service_core.ServiceError } {
+    if !is_sized(reply.reply, 6000) { fail assistant_error("Invalid model reply length.", 502) }
+    if reply.presentation_ops.len() > 20 { fail assistant_error("Too many presentation operations.", 502) }
+}
+
+priv fn model_reply_from(text: str) -> ModelReply fails { Shape } {
+    let value = read_json(std.bytes.of_str(text)) catch { _ => fail shape("invalid JSON") }
+    if is_repeated_struct(text) { fail shape("duplicate field") }
+    let out = ModelReply { reply: "", presentation_ops: [] }
+    each_member(value, "ModelReply", ["reply", "presentation_ops"], true, { index, entry =>
+        if index == 0 { out.reply = string_from(entry)? } else { out.presentation_ops = list_from(entry)? }
+    })?
+    out
+}
+
+pub shareable service ModelProvider {
+    fn complete(settings: ZaiSettings, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError };
+}
+
+priv fn completion_payload(settings: ZaiSettings, max_tokens: u64, messages: Vec<std.json.Value>) -> std.json.Value {
+    let thinking = Record.new()
+    thinking.put("type", text_value("enabled"))
+    let format = Record.new()
+    format.put("type", text_value("json_object"))
+    let out = Record.new()
+    out.put("model", text_value(settings.model))
+    out.put("thinking", thinking.finish())
+    out.put("reasoning_effort", text_value(settings.thinking))
+    out.put("max_tokens", count_value(max_tokens))
+    out.put("response_format", format.finish())
+    out.put("stream", flag_value(false))
+    out.put("messages", list_value(messages.clone()))
+    out.finish()
+}
+
+priv fn chat_message(role: str, content: str) -> std.json.Value {
+    let out = Record.new()
+    out.put("role", text_value(role))
+    out.put("content", text_value(content))
+    out.finish()
+}
+
+priv fn finished_content(result: std.json.Value) -> Option<str> {
+    let choices = items_at(result, "choices")
+    if choices.is_empty() || !is_text_at(choices[0], "finish_reason", "stop") { return .None }
+    text_at(member(choices[0], "message"), "content")
+}
+
+pub fn reported_token_usage(result: std.json.Value) -> std.json.Value {
+    let usage = member(result, "usage")
+    let input = exact_count(member(usage, "prompt_tokens"))
+    let output = exact_count(member(usage, "completion_tokens"))
+    let total = exact_count(member(usage, "total_tokens"))
+    let cached = exact_count(member(member(usage, "prompt_tokens_details"), "cached_tokens"))
+    let reported = input.is_some() || output.is_some() || total.is_some() || cached.is_some()
+    let out = Record.new()
+    out.put("source", text_value(if reported { "provider_reported" } else { "unavailable" }))
+    out.put("input_tokens", optional_number(input))
+    out.put("output_tokens", optional_number(output))
+    out.put("total_tokens", optional_number(total))
+    out.put("cache_read_tokens", optional_number(cached))
+    out.put("cache_write_tokens", .Null)
+    out.put("reasoning_tokens", .Null)
+    out.finish()
+}
+
+priv fn optional_number(value: Option<u64>) -> std.json.Value { if value is .Some(found) { count_value(found) } else { .Null } }

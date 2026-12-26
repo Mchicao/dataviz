@@ -48,6 +48,7 @@ function createWorld() {
   let apiOverride: ((call: ApiCall) => Response | undefined) | undefined;
   const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
+    request.signal.throwIfAborted();
     const url = new URL(request.url);
     if (url.href === `${AUTHORITY}/.well-known/openid-configuration`) {
       return json({ issuer: AUTHORITY, authorization_endpoint: `${AUTHORITY}/auth`, token_endpoint: TOKEN_ENDPOINT, revocation_endpoint: REVOKE, end_session_endpoint: END_SESSION, jwks_uri: `${AUTHORITY}/jwks` });
@@ -97,8 +98,8 @@ function createWorld() {
     codes.set(code, { challenge: url.searchParams.get('code_challenge') ?? '', nonce: url.searchParams.get('nonce') });
     return `${app}${callbackPath}?code=${code}&state=${url.searchParams.get('state')}`;
   };
-  const grantAccess = (projectId: string, permissions: string[]) => {
-    projectAccess.set(projectId, async () => json({ schema_version: '1.0', project_id: projectId, principal: PRINCIPAL, permissions }));
+  const grantAccess = (projectId: string, permissions: string[], projectName?: string) => {
+    projectAccess.set(projectId, async () => json({ schema_version: '1.0', project_id: projectId, project_name: projectName, principal: PRINCIPAL, permissions }));
   };
   return { transport, navigator, navigated, approve, grantAccess, projectAccess, api, access, refresh, tokenGrants, revoked,
     override: (value: typeof apiOverride) => { apiOverride = value; } };
@@ -220,6 +221,31 @@ describe('SaaS shell', () => {
     expect(`${location.pathname}${location.search}`).toBe('/app?tab=recent');
   });
 
+  describe.each([
+    { route: '/app/projects/pA', permissions: ['author'], name: () => seen.authoring.at(-1)?.projectName },
+    { route: '/app/view?version=v2&project=pA', permissions: ['consume'], name: () => seen.viewer.at(-1)?.reportName },
+  ])('project name on $route', ({ route, permissions, name }) => {
+    it.each([
+      { projectName: 'Name from access', pages: 0, requests: 1 },
+      { projectName: undefined, pages: 1, requests: 3 },
+      { projectName: undefined, pages: 20, requests: 22 },
+    ])('resolves the name in $requests request(s) with $pages catalog page(s)', async ({ projectName, pages, requests }) => {
+      world.grantAccess('pA', permissions, projectName);
+      let page = 0;
+      world.override(({ path }) => {
+        if (path.startsWith('/api/workspaces/w1/projects') && ++page < pages) {
+          return json({ workspace_id: 'w1', next_cursor: String(page), items: [] });
+        }
+      });
+      await signInFrom(route);
+      await waitFor(() => expect(name()).toBe(projectName ?? 'Project A'));
+      const access = world.api.filter(({ path }) => path === '/api/projects/pA/access');
+      const catalog = world.api.filter(({ path }) => path.startsWith('/api/workspaces'));
+      expect(access).toHaveLength(1);
+      expect(catalog).toHaveLength(requests - 1);
+    });
+  });
+
   it('navigates catalog, editor, review and viewer in-app with permissions from /access only', async () => {
     world.grantAccess('pA', ['consume', 'author', 'request_publish']);
     world.grantAccess('pB', ['consume']);
@@ -234,8 +260,10 @@ describe('SaaS shell', () => {
     const editor = seen.authoring.at(-1);
     expect(editor?.permissions).toEqual(['consume', 'author', 'request_publish']);
     expect(editor?.remote).toEqual({ endpoint: location.origin, projectId: 'pA', fetchImpl: controller.fetch,
-      getAccessToken: expect.any(Function), sessionEpoch: controller.getSnapshot().epoch,
+      viewerHref: expect.any(Function), getAccessToken: expect.any(Function), sessionEpoch: controller.getSnapshot().epoch,
       principal: { id: PRINCIPAL.id, tenantId: PRINCIPAL.tenant_id, organizationId: PRINCIPAL.organization_id } });
+
+    expect((editor!.remote as { viewerHref: (id: string) => string }).viewerHref('v 1')).toBe('/app/view?version=v%201&project=pA');
 
     fireEvent.click(link('Publication review'));
     await screen.findByText('publication panel');
@@ -248,11 +276,24 @@ describe('SaaS shell', () => {
 
     act(() => { history.pushState(null, '', '/app/view?version=v2&endpoint=https://evil.example/runtime'); window.dispatchEvent(new PopStateEvent('popstate')); });
     await screen.findByText('viewer');
-    expect(seen.viewer.at(-1)).toEqual({ endpoint: `${location.origin}/api/versions/v2/runtime`, fetchImpl: controller.fetch, persistBookmarks: false, remoteBookmarks: true });
+    expect(seen.viewer.at(-1)).toEqual({ endpoint: `${location.origin}/api/versions/v2/runtime`, fetchImpl: controller.fetch, locale: 'en', persistBookmarks: false, remoteBookmarks: true });
 
     expect((window as unknown as { marker?: number }).marker).toBe(1);
     expect(world.tokenGrants).toEqual(['authorization_code']);
     expect(world.api.every((call) => call.authorization === `Bearer ${world.access[0]}`)).toBe(true);
+  });
+
+  it('ignores a late access failure for a different project on the same viewer version', async () => {
+    let release: () => void = () => {};
+    world.projectAccess.set('pA', () => new Promise((resolve) => { release = () => resolve(json({}, 503)); }));
+    world.projectAccess.set('pB', async () => json({ schema_version: '1.0', project_id: 'pB', project_name: 'Project B', principal: PRINCIPAL, permissions: [] }));
+    await signInFrom('/app/view?version=v2&project=pA');
+    await waitFor(() => expect(world.api.some((call) => call.path === '/api/projects/pA/access')).toBe(true));
+    act(() => { history.pushState(null, '', '/app/view?version=v2&project=pB'); window.dispatchEvent(new PopStateEvent('popstate')); });
+    await waitFor(() => expect(seen.viewer.at(-1)?.reportName).toBe('Project B'));
+    release();
+    await flush();
+    expect(seen.viewer.at(-1)?.reportName).toBe('Project B');
   });
 
   it('never renders a previous project after a quick switch', async () => {

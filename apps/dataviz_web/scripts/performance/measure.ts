@@ -5,8 +5,8 @@ import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 const records: Record<string, unknown>[] = [];
-export const WARMUP = 5;
-export const REPEATS = 30;
+const WARMUP = 5;
+const REPEATS = 30;
 
 export function measure(name: string, workload: Record<string, unknown>, action: () => void, budgetMs = 100) {
   for (let i = 0; i < WARMUP; i++) { action(); }

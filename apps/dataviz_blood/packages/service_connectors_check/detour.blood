@@ -1,0 +1,127 @@
+namespace dv.service_connectors_check
+
+priv struct StageState {
+    port: u16
+    addresses: Vec<str>
+    root: Vec<u8>
+    dialed: Vec<str>
+}
+
+priv shareable service Stage {
+    fn prepare(port: u16, addresses: Vec<str>, root: Vec<u8>);
+    fn port() -> u16;
+    fn addresses() -> Vec<str>;
+    fn root() -> Vec<u8>;
+    fn dialed() -> Vec<str>;
+    fn note(address: str);
+}
+
+priv layer StageMemory: Stage {
+    let state: std.sync.Shared<std.sync.Mutex<StageState>> =
+        std.sync.Shared.new_mutex<StageState>(StageState { port: 0, addresses: [], root: [], dialed: [] })
+
+    fn prepare(port: u16, addresses: Vec<str>, root: Vec<u8>) {
+        std.sync.Shared.with_mutex<StageState, ()>(state, |mut held: StageState| {
+            held.port = port
+            held.addresses = addresses.clone()
+            held.root = root.clone()
+            held.dialed = []
+        })
+    }
+    fn port() -> u16 { std.sync.Shared.with_mutex<StageState, u16>(state, |mut held: StageState| -> u16 { held.port }) }
+    fn addresses() -> Vec<str> {
+        std.sync.Shared.with_mutex<StageState, Vec<str>>(state, |mut held: StageState| -> Vec<str> { held.addresses.clone() })
+    }
+    fn root() -> Vec<u8> {
+        std.sync.Shared.with_mutex<StageState, Vec<u8>>(state, |mut held: StageState| -> Vec<u8> { held.root.clone() })
+    }
+    fn dialed() -> Vec<str> {
+        std.sync.Shared.with_mutex<StageState, Vec<str>>(state, |mut held: StageState| -> Vec<str> { held.dialed.clone() })
+    }
+    fn note(address: str) {
+        std.sync.Shared.with_mutex<StageState, ()>(state, |mut held: StageState| { held.dialed.push(address.clone()) })
+    }
+}
+
+priv layer StageRoots: std.sys.TlsRoots needs { Stage } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { std.sys.RootSource.Der { certs: [Stage.root()] } }
+}
+
+priv layer StageDns: dv.service_connectors.DnsResolver needs { Stage } {
+    fn resolve(host: str, port: u16) -> Vec<std.sys.IpAddr> fails { dv.service_connectors.LookupFailed } {
+        let out: Vec<std.sys.IpAddr> = []
+        for text in Stage.addresses() {
+            let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse_bytes(text)
+            out.push(parsed ?? fail dv.service_connectors.LookupFailed { host: "$host:$port" })
+        }
+        out
+    }
+}
+
+priv shareable service Wire {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError };
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError };
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError };
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError };
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError };
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError };
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError };
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError };
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError };
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError };
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError };
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError };
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError };
+}
+
+priv layer HostWire: Wire needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { std.sys.Net.connect(addr, timeout)? }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { std.sys.Net.connect_start(addr)? }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { std.sys.Net.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { std.sys.Net.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Net.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Net.send_vectored2(fd, a, b)? }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Net.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.shutdown_write(fd)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Net.close(move fd)? }
+}
+
+priv fn unused() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "unused by the check") }
+
+priv layer DetourNet: std.sys.Net needs { Wire, Stage } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { Wire.listen(addr, options)? }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { Wire.accept(listener)? }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { Wire.accept_nonblocking(listener)? }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        Stage.note(addr.text())
+        Wire.connect(std.sys.SocketAddr.localhost(Stage.port()), timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        Stage.note(addr.text())
+        Wire.connect_start(std.sys.SocketAddr.localhost(Stage.port()))?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } { Wire.connect_finish(fd)? }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } { Wire.set_nonblocking(fd, on)? }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } { Wire.local_port(fd)? }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { Wire.send(fd, bytes)? }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { Wire.send_from(fd, tx, from)? }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } { Wire.send_vectored2(fd, a, b)? }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { Wire.recv_upto(fd, mut into, max_bytes)? }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { Wire.readable(fd)? }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } { Wire.shutdown_write(fd)? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { Wire.close(move fd)? }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
+}

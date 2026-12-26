@@ -1,0 +1,344 @@
+namespace dv.dataviz_mcp
+
+pub fn inconsistent_version() -> ToolFailure { failure("MCP_INTERNAL_ERROR", "Inconsistent dashboard version.") }
+
+priv fn read_version(token: str, project: str, id: str) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let envelope = get_json(token, ["api", "projects", project.clone(), "authoring", "versions", id.clone()])?
+    let version = member(envelope, "version")
+    if !is_text(envelope, "project_id", project) || !is_text(version, "id", id) || text_member(version, "checksum").is_none() {
+        fail inconsistent_version()
+    }
+    for section in ["semantic", "presentation", "interaction"] {
+        if !member(version, section).is_object() { fail inconsistent_version() }
+    }
+    version
+}
+
+priv fn changed_keys(left: std.json.Value, right: std.json.Value) -> Vec<str> {
+    let found = std.BTreeMap.new<str, bool>()
+    for side in [left.clone(), right.clone()] {
+        for key in keys_of(side) {
+            if has(left, key) != has(right, key) || !same_json(member(left, key), member(right, key)) {
+                found.insert(key.clone(), true)
+            }
+        }
+    }
+    let entries = found.entries_cloned()
+    [entry.0.clone() for entry in entries]
+}
+
+pub fn compare_versions(left: std.json.Value, right: std.json.Value) -> std.json.Value {
+    let changes = Record.new()
+    for section in ["semantic", "presentation", "interaction"] {
+        let before = member(left, section)
+        let after = member(right, section)
+        if same_json(before, after) { continue }
+        let keys = changed_keys(before, after)
+        let entry = Record.new()
+        entry.put("count", number(keys.len()))
+        entry.put("fields", texts([keys[i].clone() for i in 0..std.num.min<u64>(keys.len(), 20)]))
+        changes.put(section, entry.finish())
+    }
+    let out = Record.new()
+    out.put("version_id", member(left, "id"))
+    out.put("other_version_id", member(right, "id"))
+    out.put("changes", changes.finish())
+    out.finish()
+}
+
+priv fn skip_chars(content: str, count: u64) -> str {
+    let seen: u64 = 0
+    for (at, _) in content.char_indices() {
+        if seen == count { return content[at..].clone() }
+        seen += 1
+    }
+    ""
+}
+
+pub fn export_version(data: std.json.Value, args: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let source = match text_member(args, "section") {
+        .Some(section) => member(data, section),
+        .None => data.clone(),
+    }
+    let encoded = source.encode()
+    let start = u64_member(args, "offset") ?? 0
+    let limit = u64_member(args, "limit") ?? 2048
+    let total = std.text.char_count(encoded)
+    if start >= total { fail invalid_argument("Offset exceeds the JSON export.") }
+    let chunk = take_chars(skip_chars(encoded, start), limit)
+    let end = start + std.text.char_count(chunk)
+    let digest = std.crypto.sha256(std.bytes.of_str(encoded))
+    let out = Record.new()
+    out.put("version_id", member(data, "id"))
+    out.put("media_type", text("application/json"))
+    out.put("sha256", text(std.text.to_hex(std.slice.to_vec(digest[..]))))
+    out.put("offset", number(start))
+    out.put("text", text(chunk))
+    out.put("total_chars", number(total))
+    out.put("next_offset", if end < total { number(end) } else { .Null })
+    out.finish()
+}
+
+priv fn is_supported_file(kind: str, suffix: str) -> bool {
+    match kind {
+        "tableau" => suffix == "twb" || suffix == "twbx",
+        "power_bi" => suffix == "pbix" || suffix == "pbit" || suffix == "zip",
+        _ => false,
+    }
+}
+
+priv fn is_hex_digest(value: str) -> bool { is_sha256(std.text.ascii_lower_str(value)) }
+
+pub fn validate_upload(args: std.json.Value) fails { ToolFailure } {
+    let problem = invalid_argument("Expected a project upload and a supported Tableau or Power BI filename.")
+    let key = task_field(args, "source_key")?
+    let parts = std.text.split(key, "/")
+    let file = std.text.ascii_lower_str(task_field(args, "source_name")?)
+    let split: Option<(str, str)> = cut_last(file, ".")
+    let kind = task_field(args, "source_kind")?
+    let .Some((_, suffix)) = split else { fail problem }
+    if !is_supported_file(kind, suffix) || file.contains("/") || file.contains("\\") || file.len() > 255 { fail problem }
+    if key.len() > 512 || trimmed(key) != key || key.contains("\\") { fail problem }
+    if parts.len() != 4 && parts.len() != 5 { fail problem }
+    if parts.len() == 5 && !is_hex_digest(parts[3]) { fail problem }
+    if parts[1] != "uploads" || parts[2] != task_field(args, "project_id")? { fail problem }
+    for part in parts {
+        let _ = validate_path_id(part, "upload component") catch { _ => fail problem }
+    }
+}
+
+priv fn validate_import_result(token: str, project: str, job_id: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let job = get_json(token, ["api", "jobs", job_id.clone()])?
+    let kind = text_member(job, "job_type") ?? ""
+    if !is_text(job, "id", job_id) || !is_text(job, "project_id", project)
+        || kind != "TABLEAU_IMPORT" && kind != "POWER_BI_IMPORT" {
+        fail failure("MCP_RESOURCE_UNAVAILABLE", "Import job unavailable for this project.")
+    }
+    if !is_text(job, "status", "COMPLETED") {
+        fail failure("MCP_STATE_CONFLICT", "Import has not completed successfully. Check status first.")
+    }
+    let .Some(id) = text_member(job, "version_id") else { fail inconsistent_version() }
+    if validate_path_id(id, "version_id")? != id { fail inconsistent_version() }
+    let data = read_version(token, project, id)?
+    let pages = member(member(data, "presentation"), "pages")
+    let entities = member(member(data, "semantic"), "entities")
+    if !pages.is_array() || !entities.is_array() { fail inconsistent_version() }
+    let out = Record.new()
+    out.put("job_id", text(job_id))
+    out.put("project_id", text(project))
+    out.put("version_id", text(id))
+    out.put("checksum", member(data, "checksum"))
+    out.put("page_count", number(pages.len()))
+    out.put("entity_count", number(entities.len()))
+    out.put("canonical_version_readable", flag(true))
+    out.put("visual_fidelity_checked", flag(false))
+    out.put("numerical_fidelity_checked", flag(false))
+    out.finish()
+}
+
+priv fn inspect_profile(token: str, project: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let id = task_field(args, "profile_id")?
+    let state = get_json(token, ["api", "projects", project.clone(), "tabular-sources"])?
+    let profile: std.json.Value = .Null
+    for candidate in items_of(member(state, "postgres_profiles")) {
+        if profile is .Null && is_text(candidate, "id", id) { profile = candidate.clone() }
+    }
+    if profile is .Null { fail failure("MCP_RESOURCE_UNAVAILABLE", "Source profile unavailable.") }
+    let schema = member(profile, "schema")
+    if !schema.is_array() { fail failure("MCP_INTERNAL_ERROR", "Invalid source schema.") }
+    let fields = items_of(schema)
+    let range = page_range(args, 10)
+    range.offset = std.num.min<u64>(range.offset, fields.len())
+    let shown = page_slice(fields, range)
+    let end = range.offset + shown.len()
+    let out = Record.new()
+    out.put("profile_id", text(id))
+    out.put("source_id", member(profile, "source_id"))
+    out.put("name", member(profile, "name"))
+    out.put("base_version", member(state, "base_version"))
+    out.put("base_checksum", member(state, "base_checksum"))
+    out.put("schema", list(shown))
+    out.put("field_count", number(fields.len()))
+    out.put("next_offset", if end < fields.len() { number(end) } else { .Null })
+    out.finish()
+}
+
+priv fn scope_path(args: std.json.Value) -> Vec<str> fails { ToolFailure } {
+    let path: Vec<str> = ["api", "workspaces", task_field(args, "workspace_id")?]
+    if has(args, "project_id") {
+        path.push("projects")
+        path.push(task_field(args, "project_id")?)
+    }
+    path
+}
+
+priv fn change_members(token: str, op: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let path = scope_path(args)?
+    if op == "revoke_invitation" {
+        path.push("invitations")
+        path.push(task_field(args, "invitation_id")?)
+        path.push("revoke")
+        return post_empty(token, path)?
+    }
+    let current = task_field(args, "current_access")?
+    let body = Record.new()
+    body.put("principal_id", text(task_field(args, "member_id")?))
+    body.put("expected_role", if current == "none" { .Null } else { text(current) })
+    path.push("members")
+    if op == "remove_member" {
+        if current == "none" { fail invalid_argument("Someone without access cannot be removed.") }
+        path.push("remove")
+    } else {
+        body.put("role", text(task_field(args, "access_level")?))
+        path.push("role")
+    }
+    post_json(token, path, body.finish())?
+}
+
+priv fn list_people(token: str, op: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let path = scope_path(args)?
+    path.push(if op == "list_members" { "members" } else { "invitations" })
+    let limit = whole_i64(member(args, "limit")) ?? 10
+    let query: Vec<(str, str)> = [("limit", "$limit")]
+    if page_cursor(args)? is .Some(cursor) { query.push(("cursor", cursor)) }
+    get_query(token, path, query)?
+}
+
+priv fn request_publication(token: str, op: str, project: str, body: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let route = if op == "request_publication" { "publication-requests" } else { "publication-rollback-requests" }
+    let candidate = post_json(token, ["api", "projects", project.clone(), route], body)?
+    with_member(
+        candidate_view(candidate)?,
+        "next",
+        text("Not published yet. A different person with publish rights approves and activates it in the web app. No tool can approve it."),
+    )
+}
+
+priv fn knowledge_schedules(token: str, op: str, project: str, args: std.json.Value, body: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let path: Vec<str> = ["api", "projects", project.clone(), "refresh-schedules"]
+    if op == "save_knowledge_schedule" { return post_json(token, path, body)? }
+    if op == "get_knowledge_schedule" {
+        path.push(task_field(args, "schedule_id")?)
+        return get_json(token, path)?
+    }
+    let records = records_of(get_raw(token, path)?, "schedules")?
+    let range = page_range(args, 10)
+    checked(page_record("schedules", page_slice(records, range), records.len(), range.offset).finish(), token)?
+}
+
+priv fn upload_source(token: str, project: str, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let .Some(data) = decode_base64(task_field(args, "content_base64")?) else {
+        fail invalid_argument("Invalid content_base64.")
+    }
+    upload(token, ["api", "projects", project.clone(), "uploads"], task_field(args, "source_name")?, data)?
+}
+
+priv fn with_curl(link: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let .Some(url) = text_member(link, "upload_url") else { fail failure("MCP_INTERNAL_ERROR", "Invalid upload link.") }
+    let .Some(secret) = text_member(link, "token") else { fail failure("MCP_INTERNAL_ERROR", "Invalid upload link.") }
+    let command = "curl -sS -X POST -T \"FILE_PATH\" -H \"X-Upload-Link: $secret\" \"$url\""
+    with_member(
+        with_member(link, "curl", text(command)),
+        "next",
+        text("Run curl with the path of the file, or give browser_url to a person. Then call submit with the source_key, source_name and source_kind that curl prints. After a browser upload, read them with link_status."),
+    )
+}
+
+priv fn change_schedule(token: str, op: str, project: str, args: std.json.Value, move body: Record) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let path: Vec<str> = ["api", "projects", project.clone(), "dataset-refresh-schedules"]
+    if op == "cancel_schedule" {
+        path.push(task_field(args, "schedule_id")?)
+        path.push("cancel")
+        let _ = body.swap_remove("schedule_id")
+    }
+    post_json(token, path, body.finish())?
+}
+
+priv fn request_key(key: std.json.Value) -> str fails { ToolFailure } {
+    let .Str { value: content } = key else { fail invalid_argument("Missing request key.") }
+    content.clone()
+}
+
+priv fn run_project_task(token: str, op: str, args: std.json.Value, move body: Record, key: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let project = task_field(args, "project_id")?
+    let _ = body.swap_remove("project_id")
+    match op {
+        "request_publication" | "request_publication_rollback" => request_publication(token, op, project, body.finish())?,
+        "list_publication_requests" => {
+            let value = get_raw(token, ["api", "projects", project, "publication-requests"])?
+            checked(open_requests(value)?, token)?
+        }
+        "list_authoring_proposals" => {
+            let value = get_raw(token, ["api", "projects", project, "agent", "proposals"])?
+            checked(proposals_view(value)?, token)?
+        }
+        "list_connections" | "get_connection" => list_connections(token, project, text_member(args, "source_id"), args)?,
+        "list_knowledge_schedules" | "get_knowledge_schedule" | "save_knowledge_schedule" =>
+            knowledge_schedules(token, op, project, args, body.finish())?,
+        "validate_import_result" => validate_import_result(token, project, task_field(args, "job_id")?)?,
+        "list_migrated" => list_migrated(token, project, args)?,
+        "test_migrated" => test_migrated(token, project, body.finish())?,
+        "load_migrated" => load_migrated(token, project, body.finish(), request_key(key)?)?,
+        "inspect_postgres" => inspect_profile(token, project, args)?,
+        "export_json" => export_version(read_version(token, project, task_field(args, "version_id")?)?, args)?,
+        "compare_versions" => {
+            let data = read_version(token, project, task_field(args, "version_id")?)?
+            compare_versions(data, read_version(token, project, task_field(args, "other_version_id")?)?)
+        }
+        "upload_source" => upload_source(token, project, args)?,
+        "create_upload_link" => with_curl(post_json(token, ["api", "projects", project, "upload-links"], body.finish())?)?,
+        "upload_link_status" => get_json(token, ["api", "projects", project, "upload-links", task_field(args, "link_id")?])?,
+        "validate_import" => {
+            validate_upload(args)?
+            literal(r#"{"reference_shape_valid":true,"file_contents_checked":false,"authorization_checked":false}"#)
+        }
+        "submit_import" => {
+            validate_upload(args)?
+            let _ = body.swap_remove("version_id")
+            let path: Vec<str> = ["api", "projects", project, "versions", task_field(args, "version_id")?, "jobs"]
+            submit(token, path, body.finish(), request_key(key)?)?
+        }
+        "import_postgres" | "refresh_postgres" => {
+            body.put("mode", text(if op == "refresh_postgres" { "refresh" } else { "import" }))
+            let path: Vec<str> = ["api", "projects", project, "tabular-sources", "postgres"]
+            submit(token, path, body.finish(), request_key(key)?)?
+        }
+        "save_schedule" | "cancel_schedule" => change_schedule(token, op, project, args, move body)?,
+        "create_document" | "update_document" =>
+            post_json(token, ["api", "projects", project, "knowledge", "private-documents"], body.finish())?,
+        "revoke_knowledge_source" =>
+            post_empty(token, ["api", "projects", project, "knowledge", "sources", task_field(args, "source_id")?, "revoke"])?,
+        _ => fail invalid_argument("Unknown operation."),
+    }
+}
+
+pub fn run_task(token: str, op: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    if op == "list_model_tables" { return list_model_tables(token, task_field(args, "project_id")?, args)? }
+    if op.starts_with("csv_") { return run_preparation(token, op[4..].clone(), args)? }
+    let body = Record.from_value(args)
+    let key = body.swap_remove("idempotency_key")
+    let _ = body.swap_remove("workspace_id")
+    match op {
+        "create_project" => {
+            let path: Vec<str> = ["api", "workspaces", task_field(args, "workspace_id")?, "projects"]
+            submit(token, path, body.finish(), request_key(key)?)?
+        }
+        "cancel_job" => post_empty(token, ["api", "jobs", task_field(args, "job_id")?, "cancel"])?,
+        "review_publication" => review_candidate(token, task_field(args, "candidate_id")?)?,
+        "list_members" | "list_invitations" => list_people(token, op, args)?,
+        "set_member_access" | "remove_member" | "revoke_invitation" => change_members(token, op, args)?,
+        _ => run_project_task(token, op, args, move body, key)?,
+    }
+}
+
+priv fn decode_base64(encoded: str) -> Option<Vec<u8>> {
+    (try std.enc.base64_decode_vec_with(encoded, .Standard, .Strict)).ok()
+}

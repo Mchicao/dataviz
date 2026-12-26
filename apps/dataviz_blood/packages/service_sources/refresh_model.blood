@@ -1,0 +1,282 @@
+namespace dv.service_sources
+
+pub const MIN_INTERVAL_SECONDS: i64 = 60
+pub const MAX_INTERVAL_SECONDS: i64 = 604800
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 3
+pub const MAX_RUN_ATTEMPTS: i64 = 5
+pub const DEFAULT_LEASE_SECONDS: i64 = 600
+pub const BASE_BACKOFF_SECONDS: i64 = 30
+pub const MAX_BACKOFF_SECONDS: i64 = 900
+pub const HEARTBEAT_RENEW_THRESHOLD: f64 = 0.5
+priv const SECOND_NS: i64 = 1000000000
+
+pub fn is_non_retryable(code: str) -> bool {
+    match code {
+        "ACCESS_DENIED" | "REFRESH_IDENTITY_REVOKED" | "TABULAR_REFRESH_PROFILE_CHANGED" | "TABULAR_REFRESH_SCHEDULE_CHANGED"
+            | "TABULAR_REFRESH_CANCELLED" | "TABULAR_REFRESH_NO_PROJECT_HEAD" | "TABULAR_REFRESH_SOURCE_INVALID" => true,
+        _ => false,
+    }
+}
+
+priv fn seconds_after(moment: dv.service_core.Moment, seconds: i64) -> dv.service_core.Moment {
+    let shift = std.i64.saturating_mul(seconds, SECOND_NS)
+    dv.service_core.Moment { at: std.time.Timestamp { ns: std.i64.saturating_add(moment.at.ns, shift) } }
+}
+
+priv fn nanos_between(later: dv.service_core.Moment, earlier: dv.service_core.Moment) -> i64 { std.i64.saturating_sub(later.at.ns, earlier.at.ns) }
+
+pub fn backoff_seconds(attempt: i64) -> i64 fails { dv.service_core.ServiceError } {
+    if attempt < 1 { fail refused("attempt must be >= 1") }
+    let factor: i64 = 1
+    for _ in 0..std.num.min<i64>(attempt - 1, 5) { factor *= 2 }
+    std.num.min<i64>(BASE_BACKOFF_SECONDS * factor, MAX_BACKOFF_SECONDS)
+}
+
+@derive(Copy, Eq)
+pub enum MissedRunPolicy {
+    Coalesce
+    Skip
+}
+
+pub fn MissedRunPolicy.text(policy: MissedRunPolicy) -> str {
+    match policy {
+        .Coalesce => "coalesce",
+        .Skip => "skip",
+    }
+}
+
+pub fn MissedRunPolicy.parse(value: str) -> Option<MissedRunPolicy> {
+    match value {
+        "coalesce" => .Some(.Coalesce),
+        "skip" => .Some(.Skip),
+        _ => .None,
+    }
+}
+
+impl sql.FromVal for MissedRunPolicy {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        MissedRunPolicy.parse(v.as_str() ?? "") ?? fail sql.Error.Decode
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TabularRefreshRunStatus {
+    Pending
+    Running
+    Succeeded
+    Failed
+    Cancelled
+    Skipped
+}
+
+pub fn TabularRefreshRunStatus.text(status: TabularRefreshRunStatus) -> str {
+    match status {
+        .Pending => "pending",
+        .Running => "running",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .Skipped => "skipped",
+    }
+}
+
+pub fn TabularRefreshRunStatus.parse(value: str) -> Option<TabularRefreshRunStatus> {
+    match value {
+        "pending" => .Some(.Pending),
+        "running" => .Some(.Running),
+        "succeeded" => .Some(.Succeeded),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        "skipped" => .Some(.Skipped),
+        _ => .None,
+    }
+}
+
+impl sql.FromVal for TabularRefreshRunStatus {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        TabularRefreshRunStatus.parse(v.as_str() ?? "") ?? fail sql.Error.Decode
+    }
+}
+
+@derive(Copy, Eq)
+pub enum InsertRunOutcome {
+    Inserted
+    Exists
+    Coalesced
+}
+
+@derive(sql.Row)
+pub struct TabularRefreshSchedule {
+    pub tenant_id: str
+    pub id: str
+    pub project_id: str
+    pub profile_id: str
+    pub expected_source_id: str
+    pub principal_id: str
+    pub generation: str
+    pub interval_seconds: i64
+    pub missed_run_policy: MissedRunPolicy
+    pub max_attempts: i64
+    pub next_due_at: dv.service_core.Moment
+    pub enabled: bool
+    pub last_success_at: Option<dv.service_core.Moment>
+    pub last_success_run_id: Option<str>
+    pub last_success_version_id: Option<str>
+    pub last_success_rows: Option<i64>
+    pub last_failure_at: Option<dv.service_core.Moment>
+    pub last_failure_code: Option<str>
+    pub last_failure_message: Option<str>
+    pub created_at: dv.service_core.Moment
+}
+
+pub fn TabularRefreshSchedule.validate(schedule: TabularRefreshSchedule) fails { dv.service_core.ServiceError } {
+    if schedule.profile_id.is_empty() || schedule.profile_id.len() > 128 { fail refused("Invalid profile_id.") }
+    if !is_pgsrc_id(schedule.expected_source_id) { fail refused("Invalid expected_source_id.") }
+    if schedule.principal_id.is_empty() || schedule.principal_id.len() > 200 { fail refused("Invalid principal_id.") }
+    if schedule.generation.is_empty() || schedule.generation.len() > 64 { fail refused("Invalid generation.") }
+    if schedule.interval_seconds < MIN_INTERVAL_SECONDS || schedule.interval_seconds > MAX_INTERVAL_SECONDS { fail refused("interval_seconds out of bounds.") }
+    if schedule.max_attempts < 1 || schedule.max_attempts > MAX_RUN_ATTEMPTS { fail refused("max_attempts out of bounds.") }
+}
+
+priv fn zulu_value(moment: dv.service_core.Moment) -> std.json.Value { text_value(dv.service_core.zuluformat(moment.at)) }
+
+priv fn optional_zulu(moment: Option<dv.service_core.Moment>) -> std.json.Value {
+    let .Some(found) = moment else { return .Null }
+    zulu_value(found)
+}
+
+priv fn optional_count(value: Option<i64>) -> std.json.Value {
+    let .Some(found) = value else { return .Null }
+    std.json.Value.from_i64(found)
+}
+
+pub fn TabularRefreshSchedule.to_json_value(schedule: TabularRefreshSchedule) -> std.json.Value {
+    let out = std.json.object()
+    out.push("tenant_id", text_value(schedule.tenant_id))
+    out.push("id", text_value(schedule.id))
+    out.push("project_id", text_value(schedule.project_id))
+    out.push("profile_id", text_value(schedule.profile_id))
+    out.push("expected_source_id", text_value(schedule.expected_source_id))
+    out.push("principal_id", text_value(schedule.principal_id))
+    out.push("generation", text_value(schedule.generation))
+    out.push("interval_seconds", std.json.Value.from_i64(schedule.interval_seconds))
+    out.push("missed_run_policy", text_value(schedule.missed_run_policy.text()))
+    out.push("max_attempts", std.json.Value.from_i64(schedule.max_attempts))
+    out.push("next_due_at", zulu_value(schedule.next_due_at))
+    out.push("enabled", .Bool { value: schedule.enabled })
+    out.push("last_success_at", optional_zulu(schedule.last_success_at))
+    out.push("last_success_run_id", optional_value(schedule.last_success_run_id))
+    out.push("last_success_version_id", optional_value(schedule.last_success_version_id))
+    out.push("last_success_rows", optional_count(schedule.last_success_rows))
+    out.push("last_failure_at", optional_zulu(schedule.last_failure_at))
+    out.push("last_failure_code", optional_value(schedule.last_failure_code))
+    out.push("last_failure_message", optional_value(schedule.last_failure_message))
+    out.push("created_at", zulu_value(schedule.created_at))
+    out.finish()
+}
+
+@derive(sql.Row)
+pub struct TabularRefreshRun {
+    pub tenant_id: str
+    pub id: str
+    pub schedule_id: str
+    pub project_id: str
+    pub profile_id: str
+    pub generation: str
+    pub scheduled_for: dv.service_core.Moment
+    pub status: TabularRefreshRunStatus
+    pub attempt: i64
+    pub max_attempts: i64
+    pub next_attempt_at: dv.service_core.Moment
+    pub cancel_requested: bool
+    pub draft_version_id: Option<str>
+    pub source_rows: Option<i64>
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+    pub created_at: dv.service_core.Moment
+    pub started_at: Option<dv.service_core.Moment>
+    pub finished_at: Option<dv.service_core.Moment>
+}
+
+pub fn TabularRefreshRun.to_json_value(run: TabularRefreshRun) -> std.json.Value {
+    let out = std.json.object()
+    out.push("tenant_id", text_value(run.tenant_id))
+    out.push("id", text_value(run.id))
+    out.push("schedule_id", text_value(run.schedule_id))
+    out.push("project_id", text_value(run.project_id))
+    out.push("profile_id", text_value(run.profile_id))
+    out.push("generation", text_value(run.generation))
+    out.push("scheduled_for", zulu_value(run.scheduled_for))
+    out.push("status", text_value(run.status.text()))
+    out.push("attempt", std.json.Value.from_i64(run.attempt))
+    out.push("max_attempts", std.json.Value.from_i64(run.max_attempts))
+    out.push("next_attempt_at", zulu_value(run.next_attempt_at))
+    out.push("cancel_requested", .Bool { value: run.cancel_requested })
+    out.push("draft_version_id", optional_value(run.draft_version_id))
+    out.push("source_rows", optional_count(run.source_rows))
+    out.push("error_code", optional_value(run.error_code))
+    out.push("error_message", optional_value(run.error_message))
+    out.push("created_at", zulu_value(run.created_at))
+    out.push("started_at", optional_zulu(run.started_at))
+    out.push("finished_at", optional_zulu(run.finished_at))
+    out.finish()
+}
+
+@derive(Copy, Eq)
+pub struct RefreshTickPlan {
+    pub slot: dv.service_core.Moment
+    pub next_due_at: dv.service_core.Moment
+    pub missed_slots: i64
+    pub skip: bool
+}
+
+pub fn refresh_run_id(tenant_id: str, schedule_id: str, scheduled_for: dv.service_core.Moment) -> str {
+    uuid_v5_url("tabular-refresh:$tenant_id:$schedule_id:${dv.service_core.isoformat(scheduled_for.at)}")
+}
+
+pub fn import_idempotency_key(run_id: str) -> str fails { dv.service_core.ServiceError } {
+    let key = "tabular-refresh:$run_id"
+    if key.len() > 255 { fail refused("idempotency key must stay within 255 characters") }
+    key
+}
+
+pub fn lease_valid(status: str, cancel_requested: bool, lease_expires_at: Option<dv.service_core.Moment>, now: dv.service_core.Moment) -> bool {
+    let .Some(expires) = lease_expires_at else { return false }
+    status == "running" && !cancel_requested && expires.at.ns > now.at.ns
+}
+
+pub fn failure_transition(status: str, retryable: bool, attempt: i64, max_attempts: i64) -> str {
+    if status != "running" { return "unchanged" }
+    if retryable && attempt < max_attempts { "pending" } else { "failed" }
+}
+
+pub fn plan_refresh_tick(
+    next_due_at: dv.service_core.Moment, interval_seconds: i64, missed_run_policy: MissedRunPolicy, now: dv.service_core.Moment,
+) -> RefreshTickPlan fails { dv.service_core.ServiceError } {
+    if interval_seconds < MIN_INTERVAL_SECONDS { fail refused("interval_seconds below the minimum") }
+    if next_due_at.at.ns > now.at.ns { fail refused("tick requires timezone-aware timestamps and a due schedule") }
+    let missed = nanos_between(now, next_due_at) / SECOND_NS / interval_seconds + 1
+    let slot = seconds_after(next_due_at, std.i64.saturating_mul(interval_seconds, missed - 1))
+    RefreshTickPlan { slot, next_due_at: seconds_after(slot, interval_seconds), missed_slots: missed, skip: missed >= 2 && missed_run_policy == .Skip }
+}
+
+priv fn authorize_tabular_refresh(principal: dv.service_core.Principal, project_id: str, now: dv.service_core.Moment)
+    needs { Authorizer } fails { dv.service_core.ServiceError } {
+    if principal.expires_at.ns <= now.at.ns || !(principal.has_scope(.Write) || principal.has_scope(.Admin)) {
+        fail access_denied("An unexpired write scope is required.")
+    }
+    let resource = ResourceRef.project(principal.tenant_id, project_id)
+    Authorizer.authorize(principal, .Author, resource)?
+    Authorizer.authorize(principal, .Write, resource)?
+}
+
+priv fn access_denied(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 403, "ACCESS_DENIED") }
+
+priv fn extraction_cancelled() -> dv.service_core.ServiceError { budget_error("Source extraction cancelled.") }
+
+priv fn simple_uuid() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("the system random source failed") }
+    let out = ""
+    for part in id.text().split("-") { out.push(part) }
+    out
+}

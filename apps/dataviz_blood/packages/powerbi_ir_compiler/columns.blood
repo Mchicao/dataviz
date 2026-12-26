@@ -1,0 +1,228 @@
+namespace dv.powerbi_ir_compiler
+
+priv fn data_type_name(token: str) -> str {
+    let name = std.text.ascii_lower_str(dv.pycompat.strip(token))
+    if name == "int64" || name == "int32" { return "integer" }
+    if name == "double" { return "decimal" }
+    if one_of(name, ["string", "integer", "decimal", "boolean", "datetime", "date", "time", "binary", "variant"]) {
+        return name
+    }
+    "unknown"
+}
+
+priv fn declared_type(node: AstNode) -> str { data_type_name(attr_text(node, "tmdl_data_type")) }
+
+priv fn aggregation(token: str) -> Option<str> {
+    if token == "average" || token == "avg" { return .Some("avg") }
+    if token == "distinctcount" { return .Some("count_distinct") }
+    if token == "countrows" || token == "count" { return .Some("count") }
+    if one_of(token, ["sum", "min", "max"]) { return .Some(token.clone()) }
+    .None
+}
+
+priv fn expression_text(node: AstNode) -> str {
+    let raw: std.json.Value = .Null
+    if node.attrs.get_view("expression") is .Some(given) { raw = given.to_owned() }
+    if raw.is_null() && node.origin_tag == "calculated_column" { raw = node.raw_expression.clone() }
+    match raw {
+        .Str { value: text } => text.clone(),
+        .List { items } => {
+            let lines: Vec<str> = []
+            for i in 0..items.len() {
+                let .Some(line) = items.get(i).as_str() else { return "" }
+                lines.push(move line)
+            }
+            std.text.join(lines, "\n")
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn semantics_unavailable() -> Fail { dax_error("calculated_column_semantics_unavailable") }
+
+priv fn numeric_float(value: ExprVal) -> f64 fails { Fail } {
+    let out: f64 = match value {
+        .Int(digits) => std.num.parse_f64(digits) ?? std.f64.NAN,
+        .Float(x) => x,
+        .Null | .Bool(_) | .Str(_) => fail semantics_unavailable(),
+    }
+    if !std.f64.is_finite(out) { fail semantics_unavailable() }
+    out
+}
+
+priv fn big(digits: str) -> std.bigint.BigInt fails { Fail } {
+    std.bigint.BigInt.parse(digits) catch { std.Malformed { .. } => fail semantics_unavailable() }
+}
+
+priv fn validate_folded(op: str, left: ExprVal, right: ExprVal) fails { Fail } {
+    if op == "concat" {
+        if !(left is .Str(a) && right is .Str(b) && a.len() + b.len() <= MAX_SCALAR_BYTES) { fail semantics_unavailable() }
+        return
+    }
+    if left is .Int(a) {
+        if right is .Int(b) {
+            let x = big(a)?
+            let y = big(b)?
+            let folded = if op == "add" { x.add(y) } else if op == "sub" { x.sub(y) } else { x.mul(y) }
+            if folded.to_str().len() > MAX_INT_BYTES { fail semantics_unavailable() }
+            return
+        }
+    }
+    let x = numeric_float(left)?
+    let y = numeric_float(right)?
+    let folded = if op == "add" { x + y } else if op == "sub" { x - y } else { x * y }
+    if !std.f64.is_finite(folded) { fail semantics_unavailable() }
+}
+
+priv fn check_bound(node: Expr, children: Vec<Expr>) fails { Fail } {
+    if node.kind == "conditional" { return }
+    if node.kind == "binary" && children.len() == 2 {
+        if node.op == "eq" && is_blank(children[1]) { return }
+        if one_of(node.op, ["add", "sub", "mul", "concat"]) && children[0].kind == "literal" && children[1].kind == "literal" {
+            validate_folded(node.op, children[0].value, children[1].value)?
+            return
+        }
+    }
+    if node.kind == "unary" && node.op == "neg" && children.len() == 1 && children[0].kind == "literal"
+        && (children[0].value is .Int(_) || children[0].value is .Float(_)) {
+        return
+    }
+    fail semantics_unavailable()
+}
+
+priv fn bind_expression(
+    node: Expr,
+    entity: str,
+    fields: std.BTreeMap<str, str>,
+    tables: Tables,
+    mut work: Work,
+) -> Expr fails { Fail } {
+    tick(mut work)?
+    if node.kind == "field_ref" {
+        let .Some(resolved) = fields.get_cloned(casefold(tables, node.name)?) else {
+            fail dax_error("calculated_column_reference_unavailable")
+        }
+        if !node.entity.is_empty() && node.entity != entity { fail dax_error("calculated_column_reference_unavailable") }
+        return Expr {
+            kind: node.kind.clone(),
+            value: node.value.clone(),
+            data_type: node.data_type.clone(),
+            name: resolved,
+            entity: entity.clone(),
+            op: node.op.clone(),
+            distinct: node.distinct,
+        }
+    }
+    if node.kind == "literal" { return node.clone() }
+    let children: Vec<Expr> = []
+    for child in node.children { children.push(bind_expression(child, entity, fields, tables, mut work)?) }
+    tick(mut work)?
+    check_bound(node, children)?
+    Expr {
+        kind: node.kind.clone(),
+        value: node.value.clone(),
+        data_type: node.data_type.clone(),
+        name: node.name.clone(),
+        entity: node.entity.clone(),
+        op: node.op.clone(),
+        distinct: node.distinct,
+        children,
+    }
+}
+
+priv fn exact_type(name: str) -> str {
+    if one_of(name, ["string", "integer", "decimal", "boolean", "datetime", "date", "time", "binary", "variant"]) {
+        return name.clone()
+    }
+    "unknown"
+}
+
+priv fn expression_type(node: Expr, owner_types: std.BTreeMap<str, str>) -> str {
+    if node.kind == "literal" { return exact_type(node.data_type) }
+    if node.kind == "field_ref" { return owner_types.get_cloned(node.name) ?? "unknown" }
+    if node.kind == "binary" && node.op == "eq" { return "boolean" }
+    if node.kind == "binary" && node.op == "concat" { return "string" }
+    let types = [expression_type(child, owner_types) for child in node.children]
+    if node.kind == "conditional" {
+        for i in 1..std.num.max(types.len(), 1) {
+            if types[i] != "unknown" { return types[i].clone() }
+        }
+        return "unknown"
+    }
+    if node.kind == "binary" { return if types.contains("decimal") { "decimal" } else { "integer" } }
+    if types.is_empty() { "unknown" } else { types[0].clone() }
+}
+
+priv fn column_expression(
+    child: AstNode,
+    lowered: Option<Expr>,
+    entity: str,
+    fields: std.BTreeMap<str, str>,
+    owner_types: std.BTreeMap<str, str>,
+    tables: Tables,
+    mut work: Work,
+) -> Expr fails { Fail } {
+    let .Some(expr) = lowered else { fail dax_error("calculated_column_unrepresentable") }
+    let bound = bind_expression(expr, entity, fields, tables, mut work)?
+    let token = lower(tables, dv.pycompat.strip(attr_py_str(child, "tmdl_data_type")?))?
+    let data_type = declared_type(child)
+    let converts = data_type != "unknown" && data_type != "variant" && expression_type(bound, owner_types) != data_type
+    if !is_blank(bound) && (token == "decimal" || converts) { fail dax_error("calculated_column_type_conversion") }
+    bound
+}
+
+priv fn count_references(
+    node: Expr,
+    name: str,
+    pending: std.BTreeMap<str, u64>,
+    mut dependents: Vec<Vec<u64>>,
+    mut waiting: Vec<u64>,
+    tables: Tables,
+    mut work: Work,
+) fails { Fail } {
+    tick(mut work)?
+    let target = casefold(tables, node.name)?
+    if node.kind == "field_ref" && pending.get_cloned(target) is .Some(slot) {
+        let own = pending.get_cloned(name) ?? 0
+        waiting[own] += 1
+        dependents[slot].push(own)
+    }
+    for child in node.children {
+        count_references(child, name, pending, mut dependents, mut waiting, tables, mut work)?
+    }
+}
+
+priv fn reject_cycles(fields: Vec<FieldOut>, tables: Tables, mut work: Work) fails { Fail } {
+    let slots = std.BTreeMap.new<str, u64>()
+    let sources: Vec<u64> = []
+    for i in 0..fields.len() {
+        if fields[i].expression.is_none() { continue }
+        let name = casefold(tables, fields[i].name)?
+        if slots.get_cloned(name) is .Some(slot) {
+            sources[slot] = i
+        } else {
+            slots.insert(move name, sources.len())
+            sources.push(i)
+        }
+    }
+    let dependents: Vec<Vec<u64>> = [[] for i in 0..sources.len()]
+    let waiting: Vec<u64> = [0 for i in 0..sources.len()]
+    for source in sources {
+        tick(mut work)?
+        let name = casefold(tables, fields[source].name)?
+        if fields[source].expression is .Some(expr) {
+            count_references(expr, name, slots, mut dependents, mut waiting, tables, mut work)?
+        }
+    }
+    let ready: Vec<u64> = [slot for slot in 0..waiting.len() if waiting[slot] == 0]
+    let resolved: u64 = 0
+    while (try ready.pop()).ok() is .Some(slot) {
+        tick(mut work)?
+        resolved += 1
+        for dependent in dependents[slot] {
+            waiting[dependent] -= 1
+            if waiting[dependent] == 0 { ready.push(dependent) }
+        }
+    }
+    if resolved != sources.len() { fail dax_error("calculated_column_cycle") }
+}

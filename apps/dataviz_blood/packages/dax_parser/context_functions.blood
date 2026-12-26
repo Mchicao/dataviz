@@ -1,0 +1,421 @@
+namespace dv.dax_parser.dax_lowering
+
+priv fn one_column(table: Node) -> bool {
+    match table.kind {
+        "values" | "filtered_values" | "cleared" | "restored" => row_columns(table).len() == 1,
+        _ => false,
+    }
+}
+
+priv fn is_bare(name: str, args: Vec<Node>) -> bool {
+    let rows = args.len() > 0 && is_rows(args[0])
+    match name {
+        "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "DISTINCTCOUNT" | "DISTINCTCOUNTNOBLANK" | "HASONEVALUE"
+            | "SELECTEDVALUE" | "ISFILTERED" | "ISCROSSFILTERED" | "ISINSCOPE" => true,
+        "MIN" | "MAX" => args.len() == 1,
+        "COUNTROWS" | "ISEMPTY" => args.len() > 0 && (one_column(args[0]) || (!rows && args[0].kind != "constructed")),
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => !rows,
+        _ => false,
+    }
+}
+
+priv fn contextual_function(mut p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let active = active_frames(p)
+    if active == 0 || !is_bare(name, args) { return evaluated(mut p, name, move args)? }
+    let shown: Vec<Node> = []
+    for arg in move args { shown.push(rebased(move arg, active)?) }
+    let value = captured(evaluated(mut p, name, move shown)?, active)?
+    if p.scope.row.is_some() || p.scope.filtering { return named("modify", OUTER, [value])? }
+    value
+}
+
+priv fn sorted(order: Vec<Node>, from: u64, descending: bool) -> Vec<Node> fails { Fail } {
+    let sorts: Vec<Node> = []
+    let at = from
+    while at < order.len() {
+        let down = if at + 1 < order.len() { falling(order[at + 1].name)? } else { descending }
+        if !measure(order[at]) { fail .Unsupported }
+        sorts.push(if down { modified("descending", "", [order[at].clone()])? } else { order[at].clone() })
+        at += 2
+    }
+    sorts
+}
+
+priv fn every_field(nodes: Vec<Node>, from: u64) -> bool {
+    for i in from..nodes.len() { if !is_field(nodes[i]) { return false } }
+    true
+}
+
+priv fn evaluated(mut p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    match name {
+        "FILTER VALUES" | "ADDCOLUMNS" | "SUMMARIZE" | "TOPN" | "CONCATENATEX" | "RANKX" => {
+            row_function(p, name, move args)?
+        }
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => iterator_function(p, name, move args)?,
+        "COUNTROWS" | "ISEMPTY" => counting_function(mut p, name, move args)?,
+        "TRUE" | "FALSE" | "BLANK" | "SWITCH" | "NOT" | "AND" | "OR" | "COALESCE" | "ISBLANK" | "IF" => {
+            logical_function(name, move args)?
+        }
+        "ISCROSSFILTERED" if args.len() == 1 && args[0].kind == "table" => {
+            modified("is_cross_filtered", "", [mentioned_field(p, args[0].name)?])?
+        }
+        "LASTNONBLANK" if args.len() == 2 && active_frames(p) == 0 => last_with_value(args[0], args[1])?,
+        "ERROR" if args.len() == 1 && is_type(args[0], .Text) => named(FAILURE, "", [])?,
+        "ISINSCOPE" | "ISFILTERED" | "ISCROSSFILTERED" | "DISTINCTCOUNT" | "DISTINCTCOUNTNOBLANK" | "VALUES" | "DISTINCT"
+            | "HASONEVALUE" | "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" | "SELECTEDVALUE" => {
+            field_function(name, move args)?
+        }
+        "KEEPFILTERS" | "ALL" | "REMOVEFILTERS" | "ALLSELECTED" | "ALLNOBLANKROW" | "FILTER" | "CALCULATE" | "TOTALYTD"
+            | "TOTALQTD" | "TOTALMTD" | "DATEADD" | "PARALLELPERIOD" | "SAMEPERIODLASTYEAR" | "DATESYTD" | "DATESQTD"
+            | "DATESMTD" | "PREVIOUSDAY" | "PREVIOUSMONTH" | "PREVIOUSQUARTER" | "PREVIOUSYEAR" | "NEXTDAY" | "NEXTMONTH"
+            | "NEXTQUARTER" | "NEXTYEAR" | "LOOKUPVALUE" => filter_function(p, name, move args)?,
+        "FORMAT" if args.len() == 2 && is_literal(args[1]) => {
+            let .Some(pattern) = args[1].value.as_str() else { fail .Unsupported }
+            formatted(args[0].clone(), pattern, p.context.english)?
+        }
+        _ => value_function(name, move args)?,
+    }
+}
+
+priv fn extended(p: Parser, args: Vec<Node>) -> Node fails { Fail } {
+    let names = column_names(args[0])
+    let parts: Vec<Node> = []
+    if names.is_empty() {
+        parts.push(args[0].clone())
+    } else {
+        for i in 0..names.len() + 1 { parts.push(child(args[0], i)?) }
+    }
+    let keys = row_columns(args[0])
+    let at: u64 = 1
+    while at + 1 < args.len() {
+        let name = column_name(p, args[at], names)?
+        for key in keys { if folded(p.context, "[${key.name}]") == name { fail .Unsupported } }
+        if !measure(args[at + 1]) { fail .Unsupported }
+        names.push(name)
+        parts.push(args[at + 1].clone())
+        at += 2
+    }
+    listing("extended", names, move parts)?
+}
+
+priv fn joined_values(p: Parser, args: Vec<Node>) -> Node fails { Fail } {
+    let separator = if args.len() < 3 || args[2].kind == "omitted" {
+        text_node("")?
+    } else if is_type(args[2], .Text) && is_literal(args[2]) {
+        args[2].clone()
+    } else {
+        fail .Unsupported
+    }
+    let given: Vec<Node> = [piece(args[1].clone())?, rows_of(args[0], active_frames(p))?, separator]
+    let order = sorted(args, 3, false)?
+    given.append_move(move order)
+    modified("join_values", "", move given)?
+}
+
+priv fn given_unit(args: Vec<Node>, index: u64) -> Option<str> {
+    if index < args.len() && args[index].kind != "omitted" { .Some(args[index].name.clone()) } else { .None }
+}
+
+priv fn ranked_values(p: Parser, args: Vec<Node>) -> Node fails { Fail } {
+    let current = if args.len() > 3 && args[3].kind != "omitted" { args[3].clone() } else { args[1].clone() }
+    let order = match given_unit(args, 4) {
+        .None => "desc",
+        .Some(unit) => if falling(unit)? { "desc" } else { "asc" },
+    }
+    let ties = match given_unit(args, 5) ?? "SKIP" {
+        "SKIP" => "skip",
+        "DENSE" => "dense",
+        _ => fail .Unsupported,
+    }
+    let shown = placed(p, move current)?
+    if !measure(shown) || !numeric(shown) || !measure(args[2]) || !numeric(args[2]) { fail .Unsupported }
+    let rows = rows_of(args[0], active_frames(p))?
+    shaped("rank_values", "", "${order}_$ties", [args[2].clone(), shown, rows])?
+}
+
+priv fn summarized(args: Vec<Node>) -> Node fails { Fail } {
+    let shape = match args[0].kind {
+        "table" => "",
+        "ALLSELECTED" => "selected",
+        "ALL" => "all",
+        _ => fail .Unsupported,
+    }
+    if args[0].name.is_empty() { fail .Unsupported }
+    let rows = named("summarized", args[0].name, args.slice(1, args.len()))?
+    rows.op = shape.clone()
+    rows
+}
+
+priv fn grouped_rows(p: Parser, args: Vec<Node>) -> Node fails { Fail } {
+    let at: u64 = 1
+    while at < args.len() && is_field(args[at]) { at += 1 }
+    let columns = args.slice(1, at)
+    let names: Vec<str> = []
+    let bodies: Vec<Node> = []
+    while at < args.len() {
+        if at + 1 == args.len() { fail .Unsupported }
+        let name = column_name(p, args[at], names)?
+        for column in columns { if folded(p.context, "[${column.name}]") == name { fail .Unsupported } }
+        names.push(name)
+        bodies.push(args[at + 1].clone())
+        at += 2
+    }
+    grouped(args[0], columns, names, bodies)?
+}
+
+priv fn row_function(p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    let active = active_frames(p)
+    match name {
+        "FILTER VALUES" if count == 2 && is_rows(args[0]) && is_predicate(args[1]) && measure(args[1]) => {
+            let rows = modified("filter_values", "", [rows_of(args[0], active)?, args[1].clone()])?
+            carried(args[0], move rows)?
+        }
+        "ADDCOLUMNS" if count > 1 && count % 2 == 1 && is_rows(args[0]) => extended(p, args)?,
+        "SUMMARIZE" if count > 1 && every_field(args, 1) => summarized(args)?,
+        "SUMMARIZE" if count > 0 && active == 0 && args[0].kind == "reset_rows" => grouped_rows(p, args)?,
+        "TOPN" if count > 2 && is_rows(args[1]) && is_type(args[0], .Integer) && measure(args[0]) => {
+            let given: Vec<Node> = [rows_of(args[1], active)?, args[0].clone()]
+            let order = sorted(args, 2, true)?
+            given.append_move(move order)
+            carried(args[1], modified("top_values", "", move given)?)?
+        }
+        "CONCATENATEX" if count > 1 && is_rows(args[0]) && measure(args[1]) => joined_values(p, args)?,
+        "RANKX" if count > 2 && count < 7 && is_rows(args[0]) => ranked_values(p, args)?,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn aggregated_rows(p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    if !measure(args[1]) || unsettled(args[1]) { fail .Unsupported }
+    let rows = rows_of(args[0], active_frames(p))?
+    let body = only(mut args)?
+    let count = numeric(body)
+    let dated = is_type(body, .Date)
+    let function = match name {
+        "COUNTX" | "COUNTAX" => {
+            let missing = binary("eq", move body, blank()?)?
+            body = when(move missing, blank()?, number_node(1)?)?
+            "sum_values"
+        }
+        "MINX" if dated || count => "min_values",
+        "MAXX" if dated || count => "max_values",
+        "AVERAGEX" if count => "avg_values",
+        "SUMX" if count => "sum_values",
+        _ => fail .Unsupported,
+    }
+    modified(function, "", [body, rows])?
+}
+
+priv fn iterator_function(p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    if args.len() != 2 { fail .Unsupported }
+    if is_rows(args[0]) { return aggregated_rows(p, name, move args)? }
+    let body = only(mut args)?
+    let table = only(mut args)?
+    if name == "AVERAGEX" && table.kind == "table" {
+        if body.kind == "measure_ref" { return modified("average_rows", table.name, [body])? }
+        if is_field(body) && table.name == body.entity { return aggregate("avg", table.name, [body])? }
+    }
+    iterated(name, table, move body)?
+}
+
+priv fn counting_function(mut p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    if args.len() != 1 { fail .Unsupported }
+    let constructed = args[0].kind == "constructed"
+    if name == "ISEMPTY" {
+        if constructed { return negated(balanced("or", row_tests(args[0])?)?)? }
+        let zero = number_node(0)?
+        let count = coalesced(counting_function(mut p, "COUNTROWS", move args)?, zero.clone())?
+        return binary("eq", move count, move zero)?
+    }
+    if is_rows(args[0]) && !one_column(args[0]) {
+        let rows = rows_of(args[0], active_frames(p))?
+        return modified("sum_values", "", [number_node(1)?, rows])?
+    }
+    if !constructed { return counted(args[0])? }
+    let counts: Vec<Node> = []
+    for row in args[0].children { counts.push(chosen(child(row, 0)?, number_node(1)?)?) }
+    totalled(mut p, move counts)?
+}
+
+priv fn switch_cases(move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    let subject = args[0].clone()
+    if count < 3 || (is_literal(subject) && subject.value.is_bool()) || scalar_type(subject).is_none() { fail .Unsupported }
+    let lowered: Vec<Node> = [boolean_node(true)?]
+    let at: u64 = 1
+    while at < count {
+        if at + 1 == count {
+            lowered.push(args[at].clone())
+            break
+        }
+        if !is_literal(args[at]) || is_blank(args[at]) { fail .Unsupported }
+        lowered.push(compared("eq", subject.clone(), args[at].clone())?)
+        lowered.push(args[at + 1].clone())
+        at += 2
+    }
+    lower_switch(move lowered)?
+}
+
+priv fn tested_pairs(args: Vec<Node>) -> bool {
+    let at: u64 = 1
+    while at + 1 < args.len() {
+        if !is_predicate(args[at]) { return false }
+        at += 2
+    }
+    true
+}
+
+priv fn any_unsettled(nodes: Vec<Node>) -> bool {
+    for node in nodes { if unsettled(node) { return true } }
+    false
+}
+
+priv fn logical_function(name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    match name {
+        "TRUE" | "FALSE" if count == 0 => boolean_node(name == "TRUE")?,
+        "BLANK" if count == 0 => blank()?,
+        "SWITCH" if count > 0 => if tested_pairs(args) { lower_switch(move args)? } else { switch_cases(move args)? },
+        "NOT" if count == 1 => negated(only(mut args)?)?,
+        "AND" | "OR" if count == 2 => {
+            let right = only(mut args)?
+            let left = only(mut args)?
+            logical(if name == "AND" { "and" } else { "or" }, move left, move right)?
+        }
+        "COALESCE" if count > 1 && shared_type(args, 0).is_some() && !any_unsettled(args) => func("coalesce", move args)?,
+        "ISBLANK" if count == 1 && scalar_type(args[0]).is_some() && !unsettled(args[0]) => {
+            binary("eq", only(mut args)?, blank()?)?
+        }
+        "IF" if (count == 2 || count == 3) && is_predicate(args[0]) => {
+            if count == 2 { args.push(blank()?) }
+            let parts: Vec<Node> = []
+            for arg in move args { parts.push(if arg.kind == FAILURE { unavailable()? } else { arg }) }
+            if shared_type(parts, 1).is_none() { fail .Unsupported }
+            nullable(named("conditional", "", move parts)?)
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn extreme_of(name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let missing = binary("eq", func("coalesce", args.clone())?, blank()?)?
+    let second = only(mut args)?
+    let left = zero_filled_term(only(mut args)?)?
+    let right = zero_filled_term(move second)?
+    let ahead = binary(if name == "MIN" { "lt" } else { "gt" }, left.clone(), right.clone())?
+    when(move missing, blank()?, when(move ahead, move left, move right)?)?
+}
+
+priv fn field_function(name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    if count == 2 && (name == "MIN" || name == "MAX") && every_numeric(args) { return extreme_of(name, move args)? }
+    if count == 2 && name == "SELECTEDVALUE" && is_field(args[0]) && is_literal(args[1]) {
+        return modified("selected_value", "", move args)?
+    }
+    if count != 1 || !is_field(args[0]) { fail .Unsupported }
+    let entity = args[0].entity.clone()
+    match name {
+        "ISINSCOPE" => modified("in_scope", "", move args)?,
+        "ISFILTERED" => modified("is_filtered", "", move args)?,
+        "ISCROSSFILTERED" => modified("is_cross_filtered", "", move args)?,
+        "DISTINCTCOUNT" => distinct_values(only(mut args)?)?,
+        "DISTINCTCOUNTNOBLANK" => aggregate("count_distinct", entity, move args)?,
+        "VALUES" | "DISTINCT" => {
+            let values = named("values", "", move args)?
+            values.distinct = name == "DISTINCT"
+            values
+        }
+        "HASONEVALUE" => binary("eq", distinct_values(only(mut args)?)?, number_node(1)?)?,
+        "SUM" => aggregate("sum", entity, move args)?,
+        "AVERAGE" => aggregate("avg", entity, move args)?,
+        "MIN" => aggregate("min", entity, move args)?,
+        "MAX" => aggregate("max", entity, move args)?,
+        "COUNT" | "COUNTA" => {
+            let present = binary("ne", only(mut args)?, blank()?)?
+            aggregate("sum", entity, [number_node(1)?, present])?
+        }
+        _ => {
+            args.push(blank()?)
+            modified("selected_value", "", move args)?
+        }
+    }
+}
+
+priv fn cleared_rows(name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let selected = name == "ALLSELECTED"
+    if args.is_empty() {
+        if name == "ALLNOBLANKROW" { fail .Unsupported }
+        return named(if selected { "ALLSELECTED" } else { "ALL" }, "", move args)?
+    }
+    if every_field(args, 0) {
+        if selected { return named("restored", "", move args)? }
+        let cleared = named("cleared", "", move args)?
+        cleared.distinct = name == "ALLNOBLANKROW"
+        return cleared
+    }
+    if args.len() != 1 || args[0].kind != "table" { fail .Unsupported }
+    named(if selected { "ALLSELECTED" } else { "ALL" }, args[0].name, [])?
+}
+
+priv fn restricts_rows(args: Vec<Node>) -> bool {
+    for i in 1..args.len() {
+        match args[i].kind {
+            "table" | "filtered_table" | "filtered_values" | "prior_rows" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn filter_function(p: Parser, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    match name {
+        "KEEPFILTERS" if count == 1 => kept(only(mut args)?)?,
+        "ALL" | "REMOVEFILTERS" | "ALLSELECTED" | "ALLNOBLANKROW" => cleared_rows(name, move args)?,
+        "FILTER" if count == 2 => {
+            let predicate = only(mut args)?
+            filtered(args[0], move predicate)?
+        }
+        "CALCULATE" if count > 0 => {
+            if active_frames(p) > 0 && restricts_rows(args) { fail .Unsupported }
+            if count == 2 && args[1].kind == "table" { return counted_through(args[0], args[1])? }
+            calculate(args[0].clone(), args.slice(1, count))?
+        }
+        "TOTALYTD" if count == 2 && measure(args[0]) && is_field(args[1]) => {
+            enclosed(args[0].clone(), .YearToDate(args[1].clone()))?
+        }
+        "TOTALQTD" | "TOTALMTD" if count == 2 => {
+            let rows = period(name.replace("TOTAL", "DATES"), args.slice(1, 2))?
+            calculate(args[0].clone(), [rows])?
+        }
+        "TOTALYTD" | "TOTALQTD" | "TOTALMTD" | "KEEPFILTERS" | "FILTER" | "CALCULATE" => fail .Unsupported,
+        "LOOKUPVALUE" => {
+            if count < 3 { fail .Unsupported }
+            let given: Vec<Node> = []
+            for i in 0..count {
+                given.push(if i > 0 && i % 2 == 0 { placed(p, args[i].clone())? } else { args[i].clone() })
+            }
+            looked_up(move given)?
+        }
+        _ => period(name, args)?,
+    }
+}
+
+priv fn value_function(name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    let count = args.len()
+    match name {
+        "MROUND" if count == 2 && every_numeric(args) && is_literal(args[1]) => modified("multiple_round", "", move args)?,
+        "DIVIDE" if count == 2 || (count == 3 && is_blank(args[2])) => {
+            if !numeric(args[0]) || !numeric(args[1]) { fail .Unsupported }
+            binary("div", args[0].clone(), args[1].clone())?
+        }
+        "CONCATENATE" if count == 2 => joined(move args)?,
+        "LEFT" if count == 2 && is_field(args[0]) && is_type(args[0], .Unknown)
+            && dv.dax_parser.serde.number_u64(args[1].value) == .Some(1) => {
+            func("substring", [args[0].clone(), number_node(0)?, args[1].clone()])?
+        }
+        "VALUE" if count == 1 && args[0].name == "substring" => node("func", .Null, "unknown", "to_integer", "", "exact", move args)?,
+        _ => scalar_function(name, args)?,
+    }
+}

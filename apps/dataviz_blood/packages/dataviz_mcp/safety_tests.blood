@@ -1,0 +1,145 @@
+namespace dv.dataviz_mcp
+
+priv const GUARD_TOKEN: str = "synthetic-output-safety-token-0123456789"
+
+priv fn assignments() -> Vec<(str, str)> {
+    [
+        ("Password: reset flag indicating a pending reset", "reset flag"),
+        ("password=hunter2", "hunter2"),
+        ("token: abc123xyz", "abc123xyz"),
+        ("api_key: sk_live_123", "sk_live_123"),
+        ("Password: s3cr3t", "s3cr3t"),
+        ("Password: reset flag. Service login uses password=hunter2", "hunter2"),
+    ]
+}
+
+priv fn always_blocked() -> Vec<(str, str)> {
+    [
+        ("postgres://u:hunter2pw@host/db", "hunter2pw"),
+        ("password: see postgres://u:hunter2pw@host/db", "hunter2pw"),
+        ("-----BEGIN RSA PRIVATE KEY-----", "PRIVATE KEY"),
+        ("password: -----BEGIN RSA PRIVATE KEY-----", "PRIVATE KEY"),
+        (GUARD_TOKEN, GUARD_TOKEN),
+        ("token: synthetic-output-safety-token-0123456789", GUARD_TOKEN),
+    ]
+}
+
+priv fn authoring_with(entity: str, field: str, metric: str) -> std.json.Value {
+    let model = doc(r#"{"head":{"id":"v1","semantic":{"name":"synthetic","schema_version":"1.0.0","entities":[{"name":"accounts","description":"","fields":[{"name":"reset_pending","data_type":"boolean","description":""},{"name":"region","data_type":"string","description":"Sales region"}]}],"metrics":[{"name":"resets","description":""}]}}}"#)
+    let named_entity = with_at(model, "head.semantic.entities.0.description", text(entity))
+    let named_field = with_at(named_entity, "head.semantic.entities.0.fields.0.description", text(field))
+    with_at(named_field, "head.semantic.metrics.0.description", text(metric))
+}
+
+priv fn guarded(payload: std.json.Value) -> std.json.Value fails { ToolFailure } { checked(payload, GUARD_TOKEN)? }
+
+priv fn is_blocked(payload: std.json.Value) -> bool {
+    (try guarded(payload)) is .Err(problem) && problem.code == "MCP_OUTPUT_BLOCKED"
+}
+
+test "secret shaped descriptions are redacted and the model is preserved" {
+    let hidden = authoring_with(REDACTED_DESCRIPTION, REDACTED_DESCRIPTION, REDACTED_DESCRIPTION)
+    for (content, _) in assignments() {
+        assert contains_sensitive_text(content)
+        assert (try assert_output_safe(authoring_with("a", content, "m"), GUARD_TOKEN)).is_err()
+        assert same_json(guarded(authoring_with(content, content, content))?, hidden)
+    }
+    let clean = authoring_with("Account holders", "Reset pending flag", "Count of resets")
+    assert same_json(guarded(clean)?, clean)
+}
+
+test "secrets are found in any letter case and plain text passes" {
+    for content in ["Password = x", "my token:abc", "API-KEY\t:\n1", "https://user:pass@host", "-----begin rsa private key-----"] {
+        assert contains_sensitive_text(content)
+        assert (try assert_output_safe(text(content), GUARD_TOKEN)).is_err()
+    }
+    for content in ["", "password", "token count", "tokens: 5", "secret:", "https://host/a:b@c", "-----BEGIN CERTIFICATE-----"] {
+        assert !contains_sensitive_text(content)
+        assert (try assert_output_safe(text(content), GUARD_TOKEN)).is_ok()
+    }
+}
+
+test "credentials keys and token echoes in descriptions stay blocked" {
+    for (content, _) in always_blocked() {
+        assert is_blocked(authoring_with(content, "f", "m"))
+        assert is_blocked(authoring_with("e", content, "m"))
+        assert is_blocked(authoring_with("e", "f", content))
+    }
+}
+
+test "everything outside canonical descriptions stays strict" {
+    for path in ["name", "entities.0.name", "entities.0.fields.0.name", "entities.0.fields.0.data_type", "metrics.0.name"] {
+        assert is_blocked(with_at(authoring_with("e", "f", "m"), "head.semantic.$path", text("password=hunter2")))
+    }
+    for source in [
+        r#"{"description":"password=hunter2"}"#,
+        r#"{"entities":[{"description":"password=hunter2"}]}"#,
+        r#"{"semantic":{"description":"password=hunter2"}}"#,
+        r#"{"semantic":{"parameters":[{"description":"password=hunter2"}]}}"#,
+        r#"{"semantic":{"metrics":[{"description":["password=hunter2"]}]}}"#,
+        r#"{"semantic":{"entities":[{"password":"x"}]}}"#,
+        r#"{"semantic":{"entities":[{"fields":[{"description":"f","api_key":"x"}]}]}}"#,
+    ] {
+        assert is_blocked(doc(source))
+    }
+}
+
+priv fn context_never_echoes_secrets() needs { Backend, std.tasks.Tasks } {
+    let index: u64 = 0
+    let semantic = at(authoring_with("e", REDACTED_DESCRIPTION, "m"), "head.semantic")
+    for (_, secret) in assignments() {
+        let full = call_as(.Compact, GUARD_TOKEN, "analysis_context", doc("{\"project_id\":\"redacted-$index\"}"))
+        assert at(full, "isError") == flag(false) && !full.encode().contains(secret)
+        assert same_json(at(full, "structuredContent.semantic_model"), semantic)
+        let page = call_as(.Compact, GUARD_TOKEN, "analysis_context", doc("{\"project_id\":\"redacted-$index\",\"section\":\"fields\",\"entity\":\"accounts\"}"))
+        assert same_json(at(page, "structuredContent.items"), at(semantic, "entities.0.fields")) && !page.encode().contains(secret)
+        index += 1
+    }
+    index = 0
+    for (_, secret) in always_blocked() {
+        let result = call_as(.Compact, GUARD_TOKEN, "analysis_context", doc("{\"project_id\":\"blocked-$index\"}"))
+        assert failed_with(result, "MCP_OUTPUT_BLOCKED") && !result.encode().contains(secret)
+        index += 1
+    }
+}
+
+priv fn described_projects() -> Vec<Route> {
+    let out: Vec<Route> = []
+    let index: u64 = 0
+    for (content, _) in assignments() {
+        out.push(on("GET /api/projects/redacted-$index/authoring", authoring_with("e", content, "m").encode()))
+        index += 1
+    }
+    index = 0
+    for (content, _) in always_blocked() {
+        out.push(on("GET /api/projects/blocked-$index/authoring", authoring_with("e", content, "m").encode()))
+        index += 1
+    }
+    out
+}
+
+test "analysis context never echoes secrets from descriptions" {
+    provide { std.tasks.PoolTasks, Journal.Memory } {
+        provide { Scripted(described_projects()) } { context_never_echoes_secrets() }
+    }
+}
+
+priv fn told(status: u16, code: str) -> ToolFailure {
+    map_http_error(status, .Some(doc("{\"error\":\"$code\",\"message\":\"Role finance\"}")))
+}
+
+test "only the missing data role is told apart from a denial" {
+    let refused = told(403, "DATA_ROLE_REQUIRED")
+    assert refused.code == "DATA_ROLE_REQUIRED"
+    assert refused.message == "The rows are hidden because the viewer has no data role."
+    for code in ["ACCESS_DENIED", "data_role_required", "DATA_ROLE_REQUIRED ", ""] { assert told(403, code) == access_denied() }
+    assert map_http_error(403, .None) == access_denied()
+    assert told(404, "DATA_ROLE_REQUIRED") == unavailable()
+}
+
+test "typed queries accept the blank flags as booleans" {
+    for key in ["omit_blank_rows", "blanks_as_zero"] {
+        assert is_typed_query(doc("{\"from_datasource\":\"Orders\",\"$key\":true}"))
+        assert !is_typed_query(doc("{\"from_datasource\":\"Orders\",\"$key\":\"yes\"}"))
+    }
+}

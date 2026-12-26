@@ -1,0 +1,180 @@
+namespace dv.service_insight
+
+pub const MAX_DOCUMENT_RESULTS: u64 = 100
+priv const DOCUMENT_KINDS: [str; 5] = ["document", "issue", "event", "metric", "metadata"]
+
+pub struct EnterpriseDocument {
+    pub id: str
+    pub source_id: str
+    pub title: str
+    pub text: str
+    pub source_url: str
+    pub kind: str = "document"
+    pub updated_at: Option<Instant> = .None
+    pub observed_at: Instant
+    pub expires_at: Option<Instant> = .None
+    pub readers: Vec<str> = []
+}
+
+pub struct PrivateDocumentInput {
+    pub document_id: str
+    pub title: str
+    pub text: str
+    pub source_url: str
+    pub content_checksum: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct DocumentRef {
+    pub source_id: str
+    pub document_id: str
+}
+
+pub fn DocumentRef.key(reference: DocumentRef) -> str { "${reference.source_id}\0${reference.document_id}" }
+
+pub fn EnterpriseDocument.reference(document: EnterpriseDocument) -> DocumentRef {
+    DocumentRef { source_id: document.source_id.clone(), document_id: document.id.clone() }
+}
+
+pub fn validate_public_https_reference(value: str) fails { dv.service_core.ServiceError } {
+    let url = std.url.parse(value) catch { std.Malformed { .. } => fail bad_request("Referencia de origen requiere HTTPS sin credenciales") }
+    if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() { fail bad_request("Referencia de origen requiere HTTPS sin credenciales") }
+    if url.query.is_some() || url.fragment.is_some() { fail bad_request("Referencia de origen no admite tokens ni parámetros") }
+}
+
+priv fn check_length(text: str, min: u64, max: u64, message: str) fails { dv.service_core.ServiceError } {
+    let count = text.char_count()
+    if count < min || count > max { fail bad_request(message) }
+}
+
+pub fn EnterpriseDocument.validate(document: EnterpriseDocument) fails { dv.service_core.ServiceError } {
+    check_length(document.id, 1, 512, "Document id must be 1..=512 chars.")?
+    check_length(document.source_id, 1, 200, "source_id must be 1..=200 chars.")?
+    check_length(document.title, 1, 1000, "title must be 1..=1000 chars.")?
+    check_length(document.text, 0, 100000, "text exceeds 100000 chars.")?
+    check_length(document.source_url, 0, 2048, "source_url exceeds 2048 chars.")?
+    validate_public_https_reference(document.source_url)?
+    if index_of(DOCUMENT_KINDS, document.kind).is_none() { fail bad_request("Invalid document kind.") }
+    if document.readers.len() > 1000 { fail bad_request("readers exceeds 1000 entries.") }
+}
+
+pub fn EnterpriseDocument.to_value(document: EnterpriseDocument) -> std.json.Value {
+    let out = Record.new()
+    out.put("id", text_value(document.id))
+    out.put("source_id", text_value(document.source_id))
+    out.put("title", text_value(document.title))
+    out.put("text", text_value(document.text))
+    out.put("source_url", text_value(document.source_url))
+    out.put("kind", text_value(document.kind))
+    out.put("updated_at", optional_zulu(document.updated_at))
+    out.put("observed_at", zulu_value(document.observed_at))
+    out.put("expires_at", optional_zulu(document.expires_at))
+    out.finish()
+}
+
+pub fn EnterpriseDocument.content_checksum(document: EnterpriseDocument) -> str {
+    let out = "{"
+    if document.to_value() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i > 0 { out.push(",") }
+            push_json_string(mut out, keys.get(i))
+            out.push(":")
+            if values.get(i).as_str_view() is .Some(content) { push_json_string(mut out, content.to_owned()) } else { out.push("null") }
+        }
+    }
+    out.push("}")
+    text_sha256(out)
+}
+
+pub fn EnterpriseDocument.chunks(document: EnterpriseDocument) -> Vec<DocumentChunk> fails { dv.service_core.ServiceError } {
+    chunk_document(document.source_id, document.id, document.title, document.text)?
+}
+
+pub fn EnterpriseDocument.metadata(document: EnterpriseDocument) -> std.json.Value {
+    let out = Record.new()
+    out.put("document_id", text_value(document.id))
+    out.put("source_id", text_value(document.source_id))
+    out.put("title", text_value(document.title))
+    out.put("kind", text_value(document.kind))
+    out.put("source_url", text_value(document.source_url))
+    out.put("content_checksum", text_value(document.content_checksum()))
+    out.put("updated_at", optional_iso(document.updated_at))
+    out.finish()
+}
+
+pub fn EnterpriseDocument.is_expired(document: EnterpriseDocument, now: Instant) -> bool {
+    document.expires_at is .Some(expires) && !now.is_before(expires)
+}
+
+priv fn document_from(value: std.json.Value) -> EnterpriseDocument fails { Shape } {
+    let out = EnterpriseDocument { id: "", source_id: "", title: "", text: "", source_url: "", observed_at: Instant { seconds: 0, nanos: 0 } }
+    let known: [str; 10] = ["id", "source_id", "title", "text", "source_url", "?kind", "?updated_at", "observed_at", "?expires_at", "?readers"]
+    each_member(value, "EnterpriseDocument", known, true, { index, entry =>
+        match index {
+            0 => out.id = string_from(entry)?,
+            1 => out.source_id = string_from(entry)?,
+            2 => out.title = string_from(entry)?,
+            3 => out.text = string_from(entry)?,
+            4 => out.source_url = string_from(entry)?,
+            5 => out.kind = string_from(entry)?,
+            6 => out.updated_at = optional_instant_from(entry)?,
+            7 => out.observed_at = instant_from(entry)?,
+            8 => out.expires_at = optional_instant_from(entry)?,
+            _ => out.readers = strings_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn private_input_from(value: std.json.Value) -> PrivateDocumentInput fails { Shape } {
+    let out = PrivateDocumentInput { document_id: "", title: "", text: "", source_url: "" }
+    each_member(value, "PrivateDocumentInput", ["document_id", "title", "text", "source_url", "?content_checksum"], true, { index, entry =>
+        match index {
+            0 => out.document_id = string_from(entry)?,
+            1 => out.title = string_from(entry)?,
+            2 => out.text = string_from(entry)?,
+            3 => out.source_url = string_from(entry)?,
+            _ => out.content_checksum = optional_string_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub fn PrivateDocumentInput.from_value(value: std.json.Value) -> PrivateDocumentInput fails { dv.service_core.ServiceError } {
+    private_input_from(value) catch { Shape { .. } => fail dv.service_core.ServiceError.new("Invalid private document.", 400, "INVALID_KNOWLEDGE_DOCUMENT") }
+}
+
+priv fn is_token(text: str, max: u64) -> bool {
+    if text.is_empty() || text.len() > max { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+pub fn PrivateDocumentInput.validate(input: PrivateDocumentInput) fails { dv.service_core.ServiceError } {
+    if !is_token(input.document_id, 100) { fail bad_request("Invalid private document_id.") }
+    check_length(input.title, 1, 1000, "title must be 1..=1000 chars.")?
+    check_length(input.text, 1, 32000, "text must be 1..=32000 chars.")?
+    check_length(input.source_url, 0, 2048, "source_url exceeds 2048 chars.")?
+    validate_public_https_reference(input.source_url)?
+    if input.content_checksum is .Some(checksum) && !is_sha256_hex(checksum) { fail bad_request("Invalid content_checksum.") }
+}
+
+pub fn private_source(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, document_id: str) -> str {
+    let identity = list_value([
+        text_value(resource.tenant_id), optional_value(resource.project_id), text_value(principal.issuer), text_value(principal.id), text_value(document_id),
+    ])
+    "private_${text_sha256(python_json(identity, false, true))}"
+}
+
+pub fn is_reserved_source(source_id: str) -> bool { source_id.starts_with("private_") && is_sha256_hex(source_id[8..]) }
+
+pub fn check_private_write(existing: Vec<EnterpriseDocument>, document: EnterpriseDocument, expected: Option<str>) fails { dv.service_core.ServiceError } {
+    if existing.is_empty() && expected.is_none() { return () }
+    if existing.len() == 1 && existing[0].id == document.id && existing[0].readers == document.readers {
+        if expected is .Some(checksum) && existing[0].content_checksum() == checksum { return () }
+    }
+    fail dv.service_core.ServiceError.new("Document changed. Read the current version.", 409, "DOCUMENT_CONFLICT")
+}

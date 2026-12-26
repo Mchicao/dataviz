@@ -1,0 +1,44 @@
+namespace dv.store_platform
+
+priv fn column(relation: str, name: str) -> ColumnRef { ColumnRef { relation: relation.clone(), column: name.clone() } }
+
+priv fn sample_source() -> EntitySource {
+    EntitySource {
+        entity: "Sales",
+        outcome: .Ready {
+            source: ExternalSource {
+                server: SourceServer { connector: .SqlServer, host: "db.example.com", port: 1433, database: "shop", username: "" },
+                relation: .Join {
+                    join: .Left,
+                    sides: [
+                        .Table { schema: "dbo", name: "orders", alias: "o" }, .Query { sql: "SELECT 1 AS id", alias: "c" },
+                    ],
+                    on: [ColumnPair { left: column("o", "id"), right: column("c", "id") }],
+                },
+                columns: [SourceColumn { name: "Order", source: column("o", "id"), types: [.Integer] }],
+                filters: [.Any { items: [.Compare { column: column("o", "id"), comparison: .Ne, literal: .Null }] }],
+                missing: [],
+            },
+        },
+    }
+}
+
+test "a source survives its stored form" {
+    let stored = sample_source().to_value().encode()
+    assert stored == "{\"entity\":\"Sales\",\"status\":\"ready\",\"source\":{\"server\":{\"connector\":\"sqlserver\",\"host\":\"db.example.com\",\"port\":1433,\"database\":\"shop\",\"username\":\"\"},\"relation\":{\"kind\":\"join\",\"join\":\"left\",\"left\":{\"kind\":\"table\",\"schema\":\"dbo\",\"name\":\"orders\",\"alias\":\"o\"},\"right\":{\"kind\":\"query\",\"sql\":\"SELECT 1 AS id\",\"alias\":\"c\"},\"on\":[[{\"relation\":\"o\",\"column\":\"id\"},{\"relation\":\"c\",\"column\":\"id\"}]]},\"columns\":[{\"name\":\"Order\",\"relation\":\"o\",\"column\":\"id\",\"types\":[\"integer\"]}],\"filters\":[{\"op\":\"any\",\"items\":[{\"op\":\"compare\",\"column\":{\"relation\":\"o\",\"column\":\"id\"},\"comparison\":\"ne\",\"literal\":{\"type\":\"null\"}}]}]}}"
+    assert EntitySource.from_value(stored_json(stored)?)? == sample_source()
+}
+
+test "an unsupported source keeps its reason and a damaged one is refused" {
+    let source = EntitySource { entity: "Sales", outcome: .Unsupported { reason: "extract only" } }
+    assert EntitySource.from_value(source.to_value())? == source
+    let damaged: [str; 4] = [
+        "{\"entity\":\"Sales\"}", "{\"entity\":\"Sales\",\"status\":\"ready\"}", "{\"status\":\"unsupported\",\"reason\":\"x\"}", "[]",
+    ]
+    for text in damaged { assert (try EntitySource.from_value(stored_json(text)?)).is_err() }
+}
+
+test "a server key names the connector, host, port and database" {
+    let server = SourceServer { connector: .Postgres, host: "h", port: 5432, database: "d", username: "u" }
+    assert server.key() == "postgres://h:5432/d"
+}

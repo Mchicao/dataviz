@@ -1,0 +1,134 @@
+namespace dv.service_pbix
+
+priv const ENCODE_ARRAY_BYTES: u64 = 128
+priv const HUFFMAN_SYMBOLS: u64 = 256
+
+pub struct HuffmanTable {
+    pub entries: Vec<u16>
+    pub max_len: u64
+}
+
+pub fn huffman_code_lengths(encode_array: [u8]) -> Vec<u8> fails { PbixModelError } {
+    if encode_array.len != ENCODE_ARRAY_BYTES { fail invalid("huffman_encode_array_len") }
+    let lengths = Vec.with_capacity<u8>(HUFFMAN_SYMBOLS)
+    for pair in encode_array {
+        lengths.push(pair & 0x0f)
+        lengths.push(pair >> 4)
+    }
+    lengths
+}
+
+pub fn swap_bytes(input: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(input.len)
+    let at: u64 = 0
+    while at + 1 < input.len {
+        out.push(input[at + 1])
+        out.push(input[at])
+        at += 2
+    }
+    if at < input.len { out.push(input[at]) }
+    out
+}
+
+pub fn HuffmanTable.build(encode_array: [u8]) -> HuffmanTable fails { PbixModelError } {
+    let lengths = huffman_code_lengths(encode_array)?
+    let max_len: u64 = 0
+    for length in lengths { max_len = std.num.max(max_len, length.to_u64()) }
+    if max_len == 0 { return HuffmanTable { entries: [], max_len: 0 } }
+    let size = 1u64 << max_len
+    let entries = Vec.filled<u16>(size, 0)
+    let code: u64 = 0
+    for length in 1..max_len + 1 {
+        code <<= 1
+        for symbol in 0..HUFFMAN_SYMBOLS {
+            if lengths[symbol].to_u64() != length { continue }
+            let span = 1u64 << (max_len - length)
+            let start = code * span
+            if start > size - span { fail invalid("huffman_oversubscribed") }
+            let entry = ((symbol << 8) | length).to_u16()
+            for slot in start..start + span { entries[slot] = entry }
+            code += 1
+        }
+    }
+    HuffmanTable { entries, max_len }
+}
+
+priv fn read_bits_msb(bytes: [u8], bit: u64, count: u64) -> u64 {
+    let first = bit >> 3
+    let window: u64 = 0
+    for i in 0..4u64 {
+        window <<= 8
+        if first + i < bytes.len { window |= bytes[first + i].to_u64() }
+    }
+    (window >> (32 - (bit & 7) - count)) & ((1u64 << count) - 1)
+}
+
+priv fn decode_item(table: HuffmanTable, data: [u8], start: u64, end: u64, charset: Option<u8>) -> Vec<u8> fails { PbixModelError } {
+    let decoded: Vec<u8> = []
+    if start == end { return decoded }
+    if table.max_len == 0 { fail invalid("huffman_empty_table") }
+    let at = start
+    while at < end {
+        let entry = table.entries[read_bits_msb(data, at, table.max_len)]
+        let length = (entry & 0xff).to_u64()
+        if length == 0 { fail invalid("huffman_invalid_code") }
+        if length > end - at { fail invalid("huffman_code_overrun") }
+        at += length
+        decoded.push((entry >> 8).to_u8())
+        if charset is .Some(high) { decoded.push(high) }
+    }
+    decoded
+}
+
+pub fn decode_page_raw(
+    bitstream: [u8], encode_array: [u8], offsets: [u32], store_total_bits: u32, swap: bool, single_charset: Option<u8>, mut budget: DecodeBudget,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let results: Vec<Vec<u8>> = []
+    if offsets.len == 0 { return results }
+    let total_bits = store_total_bits.to_u64()
+    if total_bits > std.u64.saturating_mul(bitstream.len, 8) { fail invalid("huffman_bitstream_truncated") }
+    let table = HuffmanTable.build(encode_array)?
+    let held = if swap { bitstream.len } else { 0 }
+    budget.reserve(held)?
+    let swapped: Vec<u8> = if swap { swap_bytes(bitstream) } else { [] }
+    let data: [u8] = if swap { swapped.view_of() } else { bitstream }
+    let total: u64 = 0
+    for i in 0..offsets.len {
+        if i & 0x3ff == 0 { budget.check_deadline()? }
+        let start = offsets[i].to_u64()
+        let end = if i + 1 < offsets.len { offsets[i + 1].to_u64() } else { total_bits }
+        if start > end || end > total_bits { fail invalid("huffman_offset_out_of_range") }
+        let decoded = decode_item(table, data, start, end, single_charset)?
+        total += decoded.len()
+        if total > budget.memory_cap() { fail memory_error() }
+        results.push(decoded)
+    }
+    budget.release(held)
+    results
+}
+
+priv fn latin1(raw: [u8]) -> str {
+    let units = Vec.with_capacity<u16>(raw.len)
+    for b in raw { units.push(b.to_u16()) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+pub fn decode_page_strings(
+    bitstream: [u8], encode_array: [u8], offsets: [u32], store_total_bits: u32, is_general: bool, charset: u8, mut budget: DecodeBudget,
+) -> Vec<str> needs { std.sys.Clock } fails { PbixModelError } {
+    let single: Option<u8> = if is_general || charset == 0 { .None } else { .Some(charset) }
+    let items = decode_page_raw(bitstream, encode_array, offsets, store_total_bits, true, single, mut budget)?
+    let strings = Vec.with_capacity<str>(items.len())
+    for raw in items {
+        let bytes = raw.view_of()
+        strings.push(if is_general {
+            utf16_without_strays(bytes)
+        } else if charset == 0 {
+            latin1(bytes)
+        } else {
+            utf16_strict(bytes, false, "huffman_utf16_decode")?
+        })
+    }
+    strings
+}

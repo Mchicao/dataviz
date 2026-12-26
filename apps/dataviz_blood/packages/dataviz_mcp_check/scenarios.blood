@@ -1,0 +1,243 @@
+namespace dv.dataviz_mcp_check
+
+pub const LISTING: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+
+priv const REMOVAL: str = r#"{"kind":"remove","name":"total","payload":null,"target":"metric"}"#
+priv const FIRST_PAGE: str = r#"{"project_id":"proj-paged","section":"fields","entity":"events","limit":1}"#
+priv const NEXT_PAGE: str = r#"{"project_id":"proj-paged","section":"fields","entity":"events","limit":1,"version_id":"ver-alpha-1","offset":1}"#
+
+pub struct Reply {
+    pub status: u16
+    pub head: str
+    pub body: str
+}
+
+pub fn expect(holds: bool, what: str) fails { Failed } { if !holds { fail Failed { what: what.clone() } } }
+
+pub fn exchange(port: u16, request: str) -> Reply needs { Wires } fails { Failed } {
+    let line = dial(port)?
+    put(mut line, request)
+    let outcome = try take_message(mut line)
+    hang_up(move line)
+    let message = outcome?
+    if message.head.len() < 12 { fail Failed { what: "short head" } }
+    Reply { status: (std.num.parse_u64(message.head[9..12].clone()) ?? 0).to_u16(), head: message.head.clone(), body: message.body.clone() }
+}
+
+pub fn request_text(port: u16, authorization: str, extra: str, body: str) -> str {
+    let shown = if authorization.is_empty() { "" } else { "authorization: $authorization\r\n" }
+    "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:$port\r\naccept: application/json, text/event-stream\r\ncontent-type: application/json\r\nmcp-protocol-version: 2025-06-18\r\n$shown${extra}content-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+}
+
+pub fn status_of(port: u16, authorization: str, extra: str, body: str) -> u16 needs { Wires } fails { Failed } {
+    exchange(port, request_text(port, authorization, extra, body))?.status
+}
+
+pub fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split(".") {
+        current = if current.is_array() {
+            let held = dv.dataviz_mcp.items_of(current)
+            let index = std.num.parse_u64(step) ?? held.len()
+            if index < held.len() { held[index].clone() } else { .Null }
+        } else {
+            dv.dataviz_mcp.member(current, step)
+        }
+    }
+    current
+}
+
+pub fn text_at(value: std.json.Value, path: str) -> str { at(value, path).as_str() ?? "" }
+
+pub fn is_json(value: std.json.Value, source: str) -> bool { dv.dataviz_mcp.same_json(value, dv.dataviz_mcp.literal(source)) }
+
+pub fn call_tool(port: u16, authorization: str, name: str, args: str) -> std.json.Value needs { Wires } fails { Failed } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+    let reply = exchange(port, request_text(port, authorization, "", body))?
+    expect(reply.status == 200, "$name answers 200, got ${reply.status} ${reply.body}")?
+    dv.dataviz_mcp.literal(reply.body)
+}
+
+pub fn refuses(result: std.json.Value, wanted: str) fails { Failed } {
+    let shown = text_at(result, "result.content.0.text")
+    expect(at(result, "result.isError") == dv.dataviz_mcp.flag(true) && shown.starts_with(wanted), "expected $wanted, got ${result.encode()}")?
+    let content = at(result, "result.structuredContent")
+    expect(shown == "${text_at(content, "code")}: ${text_at(content, "message")}", "text and structure agree")?
+    expect(!result.encode().contains("tok-alpha-111"), "a failure never shows the token")?
+}
+
+pub fn continuations(port: u16) needs { Wires, Ledger } fails { Failed } {
+    let page = at(call_tool(port, ALPHA, "analysis_context", FIRST_PAGE)?, "result.structuredContent")
+    expect(is_json(at(page, "items"), r#"[{"name":"first"}]"#) && text_at(page, "version_id") == "ver-alpha-1", "the first page, got ${page.encode()}")?
+    expect(at(page, "next_offset") == dv.dataviz_mcp.number(1), "the first page continues")?
+    refuses(call_tool(port, "Bearer tok-denied-222", "analysis_context", NEXT_PAGE)?, "MCP_ACCESS_DENIED: ")?
+    let last = at(call_tool(port, ALPHA, "analysis_context", NEXT_PAGE)?, "result.structuredContent")
+    expect(is_json(at(last, "items"), r#"[{"name":"second"}]"#) && at(last, "next_offset").is_null(), "the last page, got ${last.encode()}")?
+    Ledger.revise(2)
+    refuses(call_tool(port, ALPHA, "analysis_context", NEXT_PAGE)?, "MCP_STATE_CONFLICT: ")?
+    Ledger.revise(3)
+    refuses(call_tool(port, ALPHA, "analysis_context", FIRST_PAGE)?, "MCP_OUTPUT_BLOCKED: ")?
+}
+
+priv fn refused_before_upstream(port: u16) needs { Wires, Ledger } fails { Failed } {
+    let wrong = exchange(port, "POST /other HTTP/1.1\r\nhost: 127.0.0.1:$port\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")?
+    expect(wrong.status == 404, "another path is not found, got ${wrong.status}")?
+    let anonymous = exchange(port, request_text(port, "", "", LISTING))?
+    expect(anonymous.status == 401 && anonymous.body == r#"{"error":"OIDC_TOKEN_INVALID"}"#, "a token is required")?
+    expect(header_of(anonymous.head, "www-authenticate") == "Bearer" && header_of(anonymous.head, "cache-control") == "private, no-store", "the refusal carries its headers")?
+    expect(header_of(anonymous.head, "vary") == "Authorization" && header_of(anonymous.head, "x-content-type-options") == "nosniff", "the refusal is not cached")?
+    expect(header_of(anonymous.head, "mcp-session-id").is_empty(), "no session is created")?
+    for bad in ["Basic dXNlcjpwYXNz", "Bearer ", "Bearer a b", "Bearer tok\tbar"] { expect(status_of(port, bad, "", "{}")? == 401, "a malformed token is refused")? }
+    let raw = status_of(port, "Bearer tok\u{7f}bar", "", "{}")?
+    expect(raw == 401 || raw == 400, "a control byte is refused, got $raw")?
+    expect(status_of(port, ALPHA, "authorization: Bearer tok-beta-222\r\n", "{}")? == 401, "two tokens are refused")?
+    expect(status_of(port, ALPHA, "host: evil.example\r\n", "{}")? == 400, "two hosts are refused")?
+    expect(status_of(port, ALPHA, "origin: https://evil.example\r\n", "{}")? == 403, "a foreign origin is refused")?
+    expect(Ledger.all().is_empty(), "nothing reached the backend")?
+}
+
+priv fn token_answers(port: u16) needs { Wires } fails { Failed } {
+    let tokens: Vec<(str, u16)> = [("Bearer tok-expired", 401), ("Bearer tok-noscope", 403), ("Bearer tok-redirect", 503)]
+    for (token, wanted) in tokens { expect(status_of(port, token, "", LISTING)? == wanted, "$token gives $wanted")? }
+    let limited = exchange(port, request_text(port, "Bearer tok-ratelimit", "", LISTING))?
+    expect(limited.status == 429 && header_of(limited.head, "retry-after") == "7", "a rate limit keeps its hint")?
+    let read = exchange(port, "GET /mcp HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nauthorization: $ALPHA\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n")?
+    expect(read.status == 405 && header_of(read.head, "allow") == "POST", "only POST is allowed")?
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"http-check","version":"1.0"}}}"#
+    let opened = exchange(port, request_text(port, ALPHA, "origin: http://127.0.0.1:3000\r\n", start))?
+    expect(opened.status == 200 && header_of(opened.head, "mcp-session-id").is_empty(), "initialize opens no session")?
+    let listed = dv.dataviz_mcp.literal(exchange(port, request_text(port, ALPHA, "", LISTING))?.body)
+    expect(at(listed, "result.tools").len() == 38, "every tool is listed")?
+}
+
+priv fn isolated_reads(port: u16) needs { Wires, std.tasks.Tasks } fails { Failed } {
+    let project = r#"{"project_id":"proj-1"}"#
+    scope {
+        let left = fork { try call_tool(port, ALPHA, "inspect_project", project) }
+        let right = try call_tool(port, "Bearer tok-beta-222", "inspect_project", project)
+        let alpha = left.join_ok()
+        expect(text_at(alpha?, "result.structuredContent.semantic.name") == "Model alpha", "alpha reads its own model")?
+        expect(text_at(right?, "result.structuredContent.semantic.name") == "Model beta", "beta reads its own model")?
+    }
+    expect(status_of(port, "", "", LISTING)? == 401, "a later request needs its own token")?
+    let query = r#"{"project_id":"proj-1","query":{"from_datasource":"telemetry_events","select":[{"alias":"c","expression":{"kind":"literal","value":18446744073709551617}}]}}"#
+    expect(call_tool(port, ALPHA, "analysis_query", query)?.encode().contains("18446744073709551617"), "large integers stay exact")?
+    let leaked = call_tool(port, "Bearer tok-leak-333", "inspect_project", project)?
+    refuses(leaked, "MCP_OUTPUT_BLOCKED: ")?
+    expect(!leaked.encode().contains("tok-leak-333"), "the token is never shown")?
+    refuses(call_tool(port, ALPHA, "get_authoring_version", r#"{"project_id":"proj-big","version_id":"ver-big"}"#)?, "MCP_VERSION_TOO_LARGE: ")?
+}
+
+priv fn authoring_calls(port: u16) needs { Wires } fails { Failed } {
+    let batch = "{\"project_id\":\"proj-1\",\"semantic_ops\":[$REMOVAL]}"
+    let validated = at(call_tool(port, ALPHA, "validate_operations", batch)?, "result.structuredContent")
+    expect(at(validated, "ok") == dv.dataviz_mcp.flag(true) && at(validated, "cost_report.requires_user_confirmation") == dv.dataviz_mcp.flag(false), "operations validate")?
+    let previewed = call_tool(port, ALPHA, "preview_operations", batch)?
+    expect(text_at(previewed, "result.structuredContent.semantic_diff.removed.0.name") == "total", "operations preview")?
+    let proposed = call_tool(port, ALPHA, "request_authoring_proposal", "{\"project_id\":\"proj-1\",\"message\":\"Remove total\",\"semantic_ops\":[$REMOVAL],\"expected_base_checksum\":\"sha256:alpha\"}")?
+    expect(text_at(proposed, "result.structuredContent.status") == "pending" && text_at(proposed, "result.structuredContent.author") == "alpha-author", "a proposal stays pending")?
+    let dashboard = at(call_tool(port, ALPHA, "analysis_propose_dashboard", r#"{"project_id":"proj-1","query":{"from_datasource":"events","select":[]},"title":" Visible total "}"#)?, "result.structuredContent")
+    expect(is_json(at(dashboard, "snapshot.rows"), r#"[{"total":20}]"#) && text_at(dashboard, "proposal.status") == "pending", "a dashboard is proposed")?
+    let denied = call_tool(port, "Bearer tok-readonly-444", "request_authoring_proposal", batch)?
+    refuses(denied, "MCP_ACCESS_DENIED: Access denied, or the resource does not exist. Final for this identity: report it, do not retry or work around it. request_authoring_proposal needs the author permission on the project; someone who manages it can grant you editor access.")?
+    let conflict = call_tool(port, ALPHA, "request_authoring_proposal", r#"{"project_id":"proj-1","expected_base_checksum":"stale"}"#)?
+    refuses(conflict, "MCP_STATE_CONFLICT: The request conflicts with the current durable state. Backend code: AUTHORING_CONFLICT.")?
+    for (name, args, code) in [
+        ("request_authoring_proposal", r#"{"project_id":"proj-1","approver":"forged"}"#, "MCP_IDENTITY_SPOOF_REJECTED: "),
+        ("request_authoring_proposal", r#"{"project_id":"proj-1","confirm_high_cost":true}"#, "MCP_SERVER_DERIVED_REJECTED: "),
+        ("preview_operations", r#"{"project_id":"proj-1","expected_base_version":1}"#, "MCP_INVALID_ARGUMENT: "),
+        ("validate_operations", r#"{"project_id":"proj-1","semantic_ops":[{"kind":"add","sql":"SELECT 1"}]}"#, "MCP_INVALID_ARGUMENT: "),
+        ("analysis_propose_dashboard", r#"{"project_id":"proj-1","query":{"raw_sql":"SELECT 1"},"title":"t"}"#, "MCP_INVALID_ARGUMENT: "),
+        ("request_authoring_proposal", r#"{"project_id":"proj-leak","message":"leak probe"}"#, "MCP_OUTPUT_BLOCKED: The tool result was blocked by the output safety policy."),
+    ] {
+        refuses(call_tool(port, ALPHA, name, args)?, code)?
+    }
+    let unknown = call_tool(port, ALPHA, "nonexistent_tool", "{}")?
+    let message = text_at(unknown, "error.message")
+    expect(at(unknown, "error.code") == std.json.Value.from_i64(-32601) && message.contains("nonexistent_tool") && message.contains("tools/list"), "an unknown tool is named")?
+}
+
+priv fn count_seen(seen: Vec<Seen>, target: str, needle: str) -> u64 {
+    let count: u64 = 0
+    for one in seen {
+        if one.target == target && one.body.contains(needle) { count += 1 }
+    }
+    count
+}
+
+priv fn recorded_requests() needs { Ledger } fails { Failed } {
+    let seen = Ledger.all()
+    let forwarded: u64 = 0
+    let limited: u64 = 0
+    for one in seen {
+        expect(one.authorization.starts_with("Bearer "), "every request is authenticated")?
+        expect(!one.target.contains("/authoring/drafts"), "drafts are never written")?
+        if one.method == "POST" && !one.target.ends_with("/analysis") {
+            forwarded += 1
+            if one.authorization == "Bearer tok-readonly-444" { limited += 1 }
+        }
+    }
+    expect(forwarded == 7 && limited == 1, "seven authoring requests are forwarded, got $forwarded and $limited")?
+    expect(count_seen(seen, "/api/projects/proj-1/analysis", "18446744073709551617") == 1, "the exact integer is sent")?
+    expect(count_seen(seen, "/api/projects/proj-1/authoring/operations/validate", "\"target\":\"metric\"") == 1, "the validation is sent")?
+    expect(count_seen(seen, "/api/projects/proj-1/authoring/operations/preview", "") == 1, "the preview is sent")?
+    expect(count_seen(seen, "/api/projects/proj-1/agent/proposals", "\"message\":\"Remove total\"") == 1, "the proposal is sent")?
+    expect(count_seen(seen, "/api/projects/proj-1/agent/dashboard-proposals", "\"title\":\"Visible total\"") == 1, "the title is trimmed")?
+}
+
+pub fn per_request_identity(port: u16) needs { Wires, Ledger, std.tasks.Tasks } fails { Failed } {
+    refused_before_upstream(port)?
+    token_answers(port)?
+    isolated_reads(port)?
+    authoring_calls(port)?
+    recorded_requests()?
+}
+
+pub fn bounded_backend(port: u16) needs { Wires, Ledger } fails { Failed } {
+    refuses(call_tool(port, ALPHA, "inspect_project", r#"{"project_id":"proj-moved"}"#)?, "MCP_SERVICE_UNAVAILABLE: Backend returned a prohibited redirect.")?
+    refuses(call_tool(port, ALPHA, "inspect_project", r#"{"project_id":"proj-huge"}"#)?, "MCP_RESPONSE_TOO_LARGE: ")?
+    refuses(call_tool(port, ALPHA, "inspect_project", r#"{"project_id":"proj-slow"}"#)?, "MCP_TIMEOUT: ")?
+    for one in Ledger.all() { expect(!one.target.contains("steal"), "a redirect is never followed")? }
+}
+
+pub fn limits(port: u16) needs { Wires, std.tasks.Tasks } fails { Failed } {
+    expect(status_of(port, "Bearer tok-slow", "origin: http://127.0.0.1:3000\r\n", "{}")? == 403, "no origin is allowed by default")?
+    let foreign = exchange(port, "POST /mcp HTTP/1.1\r\nhost: evil.internal\r\nauthorization: Bearer tok-slow\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")?
+    expect(foreign.status == 403, "a foreign host is refused, got ${foreign.status}")?
+    let huge = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"pad\":\"${"a".repeat(3000)}\"}}"
+    expect(status_of(port, "Bearer tok-slow", "", huge)? == 413, "an oversized body is refused")?
+    scope {
+        let first = fork { try status_of(port, "Bearer tok-slow", "", LISTING) }
+        pause(100000000)
+        let second = try status_of(port, "Bearer tok-slow", "", LISTING)
+        let one = first.join_ok()
+        expect(one? == 200, "the first request is served")?
+        expect(second? == 429, "the second one is limited")?
+    }
+}
+
+pub fn unreachable(port: u16) needs { Wires } fails { Failed } {
+    let reply = exchange(port, request_text(port, ALPHA, "", LISTING))?
+    expect(reply.status == 503 && reply.body == r#"{"error":"AUTH_SERVICE_UNAVAILABLE"}"#, "an unreachable backend fails closed, got ${reply.status} ${reply.body}")?
+}
+
+pub fn idle_connections(port: u16) needs { Wires, std.tasks.Tasks } fails { Failed } {
+    let first = dial(port)?
+    put(mut first, "GET /mcp HTTP/1.1\r\nHost: ")
+    let second = try dial(port)
+    let .Ok(other) = move second else {
+        hang_up(move first)
+        fail Failed { what: "a second connection opens" }
+    }
+    put(mut other, "GET /mcp HTTP/1.1\r\nHost: ")
+    pause(100000000)
+    let started = std.sys.Clock.now()
+    let excess: Result<bool, Failed> = try { let line = dial(port)?; let got = more(mut line); hang_up(move line); got }
+    let waited_ms = (std.sys.Clock.now() - started) / 1000000
+    put(mut first, "127.0.0.1\r\n\r\n")
+    let answered = try take_message(mut first)
+    hang_up(move first)
+    hang_up(move other)
+    expect(!excess? && waited_ms < 500, "a connection over the limit is closed, waited $waited_ms ms")?
+    expect(answered?.head.starts_with("HTTP/1.1 401"), "an idle connection can still finish")?
+}

@@ -1,0 +1,169 @@
+namespace dv.knowledge_projection
+
+priv const PRESENTATION_IR_KEYS: [str; 6] = ["schema_version", "doc_id", "title", "theme", "pages", "metadata"]
+priv const THEME_KEYS: [str; 11] = [
+    "font_family", "font_size_pt", "primary_color", "background_color", "card_background_color", "text_color",
+    "color_palette", "border_color", "border_width_px", "border_radius_px", "shadow_enabled",
+]
+priv const ACCESSIBILITY_KEYS: [str; 5] = [
+    "alt_text", "aria_label", "tab_index", "screen_reader_summary", "high_contrast_aware",
+]
+priv const PRESENTATION_PAGE_KEYS: [str; 10] = [
+    "page_id", "name", "display_name", "is_hidden", "width", "height", "theme", "accessibility", "visuals",
+    "properties",
+]
+priv const VISUAL_KEYS: [str; 10] = [
+    "visual_id", "intent", "title", "subtitle", "geometry", "bindings", "style", "accessibility", "is_visible",
+    "properties",
+]
+priv const GEOMETRY_KEYS: [str; 7] = ["x", "y", "width", "height", "z_index", "layout_mode", "padding"]
+priv const DATA_BINDING_KEYS: [str; 7] = [
+    "binding_id", "field_name", "role", "aggregation", "format_string", "display_name", "sort_order",
+]
+priv const INTERACTION_IR_KEYS: [str; 5] = ["schema_version", "doc_id", "global_filters", "pages", "metadata"]
+priv const INTERACTION_PAGE_KEYS: [str; 7] = [
+    "page_id", "selections", "filters", "cross_filters", "drills", "tooltips", "navigations",
+]
+priv const SELECTION_KEYS: [str; 6] = [
+    "selection_id", "source_visual_id", "target_field", "mode", "selected_values", "is_cleared_on_deselect",
+]
+priv const INTERACTION_FILTER_KEYS: [str; 8] = [
+    "filter_id", "name", "target_field", "operator", "values", "scope", "target_visual_ids", "is_interactive_slicer",
+]
+priv const CROSS_FILTER_KEYS: [str; 5] = [
+    "rule_id", "source_visual_id", "target_visual_ids", "behavior", "bidirectional",
+]
+priv const DRILL_KEYS: [str; 7] = [
+    "drill_id", "target_visual_id", "hierarchy_levels", "current_level_index", "allow_drill_down", "allow_drill_up",
+    "drill_through_page_id",
+]
+priv const TOOLTIP_KEYS: [str; 6] = ["tooltip_id", "source_visual_id", "kind", "fields", "target_page_id", "trigger"]
+priv const NAVIGATION_KEYS: [str; 6] = [
+    "action_id", "trigger_source_id", "kind", "target_page_id", "target_url", "parameters",
+]
+
+priv struct ListRule {
+    list_code: str
+    message: str
+    item_code: str
+    unknown_code: str
+}
+
+priv fn check_list(map: std.json.Value, key: str, allowed: [str], rule: ListRule, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(map, key) else { return }
+    let .List { items } = found else { fail invalid(rule.list_code, rule.message) }
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), rule.item_code)?
+        check_keys(items.get(i), allowed, rule.unknown_code)?
+    }
+}
+
+priv fn check_part(map: std.json.Value, key: str, allowed: [str], codes: PartCodes, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(map, key) else { return }
+    tick(mut tracker)?
+    check_object(found, codes.invalid)?
+    check_keys(found, allowed, codes.unknown)?
+}
+
+priv struct PartCodes {
+    invalid: str
+    unknown: str
+}
+
+priv fn check_theme(map: std.json.Value, key: str, mut tracker: Tracker) fails { ProjectionError } {
+    let codes = PartCodes { invalid: "invalid_presentation_theme", unknown: "unknown_presentation_theme_field" }
+    check_part(map, key, THEME_KEYS, codes, mut tracker)?
+}
+
+priv fn check_accessibility(map: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    let codes = PartCodes { invalid: "invalid_accessibility", unknown: "unknown_accessibility_field" }
+    check_part(map, "accessibility", ACCESSIBILITY_KEYS, codes, mut tracker)?
+}
+
+priv fn check_optional_object(map: std.json.Value, key: str, code: str) fails { ProjectionError } {
+    let .Some(found) = present(map, key) else { return }
+    check_object(found, code)?
+}
+
+priv fn check_visual(visual: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    tick(mut tracker)?
+    check_object(visual, "invalid_visual")?
+    check_keys(visual, VISUAL_KEYS, "unknown_visual_field")?
+    let geometry = PartCodes { invalid: "invalid_geometry", unknown: "unknown_geometry_field" }
+    check_part(visual, "geometry", GEOMETRY_KEYS, geometry, mut tracker)?
+    check_theme(visual, "style", mut tracker)?
+    check_accessibility(visual, mut tracker)?
+    check_optional_object(visual, "properties", "invalid_visual_properties")?
+    let rule = ListRule {
+        list_code: "invalid_bindings", message: "bindings must be an array",
+        item_code: "invalid_binding", unknown_code: "unknown_binding_field",
+    }
+    check_list(visual, "bindings", DATA_BINDING_KEYS, rule, mut tracker)?
+}
+
+priv fn check_presentation(document: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    tick(mut tracker)?
+    check_keys(document, PRESENTATION_IR_KEYS, "unknown_presentation_field")?
+    check_theme(document, "theme", mut tracker)?
+    check_optional_object(document, "metadata", "invalid_presentation_metadata")?
+    let pages = required_list(document, "pages", invalid("invalid_presentation", "presentation pages must be array"))?
+    for i in 0..pages.len() {
+        let .Some(page) = pages.at_view(i) else { break }
+        tick(mut tracker)?
+        check_object(page, "invalid_presentation_page")?
+        check_keys(page, PRESENTATION_PAGE_KEYS, "unknown_page_field")?
+        check_theme(page, "theme", mut tracker)?
+        check_accessibility(page, mut tracker)?
+        check_optional_object(page, "properties", "invalid_page_properties")?
+        let .Some(visuals) = present(page, "visuals") else { continue }
+        let .List { items } = visuals else { fail invalid("invalid_visuals", "visuals must be an array") }
+        for at in 0..items.len() { check_visual(items.get(at), mut tracker)? }
+    }
+}
+
+priv fn check_filters(map: std.json.Value, key: str, mut tracker: Tracker) fails { ProjectionError } {
+    let rule = ListRule {
+        list_code: "invalid_interaction", message: "filter list must be an array",
+        item_code: "invalid_interaction_filter", unknown_code: "unknown_filter_field",
+    }
+    check_list(map, key, INTERACTION_FILTER_KEYS, rule, mut tracker)?
+}
+
+priv fn page_rule(kind: str, plural: str) -> ListRule {
+    ListRule {
+        list_code: "invalid_$kind", message: "$plural must be an array",
+        item_code: "invalid_$kind", unknown_code: "unknown_${kind}_field",
+    }
+}
+
+priv fn check_navigations(page: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(page, "navigations") else { return }
+    let .List { items } = found else { fail invalid("invalid_navigation", "navigations must be an array") }
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), "invalid_navigation")?
+        check_keys(items.get(i), NAVIGATION_KEYS, "unknown_navigation_field")?
+        check_optional_object(items.get(i), "parameters", "invalid_navigation_parameters")?
+    }
+}
+
+priv fn check_interaction(document: std.json.Value, mut tracker: Tracker) fails { ProjectionError } {
+    tick(mut tracker)?
+    check_keys(document, INTERACTION_IR_KEYS, "unknown_interaction_field")?
+    check_optional_object(document, "metadata", "invalid_interaction_metadata")?
+    check_filters(document, "global_filters", mut tracker)?
+    let pages = required_list(document, "pages", invalid("invalid_interaction", "interaction pages must be array"))?
+    for i in 0..pages.len() {
+        let .Some(page) = pages.at_view(i) else { break }
+        tick(mut tracker)?
+        check_object(page, "invalid_interaction_page")?
+        check_keys(page, INTERACTION_PAGE_KEYS, "unknown_page_field")?
+        check_list(page, "selections", SELECTION_KEYS, page_rule("selection", "selections"), mut tracker)?
+        check_filters(page, "filters", mut tracker)?
+        check_list(page, "cross_filters", CROSS_FILTER_KEYS, page_rule("cross_filter", "cross_filters"), mut tracker)?
+        check_list(page, "drills", DRILL_KEYS, page_rule("drill", "drills"), mut tracker)?
+        check_list(page, "tooltips", TOOLTIP_KEYS, page_rule("tooltip", "tooltips"), mut tracker)?
+        check_navigations(page, mut tracker)?
+    }
+}

@@ -1,0 +1,1075 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Seek};
+
+use serde_json::{Map, Value, json};
+use zip::ZipArchive;
+
+use crate::archive::{parse_json_text, read_archive_json};
+use crate::error::{MAX_JSON_BYTES, PbixModelError, PbixResult};
+use crate::types::{POWER_BI_ORIGIN, SourceNode, stable_node_id};
+
+fn pbir_source_entity(expr: &Value) -> Option<&str> {
+    let map = expr.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let source = map.get("SourceRef")?.as_object()?;
+    if source.len() != 1 {
+        return None;
+    }
+    source
+        .get("Entity")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn pbir_hierarchy_level(expr: &Value) -> PbixResult<Vec<String>> {
+    let obj = expr
+        .as_object()
+        .filter(|m| m.len() == 2 && m.contains_key("Expression") && m.contains_key("Level"))
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let source_obj = obj["Expression"]
+        .as_object()
+        .filter(|m| m.len() == 1)
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let hier = source_obj
+        .get("Hierarchy")
+        .and_then(Value::as_object)
+        .filter(|m| m.len() == 2 && m.contains_key("Expression") && m.contains_key("Hierarchy"))
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let name = hier["Hierarchy"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let level = obj["Level"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let owner = &hier["Expression"];
+    if let Some(entity) = pbir_source_entity(owner) {
+        return Ok(vec![entity.to_owned(), name.to_owned(), level.to_owned()]);
+    }
+    let variation = owner
+        .as_object()
+        .filter(|m| m.len() == 1)
+        .and_then(|m| m.get("PropertyVariationSource"))
+        .and_then(Value::as_object)
+        .filter(|m| {
+            m.len() == 3
+                && m.contains_key("Expression")
+                && m.contains_key("Name")
+                && m.contains_key("Property")
+        })
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let entity = pbir_source_entity(&variation["Expression"])
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let var_name = variation["Name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    let col = variation["Property"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    Ok(vec![
+        entity.to_owned(),
+        col.to_owned(),
+        var_name.to_owned(),
+        name.to_owned(),
+        level.to_owned(),
+    ])
+}
+
+fn pbir_aggregate_name(code: u64) -> Option<&'static str> {
+    match code {
+        0 => Some("sum"),
+        1 => Some("avg"),
+        2 => Some("count_distinct"),
+        3 => Some("min"),
+        4 => Some("max"),
+        5 => Some("count"),
+        _ => None,
+    }
+}
+
+type ModelFields = HashSet<(String, String)>;
+
+fn pbir_projection_config(data: &Value, known: Option<&ModelFields>) -> PbixResult<Option<Value>> {
+    let Some(visual) = data.get("visual").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(state) = visual
+        .get("query")
+        .and_then(|q| q.get("queryState"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    if state.is_empty() {
+        return Ok(None);
+    }
+    let mut projections = Map::new();
+    for (role, bucket) in state {
+        let items = bucket
+            .get("projections")
+            .and_then(Value::as_array)
+            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+        let mut normalized = Vec::with_capacity(items.len());
+        for item in items {
+            let field = item
+                .get("field")
+                .and_then(Value::as_object)
+                .filter(|m| m.len() == 1)
+                .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+            let (kind, expression) = field
+                .iter()
+                .next()
+                .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+            let (entity, name, op, level): (String, String, Option<&str>, Option<String>) =
+                match kind.as_str() {
+                    "Column" | "Measure" => {
+                        let obj = expression
+                            .as_object()
+                            .filter(|m| {
+                                m.len() == 2
+                                    && m.contains_key("Expression")
+                                    && m.contains_key("Property")
+                            })
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let ent = pbir_source_entity(&obj["Expression"])
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let prop = obj["Property"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        (ent.to_owned(), prop.to_owned(), None, None)
+                    }
+                    "Aggregation" => {
+                        let obj = expression
+                            .as_object()
+                            .filter(|m| {
+                                m.len() == 2
+                                    && m.contains_key("Expression")
+                                    && m.contains_key("Function")
+                            })
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let func = obj["Function"]
+                            .as_u64()
+                            .and_then(pbir_aggregate_name)
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let col = obj["Expression"]
+                            .as_object()
+                            .filter(|m| m.len() == 1)
+                            .and_then(|m| m.get("Column"))
+                            .and_then(Value::as_object)
+                            .filter(|m| {
+                                m.len() == 2
+                                    && m.contains_key("Expression")
+                                    && m.contains_key("Property")
+                            })
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let ent = pbir_source_entity(&col["Expression"])
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let prop = col["Property"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        (ent.to_owned(), prop.to_owned(), Some(func), None)
+                    }
+                    "HierarchyLevel" => {
+                        let key = pbir_hierarchy_level(expression)?;
+                        let lvl = key.last().cloned();
+                        (key[0].clone(), key[1].clone(), None, lvl)
+                    }
+                    "GroupRef" => {
+                        let obj = expression
+                            .as_object()
+                            .filter(|m| {
+                                m.len() == 3
+                                    && m.contains_key("Expression")
+                                    && m.contains_key("Property")
+                                    && m.contains_key("GroupedColumns")
+                            })
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let ent = pbir_source_entity(&obj["Expression"])
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let target = obj["Property"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let grouped = obj["GroupedColumns"]
+                            .as_array()
+                            .filter(|a| !a.is_empty())
+                            .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                        let mut seen = HashSet::new();
+                        for g in grouped {
+                            let col = g
+                                .as_object()
+                                .filter(|m| m.len() == 1)
+                                .and_then(|m| m.get("Column"))
+                                .and_then(Value::as_object)
+                                .filter(|m| {
+                                    m.len() == 2
+                                        && m.contains_key("Expression")
+                                        && m.contains_key("Property")
+                                })
+                                .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                            if pbir_source_entity(&col["Expression"]) != Some(ent) {
+                                return Err(PbixModelError::invalid("ValueError"));
+                            }
+                            let gname = col["Property"]
+                                .as_str()
+                                .filter(|s| !s.is_empty() && *s != target)
+                                .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+                            if !seen.insert(gname.to_owned()) {
+                                return Err(PbixModelError::invalid("ValueError"));
+                            }
+                        }
+                        (ent.to_owned(), target.to_owned(), None, None)
+                    }
+                    _ => return Err(PbixModelError::invalid("ValueError")),
+                };
+            if known.is_some_and(|fields| !fields.contains(&(entity.clone(), name.clone()))) {
+                return Err(PbixModelError::invalid("ValueError"));
+            }
+            let escaped = entity.replace('\'', "''");
+            let mut ref_obj = Map::new();
+            ref_obj.insert(
+                "queryRef".to_owned(),
+                Value::String(format!("'{escaped}'[{name}]")),
+            );
+            if let Some(lvl) = level {
+                ref_obj.insert("hierarchy_level".to_owned(), Value::String(lvl));
+            }
+            if let Some(agg) = op {
+                ref_obj.insert("aggregation".to_owned(), Value::String(agg.to_owned()));
+            }
+            normalized.push(Value::Object(ref_obj));
+        }
+        projections.insert(role.clone(), Value::Array(normalized));
+    }
+    let visual_type = visual
+        .get("visualType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Ok(Some(json!({
+        "singleVisual": {
+            "visualType": visual_type,
+            "projections": projections,
+        }
+    })))
+}
+
+fn read_embedded_member<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    members: &HashMap<String, usize>,
+    key: &str,
+    identity: Option<&str>,
+) -> PbixResult<Value> {
+    let &idx = members
+        .get(key)
+        .ok_or_else(|| PbixModelError::invalid("Missing PBIX report layout"))?;
+    let raw = read_archive_json(archive, idx)?;
+    let stripped = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
+    let text = std::str::from_utf8(stripped).map_err(|_| PbixModelError::invalid("ValueError"))?;
+    let data = parse_json_text(text)?;
+    if !data.is_object() {
+        return Err(PbixModelError::invalid("Invalid PBIR report member"));
+    }
+    if let Some(id) = identity
+        && data.get("name").and_then(Value::as_str) != Some(id)
+    {
+        return Err(PbixModelError::invalid("Invalid PBIR report member"));
+    }
+    Ok(data)
+}
+
+fn is_navigator(node: &SourceNode) -> bool {
+    node.attributes.get("visual_type").and_then(Value::as_str) == Some("bookmarkNavigator")
+}
+
+fn bookmark_tree<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    members: &HashMap<String, usize>,
+) -> Value {
+    let Ok(listing) = read_embedded_member(archive, members, "bookmarks/bookmarks.json", None)
+    else {
+        return Value::Null;
+    };
+    let mut read = |id: &Value| {
+        let name = id.as_str().unwrap_or_default();
+        let key = format!("bookmarks/{name}.bookmark.json");
+        read_embedded_member(archive, members, &key, Some(name))
+            .unwrap_or_else(|_| json!({"name": name}))
+    };
+    listing["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| match item["children"].as_array() {
+            None => read(&item["name"]),
+            Some(children) => json!({
+                "name": item["name"],
+                "displayName": item["displayName"],
+                "children": children.iter().map(&mut read).collect::<Vec<_>>()
+            }),
+        })
+        .collect()
+}
+
+fn add_navigators<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    members: &HashMap<String, usize>,
+    nodes: &mut [SourceNode],
+) {
+    if !nodes
+        .iter()
+        .any(|page| page.children.iter().any(is_navigator))
+    {
+        return;
+    }
+    let bookmarks = bookmark_tree(archive, members);
+    let pages: Vec<(String, bool)> = nodes
+        .iter()
+        .filter_map(|page| {
+            let id = page.attributes.get("page_id")?.as_str()?;
+            let raw = page.raw_payload.as_ref()?;
+            Some((id.to_owned(), raw["type"] == "Tooltip"))
+        })
+        .collect();
+    for page in nodes {
+        let Some(page_id) = page.attributes.get("page_id").and_then(Value::as_str) else {
+            continue;
+        };
+        for node in page.children.iter_mut().filter(|node| is_navigator(node)) {
+            if let Some(raw) = node.raw_payload.as_mut().filter(|raw| raw.is_object()) {
+                raw["pbix_navigator"] = json!(dataviz_core_pbi_analyzers::pbir_navigator(
+                    &raw["visual"],
+                    &bookmarks,
+                    &pages,
+                    page_id
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn read_embedded_report<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    report_name: &str,
+) -> PbixResult<(SourceNode, usize)> {
+    let mut members: HashMap<String, usize> = HashMap::new();
+    let mut pages: HashMap<String, String> = HashMap::new();
+    let mut visuals: HashMap<String, BTreeMap<String, String>> = HashMap::new();
+    let mut bookmarks: HashMap<String, usize> = HashMap::new();
+    let mut bookmark_size = 0u64;
+    let mut total_size = 0u64;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|_| PbixModelError::invalid("BadZipFile"))?;
+        let raw_path = entry
+            .name()
+            .map_err(|_| PbixModelError::invalid("BadZipFile"))?
+            .replace('\\', "/");
+        if raw_path.len() <= "report/definition/".len()
+            || !raw_path[.."report/definition/".len()].eq_ignore_ascii_case("report/definition/")
+        {
+            continue;
+        }
+        let key = raw_path["Report/definition/".len()..].to_owned();
+        let parts: Vec<&str> = key.split('/').collect();
+        match parts.as_slice() {
+            ["report.json"] | ["pages", "pages.json"] => {}
+            ["pages", page, "page.json"] => {
+                pages.insert((*page).to_owned(), key.clone());
+            }
+            ["pages", page, "visuals", visual, "visual.json"] => {
+                visuals
+                    .entry((*page).to_owned())
+                    .or_default()
+                    .insert((*visual).to_owned(), key.clone());
+            }
+            ["bookmarks", _] => {
+                bookmark_size = bookmark_size.saturating_add(entry.size());
+                if bookmark_size <= MAX_JSON_BYTES as u64 {
+                    bookmarks.insert(key, i);
+                }
+                continue;
+            }
+            _ => continue,
+        }
+        if members.insert(key, i).is_some() {
+            return Err(PbixModelError::invalid("Duplicate PBIR report member"));
+        }
+        total_size = total_size
+            .checked_add(entry.size())
+            .filter(|&s| s <= MAX_JSON_BYTES as u64)
+            .ok_or_else(|| PbixModelError::budget("output_limit"))?;
+    }
+
+    let metadata = read_embedded_member(archive, &members, "pages/pages.json", None)?;
+    let order: Vec<String> = metadata
+        .get("pageOrder")
+        .and_then(Value::as_array)
+        .ok_or_else(|| PbixModelError::invalid("Missing or ambiguous PBIR pages"))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| PbixModelError::invalid("Missing or ambiguous PBIR pages"))
+        })
+        .collect::<PbixResult<Vec<_>>>()?;
+    let order_set: HashSet<&str> = order.iter().map(String::as_str).collect();
+    let pages_set: HashSet<&str> = pages.keys().map(String::as_str).collect();
+    if order.len() != pages.len()
+        || order_set != pages_set
+        || visuals.keys().any(|k| !pages.contains_key(k))
+    {
+        return Err(PbixModelError::invalid("Missing or ambiguous PBIR pages"));
+    }
+
+    let mut report_children = vec![SourceNode {
+        node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name, "pages"]),
+        kind: "unknown".to_owned(),
+        origin_kind: POWER_BI_ORIGIN.to_owned(),
+        origin_tag: "pages_metadata".to_owned(),
+        name: "pages.json".to_owned(),
+        attributes: Map::from_iter([("page_order".to_owned(), json!(order))]),
+        raw_payload: Some(metadata),
+        children: Vec::new(),
+    }];
+
+    for page_id in &order {
+        let mut page_children = Vec::new();
+        if let Some(page_visuals) = visuals.get(page_id) {
+            for (vid, key) in page_visuals {
+                let data = read_embedded_member(archive, &members, key, Some(vid))?;
+                if let Some(obj) = data.as_object() {
+                    if obj
+                        .keys()
+                        .any(|k| k.starts_with("pbix_") || k == "config" || k == "original_query")
+                    {
+                        return Err(PbixModelError::invalid("Reserved PBIR visual property"));
+                    }
+                    let has_visual = obj
+                        .get("visual")
+                        .or_else(|| obj.get("visualGroup"))
+                        .is_some_and(Value::is_object);
+                    let has_pos = obj.get("position").is_some_and(Value::is_object);
+                    if !has_visual || !has_pos {
+                        return Err(PbixModelError::invalid("Invalid PBIR visual"));
+                    }
+                }
+                let visual_type = data
+                    .get("visual")
+                    .and_then(|v| v.get("visualType"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let visual_name = if !visual_type.is_empty() {
+                    visual_type.clone()
+                } else if data.get("visualGroup").is_some() {
+                    "visualGroup".to_owned()
+                } else {
+                    vid.clone()
+                };
+                page_children.push(SourceNode {
+                    node_id: stable_node_id(
+                        POWER_BI_ORIGIN,
+                        &["report", report_name, "page", page_id, "visual", vid],
+                    ),
+                    kind: "visual".to_owned(),
+                    origin_kind: POWER_BI_ORIGIN.to_owned(),
+                    origin_tag: "visual".to_owned(),
+                    name: visual_name,
+                    attributes: Map::from_iter([
+                        ("visual_id".to_owned(), Value::String(vid.clone())),
+                        ("visual_type".to_owned(), Value::String(visual_type)),
+                    ]),
+                    raw_payload: Some(data),
+                    children: Vec::new(),
+                });
+            }
+        }
+        let page_data = read_embedded_member(archive, &members, &pages[page_id], Some(page_id))?;
+        let display_name = match page_data.get("displayName") {
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(Value::String(_)) | None => page_id.clone(),
+            Some(_) => return Err(PbixModelError::invalid("Invalid PBIR page title")),
+        };
+        let mut page_attrs = Map::new();
+        page_attrs.insert("page_id".to_owned(), Value::String(page_id.clone()));
+        page_attrs.insert(
+            "width".to_owned(),
+            page_data.get("width").cloned().unwrap_or(Value::Null),
+        );
+        page_attrs.insert(
+            "height".to_owned(),
+            page_data.get("height").cloned().unwrap_or(Value::Null),
+        );
+        report_children.push(SourceNode {
+            node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name, "page", page_id]),
+            kind: "page".to_owned(),
+            origin_kind: POWER_BI_ORIGIN.to_owned(),
+            origin_tag: "page".to_owned(),
+            name: display_name,
+            attributes: page_attrs,
+            raw_payload: Some(page_data),
+            children: page_children,
+        });
+    }
+
+    add_navigators(archive, &bookmarks, &mut report_children);
+
+    let report_data = read_embedded_member(archive, &members, "report.json", None)?;
+    let mut final_children = vec![SourceNode {
+        node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name, "config"]),
+        kind: "unknown".to_owned(),
+        origin_kind: POWER_BI_ORIGIN.to_owned(),
+        origin_tag: "report_config".to_owned(),
+        name: "report.json".to_owned(),
+        attributes: Map::new(),
+        raw_payload: Some(report_data),
+        children: Vec::new(),
+    }];
+    final_children.extend(report_children);
+
+    let report_node = SourceNode {
+        node_id: stable_node_id(POWER_BI_ORIGIN, &["report", report_name]),
+        kind: "datasource".to_owned(),
+        origin_kind: POWER_BI_ORIGIN.to_owned(),
+        origin_tag: "report".to_owned(),
+        name: report_name.to_owned(),
+        attributes: Map::from_iter([("format".to_owned(), Value::String("pbir".to_owned()))]),
+        raw_payload: None,
+        children: final_children,
+    };
+
+    let doc_root = SourceNode {
+        node_id: stable_node_id(POWER_BI_ORIGIN, &["pbix", report_name]),
+        kind: "document".to_owned(),
+        origin_kind: POWER_BI_ORIGIN.to_owned(),
+        origin_tag: "pbix".to_owned(),
+        name: report_name.to_owned(),
+        attributes: Map::from_iter([
+            ("format".to_owned(), Value::String("pbix".to_owned())),
+            ("mode".to_owned(), Value::String("layout_only".to_owned())),
+        ]),
+        raw_payload: None,
+        children: vec![report_node],
+    };
+    Ok((doc_root, members.len()))
+}
+
+fn build_hierarchy_column_map(
+    model_node: Option<&SourceNode>,
+) -> HashMap<(String, String, String), Option<String>> {
+    let mut resolved: HashMap<(String, String, String), Option<String>> = HashMap::new();
+    let Some(model) = model_node else {
+        return resolved;
+    };
+    for table in &model.children {
+        if table.origin_tag != "table" {
+            continue;
+        }
+        for hierarchy in &table.children {
+            if hierarchy.origin_tag != "hierarchy" {
+                continue;
+            }
+            let (Some(levels), Some(columns)) = (
+                hierarchy.attributes.get("levels").and_then(Value::as_array),
+                hierarchy
+                    .attributes
+                    .get("level_columns")
+                    .and_then(Value::as_array),
+            ) else {
+                continue;
+            };
+            if levels.len() != columns.len() {
+                continue;
+            }
+            for (lvl, col) in levels.iter().zip(columns.iter()) {
+                let Some(lvl_name) = lvl.as_str() else {
+                    continue;
+                };
+                let key = (
+                    table.name.clone(),
+                    hierarchy.name.clone(),
+                    lvl_name.to_owned(),
+                );
+                let valid = col
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .filter(|_| !resolved.contains_key(&key))
+                    .map(str::to_owned);
+                resolved.insert(key, valid);
+            }
+        }
+    }
+    resolved
+}
+
+fn model_fields(model: &SourceNode) -> ModelFields {
+    model
+        .children
+        .iter()
+        .filter(|table| table.origin_tag == "table")
+        .flat_map(|table| {
+            table
+                .children
+                .iter()
+                .map(|field| (table.name.clone(), field.name.clone()))
+        })
+        .collect()
+}
+
+fn take_visual_calculations(raw: &mut Value) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(query) = raw
+        .get_mut("visual")
+        .and_then(|visual| visual.get_mut("query"))
+        .and_then(Value::as_object_mut)
+    else {
+        return names;
+    };
+    let buckets = query
+        .get_mut("queryState")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|state| state.values_mut());
+    for bucket in buckets {
+        if let Some(items) = bucket.get_mut("projections").and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                let calculation = &item["field"]["NativeVisualCalculation"];
+                if calculation.is_object() {
+                    names.push(calculation["Name"].as_str().unwrap_or_default().to_owned());
+                }
+                !calculation.is_object()
+            });
+        }
+    }
+    let sorted_by_one = query
+        .get("sortDefinition")
+        .and_then(|sort| sort.get("sort"))
+        .and_then(Value::as_array)
+        .is_some_and(|keys| {
+            keys.iter()
+                .any(|key| key["field"]["NativeVisualCalculation"].is_object())
+        });
+    if sorted_by_one && let Some(sort) = query.get_mut("sortDefinition") {
+        *sort = Value::Null;
+    }
+    names
+}
+
+fn without_query(mut raw: Value) -> Value {
+    let query = raw
+        .get_mut("visual")
+        .and_then(|visual| visual.get_mut("query"))
+        .map(Value::take);
+    if let Some(visual) = raw.as_object_mut() {
+        visual.insert("pbix_bindings".to_owned(), json!([]));
+        if let Some(query) = query {
+            visual.insert("original_query".to_owned(), query);
+        }
+    }
+    raw
+}
+
+pub(crate) struct BoundReport {
+    pub root: SourceNode,
+    pub visual_calculations: Vec<String>,
+}
+
+pub(crate) fn bind_embedded_report(
+    mut root: SourceNode,
+    model_node: Option<&SourceNode>,
+) -> PbixResult<BoundReport> {
+    let mut visual_calculations = Vec::new();
+    if root.children.first().map(|c| c.origin_tag.as_str()) != Some("report") {
+        return Ok(BoundReport {
+            root,
+            visual_calculations,
+        });
+    }
+    let levels = build_hierarchy_column_map(model_node);
+    let known = model_node.map(model_fields);
+
+    fn bind_node(
+        mut node: SourceNode,
+        levels: &HashMap<(String, String, String), Option<String>>,
+        known: Option<&ModelFields>,
+        calculations: &mut Vec<String>,
+    ) -> PbixResult<SourceNode> {
+        if node.kind != "visual" {
+            let mut new_children = Vec::with_capacity(node.children.len());
+            for child in node.children {
+                new_children.push(bind_node(child, levels, known, calculations)?);
+            }
+            node.children = new_children;
+            return Ok(node);
+        }
+        let mut raw = node
+            .raw_payload
+            .take()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        calculations.append(&mut take_visual_calculations(&mut raw));
+        node.raw_payload = Some(match bind_visual(raw.clone(), levels, known) {
+            Ok(bound) => bound,
+            Err(_) => without_query(raw),
+        });
+        Ok(node)
+    }
+
+    fn bind_visual(
+        mut raw: Value,
+        levels: &HashMap<(String, String, String), Option<String>>,
+        known: Option<&ModelFields>,
+    ) -> PbixResult<Value> {
+        let original_query = raw.get("visual").and_then(|v| v.get("query")).cloned();
+        let mut changed = false;
+        if let Some(query_state) = raw
+            .get_mut("visual")
+            .and_then(|v| v.get_mut("query"))
+            .and_then(|q| q.get_mut("queryState"))
+            .and_then(Value::as_object_mut)
+        {
+            for bucket in query_state.values_mut() {
+                let Some(projections) = bucket.get_mut("projections").and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                for item in projections {
+                    let Some(agg) = item
+                        .get_mut("field")
+                        .and_then(|f| f.get_mut("Aggregation"))
+                        .and_then(Value::as_object_mut)
+                    else {
+                        continue;
+                    };
+                    let Some(arg) = agg.get("Expression").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    if arg.len() != 1 || !arg.contains_key("HierarchyLevel") {
+                        continue;
+                    }
+                    let key = pbir_hierarchy_level(&arg["HierarchyLevel"])?;
+                    let resolved = if key.len() == 3 {
+                        levels
+                            .get(&(key[0].clone(), key[1].clone(), key[2].clone()))
+                            .and_then(Clone::clone)
+                    } else {
+                        None
+                    };
+                    let col_name = resolved.ok_or_else(|| {
+                        PbixModelError::invalid("Unresolved PBIR hierarchy aggregate")
+                    })?;
+                    agg.insert(
+                        "Expression".to_owned(),
+                        json!({
+                            "Column": {
+                                "Expression": {"SourceRef": {"Entity": key[0]}},
+                                "Property": col_name,
+                            }
+                        }),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed
+            && let Some(orig) = original_query
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert("original_query".to_owned(), orig);
+        }
+        if let Some(config) = pbir_projection_config(&raw, known)?
+            && let Some(obj) = raw.as_object_mut()
+        {
+            obj.insert("config".to_owned(), config);
+        }
+        Ok(raw)
+    }
+
+    root.children = root
+        .children
+        .into_iter()
+        .map(|c| bind_node(c, &levels, known.as_ref(), &mut visual_calculations))
+        .collect::<PbixResult<Vec<_>>>()?;
+    Ok(BoundReport {
+        root,
+        visual_calculations,
+    })
+}
+
+fn call_pbi_analyzer(op: &str, payload: Value) -> PbixResult<Value> {
+    let request = json!({
+        "protocol": dataviz_core_pbi_analyzers::PROTOCOL,
+        "op": op,
+        "payload": payload,
+    });
+    let encoded = serde_json::to_vec(&request)
+        .map_err(|_| PbixModelError::invalid("invalid_analyzer_request"))?;
+    if encoded.len() > dataviz_core_pbi_analyzers::MAX_REQUEST_BYTES {
+        return Err(PbixModelError::budget("output_limit"));
+    }
+    let response = dataviz_core_pbi_analyzers::process(&encoded);
+    if response.get("protocol").and_then(Value::as_str)
+        != Some(dataviz_core_pbi_analyzers::PROTOCOL)
+    {
+        return Err(PbixModelError::failed("protocol"));
+    }
+    match response.get("status").and_then(Value::as_str) {
+        Some("ok") => response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| PbixModelError::failed("protocol")),
+        Some("rejected") => {
+            let reason = response
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid_payload");
+            if reason == "budget_exceeded" {
+                Err(PbixModelError::budget("output_limit"))
+            } else {
+                Err(PbixModelError::invalid(reason))
+            }
+        }
+        Some("error") => {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ValueError");
+            Err(PbixModelError::invalid(message))
+        }
+        _ => Err(PbixModelError::failed("protocol")),
+    }
+}
+
+pub(crate) fn project_legacy_layout(name: &str, layout_json: &str) -> PbixResult<SourceNode> {
+    let result = call_pbi_analyzer(
+        "pbix_report_layout",
+        json!({
+            "name": name,
+            "layout_json": layout_json,
+        }),
+    )?;
+    serde_json::from_value(result)
+        .map_err(|_| PbixModelError::invalid("Missing projected report layout"))
+}
+
+pub(crate) fn build_partial_ast(
+    stem: &str,
+    name: &str,
+    sanitized_layout: Option<Value>,
+    layout_meta: Map<String, Value>,
+    unsupported: Vec<Value>,
+    data_model_member_present: bool,
+) -> PbixResult<(SourceNode, Map<String, Value>)> {
+    let node_ids = if name == stem {
+        json!({})
+    } else {
+        json!({
+            "report_layout": stable_node_id(POWER_BI_ORIGIN, &["pbix", stem, "report_layout"]),
+            "data_model": stable_node_id(POWER_BI_ORIGIN, &["pbix", stem, "data_model"]),
+        })
+    };
+    let result = call_pbi_analyzer(
+        "pbix_partial_build_ast",
+        json!({
+            "name": name,
+            "node_ids": node_ids,
+            "sanitized_layout": sanitized_layout.unwrap_or(Value::Null),
+            "layout_meta": Value::Object(layout_meta),
+            "unsupported": unsupported,
+            "data_model_member_present": data_model_member_present,
+        }),
+    )?;
+    let root: SourceNode = serde_json::from_value(
+        result
+            .get("root")
+            .cloned()
+            .ok_or_else(|| PbixModelError::invalid("ValueError"))?,
+    )
+    .map_err(|_| PbixModelError::invalid("ValueError"))?;
+    let metadata = result
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| PbixModelError::invalid("ValueError"))?;
+    Ok((root, metadata))
+}
+
+pub(crate) fn build_tom_model_node(stem: &str, model: Value) -> PbixResult<SourceNode> {
+    let node = dataviz_service_migration::pbit::tom_model_node(model, "pbix", stem)
+        .map_err(|_| PbixModelError::invalid("ValueError"))?;
+    serde_json::from_value(node.to_value()).map_err(|_| PbixModelError::invalid("ValueError"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(state: Value) -> SourceNode {
+        let visual = SourceNode {
+            node_id: "v".into(),
+            kind: "visual".into(),
+            origin_kind: POWER_BI_ORIGIN.into(),
+            origin_tag: "visual".into(),
+            name: "lineChart".into(),
+            attributes: Map::new(),
+            raw_payload: Some(json!({"visual": {"visualType": "lineChart", "query": {
+                "queryState": state,
+                "sortDefinition": {"sort": [{"field": {"NativeVisualCalculation": {"Name": "Average"}}}]},
+            }}})),
+            children: Vec::new(),
+        };
+        let parent = |id: &str, tag: &str, child: SourceNode| SourceNode {
+            node_id: id.into(),
+            kind: "unknown".into(),
+            origin_tag: tag.into(),
+            raw_payload: None,
+            children: vec![child],
+            ..visual.clone()
+        };
+        parent("root", "pbix", parent("report", "report", visual.clone()))
+    }
+
+    #[test]
+    fn a_bookmark_navigator_carries_the_bookmarks_of_its_group() {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in [
+            ("report.json", "{}"),
+            ("pages/pages.json", r#"{"pageOrder":["p1"]}"#),
+            ("pages/p1/page.json", r#"{"name":"p1"}"#),
+            (
+                "bookmarks/bookmarks.json",
+                r#"{"items":[{"name":"g","displayName":"G","children":["a","gone"]},{"name":"b"}]}"#,
+            ),
+            (
+                "bookmarks/a.bookmark.json",
+                r#"{"name":"a","displayName":"Hide card","options":{"applyOnlyToTargetVisuals":true,"targetVisualNames":["card"]},"explorationState":{"activeSection":"p1","sections":{"p1":{"visualContainers":{"card":{"singleVisual":{"visualType":"card","objects":{},"display":{"mode":"hidden"}}}}}}}}"#,
+            ),
+            (
+                "pages/p1/visuals/nav/visual.json",
+                r#"{"name":"nav","position":{},"visual":{"visualType":"bookmarkNavigator","objects":{"bookmarks":[{"properties":{"bookmarkGroup":{"expr":{"Literal":{"Value":"'g'"}}}}}]}}}"#,
+            ),
+        ] {
+            writer
+                .start_file(
+                    format!("Report/definition/{name}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+        }
+        let mut archive = ZipArchive::new(writer.finish().unwrap()).unwrap();
+        let (root, _) = read_embedded_report(&mut archive, "sample").unwrap();
+        let raw = root.children[0].children[2].children[0]
+            .raw_payload
+            .as_ref()
+            .unwrap();
+        let expected: Value = serde_json::from_str(
+            r#"[{"kind":"bookmark","target_page":"p1","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"label":"Hide card"},{"kind":"bookmark","target_page":null,"fields":[],"reason":"bookmark state is not supported","label":"gone"}]"#,
+        )
+        .unwrap();
+        assert_eq!(raw["pbix_navigator"], expected);
+    }
+
+    #[test]
+    fn an_unreadable_field_only_affects_its_visual() {
+        let model = json!({"tables": [{
+            "name": "Sales",
+            "columns": [{"name": "Region", "dataType": "string"}],
+            "measures": [{"name": "Total", "expression": "1"}],
+        }]});
+        let model = build_tom_model_node("source", model).unwrap();
+        let field = |kind: &str, entity: &str, name: &str| json!({"field": {kind: {"Expression": {"SourceRef": {"Entity": entity}}, "Property": name}}});
+        let payload = |state: Value| {
+            let bound = bind_embedded_report(report(state), Some(&model)).unwrap();
+            let raw = bound.root.children[0].children[0]
+                .raw_payload
+                .clone()
+                .unwrap();
+            (raw, bound.visual_calculations)
+        };
+
+        let calculation = json!({"field": {"NativeVisualCalculation": {
+            "Language": "dax", "Expression": "MOVINGAVERAGE([Total], 3)", "Name": "Average",
+        }}});
+        let (raw, names) = payload(
+            json!({"Y": {"projections": [field("Measure", "Sales", "Total"), calculation]}}),
+        );
+        assert_eq!(names, ["Average"]);
+        assert_eq!(
+            raw["config"]["singleVisual"]["projections"],
+            json!({"Y": [{"queryRef": "'Sales'[Total]"}]})
+        );
+        assert!(raw["visual"]["query"]["sortDefinition"].is_null());
+        assert!(raw.get("pbix_bindings").is_none());
+
+        for state in [
+            json!({"Y": {"projections": [field("Column", "Time", "Calculation")]}}),
+            json!({"Y": {"projections": [{"field": {"Unknown": {}}}]}}),
+            json!({"Y": {}}),
+        ] {
+            let (raw, names) = payload(state.clone());
+            assert!(names.is_empty());
+            assert_eq!(raw["pbix_bindings"], json!([]));
+            assert!(raw["visual"]["query"].is_null());
+            assert_eq!(raw["original_query"]["queryState"], state);
+            assert!(raw.get("config").is_none());
+        }
+    }
+
+    #[test]
+    fn model_node_keeps_columns_measures_and_relationships() {
+        let model = json!({
+            "tables": [{
+                "name": "Sales",
+                "columns": [
+                    {"name": "Amount", "dataType": "double"},
+                    {"name": "Region", "dataType": "string"},
+                ],
+                "measures": [{"name": "Total", "expression": "SUM(Sales[Amount])"}],
+                "hierarchies": [{
+                    "name": "Geo",
+                    "levels": [{"name": "Area", "column": "Region"}],
+                }],
+            }],
+            "relationships": [{
+                "fromTable": "Sales", "fromColumn": "Region",
+                "toTable": "Regions", "toColumn": "Region",
+            }],
+        });
+        let node = build_tom_model_node("source", model).unwrap();
+        let tags = |nodes: &[SourceNode]| {
+            nodes
+                .iter()
+                .map(|node| (node.origin_tag.clone(), node.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let pair = |tag: &str, name: &str| (tag.to_owned(), name.to_owned());
+        assert_eq!(
+            tags(&node.children),
+            [
+                pair("table", "Sales"),
+                pair("relationship", "Sales_Regions_0")
+            ]
+        );
+        assert_eq!(
+            tags(&node.children[0].children),
+            [
+                pair("column", "Amount"),
+                pair("column", "Region"),
+                pair("measure", "Total"),
+                pair("hierarchy", "Geo"),
+            ]
+        );
+        let levels = build_hierarchy_column_map(Some(&node));
+        let key = ("Sales".to_owned(), "Geo".to_owned(), "Area".to_owned());
+        assert_eq!(levels[&key].as_deref(), Some("Region"));
+    }
+}

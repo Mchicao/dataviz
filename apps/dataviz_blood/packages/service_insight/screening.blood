@@ -1,0 +1,256 @@
+namespace dv.service_insight
+
+priv const MAX_METADATA_DEPTH: u64 = 128
+priv const SECRET_WORDS: [str; 12] = ["password", "passwd", "secret", "token", "api_key", "api-key", "apikey", "api key", "private_key", "private-key", "privatekey", "private key"]
+priv const ASSIGNED_WORDS: [str; 16] = ["password", "passwd", "secret", "token", "api_key", "api-key", "apikey", "api key", "private_key", "private-key", "privatekey", "private key", "pwd", "auth_token", "auth-token", "authorization"]
+priv const SQL_OBJECTS: [str; 15] = ["database", "extension", "function", "index", "materialized", "or", "procedure", "schema", "sequence", "table", "temp", "temporary", "trigger", "unique", "view"]
+priv const ORIGIN_KINDS: [str; 6] = ["tableau", "power_bi", "looker", "qlik", "native", "unknown"]
+priv const IR_KINDS: [str; 4] = ["semantic", "presentation", "interaction", "source"]
+
+pub fn registration_conflict(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 409, "REGISTRATION_CONFLICT") }
+
+pub fn is_agent_principal(principal: str) -> bool { principal.starts_with("agent:") }
+
+priv fn is_ascii_word_byte(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+priv fn is_valid_tenant(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_word_byte(b) && b != '-' { return false }
+    }
+    !value.is_empty() && value.len() <= 128
+}
+
+priv fn is_valid_connector_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 || value.byte(0) < 'a' || value.byte(0) > 'z' { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn is_control(c: u32) -> bool { c < 32 || c >= 127 && c < 160 }
+
+priv fn has_control(value: str) -> bool {
+    for c in value.chars() {
+        if is_control(c) { return true }
+    }
+    false
+}
+
+pub fn is_valid_node_path(value: str) -> bool { !value.is_empty() && value.char_count() <= 512 && !has_control(value) }
+
+priv fn contains_embedded_credentials(value: str) -> bool {
+    let .Some(at) = position(value, "@") else { return false }
+    if at + 1 == value.len() { return false }
+    let colon: Option<u64> = .None
+    for i in 0..at {
+        if value.byte(i) == ':' { colon = .Some(i) }
+    }
+    let .Some(from) = colon else { return false }
+    from + 1 < at && !value[from + 1..at].contains("/")
+}
+
+priv fn contains_userinfo(value: str) -> bool {
+    let has_colon = false
+    let has_at = false
+    for c in value.chars() {
+        if is_whitespace(c) {
+            has_colon = false
+            has_at = false
+            continue
+        }
+        if has_at { return true }
+        if c == ':' { has_colon = true }
+        if c == '@' && has_colon { has_at = true }
+    }
+    false
+}
+
+priv fn contains_secret_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    for word in SECRET_WORDS {
+        if lower.contains(word) { return true }
+    }
+    false
+}
+
+priv fn first_token(text: str) -> str {
+    let out = trimmed_start(text)
+    for (at, c) in out.char_indices() {
+        if is_whitespace(c) { return out[0..at].clone() }
+    }
+    out
+}
+
+priv fn is_credential_token(token: str) -> bool {
+    if token.len() >= 40 { return true }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b >= '0' && b <= '9' || b == '.' || b == ':' || b == '/' || b == '+' || b == '=' || b == '_' || b == '-' { return true }
+    }
+    false
+}
+
+priv fn after_quotes(text: str) -> str {
+    for (at, c) in text.char_indices() {
+        if !is_whitespace(c) && c != 34 && c != 39 { return text[at..].clone() }
+    }
+    ""
+}
+
+priv fn is_assigned(lower: str, word: str) -> bool {
+    let from: u64 = 0
+    while from < lower.len() {
+        let .Some(at) = position(lower[from..].clone(), word) else { break }
+        from += at + word.len()
+        let rest = after_quotes(lower[from..].clone())
+        if (rest.starts_with(":") || rest.starts_with("=")) && !is_blank(rest[1..].clone()) { return true }
+    }
+    false
+}
+
+priv fn contains_secret_assignment(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    for word in ASSIGNED_WORDS {
+        if is_assigned(lower, word) { return true }
+    }
+    if lower.contains("begin ") && lower.contains("private key") { return true }
+    for scheme in ["bearer ", "basic "] {
+        let .Some(at) = position(lower, scheme) else { continue }
+        if is_credential_token(first_token(value[at + scheme.len()..].clone())) { return true }
+    }
+    false
+}
+
+priv fn is_alphanumeric(c: u32) -> bool {
+    let .Some(valid) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(valid)
+}
+
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = text.len()
+    for (at, c) in text.char_indices() {
+        if c == '_' || is_alphanumeric(c) {
+            if start == text.len() { start = at }
+        } else if start < text.len() {
+            out.push(text[start..at].clone())
+            start = text.len()
+        }
+    }
+    if start < text.len() { out.push(text[start..].clone()) }
+    out
+}
+
+priv fn is_sql_statement(segment: str) -> bool {
+    let lower = std.text.ascii_lower_str(segment)
+    let words = words_of(lower)
+    if words.len() < 2 { return words.len() == 1 && words[0] == "select" && lower.contains("*") }
+    let second = words[1].clone()
+    match words[0] {
+        "select" => index_of(words, "from").is_some() || lower.contains("*"),
+        "with" => index_of(words, "as").is_some() && index_of(words, "select").is_some(),
+        "insert" | "merge" => second == "into",
+        "update" => index_of(words[2..], "set").is_some(),
+        "delete" => second == "from",
+        "create" | "alter" | "drop" => words.len() > 2 && index_of(SQL_OBJECTS, second).is_some(),
+        "truncate" => second == "table",
+        "attach" | "detach" => second == "database",
+        "vacuum" => index_of(["analyze", "freeze", "full", "into"], second).is_some(),
+        "pragma" => true,
+        _ => false,
+    }
+}
+
+priv fn starts_with_raw_sql(value: str) -> bool {
+    let from: u64 = 0
+    for i in 0..value.len() + 1 {
+        if i < value.len() && value.byte(i) != ';' { continue }
+        let segment = trimmed_start(value[from..i].clone())
+        if segment.starts_with("--") || segment.starts_with("/*") || is_sql_statement(segment) { return true }
+        from = i + 1
+    }
+    false
+}
+
+pub fn check_scalar_metadata(value: str, label: str) fails { dv.service_core.ServiceError } {
+    for c in value.chars() {
+        if is_control(c) && c != 9 && c != 10 && c != 13 { fail bad_request("$label must not contain control characters") }
+    }
+    if contains_userinfo(value) || contains_secret_assignment(value) {
+        fail bad_request("$label must not contain credentials or secret material")
+    }
+    if starts_with_raw_sql(value) { fail bad_request("$label must not carry raw executable SQL") }
+}
+
+priv fn check_node(node: std.json.Value, label: str, depth: u64) fails { dv.service_core.ServiceError } {
+    if depth > MAX_METADATA_DEPTH { fail bad_request("$label is nested too deeply") }
+    match node {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let key = keys.get(i)
+            if contains_secret_key(key) || contains_embedded_credentials(key) {
+                fail bad_request("$label key ${dv.json.debug_quoted(key)} looks like a secret; rejected")
+            }
+            check_node(values.get(i), label, depth + 1)?
+        },
+        .List { items } => for i in 0..items.len() { check_node(items.get(i), label, depth + 1)? },
+        .Str { value: content } => check_scalar_metadata(content, label)?,
+        _ => {},
+    }
+}
+
+pub fn check_secret_free_node(node: std.json.Value, label: str) fails { dv.service_core.ServiceError } { check_node(node, label, 0)? }
+
+pub fn check_principal(value: str) fails { dv.service_core.ServiceError } {
+    if is_blank(value) || value.char_count() > 200 { fail bad_request("principal must be a non-empty string (<= 200 chars)") }
+    if contains_embedded_credentials(value) { fail bad_request("principal must not contain embedded credentials") }
+}
+
+pub fn check_tenant(value: str) fails { dv.service_core.ServiceError } {
+    if !is_valid_tenant(value) { fail bad_request("tenant_id is mandatory and must match '^[A-Za-z0-9_-]{1,128}$$'") }
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    for c in text.chars() {
+        if is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn is_sanitized_key(prefix: str, natural_key: str) -> bool {
+    is_valid_connector_id(prefix) && !has_whitespace(natural_key) && !contains_embedded_credentials(natural_key) && !natural_key.contains("@")
+        && !natural_key.contains("?") && !contains_secret_assignment(natural_key)
+}
+
+priv struct KeyParts {
+    prefix: str
+    rest: str
+}
+
+priv fn split_key(natural_key: str) -> Option<KeyParts> {
+    let .Some(at) = position(natural_key, ":") else { return .None }
+    .Some(KeyParts { prefix: natural_key[0..at].clone(), rest: natural_key[at + 1..].clone() })
+}
+
+pub fn validate_natural_key(kind: AssetKind, natural_key: str) fails { dv.service_core.ServiceError } {
+    if is_blank(natural_key) { fail bad_request("natural_key is mandatory") }
+    let shapeless = bad_request("natural_key for \"${kind.text()}\" must be '{spec}:{value}'")
+    let parts = split_key(natural_key) ?? fail shapeless
+    if parts.rest.is_empty() { fail shapeless }
+    match kind {
+        .SourceArtifact => if index_of(ORIGIN_KINDS, parts.prefix).is_none() || !is_sha256_hex(parts.rest) {
+            fail bad_request("source_artifact natural key must be '{origin_kind}:{sha256}'")
+        },
+        .Connection => if !is_sanitized_key(parts.prefix, natural_key) { fail bad_request("connection natural key must be sanitized") },
+        .Dataset => if !is_sanitized_key(parts.prefix, natural_key) { fail bad_request("dataset natural key must be sanitized") },
+        .SemanticModel | .Dashboard => if index_of(IR_KINDS, parts.prefix).is_none() || !is_sha256_hex(parts.rest) {
+            fail bad_request("semantic_model/dashboard natural key must be '{ir_kind}:{ir checksum}'")
+        },
+        .ReportPage | .Visual | .Metric | .Column | .Table => if !is_uuid_lower(std.text.ascii_lower_str(parts.prefix)) || !is_valid_node_path(parts.rest) {
+            fail bad_request("natural key must be '{parent asset uuid}:{node_path}'")
+        },
+        .Insight => if parts.prefix != "insight" || !is_sha256_hex(parts.rest) { fail bad_request("insight natural key must be 'insight:{sha256}'") },
+    }
+}

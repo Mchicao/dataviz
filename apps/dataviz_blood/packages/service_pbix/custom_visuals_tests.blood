@@ -1,0 +1,31 @@
+namespace dv.service_pbix
+
+test "only a manifest of the visual is a source of roles" {
+    assert manifest_owner("Report/CustomVisuals/gantt1/resources/gantt1.pbiviz.json") == .Some("gantt1")
+    for path in [
+        "Report/CustomVisuals/gantt1/package.json", "Report/CustomVisuals/gantt1/resources/deep/gantt1.pbiviz.json",
+        "Report/CustomVisuals//resources/x.pbiviz.json", "Report/Other/gantt1/resources/gantt1.pbiviz.json", "é",
+    ] { assert manifest_owner(path).is_none() }
+}
+
+test "data roles keep only bounded descriptions" {
+    let long = "x".repeat(300)
+    let manifest = r#"{"content":{"js":"synthetic_marker"},"capabilities":{"dataRoles":[{"name":"task","displayName":"Task","kind":"Grouping","extra":"synthetic_marker"},{"name":"size","displayName":"LONG","kind":1},{"name":"odd","kind":{"code":"synthetic_marker"}},{"name":"LONG"},"synthetic_marker"]}}"#.replace("LONG", long)
+    let .Some(roles) = data_roles(std.bytes.of_str(manifest)) else { fail value_error() }
+    assert roles.encode() == r#"[{"name":"task","displayName":"Task","kind":"Grouping"},{"name":"size","kind":1},{"name":"odd"}]"#
+    let many: Vec<str> = []
+    for i in 0..200 { many.push("{\"name\":\"$i\"}") }
+    let .Some(bounded) = data_roles(std.bytes.of_str("{\"capabilities\":{\"dataRoles\":[${std.text.join(many, ",")}]}}")) else { fail value_error() }
+    assert bounded.len() == MAX_DATA_ROLES
+    for broken in ["{", "[]", r#"{"capabilities":{"dataRoles":7}}"#] { assert data_roles(std.bytes.of_str(broken)).is_none() }
+}
+
+test "the roles of a custom visual reach its nodes" {
+    let members = replaced(FIRST_VISUAL, r#"{"name":"v1","position":{"x":1,"y":2},"visual":{"visualType":"gantt1"}}"#)
+    members.push(("Report/CustomVisuals/broken/resources/broken.pbiviz.json", "{"))
+    members.push(("Report/CustomVisuals/gantt1/resources/gantt1.pbiviz.json", r#"{"capabilities":{"dataRoles":[{"name":"task","kind":"Grouping"}]}}"#))
+    let done = layout_import(members, false)?
+    let visual = done.ast.root.children[0].children[3].children[0].clone()
+    let raw = visual.raw_payload.clone() ?? fail value_error()
+    assert field_of(raw, "dataRoles").encode() == r#"[{"name":"task","kind":"Grouping"}]"#
+}

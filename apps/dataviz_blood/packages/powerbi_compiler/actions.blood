@@ -1,0 +1,152 @@
+namespace dv.powerbi_compiler
+
+priv const FIELD_UNAVAILABLE: str = "drillthrough field is unavailable"
+
+priv struct Refusal {
+    reason: str
+}
+
+priv struct Action {
+    kind: str
+    target: Option<str>
+    levels: Vec<str>
+    parameters: std.json.Value
+}
+
+priv struct Rule {
+    rule_id: str
+    source: str
+    targets: Vec<str>
+    behavior: str
+}
+
+priv struct InteractionSpec {
+    name: str
+    source: str
+    target: str
+    kind: str
+    data_role: str
+}
+
+priv fn refused(reason: str) -> Refusal { Refusal { reason: reason.clone() } }
+
+priv fn drill_levels(action: std.json.Value, tokens: Tokens) -> Vec<str> fails { Refusal } {
+    let levels: Vec<str> = []
+    for field in items_of(at(action, ["fields"])) {
+        let .Some(entity) = text_at(field, ["entity"]) else { fail refused(FIELD_UNAVAILABLE) }
+        let .Some(property) = text_at(field, ["property"]) else { fail refused(FIELD_UNAVAILABLE) }
+        let .Some(token) = field_token(tokens, entity, property, false) else { fail refused(FIELD_UNAVAILABLE) }
+        if !levels.contains(token) { levels.push(token) }
+    }
+    if levels.is_empty() { fail refused(FIELD_UNAVAILABLE) }
+    levels
+}
+
+priv fn lower_action(action: std.json.Value, page_ids: std.BTreeMap<str, ()>, tokens: Tokens, toggles: Toggles, trigger: (u64, u64)) -> Action fails { Refusal } {
+    if text_at(action, ["reason"]) is .Some(reason) { fail refused(reason) }
+    let target = text_at(action, ["target_page"])
+    let known = if target is .Some(page) { page_ids.contains(page) } else { false }
+    match text_at(action, ["kind"]) ?? "" {
+        "back" => Action { kind: "back", target: .None, levels: [], parameters: finish(members()) },
+        "page" if known => Action { kind: "page_nav", target, levels: [], parameters: finish(members()) },
+        "bookmark" if known || target.is_none() => Action { kind: "bookmark", target, levels: [], parameters: bookmark_parameters(toggles, trigger, text_at(action, ["label"]))? },
+        "drillthrough" if known => Action { kind: "drillthrough", target, levels: drill_levels(action, tokens)?, parameters: finish(members()) },
+        "page" | "bookmark" | "drillthrough" => fail refused("target page is unavailable"),
+        _ => fail refused("action kind is unsupported"),
+    }
+}
+
+priv fn drill_json(visual: str, action: Action) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "drill_id", "$visual::drillthrough")
+    put_text(mut out, "target_visual_id", visual)
+    put(mut out, "hierarchy_levels", text_list(action.levels))
+    put(mut out, "current_level_index", count_json(0))
+    put(mut out, "allow_drill_down", bool_json(false))
+    put(mut out, "allow_drill_up", bool_json(false))
+    put_text(mut out, "drill_through_page_id", action.target ?? "")
+    finish(move out)
+}
+
+priv fn navigation_json(visual: str, slot: u64, action: Action) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "action_id", if slot == 0 { "$visual::action" } else { "$visual::bookmark_$slot" })
+    put_text(mut out, "trigger_source_id", visual)
+    put_text(mut out, "kind", action.kind)
+    put_option(mut out, "target_page_id", action.target)
+    put(mut out, "target_url", .Null)
+    put(mut out, "parameters", action.parameters.clone())
+    finish(move out)
+}
+
+priv fn rule_json(rule: Rule) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "rule_id", rule.rule_id)
+    put_text(mut out, "source_visual_id", rule.source)
+    put(mut out, "target_visual_ids", text_list(rule.targets))
+    put_text(mut out, "behavior", rule.behavior)
+    put(mut out, "bidirectional", bool_json(false))
+    finish(move out)
+}
+
+priv fn interaction_json(spec: InteractionSpec) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", spec.name)
+    put_text(mut out, "source", spec.source)
+    put_text(mut out, "target", spec.target)
+    put_text(mut out, "kind", spec.kind)
+    put_text(mut out, "data_role", spec.data_role)
+    put(mut out, "values", list_json([]))
+    finish(move out)
+}
+
+priv fn interaction_text(item: std.json.Value, key: str, tables: Tables) -> str fails { Fail } {
+    let found = ci_get(item, key, tables)?
+    if truthy(found) { dv.pycompat.strip(py_str(found)?) } else { "" }
+}
+
+priv fn cross_filter_rule(item: std.json.Value, label: str, rule_id: str, natives: std.BTreeMap<str, str>, tables: Tables, mut state: State) -> Option<Rule> fails { Fail } {
+    if !item.is_object() {
+        note(mut state, "$label is not an object; preserved raw")
+        return .None
+    }
+    let source_native = interaction_text(item, "source", tables)?
+    let target_native = interaction_text(item, "target", tables)?
+    let type_token = interaction_text(item, "type", tables)?
+    if source_native.is_empty() || target_native.is_empty() {
+        note(mut state, "$label lacks source/target; preserved raw")
+        return .None
+    }
+    let source = natives.get_cloned(source_native)
+    let target = natives.get_cloned(target_native)
+    if source.is_none() || target.is_none() {
+        note(mut state, "$label references unknown visual; preserved raw")
+        return .None
+    }
+    let behavior = match casefold(tables, type_token)? {
+        "default" => {
+            note(mut state, "$label uses PBIR Default semantics; preserved raw")
+            return .None
+        }
+        "datafilter" => "filter",
+        "highlightfilter" => "highlight",
+        "nofilter" => "none",
+        _ => {
+            note(mut state, "$label type ${repr(tables, type_token)} unsupported; preserved raw")
+            return .None
+        }
+    }
+    .Some(Rule { rule_id: rule_id.clone(), source: source ?? "", targets: [target ?? ""], behavior })
+}
+
+priv fn cross_filter_rules(page: Node, page_id: str, natives: std.BTreeMap<str, str>, tables: Tables, mut state: State) -> Vec<Rule> fails { Fail } {
+    let rules: Vec<Rule> = []
+    if !page.raw.is_object() { return rules }
+    let items = items_of(ci_get(page.raw, "visualInteractions", tables)?)
+    let prefix = "page ${repr(tables, page_id)}"
+    for i in 0..items.len() {
+        let rule = cross_filter_rule(items[i], "$prefix: visualInteraction[$i]", "$page_id::pbir_interaction_$i", natives, tables, mut state)?
+        if rule is .Some(found) { rules.push(found.clone()) }
+    }
+    rules
+}

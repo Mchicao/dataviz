@@ -1,0 +1,307 @@
+namespace dv.service_authoring
+
+priv fn custom(points: u64) -> std.json.Value {
+    let base = json(r#"{"kind":"add","target":"visual","name":"viz-custom-1","page_id":"page-1","payload":{"visual_id":"viz-custom-1","intent":"custom_visual","title":"Custom mixto","geometry":{"x":24,"y":24,"width":400,"height":300},"bindings":[{"binding_id":"bx","field_name":"Region","role":"x_axis"},{"binding_id":"by","field_name":"Sales","role":"y_axis"}],"properties":{"custom_visual_spec":{"schema_version":"1.0.0","max_data_points":0,"layers":[{"mark":"bar","x_role":"x_axis","y_role":"y_axis"},{"mark":"line","x_role":"x_axis","y_role":"y_axis","show_points":true}]}}}}"#)
+    with_path(base, "payload.properties.custom_visual_spec.max_data_points", dv.semantic_authoring.count(points))
+}
+
+priv fn second_version(points: u64) -> std.json.Value {
+    with_path(custom(points), "payload.properties.custom_visual_spec.schema_version", dv.semantic_authoring.string("2.0.0"))
+}
+
+priv fn presentation(operation: std.json.Value) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("presentation_ops", dv.semantic_authoring.list_value([operation.clone()]))
+    out.finish()
+}
+
+test "typed validation, preview and pending proposals match Python" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let checked = call("validate_operations", PARAMETER)?
+        assert shown(checked, "ok") == "true"
+        assert shown(checked, "operation_counts") == "{\"semantic\":1,\"presentation\":0,\"interaction\":0}"
+        assert shown(checked, "candidate_checksum") == "\"$REGION\""
+        let preview = call("preview_operations", PARAMETER)?
+        assert shown(preview, "candidate_checksum") == "\"$REGION\""
+        assert shown(preview, "semantic_diff") == r#"{"is_empty":false,"added":[{"target":"parameter","name":"Region"}],"removed":[],"changed":[]}"#
+        let request = with_path(json(PARAMETER), "message", dv.semantic_authoring.string("Add Region parameter"))
+        request = with_path(request, "expected_base_checksum", dv.semantic_authoring.string(BASE))
+        let result = session().call(PROJECT, PROPOSE, request)?
+        assert shown(result, "persisted") == "true" && shown(result, "status") == "\"pending\""
+        assert shown(result, "author") == "\"agent-a\"" && shown(result, "tenant_id") == "\"tenant-a\"" && shown(result, "project_id") == "\"project-a\""
+        assert shown(result, "diff.added") == r#"[["parameter","Region"]]"#
+        assert shown(result, "cost_report.requires_user_confirmation") == "false"
+        assert shown(result, "created_at") == "\"2026-01-01T00:00:00+00:00\""
+        assert (result.get_view("proposal_id") is .Some(id) && id.len() == 32)
+        let seen = Bench.seen()
+        assert shown(seen.saved[0].candidate.semantic.to_value(), "parameters.0.name") == "\"Region\""
+        assert seen.head.encode() == head().encode()
+        let fixed = seen.saved[0].clone()
+        fixed.proposal_id = "fixed"
+        assert shown(fixed.summary()?, "proposal_sha256") == "\"83fcbd8082463f5ac4413c126dc9403570565825c87ff659137acc441d324ce9\""
+        fixed.origin = .NativeAgent
+        assert shown(fixed.summary()?, "proposal_sha256") == "\"98a150ee24c14c391072e16a587649c22d047c4b550e2124ea2393c1844daf96\""
+        request = with_path(request, "expected_base_checksum", dv.semantic_authoring.string(std.text.repeat("0", 64)))
+        assert refusal_of(session(), PROPOSE, request) == "409 MCP_STATE_CONFLICT"
+        let after = Bench.seen()
+        assert after.saved.len() == 1 && after.applied.is_empty() && after.violations.is_empty()
+    }
+}
+
+test "untyped, forbidden or excess operations and identity overrides are refused" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        for tool in [
+            "approve_proposal", "apply_proposal", "publish", "rollback", "execute_sql", "execute_python", "get_credentials", "get_secret",
+            "grant_permission", "revoke_permission",
+        ] { assert refusal(tool, "{}") == "404 MCP_TOOL_NOT_ALLOWED" }
+        for field in caller_identity_fields() { assert refusal(PROPOSE, "{\"$field\":true}") == "400 MCP_IDENTITY_SPOOF_REJECTED" }
+        for field in server_derived_fields() { assert refusal(PROPOSE, "{\"${dv.pycompat.upper(field)}\":true}") == "400 MCP_SERVER_DERIVED_REJECTED" }
+        for message in [
+            "password=synthetic", "token=synthetic", "Secret: Q4 revenue", "scheme://fake:fake@example.invalid", "-----BEGIN SYNTHETIC PRIVATE KEY-----",
+        ] {
+            let args = with_path(json(PARAMETER), "message", dv.semantic_authoring.string(message))
+            assert refusal_of(session(), PROPOSE, args) == "400 MCP_INVALID_ARGUMENT"
+        }
+        assert Bench.seen().quota == 0
+        let nested = with_path(json(PARAMETER), "semantic_ops.0.payload.cost_report", json("{}"))
+        assert refusal_of(session(), PROPOSE, nested) == "400 MCP_SERVER_DERIVED_REJECTED"
+        let many: Vec<std.json.Value> = []
+        for _ in 0..200 { many.push(at_path(json(PARAMETER), "semantic_ops.0")) }
+        let excess = with_path(json("{\"interaction_ops\":[{}]}"), "semantic_ops", dv.semantic_authoring.list_value(many))
+        assert refusal_of(session(), PROPOSE, excess) == "400 MCP_OPERATION_REJECTED"
+        let cases: [(str, str); 4] = [
+            ("{}", "400 MCP_OPERATION_REJECTED"), (r#"{"semantic_ops":"SELECT 1"}"#, "400 MCP_INVALID_ARGUMENT"),
+            (r#"{"semantic_ops":[{"kind":"execute"}]}"#, "400 MCP_OPERATION_REJECTED"),
+            (r#"{"semantic_ops":[{"payload":{"query":"x"}}]}"#, "400 MCP_INVALID_ARGUMENT"),
+        ]
+        for (args, wanted) in cases { assert refusal(PROPOSE, args) == wanted }
+        let rls = r#"{"semantic_ops":[{"kind":"remove","target":"rls_intent","name":"policy","payload":null}]}"#
+        assert refusal("validate_operations", rls) == "403 MCP_ACCESS_DENIED"
+        assert Bench.seen().saved.is_empty()
+    }
+}
+
+test "access is checked again before delivery, persistence and application" {
+    for tool in mcp_authoring_preview_tools() {
+        let initial = world()
+        initial.deny_at = 2
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+            KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+        } {
+            let _ = call(tool, PARAMETER)?
+            assert ((try session().authorize_authoring_delivery(PROJECT)) is .Err(problem) && problem.status == 403)
+            assert Bench.seen().quota == 1
+        }
+    }
+    let denied = world()
+    denied.deny_at = 2
+    let late = world()
+    late.expire_after_read = true
+    let revoked = world()
+    revoked.grant = true
+    revoked.revoke_after_save = true
+    let cases: [(World, str, u64); 3] = [(denied, "403 MCP_ACCESS_DENIED", 0), (late, "401 MCP_AUTH_EXPIRED", 0), (revoked, "403 MCP_ACCESS_DENIED", 1)]
+    for (initial, wanted, saved) in cases {
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+            KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+        } {
+            assert refusal(PROPOSE, PARAMETER) == wanted
+            let seen = Bench.seen()
+            assert seen.saved.len() == saved && seen.applied.is_empty()
+        }
+    }
+}
+
+test "a grant creates the draft and the cache observes apply and rollback" {
+    let initial = world()
+    initial.grant = true
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let first = call("inspect_project", "{}")?
+        let result = call(PROPOSE, PARAMETER)?
+        assert shown(result, "status") == "\"applied\"" && shown(result, "applied_version_number") == "2"
+        assert shown(result, "applied_checksum") == "\"$REGION\""
+        let seen = Bench.seen()
+        assert seen.apply_auth == 2 && seen.applied.len() == 1
+        assert seen.applied[0].principal_id == "agent-a" && !seen.applied[0].can_manage_rls && seen.applied[0].base_checksum == BASE
+        assert "\"${seen.applied[0].idempotency_key.replace("apply_authoring-proposal-", "")}\"" == shown(result, "proposal_id")
+        let second = call("inspect_project", "{}")?
+        assert shown(second, "head.checksum") == "\"$REGION\"" && shown(second, "semantic.counts.parameters") == "1"
+        let history = call("list_versions", "{}")?
+        assert shown(history, "versions.0.id") == shown(result, "applied_version_id")
+        assert at_path(history, "versions.0").get_view("semantic").is_none()
+        Bench.edit(|mut held: World| { held.head = head() })
+        assert call("inspect_project", "{}")?.encode() == first.encode()
+    }
+}
+
+test "each stale selector is refused before materialization" {
+    let initial = world()
+    initial.grant = true
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let removal = json(r#"[{"kind":"remove","target":"parameter","name":"missing","payload":null}]"#)
+        let selectors: [(str, std.json.Value); 3] = [
+            ("expected_base_version_id", dv.semantic_authoring.string("missing-version")), ("expected_base_version", whole(999)),
+            ("expected_base_checksum", dv.semantic_authoring.string(std.text.repeat("0", 64))),
+        ]
+        for tool in ["preview_operations", PROPOSE] {
+            for (key, stale) in selectors {
+                let args = with_path(json(PARAMETER), key, stale)
+                assert refusal_of(session(), tool, args) == "409 MCP_STATE_CONFLICT"
+                assert refusal_of(session(), tool, with_path(args, "semantic_ops", removal)) == "409 MCP_STATE_CONFLICT"
+            }
+        }
+        let seen = Bench.seen()
+        assert seen.saved.is_empty() && seen.applied.is_empty() && seen.head.encode() == head().encode()
+    }
+}
+
+test "a mixed batch applies the validated candidate" {
+    let initial = world()
+    initial.grant = true
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let groups = json(r#"{"semantic_ops":[{"kind":"add","target":"parameter","name":"Segment","payload":{"name":"Segment","data_type":"string"}}],"presentation_ops":[{"kind":"add","target":"visual","name":"kpi","page_id":"page-1","payload":{"visual_id":"kpi","intent":"kpi_card"}}],"interaction_ops":[{"kind":"update","target":"page","name":"page-1","payload":{"page_id":"page-1"}}]}"#)
+        let validated = session().call(PROJECT, "validate_operations", groups)?
+        assert shown(validated, "operation_counts") == "{\"semantic\":1,\"presentation\":1,\"interaction\":1}"
+        assert shown(validated, "cost_report.totals.custom_visual_count") == "0"
+        assert shown(validated, "candidate_checksum") == "\"1918ab9a3ca0a701fa2a214f3707f0fe4edafff4aaa684881df59d7f2f7e7db8\""
+        groups = with_path(groups, "expected_base_checksum", at_path(validated, "base_checksum"))
+        groups = with_path(groups, "message", dv.semantic_authoring.string("batch"))
+        let applied = session().call(PROJECT, PROPOSE, groups)?
+        assert shown(applied, "status") == "\"applied\"" && shown(applied, "applied_version_number") == "2"
+        assert shown(applied, "applied_checksum") == shown(validated, "candidate_checksum")
+        let seen = Bench.seen()
+        assert seen.applied.len() == 1 && !seen.applied[0].can_manage_rls && seen.applied[0].operations.interaction_ops.len() == 1
+        assert shown(seen.head, "semantic.parameters.0.name") == "\"Segment\""
+        assert shown(seen.head, "presentation.pages.0.visuals.0.visual_id") == "\"kpi\""
+        assert shown(seen.head, "interaction.pages.0.page_id") == "\"page-1\""
+    }
+}
+
+test "failures keep only the persisted proposals" {
+    let unsaved = world()
+    unsaved.fail_save = true
+    let unapplied = world()
+    unapplied.fail_apply = true
+    let overtaken = world()
+    overtaken.overtake = true
+    let cases: [(World, u64); 3] = [(unsaved, 0), (unapplied, 1), (overtaken, 1)]
+    for (failing, saved) in cases {
+        let initial = failing.clone()
+        initial.grant = true
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+            KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+        } {
+            assert refusal(PROPOSE, PARAMETER) == "409 MCP_STATE_CONFLICT"
+            let seen = Bench.seen()
+            assert seen.saved.len() == saved && seen.applied.is_empty()
+        }
+    }
+}
+
+test "visuals broken by the change are refused with their reasons" {
+    let initial = world()
+    initial.broken = ["first reason", "second reason"]
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        assert ((try call(PROPOSE, PARAMETER)) is .Err(problem) && problem.message == "first reason; second reason" && problem.code == "MCP_OPERATION_REJECTED")
+        assert Bench.seen().saved.is_empty()
+        let orphan = r#"{"presentation_ops":[{"kind":"add","target":"page","name":"p2","payload":{"page_id":"p2","name":"P2"}},{"kind":"remove","target":"page","name":"page-1","payload":null}]}"#
+        assert ((try call("validate_operations", orphan)) is .Err(problem) && problem.message.ends_with(ORPHAN_PAGE_HINT))
+    }
+}
+
+test "custom visuals are validated, costed and need their bindings" {
+    provide {
+        Fixture(World { head: custom_head() }), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent,
+        EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        for tool in mcp_authoring_preview_tools() {
+            let result = session().call(PROJECT, tool, presentation(custom(1000)))?
+            assert shown(result, "candidate_checksum") == "\"c62d4711420bfa1cfe0d0052b6fff083d3ee2c4de9f99858f44ccf2126e0e43e\""
+            assert shown(result, "cost_report.budgets") == "{\"render_units\":5000,\"query_cells\":20000}"
+            assert shown(result, "cost_report.visuals.0.estimated_render_units") == "3000"
+            assert shown(result, "cost_report.visuals.0.estimated_query_cells") == "2000"
+        }
+        let refused = [
+            with_path(custom(1000), "payload.properties", json("{}")),
+            with_path(custom(1000), "payload.properties.custom_visual_spec.layers.0.y_role", dv.semantic_authoring.string("tooltip")),
+            with_path(custom(1000), "payload.intent", dv.semantic_authoring.string("bar")),
+            custom(50001),
+        ]
+        for operation in refused { assert refusal_of(session(), PROPOSE, presentation(operation)) == "400 MCP_OPERATION_REJECTED" }
+        assert Bench.seen().saved.is_empty()
+    }
+}
+
+test "a high cost keeps the proposal pending despite the grant" {
+    let spec = "payload.properties.custom_visual_spec"
+    let arc = with_path(second_version(2501), "$spec.layers", json(r#"[{"mark":"arc","theta_role":"y_axis","color_role":"x_axis","label_role":"x_axis"}]"#))
+    let threshold = second_version(5000)
+    let layers: Vec<std.json.Value> = [at_path(threshold, "$spec.layers.0"), json(r#"{"mark":"rect","y_min":0,"y_max":10}"#)]
+    threshold = with_path(threshold, "$spec.layers", dv.semantic_authoring.list_value(layers))
+    let page = with_path(
+        json(r#"{"kind":"add","target":"page","name":"thresholds","payload":{"page_id":"thresholds","name":"Thresholds"}}"#), "payload.visuals",
+        dv.semantic_authoring.list_value([at_path(threshold, "payload")]),
+    )
+    let initial = World { head: custom_head() }
+    initial.grant = true
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let cases: [(std.json.Value, str); 3] = [(custom(1667), "5001"), (arc, "5002"), (page, "5001")]
+        for (operation, units) in cases {
+            let result = session().call(PROJECT, PROPOSE, presentation(operation))?
+            assert shown(result, "status") == "\"pending\"" && shown(result, "required_permission") == "\"apply_authoring\""
+            assert shown(result, "cost_report.totals.estimated_render_units") == units
+        }
+        let seen = Bench.seen()
+        assert seen.saved.len() == 3 && seen.apply_auth == 0 && seen.applied.is_empty()
+    }
+}
+
+test "the query cell limit is independent of the render limit" {
+    let cases: [(u64, str); 2] = [(4000, "\"applied\""), (4001, "\"pending\"")]
+    for (points, status) in cases {
+        let spec = "payload.properties.custom_visual_spec"
+        let operation = second_version(points)
+        let layer_fields = at_path(operation, "$spec.layers.0")
+        let bindings = list_argument(at_path(operation, "payload.bindings"))?
+        for role in ["series", "tooltip", "color"] {
+            layer_fields = with_path(layer_fields, "${role}_role", dv.semantic_authoring.string(role))
+            bindings.push(json("{\"binding_id\":\"$role\",\"field_name\":\"Region\",\"role\":\"$role\"}"))
+        }
+        operation = with_path(operation, "$spec.layers", dv.semantic_authoring.list_value([layer_fields]))
+        operation = with_path(operation, "payload.bindings", dv.semantic_authoring.list_value(bindings))
+        let initial = World { head: custom_head() }
+        initial.grant = true
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent,
+            EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+        } {
+            let result = session().call(PROJECT, PROPOSE, presentation(operation))?
+            assert shown(result, "status") == status
+            assert shown(result, "cost_report.totals.estimated_query_cells") == "${points * 5}"
+        }
+    }
+}

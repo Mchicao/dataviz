@@ -1,0 +1,103 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_EXACT_INTEGER: u64 = 9007199254740991
+priv const MAX_EXACT_DECIMAL_DIGITS: u64 = 15
+
+pub fn float_json(value: f64) -> std.json.Value {
+    let shown = dv.pycompat.float_repr(value)
+    let split: Option<(str, str)> = cut_first(shown, "e-0")
+    let .Some((mantissa, exponent)) = split else { return literal(shown) }
+    if exponent != "5" { return literal("${mantissa}e-$exponent") }
+    let negative = mantissa.starts_with("-")
+    let digits = std.text.replace(if negative { mantissa[1..].clone() } else { mantissa }, ".", "")
+    literal("${if negative { "-" } else { "" }}0.0000$digits")
+}
+
+priv fn digits_end(content: str, start: u64) -> u64 {
+    let at = start
+    while at < content.len() && std.text.is_ascii_digit(content.byte(at)) { at += 1 }
+    at
+}
+
+priv fn sign_end(content: str, at: u64) -> u64 {
+    if at < content.len() && (content.byte(at) == '+' || content.byte(at) == '-') { at + 1 } else { at }
+}
+
+priv fn is_decimal_literal(content: str) -> bool {
+    let start = sign_end(content, 0)
+    let at = digits_end(content, start)
+    let count = at - start
+    if at < content.len() && content.byte(at) == '.' {
+        let end = digits_end(content, at + 1)
+        count += end - at - 1
+        at = end
+    }
+    if count == 0 { return false }
+    if at < content.len() && (content.byte(at) == 'e' || content.byte(at) == 'E') {
+        let first = sign_end(content, at + 1)
+        at = digits_end(content, first)
+        if at == first { return false }
+    }
+    at == content.len()
+}
+
+priv fn integer_cell(content: str) -> Option<std.json.Value> {
+    let start = sign_end(content, 0)
+    let end = digits_end(content, start)
+    if end == start || end != content.len() { return .None }
+    let first = start
+    while first < end - 1 && content.byte(first) == '0' { first += 1 }
+    let parsed: Option<u64> = try std.text.parse_u64(content[first..])
+    let .Some(magnitude) = parsed else { return .None }
+    if magnitude > MAX_EXACT_INTEGER { return .None }
+    let negative = content.starts_with("-") && magnitude > 0
+    .Some(literal(if negative { "-$magnitude" } else { "$magnitude" }))
+}
+
+priv fn decimal_cell(content: str) -> Option<std.json.Value> {
+    let digits: u64 = 0
+    for i in 0..content.len() {
+        if std.text.is_ascii_digit(content.byte(i)) { digits += 1 }
+    }
+    if digits > MAX_EXACT_DECIMAL_DIGITS || !is_decimal_literal(content) { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(content)
+    let .Some(value) = parsed else { return .None }
+    if !std.f64.is_finite(value) { return .None }
+    .Some(float_json(value))
+}
+
+priv fn typed_cell(physical_type: str, content: str) -> Option<std.json.Value> {
+    match physical_type {
+        "int64" => integer_cell(content),
+        "boolean" => match content {
+            "true" => .Some(flag(true)),
+            "false" => .Some(flag(false)),
+            _ => .None,
+        },
+        "decimal" => decimal_cell(content),
+        _ => .None,
+    }
+}
+
+priv fn typed_row(row: std.json.Value, types: Vec<(str, str)>) -> std.json.Value {
+    if !row.is_object() { return row.clone() }
+    let out = Record.from_value(row)
+    for i in 0..types.len() {
+        let held = out.get(types[i].0)
+        let .Str { value: content } = held else { continue }
+        if typed_cell(types[i].1, content) is .Some(typed) { out.put(types[i].0, typed.clone()) }
+    }
+    out.finish()
+}
+
+pub fn typed_rows(result: std.json.Value) -> std.json.Value {
+    let rows = member(result, "rows")
+    if !rows.is_array() { return result.clone() }
+    let types: Vec<(str, str)> = []
+    for field in items_of(member(result, "schema")) {
+        let .Some(name) = text_member(field, "name") else { continue }
+        let .Some(kind) = text_member(field, "physical_type") else { continue }
+        types.push((name, kind))
+    }
+    with_member(result, "rows", list([typed_row(row, types) for row in items_of(rows)]))
+}

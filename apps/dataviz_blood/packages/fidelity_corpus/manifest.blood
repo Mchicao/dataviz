@@ -1,0 +1,265 @@
+namespace dv.fidelity_corpus
+
+priv const PROTOCOL: str = "dataviz.fidelity_corpus.v1"
+priv const SCHEMA_VERSION: str = "2.0.0"
+priv const OBSERVED: u64 = 3
+
+priv struct Tallies {
+    visuals: Vec<u64>
+    fidelity: Vec<Vec<u64>>
+    dimensions: Vec<Vec<u64>>
+    observations: Vec<std.json.Value>
+    reports: Vec<std.json.Value>
+}
+
+priv fn fidelity_fields() -> Vec<str> { ["axes", "colors", "layout", "filters", "actions", "timings", "dom", "cpu", "heap"] }
+
+priv fn dimensions() -> Vec<str> { ["numeric", "semantic", "visual", "interactive", "operational"] }
+
+priv fn complexities() -> Vec<str> { ["complex", "medium", "simple"] }
+
+priv fn missing_keys(owner: std.json.Value, names: Vec<str>) -> Vec<str> { [name.clone() for name in names if !has(owner, name)] }
+
+priv fn all_observed(results: Vec<CheckResult>) -> bool {
+    for result in results {
+        if result.status != "observed" { return false }
+    }
+    true
+}
+
+priv fn counts_json(counts: Vec<u64>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..STATUSES.len() { out.push(STATUSES[i], std.json.Value.from_u64(counts[i])) }
+    out.finish()
+}
+
+priv fn grouped_counts(names: Vec<str>, counts: Vec<Vec<u64>>) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..names.len() { out.push(names[i], counts_json(counts[i])) }
+    out.finish()
+}
+
+priv fn list_json(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv fn bound_field_observation(entry: std.json.Value, context: CheckContext) -> std.json.Value {
+    let out = std.json.object()
+    out.push("demo_id", string(context.demo_id))
+    out.push("visual_id", string(context.visual_id))
+    out.push("source_sha256", string(context.source.digest))
+    for key in ["field", "expected", "observed", "within_tolerance"] { out.push(key, field(entry, key)) }
+    out.finish()
+}
+
+priv fn validate_visual(visual: std.json.Value, context: CheckContext, files: std.BTreeMap<str, Vec<u8>>, mut tallies: Tallies) fails { Failure } {
+    let label = "${context.demo_id}.${context.visual_id}"
+    let state = status(visual, label)?
+    let _ = required_text(visual, "cause", "$label.cause")?
+    let _ = required_text(visual, "oracle", "$label.oracle")?
+    if mapping(visual, "tolerance", "$label.tolerance")?.len() == 0 { fail invalid("$label.tolerance must not be empty") }
+
+    let fidelity = mapping(visual, "fidelity", "$label.fidelity")?
+    let fields = fidelity_fields()
+    let absent_fields = missing_keys(fidelity, fields)
+    if !absent_fields.is_empty() { fail invalid("$label.fidelity missing fields: ${quoted_list(absent_fields)}") }
+    let results: Vec<CheckResult> = []
+    for name in fields {
+        results.push(validate_fidelity_field(fidelity.get_view(name), "$label.fidelity.$name", name)?)
+    }
+    if state == "observed" && !all_observed(results) {
+        fail invalid("$label.observed requires every fidelity field to be observed")
+    }
+    let states = std.json.object()
+    for i in 0..fields.len() {
+        tallies.fidelity[i][status_index(results[i].status)] += 1
+        states.push(fields[i], string(results[i].status))
+        if results[i].observation is .Some(entry) { tallies.observations.push(bound_field_observation(entry, context)) }
+    }
+
+    let checks = mapping(visual, "checks", "$label.checks")?
+    let names = dimensions()
+    let absent_dimensions = missing_keys(checks, names)
+    if !absent_dimensions.is_empty() { fail invalid("$label.checks missing dimensions: ${quoted_list(absent_dimensions)}") }
+    let outcomes: Vec<CheckResult> = []
+    for name in names {
+        let check = mapping(checks, name, "$label.$name")?
+        outcomes.push(validate_check(check, "$label.$name", name, context, files)?)
+    }
+    if state == "observed" && !all_observed(outcomes) {
+        fail invalid("$label.observed requires every check to be observed")
+    }
+    for i in 0..names.len() {
+        tallies.dimensions[i][status_index(outcomes[i].status)] += 1
+        if outcomes[i].observation is .Some(entry) { tallies.observations.push(entry.clone()) }
+    }
+
+    tallies.visuals[status_index(state)] += 1
+    let report = std.json.object()
+    report.push("demo_id", string(context.demo_id))
+    report.push("visual_id", string(context.visual_id))
+    report.push("status", string(state))
+    report.push("oracle", field(visual, "oracle"))
+    report.push("tolerance", field(visual, "tolerance"))
+    report.push("cause", field(visual, "cause"))
+    report.push("fidelity_status", states.finish())
+    tallies.reports.push(report.finish())
+}
+
+priv fn validate_demos(demos: std.json.Value, has_root: bool, files: std.BTreeMap<str, Vec<u8>>, mut tallies: Tallies) fails { Failure } {
+    let seen_demos = std.BTreeMap.new<str, ()>()
+    let seen_sources = std.BTreeMap.new<str, ()>()
+    let seen_complexities = std.BTreeMap.new<str, ()>()
+    for i in 0..demos.len() {
+        let label = "demos[$i]"
+        let demo = as_mapping(demos.at_view(i), label)?
+        let demo_id = required_text(demo, "id", "$label.id")?
+        if seen_demos.contains(demo_id) { fail invalid("duplicate demo id: $demo_id") }
+        seen_demos.insert(demo_id.clone(), ())
+        let complexity = required_text(demo, "complexity", "$label.complexity")?
+        if !complexities().contains(complexity) { fail invalid("demo complexity must be simple, medium or complex") }
+        seen_complexities.insert(move complexity, ())
+        let source_value = mapping(demo, "source", "$label.source")?
+        let source = validate_source(source_value, has_root, files, demo_id)?
+        let source_path = field(source_value, "path").as_str() ?? ""
+        if seen_sources.contains(source_path) { fail invalid("duplicate source path: $source_path") }
+        seen_sources.insert(move source_path, ())
+        let visuals = field(demo, "visuals")
+        if !visuals.is_array() || visuals.len() == 0 { fail invalid("$label.visuals must not be empty") }
+        let seen_visuals = std.BTreeMap.new<str, ()>()
+        for j in 0..visuals.len() {
+            let visual_label = "$label.visuals[$j]"
+            let visual = as_mapping(visuals.at_view(j), visual_label)?
+            let visual_id = required_text(visual, "id", "$visual_label.id")?
+            if seen_visuals.contains(visual_id) { fail invalid("duplicate visual id in $demo_id: $visual_id") }
+            seen_visuals.insert(visual_id.clone(), ())
+            let context = CheckContext { demo_id: demo_id.clone(), visual_id, source: source.clone(), has_root }
+            validate_visual(visual, context, files, mut tallies)?
+        }
+    }
+    let absent = [name.clone() for name in complexities() if !seen_complexities.contains(name)]
+    if !absent.is_empty() { fail invalid("missing complexity tiers: ${quoted_list(absent)}") }
+}
+
+priv fn blockers(acceptance: str, reason: str, counts: Vec<u64>) -> Vec<std.json.Value> {
+    if acceptance == "accepted" { return [] }
+    let out = [string(reason)]
+    for state in ["missing", "blocked", "not_evaluated"] {
+        let count = counts[status_index(state)]
+        if count > 0 { out.push(string("${state}_visuals=$count")) }
+    }
+    out
+}
+
+priv fn derived_status(counts: Vec<u64>) -> str {
+    for i in 0..OBSERVED {
+        if counts[i] > 0 { return STATUSES[i].clone() }
+    }
+    "observed"
+}
+
+priv fn validate_manifest(manifest: std.json.Value, has_root: bool, files: std.BTreeMap<str, Vec<u8>>) -> std.json.Value fails { Failure } {
+    if !text_is(manifest, "schema_version", SCHEMA_VERSION) { fail invalid("schema_version must be '$SCHEMA_VERSION'") }
+    let corpus_id = required_text(manifest, "corpus_id", "corpus_id")?
+    let .Some(scope_complete) = field(manifest, "scope_complete").as_bool() else {
+        fail invalid("scope_complete must be a boolean")
+    }
+    let acceptance = required_text(manifest, "acceptance", "acceptance")?
+    if acceptance != "blocked" && acceptance != "not_evaluated" && acceptance != "accepted" {
+        fail invalid("acceptance must be blocked, not_evaluated or accepted")
+    }
+    let reason = required_text(manifest, "acceptance_reason", "acceptance_reason")?
+    let demos = field(manifest, "demos")
+    if !demos.is_array() || demos.len() != 3 { fail invalid("demos must contain exactly three entries") }
+
+    let zeros: Vec<u64> = [0, 0, 0, 0]
+    let tallies = Tallies {
+        visuals: zeros.clone(),
+        fidelity: [zeros.clone() for name in fidelity_fields()],
+        dimensions: [zeros.clone() for name in dimensions()],
+        observations: [],
+        reports: [],
+    }
+    validate_demos(demos, has_root, files, mut tallies)?
+    let total = tallies.reports.len()
+    if acceptance == "accepted" && (!scope_complete || tallies.visuals[OBSERVED] != total) {
+        fail invalid("accepted corpus requires complete scope and all visuals observed")
+    }
+
+    let out = std.json.object()
+    out.push("schema_version", string(SCHEMA_VERSION))
+    out.push("corpus_id", string(corpus_id))
+    out.push("scope_complete", boolean(scope_complete))
+    out.push("acceptance", string(acceptance))
+    out.push("accepted", boolean(acceptance == "accepted"))
+    out.push("corpus_status", string(derived_status(tallies.visuals)))
+    out.push("demo_count", std.json.Value.from_u64(demos.len()))
+    out.push("visual_count", std.json.Value.from_u64(total))
+    out.push("counts", counts_json(tallies.visuals))
+    out.push("fidelity_counts", grouped_counts(fidelity_fields(), tallies.fidelity))
+    out.push("visuals", list_json(tallies.reports))
+    out.push("dimension_counts", grouped_counts(dimensions(), tallies.dimensions))
+    out.push("observations", list_json(tallies.observations))
+    out.push("blockers", list_json(blockers(acceptance, reason, tallies.visuals)))
+    out.finish()
+}
+
+priv fn validate_request(request: std.json.Value) -> std.json.Value fails { Failure } {
+    if !request.is_object() || request.len() != 4 { fail .Internal }
+    for key in ["protocol", "manifest", "has_root", "files"] {
+        if !has(request, key) { fail .Internal }
+    }
+    if !text_is(request, "protocol", PROTOCOL) { fail .Internal }
+    let .Some(has_root) = field(request, "has_root").as_bool() else { fail .Internal }
+    let .Some(raw_files) = request.get_view("files") else { fail .Internal }
+    let files = parse_files(raw_files)?
+    let .Some(manifest) = request.get_view("manifest") else { fail .Internal }
+    if !manifest.is_object() { fail .Internal }
+    validate_manifest(manifest, has_root, files)?
+}
+
+priv fn error_json(protocol: str, code: str, message: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", string(protocol))
+    out.push("status", string("error"))
+    out.push("code", string(code))
+    out.push("message", string(message))
+    out.finish()
+}
+
+priv fn encoded(value: std.json.Value) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(value.encode())
+    out
+}
+
+pub fn accepted_response(protocol: str, key: str, value: std.json.Value, max_bytes: u64) -> std.bytes.Bytes {
+    let envelope = std.json.object()
+    envelope.push("protocol", string(protocol))
+    envelope.push("status", string("ok"))
+    envelope.push(key, value)
+    let out = encoded(envelope.finish())
+    if out.len() > max_bytes { return encoded(error_json(protocol, "output_limit", "output exceeded budget")) }
+    out
+}
+
+pub fn failure_response(protocol: str, subject: str, failure: Failure, max_bytes: u64) -> std.bytes.Bytes {
+    match failure {
+        .Invalid(message) => {
+            let out = encoded(error_json(protocol, "invalid_input", message))
+            if out.len() > max_bytes { encoded(error_json(protocol, "invalid_input", "invalid input")) } else { out }
+        }
+        .Bounds => encoded(error_json(protocol, "bounds", "request exceeded resource budget")),
+        .Internal => encoded(error_json(protocol, "error", "$subject failed")),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    try { accepted_response(PROTOCOL, "report", validate_request(parse_request(input)?)?, MAX_BYTES) } catch {
+        Failure.Invalid(message) => failure_response(PROTOCOL, "fidelity corpus", invalid(message), MAX_BYTES),
+        Failure.Bounds => failure_response(PROTOCOL, "fidelity corpus", .Bounds, MAX_BYTES),
+        Failure.Internal => failure_response(PROTOCOL, "fidelity corpus", .Internal, MAX_BYTES),
+    }
+}

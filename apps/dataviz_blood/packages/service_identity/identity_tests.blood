@@ -1,0 +1,192 @@
+namespace dv.service_identity
+
+priv const HEAD: str = "{\"protocol\":\"dataviz.service_identity.v1\",\"op\":"
+priv const NOW: i64 = 1767268800000000
+
+priv fn summary(raw: std.bytes.Bytes) -> str {
+    let response = std.json.Value.parse(raw.to_str() ?? "") catch { std.json.Bad { .. } => return "bad response" }
+    if response.get_view("result") is .Some(result) { return result.encode() }
+    if response.get_view("reason") is .Some(value) && value.as_str() is .Some(reason) { return reason }
+    if response.get_view("warning") is .Some(value) && !value.is_null() { return value.encode() }
+    if response.get_view("message") is .Some(value) && value.as_str() is .Some(message) { return message }
+    "no answer"
+}
+
+priv fn answer(request: str) -> str { summary(run(request)) }
+
+priv fn verifier(has_jwks: str, audiences: str, algorithms: str) -> str {
+    answer("$HEAD\"validate_verifier_config\",\"has_jwks\":$has_jwks,\"trusted_audiences\":$audiences,\"algorithms\":$algorithms}")
+}
+
+priv struct Selection {
+    empty: str = "false"
+    alg: str = "\"RS256\""
+    kid: str = "\"k2\""
+    iss: str = "\"https://issuer.test\""
+    error: str = "null"
+    allowed: str = "[\"RS256\",\"ES256\"]"
+    keys: str = "[\"k1\",\"k2\"]"
+}
+
+priv fn select(s: Selection) -> str {
+    let out = "$HEAD\"select_jwk\",\"token_empty\":${s.empty},\"alg\":${s.alg},\"kid\":${s.kid},\"unverified_iss\":${s.iss}"
+    out.push(",\"unverified_error_type\":${s.error},\"allowed_algorithms\":${s.allowed}")
+    out.push(",\"key_ids_by_issuer\":{\"https://issuer.test\":${s.keys}}}")
+    answer(out)
+}
+
+priv struct Claims {
+    issuers: str = "[\"https://auth.test\"]"
+    audiences: str = "[\"dataviz-api\"]"
+    skew: str = "30"
+    sub: str = "\"user-1\""
+    iss: str = "\"https://auth.test\""
+    aud: str = "\"dataviz-api\""
+    exp: i64 = 60000000
+    tenant: str = "\"tenant-a\""
+    tail: str = ""
+}
+
+priv fn moment(offset: i64) -> str { "{\"kind\":\"datetime\",\"micros\":${NOW + offset}}" }
+
+priv fn claims(c: Claims) -> str {
+    let out = "$HEAD\"validate_boundary_claims\",\"trusted_issuers\":${c.issuers},\"trusted_audiences\":${c.audiences}"
+    out.push(",\"clock_skew_seconds\":${c.skew},\"now_micros\":$NOW,\"claims\":{\"sub\":${c.sub},\"iss\":${c.iss}")
+    out.push(",\"aud\":${c.aud},\"exp\":${moment(c.exp)},\"tenant_id\":${c.tenant}${c.tail}}}")
+    answer(out)
+}
+
+priv fn code(response: str) -> str {
+    let value = std.json.Value.parse(response) catch { std.json.Bad { .. } => return response.clone() }
+    if value.get_view("code") is .Some(found) { return found.as_str() ?? "" }
+    if value.get_view("id") is .Some(found) { return "principal ${found.as_str() ?? ""}" }
+    response.clone()
+}
+
+test "verifier config forbids none and symmetric algorithms" {
+    assert verifier("true", "[\"a\"]", "[\"RS256\",\"ES256\"]") == "{\"valid\":true}"
+    assert verifier("true", "[\"a\"]", "[]") == "{\"valid\":true}"
+    for name in ["none", "NONE", "None", "HS256", "hs512", "Hs", "HS"] {
+        assert verifier("true", "[\"a\"]", "[\"RS256\",\"$name\"]") == "Algorithm '$name' is explicitly forbidden."
+    }
+    assert verifier("false", "[]", "[\"none\"]") == "jwks_by_issuer must not be empty"
+    assert verifier("true", "[]", "[\"none\"]") == "trusted_audiences must not be empty"
+    assert verifier("1", "[]", "[]") == "bad_bool_field"
+    assert verifier("true", "{}", "[]") == "bad_array_field"
+    assert verifier("true", "[1]", "[]") == "bad_array_item"
+}
+
+test "boundary config reports the first empty setting" {
+    let head = "$HEAD\"validate_boundary_config\""
+    assert answer("$head,\"trusted_issuers\":[\"i\"],\"trusted_audiences\":[\"a\"],\"clock_skew_seconds\":0}") == "{\"valid\":true}"
+    assert answer("$head,\"trusted_issuers\":[],\"trusted_audiences\":[],\"clock_skew_seconds\":-1}") == "trusted_issuers must not be empty"
+    assert answer("$head,\"trusted_issuers\":[\"i\"],\"trusted_audiences\":[],\"clock_skew_seconds\":-1}") == "trusted_audiences must not be empty"
+    assert answer("$head,\"trusted_issuers\":[\"i\"],\"trusted_audiences\":[\"a\"],\"clock_skew_seconds\":-1}") == "clock_skew_seconds must not be negative"
+    for bad in ["1.0", "1e2", "true", "null", "\"1\"", "9223372036854775808"] {
+        assert answer("$head,\"trusted_issuers\":[],\"trusted_audiences\":[],\"clock_skew_seconds\":$bad}") == "bad_int_field"
+    }
+}
+
+test "key selection needs one trusted key and a permitted algorithm" {
+    assert select(Selection {}) == "{\"issuer\":\"https://issuer.test\",\"key_index\":1}"
+    assert select(Selection { kid: "null", keys: "[null]" }) == "{\"issuer\":\"https://issuer.test\",\"key_index\":0}"
+    assert select(Selection { empty: "true", alg: "\"none\"" }) == "Token string must not be empty."
+    for alg in ["\"none\"", "\"HS256\"", "null", "1", "\"rs256\""] {
+        assert code(select(Selection { alg: alg.clone(), error: "\"X\"" })) == "algorithm_not_permitted"
+    }
+    assert code(select(Selection { alg: "\"none\"", allowed: "[\"none\"]" })) == "algorithm_not_permitted"
+    assert select(Selection { error: "\"DecodeError\"", iss: "null" }) == "{\"code\":\"signature_validation_failed\",\"exc_type\":\"DecodeError\"}"
+    for iss in ["null", "\"\"", "1", "\"https://other.test\""] {
+        assert code(select(Selection { iss: iss.clone(), kid: "1" })) == "untrusted_or_missing_issuer"
+    }
+    assert select(Selection { kid: "\"k1\"", keys: "[\"k1\",\"k1\"]" }) == "{\"code\":\"key_lookup_mismatch\",\"issuer\":\"https://issuer.test\",\"candidate_count\":2}"
+    assert code(select(Selection { kid: "\"k3\"" })) == "key_lookup_mismatch"
+    assert code(select(Selection { kid: "null" })) == "key_lookup_mismatch"
+    assert code(select(Selection { kid: "null", keys: "[]" })) == "key_lookup_mismatch"
+    assert select(Selection { keys: "\"k2\"" }) == "bad_key_ids"
+    assert select(Selection { kid: "1", keys: "[\"k2\",1]" }) == "bad_key_ids"
+}
+
+test "a key id of another type is named as Python names it" {
+    let cases = [
+        ("123", "int"), ("1.0", "float"), ("1e30", "float"), ("18446744073709551615", "int"),
+        ("18446744073709551616", "float"), ("true", "bool"), ("[]", "list"), ("{}", "dict"),
+    ]
+    for pair in cases {
+        assert select(Selection { kid: pair.0.clone() }) == "{\"code\":\"invalid_kid_type\",\"kid_type\":\"${pair.1}\"}"
+    }
+}
+
+test "valid claims become a normalized principal" {
+    let tail = ",\"nbf\":${moment(10000000)},\"iat\":${moment(20000000)},\"scope\":\"jobs:run unknown:scope dataviz:read\",\"roles\":[\" analyst \",\"\",99,\"viewer\"],\"email\":\"user@test.example\",\"email_verified\":true"
+    assert claims(Claims { sub: "\"  user-1  \"", aud: "[\"dataviz-api\",\"other-api\"]", tenant: "\" tenant-a \"", tail }) == "{\"id\":\"user-1\",\"tenant_id\":\"tenant-a\",\"issuer\":\"https://auth.test\",\"audiences\":[\"dataviz-api\",\"other-api\"],\"scopes\":[\"dataviz:read\",\"jobs:run\"],\"roles\":[\"analyst\",\"viewer\"],\"email\":\"user@test.example\",\"expires_at_micros\":1767268860000000}"
+    let spaced = ",\"scope\":\"\\u001cdataviz:read\\u001f\",\"roles\":\"\\u001cviewer\\u001doperator\\u001e\\u001f\""
+    let response = claims(Claims { aud: "[\"\\u001cdataviz-api\\u001f\",\"\\u001d\\u001e\"]", tail: spaced })
+    assert response.contains("\"audiences\":[\"dataviz-api\"],\"scopes\":[\"dataviz:read\"],\"roles\":[\"operator\",\"viewer\"]")
+}
+
+test "an email counts only when it is verified" {
+    for flag in ["false", "\"true\"", "null", "1"] {
+        let tail = ",\"email\":\"user@test.example\",\"email_verified\":$flag"
+        assert claims(Claims { tail }).contains("\"email\":null")
+    }
+    assert claims(Claims { tail: ",\"email\":\"user@test.example\"" }).contains("\"email\":null")
+    assert claims(Claims { tail: ",\"email\":7,\"email_verified\":true" }).contains("\"email\":null")
+}
+
+test "claims are checked in the order Rust checks them" {
+    assert claims(Claims { issuers: "[]", sub: "1" }) == "trusted_issuers must not be empty"
+    assert claims(Claims { sub: "\" \"", iss: "1" }) == "OIDC boundary: missing or empty 'sub' claim."
+    assert claims(Claims { iss: "\"\"", aud: "1" }) == "OIDC boundary: missing or empty 'iss' claim."
+    assert claims(Claims { iss: "\"https://evil.test\"", aud: "1" }) == "{\"code\":\"untrusted_issuer\",\"issuer\":\"https://evil.test\"}"
+    assert code(claims(Claims { iss: "\" https://auth.test\"" })) == "untrusted_issuer"
+    for aud in ["1", "\" \"", "[]", "[1,\" \"]", "null"] {
+        assert claims(Claims { aud: aud.clone(), exp: -99000000 }) == "OIDC boundary: missing or empty 'aud' claim."
+    }
+    assert claims(Claims { aud: "[\"z\",\"b\",\"z\"]", exp: -99000000 }) == "{\"code\":\"audience_mismatch\",\"audiences\":[\"b\",\"z\"]}"
+    assert code(claims(Claims { exp: -30000001, tenant: "null" })) == "token_expired"
+    assert claims(Claims { tail: ",\"nbf\":1", tenant: "null" }) == "OIDC boundary: 'nbf' claim must be a datetime."
+    assert claims(Claims { tail: ",\"iat\":{\"kind\":\"date\",\"micros\":1}" }) == "OIDC boundary: 'iat' claim must be a datetime."
+    for tenant in ["null", "\" \"", "7"] {
+        assert claims(Claims { tenant: tenant.clone() }) == "{\"code\":\"missing_or_empty_tenant_id\"}"
+    }
+}
+
+test "clock skew is inclusive and cannot overflow" {
+    assert code(claims(Claims { exp: -30000000 })) == "principal user-1"
+    assert code(claims(Claims { exp: -31000000 })) == "token_expired"
+    assert code(claims(Claims { tail: ",\"nbf\":${moment(30000000)},\"iat\":${moment(30000000)}" })) == "principal user-1"
+    assert code(claims(Claims { tail: ",\"nbf\":${moment(30000001)}" })) == "token_not_yet_valid"
+    assert code(claims(Claims { tail: ",\"iat\":${moment(30000001)}" })) == "token_issued_in_future"
+    assert code(claims(Claims { tail: ",\"nbf\":null,\"iat\":null" })) == "principal user-1"
+    assert exceeds_skew(std.i64.MAX, std.i64.MIN, 0)
+    assert exceeds_skew(std.i64.MAX, std.i64.MIN, 18446744073709)
+    assert !exceeds_skew(std.i64.MAX, std.i64.MIN, 18446744073710)
+    assert !exceeds_skew(std.i64.MAX, std.i64.MIN, std.i64.MAX)
+    assert !exceeds_skew(5, 5, 0)
+}
+
+test "several trusted issuers scope the principal id" {
+    let both = "[\"https://a.test/x#y\",\"https://b.test\"]"
+    assert code(claims(Claims { issuers: both.clone(), iss: "\"https://a.test/x#y\"", sub: "\" alice \"" })) == "principal https://a.test/x%23y#alice"
+    assert code(claims(Claims { issuers: both, iss: "\"https://b.test\"", sub: "\"alice\"" })) == "principal https://b.test#alice"
+    let repeated = "[\"https://b.test\",\"https://b.test\"]"
+    assert code(claims(Claims { issuers: repeated, iss: "\"https://b.test\"", sub: "\"alice\"" })) == "principal alice"
+}
+
+test "the parser and byte budgets reject before any decision" {
+    let valid = "$HEAD\"validate_verifier_config\",\"has_jwks\":true,\"trusted_audiences\":[\"a\"],\"algorithms\":[\"RS256\"]}"
+    assert answer("$valid{}") == "json_trailing_data"
+    assert answer(valid.replace("\"has_jwks\":true", "\"has_jwks\":true,\"op\":\"x\"")) == "json_duplicate_key"
+    assert answer(valid.replace("true", "NaN")) == "json_unexpected_token"
+    assert answer(valid.replace("true", "1e500")) == "json_bad_number"
+    let nested = "${std.text.repeat("[", 70)}1${std.text.repeat("]", 70)}"
+    assert answer(valid.replace("true", nested)) == "json_depth_budget"
+    assert answer(valid.replace("has_jwks", "has_keys")) == "bad_request_keys"
+    assert summary(run_with_budgets(valid, 16, 4096)) == "input_budget"
+    assert summary(run_with_budgets(valid, 4096, 32)) == "output_budget"
+    assert answer("[]") == "bad_request"
+    assert answer("{}") == "protocol_mismatch"
+    assert answer("{\"protocol\":\"dataviz.service_identity.v1\",\"op\":1}") == "missing_op"
+    assert answer("$HEAD\"login\"}") == "unsupported_op"
+}

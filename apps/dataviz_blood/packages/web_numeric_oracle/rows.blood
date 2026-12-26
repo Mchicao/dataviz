@@ -1,0 +1,258 @@
+namespace dv.web_numeric_oracle
+
+priv const DEPTH_REASON: str = "profundidad de recursión excedida en campos calculados"
+
+priv struct Model {
+    rows: Vec<std.json.Value>
+    metrics: std.BTreeMap<str, std.json.Value>
+    calculated: std.BTreeMap<str, std.json.Value>
+    parameters: std.BTreeMap<str, std.json.Value>
+    measures: std.BTreeMap<str, std.json.Value>
+    fields: Vec<str> = []
+    size: u64 = 0
+}
+
+priv struct Cache {
+    patterns: std.BTreeMap<str, Pattern>
+    partitions: std.BTreeMap<str, std.BTreeMap<str, u64>>
+    rows: Vec<Vec<u64>> = []
+    results: std.BTreeMap<(str, str), std.json.Value>
+}
+
+priv fn model_from(context: std.json.Value, move rows: Vec<std.json.Value>) -> Model fails { Rejected } {
+    let semantic = attr(context, "semantic_model", std.json.object().finish())?
+    let model = Model {
+        rows,
+        metrics: std.BTreeMap.new<str, std.json.Value>(),
+        calculated: std.BTreeMap.new<str, std.json.Value>(),
+        parameters: std.BTreeMap.new<str, std.json.Value>(),
+        measures: std.BTreeMap.new<str, std.json.Value>(),
+    }
+    let names: Vec<str> = []
+    for metric in iter(attr(semantic, "metrics", empty())?)? {
+        if field(metric, "name") is .Str(name) {
+            if !model.metrics.contains(name) { names.push(name.clone()) }
+            model.metrics.insert(name.clone(), field(metric, "expression"))
+        }
+    }
+    for entity in iter(attr(semantic, "entities", empty())?)? {
+        if !entity.is_object() { continue }
+        for item in iter(entity.get("fields") ?? empty())? {
+            if item.get_view("expression") is .Some(expr) && expr.is_object() {
+                model.calculated.insert(py_str(field(item, "name")), expr.to_owned())
+            }
+        }
+    }
+    for p in iter(attr(semantic, "parameters", empty())?)? {
+        if field(p, "name") is .Str(name) { model.parameters.insert(name.clone(), field(p, "default_value")) }
+    }
+    for name in names {
+        let .Some(expr) = model.metrics.get_view(name) else { continue }
+        if field(expr, "kind") is .Str("agg") {
+            let args = children(expr)
+            if py_len(args)? == 1 {
+                let child = py_index(args, 0)?
+                if child.is_object() { model.measures.insert(name.clone(), move child) }
+            }
+        } else if field(expr, "kind") is .Str("literal") {
+            model.measures.insert(name.clone(), expr.to_owned())
+        }
+    }
+    model
+}
+
+priv fn parameter(m: Model, name: std.json.Value) -> std.json.Value fails { Blocked, Rejected } {
+    hashable(name)?
+    if name is .Str(s) && m.parameters.get_cloned(s) is .Some(value) { return value.clone() }
+    fail why("parámetro sin valor: ${repr(name)}")
+}
+
+priv fn lookup(m: Model, mut cache: Cache, name: std.json.Value, row: u64, depth: u64, set_field: bool) -> std.json.Value fails { Blocked, Rejected } {
+    if depth > 32 { fail why(DEPTH_REASON) }
+    let key = name.as_str() ?? ""
+    if !set_field && key.is_empty() { fail why("field_ref sin nombre") }
+    if m.rows[row].get_view(key) is .Some(value) { return value.to_owned() }
+    if m.calculated.get_view(key) is .Some(expr) { return row_value(m, mut cache, expr, row, depth + 1)? }
+    if set_field { fail why("campo de set ausente en datos: ${dv.pycompat.repr(key)}") }
+    fail why("campo ausente en datos: ${dv.pycompat.repr(key)}")
+}
+
+priv fn set_member(m: Model, mut cache: Cache, expr: std.json.Value, row: u64, depth: u64) -> std.json.Value fails { Blocked, Rejected } {
+    let name = or_empty(field(expr, "name"))
+    let target = or_empty(field(expr, "entity"))
+    let .Some(members) = m.parameters.get_view(name) else {
+        fail why("set sin miembros declarados: ${dv.pycompat.repr(name)}")
+    }
+    let .List(items) = members else { fail why("set con valor no enumerable: ${dv.pycompat.repr(name)}") }
+    let source = lookup(m, mut cache, string(move target), row, depth, true)?
+    for i in 0..items.len() { if equal(items.get(i), source) { return boolean(true) } }
+    .Null
+}
+
+priv fn unary_child(expr: std.json.Value) -> std.json.Value fails { Rejected } {
+    if expr.get_view("children") is .Some(args) { return py_index(args, 0)? }
+    .Null
+}
+
+priv fn row_value(m: Model, mut cache: Cache, expr: std.json.Value, row: u64, depth: u64) -> std.json.Value fails { Blocked, Rejected } {
+    if depth > 32 { fail why(DEPTH_REASON) }
+    if !expr.is_object() { fail why("expresión no es un objeto") }
+    let kind = field(expr, "kind")
+    let name = field(expr, "name")
+    match kind.as_str() ?? "" {
+        "literal" => field(expr, "value"),
+        "field_ref" => lookup(m, mut cache, name, row, depth, false)?,
+        "parameter_ref" => parameter(m, name)?,
+        "measure_ref" => {
+            let .Some(inner) = m.measures.get_view(py_str(name)) else {
+                fail why("medida sin valor por fila: ${repr(name)}")
+            }
+            row_value(m, mut cache, inner, row, depth + 1)?
+        }
+        "set_membership" => set_member(m, mut cache, expr, row, depth)?,
+        "lookup_map" => {
+            let source = lookup(m, mut cache, name, row, depth + 1, false)?
+            let mapping = field(expr, "value")
+            if !mapping.is_object() { fail why("lookup_map sin diccionario") }
+            hashable(source)?
+            if source is .Str(s) && mapping.get_view(s) is .Some(found) { return found.to_owned() }
+            if normalize(source) is .Str(s) { return field(mapping, s) }
+            .Null
+        }
+        "lod" => lod(m, mut cache, expr, row, depth + 1)?,
+        "unary" => {
+            let value = row_value(m, mut cache, unary_child(expr)?, row, depth + 1)?
+            let negated = signed(value, false)?
+            let op = field(expr, "op")
+            if !(op is .Str("neg")) { fail why("unario no soportado: ${repr(op)}") }
+            negated
+        }
+        "binary" => {
+            let args = children(expr)
+            if py_len(args)? != 2 { fail why("binary sin dos hijos") }
+            let a = row_value(m, mut cache, py_index(args, 0)?, row, depth + 1)?
+            let b = row_value(m, mut cache, py_index(args, 1)?, row, depth + 1)?
+            binary(field(expr, "op"), a, b)?
+        }
+        "conditional" => {
+            let args = children(expr)
+            if py_len(args)? != 3 { fail why("conditional sin tres hijos") }
+            let cond = row_value(m, mut cache, py_index(args, 0)?, row, depth + 1)?
+            let .Bool(flag) = cond else { fail why("condición no booleana") }
+            row_value(m, mut cache, py_index(args, if flag { 1 } else { 2 })?, row, depth + 1)?
+        }
+        "func" => {
+            let args: Vec<std.json.Value> = []
+            for child in iter(children(expr))? { args.push(row_value(m, mut cache, child, row, depth + 1)?) }
+            function_value(mut cache, name, args)?
+        }
+        _ => fail why("expresión no evaluable por fila: kind=${repr(kind)}"),
+    }
+}
+
+priv fn function_value(mut cache: Cache, name: std.json.Value, args: Vec<std.json.Value>) -> std.json.Value fails { Blocked, Rejected } {
+    let op = name.as_str() ?? ""
+    if op == "coalesce" {
+        for arg in args { if !arg.is_null() { return arg.clone() } }
+        return .Null
+    }
+    if op == "contains" {
+        if args.len() != 2 { fail why("contains requiere dos argumentos") }
+        return boolean(dv.pycompat.lower(or_empty(args[0])).contains(dv.pycompat.lower(py_str(args[1]))))
+    }
+    if args.is_empty() {
+        if op is "length" | "lower" | "upper" | "trim" | "abs" | "to_string" { fail reject("python_index_error") }
+        fail why("función no soportada por el oráculo: ${repr(name)}")
+    }
+    match op {
+        "length" => if args[0] is .Str(_) | .List(_) { float(py_len(args[0])?.to_f64()) } else { std.json.Value.Null },
+        "lower" => string(dv.pycompat.lower(py_str(args[0]))),
+        "upper" => string(dv.pycompat.upper(py_str(args[0]))),
+        "trim" => string(dv.pycompat.strip(py_str(args[0]))),
+        "abs" => signed(args[0], true)?,
+        "to_string" => string(py_str(args[0])),
+        "split" => {
+            let sep = if args.len() > 1 { py_str(args[1]) } else { " " }
+            if sep.is_empty() { fail reject("python_value_error") }
+            let parts = py_str(args[0]).split(sep)
+            let index = if args.len() > 2 { split_index(args[2])? } else { 1 }
+            if index == 0 || index > parts.len() { return .Null }
+            string(parts[index - 1].clone())
+        }
+        "replace" if args.len() == 3 => {
+            let s = py_str(args[0])
+            let old = py_str(args[1])
+            let new_text = py_str(args[2])
+            if !old.is_empty() { return string(s.replace(old, new_text)) }
+            let out = new_text.clone()
+            for c in s.chars() {
+                if std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+                out.push(new_text)
+            }
+            string(move out)
+        }
+        "regexp_extract" | "regexp_replace" if args.len() == (if op == "regexp_extract" { 2u64 } else { 3u64 }) => {
+            let pattern = py_str(args[1])
+            if !cache.patterns.contains(pattern) { cache.patterns.insert(pattern.clone(), compile(pattern)?) }
+            let .Some(p) = cache.patterns.get_view(pattern) else { fail unsupported() }
+            regex_value(p, py_str(args[0]), if args.len() == 3 { .Some(py_str(args[2])) } else { .None })?
+        }
+        _ => fail why("función no soportada por el oráculo: ${repr(name)}"),
+    }
+}
+
+priv fn dimensions(m: Model, mut cache: Cache, args: std.json.Value, row: u64, depth: u64) -> Vec<std.json.Value> fails { Blocked, Rejected } {
+    let out: Vec<std.json.Value> = []
+    for i in 1..args.len() {
+        out.push(normalize(row_value(m, mut cache, py_index(args, i)?, row, depth + 1)?))
+    }
+    out
+}
+
+priv fn lod(m: Model, mut cache: Cache, expr: std.json.Value, row: u64, depth: u64) -> std.json.Value fails { Blocked, Rejected } {
+    let name = field(expr, "name")
+    if !(name is .Str("fixed")) { fail why("LOD por fila no soportado: ${repr(name)}") }
+    let args = children(expr)
+    if !truth(args) { fail why("LOD FIXED sin expresi?n agregada") }
+    let head = py_index(args, 0)?
+    if !head.is_object() { fail why("LOD FIXED sin expresi?n agregada") }
+    if !args.is_array() { fail reject("python_type_error") }
+    let key = hash_key(dimensions(m, mut cache, args, row, depth)?)?
+    let id = expr.encode()
+    let pair = (id.clone(), key.clone())
+    if cache.results.get_view(pair) is .Some(result) { return result.to_owned() }
+    if !cache.partitions.contains(id) {
+        let parts = std.BTreeMap.new<str, u64>()
+        for i in 0..m.rows.len() {
+            let values = dimensions(m, mut cache, args, i, depth)?
+            if values.any(nan) { continue }
+            let k = hash_key(values)?
+            if parts.get_cloned(k) is .Some(slot) { cache.rows[slot].push(i) }
+            else {
+                parts.insert(move k, cache.rows.len())
+                cache.rows.push([i])
+            }
+        }
+        cache.partitions.insert(id.clone(), move parts)
+    }
+    let rows: Vec<u64> = []
+    if cache.partitions.get_view(id) is .Some(parts) && parts.get_cloned(key) is .Some(slot) {
+        rows = cache.rows[slot].clone()
+    }
+    if !(field(head, "kind") is .Str("agg")) { fail why("LOD requiere una agregaci?n como primer hijo") }
+    let value = aggregate_rows(m, mut cache, head, rows, depth + 2, true)?
+    cache.results.insert(move pair, value.clone())
+    value
+}
+
+priv fn aggregate_rows(m: Model, mut cache: Cache, expr: std.json.Value, rows: Vec<u64>, depth: u64, fixed: bool) -> std.json.Value fails { Blocked, Rejected } {
+    let args = children(expr)
+    if py_len(args)? != 1 { fail why(if fixed { "agg LOD sin un hijo" } else { "agg sin un hijo" }) }
+    let child = py_index(args, 0)?
+    let values: Vec<std.json.Value> = []
+    for row in rows {
+        let value = row_value(m, mut cache, child, row, depth)?
+        if !value.is_null() { values.push(move value) }
+    }
+    aggregate(field(expr, "name"), values, fixed)?
+}

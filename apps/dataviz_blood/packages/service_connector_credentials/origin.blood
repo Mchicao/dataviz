@@ -1,0 +1,155 @@
+namespace dv.service_connector_credentials
+
+@derive(Copy)
+pub struct InvalidUrl {}
+
+priv struct SplitOrigin {
+    scheme: str
+    hostname: str
+    has_userinfo: bool
+    has_query: bool
+    has_fragment: bool
+    port: Option<u64>
+}
+
+priv struct HostPort {
+    hostname: str
+    port: Option<u64>
+}
+
+priv fn find(text: str, needle: str) -> Option<u64> { try text.find(needle) }
+
+priv fn is_scheme(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn parse_port(text: str) -> Option<u64> fails { InvalidUrl } {
+    if text.is_empty() { return .None }
+    let port: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_digit(c) { fail InvalidUrl {} }
+        port = port * 10 + (c - '0').to_u64()
+        if port > 65535 { fail InvalidUrl {} }
+    }
+    .Some(port)
+}
+
+priv fn expands_to_url_delimiter(c: u32) -> bool {
+    match c {
+        0x2047 | 0x2048 | 0x2049 | 0x2100 | 0x2101 | 0x2105 | 0x2106 | 0x2a74 | 0xfe13 | 0xfe16 | 0xfe55 | 0xfe56 | 0xfe5f | 0xfe6b | 0xff03 | 0xff0f | 0xff1a | 0xff1f | 0xff20 => true,
+        _ => false,
+    }
+}
+
+priv fn is_future_address(text: str) -> bool {
+    let .Some(dot) = find(text, ".") else { return false }
+    if dot == 0 || dot + 1 == text.len() { return false }
+    for i in 0..dot {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_ipv6(text: str) -> bool {
+    let parsed = try std.sys.Ipv6Addr.parse(text)
+    parsed.is_ok()
+}
+
+priv fn is_bracketed_address(host: str) -> bool {
+    if host.starts_with("v") || host.starts_with("V") { return is_future_address(host[1..]) }
+    let .Some(at) = find(host, "%") else { return is_ipv6(host) }
+    let zone = host[at + 1..].clone()
+    is_ipv6(host[0..at]) && !zone.is_empty() && !zone.contains("%")
+}
+
+priv fn rust_lower(text: str) -> str { std.text.lower(dv.pycompat.lower(text)) }
+
+priv fn lower_host(host: str) -> str {
+    let .Some(at) = find(host, "%") else { return rust_lower(host) }
+    let out = rust_lower(host[0..at])
+    out.push(host[at..])
+    out
+}
+
+priv fn without_controls(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) <= ' ' { start += 1 }
+    while end > start && raw.byte(end - 1) <= ' ' { end -= 1 }
+    raw[start..end].clone().replace("\t", "").replace("\r", "").replace("\n", "")
+}
+
+priv fn split_host_port(text: str) -> HostPort fails { InvalidUrl } {
+    if text.starts_with("[") {
+        let .Some(close) = find(text, "]") else { fail InvalidUrl {} }
+        let inside = text[1..close].clone()
+        if !is_bracketed_address(inside) { fail InvalidUrl {} }
+        let after = text[close + 1..].clone()
+        if after.is_empty() { return HostPort { hostname: lower_host(inside), port: .None } }
+        if !after.starts_with(":") { fail InvalidUrl {} }
+        return HostPort { hostname: lower_host(inside), port: parse_port(after[1..])? }
+    }
+    if text.contains("[") || text.contains("]") { fail InvalidUrl {} }
+    let .Some(colon) = find(text, ":") else { return HostPort { hostname: lower_host(text), port: .None } }
+    HostPort { hostname: lower_host(text[0..colon]), port: parse_port(text[colon + 1..])? }
+}
+
+priv fn authority_end(text: str) -> u64 {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '/' || c == '?' || c == '#' { return i }
+    }
+    text.len()
+}
+
+priv fn split_url(raw: str) -> SplitOrigin fails { InvalidUrl } {
+    let rest = without_controls(raw)
+    let scheme = ""
+    if find(rest, ":") is .Some(colon) && is_scheme(rest[0..colon]) {
+        scheme = std.text.ascii_lower_str(rest[0..colon].clone())
+        rest = rest[colon + 1..].clone()
+    }
+    let authority: Option<str> = .None
+    if rest.starts_with("//") {
+        rest = rest[2..].clone()
+        let end = authority_end(rest)
+        authority = .Some(rest[0..end].clone())
+        rest = rest[end..].clone()
+    }
+    let has_fragment = false
+    if find(rest, "#") is .Some(at) {
+        has_fragment = at + 1 < rest.len()
+        rest = rest[0..at].clone()
+    }
+    let has_query = find(rest, "?") is .Some(at) && at + 1 < rest.len()
+    let out = SplitOrigin { scheme, hostname: "", has_userinfo: false, has_query, has_fragment, port: .None }
+    let .Some(found) = authority else { return out }
+    for c in found.chars() {
+        if expands_to_url_delimiter(c) { fail InvalidUrl {} }
+    }
+    let marker: Option<u64> = try found.rfind("@")
+    let host_from: u64 = 0
+    if marker is .Some(at) {
+        out.has_userinfo = at > 0 && found[0..at] != ":"
+        host_from = at + 1
+    }
+    let host = split_host_port(found[host_from..])?
+    out.hostname = host.hostname.clone()
+    out.port = host.port
+    out
+}
+
+priv fn https_origin(raw: str) -> Option<str> {
+    let parsed: Option<SplitOrigin> = try split_url(raw)
+    let .Some(origin) = parsed else { return .None }
+    let is_allowed_port = (origin.port ?? 443) == 443
+    if origin.scheme != "https" || origin.has_userinfo || origin.has_query || origin.has_fragment { return .None }
+    if !is_allowed_port || origin.hostname.is_empty() { return .None }
+    .Some(origin.hostname.clone())
+}

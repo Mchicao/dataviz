@@ -1,0 +1,51 @@
+namespace dv.service_pbix
+
+pub const POWER_BI_ORIGIN: str = "power_bi"
+pub const UNSUPPORTED_DATA_MODEL_STATUS: str = "unsupported_data_model"
+pub const DATA_MODEL_CAUSE: str = "vertipaq_binary_model"
+
+priv fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+priv fn single_member(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    put(mut out, key, value)
+    out.finish()
+}
+
+priv fn with_entry(object: std.json.Value, key: str, move value: std.json.Value) -> std.json.Value {
+    if object.get_view(key).is_some() { return with_member(object, key, value) }
+    let .Object { keys, values } = object else { return object.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { put(mut out, keys.get(i), values.get(i).clone()) }
+    put(mut out, key, value)
+    out.finish()
+}
+
+pub fn stable_node_id(origin: str, segments: Vec<str>) -> str {
+    let hashed = origin.clone()
+    for segment in segments {
+        hashed.push("\u{1f}")
+        hashed.push(segment)
+    }
+    let digest = std.text.to_hex(std.crypto.sha256(hashed).to_vec())
+    "sn_${digest[0..16]}"
+}
+
+priv fn pbix_node(path: Vec<str>, kind: str, origin_tag: str, name: str) -> dv.service_migration.SourceNode {
+    dv.service_migration.SourceNode.power_bi(stable_node_id(POWER_BI_ORIGIN, path), kind, origin_tag, name)
+}
+
+priv fn node_from_value(value: std.json.Value) -> Option<dv.service_migration.SourceNode> {
+    let .Some(attributes) = value.get_view("attributes") else { return .None }
+    let .Some(.List { items }) = value.get_view("children") else { return .None }
+    if !attributes.is_object() { return .None }
+    let children: Vec<dv.service_migration.SourceNode> = []
+    for i in 0..items.len() { children.push(node_from_value(items.get(i))?) }
+    let payload: Option<std.json.Value> = if value.get_view("raw_payload") is .Some(found) && !found.is_null() { .Some(found.to_owned()) } else { .None }
+    .Some(dv.service_migration.SourceNode {
+        node_id: text_field(value, "node_id")?, kind: text_field(value, "kind")?, origin_kind: text_field(value, "origin_kind")?,
+        origin_tag: text_field(value, "origin_tag")?, name: text_field(value, "name")?, attributes: attributes.to_owned(), raw_payload: payload, children,
+    })
+}
+
+priv fn is_visual(node: dv.service_migration.SourceNode) -> bool { node.kind == "visual" }

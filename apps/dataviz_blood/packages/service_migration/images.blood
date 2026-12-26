@@ -1,0 +1,310 @@
+namespace dv.service_migration
+
+priv const MAX_IMAGE: u64 = 8388608
+priv const MAX_IMAGES_TOTAL: u64 = 67108864
+priv const MAX_IMAGE_NAME: u64 = 1024
+priv const MAX_IMAGE_LINK: u64 = 2048
+priv const MAX_ALT_CHARS: u64 = 512
+priv const MAX_CACHED_IMAGES: u64 = 512
+priv const MAX_IMAGE_ENTRIES: u64 = 20000
+priv const MAX_IMAGE_DIRECTORY: u64 = 16777216
+priv const MAX_SVG_NODES: u64 = 100000
+priv const IMAGE_RESOURCES: str = "StaticResources/RegisteredResources/"
+
+priv fn holds_bytes(bytes: [u8], at: u64, wanted: [u8]) -> bool {
+    if bytes.len() < at + wanted.len() { return false }
+    for i in 0..wanted.len() {
+        if bytes[at + i] != wanted[i] { return false }
+    }
+    true
+}
+
+priv fn is_safe_svg(xml: str) -> bool {
+    let .Ok(doc) = (try dv.tableau_parser.xml.parse(xml, dv.tableau_parser.xml.Options { max_nodes: MAX_SVG_NODES })) else { return false }
+    let root = doc.root_element()
+    if doc.name(root) != "svg" || doc.namespace(root) != .Some("http://www.w3.org/2000/svg") { return false }
+    for node in 0..doc.len() {
+        if doc.kind(node) == dv.tableau_parser.xml.NodeKind.Instruction { return false }
+        if !doc.is_element(node) { continue }
+        let name = doc.name(node)
+        if name == "script" || name == "foreignObject" { return false }
+        for i in 0..doc.attribute_count(node) {
+            let attribute = doc.attribute_name(node, i)
+            if attribute.starts_with("on") || attribute == "href" && !doc.attribute_value(node, i).starts_with("#") { return false }
+        }
+    }
+    true
+}
+
+pub fn image_content_type(bytes: [u8]) -> Option<str> {
+    if bytes.len() > MAX_IMAGE { return .None }
+    if holds_bytes(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && holds_bytes(bytes, 12, "IHDR") { return .Some("image/png") }
+    if holds_bytes(bytes, 0, [0xff, 0xd8, 0xff]) && holds_bytes(bytes, bytes.len() - 2, [0xff, 0xd9]) { return .Some("image/jpeg") }
+    if bytes.len() >= 14 && (holds_bytes(bytes, 0, "GIF87a") || holds_bytes(bytes, 0, "GIF89a")) { return .Some("image/gif") }
+    if holds_bytes(bytes, 0, "RIFF") && holds_bytes(bytes, 8, "WEBPVP8") { return .Some("image/webp") }
+    let .Ok(xml) = (try std.bytes.to_str(bytes)) else { return .None }
+    if is_safe_svg(xml) { .Some("image/svg+xml") } else { .None }
+}
+
+priv fn external_link(value: str) -> Option<str> fails { dv.service_core.ServiceError } {
+    if value.len() > MAX_IMAGE_LINK || value.contains("\\") || value.contains("\r") || value.contains("\n") { return .None }
+    let .Ok(url) = (try std.url.parse(value)) else { return .None }
+    if sanitize_text(value, "image link")?.report.redactions != 0 { return .None }
+    if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() { return .None }
+    let href = url.href()
+    if href.len() <= MAX_IMAGE_LINK { .Some(href) } else { .None }
+}
+
+priv fn is_archive_member(name: str) -> bool {
+    if name.contains("\\") || name.contains(":") || name.contains("\0") { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn project_report(source: str) -> Option<str> needs { std.sys.Fs } {
+    let expanded = join_path(parent_of(source), "powerbi-project")
+    let .Ok(root) = (try locate_powerbi_project(expanded)) else { return .None }
+    let .Ok(extracted) = (try looks_like_pbixproj(root)) else { return .None }
+    let report = join_path(root, "Report")
+    if !extracted {
+        let .Ok(located) = (try locate_report(root)) else { return .None }
+        report = located ?? return .None
+    }
+    let .Some(relative) = posix_relative(report, expanded) else { return .None }
+    .Some("$relative/$IMAGE_RESOURCES")
+}
+
+@derive(Copy)
+priv struct ImageEntry {
+    index: u64
+    size: u64
+    repeated: bool
+}
+
+priv struct StoredImage {
+    sha256: str
+    content_type: str
+}
+
+priv struct ImageResources {
+    path: str
+    entries: Option<std.BTreeMap<str, ImageEntry>>
+    cache: std.BTreeMap<str, Option<StoredImage>>
+    remaining: u64
+    images: std.BTreeMap<str, Vec<u8>>
+}
+
+priv fn index_images(path: str) -> std.BTreeMap<str, ImageEntry> needs { ArchiveReader, std.sys.Fs } {
+    let index = std.BTreeMap.new<str, ImageEntry>()
+    let report: Option<str> = .None
+    if suffix(path) == ".zip" {
+        report = project_report(path)
+        if report.is_none() { return index }
+    }
+    let .Ok(directory) = (try ArchiveReader.directory(path, MAX_IMAGE_ENTRIES, MAX_IMAGE_DIRECTORY)) else { return index }
+    for i in 0..directory.entries.len() {
+        let entry = directory.entries.get_cloned(i) ?? continue
+        if entry.is_dir || entry.encrypted { continue }
+        let key = std.text.replace(entry.name, "\\", "/")
+        if !is_archive_member(key) { continue }
+        if report is .Some(prefix) {
+            if !key.starts_with(prefix) { continue }
+            key = "Report/$IMAGE_RESOURCES${key[prefix.len()..]}"
+        }
+        let repeated = index.contains(key)
+        index.insert(key, ImageEntry { index: i, size: entry.size, repeated })
+    }
+    index
+}
+
+priv fn load_image(mut resources: ImageResources, name: str) -> Option<StoredImage> needs { ArchiveReader, std.sys.Fs } {
+    let extension = suffix(resources.path)
+    if name.len() > MAX_IMAGE_NAME || !is_archive_member(name) || extension.is_empty() || extension == ".twb" { return .None }
+    if resources.cache.get_cloned(name) is .Some(known) { return known.clone() }
+    if resources.entries.is_none() { resources.entries = .Some(index_images(resources.path)) }
+    let found: Option<ImageEntry> = if resources.entries is .Some(entries) { entries.get_cloned(name) } else { .None }
+    let .Some(entry) = found else { return .None }
+    if entry.repeated || entry.size == 0 || entry.size > MAX_IMAGE || entry.size > resources.remaining || resources.cache.len() >= MAX_CACHED_IMAGES { return .None }
+    resources.cache.insert(name.clone(), .None)
+    resources.remaining -= entry.size
+    let .Ok(bytes) = (try ArchiveReader.read(resources.path, entry.index, entry.size)) else { return .None }
+    if bytes.len() != entry.size { return .None }
+    let .Some(content_type) = image_content_type(bytes) else { return .None }
+    let sha256 = std.enc.hex_32(std.crypto.sha256(bytes))
+    if !resources.images.contains(sha256) { resources.images.insert(sha256.clone(), move bytes) }
+    let stored = StoredImage { sha256, content_type }
+    resources.cache.insert(name.clone(), .Some(stored.clone()))
+    .Some(stored)
+}
+
+priv struct ImageUse {
+    name: str
+    alt: str
+    fit: str
+    link: str
+}
+
+priv fn image_reference(mut resources: ImageResources, wanted: ImageUse) -> std.json.Value needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let fit = match std.text.ascii_lower_str(wanted.fit) {
+        "fill" | "cover" => "cover",
+        "stretch" | "fit-to-frame" => "fill",
+        "normal" | "none" => "none",
+        _ => "contain",
+    }
+    let alt = sanitize_text(first_chars(wanted.alt, MAX_ALT_CHARS), "image alt text")?.text.clone()
+    let out = Members.new()
+    out.push("alt", json_text(first_chars(alt, MAX_ALT_CHARS)))
+    out.push("fit", json_text(fit))
+    if load_image(mut resources, wanted.name) is .Some(stored) {
+        out.push("sha256", json_text(stored.sha256))
+        out.push("content_type", json_text(stored.content_type))
+    }
+    if external_link(wanted.link)? is .Some(href) { out.push("href", json_text(href)) }
+    out.finish()
+}
+
+priv fn first_text(value: std.json.Value, keys: [str]) -> str {
+    for key in keys {
+        if member(value, key).as_str() is .Some(found) { return found }
+    }
+    ""
+}
+
+priv fn visit_zone(mut resources: ImageResources, mut node: SourceNode) needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    node.attributes = without_member(node.attributes, "dashboard_image")
+    let attributes = node.attributes.clone()
+    let kind = first_text(attributes, ["type-v2", "type"])
+    if kind != "bitmap" && kind != "web" { return }
+    let link = if kind == "web" { first_text(attributes, ["param", "url"]) } else { first_text(attributes, ["url", "hyperlink", "link", "href"]) }
+    let wanted = ImageUse {
+        name: if kind == "bitmap" { text_of(attributes, "param") } else { "" },
+        alt: first_text(attributes, ["alt-text", "alt", "name"]),
+        fit: first_text(attributes, ["fit", "image-fit"]),
+        link,
+    }
+    let image = image_reference(mut resources, wanted)?
+    if has_member(image, "sha256") || has_member(image, "href") { node.attributes = with_member(attributes, "dashboard_image", image) }
+}
+
+priv fn image_visual(raw: std.json.Value) -> std.json.Value {
+    if has_member(raw, "visual") { return member(raw, "visual") }
+    if has_member(raw, "pbix_image") { return member(raw, "pbix_image") }
+    let config = member(raw, "config")
+    if config.as_str() is .Some(text) {
+        if (try parse_json(text)) is .Ok(parsed) { config = parsed.clone() }
+    }
+    member(config, "singleVisual")
+}
+
+priv fn properties_of(objects: std.json.Value, name: str) -> std.json.Value { member(first_of(member(objects, name)), "properties") }
+
+priv fn image_literal(value: std.json.Value) -> str {
+    let text = reach(value, ["expr", "Literal", "Value"]).as_str() ?? value.as_str() ?? ""
+    let inner = if text.len() >= 2 && text.starts_with("'") && text.ends_with("'") { text[1..text.len() - 1].clone() } else { text }
+    std.text.replace(inner, "''", "'")
+}
+
+priv fn visit_image_visual(mut resources: ImageResources, mut node: SourceNode) needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let raw = node.raw_payload.clone() ?? empty_object()
+    let visual = image_visual(raw)
+    let objects = member(visual, "objects")
+    let general = properties_of(objects, "general")
+    let image = properties_of(objects, "image")
+    let candidates: Vec<std.json.Value> = [
+        member(general, "imageUrl"),
+        member(image, "imageUrl"),
+        member(image, "sourceFile"),
+        reach(image, ["sourceFile", "image", "url"]),
+        reach(general, ["imageUrl", "image", "url"]),
+    ]
+    let name = ""
+    for candidate in candidates {
+        let item = reach(candidate, ["expr", "ResourcePackageItem"])
+        if text_of(item, "PackageName") != "RegisteredResources" { continue }
+        name = text_of(item, "ItemName")
+        if name.contains("/") { name = "" }
+        break
+    }
+    let container = if has_member(visual, "visualContainerObjects") { member(visual, "visualContainerObjects") } else { member(visual, "vcObjects") }
+    let action = properties_of(container, "visualLink")
+    let link = ""
+    if image_literal(member(action, "show")) != "false" && among(["", "WebUrl", "WebURL", "Url"], image_literal(member(action, "type"))) {
+        link = image_literal(if has_member(action, "webUrl") { member(action, "webUrl") } else { member(action, "url") })
+    }
+    let fits: Vec<std.json.Value> = [
+        member(general, "imageScaling"), member(general, "scaling"), member(image, "imageScaling"), member(image, "scaling"), member(image, "fit"),
+    ]
+    let fit = ""
+    for candidate in fits {
+        if fit.is_empty() { fit = image_literal(candidate) }
+    }
+    let wanted = ImageUse {
+        name: "Report/$IMAGE_RESOURCES$name",
+        alt: image_literal(member(properties_of(container, "general"), "altText")),
+        fit,
+        link,
+    }
+    node.raw_payload = .Some(with_member(raw, "dashboard_image", image_reference(mut resources, wanted)?))
+}
+
+priv fn visit_images(mut resources: ImageResources, mut node: SourceNode, tableau: bool) needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if tableau && node.kind == "layout_zone" {
+        visit_zone(mut resources, mut node)?
+    } else if !tableau && node.kind == "visual" && text_of(node.attributes, "visual_type") == "image" {
+        visit_image_visual(mut resources, mut node)?
+    }
+    for i in 0..node.children.len() { visit_images(mut resources, mut node.children[i], tableau)? }
+}
+
+priv fn resolve_images(mut document: SourceAst, path: str) -> std.BTreeMap<str, Vec<u8>> needs { ArchiveReader, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let resources = ImageResources {
+        path: path.clone(),
+        entries: .None,
+        cache: std.BTreeMap.new<str, Option<StoredImage>>(),
+        remaining: MAX_IMAGES_TOTAL,
+        images: std.BTreeMap.new<str, Vec<u8>>(),
+    }
+    visit_images(mut resources, mut document.root, document.origin_kind == TABLEAU)?
+    resources.images.clone()
+}
+
+priv fn referenced_images(images: std.BTreeMap<str, Vec<u8>>, presentation: std.json.Value) -> std.BTreeMap<str, Vec<u8>> {
+    let out = std.BTreeMap.new<str, Vec<u8>>()
+    if images.is_empty() { return out }
+    for page in items_of(presentation, "pages") {
+        for visual in items_of(page, "visuals") {
+            let sha256 = reach(visual, ["properties", "image", "sha256"]).as_str() ?? continue
+            if images.get_cloned(sha256) is .Some(content) { out.insert(sha256, content.clone()) }
+        }
+    }
+    out
+}
+
+test "project resources come from the report its manifest names" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-images") { dir =>
+            for report in ["Selected.Report", "Other.Report"] { std.sys.Fs.make_dir_all(join_path(dir, "powerbi-project/project/$report"))? }
+            write_under(dir, "powerbi-project/project/Example.pbip", r#"{"artifacts":[{"report":{"path":"Selected.Report"}}]}"#)?
+            assert project_report(join_path(dir, "source.zip")) == .Some("project/Selected.Report/StaticResources/RegisteredResources/")
+        }?
+    }
+}
+
+test "active or oversized images are refused" {
+    assert image_content_type("<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>") == .Some("image/svg+xml")
+    assert image_content_type("GIF89a\u{1}\0\u{1}\0\0\0\0\0;") == .Some("image/gif")
+    assert image_content_type("<html>") == .None
+    assert image_content_type([0xff, 0xd8, 0xff]) == .None
+    assert image_content_type(std.text.repeat("G", MAX_IMAGE + 1)) == .None
+    for body in ["<script/>", "<g onload='bad()'/>", "<image href='https://example.org/'/>", "<?run now?>"] {
+        assert image_content_type("<svg xmlns=\"http://www.w3.org/2000/svg\">$body</svg>") == .None
+    }
+}
+
+test "image names and links stay inside their limits" {
+    for path in ["../logo", "/logo", "a/../logo", "C:/logo", "a\\..\\logo"] { assert !is_archive_member(path) }
+    for link in ["javascript:alert(1)", "data:text/html,hi", "//example.org", "https://user@example.org"] { assert external_link(link)? == .None }
+    assert external_link("https://example.org")? == .Some("https://example.org/")
+}

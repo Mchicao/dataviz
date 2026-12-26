@@ -1,0 +1,173 @@
+namespace dv.advanced_analytics
+
+priv const INFLUENCER_KEYS: [str; 9] = [
+    "operation", "factors", "numeric_factors", "target", "direction", "rows", "alpha", "min_group", "max_depth",
+]
+
+priv struct Candidate {
+    factor: u64
+    level: u64
+    p_value: Option<f64>
+    test_name: str
+    body: std.json.ObjectBuilder
+    ratio: f64
+}
+
+@derive(Copy)
+priv struct Estimate {
+    coefficient: f64
+    error: f64
+}
+
+priv struct Ranked {
+    significant: bool
+    score: f64
+    body: std.json.Value
+}
+
+priv fn estimate_of(fit: Option<Fit>, column: Option<u64>) -> Option<Estimate> {
+    let .Some(found) = fit else { return .None }
+    let .Some(covariance) = found.covariance else { return .None }
+    let .Some(at) = column else { return .None }
+    if found.aliased[at] { return .None }
+    let variance = covariance.get(at, at)
+    if !std.f64.is_finite(variance) || variance <= 0.0 { return .None }
+    .Some(Estimate { coefficient: found.beta[at], error: std.f64.sqrt(variance) })
+}
+
+priv fn push_estimate(mut body: std.json.ObjectBuilder, item: Estimate, critical: f64) -> f64 {
+    let z = item.coefficient / item.error
+    body.push("coefficient", number(item.coefficient))
+    body.push("std_error", number(item.error))
+    body.push("z", number(z))
+    body.push("odds_ratio", number(exp(item.coefficient)))
+    body.push("ci_low", number(exp(item.coefficient - critical * item.error)))
+    body.push("ci_high", number(exp(item.coefficient + critical * item.error)))
+    body.push("status", text("adjusted"))
+    two_sided_normal_p(z)
+}
+
+priv fn unadjusted_status(design: Design, fit: Option<Fit>, factor: u64, level: u64) -> str {
+    if design.separated[factor][level] { return "separated" }
+    if design.reference[factor] == .Some(level) { return "reference" }
+    let column = design.columns[factor][level]
+    if fit is .Some(found) && column is .Some(at) && found.aliased[at] { return "aliased" }
+    "unadjusted"
+}
+
+priv struct Study {
+    problem: Problem
+    design: Design
+    fit: Option<Fit>
+    total: Sample
+    critical: f64
+}
+
+priv fn candidate(study: Study, factor: u64, index: u64) -> Option<Candidate> {
+    let level = study.problem.levels[factor][index].sample
+    let rest = Sample { n: study.total.n - level.n, hits: study.total.hits - level.hits }
+    if rest.n <= 0.0 { return .None }
+    let rate = level.hits / level.n
+    let rest_rate = rest.hits / rest.n
+    let ratio = if rest_rate > 0.0 { rate / rest_rate } else { 0.0 }
+    let body = std.json.object()
+    body.push("factor", text(study.problem.factors.names[factor]))
+    body.push("member", study.problem.levels[factor][index].value.clone())
+    body.push("count", number(level.n))
+    body.push("hits", number(level.hits))
+    body.push("rate", number(rate))
+    body.push("rest_rate", number(rest_rate))
+    body.push("probability_ratio", if rest_rate > 0.0 { number(ratio) } else { .Null })
+    let p_value: Option<f64> = .None
+    let test_name = "none"
+    if level.n < study.problem.limits.min_group {
+        body.push("status", text("insufficient_support"))
+    } else if estimate_of(study.fit, study.design.columns[factor][index]) is .Some(found) {
+        p_value = .Some(push_estimate(mut body, found, study.critical))
+        test_name = "wald"
+    } else {
+        body.push("status", text(unadjusted_status(study.design, study.fit, factor, index)))
+        p_value = .Some(two_proportion_p(level, rest))
+        test_name = "two_proportion"
+    }
+    .Some(Candidate { factor, level: index, p_value, test_name, body, ratio })
+}
+
+priv fn reference_value(study: Study, factor: u64) -> std.json.Value {
+    let .Some(at) = study.design.reference[factor] else { return .Null }
+    if at < study.problem.levels[factor].len() { study.problem.levels[factor][at].value.clone() } else { .Null }
+}
+
+priv fn ranked_order(a: Ranked, b: Ranked) -> std.Ordering {
+    if a.significant != b.significant { return if a.significant { .Less } else { .Greater } }
+    total_order(b.score, a.score)
+}
+
+priv fn influencer_list(study: Study) -> Vec<std.json.Value> {
+    let candidates: Vec<Candidate> = []
+    let tested: Vec<f64> = []
+    for factor in 0..study.problem.levels.len() {
+        for index in 0..study.problem.levels[factor].len() {
+            let .Some(found) = candidate(study, factor, index) else { continue }
+            if found.p_value is .Some(p) && !std.f64.is_finite(p) { found.p_value = .None }
+            if found.p_value is .Some(p) { tested.push(p) }
+            candidates.push(found)
+        }
+    }
+    let adjusted = benjamini_hochberg(tested)
+    let next: u64 = 0
+    let out: Vec<Ranked> = []
+    for item in move candidates {
+        let significant = false
+        item.body.push("reference", reference_value(study, item.factor))
+        item.body.push("test", text(item.test_name))
+        if item.p_value is .Some(p) {
+            significant = adjusted[next] < study.problem.limits.alpha
+            item.body.push("p_value", number(p))
+            item.body.push("p_adjusted", number(adjusted[next]))
+            next += 1
+        }
+        item.body.push("significant", flag(significant))
+        let level = study.problem.levels[item.factor][item.level].sample
+        let grows = level.hits / level.n >= study.total.hits / study.total.n
+        item.body.push("direction", text(if grows { "increase" } else { "decrease" }))
+        out.push(Ranked { significant, score: item.ratio, body: item.body.finish() })
+    }
+    out.sort_by(ranked_order)
+    [item.body.clone() for item in out]
+}
+
+priv fn run_influencers(input: std.json.Value) -> std.json.Value fails { Failure } {
+    check_fields(input, INFLUENCER_KEYS)?
+    if optional(input, "direction") is .Some(direction) { return run_continuous(input, direction)? }
+    let problem = parse_problem(input)?
+    let total = empty_sample()
+    for cell in problem.cells { grow(mut total, cell.sample.n, cell.sample.hits) }
+    if total.n <= 0.0 { fail failure("no_observations") }
+    if total.hits <= 0.0 || total.hits >= total.n { fail failure("constant_outcome") }
+    let design = build_design(problem)?
+    let fit = fit_model(problem, design)
+    let model: std.json.Value = .Null
+    if fit is .Some(found) { model = fit_json(found) }
+    let usable = fit is .Some(found) && found.converged
+    let limits = problem.limits
+    let constant = constant_factors(problem.factors.names, [levels.len() for levels in problem.levels])
+    let critical = normal_quantile(1.0 - limits.alpha / 2.0)
+    let study = Study { problem, design, fit: if usable { fit } else { .None }, total, critical }
+    let out = std.json.object()
+    out.push("total", number(total.n))
+    out.push("hits", number(total.hits))
+    out.push("base_rate", number(total.hits / total.n))
+    out.push("alpha", number(limits.alpha))
+    out.push("min_group", number(limits.min_group))
+    out.push("model", model)
+    out.push("numeric_factors", list(study.problem.factors.summary.clone()))
+    out.push("constant_factors", constant)
+    out.push("influencers", list(influencer_list(study)))
+    out.push("segments", list(segments(study.problem, total)))
+    out.finish()
+}
+
+priv fn constant_factors(names: Vec<str>, counts: Vec<u64>) -> std.json.Value {
+    list([text(names[i]) for i in 0..names.len() if counts[i] == 1])
+}

@@ -1,0 +1,187 @@
+namespace dv.service_motion
+
+pub struct MotionTimeouts {
+    pub build_ms: u64
+    pub inspect_ms: u64
+    pub render_ms: u64
+    pub probe_ms: u64
+}
+
+pub fn MotionTimeouts.standard() -> MotionTimeouts {
+    MotionTimeouts { build_ms: 600000, inspect_ms: 120000, render_ms: 600000, probe_ms: 30000 }
+}
+
+pub struct MotionWorkerOptions {
+    pub root: str
+    pub font_file: str
+    pub font_family: str
+    pub cargo_lock: Option<str>
+    pub build_environment: std.BTreeMap<str, str>
+    pub inherit_environment: bool
+    pub target_directory: Option<str>
+    pub program_directories: Vec<str>
+    pub max_jobs: u64
+    pub max_output_bytes: u64
+    pub timeouts: MotionTimeouts
+}
+
+pub fn MotionWorkerOptions.standard(root: str, font_file: str) -> MotionWorkerOptions {
+    MotionWorkerOptions {
+        root: root.clone(),
+        font_file: font_file.clone(),
+        font_family: "Inter",
+        cargo_lock: .None,
+        build_environment: std.BTreeMap.new<str, str>(),
+        inherit_environment: true,
+        target_directory: .None,
+        program_directories: [],
+        max_jobs: 32,
+        max_output_bytes: OUTPUT_LIMIT,
+        timeouts: MotionTimeouts.standard(),
+    }
+}
+
+pub shareable service SnapshotAuthorizer {
+    fn authorize(snapshot: AnalysisSnapshot) -> bool;
+}
+
+pub shareable service RenderApproval {
+    fn approve_render(job_id: str) -> bool;
+}
+
+pub shareable service MotionClock {
+    fn now() -> std.time.Timestamp;
+}
+
+pub layer SystemMotionClock: MotionClock needs { std.sys.Clock } {
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+}
+
+@derive(Eq)
+pub struct PreparedMotion {
+    pub job_id: str
+    pub directory: str
+    pub snapshot_id: str
+    pub snapshot_hash: str
+}
+
+priv struct Job {
+    prepared: PreparedMotion
+    snapshot: AnalysisSnapshot
+    hashes: std.BTreeMap<str, str>
+    result: JsonFields
+}
+
+pub struct MotionJobs {
+    priv jobs: Vec<Job>
+    priv claimed: std.BTreeMap<str, ()>
+    priv running: std.BTreeMap<str, ()>
+    priv executing: std.BTreeMap<str, ()>
+    priv preparing: u64
+}
+
+pub fn MotionJobs.new() -> MotionJobs {
+    MotionJobs {
+        jobs: [],
+        claimed: std.BTreeMap.new<str, ()>(),
+        running: std.BTreeMap.new<str, ()>(),
+        executing: std.BTreeMap.new<str, ()>(),
+        preparing: 0,
+    }
+}
+
+pub shareable service MotionState {
+    fn edit(body: |mut MotionJobs| -> ());
+    fn lock_persistence();
+    fn unlock_persistence();
+    fn lock_build();
+    fn unlock_build();
+}
+
+pub layer MotionMemory: MotionState {
+    let state: std.sync.Mutex<MotionJobs> = std.sync.Mutex.new(MotionJobs.new())
+    let persistence: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    let build: std.sync.Semaphore = std.sync.Semaphore.new(1)
+
+    fn edit(body: |mut MotionJobs| -> ()) { state.with(body) }
+    fn lock_persistence() { persistence.acquire(1) }
+    fn unlock_persistence() { persistence.release(1) }
+    fn lock_build() { build.acquire(1) }
+    fn unlock_build() { build.release(1) }
+}
+
+pub struct MotionWorker {
+    priv root: str
+    priv font_file: str
+    priv font_family: str
+    priv cargo_lock: Option<str>
+    priv build_environment: Option<Vec<str>>
+    priv target_directory: str
+    priv program_directories: Vec<str>
+    priv max_jobs: u64
+    priv max_output_bytes: u64
+    priv timeouts: MotionTimeouts
+}
+
+pub fn MotionWorker.open(options: MotionWorkerOptions) -> MotionWorker
+    needs { MotionState, MotionClock, std.sys.Fs, std.sys.Env } fails { dv.service_core.ServiceError } {
+    if options.max_jobs == 0 { fail invalid("max_jobs must be positive") }
+    let root = resolve(options.root)
+    let cargo_lock: Option<str> = if options.cargo_lock is .Some(path) { .Some(resolve(path)) } else { .None }
+    let target_directory = resolve(options.target_directory ?? join_path(root, "cargo-target"))
+    let worker = MotionWorker {
+        root,
+        font_file: resolve(options.font_file),
+        font_family: options.font_family.clone(),
+        cargo_lock,
+        build_environment: child_environment(options.build_environment, options.inherit_environment),
+        target_directory,
+        program_directories: search_directories(options.program_directories),
+        max_jobs: options.max_jobs,
+        max_output_bytes: options.max_output_bytes,
+        timeouts: options.timeouts.clone(),
+    }
+    recover(worker)
+    MotionState.edit { mut held => prune(worker, mut held, false) }
+    worker
+}
+
+priv fn check_snapshot(snapshot: AnalysisSnapshot) needs { SnapshotAuthorizer, MotionClock } fails { dv.service_core.ServiceError } {
+    if !SnapshotAuthorizer.authorize(snapshot) { fail denied("snapshot revocado o inaccesible") }
+    let live = Timestamp.at(MotionClock.now()).is_before(snapshot.expires_at)
+    if !live || snapshot.freshness != Freshness.Fresh { fail denied("Motion requiere snapshot vigente y frescura demostrada") }
+}
+
+priv fn position_of(held: MotionJobs, job_id: str) -> Option<u64> {
+    for i in 0..held.jobs.len() {
+        if held.jobs[i].prepared.job_id == job_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn discard_job(mut held: MotionJobs, job_id: str) {
+    held.jobs = [job.clone() for job in held.jobs if job.prepared.job_id != job_id]
+}
+
+priv fn status_of(result: JsonFields) -> str { result.get("status").as_str() ?? "" }
+
+priv fn job_status(held: MotionJobs, job_id: str) -> str {
+    let .Some(at) = position_of(held, job_id) else { return "" }
+    status_of(held.jobs[at].result)
+}
+
+priv fn current_status(job_id: str) -> str needs { MotionState } {
+    let status = ""
+    MotionState.edit { mut held => status = job_status(held, job_id) }
+    status
+}
+
+priv fn is_cancelled(job_id: str) -> bool needs { MotionState } { current_status(job_id) == "cancelled" }
+
+priv fn stored_result(job_id: str) -> Option<JsonFields> needs { MotionState } {
+    let found: Option<JsonFields> = .None
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) { found = .Some(held.jobs[at].result.clone()) }
+    }
+    found
+}

@@ -1,0 +1,126 @@
+namespace dv.service_catalog
+
+priv const THEME: str = "{\"font_family\":\"Segoe UI, sans-serif\",\"font_size_pt\":10.0,\"primary_color\":\"#111827\",\"background_color\":\"#FFFFFF\",\"card_background_color\":\"#FFFFFF\",\"text_color\":\"#1F2937\",\"color_palette\":[\"#2563EB\",\"#10B981\",\"#F59E0B\",\"#EF4444\",\"#8B5CF6\"],\"border_color\":\"#E5E7EB\",\"border_width_px\":0.0,\"border_radius_px\":0.0,\"shadow_enabled\":false}"
+
+priv const ACCESSIBILITY: str = "{\"alt_text\":\"\",\"aria_label\":\"\",\"tab_index\":0,\"screen_reader_summary\":\"\",\"high_contrast_aware\":true}"
+
+priv fn template(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    read_json(text) catch { _ => fail internal("invalid blank project template") }
+}
+
+priv fn triple_checksum(semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let payload = std.json.object()
+    payload.push("semantic", semantic)
+    payload.push("presentation", presentation)
+    payload.push("interaction", interaction)
+    governance_sha256("publication version", payload.finish())?
+}
+
+pub fn blank_project_triple(project_id: str, name: str) -> ProjectTriple fails { dv.service_core.ServiceError } {
+    let id = json_text(project_id).encode()
+    let label = json_text(name).encode()
+    let semantic = template("{\"schema_version\":\"2.0.0\",\"name\":$label,\"entities\":[],\"relationships\":[],\"metrics\":[],\"parameters\":[],\"filters\":[],\"rls_intents\":[],\"description\":\"\"}")?
+    let presentation = template("{\"schema_version\":\"1.0.0\",\"doc_id\":$id,\"title\":\"\",\"theme\":$THEME,\"pages\":[{\"page_id\":\"page-1\",\"name\":\"Page 1\",\"display_name\":\"\",\"is_hidden\":false,\"width\":1280.0,\"height\":720.0,\"theme\":$THEME,\"accessibility\":$ACCESSIBILITY,\"visuals\":[],\"properties\":{}}],\"metadata\":{}}")?
+    let interaction = template("{\"schema_version\":\"1.1.0\",\"doc_id\":$id,\"global_filters\":[],\"pages\":[{\"page_id\":\"page-1\",\"selections\":[],\"filters\":[],\"cross_filters\":[],\"drills\":[],\"tooltips\":[],\"navigations\":[]}],\"metadata\":{}}")?
+    let checksum = triple_checksum(semantic, presentation, interaction)?
+    ProjectTriple { semantic, presentation, interaction, checksum }
+}
+
+priv fn validate_workspace_identifier(value: str, max_length: i64) -> str fails { dv.service_core.ServiceError } {
+    domain_text(call_domain_core("workspace_identifier", [("value", json_text(value)), ("max_length", std.json.Value.from_i64(max_length))])?)?
+}
+
+priv fn encode_cursor(move value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    domain_text(call_domain_core("workspace_encode_cursor", [("value", value)])?)?
+}
+
+priv fn decode_cursor(cursor: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    call_domain_core("workspace_decode_cursor", [("cursor", json_optional(cursor))])?
+}
+
+priv fn validate_page_size(limit: i64) -> i64 fails { dv.service_core.ServiceError } {
+    domain_integer(call_domain_core("workspace_page_size", [("limit", std.json.Value.from_i64(limit))])?)?
+}
+
+priv fn invalid_cursor() -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request("Invalid cursor") }
+
+priv fn project_cursor(cursor: Option<str>) -> Option<(str, str)> fails { dv.service_core.ServiceError } {
+    let decoded = decode_cursor(cursor)?
+    if decoded.is_null() { return .None }
+    if !decoded.is_array() || decoded.len() != 2 { fail invalid_cursor() }
+    let .Some(first) = decoded.at_view(0) else { fail invalid_cursor() }
+    let .Some(second) = decoded.at_view(1) else { fail invalid_cursor() }
+    .Some((first.as_str() ?? fail invalid_cursor(), second.as_str() ?? fail invalid_cursor()))
+}
+
+priv fn member_cursor(cursor: Option<str>) -> Option<str> fails { dv.service_core.ServiceError } {
+    let decoded = decode_cursor(cursor)?
+    if decoded.is_null() { return .None }
+    .Some(decoded.as_str() ?? fail invalid_cursor())
+}
+
+priv struct ProjectRequest {
+    name: str
+    description: Option<str>
+    project_id: str
+}
+
+priv fn optional_member(value: std.json.Value, key: str, detail: str) -> Option<str> fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found.as_str() ?? fail internal(detail))
+}
+
+priv fn validate_project_create(tenant_id: str, principal_id: str, name: str, description: Option<str>, idempotency_key: str) -> ProjectRequest fails { dv.service_core.ServiceError } {
+    let checked = domain_object(call_domain_core("workspace_validate_project_create", [
+        ("tenant_id", json_text(tenant_id)), ("principal_id", json_text(principal_id)), ("name", json_text(name)),
+        ("description", json_optional(description)), ("idempotency_key", json_text(idempotency_key)),
+    ])?)?
+    ProjectRequest {
+        name: required_text(checked, "name", "missing validated project name")?,
+        description: optional_member(checked, "description", "invalid validated project description")?,
+        project_id: required_text(checked, "project_id", "missing validated project_id")?,
+    }
+}
+
+priv fn repr_of(role: Option<str>) -> std.json.Value {
+    match role {
+        .Some(name) => json_text(json_str_repr(name))
+        .None => json_text("None")
+    }
+}
+
+priv fn validate_membership_change(member_id: str, require_role: bool, role: Option<str>, expected_role: Option<str>) fails { dv.service_core.ServiceError } {
+    domain_unit(call_domain_core("workspace_validate_membership_change", [
+        ("member_id", json_text(member_id)), ("require_role", json_flag(require_role)), ("role", json_optional(role)), ("role_repr", repr_of(role)),
+        ("expected_role", json_optional(expected_role)), ("expected_role_repr", repr_of(expected_role)),
+    ])?)?
+}
+
+priv fn validate_invitation_create(request: CreateInvitationRequest) -> Option<str> fails { dv.service_core.ServiceError } {
+    let checked = domain_object(call_domain_core("workspace_validate_invitation_create", [
+        ("role", json_text(request.role)), ("ttl_hours", std.json.Value.from_i64(request.ttl_hours)),
+        ("invitee_principal_id", json_optional(request.invitee_principal_id)), ("label", json_optional(request.label)),
+    ])?)?
+    optional_member(checked, "label", "invalid validated invitation label")?
+}
+
+priv fn validate_invitation_id(invitation_id: str) fails { dv.service_core.ServiceError } {
+    domain_unit(call_domain_core("workspace_validate_invitation_id", [("invitation_id", json_text(invitation_id))])?)?
+}
+
+priv fn validate_invitation_token(token: str) -> str fails { dv.service_core.ServiceError } {
+    domain_text(call_domain_core("workspace_validate_invitation_token", [("token", json_text(token))])?)?
+}
+
+priv fn accept_url_error() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.bad_request("accept_url_base must be an https URL without a fragment")
+}
+
+priv fn validate_accept_url_base(raw: str) -> str fails { dv.service_core.ServiceError } {
+    let parsed = try { std.url.parse(raw)? } catch { _ => fail accept_url_error() }
+    let local = parsed.host == "localhost" || parsed.host == "127.0.0.1"
+    let secure = parsed.scheme == "https" || (local && parsed.scheme == "http")
+    if raw.contains("#") || parsed.host.is_empty() || !secure { fail accept_url_error() }
+    raw.clone()
+}

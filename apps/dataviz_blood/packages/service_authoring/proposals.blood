@@ -1,0 +1,299 @@
+namespace dv.service_authoring
+
+priv const ORPHAN_PAGE: str = "InteractionIR references nonexistent presentation page"
+priv const ORPHAN_PAGE_HINT: str = r#". When removing a page, also send interaction_ops {"kind":"remove","target":"page","name":"<page_id>","payload":null} in the same call."#
+
+pub struct Candidate {
+    pub semantic: dv.semantic_authoring.SemanticModel
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+    pub checksum: str
+}
+
+pub struct Proposal {
+    pub proposal_id: str
+    pub doc_id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub head_checksum: str
+    pub message: str
+    pub author: str
+    pub origin: ProposalOrigin
+    pub status: str
+    pub created_at: str
+    pub operations: Operations
+    pub changes: Vec<dv.semantic_authoring.Change>
+    pub candidate: Candidate
+}
+
+pub struct ApplyRequest {
+    pub principal_id: str
+    pub idempotency_key: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub operations: Operations
+    pub message: str
+    pub can_manage_rls: bool
+    pub applied_proposal_id: str
+}
+
+priv struct Prepared {
+    head: Head
+    operations: Operations
+    candidate: Candidate
+}
+
+priv fn change_group(changes: [dv.semantic_authoring.Change], kind: dv.semantic_authoring.ChangeKind, preview: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for change in changes {
+        if change.kind != kind { continue }
+        let target = dv.semantic_authoring.string(change.target.label())
+        let name = dv.semantic_authoring.string(change.name)
+        if preview {
+            let item = dv.semantic_authoring.Record.new()
+            item.put("target", target)
+            item.put("name", name)
+            out.push(item.finish())
+        } else {
+            out.push(dv.semantic_authoring.list_value([target, name]))
+        }
+    }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn diff_view(changes: [dv.semantic_authoring.Change], preview: bool) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    if preview { out.put("is_empty", boolean(changes.len() == 0)) }
+    out.put("added", change_group(changes, .Added, preview))
+    out.put("removed", change_group(changes, .Removed, preview))
+    out.put("changed", change_group(changes, .Changed, preview))
+    out.finish()
+}
+
+priv fn check_expected_base(head: Head, args: std.json.Value) fails { dv.service_core.ServiceError } {
+    let id = dv.semantic_authoring.member(args, "expected_base_version_id")
+    let number = dv.semantic_authoring.member(args, "expected_base_version")
+    let checksum = dv.semantic_authoring.member(args, "expected_base_checksum")
+    if !id.is_null() && !is_text(id, head.version_id) { fail conflict() }
+    if !number.is_null() && as_whole(number) != .Some(head.version_number) { fail conflict() }
+    if !checksum.is_null() && !is_text(checksum, head.checksum) { fail conflict() }
+}
+
+priv fn refused_batch(problem: dv.semantic_authoring.EngineError) -> dv.service_core.ServiceError {
+    let reason = "${problem.status}:${problem.code}: ${problem.message}"
+    if reason.contains(ORPHAN_PAGE) { reason.push(ORPHAN_PAGE_HINT) }
+    rejected(reason)
+}
+
+priv fn prepare_operations(head: Head, args: std.json.Value) -> Prepared fails { dv.service_core.ServiceError } {
+    let operations = Operations.decode(args)?
+    check_expected_base(head, args)?
+    let batch = dv.semantic_authoring.materialize_batch(
+        dv.semantic_authoring.BatchRequest {
+            semantic: head.semantic.clone(), presentation: .Some(head.presentation.clone()), interaction: .Some(head.interaction.clone()),
+            semantic_ops: operations.semantic_ops.clone(), presentation_ops: operations.presentation_ops.clone(),
+            interaction_ops: operations.interaction_ops.clone(),
+        },
+        dv.semantic_authoring.DEFAULT_BUDGET,
+    ) catch { problem => fail refused_batch(problem) }
+    let .Some(presentation) = batch.presentation else { fail invalid() }
+    let .Some(interaction) = batch.interaction else { fail invalid() }
+    let checksum = canonical_checksum(batch.semantic, presentation, interaction)?
+    Prepared {
+        head: head.clone(), operations,
+        candidate: Candidate { semantic: batch.semantic.clone(), presentation: presentation.clone(), interaction: interaction.clone(), checksum },
+    }
+}
+
+priv fn prepared_changes(prepared: Prepared) -> Vec<dv.semantic_authoring.Change> {
+    dv.semantic_authoring.diff(prepared.head.semantic, prepared.candidate.semantic)
+}
+
+priv fn put_base(prepared: Prepared, mut out: dv.semantic_authoring.Record) {
+    out.put("project_id", dv.semantic_authoring.string(prepared.head.project_id))
+    out.put("base_version", whole(prepared.head.version_number))
+    out.put("base_checksum", dv.semantic_authoring.string(prepared.head.checksum))
+    out.put("candidate_checksum", dv.semantic_authoring.string(prepared.candidate.checksum))
+}
+
+priv fn validation_view(prepared: Prepared) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let operations = prepared.operations
+    let counts = dv.semantic_authoring.Record.new()
+    counts.put("semantic", dv.semantic_authoring.count(operations.semantic_ops.len()))
+    counts.put("presentation", dv.semantic_authoring.count(operations.presentation_ops.len()))
+    counts.put("interaction", dv.semantic_authoring.count(operations.interaction_ops.len()))
+    let out = dv.semantic_authoring.Record.new()
+    out.put("ok", boolean(true))
+    put_base(prepared, mut out)
+    out.put("operation_counts", counts.finish())
+    out.put("cost_report", operations.cost_report()?)
+    out.finish()
+}
+
+priv fn preview_view(prepared: Prepared) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let operations = prepared.operations
+    let out = dv.semantic_authoring.Record.new()
+    put_base(prepared, mut out)
+    out.put("semantic_diff", diff_view(prepared_changes(prepared), true))
+    out.put("presentation_operations", dv.semantic_authoring.list_value(operations.presentation_values()))
+    out.put("interaction_operations", dv.semantic_authoring.list_value(operations.interaction_values()))
+    out.put("cost_report", operations.cost_report()?)
+    out.finish()
+}
+
+pub fn Proposal.identity_payload(proposal: Proposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let args = dv.semantic_authoring.Record.new()
+    args.put("proposal_id", dv.semantic_authoring.string(proposal.proposal_id))
+    args.put("proposal_type", dv.semantic_authoring.string("authoring"))
+    args.put("tenant_id", dv.semantic_authoring.string(proposal.tenant_id))
+    args.put("project_id", dv.semantic_authoring.string(proposal.project_id))
+    args.put("doc_id", dv.semantic_authoring.string(proposal.doc_id))
+    args.put("base_version", whole(proposal.base_version))
+    args.put("base_checksum", dv.semantic_authoring.string(proposal.base_checksum))
+    args.put("head_checksum", dv.semantic_authoring.string(proposal.head_checksum))
+    args.put("author", dv.semantic_authoring.string(proposal.author))
+    args.put("origin", dv.semantic_authoring.string(proposal.origin.label()))
+    args.put("message", dv.semantic_authoring.string(proposal.message))
+    args.put("semantic_ops", dv.semantic_authoring.list_value(proposal.operations.semantic_values()))
+    args.put("presentation_ops", dv.semantic_authoring.list_value(proposal.operations.presentation_values()))
+    args.put("interaction_ops", dv.semantic_authoring.list_value(proposal.operations.interaction_values()))
+    args.put("candidate_semantic", proposal.candidate.semantic.to_value())
+    args.put("candidate_presentation", proposal.candidate.presentation.clone())
+    args.put("candidate_interaction", proposal.candidate.interaction.clone())
+    domain("proposal_identity_payload", args)?
+}
+
+priv fn put_summary(proposal: Proposal, mut out: dv.semantic_authoring.Record) fails { dv.service_core.ServiceError } {
+    let digest = canonical_sha256(proposal.identity_payload()?)?
+    out.put("proposal_id", dv.semantic_authoring.string(proposal.proposal_id))
+    out.put("doc_id", dv.semantic_authoring.string(proposal.doc_id))
+    out.put("tenant_id", dv.semantic_authoring.string(proposal.tenant_id))
+    out.put("project_id", dv.semantic_authoring.string(proposal.project_id))
+    out.put("proposal_type", dv.semantic_authoring.string("authoring"))
+    out.put("origin", dv.semantic_authoring.string(proposal.origin.label()))
+    out.put("base_version", whole(proposal.base_version))
+    out.put("base_checksum", dv.semantic_authoring.string(proposal.base_checksum))
+    out.put("head_checksum", dv.semantic_authoring.string(proposal.head_checksum))
+    out.put("message", dv.semantic_authoring.string(proposal.message))
+    out.put("author", dv.semantic_authoring.string(proposal.author))
+    out.put("created_at", dv.semantic_authoring.string(proposal.created_at))
+    out.put("status", dv.semantic_authoring.string(proposal.status))
+    out.put("op_count", dv.semantic_authoring.count(proposal.operations.semantic_ops.len()))
+    out.put("presentation_op_count", dv.semantic_authoring.count(proposal.operations.presentation_ops.len()))
+    out.put("interaction_op_count", dv.semantic_authoring.count(proposal.operations.interaction_ops.len()))
+    out.put("proposal_sha256", dv.semantic_authoring.string(digest))
+    out.put("diff", diff_view(proposal.changes, false))
+}
+
+pub fn Proposal.summary(proposal: Proposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = dv.semantic_authoring.Record.new()
+    put_summary(proposal, mut out)?
+    out.finish()
+}
+
+priv fn persisted_view(proposal: Proposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("persisted", boolean(true))
+    out.put("cost_report", proposal.operations.cost_report()?)
+    put_summary(proposal, mut out)?
+    out.finish()
+}
+
+priv fn reject_broken_visuals(prepared: Prepared) needs { McpStore } fails { dv.service_core.ServiceError } {
+    let head = prepared.head
+    let candidate = prepared.candidate
+    let broken = McpStore.broken_visuals(
+        Documents { semantic: head.semantic.clone(), presentation: head.presentation.clone(), interaction: head.interaction.clone() },
+        Documents { semantic: candidate.semantic.clone(), presentation: candidate.presentation.clone(), interaction: candidate.interaction.clone() },
+    )?
+    if !broken.is_empty() { fail rejected(std.text.join(broken, "; ")) }
+}
+
+priv fn ready_operations(session: McpSession, project: str, args: std.json.Value) -> Prepared needs { Reading } fails { dv.service_core.ServiceError } {
+    let prepared = prepare_operations(load_head(session, project, .Author)?, args)?
+    reject_broken_visuals(prepared)?
+    prepared
+}
+
+pub fn McpSession.validate_operations(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    validation_view(ready_operations(session, project, args)?)?
+}
+
+pub fn McpSession.preview_operations(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    preview_view(ready_operations(session, project, args)?)?
+}
+
+priv fn proposal_identifier() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("secure randomness is unavailable") }
+    std.Uuid.text(id).replace("-", "")
+}
+
+priv fn new_proposal(session: McpSession, prepared: Prepared, message: str) -> Proposal needs { Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let head = prepared.head
+    let doc_id = text_argument(head.presentation, "doc_id")?
+    let tenant_id = dv.pycompat.strip(session.principal.tenant_id)
+    if doc_id.is_empty() || tenant_id.is_empty() { fail invalid() }
+    Proposal {
+        proposal_id: proposal_identifier()?, doc_id, tenant_id, project_id: head.project_id.clone(), base_version: head.version_number,
+        base_checksum: head.checksum.clone(), head_checksum: head.checksum.clone(), message: message.clone(),
+        author: session.principal.id.clone(), origin: session.origin, status: "pending",
+        created_at: dv.service_core.isoformat(Clock.now()), operations: prepared.operations.clone(), changes: prepared_changes(prepared),
+        candidate: prepared.candidate.clone(),
+    }
+}
+
+pub fn McpSession.request_authoring_proposal(session: McpSession, project: str, args: std.json.Value, snapshot: Option<std.json.Value>) -> std.json.Value needs { Writing } fails { dv.service_core.ServiceError } {
+    let message = present_text(args, "message")?
+    if char_count(message) > 500 { fail invalid() }
+    scan_forbidden_carriers(dv.semantic_authoring.member(args, "message"))?
+    let prepared = ready_operations(session, project, args)?
+    let head = prepared.head
+    let proposal = new_proposal(session, prepared, message)?
+    validate_evidence(session, snapshot, head.project_id, false)?
+    let result = persisted_view(McpStore.save_agent_proposal(proposal)?)?
+    let confirmation = dv.semantic_authoring.member(dv.semantic_authoring.member(result, "cost_report"), "requires_user_confirmation")
+    if confirmation.as_bool() != .Some(false)
+        || !Authorization.is_apply_authoring_authorized(session.principal, resource_of(session, head.project_id)?)? {
+        return dv.semantic_authoring.with_member(result, "required_permission", dv.semantic_authoring.string("apply_authoring"))
+    }
+    let applied = apply_to_head(session, proposal, snapshot)?
+    result = dv.semantic_authoring.with_member(result, "status", dv.semantic_authoring.string("applied"))
+    result = dv.semantic_authoring.with_member(result, "applied_version_id", dv.semantic_authoring.string(applied.id))
+    result = dv.semantic_authoring.with_member(result, "applied_version_number", whole(applied.version_number))
+    dv.semantic_authoring.with_member(result, "applied_checksum", dv.semantic_authoring.string(applied.checksum))
+}
+
+priv fn check_expiry(snapshot: std.json.Value) needs { Clock } fails { dv.service_core.ServiceError } {
+    let .Some(expiry) = dv.dax_parser.timestamps.parse_rfc3339(text_argument(snapshot, "expires_at")?) else { fail invalid() }
+    let .Some(now) = dv.dax_parser.timestamps.parse_rfc3339(dv.service_core.zuluformat(Clock.now())) else { fail invalid() }
+    if dv.dax_parser.timestamps.compare(expiry, now) != .Greater { fail dv.service_core.ServiceError.access_denied() }
+}
+
+priv fn validate_evidence(session: McpSession, snapshot: Option<std.json.Value>, project_id: str, applying: bool) needs { Clock, Authorization, AnalysisService } fails { dv.service_core.ServiceError } {
+    if snapshot is .Some(evidence) {
+        require_analysis()?
+        AnalysisService.validate_snapshot(session.principal, evidence)?
+    }
+    let resource = resource_of(session, project_id)?
+    Authorization.authorize(session.principal, .Author, resource)?
+    if applying { Authorization.authorize_apply_authoring(session.principal, resource)? }
+    if snapshot is .Some(evidence) { check_expiry(evidence)? }
+    check_active(session)?
+}
+
+priv fn apply_to_head(session: McpSession, proposal: Proposal, snapshot: Option<std.json.Value>) -> dv.service_core.Version needs { Clock, Authorization, McpStore, AnalysisService } fails { dv.service_core.ServiceError } {
+    Authorization.authorize_apply_authoring(session.principal, resource_of(session, proposal.project_id)?)?
+    validate_evidence(session, snapshot, proposal.project_id, true)?
+    McpStore.apply_authoring_operations_to_draft(session.principal.tenant_id, proposal.project_id, ApplyRequest {
+        principal_id: session.principal.id.clone(),
+        idempotency_key: "apply_authoring-proposal-${proposal.proposal_id}",
+        base_version: proposal.base_version,
+        base_checksum: proposal.base_checksum.clone(),
+        operations: proposal.operations.clone(),
+        message: proposal.message.clone(),
+        can_manage_rls: false,
+        applied_proposal_id: proposal.proposal_id.clone(),
+    })?
+}

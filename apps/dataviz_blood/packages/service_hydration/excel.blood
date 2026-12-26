@@ -1,0 +1,218 @@
+namespace dv.service_hydration
+
+priv const DEFAULT_MAX_FILE_BYTES: u64 = 67108864
+priv const NULL_TYPE_LOOKAHEAD_ROWS: u64 = 2048
+priv const DEFAULT_BATCH_SIZE: u64 = 10000
+
+@derive(Eq)
+pub struct ExcelSheetInfo {
+    pub sheet_name: str
+    pub columns: Vec<str>
+}
+
+pub struct ConnectorLimits {
+    pub max_rows: Option<u64> = .None
+    pub max_seconds: Option<f64> = .None
+    pub batch_size: u64 = 10000
+}
+
+pub fn ConnectorLimits.validate(limits: ConnectorLimits) fails { ExcelConnectorError } {
+    if limits.max_seconds is .Some(seconds) {
+        if !std.f64.is_finite(seconds) || seconds < 0.0 { fail ExcelConnectorError.new("max_seconds must be >= 0, got ${plain_float(seconds)}") }
+    }
+    if limits.batch_size < 1 { fail ExcelConnectorError.new("batch_size must be a positive int, got ${limits.batch_size}") }
+}
+
+pub struct MaterializedExcelResult {
+    pub schema: Vec<DatasetColumn>
+    pub shapes: Vec<ColumnData>
+    pub batches: Vec<TypedTable>
+    pub rows_emitted: u64
+    pub stopped_reason: str
+    pub elapsed_seconds: f64
+}
+
+pub struct ConnectorOptions {
+    pub sheet_name: Option<str> = .None
+    pub max_file_bytes: Option<u64> = .None
+    pub batch_size: Option<u64> = .None
+}
+
+pub struct LocalExcelConnector {
+    priv resolved: str
+    priv sheet_name: Option<str>
+    priv batch_size: u64
+}
+
+priv fn check_extension(extension: str) fails { ExcelConnectorError } {
+    match extension {
+        ".xls" => fail ExcelConnectorError.new("legacy .xls (BIFF) is not supported; save the workbook as .xlsx")
+        ".xlsm" => fail ExcelConnectorError.new("macro-enabled .xlsm workbooks are not ingested (no executable macros)")
+        ".xltm" => fail ExcelConnectorError.new("macro-enabled .xltm templates are not ingested (no executable macros)")
+        ".xlsx" | ".xltx" => {}
+        _ => fail ExcelConnectorError.new("unsupported workbook extension '$extension'; expected .xlsx or .xltx")
+    }
+}
+
+pub fn LocalExcelConnector.new(base_dir: str, relative_path: str, options: ConnectorOptions) -> LocalExcelConnector needs { std.sys.Fs } fails { ExcelConnectorError } {
+    let limit = options.max_file_bytes ?? DEFAULT_MAX_FILE_BYTES
+    if limit == 0 { fail ExcelConnectorError.new("max_file_bytes must be a positive int") }
+    let batch_size = options.batch_size ?? DEFAULT_BATCH_SIZE
+    if batch_size < 1 { fail ExcelConnectorError.new("batch_size must be a positive int") }
+    let resolved = resolve_within_sandbox(base_dir, relative_path)?
+    check_extension(file_extension(resolved))?
+    let found = try std.sys.Fs.stat(resolved)
+    let missing = ExcelConnectorError.new("workbook does not exist: ${file_name_of(resolved) ?? ""}")
+    let .Ok(info) = found else { fail missing }
+    if !(info.kind is .File) { fail missing }
+    let size = info.len
+    if size > limit { fail ExcelConnectorError.new("workbook size $size bytes exceeds the configured maximum $limit") }
+    LocalExcelConnector { resolved, sheet_name: options.sheet_name.clone(), batch_size }
+}
+
+priv fn shown_names(names: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for name in names { quoted.push(dv.json.debug_quoted(name)) }
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+pub fn LocalExcelConnector.select_sheet(connector: LocalExcelConnector, names: Vec<str>) -> str fails { ExcelConnectorError } {
+    if names.is_empty() { fail ExcelConnectorError.new("workbook contains no sheets") }
+    let .Some(wanted) = connector.sheet_name else { return names[0].clone() }
+    if position(names, wanted).is_none() { fail ExcelConnectorError.new("sheet '$wanted' not found; available: ${shown_names(names)}") }
+    wanted.clone()
+}
+
+priv struct OpenedSheet {
+    name: str
+    sheet: Sheet
+}
+
+pub fn LocalExcelConnector.open_sheet(connector: LocalExcelConnector) -> OpenedSheet needs { std.sys.Fs } fails { ExcelConnectorError } {
+    let data = read_workbook_file(connector.resolved) catch { SheetFault { message } => fail ExcelConnectorError.new("failed to open workbook: $message") }
+    let book = XlsxBook.open(data) catch { SheetFault { message } => fail ExcelConnectorError.new("failed to open workbook: $message") }
+    let name = connector.select_sheet(book.sheet_names())?
+    let sheet = book.sheet(name) catch { SheetFault { message } => fail ExcelConnectorError.new("failed to read sheet: $message") }
+    OpenedSheet { name, sheet }
+}
+
+pub fn LocalExcelConnector.sheet_info(connector: LocalExcelConnector) -> ExcelSheetInfo needs { std.sys.Fs } fails { ExcelConnectorError } {
+    let opened = connector.open_sheet()?
+    ExcelSheetInfo { sheet_name: opened.name.clone(), columns: normalize_headers(opened.sheet)? }
+}
+
+pub fn normalize_headers(sheet: Sheet) -> Vec<str> fails { ExcelConnectorError } {
+    if sheet.rows == 0 { fail ExcelConnectorError.new("workbook sheet has no header row") }
+    let out: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for column in 0..sheet.columns {
+        let name = dv.pycompat.strip(cell_text(sheet.cell(0, column)))
+        if name.is_empty() { fail ExcelConnectorError.new("empty header at column ${column + 1}; headers are required") }
+        if !seen.insert(name.clone()) { fail ExcelConnectorError.new("duplicated header '$name'; column names must be unique") }
+        out.push(name)
+    }
+    out
+}
+
+priv fn requested_positions(header: Vec<str>, chosen: Vec<str>) -> Vec<u64> fails { ExcelConnectorError } {
+    let missing: Vec<str> = []
+    let out: Vec<u64> = []
+    for name in chosen {
+        if position(header, name) is .Some(at) { out.push(at) } else { missing.push(name.clone()) }
+    }
+    if !missing.is_empty() { fail ExcelConnectorError.new("requested columns not present in sheet: ${shown_names(missing)}") }
+    out
+}
+
+priv fn seconds_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1000000000.0 }
+
+priv fn is_out_of_time(limits: ConnectorLimits, started: u64) -> bool needs { std.sys.Clock } {
+    if limits.max_seconds is .Some(seconds) { seconds_since(started) >= seconds } else { false }
+}
+
+priv fn stop_reason(limits: ConnectorLimits, started: u64, emitted: u64, cancelled: || -> bool) -> Option<str> needs { std.sys.Clock } {
+    if cancelled() { return .Some("cancelled") }
+    if is_out_of_time(limits, started) { return .Some("time_limit") }
+    if limits.max_rows is .Some(most) && emitted >= most { return .Some("row_limit") }
+    .None
+}
+
+priv fn schema_of(names: Vec<str>, shapes: Vec<ColumnData>) -> Vec<DatasetColumn> { TypedTable.new(names.clone(), shapes.clone(), 0).schema() }
+
+pub fn LocalExcelConnector.materialize(
+    connector: LocalExcelConnector,
+    columns: Option<Vec<str>>,
+    limits: ConnectorLimits,
+    cancelled: || -> bool,
+) -> MaterializedExcelResult needs { std.sys.Clock, std.sys.Fs } fails { ExcelConnectorError } {
+    let started = std.sys.Clock.now()
+    limits.validate()?
+    let opened = connector.open_sheet()?
+    let header = normalize_headers(opened.sheet)?
+    let chosen = if columns is .Some(names) { names.clone() } else { header.clone() }
+    let positions = requested_positions(header, chosen)?
+    let first = stop_reason(limits, started, 0, cancelled)
+    let total = opened.sheet.rows - 1
+    if first.is_some() || total == 0 {
+        let shapes: Vec<ColumnData> = []
+        for _ in chosen { shapes.push(.Utf8 { values: [] }) }
+        return MaterializedExcelResult {
+            schema: schema_of(chosen, shapes),
+            shapes,
+            batches: [],
+            rows_emitted: 0,
+            stopped_reason: first ?? "complete",
+            elapsed_seconds: seconds_since(started),
+        }
+    }
+    let most = std.num.min(limits.max_rows ?? total, total)
+    let window = if connector.batch_size > std.u64.MAX - NULL_TYPE_LOOKAHEAD_ROWS { std.u64.MAX } else { connector.batch_size + NULL_TYPE_LOOKAHEAD_ROWS }
+    let sample = RowSpan { from: 1, to: 1 + std.num.min(most, window) }
+    let kinds: Vec<InferredKind> = []
+    let shapes: Vec<ColumnData> = []
+    for at in positions {
+        let kind = infer_column_kind(opened.sheet, sample, at)
+        kinds.push(kind)
+        shapes.push(empty_column(kind))
+    }
+    let batches: Vec<TypedTable> = []
+    let emitted: u64 = 0
+    let reason = "complete"
+    while emitted < total {
+        if stop_reason(limits, started, emitted, cancelled) is .Some(found) {
+            reason = found.clone()
+            break
+        }
+        let room = if limits.max_rows is .Some(limit) { std.num.min(connector.batch_size, limit - emitted) } else { connector.batch_size }
+        let size = std.num.min(room, total - emitted)
+        let rows = RowSpan { from: 1 + emitted, to: 1 + emitted + size }
+        let data: Vec<ColumnData> = []
+        for i in 0..positions.len() { data.push(build_column(opened.sheet, rows, positions[i], kinds[i], false)?) }
+        batches.push(TypedTable.new(chosen.clone(), move data, size))
+        emitted += size
+        if limits.max_rows is .Some(limit) && emitted >= limit {
+            reason = "row_limit"
+            break
+        }
+    }
+    MaterializedExcelResult {
+        schema: schema_of(chosen, shapes),
+        shapes,
+        batches,
+        rows_emitted: emitted,
+        stopped_reason: reason,
+        elapsed_seconds: seconds_since(started),
+    }
+}
+
+pub fn LocalExcelConnector.materialize_to_parquet(
+    connector: LocalExcelConnector,
+    output_path: str,
+    columns: Option<Vec<str>>,
+    limits: ConnectorLimits,
+    cancelled: || -> bool,
+) -> MaterializedExcelResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let result = connector.materialize(columns, limits, cancelled) catch { problem => fail problem.service() }
+    let _ = write_parquet_batches(output_path, result.schema, result.shapes, result.batches.clone())?
+    result
+}

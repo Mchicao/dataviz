@@ -1,0 +1,59 @@
+namespace dv.dataviz_tools
+
+priv const PENDING_REASON: str = "dax execution channel pending"
+
+pub fn dax_queries(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools dax-queries",
+        description: "Generate DAX validation queries from RenderPlan and SemanticModel.",
+        args: [
+            required_arg(["--render-plan"], "RenderPlan canonical JSON."),
+            required_arg(["--semantic-ir"], "SemanticModel canonical JSON."),
+            value_arg(["--pbip-root"], "Optional PBIP root directory to discover case surrogates."),
+            value_arg(["--out"], "Optional output JSON file path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let plan = read_json_file(matches.text("--render-plan"), DAX_FILE_BYTES, "DAX queries")?
+    let model = read_json_file(matches.text("--semantic-ir"), DAX_FILE_BYTES, "DAX queries")?
+    let surrogates = if matches.get("--pbip-root") is .Some(root) { discover_case_surrogates(root)? } else { std.BTreeMap.new<str, Surrogate>() }
+    write_report(list(generate_dax_queries(plan, model, surrogates)?), matches.get("--out"))?
+    0
+}
+
+pub fn dax_report(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools dax-report",
+        description: "Generate the numeric DAX validation report (oracle -> queries -> comparison).",
+        args: [
+            required_arg(["--render-plan"], "RenderPlan canonical JSON."),
+            required_arg(["--semantic-ir"], "SemanticModel canonical JSON."),
+            required_arg(["--out"], "Output report JSON path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let plan = read_json_file(matches.text("--render-plan"), DAX_FILE_BYTES, "DAX report")?
+    let model = read_json_file(matches.text("--semantic-ir"), DAX_FILE_BYTES, "DAX report")?
+    let oracles = extract_visual_oracles(plan, model)?
+    let queries = generate_dax_queries(plan, model, std.BTreeMap.new<str, Surrogate>())?
+    let comparisons: Vec<std.json.Value> = []
+    for item in compare_dax_corpus(oracle_inputs(oracles), query_inputs(queries), std.json.object().finish())? {
+        let row = std.json.object()
+        row.push("visual_id", member(item, "visual_id"))
+        row.push("measure", member(item, "measure"))
+        row.push("status", member(item, "status"))
+        row.push("detail", member(item, "detail"))
+        row.push("reason", text(PENDING_REASON))
+        comparisons.push(row.finish())
+    }
+    let report = std.json.object()
+    report.push("generated_at", text(utc_now()))
+    report.push("oracles", whole(oracles.len()))
+    report.push("queries", whole(queries.len()))
+    report.push("comparisons", list(comparisons))
+    report.push("pending_execution", flag(true))
+    let target = matches.text("--out")
+    write_text_file(target, json_pretty(report.finish()))?
+    say("DAX validation report written to $target (pending_execution=true)")?
+    0
+}

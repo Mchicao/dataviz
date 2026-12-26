@@ -1,0 +1,238 @@
+namespace dv.web_numeric_oracle
+
+priv struct Rejected { reason: str }
+priv struct Blocked { message: str }
+
+priv fn reject(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+priv fn why(message: str) -> Blocked { Blocked { message: message.clone() } }
+priv fn string(move text: str) -> std.json.Value { .Str(text) }
+priv fn boolean(flag: bool) -> std.json.Value { .Bool(flag) }
+priv fn int(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn float(n: f64) -> std.json.Value { .Number(std.json.Number { text: dv.pycompat.json_float(n) }) }
+priv fn empty() -> std.json.Value { .List(std.buf.new<std.json.Value>()) }
+priv fn field(obj: std.json.Value, key: str) -> std.json.Value { obj.get(key) ?? std.json.Value.Null }
+priv fn children(obj: std.json.Value) -> std.json.Value { obj.get("children") ?? empty() }
+priv fn attr(obj: std.json.Value, key: str, move fallback: std.json.Value) -> std.json.Value fails { Rejected } {
+    if !obj.is_object() { fail reject("python_attribute_error") }
+    obj.get(key) ?? fallback
+}
+
+priv fn hashable(v: std.json.Value) fails { Rejected } {
+    if v.is_array() || v.is_object() { fail reject("python_type_error") }
+}
+
+priv fn member(v: std.json.Value, options: Vec<str>) -> bool fails { Rejected } {
+    hashable(v)?
+    v.as_str() is .Some(s) && options.contains(s)
+}
+
+priv fn py_len(v: std.json.Value) -> u64 fails { Rejected } {
+    if v is .Str(s) {
+        let n: u64 = 0
+        for c in s.chars() { n += 1 }
+        return n
+    }
+    if v.is_array() || v.is_object() { return v.len() }
+    fail reject("python_type_error")
+}
+
+priv fn py_index(v: std.json.Value, i: u64) -> std.json.Value fails { Rejected } {
+    match v {
+        .List(items) => {
+            if i < items.len() { return items.get(i).clone() }
+        }
+        .Str(s) => {
+            let n: u64 = 0
+            for c in s.chars() {
+                if n == i { return character(c) }
+                n += 1
+            }
+        }
+        .Object { .. } => fail reject("python_key_error"),
+        _ => fail reject("python_type_error"),
+    }
+    fail reject("python_index_error")
+}
+
+priv fn character(c: u32) -> std.json.Value {
+    let out = ""
+    if std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+    string(move out)
+}
+
+priv fn iter(v: std.json.Value) -> Vec<std.json.Value> fails { Rejected } {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List(items) => { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+        .Object { keys, .. } => { for i in 0..keys.len() { out.push(string(keys.get(i).clone())) } }
+        .Str(s) => { for c in s.chars() { out.push(character(c)) } }
+        _ => fail reject("python_type_error"),
+    }
+    out
+}
+
+priv fn number(v: std.json.Value) -> Option<f64> {
+    let .Number(n) = v else { return .None }
+    if n.text == "nan" { return .Some(std.f64.NAN) }
+    if n.text == "inf" { return .Some(std.f64.INFINITY) }
+    if n.text == "-inf" { return .Some(std.f64.NEG_INFINITY) }
+    try std.num.parse_f64(n.text)
+}
+
+priv fn nan(v: std.json.Value) -> bool { number(v) is .Some(n) && n.is_nan() }
+
+priv fn truth(v: std.json.Value) -> bool {
+    if number(v) is .Some(n) { return n != 0.0 }
+    dv.pycompat.truthy(v)
+}
+
+priv fn repr(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => dv.pycompat.repr(s),
+        .Number(n) => if v.as_i64().is_some() { n.text.clone() } else { dv.pycompat.float_repr(number(v) ?? std.f64.NAN) },
+        .List(items) => {
+            let parts = [repr(items.get(i)) for i in 0..items.len()]
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Object { keys, values } => {
+            let parts = ["${dv.pycompat.repr(keys.get(i))}: ${repr(values.get(i))}" for i in 0..keys.len()]
+            "{${std.text.join(parts, ", ")}}"
+        }
+        _ => dv.pycompat.scalar_text(v) ?? "None",
+    }
+}
+
+priv fn py_str(v: std.json.Value) -> str { v.as_str() ?? repr(v) }
+priv fn or_empty(v: std.json.Value) -> str { if truth(v) { py_str(v) } else { "" } }
+priv fn tuple_text(v: Vec<std.json.Value>) -> str {
+    let parts = [repr(x) for x in v]
+    let suffix = if v.len() == 1 { "," } else { "" }
+    "(${std.text.join(parts, ", ")}$suffix)"
+}
+
+priv fn normalize(v: std.json.Value) -> std.json.Value {
+    if v is .Str(s) && s.len() >= 19 {
+        let pos: u64 = 0
+        for i in 0..10u64 {
+            if pos == s.len() { return v.clone() }
+            pos += std.text.decode_char(s, pos).len
+        }
+        if s[pos..].starts_with(" 00:00:00") || s[pos..].starts_with("T00:00:00") {
+            return string(s[..pos].clone())
+        }
+    }
+    v.clone()
+}
+
+priv const EDGE: f64 = 9223372036854775808.0
+
+priv fn integer(v: std.json.Value) -> Option<i64> {
+    if v is .Bool(b) { return .Some(if b { 1 } else { 0 }) }
+    v.as_i64()
+}
+
+priv fn hash_key(values: Vec<std.json.Value>) -> str fails { Rejected } {
+    let out = ""
+    for v in values {
+        hashable(v)?
+        if integer(v) is .Some(i) {
+            out.push("i$i;")
+        } else if number(v) is .Some(n) {
+            if n.is_nan() { fail reject("unsupported_nan_key") }
+            if n >= -EDGE && n < EDGE && n.to_i64().to_f64() == n {
+                out.push("i${n.to_i64()};")
+            } else {
+                out.push("f${n.to_bits()};")
+            }
+        } else if v is .Str(s) {
+            out.push("s${s.len()}:")
+            out.push(s)
+        } else { out.push("n") }
+    }
+    out
+}
+
+priv fn float_order(a: f64, b: f64) -> Option<Ordering> {
+    if a.is_nan() || b.is_nan() { return .None }
+    if a < b { return .Some(.Less) }
+    if a > b { return .Some(.Greater) }
+    .Some(.Equal)
+}
+
+priv fn mixed_order(i: i64, n: f64) -> Option<Ordering> {
+    if n.is_nan() { return .None }
+    if n >= EDGE { return .Some(.Less) }
+    if n < -EDGE { return .Some(.Greater) }
+    if i == n.to_i64() { return float_order(i.to_f64(), n) }
+    .Some(i.cmp(n.to_i64()))
+}
+
+priv fn numeric_order(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    if integer(a) is .Some(i) {
+        if integer(b) is .Some(j) { return .Some(i.cmp(j)) }
+        return mixed_order(i, number(b)?)
+    }
+    let x = number(a)?
+    if integer(b) is .Some(j) {
+        return match mixed_order(j, x)? {
+            .Less => .Some(.Greater),
+            .Equal => .Some(.Equal),
+            .Greater => .Some(.Less),
+        }
+    }
+    float_order(x, number(b)?)
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Str(s) => b is .Str(t) && s == t,
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !equal(xs.get(i), ys.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(y) = b.get_view(keys.get(i)) else { return false }
+                if !equal(values.get(i), y) { return false }
+            }
+            true
+        }
+        _ => numeric_order(a, b) is .Some(.Equal),
+    }
+}
+
+priv fn order(a: std.json.Value, b: std.json.Value) -> Option<Ordering> fails { Rejected } {
+    if (a is .Number(_) | .Bool(_)) && (b is .Number(_) | .Bool(_)) { return numeric_order(a, b) }
+    if a is .Str(s) && b is .Str(t) { return .Some(std.text.cmp(s, t)) }
+    if a is .List(xs) && b is .List(ys) {
+        for i in 0..std.num.min(xs.len(), ys.len()) {
+            if !equal(xs.get(i), ys.get(i)) { return order(xs.get(i), ys.get(i))? }
+        }
+        return .Some(xs.len().cmp(ys.len()))
+    }
+    fail reject("python_type_error")
+}
+
+priv fn compare(a: std.json.Value, b: std.json.Value, op: str) -> bool fails { Rejected } {
+    let result = order(a, b)?
+    if op == "eq" { return equal(a, b) }
+    if op == "ne" { return !equal(a, b) }
+    let .Some(o) = result else { return false }
+    match op {
+        "lt" => o is .Less,
+        "le" | "lte" => !(o is .Greater),
+        "gt" => o is .Greater,
+        _ => !(o is .Less),
+    }
+}
+
+priv fn comparable(a: std.json.Value, b: std.json.Value) -> (std.json.Value, std.json.Value) {
+    if number(a) is .Some(x) && number(b) is .Some(y) { return (float(x), float(y)) }
+    (normalize(a), normalize(b))
+}

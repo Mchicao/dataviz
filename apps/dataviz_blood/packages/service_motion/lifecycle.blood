@@ -1,0 +1,349 @@
+namespace dv.service_motion
+
+priv const RESERVED: [str; 9] = [
+    "engine",
+    "engine.exe",
+    "target",
+    "out.mp4",
+    "inspection.json",
+    "render.json",
+    "state.json",
+    "state.tmp",
+    "build.log",
+]
+priv const CONTROLLED_FOLDERS: [str; 2] = ["src", "media"]
+priv const OUTPUTS: [str; 4] = ["target", "out.mp4", "inspection.json", "render.json"]
+
+priv fn is_job_id(job_id: str) -> bool { job_id.len() == 32 && is_lower_hex(job_id) }
+
+priv fn lists(names: [str], name: str) -> bool {
+    for item in names {
+        if item == name { return true }
+    }
+    false
+}
+
+priv struct StoredState {
+    snapshot: AnalysisSnapshot
+    hashes: std.BTreeMap<str, str>
+    result: JsonFields
+}
+
+priv fn hashes_from(value: std.json.Value) -> Option<std.BTreeMap<str, str>> {
+    let .Object { keys, values } = value else { return .None }
+    let out = std.BTreeMap.new<str, str>()
+    for i in 0..keys.len() { out.insert(keys.get(i).clone(), values.get(i).as_str()?) }
+    .Some(out)
+}
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    parse_document(bytes?)
+}
+
+priv fn load_state(directory: str) -> Option<StoredState> needs { std.sys.Fs } {
+    let state = read_json(join_path(directory, "state.json"))?
+    let snapshot: Option<AnalysisSnapshot> = try AnalysisSnapshot.from_value(state.get_view("snapshot")?)
+    let hashes = hashes_from(state.get_view("hashes")?)?
+    let result = JsonFields.read(state.get_view("result")?)?
+    if !result.get("status").is_str() { return .None }
+    .Some(StoredState { snapshot: snapshot?, hashes, result })
+}
+
+priv fn state_text(job: Job) -> str fails { dv.service_core.ServiceError } {
+    let result = job.result.to_json()
+    if !is_closed(result) { fail internal("job state is not closed JSON") }
+    let hashes = std.json.object()
+    for (key, value) in job.hashes.entries_cloned() { hashes.push(key, text_json(value)) }
+    let document = std.json.object()
+    document.push("snapshot", job.snapshot.to_value())
+    document.push("hashes", hashes.finish())
+    document.push("result", result)
+    render(document.finish(), PYTHON)
+}
+
+priv fn stored_job(job_id: str) -> Job needs { MotionState } fails { dv.service_core.ServiceError } {
+    let found: Option<Job> = .None
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) { found = .Some(held.jobs[at].clone()) }
+    }
+    found ?? fail invalid(MISSING_JOB)
+}
+
+priv fn persist(job_id: str) needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    MotionState.lock_persistence()
+    defer MotionState.unlock_persistence()
+    let job = stored_job(job_id)?
+    let pending = join_path(job.prepared.directory, "state.tmp")
+    write_text(pending, state_text(job)?)?
+    std.sys.Fs.rename(pending, join_path(job.prepared.directory, "state.json")) catch { problem => fail from_io(problem) }
+}
+
+priv fn recover(worker: MotionWorker) needs { MotionState, std.sys.Fs } {
+    let listing: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(worker.root)
+    let .Ok(entries) = listing else { return }
+    for entry in entries {
+        if is_job_id(entry.name) { recover_job(worker, entry.name) }
+    }
+}
+
+priv fn recover_job(worker: MotionWorker, job_id: str) needs { MotionState, std.sys.Fs } {
+    let directory = join_path(worker.root, job_id)
+    if is_symlink(directory) || !is_within(resolve(join_path(directory, "state.json")), worker.root) { return }
+    let .Some(stored) = load_state(directory) else { return }
+    let result = stored.result.clone()
+    let status = status_of(result)
+    let interrupted = status == "building" || status == "inspecting" || status == "rendering"
+    if interrupted {
+        result.set("status", text_json("interrupted"))
+        result.set("render_verified", bool_json(false))
+    }
+    let job = Job {
+        prepared: PreparedMotion {
+            job_id: job_id.clone(),
+            directory: directory.clone(),
+            snapshot_id: stored.snapshot.snapshot_id.clone(),
+            snapshot_hash: snapshot_hash(stored.snapshot),
+        },
+        snapshot: stored.snapshot.clone(),
+        hashes: stored.hashes.clone(),
+        result,
+    }
+    MotionState.edit { mut held =>
+        if position_of(held, job_id) is .Some(at) { held.jobs[at] = job.clone() } else { held.jobs.push(job.clone()) }
+    }
+    if interrupted {
+        let _: Result<(), dv.service_core.ServiceError> = try persist(job_id)
+    }
+}
+
+priv fn is_prunable(worker: MotionWorker, held: MotionJobs, job: Job, now: Timestamp, reserve: bool) -> bool {
+    let job_id = job.prepared.job_id.clone()
+    if held.claimed.contains(job_id) || held.executing.contains(job_id) { return false }
+    let status = status_of(job.result)
+    let terminal = status == "completed" || status == "cancelled" || status == "failed" || status == "interrupted"
+    if status != "prepared" && !terminal { return false }
+    let reserved: u64 = if reserve { 1 } else { 0 }
+    let full = held.jobs.len() + held.preparing + reserved > worker.max_jobs
+    !now.is_before(job.snapshot.expires_at) || (terminal && full)
+}
+
+priv fn expiry_order(a: Job, b: Job) -> std.Ordering {
+    if a.snapshot.expires_at.is_before(b.snapshot.expires_at) { return .Less }
+    if b.snapshot.expires_at.is_before(a.snapshot.expires_at) { .Greater } else { .Equal }
+}
+
+priv fn prune(worker: MotionWorker, mut held: MotionJobs, reserve: bool) needs { MotionClock, std.sys.Fs } {
+    let now = Timestamp.at(MotionClock.now())
+    let order = held.jobs.clone()
+    order.sort_by(|a, b| expiry_order(a, b))
+    for job in order {
+        if !is_prunable(worker, held, job, now, reserve) { continue }
+        let directory = job.prepared.directory.clone()
+        if is_symlink(directory) || !same_path(resolve(directory), join_path(worker.root, job.prepared.job_id)) { continue }
+        if remove_tree(directory) { discard_job(mut held, job.prepared.job_id) }
+    }
+}
+
+priv fn new_job_id() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail internal("job identifiers need a random source") }
+    id.text().replace("-", "")
+}
+
+pub fn MotionWorker.prepare(
+    worker: MotionWorker,
+    spec: MotionSpec,
+    snapshot: AnalysisSnapshot,
+    principal_id: Option<str>,
+) -> PreparedMotion
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let full = false
+    MotionState.edit { mut held =>
+        prune(worker, mut held, true)
+        full = held.jobs.len() + held.preparing >= worker.max_jobs
+        if !full { held.preparing += 1 }
+    }
+    if full { fail unavailable("límite de trabajos Motion alcanzado") }
+    defer MotionState.edit { mut held => held.preparing -= 1 }
+    let job_id = new_job_id()?
+    let directory = join_path(worker.root, job_id)
+    check_snapshot(snapshot)?
+    std.sys.Fs.make_dir_all(worker.root) catch { problem => fail from_io(problem) }
+    std.sys.Fs.create_dir_mode(directory, DIRECTORY_MODE) catch { problem => fail from_io(problem) }
+    let outcome: Result<PreparedMotion, dv.service_core.ServiceError> = try prepare_bundle(worker, job_id, spec, snapshot, principal_id)
+    match move outcome {
+        .Ok(prepared) => prepared,
+        .Err(problem) => {
+            MotionState.edit { mut held =>
+                let _ = remove_tree(directory)
+                discard_job(mut held, job_id)
+            }
+            fail problem
+        }
+    }
+}
+
+priv fn make_directory(path: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.create_dir_mode(path, DIRECTORY_MODE) catch { problem => fail from_io(problem) }
+}
+
+priv fn initial_result(job_id: str, principal_id: Option<str>, spec: MotionSpec) -> JsonFields {
+    let result = JsonFields.new()
+    result.set("job_id", text_json(job_id))
+    let principal: std.json.Value = if principal_id is .Some(id) { text_json(id) } else { .Null }
+    result.set("principal_id", principal)
+    result.set("spec_hash", text_json(spec_hash(spec)))
+    result.set("status", text_json("prepared"))
+    result.set("attempts", int_json(0))
+    result
+}
+
+priv fn prepare_bundle(
+    worker: MotionWorker,
+    job_id: str,
+    spec: MotionSpec,
+    snapshot: AnalysisSnapshot,
+    principal_id: Option<str>,
+) -> PreparedMotion needs { MotionState, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let directory = join_path(worker.root, job_id)
+    let suffix = lower_extension(worker.font_file)
+    if (suffix != "ttf" && suffix != "otf") || !is_file(worker.font_file) {
+        fail unavailable("el worker necesita una fuente local TTF/OTF configurada")
+    }
+    let compiled = compile_motion(spec, snapshot, worker.font_family)?
+    make_directory(join_path(directory, "src"))?
+    make_directory(join_path(directory, "media"))?
+    write_text(join_path(directory, "Cargo.toml"), compiled.cargo_toml)?
+    write_text(join_path(directory, "src/main.rs"), compiled.rust_source)?
+    write_text(join_path(directory, "captions.vtt"), compiled.captions_vtt)?
+    write_text(join_path(directory, "motion.json"), spec.to_json_pretty())?
+    write_text(join_path(directory, "manifest.json"), compiled.manifest_json)?
+    copy_file(worker.font_file, join_path(directory, "media/font.$suffix"))?
+    if worker.cargo_lock is .Some(cargo_lock) {
+        if !is_file(cargo_lock) { fail unavailable("Cargo.lock configurado no existe") }
+        copy_file(cargo_lock, join_path(directory, "Cargo.lock"))?
+    }
+    let hashes = std.BTreeMap.new<str, str>()
+    for key in list_files(directory).files { hashes.insert(key.clone(), file_hash(join_path(directory, key))?) }
+    let prepared = PreparedMotion {
+        job_id: job_id.clone(),
+        directory,
+        snapshot_id: snapshot.snapshot_id.clone(),
+        snapshot_hash: snapshot_hash(snapshot),
+    }
+    let job = Job { prepared: prepared.clone(), snapshot: snapshot.clone(), hashes, result: initial_result(job_id, principal_id, spec) }
+    MotionState.edit { mut held => held.jobs.push(job.clone()) }
+    persist(job_id)?
+    prepared
+}
+
+priv fn validated_job(worker: MotionWorker, job_id: str) -> Job
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job = stored_job(job_id)?
+    let directory = job.prepared.directory.clone()
+    let resolved = resolve(directory)
+    if !same_path(resolved, join_path(worker.root, job_id)) { fail denied("job fuera del sandbox") }
+    check_snapshot(job.snapshot)?
+    for (relative, expected) in job.hashes.entries_cloned() {
+        let path = join_path(directory, relative)
+        if !is_within(resolve(path), resolved) { fail denied("archivo fuera del sandbox") }
+        let intact = is_file(path) && file_hash(path)? == expected
+        if !intact { fail denied("bundle modificado después de prepararlo") }
+    }
+    check_entries(job)?
+    for folder in CONTROLLED_FOLDERS { check_folder(job, folder)? }
+    for output in OUTPUTS {
+        if !is_within(resolve(join_path(directory, output)), resolved) { fail denied("salida fuera del sandbox") }
+    }
+    job
+}
+
+priv fn check_entries(job: Job) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let listing = std.sys.Fs.list_lossless(job.prepared.directory) catch { problem => fail from_io(problem) }
+    if listing.invalid.len() > 0 { fail denied("archivo ajeno al bundle controlado") }
+    for entry in listing.entries {
+        let known = job.hashes.contains(entry.name) || lists(RESERVED, entry.name) || lists(CONTROLLED_FOLDERS, entry.name)
+        if !known { fail denied("archivo ajeno al bundle controlado") }
+    }
+}
+
+priv fn check_folder(job: Job, folder: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let found = list_files(join_path(job.prepared.directory, folder))
+    let expected: u64 = 0
+    for (relative, _) in job.hashes.entries_cloned() {
+        if relative.starts_with("$folder/") { expected += 1 }
+    }
+    let same = !found.has_unreadable_names && found.files.len() == expected
+    for key in found.files {
+        if !job.hashes.contains("$folder/$key") { same = false }
+    }
+    if !same { fail denied("archivo ajeno a la plantilla controlada") }
+}
+
+pub fn MotionWorker.get_snapshot(worker: MotionWorker, job_id: str) -> AnalysisSnapshot
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    validated_job(worker, job_id)?.snapshot.clone()
+}
+
+pub fn MotionWorker.get_output(worker: MotionWorker, job_id: str) -> str
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job = validated_job(worker, job_id)?
+    let result = stored_result(job_id) ?? fail invalid(MISSING_JOB)
+    if status_of(result) != "completed" || !dv.pycompat.truthy(result.get("render_verified")) {
+        fail unavailable("el job no contiene un vídeo aprobado")
+    }
+    let output = join_path(job.prepared.directory, "out.mp4")
+    let intact = is_file(output) && Option.Some(file_hash(output)?) == result.get("output_sha256").as_str()
+    if !intact { fail denied("vídeo ausente o modificado") }
+    output
+}
+
+pub fn MotionWorker.get_captions(worker: MotionWorker, job_id: str) -> str
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    join_path(validated_job(worker, job_id)?.prepared.directory, "captions.vtt")
+}
+
+pub fn MotionWorker.get_spec(worker: MotionWorker, job_id: str) -> MotionSpec
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job = validated_job(worker, job_id)?
+    let bytes = std.sys.Fs.read(join_path(job.prepared.directory, "motion.json")) catch { problem => fail from_io(problem) }
+    let value = parse_document(bytes) ?? fail invalid("motion.json is not valid JSON")
+    let spec = MotionSpec.from_value(value)?
+    let result = stored_result(job_id) ?? JsonFields.new()
+    if result.get("spec_hash").as_str() != .Some(spec_hash(spec)) { fail denied("La secuencia no corresponde al trabajo") }
+    spec
+}
+
+pub fn MotionWorker.retry(worker: MotionWorker, job_id: str) -> PreparedMotion
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let job = validated_job(worker, job_id)?
+    let status = current_status(job_id)
+    if status != "failed" && status != "cancelled" && status != "interrupted" {
+        fail invalid("retry requiere job fallido, cancelado o interrumpido")
+    }
+    let spec = worker.get_spec(job_id)?
+    worker.regenerate(job_id, spec, job.snapshot)?
+}
+
+pub fn MotionWorker.regenerate(worker: MotionWorker, job_id: str, spec: MotionSpec, snapshot: AnalysisSnapshot) -> PreparedMotion
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let previous = validated_job(worker, job_id)?.snapshot.clone()
+    if snapshot.tenant_id != previous.tenant_id || snapshot.project_id != previous.project_id {
+        fail denied("no se puede regenerar entre proyectos")
+    }
+    let result = stored_result(job_id) ?? JsonFields.new()
+    worker.prepare(spec, snapshot, result.get("principal_id").as_str())?
+}
+
+pub fn MotionWorker.metadata(worker: MotionWorker, job_id: str) -> std.json.Value
+    needs { MotionState, SnapshotAuthorizer, MotionClock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let job = validated_job(worker, job_id)?
+    let result = stored_result(job_id) ?? JsonFields.new()
+    let bytes = std.sys.Fs.read(join_path(job.prepared.directory, "manifest.json")) catch { problem => fail from_io(problem) }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    if text.is_none() { fail invalid("manifest.json is not valid UTF-8") }
+    let value = parse_document(bytes) ?? fail invalid("manifest.json is not valid JSON")
+    let merged = JsonFields.read(value) ?? fail invalid("manifest.json is not an object")
+    for entry in result.entries { merged.set(entry.key, entry.value) }
+    merged.to_json()
+}

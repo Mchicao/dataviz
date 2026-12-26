@@ -1,0 +1,60 @@
+namespace dv.service_pbix
+
+pub const MEMORY_CAP_BYTES: u64 = 2147483648
+priv const WORKER_CHUNK_ROWS: u64 = 65536
+priv const MAX_DICTIONARY_STRINGS: u64 = 50000000
+priv const MAX_IDF_SEGMENTS: u64 = 1000000
+priv const MAX_DURATION_SECONDS: f64 = 9223372036854775808.0
+priv const NANOS_PER_SECOND: f64 = 1000000000.0
+
+@derive(Copy)
+pub struct HydrationLimits {
+    pub max_rows: u64 = 50000000
+    pub max_cells: u64 = 2000000000
+    pub max_decoder_calls: u64 = 256
+    pub max_output_bytes: u64 = 4294967296
+    pub max_seconds: f64 = 300.0
+    pub max_memory_bytes: u64 = MEMORY_CAP_BYTES
+}
+
+pub fn HydrationLimits.validate(limits: HydrationLimits) fails { PbixModelError } {
+    if limits.max_rows == 0 || limits.max_cells == 0 || limits.max_decoder_calls == 0 || limits.max_output_bytes == 0 || limits.max_memory_bytes == 0 {
+        fail PbixModelError.budget("output_limit")
+    }
+    if !std.f64.is_finite(limits.max_seconds) || limits.max_seconds <= 0.0 { fail PbixModelError.budget("invalid_max_seconds") }
+}
+
+pub struct DecodeBudget {
+    priv deadline: u64
+    priv cap: u64
+    priv allocated: u64
+}
+
+pub fn DecodeBudget.new(limits: HydrationLimits) -> DecodeBudget needs { std.sys.Clock } fails { PbixModelError } {
+    limits.validate()?
+    if limits.max_seconds >= MAX_DURATION_SECONDS { fail PbixModelError.budget("invalid_max_seconds") }
+    let nanos = limits.max_seconds * NANOS_PER_SECOND
+    let span = if nanos >= MAX_DURATION_SECONDS { std.u64.MAX } else { std.f64.round_ties_even(nanos).to_u64() }
+    DecodeBudget { deadline: std.u64.saturating_add(std.sys.Clock.now(), span), cap: std.num.min(limits.max_memory_bytes, MEMORY_CAP_BYTES), allocated: 0 }
+}
+
+pub fn DecodeBudget.check_deadline(budget: DecodeBudget) needs { std.sys.Clock } fails { PbixModelError } {
+    if std.sys.Clock.now() >= budget.deadline { fail PbixModelError.budget("timeout") }
+}
+
+pub fn DecodeBudget.reserve(mut budget: DecodeBudget, bytes: u64) fails { PbixModelError } {
+    if bytes > budget.cap - budget.allocated { fail memory_error() }
+    budget.allocated += bytes
+}
+
+pub fn DecodeBudget.release(mut budget: DecodeBudget, bytes: u64) {
+    budget.allocated = std.u64.saturating_sub(budget.allocated, bytes)
+}
+
+pub fn DecodeBudget.memory_cap(budget: DecodeBudget) -> u64 { budget.cap }
+
+pub fn DecodeBudget.current_allocated(budget: DecodeBudget) -> u64 { budget.allocated }
+
+priv fn memory_error() -> PbixModelError { PbixModelError.budget("MemoryError") }
+
+priv fn invalid(detail: str) -> PbixModelError { PbixModelError.invalid(detail) }

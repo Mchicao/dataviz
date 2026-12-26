@@ -1,0 +1,274 @@
+namespace dv.core_pbi_analyzers
+
+priv const SCHEMA: str = "https://developer.microsoft.com/json-schemas/fabric/item/report/definition"
+
+priv struct SecurityNode {
+    tag: str
+    policy: bool
+    children: Vec<u64>
+}
+
+priv struct Verdict {
+    level: u64
+    reason: str
+    manual_review: bool
+    confidence: f64
+}
+
+priv fn has_credentials(path: str) -> bool {
+    let after_colon: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '@' && after_colon > 0 && i > after_colon { return true }
+        if c == '/' || c == '@' {
+            after_colon = 0
+        } else if c == ':' && after_colon == 0 && i > 0 {
+            let before = path.byte(i - 1)
+            if std.text.is_ascii_alnum(before) || before == '_' || before == '.' || before == '%' || before == '+' || before == '-' {
+                after_colon = i + 1
+            }
+        }
+    }
+    false
+}
+
+priv fn path_failure(payload: std.json.Value, raw: str, message: str) -> Failure {
+    let shown = at(payload, "path_repr").as_str() ?? dv.custom_visual.repr_string(raw)
+    value_error("$message: $shown")
+}
+
+priv fn provenance(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    if payload.get_view("data_hex") is .Some(data) {
+        let encoded = required_text(data)?
+        let bytes = std.enc.hex_decode_vec(encoded) catch { std.Malformed { .. } => fail invalid() }
+        return text(std.enc.hex_32(std.crypto.sha256(bytes)))
+    }
+    let .Some(found) = payload.get_view("path") else { fail invalid() }
+    if found.is_null() { fail value_error("La ruta no puede ser None") }
+    let raw = required_text(found)?
+    if dv.pycompat.strip(raw).is_empty() { fail value_error("La ruta no puede estar vacía") }
+    let path = raw.replace("\\", "/")
+    if path.len() >= 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' {
+        fail path_failure(payload, raw, "Letra de unidad no permitida en la ruta")
+    }
+    if path.starts_with("//") { fail path_failure(payload, raw, "Ruta UNC no permitida") }
+    if path.starts_with("/") { fail path_failure(payload, raw, "Ruta absoluta no permitida") }
+    let parts: Vec<str> = []
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment != ".." {
+            parts.push(segment.clone())
+            continue
+        }
+        if parts.is_empty() { fail path_failure(payload, raw, "La ruta escapa de la raíz del proyecto") }
+        parts.truncate(parts.len() - 1)
+    }
+    if parts.is_empty() { fail value_error("La ruta relativa no puede quedar vacía") }
+    let relative = std.text.join(parts, "/")
+    if has_credentials(relative) { fail value_error("La ruta contiene credenciales embebidas") }
+    text(relative)
+}
+
+priv fn struct_fields(value: std.json.Value, names: [str]) -> Vec<std.json.Value> fails { Failure } {
+    if value.is_array() {
+        let items = required_list(value)?
+        if items.len() != names.len() { fail invalid() }
+        return items
+    }
+    let out: Vec<std.json.Value> = []
+    for name in names {
+        let .Some(found) = value.get_view(name) else { fail invalid() }
+        out.push(found.to_owned())
+    }
+    out
+}
+
+priv fn security_node(value: std.json.Value) -> SecurityNode fails { Failure } {
+    let fields = struct_fields(value, ["tag", "policy", "children"])?
+    let children: Vec<u64> = []
+    for child in required_list(fields[2])? { children.push(as_u64(child) ?? { fail invalid() }) }
+    SecurityNode { tag: required_text(fields[0])?, policy: fields[1].as_bool() ?? { fail invalid() }, children }
+}
+
+priv fn security_nodes(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    let nodes: Vec<SecurityNode> = []
+    for item in required_list(at(payload, "nodes"))? { nodes.push(security_node(item)?) }
+    let matches: Vec<std.json.Value> = []
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new<u64>()
+    let stack: Vec<u64> = [0]
+    while !stack.is_empty() {
+        let index = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if index >= nodes.len() || !seen.insert(index) { fail invalid() }
+        if nodes[index].tag == "security_role" || nodes[index].policy { matches.push(count(index)) }
+        let total = nodes[index].children.len()
+        for i in 0..total { stack.push(nodes[index].children[total - 1 - i]) }
+    }
+    if seen.len() != nodes.len() { fail invalid() }
+    array(matches)
+}
+
+priv fn verdict(value: std.json.Value) -> Verdict fails { Failure } {
+    let fields = struct_fields(value, ["support_level", "reason_code", "manual_review", "confidence"])?
+    let level: u64 = match required_text(fields[0])? {
+        "native" => 0,
+        "extended" => 1,
+        "approximate" => 2,
+        "unsupported" => 3,
+        _ => fail invalid(),
+    }
+    let confidence = as_f64(fields[3]) ?? { fail invalid() }
+    if confidence < 0.0 || confidence > 1.0 { fail invalid() }
+    Verdict { level, reason: required_text(fields[1])?, manual_review: fields[2].as_bool() ?? { fail invalid() }, confidence }
+}
+
+priv fn magnitude(value: f64) -> f64 { if value < 0.0 { -value } else { value } }
+
+priv fn mean_confidence(verdicts: Vec<Verdict>, compensated: bool) -> f64 {
+    let high: f64 = 0.0
+    let low: f64 = 0.0
+    for item in verdicts {
+        let x = item.confidence
+        let next = high + x
+        if compensated { low += if magnitude(high) >= magnitude(x) { (high - next) + x } else { (x - next) + high } }
+        high = next
+    }
+    (high + low) / verdicts.len().to_f64()
+}
+
+priv fn fidelity(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    let verdicts: Vec<Verdict> = []
+    for item in required_list(at(payload, "verdicts"))? { verdicts.push(verdict(item)?) }
+    let compensated = at(payload, "compensated_sum").as_bool() ?? { fail invalid() }
+    let levels: Vec<u64> = [0, 0, 0, 0]
+    let index = std.BTreeMap.new<str, u64>()
+    let reasons: Vec<(str, u64)> = []
+    let manual: u64 = 0
+    let lowest: f64 = 1.0
+    for item in verdicts {
+        levels[item.level] += 1
+        if index.get_cloned(item.reason) is .Some(slot) {
+            reasons[slot].1 += 1
+        } else {
+            index.insert(item.reason.clone(), reasons.len())
+            reasons.push((item.reason.clone(), 1))
+        }
+        if item.manual_review { manual += 1 }
+        if item.confidence < lowest { lowest = item.confidence }
+    }
+    let reason_counts = std.json.object()
+    for reason in reasons { reason_counts.push(reason.0, count(reason.1)) }
+    let is_empty = verdicts.is_empty()
+    record([
+        ("total", count(verdicts.len())),
+        ("native", count(levels[0])),
+        ("extended", count(levels[1])),
+        ("approximate", count(levels[2])),
+        ("unsupported", count(levels[3])),
+        ("manual_review", count(manual)),
+        ("reason_code_counts", reason_counts.finish()),
+        ("min_confidence", std.json.Value.from_f64(if is_empty { 0.0 } else { lowest })),
+        ("mean_confidence", std.json.Value.from_f64(if is_empty { 0.0 } else { mean_confidence(verdicts, compensated) })),
+    ])
+}
+
+priv fn type_error(message: str) -> Failure { .Domain { class: "TypeError", message: message.clone() } }
+
+priv fn visual_spec(payload: std.json.Value) -> dv.custom_visual.CustomVisualSpec fails { Failure } {
+    dv.custom_visual.parse_spec(at(payload, "spec")) catch {
+        dv.custom_visual.Error.Type { message } => fail type_error(message),
+        dv.custom_visual.Error.Value { message } => fail value_error(message),
+    }
+}
+
+priv fn layer_units(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    let version = dv.custom_visual.V1.clone()
+    if payload.get_view("schema_version") is .Some(found) { version = required_text(found)? }
+    let units = dv.custom_visual.layer_render_units(at(payload, "layer"), version) catch {
+        dv.custom_visual.Error.Type { message } => fail type_error(message),
+        dv.custom_visual.Error.Value { message } => fail value_error(message),
+    }
+    std.json.Value.from_i64(units)
+}
+
+priv fn custom_visual(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    match required_text(at(payload, "action"))? {
+        "layer_render_units" => layer_units(payload)?,
+        "referenced_roles" => {
+            let roles: Vec<std.json.Value> = []
+            for role in visual_spec(payload)?.roles.keys_cloned() { roles.push(text(role)) }
+            array(roles)
+        }
+        "spec_from_properties" => {
+            if at(payload, "spec").is_null() { std.json.Value.Null } else { visual_spec(payload)?.normalized.clone() }
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn page_ids(payload: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let ids = required_list(at(payload, "existing_ids"))?
+    for candidate in required_list(at(payload, "new_ids"))? {
+        let known = false
+        for id in ids { if equal(id, candidate) { known = true } }
+        if !known { ids.push(candidate.clone()) }
+    }
+    ids
+}
+
+priv fn textbox(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    let name = required_text(at(payload, "name"))?
+    let description = required_text(at(payload, "description"))?
+    let shown = if description.is_empty() { "Página migrada desde Tableau: $name" } else { description }
+    let style = record([("fontFamily", text("Segoe UI")), ("fontSize", text("14px"))])
+    let run = record([("value", text(shown)), ("textStyle", style)])
+    let paragraph = record([("textRuns", array([run]))])
+    let general = record([("properties", record([("paragraphs", array([paragraph]))]))])
+    let position = record([
+        ("x", count(0)),
+        ("y", count(0)),
+        ("z", count(0)),
+        ("width", count(800)),
+        ("height", count(400)),
+        ("tabOrder", count(0)),
+    ])
+    record([
+        ("$$schema", text("$SCHEMA/visualContainer/2.5.0/schema.json")),
+        ("name", text(required_text(at(payload, "id"))?)),
+        ("position", position),
+        ("visual", record([("visualType", text("textbox")), ("objects", record([("general", array([general]))]))])),
+    ])
+}
+
+priv fn pbir(payload: std.json.Value) -> std.json.Value fails { Failure } {
+    match required_text(at(payload, "action"))? {
+        "normalize" => {
+            let ascii = ""
+            for c in required_text(at(payload, "name"))?.chars() { if c < 0x80 { ascii.push_scalar(c) } }
+            text(std.text.ascii_lower_str(dv.pycompat.strip(ascii)))
+        }
+        "page" => {
+            let id = required_text(at(payload, "id"))?
+            let name = required_text(at(payload, "name"))?
+            record([
+                ("$$schema", text("$SCHEMA/page/2.0.0/schema.json")),
+                ("name", text(id)),
+                ("displayName", text(name)),
+                ("width", count(1920)),
+                ("height", count(1080)),
+                ("displayOption", text("FitToPage")),
+            ])
+        }
+        "textbox" => textbox(payload)?,
+        "pages_metadata" => {
+            let ids = page_ids(payload)?
+            let active = if ids.is_empty() { text("") } else { ids[0].clone() }
+            record([
+                ("$$schema", text("$SCHEMA/pagesMetadata/1.0.0/schema.json")),
+                ("pageOrder", array(ids)),
+                ("activePageName", active),
+            ])
+        }
+        _ => fail invalid(),
+    }
+}

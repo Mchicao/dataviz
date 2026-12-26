@@ -1,0 +1,122 @@
+namespace dv.dax_table_result_comparator
+
+priv const PROTOCOL: str = "dataviz.dax_table_result_comparator.v1"
+
+priv struct Request {
+    id: str
+    measure: str
+    relative: f64
+    absolute: f64
+    blank_false: std.BTreeMap<str, ()>
+    blank_empty: std.BTreeMap<str, ()>
+    surrogates: std.BTreeMap<str, str>
+    groups: Vec<str>
+    forecast: bool
+    expected: std.BTreeMap<str, u64>
+    actual_rows: u64
+}
+
+priv fn field(v: std.json.Value, key: str) -> view std.json.Value from v fails { dv.dax_result_comparator.Error } {
+    let .Some(value) = v.get_view(key) else { fail .Rejected("invalid_request_schema") }
+    value
+}
+
+priv fn tolerance(v: std.json.Value) -> f64 fails { dv.dax_result_comparator.Error } {
+    let .Some(n) = v.as_f64() else { fail .Rejected("invalid_tolerance") }
+    if n < 0.0 || !n.is_finite() { fail .Rejected("invalid_tolerance") }
+    n
+}
+
+priv fn string_set(v: std.json.Value, mut work: dv.dax_result_comparator.Work) -> std.BTreeMap<str, ()> fails { dv.dax_result_comparator.Error } {
+    let .List { items } = v else { fail .Rejected("invalid_field_set") }
+    let out = std.BTreeMap.new<str, ()>()
+    for item in items.view_of() {
+        dv.dax_result_comparator.tick(mut work)?
+        let .Str(s) = item else { fail .Rejected("invalid_field_set") }
+        out.insert(s.clone(), ())
+    }
+    out
+}
+
+priv fn truthy(v: std.json.Value) -> bool {
+    if v is .Number(n) && !dv.pycompat.is_float_text(n.text) { return n.text != "0" }
+    dv.pycompat.truthy(v)
+}
+
+priv fn scalar_text(v: std.json.Value) -> str fails { dv.dax_result_comparator.Error } {
+    let .Some(text) = dv.pycompat.scalar_text(v) else { fail .Rejected("unsupported_str_value") }
+    text.clone()
+}
+
+priv fn group_names(visual: std.json.Value, mut work: dv.dax_result_comparator.Work) -> Vec<str> fails { dv.dax_result_comparator.Error } {
+    let out: Vec<str> = []
+    let .Some(query) = visual.get_view("query") else { return out }
+    if !truthy(query) { return out }
+    if !query.is_object() { fail .Rejected("invalid_visual_query") }
+    let .Some(group) = query.get_view("group_by") else { return out }
+    let .List { items } = group else { fail .Rejected("invalid_visual_group_by") }
+    for expr in items.view_of() {
+        dv.dax_result_comparator.tick(mut work)?
+        if !expr.is_object() { fail .Rejected("invalid_visual_group_by_item") }
+        if expr.get_view("kind") is .Some(.Str(kind)) && kind == "field_ref" {
+            if expr.get_view("name") is .Some(name) && truthy(name) { out.push(scalar_text(name)?) }
+        }
+    }
+    out
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { dv.dax_result_comparator.Error } {
+    let work = dv.dax_result_comparator.Work { deadline: std.perf.now_ns() + 8000000000, remaining: 20000000 }
+    let root = dv.dax_result_comparator.parse(input)?
+    if !root.is_object() { fail .Rejected("request_must_be_object") }
+    if !(root.get_view("protocol") is .Some(.Str(p)) && p == PROTOCOL) { fail .Rejected("protocol_mismatch") }
+    let names: Vec<str> = [
+        "protocol", "visual_id", "measure", "visual", "expected_result", "actual_rows",
+        "relative_tolerance", "absolute_tolerance", "blank_false_group_fields",
+        "blank_empty_string_group_fields", "case_surrogate_group_fields"
+    ]
+    if root.len() != names.len() { fail .Rejected("invalid_request_schema") }
+    for name in names {
+        if root.get_view(name).is_none() { fail .Rejected("invalid_request_schema") }
+    }
+    let .Str(id) = field(root, "visual_id")? else { fail .Rejected("invalid_request_field") }
+    let .Str(measure) = field(root, "measure")? else { fail .Rejected("invalid_request_field") }
+    let relative = tolerance(field(root, "relative_tolerance")?)?
+    let absolute = tolerance(field(root, "absolute_tolerance")?)?
+    let blank_false = string_set(field(root, "blank_false_group_fields")?, mut work)?
+    let blank_empty = string_set(field(root, "blank_empty_string_group_fields")?, mut work)?
+    let .Object { keys, values } = field(root, "case_surrogate_group_fields")? else { fail .Rejected("invalid_case_surrogates") }
+    let surrogates = std.BTreeMap.new<str, str>()
+    for i in 0..keys.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        let .Str(s) = values.get(i) else { fail .Rejected("invalid_case_surrogates") }
+        if !s.is_empty() { surrogates.insert(keys.get(i).clone(), s.clone()) }
+    }
+    let visual = field(root, "visual")?
+    if !visual.is_object() { fail .Rejected("invalid_visual") }
+    let .Object { keys: columns, values: data } = field(root, "expected_result")? else { fail .Rejected("invalid_expected_result") }
+    let expected = std.BTreeMap.new<str, u64>()
+    for i in 0..columns.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        expected.insert(columns.get(i).clone(), i)
+    }
+    let .List { items } = field(root, "actual_rows")? else { fail .Rejected("invalid_actual_rows") }
+    for row in items.view_of() {
+        dv.dax_result_comparator.tick(mut work)?
+        if !row.is_object() { fail .Rejected("invalid_actual_rows") }
+    }
+    let groups = group_names(visual, mut work)?
+    let forecast = visual.get_view("forecast") is .Some(v) && v.is_object()
+    let req = Request {
+        id: id.clone(), measure: measure.clone(), relative, absolute, blank_false, blank_empty,
+        surrogates, groups, forecast, expected, actual_rows: items.len(),
+    }
+    compare(req, data, items, mut work)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { dv.dax_result_comparator.envelope(PROTOCOL, "result", dispatch(input)?) } catch {
+        dv.dax_result_comparator.Error.Rejected(reason) => dv.dax_result_comparator.envelope(PROTOCOL, "reason", .Str(reason.clone())),
+    }
+    dv.json.finish_response(PROTOCOL, response, dv.dax_result_comparator.MAX_BYTES)
+}

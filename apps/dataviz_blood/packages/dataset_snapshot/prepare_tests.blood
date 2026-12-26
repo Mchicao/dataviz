@@ -1,0 +1,45 @@
+namespace dv.dataset_snapshot
+
+priv fn stored_groups(path: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sizes = [group.rows for group in read_file_meta(fd)?.groups]
+    (std.sys.Fs.size(fd)?, "$sizes")
+}
+
+priv fn numbered_rows(count: u64) -> Vec<Vec<CellInput>> {
+    let rows: Vec<Vec<CellInput>> = []
+    for i in 0..count { rows.push([.Int64 { value: i.to_i64() }, .String { value: "${i + 1000}${"x".repeat(96)}" }]) }
+    rows
+}
+
+priv fn group_sizes(limits: Limits, count: u64) -> str fails { std.sys.IoError, Broken } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        let made = prepare_snapshot("/work", ["n", "t"], .None, numbered_rows(count), limits, Deadline.start(30000)) catch {
+            SnapshotError { code, .. } => {
+                let left = std.sys.Fs.list_lossless("/work")?.entries.len()
+                return "$code with $left files"
+            }
+        }
+        let (bytes, sizes) = stored_groups("/work/data.parquet")?
+        if made.file_bytes == bytes { sizes } else { "${made.file_bytes} reported, $bytes written" }
+    }
+}
+
+test "row groups follow the row limit across batches" {
+    assert group_sizes(Limits { batch_rows: 300, row_group_rows: .Some(1000) }, 2500)? == "[1000, 1000, 500]"
+    assert group_sizes(Limits { batch_rows: 300 }, 2500)? == "[2500]"
+    assert group_sizes(Limits { batch_rows: 5000, row_group_rows: .Some(1000) }, 2500)? == "[1000, 1000, 500]"
+    assert group_sizes(Limits {}, 0)? == "[]"
+}
+
+test "row groups follow the byte limit" {
+    let sizes = group_sizes(Limits { batch_rows: 100, row_group_bytes: .Some(20000) }, 1000)?
+    assert sizes.starts_with("[") && sizes.contains(", ")
+}
+
+test "the memory budget refuses a batch that does not fit" {
+    assert group_sizes(Limits { max_memory_bytes: 600000 }, 2500)? == "memory_budget with 0 files"
+    assert group_sizes(Limits { max_snapshot_bytes: 100 }, 2500)? == "snapshot_byte_budget with 0 files"
+}

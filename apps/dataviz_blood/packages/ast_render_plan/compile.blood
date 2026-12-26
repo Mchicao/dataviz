@@ -1,0 +1,176 @@
+namespace dv.ast_render_plan
+
+priv fn build_compiler(move request: Request) -> Compiler fails { Fail } {
+    let by_name = std.BTreeMap.new<str, u64>()
+    for i in 0..request.worksheets.len() { by_name.insert(request.worksheets[i].name.clone(), i) }
+    let sources = [item.name.clone() for item in request.datasources if item.name != "Parameters"]
+    let pages = story_pages(request)?
+    let parameter_names = std.BTreeSet.new<str>()
+    for parameter in request.parameters { parameter_names.insert(dv.pycompat.strip_brackets(parameter.name)) }
+    let default_datasource: Option<str> = if sources.len() == 1 { .Some(sources[0].clone()) } else { .None }
+    Compiler {
+        lookups: build_lookups(request)?,
+        formats: field_formats(request),
+        by_name,
+        page_ids: page_ids(request, pages),
+        pages,
+        parameter_names,
+        default_datasource,
+        request,
+    }
+}
+
+priv fn placed_worksheets(c: Compiler) -> std.BTreeSet<str> fails { Fail } {
+    let out = std.BTreeSet.new<str>()
+    for dashboard in c.request.dashboards {
+        for zone in dashboard.zones { if is_worksheet_zone(c, zone)? { out.insert(zone_name(zone)?) } }
+    }
+    out
+}
+
+priv fn drop_lost_pages(c: Compiler, mut output: Output) fails { Fail } {
+    for index in 0..c.request.actions.len() {
+        for name in texts_at(c.request.actions[index].attrs, "navigation_targets")? {
+            let .Some(page) = c.page_ids.get_cloned(name) else { continue }
+            if !output.pages.contains(page) { output.actions.insert(index, .Some(NAVIGATION_ACTION)) }
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for interaction in output.interactions {
+        if !is_text_at(interaction, "kind", "page_navigation") || output.pages.contains(text_at(interaction, "target") ?? "") { kept.push(interaction.clone()) }
+    }
+    output.interactions = kept
+}
+
+priv fn filter_json(visual: Visual, datasource: str, predicate: Predicate, index: u64) -> std.json.Value {
+    let entity = text_at(predicate.target, "entity") ?? ""
+    let target = expression("field_ref", text_at(predicate.target, "name") ?? "", if entity.is_empty() { datasource } else { entity })
+    let members: Vec<(str, std.json.Value)> = [
+        ("name", text_json("${visual.name}::filter_$index")),
+        ("target", target),
+        ("operator", text_json(predicate.op)),
+        ("values", list_json(predicate.values.clone())),
+        ("applies_to", text_list(["visual:${visual.name}"])),
+    ]
+    if predicate.context { members.push(("context", .Bool(true))) }
+    object_json(members)
+}
+
+priv fn filters_json(visuals: Vec<Visual>, mut work: u64) -> std.json.Value fails { Fail } {
+    let out: Vec<std.json.Value> = []
+    for visual in visuals {
+        let .Some(query) = visual.query else { continue }
+        for index in 0..query.filters.len() {
+            spend(mut work, 1)?
+            if !is_aggregate(query.filters[index]) { out.push(filter_json(visual, query.datasource, query.filters[index], index)) }
+        }
+    }
+    list_json(out)
+}
+
+priv fn artifact_name(path: str) -> str {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' && path.byte(start - 1) != '\\' { start -= 1 }
+    path[start..].clone()
+}
+
+priv fn source_json(source: Source) -> std.json.Value {
+    object_json([
+        ("origin", text_json(source.origin_kind)),
+        ("artifact_path", text_json(source.artifact_path)),
+        ("artifact_name", text_json(artifact_name(source.artifact_path))),
+        ("artifact_hash", text_json(source.artifact_hash)),
+        ("source_ast_schema_version", text_json(source.schema_version)),
+    ])
+}
+
+priv fn calculated_fields(c: Compiler, capabilities: Vec<Capability>) -> std.json.Value fails { Fail } {
+    let statuses = [item.status.clone() for item in capabilities if item.kind == "calculated_field"]
+    let out: Vec<std.json.Value> = []
+    for i in 0..c.request.calculations.len() {
+        let attrs = c.request.calculations[i].attrs.clone()
+        out.push(object_json([
+            ("name", text_json(c.request.calculations[i].name)),
+            ("formula", text_json(text_or(attrs, "formula")?)),
+            ("datatype", text_json(text_or(attrs, "datatype")?)),
+            ("status", text_json(statuses[i])),
+        ]))
+    }
+    list_json(out)
+}
+
+priv fn counts_json(request: Request, capabilities: u64) -> std.json.Value {
+    object_json([
+        ("dashboards", count_json(request.dashboards.len())),
+        ("worksheets", count_json(request.worksheets.len())),
+        ("datasources", count_json(request.datasources.len())),
+        ("calculations", count_json(request.calculations.len())),
+        ("parameters", count_json(request.parameters.len())),
+        ("filters", count_json(request.filters.len())),
+        ("capabilities", count_json(capabilities)),
+    ])
+}
+
+priv fn metadata(c: Compiler, capabilities: Vec<Capability>, declared: Vec<DrillPath>, mut work: u64) -> std.json.Value fails { Fail } {
+    let semantic = object_json([
+        ("schema_version", text_json(c.request.source.semantic_schema_version)),
+        ("source_schema_version", text_json(c.request.source.schema_version)),
+        ("capabilities", list_json([capability_json(item) for item in capabilities])),
+    ])
+    let limits: Vec<str> = [
+        "Tableau formula execution does not occur in the RenderPlan.",
+        "Manual or unsupported capabilities require a downstream adapter.",
+        "The plan carries no row data nor executable connections.",
+    ]
+    object_json([
+        ("source", source_json(c.request.source)),
+        ("drill_paths", list_json([path_json(path) for path in declared])),
+        ("navigation_contracts", navigators(c, mut work)?),
+        ("semantic_ir", semantic),
+        ("calculated_fields", calculated_fields(c, capabilities)?),
+        ("diagnostics", list_json([capability_json(item) for item in capabilities if item.status != "supported"])),
+        ("source_counts", counts_json(c.request, capabilities.len())),
+        ("limits", text_list(limits)),
+    ])
+}
+
+priv fn draw_pages(c: Compiler, declared: Vec<DrillPath>, mut work: u64) -> Output fails { Fail } {
+    let placed = placed_worksheets(c)?
+    let output = Output { visuals: [], interactions: [], presentation_pages: [], interaction_pages: [], actions: std.BTreeMap.new<u64, Option<str>>(), pages: std.BTreeSet.new<str>() }
+    let standalone: Vec<u64> = []
+    for page in c.pages { output.pages.insert(page.name.clone()) }
+    for i in 0..c.request.worksheets.len() {
+        let name = c.request.worksheets[i].name.clone()
+        if placed.contains(name) || is_set(c.request.worksheets[i].attrs, "hidden_window") { continue }
+        output.pages.insert(c.page_ids.get_cloned(name) ?? name)
+        standalone.push(i)
+    }
+    for page in c.pages { draw_dashboard(c, page, declared, mut output, mut work)? }
+    for i in standalone { draw_standalone(c, c.request.worksheets[i], declared, mut output, mut work)? }
+    drop_lost_pages(c, mut output)?
+    output
+}
+
+pub fn compile(value: std.json.Value) -> std.json.Value fails { Fail } {
+    let c = build_compiler(read_request(value)?)?
+    let work: u64 = 0
+    let declared = declared_paths(c, mut work)?
+    let output = draw_pages(c, declared, mut work)?
+    let capabilities = read_capabilities(c, output, mut work)?
+    let filters = filters_json(output.visuals, mut work)?
+    let described = metadata(c, capabilities, declared, mut work)?
+    let visuals: Vec<std.json.Value> = []
+    for visual in output.visuals { visuals.push(visual_json(visual)?) }
+    let out = members()
+    put_text(mut out, "protocol", PROTOCOL)
+    put_text(mut out, "status", "ok")
+    put(mut out, "capabilities", list_json([capability_json(item) for item in capabilities]))
+    put(mut out, "visuals", list_json(visuals))
+    put(mut out, "interactions", list_json(output.interactions))
+    put(mut out, "filters", filters)
+    put(mut out, "presentation_pages", list_json(output.presentation_pages))
+    put(mut out, "interaction_pages", list_json(output.interaction_pages))
+    put(mut out, "metadata", described)
+    put(mut out, "safe_metadata", object_json([("origin", text_json(c.request.origin)), ("source", source_json(c.request.source))]))
+    finish(move out)
+}

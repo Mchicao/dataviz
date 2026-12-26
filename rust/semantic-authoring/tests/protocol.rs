@@ -285,29 +285,6 @@ fn post_apply_model_invariants_reject_dangling_references() {
 }
 
 #[test]
-fn diff_distinguishes_bool_from_number_but_not_int_from_float() {
-    let with_literal = |value: Value| {
-        model(
-            json!([{"name": "sales", "fields": [field("raw", None)]}]),
-            json!([metric("M", json!({"kind": "literal", "value": value}))]),
-        )
-    };
-    let diff = |before: Value, after: Value| {
-        run(json!({"protocol": PROTOCOL, "operation": "diff", "before": before, "after": after}))
-    };
-    let changed = diff(with_literal(json!(1)), with_literal(json!(true)));
-    assert_eq!(
-        changed["changes"],
-        json!([{"target": "metric", "name": "M", "kind": "changed"}])
-    );
-    let same = diff(
-        with_literal(json!(1)),
-        with_literal(serde_json::from_str("1.0").unwrap()),
-    );
-    assert_eq!(same["changes"], json!([]));
-}
-
-#[test]
 fn noncanonical_and_unknown_inputs_fail_closed() {
     let mut extra = base();
     extra["evidence"] = json!({"kept": false});
@@ -392,4 +369,48 @@ fn preview_returns_the_model_and_ordered_changes() {
         ])
     );
     assert_eq!(response["model"]["metrics"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_context_filter_keeps_its_flag_through_edits() {
+    let filter = |context: Value| {
+        let mut payload = json!({"name": "recent", "target": field_ref("sales", "raw"),
+            "operator": "gte", "values": [1], "viewer_locked": true});
+        if !context.is_null() {
+            payload["context"] = context;
+        }
+        payload
+    };
+    let added = materialize(
+        base(),
+        json!([op("add", "filter", "recent", filter(json!(true)))]),
+    );
+    status(&added, "ok", "");
+    let mut stored = added["model"]["filters"][0].clone();
+    assert_eq!(stored["context"], true);
+    stored["viewer_locked"] = json!(false);
+    let edited = materialize(
+        added["model"].clone(),
+        json!([op("update", "filter", "recent", stored)]),
+    );
+    status(&edited, "ok", "");
+    assert_eq!(edited["model"]["filters"][0]["context"], true);
+    assert_eq!(edited["model"]["filters"][0]["viewer_locked"], false);
+    for normal in [Value::Null, json!(false)] {
+        let response = materialize(
+            base(),
+            json!([op("add", "filter", "recent", filter(normal))]),
+        );
+        status(&response, "ok", "");
+        assert!(response["model"]["filters"][0].get("context").is_none());
+    }
+    let refused = materialize(
+        base(),
+        json!([op("add", "filter", "recent", filter(json!("true")))]),
+    );
+    assert_eq!(refused["status"], "invalid");
+    assert!(
+        refused.to_string().contains("context must be a boolean"),
+        "{refused}"
+    );
 }

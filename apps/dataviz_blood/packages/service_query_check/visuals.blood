@@ -1,0 +1,115 @@
+namespace dv.service_query_check
+
+pub layer dv.service_query.ForecastRunner.Fixed: dv.service_query.ForecastRunner {
+    fn execute_forecast(data: dv.service_query.Dataset, forecast: std.json.Value) -> Option<(dv.service_query.Dataset, std.json.Value)> { .Some((data.clone(), forecast.clone())) }
+}
+
+priv fn plan_of(text: str) -> dv.service_query.RenderPlan fails { dv.service_core.ServiceError } {
+    dv.service_query.RenderPlan.from_value(j(text)) catch { problem => fail dv.service_core.ServiceError.bad_request("bad test plan: ${problem.reason}") }
+}
+
+priv fn no_parameters() -> std.BTreeMap<str, std.json.Value> { std.BTreeMap.new<str, std.json.Value>() }
+
+priv fn held(name: str, text: str) -> std.BTreeMap<str, dv.service_query.Dataset> fails { dv.service_core.ServiceError } {
+    let out = std.BTreeMap.new<str, dv.service_query.Dataset>()
+    out.insert(name.clone(), table(text, name)?)
+    out
+}
+
+priv fn expect_value(name: str, outcome: Result<std.json.Value, dv.service_core.ServiceError>, wanted: str) needs { Report } {
+    match outcome {
+        .Ok(value) => expect_text(name, canon(value), canon(j(wanted))),
+        .Err(problem) => Report.check(name, false, "stopped: ${shown(problem)}"),
+    }
+}
+
+priv fn date_part_keys() needs { Report, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let model = model_of("{'entities':[{'name':'fact','fields':[{'name':'day'},{'name':'amount'}]},{'name':'days','fields':[{'name':'day'},{'name':'label'}]}],'relationships':[{'from_entity':'fact','to_entity':'days','from_fields':['day'],'to_fields':['day'],'join_key_mode':'date_part'}]}")?
+    let q = spec("{'from_datasource':'fact','select':[{'expression':${field("days", "label")}},{'expression':${col("amount")}}]}")?
+    for duplicate in [false, true] {
+        let extra = if duplicate { ",{'day':'2024-03-01T10:40:00','label':'Duplicate'}" } else { "" }
+        let data = held("fact", "{'columns':['day','amount'],'rows':[{'day':'2024-03-01T00:30:00.123456789','amount':3},{'day':null,'amount':9}]}")?
+        data.insert("days", table("{'columns':['day','label'],'rows':[{'day':'2024-03-01','label':'Friday'}$extra]}", "days")?)
+        provide { dv.service_query.VisualQueryRunner.Memory(model, data, no_parameters(), limits(10000)) } {
+            let outcome = try dv.service_query.VisualQueryRunner.execute_visual(q)
+            if duplicate {
+                expect("a repeated date part is refused", outcome is .Err(e) && e.message == "Duplicate lookup key would cause aggregate fanout.")
+            } else {
+                expect_rows("unmatched dates stay", outcome, "[{'label':'Friday','amount':3},{'label':null,'amount':9}]")
+            }
+        }
+    }
+}
+
+priv fn memory_visuals() needs { Report, std.Log, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let empty = dv.service_query.SemanticModel.empty()
+    let total = picked("total", agg("sum", col("amount")))
+    let card = "{'name':'total','kind':'card','data_roles':{'value':'measure:total','title':'parameter:label'},'query':{'from_datasource':'fact','select':[$total]}}"
+    let broken = "{'name':'broken','kind':'bar','data_roles':{'x':'field:k'},'query':{'from_datasource':'gone','select':[$total]}}"
+    let bars = "{'name':'bars','kind':'bar','data_roles':{'x':'field:k'},'query':{'from_datasource':'fact','select':[${picked("k", col("k"))}]}}"
+    let options = dv.service_query.MaterializationOptions.new()
+    options.parameters.insert("label", j("'Orders'"))
+    provide { dv.service_query.VisualQueryRunner.Memory(empty, held("fact", FACT)?, no_parameters(), limits(2)), dv.service_query.ForecastRunner.Unavailable } {
+        expect_value("a card shows one value", try dv.service_query.materialize_runtime_results(plan_of("{'visuals':[$card]}")?, empty, .None, options), "{'schema_version':'2.0.0','visuals':{'total':{'measure:total':611,'parameter:label':'Orders'}},'forecast_models':{}}")
+        let unbound = plan_of("{'visuals':[{'name':'bar','kind':'bar','data_roles':{'x_axis':'field:k'},'query':null}]}")?
+        expect_value("a visual without a query", try dv.service_query.materialize_runtime_results(unbound, empty, .None, dv.service_query.MaterializationOptions.new()), "{'schema_version':'2.0.0','visuals':{'bar':{'status':'data_unavailable','reason':'query_unavailable'}},'forecast_models':{}}")
+        let mixed = plan_of("{'visuals':[$broken,$bars]}")?
+        expect_error("one failure stops the page", try dv.service_query.materialize_runtime_results(mixed, empty, .None, options), 500, "RUNTIME_MATERIALIZATION_ERROR", "Datasource is not materialized")
+        options.isolate_failures = true
+        options.reuse_query_results = true
+        expect_value("failures stay on their visual", try dv.service_query.materialize_runtime_results(mixed, empty, .None, options), "{'schema_version':'2.0.0','visuals':{'broken':{'status':'data_unavailable','reason':'query_execution_unavailable'},'bars':{'field:k':['b','a']}},'forecast_models':{},'row_limited':['bars'],'failed':['broken']}")
+        let forecast = plan_of("{'visuals':[${card.replace("'name':'total',", "'name':'total','forecast':{'periods':2},")}]}")?
+        expect_error("forecasts need a runner", try dv.service_query.materialize_runtime_results(forecast, empty, .None, dv.service_query.MaterializationOptions.new()), 500, "RUNTIME_MATERIALIZATION_ERROR", "")
+        provide { dv.service_query.ForecastRunner.Fixed } {
+            options.isolate_failures = false
+            expect_value("a forecast is reported", try dv.service_query.materialize_runtime_results(forecast, empty, .None, options), "{'schema_version':'2.0.0','visuals':{'total':{'measure:total':611,'parameter:label':'Orders'}},'forecast_models':{'total':{'periods':2}}}")
+        }
+        let secured = model_of(SECURITY)?
+        expect_error("a policy needs a principal", try dv.service_query.materialize_runtime_results(plan_of("{'visuals':[$card]}")?, secured, .None, options), 403, "SEMANTIC_RLS_UNAVAILABLE", "")
+        expect_error("a policy needs an authorized runner", try dv.service_query.materialize_runtime_results(plan_of("{'visuals':[$card]}")?, secured, .Some(person("u")), options), 403, "SEMANTIC_RLS_UNAVAILABLE", "")
+    }
+    provide { dv.service_query.VisualQueryRunner.Memory(model_of(SECURITY)?, std.BTreeMap.new<str, dv.service_query.Dataset>(), no_parameters(), limits(10)) } {
+        expect_error("memory visuals refuse policies", try dv.service_query.VisualQueryRunner.execute_visual(totals()?), 403, "SEMANTIC_RLS_UNAVAILABLE", "requires an authorized query runner")
+    }
+}
+
+priv fn published_visuals(root: str) needs { Report, std.Log, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let c = canned(SECURITY, [stored(root, "fact", FACT)?])
+    let config = dv.service_query.QueryConfig { storage: .Some(options(root)), max_query_rows: 1 }
+    let who = person("u")
+    let token = dv.service_query.runtime_materialization_token("tenant", "v1", "rev")
+    let card = plan_of("{'visuals':[{'name':'total','kind':'card','data_roles':{'value':'measure:total'},'query':{'from_datasource':'fact','select':[${picked("total", agg("sum", col("amount")))}]}}]}")?
+    provide { Tally.Memory } {
+        provide { dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(limits(10), "$root/visuals"), dv.service_query.QueryReads.Canned(c) } {
+            provide { dv.service_query.VisualQueryRunner.Published(config, who, "v1", token), dv.service_query.ForecastRunner.Unavailable } {
+                let secured = model_of(SECURITY)?
+                expect_value("a published card obeys the policy", try dv.service_query.materialize_runtime_results(card, secured, .Some(who.clone()), dv.service_query.MaterializationOptions.new()), "{'schema_version':'2.0.0','visuals':{'total':{'measure:total':10}},'forecast_models':{}}")
+                expect_error("the runner belongs to someone else", try dv.service_query.materialize_runtime_results(card, secured, .Some(person("v")), dv.service_query.MaterializationOptions.new()), 403, "SEMANTIC_RLS_UNAVAILABLE", "")
+            }
+        }
+    }
+}
+
+priv fn artifacts() needs { Report, dv.service_query.ObjectBackend, std.sys.Clock, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let p = person("u")
+    let r = dv.service_query.ArtifactRef { resource: dv.service_query.ResourceRef { tenant_id: "tenant", organization_id: "org", project_id: .Some("p"), version_id: .Some("v1") }, name: "data" }
+    let kept = dv.service_query.put_artifact(p, r, std.bytes.of_str("abc"))?
+    expect("artifact key and size", kept.object_key == "tenant/org/p/v1/data" && kept.size_bytes == 3)
+    expect_error("artifacts are immutable", try dv.service_query.put_artifact(p, r, std.bytes.of_str("def")), 409, "ARTIFACT_IMMUTABLE", "")
+    expect_error("artifacts cannot be deleted", try dv.service_query.delete_artifact(p, r), 409, "ARTIFACT_IMMUTABLE", "")
+    expect("artifact bytes", std.text.from_utf8_lossy(dv.service_query.get_artifact(p, r)?) == "abc")
+    expect("artifact list", dv.service_query.list_artifacts(p, r.resource)?.len() == 1)
+    expect("latest artifact", dv.service_query.latest_artifact(p, r)? is .Some(found) && found.name == "data")
+    let foreign = r.clone()
+    foreign.resource.tenant_id = "other"
+    expect_error("another tenant's artifact", try dv.service_query.get_artifact(p, foreign), 403, "ACCESS_DENIED", "")
+    foreign.name = "../escape"
+    expect("artifact names cannot leave their folder", (try foreign.object_key()).is_err())
+}
+
+pub fn visual_checks(root: str) needs { Report, std.Log, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    guard("date_part_keys", try date_part_keys())
+    guard("memory_visuals", try memory_visuals())
+    guard("published_visuals", try published_visuals(root))
+    guard("artifacts", try artifacts())
+}

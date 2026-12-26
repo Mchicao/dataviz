@@ -1,0 +1,89 @@
+namespace dv.service_assistant
+
+priv const RESPONSE_CHUNK_BYTES: u64 = 65536
+
+pub struct ZaiEndpoint {
+    priv url: str
+    priv timeout_ms: u64
+    priv loopback: bool
+}
+
+pub fn ZaiEndpoint.live() -> ZaiEndpoint {
+    ZaiEndpoint { url: dv.service_insight.CODING_ENDPOINT, timeout_ms: dv.service_insight.REQUEST_TIMEOUT_MS, loopback: false }
+}
+
+pub fn ZaiEndpoint.on_loopback(port: u16, timeout_ms: u64) -> ZaiEndpoint {
+    ZaiEndpoint { url: "http://127.0.0.1:$port", timeout_ms, loopback: true }
+}
+
+priv fn unavailable() -> dv.service_core.ServiceError {
+    dv.service_insight.assistant_error("Z.ai no respondió a tiempo o no está disponible. Puedes reintentar.", 504)
+}
+
+priv fn rejected(status: u16) -> dv.service_core.ServiceError {
+    let message = match status {
+        401 => "Z.ai rechazó la clave. Revisa ZAI_API_KEY en el servidor.",
+        403 => "Z.ai denegó el acceso al modelo o a esta integración.",
+        429 => "Z.ai alcanzó el límite de cuota o concurrencia. Intenta más tarde.",
+        _ => "Z.ai no completó la solicitud (HTTP $status).",
+    }
+    dv.service_insight.assistant_error(message, 502)
+}
+
+priv fn read_reply(mut body: http.BodyHandle) -> std.bytes.Bytes needs { http.Client } fails { dv.service_core.ServiceError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = http.Client.read_body(mut body, RESPONSE_CHUNK_BYTES) catch { _ => fail unavailable() }
+        if out.len() + chunk.data.len() > dv.service_insight.MAX_RESPONSE_BYTES {
+            fail dv.service_insight.assistant_error("La respuesta de Z.ai supera el límite permitido.", 502)
+        }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done { return out }
+    }
+}
+
+priv fn exchange(request: http.ClientRequest) -> std.json.Value needs { http.Client } fails { dv.service_core.ServiceError } {
+    let opened = http.Client.open(request) catch { _ => fail unavailable() }
+    let (status, _, body) = opened.into_parts()
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        fail rejected(status)
+    }
+    let outcome: Result<std.bytes.Bytes, dv.service_core.ServiceError> = try read_reply(mut body)
+    http.Client.close_body_quiet(move body)
+    let raw = match move outcome {
+        .Ok(found) => found,
+        .Err(problem) => fail problem,
+    }
+    let .Some(result) = read_json(raw.view_of()) else { fail dv.service_insight.assistant_error("Z.ai devolvió una respuesta ilegible.", 502) }
+    if !result.is_object() { fail dv.service_insight.assistant_error("Z.ai devolvió una respuesta inválida.", 502) }
+    result
+}
+
+priv fn completion_request(endpoint: ZaiEndpoint, api_key: str, payload: std.json.Value) -> http.ClientRequest fails { dv.service_core.ServiceError } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Authorization", "Bearer $api_key") catch { _ => fail unavailable() }
+    let wait = endpoint.timeout_ms
+    http.ClientRequest {
+        method: http.Method.Post,
+        url: "${endpoint.url}/chat/completions",
+        headers,
+        body: http.ClientBody.Json { data: payload.encode() },
+        timeout: http.ClientTimeout { connect_ms: wait, headers_ms: wait, total_ms: wait, idle_ms: wait },
+        max_response_bytes: std.u64.MAX,
+    }
+}
+
+pub fn complete_directly(endpoint: ZaiEndpoint, settings: dv.service_insight.ZaiSettings, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls } fails { dv.service_core.ServiceError } {
+    if settings.api_key.is_empty() { fail dv.service_insight.assistant_error("Falta ZAI_API_KEY en el .env del servidor.", 503) }
+    let request = completion_request(endpoint, settings.api_key, payload)?
+    let config = http.ClientReactorConfig.default().with_max_idle_per_host(0).with_allow_http(endpoint.loopback).with_allow_private_ips(true)
+    let rules = if endpoint.loopback { dv.service_connectors.ProxyRules.none() } else { settings.proxies ?? dv.service_connectors.ProxyRules.none() }
+    provide { http.DnsLookup, dv.service_connectors.DualStack, dv.service_connectors.SystemProxy(rules, !endpoint.loopback), http.Client.Reactor(config) } { exchange(request)? }
+}
+
+pub layer ModelProvider.Direct(endpoint: ZaiEndpoint): dv.service_insight.ModelProvider
+    needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls } {
+    fn complete(settings: dv.service_insight.ZaiSettings, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { complete_directly(endpoint, settings, payload)? }
+}

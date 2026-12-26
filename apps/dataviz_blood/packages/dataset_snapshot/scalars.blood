@@ -1,0 +1,260 @@
+namespace dv.dataset_snapshot
+
+priv const DAY_SECONDS: i64 = 86400
+priv const MAX_I32: i64 = 2147483647
+priv const MIN_I32: i64 = -2147483648
+
+@derive(Eq)
+pub struct ParsedDecimal {
+    pub neg: bool
+    pub digits: Vec<u8>
+    pub exp: i64
+}
+
+@derive(Copy, Eq)
+pub struct ParsedTimestamp {
+    pub origin_ns: bool
+    pub aware: bool
+    pub seconds: i64
+    pub nanos: u32
+}
+
+@derive(Copy)
+priv struct Moment {
+    year: i64
+    month: u64
+    day: u64
+    hour: u64
+    minute: u64
+    second: u64
+}
+
+priv fn bad_decimal() -> SnapshotError { invalid("invalid_decimal", "Invalid decimal scalar.") }
+
+priv fn bad_timestamp() -> SnapshotError { invalid("invalid_timestamp", "Invalid timestamp scalar.") }
+
+priv fn decimal_overflow() -> SnapshotError { invalid("decimal_overflow", "Decimal precision/scale overflow") }
+
+priv fn calendar_range() -> SnapshotError {
+    invalid("timestamp_calendar_range", "Timestamp outside the representable calendar range")
+}
+
+priv fn bad_date() -> SnapshotError { invalid("invalid_date", "Invalid date scalar.") }
+
+priv fn bad_float() -> SnapshotError { invalid("invalid_float64", "Invalid float64 scalar.") }
+
+priv fn non_finite() -> SnapshotError { invalid("non_finite_float", "Non-finite float") }
+
+priv fn is_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn digits_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn exponent(text: str) -> i64 fails { SnapshotError } {
+    let signed = !text.is_empty() && (text.byte(0) == '-' || text.byte(0) == '+')
+    let start: u64 = if signed { 1 } else { 0 }
+    if start == text.len() || digits_end(text, start) != text.len() { fail bad_decimal() }
+    let size: i64 = 0
+    for i in start..text.len() {
+        size = size * 10 + (text.byte(i) - '0').to_i64()
+        if size > MAX_I32 { fail bad_decimal() }
+    }
+    if text.byte(0) == '-' { -size } else { size }
+}
+
+pub fn ParsedDecimal.parse(raw: str) -> ParsedDecimal fails { SnapshotError } {
+    let signed = !raw.is_empty() && (raw.byte(0) == '-' || raw.byte(0) == '+')
+    let start: u64 = if signed { 1 } else { 0 }
+    let whole_end = digits_end(raw, start)
+    let has_point = whole_end < raw.len() && raw.byte(whole_end) == '.'
+    let fraction = if has_point { whole_end + 1 } else { whole_end }
+    let end = digits_end(raw, fraction)
+    let places = (end - fraction).to_i64()
+    if whole_end == start && places == 0 { fail bad_decimal() }
+    let explicit: i64 = 0
+    if end < raw.len() {
+        if raw.byte(end) != 'e' && raw.byte(end) != 'E' { fail bad_decimal() }
+        explicit = exponent(raw[end + 1..])?
+    }
+    if explicit - places < MIN_I32 { fail bad_decimal() }
+    let digits: Vec<u8> = []
+    for i in start..end {
+        let byte = raw.byte(i)
+        if byte != '.' && (byte != '0' || !digits.is_empty()) { digits.push(byte - '0') }
+    }
+    if digits.is_empty() { digits.push(0) }
+    ParsedDecimal { neg: signed && raw.byte(0) == '-', digits, exp: explicit - places }
+}
+
+pub fn ParsedDecimal.is_zero(value: ParsedDecimal) -> bool { value.digits.len() == 1 && value.digits[0] == 0 }
+
+pub fn ParsedDecimal.adjusted(value: ParsedDecimal) -> i64 fails { SnapshotError } {
+    let top = value.exp + value.digits.len().to_i64() - 1
+    if top > MAX_I32 { fail invalid("invalid_decimal", "Decimal exponent overflow.") }
+    top
+}
+
+@overflow(wrap)
+priv fn times_ten(value: dv.wide.Wide, digit: u64) -> dv.wide.Wide {
+    let low = (value.low & 0xffffffff) * 10 + digit
+    let middle = (value.low >> 32) * 10 + (low >> 32)
+    let high = value.high.cast_unsigned() * 10 + (middle >> 32)
+    dv.wide.Wide { low: (middle << 32) | (low & 0xffffffff), high: high.cast_signed() }
+}
+
+@overflow(wrap)
+priv fn negated(value: dv.wide.Wide) -> dv.wide.Wide {
+    let low = ~value.low + 1
+    let high = ~value.high.cast_unsigned() + (if low == 0 { 1u64 } else { 0u64 })
+    dv.wide.Wide { low, high: high.cast_signed() }
+}
+
+fn ParsedDecimal.quantize_exact(value: ParsedDecimal, precision: u8, scale: u8) -> dv.wide.Wide fails { SnapshotError } {
+    if precision < 1 || precision > 38 || scale > precision { fail decimal_overflow() }
+    let total = dv.wide.Wide { low: 0, high: 0 }
+    if value.is_zero() { return total }
+    let used = value.digits.len()
+    while value.digits[used - 1] == 0 { used -= 1 }
+    let lowest = value.exp + (value.digits.len() - used).to_i64()
+    let shift = lowest + scale.to_i64()
+    if lowest > MAX_I32 || shift < 0 || shift > MAX_I32 { fail decimal_overflow() }
+    if used + shift.to_u64() > precision.to_u64() { fail decimal_overflow() }
+    for i in 0..used { total = times_ten(total, value.digits[i].to_u64()) }
+    for _ in 0..shift.to_u64() { total = times_ten(total, 0) }
+    if value.neg { negated(total) } else { total }
+}
+
+priv fn two_digits(text: str, at: u64) -> Option<u64> {
+    if !is_digit(text.byte(at)) || !is_digit(text.byte(at + 1)) { return .None }
+    .Some((text.byte(at) - '0').to_u64() * 10 + (text.byte(at + 1) - '0').to_u64())
+}
+
+pub fn parse_date(raw: str) -> i64 fails { SnapshotError } {
+    if raw.len() != 10 || raw.byte(4) != '-' || raw.byte(7) != '-' { fail bad_date() }
+    let century = two_digits(raw, 0) ?? fail bad_date()
+    let year = century * 100 + (two_digits(raw, 2) ?? fail bad_date())
+    let month = two_digits(raw, 5) ?? fail bad_date()
+    let day = two_digits(raw, 8) ?? fail bad_date()
+    if year < 1 || month < 1 || month > 12 || day < 1 { fail bad_date() }
+    let days = days_from(year.to_i64(), month.to_i64(), day.to_i64())
+    if moment(days * DAY_SECONDS).month != month { fail bad_date() }
+    days
+}
+
+priv fn days_from(year: i64, month: i64, day: i64) -> i64 {
+    let shifted = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(shifted, 400)
+    let of_era = shifted - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+priv fn floor_div(value: i64, by: i64) -> i64 {
+    let quotient = value / by
+    if value % by < 0 { quotient - 1 } else { quotient }
+}
+
+priv fn moment(seconds: i64) -> Moment {
+    let days = floor_div(seconds, DAY_SECONDS)
+    let rest = (seconds - days * DAY_SECONDS).to_u64()
+    let shifted = days + 719468
+    let era = floor_div(shifted, 146097)
+    let of_era = shifted - era * 146097
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let position = (5 * of_year + 2) / 153
+    let month = if position < 10 { position + 3 } else { position - 9 }
+    Moment {
+        year: year + era * 400 + (if month <= 2 { 1i64 } else { 0i64 }),
+        month: month.to_u64(),
+        day: (of_year - (153 * position + 2) / 5 + 1).to_u64(),
+        hour: rest / 3600,
+        minute: rest / 60 % 60,
+        second: rest % 60,
+    }
+}
+
+priv fn in_calendar(seconds: i64) -> bool { seconds >= -62135596800 && seconds <= 253402300799 }
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = "$value"
+    if digits.len() < width { "${"0".repeat(width - digits.len())}$digits" } else { digits }
+}
+
+priv fn date_text(at: Moment) -> str { "${padded(at.year.to_u64(), 4)}-${padded(at.month, 2)}-${padded(at.day, 2)}" }
+
+priv fn timestamp_text(seconds: i64, fraction: u64, width: u64, utc: bool) -> str {
+    let at = moment(seconds)
+    let clock = "${padded(at.hour, 2)}:${padded(at.minute, 2)}:${padded(at.second, 2)}"
+    "${date_text(at)}T$clock.${padded(fraction, width)}${if utc { "Z" } else { "" }}"
+}
+
+priv fn offset_seconds(text: str) -> i64 fails { SnapshotError } {
+    if text == "Z" || text == "z" { return 0 }
+    if text.byte(0) != '+' && text.byte(0) != '-' { fail bad_timestamp() }
+    if text.len() != 6 && text.len() != 9 { fail bad_timestamp() }
+    if text.byte(3) != ':' || (text.len() == 9 && text.byte(6) != ':') { fail bad_timestamp() }
+    let hours = two_digits(text, 1) ?? fail bad_timestamp()
+    let minutes = two_digits(text, 4) ?? fail bad_timestamp()
+    let seconds = if text.len() == 9 { two_digits(text, 7) ?? fail bad_timestamp() } else { 0 }
+    if hours > 23 || minutes > 59 || seconds > 59 { fail bad_timestamp() }
+    let total = (hours * 3600 + minutes * 60 + seconds).to_i64()
+    if text.byte(0) == '-' { -total } else { total }
+}
+
+pub fn ParsedTimestamp.parse(raw: str, origin_ns: bool) -> ParsedTimestamp fails { SnapshotError } {
+    if raw.len() < 19 || (raw.byte(10) != 'T' && raw.byte(10) != ' ') { fail bad_timestamp() }
+    let days = parse_date(raw[..10]) catch { SnapshotError { .. } => fail bad_timestamp() }
+    if raw.byte(13) != ':' || raw.byte(16) != ':' { fail bad_timestamp() }
+    let hour = two_digits(raw, 11) ?? fail bad_timestamp()
+    let minute = two_digits(raw, 14) ?? fail bad_timestamp()
+    let second = two_digits(raw, 17) ?? fail bad_timestamp()
+    if hour > 23 || minute > 59 || second > 59 { fail bad_timestamp() }
+    let end: u64 = 19
+    let nanos: u64 = 0
+    if end < raw.len() && raw.byte(end) == '.' {
+        end = digits_end(raw, 20)
+        if end == 20 || end > 29 { fail bad_timestamp() }
+        for i in 20..29u64 { nanos = nanos * 10 + (if i < end { (raw.byte(i) - '0').to_u64() } else { 0 }) }
+    }
+    let local = days * DAY_SECONDS + (hour * 3600 + minute * 60 + second).to_i64()
+    if end == raw.len() { return ParsedTimestamp { origin_ns, aware: false, seconds: local, nanos: nanos.to_u32() } }
+    let seconds = local - offset_seconds(raw[end..])?
+    if !in_calendar(seconds) { fail calendar_range() }
+    ParsedTimestamp { origin_ns, aware: true, seconds, nanos: nanos.to_u32() }
+}
+
+priv fn parse_int64(raw: str) -> i64 fails { SnapshotError } {
+    let start: u64 = if raw.starts_with("-") { 1 } else { 0 }
+    if raw.len() == start || digits_end(raw, start) != raw.len() { fail invalid("invalid_int64", "Invalid int64 scalar.") }
+    let value: Option<i64> = try std.num.parse_i64(raw)
+    value ?? fail invalid("invalid_int64", "Int64 scalar out of range.")
+}
+
+priv fn parse_float64(raw: str) -> f64 fails { SnapshotError } {
+    let signed = raw.starts_with("-") || raw.starts_with("+")
+    let start: u64 = if signed { 1 } else { 0 }
+    let word = std.text.ascii_lower_str(raw[start..].clone())
+    if word == "inf" || word == "infinity" || word == "nan" { fail non_finite() }
+    let whole_end = digits_end(raw, start)
+    let has_point = whole_end < raw.len() && raw.byte(whole_end) == '.'
+    let fraction = if has_point { whole_end + 1 } else { whole_end }
+    let end = digits_end(raw, fraction)
+    if whole_end == start && end == fraction { fail bad_float() }
+    let tail = ""
+    if end < raw.len() {
+        if raw.byte(end) != 'e' && raw.byte(end) != 'E' { fail bad_float() }
+        let rest = raw[end + 1..].clone()
+        let first: u64 = if rest.starts_with("-") || rest.starts_with("+") { 1 } else { 0 }
+        if first == rest.len() || digits_end(rest, first) != rest.len() { fail bad_float() }
+        tail = "e$rest"
+    }
+    let sign = if raw.starts_with("-") { "-" } else { "" }
+    let text = "${sign}0${raw[start..whole_end]}.${raw[fraction..end]}0$tail"
+    let value = std.num.parse_f64(text) ?? fail bad_float()
+    if !std.f64.is_finite(value) { fail non_finite() }
+    if value == 0.0 { 0.0 } else { value }
+}

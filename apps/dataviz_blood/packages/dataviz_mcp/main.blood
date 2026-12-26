@@ -1,0 +1,99 @@
+namespace dv.dataviz_mcp
+
+pub bundle Machine = { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+
+priv const SERVICE_LABELS: (str, str) = ("DATAVIZ_MCP_TRANSPORT_ERROR", "DATAVIZ_MCP_RUNTIME_ERROR")
+
+pub layer Backend.Unused: Backend {
+    fn send(_call: BackendCall) -> BackendReply fails { BackendFault } { fail BackendFault.Unreachable }
+}
+
+pub fn client_settings(service_url: str) -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(service_url.starts_with("http://")).with_allow_private_ips(true)
+}
+
+priv fn serve_configured(mode: ToolsMode) -> u8 needs { Machine, std.sys.Env, std.sys.Stdio } {
+    let config = service_config_from_env() catch {
+        problem => {
+            std.sys.Stdio.eprintln("DATAVIZ_MCP_CONFIGURATION_ERROR: ${problem.message}")
+            return 2
+        }
+    }
+    let host = McpHost.Service {
+        toolbox: toolbox(mode, config.timeout_ms),
+        identity: .Configured { token: config.oidc_token.clone() },
+    }
+    let labels = StdioLabels { transport: SERVICE_LABELS.0, runtime: SERVICE_LABELS.1 }
+    provide { http.DnsLookup, dv.service_connectors.DualStack, http.Client.Reactor(client_settings(config.service_url)) } {
+        provide { HttpBackend(config.service_url, config.timeout_ms, config.max_upstream_bytes) } { serve_stdio(host, labels) }
+    }
+}
+
+priv fn run_web(config: HttpServerConfig) needs { Machine, std.sys.Env, std.sys.Process, std.sys.Signals } fails { Rejected } {
+    let listener = open_listener(config)?
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch {
+        problem => {
+            std.sys.Net.close_quiet(move listener)
+            fail reject("$problem")
+        }
+    }
+    provide { http.DnsLookup, dv.service_connectors.DualStack, http.Client.Reactor(client_settings(config.service_url)) } {
+        provide { HttpBackend(config.service_url, config.timeout_ms, config.max_upstream_bytes) } {
+            serve_http_until_signal(http_server(config), listener, watcher)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Signals.close(move watcher)
+}
+
+priv fn serve_web(mode: ToolsMode) -> u8 needs { Machine, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let config = http_config_from_env() catch {
+        problem => {
+            std.sys.Stdio.eprintln("DATAVIZ_MCP_CONFIGURATION_ERROR: ${problem.message}")
+            return 2
+        }
+    }
+    config.tools_mode = mode.clone()
+    run_web(config) catch {
+        problem => {
+            std.sys.Stdio.eprintln("DATAVIZ_MCP_RUNTIME_ERROR: ${problem.reason}")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn serve_fixture() -> u8 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let labels = StdioLabels { transport: "Fixture MCP transport error", runtime: "Fixture MCP server exited with error" }
+    provide { Backend.Unused } { serve_stdio(.Fixture, labels) }
+}
+
+priv fn supervise_web(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    dv.process_supervisor.supervise_self(args, |cause: str, _early: u64| { std.sys.Stdio.eprintln("DATAVIZ_MCP_RESTARTED: $cause") }) catch {
+        problem => {
+            std.sys.Stdio.eprintln("DATAVIZ_MCP_RUNTIME_ERROR: $problem")
+            1
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Machine, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$HELP\n"))
+        return 0
+    }
+    let .Some(options) = parse_options(args) else {
+        std.sys.Stdio.eprintln(HELP)
+        return 2
+    }
+    match options.transport {
+        .Fixture => serve_fixture(),
+        .Service => serve_configured(options.mode),
+        .Http => if dv.process_supervisor.supervisor().is_none() { supervise_web(args) } else { serve_web(options.mode) },
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals } {
+    provide { std.tasks.PoolTasks } { run(std.os.args()) }
+}

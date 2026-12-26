@@ -1,0 +1,116 @@
+namespace dv.service_query
+
+pub fn check_engine(limits: DuckDBLimits, work_dir: str) fails { dv.service_core.ServiceError } {
+    limits.validate()?
+    if is_blank_text(work_dir) { fail dv.service_core.ServiceError.bad_request("DuckDB work directory is required") }
+}
+
+priv fn close_all(move files: Vec<Files>) needs { std.sys.Fs } {
+    files.drain_with { move staged => close_files(move staged) }
+}
+
+priv fn stage_all(o: SnapshotOptions, w: Work) -> Vec<Files> needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let files = Vec.new_linear<Files>()
+    for s in w.snapshots {
+        let staging = try stage_files(o, w.tenant, s.manifest, s.manifest_sha256, true, w.end)
+        match move staging {
+            .Ok(staged) => files.push_linear(move staged),
+            .Err(problem) => {
+                close_all(move files)
+                fail problem
+            }
+        }
+    }
+    files
+}
+
+priv fn attached(move candidate: Session, files: Vec<Files>, w: Work, compiled: Compiled) -> Session needs { QueryEngine, std.sys.Fs, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let staged: Vec<Vec<str>> = []
+    let paths: Vec<str> = []
+    for i in 0..files.len() {
+        staged.push(files[i].paths.clone())
+        for path in files[i].paths { paths.push(path.clone()) }
+    }
+    if candidate.paths == paths { return candidate }
+    let session = move candidate
+    if !session.paths.is_empty() {
+        close_session(move session)
+        session = QueryEngine.open(w, compiled)?
+    }
+    let attaching = try attach_files(session.connection, w, staged, paths)
+    if attaching is .Err(problem) {
+        close_session(move session)
+        fail problem
+    }
+    session.paths = paths
+    session
+}
+
+priv fn report_slow(datasource: str, snapshots: Vec<PreparedSnapshot>, load_ns: u64, run_ns: u64) needs { std.Log } {
+    if run_ns <= SLOW_NS { return }
+    let rows = 0u64
+    for s in snapshots { rows = rows.saturating_add(s.manifest.total_rows) }
+    std.Log.warn("duckdb_statement_slow", [
+        .Str("datasource", datasource), .Uint("tables", snapshots.len()), .Uint("rows", rows),
+        .Uint("load_seconds", load_ns / SECOND), .Uint("run_seconds", run_ns / SECOND),
+    ])
+}
+
+priv fn run_attached(move candidate: Session, files: Vec<Files>, w: Work, compiled: Compiled, generation: u64, load_start: u64) -> Dataset needs { QueryEngine, std.sys.Fs, dv.duckdb.Sys, std.Log } fails { dv.service_core.ServiceError } {
+    let run_start = std.perf.now_ns()
+    if run_start >= w.end {
+        close_session(move candidate)
+        fail late()
+    }
+    let session = attached(move candidate, files, w, compiled)?
+    let outcome = try QueryEngine.run(mut session, w, compiled)
+    report_slow(w.plan.query.from_datasource, w.snapshots, run_start.saturating_sub(load_start), std.perf.now_ns().saturating_sub(run_start))
+    match move outcome {
+        .Ok(data) => {
+            let reusable = true
+            for i in 0..files.len() { reusable = reusable && is_reusable(files[i]) }
+            if reusable { QueryEngine.give(move session, generation) } else { close_session(move session) }
+            data
+        }
+        .Err(problem) => {
+            close_session(move session)
+            fail problem
+        }
+    }
+}
+
+priv fn run_staged(o: SnapshotOptions, w: Work, compiled: Compiled, generation: u64) -> Dataset needs { std.Log, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let manifests: Vec<str> = [s.manifest_sha256.clone() for s in w.snapshots]
+    let candidate = match QueryEngine.take(w.tenant, manifests) {
+        .Some(session) => session,
+        .None => QueryEngine.open(w, compiled)?,
+    }
+    let load_start = std.perf.now_ns()
+    let staging = try stage_all(o, w)
+    match move staging {
+        .Ok(files) => {
+            let outcome = try run_attached(move candidate, files, w, compiled, generation, load_start)
+            close_all(move files)
+            outcome?
+        }
+        .Err(problem) => {
+            close_session(move candidate)
+            fail problem
+        }
+    }
+}
+
+pub fn execute_work(o: SnapshotOptions, move w: Work) -> Dataset needs { std.Log, QueryEngine, ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    check_deadline(w.end)?
+    let compiled = compile_work(mut w, o.max_snapshot_bytes)?
+    let generation = QueryEngine.enter(w.tenant, w.end)?
+    defer QueryEngine.leave(w.tenant)
+    let epoch = cache_generation(o, w.tenant)?
+    let data = run_staged(o, w, compiled, generation)?
+    if cache_generation(o, w.tenant)? != epoch {
+        QueryEngine.evict_tenant(w.tenant)
+        fail changed("Snapshot cache generation changed.")
+    }
+    check_deadline(w.end)?
+    data
+}

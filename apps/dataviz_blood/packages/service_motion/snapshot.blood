@@ -1,0 +1,297 @@
+namespace dv.service_motion
+
+pub const SNAPSHOT_SCHEMA_VERSION: str = "1.0.0"
+pub const MAX_ROWS: u64 = 10000
+
+priv const SNAPSHOT_FIELDS: [str; 18] = [
+    "schema_version",
+    "snapshot_id",
+    "tenant_id",
+    "project_id",
+    "query_hash",
+    "version_ref",
+    "created_at",
+    "expires_at",
+    "source_refs",
+    "policy_ref",
+    "columns",
+    "rows",
+    "evidence",
+    "freshness",
+    "source_checked_at",
+    "source_valid_until",
+    "lineage_refs",
+    "policy_decisions",
+]
+priv const EVIDENCE_FIELDS: [str; 5] = ["evidence_id", "source_ref", "observed_at", "content_hash", "query_ref"]
+
+@derive(Eq)
+pub enum Scalar {
+    Null
+    Bool { value: bool }
+    Int { digits: str }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+@derive(Eq)
+pub struct Cell {
+    pub column: str
+    pub value: Scalar
+}
+
+@derive(Eq)
+pub struct AnalysisEvidence {
+    pub evidence_id: str
+    pub source_ref: str
+    pub observed_at: Timestamp
+    pub content_hash: str
+    pub query_ref: Option<str>
+}
+
+@derive(Copy, Eq)
+pub enum Freshness {
+    Fresh
+    Stale
+    Unknown
+}
+
+pub fn Freshness.as_str(freshness: Freshness) -> str {
+    match freshness {
+        .Fresh => "fresh",
+        .Stale => "stale",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(Eq)
+pub struct AnalysisSnapshot {
+    pub snapshot_id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub query_hash: str
+    pub version_ref: str
+    pub created_at: Timestamp
+    pub expires_at: Timestamp
+    pub source_refs: Vec<str>
+    pub policy_ref: str
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<Cell>>
+    pub evidence: Vec<AnalysisEvidence>
+    pub freshness: Freshness
+    pub source_checked_at: Option<Timestamp>
+    pub source_valid_until: Option<Timestamp>
+    pub lineage_refs: Vec<str>
+    pub policy_decisions: Vec<str>
+}
+
+priv fn scalar_from(value: std.json.Value) -> Scalar fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => Scalar.Null,
+        .Bool { value: flag } => Scalar.Bool { value: flag },
+        .Str { value: text } => Scalar.Text { value: text.clone() },
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) {
+                let .Some(float) = finite(parse_decimal(number.text)) else { fail invalid("Input should be a finite number") }
+                return Scalar.Float { value: float }
+            }
+            Scalar.Int { digits: if number.text == "-0" { "0" } else { number.text.clone() } }
+        }
+        .List { .. } | .Object { .. } => fail invalid("Input should be a valid scalar"),
+    }
+}
+
+pub fn Scalar.as_f64(scalar: Scalar) -> Option<f64> {
+    match scalar {
+        .Int { digits } => parse_decimal(digits),
+        .Float { value } => .Some(value),
+        .Null | .Bool { .. } | .Text { .. } => .None,
+    }
+}
+
+priv fn scalar_json(scalar: Scalar) -> std.json.Value {
+    match scalar {
+        .Null => .Null,
+        .Bool { value } => bool_json(value),
+        .Int { digits } => token_json(digits),
+        .Float { value } => float_json(value),
+        .Text { value } => text_json(value),
+    }
+}
+
+priv fn row_from(value: std.json.Value) -> Vec<Cell> fails { dv.service_core.ServiceError } {
+    let .Object { keys, values } = value else { fail invalid("Input should be a valid mapping") }
+    let out: Vec<Cell> = []
+    for i in 0..keys.len() { out.push(Cell { column: keys.get(i).clone(), value: scalar_from(values.get(i))? }) }
+    out
+}
+
+priv fn rows_from(value: std.json.Value) -> Vec<Vec<Cell>> fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view("rows") else { return [] }
+    let .List { items } = found else { fail invalid("Input should be a valid array") }
+    if items.len() > MAX_ROWS { fail invalid("rows should have at most $MAX_ROWS items") }
+    let out: Vec<Vec<Cell>> = []
+    for i in 0..items.len() { out.push(row_from(items.get(i))?) }
+    out
+}
+
+pub fn AnalysisEvidence.from_value(value: std.json.Value) -> AnalysisEvidence fails { dv.service_core.ServiceError } {
+    check_fields(value, EVIDENCE_FIELDS)?
+    let evidence_id = reference(required(value, "evidence_id")?)?
+    let source_ref = reference(required(value, "source_ref")?)?
+    let observed_at = Timestamp.from_value(required(value, "observed_at")?)?
+    let content_hash = sha256_field(required(value, "content_hash")?)?
+    let query_ref: Option<str> = if present(value, "query_ref") is .Some(found) { .Some(reference(found)?) } else { .None }
+    AnalysisEvidence { evidence_id, source_ref, observed_at, content_hash, query_ref }
+}
+
+priv fn evidence_from(value: std.json.Value) -> Vec<AnalysisEvidence> fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail invalid("Input should be a valid array") }
+    let out: Vec<AnalysisEvidence> = []
+    for i in 0..items.len() { out.push(AnalysisEvidence.from_value(items.get(i))?) }
+    out
+}
+
+priv fn freshness_from(value: std.json.Value) -> Freshness fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view("freshness") else { return Freshness.Unknown }
+    if found is .Str { value: text } {
+        if text == "fresh" { return Freshness.Fresh }
+        if text == "stale" { return Freshness.Stale }
+        if text == "unknown" { return Freshness.Unknown }
+    }
+    fail invalid("Input should be 'fresh', 'stale' or 'unknown'")
+}
+
+priv fn optional_timestamp(value: std.json.Value, key: str) -> Option<Timestamp> fails { dv.service_core.ServiceError } {
+    let .Some(found) = present(value, key) else { return .None }
+    .Some(Timestamp.from_value(found)?)
+}
+
+priv fn check_version(value: std.json.Value, version: str) fails { dv.service_core.ServiceError } {
+    if value.get_view("schema_version") is .Some(found) && as_text(found)? != version {
+        fail invalid("Input should be '$version'")
+    }
+}
+
+priv fn has_duplicates(items: Vec<str>) -> bool {
+    let seen = std.BTreeMap.new<str, ()>()
+    for item in items {
+        if seen.contains(item) { return true }
+        seen.insert(item.clone(), ())
+    }
+    false
+}
+
+priv fn check_freshness_window(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    if snapshot.source_checked_at.is_some() != snapshot.source_valid_until.is_some() {
+        fail invalid("La frescura requiere comprobación y vigencia juntas")
+    }
+    let .Some(checked) = snapshot.source_checked_at else { return }
+    let .Some(valid_until) = snapshot.source_valid_until else { return }
+    if snapshot.created_at.is_before(checked) || !checked.is_before(valid_until) {
+        fail invalid("Atestación de frescura inválida")
+    }
+}
+
+priv fn check_row_columns(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    let known = std.BTreeMap.new<str, ()>()
+    for column in snapshot.columns { known.insert(column.clone(), ()) }
+    for row in snapshot.rows {
+        let coherent = row.len() == snapshot.columns.len()
+        for cell in row {
+            if !known.contains(cell.column) { coherent = false }
+        }
+        if !coherent { fail invalid("cada fila debe conservar las columnas del snapshot") }
+    }
+}
+
+priv fn check_evidence(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    for item in snapshot.evidence {
+        if !snapshot.source_refs.contains(item.source_ref) {
+            fail invalid("evidence debe referenciar una fuente declarada")
+        }
+        if snapshot.created_at.is_before(item.observed_at) {
+            fail invalid("evidence no puede observar datos futuros")
+        }
+    }
+}
+
+pub fn AnalysisSnapshot.from_value(value: std.json.Value) -> AnalysisSnapshot fails { dv.service_core.ServiceError } {
+    check_fields(value, SNAPSHOT_FIELDS)?
+    check_version(value, SNAPSHOT_SCHEMA_VERSION)?
+    let columns = optional_strings(value, "columns")?
+    if has_duplicates(columns) { fail invalid("columns contiene duplicados") }
+    let rows = rows_from(value)?
+    let evidence = required(value, "evidence")?
+    if evidence.is_array() && evidence.len() == 0 { fail invalid("Array should have at least 1 items") }
+    let snapshot = AnalysisSnapshot {
+        freshness: freshness_from(value)?,
+        snapshot_id: reference(required(value, "snapshot_id")?)?,
+        tenant_id: reference(required(value, "tenant_id")?)?,
+        project_id: reference(required(value, "project_id")?)?,
+        query_hash: sha256_field(required(value, "query_hash")?)?,
+        version_ref: reference(required(value, "version_ref")?)?,
+        created_at: Timestamp.from_value(required(value, "created_at")?)?,
+        expires_at: Timestamp.from_value(required(value, "expires_at")?)?,
+        source_refs: string_array(required(value, "source_refs")?, 1)?,
+        policy_ref: reference(required(value, "policy_ref")?)?,
+        columns,
+        rows,
+        evidence: evidence_from(evidence)?,
+        source_checked_at: optional_timestamp(value, "source_checked_at")?,
+        source_valid_until: optional_timestamp(value, "source_valid_until")?,
+        lineage_refs: optional_strings(value, "lineage_refs")?,
+        policy_decisions: optional_strings(value, "policy_decisions")?,
+    }
+    check_freshness_window(snapshot)?
+    if !snapshot.created_at.is_before(snapshot.expires_at) { fail invalid("expires_at debe ser posterior a created_at") }
+    check_row_columns(snapshot)?
+    check_evidence(snapshot)?
+    snapshot
+}
+
+priv fn stamp_json(value: Option<Timestamp>) -> std.json.Value {
+    if value is .Some(stamp) { text_json(stamp.to_text()) } else { .Null }
+}
+
+priv fn evidence_json(item: AnalysisEvidence) -> std.json.Value {
+    let out = std.json.object()
+    out.push("evidence_id", text_json(item.evidence_id))
+    out.push("source_ref", text_json(item.source_ref))
+    out.push("observed_at", text_json(item.observed_at.to_text()))
+    out.push("content_hash", text_json(item.content_hash))
+    let query_ref: std.json.Value = if item.query_ref is .Some(query) { text_json(query) } else { .Null }
+    out.push("query_ref", query_ref)
+    out.finish()
+}
+
+priv fn row_json(row: Vec<Cell>) -> std.json.Value {
+    let out = std.json.object()
+    for cell in row { out.push(cell.column, scalar_json(cell.value)) }
+    out.finish()
+}
+
+pub fn AnalysisSnapshot.to_value(snapshot: AnalysisSnapshot) -> std.json.Value {
+    let out = std.json.object()
+    out.push("schema_version", text_json(SNAPSHOT_SCHEMA_VERSION))
+    out.push("snapshot_id", text_json(snapshot.snapshot_id))
+    out.push("tenant_id", text_json(snapshot.tenant_id))
+    out.push("project_id", text_json(snapshot.project_id))
+    out.push("query_hash", text_json(snapshot.query_hash))
+    out.push("version_ref", text_json(snapshot.version_ref))
+    out.push("created_at", text_json(snapshot.created_at.to_text()))
+    out.push("expires_at", text_json(snapshot.expires_at.to_text()))
+    out.push("source_refs", texts_json(snapshot.source_refs))
+    out.push("policy_ref", text_json(snapshot.policy_ref))
+    out.push("columns", texts_json(snapshot.columns))
+    out.push("rows", values_json([row_json(row) for row in snapshot.rows]))
+    out.push("evidence", values_json([evidence_json(item) for item in snapshot.evidence]))
+    out.push("freshness", text_json(snapshot.freshness.as_str()))
+    out.push("source_checked_at", stamp_json(snapshot.source_checked_at))
+    out.push("source_valid_until", stamp_json(snapshot.source_valid_until))
+    out.push("lineage_refs", texts_json(snapshot.lineage_refs))
+    out.push("policy_decisions", texts_json(snapshot.policy_decisions))
+    out.finish()
+}
+
+pub fn AnalysisSnapshot.to_json(snapshot: AnalysisSnapshot) -> str { render(snapshot.to_value(), PYDANTIC) }

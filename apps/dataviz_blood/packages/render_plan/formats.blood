@@ -1,0 +1,111 @@
+namespace dv.render_plan
+
+priv fn shares_format(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "column" | "combo" | "donut" | "line" | "lollipop" | "matrix" | "percent_stacked_bar" => true,
+        "percent_stacked_column" | "pie" | "ribbon" | "scatter" | "percent_stacked_area" | "multi_row_card" | "shape" | "circle_view" | "density" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon"
+        | "stacked_area" | "stacked_bar" | "stacked_column" => true,
+        "table" | "treemap" | "waterfall" | "map" | "gauge" | "funnel" => true,
+        _ => false,
+    }
+}
+
+priv fn is_count(aggregation: str) -> bool { aggregation == "count" || aggregation == "count_distinct" }
+
+priv fn is_quantity(aggregation: str, is_metric: bool) -> bool {
+    is_aggregate(aggregation) || (aggregation.is_empty() && is_metric)
+}
+
+priv fn binding_format(binding: std.json.Value, metric_format: Option<str>) -> str {
+    let format = text(binding, "format_string")
+    if !format.is_empty() || !text(binding, "aggregation").is_empty() { return format.to_owned() }
+    if metric_format is .Some(own) { own.clone() } else { "" }
+}
+
+priv fn metric_format(lookup: ModelLookup, name: str) -> Option<str> {
+    if lookup.metrics.get_view(name) is .Some(metric) { .Some(metric.format_string.clone()) } else { .None }
+}
+
+priv fn first_format(lookup: ModelLookup, visual: std.json.Value, roles: Vec<str>) -> Option<str> {
+    for role in roles {
+        for binding in array(visual, "bindings") {
+            if text(binding, "role") == role {
+                let format = binding_format(binding, metric_format(lookup, text(binding, "field_name")))
+                if !format.is_empty() { return .Some(format) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn visual_format(lookup: ModelLookup, visual: std.json.Value, kind: str) -> Option<str> {
+    if kind == "key_influencers" {
+        for binding in array(visual, "bindings") {
+            if text(binding, "role") == "value" {
+                let format = binding_format(binding, metric_format(lookup, text(binding, "field_name")))
+                return if format.is_empty() { .None } else { .Some(format) }
+            }
+        }
+        return .None
+    }
+    if kind == "card" || kind == "kpi" || kind == "decomposition_tree" {
+        return first_format(lookup, visual, ["value", "y_axis", "label"])
+    }
+    if !shares_format(kind) { return .None }
+    let formats = std.BTreeMap.new<str, ()>()
+    let quantities = std.BTreeMap.new<(str, str), ()>()
+    let formatted = std.BTreeMap.new<(str, str), ()>()
+    for binding in array(visual, "bindings") {
+        let name = text(binding, "field_name").to_owned()
+        let aggregation = text(binding, "aggregation").to_owned()
+        if is_quantity(aggregation, lookup.metrics.contains(name)) {
+            quantities.insert((name.clone(), aggregation.clone()), ())
+            let format = binding_format(binding, metric_format(lookup, name))
+            if !is_count(aggregation) && !format.is_empty() {
+                formats.insert(move format, ())
+                formatted.insert((name, aggregation), ())
+            }
+        }
+    }
+    if formats.len() != 1 || quantities.len() != formatted.len() { return .None }
+    .Some(formats.keys_cloned()[0].clone())
+}
+
+pub fn role_formats(visual: std.json.Value, format_of: str -> Option<str>) -> std.json.Value {
+    let aliases = std.BTreeMap.new<str, str>()
+    let quantities = std.BTreeMap.new<(str, str), ()>()
+    let positions = std.BTreeMap.new<str, u64>()
+    let formats: Vec<(str, str)> = []
+    for binding in array(visual, "bindings") {
+        let name = text(binding, "field_name").to_owned()
+        let aggregation = text(binding, "aggregation").to_owned()
+        if !aliases.contains(name) { aliases.insert(name.clone(), aggregation.clone()) }
+        let first = aliases.get_cloned(name) ?? ""
+        let own = format_of(name)
+        let is_metric = own.is_some()
+        if is_quantity(aggregation, is_metric) {
+            quantities.insert((name.clone(), aggregation.clone()), ())
+            let format = binding_format(binding, own)
+            if !is_count(aggregation) && !format.is_empty() {
+                let target = if first != aggregation {
+                    "field:${name}__${if aggregation.is_empty() { "value" } else { aggregation.clone() }}"
+                } else if is_metric {
+                    "measure:$name"
+                } else {
+                    "field:$name"
+                }
+                if positions.get_cloned(target) is .Some(position) {
+                    formats[position] = (target.clone(), format.clone())
+                } else {
+                    positions.insert(target.clone(), formats.len())
+                    formats.push((target, format))
+                }
+            }
+        }
+    }
+    let out = members()
+    if quantities.len() >= 2 {
+        for entry in formats { put_text(mut out, entry.0, entry.1) }
+    }
+    finish(move out)
+}

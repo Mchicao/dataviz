@@ -1,0 +1,222 @@
+namespace dv.powerbi_compiler
+
+@derive(Copy)
+priv struct FieldMatch {
+    count: u64
+    entity: u64
+    field: u64
+}
+
+priv struct Lookup {
+    metrics: std.BTreeMap<str, u64>
+    parameters: std.BTreeMap<str, ()>
+    by_name: std.BTreeMap<str, FieldMatch>
+    calculated: std.BTreeMap<(str, str), u64>
+}
+
+@derive(Eq)
+priv struct Resolved {
+    kind: str
+    name: str
+    entity: str
+    function: str
+}
+
+priv struct Item {
+    kind: str
+    name: str
+    entity: str
+    arena: Option<u64>
+}
+
+priv struct Visit {
+    item: Item
+    seen: Option<u64>
+    context: str
+}
+
+priv struct Seen {
+    kind: str
+    entity: str
+    name: str
+    parent: Option<u64>
+}
+
+priv fn measure_reference(name: str) -> Resolved { Resolved { kind: "measure_ref", name: name.clone(), entity: "", function: "" } }
+
+priv fn field_reference(entity: str, name: str) -> Resolved { Resolved { kind: "field_ref", name: name.clone(), entity: entity.clone(), function: "" } }
+
+priv fn aggregate_of(field: Resolved, function: str) -> Resolved {
+    Resolved { kind: "field_ref", name: field.name.clone(), entity: field.entity.clone(), function: function.clone() }
+}
+
+priv fn expression_json(kind: str, name: str, entity: str, move children: Vec<std.json.Value>) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "kind", kind)
+    put(mut out, "value", .Null)
+    put_text(mut out, "data_type", "unknown")
+    put_text(mut out, "name", name)
+    put_text(mut out, "entity", entity)
+    put_text(mut out, "op", "")
+    put(mut out, "distinct", bool_json(false))
+    put(mut out, "children", list_json(move children))
+    finish(move out)
+}
+
+priv fn resolved_json(resolved: Resolved) -> std.json.Value {
+    let plain = expression_json(resolved.kind, resolved.name, resolved.entity, [])
+    if resolved.function.is_empty() { plain } else { expression_json("agg", resolved.function, "", [plain]) }
+}
+
+priv fn is_plain_field(resolved: Resolved) -> bool { resolved.kind == "field_ref" && resolved.function.is_empty() }
+
+priv fn note_match(mut by_name: std.BTreeMap<str, FieldMatch>, name: str, entity: u64, field: u64) {
+    let known = by_name.get_cloned(name) ?? FieldMatch { count: 0, entity, field }
+    by_name.insert(name.clone(), FieldMatch { count: known.count + 1, entity: known.entity, field: known.field })
+}
+
+priv fn build_lookup(model: Model) -> Lookup {
+    let metrics = std.BTreeMap.new<str, u64>()
+    let parameters = std.BTreeMap.new<str, ()>()
+    let by_name = std.BTreeMap.new<str, FieldMatch>()
+    let calculated = std.BTreeMap.new<(str, str), u64>()
+    for name in model.parameters { parameters.insert(name.clone(), ()) }
+    for i in 0..model.metrics.len() { metrics.insert(model.metrics[i].name.clone(), i) }
+    for e in 0..model.entities.len() {
+        let owner = model.entities[e].name.clone()
+        for f in 0..model.entities[e].fields.len() {
+            let name = model.entities[e].fields[f].name.clone()
+            note_match(mut by_name, name, e, f)
+            note_match(mut by_name, "$owner.$name", e, f)
+            if model.entities[e].fields[f].expr is .Some(expr) { calculated.insert((owner.clone(), name), expr) }
+        }
+    }
+    Lookup { metrics, parameters, by_name, calculated }
+}
+
+priv fn entity_field(request: Request, lookup: Lookup, name: str) -> (str, str) fails { Fail } {
+    let found = lookup.by_name.get_cloned(name) ?? FieldMatch { count: 0, entity: 0, field: 0 }
+    if found.count != 1 { fail value_error("field ${repr(request.tables, name)} is missing or ambiguous") }
+    let field = request.model.entities[found.entity].fields[found.field].name.clone()
+    (request.model.entities[found.entity].name.clone(), field)
+}
+
+priv fn arena_item(model: Model, index: u64) -> Item {
+    Item {
+        kind: model.arena[index].kind.clone(),
+        name: model.arena[index].name.clone(),
+        entity: model.arena[index].entity.clone(),
+        arena: .Some(index),
+    }
+}
+
+priv fn push_children(model: Model, mut stack: Vec<Visit>, visit: Visit) {
+    let .Some(index) = visit.item.arena else { return }
+    let i = model.arena[index].kids.len()
+    while i > 0 {
+        i -= 1
+        stack.push(Visit { item: arena_item(model, model.arena[index].kids[i]), seen: visit.seen, context: visit.context.clone() })
+    }
+}
+
+priv fn seen_contains(links: Vec<Seen>, from: Option<u64>, kind: str, entity: str, name: str) -> bool {
+    let next = from
+    while next is .Some(index) {
+        if links[index].kind == kind && links[index].entity == entity && links[index].name == name { return true }
+        next = links[index].parent
+    }
+    false
+}
+
+priv fn link_seen(mut links: Vec<Seen>, parent: Option<u64>, kind: str, entity: str, name: str) -> Option<u64> {
+    links.push(Seen { kind: kind.clone(), entity: entity.clone(), name: name.clone(), parent })
+    .Some(links.len() - 1)
+}
+
+priv fn dotted(entity: str, name: str) -> str { if entity.is_empty() { name.clone() } else { "$entity.$name" } }
+
+priv fn dependencies(request: Request, lookup: Lookup, root: Item, mut sources: std.BTreeMap<str, ()>, mut work: Work) fails { Fail } {
+    let links: Vec<Seen> = []
+    let stack: Vec<Visit> = [Visit { item: root.clone(), seen: .None, context: "" }]
+    while (try stack.pop()).ok() is .Some(visit) {
+        tick(mut work)?
+        let kind = visit.item.kind.clone()
+        let name = visit.item.name.clone()
+        let entity = visit.item.entity.clone()
+        if kind == "modify" && name == "selected_value" { continue }
+        if kind == "agg" && !entity.is_empty() { sources.insert(entity.clone(), ()) }
+        push_children(request.model, mut stack, visit)
+        if kind == "opaque" { fail value_error("opaque expression cannot be executed") }
+        if kind == "measure_ref" {
+            let .Some(index) = lookup.metrics.get_cloned(name) else { fail value_error("metric ${repr(request.tables, name)} is missing") }
+            if seen_contains(links, visit.seen, "measure", "", name) { fail value_error("cyclic metric dependency") }
+            let nested = link_seen(mut links, visit.seen, "measure", "", name)
+            let owner = request.model.metrics[index].entity.clone()
+            stack.push(Visit { item: arena_item(request.model, request.model.metrics[index].expr), seen: nested, context: owner })
+        } else if kind == "field_ref" {
+            let target = entity_field(request, lookup, dotted(if entity.is_empty() { visit.context.clone() } else { entity }, name))?
+            sources.insert(target.0.clone(), ())
+            if seen_contains(links, visit.seen, "field", target.0, target.1) { fail value_error("cyclic calculated field dependency") }
+            if lookup.calculated.get_cloned(target) is .Some(expr) {
+                let nested = link_seen(mut links, visit.seen, "field", target.0, target.1)
+                stack.push(Visit { item: arena_item(request.model, expr), seen: nested, context: target.0.clone() })
+            }
+        }
+    }
+}
+
+priv fn aggregated(request: Request, lookup: Lookup, root: Item, mut work: Work) -> bool fails { Fail } {
+    let links: Vec<Seen> = []
+    let stack: Vec<Visit> = [Visit { item: root.clone(), seen: .None, context: "" }]
+    while (try stack.pop()).ok() is .Some(visit) {
+        tick(mut work)?
+        let kind = visit.item.kind.clone()
+        let name = visit.item.name.clone()
+        if kind == "agg" || (kind == "modify" && (name == "in_scope" || name == "selected_value")) { return true }
+        push_children(request.model, mut stack, visit)
+        let identity = ""
+        let nested: Option<u64> = .None
+        if kind == "measure_ref" {
+            let .Some(index) = lookup.metrics.get_cloned(name) else { fail rejected("missing_metric_during_aggregate_scan") }
+            identity = "measure:$name"
+            nested = .Some(request.model.metrics[index].expr)
+        } else if kind == "field_ref" {
+            let target = entity_field(request, lookup, dotted(visit.item.entity, name))?
+            identity = "field:${target.0}.${target.1}"
+            nested = lookup.calculated.get_cloned(target)
+        }
+        if nested is .Some(expr) {
+            if !seen_contains(links, visit.seen, "text", "", identity) {
+                let link = link_seen(mut links, visit.seen, "text", "", identity)
+                stack.push(Visit { item: arena_item(request.model, expr), seen: link, context: "" })
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve(request: Request, lookup: Lookup, name: str, mut sources: std.BTreeMap<str, ()>, mut work: Work) -> Resolved fails { Fail } {
+    if lookup.metrics.contains(name) {
+        dependencies(request, lookup, Item { kind: "measure_ref", name: name.clone(), entity: "", arena: .None }, mut sources, mut work)?
+        return measure_reference(name)
+    }
+    if lookup.parameters.contains(name) { return Resolved { kind: "parameter_ref", name: name.clone(), entity: "", function: "" } }
+    resolve_field(request, lookup, name, mut sources, mut work)?
+}
+
+priv fn resolve_field(request: Request, lookup: Lookup, name: str, mut sources: std.BTreeMap<str, ()>, mut work: Work) -> Resolved fails { Fail } {
+    let target = entity_field(request, lookup, name)?
+    dependencies(request, lookup, Item { kind: "field_ref", name: target.1.clone(), entity: target.0.clone(), arena: .None }, mut sources, mut work)?
+    field_reference(target.0, target.1)
+}
+
+priv fn is_aggregated(request: Request, lookup: Lookup, resolved: Resolved, mut work: Work) -> bool fails { Fail } {
+    if !resolved.function.is_empty() { return true }
+    if resolved.kind == "parameter_ref" { return false }
+    aggregated(request, lookup, Item { kind: resolved.kind.clone(), name: resolved.name.clone(), entity: resolved.entity.clone(), arena: .None }, mut work)?
+}
+
+priv fn metric_owned_by(request: Request, lookup: Lookup, name: str, owner: str) -> bool {
+    let .Some(index) = lookup.metrics.get_cloned(name) else { return false }
+    request.model.metrics[index].entity == owner
+}

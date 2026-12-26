@@ -1,0 +1,401 @@
+namespace dv.store_authoring
+
+@derive(sql.Row)
+priv struct SideRow {
+    id: str
+    checksum: str
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+    dataset_binding_sha256: Option<str>
+    has_legacy_data: bool
+}
+
+@derive(sql.Row)
+priv struct BoundSourceRow {
+    datasource: str
+    manifest_sha256: str
+    dataset_name: str
+    manifest: Option<str>
+    logical_content_sha256: Option<str>
+    total_rows: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct OpenRequestRow {
+    id: str
+    tenant_id: str
+    organization_id: str
+    project_id: str
+    target_version: i64
+    expected_published_version: Option<i64>
+    kind: PublicationKind
+    target_checksum: str
+    diff_sha256: str
+    requested_by: str
+    requested_at: dv.service_core.Moment
+    approval_id: Option<str>
+}
+
+pub struct OpenPublicationRequest {
+    pub candidate: PublicationCandidate
+    pub approval_id: Option<str>
+}
+
+priv struct ReviewedSide {
+    side: PublicationSide
+    checksum: str
+}
+
+priv struct PublicationReview {
+    checksum: str
+    diff: std.json.Value
+}
+
+priv fn publication_version_side(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    project_id: str,
+    version_number: i64,
+    label: str,
+) -> ReviewedSide needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<SideRow>(
+        "SELECT id, checksum, semantic_model, presentation_ir, interaction_ir, dataset_binding_sha256, COALESCE(datasets NOT IN ('{}'::jsonb, 'null'::jsonb), false) AS has_legacy_data FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND version_number=$$3::bigint FOR SHARE",
+        [sql.text(tenant_id), sql.text(project_id), sql.int(version_number)],
+    )?
+    let .Some(row) = found else { fail dv.store_platform.publication_conflict("Authoritative $label version does not exist.") }
+    let snapshot = ir_snapshot(stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?)?
+    if row.checksum != snapshot.checksum {
+        fail dv.store_platform.publication_conflict("The durable $label checksum does not match its canonical three-IR content.")
+    }
+    let bindings = tx.all<BoundSourceRow>(
+        "SELECT b.datasource, b.manifest_sha256, b.dataset_name, s.manifest, s.logical_content_sha256, s.total_rows FROM version_dataset_bindings b LEFT JOIN dataset_snapshots s ON s.tenant_id=b.tenant_id AND s.manifest_sha256=b.manifest_sha256 WHERE b.tenant_id=$$1 AND b.version_id=$$2 ORDER BY b.datasource COLLATE \"C\"",
+        [sql.text(tenant_id), sql.text(row.id)],
+    )?
+    let sources: Vec<BoundSource> = []
+    for binding in bindings {
+        sources.push(BoundSource {
+            datasource: binding.datasource.clone(),
+            manifest_sha256: binding.manifest_sha256.clone(),
+            dataset_name: binding.dataset_name.clone(),
+            manifest: json_column(binding.manifest)?,
+            logical_content_sha256: binding.logical_content_sha256.clone(),
+            total_rows: binding.total_rows,
+        })
+    }
+    let data = publication_data_evidence(tenant_id, row.dataset_binding_sha256, row.has_legacy_data, sources)?
+    ReviewedSide { side: PublicationSide { version: version_number, ir: snapshot.payload, data }, checksum: snapshot.checksum }
+}
+
+priv fn publication_review(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    project_id: str,
+    target_version: i64,
+    base_version: Option<i64>,
+) -> PublicationReview needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let target = publication_version_side(tx, tenant_id, project_id, target_version, "target")?
+    let base: Option<PublicationSide> = .None
+    if base_version is .Some(number) { base = .Some(publication_version_side(tx, tenant_id, project_id, number, "base")?.side) }
+    PublicationReview { checksum: target.checksum, diff: publication_version_diff_payload(base, target.side) }
+}
+
+priv fn candidate_in(tx: dv.store.Tenant, tenant_id: str, candidate_id: str) -> Option<PublicationCandidate> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<PublicationCandidate>(
+        "SELECT * FROM publication_candidates WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(tenant_id), sql.text(candidate_id)],
+    )?
+}
+
+priv fn approval_in(tx: dv.store.Tenant, tenant_id: str, approval_id: str) -> Option<ApprovalRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.first<ApprovalRecord>(
+        "SELECT * FROM publication_approvals WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(tenant_id), sql.text(approval_id)],
+    )?
+}
+
+priv fn validate_approval(approval: ApprovalRecord, candidate: PublicationCandidate) fails { dv.service_core.ServiceError } {
+    if approval.candidate_id != candidate.id {
+        fail dv.store_platform.publication_approval("Approval belongs to a different publication candidate.")
+    }
+    if approval.target_checksum != candidate.target_checksum
+        || approval.diff_sha256 != candidate.diff_sha256
+        || approval.target_version != candidate.target_version
+        || approval.kind != candidate.kind {
+        fail dv.store_platform.publication_approval("Approval immutable identity does not match the publication candidate.")
+    }
+}
+
+priv fn activation_replay(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    candidate_id: str,
+    approval_id: str,
+    published_by: str,
+) -> Option<PublicationRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<PublicationRecord>(
+        "SELECT * FROM publication_records WHERE tenant_id=$$1 AND approval_id=$$2",
+        [sql.text(tenant_id), sql.text(approval_id)],
+    )?
+    if found is .Some(record) && (record.candidate_id != candidate_id || record.published_by != published_by) {
+        fail conflict("Publication approval was already consumed by a different activation.")
+    }
+    found
+}
+
+priv fn validate_reviewed_content(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    candidate: PublicationCandidate,
+    current: Option<i64>,
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let review = publication_review(tx, tenant_id, candidate.project_id, candidate.target_version, current)?
+    if candidate.target_checksum != review.checksum {
+        fail dv.store_platform.publication_conflict("The authoritative target version changed after the candidate was reviewed.")
+    }
+    if publication_diff_sha256(review.diff)? != candidate.diff_sha256 {
+        fail dv.store_platform.publication_conflict(
+            "The authoritative reviewed diff (three-IR or data evidence) changed after candidate creation; recreate the publication candidate.",
+        )
+    }
+    if candidate.kind == .Rollback {
+        let published = tx.scalar<str>(
+            "SELECT id FROM publication_records WHERE tenant_id=$$1 AND project_id=$$2 AND target_version=$$3::bigint LIMIT 1",
+            [sql.text(tenant_id), sql.text(candidate.project_id), sql.int(candidate.target_version)],
+        )?
+        if published.is_none() {
+            fail dv.store_platform.publication_conflict("Rollback target was never published by this authority.")
+        }
+    }
+}
+
+priv fn insert_record(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    candidate: PublicationCandidate,
+    approval: ApprovalRecord,
+    current: Option<i64>,
+    published_by: str,
+) -> PublicationRecord needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.text(std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("secure randomness is unavailable") })
+    let inserted = try {
+        provide { sql.InTx(tx.id()) } {
+            sql.query_opt<PublicationRecord>(
+                "INSERT INTO publication_records(id, candidate_id, approval_id, tenant_id, organization_id, project_id, previous_version, target_version, kind, target_checksum, diff_sha256, approved_by, approved_at, published_by, published_at) VALUES ($$1,$$2,$$3,$$4,$$5,$$6,$$7::bigint,$$8::bigint,$$9,$$10,$$11,$$12,$$13,$$14,now()) RETURNING *",
+                [
+                    sql.text(id), sql.text(candidate.id), sql.text(approval.id), sql.text(tenant_id),
+                    sql.text(candidate.organization_id), sql.text(candidate.project_id), optional_int(current),
+                    sql.int(candidate.target_version), sql.text(candidate.kind.text()), sql.text(candidate.target_checksum),
+                    sql.text(candidate.diff_sha256), sql.text(approval.approved_by),
+                    dv.store_platform.moment_param(approval.approved_at.at), sql.text(published_by),
+                ],
+            )?
+        }
+    } catch {
+        problem => {
+            if problem is .UniqueViolation { fail conflict("Publication approval has already been consumed.") }
+            fail dv.store.failed(problem)
+        }
+    }
+    inserted ?? fail dv.service_core.ServiceError.internal("an inserted publication record was not returned")
+}
+
+priv fn move_pointer(tx: dv.store.Tenant, record: PublicationRecord, current: Option<i64>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let moved = tx.exec(
+        "UPDATE projects SET published_version=$$1::bigint, published_record_id=$$2 WHERE tenant_id=$$3 AND id=$$4 AND published_version IS NOT DISTINCT FROM $$5::bigint",
+        [sql.int(record.target_version), sql.text(record.id), sql.text(record.tenant_id), sql.text(record.project_id), optional_int(current)],
+    )?
+    if moved != 1 { fail dv.store_platform.publication_conflict("Project publication pointer changed during activation.") }
+}
+
+priv fn existing_approval(tx: dv.store.Tenant, approval: ApprovalRecord) -> ApprovalRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let existing = tx.first<ApprovalRecord>(
+        "SELECT a.* FROM publication_approvals a WHERE a.tenant_id=$$1 AND a.candidate_id=$$2",
+        [sql.text(approval.tenant_id), sql.text(approval.candidate_id)],
+    )?
+    if existing is .Some(found) { return found.clone() }
+    let requester = tx.scalar<str>(
+        "SELECT requested_by FROM publication_candidates WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(approval.tenant_id), sql.text(approval.candidate_id)],
+    )?
+    let .Some(requested_by) = requester else { fail dv.service_core.ServiceError.not_found("publication_candidate", approval.candidate_id) }
+    if requested_by == approval.approved_by {
+        fail dv.store_platform.publication_approval("The publication requester cannot approve the same candidate.")
+    }
+    fail conflict("Publication approval identity conflicts with an existing approval.")
+}
+
+pub fn resolve_publication_snapshot(
+    tenant_id: str,
+    organization_id: str,
+    project_id: Option<str>,
+    target_version: i64,
+    base_version: Option<i64>,
+) -> PublicationSnapshot needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project = project_id.clone() ?? ""
+    if project.is_empty() { fail dv.service_core.ServiceError.bad_request("publication resource must identify a project") }
+    let review = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> PublicationReview {
+        publication_review(tx, tenant_id, project, target_version, base_version)?
+    })?
+    validated_snapshot(PublicationSnapshot {
+        tenant_id: tenant_id.clone(),
+        organization_id: organization_id.clone(),
+        project_id: project,
+        target_version,
+        checksum: review.checksum,
+        diff_payload: review.diff,
+    })?
+}
+
+pub fn save_publication_candidate(candidate: PublicationCandidate) -> PublicationCandidate needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let checked = candidate.validated()?
+    dv.store.tenant(checked.tenant_id, |mut tx: dv.store.Tenant| -> PublicationCandidate { save_candidate_in(tx, checked)? })?
+}
+
+priv fn save_candidate_in(tx: dv.store.Tenant, candidate: PublicationCandidate) -> PublicationCandidate needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let inserted = try {
+        provide { sql.InTx(tx.id()) } {
+            sql.query_opt<PublicationCandidate>(
+                "INSERT INTO publication_candidates(id, tenant_id, organization_id, project_id, target_version, expected_published_version, kind, target_checksum, diff_sha256, requested_by, requested_at) VALUES ($$1,$$2,$$3,$$4,$$5::bigint,$$6::bigint,$$7,$$8,$$9,$$10,$$11) ON CONFLICT (tenant_id,id) DO NOTHING RETURNING *",
+                [
+                    sql.text(candidate.id), sql.text(candidate.tenant_id), sql.text(candidate.organization_id),
+                    sql.text(candidate.project_id), sql.int(candidate.target_version),
+                    optional_int(candidate.expected_published_version), sql.text(candidate.kind.text()),
+                    sql.text(candidate.target_checksum), sql.text(candidate.diff_sha256), sql.text(candidate.requested_by),
+                    dv.store_platform.moment_param(candidate.requested_at.at),
+                ],
+            )?
+        }
+    } catch {
+        problem => {
+            if problem is .ForeignKeyViolation {
+                fail dv.store_platform.publication_conflict("Publication target does not reference an existing durable project/version.")
+            }
+            fail dv.store.failed(problem)
+        }
+    }
+    if inserted is .Some(saved) { return saved.clone() }
+    let .Some(existing) = candidate_in(tx, candidate.tenant_id, candidate.id)? else {
+        fail dv.service_core.ServiceError.internal("PostgreSQL did not return a publication candidate")
+    }
+    if !same_identity(existing, candidate) {
+        fail conflict("Publication candidate id already exists with a different immutable identity.")
+    }
+    existing.clone()
+}
+
+pub fn get_publication_candidate(tenant_id: str, candidate_id: str) -> PublicationCandidate needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<PublicationCandidate> { candidate_in(tx, tenant_id, candidate_id)? })?
+    found ?? fail dv.service_core.ServiceError.not_found("publication_candidate", candidate_id)
+}
+
+pub fn open_publication_requests(tenant_id: str, project_id: str) -> Vec<OpenPublicationRequest> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<OpenRequestRow> {
+        tx.all<OpenRequestRow>(
+            "SELECT c.*, a.id AS approval_id FROM publication_candidates c JOIN projects p ON p.tenant_id=c.tenant_id AND p.id=c.project_id LEFT JOIN publication_approvals a ON a.tenant_id=c.tenant_id AND a.candidate_id=c.id WHERE c.tenant_id=$$1 AND c.project_id=$$2 AND c.expected_published_version IS NOT DISTINCT FROM p.published_version AND NOT EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id=c.tenant_id AND r.candidate_id=c.id) ORDER BY c.requested_at DESC, c.id LIMIT 100",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+    let out: Vec<OpenPublicationRequest> = []
+    for row in rows {
+        let candidate = PublicationCandidate {
+            id: row.id.clone(),
+            tenant_id: row.tenant_id.clone(),
+            organization_id: row.organization_id.clone(),
+            project_id: row.project_id.clone(),
+            target_version: row.target_version,
+            expected_published_version: row.expected_published_version,
+            kind: row.kind,
+            target_checksum: row.target_checksum.clone(),
+            diff_sha256: row.diff_sha256.clone(),
+            requested_by: row.requested_by.clone(),
+            requested_at: row.requested_at,
+        }
+        out.push(OpenPublicationRequest { candidate, approval_id: row.approval_id.clone() })
+    }
+    out
+}
+
+pub fn save_publication_approval(approval: ApprovalRecord) -> ApprovalRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(approval.tenant_id, |mut tx: dv.store.Tenant| -> ApprovalRecord {
+        let inserted = tx.first<ApprovalRecord>(
+            "INSERT INTO publication_approvals(id, candidate_id, tenant_id, organization_id, project_id, target_version, kind, target_checksum, diff_sha256, approved_by, approved_at) SELECT $$1::text, c.id, c.tenant_id, c.organization_id, c.project_id, c.target_version, c.kind, c.target_checksum, c.diff_sha256, $$2::text, $$3::timestamptz FROM publication_candidates c WHERE c.tenant_id=$$4 AND c.id=$$5 AND c.requested_by <> $$2::text ON CONFLICT DO NOTHING RETURNING *",
+            [
+                sql.text(approval.id), sql.text(approval.approved_by), dv.store_platform.moment_param(approval.approved_at.at),
+                sql.text(approval.tenant_id), sql.text(approval.candidate_id),
+            ],
+        )?
+        match inserted {
+            .Some(saved) => saved.clone()
+            .None => existing_approval(tx, approval)?
+        }
+    })?
+}
+
+pub fn get_publication_approval(tenant_id: str, approval_id: str) -> ApprovalRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<ApprovalRecord> { approval_in(tx, tenant_id, approval_id)? })?
+    found ?? fail dv.service_core.ServiceError.not_found("publication_approval", approval_id)
+}
+
+pub fn activate_publication(
+    tenant_id: str,
+    candidate_id: str,
+    approval_id: str,
+    published_by: str,
+) -> PublicationRecord needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> PublicationRecord {
+        activate_in(tx, tenant_id, candidate_id, approval_id, published_by)?
+    })?
+}
+
+priv fn activate_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    candidate_id: str,
+    approval_id: str,
+    published_by: str,
+) -> PublicationRecord needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    let .Some(candidate) = candidate_in(tx, tenant_id, candidate_id)? else {
+        fail dv.service_core.ServiceError.not_found("publication_candidate", candidate_id)
+    }
+    let permission: dv.service_core.Permission = if candidate.kind == .Rollback { .Revert } else { .Publish }
+    let access = dv.store_platform.ProjectAccess {
+        tenant_id: tenant_id.clone(),
+        actor_id: published_by.clone(),
+        project_id: candidate.project_id.clone(),
+        organization_id: candidate.organization_id.clone(),
+    }
+    access.require(tx, permission.text(), [])?
+    let .Some(approval) = approval_in(tx, tenant_id, approval_id)? else {
+        fail dv.service_core.ServiceError.not_found("publication_approval", approval_id)
+    }
+    validate_approval(approval, candidate)?
+    let project = tx.first<PublishedRow>(
+        "SELECT published_version FROM projects WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(candidate.project_id)],
+    )?
+    let .Some(pointer) = project else { fail dv.service_core.ServiceError.not_found("Project", candidate.project_id) }
+    if activation_replay(tx, tenant_id, candidate_id, approval_id, published_by)? is .Some(record) { return record.clone() }
+    let current = pointer.published_version
+    if current != candidate.expected_published_version {
+        fail dv.store_platform.publication_conflict("Publication candidate is stale because the published version changed after review.")
+    }
+    validate_reviewed_content(tx, tenant_id, candidate, current)?
+    let record = insert_record(tx, tenant_id, candidate, approval, current, published_by)?
+    move_pointer(tx, record, current)?
+    record
+}
+
+pub fn get_published_version(tenant_id: str, project_id: str) -> Option<i64> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<i64> { published_version_in(tx, tenant_id, project_id)? })?
+}
+
+pub fn get_publication_history(tenant_id: str, project_id: str) -> Vec<PublicationRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<PublicationRecord> {
+        tx.all<PublicationRecord>(
+            "SELECT * FROM publication_records WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY published_at, id",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+}

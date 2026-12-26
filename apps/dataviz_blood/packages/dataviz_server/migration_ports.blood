@@ -1,0 +1,47 @@
+namespace dv.dataviz_server
+
+priv layer DaxLowering.Live: dv.service_migration.DaxLowering needs { std.Log } {
+    fn compile_batch(batch: dv.service_migration.DaxBatch) -> Vec<Option<std.json.Value>> fails { dv.service_core.ServiceError } {
+        let measures: Vec<(str, str)> = [(measure.key.clone(), measure.name.clone()) for measure in batch.measures]
+        let references: Vec<QualifiedReference> = [QualifiedReference {
+            table_key: found.table_key.clone(), name_key: found.name_key.clone(), kind: found.kind.clone(), entity: found.entity.clone(), name: found.name.clone(), data_type: found.data_type.clone(),
+        } for found in batch.references]
+        compile_batch(DaxBatch { formulas: batch.formulas.clone(), measures, references })?
+    }
+    fn lower_context(compiled: dv.service_migration.CompiledModel, culture: Option<str>) -> dv.service_migration.CompiledModel fails { dv.service_core.ServiceError } {
+        let lowered = lower_context(compiled.model, compiled.notes, culture)
+        dv.service_migration.CompiledModel { model: lowered.semantic_model, notes: lowered.notes }
+    }
+}
+
+priv layer PageSelection(pages: Vec<str>): dv.service_migration.SourceAstCompiler needs { dv.service_migration.SourceAstCompiler } {
+    fn compile_source_ast(document: dv.service_migration.SourceAst) -> dv.service_migration.SourceAstCompilation fails { dv.service_core.ServiceError } {
+        let compiled = dv.service_migration.SourceAstCompiler.compile_source_ast(document)?
+        if pages.is_empty() { return compiled }
+        let chosen = SourceCompilation {
+            semantic_model: compiled.semantic_model, capability_report: compiled.capability_report, presentation_ir: compiled.presentation_ir,
+            interaction_ir: compiled.interaction_ir, render_plan: compiled.render_plan,
+        }
+        filter_compilation(mut chosen, pages)?
+        dv.service_migration.SourceAstCompilation {
+            semantic_model: chosen.semantic_model, capability_report: chosen.capability_report, presentation_ir: chosen.presentation_ir,
+            interaction_ir: chosen.interaction_ir, render_plan: chosen.render_plan,
+        }
+    }
+}
+
+priv bundle NativeHost = { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys, dv.hyper_bridge.Sys, std.tasks.Tasks, std.sys.Env }
+
+priv bundle MigrationHost = {
+    LocalHost, std.sys.Env, std.Log, dv.service_migration.CheckpointWriter, dv.service_migration.EnterpriseRefresh, dv.service_migration.ObjectStore
+}
+
+priv fn run_native_job(runtime: Runtime, pages: Vec<str>, run: dv.service_migration.JobRun) -> dv.service_migration.JobCompletion
+    needs { MigrationHost } fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+    provide {
+        dv.service_migration.ArtifactPaths.Live, dv.service_migration.TableauImport.Live, dv.dataviz_worker.ArchiveReader.Live, dv.dataviz_worker.TableauPackageReader.Live,
+        dv.hyper_bridge.HyperEngine.Live, dv.dataviz_worker.TableauDatasetMaterializer.Live, dv.dataviz_worker.SourceAstCompiler.Live, PageSelection(pages), dv.dataviz_worker.PbipProjectBuilder.Live,
+        dv.dataviz_worker.ProjectReader.Live, dv.dataviz_worker.SourceDiagnosis.Live, dv.dataviz_worker.PbixImporter.Live, dv.dataviz_worker.PowerBiDatasetHydrator.Live,
+        dv.dataviz_worker.PowerBiRenderPlanCompiler.Live, DaxLowering.Live, RuntimeResultsMaterializer.Live(runtime), dv.service_migration.JobHandler.Production
+    } { dv.service_migration.JobHandler.handle(run)? }
+}

@@ -1,0 +1,87 @@
+namespace dv.dataviz_tools
+
+pub const DAX_FILE_BYTES: u64 = 33554432
+priv const TMDL_DIRECTORIES: u64 = 4096
+
+pub struct Surrogate {
+    pub table: str
+    pub field: str
+    pub column: str
+}
+
+pub fn pair_key(first: str, second: str) -> str { texts([first.clone(), second.clone()]).encode() }
+
+pub fn collect_tmdl_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    if !exists(root) { return [] }
+    check_no_linked_ancestors(root, "PBIP root")?
+    if !is_dir(root) { return [] }
+    let resolved_root = canonicalize(root)?
+    let pending: Vec<str> = [resolved_root.clone()]
+    let paths: Vec<str> = []
+    let visited: u64 = 0
+    while pending.len() > 0 {
+        let dir = pending[pending.len() - 1].clone()
+        pending.truncate(pending.len() - 1)
+        visited += 1
+        if visited > TMDL_DIRECTORIES { fail message("PBIP directory budget exceeded.") }
+        for path in list_paths(dir) catch { problem => fail io_failure(dir, problem) } {
+            if is_link(path) { fail message("PBIP root must not traverse symlinks or junctions.") }
+            let entry = std.sys.Fs.lstat(path) catch { problem => fail io_failure(path, problem) }
+            let resolved = canonicalize(path)?
+            if !within(resolved, resolved_root) { fail message("PBIP entry escapes pbip root.") }
+            if entry.kind == std.sys.FileKind.Dir {
+                pending.push(resolved)
+            } else if entry.kind == std.sys.FileKind.File && resolved.ends_with(".tmdl") {
+                paths.push(resolved)
+            }
+        }
+    }
+    sort_paths(mut paths)
+    let contents: Vec<str> = []
+    for path in paths {
+        let raw = read_bounded_bytes(path, DAX_FILE_BYTES, "TMDL file")?
+        contents.push(decode_utf8_strip_bom(raw.view_of(), "TMDL file")?)
+    }
+    contents
+}
+
+pub fn discover_case_surrogates(root: str) -> std.BTreeMap<str, Surrogate> needs { std.sys.Fs } fails { Failure } {
+    let out = std.BTreeMap.new<str, Surrogate>()
+    let files = collect_tmdl_files(root)?
+    if files.is_empty() { return out }
+    let arguments = std.json.object()
+    arguments.push("files", texts(files))
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.core_toolbox.v1"))
+    request.push("op", text("discover_case_surrogates"))
+    request.push("args", arguments.finish())
+    let response = answer(dv.core_toolbox.run(std.bytes.of_str(request.finish().encode())), "Core toolbox")?
+    if !accepted(response) {
+        let key = if has(response, "error") { "error" } else { "reason" }
+        fail message("discover_case_surrogates failed: ${if has(response, key) { member(response, key).encode() } else { "unknown" }}")
+    }
+    let found = member(response, "result")
+    if !found.is_array() { fail message("discover_case_surrogates response missing result.") }
+    for triple in items_of(found) {
+        let parts = items_of(triple)
+        if parts.len() != 3 { fail message("Invalid case surrogate triple.") }
+        let .Some(table) = parts[0].as_str() else { fail message("Invalid surrogate table.") }
+        let .Some(field) = parts[1].as_str() else { fail message("Invalid surrogate original.") }
+        let .Some(column) = parts[2].as_str() else { fail message("Invalid surrogate column.") }
+        out.insert(pair_key(table, field), Surrogate { table, field, column })
+    }
+    out
+}
+
+pub fn executable_payloads(inventory: std.json.Value, root: str) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for artifact in items_of(member(inventory, "artifacts")) {
+        if !text_is(artifact, "type", "web_payload") || !(member(artifact, "executable").as_bool() ?? false) { continue }
+        let .Some(case_id) = text_of(artifact, "case_id") else { continue }
+        let .Some(raw) = text_of(artifact, "path") else { continue }
+        let full = join(root, raw)
+        let named = file_name(full) is .Some(name) && name == "payload.json"
+        out.insert(case_id, if named { parent(full) ?? full.clone() } else { full.clone() })
+    }
+    out
+}

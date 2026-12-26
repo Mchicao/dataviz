@@ -62,6 +62,21 @@ pub fn literal_to_dax(value: &Value) -> Result<String, ExportError> {
     }
 }
 
+fn moment_to_dax(value: &Value) -> Result<String, ExportError> {
+    let parts: Option<Vec<u32>> = value.as_str().and_then(|text| {
+        text.split(['-', ' ', ':'])
+            .map(|part| part.parse().ok())
+            .collect()
+    });
+    match parts.as_deref() {
+        Some([year, month, day]) => Ok(format!("DATE({year}, {month}, {day})")),
+        Some([year, month, day, hour, minute, second]) => Ok(format!(
+            "(DATE({year}, {month}, {day}) + TIME({hour}, {minute}, {second}))"
+        )),
+        _ => Err(ExportError::value_error("invalid date literal")),
+    }
+}
+
 fn field_ref_to_dax(entity: &str, name: &str) -> String {
     if !entity.is_empty() {
         format!("{}{}", quote_table(entity), bracket_column(name))
@@ -130,6 +145,9 @@ fn scalar_func_to_dax(name: &str) -> Option<&'static str> {
         "month" => Some("MONTH"),
         "day" => Some("DAY"),
         "quarter" => Some("QUARTER"),
+        "hour" => Some("HOUR"),
+        "minute" => Some("MINUTE"),
+        "second" => Some("SECOND"),
         "date_add" => Some("DATEADD"),
         "date_diff" => Some("DATEDIFF"),
         "today" => Some("TODAY"),
@@ -178,6 +196,9 @@ fn translate(
         return Err(ExportError::bounds("expression depth budget exceeded"));
     }
     match expr.kind.as_str() {
+        "literal" if matches!(expr.data_type.as_str(), "date" | "timestamp") => {
+            moment_to_dax(&expr.value)
+        }
         "literal" => literal_to_dax(&expr.value),
         "opaque" => Ok(expr
             .value
@@ -193,7 +214,9 @@ fn translate(
                 .first()
                 .ok_or_else(|| ExportError::value_error("unary requires exactly one child"))?;
             let operand = translate(child, notes, depth + 1)?;
-            if expr.op == "neg" {
+            if expr.op == "neg" && operand.starts_with('-') {
+                Ok(format!("-({operand})"))
+            } else if expr.op == "neg" {
                 Ok(format!("-{operand}"))
             } else {
                 Ok(format!("NOT {operand}"))
@@ -343,6 +366,27 @@ fn func_to_dax(
     let mut args = Vec::with_capacity(expr.children.len());
     for child in &expr.children {
         args.push(translate(child, notes, depth + 1)?);
+    }
+    if name == "date_trunc" {
+        let (Some(date), Some(unit)) = (
+            args.first(),
+            expr.children.get(1).and_then(|unit| unit.value.as_str()),
+        ) else {
+            return Err(ExportError::value_error(
+                "date_trunc requires a date and a literal unit",
+            ));
+        };
+        return Ok(match unit {
+            "year" => format!("DATE(YEAR({date}), 1, 1)"),
+            "quarter" => format!("DATE(YEAR({date}), (QUARTER({date}) - 1) * 3 + 1, 1)"),
+            "month" => format!("DATE(YEAR({date}), MONTH({date}), 1)"),
+            "week_sunday" => format!("(INT({date}) - WEEKDAY({date}, 1) + 1)"),
+            "week_monday" => format!("(INT({date}) - WEEKDAY({date}, 2) + 1)"),
+            "day" => format!("DATE(YEAR({date}), MONTH({date}), DAY({date}))"),
+            _ => {
+                return Err(ExportError::value_error("date_trunc unit is not supported"));
+            }
+        });
     }
     let dax_name = match scalar_func_to_dax(name) {
         Some(mapped) => mapped.to_string(),
@@ -534,6 +578,46 @@ fn lod_to_dax(
     Ok(body)
 }
 
+fn iterator(aggregate: &str) -> Option<&'static str> {
+    match aggregate {
+        "sum" => Some("SUMX"),
+        "avg" => Some("AVERAGEX"),
+        "min" => Some("MINX"),
+        "max" => Some("MAXX"),
+        "median" => Some("MEDIANX"),
+        "count" => Some("COUNTX"),
+        _ => None,
+    }
+}
+
+fn fixed_members(
+    operand: &Expression,
+    notes: &mut Vec<String>,
+    depth: usize,
+) -> Result<Option<String>, ExportError> {
+    if operand.kind != "lod" || operand.name != "fixed" {
+        return Ok(None);
+    }
+    let dimensions = &operand.children[1..];
+    let entity = dimensions.first().map_or("", |first| first.entity.as_str());
+    let is_single_table = !entity.is_empty()
+        && dimensions
+            .iter()
+            .all(|dimension| dimension.kind == "field_ref" && dimension.entity == entity);
+    if !is_single_table {
+        return Ok(None);
+    }
+    let columns = dimensions
+        .iter()
+        .map(|dimension| translate(dimension, notes, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(format!(
+        "SUMMARIZE({}, {})",
+        quote_table(entity),
+        columns.join(", ")
+    )))
+}
+
 fn agg_to_dax(
     expr: &Expression,
     notes: &mut Vec<String>,
@@ -550,7 +634,11 @@ fn agg_to_dax(
         String::new()
     };
 
-    let core = if operand.kind == "set_membership" && expr.name == "count" {
+    let core = if let Some(iter_fn) = iterator(&expr.name)
+        && let Some(members) = fixed_members(operand, notes, depth)?
+    {
+        format!("{iter_fn}({members}, {inner})")
+    } else if operand.kind == "set_membership" && expr.name == "count" {
         if expr.entity.is_empty() {
             return Err(ExportError::value_error(
                 "COUNT over set membership requires a grain entity",
@@ -599,15 +687,7 @@ fn agg_to_dax(
         if entities.is_empty() && !expr.entity.is_empty() {
             entities.insert(expr.entity.as_str());
         }
-        let iterator = match expr.name.as_str() {
-            "sum" => Some("SUMX"),
-            "avg" => Some("AVERAGEX"),
-            "min" => Some("MINX"),
-            "max" => Some("MAXX"),
-            "median" => Some("MEDIANX"),
-            "count" => Some("COUNTX"),
-            _ => None,
-        };
+        let iterator = iterator(&expr.name);
         if entities.len() != 1 || iterator.is_none() {
             return Err(ExportError::value_error(format!(
                 "agregación {} sobre expresión sin grano de entidad único",
@@ -631,6 +711,38 @@ fn modify_to_dax(
     notes: &mut Vec<String>,
     depth: usize,
 ) -> Result<String, ExportError> {
+    if !expr.name.is_empty() {
+        let function = dataviz_pbip_dax::modifier(&expr.name, &expr.entity, &expr.children, |e| {
+            (&e.kind, &e.op, &e.children)
+        })
+        .ok_or_else(|| {
+            ExportError::value_error(format!("unsupported named modify in DAX: {}", expr.name))
+        })?;
+        let body = translate(&expr.children[0], notes, depth + 1)?;
+        if expr.children.len() == 1 {
+            return Ok(dataviz_pbip_dax::unary_modifier(
+                function,
+                &expr.entity,
+                &body,
+            ));
+        }
+        let arg = translate(&expr.children[1], notes, depth + 1)?;
+        if expr.children.len() == 3 {
+            let order = translate(&expr.children[2], notes, depth + 1)?;
+            return Ok(dataviz_pbip_dax::prior_in_partition(
+                &expr.entity,
+                &body,
+                &arg,
+                &order,
+            ));
+        }
+        return Ok(dataviz_pbip_dax::binary_modifier(
+            function,
+            &expr.entity,
+            &body,
+            &arg,
+        ));
+    }
     if expr.children.is_empty() {
         return Err(ExportError::invalid("modify requiere un cuerpo"));
     }

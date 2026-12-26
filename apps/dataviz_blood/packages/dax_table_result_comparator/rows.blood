@@ -1,0 +1,165 @@
+namespace dv.dax_table_result_comparator
+
+priv struct Report {
+    count: u64 = 0
+    checked: u64 = 0
+    ignored: u64 = 0
+    malformed: Vec<std.json.Value>
+    coercions: Vec<std.json.Value>
+    surrogates: Vec<std.json.Value>
+    seen: std.BTreeMap<str, ()>
+    stripped: std.BTreeMap<str, ()>
+}
+
+priv fn report() -> Report {
+    Report { malformed: [], coercions: [], surrogates: [], seen: std.BTreeMap.new<str, ()>(), stripped: std.BTreeMap.new<str, ()>() }
+}
+
+priv fn suffix(key: str, name: str) -> bool {
+    let end = key.len()
+    if key.ends_with("\n") { end -= 1 }
+    if end == 0 || key.byte(end - 1) != ']' { return false }
+    let .Ok(pos) = try key[0..end - 1].rfind("[") else { return false }
+    pos + 1 < end - 1 && key[pos + 1..end - 1] == name
+}
+
+priv fn row_field(row: std.json.Value, name: str) -> Option<std.json.Value> fails { dv.dax_result_comparator.Error } {
+    let .Object { keys, values } = row else { fail .Rejected("invalid_actual_row") }
+    for i in 0..keys.len() {
+        if suffix(keys.get(i), name) { return .Some(scalar(values.get(i))?) }
+    }
+    .None
+}
+
+priv fn read_group(req: Request, row: std.json.Value, pos: u64, mut info: Report) -> Option<Vec<std.json.Value>> fails { dv.dax_result_comparator.Error } {
+    let key: Vec<std.json.Value> = []
+    for name in req.groups {
+        let missing = name.clone()
+        if req.surrogates.get_view(name) is .Some(surrogate) {
+            missing = surrogate.to_owned()
+            if row_field(row, surrogate)? is .Some(v) {
+                if v is .Str(s) {
+                    let clean = s.replace("\u{200b}", "")
+                    if clean != s && !info.stripped.contains(name) {
+                        info.stripped.insert(name.clone(), ())
+                        let item = std.json.object()
+                        item.push("field", .Str(name.clone()))
+                        item.push("surrogate", .Str(surrogate.to_owned()))
+                        item.push("marker_stripped", .Bool(true))
+                        info.surrogates.push(item.finish())
+                    }
+                    key.push(.Str(clean))
+                } else {
+                    key.push(v.clone())
+                }
+                continue
+            }
+        }
+        let .Some(v) = row_field(row, name)? else {
+            info.malformed.push(.Str("row $pos: missing $missing"))
+            return .None
+        }
+        key.push(v.clone())
+    }
+    .Some(key)
+}
+
+priv fn record_coercions(req: Request, chosen: Vec<std.json.Value>, raw: Vec<std.json.Value>, mut info: Report) fails { dv.dax_result_comparator.Error } {
+    for i in 0..raw.len() {
+        let name = req.groups[i]
+        if py_equal(chosen[i], raw[i]) || !equivalent(req, name, chosen[i], raw[i])? { continue }
+        let mark = "${tag(chosen[i])}:${tag(raw[i])}:$name"
+        if !info.seen.contains(mark) {
+            info.seen.insert(move mark, ())
+            let item = std.json.object()
+            item.push("field", .Str(name.clone()))
+            item.push("expected", chosen[i])
+            item.push("actual", raw[i])
+            info.coercions.push(item.finish())
+        }
+    }
+}
+
+priv fn actual_table(req: Request, rows: buf<std.json.Value>, expected: Table, mut info: Report, mut work: dv.dax_result_comparator.Work) -> Table fails { dv.dax_result_comparator.Error } {
+    let actual = table()
+    let index = Index { slots: std.BTreeMap.new<str, u64>(), matches: [], ready: false }
+    for i in 0..rows.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        let row = rows.get(i)
+        let .Some(key) = read_group(req, row, i, mut info)? else { continue }
+        let value_key = if row.get_view("[value]").is_some() { "[value]" } else { "value" }
+        let .Some(v) = row.get_view(value_key) else {
+            info.malformed.push(.Str("row $i: missing value"))
+            continue
+        }
+        if matching(mut index, req, key, expected, mut work)? is .Some(at) {
+            record_coercions(req, expected.rows[at].key, key, mut info)?
+            insert(mut actual, expected.rows[at].key.clone(), v)
+        } else {
+            insert(mut actual, key.clone(), v)
+        }
+    }
+    actual
+}
+
+priv fn column_value(v: std.json.Value, i: u64) -> view std.json.Value from v {
+    if v is .List { items } { return items.get(i) }
+    v
+}
+
+priv fn selected(req: Request, data: buf<std.json.Value>, count: u64, mut work: dv.dax_result_comparator.Work) -> Vec<u64> fails { dv.dax_result_comparator.Error } {
+    let keep: Vec<u64> = []
+    if req.forecast && req.expected.get_cloned("field:Forecast Indicator") is .Some(at) {
+        if data.get(at) is .List { items } && items.len() == count {
+            for i in 0..count {
+                dv.dax_result_comparator.tick(mut work)?
+                if scalar_text(items.get(i))? == "Actual" { keep.push(i) }
+            }
+            return keep
+        }
+    }
+    for i in 0..count { keep.push(i) }
+    keep
+}
+
+priv fn compare(req: Request, data: buf<std.json.Value>, rows: buf<std.json.Value>, mut work: dv.dax_result_comparator.Work) -> std.json.Value fails { dv.dax_result_comparator.Error } {
+    let required: Vec<str> = []
+    for name in req.groups { required.push("field:$name") }
+    required.push("measure:${req.measure}")
+    let missing: Vec<std.json.Value> = []
+    let columns: Vec<u64> = []
+    for name in required {
+        if req.expected.get_cloned(name) is .Some(idx) {
+            columns.push(idx)
+        } else {
+            missing.push(.Str(name.clone()))
+        }
+    }
+    if !missing.is_empty() {
+        return unavailable(req, "expected payload missing columns: ${repr_group(missing)}")
+    }
+    let count: u64 = 0
+    let inconsistent = false
+    for i in 0..columns.len() {
+        dv.dax_result_comparator.tick(mut work)?
+        let n = if data.get(columns[i]) is .List { items } { items.len() } else { 1u64 }
+        if i > 0 && count != n { inconsistent = true }
+        count = n
+    }
+    if inconsistent { return unavailable(req, "expected payload columns have inconsistent lengths") }
+    let keep = selected(req, data, count, mut work)?
+    let info = report()
+    info.ignored = count - keep.len()
+    info.count = keep.len()
+    let expected = table()
+    for i in keep {
+        dv.dax_result_comparator.tick(mut work)?
+        let key: Vec<std.json.Value> = []
+        for j in 0..req.groups.len() {
+            key.push(scalar(column_value(data.get(columns[j]), i))?)
+        }
+        insert(mut expected, move key, column_value(data.get(columns[req.groups.len()]), i))
+    }
+    let actual = actual_table(req, rows, expected, mut info, mut work)?
+    finish(req, expected, actual, mut info, mut work)?
+}

@@ -1,0 +1,146 @@
+namespace dv.dataviz_tools
+
+priv fn incomplete() -> Failure { message("Missing or ambiguous migration evidence") }
+
+priv fn unavailable(name: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visual", text(name))
+    out.push("status", text("not_evaluable"))
+    out.push("blockers", texts(["data unavailable"]))
+    out.finish()
+}
+
+priv fn metrics_by_name(model: std.json.Value) -> std.json.Value fails { Failure } {
+    let metrics = member(model, "metrics")
+    if has(model, "metrics") && !metrics.is_array() { fail incomplete() }
+    let seen = std.BTreeMap.new<str, bool>()
+    let out = std.json.object()
+    for metric in items_of(metrics) {
+        let .Some(name) = text_of(metric, "name") else { fail incomplete() }
+        if seen.contains(name) { fail incomplete() }
+        seen.insert(name.clone(), true)
+        out.push(name, metric)
+    }
+    out.finish()
+}
+
+pub fn evaluate(plan: std.json.Value, results: std.json.Value, model: std.json.Value, datasets: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let metrics = metrics_by_name(model)?
+    let actual = member(results, "visuals")
+    let visuals = member(plan, "visuals")
+    if !actual.is_object() || !visuals.is_array() { fail incomplete() }
+    let names = std.BTreeMap.new<str, bool>()
+    let checks: Vec<std.json.Value> = []
+    for visual in items_of(visuals) {
+        let .Some(name) = text_of(visual, "name") else { fail incomplete() }
+        if names.contains(name) { fail incomplete() }
+        names.insert(name.clone(), true)
+        let .Some(result) = actual.get_view(name) else { fail incomplete() }
+        checks.push(if text_is(result, "status", "data_unavailable") { unavailable(name) } else { validate_visual(visual, result, datasets, metrics) })
+    }
+    if checks.is_empty() { fail incomplete() }
+    for name in keys_of(actual) {
+        if !names.contains(name) { fail incomplete() }
+    }
+    checks
+}
+
+priv fn demo_digest(summary: std.json.Value, demos: str) -> std.json.Value needs { std.sys.Fs } {
+    let .Some(source) = text_of(summary, "source") else { return .Null }
+    let root: str = canonical_path(demos) catch { _ => return .Null }
+    let .Some(above) = parent(root) else { return .Null }
+    let path: str = canonical_path(join(above, source)) catch { _ => return .Null }
+    if !within(path, root) { return .Null }
+    let raw: std.bytes.Bytes = read_bounded_bytes(path, EVIDENCE_BYTES, "Demo") catch { _ => return .Null }
+    text(sha256_lower(raw.view_of()))
+}
+
+priv fn numeric_status(totals: std.json.Value, count: u64) -> str {
+    if u64_of(totals, "failed") != .Some(0) { return "failed" }
+    if u64_of(totals, "not_evaluable") == .Some(count) { return "blocked" }
+    if u64_of(totals, "passed") == .Some(count) { return "passed" }
+    "partial"
+}
+
+priv fn numeric_case(dir: str, demos: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(join(dir, "payload.json"), EVIDENCE_BYTES, "Numeric input")?
+    let payload = parse_evidence(raw.view_of())?
+    let context_raw = read_bounded_bytes(join(dir, "query_context.json"), EVIDENCE_BYTES, "Numeric input")?
+    let context = parse_evidence(context_raw.view_of())?
+    let summary = read_evidence(join(dir, "summary.json"))?
+    let plan = member(payload, "plan")
+    let results = member(payload, "results")
+    let datasets = member(context, "datasets")
+    let checks = evaluate(plan, results, member(context, "semantic_model"), datasets)?
+    let totals = status_counts(checks, ["passed", "partial", "failed", "not_evaluable"])
+    let digest = demo_digest(summary, demos)
+    if !datasets.is_object() { fail message("Missing datasets") }
+    let dataset_rows = std.json.object()
+    for name in keys_of(datasets) {
+        let rows = member(member(datasets, name), "rows")
+        dataset_rows.push(name, if rows.is_array() { whole(rows.len()) } else { std.json.Value.Null })
+    }
+    let out = std.json.object()
+    out.push("status", text(numeric_status(totals, checks.len())))
+    out.push("visuals", list(checks))
+    out.push("numeric_counts", totals)
+    out.push("source", member(summary, "source"))
+    out.push("source_sha256", digest)
+    out.push("payload_sha256", text(sha256_lower(raw.view_of())))
+    out.push("query_context_sha256", text(sha256_lower(context_raw.view_of())))
+    out.push("dataset_rows", dataset_rows.finish())
+    out.push("plan_schema", member(plan, "schema_version"))
+    out.push("results_schema", member(results, "schema_version"))
+    out.push("visual_count", whole(checks.len()))
+    out.push("result_count", member(summary, "result_count"))
+    out.push("nonempty_result_count", member(summary, "nonempty_result_count"))
+    out.finish()
+}
+
+priv fn blocked_case() -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", text("blocked"))
+    out.push("blockers", texts(["missing or invalid case evidence"]))
+    out.finish()
+}
+
+pub fn validate_runtime_numeric(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-runtime-numeric",
+        description: "Compare runtime projections to independent raw-row aggregates.",
+        args: [
+            value_arg(["--corpus-dir"], "Directory of payload.json, query_context.json and summary.json cases."),
+            value_arg(["--demos-dir"], "Root for resolving demo source fingerprints."),
+            report_arg(),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let root = matches.or("--corpus-dir", "output/dataviz_demo/corpus")
+    let demos = matches.or("--demos-dir", "Demos")
+    check_no_linked_ancestors(root, "Corpus")?
+    let names: Vec<str> = []
+    for path in list_paths(root) catch { problem => fail os_failure(problem) } {
+        check_no_linked_ancestors(path, "Case")?
+        if is_dir(path) { names.push(file_name(path) ?? "") }
+    }
+    names.sort()
+    let cases: Vec<std.json.Value> = []
+    for name in names {
+        let report = numeric_case(join(root, name), demos) catch { _ => blocked_case() }
+        cases.push(with_member(report, "case", text(name)))
+    }
+    let counts = status_counts(cases, ["passed", "partial", "failed", "blocked"])
+    let tolerances = std.json.object()
+    tolerances.push("relative", real(RELATIVE_TOLERANCE))
+    tolerances.push("absolute", real(ABSOLUTE_TOLERANCE))
+    let report = std.json.object()
+    report.push("schema_version", text("1.0.0"))
+    report.push("oracle", text("independent-raw-row-aggregate-v2"))
+    report.push("tolerances", tolerances.finish())
+    report.push("case_count", whole(cases.len()))
+    report.push("counts", counts)
+    report.push("cases", list(cases))
+    write_json(matches.or("--report", ".cache/test_runs/runtime-numeric.json"), report.finish())?
+    say(counts.encode())?
+    if cases.is_empty() || u64_of(counts, "failed") != .Some(0) || u64_of(counts, "blocked") != .Some(0) { 1 } else { 0 }
+}

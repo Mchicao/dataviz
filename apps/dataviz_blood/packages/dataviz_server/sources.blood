@@ -1,0 +1,170 @@
+namespace dv.dataviz_server
+
+priv const INVALID_SCHEDULE: str = "INVALID_REFRESH_SCHEDULE_REQUEST"
+priv const INVALID_TABULAR: str = "INVALID_TABULAR_REQUEST"
+priv const STEP_MARK: str = " (step_index="
+
+pub bundle SourceHost = {
+    DatabaseHost, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease,
+    dv.service_sources.SourceFreshness, dv.service_sources.SourceDirectory
+}
+
+priv fn never_cancelled() -> bool { false }
+
+priv fn nothing_more(tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>) -> Result<(), dv.service_core.ServiceError> { .Ok(()) }
+
+priv fn import_target(request: dv.service_http.TabularImport) -> dv.service_sources.ImportTarget {
+    dv.service_sources.ImportTarget {
+        tenant_id: request.principal.tenant_id.clone(), project_id: request.project_id.clone(), principal_id: request.principal.id.clone(),
+        base_version: request.base_version, base_checksum: request.base_checksum.clone(), idempotency_key: request.idempotency_key.clone(),
+    }
+}
+
+priv fn managed_sources() -> dv.service_sources.ManagedSources {
+    dv.service_sources.ManagedSources { max_query_rows: dv.store_platform.DEFAULT_MAX_QUERY_ROWS.to_u64(), has_duckdb_executor: true }
+}
+
+pub fn invalid_step_detail(message: str) -> std.json.Value {
+    let plain = record_of([("error", dv.service_http.string(message))])
+    let start = message.len()
+    let found = false
+    while start > 0 && !found {
+        start -= 1
+        found = message[start..].starts_with(STEP_MARK)
+    }
+    if !found { return plain.finish() }
+    let rest = message[start + STEP_MARK.len()..].clone()
+    let closing: Option<u64> = try rest.find(")")
+    let .Some(close) = closing else { return plain.finish() }
+    let parsed: Option<u64> = try std.num.parse_u64(rest[0..close])
+    let .Some(index) = parsed else { return plain.finish() }
+    record_of([
+        ("error", dv.service_http.string(message[0..start].clone())), ("step_index", std.json.Value.from_u64(index)),
+        ("message", dv.service_http.string(dv.service_http.trimmed(rest[close + 1..]))),
+    ]).finish()
+}
+
+priv fn commit_prepared(
+    principal: dv.service_core.Principal, project: str, key: str, payload: dv.service_sources.PreparedCommitPayload, authorize: || -> Result<(), dv.service_core.ServiceError>,
+) -> std.json.Value needs { SourceHost, sql.Db } fails { dv.service_core.ServiceError } {
+    let target = dv.service_sources.ImportTarget {
+        tenant_id: principal.tenant_id.clone(), project_id: project.clone(), principal_id: principal.id.clone(), base_version: payload.base_version,
+        base_checksum: payload.base_checksum.clone(), idempotency_key: key.clone(),
+    }
+    let commit = dv.service_sources.CsvCommit {
+        datasource: payload.source_id.clone(), create_schema: payload.create_schema.clone(), retyped: payload.retyped.clone(),
+        preparation: .Some(payload.preparation.to_json_value()), input_sha256: .Some(payload.input_sha256.clone()),
+    }
+    managed_sources().commit_tabular_csv(target, commit, std.bytes.of_str(payload.csv_text), authorize)?.to_json_value()
+}
+
+priv fn prepare_tabular(
+    principal: dv.service_core.Principal, project: str, key: str, payload: std.json.Value, authorize: || -> Result<(), dv.service_core.ServiceError>,
+) -> dv.service_http.PreparationResult needs { SourceHost, sql.Db } fails { dv.service_core.ServiceError } {
+    authorize()?
+    if !payload.is_object() { fail refused_request(INVALID_TABULAR, "Expected a JSON object.") }
+    let request = dv.service_sources.PreparationRequest.from_json_object(payload)?
+    if request.action == .Recipe {
+        let source_id = request.source_id.clone() ?? fail refused_request(INVALID_TABULAR, "Invalid source_id.")
+        return .Success { value: dv.service_sources.fetch_recipe(principal.tenant_id, project, principal.id, source_id)?.to_json_value() }
+    }
+    match (try dv.service_sources.prepare(request, key)) {
+        .Err(problem) => {
+            if problem.code != "INVALID_STEP" { fail problem.clone() }
+            .InvalidStep { detail: invalid_step_detail(problem.message) }
+        }
+        .Ok(.Preview { page }) => .Success { value: page.to_json_value() },
+        .Ok(.Commit { payload: prepared }) => .Success { value: commit_prepared(principal, project, key, prepared, authorize)? },
+    }
+}
+
+pub layer TabularStore.Managed(pool: sql.pg.Pool): dv.service_http.TabularStore needs { SourceHost } {
+    fn wired() -> bool { true }
+    fn tabular_source_state(tenant: str, project: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.service_sources.tabular_source_state(tenant, project, .None)?.to_json_value() }
+    }
+    fn import_tabular_postgres(request: dv.service_http.TabularImport, profile: str, mode: str, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { managed_sources().import_tabular_postgres(import_target(request), profile, mode, authorize, never_cancelled, nothing_more)?.to_json_value() }
+    }
+    fn create_tabular_csv(request: dv.service_http.TabularImport, datasource: str, body: std.bytes.Bytes, schema: std.json.Value, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { managed_sources().create_tabular_csv(import_target(request), datasource, body.view_of(), schema, authorize)?.to_json_value() }
+    }
+    fn bind_model_csv(request: dv.service_http.TabularImport, entity: str, body: std.bytes.Bytes, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { managed_sources().bind_model_csv(import_target(request), entity, body.view_of(), authorize)?.to_json_value() }
+    }
+    fn reimport_tabular_csv(request: dv.service_http.TabularImport, datasource: str, body: std.bytes.Bytes, authorize: () -> Result<(), dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { managed_sources().reimport_tabular_csv(import_target(request), datasource, body.view_of(), authorize)?.to_json_value() }
+    }
+    fn preview_csv(body: std.bytes.Bytes) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_sources.preview_csv(body.view_of())?.to_json_value() }
+    fn supports_prepare() -> bool { true }
+    fn prepare(principal: dv.service_core.Principal, project: str, key: str, payload: std.json.Value, authorize: () -> Result<(), dv.service_core.ServiceError>) -> dv.service_http.PreparationResult fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { prepare_tabular(principal, project, key, payload, authorize)? }
+    }
+}
+
+pub layer PostgresSourceDirectory.Catalog(configured: bool): dv.service_http.PostgresSourceDirectory needs { dv.service_sources.SourceDirectory } {
+    fn wired() -> bool { configured }
+    fn available(tenant: str, project: str, principal: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { dv.service_sources.SourceDirectory.available(tenant, project, principal)? }
+}
+
+priv layer SourceAuthorization: dv.service_sources.Authorizer needs { dv.service_http.AuthorizationRepository } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_sources.ResourceRef) fails { dv.service_core.ServiceError } {
+        let target = dv.service_http.ResourceRef {
+            tenant_id: resource.tenant_id.clone(), organization_id: resource.organization_id.clone(), project_id: resource.project_id.clone(), version_id: resource.version_id.clone(),
+        }
+        dv.service_http.Authorizer.new(false).authorize(principal, permission, target)?
+    }
+}
+
+priv fn schedule_whole(payload: std.json.Value, key: str) -> i64 fails { dv.service_core.ServiceError } {
+    dv.store_platform.exact_integer(field(payload, key)) ?? fail refused_request(INVALID_SCHEDULE, "Invalid $key.")
+}
+
+priv fn schedule_due(payload: std.json.Value) -> Option<dv.service_core.Moment> fails { dv.service_core.ServiceError } {
+    let raw = field(payload, "next_due_at")
+    if raw.is_null() { return .None }
+    let refused = refused_request(INVALID_SCHEDULE, "Invalid next_due_at.")
+    let .Some(content) = raw.as_str() else { fail refused }
+    .Some(dv.service_core.Moment { at: std.time.parse_rfc3339(content) catch { std.Malformed { .. } => fail refused } })
+}
+
+pub fn schedule_params(project: str, payload: std.json.Value) -> dv.service_sources.SaveScheduleParams fails { dv.service_core.ServiceError } {
+    if !payload.is_object() { fail refused_request(INVALID_SCHEDULE, "Expected a JSON object.") }
+    let profile_id = field(payload, "profile_id").as_str().clone() ?? fail refused_request(INVALID_SCHEDULE, "Invalid profile_id.")
+    let interval_seconds = schedule_whole(payload, "interval_seconds")?
+    let next_due_at = schedule_due(payload)?
+    let enabled = true
+    if has(payload, "enabled") { enabled = field(payload, "enabled").as_bool() ?? fail refused_request(INVALID_SCHEDULE, "Invalid enabled.") }
+    let policy: dv.service_sources.MissedRunPolicy = .Coalesce
+    if has(payload, "missed_run_policy") {
+        policy = dv.service_sources.MissedRunPolicy.parse(text(payload, "missed_run_policy")) ?? fail refused_request(INVALID_SCHEDULE, "Invalid missed_run_policy.")
+    }
+    let max_attempts: i64 = if has(payload, "max_attempts") { schedule_whole(payload, "max_attempts")? } else { 3 }
+    dv.service_sources.SaveScheduleParams { project_id: project.clone(), profile_id, interval_seconds, next_due_at, enabled, missed_run_policy: policy, max_attempts }
+}
+
+pub layer TabularRefreshService.Scheduled(configured: bool): dv.service_http.TabularRefreshService
+    needs { dv.service_sources.TabularRefreshRepository, dv.service_sources.SourceDirectory, dv.service_http.AuthorizationRepository, std.sys.Clock, std.sys.Random } {
+    fn wired() -> bool { configured }
+    fn save(principal: dv.service_core.Principal, project: str, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { SourceAuthorization } { dv.service_sources.save_refresh_schedule(principal, schedule_params(project, payload)?)?.to_json_value() }
+    }
+    fn list(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        [schedule.to_json_value() for schedule in dv.service_sources.list_refresh_schedules(tenant, .Some(project.clone()))?]
+    }
+    fn get(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        if dv.service_sources.get_refresh_schedule(tenant, schedule)? is .Some(found) { .Some(found.to_json_value()) } else { .None }
+    }
+    fn cancel(tenant: str, schedule: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+        if dv.service_sources.cancel_refresh_schedule(tenant, schedule, .None)? is .Some(found) { .Some(found.to_json_value()) } else { .None }
+    }
+    fn list_runs(tenant: str, schedule: str, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        [run.to_json_value() for run in dv.service_sources.TabularRefreshRepository.list_runs(tenant, .Some(schedule.clone()), limit)?]
+    }
+}
+
+pub layer UploadStore.Objects(folder: str): dv.service_http.UploadStore needs { dv.service_query.ObjectBackend } {
+    fn wired() -> bool { true }
+    fn staging() -> str { folder.clone() }
+    fn put_file_if_absent(key: str, path: str, size: u64) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.put_file_if_absent(key, path, size)? }
+}

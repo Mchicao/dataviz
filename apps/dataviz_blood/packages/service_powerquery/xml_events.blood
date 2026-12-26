@@ -1,0 +1,271 @@
+namespace dv.service_powerquery
+
+priv struct RawAttribute {
+    name: str
+    value: str
+}
+
+priv enum XmlEvent {
+    Start { name: str, attributes: Vec<RawAttribute> }
+    End { name: str }
+    Text { raw: str }
+    Cdata { raw: str }
+    Reference { name: str }
+    Other
+    Eof
+}
+
+struct XmlReader {
+    scanner: xml.Scanner
+    closing: Option<str>
+    text: str
+    text_at: u64
+    checked: bool
+    open: Vec<str>
+}
+
+priv fn invalid_input() -> PowerQueryError { PowerQueryError.new("excel_input_invalid") }
+
+fn XmlReader.new(bytes: [u8], checked: bool) -> XmlReader {
+    let limit = bytes.len + 1
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: limit, max_attributes: limit, max_buffer_bytes: limit, reject_duplicate_attrs: false })
+    scanner.push(bytes)
+    scanner.finish()
+    XmlReader { scanner, closing: .None, text: "", text_at: 0, checked, open: [] }
+}
+
+priv fn utf8(bytes: [u8]) -> str fails { PowerQueryError } {
+    std.bytes.to_str(bytes) catch { _ => fail invalid_input() }
+}
+
+fn XmlReader.next(mut r: XmlReader) -> XmlEvent fails { PowerQueryError } {
+    if std.mem.replace(mut r.closing, .None) is .Some(name) { return .End { name: name.clone() } }
+    if r.text_at < r.text.len() { return r.next_text()? }
+    let step = r.scanner.next() catch { _ => fail invalid_input() }
+    let .Token { token } = step else { return .Eof }
+    match token.kind {
+        .Text => {
+            r.text = utf8(token.content(r.scanner.buffer()))?
+            r.text_at = 0
+            if r.text.is_empty() { .Other } else { r.next_text()? }
+        }
+        .StartTag => {
+            let name = utf8(token.qualified(r.scanner.buffer()))?
+            if r.checked { r.open.push(name.clone()) }
+            .Start { name, attributes: r.attributes(token)? }
+        }
+        .EmptyTag => {
+            let name = utf8(token.qualified(r.scanner.buffer()))?
+            r.closing = .Some(name.clone())
+            .Start { name, attributes: r.attributes(token)? }
+        }
+        .EndTag => {
+            let name = utf8(token.qualified(r.scanner.buffer()))?
+            if r.checked {
+                let expected: Option<str> = try r.open.pop()
+                let .Some(opened) = expected else { fail invalid_input() }
+                if opened != name { fail invalid_input() }
+            }
+            .End { name }
+        }
+        .Cdata => .Cdata { raw: utf8(token.content(r.scanner.buffer()))? },
+        .Comment | .Pi | .Declaration => .Other,
+    }
+}
+
+priv fn XmlReader.attributes(r: XmlReader, token: xml.Token) -> Vec<RawAttribute> fails { PowerQueryError } {
+    let out: Vec<RawAttribute> = []
+    let items = token.attrs(r.scanner.buffer())
+    while items.next(r.scanner.buffer()) is .Some(found) {
+        out.push(RawAttribute { name: utf8(found.qualified(r.scanner.buffer()))?, value: utf8(found.raw_value(r.scanner.buffer()))? })
+    }
+    out
+}
+
+priv fn XmlReader.next_text(mut r: XmlReader) -> XmlEvent fails { PowerQueryError } {
+    let start = r.text_at
+    if r.text.byte(start) != '&' {
+        let end = start
+        while end < r.text.len() && r.text.byte(end) != '&' { end += 1 }
+        r.text_at = end
+        return .Text { raw: r.text[start..end].clone() }
+    }
+    let end = start
+    while end < r.text.len() && r.text.byte(end) != ';' { end += 1 }
+    if end == r.text.len() { fail invalid_input() }
+    r.text_at = end + 1
+    .Reference { name: r.text[start + 1..end].clone() }
+}
+
+fn XmlReader.skip_to_end(mut r: XmlReader, name: str) fails { PowerQueryError } {
+    let depth: u64 = 0
+    loop {
+        match r.next()? {
+            .Start { name: found, .. } => { if found == name { depth += 1 } }
+            .End { name: found } => {
+                if found == name {
+                    if depth == 0 { return }
+                    depth -= 1
+                }
+            }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+fn XmlReader.content(mut r: XmlReader, name: str, with_cdata: bool) -> str fails { PowerQueryError } {
+    let out = ""
+    loop {
+        match r.next()? {
+            .Text { raw } => out.push(unified_lines(raw)),
+            .Cdata { raw } => { if with_cdata { out.push(unified_lines(raw)) } }
+            .Reference { name: entity } => push_entity(mut out, entity)?,
+            .End { name: found } => { if found == name { return out } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn local_name(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == ':' { start = i + 1 } }
+    name[start..].clone()
+}
+
+priv fn raw_attribute(attributes: Vec<RawAttribute>, name: str) -> Option<str> {
+    for attribute in attributes { if attribute.name == name { return .Some(attribute.value.clone()) } }
+    .None
+}
+
+priv fn decoded_attribute(attributes: Vec<RawAttribute>, name: str) -> Option<str> fails { PowerQueryError } {
+    let .Some(raw) = raw_attribute(attributes, name) else { return .None }
+    .Some(decoded(raw)?)
+}
+
+priv fn decoded(raw: str) -> str fails { PowerQueryError } {
+    let out = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = at
+        if raw.byte(at) != '&' {
+            while end < raw.len() && raw.byte(end) != '&' { end += 1 }
+            out.push(raw[at..end])
+            at = end
+            continue
+        }
+        while end < raw.len() && raw.byte(end) != ';' { end += 1 }
+        if end == raw.len() { fail invalid_input() }
+        push_entity(mut out, raw[at + 1..end])?
+        at = end + 1
+    }
+    out
+}
+
+priv fn push_entity(mut out: str, name: str) fails { PowerQueryError } {
+    match name {
+        "lt" => out.push("<"),
+        "gt" => out.push(">"),
+        "amp" => out.push("&"),
+        "apos" => out.push("'"),
+        "quot" => out.push("\""),
+        _ => {
+            let .Some(code) = character_code(name) else { fail invalid_input() }
+            let .Some(valid) = std.text.Char.check(code) else { fail invalid_input() }
+            out.push_char(valid)
+        }
+    }
+}
+
+priv fn character_code(name: str) -> Option<u32> {
+    if !name.starts_with("#") { return .None }
+    let hex = name.starts_with("#x")
+    let start: u64 = if hex { 2 } else { 1 }
+    if start == name.len() { return .None }
+    let code: u32 = 0
+    for i in start..name.len() {
+        let .Some(digit) = std.enc.hex_nibble(name.byte(i)) else { return .None }
+        if !hex && digit > 9 { return .None }
+        code = code * if hex { 16 } else { 10 } + digit.to_u32()
+        if code > 0x10ffff { return .None }
+    }
+    if code == 0 { .None } else { .Some(code) }
+}
+
+priv fn unified_lines(raw: str) -> str {
+    if !raw.contains("\r") { return raw.clone() }
+    raw.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn escape_unit(text: str, at: u64) -> Option<u32> {
+    if at + 7 > text.len() || text.byte(at) != '_' || text.byte(at + 1) != 'x' || text.byte(at + 6) != '_' { return .None }
+    let unit: u32 = 0
+    for i in at + 2..at + 6 {
+        let .Some(digit) = std.enc.hex_nibble(text.byte(i)) else { return .None }
+        unit = unit * 16 + digit.to_u32()
+    }
+    .Some(unit)
+}
+
+priv fn push_code(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(valid) { out.push_char(valid) } else { out.push("\u{fffd}") }
+}
+
+priv fn unescaped_units(text: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let found = escape_unit(text, at)
+        let .Some(unit) = found else {
+            at += 1
+            continue
+        }
+        out.push(text[copied..at])
+        at += 7
+        let low = escape_unit(text, at) ?? 0
+        if unit >= 0xd800 && unit <= 0xdbff && low >= 0xdc00 && low <= 0xdfff {
+            push_code(mut out, 0x10000 + (unit - 0xd800) * 1024 + (low - 0xdc00))
+            at += 7
+        } else {
+            push_code(mut out, unit)
+        }
+        copied = at
+    }
+    out.push(text[copied..])
+    out
+}
+
+priv fn trimmed_ascii(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) is ' ' | '\t' | '\r' | '\n' { start += 1 }
+    while end > start && text.byte(end - 1) is ' ' | '\t' | '\r' | '\n' { end -= 1 }
+    text[start..end].clone()
+}
+
+fn XmlReader.rich_text(mut r: XmlReader, closing: str) -> str fails { PowerQueryError } {
+    let out = ""
+    let phonetic = false
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => {
+                let local = local_name(name)
+                if local == "rPh" {
+                    phonetic = true
+                } else if local == "t" && !phonetic {
+                    let raw = r.content(name, true)?
+                    let kept = raw_attribute(attributes, "xml:space") ?? ""
+                    out.push(unescaped_units(if kept == "preserve" { raw } else { trimmed_ascii(raw) }))
+                }
+            }
+            .End { name } => {
+                if name == closing { return out }
+                if local_name(name) == "rPh" { phonetic = false }
+            }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}

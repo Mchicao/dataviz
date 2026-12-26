@@ -1,0 +1,387 @@
+namespace dv.powerbi_ir_compiler
+
+priv const WHOLE_MIN: i64 = -9223372036854775807
+priv const WHOLE_MAX: i64 = 9223372036854775806
+priv const EXACT_DOUBLE_INTEGER: i64 = 9007199254740992
+
+@derive(Copy, Eq)
+priv enum Sort {
+    Blank
+    Boolean
+    Text
+    Number
+    Scalar
+    Numeric
+    NumericOrBlank
+    Predicate
+    Switch
+}
+
+priv enum SortVal {
+    None
+    Str { value: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    DataType { value: Option<str> }
+}
+
+priv struct SortResult {
+    sort: Sort
+    val: SortVal = .None
+}
+
+@derive(Copy)
+priv struct Classified {
+    sort: Sort
+    uses_blank: bool
+}
+
+priv fn unsupported() -> Fail { dax_error("unsupported_semantics") }
+
+priv fn blank_tested(node: Expr) -> Option<view Expr> {
+    if node.kind == "binary" && node.op == "eq" && node.children.len() == 2 && is_blank(node.children[1]) {
+        return .Some(node.children[0])
+    }
+    .None
+}
+
+priv fn tests_blank_field(node: Expr) -> bool {
+    let .Some(field) = blank_tested(node) else { return false }
+    field.kind == "field_ref"
+}
+
+priv fn picks_one(condition: Expr, missing: Expr, present: Expr, text: bool) -> bool {
+    tests_blank_field(condition)
+        && ((is_int_literal(missing, "1") && is_blank(present))
+            || (!text && is_blank(missing) && is_int_literal(present, "1")))
+}
+
+priv fn count_indicator(node: Expr) -> bool {
+    if node.children.len() != 3 { return false }
+    let condition: view Expr = node.children[0]
+    if !(condition.kind == "binary" && condition.op == "or") {
+        return picks_one(condition, node.children[1], node.children[2], false)
+    }
+    if condition.children.len() != 2 { return false }
+    let null: view Expr = condition.children[0]
+    let empty: view Expr = condition.children[1]
+    if empty.children.len() != 2 || empty.kind != "binary" || empty.op != "eq" { return false }
+    let literal: view Expr = empty.children[1]
+    if literal.kind != "literal" || !(literal.value is .Str(value) && value.is_empty()) { return false }
+    let .Some(field) = blank_tested(null) else { return false }
+    same_expr(field, empty.children[0]) && picks_one(null, node.children[1], node.children[2], true)
+}
+
+priv fn zero_filled(node: Expr, operand: Expr) -> bool {
+    if node.kind != "conditional" || node.children.len() != 3 { return false }
+    let .Some(tested) = blank_tested(node.children[0]) else { return false }
+    same_expr(tested, operand) && is_int_literal(node.children[1], "0") && same_expr(node.children[2], operand)
+}
+
+priv fn blank_guarded(node: Expr, op: str, operand: Expr, zero_left: bool) -> bool {
+    if node.kind != "conditional" || node.children.len() != 3 || !is_blank(node.children[1]) { return false }
+    let computed: view Expr = node.children[2]
+    let .Some(tested) = blank_tested(node.children[0]) else { return false }
+    if !same_expr(tested, operand) || computed.kind != "binary" || computed.op != op || computed.children.len() != 2 {
+        return false
+    }
+    let zero: u64 = if zero_left { 0 } else { 1 }
+    is_int_literal(computed.children[zero], "0") && same_expr(computed.children[1 - zero], operand)
+}
+
+priv fn whole(value: Option<i64>) -> SortVal fails { Fail } {
+    let .Some(n) = value else { fail unsupported() }
+    if n < WHOLE_MIN || n > WHOLE_MAX { fail unsupported() }
+    .Int(n)
+}
+
+priv fn finite(value: f64) -> SortVal fails { Fail } {
+    if !std.f64.is_finite(value) { fail unsupported() }
+    .Float(value)
+}
+
+priv fn as_float(value: SortVal) -> f64 fails { Fail } {
+    match value {
+        .Int(n) => n.to_f64(),
+        .Float(x) => x,
+        .None | .Str(_) | .DataType(_) => fail unsupported(),
+    }
+}
+
+priv fn fold_whole(op: str, a: i64, b: i64) -> SortVal fails { Fail } {
+    if op == "div" {
+        let limit = EXACT_DOUBLE_INTEGER
+        if b == 0 || a > limit || a < -limit || b > limit || b < -limit { fail unsupported() }
+        return finite(a.to_f64() / b.to_f64())?
+    }
+    let left = std.bigint.BigInt.from_i64(a)
+    let right = std.bigint.BigInt.from_i64(b)
+    let result = if op == "add" {
+        left.add(right)
+    } else if op == "sub" {
+        left.sub(right)
+    } else if op == "mul" {
+        left.mul(right)
+    } else {
+        fail unsupported()
+    }
+    whole((try result.to_i64_checked()).ok())?
+}
+
+priv fn fold_sort(op: str, left: SortVal, right: SortVal) -> SortVal fails { Fail } {
+    if left is .Int(a) {
+        if right is .Int(b) { return fold_whole(op, a, b)? }
+    }
+    let a = as_float(left)?
+    let b = as_float(right)?
+    if op == "add" { return finite(a + b)? }
+    if op == "sub" { return finite(a - b)? }
+    if op == "mul" { return finite(a * b)? }
+    if op == "div" && b != 0.0 { return finite(a / b)? }
+    fail unsupported()
+}
+
+priv fn literal_sort(value: ExprVal) -> SortResult fails { Fail } {
+    match value {
+        .Null => SortResult { sort: .Blank },
+        .Bool(_) => SortResult { sort: .Boolean },
+        .Str(text) => SortResult { sort: .Text, val: .Str(text.clone()) },
+        .Int(digits) => SortResult { sort: .Number, val: whole((try std.num.parse_i64(digits)).ok())? },
+        .Float(x) => SortResult { sort: .Number, val: finite(x)? },
+    }
+}
+
+priv fn aggregate_sort(node: Expr) -> SortResult fails { Fail } {
+    if node.children.len() != 1 { fail unsupported() }
+    if node.name == "sum" && node.children[0].kind == "conditional" && count_indicator(node.children[0]) {
+        return SortResult { sort: .NumericOrBlank }
+    }
+    if node.children[0].kind != "field_ref" { fail unsupported() }
+    if node.name == "sum" || node.name == "avg" { return SortResult { sort: .NumericOrBlank } }
+    if node.name == "min" || node.name == "max" { return SortResult { sort: .Scalar } }
+    fail unsupported()
+}
+
+priv fn require_numeric_or_blank(node: Expr, mut uses_blank: bool) fails { Fail } {
+    if classify_node(node, mut uses_blank)?.sort != Sort.NumericOrBlank { fail unsupported() }
+}
+
+priv fn blank_template(node: Expr, tested: Expr, mut uses_blank: bool) -> SortResult fails { Fail } {
+    let when_blank: view Expr = node.children[1]
+    let otherwise: view Expr = node.children[2]
+    let direct = tested.kind == "measure_ref"
+    let sort = Sort.NumericOrBlank
+    if is_int_literal(when_blank, "0") && same_expr(otherwise, tested) {
+        sort = Sort.Numeric
+    } else {
+        if otherwise.kind != "binary" { fail unsupported() }
+        let op = otherwise.op.clone()
+        if op != "add" && op != "sub" { fail unsupported() }
+        let guarded = is_blank(when_blank)
+            && (blank_guarded(node, op, tested, true) || blank_guarded(node, op, tested, false))
+        if !guarded {
+            if otherwise.children.len() != 2 { fail unsupported() }
+            let right: view Expr = otherwise.children[1]
+            if right.kind != "conditional" || right.children.is_empty() || !same_expr(otherwise.children[0], tested) {
+                fail unsupported()
+            }
+            let .Some(operand) = blank_tested(right.children[0]) else { fail unsupported() }
+            if !zero_filled(right, operand) || !blank_guarded(when_blank, op, operand, true) { fail unsupported() }
+            if operand.kind != "measure_ref" { require_numeric_or_blank(operand, mut uses_blank)? }
+        }
+    }
+    if !direct { require_numeric_or_blank(tested, mut uses_blank)? }
+    uses_blank = true
+    SortResult { sort }
+}
+
+priv fn switch_type(node: Expr, result: SortResult) -> Option<str> fails { Fail } {
+    if result.sort == Sort.Switch {
+        let .DataType(data_type) = result.val else { fail unsupported() }
+        return data_type.clone()
+    }
+    if node.kind != "literal" { fail unsupported() }
+    if node.value is .Null { .None } else { .Some(node.data_type.clone()) }
+}
+
+priv fn conditional_sort(node: Expr, mut uses_blank: bool) -> SortResult fails { Fail } {
+    if node.children.len() != 3 { fail unsupported() }
+    if blank_tested(node.children[0]) is .Some(tested) { return blank_template(node, tested, mut uses_blank)? }
+    let condition = classify_node(node.children[0], mut uses_blank)?
+    let result = classify_node(node.children[1], mut uses_blank)?
+    let fallback = classify_node(node.children[2], mut uses_blank)?
+    if condition.sort != Sort.Boolean && condition.sort != Sort.Predicate { fail unsupported() }
+    if node.children[1].kind != "literal" { fail unsupported() }
+    let result_type = switch_type(node.children[1], result)?
+    let fallback_type = switch_type(node.children[2], fallback)?
+    if result_type is .Some(a) {
+        if fallback_type is .Some(b) && a != b { fail unsupported() }
+        return SortResult { sort: .Switch, val: .DataType(.Some(a.clone())) }
+    }
+    SortResult { sort: .Switch, val: .DataType(fallback_type) }
+}
+
+priv fn negated_sort(node: Expr, mut uses_blank: bool) -> SortResult fails { Fail } {
+    if node.op != "neg" || node.children.len() != 1 { fail unsupported() }
+    let operand = classify_node(node.children[0], mut uses_blank)?
+    if operand.sort != Sort.Number { fail unsupported() }
+    let val: SortVal = match operand.val {
+        .Int(n) => whole(.Some(0 - n))?,
+        .Float(x) => finite(-x)?,
+        .None | .Str(_) | .DataType(_) => fail unsupported(),
+    }
+    SortResult { sort: .Number, val }
+}
+
+priv fn concat_sort(left: SortResult, right: SortResult) -> SortResult fails { Fail } {
+    let combined = ""
+    for value in [left.val.clone(), right.val.clone()] {
+        match value {
+            .Str(text) => combined.push(text),
+            .Int(n) => combined.push_i64(n),
+            .None | .Float(_) | .DataType(_) => fail unsupported(),
+        }
+    }
+    SortResult { sort: .Text, val: .Str(combined) }
+}
+
+priv fn is_additive(sort: Sort) -> bool { sort == Sort.Number || sort == Sort.Numeric }
+
+priv fn is_factor(sort: Sort) -> bool { sort == Sort.Number || sort == Sort.NumericOrBlank }
+
+priv fn binary_sort(node: Expr, mut uses_blank: bool) -> SortResult fails { Fail } {
+    if node.children.len() != 2 { fail unsupported() }
+    let left = classify_node(node.children[0], mut uses_blank)?
+    let right = classify_node(node.children[1], mut uses_blank)?
+    if node.op == "eq" {
+        let kind = node.children[0].kind.clone()
+        if (kind != "literal" && kind != "field_ref") || right.sort != Sort.Blank { fail unsupported() }
+        return SortResult { sort: .Predicate }
+    }
+    if node.op == "concat" { return concat_sort(left, right)? }
+    if left.sort == Sort.Number && right.sort == Sort.Number {
+        return SortResult { sort: .Number, val: fold_sort(node.op, left.val, right.val)? }
+    }
+    if (node.op == "add" || node.op == "sub") && is_additive(left.sort) && is_additive(right.sort) {
+        uses_blank = true
+        return SortResult { sort: .Numeric }
+    }
+    if node.op == "mul" && is_factor(left.sort) && is_factor(right.sort) { return SortResult { sort: .NumericOrBlank } }
+    fail unsupported()
+}
+
+priv fn classify_node(node: Expr, mut uses_blank: bool) -> SortResult fails { Fail } {
+    if node.kind == "literal" { return literal_sort(node.value)? }
+    if node.kind == "field_ref" || node.kind == "measure_ref" { return SortResult { sort: .Scalar } }
+    if node.kind == "agg" { return aggregate_sort(node)? }
+    if node.kind == "conditional" { return conditional_sort(node, mut uses_blank)? }
+    if node.kind == "unary" { return negated_sort(node, mut uses_blank)? }
+    if node.kind == "binary" { return binary_sort(node, mut uses_blank)? }
+    fail unsupported()
+}
+
+priv fn classify_lowered(expr: Expr) -> Classified fails { Fail } {
+    let _ = validate_expression(expr)?
+    let uses_blank = false
+    let result = classify_node(expr, mut uses_blank)?
+    Classified { sort: result.sort, uses_blank }
+}
+
+priv fn collect_measures(node: Expr, mut out: std.BTreeSet<str>, mut work: Work) fails { Fail } {
+    tick(mut work)?
+    for child in node.children { collect_measures(child, mut out, mut work)? }
+    if node.kind == "measure_ref" { let _ = out.insert(node.name.clone()) }
+}
+
+priv struct Measure {
+    name: str
+    expression: Option<Expr>
+}
+
+priv fn numeric_measure_costs(
+    measures: Vec<Measure>,
+    column_types: std.BTreeMap<(str, str), str>,
+    mut work: Work,
+) -> std.BTreeMap<str, Option<u64>> fails { Fail } {
+    let slots = std.BTreeMap.new<str, u64>()
+    let dependents: Vec<Vec<u64>> = []
+    let waiting: Vec<u64> = []
+    let last: Vec<u64> = []
+    for i in 0..measures.len() {
+        if slots.get_cloned(measures[i].name) is .Some(slot) {
+            last[slot] = i
+        } else {
+            slots.insert(measures[i].name.clone(), last.len())
+            dependents.push([])
+            waiting.push(0)
+            last.push(i)
+        }
+    }
+    for measure in measures {
+        tick(mut work)?
+        let targets = std.BTreeSet.new<str>()
+        if measure.expression is .Some(expr) { collect_measures(expr, mut targets, mut work)? }
+        let own = slots.get_cloned(measure.name) ?? 0
+        for target in targets.to_vec_cloned() {
+            let .Some(slot) = slots.get_cloned(target) else { continue }
+            dependents[slot].push(own)
+            waiting[own] += 1
+        }
+    }
+    let ready: Vec<u64> = [slot for slot in 0..waiting.len() if waiting[slot] == 0]
+    let costs = std.BTreeMap.new<str, Option<u64>>()
+    while (try ready.pop()).ok() is .Some(slot) {
+        tick(mut work)?
+        let measure: view Measure = measures[last[slot]]
+        let cost: Option<u64> = .None
+        if measure.expression is .Some(expr) { cost = numeric_measure_cost(expr, costs, column_types) }
+        costs.insert(measure.name.clone(), cost)
+        for dependent in dependents[slot] {
+            waiting[dependent] -= 1
+            if waiting[dependent] == 0 { ready.push(dependent) }
+        }
+    }
+    costs
+}
+
+priv fn known_cost(costs: std.BTreeMap<str, Option<u64>>, name: str) -> Option<u64> {
+    let .Some(cost) = costs.get_cloned(name) else { return .None }
+    cost
+}
+
+priv fn add_cost(
+    node: Expr,
+    costs: std.BTreeMap<str, Option<u64>>,
+    column_types: std.BTreeMap<(str, str), str>,
+    mut total: u64,
+) -> bool {
+    if node.kind == "measure_ref" {
+        let .Some(cost) = known_cost(costs, node.name) else { return false }
+        total += cost
+    } else {
+        total += 1
+    }
+    if node.kind == "literal" && node.value is .Float(_) { return false }
+    if node.kind == "agg" {
+        if node.children.is_empty() || node.name != "sum" || node.children[0].entity.is_empty() { return false }
+        let key = (node.children[0].entity.clone(), node.children[0].name.clone())
+        if (column_types.get_cloned(key) ?? "") != "integer" { return false }
+    }
+    if total > MAX_VISITS { return false }
+    for child in node.children {
+        if !add_cost(child, costs, column_types, mut total) { return false }
+    }
+    true
+}
+
+priv fn numeric_measure_cost(
+    expression: Expr,
+    costs: std.BTreeMap<str, Option<u64>>,
+    column_types: std.BTreeMap<(str, str), str>,
+) -> Option<u64> {
+    if expression.kind == "measure_ref" { return known_cost(costs, expression.name) }
+    let .Ok(classified) = try classify_lowered(expression) else { return .None }
+    let numeric = is_additive(classified.sort) || classified.sort == Sort.NumericOrBlank
+    let total: u64 = 0
+    if numeric && add_cost(expression, costs, column_types, mut total) { .Some(total) } else { .None }
+}

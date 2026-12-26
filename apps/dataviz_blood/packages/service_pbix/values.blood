@@ -1,0 +1,212 @@
+namespace dv.service_pbix
+
+priv const TWO_POW_63: f64 = 9223372036854775808.0
+priv const TWO_POW_64: f64 = 18446744073709551616.0
+priv const TWO_POW_127: f64 = 170141183460469231731687303715884105728.0
+priv const EXACT_INTEGERS: i64 = 9007199254740992
+priv const CURRENCY_SCALE: f64 = 10000.0
+
+pub enum ColumnValues {
+    Integers(Vec<Option<i64>>)
+    Floats(Vec<Option<f64>>)
+    Booleans(Vec<Option<bool>>)
+    Texts(Vec<Option<str>>)
+}
+
+pub fn ColumnValues.len(values: ColumnValues) -> u64 {
+    match values {
+        .Integers(items) => items.len()
+        .Floats(items) => items.len()
+        .Booleans(items) => items.len()
+        .Texts(items) => items.len()
+    }
+}
+
+priv fn bad_value() -> PbixModelError { invalid("invalid_row_value") }
+
+priv fn positive_zero(value: f64) -> f64 { if value == 0.0 { 0.0 } else { value } }
+
+priv fn finite(value: f64) -> f64 fails { PbixModelError } {
+    if !std.f64.is_finite(value) { fail bad_value() }
+    positive_zero(value)
+}
+
+priv fn encoded(id: u64, base_id: f64, magnitude: f64) -> f64 { (id.to_f64() + base_id) / magnitude }
+
+priv fn entry<T: std.Clone>(items: Vec<T>, id: Option<u64>) -> Option<T> fails { PbixModelError } {
+    let .Some(value) = id else { return .None }
+    if value == XM_DATA_ID_NULL { return .None }
+    if value < XM_FIRST_DATA_ID || value - XM_FIRST_DATA_ID >= items.len() { fail bad_value() }
+    .Some(items[value - XM_FIRST_DATA_ID].clone())
+}
+
+priv fn currency(raw: dv.wide.Wide) -> f64 fails { PbixModelError } {
+    if raw.to_i64() is .Some(small) && small <= EXACT_INTEGERS && small >= -EXACT_INTEGERS {
+        return positive_zero(small.to_f64() / CURRENCY_SCALE)
+    }
+    finite(dv.pycompat.parse_float(raw.text(4)) ?? fail bad_value())?
+}
+
+@overflow(wrap)
+priv fn add_unsigned(value: dv.wide.Wide, add: u64) -> dv.wide.Wide {
+    let low = value.low + add
+    dv.wide.Wide { low, high: if low < add { value.high + 1 } else { value.high } }
+}
+
+priv fn wide_from_integral(value: f64) -> dv.wide.Wide {
+    if value >= TWO_POW_127 { return dv.wide.Wide { low: std.u64.MAX, high: std.i64.MAX } }
+    if value < -TWO_POW_127 { return dv.wide.Wide { low: 0, high: std.i64.MIN } }
+    if value >= -TWO_POW_63 && value < TWO_POW_63 { return dv.wide.Wide.from_i64(value.to_i64()) }
+    let high = std.f64.floor(value / TWO_POW_64)
+    dv.wide.Wide { low: (value - high * TWO_POW_64).to_u64(), high: high.to_i64() }
+}
+
+priv fn shifted_currency(id: u64, base_id: f64) -> f64 fails { PbixModelError } {
+    let base = wide_from_integral(base_id)
+    if base.high == std.i64.MAX && std.u64.MAX - base.low < id { fail bad_value() }
+    currency(add_unsigned(base, id))?
+}
+
+priv fn integer_column(decoder: ColumnDecoder, ids: [Option<u64>]) -> Vec<Option<i64>> fails { PbixModelError } {
+    let values = Vec.with_capacity<Option<i64>>(ids.len)
+    match decoder.mode {
+        .Absent => { for _ in ids { values.push(.None) } }
+        .Dictionary(.Integers(items)) => { for id in ids { values.push(entry(items, id)?) } }
+        .Hidx { base_id, magnitude, scaled } => for item in ids {
+            let .Some(id) = item else {
+                values.push(.None)
+                continue
+            }
+            if scaled is .Some(offset) {
+                values.push(.Some(decode_scaled_value(id, offset)?))
+                continue
+            }
+            let value = encoded(id, base_id, magnitude)
+            if !std.f64.is_finite(value) || value != std.f64.trunc(value) { fail bad_value() }
+            if value < -TWO_POW_63 || value >= TWO_POW_63 { fail bad_value() }
+            values.push(.Some(value.to_i64()))
+        }
+        _ => fail bad_value()
+    }
+    values
+}
+
+priv fn double_column(decoder: ColumnDecoder, ids: [Option<u64>]) -> Vec<Option<f64>> fails { PbixModelError } {
+    let values = Vec.with_capacity<Option<f64>>(ids.len)
+    match decoder.mode {
+        .Absent => { for _ in ids { values.push(.None) } }
+        .Dictionary(.Floats(items)) => for id in ids {
+            values.push(if entry(items, id)? is .Some(value) { .Some(finite(value)?) } else { .None })
+        }
+        .Dictionary(.Integers(items)) => for id in ids {
+            values.push(if entry(items, id)? is .Some(value) { .Some(positive_zero(value.to_f64())) } else { .None })
+        }
+        .Hidx { base_id, magnitude, .. } => for item in ids {
+            values.push(if item is .Some(id) { .Some(finite(encoded(id, base_id, magnitude))?) } else { .None })
+        }
+        _ => fail bad_value()
+    }
+    values
+}
+
+priv fn decimal_column(decoder: ColumnDecoder, ids: [Option<u64>]) -> Vec<Option<f64>> fails { PbixModelError } {
+    let values = Vec.with_capacity<Option<f64>>(ids.len)
+    match decoder.mode {
+        .Absent => { for _ in ids { values.push(.None) } }
+        .Dictionary(.Integers(items)) => for id in ids {
+            values.push(if entry(items, id)? is .Some(value) { .Some(currency(dv.wide.Wide.from_i64(value))?) } else { .None })
+        }
+        .Dictionary(.Floats(items)) => for id in ids {
+            values.push(if entry(items, id)? is .Some(value) { .Some(finite(finite(value)? / CURRENCY_SCALE)?) } else { .None })
+        }
+        .Hidx { base_id, magnitude, scaled } => {
+            let exact = magnitude == 1.0 && base_id == std.f64.trunc(base_id)
+            for item in ids {
+                let .Some(id) = item else {
+                    values.push(.None)
+                    continue
+                }
+                if scaled is .Some(offset) {
+                    values.push(.Some(currency(dv.wide.Wide.from_i64(decode_scaled_value(id, offset)?))?))
+                    continue
+                }
+                values.push(.Some(if exact {
+                    shifted_currency(id, base_id)?
+                } else {
+                    finite(encoded(id, base_id, magnitude) / CURRENCY_SCALE)?
+                }))
+            }
+        }
+        _ => fail bad_value()
+    }
+    values
+}
+
+priv fn boolean_column(decoder: ColumnDecoder, ids: [Option<u64>]) -> Vec<Option<bool>> fails { PbixModelError } {
+    let values = Vec.with_capacity<Option<bool>>(ids.len)
+    match decoder.mode {
+        .Absent => { for _ in ids { values.push(.None) } }
+        .Dictionary(.Integers(items)) => for id in ids {
+            values.push(if entry(items, id)? is .Some(value) { .Some(value != 0) } else { .None })
+        }
+        .Hidx { base_id, magnitude, .. } => for item in ids {
+            values.push(if item is .Some(id) { .Some(finite(encoded(id, base_id, magnitude))? != 0.0) } else { .None })
+        }
+        _ => fail bad_value()
+    }
+    values
+}
+
+priv fn string_column(decoder: ColumnDecoder, ids: [Option<u64>]) -> Vec<Option<str>> fails { PbixModelError } {
+    let values = Vec.with_capacity<Option<str>>(ids.len)
+    match decoder.mode {
+        .Absent => { for _ in ids { values.push(.None) } }
+        .Dictionary(.Strings(items)) => { for id in ids { values.push(entry(items, id)?) } }
+        _ => fail bad_value()
+    }
+    values
+}
+
+priv fn date_text(decoder: ColumnDecoder, id: Option<u64>) -> Option<str> fails { PbixModelError } {
+    match decoder.mode {
+        .Absent => .None
+        .Dictionary(.Floats(items)) => if entry(items, id)? is .Some(days) { .Some(excel_days_text(days)?) } else { .None }
+        .Dictionary(.Integers(items)) => if entry(items, id)? is .Some(days) { .Some(excel_whole_days_text(days)?) } else { .None }
+        .Hidx { base_id, magnitude, .. } => if id is .Some(value) { .Some(excel_days_text(encoded(value, base_id, magnitude))?) } else { .None }
+        _ => fail bad_value()
+    }
+}
+
+priv fn date_column(decoder: ColumnDecoder, ids: [Option<u64>], check_date_part: bool, mut whole_days: bool) -> Vec<Option<str>> fails { PbixModelError } {
+    if decoder.mode is .Dictionary(.Strings(_)) { fail bad_value() }
+    let values = Vec.with_capacity<Option<str>>(ids.len)
+    for i in 0..ids.len {
+        if i > 0 && ids[i] == ids[i - 1] {
+            values.push(values[i - 1].clone())
+            continue
+        }
+        let text = date_text(decoder, ids[i])?
+        if text is .Some(value) {
+            if check_date_part && !is_valid_naive_temporal(value) { fail PbixModelError.unsupported("relationship_join_date_part_only") }
+            if whole_days && !is_whole_day_text(value) { whole_days = false }
+        } else {
+            whole_days = false
+        }
+        values.push(text)
+    }
+    values
+}
+
+pub fn materialize_column_slice(
+    decoder: ColumnDecoder, kind: str, ids: [Option<u64>], check_date_part: bool, mut whole_days: bool,
+) -> ColumnValues fails { PbixModelError } {
+    match kind {
+        "int64" => .Integers(integer_column(decoder, ids)?)
+        "double" => .Floats(double_column(decoder, ids)?)
+        "decimal" => .Floats(decimal_column(decoder, ids)?)
+        "boolean" => .Booleans(boolean_column(decoder, ids)?)
+        "string" => .Texts(string_column(decoder, ids)?)
+        "dateTime" => .Texts(date_column(decoder, ids, check_date_part, mut whole_days)?)
+        _ => fail invalid("invalid_table_schema")
+    }
+}

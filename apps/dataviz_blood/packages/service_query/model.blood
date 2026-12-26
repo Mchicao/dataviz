@@ -1,0 +1,215 @@
+namespace dv.service_query
+
+pub struct Expression {
+    pub kind: str = ""
+    pub value: std.json.Value = std.json.Value.Null
+    pub data_type: str = "unknown"
+    pub name: str = ""
+    pub entity: str = ""
+    pub op: str = ""
+    pub distinct: bool = false
+    pub children: Vec<Expression> = []
+}
+
+pub struct SelectItem {
+    pub expression: Expression
+    pub alias: str
+}
+
+pub struct Predicate {
+    pub op: str
+    pub expression: Expression
+    pub values: Vec<std.json.Value>
+    pub context: bool = false
+}
+
+pub struct SortKey {
+    pub expression: Expression
+    pub direction: str
+}
+
+pub struct QuerySpec {
+    pub from_datasource: str
+    pub select: Vec<SelectItem>
+    pub filters: Vec<Predicate>
+    pub group_by: Vec<Expression>
+    pub sort_by: Vec<SortKey>
+    pub limit: Option<u64>
+    pub parameters: std.BTreeMap<str, std.json.Value>
+    pub selections: Vec<Predicate>
+    pub offset: Option<u64>
+    pub facts: Vec<str> = []
+    pub omit_blank_rows: bool = false
+    pub blanks_as_zero: bool = false
+}
+
+pub struct Field {
+    pub name: str
+    pub source_column: Option<str>
+    pub data_type: str
+    pub expression: Option<Expression>
+}
+
+pub struct Entity {
+    pub name: str
+    pub fields: Vec<Field>
+}
+
+pub struct RowPolicy {
+    pub entity: str
+    pub expression: Expression
+    pub roles: Vec<str>
+}
+
+pub struct Metric {
+    pub name: str
+    pub entity: str
+    pub expression: Expression
+}
+
+pub struct Parameter {
+    pub name: str
+    pub default_value: std.json.Value
+}
+
+pub struct Relationship {
+    pub from_entity: str
+    pub from_fields: Vec<str>
+    pub to_entity: str
+    pub to_fields: Vec<str>
+    pub cardinality: str
+    pub cross_filter: str
+    pub active: bool
+    pub join_key_mode: str
+}
+
+pub struct SemanticModel {
+    pub entities: Vec<Entity>
+    pub relationships: Vec<Relationship>
+    pub metrics: Vec<Metric>
+    pub parameters: Vec<Parameter>
+    pub rls_intents: Vec<RowPolicy>
+}
+
+pub fn QuerySpec.new(source: str) -> QuerySpec {
+    QuerySpec {
+        from_datasource: source.clone(), select: [], filters: [], group_by: [], sort_by: [], limit: .None,
+        parameters: std.BTreeMap.new<str, std.json.Value>(), selections: [], offset: .None,
+    }
+}
+
+pub fn SemanticModel.empty() -> SemanticModel {
+    SemanticModel { entities: [], relationships: [], metrics: [], parameters: [], rls_intents: [] }
+}
+
+fn Expression.with_children(e: Expression, move children: Vec<Expression>) -> Expression {
+    Expression {
+        kind: e.kind.clone(),
+        value: e.value.clone(),
+        data_type: e.data_type.clone(),
+        name: e.name.clone(),
+        entity: e.entity.clone(),
+        op: e.op.clone(),
+        distinct: e.distinct,
+        children,
+    }
+}
+
+pub fn Expression.field(name: str) -> Expression {
+    Expression { kind: "field_ref", name: name.clone() }
+}
+
+priv fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && x.text == y.text,
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_value(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same_value(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn same_expression(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op || a.data_type != b.data_type
+        || a.distinct != b.distinct || a.children.len() != b.children.len() || !same_value(a.value, b.value) {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !same_expression(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn position_of(items: [Expression], wanted: Expression) -> Option<u64> {
+    for i in 0..items.len() {
+        if same_expression(items[i], wanted) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn collect_fields(e: Expression, mut names: std.BTreeSet<str>) {
+    if e.kind == "field_ref" { let _ = names.insert(e.name.clone()) }
+    for child in e.children { collect_fields(child, mut names) }
+}
+
+priv fn field_names(e: Expression) -> Vec<str> {
+    let names = std.BTreeSet.new<str>()
+    collect_fields(e, mut names)
+    names.to_vec_cloned()
+}
+
+priv fn contains_kind(e: Expression, kind: str) -> bool {
+    if e.kind == kind { return true }
+    for child in e.children {
+        if contains_kind(child, kind) { return true }
+    }
+    false
+}
+
+priv fn is_name(e: Expression) -> bool { e.kind == "field_ref" || e.kind == "measure_ref" }
+
+priv fn item_name(item: SelectItem) -> view str from item {
+    if item.alias.is_empty() && is_name(item.expression) { item.expression.name } else { item.alias }
+}
+
+priv fn physical_name(field: Field) -> str {
+    if field.source_column is .Some(name) && !name.is_empty() { return name.clone() }
+    field.name.clone()
+}
+
+priv fn find_entity(model: SemanticModel, name: str) -> Option<view Entity> {
+    for i in 0..model.entities.len() {
+        if model.entities[i].name == name { return .Some(model.entities[i]) }
+    }
+    .None
+}
+
+priv fn find_field(model: SemanticModel, entity: str, name: str) -> Option<view Field> {
+    let owner = find_entity(model, entity)?
+    for i in 0..owner.fields.len() {
+        if owner.fields[i].name == name { return .Some(owner.fields[i]) }
+    }
+    .None
+}
+
+priv fn listed_in(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted { return true }
+    }
+    false
+}

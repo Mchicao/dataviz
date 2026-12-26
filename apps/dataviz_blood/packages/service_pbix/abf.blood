@@ -1,0 +1,238 @@
+namespace dv.service_pbix
+
+priv const SINGLE_THREAD_SIGNATURE: str = "This backup was created using XPress9 compression."
+priv const MULTI_THREAD_SIGNATURE: str = "This backup was created using multithreaded XPrs9."
+priv const STREAM_STORAGE_SIGNATURE: str = "STREAM_STORAGE_SIGNATURE_)!@#$%^&*("
+priv const HEADER_OFFSET: u64 = 72
+priv const HEADER_PAGE_END: u64 = 4096
+priv const COMPRESSED_SIGNATURE_BYTES: u64 = 102
+priv const MAX_CHUNK_GROUPS: u64 = 1000000
+
+pub struct FileLogEntry {
+    pub path: str
+    pub file_name: str
+    pub storage_path: str
+    pub size: u64
+    pub size_from_log: u64
+    pub offset_header: u64
+}
+
+pub struct AbfDataModel {
+    pub buffer: Vec<u8>
+    pub file_log: Vec<FileLogEntry>
+    priv file_index: std.BTreeMap<str, u64>
+    pub error_code: bool
+    pub apply_compression: bool
+}
+
+@derive(Copy, Eq)
+priv enum CompressionKind {
+    Uncompressed
+    SingleThreaded
+    MultiThreaded
+}
+
+priv fn is_stream_storage(data: [u8]) -> bool {
+    if data.len < HEADER_OFFSET || data[0] != 0xff || data[1] != 0xfe { return false }
+    for i in 0..STREAM_STORAGE_SIGNATURE.len() {
+        if data[2 + i * 2] != STREAM_STORAGE_SIGNATURE.byte(i) || data[3 + i * 2] != 0 { return false }
+    }
+    true
+}
+
+priv fn detect_compression(data: [u8]) -> CompressionKind fails { PbixModelError } {
+    if is_stream_storage(data) { return .Uncompressed }
+    if data.len < COMPRESSED_SIGNATURE_BYTES { fail invalid("RuntimeError") }
+    let decoded = utf16_without_strays(data[0..COMPRESSED_SIGNATURE_BYTES])
+    if decoded.contains(SINGLE_THREAD_SIGNATURE) { return .SingleThreaded }
+    if decoded.contains(MULTI_THREAD_SIGNATURE) { return .MultiThreaded }
+    fail invalid("RuntimeError")
+}
+
+priv fn read_word(data: [u8], mut at: u64) -> u64 fails { PbixModelError } {
+    if data.len - at < 8 { fail invalid("data_model_truncated") }
+    at += 8
+    std.bytes.load_u64_le(data, at - 8)
+}
+
+priv fn decode_group_chunk(
+    data: [u8], mut at: u64, mut decoder: Xpress9Decoder, mut out: Vec<u8>, mut budget: DecodeBudget,
+) needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let sizes = read_word(data, mut at)?
+    let plain = sizes & 0xffffffff
+    let packed = sizes >> 32
+    if packed > data.len - at { fail invalid("data_model_truncated") }
+    if plain > std.u64.saturating_sub(budget.memory_cap(), out.len()) { fail memory_error() }
+    budget.reserve(packed)?
+    if packed > 0 { budget.check_deadline()? }
+    decoder.decode_chunk(data[at..at + packed], plain, mut out)?
+    budget.release(packed)
+    at += packed
+}
+
+priv fn decompress_groups(data: [u8], mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    let at = COMPRESSED_SIGNATURE_BYTES
+    let main_chunks = read_word(data, mut at)?
+    let prefix_chunks = read_word(data, mut at)?
+    let prefix_threads = read_word(data, mut at)?
+    let main_threads = read_word(data, mut at)?
+    let _ = read_word(data, mut at)?
+    if prefix_threads > MAX_CHUNK_GROUPS || main_threads > MAX_CHUNK_GROUPS || prefix_chunks > MAX_CHUNK_GROUPS || main_chunks > MAX_CHUNK_GROUPS {
+        fail memory_error()
+    }
+    let out: Vec<u8> = []
+    for main in [false, true] {
+        let threads = if main { main_threads } else { prefix_threads }
+        let chunks = if main { main_chunks } else { prefix_chunks }
+        if chunks == 0 { continue }
+        for _ in 0..threads {
+            let decoder = Xpress9Decoder.new(out.len())
+            for _ in 0..chunks { decode_group_chunk(data, mut at, mut decoder, mut out, mut budget)? }
+        }
+    }
+    out
+}
+
+priv fn decompress_stream(move data: Vec<u8>, mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    let input = data.view_of()
+    match detect_compression(input)? {
+        .Uncompressed => {
+            budget.reserve(input.len)?
+            budget.check_deadline()?
+            budget.release(input.len)
+            data
+        }
+        .SingleThreaded => {
+            let at = COMPRESSED_SIGNATURE_BYTES
+            let out: Vec<u8> = []
+            let decoder = Xpress9Decoder.new(0)
+            while at < input.len { decode_group_chunk(input, mut at, mut decoder, mut out, mut budget)? }
+            out
+        }
+        .MultiThreaded => decompress_groups(input, mut budget)?
+    }
+}
+
+pub fn AbfDataModel.from_bytes(move data: Vec<u8>, mut budget: DecodeBudget) -> AbfDataModel needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let buffer = decompress_stream(move data, mut budget)?
+    budget.check_deadline()?
+    parse_abf_container(move buffer)?
+}
+
+pub fn AbfDataModel.has_file(model: AbfDataModel, file_name: str) -> bool { model.file_index.contains(file_name) }
+
+pub fn AbfDataModel.member(model: AbfDataModel, file_name: str, mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    let index = model.file_index.get_cloned(file_name) ?? fail invalid("missing_abf_member")
+    let entry: view FileLogEntry = model.file_log[index]
+    let raw = checked_member(model.buffer.view_of(), entry.offset_header, entry.size, model.error_code, "abf_member_truncated", "abf_member_out_of_bounds")?
+    if !model.apply_compression { return raw.to_vec() }
+    xpress8_decompress_chunked(raw, entry.size_from_log, mut budget)?
+}
+
+priv fn checked_member(buffer: [u8], start: u64, size: u64, trailer: bool, truncated: str, outside: str) -> [u8] from { buffer } fails { PbixModelError } {
+    if trailer && size < 4 { fail invalid(truncated) }
+    let len = if trailer { size - 4 } else { size }
+    if start > buffer.len || len > buffer.len - start { fail invalid(outside) }
+    buffer[start..start + len]
+}
+
+priv struct StoredFile {
+    path: str
+    size: u64
+    offset_header: u64
+}
+
+priv fn stored_files(directory: XmlElement) -> Vec<StoredFile> fails { PbixModelError } {
+    let files: Vec<StoredFile> = []
+    for entry in directory.children {
+        if entry.tag != "BackupFile" { continue }
+        let path = entry.child_text("Path") ?? fail invalid("abf_vd_field")
+        files.push(StoredFile { path, size: entry.number("Size")?, offset_header: entry.number("m_cbOffsetHeader")? })
+    }
+    files
+}
+
+priv fn last_path_part(path: str) -> str {
+    let start: u64 = if std.bytes.rfind_byte(path, '\\') is .Some(at) { at + 1 } else { 0 }
+    path[start..].clone()
+}
+
+priv fn persist_prefix(log: XmlElement) -> str {
+    let seen: u64 = 0
+    for groups in log.children {
+        if groups.tag != "FileGroups" { continue }
+        for group in groups.children {
+            if group.tag != "FileGroup" { continue }
+            seen += 1
+            if seen < 2 { continue }
+            return match group.child_text("PersistLocationPath") {
+                .Some(path) => "$path\\"
+                .None => ""
+            }
+        }
+    }
+    ""
+}
+
+priv fn collect_group(
+    group: XmlElement, prefix: str, files: Vec<StoredFile>, by_path: std.BTreeMap<str, u64>, mut matched: Vec<FileLogEntry>,
+) fails { PbixModelError } {
+    for list in group.children {
+        if list.tag != "FileList" { continue }
+        for backup in list.children {
+            if backup.tag != "BackupFile" { continue }
+            let .Some(storage_path) = backup.child_text("StoragePath") else { continue }
+            let .Some(index) = by_path.get_cloned(storage_path) else { continue }
+            let full_path = backup.child_text("Path") ?? ""
+            let size_from_log = backup.number("Size")?
+            let path = if full_path.starts_with(prefix) { full_path[prefix.len()..].clone() } else { full_path }
+            matched.push(FileLogEntry {
+                file_name: last_path_part(path), path, storage_path, size: files[index].size, size_from_log, offset_header: files[index].offset_header,
+            })
+        }
+    }
+}
+
+priv fn is_utf16(bytes: [u8]) -> bool {
+    if bytes.len < 2 { return false }
+    (bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff) || (bytes[0] != 0 && bytes[1] == 0)
+}
+
+priv fn decode_virtual_directory(bytes: [u8]) -> str fails { PbixModelError } {
+    if is_utf16(bytes) { return decode_abf_xml(bytes)? }
+    std.text.from_utf8_slice(bytes) catch { _ => fail invalid("abf_vd_encoding") }
+}
+
+priv fn parse_abf_container(move buffer: Vec<u8>) -> AbfDataModel fails { PbixModelError } {
+    let data = buffer.view_of()
+    if data.len < HEADER_PAGE_END { fail invalid("abf_header_truncated") }
+    let header = parse_abf_xml(decode_abf_xml(data[HEADER_OFFSET..HEADER_PAGE_END])?)?
+    let error_code = header.child_text("ErrorCode") == .Some("true")
+    let apply_compression = header.child_text("ApplyCompression") == .Some("true")
+    let directory_offset = header.number("m_cbOffsetHeader")?
+    let directory_size = header.number("DataSize")?
+    let directory_bytes = checked_member(data, directory_offset, directory_size, false, "", "abf_vd_out_of_bounds")?
+    let files = stored_files(parse_abf_xml(decode_virtual_directory(directory_bytes)?)?)?
+    if files.is_empty() { fail invalid("abf_log_missing") }
+    let last = files.len() - 1
+    let log_bytes = checked_member(data, files[last].offset_header, files[last].size, error_code, "abf_log_truncated", "abf_log_out_of_bounds")?
+    let log = parse_abf_xml(decode_abf_xml(log_bytes)?)?
+    let by_path = std.BTreeMap.new<str, u64>()
+    for i in 0..files.len() { by_path.insert(files[i].path.clone(), i) }
+    let prefix = persist_prefix(log)
+    let matched: Vec<FileLogEntry> = []
+    for groups in log.children {
+        if groups.tag != "FileGroups" { continue }
+        for group in groups.children {
+            if group.tag == "FileGroup" { collect_group(group, prefix, files, by_path, mut matched)? }
+        }
+    }
+    let file_index = std.BTreeMap.new<str, u64>()
+    for i in 0..matched.len() {
+        if !file_index.contains(matched[i].file_name) { file_index.insert(matched[i].file_name.clone(), i) }
+    }
+    AbfDataModel { buffer, file_log: matched, file_index, error_code, apply_compression }
+}

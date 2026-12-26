@@ -1,0 +1,131 @@
+namespace dv.service_pbix
+
+priv const READ_COLUMNS: [(str, str); 21] = [
+    ("model", "defaultmode culture"), ("calculationgroup", ""), ("table", "id name ishidden systemflags"),
+    ("column", "id tableid explicitname inferredname type state explicitdatatype inferreddatatype sourcecolumn expression ishidden iskey formatstring summarizeby sortbycolumnid columnstorageid"),
+    ("partition", "id tableid name type mode state querydefinition partitionstorageid"), ("partitionstorage", "id storageposition segmentmapstorageid"),
+    ("segmentmapstorage", "id recordcount"), ("measure", "id tableid name expression formatstring ishidden state"), ("expression", "id name kind expression"),
+    ("relationship", "id name type state isactive crossfilteringbehavior fromtableid fromcolumnid fromcardinality totableid tocolumnid tocardinality joinondatebehavior"),
+    ("role", "id name modelpermission"), ("rolemembership", "id"), ("tablepermission", "id roleid tableid filterexpression metadatapermission"),
+    ("columnpermission", "id tablepermissionid"), ("hierarchy", "tableid id name"), ("level", "hierarchyid name columnid ordinal"),
+    ("columnstorage", ""), ("dictionarystorage", ""), ("storagefile", ""), ("attributehierarchystorage", ""), ("columnpartitionstorage", ""),
+]
+
+priv fn read_fields(table: SchemaTable) -> u64 {
+    for (name, columns) in READ_COLUMNS {
+        if table.name.view_of() != std.bytes.of_str(name).view_of() || columns.is_empty() { continue }
+        let last: u64 = 0
+        for wanted in columns.split(" ") {
+            for i in 0..table.columns.len() {
+                if table.columns[i].view_of() == std.bytes.of_str(wanted).view_of() { last = std.num.max(last, i + 1) }
+            }
+        }
+        return last
+    }
+    table.columns.len()
+}
+
+priv fn stored_integer(bytes: [u8]) -> i64 {
+    let value: u64 = if bytes.len > 0 && bytes[0] >= 128 { std.u64.MAX } else { 0 }
+    for i in 0..bytes.len { value = value << 8 | bytes[i].to_u64() }
+    value.to_i64()
+}
+
+priv fn stored_text(serial: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    if serial == 0 { return .None }
+    if serial == 8 || serial == 9 { return .Some(std.bytes.of_str("${serial - 8}")) }
+    if serial <= 6 { return .Some(std.bytes.of_str("${stored_integer(bytes)}")) }
+    if serial == 7 { return .Some(b".".to_vec()) }
+    let out: Vec<u8> = []
+    for i in 0..bytes.len {
+        if bytes[i] == 0 { break }
+        out.push(bytes[i])
+    }
+    .Some(out)
+}
+
+priv fn root_number(text: [u8]) -> Option<u64> {
+    if text.len == 0 { return .None }
+    let value: u64 = 0
+    for i in 0..text.len {
+        if !std.text.is_ascii_digit(text[i]) { return .None }
+        value = value * 10 + (text[i] - '0').to_u64()
+        if value > 4294967295 { return .None }
+    }
+    .Some(value)
+}
+
+priv fn schema_row(mut record: Vec<u8>) -> (SchemaRow, bool) fails { PbixModelError } {
+    let (size, start) = sqlite_varint(record.view_of(), 0, record.len()) ?? fail sql_error()
+    if size > record.len() || size <= start { fail sql_error() }
+    let fields: Vec<Option<Vec<u8>>> = []
+    let at = start
+    let body = size
+    let changed = false
+    while at < size && fields.len() < SCHEMA_FIELDS {
+        let (serial, next) = sqlite_varint(record.view_of(), at, size) ?? fail sql_error()
+        let stop = body + serial_size(serial)
+        if stop > record.len() { fail sql_error() }
+        fields.push(stored_text(serial, record[body..stop]))
+        if serial >= 13 && serial % 2 == 1 && (try std.text.from_utf8_slice(record[body..stop])) is .Err {
+            for i in body..stop {
+                if record[i] >= 0x80 { record[i] = '_' }
+            }
+            changed = true
+        }
+        body = stop
+        at = next
+    }
+    while fields.len() < SCHEMA_FIELDS { fields.push(.None) }
+    let root = fields[3].clone() ?? fail sql_error()
+    let row = SchemaRow {
+        kind: fields[0].clone() ?? [], name: fields[1].clone() ?? [], table: fields[2].clone() ?? [], root: root_number(root.view_of()),
+        sql: fields[4].clone() ?? [],
+    }
+    (row, changed)
+}
+
+priv fn read_schema_rows(mut image: Vec<u8>, shape: SqliteGeometry, mut seen: Vec<bool>) -> Vec<SchemaRow> fails { PbixModelError } {
+    let rows: Vec<SchemaRow> = []
+    let leaves: Vec<u64> = []
+    let pending: Vec<(u64, u64)> = [(1, 1)]
+    while (try pending.pop()) is .Ok((number, depth)) {
+        if number == 0 || number > shape.pages || seen[number - 1] || depth > MAX_TREE_DEPTH { fail sql_error() }
+        seen[number - 1] = true
+        let found = read_tree_page(image.view_of(), shape, number, .Table) ?? fail sql_error()
+        if found.cells.is_empty() && number != 1 { fail sql_error() }
+        settle_page(mut image, shape, found, .Some(SCHEMA_FIELDS))
+        let sheet = read_tree_page(image.view_of(), shape, number, .Table) ?? fail sql_error()
+        if sheet.leaf {
+            leaves.push(number)
+            for i in 0..sheet.cells.len() {
+                let record = read_record(mut image, shape, sheet, i) ?? fail sql_error()
+                let (row, changed) = schema_row(mut record.bytes)?
+                if changed { write_record(mut image, record) }
+                rows.push(row)
+            }
+        }
+        let children = tree_children(image.view_of(), sheet)
+        while (try children.pop()) is .Ok(child) { pending.push((child, depth + 1)) }
+    }
+    number_rows(mut image, shape, leaves.view_of())
+    rows
+}
+
+priv fn readable_image(image: [u8]) -> Vec<u8> fails { PbixModelError } {
+    let shape = sqlite_geometry(image)?
+    let out = plain_image(image, shape)
+    let seen: Vec<bool> = []
+    for _ in 0..shape.pages { seen.push(false) }
+    let schema = sqlite_schema(read_schema_rows(mut out, shape, mut seen)?, shape.pages)?
+    for table in schema.tables {
+        if table.without_rowid {
+            let _ = settle_tree(mut out, shape, table.root, .Index, .None, mut seen)
+        } else {
+            let leaves = settle_tree(mut out, shape, table.root, .Table, .Some(read_fields(table)), mut seen)
+            if !table.keyed { number_rows(mut out, shape, leaves.view_of()) }
+        }
+        for root in table.index_roots { let _ = settle_tree(mut out, shape, root, .Index, .None, mut seen) }
+    }
+    out
+}

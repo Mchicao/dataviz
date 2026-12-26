@@ -1,0 +1,102 @@
+namespace dv.pycompat
+
+priv fn one(c: u32) -> str {
+    let out = ""
+    push_code(mut out, c)
+    out
+}
+
+@overflow(wrap)
+priv fn mix(digest: u64, byte: u8) -> u64 { (digest ^ byte.to_u64()) * 0x100000001b3 }
+
+priv fn mix_text(digest: u64, text: str) -> u64 {
+    let out = mix(digest, text.len().to_u8())
+    for i in 0..text.len() { out = mix(out, text.byte(i)) }
+    out
+}
+
+priv fn flags(c: u32, text: str) -> u8 {
+    let out: u8 = 0
+    if is_lower(text) { out |= 1 }
+    if is_upper(text) { out |= 2 }
+    if is_alpha(c) { out |= 4 }
+    if is_alnum(c) { out |= 8 }
+    if is_numeric(c) { out |= 16 }
+    if is_space(c) { out |= 32 }
+    if is_digit(c) { out |= 64 }
+    out
+}
+
+test "every Unicode scalar gives the digest recorded from CPython" {
+    let digest: u64 = 0xcbf29ce484222325
+    let count: u64 = 0
+    for c in 0..0x110000u32 {
+        if c >= 0xd800 && c < 0xe000 { continue }
+        let text = one(c)
+        digest = mix(digest, flags(c, text))
+        digest = mix_text(digest, upper(text))
+        digest = mix_text(digest, lower(text))
+        digest = mix_text(digest, casefold(text))
+        digest = mix_text(digest, strip(text))
+        digest = mix_text(digest, lower("${text}Σ"))
+        digest = mix_text(digest, lower("A${text}Σ"))
+        digest = mix_text(digest, lower("AΣ$text"))
+        digest = mix_text(digest, lower("AΣ${text}A"))
+        count += 1
+    }
+    assert count == 1112064
+    assert digest == 0x7cd9ceb764dfea35
+}
+
+test "floats print as Python prints them" {
+    assert float_repr(0.1) == "0.1"
+    assert float_repr(-0.0) == "-0.0"
+    assert float_repr(100.0) == "100.0"
+    assert float_repr(1234.5) == "1234.5"
+    assert float_repr(0.0001) == "0.0001"
+    assert float_repr(0.00001234) == "1.234e-05"
+    assert float_repr(1e16) == "1e+16"
+    assert float_repr(9999999999999998.0) == "9999999999999998.0"
+    assert float_repr(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert float_repr(5e-324) == "5e-324"
+    assert float_repr(std.f64.INFINITY) == "inf"
+}
+
+test "float text follows Python's rules" {
+    assert parse_float(" 1_000.5 ") == Option.Some(1000.5)
+    assert parse_float("٣.٥") == Option.Some(3.5)
+    assert parse_float(".5") == Option.Some(0.5)
+    assert parse_float("5.") == Option.Some(5.0)
+    assert parse_float("+1e3") == Option.Some(1000.0)
+    assert parse_float("-Infinity") == Option.Some(std.f64.NEG_INFINITY)
+    assert parse_float("1__0").is_none()
+    assert parse_float("_1").is_none()
+    assert parse_float("1_").is_none()
+    assert parse_float("").is_none()
+    assert parse_float("1e").is_none()
+    assert parse_float("0x10").is_none()
+}
+
+test "text helpers match Python" {
+    assert split_whitespace("\u{1c}a\u{1d}b\u{1e}c\u{1f}") == ["a", "b", "c"]
+    assert splitlines("a\r\nb\rc\u{2028}d\n") == ["a", "b", "c", "d"]
+    assert strip_brackets("[[a]b]") == "a]b"
+    assert strip("\u{3000} a b\t") == "a b"
+    assert is_lower("ʕ中2") && is_upper("Σ中2")
+    assert !is_lower("aǅ") && !is_upper("Aǅ") && !is_lower("") && !is_upper("中2")
+}
+
+test "repr quotes and escapes as Python does" {
+    assert repr("it's") == "\"it's\""
+    assert repr("a'b\"c") == "'a\\'b\"c'"
+    assert repr("\t\u{1}\u{7f}\u{ad}\u{200b}é\u{e0001}") == "'\\t\\x01\\x7f\\xad\\u200bé\\U000e0001'"
+}
+
+test "json floats use the shortest exponent" {
+    let cases: Vec<(f64, str)> = [
+        (1e-9, "1e-9"), (1.5e-9, "1.5e-9"), (0.00001, "0.00001"), (0.000015, "0.000015"), (-0.00001, "-0.00001"), (0.0001, "0.0001"),
+        (1e15, "1000000000000000.0"), (1e16, "1e+16"), (-1e16, "-1e+16"), (123456789012345680.0, "1.2345678901234568e+17"), (1e300, "1e+300"),
+        (5e-324, "5e-324"), (-0.0, "-0.0"), (100.0, "100.0"), (9999999999999998.0, "9999999999999998.0"),
+    ]
+    for (value, text) in cases { assert json_float(value) == text }
+}

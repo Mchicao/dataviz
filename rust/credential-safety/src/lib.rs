@@ -1,3 +1,10 @@
+mod carrier;
+
+pub use carrier::{
+    UnsafeCarrier, scan_carrier_text, scan_property_value, scan_request_strings,
+    validate_safe_properties,
+};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use dataviz_pycompat::strip;
@@ -122,7 +129,7 @@ static UNQUOTED: LazyLock<Regex> = LazyLock::new(|| {
 
 static CONNECTION: LazyLock<Regex> = LazyLock::new(|| {
     compile(&format!(
-        r"(?P<key>{secret}{sep}{access}{sep}{key}|{private}{sep}{key}|{signing}{sep}{key}|{password}|{pwd}|{user}[{WS}]+{id}|{uid}|{secret}|{access}{sep}{token})[{WS}]*=[{WS}]*(?P<value>[^;\r\n]+)",
+        r"(?P<key>{secret}{sep}{access}{sep}{key}|{private}{sep}{key}|{signing}{sep}{key}|{password}|{pwd}|{user}[{WS}]+{id}|(?:\b|_){uid}|{secret}|{access}{sep}{token})[{WS}]*=[{WS}]*(?P<value>[^;\r\n]+)",
         password = lit("password"),
         pwd = lit("pwd"),
         user = lit("user"),

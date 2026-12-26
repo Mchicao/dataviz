@@ -1,0 +1,249 @@
+namespace dv.service_hydration
+
+priv struct NamedSheet {
+    name: str
+    path: str
+}
+
+pub struct XlsxBook {
+    priv archive: zip.Archive
+    priv paths: std.BTreeMap<str, u64>
+    priv folder: str
+    priv workbook_name: str
+    priv strings: Vec<str>
+    priv sheets: Vec<NamedSheet>
+    priv formats: Vec<CellFormat>
+    priv from_1904: bool
+}
+
+priv struct Relation {
+    target: str
+    kind: str
+}
+
+priv fn unlimited_zip() -> zip.Options {
+    zip.Options {
+        max_entries: std.u64.MAX,
+        max_archive_bytes: std.u64.MAX,
+        max_entry_bytes: std.u64.MAX,
+        max_inflated_bytes: std.u64.MAX,
+        max_inflate_bytes: std.u64.MAX,
+    }
+}
+
+priv fn zip_fault(problem: zip.Error) -> SheetFault { plain_archive_fault(archive_fault(problem)) }
+
+priv fn part_key(path: str) -> str { std.text.ascii_lower_str(path.replace("\\", "/")) }
+
+pub fn XlsxBook.open(data: [u8]) -> XlsxBook fails { SheetFault } {
+    if has_encrypted_package(data) { fail sheet_fault("Workbook is password protected") }
+    let archive = open_archive(data) catch { problem => fail plain_archive_fault(problem) }
+    let paths = std.BTreeMap.new<str, u64>()
+    let entries = archive.entries()
+    for i in 0..entries.len { paths.insert(part_key(entries[i].path), i) }
+    let book = XlsxBook {
+        archive,
+        paths,
+        folder: "xl/",
+        workbook_name: "workbook.xml",
+        strings: [],
+        sheets: [],
+        formats: [],
+        from_1904: false,
+    }
+    book.read_package()?
+    book.read_strings()?
+    book.read_styles()?
+    let relations = book.read_relations()?
+    book.read_workbook(relations)?
+    book
+}
+
+priv fn XlsxBook.part(book: XlsxBook, path: str) -> Option<XmlPart> fails { SheetFault } {
+    let .Some(at) = book.paths.get_cloned(part_key(path)) else { return .None }
+    let data = book.archive.bytes_at(at, unlimited_zip()) catch { problem => fail zip_fault(problem) }
+    .Some(XmlPart.new(data))
+}
+
+priv fn XlsxBook.read_package(mut book: XlsxBook) fails { SheetFault } {
+    let .Some(part) = book.part("_rels/.rels")? else { fail sheet_fault("File not found '_rels/.rels'") }
+    part.open_until("Relationships")?
+    let target: Option<str> = .None
+    while true {
+        match part.next()? {
+            .Start if part.is_local("Relationship") => {
+                let kind = part.attr("Type")? ?? ""
+                if kind.ends_with("/relationships/officeDocument") && part.attr("Target")? is .Some(raw) {
+                    target = .Some(decode_text(raw, false)?)
+                }
+            }
+            .End if part.is_local("Relationships") => break
+            .Eof => fail missing_end("Relationships")
+            _ => {}
+        }
+    }
+    let .Some(path) = target else { fail sheet_fault("Relationship not found") }
+    let split: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { split = i + 1 } }
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    book.folder = path[start..split].clone()
+    if split < path.len() { book.workbook_name = path[split..].clone() }
+}
+
+priv fn XlsxBook.read_strings(mut book: XlsxBook) fails { SheetFault } {
+    let .Some(part) = book.part("${book.folder}sharedStrings.xml")? else { return }
+    part.open_until("sst")?
+    while true {
+        match part.next()? {
+            .Start if part.is_local("si") => {
+                let name = part.name()?
+                book.strings.push(part.rich_text(name)?)
+            }
+            .End if part.is_local("sst") => return
+            .Eof => fail missing_end("sst")
+            _ => {}
+        }
+    }
+}
+
+priv fn read_number_formats(mut part: XmlPart, mut formats: std.BTreeMap<str, str>) fails { SheetFault } {
+    while true {
+        match part.next()? {
+            .Start if part.is_local("numFmt") => {
+                let id = part.attr("numFmtId")?
+                let code = part.attr("formatCode")?
+                if id is .Some(key) && code is .Some(raw) { formats.insert(key.clone(), decode_text(raw, false)?) }
+            }
+            .End if part.is_local("numFmts") => return
+            .Eof => fail missing_end("numFmts")
+            _ => {}
+        }
+    }
+}
+
+priv fn XlsxBook.read_styles(mut book: XlsxBook) fails { SheetFault } {
+    let .Some(part) = book.part("${book.folder}styles.xml")? else { return }
+    let formats = std.BTreeMap.new<str, str>()
+    while true {
+        match part.next()? {
+            .Start if part.is_local("numFmts") => read_number_formats(mut part, mut formats)?
+            .Start if part.is_local("fonts") => part.skip_section("fonts")?
+            .Start if part.is_local("fills") => part.skip_section("fills")?
+            .Start if part.is_local("borders") => part.skip_section("borders")?
+            .Start if part.is_local("cellXfs") => book.read_cell_formats(mut part, formats)?
+            .End if part.is_local("styleSheet") => return
+            .Eof => fail missing_end("styleSheet")
+            _ => {}
+        }
+    }
+}
+
+priv fn XlsxBook.read_cell_formats(mut book: XlsxBook, mut part: XmlPart, formats: std.BTreeMap<str, str>) fails { SheetFault } {
+    while true {
+        match part.next()? {
+            .Start if part.is_local("xf") => {
+                let format: CellFormat = .Other
+                if part.attr("numFmtId")? is .Some(id) {
+                    format = match formats.get_cloned(id) {
+                        .Some(code) => custom_format(code)
+                        .None => builtin_format(id)
+                    }
+                }
+                book.formats.push(format)
+                part.skip_section("xf")?
+            }
+            .End if part.is_local("cellXfs") => return
+            .Eof => fail missing_end("cellXfs")
+            _ => {}
+        }
+    }
+}
+
+priv fn XlsxBook.read_relations(book: XlsxBook) -> std.BTreeMap<str, Relation> fails { SheetFault } {
+    let path = "${book.folder}_rels/${book.workbook_name}.rels"
+    let .Some(part) = book.part(path)? else { fail sheet_fault("File not found '$path'") }
+    let out = std.BTreeMap.new<str, Relation>()
+    while true {
+        match part.next()? {
+            .Start if part.is_local("Relationship") => {
+                if part.attr("Id")? is .Some(id) {
+                    out.insert(id.clone(), Relation { target: part.attr("Target")? ?? "", kind: part.attr("Type")? ?? "" })
+                }
+            }
+            .End if part.is_local("Relationships") => break
+            .Eof => fail missing_end("Relationships")
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn last_segment(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    path[start..].clone()
+}
+
+priv fn XlsxBook.read_sheet_entry(mut book: XlsxBook, part: XmlPart, relations: std.BTreeMap<str, Relation>) fails { SheetFault } {
+    let name = ""
+    let relation_id = ""
+    for attribute in part.attributes()? {
+        if attribute.name == "name" {
+            name = decode_text(attribute.value, false)?
+        } else if attribute.name == "state" {
+            let state = attribute.value
+            if state != "visible" && state != "hidden" && state != "veryHidden" { fail sheet_fault("Unrecognized sheet:state: $state") }
+        } else if attribute.name == "id" || attribute.name.ends_with(":id") {
+            relation_id = attribute.value.clone()
+        }
+    }
+    let .Some(relation) = relations.get_cloned(relation_id) else { fail sheet_fault("Relationship not found") }
+    let path = if relation.target.starts_with("/") { relation.target[1..].clone() } else { "${book.folder}${relation.target}" }
+    match last_segment(relation.kind) {
+        "worksheet" | "chartsheet" | "dialogsheet" | "xlMacrosheet" | "xlIntlMacrosheet" => {}
+        _ => fail sheet_fault("Unrecognized sheet:type: $path")
+    }
+    book.sheets.push(NamedSheet { name, path })
+}
+
+priv fn XlsxBook.read_workbook(mut book: XlsxBook, relations: std.BTreeMap<str, Relation>) fails { SheetFault } {
+    let .Some(part) = book.part("${book.folder}${book.workbook_name}")? else { return }
+    while true {
+        match part.next()? {
+            .Start if part.is_local("sheet") => book.read_sheet_entry(part, relations)?
+            .Start if part.is_local("workbookPr") => {
+                if part.attr("date1904")? is .Some(flag) { book.from_1904 = flag == "1" || flag == "true" }
+            }
+            .Start if part.is_local("definedName") => {
+                let name = part.name()?
+                let _ = part.content(name, "workbook")?
+            }
+            .End if part.is_local("workbook") => return
+            .Eof => fail missing_end("workbook")
+            _ => {}
+        }
+    }
+}
+
+pub fn XlsxBook.sheet_names(book: XlsxBook) -> Vec<str> {
+    let out: Vec<str> = []
+    for sheet in book.sheets { out.push(sheet.name.clone()) }
+    out
+}
+
+pub fn XlsxBook.sheet(book: XlsxBook, name: str) -> Sheet fails { SheetFault } {
+    for sheet in book.sheets {
+        if sheet.name != name { continue }
+        let .Some(part) = book.part(sheet.path)? else { break }
+        let reader = CellReader {
+            part,
+            strings: book.strings.clone(),
+            formats: book.formats.clone(),
+            from_1904: book.from_1904,
+            row: 0,
+            column: 0,
+        }
+        return reader.read_sheet()?
+    }
+    fail sheet_fault("Worksheet '$name' not found")
+}

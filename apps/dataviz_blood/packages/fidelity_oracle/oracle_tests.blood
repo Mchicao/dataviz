@@ -1,0 +1,253 @@
+namespace dv.fidelity_oracle
+
+priv const PAGE: str = "{\"page_id\":\"p1\",\"name\":\"Main\",\"display_name\":\"Overview\",\"width\":1280,\"height\":720,\"visuals\":[{\"visual_id\":\"v1\",\"intent\":\"bar\",\"title\":\"Sales\",\"geometry\":{\"x\":0,\"y\":0,\"width\":300,\"height\":200},\"bindings\":[{\"field_name\":\"Total\"}]}]}"
+priv const RULE: str = "{\"rule_id\":\"ru\",\"source_visual_id\":\"v1\",\"target_visual_ids\":[\"v2\"],\"behavior\":\"filter\",\"bidirectional\":false}"
+priv const PAGE_JSON: str = "{\"name\":\"pg1\",\"displayName\":\"Overview\",\"width\":1280,\"height\":720}"
+priv const VISUAL_JSON: str = "{\"name\":\"v1\",\"position\":{\"x\":0,\"y\":0,\"width\":300,\"height\":200},\"visual\":{\"visualType\":\"clusteredBarChart\",\"query\":{\"queryState\":{\"Y\":{\"projections\":[{\"field\":{\"Measure\":{\"Property\":\"Total\"}}}]}}},\"visualContainerObjects\":{\"title\":[{\"properties\":{\"text\":{\"expr\":{\"Literal\":{\"Value\":\"'Sales'\"}}}}}]}}}"
+
+priv fn json_quoted(text: str) -> str { json_text(text).encode() }
+
+priv fn file(path: str, kind: str, content: str) -> str {
+    "{\"relative_path\":\"$path\",\"kind\":\"$kind\",\"content\":${json_quoted(content)}}"
+}
+
+priv fn model_files() -> str {
+    let table = "table Orders\n\tcolumn 'Id'\n\tmeasure 'Total' = 1\n"
+    let links = "relationship r1\n\tfromColumn: Orders.'Id'\n\ttoColumn: Customers.'Id'\n"
+    "${file("m/tables/Orders.tmdl", "tmdl", table)},${file("m/relationships.tmdl", "tmdl", links)}"
+}
+
+priv fn report_files() -> str {
+    "${file("r/report.json", "pbir_json", "{\"filterConfig\":{\"filters\":[{\"name\":\"Region\"}]}}")},${file("r/pages/pg1/page.json", "pbir_json", PAGE_JSON)},${file("r/pages/pg1/visuals/v1/visual.json", "pbir_json", VISUAL_JSON)}"
+}
+
+priv fn good() -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"destination\":\"power_bi_pbip\",\"origin\":\"tableau\",\"tolerances\":{\"value_abs\":0.01,\"value_rel\":0.001,\"geometry_abs\":1.0,\"confidence_native\":0.95,\"confidence_extended\":0.8,\"confidence_approximate\":0.6},\"model\":{\"name\":\"M\",\"entities\":[{\"name\":\"Orders\",\"fields\":[{\"name\":\"Id\"}]}],\"metrics\":[{\"name\":\"Total\"}],\"relationships\":[{\"name\":\"rel\",\"from_entity\":\"Orders\",\"to_entity\":\"Customers\"}],\"parameters\":[{\"name\":\"Top\"}],\"filters\":[{\"name\":\"Region\",\"operator\":\"eq\"}]},\"project\":{\"files\":[${model_files()},${report_files()}]},\"presentation\":{\"pages\":[$PAGE]},\"interaction\":{\"global_filters\":[{\"name\":\"Region\",\"operator\":\"in\"}],\"pages\":[{\"page_id\":\"p1\",\"filters\":[{\"name\":\"Local\",\"operator\":\"eq\"}],\"cross_filters\":[$RULE]}]},\"value_checks\":[{\"name\":\"kpi\",\"expected\":10,\"actual\":10.0,\"source_id\":\"vc\",\"element_kind\":\"kpi\"}],\"forecasts\":[{\"name\":\"fc\",\"source_id\":\"fs\",\"trace_path\":\"t/x.json\",\"algorithm\":\"ets\",\"limitations\":[\"short\"]}],\"accepted\":false,\"evidence\":[{\"kind\":\"log\",\"locator\":\"l/a.txt\",\"description\":\"d\"}],\"reviewed_by\":\"r\",\"notes\":\"n\",\"repr_escapes\":{}}"
+}
+
+priv fn swap(text: str, from: str, to: str) -> str {
+    let at = text.find(from) catch { std.NotFound { .. } => return "marker not found: $from" }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn changed(from: str, to: str) -> str { swap(good(), from, to) }
+
+priv fn answer(text: str) -> str fails { std.Malformed } { run(text).to_str()? }
+
+priv fn verify_error(text: str, code: str, message: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual == "{\"protocol\":\"dataviz.fidelity_oracle.v1\",\"status\":\"error\",\"code\":\"$code\",\"message\":${json_quoted(message)}}"
+}
+
+priv fn verify_internal(from: str, to: str) fails { std.Malformed } { verify_error(changed(from, to), "error", "fidelity oracle failed")? }
+
+priv fn verify_bounds(text: str) fails { std.Malformed } { verify_error(text, "bounds", "request exceeded resource budget")? }
+
+priv fn verify_invalid(from: str, to: str, message: str) fails { std.Malformed } { verify_error(changed(from, to), "invalid_input", message)? }
+
+priv fn level_of(text: str, source_id: str) -> str fails { std.Malformed } {
+    let response = answer(text)?
+    let marker = "\"source_id\":\"$source_id\"},\"destination\":\"power_bi_pbip\",\"support_level\":\""
+    let at = response.find(marker) catch { std.NotFound { .. } => return response }
+    let rest = response[at + marker.len()..].clone()
+    rest.split("\"")[0].clone()
+}
+
+test "a faithful project is native where it can be proven" {
+    for id in ["entity:Orders", "field:Orders:Id", "measure:Total", "relationship:rel", "filter:Region", "page:Main", "visual:p1:v1", "global_filter:Region"] {
+        let level = level_of(good(), id)?
+        assert level == "native"
+    }
+    for id in ["parameter:Top", "vc", "fs"] {
+        let level = level_of(good(), id)?
+        assert level == "approximate"
+    }
+    for id in ["page_filter:p1:Local", "cross_filter:p1:ru"] {
+        let level = level_of(good(), id)?
+        assert level == "unsupported"
+    }
+    let response = answer(good())?
+    assert response.contains("\"summary\":{\"total\":13,\"native\":8,\"extended\":0,\"approximate\":3,\"unsupported\":2,\"manual_review\":5")
+}
+
+test "each broken artifact loses its native verdict" {
+    let cases = [
+        ("table Orders", "table Other", "entity:Orders", "unsupported"),
+        ("column 'Id'", "column 'Ix'", "entity:Orders", "extended"),
+        ("column 'Id'", "column 'Ix'", "field:Orders:Id", "unsupported"),
+        ("measure 'Total'", "measure 'Totals'", "measure:Total", "unsupported"),
+        ("fromColumn: Orders", "fromColumn: Order", "relationship:rel", "unsupported"),
+        ("{\\\"name\\\":\\\"Region\\\"}", "{\\\"name\\\":\\\"region\\\"}", "filter:Region", "unsupported"),
+        ("{\\\"name\\\":\\\"Region\\\"}", "{\\\"name\\\":\\\"region\\\"}", "global_filter:Region", "unsupported"),
+        ("\"operator\":\"eq\"", "\"operator\":\"top_n\"", "filter:Region", "approximate"),
+        ("\\\"displayName\\\":\\\"Overview\\\"", "\\\"displayName\\\":\\\"View\\\"", "page:Main", "unsupported"),
+        ("\\\"width\\\":1280", "\\\"width\\\":1278", "page:Main", "approximate"),
+        ("\\\"width\\\":300", "\\\"width\\\":302", "visual:p1:v1", "approximate"),
+        ("clusteredBarChart", "pieChart", "visual:p1:v1", "approximate"),
+        ("\"intent\":\"bar\"", "\"intent\":\"kpi_card\"", "visual:p1:v1", "approximate"),
+        ("\\\"Property\\\":\\\"Total\\\"", "\\\"Property\\\":\\\"Sum\\\"", "visual:p1:v1", "unsupported"),
+        ("'Sales'", "'Other'", "visual:p1:v1", "unsupported"),
+        ("\"actual\":10.0", "\"actual\":10.1", "vc", "unsupported"),
+        ("\"behavior\":\"filter\"", "\"behavior\":\"zoom\"", "cross_filter:p1:ru", "approximate"),
+        ("[\"v2\"]", "[]", "cross_filter:p1:ru", "approximate"),
+    ]
+    for case in cases {
+        let level = level_of(changed(case.0, case.1), case.2)?
+        assert level == case.3
+    }
+}
+
+test "a cross filter needs every edge in the page" {
+    let source = pbir_visual_name("Main", "v1")
+    let target = pbir_visual_name("Main", "v2")
+    assert source.len() == 20
+    let forward = "{\"source\":\"$source\",\"target\":\"$target\",\"type\":\"DataFilter\"}"
+    let backward = "{\"source\":\"$target\",\"target\":\"$source\",\"type\":\"DataFilter\"}"
+    let one = changed(json_quoted(PAGE_JSON), json_quoted(swap(PAGE_JSON, "}", ",\"visualInteractions\":[$forward]}")))
+    let both = changed(json_quoted(PAGE_JSON), json_quoted(swap(PAGE_JSON, "}", ",\"visualInteractions\":[$forward,$backward]}")))
+    let two_way = "\"bidirectional\":true"
+    let id = "cross_filter:p1:ru"
+    let single = level_of(one, id)?
+    assert single == "native"
+    let incomplete = level_of(swap(one, "\"bidirectional\":false", two_way), id)?
+    assert incomplete == "unsupported"
+    let complete = level_of(swap(both, "\"bidirectional\":false", two_way), id)?
+    assert complete == "native"
+    let other_type = level_of(swap(one, "\"behavior\":\"filter\"", "\"behavior\":\"highlight\""), id)?
+    assert other_type == "unsupported"
+}
+
+test "acceptance needs evidence and unique sources" {
+    let empty = changed("\"accepted\":false,\"evidence\":[{\"kind\":\"log\",\"locator\":\"l/a.txt\",\"description\":\"d\"}]", "\"accepted\":true,\"evidence\":[]")
+    let backed = answer(empty)?
+    assert backed.contains("\"accepted\":true,\"evidence\":[]")
+    verify_invalid("\"source_id\":\"vc\"", "\"source_id\":\"fs\"", "duplicate element source_id in profile: 'fs'")?
+}
+
+test "the request shape is closed at every level" {
+    for key in request_keys() {
+        verify_internal("\"$key\":", "\"$key.x\":")?
+    }
+    verify_internal("\"notes\":", "\"more\":1,\"notes\":")?
+    verify_internal("oracle.v1", "oracle.v2")?
+    for key in ["value_abs", "value_rel", "geometry_abs", "confidence_native", "confidence_extended", "confidence_approximate", "entities", "metrics", "relationships", "parameters", "filters", "fields", "from_entity", "to_entity", "files", "relative_path", "kind", "content", "pages", "page_id", "display_name", "visuals", "visual_id", "intent", "title", "geometry", "bindings", "field_name", "global_filters", "operator", "cross_filters", "rule_id", "source_visual_id", "target_visual_ids", "behavior", "bidirectional", "expected", "actual", "source_id", "element_kind", "trace_path", "algorithm", "limitations", "locator", "description"] {
+        verify_internal("\"$key\":", "\"$key.x\":")?
+        verify_internal("\"$key\":", "\"$key\":null,\"$key.x\":")?
+    }
+}
+
+test "wrong types are refused" {
+    verify_internal("\"accepted\":false", "\"accepted\":0")?
+    verify_internal("\"bidirectional\":false", "\"bidirectional\":0")?
+    verify_internal("\"value_abs\":0.01", "\"value_abs\":\"0.01\"")?
+    verify_internal("[\"v2\"]", "[2]")?
+    verify_internal("[\"short\"]", "[null]")?
+    verify_internal("\"repr_escapes\":{}", "\"repr_escapes\":[]")?
+    verify_internal("\"repr_escapes\":{}", "\"repr_escapes\":{\"\":\"x\"}")?
+    verify_internal("\"repr_escapes\":{}", "\"repr_escapes\":{\"ab\":\"x\"}")?
+    verify_internal("\"repr_escapes\":{}", "\"repr_escapes\":{\"a\":1}")?
+    verify_internal("\"presentation\":{", "\"presentation\":[],\"presentation\":{")?
+}
+
+test "field rules name the broken part" {
+    verify_invalid("\"destination\":\"power_bi_pbip\"", "\"destination\":\" \"", "destination is required")?
+    verify_invalid("\"origin\":\"tableau\"", "\"origin\":\"Tableau\"", "origin")?
+    for key in ["value_abs\":0.01", "value_rel\":0.001", "geometry_abs\":1.0"] {
+        let name = key.split("\"")[0].clone()
+        verify_invalid("\"$key", "\"$name\":-0.1", "Tolerances.$name must be non-negative")?
+    }
+    for key in ["confidence_native\":0.95", "confidence_extended\":0.8", "confidence_approximate\":0.6"] {
+        let name = key.split("\"")[0].clone()
+        for bad in ["-0.01", "1.01"] { verify_invalid("\"$key", "\"$name\":$bad", "Tolerances.$name must be in [0.0, 1.0]")? }
+    }
+    verify_invalid("\"value_abs\":0.01", "\"value_abs\":1e999", "nonfinite")?
+    for path in ["", "/a", "a\\\\b", "../a", "a/../b"] {
+        verify_invalid("\"m/tables/Orders.tmdl\"", "\"$path\"", "invalid PBIPFile relative_path")?
+    }
+    verify_invalid("\"kind\":\"tmdl\"", "\"kind\":\"TMDL\"", "invalid PBIPFile kind")?
+    verify_invalid("\"name\":\"kpi\"", "\"name\":\"\"", "invalid ValueCheck")?
+    verify_invalid("\"source_id\":\"vc\"", "\"source_id\":\"\"", "invalid ValueCheck")?
+    verify_invalid("\"element_kind\":\"kpi\"", "\"element_kind\":\" \"", "invalid ValueCheck")?
+    verify_invalid("\"name\":\"fc\"", "\"name\":\" \"", "invalid ForecastAssessment")?
+    verify_invalid("\"source_id\":\"fs\"", "\"source_id\":\"\"", "invalid ForecastAssessment")?
+    verify_invalid("\"kind\":\"log\"", "\"kind\":\"lo\\ng\"", "evidence kind not allowed: \"lo\\ng\"")?
+    verify_invalid("\"l/a.txt\"", "\" \"", "EvidenceRef.locator is required")?
+}
+
+test "evidence paths cannot escape or carry credentials" {
+    let cases = [
+        ("C:/x", "Letra de unidad no permitida en la ruta: \"C:/x\""),
+        ("//h/x", "Ruta UNC no permitida: \"//h/x\""),
+        ("/x", "Ruta absoluta no permitida: \"/x\""),
+        ("a/../../b", "La ruta escapa de la raíz del proyecto: \"a/../../b\""),
+        ("./.", "La ruta relativa no puede quedar vacía"),
+        ("us:p@h/x", "La ruta contiene credenciales embebidas"),
+        ("a/us.er:p:q@h", "La ruta contiene credenciales embebidas"),
+    ]
+    for case in cases { verify_invalid("\"l/a.txt\"", "\"${case.0}\"", case.1)? }
+    verify_invalid("\"t/x.json\"", "\"/x\"", "Ruta absoluta no permitida: \"/x\"")?
+    for path in [":p@h", "u:@h", "u:p", "ñ:p@h", "u:p/@h"] { assert !has_credentials(path) }
+    let cleaned = answer(changed("\"l/a.txt\"", "\"l\\\\\\\\.\\\\b/../a.txt\""))?
+    assert cleaned.contains("\"locator\":\"l/a.txt\"")
+}
+
+test "numeric text in artifacts follows Rust parsing" {
+    let accepted = ["\\\"1280\\\"", "\\\" 1280.0\\\"", "\\\"+1.28e3\\\"", "1.28E3", "\\\"1280.\\\""]
+    for value in accepted {
+        let level = level_of(changed("\\\"width\\\":1280", "\\\"width\\\":$value"), "page:Main")?
+        assert level == "native"
+    }
+    for value in ["\\\"1_280\\\"", "\\\"inf\\\"", "\\\"nan\\\"", "\\\"\\\"", "\\\"1e999\\\"", "\\\"0x1\\\""] {
+        verify_invalid("\\\"width\\\":1280", "\\\"width\\\":$value", "invalid numeric string in PBIR JSON")?
+    }
+    verify_invalid("\\\"width\\\":1280", "\\\"width\\\":1e999", "nonfinite number in PBIR JSON")?
+    verify_invalid("\\\"width\\\":1280", "\\\"width\\\":[]", "expected numeric value in PBIR JSON")?
+}
+
+test "request budgets are told apart from syntax" {
+    verify_bounds("")?
+    verify_bounds("]")?
+    verify_bounds("${"[".repeat(65)}${"]".repeat(65)}")?
+    verify_bounds(changed("\"notes\":\"n\"", "\"notes\":\"${"a".repeat(16385)}\""))?
+    verify_bounds(changed("[\"short\"]", "[\"${"a".repeat(16385)}\"]"))?
+    verify_bounds(changed("[\"v2\"]", "[${"\"v2\",".repeat(8192)}\"v2\"]"))?
+    verify_bounds(changed("[{\"name\":\"Total\"}]", "[${"{\"name\":\"T\"},".repeat(8192)}{\"name\":\"T\"}]"))?
+    verify_bounds(changed("[{\"name\":\"Id\"}]", "[${"{\"name\":\"T\"},".repeat(8192)}{\"name\":\"T\"}]"))?
+    verify_bounds(changed("\"value_abs\":0.01", "\"value_abs\":0.${"0".repeat(1023)}"))?
+    verify_error("{", "error", "fidelity oracle failed")?
+    verify_error("{\"a\":1,\"a\":1}", "error", "fidelity oracle failed")?
+    verify_error("[\"\\ud800\"]", "error", "fidelity oracle failed")?
+}
+
+test "a too deep artifact stops the assessment and a broken one is ignored" {
+    let deep = "${"[".repeat(65)}${"]".repeat(65)}"
+    verify_bounds(changed(json_quoted(PAGE_JSON), json_quoted(deep)))?
+    for broken in ["", "]", "{", "[]", "1", "{\"name\":\"pg1\",}"] {
+        let level = level_of(changed(json_quoted(PAGE_JSON), json_quoted(broken)), "page:Main")?
+        assert level == "unsupported"
+    }
+}
+
+test "quoting follows the requested escapes" {
+    let escapes = std.BTreeMap.new<str, str>()
+    escapes.insert("é", "\\xe9")
+    assert py_repr("aé'\n\\\u{1c}\u{85}", escapes) == "\"a\\xe9'\\n\\\\\\x1c\\x85\""
+    assert py_repr("'\"", escapes) == "'\\'\"'"
+    assert py_repr_tuple([], escapes) == "()"
+    assert py_repr_tuple(["a"], escapes) == "('a',)"
+    assert py_repr_tuple(["a", "b"], escapes) == "('a', 'b')"
+}
+
+test "confidence sums are exact" {
+    assert exact_sum([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]) == 1.0
+    assert exact_sum([1e16, 1.0, -1e16]) == 1.0
+    assert exact_sum([]) == 0.0
+}
+
+test "a negative zero keeps its sign as a confidence and loses it as text" {
+    let text = answer(changed("\"confidence_native\":0.95", "\"confidence_native\":-0"))?
+    assert text.contains("\"support_level\":\"native\",\"reason_code\":\"none\",\"reason\":\"\",\"confidence\":-0.0,")
+    let checked = dv.fidelity_corpus.parse_loose("[-0,[-0]]") catch { std.Malformed { .. } => .Null }
+    assert py_text(checked.at(0) catch { std.NotFound { .. } => .Null }) == "0"
+    assert py_text(checked.at(1) catch { std.NotFound { .. } => .Null }) == "[-0]"
+}

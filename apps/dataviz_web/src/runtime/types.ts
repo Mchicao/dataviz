@@ -1,5 +1,12 @@
 import type { CustomVisualSpec } from '../visuals/custom/spec';
 
+export type SelectionMode = 'single' | 'multi' | 'range' | 'literal_list';
+export type ParameterValue = string | number | boolean;
+export interface ParameterDomain {
+  readonly options?: readonly { readonly label: string; readonly value: ParameterValue }[];
+  readonly range?: { readonly max?: ParameterValue; readonly min?: ParameterValue; readonly step?: ParameterValue };
+}
+
 export const RENDER_PLAN_SCHEMA_VERSION = '2.1.0';
 
 export const RUNTIME_RESULTS_SCHEMA_VERSION = '2.0.0';
@@ -40,11 +47,20 @@ export const SUPPORTED_VISUAL_KINDS = [
   'waterfall',
   'gauge',
   'text_box',
+  'image',
   'slicer',
   'custom_visual',
+  'percent_stacked_area',
+  'multi_row_card',
+  'shape',
+  'circle_view',
+  'density',
+  'radar',
+  'sankey',
+  'word_cloud',
+  'sunburst',
+  'polygon',
 ] as const;
-
-export type SupportedVisualKind = (typeof SUPPORTED_VISUAL_KINDS)[number];
 
 export type Scalar = number | string | boolean | null;
 
@@ -58,9 +74,10 @@ export interface RuntimeResults {
   schema_version: typeof RUNTIME_RESULTS_SCHEMA_VERSION;
   visuals: Record<string, QueryResults>;
   forecast_models?: Record<string, Record<string, unknown>>;
+  row_limited?: readonly string[];
 }
 
-export interface ForecastSpec {
+interface ForecastSpec {
   time_field: string;
   value_field: string;
   period: 'day' | 'week' | 'month' | 'quarter' | 'year';
@@ -72,7 +89,41 @@ export interface ForecastSpec {
   prediction_intervals: boolean;
 }
 
-export interface VisualSpec {
+export const FIGURE_FORMS = [
+  'rectangle', 'rounded_rectangle', 'ellipse', 'triangle', 'line', 'arrow', 'pentagon', 'hexagon', 'chevron', 'star', 'heart', 'speech_bubble',
+] as const;
+
+export interface FigureSpec {
+  readonly form: (typeof FIGURE_FORMS)[number];
+  readonly fill?: string | null;
+  readonly fill_opacity?: number | null;
+  readonly stroke?: string | null;
+  readonly stroke_width?: number | null;
+  readonly rotation?: number | null;
+  readonly text?: string | null;
+}
+
+export interface PlanStyle {
+  readonly stacked?: boolean;
+  readonly second_axis?: { readonly show?: boolean | null; readonly start?: number | null; readonly end?: number | null } | null;
+  readonly slicer_style?: 'buttons' | 'dropdown' | 'list' | 'range';
+  readonly connect_by?: string;
+  readonly horizontal?: boolean;
+  readonly role_aggregations?: Readonly<Record<string, string>>;
+}
+
+export interface VisualSpec extends PlanStyle {
+  'shape'?: FigureSpec | null;
+  map_style?: string | null;
+  image?: {
+    readonly alt?: string;
+    readonly content_type?: string;
+    readonly fit?: 'contain' | 'cover' | 'fill' | 'none';
+    readonly href?: string;
+    readonly sha256?: string;
+  };
+  analysis_target?: string;
+  blended_sources?: readonly string[];
   explain_by?: readonly { alias: string; entity: string; name: string }[];
   name: string;
   kind: string;
@@ -83,9 +134,14 @@ export interface VisualSpec {
   query?: Record<string, unknown> | null;
   forecast?: ForecastSpec | null;
   liveness_policy?: LivenessPolicy;
+  role_formats?: Readonly<Record<string, string>>;
+  role_labels?: Readonly<Record<string, string>>;
   custom_spec?: CustomVisualSpec | null;
   format_string?: string | null;
+  labels?: Readonly<Record<string, string>>;
+  parameter_domain?: ParameterDomain;
   properties?: VisualRenderProperties;
+  selection_mode?: SelectionMode;
 }
 
 export interface VisualRenderProperties {
@@ -93,7 +149,7 @@ export interface VisualRenderProperties {
   show_category_labels?: boolean;
 }
 
-export interface InteractionSpec {
+interface InteractionSpec {
   name: string;
   source: string;
   target: string;
@@ -171,14 +227,28 @@ export interface InterpretedRole {
   data: QueryResult | undefined;
 }
 
-export interface InterpretedVisual {
+export interface InterpretedVisual extends PlanStyle {
+  figure?: FigureSpec;
+  clustered_measures?: boolean;
+  line_range?: readonly [number, number];
+  query?: VisualSpec['query'];
+  value_range?: readonly [number, number];
+  x_range?: readonly [number, number];
+  map_style?: string;
+  image?: VisualSpec['image'];
   name: string;
   kind: string;
   supported: boolean;
   title: string;
   geometry: Record<string, number | string>;
   roles: Record<string, InterpretedRole>;
+  role_formats?: Readonly<Record<string, string>>;
+  role_labels?: Readonly<Record<string, string>>;
   custom_spec?: CustomVisualSpec;
+  forecast?: ForecastSpec | null;
   format_string?: string | null;
+  labels?: Readonly<Record<string, string>>;
+  parameter_domain?: ParameterDomain;
   properties?: VisualRenderProperties;
+  selection_mode?: SelectionMode;
 }

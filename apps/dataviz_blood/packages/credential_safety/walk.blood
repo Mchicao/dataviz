@@ -1,0 +1,105 @@
+namespace dv.credential_safety
+
+priv const MAX_NODES: u64 = 200000
+priv const MAX_DEPTH: u64 = 64
+
+priv struct Walk {
+    cursor: u64
+    text_bytes: u64
+    redactions: u64
+    findings: Vec<Finding>
+    output: buf<std.json.Value>
+}
+
+priv fn node(tag: str) -> buf<std.json.Value> {
+    let items = std.buf.new<std.json.Value>()
+    items.push(text(tag))
+    items
+}
+
+priv fn text_node(value: str) -> std.json.Value {
+    let items = node("s")
+    items.push(text(value))
+    .List { items }
+}
+
+priv fn count_node(tag: str, count: u64) -> std.json.Value {
+    let items = node(tag)
+    items.push(std.json.Value.from_u64(count))
+    .List { items }
+}
+
+priv fn charge(mut walk: Walk, length: u64) fails { Failure } {
+    walk.text_bytes += length
+    if walk.text_bytes > MAX_TEXT_BYTES { fail budget("credential safety text budget exceeded") }
+}
+
+priv fn visit_text(entry: std.json.Value, source: str, patterns: Patterns, live: bool, mut walk: Walk) fails { Failure } {
+    let .Some(content) = entry.as_str() else { fail invalid("credential safety string node is invalid") }
+    charge(mut walk, content.len())?
+    if !live { return }
+    let safe = sanitize(content, source, patterns)
+    for found in safe.report.findings { walk.findings.push(found.clone()) }
+    walk.redactions += safe.report.redactions
+    walk.output.push(text_node(safe.text))
+}
+
+priv fn must_redact(key: str, blank: std.json.Value, patterns: Patterns) -> bool fails { Failure } {
+    if !regex.is_match(patterns.sensitive_key, key) { return false }
+    let .Some(flag) = blank.as_bool() else {
+        fail invalid("credential safety blank state is unavailable for a sensitive key")
+    }
+    !flag
+}
+
+priv fn visit_mapping(nodes: std.json.Value, entry: std.json.Value, source: str, patterns: Patterns, depth: u64, live: bool, mut walk: Walk) fails { Failure } {
+    let shape = "credential safety mapping node is invalid"
+    let .Some(raw_keys) = entry.at_view(1) else { fail invalid(shape) }
+    let .Some(raw_blanks) = entry.at_view(2) else { fail invalid(shape) }
+    let .List { items: keys } = raw_keys else { fail invalid(shape) }
+    let .List { items: blanks } = raw_blanks else { fail invalid(shape) }
+    if keys.len() != blanks.len() { fail invalid("credential safety mapping arrays differ") }
+    if live { walk.output.push(count_node("d", keys.len())) }
+    for i in 0..keys.len() {
+        let .Some(key) = keys.get(i).as_str() else { fail invalid("credential safety mapping key is invalid") }
+        charge(mut walk, key.len())?
+        if live && must_redact(key, blanks.get(i), patterns)? {
+            walk.output.push(text_node(REDACTED))
+            walk.redactions += 1
+            walk.findings.push(finding("sensitive_field", source, .None, key))
+            visit(nodes, source, patterns, depth + 1, false, mut walk)?
+        } else {
+            visit(nodes, source, patterns, depth + 1, live, mut walk)?
+        }
+    }
+}
+
+priv fn visit(nodes: std.json.Value, source: str, patterns: Patterns, depth: u64, live: bool, mut walk: Walk) fails { Failure } {
+    if depth > MAX_DEPTH { fail budget("credential safety nesting budget exceeded") }
+    let truncated = "credential safety node table is truncated"
+    let .Some(entry) = nodes.at_view(walk.cursor) else { fail invalid(truncated) }
+    let .List { items } = entry else { fail invalid(truncated) }
+    walk.cursor += 1
+    let tag = if items.len() > 0 { items.get(0).as_str() ?? "" } else { "" }
+    if tag == "s" && items.len() == 2 {
+        visit_text(items.get(1), source, patterns, live, mut walk)?
+    } else if tag == "o" && items.len() == 1 {
+        if live { walk.output.push(.List { items: node("o") }) }
+    } else if (tag == "l" || tag == "u") && items.len() == 2 {
+        let .Some(count) = items.get(1).as_u64() else { fail invalid("credential safety sequence length is invalid") }
+        if live { walk.output.push(count_node(tag, count)) }
+        for _ in 0..count { visit(nodes, source, patterns, depth + 1, live, mut walk)? }
+    } else if tag == "d" && items.len() == 3 {
+        visit_mapping(nodes, entry, source, patterns, depth, live, mut walk)?
+    } else {
+        fail invalid("credential safety node is invalid")
+    }
+}
+
+priv fn walk_nodes(nodes: std.json.Value, source: str, patterns: Patterns) -> Walk fails { Failure } {
+    if nodes.len() == 0 || nodes.len() > MAX_NODES { fail budget("credential safety node budget exceeded") }
+    let walk = Walk { cursor: 0, text_bytes: 0, redactions: 0, findings: [], output: std.buf.new<std.json.Value>() }
+    visit(nodes, source, patterns, 0, true, mut walk)?
+    if walk.cursor != nodes.len() { fail invalid("credential safety node table has trailing nodes") }
+    walk
+}

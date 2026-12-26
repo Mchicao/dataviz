@@ -1,0 +1,195 @@
+namespace dv.service_catalog
+
+pub const MAX_BOOKMARK_LIMIT: i64 = 100
+pub const MAX_BOOKMARKS_PER_USER_VERSION: i64 = 100
+pub const MAX_SHARED_RECIPIENTS: u64 = 50
+pub const MAX_BOOKMARK_STATE_BYTES: u64 = 24576
+pub const MAX_BOOKMARK_STATE_ENTRIES: u64 = 64
+pub const MAX_ANALYSIS_TREE_NODES: u64 = 128
+
+@derive(Copy, Eq, Show)
+pub enum BookmarkVisibility {
+    Private
+    Shared
+    Version
+}
+
+pub fn BookmarkVisibility.text(visibility: BookmarkVisibility) -> str {
+    match visibility {
+        .Private => "private"
+        .Shared => "shared"
+        .Version => "version"
+    }
+}
+
+pub fn BookmarkVisibility.parse(value: str) -> Option<BookmarkVisibility> {
+    match value {
+        "private" => .Some(.Private)
+        "shared" => .Some(.Shared)
+        "version" => .Some(.Version)
+        _ => .None
+    }
+}
+
+pub enum Patch<T> {
+    Unset
+    Value { value: T }
+}
+
+pub fn Patch.is_unset<T>(patch: Patch<T>) -> bool { patch is .Unset }
+
+pub fn bookmark_validation_error(message: str) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(message, 400, "INVALID_BOOKMARK_REQUEST")
+}
+
+pub fn bookmark_limit_error() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("Bookmark limit exceeded for this version.", 409, "BOOKMARK_LIMIT_EXCEEDED")
+}
+
+pub fn has_disallowed_control_chars(value: str, allow_whitespace_controls: bool) -> bool {
+    for c in value.chars() {
+        let code: u32 = c
+        if code == 0 || (code >= 0x7f && code <= 0x9f) { return true }
+        if code < 32 && !(allow_whitespace_controls && (code == 9 || code == 10 || code == 13)) { return true }
+    }
+    false
+}
+
+pub fn clean_identifier(value: str, field: str, max_len: u64) -> str fails { dv.service_core.ServiceError } {
+    if value.is_empty() || dv.pycompat.strip(value) != value || value.char_count() > max_len || has_disallowed_control_chars(value, false) {
+        fail bookmark_validation_error("Invalid $field.")
+    }
+    value.clone()
+}
+
+pub fn validate_bookmark_limit(limit: i64) -> i64 fails { dv.service_core.ServiceError } {
+    if limit < 1 || limit > MAX_BOOKMARK_LIMIT { fail bookmark_validation_error("Invalid limit.") }
+    limit
+}
+
+priv fn recipient_count_error() -> dv.service_core.ServiceError {
+    bookmark_validation_error("Shared bookmarks require between 1 and 50 recipients.")
+}
+
+pub fn validate_recipients(visibility: BookmarkVisibility, shared_with: [str], owner_principal_id: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if shared_with.len > MAX_SHARED_RECIPIENTS { fail recipient_count_error() }
+    if visibility != .Shared && shared_with.len > 0 {
+        fail bookmark_validation_error("Recipients are only allowed when visibility is 'shared'.")
+    }
+    let cleaned: Vec<str> = []
+    for raw in shared_with {
+        let recipient = clean_identifier(raw, "shared_with recipient", 200)?
+        if recipient == owner_principal_id || cleaned.contains(recipient) { continue }
+        cleaned.push(recipient)
+    }
+    if visibility == .Shared && cleaned.is_empty() { fail recipient_count_error() }
+    cleaned
+}
+
+pub struct BookmarkRecord {
+    pub id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub version_id: str
+    pub owner_principal_id: str
+    pub name: str
+    pub description: Option<str>
+    pub visibility: BookmarkVisibility
+    pub shared_with: Vec<str>
+    pub state: std.json.Value
+    pub created_at: dv.service_core.Moment
+    pub updated_at: dv.service_core.Moment
+}
+
+pub struct BookmarkView {
+    pub id: str
+    pub version_id: str
+    pub project_id: str
+    pub owner_principal_id: str
+    pub is_owner: bool
+    pub name: str
+    pub description: Option<str>
+    pub visibility: BookmarkVisibility
+    pub shared_with: Vec<str>
+    pub state: std.json.Value
+    pub created_at: dv.service_core.Moment
+    pub updated_at: dv.service_core.Moment
+}
+
+pub fn BookmarkView.to_value(bookmark: BookmarkView) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", json_text(bookmark.id))
+    out.push("version_id", json_text(bookmark.version_id))
+    out.push("project_id", json_text(bookmark.project_id))
+    out.push("owner_principal_id", json_text(bookmark.owner_principal_id))
+    out.push("is_owner", json_flag(bookmark.is_owner))
+    out.push("name", json_text(bookmark.name))
+    out.push("description", json_optional(bookmark.description))
+    out.push("visibility", json_text(bookmark.visibility.text()))
+    out.push("shared_with", json_strings(bookmark.shared_with))
+    out.push("state", bookmark.state)
+    out.push("created_at", json_moment(bookmark.created_at))
+    out.push("updated_at", json_moment(bookmark.updated_at))
+    out.finish()
+}
+
+pub struct BookmarkCreate {
+    pub bookmark_id: str
+    pub version_id: str
+    pub owner_principal_id: str
+    pub name: str
+    pub description: Option<str>
+    pub visibility: BookmarkVisibility
+    pub shared_with: Vec<str>
+    pub state: std.json.Value
+    pub now: dv.service_core.Moment
+    pub project_id: Option<str>
+    pub max_per_owner: i64
+}
+
+pub struct BookmarkUpdate {
+    pub version_id: str
+    pub bookmark_id: str
+    pub owner_principal_id: str
+    pub name: Patch<str>
+    pub description: Patch<Option<str>>
+    pub visibility: Patch<BookmarkVisibility>
+    pub shared_with: Patch<Vec<str>>
+    pub state: Patch<std.json.Value>
+    pub now: dv.service_core.Moment
+}
+
+priv struct Sharing {
+    visibility: BookmarkVisibility
+    recipients: Vec<str>
+    changed: bool
+}
+
+priv fn next_sharing(existing: BookmarkRecord, params: BookmarkUpdate) -> Sharing fails { dv.service_core.ServiceError } {
+    let visibility = match params.visibility {
+        .Value { value } => value
+        .Unset => existing.visibility
+    }
+    let requested: Vec<str> = match params.shared_with {
+        .Value { value } => value.clone()
+        .Unset => if !params.visibility.is_unset() && visibility != .Shared { [] } else { existing.shared_with.clone() }
+    }
+    Sharing {
+        visibility,
+        recipients: validate_recipients(visibility, requested, params.owner_principal_id)?,
+        changed: !params.visibility.is_unset() || !params.shared_with.is_unset(),
+    }
+}
+
+priv fn later(a: dv.service_core.Moment, b: dv.service_core.Moment) -> dv.service_core.Moment { if a.at.ns >= b.at.ns { a } else { b } }
+
+priv fn updated_record(existing: BookmarkRecord, params: BookmarkUpdate, sharing: Sharing) -> BookmarkRecord {
+    let next = existing.clone()
+    if params.name is .Value { value } { next.name = value.clone() }
+    if params.description is .Value { value } { next.description = value.clone() }
+    if params.state is .Value { value } { next.state = value.clone() }
+    next.visibility = sharing.visibility
+    next.shared_with = sharing.recipients.clone()
+    next.updated_at = later(later(params.now, existing.created_at), existing.updated_at)
+    next
+}

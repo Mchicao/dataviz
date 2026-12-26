@@ -1,0 +1,219 @@
+namespace dv.fidelity_corpus
+
+priv const SALES: str = "{\"demo_id\":\"d1\",\"rows\":[{\"v\":1.5,\"n\":\"a\"},{\"v\":2.5}],\"row_count\":2}"
+
+priv fn sha(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn blocked_part(name: str) -> str {
+    "\"$name\":{\"status\":\"blocked\",\"oracle\":\"o-$name\",\"cause\":\"c-$name\",\"tolerance\":{\"$name\":0}}"
+}
+
+priv fn observed_part(name: str) -> str {
+    "\"$name\":{\"status\":\"observed\",\"oracle\":\"o-$name\",\"cause\":\"c-$name\",\"tolerance\":{\"$name\":0},\"expected\":\"$name\",\"observed\":\"$name\"}"
+}
+
+priv fn parts(names: Vec<str>, observed: bool) -> str {
+    let out = [if observed { observed_part(name) } else { blocked_part(name) } for name in names]
+    std.text.join(out, ",")
+}
+
+priv fn plain_visual(id: str) -> str {
+    "{\"id\":\"$id\",\"status\":\"blocked\",\"cause\":\"c-$id\",\"oracle\":\"o-$id\",\"tolerance\":{\"$id\":0},\"fidelity\":{${parts(fidelity_fields(), false)}},\"checks\":{${parts(dimensions(), false)}}}"
+}
+
+priv fn demo(id: str, tier: str, kind: str, content: str, visuals: str) -> str {
+    "{\"id\":\"$id\",\"complexity\":\"$tier\",\"source\":{\"kind\":\"$kind\",\"path\":\"src/$id\",\"sha256\":\"${sha(content)}\"},\"visuals\":[$visuals]}"
+}
+
+priv fn manifest(first: str) -> str {
+    "{\"schema_version\":\"2.0.0\",\"corpus_id\":\"corpus\",\"scope_complete\":true,\"acceptance\":\"blocked\",\"acceptance_reason\":\"why\",\"demos\":[$first,${demo("d2", "medium", "public", "two", plain_visual("v2"))},${demo("d3", "complex", "public", "three", plain_visual("v3"))}]}"
+}
+
+priv fn request(body: str, rooted: bool, files: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"manifest\":$body,\"has_root\":$rooted,\"files\":{$files}}"
+}
+
+priv fn file(path: str, content: str) -> str {
+    "\"$path\":{\"is_file\":true,\"raw_b64\":\"${std.enc.base64_str(content, .Standard)}\"}"
+}
+
+priv fn sources(first: str) -> str {
+    "${file("src/d1", first)},${file("src/d2", "two")},${file("src/d3", "three")}"
+}
+
+priv fn unrooted() -> str { request(manifest(demo("d1", "simple", "synthetic", SALES, plain_visual("v1"))), false, "") }
+
+priv fn swap(text: str, from: str, to: str) -> str {
+    let at = text.find(from) catch { std.NotFound { .. } => return "marker not found: $from" }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn answer(text: str) -> str fails { std.Malformed } { run(text).to_str()? }
+
+priv fn verify_invalid(text: str, message: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    let expected = error_json(PROTOCOL, "invalid_input", message).encode()
+    assert actual == expected
+}
+
+priv fn verify_internal(text: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual == "{\"protocol\":\"dataviz.fidelity_corpus.v1\",\"status\":\"error\",\"code\":\"error\",\"message\":\"fidelity corpus failed\"}"
+}
+
+priv fn verify_bounds(text: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual == "{\"protocol\":\"dataviz.fidelity_corpus.v1\",\"status\":\"error\",\"code\":\"bounds\",\"message\":\"request exceeded resource budget\"}"
+}
+
+priv fn verify_ok(text: str, fragment: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual.starts_with("{\"protocol\":\"dataviz.fidelity_corpus.v1\",\"status\":\"ok\",\"report\":{")
+    assert actual.contains(fragment)
+}
+
+priv fn verify_swap(from: str, to: str, message: str) fails { std.Malformed } {
+    verify_invalid(swap(unrooted(), from, to), message)?
+}
+
+priv fn verify_blank(from: str, blank: str, label: str) fails { std.Malformed } {
+    verify_swap(from, blank, "$label must be a non-empty string")?
+}
+
+test "a blocked corpus reports its counts and blockers" {
+    verify_ok(unrooted(), "\"accepted\":false,\"corpus_status\":\"blocked\",\"demo_count\":3,\"visual_count\":3,\"counts\":{\"blocked\":3,\"missing\":0,\"not_evaluated\":0,\"observed\":0}")?
+    verify_ok(unrooted(), "\"observations\":[],\"blockers\":[\"why\",\"blocked_visuals=3\"]}}")?
+}
+
+test "the request shape is closed" {
+    verify_internal("[]")?
+    verify_internal(swap(unrooted(), "dataviz.fidelity_corpus.v1", "dataviz.fidelity_corpus.v2"))?
+    verify_internal(swap(unrooted(), "\"has_root\":false", "\"has_root\":0"))?
+    verify_internal(swap(unrooted(), "\"has_root\":false", "\"rooted\":false"))?
+    verify_internal(swap(unrooted(), "\"has_root\":false", "\"has_root\":false,\"more\":1"))?
+    verify_internal(swap(unrooted(), "\"files\":{}", "\"files\":[]"))?
+    verify_internal("{\"protocol\":\"$PROTOCOL\",\"manifest\":[],\"has_root\":true,\"files\":{}}")?
+}
+
+test "file entries are closed and consistent" {
+    for entry in [
+        "1",
+        "{\"is_file\":true}",
+        "{\"is_file\":true,\"raw\":\"\"}",
+        "{\"is_file\":true,\"raw_b64\":\"\",\"x\":1}",
+        "{\"is_file\":1,\"raw_b64\":\"\"}",
+        "{\"is_file\":true,\"raw_b64\":null}",
+        "{\"is_file\":false,\"raw_b64\":\"\"}",
+        "{\"is_file\":true,\"raw_b64\":7}",
+        "{\"is_file\":true,\"raw_b64\":\"QQ\"}",
+        "{\"is_file\":true,\"raw_b64\":\"QR==\"}",
+        "{\"is_file\":true,\"raw_b64\":\"Q Q=\"}",
+        "{\"is_file\":true,\"raw_b64\":\"-_-_\"}",
+    ] {
+        verify_internal(swap(unrooted(), "\"files\":{}", "\"files\":{\"a\":$entry}"))?
+    }
+    verify_ok(swap(unrooted(), "\"files\":{}", "\"files\":{\"a\":{\"is_file\":false,\"raw_b64\":null},\"b\":{\"is_file\":true,\"raw_b64\":\"\"}}"), "\"visual_count\":3")?
+}
+
+test "manifest fields are validated in order" {
+    verify_swap("\"2.0.0\"", "\"2.0\"", "schema_version must be '2.0.0'")?
+    verify_blank("\"corpus_id\":\"corpus\"", "\"corpus_id\":\" \\t\"", "corpus_id")?
+    verify_blank("\"corpus_id\":\"corpus\"", "\"corpus_id\":3", "corpus_id")?
+    verify_swap("\"scope_complete\":true", "\"scope_complete\":1", "scope_complete must be a boolean")?
+    verify_blank("\"acceptance\":\"blocked\",", "", "acceptance")?
+    verify_swap("\"acceptance\":\"blocked\"", "\"acceptance\":\"Accepted\"", "acceptance must be blocked, not_evaluated or accepted")?
+    verify_blank("\"why\"", "\"\"", "acceptance_reason")?
+    verify_swap("\"demos\":[", "\"demos\":[1,", "demos must contain exactly three entries")?
+    verify_swap("\"demos\":[", "\"demos\":{},\"x\":[", "demos must contain exactly three entries")?
+}
+
+test "a corpus cannot be accepted without complete observed evidence" {
+    verify_swap("\"acceptance\":\"blocked\"", "\"acceptance\":\"accepted\"", "accepted corpus requires complete scope and all visuals observed")?
+}
+
+test "demo identity, tier and source are validated" {
+    verify_invalid(request("{\"schema_version\":\"2.0.0\",\"corpus_id\":\"c\",\"scope_complete\":true,\"acceptance\":\"blocked\",\"acceptance_reason\":\"r\",\"demos\":[1,2,3]}", false, ""), "demos[0] must be an object")?
+    verify_blank("\"id\":\"d1\"", "\"id\":null", "demos[0].id")?
+    verify_swap("\"id\":\"d2\"", "\"id\":\"d1\"", "duplicate demo id: d1")?
+    verify_blank("\"simple\"", "\"\"", "demos[0].complexity")?
+    verify_swap("\"simple\"", "\"easy\"", "demo complexity must be simple, medium or complex")?
+    verify_swap("\"complex\"", "\"simple\"", "missing complexity tiers: ['complex']")?
+    verify_swap("\"source\":{", "\"source\":3,\"x\":{", "demos[0].source must be an object")?
+    verify_blank("\"kind\":\"synthetic\"", "\"kind\":\"\"", "source.kind")?
+    verify_swap("\"kind\":\"synthetic\"", "\"kind\":\"private\"", "source.kind must be 'public' or 'synthetic'")?
+    verify_blank("\"src/d1\"", "\"\"", "source.path")?
+    verify_swap("\"src/d2\"", "\"src/d1\"", "duplicate source path: src/d1")?
+    verify_blank("\"${sha(SALES)}\"", "5", "source.sha256")?
+}
+
+test "a source path cannot leave the corpus root" {
+    for path in ["/a", "\\\\a", "c:a", "Z:/a", "a/../b", "..", "a\\\\..\\\\b", "a\\u0000b"] {
+        verify_swap("\"src/d1\"", "\"$path\"", "source.path must be relative to the corpus root")?
+    }
+    for path in ["./a", "a//b", "..a", "1:a", "."] {
+        verify_ok(swap(unrooted(), "\"src/d1\"", "\"$path\""), "\"visual_count\":3")?
+    }
+}
+
+test "a digest needs 64 hexadecimal digits" {
+    let good = sha(SALES)
+    let message = "source.sha256 must be a lowercase SHA-256 digest"
+    verify_swap(good, good[1..], message)?
+    verify_swap(good, "0$good", message)?
+    verify_swap(good, "g${good[1..]}", message)?
+    verify_ok(swap(unrooted(), good, "A${good[1..]}"), "\"visual_count\":3")?
+}
+
+test "visual identity and required texts are validated" {
+    verify_invalid(swap(unrooted(), plain_visual("v1"), ""), "demos[0].visuals must not be empty")?
+    verify_invalid(swap(unrooted(), plain_visual("v1"), "1"), "demos[0].visuals[0] must be an object")?
+    verify_blank("\"id\":\"v1\"", "\"id\":\"\"", "demos[0].visuals[0].id")?
+    verify_invalid(swap(unrooted(), plain_visual("v1"), "${plain_visual("v1")},${plain_visual("v1")}"), "duplicate visual id in d1: v1")?
+    verify_blank("\"id\":\"v1\",\"status\":\"blocked\"", "\"id\":\"v1\"", "d1.v1.status")?
+    verify_swap("\"id\":\"v1\",\"status\":\"blocked\"", "\"id\":\"v1\",\"status\":\"passed\"", "d1.v1.status must be one of ['blocked', 'missing', 'not_evaluated', 'observed']")?
+    verify_blank("\"c-v1\"", "\"\"", "d1.v1.cause")?
+    verify_blank("\"o-v1\"", "\"\"", "d1.v1.oracle")?
+    verify_swap("{\"v1\":0}", "0", "d1.v1.tolerance must be an object")?
+    verify_swap("{\"v1\":0}", "{}", "d1.v1.tolerance must not be empty")?
+    verify_swap("\"fidelity\":{", "\"fidelity\":[],\"x\":{", "d1.v1.fidelity must be an object")?
+    verify_swap("\"checks\":{", "\"checks\":[],\"x\":{", "d1.v1.checks must be an object")?
+    verify_swap("\"semantic\":{", "\"semantics\":{", "d1.v1.checks missing dimensions: ['semantic']")?
+    verify_swap("\"axes\":{", "\"axis\":{", "d1.v1.fidelity missing fields: ['axes']")?
+}
+
+test "every fidelity field and check is validated" {
+    for name in fidelity_fields() { verify_part(name, "d1.v1.fidelity.$name", "fields")? }
+    for name in dimensions() { verify_part(name, "d1.v1.$name", "checks")? }
+}
+
+priv fn verify_part(name: str, label: str, group: str) fails { std.Malformed } {
+    let base = blocked_part(name)
+    verify_swap(base, "\"$name\":1", "$label must be an object")?
+    verify_swap(base, swap(base, "\"blocked\"", "\"ok\""), "$label.status must be one of ['blocked', 'missing', 'not_evaluated', 'observed']")?
+    verify_swap(base, swap(base, "\"blocked\"", "\"\""), "$label.status must be a non-empty string")?
+    verify_swap(base, swap(base, "\"c-$name\"", "\"\""), "$label.cause must be a non-empty string")?
+    verify_swap(base, swap(base, "{\"$name\":0}", "null"), "$label.tolerance must be an object")?
+    verify_swap(base, swap(base, "{\"$name\":0}", "{}"), "$label.tolerance must not be empty")?
+    verify_swap(base, swap(base, "\"blocked\"", "\"missing\",\"observed\":null"), "$label non-observed $group must not contain observed values")?
+    verify_swap(base, swap(base, "\"blocked\"", "\"observed\",\"observed\":1"), "$label observed $group require expected and observed values")?
+    verify_swap(base, swap(base, "\"blocked\"", "\"observed\",\"expected\":1"), "$label observed $group require expected and observed values")?
+    if group == "fields" {
+        verify_swap(base, swap(base, "\"o-$name\"", "\"\""), "$label.oracle must be a non-empty string")?
+        verify_swap(base, swap(base, "\"blocked\"", "\"observed\",\"expected\":1,\"observed\":2"), "$label.observed does not match expected within tolerance")?
+        verify_ok(swap(unrooted(), base, swap(base, "\"blocked\"", "\"observed\",\"expected\":1,\"observed\":1")), "\"field\":\"$name\",\"expected\":1,\"observed\":1,\"within_tolerance\":true}")?
+    }
+}
+
+test "an observed visual needs every part observed" {
+    let base = plain_visual("v1")
+    let fields = parts(fidelity_fields(), false)
+    let state = "\"id\":\"v1\",\"status\":\"blocked\""
+    let claimed = swap(unrooted(), state, "\"id\":\"v1\",\"status\":\"observed\"")
+    assert base.contains(fields)
+    verify_invalid(claimed, "d1.v1.observed requires every fidelity field to be observed")?
+    for name in fidelity_fields() {
+        let mixed = swap(parts(fidelity_fields(), true), observed_part(name), blocked_part(name))
+        verify_invalid(swap(claimed, fields, mixed), "d1.v1.observed requires every fidelity field to be observed")?
+    }
+    verify_invalid(swap(claimed, fields, parts(fidelity_fields(), true)), "d1.v1.observed requires every check to be observed")?
+}

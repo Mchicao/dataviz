@@ -1,0 +1,188 @@
+namespace dv.service_catalog
+
+priv const BOOKMARK_COLUMNS: str = "id, tenant_id, project_id, version_id, owner_principal_id, name, description, visibility, shared_with, state, created_at, updated_at"
+
+@derive(sql.Row)
+priv struct BookmarkRow {
+    id: str
+    tenant_id: str
+    project_id: str
+    version_id: str
+    owner_principal_id: str
+    name: str
+    description: Option<str>
+    visibility: str
+    shared_with: Option<TextList>
+    state: str
+    created_at: dv.service_core.Moment
+    updated_at: dv.service_core.Moment
+}
+
+@derive(sql.Row)
+priv struct PrincipalRow {
+    principal_id: str
+}
+
+pub fn bookmark_owner_lock_key(tenant_id: str, version_id: str, owner_principal_id: str) -> i64 {
+    dv.store_platform.advisory_key("dataviz:bookmarks:${tenant_id.char_count()}:$tenant_id:${version_id.char_count()}:$version_id:${owner_principal_id.char_count()}:$owner_principal_id")
+}
+
+priv fn bookmark_from(row: BookmarkRow) -> BookmarkRecord fails { dv.service_core.ServiceError } {
+    let .Some(visibility) = BookmarkVisibility.parse(row.visibility) else { fail internal("invalid stored bookmark visibility") }
+    let stored = read_json(row.state) catch { _ => fail internal("invalid stored bookmark state") }
+    let shared: Vec<str> = match row.shared_with {
+        .Some(list) => list.items.clone()
+        .None => []
+    }
+    BookmarkRecord {
+        id: row.id.clone(), tenant_id: row.tenant_id.clone(), project_id: row.project_id.clone(), version_id: row.version_id.clone(),
+        owner_principal_id: row.owner_principal_id.clone(), name: row.name.clone(), description: row.description.clone(), visibility,
+        shared_with: shared, state: if stored.is_object() { stored } else { std.json.object().finish() }, created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+priv fn optional_bookmark(row: Option<BookmarkRow>) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+    let .Some(found) = row else { return .None }
+    .Some(bookmark_from(found)?)
+}
+
+priv fn readable_project(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let drafts: Vec<str> = []
+    for permission in dv.store_platform.draft_permissions() { drafts.push(permission.text()) }
+    tx.scalar<str>(
+        "SELECT v.project_id FROM versions v JOIN tenants t ON t.id = v.tenant_id WHERE v.tenant_id = $$1::text AND v.id = $$2::text AND t.status = 'active' AND (EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$4::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = $$5::text)) AND (EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id = v.tenant_id AND r.project_id = v.project_id AND r.target_version = v.version_number) OR EXISTS (SELECT 1 FROM role_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'version' AND resource_id = v.id AND role = ANY($$4::text[])) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND role = ANY($$6::text[])))) OR EXISTS (SELECT 1 FROM permission_assignments WHERE tenant_id = v.tenant_id AND principal_id = $$3::text AND ((scope = 'version' AND resource_id = v.id AND permission = $$5::text) OR (((scope = 'organization' AND resource_id = v.tenant_id) OR (scope = 'project' AND resource_id = v.project_id) OR (scope = 'version' AND resource_id = v.id)) AND permission = ANY($$7::text[])))))",
+        [
+            sql.text(tenant_id), sql.text(version_id), sql.text(principal_id), dv.store_platform.text_array(roles_with_permission(.Read)),
+            sql.text(dv.service_core.Permission.Read.text()), dv.store_platform.text_array(dv.store_platform.roles_granting(drafts)),
+            dv.store_platform.text_array(drafts),
+        ],
+    )?
+}
+
+priv fn require_readable(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    readable_project(tx, tenant_id, principal_id, version_id)? ?? fail dv.service_core.ServiceError.access_denied()
+}
+
+priv fn require_recipients(tx: dv.store.Tenant, tenant_id: str, project_id: str, version_id: str, recipients: [str]) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if recipients.len == 0 { return }
+    let rows = tx.all<PrincipalRow>(
+        "SELECT r.principal_id FROM unnest($$1::text[]) AS r(principal_id) WHERE EXISTS ( SELECT 1 FROM role_assignments ra WHERE ra.tenant_id = $$2::text AND ra.principal_id = r.principal_id AND ((ra.scope = 'organization' AND ra.resource_id = $$2::text) OR (ra.scope = 'project' AND ra.resource_id = $$3::text) OR (ra.scope = 'version' AND ra.resource_id = $$4::text)) AND ra.role = ANY($$5::text[]) ) OR EXISTS ( SELECT 1 FROM permission_assignments pa WHERE pa.tenant_id = $$2::text AND pa.principal_id = r.principal_id AND ((pa.scope = 'organization' AND pa.resource_id = $$2::text) OR (pa.scope = 'project' AND pa.resource_id = $$3::text) OR (pa.scope = 'version' AND pa.resource_id = $$4::text)) AND pa.permission = $$6::text )",
+        [
+            dv.store_platform.text_array(recipients), sql.text(tenant_id), sql.text(project_id), sql.text(version_id),
+            dv.store_platform.text_array(roles_with_permission(.Read)), sql.text(dv.service_core.Permission.Read.text()),
+        ],
+    )?
+    let authorized: Vec<str> = []
+    for row in rows { authorized.push(row.principal_id.clone()) }
+    if dv.store_platform.sorted_unique(authorized).len() != dv.store_platform.sorted_unique(recipients).len() {
+        fail bookmark_validation_error("Invalid shared_with recipient.")
+    }
+}
+
+priv fn list_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project_id = require_readable(tx, tenant_id, principal_id, version_id)?
+    let statement = if include_shared {
+        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND (owner_principal_id = $$4::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$4::text]::text[])) ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
+    } else {
+        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND owner_principal_id = $$4::text ORDER BY updated_at DESC, id DESC LIMIT $$5::bigint"
+    }
+    tx.all<BookmarkRow>(statement, [sql.text(tenant_id), sql.text(project_id), sql.text(version_id), sql.text(principal_id), sql.int(limit)])?
+}
+
+priv fn get_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRow> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project_id = require_readable(tx, tenant_id, principal_id, version_id)?
+    tx.first<BookmarkRow>(
+        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND id = $$4::text AND (owner_principal_id = $$5::text OR visibility = 'version' OR (visibility = 'shared' AND shared_with @> ARRAY[$$5::text]::text[]))",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(version_id), sql.text(bookmark_id), sql.text(principal_id)],
+    )?
+}
+
+priv fn create_in(tx: dv.store.Tenant, tenant_id: str, params: BookmarkCreate, recipients: [str]) -> BookmarkRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project_id = require_readable(tx, tenant_id, params.owner_principal_id, params.version_id)?
+    if params.project_id is .Some(wanted) && wanted != project_id { fail dv.service_core.ServiceError.access_denied() }
+    if params.visibility == .Shared { require_recipients(tx, tenant_id, project_id, params.version_id, recipients)? }
+    let key = bookmark_owner_lock_key(tenant_id, params.version_id, params.owner_principal_id)
+    let _ = tx.exec("SELECT pg_advisory_xact_lock($$1::bigint)", [sql.int(key)])?
+    let total = tx.scalar<i64>(
+        "SELECT count(*) AS total FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND owner_principal_id = $$4::text",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(params.version_id), sql.text(params.owner_principal_id)],
+    )?
+    if (total ?? 0) >= params.max_per_owner { fail bookmark_limit_error() }
+    let now = dv.store_platform.moment_param(params.now.at)
+    let inserted = try {
+        provide { sql.InTx(tx.id()) } {
+            sql.query_opt<BookmarkRow>(
+                "INSERT INTO version_bookmarks( tenant_id, id, project_id, version_id, owner_principal_id, name, description, visibility, shared_with, state, created_at, updated_at ) VALUES ($$1::text, $$2::text, $$3::text, $$4::text, $$5::text, $$6::text, $$7::text, $$8::text, $$9::text[], $$10::jsonb, $$11::timestamptz, $$12::timestamptz) RETURNING $BOOKMARK_COLUMNS",
+                [
+                    sql.text(tenant_id), sql.text(params.bookmark_id), sql.text(project_id), sql.text(params.version_id), sql.text(params.owner_principal_id),
+                    sql.text(params.name), dv.store_platform.optional_text(params.description), sql.text(params.visibility.text()),
+                    dv.store_platform.text_array(recipients), dv.store_platform.json_param(params.state), now.clone(), now,
+                ],
+            )?
+        }
+    } catch {
+        e => fail if is_unique_violation(e) { bookmark_validation_error("Duplicate bookmark identifier.") } else { dv.store.failed(e) }
+    }
+    optional_bookmark(inserted)? ?? fail internal("the bookmark was not stored")
+}
+
+priv fn is_unique_violation(e: sql.Error) -> bool { e is .UniqueViolation }
+
+priv fn update_in(tx: dv.store.Tenant, tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project_id = require_readable(tx, tenant_id, params.owner_principal_id, params.version_id)?
+    let found = tx.first<BookmarkRow>(
+        "SELECT $BOOKMARK_COLUMNS FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND id = $$4::text AND owner_principal_id = $$5::text FOR UPDATE",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(params.version_id), sql.text(params.bookmark_id), sql.text(params.owner_principal_id)],
+    )?
+    let .Some(existing) = optional_bookmark(found)? else { return .None }
+    let sharing = next_sharing(existing, params)?
+    if sharing.changed && sharing.visibility == .Shared { require_recipients(tx, tenant_id, project_id, params.version_id, sharing.recipients)? }
+    let next = updated_record(existing, params, sharing)
+    let updated = tx.first<BookmarkRow>(
+        "UPDATE version_bookmarks SET name = $$1::text, description = $$2::text, visibility = $$3::text, shared_with = $$4::text[], state = $$5::jsonb, updated_at = $$6::timestamptz WHERE tenant_id = $$7::text AND project_id = $$8::text AND version_id = $$9::text AND id = $$10::text AND owner_principal_id = $$11::text RETURNING $BOOKMARK_COLUMNS",
+        [
+            sql.text(next.name), dv.store_platform.optional_text(next.description), sql.text(next.visibility.text()),
+            dv.store_platform.text_array(next.shared_with), dv.store_platform.json_param(next.state), dv.store_platform.moment_param(next.updated_at.at),
+            sql.text(tenant_id), sql.text(project_id), sql.text(params.version_id), sql.text(params.bookmark_id), sql.text(params.owner_principal_id),
+        ],
+    )?
+    optional_bookmark(updated)?
+}
+
+priv fn delete_bookmark_in(tx: dv.store.Tenant, tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let project_id = require_readable(tx, tenant_id, owner_principal_id, version_id)?
+    tx.scalar<str>(
+        "DELETE FROM version_bookmarks WHERE tenant_id = $$1::text AND project_id = $$2::text AND version_id = $$3::text AND id = $$4::text AND owner_principal_id = $$5::text RETURNING id",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(version_id), sql.text(bookmark_id), sql.text(owner_principal_id)],
+    )?.is_some()
+}
+
+pub layer BookmarkRepository.Postgres: BookmarkRepository needs { sql.Db } {
+    fn list(tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        let clean_limit = validate_bookmark_limit(limit)?
+        let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<BookmarkRow> {
+            list_in(tx, tenant_id, version_id, principal_id, include_shared, clean_limit)?
+        })?
+        let out: Vec<BookmarkRecord> = []
+        for row in rows { out.push(bookmark_from(row)?) }
+        out
+    }
+    fn get(tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        let row = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<BookmarkRow> {
+            get_in(tx, tenant_id, version_id, bookmark_id, principal_id)?
+        })?
+        optional_bookmark(row)?
+    }
+    fn create(tenant_id: str, params: BookmarkCreate) -> BookmarkRecord fails { dv.service_core.ServiceError } {
+        if params.max_per_owner < 1 { fail bookmark_limit_error() }
+        let recipients = validate_recipients(params.visibility, params.shared_with, params.owner_principal_id)?
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> BookmarkRecord { create_in(tx, tenant_id, params, recipients)? })?
+    }
+    fn update(tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<BookmarkRecord> { update_in(tx, tenant_id, params)? })?
+    }
+    fn delete(tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool fails { dv.service_core.ServiceError } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool { delete_bookmark_in(tx, tenant_id, version_id, bookmark_id, owner_principal_id)? })?
+    }
+}

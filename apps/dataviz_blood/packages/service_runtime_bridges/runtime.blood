@@ -1,0 +1,123 @@
+namespace dv.service_runtime_bridges
+
+priv struct FieldIdentity {
+    source: Option<str>
+    calculated: bool
+}
+
+priv struct Reference {
+    owner: str
+    name: str
+}
+
+priv struct Selection {
+    kind: str
+    name: str
+}
+
+priv struct Document {
+    group: str
+    id: str
+    readers: Vec<str>
+    text: str
+}
+
+priv fn has_scope(scopes: Vec<str>, required: Vec<str>) -> bool {
+    if required.is_empty() { return true }
+    for scope in scopes {
+        if scope == "admin:all" || required.contains(scope) { return true }
+    }
+    false
+}
+
+priv fn is_physical_identity(entity: str, fields: std.BTreeMap<str, FieldIdentity>, references: Vec<Reference>) -> bool {
+    for reference in references {
+        if !reference.owner.is_empty() && reference.owner != entity { continue }
+        let .Some(field) = fields.get_view(reference.name) else { continue }
+        if field.calculated { return false }
+        if field.source is .Some(source) && !source.is_empty() && source != reference.name { return false }
+    }
+    true
+}
+
+priv fn text_set(values: Vec<str>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for value in values { out.insert(value.clone()) }
+    out
+}
+
+priv fn selection(kind: str, name: str) -> Selection { Selection { kind: kind.clone(), name: name.clone() } }
+
+priv fn select_reference(reference: str, columns: std.BTreeSet<str>, parameters: std.BTreeSet<str>, scalar: bool) -> Selection {
+    let marker: Option<u64> = try reference.find(":")
+    let .Some(at) = marker else { return selection("invalid", "") }
+    let name = reference[at + 1..].clone()
+    if name.is_empty() { return selection("invalid", "") }
+    if reference[0..at] == "parameter" {
+        return selection(if parameters.contains(name) { "parameter" } else { "missing_parameter" }, name)
+    }
+    if !columns.contains(name) { return selection("missing_result", name) }
+    selection(if scalar { "scalar" } else { "column" }, name)
+}
+
+priv fn http_outcome(status: i64, attempt: i64, max_retries: i64) -> str {
+    if (status == 429 || status == 502 || status == 503 || status == 504) && attempt < max_retries { return "retry" }
+    match status {
+        401 => "authentication",
+        403 => "authorization",
+        404 => "not_found",
+        429 => "rate_limited",
+        _ => "source_error",
+    }
+}
+
+priv fn power_of_two(exponent: i64) -> f64 {
+    if exponent < -1023 { return 0.0 }
+    let out: f64 = 1.0
+    let factor: f64 = if exponent < 0 { 0.5 } else { 2.0 }
+    let steps = if exponent < 0 { 0 - exponent } else { exponent }
+    for i in 0..steps { out = out * factor }
+    out
+}
+
+priv fn retry_delay(attempt: i64, seconds: Option<f64>) -> f64 fails { DomainError } {
+    if seconds is .Some(value) { return if value > 0.0 { value } else { 0.0 } }
+    if attempt > 1023 {
+        fail DomainError { class: "OverflowError", message: "int too large to convert to float" }
+    }
+    power_of_two(attempt)
+}
+
+priv fn document_terms(folded: str, length: u64) -> Option<Vec<str>> {
+    if length > 500 { return .None }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<str> = []
+    for term in dv.pycompat.split_whitespace(folded) {
+        if seen.insert(term.clone()) { out.push(term.clone()) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn matches_all(text: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !term.is_empty() && !text.contains(term) { return false }
+    }
+    true
+}
+
+priv fn document_page(principal: str, terms: Vec<str>, rows: Vec<Document>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].readers.contains(principal) && matches_all(rows[i].text, terms) { out.push(i) }
+    }
+    out.sort_by { a, b =>
+        let by_group = rows[a].group.cmp(rows[b].group)
+        if by_group != Ordering.Equal { return by_group }
+        let by_id = rows[a].id.cmp(rows[b].id)
+        if by_id != Ordering.Equal { return by_id }
+        a.cmp(b)
+    }
+    out
+}
+
+priv fn rust_lower(text: str) -> str { std.text.lower(dv.pycompat.lower(text)) }

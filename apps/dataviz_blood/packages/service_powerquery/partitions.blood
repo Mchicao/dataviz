@@ -1,0 +1,130 @@
+namespace dv.service_powerquery
+
+priv struct Partition {
+    mode: Option<str>
+    source_kind: Option<str>
+    table: Option<str>
+    expression: Option<str>
+}
+
+priv struct SourceTable {
+    node: SourceNode
+    partitions: Vec<Partition>
+}
+
+priv struct Catalog {
+    tables: Vec<SourceTable>
+    relationships: Vec<std.json.Value>
+    shared: std.BTreeMap<str, str>
+    named: std.BTreeSet<str>
+}
+
+priv fn is_calculated(partitions: Vec<Partition>) -> bool {
+    for partition in partitions { if partition.source_kind is .Some(kind) { if kind == "calculated" { return true } } }
+    false
+}
+
+priv fn unavailable(reason: str) -> SourceUnavailable { SourceUnavailable.new(reason) }
+
+priv fn is_table(node: SourceNode) -> bool { node.origin_tag == "table" && node.kind == .Datasource }
+
+priv fn is_usable(expression: str) -> bool {
+    !dv.dax_parser.chars.trimmed(expression).is_empty() && !expression.contains(REDACTED)
+}
+
+priv fn build_catalog(ast: SourceAst, embedded: bool) -> Catalog {
+    let catalog = Catalog { tables: [], relationships: [], shared: std.BTreeMap.new<str, str>(), named: std.BTreeSet.new<str>() }
+    visit(mut catalog, ast.root, embedded)
+    catalog
+}
+
+priv fn visit(mut catalog: Catalog, node: SourceNode, embedded: bool) {
+    if node.origin_tag == "relationship" { catalog.relationships.push(link_attributes(node.attributes)) }
+    if node.origin_tag == "expression" && attribute_is(node.attributes, "kind", "m") {
+        add_shared(mut catalog, node.name, attribute_text(node.attributes, "expression"))
+    } else if is_table(node) {
+        let partitions = collect_partitions(node, embedded)
+        let expression: Option<str> = .None
+        if partitions.len() == 1 { expression = try partition_expression(node.name, partitions[0], false) }
+        add_shared(mut catalog, node.name, expression)
+        catalog.tables.push(SourceTable { node: node.clone(), partitions })
+    }
+    for child in node.children { visit(mut catalog, child, embedded) }
+}
+
+priv fn add_shared(mut catalog: Catalog, name: str, expression: Option<str>) {
+    if !catalog.named.insert(name.clone()) {
+        let _ = catalog.shared.remove(name)
+        return
+    }
+    if expression is .Some(found) { if is_usable(found) { catalog.shared.insert(name.clone(), found.clone()) } }
+}
+
+priv fn attribute_or_null(value: std.json.Value, name: str) -> std.json.Value {
+    let .Some(found) = value.get_view(name) else { return .Null }
+    found.to_owned()
+}
+
+priv fn link_attributes(attributes: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in LINK_KEYS { out.push(key, attribute_or_null(attributes, key)) }
+    out.finish()
+}
+
+priv fn partition_of(attributes: std.json.Value) -> Partition {
+    Partition {
+        mode: attribute_text(attributes, "mode"),
+        source_kind: attribute_text(attributes, "source_kind"),
+        table: attribute_text(attributes, "table"),
+        expression: attribute_text(attributes, "source_expression"),
+    }
+}
+
+priv fn collect_partitions(node: SourceNode, embedded: bool) -> Vec<Partition> {
+    let out: Vec<Partition> = []
+    for child in node.children { if child.origin_tag == "partition" { out.push(partition_of(child.attributes)) } }
+    if !out.is_empty() || !embedded { return out }
+    let .Some(payload) = node.raw_payload else { return out }
+    let .Some(listing) = payload.get_view("partitions") else { return out }
+    let .List { items } = listing else { return out }
+    for i in 0..items.len() {
+        let .Some(partition) = raw_partition(node.name, items.get(i)) else { return [] }
+        out.push(partition)
+    }
+    out
+}
+
+priv fn raw_partition(table: str, part: std.json.Value) -> Option<Partition> {
+    if !part.is_object() { return .None }
+    let .Some(source) = part.get_view("source") else { return .None }
+    if !source.is_object() { return .None }
+    let expression = attribute_text(source, "expression")
+    if source.get_view("expression") is .Some(found) {
+        if found is .List { items } {
+            let lines: Vec<str> = []
+            for i in 0..items.len() {
+                let .Str { value: line } = items.get(i) else { return .None }
+                lines.push(line.clone())
+            }
+            expression = .Some(std.text.join(lines, "\n"))
+        }
+    }
+    .Some(Partition { mode: attribute_text(part, "mode"), source_kind: attribute_text(source, "type"), table: .Some(table.clone()), expression })
+}
+
+priv fn is_same(found: Option<str>, expected: str) -> bool {
+    match found {
+        .Some(text) => text == expected,
+        .None => false,
+    }
+}
+
+priv fn partition_expression(table: str, partition: Partition, calculated: bool) -> str fails { SourceUnavailable } {
+    if !is_same(partition.mode, "import") { fail unavailable("partition_mode_unsupported") }
+    if !is_same(partition.source_kind, if calculated { "calculated" } else { "m" }) { fail unavailable("partition_source_unsupported") }
+    if !is_same(partition.table, table) { fail unavailable("partition_table_mismatch") }
+    let .Some(expression) = partition.expression else { fail unavailable("partition_expression_missing") }
+    if dv.dax_parser.chars.trimmed(expression).is_empty() { fail unavailable("partition_expression_missing") }
+    if expression.contains(REDACTED) { fail unavailable("partition_expression_redacted") }
+    expression.clone()
+}

@@ -5,8 +5,8 @@ use serde_json::{Map, Value, json};
 use crate::input::{Fields, scalar_key};
 
 const MAX_QUESTION: usize = 500;
-const MAX_MEASURES: usize = 200;
-const MAX_FIELDS: usize = 500;
+pub(super) const MAX_MEASURES: usize = 200;
+pub(super) const MAX_FIELDS: usize = 500;
 const MAX_MEMBERS: usize = 500;
 const MAX_SYNONYMS: usize = 16;
 const MAX_GROUPS: usize = 2;
@@ -521,6 +521,12 @@ fn candidates(catalog: &Catalog, targets: &[Target]) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn valid_question(question: &str, datasource: &str) -> bool {
+    !question.trim().is_empty()
+        && question.chars().count() <= MAX_QUESTION
+        && !datasource.is_empty()
+}
+
 pub fn run(input: &Map<String, Value>) -> Result<Value, &'static str> {
     let fields = Fields::new(
         input,
@@ -535,10 +541,7 @@ pub fn run(input: &Map<String, Value>) -> Result<Value, &'static str> {
     )?;
     let question = fields.string("question")?;
     let datasource = fields.string("datasource")?;
-    if question.trim().is_empty()
-        || question.chars().count() > MAX_QUESTION
-        || datasource.is_empty()
-    {
+    if !valid_question(question, datasource) {
         return Err("invalid_question");
     }
     let catalog = catalog(&fields)?;

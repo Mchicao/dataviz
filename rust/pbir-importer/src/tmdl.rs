@@ -172,7 +172,7 @@ impl<'a> Iterator for PyLines<'a> {
     }
 }
 
-pub(crate) fn parse(text: &str) -> Vec<Block> {
+pub(crate) fn parse(text: &str) -> Result<Vec<Block>, &'static str> {
     let lines: Vec<_> = py_lines(text).collect();
     let mut index = 0;
     parse_level(&lines, &mut index, None, false)
@@ -219,17 +219,20 @@ fn metadata_line(content: &str) -> bool {
     colon_property || identifier || (keyword != "var" && BLOCK_KEYWORDS.contains(&keyword))
 }
 
+const UNTERMINATED: &str = "Unterminated fenced TMDL expression";
+
 fn read_expression(
     lines: &[&str],
     index: &mut usize,
     block: &mut Block,
     level: usize,
     legacy: bool,
-) -> String {
+) -> Result<String, &'static str> {
     let fenced = block.inline == "```";
     let start = *index;
     if legacy {
         let mut body = Vec::new();
+        let mut closed = !fenced;
         while *index < lines.len() {
             let line = lines[*index];
             if line.trim_matches(is_py_space).is_empty() {
@@ -243,20 +246,25 @@ fn read_expression(
             block.raw.push('\n');
             block.raw.push_str(line);
             if fenced && line.trim_matches(is_py_space) == "```" {
+                closed = true;
                 break;
             }
             if line.trim_matches(['\t', ' ']) != "```" {
                 body.push(line.trim_matches(['\t', ' ']));
             }
         }
-        return body.join("\n");
+        return if closed {
+            Ok(body.join("\n"))
+        } else {
+            Err(UNTERMINATED)
+        };
     }
     if fenced {
         while *index < lines.len() && lines[*index].trim_matches(is_py_space) != "```" {
             *index += 1;
         }
         if *index == lines.len() {
-            return "```\n".to_owned() + &lines[start..*index].join("\n");
+            return Err(UNTERMINATED);
         }
         let boundary = indent_width(lines[*index]);
         let body = &lines[start..*index];
@@ -272,11 +280,11 @@ fn read_expression(
                 .join("\n")
         };
         *index += 1;
-        return if expression.is_empty() {
+        return Ok(if expression.is_empty() {
             "```".to_owned()
         } else {
             expression
-        };
+        });
     }
     let offset = if !block.name.is_empty() || BLOCK_KEYWORDS.contains(&block.keyword.as_str()) {
         2
@@ -307,13 +315,13 @@ fn read_expression(
         && indent_width(lines[*index]) > level * 4
         && !metadata_line(lines[*index].trim_matches(is_py_space))
     {
-        return "=\n".to_owned() + expression;
+        return Ok("=\n".to_owned() + expression);
     }
-    if expression.is_empty() {
+    Ok(if expression.is_empty() {
         "=".to_owned()
     } else {
         expression.to_owned()
-    }
+    })
 }
 
 fn parse_level(
@@ -321,7 +329,7 @@ fn parse_level(
     index: &mut usize,
     parent: Option<usize>,
     security: bool,
-) -> Vec<Block> {
+) -> Result<Vec<Block>, &'static str> {
     let mut blocks = Vec::new();
     let nested = parent.is_some();
     while *index < lines.len()
@@ -360,7 +368,7 @@ fn parse_level(
         };
         *index += 1;
         if expr == "```" || (content.ends_with('=') && expr.is_empty()) {
-            block.expression = read_expression(lines, index, &mut block, level, legacy);
+            block.expression = read_expression(lines, index, &mut block, level, legacy)?;
         } else if !expr.is_empty() && !legacy {
             let mut following = *index;
             while following < lines.len() && lines[following].trim_matches(is_py_space).is_empty() {
@@ -393,7 +401,7 @@ fn parse_level(
             } else {
                 block
                     .children
-                    .extend(parse_level(lines, index, Some(level), legacy));
+                    .extend(parse_level(lines, index, Some(level), legacy)?);
             }
         }
         if !legacy {
@@ -405,5 +413,5 @@ fn parse_level(
         }
         blocks.push(block);
     }
-    blocks
+    Ok(blocks)
 }

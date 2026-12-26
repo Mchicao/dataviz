@@ -1,0 +1,416 @@
+namespace dv.dataviz_server
+
+priv const DAX_PROTOCOL: str = "dataviz.dax_lowering.v2"
+priv const DAX_CONTEXT_PROTOCOL: str = "dataviz.dax_context.v1"
+priv const AUTO_DATE_TABLE: str = "LocalDateTable_"
+priv const MAX_CONTEXT_DEPTH: u64 = 32
+priv const MAX_CONTEXT_VISITS: u64 = 8192
+priv const MAX_DESCRIBED_BYTES: u64 = 2097152
+priv const MAX_MODEL_ENTRIES: u64 = 8192
+priv const MAX_BATCH_NODES: u64 = 65536
+priv const BATCH_DEADLINE_NS: u64 = 20000000000
+
+pub struct QualifiedReference {
+    pub table_key: str
+    pub name_key: str
+    pub kind: str
+    pub entity: str
+    pub name: str
+    pub data_type: Option<str>
+}
+
+pub struct DaxBatch {
+    pub formulas: Vec<str>
+    pub measures: Vec<(str, str)>
+    pub references: Vec<QualifiedReference>
+}
+
+pub struct LoweredContext {
+    pub semantic_model: std.json.Value
+    pub notes: Vec<str>
+}
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value { dv.service_http.member(value, key) }
+
+priv fn quoted(content: str) -> std.json.Value { dv.service_http.string(content) }
+
+priv fn collect_folds(content: str, mut folds: std.BTreeMap<str, str>) {
+    for (at, c) in content.char_indices() {
+        if c < 128 { continue }
+        let letter = content[at..at + std.text.scalar_len(content.byte(at))].clone()
+        if folds.contains(letter) { continue }
+        let folded = dv.pycompat.lower(letter)
+        if std.text.char_count(folded) <= 3 { folds.insert(letter, folded) }
+    }
+}
+
+priv fn compile_json(request: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let raw = dv.dax_parser.dax_lowering.respond(std.bytes.of_str(request.encode()))
+    let limits = dv.json.Limits { max_depth: 256, max_nodes: 16000000, max_string: 16777216, max_number_len: 1048576 }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    let response = dv.json.parse_with(raw.view_of(), limits, policy) catch { problem => fail dv.service_core.ServiceError.internal("dax response ${problem.reason}") }
+    if response.get_view("error").is_some() { fail dv.service_core.ServiceError.bad_request("DAX lowering rejected the request.") }
+    response
+}
+
+priv fn fold_table(folds: std.BTreeMap<str, str>) -> std.json.Value {
+    let out = dv.service_http.Record.new()
+    for (letter, folded) in folds.entries_cloned() { out.put(letter, quoted(folded)) }
+    out.finish()
+}
+
+priv fn reference_value(reference: QualifiedReference) -> std.json.Value {
+    let node = dv.service_http.Record.new()
+    node.put("kind", quoted(reference.kind))
+    node.put("entity", quoted(reference.entity))
+    node.put("name", quoted(reference.name))
+    node.put("data_type", quoted(reference.data_type ?? "unknown"))
+    node.put("value", .Null)
+    node.put("op", quoted(""))
+    node.put("children", dv.service_http.list_value([]))
+    node.put("distinct", .Bool { value: false })
+    dv.service_http.list_value([quoted(reference.table_key), quoted(reference.name_key), node.finish()])
+}
+
+priv fn lower_within(request: std.json.Value, formulas: Vec<str>, start: u64, end: u64, deadline: u64, mut lowered: Vec<Option<std.json.Value>>)
+    fails { dv.service_core.ServiceError } {
+    if std.perf.now_ns() >= deadline {
+        for _ in start..end { lowered.push(.None) }
+        return
+    }
+    let asked = replaced(request, "expressions", dv.service_http.list_value([quoted(formulas[i]) for i in start..end]))
+    match (try compile_json(asked)) {
+        .Ok(response) => {
+            let results = items(response, "results")
+            for i in 0..end - start {
+                let accepted = i < results.len() && text(results[i], "status") == "ok" && results[i].get_view("expression").is_some()
+                lowered.push(if accepted { .Some(field(results[i], "expression")) } else { .None })
+            }
+        }
+        .Err(problem) => {
+            if problem.status != 400 { fail problem }
+            if end - start > 1 {
+                let middle = start + (end - start) / 2
+                lower_within(request, formulas, start, middle, deadline, mut lowered)?
+                lower_within(request, formulas, middle, end, deadline, mut lowered)?
+            } else {
+                lowered.push(.None)
+            }
+        }
+    }
+}
+
+priv fn node_count(expression: std.json.Value) -> u64 {
+    let count = 1u64
+    for child in items(expression, "children") { count += node_count(child) }
+    count
+}
+
+priv fn within_node_budget(lowered: Vec<Option<std.json.Value>>) -> Vec<Option<std.json.Value>> {
+    let room = MAX_BATCH_NODES
+    let out: Vec<Option<std.json.Value>> = []
+    for slot in lowered {
+        if slot is .Some(expression) {
+            let size = node_count(expression)
+            if size <= room {
+                room -= size
+                out.push(.Some(expression.clone()))
+                continue
+            }
+        }
+        out.push(.None)
+    }
+    out
+}
+
+pub fn compile_batch(batch: DaxBatch) -> Vec<Option<std.json.Value>> fails { dv.service_core.ServiceError } {
+    if batch.formulas.is_empty() { return [] }
+    let lowered: Vec<Option<std.json.Value>> = []
+    if batch.measures.len() > MAX_MODEL_ENTRIES || batch.references.len() > MAX_MODEL_ENTRIES {
+        for _ in 0..batch.formulas.len() { lowered.push(.None) }
+        return lowered
+    }
+    let folds = std.BTreeMap.new<str, str>()
+    for formula in batch.formulas { collect_folds(formula, mut folds) }
+    let known = std.BTreeMap.new<str, str>()
+    let order: Vec<str> = []
+    for (name, formula) in batch.measures {
+        collect_folds(name, mut folds)
+        collect_folds(formula, mut folds)
+        if !known.contains(name) { order.push(name.clone()) }
+        known.insert(name.clone(), formula.clone())
+    }
+    let measures = dv.service_http.Record.new()
+    for name in order { measures.put(name, quoted(known.get_cloned(name) ?? "")) }
+    let references: Vec<std.json.Value> = []
+    for reference in batch.references {
+        for part in [reference.table_key.clone(), reference.name_key.clone(), reference.entity.clone(), reference.name.clone()] {
+            collect_folds(part, mut folds)
+        }
+        references.push(reference_value(reference))
+    }
+    let request = dv.service_http.Record.new()
+    request.put("protocol", quoted(DAX_PROTOCOL))
+    request.put("expressions", dv.service_http.list_value([]))
+    request.put("measures", measures.finish())
+    request.put("references", dv.service_http.list_value(move references))
+    request.put("case_folds", fold_table(folds))
+    request.put("decimal_digits", dv.service_http.Record.new().finish())
+    lower_within(request.finish(), batch.formulas, 0, batch.formulas.len(), std.perf.now_ns() + BATCH_DEADLINE_NS, mut lowered)?
+    within_node_budget(lowered)
+}
+
+priv fn is_opaque(expression: std.json.Value) -> bool { text(expression, "kind") == "opaque" }
+
+priv fn described(metrics: Vec<std.json.Value>) -> std.json.Value {
+    let room = MAX_DESCRIBED_BYTES
+    let out: Vec<std.json.Value> = []
+    for metric in metrics {
+        let expression = field(metric, "expression")
+        if !is_opaque(expression) {
+            let size = expression.encode().len()
+            if size <= room {
+                room -= size
+                out.push(dv.service_http.list_value([field(metric, "name"), field(metric, "entity"), expression]))
+                continue
+            }
+        }
+        out.push(field(metric, "name"))
+    }
+    dv.service_http.list_value(move out)
+}
+
+@derive(Eq, Ord)
+priv struct TypedField {
+    entity: str
+    name: str
+    data_type: str
+}
+
+priv fn typed_fields(model: std.json.Value) -> Vec<TypedField> {
+    let found = std.BTreeMap.new<TypedField, bool>()
+    for entity in items(model, "entities") {
+        for column in items(entity, "fields") {
+            if !field(column, "expression").is_null() { continue }
+            let .Some(entity_name) = field(entity, "name").as_str() else { continue }
+            let .Some(name) = field(column, "name").as_str() else { continue }
+            let data_type = field(column, "data_type").as_str() ?? "unknown"
+            found.insert(TypedField { entity: entity_name, name, data_type }, true)
+        }
+    }
+    found.keys_cloned()
+}
+
+priv fn lower_together(request: std.json.Value, count: u64) -> Option<Vec<std.json.Value>> {
+    let .Ok(response) = try compile_json(request) else { return .None }
+    let results = field(response, "results")
+    if results.is_array() && results.len() == count { .Some(list_of(results)) } else { .None }
+}
+
+priv fn lowered_expressions(request: std.json.Value, count: u64) -> Vec<std.json.Value> needs { std.Log } {
+    let out: Vec<std.json.Value> = []
+    if field(request, "measures").len() > MAX_MODEL_ENTRIES {
+        for _ in 0..count { out.push(.Null) }
+        std.Log.warn("dax_context_split", [.Uint("measures", count), .Uint("lowered", 0)])
+        return out
+    }
+    if lower_together(request, count) is .Some(results) { return results.clone() }
+    for expression in items(request, "expressions") {
+        let alone = replaced(request, "expressions", dv.service_http.list_value([expression.clone()]))
+        out.push(if lower_together(alone, 1) is .Some(results) { results[0].clone() } else { .Null })
+    }
+    let lowered = 0u64
+    for result in out { if result.is_object() { lowered += 1 } }
+    std.Log.warn("dax_context_split", [.Uint("measures", count), .Uint("lowered", lowered)])
+    out
+}
+
+priv struct Measured {
+    owner: str
+    body: std.json.Value
+}
+
+@derive(Copy)
+priv struct Cost {
+    visits: u64
+    depth: u64
+}
+
+priv struct ContextCheck {
+    measures: std.BTreeMap<str, Measured>
+    fields: std.BTreeMap<(str, str), bool>
+    costs: std.BTreeMap<str, Option<Cost>>
+}
+
+priv fn ContextCheck.cost(mut check: ContextCheck, name: str, mut visiting: Vec<str>) -> Option<Cost> {
+    if visiting.contains(name) || visiting.len() >= MAX_CONTEXT_DEPTH { return .None }
+    if check.costs.get_cloned(name) is .Some(known) { return known }
+    visiting.push(name.clone())
+    let cost = check.measured(name, mut visiting)
+    let _ = try visiting.pop()
+    check.costs.insert(name.clone(), cost)
+    cost
+}
+
+priv fn ContextCheck.measured(mut check: ContextCheck, name: str, mut visiting: Vec<str>) -> Option<Cost> {
+    let .Some(root) = check.measures.get_cloned(name) else { return .None }
+    let visits: u64 = 0
+    let depth: u64 = 1
+    let pending: Vec<std.json.Value> = [root.body.clone()]
+    while (try pending.pop()) is .Ok(node) {
+        visits += 1
+        let children = items(node, "children")
+        let node_name = text(node, "name")
+        let .Some(kind) = field(node, "kind").as_str() else { return .None }
+        match kind {
+            "opaque" => return .None,
+            "field_ref" => {
+                let named = text(node, "entity")
+                let entity = if named.is_empty() { root.owner.clone() } else { named }
+                if !check.fields.contains((entity, node_name)) { return .None }
+            }
+            "modify" => if !check.modifies(node, node_name, children) { return .None },
+            "measure_ref" => {
+                let .Some(inner) = check.cost(node_name, mut visiting) else { return .None }
+                visits += inner.visits
+                depth = std.num.max(depth, inner.depth + 1)
+            }
+            _ => {}
+        }
+        if visits > MAX_CONTEXT_VISITS || depth > MAX_CONTEXT_DEPTH { return .None }
+        for child in children { pending.push(child.clone()) }
+    }
+    .Some(Cost { visits, depth })
+}
+
+priv fn ContextCheck.averages_rows(check: ContextCheck, node: std.json.Value, children: Vec<std.json.Value>) -> bool {
+    if children.len() != 1 || text(children[0], "kind") != "measure_ref" { return false }
+    let .Some(name) = field(children[0], "name").as_str() else { return false }
+    let .Some(inner) = check.measures.get_cloned(name) else { return false }
+    let simple = match text(inner.body, "name") {
+        "sum" | "min" | "max" | "avg" => true,
+        _ => false,
+    }
+    let arguments = items(inner.body, "children")
+    simple && text(inner.body, "kind") == "agg" && !arguments.is_empty() && text(arguments[0], "kind") == "field_ref"
+        && reads_only(inner.body, field(node, "entity").as_str(), inner.owner)
+}
+
+priv fn ContextCheck.modifies(check: ContextCheck, node: std.json.Value, name: str, children: Vec<std.json.Value>) -> bool {
+    let count = children.len()
+    match name {
+        "year_to_date" | "replace_filter" | "selected_value" | "multiple_round" | "add_filter" | "reset_filter" | "selected_filter"
+        | "avg_values" | "sum_values" | "min_values" | "max_values" | "filter_values" => count == 2,
+        "in_scope" | "all_selected" | "is_filtered" | "is_cross_filtered" | "row_value" | "outer_context" | "descending"
+        | "unavailable" => count == 1,
+        "table_values" | "total" | "largest" | "smallest" | "mean" | "remove_filter" => count > 0,
+        "rank_values" | "fixed_text" | "prior_in_partition" => count == 3,
+        "restore_filter" | "rank_listed" => count >= 2,
+        "join_values" | "top_values" => count >= 3,
+        "average_rows" => check.averages_rows(node, children),
+        _ => false,
+    }
+}
+
+priv fn reads_only(node: std.json.Value, entity: Option<str>, owner: str) -> bool {
+    let named = text(node, "entity")
+    let own = if named.is_empty() { owner.clone() } else { named }
+    if text(node, "kind") == "field_ref" && entity != .Some(own) { return false }
+    for child in items(node, "children") {
+        if !reads_only(child, entity, owner) { return false }
+    }
+    true
+}
+
+priv fn linked_calendars(model: std.json.Value) -> Vec<std.json.Value> {
+    let found = std.BTreeMap.new<(str, str), Vec<str>>()
+    for link in items(model, "relationships") {
+        let from = items(link, "from_fields")
+        let to = items(link, "to_fields")
+        let calendar = text(link, "to_entity")
+        if field(link, "active").as_bool() != .Some(true) || text(link, "cardinality") != "many_to_one" { continue }
+        if from.len() != 1 || to.len() != 1 || to[0].as_str() != .Some("Date") || !calendar.starts_with(AUTO_DATE_TABLE) { continue }
+        let .Some(column) = from[0].as_str() else { continue }
+        let key = (text(link, "from_entity"), column)
+        let known = found.get_cloned(key) ?? []
+        known.push(calendar)
+        found.insert(key, known)
+    }
+    let out: Vec<std.json.Value> = []
+    for (key, calendars) in found.entries_cloned() {
+        if calendars.len() == 1 { out.push(dv.service_http.list_value([quoted(key.0), quoted(key.1), quoted(calendars[0])])) }
+    }
+    out
+}
+
+priv fn context_request(model: std.json.Value, metrics: Vec<std.json.Value>, pending: Vec<std.json.Value>, typed: Vec<TypedField>, culture: Option<str>) -> std.json.Value {
+    let expressions: Vec<std.json.Value> = []
+    for metric in pending {
+        let entry = dv.service_http.Record.new()
+        entry.put("entity", field(metric, "entity"))
+        entry.put("name", field(metric, "name"))
+        entry.put("text", field(field(metric, "expression"), "value"))
+        expressions.push(entry.finish())
+    }
+    let fields = [dv.service_http.list_value([quoted(column.entity), quoted(column.name), quoted(column.data_type)]) for column in typed]
+    let request = dv.service_http.Record.new()
+    request.put("protocol", quoted(DAX_CONTEXT_PROTOCOL))
+    request.put("expressions", dv.service_http.list_value(move expressions))
+    request.put("measures", described(metrics))
+    request.put("fields", dv.service_http.list_value(move fields))
+    if culture is .Some(name) { request.put("culture", quoted(name)) }
+    let calendars = linked_calendars(model)
+    if !calendars.is_empty() { request.put("calendars", dv.service_http.list_value(move calendars)) }
+    request.finish()
+}
+
+priv fn lowered_measures(model: std.json.Value, culture: Option<str>) -> std.BTreeMap<str, std.json.Value> needs { std.Log } {
+    let lowered = std.BTreeMap.new<str, std.json.Value>()
+    let metrics = items(model, "metrics")
+    let pending: Vec<std.json.Value> = []
+    for metric in metrics {
+        let expression = field(metric, "expression")
+        if is_opaque(expression) && text(expression, "name") == "dax" { pending.push(metric.clone()) }
+    }
+    if pending.is_empty() { return lowered }
+    let typed = typed_fields(model)
+    let results = lowered_expressions(context_request(model, metrics, pending, typed, culture), pending.len())
+    let candidates = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..std.num.min(pending.len(), results.len()) {
+        if results[i].is_object() && field(pending[i], "name").as_str() is .Some(name) { candidates.insert(name, results[i].clone()) }
+    }
+    let check = ContextCheck {
+        measures: std.BTreeMap.new<str, Measured>(),
+        fields: std.BTreeMap.new<(str, str), bool>(),
+        costs: std.BTreeMap.new<str, Option<Cost>>(),
+    }
+    for metric in metrics {
+        let .Some(name) = field(metric, "name").as_str() else { continue }
+        let body = candidates.get_cloned(name) ?? field(metric, "expression")
+        check.measures.insert(name, Measured { owner: text(metric, "entity"), body })
+    }
+    for column in typed { check.fields.insert((column.entity.clone(), column.name.clone()), true) }
+    for (name, expression) in candidates.entries_cloned() {
+        let visiting: Vec<str> = []
+        if check.cost(name, mut visiting).is_some() { lowered.insert(name.clone(), expression.clone()) }
+    }
+    lowered
+}
+
+pub fn lower_context(semantic_model: std.json.Value, notes: Vec<str>, culture: Option<str>) -> LoweredContext needs { std.Log } {
+    let lowered = lowered_measures(semantic_model, culture)
+    if lowered.is_empty() { return LoweredContext { semantic_model: semantic_model.clone(), notes: notes.clone() } }
+    let model = filtered(semantic_model, "metrics", { metric =>
+        if field(metric, "name").as_str() is .Some(name) && lowered.get_cloned(name) is .Some(expression) {
+            .Some(replaced(metric, "expression", expression))
+        } else {
+            .Some(metric.clone())
+        }
+    })
+    let resolved = [
+        "measure ${dv.pycompat.repr(name)}: DAX not representable in neutral grammar; preserved as opaque DAX" for name in lowered.keys_cloned()
+    ]
+    LoweredContext { semantic_model: model, notes: [note.clone() for note in notes if !resolved.contains(note)] }
+}

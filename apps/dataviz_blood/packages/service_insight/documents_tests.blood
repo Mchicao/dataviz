@@ -1,0 +1,133 @@
+namespace dv.service_insight
+
+test "chunks partition the text and queries stay bounded" {
+    for text in [repeated("# État\r\n⚡🔎 Cafe\u{301} Straße\r\n\r\n", 300), repeated("🚀", 5000), ""] {
+        let chunks = chunk_document("jira", "OPS-1", "Résumé", text)?
+        assert chunks.len() >= 1 && chunks.len() <= 128
+        let start: u64 = 0
+        let rebuilt = ""
+        for i in 0..chunks.len() {
+            let chunk = chunks[i].clone()
+            assert chunk.ordinal == i && chunk.start_char == start
+            assert chunk.body.char_count() == chunk.end_char - chunk.start_char && chunk.body.char_count() <= 1600
+            assert chunk.lexemes.contains("resume")
+            rebuilt.push(chunk.body)
+            start = chunk.end_char
+        }
+        assert start == text.char_count() && rebuilt == text
+    }
+    assert prepare_query("\"CAFÉ Straße\" cafe\u{301}")?.terms == ["cafe", "strasse"]
+    let many = joined(["$i" for i in 0..21u64], " ")
+    for bad in ["", "🚀", repeated("x", 501), many] { assert status_of(try prepare_query(bad)) == 400 }
+    assert status_of(try rank_and_snippet("cpu", [], 801)) == 400
+}
+
+priv fn candidate(id: str, body: str) -> CandidateRow {
+    CandidateRow {
+        source_id: "s", document_id: id.clone(), ordinal: 0, chunk_id: "c", start_char: 10, title: "", heading: "", body: body.clone(), document_checksum: "",
+        chunk_checksum: "",
+    }
+}
+
+priv fn is_score(hit: RankedHit, wanted: f64) -> bool { hit.score is .Number { value: number } && finite_number(number.text) is .Some(found) && std.f64.abs(found - wanted) < 0.000000001 }
+
+test "ranking matches the oracle, its ties and phrases" {
+    let hits = rank_and_snippet("cpu", [candidate("b", "cpu disk"), candidate("a", "cpu disk"), candidate("c", "cpu cpu")], 480)?
+    assert [hit.index for hit in hits] == [2, 1, 0]
+    assert is_score(hits[0], 0.18360566485871854) && is_score(hits[1], 0.13353139262452257)
+    let phrase = rank_and_snippet("\"cpu disk\"", [candidate("a", "disk CPU"), candidate("b", "${repeated("🚀", 900)}CPU disk")], 20)?
+    assert phrase[0].index == 1 && phrase[0].char_start == 898 && phrase[0].char_end == 918
+    assert phrase[0].snippet.ends_with("CPU disk")
+}
+
+test "the private source matches the Python digest" {
+    let user = person("user", [.Read])
+    assert private_source(user, project_scope_of(user), "policy") == "private_7e7b5109ce560e8314525f9a05a1d1b264f1665c2d0d90ce5af840b88b14f4fe"
+}
+
+priv shareable service GrantSwitch {
+    fn grant(principal_id: str, permission: dv.service_core.Permission);
+    fn revoke_all();
+}
+
+priv struct GivenPermission {
+    principal_id: str
+    permission: dv.service_core.Permission
+}
+
+priv layer MemoryGrants: Authorization, GrantSwitch {
+    let state: std.sync.Mutex<Vec<GivenPermission>> = std.sync.Mutex.new<Vec<GivenPermission>>([])
+
+    fn grant(principal_id: str, permission: dv.service_core.Permission) { state.with { mut held => held.push(GivenPermission { principal_id: principal_id.clone(), permission }) } }
+    fn revoke_all() { state.with { mut held => { held = [] } } }
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        let allowed = false
+        state.with { mut held =>
+            for given in held {
+                if given.principal_id == principal.id && given.permission == permission { allowed = true }
+            }
+        }
+        let is_scoped = resource.project_id is .Some(project) && project == "project"
+        if principal.tenant_id != resource.tenant_id || !allowed || !is_scoped { fail dv.service_core.ServiceError.access_denied() }
+    }
+}
+
+priv fn searching(query: str) -> dv.service_http.Search { dv.service_http.Search { query: query.clone(), limit: 8, source_ids: .None, kinds: .None, include_context: false } }
+
+test "private documents isolate readers and check revisions" {
+    provide { std.sys.Clock.Test, MemoryGrants, DocumentRecords.Memory } {
+        set_fixed_now()
+        let owner = person("curator", [.Read, .Write])
+        let reader = person("reader", [.Read])
+        let resource = project_scope_of(owner)
+        GrantSwitch.grant("curator", .ManageConnections)
+        GrantSwitch.grant("curator", .Read)
+        GrantSwitch.grant("reader", .Read)
+        let input = PrivateDocumentInput { document_id: "policy", title: "Operations", text: "Quarterly margin", source_url: "https://example.test/rules" }
+        let meta = index_private(owner, resource, input)?
+        let source_id = text_of(meta, "source_id")
+        assert !has(meta, "text") && !has(meta, "readers")
+        assert items_at(search_passages(owner, resource, searching("margin"))?, "items").len() == 1
+        assert items_at(search_passages(reader, resource, searching("margin"))?, "items").is_empty()
+        let window = dv.service_http.DocumentWindow { source_id: source_id.clone(), document_id: "policy", chunk_id: .None, neighbor_chunks: 1, char_start: 0, max_chars: 1000 }
+        assert status_of(try get_document_window(owner, resource, window)) == 200
+        assert status_of(try get_document_window(reader, resource, window)) == 404
+        assert status_of(try get_document_window(issued("curator", "https://other.test", [.Read, .Write]), resource, window)) == 404
+        assert status_of(try synchronize(owner, resource, source_id, [], true)) != 200
+        assert status_of(try index_private(reader, resource, input)) == 403
+        assert status_of(try index_private(owner, resource, input)) == 409
+        let update = input.clone()
+        update.text = "Annual turnover"
+        update.content_checksum = text_at(meta, "content_checksum")
+        assert status_of(try index_private(owner, resource, update)) == 200
+        assert status_of(try index_private(owner, resource, update)) == 409
+    }
+}
+
+priv fn report(id: str, text: str, reader: str) -> EnterpriseDocument {
+    EnterpriseDocument {
+        id: id.clone(), source_id: "jira", title: "Report", text: text.clone(), source_url: "https://example.test/issue", kind: "issue", observed_at: fixed_now(),
+        readers: [reader.clone()],
+    }
+}
+
+test "access precedes ranking and tampered contexts are refused" {
+    provide { std.sys.Clock.Test, MemoryGrants, DocumentRecords.Memory, DocumentContext.Enterprise } {
+        set_fixed_now()
+        let reader = person("reader", [.Read])
+        GrantSwitch.grant("reader", .Read)
+        let expired = report("b", "Secret expired", "reader")
+        expired.expires_at = .Some(fixed_now().plus_seconds(-1))
+        DocumentRecords.replace_source("tenant", "project", "jira", [report("a", "Secret hidden", "other"), expired, report("z", "Secret network", "reader")])?
+        let context = DocumentContext.read_context(reader, "project", "secret")?
+        let items = items_at(member(context, "payload"), "items")
+        assert is_true_at(context, "evidence_available") && items.len() == 1 && is_text_at(items[0], "document_id", "z")
+        DocumentContext.validate_context(reader, "project", context)?
+        let forged = with_member(items[0], "snippet", text_value("forged"))
+        let tampered = with_member(context, "payload", with_member(member(context, "payload"), "items", list_value([forged])))
+        assert status_of(try DocumentContext.validate_context(reader, "project", tampered)) == 403
+        assert status_of(try DocumentContext.validate_context(reader, "other", context)) == 403
+        GrantSwitch.revoke_all()
+        assert status_of(try DocumentContext.validate_context(reader, "project", context)) == 403
+    }
+}

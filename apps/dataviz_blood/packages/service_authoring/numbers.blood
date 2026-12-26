@@ -1,0 +1,99 @@
+namespace dv.service_authoring
+
+priv fn float_text(value: f64) -> str {
+    let shown = dv.pycompat.float_repr(value)
+    let at = shown.find("e") ?? shown.len()
+    if at == shown.len() { return shown }
+    let mantissa = shown[..at].clone()
+    let negative = shown.byte(at + 1) == '-'
+    let digits = "${std.num.parse_u64(shown[at + 2..]) ?? 0}"
+    if !negative { return "${mantissa}e+$digits" }
+    if digits != "5" { return "${mantissa}e-$digits" }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${mantissa.replace("-", "").replace(".", "")}"
+}
+
+priv fn truncated_text(value: f64) -> str {
+    let bits = value.to_bits()
+    let raw = (bits >> 52) & 0x7ff
+    let out = if bits >> 63 == 1 { "-" } else { "" }
+    if raw < 1023 {
+        out.push("0")
+        return out
+    }
+    let significand = (bits & 0xfffffffffffff) | 0x10000000000000
+    if raw < 1075 { significand = significand >> (1075 - raw) }
+    let digits: Vec<u8> = []
+    while significand > 0 {
+        digits.push((significand % 10).to_u8())
+        significand = significand / 10
+    }
+    if raw > 1075 {
+        for _ in 0..raw - 1075 {
+            let carry: u8 = 0
+            for digit in mut digits {
+                let doubled = digit * 2 + carry
+                digit = doubled % 10
+                carry = doubled / 10
+            }
+            if carry > 0 { digits.push(carry) }
+        }
+    }
+    for i in 0..digits.len() { out.push_u64(digits[digits.len() - 1 - i].to_u64()) }
+    out
+}
+
+priv fn as_float(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Number { value: number } = value else { fail invalid() }
+    let .Some(amount) = finite(number.text) else { fail invalid() }
+    number_json(float_text(amount))
+}
+
+priv fn as_integer(value: std.json.Value) -> std.json.Value {
+    if value is .Number { value: number } && dv.pycompat.is_float_text(number.text) {
+        if finite(number.text) is .Some(amount) { return number_json(truncated_text(amount)) }
+    }
+    value.clone()
+}
+
+priv fn with_floats(value: std.json.Value, keys: Vec<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = value.clone()
+    for key in keys { out = dv.semantic_authoring.with_member(out, key, as_float(dv.semantic_authoring.member(out, key))?) }
+    out
+}
+
+priv fn with_integer(value: std.json.Value, key: str) -> std.json.Value {
+    dv.semantic_authoring.with_member(value, key, as_integer(dv.semantic_authoring.member(value, key)))
+}
+
+priv fn theme_numbers(theme: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    with_floats(theme, ["font_size_pt", "border_width_px", "border_radius_px"])?
+}
+
+priv fn geometry_numbers(geometry: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = with_integer(with_floats(geometry, ["x", "y", "width", "height"])?, "z_index")
+    let padding: Vec<std.json.Value> = []
+    for side in list_argument(dv.semantic_authoring.member(out, "padding"))? { padding.push(as_float(side)?) }
+    dv.semantic_authoring.with_member(out, "padding", dv.semantic_authoring.list_value(padding))
+}
+
+priv fn visual_numbers(visual: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = dv.semantic_authoring.with_member(visual, "style", theme_numbers(dv.semantic_authoring.member(visual, "style"))?)
+    out = dv.semantic_authoring.with_member(out, "accessibility", with_integer(dv.semantic_authoring.member(out, "accessibility"), "tab_index"))
+    dv.semantic_authoring.with_member(out, "geometry", geometry_numbers(dv.semantic_authoring.member(out, "geometry"))?)
+}
+
+priv fn page_numbers(page: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = with_floats(page, ["width", "height"])?
+    out = dv.semantic_authoring.with_member(out, "theme", theme_numbers(dv.semantic_authoring.member(out, "theme"))?)
+    out = dv.semantic_authoring.with_member(out, "accessibility", with_integer(dv.semantic_authoring.member(out, "accessibility"), "tab_index"))
+    let visuals: Vec<std.json.Value> = []
+    for visual in list_argument(dv.semantic_authoring.member(out, "visuals"))? { visuals.push(visual_numbers(visual)?) }
+    dv.semantic_authoring.with_member(out, "visuals", dv.semantic_authoring.list_value(visuals))
+}
+
+priv fn interaction_numbers(page: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let drills: Vec<std.json.Value> = []
+    for drill in list_argument(dv.semantic_authoring.member(page, "drills"))? { drills.push(with_integer(drill, "current_level_index")) }
+    dv.semantic_authoring.with_member(page, "drills", dv.semantic_authoring.list_value(drills))
+}

@@ -1,0 +1,217 @@
+namespace dv.advanced_analytics
+
+pub const MAX_MEASURES: u64 = 200
+pub const MAX_FIELDS: u64 = 500
+priv const MAX_CATALOG_MEMBERS: u64 = 500
+priv const GRAINS: [str; 3] = ["year", "quarter", "month"]
+priv const GRAIN_WORDS: [str; 14] = [
+    "year", "yearly", "annual", "ano", "anual", "quarter", "quarterly", "trimestre", "trimestral",
+    "month", "monthly", "mes", "mese", "mensual",
+]
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Measure
+    Field
+    Member
+    Grain
+}
+
+@derive(Copy)
+priv struct Target {
+    kind: Kind
+    index: u64
+    member: u64
+}
+
+priv struct Phrase {
+    words: Vec<str>
+    target: Target
+}
+
+priv struct Named {
+    name: str
+    entity: str
+    temporal: bool
+    members: Vec<std.json.Value>
+}
+
+priv struct Catalog {
+    measures: Vec<Named>
+    fields: Vec<Named>
+    phrases: Vec<Phrase>
+}
+
+priv fn target(kind: Kind, index: u64) -> Target { Target { kind, index, member: 0 } }
+
+priv fn kind_rank(kind: Kind) -> u64 {
+    match kind {
+        .Measure => 0,
+        .Field => 1,
+        .Member => 2,
+        .Grain => 3,
+    }
+}
+
+priv fn target_order(a: Target, b: Target) -> std.Ordering {
+    let by_kind = std.Ord.cmp(kind_rank(a.kind), kind_rank(b.kind))
+    if by_kind != .Equal { return by_kind }
+    let by_index = std.Ord.cmp(a.index, b.index)
+    if by_index != .Equal { by_index } else { std.Ord.cmp(a.member, b.member) }
+}
+
+priv fn without_accent(piece: str) -> str {
+    match piece {
+        "á" | "à" | "ä" | "â" | "ã" => "a",
+        "é" | "è" | "ë" | "ê" => "e",
+        "í" | "ì" | "ï" | "î" => "i",
+        "ó" | "ò" | "ö" | "ô" | "õ" => "o",
+        "ú" | "ù" | "ü" | "û" => "u",
+        "ñ" => "n",
+        "ç" => "c",
+        _ => piece.clone(),
+    }
+}
+
+priv fn stem(token: str) -> str {
+    if token.len() > 3 && token.ends_with("s") && !token.ends_with("ss") { return token[..token.len() - 1].clone() }
+    token.clone()
+}
+
+priv fn close_token(mut out: Vec<str>, mut token: str) {
+    if token.is_empty() { return }
+    out.push(stem(token))
+    token = ""
+}
+
+priv fn tokens(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let token = ""
+    let follows_lower = false
+    let at: u64 = 0
+    while at < content.len() {
+        let step = std.text.decode_char(content, at)
+        let piece = content[at..at + step.len].clone()
+        at += step.len
+        if follows_lower && dv.pycompat.is_upper(piece) { close_token(mut out, mut token) }
+        follows_lower = dv.pycompat.is_lower(piece) || std.text.is_ascii_digit(piece.byte(0))
+        for c in dv.pycompat.lower(piece).chars() {
+            if std.text.is_alphanumeric(c) {
+                let letter = ""
+                letter.push_char(c)
+                token.push(without_accent(letter))
+            } else {
+                close_token(mut out, mut token)
+            }
+        }
+    }
+    close_token(mut out, mut token)
+    out
+}
+
+priv fn add_phrase(mut catalog: Catalog, content: str, target: Target) {
+    let words = tokens(content)
+    if !words.is_empty() { catalog.phrases.push(Phrase { words, target }) }
+}
+
+priv fn add_names(mut catalog: Catalog, entry: std.json.Value, name: str, target: Target) fails { Failure } {
+    let names: Vec<str> = [name.clone()]
+    if optional(entry, "synonyms") is .Some(synonyms) {
+        if !synonyms.is_array() || synonyms.len() > 16 { fail failure("invalid_synonyms") }
+        for i in 0..synonyms.len() {
+            let .Some(item) = synonyms.at_view(i) else { break }
+            let synonym = item.as_str() ?? fail failure("invalid_synonyms")
+            if is_blank(synonym) || synonym.len() > 128 { fail failure("invalid_synonyms") }
+            names.push(synonym)
+        }
+    }
+    for item in names { add_phrase(mut catalog, item, target) }
+}
+
+priv fn entity_of(entry: std.json.Value) -> str fails { Failure } {
+    let .Some(found) = optional(entry, "entity") else { return "" }
+    found.as_str() ?? fail failure("invalid_entity")
+}
+
+priv fn add_measures(mut catalog: Catalog, input: std.json.Value) fails { Failure } {
+    let raw = array(input, "measures")?
+    if raw.len() == 0 || raw.len() > MAX_MEASURES { fail failure("invalid_measures") }
+    for i in 0..raw.len() {
+        let .Some(entry) = raw.at_view(i) else { break }
+        if !entry.is_object() { fail failure("invalid_measure") }
+        check_fields(entry, ["name", "entity", "synonyms"])?
+        let name = string(entry, "name")?
+        add_names(mut catalog, entry, name, target(.Measure, i))?
+        catalog.measures.push(Named { name, entity: entity_of(entry)?, temporal: false, members: [] })
+    }
+}
+
+priv fn read_members_of(entry: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let .Some(raw) = optional(entry, "members") else { return [] }
+    if !raw.is_array() || raw.len() > MAX_CATALOG_MEMBERS { fail failure("invalid_members") }
+    let out = members_of(entry, "members")
+    for member in out {
+        if scalar_key(member).is_none() { fail failure("invalid_members") }
+    }
+    out
+}
+
+priv fn add_field_entry(mut catalog: Catalog, entry: std.json.Value, index: u64) fails { Failure } {
+    if !entry.is_object() { fail failure("invalid_field") }
+    check_fields(entry, ["name", "entity", "data_type", "synonyms", "members"])?
+    let name = string(entry, "name")?
+    add_names(mut catalog, entry, name, target(.Field, index))?
+    let kind = text_at(entry, "data_type")
+    let members = read_members_of(entry)?
+    for i in 0..members.len() {
+        let place = Target { kind: .Member, index, member: i }
+        if members[i].as_str() is .Some(content) {
+            add_phrase(mut catalog, content, place)
+        } else if members[i].is_number() {
+            add_phrase(mut catalog, members[i].encode(), place)
+        }
+    }
+    let temporal = kind == "date" || kind == "datetime"
+    catalog.fields.push(Named { name, entity: entity_of(entry)?, temporal, members })
+}
+
+priv fn read_catalog(input: std.json.Value) -> Catalog fails { Failure } {
+    let out = Catalog { measures: [], fields: [], phrases: [] }
+    add_measures(mut out, input)?
+    let raw = array(input, "fields")?
+    if raw.len() > MAX_FIELDS { fail failure("invalid_fields") }
+    for i in 0..raw.len() {
+        if raw.at_view(i) is .Some(entry) { add_field_entry(mut out, entry, i)? }
+    }
+    for i in 0..GRAIN_WORDS.len() {
+        add_phrase(mut out, GRAIN_WORDS[i], target(.Grain, if i < 5 { 0 } else if i < 9 { 1 } else { 2 }))
+    }
+    out
+}
+
+priv fn candidate_json(catalog: Catalog, item: Target) -> std.json.Value {
+    let out = std.json.object()
+    match item.kind {
+        .Measure => {
+            out.push("kind", text("measure"))
+            out.push("name", text(catalog.measures[item.index].name))
+            out.push("entity", text(catalog.measures[item.index].entity))
+        }
+        .Field => {
+            out.push("kind", text("field"))
+            out.push("name", text(catalog.fields[item.index].name))
+            out.push("entity", text(catalog.fields[item.index].entity))
+        }
+        .Member => {
+            out.push("kind", text("member"))
+            out.push("name", text(catalog.fields[item.index].name))
+            out.push("entity", text(catalog.fields[item.index].entity))
+            out.push("value", catalog.fields[item.index].members[item.member].clone())
+        }
+        .Grain => {
+            out.push("kind", text("grain"))
+            out.push("name", text(GRAINS[item.index]))
+        }
+    }
+    out.finish()
+}

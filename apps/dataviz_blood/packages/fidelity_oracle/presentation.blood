@@ -1,0 +1,157 @@
+namespace dv.fidelity_oracle
+
+priv struct Intent {
+    visual_type: str
+    is_native: bool
+}
+
+priv fn intent_type(intent: str) -> Intent {
+    let native_types = [
+        ("bar", "clusteredBarChart"),
+        ("column", "clusteredColumnChart"),
+        ("line", "lineChart"),
+        ("area", "areaChart"),
+        ("scatter", "scatterChart"),
+        ("pie", "pieChart"),
+        ("donut", "doughnutChart"),
+        ("treemap", "treemap"),
+        ("map", "azureMap"),
+        ("table", "tableEx"),
+        ("pivot_matrix", "pivotTable"),
+        ("waterfall", "waterfallChart"),
+        ("slicer_filter", "slicer"),
+        ("text_box", "textbox"),
+        ("image", "image"),
+    ]
+    for entry in native_types {
+        if entry.0 == intent { return Intent { visual_type: entry.1.clone(), is_native: true } }
+    }
+    let visual_type = if intent == "kpi_card" || intent == "gauge" {
+        "card"
+    } else if intent == "heatmap" {
+        "tableEx"
+    } else if intent == "container" {
+        "group"
+    } else {
+        "textbox"
+    }
+    Intent { visual_type, is_native: false }
+}
+
+priv fn combined_key(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts { out.push("${part.len()}:$part") }
+    out
+}
+
+priv fn signature(kind: str, fields: Vec<str>, title: str) -> str {
+    combined_key([kind.clone(), combined_key(fields), title.clone()])
+}
+
+priv fn source_fields(visual: std.json.Value) -> Vec<str> fails { dv.fidelity_corpus.Failure } {
+    let out: Vec<str> = []
+    for binding in listed(visual, "bindings")? { out.push(text(binding, "field_name")?) }
+    out.sort()
+    out
+}
+
+priv fn number_or_zero(owner: std.json.Value, key: str) -> f64 fails { dv.fidelity_corpus.Failure } {
+    if owner.get_view(key) is .Some(value) { pbir_number(value)? } else { 0.0 }
+}
+
+priv fn geometry_matches(found: PbirVisual, visual: std.json.Value, tolerances: Tolerances) -> bool fails { dv.fidelity_corpus.Failure } {
+    if !found.position.is_object() || found.position.len() == 0 { return false }
+    let geometry = dv.fidelity_corpus.member(visual, "geometry")?
+    for key in ["x", "y", "width", "height"] {
+        let actual = number_or_zero(found.position, key)?
+        if !geometry_within(tolerances, number(geometry, key)?, actual) { return false }
+    }
+    true
+}
+
+priv fn visual_verdict(visual: std.json.Value, found: PbirVisual, subject: Element, context: Context) -> Verdict fails { dv.fidelity_corpus.Failure } {
+    let evidence = audit(found.name ?? subject.name, "visual '${subject.name}' layout audit")?
+    let intent = text(visual, "intent")?
+    let expected = intent_type(intent)
+    let geometry_ok = geometry_matches(found, visual, context.tolerances)?
+    let fields = source_fields(visual)?
+    if combined_key(fields) != combined_key(found.fields) {
+        let reason = "native binding mismatch (source ${py_repr_tuple(fields, context.escapes)} vs PBIR ${py_repr_tuple(found.fields, context.escapes)})"
+        return unsupported(subject, "semantic_mismatch", reason, evidence)
+    }
+    if !expected.is_native || found.kind != expected.visual_type {
+        let reason = "visual intent ${shown(context, intent)} mapped to a non-native PBIR visualType"
+        return approximate(context, subject, "partial_support", reason, evidence, false)
+    }
+    if geometry_ok { return native(context, subject, evidence) }
+    approximate(context, subject, "known_fidelity_gap", "visual present but layout geometry outside tolerance", evidence, false)
+}
+
+priv fn assess_visuals(page: std.json.Value, pbir_page: Page, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    let page_id = text(page, "page_id")?
+    let page_name = text(page, "name")?
+    let by_title = std.BTreeMap.new<str, u64>()
+    let by_signature = std.BTreeMap.new<str, u64>()
+    for i in 0..index.visuals.len() {
+        let found = index.visuals[i].clone()
+        if found.page_name != pbir_page.name { continue }
+        if !found.title.is_empty() && !by_title.contains(found.title) { by_title.insert(found.title.clone(), i) }
+        let key = signature(found.kind, found.fields, found.title)
+        if !by_signature.contains(key) { by_signature.insert(key, i) }
+    }
+    for visual in listed(page, "visuals")? {
+        let visual_id = text(visual, "visual_id")?
+        let title = text(visual, "title")?
+        let subject = element("visual", visual_id, "visual:$page_id:$visual_id")
+        let position: Option<u64> = if title.is_empty() { .None } else { by_title.get_cloned(title) }
+        if position.is_none() {
+            let expected = intent_type(text(visual, "intent")?)
+            position = by_signature.get_cloned(signature(expected.visual_type, source_fields(visual)?, title))
+        }
+        if position is .Some(at) {
+            out.push(visual_verdict(visual, index.visuals[at], subject, context)?)
+        } else {
+            let reason = "visual ${shown(context, visual_id)} on page ${shown(context, page_name)} has no correlated PBIR visual.json"
+            out.push(unsupported(subject, "no_native_equivalent", reason, []))
+        }
+    }
+}
+
+priv fn page_size_text(page: Page, key: str) -> str {
+    if page.data.get_view(key) is .Some(value) { py_text(value) } else { "None" }
+}
+
+priv fn assess_page(page: std.json.Value, found: Page, display: str, context: Context) -> Verdict fails { dv.fidelity_corpus.Failure } {
+    let name = text(page, "name")?
+    let subject = element("worksheet", name, "page:$name")
+    let evidence = audit(found.name, "page '$display' layout audit (displayName lookup)")?
+    let width = number_or_zero(found.data, "width")?
+    let height = number_or_zero(found.data, "height")?
+    if geometry_within(context.tolerances, number(page, "width")?, width) && geometry_within(context.tolerances, number(page, "height")?, height) {
+        return native(context, subject, evidence)
+    }
+    let source_width = py_number_text(dv.fidelity_corpus.member(page, "width")?)
+    let source_height = py_number_text(dv.fidelity_corpus.member(page, "height")?)
+    let actual = "${page_size_text(found, "width")}x${page_size_text(found, "height")}"
+    let reason = "page ${shown(context, display)} present but dimensions differ (source ${source_width}x${source_height} vs PBIR $actual)"
+    approximate(context, subject, "known_fidelity_gap", reason, evidence, false)
+}
+
+priv fn page_display(page: std.json.Value) -> str fails { dv.fidelity_corpus.Failure } {
+    first_present(text(page, "display_name")?, text(page, "name")?)
+}
+
+priv fn assess_presentation(presentation: std.json.Value, index: Index, context: Context, mut out: Vec<Verdict>) fails { dv.fidelity_corpus.Failure } {
+    if presentation.is_null() { return }
+    for page in listed(presentation, "pages")? {
+        let name = text(page, "name")?
+        let display = page_display(page)?
+        if page_by_display(index, display) is .Some(found) {
+            out.push(assess_page(page, found, display, context)?)
+            assess_visuals(page, found, index, context, mut out)?
+        } else {
+            let reason = "page ${shown(context, display)} has no PBIR page.json"
+            out.push(unsupported(element("worksheet", name, "page:$name"), "no_native_equivalent", reason, []))
+        }
+    }
+}

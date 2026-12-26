@@ -1,8 +1,6 @@
 mod agent;
 mod authoring;
-mod crypto;
 mod json;
-mod sql_split;
 mod workspaces;
 
 pub(crate) use dataviz_pycompat::strip as py_trim;
@@ -151,15 +149,9 @@ fn route(parsed: &Value) -> Outcome {
         "authoring_validate_history_limit" => authoring::op_authoring_validate_history_limit(obj),
         "authoring_encode_cursor" => authoring::op_authoring_encode_cursor(obj),
         "authoring_decode_cursor" => authoring::op_authoring_decode_cursor(obj),
-        "storage_access_sign" => crypto::op_storage_access_sign(obj),
-        "storage_access_verify" => crypto::op_storage_access_verify(obj),
-        "knowledge_split_statements" => sql_split::op_knowledge_split_statements(obj),
-        "proposal_candidate_checksum" => agent::op_proposal_candidate_checksum(obj),
         "proposal_identity_payload" => agent::op_proposal_identity_payload(obj),
         "proposal_canonical_sha256" => agent::op_proposal_canonical_sha256(obj),
         "agent_validate_approval" => agent::op_agent_validate_approval(obj),
-        "agent_check_approval_transition" => agent::op_agent_check_approval_transition(obj),
-        "dashboard_canonical_expression" => agent::op_dashboard_canonical_expression(obj),
         "dashboard_query_fingerprint" => agent::op_dashboard_query_fingerprint(obj),
         "toolkit_validate_element_name" => agent::op_toolkit_validate_element_name(obj),
         "toolkit_validate_target" => agent::op_toolkit_validate_target(obj),

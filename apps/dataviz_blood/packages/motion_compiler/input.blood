@@ -1,0 +1,125 @@
+namespace dv.motion_compiler
+
+priv const MAX_CONTAINERS: u64 = 127
+
+@derive(Copy, Eq)
+pub enum MotionError {
+    Invalid
+    Unsupported
+    Bounds
+}
+
+priv fn unit_at(input: [u8], at: u64) -> Option<u32> {
+    if at + 6 > input.len() || input[at] != '\\' || input[at + 1] != 'u' { return .None }
+    let value: u32 = 0
+    for i in at + 2..at + 6 {
+        let .Some(digit) = std.enc.hex_nibble(input[i]) else { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+priv fn has_lone_surrogate(input: [u8]) -> bool {
+    let at: u64 = 0
+    while at < input.len() {
+        if input[at] != '\\' {
+            at += 1
+            continue
+        }
+        let unit = unit_at(input, at) ?? 0
+        if unit >= 0xdc00 && unit < 0xe000 { return true }
+        if unit >= 0xd800 && unit < 0xdc00 {
+            let low = unit_at(input, at + 6) ?? 0
+            if low < 0xdc00 || low >= 0xe000 { return true }
+            at += 12
+        } else {
+            at += 2
+        }
+    }
+    false
+}
+
+priv fn parse_json(input: [u8]) -> std.json.Value fails { MotionError } {
+    std.bytes.validate_utf8(input) catch { std.Malformed { .. } => fail MotionError.Invalid }
+    let value = std.json.decode_value_bytes(input, MAX_CONTAINERS) catch {
+        std.json.Bad { .. } => fail MotionError.Invalid,
+    }
+    if has_lone_surrogate(input) { fail MotionError.Invalid }
+    value
+}
+
+priv fn position(names: [str], key: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn check_unique(keys: buf<str>) fails { MotionError } {
+    let seen = std.BTreeMap.new<str, ()>()
+    for i in 0..keys.len() {
+        if seen.contains(keys.get(i)) { fail MotionError.Invalid }
+        seen.insert(keys.get(i).clone(), ())
+    }
+}
+
+priv fn record(value: std.json.Value, names: [str]) fails { MotionError } {
+    match value {
+        .Object { keys, .. } => {
+            if keys.len() > names.len() { fail MotionError.Invalid }
+            for i in 0..keys.len() {
+                if position(names, keys.get(i)).is_none() { fail MotionError.Invalid }
+            }
+            check_unique(keys)?
+        }
+        .List { items } => {
+            if items.len() != names.len() { fail MotionError.Invalid }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => fail MotionError.Invalid,
+    }
+}
+
+priv fn optional(value: std.json.Value, names: [str], key: str) -> Option<view std.json.Value> from value {
+    let found = if value.is_array() { value.at_view(position(names, key)?) } else { value.get_view(key) }
+    let .Some(entry) = found else { return .None }
+    if entry.is_null() { .None } else { .Some(entry) }
+}
+
+priv fn field(value: std.json.Value, names: [str], key: str) -> view std.json.Value from value fails { MotionError } {
+    let .Some(found) = optional(value, names, key) else { fail MotionError.Invalid }
+    found
+}
+
+priv fn text(value: std.json.Value, names: [str], key: str) -> str fails { MotionError } {
+    let .Some(found) = field(value, names, key)?.as_str() else { fail MotionError.Invalid }
+    found
+}
+
+priv fn optional_string(value: std.json.Value, names: [str], key: str) fails { MotionError } {
+    if optional(value, names, key) is .Some(found) && !found.is_str() { fail MotionError.Invalid }
+}
+
+priv fn texts(value: std.json.Value, names: [str], key: str) -> Vec<str> fails { MotionError } {
+    let items = field(value, names, key)?
+    if !items.is_array() { fail MotionError.Invalid }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail MotionError.Invalid }
+        let .Some(content) = item.as_str() else { fail MotionError.Invalid }
+        out.push(move content)
+    }
+    out
+}
+
+priv fn token_of(value: std.json.Value) -> str fails { MotionError } {
+    let .Number { value: number } = value else { fail MotionError.Invalid }
+    let raw = number.text.replace("E", "e")
+    let at = raw.find("e") ?? raw.len()
+    if at == raw.len() { return raw }
+    let signed = at + 1 < raw.len() && (raw.byte(at + 1) == '+' || raw.byte(at + 1) == '-')
+    if signed { raw } else { "${raw[..at]}e+${raw[at + 1..]}" }
+}
+
+priv fn token(value: std.json.Value, names: [str], key: str) -> str fails { MotionError } {
+    token_of(field(value, names, key)?)?
+}

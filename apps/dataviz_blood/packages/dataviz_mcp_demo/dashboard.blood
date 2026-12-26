@@ -1,0 +1,135 @@
+namespace dv.dataviz_mcp_demo
+
+priv fn filtered_page(page_id: str, filters: Vec<std.json.Value>) -> std.json.Value {
+    let out = dv.dataviz_mcp.Record.new()
+    out.put("page_id", dv.dataviz_mcp.text(page_id))
+    out.put("filters", dv.dataviz_mcp.list(filters))
+    out.finish()
+}
+
+priv fn page_interaction(request: dv.service_insight.VisualQueryRequest, page_id: str) -> std.json.Value {
+    if !request.inherited_interaction.is_object() { return request.inherited_interaction.clone() }
+    let out = dv.dataviz_mcp.Record.from_value(request.inherited_interaction)
+    if !out.has("schema_version") { out.put("schema_version", dv.dataviz_mcp.text("1.1.0")) }
+    if !out.has("doc_id") { out.put("doc_id", dv.dataviz_mcp.text(request.project_id)) }
+    if !out.has("pages") { out.put("pages", dv.dataviz_mcp.list([])) }
+    if out.get("pages").is_array() {
+        let pages = dv.dataviz_mcp.items_of(out.get("pages"))
+        let found = false
+        for i in 0..pages.len() {
+            if found || (dv.dataviz_mcp.text_member(pages[i], "page_id") ?? "") != page_id { continue }
+            pages[i] = dv.dataviz_mcp.with_member(pages[i], "filters", dv.dataviz_mcp.list(request.filters))
+            found = true
+        }
+        if !found { pages.push(filtered_page(page_id, request.filters)) }
+        out.put("pages", dv.dataviz_mcp.list(pages))
+    }
+    out.finish()
+}
+
+pub layer DemoRoundTrip: dv.service_insight.RoundTripVerifier {
+    fn compile_visual_query(request: dv.service_insight.VisualQueryRequest) -> Option<dv.service_insight.QuerySpec> fails { dv.service_core.ServiceError } {
+        let page_id = dv.dataviz_mcp.text_member(request.page, "page_id") ?? ""
+        let presentation = dv.dataviz_mcp.Record.new()
+        presentation.put("schema_version", dv.dataviz_mcp.text("1.0.0"))
+        presentation.put("doc_id", dv.dataviz_mcp.text(request.project_id))
+        presentation.put("title", dv.dataviz_mcp.text(dv.dataviz_mcp.text_member(request.page, "name") ?? request.project_id))
+        presentation.put("pages", dv.dataviz_mcp.list([request.page.clone()]))
+        let parsed = dv.store_authoring.CanonicalIr.parse(request.semantic, presentation.finish(), page_interaction(request, page_id)) catch {
+            problem => fail bad_request(problem.message)
+        }
+        let plan = dv.store_authoring.compile_render_plan(parsed)?
+        for visual in dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(plan, "visuals")) {
+            let named = dv.dataviz_mcp.text_member(visual, "name") == .Some(request.visual_id.clone())
+            if !named && dv.dataviz_mcp.text_member(visual, "visual_id") != .Some(request.visual_id.clone()) { continue }
+            let query = dv.dataviz_mcp.member(visual, "query")
+            if !query.is_object() { return .None }
+            return .Some(dv.service_insight.QuerySpec.from_value(query)?)
+        }
+        .None
+    }
+}
+
+priv fn operation_arguments(request: dv.service_insight.OperationsPreview) -> dv.dataviz_mcp.Record {
+    let out = dv.dataviz_mcp.Record.new()
+    if request.semantic_ops is .Some(group) { out.put("semantic_ops", dv.dataviz_mcp.list(group)) }
+    if request.presentation_ops is .Some(group) { out.put("presentation_ops", dv.dataviz_mcp.list(group)) }
+    if request.interaction_ops is .Some(group) { out.put("interaction_ops", dv.dataviz_mcp.list(group)) }
+    if request.expected_base is .Some(head) {
+        out.put("expected_base_version_id", dv.dataviz_mcp.text(head.version_id))
+        out.put("expected_base_version", std.json.Value.from_i64(head.version_number))
+        out.put("expected_base_checksum", dv.dataviz_mcp.text(head.checksum))
+    }
+    out
+}
+
+priv bundle SessionHost = {
+    AnalysisHost, dv.service_authoring.HeadCache
+}
+
+priv layer SessionAuthoring(session: dv.service_authoring.McpSession): dv.service_insight.AuthoringAdapter needs { SessionHost } {
+    fn inspect_project(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { DemoStore, DemoAuthority, dv.service_authoring.Clock.System } { session.inspect_project(project_id)? }
+    }
+    fn authoring_head_context(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { DemoStore, DemoAuthority, dv.service_authoring.Clock.System } { session.authoring_head_context(project_id)? }
+    }
+    fn preview_operations(principal: dv.service_core.Principal, request: dv.service_insight.OperationsPreview) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { DemoStore, DemoAuthority, dv.service_authoring.Clock.System } {
+            session.preview_operations(request.project_id, operation_arguments(request).finish())?
+        }
+    }
+    fn request_authoring_proposal(principal: dv.service_core.Principal, request: dv.service_insight.AuthoringProposal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let args = operation_arguments(request.operations)
+        args.put("message", dv.dataviz_mcp.text(request.message))
+        let snapshot: Option<std.json.Value> = if request.analysis_snapshot is .Some(found) { .Some(found.to_value()) } else { .None }
+        provide { DemoStore, DemoAuthority, dv.service_authoring.Clock.System, DemoAnalysis } {
+            session.request_authoring_proposal(request.operations.project_id, args.finish(), snapshot)?
+        }
+    }
+}
+
+priv fn kept_draft(ready: dv.service_insight.PreparedDashboard, title: str) -> std.json.Value {
+    let out = dv.dataviz_mcp.Record.new()
+    out.put("project", dv.dataviz_mcp.text(ready.project_id))
+    out.put("title", dv.dataviz_mcp.text(title))
+    out.put("query", ready.query.to_value())
+    out.put("number", std.json.Value.from_i64(ready.head.version_number))
+    out.put("checksum", dv.dataviz_mcp.text(ready.head.checksum))
+    out.put("page", ready.page.clone())
+    out.put("filters", dv.dataviz_mcp.list(ready.filters))
+    out.finish()
+}
+
+pub layer DemoDashboard: dv.service_authoring.DashboardBridge needs { SessionHost } {
+    fn available() -> bool { true }
+    fn prepare(session: dv.service_authoring.McpSession, project_id: str, planned: std.json.Value, title: str, version_id: Option<str>) -> dv.service_authoring.PreparedDashboard fails { dv.service_core.ServiceError } {
+        let query = dv.service_insight.QuerySpec.from_value(planned)?
+        let ready = provide { SessionAuthoring(session.clone()), DemoRoundTrip } {
+            dv.service_insight.prepare_dashboard(session.principal, project_id, query, title, version_id)?
+        }
+        dv.service_authoring.PreparedDashboard { version_id: ready.head.version_id.clone(), draft: kept_draft(ready, title) }
+    }
+    fn submit(session: dv.service_authoring.McpSession, prepared: dv.service_authoring.PreparedDashboard, snapshot: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let draft = prepared.draft
+        let project = dv.dataviz_mcp.text_member(draft, "project") ?? ""
+        let query = dv.service_insight.QuerySpec.from_value(dv.dataviz_mcp.member(draft, "query"))?
+        let ready = dv.service_insight.PreparedDashboard {
+            project_id: project.clone(),
+            query: query.clone(),
+            filters: dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(draft, "filters")),
+            page: dv.dataviz_mcp.member(draft, "page"),
+            head: dv.service_insight.HeadExpectation {
+                version_id: prepared.version_id.clone(),
+                version_number: dv.dataviz_mcp.whole_i64(dv.dataviz_mcp.member(draft, "number")) ?? 0,
+                checksum: dv.dataviz_mcp.text_member(draft, "checksum") ?? "",
+            },
+        }
+        let observed = dv.service_insight.AnalysisSnapshot.from_value(snapshot) catch { _ => fail bad_request("Invalid analysis snapshot payload.") }
+        provide { SessionAuthoring(session.clone()), DemoRoundTrip } {
+            dv.service_insight.submit_dashboard(
+                session.principal, project, dv.service_insight.ObservedQuery { query, snapshot: observed }, dv.dataviz_mcp.text_member(draft, "title") ?? "", .Some(ready),
+            )?
+        }
+    }
+}

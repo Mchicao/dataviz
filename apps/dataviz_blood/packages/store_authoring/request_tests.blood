@@ -1,0 +1,120 @@
+namespace dv.store_authoring
+
+priv fn sample_op(target: str, name: str, extra: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    stored_json("{\"kind\":\"remove\",\"target\":\"$target\",\"name\":\"$name\"$extra}")?
+}
+
+priv fn sample_relationship() -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    dv.semantic_authoring.Operation.parse(stored_json(
+        "{\"kind\":\"add\",\"target\":\"relationship\",\"name\":\"r\",\"payload\":{\"name\":\"r\",\"from_entity\":\"A\",\"from_fields\":[\"x\"],\"to_entity\":\"B\",\"to_fields\":[\"y\"]}}",
+    )?)?
+}
+
+priv fn sample_request() -> AuthoringRequest fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    AuthoringRequest {
+        principal_id: "human:author",
+        idempotency_key: "key-1",
+        base_version: 3,
+        base_checksum: std.text.repeat("a", 64),
+        semantic_ops: [sample_relationship()?, dv.semantic_authoring.Operation.parse(sample_op("metric", "Total", "")?)?],
+        presentation_ops: [
+            dv.semantic_authoring.PresentationOperation.parse(sample_op("visual", "v1", ",\"page_id\":\"p1\"")?)?,
+            dv.semantic_authoring.PresentationOperation.parse(sample_op("page", "p1", "")?)?,
+        ],
+        interaction_ops: [dv.semantic_authoring.InteractionOperation.parse(sample_op("page", "p1", "")?)?],
+        message: "hola \u{7f}",
+        can_manage_rls: false,
+        applied_proposal_id: .None,
+    }
+}
+
+priv fn sample_rollback() -> RollbackRequest {
+    RollbackRequest {
+        principal_id: "human:author",
+        idempotency_key: "key-1",
+        base_version: 3,
+        base_checksum: std.text.repeat("a", 64),
+        target_version: 1,
+        message: "",
+        can_manage_rls: false,
+    }
+}
+
+priv fn request_refusal(request: AuthoringRequest) -> str {
+    match (try validate_request(request)) {
+        .Ok(_) => "OK"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+priv fn rollback_refusal(request: RollbackRequest) -> str {
+    match (try validate_rollback(request)) {
+        .Ok(_) => "OK"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+test "request digests match the Python authority" {
+    let request = sample_request()?
+    assert authoring_request_sha256("project-ñ", request)? == "c2f25d042520e27f8c78c349aabcc3f9c4997949a2b8308d25404b09a5e76403"
+    request.applied_proposal_id = .Some(std.text.repeat("b", 32))
+    assert authoring_request_sha256("project-ñ", request)? == "d259d25d2527410712a7a14b84a39ca1862c243f11c9b7914e3399ac5cfdcdbf"
+    assert rollback_request_sha256("project-ñ", sample_rollback())? == "430dac9f69e372ce9c6990ae783f884678800f952fea3e69f5831b11240ab707"
+}
+
+test "draft identifiers are derived from the idempotency key" {
+    assert draft_id("author", "project-ñ", "key-1") == "author-a7595c439d46dab83b6a3cc03790cf62"
+}
+
+test "invalid requests are conflicts before any lock" {
+    let blank = sample_request()?
+    blank.principal_id = " "
+    assert request_refusal(blank) == "409 An authenticated author is required."
+    let key = sample_request()?
+    key.idempotency_key = std.text.repeat("k", 256)
+    assert request_refusal(key) == "409 A valid authoring idempotency key is required."
+    key.idempotency_key = std.text.repeat("ñ", 255)
+    assert request_refusal(key) == "OK"
+    key.idempotency_key = " "
+    assert request_refusal(key) == "409 A valid authoring idempotency key is required."
+    let version = sample_request()?
+    version.base_version = 0
+    assert request_refusal(version) == "409 base_version must be a positive integer."
+    let checksum = sample_request()?
+    checksum.base_checksum = std.text.repeat("A", 64)
+    assert request_refusal(checksum) == "409 base_checksum must be a lowercase SHA-256 hex string."
+    let message = sample_request()?
+    message.message = std.text.repeat("ñ", 501)
+    assert request_refusal(message) == "409 Authoring message must not exceed 500 characters."
+    message.message = std.text.repeat("ñ", 500)
+    assert request_refusal(message) == "OK"
+}
+
+test "row level security operations need the security capability" {
+    let policy = sample_request()?
+    policy.semantic_ops.push(dv.semantic_authoring.Operation.parse(sample_op("rls_intent", "OwnerOnly", "")?)?)
+    assert request_refusal(policy) == "409 General authoring cannot mutate semantic RLS policy without a dedicated security capability."
+    policy.can_manage_rls = true
+    assert request_refusal(policy) == "OK"
+}
+
+test "rollback targets must precede the base" {
+    let rollback = sample_rollback()
+    assert rollback_refusal(rollback) == "OK"
+    rollback.target_version = 0
+    assert rollback_refusal(rollback) == "409 target_version must be a positive integer."
+    rollback.target_version = 3
+    assert rollback_refusal(rollback) == "409 Rollback target must precede the current authoring base."
+    rollback.base_version = 0
+    assert rollback_refusal(rollback) == "409 base_version must be a positive integer."
+}
+
+test "timestamps are written like chrono does" {
+    let moments: [(i64, str); 4] = [
+        (0, "1970-01-01T00:00:00Z"),
+        (1500000000, "1970-01-01T00:00:01.500Z"),
+        (1000001000, "1970-01-01T00:00:01.000001Z"),
+        (1000000001, "1970-01-01T00:00:01.000000001Z"),
+    ]
+    for (ns, expected) in moments { assert moment_text(dv.service_core.Moment { at: std.time.Timestamp { ns } }) == expected }
+}

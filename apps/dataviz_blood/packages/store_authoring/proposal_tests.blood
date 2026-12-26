@@ -1,0 +1,164 @@
+namespace dv.store_authoring
+
+priv fn sample_proposal() -> Proposal fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    Proposal {
+        proposal_id: std.text.repeat("c", 32),
+        doc_id: "doc-1",
+        tenant_id: "tenant-a",
+        project_id: "project-a",
+        base_version: 2,
+        base_checksum: std.text.repeat("a", 64),
+        head_checksum: std.text.repeat("a", 64),
+        message: "m",
+        author: "ana",
+        origin: .ExternalAgent,
+        status: PENDING,
+        created_at: "2026-01-01T00:00:00+00:00",
+        semantic_ops: [sample_relationship()?, dv.semantic_authoring.Operation.parse(sample_op("metric", "Total", "")?)?],
+        presentation_ops: [dv.semantic_authoring.PresentationOperation.parse(sample_op("visual", "v1", ",\"page_id\":\"p1\"")?)?],
+        interaction_ops: [dv.semantic_authoring.InteractionOperation.parse(sample_op("page", "p1", "")?)?],
+        candidate: .Some(CanonicalIr.parse(
+            stored_json("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}")?,
+            stored_json("{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\"}")?,
+            stored_json("{\"schema_version\":\"1.1.0\",\"doc_id\":\"doc-1\"}")?,
+        )?),
+    }
+}
+
+priv fn stored_from(proposal: Proposal) -> StoredProposal fails { dv.service_core.ServiceError } {
+    let prepared = prepare_proposal(proposal)?
+    StoredProposal {
+        proposal_id: proposal.proposal_id.clone(),
+        project_id: proposal.project_id.clone(),
+        base_version: proposal.base_version,
+        base_checksum: .Some(proposal.base_checksum.clone()),
+        head_checksum: .Some(proposal.head_checksum.clone()),
+        payload: prepared.payload,
+        digest: prepared.digest,
+        author: proposal.author.clone(),
+        status: PENDING,
+        decided_by: .None,
+        draft_version_id: .None,
+    }
+}
+
+priv fn preparation_refusal(proposal: Proposal) -> str {
+    match (try prepare_proposal(proposal)) {
+        .Ok(_) => "OK"
+        .Err(problem) => problem.message.clone()
+    }
+}
+
+priv fn validation_refusal(proposal: Proposal) -> str {
+    match (try proposal.validated()) {
+        .Ok(_) => "OK"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+test "proposal digests match the Python authority" {
+    let external = sample_proposal()?
+    let prepared = prepare_proposal(external)?
+    assert prepared.candidate_checksum == "b704ef3817883db51750a457c65b7ad8917984ebefa0cd4464f6c6066361cb6b"
+    assert prepared.digest == "bc814e7afe326fed9a76c8778799ba794d2fc3704cfb7277d889ee3be5deccc2"
+    assert external.sha256()? == prepared.digest
+    external.origin = .NativeAgent
+    assert external.sha256()? == "023408e44d9a4a36e1327cf89835b5c179c85df843e0e45c06552124a9c875ab"
+}
+
+test "proposal identity is validated and completed" {
+    let proposal = sample_proposal()?
+    proposal.tenant_id = " tenant-a "
+    proposal.project_id = ""
+    let checked = proposal.validated()?
+    assert checked.tenant_id == "tenant-a" && checked.project_id == "doc-1"
+    proposal.status = "open"
+    assert validation_refusal(proposal) == "400 invalid proposal status"
+    proposal.base_version = 0
+    assert validation_refusal(proposal) == "400 base_version must be >= 1"
+    proposal.tenant_id = " "
+    assert validation_refusal(proposal) == "400 tenant_id is required"
+    proposal.doc_id = ""
+    assert validation_refusal(proposal) == "400 doc_id is required"
+    proposal.proposal_id = ""
+    assert validation_refusal(proposal) == "400 proposal_id is required"
+}
+
+test "unsafe proposals are rejected before storage" {
+    let decided = sample_proposal()?
+    decided.status = APPROVED
+    assert preparation_refusal(decided) == "Only pending agent proposals can be persisted."
+    let anonymous = sample_proposal()?
+    anonymous.author = "  "
+    assert preparation_refusal(anonymous) == "A durable proposal requires an authenticated author."
+    let policy = sample_proposal()?
+    policy.semantic_ops = [dv.semantic_authoring.Operation.parse(sample_op("rls_intent", "policy", "")?)?]
+    assert preparation_refusal(policy) == "Agent proposals cannot mutate semantic RLS policy without a dedicated security capability."
+    let mismatched = sample_proposal()?
+    mismatched.doc_id = "other"
+    assert preparation_refusal(mismatched) == "Proposal document identity does not match its candidate IRs."
+    let partial = sample_proposal()?
+    partial.candidate = .None
+    assert preparation_refusal(partial) == "A durable proposal requires a complete three-IR candidate."
+}
+
+test "approval requires separation, integrity and confirmation" {
+    let row = stored_from(sample_proposal()?)?
+    assert (try validate_proposal_identity(row, "luis")).is_ok()
+    let own = try validate_proposal_identity(row, "ana")
+    assert own is .Err(problem) && problem.status == 409 && problem.code == "PROPOSAL_SELF_APPROVAL"
+    let native = sample_proposal()?
+    native.origin = .NativeAgent
+    assert (try validate_proposal_identity(stored_from(native)?, "ana")).is_ok()
+    let unconfirmed = try validate_confirmations(row, false, false)
+    assert unconfirmed is .Err(problem) && problem.code == "PROPOSAL_CONFIRMATION_REQUIRED"
+    assert (try validate_confirmations(row, true, false)).is_ok()
+    row.payload = put_path(row.payload, "identity.message", "\"changed\"")?
+    let tampered = try validate_proposal_identity(row, "luis")
+    assert tampered is .Err(problem) && problem.message == "Stored proposal immutable identity was tampered with."
+    row.payload = put_path(row.payload, "identity", "[]")?
+    let invalid = try validate_proposal_identity(row, "luis")
+    assert invalid is .Err(problem) && problem.message == "Stored proposal payload is invalid."
+}
+
+test "stored operations that cannot be read are listed as high cost and never approved" {
+    let row = stored_from(sample_proposal()?)?
+    assert !listed_high_cost(proposal_identity(row))
+    assert !listed_high_cost(stored_json("{}")?)
+    let invalid = ["null", "{}", "[1]", "[{\"kind\":\"retired\"}]"]
+    for content in invalid {
+        let outcome = try is_high_cost(stored_json("{\"presentation_ops\":$content}")?)
+        assert outcome is .Err(problem) && problem.message == "Stored proposal operations are invalid."
+        row.payload = put_path(row.payload, "identity.presentation_ops", content)?
+        assert listed_high_cost(proposal_identity(row))
+        let refusal = try validate_confirmations(row, true, true)
+        assert refusal is .Err(problem) && problem.status == 409 && problem.message == "Stored proposal operations are invalid."
+    }
+    assert !is_high_cost(stored_json("{}")?)?
+}
+
+test "tampered candidates never become drafts" {
+    let row = stored_from(sample_proposal()?)?
+    assert stored_candidate(row)?.checksum == "b704ef3817883db51750a457c65b7ad8917984ebefa0cd4464f6c6066361cb6b"
+    row.payload = put_path(row.payload, "candidate.semantic.name", "\"other\"")?
+    let tampered = try stored_candidate(row)
+    assert tampered is .Err(problem) && problem.message == "Stored proposal candidate was tampered with."
+    row.payload = put_path(row.payload, "candidate", "null")?
+    let missing = try stored_candidate(row)
+    assert missing is .Err(problem) && problem.message == "Stored proposal candidate is invalid."
+}
+
+test "proposal digests cover the numbers the database returns" {
+    let original = sample_proposal()?
+    original.semantic_ops = [dv.semantic_authoring.Operation.parse(stored_json(
+        "{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Limit\",\"payload\":{\"name\":\"Limit\",\"data_type\":\"decimal\",\"allowed_values\":[1e16,1e300,-0.0]}}",
+    )?)?]
+    let digest = original.sha256()?
+    let normalized = original.normalized()
+    assert normalized.sha256()? == digest
+    let row = stored_from(normalized)?
+    assert row.digest == digest
+    let wide = "1${std.text.repeat("0", 300)}.0"
+    assert shown_at(row.payload, "identity.semantic_ops.0.payload.allowed_values") == "[10000000000000000.0,$wide,0.0]"
+    assert dv.store_platform.canonical_sha256(proposal_identity(row))? == digest
+}

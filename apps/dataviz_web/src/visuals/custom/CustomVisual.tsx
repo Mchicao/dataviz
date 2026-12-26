@@ -5,7 +5,9 @@ import { columnForRef } from '../base/data';
 import { AXIS_TEXT, GRID_COLOR, typeScaleFor, useMeasuredSize } from '../base/chartPrimitives';
 import { displayTitle } from '../base/title';
 import { CUSTOM_RENDER_BUDGET_UNITS, estimateActualCost, uniqueRolesForSpec } from './spec';
-import type { CanonicalLayerRole, CustomAxis, CustomVisualLayer, CustomVisualSpec, Side } from './spec';
+import type { ArcLayer, CanonicalLayerRole, CustomAxis, CustomVisualLayer, CustomVisualSpec, Side } from './spec';
+import { costWarnings } from './costWarnings';
+import { tr } from '../../uiText';
 
 const palettes = {
   categorical: ['#4e79a7', '#f28e2b', '#e15759', '#76b7b2', '#59a14f', '#edc949'],
@@ -47,7 +49,7 @@ function prepareChart(spec: CustomVisualSpec, columns: Columns, count: number, r
   const categories = new Map<Scalar, number>();
   const colors = new Map<Scalar, string>();
   const legend = new Map<string, string>();
-  const layers = spec.layers.map((layer, index) => {
+  const layers = spec.layers.filter((layer) => layer.mark !== 'arc').map((layer, index) => {
     const domain = domains[layer.axis ?? 'left'];
     const color = layer.color ?? palette[index % palette.length];
     if (!('y_role' in layer)) {
@@ -245,7 +247,110 @@ function drawTrack(
   return { marks, count };
 }
 
+function drawLegend(legend: Map<string, string>, width: number, y: number, font: number, polar = false) {
+  const entries = [...legend].slice(0, Math.max(1, Math.floor(width / 65)));
+  const slot = Math.min(150, width / Math.max(1, entries.length));
+  const offset = polar ? (width - slot * entries.length) / 2 : 0;
+  return (
+    <g aria-label={tr('Capas', 'Layers')} transform={`translate(${offset} ${y})`}>
+      {entries.map(([name, color], index) => (
+        <g key={name} transform={`translate(${index * slot + 4} 0)`}>
+          <rect fill={color} height="8" rx="2" width="8" y="-7" />
+          <text fill={AXIS_TEXT} fontSize={font} x="12">
+            {truncateLabel(name, Math.floor((slot - 18) / (font * (polar ? 1 : 0.62))))}
+          </text>
+        </g>
+      ))}
+    </g>
+  );
+}
+
+const turn = 2 * Math.PI;
+
+function sectorPath(inner: number, outer: number, start: number, end: number) {
+  if (end - start >= turn) {
+    const circle = (r: number) => `M0 ${-r}A${r} ${r} 0 1 1 0 ${r}A${r} ${r} 0 1 1 0 ${-r}Z`;
+    return circle(outer) + (inner ? circle(inner) : '');
+  }
+  const point = (r: number, angle: number) => `${r * Math.sin(angle)} ${-r * Math.cos(angle)}`;
+  const large = end - start > Math.PI ? 1 : 0;
+  const edge = `M${point(outer, start)}A${outer} ${outer} 0 ${large} 1 ${point(outer, end)}`;
+  return edge + (inner ? `L${point(inner, end)}A${inner} ${inner} 0 ${large} 0 ${point(inner, start)}Z` : 'L0 0Z');
+}
+
+function labelInk(fill: string) {
+  const channel = (offset: number) => {
+    const value = Number.parseInt(fill.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5) > 0.179 ? '#000' : '#fff';
+}
+
+function polarContent(layers: ArcLayer[], columns: Columns, props: VisualProps, width: number, height: number) {
+  const palette = palettes[props.visual.custom_spec?.palette ?? 'categorical'];
+  const colors = new Map<Scalar, string>();
+  const legend = new Map<string, string>();
+  const font = Math.max(10, Math.min(13, width / 30, height / 20));
+  const plotHeight = height - 2 * font;
+  const band = (Math.min(width, plotHeight) / 2 - 3) / layers.length;
+  let markCount = 0;
+  const rings = layers.map((layer, index) => {
+    const measure = props.visual.roles[layer.theta_role]?.ref.replace(/^(field|measure):/, '') ?? layer.theta_role;
+    const inner = (index + (layer.inner_radius ?? 0)) * band;
+    const outer = (index + 1) * band;
+    const radius = (inner + outer) / 2;
+    const slices: { row: number; weight: number }[] = [];
+    let max = 0;
+    for (const [row, weight] of (columns[layer.theta_role] ?? []).entries()) {
+      if (typeof weight !== 'number' || !Number.isFinite(weight) || weight <= 0) {continue;}
+      slices.push({ row, weight });
+      max = Math.max(max, weight);
+    }
+    const total = slices.reduce((sum, slice) => sum + slice.weight / max, 0);
+    let cumulative = 0;
+    const marks = slices.map(({ row, weight }) => {
+      const start = cumulative / total * turn;
+      cumulative += weight / max;
+      const end = cumulative / total * turn;
+      if (end <= start) {return null;}
+      const category = columns[layer.color_role]?.[row] ?? null;
+      const fill = layer.color ?? colors.get(category) ?? palette[colors.size % palette.length];
+      if (!layer.color) {colors.set(category, fill);}
+      const name = String(category ?? '—');
+      legend.set(layer.color && layers.length > 1 ? measure : name, fill);
+      const label = layer.label_role ? String(columns[layer.label_role]?.[row] ?? '') : '';
+      const extra = layer.tooltip_role ? columns[layer.tooltip_role]?.[row] : null;
+      const value = layers.length > 1 ? `${measure}: ${weight}` : weight;
+      const tip = [name, value, label, extra].filter((v) => v !== null && v !== undefined && v !== '').join(' · ');
+      const mid = (start + end) / 2;
+      const space = Math.min(outer - inner, 2 * radius * Math.sin(Math.min(Math.PI, end - start) / 2));
+      const showLabel = label.length > 0 && Math.hypot(label.length * font * 0.75, font) + 3 <= space;
+      markCount += showLabel ? 2 : 1;
+      return (
+        <React.Fragment key={row}>
+          <path d={sectorPath(inner, outer, start, end)} fill={fill} fillRule="evenodd"
+            stroke="var(--dv-card-bg, #fff)" strokeWidth={Math.min(1, (outer - inner) / 4)}
+            {...selectionProps(props, columns, row, tip)}><title>{tip}</title></path>
+          {showLabel && <text x={radius * Math.sin(mid)} y={-radius * Math.cos(mid)} fill={labelInk(fill)}
+            textAnchor="middle" dominantBaseline="central" fontSize={font} pointerEvents="none">{label}</text>}
+        </React.Fragment>
+      );
+    });
+    return <g key={index} data-layer-mark="arc">{marks}</g>;
+  });
+  const content = (
+    <>
+      <g transform={`translate(${width / 2} ${plotHeight / 2})`}>{rings}</g>
+      {drawLegend(legend, width, height - font * 0.5, font, true)}
+    </>
+  );
+  return { content, markCount };
+}
+
 function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, props: VisualProps, width: number, height: number) {
+  if (spec.layers.every((layer) => layer.mark === 'arc')) {
+    return polarContent(spec.layers, columns, props, width, height);
+  }
   const { domains, labels, layers, legend } = prepareChart(spec, columns, count, props.visual.roles);
   const dual = spec.layers.some((layer) => layer.axis === 'right');
   const sides: Side[] = dual ? ['left', 'right'] : ['left'];
@@ -298,8 +403,6 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
     }
     return <g key={index} data-layer-mark={layer.mark}>{elements}</g>;
   });
-  const entries = [...legend].slice(0, Math.max(1, Math.floor(width / 65)));
-  const slot = Math.min(150, width / Math.max(1, entries.length));
   const content = (
     <>
       {sides.map((side) => {
@@ -329,16 +432,7 @@ function chartContent(spec: CustomVisualSpec, columns: Columns, count: number, p
         </text>
       ))}
       {rendered}
-      <g aria-label="Capas" transform={`translate(0 ${baseline + font * 3.4})`}>
-        {entries.map(([name, color], index) => (
-          <g key={name} transform={`translate(${index * slot + 4} 0)`}>
-            <rect fill={color} height="8" rx="2" width="8" y="-7" />
-            <text fill={AXIS_TEXT} fontSize={font} x="12">
-              {truncateLabel(name, Math.floor((slot - 18) / (font * 0.62)))}
-            </text>
-          </g>
-        ))}
-      </g>
+      {drawLegend(legend, width, baseline + font * 3.4, font)}
     </>
   );
   return { content, markCount };
@@ -361,7 +455,7 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
         style={frameStyle()}
       >
         <h3 style={headingStyle()}>{title}</h3>
-        <p>El visual combinado requiere una spec válida en <code>custom_visual_spec</code>.</p>
+        <p>{tr('La configuración de este visual no es válida.', 'The configuration of this visual is not valid.')}</p>
       </section>
     );
   }
@@ -376,7 +470,6 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
   const { truncated } = cost;
   const costSignature = JSON.stringify([spec, dataPoints, cost.render_units, cost.query_cells, truncated]);
   const override = approvedCostSignature === costSignature;
-  const hasData = dataPoints > 0 || spec.layers.some((layer) => !('y_role' in layer));
 
   if ((!cost.within_render_budget || !cost.within_query_budget) && !override) {
     return (
@@ -391,29 +484,12 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
       >
         <h3 style={headingStyle()}>{title}</h3>
         <p>
-          {`Visual combinado de alto costo: ${cost.render_units} unidades de render y ${cost.query_cells} celdas de consulta. ${cost.warnings.join(' ')}`}
+          {tr('Visual de alto costo.', 'High-cost visual.')} {costWarnings(cost).join(' ')}
         </p>
-        <button onClick={() => setApprovedCostSignature(costSignature)} type="button">Renderizar de todas formas</button>
+        <button onClick={() => setApprovedCostSignature(costSignature)} type="button">{tr('Renderizar de todas formas', 'Render anyway')}</button>
       </section>
     );
   }
-
-  if (!hasData) {
-    return (
-      <section
-        ref={frame.ref}
-        className="dv-custom dv-custom--empty"
-        role="img"
-        aria-labelledby={`${sid}-title ${sid}-desc`}
-        style={frameStyle()}
-      >
-        <span id={`${sid}-title`} style={{ color: '#94a3b8' }}>{title}: no data</span>
-        <span id={`${sid}-desc`} style={{ display: 'none' }}>0 points</span>
-      </section>
-    );
-  }
-
-  const typeScale = typeScaleFor(frame.width, frame.height);
 
   const columns: Columns = {};
   for (const role of roles) {
@@ -426,6 +502,22 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
   const width = Math.max(frame.width, 220);
   const height = Math.max(frame.height - 20, 140);
   const { content, markCount } = chartContent(spec, columns, dataPoints, props, width, height);
+  if (!markCount && (!dataPoints || spec.layers[0].mark === 'arc')) {
+    return (
+      <section
+        ref={frame.ref}
+        className="dv-custom dv-custom--empty"
+        role="img"
+        aria-labelledby={`${sid}-title ${sid}-desc`}
+        style={frameStyle()}
+      >
+        <span id={`${sid}-title`} style={{ color: '#94a3b8' }}>{title}: {tr('la consulta no devolvió valores', 'the query returned no values')}</span>
+        <span id={`${sid}-desc`} style={{ display: 'none' }}>{tr('0 puntos', '0 points')}</span>
+      </section>
+    );
+  }
+
+  const typeScale = typeScaleFor(frame.width, frame.height);
 
   return (
     <section
@@ -442,7 +534,7 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
       <h3 style={headingStyle(typeScale)}>
         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</span>
         {truncated && (
-          <span className="dv-custom-limit">{`Límite · ${dataPoints} de ${sourceCount} filas`}</span>
+          <span className="dv-custom-limit">{`${tr('Límite', 'Limit')} · ${dataPoints} ${tr('de', 'of')} ${sourceCount} ${tr('filas', 'rows')}`}</span>
         )}
       </h3>
       <svg
@@ -455,7 +547,7 @@ export const CustomVisual: React.FC<VisualProps> = (props) => {
       >
         <title id={`${sid}-title`}>{`${title} (custom)`}</title>
         <desc id={`${sid}-desc`}>
-          {`${spec.layers.length} capa(s) (${spec.layers.map((layer) => layer.mark).join(', ')}) sobre ${roles.join(' / ')}; ${dataPoints} puntos${truncated ? `, truncados de ${sourceCount} filas` : ''}, costo ${cost.render_units} unidades de render.`}
+          {`${spec.layers.map((layer) => layer.mark).join(', ')}: ${roles.join(' / ')}; ${dataPoints} ${tr('puntos', 'points')}${truncated ? ` ${tr('de', 'of')} ${sourceCount}` : ''}`}
         </desc>
         {content}
       </svg>

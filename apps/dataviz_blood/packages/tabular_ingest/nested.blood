@@ -1,0 +1,116 @@
+namespace dv.tabular_ingest
+
+priv struct Entry {
+    key: str
+    value: Nested
+}
+
+priv enum Nested {
+    Raw { text: str }
+    Text { value: str }
+    Array { items: Vec<Nested> }
+    Object { entries: Vec<Entry> }
+}
+
+priv fn open_container(mut scanner: Scanner, mut tracker: Tracker, open: u64) fails { IngestError } {
+    if open + 3 > tracker.limits.max_depth { fail over("depth_budget", "nesting depth") }
+    admit_pending(tracker, open + 1)?
+    admit_node(mut tracker, 48)?
+    scanner.at += 1
+}
+
+priv fn duplicate_key() -> IngestError {
+    unsupported("json_duplicate_key", "duplicate JSON object key is unsupported in native ingest")
+}
+
+priv fn more(mut scanner: Scanner, data: str, close: u8, first: bool) -> bool fails { IngestError } {
+    let .Some(c) = peek(mut scanner, data) else { fail bad_json("unterminated container") }
+    if c == close {
+        scanner.at += 1
+        return false
+    }
+    if first { return true }
+    if c != ',' { fail bad_json("expected comma") }
+    scanner.at += 1
+    true
+}
+
+priv fn scan_value(mut scanner: Scanner, data: str, mut tracker: Tracker, open: u64) -> Nested fails { IngestError } {
+    let .Some(c) = peek(mut scanner, data) else { fail bad_json("expected value") }
+    if c == '[' { return scan_array(mut scanner, data, mut tracker, open)? }
+    if c == '{' { return scan_object(mut scanner, data, mut tracker, open)? }
+    let scalar = scan_scalar(mut scanner, data, mut tracker, c)?
+    if c == '"' && scalar is .Text { value } { return .Text { value: value.clone() } }
+    .Raw { text: raw_text(scalar) }
+}
+
+priv fn raw_text(scalar: Scalar) -> str {
+    match scalar {
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Int { value } => "$value",
+        .Float { value } => dv.pycompat.float_repr(value),
+        .Text { value } => value.clone(),
+    }
+}
+
+priv fn scan_array(mut scanner: Scanner, data: str, mut tracker: Tracker, open: u64) -> Nested fails { IngestError } {
+    open_container(mut scanner, mut tracker, open)?
+    let items: Vec<Nested> = []
+    while more(mut scanner, data, ']', items.is_empty())? {
+        items.push(scan_value(mut scanner, data, mut tracker, open + 1)?)
+    }
+    .Array { items }
+}
+
+priv fn scan_object(mut scanner: Scanner, data: str, mut tracker: Tracker, open: u64) -> Nested fails { IngestError } {
+    open_container(mut scanner, mut tracker, open)?
+    let entries: Vec<Entry> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    while more(mut scanner, data, '}', entries.is_empty())? {
+        if peek(mut scanner, data) != .Some('"') { fail bad_json("expected object key") }
+        let key = scan_string(mut scanner, data, tracker.limits.max_string_bytes)?
+        admit_node(mut tracker, 24 + key.len())?
+        require(mut scanner, data, ':', "expected colon")?
+        if seen.contains(key) { fail duplicate_key() }
+        seen.insert(key.clone(), ())
+        let value = scan_value(mut scanner, data, mut tracker, open + 1)?
+        entries.push(Entry { key, value })
+    }
+    .Object { entries }
+}
+
+priv fn push_bounded(mut out: str, content: str, max_bytes: u64) fails { IngestError } {
+    if out.len() + content.len() > max_bytes {
+        fail budget("string_budget", "JSON canonicalized string exceeds string byte budget.")
+    }
+    out.push(content)
+}
+
+priv fn canonical(mut out: str, value: Nested, mut tracker: Tracker) fails { IngestError } {
+    charge_work(mut tracker)?
+    let max_bytes = tracker.limits.max_string_bytes
+    match value {
+        .Raw { text } => push_bounded(mut out, text, max_bytes)?,
+        .Text { value: content } => push_bounded(mut out, quoted(content), max_bytes)?,
+        .Array { items } => {
+            push_bounded(mut out, "[", max_bytes)?
+            for i in 0..items.len() {
+                if i > 0 { push_bounded(mut out, ",", max_bytes)? }
+                canonical(mut out, items[i], mut tracker)?
+            }
+            push_bounded(mut out, "]", max_bytes)?
+        }
+        .Object { entries } => {
+            push_bounded(mut out, "{", max_bytes)?
+            let order: Vec<u64> = [i for i in 0..entries.len()]
+            order.sort_by(|a, b| std.text.cmp(entries[a].key, entries[b].key))
+            for i in 0..order.len() {
+                if i > 0 { push_bounded(mut out, ",", max_bytes)? }
+                push_bounded(mut out, "${quoted(entries[order[i]].key)}:", max_bytes)?
+                canonical(mut out, entries[order[i]].value, mut tracker)?
+            }
+            push_bounded(mut out, "}", max_bytes)?
+        }
+    }
+}

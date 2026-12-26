@@ -1,0 +1,171 @@
+namespace dv.gate0_coverage
+
+priv const TMDL_OBJECT: str = "(?m)^\\s*(?:column|measure)\\s+(?:'([^']+)'|\"([^\"]+)\"|([^\\s=]+))"
+priv const SERDE_DEPTH: u64 = 127
+
+priv struct TargetPage {
+    name: str
+    visual_types: Vec<str>
+}
+
+priv struct CalculationStatus {
+    name: str
+    status: std.json.Value
+    reason: std.json.Value
+}
+
+priv struct Target {
+    pages: Vec<TargetPage>
+    visual_types: Vec<Count>
+    visual_count: u64
+    slicer_count: u64
+    filter_entries: u64
+    semantic_objects: Vec<str>
+    statuses: Vec<CalculationStatus>
+}
+
+priv fn parse_document(content: str) -> Option<std.json.Value> {
+    let limits = dv.json.Limits {
+        max_depth: SERDE_DEPTH, max_nodes: content.len() + 1, max_string: content.len(), max_number_len: content.len(),
+    }
+    let policy = dv.json.Policy.standard()
+    policy.duplicates = .LastWins
+    try dv.json.parse_with(content, limits, policy)
+}
+
+priv fn object_field(owner: std.json.Value, key: str) -> Option<view std.json.Value> from owner {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    if found.is_object() { .Some(found) } else { .None }
+}
+
+priv fn array_field(owner: std.json.Value, key: str) -> Option<view std.json.Value> from owner {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    if found.is_array() { .Some(found) } else { .None }
+}
+
+priv fn text_field(owner: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn report_paths(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(project) = parse_document(content) else { return out }
+    let .Some(artifacts) = array_field(project, "artifacts") else { return out }
+    for i in 0..artifacts.len() {
+        let .Some(artifact) = artifacts.at_view(i) else { continue }
+        let .Some(report) = object_field(artifact, "report") else { continue }
+        if text_field(report, "path") is .Some(path) && !path.is_empty() { out.push(path) }
+    }
+    out
+}
+
+priv fn name_order(names: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..names.len()]
+    order.sort_by { a, b => names[a].cmp(names[b]) }
+    order
+}
+
+priv fn file_order(files: Vec<TextFile>) -> Vec<u64> { name_order([file.name.clone() for file in files]) }
+
+priv fn resolve_candidate(input: Case) -> u64 fails { Refused } {
+    let by_key = std.BTreeMap.new<str, u64>()
+    for i in 0..input.candidates.len() { by_key.insert(input.candidates[i].key.clone(), i) }
+    for i in file_order(input.pbip_files) {
+        if !input.pbip_files[i].readable { continue }
+        for path in report_paths(input.pbip_files[i].content) {
+            let .Some(key) = input.resolved_pbip_dirs.get_cloned(path) else { continue }
+            if by_key.get_cloned(key) is .Some(found) { return found }
+        }
+    }
+    if input.root_report_folders.len() == 1 && by_key.get_cloned(input.root_report_folders[0]) is .Some(found) {
+        return found
+    }
+    fail refused("unresolved_report_folder")
+}
+
+priv fn semantic_objects(files: Vec<TextFile>) -> Vec<str> fails { Refused } {
+    let pattern = regex.Matcher.compile(TMDL_OBJECT, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail refused("bad_tmdl_pattern")
+    }
+    let names = std.BTreeMap.new<str, ()>()
+    for file in files {
+        if !file.readable { continue }
+        let content = file.content.replace("\r\n", "\n").replace("\r", "\n")
+        for found in pattern.captures_all(content) {
+            let name = found.text(content, 1) ?? found.text(content, 2) ?? found.text(content, 3) ?? ""
+            if !name.is_empty() { names.insert(name, ()) }
+        }
+    }
+    names.keys_cloned()
+}
+
+priv fn value_or(owner: std.json.Value, key: str, fallback: str) -> std.json.Value {
+    match owner.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => string(fallback),
+    }
+}
+
+priv fn calculation_statuses(manifest: TextFile) -> Vec<CalculationStatus> {
+    let out: Vec<CalculationStatus> = []
+    if !manifest.readable { return out }
+    let .Some(items) = parse_document(manifest.content) else { return out }
+    if !items.is_array() { return out }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        let .Some(name) = text_field(item, "name") else { continue }
+        out.push(CalculationStatus { name, status: value_or(item, "status", "unknown"), reason: value_or(item, "reason", "") })
+    }
+    out
+}
+
+priv fn page_visuals(page: Page, mut totals: std.BTreeMap<str, u64>, mut filter_entries: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if !page.has_visuals { return out }
+    for i in file_order(page.visuals) {
+        if !page.visuals[i].readable { continue }
+        let .Some(document) = parse_document(page.visuals[i].content) else { continue }
+        let .Some(visual) = object_field(document, "visual") else { continue }
+        let .Some(kind) = text_field(visual, "visualType") else { continue }
+        if kind.is_empty() { continue }
+        let seen = totals.get_cloned(kind) ?? 0
+        totals.insert(kind.clone(), seen + 1)
+        out.push(kind)
+        let .Some(config) = object_field(document, "filterConfig") else { continue }
+        if array_field(config, "filters") is .Some(filters) { filter_entries += filters.len() }
+    }
+    out
+}
+
+priv fn page_name(document: std.json.Value, folder: str) -> str fails { Refused } {
+    let .Some(found) = document.get_view("displayName") else { return folder.clone() }
+    found.as_str() ?? fail refused("bad_page_display_name")
+}
+
+priv fn inventory(input: Case) -> Target fails { Refused } {
+    let chosen = resolve_candidate(input)?
+    if !input.candidates[chosen].has_pages { fail refused("missing_pages_dir") }
+    let pages: Vec<TargetPage> = []
+    let totals = std.BTreeMap.new<str, u64>()
+    let filter_entries: u64 = 0
+    for i in name_order([page.folder.clone() for page in input.candidates[chosen].pages]) {
+        if !input.candidates[chosen].pages[i].readable { continue }
+        let .Some(document) = parse_document(input.candidates[chosen].pages[i].content) else { continue }
+        if !document.is_object() { continue }
+        let name = page_name(document, input.candidates[chosen].pages[i].folder)?
+        let visual_types = page_visuals(input.candidates[chosen].pages[i], mut totals, mut filter_entries)
+        pages.push(TargetPage { name, visual_types })
+    }
+    let visual_count: u64 = 0
+    for page in pages { visual_count += page.visual_types.len() }
+    Target {
+        pages,
+        visual_types: listed_counts(totals),
+        visual_count,
+        slicer_count: totals.get_cloned("slicer") ?? 0,
+        filter_entries,
+        semantic_objects: semantic_objects(input.tmdl_files)?,
+        statuses: calculation_statuses(input.manifest),
+    }
+}

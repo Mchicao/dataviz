@@ -1,0 +1,210 @@
+namespace dv.dataviz_server
+
+priv const SCHEMA_EXISTS_SQL: str = "SELECT to_regclass('public.schema_migrations') IS NOT NULL"
+priv const HASH_COLUMN_SQL: str = "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='schema_migrations' AND column_name='sha256')"
+
+@derive(sql.Row)
+priv struct RecordedDigest {
+    version: i64
+    sha256: Option<str>
+}
+
+priv fn schema_state(migrations: Vec<dv.store.Migration>) -> bool needs { sql.Db } fails { sql.Error } {
+    if !(sql.scalar_opt<bool>(SCHEMA_EXISTS_SQL, [])? ?? false) { return false }
+    if !(sql.scalar_opt<bool>(HASH_COLUMN_SQL, [])? ?? false) { return false }
+    let recorded = sql.query_as<RecordedDigest>("SELECT version::bigint AS version, sha256 FROM schema_migrations ORDER BY version", [])?
+    if recorded.len() != migrations.len() { return false }
+    for i in 0..recorded.len() {
+        let .Some(digest) = recorded[i].sha256 else { return false }
+        if recorded[i].version != migrations[i].version || !migrations[i].accepts(digest) { return false }
+    }
+    true
+}
+
+pub fn schema_is_current(migrations: Vec<dv.store.Migration>) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    match (try schema_state(migrations)) {
+        .Ok(current) => current,
+        .Err(problem) => {
+            if problem is .Busy | .Timeout { fail dv.store.checkout_failed(problem) }
+            false
+        }
+    }
+}
+
+priv fn stamp(moment: Option<dv.service_core.Moment>) -> Option<std.time.Timestamp> {
+    if moment is .Some(found) { .Some(found.at) } else { .None }
+}
+
+priv fn public_job(job: dv.store_platform.Job) -> dv.service_http.Job {
+    dv.service_http.Job {
+        id: job.id.clone(),
+        tenant_id: job.tenant_id.clone(),
+        project_id: job.project_id.clone(),
+        version_id: job.version_id.clone(),
+        job_type: job.job_type.clone(),
+        status: job.status,
+        idempotency_key: job.idempotency_key.clone(),
+        created_at: job.created_at.at,
+        started_at: stamp(job.started_at),
+        completed_at: stamp(job.completed_at),
+        error_code: job.error_code.clone(),
+        error_message: job.error_message.clone(),
+    }
+}
+
+priv fn job_request(input: dv.service_http.JobInput) -> dv.store_platform.JobRequest {
+    dv.store_platform.JobRequest {
+        tenant_id: input.tenant_id.clone(),
+        job_id: input.job_id.clone(),
+        project_id: input.project_id.clone(),
+        version_id: input.version_id.clone(),
+        job_type: input.job_type.clone(),
+        input_payload: input.input_payload.clone(),
+        idempotency_key: input.idempotency_key.clone(),
+        max_attempts: dv.store_platform.DEFAULT_MAX_ATTEMPTS,
+    }
+}
+
+priv fn public_grants(grants: dv.store_platform.Grants) -> dv.service_http.Grants {
+    dv.service_http.Grants { roles: grants.roles.clone(), permissions: grants.permissions.clone() }
+}
+
+priv fn scope_text(scope: dv.service_http.ResourceScope) -> str {
+    match scope {
+        .Organization => "organization",
+        .Project => "project",
+        .Version => "version",
+    }
+}
+
+pub layer RuntimeStore.Postgres(pool: sql.pg.Pool, migrations: Vec<dv.store.Migration>, runtime: Runtime): dv.service_http.RuntimeStore needs { RuntimeHost, std.Log } {
+    fn ready() -> bool fails { dv.service_core.ServiceError } { provide { sql.pg.Pooled(pool) } { schema_is_current(migrations)? } }
+    fn consume_api_request(tenant_id: str, principal_id: str, units: u64) fails { dv.service_core.ServiceError } {
+        if units > 9223372036854775807 { fail dv.service_core.ServiceError.internal("request units overflow") }
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.consume_api_request(tenant_id, principal_id, units.cast_signed())? }
+    }
+    fn can_read_version(tenant_id: str, principal_id: str, version_id: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.can_read_version(tenant_id, principal_id, version_id)? }
+    }
+    fn can_read_drafts(tenant_id: str, principal_id: str, project_id: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.can_read_drafts(tenant_id, principal_id, project_id)? }
+    }
+    fn can_run_version_jobs(tenant_id: str, principal_id: str, project_id: str, version_id: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.can_run_version_jobs(tenant_id, principal_id, project_id, version_id)? }
+    }
+    fn get_project(tenant_id: str, project_id: str) -> dv.service_core.Project fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store.get_project(tenant_id, project_id)? }
+    }
+    fn get_version_image(tenant_id: str, version_id: str, principal: dv.service_core.Principal, digest: str) -> dv.service_http.ImageFile fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), ImageObjects.Live } { version_image(tenant_id, version_id, principal, digest)? }
+    }
+    fn get_runtime_payload(tenant_id: str, version_id: str, principal: dv.service_core.Principal, page_id: Option<str>, first_page: bool, materialization_token: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), SnapshotStorage.Live(runtime.options), LifecycleEvents.Logged } {
+            runtime_payload(runtime, pool, tenant_id, version_id, principal, page_id, first_page, materialization_token)?
+        }
+    }
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal, materialization_token: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), SnapshotStorage.Live(runtime.options), LifecycleEvents.Logged } {
+            execute_one(runtime, pool, tenant_id, version_id, query_spec(query)?, principal, materialization_token)?
+        }
+    }
+    fn execute_query_batch(tenant_id: str, version_id: str, queries: Vec<std.json.Value>, principal: dv.service_core.Principal, materialization_token: Option<str>, deliver: (Result<std.json.Value, dv.service_core.ServiceError>) -> bool) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), SnapshotStorage.Live(runtime.options), LifecycleEvents.Logged } {
+            stream_queries(runtime, pool, tenant_id, version_id, queries, principal, materialization_token, deliver)?
+        }
+    }
+    fn get_query_semantic_model(tenant_id: str, version_id: str, principal: dv.service_core.Principal) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), dv.store_platform.Sessions.Dedicated(runtime.database), SnapshotStorage.Live(runtime.options), LifecycleEvents.Logged } {
+            let model = dv.store_authoring.get_query_semantic_model(runtime.lifecycle, tenant_id, version_id, principal)?
+            if model is .Some(found) { found.to_value() } else { .Null }
+        }
+    }
+    fn enqueue_job(input: dv.service_http.JobInput) -> dv.service_http.Enqueued fails { dv.service_core.ServiceError } {
+        if !input.input_payload.is_object() { fail dv.service_core.ServiceError.bad_request("Invalid job input") }
+        provide { sql.pg.Pooled(pool) } {
+            let queued = dv.store_platform.enqueue_job(job_request(input))?
+            dv.service_http.Enqueued { job: public_job(queued.job), created: queued.created }
+        }
+    }
+    fn get_job(tenant_id: str, job_id: str) -> dv.service_http.Job fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { public_job(dv.store_platform.get_job(tenant_id, job_id)?) }
+    }
+    fn jobs_ahead(tenant_id: str, job_id: str) -> Option<i64> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.jobs_ahead(tenant_id, job_id)? }
+    }
+    fn cancel_job(tenant_id: str, job_id: str) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.cancel_job(tenant_id, job_id)? }
+    }
+    fn data_role_members(principal: dv.service_core.Principal, project_id: str) -> Vec<dv.service_http.RoleMembers> fails { dv.service_core.ServiceError } {
+        let held = provide { sql.pg.Pooled(pool) } { dv.store_platform.data_role_members(principal.tenant_id, principal.id, project_id)? }
+        [dv.service_http.RoleMembers { role: entry.role_name.clone(), members: entry.members.clone() } for entry in held]
+    }
+    fn change_data_role_members(principal: dv.service_core.Principal, project_id: str, role: str, add: Vec<str>, remove: Vec<str>) fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.change_data_role_members(principal.tenant_id, principal.id, project_id, role, add, remove)? }
+    }
+    fn create_upload_link(principal: dv.service_core.Principal, project_id: str, source_name: str, token_sha256: str) -> dv.service_core.UploadLink fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.create_upload_link(principal, project_id, source_name, token_sha256)? }
+    }
+    fn upload_link(principal: dv.service_core.Principal, project_id: str, link_id: str) -> Option<dv.service_core.UploadLink> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.upload_link(principal, project_id, link_id)? }
+    }
+    fn usable_upload_link(tenant_id: str, token_sha256: str) -> Option<dv.service_core.UploadLink> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.usable_upload_link(tenant_id, token_sha256)? }
+    }
+    fn claim_upload_link(claim: dv.service_http.LinkClaim, seconds: i64) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.claim_upload_link(claim.tenant_id, claim.link_id, claim.claim_id, seconds)? }
+    }
+    fn hold_upload_link(claim: dv.service_http.LinkClaim, seconds: i64) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.hold_upload_link(claim.tenant_id, claim.link_id, claim.claim_id, seconds)? }
+    }
+    fn release_upload_link(claim: dv.service_http.LinkClaim) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.release_upload_link(claim.tenant_id, claim.link_id, claim.claim_id)? }
+    }
+    fn complete_upload_link(claim: dv.service_http.LinkClaim, source_key: str, size_bytes: i64) -> bool fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.complete_upload_link(claim.tenant_id, claim.link_id, claim.claim_id, source_key, size_bytes)? }
+    }
+    fn get_authoring_state_summary(tenant_id: str, project_id: str, published_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { project_summary(tenant_id, project_id, published_only)?.to_value() }
+    }
+    fn apply_authoring_operations_to_draft(write: dv.service_http.AuthoringWrite, operations: dv.service_http.Operations) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(runtime.options), RuntimeResults.Live } { write_operations(write, operations)? }
+    }
+    fn rollback_authoring_to_draft(write: dv.service_http.AuthoringWrite, target_version: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(runtime.options), RuntimeResults.Live } { write_rollback(write, target_version)? }
+    }
+}
+
+pub layer AuthorizationRepository.Postgres(pool: sql.pg.Pool): dv.service_http.AuthorizationRepository, PrincipalIdentityGrants needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let issuer_scoped: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { public_grants(dv.store_platform.authorization_grants(tenant_id, principal_id, organization_id, project_id, version_id)?) }
+    }
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { public_grants(dv.store_platform.principal_identity_grants(tenant_id, principal_id)?) }
+    }
+    fn has_issuer_scoped_grants() -> bool { issuer_scoped.load(.Acquire) }
+    fn mark_issuer_scoped() { issuer_scoped.store(true, .Release) }
+    fn upsert_role_assignment(assignment: dv.service_http.Assignment, role: dv.service_http.Role) fails { dv.service_core.ServiceError } {
+        let scope_name = scope_text(assignment.scope)
+        provide { sql.pg.Pooled(pool) } {
+            dv.store_platform.upsert_role_assignment(assignment.tenant_id, assignment.principal_id, scope_name, assignment.resource_id, role.text())?
+        }
+    }
+    fn delete_role_assignment(assignment: dv.service_http.Assignment) fails { dv.service_core.ServiceError } {
+        let scope_name = scope_text(assignment.scope)
+        provide { sql.pg.Pooled(pool) } { dv.store_platform.delete_role_assignment(assignment.tenant_id, assignment.principal_id, scope_name, assignment.resource_id)? }
+    }
+    fn upsert_permission_assignment(assignment: dv.service_http.Assignment, permission: str) fails { dv.service_core.ServiceError } {
+        let scope_name = scope_text(assignment.scope)
+        provide { sql.pg.Pooled(pool) } {
+            dv.store_platform.upsert_permission_assignment(assignment.tenant_id, assignment.principal_id, scope_name, assignment.resource_id, permission)?
+        }
+    }
+    fn delete_permission_assignment(assignment: dv.service_http.Assignment, permission: str) fails { dv.service_core.ServiceError } {
+        let scope_name = scope_text(assignment.scope)
+        provide { sql.pg.Pooled(pool) } {
+            dv.store_platform.delete_permission_assignment(assignment.tenant_id, assignment.principal_id, scope_name, assignment.resource_id, permission)?
+        }
+    }
+}

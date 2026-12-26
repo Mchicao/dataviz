@@ -1,0 +1,119 @@
+namespace dv.render_plan
+
+priv const MAX_LOOKUP_DEPTH: u64 = 4
+priv const MAX_PATH_STEPS: u64 = 20000
+
+priv struct FilterStep {
+    table: str
+    one_row: bool
+}
+
+@derive(Copy)
+priv struct FoundTable {
+    paths: u64
+    one_row: bool
+}
+
+priv struct FilterPaths {
+    steps: std.BTreeMap<str, Vec<FilterStep>>
+    links: std.BTreeMap<(str, str), u64>
+    trail: Vec<str>
+    found: std.BTreeMap<str, FoundTable>
+    budget: u64
+}
+
+priv fn table_pair(left: str, right: str) -> (str, str) {
+    if left < right { (left.clone(), right.clone()) } else { (right.clone(), left.clone()) }
+}
+
+priv fn add_step(mut steps: std.BTreeMap<str, Vec<FilterStep>>, source: str, step: FilterStep) {
+    let known = steps.remove(source) ?? []
+    known.push(step.clone())
+    steps.insert(source.clone(), move known)
+}
+
+priv fn FilterPaths.follow(mut paths: FilterPaths, table: str, one_row: bool) -> bool {
+    for step in paths.steps.get_cloned(table) ?? [] {
+        if paths.budget == 0 { return false }
+        paths.budget -= 1
+        if paths.trail.contains(step.table) { continue }
+        let single = one_row && step.one_row && paths.trail.len() <= MAX_LOOKUP_DEPTH
+            && paths.links.get_cloned(table_pair(table, step.table)) == .Some(1)
+        let known = paths.found.get_cloned(step.table) ?? FoundTable { paths: 0, one_row: single }
+        paths.found.insert(step.table.clone(), FoundTable { paths: known.paths + 1, one_row: known.one_row && single })
+        paths.trail.push(step.table.clone())
+        if !paths.follow(step.table, single) { return false }
+        let _ = try paths.trail.pop()
+    }
+    true
+}
+
+pub fn related_lookups(lookups: std.json.Value, active_relationships: Vec<Relationship>) -> Option<std.json.Value> {
+    let steps = std.BTreeMap.new<str, Vec<FilterStep>>()
+    let links = std.BTreeMap.new<(str, str), u64>()
+    for link in active_relationships {
+        let ends = table_pair(link.from_entity, link.to_entity)
+        links.insert(ends.clone(), (links.get_cloned(ends) ?? 0) + 1)
+        let to_one = link.cardinality == "many_to_one" || link.cardinality == "one_to_one"
+        add_step(mut steps, link.from_entity, FilterStep { table: link.to_entity.clone(), one_row: to_one })
+        if link.cross_filter != "single" || link.cardinality != "many_to_one" {
+            let from_one = link.cardinality == "one_to_one" || link.cardinality == "one_to_many"
+            add_step(mut steps, link.to_entity, FilterStep { table: link.from_entity.clone(), one_row: from_one })
+        }
+    }
+    let related = members()
+    let any = false
+    for table in steps.keys_cloned() {
+        let paths = FilterPaths {
+            steps: steps.clone(), links: links.clone(), trail: [table.clone()], found: std.BTreeMap.new<str, FoundTable>(), budget: MAX_PATH_STEPS,
+        }
+        if !paths.follow(table, true) { continue }
+        let added: Vec<std.json.Value> = []
+        for (name, found) in paths.found.entries_cloned() {
+            if found.paths == 1 && found.one_row && !looks_up(lookups, table, name) { added.push(text_json(name)) }
+        }
+        if added.is_empty() { continue }
+        any = true
+        put(mut related, table, list_json(move added))
+    }
+    if any { .Some(finish(move related)) } else { .None }
+}
+
+pub fn related_source(sources: std.BTreeMap<str, ()>, read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, lookups: std.json.Value, related: std.json.Value) -> Option<str> {
+    let measured = [name.clone() for name in read.keys_cloned() if !groups.contains(name)]
+    let found: Vec<str> = []
+    for fact in sources.keys_cloned() {
+        if !measured.is_empty() && !measured.contains(fact) { continue }
+        let covers = true
+        for other in sources.keys_cloned() {
+            if other != fact && !looks_up(lookups, fact, other) && !looks_up(related, fact, other) { covers = false }
+        }
+        if covers { found.push(fact.clone()) }
+    }
+    if found.len() == 1 { return .Some(found[0].clone()) }
+    let shown = [fact.clone() for fact in found if groups.contains(fact)]
+    if shown.len() == 1 { .Some(shown[0].clone()) } else { .None }
+}
+
+pub fn constant_source(owner: str, tables: Vec<str>, filter_reach: std.json.Value) -> Option<str> {
+    let first: Option<str> = .None
+    for table in tables {
+        let .Some(reach) = filter_reach.get_view(table) else { continue }
+        if !reach.is_array() || reach.len() != 0 { continue }
+        if table == owner { return .Some(table.clone()) }
+        if first.is_none() { first = .Some(table.clone()) }
+    }
+    first
+}
+
+pub fn reads_rows_only(filters: Vec<std.json.Value>) -> bool {
+    for filter in filters {
+        match text(member_copy(filter, "expression"), "kind") {
+            "agg" | "measure_ref" | "modify" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+pub fn constant_value(value: std.json.Value) -> std.json.Value { expression_node("modify", "all_selected", "", [value.clone()]) }

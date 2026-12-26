@@ -1,0 +1,277 @@
+namespace dv.visual_rubric
+
+priv const WORK_BUDGET: u64 = 20000000
+priv const DEADLINE_NS: u64 = 8000000000
+priv const HIGH_MARK_COUNT: u64 = 5000
+
+priv struct Work {
+    remaining: u64
+    deadline: u64
+    ticks: u64
+}
+
+priv struct Score {
+    dimension: str
+    status: str
+    score: Option<f64>
+    cause: Option<str>
+    observations: std.json.Value
+}
+
+priv fn new_work() -> Work {
+    Work { remaining: WORK_BUDGET, deadline: std.perf.now_ns() + DEADLINE_NS, ticks: 0 }
+}
+
+priv fn tick(mut work: Work) fails { dv.visual_similarity.Rejected } {
+    if work.remaining == 0 { fail rejected("work_budget") }
+    work.remaining -= 1
+    work.ticks += 1
+    if work.ticks % 256 == 0 && std.perf.now_ns() > work.deadline { fail rejected("deadline") }
+}
+
+priv fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn count(number: u64) -> std.json.Value { std.json.Value.from_u64(number) }
+
+priv fn strings(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(string(item)) }
+    .List { items: out }
+}
+
+priv fn rounded(value: f64, digits: u8) -> std.json.Value fails { dv.visual_similarity.Rejected } {
+    std.json.Value.from_f64(py_round(value, digits)?)
+}
+
+priv fn optional_float(value: Option<f64>) -> std.json.Value {
+    match value {
+        .Some(number) => std.json.Value.from_f64(number),
+        .None => .Null,
+    }
+}
+
+priv fn unscored_with(dimension: str, status: str, cause: str, move observations: std.json.Value) -> Score {
+    Score { dimension: dimension.clone(), status: status.clone(), score: .None, cause: .Some(cause.clone()), observations }
+}
+
+priv fn unscored(dimension: str, status: str, cause: str) -> Score {
+    unscored_with(dimension, status, cause, std.json.object().finish())
+}
+
+priv fn scored(dimension: str, score: f64, move observations: std.json.Value) -> Score fails { dv.visual_similarity.Rejected } {
+    Score {
+        dimension: dimension.clone(),
+        status: "scored",
+        score: .Some(py_round(score, 2)?),
+        cause: .None,
+        observations,
+    }
+}
+
+priv fn score_json(score: Score) -> std.json.Value {
+    let out = std.json.object()
+    out.push("dimension", string(score.dimension))
+    out.push("status", string(score.status))
+    out.push("score", optional_float(score.score))
+    out.push("cause", match score.cause {
+        .Some(cause) => string(cause),
+        .None => std.json.Value.Null,
+    })
+    out.push("observations", score.observations)
+    out.finish()
+}
+
+priv fn item(items: std.json.Value, index: u64, reason: str) -> view std.json.Value from items fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = items.at_view(index) else { fail rejected(reason) }
+    if !value.is_object() { fail rejected(reason) }
+    value
+}
+
+priv fn visual_at(visuals: std.json.Value, index: u64) -> view std.json.Value from visuals fails { dv.visual_similarity.Rejected } {
+    item(visuals, index, "invalid_visual")?
+}
+
+priv fn visual_name(visual: std.json.Value) -> str fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = visual.get_view("name") else { return "" }
+    let .Some(name) = value.as_str() else { fail rejected("invalid_visual_name") }
+    name
+}
+
+priv fn marks_count(results: std.json.Value, name: str) -> u64 {
+    let .Some(columns) = results.get_view(name) else { return 0 }
+    match columns {
+        .Object { values, .. } => {
+            let best: u64 = 0
+            for i in 0..values.len() {
+                if values.get(i).is_array() { best = std.num.max(best, values.get(i).len()) }
+            }
+            best
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => 0,
+    }
+}
+
+priv fn not_exempt(visuals: std.json.Value, mut work: Work) -> Vec<u64> fails { dv.visual_similarity.Rejected } {
+    let out: Vec<u64> = []
+    for i in 0..visuals.len() {
+        tick(mut work)?
+        let kind = field_text(visual_at(visuals, i)?, "kind")?
+        if kind != "slicer" && kind != "text_box" { out.push(i) }
+    }
+    out
+}
+
+priv fn score_layout(visuals: std.json.Value, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    if visuals.len() == 0 {
+        return unscored("layout", "not_evaluable", "payload sin visuales: no hay geometría que evaluar")
+    }
+    let valid: Vec<Rect> = []
+    for i in 0..visuals.len() {
+        tick(mut work)?
+        if rect_of(visual_at(visuals, i)?)? is .Some(rect) { valid.push(rect) }
+    }
+    let valid_ratio = valid.len().to_f64() / visuals.len().to_f64()
+    let observations = std.json.object()
+    if valid.is_empty() {
+        observations.push("valid_geometry_ratio", std.json.Value.from_f64(0.0))
+        let cause = "ningún visual declara geometría válida (x, y, width, height positivos)"
+        return unscored_with("layout", "not_evaluable", cause, observations.finish())
+    }
+    let total_area: f64 = 0.0
+    for rect in valid { total_area += rect.w * rect.h }
+    let overlap_area: f64 = 0.0
+    for i in 0..valid.len() {
+        for j in i + 1..valid.len() {
+            tick(mut work)?
+            overlap_area += intersection(valid[i], valid[j])
+        }
+    }
+    let overlap_index = if total_area > 0.0 { std.f64.min(overlap_area / total_area, 1.0) } else { 0.0 }
+    observations.push("valid_geometry_ratio", rounded(valid_ratio, 4)?)
+    observations.push("overlap_index", rounded(overlap_index, 4)?)
+    observations.push("visuals_total", count(visuals.len()))
+    scored("layout", 100.0 * valid_ratio * (1.0 - overlap_index), observations.finish())?
+}
+
+priv fn score_density(visuals: std.json.Value, results: Option<view std.json.Value>, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    let .Some(marks) = results else {
+        return unscored("densidad", "not_evaluable", "payload sin results.visuals: no hay conteo de marcas disponible")
+    }
+    let bearing = not_exempt(visuals, mut work)?
+    if bearing.is_empty() {
+        return unscored("densidad", "not_evaluable", "sin visuales portadores de marcas (sólo slicers/text_box): densidad no aplicable")
+    }
+    let by_visual = std.BTreeMap.new<str, u64>()
+    for index in bearing {
+        tick(mut work)?
+        let name = visual_name(visual_at(visuals, index)?)?
+        let found = marks_count(marks, name)
+        by_visual.insert(move name, found)
+    }
+    let empty: Vec<str> = []
+    let dense = std.json.object()
+    let pairs = std.json.object()
+    let largest: u64 = 0
+    for entry in by_visual.entries_cloned() {
+        if entry.1 == 0 { empty.push(entry.0.clone()) }
+        if entry.1 > HIGH_MARK_COUNT { dense.push(entry.0, count(entry.1)) }
+        largest = std.num.max(largest, entry.1)
+        pairs.push(entry.0, count(entry.1))
+    }
+    let score = 100.0 * (1.0 - empty.len().to_f64() / bearing.len().to_f64())
+    let observations = std.json.object()
+    observations.push("mark_bearing_visuals", count(bearing.len()))
+    observations.push("empty_mark_visuals", count(empty.len()))
+    observations.push("empty_visual_names", strings(empty))
+    observations.push("marks_por_visual", pairs.finish())
+    observations.push("max_marks", count(largest))
+    observations.push("high_density_visuals", dense.finish())
+    observations.push("high_density_threshold", count(HIGH_MARK_COUNT))
+    scored("densidad", score, observations.finish())?
+}
+
+priv fn score_titles(visuals: std.json.Value, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    let required = not_exempt(visuals, mut work)?
+    if required.is_empty() {
+        return unscored("titulos", "not_evaluable", "sin visuales que exijan título (sólo slicers/text_box)")
+    }
+    let untitled: Vec<str> = []
+    for index in required {
+        tick(mut work)?
+        let visual = visual_at(visuals, index)?
+        if field_text(visual, "title")?.is_empty() { untitled.push(visual_name(visual)?) }
+    }
+    let score = 100.0 * (1.0 - untitled.len().to_f64() / required.len().to_f64())
+    untitled.sort()
+    let observations = std.json.object()
+    observations.push("required_visuals", count(required.len()))
+    observations.push("untitled_visuals", strings(untitled))
+    scored("titulos", score, observations.finish())?
+}
+
+priv fn has_role(visual: std.json.Value, key: str) -> bool {
+    let .Some(roles) = visual.get_view("data_roles") else { return false }
+    let .Some(value) = roles.get_view(key) else { return false }
+    truthy(value)
+}
+
+priv fn score_color(visuals: std.json.Value, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    let required = not_exempt(visuals, mut work)?
+    if required.is_empty() {
+        return unscored("color", "not_evaluable", "sin visuales que porten color (sólo slicers/text_box)")
+    }
+    let with_role: u64 = 0
+    for index in required {
+        tick(mut work)?
+        let visual = visual_at(visuals, index)?
+        if has_role(visual, "color") || has_role(visual, "series") { with_role += 1 }
+    }
+    let observations = std.json.object()
+    observations.push("color_role_coverage", rounded(with_role.to_f64() / required.len().to_f64(), 4)?)
+    observations.push("visuals_with_color_role", count(with_role))
+    observations.push("required_visuals", count(required.len()))
+    let cause = "la paleta efectiva requiere captura renderizada contra el oráculo (operador Luna); desde metadatos sólo es computable la cobertura de roles color/series, que no mide calidad cromática"
+    unscored_with("color", "requires_manual_review", cause, observations.finish())
+}
+
+priv fn push_interaction_counts(mut out: std.json.ObjectBuilder, declared: u64, slicers: u64, unresolved: u64) {
+    out.push("declared_interactions", count(declared))
+    out.push("slicers", count(slicers))
+    out.push("unresolved_interactions", count(unresolved))
+}
+
+priv fn score_interaction(visuals: std.json.Value, declared: std.json.Value, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    let names = std.BTreeMap.new<str, ()>()
+    let slicers: u64 = 0
+    for i in 0..visuals.len() {
+        tick(mut work)?
+        let visual = visual_at(visuals, i)?
+        names.insert(field_text(visual, "name")?, ())
+        if field_text(visual, "kind")? == "slicer" { slicers += 1 }
+    }
+    let total = declared.len()
+    if total == 0 && slicers == 0 {
+        return unscored("interaccion", "not_evaluable", "payload sin interacciones ni slicers declarados: no distinguible entre ausencia legítima y pérdida")
+    }
+    let observations = std.json.object()
+    if total == 0 {
+        push_interaction_counts(mut observations, 0, slicers, 0)
+        return scored("interaccion", 100.0, observations.finish())?
+    }
+    let unresolved: Vec<str> = []
+    for i in 0..total {
+        tick(mut work)?
+        let interaction = item(declared, i, "invalid_interaction")?
+        let source = field_text(interaction, "source")?
+        let target = field_text(interaction, "target")?
+        if !names.contains(source) || !names.contains(target) {
+            let name = field_text(interaction, "name")?
+            unresolved.push(if name.is_empty() { "index_$i" } else { name })
+        }
+    }
+    let score = 100.0 * (1.0 - unresolved.len().to_f64() / total.to_f64())
+    unresolved.sort()
+    push_interaction_counts(mut observations, total, slicers, unresolved.len())
+    observations.push("unresolved_names", strings(unresolved))
+    scored("interaccion", score, observations.finish())?
+}

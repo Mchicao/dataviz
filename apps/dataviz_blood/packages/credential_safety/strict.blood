@@ -1,0 +1,78 @@
+namespace dv.credential_safety
+
+priv const MAX_NESTING: u64 = 127
+
+priv fn finite_tree(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch { std.Malformed { .. } => return false }
+            std.f64.is_finite(parsed)
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !finite_tree(items.get(i)) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if !finite_tree(values.get(i)) { return false }
+            }
+            true
+        }
+        .Null | .Bool { .. } | .Str { .. } => true,
+    }
+}
+
+priv fn keep_last(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(keep_last(items.get(i))) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let last = std.BTreeMap.new<str, u64>()
+            let order: Vec<str> = []
+            for i in 0..keys.len() {
+                if !last.contains(keys.get(i)) { order.push(keys.get(i).clone()) }
+                last.insert(keys.get(i).clone(), i)
+            }
+            let out = std.json.object()
+            for key in order { out.push(key, keep_last(values.get(last.get_cloned(key) ?? 0))) }
+            out.finish()
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn escaped_unit(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos + 6 > bytes.len() || bytes[pos] != '\\' || bytes[pos + 1] != 'u' { return .None }
+    let digits = std.bytes.to_str(bytes[pos + 2..pos + 6]) catch { std.Malformed { .. } => return .None }
+    try std.num.parse_u64_radix(digits, 16)
+}
+
+priv fn has_lone_surrogate(bytes: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if escaped_unit(bytes, pos) is .Some(unit) {
+            if unit >= 0xdc00 && unit < 0xe000 { return true }
+            if unit >= 0xd800 && unit < 0xdc00 {
+                let low = escaped_unit(bytes, pos + 6) ?? 0
+                if low < 0xdc00 || low >= 0xe000 { return true }
+                pos += 6
+            }
+            pos += 6
+        } else {
+            pos += if bytes[pos] == '\\' { 2 } else { 1 }
+        }
+    }
+    false
+}
+
+priv fn parse_request(bytes: [u8]) -> Option<std.json.Value> {
+    std.bytes.validate_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let value = std.json.decode_value_bytes(bytes, MAX_NESTING) catch { std.json.Bad { .. } => return .None }
+    if has_lone_surrogate(bytes) || !finite_tree(value) { return .None }
+    .Some(keep_last(value))
+}

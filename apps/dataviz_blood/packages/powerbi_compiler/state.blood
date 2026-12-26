@@ -1,0 +1,147 @@
+namespace dv.powerbi_compiler
+
+priv struct State {
+    notes: Vec<str>
+    blocked: std.BTreeMap<str, str>
+    preserved: Vec<std.json.Value>
+    work: Work
+}
+
+priv struct Index {
+    tokens: Tokens
+    metric_names: std.BTreeMap<str, ()>
+    measures: std.BTreeMap<str, str>
+    field_names: std.BTreeMap<str, ()>
+    metric_formats: std.BTreeMap<str, str>
+    sort_columns: std.BTreeMap<str, str>
+    sortable: std.BTreeMap<str, ()>
+    field_expressions: std.BTreeMap<(str, str), Option<u64>>
+}
+
+priv fn note(mut state: State, message: str) { state.notes.push(message.clone()) }
+
+priv fn block(mut state: State, visual: str, reason: str) { state.blocked.insert(visual.clone(), reason.clone()) }
+
+priv fn index_column(request: Request, mut index: Index, table: str, column: Node, mut work: Work) fails { Fail } {
+    let .Some(token) = field_token(index.tokens, table, column.name, true) else { return }
+    if column.sort_by is .Some(sort_by) {
+        if field_token(index.tokens, table, sort_by, true) is .Some(target) {
+            index.sort_columns.insert("field:$token", target.clone())
+            if index.field_expressions.get_cloned((table.clone(), sort_by.clone())) is .Some(expr) {
+                if expr.is_none() || executable(request, expr, mut work)? { index.sortable.insert("field:$token", ()) }
+            }
+        }
+    }
+    if column.format is .Some(format) { index.metric_formats.insert("field:$token", named_format(format)) }
+}
+
+priv fn named_format(format: str) -> str { if std.text.ascii_lower_str(format.trim()) == "whole number" { "0" } else { format.clone() } }
+
+priv fn build_index(request: Request, mut work: Work) -> Index fails { Fail } {
+    let index = Index {
+        tokens: build_tokens(request),
+        metric_names: std.BTreeMap.new<str, ()>(),
+        measures: std.BTreeMap.new<str, str>(),
+        field_names: std.BTreeMap.new<str, ()>(),
+        metric_formats: std.BTreeMap.new<str, str>(),
+        sort_columns: std.BTreeMap.new<str, str>(),
+        sortable: std.BTreeMap.new<str, ()>(),
+        field_expressions: std.BTreeMap.new<(str, str), Option<u64>>(),
+    }
+    for metric in request.model.metrics {
+        index.metric_names.insert(metric.name.clone(), ())
+        index.metric_formats.insert("measure:${metric.name}", named_format(metric.format_string))
+    }
+    for entity in request.model.entities {
+        for field in entity.fields {
+            index.field_names.insert(field.name.clone(), ())
+            index.field_expressions.insert((entity.name.clone(), field.name.clone()), field.expr)
+        }
+    }
+    for table in request.nodes {
+        tick(mut work)?
+        if table.tag != "table" { continue }
+        for kid in table.kids {
+            let tag = request.nodes[kid].tag.clone()
+            let name = request.nodes[kid].name.clone()
+            if tag == "measure" && index.metric_names.contains(name) {
+                index.measures.insert(name.clone(), if index.measures.contains(name) { "" } else { table.name.clone() })
+            }
+            if tag == "column" || tag == "calculated_column" { index_column(request, mut index, table.name, request.nodes[kid], mut work)? }
+        }
+    }
+    for metric in request.model.metrics {
+        if !index.measures.contains(metric.name) { index.measures.insert(metric.name.clone(), metric.entity.clone()) }
+    }
+    index
+}
+
+priv fn children_of(request: Request, index: u64, kind: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for kid in request.nodes[index].kids { if request.nodes[kid].kind == kind { out.push(kid) } }
+    out
+}
+
+priv fn sortable_measure(request: Request, root: str, mut work: Work) -> bool fails { Fail } {
+    let pending: Vec<str> = [root.clone()]
+    let seen = std.BTreeMap.new<str, ()>()
+    while (try pending.pop()).ok() is .Some(name) {
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), ())
+        let found: Option<u64> = .None
+        for metric in request.model.metrics { if metric.name == name && found.is_none() { found = .Some(metric.expr) } }
+        if !executable(request, found, mut work)? { return false }
+        let nodes: Vec<u64> = [found ?? 0]
+        while (try nodes.pop()).ok() is .Some(index) {
+            let node = request.model.arena[index].clone()
+            if node.kind == "measure_ref" { pending.push(node.name) }
+            for kid in node.kids { nodes.push(kid) }
+        }
+    }
+    true
+}
+
+priv fn without_unconverted_tooltips(request: Request, roles: Vec<RoleRef>, keys: Vec<SortKey>, visual: str, mut state: State) -> Vec<RoleRef> fails { Fail } {
+    let kept: Vec<RoleRef> = []
+    for entry in roles {
+        if role_base(entry.role) == "tooltip" && entry.reference.starts_with("measure:") && key_on(keys, entry.reference).is_none() {
+            let measure = after_colon(entry.reference)
+            if !sortable_measure(request, measure, mut state.work)? {
+                note(mut state, "$visual: the tooltip measure $measure cannot be converted and is left out")
+                continue
+            }
+        }
+        kept.push(entry.clone())
+    }
+    kept
+}
+
+priv fn note_unsorted_trend(mut state: State, visual: str) {
+    note(mut state, "$visual: the trend is sorted by a measure that cannot be converted; the latest period is shown")
+}
+
+priv fn trend_sorts(request: Request, order: std.json.Value, visual: str, mut state: State) -> std.json.Value fails { Fail } {
+    if !order.is_array() { return order.clone() }
+    let kept: Vec<std.json.Value> = []
+    for item in items_of(order) {
+        if text_at(item, ["measure"]) is .Some(measure) {
+            if !sortable_measure(request, measure, mut state.work)? {
+                note_unsorted_trend(mut state, visual)
+                continue
+            }
+        }
+        kept.push(item.clone())
+    }
+    list_json(kept)
+}
+
+priv fn executable(request: Request, expr: Option<u64>, mut work: Work) -> bool fails { Fail } {
+    let .Some(root) = expr else { return false }
+    let pending: Vec<u64> = [root]
+    while (try pending.pop()).ok() is .Some(index) {
+        tick(mut work)?
+        if request.model.arena[index].kind == "opaque" { return false }
+        for kid in request.model.arena[index].kids { pending.push(kid) }
+    }
+    true
+}

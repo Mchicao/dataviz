@@ -1,0 +1,152 @@
+namespace dv.service_insight
+
+priv const NAMESPACE_URL: [u8; 16] = [0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8]
+
+pub fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn text_sha256(text: str) -> str { sha256_hex(std.bytes.of_str(text)) }
+
+pub fn stable_uuid(parts: Vec<str>) -> str {
+    let source = std.bytes.Bytes.new()
+    source.push_bytes(NAMESPACE_URL)
+    source.push_str(joined(parts, "\u{1f}"))
+    let digest = std.crypto.sha1(source.view_of())
+    let bytes = std.slice.to_vec(digest[..16])
+    bytes[6] = (bytes[6] & 0x0f) | 0x50
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    let hex = std.enc.hex_str(bytes)
+    "${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..]}"
+}
+
+priv fn is_lower_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+
+pub fn is_sha256_hex(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64u64 {
+        if !is_lower_hex(value.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_uuid_lower(value: str) -> bool {
+    if value.len() != 36 { return false }
+    for i in 0..36u64 {
+        let b = value.byte(i)
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { is_lower_hex(b) }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn non_finite() -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request("Non-finite JSON number.") }
+
+priv fn finite_number(text: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    if parsed is .Some(value) && std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn hex_digit(value: u32) -> str { "0123456789abcdef"[value.to_u64()..value.to_u64() + 1].clone() }
+
+priv fn push_json_string(mut out: str, text: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x20 && b != '"' && b != '\\' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        match b {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            0x08 => out.push("\\b"),
+            0x0c => out.push("\\f"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            _ => {
+                out.push("\\u00")
+                out.push(hex_digit((b / 16).to_u32()))
+                out.push(hex_digit((b % 16).to_u32()))
+            }
+        }
+    }
+    out.push(text[from..])
+    out.push("\"")
+}
+
+priv fn push_canonical(mut out: str, value: std.json.Value) fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) {
+                out.push(dv.pycompat.float_repr(finite_number(number.text) ?? fail non_finite()))
+            } else {
+                out.push(number.text)
+            }
+        }
+        .Str { value: content } => push_json_string(mut out, content),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                push_canonical(mut out, items.get(i))?
+            }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            let order = std.BTreeMap.new<str, u64>()
+            for i in 0..keys.len() { order.insert(keys.get(i).clone(), i) }
+            out.push("{")
+            let first = true
+            for (key, index) in order.entries_cloned() {
+                if !first { out.push(",") }
+                first = false
+                push_json_string(mut out, key)
+                out.push(":")
+                push_canonical(mut out, values.get(index))?
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn canonical_json(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let out = ""
+    push_canonical(mut out, value)?
+    out
+}
+
+pub fn canonical_sha256(value: std.json.Value) -> str fails { dv.service_core.ServiceError } { text_sha256(canonical_json(value)?) }
+
+pub fn analysis_checksum(value: std.json.Value) -> str fails { dv.service_core.ServiceError } { canonical_sha256(value)? }
+
+priv fn same_number(a: str, b: str) -> bool {
+    if !dv.pycompat.is_float_text(a) || !dv.pycompat.is_float_text(b) { return a == b }
+    finite_number(a) is .Some(x) && finite_number(b) is .Some(y) && x == y
+}
+
+priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && same_number(x.text, y.text),
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !json_equal(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !json_equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}

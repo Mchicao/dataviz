@@ -1,0 +1,319 @@
+namespace dv.data_prep
+
+@derive(Copy, Eq)
+pub enum PhysicalType {
+    String
+    Int64
+    Decimal
+    Date
+    Boolean
+}
+
+@derive(Copy, Eq)
+pub enum FilterOperator {
+    Eq
+    Ne
+    Contains
+    Gt
+    Gte
+    Lt
+    Lte
+    IsNull
+    NotNull
+}
+
+@derive(Copy, Eq)
+pub enum ArithmeticOperator {
+    Add
+    Subtract
+    Multiply
+    Divide
+}
+
+pub struct TypeChange {
+    column: str
+    physical: PhysicalType
+    nullable: Option<bool>
+    precision: Option<u8>
+    scale: Option<u8>
+}
+
+pub struct JoinStep {
+    alias: str
+    left_on: str
+    right_on: str
+    keep_left: bool
+}
+
+pub enum Step {
+    Rename { column: str, to: str }
+    Remove { columns: Vec<str> }
+    Select { columns: Vec<str> }
+    Deduplicate { columns: Vec<str> }
+    Filter { column: str, operator: FilterOperator, value: Option<str> }
+    Replace { column: str, from: str, to: str }
+    Split { column: str, delimiter: str, into: Vec<str> }
+    Combine { columns: Vec<str>, delimiter: str, to: str }
+    ChangeType { change: TypeChange }
+    Trim { column: str }
+    Skip { count: u64 }
+    Append { alias: str }
+    Join { join: JoinStep }
+    Unpivot { columns: Vec<str>, attribute: str, value: str }
+    Pivot { column: str, values_from: str }
+    Calculate { left: str, right: str, operator: ArithmeticOperator, to: str }
+    Sort { column: str, descending: Option<bool> }
+}
+
+priv struct Fields {
+    names: Vec<str>
+    keys: Vec<str>
+    values: Vec<std.json.Value>
+}
+
+pub fn type_name(physical: PhysicalType) -> str {
+    match physical {
+        .String => "string",
+        .Int64 => "int64",
+        .Decimal => "decimal",
+        .Date => "date",
+        .Boolean => "boolean",
+    }
+}
+
+priv fn position(names: [str], key: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn step_fields(op: str) -> Vec<str> fails { Fault } {
+    match op {
+        "rename" => ["column", "to"],
+        "remove" | "select" | "deduplicate" => ["columns"],
+        "filter" => ["column", "operator", "value"],
+        "replace" => ["column", "from", "to"],
+        "split" => ["column", "delimiter", "into"],
+        "combine" => ["columns", "delimiter", "to"],
+        "change_type" => ["column", "physical_type", "nullable", "precision", "scale"],
+        "trim" => ["column"],
+        "skip" => ["count"],
+        "append" => ["table"],
+        "join" => ["table", "left_on", "right_on", "how"],
+        "unpivot" => ["columns", "attribute", "value"],
+        "pivot" => ["column", "values_from"],
+        "calculate" => ["left", "right", "operator", "to"],
+        "sort" => ["column", "descending"],
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn optional(fields: Fields, key: str) -> Option<std.json.Value> {
+    let .Some(index) = position(fields.keys, key) else { return .None }
+    let found = fields.values[index].clone()
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn required(fields: Fields, key: str) -> std.json.Value fails { Fault } {
+    let .Some(found) = optional(fields, key) else { fail Fault.Data }
+    found
+}
+
+priv fn text(fields: Fields, key: str) -> str fails { Fault } {
+    let .Some(found) = required(fields, key)?.as_str() else { fail Fault.Data }
+    found
+}
+
+priv fn texts(fields: Fields, key: str) -> Vec<str> fails { Fault } {
+    let found = required(fields, key)?
+    if !found.is_array() { fail Fault.Data }
+    let out: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(item) = found.at_view(i) else { fail Fault.Data }
+        let .Some(content) = item.as_str() else { fail Fault.Data }
+        out.push(content)
+    }
+    out
+}
+
+priv fn optional_flag(fields: Fields, key: str) -> Option<bool> fails { Fault } {
+    let .Some(found) = optional(fields, key) else { return .None }
+    let flag = found.as_bool()
+    if flag.is_none() { fail Fault.Data }
+    flag
+}
+
+priv fn whole(value: std.json.Value) -> u64 fails { Fault } {
+    let .Number { value: number } = value else { fail Fault.Data }
+    std.num.parse_u64(number.text) catch { _ => fail Fault.Data }
+}
+
+priv fn optional_u8(fields: Fields, key: str) -> Option<u8> fails { Fault } {
+    let .Some(found) = optional(fields, key) else { return .None }
+    let count = whole(found)?
+    if count > 255 { fail Fault.Data }
+    .Some(count.to_u8())
+}
+
+priv fn variant(fields: Fields, key: str) -> str fails { Fault } {
+    let found = required(fields, key)?
+    if found.as_str() is .Some(name) { return name }
+    let .Object { keys, values } = found else { fail Fault.Data }
+    if keys.len() != 1 { fail Fault.Data }
+    let empty = match values.get(0) {
+        .Null => true,
+        .Object { keys: inner, .. } => inner.len() == 0,
+        .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false,
+    }
+    if !empty { fail Fault.Data }
+    keys.get(0).clone()
+}
+
+priv fn physical_type(name: str) -> PhysicalType fails { Fault } {
+    match name {
+        "string" => .String,
+        "int64" => .Int64,
+        "decimal" => .Decimal,
+        "date" => .Date,
+        "boolean" => .Boolean,
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn filter_operator(name: str) -> FilterOperator fails { Fault } {
+    match name {
+        "eq" => .Eq,
+        "ne" => .Ne,
+        "contains" => .Contains,
+        "gt" => .Gt,
+        "gte" => .Gte,
+        "lt" => .Lt,
+        "lte" => .Lte,
+        "is_null" => .IsNull,
+        "not_null" => .NotNull,
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn arithmetic_operator(name: str) -> ArithmeticOperator fails { Fault } {
+    match name {
+        "add" => .Add,
+        "subtract" => .Subtract,
+        "multiply" => .Multiply,
+        "divide" => .Divide,
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn keeps_left(name: str) -> bool fails { Fault } {
+    match name {
+        "inner" => false,
+        "left" => true,
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn optional_text(fields: Fields, key: str) -> Option<str> fails { Fault } {
+    if optional(fields, key).is_none() { return .None }
+    .Some(text(fields, key)?)
+}
+
+priv fn build_step(op: str, fields: Fields) -> Step fails { Fault } {
+    match op {
+        "rename" => .Rename { column: text(fields, "column")?, to: text(fields, "to")? },
+        "remove" => .Remove { columns: texts(fields, "columns")? },
+        "select" => .Select { columns: texts(fields, "columns")? },
+        "deduplicate" => .Deduplicate { columns: texts(fields, "columns")? },
+        "filter" => .Filter {
+            column: text(fields, "column")?,
+            operator: filter_operator(variant(fields, "operator")?)?,
+            value: optional_text(fields, "value")?,
+        },
+        "replace" => .Replace {
+            column: text(fields, "column")?, from: text(fields, "from")?, to: text(fields, "to")?,
+        },
+        "split" => .Split {
+            column: text(fields, "column")?, delimiter: text(fields, "delimiter")?, into: texts(fields, "into")?,
+        },
+        "combine" => .Combine {
+            columns: texts(fields, "columns")?, delimiter: text(fields, "delimiter")?, to: text(fields, "to")?,
+        },
+        "change_type" => .ChangeType { change: TypeChange {
+            column: text(fields, "column")?,
+            physical: physical_type(variant(fields, "physical_type")?)?,
+            nullable: optional_flag(fields, "nullable")?,
+            precision: optional_u8(fields, "precision")?,
+            scale: optional_u8(fields, "scale")?,
+        } },
+        "trim" => .Trim { column: text(fields, "column")? },
+        "skip" => .Skip { count: whole(required(fields, "count")?)? },
+        "append" => .Append { alias: text(fields, "table")? },
+        "join" => .Join { join: JoinStep {
+            alias: text(fields, "table")?,
+            left_on: text(fields, "left_on")?,
+            right_on: text(fields, "right_on")?,
+            keep_left: keeps_left(variant(fields, "how")?)?,
+        } },
+        "unpivot" => .Unpivot {
+            columns: texts(fields, "columns")?, attribute: text(fields, "attribute")?, value: text(fields, "value")?,
+        },
+        "pivot" => .Pivot { column: text(fields, "column")?, values_from: text(fields, "values_from")? },
+        "calculate" => .Calculate {
+            left: text(fields, "left")?,
+            right: text(fields, "right")?,
+            operator: arithmetic_operator(variant(fields, "operator")?)?,
+            to: text(fields, "to")?,
+        },
+        "sort" => .Sort { column: text(fields, "column")?, descending: optional_flag(fields, "descending")? },
+        _ => fail Fault.Data,
+    }
+}
+
+priv fn read_step_object(mut reader: Reader, input: [u8]) -> Step fails { Fault } {
+    let op: Option<str> = .None
+    let fields = Fields { names: [], keys: [], values: [] }
+    let first = true
+    enter(mut reader)?
+    while next_key(mut reader, input, first)? is .Some(key) {
+        first = false
+        if key == "op" {
+            if op.is_some() { fail Fault.Data }
+            expect(mut reader, input, ':')?
+            let name = expect_string(mut reader, input)?
+            fields.names = step_fields(name)?
+            op = .Some(name)
+        } else {
+            expect(mut reader, input, ':')?
+            fields.keys.push(key)
+            fields.values.push(value(mut reader, input)?)
+        }
+    }
+    let .Some(name) = op else { fail Fault.Data }
+    leave(mut reader, input, '}')?
+    for i in 0..fields.keys.len() {
+        if position(fields.names, fields.keys[i]).is_none() { fail Fault.Data }
+        if position(fields.keys, fields.keys[i]) != .Some(i) { fail Fault.Data }
+    }
+    build_step(name, fields)?
+}
+
+priv fn read_step_list(mut reader: Reader, input: [u8]) -> Step fails { Fault } {
+    enter(mut reader)?
+    if !next_item(mut reader, input, true)? { fail Fault.Data }
+    let name = expect_string(mut reader, input)?
+    let names = step_fields(name)?
+    let fields = Fields { names: names.clone(), keys: names, values: [] }
+    while next_item(mut reader, input, false)? { fields.values.push(value(mut reader, input)?) }
+    leave(mut reader, input, ']')?
+    if fields.values.len() != fields.keys.len() { fail Fault.Data }
+    build_step(name, fields)?
+}
+
+priv fn read_step(mut reader: Reader, input: [u8]) -> Step fails { Fault } {
+    let c = peek(mut reader, input)
+    if c == '{' { return read_step_object(mut reader, input)? }
+    if c == '[' { return read_step_list(mut reader, input)? }
+    let _ = value(mut reader, input)?
+    fail Fault.Data
+}

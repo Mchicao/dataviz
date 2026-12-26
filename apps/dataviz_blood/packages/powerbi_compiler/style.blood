@@ -1,0 +1,53 @@
+namespace dv.powerbi_compiler
+
+priv fn style_literal(raw: std.json.Value, object: str, property: str) -> str {
+    if text_at(raw, ["pbix_style", "$object.$property"]) is .Some(found) { return found.clone() }
+    let entries = items_of(at(raw, ["visual", "objects", object.clone()]))
+    if entries.is_empty() { return "" }
+    text_at(entries[0], ["properties", property.clone(), "expr", "Literal", "Value"]) ?? ""
+}
+
+priv fn slicer_style(native: str, raw: std.json.Value) -> Option<str> {
+    if native == "advancedSlicerVisual" || native.starts_with("ChicletSlicer") { return .Some("buttons") }
+    if native == "listSlicer" { return .Some("list") }
+    if native != "slicer" { return .None }
+    match style_literal(raw, "data", "mode") {
+        "'Dropdown'" => .Some("dropdown"),
+        "'Between'" | "'Before'" | "'After'" => .Some("range"),
+        "'Basic'" => if style_literal(raw, "general", "orientation") == "1D" { .Some("buttons") } else { .Some("list") },
+        _ => .None,
+    }
+}
+
+priv fn axis_limit(raw: std.json.Value, property: str) -> Option<f64> {
+    let source = style_literal(raw, "valueAxis", property)
+    let end = source.len()
+    while end > 0 && (source.byte(end - 1) == 'D' || source.byte(end - 1) == 'L' || source.byte(end - 1) == 'M') { end -= 1 }
+    let number = std.num.parse_f64(source[0..end]) catch { _ => return .None }
+    if std.f64.is_finite(number) { .Some(number) } else { .None }
+}
+
+priv fn second_axis(raw: std.json.Value) -> std.json.Value {
+    let out = members()
+    let shown = style_literal(raw, "valueAxis", "secShow")
+    if shown == "true" || shown == "false" { put(mut out, "show", bool_json(shown == "true")) }
+    if axis_limit(raw, "secStart") is .Some(start) { put(mut out, "start", float_json(start)) }
+    if axis_limit(raw, "secEnd") is .Some(end) { put(mut out, "end", float_json(end)) }
+    finish(move out)
+}
+
+priv fn display_style(native: str, raw: std.json.Value) -> std.json.Value {
+    let out = members()
+    if slicer_style(native, raw) is .Some(style) {
+        let single = style_literal(raw, "selection", "singleSelect") == "true" || style_literal(raw, "selection", "strictSingleSelect") == "true"
+        put_text(mut out, "slicer_style", style)
+        put_text(mut out, "selection_mode", if style == "range" { "range" } else if single { "single" } else { "multi" })
+    }
+    let labels = if native == "scatterChart" { style_literal(raw, "categoryLabels", "show") } else { "" }
+    if labels == "true" || labels == "false" { put(mut out, "show_category_labels", bool_json(labels == "true")) }
+    if native == "lineStackedColumnComboChart" || native == "lineClusteredColumnComboChart" {
+        let axis = second_axis(raw)
+        if axis.len() > 0 { put(mut out, "second_axis", axis) }
+    }
+    finish(move out)
+}

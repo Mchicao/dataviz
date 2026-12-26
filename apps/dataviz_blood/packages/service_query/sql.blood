@@ -1,0 +1,316 @@
+namespace dv.service_query
+
+@derive(Copy, Eq)
+pub enum PhysicalType {
+    Boolean
+    Int64
+    Float64
+    Decimal
+    String
+    Date
+    Timestamp
+}
+
+@derive(Copy, Eq)
+pub enum TimestampUnit {
+    Us
+    Ns
+}
+
+@derive(Eq)
+pub struct PhysicalField {
+    pub name: str
+    pub nullable: bool = true
+    pub physical_type: PhysicalType
+    pub precision: Option<u8> = .None
+    pub scale: Option<u8> = .None
+    pub time_unit: Option<TimestampUnit> = .None
+    pub timezone: Option<str> = .None
+}
+
+priv struct Bindings {
+    items: Vec<dv.duckdb.Param>
+}
+
+priv fn keep_used(mut b: Bindings, statement: str) -> str {
+    let given = b.items.clone()
+    let places = Vec.filled<u64>(given.len(), 0)
+    b.items = []
+    let raw = std.bytes.of_str(statement)
+    let kept = ""
+    let copied: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            continue
+        }
+        if c == 34 || c == 39 { quote = c }
+        if c != 36 { continue }
+        let index: u64 = 0
+        let end = i
+        while end < raw.len() && raw[end] >= 48 && raw[end] <= 57 {
+            index = index.saturating_mul(10).saturating_add((raw[end] - 48).to_u64())
+            end += 1
+        }
+        if index == 0 || index > given.len() { continue }
+        if places[index - 1] == 0 {
+            b.items.push(given[index - 1].clone())
+            places[index - 1] = b.items.len()
+        }
+        kept.push(statement[copied..i])
+        kept.push("${places[index - 1]}")
+        copied = end
+        i = end
+    }
+    kept.push(statement[copied..raw.len()])
+    kept
+}
+
+priv struct Sql {
+    fields: std.BTreeMap<str, PhysicalField>
+    parameters: std.BTreeMap<str, std.json.Value>
+    group_by: Vec<Expression>
+}
+
+priv const TEXT_RANGE: str = r"[^\x00-\x{052F}]"
+priv const SPACES: [u32; 29] = [
+    9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197,
+    8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288,
+]
+
+pub fn PhysicalType.text(kind: PhysicalType) -> str {
+    match kind {
+        .Boolean => "boolean",
+        .Int64 => "int64",
+        .Float64 => "float64",
+        .Decimal => "decimal",
+        .String => "string",
+        .Date => "date",
+        .Timestamp => "timestamp",
+    }
+}
+
+pub fn PhysicalType.parse(text: str) -> Option<PhysicalType> {
+    match text {
+        "boolean" => .Some(.Boolean),
+        "int64" => .Some(.Int64),
+        "float64" => .Some(.Float64),
+        "decimal" => .Some(.Decimal),
+        "string" => .Some(.String),
+        "date" => .Some(.Date),
+        "timestamp" => .Some(.Timestamp),
+        _ => .None,
+    }
+}
+
+pub fn TimestampUnit.text(unit: TimestampUnit) -> str {
+    match unit {
+        .Us => "us",
+        .Ns => "ns",
+    }
+}
+
+priv fn sql_scope(fields: std.BTreeMap<str, PhysicalField>, query: QuerySpec) -> Sql {
+    Sql { fields: fields.clone(), parameters: query.parameters.clone(), group_by: query.group_by.clone() }
+}
+
+priv fn within_cased_range(text: str) -> bool {
+    for c in text.chars() {
+        if c > 1327 { return false }
+    }
+    true
+}
+
+priv fn cased(text: str, operation: str) -> Option<str> {
+    if !within_cased_range(text) { return .None }
+    match operation {
+        "lower" => .Some(dv.pycompat.lower(text)),
+        "upper" => .Some(dv.pycompat.upper(text)),
+        "casefold" => .Some(dv.pycompat.casefold(text)),
+        _ => .None,
+    }
+}
+
+pub fn mapped_text(expr: str, operation: str) -> str fails { dv.service_core.ServiceError } {
+    let function = if operation == "upper" { "upper" } else { "lower" }
+    let excluded = if operation == "lower" { "|Σ" } else { "" }
+    let exceptions: Vec<str> = match operation {
+        "lower" => ["İ"],
+        "upper" => ["ß", "ŉ", "ƛ", "ǰ", "ɤ", "ΐ", "ΰ"],
+        "casefold" => ["µ", "ß", "İ", "ŉ", "ſ", "ǰ", "\u{345}", "ΐ", "ΰ", "ς", "ϐ", "ϑ", "ϕ", "ϖ", "ϰ", "ϱ", "ϵ"],
+        _ => fail unsupported(),
+    }
+    let body = "__snapshot_text"
+    for raw in exceptions {
+        let .Some(mapped) = cased(raw, operation) else { fail unsupported() }
+        body = "replace($body,'$raw','$mapped')"
+    }
+    "list_extract(list_transform([$expr], lambda __snapshot_text: CASE WHEN regexp_matches(__snapshot_text,'$TEXT_RANGE$excluded') THEN error('Unsupported Unicode text mapping') ELSE $function($body) END),1)"
+}
+
+priv fn shortened(value: str) -> str { "CAST(format('{:.14e}',$value) AS DECIMAL(38,15))" }
+
+priv fn trimmed(expr: str) -> str {
+    let codes: Vec<str> = ["chr($code)" for code in SPACES]
+    "trim($expr, ${joined(codes, "||")})"
+}
+
+priv fn ident(name: str) -> str fails { dv.service_core.ServiceError } {
+    if name.is_empty() || name.contains("\0") { fail unsupported() }
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+priv fn bind(mut b: Bindings, x: dv.query_runtime.Scalar) -> str fails { dv.service_core.ServiceError } {
+    match x {
+        .Null => return "NULL",
+        .String(text) => b.items.push(.Text(text.clone())),
+        .Bool(flag) => b.items.push(.Bool(flag)),
+        .Int(n) => {
+            if (try std.num.parse_i64(n.to_str())).ok() is .Some(small) {
+                b.items.push(.Int(small))
+            } else {
+                if !fits_huge(n) { fail unsupported() }
+                b.items.push(.Huge(wide_of(n)))
+            }
+        }
+        .Float(f) => {
+            if !f.is_finite() { fail unsupported() }
+            b.items.push(.Float(f))
+        }
+        _ => fail unsupported(),
+    }
+    "$$${b.items.len()}"
+}
+
+priv fn wide_of(n: std.bigint.BigInt) -> dv.wide.Wide {
+    let below: std.bigint.BigInt = if n.is_neg() { n.add(std.bigint.BigInt.one().shl(128)) } else { n.clone() }
+    dv.wide.Wide { low: below.to_u64_wrapping(), high: below.shr(64).to_i64_wrapping() }
+}
+
+priv fn fits_huge(n: std.bigint.BigInt) -> bool {
+    let bits = n.abs().bit_len()
+    bits < 128 || (bits == 128 && n.is_neg() && n.abs() == std.bigint.BigInt.one().shl(127))
+}
+
+priv fn literal_kind(value: std.json.Value) -> Option<PhysicalType> {
+    match value {
+        .Bool { .. } => .Some(.Boolean),
+        .Str { .. } => .Some(.String),
+        .Number { value: n } => {
+            let real = dv.pycompat.is_float_text(n.text) && (dv.pycompat.parse_float(n.text) ?? std.f64.INFINITY).is_finite()
+            .Some(if real { PhysicalType.Float64 } else { PhysicalType.Int64 })
+        }
+        _ => .None,
+    }
+}
+
+priv fn kind_of(sql: Sql, e: Expression) -> Option<PhysicalType> {
+    match e.kind {
+        "field_ref" => match sql.fields.get_view(e.name) {
+            .Some(field) => .Some(field.physical_type),
+            .None => .None,
+        },
+        "literal" => match e.data_type {
+            "date" => .Some(.Date),
+            "timestamp" => .Some(.Timestamp),
+            _ => literal_kind(e.value),
+        },
+        "parameter_ref" => literal_kind(sql.parameters.get_view(e.name)?),
+        "agg" => match e.name {
+            "count" | "count_distinct" => .Some(.Int64),
+            "avg" | "median" => .Some(.Float64),
+            _ => first_kind(sql, e),
+        },
+        "modify" => match e.name {
+            "in_scope" | "is_filtered" | "is_cross_filtered" => .Some(.Boolean),
+            "rank_values" | "rank_listed" => .Some(.Int64),
+            "join_values" | "fixed_text" => .Some(.String),
+            "total" | "largest" | "smallest" => common_kind(sql, e.children),
+            "avg_values" | "multiple_round" | "mean" => .Some(.Float64),
+            _ => first_kind(sql, e),
+        },
+        "lod" => first_kind(sql, e),
+        "conditional" => if e.children.is_empty() { .None } else { common_kind(sql, e.children[1..]) },
+        "unary" => if e.op == "not" { .Some(.Boolean) } else { first_kind(sql, e) },
+        "binary" => binary_kind(sql, e),
+        "func" => func_kind(sql, e),
+        _ => .None,
+    }
+}
+
+priv fn first_kind(sql: Sql, e: Expression) -> Option<PhysicalType> {
+    if e.children.is_empty() { .None } else { kind_of(sql, e.children[0]) }
+}
+
+priv fn binary_kind(sql: Sql, e: Expression) -> Option<PhysicalType> {
+    match e.op {
+        "concat" => .Some(.String),
+        "div" => .Some(.Float64),
+        "add" | "sub" | "mul" | "mod" => {
+            let kind = common_kind(sql, e.children)?
+            if kind is .Int64 | .Float64 | .Decimal { .Some(kind) } else { .None }
+        }
+        _ => .Some(.Boolean),
+    }
+}
+
+priv fn func_kind(sql: Sql, e: Expression) -> Option<PhysicalType> {
+    match e.name {
+        "coalesce" => common_kind(sql, e.children),
+        "relabel" | "cast" | "abs" | "round" | "date_add" => first_kind(sql, e),
+        "is_blank" | "contains" | "is_listed" => .Some(.Boolean),
+        "hour" | "minute" | "second" | "day" | "month" | "quarter" | "year" | "length" | "to_integer" | "date_diff" | "floor"
+            | "ceil" => .Some(.Int64),
+        "date_trunc" => .Some(.Date),
+        "lower" | "upper" | "trim" | "substring" | "split" | "to_string" | "regexp_replace" | "regexp_extract" => .Some(.String),
+        _ => .None,
+    }
+}
+
+priv fn common_kind(sql: Sql, values: [Expression]) -> Option<PhysicalType> {
+    let found: Option<PhysicalType> = .None
+    for value in values {
+        if value.kind == "literal" && value.value.is_null() { continue }
+        if value.kind == "modify" && value.name == "unavailable" { continue }
+        let kind = kind_of(sql, value)?
+        let .Some(seen) = found else {
+            found = .Some(kind)
+            continue
+        }
+        if seen == kind { continue }
+        if seen is .Int64 | .Float64 && kind is .Int64 | .Float64 {
+            found = .Some(.Float64)
+        } else if seen is .Int64 | .Decimal && kind is .Int64 | .Decimal {
+            found = .Some(.Decimal)
+        } else if seen is .String | .Date | .Timestamp && kind is .String | .Date | .Timestamp {
+            found = .Some(.Timestamp)
+        } else {
+            return .None
+        }
+    }
+    found
+}
+
+priv fn is_kind(sql: Sql, e: Expression, wanted: PhysicalType) -> bool { kind_of(sql, e) is .Some(kind) && kind == wanted }
+
+priv fn is_text(sql: Sql, e: Expression) -> bool { is_kind(sql, e, .String) }
+
+priv fn is_number(sql: Sql, e: Expression) -> bool { kind_of(sql, e) is .Some(kind) && kind is .Int64 | .Float64 | .Decimal }
+
+priv fn literal_at(e: Expression, index: u64) -> std.json.Value {
+    if index < e.children.len() && e.children[index].kind == "literal" { e.children[index].value.clone() } else { .Null }
+}
+
+priv fn whole_at(e: Expression, index: u64) -> Option<i64> { whole_signed(literal_at(e, index)) }
+
+priv fn words_at(e: Expression, index: u64) -> Option<str> { literal_at(e, index).as_str() }
+
+priv fn whole_within(e: Expression, index: u64, low: i64, high: i64) -> i64 fails { dv.service_core.ServiceError } {
+    let .Some(n) = whole_at(e, index) else { fail unsupported() }
+    if n < low || n > high { fail unsupported() }
+    n
+}

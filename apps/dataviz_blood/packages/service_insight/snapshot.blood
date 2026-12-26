@@ -1,0 +1,293 @@
+namespace dv.service_insight
+
+pub const ANALYSIS_SCHEMA_VERSION: str = "1.0.0"
+pub const MAX_SNAPSHOT_ROWS: u64 = 10000
+
+@derive(Copy, Eq, Show)
+pub enum FreshnessStatus {
+    Fresh
+    Stale
+    Unknown
+}
+
+pub fn FreshnessStatus.text(status: FreshnessStatus) -> str {
+    match status {
+        .Fresh => "fresh",
+        .Stale => "stale",
+        .Unknown => "unknown",
+    }
+}
+
+pub struct AnalysisEvidence {
+    pub evidence_id: str = ""
+    pub source_ref: str = ""
+    pub observed_at: Instant = Instant { seconds: 0, nanos: 0 }
+    pub content_hash: str = ""
+    pub query_ref: Option<str> = .None
+}
+
+pub struct AnalysisSnapshot {
+    pub schema_version: str = "1.0.0"
+    pub snapshot_id: str = ""
+    pub tenant_id: str = ""
+    pub project_id: str = ""
+    pub query_hash: str = ""
+    pub version_ref: str = ""
+    pub created_at: Instant = Instant { seconds: 0, nanos: 0 }
+    pub expires_at: Instant = Instant { seconds: 0, nanos: 0 }
+    pub source_refs: Vec<str> = []
+    pub policy_ref: str = ""
+    pub columns: Vec<str> = []
+    pub rows: Vec<std.json.Value> = []
+    pub evidence: Vec<AnalysisEvidence> = []
+    pub freshness: FreshnessStatus = .Unknown
+    pub source_checked_at: Option<Instant> = .None
+    pub source_valid_until: Option<Instant> = .None
+    pub lineage_refs: Vec<str> = []
+    pub policy_decisions: Vec<str> = []
+}
+
+pub struct StoredAnalysis {
+    pub schema_version: str = "1.0.0"
+    pub principal_id: str = ""
+    pub query: std.json.Value = .Null
+    pub snapshot: AnalysisSnapshot
+    pub replay_of: Option<str> = .None
+}
+
+priv fn validate_reference(value: str, label: str) fails { dv.service_core.ServiceError } {
+    let count = value.char_count()
+    if count == 0 || count > 256 { fail bad_request("$label must be between 1 and 256 characters.") }
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { !(value is .List { .. }) && !value.is_object() }
+
+priv fn evidence_from(value: std.json.Value) -> AnalysisEvidence fails { Shape } {
+    let out = AnalysisEvidence {}
+    each_member(value, "AnalysisEvidence", ["evidence_id", "source_ref", "observed_at", "content_hash", "?query_ref"], true, { index, entry =>
+        match index {
+            0 => out.evidence_id = string_from(entry)?,
+            1 => out.source_ref = string_from(entry)?,
+            2 => out.observed_at = instant_from(entry)?,
+            3 => out.content_hash = string_from(entry)?,
+            _ => out.query_ref = optional_string_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn evidence_value(item: AnalysisEvidence) -> std.json.Value {
+    let out = Record.new()
+    out.put("evidence_id", text_value(item.evidence_id))
+    out.put("source_ref", text_value(item.source_ref))
+    out.put("observed_at", zulu_value(item.observed_at))
+    out.put("content_hash", text_value(item.content_hash))
+    out.put("query_ref", optional_value(item.query_ref))
+    out.finish()
+}
+
+pub fn AnalysisEvidence.validate(item: AnalysisEvidence) fails { dv.service_core.ServiceError } {
+    validate_reference(item.evidence_id, "evidence_id")?
+    validate_reference(item.source_ref, "source_ref")?
+    if !is_sha256_hex(item.content_hash) { fail bad_request("content_hash must be a 64-char lowercase SHA-256 hex.") }
+    if item.query_ref is .Some(query_ref) { validate_reference(query_ref, "query_ref")? }
+}
+
+priv const SNAPSHOT_FIELDS: [str; 18] = [
+    "?schema_version", "snapshot_id", "tenant_id", "project_id", "query_hash", "version_ref", "created_at", "expires_at", "source_refs", "policy_ref",
+    "?columns", "?rows", "evidence", "?freshness", "?source_checked_at", "?source_valid_until", "?lineage_refs", "?policy_decisions",
+]
+
+priv fn freshness_from(value: std.json.Value) -> FreshnessStatus fails { Shape } {
+    match variant_from(value, ["fresh", "stale", "unknown"])? {
+        0 => .Fresh,
+        1 => .Stale,
+        _ => .Unknown,
+    }
+}
+
+priv fn evidence_list_from(value: std.json.Value) -> Vec<AnalysisEvidence> fails { Shape } {
+    let out: Vec<AnalysisEvidence> = []
+    for entry in list_from(value)? { out.push(evidence_from(entry)?) }
+    out
+}
+
+priv fn snapshot_from(value: std.json.Value) -> AnalysisSnapshot fails { Shape } {
+    let out = AnalysisSnapshot {}
+    each_member(value, "AnalysisSnapshot", SNAPSHOT_FIELDS, true, { index, entry =>
+        match index {
+            0 => out.schema_version = string_from(entry)?,
+            1 => out.snapshot_id = string_from(entry)?,
+            2 => out.tenant_id = string_from(entry)?,
+            3 => out.project_id = string_from(entry)?,
+            4 => out.query_hash = string_from(entry)?,
+            5 => out.version_ref = string_from(entry)?,
+            6 => out.created_at = instant_from(entry)?,
+            7 => out.expires_at = instant_from(entry)?,
+            8 => out.source_refs = strings_from(entry)?,
+            9 => out.policy_ref = string_from(entry)?,
+            10 => out.columns = strings_from(entry)?,
+            11 => out.rows = objects_from(entry)?,
+            12 => out.evidence = evidence_list_from(entry)?,
+            13 => out.freshness = freshness_from(entry)?,
+            14 => out.source_checked_at = optional_instant_from(entry)?,
+            15 => out.source_valid_until = optional_instant_from(entry)?,
+            16 => out.lineage_refs = strings_from(entry)?,
+            _ => out.policy_decisions = strings_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub fn AnalysisSnapshot.from_value(value: std.json.Value) -> AnalysisSnapshot fails { dv.service_core.ServiceError } {
+    snapshot_from(value) catch { Shape { .. } => fail bad_request("Invalid analysis snapshot.") }
+}
+
+pub fn AnalysisSnapshot.to_value(snapshot: AnalysisSnapshot) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(snapshot.schema_version))
+    out.put("snapshot_id", text_value(snapshot.snapshot_id))
+    out.put("tenant_id", text_value(snapshot.tenant_id))
+    out.put("project_id", text_value(snapshot.project_id))
+    out.put("query_hash", text_value(snapshot.query_hash))
+    out.put("version_ref", text_value(snapshot.version_ref))
+    out.put("created_at", zulu_value(snapshot.created_at))
+    out.put("expires_at", zulu_value(snapshot.expires_at))
+    out.put("source_refs", text_list(snapshot.source_refs))
+    out.put("policy_ref", text_value(snapshot.policy_ref))
+    out.put("columns", text_list(snapshot.columns))
+    out.put("rows", list_value(snapshot.rows.clone()))
+    out.put("evidence", list_value([evidence_value(item) for item in snapshot.evidence]))
+    out.put("freshness", text_value(snapshot.freshness.text()))
+    out.put("source_checked_at", optional_zulu(snapshot.source_checked_at))
+    out.put("source_valid_until", optional_zulu(snapshot.source_valid_until))
+    out.put("lineage_refs", text_list(snapshot.lineage_refs))
+    out.put("policy_decisions", text_list(snapshot.policy_decisions))
+    out.finish()
+}
+
+priv fn validate_moments(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    if snapshot.source_checked_at.is_some() != snapshot.source_valid_until.is_some() {
+        fail bad_request("La frescura requiere comprobación y vigencia juntas")
+    }
+    if snapshot.source_checked_at is .Some(checked) && snapshot.source_valid_until is .Some(valid_until) {
+        if snapshot.created_at.is_before(checked) || !checked.is_before(valid_until) { fail bad_request("Atestación de frescura inválida") }
+    }
+    if !snapshot.created_at.is_before(snapshot.expires_at) { fail bad_request("expires_at debe ser posterior a created_at") }
+}
+
+priv fn validate_table(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    let columns = std.BTreeMap.new<str, bool>()
+    for column in snapshot.columns {
+        validate_reference(column, "column")?
+        if columns.contains(column) { fail bad_request("columns contiene duplicados") }
+        columns.insert(column.clone(), true)
+    }
+    if snapshot.rows.len() > MAX_SNAPSHOT_ROWS { fail bad_request("Snapshot exceeds max row count.") }
+    for row in snapshot.rows {
+        let .Object { keys, values } = row else { fail bad_request("cada fila debe conservar las columnas del snapshot") }
+        let kept = keys.len() == columns.len()
+        for i in 0..keys.len() {
+            if !columns.contains(keys.get(i)) { kept = false }
+        }
+        if !kept { fail bad_request("cada fila debe conservar las columnas del snapshot") }
+        for i in 0..values.len() {
+            if !is_scalar(values.get(i)) { fail bad_request("The result contains a non-scalar value.") }
+        }
+    }
+}
+
+pub fn AnalysisSnapshot.validate(snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    if snapshot.schema_version != ANALYSIS_SCHEMA_VERSION { fail bad_request("Unsupported snapshot schema_version.") }
+    validate_reference(snapshot.snapshot_id, "snapshot_id")?
+    validate_reference(snapshot.tenant_id, "tenant_id")?
+    validate_reference(snapshot.project_id, "project_id")?
+    validate_reference(snapshot.version_ref, "version_ref")?
+    validate_reference(snapshot.policy_ref, "policy_ref")?
+    if !is_sha256_hex(snapshot.query_hash) { fail bad_request("query_hash must be a 64-char lowercase SHA-256 hex.") }
+    if snapshot.source_refs.is_empty() { fail bad_request("source_refs must not be empty.") }
+    for source_ref in snapshot.source_refs { validate_reference(source_ref, "source_ref")? }
+    validate_moments(snapshot)?
+    validate_table(snapshot)?
+    if snapshot.evidence.is_empty() { fail bad_request("evidence must not be empty.") }
+    for item in snapshot.evidence {
+        item.validate()?
+        if !snapshot.source_refs.contains(item.source_ref) { fail bad_request("evidence debe referenciar una fuente declarada") }
+        if snapshot.created_at.is_before(item.observed_at) { fail bad_request("evidence cannot observe future data") }
+    }
+    for item in snapshot.lineage_refs { validate_reference(item, "lineage_ref")? }
+    for item in snapshot.policy_decisions { validate_reference(item, "policy_decision")? }
+}
+
+priv fn table_checksum(columns: Vec<str>, rows: Vec<std.json.Value>) -> str fails { dv.service_core.ServiceError } {
+    let out = Record.new()
+    out.put("columns", text_list(columns))
+    out.put("rows", list_value(rows.clone()))
+    analysis_checksum(out.finish())?
+}
+
+pub fn AnalysisSnapshot.content_hash(snapshot: AnalysisSnapshot) -> str fails { dv.service_core.ServiceError } { table_checksum(snapshot.columns, snapshot.rows)? }
+
+pub fn StoredAnalysis.validate(stored: StoredAnalysis) fails { dv.service_core.ServiceError } {
+    if stored.schema_version != ANALYSIS_SCHEMA_VERSION { fail bad_request("Unsupported stored analysis schema_version.") }
+    validate_reference(stored.principal_id, "principal_id")?
+    if stored.replay_of is .Some(replay_of) { validate_reference(replay_of, "replay_of")? }
+    stored.snapshot.validate()?
+    let query = QuerySpec.from_value(stored.query)?
+    if analysis_checksum(query.to_value())? != stored.snapshot.query_hash { fail bad_request("La consulta persistida no coincide con su huella") }
+    let content_hash = stored.snapshot.content_hash()?
+    for item in stored.snapshot.evidence {
+        if item.content_hash != content_hash || (item.query_ref ?? "") != stored.snapshot.query_hash {
+            fail bad_request("El resultado persistido no coincide con su evidencia")
+        }
+    }
+}
+
+priv fn stored_from(value: std.json.Value) -> StoredAnalysis fails { Shape } {
+    let out = StoredAnalysis { snapshot: AnalysisSnapshot {} }
+    each_member(value, "StoredAnalysis", ["?schema_version", "principal_id", "query", "snapshot", "?replay_of"], true, { index, entry =>
+        match index {
+            0 => out.schema_version = string_from(entry)?,
+            1 => out.principal_id = string_from(entry)?,
+            2 => out.query = entry.clone(),
+            3 => out.snapshot = snapshot_from(entry)?,
+            _ => out.replay_of = optional_string_from(entry)?,
+        }
+    })?
+    out
+}
+
+priv fn stored_repeats_a_key(text: str) -> bool {
+    if is_repeated_struct(text) { return true }
+    let snapshot = span_text(text, "snapshot")
+    if is_repeated_struct(snapshot) { return true }
+    for entry in spans(span_text(snapshot, "evidence")) {
+        if is_repeated_struct(entry.text) { return true }
+    }
+    false
+}
+
+priv fn invalid_stored() -> dv.service_core.ServiceError { bad_request("Stored analysis JSON is invalid.") }
+
+pub fn StoredAnalysis.from_json_bytes(bytes: [u8]) -> StoredAnalysis fails { dv.service_core.ServiceError } {
+    let value = read_json(bytes) catch { _ => fail invalid_stored() }
+    let record = stored_from(value) catch { Shape { .. } => fail invalid_stored() }
+    if stored_repeats_a_key(std.text.from_utf8_lossy(bytes)) { fail invalid_stored() }
+    record.validate()?
+    record
+}
+
+pub fn StoredAnalysis.to_value(stored: StoredAnalysis) -> std.json.Value {
+    let out = Record.new()
+    out.put("schema_version", text_value(stored.schema_version))
+    out.put("principal_id", text_value(stored.principal_id))
+    out.put("query", stored.query.clone())
+    out.put("snapshot", stored.snapshot.to_value())
+    out.put("replay_of", optional_value(stored.replay_of))
+    out.finish()
+}
+
+pub fn StoredAnalysis.to_json(stored: StoredAnalysis) -> str fails { dv.service_core.ServiceError } {
+    stored.validate()?
+    stored.to_value().encode()
+}

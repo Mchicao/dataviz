@@ -1,0 +1,152 @@
+namespace dv.service_http_check
+
+pub struct Failed { what: str }
+
+pub struct Reply {
+    status: u16
+    head: str
+    text: str
+}
+
+priv const WAIT_NS: u64 = 20000000000
+
+priv fn bytes(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    out
+}
+
+priv fn require(holds: bool, what: str) fails { Failed } {
+    if !holds { fail Failed { what: what.clone() } }
+}
+
+pub fn Reply.header(reply: Reply, name: str) -> Option<str> {
+    for line in reply.head.split("\r\n") {
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon < line.len() && line[0..colon].eq_ignore_ascii_case(name) { return .Some(line[colon + 1..line.len()].trim().clone()) }
+    }
+    .None
+}
+
+pub fn Reply.json(reply: Reply) -> std.json.Value { value(reply.text) }
+
+pub fn Reply.is(reply: Reply, status: u16, what: str) fails { Failed } {
+    if reply.status != status { fail Failed { what: "$what: expected $status, got ${reply.status} ${reply.text}" } }
+}
+
+pub fn Reply.error(reply: Reply, status: u16, code: str) fails { Failed } {
+    if reply.status != status || dv.service_http.text_of(reply.json(), "error") != code {
+        fail Failed { what: "expected $status $code, got ${reply.status} ${reply.text}" }
+    }
+}
+
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, .. } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                if b.get_view(keys.get(i)).is_none() || !same(dv.service_http.member(a, keys.get(i)), dv.service_http.member(b, keys.get(i))) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            if !b.is_array() || a.len() != b.len() { return false }
+            for i in 0..items.len() {
+                if !same(items.get(i), item(b, i)) { return false }
+            }
+            true
+        }
+        _ => a == b,
+    }
+}
+
+priv fn item(list: std.json.Value, at: u64) -> std.json.Value {
+    if list is .List { items } && at < items.len() { items.get(at).clone() } else { .Null }
+}
+
+pub fn Reply.equals(reply: Reply, expected: str) fails { Failed } {
+    if !same(reply.json(), value(expected)) { fail Failed { what: "expected $expected, got ${reply.status} ${reply.text}" } }
+}
+
+pub struct Client { port: u16 }
+
+priv struct Line { socket: http.Socket, received: std.bytes.Bytes }
+
+priv fn dial(port: u16) -> Line needs { std.sys.Net, std.sys.Poll } fails { Failed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { problem => fail Failed { what: "connect: $problem" } }
+    let socket = http.Socket.from_fd(move fd) catch { problem => fail Failed { what: "socket: $problem" } }
+    Line { socket, received: std.bytes.Bytes.new() }
+}
+
+priv fn hang_up(move line: Line) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Line { socket, .. } = move line
+    socket.close()
+}
+
+priv fn more(mut line: Line) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try { line.socket.read(mut line.received, 65536, std.sys.Clock.now() + WAIT_NS)? > 0 } catch { _ => false }
+}
+
+priv fn put(mut line: Line, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = try { line.socket.write_all(data, std.sys.Clock.now() + WAIT_NS)?; true } catch { _ => false }
+}
+
+priv fn take_reply(mut line: Line, method: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let end = loop {
+        let at = std.bytes.find(line.received.view_of(), 0, line.received.len(), b"\r\n\r\n")
+        if at < line.received.len() { break at }
+        if !more(mut line) { fail Failed { what: "the server closed before a whole head" } }
+    }
+    let head = std.text.from_utf8_lossy(line.received.view_of()[0..end])
+    line.received.consume(end + 4)
+    if head.len() < 12 { fail Failed { what: "short head" } }
+    let status = (try std.text.parse_u64(head[9..12])).ok() ?? 0
+    let reply = Reply { status: status.to_u16(), head, text: "" }
+    let length = (try std.text.parse_u64(reply.header("content-length") ?? "0")).ok() ?? 0
+    if method != "HEAD" {
+        while line.received.len() < length {
+            if !more(mut line) { fail Failed { what: "the server closed inside a body" } }
+        }
+        reply.text = std.text.from_utf8_lossy(line.received.view_of()[0..length])
+        line.received.consume(length)
+    }
+    reply
+}
+
+priv fn request_head(method: str, path: str, identity: str, headers: Vec<(str, str)>, length: Option<u64>) -> str {
+    let out = "$method $path HTTP/1.1\r\n"
+    let hosted = false
+    let sized = false
+    for (name, value) in headers {
+        if name == "host" { hosted = true }
+        if name == "content-length" || name == "transfer-encoding" { sized = true }
+        out.push("$name: $value\r\n")
+    }
+    if !hosted { out.push("host: testserver\r\n") }
+    if !identity.is_empty() { out.push("authorization: Bearer $identity\r\n") }
+    if !sized && length is .Some(size) { out.push("content-length: $size\r\n") }
+    out.push("\r\n")
+    out
+}
+
+pub fn Client.exchange(client: Client, raw: std.bytes.Bytes, method: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let line = dial(client.port)?
+    put(mut line, raw.view_of())
+    let outcome = try take_reply(mut line, method)
+    hang_up(move line)
+    outcome?
+}
+
+pub fn Client.send(client: Client, method: str, path: str, identity: str, body: str, headers: Vec<(str, str)>) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    let length: Option<u64> = if body.is_empty() { .None } else { .Some(body.len()) }
+    client.exchange(bytes("${request_head(method, path, identity, headers, length)}$body"), method)?
+}
+
+pub fn Client.get(client: Client, path: str, who: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    client.send("GET", path, who, "", [])?
+}
+
+pub fn Client.post(client: Client, path: str, who: str, body: str) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Failed } {
+    client.send("POST", path, who, body, [("idempotency-key", "once"), ("content-type", "application/json")])?
+}

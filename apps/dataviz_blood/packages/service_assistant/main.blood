@@ -1,0 +1,82 @@
+namespace dv.service_assistant
+
+priv const DOTENV_PATH: str = ".env"
+
+priv fn field_entry(field: std.log.Field) -> (str, std.json.Value) {
+    match field {
+        .Str(key, held) => (key.to_owned(), dv.semantic_authoring.string(held.to_owned())),
+        .Int(key, held) => (key.to_owned(), std.json.Value.from_i64(held)),
+        .Uint(key, held) => (key.to_owned(), std.json.Value.from_u64(held)),
+        .Float(key, held) => (key.to_owned(), std.json.Value.from_f64(held)),
+        .Bool(key, held) => (key.to_owned(), flag(held)),
+    }
+}
+
+priv layer AssistantLog.Stderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level >= std.log.Level.Info }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = dv.semantic_authoring.Record.new()
+        out.put("event", dv.semantic_authoring.string(msg))
+        out.put("level", dv.semantic_authoring.string(level.as_str()))
+        for i in 0..fields.len() {
+            let (key, value) = field_entry(fields[i])
+            out.put(key, value)
+        }
+        std.sys.Stdio.eprintln(out.finish().encode())
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+pub fn read_dotenv(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => "",
+        _ => fail failed("Cannot read the project .env file"),
+    }
+}
+
+priv fn serve_command(port: u16)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls }
+    fails { Failed } {
+    let dotenv = read_dotenv(DOTENV_PATH)?
+    let settings = settings_from(dotenv, { name => std.sys.Env.var(name) }) catch { problem => fail failed(problem.message) }
+    let listener = dv.service_http.listen(port) catch { problem => fail failed("Cannot bind assistant listener: $problem") }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener) catch { problem => fail failed("Cannot read assistant address: $problem") }
+    provide { AssistantLog.Stderr, dv.service_http.Shutdown.Never, ModelProvider.Direct(ZaiEndpoint.live()) } {
+        let address = "127.0.0.1:$bound"
+        std.Log.info("assistant_listening", [.Str("address", address)])
+        serve(settings, listener)
+    }
+    fail failed("Assistant server failed: the listener stopped")
+}
+
+priv fn run_command(command: Command)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls }
+    fails { Failed } {
+    match command {
+        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n")) }
+        .Serve { port } => serve_command(port)?,
+    }
+}
+
+priv fn start()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls }
+    fails { Failed } {
+    let command = parse_command(std.os.args())?
+    run_command(command)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { std.tasks.PoolTasks, dv.openssl.Sys, dv.service_connectors.ProxyTls.OpenSsl } {
+        match (try start()) {
+            .Ok(_) => 0,
+            .Err(problem) => {
+                std.sys.Stdio.eprintln(problem.reason)
+                1
+            }
+        }
+    }
+}

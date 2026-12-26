@@ -1,0 +1,177 @@
+namespace dv.dax_parser.refresh_plan
+
+priv const UNDECLARED: str = "source_columns_undeclared"
+priv const UNSUPPORTED: str = "calculation_unsupported"
+priv const DEPENDENCY_MISSING: str = "calculation_dependency_missing"
+priv const RELATIONSHIP_UNSUPPORTED: str = "calculation_relationship_unsupported"
+
+priv fn called_at(text: str, at: u64, names: [str]) -> Option<u64> {
+    for name in names {
+        if dv.dax_parser.chars.after_name(text, at, name) is .Some(end) {
+            let open = dv.dax_parser.chars.after_space(text, end)
+            if dv.dax_parser.chars.has_at(text, open, "(") { return .Some(open + 1) }
+        }
+    }
+    .None
+}
+
+priv fn starts_name_at(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    !dv.dax_parser.chars.is_word(std.text.decode_char(text, std.text.char_start_before(text, at)).c)
+}
+
+priv fn next_call(text: str, mut at: u64, names: [str]) -> Option<u64> {
+    while at < text.len() {
+        let here = at
+        at += std.text.decode_char(text, at).len
+        if !starts_name_at(text, here) { continue }
+        if called_at(text, here, names) is .Some(inside) { return .Some(inside) }
+    }
+    .None
+}
+
+priv fn calls(text: str, names: [str]) -> bool {
+    let at: u64 = 0
+    next_call(text, mut at, names).is_some()
+}
+
+priv fn declared(request: TableRequest) -> Vec<Binding> fails { Rejected } {
+    let keys = std.BTreeMap.new<str, ()>()
+    let bindings: Vec<Binding> = []
+    let fields = select(request.fields, "calculatedTableColumn")?
+    for field in fields {
+        let key = source_column(field)?
+        if key.is_empty() || keys.contains(key) { fail rejected(CONFLICT) }
+        keys.insert(key.clone(), ())
+        bindings.push(Binding { key, name: field.name.clone(), kind: field_kind(field)? })
+    }
+    if bindings.is_empty() { fail rejected(UNDECLARED) }
+    bindings
+}
+
+priv fn is_constructed(expression: str) -> bool {
+    let start = dv.dax_parser.chars.after_space(expression, 0)
+    dv.dax_parser.chars.has_at(expression, start, "{") || called_at(expression, start, ["GENERATESERIES"]).is_some()
+}
+
+priv fn reference_at(text: str, inside: u64) -> Option<str> {
+    let start = dv.dax_parser.chars.after_space(text, inside)
+    let end = start
+    let name = ""
+    if dv.dax_parser.chars.has_at(text, start, "'") {
+        let .Some(close) = dv.dax_parser.tokens.delimited_end(text, start, dv.dax_parser.tokens.Quotes { close: '\'', multiline: true, required: true }) else { return .None }
+        end = close
+        let inner: str = text[start + 1..close - 1].clone()
+        name = inner.replace("''", "'")
+    } else {
+        end = dv.dax_parser.chars.after_word(text, start)
+        if end == start { return .None }
+        name = text[start..end].clone()
+    }
+    let next = dv.dax_parser.chars.after_space(text, end)
+    if next >= text.len() || !dv.dax_parser.tokens.is_symbol(text.byte(next), "[,)") { return .None }
+    .Some(name)
+}
+
+priv fn dependency(expression: str) -> str fails { Rejected } {
+    let at: u64 = 0
+    loop {
+        let .Some(inside) = next_call(expression, mut at, ["MIN", "VALUES", "FILTER"]) else { fail rejected(UNSUPPORTED) }
+        if reference_at(expression, inside) is .Some(name) { return name }
+    }
+}
+
+priv fn single_column(columns: std.json.Value) -> str fails { Rejected } {
+    let .List { items } = columns else { fail rejected(RELATIONSHIP_UNSUPPORTED) }
+    if items.len() != 1 { fail rejected(RELATIONSHIP_UNSUPPORTED) }
+    let .Some(column) = items.get(0).as_str() else { fail rejected(RELATIONSHIP_UNSUPPORTED) }
+    column
+}
+
+priv fn relationship(request: TableRequest, source: str) -> std.json.Value fails { Rejected } {
+    let found: Vec<std.json.Value> = []
+    for link in request.relationships {
+        if member(link, "is_active").as_bool() == .Some(true) && member_text(link, "from_table") == .Some(source.clone())
+            && member_text(link, "to_table") == .Some(request.table.clone()) {
+            found.push(link.clone())
+        }
+    }
+    if found.len() != 1 || member_text(found[0], "cardinality") != .Some("many_to_one") || member_text(found[0], "cross_filter") != .Some("onedirection") {
+        fail rejected(RELATIONSHIP_UNSUPPORTED)
+    }
+    let names: Vec<str> = [single_column(member(found[0], "to_columns"))?, single_column(member(found[0], "from_columns"))?]
+    dv.dax_parser.serde.text_items(names)
+}
+
+priv fn table_request(expression: str, max_rows: u64) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("expression", dv.dax_parser.serde.text_value(expression))
+    out.push("max_rows", std.json.Value.from_u64(max_rows))
+    out
+}
+
+priv fn projected_request(expression: str, max_rows: u64, calculated: std.json.Value, related: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("calculated", calculated)
+    out.push("expression", dv.dax_parser.serde.text_value(expression))
+    out.push("max_rows", std.json.Value.from_u64(max_rows))
+    out.push("relationship", related)
+    out.finish()
+}
+
+priv fn grouped(request: TableRequest, source: str, max_rows: u64, given: Vec<Binding>) -> Step fails { Rejected } {
+    let related = relationship(request, source)?
+    let extra = select(request.fields, "calculated")?
+    let calculated = formulas(extra)?
+    let bindings = given.clone()
+    let keys = std.BTreeMap.new<str, ()>()
+    for binding in given { keys.insert(binding.key.clone(), ()) }
+    for field in extra {
+        if keys.contains(field.name) { fail rejected(CONFLICT) }
+        keys.insert(field.name.clone(), ())
+        bindings.push(field_binding(field)?)
+    }
+    Step {
+        worker: "project_table",
+        request: projected_request(request.expression, max_rows, formulas_json(calculated), related),
+        bindings,
+        source: .Some(source.clone()),
+        next: .None,
+    }
+}
+
+pub fn plan_table(request: TableRequest) -> Step fails { Rejected } {
+    let bindings = declared(request)?
+    let max_rows = std.num.min<u64>(request.remaining_rows, request.remaining_cells / bindings.len())
+    let step = Step {
+        worker: "constructed_table",
+        request: .Null,
+        bindings: bindings.clone(),
+        source: .None,
+        next: .None,
+    }
+    if is_constructed(request.expression) {
+        step.request = table_request(request.expression, max_rows).finish()
+    } else {
+        let source = dependency(request.expression)?
+        if !is_listed(request.datasets, source) { fail rejected(DEPENDENCY_MISSING) }
+        if calls(request.expression, ["CALENDAR"]) {
+            step.worker = "calendar_table"
+            let out = table_request(request.expression, max_rows)
+            out.push("today", optional_json(request.today))
+            step.request = out.finish()
+        } else {
+            if calls(request.expression, ["ADDCOLUMNS"]) { return grouped(request, source, max_rows, bindings)? }
+            step.worker = "project_table"
+            step.request = projected_request(request.expression, max_rows, dv.dax_parser.serde.text_items([]), .Null)
+        }
+        step.source = .Some(source)
+    }
+    let existing: Vec<str> = [binding.name.clone() for binding in bindings]
+    let appended = try append(request.table, request.fields, request.today, existing)
+    step.next = match appended {
+        .Ok(found) => if found is .Some(next) { .Some(std.Box.new(Outcome.Plan(.Some(next.clone())))) } else { .None },
+        .Err(error) => .Some(std.Box.new(Outcome.Error(error.reason.clone()))),
+    }
+    step
+}

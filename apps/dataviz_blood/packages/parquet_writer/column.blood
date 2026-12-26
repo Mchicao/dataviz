@@ -1,0 +1,369 @@
+namespace dv.parquet_writer
+
+priv const PAGE_ROWS: u64 = 20000
+priv const PAGE_BYTES: u64 = 1048576
+priv const MAX_PAGE_BYTES: u64 = 2147483647
+priv const PLAIN: i64 = 0
+priv const RLE: i64 = 3
+priv const RLE_DICTIONARY: i64 = 8
+
+struct Packer {
+    codec: Codec
+    zstd: std.compress.zstd.CompressScratch
+    snappy: snappy.CompressScratch
+}
+
+struct Page {
+    start: u64
+    size: u64
+    first_row: u64
+    rows: u64
+    nulls: u64
+    nans: u64
+    raw_bytes: u64
+    low: Vec<u8>
+    high: Vec<u8>
+}
+
+struct Chunk {
+    offset: u64
+    rows: u64
+    nulls: u64
+    plain_bytes: u64
+    stored_bytes: u64
+    dictionary_bytes: u64
+    plain_pages: u64
+    coded_pages: u64
+    bounds: Bounds
+    pages: Vec<Page>
+    last: Bounds
+    ascending: bool
+    descending: bool
+    column_index: (u64, u64)
+    offset_index: (u64, u64)
+}
+
+pub struct ColumnWriter {
+    column: Column
+    packer: Packer
+    failure: Option<WriteError>
+    shape: Shape
+    limit: (u64, u64)
+    dictionary: Dictionary
+    marks: Vec<u64>
+    coded: bool
+    dictionary_page: std.bytes.Bytes
+    pages: std.bytes.Bytes
+    levels: Vec<u32>
+    indices: Vec<u32>
+    values: std.bytes.Bytes
+    rows: u64
+    filled: u64
+    nans: u64
+    raw_bytes: u64
+    bounds: Bounds
+    chunk: Chunk
+}
+
+fn Packer.new(codec: Codec) -> Packer {
+    Packer { codec, zstd: std.compress.zstd.CompressScratch.new(), snappy: snappy.CompressScratch.new() }
+}
+
+priv fn power_of_ten(exponent: u8) -> (u64, u64) {
+    let high: u64 = 0
+    let low: u64 = 1
+    for _ in 0..exponent {
+        let bottom = (low & 0xffffffff) * 10
+        let top = (low >> 32) * 10 + (bottom >> 32)
+        high = high * 10 + (top >> 32)
+        low = ((top & 0xffffffff) << 32) | (bottom & 0xffffffff)
+    }
+    (high, low)
+}
+
+@overflow(wrap)
+priv fn magnitude(value: dv.wide.Wide) -> (u64, u64) {
+    let high = value.high.cast_unsigned()
+    if value.high >= 0 { return (high, value.low) }
+    let low = ~value.low + 1
+    (~high + (if low == 0 { 1u64 } else { 0u64 }), low)
+}
+
+priv fn fits(value: dv.wide.Wide, limit: (u64, u64)) -> bool {
+    let (high, low) = magnitude(value)
+    high < limit.0 || (high == limit.0 && low < limit.1)
+}
+
+priv fn push_bit(mut out: std.bytes.Bytes, at: u64, on: bool) {
+    if at % 8 == 0 { out.push_byte(0) }
+    if on { out.set(at / 8, out.byte(at / 8) | (1u8 << (at % 8).to_u8())) }
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, value: u64, narrow: bool) {
+    if narrow { out.push_u32_le((value & 0xffffffff).to_u32()) } else { out.push_u64_le(value) }
+}
+
+priv fn push_fixed(mut out: std.bytes.Bytes, value: dv.wide.Wide, width: u64) {
+    for i in 0..width {
+        let at = width - 1 - i
+        let word = if at >= 8 { value.high.cast_unsigned() >> ((at - 8) * 8) } else { value.low >> (at * 8) }
+        out.push_byte((word & 255).to_u8())
+    }
+}
+
+priv fn new_chunk() -> Chunk {
+    Chunk {
+        offset: 0, rows: 0, nulls: 0, plain_bytes: 0, stored_bytes: 0, dictionary_bytes: 0, plain_pages: 0, coded_pages: 0,
+        bounds: Bounds.new(), pages: [], last: Bounds.new(), ascending: true, descending: true, column_index: (0, 0), offset_index: (0, 0),
+    }
+}
+
+fn ColumnWriter.new(column: Column, codec: Codec) -> ColumnWriter {
+    let limit: (u64, u64) = if column.kind is .Decimal { precision, .. } { power_of_ten(precision) } else { (0, 0) }
+    ColumnWriter {
+        column: column.clone(), packer: Packer.new(codec), failure: .None, shape: shape_of(column.kind), limit, dictionary: Dictionary.new(), marks: [], coded: !(column.kind is .Boolean),
+        dictionary_page: std.bytes.Bytes.new(), pages: std.bytes.Bytes.new(), levels: [], indices: [], values: std.bytes.Bytes.new(),
+        rows: 0, filled: 0, nans: 0, raw_bytes: 0, bounds: Bounds.new(), chunk: new_chunk(),
+    }
+}
+
+pub fn ColumnWriter.note(mut writer: ColumnWriter, move outcome: Result<(), WriteError>) { writer.failure = outcome.err() }
+
+fn ColumnWriter.total(writer: ColumnWriter) -> u64 { writer.chunk.rows + writer.rows }
+
+fn ColumnWriter.size(writer: ColumnWriter) -> u64 {
+    let stored = writer.dictionary_page.len() + writer.pages.len() + writer.values.len()
+    if !writer.coded || writer.dictionary.count == 0 { return stored }
+    stored + writer.dictionary.entries.len() + 1 + runs_bound(bit_width(writer.dictionary.count), writer.indices.len())
+}
+
+priv fn ColumnWriter.refused(writer: ColumnWriter) -> WriteError { WriteError.InvalidValue { column: writer.column.name.clone() } }
+
+priv fn ColumnWriter.too_large(writer: ColumnWriter) -> WriteError { WriteError.PageTooLarge { column: writer.column.name.clone() } }
+
+priv fn page_header(rows: u64, plain: u64, stored: u64, encoding: i64) -> std.bytes.Bytes {
+    let t = Thrift.new()
+    t.int(1, 0)
+    t.int(2, plain.to_i64())
+    t.int(3, stored.to_i64())
+    t.child(5)
+    t.int(1, rows.to_i64())
+    t.int(2, encoding)
+    t.int(3, RLE)
+    t.int(4, RLE)
+    t.close()
+    t.close()
+    t.out
+}
+
+priv fn dictionary_header(count: u64, plain: u64, stored: u64) -> std.bytes.Bytes {
+    let t = Thrift.new()
+    t.int(1, 2)
+    t.int(2, plain.to_i64())
+    t.int(3, stored.to_i64())
+    t.child(7)
+    t.int(1, count.to_i64())
+    t.int(2, PLAIN)
+    t.flag(3, false)
+    t.close()
+    t.close()
+    t.out
+}
+
+priv fn compress(column: Column, mut packer: Packer, body: [u8]) -> Vec<u8> fails { WriteError } {
+    if body.len > MAX_PAGE_BYTES { fail WriteError.PageTooLarge { column: column.name.clone() } }
+    let stored: Vec<u8> = []
+    match packer.codec {
+        .Snappy => { let _ = snappy.compress_into(body, mut packer.snappy, mut stored) catch { _ => fail WriteError.PageTooLarge { column: column.name.clone() } } }
+        .Zstd => { let _ = std.compress.zstd.compress_with_scratch_into(body, mut packer.zstd, mut stored) }
+    }
+    if stored.len() > MAX_PAGE_BYTES { fail WriteError.PageTooLarge { column: column.name.clone() } }
+    stored
+}
+
+priv fn ColumnWriter.page_body(writer: ColumnWriter, coded: bool) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(writer.values.len() + writer.rows / 4 + 64)
+    if writer.column.nullable {
+        let runs = std.bytes.Bytes.new()
+        push_runs(mut runs, writer.levels.view_of(), 1)
+        body.push_u32_le(runs.len().to_u32())
+        body.push_bytes(runs.view_of())
+    }
+    if coded {
+        let width = bit_width(writer.dictionary.count)
+        body.push_byte(width.to_u8())
+        push_runs(mut body, writer.indices.view_of(), width)
+    } else {
+        body.push_bytes(writer.values.view_of())
+    }
+    body
+}
+
+priv fn ColumnWriter.note_page(mut writer: ColumnWriter, size: u64) {
+    let found = std.mem.replace(mut writer.bounds, Bounds.new())
+    let limits = found.limits(writer.shape, writer.column.kind is .Text)
+    let (low, high): (Vec<u8>, Vec<u8>) = if limits is .Some((below, above)) { (below.bytes.clone(), above.bytes.clone()) } else { ([], []) }
+    writer.chunk.pages.push(Page {
+        start: writer.pages.len(), size, first_row: writer.chunk.rows, rows: writer.rows, nulls: writer.rows - writer.filled, nans: writer.nans,
+        raw_bytes: writer.raw_bytes, low, high,
+    })
+    if writer.filled > 0 {
+        if writer.chunk.last.exceeds(found) { writer.chunk.ascending = false }
+        if found.exceeds(writer.chunk.last) { writer.chunk.descending = false }
+        writer.chunk.bounds.merge(found)
+        writer.chunk.last = found
+    }
+    writer.nans = 0
+    writer.raw_bytes = 0
+}
+
+priv fn ColumnWriter.end_page(mut writer: ColumnWriter) fails { WriteError } {
+    if writer.rows == 0 { return }
+    let coded = writer.coded && writer.dictionary.count > 0
+    let body = writer.page_body(coded)
+    let stored = compress(writer.column, mut writer.packer, body.view_of())?
+    let header = page_header(writer.rows, body.len(), stored.len(), if coded { RLE_DICTIONARY } else { PLAIN })
+    writer.note_page(header.len() + stored.len())
+    writer.pages.push_bytes(header.view_of())
+    writer.pages.push_bytes(stored.view_of())
+    if coded { writer.chunk.coded_pages += 1 } else { writer.chunk.plain_pages += 1 }
+    writer.chunk.rows += writer.rows
+    writer.chunk.nulls += writer.rows - writer.filled
+    writer.chunk.plain_bytes += header.len() + body.len()
+    writer.chunk.stored_bytes += header.len() + stored.len()
+    writer.levels.clear()
+    writer.indices.clear()
+    writer.values.clear()
+    writer.rows = 0
+    writer.filled = 0
+}
+
+priv fn ColumnWriter.end_dictionary(mut writer: ColumnWriter) fails { WriteError } {
+    writer.end_page()?
+    if writer.coded && writer.dictionary.count > 0 {
+        let stored = compress(writer.column, mut writer.packer, writer.dictionary.entries.view_of())?
+        let plain = writer.dictionary.entries.len()
+        let page = dictionary_header(writer.dictionary.count, plain, stored.len())
+        writer.chunk.plain_bytes += page.len() + plain
+        page.push_bytes(stored.view_of())
+        writer.chunk.stored_bytes += page.len()
+        writer.chunk.dictionary_bytes = page.len()
+        writer.dictionary_page = page
+        writer.dictionary = Dictionary.new()
+        writer.marks.clear()
+    }
+    writer.coded = false
+}
+
+priv fn ColumnWriter.advance(mut writer: ColumnWriter, present: bool) fails { WriteError } {
+    if writer.column.nullable { writer.levels.push(if present { 1 } else { 0 }) }
+    writer.rows += 1
+    if present { writer.filled += 1 }
+    if writer.rows >= PAGE_ROWS || writer.values.len() >= PAGE_BYTES { writer.end_page()? }
+    if writer.coded && writer.dictionary.entries.len() >= PAGE_BYTES { writer.end_dictionary()? }
+}
+
+priv fn ColumnWriter.keep_index(mut writer: ColumnWriter, interned: Interned) -> Option<bool> {
+    let page = writer.chunk.pages.len()
+    match interned {
+        .Known(index) => {
+            writer.indices.push(index)
+            let fresh = writer.marks[index.to_u64()] != page
+            writer.marks[index.to_u64()] = page
+            .Some(fresh)
+        }
+        .Fresh(index) => {
+            writer.indices.push(index)
+            writer.marks.push(page)
+            .Some(true)
+        }
+        .Crowded => .None,
+    }
+}
+
+priv fn ColumnWriter.store_word(mut writer: ColumnWriter, value: u64, narrow: bool) -> bool fails { WriteError } {
+    if writer.coded {
+        let interned = writer.dictionary.word(value, narrow)
+        if writer.keep_index(interned) is .Some(fresh) { return fresh }
+        writer.end_dictionary()?
+    }
+    push_word(mut writer.values, value, narrow)
+    true
+}
+
+priv fn ColumnWriter.store_raw(mut writer: ColumnWriter, value: [u8], prefixed: bool) -> bool fails { WriteError } {
+    if writer.coded {
+        let interned = writer.dictionary.raw(value, prefixed)
+        if writer.keep_index(interned) is .Some(fresh) { return fresh }
+        writer.end_dictionary()?
+    }
+    if prefixed { writer.values.push_u32_le(value.len.to_u32()) }
+    writer.values.push_bytes(value)
+    true
+}
+
+pub fn ColumnWriter.push_null(mut writer: ColumnWriter) fails { WriteError } {
+    if !writer.column.nullable || writer.column.kind is .Interval { fail writer.refused() }
+    writer.advance(false)?
+}
+
+pub fn ColumnWriter.push_boolean(mut writer: ColumnWriter, value: bool) fails { WriteError } {
+    if writer.shape != .Boolean { fail writer.refused() }
+    push_bit(mut writer.values, writer.filled, value)
+    writer.bounds.add_exact(dv.wide.Wide.from_i64(if value { 1 } else { 0 }))
+    writer.advance(true)?
+}
+
+pub fn ColumnWriter.push_whole(mut writer: ColumnWriter, value: i64) fails { WriteError } {
+    let narrow = writer.column.kind is .Date
+    let wide = writer.column.kind is .Int64 | .Time { .. } | .Timestamp { .. }
+    if !narrow && !wide { fail writer.refused() }
+    if narrow && (value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64()) { fail writer.refused() }
+    let word = if narrow { value.cast_unsigned() & 0xffffffff } else { value.cast_unsigned() }
+    if writer.store_word(word, narrow)? { writer.bounds.add_exact(dv.wide.Wide.from_i64(value)) }
+    writer.advance(true)?
+}
+
+pub fn ColumnWriter.push_real(mut writer: ColumnWriter, value: f64) fails { WriteError } {
+    if writer.shape != .Real { fail writer.refused() }
+    if writer.store_word(value.to_bits(), false)? { writer.bounds.add_real(value) }
+    if std.f64.is_nan(value) { writer.nans += 1 }
+    writer.advance(true)?
+}
+
+priv fn ColumnWriter.store_decimal(mut writer: ColumnWriter, value: dv.wide.Wide) -> bool fails { WriteError } {
+    if writer.shape is .Fixed { width } {
+        let bytes = std.bytes.Bytes.with_capacity(16)
+        push_fixed(mut bytes, value, width)
+        return writer.store_raw(bytes.view_of(), false)?
+    }
+    let narrow = writer.shape == .Narrow
+    writer.store_word(if narrow { value.low & 0xffffffff } else { value.low }, narrow)?
+}
+
+pub fn ColumnWriter.push_decimal(mut writer: ColumnWriter, value: dv.wide.Wide) fails { WriteError } {
+    if !(writer.column.kind is .Decimal { .. }) || !fits(value, writer.limit) { fail writer.refused() }
+    if writer.store_decimal(value)? { writer.bounds.add_exact(value) }
+    writer.advance(true)?
+}
+
+fn ColumnWriter.push_raw(mut writer: ColumnWriter, value: [u8], text: bool) fails { WriteError } {
+    let accepted = if text { writer.column.kind is .Text } else { writer.column.kind is .Binary }
+    if !accepted { fail writer.refused() }
+    if value.len > MAX_PAGE_BYTES - PAGE_BYTES * 2 { fail writer.too_large() }
+    if writer.store_raw(value, true)? { writer.bounds.add_raw(value) }
+    writer.raw_bytes += value.len
+    writer.advance(true)?
+}
+
+pub fn ColumnWriter.push_text(mut writer: ColumnWriter, value: str) fails { WriteError } { writer.push_raw(std.bytes.of_str(value), true)? }
+
+pub fn ColumnWriter.push_binary(mut writer: ColumnWriter, value: [u8]) fails { WriteError } { writer.push_raw(value, false)? }
+
+fn ColumnWriter.end_chunk(mut writer: ColumnWriter, offset: u64) -> (Chunk, std.bytes.Bytes, std.bytes.Bytes) fails { WriteError } {
+    writer.end_dictionary()?
+    writer.coded = writer.shape != .Boolean
+    let chunk = std.mem.replace(mut writer.chunk, new_chunk())
+    chunk.offset = offset
+    (chunk, std.mem.replace(mut writer.dictionary_page, std.bytes.Bytes.new()), std.mem.replace(mut writer.pages, std.bytes.Bytes.new()))
+}

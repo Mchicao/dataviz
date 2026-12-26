@@ -1,0 +1,48 @@
+namespace dv.dataviz_server
+
+pub fn run_command(command: Command) needs { Host, std.sys.Signals } fails { Refused } {
+    match command {
+        .Help => { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n")) },
+        .Migrate => migrate_schema()?,
+        .Serve { port } => serve_command(port)?,
+        .Worker => {
+            prepare_worker()?
+            worker_command()?
+        }
+        .MigrateWorkbook { request } => migrate_workbook(request)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let arguments = std.os.args()
+    if arguments.len() == 3 && arguments[0] == IMPORT_COMMAND {
+        let worker = unsigned(arguments[2]) ?? 0
+        if worker == 0 || worker > std.u32.MAX.to_u64() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        return provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, dv.duckdb.Sys, dv.hyper_bridge.Sys, dv.process_sandbox.Sys, std.os.Libc } { import_file(arguments[1], worker.to_u32()) }
+    }
+    let command = parse_command(arguments) catch {
+        problem => {
+            std.sys.Stdio.eprintln(problem.reason)
+            return 2
+        }
+    }
+    if command is .Serve { port: _ } && dv.process_supervisor.supervisor().is_none() {
+        return supervised_serve(arguments) catch {
+            problem => {
+                std.sys.Stdio.eprintln(problem.reason)
+                1
+            }
+        }
+    }
+    let outcome = provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, dv.duckdb.Sys, dv.hyper_bridge.Sys, dv.process_sandbox.Sys, std.os.Libc, dv.openssl.Sys, dv.service_connectors.ProxyTls.OpenSsl } { try run_command(command) }
+    match outcome {
+        .Ok(_) => 0,
+        .Err(problem) => {
+            std.sys.Stdio.eprintln(problem.reason)
+            1
+        }
+    }
+}

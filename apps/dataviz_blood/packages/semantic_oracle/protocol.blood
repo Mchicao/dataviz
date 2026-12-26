@@ -1,0 +1,149 @@
+namespace dv.semantic_oracle
+
+priv const PROTOCOL: str = "dataviz.semantic_oracle.v1"
+priv const MAX_BYTES: u64 = 100663296
+priv const REQUEST: dv.json.Limits = dv.json.Limits { max_depth: 160, max_nodes: 4000000, max_string: 67108864, max_number_len: 4400 }
+priv const DOCUMENT: dv.json.Limits = dv.json.Limits { max_depth: 128, max_nodes: 2000000, max_string: 33554432, max_number_len: 4400 }
+
+priv enum Failure {
+    Reject(str)
+    Oracle(str, str)
+}
+
+priv fn reject(reason: str) -> Failure { .Reject(reason.clone()) }
+
+priv fn policy() -> dv.json.Policy {
+    dv.json.Policy { big_int: .Reject("json_integer_range"), negative_zero: .Integer, non_finite: "json_bad_number" }
+}
+
+priv fn document(source: str, reason: str) -> std.json.Value fails { Failure } {
+    dv.json.parse_with(source, DOCUMENT, policy()) catch { dv.json.ParseError { .. } => fail reject(reason) }
+}
+
+priv fn field(obj: std.json.Value, key: str) -> std.json.Value { obj.get(key) ?? std.json.Value.Null }
+
+priv fn string(obj: std.json.Value, key: str, reason: str) -> str fails { Failure } {
+    let .Some(s) = field(obj, key).as_str() else { fail reject(reason) }
+    s
+}
+
+priv fn required(obj: std.json.Value, key: str, reason: str) -> str fails { Failure } {
+    let .Some(v) = obj.get_view(key) else { fail reject(reason) }
+    text(v)
+}
+
+priv fn list(v: std.json.Value, reason: str) -> Vec<std.json.Value> fails { Failure } {
+    let .List(xs) = v else { fail reject(reason) }
+    [xs.get(i).clone() for i in 0..xs.len()]
+}
+
+priv fn strings(v: std.json.Value, reason: str) -> Vec<str> fails { Failure } {
+    let .List(xs) = v else { fail reject(reason) }
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        let .Str(s) = xs.get(i) else { fail reject(reason) }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn string_list(v: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for s in v { out.push(.Str(s.clone())) }
+    .List(out)
+}
+
+priv fn repr(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => dv.pycompat.repr(s),
+        .Object { keys, values } => {
+            let parts = ["${dv.pycompat.repr(keys.get(i))}: ${repr(values.get(i))}" for i in 0..keys.len()]
+            "{${std.text.join(parts, ", ")}}"
+        }
+        .List(items) => {
+            let parts = [repr(items.get(i)) for i in 0..items.len()]
+            "[${std.text.join(parts, ", ")}]"
+        }
+        _ => dv.pycompat.scalar_text(v) ?? "None",
+    }
+}
+
+priv fn text(v: std.json.Value) -> str { v.as_str() ?? repr(v) }
+
+priv fn iterate(obj: std.json.Value, key: str, reason: str) -> Vec<std.json.Value> fails { Failure } {
+    let .Some(v) = obj.get_view(key) else { return [] }
+    match v {
+        .Object { keys, .. } => [std.json.Value.Str(keys.get(i).clone()) for i in 0..keys.len()],
+        .List(_) => list(v, reason)?,
+        .Str(s) => {
+            let out: Vec<std.json.Value> = []
+            for c in s.chars() {
+                if std.text.Char.check(c) is .Some(ch) {
+                    let item = ""
+                    item.push_char(ch)
+                    out.push(.Str(item))
+                }
+            }
+            out
+        }
+        _ => fail reject(reason),
+    }
+}
+
+priv fn exact_keys(obj: std.json.Value, keys: Vec<str>) fails { Failure } {
+    if obj.len() != keys.len() { fail reject("bad_request_keys") }
+    for key in keys { if obj.get_view(key).is_none() { fail reject("bad_request_keys") } }
+}
+
+priv fn handle(input: [u8]) -> std.json.Value fails { Failure } {
+    if input.len() > MAX_BYTES { fail reject("input_budget") }
+    let request = dv.json.parse_with(input, REQUEST, policy()) catch {
+        dv.json.ParseError { reason } => fail reject(reason),
+    }
+    if !request.is_object() { fail reject("request_not_object") }
+    if (field(request, "protocol").as_str() ?? "") != PROTOCOL { fail reject("protocol_mismatch") }
+    let op = field(request, "op").as_str() ?? ""
+    if op == "plan" {
+        exact_keys(request, ["protocol", "op", "oracle", "manifest"])?
+    } else if op == "report" {
+        exact_keys(request, ["protocol", "op", "oracle", "manifest", "executions", "tables", "files", "oraclePath", "migrationRoot"])?
+    } else { fail reject("unknown_op") }
+    let source = string(request, "oracle", "bad_string_field")?
+    let manifest: Option<str> = if op == "plan" && field(request, "manifest").is_null() {
+        .None
+    } else { .Some(string(request, "manifest", "bad_string_field")?) }
+    let plan = build_plan(source, manifest)?
+    if op == "plan" { return plan_response(plan) }
+    let files = strings(field(request, "files"), "bad_files")?
+    let executions = list(field(request, "executions"), "bad_executions")?
+    let tables = list(field(request, "tables"), "bad_tables")?
+    let path = string(request, "oraclePath", "bad_string_field")?
+    let root = string(request, "migrationRoot", "bad_string_field")?
+    let out = std.json.object()
+    out.push("report", report(plan, files, executions, tables, path, root)?)
+    out.finish()
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.json.object()
+    out.push("protocol", .Str(PROTOCOL.clone()))
+    let result = try handle(input)
+    match result {
+        .Ok(body) => {
+            out.push("status", .Str("ok"))
+            if body is .Object { keys, values } {
+                for i in 0..keys.len() { out.push(keys.get(i), values.get(i)) }
+            }
+        }
+        .Err(.Reject(reason)) => {
+            out.push("status", .Str("rejected"))
+            out.push("reason", .Str(reason.clone()))
+        }
+        .Err(.Oracle(kind, message)) => {
+            out.push("status", .Str("oracle_error"))
+            out.push("class", .Str(kind.clone()))
+            out.push("message", .Str(message.clone()))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), MAX_BYTES)
+}

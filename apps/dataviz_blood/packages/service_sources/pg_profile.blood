@@ -1,0 +1,222 @@
+namespace dv.service_sources
+
+pub const EVERY_PRINCIPAL: str = "*"
+priv const EXTRACT_SECONDS: f64 = 10.0
+priv const ANY_LENGTH: u64 = 18446744073709551615
+
+pub fn neutral_type(data_type: Option<str>, udt_name: Option<str>) -> str {
+    let raw = data_type.clone() ?? (udt_name.clone() ?? "")
+    match dv.pycompat.lower(dv.dax_parser.chars.trimmed(raw)) {
+        "boolean" => "boolean",
+        "bigint" | "integer" | "smallint" | "serial" | "bigserial" => "integer",
+        "numeric" | "decimal" => "decimal",
+        "real" | "double precision" => "float",
+        "date" => "date",
+        "timestamp without time zone" | "timestamp with time zone" | "time without time zone" => "datetime",
+        "bytea" => "binary",
+        _ => "string",
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+@derive(Eq)
+pub struct CredentialRef {
+    pub value: str
+}
+
+pub fn CredentialRef.new(value: str) -> CredentialRef fails { dv.service_core.ServiceError } {
+    let valid = !value.is_empty() && value.len() <= 128 && is_word_byte(value.byte(0))
+    for i in 0..value.len() { if !is_word_byte(value.byte(i)) && !dv.dax_parser.tokens.is_symbol(value.byte(i), "._/-") { valid = false } }
+    if !valid { fail refused("CredentialRef.value must be an opaque identifier (no whitespace, '=', ':' or '@').") }
+    CredentialRef { value: value.clone() }
+}
+
+pub fn CredentialRef.to_json_value(reference: CredentialRef) -> std.json.Value {
+    let out = std.json.object()
+    out.push("value", text_value(reference.value))
+    out.finish()
+}
+
+@derive(Eq)
+pub struct PostgresConfig {
+    pub host: str
+    pub port: u16
+    pub database: str
+    pub username: str
+    pub credential_ref: CredentialRef
+    pub connect_timeout_seconds: f64
+    pub sslmode: str
+}
+
+priv fn is_blank(text: str) -> bool { dv.dax_parser.chars.is_blank_text(text) }
+
+pub fn PostgresConfig.validate(config: PostgresConfig) fails { dv.service_core.ServiceError } {
+    if is_blank(config.host) { fail refused("PostgresConfig.host is required") }
+    if config.port == 0 { fail refused("PostgresConfig.port must be 1..65535") }
+    if is_blank(config.database) { fail refused("PostgresConfig.database is required") }
+    if is_blank(config.username) { fail refused("PostgresConfig.username is required") }
+    if !std.f64.is_finite(config.connect_timeout_seconds) || config.connect_timeout_seconds <= 0.0 {
+        fail refused("PostgresConfig.connect_timeout_seconds must be positive")
+    }
+    match config.sslmode {
+        "disable" | "require" | "verify-ca" | "verify-full" => (),
+        _ => fail refused("PostgresConfig.sslmode must explicitly select TLS verification or disable it"),
+    }
+}
+
+priv fn float_value(value: f64) -> std.json.Value { .Number { value: std.json.Number { text: dv.pycompat.float_repr(value) } } }
+
+pub fn PostgresConfig.to_json_value(config: PostgresConfig) -> std.json.Value {
+    let out = std.json.object()
+    out.push("host", text_value(config.host))
+    out.push("port", std.json.Value.from_u64(config.port.to_u64()))
+    out.push("database", text_value(config.database))
+    out.push("username", text_value(config.username))
+    out.push("credential_ref", config.credential_ref.to_json_value())
+    out.push("connect_timeout_seconds", float_value(config.connect_timeout_seconds))
+    out.push("sslmode", text_value(config.sslmode))
+    out.finish()
+}
+
+@derive(Eq)
+pub struct PostgresColumnInfo {
+    pub name: str
+    pub neutral_type: str
+    pub source_type: str
+    pub nullable: Option<bool>
+    pub precision: Option<u8>
+    pub scale: Option<u8>
+}
+
+@derive(Eq)
+pub struct PostgresTableInfo {
+    pub schema_name: str
+    pub name: str
+    pub columns: Vec<PostgresColumnInfo>
+}
+
+@derive(Eq)
+pub struct PostgresSourceProfile {
+    pub tenant_id: str
+    pub project_id: str
+    pub profile_id: str
+    pub label: str
+    pub allowed_principals: Vec<str>
+    pub config: PostgresConfig
+    pub schema_name: str
+    pub table_name: str
+    pub projection: Vec<PhysicalField>
+    pub max_rows: u64
+    pub max_bytes: u64
+    pub max_seconds: f64
+}
+
+pub fn PostgresSourceProfile.admits(profile: PostgresSourceProfile, principal_id: str) -> bool {
+    for allowed in profile.allowed_principals { if allowed == principal_id || allowed == EVERY_PRINCIPAL { return true } }
+    false
+}
+
+pub fn PostgresSourceProfile.validate(profile: PostgresSourceProfile) fails { dv.service_core.ServiceError } {
+    validate_profile_admission(profile, dv.tabular_ingest.MAX_IMPORT_ROWS, dv.tabular_ingest.MAX_IMPORT_BYTES, EXTRACT_SECONDS)?
+    validate_schema_fields(profile.projection)?
+}
+
+pub fn PostgresSourceProfile.source_id(profile: PostgresSourceProfile) -> str fails { dv.service_core.ServiceError } {
+    let identity = std.json.object()
+    identity.push("tenant", text_value(profile.tenant_id))
+    identity.push("project", text_value(profile.project_id))
+    identity.push("profile", text_value(profile.profile_id))
+    identity.push("config", profile.config.to_json_value())
+    identity.push("schema", text_value(profile.schema_name))
+    identity.push("table", text_value(profile.table_name))
+    identity.push("projection", full_schema_json(profile.projection))
+    "pgsrc_${sha256_hex(canonical_json_bytes(identity.finish())?.view_of())}"
+}
+
+pub fn PostgresSourceProfile.available_entry(profile: PostgresSourceProfile) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = std.json.object()
+    out.push("id", text_value(profile.profile_id))
+    out.push("source_id", text_value(profile.source_id()?))
+    out.push("name", text_value(profile.label))
+    out.push("schema", full_schema_json(profile.projection))
+    out.finish()
+}
+
+priv fn is_pg_identifier(value: str, longest: u64) -> bool {
+    if value.is_empty() || value.len() > longest || (value.byte(0) >= '0' && value.byte(0) <= '9') { return false }
+    for i in 0..value.len() { if !is_word_byte(value.byte(i)) && value.byte(i) != '_' { return false } }
+    true
+}
+
+priv fn has_valid_metadata(profile: PostgresSourceProfile) -> bool {
+    for principal in profile.allowed_principals { if principal.is_empty() { return false } }
+    for field in profile.projection { if !is_pg_identifier(field.name, 128) { return false } }
+    is_pg_identifier(profile.schema_name, 128) && is_pg_identifier(profile.table_name, 128) && !profile.allowed_principals.is_empty()
+        && is_valid_source_name(profile.tenant_id) && is_valid_source_name(profile.project_id)
+        && is_valid_source_name(profile.profile_id) && is_valid_source_name(profile.label)
+        && !profile.projection.is_empty() && profile.projection.len() <= 128
+}
+
+priv fn has_valid_budgets(profile: PostgresSourceProfile, rows: u64, bytes: u64, seconds: f64) -> bool {
+    let wait = profile.config.connect_timeout_seconds
+    profile.max_rows > 0 && profile.max_rows <= rows && profile.max_bytes > 0 && profile.max_bytes <= bytes
+        && std.f64.is_finite(profile.max_seconds) && profile.max_seconds > 0.0 && profile.max_seconds <= seconds
+        && std.f64.is_finite(wait) && wait >= 1.0 && wait <= profile.max_seconds
+}
+
+pub fn validate_profile_admission(profile: PostgresSourceProfile, rows_ceiling: u64, bytes_ceiling: u64, seconds_ceiling: f64) fails { dv.service_core.ServiceError } {
+    profile.config.validate()?
+    if profile.config.sslmode != "verify-full" { fail refused("Configured extracts require verified TLS with sslmode=verify-full") }
+    if !has_valid_metadata(profile) { fail refused("Invalid configured PostgreSQL profile") }
+    let seen = std.BTreeSet.new<str>()
+    for field in profile.projection {
+        if !seen.insert(dv.pycompat.casefold(field.name)) { fail refused("Invalid configured PostgreSQL profile") }
+    }
+    if !has_valid_budgets(profile, rows_ceiling, bytes_ceiling, seconds_ceiling) { fail refused("Invalid configured PostgreSQL budgets") }
+    for field in profile.projection {
+        if field.physical_type == .Float64 || (field.physical_type == .Timestamp && field.time_unit != .Some(.Us)) {
+            fail refused("Configured extracts require exact types and microsecond timestamps")
+        }
+    }
+}
+
+priv fn expected_neutral(kind: PhysicalType) -> Option<str> {
+    match kind {
+        .Int64 => .Some("integer"),
+        .String => .Some("string"),
+        .Decimal => .Some("decimal"),
+        .Boolean => .Some("boolean"),
+        .Date => .Some("date"),
+        .Timestamp => .Some("datetime"),
+        .Float64 => .None,
+    }
+}
+
+priv fn matches_column(field: PhysicalField, column: PostgresColumnInfo) -> bool {
+    if expected_neutral(field.physical_type) != .Some(column.neutral_type.clone()) || column.nullable != .Some(field.nullable) { return false }
+    if field.physical_type == .Decimal { return column.precision == field.precision && column.scale == field.scale }
+    if field.physical_type != .Timestamp { return true }
+    column.source_type == if field.timezone.is_some() { "timestamp with time zone" } else { "timestamp without time zone" }
+}
+
+priv fn needs_text_cast(field: PhysicalField, columns: Vec<PostgresColumnInfo>) -> bool {
+    if field.physical_type != .String { return false }
+    for column in columns {
+        if column.name == field.name {
+            return match column.source_type {
+                "text" | "character varying" | "character" | "name" => false,
+                _ => true,
+            }
+        }
+    }
+    false
+}
+
+pub fn check_schema_drift(projection: Vec<PhysicalField>, columns: Vec<PostgresColumnInfo>) fails { dv.service_core.ServiceError } {
+    for field in projection {
+        let matched = false
+        for column in columns { if column.name == field.name { matched = matches_column(field, column) } }
+        if !matched { fail refused("Configured source schema drift detected.") }
+    }
+}

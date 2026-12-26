@@ -1,0 +1,162 @@
+namespace dv.dataset_snapshot
+
+priv fn named_fixture(name: str) -> Fixture fails { std.NotFound } {
+    for fixture in move fixtures() {
+        if fixture.name == name { return fixture }
+    }
+    fail std.NotFound {}
+}
+
+priv fn decoded(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+
+priv fn digest_of(data: [u8]) -> str {
+    let state = std.crypto.Sha256.new()
+    state.update(data)
+    std.enc.hex_32(state.finish())
+}
+
+priv fn load_text(fixture: Fixture, data: [u8]) -> str {
+    let file = "{\"path\":\"/data.parquet\",\"sha256\":\"${digest_of(data)}\",\"bytes\":${data.len()},\"rows\":${fixture.rows}}"
+    "{\"protocol\":1,\"op\":\"load\",\"output_dir\":\"/out\",\"schema\":${fixture.schema},\"logical_content_sha256\":\"${fixture.logical}\",\"total_rows\":${fixture.rows},\"files\":[$file]}"
+}
+
+priv fn load_status(fixture: Fixture, data: [u8]) -> str fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.write("/data.parquet", std.slice.to_vec(data))?
+        let answer = std.json.Value.parse(process(std.bytes.of_str(load_text(fixture, data))))?
+        let status = given_text(answer, "status") ?? ""
+        let wanted: u64 = if status == "ok" { 1 } else { 0 }
+        if std.sys.Fs.list_lossless("/out")?.entries.len() != wanted { return "unexpected files after $status" }
+        if status == "ok" { "ok" } else { given_text(answer, "code") ?? "" }
+    }
+}
+
+test "files with other encodings, codecs and time types load with the content hash Rust computed" {
+    for fixture in fixtures() {
+        assert "${fixture.name} ${load_status(fixture, decoded(fixture.file)?.view_of())?}" == "${fixture.name} ok"
+    }
+}
+
+priv fn wrongly_accepted(name: str, whole_byte: bool) -> (Vec<u64>, u64)
+    fails { std.NotFound, std.Malformed, std.sys.IoError, std.json.Bad } {
+    let fixture = named_fixture(name)?
+    let data = decoded(fixture.file)?
+    let marks = if whole_byte { fixture.all.clone() } else { fixture.one.clone() }
+    let wrong: Vec<u64> = []
+    let stricter: u64 = 0
+    for at in 0..data.len() {
+        let original = data[at]
+        data[at] = original ^ (if whole_byte { 255u8 } else { 1u8 })
+        let accepted = load_status(fixture, data.view_of())? == "ok"
+        data[at] = original
+        if accepted && marks.byte(at) != '1' { wrong.push(at) }
+        if !accepted && marks.byte(at) == '1' { stricter += 1 }
+    }
+    (wrong, stricter)
+}
+
+test "no changed byte of a plain file is accepted when Rust rejects it" {
+    assert wrongly_accepted("tiny", false)?.0 == []
+    assert wrongly_accepted("tiny", true)?.0 == []
+}
+
+test "no changed byte of a delta encoded file is accepted when Rust rejects it" {
+    assert wrongly_accepted("delta", false)?.0 == []
+    assert wrongly_accepted("delta", true)?.0 == []
+}
+
+test "no changed byte of a dictionary encoded file is accepted when Rust rejects it" {
+    assert wrongly_accepted("dictionary", false)?.0 == []
+    assert wrongly_accepted("dictionary", true)?.0 == []
+}
+
+test "a file cut at any length is rejected" {
+    let fixture = named_fixture("tiny")?
+    let data = decoded(fixture.file)?
+    for size in 1..data.len() { assert load_status(fixture, data[..size])? == "parquet_invalid" }
+}
+
+priv fn hint_accepted(message: [u8]) -> bool {
+    let fields = read_hint_schema(message) catch { Broken { .. } => return false }
+    if fields.len() != 2 || fields[0].name != "i" || fields[1].name != "s" { return false }
+    hinted(.Int64, fields[0].data_type) == .Some(.Int64) && hinted(.Utf8, fields[1].data_type) == .Some(.Utf8)
+}
+
+test "the embedded Arrow schema is verified byte for byte like Rust does" {
+    let message = decoded(HINT)?
+    assert hint_accepted(message.view_of())
+    let wrong: Vec<u64> = []
+    for at in 0..message.len() {
+        let original = message[at]
+        message[at] = original ^ 1
+        if hint_accepted(message.view_of()) != (HINT_ONE.byte(at) == '1') { wrong.push(at) }
+        message[at] = 255 - original
+        if hint_accepted(message.view_of()) != (HINT_ALL.byte(at) == '1') { wrong.push(at + 10000) }
+        message[at] = original
+    }
+    assert wrong == []
+    for size in 0..message.len() { assert hint_accepted(message[..size]) == (size >= 284) }
+}
+
+test "hints change a stored type only where Rust applies them" {
+    let utc: Option<str> = .Some("UTC")
+    let micros = arrow.DataType.Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: utc.clone() }
+    let nanos = arrow.DataType.Timestamp { unit: arrow.TimeUnit.Nanosecond, timezone: .None }
+    let zoned = arrow.DataType.Timestamp { unit: arrow.TimeUnit.Microsecond, timezone: .Some("+00:00") }
+    assert hinted(.Int64, .Known(micros.clone())) == .Some(micros.clone())
+    assert hinted(micros, .Known(zoned.clone())) == .Some(zoned.clone())
+    assert hinted(micros, .Known(nanos.clone())) == .Some(micros.clone())
+    assert hinted(nanos, .Known(zoned.clone())) == .Some(zoned.clone())
+    assert hinted(.Utf8, .Known(micros.clone())) == .Some(.Utf8)
+    assert hinted(.Int64, .Known(.Time32 { unit: arrow.TimeUnit.Second })) == .Some(.Int64)
+    assert hinted(.Int64, .Known(.Time64 { unit: arrow.TimeUnit.Nanosecond })).is_none()
+    assert hinted(.Int64, .Known(.Date64)).is_none() && hinted(.Date32, .Known(.Date64)).is_none()
+    assert hinted(.Binary, .Known(.Utf8)) == .Some(.Utf8) && hinted(.Utf8, .Known(.Binary)) == .Some(.Utf8)
+    assert hinted(.Utf8, .Known(.LargeUtf8)).is_none() && hinted(.Utf8, .Known(.LargeBinary)) == .Some(.Utf8)
+    assert hinted(.Utf8, .TextView).is_none() && hinted(.Utf8, .BinaryView) == .Some(.Utf8) && hinted(.Binary, .BinaryView).is_none()
+    assert hinted(.Decimal128 { precision: 5, scale: 2 }, .OtherDecimal).is_none() && hinted(.Int64, .OtherDecimal) == .Some(.Int64)
+    assert hinted(.Utf8, .Dictionary { value: Box.new(HintType.Known(.Utf8)) }).is_none()
+    assert hinted(.Utf8, .Dictionary { value: Box.new(HintType.Known(.Int64)) }) == .Some(.Utf8)
+    assert hinted(.Utf8, .Other) == .Some(.Utf8)
+}
+
+priv fn chunk_of(values: i64, raw_bytes: i64, stored_bytes: i64) -> ChunkMeta {
+    ChunkMeta { codec: 0, values, raw_bytes, stored_bytes, start: 4 }
+}
+
+priv fn refusal_code(group: GroupMeta, mut total: u64, limits: Limits) -> str {
+    if (try check_group(group, 100, mut total, limits)) is .Err(error) { error.code.clone() } else { "" }
+}
+
+test "row groups that claim more than the limits are refused before they are decoded" {
+    let limits = Limits { max_rows: 10, max_memory_bytes: 1024 }
+    let cases: Vec<(i64, i64, ChunkMeta, u64, str)> = [
+        (10, 1024, chunk_of(10, 600, 50), 0, ""),
+        (11, 0, chunk_of(10, 600, 50), 0, "row_budget"),
+        (-1, 0, chunk_of(10, 600, 50), 0, "row_budget"),
+        (1, 1025, chunk_of(10, 600, 50), 0, "memory_budget"),
+        (1, 0, chunk_of(10, 600, 100), 0, ""),
+        (1, 0, chunk_of(10, 600, 101), 0, "parquet_invalid"),
+        (1, 0, chunk_of(10, 600, -1), 0, "parquet_invalid"),
+        (1, 0, chunk_of(10, 1025, 50), 0, "memory_budget"),
+        (1, 0, chunk_of(11, 600, 50), 0, "row_budget"),
+        (1, 0, chunk_of(10, 600, 50), 424, ""),
+        (1, 0, chunk_of(10, 600, 50), 425, "memory_budget"),
+    ]
+    for (rows, raw_bytes, part, before, expected) in move cases {
+        let total = before
+        assert refusal_code(GroupMeta { rows, raw_bytes, chunks: [part] }, mut total, limits) == expected
+    }
+    let total: u64 = 0
+    let pair = GroupMeta { rows: 1, raw_bytes: 0, chunks: [chunk_of(10, 600, 50), chunk_of(10, 600, 50)] }
+    assert refusal_code(pair, mut total, limits) == "memory_budget"
+}
+
+test "an expired deadline stops the work" {
+    provide { std.sys.Clock.Live } {
+        let gone = Deadline.start(0)
+        assert (try gone.check()) is .Err(error) && error.code == "deadline_exceeded" && error.kind == .Budget
+        assert (try Deadline.start(60000).check()).is_ok()
+    }
+}

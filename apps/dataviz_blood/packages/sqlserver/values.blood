@@ -1,0 +1,171 @@
+namespace dv.sqlserver
+
+pub enum Value {
+    Null
+    Bit { value: bool }
+    Tiny { value: u8 }
+    Small { value: i16 }
+    Int { value: i32 }
+    Big { value: i64 }
+    Real { value: f32 }
+    Float { value: f64 }
+    Decimal { negative: bool, low: u64, high: u64, scale: u8 }
+    Text { value: str }
+    Binary { value: Vec<u8> }
+    Guid { bytes: [u8; 16] }
+    Xml { value: str }
+    Date { days: i32 }
+    Time { ticks: u64 }
+    Timestamp { micros: i64 }
+    Offset { micros: i64, minutes: i16 }
+}
+
+priv fn calendar(bytes: [u8], mut at: u64) -> i32 fails { Error } {
+    let day = number(bytes, mut at, 3)?
+    if day > 3652058 { fail .Protocol }
+    day.to_i32() - 719162
+}
+
+priv fn temporal(bytes: [u8], mut at: u64, col: Column, size: u64) -> Value fails { Error } {
+    if col.tag == 0x28 { return .Date(calendar(bytes, mut at)?) }
+    if col.tag == 0x3a || col.tag == 0x3d || col.tag == 0x6f {
+        if size == 4 {
+            let day = number(bytes, mut at, 2)?.to_i64() - 25567
+            let minute = number(bytes, mut at, 2)?.to_i64()
+            if minute >= 1440 { fail .Protocol }
+            return .Timestamp(day * 86400000000 + minute * 60000000)
+        }
+        let day = number(bytes, mut at, 4)?.to_u32().cast_signed().to_i64() - 25567
+        let fragments = number(bytes, mut at, 4)?.to_i64()
+        if day < -719162 || day > 2932896 || fragments >= 25920000 { fail .Protocol }
+        return .Timestamp(day * 86400000000 + fragments * 1000000 / 300)
+    }
+    let tail: u64 = if col.tag == 0x29 { 0 } else if col.tag == 0x2a { 3 } else { 5 }
+    if size < tail { fail .Protocol }
+    let ticks = number(bytes, mut at, size - tail)?
+    for _ in col.scale..7 { ticks *= 10 }
+    if ticks >= 864000000000 { fail .Protocol }
+    if col.tag == 0x29 { return .Time(ticks) }
+    let micros = calendar(bytes, mut at)?.to_i64() * 86400000000 + ticks.to_i64() / 10
+    if col.tag == 0x2a { return .Timestamp(micros) }
+    let minutes = number(bytes, mut at, 2)?.to_i16()
+    if minutes < -840 || minutes > 840 { fail .Protocol }
+    .Offset { micros, minutes }
+}
+
+priv fn scalar_value(bytes: [u8], mut at: u64, col: Column, size: u64) -> Value fails { Error } {
+    match col.tag {
+        0x32 | 0x68 => .Bit(byte(bytes, mut at)? != 0),
+        0x30 | 0x34 | 0x38 | 0x7f | 0x26 => {
+            let n = number(bytes, mut at, size)?
+            match size {
+                1 => .Tiny(n.to_u8()),
+                2 => .Small(n.to_i16()),
+                4 => .Int(n.to_u32().cast_signed()),
+                8 => .Big(n.cast_signed()),
+                _ => fail .Protocol,
+            }
+        }
+        0x3b | 0x3e | 0x6d => {
+            let bits = number(bytes, mut at, size)?
+            if size == 4 { .Real(std.f32.from_bits(bits.to_u32())) } else { .Float(std.f64.from_bits(bits)) }
+        }
+        0x3c | 0x7a | 0x6e => {
+            let leading = number(bytes, mut at, 4)?
+            let scaled = if size == 4 { leading.to_u32().cast_signed().to_i64() } else { ((leading << 32) | number(bytes, mut at, 4)?).cast_signed() }
+            .Float(scaled.to_f64() / 10000.0)
+        }
+        0x6a | 0x6c => {
+            let sign = byte(bytes, mut at)?
+            if sign > 1 || size < 2 || size > 17 { fail .Protocol }
+            let low = number(bytes, mut at, std.num.min<u64>(size - 1, 8))?
+            let high: u64 = if size > 9 { number(bytes, mut at, size - 9)? } else { 0 }
+            .Decimal { negative: sign == 0, low, high, scale: col.scale }
+        }
+        0x24 => {
+            let raw = take(bytes, mut at, 16)?
+            let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+            let id: [u8; 16] = [0; 16]
+            for i in 0..order.len() { id[i] = raw[order[i]] }
+            .Guid(id)
+        }
+        0x28 | 0x29 | 0x2a | 0x2b | 0x3a | 0x3d | 0x6f => temporal(bytes, mut at, col, size)?,
+        _ => fail .Protocol,
+    }
+}
+
+priv fn blob_value(bytes: [u8], col: Column) -> Value fails { Error } {
+    match col.tag {
+        0xe7 | 0xef | 0x63 => .Text(unicode(bytes)?),
+        0x23 | 0xa7 | 0xaf => .Text(decode_collation(bytes, col.collation, col.sort)?),
+        0xf1 => .Xml(unicode(bytes)?),
+        _ => {
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(bytes)
+            .Binary(raw.into_vec())
+        }
+    }
+}
+
+priv fn plp_value(bytes: [u8], mut at: u64, col: Column, limit: u64) -> Value fails { Error } {
+    let declared = number(bytes, mut at, 8)?
+    if declared == std.u64.MAX { return .Null }
+    let known = declared != std.u64.MAX - 1
+    if known && declared > MAX_VALUE { fail .Protocol }
+    if known && declared > limit { fail .Limit }
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let n = number(bytes, mut at, 4)?
+        if n == 0 { break }
+        if n + raw.len() > MAX_VALUE || (known && n + raw.len() > declared) { fail .Protocol }
+        if n + raw.len() > limit { fail .Limit }
+        raw.push_bytes(take(bytes, mut at, n)?)
+    }
+    if known && raw.len() != declared { fail .Protocol }
+    blob_value(raw, col)?
+}
+
+priv fn cell(bytes: [u8], mut at: u64, col: Column, limit: u64) -> Value fails { Error } {
+    if fixed_width(col.tag) is .Some(width) {
+        if width == 0 { return .Null }
+        return scalar_value(bytes, mut at, col, width)?
+    }
+    let size: u64 = 0
+    match col.tag {
+        0x22 | 0x23 | 0x63 => {
+            let pointer = number(bytes, mut at, 1)?
+            if pointer == 0 { return .Null }
+            let _ = take(bytes, mut at, pointer + 8)?
+            size = number(bytes, mut at, 4)?
+        }
+        0x62 => {
+            size = number(bytes, mut at, 4)?
+            if size == 0 { return .Null }
+        }
+        0xa5 | 0xa7 | 0xad | 0xaf | 0xe7 | 0xef | 0xf0 | 0xf1 => {
+            if col.width == 65535 { return plp_value(bytes, mut at, col, limit)? }
+            size = number(bytes, mut at, 2)?
+            if size == 65535 { return .Null }
+        }
+        _ => {
+            size = number(bytes, mut at, 1)?
+            if size == 0 { return .Null }
+            if size != col.width { fail .Protocol }
+            return scalar_value(bytes, mut at, col, size)?
+        }
+    }
+    if size > MAX_VALUE || size > col.width { fail .Protocol }
+    if size > limit { fail .Limit }
+    blob_value(take(bytes, mut at, size)?, col)?
+}
+
+priv fn row(bytes: [u8], mut at: u64, fields: Vec<Column>, nbc: bool, limit: u64) -> Vec<Value> fails { Error } {
+    if fields.is_empty() { fail .Protocol }
+    let mask = take(bytes, mut at, if nbc { (fields.len() + 7) / 8 } else { 0 })?
+    let found: Vec<Value> = []
+    for i in 0..fields.len() {
+        if nbc && (mask[i / 8] & (1 << (i % 8).to_u8())) != 0 { found.push(.Null) }
+        else { found.push(cell(bytes, mut at, fields[i], limit)?) }
+    }
+    found
+}

@@ -1,4 +1,4 @@
-export const CUSTOM_VISUAL_SPEC_SCHEMA_VERSION = '1.0.0';
+const CUSTOM_VISUAL_SPEC_SCHEMA_VERSION = '1.0.0';
 export const CUSTOM_VISUAL_SPEC_SCHEMA_VERSION_V2 = '2.0.0';
 
 export const CUSTOM_MAX_DATA_POINTS = 50_000;
@@ -11,8 +11,8 @@ export const CANONICAL_LAYER_ROLES = [
   'size', 'target_metric', 'tooltip', 'value', 'x_axis', 'y_axis',
 ] as const;
 export type CanonicalLayerRole = (typeof CANONICAL_LAYER_ROLES)[number];
-export const CUSTOM_LAYER_MARKS = ['bar', 'line', 'area', 'point'] as const;
-export type CustomLayerMark = (typeof CUSTOM_LAYER_MARKS)[number] | 'text' | 'rect' | 'rule';
+const CUSTOM_LAYER_MARKS = ['bar', 'line', 'area', 'point'] as const;
+export type CustomLayerMark = (typeof CUSTOM_LAYER_MARKS)[number] | 'text' | 'rect' | 'rule' | 'arc';
 export type Side = 'left' | 'right';
 export interface CustomAxis {
   format?: 'number' | 'currency' | 'percent' | 'compact';
@@ -32,10 +32,21 @@ type Cartesian = Channels & {
   size_role?: CanonicalLayerRole;
   position?: 'group' | 'stack' | 'overlay';
   show_points?: boolean;
-  mark: Exclude<CustomLayerMark, 'rect' | 'rule'>;
+  mark: Exclude<CustomLayerMark, 'rect' | 'rule' | 'arc'>;
 };
 
-export type CustomVisualLayer = { color?: string; axis?: Side } & (
+export interface ArcLayer {
+  mark: 'arc';
+  theta_role: CanonicalLayerRole;
+  color_role: CanonicalLayerRole;
+  label_role?: CanonicalLayerRole;
+  tooltip_role?: CanonicalLayerRole;
+  inner_radius?: number;
+  color?: string;
+  axis?: never;
+}
+
+export type CustomVisualLayer = ArcLayer | { color?: string; axis?: Side } & (
   | Cartesian
   | (Channels & { mark: 'rect'; y2_role: CanonicalLayerRole })
   | { mark: 'rect'; y_min: number; y_max: number; label?: string }
@@ -52,7 +63,7 @@ export interface CustomVisualSpec {
   selection?: { role: CanonicalLayerRole };
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -61,9 +72,11 @@ function check(valid: unknown, field: string): asserts valid {
 }
 
 type Test = (value: unknown) => boolean;
-function fields(value: unknown, rules: Record<string, Test>, required: string[] = []): asserts value is Record<string, unknown> {
+type Rules = Record<string, Test>;
+function fields(value: unknown, required: Rules, optional: Rules = {}) {
   check(isRecord(value), 'objeto');
-  for (const key of required) {check(Object.hasOwn(value, key), key);}
+  for (const key of Object.keys(required)) {check(Object.hasOwn(value, key), key);}
+  const rules = { ...required, ...optional };
   for (const [key, item] of Object.entries(value)) {
     check(Object.hasOwn(rules, key) && rules[key](item), key);
   }
@@ -83,72 +96,63 @@ function parseLayer(raw: unknown, v2: boolean): CustomVisualLayer {
   check(isRecord(raw), 'layer');
   const layer = { ...raw };
   const { mark } = layer;
-  const rules: Record<string, Test> = { mark: oneOf(...CUSTOM_LAYER_MARKS), color };
-  let required = ['mark', 'x_role', 'y_role'];
-  if (v2) {
-    if (!('axis' in layer)) {layer.axis = 'left';}
-    rules.axis = sides;
-    rules.mark = oneOf(...CUSTOM_LAYER_MARKS, 'text', 'rect', 'rule');
-    if (mark === 'rule') {
-      rules.label = label;
-      if ('value' in layer) {
-        rules.value = Number.isFinite;
-      } else {
-        Object.assign(rules, xy);
-      }
-      required = ['value' in layer ? 'value' : 'y_role'];
-    } else if (mark === 'rect' && ('y_min' in layer || 'y_max' in layer)) {
-      required = ['y_min', 'y_max'];
-      Object.assign(rules, { label, y_min: Number.isFinite, y_max: Number.isFinite });
-      check(typeof layer.y_min === 'number' && typeof layer.y_max === 'number' && layer.y_min <= layer.y_max, 'y_min');
-    } else {
-      Object.assign(rules, xy, channels);
-      if (mark === 'rect') {
-        rules.y2_role = role;
-        required.push('y2_role');
-      } else {
-        rules.size_role = role;
-        rules.label_role = role;
-        if (mark === 'bar' || mark === 'area') {rules.position = oneOf('group', 'stack', 'overlay');}
-        if (mark === 'line' || mark === 'area') {rules.show_points = showPoints;}
-      }
+  const base = { color, axis: sides };
+  const finite = Number.isFinite;
+  if (!v2) {
+    for (const key of ['color', 'show_points']) {
+      if (layer[key] === null || layer[key] === undefined) {delete layer[key];}
     }
+    fields(layer, { mark: oneOf(...CUSTOM_LAYER_MARKS), ...xy }, { color, show_points: showPoints });
+  } else if (mark === 'arc') {
+    fields(layer, { mark: oneOf('arc'), theta_role: role, color_role: role }, {
+      color, label_role: role, tooltip_role: role,
+      inner_radius: (n) => typeof n === 'number' && n >= 0 && n <= 0.9,
+    });
   } else {
-    if (layer.color === null || layer.color === undefined) {delete layer.color;}
-    if (layer.show_points === null || layer.show_points === undefined) {delete layer.show_points;}
-    Object.assign(rules, xy, { show_points: showPoints });
+    if (!('axis' in layer)) {layer.axis = 'left';}
+    if (mark === 'rule') {
+      const rule = { ...base, label };
+      if ('value' in layer) {fields(layer, { mark: oneOf(mark), value: finite }, rule);}
+      else {fields(layer, { mark: oneOf(mark), y_role: role }, { ...rule, x_role: role });}
+    } else if (mark === 'rect') {
+      if ('y_min' in layer || 'y_max' in layer) {
+        check(typeof layer.y_min === 'number' && typeof layer.y_max === 'number' && layer.y_min <= layer.y_max, 'y_min');
+        fields(layer, { mark: oneOf(mark), y_min: finite, y_max: finite }, { ...base, label });
+      } else {
+        fields(layer, { mark: oneOf(mark), ...xy, y2_role: role }, { ...base, ...channels });
+      }
+    } else {
+      const rules: Rules = { ...base, ...channels, size_role: role, label_role: role };
+      if (mark === 'bar' || mark === 'area') {rules.position = oneOf('group', 'stack', 'overlay');}
+      if (mark === 'line' || mark === 'area') {rules.show_points = showPoints;}
+      fields(layer, { mark: oneOf(...CUSTOM_LAYER_MARKS, 'text'), ...xy }, rules);
+    }
   }
-  fields(layer, rules, required);
   return layer as CustomVisualLayer;
 }
 
 export function parseCustomVisualSpec(payload: unknown): CustomVisualSpec {
   check(isRecord(payload), 'objeto');
   const v2 = payload.schema_version === CUSTOM_VISUAL_SPEC_SCHEMA_VERSION_V2;
-  const rules: Record<string, Test> = {
+  fields(payload, {
     schema_version: oneOf(CUSTOM_VISUAL_SPEC_SCHEMA_VERSION, CUSTOM_VISUAL_SPEC_SCHEMA_VERSION_V2),
     max_data_points: (n) => typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= CUSTOM_MAX_DATA_POINTS,
     layers: (items) => Array.isArray(items) && items.length >= 1 && items.length <= CUSTOM_MAX_LAYERS,
-  };
-  const required = Object.keys(rules);
-  if (v2) {
-    rules.palette = oneOf('categorical', 'sequential', 'diverging');
-    rules.axes = isRecord;
-    rules.selection = isRecord;
-  }
-  fields(payload, rules, required);
+  }, v2 ? { palette: oneOf('categorical', 'sequential', 'diverging'), axes: isRecord, selection: isRecord } : {});
   const spec = { ...payload, layers: Array.from(payload.layers as unknown[], (item) => parseLayer(item, v2)) } as CustomVisualSpec;
+  const polar = spec.layers[0].mark === 'arc';
+  check(spec.layers.every((layer) => (layer.mark === 'arc') === polar), 'layers');
   if (spec.axes) {
     for (const [side, axis] of Object.entries(spec.axes)) {
       check(sides(side), side);
-      fields(axis, {
+      fields(axis, {}, {
         format: oneOf('number', 'currency', 'percent', 'compact'),
         title: (s) => typeof s === 'string' && !!s.trim() && label(s),
       });
     }
   }
   if (spec.selection) {
-    fields(spec.selection, { role: oneOf(...uniqueRolesForSpec(spec)) }, ['role']);
+    fields(spec.selection, { role: oneOf(...uniqueRolesForSpec(spec)) });
   }
   return spec;
 }
@@ -163,8 +167,8 @@ export function uniqueRolesForSpec(spec: CustomVisualSpec): CanonicalLayerRole[]
   return [...roles];
 }
 
-export function renderUnitsPerRow(layer: CustomVisualLayer): number {
-  if (!('y_role' in layer)) {return 0;}
+function renderUnitsPerRow(layer: CustomVisualLayer): number {
+  if ('value' in layer || 'y_min' in layer) {return 0;}
   const points = (layer.mark === 'line' || layer.mark === 'area') && layer.show_points;
   return 1 + Number(!!points) + Number('label_role' in layer);
 }
@@ -185,7 +189,6 @@ export interface CustomCostReport {
   within_query_budget: boolean;
   within_render_budget: boolean;
   truncated: boolean;
-  warnings: string[];
 }
 
 function buildReport(
@@ -198,27 +201,6 @@ function buildReport(
 ): CustomCostReport {
   const withinQuery = queryCells <= CUSTOM_QUERY_CELL_BUDGET;
   const withinRender = renderUnits <= CUSTOM_RENDER_BUDGET_UNITS;
-  const warnings: string[] = [];
-  if (basis === 'structural') {
-    warnings.push(
-      `Costo estructural: hasta ${renderUnits} unidades de render (presupuesto ${CUSTOM_RENDER_BUDGET_UNITS}) `
-      + `y ${queryCells} celdas de consulta (presupuesto ${CUSTOM_QUERY_CELL_BUDGET}) `
-      + `para ${dataPoints} puntos declarados en ${uniqueRoles} roles.`,
-    );
-  }
-  if (!withinRender) {
-    warnings.push(
-      `Excede el presupuesto de render: ${renderUnits} unidades sobre un máximo de ${CUSTOM_RENDER_BUDGET_UNITS}.`,
-    );
-  }
-  if (!withinQuery) {
-    warnings.push(
-      `Excede el presupuesto de celdas de consulta: ${queryCells} sobre un máximo de ${CUSTOM_QUERY_CELL_BUDGET}.`,
-    );
-  }
-  if (truncated) {
-    warnings.push('Los datos se truncaron al límite de puntos declarado (muestreo por límite).');
-  }
   return {
     basis,
     data_points: dataPoints,
@@ -226,7 +208,6 @@ function buildReport(
     render_units: renderUnits,
     truncated,
     unique_roles: uniqueRoles,
-    warnings,
     within_query_budget: withinQuery,
     within_render_budget: withinRender,
   };
@@ -270,23 +251,6 @@ export interface CustomVisualOpLike {
   payload?: { kind?: string; title?: string; custom_spec?: unknown } | undefined;
 }
 
-export function customVisualOpsCostWarnings(visualOps: readonly CustomVisualOpLike[]): string[] {
-  const warnings: string[] = [];
-  for (const op of visualOps) {
-    if (op.kind === 'remove' || op.payload?.kind !== 'custom_visual') {continue;}
-    if (op.payload.custom_spec === undefined || op.payload.custom_spec === null) {continue;}
-    let spec: CustomVisualSpec;
-    try {
-      spec = parseCustomVisualSpec(op.payload.custom_spec);
-    } catch {
-      continue;
-    }
-    const label = op.payload.title?.trim() || 'custom_visual';
-    warnings.push(`«${label}»: ${estimateStructuralCost(spec).warnings[0]}`, ...budgetExceededWarnings(spec));
-  }
-  return warnings;
-}
-
 export function customVisualOpsRequireConfirmation(
   visualOps: readonly CustomVisualOpLike[],
 ): boolean {
@@ -299,40 +263,4 @@ export function customVisualOpsRequireConfirmation(
       return false;
     }
   });
-}
-
-export function budgetExceededWarnings(spec: CustomVisualSpec): string[] {
-  return estimateStructuralCost(spec).warnings.filter((warning) => warning.startsWith('Excede'));
-}
-
-export function compareRemoteCostReport(
-  costReport: unknown,
-  visualOps: readonly CustomVisualOpLike[],
-): string | null {
-  if (!isRecord(costReport)) {return null;}
-  let renderUnits = 0;
-  let queryCells = 0;
-  for (const op of visualOps) {
-    if (op.kind === 'remove' || op.payload?.kind !== 'custom_visual') {continue;}
-    if (op.payload.custom_spec === undefined || op.payload.custom_spec === null) {continue;}
-    try {
-      const report = estimateStructuralCost(parseCustomVisualSpec(op.payload.custom_spec));
-      renderUnits += report.render_units;
-      queryCells += report.query_cells;
-    } catch {
-      continue;
-    }
-  }
-  const totals = isRecord(costReport.totals) ? costReport.totals : {};
-  const readNumber = (value: unknown): number | null => (
-    typeof value === 'number' && Number.isFinite(value) ? value : null
-  );
-  const reportedRender = readNumber(costReport.render_units)
-    ?? readNumber(totals.estimated_render_units);
-  const reportedCells = readNumber(costReport.query_cells)
-    ?? readNumber(totals.estimated_query_cells);
-  if (reportedRender === renderUnits && reportedCells === queryCells) {return null;}
-  return 'El costo reportado por el modelo '
-    + `(${reportedRender ?? '—'} unidades de render, ${reportedCells ?? '—'} celdas) no coincide con el cálculo local `
-    + `(${renderUnits} unidades, ${queryCells} celdas); se usa el cálculo local.`;
 }

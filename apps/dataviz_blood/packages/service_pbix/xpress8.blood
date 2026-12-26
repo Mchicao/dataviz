@@ -1,0 +1,114 @@
+namespace dv.service_pbix
+
+priv const MIN_WIDE_LENGTH: u64 = 277
+priv const FIRST_CAPACITY: u64 = 1048576
+
+priv struct Xpress8Reader {
+    at: u64 = 0
+    flags: u32 = 0
+    flag_bits: u32 = 0
+    nibble: Option<u8> = .None
+}
+
+priv fn Xpress8Reader.byte(mut reader: Xpress8Reader, input: [u8]) -> u8 fails { PbixModelError } {
+    if reader.at >= input.len { fail invalid("xpress8_truncated") }
+    reader.at += 1
+    input[reader.at - 1]
+}
+
+priv fn Xpress8Reader.short(mut reader: Xpress8Reader, input: [u8]) -> u64 fails { PbixModelError } {
+    if input.len - reader.at < 2 { fail invalid("xpress8_truncated") }
+    reader.at += 2
+    std.bytes.load_u16_le(input, reader.at - 2).to_u64()
+}
+
+priv fn Xpress8Reader.is_match(mut reader: Xpress8Reader, input: [u8]) -> bool fails { PbixModelError } {
+    if reader.flag_bits == 0 {
+        if input.len - reader.at < 4 { fail invalid("xpress8_truncated") }
+        reader.flags = std.bytes.load_u32_le(input, reader.at)
+        reader.at += 4
+        reader.flag_bits = 32
+    }
+    reader.flag_bits -= 1
+    (reader.flags >> reader.flag_bits) & 1 == 1
+}
+
+priv fn Xpress8Reader.long_length(mut reader: Xpress8Reader, input: [u8]) -> u64 fails { PbixModelError } {
+    let nibble: u8 = 0
+    if reader.nibble is .Some(held) {
+        nibble = held
+        reader.nibble = .None
+    } else {
+        let pair = reader.byte(input)?
+        reader.nibble = .Some(pair >> 4)
+        nibble = pair & 0x0f
+    }
+    if nibble < 15 { return 7 + nibble.to_u64() }
+    let extra = reader.byte(input)?
+    if extra < 255 { return 22 + extra.to_u64() }
+    let wide = reader.short(input)?
+    if wide < MIN_WIDE_LENGTH { fail invalid("xpress8_invalid_length") }
+    wide
+}
+
+priv fn xpress8_block(input: [u8], expected_len: u64, budget: DecodeBudget, mut out: Vec<u8>) needs { std.sys.Clock } fails { PbixModelError } {
+    let base = out.len()
+    let reader = Xpress8Reader {}
+    while out.len() - base < expected_len {
+        if (out.len() - base) & 0xffff == 0 { budget.check_deadline()? }
+        if !reader.is_match(input)? {
+            out.push(reader.byte(input)?)
+            continue
+        }
+        let token = reader.short(input)?
+        let offset = (token >> 3) + 1
+        let length = token & 7
+        if length == 7 { length = reader.long_length(input)? }
+        length += 3
+        let done = out.len() - base
+        if offset > done { fail invalid("xpress8_invalid_offset") }
+        if length > expected_len - done { fail invalid("xpress8_output_overflow") }
+        repeat_from_history(mut out, offset, length)
+    }
+}
+
+pub fn xpress8_decompress(input: [u8], expected_len: u64, mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    budget.reserve(expected_len)?
+    let out = Vec.with_capacity<u8>(std.num.min(expected_len, FIRST_CAPACITY))
+    xpress8_block(input, expected_len, budget, mut out)?
+    budget.release(expected_len)
+    out
+}
+
+pub fn xpress8_decompress_chunked(input: [u8], expected_len: u64, mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    budget.check_deadline()?
+    budget.reserve(expected_len)?
+    let out = Vec.with_capacity<u8>(std.num.min(expected_len, FIRST_CAPACITY))
+    let at: u64 = 0
+    while input.len - at >= 4 {
+        budget.check_deadline()?
+        let plain_len = std.bytes.load_u16_le(input, at).to_u64()
+        let packed_len = std.bytes.load_u16_le(input, at + 2).to_u64()
+        at += 4
+        if plain_len == 0 {
+            if packed_len == 0 { break }
+            fail invalid("xpress8_invalid_chunk")
+        }
+        if packed_len > input.len - at { fail invalid("xpress8_truncated") }
+        if plain_len > expected_len - out.len() { fail invalid("xpress8_size_mismatch") }
+        let chunk = input[at..at + packed_len]
+        at += packed_len
+        if plain_len == packed_len {
+            out.push_bytes(chunk)
+        } else {
+            budget.check_deadline()?
+            budget.reserve(plain_len)?
+            xpress8_block(chunk, plain_len, budget, mut out)?
+            budget.release(plain_len)
+        }
+    }
+    if out.len() != expected_len { fail invalid("xpress8_size_mismatch") }
+    budget.release(expected_len)
+    out
+}

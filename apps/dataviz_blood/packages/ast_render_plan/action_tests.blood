@@ -1,0 +1,157 @@
+namespace dv.ast_render_plan
+
+priv fn action_request(action: str) -> std.json.Value fails { Fail } {
+    let input = sample("{'rows':['none:Region:nk'],'columns':['sum:Sales:qk'],'datasources':['ds']}", PLACED, "{}")?
+    let other = look(input, "worksheets/0")
+    change(mut other, "name", text_json("Other"))
+    change(mut input, "worksheets/+", other)
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("Other")), ("attributes", tag(PLACED)?)]))
+    change(mut input, "datasources/0/fields/0/attributes", tag("{'caption':'Area','datatype':'string'}")?)
+    change_text(mut input, "model/parameters", "[{'name':'Chosen','is_set':true,'default':'empty'},{'name':'Zone','is_set':false,'default':'filled'}]")?
+    change(mut input, "parameters/+", object_json([("name", text_json("[Zone]")), ("attributes", tag("{'value':'East','allowed':['East','West']}")?), ("secured", bool_json(false))]))
+    let attrs = merged("{'source_dashboard':'Dash','source_worksheet':'Sheet','activation':'on-select'}", action)?
+    change(mut input, "actions/+", object_json([("name", text_json("[Action1]")), ("attributes", tag(attrs)?)]))
+    input
+}
+
+priv fn applied(output: std.json.Value, kind: str) -> Vec<std.json.Value> {
+    [item.clone() for item in every(output, "interactions") if is_text_at(item, "kind", kind) && (text_at(item, "name") ?? "").contains("action_")]
+}
+
+test "filter and highlight actions reach the sheets they name" {
+    let output = compile(action_request("{'command':'tsc:tsl-filter','command_target':'Dash'}")?)?
+    assert notice(output, "action") == ""
+    let rules = applied(output, "filter")
+    assert rules.len() == 1
+    assert shown(rules[0], "source") == "'Dash::Sheet'"
+    assert shown(rules[0], "target") == "'Dash::Other'"
+    let elsewhere = compile(action_request("{'command':'tsc:tsl-filter','command_target':'Missing'}")?)?
+    assert notice(elsewhere, "action") == FILTER_ACTION
+    assert applied(elsewhere, "filter").is_empty()
+    let brushed = compile(action_request("{'command':'tsc:brush','command_field_captions':'Area'}")?)?
+    assert notice(brushed, "action") == ""
+    assert applied(brushed, "highlight").len() == 1
+    assert shown(applied(brushed, "highlight")[0], "data_role") == "'field:Region'"
+    assert shown(brushed, "interaction_pages/0/cross_filters/0/behavior") == "'highlight'"
+    let unknown = compile(action_request("{'command':'tsc:brush','command_field_captions':'City'}")?)?
+    assert notice(unknown, "action") == HIGHLIGHT_ACTION
+    assert applied(unknown, "highlight").is_empty()
+    let unplaced = compile(action_request("{'command':'tsc:tsl-filter','source_worksheet':'Gone'}")?)?
+    assert notice(unplaced, "action") == UNPLACED_ACTION
+}
+
+priv fn opened(link: str) -> std.json.Value fails { Fail } {
+    compile(action_request("{'caption':'Open','target_url':'$link','url_escape':true,'activation':'explicitly'}")?)?
+}
+
+test "url actions keep the link and the fields that fill it" {
+    let output = opened("https://example.test/a?q=<[ds].[none:Region:nk]>&again=<Area>")?
+    assert notice(output, "action") == ""
+    let action = applied(output, "open_url")[0].clone()
+    assert shown(action, "source") == "'Dash::Sheet'"
+    assert shown(action, "values") == "[['string','Open'],['string','menu'],['string','https://example.test/a?q='],['string','encoded:field:Region'],['string','&again='],['string','encoded:field:Region'],['string','']]"
+    for link in ["javascript:alert(1)", "https://<Area>.example.test/", "https://example.test<Area>", "https://example.test/<[Parameters].[Zone]>", "https://example.test/<SUM(Sales)>", "https://example.test/<City>", "https://example.test/<Area", "https://user@example.test/", "https:///path"] {
+        let kept = opened(link)?
+        assert notice(kept, "action") == URL_ACTION
+        assert applied(kept, "open_url").is_empty()
+    }
+}
+
+priv fn parameter_change(pill: str, extra: str) -> std.json.Value fails { Fail } {
+    let base = "{'action_kind':'parameter','param_source_field':'$pill','param_target_parameter':'[Parameters].[Zone]'}"
+    compile(action_request(merged(base, extra)?)?)?
+}
+
+test "parameter actions read the selected mark" {
+    let output = parameter_change("[ds].[none:Region:nk]", "{'clear_option':'set-value','clear_value':'s:~West~'}")?
+    assert notice(output, "action") == ""
+    let action = applied(output, "set_parameter")[0].clone()
+    assert shown(action, "data_role") == "'parameter:Zone'"
+    assert shown(action, "values") == "[['string','[Action1]'],['string','select'],['string','field:Region'],['string','West'],['string','East'],['string','West']]"
+    let total = parameter_change("[ds].[sum:Sales:qk]", "{}")?
+    assert notice(total, "action") == ""
+    assert shown(applied(total, "set_parameter")[0], "values/2/1") == "'measure:Sales'"
+    for item in [("[ds].[avg:Sales:qk]", "{}"), ("[other].[none:Region:nk]", "{}"), ("[ds].[none:City:nk]", "{}"), ("[ds].[none:Region:nk]", "{'aggregation':'count'}"), ("[ds].[none:Region:nk]", "{'activation':'on-hover'}")] {
+        let kept = parameter_change(item.0, item.1)?
+        assert notice(kept, "action") != ""
+        assert applied(kept, "set_parameter").is_empty()
+    }
+}
+
+test "set actions read the selected mark" {
+    let base = "{'action_kind':'set','param_target_group':'[ds].[Chosen]','param_selection_clear_set_option':'exclude-all','set_field':'Region','set_mode':'assign'}"
+    let output = compile(action_request(base)?)?
+    assert notice(output, "action") == ""
+    let action = applied(output, "set_members")[0].clone()
+    assert shown(action, "data_role") == "'parameter:Chosen'"
+    assert shown(action, "values/2/1") == "'field:Region'"
+    let kept = compile(action_request(base.replace("exclude-all", "include-all"))?)?
+    assert notice(kept, "action") == SET_ACTION
+    assert applied(kept, "set_members").is_empty()
+}
+
+priv fn add_dashboard(mut input: std.json.Value, name: str, zones: str) fails { Fail } {
+    change(mut input, "dashboards/+", object_json([("name", text_json(name)), ("attributes", tag("{}")?), ("zones", read_sample(zones)?)]))
+}
+
+test "navigation actions open a migrated page" {
+    let input = action_request("{'action_kind':'navigation','navigation_targets':['Detail','false']}")?
+    add_dashboard(mut input, "Detail", "[]")?
+    let output = compile(input)?
+    assert notice(output, "action") == ""
+    assert shown(applied(output, "page_navigation")[0], "target") == "'Detail'"
+    let hidden = compile(action_request("{'action_kind':'navigation','navigation_targets':['Other']}")?)?
+    assert notice(hidden, "action") == NAVIGATION_ACTION
+    assert applied(hidden, "page_navigation").is_empty()
+}
+
+test "story points become ordered pages" {
+    let input = action_request("{'command':'tsc:tsl-filter'}")?
+    add_dashboard(mut input, "Tale", "[{'name':'','attributes':null}]")?
+    let board = "{'type-v2':'flipboard','story_points':[{'id':'1','caption':'Start here','sheet':'Dash','has_changes':false},{'id':'2','caption':'','sheet':'Other','has_changes':true},{'id':'3','caption':'The end','sheet':'','has_changes':false}]}"
+    change(mut input, "dashboards/1/zones/0/attributes", tag(board)?)
+    let output = compile(input)?
+    let pages = [("Dash", "Dash", "Dash::Sheet"), ("Tale::point_1", "Start here", "Tale::point_1::Sheet"), ("Tale::point_2", "Tale 2", "Tale::point_2::Other"), ("Tale::point_3", "The end", "Tale::point_3::text_0")]
+    assert every(output, "presentation_pages").len() == 4
+    let index: u64 = 0
+    for page in pages {
+        let found = look(output, "presentation_pages/$index")
+        assert is_text_at(found, "name", page.0)
+        assert is_text_at(found, "display_name", page.1)
+        assert shown(found, "visuals/0/visual_id") == "'${page.2}'"
+        index += 1
+    }
+    assert applied(output, "filter").len() == 2
+    assert shown(applied(output, "filter")[1], "source") == "'Tale::point_1::Sheet'"
+    assert is_only([text_at(item, "reason") ?? "" for item in every(output, "capabilities") if !is_text_at(item, "status", "supported")], STORY_CHANGES)
+    change(mut input, "dashboards/1/zones/0/attributes", tag("{'type-v2':'flipboard'}")?)
+    let reasons = [text_at(item, "reason") ?? "" for item in every(compile(input)?, "capabilities")]
+    assert holds_text(reasons, "stories are not migrated")
+}
+
+priv fn with_button(button: str) -> std.json.Value fails { Fail } {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'datasources':['ds']}", PLACED, "{}")?
+    change(mut input, "dashboards/0/attributes", tag("{}")?)
+    change(mut input, "dashboards/0/zones/+", object_json([("name", text_json("9")), ("attributes", tag("{'type':'dashboard-object','button':$button}")?)]))
+    add_dashboard(mut input, "Detail", "[]")?
+    compile(input)?
+}
+
+test "dashboard buttons open a migrated page" {
+    let output = with_button("{'opens_sheet':true,'sheet':'Detail','label':'More'}")?
+    assert shown(output, "visuals/1/kind") == "'custom_visual'"
+    assert shown(output, "visuals/1/title") == "'More'"
+    assert look(output, "visuals/1/query").is_null()
+    let rules = [item.clone() for item in every(output, "interactions") if is_text_at(item, "kind", "page_navigation")]
+    assert shown(rules[0], "source") == "'Dash::button_1'"
+    assert shown(output, "visuals/1/name") == "'Dash::button_1'"
+    assert shown(rules[0], "target") == "'Detail'"
+    assert shown(output, "interaction_pages/0/navigations") == "[{'action_id':'Dash::button_1::open','trigger_source_id':'Dash::button_1','target_page_id':'Detail'}]"
+    assert look(output, "interaction_pages/1/navigations").is_null()
+    assert shown(with_button("{'opens_sheet':true,'sheet':'Detail','label':null}")?, "visuals/1/title") == "'Detail'"
+    for item in [("{'opens_sheet':true,'sheet':'Sheet','label':null}", BUTTON_TARGET), ("{'opens_sheet':true,'sheet':null,'label':null}", BUTTON_TARGET), ("{'opens_sheet':false,'sheet':null,'label':null}", BUTTON_ACTION)] {
+        let kept = with_button(item.0)?
+        assert every(kept, "visuals").len() == 1
+        assert holds_text([text_at(entry, "reason") ?? "" for entry in every(kept, "capabilities") if is_text_at(entry, "kind", "dashboard")], item.1)
+    }
+}

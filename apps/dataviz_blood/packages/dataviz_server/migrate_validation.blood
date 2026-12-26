@@ -1,0 +1,169 @@
+namespace dv.dataviz_server
+
+priv const VALIDATION_BYTES: u64 = 67108864
+priv const VALIDATION_CELLS: u64 = 2000000
+priv const VALIDATION_ROWS: u64 = 100000
+
+priv fn list_field(value: std.json.Value, key: str, message: str) -> Vec<std.json.Value> fails { Refused } {
+    let found = field(value, key)
+    if !found.is_array() { fail refuse(message) }
+    list_of(found)
+}
+
+priv fn schema_dataset(entity: std.json.Value) -> (str, std.json.Value) fails { Refused } {
+    let table = field(entity, "name").as_str() ?? fail refuse("Missing table name")
+    let columns: Vec<std.json.Value> = []
+    for column in list_field(entity, "fields", "Missing fields")? {
+        if field(column, "expression").is_null() { columns.push(field(column, "name")) }
+    }
+    if columns.is_empty() { fail refuse("Schema-only export requires physical columns") }
+    (table, record_of([("name", dv.service_http.string(table)), ("columns", dv.service_http.list_value(columns)), ("rows", dv.service_http.list_value([]))]).finish())
+}
+
+priv fn schema_only_project(data: dv.service_migration.VersionMaterialization, name: str) -> Vec<(str, str)> fails { Refused } {
+    let datasets = dv.service_http.Record.new()
+    for entity in list_field(data.semantic_model, "entities", "Missing entities")? {
+        let (table, content) = schema_dataset(entity)?
+        datasets.put(table, content)
+    }
+    let request = record_of([
+        ("protocol", dv.service_http.string("dataviz.pbip_export.v1")),
+        ("operation", dv.service_http.string("build_project")),
+        ("origin", dv.service_http.string("tableau")),
+        ("display_name", dv.service_http.string(name)),
+        ("model", data.semantic_model.clone()),
+        ("datasets", datasets.finish()),
+        ("presentation", data.presentation_ir.clone()),
+        ("interaction", data.interaction_ir.clone()),
+    ]).finish()
+    let answer = std.json.Value.parse_bytes(dv.pbip_exporter.run(std.bytes.of_str(request.encode())).view_of()) catch { _ => fail refuse("Schema-only PBIP export failed") }
+    let out: Vec<(str, str)> = []
+    let has_entry = false
+    for file in list_field(field(answer, "project"), "files", "Schema-only PBIP export failed")? {
+        let relative = safe_relative_path(field(file, "relative_path").as_str() ?? fail refuse("Invalid project path"))?
+        let content = field(file, "content").as_str() ?? fail refuse("Invalid project content")
+        if relative.ends_with(".pbip") { has_entry = true }
+        out.push(("pbip/$relative", content))
+    }
+    if !has_entry { fail refuse("Missing schema-only PBIP entry point") }
+    out.push(("pbip/schema-only.json", "{\"status\":\"schema_only\",\"contains_source_data\":false,\"reason\":\"EXTERNAL_DATA_REQUIRED\"}"))
+    out
+}
+
+priv fn filter_kept(entry: std.json.Value, name: str, qualified: str) -> Option<std.json.Value> {
+    let target = field(entry, "target_field").as_str()
+    kept(entry, !(target is .Some(found) && (found == name || found == qualified)))
+}
+
+priv fn filtered_ir(data: dv.service_migration.VersionMaterialization, name: str, selection: std.json.Value) -> dv.store_authoring.CanonicalIr fails { Refused } {
+    let entities = list_field(data.semantic_model, "entities", "Missing entities")?
+    if entities.len() != 1 { fail refuse("Validation selections require a single entity") }
+    let qualified = "${field(entities[0], "name").as_str() ?? fail refuse("Missing entity name")}.$name"
+    let _ = list_field(data.semantic_model, "filters", "Missing model filters")?
+    let semantic = filtered(data.semantic_model, "filters", { entry =>
+        let target = field(entry, "target")
+        kept(entry, field(target, "kind").as_str() != .Some("field_ref") || field(target, "name").as_str() != .Some(name.clone()))
+    })
+    let pages: Vec<std.json.Value> = []
+    for page in list_field(data.interaction_ir, "pages", "Missing pages")? {
+        let _ = list_field(page, "filters", "Missing page filters")?
+        pages.push(filtered(page, "filters", { entry => filter_kept(entry, name, qualified) }))
+    }
+    let global: Vec<std.json.Value> = []
+    for entry in list_field(data.interaction_ir, "global_filters", "Missing global filters")? {
+        if filter_kept(entry, name, qualified) is .Some(found) { global.push(found) }
+    }
+    if !selection.is_null() {
+        global.push(record_of([
+            ("filter_id", dv.service_http.string("validation_selection")),
+            ("name", dv.service_http.string(name)),
+            ("target_field", dv.service_http.string(name)),
+            ("operator", dv.service_http.string("in")),
+            ("scope", dv.service_http.string("workbook")),
+            ("target_visual_ids", dv.service_http.list_value([])),
+            ("values", dv.service_http.list_value([selection.clone()])),
+        ]).finish())
+    }
+    let interaction = replaced(replaced(data.interaction_ir, "pages", dv.service_http.list_value(pages)), "global_filters", dv.service_http.list_value(global))
+    dv.store_authoring.CanonicalIr.parse(semantic, data.presentation_ir, interaction) catch { problem => fail refuse(problem.message) }
+}
+
+priv fn case_snapshot(data: dv.service_migration.VersionMaterialization, runtime: Runtime, name: str, selection: std.json.Value) -> std.json.Value needs { LocalHost } fails { Refused } {
+    let ir = filtered_ir(data, name, selection)?
+    let plan = dv.store_authoring.compile_render_plan(ir) catch { problem => fail service_reason(problem) }
+    let request = dv.service_migration.RuntimeResultsRequest {
+        render_plan: plan.clone(), semantic_model: ir.semantic.to_value(), datasets: data.datasets.clone(), anchor: .None, isolate_failures: false,
+    }
+    let results = local_results(runtime, request) catch { problem => fail service_reason(problem.to_service_error()) }
+    record_of([("plan", plan), ("results", results)]).finish()
+}
+
+priv fn validation_cases(data: dv.service_migration.VersionMaterialization, runtime: Runtime, request: std.json.Value) -> Vec<std.json.Value> needs { LocalHost } fails { Refused } {
+    let name = field(request, "field").as_str() ?? fail refuse("Missing validation field")
+    let values = list_field(request, "values", "Invalid validation values")?
+    if values.is_empty() || values.len() > 10 { fail refuse("Invalid validation values") }
+    let repetitions = field(request, "repetitions").as_u64() ?? 0
+    if repetitions < 1 || repetitions > 100 { fail refuse("Invalid validation repetitions") }
+    let cases: Vec<std.json.Value> = []
+    for value in values {
+        let first: Option<std.json.Value> = .None
+        let timings: Vec<std.json.Value> = []
+        for _ in 0..repetitions {
+            let started = std.time.Timer.start()
+            let snapshot = case_snapshot(data, runtime, name, value)?
+            timings.push(milliseconds(started.elapsed_ns()))
+            if first is .Some(prior) {
+                if !dv.json.same(prior, snapshot) { fail refuse("Inconsistent repeated runtime results") }
+            } else { first = .Some(snapshot) }
+        }
+        cases.push(record_of([("value", value.clone()), ("runtime", first ?? .Null), ("milliseconds", dv.service_http.list_value(timings))]).finish())
+    }
+    cases
+}
+
+priv fn milliseconds(elapsed: u64) -> std.json.Value { std.json.Value.from_f64(elapsed.to_f64() / 1000000.0) }
+
+priv fn push_datasets(datasets: std.BTreeMap<str, dv.service_migration.MaterializedDataset>, mut out: std.bytes.Bytes) needs { LocalHost } {
+    if datasets.is_empty() { return }
+    let opening = try dv.dataviz_worker.open_reader()
+    match move opening {
+        .Err(_) => {}
+        .Ok(connection) => {
+            let budget = dv.dataviz_worker.ValidationBudget { bytes: VALIDATION_BYTES }
+            let cells = VALIDATION_CELLS
+            let is_first = true
+            datasets.for_each { name, dataset =>
+                let needed = dataset.row_count.saturating_mul(dataset.schema.len())
+                if dataset.row_count <= VALIDATION_ROWS && needed <= cells {
+                    cells -= needed
+                    let start = out.len()
+                    if !is_first { out.push_byte(',') }
+                    std.json.push_str(mut out, name)
+                    out.push_byte(':')
+                    if dv.dataviz_worker.push_validation_rows(connection, dataset, mut budget, mut out) { is_first = false } else { out.truncate(start) }
+                }
+            }
+            dv.duckdb.Connection.close(move connection)
+        }
+    }
+}
+
+priv fn write_validation(version: dv.service_migration.VersionJobCompletion, runtime: Runtime, output: str, elapsed: f64) needs { LocalHost, std.sys.Env } fails { Refused } {
+    let data = version.materialization.clone()
+    let cases: Vec<std.json.Value> = []
+    let shown = std.bytes.Bytes.new()
+    shown.push_str("{\"datasets\":{")
+    if is_unrestricted(version) {
+        push_datasets(data.datasets, mut shown)
+        if std.sys.Env.var("DATAVIZ_LOCAL_FILTER_CASES") is .Some(raw) {
+            let request = std.json.Value.parse(raw) catch { _ => fail refuse("Invalid DATAVIZ_LOCAL_FILTER_CASES") }
+            cases = validation_cases(data, runtime, request)?
+        }
+    }
+    shown.push_str("},\"cases\":")
+    shown.push_str(dv.service_http.list_value(cases).encode())
+    shown.push_str(",\"import_compile_ms\":")
+    shown.push_str(std.json.Value.from_f64(elapsed).encode())
+    shown.push_byte('}')
+    create_file(std.path.join(output, "validation.json"), std.bytes.Bytes.into_vec(move shown)) catch { problem => fail io_reason(problem) }
+}

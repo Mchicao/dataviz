@@ -1,0 +1,268 @@
+namespace dv.store_platform
+
+priv const COVERING_PROJECT: str = "tenant_id=$$1 AND principal_id=$$2 AND ((scope='organization' AND resource_id=$$3) OR ($$4::text='project' AND scope='project' AND resource_id=$$5))"
+priv const COVERING_VERSION: str = "tenant_id=v.tenant_id AND principal_id=$$3 AND ((scope='organization' AND resource_id=v.tenant_id) OR (scope='project' AND resource_id=v.project_id) OR (scope='version' AND resource_id=v.id))"
+priv const COVERING_EXACT_VERSION: str = "tenant_id=v.tenant_id AND principal_id=$$3 AND scope='version' AND resource_id=v.id"
+
+pub struct Grants {
+    pub roles: Vec<str>
+    pub permissions: Vec<str>
+}
+
+pub struct ProjectAccess {
+    pub tenant_id: str
+    pub actor_id: str
+    pub project_id: str
+    pub organization_id: str
+}
+
+pub fn ProjectAccess.new(tenant_id: str, actor_id: str, project_id: str) -> ProjectAccess {
+    ProjectAccess {
+        tenant_id: tenant_id.clone(),
+        actor_id: actor_id.clone(),
+        project_id: project_id.clone(),
+        organization_id: tenant_id.clone(),
+    }
+}
+
+pub fn ProjectAccess.require(
+    access: ProjectAccess,
+    tx: dv.store.Tenant,
+    permission: str,
+    alternatives: [dv.service_core.Permission],
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let wanted = permission_texts(alternatives)
+    wanted.push(permission.clone())
+    let permitted = sorted_unique(wanted)
+    let allowed = tx.scalar<bool>(
+        "SELECT (EXISTS (SELECT 1 FROM role_assignments WHERE role=ANY($$6::text[]) AND $COVERING_PROJECT) OR EXISTS (SELECT 1 FROM permission_assignments WHERE permission=ANY($$7::text[]) AND $COVERING_PROJECT)) AS allowed",
+        [
+            sql.text(access.tenant_id), sql.text(access.actor_id), sql.text(access.organization_id), sql.text("project"),
+            sql.text(access.project_id), text_array(roles_granting(permitted)), text_array(permitted),
+        ],
+    )?
+    if !(allowed ?? false) { fail access_denied("Access denied: workspace operation requires $permission.") }
+}
+
+pub fn workspace_lock(tx: dv.store.Tenant, tenant_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let key = advisory_key("dataviz:workspace-membership:$tenant_id")
+    let _ = tx.exec("SELECT pg_advisory_xact_lock($$1::bigint)", [sql.int(key)])?
+}
+
+priv fn version_access_sql() -> str {
+    "SELECT EXISTS (SELECT 1 FROM versions v JOIN tenants t ON t.id=v.tenant_id WHERE v.tenant_id=$$1 AND v.id=$$2 AND t.status='active' AND (EXISTS (SELECT 1 FROM role_assignments WHERE $COVERING_VERSION AND role=ANY($$4::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE $COVERING_VERSION AND permission=$$5)) AND (EXISTS (SELECT 1 FROM publication_records r WHERE r.tenant_id=v.tenant_id AND r.project_id=v.project_id AND r.target_version=v.version_number) OR EXISTS (SELECT 1 FROM role_assignments WHERE $COVERING_EXACT_VERSION AND role=ANY($$4::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE $COVERING_EXACT_VERSION AND permission=$$5) OR EXISTS (SELECT 1 FROM role_assignments WHERE $COVERING_VERSION AND role=ANY($$6::text[])) OR EXISTS (SELECT 1 FROM permission_assignments WHERE $COVERING_VERSION AND permission=ANY($$7::text[]))))"
+}
+
+pub struct VersionState {
+    pub revision: Option<str>
+    pub readable: bool
+}
+
+@derive(sql.Row)
+priv struct VersionStateRow {
+    runtime_revision: str
+    readable: bool
+}
+
+priv fn version_state_sql() -> str {
+    "SELECT v.xmin::text || ':' || v.ctid::text AS runtime_revision, (${version_access_sql()}) AS readable FROM versions v WHERE v.tenant_id=$$1 AND v.id=$$2"
+}
+
+priv fn version_access_params(tenant_id: str, principal_id: str, version_id: str) -> Vec<sql.Val> {
+    let read = dv.service_core.Permission.Read.text()
+    let drafts = permission_texts(draft_permissions())
+    [
+        sql.text(tenant_id), sql.text(version_id), sql.text(principal_id), text_array(roles_granting([read.clone()])),
+        sql.text(read), text_array(roles_granting(drafts)), text_array(drafts),
+    ]
+}
+
+pub fn can_read_version_in(tx: dv.store.Tenant, tenant_id: str, principal_id: str, version_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<bool>(version_access_sql(), version_access_params(tenant_id, principal_id, version_id))? ?? false
+}
+
+pub fn authorization_grants(
+    tenant_id: str,
+    principal_id: str,
+    organization_id: str,
+    project_id: Option<str>,
+    version_id: Option<str>,
+) -> Grants needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.read_all<GrantRow>(
+        tenant_id,
+        "WITH covering(scope, resource_id) AS (VALUES ('organization', $$3::text), ('project', $$4::text), ('version', $$5::text)) SELECT true AS is_role, role AS value FROM role_assignments JOIN covering USING (scope, resource_id) WHERE tenant_id=$$1 AND principal_id=$$2 UNION ALL SELECT false, permission FROM permission_assignments JOIN covering USING (scope, resource_id) WHERE tenant_id=$$1 AND principal_id=$$2",
+        [
+            sql.text(tenant_id), sql.text(principal_id), sql.text(organization_id), optional_text(project_id),
+            optional_text(version_id),
+        ],
+    )?
+    collected(rows)
+}
+
+@derive(sql.Row)
+priv struct GrantRow {
+    is_role: bool
+    value: str
+}
+
+priv fn collected(rows: Vec<GrantRow>) -> Grants {
+    let roles: Vec<str> = []
+    let permissions: Vec<str> = []
+    for row in rows {
+        if row.is_role { roles.push(row.value.clone()) } else { permissions.push(row.value.clone()) }
+    }
+    Grants { roles: sorted_unique(roles), permissions: sorted_unique(permissions) }
+}
+
+pub fn principal_identity_grants(tenant_id: str, principal_id: str) -> Grants needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.read_all<GrantRow>(
+        tenant_id,
+        "SELECT true AS is_role, role AS value FROM role_assignments WHERE tenant_id=$$1 AND principal_id=$$2 UNION ALL SELECT false, permission FROM permission_assignments WHERE tenant_id=$$1 AND principal_id=$$2",
+        [sql.text(tenant_id), sql.text(principal_id)],
+    )?
+    collected(rows)
+}
+
+pub fn can_run_version_jobs(tenant_id: str, principal_id: str, project_id: str, version_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = try dv.store.get_version(tenant_id, version_id)
+    let version = match found {
+        .Ok(version) => version.clone()
+        .Err(problem) => {
+            if problem.code == "RESOURCE_NOT_FOUND" { return false }
+            fail problem.clone()
+        }
+    }
+    if version.project_id != project_id { return false }
+    let grants = authorization_grants(tenant_id, principal_id, tenant_id, .Some(version.project_id.clone()), .Some(version_id.clone()))?
+    let write = dv.service_core.Permission.Write
+    if grants.permissions.contains(write.text()) { return true }
+    let allowed = false
+    for role in grants.roles {
+        let .Some(granted) = role_permissions(role) else {
+            fail dv.service_core.ServiceError.internal("unknown stored role")
+        }
+        if granted.contains(write) { allowed = true }
+    }
+    allowed
+}
+
+pub fn can_read_version(tenant_id: str, principal_id: str, version_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_scalar<bool>(tenant_id, version_access_sql(), version_access_params(tenant_id, principal_id, version_id))? ?? false
+}
+
+pub fn version_state(tenant_id: str, principal_id: str, version_id: str) -> VersionState needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<VersionStateRow>(tenant_id, version_state_sql(), version_access_params(tenant_id, principal_id, version_id))?
+    match found {
+        .Some(row) => VersionState { revision: .Some(row.runtime_revision.clone()), readable: row.readable },
+        .None => VersionState { revision: .None, readable: false },
+    }
+}
+
+pub fn can_read_drafts(tenant_id: str, principal_id: str, project_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        holds_draft_permission(tx, tenant_id, principal_id, project_id)?
+    })?
+}
+
+priv fn holds_draft_permission(tx: dv.store.Tenant, tenant_id: str, principal_id: str, project_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let access = ProjectAccess.new(tenant_id, principal_id, project_id)
+    let outcome = try access.require(tx, dv.service_core.Permission.Write.text(), draft_permissions())
+    match outcome {
+        .Ok(_) => true
+        .Err(problem) => {
+            if problem.status != 403 { fail problem.clone() }
+            false
+        }
+    }
+}
+
+priv fn change_assignment(tenant_id: str, statement: str, params: [sql.Val]) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+        workspace_lock(tx, tenant_id)?
+        let _ = tx.exec(statement, params)?
+    })?
+}
+
+pub fn upsert_role_assignment(tenant_id: str, principal_id: str, scope: str, resource_id: str, role: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_assignment(
+        tenant_id,
+        "INSERT INTO role_assignments(tenant_id,principal_id,scope,resource_id,role) VALUES ($$1,$$2,$$3,$$4,$$5) ON CONFLICT (tenant_id,principal_id,scope,resource_id) DO UPDATE SET role=EXCLUDED.role",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id), sql.text(role)],
+    )?
+}
+
+pub fn delete_role_assignment(tenant_id: str, principal_id: str, scope: str, resource_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_assignment(
+        tenant_id,
+        "DELETE FROM role_assignments WHERE tenant_id=$$1 AND principal_id=$$2 AND scope=$$3 AND resource_id=$$4",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id)],
+    )?
+}
+
+pub fn upsert_permission_assignment(tenant_id: str, principal_id: str, scope: str, resource_id: str, permission: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_assignment(
+        tenant_id,
+        "INSERT INTO permission_assignments(tenant_id,principal_id,scope,resource_id,permission) VALUES ($$1,$$2,$$3,$$4,$$5) ON CONFLICT DO NOTHING",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id), sql.text(permission)],
+    )?
+}
+
+pub fn delete_permission_assignment(tenant_id: str, principal_id: str, scope: str, resource_id: str, permission: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    change_assignment(
+        tenant_id,
+        "DELETE FROM permission_assignments WHERE tenant_id=$$1 AND principal_id=$$2 AND scope=$$3 AND resource_id=$$4 AND permission=$$5",
+        [sql.text(tenant_id), sql.text(principal_id), sql.text(scope), sql.text(resource_id), sql.text(permission)],
+    )?
+}
+
+@derive(sql.Row)
+priv struct RequestQuota {
+    minute_limit: i64
+    day_limit: i64
+    principal_minute_limit: Option<i64>
+    principal_day_limit: Option<i64>
+    status: str
+}
+
+pub fn principal_share(tenant_limit: i64) -> i64 { tenant_limit - tenant_limit / 4 }
+
+pub fn consume_api_request(tenant_id: str, principal_id: str, units: i64) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if units < 1 { fail dv.service_core.ServiceError.bad_request("API request units must be a positive integer") }
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+        consume_in(tx, tenant_id, principal_id, units)?
+    })?
+}
+
+priv fn consume_in(tx: dv.store.Tenant, tenant_id: str, principal_id: str, units: i64) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<RequestQuota>(
+        "SELECT COALESCE(q.requests_per_minute, 120)::bigint AS minute_limit, COALESCE(q.requests_per_day, 10000)::bigint AS day_limit, q.principal_requests_per_minute::bigint AS principal_minute_limit, q.principal_requests_per_day::bigint AS principal_day_limit, t.status FROM tenants t LEFT JOIN api_quotas q ON q.tenant_id = t.id WHERE t.id = $$1 FOR SHARE OF t",
+        [sql.text(tenant_id)],
+    )?
+    let .Some(quota) = found else { fail dv.service_core.ServiceError.not_found("Tenant", tenant_id) }
+    if quota.status != "active" { fail access_denied("Access denied. Tenant is suspended.") }
+    let buckets: [(str, i64); 2] = [("minute", quota.minute_limit), ("day", quota.day_limit)]
+    let own_buckets: [(str, i64); 2] = [
+        ("minute", quota.principal_minute_limit ?? principal_share(quota.minute_limit)),
+        ("day", quota.principal_day_limit ?? principal_share(quota.day_limit)),
+    ]
+    for (kind, limit) in buckets {
+        if limit != 0 && units > limit { fail quota_exceeded("The $kind request quota was exceeded.") }
+    }
+    for (kind, limit) in own_buckets {
+        if limit != 0 && units > limit { fail quota_exceeded("The $kind request quota for one user was exceeded.") }
+    }
+    let own_counted = tx.scalar_each<i64>(
+        "INSERT INTO api_principal_usage(tenant_id,principal_id,bucket_kind,bucket_start,request_count) VALUES ($$1,$$2,$$3,date_trunc($$4::text,now()),$$5::bigint) ON CONFLICT (tenant_id,principal_id,bucket_kind,bucket_start) DO UPDATE SET request_count=api_principal_usage.request_count+EXCLUDED.request_count WHERE $$6::bigint = 0 OR api_principal_usage.request_count + EXCLUDED.request_count <= $$6::bigint RETURNING request_count",
+        [[sql.text(tenant_id), sql.text(principal_id), sql.text(bucket.0), sql.text(bucket.0), sql.int(units), sql.int(bucket.1)] for bucket in own_buckets],
+    )?
+    let counted = tx.scalar_each<i64>(
+        "INSERT INTO api_usage(tenant_id,bucket_kind,bucket_start,request_count) VALUES ($$1,$$2,date_trunc($$3::text,now()),$$4::bigint) ON CONFLICT (tenant_id,bucket_kind,bucket_start) DO UPDATE SET request_count=api_usage.request_count+EXCLUDED.request_count WHERE $$5::bigint = 0 OR api_usage.request_count + EXCLUDED.request_count <= $$5::bigint RETURNING request_count",
+        [[sql.text(tenant_id), sql.text(bucket.0), sql.text(bucket.0), sql.int(units), sql.int(bucket.1)] for bucket in buckets],
+    )?
+    for i in 0..buckets.len() {
+        if counted[i] is .None { fail quota_exceeded("The ${buckets[i].0} request quota was exceeded.") }
+    }
+    for i in 0..own_buckets.len() {
+        if own_counted[i] is .None { fail quota_exceeded("The ${own_buckets[i].0} request quota for one user was exceeded.") }
+    }
+}

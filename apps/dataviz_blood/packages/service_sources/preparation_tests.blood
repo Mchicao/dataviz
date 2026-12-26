@@ -1,0 +1,72 @@
+namespace dv.service_sources
+
+priv const SALES_CSV: str = "region,units\\n Sur,3\\nNorte,10\\nSur,7\\n"
+priv const SALES_STEPS: str = "[{\"op\":\"trim\",\"column\":\"region\"},{\"op\":\"filter\",\"column\":\"region\",\"operator\":\"eq\",\"value\":\"Sur\"},{\"op\":\"change_type\",\"column\":\"units\",\"physical_type\":\"int64\"}]"
+
+priv fn preparation_body(text: str) -> std.json.Value {
+    let parsed = try std.json.Value.parse(text)
+    parsed.ok() ?? .Null
+}
+
+priv fn preparation_problem(text: str) -> str {
+    let outcome = try PreparationRequest.from_json_object(preparation_body(text))
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+priv fn write_body(action: str, extra: str) -> str {
+    "{\"action\":\"$action\",\"source_id\":\"sales\",\"base_version\":1,\"base_checksum\":\"${std.text.repeat("a", 64)}\",\"csv_text\":\"$SALES_CSV\",\"steps\":$SALES_STEPS$extra}"
+}
+
+test "a preview returns one page of prepared rows" {
+    let request = PreparationRequest.from_json_object(preparation_body("{\"action\":\"preview\",\"csv_text\":\"$SALES_CSV\",\"steps\":$SALES_STEPS,\"limit\":1}"))?
+    let .Preview { page } = prepare(request, "")? else { fail refused("expected a preview") }
+    assert page.row_count == 2 && page.next_offset == .Some(1)
+    assert page.rows.encode() == "[{\"region\":\"Sur\",\"units\":\"3\"}]"
+    assert page.schema.encode().contains("\"suggested_type\":{\"physical_type\":\"int64\"}")
+}
+
+test "a failed step names its position and never the data" {
+    let request = PreparationRequest.from_json_object(preparation_body("{\"action\":\"preview\",\"csv_text\":\"region,units\\nSur,secret\\n\",\"steps\":$SALES_STEPS}"))?
+    let outcome = try prepare(request, "")
+    let .Err(problem) = outcome else { fail refused("expected a failure") }
+    assert problem.code == "INVALID_STEP" && problem.message.contains("step_index=2") && problem.message.contains("cannot be represented")
+    assert !problem.message.contains("secret")
+    let unknown = PreparationRequest.from_json_object(preparation_body("{\"action\":\"preview\",\"csv_text\":\"x\\n1\\n\",\"steps\":[{\"op\":\"trim\",\"column\":\"x\"},{\"op\":\"explode\"}]}"))?
+    let refusal = try prepare(unknown, "")
+    let .Err(step) = refusal else { fail refused("expected a failure") }
+    assert step.message == "invalid_step (step_index=1) A field is missing, unknown or has an invalid value."
+}
+
+test "a write carries the prepared table and its recipe" {
+    let created = prepare(PreparationRequest.from_json_object(preparation_body(write_body("create", "")))?, "idem-1")?
+    let .Commit { payload } = created else { fail refused("expected a commit") }
+    let schema = payload.create_schema.clone() ?? []
+    assert payload.source_id == "sales" && schema.len() == 2 && schema[1].physical_type == .Int64 && payload.retyped.is_empty()
+    assert payload.preparation.steps.len() == 3 && payload.input_sha256.len() == 64
+    assert payload.csv_text.contains("Sur") && !payload.csv_text.contains("Norte")
+    let replaced = prepare(PreparationRequest.from_json_object(preparation_body(write_body("reimport", "")))?, "idem-1")?
+    let .Commit { payload: again } = replaced else { fail refused("expected a commit") }
+    assert again.create_schema.is_none() && again.retyped.len() == 1 && again.retyped[0].name == "units"
+    assert again.input_sha256 == payload.input_sha256
+    let unkeyed = try prepare(PreparationRequest.from_json_object(preparation_body(write_body("create", "")))?, "")
+    assert unkeyed.is_err()
+}
+
+test "preparation requests are closed" {
+    let managed = "pgsrc_${std.text.repeat("a", 64)}"
+    assert preparation_problem("{\"action\":\"preview\",\"csv_text\":\"x\\n1\\n\",\"sql\":\"SELECT 1\"}") == "Unexpected field in preparation request."
+    assert preparation_problem("{\"action\":\"preview\",\"csv_text\":\"x\\n1\\n\",\"source_id\":\"x\"}") == "Unexpected field in preparation request."
+    assert preparation_problem(write_body("create", "").replace("\"sales\"", "\"$managed\"")) == "Invalid source_id."
+    assert preparation_problem(write_body("create", "").replace("\"base_version\":1", "\"base_version\":0")) == "Invalid base_version."
+    assert preparation_problem(write_body("create", "").replace("\"base_version\":1", "\"base_version\":1.0")) == "Invalid base_version."
+    assert preparation_problem(write_body("create", ",\"limit\":-1")) == "Invalid limit."
+    assert preparation_problem(write_body("create", ",\"offset\":\"1\"")) == "Invalid offset."
+    assert preparation_problem(write_body("create", ",\"limit\":null")) == "ok"
+    assert preparation_problem("{\"action\":\"delete\"}") == "Invalid preparation action."
+    assert preparation_problem("{\"action\":\"recipe\",\"source_id\":\"sales\"}") == "ok"
+    assert preparation_problem("{\"action\":\"recipe\",\"source_id\":\"sales\",\"limit\":1}") == "Recipe requests accept only action and source_id."
+    assert preparation_problem("[]") == "Invalid preparation action."
+}

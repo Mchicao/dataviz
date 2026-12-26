@@ -1,0 +1,243 @@
+namespace dv.service_migration
+
+pub const MODEL_SCHEMA_VERSION: str = "2.0.0"
+priv const IR_COMPILER_PROTOCOL: str = "dataviz.powerbi_ir_compiler.v1"
+priv const MAX_FORMULA_BYTES: u64 = 16384
+priv const MAX_IR_NODES: u64 = 1000000
+
+pub fn compile_powerbi_ast(document: SourceAst) -> CompiledModel needs { DaxLowering } fails { dv.service_core.ServiceError } {
+    if document.origin_kind != POWER_BI { fail internal("compile_powerbi_ast expects a power_bi SourceAST") }
+    let nodes: Vec<FlatNode> = []
+    let _ = flatten(document.root, mut nodes)
+    if nodes.len() > MAX_IR_NODES { fail internal("PowerBI IR compiler node budget exceeded.") }
+    let request = compiler_request(document.root.name, nodes)?
+    let answer = parse_json_bytes(dv.powerbi_ir_compiler.run(request.encode())) catch { error => fail internal(error.reason) }
+    let compiled = compiler_response(answer)?
+    verify_invariants(document.root.name, nodes, compiled)?
+    if text_of(document.root.attributes, "mode") == "vertipaq" { return DaxLowering.lower_context(compiled, model_culture(document.root))? }
+    compiled
+}
+
+priv fn model_culture(root: SourceNode) -> Option<str> {
+    for node in root.children {
+        if node.origin_tag != "data_model" { continue }
+        let .Some(model) = node.raw_payload else { return .None }
+        return member(model, "culture").as_str()
+    }
+    .None
+}
+
+priv fn compiler_response(answer: std.json.Value) -> CompiledModel fails { dv.service_core.ServiceError } {
+    let shape = "PowerBI IR compiler response shape is invalid."
+    if !answer.is_object() { fail internal(shape) }
+    if text_of(answer, "protocol") != IR_COMPILER_PROTOCOL { fail internal("PowerBI IR compiler response protocol mismatch.") }
+    if text_of(answer, "status") != "ok" { fail internal("PowerBI IR compiler rejected the source.") }
+    let model = member(answer, "model")
+    if !model.is_object() || !member(answer, "notes").is_array() { fail internal(shape) }
+    let notes: Vec<str> = []
+    for note in items_of(answer, "notes") { notes.push(note.as_str() ?? fail internal(shape)) }
+    CompiledModel { model, notes }
+}
+
+priv fn model_data_type(token: str) -> str {
+    let folded = dv.pycompat.lower(dv.pycompat.strip(token))
+    if folded == "integer" { "integer" } else { data_type_hint(folded) }
+}
+
+priv fn known_measures(nodes: Vec<FlatNode>) -> Option<Vec<NamedMeasure>> {
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<NamedMeasure> = []
+    for node in nodes {
+        if !is_measure(node) { continue }
+        let key = dv.pycompat.casefold(node.name)
+        if !seen.insert(key.clone()) { return .None }
+        out.push(NamedMeasure { key, name: node.name.clone() })
+    }
+    .Some(out)
+}
+
+priv fn qualified_references(nodes: Vec<FlatNode>) -> Option<Vec<QualifiedReference>> {
+    let entities = std.BTreeMap.new<str, ()>()
+    for node in nodes {
+        if is_entity(node) { entities.insert(node.name.clone(), ()) }
+    }
+    let seen = std.BTreeSet.new<str>()
+    let out: Vec<QualifiedReference> = []
+    for table in nodes {
+        if table.tag != "table" || !entities.contains(table.name) { continue }
+        let table_key = dv.pycompat.casefold(table.name)
+        for at in table.children {
+            let is_column = nodes[at].tag == "column" || nodes[at].tag == "calculated_column"
+            if !is_column && (nodes[at].tag != "measure" || nodes[at].neutral_measure) { continue }
+            let name = nodes[at].name.clone()
+            let name_key = dv.pycompat.casefold(name)
+            if !seen.insert("${table_key.len()}:${table_key}${name_key}") { return .None }
+            out.push(QualifiedReference {
+                table_key: table_key.clone(),
+                name_key,
+                kind: if is_column { "field_ref" } else { "measure_ref" },
+                entity: if is_column { table.name.clone() } else { "" },
+                name,
+                data_type: if is_column { .Some(model_data_type(text_of(nodes[at].attributes, "tmdl_data_type"))) } else { .None },
+            })
+        }
+    }
+    .Some(out)
+}
+
+priv fn lowered_proofs(nodes: Vec<FlatNode>) -> std.json.Value needs { DaxLowering } fails { dv.service_core.ServiceError } {
+    let .Some(measures) = known_measures(nodes) else { return empty_object() }
+    let .Some(references) = qualified_references(nodes) else { return empty_object() }
+    let positions: Vec<u64> = []
+    let formulas: Vec<str> = []
+    for i in 0..nodes.len() {
+        if nodes[i].tag != "measure" && nodes[i].tag != "calculated_column" { continue }
+        if nodes[i].neutral_measure || nodes[i].formula.len() > MAX_FORMULA_BYTES { continue }
+        positions.push(i)
+        formulas.push(nodes[i].formula.clone())
+    }
+    if formulas.is_empty() { return empty_object() }
+    let lowered = DaxLowering.compile_batch(DaxBatch { formulas, measures, references })?
+    if lowered.len() != positions.len() { fail internal("DAX lowering returned an unexpected number of expressions") }
+    let out = Members.new()
+    for i in 0..positions.len() { out.push(std.text.show(positions[i]), lowered[i].clone() ?? .Null) }
+    out.finish()
+}
+
+priv fn compiler_request(root_name: str, nodes: Vec<FlatNode>) -> std.json.Value needs { DaxLowering } fails { dv.service_core.ServiceError } {
+    let characters = new_tables()
+    let lowered = lowered_proofs(nodes)?
+    admit_members(mut characters, lowered)
+    let ids = std.BTreeSet.new<str>()
+    let serialized: Vec<std.json.Value> = []
+    for node in nodes {
+        if !ids.insert(node.id.clone()) { fail internal("PowerBI IR compiler source tree is unsupported.") }
+        admit(mut characters, node.name)
+        admit(mut characters, node.tag)
+        admit_members(mut characters, node.attributes)
+        admit_value(mut characters, node.raw)
+        let children: Vec<std.json.Value> = []
+        for child in node.children { children.push(json_count(child)) }
+        let entry = Members.new()
+        entry.push("k", json_text(node.kind))
+        entry.push("t", json_text(node.tag))
+        entry.push("n", json_text(node.name))
+        entry.push("a", node.attributes.clone())
+        entry.push("re", node.raw.clone())
+        entry.push("c", json_list(move children))
+        serialized.push(entry.finish())
+    }
+    let out = Members.new()
+    out.push("protocol", json_text(IR_COMPILER_PROTOCOL))
+    out.push("model_schema_version", json_text(MODEL_SCHEMA_VERSION))
+    out.push("root_name", json_text(root_name))
+    out.push("nodes", json_list(move serialized))
+    out.push("lowered", lowered)
+    out.push("fold", characters.fold.clone().finish())
+    out.push("lower", characters.lower.clone().finish())
+    out.push("escapes", characters.escapes.clone().finish())
+    out.push("digits", characters.digits.clone().finish())
+    out.finish()
+}
+
+priv fn expected_description(notes: Vec<str>) -> str {
+    let summary = "Compiled from Power BI Source AST (best-effort)."
+    if notes.is_empty() { return summary }
+    "$summary Approximations:\n - ${std.text.join(notes, "\n - ")}"
+}
+
+priv fn ensure(condition: bool, message: str) fails { dv.service_core.ServiceError } {
+    if !condition { fail internal(message) }
+}
+
+priv struct EntityColumns {
+    names: Vec<str>
+    columns: std.BTreeMap<str, std.BTreeMap<str, ()>>
+}
+
+priv fn entity_columns(nodes: Vec<FlatNode>) -> EntityColumns {
+    let columns = std.BTreeMap.new<str, std.BTreeMap<str, ()>>()
+    let names: Vec<str> = []
+    for node in nodes {
+        if !is_entity(node) { continue }
+        names.push(node.name.clone())
+        let fields = columns.get_cloned(node.name) ?? std.BTreeMap.new<str, ()>()
+        for at in node.children {
+            let is_field = nodes[at].kind == "field" || nodes[at].kind == "calculation"
+            if is_field && (nodes[at].tag == "column" || nodes[at].tag == "calculated_column") { fields.insert(nodes[at].name.clone(), ()) }
+        }
+        columns.insert(node.name.clone(), fields)
+    }
+    EntityColumns { names, columns }
+}
+
+priv fn names_of(items: Vec<std.json.Value>) -> Vec<str> { [text_of(item, "name") for item in items] }
+
+priv fn verify_invariants(root_name: str, nodes: Vec<FlatNode>, compiled: CompiledModel) fails { dv.service_core.ServiceError } {
+    let model = compiled.model.clone()
+    ensure(text_of(model, "schema_version") == MODEL_SCHEMA_VERSION, "PowerBI IR compiler schema version mismatch.")?
+    let name = if root_name.is_empty() { "powerbi_model" } else { root_name.clone() }
+    ensure(text_of(model, "name") == name, "PowerBI IR compiler model name mismatch.")?
+    ensure(
+        items_of(model, "filters").is_empty() && items_of(model, "rls_intents").is_empty(),
+        "PowerBI IR compiler unexpected filters or RLS intents.",
+    )?
+    ensure(text_of(model, "description") == expected_description(compiled.notes), "PowerBI IR compiler description disagrees with notes.")?
+    let declared = entity_columns(nodes)
+    let found = items_of(model, "entities")
+    ensure(names_of(found) == declared.names, "PowerBI IR compiler entity identities disagree.")?
+    for entity in found {
+        let fields = std.BTreeMap.new<str, ()>()
+        for field in items_of(entity, "fields") { fields.insert(text_of(field, "name"), ()) }
+        let expected = declared.columns.get_cloned(text_of(entity, "name")) ?? std.BTreeMap.new<str, ()>()
+        ensure(fields.keys_cloned() == expected.keys_cloned(), "PowerBI IR compiler field identities disagree.")?
+    }
+    verify_metrics(nodes, model, declared.columns)?
+    verify_relationships(nodes, model, declared.columns)?
+    let parameters = std.BTreeMap.new<str, ()>()
+    for node in nodes {
+        if node.kind == "parameter" { parameters.insert(node.name.clone(), ()) }
+    }
+    for parameter in names_of(items_of(model, "parameters")) {
+        ensure(parameters.contains(parameter), "PowerBI IR compiler parameter identity disagrees.")?
+    }
+}
+
+priv fn verify_metrics(nodes: Vec<FlatNode>, model: std.json.Value, columns: std.BTreeMap<str, std.BTreeMap<str, ()>>) fails { dv.service_core.ServiceError } {
+    let known = std.BTreeMap.new<str, ()>()
+    for node in nodes {
+        if is_measure(node) { known.insert(node.name.clone(), ()) }
+    }
+    for entity in columns.keys_cloned() {
+        let fields = columns.get_cloned(entity) ?? continue
+        for name in fields.keys_cloned() { known.insert(name.clone(), ()) }
+    }
+    for metric in names_of(items_of(model, "metrics")) {
+        ensure(known.contains(metric), "PowerBI IR compiler metric identity disagrees.")?
+    }
+}
+
+priv fn join_key_mode(value: std.json.Value) -> str { member(value, "join_key_mode").as_str() ?? "exact" }
+
+priv fn verify_relationships(nodes: Vec<FlatNode>, model: std.json.Value, entities: std.BTreeMap<str, std.BTreeMap<str, ()>>) fails { dv.service_core.ServiceError } {
+    let declared = std.BTreeMap.new<str, str>()
+    for node in nodes {
+        if node.kind == "relationship" && node.tag == "relationship" { declared.insert(node.name.clone(), join_key_mode(node.attributes)) }
+    }
+    let emitted = std.BTreeMap.new<str, ()>()
+    for relationship in items_of(model, "relationships") {
+        let name = text_of(relationship, "name")
+        let mode = join_key_mode(relationship)
+        ensure(
+            (declared.get_cloned(name) ?? "") == mode
+                && entities.contains(text_of(relationship, "from_entity"))
+                && entities.contains(text_of(relationship, "to_entity")),
+            "PowerBI IR compiler relationship identity disagrees.",
+        )?
+        if mode == "date_part" { emitted.insert(name, ()) }
+    }
+    for name in declared.keys_cloned() {
+        let is_date_part = (declared.get_cloned(name) ?? "") == "date_part"
+        ensure(!is_date_part || emitted.contains(name), "PowerBI IR compiler dropped a date_part relationship.")?
+    }
+}

@@ -1,0 +1,112 @@
+namespace dv.visual_origin_oracle
+
+pub const MAX_XML_NODES: u64 = 8000000
+pub const MAX_XML_DEPTH: u64 = 1024
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv fn refused(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn skip_past(xml: str, from: u64, marker: str) -> u64 fails { Rejected } {
+    let .Some(at) = (try xml.find_from(marker, from)).ok() else { fail refused("invalid_xml") }
+    at + marker.len()
+}
+
+priv fn tag_end(xml: str, from: u64) -> u64 fails { Rejected } {
+    let quote: u8 = 0
+    for at in from..xml.len() {
+        let c = xml.byte(at)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return at
+        }
+    }
+    fail refused("invalid_xml")
+}
+
+priv fn check_nesting(xml: str) fails { Rejected } {
+    let depth: u64 = 0
+    let from: u64 = 0
+    while (try xml.find_from("<", from)).ok() is .Some(at) {
+        if std.text.matches_at(xml, at, "<!--") {
+            from = skip_past(xml, at + 4, "-->")?
+        } else if std.text.matches_at(xml, at, "<![CDATA[") {
+            from = skip_past(xml, at + 9, "]]>")?
+        } else if std.text.matches_at(xml, at, "<?") {
+            from = skip_past(xml, at + 2, "?>")?
+        } else if std.text.matches_at(xml, at, "<!") {
+            fail refused("invalid_xml")
+        } else if std.text.matches_at(xml, at, "</") {
+            if depth > 0 { depth -= 1 }
+            from = skip_past(xml, at + 2, ">")?
+        } else {
+            let end = tag_end(xml, at + 1)?
+            if xml.byte(end - 1) != '/' {
+                depth += 1
+                if depth > MAX_XML_DEPTH { fail refused("xml_depth_budget") }
+            }
+            from = end + 1
+        }
+    }
+}
+
+priv fn parse_document(xml: str) -> dv.tableau_parser.xml.Document fails { Rejected } {
+    check_nesting(xml)?
+    let options = dv.tableau_parser.xml.Options { max_nodes: MAX_XML_NODES }
+    dv.tableau_parser.xml.parse(xml, options) catch {
+        dv.tableau_parser.xml.XmlError { .. } => fail refused("invalid_xml")
+    }
+}
+
+priv fn is_element_named(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> bool {
+    doc.is_element(node) && doc.has_local_name(node, name)
+}
+
+priv fn children_named(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for child in doc.child_elements(node) {
+        if doc.has_local_name(child, name) { out.push(child) }
+    }
+    out
+}
+
+priv fn elements_named(doc: dv.tableau_parser.xml.Document, from: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for node in from..doc.subtree_end(from) {
+        if is_element_named(doc, node, name) { out.push(node) }
+    }
+    out
+}
+
+priv fn top_level_items(doc: dv.tableau_parser.xml.Document, root: u64, container: str, item: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for group in children_named(doc, root, container) {
+        for node in children_named(doc, group, item) { out.push(node) }
+    }
+    out
+}
+
+priv fn first_filled(doc: dv.tableau_parser.xml.Document, node: u64, names: Vec<str>) -> str {
+    for name in names {
+        if doc.filled_attr(node, name) is .Some(value) { return value.to_owned() }
+    }
+    ""
+}
+
+priv fn stripped_attr(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> str {
+    dv.pycompat.strip(doc.attr_or(node, name, "").to_owned())
+}
+
+priv fn folded_attr(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> str {
+    dv.pycompat.casefold(stripped_attr(doc, node, name))
+}
+
+priv fn is_true(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> bool {
+    let value = folded_attr(doc, node, name)
+    value == "1" || value == "true" || value == "yes"
+}

@@ -1,0 +1,175 @@
+namespace dv.query_runtime
+
+
+priv fn sort_order(a: Scalar, b: Scalar, desc: bool, mut failed: bool) -> Ordering {
+    let base: Ordering = if a is .Null {
+        if b is .Null { .Equal } else { .Greater }
+    } else if b is .Null {
+        .Less
+    } else {
+        match compare(a, b) {
+            .Some(ord) => ord,
+            .None => {
+                failed = true
+                .Equal
+            }
+        }
+    }
+    if !desc { return base }
+    match base {
+        .Equal => .Equal,
+        .Less => .Greater,
+        .Greater => .Less,
+    }
+}
+
+priv fn sort_output(q: Query, names: Vec<str>, mut rows: Vec<Vec<Scalar>>) fails { Error } {
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..names.len() { positions.insert(names[i].clone(), i) }
+    for i in 0..q.order.len() {
+        let key = q.order[q.order.len() - i - 1]
+        let name = expression_name(q.nodes[key.0])
+        let index: Option<u64> = .None
+        for pos in 0..q.select.len() {
+            if same_expr(q, q.select[pos].0, key.0, true) {
+                index = .Some(pos)
+                break
+            }
+        }
+        if index.is_none() {
+            if name.is_empty() { fail .Unknown("ordenación fuera de columnas de salida: ''") }
+            index = positions.get_cloned(name)
+            if index.is_none() && !rows.is_empty() { fail .Unknown("ordenación fuera de columnas de salida: ${quoted(name)}") }
+        }
+        if index is .Some(col) {
+            let failed = false
+            rows.sort_by { a, b => sort_order(a[col], b[col], key.1, mut failed) }
+            if failed { fail .Evaluation("incomparable values during sort") }
+        }
+    }
+}
+
+priv fn project(q: Query, mut e: Engine, ctx: Context, mut output: Vec<Vec<Scalar>>) fails { Error } {
+    reserve(mut e, q.select.len() * 40)?
+    let row: Vec<Scalar> = []
+    for item in q.select {
+        let value = evaluate(q, mut e, item.0, ctx)?
+        reserve(mut e, heap_bytes(value))?
+        row.push(move value)
+    }
+    grow(mut e, output.len(), 24)?
+    output.push(move row)
+}
+
+priv fn select_all(mut q: Query) {
+    if !q.select.is_empty() { return }
+    for i in 0..q.columns.len() {
+        q.select.push((q.nodes.len(), q.columns[i].clone()))
+        q.nodes.push(Node { kind: "field_ref", name: q.columns[i].clone(), entity: "", op: "", distinct: false,
+            value: .None, lookup: .None, members: .None, children: [] })
+    }
+}
+
+priv fn secure(q: Query, mut e: Engine) -> Vec<u64> fails { Error } {
+    let rows: Vec<u64> = []
+    for row in 0..q.rows.len() {
+        let ok = for pred in q.filters {
+            tick(mut e, 1)?
+            if !predicate_ok(pred, row_value(q, mut e, pred.node, row)?)? {
+                break false
+            }
+        } else { true }
+        if ok {
+            grow(mut e, rows.len(), 16)?
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+priv fn execute(mut q: Query) -> (Vec<str>, Vec<Vec<Scalar>>) fails { Error } {
+    let e = Engine { max_work: q.limits.max_work_units, max_memory: q.limits.max_memory_bytes,
+        deadline: std.perf.now_ns() + q.limits.timeout_ms * 1000000,
+        active: std.BTreeMap.new<u64, ()>(), partitions: std.BTreeMap.new<str, Buckets>(),
+        results: std.BTreeMap.new<str, Scalar>(), windows: std.BTreeMap.new<str, Scalar>() }
+    for row in q.rows {
+        reserve(mut e, 24 + row.len() * 40)?
+        for cell in row { reserve(mut e, heap_bytes(cell))? }
+    }
+    validate(q)?
+    let rows = secure(q, mut e)?
+    select_all(mut q)
+    let names = output_names(q)?
+    let output: Vec<Vec<Scalar>> = []
+    let shared = rows.len() > 1
+    if grouped_query(q)? {
+        let all = Context { rows, all: rows, groups: q.groups, shared, whole: shared }
+        let parts = buckets(q, mut e, q.groups, all, "query")?
+        if q.groups.is_empty() {
+            project(q, mut e, all, mut output)?
+        } else {
+            for group in parts.rows {
+                let ctx = Context { rows: group, all: rows, groups: q.groups, shared, whole: false }
+                project(q, mut e, ctx, mut output)?
+            }
+        }
+    } else {
+        for row in rows {
+            let current: [u64; 1] = [row]
+            let ctx = Context { rows: current, all: rows, groups: q.groups, shared, whole: false }
+            project(q, mut e, ctx, mut output)?
+        }
+    }
+    if !q.order.is_empty() { sort_output(q, names, mut output)? }
+    if q.limit is .Some(limit) && limit < output.len() { output.truncate(limit) }
+    if !output.is_empty() && names.is_empty() { fail .Invalid("empty output schema for non-empty rows") }
+    (names, output)
+}
+
+pub fn execute_rows(request: std.json.Value, move rows: Vec<Vec<Scalar>>) -> (Vec<str>, Vec<Vec<Scalar>>) fails { Error } {
+    let q = query_of(request, .Some(rows))?
+    execute(mut q)?
+}
+
+priv fn encode_result(input: [u8]) -> std.bytes.Bytes fails { Error } {
+    let q = parse_request(input)?
+    let result = execute(mut q)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protocol\":1,\"status\":\"ok\",\"columns\":")
+    out.push_str(std.json.encode(result.0))
+    out.push_str(",\"rows\":[")
+    for i in 0..result.1.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        for j in 0..result.1[i].len() {
+            let value = encode_scalar(result.1[i][j]) catch {
+                ScalarError.Bounds => fail .Resource("output scalar exceeds bounds"),
+                _ => fail .Invalid("cannot encode output scalar"),
+            }
+            if out.len() <= q.limits.max_output_bytes {
+                if j > 0 { out.push_byte(',') }
+                out.push_str(value.encode())
+            }
+        }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    if out.len() > q.limits.max_output_bytes { fail .Resource("serialized output exceeds max_output_bytes") }
+    out
+}
+
+priv fn failure(kind: str, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protocol\":1,\"status\":\"error\",\"error_kind\":\"$kind\",\"message\":${std.json.encode(message)}}")
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    encode_result(input) catch {
+        Error.Invalid(msg) => failure("invalid_request", msg),
+        Error.Unsupported(msg) => failure("unsupported", msg),
+        Error.Unknown(msg) => failure("unknown_field", msg),
+        Error.Resource(msg) => failure("resource_limit", msg),
+        Error.Evaluation(msg) => failure("evaluation_error", msg),
+    }
+}

@@ -1,0 +1,90 @@
+namespace dv.service_http
+
+priv const EXTERNAL: str = "INVALID_DATA_SOURCE_REQUEST"
+priv const MAX_ENTITIES: u64 = 50
+
+priv fn clean(value: std.json.Value, max: u64) -> str fails { dv.service_core.ServiceError } {
+    let .Some(text) = value.as_str() else { fail invalid(EXTERNAL) }
+    if !is_text(value, 1, max) || has_control(text) { fail invalid(EXTERNAL) }
+    text
+}
+
+pub fn Context.external_sources(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let read = context.is("GET")
+    if read { context.scope([.Read])? } else { context.scope([.Write])? }
+    if !ExternalSourceService.wired() { fail unavailable("DATA_SOURCES_UNAVAILABLE") }
+    context.authorize(.ManageConnections)?
+    let project = context.project()
+    if read {
+        context.query_keys([], EXTERNAL)?
+        let out = Record.new()
+        out.put("items", list_value(ExternalSourceService.list(context.p, project)?))
+        out.put("warnings", list_value(ExternalSourceService.warnings(context.p, project)?))
+        match (try context.authorize(.Author)) {
+            .Ok(_) => out.put("advice", list_value(ExternalSourceService.advice(context.p, project)?)),
+            .Err(problem) => absorbed(problem),
+        }
+        return ok(out.finish())?
+    }
+    if context.is("DELETE") {
+        context.query_keys(["server"], EXTERNAL)?
+        let server = context.param("server") ?? ""
+        let length = std.text.char_count(server)
+        if length < 1 || length > 500 { fail invalid(EXTERNAL) }
+        if !ExternalSourceService.disconnect(context.p, project, server)? { fail error(404, "RESOURCE_NOT_FOUND") }
+        return ok(single("deleted", flag(true)))?
+    }
+    context.query_keys([], EXTERNAL)?
+    let input = read_json(context.headers, 65536, EXTERNAL)?
+    match context.endpoint {
+        .DataSourceLogin => {
+            if !fields(input, ["server", "username", "password"]) { fail invalid(EXTERNAL) }
+            let server = clean(member(input, "server"), 500)?
+            let username = clean(member(input, "username"), 128)?
+            let password = clean(member(input, "password"), 1024)?
+            ExternalSourceService.connect(context.p, project, server, username, password)?
+            ok(single("saved", flag(true)))?
+        }
+        .DataSourceTest => {
+            if !fields(input, ["entity"]) { fail invalid(EXTERNAL) }
+            ok(ExternalSourceService.check(context.p, project, clean(member(input, "entity"), 500)?)?)?
+        }
+        _ => context.load_external(input)?,
+    }
+}
+
+priv fn entity_names(value: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if !value.is_array() || value.len() < 1 || value.len() > MAX_ENTITIES { fail invalid(EXTERNAL) }
+    let names: Vec<str> = []
+    for item in list_items(value) {
+        let name = clean(item, 500)?
+        if !names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn load_failure(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "BAD_REQUEST" => invalid(EXTERNAL),
+        "IDEMPOTENCY_CONFLICT" => error(409, "TABULAR_CONFLICT"),
+        "RUNTIME_MATERIALIZATION_ERROR" => error(409, "TABULAR_INTEGRITY_ERROR"),
+        _ => problem.clone(),
+    }
+}
+
+pub fn Context.load_external(context: Context, input: std.json.Value) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.may_import()?
+    let key = checked_key(context.headers, EXTERNAL)?
+    if !fields(input, ["entities", "base_version", "base_checksum"]) { fail invalid(EXTERNAL) }
+    let entities = entity_names(member(input, "entities"))?
+    let .Some(version) = signed(member(input, "base_version")) else { fail invalid(EXTERNAL) }
+    if version < 1 || version > 999999999 || !is_checksum(member(input, "base_checksum")) { fail invalid(EXTERNAL) }
+    if !Slots.try_acquire(.External) { fail error(429, "DATA_SOURCES_BUSY") }
+    defer Slots.release(.External)
+    let request = context.tabular_request(key, version, text_of(input, "base_checksum"))
+    let result = ExternalSourceService.load(request, entities, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch {
+        problem => fail load_failure(problem),
+    }
+    reply(if is_true(result, "replayed") { 200 } else { 201 }, result)?
+}

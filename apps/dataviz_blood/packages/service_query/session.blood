@@ -1,0 +1,271 @@
+namespace dv.service_query
+
+priv linear struct Session {
+    connection: dv.duckdb.Connection
+    dir: str
+    paths: Vec<str>
+    manifests: Vec<str>
+    tenant: str
+    cost: u64
+    maps: Vec<str>
+}
+
+pub struct Work {
+    pub tenant: str
+    pub model: SemanticModel
+    pub principal: Option<dv.service_core.Principal>
+    pub roles: Vec<str>
+    priv plan: Plan
+    pub snapshots: Vec<PreparedSnapshot>
+    pub end: u64
+}
+
+priv struct Compiled {
+    statement: str
+    columns: Vec<str>
+    params: Bindings
+    maps: Vec<ValueMap>
+    checks: Vec<Check>
+}
+
+priv const MAX_MAPS: u64 = 64
+priv const MAX_OFFSET: u64 = 4611686018427387904
+
+priv fn session_failure() -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("DuckDB session configuration failed") }
+
+priv fn sql_failure(problem: dv.duckdb.Error) -> dv.service_core.ServiceError {
+    let text = problem.message
+    if text.contains("Out of Memory") || text.contains("memory limit") { return too_large("DuckDB memory limit exceeded") }
+    if text.contains("Interrupt") || text.contains("INTERRUPT") { return late() }
+    if text.contains("IO Error") { return material("Snapshot I/O failure.") }
+    unsupported()
+}
+
+pub fn run_sql(connection: dv.duckdb.Connection, sql: str) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    connection.run(sql) catch { problem => fail sql_failure(problem) }
+}
+
+priv fn run_bound(connection: dv.duckdb.Connection, sql: str, params: Bindings, max: u64) -> dv.duckdb.Table needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    connection.query(sql, params.items, max) catch { problem => fail sql_failure(problem) }
+}
+
+pub fn Work.access(w: Work) -> Access { Access { tenant: w.tenant.clone(), principal: w.principal.clone(), roles: w.roles.clone() } }
+
+priv fn compile_work(mut w: Work, max_bytes: u64) -> Compiled fails { dv.service_core.ServiceError } {
+    let access = w.access()
+    check_access(access)?
+    if w.snapshots.len() != w.plan.owners.len() { fail invalid() }
+    let bytes: u64 = 0
+    for i in 0..w.snapshots.len() {
+        let s = w.snapshots[i].clone()
+        let owner = w.plan.owners[i].clone()
+        if s.manifest.datasource != owner { fail material("Snapshot binding identity mismatch.") }
+        if !w.model.rls_intents.is_empty() && w.snapshots.len() == 1 && !w.plan.context && s.dataset_name != owner {
+            fail denied("RLS requires the canonical dataset identity.")
+        }
+        bytes = bytes.saturating_add(s.manifest.verify(w.tenant, s.manifest_sha256, max_bytes)?)
+        if bytes > max_bytes { fail too_large("Relationship inputs exceed the combined snapshot byte budget.") }
+    }
+    let manifests: Vec<DatasetManifest> = [s.manifest.clone() for s in w.snapshots]
+    let params = Bindings { items: [] }
+    if !w.plan.parts.is_empty() { return compile_facts(mut w.plan, w.model, manifests, access, mut params)? }
+    let source = build_source(mut w.plan, w.model, manifests, access, mut params)?
+    let statement = compile_statement(w.plan, w.model, mut source, mut params)?
+    let used = keep_used(mut params, statement.sql)
+    Compiled { statement: used, columns: statement.names, params, maps: source.maps, checks: source.checks }
+}
+
+priv fn column_type(f: PhysicalField) -> str fails { dv.service_core.ServiceError } {
+    match f.physical_type {
+        .Boolean => "BOOLEAN",
+        .Int64 => "BIGINT",
+        .Float64 => "DOUBLE",
+        .String => "VARCHAR",
+        .Date => "DATE",
+        .Decimal => {
+            let precision = f.precision ?? fail invalid()
+            let scale = f.scale ?? fail invalid()
+            "DECIMAL($precision,$scale)"
+        }
+        .Timestamp => "TIMESTAMP${if f.timezone.is_some() { "TZ" } else { "" }}${if f.time_unit is .Some(.Ns) { "_NS" } else { "" }}",
+    }
+}
+
+priv fn drop_maps(connection: dv.duckdb.Connection, mut maps: Vec<str>, keep: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    while maps.len() > keep {
+        run_sql(connection, "DROP TABLE ${maps[0]}")?
+        let _ = try maps.remove(0)
+    }
+}
+
+priv fn fill_maps(connection: dv.duckdb.Connection, mut maps: Vec<str>, wanted: Vec<ValueMap>) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    for map in wanted {
+        if maps.contains(map.name) {
+            maps.retain { name => name != map.name }
+        } else {
+            let _ = run_bound(connection, "CREATE TEMP TABLE ${map.name} AS ${map.statement}", map.params, 1)?
+        }
+        maps.push(map.name.clone())
+    }
+    drop_maps(connection, mut maps, std.num.max(MAX_MAPS, wanted.len()))?
+}
+
+priv fn create_empty_views(connection: dv.duckdb.Connection, w: Work) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    connection.run(READER_SETTINGS) catch { _ => fail session_failure() }
+    for i in 0..w.snapshots.len() {
+        check_deadline(w.end)?
+        let cols: Vec<str> = ["0::BIGINT AS __snapshot_row"]
+        for f in w.snapshots[i].manifest.schema { cols.push("NULL::${column_type(f)?} AS ${ident(f.name)?}") }
+        run_sql(connection, "CREATE TEMP VIEW snapshot_rows_$i AS SELECT ${joined(cols, ",")} WHERE FALSE")?
+    }
+}
+
+priv fn preflight(connection: dv.duckdb.Connection, w: Work, compiled: Compiled) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    create_empty_views(connection, w)?
+    let maps: Vec<str> = []
+    fill_maps(connection, mut maps, compiled.maps)?
+    let _ = run_bound(connection, "EXPLAIN (FORMAT json) ${compiled.statement}", compiled.params, SMALL_RESULT)?
+    drop_maps(connection, mut maps, 0)?
+}
+
+pub fn open_configured(l: DuckDBLimits, dir: str) -> dv.duckdb.Connection needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let settings: Vec<dv.duckdb.Setting> = [
+        dv.duckdb.Setting { name: "autoload_known_extensions", value: "false" }
+        dv.duckdb.Setting { name: "max_memory", value: l.memory_limit.clone() }
+        dv.duckdb.Setting { name: "threads", value: "${l.threads}" }
+        dv.duckdb.Setting { name: "temp_directory", value: "$dir/spill" }
+        dv.duckdb.Setting { name: "max_temp_directory_size", value: "${l.max_spill_bytes}B" }
+    ]
+    dv.duckdb.Connection.open(":memory:", settings) catch { _ => fail session_failure() }
+}
+
+priv fn open_session(l: DuckDBLimits, work_dir: str, w: Work, compiled: Compiled) -> Session needs { dv.duckdb.Sys, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let dir = private_directory(work_dir)?
+    let connection = open_configured(l, dir) catch {
+        problem => {
+            drop_directory(dir)
+            fail problem
+        }
+    }
+    let checked = try preflight(connection, w, compiled)
+    if checked is .Err(problem) {
+        dv.duckdb.Connection.close(move connection)
+        drop_directory(dir)
+        fail problem
+    }
+    Session {
+        connection: move connection, dir, paths: [], manifests: [s.manifest_sha256.clone() for s in w.snapshots],
+        tenant: w.tenant.clone(), cost: 0, maps: [],
+    }
+}
+
+priv fn close_session(move session: Session) needs { dv.duckdb.Sys, std.sys.Fs } {
+    let Session { connection, dir, .. } = move session
+    dv.duckdb.Connection.close(move connection)
+    drop_directory(dir)
+}
+
+pub fn lock_queries(connection: dv.duckdb.Connection, paths: Vec<str>) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    connection.run("SET allowed_configs=['max_execution_time'];") catch { _ => fail session_failure() }
+    lock_session(connection, paths)?
+}
+
+priv fn attach_files(connection: dv.duckdb.Connection, w: Work, staged: Vec<Vec<str>>, paths: Vec<str>) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    lock_queries(connection, paths)?
+    for i in 0..staged.len() {
+        let offset: u64 = 0
+        let parts: Vec<str> = []
+        for n in 0..staged[i].len() {
+            check_deadline(w.end)?
+            let path = path_literal(staged[i][n])?
+            parts.push("SELECT * EXCLUDE(file_row_number),file_row_number + $offset AS __snapshot_row FROM read_parquet($path,file_row_number=true,hive_partitioning=false)")
+            offset += w.snapshots[i].manifest.files[n].rows
+        }
+        run_sql(connection, "CREATE OR REPLACE TEMP VIEW snapshot_rows_$i AS ${joined(parts, " UNION ALL ")}")?
+    }
+}
+
+priv fn session_cost(connection: dv.duckdb.Connection, threads: u64) -> Option<u64> needs { dv.duckdb.Sys } {
+    let sql = "SELECT CAST(sum(memory_usage_bytes) AS BIGINT), CAST(sum(temporary_storage_bytes) AS BIGINT) FROM duckdb_memory()"
+    let table: Option<dv.duckdb.Table> = try connection.query(sql, [], 1)
+    let .Some(found) = table else { return .None }
+    if found.rows.is_empty() || !(found.rows[0][1] is .Int(0)) { return .None }
+    let used = int_cell(found.rows[0][0])
+    if used < 0 { return .None }
+    .Some(used.to_u64().saturating_add((16 + 2 * threads) * MIB))
+}
+
+pub fn limit_time(connection: dv.duckdb.Connection, end: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    check_deadline(end)?
+    run_sql(connection, "SET max_execution_time=${end.saturating_sub(std.perf.now_ns()) / 1000000 + 1}")?
+}
+
+priv fn run_checks(connection: dv.duckdb.Connection, checks: Vec<Check>, end: u64) needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    for c in checks {
+        limit_time(connection, end)?
+        if !run_bound(connection, c.sql, Bindings { items: [] }, 1)?.rows.is_empty() { fail material(c.message) }
+    }
+}
+
+priv fn result_rows(table: dv.duckdb.Table, window: u64, end: u64) -> Vec<Vec<Cell>> fails { dv.service_core.ServiceError } {
+    let rows: Vec<Vec<Cell>> = []
+    for i in 0..std.num.min(table.rows.len(), window) {
+        if i % 1024 == 0 { check_deadline(end)? }
+        let row: Vec<Cell> = []
+        for c in 0..table.columns.len() { row.push(cell_from(table.rows[i][c], table.columns[c].kind)?) }
+        rows.push(move row)
+    }
+    if table.rows.len() > window { rows.push([]) }
+    rows
+}
+
+priv fn run_statement(connection: dv.duckdb.Connection, mut maps: Vec<str>, w: Work, compiled: Compiled, cap: u64) -> Dataset needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    run_checks(connection, compiled.checks, w.end)?
+    let q = w.plan.query
+    let window = std.num.min(q.limit ?? cap, cap)
+    let sql = "${compiled.statement} LIMIT ${window + 1} OFFSET ${std.num.min(q.offset ?? 0, MAX_OFFSET)}"
+    limit_time(connection, w.end)?
+    fill_maps(connection, mut maps, compiled.maps)?
+    limit_time(connection, w.end)?
+    let table = run_bound(connection, sql, compiled.params, window + 1)?
+    if table.columns.len() != compiled.columns.len() { fail unsupported() }
+    if table.rows.len() > cap && (q.limit ?? std.u64.MAX) > cap {
+        fail dv.service_core.ServiceError.new("Query exceeds max_result_rows ($cap).", 413, "QUERY_RESULT_TOO_LARGE")
+    }
+    if w.snapshots.is_empty() { fail invalid() }
+    let name = if w.snapshots.len() > 1 || w.plan.context { q.from_datasource.clone() } else { w.snapshots[0].dataset_name.clone() }
+    let rows = result_rows(table, window, w.end)?
+    windowed(Dataset { name: "${name}__result", columns: compiled.columns.clone(), rows, window: .None }, q.limit, q.offset, cap)?
+}
+
+priv const INTERRUPT_STEP_NS: i64 = 20000000
+priv const CALLER_STEP_NS: u64 = 100000000
+
+priv fn interrupt_at(handle: std.sync.Shared<dv.duckdb.Interrupter>, end: u64, caller: u64) needs { dv.duckdb.Sys, std.tasks.Tasks, dv.service_core.Callers } {
+    while !dv.service_core.Callers.gone(caller) {
+        let left = std.num.min(end.saturating_sub(std.perf.now_ns()), CALLER_STEP_NS)
+        if left == 0 { break () }
+        std.tasks.sleep(std.time.Duration { ns: left.to_i64() }) catch { std.tasks.Cancelled {} => return }
+    }
+    while dv.duckdb.interrupt(handle) {
+        std.tasks.sleep(std.time.Duration { ns: INTERRUPT_STEP_NS }) catch { std.tasks.Cancelled {} => return }
+    }
+}
+
+pub fn until_deadline<R>(connection: dv.duckdb.Connection, end: u64, body: || -> R from { body }) -> R needs { dv.duckdb.Sys, std.tasks.Tasks, dv.service_core.Callers } {
+    let caller = std.tasks.job_id()
+    let handle = connection.interrupter()
+    defer std.sync.Shared.release(move handle)
+    scope {
+        let timer = fork { interrupt_at(handle, end, caller) }
+        let outcome = body()
+        timer.cancel()
+        outcome
+    }
+}
+
+priv fn run_until(connection: dv.duckdb.Connection, mut maps: Vec<str>, w: Work, compiled: Compiled, cap: u64) -> Dataset needs { dv.duckdb.Sys, std.tasks.Tasks, dv.service_core.Callers } fails { dv.service_core.ServiceError } {
+    let outcome: Result<Dataset, dv.service_core.ServiceError> = until_deadline(connection, w.end) { try run_statement(connection, mut maps, w, compiled, cap) }
+    check_deadline(w.end)?
+    outcome?
+}

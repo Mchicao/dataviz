@@ -1,0 +1,249 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_HEAD_BYTES: u64 = 417792
+
+priv const MAX_TARGET_BYTES: u64 = 65534
+priv const MAX_HEADER_NAME_BYTES: u64 = 65535
+priv const MAX_BODY_LENGTH: u64 = std.u64.MAX - 2
+priv const VERSION_PREFIX: str = "HTTP/1."
+priv const VERSION_BYTES: u64 = 8
+
+pub struct RequestHead {
+    pub request: HttpRequest
+    pub size: u64
+    pub is_old: bool
+    pub keeps: bool
+    pub length: u64
+    pub chunked: bool
+    pub wants_continue: bool
+}
+
+pub enum HeadProgress {
+    Whole { head: RequestHead }
+    More
+    Refused { status: u16 }
+    Dropped
+}
+
+priv enum HeadStop {
+    Short
+    Bad { status: u16 }
+    Silent
+}
+
+pub struct HeaderBlock {
+    pub headers: Vec<HttpHeader>
+    pub end: u64
+}
+
+priv struct Framing {
+    keeps: bool
+    length: u64 = 0
+    declared: Option<u64> = .None
+    chunked: bool = false
+    encoded: bool = false
+    closes: bool = false
+    counted: bool = false
+    wants_continue: bool = false
+}
+
+pub fn is_name_byte(b: u8) -> bool {
+    if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { return true }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+priv fn is_value_byte(b: u8) -> bool { b == '\t' || (b >= 0x20 && b != 0x7f) }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn bad() -> HeadStop { .Bad { status: 400 } }
+
+priv fn head_byte(raw: [u8], at: u64) -> u8 fails { HeadStop } {
+    if at >= raw.len() { fail HeadStop.Short }
+    raw[at]
+}
+
+priv fn line_end(raw: [u8], at: u64) -> Option<u64> fails { HeadStop } {
+    let b = head_byte(raw, at)?
+    if b == '\n' { return .Some(at + 1) }
+    if b != '\r' { return .None }
+    if head_byte(raw, at + 1)? != '\n' { fail bad() }
+    .Some(at + 2)
+}
+
+pub fn header_block(raw: [u8], from: u64, most: u64) -> HeaderBlock fails { HeadStop } {
+    let headers: Vec<HttpHeader> = []
+    let at = from
+    loop {
+        if line_end(raw, at)? is .Some(end) { return HeaderBlock { headers, end } }
+        let name_start = at
+        while is_name_byte(head_byte(raw, at)?) { at += 1 }
+        if at == name_start || raw[at] != ':' { fail bad() }
+        let name = raw[name_start..at]
+        at += 1
+        while is_space(head_byte(raw, at)?) { at += 1 }
+        let first = at
+        while is_value_byte(head_byte(raw, at)?) { at += 1 }
+        let last = at
+        while last > first && is_space(raw[last - 1]) { last -= 1 }
+        let .Some(next) = line_end(raw, at)? else { fail bad() }
+        if headers.len() >= most { fail HeadStop.Bad { status: 431 } }
+        if name.len() > MAX_HEADER_NAME_BYTES { fail HeadStop.Silent }
+        headers.push(HttpHeader {
+            name: std.text.ascii_lower_str(std.text.from_utf8_lossy(name)),
+            value: std.slice.to_vec(raw[first..last]),
+        })
+        at = next
+    }
+}
+
+priv fn plain_digits(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    for b in raw {
+        if !std.text.is_ascii_digit(b) { return .None }
+    }
+    (try std.text.parse_u64(std.text.from_utf8_lossy(raw))).ok()
+}
+
+priv fn lists_token(value: Vec<u8>, token: str) -> bool {
+    let .Some(shown) = visible_text(value) else { return false }
+    for part in shown.split(",") {
+        if part.trim().eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+priv fn ends_chunked(value: Vec<u8>) -> bool {
+    let .Some(shown) = visible_text(value) else { return false }
+    let last = ""
+    for part in shown.split(",") { last = part.trim().clone() }
+    last.eq_ignore_ascii_case("chunked")
+}
+
+priv fn Framing.read_length(mut framing: Framing, value: Vec<u8>) -> bool fails { HeadStop } {
+    framing.counted = true
+    if framing.encoded { return false }
+    let .Some(length) = plain_digits(value.view_of()) else { fail bad() }
+    if framing.declared is .Some(known) {
+        if known != length { fail bad() }
+        return false
+    }
+    if length > MAX_BODY_LENGTH { fail HeadStop.Bad { status: 431 } }
+    framing.declared = .Some(length)
+    framing.length = length
+    true
+}
+
+priv fn Framing.read_connection(mut framing: Framing, value: Vec<u8>) {
+    if framing.closes || lists_token(value, "close") {
+        framing.closes = true
+        framing.keeps = false
+    } else if !framing.keeps {
+        framing.keeps = lists_token(value, "keep-alive")
+    }
+}
+
+priv fn Framing.keep_header(mut framing: Framing, header: HttpHeader, is_old: bool) -> bool fails { HeadStop } {
+    match header.name {
+        "transfer-encoding" => {
+            if is_old { fail bad() }
+            framing.encoded = true
+            framing.chunked = ends_chunked(header.value)
+        }
+        "content-length" => return framing.read_length(header.value)?,
+        "connection" => framing.read_connection(header.value),
+        "expect" => framing.wants_continue = std.text.from_utf8_lossy(header.value.view_of()).eq_ignore_ascii_case("100-continue"),
+        _ => {}
+    }
+    true
+}
+
+priv fn framed_head(raw: [u8], method: str, target: [u8], is_old: bool, move block: HeaderBlock) -> RequestHead fails { HeadStop } {
+    if target.len() > MAX_TARGET_BYTES { fail HeadStop.Bad { status: 414 } }
+    let .Some(parsed) = request_target(target) else { fail bad() }
+    let framing = Framing { keeps: !is_old }
+    let headers: Vec<HttpHeader> = []
+    for header in block.headers {
+        if framing.keep_header(header, is_old)? { headers.push(header.clone()) }
+    }
+    if framing.encoded {
+        if !framing.chunked { fail bad() }
+        if framing.counted {
+            framing.keeps = false
+            headers = [one.clone() for one in headers if one.name != "content-length"]
+        }
+        framing.length = 0
+    }
+    RequestHead {
+        request: HttpRequest { method: method.clone(), path: parsed.path.clone(), authority: parsed.authority.clone(), headers },
+        size: block.end,
+        is_old,
+        keeps: framing.keeps,
+        length: framing.length,
+        chunked: framing.chunked,
+        wants_continue: framing.wants_continue && !is_old && (framing.chunked || framing.length > 0),
+    }
+}
+
+priv fn old_version(raw: [u8], from: u64) -> bool fails { HeadStop } {
+    for i in 0..VERSION_PREFIX.len() {
+        if head_byte(raw, from + i)? != VERSION_PREFIX.byte(i) { fail bad() }
+    }
+    match head_byte(raw, from + VERSION_PREFIX.len())? {
+        '0' => true,
+        '1' => false,
+        _ => fail bad(),
+    }
+}
+
+priv fn whole_head(raw: [u8]) -> RequestHead fails { HeadStop } {
+    let at: u64 = 0
+    while line_end(raw, at)? is .Some(next) { at = next }
+    let method_start = at
+    while is_name_byte(head_byte(raw, at)?) { at += 1 }
+    if at == method_start || raw[at] != ' ' { fail bad() }
+    let method = std.text.from_utf8_lossy(raw[method_start..at])
+    at += 1
+    let target_start = at
+    loop {
+        let b = head_byte(raw, at)?
+        if b <= 0x20 || b == 0x7f { break () }
+        at += 1
+    }
+    let target = raw[target_start..at]
+    if target.is_empty() || raw[at] != ' ' || (try std.text.from_utf8_slice(target)) is .Err(_) { fail bad() }
+    at += 1
+    let is_old = old_version(raw, at)?
+    let .Some(first_header) = line_end(raw, at + VERSION_BYTES)? else { fail bad() }
+    let block = header_block(raw, first_header, MAX_INBOUND_HEADERS)?
+    framed_head(raw, method, target, is_old, move block)?
+}
+
+priv fn may_be_whole(raw: [u8], seen: u64) -> bool {
+    let at = if seen > 3 { seen - 3 } else { 0 }
+    while at < raw.len() {
+        if raw[at] == '\n' && at + 1 < raw.len() {
+            if raw[at + 1] == '\n' || (raw[at + 1] == '\r' && at + 2 < raw.len() && raw[at + 2] == '\n') { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+pub fn read_head(raw: [u8], mut seen: u64) -> HeadProgress {
+    if raw.is_empty() { return .More }
+    if raw.len() >= http.H2_PREFACE.len() && std.bytes.eq(raw[0..http.H2_PREFACE.len()], http.H2_PREFACE) { return .Dropped }
+    if seen == 0 || may_be_whole(raw, seen) {
+        match (try whole_head(raw)) {
+            .Ok(head) => return .Whole { head: head.clone() },
+            .Err(.Short) => {}
+            .Err(.Bad { status }) => return .Refused { status },
+            .Err(.Silent) => return .Dropped,
+        }
+    }
+    seen = raw.len()
+    if raw.len() >= MAX_HEAD_BYTES { .Refused { status: 431 } } else { .More }
+}

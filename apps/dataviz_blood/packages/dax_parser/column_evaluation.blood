@@ -1,0 +1,129 @@
+namespace dv.dax_parser.calculated_columns
+
+priv fn midnight(day: Option<i64>) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let .Some(found) = day else { fail refused() }
+    .Date(dv.dax_parser.dates.Moment { day: found, nanos: 0 })
+}
+
+priv fn evaluate(expr: Expr, columns: Vec<Vec<Scalar>>, row: u64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    match expr.action {
+        .Literal { value } => value.clone(),
+        .Column { index } => {
+            if index >= columns.len() || row >= columns[index].len() { fail refused() }
+            columns[index][row].clone()
+        }
+        .Negate => negate(evaluate(expr.args[0], columns, row)?)?,
+        .Not => .Boolean(!truth(evaluate(expr.args[0], columns, row)?)?),
+        .Binary { operator } => binary_value(operator, expr.args, columns, row)?,
+        .DateDiff { unit } => {
+            let start = period(unit, date_of(evaluate(expr.args[0], columns, row)?)?)
+            let end = period(unit, date_of(evaluate(expr.args[1], columns, row)?)?)
+            .Integer(end - start)
+        }
+        .Format { pattern } => render(pattern, evaluate(expr.args[0], columns, row)?)?,
+        .Call { function } => call_value(function, expr.args, columns, row)?,
+    }
+}
+
+priv fn binary_value(operator: Operator, args: Vec<Expr>, columns: Vec<Vec<Scalar>>, row: u64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let left = evaluate(args[0], columns, row)?
+    match operator {
+        .Or => .Boolean(truth(left)? || truth(evaluate(args[1], columns, row)?)?),
+        .And => .Boolean(truth(left)? && truth(evaluate(args[1], columns, row)?)?),
+        .Compare { comparison } => .Boolean(compare(comparison, left, evaluate(args[1], columns, row)?)?),
+        .Concatenate => concatenate(left, evaluate(args[1], columns, row)?)?,
+        .Arithmetic { operation } => arithmetic(operation, left, evaluate(args[1], columns, row)?)?,
+    }
+}
+
+priv fn optional(args: Vec<Expr>, index: u64, columns: Vec<Vec<Scalar>>, row: u64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    if index >= args.len() { return .Blank }
+    evaluate(args[index], columns, row)?
+}
+
+priv fn counted(args: Vec<Expr>, index: u64, columns: Vec<Vec<Scalar>>, row: u64) -> u64 fails { dv.dax_parser.format_pattern.Unsupported } {
+    if index >= args.len() { return 1 }
+    count_of(evaluate(args[index], columns, row)?)?
+}
+
+priv fn switched(first: Scalar, args: Vec<Expr>, columns: Vec<Vec<Scalar>>, row: u64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let at: u64 = 1
+    while at + 1 < args.len() {
+        if compare(.Equal, first, evaluate(args[at], columns, row)?)? { return evaluate(args[at + 1], columns, row)? }
+        at += 2
+    }
+    optional(args, at, columns, row)?
+}
+
+priv fn month_end(first: Scalar, months: i64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let date = date_of(first)?
+    let shift: Option<i64> = try months.checked_add(1)
+    let .Some(total) = shift else { fail refused() }
+    let start = date.day - dv.dax_parser.dates.parts(date.day).day + 1
+    midnight(dv.dax_parser.dates.moved(start, total, -1))?
+}
+
+priv fn month_shift(first: Scalar, months: i64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let date = date_of(first)?
+    if date.nanos != 0 { fail refused() }
+    midnight(dv.dax_parser.dates.moved(date.day, months, 0))?
+}
+
+priv fn call_value(function: Function, args: Vec<Expr>, columns: Vec<Vec<Scalar>>, row: u64) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    let first = evaluate(args[0], columns, row)?
+    match function {
+        .If => if truth(first)? { evaluate(args[1], columns, row)? } else { optional(args, 2, columns, row)? },
+        .IsBlank => .Boolean(is_blank(first)),
+        .Coalesce => {
+            let result = first
+            for index in 1..args.len() {
+                if !is_blank(result) { break }
+                result = evaluate(args[index], columns, row)?
+            }
+            result
+        }
+        .Divide => {
+            let found = divide(first, evaluate(args[1], columns, row)?)?
+            if found is .Some(quotient) { return quotient.clone() }
+            optional(args, 2, columns, row)?
+        }
+        .Absolute => absolute(first)?,
+        .Floor => floor(first)?,
+        .Truncate => truncate(first)?,
+        .Round => rounded(first, whole_of(evaluate(args[1], columns, row)?)?)?,
+        .Trim => trimmed_words(first)?,
+        .Left => {
+            let count = counted(args, 1, columns, row)?
+            slice(characters(first)?, 0, count)
+        }
+        .Right => {
+            let count = counted(args, 1, columns, row)?
+            let given = characters(first)?
+            slice(given, if given.len() > count { given.len() - count } else { 0 }, count)
+        }
+        .Middle => {
+            let start = counted(args, 1, columns, row)?
+            let count = counted(args, 2, columns, row)?
+            let given = characters(first)?
+            if start == 0 { fail refused() }
+            slice(given, start - 1, count)
+        }
+        .Length => .Integer(characters(first)?.len().to_i64()),
+        .Upper => cased(first, true)?,
+        .Lower => cased(first, false)?,
+        .Substitute => substitute(first, evaluate(args[1], columns, row)?, evaluate(args[2], columns, row)?)?,
+        .Switch => switched(first, args, columns, row)?,
+        .Date => {
+            let given = whole_of(first)?
+            let year = if given >= 0 && given < 1900 { given + 1900 } else { given }
+            let month = whole_of(evaluate(args[1], columns, row)?)?
+            midnight(dv.dax_parser.dates.calendar_day(year, month, whole_of(evaluate(args[2], columns, row)?)?))?
+        }
+        .MonthEnd => month_end(first, whole_of(evaluate(args[1], columns, row)?)?)?,
+        .MonthShift => month_shift(first, whole_of(evaluate(args[1], columns, row)?)?)?,
+        .Year => .Integer(dv.dax_parser.dates.parts(date_of(first)?.day).year),
+        .Quarter => .Integer((dv.dax_parser.dates.parts(date_of(first)?.day).month - 1) / 3 + 1),
+        .Month => .Integer(dv.dax_parser.dates.parts(date_of(first)?.day).month),
+        .Day => .Integer(dv.dax_parser.dates.parts(date_of(first)?.day).day),
+    }
+}

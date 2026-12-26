@@ -1,0 +1,430 @@
+namespace dv.service_hydration
+
+priv const SPILL_BATCH_ROWS: u64 = 65536
+priv const SPILL_GROUP_ROWS: u64 = 50000
+priv const SPILL_PARTS: u64 = 4
+priv const ROW_NUMBER: str = "ctid"
+priv const SHARED_COLLATION: str = " COLLATE \"en_US_CI\""
+
+pub struct HyperLoad {
+    pub name: str
+    pub path: str
+    pub federation: Option<std.json.Value>
+    pub max_rows: u64
+    pub column_bindings: std.BTreeMap<str, str>
+    pub graph: Option<std.json.Value>
+    pub max_cells: Option<u64>
+    pub spill_above: u64
+    pub spill_dir: str
+}
+
+priv struct Projection {
+    name: str
+    source: str
+}
+
+priv struct HyperPlan {
+    leaves: Vec<str>
+    tables: std.BTreeMap<str, HyperTable>
+    aliases: std.BTreeMap<str, str>
+    lookups: std.BTreeMap<str, LookupKeys>
+    projections: Vec<Projection>
+    positions: std.BTreeMap<str, u64>
+    references: std.BTreeMap<ColumnReference, str>
+    columns: std.BTreeMap<str, HyperColumn>
+    federation: Option<std.json.Value>
+}
+
+priv fn tables_by_name(tables: Vec<HyperTable>) -> std.BTreeMap<str, HyperTable> fails { PackagedDataError } {
+    let out = std.BTreeMap.new<str, HyperTable>()
+    for table in tables {
+        let key = dv.pycompat.casefold(table.name)
+        if out.contains(key) { fail packaged("Ambiguous Hyper table names") }
+        out.insert(key, table.clone())
+    }
+    out
+}
+
+priv fn sole_table(name: str) -> Option<std.json.Value> {
+    let map = std.json.object()
+    map.push("kind", .Str { value: "table" })
+    map.push("name", .Str { value: name.clone() })
+    .Some(map.finish())
+}
+
+priv fn plan_tables(load: HyperLoad, found: Vec<HyperTable>, physical: std.BTreeMap<str, HyperTable>, edges: Vec<Relationship>) -> HyperPlan fails { PackagedDataError } {
+    let leaves = relation_leaves(load.federation)
+    let tables = std.BTreeMap.new<str, HyperTable>()
+    let federation = load.federation.clone()
+    let complete = !leaves.is_empty()
+    for leaf in leaves {
+        let key = dv.pycompat.casefold(leaf)
+        let prefix = "${key}_"
+        let matches: Vec<HyperTable> = []
+        for (name, table) in physical.entries_cloned() { if name == key || name.starts_with(prefix) { matches.push(table.clone()) } }
+        if matches.len() == 1 { tables.insert(key, matches[0].clone()) } else if !tables.contains(key) { complete = false }
+    }
+    let current = ""
+    if complete && leaves.len() == 1 {
+        if tables.get_cloned(dv.pycompat.casefold(leaves[0])) is .Some(table) { current = table.name.clone() }
+    }
+    let replacement = physical.get_cloned(dv.pycompat.casefold(relationship_root(edges, current)))
+    if !complete {
+        if found.len() == 1 { replacement = .Some(found[0].clone()) }
+        if replacement.is_none() { fail mismatched() }
+    } else if leaves.len() != 1 {
+        replacement = .None
+    }
+    if replacement is .Some(root) && root.name != current {
+        tables = std.BTreeMap.new<str, HyperTable>()
+        tables.insert(dv.pycompat.casefold(root.name), root.clone())
+        federation = sole_table(root.name)
+        leaves = [root.name.clone()]
+    }
+    HyperPlan {
+        leaves,
+        tables,
+        aliases: std.BTreeMap.new<str, str>(),
+        lookups: std.BTreeMap.new<str, LookupKeys>(),
+        projections: [],
+        positions: std.BTreeMap.new<str, u64>(),
+        references: std.BTreeMap.new<ColumnReference, str>(),
+        columns: std.BTreeMap.new<str, HyperColumn>(),
+        federation,
+    }
+}
+
+priv fn table_of(plan: HyperPlan, leaf: str) -> HyperTable fails { PackagedDataError } {
+    let .Some(table) = plan.tables.get_cloned(dv.pycompat.casefold(leaf)) else { fail mismatched() }
+    table
+}
+
+priv fn plan_lookups(mut plan: HyperPlan, edges: Vec<Relationship>, physical: std.BTreeMap<str, HyperTable>) fails { PackagedDataError } {
+    if plan.leaves.len() != 1 { return }
+    let root = table_of(plan, plan.leaves[0])?
+    for (lookup, keys) in lookup_keys(edges, root.name).entries_cloned() {
+        let key = dv.pycompat.casefold(lookup)
+        let .Some(table) = physical.get_cloned(key) else { continue }
+        if plan.tables.contains(key) { continue }
+        plan.tables.insert(key, table)
+        plan.leaves.push(lookup.clone())
+        plan.lookups.insert(lookup.clone(), keys.clone())
+    }
+}
+
+priv fn project(mut plan: HyperPlan, name: str, source: str) {
+    plan.positions.insert(name.clone(), plan.projections.len())
+    plan.projections.push(Projection { name: name.clone(), source: source.clone() })
+}
+
+priv fn plan_leaf(mut plan: HyperPlan, leaf: str, connection: u64) needs { HyperEngine } fails { PackagedDataError } {
+    let table = table_of(plan, leaf)?
+    let columns = HyperEngine.columns(connection, table) catch { HyperFault { message } => fail packaged("Failed to inspect Hyper table: $message") }
+    let alias = alias_for(plan.aliases, leaf)?
+    let is_renamed = normalized_relation_name(leaf) != normalized_relation_name(table.name)
+    let is_lookup = plan.lookups.contains(leaf)
+    for column in columns {
+        let source = "$alias.${column_sql(column.name)?}"
+        plan.columns.insert(source.clone(), column.clone())
+        plan.references.insert(ColumnReference { table: leaf.clone(), field: column.name.clone() }, source.clone())
+        if is_renamed { plan.references.insert(ColumnReference { table: table.name.clone(), field: column.name.clone() }, source.clone()) }
+        if is_lookup { continue }
+        let output = column.name.clone()
+        if plan.positions.contains(output) {
+            let occupied = std.BTreeSet.new<str>()
+            for (name, _) in plan.positions.entries_cloned() { occupied.insert(name.clone()) }
+            output = unique_join_column_name(column.name, leaf, occupied)
+        }
+        project(mut plan, output, source)
+    }
+}
+
+priv fn plan_bindings(mut plan: HyperPlan, bindings: std.BTreeMap<str, ColumnReference>, physical: std.BTreeMap<str, HyperTable>, joins: Vec<LookupJoin>) -> Vec<str> fails { PackagedDataError } {
+    let joined = std.BTreeSet.new<str>()
+    for leaf in plan.leaves {
+        let is_joined = !plan.lookups.contains(leaf)
+        for join in joins { if join.lookup == leaf { is_joined = true } }
+        if is_joined { joined.insert(dv.pycompat.casefold(table_of(plan, leaf)?.name)) }
+    }
+    let omitted: Vec<str> = []
+    for (logical, reference) in bindings.entries_cloned() {
+        let owner = dv.pycompat.casefold(reference.table)
+        let is_left_out = physical.contains(owner) && !joined.contains(owner)
+        let found = if is_left_out { Option<str>.None } else { resolve_federation_column(plan.references, reference.table, reference.field) }
+        let .Some(source) = found else {
+            omitted.push(logical.clone())
+            continue
+        }
+        if plan.positions.get_cloned(logical) is .Some(at) {
+            plan.projections[at] = Projection { name: plan.projections[at].name.clone(), source }
+        } else {
+            project(mut plan, logical, source)
+        }
+    }
+    if !omitted.is_empty() && omitted.len() == bindings.len() { fail unmapped(omitted[0]) }
+    omitted
+}
+
+priv struct LookupJoin {
+    lookup: str
+    table: str
+    related: str
+    condition: str
+}
+
+priv fn join_sql(join: LookupJoin) -> str { " LEFT JOIN ${join.related} ON ${join.condition}" }
+
+priv fn left_out(join: LookupJoin, connection: u64, base: str) -> Vec<str> needs { HyperEngine } {
+    let distinct = try count_rows(connection, join.related)
+    let unmatched = try count_rows(connection, "${join.related} WHERE NOT EXISTS (SELECT 1 FROM $base WHERE ${join.condition})")
+    let is_whole = false
+    if distinct is .Ok(rows) && (try count_rows(connection, join.table)) is .Ok(all) { is_whole = rows == all }
+    let is_matched = unmatched is .Ok(rows) && rows == 0
+    let out: Vec<str> = []
+    if !is_whole { out.push(left_out_rows(join.lookup, REPEATED_ROWS)) }
+    if !is_matched { out.push(left_out_rows(join.lookup, UNMATCHED_ROWS)) }
+    out
+}
+
+priv fn lookup_source(plan: HyperPlan, bindings: std.BTreeMap<str, ColumnReference>, logical: str) -> Option<str> {
+    let reference = bindings.get_cloned(logical)?
+    resolve_federation_column(plan.references, reference.table, reference.field)
+}
+
+priv fn is_text(plan: HyperPlan, source: str) -> bool {
+    let .Some(column) = plan.columns.get_cloned(source) else { return false }
+    column.type_name.starts_with("TEXT") || column.type_name.starts_with("VARCHAR") || column.type_name.starts_with("CHAR")
+}
+
+priv fn plan_joins(plan: HyperPlan, bindings: std.BTreeMap<str, ColumnReference>, is_collated: bool) -> Vec<LookupJoin> fails { PackagedDataError } {
+    let out: Vec<LookupJoin> = []
+    for (lookup, keys) in plan.lookups.entries_cloned() {
+        let .Some(left) = lookup_source(plan, bindings, keys.left) else { continue }
+        let .Some(right) = lookup_source(plan, bindings, keys.right) else { continue }
+        let table = table_of(plan, lookup)?
+        let alias = alias_for(plan.aliases, lookup)?
+        let collation = if is_collated && is_text(plan, left) && is_text(plan, right) { SHARED_COLLATION } else { "" }
+        out.push(LookupJoin {
+            lookup: lookup.clone(), table: table.sql(), related: "(SELECT DISTINCT * FROM ${table.sql()}) AS $alias",
+            condition: "$left$collation = $right$collation",
+        })
+    }
+    out
+}
+
+priv fn related(base: str, joins: Vec<LookupJoin>) -> str {
+    let out = base.clone()
+    for join in joins { out.push(join_sql(join)) }
+    out
+}
+
+priv struct Related {
+    relation: str
+    rows: u64
+    joins: Vec<LookupJoin>
+}
+
+priv fn count_rows(connection: u64, relation: str) -> u64 needs { HyperEngine } fails { PackagedDataError } {
+    let counted = HyperEngine.count(connection, "SELECT COUNT(*) FROM $relation") catch { HyperFault { message } => fail packaged("Failed to count Hyper rows: $message") }
+    let total = counted ?? 0
+    if total < 0 { fail packaged("Invalid negative row count") }
+    total.to_u64()
+}
+
+priv fn plan_relation(plan: HyperPlan, bindings: std.BTreeMap<str, ColumnReference>, connection: u64) -> Related needs { HyperEngine } fails { PackagedDataError } {
+    let base = hyper_relation_sql(plan.federation, plan.tables, plan.aliases)?
+    let joins = plan_joins(plan, bindings, false)?
+    if joins.is_empty() { return Related { relation: base, rows: count_rows(connection, base)?, joins } }
+    let primary = count_rows(connection, table_of(plan, plan.leaves[0])?.sql())?
+    let counted = try count_rows(connection, related(base, joins))
+    if counted.is_err() {
+        joins = plan_joins(plan, bindings, true)?
+        counted = try count_rows(connection, related(base, joins))
+    }
+    if counted is .Ok(rows) && rows == primary { return Related { relation: related(base, joins), rows: primary, joins } }
+    let single: Vec<LookupJoin> = []
+    for join in joins {
+        if (try count_rows(connection, "$base${join_sql(join)}")) is .Ok(rows) && rows == primary { single.push(join.clone()) }
+    }
+    Related { relation: related(base, single), rows: primary, joins: single }
+}
+
+priv fn times(left: u64, right: u64) -> u64 { std.u64.saturating_mul(left, right) }
+
+priv fn row_limit(name: str) -> PackagedDataError { size_limit("Datasource '$name' exceeds the row limit") }
+
+priv fn has_row_numbers(plan: HyperPlan) -> bool {
+    let .Some(map) = plan.federation else { return false }
+    if (view_text(map, "kind") ?? "") != "table" { return false }
+    for (reference, _) in plan.references.entries_cloned() { if dv.pycompat.casefold(reference.field) == ROW_NUMBER { return false } }
+    true
+}
+
+priv fn rounded_up(value: u64, size: u64) -> u64 { value / size + (if value % size == 0 { 0u64 } else { 1u64 }) }
+
+priv fn row_ranges(rows: u64, row_number: str) -> Vec<str> {
+    let step = rounded_up(rounded_up(rows, SPILL_PARTS), SPILL_BATCH_ROWS) * SPILL_BATCH_ROWS
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < rows {
+        let limits: Vec<str> = []
+        if start > 0 { limits.push("$row_number >= $start") }
+        if start + step < rows { limits.push("$row_number < ${start + step}") }
+        out.push(if limits.is_empty() { "" } else { " WHERE ${std.text.join(limits, " AND ")}" })
+        start += step
+    }
+    out
+}
+
+pub fn load_hyper_rows(session: HyperSession, load: HyperLoad) -> LoadedRows needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PackagedDataError } {
+    let bindings = parse_hyper_bindings(load.column_bindings)?
+    let connection = HyperEngine.connect(session.process, load.path) catch { HyperFault { message } => fail packaged("Failed to open Hyper extract: $message") }
+    defer HyperEngine.disconnect(connection)
+    let found = list_hyper_tables(connection)?
+    if found.is_empty() { fail packaged("The Hyper extract contains no tables") }
+    let physical = tables_by_name(found)?
+    let owners = std.BTreeSet.new<str>()
+    for (_, reference) in bindings.entries_cloned() { owners.insert(reference.table.clone()) }
+    let edges: Vec<Relationship> = []
+    if load.graph is .Some(graph) && owners.len() > 1 { edges = relationships(graph, bindings) }
+    let plan = plan_tables(load, found, physical, edges)?
+    plan_lookups(mut plan, edges, physical)?
+    for i in 0..plan.leaves.len() { plan.aliases.insert(plan.leaves[i].clone(), "t$i") }
+    let leaves = plan.leaves.clone()
+    for leaf in leaves { plan_leaf(mut plan, leaf, connection)? }
+    let planned = plan_relation(plan, bindings, connection)?
+    let omitted = plan_bindings(mut plan, bindings, physical, planned.joins)?
+    let relation = planned.relation.clone()
+    let rows = planned.rows
+    if rows > load.max_rows { fail row_limit(load.name) }
+    if !planned.joins.is_empty() {
+        let base = hyper_relation_sql(plan.federation, plan.tables, plan.aliases)?
+        for join in planned.joins { omitted.append_cloned(left_out(join, connection, base)) }
+    }
+    let sources: Vec<str> = []
+    let headers: Vec<str> = []
+    let columns: Vec<HyperColumn> = []
+    for projection in plan.projections {
+        let fallback = HyperColumn { name: projection.name.clone(), type_name: "TEXT", nullable: true }
+        let column = plan.columns.get_cloned(projection.source) ?? fallback
+        if !is_importable(column) {
+            omitted.push(projection.name.clone())
+            continue
+        }
+        let chosen = textual(projection.source, column)
+        sources.push(chosen.source.clone())
+        headers.push(projection.name.clone())
+        columns.push(chosen.column.clone())
+    }
+    if load.max_cells is .Some(limit) && times(rows, headers.len()) > limit { fail size_limit("Datasource '${load.name}' exceeds the cell limit") }
+    if headers.is_empty() { return LoadedRows { schema: [], shapes: [], batches: [], spill: .None, rows: 0, omitted } }
+    let selected = "SELECT ${std.text.join(sources, ", ")} FROM $relation"
+    let limited = " LIMIT ${std.u64.saturating_add(load.max_rows, 1)}"
+    let loaded = if times(rows, headers.len()) > load.spill_above {
+        let ranges: Vec<str> = [""]
+        if has_row_numbers(plan) { ranges = row_ranges(rows, "\"t0\".$ROW_NUMBER") }
+        spill_rows(session, load, ["$selected$range$limited" for range in ranges], headers)?
+    } else {
+        let batches = HyperEngine.query(connection, "$selected$limited") catch { HyperFault { message } => fail step_failure("Failed to query Hyper extract", message) }
+        renamed_batches(move batches, headers, columns)?
+    }
+    if loaded.rows > load.max_rows {
+        loaded.close()
+        fail row_limit(load.name)
+    }
+    loaded.omitted = omitted
+    loaded
+}
+
+priv fn export_failure(reason: str) -> PackagedDataError { step_failure("Failed to export Hyper extract", reason) }
+
+priv fn part_path(folder: str, part: u64) -> str { join_path(folder, "rows-$part.parquet") }
+
+priv fn export_part(session: HyperSession, path: str, queries: Vec<str>, part: u64, folder: str) needs { HyperEngine } fails { PackagedDataError } {
+    if part >= queries.len() { return }
+    let connection = HyperEngine.connect(session.process, path) catch { HyperFault { message } => fail packaged("Failed to open Hyper extract: $message") }
+    defer HyperEngine.disconnect(connection)
+    let target = part_path(folder, part).replace("'", "''")
+    HyperEngine.execute(connection, "COPY (${queries[part]}) TO '$target' WITH (FORMAT => 'parquet', ROWS_PER_ROW_GROUP => $SPILL_GROUP_ROWS)") catch {
+        HyperFault { message } => fail export_failure(message)
+    }
+}
+
+priv fn export_parts(session: HyperSession, path: str, queries: Vec<str>, folder: str) needs { HyperEngine, std.tasks.Tasks } fails { PackagedDataError } {
+    let (first, second, third, fourth) = scope {
+        let second = fork { try export_part(session, path, queries, 1, folder) }
+        let third = fork { try export_part(session, path, queries, 2, folder) }
+        let fourth = fork { try export_part(session, path, queries, 3, folder) }
+        let first = try export_part(session, path, queries, 0, folder)
+        (first, std.tasks.Task.join_ok(move second), std.tasks.Task.join_ok(move third), std.tasks.Task.join_ok(move fourth))
+    }
+    first?
+    second?
+    third?
+    fourth?
+}
+
+priv fn open_parts(mut loaded: LoadedRows, mut spilled: SpilledRows, parts: u64) needs { HyperEngine } fails { PackagedDataError } {
+    for part in 0..parts {
+        let spill = HyperEngine.open_spill(part_path(spilled.folder, part), SPILL_BATCH_ROWS) catch { HyperFault { message } => fail export_failure(message) }
+        spilled.handles.push(spill.handle)
+        loaded.rows += spill.rows
+        if part == 0 {
+            loaded.shapes = all_in_utc(spill.shapes.clone())
+            loaded.schema = renamed_schema(spilled.headers, spill.nullable, loaded.shapes)?
+        }
+    }
+}
+
+priv fn open_spilled(session: HyperSession, path: str, queries: Vec<str>, folder: str, headers: Vec<str>) -> LoadedRows needs { HyperEngine, std.sys.Fs, std.tasks.Tasks } fails { PackagedDataError } {
+    let root = canonical_path(folder) catch { problem => fail export_failure(io_text(problem)) }
+    export_parts(session, path, queries, root)?
+    let loaded = LoadedRows { schema: [], shapes: [], batches: [], spill: .None, rows: 0 }
+    let spilled = SpilledRows { handles: [], folder: root, headers: headers.clone() }
+    open_parts(mut loaded, mut spilled, queries.len()) catch {
+        problem => {
+            for handle in spilled.handles { HyperEngine.close_spill(handle) }
+            fail problem
+        }
+    }
+    loaded.spill = .Some(spilled)
+    loaded
+}
+
+priv fn spill_rows(session: HyperSession, load: HyperLoad, queries: Vec<str>, headers: Vec<str>) -> LoadedRows needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PackagedDataError } {
+    std.sys.Fs.make_dir_all(load.spill_dir) catch { problem => fail export_failure(io_text(problem)) }
+    let token = random_token() catch { problem => fail export_failure(problem.detail) }
+    let folder = join_path(load.spill_dir, ".hyper-$token")
+    std.sys.Fs.create_dir_mode(folder, 448) catch { problem => fail export_failure(io_text(problem)) }
+    open_spilled(session, load.path, queries, folder, headers) catch {
+        problem => {
+            let _ = try std.sys.Fs.remove_tree(folder)
+            fail problem
+        }
+    }
+}
+
+pub fn LoadedRows.next(mut loaded: LoadedRows, at: u64) -> Option<TypedTable> needs { HyperEngine } fails { PackagedDataError } {
+    if loaded.spill is .Some(spill) {
+        while loaded.part < spill.handles.len() {
+            let found = HyperEngine.next_spill(spill.handles[loaded.part]) catch { HyperFault { message } => fail step_failure("Failed to read Hyper extract", message) }
+            let .Some(batch) = move found else {
+                loaded.part += 1
+                continue
+            }
+            if batch.data.len() != spill.headers.len() { fail packaged("Hyper query column count did not match projection") }
+            batch.columns = spill.headers.clone()
+            batch.data = all_in_utc(std.mem.replace(mut batch.data, []))
+            return .Some(batch)
+        }
+        return .None
+    }
+    if at >= loaded.batches.len() { return .None }
+    .Some(std.mem.replace(mut loaded.batches[at], TypedTable.new([], [], 0)))
+}
+
+pub fn LoadedRows.close(loaded: LoadedRows) needs { HyperEngine, std.sys.Fs } {
+    let .Some(spill) = loaded.spill else { return }
+    for handle in spill.handles { HyperEngine.close_spill(handle) }
+    let _ = try std.sys.Fs.remove_tree(spill.folder)
+}

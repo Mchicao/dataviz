@@ -1,0 +1,145 @@
+namespace dv.service_pbix
+
+priv const DAX_KEYWORDS: [str; 20] = [
+    "and", "asc", "at", "by", "column", "create", "define", "desc", "evaluate", "false", "in", "measure", "not", "or", "order",
+    "return", "start", "table", "true", "var",
+]
+
+priv struct Qualifier {
+    name: str
+    quoted: bool
+}
+
+priv fn is_dax_keyword(name: str) -> bool {
+    for word in DAX_KEYWORDS {
+        if word == name { return true }
+    }
+    false
+}
+
+priv fn name_pair(table: str, column: str) -> (str, str) { (table.clone(), column.clone()) }
+
+priv fn read_delimited(expression: str, mut at: u64, close: u8) -> Option<str> {
+    let name = ""
+    at += 1
+    let start = at
+    while at < expression.len() {
+        if expression.byte(at) != close {
+            at += 1
+            continue
+        }
+        if at + 1 < expression.len() && expression.byte(at + 1) == close {
+            name.push(expression[start..at + 1])
+            at += 2
+            start = at
+            continue
+        }
+        name.push(expression[start..at])
+        at += 1
+        return .Some(name)
+    }
+    .None
+}
+
+priv fn skip_line_comment(expression: str, mut at: u64) {
+    at += 2
+    while at < expression.len() && expression.byte(at) != '\n' { at += 1 }
+    if at < expression.len() { at += 1 }
+}
+
+priv fn read_identifier(expression: str, mut at: u64) -> str {
+    let start = at
+    at += std.text.decode_char(expression, at).len
+    while at < expression.len() {
+        let next = std.text.decode_char(expression, at)
+        if !dv.pycompat.is_alnum(next.c) && next.c != '_' && next.c != '.' && next.c != '$' { break }
+        at += next.len
+    }
+    expression[start..at].clone()
+}
+
+priv fn owner_name(qualifier: Option<Qualifier>, separated: bool, own_table: Option<str>) -> Option<str> {
+    if qualifier is .Some(found) && (found.quoted || !separated || !is_dax_keyword(found.name)) { return .Some(found.name.clone()) }
+    own_table.clone()
+}
+
+priv struct DaxReferences {
+    measures: std.BTreeSet<str>
+    names_table: bool
+}
+
+pub fn scan_dax_measure_references(
+    expression: str, measures: std.BTreeSet<str>, table_columns: std.BTreeSet<(str, str)>, own_table: Option<str>,
+) -> Option<std.BTreeSet<str>> {
+    let .Some(found) = scan_dax_references(expression, measures, table_columns, own_table, std.BTreeSet.new<str>()) else { return .None }
+    .Some(found.measures.clone())
+}
+
+pub fn dax_references_table(expression: str, tables: std.BTreeSet<str>) -> bool {
+    let .Some(found) = scan_dax_references(expression, std.BTreeSet.new<str>(), std.BTreeSet.new<(str, str)>(), .None, tables) else { return false }
+    found.names_table
+}
+
+priv fn is_called(expression: str, from: u64) -> bool {
+    let at = from
+    while at < expression.len() {
+        let next = std.text.decode_char(expression, at)
+        if !dv.pycompat.is_space(next.c) { return next.c == '(' }
+        at += next.len
+    }
+    false
+}
+
+priv fn scan_dax_references(
+    expression: str, measures: std.BTreeSet<str>, table_columns: std.BTreeSet<(str, str)>, own_table: Option<str>, tables: std.BTreeSet<str>,
+) -> Option<DaxReferences> {
+    let references = std.BTreeSet.new<str>()
+    let names_table = false
+    let at: u64 = 0
+    let qualifier: Option<Qualifier> = .None
+    let separated = false
+    while at < expression.len() {
+        let next = std.text.decode_char(expression, at)
+        if dv.pycompat.is_space(next.c) {
+            separated = true
+            at += next.len
+            continue
+        }
+        let rest: view str = expression[at..]
+        if rest.starts_with("--") || rest.starts_with("//") {
+            skip_line_comment(expression, mut at)
+            separated = true
+            continue
+        }
+        if rest.starts_with("/*") {
+            at = (std.text.find_from(expression, "*/", at + 2) ?? return .None) + 2
+            separated = true
+            continue
+        }
+        let found: Option<Qualifier> = .None
+        if next.c == '"' {
+            if read_delimited(expression, mut at, '"').is_none() { return .None }
+        } else if next.c == '\'' {
+            let .Some(name) = read_delimited(expression, mut at, '\'') else { return .None }
+            let folded = dv.pycompat.casefold(name)
+            names_table = names_table || tables.contains(folded)
+            found = .Some(Qualifier { name: folded, quoted: true })
+        } else if next.c == '[' {
+            let .Some(raw) = read_delimited(expression, mut at, ']') else { return .None }
+            let name = dv.pycompat.casefold(raw)
+            if measures.contains(name) {
+                let is_column = if owner_name(qualifier, separated, own_table) is .Some(owner) { table_columns.contains(name_pair(owner, name)) } else { false }
+                if !is_column { references.insert(name) }
+            }
+        } else if dv.pycompat.is_alpha(next.c) || next.c == '_' {
+            let folded = dv.pycompat.casefold(read_identifier(expression, mut at))
+            names_table = names_table || (tables.contains(folded) && !is_called(expression, at))
+            found = .Some(Qualifier { name: folded, quoted: false })
+        } else {
+            at += next.len
+        }
+        qualifier = found
+        separated = false
+    }
+    .Some(DaxReferences { measures: references, names_table })
+}

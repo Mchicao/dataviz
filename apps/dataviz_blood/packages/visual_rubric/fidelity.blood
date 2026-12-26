@@ -1,0 +1,341 @@
+namespace dv.visual_rubric
+
+priv const IOU_THRESHOLD: f64 = 0.5
+priv const FIDELITY: str = "fidelidad_al_origen"
+priv const WEIGHTS: [f64; 6] = [0.3, 0.15, 0.15, 0.1, 0.2, 0.1]
+
+priv struct Pair {
+    name: str
+    reference: u64
+    actual: u64
+}
+
+priv struct Matching {
+    pairs: Vec<Pair>
+    missing: Vec<str>
+    reference_rects: std.BTreeMap<str, Rect>
+    reference_count: u64
+    actual_count: u64
+}
+
+@derive(Copy)
+priv struct Tally {
+    compared: u64
+    matched: u64
+}
+
+priv struct MarkEvidence {
+    ratios: Vec<f64>
+    densities: Vec<std.json.Value>
+    reductions: Vec<std.json.Value>
+}
+
+priv fn tally_ratio(tally: Tally) -> Option<f64> {
+    if tally.compared == 0 { .None } else { .Some(tally.matched.to_f64() / tally.compared.to_f64()) }
+}
+
+priv fn weight_keys() -> Vec<str> {
+    [
+        "visual_coverage_ratio", "kind_match_ratio", "geometry_iou_mean", "marks_ratio_median",
+        "title_match_ratio", "color_role_match_ratio",
+    ]
+}
+
+priv fn member(owner: std.json.Value, key: str, reason: str) -> Option<view std.json.Value> from owner fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = owner.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    if !value.is_object() { fail rejected(reason) }
+    .Some(value)
+}
+
+priv fn listed(owner: std.json.Value, key: str, reason: str) -> Option<view std.json.Value> from owner fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = owner.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    if !value.is_array() { fail rejected(reason) }
+    .Some(value)
+}
+
+priv fn plan_visuals(payload: std.json.Value) -> Option<view std.json.Value> from payload fails { dv.visual_similarity.Rejected } {
+    let .Some(plan) = member(payload, "plan", "invalid_plan")? else { return .None }
+    listed(plan, "visuals", "invalid_visuals")?
+}
+
+priv fn results_visuals(payload: std.json.Value) -> Option<view std.json.Value> from payload fails { dv.visual_similarity.Rejected } {
+    let .Some(results) = member(payload, "results", "invalid_results")? else { return .None }
+    member(results, "visuals", "invalid_results_visuals")?
+}
+
+priv fn color_role(visual: std.json.Value) -> str fails { dv.visual_similarity.Rejected } {
+    let .Some(roles) = visual.get_view("data_roles") else { return "" }
+    let color = field_text(roles, "color")?
+    if !color.is_empty() { return "color:$color" }
+    let series = field_text(roles, "series")?
+    if series.is_empty() { "" } else { "series:$series" }
+}
+
+priv fn match_visuals(reference: std.json.Value, actual: std.json.Value, mut work: Work) -> Matching fails { dv.visual_similarity.Rejected } {
+    let actual_by_name = std.BTreeMap.new<str, u64>()
+    for i in 0..actual.len() {
+        tick(mut work)?
+        actual_by_name.insert(field_text(visual_at(actual, i)?, "name")?, i)
+    }
+    let reference_by_name = std.BTreeMap.new<str, u64>()
+    let reference_rects = std.BTreeMap.new<str, Rect>()
+    for i in 0..reference.len() {
+        tick(mut work)?
+        let visual = visual_at(reference, i)?
+        let name = field_text(visual, "name")?
+        if rect_of(visual)? is .Some(rect) { reference_rects.insert(name.clone(), rect) }
+        reference_by_name.insert(move name, i)
+    }
+    let pairs: Vec<Pair> = []
+    let missing: Vec<str> = []
+    for entry in reference_by_name.entries_cloned() {
+        match actual_by_name.get_cloned(entry.0) {
+            .Some(found) => pairs.push(Pair { name: entry.0.clone(), reference: entry.1, actual: found }),
+            .None => missing.push(entry.0.clone()),
+        }
+    }
+    Matching {
+        pairs,
+        missing,
+        reference_rects,
+        reference_count: reference_by_name.len(),
+        actual_count: actual_by_name.len(),
+    }
+}
+
+priv fn mismatch(kind: str, name: str, reference: str, actual: str) -> std.json.Value {
+    let out = std.json.object()
+    if !kind.is_empty() { out.push("type", string(kind)) }
+    out.push("visual", string(name))
+    out.push("reference", string(reference))
+    out.push("actual", string(actual))
+    out.finish()
+}
+
+priv fn mark_density(name: str, reference: u64, actual: u64, ratio: f64) -> std.json.Value {
+    let reduced = actual < reference
+    let out = std.json.object()
+    out.push("visual", string(name))
+    out.push("source_mark_count", count(reference))
+    out.push("rendered_mark_count", count(actual))
+    out.push("ratio", std.json.Value.from_f64(ratio))
+    out.push("classification", string(if reduced { "approximation" } else { "scored" }))
+    out.push("review_status", if reduced { string("requires_manual_review") } else { std.json.Value.Null })
+    out.finish()
+}
+
+priv fn compare_floats(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn median(ratios: Vec<f64>) -> Option<f64> {
+    if ratios.is_empty() { return .None }
+    let sorted = ratios.clone()
+    sorted.sort_by { a, b => compare_floats(a, b) }
+    .Some(sorted[sorted.len() / 2])
+}
+
+priv fn mean(values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() { return .None }
+    let sum: f64 = 0.0
+    for value in values { sum += value }
+    .Some(sum / values.len().to_f64())
+}
+
+priv fn rounded_or_null(value: Option<f64>) -> std.json.Value fails { dv.visual_similarity.Rejected } {
+    match value {
+        .Some(number) => rounded(number, 4)?,
+        .None => .Null,
+    }
+}
+
+priv fn weighted_score(values: Vec<Option<f64>>) -> f64 {
+    let total: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..values.len() {
+        if values[i] is .Some(value) {
+            total += WEIGHTS[i]
+            sum += WEIGHTS[i] * value
+        }
+    }
+    sum / total
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for entry in items { out.push(entry.clone()) }
+    .List { items: out }
+}
+
+priv fn comparable_title(title: str) -> str {
+    dv.pycompat.casefold(std.text.join(dv.pycompat.split_whitespace(title), " "))
+}
+
+priv fn compare_marks(matching: Matching, reference: std.json.Value, actual: std.json.Value, mut work: Work) -> MarkEvidence fails { dv.visual_similarity.Rejected } {
+    let out = MarkEvidence { ratios: [], densities: [], reductions: [] }
+    if reference.len() == 0 || actual.len() == 0 { return out }
+    for pair in matching.pairs {
+        tick(mut work)?
+        let expected = marks_count(reference, pair.name)
+        let found = marks_count(actual, pair.name)
+        if expected == 0 { continue }
+        let ratio = py_round(std.f64.min(found.to_f64() / expected.to_f64(), 1.0), 4)?
+        out.ratios.push(ratio)
+        let entry = mark_density(pair.name, expected, found, ratio)
+        if found < expected { out.reductions.push(entry.clone()) }
+        out.densities.push(move entry)
+    }
+    out
+}
+
+priv fn structural_breaches(matching: Matching, reference: std.json.Value, actual: std.json.Value, mut work: Work) -> Vec<std.json.Value> fails { dv.visual_similarity.Rejected } {
+    let out: Vec<std.json.Value> = []
+    for name in matching.missing {
+        let breach = std.json.object()
+        breach.push("type", string("missing_visual"))
+        breach.push("visual", string(name))
+        out.push(breach.finish())
+    }
+    for pair in matching.pairs {
+        tick(mut work)?
+        let visual = visual_at(actual, pair.actual)?
+        let expected = field_text(visual_at(reference, pair.reference)?, "kind")?
+        let found = field_text(visual, "kind")?
+        if !expected.is_empty() && expected != found {
+            out.push(mismatch("kind_mismatch", pair.name, expected, found))
+        }
+        let .Some(expected_rect) = matching.reference_rects.get_cloned(pair.name) else { continue }
+        let overlap = if rect_of(visual)? is .Some(rect) { iou(expected_rect, rect) } else { 0.0 }
+        if overlap < IOU_THRESHOLD {
+            let breach = std.json.object()
+            breach.push("type", string("geometry_iou_below_threshold"))
+            breach.push("visual", string(pair.name))
+            breach.push("iou", rounded(overlap, 4)?)
+            breach.push("threshold", std.json.Value.from_f64(IOU_THRESHOLD))
+            out.push(breach.finish())
+        }
+    }
+    out
+}
+
+priv fn compare_payloads(
+    source: std.json.Value,
+    payload: std.json.Value,
+    reference: std.json.Value,
+    actual: std.json.Value,
+    mut work: Work,
+) -> Score fails { dv.visual_similarity.Rejected } {
+    let absent = std.json.Value.Null
+    let matching = match_visuals(reference, actual, mut work)?
+    let coverage = matching.pairs.len().to_f64() / matching.reference_count.to_f64()
+
+    let kinds = Tally { compared: 0, matched: 0 }
+    for pair in matching.pairs {
+        tick(mut work)?
+        let expected = field_text(visual_at(reference, pair.reference)?, "kind")?
+        if expected.is_empty() { continue }
+        kinds.compared += 1
+        if field_text(visual_at(actual, pair.actual)?, "kind")? == expected { kinds.matched += 1 }
+    }
+
+    let ious: Vec<f64> = []
+    for pair in matching.pairs {
+        tick(mut work)?
+        let .Some(expected) = matching.reference_rects.get_cloned(pair.name) else { continue }
+        if rect_of(visual_at(actual, pair.actual)?)? is .Some(found) { ious.push(iou(expected, found)) }
+    }
+
+    let source_marks = results_visuals(source)? ?? absent
+    let payload_marks = results_visuals(payload)? ?? absent
+    let marks = compare_marks(matching, source_marks, payload_marks, mut work)?
+
+    let titles = Tally { compared: 0, matched: 0 }
+    let title_mismatches: Vec<std.json.Value> = []
+    let title_breaches: Vec<std.json.Value> = []
+    for pair in matching.pairs {
+        tick(mut work)?
+        let expected = field_text(visual_at(reference, pair.reference)?, "title")?
+        if expected.is_empty() { continue }
+        titles.compared += 1
+        let found = field_text(visual_at(actual, pair.actual)?, "title")?
+        if comparable_title(expected) == comparable_title(found) {
+            titles.matched += 1
+        } else {
+            title_mismatches.push(mismatch("", pair.name, expected, found))
+            title_breaches.push(mismatch("title_mismatch", pair.name, expected, found))
+        }
+    }
+
+    let colors = Tally { compared: 0, matched: 0 }
+    let color_mismatches: Vec<std.json.Value> = []
+    for pair in matching.pairs {
+        tick(mut work)?
+        let expected = color_role(visual_at(reference, pair.reference)?)?
+        if expected.is_empty() { continue }
+        colors.compared += 1
+        let found = color_role(visual_at(actual, pair.actual)?)?
+        if found == expected {
+            colors.matched += 1
+        } else {
+            color_mismatches.push(mismatch("", pair.name, expected, found))
+        }
+    }
+
+    let breaches = structural_breaches(matching, reference, actual, mut work)?
+    for breach in title_breaches { breaches.push(breach.clone()) }
+
+    let iou_mean = mean(ious)
+    let marks_median = median(marks.ratios)
+    let score = 100.0 * weighted_score([
+        .Some(coverage), tally_ratio(kinds), iou_mean, marks_median, tally_ratio(titles), tally_ratio(colors),
+    ])
+
+    let out = std.json.object()
+    out.push("reference_visuals", count(matching.reference_count))
+    out.push("actual_visuals", count(matching.actual_count))
+    out.push("matched_visuals", count(matching.pairs.len()))
+    out.push("missing_visuals", count(matching.missing.len()))
+    out.push("missing_visual_names", strings(matching.missing))
+    out.push("extra_visuals", count(matching.actual_count - matching.pairs.len()))
+    out.push("visual_coverage_ratio", rounded(coverage, 4)?)
+    out.push("kind_match_ratio", rounded_or_null(tally_ratio(kinds))?)
+    out.push("kind_paired_visuals", count(kinds.compared))
+    out.push("geometry_iou_mean", rounded_or_null(iou_mean)?)
+    out.push("geometry_paired_visuals", count(ious.len()))
+    out.push("marks_ratio_median", rounded_or_null(marks_median)?)
+    out.push("marks_paired_visuals", count(marks.ratios.len()))
+    out.push("mark_density_by_visual", json_list(marks.densities))
+    out.push("mark_density_reductions", json_list(marks.reductions))
+    out.push("mark_density_reduction_count", count(marks.reductions.len()))
+    out.push("title_match_ratio", rounded_or_null(tally_ratio(titles))?)
+    out.push("title_paired_visuals", count(titles.compared))
+    out.push("title_mismatches", json_list(title_mismatches))
+    out.push("color_role_match_ratio", rounded_or_null(tally_ratio(colors))?)
+    out.push("color_role_paired_visuals", count(colors.compared))
+    out.push("color_role_mismatches", json_list(color_mismatches))
+    out.push("p0_geometry_iou_threshold", std.json.Value.from_f64(IOU_THRESHOLD))
+    out.push("p0_breaches", json_list(breaches))
+    out.push("p0_breach_count", count(breaches.len()))
+    if titles.compared == 0 {
+        out.push("title_not_evaluable_cause", string("el oráculo del origen no declara títulos comparables: el componente de diseño de títulos queda not_evaluable"))
+    }
+    if colors.compared == 0 {
+        out.push("color_role_not_evaluable_cause", string("el oráculo del origen no declara roles color/series: el componente de diseño de codificación cromática queda not_evaluable"))
+    }
+    scored(FIDELITY, score, out.finish())?
+}
+
+priv fn score_fidelity(source: std.json.Value, payload: std.json.Value, mut work: Work) -> Score fails { dv.visual_similarity.Rejected } {
+    if source.is_null() {
+        return unscored(FIDELITY, "requires_manual_review", "sin oráculo del origen (metadatos Tableau/Power BI o captura del operador) comparable: la fidelidad no se infiere ni se da por buena")
+    }
+    let absent = std.json.Value.Null
+    let reference = plan_visuals(source)? ?? absent
+    let actual = plan_visuals(payload)? ?? absent
+    if reference.len() == 0 {
+        return unscored(FIDELITY, "not_evaluable", "el oráculo de referencia no declara visuales")
+    }
+    compare_payloads(source, payload, reference, actual, mut work)?
+}

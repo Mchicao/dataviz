@@ -1,0 +1,276 @@
+namespace dv.service_insight
+
+pub struct ProjectedVersion {
+    pub canonical_version_id: str
+    pub ir_checksum: str
+    pub semantic_asset: KnowledgeAsset
+    pub tables: Vec<KnowledgeAsset>
+    pub columns: Vec<KnowledgeAsset>
+    pub metric_assets: Vec<KnowledgeAsset>
+    pub semantic_entities: Vec<SemanticEntity>
+    pub metric_entries: Vec<MetricRegistryEntry>
+}
+
+priv struct VerifiedVersion {
+    id: str
+    project_id: str
+    checksum: str
+    semantic: std.json.Value
+    presentation: std.json.Value
+    interaction: std.json.Value
+}
+
+@derive(sql.Row)
+priv struct SnapshotRow {
+    id: str
+    project_id: str
+    version_number: i64
+    checksum: str
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+}
+
+@derive(sql.Row)
+priv struct AssetRow {
+    schema_version: str
+    asset_id: str
+    tenant_id: str
+    asset_kind: str
+    natural_key: str
+    display_name: str
+    description: Option<str>
+    content_fingerprint: str
+    origin_kind: str
+    canonical_version_id: Option<str>
+    first_seen_at: Instant
+    last_seen_at: Instant
+    state: str
+    created_by: str
+}
+
+@derive(sql.Row)
+priv struct EntityRow {
+    schema_version: str
+    entity_id: str
+    tenant_id: str
+    ir_version: str
+    node_path: str
+    entity_type: str
+    grain: Option<str>
+    created_at: Instant
+    created_by: str
+}
+
+priv fn asset_of(row: AssetRow) -> KnowledgeAsset fails { dv.service_core.ServiceError } {
+    KnowledgeAsset {
+        schema_version: row.schema_version.clone(), asset_id: row.asset_id.clone(), tenant_id: row.tenant_id.clone(),
+        asset_kind: AssetKind.parse(row.asset_kind) ?? fail internal("unknown asset_kind in database"), natural_key: row.natural_key.clone(),
+        display_name: row.display_name.clone(), description: row.description.clone(), content_fingerprint: row.content_fingerprint.clone(),
+        origin_kind: row.origin_kind.clone(), first_seen_at: row.first_seen_at, last_seen_at: row.last_seen_at,
+        state: AssetState.parse(row.state) ?? fail internal("unknown asset state in database"), created_by: row.created_by.clone(),
+    }
+}
+
+priv fn stored_ir(text: Option<str>, what: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    read_internal(text ?? fail internal("the stored version has no $what"), what)?
+}
+
+priv fn version_snapshot(tx: dv.store.Tenant, tenant_id: str, version_id: str) -> VerifiedVersion needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let row = tx.first<SnapshotRow>(
+        "SELECT id, project_id, version_number, checksum, semantic_model, presentation_ir, interaction_ir FROM versions WHERE tenant_id=$$1::text AND id=$$2::text FOR SHARE",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )? ?? fail bad_request("canonical version ${dv.json.debug_quoted(version_id)} does not exist in tenant")
+    let semantic = stored_ir(row.semantic_model, "semantic_model")?
+    let presentation = stored_ir(row.presentation_ir, "presentation_ir")?
+    let interaction = stored_ir(row.interaction_ir, "interaction_ir")?
+    if !semantic.is_object() || !presentation.is_object() || !interaction.is_object() {
+        fail bad_request("canonical version does not contain a complete three-IR snapshot")
+    }
+    if !has_same_document(presentation, interaction) { fail bad_request("canonical version presentation/interaction document identity mismatch") }
+    if row.checksum != publication_version_checksum(semantic, presentation, interaction)? {
+        fail bad_request("canonical version checksum does not match its durable three-IR content")
+    }
+    VerifiedVersion { id: row.id.clone(), project_id: row.project_id.clone(), checksum: row.checksum.clone(), semantic, presentation, interaction }
+}
+
+priv fn named_node(items: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for item in items {
+        if is_text_at(item, "name", name) { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn semantic_node(semantic: std.json.Value, node_path: str, kind: str) -> Option<std.json.Value> {
+    let .Some(at) = position(node_path, "/") else { return .None }
+    let section = node_path[0..at].clone()
+    let name = node_path[at + 1..].clone()
+    if kind == "field" && section == "entities" {
+        for entity in items_at(semantic, section) {
+            let prefix = "${text_of(entity, "name")}/fields/"
+            if !name.starts_with(prefix) { continue }
+            let found = named_node(items_at(entity, "fields"), name[prefix.len()..].clone())
+            if found.is_some() { return found }
+        }
+        return .None
+    }
+    let wanted = match kind {
+        "metric" => "metrics",
+        "relationship" => "relationships",
+        "entity" => "entities",
+        _ => "",
+    }
+    if section != wanted { return .None }
+    named_node(items_at(semantic, section), name)
+}
+
+priv fn check_asset_replay(stored: KnowledgeAsset, incoming: KnowledgeAsset, stored_version: Option<str>, version_id: str) fails { dv.service_core.ServiceError } {
+    if stored.content_fingerprint != incoming.content_fingerprint { fail registration_conflict("asset replay changed content_fingerprint") }
+    if stored.asset_kind != .SemanticModel && stored.origin_kind != incoming.origin_kind { fail registration_conflict("asset replay changed origin_kind") }
+    if stored.display_name != incoming.display_name || stored.description != incoming.description {
+        fail registration_conflict("asset replay changed immutable descriptive identity")
+    }
+    if !(stored_version is .Some(held) && held == version_id) { fail registration_conflict("asset replay changed canonical_version_id") }
+}
+
+priv fn insert_asset(tx: dv.store.Tenant, asset: KnowledgeAsset, version_id: str) -> KnowledgeAsset needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let inserted = try {
+        provide { sql.InTx(tx.id()) } {
+            sql.query_opt<AssetRow>(
+                "INSERT INTO knowledge_assets(schema_version, asset_id, tenant_id, asset_kind, natural_key, display_name, description, content_fingerprint, origin_kind, canonical_version_id, first_seen_at, last_seen_at, state, created_by) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::text,$$9::text,$$10::text,$$11::timestamptz,$$12::timestamptz,$$13::text,$$14::text) RETURNING *",
+                [
+                    sql.text(KNOWLEDGE_SCHEMA_VERSION), sql.text(asset.asset_id), sql.text(asset.tenant_id), sql.text(asset.asset_kind.text()),
+                    sql.text(asset.natural_key), sql.text(asset.display_name), dv.store_platform.optional_text(asset.description),
+                    sql.text(asset.content_fingerprint), sql.text(asset.origin_kind), sql.text(version_id),
+                    instant_param(asset.first_seen_at), instant_param(asset.last_seen_at), sql.text(asset.state.text()), sql.text(asset.created_by),
+                ],
+            )?
+        }
+    } catch { e => fail if e is .UniqueViolation { registration_conflict("knowledge asset identity collision") } else { dv.store.failed(e) } }
+    asset_of(inserted ?? fail internal("the knowledge asset was not stored"))?
+}
+
+priv fn register_asset_in(tx: dv.store.Tenant, asset: KnowledgeAsset, verified: VerifiedVersion) -> KnowledgeAsset
+    needs { sql.Db } fails { dv.service_core.ServiceError } {
+    asset.validate()?
+    if asset.asset_kind == .SemanticModel && verified.checksum != asset.content_fingerprint {
+        fail bad_request("semantic_model asset fingerprint must equal canonical triple-IR checksum")
+    }
+    let existing = tx.first<AssetRow>(
+        "SELECT * FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_kind=$$2::text AND natural_key=$$3::text FOR UPDATE",
+        [sql.text(asset.tenant_id), sql.text(asset.asset_kind.text()), sql.text(asset.natural_key)],
+    )?
+    let .Some(row) = existing else { return insert_asset(tx, asset, verified.id)? }
+    let stored = asset_of(row)?
+    check_asset_replay(stored, asset, row.canonical_version_id, verified.id)?
+    stored
+}
+
+priv fn check_version_match(verified: VerifiedVersion, ir_version: str) fails { dv.service_core.ServiceError } {
+    if verified.checksum != ir_version { fail bad_request("knowledge ir_version must equal the durable checksum of canonical_version_id") }
+}
+
+priv fn entity_of(row: EntityRow) -> SemanticEntity fails { dv.service_core.ServiceError } {
+    let index = index_of(ENTITY_TYPES, row.entity_type) ?? fail internal("invalid entity_type in database")
+    SemanticEntity {
+        schema_version: row.schema_version.clone(), entity_id: row.entity_id.clone(), tenant_id: row.tenant_id.clone(), ir_version: row.ir_version.clone(),
+        node_path: row.node_path.clone(), entity_type: entity_type_at(index), grain: row.grain.clone(), created_at: row.created_at,
+        created_by: row.created_by.clone(),
+    }
+}
+
+priv fn register_entity_in(tx: dv.store.Tenant, entity: SemanticEntity, verified: VerifiedVersion) -> SemanticEntity needs { sql.Db } fails { dv.service_core.ServiceError } {
+    entity.validate()?
+    check_version_match(verified, entity.ir_version)?
+    let kind = match entity.entity_type {
+        .Table => "entity",
+        .Column => "field",
+        .Relationship => "relationship",
+    }
+    if semantic_node(verified.semantic, entity.node_path, kind).is_none() {
+        fail bad_request("semantic entity node_path does not resolve in canonical SemanticModel")
+    }
+    let _ = tx.exec(
+        "INSERT INTO knowledge_semantic_entities(schema_version, entity_id, tenant_id, canonical_version_id, ir_version, node_path, entity_type, grain, created_at, created_by) VALUES ($$1::text,$$2::text,$$3::text,$$4::text,$$5::text,$$6::text,$$7::text,$$8::text,$$9::timestamptz,$$10::text) ON CONFLICT (tenant_id, canonical_version_id, node_path) DO NOTHING",
+        [
+            sql.text(KNOWLEDGE_SCHEMA_VERSION), sql.text(entity.entity_id), sql.text(entity.tenant_id), sql.text(verified.id), sql.text(entity.ir_version),
+            sql.text(entity.node_path), sql.text(entity.entity_type.text()), dv.store_platform.optional_text(entity.grain), instant_param(entity.created_at),
+            sql.text(entity.created_by),
+        ],
+    )?
+    let row = tx.first<EntityRow>(
+        "SELECT * FROM knowledge_semantic_entities WHERE tenant_id=$$1::text AND canonical_version_id=$$2::text AND node_path=$$3::text",
+        [sql.text(entity.tenant_id), sql.text(verified.id), sql.text(entity.node_path)],
+    )? ?? fail internal("the semantic entity was not stored")
+    let stored = entity_of(row)?
+    if stored.schema_version != entity.schema_version || stored.tenant_id != entity.tenant_id || stored.ir_version != entity.ir_version
+        || stored.node_path != entity.node_path || stored.entity_type != entity.entity_type || stored.grain != entity.grain {
+        fail registration_conflict("semantic entity replay changed payload")
+    }
+    stored
+}
+
+@derive(sql.Row)
+priv struct PublishedVersionRow {
+    id: str
+    origin: Option<str>
+    published_by: str
+}
+
+pub struct ProjectionRequest {
+    pub tenant_id: str
+    pub version_id: str
+    pub origin_kind: str
+    pub created_by: str
+    pub default_owner: Option<str> = .None
+}
+
+priv fn project_in(tx: dv.store.Tenant, request: ProjectionRequest) -> ProjectedVersion needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let verified = version_snapshot(tx, request.tenant_id, request.version_id)?
+    let input = ProjectionInput {
+        semantic: verified.semantic.clone(), presentation: verified.presentation.clone(), interaction: verified.interaction.clone(),
+        declared_checksum: verified.checksum.clone(), tenant_id: request.tenant_id.clone(), version_id: request.version_id.clone(),
+        origin_kind: request.origin_kind.clone(), created_by: request.created_by.clone(), owner: (request.default_owner ?? request.created_by).clone(),
+        observed_at: Instant.now(),
+    }
+    let plan = resolve_projection_plan(input)?
+    let semantic_asset = register_asset_in(tx, plan.semantic_asset, verified)?
+    if semantic_asset.asset_id != plan.semantic_asset.asset_id {
+        input.semantic_asset_id_override = .Some(semantic_asset.asset_id.clone())
+        plan = resolve_projection_plan(input)?
+    }
+    let out = ProjectedVersion {
+        canonical_version_id: request.version_id.clone(), ir_checksum: plan.ir_checksum.clone(), semantic_asset, tables: [], columns: [], metric_assets: [],
+        semantic_entities: [], metric_entries: [],
+    }
+    for table in plan.tables { out.tables.push(register_asset_in(tx, table, verified)?) }
+    for column in plan.columns { out.columns.push(register_asset_in(tx, column, verified)?) }
+    for entity in plan.semantic_entities { out.semantic_entities.push(register_entity_in(tx, entity, verified)?) }
+    for i in 0..plan.metric_assets.len() {
+        let stored = register_asset_in(tx, plan.metric_assets[i], verified)?
+        let entry = plan.metric_entries[i].clone()
+        entry.asset_id = stored.asset_id.clone()
+        out.metric_assets.push(stored)
+        out.metric_entries.push(register_metric_in(tx, entry, verified)?)
+    }
+    out
+}
+
+pub fn project_canonical_version(request: ProjectionRequest) -> ProjectedVersion needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(request.tenant_id, |mut tx: dv.store.Tenant| -> ProjectedVersion { project_in(tx, request)? })?
+}
+
+pub fn project_published_version(tenant_id: str, project_id: str, version_number: i64) -> ProjectedVersion
+    needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let row = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<PublishedVersionRow> {
+        tx.first<PublishedVersionRow>(
+            "SELECT v.id, v.presentation_ir #>> '{metadata,origin}' AS origin, r.published_by FROM versions v JOIN publication_records r ON r.tenant_id=v.tenant_id AND r.project_id=v.project_id AND r.target_version=v.version_number WHERE v.tenant_id=$$1::text AND v.project_id=$$2::text AND v.version_number=$$3::bigint ORDER BY r.published_at, r.id LIMIT 1",
+            [sql.text(tenant_id), sql.text(project_id), sql.int(version_number)],
+        )?
+    })? ?? fail bad_request("only published versions can be projected")
+    let origin = row.origin.clone() ?? ""
+    project_canonical_version(ProjectionRequest {
+        tenant_id: tenant_id.clone(), version_id: row.id.clone(), origin_kind: if origin == "tableau" || origin == "power_bi" { origin } else { "unknown" },
+        created_by: row.published_by.clone(),
+    })?
+}

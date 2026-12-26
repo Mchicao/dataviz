@@ -1,0 +1,109 @@
+namespace dv.dataviz_worker
+
+priv struct Proof {
+    supported: bool
+    failed: bool
+    expression: std.json.Value
+}
+
+priv fn is_set_dynamic(raw: std.json.Value) -> bool {
+    if text_field(field(raw, "attrib"), "function") is .Some(function) && dv.pycompat.casefold(function) == "end" { return true }
+    for child in items(raw, "children") {
+        if is_set_dynamic(child) { return true }
+    }
+    false
+}
+
+priv fn raw_set_value(raw: std.json.Value) -> std.json.Value {
+    if !raw.is_object() { return .Null }
+    let attributes = field(raw, "attrib")
+    let function = if has(attributes, "function") { dv.pycompat.scalar_text(field(attributes, "function")) ?? "" } else { "" }
+    object([("function", quoted(function)), ("children", listed([raw_set_value(child) for child in items(raw, "children")]))])
+}
+
+priv fn calculation_expression(node: dv.service_migration.SourceNode, parsed: Option<std.json.Value>) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+    let mapping = field(node.attributes, "group_mapping")
+    let source = filled_text(node.attributes, "group_source")
+    if !source.is_empty() && mapping.is_object() {
+        return .Some(with(expression_of("lookup_map", source, "", []), "value", tagged(mapping)?))
+    }
+    let .Some(found) = parsed else { return .None }
+    let out = tag_expression(found)?
+    let table_calc = field(node.attributes, "table_calc")
+    if is_kind(out, "window") && table_calc.is_object() { out = with(out, "value", tagged(table_calc)?) }
+    .Some(out)
+}
+
+priv fn proof_of(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> Proof fails { dv.service_core.ServiceError } {
+    if node.kind != "calculation" { return Proof { supported: true, failed: false, expression: .Null } }
+    let parsed = blended_formula(node, owner, sources)
+    if !filled_text(node.attributes, "formula").is_empty() && parsed.is_none() { return Proof { supported: false, failed: false, expression: .Null } }
+    if calculation_expression(node, parsed)? is .Some(expression) { return Proof { supported: true, failed: false, expression: expression.clone() } }
+    Proof { supported: true, failed: true, expression: .Null }
+}
+
+priv fn semantic_child(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>, index: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let raw_aggregation = filled_text(node.attributes, "aggregation")
+    let is_set = node.origin_tag == "set"
+    let default: std.json.Value = if node.kind == "parameter" && !is_set { parameter_default(field(node.attributes, "value")) } else { .Null }
+    let proof = proof_of(node, owner, sources)?
+    object([
+        ("index", counted(index)),
+        ("kind", quoted(node.kind)),
+        ("name", quoted(node.name)),
+        ("datatype", quoted(filled_text(node.attributes, "datatype"))),
+        ("role", quoted(filled_text(node.attributes, "role"))),
+        ("aggregation", quoted(if raw_aggregation.is_empty() { "sum" } else { dv.pycompat.casefold(dv.pycompat.strip(raw_aggregation)) })),
+        ("is_set", flag(is_set)),
+        ("security", flag(node.has_truthy("security_policy"))),
+        ("target", quoted(logical_field_name(filled_text(node.attributes, "set_target")))),
+        ("members", if is_set { tagged_tuple(field(node.attributes, "default_members"))? } else { pair("null", .Null) }),
+        ("raw_set", if is_set { raw_set_value(node.raw_payload.clone() ?? .Null) } else { .Null }),
+        ("default", tagged(default)?),
+        ("supported", flag(proof.supported)),
+        ("failed", flag(proof.failed)),
+        ("proof", proof.expression.clone()),
+    ])
+}
+
+priv fn semantic_request(document: dv.service_migration.SourceAst) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let index: u64 = 0
+    let datasources: Vec<std.json.Value> = []
+    let sources = source_names(document)
+    for source in document.root.children {
+        if source.kind != "datasource" { continue }
+        let children: Vec<std.json.Value> = []
+        for child in source.children {
+            if !(child.kind is "field" | "calculation" | "parameter") || (child.kind == "parameter" && child.has_truthy("security_policy")) { continue }
+            for key in names_of(field(child.attributes, "table_calc")) {
+                if key != "ordering_type" && key != "order_fields" {
+                    fail dv.service_core.ServiceError.bad_request("Source-semantic window metadata key is unsupported.")
+                }
+            }
+            index += 1
+            children.push(semantic_child(child, source.name, sources, index)?)
+        }
+        datasources.push(object([("name", quoted(source.name)), ("children", listed(move children))]))
+    }
+    object([
+        ("protocol", quoted(dv.source_semantic.PROTOCOL)),
+        ("name", quoted(if document.root.name.is_empty() { "tableau_model" } else { document.root.name })),
+        ("datasources", listed(move datasources)),
+    ])
+}
+
+priv fn decoded_member(value: std.json.Value, key: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { fail internal("Expression must be an object.") }
+    with(value, key, decode_expression(found)?)
+}
+
+priv fn decode_semantic_model(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !raw.is_object() { fail internal("Source-semantic model must be an object.") }
+    let entities = mapped(raw, "entities", { entity =>
+        mapped(entity, "fields", { item => if is_null_field(item, "expression") { item.clone() } else { decoded_member(item, "expression")? } })?
+    })?
+    let metrics = mapped(entities, "metrics", { metric => if has(metric, "expression") { decoded_member(metric, "expression")? } else { metric.clone() } })?
+    mapped(metrics, "parameters", { parameter =>
+        if has(parameter, "default_value") { with(parameter, "default_value", untagged(field(parameter, "default_value"))?) } else { parameter.clone() }
+    })?
+}

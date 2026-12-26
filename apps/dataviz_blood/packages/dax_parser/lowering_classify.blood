@@ -1,0 +1,230 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const EXACT_DOUBLE_INTEGER: i64 = 9007199254740992
+priv const WHOLE_MIN: i64 = -9223372036854775807
+priv const WHOLE_MAX: i64 = 9223372036854775806
+
+@derive(Copy)
+priv enum Number {
+    Whole { value: i64 }
+    Real { value: f64 }
+}
+
+priv enum Sort {
+    Number { number: Number }
+    Text { text: str }
+    Boolean
+    Blank
+    Scalar
+    Dense
+    NumericOrBlank
+    Predicate
+    Switch { data_type: Option<str> }
+}
+
+priv fn whole_number(value: i64) -> Number fails { Fail } {
+    if value < WHOLE_MIN || value > WHOLE_MAX { fail .Unsupported }
+    .Whole(value)
+}
+
+priv fn real_number(value: f64) -> Number fails { Fail } {
+    if !std.f64.is_finite(value) { fail .Unsupported }
+    .Real(value)
+}
+
+priv fn as_real(number: Number) -> f64 {
+    match number {
+        .Whole(value) => value.to_f64(),
+        .Real(value) => value,
+    }
+}
+
+priv fn beyond_exact(value: i64) -> bool { value > EXACT_DOUBLE_INTEGER || value < -EXACT_DOUBLE_INTEGER }
+
+priv fn fold_whole(op: str, left: i64, right: i64) -> Number fails { Fail } {
+    let result: Option<i64> = match op {
+        "add" => try left.checked_add(right),
+        "sub" => try left.checked_sub(right),
+        "mul" => try left.checked_mul(right),
+        _ => .None,
+    }
+    let .Some(value) = result else { fail .Unsupported }
+    whole_number(value)?
+}
+
+priv fn fold_number(op: str, left: Number, right: Number) -> Number fails { Fail } {
+    if op == "div" {
+        if as_real(right) == 0.0 { fail .Unsupported }
+        if left is .Whole(a) && right is .Whole(b) && (beyond_exact(a) || beyond_exact(b)) { fail .Unsupported }
+        return real_number(as_real(left) / as_real(right))?
+    }
+    if left is .Whole(a) && right is .Whole(b) { return fold_whole(op, a, b)? }
+    let a = as_real(left)
+    let b = as_real(right)
+    let result = match op {
+        "add" => a + b,
+        "sub" => a - b,
+        "mul" => a * b,
+        _ => fail .Unsupported,
+    }
+    real_number(result)?
+}
+
+priv fn switch_type(node: Node, sort: Sort) -> Option<str> fails { Fail } {
+    if sort is .Switch(found) { return found.clone() }
+    if !is_literal(node) { fail .Unsupported }
+    if node.value.is_null() { .None } else { .Some(node.data_type.clone()) }
+}
+
+priv fn is_one(node: Node) -> bool {
+    is_literal(node) && node.data_type == "integer" && dv.dax_parser.serde.number_i64(node.value) == .Some(1)
+}
+
+priv fn count_indicator(node: Node) -> bool {
+    if node.children.len() != 3 { return false }
+    let text = node.children[0].kind == "binary" && node.children[0].op == "or"
+    let missing = is_one(node.children[1]) && is_blank(node.children[2])
+    let present = is_blank(node.children[1]) && is_one(node.children[2])
+    if text {
+        let .Some(field) = blank_tested(node.children[0].children[0]) else { return false }
+        if !is_field(field) || node.children[0].children[1].kind != "binary" { return false }
+        let empty = node.children[0].children[1].clone()
+        return empty.op == "eq" && same(empty.children[0], field) && is_literal(empty.children[1])
+            && empty.children[1].value.as_str() == .Some("") && missing
+    }
+    blank_tested(node.children[0]) is .Some(field) && is_field(field) && (missing || present)
+}
+
+priv fn nullable_operand(node: Node) -> bool fails { Fail } {
+    if node.kind == "measure_ref" { return true }
+    classify(node)? is .NumericOrBlank
+}
+
+priv fn is_zero_filled(node: Node, operand: Node) -> bool {
+    node.kind == "conditional" && tests_blank(node.children[0], operand) && is_zero(node.children[1])
+        && same(node.children[2], operand)
+}
+
+priv fn is_blank_guarded(node: Node, op: str, operand: Node, zero_left: bool) -> bool {
+    if node.kind != "conditional" || !is_blank(node.children[1]) || !tests_blank(node.children[0], operand)
+        || node.children[2].kind != "binary" || node.children[2].op != op {
+        return false
+    }
+    let zero: u64 = if zero_left { 0 } else { 1 }
+    is_zero(node.children[2].children[zero]) && same(node.children[2].children[1 - zero], operand)
+}
+
+priv fn template(node: Node) -> Option<Sort> fails { Fail } {
+    let .Some(tested) = blank_tested(node.children[0]) else { return .None }
+    if !nullable_operand(tested)? { return .None }
+    if is_zero(node.children[1]) && same(node.children[2], tested) { return .Some(.Dense) }
+    let otherwise = node.children[2].clone()
+    if otherwise.kind != "binary" || (otherwise.op != "add" && otherwise.op != "sub") { fail .Unsupported }
+    let op = otherwise.op.clone()
+    if is_blank(node.children[1]) && (is_blank_guarded(node, op, tested, true) || is_blank_guarded(node, op, tested, false)) {
+        return .Some(.NumericOrBlank)
+    }
+    if otherwise.children[1].kind != "conditional" || !same(otherwise.children[0], tested) { fail .Unsupported }
+    let .Some(operand) = blank_tested(otherwise.children[1].children[0]) else { fail .Unsupported }
+    if !is_zero_filled(otherwise.children[1], operand) || !is_blank_guarded(node.children[1], op, operand, true)
+        || !nullable_operand(operand)? {
+        fail .Unsupported
+    }
+    .Some(.NumericOrBlank)
+}
+
+priv fn classify_literal(node: Node) -> Sort fails { Fail } {
+    match node.value {
+        .Null => .Blank,
+        .Bool { .. } => .Boolean,
+        .Str { value } => .Text(value.clone()),
+        .Number { .. } => {
+            if node.data_type == "integer" {
+                let .Some(whole) = dv.dax_parser.serde.number_i64(node.value) else { fail .Unsupported }
+                return .Number(whole_number(whole)?)
+            }
+            let .Some(real) = dv.dax_parser.serde.number_f64(node.value) else { fail .Unsupported }
+            .Number(real_number(real)?)
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn classify_aggregate(node: Node) -> Sort fails { Fail } {
+    let counted = node.name == "sum" && node.children[0].kind == "conditional" && count_indicator(node.children[0])
+    if counted { return .NumericOrBlank }
+    if !is_field(node.children[0]) { fail .Unsupported }
+    match node.name {
+        "sum" | "avg" => .NumericOrBlank,
+        "min" | "max" => .Scalar,
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn classify_conditional(node: Node, sorts: Vec<Sort>) -> Sort fails { Fail } {
+    let tested = sorts[0] is .Boolean || sorts[0] is .Predicate
+    if !tested || !is_literal(node.children[1]) { fail .Unsupported }
+    let result = switch_type(node.children[1], sorts[1])?
+    let fallback = switch_type(node.children[2], sorts[2])?
+    if result is .Some(first) {
+        if fallback is .Some(second) && first != second { fail .Unsupported }
+        return .Switch(result)
+    }
+    .Switch(fallback)
+}
+
+priv fn is_dense(sort: Sort) -> bool { sort is .Number(_) || sort is .Dense }
+
+priv fn is_factor(sort: Sort) -> bool { sort is .Number(_) || sort is .NumericOrBlank }
+
+priv fn push_piece(mut text: str, sort: Sort) fails { Fail } {
+    match sort {
+        .Text(value) => text.push(value),
+        .Number(number) => {
+            let .Whole(value) = number else { fail .Unsupported }
+            std.text.push_i64(mut text, value)
+        }
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn classify_binary(node: Node, sorts: Vec<Sort>) -> Sort fails { Fail } {
+    if node.op == "eq" && sorts[1] is .Blank {
+        if !is_literal(node.children[0]) && !is_field(node.children[0]) { fail .Unsupported }
+        return .Predicate
+    }
+    if node.op == "concat" {
+        let text = ""
+        push_piece(mut text, sorts[0])?
+        push_piece(mut text, sorts[1])?
+        return .Text(text)
+    }
+    if sorts[0] is .Number(left) && sorts[1] is .Number(right) { return .Number(fold_number(node.op, left, right)?) }
+    if (node.op == "add" || node.op == "sub") && is_dense(sorts[0]) && is_dense(sorts[1]) { return .Dense }
+    if node.op == "mul" && is_factor(sorts[0]) && is_factor(sorts[1]) { return .NumericOrBlank }
+    fail .Unsupported
+}
+
+priv fn classify(node: Node) -> Sort fails { Fail } {
+    if node.kind == "conditional" && template(node)? is .Some(sort) { return sort.clone() }
+    match node.kind {
+        "literal" => return classify_literal(node)?,
+        "field_ref" | "measure_ref" => return .Scalar,
+        "agg" => return classify_aggregate(node)?,
+        _ => {}
+    }
+    let sorts: Vec<Sort> = []
+    for child in node.children { sorts.push(classify(child)?) }
+    match node.kind {
+        "unary" if node.op == "neg" && sorts.len() == 1 => {
+            let .Number(number) = sorts[0] else { fail .Unsupported }
+            .Number(match number {
+                .Whole(value) => whole_number(-value)?,
+                .Real(value) => Number.Real(-value),
+            })
+        }
+        "conditional" if sorts.len() == 3 => classify_conditional(node, sorts)?,
+        "binary" if sorts.len() == 2 => classify_binary(node, sorts)?,
+        _ => fail .Unsupported,
+    }
+}

@@ -1,0 +1,500 @@
+namespace dv.service_migration
+
+priv const MAX_POLICY_CHARS: u64 = 20000
+priv const MAX_POLICY_TOKENS: u64 = 4096
+priv const MAX_POLICY_DEPTH: u64 = 48
+priv const MAX_FORMULA_REFERENCES: u64 = 32
+priv const POLICY_SYMBOLS: [str; 17] = ["&&", "||", "<>", "!=", "<=", ">=", "==", "=", "<", ">", "(", ")", "{", "}", ",", ";", "."]
+
+@derive(Eq)
+priv enum PolicyToken {
+    Text(str)
+    Number(str)
+    Column(str)
+    Table(str)
+    Word(str)
+    Symbol(str)
+    End
+}
+
+priv struct PolicyColumn {
+    name: str
+    data_type: str
+    calculated: bool
+}
+
+priv struct PolicyScope {
+    owner: str
+    migrated: bool
+    columns: Vec<PolicyColumn>
+    source: Option<PolicySource>
+}
+
+priv struct PolicyParser {
+    tokens: Vec<PolicyToken>
+    at: u64
+    dialect: Dialect
+    depth: u64
+}
+
+priv fn entity_scope(entities: Vec<std.json.Value>, owner: str, source: Option<PolicySource>) -> PolicyScope {
+    let scope = PolicyScope { owner: owner.clone(), migrated: false, columns: [], source: source.clone() }
+    for entity in entities {
+        if text_of(entity, "name") != owner { continue }
+        scope.migrated = true
+        for field in items_of(entity, "fields") {
+            scope.columns.push(PolicyColumn { name: text_of(field, "name"), data_type: text_of(field, "data_type"), calculated: !member(field, "expression").is_null() })
+        }
+        break
+    }
+    scope
+}
+
+priv fn same_name(left: str, right: str) -> bool { std.text.lower(left) == std.text.lower(right) }
+
+priv fn resolve_model_column(scope: PolicyScope, table: Option<str>, name: str) -> Predicate fails { Unsupported } {
+    if table is .Some(other) && !same_name(other, scope.owner) { fail unsupported("the filter reads another table") }
+    for column in scope.columns {
+        if !same_name(column.name, name) { continue }
+        if column.calculated { fail unsupported("the filter uses a calculated column") }
+        return .Field { entity: scope.owner.clone(), name: column.name.clone(), data_type: column.data_type.clone() }
+    }
+    fail unsupported("the filter uses a column that is not in the model")
+}
+
+priv fn resolve_source_column(scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, source: PolicySource, name: str) -> Predicate fails { Unsupported } {
+    if !scope.migrated { fail unsupported("the data source was not migrated") }
+    for column in scope.columns {
+        if column.name != name { continue }
+        if column.calculated { fail unsupported("the policy uses a calculated field") }
+        return .Field { entity: scope.owner.clone(), name: name.clone(), data_type: column.data_type.clone() }
+    }
+    let kind = match source.types.get_cloned(name) ?? "" {
+        "string" => "string",
+        "integer" => "integer",
+        "real" => "decimal",
+        "boolean" => "boolean",
+        "date" => "date",
+        "datetime" => "datetime",
+        _ => fail unsupported("the field \"$name\" is not in the source"),
+    }
+    hidden.insert(name.clone(), kind.clone())
+    .Field { entity: scope.owner.clone(), name: name.clone(), data_type: kind }
+}
+
+priv fn resolve_column(scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, table: Option<str>, raw: str, depth: u64) -> Predicate fails { Unsupported } {
+    let .Some(source) = scope.source else { return resolve_model_column(scope, table, raw)? }
+    if table is .Some(other) && other != source.name { fail unsupported("the policy reads a parameter or another data source") }
+    let (base, derivation) = policy_base(source, raw)
+    if !among(["", "None", "none", "io"], derivation) { fail unsupported("the policy uses a derived date or number") }
+    let name = if policy_knows(source, base) { base } else { source.captions.get_cloned(base) ?? base }
+    if source.formulas.get_cloned(name) is .Some(formula) {
+        if depth >= MAX_FORMULA_REFERENCES { fail unsupported("calculations are nested too deeply") }
+        return parse_policy(formula, .Tableau, scope, mut hidden, depth + 1)?
+    }
+    if source.groups.contains(name) { fail unsupported("the policy uses a set inside a calculation") }
+    resolve_source_column(scope, mut hidden, source, name)?
+}
+
+priv fn policy_scalar(chars: Vec<u32>, at: u64) -> u32 { if at < chars.len() { chars[at] } else { 0 } }
+
+priv fn is_digit_scalar(c: u32) -> bool { c >= 48 && c <= 57 }
+
+priv fn is_letter_scalar(c: u32) -> bool { std.text.Char.check(c) is .Some(found) && std.text.is_alphabetic(found) }
+
+priv fn is_word_scalar(c: u32) -> bool { std.text.Char.check(c) is .Some(found) && std.text.is_alphanumeric(found) }
+
+priv fn scalars_text(chars: Vec<u32>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { out.push_scalar(chars[i]) }
+    out
+}
+
+priv fn quoted_policy_text(chars: Vec<u32>, start: u64, close: u32) -> Literal fails { Unsupported } {
+    let content = ""
+    let at = start + 1
+    while at < chars.len() {
+        if chars[at] == close {
+            if at + 1 < chars.len() && chars[at + 1] == close {
+                content.push_scalar(close)
+                at += 2
+                continue
+            }
+            return Literal { text: content, end: at + 1 }
+        }
+        content.push_scalar(chars[at])
+        at += 1
+    }
+    fail unsupported("unterminated text in the policy")
+}
+
+priv fn comment_end(chars: Vec<u32>, start: u64) -> u64 fails { Unsupported } {
+    for at in start..chars.len() {
+        if chars[at] == 42 && policy_scalar(chars, at + 1) == 47 { return at + 2 }
+    }
+    fail unsupported("unterminated comment")
+}
+
+priv fn policy_symbol(chars: Vec<u32>, at: u64) -> str fails { Unsupported } {
+    let rest = scalars_text(chars, at, if at + 2 < chars.len() { at + 2 } else { chars.len() })
+    for symbol in POLICY_SYMBOLS {
+        if rest.starts_with(symbol) { return symbol.clone() }
+    }
+    fail unsupported("unsupported operator ${std.text.from_scalar(chars[at])}")
+}
+
+priv fn policy_tokens(source: str, dialect: Dialect) -> Vec<PolicyToken> fails { Unsupported } {
+    let chars: Vec<u32> = []
+    for c in source.chars() {
+        if chars.len() == MAX_POLICY_CHARS { fail unsupported("the policy is too long") }
+        let code: u32 = c
+        chars.push(code)
+    }
+    let tokens: Vec<PolicyToken> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        if tokens.len() >= MAX_POLICY_TOKENS { fail unsupported("the policy is too long") }
+        let c = chars[i]
+        let next = policy_scalar(chars, i + 1)
+        if is_rust_space(c) || c == 0xfeff {
+            i += 1
+        } else if c == 47 && next == 47 || dialect == Dialect.Dax && c == 45 && next == 45 {
+            while i < chars.len() && chars[i] != 10 { i += 1 }
+        } else if c == 47 && next == 42 {
+            i = comment_end(chars, i + 2)?
+        } else if c == 34 {
+            let found = quoted_policy_text(chars, i, 34)?
+            tokens.push(.Text(found.text.clone()))
+            i = found.end
+        } else if c == 39 {
+            let found = quoted_policy_text(chars, i, 39)?
+            tokens.push(if dialect == Dialect.Tableau { .Text(found.text.clone()) } else { .Table(found.text.clone()) })
+            i = found.end
+        } else if c == 91 {
+            let found = quoted_policy_text(chars, i, 93)?
+            tokens.push(.Column(found.text.clone()))
+            i = found.end
+        } else if is_digit_scalar(c) || (c == 45 || c == 46) && is_digit_scalar(next) {
+            let start = i
+            i += 1
+            while i < chars.len() && (is_digit_scalar(chars[i]) || chars[i] == 46) { i += 1 }
+            tokens.push(.Number(scalars_text(chars, start, i)))
+        } else if is_letter_scalar(c) || c == 95 {
+            let start = i
+            while i < chars.len() && (is_word_scalar(chars[i]) || chars[i] == 95) { i += 1 }
+            tokens.push(.Word(scalars_text(chars, start, i)))
+        } else {
+            let symbol = policy_symbol(chars, i)?
+            i += symbol.len()
+            tokens.push(.Symbol(symbol))
+        }
+    }
+    tokens
+}
+
+priv fn parse_policy(source: str, dialect: Dialect, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, depth: u64) -> Predicate fails { Unsupported } {
+    let start: u64 = 0
+    for (at, c) in source.char_indices() {
+        if !is_rust_space(c) { break }
+        start = at + std.text.scalar_len(source.byte(at))
+    }
+    while start < source.len() && source.byte(start) == '=' { start += 1 }
+    let parser = PolicyParser { tokens: policy_tokens(source[start..].clone(), dialect)?, at: 0, dialect, depth }
+    let result = policy_or(mut parser, scope, mut hidden)?
+    if parser.at != parser.tokens.len() { fail unsupported("unsupported syntax in the policy") }
+    result
+}
+
+priv fn token_at(parser: PolicyParser, at: u64) -> PolicyToken { if at < parser.tokens.len() { parser.tokens[at].clone() } else { .End } }
+
+priv fn is_symbol_at(parser: PolicyParser, at: u64, symbol: str) -> bool { token_at(parser, at) is .Symbol(found) && found == symbol }
+
+priv fn is_word_at(parser: PolicyParser, at: u64, word: str) -> bool {
+    token_at(parser, at) is .Word(found) && std.text.eq_ignore_ascii_case(found, word)
+}
+
+priv fn take_symbol(mut parser: PolicyParser, symbol: str) -> bool {
+    let found = is_symbol_at(parser, parser.at, symbol)
+    if found { parser.at += 1 }
+    found
+}
+
+priv fn peek_policy_word(parser: PolicyParser, word: str) -> bool {
+    is_word_at(parser, parser.at, word) && !(is_symbol_at(parser, parser.at + 1, "(") && parser.dialect == Dialect.Dax && word != "in")
+}
+
+priv fn take_policy_word(mut parser: PolicyParser, word: str) -> bool {
+    let found = peek_policy_word(parser, word)
+    if found { parser.at += 1 }
+    found
+}
+
+priv fn expect_symbol(mut parser: PolicyParser, symbol: str) fails { Unsupported } {
+    if !take_symbol(mut parser, symbol) { fail unsupported("expected $symbol in the policy") }
+}
+
+priv fn enter(mut parser: PolicyParser) fails { Unsupported } {
+    if parser.depth >= MAX_POLICY_DEPTH { fail unsupported("the policy is nested too deeply") }
+    parser.depth += 1
+}
+
+priv fn nested_or(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    enter(mut parser)?
+    let item = policy_or(mut parser, scope, mut hidden)?
+    parser.depth -= 1
+    item
+}
+
+priv fn nested_operand(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    enter(mut parser)?
+    let item = policy_operand(mut parser, scope, mut hidden)?
+    parser.depth -= 1
+    item
+}
+
+priv fn joined_items(items: Vec<Predicate>, both: bool) -> Predicate fails { Unsupported } {
+    if items.len() == 1 { return items[0].clone() }
+    if !all_boolean(items) { fail unsupported("a logical operator is applied to a value") }
+    if both { all_of(items) } else { any_of(items) }
+}
+
+priv fn policy_or(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    let items: Vec<Predicate> = [policy_and(mut parser, scope, mut hidden)?]
+    while take_symbol(mut parser, "||") || parser.dialect == Dialect.Tableau && take_policy_word(mut parser, "or") {
+        items.push(policy_and(mut parser, scope, mut hidden)?)
+    }
+    joined_items(items, false)?
+}
+
+priv fn policy_and(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    let items: Vec<Predicate> = [policy_not(mut parser, scope, mut hidden)?]
+    while take_symbol(mut parser, "&&") || parser.dialect == Dialect.Tableau && take_policy_word(mut parser, "and") {
+        items.push(policy_not(mut parser, scope, mut hidden)?)
+    }
+    joined_items(items, true)?
+}
+
+priv fn policy_not(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    if !take_policy_word(mut parser, "not") { return policy_comparison(mut parser, scope, mut hidden)? }
+    enter(mut parser)?
+    let item = policy_not(mut parser, scope, mut hidden)?
+    if !is_boolean(item) { fail unsupported("NOT is applied to a value") }
+    parser.depth -= 1
+    negated(parser, item)?
+}
+
+priv fn negated(parser: PolicyParser, item: Predicate) -> Predicate fails { Unsupported } {
+    if parser.dialect == Dialect.Tableau && may_hide_nulls(item) { fail unsupported("NOT over a condition that can be empty") }
+    negate(item)
+}
+
+priv fn policy_comparison(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    let left = policy_operand(mut parser, scope, mut hidden)?
+    if take_policy_word(mut parser, "in") { return membership(mut parser, scope, mut hidden, left)? }
+    if peek_policy_word(parser, "not") && is_word_at(parser, parser.at + 1, "in") {
+        parser.at += 2
+        let listed = membership(mut parser, scope, mut hidden, left)?
+        return negated(parser, listed)?
+    }
+    let .Symbol(symbol) = token_at(parser, parser.at) else { return left }
+    let op = match symbol {
+        "=" | "==" => "eq",
+        "<>" | "!=" => "ne",
+        "<" => "lt",
+        "<=" => "le",
+        ">" => "gt",
+        ">=" => "ge",
+        _ => return left,
+    }
+    parser.at += 1
+    let right = policy_operand(mut parser, scope, mut hidden)?
+    compare(op, left, right, parser.dialect)?
+}
+
+priv fn is_list_value(item: Predicate) -> bool {
+    match item {
+        .Text(_) | .Number(_) | .Bool(_) | .Identity => true,
+        .Call { name, args: _ } => name == "lower" || name == "upper",
+        _ => false,
+    }
+}
+
+priv fn membership(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, item: Predicate) -> Predicate fails { Unsupported } {
+    let close = "}"
+    if !take_symbol(mut parser, "{") {
+        expect_symbol(mut parser, "(")?
+        close = ")"
+    }
+    let options: Vec<Predicate> = []
+    while true {
+        let value = policy_operand(mut parser, scope, mut hidden)?
+        if !is_list_value(value) { fail unsupported("lists can only contain values") }
+        options.push(compare("eq", item, value, parser.dialect)?)
+        if !take_symbol(mut parser, ",") { break }
+    }
+    expect_symbol(mut parser, close)?
+    any_of(options)
+}
+
+priv fn policy_operand(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    let token = token_at(parser, parser.at)
+    parser.at += 1
+    match token {
+        .End => fail unsupported("the policy is incomplete"),
+        .Text(content) => .Text(content.clone()),
+        .Number(raw) => .Number(raw.clone()),
+        .Column(name) => {
+            if parser.dialect == Dialect.Tableau && take_symbol(mut parser, ".") {
+                let .Column(field) = token_at(parser, parser.at) else { fail unsupported("incomplete field reference") }
+                parser.at += 1
+                return resolve_column(scope, mut hidden, .Some(name.clone()), field, parser.depth)?
+            }
+            resolve_column(scope, mut hidden, .None, name, parser.depth)?
+        }
+        .Table(table) => table_column(mut parser, scope, mut hidden, table)?,
+        .Word(word) => named_policy(mut parser, scope, mut hidden, word)?,
+        .Symbol(symbol) => {
+            if symbol != "(" { fail unsupported("unexpected $symbol in the policy") }
+            enter(mut parser)?
+            let item = policy_or(mut parser, scope, mut hidden)?
+            expect_symbol(mut parser, ")")?
+            parser.depth -= 1
+            item
+        }
+    }
+}
+
+priv fn table_column(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, table: str) -> Predicate fails { Unsupported } {
+    let .Column(name) = token_at(parser, parser.at) else { fail unsupported("tables can only be used through their columns") }
+    parser.at += 1
+    resolve_column(scope, mut hidden, .Some(table.clone()), name, parser.depth)?
+}
+
+priv fn named_policy(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, word: str) -> Predicate fails { Unsupported } {
+    let upper = std.text.upper(word)
+    let tableau = parser.dialect == Dialect.Tableau
+    if !take_symbol(mut parser, "(") {
+        if upper == "TRUE" { return .Bool(true) }
+        if upper == "FALSE" { return .Bool(false) }
+        if tableau && upper == "NULL" { return .Null }
+        if tableau && upper == "IF" { return conditional(mut parser, scope, mut hidden)? }
+        if tableau && upper == "CASE" { return policy_case(mut parser, scope, mut hidden)? }
+        if !tableau && token_at(parser, parser.at) is .Column(_) { return table_column(mut parser, scope, mut hidden, word)? }
+        fail unsupported("$word is not supported in a policy")
+    }
+    if tableau && upper == "IF" {
+        parser.at -= 1
+        return conditional(mut parser, scope, mut hidden)?
+    }
+    let args: Vec<Predicate> = []
+    if !take_symbol(mut parser, ")") {
+        while true {
+            args.push(nested_or(mut parser, scope, mut hidden)?)
+            if !take_symbol(mut parser, ",") { break }
+        }
+        expect_symbol(mut parser, ")")?
+    }
+    policy_call(parser, upper, args)?
+}
+
+priv fn conditional_of(condition: Predicate, value: Predicate, fallback: Predicate) -> Predicate {
+    .When { conditions: [condition.clone()], values: [value.clone()], fallback: [fallback.clone()] }
+}
+
+priv fn policy_call(parser: PolicyParser, name: str, args: Vec<Predicate>) -> Predicate fails { Unsupported } {
+    let tableau = parser.dialect == Dialect.Tableau
+    let count = args.len()
+    let refused = unsupported("$name is not supported in a policy")
+    match name {
+        "TRUE" => { if count == 0 { return .Bool(true) } }
+        "FALSE" => { if count == 0 { return .Bool(false) } }
+        "USERNAME" => { if count == 0 { return .Identity } }
+        "USERPRINCIPALNAME" => { if count == 0 && !tableau { return .Identity } }
+        "ISCURRENTUSER" | "ISUSERNAME" => {
+            if count == 1 && tableau {
+                if args[0] is .Text(user) { return user_literal(user) }
+                return compare("eq", args[0], .Identity, parser.dialect)?
+            }
+        }
+        "ISMEMBEROF" => {
+            if count == 1 && tableau {
+                if args[0] is .Text(group) && !trimmed(group).is_empty() { return .Role(trimmed(group)) }
+                fail unsupported("ISMEMBEROF needs a group name")
+            }
+        }
+        "AND" => { if count == 2 && !tableau && all_boolean(args) { return all_of(args) } }
+        "OR" => { if count == 2 && !tableau && all_boolean(args) { return any_of(args) } }
+        "NOT" => { if count == 1 && all_boolean(args) { return negated(parser, args[0])? } }
+        "IF" => {
+            if !tableau && (count == 2 || count == 3) { return conditional_of(args[0], args[1], if count == 3 { args[2].clone() } else { .Null }) }
+        }
+        "IIF" => { if tableau && count == 3 { return conditional_of(args[0], args[1], args[2]) } }
+        "LOWER" => { if count == 1 { return text_call("lower", args)? } }
+        "UPPER" => { if count == 1 { return text_call("upper", args)? } }
+        "TRIM" => { if count == 1 && tableau { return text_call("trim", args)? } }
+        "CONTAINS" => { if count == 2 && tableau { return contains_call(args, any_mentions_identity(args))? } }
+        "CONTAINSSTRING" => {
+            if count == 2 && !tableau {
+                let wildcard = args[1] is .Text(pattern) && (pattern.contains("?") || pattern.contains("*"))
+                if !wildcard { return contains_call(args, true)? }
+            }
+        }
+        _ => {}
+    }
+    fail refused
+}
+
+priv fn conditional(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    enter(mut parser)?
+    let conditions: Vec<Predicate> = []
+    let values: Vec<Predicate> = []
+    while true {
+        let condition = nested_or(mut parser, scope, mut hidden)?
+        if !take_policy_word(mut parser, "then") { fail unsupported("IF needs THEN") }
+        conditions.push(condition)
+        values.push(nested_or(mut parser, scope, mut hidden)?)
+        if !take_policy_word(mut parser, "elseif") { break }
+    }
+    closed_conditional(mut parser, scope, mut hidden, conditions, values)?
+}
+
+priv fn policy_case(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>) -> Predicate fails { Unsupported } {
+    enter(mut parser)?
+    let subject = nested_operand(mut parser, scope, mut hidden)?
+    let conditions: Vec<Predicate> = []
+    let values: Vec<Predicate> = []
+    while take_policy_word(mut parser, "when") {
+        let value = nested_operand(mut parser, scope, mut hidden)?
+        if !take_policy_word(mut parser, "then") { fail unsupported("CASE needs THEN") }
+        conditions.push(compare("eq", subject, value, parser.dialect)?)
+        values.push(nested_or(mut parser, scope, mut hidden)?)
+    }
+    closed_conditional(mut parser, scope, mut hidden, conditions, values)?
+}
+
+priv fn closed_conditional(mut parser: PolicyParser, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, conditions: Vec<Predicate>, values: Vec<Predicate>) -> Predicate fails { Unsupported } {
+    let fallback: Predicate = if take_policy_word(mut parser, "else") { nested_or(mut parser, scope, mut hidden)? } else { .Null }
+    if !take_policy_word(mut parser, "end") || conditions.is_empty() { fail unsupported("the conditional is incomplete") }
+    parser.depth -= 1
+    .When { conditions: conditions.clone(), values: values.clone(), fallback: [fallback] }
+}
+
+priv fn text_call(name: str, args: Vec<Predicate>) -> Predicate fails { Unsupported } {
+    for arg in args {
+        if is_boolean(arg) || is_conditional(arg) { fail unsupported("text functions need text") }
+    }
+    .Call { name: name.clone(), args: args.clone() }
+}
+
+priv fn contains_call(args: Vec<Predicate>, folded: bool) -> Predicate fails { Unsupported } {
+    let out: Vec<Predicate> = []
+    for arg in args { out.push(fold_argument(arg, folded)?) }
+    .Call { name: "contains", args: out }
+}
+
+priv fn fold_argument(item: Predicate, folded: bool) -> Predicate fails { Unsupported } {
+    if !folded { return item.clone() }
+    if item is .Text(content) { return .Text(std.text.lower(content)) }
+    if item is .Call { name, args: _ } && name == "lower" { return item.clone() }
+    text_call("lower", [item.clone()])?
+}

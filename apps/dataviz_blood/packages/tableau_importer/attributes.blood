@@ -1,0 +1,131 @@
+namespace dv.tableau_importer
+
+priv const UNINDEXED: u64 = 24
+
+priv struct Attributes {
+    keys: buf<str>
+    values: buf<std.json.Value>
+    index: std.BTreeMap<str, u64>
+}
+
+priv fn attributes() -> Attributes {
+    Attributes {
+        keys: std.buf.new<str>(),
+        values: std.buf.new<std.json.Value>(),
+        index: std.BTreeMap.new<str, u64>(),
+    }
+}
+
+priv fn position(a: Attributes, key: str) -> Option<u64> {
+    if a.keys.len() > UNINDEXED { return a.index.get_cloned(key) }
+    for i in 0..a.keys.len() {
+        if a.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reindex(mut a: Attributes) {
+    a.index = std.BTreeMap.new<str, u64>()
+    if a.keys.len() <= UNINDEXED { return }
+    for i in 0..a.keys.len() { a.index.insert(a.keys[i].clone(), i) }
+}
+
+priv fn put(mut a: Attributes, key: str, move value: std.json.Value) {
+    if position(a, key) is .Some(at) {
+        a.values.set(at, move value)
+        return
+    }
+    let at = a.keys.len()
+    a.keys.push(key.clone())
+    a.values.push(move value)
+    if at == UNINDEXED {
+        reindex(mut a)
+    } else if at > UNINDEXED {
+        a.index.insert(key.clone(), at)
+    }
+}
+
+priv fn take(mut a: Attributes, key: str) -> Option<std.json.Value> {
+    let .Some(at) = position(a, key) else { return .None }
+    let last = a.keys.len() - 1
+    a.keys.swap(at, last)
+    a.values.swap(at, last)
+    let _ = a.keys.pop()
+    let value = a.values.pop()
+    reindex(mut a)
+    .Some(value)
+}
+
+priv fn string_at(a: Attributes, key: str) -> Option<str> {
+    match position(a, key) {
+        .Some(at) => a.values[at].as_str(),
+        .None => .None,
+    }
+}
+
+priv fn object(move a: Attributes) -> std.json.Value { .Object { keys: a.keys, values: a.values } }
+
+priv fn text_json(value: str) -> std.json.Value { .Str { value: value.clone() } }
+priv fn bool_json(value: bool) -> std.json.Value { .Bool { value } }
+priv fn count_json(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn optional_json(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(text) => text_json(text),
+        .None => .Null,
+    }
+}
+
+priv fn texts_json(values: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in values { out.push(text_json(value)) }
+    .List { items: out }
+}
+
+priv fn list_json(move values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in move values { out.push(move value) }
+    .List { items: out }
+}
+
+priv struct Node {
+    id: str
+    kind: str
+    tag: str
+    name: str
+    attributes: Attributes
+    raw: std.json.Value
+    children: Vec<Node>
+}
+
+priv fn push_attributes(mut out: std.bytes.Bytes, a: Attributes) {
+    out.push_str("{")
+    for i in 0..a.keys.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(std.json.encode(a.keys[i]))
+        out.push_str(":")
+        out.push_str(a.values[i].encode())
+    }
+    out.push_str("}")
+}
+
+priv fn push_node(mut out: std.bytes.Bytes, node: Node) {
+    out.push_str("{\"node_id\":\"")
+    out.push_str(node.id)
+    out.push_str("\",\"kind\":\"")
+    out.push_str(node.kind)
+    out.push_str("\",\"origin_kind\":\"tableau\",\"origin_tag\":")
+    out.push_str(std.json.encode(node.tag))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(node.name))
+    out.push_str(",\"attributes\":")
+    push_attributes(mut out, node.attributes)
+    out.push_str(",\"raw_payload\":")
+    out.push_str(node.raw.encode())
+    out.push_str(",\"children\":[")
+    for i in 0..node.children.len() {
+        if i > 0 { out.push_str(",") }
+        push_node(mut out, node.children[i])
+    }
+    out.push_str("]}")
+}

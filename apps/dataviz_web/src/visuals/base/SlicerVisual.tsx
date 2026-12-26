@@ -1,35 +1,130 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
-import type { Scalar } from '../../runtime/types';
+import type { ParameterDomain, ParameterValue, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { columnForRef, getRole, scalarForRef } from './data';
+import { columnForRef, datePartText, getRole, scalarForRef } from './data';
+import { ENCODED_OPTION_PREFIX, encodedOperands, readableSelection, savedSelection, slicerOptionId, slicerValuesId } from './slicerIds';
+import { NumberRange, SlicerButtons, SlicerDropdown, SlicerList } from './SlicerStyles';
+import { tr } from '../../uiText';
 import { displayTitle } from './title';
 
 const COMPACT_SELECT_LIMIT = 80;
 const SEARCH_SUGGESTION_LIMIT = 50;
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
-const ENCODED_OPTION_PREFIX = 'dv:';
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?<time>T00:00:00(?:\.0+)?Z?)?$/;
+const RANGE_SEPARATOR = '..';
+const MIDNIGHT = /(?<=^\d{4}-\d{2}-\d{2})T00:00:00(?:\.0+)?Z?$/;
 
-export type SlicerMode = 'select' | 'date' | 'search';
+type SlicerMode = 'select' | 'date' | 'search';
 
-export function slicerOptionId(value: Exclude<Scalar, null>): string {
-  if (typeof value === 'string' && value && !value.startsWith(ENCODED_OPTION_PREFIX)) {return value;}
-  return `${ENCODED_OPTION_PREFIX}${JSON.stringify(value)}`;
+function ClearSaved({ text, note, enabled, onClear }: { text: string; note: string; enabled: boolean; onClear: () => void }) {
+  const label = `${tr('Quitar filtro', 'Clear filter')}: ${note}`;
+  return (
+    <button aria-label={label} disabled={!enabled} onClick={onClear} title={label}
+      style={{ flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} type="button">{text}</button>
+  );
 }
 
-export function slicerMode(values: string[]): SlicerMode {
+function slicerRangeId(from: string, to: string): string {
+  return `${from}${RANGE_SEPARATOR}${to}`;
+}
+
+function slicerMode(values: string[], ranged: boolean): SlicerMode {
+  if (ranged && values.length > 1 && values.every((value) => ISO_DATE.test(value))) {return 'date';}
   if (values.length <= COMPACT_SELECT_LIMIT) {return 'select';}
   if (values.every((value) => ISO_DATE.test(value))) {return 'date';}
   return 'search';
 }
 
-export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', onFilterChange }) => {
+function DateSlicer({ title, labels, ranged, value, note, enabled, onChange }: {
+  title: string;
+  labels: readonly string[];
+  ranged: boolean;
+  value: string;
+  note: string;
+  enabled: boolean;
+  onChange: (from: string, to: string) => void;
+}) {
+  const days = useMemo(() => labels.map((label) => label.slice(0, 10)).sort(), [labels]);
+  const min = days[0] ?? '';
+  const max = days.at(-1) ?? '';
+  const [savedFrom = '', savedTo = savedFrom] = value.split(RANGE_SEPARATOR).map((part) => part.slice(0, 10));
+  const [draft, setDraft] = useState({ from: savedFrom, to: savedTo });
+  useEffect(() => setDraft({ from: savedFrom, to: savedTo }), [savedFrom, savedTo]);
+  const suffix = ISO_DATE.exec(labels[0] ?? '')?.groups?.time ?? '';
+  const update = (next: { from: string; to: string }) => {
+    setDraft(next);
+    if (!next.from && !next.to) {onChange('', ''); return;}
+    const from = next.from || min;
+    const to = ranged ? next.to || max : from;
+    if ((from >= min || from === savedFrom) && (to <= max || to === savedTo) && from <= to) {onChange(`${from}${suffix}`, `${to}${suffix}`);}
+  };
+  const outside = (day: string) => Boolean(day) && day !== savedFrom && day !== savedTo && (day < min || day > max);
+  const reversed = ranged && Boolean(draft.from && draft.to && draft.from > draft.to);
+  return (
+    <div className="dv-slicer dv-slicer--date" role="group" aria-label={title}>
+      <span title={title}>{title}</span>
+      <input aria-invalid={reversed || outside(draft.from)} aria-label={ranged ? `${title}: ${tr('desde', 'from')}` : title} disabled={!enabled} max={max} min={min}
+        onChange={(event) => update({ ...draft, from: event.currentTarget.value })} type="date" value={draft.from} />
+      {ranged && <input aria-invalid={reversed || outside(draft.to)} aria-label={`${title}: ${tr('hasta', 'to')}`} disabled={!enabled} max={max} min={min}
+        onChange={(event) => update({ ...draft, to: event.currentTarget.value })} type="date" value={draft.to} />}
+      {note && <ClearSaved enabled={enabled} note={note} onClear={() => onChange('', '')} text={`${note} ✕`} />}
+    </div>
+  );
+}
+
+function ParameterControl({ title, current, domain, onChange }: {
+  title: string;
+  current: Scalar;
+  domain: ParameterDomain | undefined;
+  onChange?: (value: ParameterValue) => void;
+}) {
+  const { options, range } = domain ?? {};
+  const sample = current ?? range?.min ?? range?.max ?? '';
+  const suffix = typeof sample === 'string' ? ISO_DATE.exec(sample)?.groups?.time ?? '' : '';
+  const type = typeof sample === 'number' ? 'number' : typeof sample === 'string' && ISO_DATE.test(sample) ? 'date' : 'text';
+  const inputValue = (value: Scalar | undefined) => value === null || value === undefined ? undefined
+    : type === 'date' ? String(value).slice(0, 10) : String(value);
+  const saved = inputValue(current) ?? '';
+  const [draft, setDraft] = useState(saved);
+  useEffect(() => setDraft(saved), [saved]);
+  const hint = onChange ? undefined : tr('Este parámetro es de solo lectura.', 'This parameter is read-only.');
+  const commit = (input: HTMLInputElement) => {
+    const text = input.value;
+    if (!input.validity.valid || (!text && type !== 'text')) {setDraft(saved); return;}
+    if (text !== saved) {onChange?.(type === 'number' ? Number(text) : `${text}${suffix}`);}
+  };
+  let control: React.ReactElement;
+  if (options) {
+    const choices = new Map(options.map((option) => [slicerOptionId(option.value), option]));
+    const selected = current === null ? '' : slicerOptionId(current);
+    control = <select disabled={!onChange} onChange={(event) => {
+      const choice = choices.get(event.currentTarget.value);
+      if (choice) {onChange?.(choice.value);}
+    }} title={hint} value={selected}>
+      {!choices.has(selected) && <option disabled value={selected}>{current === null ? '' : String(current)}</option>}
+      {[...choices].map(([id, { label }]) => <option key={id} value={id}>{label}</option>)}
+    </select>;
+  } else if (typeof sample === 'boolean') {
+    control = <input checked={current === true} disabled={!onChange} onChange={(event) => onChange?.(event.currentTarget.checked)} title={hint} type="checkbox" />;
+  } else {
+    control = <input disabled={!onChange} max={inputValue(range?.max)} min={inputValue(range?.min)}
+      onBlur={(event) => commit(event.currentTarget)} onChange={(event) => setDraft(event.currentTarget.value)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' && event.currentTarget.reportValidity()) {commit(event.currentTarget);}
+        if (event.key === 'Escape') {setDraft(saved);}
+      }} step={type === 'number' ? inputValue(range?.step) ?? 'any' : undefined} title={hint} type={type} value={draft} />;
+  }
+  return <label className="dv-slicer" aria-label={title}><span title={title}>{title}</span>{control}</label>;
+}
+
+export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue: storedValue = '', onFilterChange, onParameterChange }) => {
+  const filterValue = readableSelection(storedValue);
   const title = displayTitle(visual.title, visual.name);
   const role = getRole(visual, ['filter_target', 'value']);
   const values = role ? columnForRef(role.ref, role.data) : [];
   const parameterValue = role?.ref.startsWith('parameter:')
     ? scalarForRef(role.ref, role.data)
     : null;
-  const effectiveValue = filterValue || (parameterValue === null ? '' : slicerOptionId(parameterValue));
+  const saved = savedSelection(filterValue);
   const operands = useMemo(
     () => new Map(values.flatMap((value) => value === null ? [] : [[slicerOptionId(value), value] as const])),
     [values],
@@ -37,17 +132,28 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
   const options = useMemo(() => {
     const byLabel = new Map<string, string>();
     for (const [id, value] of operands) {
-      const label = String(value) || '""';
+      const label = visual.labels?.[String(value)] ?? datePartText(role?.ref ?? '', value) ?? (String(value) || '""');
       let uniqueLabel = label;
       while (byLabel.has(uniqueLabel)) {uniqueLabel = `${uniqueLabel} (${typeof value})`;}
       byLabel.set(uniqueLabel, id);
     }
     return byLabel;
-  }, [operands]);
+  }, [operands, role?.ref, visual.labels]);
   const labels = useMemo(() => [...options.keys()], [options]);
-  const mode = slicerMode(labels);
+  const declaredMode = visual.selection_mode;
+  const ranged = declaredMode === undefined || declaredMode === 'range';
+  const mode = slicerMode(labels, declaredMode === 'range');
   const enabled = Boolean(onFilterChange && role?.ref.startsWith('field:'));
-  const selectedLabel = labels.find((label) => options.get(label) === effectiveValue) ?? '';
+  const savedRange = mode === 'date' && ranged ? saved?.range : undefined;
+  const effectiveValue = saved
+    ? savedRange ? slicerRangeId(...savedRange) : ''
+    : filterValue || (parameterValue === null ? '' : slicerOptionId(parameterValue));
+  const listed = labels.find((label) => options.get(label) === effectiveValue);
+  const unlisted = listed || savedRange ? '' : encodedOperands(effectiveValue).map(String)
+    .map((value) => visual.labels?.[value] ?? datePartText(role?.ref ?? '', Number(value)) ?? value).join(', ');
+  const several = effectiveValue.startsWith(`${ENCODED_OPTION_PREFIX}[`);
+  const note = saved && !savedRange ? saved.label : mode === 'date' && several ? unlisted : '';
+  const selectedLabel = note || (listed ?? unlisted);
   const [draft, setDraft] = useState(selectedLabel);
   const listId = useId();
 
@@ -60,11 +166,6 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
       .filter((value) => !needle || value.toLocaleLowerCase().includes(needle))
       .slice(0, SEARCH_SUGGESTION_LIMIT);
   }, [draft, mode, labels]);
-  const dateBounds = useMemo(
-    () => mode === 'date' ? [...labels].sort((left, right) => left.localeCompare(right)) : [],
-    [mode, labels],
-  );
-
   const commitSearch = () => {
     const value = draft.trim();
     const id = options.get(value);
@@ -73,12 +174,12 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
 
   const unavailableReason = role?.ref.startsWith('field:')
     ? undefined
-    : 'Los parámetros requieren un binding de autoría.';
+    : tr('Este parámetro es de solo lectura.', 'This parameter is read-only.');
 
   if (role?.ref.startsWith('field:') && visual.roles.value?.ref.startsWith('parameter:')) {
     const selected = new Set(columnForRef(visual.roles.value.ref, visual.roles.value.data));
     return (
-      <fieldset disabled={!enabled} style={{ boxSizing: 'border-box', height: '100%', margin: 0, minWidth: 0, overflow: 'auto' }}>
+      <fieldset className="dv-slicer-list" disabled={!enabled} style={{ boxSizing: 'border-box', margin: 0, maxHeight: '100%', minWidth: 0, overflow: 'auto' }}>
         <legend>{title}</legend>
         {[...options].map(([label, id]) => (
           <label key={id} style={{ display: 'block' }}>
@@ -90,30 +191,62 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
     );
   }
 
+  if (role?.ref.startsWith('parameter:') && !Array.isArray(role.data)) {
+    const labelled = visual.labels && Object.entries(visual.labels).map(([value, label]) => (
+      { label, value: typeof parameterValue === 'number' ? Number(value) : value }));
+    return <ParameterControl current={parameterValue} domain={visual.parameter_domain ?? (labelled && { options: labelled })}
+      onChange={onParameterChange && ((value) => onParameterChange(visual, value))} title={title} />;
+  }
+
+  const style = visual.slicer_style;
+  const numbers = style === 'range' ? [...operands.values()].filter((value) => typeof value === 'number') : [];
+  const kept = note || (several ? unlisted : '');
+  const cleared = kept && <ClearSaved enabled={enabled} note={kept} onClear={() => onFilterChange?.(visual, '', null)} text={`${kept} ✕`} />;
+  if (numbers.length > 0 && numbers.length === operands.size) {
+    const bounds = saved ? saved.range : effectiveValue.includes(RANGE_SEPARATOR) ? effectiveValue.split(RANGE_SEPARATOR) : undefined;
+    const [only] = bounds ? [] : encodedOperands(effectiveValue);
+    const [from = '', to = ''] = bounds ?? (typeof only === 'number' && !several ? [String(only), String(only)] : []);
+    return (
+      <NumberRange enabled={enabled} from={from} max={numbers.reduce((most, value) => Math.max(most, value))} min={numbers.reduce((least, value) => Math.min(least, value))}
+        onChange={(range) => onFilterChange?.(visual, range ? slicerRangeId(String(range[0]), String(range[1])) : '', range)} title={title} to={to}>
+        {!bounds && cleared}
+      </NumberRange>
+    );
+  }
+  if (style === 'list' || style === 'buttons' || (style === 'dropdown' && declaredMode === 'multi')) {
+    const chosen = saved ? [] : encodedOperands(effectiveValue);
+    const known = new Map([...operands, ...chosen.map((value) => [slicerOptionId(value), value] as const)]);
+    const labelOf = new Map([...options].map(([label, id]) => [id, label]));
+    const Choices = style === 'list' ? SlicerList : style === 'buttons' ? SlicerButtons : SlicerDropdown;
+    return (
+      <Choices enabled={enabled} multi={declaredMode === 'multi'} selected={new Set(chosen.map(slicerOptionId))} title={title}
+        items={[...known].map(([id, value]) => ({ id, label: (labelOf.get(id) ?? String(value)).replace(MIDNIGHT, '') }))}
+        onChoose={(ids) => {
+          const values = ids.flatMap((id) => known.get(id) ?? []);
+          if (values.length > 1) {onFilterChange?.(visual, slicerValuesId(values), { in: values });}
+          else {onFilterChange?.(visual, ids[0] ?? '', values[0] ?? null);}
+        }}>
+        {saved && cleared}
+      </Choices>
+    );
+  }
+
   if (mode === 'date') {
     return (
-      <label className="dv-slicer dv-slicer--date" aria-label={title}>
-        <span>{title}</span>
-        <input
-          aria-label={title}
-          disabled={!enabled}
-          max={dateBounds.at(-1)}
-          min={dateBounds[0]}
-          onChange={(event) => onFilterChange?.(visual, event.currentTarget.value, event.currentTarget.value || null)}
-          title={unavailableReason}
-          type="date"
-          value={effectiveValue}
-        />
-      </label>
+      <DateSlicer enabled={enabled} labels={labels} note={note} ranged={ranged} title={title} value={several ? '' : effectiveValue}
+        onChange={(from, to) => {
+          if (ranged) {onFilterChange?.(visual, from ? slicerRangeId(from, to) : '', from ? [from, to] : null);}
+          else if (!from || options.has(from)) {onFilterChange?.(visual, from, from || null);}
+        }} />
     );
   }
 
   if (mode === 'search') {
     return (
-      <label className="dv-slicer dv-slicer--search" aria-label={title}>
-        <span>{title}</span>
+      <div className="dv-slicer dv-slicer--search" role="group" aria-label={title}>
+        <span title={title}>{title}</span>
         <input
-          aria-label={`${title}. Buscar entre ${options.size} valores`}
+          aria-label={`${title}. ${tr('Buscar entre', 'Search')} ${options.size} ${tr('valores', 'values')}`}
           disabled={!enabled}
           list={listId}
           onBlur={commitSearch}
@@ -122,7 +255,7 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
             if (event.key === 'Enter') {commitSearch();}
             if (event.key === 'Escape') {setDraft(selectedLabel);}
           }}
-          placeholder={`Buscar entre ${options.size} valores`}
+          placeholder={`${tr('Buscar entre', 'Search')} ${options.size} ${tr('valores', 'values')}`}
           title={unavailableReason}
           type="search"
           value={draft}
@@ -130,15 +263,16 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
         <datalist id={listId}>
           {suggestions.map((value) => <option key={value} value={value} />)}
         </datalist>
-      </label>
+        {note && <ClearSaved enabled={enabled} note={note} onClear={() => onFilterChange?.(visual, '', null)} text="✕" />}
+      </div>
     );
   }
 
   return (
     <label className="dv-slicer" aria-label={title}>
-      <span>{title}</span>
+      <span title={title}>{title}</span>
       <select
-        value={effectiveValue}
+        value={note ? filterValue : effectiveValue}
         disabled={!enabled}
         onChange={(event) => {
           const id = event.currentTarget.value;
@@ -146,7 +280,8 @@ export const SlicerVisual: React.FC<VisualProps> = ({ visual, filterValue = '', 
         }}
         title={unavailableReason}
       >
-        <option value="">Todos</option>
+        <option value="">{tr('Todos', 'All')}</option>
+        {selectedLabel && !listed && <option value={note ? filterValue : effectiveValue}>{selectedLabel}</option>}
         {[...options].map(([label, id]) => (
           <option key={id} value={id}>
             {label}

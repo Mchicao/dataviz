@@ -6,7 +6,7 @@ use crate::numeric::{
     FFRAMES_VERSION, MAX_REFERENCE_BYTES, MAX_ROW_COUNT, MAX_SCENE_COUNT, fmt6, int_exact_f64,
     int_token_is_bounded, is_int_token, python_repr_f64, rust_string, vtt_cue, vtt_time,
 };
-use crate::request::{AudioDto, RowPairs, SceneDto, SnapshotDto, SpecDto};
+use crate::request::{RowPairs, SceneDto, SnapshotDto, SpecDto};
 
 #[derive(Debug)]
 pub enum MotionError {
@@ -35,17 +35,6 @@ struct Scene {
     bar_maximum: Option<f64>,
 }
 
-struct Audio {
-    asset_id: String,
-    sha256: String,
-    gain_token: Number,
-    fade_in_token: Number,
-    fade_out_token: Number,
-    gain: f64,
-    fade_in: f64,
-    fade_out: f64,
-}
-
 struct Spec {
     motion_id: String,
     snapshot_id: String,
@@ -55,7 +44,6 @@ struct Spec {
     background: String,
     foreground: String,
     accent: String,
-    audio: Option<Audio>,
     scenes: Vec<Scene>,
 }
 
@@ -121,30 +109,6 @@ fn number_f64(number: &Number) -> CompileResult<f64> {
         return Err(MotionError::Invalid);
     }
     Ok(value)
-}
-
-fn parse_audio(value: &AudioDto) -> CompileResult<Audio> {
-    reference(&value.asset_id)?;
-    sha256_hex(&value.sha256)?;
-    let gain = number_f64(&value.gain_db)?;
-    let fade_in = number_f64(&value.fade_in_seconds)?;
-    let fade_out = number_f64(&value.fade_out_seconds)?;
-    if !(-60.0..=0.0).contains(&gain)
-        || !(0.0..=5.0).contains(&fade_in)
-        || !(0.0..=5.0).contains(&fade_out)
-    {
-        return Err(MotionError::Invalid);
-    }
-    Ok(Audio {
-        asset_id: value.asset_id.clone(),
-        sha256: value.sha256.clone(),
-        gain_token: value.gain_db.clone(),
-        fade_in_token: value.fade_in_seconds.clone(),
-        fade_out_token: value.fade_out_seconds.clone(),
-        gain,
-        fade_in,
-        fade_out,
-    })
 }
 
 fn parse_scene(value: &SceneDto) -> CompileResult<Scene> {
@@ -217,10 +181,6 @@ fn parse_spec(value: &SpecDto) -> CompileResult<Spec> {
     for key in [&value.background, &value.foreground, &value.accent] {
         color(key)?;
     }
-    let audio = match &value.audio {
-        None => None,
-        Some(audio) => Some(parse_audio(audio)?),
-    };
     if value.scenes.is_empty() || value.scenes.len() > MAX_SCENE_COUNT {
         return Err(MotionError::Bounds);
     }
@@ -250,7 +210,6 @@ fn parse_spec(value: &SpecDto) -> CompileResult<Spec> {
         background: value.background.clone(),
         foreground: value.foreground.clone(),
         accent: value.accent.clone(),
-        audio,
         scenes,
     })
 }
@@ -467,19 +426,6 @@ fn cargo_toml() -> String {
     )
 }
 
-fn audio_expression(spec: &Spec, duration: f64) -> String {
-    match &spec.audio {
-        None => "AudioMap::none()".to_owned(),
-        Some(audio) => format!(
-            "AudioMap::from([AudioTrack::new(\"soundtrack.wav\", AudioTimestamp::Second(0.0)..AudioTimestamp::Second({duration})).gain_db({gain}).fade_in({fade_in}).fade_out({fade_out})])",
-            duration = fmt6(duration),
-            gain = fmt6(audio.gain),
-            fade_in = fmt6(audio.fade_in),
-            fade_out = fmt6(audio.fade_out),
-        ),
-    }
-}
-
 fn build_manifest(
     spec: &Spec,
     snapshot: &Snapshot,
@@ -558,28 +504,8 @@ fn build_manifest(
     manifest.insert("height".into(), Value::from(height));
     manifest.insert("fps".into(), Value::from(spec.fps));
     manifest.insert("render_verified".into(), Value::Bool(false));
-    manifest.insert("audio_expected".into(), Value::Bool(spec.audio.is_some()));
-    manifest.insert(
-        "audio".into(),
-        match &spec.audio {
-            None => Value::Null,
-            Some(audio) => {
-                let mut object = Map::new();
-                object.insert("asset_id".into(), Value::String(audio.asset_id.clone()));
-                object.insert("sha256".into(), Value::String(audio.sha256.clone()));
-                object.insert("gain_db".into(), Value::Number(audio.gain_token.clone()));
-                object.insert(
-                    "fade_in_seconds".into(),
-                    Value::Number(audio.fade_in_token.clone()),
-                );
-                object.insert(
-                    "fade_out_seconds".into(),
-                    Value::Number(audio.fade_out_token.clone()),
-                );
-                Value::Object(object)
-            }
-        },
-    );
+    manifest.insert("audio_expected".into(), Value::Bool(false));
+    manifest.insert("audio".into(), Value::Null);
     manifest.insert(
         "annotation_semantics".into(),
         Value::String("user-authored; not independently verified".into()),
@@ -678,7 +604,6 @@ pub fn compile(
         bindings.push(binding);
         start = end;
     }
-    let audio = audio_expression(&spec, start);
     let mut source = String::new();
     source.push_str("use fframes::{AudioMap, AudioTrack, AudioTimestamp, Color, Duration, FFramesContext, FontQuery, Frame, Svgr, Video, RenderOptions, StaticMediaProvider, TextOverflow, include_media_dir, animation::Easing};\n");
     source.push_str("use fframes_skia_renderer::{SkiaFFramesRenderer, SkiaPipelineConfig, vulkan::SkiaVulkanCtx};\n");
@@ -692,9 +617,7 @@ pub fn compile(
         "    fn duration(&self) -> Duration<'_> {{ Duration::Seconds({}) }}\n",
         fmt6(start)
     ));
-    source.push_str(&format!(
-        "    fn audio(&self) -> AudioMap<'_> {{ {audio} }}\n"
-    ));
+    source.push_str("    fn audio(&self) -> AudioMap<'_> { AudioMap::none() }\n");
     source.push_str("    fn render_frame<'a>(&'a self, mut frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {\n        ");
     source.push_str(&blocks.join(""));
     source.push_str("\n        Svgr::empty()\n    }\n}\n");

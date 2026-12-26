@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
-import { renderPlan } from '../../visuals/base';
+import { renderPlan } from '../../visuals/base/registry';
 import { ZoomableViewport } from '../../runtime/ZoomableViewport';
 import { useDemoLang } from '../demoLang';
 import { parseMigrationShowcase } from './artifact';
@@ -84,7 +84,7 @@ export default function MigrationShowcase({ artifact = syntheticMigrationFixture
     let active = true;
     void parseMigrationShowcase(input).then((data) => {
       if (active) { setLoaded({ input, data, error: false }); }
-    }, () => {
+    }).catch(() => {
       if (active) { setLoaded({ input, data: null, error: true }); }
     });
     return () => { active = false; };

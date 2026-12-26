@@ -1,0 +1,126 @@
+namespace dv.dataviz_mcp_check
+
+priv const WAIT_NS: u64 = 10000000000
+priv const PAUSE_NS: i64 = 5000000
+
+pub struct Failed { pub what: str }
+
+pub struct Seen {
+    pub method: str
+    pub target: str
+    pub authorization: str
+    pub body: str
+}
+
+pub struct Answer {
+    pub status: u16 = 200
+    pub header: str = ""
+    pub body: str
+    pub delay_ms: u64 = 0
+}
+
+pub shareable service Ledger {
+    fn record(seen: Seen);
+    fn all() -> Vec<Seen>;
+    fn revise(next: u64);
+    fn revision() -> u64;
+    fn stop();
+    fn stopped() -> bool;
+}
+
+pub layer Ledger.Memory: Ledger {
+    let held: std.sync.Mutex<Vec<Seen>> = std.sync.Mutex.new<Vec<Seen>>([])
+    let current: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn record(seen: Seen) { held.with { mut all => all.push(seen.clone()) } }
+    fn all() -> Vec<Seen> { held.with { mut all => all.clone() } }
+    fn revise(next: u64) { current.store(next, .SeqCst) }
+    fn revision() -> u64 { current.load(.SeqCst) }
+    fn stop() { done.store(true, .SeqCst) }
+    fn stopped() -> bool { done.load(.SeqCst) }
+}
+
+pub bundle Wires = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub struct Line { socket: http.Socket, received: std.bytes.Bytes }
+
+pub fn line_from(move fd: std.os.Fd) -> Line needs { std.sys.Net, std.sys.Poll } fails { Failed } {
+    let socket = http.Socket.from_fd(move fd) catch { problem => fail Failed { what: "socket: $problem" } }
+    Line { socket, received: std.bytes.Bytes.new() }
+}
+
+pub fn dial(port: u16) -> Line needs { Wires } fails { Failed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { problem => fail Failed { what: "connect: $problem" } }
+    line_from(move fd)?
+}
+
+pub fn hang_up(move line: Line) needs { Wires } {
+    let Line { socket, .. } = move line
+    socket.close()
+}
+
+pub fn more(mut line: Line) -> bool needs { Wires } {
+    try { line.socket.read(mut line.received, 65536, std.sys.Clock.now() + WAIT_NS)? > 0 } catch { _ => false }
+}
+
+pub fn put(mut line: Line, content: str) needs { Wires } {
+    let _ = try { line.socket.write_all(std.bytes.of_str(content), std.sys.Clock.now() + WAIT_NS)?; true } catch { _ => false }
+}
+
+pub fn header_of(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let colon = line.find(":") catch { _ => continue }
+        if line[0..colon].eq_ignore_ascii_case(name) { return line[colon + 1..].trim().clone() }
+    }
+    ""
+}
+
+pub struct Message {
+    pub head: str
+    pub body: str
+}
+
+pub fn take_message(mut line: Line) -> Message needs { Wires } fails { Failed } {
+    let end = loop {
+        let at = std.bytes.find(line.received.view_of(), 0, line.received.len(), b"\r\n\r\n")
+        if at < line.received.len() { break at }
+        if !more(mut line) { fail Failed { what: "the peer closed before a whole head" } }
+    }
+    let head = std.text.from_utf8_lossy(line.received.view_of()[0..end])
+    line.received.consume(end + 4)
+    let length = std.num.parse_u64(header_of(head, "content-length")) ?? 0
+    while line.received.len() < length {
+        if !more(mut line) { fail Failed { what: "the peer closed inside a body" } }
+    }
+    let body = std.text.from_utf8_lossy(line.received.view_of()[0..length])
+    line.received.consume(length)
+    Message { head, body }
+}
+
+pub fn pause(ns: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.Duration { ns }) }
+
+priv fn reply_to(mut line: Line) needs { Wires, Ledger, std.tasks.Tasks } {
+    let .Ok(message) = try take_message(mut line) else { return () }
+    let words = [word.clone() for word in message.head.split(" ")]
+    if words.len() < 2 { return () }
+    let seen = Seen { method: words[0].clone(), target: words[1].clone(), authorization: header_of(message.head, "authorization"), body: message.body.clone() }
+    Ledger.record(seen)
+    let answer = planned(seen, Ledger.revision())
+    if answer.delay_ms > 0 { pause(answer.delay_ms.to_i64() * 1000000) }
+    put(mut line, "HTTP/1.1 ${answer.status} Planned\r\ncontent-type: application/json\r\n${answer.header}content-length: ${answer.body.len()}\r\nconnection: close\r\n\r\n${answer.body}")
+}
+
+pub fn run_upstream(listener: std.os.Fd) needs { Wires, Ledger, std.tasks.Tasks } {
+    while !Ledger.stopped() {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => {
+                if move (try line_from(move peer)) is .Ok(line) {
+                    reply_to(mut line)
+                    hang_up(move line)
+                }
+            }
+            .Err(_) => pause(PAUSE_NS),
+        }
+    }
+}

@@ -1,0 +1,166 @@
+namespace dv.store_platform
+
+pub shareable service Sessions {
+    fn open() -> u64 fails { sql.Error }
+    fn run(session: u64, tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error }
+    fn run_batch(session: u64, tx: sql.TxScope, operations: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error }
+    fn exec_script(session: u64, script: str) fails { sql.Error }
+    fn begin(session: u64, mode: sql.TxMode) -> u64 fails { sql.Error }
+    fn commit(session: u64, tx_id: u64) fails { sql.Error }
+    fn rollback(session: u64, tx_id: u64) fails { sql.Error }
+    fn close(session: u64)
+}
+
+priv struct SessionTable {
+    slots: Vec<Option<sql.pg.Pool>>
+    free: Vec<u64>
+}
+
+priv fn put_session(table: std.sync.Shared<std.sync.Mutex<SessionTable>>, wanted: Option<u64>, move pool: sql.pg.Pool) -> (u64, Option<sql.pg.Pool>) {
+    std.sync.Shared.with_mutex<SessionTable, (u64, Option<sql.pg.Pool>)>(table, |mut state: SessionTable| -> (u64, Option<sql.pg.Pool>) {
+        let reusable = wanted
+        if reusable is .None { reusable = try state.free.pop() }
+        if reusable is .Some(id) {
+            return (id, std.mem.replace<Option<sql.pg.Pool>>(mut state.slots[id], .Some(move pool)))
+        }
+        state.slots.push(.Some(move pool))
+        (state.slots.len() - 1, .None)
+    })
+}
+
+priv fn take_session(table: std.sync.Shared<std.sync.Mutex<SessionTable>>, id: u64, retire: bool) -> Option<sql.pg.Pool> {
+    std.sync.Shared.with_mutex<SessionTable, Option<sql.pg.Pool>>(table, |mut state: SessionTable| -> Option<sql.pg.Pool> {
+        if id >= state.slots.len() { return .None }
+        let taken = std.mem.replace<Option<sql.pg.Pool>>(mut state.slots[id], .None)
+        if retire && taken.is_some() { state.free.push(id) }
+        move taken
+    })
+}
+
+priv fn close_session(move found: Option<sql.pg.Pool>) needs { std.sys.Net, std.sys.Poll } {
+    match move found {
+        .Some(pool) => sql.pg.Pool.close(move pool)
+        .None => ()
+    }
+}
+
+priv fn open_session(config: sql.pg.PoolConfig) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let single = sql.pg.PoolConfig {
+        pg: config.pg.clone(), max_size: 1, min_idle: 1, acquire_timeout_ms: config.acquire_timeout_ms, stmt_cache: config.stmt_cache,
+    }
+    let pool = sql.pg.Pool.open(single)?
+    let warmed = try pool.warmup()
+    if warmed is .Err(problem) {
+        sql.pg.Pool.close(move pool)
+        fail problem
+    }
+    move pool
+}
+
+priv fn is_connected(pool: sql.pg.Pool) -> bool {
+    let stats = pool.stats()
+    stats.idle + stats.in_use == 1
+}
+
+@inline
+priv fn on_session<T>(
+    table: std.sync.Shared<std.sync.Mutex<SessionTable>>,
+    id: u64,
+    body: |sql.pg.Pool| -> Result<T, sql.Error> from { body },
+) -> T needs { std.sys.Net, std.sys.Poll, std.Log } fails { sql.Error } {
+    match move take_session(table, id, false) {
+        .None => fail sql.Error.Connection
+        .Some(pool) => {
+            let alive = is_connected(pool)
+            let outcome: Result<T, sql.Error> = if alive {
+                body(pool)
+            } else {
+                .Err(sql.Error.Connection)
+            }
+            if alive && outcome.is_err() && !is_connected(pool) { std.Log.warn("dedicated_postgres_connection_closed") }
+            let (_, displaced) = put_session(table, .Some(id), move pool)
+            close_session(move displaced)
+            match move outcome {
+                .Ok(value) => move value
+                .Err(problem) => fail problem
+            }
+        }
+    }
+}
+
+priv fn close_sessions(move table: std.sync.Shared<std.sync.Mutex<SessionTable>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with<SessionTable>(move table, |move state: SessionTable| {
+        let SessionTable { slots, .. } = move state
+        for slot in move slots { close_session(move slot) }
+    })
+}
+
+pub layer Sessions.Dedicated(config: sql.pg.PoolConfig): Sessions needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.Log } {
+    let table: std.sync.Shared<std.sync.Mutex<SessionTable>> = std.sync.Shared.new_mutex<SessionTable>(SessionTable { slots: [], free: [] })
+    defer close_sessions(move table)
+
+    fn open() -> u64 fails { sql.Error } {
+        let (id, displaced) = put_session(table, .None, open_session(config)?)
+        close_session(move displaced)
+        id
+    }
+    fn run(session: u64, tx: sql.TxScope, kind: sql.BatchKind, statement: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        on_session<sql.BatchOut>(table, session, |pool: sql.pg.Pool| -> Result<sql.BatchOut, sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.run(tx, kind, statement, params, stmt_id) } })?
+    }
+    fn run_batch(session: u64, tx: sql.TxScope, operations: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        on_session<Vec<sql.BatchOut>>(table, session, |pool: sql.pg.Pool| -> Result<Vec<sql.BatchOut>, sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.run_batch(tx, operations) } })?
+    }
+    fn exec_script(session: u64, script: str) fails { sql.Error } {
+        on_session<()>(table, session, |pool: sql.pg.Pool| -> Result<(), sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.exec_script(script) } })?
+    }
+    fn begin(session: u64, mode: sql.TxMode) -> u64 fails { sql.Error } {
+        on_session<u64>(table, session, |pool: sql.pg.Pool| -> Result<u64, sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.begin(mode) } })?
+    }
+    fn commit(session: u64, tx_id: u64) fails { sql.Error } {
+        on_session<()>(table, session, |pool: sql.pg.Pool| -> Result<(), sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.commit(tx_id) } })?
+    }
+    fn rollback(session: u64, tx_id: u64) fails { sql.Error } {
+        on_session<()>(table, session, |pool: sql.pg.Pool| -> Result<(), sql.Error> { provide { sql.pg.Pooled(pool) } { try sql.Db.rollback(tx_id) } })?
+    }
+    fn close(session: u64) { close_session(move take_session(table, session, true)) }
+}
+
+pub layer LeaseDb(session: Option<u64>): sql.Db needs { sql.Db, Sessions } {
+    fn dialect() -> sql.Dialect { .Postgres }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.run(id, tx, kind, s, params, stmt_id)?
+            .None => sql.Db.run(tx, kind, s, params, stmt_id)?
+        }
+    }
+    fn run_batch(tx: sql.TxScope, operations: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.run_batch(id, tx, operations)?
+            .None => sql.Db.run_batch(tx, operations)?
+        }
+    }
+    fn exec_script(s: str) fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.exec_script(id, s)?
+            .None => sql.Db.exec_script(s)?
+        }
+    }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.begin(id, mode)?
+            .None => sql.Db.begin(mode)?
+        }
+    }
+    fn commit(tx_id: u64) fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.commit(id, tx_id)?
+            .None => sql.Db.commit(tx_id)?
+        }
+    }
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        match session {
+            .Some(id) => Sessions.rollback(id, tx_id)?
+            .None => sql.Db.rollback(tx_id)?
+        }
+    }
+}

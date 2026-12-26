@@ -1,0 +1,88 @@
+namespace dv.service_sources_check
+
+priv const SALES_SCHEMA: str = "[{\"name\":\"region\",\"physical_type\":\"string\",\"nullable\":true},{\"name\":\"units\",\"physical_type\":\"string\",\"nullable\":true}]"
+priv const SALES: str = "region,units\nSur,3\nNorte,10\n"
+
+priv fn csv_scenario() needs {
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let service = dv.service_sources.ManagedSources.standard()
+    let seed = seed_project()?
+    let other = seed_project()?
+    let first = state_of(seed)?
+    expect(first.status == "ready" && first.base_version == 1 && first.sources.is_empty() && first.model_tables.len() == 1, "a new project has no sources")?
+    expect(outcome(try dv.service_sources.tabular_source_state(other.tenant, seed.project, .None)).starts_with("404"), "another tenant cannot read the state")?
+    let schema = json(SALES_SCHEMA)?
+    let start = target(seed, first, "create-1")
+    expect(outcome(try service.create_tabular_csv(start, "sales", SALES, schema, denied)).starts_with("403"), "a missing grant is refused")?
+    let created = service.create_tabular_csv(start, "sales", SALES, schema, allowed)?
+    expect(!created.replayed && created.source_rows == .Some(2) && created.target_rows == .Some(2) && created.version.version_number == 2, "a csv becomes a new version")?
+    let again = service.create_tabular_csv(start, "sales", SALES, schema, allowed)?
+    expect(again.replayed && again.version.id == created.version.id && again.source_rows.is_none(), "a repeated request returns the same version")?
+    expect(outcome(try service.create_tabular_csv(start, "sales", "region,units\nSur,4\n", schema, allowed)) == "409 Import idempotency key has different content.", "a key keeps its content")?
+    expect(outcome(try service.create_tabular_csv(target(seed, first, "create-2"), "more", SALES, schema, allowed)) == "409 The import base is stale.", "an old base is refused")?
+    let second = state_of(seed)?
+    expect(second.sources.len() == 1 && second.sources[0].id == "sales" && second.sources[0].row_count == 2, "the state lists the source")?
+    expect(outcome(try service.create_tabular_csv(target(seed, second, "create-3"), "SALES", SALES, schema, allowed)) == "409 Source already exists.", "names are compared without case")?
+    expect(outcome(try service.create_tabular_csv(target(seed, second, "create-4"), "orders", SALES, schema, allowed)) == "409 Entity already exists.", "a model table keeps its name")?
+    expect(outcome(try service.reimport_tabular_csv(target(seed, second, "again-1"), "missing", SALES, allowed)) == "400 Only existing managed snapshot sources can be reimported.", "only a known source is replaced")?
+    passed("a csv is imported once, on the current version")
+
+    let _ = service.create_tabular_csv(target(seed, second, "create-5"), "stock", "region,units\nEste,1\n", schema, allowed)?
+    let replaced = service.reimport_tabular_csv(target(seed, state_of(seed)?, "again-2"), "sales", "region,units\nSur,3\nNorte,10\nEste,5\n", allowed)?
+    let third = state_of(seed)?
+    expect(replaced.version.version_number == 4 && third.sources.len() == 2, "the other source is carried forward")?
+    expect(third.sources[0].id == "sales" && third.sources[0].row_count == 3 && third.sources[1].id == "stock" && third.sources[1].row_count == 1, "only the replaced source changes")?
+    let versions = count(seed.tenant, "SELECT count(*) FROM versions WHERE tenant_id=$$1::text", [sql.text(seed.tenant)])?
+    expect(outcome(try service.create_tabular_csv(target(seed, third, "bad-1"), "corrupt", SALES, schema, allowed)).contains("source/target integrity verification"), "a damaged snapshot is refused")?
+    expect(count(seed.tenant, "SELECT count(*) FROM versions WHERE tenant_id=$$1::text", [sql.text(seed.tenant)])? == versions, "a refused import leaves no version")?
+    passed("a reimport replaces one source and verifies the stored rows")
+
+    let bound = service.bind_model_csv(target(seed, third, "model-1"), "Orders", "Id,TOTAL\n7,1.5\n8,\n", allowed)?
+    let fourth = state_of(seed)?
+    expect(bound.source_rows == .Some(2) && fourth.sources.len() == 3 && fourth.base_checksum == third.base_checksum, "a model table gets its rows without changing the model")?
+    expect(service.bind_model_csv(target(seed, third, "model-1"), "Orders", "Id,TOTAL\n7,1.5\n8,\n", allowed)?.replayed, "a repeated load is replayed")?
+    expect(outcome(try service.bind_model_csv(target(seed, fourth, "model-2"), "Ghost", "id\n1\n", allowed)) == "400 Unknown model table.", "an unknown table is refused")?
+    passed("a csv fills an existing model table")
+
+    let steps = "[{\"op\":\"change_type\",\"column\":\"units\",\"physical_type\":\"int64\"}]"
+    let body = "{\"action\":\"reimport\",\"source_id\":\"sales\",\"base_version\":${fourth.base_version},\"base_checksum\":\"${fourth.base_checksum}\",\"csv_text\":\"region,units\\nSur,3\\n\",\"steps\":$steps}"
+    let answer = dv.service_sources.prepare(dv.service_sources.PreparationRequest.from_json_object(json(body)?)?, "prep-1")?
+    let .Commit { payload } = answer else { fail failed("a write is prepared") }
+    let commit = dv.service_sources.CsvCommit {
+        datasource: payload.source_id.clone(), create_schema: payload.create_schema.clone(), retyped: payload.retyped.clone(),
+        preparation: .Some(payload.preparation.to_json_value()), input_sha256: .Some(payload.input_sha256.clone()),
+    }
+    let prepared = service.commit_tabular_csv(target(seed, fourth, "prep-1"), commit, payload.csv_text, allowed)?
+    let fifth = state_of(seed)?
+    expect(prepared.source_rows == .Some(1) && fifth.sources[1].id == "sales" && fifth.sources[1].schema[1].physical_type == .Int64, "a prepared import changes the column type")?
+    expect(dv.service_sources.fetch_recipe(seed.tenant, seed.project, "author", "sales")?.steps.len() == 1, "the author can read the recipe again")?
+    expect(dv.service_sources.fetch_recipe(seed.tenant, seed.project, "reader", "sales")?.steps.is_empty(), "another person cannot")?
+    passed("prepared data keeps its recipe")
+}
+
+priv fn check(service_url: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let config = dv.store.pool_config(service_url, 4)?
+    let migrations = dv.store.load_migrations(dv.service_core.variable("DATAVIZ_MIGRATIONS"))?
+    dv.store.migrate(config.pg, migrations)?
+    let pool = sql.pg.Pool.open(config) catch { problem => fail dv.store.failed(problem) }
+    defer sql.pg.Pool.close(move pool)
+    provide { sql.pg.Pooled(pool), TestRuntime, MemorySnapshots, dv.service_sources.LifecycleLease.Noop, dv.service_sources.SourceFreshness.Unrecorded } {
+        csv_scenario()?
+        extraction_scenarios(config.pg, pool)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = (try dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")).ok() ?? ""
+    match (try check(url)) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("service sources checks passed: 12 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.message} ${problem.detail}")
+            1
+        }
+    }
+}

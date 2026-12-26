@@ -1,0 +1,414 @@
+namespace dv.pbip_exporter
+
+priv fn parsed(source: str) -> std.json.Value {
+    let reader = Reader {}
+    reader.any(source) catch { Fault { .. } => .Null }
+}
+
+priv fn relationship(name: str, active: bool, mode: str) -> Relationship {
+    build_relationship(parsed("{\"name\":\"$name\",\"from_entity\":\"Sales\",\"from_fields\":[\"Order Date\"],\"to_entity\":\"Calendar\",\"to_fields\":[\"Date\"],\"active\":$active$mode}"))
+}
+
+priv fn answer(request: str) -> std.json.Value { parsed(run(request).to_str() catch { std.Malformed { .. } => "" }) }
+
+priv fn message(request: str) -> str { text(answer(request), "message", "") }
+
+priv fn export_request(body: str) -> str {
+    "{\"protocol\":\"dataviz.pbip_export.v1\",\"operation\":\"build_project\",$body}"
+}
+
+priv fn reaches(value: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let current = value.clone()
+    for key in path {
+        let index: Option<u64> = try std.num.parse_u64(key)
+        current = if index is .Some(at) {
+            values(object_value([("x", current.clone())]), "x")[at].clone()
+        } else {
+            any_value(current, key)
+        }
+    }
+    current
+}
+
+test "exact relationships omit the join behaviour" {
+    let expected = "relationship 'r_exact'\n\tfromColumn: Sales.'Order Date'\n\ttoColumn: Calendar.Date\n"
+    for mode in ["", ",\"join_key_mode\":\"exact\""] {
+        let rendered = render_relationships([relationship("r_exact", true, mode)])
+        assert rendered.content == expected
+        assert rendered.notes.is_empty()
+    }
+}
+
+test "date part relationships emit datePartOnly before the columns" {
+    let mode = ",\"join_key_mode\":\"date_part\""
+    let rendered = render_relationships([relationship("r_date", true, mode), relationship("r_inactive", false, mode)])
+    assert rendered.content == "relationship 'r_date'\n\tjoinOnDateBehavior: datePartOnly\n\tfromColumn: Sales.'Order Date'\n\ttoColumn: Calendar.Date\n\nrelationship 'r_inactive'\n\tisActive: false\n\tjoinOnDateBehavior: datePartOnly\n\tfromColumn: Sales.'Order Date'\n\ttoColumn: Calendar.Date\n"
+}
+
+test "unknown join key modes fail closed" {
+    for mode in ["dateAndTime", "datePartOnly", "DATE_PART", ""] {
+        let rel = "{\"name\":\"r\",\"from_entity\":\"S\",\"from_fields\":[\"a\"],\"to_entity\":\"C\",\"to_fields\":[\"b\"],\"join_key_mode\":\"$mode\"}"
+        let request = export_request("\"model\":{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"relationships\":[$rel]}")
+        assert text(answer(request), "code", "") == "invalid_input"
+        assert message(request).contains("unknown variant `$mode`, expected `exact` or `date_part`")
+    }
+}
+
+test "blended measures become findings instead of dax" {
+    let amount = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"Amount\",\"entity\":\"Sales\"}]}"
+    let blend = "{\"kind\":\"modify\",\"name\":\"blend\",\"entity\":\"Targets\",\"children\":[$amount]}"
+    let again = "{\"kind\":\"measure_ref\",\"name\":\"Blended\"}"
+    let metrics = "[{\"name\":\"Total\",\"entity\":\"Sales\",\"expression\":$amount},{\"name\":\"Again\",\"entity\":\"Sales\",\"expression\":$again},{\"name\":\"Blended\",\"entity\":\"Sales\",\"expression\":$blend}]"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"data_type\":\"decimal\"}]}],\"metrics\":$metrics}"
+    let output = answer(export_request("\"model\":$model,\"datasets\":{\"Sales\":{\"name\":\"Sales\",\"columns\":[\"Amount\"],\"rows\":[[1]]}}"))
+    let files = compact_json(reaches(output, ["project", "files"]))
+    assert files.contains("Total")
+    assert !files.contains("Blended") && !files.contains("Again")
+    let findings = [
+        text(finding, "source", "") for finding in values(any_value(output, "project"), "approximations")
+        if text(finding, "category", "") == "blended_measure"
+    ]
+    assert findings == ["Again", "Blended"]
+}
+
+test "context filters warn only when combined with fixed totals in the same visual" {
+    let amount = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"Amount\",\"entity\":\"Sales\"}]}"
+    let fixed_total = "{\"kind\":\"lod\",\"name\":\"fixed\",\"children\":[$amount,{\"kind\":\"field_ref\",\"name\":\"Region\",\"entity\":\"Sales\"}]}"
+    let ratio = "{\"kind\":\"measure_ref\",\"name\":\"FixedTotal\"}"
+    let fields = "[{\"name\":\"Region\",\"data_type\":\"string\"},{\"name\":\"Amount\",\"data_type\":\"decimal\"},{\"name\":\"FixedCalc\",\"data_type\":\"decimal\",\"expression\":$fixed_total}]"
+    let metrics = "[{\"name\":\"Plain\",\"entity\":\"Sales\",\"expression\":$amount},{\"name\":\"FixedTotal\",\"entity\":\"Sales\",\"expression\":$fixed_total},{\"name\":\"FixedRatio\",\"entity\":\"Sales\",\"expression\":$ratio}]"
+    let filters = "[{\"name\":\"ctx_on_a\",\"target\":{\"kind\":\"field_ref\",\"name\":\"Region\",\"entity\":\"Sales\"},\"operator\":\"in\",\"values\":[\"North\"],\"applies_to\":[\"visual:vis_fixed_ctx\",\"visual:vis_plain_ctx\",\"visual:vis_calc_ctx\",\"visual:vis_ref_ctx\"],\"context\":true},{\"name\":\"regular_on_b\",\"target\":{\"kind\":\"field_ref\",\"name\":\"Region\",\"entity\":\"Sales\"},\"operator\":\"in\",\"values\":[\"South\"],\"applies_to\":[\"visual:vis_fixed_regular\"],\"context\":false}]"
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"Sales\",\"fields\":$fields}],\"metrics\":$metrics,\"filters\":$filters}"
+    let visuals = "[{\"visual_id\":\"vis_fixed_ctx\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b1\",\"field_name\":\"FixedTotal\",\"role\":\"value\"}]},{\"visual_id\":\"vis_ref_ctx\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b2\",\"field_name\":\"FixedRatio\",\"role\":\"value\"}]},{\"visual_id\":\"vis_calc_ctx\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b3\",\"field_name\":\"FixedCalc\",\"role\":\"value\"}]},{\"visual_id\":\"vis_plain_ctx\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b4\",\"field_name\":\"Plain\",\"role\":\"value\"}]},{\"visual_id\":\"vis_fixed_regular\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b5\",\"field_name\":\"FixedTotal\",\"role\":\"value\"}]},{\"visual_id\":\"vis_fixed_unfiltered\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b6\",\"field_name\":\"FixedTotal\",\"role\":\"value\"}]}]"
+    let presentation = "{\"schema_version\":\"1.0.0\",\"pages\":[{\"page_id\":\"p1\",\"name\":\"Overview\",\"visuals\":$visuals}]}"
+    let datasets = "{\"Sales\":{\"name\":\"Sales\",\"columns\":[\"Region\",\"Amount\"],\"rows\":[[\"North\",10]]}}"
+    let output = answer(export_request("\"origin\":\"tableau\",\"model\":$model,\"datasets\":$datasets,\"presentation\":$presentation"))
+    let findings = [
+        text(finding, "source", "") for finding in values(any_value(output, "project"), "approximations")
+        if text(finding, "category", "") == "context_filter"
+    ]
+    assert findings == ["vis_fixed_ctx", "vis_ref_ctx", "vis_calc_ctx"]
+}
+
+test "aggregation names and function codes" {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"bar\"}"))
+    let expected: Vec<(str, i64, str)> = [("sum", 0, "Sum"), ("avg", 1, "Average"), ("count", 2, "Count"), ("min", 3, "Min"), ("max", 4, "Max"), ("median", 0, "Sum")]
+    for item in expected {
+        let binding = ResolvedBinding { role: "y_axis", kind: "aggregation", table: "Sales", name: "Amount", aggregation: .Some(item.0.clone()) }
+        let document = visual_document("Sales", visual, [binding], [])?
+        let projected = reaches(document.content, ["visual", "query", "queryState", "Y", "projections", "0"])
+        assert reaches(projected, ["field", "Aggregation", "Function"]).as_i64() == .Some(item.1)
+        assert text(projected, "queryRef", "") == "${item.2}(Sales.Amount)"
+        assert text(projected, "nativeQueryRef", "") == "Amount"
+    }
+}
+
+test "empty pages and negative geometry" {
+    let pages = pages_document([])
+    assert text(pages, "activePageName", "-") == ""
+    assert count(pages, "pageOrder") == 0
+    let source = "{\"visual_id\":\"v\",\"intent\":\"text_box\",\"geometry\":{\"x\":-0.5,\"y\":-1.5,\"width\":-2.5,\"height\":-3.5,\"z_index\":1}}"
+    let visual = build_visual(parsed(source))
+    let document = visual_document("Sales", visual, [], [])?
+    assert canonical_json(any_value(document.content, "position")) == "{\n  \"height\": -4,\n  \"tabOrder\": 0,\n  \"width\": -2,\n  \"x\": 0,\n  \"y\": -2,\n  \"z\": 1\n}"
+    for x in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        visual.geometry.x = x
+        let failed: Option<VisualDocument> = try visual_document("Sales", visual, [], [])
+        assert failed.is_none()
+    }
+}
+
+test "request errors carry the serde position" {
+    let prefix = "invalid request json: "
+    for item in [
+        ("", "EOF while parsing a value at line 1 column 0"),
+        ("5", "invalid type: integer `5`, expected struct ExportRequest at line 1 column 1"),
+        ("{}", "missing field `protocol` at line 1 column 2"),
+        ("{\n \"x\":1}", "unknown field `x`, expected one of `protocol`, `operation`, `origin`, `display_name`, `relationship_strategy`, `model`, `datasets`, `presentation`, `interaction`, `expression`, `default_entity` at line 2 column 4"),
+        ("{\"protocol\":\"a\",}", "trailing comma at line 1 column 17"),
+        ("{\"protocol\":1e22}", "invalid type: number, expected a string at line 1 column 16"),
+        ("[\"a\"]", "invalid length 1, expected struct ExportRequest with 11 elements at line 1 column 5"),
+        ("[\"a\",\"b\"] x", "trailing characters at line 1 column 11"),
+        ("{\"protocol\":\"\\ud800\"}", "unexpected end of hex escape at line 1 column 20"),
+    ] {
+        assert message(item.0) == "$prefix${item.1}"
+    }
+}
+
+test "integer fields describe rejected numbers" {
+    for item in [("1e22", "invalid type: floating point `1e+22`"), ("-0", "invalid type: floating point `-0.0`"), ("0.00001", "invalid type: floating point `0.00001`"), ("9223372036854775808", "invalid value: integer `9223372036854775808`"), ("1e999", "number out of range")] {
+        let reader = Reader {}
+        let shown = ""
+        let _ = reader.shaped(item.0, [], .Whole) catch {
+            Fault { message, .. } => {
+                shown = message
+                .Null
+            }
+        }
+        assert shown == item.1 || shown == "${item.1}, expected i64"
+    }
+}
+
+test "nesting past the parser limit is a bounds error" {
+    let nested = "[".repeat(200)
+    let request = export_request("\"model\":{\"parameters\":[{\"default_value\":$nested")
+    assert text(answer(request), "code", "") == "bounds"
+    assert message(request) == "expression depth budget exceeded"
+}
+
+priv const TYPED_MODEL: str = "\"origin\":\"tableau\",\"display_name\":\"Typed\",\"model\":{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[{\"name\":\"n\",\"data_type\":\"decimal\"},{\"name\":\"s\",\"data_type\":\"string\"}]}]}"
+
+priv fn typed_rows() -> Vec<Vec<std.json.Value>> {
+    let numbers = ["0.0", "-0.0", "0.1", "1e+16", "1.5e+16", "1.234e+300", "0.00001", "1e-7", "5e-324", "1.7976931348623157e+308"]
+    let rows: Vec<Vec<std.json.Value>> = [[parsed(number), string_value("\u{e1} \"x\"\n\u{1}")] for number in numbers]
+    rows.push([parsed("-9223372036854775808"), .Null])
+    rows.push([parsed("18446744073709551615"), bool_value(false)])
+    rows
+}
+
+priv fn typed_dataset(rows: Vec<Vec<std.json.Value>>) -> Dataset { Dataset { key: "T", name: "T", columns: ["n", "s"], rows: rows.clone() } }
+
+priv fn dataset_json(dataset: Dataset) -> str {
+    let columns = list_value([string_value(column) for column in dataset.columns])
+    let rows = list_value([list_value(row.clone()) for row in dataset.rows])
+    compact_json(object_value([(dataset.key.clone(), object_value([("name", string_value(dataset.name)), ("columns", columns), ("rows", rows)]))]))
+}
+
+test "typed tables export like the json protocol" {
+    let dataset = typed_dataset(typed_rows())
+    let whole = answer(export_request("$TYPED_MODEL,\"datasets\":${dataset_json(dataset)}"))
+    assert text(whole, "status", "") == "ok"
+    let expected = values(any_value(whole, "project"), "files")
+    let files = build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [dataset])?
+    assert files.len() == expected.len() && !files.is_empty()
+    for i in 0..files.len() {
+        assert files[i].relative_path == text(expected[i], "relative_path", "") && files[i].content == text(expected[i], "content", "")
+    }
+}
+
+test "typed tables are validated and measured like the json protocol" {
+    let short = typed_dataset([[int_value(1)]])
+    let refused = message(export_request("$TYPED_MODEL,\"datasets\":${dataset_json(short)}"))
+    let shown = ""
+    let built = try build_files(std.bytes.of_str(export_request(TYPED_MODEL)), [short])
+    if built is .Err(ExportError { message, .. }) { shown = message.clone() }
+    assert !shown.is_empty() && shown == refused
+    for dataset in [typed_dataset(typed_rows()), typed_dataset([]), typed_dataset([[list_value([.Null]), string_value("")]])] {
+        assert datasets_size([dataset.clone()], true) == dataset_json(dataset).len()
+        assert datasets_size([dataset.clone()], false) >= dataset_json(dataset).len()
+    }
+}
+
+test "aggregates over fixed totals count each member once" {
+    let amount = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"Amount\",\"entity\":\"Sales\"}]}"
+    let by_region = ",{\"kind\":\"field_ref\",\"name\":\"Region\",\"entity\":\"Sales\"}"
+    let city = ",{\"kind\":\"field_ref\",\"name\":\"City\",\"entity\":\"Sales\"}"
+    let store = ",{\"kind\":\"field_ref\",\"name\":\"Name\",\"entity\":\"Stores\"}"
+    let cases: Vec<(str, str, str)> = [
+        ("sum", by_region.clone(), "SUMX(SUMMARIZE('Sales', 'Sales'[Region]), CALCULATE(SUM('Sales'[Amount]), ALLEXCEPT('Sales', 'Sales'[Region])))"),
+        (
+            "avg",
+            "$by_region$city",
+            "AVERAGEX(SUMMARIZE('Sales', 'Sales'[Region], 'Sales'[City]), CALCULATE(SUM('Sales'[Amount]), ALLEXCEPT('Sales', 'Sales'[Region], 'Sales'[City])))",
+        ),
+        ("sum", "", "CALCULATE(SUM('Sales'[Amount]), REMOVEFILTERS())"),
+        ("sum", "$by_region$store", "SUM('Sales'[Amount])"),
+    ]
+    for (aggregate, dimensions, expected) in cases {
+        let total = "{\"kind\":\"lod\",\"name\":\"fixed\",\"children\":[$amount$dimensions]}"
+        let source = build_expression(parsed("{\"kind\":\"agg\",\"name\":\"$aggregate\",\"children\":[$total]}"))
+        assert expression_to_dax(source, "Sales")?.dax == expected
+    }
+}
+
+priv fn negation_cases() -> Vec<(str, str, str)> {
+    let number = "{\"kind\":\"field_ref\",\"name\":\"n\",\"entity\":\"T\",\"data_type\":\"decimal\"}"
+    let total = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[$number]}"
+    let one = "{\"kind\":\"literal\",\"value\":1,\"data_type\":\"integer\"}"
+    let below = "{\"kind\":\"literal\",\"value\":-2,\"data_type\":\"integer\"}"
+    let twice = negated_json(negated_json(number))
+    let summed = "{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[$twice]}"
+    [
+        ("Plain", negated_json(number), "-'T'[n]"),
+        ("Grouped", negated_json(added_json(number, one)), "-('T'[n] + 1)"),
+        ("Nested", twice.clone(), "-(-'T'[n])"),
+        ("Triple", negated_json(twice), "-(-(-'T'[n]))"),
+        ("Literal", negated_json(below), "-(-2)"),
+        ("Trailing", added_json(twice, one), "(-(-'T'[n]) + 1)"),
+        ("TrailingLiteral", added_json(negated_json(below), number), "(-(-2) + 'T'[n])"),
+        ("SummedTotal", added_json(summed, one), "(SUMX('T', -(-'T'[n])) + 1)"),
+        ("PlainTotal", negated_json(total), "-SUM('T'[n])"),
+        ("NestedTotal", added_json(negated_json(negated_json(total)), one), "(-(-SUM('T'[n])) + 1)"),
+    ]
+}
+
+priv fn negated_json(child: str) -> str { "{\"kind\":\"unary\",\"op\":\"neg\",\"data_type\":\"decimal\",\"children\":[$child]}" }
+
+priv fn added_json(left: str, right: str) -> str {
+    "{\"kind\":\"binary\",\"op\":\"add\",\"data_type\":\"decimal\",\"children\":[$left,$right]}"
+}
+
+test "nested negation never opens a dax comment" {
+    for (_, source, expected) in negation_cases() {
+        assert expression_to_dax(build_expression(parsed(source)), "T")?.dax == expected
+    }
+}
+
+test "table tmdl keeps nested negation and what follows it" {
+    let fields: Vec<str> = ["{\"name\":\"n\",\"data_type\":\"decimal\"}"]
+    let metrics: Vec<str> = []
+    for (name, source, _) in negation_cases() {
+        if name.ends_with("Total") {
+            metrics.push("{\"name\":\"$name\",\"entity\":\"T\",\"expression\":$source}")
+        } else {
+            fields.push("{\"name\":\"$name\",\"data_type\":\"decimal\",\"expression\":$source}")
+        }
+    }
+    let model = "{\"schema_version\":\"2.0.0\",\"name\":\"m\",\"entities\":[{\"name\":\"T\",\"fields\":[${std.text.join(fields, ",")}]}],\"metrics\":[${std.text.join(metrics, ",")}]}"
+    let output = answer(export_request("\"model\":$model,\"datasets\":{\"T\":{\"name\":\"T\",\"columns\":[\"n\"],\"rows\":[[3]]}}"))
+    assert text(output, "status", "") == "ok"
+    let tables = [
+        text(file, "content", "") for file in values(any_value(output, "project"), "files")
+        if text(file, "relative_path", "").ends_with("/definition/tables/T.tmdl")
+    ]
+    assert tables.len() == 1
+    let lines = tables[0].split("\n")
+    for (name, _, expected) in negation_cases() {
+        let kind = if name.ends_with("Total") { "measure" } else { "column" }
+        let declaration = "\t$kind '$name' = $expected"
+        assert lines.any(|line| line == declaration)
+    }
+    assert !lines.any(|line| line.contains(" = ") && line.contains("--"))
+}
+
+priv fn col_binding(role: str, name: str) -> ResolvedBinding {
+    ResolvedBinding { role: role.clone(), kind: "column", table: "Sales", name: name.clone() }
+}
+
+priv fn meas_binding(role: str, name: str) -> ResolvedBinding {
+    ResolvedBinding { role: role.clone(), kind: "measure", table: "Sales", name: name.clone() }
+}
+
+priv fn bucket_names(doc: std.json.Value) -> Vec<str> {
+    let qs = reaches(doc, ["visual", "query", "queryState"])
+    let .Object { keys, .. } = qs else { return [] }
+    let out: Vec<str> = []
+    for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn check_visual_case(
+    intent: str, bindings: Vec<ResolvedBinding>, expected_type: str, expected_native: bool, expected_buckets: Vec<str>,
+) fails { ExportError } {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"$intent\"}"))
+    let document = visual_document("Overview", visual, bindings, [])?
+    assert text(any_value(document.content, "visual"), "visualType", "") == expected_type
+    assert bucket_names(document.content) == expected_buckets
+    if expected_native {
+        assert document.notes.is_empty()
+    } else {
+        let noted = false
+        for note in document.notes {
+            if note.contains("aproximado como") { noted = true }
+        }
+        assert noted
+    }
+}
+
+test "visual kinds and query buckets" {
+    check_visual_case(
+        "bar",
+        [col_binding("y_axis", "Region"), meas_binding("x_axis", "Sales"), col_binding("series", "Segment"), col_binding("small_multiple", "Year"), meas_binding("tooltip", "Profit")],
+        "clusteredBarChart", true, ["Category", "Rows", "Series", "Tooltips", "Y"],
+    )?
+    check_visual_case("stacked_bar", [col_binding("y_axis", "Region"), col_binding("color", "Segment"), meas_binding("x_axis", "Sales")], "barChart", true, ["Category", "Series", "Y"])?
+    check_visual_case("percent_stacked_bar", [col_binding("y_axis", "Region"), col_binding("color", "Segment"), meas_binding("x_axis", "Sales")], "hundredPercentStackedBarChart", true, ["Category", "Series", "Y"])?
+    check_visual_case(
+        "column",
+        [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales"), col_binding("series", "Segment"), col_binding("small_multiple", "Year"), meas_binding("tooltip", "Profit")],
+        "clusteredColumnChart", true, ["Category", "Rows", "Series", "Tooltips", "Y"],
+    )?
+    check_visual_case("stacked_column", [col_binding("x_axis", "Region"), col_binding("color", "Segment"), meas_binding("y_axis", "Sales")], "columnChart", true, ["Category", "Series", "Y"])?
+    check_visual_case("percent_stacked_column", [col_binding("x_axis", "Region"), col_binding("color", "Segment"), meas_binding("y_axis", "Sales")], "hundredPercentStackedColumnChart", true, ["Category", "Series", "Y"])?
+    check_visual_case(
+        "line",
+        [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), meas_binding("comparison_metric", "Margin"), col_binding("series", "Region"), col_binding("small_multiple", "Year"), meas_binding("tooltip", "Qty")],
+        "lineChart", true, ["Category", "Rows", "Series", "Tooltips", "Y", "Y2"],
+    )?
+    check_visual_case("area", [col_binding("x_axis", "Month"), col_binding("series", "Region"), meas_binding("y_axis", "Sales")], "areaChart", true, ["Category", "Series", "Y"])?
+    check_visual_case("stacked_area", [col_binding("x_axis", "Month"), col_binding("series", "Region"), meas_binding("y_axis", "Sales")], "stackedAreaChart", true, ["Category", "Series", "Y"])?
+    check_visual_case("percent_stacked_area", [col_binding("x_axis", "Month"), col_binding("series", "Region"), meas_binding("y_axis", "Sales")], "hundredPercentStackedAreaChart", true, ["Category", "Series", "Y"])?
+    check_visual_case("ribbon", [col_binding("x_axis", "Month"), col_binding("series", "Category"), col_binding("small_multiple", "Region"), meas_binding("y_axis", "Sales")], "ribbonChart", true, ["Category", "Rows", "Series", "Y"])?
+    check_visual_case("pie", [col_binding("x_axis", "Region"), col_binding("detail", "Segment"), meas_binding("value", "Sales"), meas_binding("tooltip", "Profit")], "pieChart", true, ["Category", "Series", "Tooltips", "Y"])?
+    check_visual_case("donut", [col_binding("color", "Region"), meas_binding("value", "Sales")], "donutChart", true, ["Category", "Y"])?
+    check_visual_case("treemap", [col_binding("x_axis", "Category"), col_binding("detail", "SubCategory"), meas_binding("value", "Sales"), meas_binding("tooltip", "Profit")], "treemap", true, ["Details", "Group", "Tooltips", "Values"])?
+    check_visual_case("funnel", [col_binding("x_axis", "Stage"), meas_binding("y_axis", "Leads"), meas_binding("tooltip", "Rate")], "funnel", true, ["Category", "Tooltips", "Y"])?
+    check_visual_case("waterfall", [col_binding("x_axis", "Month"), col_binding("series", "Category"), meas_binding("y_axis", "Delta"), meas_binding("tooltip", "Margin")], "waterfallChart", true, ["Breakdown", "Category", "Tooltips", "Y"])?
+    check_visual_case(
+        "combo",
+        [col_binding("x_axis", "Month"), meas_binding("y_axis", "Sales"), meas_binding("comparison_metric", "Margin"), col_binding("small_multiple", "Region"), meas_binding("tooltip", "Cost")],
+        "lineClusteredColumnComboChart", true, ["Category", "Rows", "Tooltips", "Y", "Y2"],
+    )?
+    check_visual_case(
+        "combo",
+        [col_binding("x_axis", "Month"), col_binding("series", "Segment"), meas_binding("y_axis", "Sales"), meas_binding("comparison_metric", "Margin")],
+        "lineStackedColumnComboChart", true, ["Category", "Series", "Y", "Y2"],
+    )?
+    check_visual_case(
+        "scatter",
+        [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit"), meas_binding("size", "Qty"), col_binding("series", "Region"), col_binding("detail", "Product"), col_binding("play", "Year"), meas_binding("tooltip", "Discount")],
+        "scatterChart", true, ["Category", "Play", "Series", "Size", "Tooltips", "X", "Y"],
+    )?
+    check_visual_case("map", [col_binding("x_axis", "State"), col_binding("series", "Region"), meas_binding("size", "Sales"), meas_binding("tooltip", "Profit")], "azureMap", true, ["Category", "Series", "Size", "Tooltips"])?
+    check_visual_case("gauge", [meas_binding("value", "Sales"), meas_binding("target_metric", "Goal"), meas_binding("min", "Floor"), meas_binding("max", "Ceiling"), meas_binding("tooltip", "Margin")], "gauge", true, ["MaxValue", "MinValue", "TargetValue", "Tooltips", "Y"])?
+    check_visual_case("kpi_card", [meas_binding("value", "Sales")], "card", true, ["Values"])?
+    check_visual_case("kpi_card", [meas_binding("value", "Sales"), meas_binding("target_metric", "Goal"), col_binding("x_axis", "Month")], "kpi", true, ["Goal", "Indicator", "TrendLine"])?
+    check_visual_case("multi_row_card", [col_binding("x_axis", "Region"), meas_binding("value", "Sales"), meas_binding("value_1", "Profit")], "multiRowCard", true, ["Values"])?
+    check_visual_case("table", [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], "tableEx", true, ["Values"])?
+    check_visual_case("pivot_matrix", [col_binding("row", "Region"), col_binding("column", "Year"), meas_binding("value", "Sales")], "pivotTable", true, ["Columns", "Rows", "Values"])?
+    check_visual_case("slicer_filter", [col_binding("filter_target", "Region")], "slicer", true, ["Values"])?
+    check_visual_case("text_box", [], "textbox", true, [])?
+    check_visual_case("image", [], "image", true, [])?
+    check_visual_case("shape", [], "shape", true, [])?
+    check_visual_case("pareto", [col_binding("x_axis", "Category"), meas_binding("y_axis", "Sales"), meas_binding("y_axis_2", "CumPct")], "lineClusteredColumnComboChart", false, ["Category", "Y", "Y2"])?
+    check_visual_case("histogram", [col_binding("x_axis", "Bin"), meas_binding("y_axis", "Count")], "clusteredColumnChart", false, ["Category", "Y"])?
+    check_visual_case("lollipop", [col_binding("y_axis", "Category"), meas_binding("x_axis", "Sales")], "clusteredBarChart", false, ["Category", "Y"])?
+    check_visual_case("packed_bubbles", [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit"), meas_binding("size", "Qty"), col_binding("detail", "Product")], "scatterChart", false, ["Category", "Size", "X", "Y"])?
+    check_visual_case("packed_bubbles", [col_binding("detail", "Product"), meas_binding("size", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("circle_view", [meas_binding("x_axis", "Sales"), meas_binding("y_axis", "Profit")], "scatterChart", false, ["X", "Y"])?
+    check_visual_case("circle_view", [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("radar", [col_binding("x_axis", "Metric"), meas_binding("value", "Score")], "tableEx", false, ["Values"])?
+    check_visual_case("sankey", [col_binding("row", "Source"), col_binding("column", "Target"), meas_binding("value", "Flow")], "tableEx", false, ["Values"])?
+    check_visual_case("word_cloud", [col_binding("x_axis", "Word"), meas_binding("value", "Freq")], "tableEx", false, ["Values"])?
+    check_visual_case("sunburst", [col_binding("row", "Category"), col_binding("row_1", "SubCategory"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("polygon", [meas_binding("x_axis", "X"), meas_binding("y_axis", "Y"), col_binding("series", "ShapeId")], "tableEx", false, ["Values"])?
+    check_visual_case("density", [meas_binding("x_axis", "X"), meas_binding("y_axis", "Y"), meas_binding("size", "Weight")], "tableEx", false, ["Values"])?
+    check_visual_case("box_plot", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("bullet", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales"), meas_binding("target_metric", "Goal")], "tableEx", false, ["Values"])?
+    check_visual_case("gantt", [col_binding("row", "Task"), col_binding("x_axis", "Start"), meas_binding("size", "Duration")], "tableEx", false, ["Values"])?
+    check_visual_case("heatmap", [col_binding("row", "Region"), col_binding("column", "Month"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("custom_visual", [col_binding("x_axis", "Region"), meas_binding("value", "Sales")], "tableEx", false, ["Values"])?
+    check_visual_case("container", [], "group", false, [])?
+    check_visual_case("column", [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales"), meas_binding("color", "Profit")], "clusteredColumnChart", true, ["Category", "Tooltips", "Y"])?
+}
+
+test "title escapes apostrophes" {
+    let visual = build_visual(parsed("{\"visual_id\":\"v\",\"intent\":\"column\",\"title\":\"O'Brien's Q1 '26\"}"))
+    let document = visual_document("Sales", visual, [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], [])?
+    let title = reaches(document.content, ["visual", "visualContainerObjects", "title", "0", "properties", "text", "expr", "Literal", "Value"])
+    assert title.as_str() == .Some("'O''Brien''s Q1 ''26'")
+}
+
+test "hidden visual writes isHidden" {
+    let hidden = build_visual(parsed("{\"visual_id\":\"v_hidden\",\"intent\":\"column\",\"is_visible\":false}"))
+    let document = visual_document("Sales", hidden, [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], [])?
+    assert flag(document.content, "isHidden", false)
+    let hidden_shape = build_visual(parsed("{\"visual_id\":\"v_shape\",\"intent\":\"shape\",\"is_visible\":false}"))
+    let shape_doc = visual_document("Sales", hidden_shape, [], [])?
+    assert text(any_value(shape_doc.content, "visual"), "visualType", "") == "shape"
+    assert flag(shape_doc.content, "isHidden", false)
+    let visible = build_visual(parsed("{\"visual_id\":\"v_visible\",\"intent\":\"column\"}"))
+    let visible_doc = visual_document("Sales", visible, [col_binding("x_axis", "Region"), meas_binding("y_axis", "Sales")], [])?
+    assert visible_doc.content.get_view("isHidden").is_none()
+}

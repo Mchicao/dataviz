@@ -1,0 +1,244 @@
+namespace dv.pbip_exporter
+
+priv const CASE_SURROGATE_MARKER: str = "\u{200b}"
+
+pub struct Prepared {
+    pub model: SemanticModel
+    pub datasets: Vec<Dataset>
+    pub surrogates: std.BTreeMap<str, str>
+    pub notes: Vec<Approximation>
+}
+
+priv struct Evaluation {
+    entity: str
+    columns: std.BTreeMap<str, u64>
+    calculated: std.BTreeMap<str, Expression>
+    parameters: std.BTreeMap<str, std.json.Value>
+}
+
+pub fn pair_key(entity: str, field: str) -> str { "${entity.len()}:$entity$field" }
+
+priv fn Evaluation.child(e: Evaluation, expr: Expression, at: u64, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    e.value(expr.children[at], row, mut active, depth + 1)
+}
+
+priv fn Evaluation.field(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    if !e.entity.is_empty() && !expr.entity.is_empty() && expr.entity != e.entity { return .None }
+    if e.calculated.get_view(expr.name) is .Some(calculation) {
+        if has_text(active, expr.name) { return .None }
+        active.push(expr.name.clone())
+        let found = e.value(calculation, row, mut active, depth + 1)
+        active.truncate(active.len() - 1)
+        return found
+    }
+    let .Some(slot) = e.columns.get_cloned(expr.name) else { return .None }
+    if slot >= row.len() { return .None }
+    .Some(row[slot].clone())
+}
+
+priv fn split_index(value: Option<std.json.Value>, mut supported: bool) -> Option<i64> {
+    match value {
+        .Some(.Bool(content)) => .Some(if content { 1 } else { 0 }),
+        .Some(.Number(number)) => {
+            if !whole_text(number.text) {
+                supported = false
+                return .None
+            }
+            try std.num.parse_i64(number.text)
+        }
+        _ => {
+            supported = false
+            .None
+        }
+    }
+}
+
+priv fn split_part(source: str, delimiter: str, index: i64) -> std.json.Value {
+    let parts = source.split(delimiter)
+    let count = parts.len().to_i64()
+    if index > count || index < -count { return .Null }
+    let at = if index > 0 { index - 1 } else { count + index }
+    string_value(parts[at.to_u64()])
+}
+
+pub fn Evaluation.split(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    let .Some(.Str(source)) = e.child(expr, 0, row, mut active, depth) else { return .None }
+    let .Some(.Str(delimiter)) = e.child(expr, 1, row, mut active, depth) else { return .None }
+    let supported = true
+    let index = split_index(e.child(expr, 2, row, mut active, depth), mut supported)
+    if !supported || delimiter.is_empty() { return .None }
+    let .Some(position) = index else { return .Some(.Null) }
+    if position == 0 { return .None }
+    .Some(split_part(source, delimiter, position))
+}
+
+priv fn Evaluation.binary(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    let left = e.child(expr, 0, row, mut active, depth)
+    let right = e.child(expr, 1, row, mut active, depth)
+    let .Some(a) = left else { return .None }
+    let .Some(b) = right else { return .None }
+    if (expr.op == "concat" || expr.op == "add") && a.as_str().is_some() && b.as_str().is_some() {
+        return .Some(string_value("${a.as_str() ?? ""}${b.as_str() ?? ""}"))
+    }
+    if expr.op == "eq" { return .Some(bool_value(same_scalar(a, b))) }
+    if expr.op == "ne" { return .Some(bool_value(!same_scalar(a, b))) }
+    .None
+}
+
+priv fn Evaluation.value(e: Evaluation, expr: Expression, row: Vec<std.json.Value>, mut active: Vec<str>, depth: u64) -> Option<std.json.Value> {
+    if depth > MAX_EXPR_DEPTH { return .None }
+    match expr.kind {
+        "literal" => .Some(expr.value.clone()),
+        "field_ref" => e.field(expr, row, mut active, depth),
+        "parameter_ref" => e.parameters.get_cloned(expr.name),
+        "func" if expr.name == "split" && expr.children.len() >= 3 => e.split(expr, row, mut active, depth),
+        "binary" if expr.children.len() == 2 => e.binary(expr, row, mut active, depth),
+        "conditional" if expr.children.len() == 3 => {
+            let .Some(.Bool(chosen)) = e.child(expr, 0, row, mut active, depth) else { return .None }
+            e.child(expr, if chosen { 1 } else { 2 }, row, mut active, depth)
+        }
+        _ => .None,
+    }
+}
+
+priv struct Buckets {
+    slots: std.BTreeMap<str, u64>
+    variants: Vec<Vec<str>> = []
+    known: std.BTreeMap<str, ()>
+}
+
+priv fn Buckets.of(values: Vec<std.json.Value>) -> Buckets {
+    let b = Buckets { slots: std.BTreeMap.new<str, u64>(), known: std.BTreeMap.new<str, ()>() }
+    for value in values {
+        let .Str(content) = value else { continue }
+        if b.known.contains(content) { continue }
+        b.known.insert(content.clone(), ())
+        let folded = dv.pycompat.casefold(content)
+        if b.slots.get_cloned(folded) is .Some(slot) {
+            b.variants[slot].push(content.clone())
+        } else {
+            b.slots.insert(folded, b.variants.len())
+            b.variants.push([content.clone()])
+        }
+    }
+    b
+}
+
+priv fn Buckets.replacements(b: Buckets) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for items in b.variants {
+        if items.len() < 2 { continue }
+        let reserved = Names.new()
+        for i in 1..items.len() {
+            let candidate = "${items[i]}$CASE_SURROGATE_MARKER"
+            let folded = dv.pycompat.casefold(candidate)
+            while b.slots.contains(folded) || !reserved.claim(folded) {
+                candidate = "$candidate$CASE_SURROGATE_MARKER"
+                folded = dv.pycompat.casefold(candidate)
+            }
+            out.insert(items[i].clone(), candidate)
+        }
+    }
+    out
+}
+
+pub fn surrogate_values(values: Vec<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let replacements = Buckets.of(values).replacements()
+    if replacements.len() == 0 { return .None }
+    let out: Vec<std.json.Value> = []
+    for value in values {
+        let replaced: Option<str> = .None
+        if value is .Str(content) { replaced = replacements.get_cloned(content) }
+        if replaced is .Some(text) { out.push(string_value(text)) } else { out.push(value.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn surrogate_name(entity: str, field: str) -> str { "__bridge_case_${sha256_text("$entity\u{0}$field")[0..12]}" }
+
+pub fn dataset_slot(datasets: Vec<Dataset>, key: str) -> Option<u64> {
+    for i in 0..datasets.len() {
+        if datasets[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn column_slots(columns: Vec<str>) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for i in 0..columns.len() { out.insert(columns[i].clone(), i) }
+    out
+}
+
+priv fn field_values(mut e: Evaluation, dataset: Dataset, field: Field) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    e.columns = column_slots(dataset.columns)
+    if field.expression.is_empty() {
+        let .Some(slot) = e.columns.get_cloned(field.name) else { return .None }
+        for row in dataset.rows { out.push(if slot < row.len() { row[slot].clone() } else { .Null }) }
+        return .Some(out)
+    }
+    for row in dataset.rows {
+        let active: Vec<str> = []
+        let .Some(value) = e.value(field.expression[0], row, mut active, 0) else { return .None }
+        out.push(value)
+    }
+    .Some(out)
+}
+
+priv fn bound_fields(presentation: Presentation) -> Names {
+    let out = Names.new()
+    for page in presentation.pages {
+        for visual in page.visuals {
+            for binding in visual.bindings { let _ = out.claim(binding.field_name) }
+        }
+    }
+    out
+}
+
+priv fn evaluation(entity: Entity, parameters: Vec<Parameter>) -> Evaluation {
+    let e = Evaluation {
+        entity: entity.name.clone(),
+        columns: std.BTreeMap.new<str, u64>(),
+        calculated: std.BTreeMap.new<str, Expression>(),
+        parameters: std.BTreeMap.new<str, std.json.Value>(),
+    }
+    for field in entity.fields {
+        for expr in field.expression { e.calculated.insert(field.name.clone(), expr.clone()) }
+    }
+    for parameter in parameters { e.parameters.insert(parameter.name.clone(), parameter.default_value.clone()) }
+    e
+}
+
+priv fn add_surrogate(mut p: Prepared, at: u64, slot: u64, field: Field, values: Vec<std.json.Value>) {
+    let entity = p.model.entities[at].name.clone()
+    let helper = surrogate_name(entity, field.name)
+    if has_text(p.datasets[slot].columns, helper) { return }
+    for i in 0..values.len() { p.datasets[slot].rows[i].push(values[i].clone()) }
+    p.datasets[slot].columns.push(helper.clone())
+    p.model.entities[at].fields.push(Field {
+        name: helper.clone(), data_type: "string", hidden: true, description: "case_sensitive_surrogate_for:${field.name}",
+    })
+    p.surrogates.insert(pair_key(entity, field.name), helper.clone())
+    p.notes.push(approximation(
+        "case_sensitive_surrogate",
+        "$entity.${field.name}",
+        "case-insensitive Power BI grouping for ${dv.pycompat.repr(field.name)} uses hidden ${dv.pycompat.repr(helper)}; original field remains unchanged",
+    ))
+}
+
+pub fn prepare_surrogates(model: SemanticModel, move datasets: Vec<Dataset>, presentation: Vec<Presentation>) -> Prepared {
+    let p = Prepared { model: model.clone(), datasets, surrogates: std.BTreeMap.new<str, str>(), notes: [] }
+    if presentation.is_empty() { return p }
+    let bound = bound_fields(presentation[0])
+    for at in 0..model.entities.len() {
+        let .Some(slot) = dataset_slot(p.datasets, model.entities[at].name) else { continue }
+        let e = evaluation(model.entities[at], model.parameters)
+        for field in model.entities[at].fields {
+            if field.data_type != "string" || !bound.seen.contains(field.name) { continue }
+            let .Some(values) = field_values(mut e, p.datasets[slot], field) else { continue }
+            let .Some(replaced) = surrogate_values(values) else { continue }
+            add_surrogate(mut p, at, slot, field, replaced)
+        }
+    }
+    p
+}

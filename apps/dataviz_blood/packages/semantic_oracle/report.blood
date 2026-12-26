@@ -1,0 +1,196 @@
+namespace dv.semantic_oracle
+
+@derive(Copy)
+priv struct ContextEntry {
+    grouping: bool
+    filter: bool
+    selection: bool
+    failed: bool
+}
+
+priv struct Entries {
+    keys: Vec<str> = []
+    values: std.BTreeMap<str, std.json.Value>
+}
+
+priv fn insert(mut entries: Entries, key: str, move v: std.json.Value) {
+    if !entries.values.contains(key) { entries.keys.push(key.clone()) }
+    entries.values.insert(key.clone(), move v)
+}
+
+priv fn object(entries: Entries) -> std.json.Value {
+    let result = std.json.object()
+    for key in entries.keys {
+        if entries.values.get_view(key) is .Some(value) { result.push(key, value) }
+    }
+    result.finish()
+}
+
+priv fn escape(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c is '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' {
+            out.push("\\")
+        }
+        if std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+    }
+    out
+}
+
+priv fn read_dax(name: str, files: Vec<str>, positions: Vec<u64>) -> Option<str> fails { Failure } {
+    let quoted = escape(name)
+    let space = r"[\s\x1c-\x1f]"
+    let pattern = "(?m)^${space}*measure${space}+(?:'$quoted'|\"$quoted\"|$quoted)${space}*=${space}*(.+)$"
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => fail reject("measure_regex"),
+    }
+    for i in positions {
+        if matcher.captures(files[i]) is .Some(found) && found.text(files[i], 1) is .Some(s) {
+            return .Some(dv.pycompat.strip(s))
+        }
+    }
+    .None
+}
+
+priv fn squeeze(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if !dv.pycompat.is_space(c) && std.text.Char.check(c) is .Some(ch) { out.push_char(ch) }
+    }
+    out
+}
+
+priv fn execution_errors(spec: std.json.Value, execution: std.json.Value, mut index: std.BTreeMap<str, ContextEntry>) -> Vec<str> fails { Failure } {
+    let errors = strings(field(execution, "errors"), "bad_execution_errors")?
+    let declared = iterate(spec, "contexts", "contexts_not_iterable")?
+    let reported = list(field(execution, "contexts"), "bad_execution_contexts")?
+    if declared.len() != reported.len() || execution.len() != 2 { fail reject("execution_shape") }
+    for i in 0..declared.len() {
+        let decl = declared[i]
+        let entry = reported[i]
+        if !decl.is_object() { fail reject("context_not_object") }
+        if !entry.is_object() || entry.len() != 2 { fail reject("bad_execution_context") }
+        let name = string(entry, "name", "bad_execution_context")?
+        let issues = strings(field(entry, "errors"), "bad_execution_context")?
+        index.insert(name.clone(), ContextEntry {
+            grouping: dv.pycompat.truthy(field(decl, "groupBy")),
+            filter: dv.pycompat.truthy(field(decl, "filters")),
+            selection: dv.pycompat.truthy(field(decl, "selections")),
+            failed: !issues.is_empty(),
+        })
+        for issue in issues { errors.push("contexto $name: $issue") }
+    }
+    errors
+}
+
+priv fn measure_report(measure: Measure, execution: std.json.Value, files: Vec<str>, candidates: std.BTreeMap<str, Vec<u64>>, mut index: std.BTreeMap<str, ContextEntry>) -> std.json.Value fails { Failure } {
+    let errors: Vec<str> = []
+    if measure.generated.is_null() && execution.is_null() {
+        errors.push("medida ausente en el manifiesto generado")
+    } else if measure.execution.is_null() && execution.is_null() {
+        let reason = if measure.generated.get_view("reason") is .Some(value) { text(value) } else { "" }
+        errors.push("medida no ejecutable: $reason")
+    } else if !measure.execution.is_null() && execution.is_object() {
+        errors = execution_errors(measure.spec, execution, mut index)?
+    } else { fail reject("execution_mismatch") }
+    let dax = std.json.Value.Null
+    if measure.table is .Some(table) {
+        let .Some(positions) = candidates.get_view(table) else { fail reject("bad_table_candidates") }
+        if read_dax(measure.name, files, positions)? is .Some(actual) {
+            let expected = field(measure.spec, "expectedDax")
+            if squeeze(actual) != squeeze(text(expected)) {
+                errors.push("DAX esperado=${repr(expected)} actual=${dv.pycompat.repr(actual)}")
+            }
+            dax = std.json.Value.Str(actual.clone())
+        } else { errors.push("medida ausente en TMDL") }
+    }
+    let out = std.json.object()
+    out.push("actual", .Null)
+    out.push("expected", field(measure.spec, "expected"))
+    out.push("dax", dax)
+    out.push("contexts", std.json.object().finish())
+    out.push("errors", string_list(errors))
+    out.finish()
+}
+
+priv fn healthy(measures: Entries, index: std.BTreeMap<str, ContextEntry>, category: str, name: str) -> bool {
+    if category == "calculatedMeasures" {
+        return measures.values.get_view(name) is .Some(m) && field(m, "errors").len() == 0
+    }
+    let .Some(entry) = index.get_view(name) else { return false }
+    if entry.failed { return false }
+    if category == "filters" { entry.filter } else if category == "groupings" { entry.grouping } else { entry.selection }
+}
+
+priv fn visual_coverage(oracle: std.json.Value, measures: Entries, index: std.BTreeMap<str, ContextEntry>) -> (std.json.Value, std.json.Value) fails { Failure } {
+    let coverage = Entries { values: std.BTreeMap.new<str, std.json.Value>() }
+    let gaps = std.buf.new<std.json.Value>()
+    let visuals = field(oracle, "visuals")
+    if !dv.pycompat.truthy(visuals) { return (object(coverage), std.json.Value.List(gaps)) }
+    let categories: Vec<str> = ["calculatedMeasures", "filters", "groupings"]
+    for visual in list(visuals, "visuals_not_list")? {
+        if !visual.is_object() { fail reject("visual_not_object") }
+        let sheet = field(visual, "worksheet")
+        let name = field(visual, "name")
+        let label = if dv.pycompat.truthy(sheet) { text(sheet) } else if dv.pycompat.truthy(name) { text(name) } else { "" }
+        let entry = std.json.object()
+        entry.push("worksheet", .Str(label.clone()))
+        let complete = true
+        for category in categories {
+            let refs = iterate(visual, category, "refs_not_iterable")?
+            let names = [text(v) for v in refs]
+            let missing = [s.clone() for s in names if !healthy(measures, index, category, s)]
+            let covered = !names.is_empty() && missing.is_empty()
+            if !covered {
+                complete = false
+                let gap = std.json.object()
+                gap.push("worksheet", .Str(label.clone()))
+                gap.push("category", .Str(category.clone()))
+                gaps.push(gap.finish())
+            }
+            let detail = std.json.object()
+            detail.push("covered", .Bool(covered))
+            detail.push("references", string_list(names))
+            detail.push("missing", string_list(missing))
+            entry.push(category, detail.finish())
+        }
+        entry.push("complete", .Bool(complete))
+        insert(mut coverage, label, entry.finish())
+    }
+    (object(coverage), std.json.Value.List(gaps))
+}
+
+priv fn report(plan: Plan, files: Vec<str>, executions: Vec<std.json.Value>, tables: Vec<std.json.Value>, path: str, root: str) -> std.json.Value fails { Failure } {
+    if executions.len() != plan.measures.len() || tables.len() != plan.tables.len() { fail reject("report_shape") }
+    let candidates = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..tables.len() {
+        let positions: Vec<u64> = []
+        for index in list(tables[i], "bad_table_candidates")? {
+            let .Some(n) = index.as_u64() else { fail reject("bad_table_candidates") }
+            if n >= files.len() { fail reject("bad_table_candidates") }
+            positions.push(n)
+        }
+        candidates.insert(plan.tables[i].clone(), move positions)
+    }
+    let measures = Entries { values: std.BTreeMap.new<str, std.json.Value>() }
+    let index = std.BTreeMap.new<str, ContextEntry>()
+    for i in 0..plan.measures.len() {
+        let measure = plan.measures[i]
+        let result = measure_report(measure, executions[i], files, candidates, mut index)?
+        insert(mut measures, measure.name, move result)
+    }
+    let coverage = visual_coverage(plan.oracle, measures, index)?
+    let success = !measures.keys.is_empty() && coverage.1.len() == 0
+    for key in measures.keys {
+        if !healthy(measures, index, "calculatedMeasures", key) { success = false }
+    }
+    let out = std.json.object()
+    out.push("schemaVersion", std.json.Value.from_u64(plan.version))
+    out.push("oracle", .Str(path.clone()))
+    out.push("migrationRoot", .Str(root.clone()))
+    out.push("success", .Bool(success))
+    out.push("measures", object(measures))
+    out.push("visualCoverage", coverage.0)
+    out.push("visualCoverageGaps", coverage.1)
+    out.finish()
+}

@@ -1,0 +1,94 @@
+namespace dv.dataviz_worker
+
+priv struct SharedNodes {
+    nodes: Vec<FlatNode>
+    model: std.json.Value
+}
+
+priv fn named(value: std.json.Value, key: str, name: str) -> Option<std.json.Value> {
+    for item in items(value, key) {
+        if is_text(item, "name", name) { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv struct SharePart {
+    label: str
+    expression: std.json.Value
+}
+
+priv fn share_part(item: std.json.Value, model: std.json.Value) -> Option<SharePart> {
+    let owner = text_field(item, "entity")?
+    let name = text_field(item, "property")?
+    let .Some(operation) = text_field(item, "aggregation") else {
+        if !is_text(named(model, "metrics", name)?, "entity", owner) { return .None }
+        return .Some(SharePart { label: "%GT $name", expression: typed_expression("measure_ref", name, "", "unknown", .Null, []) })
+    }
+    let source = named(named(model, "entities", owner)?, "fields", name)?
+    let column = with(typed_expression("field_ref", name, "", text_field(source, "data_type") ?? "unknown", .Null, []), "entity", quoted(owner))
+    .Some(SharePart {
+        label: if operation == "sum" { "%GT $name" } else { "%GT ${operation.replace("_", " ")} $name" },
+        expression: typed_expression("agg", operation, "", "unknown", .Null, [column]),
+    })
+}
+
+priv fn share_metric(item: std.json.Value, model: std.json.Value) -> Option<std.json.Value> {
+    let part = share_part(item, model)?
+    for entity in items(model, "entities") {
+        if named(entity, "fields", part.label).is_some() { return .None }
+    }
+    let whole = typed_expression("modify", "all_selected", "", "unknown", .Null, [part.expression.clone()])
+    let metric = object([
+        ("name", quoted(part.label)),
+        ("entity", field(item, "entity")),
+        ("data_type", quoted("decimal")),
+        ("description", quoted("")),
+        ("format_string", quoted("0.00%")),
+        ("hidden", flag(true)),
+        ("expression", typed_expression("binary", "", "div", "unknown", .Null, [part.expression.clone(), whole])),
+    ])
+    if named(model, "metrics", part.label) is .Some(known) && !dv.json.same(known, metric) { return .None }
+    .Some(metric)
+}
+
+priv fn is_conditional(nodes: Vec<FlatNode>, at: u64) -> bool {
+    for child in nodes[at].children {
+        if nodes[child].raw is .Some(raw) && has(raw, "type") && !is_null_field(raw, "type") { return true }
+    }
+    false
+}
+
+priv fn resolve_shares(nodes: Vec<FlatNode>, model: std.json.Value) -> SharedNodes {
+    let known = model.clone()
+    let out: Vec<FlatNode> = []
+    for at in 0..nodes.len() {
+        let node = nodes[at].clone()
+        let bindings = items(node.raw.clone() ?? .Null, "pbix_bindings")
+        let found = false
+        for item in bindings { if is_text(item, "kind", "Share") { found = true } }
+        if node.kind != "visual" || !found || is_conditional(nodes, at) {
+            out.push(node)
+            continue
+        }
+        let changed: Vec<std.json.Value> = []
+        for item in bindings {
+            if !is_text(item, "kind", "Share") {
+                changed.push(item.clone())
+                continue
+            }
+            let .Some(metric) = share_metric(item, known) else {
+                changed.push(item.clone())
+                continue
+            }
+            changed.push(with(with(with(item, "kind", quoted("Measure")), "property", field(metric, "name")), "aggregation", .Null))
+            if named(known, "metrics", text(metric, "name")).is_none() {
+                let metrics = items(known, "metrics")
+                metrics.push(metric)
+                known = with(known, "metrics", listed(metrics))
+            }
+        }
+        node.raw = .Some(with(node.raw.clone() ?? .Null, "pbix_bindings", listed(move changed)))
+        out.push(node)
+    }
+    SharedNodes { nodes: out, model: known }
+}

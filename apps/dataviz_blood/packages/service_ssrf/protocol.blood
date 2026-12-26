@@ -1,0 +1,171 @@
+namespace dv.service_ssrf
+
+priv const PROTOCOL: str = "dataviz.service_ssrf.v1"
+priv const MAX_INPUT_BYTES: u64 = 1048576
+priv const MAX_OUTPUT_BYTES: u64 = 1048576
+priv const MAX_JSON_DEPTH: u64 = 32
+priv const MAX_JSON_NODES: u64 = 100000
+priv const MAX_ITEMS: u64 = 16384
+priv const MAX_STRING: u64 = 1048576
+
+pub struct Rejected {
+    pub reason: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn optional_text(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(inner) => text(inner),
+        .None => .Null,
+    }
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn rejection(reason: str) -> std.json.Value {
+    let out = envelope("rejected")
+    out.push("reason", text(reason))
+    out.finish()
+}
+
+priv fn verdict(cleaned_url: Option<str>, error_message: Option<str>) -> std.json.Value {
+    let out = envelope("ok")
+    out.push("allowed", .Bool { value: cleaned_url.is_some() && error_message.is_none() })
+    out.push("cleaned_url", optional_text(cleaned_url))
+    out.push("error_message", optional_text(error_message))
+    out.finish()
+}
+
+priv fn denied(message: str) -> std.json.Value { verdict(.None, .Some(message.clone())) }
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn string(request: std.json.Value, key: str, max_len: u64) -> str fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_string_field") }
+    let .Some(found) = value.as_str() else { fail rejected("bad_string_field") }
+    if found.len() > max_len { fail rejected("string_budget") }
+    found
+}
+
+priv fn optional_string(request: std.json.Value, key: str) -> Option<str> fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_optional_string") }
+    if value.is_null() { return .None }
+    let .Some(found) = value.as_str() else { fail rejected("bad_optional_string") }
+    if found.len() > MAX_STRING { fail rejected("string_budget") }
+    .Some(found)
+}
+
+priv fn string_list(request: std.json.Value, key: str) -> Vec<str> fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_array_field") }
+    let .List { items } = value else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("item_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(found) = items.get(i).as_str() else { fail rejected("bad_string_item") }
+        if found.len() > MAX_STRING { fail rejected("string_budget") }
+        out.push(move found)
+    }
+    out
+}
+
+priv fn optional_string_list(request: std.json.Value, key: str) -> Option<Vec<str>> fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_optional_array") }
+    if value.is_null() { return .None }
+    .Some(string_list(request, key)?)
+}
+
+priv fn lower_all(items: Vec<str>) -> Vec<str> { [dv.pycompat.lower(item) for item in items] }
+
+priv fn without_trailing_dots(hostname: str) -> str {
+    let end = hostname.len()
+    while end > 0 && hostname.byte(end - 1) == '.' { end -= 1 }
+    hostname[0..end].clone()
+}
+
+priv fn is_blocked_hostname(hostname: str) -> bool {
+    let blocked: Vec<str> = [
+        "localhost", "loopback", "0", "0.0.0.0", "metadata.google.internal", "169.254.169.254", "metadata",
+        "instance-data",
+    ]
+    blocked.contains(hostname) || hostname.ends_with(".local") || hostname.ends_with(".internal")
+}
+
+priv fn is_allowed_domain(hostname: str, domains: Vec<str>) -> bool {
+    for domain in domains {
+        if hostname == domain || hostname.ends_with(".$domain") { return true }
+    }
+    false
+}
+
+priv fn validate_url(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "url", "parsed_scheme", "parsed_hostname", "resolved_ips", "allowed_schemes",
+        "allowed_domains",
+    ])?
+    let url = optional_string(request, "url")?
+    let parsed_scheme = optional_string(request, "parsed_scheme")?
+    let parsed_hostname = optional_string(request, "parsed_hostname")?
+    let resolved_ips = optional_string_list(request, "resolved_ips")?
+    let allowed_schemes = lower_all(string_list(request, "allowed_schemes")?)
+    let allowed_domains = optional_string_list(request, "allowed_domains")?
+
+    let cleaned_url = dv.pycompat.strip(url ?? "")
+    if cleaned_url.is_empty() { return denied("URL must not be empty.") }
+
+    let scheme = parsed_scheme ?? ""
+    if !allowed_schemes.contains(dv.pycompat.lower(scheme)) { return denied("Forbidden URL scheme '$scheme'.") }
+
+    let raw_hostname = parsed_hostname ?? ""
+    if raw_hostname.is_empty() { return denied("URL hostname could not be parsed.") }
+    let hostname = dv.pycompat.lower(without_trailing_dots(dv.pycompat.strip(raw_hostname)))
+
+    if is_blocked_hostname(hostname) { return denied("Forbidden destination host.") }
+    if allowed_domains is .Some(domains) && !is_allowed_domain(hostname, lower_all(domains)) {
+        return denied("Host not permitted by destination allowlist.")
+    }
+
+    if parse_address(hostname) is .Some(address) {
+        if address_violation(address) is .Some(message) { return denied(message) }
+    } else if is_ambiguous_ipv4(hostname) {
+        return denied("Forbidden destination host.")
+    } else if resolved_ips is .Some(ips) {
+        for ip in ips {
+            let .Some(address) = parse_address(ip) else { fail rejected("bad_resolved_ip") }
+            if address_violation(address) is .Some(message) { return denied(message) }
+        }
+    }
+    verdict(.Some(cleaned_url), .None)
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Rejected } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_STRING,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request_type") }
+    if string(request, "protocol", 64)? != PROTOCOL { fail rejected("bad_protocol") }
+    if string(request, "op", 64)? != "validate_url" { fail rejected("unsupported_op") }
+    validate_url(request)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { dispatch(input)? } catch { Rejected { reason } => rejection(reason) }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

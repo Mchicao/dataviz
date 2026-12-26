@@ -191,6 +191,36 @@ fn expression_dax(expr: &Expr, work: &mut Work) -> Result<String, VisualErr> {
                 return Err(VisualErr::Reject("invalid_modify_expr"));
             };
             let body = expression_dax(first, work)?;
+            if !expr.name.is_empty() {
+                let function =
+                    dataviz_pbip_dax::modifier(&expr.name, &expr.entity, &expr.children, |e| {
+                        (&e.kind, &e.op, &e.children)
+                    })
+                    .ok_or(VisualErr::Reject("invalid_modify_expr"))?;
+                if expr.children.len() == 1 {
+                    return Ok(dataviz_pbip_dax::unary_modifier(
+                        function,
+                        &expr.entity,
+                        &body,
+                    ));
+                }
+                let arg = expression_dax(&expr.children[1], work)?;
+                if expr.children.len() == 3 {
+                    let order = expression_dax(&expr.children[2], work)?;
+                    return Ok(dataviz_pbip_dax::prior_in_partition(
+                        &expr.entity,
+                        &body,
+                        &arg,
+                        &order,
+                    ));
+                }
+                return Ok(dataviz_pbip_dax::binary_modifier(
+                    function,
+                    &expr.entity,
+                    &body,
+                    &arg,
+                ));
+            }
             let mut filters = Vec::with_capacity(expr.children.len().saturating_sub(1));
             for child in &expr.children[1..] {
                 filters.push(expression_dax(child, work)?);

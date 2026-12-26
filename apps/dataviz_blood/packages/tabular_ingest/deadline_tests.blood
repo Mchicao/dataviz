@@ -1,0 +1,80 @@
+namespace dv.tabular_ingest
+
+priv const NO_ERROR: str = "ok"
+
+priv fn default_csv_limits() -> Limits {
+    parse_limits(std.json.object().finish()) catch {
+        IngestError { .. } => Limits {
+            max_bytes: 0, max_rows: 0, max_columns: 0, max_cell_bytes: 0, max_output_bytes: 0, deadline_ms: 0,
+        },
+    }
+}
+
+priv fn preview_outcome(body: str, limits: Limits) -> str {
+    let _ = preview_csv(body, limits) catch { IngestError { status, code, message } => return "$status $code $message" }
+    NO_ERROR
+}
+
+priv fn read_outcome(body: str, limits: Limits) -> str {
+    let fields: Vec<Field> = [Field { name: "a", kind: "string", nullable: true, precision: 0, scale: 0 }]
+    let _ = read_csv(body, fields, limits) catch { IngestError { status, code, message } => return "$status $code $message" }
+    NO_ERROR
+}
+
+priv fn json_outcome(body: str, deadline_ms: u64) -> str fails { IngestError } {
+    let limits = parse_json_limits(std.json.object().finish())?
+    limits.deadline_ms = deadline_ms
+    let _ = prepare_json(body, true, limits) catch { IngestError { status, code, message } => return "$status $code $message" }
+    NO_ERROR
+}
+
+test "csv imports check the clock every 256 rows and at the end" {
+    let expired = "budget deadline_exceeded CSV exceeds the import time budget."
+    let malformed = "invalid csv_malformed CSV is malformed or contains values incompatible with the source schema."
+    let limits = default_csv_limits()
+    assert limits.deadline_ms == 10000
+    let early = "a\n${"x\n".repeat(255)}y,z\n"
+    let late = "a\n${"x\n".repeat(256)}y,z\n"
+    assert preview_outcome("a\nx\n", limits) == NO_ERROR
+    assert read_outcome("a\nx\n", limits) == NO_ERROR
+    assert preview_outcome(late, limits) == malformed
+    assert read_outcome(late, limits) == malformed
+    limits.deadline_ms = 0
+    assert preview_outcome("a\nx\n", limits) == expired
+    assert read_outcome("a\nx\n", limits) == expired
+    assert preview_outcome(early, limits) == malformed
+    assert read_outcome(early, limits) == malformed
+    assert preview_outcome(late, limits) == expired
+    assert read_outcome(late, limits) == expired
+}
+
+test "json imports check the clock while reading and writing" {
+    let expired = "budget deadline_exceeded JSON exceeds the import time budget."
+    let defaults = try parse_json_limits(std.json.object().finish())
+    assert defaults is .Ok(limits) && limits.deadline_ms == 10000
+    let trailing = "invalid json_malformed invalid JSON: trailing data"
+    let short: Option<str> = try json_outcome("[{\"a\":1}]", 0)
+    assert short == .Some(expired.clone())
+    let broken: Option<str> = try json_outcome("[{\"a\":1}] 1", 0)
+    assert broken == .Some(trailing.clone())
+    let long = "[${"{\"a\":1},".repeat(2000)}{\"a\":1}] 1"
+    let stopped: Option<str> = try json_outcome(long, 0)
+    assert stopped == .Some(expired.clone())
+    let finished: Option<str> = try json_outcome(long, 10000)
+    assert finished == .Some(trailing.clone())
+}
+
+priv fn write_after_expiry() -> str fails { IngestError } {
+    let limits = parse_json_limits(std.json.object().finish())?
+    let tracker = new_tracker(9, limits)?
+    let table = read_table("[{\"a\":1}]", mut tracker, true)?
+    let _ = json_response(table, tracker)?
+    tracker.deadline.limit_ms = 0
+    let _ = json_response(table, tracker) catch { IngestError { status, code, message } => return "$status $code $message" }
+    NO_ERROR
+}
+
+test "json output stops when time runs out" {
+    let outcome: Option<str> = try write_after_expiry()
+    assert outcome == .Some("budget deadline_exceeded JSON exceeds the import time budget.")
+}

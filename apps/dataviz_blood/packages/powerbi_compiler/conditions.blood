@@ -1,0 +1,76 @@
+namespace dv.powerbi_compiler
+
+priv struct FilterScopeArgs {
+    scope: str
+    targets: Vec<str>
+    interactive: bool
+    filter_id: str
+}
+
+priv fn cond_json(condition: Cond) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "filter_id", condition.filter_id)
+    put_text(mut out, "name", condition.name)
+    put_text(mut out, "target_field", condition.target_field)
+    put_text(mut out, "operator", condition.operator)
+    put(mut out, "values", list_json(condition.values.clone()))
+    put_text(mut out, "scope", condition.scope)
+    put(mut out, "target_visual_ids", text_list(condition.target_visual_ids))
+    put(mut out, "is_interactive_slicer", bool_json(condition.interactive))
+    finish(move out)
+}
+
+priv fn conditions_json(conditions: Vec<Cond>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for condition in conditions { out.push(cond_json(condition)) }
+    list_json(move out)
+}
+
+priv fn filter_name(node: Node, raw: std.json.Value, tables: Tables) -> std.json.Value fails { Fail } {
+    for key in ["displayName", "name", "filterId"] {
+        let candidate = ci_get(raw, key, tables)?
+        if truthy(candidate) { return candidate }
+    }
+    text_json(if node.name.is_empty() { node.id } else { node.name })
+}
+
+priv fn filter_conditions(node: Node, scope: FilterScopeArgs, tables: Tables, mut state: State) -> Option<Vec<Cond>> fails { Fail } {
+    let raw = if node.raw.is_object() { node.raw.clone() } else { finish(members()) }
+    let name_value = filter_name(node, raw, tables)?
+    let name = py_str(name_value)?
+    if unapplied_filter_card(raw, tables)? { return .Some([]) }
+    let .Some(semantics) = native_filter_semantics(raw, tables, mut state.work)? else {
+        let shown = if name_value.is_str() { repr(tables, name) } else { name }
+        note(mut state, "filter $shown: raw predicate preserved; no exact InteractionIR operator")
+        return .None
+    }
+    let base_id = if scope.filter_id.is_empty() { node.id.clone() } else { scope.filter_id.clone() }
+    if base_id.is_empty() { fail value_error("filter_id must be a non-empty string") }
+    let conditions: Vec<Cond> = []
+    for i in 0..semantics.len() {
+        if semantics[i].clause_target.is_empty() { fail value_error("target_field must be a non-empty string") }
+        for value in semantics[i].values {
+            if !is_scalar(value) { fail value_error("filter condition values must contain scalars, got ${type_name(value)}") }
+        }
+        conditions.push(Cond {
+            filter_id: if semantics.len() > 1 { "$base_id::$i" } else { base_id.clone() },
+            name: name.clone(),
+            target_field: semantics[i].clause_target.clone(),
+            operator: semantics[i].operator.clone(),
+            values: semantics[i].values.clone(),
+            scope: scope.scope.clone(),
+            target_visual_ids: scope.targets.clone(),
+            interactive: scope.interactive,
+        })
+    }
+    .Some(conditions)
+}
+
+priv fn record_raw(node: Node, node_index: u64, page_id: str, visual_id: Option<str>, mut state: State) {
+    if !node.raw.is_object() { return }
+    let entry = members()
+    put_text(mut entry, "page_id", page_id)
+    if visual_id is .Some(id) { put_text(mut entry, "visual_id", id) }
+    put(mut entry, "raw_node", count_json(node_index))
+    state.preserved.push(finish(move entry))
+}

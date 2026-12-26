@@ -1,0 +1,156 @@
+namespace dv.dataviz_tools
+
+priv const LOCAL_SIGNATURE: u32 = 0x04034b50
+priv const LOCAL_BYTES: u64 = 30
+priv const SIZE_IN_EXTRA: u64 = 0xffffffff
+priv const EXTRA_ZIP64: u16 = 0x0001
+priv const EXTRA_NTFS: u16 = 0x000a
+priv const EXTRA_TIMESTAMP: u16 = 0x5455
+priv const EXTRA_UNICODE_COMMENT: u16 = 0x6375
+priv const EXTRA_UNICODE_PATH: u16 = 0x7075
+priv const EXTRA_AES: u16 = 0x9901
+priv const EXTRA_ALIGNMENT: u16 = 0xa11e
+priv const EXTRA_ANDROID_ALIGNMENT: u16 = 0xd935
+
+pub struct ZipEntry {
+    pub raw_name: Vec<u8>
+    pub encrypted: bool
+    pub method: u16
+    pub crc: u32
+    pub compressed: u64
+    pub size: u64
+    pub header_start: u64
+    pub external: u32
+}
+
+priv struct CentralHeader {
+    entry: ZipEntry
+    next: u64
+}
+
+pub fn ZipEntry.name(entry: ZipEntry) -> str {
+    std.bytes.to_str(entry.raw_name.view_of()) catch { std.Malformed { .. } => cp437_text(entry.raw_name.view_of()) }
+}
+
+pub fn ZipEntry.is_dir(entry: ZipEntry) -> bool {
+    let count = entry.raw_name.len()
+    count > 0 && (entry.raw_name[count - 1] == '/' || entry.raw_name[count - 1] == '\\')
+}
+
+priv fn is_known_extra(id: u16) -> bool {
+    id == EXTRA_ZIP64 || id == EXTRA_NTFS || id == EXTRA_TIMESTAMP || id == EXTRA_UNICODE_COMMENT || id == EXTRA_UNICODE_PATH
+        || id == EXTRA_AES || id == EXTRA_ALIGNMENT || id == EXTRA_ANDROID_ALIGNMENT
+}
+
+priv fn short_read() -> ZipError { ZipError { text: "i/o error: failed to fill whole buffer" } }
+
+priv fn wide_field(extra: [u8], at: u64, len: u64, mut used: u64, mut value: u64) fails { ZipError } {
+    if value != SIZE_IN_EXTRA { return }
+    if used + 8 > len { fail invalid_zip("ZIP64 extra field truncated") }
+    if extra.len - at < used + 8 { fail invalid_zip("ZIP64 extra field truncated") }
+    value = std.bytes.load_u64_le(extra, at + used)
+    used += 8
+}
+
+priv fn apply_unicode_path(content: [u8], original_crc: u32, mut entry: ZipEntry) {
+    if std.bytes.load_u32_le(content, 1) != original_crc { return }
+    let name = content[5..]
+    let decoded: Option<str> = try std.bytes.to_str(name)
+    if decoded.is_some() { entry.raw_name = name.to_vec() }
+}
+
+priv fn check_extra(id: u16, len: u64, left: u64) fails { ZipError } {
+    if id == EXTRA_TIMESTAMP && len == 0 { fail invalid_zip("Extended timestamp field is empty") }
+    if (id == EXTRA_UNICODE_COMMENT || id == EXTRA_UNICODE_PATH) && len < 5 {
+        if left < 5 { fail short_read() }
+        fail invalid_zip("Unicode extra field is too small")
+    }
+    if (id == EXTRA_ALIGNMENT || id == EXTRA_ANDROID_ALIGNMENT) && len < 2 { fail invalid_zip("Alignment extra field too short") }
+    if left < len {
+        if is_known_extra(id) && id != EXTRA_AES { fail short_read() }
+        fail invalid_zip("Extra field content truncated")
+    }
+}
+
+priv fn apply_extras(extra: [u8], mut entry: ZipEntry) fails { ZipError } {
+    let original_crc = std.hash.crc32(entry.raw_name.view_of())
+    let declared = (entry.size, entry.compressed, entry.header_start)
+    let at: u64 = 0
+    while extra.len - at >= 2 {
+        let id = std.bytes.load_u16_le(extra, at)
+        if extra.len - at < 4 {
+            if !is_known_extra(id) { return }
+            fail invalid_zip("Extra field 0x${std.text.upper(std.text.fmt_hex_u64(id.to_u64(), 4))} header truncated")
+        }
+        let len = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        at += 4
+        if id == EXTRA_ZIP64 {
+            let used: u64 = 0
+            let (size, compressed, start) = declared
+            let any = size == SIZE_IN_EXTRA || compressed == SIZE_IN_EXTRA
+            let moved = start == SIZE_IN_EXTRA
+            wide_field(extra, at, len, mut used, mut size)?
+            wide_field(extra, at, len, mut used, mut compressed)?
+            wide_field(extra, at, len, mut used, mut start)?
+            if any {
+                entry.size = size
+                entry.compressed = compressed
+            }
+            if moved { entry.header_start = start }
+            at = std.num.min(at + len, extra.len)
+            continue
+        }
+        check_extra(id, len, extra.len - at)?
+        if id == EXTRA_UNICODE_PATH { apply_unicode_path(extra[at..at + len], original_crc, mut entry) }
+        at += len
+    }
+}
+
+priv fn central_header(data: [u8], at: u64) -> CentralHeader fails { ZipError } {
+    if at > data.len || data.len - at < CENTRAL_BYTES { fail short_block("ZipCentralEntryBlock") }
+    if !has_signature(data, at, CENTRAL_SIGNATURE) { fail invalid_zip("Invalid Central Directory header") }
+    let name_start = at + CENTRAL_BYTES
+    let extra_start = name_start + std.bytes.load_u16_le(data, at + 28).to_u64()
+    let comment_start = extra_start + std.bytes.load_u16_le(data, at + 30).to_u64()
+    let next = comment_start + std.bytes.load_u16_le(data, at + 32).to_u64()
+    if next > data.len { fail invalid_zip("Variable-length field extends beyond file boundary") }
+    let entry = ZipEntry {
+        raw_name: data[name_start..extra_start].to_vec(), encrypted: std.bytes.load_u16_le(data, at + 8) & 1 == 1,
+        method: std.bytes.load_u16_le(data, at + 10), crc: std.bytes.load_u32_le(data, at + 16),
+        compressed: std.bytes.load_u32_le(data, at + 20).to_u64(), size: std.bytes.load_u32_le(data, at + 24).to_u64(),
+        header_start: std.bytes.load_u32_le(data, at + 42).to_u64(), external: std.bytes.load_u32_le(data, at + 38),
+    }
+    apply_extras(data[extra_start..comment_start], mut entry)?
+    if entry.header_start > std.u64.MAX - at { fail invalid_zip("Archive header is too large") }
+    CentralHeader { entry, next }
+}
+
+pub fn ZipEntry.data_start(entry: ZipEntry, data: [u8]) -> u64 fails { ZipError } {
+    let at = entry.header_start
+    if at > data.len || data.len - at < LOCAL_BYTES { fail short_block("ZipLocalEntryBlock") }
+    if !has_signature(data, at, LOCAL_SIGNATURE) { fail invalid_zip("Invalid local file header") }
+    let start = at + LOCAL_BYTES + std.bytes.load_u16_le(data, at + 26).to_u64() + std.bytes.load_u16_le(data, at + 28).to_u64()
+    if entry.compressed > std.u64.MAX - start { fail invalid_zip("File data end offset overflows u64") }
+    start
+}
+
+priv fn read_problem(text: str) -> ZipError { ZipError { text: text.clone() } }
+
+pub fn ZipEntry.read(entry: ZipEntry, data: [u8]) -> Vec<u8> fails { ZipError } {
+    let start = std.num.min(entry.data_start(data)?, data.len)
+    if entry.method != 0 && entry.method != 8 { fail read_problem("compression method not supported: ${entry.method}") }
+    let raw = data[start..start + std.num.min(entry.compressed, data.len - start)]
+    let out: Vec<u8> = []
+    if entry.method == 0 {
+        if raw.len > entry.size { fail read_problem("File is larger than its declared uncompressed size") }
+        out = raw.to_vec()
+    } else {
+        let options = std.compress.deflate.Options { max_out: std.u64.saturating_add(entry.size, 1), max_blocks: std.u64.MAX }
+        let _ = std.compress.deflate.inflate_prefix_into(raw, options, std.compress.deflate.WINDOW, mut out) catch {
+            _ => fail read_problem("corrupt deflate stream")
+        }
+    }
+    if out.len() > entry.size { fail read_problem("File is larger than its declared uncompressed size") }
+    if std.hash.crc32(out.view_of()) != entry.crc { fail read_problem("Invalid checksum") }
+    out
+}

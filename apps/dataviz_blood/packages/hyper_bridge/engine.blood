@@ -1,0 +1,165 @@
+namespace dv.hyper_bridge
+
+priv const ABI_VERSION: u32 = 1
+
+priv fn taken(buffer: u64) -> Vec<u8> needs { Sys } fails { dv.service_hydration.HyperFault } {
+    defer Sys.buffer_free(buffer)
+    let size = Sys.buffer_size(buffer)
+    let out = Vec.filled<u8>(size, 0)
+    if size > 0 && Sys.buffer_read(buffer, 0, mut out) != size { fail malformed() }
+    out
+}
+
+priv fn received(status: i32, buffer: u64) -> Reply needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let bytes = taken(buffer)?
+    if status == 1 { fail fault(std.text.from_utf8_lossy(bytes)) }
+    if status != 0 { fail malformed() }
+    reply_of(move bytes)
+}
+
+priv fn handle_in(status: i32, buffer: u64) -> u64 needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let reply = received(status, buffer)?
+    let handle = read_word(mut reply)?
+    finish(reply)?
+    handle
+}
+
+priv fn names_in(status: i32, buffer: u64) -> Vec<str> needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let reply = received(status, buffer)?
+    let names = read_texts(mut reply)?
+    finish(reply)?
+    names
+}
+
+priv fn done(status: i32, buffer: u64) needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let reply = received(status, buffer)?
+    finish(reply)?
+}
+
+priv fn next_table(cursor: u64, shapes: Vec<dv.service_hydration.ColumnData>) -> Option<dv.service_hydration.TypedTable> needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let buffer: u64 = 0
+    let status = Sys.next(cursor, mut buffer)
+    let reply = received(status, buffer)?
+    read_batch(mut reply, shapes)?
+}
+
+priv fn read_query(mut reply: Reply, cursor: u64) -> dv.service_hydration.HyperBatches needs { Sys } fails { dv.service_hydration.HyperFault } {
+    let count = read_size(mut reply)?
+    let shape = read_shape(mut reply)?
+    finish(reply)?
+    let batches: Vec<dv.service_hydration.TypedTable> = []
+    while next_table(cursor, shape.shapes)? is .Some(batch) { batches.push(batch) }
+    if batches.len() != count { fail malformed() }
+    dv.service_hydration.HyperBatches { nullable: shape.nullable.clone(), shapes: shape.shapes.clone(), batches }
+}
+
+priv fn read_spill(mut reply: Reply, handle: u64) -> dv.service_hydration.HyperSpill fails { dv.service_hydration.HyperFault } {
+    let rows = read_word(mut reply)?
+    let shape = read_shape(mut reply)?
+    finish(reply)?
+    dv.service_hydration.HyperSpill { handle, nullable: shape.nullable.clone(), shapes: shape.shapes.clone(), rows }
+}
+
+priv struct OpenSpills {
+    shapes: std.BTreeMap<u64, Vec<dv.service_hydration.ColumnData>>
+}
+
+pub layer HyperEngine.Live: dv.service_hydration.HyperEngine needs { Sys } {
+    let spills: std.sync.Mutex<OpenSpills> = std.sync.Mutex.new(OpenSpills { shapes: std.BTreeMap.new<u64, Vec<dv.service_hydration.ColumnData>>() })
+
+    fn start(hyperd_path: str, parameters: Vec<(str, str)>) -> u64 fails { dv.service_hydration.HyperFault } {
+        let found = Sys.abi_version()
+        if found != ABI_VERSION { fail fault("configuration error: the Hyper bridge has version $found, expected $ABI_VERSION") }
+        let buffer: u64 = 0
+        let status = Sys.start(hyperd_path, packed(parameters), mut buffer)
+        handle_in(status, buffer)?
+    }
+
+    fn stop(process: u64, timeout_seconds: u64) fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.stop(process, timeout_seconds, mut buffer)
+        done(status, buffer)?
+    }
+
+    fn connect(process: u64, path: str) -> u64 fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.connect(process, path, mut buffer)
+        handle_in(status, buffer)?
+    }
+
+    fn disconnect(connection: u64) { Sys.disconnect(connection) }
+
+    fn schema_names(connection: u64) -> Vec<str> fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.schema_names(connection, mut buffer)
+        names_in(status, buffer)?
+    }
+
+    fn table_names(connection: u64, schema: str) -> Vec<str> fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.table_names(connection, schema, mut buffer)
+        names_in(status, buffer)?
+    }
+
+    fn columns(connection: u64, table: dv.service_hydration.HyperTable) -> Vec<dv.service_hydration.HyperColumn> fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.columns(connection, table.schema, table.name, mut buffer)
+        let reply = received(status, buffer)?
+        let found = read_columns(mut reply)?
+        finish(reply)?
+        found
+    }
+
+    fn count(connection: u64, sql: str) -> Option<i64> fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.count(connection, sql, mut buffer)
+        let reply = received(status, buffer)?
+        let is_known = read_flag(mut reply)?
+        let total = read_signed(mut reply)?
+        finish(reply)?
+        if is_known { .Some(total) } else { .None }
+    }
+
+    fn query(connection: u64, sql: str) -> dv.service_hydration.HyperBatches fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.query(connection, sql, mut buffer)
+        let reply = received(status, buffer)?
+        let cursor = read_word(mut reply)?
+        defer Sys.close(cursor)
+        read_query(mut reply, cursor)?
+    }
+
+    fn execute(connection: u64, sql: str) fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.execute(connection, sql, mut buffer)
+        done(status, buffer)?
+    }
+
+    fn open_spill(path: str, batch_rows: u64) -> dv.service_hydration.HyperSpill fails { dv.service_hydration.HyperFault } {
+        let buffer: u64 = 0
+        let status = Sys.open_spill(path, batch_rows, mut buffer)
+        let reply = received(status, buffer)?
+        let handle = read_word(mut reply)?
+        let spill = read_spill(mut reply, handle) catch {
+            problem => {
+                Sys.close(handle)
+                fail problem
+            }
+        }
+        spills.with { mut open => open.shapes.insert(handle, spill.shapes.clone()) }
+        spill
+    }
+
+    fn next_spill(handle: u64) -> Option<dv.service_hydration.TypedTable> fails { dv.service_hydration.HyperFault } {
+        let known = spills.with { mut open => open.shapes.get_cloned(handle) }
+        let .Some(shapes) = known else { fail fault("invalid operation: the Hyper result is not open") }
+        next_table(handle, shapes)?
+    }
+
+    fn close_spill(handle: u64) {
+        spills.with { mut open => {
+            let _ = open.shapes.remove(handle)
+        } }
+        Sys.close(handle)
+    }
+}

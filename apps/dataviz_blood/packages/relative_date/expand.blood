@@ -1,0 +1,117 @@
+namespace dv.relative_date
+
+@derive(Copy, Eq)
+pub enum Rejection {
+    ModelRequired
+    UnknownField
+    AnchorType
+    TooMany
+    Invalid
+    OutOfRange
+    Clauses
+}
+
+@derive(Eq)
+pub struct Field {
+    pub entity: str
+    pub name: str
+    pub data_type: str
+    pub physical: bool
+}
+
+@derive(Eq)
+pub struct Model {
+    pub fields: Vec<Field>
+}
+
+@derive(Eq)
+pub struct Target {
+    pub entity: str
+    pub name: str
+}
+
+@derive(Eq)
+pub struct Pending {
+    pub target: Option<Target>
+    pub direction: str
+    pub count: i64
+    pub unit: str
+    pub include_today: bool
+}
+
+@derive(Eq)
+pub struct Query {
+    pub source: str
+    pub clauses: [u64; 5]
+    pub pending: Vec<Pending>
+}
+
+pub fn Rejection.code(rejection: Rejection) -> str {
+    match rejection {
+        .ModelRequired => "model_required",
+        .UnknownField => "unknown_field",
+        .AnchorType => "anchor_type",
+        .TooMany => "too_many",
+        .Invalid => "invalid_values",
+        .OutOfRange => "out_of_range",
+        .Clauses => "clauses",
+    }
+}
+
+priv fn accepted(model: Model, source: str, target: Target) -> bool {
+    let owner: view str = if target.entity.is_empty() { source } else { target.entity }
+    for field in model.fields {
+        if field.entity == owner && field.name == target.name && field.physical
+            && (field.data_type == "date" || field.data_type == "datetime") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_all(queries: Vec<Query>) -> Vec<Vec<RelativeDate>> fails { Rejection } {
+    let parsed: Vec<Vec<RelativeDate>> = []
+    for query in queries {
+        let specs: Vec<RelativeDate> = []
+        for pending in query.pending {
+            specs.push(parse(pending.direction, pending.count, pending.unit, pending.include_today) catch {
+                Failure { .. } => fail Rejection.Invalid,
+            })
+        }
+        parsed.push(move specs)
+    }
+    parsed
+}
+
+pub fn expand(model: Option<Model>, anchor: Option<std.time.Date>, queries: Vec<Query>) -> Vec<Vec<Window>> fails { Rejection } {
+    let total: u64 = 0
+    for query in queries { total = total.saturating_add(query.pending.len()) }
+    let windows: Vec<Vec<Window>> = []
+    if total == 0 {
+        for query in queries { windows.push([]) }
+        return windows
+    }
+    let .Some(known) = model else { fail Rejection.ModelRequired }
+    for query in queries {
+        for pending in query.pending {
+            let .Some(target) = pending.target else { fail Rejection.UnknownField }
+            if !accepted(known, query.source, target) { fail Rejection.UnknownField }
+        }
+    }
+    let .Some(day) = anchor else { fail Rejection.AnchorType }
+    if total > MAX_BATCH { fail Rejection.TooMany }
+    let specs = parse_all(queries)?
+    for query_specs in specs {
+        let resolved: Vec<Window> = []
+        for spec in query_specs {
+            resolved.push(resolve(spec, day) catch { Failure { .. } => fail Rejection.OutOfRange })
+        }
+        windows.push(move resolved)
+    }
+    for query in queries {
+        let clauses = query.pending.len()
+        for count in query.clauses { clauses = clauses.saturating_add(count) }
+        if !query.pending.is_empty() && clauses > MAX_CLAUSES { fail Rejection.Clauses }
+    }
+    windows
+}

@@ -1,0 +1,155 @@
+namespace dv.relative_date
+
+priv fn day(text: str) -> std.time.Date fails { std.Malformed } { std.time.parse_date(text)? }
+
+priv fn shown(window: Window) -> str { "${std.time.format_date(window.start)} ${std.time.format_date(window.end)}" }
+
+priv fn outcome(anchor: str, direction: str, count: i64, unit: str, today: bool) -> str fails { std.Malformed } {
+    let date = day(anchor)?
+    try { shown(resolve(parse(direction, count, unit, today)?, date)?) } catch { Failure { reason } => reason.clone() }
+}
+
+test "rolling and calendar windows" {
+    for row in [
+        "2024-07-20 last 2 month true 2024-05-21 2024-07-21",
+        "2024-07-20 last 2 calendar_month false 2024-05-01 2024-07-01",
+        "2024-07-20 next 2 month false 2024-07-21 2024-09-21",
+        "2024-07-20 next 1 week true 2024-07-20 2024-07-27",
+        "2024-07-20 this 1 calendar_week true 2024-07-14 2024-07-21",
+        "2024-07-21 this 1 calendar_week true 2024-07-21 2024-07-28",
+        "2024-07-20 this 1 calendar_year true 2024-01-01 2025-01-01",
+        "2024-07-20 this 1 day true 2024-07-20 2024-07-21",
+        "2024-03-01 last 2 day true 2024-02-29 2024-03-02",
+        "2024-03-01 last 2 day false 2024-02-28 2024-03-01",
+        "2024-03-01 last 1 calendar_month false 2024-02-01 2024-03-01",
+        "2024-03-01 next 1 calendar_month false 2024-04-01 2024-05-01",
+        "2024-02-29 last 1 year false 2023-02-28 2024-02-29",
+        "2024-03-31 next 1 month true 2024-03-31 2024-04-30",
+    ] {
+        let parts = row.split(" ")
+        let count = std.num.parse_i64(parts[2])?
+        assert outcome(parts[0], parts[1], count, parts[3], parts[4] == "true")? == "${parts[5]} ${parts[6]}"
+    }
+}
+
+test "invalid tuples and overflow" {
+    assert outcome("2024-07-20", "this", 2, "day", true)? == INVALID
+    assert outcome("2024-07-20", "this", 1, "month", true)? == INVALID
+    assert outcome("2024-07-20", "this", 1, "calendar_month", false)? == INVALID
+    assert outcome("2024-07-20", "last", 1, "calendar_week", true)? == INVALID
+    assert outcome("2024-07-20", "last", 0, "day", true)? == INVALID
+    assert outcome("2024-07-20", "last", std.i64.MIN, "day", true)? == INVALID
+    assert outcome("2024-07-20", "next", 1001, "day", false)? == INVALID
+    assert outcome("2024-07-20", "previous", 1, "day", true)? == INVALID
+    assert outcome("2024-07-20", "last", 1, "quarter", true)? == INVALID
+    assert outcome("9999-12-31", "last", 1, "day", true)? == OUT_OF_RANGE
+    assert outcome("9999-06-01", "this", 1, "calendar_year", true)? == OUT_OF_RANGE
+    assert outcome("0001-01-03", "last", 1, "week", false)? == OUT_OF_RANGE
+    assert outcome("9000-01-01", "next", 1000, "year", false)? == OUT_OF_RANGE
+}
+
+test "anchors outside the supported years are rejected" {
+    let spec = parse("last", 1, "day", false)?
+    for year in [0i32, 10000i32] {
+        let anchor = std.time.Date { year, month: std.time.Month(6), day: std.time.Day(1) }
+        assert (try resolve(spec, anchor)).is_err()
+    }
+}
+
+priv fn field(entity: str, name: str, data_type: str, physical: bool) -> Field {
+    Field { entity: entity.clone(), name: name.clone(), data_type: data_type.clone(), physical }
+}
+
+priv fn calendar() -> Option<Model> {
+    .Some(Model { fields: [
+        field("Calendar", "Day", "date", true),
+        field("Calendar", "Stamp", "datetime", true),
+        field("Sales", "Day", "string", true),
+        field("Sales", "Made", "date", false),
+    ] })
+}
+
+priv fn pending(entity: str, direction: str, count: i64, unit: str, include_today: bool) -> Pending {
+    Pending {
+        target: .Some(Target { entity: entity.clone(), name: "Day" }),
+        direction: direction.clone(),
+        count,
+        unit: unit.clone(),
+        include_today,
+    }
+}
+
+priv fn query(source: str, clauses: [u64; 5], move items: Vec<Pending>) -> Query {
+    Query { source: source.clone(), clauses, pending: items }
+}
+
+priv fn repeated(item: Pending, count: u64) -> Vec<Pending> {
+    let out: Vec<Pending> = []
+    for i in 0..count { out.push(item.clone()) }
+    out
+}
+
+priv fn expanded(model: Option<Model>, anchor: Option<std.time.Date>, queries: Vec<Query>) -> str {
+    try {
+        let out: Vec<str> = []
+        for windows in expand(model, anchor, queries)? {
+            out.push(std.text.join([shown(window) for window in windows], ","))
+        }
+        std.text.join(out, "|")
+    } catch { rejection => rejection.code() }
+}
+
+test "expansion resolves every pending window in order" {
+    let queries: Vec<Query> = [
+        query("Calendar", [2, 3, 1, 1, 2], [
+            pending("", "last", 2, "day", true),
+            pending("Calendar", "next", 1, "month", true),
+        ]),
+        query("Sales", [1, 0, 0, 0, 0], []),
+        query("Sales", [0, 1, 0, 0, 1], [pending("Calendar", "last", 1, "calendar_month", false)]),
+    ]
+    let anchor: Option<std.time.Date> = .Some(day("2024-03-01")?)
+    assert expanded(calendar(), anchor, queries)
+        == "2024-02-29 2024-03-02,2024-03-01 2024-04-01||2024-02-01 2024-03-01"
+}
+
+test "expansion rejects targets before resolving windows" {
+    let anchor: Option<std.time.Date> = .Some(day("2024-03-01")?)
+    let ok = pending("Calendar", "last", 1, "day", true)
+    let bad = pending("Calendar", "this", 2, "day", true)
+    assert expanded(.None, .None, [query("Calendar", [0; 5], [])]) == ""
+    assert expanded(.None, .None, [query("Calendar", [0; 5], [ok])]) == "model_required"
+    let targets: Vec<Option<Target>> = [
+        .None,
+        .Some(Target { entity: "Sales", name: "Made" }),
+        .Some(Target { entity: "", name: "Day" }),
+        .Some(Target { entity: "Nope", name: "Day" }),
+        .Some(Target { entity: "Sales", name: "Day" }),
+    ]
+    for target in targets {
+        let broken = bad.clone()
+        broken.target = target.clone()
+        assert expanded(calendar(), .None, [query("Sales", [0; 5], [broken])]) == "unknown_field"
+    }
+    let unqualified = pending("", "last", 1, "day", true)
+    assert expanded(calendar(), anchor, [query("Calendar", [0; 5], [unqualified])]) == "2024-03-01 2024-03-02"
+    let many = query("Calendar", [0; 5], repeated(bad, MAX_BATCH + 1))
+    assert expanded(calendar(), .None, [many.clone()]) == "anchor_type"
+    assert expanded(calendar(), anchor, [many]) == "too_many"
+}
+
+test "expansion keeps the range and clause limits" {
+    let anchor: Option<std.time.Date> = .Some(day("9000-01-01")?)
+    let ok = pending("Calendar", "last", 1, "day", true)
+    let bad = pending("Calendar", "this", 2, "day", true)
+    let far = pending("Calendar", "next", 1000, "year", false)
+    let full = expand(calendar(), anchor, [query("Calendar", [0; 5], repeated(ok, MAX_BATCH))])?
+    assert full.len() == 1 && full[0].len() == MAX_BATCH
+    assert expanded(calendar(), anchor, [query("Calendar", [0; 5], [far.clone(), bad])]) == "invalid_values"
+    assert expanded(calendar(), anchor, [query("Calendar", [std.u64.MAX; 5], [far])]) == "out_of_range"
+    let fitting = query("Calendar", [MAX_CLAUSES - 1, 0, 0, 0, 0], [ok.clone()])
+    let untouched = query("Calendar", [std.u64.MAX; 5], [])
+    assert expanded(calendar(), anchor, [fitting, untouched]) == "9000-01-01 9000-01-02|"
+    assert expanded(calendar(), anchor, [query("Calendar", [MAX_CLAUSES, 0, 0, 0, 0], [ok.clone()])]) == "clauses"
+    assert expanded(calendar(), anchor, [query("Calendar", [0, 0, 2048, 2048, 1], [ok])]) == "clauses"
+}

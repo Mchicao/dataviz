@@ -1,0 +1,64 @@
+namespace dv.render_plan
+
+pub const NO_SINGLE_ENTITY: str = "visual query requires exactly one unambiguous entity; cross-source joins are not inferred"
+priv const MAX_FACTS: u64 = 8
+
+priv fn looks_up(lookups: std.json.Value, fact: str, entity: str) -> bool {
+    for entry in array(lookups, fact) {
+        if entry.as_str() is .Some(name) && name == entity { return true }
+    }
+    false
+}
+
+pub fn query_facts(read: std.BTreeMap<str, ()>, groups: std.BTreeMap<str, ()>, lookups: std.json.Value) -> Vec<str> fails { Failure } {
+    let facts: Vec<str> = []
+    for entity in read.keys_cloned() {
+        let covered = groups.contains(entity)
+        for other in read.keys_cloned() { covered = covered || looks_up(lookups, other, entity) }
+        if !covered { facts.push(entity.clone()) }
+    }
+    if facts.len() < 2 { fail failure(NO_SINGLE_ENTITY) }
+    if facts.len() > MAX_FACTS { fail failure("visual query reads more than $MAX_FACTS fact tables") }
+    for group in groups.keys_cloned() {
+        for fact in facts {
+            if fact != group && !looks_up(lookups, fact, group) {
+                fail failure("grouping by a field of '$group' needs one active many-to-one path from '$fact'")
+            }
+        }
+    }
+    facts
+}
+
+pub fn query_sources(query: std.json.Value) -> Vec<str> {
+    if query.get_view("facts") is .Some(listed) && listed.is_array() {
+        return [(entry.as_str() ?? "").clone() for entry in array(query, "facts")]
+    }
+    [text(query, "from_datasource").to_owned()]
+}
+
+pub fn filters_sources(reach: std.BTreeMap<str, std.BTreeMap<str, ()>>, from: Vec<str>, to: Vec<str>) -> bool {
+    for target in to {
+        for source in from {
+            if source == target { return true }
+            match reach.get_view(target) {
+                .Some(tables) => if tables.contains(source) { return true },
+                .None => return true,
+            }
+        }
+    }
+    false
+}
+
+priv fn name_set(names: Vec<str>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for name in names { out.insert(name.clone(), ()) }
+    out
+}
+
+test "facts are the read tables that no other read table looks up" {
+    let lookups = std.json.decode_value_bytes(std.bytes.of_str("{\"A\":[\"D\"],\"B\":[\"D\",\"E\"]}"), 8)?
+    assert query_facts(name_set(["A", "B", "D"]), name_set(["D"]), lookups)? == ["A", "B"]
+    assert (try query_facts(name_set(["A", "D"]), name_set([]), lookups)) is .Err(alone) && alone.message == NO_SINGLE_ENTITY
+    assert (try query_facts(name_set(["A", "B"]), name_set(["E"]), lookups)) is .Err(missing)
+        && missing.message == "grouping by a field of 'E' needs one active many-to-one path from 'A'"
+}

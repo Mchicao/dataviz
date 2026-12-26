@@ -1,0 +1,99 @@
+namespace dv.store_authoring_check
+
+priv fn materialize(seed: Seed, content: dv.store_authoring.Materialization) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.materialize_version(leasing(), seed.tenant, seed.version, content)?
+}
+
+priv fn canonical_versions_are_never_overwritten() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    refused(try materialize(seed, materialization(canonical("v1")?)?), 409, "cannot be overwritten by materialization")?
+    refused(try dv.store_platform.enqueue_job(job(seed, "import", seed.version)?), 409, "already populated or authored")?
+    refused(try materialize(seed, dv.store_authoring.Materialization {}), 400, "render_plan materialization is required")?
+    let plan = dv.store_authoring.Materialization { render_plan: json("{\"visuals\":[],\"kept\":1}")? }
+    materialize(seed, plan)?
+    let row = dv.store_authoring.runtime_row(seed.tenant, seed.version)?
+    expect(shown(row.render_plan ?? std.json.Value.Null, "kept") == "1", "the runtime columns of a canonical version may be refreshed")?
+    expect(row.version.checksum == seed.checksum, "refreshing keeps the canonical content")?
+    refused(try dv.store_authoring.materialize_version(leasing(), seed.tenant, "missing", plan), 404, "Version")?
+}
+
+priv fn completion(seed: Seed, job_id: str, lease_token: str, version: str) -> dv.store_authoring.VersionJobCompletion fails { dv.service_core.ServiceError } {
+    dv.store_authoring.VersionJobCompletion {
+        job_id: job_id.clone(),
+        lease_token: lease_token.clone(),
+        project_id: seed.project.clone(),
+        version_id: version.clone(),
+        result: json("{\"status\":\"ok\"}")?,
+        materialization: materialization(canonical("imported")?)?,
+        sources: [],
+    }
+}
+
+priv fn complete(seed: Seed, finished: dv.store_authoring.VersionJobCompletion) -> bool needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.complete_version_job(leasing(), seed.tenant, finished)?
+}
+
+priv fn claim(seed: Seed) -> dv.store_platform.Claim needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.claim_job(seed.tenant, 60)? ?? fail dv.service_core.ServiceError.internal("failed: no job to claim")
+}
+
+priv fn finish_import(seed: Seed) -> bool needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let claimed = claim(seed)?
+    complete(seed, completion(seed, claimed.job.id, claimed.lease_token, seed.version)?)?
+}
+
+priv fn an_untouched_project_accepts_one_import() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let first = job(seed, "first", seed.version)?
+    expect(dv.store_platform.enqueue_job(first)?.created, "an untouched project accepts an import")?
+    expect(finish_import(seed)?, "the import completes")?
+    let replayed = dv.store_platform.enqueue_job(first)?
+    expect(!replayed.created, "a repeated import is not queued again")?
+    let state = dv.store_authoring.get_authoring_state(seed.tenant, seed.project)?
+    expect(state.head.metadata.version_number == 2, "the import is the next version")?
+    expect(state.head.metadata.parent_version_id == .Some(seed.version.clone()), "the import follows the start")?
+    expect(state.head.metadata.message == .Some("Imported from demo.twbx"), "the import names its file")?
+    let imported = dv.store.get_version(seed.tenant, replayed.job.version_id)?
+    expect(imported.version_number == 2 && imported.checksum == canonical("imported")?.checksum, "the import keeps its canonical checksum")?
+    expect(dv.store.get_version(seed.tenant, seed.version)?.checksum == seed.checksum, "the start is unchanged")?
+    for version in [seed.version.clone(), replayed.job.version_id.clone()] {
+        refused(try dv.store_platform.enqueue_job(job(seed, "again", version)?), 409, "already populated or authored")?
+    }
+}
+
+priv fn an_import_never_replaces_an_edited_project() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    expect(dv.store_platform.enqueue_job(job(seed, "first", seed.version)?)?.created, "the import is queued")?
+    expect(apply(seed, request(seed, "edit", [region_parameter()?]))?.version_number == 2, "the project is edited meanwhile")?
+    refused(try finish_import(seed), 409, "cannot be overwritten")?
+    refused(try dv.store_platform.enqueue_job(job(seed, "again", seed.version)?), 409, "already populated or authored")?
+    expect(dv.store.get_version(seed.tenant, seed.version)?.checksum == seed.checksum, "the start is unchanged")?
+}
+
+priv fn job_leases_fence_completion() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let target = "${seed.project}-import"
+    dv.store.create_version(
+        seed.tenant,
+        dv.service_core.Version {
+            id: target.clone(), project_id: seed.project.clone(), version_number: 2, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        },
+        .None,
+        .None,
+    )?
+    let queued = dv.store_platform.enqueue_job(job(seed, "import", target)?)?
+    let claimed = claim(seed)?
+    expect(claimed.job.id == queued.job.id, "the queued job is claimed")?
+    let finished = completion(seed, claimed.job.id, "forged", target)?
+    expect(!complete(seed, finished)?, "a forged lease completes nothing")?
+    expect(dv.store.get_version(seed.tenant, target)?.checksum == std.text.repeat("0", 64), "a forged lease writes nothing")?
+    finished.lease_token = claimed.lease_token.clone()
+    let partial = finished.clone()
+    partial.materialization.interaction_ir = .None
+    refused(try complete(seed, partial), 400, "requires all three IRs together")?
+    expect(complete(seed, finished)?, "the lease holder completes the job")?
+    expect(dv.store.get_version(seed.tenant, target)?.checksum == canonical("imported")?.checksum, "the import is stored")?
+    expect(!complete(seed, finished)?, "a completed job is not completed again")?
+    expect(dv.store_platform.get_job(seed.tenant, claimed.job.id)?.status == .Completed, "the job is completed")?
+}

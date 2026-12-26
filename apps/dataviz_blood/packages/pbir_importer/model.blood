@@ -1,0 +1,339 @@
+namespace dv.pbir_importer
+
+priv const PARAMETER_ANNOTATION: str = "BI_Bridge_NeutralParameter"
+priv const PARAMETER_MEASURE_ANNOTATION: str = "BI_Bridge_ParameterMeasure"
+
+priv fn data_type(token: str) -> str {
+    match dv.pycompat.lower(dv.pycompat.strip(token)) {
+        "double" | "decimal" => "decimal",
+        "int64" | "int32" => "integer",
+        "datetime" => "datetime",
+        "string" => "string",
+        "boolean" => "boolean",
+        "date" => "date",
+        "time" => "time",
+        "binary" => "binary",
+        "variant" => "variant",
+        _ => "unknown",
+    }
+}
+
+priv fn flag(b: Block, key: str) -> bool { dv.pycompat.lower(prop(b, key)) == "true" || child(b, key).is_some() }
+
+priv fn variation(b: Block) -> std.json.Value {
+    let relationships: Vec<str> = []
+    for c in b.children { if c.keyword == "relationship:" { relationships.push(c.name.clone()) } }
+    let relationship: Option<str> = if relationships.len() == 1 { .Some(relationships[0].clone()) } else { .None }
+    obj([("name", .Str(b.name.clone())), ("relationship", text_or(relationship)), ("default_hierarchy", text_or(given(b, "defaultHierarchy")))])
+}
+
+priv fn column(table: str, b: Block, index: str) -> std.json.Value fails { Error } {
+    let attrs: Vec<(str, std.json.Value)> = [
+        ("data_type_hint", .Str(data_type(prop(b, "dataType")))), ("tmdl_data_type", .Str(prop(b, "dataType"))),
+        ("summarize_by", .Str(prop(b, "summarizeBy"))), ("source_column", .Str(given(b, "sourceColumn") ?? b.name.clone())),
+    ]
+    if flag(b, "isHidden") { attrs.push(("is_hidden", flag_json(true))) }
+    if flag(b, "isKey") { attrs.push(("is_key", flag_json(true))) }
+    let calculated = b.keyword != "column" || !b.expression.is_empty()
+    let variations: Vec<std.json.Value> = []
+    for c in b.children { if c.keyword == "variation" { variations.push(variation(c)) } }
+    if !variations.is_empty() { attrs.push(("variations", arr(variations))) }
+    if calculated && !b.expression.is_empty() { attrs.push(("expression", .Str(b.expression.clone()))) }
+    let kind = if calculated { "calculation" } else { "field" }
+    let tag = if calculated { "calculated_column" } else { "column" }
+    node(kind, tag, b.name, ["table", table.clone(), tag.clone(), b.name.clone(), index.clone()], obj(attrs), payload(b), [])?
+}
+
+priv fn is_parameter_measure(b: Block) -> bool {
+    for c in b.children {
+        if c.keyword == "annotation" && c.name == PARAMETER_MEASURE_ANNOTATION && dv.pycompat.lower(dv.pycompat.strip(c.inline)) == "true" { return true }
+    }
+    false
+}
+
+priv fn measure(table: str, b: Block, index: str) -> std.json.Value fails { Error } {
+    let attrs: Vec<(str, std.json.Value)> = [
+        ("expression", .Str(b.expression.clone())), ("format_string", .Str(prop(b, "formatString"))),
+        ("display_folder", .Str(prop(b, "displayFolder"))),
+    ]
+    if flag(b, "isHidden") { attrs.push(("is_hidden", flag_json(true))) }
+    if given(b, "description") is .Some(description) { attrs.push(("description", .Str(description.clone()))) }
+    if is_parameter_measure(b) { attrs.push(("neutral_parameter_measure", flag_json(true))) }
+    node("calculation", "measure", b.name, ["table", table.clone(), "measure", b.name.clone(), index.clone()], obj(attrs), payload(b), [])?
+}
+
+priv fn annotation(owner: str, label: str, b: Block, index: str) -> std.json.Value fails { Error } {
+    let path: Vec<str> = [owner.clone(), label.clone(), "annotation", b.name.clone(), index.clone()]
+    node("unknown", "annotation", b.name, path, obj([("value", .Str(b.inline.clone()))]), payload(b), [])?
+}
+
+priv fn partition(table: str, b: Block, index: str, provenance: std.json.Value, mut sources: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let m = if child(b, "source") is .Some(source) { source.expression.clone() } else { "" }
+    let entry = classify(b.name, table, b.inline, m)?
+    entry.push(("provenance", provenance.clone()))
+    let source = obj(entry)
+    let attrs = obj([
+        ("mode", .Str(prop(b, "mode"))), ("source_kind", .Str(b.inline.clone())), ("table", .Str(table.clone())),
+        ("source_expression", .Str(m)), ("source_connection_status", get(source, "status")),
+    ])
+    sources.push(source)
+    node("relationship", "partition", b.name, ["table", table.clone(), "partition", b.name.clone(), index.clone()], attrs, payload(b), [])?
+}
+
+priv fn level_column(level: Block) -> std.json.Value {
+    let mapped: Vec<str> = []
+    for c in level.children { if c.keyword == "column:" { mapped.push(c.name.clone()) } }
+    if mapped.len() == 1 && !mapped[0].is_empty() { .Str(mapped[0].clone()) } else { .Null }
+}
+
+priv fn hierarchy(table: str, b: Block, index: str) -> std.json.Value fails { Error } {
+    let levels: Vec<str> = []
+    let columns: Vec<std.json.Value> = []
+    for c in b.children {
+        if c.keyword == "level" {
+            levels.push(c.name.clone())
+            columns.push(level_column(c))
+        }
+    }
+    let attrs = obj([("levels", strings(levels)), ("level_columns", arr(columns))])
+    node("layout_zone", "hierarchy", b.name, ["table", table.clone(), "hierarchy", b.name.clone(), index.clone()], attrs, payload(b), [])?
+}
+
+priv fn table_child(table: str, b: Block, index: str, provenance: std.json.Value, mut sources: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    match b.keyword {
+        "column" | "calculatedColumn" | "calculatedTableColumn" => column(table, b, index)?,
+        "measure" => measure(table, b, index)?,
+        "partition" => partition(table, b, index, provenance, mut sources)?,
+        "hierarchy" => hierarchy(table, b, index)?,
+        "annotation" => {
+            if b.name == PARAMETER_ANNOTATION { fail .Refused("Neutral parameter annotations are outside the Rust import") }
+            annotation("table", table, b, index)?
+        }
+        keyword => {
+            let label = if b.name.is_empty() { keyword.clone() } else { b.name.clone() }
+            node("unknown", keyword, label, ["table", table.clone(), keyword.clone(), index.clone()], properties_json(b), payload(b), [])?
+        }
+    }
+}
+
+priv fn table_node(p: Project, path: str, provenance: std.json.Value, mut sources: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let blocks = parse_tmdl(read_text(p, path)?)?
+    if blocks.len() != 1 { fail .Refused("Table TMDL must contain exactly one top-level block") }
+    let b = blocks[0].clone()
+    if b.keyword != "table" { fail .Refused("TMDL has no table block") }
+    let children: Vec<std.json.Value> = []
+    let index: u64 = 0
+    for c in b.children {
+        index += 1
+        children.push(table_child(b.name, c, "$index", provenance, mut sources)?)
+    }
+    let attrs: Vec<(str, std.json.Value)> = [("source_file", .Str(name_of(path)?))]
+    if !b.properties.is_empty() { attrs.push(("table_properties", properties_json(b))) }
+    node("datasource", "table", b.name, ["table", b.name.clone()], obj(attrs), .Null, children)?
+}
+
+priv fn unquoted_part(part: str) -> str {
+    let text = dv.pycompat.strip(part)
+    if text.len() >= 2 && text.starts_with("'") && text.ends_with("'") { return text[1..text.len() - 1].clone().replace("''", "'") }
+    text
+}
+
+priv fn split_property_ref(raw: str) -> (str, str) {
+    let text = dv.pycompat.strip(raw)
+    let at = text.rfind(".") catch { _ => return ("", "") }
+    (unquoted_part(text[0..at].clone()), unquoted_part(text[at + 1..].clone()))
+}
+
+priv fn split_ref(raw: str) -> (str, str) {
+    let text = dv.pycompat.strip(raw)
+    if !text.ends_with("]") { return ("", "") }
+    let open = text.find("[") catch { _ => return ("", "") }
+    let table = dv.pycompat.strip(text[0..open].clone())
+    if table.starts_with("'") && table.ends_with("'") {
+        table = if table.len() >= 2 { table[1..table.len() - 1].clone() } else { "" }
+    }
+    (table, text[open + 1..text.len() - 1].clone())
+}
+
+priv fn is_described(b: Block) -> bool { b.keyword == "annotation" || b.keyword == "extendedProperty" || b.keyword == "changedProperty" }
+
+priv fn role(b: Block) -> std.json.Value fails { Error } {
+    let permissions: Vec<std.json.Value> = []
+    let restricts = false
+    for c in b.children {
+        if c.keyword == "tablePermission" {
+            permissions.push(obj([("table", .Str(c.name.clone())), ("filter_expression", .Str(c.expression.clone()))]))
+            if !c.properties.is_empty() { restricts = true }
+            for nested in c.children { if !is_described(nested) { restricts = true } }
+        } else if c.keyword != "member" && !is_described(c) {
+            restricts = true
+        }
+    }
+    let attrs: Vec<(str, std.json.Value)> = [
+        ("model_permission", .Str(prop(b, "modelPermission"))), ("table_permissions", arr(permissions)),
+        ("requires_manual_review", flag_json(true)),
+    ]
+    if restricts { attrs.push(("object_permissions", flag_json(true))) }
+    node("filter", "security_role", b.name, ["security_role", b.name.clone()], obj(attrs), payload(b), [])?
+}
+
+priv struct Ends {
+    from_table: str
+    from_columns: Vec<str>
+    to_table: str
+    to_columns: Vec<str>
+    label: str
+}
+
+priv fn filled(column: str) -> Vec<str> { if column.is_empty() { [] } else { [column.clone()] } }
+
+priv fn relationship_ends(b: Block) -> Ends {
+    let explicit = prop(b, "name")
+    if !prop(b, "fromColumn").is_empty() && !prop(b, "toColumn").is_empty() {
+        let from = split_property_ref(prop(b, "fromColumn"))
+        let to = split_property_ref(prop(b, "toColumn"))
+        let label = if !explicit.is_empty() { explicit } else if !b.name.is_empty() { b.name.clone() } else { "${from.0}_${to.0}" }
+        return Ends { from_table: from.0.clone(), from_columns: filled(from.1), to_table: to.0.clone(), to_columns: filled(to.1), label }
+    }
+    if split_once(b.signature, " to ") is .Some(sides) {
+        let from = split_ref(sides.0)
+        let to = split_ref(sides.1)
+        let label = if explicit.is_empty() { "${from.0}_${to.0}" } else { explicit }
+        return Ends { from_table: from.0.clone(), from_columns: [from.1.clone()], to_table: to.0.clone(), to_columns: [to.1.clone()], label }
+    }
+    Ends { from_table: "", from_columns: [], to_table: "", to_columns: [], label: if explicit.is_empty() { "_" } else { explicit } }
+}
+
+priv fn relationship(b: Block) -> std.json.Value fails { Error } {
+    let ends = relationship_ends(b)
+    let from = given(b, "fromCardinality")
+    let to = given(b, "toCardinality")
+    let cardinality = if from.is_some() || to.is_some() { "${from ?? "many"}_to_${to ?? "one"}" } else { prop(b, "cardinality") }
+    let attrs: Vec<(str, std.json.Value)> = [
+        ("from_table", .Str(ends.from_table.clone())), ("from_columns", strings(ends.from_columns)),
+        ("to_table", .Str(ends.to_table.clone())), ("to_columns", strings(ends.to_columns)), ("cardinality", .Str(cardinality)),
+        ("cross_filter", .Str(given(b, "crossFilteringBehavior") ?? "single")),
+        ("is_active", flag_json(dv.pycompat.lower(given(b, "isActive") ?? "true") != "false")),
+    ]
+    match given(b, "joinOnDateBehavior") ?? "dateAndTime" {
+        "dateAndTime" => {}
+        "datePartOnly" => attrs.push(("join_key_mode", .Str("date_part"))),
+        _ => fail .Refused("Unsupported Power BI relationship joinOnDateBehavior"),
+    }
+    node("relationship", "relationship", ends.label, ["relationship", ends.label.clone()], obj(attrs), payload(b), [])?
+}
+
+priv fn is_culture_metadata(b: Block) -> bool {
+    if b.keyword != "culture:" && b.keyword != "culture" { return false }
+    if !b.children.is_empty() || !b.properties.is_empty() || !b.expression.is_empty() { return false }
+    if b.raw.contains("=") || b.raw.contains("\n") { return false }
+    let raw = trim(b.raw)
+    raw.starts_with("culture") && trim(raw[7..].clone()).starts_with(":")
+}
+
+priv fn model_child(model: str, b: Block, include_relationships: bool) -> Option<std.json.Value> fails { Error } {
+    match b.keyword {
+        "relationship" => {
+            if !include_relationships { return .None }
+            .Some(relationship(b)?)
+        }
+        "dataAccessOptions" | "queryGroup" => .None,
+        "expression" => {
+            let attrs = obj([("expression", .Str(b.expression.clone())), ("kind", .Str(prop(b, "kind")))])
+            .Some(node("parameter", "expression", b.name, ["model", model.clone(), "expression", b.name.clone()], attrs, payload(b), [])?)
+        }
+        "annotation" => .Some(annotation("model", model, b, "1")?),
+        "role" => .Some(role(b)?),
+        _ => {
+            if is_culture_metadata(b) { return .None }
+            fail .Refused("Unsupported model block: ${b.keyword}")
+        }
+    }
+}
+
+priv fn model_children(p: Project, definition: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let path = join(definition, "model.tmdl")
+    if !is_file(p, path)? { return out }
+    let include_relationships = !is_file(p, join(definition, "relationships.tmdl"))?
+    let model: Option<Block> = .None
+    for b in parse_tmdl(read_text(p, path)?)? {
+        if b.keyword == "model" && model.is_none() {
+            model = .Some(b.clone())
+        } else if b.keyword != "ref" && b.keyword != "annotation" && b.keyword != "queryGroup" {
+            fail .Refused("Unsupported model.tmdl block: ${b.keyword}")
+        }
+    }
+    let .Some(found) = model else { return out }
+    for b in found.children {
+        if model_child(found.name, b, include_relationships)? is .Some(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn relationships_file(p: Project, definition: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<std.json.Value> = []
+    let path = join(definition, "relationships.tmdl")
+    if !is_file(p, path)? { return out }
+    for b in parse_tmdl(read_text(p, path)?)? {
+        if b.keyword != "relationship" { fail .Refused("Unsupported relationships.tmdl block: ${b.keyword}") }
+        out.push(relationship(b)?)
+    }
+    out
+}
+
+priv fn unknown_file(p: Project, path: Vec<str>, file: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let label = name_of(file)?
+    let data = bytes(p, file, p.limits.max_file_bytes)?
+    let decoded = try data.to_str()
+    let content = universal_newlines(if decoded is .Ok(text) { text.clone() } else { std.text.from_utf8_lossy(data.view_of()) })
+    let raw = obj([("text", .Str(content.clone()))])
+    if decoded is .Ok(_) {
+        if parse_json(content)? is .Some(value) { raw = if value.is_object() { value.clone() } else { obj([("value", value.clone())]) } }
+    }
+    node("unknown", "file", label, path, obj([("source_file", .Str(label.clone()))]), raw, [])?
+}
+
+priv fn semantic_model(p: Project, dir: str, provenance: std.json.Value, mut sources: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let root = contained(p, dir, false)?
+    let label = name_of(root)?
+    let definition = join(root, "definition")
+    if !is_dir_inside(p, definition)? { fail .Refused("Semantic models without a definition folder are outside the Rust import") }
+    for item in ["database.json", "model.bim"] {
+        let candidate = join(definition, item)
+        if exists(candidate)? {
+            let _ = contained(p, candidate, false)?
+            fail .Refused("TOM models are outside the Rust import")
+        }
+    }
+    let children = model_children(p, definition)?
+    for item in relationships_file(p, definition)? { children.push(item.clone()) }
+    let mapped = std.BTreeSet.new<str>()
+    for item in ["model.tmdl", "relationships.tmdl"] { mapped.insert(item.clone()) }
+    for path in entries(p, join(definition, "tables"))? {
+        let file = name_of(path)?
+        if file.ends_with(".tmdl") {
+            mapped.insert("tables/$file")
+            children.push(table_node(p, path, provenance, mut sources)?)
+        }
+    }
+    let roles = join(definition, "roles")
+    if is_dir_inside(p, roles)? {
+        for path in entries(p, roles)? {
+            let file = name_of(path)?
+            if !file.ends_with(".tmdl") { continue }
+            mapped.insert("roles/$file")
+            for b in parse_tmdl(read_text(p, path)?)? {
+                if b.keyword != "role" { fail .Refused("Unsupported role block: ${b.keyword}") }
+                children.push(role(b)?)
+            }
+        }
+    }
+    let count: u64 = 0
+    for file in sorted_files(p, definition)? {
+        if mapped.contains(relative(definition, file)?.replace("\\", "/")) { continue }
+        count += 1
+        children.push(unknown_file(p, ["semantic_model", label.clone(), name_of(file)?, "$count"], file)?)
+    }
+    node("datasource", "semantic_model", label, ["semantic_model", label.clone()], obj([("format", .Str("tmdl"))]), .Null, children)?
+}

@@ -1,0 +1,328 @@
+namespace dv.semantic_authoring
+
+@derive(Copy, Eq)
+pub enum Target {
+    Entity
+    Metric
+    Parameter
+    Filter
+    Relationship
+    RlsIntent
+}
+
+pub fn Target.all() -> Vec<Target> { [.Entity, .Metric, .Parameter, .Filter, .Relationship, .RlsIntent] }
+
+pub fn Target.label(target: Target) -> str {
+    match target {
+        .Entity => "entity",
+        .Metric => "metric",
+        .Parameter => "parameter",
+        .Filter => "filter",
+        .Relationship => "relationship",
+        .RlsIntent => "rls_intent",
+    }
+}
+
+pub fn Target.section(target: Target) -> str {
+    match target {
+        .Entity => "entities",
+        .Metric => "metrics",
+        .Parameter => "parameters",
+        .Filter => "filters",
+        .Relationship => "relationships",
+        .RlsIntent => "rls_intents",
+    }
+}
+
+pub fn Target.index(target: Target) -> u64 {
+    match target {
+        .Entity => 0,
+        .Metric => 1,
+        .Parameter => 2,
+        .Filter => 3,
+        .Relationship => 4,
+        .RlsIntent => 5,
+    }
+}
+
+pub fn Target.parse(name: str) -> Option<Target> {
+    for target in Target.all() {
+        if target.label() == name { return .Some(target) }
+    }
+    .None
+}
+
+priv fn target_keys(target: Target) -> Vec<str> {
+    match target {
+        .Entity => ["name", "fields", "grain", "description", "hidden"],
+        .Metric => ["name", "expression", "entity", "data_type", "format_string", "description", "hidden"],
+        .Parameter => ["name", "data_type", "is_set", "default_value", "allowed_values", "expression", "description"],
+        .Filter => ["name", "target", "operator", "values", "applies_to", "description", "viewer_hidden", "viewer_locked", "context"],
+        .Relationship => [
+            "name", "from_entity", "from_fields", "to_entity", "to_fields", "cardinality", "cross_filter", "active",
+            "description", "join_key_mode",
+        ],
+        .RlsIntent => ["name", "entity", "expression", "roles", "description"],
+    }
+}
+
+priv fn filter_operators() -> Vec<str> {
+    [
+        "eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in", "between", "is_null", "is_not_null", "contains",
+        "not_contains", "starts_with", "ends_with",
+    ]
+}
+
+pub fn Target.parse_item(target: Target, value: std.json.Value) -> std.json.Value fails { Invalid } {
+    require_object(value, target.label())?
+    check_keys(value, target_keys(target), target.label())?
+    match target {
+        .Entity => parse_entity(value)?,
+        .Metric => parse_metric(value)?,
+        .Parameter => parse_parameter(value)?,
+        .Filter => parse_filter(value)?,
+        .Relationship => parse_relationship(value)?,
+        .RlsIntent => parse_rls(value)?,
+    }
+}
+
+priv fn optional_expression(object: std.json.Value, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(raw) = present(object, "expression") else { return .Null }
+    if !raw.is_object() { fail invalid("$label expression must be an object or null") }
+    parse_expression(raw)?
+}
+
+priv fn parse_field(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    keyed_object(raw, ["name", "data_type", "is_key", "nullable", "hidden", "description", "source_column", "expression"], "field")?
+    let out = Record.new()
+    let name = required_str(raw, "name", "field")?
+    out.put("name", string(name))
+    out.put("data_type", data_type(raw, "data_type", .None)?)
+    out.put("is_key", flag_or(raw, "is_key", false, "field")?)
+    out.put("nullable", flag_or(raw, "nullable", true, "field")?)
+    out.put("hidden", flag_or(raw, "hidden", false, "field")?)
+    out.put("description", text_or(raw, "description", "", "field")?)
+    out.put("source_column", text_or(raw, "source_column", "", "field")?)
+    out.put("expression", optional_expression(raw, "field")?)
+    if name == "" { fail invalid("Field.name is required") }
+    out.finish()
+}
+
+priv fn parse_grain(entity: std.json.Value) -> std.json.Value fails { Invalid } {
+    let .Some(raw) = present(entity, "grain") else { return .Null }
+    if raw.is_object() && raw.len() == 0 { return .Null }
+    keyed_object(raw, ["fields", "description"], "grain")?
+    let fields = string_list(raw, "fields", "grain")?
+    let out = Record.new()
+    out.put("fields", string_values(fields))
+    out.put("description", text_or(raw, "description", "", "grain")?)
+    if fields.is_empty() { fail invalid("Grain.fields must be non-empty") }
+    if fields.contains("") { fail invalid("Grain.fields entries must be non-empty strings") }
+    out.finish()
+}
+
+priv fn name_set(items: std.json.Value) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    if items is .List { items: entries } {
+        for i in 0..entries.len() { out.insert(text(entries.get(i), "name").to_owned(), ()) }
+    }
+    out
+}
+
+priv fn parse_entity(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    if raw.get_view("fields") is .Some(listed) && !listed.is_array() { fail invalid("entity fields must be a list") }
+    let name = required_str(raw, "name", "entity")?
+    let fields = parsed_items<Invalid>(raw, "fields", "entity", parse_field)?
+    let grain = parse_grain(raw)?
+    let description = text_or(raw, "description", "", "entity")?
+    let hidden = flag_or(raw, "hidden", false, "entity")?
+    if name == "" { fail invalid("Entity.name is required") }
+    let seen = name_set(fields)
+    if seen.len() != fields.len() { fail invalid("duplicate field names in entity ${py_str(name)}") }
+    let unknown = [entry.clone() for entry in string_list(grain, "fields", "grain")? if !seen.contains(entry)]
+    if !unknown.is_empty() {
+        fail invalid("grain references unknown field(s) ${py_str_list(unknown)} in entity ${py_str(name)}")
+    }
+    let out = Record.new()
+    out.put("name", string(name))
+    out.put("fields", fields)
+    out.put("grain", grain)
+    out.put("description", description)
+    out.put("hidden", hidden)
+    out.finish()
+}
+
+priv fn parse_relationship(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "relationship"
+    let from_fields = string_list(raw, "from_fields", label)?
+    let to_fields = string_list(raw, "to_fields", label)?
+    let name = required_str(raw, "name", label)?
+    let from_entity = required_str(raw, "from_entity", label)?
+    let to_entity = required_str(raw, "to_entity", label)?
+    let cardinality = string_or(raw, "cardinality", "many_to_one", label)?
+    let cross_filter = string_or(raw, "cross_filter", "single", label)?
+    let active = flag_or(raw, "active", true, label)?
+    let description = text_or(raw, "description", "", label)?
+    let join_key_mode = string_or(raw, "join_key_mode", "exact", label)?
+    if name == "" { fail invalid("Relationship.name is required") }
+    if from_entity == "" || to_entity == "" { fail invalid("from_entity and to_entity are required") }
+    if from_fields.is_empty() || to_fields.is_empty() { fail invalid("from_fields and to_fields are required") }
+    if from_fields.len() != to_fields.len() {
+        fail invalid("relationship ${py_str(name)}: from_fields/to_fields length mismatch")
+    }
+    let cardinalities: Vec<str> = ["one_to_one", "one_to_many", "many_to_one", "many_to_many"]
+    if !cardinalities.contains(cardinality) { fail invalid("invalid cardinality: ${py_str(cardinality)}") }
+    if cross_filter != "single" && cross_filter != "both" { fail invalid("invalid cross_filter: ${py_str(cross_filter)}") }
+    let date_part = join_key_mode == "date_part"
+    if !date_part && join_key_mode != "exact" { fail invalid("invalid join_key_mode: ${py_str(join_key_mode)}") }
+    if date_part && from_fields.len() != 1 {
+        fail invalid("relationship ${py_str(name)}: date_part requires a single key pair")
+    }
+    let out = Record.new()
+    out.put("name", string(name))
+    out.put("from_entity", string(from_entity))
+    out.put("from_fields", string_values(from_fields))
+    out.put("to_entity", string(to_entity))
+    out.put("to_fields", string_values(to_fields))
+    out.put("cardinality", string(cardinality))
+    out.put("cross_filter", string(cross_filter))
+    out.put("active", active)
+    out.put("description", description)
+    if date_part { out.put("join_key_mode", string(join_key_mode)) }
+    out.finish()
+}
+
+priv fn object_at(raw: std.json.Value, key: str, label: str) -> view std.json.Value from raw fails { Invalid } {
+    let .Some(found) = raw.get_view(key) else { fail invalid("$label $key must be an object") }
+    if !found.is_object() { fail invalid("$label $key must be an object") }
+    found
+}
+
+priv fn parse_metric(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let expression = object_at(raw, "expression", "metric")?
+    let out = Record.new()
+    let name = required_str(raw, "name", "metric")?
+    out.put("name", string(name))
+    out.put("expression", parse_expression(expression)?)
+    out.put("entity", text_or(raw, "entity", "", "metric")?)
+    out.put("data_type", data_type(raw, "data_type", .None)?)
+    out.put("format_string", text_or(raw, "format_string", "", "metric")?)
+    out.put("description", text_or(raw, "description", "", "metric")?)
+    out.put("hidden", flag_or(raw, "hidden", false, "metric")?)
+    if name == "" { fail invalid("Metric.name is required") }
+    out.finish()
+}
+
+priv fn check_default_value(value: std.json.Value, is_set: bool) fails { Invalid } {
+    let kind = python_type_name(value)
+    if is_set {
+        if non_scalar(value) is .Some(found) { fail invalid("parameter default_value items must be scalars, got $found") }
+        if !value.is_null() && !value.is_array() {
+            fail invalid("set parameter default_value must be None or a list/tuple of scalars, got $kind")
+        }
+    } else if value.is_array() {
+        fail invalid("ordinary parameter default_value must be a scalar or null, not a sequence; set parameters must declare is_set=True")
+    } else if !is_scalar_or_null(value) {
+        fail invalid("parameter default_value must be a scalar or null, got $kind")
+    }
+}
+
+priv fn plain_list(raw: std.json.Value, key: str, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(found) = raw.get_view(key) else { return list_value([]) }
+    if !found.is_array() { fail invalid("$label $key must be a list") }
+    if non_scalar(found) is .Some(kind) { fail invalid("$label $key items must be scalars, got $kind") }
+    found.to_owned()
+}
+
+priv fn parse_parameter(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    if present(raw, "expression") is .Some(found) && !found.is_object() {
+        fail invalid("parameter expression must be an object or null")
+    }
+    let is_set = optional_bool(raw, "is_set", false, "parameter")?
+    let default_value = member(raw, "default_value")
+    check_default_value(default_value, is_set)?
+    let allowed_values = plain_list(raw, "allowed_values", "parameter")?
+    let name = required_str(raw, "name", "parameter")?
+    let kind = data_type(raw, "data_type", .Some("parameter"))?
+    let expression = if present(raw, "expression") is .Some(found) && found.len() > 0 {
+        parse_expression(found)?
+    } else {
+        std.json.Value.Null
+    }
+    let description = text_or(raw, "description", "", "parameter")?
+    if name == "" { fail invalid("Parameter.name is required") }
+    let out = Record.new()
+    out.put("name", string(name))
+    out.put("data_type", kind)
+    out.put("is_set", .Bool { value: is_set })
+    out.put("default_value", default_value)
+    out.put("allowed_values", allowed_values)
+    out.put("expression", expression)
+    out.put("description", description)
+    out.finish()
+}
+
+priv fn check_value_count(operator: str, size: u64) fails { Invalid } {
+    match operator {
+        "is_null" | "is_not_null" => if size != 0 { fail invalid("$operator takes no values") },
+        "between" => if size != 2 { fail invalid("$operator requires exactly two values") },
+        "in" | "not_in" => if size < 1 { fail invalid("$operator requires at least one value") },
+        _ => if size != 1 { fail invalid("$operator requires exactly one value") },
+    }
+}
+
+priv fn parse_filter(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let target_raw = object_at(raw, "target", "filter")?
+    let values = plain_list(raw, "values", "filter")?
+    let applies_to = string_values(string_list(raw, "applies_to", "filter")?)
+    let viewer_hidden = flag_or(raw, "viewer_hidden", false, "filter")?
+    let viewer_locked = flag_or(raw, "viewer_locked", false, "filter")?
+    let context = optional_bool(raw, "context", false, "filter")?
+    let name = required_str(raw, "name", "filter")?
+    let target = parse_expression(target_raw)?
+    let operator = required_str(raw, "operator", "filter")?
+    let description = text_or(raw, "description", "", "filter")?
+    if name == "" { fail invalid("Filter.name is required") }
+    let kind = text(target, "kind")
+    if kind != "field_ref" && kind != "measure_ref" {
+        fail invalid("Filter.target must be a field_ref or measure_ref, got ${py_str(kind)}")
+    }
+    refuse_choice("filter operator", operator, filter_operators())?
+    check_value_count(operator, values.len())?
+    let out = Record.new()
+    out.put("name", string(name))
+    out.put("target", target)
+    out.put("operator", string(operator))
+    out.put("values", values)
+    out.put("applies_to", applies_to)
+    out.put("description", description)
+    out.put("viewer_hidden", viewer_hidden)
+    out.put("viewer_locked", viewer_locked)
+    if context { out.put("context", .Bool { value: true }) }
+    out.finish()
+}
+
+priv fn parse_rls(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let expression = object_at(raw, "expression", "rls_intent")?
+    let roles = string_list(raw, "roles", "rls_intent")?
+    let out = Record.new()
+    let name = required_str(raw, "name", "rls_intent")?
+    out.put("name", string(name))
+    let entity = required_str(raw, "entity", "rls_intent")?
+    out.put("entity", string(entity))
+    out.put("expression", parse_expression(expression)?)
+    out.put("roles", string_values(roles))
+    out.put("description", text_or(raw, "description", "", "rls_intent")?)
+    if name == "" { fail invalid("RLSIntent.name is required") }
+    if entity == "" { fail invalid("RLSIntent.entity is required") }
+    out.finish()
+}
+
+pub fn parse_semantic_item(name: str, raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let .Some(target) = Target.parse(name) else {
+        fail invalid("unknown semantic authoring target: ${py_str(name)}")
+    }
+    require_object(raw, "semantic authoring payload")?
+    check_keys(raw, target_keys(target), "${target.label()} payload")?
+    target.parse_item(raw)?
+}

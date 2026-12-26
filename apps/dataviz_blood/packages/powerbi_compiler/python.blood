@@ -1,0 +1,357 @@
+namespace dv.powerbi_compiler
+
+priv const MAX_INTEGER_DIGITS: u64 = 4300
+priv const FINAL_SIGMA: u32 = 0x3a3
+priv const DEADLINE_INTERVAL: u32 = 256
+
+pub struct Fail {
+    pub class: str
+    pub message: str
+}
+
+@derive(Copy)
+priv struct Work {
+    remaining: u64
+    deadline: u64
+    ticks: u32
+}
+
+priv struct Tables {
+    fold: std.BTreeMap<u32, str>
+    lower: std.BTreeMap<u32, str>
+    escapes: std.BTreeMap<u32, str>
+}
+
+priv enum Num {
+    Whole(str)
+    Decimal(f64)
+}
+
+priv fn value_error(message: str) -> Fail { Fail { class: "ValueError", message: message.clone() } }
+
+priv fn rejected(code: str) -> Fail { Fail { class: "", message: code.clone() } }
+
+priv fn tick(mut work: Work) fails { Fail } {
+    if work.remaining == 0 { fail rejected("work_budget") }
+    work.remaining -= 1
+    work.ticks = work.ticks % DEADLINE_INTERVAL + 1
+    if work.ticks == DEADLINE_INTERVAL && std.perf.now_ns() > work.deadline { fail rejected("deadline") }
+}
+
+priv fn mapped(table: std.BTreeMap<u32, str>, source: str, miss: str, refuses_sigma: bool) -> str fails { Fail } {
+    let out = ""
+    for c in source.chars() {
+        if c < 0x80 {
+            out.push_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        } else if refuses_sigma && c == FINAL_SIGMA {
+            fail rejected("final_sigma_lower")
+        } else {
+            let .Some(replacement) = table.get_view(c) else { fail rejected(miss) }
+            out.push(replacement)
+        }
+    }
+    out
+}
+
+priv fn casefold(tables: Tables, source: str) -> str fails { Fail } { mapped(tables.fold, source, "casefold_table_miss", false)? }
+
+priv fn lowered(tables: Tables, source: str) -> str fails { Fail } { mapped(tables.lower, source, "lower_table_miss", true)? }
+
+priv fn repr(tables: Tables, source: str) -> str {
+    let quote: u32 = if source.contains("'") && !source.contains("\"") { '"' } else { '\'' }
+    let out = std.text.from_scalar(quote)
+    for c in source.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == quote {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if tables.escapes.get_view(c) is .Some(escaped) {
+            out.push(escaped)
+        } else if c < 0x20 || c == 0x7f {
+            let digits = "0123456789abcdef"
+            let high = (c >> 4).to_u64()
+            let low = (c & 0xf).to_u64()
+            out.push("\\x")
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push_scalar(quote)
+    out
+}
+
+priv fn byte_or_zero(source: str, index: u64) -> u8 { if index < source.len() { source.byte(index) } else { 0 } }
+
+priv fn digit_part(source: str, mut index: u64) -> Option<str> {
+    let out = ""
+    let previous_digit = false
+    loop {
+        let byte = byte_or_zero(source, index)
+        if std.text.is_ascii_digit(byte) {
+            out.push(source[index..index + 1])
+            previous_digit = true
+        } else if byte == '_' {
+            if !previous_digit || !std.text.is_ascii_digit(byte_or_zero(source, index + 1)) { return .None }
+            previous_digit = false
+        } else {
+            break
+        }
+        index += 1
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn normalized_int(negative: bool, digits: str) -> str {
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return "0" }
+    if negative { "-${digits[start..]}" } else { digits[start..].clone() }
+}
+
+priv fn is_ascii(source: str) -> bool {
+    for i in 0..source.len() {
+        if source.byte(i) >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn int_of_str(source: str) -> Option<str> fails { Fail } {
+    let text = dv.pycompat.strip(source)
+    if !is_ascii(text) { fail rejected("non_ascii_integer") }
+    let sign = byte_or_zero(text, 0)
+    let index: u64 = if sign == '-' || sign == '+' { 1 } else { 0 }
+    let .Some(digits) = digit_part(text, mut index) else { return .None }
+    if index != text.len() || digits.len() > MAX_INTEGER_DIGITS { return .None }
+    .Some(normalized_int(sign == '-', digits))
+}
+
+priv fn float_of_str(source: str) -> Option<f64> fails { Fail } {
+    let text = dv.pycompat.strip(source)
+    if !is_ascii(text) { fail rejected("non_ascii_number") }
+    let sign = byte_or_zero(text, 0)
+    let index: u64 = if sign == '-' || sign == '+' { 1 } else { 0 }
+    let cleaned = if sign == '-' { "-" } else { "" }
+    let rest = std.text.ascii_lower_str(text[index..].clone())
+    if rest == "inf" || rest == "infinity" || rest == "nan" { fail rejected("non_finite_number") }
+    let integer = digit_part(text, mut index)
+    if integer is .Some(digits) {
+        cleaned.push(digits)
+    } else {
+        if byte_or_zero(text, index) != '.' { return .None }
+        cleaned.push("0")
+    }
+    if byte_or_zero(text, index) == '.' {
+        index += 1
+        if digit_part(text, mut index) is .Some(digits) {
+            cleaned.push(".")
+            cleaned.push(digits)
+        } else if integer.is_none() || byte_or_zero(text, index) == '_' {
+            return .None
+        }
+    }
+    let marker = byte_or_zero(text, index)
+    if marker == 'e' || marker == 'E' {
+        index += 1
+        cleaned.push("e")
+        let exponent_sign = byte_or_zero(text, index)
+        if exponent_sign == '-' || exponent_sign == '+' {
+            cleaned.push(text[index..index + 1])
+            index += 1
+        }
+        let .Some(digits) = digit_part(text, mut index) else { return .None }
+        cleaned.push(digits)
+    }
+    if index != text.len() { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(cleaned)
+    if parsed is .Some(value) && !std.f64.is_finite(value) { fail rejected("non_finite_number") }
+    parsed
+}
+
+priv fn classify(text: str) -> Num {
+    if dv.pycompat.is_float_text(text) {
+        let parsed: Option<f64> = try std.num.parse_f64(text)
+        return .Decimal(parsed ?? std.f64.NAN)
+    }
+    let negative = text.starts_with("-")
+    .Whole(normalized_int(negative, if negative { text[1..].clone() } else { text.clone() }))
+}
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool(flag) => flag,
+        .Number(number) => match classify(number.text) {
+            .Whole(text) => text != "0",
+            .Decimal(parsed) => parsed != 0.0,
+        },
+        .Str { .. } | .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+priv fn py_str(value: std.json.Value) -> str fails { Fail } {
+    match value {
+        .Null => "None",
+        .Bool(flag) => if flag { "True" } else { "False" },
+        .Str(text) => text.clone(),
+        .Number(number) => match classify(number.text) {
+            .Whole(text) => {
+                if text.len() > MAX_INTEGER_DIGITS { fail rejected("integer_string_budget") }
+                text.clone()
+            }
+            .Decimal(_) => fail rejected("float_repr_unsupported"),
+        },
+        .List { .. } | .Object { .. } => fail rejected("container_repr_unsupported"),
+    }
+}
+
+priv fn type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType",
+        .Bool(_) => "bool",
+        .Number(number) => if dv.pycompat.is_float_text(number.text) { "float" } else { "int" },
+        .Str(_) => "str",
+        .List(_) => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn as_float(value: std.json.Value) -> Option<f64> fails { Fail } {
+    match value {
+        .Null | .List { .. } | .Object { .. } => .None,
+        .Bool(flag) => .Some(if flag { 1.0 } else { 0.0 }),
+        .Str(text) => float_of_str(text)?,
+        .Number(number) => {
+            let parsed: Option<f64> = try std.num.parse_f64(number.text)
+            let found = parsed ?? std.f64.INFINITY
+            if !std.f64.is_finite(found) { fail rejected("non_finite_number") }
+            .Some(if found == 0.0 && !dv.pycompat.is_float_text(number.text) { 0.0 } else { found })
+        }
+    }
+}
+
+priv fn exact_digits(magnitude: f64) -> str {
+    let bits = magnitude.to_bits()
+    let exponent = (bits >> 52) & 0x7ff
+    let significand = (1u64 << 52) | (bits & ((1u64 << 52) - 1))
+    if exponent < 1023 { return "0" }
+    if exponent <= 1075 { return "${significand >> (1075 - exponent)}" }
+    let limbs: Vec<u64> = [significand % 1000000000, significand / 1000000000]
+    for _ in 0..exponent - 1075 {
+        let carry: u64 = 0
+        for i in 0..limbs.len() {
+            let doubled = limbs[i] * 2 + carry
+            limbs[i] = doubled % 1000000000
+            carry = doubled / 1000000000
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    let out = "${limbs[limbs.len() - 1]}"
+    let at = limbs.len() - 1
+    while at > 0 {
+        at -= 1
+        let part = "${limbs[at]}"
+        for _ in part.len()..9 { out.push("0") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn trunc_int_text(value: f64) -> str { normalized_int(value < 0.0, exact_digits(value.abs())) }
+
+priv fn scalar_number(value: std.json.Value) -> Option<Num> {
+    match value {
+        .Bool(flag) => .Some(.Whole(if flag { "1" } else { "0" })),
+        .Number(number) => .Some(classify(number.text)),
+        _ => .None,
+    }
+}
+
+priv fn whole_equals(whole: str, decimal: f64) -> bool {
+    std.f64.is_finite(decimal) && std.f64.fract(decimal) == 0.0 && trunc_int_text(decimal) == whole
+}
+
+priv fn numbers_equal(left: Num, right: Num) -> bool {
+    match left {
+        .Whole(a) => match right {
+            .Whole(b) => a == b,
+            .Decimal(b) => whole_equals(a, b),
+        },
+        .Decimal(a) => match right {
+            .Whole(b) => whole_equals(b, a),
+            .Decimal(b) => a == b,
+        },
+    }
+}
+
+priv fn py_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if scalar_number(a) is .Some(x) {
+        if scalar_number(b) is .Some(y) { return numbers_equal(x, y) }
+        return false
+    }
+    match a {
+        .Null => b.is_null(),
+        .Str(x) => b is .Str(y) && x == y,
+        .List(x) => {
+            let .List(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !py_eq(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !py_eq(values.get(i), other) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn ci_get(map: std.json.Value, key: str, tables: Tables) -> std.json.Value fails { Fail } {
+    if map.get_view(key) is .Some(found) { return found.to_owned() }
+    let folded = casefold(tables, key)?
+    if map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if casefold(tables, keys.get(i))? == folded { return values.get(i).clone() }
+        }
+    }
+    .Null
+}
+
+priv fn ci_has_key(map: std.json.Value, folded: str, tables: Tables) -> bool fails { Fail } {
+    if map is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if casefold(tables, keys.get(i))? == folded { return true }
+        }
+    }
+    false
+}
+
+priv fn float_text(value: f64) -> str {
+    let text = dv.pycompat.float_repr(value)
+    let .Some(parts) = split_once(text, "e") else { return text }
+    let mantissa = parts.0.clone()
+    let negative = parts.1.starts_with("-")
+    let digits = "${std.num.parse_u64(parts.1[1..]) ?? 0}"
+    if !negative || digits != "5" { return "${mantissa}e${if negative { "-" } else { "+" }}$digits" }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${mantissa.replace("-", "").replace(".", "")}"
+}
+
+priv fn float_json(value: f64) -> std.json.Value {
+    if !std.f64.is_finite(value) { return .Null }
+    number_json(float_text(value))
+}

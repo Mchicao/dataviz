@@ -1,0 +1,264 @@
+namespace dv.render_plan
+
+priv const MAX_COMPILE_VISITS: u64 = 10000000
+priv const MAX_COMPILE_DEPTH: u64 = 120
+
+@derive(Copy)
+priv struct Budget {
+    remaining: u64
+    exhausted: bool
+}
+
+priv struct Metric {
+    entity: str
+    format_string: str
+    expression: std.json.Value
+}
+
+priv struct FieldTarget {
+    entity: str
+    field: str
+    ambiguous: bool
+}
+
+priv struct ModelLookup {
+    escapes: std.BTreeMap<str, str>
+    metrics: std.BTreeMap<str, Metric>
+    parameters: std.BTreeMap<str, ()>
+    fields: std.BTreeMap<str, FieldTarget>
+    qualified_fields: std.BTreeMap<(str, str), bool>
+    entity_name_lengths: std.BTreeMap<u64, ()>
+    expressions: std.BTreeMap<(str, str), std.json.Value>
+}
+
+priv fn visit(mut budget: Budget, depth: u64) fails { Failure } {
+    if depth > MAX_COMPILE_DEPTH || budget.remaining == 0 {
+        budget.exhausted = true
+        fail failure("render-plan compilation budget exceeded")
+    }
+    budget.remaining -= 1
+}
+
+priv fn visit_input(mut budget: Budget, node: std.json.Value, depth: u64) fails { Failure } {
+    visit(mut budget, depth)?
+    match node {
+        .List { items: children } | .Object { values: children, .. } => {
+            for i in 0..children.len() { visit_input(mut budget, children.get(i), depth + 1)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn expression_node(kind: str, name: str, entity: str, move children: Vec<std.json.Value>) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "kind", kind)
+    put_text(mut out, "name", name)
+    put_text(mut out, "entity", entity)
+    put(mut out, "value", .Null)
+    put_text(mut out, "data_type", "unknown")
+    put_text(mut out, "op", "")
+    put(mut out, "distinct", .Bool { value: false })
+    put(mut out, "children", list_json(move children))
+    finish(move out)
+}
+
+priv fn model_lookup(model: std.json.Value, move escapes: std.BTreeMap<str, str>) -> ModelLookup {
+    let out = ModelLookup {
+        escapes,
+        metrics: std.BTreeMap.new<str, Metric>(),
+        parameters: std.BTreeMap.new<str, ()>(),
+        fields: std.BTreeMap.new<str, FieldTarget>(),
+        qualified_fields: std.BTreeMap.new<(str, str), bool>(),
+        entity_name_lengths: std.BTreeMap.new<u64, ()>(),
+        expressions: std.BTreeMap.new<(str, str), std.json.Value>(),
+    }
+    for parameter in array(model, "parameters") { out.parameters.insert(text(parameter, "name").to_owned(), ()) }
+    for metric in array(model, "metrics") {
+        let name = text(metric, "name").to_owned()
+        if !out.metrics.contains(name) {
+            out.metrics.insert(move name, Metric {
+                entity: text(metric, "entity").to_owned(),
+                format_string: text(metric, "format_string").to_owned(),
+                expression: member_copy(metric, "expression"),
+            })
+        }
+    }
+    let entities = std.BTreeMap.new<str, ()>()
+    for entity in array(model, "entities") {
+        let owner = text(entity, "name").to_owned()
+        let first_entity = !entities.contains(owner)
+        entities.insert(owner.clone(), ())
+        if array(entity, "fields").len() > 0 { out.entity_name_lengths.insert(owner.len(), ()) }
+        for field in array(entity, "fields") {
+            let name = text(field, "name").to_owned()
+            let identity = (owner.clone(), name.clone())
+            let repeated = out.fields.contains(name)
+            out.fields.insert(name.clone(), FieldTarget { entity: owner.clone(), field: name.clone(), ambiguous: repeated })
+            let known = out.qualified_fields.contains(identity)
+            if first_entity && !known && !is_absent(field, "expression") {
+                out.expressions.insert(identity.clone(), member_copy(field, "expression"))
+            }
+            out.qualified_fields.insert(move identity, known)
+        }
+    }
+    out
+}
+
+priv fn find_field(lookup: ModelLookup, name: str) -> (str, str) fails { Failure } {
+    let found: Vec<(str, str)> = []
+    let ambiguous = false
+    if lookup.fields.get_view(name) is .Some(target) {
+        ambiguous = target.ambiguous
+        found.push((target.entity.clone(), target.field.clone()))
+    }
+    for index in 0..name.len() {
+        if name.byte(index) == '.' && lookup.entity_name_lengths.contains(index) {
+            let identity = (name[0..index].clone(), name[index + 1..].clone())
+            if lookup.qualified_fields.get_cloned(identity) is .Some(repeated) {
+                if repeated { ambiguous = true }
+                found.push(move identity)
+            }
+        }
+    }
+    if found.len() != 1 || ambiguous { fail failure("field ${py_repr(name, lookup.escapes)} is missing or ambiguous") }
+    found[0].clone()
+}
+
+priv fn find_metric(lookup: ModelLookup, name: str) -> view Metric from lookup fails { Failure } {
+    let .Some(metric) = lookup.metrics.get_view(name) else {
+        fail failure("metric ${py_repr(name, lookup.escapes)} is missing")
+    }
+    metric
+}
+
+priv fn reference(lookup: ModelLookup, name: str) -> str {
+    if lookup.metrics.contains(name) { return "measure:$name" }
+    if lookup.parameters.contains(name) { return "parameter:$name" }
+    "field:$name"
+}
+
+priv fn qualified_name(entity: str, name: str) -> str { if entity.is_empty() { name.clone() } else { "$entity.$name" } }
+
+priv fn nested_seen(seen: std.BTreeMap<(str, str, str), ()>, identity: (str, str, str), reason: str) -> std.BTreeMap<(str, str, str), ()> fails { Failure } {
+    if seen.contains(identity) { fail failure(reason) }
+    let out = seen.clone()
+    out.insert(identity.clone(), ())
+    out
+}
+
+priv fn dependencies(
+    lookup: ModelLookup, node: std.json.Value, seen: std.BTreeMap<(str, str, str), ()>, mut sources: std.BTreeMap<str, ()>,
+    mut budget: Budget, depth: u64, context: str,
+) fails { Failure } {
+    visit(mut budget, depth)?
+    let name = text(node, "name")
+    let owner = text(node, "entity")
+    match text(node, "kind") {
+        "opaque" => fail failure("opaque expression cannot be executed"),
+        "modify" if name == "selected_value" => return,
+        "modify" if name == "blend" => {
+            let read = std.BTreeMap.new<str, ()>()
+            for child in array(node, "children") {
+                dependencies(lookup, child, seen, mut read, mut budget, depth + 1, owner.to_owned())?
+            }
+            read.remove(owner)
+            if !context.is_empty() { read.insert(context.clone(), ()) }
+            union(mut sources, read)
+            return
+        }
+        "agg" if !owner.is_empty() => sources.insert(owner.to_owned(), ()),
+        "measure_ref" => {
+            let metric = find_metric(lookup, name)?
+            let nested = nested_seen(seen, ("measure", "", name.to_owned()), "cyclic metric dependency")?
+            dependencies(lookup, metric.expression, nested, mut sources, mut budget, depth + 1, metric.entity)?
+        }
+        "field_ref" => {
+            let target = find_field(lookup, qualified_name(if owner.is_empty() { context.clone() } else { owner.to_owned() }, name.to_owned()))?
+            sources.insert(target.0.clone(), ())
+            let nested = nested_seen(seen, ("field", target.0.clone(), target.1.clone()), "cyclic calculated field dependency")?
+            if lookup.expressions.get_view(target) is .Some(expression) {
+                dependencies(lookup, expression, nested, mut sources, mut budget, depth + 1, target.0)?
+            }
+        }
+        _ => {}
+    }
+    for child in array(node, "children") {
+        dependencies(lookup, child, seen, mut sources, mut budget, depth + 1, context)?
+    }
+}
+
+priv fn resolve_expression(lookup: ModelLookup, move expression: std.json.Value, mut sources: std.BTreeMap<str, ()>, mut budget: Budget) -> std.json.Value fails { Failure } {
+    dependencies(lookup, expression, std.BTreeMap.new<(str, str, str), ()>(), mut sources, mut budget, 0, "")?
+    expression
+}
+
+priv fn resolve_field(lookup: ModelLookup, name: str, mut sources: std.BTreeMap<str, ()>, mut budget: Budget) -> std.json.Value fails { Failure } {
+    let target = find_field(lookup, name)?
+    resolve_expression(lookup, expression_node("field_ref", target.1, target.0, []), mut sources, mut budget)?
+}
+
+priv fn resolve(lookup: ModelLookup, name: str, mut sources: std.BTreeMap<str, ()>, mut budget: Budget) -> std.json.Value fails { Failure } {
+    if lookup.metrics.contains(name) {
+        return resolve_expression(lookup, expression_node("measure_ref", name, "", []), mut sources, mut budget)?
+    }
+    if lookup.parameters.contains(name) { return expression_node("parameter_ref", name, "", []) }
+    resolve_field(lookup, name, mut sources, mut budget)?
+}
+
+priv fn blended_sources(lookup: ModelLookup, node: std.json.Value, mut blended: std.BTreeMap<str, ()>, mut budget: Budget, depth: u64) fails { Failure } {
+    visit(mut budget, depth)?
+    let name = text(node, "name")
+    if text(node, "kind") == "modify" && name == "blend" { blended.insert(text(node, "entity").to_owned(), ()) }
+    if text(node, "kind") == "measure_ref" {
+        if lookup.metrics.get_view(name) is .Some(metric) {
+            blended_sources(lookup, metric.expression, mut blended, mut budget, depth + 1)?
+        }
+    }
+    for child in array(node, "children") { blended_sources(lookup, child, mut blended, mut budget, depth + 1)? }
+}
+
+priv fn sums_own_column(name: str, metric: Metric) -> bool {
+    let operands = array(metric.expression, "children")
+    if text(metric.expression, "kind") != "agg" || operands.len() != 1 || text(operands[0], "kind") != "field_ref" { return false }
+    let column = text(operands[0], "name")
+    name == column || name == "${metric.entity}.$column"
+}
+
+priv fn reads_field(seen: std.BTreeMap<(str, str, str), ()>) -> bool {
+    for identity in seen.keys_cloned() {
+        if identity.0 == "field" { return true }
+    }
+    false
+}
+
+priv fn is_fixed_lod(node: std.json.Value) -> bool { text(node, "kind") == "lod" && text(node, "name") == "fixed" }
+
+priv fn aggregated(lookup: ModelLookup, node: std.json.Value, seen: std.BTreeMap<(str, str, str), ()>, mut budget: Budget, depth: u64) -> bool fails { Failure } {
+    visit(mut budget, depth)?
+    let kind = text(node, "kind")
+    let name = text(node, "name")
+    if kind == "agg" || (kind == "modify" && (name == "in_scope" || name == "selected_value" || name == "blend")) { return true }
+    if kind == "measure_ref" {
+        let metric = find_metric(lookup, name)?
+        if sums_own_column(name, metric) && reads_field(seen) { return false }
+        let nested = nested_seen(seen, ("measure", "", name.to_owned()), "cyclic expression dependency")?
+        if aggregated(lookup, metric.expression, nested, mut budget, depth + 1)? { return true }
+    }
+    if kind == "field_ref" {
+        let target = find_field(lookup, qualified_name(text(node, "entity"), name.to_owned()))?
+        if lookup.expressions.get_view(target) is .Some(expression) {
+            if !is_fixed_lod(expression) {
+                let nested = nested_seen(seen, ("field", target.0.clone(), target.1.clone()), "cyclic expression dependency")?
+                if aggregated(lookup, expression, nested, mut budget, depth + 1)? { return true }
+            }
+        }
+    }
+    for child in array(node, "children") {
+        if aggregated(lookup, child, seen, mut budget, depth + 1)? { return true }
+    }
+    false
+}
+
+priv fn is_aggregated(lookup: ModelLookup, node: std.json.Value, mut budget: Budget) -> bool fails { Failure } {
+    aggregated(lookup, node, std.BTreeMap.new<(str, str, str), ()>(), mut budget, 0)?
+}

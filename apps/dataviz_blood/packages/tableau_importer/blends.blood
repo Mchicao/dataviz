@@ -1,0 +1,193 @@
+namespace dv.tableau_importer
+
+priv const LINK_TAG: str = "datasource-relationship"
+
+priv fn placed(d: dv.tableau_parser.xml.Document, mut s: State, table: u64) -> Vec<str> fails { Rejected } {
+    let out: Vec<str> = []
+    if child(d, table, "rows") is .Some(at) { out.push(dv.tableau_parser.trim(d.text_or(at, "").to_owned())) }
+    if child(d, table, "cols") is .Some(at) { out.push(dv.tableau_parser.trim(d.text_or(at, "").to_owned())) }
+    for node in walk(d, mut s, table)? {
+        if parent_is(d, node, "encodings") { out.push(first(d, node, ["column", "field"], "")) }
+    }
+    out
+}
+
+priv fn owns_pill(source: str, shelves: Vec<str>) -> bool {
+    let owner = "[$source].["
+    for pills in shelves {
+        for found in references(pills) {
+            if pills[found.start..found.end].starts_with(owner) && !is_virtual_pill(found.name) { return true }
+        }
+    }
+    false
+}
+
+priv fn read_blend(d: dv.tableau_parser.xml.Document, mut s: State, table: u64) -> Option<Blend> fails { Rejected } {
+    let .Some(view) = child(d, table, "view") else { return .None }
+    let used: Vec<str> = []
+    for node in elements(d, view, "datasource-dependencies") {
+        let name = attribute(d, node, "datasource")
+        if !name.is_empty() && name != "Parameters" { used.push(name) }
+    }
+    let known = std.BTreeMap.new<str, ()>()
+    for name in used { known.insert(name.clone(), ()) }
+    let names: Vec<str> = []
+    if child(d, view, "datasources") is .Some(listed) {
+        for node in d.child_elements(listed) {
+            let name = attribute(d, node, "name")
+            if known.contains(name) { names.push(name) }
+        }
+    }
+    names.append_cloned(used)
+    let sources = unique(names)
+    if sources.len() < 2 { return .None }
+    let shelves = placed(d, mut s, table)?
+    let primary = sources[0].clone()
+    for source in sources {
+        if owns_pill(source, shelves) {
+            primary = source.clone()
+            break
+        }
+    }
+    .Some(Blend { primary, sources })
+}
+
+priv fn known_links(d: dv.tableau_parser.xml.Document, mut s: State, table: u64) -> std.BTreeMap<str, ()> fails { Rejected } {
+    let out = std.BTreeMap.new<str, ()>()
+    for pills in placed(d, mut s, table)? {
+        for found in references(pills) { out.insert(pills[found.start..found.end].clone(), ()) }
+    }
+    for node in walk(d, mut s, table)? {
+        if d.has_local_name(node, "filter") {
+            out.insert(attribute(d, node, "column"), ())
+        } else if parent_is(d, node, "slices") {
+            out.insert(dv.tableau_parser.trim(d.text_or(node, "").to_owned()), ())
+        } else if d.name(node).contains("sort") {
+            for i in 0..d.attribute_count(node) { out.insert(d.attribute_value(node, i).to_owned(), ()) }
+        }
+    }
+    out
+}
+
+priv fn unplaced_links(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, blend: Blend) -> Vec<str> fails { Rejected } {
+    let known = known_links(d, mut s, table)?
+    let out: Vec<str> = []
+    let .Some(view) = child(d, table, "view") else { return out }
+    for source in elements(d, view, "datasource-dependencies") {
+        let owner = attribute(d, source, "datasource")
+        if owner == blend.primary || !blend.sources.contains(owner) { continue }
+        for node in elements(d, source, "column-instance") {
+            let pill = "[$owner].${attribute(d, node, "name")}"
+            if is_dimension_pill(pill) && attribute(d, node, "type") != "quantitative" && !known.contains(pill) {
+                out.push(dated(mut s, pill, false))
+            }
+        }
+    }
+    unique(out)
+}
+
+priv fn column_titles(children: Vec<Node>, sources: std.BTreeMap<str, ()>, is_listed: bool) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for source in children {
+        if source.kind != "datasource" || !sources.contains(source.name) { continue }
+        for column in source.children {
+            if !(column.kind is "field" | "calculation") { continue }
+            if is_listed { out.insert(dv.pycompat.strip_brackets(column.name), ()) }
+            if !is_listed && dv.pycompat.lower(string_at(column.attributes, "role") ?? "") == "measure" { continue }
+            let caption = dv.tableau_parser.trim(string_at(column.attributes, "caption") ?? "")
+            out.insert(if caption.is_empty() { dv.pycompat.strip_brackets(column.name) } else { caption }, ())
+        }
+    }
+    out
+}
+
+priv fn primaries_of(children: Vec<Node>, source: str) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for page in children {
+        let .Some(blend) = position(page.attributes, "blend") else { continue }
+        let .Some(names) = position(page.attributes, "datasources") else { continue }
+        let is_used = false
+        if page.attributes.values[names] is .List { items: listed } {
+            for i in 0..listed.len() { is_used = is_used || listed.get(i).as_str() == .Some(source.clone()) }
+        }
+        let primary = (page.attributes.values[blend].get("primary") ?? .Null).as_str() ?? ""
+        if is_used && primary != source { out.insert(primary, ()) }
+    }
+    out
+}
+
+priv fn mapped_names(d: dv.tableau_parser.xml.Document, all: Vec<u64>, source: str) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    let owner = "[$source].["
+    for node in all {
+        if !d.has_local_name(node, LINK_TAG) { continue }
+        for map in node..d.subtree_end(node) {
+            if !d.has_local_name(map, "map") { continue }
+            for side in ["key", "value"] {
+                let pill = attribute(d, map, side)
+                if !pill.starts_with(owner) || !pill.ends_with("]") { continue }
+                let parts = pill[owner.len()..pill.len() - 1].clone().split(":")
+                if parts.len() < 3 { continue }
+                let name = parts[1].clone()
+                for i in 2..parts.len() - 1 { name.push(":${parts[i]}") }
+                out.insert(name, ())
+            }
+        }
+    }
+    out
+}
+
+priv fn link_columns(d: dv.tableau_parser.xml.Document, mut s: State, all: Vec<u64>, children: Vec<Node>, source: str) -> Vec<Node> fails { Rejected } {
+    let out: Vec<Node> = []
+    let primaries = primaries_of(children, source)
+    if primaries.is_empty() { return out }
+    let own = std.BTreeMap.new<str, ()>()
+    own.insert(source.clone(), ())
+    let known = column_titles(children, own, true)
+    let shared = column_titles(children, primaries, false)
+    let mapped = mapped_names(d, all, source)
+    for node in all {
+        if !d.has_local_name(node, "datasource") || attribute(d, node, "name") != source { continue }
+        for record in node..d.subtree_end(node) {
+            if !d.has_local_name(record, "metadata-record") || attribute(d, record, "class") != "column" { continue }
+            let name = if child(d, record, "local-name") is .Some(at) { dv.pycompat.strip_brackets(trimmed_text(d, at)) } else { "" }
+            let datatype = if child(d, record, "local-type") is .Some(at) { trimmed_text(d, at) } else { "" }
+            let is_shared = shared.contains(name) && datatype is "string" | "boolean" | "date" | "datetime"
+            if name.is_empty() || known.contains(name) || !(is_shared || mapped.contains(name)) { continue }
+            known.insert(name.clone(), ())
+            let attrs = attributes()
+            put(mut attrs, "datatype", text_json(datatype))
+            put(mut attrs, "name", text_json("[$name]"))
+            put(mut attrs, "role", text_json("dimension"))
+            put(mut attrs, "type", text_json("nominal"))
+            out.push(new_node(mut s, ["datasource", source.clone(), "link", name.clone()], "field", "column", "[$name]", move attrs, .Null, [])?)
+        }
+    }
+    out
+}
+
+priv fn blend_links(d: dv.tableau_parser.xml.Document, mut s: State, all: Vec<u64>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    for node in all {
+        if !d.has_local_name(node, LINK_TAG) { continue }
+        let fields: Vec<std.json.Value> = []
+        for map in node..d.subtree_end(node) {
+            if !d.has_local_name(map, "map") || d.filled_attr(map, "key").is_none() { continue }
+            let left = dated(mut s, attribute(d, map, "key"), false)
+            let right = dated(mut s, attribute(d, map, "value"), false)
+            fields.push(texts_json([left, right]))
+        }
+        if fields.is_empty() { continue }
+        let link = attributes()
+        put(mut link, "source", text_json(attribute(d, node, "source")))
+        put(mut link, "target", text_json(attribute(d, node, "target")))
+        put(mut link, "fields", list_json(move fields))
+        let value = object(move link)
+        let key = value.encode()
+        if seen.contains(key) { continue }
+        seen.insert(move key, ())
+        out.push(move value)
+    }
+    out
+}

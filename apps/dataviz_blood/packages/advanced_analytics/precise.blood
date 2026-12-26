@@ -1,0 +1,109 @@
+namespace dv.advanced_analytics
+
+@derive(Copy)
+priv struct Wide {
+    high: f64
+    low: f64
+}
+
+priv const LN_TWO: Wide = Wide { high: 0.6931471805599453, low: 2.3190468138462996e-17 }
+
+priv fn fast_sum(a: f64, b: f64) -> Wide {
+    let high = a + b
+    Wide { high, low: b - (high - a) }
+}
+
+priv fn exact_sum(a: f64, b: f64) -> Wide {
+    let high = a + b
+    let part = high - a
+    Wide { high, low: (a - (high - part)) + (b - part) }
+}
+
+priv fn split(a: f64) -> Wide {
+    let scaled = a * 134217729.0
+    let high = scaled - (scaled - a)
+    Wide { high, low: a - high }
+}
+
+priv fn exact_product(a: f64, b: f64) -> Wide {
+    let high = a * b
+    let x = split(a)
+    let y = split(b)
+    Wide { high, low: ((x.high * y.high - high) + x.high * y.low + x.low * y.high) + x.low * y.low }
+}
+
+priv fn wide_add(a: Wide, b: Wide) -> Wide {
+    let high = exact_sum(a.high, b.high)
+    let low = exact_sum(a.low, b.low)
+    let middle = fast_sum(high.high, high.low + low.high)
+    fast_sum(middle.high, middle.low + low.low)
+}
+
+priv fn wide_mul(a: Wide, b: Wide) -> Wide {
+    let product = exact_product(a.high, b.high)
+    fast_sum(product.high, product.low + (a.high * b.low + a.low * b.high))
+}
+
+priv fn wide_div(a: Wide, b: Wide) -> Wide {
+    let first = a.high / b.high
+    let rest = wide_add(a, wide_mul(b, Wide { high: -first, low: 0.0 }))
+    let second = rest.high / b.high
+    let last = wide_add(rest, wide_mul(b, Wide { high: -second, low: 0.0 }))
+    wide_add(fast_sum(first, second), Wide { high: last.high / b.high, low: 0.0 })
+}
+
+priv fn wide(value: f64) -> Wide { Wide { high: value, low: 0.0 } }
+
+priv fn power_of_two(exponent: i64) -> f64 { std.f64.from_bits((exponent + 1023).to_u64() << 52) }
+
+@derive(Copy)
+priv struct Scaled {
+    value: Wide
+    exponent: i64
+}
+
+priv fn wide_exp(x: f64) -> Scaled {
+    let turns = std.f64.round(x / LN_TWO.high)
+    let reduced = wide_add(wide(x), wide_mul(LN_TWO, wide(-turns)))
+    let small = Wide { high: reduced.high / 256.0, low: reduced.low / 256.0 }
+    let sum = wide(1.0)
+    for i in 0..11u64 {
+        sum = wide_add(wide(1.0), wide_mul(wide_div(small, wide((11 - i).to_f64())), sum))
+    }
+    for _ in 0..8 { sum = wide_mul(sum, sum) }
+    Scaled { value: sum, exponent: turns.to_i64() }
+}
+
+pub fn exp(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x > 709.782712893384 { return std.f64.from_bits(0x7ff0000000000000) }
+    if x < -745.1332191019412 { return 0.0 }
+    if x == 0.0 { return 1.0 }
+    let out = wide_exp(x)
+    let half = out.exponent / 2
+    out.value.high * power_of_two(half) * power_of_two(out.exponent - half)
+}
+
+priv fn ln_near_one(x: f64) -> f64 {
+    let shifted = x - 1.0
+    let ratio = wide_div(wide(shifted), exact_sum(2.0, shifted))
+    let square = wide_mul(ratio, ratio)
+    let sum = wide_div(wide(1.0), wide(25.0))
+    for i in 0..12u64 {
+        sum = wide_add(wide_div(wide(1.0), wide((23 - 2 * i).to_f64())), wide_mul(square, sum))
+    }
+    2.0 * wide_mul(ratio, sum).high
+}
+
+pub fn ln(x: f64) -> f64 {
+    let rough = std.f64.ln(x)
+    if !std.f64.is_finite(rough) || x == 1.0 || x < 2.2250738585072014e-308 { return rough }
+    if std.f64.abs(x - 1.0) < 0.02 { return ln_near_one(x) }
+    let inverse = wide_exp(-rough)
+    let half = inverse.exponent / 2
+    let scaled = x * power_of_two(half) * power_of_two(inverse.exponent - half)
+    let product = wide_mul(wide(scaled), inverse.value)
+    let delta = wide_add(product, wide(-1.0))
+    let correction = wide_add(delta, wide(-0.5 * delta.high * delta.high))
+    wide_add(wide(rough), correction).high
+}

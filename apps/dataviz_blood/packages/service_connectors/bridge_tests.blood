@@ -1,0 +1,93 @@
+namespace dv.service_connectors
+
+priv fn delay(value: str, attempt: i64 = 1) -> f64 fails { ConnectorInputError } {
+    retry_delay(one_header("Retry-After", value), attempt, OPS_NOW)?
+}
+
+test "header positions ignore case" {
+    assert header_positions(["Host", "X-Test", "HOST", "Accept"], "host")? == [0, 2]
+    assert header_positions(["Accept"], "retry-after")?.is_empty()
+    assert header_positions(["host"], "Host")?.is_empty()
+}
+
+test "retry delays follow the header or back off" {
+    assert delay("2.5")? == 2.5
+    assert std.f64.to_bits(delay("-0.0")?) == 0
+    assert delay("-5")? == 0.0
+    assert delay("not-a-date", 3)? == 8.0
+    assert retry_delay(no_headers(), 2, OPS_NOW)? == 1.0
+    assert delay("inf")? == std.f64.INFINITY
+    assert delay("nan")? == 0.0
+    assert (try delay("invalid", 1024)).is_err()
+    assert delay("invalid", -1)? == 0.5
+}
+
+test "retry dates accept the three HTTP forms" {
+    let forms: Vec<str> = [
+        "Mon, 02 Nov 2026 08:14:30 GMT",
+        "Mon, 02 Nov 2026 03:14:30 -0500",
+        "02 Nov 2026 08:14:30 GMT",
+        "Monday, 02-Nov-26 08:14:30 GMT",
+        "Mon Nov  2 08:14:30 2026",
+    ]
+    for form in forms {
+        let seconds = retry_delay(one_header("retry-after", form), 1, OPS_NOW)?
+        assert seconds > 4.945678 && seconds < 4.945680
+    }
+    assert delay("Mon, 02 Nov 2026 08:14:00 GMT")? == 0.0
+    for wrong in ["Tue, 02 Nov 2026 08:14:30 GMT", "Mon, 02 Nov 2026 08:14:30", "Mon, 31 Feb 2026 08:14:30 GMT", "Mon, 02 Nov 2026 25:14:30 GMT"] {
+        assert delay(wrong, 3)? == 8.0
+    }
+}
+
+test "http outcomes retry only transient statuses within the budget" {
+    assert http_outcome(429, 0, 2)? == "retry"
+    assert http_outcome(503, 1, 2)? == "retry"
+    assert http_outcome(429, 2, 2)? == "rate_limited"
+    assert http_outcome(401, 0, 3)? == "authentication"
+    assert http_outcome(403, 0, 3)? == "authorization"
+    assert http_outcome(404, 0, 3)? == "not_found"
+    assert http_outcome(500, 0, 3)? == "source_error"
+    assert http_outcome(502, 300, 301)? == "retry"
+}
+
+test "repeated cursors are found by content" {
+    assert cursor_repeated("page-1", ["page-1"])?
+    assert !cursor_repeated("page-2", ["page-1"])?
+    let surrogate: Vec<u8> = [0xe9, 0x9b, 0xaa, 0x2d, 0xed, 0xa0, 0x80]
+    let first = std.bytes.of_str("page-1")
+    assert cursor_repeated_bytes(surrogate.view_of(), [first.clone(), surrogate.clone()])?
+    assert !cursor_repeated_bytes("page-2", [first.clone(), surrogate.clone()])?
+}
+
+test "identifiers and forms are encoded like Python" {
+    assert resource_id("a_b-.,")? == "a_b-.%2C"
+    for bad in ["..", ".", "a/b", "", "a b", "a%2f"] { assert (try resource_id(bad)).is_err() }
+    assert resource_id(std.text.repeat("a", 256))?.len() == 256
+    assert (try resource_id(std.text.repeat("a", 257))).is_err()
+    assert percent_encode("a_b-.,") == "a_b-.%2C"
+    let form = form_urlencode([("q", "'folder-1' in parents and trashed = false"), ("pageSize", "50")])
+    assert form == "q=%27folder-1%27+in+parents+and+trashed+%3D+false&pageSize=50"
+}
+
+test "rich text joins nested content up to its depth limit" {
+    assert rich_text(json("[{\"text\":\"a\"},{\"plain_text\":\"\",\"content\":[\"ignored\"]},\"雪\"]")?, 0) == "a 雪"
+    assert rich_text(json("\"kept\"")?, 12) == "kept"
+    assert rich_text(json("\"too deep\"")?, 13) == ""
+}
+
+test "contracts refuse missing identity and unbounded budgets" {
+    for bad in ["", "bad:ref", "/leading", "a b", "a=b"] { assert (try CredentialRef.new(bad)).is_err() }
+    assert (try CredentialRef.new(std.text.repeat("a", 129))).is_err()
+    let reference = CredentialRef.new("refs/source_1.0-ok")?
+    assert (try EnterpriseBinding.new("", "jira", reference, ["a"], "OPS", 1)).is_err()
+    assert (try EnterpriseBinding.new("t", "jira", reference, [], "OPS", 1)).is_err()
+    assert (try EnterpriseBinding.new("t", "jira", reference, ["a", ""], "OPS", 1)).is_err()
+    assert (try EnterpriseBinding.new("t", "jira", reference, ["a"], "OPS", 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 0, 1, 1.0, 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 10001, 1, 1.0, 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 1, 101, 1.0, 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 1, 1, 121.0, 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 1, 1, std.f64.NAN, 0)).is_err()
+    assert (try EnterpriseReadContext.new("t", "a", 1, 1, 1.0, 4)).is_err()
+}

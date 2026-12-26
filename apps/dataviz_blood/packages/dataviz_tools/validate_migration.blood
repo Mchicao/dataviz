@@ -1,0 +1,111 @@
+namespace dv.dataviz_tools
+
+priv const EVIDENCE_DIR: str = "output/validation/dataviz_sprints_01_09"
+
+priv fn verdict_rule(name: str, condition: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("regla", text(name))
+    out.push("condicion", text(condition))
+    out.finish()
+}
+
+pub fn verdict_rules() -> std.json.Value {
+    list([
+        verdict_rule("failed", "structural.estado == 'fallo' (validar_proyecto exito=False)"),
+        verdict_rule("not_evaluable", "structural.estado == 'not_evaluable' y numerica.estado == 'not_evaluable' (ningún canal aporta evidencia)"),
+        verdict_rule("migrated_full", "structural.estado == 'ok' y numerica.estado == 'evaluada_ok' y web.recomendacion != 'mejorar'"),
+        verdict_rule(
+            "migrated_partial",
+            "evidencia estructural u otra disponible, pero web.recomendacion == 'mejorar' o numerica.estado != 'evaluada_ok' (no evaluada o con diferencias)",
+        ),
+    ])
+}
+
+pub fn load_classifications(path: str) -> Option<std.BTreeMap<str, std.json.Value>> needs { std.sys.Fs } fails { Failure } {
+    if !is_file(path) { return .None }
+    let raw = read_bounded_bytes(path, REPORT_BYTES, "Classifications JSONL")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "Classifications JSONL")?
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for line in content.split("\n") {
+        if dv.tableau_parser.trim(line).is_empty() { continue }
+        let entry = parse_json(std.bytes.of_str(line)) catch { problem => fail message("Invalid JSONL in $path: ${problem.text()}") }
+        let .Some(demo) = text_of(entry, "demo") else { fail message("Classification entry missing demo field.") }
+        out.insert(demo, entry)
+    }
+    .Some(out)
+}
+
+priv fn demo_directories(corpus_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !is_dir(corpus_dir) { return out }
+    let paths: Vec<str> = list_paths(corpus_dir) catch { _ => return out }
+    for path in paths {
+        if is_dir(path) { out.push(file_name(path) ?? "") }
+    }
+    out.sort()
+    out
+}
+
+pub fn validate_migration_corpus(
+    corpus_dir: str, neutral_dir: str, dax_report: Option<str>, classifications: Option<std.BTreeMap<str, std.json.Value>>,
+) -> std.json.Value needs { std.sys.Clock, std.sys.Fs } {
+    let entries: Vec<std.json.Value> = []
+    let verdicts: Vec<str> = []
+    for directory in demo_directories(corpus_dir) {
+        let demo = demo_name(directory)
+        let structural = structural_channel(demo, neutral_dir)
+        let numeric = numeric_channel(demo, dax_report)
+        let web = web_channel(demo, classifications)
+        let verdict = decide_verdict(structural, numeric, web)
+        verdicts.push(verdict.name.clone())
+        let entry = std.json.object()
+        entry.push("demo", text(demo))
+        entry.push("structural", structural)
+        entry.push("numerica", numeric)
+        entry.push("web", web)
+        entry.push("veredicto", text(verdict.name))
+        entry.push("causas", texts(verdict.causes))
+        entries.push(entry.finish())
+    }
+    let summary = std.json.object()
+    for name in ["migrated_full", "migrated_partial", "failed", "not_evaluable"] {
+        let count: u64 = 0
+        for verdict in verdicts {
+            if verdict == name { count += 1 }
+        }
+        summary.push(name, whole(count))
+    }
+    let out = std.json.object()
+    out.push("generated_at", text(utc_now()))
+    out.push("reglas_veredicto", verdict_rules())
+    out.push("demos", list(entries))
+    out.push("summary", summary.finish())
+    out.finish()
+}
+
+pub fn validate_migration(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-migration",
+        description: "Validador integral de migracion Tableau->PowerBI->DataVIZ.",
+        args: [
+            value_arg(["--corpus"], "Corpus directory containing migrated demo folders."),
+            value_arg(["--neutral-dir"], "Directory containing neutral PBIP validation projects."),
+            value_arg(["--dax-report"], "Optional DAX numeric validation report JSON."),
+            value_arg(["--classifications"], "Optional web visual classification JSONL path."),
+            required_arg(["--out"], "Output migration validation JSON path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let classifications = load_classifications(
+        matches.or("--classifications", "$EVIDENCE_DIR/captures_web_20260823/classification_20260823.jsonl"),
+    )?
+    let result = validate_migration_corpus(
+        matches.or("--corpus", "output/dataviz_demo/corpus"), matches.or("--neutral-dir", "output/neutral_validation"),
+        .Some(matches.or("--dax-report", "$EVIDENCE_DIR/dax_numeric_report_20260823.json")), classifications,
+    )
+    let target = matches.text("--out")
+    write_text_file(target, json_pretty(result))?
+    say(member(result, "summary").encode())?
+    say("Salida: $target")?
+    0
+}

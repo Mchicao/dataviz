@@ -1,0 +1,192 @@
+namespace dv.dataviz_tools
+
+priv fn bilingual(en: str, es: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("en", text(en))
+    out.push("es", text(es))
+    out.finish()
+}
+
+priv fn only_page(visuals: Vec<std.json.Value>, page: std.json.Value) -> Vec<std.json.Value> {
+    let kept: Vec<std.json.Value> = []
+    for visual in visuals {
+        if same_value(member(visual, "page"), member(page, "page_id")) { kept.push(visual.clone()) }
+    }
+    kept
+}
+
+priv fn page_results(results: std.json.Value, visuals: Vec<std.json.Value>) -> std.json.Value fails { Failure } {
+    let names = std.BTreeMap.new<str, bool>()
+    for visual in visuals { names.insert(text_of(visual, "name") ?? fail broken_showcase(), true) }
+    if !results.is_object() { fail broken_showcase() }
+    let out = std.json.object()
+    let count: u64 = 0
+    for name in keys_of(results) {
+        if !names.contains(name) { continue }
+        out.push(name, member(results, name))
+        count += 1
+    }
+    if count != 2 { fail broken_showcase() }
+    out.finish()
+}
+
+priv fn page_variant(page: std.json.Value, held: std.json.Value) -> std.json.Value fails { Failure } {
+    if !text_is(held, "verdict", "pass") { fail message("Cannot export failed numerical cases") }
+    let runtime = member(held, "runtime")
+    let plan = member(runtime, "plan")
+    let visuals = only_page(showcase_list(plan, "visuals")?, page)
+    if visuals.len() != 2 { fail broken_showcase() }
+    let stored = member(runtime, "results")
+    let results = page_results(member(stored, "visuals"), visuals)?
+    let group = "profit_by_month"
+    for name in keys_of(results) {
+        if has(member(results, name), "field:Category") { group = "revenue_by_category" }
+    }
+    let totals = member(member(held, "oracle"), group)
+    if !totals.is_object() { fail broken_showcase() }
+    let values: Vec<std.json.Value> = []
+    for name in keys_of(totals) {
+        let entry = std.json.object()
+        entry.push("label", bilingual(name, name))
+        entry.push("value", member(totals, name))
+        values.push(entry.finish())
+    }
+    runtime = with_member(runtime, "plan", with_member(plan, "visuals", list(visuals)))
+    runtime = with_member(runtime, "results", with_member(stored, "visuals", results))
+    let out = std.json.object()
+    out.push("filter", text(text_or(held, "region", "all")))
+    out.push("runtime", runtime)
+    out.push("sourceValues", list(values))
+    out.finish()
+}
+
+priv fn region_options() -> std.json.Value {
+    let labels = [
+        bilingual("All regions", "Todas las regiones"),
+        bilingual("North", "Norte"),
+        bilingual("South", "Sur"),
+        bilingual("West", "Oeste"),
+        bilingual("Empty selection", "Selección vacía"),
+    ]
+    let regions = showcase_regions()
+    let out: Vec<std.json.Value> = []
+    for i in 0..regions.len() {
+        let option = std.json.object()
+        let chosen = regions[i].clone()
+        option.push("value", text(chosen ?? "all"))
+        option.push("label", labels[i])
+        out.push(option.finish())
+    }
+    list(out)
+}
+
+priv fn showcase_page(page: std.json.Value, cases: Vec<std.json.Value>) -> std.json.Value fails { Failure } {
+    let variants: Vec<std.json.Value> = []
+    for held in cases { variants.push(page_variant(page, held)?) }
+    if variants.len() != 5 { fail broken_showcase() }
+    let name = text_of(page, "name") ?? fail broken_showcase()
+    let out = std.json.object()
+    out.push("id", member(page, "page_id"))
+    out.push("title", bilingual(name, name))
+    out.push("width", member(page, "width"))
+    out.push("height", member(page, "height"))
+    out.push("variants", list(variants))
+    out.finish()
+}
+
+priv fn showcase_pages(source: std.json.Value) -> std.json.Value fails { Failure } {
+    let first: Vec<std.json.Value> = []
+    let rest: Vec<std.json.Value> = []
+    for page in showcase_list(member(source, "presentation_ir"), "pages")? {
+        let built = showcase_page(page, showcase_list(source, "cases")?)?
+        if text_is(page, "name", "Overview") { first.push(built) } else { rest.push(built) }
+    }
+    if first.len() + rest.len() != 2 { fail broken_showcase() }
+    for page in rest { first.push(page.clone()) }
+    list(first)
+}
+
+priv fn mapping(kind: str, source: str, destination: str, en: str, es: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text(kind))
+    out.push("source", text(source))
+    out.push("destination", text(destination))
+    out.push("note", bilingual(en, es))
+    out.finish()
+}
+
+priv fn evidence_entry(dimension: str, status: str, reference: Option<std.json.Value>, en: str, es: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("dimension", text(dimension))
+    out.push("status", text(status))
+    if reference is .Some(held) { out.push("reference", held) }
+    out.push("detail", bilingual(en, es))
+    out.finish()
+}
+
+priv fn showcase_mappings(table: str) -> std.json.Value {
+    list([
+        mapping("metric", "SUM($table[Revenue])", "measure:TotalRevenue", "Revenue summed before rendering", "Ingresos sumados antes de mostrar los datos"),
+        mapping("metric", "SUM($table[Revenue]) - SUM($table[Cost])", "measure:GrossProfit", "Revenue minus cost", "Ingresos menos costos"),
+        mapping("filter", "Region", "field:Region", "Filters input rows before grouping", "Filtra las filas antes de agrupar"),
+    ])
+}
+
+priv fn showcase_evidence(reference: std.json.Value) -> std.json.Value {
+    list([
+        evidence_entry("structural", "partial", .Some(reference.clone()),
+            "Native import and compilation completed. Desktop was not exercised.",
+            "Importación y compilación nativas completadas. Sin pruebas en Desktop."),
+        evidence_entry("numerical", "passed", .Some(reference.clone()),
+            "Checked totals and groups for five selections against 12 original synthetic rows.",
+            "Totales y grupos de cinco selecciones verificados con las 12 filas sintéticas originales."),
+        evidence_entry("runtime", "partial", .Some(reference.clone()),
+            "The browser replays precomputed results from local Rust queries.",
+            "El navegador reproduce resultados precalculados con consultas locales en Rust."),
+        evidence_entry("visual", "requires_manual_review", .None,
+            "Source illustrations require comparison with vendor captures.",
+            "Las ilustraciones requieren comparación con capturas del proveedor."),
+        evidence_entry("operational", "not_run", .None,
+            "Hosted isolation, refresh and recovery remain unverified.",
+            "Falta verificar el aislamiento, la actualización y la recuperación en la nube."),
+    ])
+}
+
+priv fn showcase_example(artifact: std.json.Value, source: std.json.Value) -> std.json.Value fails { Failure } {
+    let pages = showcase_pages(source)?
+    let reference = std.json.object()
+    reference.push("source", text("Demos/migration_showcase/${text_of(source, "entry") ?? fail broken_showcase()}"))
+    reference.push("sha256", member(source, "source_sha256"))
+    reference.push("timestamp", member(artifact, "generated_at"))
+    let power_bi = text_is(source, "origin", "power_bi")
+    let filter = std.json.object()
+    filter.push("label", bilingual("Region", "Región"))
+    filter.push("options", region_options())
+    let out = std.json.object()
+    out.push("id", text(if power_bi { "power-bi" } else { "tableau" }))
+    out.push("title", bilingual("Synthetic retail / Q1 2026", "Comercio ficticio / T1 2026"))
+    out.push("filter", filter.finish())
+    out.push("pages", pages)
+    out.push("mappings", showcase_mappings(if power_bi { "Orders" } else { "" }))
+    out.push("evidence", showcase_evidence(reference.finish()))
+    out.finish()
+}
+
+pub fn ui_artifact(artifact: std.json.Value) -> std.json.Value fails { Failure } {
+    if !text_is(artifact, "origin", "original_synthetic") || !text_is(artifact, "schema_version", "1.0.0") || !text_is(artifact, "source_sha256", SHOWCASE_HASH) {
+        fail broken_showcase()
+    }
+    let examples: Vec<std.json.Value> = []
+    for source in showcase_list(artifact, "sources")? { examples.push(showcase_example(artifact, source)?) }
+    if examples.len() != 2 { fail broken_showcase() }
+    let out = std.json.object()
+    out.push("schema_version", text("migration-showcase/1"))
+    out.push("kind", text("migration_artifact"))
+    out.push("id", member(artifact, "artifact_version"))
+    out.push("examples", list(examples))
+    out.push("description", bilingual(
+        "DataVIZ imported and queried both synthetic sources. Region replaces the original filter. Each page replays the selected results. Source views are illustrations.",
+        "DataVIZ importó y consultó ambos orígenes sintéticos. Región sustituye el filtro original. Cada página reproduce los resultados seleccionados. Las vistas de origen son ilustraciones.",
+    ))
+    out.finish()
+}

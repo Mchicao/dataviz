@@ -1,0 +1,89 @@
+namespace dv.store_platform
+
+priv fn parsed(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn sample() -> std.json.Value fails { std.json.Bad } {
+    parsed("{\"z\":[null,true,0,-7,0.1,1e300,-2.5,5e-324,-0.0,12345678901234567890],\"a\":{\"ñ\":\"\\u0001\\\"\\\\\\n\u{7f}😀\"},\"e\":1e-7,\"f\":1e16,\"g\":1.0}")?
+}
+
+priv fn status_of<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> u16 {
+    match outcome {
+        .Ok(_) => 0
+        .Err(problem) => problem.status
+    }
+}
+
+test "canonical JSON matches Python byte for byte" {
+    let expected = "{\"a\":{\"ñ\":\"\\u0001\\\"\\\\\\n\u{7f}😀\"},\"e\":1e-07,\"f\":1e+16,\"g\":1.0,\"z\":[null,true,0,-7,0.1,1e+300,-2.5,5e-324,-0.0,12345678901234567890]}"
+    assert canonical_json(sample()?)?.to_str()? == expected
+    assert canonical_sha256(sample()?)? == "ba48c258e157cd94bd23da4a9aec40a0f445245d105b7a78ad7cdce79a9adbc6"
+}
+
+test "the job fingerprint matches Python and unifies equal numbers" {
+    assert job_input_sha256(sample()?)? == "9f806785886169c04d56d0b88506485c4f0c9028337431a0f835510412becd24"
+    let whole = job_input_sha256(parsed("{\"a\":1}")?)?
+    assert job_input_sha256(parsed("{\"a\":true}")?)? == whole
+    assert job_input_sha256(parsed("{\"a\":1.0}")?)? == whole
+    assert job_input_sha256(parsed("{\"a\":\"1\"}")?)? != whole
+}
+
+test "runtime tokens match Python" {
+    assert runtime_materialization_token("ten\"ñ", "v😀", "12:(0,1)") == "6fb21fc9c708df6e0f6d09a78aa49a97dcf57cb647e6901705873eba82ff8dac"
+    assert runtime_materialization_token("t\u{7f}", "v", "1:(0,1)") == "cae2bb8f6d644bf217592a350717d0ea77647a0056ef33d6b220675c005b566c"
+}
+
+test "advisory keys match Python" {
+    assert advisory_key("dataviz:lifecycle:tenant-a") == 8128585017601980724
+    assert advisory_key("dataviz:workspace-membership:tenant-a") == 7794710696907522881
+}
+
+test "non finite numbers are rejected" {
+    let overflow = parsed("[1e999]")?
+    assert status_of(try canonical_json(overflow)) == 400
+    assert status_of(try job_input_sha256(overflow)) == 400
+}
+
+test "only lowercase hexadecimal digests are accepted" {
+    assert is_sha256(std.text.repeat("a", 64))
+    assert !is_sha256(std.text.repeat("A", 64))
+    assert !is_sha256(std.text.repeat("a", 63))
+    assert !is_sha256(std.text.repeat("g", 64))
+}
+
+test "stored inputs compare like Python values" {
+    assert python_values_equal(parsed("{\"a\":[1,true,-0]}")?, parsed("{\"a\":[1.0,1,0]}")?)
+    assert python_values_equal(parsed("1e2")?, parsed("100")?)
+    assert !python_values_equal(parsed("0.5")?, parsed("0")?)
+    assert !python_values_equal(parsed("\"1\"")?, parsed("1")?)
+    assert !python_values_equal(parsed("{\"a\":1}")?, parsed("{\"a\":1,\"b\":2}")?)
+    assert !python_values_equal(parsed("null")?, parsed("false")?)
+}
+
+test "exact integers exclude floats and overflow" {
+    assert exact_integer(parsed("7")?) == .Some(7)
+    assert exact_integer(parsed("7.0")?) is .None
+    assert exact_integer(parsed("true")?) is .None
+    assert exact_integer(parsed("9223372036854775808")?) is .None
+}
+
+test "stored numbers keep their type and digest" {
+    let cases = [
+        ("1e16", "10000000000000000.0"),
+        ("-1.5E+17", "-150000000000000000.0"),
+        ("1.2345678901234568e16", "12345678901234568.0"),
+        ("1.5e1", "15.0"),
+        ("1e-7", "1e-7"),
+        ("0.1", "0.1"),
+        ("10000000000000000", "10000000000000000"),
+        ("10000000000000000.0", "10000000000000000.0"),
+    ]
+    for (token, expected) in cases {
+        let original = parsed(token)?
+        let stored = stored_numbers(original)
+        assert stored.encode() == expected
+        assert canonical_sha256(stored)? == canonical_sha256(original)?
+    }
+    let nested = stored_numbers(parsed("{\"a\":[-0.0,0e5,{\"b\":1e300}]}")?)
+    assert nested.encode() == "{\"a\":[0.0,0.0,{\"b\":1${std.text.repeat("0", 300)}.0}]}"
+    assert status_of(try canonical_json(stored_numbers(parsed("1e999")?))) == 400
+}

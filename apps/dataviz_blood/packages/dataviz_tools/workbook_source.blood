@@ -1,0 +1,86 @@
+namespace dv.dataviz_tools
+
+priv const TWBX_PROTOCOL: str = "dataviz.twbx_extractor.v1"
+priv const TWBX_ARCHIVE_BYTES: u64 = 1073741824
+priv const TWBX_MEMBERS: u64 = 10000
+priv const TWBX_TWB_BYTES: u64 = 67108864
+priv const TWBX_FILE_BYTES: u64 = 524288000
+priv const TWBX_TOTAL_BYTES: u64 = 1073741824
+
+pub struct WorkbookSource {
+    pub xml: str
+    pub sha256: str
+}
+
+priv fn planner_request(entries: Vec<ZipEntry>, archive_size: u64, max_xml: u64) -> str {
+    let rows: Vec<std.json.Value> = []
+    for entry in entries {
+        let row = std.json.object()
+        row.push("filename", text(entry.name()))
+        row.push("external_attr", whole(entry.external.to_u64()))
+        row.push("file_size", whole(entry.size))
+        row.push("compress_size", whole(entry.compressed))
+        row.push("is_dir", flag(entry.is_dir()))
+        rows.push(row.finish())
+    }
+    let request = std.json.object()
+    request.push("protocol", text(TWBX_PROTOCOL))
+    request.push("op", text("plan_selective_twb"))
+    request.push("output_dir", text("in-memory"))
+    request.push("is_windows", flag(false))
+    request.push("archive_size", whole(archive_size))
+    request.push("max_archive_bytes", whole(TWBX_ARCHIVE_BYTES))
+    request.push("max_members", whole(TWBX_MEMBERS))
+    request.push("max_twb_bytes", whole(std.num.min(max_xml, TWBX_TWB_BYTES)))
+    request.push("max_file_bytes", whole(TWBX_FILE_BYTES))
+    request.push("max_total_bytes", whole(TWBX_TOTAL_BYTES))
+    request.push("max_ratio", .Number { value: std.json.Number { text: "100.0" } })
+    request.push("max_ratio_text", text("100.0"))
+    request.push("entries", list(rows))
+    request.finish().encode()
+}
+
+priv fn planned_index(entries: Vec<ZipEntry>, archive_size: u64, max_xml: u64) -> u64 fails { Failure } {
+    let raw = dv.twbx_extractor.run(std.bytes.of_str(planner_request(entries, archive_size, max_xml)))
+    let response = parse_json(raw.view_of()) catch { problem => fail message("Invalid TWBX planner response: ${problem.text()}") }
+    if !accepted(response) {
+        let found = if has(response, "message") { member(response, "message") } else { member(response, "reason") }
+        fail message(found.as_str() ?? "TWBX extraction rejected")
+    }
+    u64_of(response, "twb_index") ?? fail message("TWBX planner response missing twb_index")
+}
+
+priv fn packaged_workbook(raw: [u8], max_xml: u64) -> str fails { Failure } {
+    let entries = read_zip_directory(raw) catch { problem => fail message("Invalid TWBX archive: ${problem.text}") }
+    for entry in entries {
+        let _ = entry.data_start(raw) catch { problem => fail message("Invalid TWBX entry: ${problem.text}") }
+    }
+    let index = planned_index(entries, raw.len, max_xml)?
+    if index >= entries.len() { fail message("Failed to open TWB entry: specified file not found in archive") }
+    if entries[index].encrypted {
+        fail message("Failed to open TWB entry: unsupported Zip archive: Password required to decrypt file")
+    }
+    let workbook = entries[index].read(raw) catch { problem => fail message("Failed to read TWB entry: ${problem.text}") }
+    if workbook.len() > max_xml { fail message("Extracted TWB exceeds XML byte budget.") }
+    decode_utf8_strip_bom(workbook.view_of(), "Extracted TWB")?
+}
+
+pub fn read_twb_xml(path: str, max_xml: u64, max_source: u64) -> WorkbookSource needs { std.sys.Fs } fails { Failure } {
+    if is_link(path) { fail message("Tableau source must not be a symlink or junction.") }
+    let resolved = canonicalize(path)?
+    let entry = std.sys.Fs.lstat(resolved) catch { problem => fail io_failure(resolved, problem) }
+    if entry.kind != std.sys.FileKind.File { fail message("Tableau source must be a regular file: $resolved") }
+    if entry.len > max_source { fail message("Tableau source file exceeds byte budget.") }
+    let suffix = lower_extension(resolved)
+    match suffix {
+        "twb" => {
+            let raw = read_bounded_bytes(resolved, max_xml, "TWB source")?
+            WorkbookSource { xml: decode_utf8_strip_bom(raw.view_of(), "TWB source")?, sha256: sha256_upper(raw.view_of()) }
+        }
+        "twbx" => {
+            let raw = read_bounded_bytes(resolved, max_source, "TWBX source")?
+            WorkbookSource { xml: packaged_workbook(raw.view_of(), max_xml)?, sha256: sha256_upper(raw.view_of()) }
+        }
+        _ => fail message("Unsupported Tableau source suffix: .$suffix"),
+    }
+}

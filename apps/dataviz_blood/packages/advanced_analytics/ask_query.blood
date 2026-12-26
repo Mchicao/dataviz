@@ -1,0 +1,146 @@
+namespace dv.advanced_analytics
+
+priv struct Selection {
+    select: Vec<std.json.Value>
+    groups: Vec<std.json.Value>
+    aliases: Vec<str>
+}
+
+priv fn named_field(item: Named) -> std.json.Value {
+    field_reference(FieldName { entity: item.entity.clone(), name: item.name.clone() })
+}
+
+priv fn measure_reference(measure: Named) -> std.json.Value {
+    let out = std.json.object()
+    out.push("kind", text("measure_ref"))
+    out.push("name", text(measure.name))
+    if !measure.entity.is_empty() { out.push("entity", text(measure.entity)) }
+    out.finish()
+}
+
+priv fn selected(alias: str, move expression: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("alias", text(alias))
+    out.push("expression", expression)
+    out.finish()
+}
+
+priv fn sort_item(move expression: std.json.Value, descending: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("expression", expression)
+    out.push("direction", text(if descending { "desc" } else { "asc" }))
+    out.finish()
+}
+
+priv fn selection(catalog: Catalog, value: Interpretation) -> Selection {
+    let out = Selection { select: [], groups: [], aliases: [] }
+    for group in value.groups {
+        let expression = named_field(catalog.fields[group.field])
+        let alias = catalog.fields[group.field].name.clone()
+        if group.grain is .Some(grain) {
+            let call = std.json.object()
+            call.push("kind", text("func"))
+            call.push("name", text(GRAINS[grain]))
+            call.push("children", list([expression]))
+            expression = call.finish()
+            alias = "$alias (${GRAINS[grain]})"
+        }
+        out.select.push(selected(alias, expression.clone()))
+        out.groups.push(expression)
+        out.aliases.push(alias)
+    }
+    let measure = catalog.measures[value.measure].name.clone()
+    let alias = if out.aliases.contains(measure) { "$measure (value)" } else { measure }
+    out.select.push(selected(alias, measure_reference(catalog.measures[value.measure])))
+    out.aliases.push(alias)
+    out
+}
+
+priv fn filter_json(catalog: Catalog, filter: Filter) -> std.json.Value {
+    let values: Vec<std.json.Value> = [value.clone() for value in filter.values if !value.is_null()]
+    let has_null = values.len() != filter.values.len()
+    let out = std.json.object()
+    let op = "in"
+    if values.is_empty() {
+        op = "is_null"
+    } else if has_null {
+        values = filter.values.clone()
+    } else if values.len() == 1 {
+        op = "eq"
+    }
+    out.push("op", text(op))
+    out.push("expression", named_field(catalog.fields[filter.field]))
+    out.push("values", list(values))
+    out.finish()
+}
+
+priv fn top_json(top: Option<Top>) -> std.json.Value {
+    let .Some(found) = top else { return .Null }
+    let out = std.json.object()
+    out.push("count", whole(found.count))
+    out.push("direction", text(if found.descending { "desc" } else { "asc" }))
+    out.finish()
+}
+
+priv fn field_entry(item: Named) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("name", text(item.name))
+    out.push("entity", text(item.entity))
+    out
+}
+
+priv fn interpretation_json(catalog: Catalog, value: Interpretation) -> std.json.Value {
+    let groups: Vec<std.json.Value> = []
+    for group in value.groups {
+        let entry = field_entry(catalog.fields[group.field])
+        entry.push("grain", if group.grain is .Some(grain) { text(GRAINS[grain]) } else { .Null })
+        groups.push(entry.finish())
+    }
+    let filters: Vec<std.json.Value> = []
+    for filter in value.filters {
+        let entry = field_entry(catalog.fields[filter.field])
+        entry.push("values", list(filter.values.clone()))
+        filters.push(entry.finish())
+    }
+    let out = std.json.object()
+    out.push("measure", field_entry(catalog.measures[value.measure]).finish())
+    out.push("group_by", list(groups))
+    out.push("filters", list(filters))
+    out.push("top", top_json(value.top))
+    out.finish()
+}
+
+priv fn answered(catalog: Catalog, datasource: str, value: Interpretation, follow_up: bool) -> std.json.Value {
+    let chosen = selection(catalog, value)
+    let temporal = !value.groups.is_empty() && (value.groups[0].grain.is_some() || catalog.fields[value.groups[0].field].temporal)
+    let sort: Vec<std.json.Value> = []
+    let measure = measure_reference(catalog.measures[value.measure])
+    if value.top is .Some(top) {
+        sort.push(sort_item(measure, top.descending))
+    } else if temporal {
+        sort.push(sort_item(chosen.groups[0].clone(), false))
+    } else if !value.groups.is_empty() {
+        sort.push(sort_item(measure, true))
+    }
+    let intent = "pivot_matrix"
+    if value.groups.is_empty() {
+        intent = "kpi_card"
+    } else if value.groups.len() == 1 {
+        intent = if temporal && value.top.is_none() { "line" } else { "bar" }
+    }
+    let query = std.json.object()
+    query.push("from_datasource", text(datasource))
+    query.push("select", list(chosen.select))
+    query.push("filters", list([filter_json(catalog, filter) for filter in value.filters]))
+    query.push("group_by", list(chosen.groups))
+    query.push("sort_by", list(sort))
+    query.push("limit", if value.top is .Some(top) { whole(top.count) } else { .Null })
+    let out = std.json.object()
+    out.push("status", text("answered"))
+    out.push("follow_up", flag(follow_up))
+    out.push("interpretation", interpretation_json(catalog, value))
+    out.push("query", query.finish())
+    out.push("aliases", texts(chosen.aliases))
+    out.push("intent", text(intent))
+    out.finish()
+}

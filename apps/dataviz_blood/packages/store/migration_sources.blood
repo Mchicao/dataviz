@@ -1,0 +1,2144 @@
+namespace dv.store
+
+priv fn migration_0001() -> str {
+    r#"BEGIN;
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version integer PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE tenants (
+    id text PRIMARY KEY CHECK (id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+    quotas jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE projects (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    id text NOT NULL,
+    name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+    description text CHECK (length(description) <= 500),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE versions (
+    tenant_id text NOT NULL,
+    project_id text NOT NULL,
+    id text NOT NULL,
+    version_number integer NOT NULL CHECK (version_number > 0),
+    checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'),
+    is_active boolean NOT NULL DEFAULT true,
+    render_plan jsonb,
+    runtime_results jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, project_id, version_number),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE jobs (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    project_id text NOT NULL,
+    version_id text NOT NULL,
+    job_type text NOT NULL,
+    input jsonb NOT NULL,
+    status text NOT NULL CHECK (status IN ('PENDING','RUNNING','COMPLETED','FAILED','CANCELLED')),
+    idempotency_key text NOT NULL,
+    lease_token text,
+    lease_expires_at timestamptz,
+    attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+    checkpoint jsonb,
+    result jsonb,
+    error_code text,
+    error_message text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    completed_at timestamptz,
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, idempotency_key),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, version_id) REFERENCES versions(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX jobs_claim_idx ON jobs (created_at)
+    WHERE status = 'PENDING';
+
+CREATE TABLE role_assignments (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    principal_id text NOT NULL,
+    scope text NOT NULL CHECK (scope IN ('organization','project','version')),
+    resource_id text NOT NULL,
+    role text NOT NULL CHECK (role IN ('viewer','editor','owner')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, principal_id, scope, resource_id)
+);
+
+CREATE TABLE api_quotas (
+    tenant_id text PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
+    requests_per_minute integer NOT NULL DEFAULT 120 CHECK (requests_per_minute >= 0),
+    requests_per_day integer NOT NULL DEFAULT 10000 CHECK (requests_per_day >= 0),
+    concurrent_jobs integer NOT NULL DEFAULT 3 CHECK (concurrent_jobs >= 0)
+);
+
+CREATE TABLE api_usage (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    bucket_kind text NOT NULL CHECK (bucket_kind IN ('minute','day')),
+    bucket_start timestamptz NOT NULL,
+    request_count integer NOT NULL CHECK (request_count >= 0),
+    PRIMARY KEY (tenant_id, bucket_kind, bucket_start)
+);
+
+ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE role_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api_quotas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenants FORCE ROW LEVEL SECURITY;
+ALTER TABLE projects FORCE ROW LEVEL SECURITY;
+ALTER TABLE versions FORCE ROW LEVEL SECURITY;
+ALTER TABLE jobs FORCE ROW LEVEL SECURITY;
+ALTER TABLE role_assignments FORCE ROW LEVEL SECURITY;
+ALTER TABLE api_quotas FORCE ROW LEVEL SECURITY;
+ALTER TABLE api_usage FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation ON tenants
+    USING (id = current_setting('app.tenant_id', true))
+    WITH CHECK (id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON projects
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON versions
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON jobs
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON role_assignments
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON api_quotas
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON api_usage
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+INSERT INTO schema_migrations(version) VALUES (1);
+COMMIT;
+"#
+}
+
+priv fn migration_0002() -> str {
+    r#"BEGIN;
+
+ALTER TABLE versions
+    ADD COLUMN IF NOT EXISTS datasets jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+INSERT INTO schema_migrations(version) VALUES (2)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0003() -> str {
+    r#"BEGIN;
+
+ALTER TABLE versions ADD COLUMN IF NOT EXISTS credential_scan jsonb;
+
+INSERT INTO schema_migrations(version) VALUES (3);
+COMMIT;
+"#
+}
+
+priv fn migration_0004() -> str {
+    r#"BEGIN;
+
+ALTER TABLE versions ADD COLUMN IF NOT EXISTS semantic_model jsonb;
+
+INSERT INTO schema_migrations(version) VALUES (4)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0006() -> str {
+    r#"BEGIN;
+
+
+
+
+
+
+CREATE TABLE agent_proposals (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    proposal_id text NOT NULL CHECK (proposal_id ~ '^[0-9a-f]{32}$'),
+    doc_id text NOT NULL CHECK (doc_id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    base_version integer NOT NULL CHECK (base_version > 0),
+    base_checksum text CHECK (base_checksum IS NULL OR base_checksum ~ '^[0-9a-f]{64}$'),
+    head_checksum text CHECK (head_checksum IS NULL OR head_checksum ~ '^[0-9a-f]{64}$'),
+    proposal_payload jsonb NOT NULL,
+    proposal_sha256 text NOT NULL CHECK (proposal_sha256 ~ '^[0-9a-f]{64}$'),
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
+    author text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    decided_by text,
+    decided_at timestamptz,
+    PRIMARY KEY (tenant_id, proposal_id)
+);
+CREATE INDEX agent_proposals_doc_status_idx
+    ON agent_proposals (tenant_id, doc_id, status);
+
+
+CREATE TABLE publication_candidates (
+    id text NOT NULL CHECK (id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    tenant_id text NOT NULL,
+    organization_id text NOT NULL CHECK (organization_id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    project_id text NOT NULL CHECK (project_id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    target_version integer NOT NULL CHECK (target_version > 0),
+    expected_published_version integer CHECK (
+        expected_published_version IS NULL OR expected_published_version > 0
+    ),
+    kind text NOT NULL CHECK (kind IN ('publish','rollback')),
+    target_checksum text NOT NULL CHECK (target_checksum ~ '^[0-9a-f]{64}$'),
+    diff_sha256 text NOT NULL CHECK (diff_sha256 ~ '^[0-9a-f]{64}$'),
+    requested_by text NOT NULL CHECK (length(requested_by) BETWEEN 1 AND 200),
+    requested_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id) ON DELETE CASCADE
+);
+CREATE INDEX publication_candidates_project_idx
+    ON publication_candidates (tenant_id, project_id, requested_at);
+
+
+CREATE TABLE publication_approvals (
+    id text NOT NULL CHECK (id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    candidate_id text NOT NULL CHECK (candidate_id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    tenant_id text NOT NULL,
+    organization_id text NOT NULL,
+    project_id text NOT NULL,
+    target_version integer NOT NULL CHECK (target_version > 0),
+    kind text NOT NULL CHECK (kind IN ('publish','rollback')),
+    target_checksum text NOT NULL CHECK (target_checksum ~ '^[0-9a-f]{64}$'),
+    diff_sha256 text NOT NULL CHECK (diff_sha256 ~ '^[0-9a-f]{64}$'),
+    approved_by text NOT NULL CHECK (length(approved_by) BETWEEN 1 AND 200),
+    approved_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, candidate_id),
+    FOREIGN KEY (tenant_id, candidate_id)
+        REFERENCES publication_candidates(tenant_id, id) ON DELETE CASCADE
+);
+
+
+
+CREATE TABLE publication_records (
+    id text NOT NULL CHECK (id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    candidate_id text NOT NULL,
+    approval_id text NOT NULL CHECK (approval_id ~ '^[A-Za-z0-9_-]{1,128}$'),
+    tenant_id text NOT NULL,
+    organization_id text NOT NULL,
+    project_id text NOT NULL,
+    previous_version integer CHECK (previous_version IS NULL OR previous_version > 0),
+    target_version integer NOT NULL CHECK (target_version > 0),
+    kind text NOT NULL CHECK (kind IN ('publish','rollback')),
+    target_checksum text NOT NULL CHECK (target_checksum ~ '^[0-9a-f]{64}$'),
+    diff_sha256 text NOT NULL CHECK (diff_sha256 ~ '^[0-9a-f]{64}$'),
+    approved_by text NOT NULL CHECK (length(approved_by) BETWEEN 1 AND 200),
+    approved_at timestamptz NOT NULL,
+    published_by text NOT NULL CHECK (length(published_by) BETWEEN 1 AND 200),
+    published_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, approval_id),
+    FOREIGN KEY (tenant_id, candidate_id) REFERENCES publication_candidates(tenant_id, id)
+        ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, approval_id) REFERENCES publication_approvals(tenant_id, id)
+        ON DELETE RESTRICT
+);
+CREATE INDEX publication_records_project_idx
+    ON publication_records (tenant_id, project_id, published_at);
+
+
+
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS published_version integer
+    CHECK (published_version IS NULL OR published_version > 0);
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS published_record_id text
+    CHECK (published_record_id ~ '^[A-Za-z0-9_-]{1,128}$');
+ALTER TABLE projects ADD CONSTRAINT projects_published_pointer_together
+    CHECK ((published_version IS NULL) = (published_record_id IS NULL));
+ALTER TABLE projects ADD CONSTRAINT projects_published_record_fk
+    FOREIGN KEY (tenant_id, published_record_id) REFERENCES publication_records(tenant_id, id);
+
+
+ALTER TABLE agent_proposals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE publication_candidates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE publication_approvals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE publication_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent_proposals FORCE ROW LEVEL SECURITY;
+ALTER TABLE publication_candidates FORCE ROW LEVEL SECURITY;
+ALTER TABLE publication_approvals FORCE ROW LEVEL SECURITY;
+ALTER TABLE publication_records FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON agent_proposals
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON publication_candidates
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON publication_approvals
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY tenant_isolation ON publication_records
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+
+CREATE FUNCTION block_publication_record_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'publication_records is append-only';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER publication_records_append_only
+    BEFORE UPDATE OR DELETE ON publication_records
+    FOR EACH ROW EXECUTE FUNCTION block_publication_record_mutation();
+
+INSERT INTO schema_migrations(version) VALUES (6)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;"#
+}
+
+priv fn migration_0007() -> str {
+    r#"BEGIN;
+
+
+
+
+ALTER TABLE versions
+    ADD COLUMN IF NOT EXISTS presentation_ir jsonb,
+    ADD COLUMN IF NOT EXISTS interaction_ir jsonb;
+
+ALTER TABLE versions
+    ADD CONSTRAINT versions_presentation_ir_object
+    CHECK (presentation_ir IS NULL OR jsonb_typeof(presentation_ir) = 'object');
+ALTER TABLE versions
+    ADD CONSTRAINT versions_interaction_ir_object
+    CHECK (interaction_ir IS NULL OR jsonb_typeof(interaction_ir) = 'object');
+
+
+
+
+ALTER TABLE publication_candidates
+    ADD CONSTRAINT publication_candidates_target_version_fk
+    FOREIGN KEY (tenant_id, project_id, target_version)
+    REFERENCES versions(tenant_id, project_id, version_number)
+    ON DELETE RESTRICT
+    NOT VALID;
+
+INSERT INTO schema_migrations(version) VALUES (7)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0008() -> str {
+    r#"BEGIN;
+
+ALTER TABLE agent_proposals
+    ADD COLUMN IF NOT EXISTS project_id text,
+    ADD COLUMN IF NOT EXISTS proposal_type text,
+    ADD COLUMN IF NOT EXISTS draft_version_id text;
+
+ALTER TABLE agent_proposals
+    ADD CONSTRAINT agent_proposals_proposal_type_check
+    CHECK (proposal_type IS NULL OR proposal_type IN ('authoring'));
+
+CREATE UNIQUE INDEX IF NOT EXISTS agent_proposals_draft_version_unique
+    ON agent_proposals (tenant_id, draft_version_id)
+    WHERE draft_version_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS permission_assignments (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    principal_id text NOT NULL,
+    scope text NOT NULL CHECK (scope IN ('organization','project','version')),
+    resource_id text NOT NULL,
+    permission text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, principal_id, scope, resource_id, permission)
+);
+
+ALTER TABLE permission_assignments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE permission_assignments FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON permission_assignments
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+INSERT INTO schema_migrations(version) VALUES (8);
+COMMIT;
+"#
+}
+
+priv fn migration_0009() -> str {
+    r#"BEGIN;
+
+
+
+
+
+CREATE TABLE knowledge_assets (
+    schema_version text NOT NULL,
+    asset_id text NOT NULL CHECK (
+        asset_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ),
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    asset_kind text NOT NULL CHECK (asset_kind IN (
+        'source_artifact', 'connection', 'dataset', 'semantic_model',
+        'dashboard', 'report_page', 'visual', 'metric', 'column', 'table', 'insight'
+    )),
+    natural_key text NOT NULL,
+    display_name text NOT NULL CHECK (length(btrim(display_name)) BETWEEN 1 AND 512),
+    description text CHECK (description IS NULL OR length(description) <= 4000),
+    content_fingerprint text NOT NULL CHECK (content_fingerprint ~ '^[0-9a-f]{64}$'),
+    origin_kind text NOT NULL CHECK (origin_kind IN ('tableau', 'power_bi', 'unknown')),
+    canonical_version_id text,
+    first_seen_at timestamptz NOT NULL,
+    last_seen_at timestamptz NOT NULL,
+    state text NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'deprecated', 'deleted')),
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, asset_id),
+    UNIQUE (tenant_id, asset_kind, natural_key),
+    FOREIGN KEY (tenant_id, canonical_version_id)
+        REFERENCES versions(tenant_id, id) ON DELETE RESTRICT
+);
+
+CREATE TABLE knowledge_source_bindings (
+    schema_version text NOT NULL,
+    binding_id text NOT NULL CHECK (
+        binding_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ),
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    dataset_asset_id text NOT NULL,
+    connection_asset_id text NOT NULL,
+    connector_id text NOT NULL CHECK (connector_id ~ '^[a-z][a-z0-9_]{0,63}$'),
+    capability_snapshot jsonb NOT NULL CHECK (jsonb_typeof(capability_snapshot) = 'object'),
+    credential_ref text CHECK (
+        credential_ref IS NULL OR credential_ref ~ '^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$'
+    ),
+    mode text NOT NULL CHECK (mode IN ('live', 'extract')),
+    freshness_policy jsonb CHECK (
+        freshness_policy IS NULL OR jsonb_typeof(freshness_policy) = 'object'
+    ),
+    created_at timestamptz NOT NULL,
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, binding_id),
+    UNIQUE (tenant_id, dataset_asset_id, connection_asset_id),
+    FOREIGN KEY (tenant_id, dataset_asset_id)
+        REFERENCES knowledge_assets(tenant_id, asset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, connection_asset_id)
+        REFERENCES knowledge_assets(tenant_id, asset_id) ON DELETE RESTRICT,
+    CHECK (
+        (mode = 'live' AND freshness_policy IS NULL)
+        OR (mode = 'extract' AND freshness_policy IS NOT NULL)
+    )
+);
+
+CREATE TABLE knowledge_lineage_edges (
+    schema_version text NOT NULL,
+    edge_id text NOT NULL CHECK (
+        edge_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ),
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    from_asset_id text NOT NULL,
+    to_asset_id text NOT NULL,
+    edge_kind text NOT NULL CHECK (edge_kind IN (
+        'derived_from', 'compiled_from', 'binds_to', 'references',
+        'migrated_from', 'origin_of', 'grounded_by'
+    )),
+    observed_at timestamptz NOT NULL,
+    evidence_ref text NOT NULL CHECK (evidence_ref ~ '^(ir:)?[0-9a-f]{64}$'),
+    supersedes_edge_id text CHECK (
+        supersedes_edge_id IS NULL OR supersedes_edge_id ~
+            '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ),
+    PRIMARY KEY (tenant_id, edge_id),
+    UNIQUE NULLS NOT DISTINCT (
+        tenant_id, edge_kind, from_asset_id, to_asset_id, supersedes_edge_id
+    ),
+    FOREIGN KEY (tenant_id, from_asset_id)
+        REFERENCES knowledge_assets(tenant_id, asset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, to_asset_id)
+        REFERENCES knowledge_assets(tenant_id, asset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, supersedes_edge_id)
+        REFERENCES knowledge_lineage_edges(tenant_id, edge_id) ON DELETE RESTRICT,
+    CHECK (from_asset_id <> to_asset_id),
+    CHECK (supersedes_edge_id IS NULL OR supersedes_edge_id <> edge_id)
+);
+
+CREATE TABLE knowledge_semantic_entities (
+    schema_version text NOT NULL,
+    entity_id text NOT NULL,
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    canonical_version_id text NOT NULL,
+    ir_version text NOT NULL CHECK (ir_version ~ '^[0-9a-f]{64}$'),
+    node_path text NOT NULL CHECK (length(node_path) BETWEEN 1 AND 512),
+    entity_type text NOT NULL CHECK (entity_type IN ('table', 'column', 'relationship')),
+    grain text CHECK (grain IS NULL OR length(grain) <= 200),
+    created_at timestamptz NOT NULL,
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, entity_id),
+    UNIQUE (tenant_id, canonical_version_id, node_path),
+    FOREIGN KEY (tenant_id, canonical_version_id)
+        REFERENCES versions(tenant_id, id) ON DELETE RESTRICT
+);
+
+CREATE TABLE knowledge_metric_registry (
+    schema_version text NOT NULL,
+    metric_id text NOT NULL,
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    asset_id text NOT NULL,
+    canonical_version_id text NOT NULL,
+    ir_version text NOT NULL CHECK (ir_version ~ '^[0-9a-f]{64}$'),
+    node_path text NOT NULL CHECK (length(node_path) BETWEEN 1 AND 512),
+    metric_checksum text NOT NULL CHECK (metric_checksum ~ '^[0-9a-f]{64}$'),
+    owner text NOT NULL CHECK (length(btrim(owner)) BETWEEN 1 AND 200),
+    certification text NOT NULL DEFAULT 'none' CHECK (
+        certification IN ('none', 'in_review', 'certified', 'deprecated')
+    ),
+    certified_by text CHECK (certified_by IS NULL OR length(btrim(certified_by)) BETWEEN 1 AND 200),
+    certified_at timestamptz,
+    grain text CHECK (grain IS NULL OR length(grain) <= 200),
+    default_filter_context jsonb,
+    created_at timestamptz NOT NULL,
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, metric_id),
+    UNIQUE (tenant_id, canonical_version_id, node_path),
+    FOREIGN KEY (tenant_id, asset_id)
+        REFERENCES knowledge_assets(tenant_id, asset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, canonical_version_id)
+        REFERENCES versions(tenant_id, id) ON DELETE RESTRICT,
+    CHECK (
+        (certification = 'certified' AND certified_by IS NOT NULL AND certified_at IS NOT NULL)
+        OR (certification <> 'certified' AND certified_by IS NULL AND certified_at IS NULL)
+    )
+);
+
+CREATE TABLE knowledge_business_rules (
+    schema_version text NOT NULL,
+    rule_id text NOT NULL,
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    canonical_version_id text NOT NULL,
+    ir_version text NOT NULL CHECK (ir_version ~ '^[0-9a-f]{64}$'),
+    node_path text NOT NULL CHECK (length(node_path) BETWEEN 1 AND 512),
+    statement text NOT NULL CHECK (length(btrim(statement)) BETWEEN 1 AND 2000),
+    references_rls boolean NOT NULL DEFAULT false,
+    owner text NOT NULL CHECK (length(btrim(owner)) BETWEEN 1 AND 200),
+    created_at timestamptz NOT NULL,
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, rule_id),
+    UNIQUE (tenant_id, canonical_version_id, node_path),
+    FOREIGN KEY (tenant_id, canonical_version_id)
+        REFERENCES versions(tenant_id, id) ON DELETE RESTRICT
+);
+
+CREATE TABLE knowledge_insights (
+    schema_version text NOT NULL,
+    insight_id text NOT NULL,
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    statement text NOT NULL CHECK (length(btrim(statement)) BETWEEN 1 AND 2000),
+    metric_ref text NOT NULL,
+    grain text NOT NULL CHECK (length(btrim(grain)) BETWEEN 1 AND 200),
+    filter_context jsonb NOT NULL CHECK (jsonb_typeof(filter_context) = 'object'),
+    time_range jsonb NOT NULL CHECK (jsonb_typeof(time_range) = 'object'),
+    value_refs jsonb NOT NULL CHECK (jsonb_typeof(value_refs) = 'array'),
+    canonical_version_id text NOT NULL,
+    ir_version text NOT NULL CHECK (ir_version ~ '^[0-9a-f]{64}$'),
+    query_plan_version text NOT NULL CHECK (length(btrim(query_plan_version)) BETWEEN 1 AND 128),
+    evidence jsonb NOT NULL CHECK (jsonb_typeof(evidence) = 'array' AND jsonb_array_length(evidence) > 0),
+    certification text NOT NULL DEFAULT 'draft' CHECK (
+        certification IN ('draft', 'reviewed', 'certified', 'rejected')
+    ),
+    certified_by text CHECK (certified_by IS NULL OR length(btrim(certified_by)) BETWEEN 1 AND 200),
+    certified_at timestamptz,
+    as_of timestamptz NOT NULL,
+    created_at timestamptz NOT NULL,
+    created_by text NOT NULL CHECK (length(btrim(created_by)) BETWEEN 1 AND 200),
+    PRIMARY KEY (tenant_id, insight_id),
+    FOREIGN KEY (tenant_id, metric_ref)
+        REFERENCES knowledge_metric_registry(tenant_id, metric_id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, canonical_version_id)
+        REFERENCES versions(tenant_id, id) ON DELETE RESTRICT,
+    CHECK (
+        (certification = 'certified' AND certified_by IS NOT NULL AND certified_at IS NOT NULL)
+        OR (certification <> 'certified' AND certified_by IS NULL AND certified_at IS NULL)
+    )
+);
+
+CREATE INDEX knowledge_assets_version_idx
+    ON knowledge_assets (tenant_id, canonical_version_id)
+    WHERE canonical_version_id IS NOT NULL;
+CREATE INDEX knowledge_source_bindings_dataset_idx
+    ON knowledge_source_bindings (tenant_id, dataset_asset_id);
+CREATE INDEX knowledge_source_bindings_connection_idx
+    ON knowledge_source_bindings (tenant_id, connection_asset_id);
+CREATE INDEX knowledge_lineage_edges_from_idx
+    ON knowledge_lineage_edges (tenant_id, from_asset_id);
+CREATE INDEX knowledge_lineage_edges_to_idx
+    ON knowledge_lineage_edges (tenant_id, to_asset_id);
+CREATE INDEX knowledge_metric_registry_asset_idx
+    ON knowledge_metric_registry (tenant_id, asset_id);
+CREATE INDEX knowledge_insights_metric_idx
+    ON knowledge_insights (tenant_id, metric_ref, as_of DESC);
+
+CREATE OR REPLACE FUNCTION knowledge_assets_guard_immutable()
+RETURNS trigger AS $$
+BEGIN
+    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+       OR NEW.asset_id IS DISTINCT FROM OLD.asset_id
+       OR NEW.asset_kind IS DISTINCT FROM OLD.asset_kind
+       OR NEW.natural_key IS DISTINCT FROM OLD.natural_key
+       OR NEW.content_fingerprint IS DISTINCT FROM OLD.content_fingerprint
+       OR NEW.origin_kind IS DISTINCT FROM OLD.origin_kind
+       OR NEW.canonical_version_id IS DISTINCT FROM OLD.canonical_version_id
+       OR NEW.first_seen_at IS DISTINCT FROM OLD.first_seen_at
+       OR NEW.created_by IS DISTINCT FROM OLD.created_by
+       OR NEW.schema_version IS DISTINCT FROM OLD.schema_version THEN
+        RAISE EXCEPTION 'knowledge_assets immutable identity or provenance fields cannot be modified';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER knowledge_assets_guard_immutable_trigger
+BEFORE UPDATE ON knowledge_assets
+FOR EACH ROW EXECUTE FUNCTION knowledge_assets_guard_immutable();
+
+CREATE OR REPLACE FUNCTION knowledge_lineage_edges_prevent_mutation()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'knowledge_lineage_edges is append-only';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER knowledge_lineage_edges_no_update
+BEFORE UPDATE ON knowledge_lineage_edges
+FOR EACH ROW EXECUTE FUNCTION knowledge_lineage_edges_prevent_mutation();
+
+CREATE TRIGGER knowledge_lineage_edges_no_delete
+BEFORE DELETE ON knowledge_lineage_edges
+FOR EACH ROW EXECUTE FUNCTION knowledge_lineage_edges_prevent_mutation();
+
+ALTER TABLE knowledge_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_source_bindings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_lineage_edges ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_semantic_entities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_metric_registry ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_business_rules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_insights ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE knowledge_assets FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_source_bindings FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_lineage_edges FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_semantic_entities FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_metric_registry FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_business_rules FORCE ROW LEVEL SECURITY;
+ALTER TABLE knowledge_insights FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY knowledge_assets_tenant ON knowledge_assets
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_source_bindings_tenant ON knowledge_source_bindings
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_lineage_edges_tenant ON knowledge_lineage_edges
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_semantic_entities_tenant ON knowledge_semantic_entities
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_metric_registry_tenant ON knowledge_metric_registry
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_business_rules_tenant ON knowledge_business_rules
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+CREATE POLICY knowledge_insights_tenant ON knowledge_insights
+    FOR ALL USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+INSERT INTO schema_migrations(version) VALUES (9)
+    ON CONFLICT (version) DO NOTHING;
+COMMIT;
+"#
+}
+
+priv fn migration_0010() -> str {
+    r#"BEGIN;
+
+
+
+
+ALTER TABLE versions
+    ADD COLUMN IF NOT EXISTS parent_version_id text,
+    ADD COLUMN IF NOT EXISTS created_by text,
+    ADD COLUMN IF NOT EXISTS message text;
+
+ALTER TABLE versions
+    ADD CONSTRAINT versions_parent_version_fk
+    FOREIGN KEY (tenant_id, parent_version_id)
+    REFERENCES versions(tenant_id, id)
+    ON DELETE RESTRICT
+    NOT VALID;
+
+ALTER TABLE versions
+    ADD CONSTRAINT versions_message_length
+    CHECK (message IS NULL OR length(message) <= 500);
+
+
+
+
+CREATE TABLE authoring_mutations (
+    tenant_id text NOT NULL,
+    project_id text NOT NULL,
+    idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 255),
+    request_sha256 text NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+    base_version integer NOT NULL CHECK (base_version > 0),
+    base_checksum text NOT NULL CHECK (base_checksum ~ '^[0-9a-f]{64}$'),
+    result_version_id text NOT NULL,
+    created_by text NOT NULL CHECK (length(created_by) BETWEEN 1 AND 200),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, project_id, idempotency_key),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, result_version_id) REFERENCES versions(tenant_id, id) ON DELETE RESTRICT
+);
+
+ALTER TABLE authoring_mutations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE authoring_mutations FORCE ROW LEVEL SECURITY;
+CREATE POLICY authoring_mutations_tenant_policy ON authoring_mutations
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+INSERT INTO schema_migrations(version) VALUES (10)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0011() -> str {
+    r#"BEGIN;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+CREATE FUNCTION guard_versions_write_once() RETURNS trigger AS $$
+BEGIN
+
+    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+       OR NEW.project_id IS DISTINCT FROM OLD.project_id
+       OR NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.version_number IS DISTINCT FROM OLD.version_number
+       OR NEW.parent_version_id IS DISTINCT FROM OLD.parent_version_id
+       OR NEW.created_by IS DISTINCT FROM OLD.created_by
+       OR NEW.message IS DISTINCT FROM OLD.message
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'versions identity columns are immutable after insert';
+    END IF;
+
+
+
+
+
+
+    IF NEW.semantic_model IS DISTINCT FROM OLD.semantic_model
+       OR NEW.presentation_ir IS DISTINCT FROM OLD.presentation_ir
+       OR NEW.interaction_ir IS DISTINCT FROM OLD.interaction_ir THEN
+        IF (NEW.presentation_ir IS NOT NULL OR NEW.interaction_ir IS NOT NULL)
+           AND (NEW.semantic_model IS NULL
+                OR NEW.presentation_ir IS NULL
+                OR NEW.interaction_ir IS NULL) THEN
+            RAISE EXCEPTION 'canonical version IRs must be written all-or-none';
+        END IF;
+    END IF;
+
+    IF OLD.semantic_model IS NOT NULL
+       OR OLD.presentation_ir IS NOT NULL
+       OR OLD.interaction_ir IS NOT NULL THEN
+
+        IF NEW.semantic_model IS DISTINCT FROM OLD.semantic_model
+           OR NEW.presentation_ir IS DISTINCT FROM OLD.presentation_ir
+           OR NEW.interaction_ir IS DISTINCT FROM OLD.interaction_ir
+           OR NEW.checksum IS DISTINCT FROM OLD.checksum THEN
+            RAISE EXCEPTION 'canonical three-IR version content is write-once';
+        END IF;
+    ELSE
+
+
+        IF NEW.checksum IS DISTINCT FROM OLD.checksum
+           AND NEW.semantic_model IS NULL THEN
+            RAISE EXCEPTION
+                'version checksum cannot change before canonical materialization';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER versions_write_once_fence
+    BEFORE UPDATE ON versions
+    FOR EACH ROW EXECUTE FUNCTION guard_versions_write_once();
+
+
+
+
+
+
+
+
+
+ALTER TABLE versions
+    ADD CONSTRAINT versions_tenant_project_id_unique
+    UNIQUE (tenant_id, project_id, id);
+
+ALTER TABLE jobs
+    ADD CONSTRAINT jobs_version_in_project_fk
+    FOREIGN KEY (tenant_id, project_id, version_id)
+    REFERENCES versions(tenant_id, project_id, id)
+    ON DELETE CASCADE
+    NOT VALID;
+
+DO $validate$
+BEGIN
+    ALTER TABLE jobs VALIDATE CONSTRAINT jobs_version_in_project_fk;
+EXCEPTION
+    WHEN foreign_key_violation THEN
+        RAISE NOTICE 'jobs_version_in_project_fk kept NOT VALID: %', SQLERRM;
+END
+$validate$;
+
+
+
+ALTER TABLE authoring_mutations
+    ADD CONSTRAINT authoring_mutations_result_in_project_fk
+    FOREIGN KEY (tenant_id, project_id, result_version_id)
+    REFERENCES versions(tenant_id, project_id, id)
+    ON DELETE RESTRICT
+    NOT VALID;
+
+DO $validate$
+BEGIN
+    ALTER TABLE authoring_mutations
+        VALIDATE CONSTRAINT authoring_mutations_result_in_project_fk;
+EXCEPTION
+    WHEN foreign_key_violation THEN
+        RAISE NOTICE 'authoring_mutations_result_in_project_fk kept NOT VALID: %', SQLERRM;
+END
+$validate$;
+
+INSERT INTO schema_migrations(version) VALUES (11)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0012() -> str {
+    r#"BEGIN;
+
+
+
+
+
+ALTER TABLE schema_migrations
+    ADD COLUMN IF NOT EXISTS sha256 text;
+
+DO $constraint$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'schema_migrations_sha256_format'
+          AND conrelid = 'schema_migrations'::regclass
+    ) THEN
+        ALTER TABLE schema_migrations
+            ADD CONSTRAINT schema_migrations_sha256_format
+            CHECK (sha256 IS NULL OR sha256 ~ '^[0-9a-f]{64}$');
+    END IF;
+END
+$constraint$;
+
+
+
+ALTER TABLE jobs VALIDATE CONSTRAINT jobs_version_in_project_fk;
+ALTER TABLE authoring_mutations
+    VALIDATE CONSTRAINT authoring_mutations_result_in_project_fk;
+ALTER TABLE versions VALIDATE CONSTRAINT versions_parent_version_fk;
+
+
+ALTER TABLE versions
+    ADD CONSTRAINT versions_parent_in_project_fk
+    FOREIGN KEY (tenant_id, project_id, parent_version_id)
+    REFERENCES versions(tenant_id, project_id, id)
+    ON DELETE RESTRICT
+    NOT VALID;
+ALTER TABLE versions VALIDATE CONSTRAINT versions_parent_in_project_fk;
+
+
+
+
+CREATE OR REPLACE FUNCTION guard_versions_write_once() RETURNS trigger AS $$
+BEGIN
+    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+       OR NEW.project_id IS DISTINCT FROM OLD.project_id
+       OR NEW.id IS DISTINCT FROM OLD.id
+       OR NEW.version_number IS DISTINCT FROM OLD.version_number
+       OR NEW.parent_version_id IS DISTINCT FROM OLD.parent_version_id
+       OR NEW.created_by IS DISTINCT FROM OLD.created_by
+       OR NEW.message IS DISTINCT FROM OLD.message
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'versions identity columns are immutable after insert';
+    END IF;
+
+    IF NEW.semantic_model IS DISTINCT FROM OLD.semantic_model
+       OR NEW.presentation_ir IS DISTINCT FROM OLD.presentation_ir
+       OR NEW.interaction_ir IS DISTINCT FROM OLD.interaction_ir THEN
+        IF NEW.semantic_model IS NULL
+           OR NEW.presentation_ir IS NULL
+           OR NEW.interaction_ir IS NULL THEN
+            RAISE EXCEPTION 'canonical version IRs must be written all-or-none';
+        END IF;
+    END IF;
+
+    IF OLD.semantic_model IS NOT NULL
+       OR OLD.presentation_ir IS NOT NULL
+       OR OLD.interaction_ir IS NOT NULL THEN
+        IF NEW.semantic_model IS DISTINCT FROM OLD.semantic_model
+           OR NEW.presentation_ir IS DISTINCT FROM OLD.presentation_ir
+           OR NEW.interaction_ir IS DISTINCT FROM OLD.interaction_ir
+           OR NEW.checksum IS DISTINCT FROM OLD.checksum THEN
+            RAISE EXCEPTION 'canonical three-IR version content is write-once';
+        END IF;
+    ELSE
+        IF NEW.checksum IS DISTINCT FROM OLD.checksum
+           AND NEW.semantic_model IS NULL THEN
+            RAISE EXCEPTION
+                'version checksum cannot change before canonical materialization';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+
+
+CREATE FUNCTION guard_versions_insert_canonical() RETURNS trigger AS $$
+BEGIN
+    IF NOT (
+        (NEW.semantic_model IS NULL
+         AND NEW.presentation_ir IS NULL
+         AND NEW.interaction_ir IS NULL)
+        OR
+        (NEW.semantic_model IS NOT NULL
+         AND NEW.presentation_ir IS NOT NULL
+         AND NEW.interaction_ir IS NOT NULL)
+    ) THEN
+        RAISE EXCEPTION 'canonical version IRs must be inserted all-or-none';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER versions_insert_canonical_fence
+    BEFORE INSERT ON versions
+    FOR EACH ROW EXECUTE FUNCTION guard_versions_insert_canonical();
+
+
+
+
+CREATE FUNCTION reject_versions_delete() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'durable versions are append-only and cannot be deleted';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER versions_delete_fence
+    BEFORE DELETE ON versions
+    FOR EACH ROW EXECUTE FUNCTION reject_versions_delete();
+
+INSERT INTO schema_migrations(version) VALUES (12)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0013() -> str {
+    r#"BEGIN;
+
+
+
+
+
+CREATE OR REPLACE FUNCTION reject_versions_delete() RETURNS trigger AS $$
+DECLARE
+    admin_authority boolean := false;
+BEGIN
+    SELECT (
+        r.rolsuper
+        OR r.rolbypassrls
+        OR r.rolcreaterole
+        OR r.rolcreatedb
+        OR r.rolreplication
+        OR EXISTS (
+            SELECT 1 FROM pg_namespace n
+            WHERE n.nspname = 'public' AND n.nspowner = r.oid
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname = 'versions'
+              AND c.relowner = r.oid
+        )
+    )
+    INTO admin_authority
+    FROM pg_roles r
+    WHERE r.rolname = session_user;
+
+    IF NOT COALESCE(admin_authority, false) THEN
+        RAISE EXCEPTION 'durable versions are append-only for runtime roles';
+    END IF;
+    RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+INSERT INTO schema_migrations(version) VALUES (13)
+    ON CONFLICT (version) DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0014() -> str {
+    r#"BEGIN;
+
+CREATE TABLE enterprise_documents (
+    tenant_id text NOT NULL,
+    project_id text NOT NULL,
+    source_id text NOT NULL CHECK (length(source_id) BETWEEN 1 AND 200),
+    document_id text NOT NULL CHECK (length(document_id) BETWEEN 1 AND 512),
+    payload jsonb NOT NULL CHECK (jsonb_typeof(payload)='object'),
+    readers text[] NOT NULL DEFAULT '{}',
+    search_text text NOT NULL,
+    expires_at timestamptz,
+    PRIMARY KEY (tenant_id,project_id,source_id,document_id),
+    FOREIGN KEY (tenant_id,project_id) REFERENCES projects(tenant_id,id) ON DELETE CASCADE
+);
+CREATE INDEX enterprise_documents_expiry ON enterprise_documents(tenant_id,expires_at)
+    WHERE expires_at IS NOT NULL;
+ALTER TABLE enterprise_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE enterprise_documents FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON enterprise_documents
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+INSERT INTO schema_migrations(version) VALUES (14);
+COMMIT;
+"#
+}
+
+priv fn migration_0015() -> str {
+    r#"BEGIN;
+
+CREATE TABLE enterprise_refresh_schedules (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    project_id text NOT NULL,
+    version_id text NOT NULL,
+    source_id text NOT NULL CHECK (length(source_id) BETWEEN 1 AND 200),
+    principal_id text NOT NULL CHECK (length(principal_id) BETWEEN 1 AND 200),
+    generation text NOT NULL,
+    interval_seconds integer NOT NULL CHECK (interval_seconds BETWEEN 60 AND 604800),
+    next_due_at timestamptz NOT NULL,
+    enabled boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (tenant_id,id),
+    UNIQUE (tenant_id,project_id,source_id),
+    FOREIGN KEY (tenant_id,project_id) REFERENCES projects(tenant_id,id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id,version_id) REFERENCES versions(tenant_id,id) ON DELETE CASCADE
+);
+CREATE INDEX enterprise_refresh_due ON enterprise_refresh_schedules(tenant_id,next_due_at) WHERE enabled;
+ALTER TABLE enterprise_refresh_schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE enterprise_refresh_schedules FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON enterprise_refresh_schedules
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+INSERT INTO schema_migrations(version) VALUES (15);
+COMMIT;
+"#
+}
+
+priv fn migration_0016() -> str {
+    r#"BEGIN;
+
+CREATE TABLE connector_credentials (
+    tenant_id text NOT NULL,
+    source_id text NOT NULL CHECK (length(source_id) BETWEEN 1 AND 200),
+    key_id text NOT NULL CHECK (length(key_id) BETWEEN 1 AND 64),
+    ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 28 AND 4194304),
+    created_by text NOT NULL CHECK (length(created_by) BETWEEN 1 AND 200),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id,source_id)
+);
+ALTER TABLE connector_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE connector_credentials FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON connector_credentials
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+INSERT INTO schema_migrations(version) VALUES (16);
+COMMIT;
+"#
+}
+
+priv fn migration_0017() -> str {
+    r#"
+
+
+
+
+
+
+
+
+BEGIN;
+
+DROP TABLE IF EXISTS connector_credentials;
+
+CREATE TABLE connector_credentials (
+    tenant_id text NOT NULL,
+    project_id varchar NOT NULL CHECK (length(project_id) BETWEEN 1 AND 200),
+    source_id text NOT NULL CHECK (length(source_id) BETWEEN 1 AND 200),
+    key_id text NOT NULL CHECK (length(key_id) BETWEEN 1 AND 64),
+    ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 28 AND 4194304),
+    created_by text NOT NULL CHECK (length(created_by) BETWEEN 1 AND 200),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id,project_id,source_id)
+);
+ALTER TABLE connector_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE connector_credentials FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON connector_credentials
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT USAGE ON SCHEMA public TO dataviz_runtime;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO dataviz_runtime;
+        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO dataviz_runtime;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dataviz_runtime;
+        ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT USAGE, SELECT ON SEQUENCES TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO schema_migrations(version) VALUES (17);
+COMMIT;
+"#
+}
+
+priv fn migration_0018() -> str {
+    r#"BEGIN;
+
+CREATE TABLE dataset_snapshots (
+    tenant_id text NOT NULL REFERENCES tenants(id),
+    manifest_sha256 text NOT NULL CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
+    manifest_key text NOT NULL,
+    manifest jsonb NOT NULL CHECK (jsonb_typeof(manifest) = 'object'),
+    logical_content_sha256 text NOT NULL CHECK (logical_content_sha256 ~ '^[0-9a-f]{64}$'),
+    total_rows bigint NOT NULL CHECK (total_rows >= 0),
+    physical_bytes bigint NOT NULL CHECK (physical_bytes > 0),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, manifest_sha256)
+);
+
+CREATE TABLE version_dataset_bindings (
+    tenant_id text NOT NULL,
+    version_id text NOT NULL,
+    datasource text NOT NULL CHECK (length(datasource) > 0),
+    manifest_sha256 text NOT NULL,
+    dataset_name text NOT NULL CHECK (length(dataset_name) > 0),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, version_id, datasource),
+    FOREIGN KEY (tenant_id, version_id) REFERENCES versions(tenant_id, id),
+    FOREIGN KEY (tenant_id, manifest_sha256)
+        REFERENCES dataset_snapshots(tenant_id, manifest_sha256)
+);
+CREATE INDEX version_dataset_reachability
+    ON version_dataset_bindings(tenant_id, manifest_sha256);
+ALTER TABLE versions ADD COLUMN dataset_binding_sha256 text
+    CHECK (dataset_binding_sha256 ~ '^[0-9a-f]{64}$');
+
+ALTER TABLE dataset_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dataset_snapshots FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON dataset_snapshots
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+ALTER TABLE version_dataset_bindings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE version_dataset_bindings FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON version_dataset_bindings
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+CREATE FUNCTION guard_dataset_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'dataset snapshots and bindings are immutable';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER dataset_snapshot_immutable BEFORE UPDATE OR DELETE ON dataset_snapshots
+    FOR EACH ROW EXECUTE FUNCTION guard_dataset_immutable();
+CREATE TRIGGER dataset_binding_immutable BEFORE UPDATE OR DELETE ON version_dataset_bindings
+    FOR EACH ROW EXECUTE FUNCTION guard_dataset_immutable();
+
+CREATE FUNCTION guard_dataset_binding_insert() RETURNS trigger AS $$
+DECLARE frozen text;
+BEGIN
+    SELECT dataset_binding_sha256 INTO frozen FROM versions
+        WHERE tenant_id=NEW.tenant_id AND id=NEW.version_id FOR UPDATE;
+    IF frozen IS NOT NULL THEN
+        RAISE EXCEPTION 'version dataset binding set is write-once';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER dataset_binding_insert_fence BEFORE INSERT ON version_dataset_bindings
+    FOR EACH ROW EXECUTE FUNCTION guard_dataset_binding_insert();
+
+CREATE FUNCTION guard_dataset_binding_digest() RETURNS trigger AS $$
+BEGIN
+    IF OLD.dataset_binding_sha256 IS NOT NULL
+       AND NEW.dataset_binding_sha256 IS DISTINCT FROM OLD.dataset_binding_sha256 THEN
+        RAISE EXCEPTION 'version dataset binding digest is write-once';
+    END IF;
+    IF OLD.dataset_binding_sha256 IS NOT NULL AND NEW.datasets IS DISTINCT FROM OLD.datasets THEN
+        RAISE EXCEPTION 'bound legacy dataset payload is frozen until verified retirement';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER dataset_binding_digest_fence BEFORE UPDATE ON versions
+    FOR EACH ROW EXECUTE FUNCTION guard_dataset_binding_digest();
+
+INSERT INTO schema_migrations(version) VALUES (18);
+COMMIT;
+"#
+}
+
+priv fn migration_0019() -> str {
+    r#"BEGIN;
+
+
+
+ALTER TABLE versions ALTER COLUMN datasets DROP NOT NULL;
+
+INSERT INTO schema_migrations(version) VALUES (19);
+COMMIT;
+"#
+}
+
+priv fn migration_0020() -> str {
+    r#"BEGIN;
+
+
+ALTER TABLE jobs ADD COLUMN input_sha256 text
+    CONSTRAINT jobs_input_sha256_check
+    CHECK (input_sha256 IS NULL OR input_sha256 ~ '^[0-9a-f]{64}$');
+
+INSERT INTO schema_migrations(version) VALUES (20);
+COMMIT;
+"#
+}
+
+priv fn migration_0021() -> str {
+    r#"
+
+
+
+
+
+BEGIN;
+
+CREATE INDEX IF NOT EXISTS role_assignments_resource_idx
+    ON role_assignments (tenant_id, scope, resource_id, principal_id);
+CREATE INDEX IF NOT EXISTS permission_assignments_resource_idx
+    ON permission_assignments (tenant_id, scope, resource_id, principal_id);
+
+CREATE TABLE workspace_invitations (
+    tenant_id text NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    id text NOT NULL CHECK (id ~ '^inv_[0-9a-f]{32}$'),
+    scope text NOT NULL CHECK (scope IN ('organization', 'project')),
+    resource_id text NOT NULL CHECK (length(resource_id) BETWEEN 1 AND 200),
+    role text NOT NULL CHECK (role IN ('viewer', 'editor')),
+    token_sha256 text NOT NULL CHECK (token_sha256 ~ '^[0-9a-f]{64}$'),
+    invitee_principal_id text
+        CHECK (invitee_principal_id IS NULL OR length(invitee_principal_id) BETWEEN 1 AND 200),
+    label text CHECK (label IS NULL OR length(label) BETWEEN 1 AND 120),
+    created_by text NOT NULL CHECK (length(created_by) BETWEEN 1 AND 200),
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    accepted_by text CHECK (accepted_by IS NULL OR length(accepted_by) BETWEEN 1 AND 200),
+    accepted_at timestamptz,
+    revoked_by text CHECK (revoked_by IS NULL OR length(revoked_by) BETWEEN 1 AND 200),
+    revoked_at timestamptz,
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, token_sha256),
+    CONSTRAINT workspace_invitations_bounded_ttl
+        CHECK (expires_at > created_at AND expires_at <= created_at + interval '7 days'),
+    CONSTRAINT workspace_invitations_accepted_together
+        CHECK ((accepted_by IS NULL) = (accepted_at IS NULL)),
+    CONSTRAINT workspace_invitations_revoked_together
+        CHECK ((revoked_by IS NULL) = (revoked_at IS NULL)),
+    CONSTRAINT workspace_invitations_single_outcome
+        CHECK (accepted_at IS NULL OR revoked_at IS NULL)
+);
+
+CREATE INDEX workspace_invitations_pending_idx
+    ON workspace_invitations (tenant_id, scope, resource_id, created_at)
+    WHERE accepted_at IS NULL AND revoked_at IS NULL;
+
+ALTER TABLE workspace_invitations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspace_invitations FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON workspace_invitations
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON workspace_invitations TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO schema_migrations(version) VALUES (21);
+COMMIT;
+"#
+}
+
+priv fn migration_0022() -> str {
+    r#"BEGIN;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+CREATE TABLE tabular_refresh_schedules (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    project_id text NOT NULL,
+    profile_id text NOT NULL CHECK (length(profile_id) BETWEEN 1 AND 128),
+
+
+
+    expected_source_id text NOT NULL CHECK (expected_source_id ~ '^pgsrc_[0-9a-f]{64}$'),
+    principal_id text NOT NULL CHECK (length(principal_id) BETWEEN 1 AND 200),
+
+    generation text NOT NULL CHECK (length(generation) BETWEEN 1 AND 64),
+    interval_seconds integer NOT NULL CHECK (interval_seconds BETWEEN 60 AND 604800),
+    missed_run_policy text NOT NULL DEFAULT 'coalesce'
+        CHECK (missed_run_policy IN ('coalesce', 'skip')),
+    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 5),
+    next_due_at timestamptz NOT NULL,
+    enabled boolean NOT NULL DEFAULT true,
+    last_success_at timestamptz,
+    last_success_run_id text,
+    last_success_version_id text,
+    last_success_rows bigint CHECK (last_success_rows IS NULL OR last_success_rows >= 0),
+    last_failure_at timestamptz,
+    last_failure_code text CHECK (last_failure_code IS NULL OR length(last_failure_code) <= 64),
+    last_failure_message text CHECK (last_failure_message IS NULL OR length(last_failure_message) <= 300),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, project_id, profile_id),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES projects(tenant_id, id) ON DELETE CASCADE
+);
+CREATE INDEX tabular_refresh_due ON tabular_refresh_schedules(tenant_id, next_due_at) WHERE enabled;
+
+CREATE TABLE tabular_refresh_runs (
+    tenant_id text NOT NULL,
+    id text NOT NULL,
+    schedule_id text NOT NULL,
+    project_id text NOT NULL,
+    profile_id text NOT NULL,
+    generation text NOT NULL,
+
+
+    scheduled_for timestamptz NOT NULL,
+    status text NOT NULL
+        CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'skipped')),
+    attempt integer NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 5),
+    lease_token text,
+    lease_expires_at timestamptz,
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    cancel_requested boolean NOT NULL DEFAULT false,
+    draft_version_id text,
+    source_rows bigint CHECK (source_rows IS NULL OR source_rows >= 0),
+    error_code text CHECK (error_code IS NULL OR length(error_code) <= 64),
+    error_message text CHECK (error_message IS NULL OR length(error_message) <= 300),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    finished_at timestamptz,
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, schedule_id, scheduled_for),
+    FOREIGN KEY (tenant_id, schedule_id)
+        REFERENCES tabular_refresh_schedules(tenant_id, id) ON DELETE CASCADE
+);
+
+
+CREATE UNIQUE INDEX tabular_refresh_one_active
+    ON tabular_refresh_runs(tenant_id, schedule_id)
+    WHERE status IN ('pending', 'running');
+CREATE INDEX tabular_refresh_claim
+    ON tabular_refresh_runs(tenant_id, next_attempt_at) WHERE status = 'pending';
+
+ALTER TABLE tabular_refresh_schedules ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tabular_refresh_schedules FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tabular_refresh_schedules
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+ALTER TABLE tabular_refresh_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tabular_refresh_runs FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON tabular_refresh_runs
+    USING (tenant_id=current_setting('app.tenant_id',true))
+    WITH CHECK (tenant_id=current_setting('app.tenant_id',true));
+
+INSERT INTO schema_migrations(version) VALUES (22);
+COMMIT;
+"#
+}
+
+priv fn migration_0023() -> str {
+    r#"BEGIN;
+
+CREATE FUNCTION public.notify_dataviz_jobs() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+BEGIN
+    IF octet_length(NEW.tenant_id) < 8000 THEN
+        PERFORM pg_notify('dataviz_jobs', NEW.tenant_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER jobs_notify_insert
+AFTER INSERT ON public.jobs
+FOR EACH ROW EXECUTE FUNCTION public.notify_dataviz_jobs();
+
+CREATE TRIGGER jobs_notify_claimable
+AFTER UPDATE ON public.jobs
+FOR EACH ROW WHEN (
+    (OLD.status = 'RUNNING' AND NEW.status <> 'RUNNING')
+    OR (
+        NEW.status = 'PENDING' AND NEW.attempt < NEW.max_attempts
+        AND (OLD.status <> 'PENDING' OR OLD.attempt >= OLD.max_attempts
+             OR OLD.tenant_id <> NEW.tenant_id)
+    )
+)
+EXECUTE FUNCTION public.notify_dataviz_jobs();
+
+INSERT INTO public.schema_migrations(version) VALUES (23);
+COMMIT;
+"#
+}
+
+priv fn migration_0024() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.version_bookmarks (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    id text NOT NULL CHECK (id ~ '^bm_[0-9a-f]{32}$'),
+    project_id text NOT NULL CHECK (
+        length(project_id) BETWEEN 1 AND 200
+        AND btrim(project_id) = project_id
+        AND project_id !~ '[[:cntrl:]]'
+    ),
+    version_id text NOT NULL CHECK (
+        length(version_id) BETWEEN 1 AND 200
+        AND btrim(version_id) = version_id
+        AND version_id !~ '[[:cntrl:]]'
+    ),
+    owner_principal_id text NOT NULL CHECK (
+        length(owner_principal_id) BETWEEN 1 AND 200
+        AND btrim(owner_principal_id) = owner_principal_id
+        AND owner_principal_id !~ '[[:cntrl:]]'
+    ),
+    name text NOT NULL CHECK (
+        length(name) BETWEEN 1 AND 120
+        AND btrim(name) = name
+        AND name !~ '[[:cntrl:]]'
+    ),
+    description text CHECK (
+        description IS NULL
+        OR (
+            length(description) BETWEEN 1 AND 500
+            AND btrim(description) = description
+            AND description !~ '[[:cntrl:]]'
+        )
+    ),
+    visibility text NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'shared', 'version')),
+    shared_with text[] NOT NULL DEFAULT '{}'::text[],
+    state jsonb NOT NULL CHECK (
+        jsonb_typeof(state) = 'object'
+        AND octet_length(state::text) <= 49152
+    ),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    FOREIGN KEY (tenant_id, project_id, version_id)
+        REFERENCES public.versions(tenant_id, project_id, id) ON DELETE CASCADE,
+    CONSTRAINT version_bookmarks_updated_not_before_created CHECK (updated_at >= created_at),
+    CONSTRAINT version_bookmarks_shared_with_1d_no_nulls CHECK (
+        (array_ndims(shared_with) IS NULL OR array_ndims(shared_with) = 1)
+        AND array_position(shared_with, NULL::text) IS NULL
+    ),
+    CONSTRAINT version_bookmarks_shared_with_matches_visibility CHECK (
+        (visibility = 'shared' AND cardinality(shared_with) BETWEEN 1 AND 50)
+        OR (visibility <> 'shared' AND cardinality(shared_with) = 0)
+    )
+);
+
+CREATE FUNCTION public.guard_version_bookmarks_integrity() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $$
+DECLARE
+    recipient text;
+    distinct_count integer;
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+           OR NEW.id IS DISTINCT FROM OLD.id
+           OR NEW.project_id IS DISTINCT FROM OLD.project_id
+           OR NEW.version_id IS DISTINCT FROM OLD.version_id
+           OR NEW.owner_principal_id IS DISTINCT FROM OLD.owner_principal_id
+           OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+            RAISE EXCEPTION 'version_bookmarks identity columns are immutable after insert';
+        END IF;
+    END IF;
+
+    IF array_ndims(NEW.shared_with) IS NOT NULL AND array_ndims(NEW.shared_with) <> 1 THEN
+        RAISE EXCEPTION 'version_bookmarks shared_with must be a one-dimensional array';
+    END IF;
+
+    IF cardinality(NEW.shared_with) > 0 THEN
+        FOREACH recipient IN ARRAY NEW.shared_with LOOP
+            IF recipient IS NULL
+               OR length(recipient) NOT BETWEEN 1 AND 200
+               OR btrim(recipient) <> recipient
+               OR recipient ~ '[[:cntrl:]]'
+               OR recipient = NEW.owner_principal_id THEN
+                RAISE EXCEPTION 'version_bookmarks shared_with contains an invalid recipient';
+            END IF;
+        END LOOP;
+
+        SELECT count(DISTINCT item) INTO distinct_count
+        FROM unnest(NEW.shared_with) AS item;
+        IF distinct_count <> cardinality(NEW.shared_with) THEN
+            RAISE EXCEPTION 'version_bookmarks shared_with must not contain duplicates';
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER version_bookmarks_integrity_fence
+    BEFORE INSERT OR UPDATE ON public.version_bookmarks
+    FOR EACH ROW EXECUTE FUNCTION public.guard_version_bookmarks_integrity();
+
+CREATE INDEX version_bookmarks_version_owner_idx
+    ON public.version_bookmarks (tenant_id, version_id, owner_principal_id, updated_at DESC, id DESC);
+
+CREATE INDEX version_bookmarks_version_visibility_idx
+    ON public.version_bookmarks (tenant_id, version_id, visibility, updated_at DESC, id DESC);
+
+CREATE INDEX version_bookmarks_shared_with_gin_idx
+    ON public.version_bookmarks USING GIN (shared_with)
+    WHERE visibility = 'shared';
+
+ALTER TABLE public.version_bookmarks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.version_bookmarks FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.version_bookmarks
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.version_bookmarks TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (24);
+COMMIT;
+"#
+}
+
+priv fn migration_0025() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.enterprise_document_chunks (
+    tenant_id text NOT NULL,
+    project_id text NOT NULL,
+    source_id text NOT NULL,
+    document_id text NOT NULL,
+    ordinal integer NOT NULL CHECK (ordinal BETWEEN 0 AND 127),
+    chunk_id text NOT NULL CHECK (length(chunk_id) = 64),
+    start_char integer NOT NULL CHECK (start_char >= 0),
+    end_char integer NOT NULL CHECK (end_char BETWEEN start_char AND 100000),
+    heading text NOT NULL CHECK (length(heading) <= 200),
+    body text NOT NULL CHECK (length(body) = end_char - start_char AND length(body) <= 1600),
+    document_checksum text NOT NULL CHECK (length(document_checksum) = 64),
+    content_checksum text NOT NULL CHECK (length(content_checksum) = 64),
+    token_count integer NOT NULL CHECK (token_count >= 0),
+    search_vector tsvector NOT NULL,
+    embedding bytea,
+    embedding_model text,
+    embedding_dim integer CHECK (embedding_dim > 0),
+    PRIMARY KEY (tenant_id, project_id, source_id, document_id, ordinal),
+    FOREIGN KEY (tenant_id, project_id, source_id, document_id)
+        REFERENCES public.enterprise_documents(tenant_id, project_id, source_id, document_id)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX enterprise_document_chunks_search_idx
+    ON public.enterprise_document_chunks USING gin (search_vector);
+
+ALTER TABLE public.enterprise_document_chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.enterprise_document_chunks FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.enterprise_document_chunks
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.enterprise_document_chunks TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (25);
+COMMIT;
+"#
+}
+
+priv fn migration_0026() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.enterprise_source_bindings (
+    tenant_id text NOT NULL,
+    project_id text NOT NULL,
+    source_id text NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    binding_kind text NOT NULL CHECK (binding_kind IN ('credential', 'managed')),
+    active boolean NOT NULL,
+    allowed_principals text[],
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, project_id, source_id),
+    FOREIGN KEY (tenant_id, project_id) REFERENCES public.projects(tenant_id, id) ON DELETE CASCADE
+);
+
+ALTER TABLE public.enterprise_source_bindings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.enterprise_source_bindings FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.enterprise_source_bindings
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE public.enterprise_documents
+    ADD COLUMN IF NOT EXISTS binding_generation bigint CHECK (binding_generation > 0);
+
+CREATE FUNCTION public.stamp_enterprise_document_binding() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    SELECT generation INTO NEW.binding_generation
+    FROM public.enterprise_source_bindings
+    WHERE tenant_id = NEW.tenant_id AND project_id = NEW.project_id AND source_id = NEW.source_id;
+    IF NOT FOUND AND EXISTS (
+        SELECT 1 FROM public.connector_credentials
+        WHERE tenant_id = NEW.tenant_id AND project_id = NEW.project_id AND source_id = NEW.source_id
+    ) THEN
+        NEW.binding_generation := 1;
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER stamp_enterprise_document_binding
+BEFORE INSERT ON public.enterprise_documents
+FOR EACH ROW WHEN (NEW.binding_generation IS NULL)
+EXECUTE FUNCTION public.stamp_enterprise_document_binding();
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE ON public.enterprise_source_bindings TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (26);
+COMMIT;
+"#
+}
+
+priv fn migration_0027() -> str {
+    r#"BEGIN;
+
+ALTER TABLE public.authoring_mutations
+    ADD COLUMN preparation jsonb CHECK (
+        preparation IS NULL OR (
+            jsonb_typeof(preparation) = 'object'
+            AND preparation ?& ARRAY['source_id', 'steps']
+            AND jsonb_typeof(preparation->'source_id') = 'string'
+            AND jsonb_typeof(preparation->'steps') = 'array'
+            AND jsonb_array_length(preparation->'steps') <= 64
+        )
+    );
+
+CREATE INDEX authoring_preparation_lookup ON public.authoring_mutations
+    (tenant_id, project_id, created_by, (preparation->>'source_id'), base_version DESC)
+    WHERE preparation IS NOT NULL;
+
+INSERT INTO public.schema_migrations(version) VALUES (27);
+COMMIT;
+"#
+}
+
+priv fn migration_0028() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.data_role_members (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    project_id text NOT NULL,
+    role_name text NOT NULL CHECK (
+        length(role_name) BETWEEN 1 AND 200
+        AND btrim(role_name) = role_name
+        AND role_name !~ '[[:cntrl:]]'
+    ),
+    principal_id text NOT NULL CHECK (
+        length(principal_id) BETWEEN 1 AND 200
+        AND btrim(principal_id) = principal_id
+        AND principal_id !~ '[[:cntrl:]]'
+    ),
+    created_by text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, project_id, role_name, principal_id),
+    FOREIGN KEY (tenant_id, project_id)
+        REFERENCES public.projects(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX data_role_members_principal_idx
+    ON public.data_role_members (tenant_id, project_id, principal_id);
+
+ALTER TABLE public.data_role_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.data_role_members FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.data_role_members
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, DELETE ON public.data_role_members TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (28);
+COMMIT;
+"#
+}
+
+priv fn migration_0029() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.external_sources (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    project_id text NOT NULL,
+    entity text NOT NULL CHECK (length(entity) BETWEEN 1 AND 500),
+    definition jsonb NOT NULL CHECK (
+        jsonb_typeof(definition) = 'object'
+        AND coalesce(definition->>'status', '') IN ('ready', 'unsupported')
+    ),
+    server_key text CHECK (length(server_key) BETWEEN 1 AND 500),
+    loaded_at timestamptz,
+    loaded_rows bigint CHECK (loaded_rows >= 0),
+    loaded_by text,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, project_id, entity),
+    CHECK ((definition->>'status' = 'ready') = (server_key IS NOT NULL)),
+    FOREIGN KEY (tenant_id, project_id)
+        REFERENCES public.projects(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE public.external_source_credentials (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    project_id text NOT NULL,
+    server_key text NOT NULL CHECK (length(server_key) BETWEEN 1 AND 500),
+    username text NOT NULL CHECK (
+        length(username) BETWEEN 1 AND 128 AND username !~ '[[:cntrl:]]'
+    ),
+    key_id text NOT NULL,
+    secret bytea NOT NULL,
+    updated_by text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, project_id, server_key),
+    FOREIGN KEY (tenant_id, project_id)
+        REFERENCES public.projects(tenant_id, id) ON DELETE CASCADE
+);
+
+ALTER TABLE public.external_sources ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.external_sources FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.external_sources
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE public.external_source_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.external_source_credentials FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.external_source_credentials
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON
+            public.external_sources, public.external_source_credentials TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (29);
+COMMIT;
+"#
+}
+
+priv fn migration_0030() -> str {
+    r#"BEGIN;
+
+ALTER TABLE agent_proposals DROP CONSTRAINT agent_proposals_doc_id_check;
+ALTER TABLE agent_proposals
+    ADD CONSTRAINT agent_proposals_doc_id_check
+    CHECK (btrim(doc_id) <> '' AND char_length(doc_id) <= 512);
+
+INSERT INTO schema_migrations(version) VALUES (30) ON CONFLICT DO NOTHING;
+
+COMMIT;
+"#
+}
+
+priv fn migration_0031() -> str {
+    r#"BEGIN;
+
+ALTER TABLE public.api_quotas
+    ADD COLUMN queued_jobs integer NOT NULL DEFAULT 100 CHECK (queued_jobs >= 0),
+    ADD COLUMN principal_requests_per_minute integer
+        CHECK (principal_requests_per_minute >= 0),
+    ADD COLUMN principal_requests_per_day integer
+        CHECK (principal_requests_per_day >= 0);
+
+CREATE TABLE public.api_principal_usage (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    principal_id text NOT NULL,
+    bucket_kind text NOT NULL CHECK (bucket_kind IN ('minute','day')),
+    bucket_start timestamptz NOT NULL,
+    request_count integer NOT NULL CHECK (request_count >= 0),
+    PRIMARY KEY (tenant_id, principal_id, bucket_kind, bucket_start)
+);
+
+ALTER TABLE public.api_principal_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.api_principal_usage FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.api_principal_usage
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.api_principal_usage TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (31);
+COMMIT;
+"#
+}
+
+priv fn migration_0032() -> str {
+    r#"BEGIN;
+
+CREATE TABLE public.upload_links (
+    tenant_id text NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+    id text NOT NULL,
+    token_sha256 text NOT NULL CHECK (token_sha256 ~ '^[a-f0-9]{64}$'),
+    project_id text NOT NULL,
+    principal_id text NOT NULL,
+    issuer text NOT NULL,
+    source_name text NOT NULL CHECK (length(source_name) BETWEEN 1 AND 255),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    claim_id text,
+    claimed_until timestamptz,
+    used_at timestamptz,
+    source_key text,
+    size_bytes bigint CHECK (size_bytes > 0),
+    PRIMARY KEY (tenant_id, id),
+    UNIQUE (tenant_id, token_sha256),
+    CHECK (expires_at > created_at),
+    CHECK ((claim_id IS NULL) = (claimed_until IS NULL)),
+    CHECK ((used_at IS NULL) = (source_key IS NULL)),
+    CHECK ((used_at IS NULL) = (size_bytes IS NULL)),
+    FOREIGN KEY (tenant_id, project_id)
+        REFERENCES public.projects(tenant_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX upload_links_principal_idx
+    ON public.upload_links (tenant_id, principal_id, expires_at);
+
+ALTER TABLE public.upload_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.upload_links FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON public.upload_links
+    USING (tenant_id = current_setting('app.tenant_id', true))
+    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+DO $$
+BEGIN
+    IF to_regrole('dataviz_runtime') IS NOT NULL THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON public.upload_links TO dataviz_runtime;
+    END IF;
+END $$;
+
+INSERT INTO public.schema_migrations(version) VALUES (32);
+COMMIT;
+"#
+}
+
+priv fn compatibility_source() -> str {
+    r#"{
+  "1": {
+    "source_sha256": "daa68781a8b31e71d4ece1969520bb77cd01610dcba89883175c6f66302a29b2",
+    "legacy_sha256": [
+      "acef3cd5c876b4b06ce64b6cdb8a2bfb100962119bb48138fd76f420a7c7a277",
+      "daa68781a8b31e71d4ece1969520bb77cd01610dcba89883175c6f66302a29b2"
+    ]
+  },
+  "2": {
+    "source_sha256": "a6bf0174b3329de8ac18f946348be226e2d6143ee3511faf27fe75512d836782",
+    "legacy_sha256": [
+      "27269804b0b72bfe08d0c2d56b929212e2e23d8617db9f2c755fce18e645f436",
+      "a6bf0174b3329de8ac18f946348be226e2d6143ee3511faf27fe75512d836782"
+    ]
+  },
+  "3": {
+    "source_sha256": "da1f4e68ce0842cdbaa47879438ea5c2dcf26c95c32072634db91e09722046ec",
+    "legacy_sha256": [
+      "b58fb2f77393056d21167ab5a955956a92c3918e87a5b10de6de9735845d3d43",
+      "da1f4e68ce0842cdbaa47879438ea5c2dcf26c95c32072634db91e09722046ec"
+    ]
+  },
+  "4": {
+    "source_sha256": "67e5fb07afa16420ece01366f8973524426335e786781db70f725edddcbc3469",
+    "legacy_sha256": [
+      "58cb6f4ce9223f4221cb8296a72162bfa96dee699a6ddff68a60c723b2c10306",
+      "67e5fb07afa16420ece01366f8973524426335e786781db70f725edddcbc3469"
+    ]
+  },
+  "6": {
+    "source_sha256": "07d040798730e43be10d4c19d17e318809b95fcbd1d7a9a9033e39e655502711",
+    "legacy_sha256": [
+      "768c688fbd4541ccb274f15e279782e9dfa6b2a22afe67e9146c3c8b560d8cc3",
+      "9607db0976c8129e40ea28779a48e6eb9852d64697e40098bc9dc9925cfc5cdf"
+    ]
+  },
+  "7": {
+    "source_sha256": "ec3ca067cd442b720951c427598338b7595edf18726f34e953db51c386caa547",
+    "legacy_sha256": [
+      "07c51dc43fd4221b4da75b48c32900504ea4be39acb012151874c51b0195610d",
+      "8c5e1028e702848a7f201f33c07f1240039792fb9156d1079edef866e4f088a1"
+    ]
+  },
+  "8": {
+    "source_sha256": "27e2d8dc30cef40687bc63f6643e4f22937de3598c494275bc20478dd78f225d",
+    "legacy_sha256": [
+      "27e2d8dc30cef40687bc63f6643e4f22937de3598c494275bc20478dd78f225d",
+      "860e4ad7318c910b96e6bab11b9ae3886dfc4ace0d8d023ad13c8ce06724e077"
+    ]
+  },
+  "9": {
+    "source_sha256": "38085c11baa222c26d9b44e250cf8e12d382d08493d2e8297a28e8f2ff515a2d",
+    "legacy_sha256": [
+      "86003d8744e8b77751c6ca40950cde756f843a83660ae0020a2b412080dc0922",
+      "c49ee52dad901544652b030f82ab0f33f115d4da7cebe3a6b5088bd5b855c8b1"
+    ]
+  },
+  "10": {
+    "source_sha256": "bcb6cfad3b22aee758cc8343e8b33c6498431990f5c9d6c078e06f28b68f18cc",
+    "legacy_sha256": [
+      "bcde3bd41b344ac647fb56e494ff542ec3769edd2ec6eeb76bf951b4a9c9b1d9",
+      "dfcd049fe09d3e67719ac1f0c9e81055189059ca0cc73353401136b03894c969"
+    ]
+  },
+  "11": {
+    "source_sha256": "f87c7dafb23219ae46f3ddb3ba3dcab541fac0bd8480f56a637f40a23014ed2d",
+    "legacy_sha256": [
+      "6b39b233ce39241e5410ba8ce0880ea567d742ce55296616f58387ab0d337da0",
+      "86866ba9e458682d48acb6d09feade77478b1881d400c0423eac81440c946392"
+    ]
+  },
+  "12": {
+    "source_sha256": "f4c9370b74f584bbff407f5a9b28a4ca582bb1b379d98e2514633b8e743d950d",
+    "legacy_sha256": [
+      "00a9f2a5b8aa0d71b877d75d15b7c98ccdc1d9a4c0b28ea119c6fe8e01f6948a",
+      "21df29603d65ef534e4988ece4539b62ee12bd454c66664972a1f37cc6cf0ef7"
+    ]
+  },
+  "13": {
+    "source_sha256": "32f7133a8a1bde065faab85b77cfd36f59cad079aff30fa991f2c7d46b1565fc",
+    "legacy_sha256": [
+      "42f0c7407cbe9c2d579f671c6380c2010370ab3dde3700b2a6c03bbc5414218f",
+      "439f346790d366c95424078c3938b51d89970553034edd04abe13bdfd3f5e3f2"
+    ]
+  },
+  "14": {
+    "source_sha256": "954cc6ea78718d5601c493dd83de9d0591036776d7d8c9ca5f11b04f8baedd8b",
+    "legacy_sha256": [
+      "4329be99065ce206eda38556e91eaaccb966aa18ba819ad10d86de2c2af0d253",
+      "954cc6ea78718d5601c493dd83de9d0591036776d7d8c9ca5f11b04f8baedd8b"
+    ]
+  },
+  "15": {
+    "source_sha256": "b6e814d2e36ecd5c345aa52f857d124bd7ab979aa1811e036b56b7b66d86f562",
+    "legacy_sha256": [
+      "5570b9304118d5a212c220db80200f0cef52241ddde06ed703ea905e5a1d20e4",
+      "b6e814d2e36ecd5c345aa52f857d124bd7ab979aa1811e036b56b7b66d86f562"
+    ]
+  },
+  "16": {
+    "source_sha256": "41f0dd8bab3f7a98a282d715208adc6a6a700d7e1f822dce9a4d0de82d53e609",
+    "legacy_sha256": [
+      "41f0dd8bab3f7a98a282d715208adc6a6a700d7e1f822dce9a4d0de82d53e609",
+      "8bbe6d14dd7a669222d4a16bb83e78cec35a7e5221f1d991fedc39d47dd1da25"
+    ]
+  },
+  "17": {
+    "source_sha256": "7e035b583a4978079432aaf86a4c522f764e14c7c67fce1eccb5a47b56753731",
+    "legacy_sha256": [
+      "24ff2e0569de967ce2db5ed994205518219a9588b6e0026defc4ba11cb65749a",
+      "485ce100ea0d5fd3e87fb4ed412a712b2d80f6bd112be7b5fcf06f4dbb7211c2"
+    ]
+  },
+  "18": {
+    "source_sha256": "56e053485e7076e8c5efe81dad5f8c0c107da318f3f07afb4d6abc075fd9dbdd",
+    "legacy_sha256": [
+      "1eb4c68c4d27d86f31932311e656b9a51c2ed6c5c679bdfeaffb626e3611a1c3",
+      "56e053485e7076e8c5efe81dad5f8c0c107da318f3f07afb4d6abc075fd9dbdd"
+    ]
+  },
+  "19": {
+    "source_sha256": "e6dcf3dac142af3375eaa58cde3dacd9c59177f47726a0b046ab43e82f717475",
+    "legacy_sha256": [
+      "754918953daa06dd24ed459dd2f94a42c99e0df2e3eec8d606d14f77e6d5ea7b",
+      "ee85e67bec1c48383ed93a1df3d6df3af4c1a4848c942deb3214b64e00164b17"
+    ]
+  },
+  "20": {
+    "source_sha256": "5ed88a6fea18cead29e0e3449c4a6e8d744b975c500706d5a9475efce063381e",
+    "legacy_sha256": [
+      "2deb5f435336cc3150fb56f4a345f95ac122c58def430e69b6ff3f33ca0b2e71",
+      "ecd1ffd91913daf0caecfd0d068355d5af64de9cb9dc6ffe00df7a6193a0b784"
+    ]
+  },
+  "21": {
+    "source_sha256": "5348325a4aa13d2c37df07e7fad5e99e482f9f0f236b0433d427b31963dfa562",
+    "legacy_sha256": [
+      "1ef41206a86d0f0c5d5c306ce88c29acf21600906e7c6910080393675fadf7fa",
+      "683adf6adc72d8a25647ca58baece68a1f749d06f8e6785e260f5f8119e99660"
+    ]
+  },
+  "22": {
+    "source_sha256": "194b14490d5a75475677201c88cb26aa27194e408abf88c0d786c7de8b96c1cc",
+    "legacy_sha256": [
+      "663bff8deacc318bcf6ea25375864b712e32310e58c1174d2b8422346e74fdb0",
+      "8381f872252ed40e1632998f38ef89db2daf7bc888f713f29f12099230f40864"
+    ]
+  }
+}
+"#
+}
+
+priv fn embedded_sources() -> Vec<(i64, str)> {
+    [
+        (1, migration_0001()),
+        (2, migration_0002()),
+        (3, migration_0003()),
+        (4, migration_0004()),
+        (6, migration_0006()),
+        (7, migration_0007()),
+        (8, migration_0008()),
+        (9, migration_0009()),
+        (10, migration_0010()),
+        (11, migration_0011()),
+        (12, migration_0012()),
+        (13, migration_0013()),
+        (14, migration_0014()),
+        (15, migration_0015()),
+        (16, migration_0016()),
+        (17, migration_0017()),
+        (18, migration_0018()),
+        (19, migration_0019()),
+        (20, migration_0020()),
+        (21, migration_0021()),
+        (22, migration_0022()),
+        (23, migration_0023()),
+        (24, migration_0024()),
+        (25, migration_0025()),
+        (26, migration_0026()),
+        (27, migration_0027()),
+        (28, migration_0028()),
+        (29, migration_0029()),
+        (30, migration_0030()),
+        (31, migration_0031()),
+        (32, migration_0032()),
+    ]
+}

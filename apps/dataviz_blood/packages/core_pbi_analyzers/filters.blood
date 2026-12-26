@@ -1,0 +1,457 @@
+namespace dv.core_pbi_analyzers
+
+priv struct Target {
+    kind: str
+    function: Option<u64>
+    entity: str
+    property: str
+}
+
+priv struct Clause {
+    target: Target
+    condition: std.json.Value
+}
+
+priv struct ColumnName {
+    table: str
+    column: str
+}
+
+priv fn is_same_target(a: Target, b: Target) -> bool {
+    a.kind == b.kind && a.function == b.function && a.entity == b.entity && a.property == b.property
+}
+
+priv fn differs_from_card(card: Option<Target>, target: Target) -> bool { card is .Some(field) && !is_same_target(field, target) }
+
+priv fn is_plain_column(target: Target) -> bool { target.kind == "Column" && target.function.is_none() }
+
+priv fn object_size(value: std.json.Value) -> u64 { if value.is_object() { value.len() } else { 0 } }
+
+priv fn single(key: str, value: std.json.Value) -> std.json.Value { record([(key.clone(), value.clone())]) }
+
+priv fn target_expression(target: Target, source: std.json.Value) -> std.json.Value {
+    let body = record([("Expression", single("SourceRef", source)), ("Property", text(target.property))])
+    let field = single(target.kind, body)
+    let .Some(function) = target.function else { return field }
+    single("Aggregation", record([("Expression", field), ("Function", count(function))]))
+}
+
+priv fn table_source(name: str, entity: str) -> std.json.Value {
+    record([("Name", text(name)), ("Entity", text(entity)), ("Type", count(0))])
+}
+
+priv fn filter_target(value: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Target> {
+    if object_size(value) != 1 { return .None }
+    if value.get_view("Aggregation") is .Some(aggregation) {
+        let inner = filter_target(at(aggregation, "Expression"), aliases)?
+        let function = as_u64(at(aggregation, "Function"))?
+        if function > 5 || object_size(aggregation) != 2 || !is_plain_column(inner) { return .None }
+        return .Some(Target { kind: inner.kind, function: .Some(function), entity: inner.entity, property: inner.property })
+    }
+    let kind = if has(value, "Column") { "Column" } else if has(value, "Measure") { "Measure" } else { return .None }
+    let body = at(value, kind)
+    let found = identity(body, aliases)?
+    if object_size(body) != 2 || object_size(at(body, "Expression")) != 1 { return .None }
+    if object_size(along(body, ["Expression", "SourceRef"])) != 1 || trim(found.property) != found.property { return .None }
+    .Some(Target { kind, function: .None, entity: found.entity, property: found.property })
+}
+
+priv fn is_datetime_literal(token: str) -> bool {
+    if !token.starts_with("datetime'") || !token.ends_with("'") { return false }
+    if token.len() < 29 || token.len() > 37 { return false }
+    for i in 9..token.len() - 1 {
+        let c = token.byte(i)
+        if !std.text.is_ascii_digit(c) && c != '-' && c != ':' && c != 'T' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn skip_digits(value: str, from: u64) -> u64 {
+    let i = from
+    while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+    i
+}
+
+priv fn sign_length(value: str, from: u64) -> u64 {
+    if from < value.len() && (value.byte(from) == '+' || value.byte(from) == '-') { 1 } else { 0 }
+}
+
+priv fn is_integer_text(value: str) -> bool {
+    let start = sign_length(value, 0)
+    if start == value.len() || skip_digits(value, start) != value.len() { return false }
+    let parsed: Option<i64> = try std.num.parse_i64(if value.starts_with("+") { value[1..].clone() } else { value.clone() })
+    parsed.is_some()
+}
+
+priv fn is_finite_text(value: str) -> bool {
+    let start = sign_length(value, 0)
+    let whole = skip_digits(value, start)
+    let end = whole
+    if end < value.len() && value.byte(end) == '.' { end = skip_digits(value, end + 1) }
+    let fraction = if end > whole { value[whole + 1..end].clone() } else { "" }
+    if whole == start && fraction.is_empty() { return false }
+    let exponent = "0"
+    if end < value.len() {
+        if value.byte(end) != 'e' && value.byte(end) != 'E' { return false }
+        let digits = end + 1 + sign_length(value, end + 1)
+        if digits == value.len() || skip_digits(value, digits) != value.len() { return false }
+        exponent = if value.byte(end + 1) == '+' { value[digits..].clone() } else { value[end + 1..].clone() }
+    }
+    let parsed: Option<f64> = try std.num.parse_f64("0${value[start..whole]}.${fraction}0e$exponent")
+    parsed is .Some(number) && std.f64.is_finite(number)
+}
+
+priv fn is_literal_token(token: str) -> bool {
+    if token.len() > 4096 || token.contains("\0") { return false }
+    if token == "true" || token == "false" || token == "null" || unquoted(token).is_some() || is_datetime_literal(token) { return true }
+    if token.is_empty() || !std.text.is_ascii(token) { return false }
+    let body = token[0..token.len() - 1].clone()
+    if token.ends_with("L") { return is_integer_text(body) }
+    (token.ends_with("D") || token.ends_with("M")) && is_finite_text(body)
+}
+
+priv fn filter_operand(value: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    if depth > 4 || object_size(value) != 1 { return .None }
+    if value.get_view("Literal") is .Some(literal) {
+        let .Some(token) = literal.get_view("Value") else { return .None }
+        if object_size(literal) != 1 { return .None }
+        let accepted = token.is_null() || token.is_bool() || as_f64(token).is_some() || (token is .Str { value: shown } && is_literal_token(shown))
+        return if accepted { .Some(value.clone()) } else { .None }
+    }
+    let .Object { keys, values } = value else { return .None }
+    let kind = keys.get(0).clone()
+    let body = values.get(0).clone()
+    if kind == "Now" && body.is_object() && body.len() == 0 { return .Some(single("Now", std.json.object().finish())) }
+    let expression = filter_operand(at(body, "Expression"), depth + 1)?
+    let unit = as_u64(at(body, "TimeUnit"))?
+    if unit > 3 && !(unit == 5 && has(expression, "Literal") && kind == "DateSpan") { return .None }
+    if kind == "DateSpan" && object_size(body) == 2 {
+        return .Some(single("DateSpan", record([("Expression", expression), ("TimeUnit", count(unit))])))
+    }
+    if kind != "DateAdd" || object_size(body) != 3 { return .None }
+    let amount = std.json.Value.from_i64(as_i64(at(body, "Amount"))?)
+    .Some(single("DateAdd", record([("Expression", expression), ("TimeUnit", count(unit)), ("Amount", amount)])))
+}
+
+priv fn predicate_target(kind: str, body: std.json.Value, negated: bool) -> Option<std.json.Value> {
+    let size = object_size(body)
+    match kind {
+        "In" => {
+            let expressions = list(at(body, "Expressions"))?
+            if size == 2 && expressions.len() == 1 { .Some(expressions[0].clone()) } else { .None }
+        }
+        "Between" => if !negated && size == 3 { .Some(at(body, "Expression")) } else { .None },
+        "Comparison" => {
+            let comparison = as_u64(at(body, "ComparisonKind"))?
+            if size != 3 || comparison > 4 || (negated && comparison != 0) { return .None }
+            .Some(at(body, "Left"))
+        }
+        "Contains" | "StartsWith" => if size == 2 { .Some(at(body, "Left")) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn membership(body: std.json.Value, column: std.json.Value, negated: bool) -> Option<std.json.Value> {
+    let rows = list(at(body, "Values"))?
+    if rows.is_empty() || rows.len() > 10000 { return .None }
+    let values: Vec<std.json.Value> = []
+    for row in rows {
+        let entries = list(row)?
+        if entries.len() != 1 || !has(entries[0], "Literal") { return .None }
+        values.push(array([filter_operand(entries[0], 0)?]))
+    }
+    let token = along(head(values[0]), ["Literal", "Value"])
+    if negated && values.len() == 1 && (token.is_null() || is_text(token, "null")) {
+        let right = single("Literal", single("Value", text("null")))
+        return .Some(single("Comparison", record([("ComparisonKind", count(0)), ("Left", column.clone()), ("Right", right)])))
+    }
+    .Some(single("In", record([("Expressions", array([column.clone()])), ("Values", array(values))])))
+}
+
+priv fn comparison(kind: str, body: std.json.Value, column: std.json.Value) -> Option<std.json.Value> {
+    let right = at(body, "Right")
+    if !has(right, "Literal") && (kind != "Comparison" || !has(along(right, ["DateSpan", "Expression"]), "Literal")) { return .None }
+    let result = record([("Left", column.clone()), ("Right", filter_operand(right, 0)?)])
+    if kind == "Comparison" { result = with_member(result, "ComparisonKind", count(as_u64(at(body, "ComparisonKind"))?)) }
+    .Some(single(kind, result))
+}
+
+priv fn clean_condition(
+    condition: std.json.Value,
+    aliases: std.BTreeMap<str, str>,
+    card: Option<Target>,
+    depth: u64,
+) -> Option<Clause> {
+    if condition.get_view("Or") is .Some(either) {
+        if depth > 8 || object_size(condition) != 1 || object_size(either) != 2 { return .None }
+        let left = clean_condition(at(either, "Left"), aliases, card, depth + 1)?
+        let right = clean_condition(at(either, "Right"), aliases, .Some(left.target.clone()), depth + 1)?
+        let both = record([("Left", left.condition.clone()), ("Right", right.condition.clone())])
+        return .Some(Clause { target: left.target.clone(), condition: single("Or", both) })
+    }
+    let negated = has(condition, "Not")
+    if negated && object_size(at(condition, "Not")) != 1 { return .None }
+    let predicate = if negated { along(condition, ["Not", "Expression"]) } else { condition.clone() }
+    if object_size(predicate) != 1 { return .None }
+    let .Object { keys, values } = predicate else { return .None }
+    let kind = keys.get(0).clone()
+    let body = values.get(0).clone()
+    let target = filter_target(predicate_target(kind, body, negated)?, aliases)?
+    if differs_from_card(card, target) { return .None }
+    let column = target_expression(target, single("Source", text("f")))
+    let clean = match kind {
+        "In" => membership(body, column, negated)?,
+        "Between" => single("Between", record([
+            ("Expression", column),
+            ("LowerBound", filter_operand(at(body, "LowerBound"), 0)?),
+            ("UpperBound", filter_operand(at(body, "UpperBound"), 0)?),
+        ])),
+        _ => comparison(kind, body, column)?,
+    }
+    if negated { clean = single("Not", single("Expression", clean)) }
+    .Some(Clause { target, condition: clean })
+}
+
+priv fn filter_atom(condition: std.json.Value, aliases: std.BTreeMap<str, str>, card: Option<Target>) -> Option<std.json.Value> {
+    let clause = clean_condition(condition, aliases, card, 0)?
+    let target = clause.target.clone()
+    let query = record([
+        ("From", array([table_source("f", target.entity)])),
+        ("Where", array([single("Condition", clause.condition)])),
+    ])
+    let result = record([("field", target_expression(target, single("Entity", text(target.entity)))), ("filter", query)])
+    .Some(if is_plain_column(target) { result } else { with_member(result, "type", text("Advanced")) })
+}
+
+priv fn ranking_query(query: std.json.Value, name: str) -> Option<std.json.Value> {
+    let found: Option<std.json.Value> = .None
+    for entry in list(at(query, "From"))? {
+        if !is_text(at(entry, "Name"), name) { continue }
+        if found.is_some() { return .None }
+        found = .Some(along(entry, ["Expression", "Subquery", "Query"]))
+    }
+    found
+}
+
+priv fn ranking_filter(
+    condition: std.json.Value,
+    query: std.json.Value,
+    aliases: std.BTreeMap<str, str>,
+    card: Option<Target>,
+) -> Option<std.json.Value> {
+    let body = at(condition, "In")
+    let expressions = list(at(body, "Expressions"))?
+    if expressions.len() != 1 || object_size(body) != 2 { return .None }
+    let target = filter_target(expressions[0], aliases)?
+    if !is_plain_column(target) || differs_from_card(card, target) { return .None }
+    let inner = ranking_query(query, identifier(along(body, ["Table", "SourceRef", "Source"]))?)?
+    if has(inner, "Where") || has(inner, "Skip") { return .None }
+    let inner_aliases = sources(inner)?
+    let select = list(at(inner, "Select"))?
+    let order = list(at(inner, "OrderBy"))?
+    if select.len() != 1 || order.len() != 1 { return .None }
+    let selected = filter_target(single("Column", at(select[0], "Column")), inner_aliases)?
+    if !is_same_target(selected, target) { return .None }
+    let measure = filter_target(at(order[0], "Expression"), inner_aliases)?
+    let summed = if measure.function is .Some(function) { function <= 2 || function == 5 } else { false }
+    if measure.kind != "Measure" && !summed { return .None }
+    let limit = as_u64(at(inner, "Top"))?
+    let from: Vec<std.json.Value> = [table_source("f", target.entity)]
+    let owner = "f"
+    if measure.entity != target.entity {
+        from.push(table_source("m", measure.entity))
+        owner = "m"
+    }
+    let column = target_expression(target, single("Source", text("f")))
+    let ordering = record([
+        ("Direction", at(order[0], "Direction")),
+        ("Expression", target_expression(measure, single("Source", text(owner)))),
+    ])
+    let subquery = record([
+        ("Version", count(2)),
+        ("From", array(from)),
+        ("Select", array([record([("Column", at(column, "Column")), ("Name", text("field"))])])),
+        ("OrderBy", array([ordering])),
+        ("Top", count(limit)),
+    ])
+    let ranked = record([
+        ("Name", text("r")),
+        ("Type", count(2)),
+        ("Expression", single("Subquery", single("Query", subquery))),
+    ])
+    let table = single("SourceRef", single("Source", text("r")))
+    let filter = record([
+        ("Version", count(2)),
+        ("From", array([ranked, table_source("f", target.entity)])),
+        ("Where", array([single("Condition", single("In", record([("Expressions", array([column])), ("Table", table)])))])),
+    ])
+    .Some(record([
+        ("type", text("TopN")),
+        ("field", target_expression(target, single("Entity", text(target.entity)))),
+        ("filter", filter),
+    ]))
+}
+
+priv fn is_not_blank(query: std.json.Value) -> bool {
+    if has(query, "operator") { return !has(query, "conditions") && is_text(at(query, "operator"), "IsNotBlank") }
+    let conditions = at(query, "conditions")
+    conditions.is_array() && conditions.len() == 1 && object_size(head(conditions)) == 1
+        && is_text(at(head(conditions), "operator"), "IsNotBlank")
+}
+
+priv fn descriptor_column(query: std.json.Value, card: Option<ColumnName>) -> Option<ColumnName> {
+    let .Some(target) = query.get_view("target") else { return card.clone() }
+    let table = identifier(at(target, "table"))?
+    let column = identifier(at(target, "column"))?
+    if object_size(target) != 2 { return .None }
+    if card is .Some(other) && (other.table != table || other.column != column) { return .None }
+    .Some(ColumnName { table, column })
+}
+
+priv fn projected_descriptor(query: std.json.Value, card: Option<ColumnName>) -> Option<std.json.Value> {
+    let owner = descriptor_column(query, card)?
+    let kind = if has(query, "filterType") { at(query, "filterType") } else { at(query, "type") }
+    let target = record([("table", text(owner.table)), ("column", text(owner.column))])
+    let result = std.json.Value.Null
+    let suffix = "#advanced"
+    if is_number(kind, 0) || is_text(kind, "Advanced") || is_text(kind, "advanced") {
+        for key in ["value", "timeUnitType", "includeToday", "timeUnitsCount"] { if has(query, key) { return .None } }
+        if !is_not_blank(query) { return .None }
+        result = record([("target", target), ("filterType", count(0)), ("operator", text("IsNotBlank"))])
+    } else if (is_number(kind, 4) || is_text(kind, "RelativeDate")) && !has(query, "conditions") {
+        let operator = at(query, "operator")
+        let is_named = is_text(operator, "InLast") || is_text(operator, "InThis") || is_text(operator, "InNext")
+        if !is_named && as_u64(operator)? > 2 { return .None }
+        result = record([
+            ("target", target),
+            ("filterType", count(4)),
+            ("operator", operator.clone()),
+            ("timeUnitsCount", count(as_u64(at(query, "timeUnitsCount"))?)),
+            ("timeUnitType", count(as_u64(at(query, "timeUnitType"))?)),
+            ("includeToday", flag(at(query, "includeToday").as_bool()?)),
+        ])
+        suffix = "#relativeDate"
+    } else {
+        return .None
+    }
+    if query.get_view("$$schema") is .Some(schema) && !schema.as_str()?.ends_with(suffix) { return .None }
+    .Some(result)
+}
+
+priv fn names_auto_date_level(field: std.json.Value, aliases: std.BTreeMap<str, str>) -> bool {
+    let source = along(field, ["HierarchyLevel", "Expression", "Hierarchy", "Expression", "PropertyVariationSource"])
+    if !source.is_object() || aliases.is_empty() { return false }
+    for name in aliases.keys_cloned() {
+        if !(aliases.get_cloned(name) ?? "").starts_with("LocalDateTable_") { return false }
+    }
+    true
+}
+
+priv fn card_target(owner: std.json.Value, aliases: std.BTreeMap<str, str>) -> Option<Option<Target>> {
+    if is_text(at(owner, "type"), "RelativeTime") || has(owner, "anchorDate") || has(owner, "anchor") { return .None }
+    let card: Option<Target> = .None
+    for key in ["field", "expression"] {
+        if !has(owner, key) { continue }
+        if names_auto_date_level(at(owner, key), aliases) { continue }
+        let target = filter_target(at(owner, key), aliases)?
+        if differs_from_card(card, target) { return .None }
+        card = .Some(target)
+    }
+    .Some(card)
+}
+
+priv fn projected_filters(query: std.json.Value, owner: Option<std.json.Value>) -> Option<Vec<std.json.Value>> {
+    let aliases = sources(query)?
+    let card: Option<Target> = .None
+    if owner is .Some(holder) { card = card_target(holder, aliases)? }
+    if has(query, "anchorDate") || has(query, "anchor") { return .None }
+    if has(query, "operator") || has(query, "conditions") || has(query, "timeUnitType") || has(query, "includeToday") {
+        if has(query, "Where") { return .None }
+        let column: Option<ColumnName> = .None
+        if card is .Some(target) {
+            if !is_plain_column(target) { return .None }
+            column = .Some(ColumnName { table: target.entity.clone(), column: target.property.clone() })
+        }
+        return .Some([projected_descriptor(query, column)?])
+    }
+    let out: Vec<std.json.Value> = []
+    for clause in list(at(query, "Where"))? {
+        let pending: Vec<std.json.Value> = [at(clause, "Condition")]
+        while !pending.is_empty() {
+            let last = pending.len() - 1
+            let condition = pending[last].clone()
+            pending.truncate(last)
+            if object_size(condition) != 1 || last > 32 || out.len() >= 256 { return .None }
+            if condition.get_view("And") is .Some(both) {
+                if object_size(both) != 2 { return .None }
+                pending.push(at(both, "Right"))
+                pending.push(at(both, "Left"))
+            } else if has(at(condition, "In"), "Table") {
+                out.push(ranking_filter(condition, query, aliases, card)?)
+            } else {
+                out.push(filter_atom(condition, aliases, card)?)
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn filters_or_opaque(query: std.json.Value, owner: Option<std.json.Value>) -> Vec<std.json.Value> {
+    projected_filters(query, owner) ?? [single("filter", std.json.object().finish())]
+}
+
+priv fn recorded_filters(owner: std.json.Value) -> std.json.Value fails { Failure } {
+    let raw = at(owner, "filters")
+    let .Str { value: encoded } = raw else { return raw.clone() }
+    if encoded.is_empty() { .Null } else { embedded_json(encoded)? }
+}
+
+priv fn is_inline_filter(filter: std.json.Value) -> bool {
+    has(filter, "Where") || has(filter, "operator") || has(filter, "conditions") || has(filter, "timeUnitType")
+        || has(filter, "includeToday")
+}
+
+priv fn append_filters(
+    owner: std.json.Value,
+    id: str,
+    queries: Vec<std.json.Value>,
+    selections: Vec<std.json.Value>,
+    mut children: Vec<std.json.Value>,
+) fails { Failure } {
+    let raw = recorded_filters(owner)?
+    let candidates: Vec<std.json.Value> = []
+    if raw.is_null() {
+        for query in queries {
+            let clauses = at(query, "Where")
+            if has(query, "Where") && !(clauses.is_array() && clauses.len() == 0) {
+                for filter in filters_or_opaque(query, .None) { candidates.push(filter.clone()) }
+            }
+        }
+    } else {
+        for filter in required_list(raw)? {
+            let query = at(filter, "filter")
+            if query.is_null() && is_inline_filter(filter) { query = filter.clone() }
+            if query.is_null() { continue }
+            for projected in filters_or_opaque(query, .Some(filter.clone())) { candidates.push(projected.clone()) }
+        }
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let filters: Vec<std.json.Value> = []
+    for candidate in candidates { if seen.insert(candidate.encode()) { filters.push(candidate.clone()) } }
+    for selection in selections {
+        for filter in filters_or_opaque(selection, .None) { filters.push(with_member(filter, "selection", flag(true))) }
+    }
+    let position: u64 = 0
+    for filter in filters {
+        children.push(node_value(Node {
+            id: node_id([id.clone(), "filter", "$position"])?,
+            kind: "filter",
+            tag: "filter",
+            name: "Filter",
+            attributes: std.json.object().finish(),
+            raw: filter.clone(),
+            children: [],
+        }))
+        position += 1
+    }
+}

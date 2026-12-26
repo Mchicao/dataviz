@@ -1,0 +1,143 @@
+namespace dv.tableau_parser.xml
+
+priv fn skip_declared_attribute(text: str, mut s: Stream) fails { XmlError } {
+    consume_qname(text, mut s)?
+    consume_eq(text, mut s)?
+    let quote = consume_quote(text, mut s)?
+    while !at_end(s) && text.byte(s.pos) != quote && text.byte(s.pos) != '<' {
+        let b = text.byte(s.pos)
+        if b < 0x20 || b == 0xef { check_char(text, s.pos)? }
+        s.pos += 1
+    }
+    consume_byte(text, mut s, quote)?
+}
+
+priv fn declaration_spaces(text: str, mut s: Stream) fails { XmlError } {
+    if at_space(text, s) {
+        skip_spaces(text, mut s)
+    } else if !starts_with(text, s, "?>") && !at_end(s) {
+        fail unexpected(text, "a whitespace", text.byte(s.pos), s.pos)
+    }
+}
+
+priv fn parse_declaration(text: str, mut s: Stream) fails { XmlError } {
+    if starts_with(text, s, "\u{feff}") { s.pos += 3 }
+    if !starts_with(text, s, "<?xml ") { return }
+    s.pos += 5
+    declaration_spaces(text, mut s)?
+    if !starts_with(text, s, "version") {
+        skip_string(text, mut s, "version")?
+        return
+    }
+    skip_declared_attribute(text, mut s)?
+    declaration_spaces(text, mut s)?
+    if starts_with(text, s, "encoding") {
+        skip_declared_attribute(text, mut s)?
+        declaration_spaces(text, mut s)?
+    }
+    if starts_with(text, s, "standalone") { skip_declared_attribute(text, mut s)? }
+    skip_spaces(text, mut s)
+    skip_string(text, mut s, "?>")?
+}
+
+priv fn parse_misc(mut c: Context, mut s: Stream) fails { XmlError } {
+    while !at_end(s) {
+        skip_spaces(c.text, mut s)
+        if starts_with(c.text, s, "<!--") {
+            parse_comment(mut c, mut s)?
+        } else if starts_with(c.text, s, "<?") {
+            parse_instruction(mut c, mut s)?
+        } else {
+            break
+        }
+    }
+}
+
+priv fn skip_literal(text: str, mut s: Stream) fails { XmlError } {
+    let quote = consume_quote(text, mut s)?
+    skip_until_byte(text, mut s, quote)
+    consume_byte(text, mut s, quote)?
+}
+
+priv fn skip_external_id(text: str, mut s: Stream) -> bool fails { XmlError } {
+    let public = starts_with(text, s, "PUBLIC")
+    if !public && !starts_with(text, s, "SYSTEM") { return false }
+    s.pos += 6
+    consume_spaces(text, mut s)?
+    skip_literal(text, mut s)?
+    if public {
+        consume_spaces(text, mut s)?
+        skip_literal(text, mut s)?
+    }
+    true
+}
+
+priv fn parse_entity(mut c: Context, mut s: Stream) fails { XmlError } {
+    s.pos += 8
+    consume_spaces(c.text, mut s)?
+    let general = !try_byte(c.text, mut s, '%')
+    if !general { consume_spaces(c.text, mut s)? }
+    let name = consume_name(c.text, mut s)?
+    consume_spaces(c.text, mut s)?
+    let b = current(c.text, s)?
+    if b == '"' || b == '\'' {
+        s.pos += 1
+        let start = s.pos
+        skip_until_byte(c.text, mut s, b)
+        let value = input_span(start, s.pos)
+        consume_byte(c.text, mut s, b)?
+        c.entities.push(Entity { name, value })
+    } else if b == 'S' || b == 'P' {
+        if !skip_external_id(c.text, mut s)? { fail located(c, "invalid ExternalID at ", s.pos) }
+        if general {
+            skip_spaces(c.text, mut s)
+            if starts_with(c.text, s, "NDATA") {
+                s.pos += 5
+                consume_spaces(c.text, mut s)?
+                skip_name(c.text, mut s)?
+            }
+        }
+    } else {
+        fail unexpected(c.text, "a quote, SYSTEM or PUBLIC", b, s.pos)
+    }
+    skip_spaces(c.text, mut s)
+    consume_byte(c.text, mut s, '>')?
+}
+
+priv fn parse_doctype(mut c: Context, mut s: Stream) fails { XmlError } {
+    let start = s.pos
+    s.pos += 9
+    consume_spaces(c.text, mut s)?
+    skip_name(c.text, mut s)?
+    skip_spaces(c.text, mut s)
+    skip_external_id(c.text, mut s)?
+    skip_spaces(c.text, mut s)
+    let b = current(c.text, s)?
+    if b != '[' && b != '>' { fail unexpected(c.text, "'[' or '>'", b, s.pos) }
+    s.pos += 1
+    if b == '>' { return }
+    while !at_end(s) {
+        skip_spaces(c.text, mut s)
+        if starts_with(c.text, s, "<!ENTITY") {
+            parse_entity(mut c, mut s)?
+        } else if starts_with(c.text, s, "<!--") {
+            parse_comment(mut c, mut s)?
+        } else if starts_with(c.text, s, "<?") {
+            parse_instruction(mut c, mut s)?
+        } else if starts_with(c.text, s, "]") {
+            s.pos += 1
+            skip_spaces(c.text, mut s)
+            let close = current(c.text, s)?
+            if close != '>' { fail unexpected(c.text, "'>'", close, s.pos) }
+            s.pos += 1
+            return
+        } else if starts_with(c.text, s, "<!ELEMENT") || starts_with(c.text, s, "<!ATTLIST")
+            || starts_with(c.text, s, "<!NOTATION") {
+            skip_until_byte(c.text, mut s, '>')
+            if at_end(s) { fail located(c, "unknown token at ", start) }
+            s.pos += 1
+        } else {
+            fail located(c, "unknown token at ", s.pos)
+        }
+    }
+}

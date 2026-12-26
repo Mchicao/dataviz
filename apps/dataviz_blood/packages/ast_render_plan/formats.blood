@@ -1,0 +1,174 @@
+namespace dv.ast_render_plan
+
+priv struct Shown {
+    format: Option<str>
+    role_formats: std.BTreeMap<str, str>
+}
+
+priv fn takes_format(kind: str) -> bool {
+    match kind {
+        "area" | "bar" | "card" | "column" | "combo" | "decomposition_tree" | "donut" | "kpi" | "line" | "lollipop" | "map" | "matrix" => true,
+        "circle_view" | "density" | "percent_stacked_area" | "polygon" | "radar" | "sankey" | "sunburst" | "word_cloud" => true,
+        "percent_stacked_bar" | "percent_stacked_column" | "pie" | "ribbon" | "scatter" | "stacked_area" | "stacked_bar" | "stacked_column" => true,
+        "table" | "treemap" | "waterfall" => true,
+        _ => false,
+    }
+}
+
+priv fn add_format(mut formats: std.BTreeMap<str, Option<str>>, key: str, translated: Option<str>) {
+    let value = translated.clone()
+    if formats.get_cloned(key) is .Some(known) && known != translated { value = .None }
+    formats.insert(key.clone(), value)
+}
+
+priv fn owned_measure(request: Request, datasource: str, name: str) -> Option<str> {
+    let qualified = "$datasource.$name"
+    let measure = if !datasource.is_empty() && request.metrics.contains(qualified) { qualified } else { name.clone() }
+    if request.entities.get_cloned(measure) == .Some(dv.pycompat.strip_brackets(datasource)) { .Some(measure) } else { .None }
+}
+
+priv fn field_formats(request: Request) -> std.BTreeMap<str, std.BTreeMap<str, Option<str>>> {
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, Option<str>>>()
+    for datasource in request.datasources {
+        let formats = std.BTreeMap.new<str, Option<str>>()
+        for field in datasource.fields {
+            let translated: Option<str> = if attr(field.attrs, "default-format") is .Str(raw) { tableau_format(raw) } else { .None }
+            add_format(mut formats, "field:${field.logical}", translated)
+            if owned_measure(request, datasource.name, field.logical) is .Some(measure) { add_format(mut formats, "measure:$measure", translated) }
+        }
+        out.insert(datasource.name.clone(), formats)
+    }
+    out
+}
+
+priv fn discrete_encodings(c: Compiler, attrs: Py, datasource: Option<str>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for channel in pairs_at(attrs, "encodings") {
+        let pills = texts_of(channel.value) catch { Fail { .. } => [] }
+        for pill in pills {
+            let end = pill.len()
+            while end > 0 && pill.byte(end - 1) == ']' { end -= 1 }
+            let shown = pill[0..end].clone()
+            let parts = shown.split(":")
+            let code = lower(parts[parts.len() - 1])
+            if code == "nk" || code == "ok" { out.insert(after_colon(pill_reference(c, pill, datasource), "")) }
+        }
+    }
+    out
+}
+
+priv fn is_shown_pill(pill: str) -> bool {
+    let .Some(raw) = before_colon(pill) else { return false }
+    let prefix = lower(raw)
+    prefix == "usr" || pill_operation(prefix).is_some()
+}
+
+priv fn sheet_formats(c: Compiler, attrs: Py, datasource: Option<str>) -> std.BTreeMap<(str, str), Option<str>> {
+    let out = std.BTreeMap.new<(str, str), Option<str>>()
+    for entry in items_at(attrs, "formats") {
+        let .Some(field) = maybe_text_at(entry, "field") else { continue }
+        let .Some(raw) = maybe_text_at(entry, "format") else { continue }
+        let .Some(parts) = rsplit_once(field, "].[") else { continue }
+        if datasource is .Some(source) && source != dv.pycompat.strip_brackets(parts.0) { continue }
+        if !is_shown_pill(parts.1) { continue }
+        let reference = pill_reference(c, field, datasource)
+        let operation = match read_pill(c, field, reference, false) {
+            .Aggregated(name) => name.clone(),
+            _ => "",
+        }
+        out.insert((after_colon(reference, ""), operation), tableau_format(raw))
+    }
+    out
+}
+
+priv fn is_count(aggregation: str) -> bool { aggregation == "count" || aggregation == "count_distinct" }
+
+priv fn is_quantity(aggregation: str, prefix: str) -> bool {
+    match aggregation {
+        "sum" | "avg" | "min" | "max" | "median" => true,
+        "" => prefix == "measure",
+        _ => false,
+    }
+}
+
+priv fn visual_format(c: Compiler, kind: str, bindings: Bindings, datasource: Option<str>, attrs: Py) -> Shown {
+    let out = Shown { format: .None, role_formats: std.BTreeMap.new<str, str>() }
+    if !takes_format(kind) { return out }
+    let formats = c.formats.get_cloned(datasource ?? "") ?? std.BTreeMap.new<str, Option<str>>()
+    let shown = sheet_formats(c, attrs, datasource)
+    let discrete = discrete_encodings(c, attrs, datasource)
+    let found = std.BTreeSet.new<str>()
+    let quantities = std.BTreeSet.new<(str, str)>()
+    let formatted = std.BTreeSet.new<(str, str)>()
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        if presented_role(kind, family).is_none() { continue }
+        let prefix = before_colon(role.reference) ?? role.reference
+        let projection = bindings.projections.get_cloned(role.reference) ?? Projection { name: after_colon(role.reference, ""), operation: .None }
+        let aggregation = projection.operation ?? ""
+        let counted = is_count(aggregation) || (aggregation.is_empty() && prefix == "measure" && is_count(metric_of(c, projection.name)))
+        if !counted && !is_quantity(aggregation, prefix) { continue }
+        let key = "$prefix:${projection.name}"
+        let own: Option<str> = if counted { .None } else { formats.get_cloned(key) ?? .None }
+        let sheet = shown.get_cloned((projection.name.clone(), aggregation.clone()))
+        if sheet.is_none() && own.is_none() && discrete.contains(projection.name) { continue }
+        if (sheet ?? own) is .Some(pattern) {
+            found.insert(pattern.clone())
+            formatted.insert((key.clone(), aggregation.clone()))
+            out.role_formats.insert(role.reference.clone(), pattern.clone())
+        }
+        quantities.insert((key, aggregation))
+    }
+    if quantities.len() < 2 { out.role_formats.clear() }
+    if found.len() == 1 && formatted.len() == quantities.len() { out.format = found.first_cloned() }
+    out
+}
+
+priv fn operation_label(operation: Option<str>) -> str {
+    match operation ?? "" {
+        "avg" => "Avg. ",
+        "count" => "Count of ",
+        "count_distinct" => "Distinct count of ",
+        "max" => "Max. ",
+        "median" => "Median ",
+        "min" => "Min. ",
+        "sum" => "Sum of ",
+        "year" => "Year of ",
+        _ => "",
+    }
+}
+
+priv fn role_labels(c: Compiler, roles: Vec<Role>, projections: std.BTreeMap<str, Projection>, datasource: Option<str>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for role in roles {
+        let .Some(parts) = split_once(role.reference, ":") else { continue }
+        let projection = projections.get_cloned(role.reference) ?? Projection { name: parts.1.clone(), operation: .None }
+        let shown = shown_name(c, datasource ?? "", role.reference, projection.name)
+        let label = if projection.name == parts.1 && projection.operation != .Some("year") { shown } else { "${operation_label(projection.operation)}$shown" }
+        if label != parts.1 && !label.is_empty() { out.insert(role.reference.clone(), label) }
+    }
+    out
+}
+
+priv fn code_format(attrs: Py) -> Option<str> {
+    let .Some(raw) = maybe_text_at(attrs, "default-format") else { return .None }
+    let .Some(digits) = strip_prefix(raw, "*") else { return .None }
+    if digits.is_empty() || digits.len() > 16 { return .None }
+    for i in 0..digits.len() { if digits.byte(i) != '0' { return .None } }
+    .Some(digits)
+}
+
+priv fn code_formats(c: Compiler, roles: Vec<Role>, projections: std.BTreeMap<str, Projection>, datasource: Option<str>, mut out: std.BTreeMap<str, str>) {
+    for role in roles {
+        let .Some(name) = strip_prefix(role.reference, "field:") else { continue }
+        let projection = projections.get_cloned(role.reference) ?? Projection { name, operation: .None }
+        if projection.operation == .Some("year") {
+            out.insert(role.reference.clone(), "0")
+            continue
+        }
+        let .Some(source) = datasource else { continue }
+        if projection.operation.is_some() { continue }
+        let .Some(field) = source_field(c, source, projection.name) else { continue }
+        if code_format(field) is .Some(digits) { out.insert(role.reference.clone(), digits) }
+    }
+}

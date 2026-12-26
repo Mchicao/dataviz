@@ -1,0 +1,82 @@
+namespace dv.dataviz_tools_check
+
+test "the top level prints help and refuses unknown commands" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let help = invoke(["--help"])
+        assert help.code == 0 && help.err.is_empty()
+        for name in ["scan-secrets", "audit-semantic", "gate0-coverage", "validate-semantic", "validate-fidelity", "validate-pbip", "migrate"] {
+            assert help.out.contains(name)
+        }
+        assert help.out.ends_with("  -h, --help         show this help message and exit\n")
+        let empty = invoke([])
+        assert empty.code == 2
+        assert empty.err == "usage: dataviz-tools [-h] <command> [args...]\ndataviz-tools: error: a subcommand is required\n"
+        let unknown = invoke(["unknown-cmd"])
+        assert unknown.code == 2 && unknown.err.contains("invalid choice: 'unknown-cmd'")
+    }
+}
+
+test "a clean directory passes and a dirty one is reported without the secret" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let clean = std.test.TempDir.with_prefix("clean")?
+        defer { std.test.TempDir.close_quiet(move clean) }
+        let root = clean.path()
+        put(root, "notes.md", "no secrets here\n")?
+        put(root, ".env.example", "api_key=\"example_value\"\n")?
+        put(root, "node_modules/pkg/index.js", "password = \"ignored\"\n")?
+        let passed = invoke(["scan-secrets", root.clone()])
+        assert passed.code == 0
+        assert passed.out == "Scanning for secrets in $root...\nNo hardcoded credentials found.\n"
+
+        let dirty = std.test.TempDir.with_prefix("dirty")?
+        defer { std.test.TempDir.close_quiet(move dirty) }
+        let secret = "synthetic_token_value_for_test_999"
+        put(dirty.path(), "config.py", "api_key = \"$secret\"\n")?
+        let failed = invoke(["scan-secrets", "--path", dirty.path(), "--json"])
+        assert failed.code == 1 && !failed.out.contains(secret)
+        let report = parsed(failed.out)
+        assert at(report, ["scanned_files"]).as_u64() == .Some(1)
+        assert at(report, ["findings"]).len() > 0
+    }
+}
+
+test "source and env files are scanned" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let secret = "synthetic_token_value_for_test_999"
+        let held = std.test.TempDir.with_prefix("sources")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        for name in ["src/config.rs", ".env", ".env.production"] {
+            let root = "${held.path()}/case-$name"
+            put(root, name, if name.ends_with(".rs") { "let api_key = \"$secret\";\n" } else { "API_KEY=$secret\n" })?
+            let ran = invoke(["scan-secrets", root.clone(), "--json"])
+            assert ran.code == 1 && !ran.out.contains(secret)
+            let report = parsed(ran.out)
+            assert at(report, ["scanned_files"]).as_u64() == .Some(1)
+            assert at(report, ["skipped_files"]).as_u64() == .Some(0)
+            assert at(report, ["findings"]).len() > 0
+        }
+    }
+}
+
+test "skipped files are reported" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("skipped")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "notes.md", "no secrets here\n")?
+        put(root, "binary.rs", "\0\0\0\0")?
+        let ran = invoke(["scan-secrets", root.clone()])
+        assert ran.code == 0
+        assert ran.out == "Scanning for secrets in $root...\nSkipped entries (unreadable, binary or too large): 1\nNo hardcoded credentials found in the scanned files.\n"
+    }
+}
+
+test "scan arguments fail like argparse" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let bogus = invoke(["scan-secrets", "--bogus"])
+        assert bogus.code == 2 && bogus.err.contains("unrecognized arguments: --bogus")
+        let missing = invoke(["scan-secrets", "/no/such/place"])
+        assert missing.code == 1
+        assert missing.err == "FileNotFoundError: [Errno 2] No such file or directory: '/no/such/place'\n"
+    }
+}

@@ -1,0 +1,373 @@
+namespace dv.store_platform
+
+pub const DEFAULT_MAX_ATTEMPTS: i64 = 3
+pub const DEFAULT_LEASE_SECONDS: i64 = 300
+
+pub const POPULATED_VERSION_COLUMNS: str = "v.id, (v.semantic_model IS NOT NULL OR v.presentation_ir IS NOT NULL OR v.interaction_ir IS NOT NULL) AS has_canonical_ir, (v.parent_version_id IS NOT NULL OR v.created_by IS NOT NULL) AS is_authored, COALESCE(v.version_number = p.published_version, false) AS is_published, COALESCE(v.version_number = 1 AND v.parent_version_id IS NULL AND v.render_plan IS NULL AND v.runtime_results IS NULL AND v.semantic_model->'entities' = '[]'::jsonb AND v.semantic_model->'relationships' = '[]'::jsonb AND v.semantic_model->'metrics' = '[]'::jsonb AND v.semantic_model->'parameters' = '[]'::jsonb AND v.semantic_model->'filters' = '[]'::jsonb AND v.semantic_model->'rls_intents' = '[]'::jsonb AND NOT jsonb_path_exists(v.presentation_ir, '$$.pages[*].visuals[*]') AND NOT EXISTS (SELECT 1 FROM versions later WHERE later.tenant_id = v.tenant_id AND later.project_id = v.project_id AND later.id <> v.id), false) AS is_untouched_start"
+
+pub struct JobRequest {
+    pub tenant_id: str
+    pub job_id: str
+    pub project_id: str
+    pub version_id: str
+    pub job_type: str
+    pub input_payload: std.json.Value
+    pub idempotency_key: str
+    pub max_attempts: i64
+}
+
+pub struct Job {
+    pub id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub version_id: str
+    pub job_type: str
+    pub status: dv.service_core.JobStatus
+    pub idempotency_key: str
+    pub created_at: dv.service_core.Moment
+    pub started_at: Option<dv.service_core.Moment>
+    pub completed_at: Option<dv.service_core.Moment>
+    pub error_code: Option<str>
+    pub error_message: Option<str>
+}
+
+pub struct Enqueued {
+    pub job: Job
+    pub created: bool
+}
+
+pub struct Claim {
+    pub job: Job
+    pub lease_token: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Recovered {
+    pub requeued: i64
+    pub failed: i64
+}
+
+@derive(sql.Row)
+priv struct JobRow {
+    id: str
+    tenant_id: str
+    project_id: str
+    version_id: str
+    job_type: str
+    status: str
+    idempotency_key: str
+    created_at: dv.service_core.Moment
+    started_at: Option<dv.service_core.Moment>
+    completed_at: Option<dv.service_core.Moment>
+    error_code: Option<str>
+    error_message: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ReplayRow {
+    project_id: str
+    version_id: str
+    started_from: Option<str>
+    job_type: str
+    max_attempts: i64
+    input_sha256: Option<str>
+    input: str
+}
+
+@derive(sql.Row)
+pub struct VersionOccupancy {
+    pub id: str
+    pub has_canonical_ir: bool
+    pub is_authored: bool
+    pub is_published: bool
+    pub is_untouched_start: bool
+}
+
+pub fn VersionOccupancy.is_populated(version: VersionOccupancy) -> bool {
+    version.has_canonical_ir || version.is_authored || version.is_published
+}
+
+pub fn VersionOccupancy.accepts_import(version: VersionOccupancy) -> bool {
+    version.is_untouched_start && !version.is_published
+}
+
+@derive(Copy, sql.Row)
+priv struct JobQuota {
+    job_limit: i64
+    queue_limit: i64
+    active_jobs: i64
+    queued_jobs: i64
+}
+
+priv fn job_from_row(row: JobRow) -> Job fails { dv.service_core.ServiceError } {
+    let .Some(status) = dv.service_core.JobStatus.parse(row.status) else {
+        fail dv.service_core.ServiceError.internal("unknown stored job status")
+    }
+    Job {
+        id: row.id.clone(),
+        tenant_id: row.tenant_id.clone(),
+        project_id: row.project_id.clone(),
+        version_id: row.version_id.clone(),
+        job_type: row.job_type.clone(),
+        status,
+        idempotency_key: row.idempotency_key.clone(),
+        created_at: row.created_at,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        error_code: row.error_code.clone(),
+        error_message: row.error_message.clone(),
+    }
+}
+
+pub fn new_lease_token() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let random = try { std.sys.Random.bytes(32)? } catch {
+        _ => fail dv.service_core.ServiceError.internal("secure randomness is unavailable")
+    }
+    if random.len() != 32 { fail dv.service_core.ServiceError.internal("secure randomness is unavailable") }
+    std.enc.base64_str(random, .UrlNoPad)
+}
+
+pub fn is_import_job(job_type: str) -> bool {
+    job_type == "TABLEAU_IMPORT" || job_type == "TABLEAU_TO_PBIP" || job_type == "POWER_BI_IMPORT"
+}
+
+priv fn lock_tenant(tx: dv.store.Tenant, tenant_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let status = tx.scalar<str>("SELECT status FROM tenants WHERE id = $$1 FOR UPDATE", [sql.text(tenant_id)])?
+    let .Some(found) = status else { fail dv.service_core.ServiceError.not_found("Tenant", tenant_id) }
+    found == "active"
+}
+
+priv fn job_quota(tx: dv.store.Tenant, tenant_id: str) -> JobQuota needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = tx.first<JobQuota>(
+        "SELECT COALESCE(q.concurrent_jobs, 3)::bigint AS job_limit, COALESCE(q.queued_jobs, 100)::bigint AS queue_limit, count(j.id) FILTER (WHERE j.status='RUNNING') AS active_jobs, count(j.id) FILTER (WHERE j.status='PENDING') AS queued_jobs FROM tenants t LEFT JOIN api_quotas q ON q.tenant_id=t.id LEFT JOIN jobs j ON j.tenant_id=t.id AND j.status IN ('PENDING','RUNNING') WHERE t.id=$$1 GROUP BY q.concurrent_jobs, q.queued_jobs",
+        [sql.text(tenant_id)],
+    )?
+    found ?? fail dv.service_core.ServiceError.not_found("Tenant", tenant_id)
+}
+
+pub fn lock_running_job(tx: dv.store.Tenant, tenant_id: str, job_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<str>(
+        "SELECT id FROM jobs WHERE tenant_id=$$1 AND id=$$2 AND status='RUNNING' FOR UPDATE",
+        [sql.text(tenant_id), sql.text(job_id)],
+    )?.is_some()
+}
+
+priv fn positive_lease(lease_seconds: i64) fails { dv.service_core.ServiceError } {
+    if lease_seconds <= 0 { fail dv.service_core.ServiceError.bad_request("lease_seconds must be positive") }
+}
+
+priv fn JobRequest.matches(request: JobRequest, row: ReplayRow) -> bool fails { dv.service_core.ServiceError } {
+    if row.project_id != request.project_id
+        || (row.version_id != request.version_id && row.started_from != .Some(request.version_id.clone()))
+        || row.job_type != request.job_type
+        || row.max_attempts != request.max_attempts {
+        return false
+    }
+    if row.input_sha256 is .Some(digest) { return digest == job_input_sha256(request.input_payload)? }
+    python_values_equal(stored_json(row.input)?, request.input_payload)
+}
+
+pub fn enqueue_job(request: JobRequest) -> Enqueued needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if !request.input_payload.is_object() { fail dv.service_core.ServiceError.bad_request("job input must be an object") }
+    dv.store.tenant(request.tenant_id, |mut tx: dv.store.Tenant| -> Enqueued {
+        enqueue_in(tx, request)?
+    })?
+}
+
+priv fn enqueue_in(tx: dv.store.Tenant, request: JobRequest) -> Enqueued needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let tenant_id = request.tenant_id.clone()
+    if !lock_tenant(tx, tenant_id)? { fail access_denied("Access denied. Tenant is suspended.") }
+    let by_key: Vec<sql.Val> = [sql.text(tenant_id), sql.text(request.idempotency_key)]
+    let replayed = tx.first<ReplayRow>(
+        "SELECT j.project_id, j.version_id, j.job_type, j.max_attempts, j.input_sha256, j.input, v.parent_version_id AS started_from FROM jobs j JOIN versions v ON v.tenant_id = j.tenant_id AND v.id = j.version_id WHERE j.tenant_id = $$1 AND j.idempotency_key = $$2",
+        by_key,
+    )?
+    if replayed is .Some(existing) {
+        if !request.matches(existing)? {
+            fail dv.service_core.ServiceError.idempotency_conflict("The idempotency key was already used for a different job request.")
+        }
+        let .Some(row) = tx.first<JobRow>("SELECT * FROM jobs WHERE tenant_id = $$1 AND idempotency_key = $$2", by_key)? else {
+            fail dv.service_core.ServiceError.internal("a replayed job disappeared")
+        }
+        return Enqueued { job: job_from_row(row)?, created: false }
+    }
+    let quota = job_quota(tx, tenant_id)?
+    if quota.job_limit == 0 { fail quota_exceeded("Jobs are disabled for this workspace.") }
+    if quota.queued_jobs >= quota.queue_limit {
+        fail quota_exceeded("The job queue is full (${quota.queue_limit} waiting). Try again when some jobs finish.")
+    }
+    if is_import_job(request.job_type) {
+        let target = tx.first<VersionOccupancy>(
+            "SELECT $POPULATED_VERSION_COLUMNS FROM versions v JOIN projects p ON p.tenant_id = v.tenant_id AND p.id = v.project_id WHERE v.tenant_id = $$1 AND v.project_id = $$2 AND v.id = $$3",
+            [sql.text(tenant_id), sql.text(request.project_id), sql.text(request.version_id)],
+        )?
+        if target is .Some(version) && version.is_populated() && !version.accepts_import() {
+            fail dv.service_core.ServiceError.idempotency_conflict("Cannot enqueue import job for an already populated or authored version. Create a new project to import another dashboard.")
+        }
+    }
+    let inserted = tx.first<JobRow>(
+        "INSERT INTO jobs(tenant_id,id,project_id,version_id,job_type,input,status,idempotency_key,max_attempts) VALUES ($$1,$$2,$$3,$$4,$$5,$$6,'PENDING',$$7,$$8::bigint) RETURNING *",
+        [
+            sql.text(tenant_id), sql.text(request.job_id), sql.text(request.project_id), sql.text(request.version_id),
+            sql.text(request.job_type), json_param(request.input_payload), sql.text(request.idempotency_key), sql.int(request.max_attempts),
+        ],
+    )?
+    let .Some(row) = inserted else { fail dv.service_core.ServiceError.internal("an inserted job was not returned") }
+    Enqueued { job: job_from_row(row)?, created: true }
+}
+
+pub fn get_job(tenant_id: str, job_id: str) -> Job needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<JobRow>(
+        tenant_id,
+        "SELECT id, tenant_id, project_id, version_id, job_type, status, idempotency_key, created_at, started_at, completed_at, error_code, error_message FROM jobs WHERE tenant_id = $$1 AND id = $$2",
+        [sql.text(tenant_id), sql.text(job_id)],
+    )?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Job", job_id) }
+    job_from_row(row)?
+}
+
+@derive(sql.Row)
+priv struct OptionalTextRow {
+    value: Option<str>
+}
+
+priv fn job_document(tenant_id: str, job_id: str, statement: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.read_first<OptionalTextRow>(tenant_id, statement, [sql.text(tenant_id), sql.text(job_id)])?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Job", job_id) }
+    row.value.clone()
+}
+
+pub fn get_job_input(tenant_id: str, job_id: str) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let text = job_document(tenant_id, job_id, "SELECT input AS value FROM jobs WHERE tenant_id = $$1 AND id = $$2")?
+    let input = stored_json(text ?? "null")?
+    if !input.is_object() { fail dv.service_core.ServiceError.internal("stored job input is not an object") }
+    input
+}
+
+pub fn get_job_checkpoint(tenant_id: str, job_id: str) -> Option<std.json.Value> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let text = job_document(tenant_id, job_id, "SELECT checkpoint AS value FROM jobs WHERE tenant_id = $$1 AND id = $$2")?
+    let checkpoint = stored_json(text ?? "null")?
+    if checkpoint.is_null() { return .None }
+    if !checkpoint.is_object() { fail dv.service_core.ServiceError.internal("stored job checkpoint is not an object") }
+    .Some(checkpoint)
+}
+
+pub fn jobs_ahead(tenant_id: str, job_id: str) -> Option<i64> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.read_scalar<i64>(
+        tenant_id,
+        "SELECT (SELECT count(*) FROM jobs earlier WHERE earlier.tenant_id = j.tenant_id AND earlier.status = 'PENDING' AND (earlier.created_at, earlier.id) < (j.created_at, j.id)) AS ahead FROM jobs j WHERE j.tenant_id = $$1 AND j.id = $$2 AND j.status = 'PENDING'",
+        [sql.text(tenant_id), sql.text(job_id)],
+    )?
+}
+
+pub fn count_jobs_by_status(tenant_id: str, status: str) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let count = dv.store.read_scalar<i64>(tenant_id, "SELECT count(*) AS n FROM jobs WHERE tenant_id = $$1 AND status = $$2", [sql.text(tenant_id), sql.text(status)])?
+    count ?? 0
+}
+
+pub fn claim_job(tenant_id: str, lease_seconds: i64) -> Option<Claim> needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    positive_lease(lease_seconds)?
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<Claim> {
+        claim_in(tx, tenant_id, lease_seconds)?
+    })?
+}
+
+priv fn claim_in(tx: dv.store.Tenant, tenant_id: str, lease_seconds: i64) -> Option<Claim> needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    if !lock_tenant(tx, tenant_id)? { return .None }
+    let quota = job_quota(tx, tenant_id)?
+    if quota.active_jobs >= quota.job_limit { return .None }
+    let pending = tx.scalar<str>(
+        "SELECT id FROM jobs WHERE tenant_id = $$1 AND status = 'PENDING' AND attempt < max_attempts AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+        [sql.text(tenant_id)],
+    )?
+    let .Some(job_id) = pending else { return .None }
+    let token = new_lease_token()?
+    let claimed = tx.first<JobRow>(
+        "UPDATE jobs SET status='RUNNING', lease_token=$$1, lease_expires_at=clock_timestamp() + $$2::bigint * interval '1 second', attempt=attempt+1, error_code=NULL, error_message=NULL, started_at=COALESCE(started_at, now()) WHERE tenant_id=$$3 AND id=$$4 RETURNING *",
+        [sql.text(token), sql.int(lease_seconds), sql.text(tenant_id), sql.text(job_id)],
+    )?
+    let .Some(row) = claimed else { fail dv.service_core.ServiceError.internal("a claimed job was not returned") }
+    .Some(Claim { job: job_from_row(row)?, lease_token: token })
+}
+
+priv fn update_running_job(tenant_id: str, job_id: str, statement: str, params: [sql.Val]) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        lock_running_job(tx, tenant_id, job_id)? && tx.exec(statement, params)? == 1
+    })?
+}
+
+pub fn heartbeat_job(tenant_id: str, job_id: str, lease_token: str, lease_seconds: i64) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    positive_lease(lease_seconds)?
+    update_running_job(
+        tenant_id,
+        job_id,
+        "UPDATE jobs SET lease_expires_at = clock_timestamp() + $$1::bigint * interval '1 second' WHERE tenant_id = $$2 AND id = $$3 AND status = 'RUNNING' AND lease_token = $$4 AND lease_expires_at > clock_timestamp()",
+        [sql.int(lease_seconds), sql.text(tenant_id), sql.text(job_id), sql.text(lease_token)],
+    )?
+}
+
+pub fn checkpoint_job(tenant_id: str, job_id: str, lease_token: str, checkpoint: std.json.Value) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    update_running_job(
+        tenant_id,
+        job_id,
+        "UPDATE jobs SET checkpoint = $$1 WHERE tenant_id = $$2 AND id = $$3 AND status = 'RUNNING' AND lease_token = $$4 AND lease_expires_at > clock_timestamp()",
+        [json_param(checkpoint), sql.text(tenant_id), sql.text(job_id), sql.text(lease_token)],
+    )?
+}
+
+pub fn complete_job(tenant_id: str, job_id: str, lease_token: str, result: std.json.Value) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    update_running_job(
+        tenant_id,
+        job_id,
+        "UPDATE jobs SET status='COMPLETED', result=$$1, completed_at=clock_timestamp(), error_code=NULL, error_message=NULL, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$2 AND id=$$3 AND status='RUNNING' AND lease_token=$$4 AND lease_expires_at > clock_timestamp()",
+        [json_param(result), sql.text(tenant_id), sql.text(job_id), sql.text(lease_token)],
+    )?
+}
+
+pub fn fail_job(
+    tenant_id: str,
+    job_id: str,
+    lease_token: str,
+    error_code: str,
+    error_message: str,
+    retryable: bool,
+) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    update_running_job(
+        tenant_id,
+        job_id,
+        "UPDATE jobs SET status = CASE WHEN $$1::boolean AND attempt < max_attempts THEN 'PENDING' ELSE 'FAILED' END, error_code=$$2, error_message=$$3, completed_at=CASE WHEN $$1::boolean AND attempt < max_attempts THEN NULL ELSE clock_timestamp() END, lease_token=NULL, lease_expires_at=CASE WHEN $$1::boolean AND attempt < max_attempts THEN clock_timestamp() + LEAST(300, 5 * power(6, attempt - 1)) * interval '1 second' END WHERE tenant_id=$$4 AND id=$$5 AND status='RUNNING' AND lease_token=$$6 AND lease_expires_at > clock_timestamp()",
+        [
+            sql.bool(retryable), sql.text(error_code), sql.text(error_message), sql.text(tenant_id), sql.text(job_id),
+            sql.text(lease_token),
+        ],
+    )?
+}
+
+pub fn cancel_job(tenant_id: str, job_id: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        tx.exec(
+            "UPDATE jobs SET status='CANCELLED', completed_at=now(), lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1 AND id=$$2 AND status IN ('PENDING','RUNNING')",
+            [sql.text(tenant_id), sql.text(job_id)],
+        )? == 1
+    })?
+}
+
+pub fn recover_expired_jobs(tenant_id: str) -> Recovered needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Recovered {
+        recover_in(tx, tenant_id)?
+    })?
+}
+
+priv fn recover_in(tx: dv.store.Tenant, tenant_id: str) -> Recovered needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let active = tx.scalar<str>("SELECT id FROM tenants WHERE id=$$1 AND status='active' FOR SHARE", [sql.text(tenant_id)])?
+    if active is .None { return Recovered { requeued: 0, failed: 0 } }
+    let requeued = tx.exec(
+        "UPDATE jobs SET status='PENDING', lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1 AND status='RUNNING' AND lease_expires_at <= now() AND attempt < max_attempts",
+        [sql.text(tenant_id)],
+    )?
+    let failed = tx.exec(
+        "UPDATE jobs SET status='FAILED', completed_at=now(), error_code='ATTEMPTS_EXHAUSTED', error_message='The execution retry budget was exhausted.', lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$1 AND status='RUNNING' AND lease_expires_at <= now() AND attempt >= max_attempts",
+        [sql.text(tenant_id)],
+    )?
+    Recovered { requeued, failed }
+}

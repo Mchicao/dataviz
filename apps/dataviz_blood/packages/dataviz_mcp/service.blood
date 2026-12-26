@@ -1,0 +1,271 @@
+namespace dv.dataviz_mcp
+
+pub const MCP_SERVER_VERSION: str = "1.0.0"
+
+priv const CSV_LIMIT_MESSAGE: str = "MCP accepts at most 65,536 bytes of arguments and 60,000 CSV characters. Use Connections in the web app for up to 64 MiB and 1,000,000 rows."
+priv const NS_PER_MS: u64 = 1000000
+
+pub struct Toolbox {
+    pub mode: ToolsMode
+    pub business: Vec<Tool>
+    pub advertised: Vec<Tool>
+    pub chain_timeout_ms: u64
+}
+
+pub struct ToolReply {
+    pub payload: std.json.Value
+    pub failure: Option<ToolFailure>
+    pub retryable: bool
+}
+
+@derive(Eq, Show)
+pub struct RpcError {
+    pub code: i64
+    pub message: str
+}
+
+pub fn toolbox(mode: ToolsMode, chain_timeout_ms: u64) -> Toolbox {
+    let business = business_tools()
+    let advertised = profile_tools(business, mode)
+    Toolbox { mode: mode.clone(), business, advertised, chain_timeout_ms }
+}
+
+priv fn is_service_operation(name: str) -> bool {
+    match name {
+        "inspect_project" | "inspect_semantic_element" | "search_semantic_elements" | "list_versions" | "list_versions_page"
+        | "get_authoring_version" | "connector_capabilities" | "search_visual_capabilities" | "knowledge_list_assets"
+        | "knowledge_get_asset" | "knowledge_get_metric" | "knowledge_search" | "knowledge_get_document" | "analysis_context"
+        | "analysis_query" | "analysis_get_snapshot" | "analysis_replay" | "analysis_answer" | "validate_operations"
+        | "preview_operations" | "request_authoring_proposal" | "analysis_propose_dashboard" => true,
+        _ => is_report_tool(name),
+    }
+}
+
+pub fn is_business_tool(name: str) -> bool {
+    name == "manage_motion" || recognizes_task(name) || is_service_operation(name)
+}
+
+pub fn operation_keys(name: str) -> Vec<str> {
+    match name {
+        "inspect_project" | "list_versions" | "connector_capabilities" => ["project_id"],
+        "search_visual_capabilities" => ["project_id", "query", "category", "intent", "limit"],
+        "inspect_semantic_element" => ["project_id", "target", "name"],
+        "search_semantic_elements" => ["project_id", "search", "target", "entity", "limit", "offset", "version_id"],
+        "list_versions_page" => ["project_id", "limit", "cursor"],
+        "get_authoring_version" => ["project_id", "version_id"],
+        "knowledge_list_assets" => ["project_id", "asset_kind", "limit", "offset"],
+        "knowledge_get_asset" => ["project_id", "asset_id"],
+        "knowledge_get_metric" => ["project_id", "metric_id"],
+        "knowledge_search" => ["project_id", "search", "limit", "source_ids", "kinds", "top_k", "include_context"],
+        "knowledge_get_document" =>
+            ["project_id", "source_id", "document_id", "chunk_id", "neighbor_chunks", "char_start", "max_chars"],
+        "analysis_context" => ["project_id", "version_id", "section", "entity", "limit", "offset"],
+        "analysis_query" => ["project_id", "query", "queries", "version_id"],
+        "analysis_get_snapshot" | "analysis_replay" => ["project_id", "snapshot_id"],
+        "analysis_answer" => ["project_id", "question", "version_id"],
+        "validate_operations" | "preview_operations" => ["project_id", "semantic_ops", "presentation_ops", "interaction_ops"],
+        "request_authoring_proposal" =>
+            ["project_id", "message", "semantic_ops", "presentation_ops", "interaction_ops", "expected_base_checksum"],
+        "analysis_propose_dashboard" => ["project_id", "query", "title", "version_id"],
+        _ => report_keys(name),
+    }
+}
+
+pub fn tool_usage(name: str) -> Option<str> {
+    if task_usage(name) is .Some(found) { return .Some(found) }
+    let keys = operation_keys(name)
+    if keys.is_empty() { .None } else { .Some("$name(${std.text.join(keys, ",")})") }
+}
+
+priv fn mentions_token(args: std.json.Value, token: str) -> bool {
+    if token.is_empty() { return false }
+    for key in keys_of(args) {
+        if (text_member(args, key) ?? "").contains(token) { return true }
+    }
+    false
+}
+
+pub fn dispatch_tool(toolbox: Toolbox, name: str, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    if name == "manage_motion" { return run_motion(token, args)? }
+    if !recognizes_task(name) { return run_operation(toolbox, name, args, token)? }
+    let fields = if name == "manage_data_sources" { normalize_csv(args)? } else { args.clone() }
+    if mentions_token(fields, token) { fail invalid_argument("Do not include credentials in arguments.") }
+    let operation = resolve_task(name, fields)?
+    let rest = without_member(fields, "action")
+    if is_service_operation(operation) { run_operation(toolbox, operation, rest, token)? } else { run_task(token, operation, rest)? }
+}
+
+priv fn list_sources(toolbox: Toolbox, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let include = toolbox.mode is .Full
+    if has(args, "include_connectors") {
+        let .Bool { value } = member(args, "include_connectors") else {
+            fail invalid_argument("include_connectors must be boolean.")
+        }
+        include = value
+    }
+    let sources = run_report_tool(token, "tabular_sources_list", args)?
+    if include || !sources.is_object() { sources } else { without_member(sources, "connectors") }
+}
+
+priv fn run_operation(toolbox: Toolbox, name: str, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let allowed = operation_keys(name)
+    for key in keys_of(args) {
+        if !allowed.contains(key) { fail invalid_argument("Unknown tool arguments.") }
+    }
+    match name {
+        "inspect_project" => inspect_project(token, args)?,
+        "inspect_semantic_element" => inspect_semantic_element(token, args)?,
+        "search_semantic_elements" => search_semantic_elements(token, args)?,
+        "list_versions" => list_versions(token, args)?,
+        "list_versions_page" => list_versions_page(token, args)?,
+        "get_authoring_version" => get_authoring_version(token, args)?,
+        "connector_capabilities" => connector_capabilities(token, args)?,
+        "search_visual_capabilities" => search_visuals(token, args)?,
+        "knowledge_list_assets" => knowledge_list_assets(token, args)?,
+        "knowledge_get_asset" => knowledge_get_asset(token, args)?,
+        "knowledge_get_metric" => knowledge_get_metric(token, args)?,
+        "knowledge_search" => knowledge_search(token, args)?,
+        "knowledge_get_document" => knowledge_get_document(token, args)?,
+        "analysis_context" => analysis_context(token, args)?,
+        "analysis_query" => analysis_query(token, args)?,
+        "analysis_get_snapshot" => analysis_get_snapshot(token, args)?,
+        "analysis_replay" => analysis_replay(token, args)?,
+        "analysis_answer" => analysis_answer(token, args)?,
+        "validate_operations" | "preview_operations" | "request_authoring_proposal" => authoring_operations(token, name, args)?,
+        "analysis_propose_dashboard" => analysis_propose_dashboard(token, args)?,
+        "tabular_sources_list" => list_sources(toolbox, args, token)?,
+        _ => {
+            if !is_report_tool(name) { fail failure("MCP_INTERNAL_ERROR", "Unsupported tool.") }
+            run_report_tool(token, name, args)?
+        }
+    }
+}
+
+priv fn closest_tools(toolbox: Toolbox, name: str) -> Vec<str> {
+    let query = Record.new()
+    query.put("query", text(std.text.replace(name, "_", " ")))
+    query.put("detail", text("index"))
+    let found = (try search_tools(toolbox.business, query.finish(), .Code)).ok() ?? .Null
+    let out: Vec<str> = []
+    for entry in items_of(member(found, "tools")) {
+        if text_member(entry, "name") is .Some(label) { out.push(label) }
+    }
+    out
+}
+
+priv fn unpack_tool_call(toolbox: Toolbox, args: std.json.Value) -> str fails { ToolFailure } {
+    if text_member(args, "name") is .Some(name) && member(args, "arguments").is_object() && args.len() == 2 {
+        if is_business_tool(name) {
+            reject_reserved_top_level_keys(member(args, "arguments"))?
+            return name
+        }
+        let closest = closest_tools(toolbox, name)
+        if !closest.is_empty() { fail invalid_argument("Unknown tool name. Closest: ${std.text.join(closest, ", ")}.") }
+    }
+    fail invalid_argument("Expected a DataVIZ tool name and an arguments object. Use tool_search to find a tool.")
+}
+
+priv fn is_secret_marker(name: str) -> bool {
+    for marker in ["token", "secret", "password", "bearer", "api_key", "sk_", "ghp_"] {
+        if name.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn is_safe_label(name: str, token: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_lower(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    (token.is_empty() || !name.contains(token)) && !is_secret_marker(name)
+}
+
+pub fn unknown_tool(name: str, token: str, mode: ToolsMode) -> RpcError {
+    let hint = if mode is .Full { "tools/list" } else { "tool_search" }
+    let label = if is_safe_label(name, token) { name.clone() } else { "[redacted]" }
+    RpcError { code: -32601, message: "Unknown tool '$label'. Use $hint to find available tools." }
+}
+
+priv fn can_repeat(toolbox: Toolbox, operation: str) -> bool {
+    if operation == "tool_chain" { return true }
+    if find_tool(toolbox.business, operation) is .Some(tool) { tool.read_only || tool.idempotent } else { false }
+}
+
+pub fn failure_reply(problem: ToolFailure, retryable: bool) -> ToolReply {
+    let out = Record.new()
+    out.put("code", text(problem.code))
+    out.put("message", text(problem.message))
+    out.put("retryable", flag(retryable))
+    ToolReply { payload: out.finish(), failure: .Some(problem.clone()), retryable }
+}
+
+priv fn timed_chain(toolbox: Toolbox, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend, std.tasks.Tasks } fails { ToolFailure } {
+    let limit = std.time.Duration { ns: (toolbox.chain_timeout_ms * NS_PER_MS).to_i64() }
+    let finished = try { with_timeout(limit) { try run_chain(toolbox, args, token) } }
+    match finished {
+        .Ok(outcome) => outcome?,
+        .Err(_) => fail failure("MCP_TIMEOUT", "Chain deadline exceeded. Use fewer steps."),
+    }
+}
+
+priv fn guided(toolbox: Toolbox, name: str, args: std.json.Value, token: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    dispatch_tool(toolbox, name, args, token) catch { problem => fail problem.with_usage(tool_usage(name)).with_hint(name) }
+}
+
+priv fn argument_failure(name: str, args: std.json.Value) -> Option<ToolFailure> {
+    let size = args.encode().len()
+    let allowance = upload_allowance(name, args)
+    if size > allowance && size - allowance > MAX_TOOL_ARGUMENT_BYTES {
+        let is_csv = name == "manage_data_sources" || name == "tool_call" && is_text(args, "name", "manage_data_sources")
+        return .Some(invalid_argument(if is_csv { CSV_LIMIT_MESSAGE } else { "Tool arguments exceed the maximum byte budget." }))
+    }
+    match (try reject_reserved_top_level_keys(args)) {
+        .Ok(_) => .None,
+        .Err(problem) => .Some(problem),
+    }
+}
+
+priv fn success_reply(payload: std.json.Value, token: str) -> ToolReply {
+    if (try assert_output_safe(payload, token)) is .Err(problem) { return failure_reply(problem, false) }
+    if !sdk_result_fits(payload) {
+        return failure_reply(failure("MCP_RESPONSE_TOO_LARGE", "The tool result exceeds the 64 KiB response budget."), false)
+    }
+    ToolReply { payload: payload.clone(), failure: .None, retryable: false }
+}
+
+pub fn call_tool_by_name(toolbox: Toolbox, name: str, args: std.json.Value, token: str) -> ToolReply
+    needs { Backend, std.tasks.Tasks } fails { RpcError } {
+    let is_meta = !(toolbox.mode is .Full) && is_wrapper_tool(name) && find_tool(toolbox.advertised, name).is_some()
+    if !is_meta && !is_business_tool(name) { fail unknown_tool(name, token, toolbox.mode) }
+    if argument_failure(name, args) is .Some(problem) { return failure_reply(problem, false) }
+    let operation = name.clone()
+    let chained = name == "tool_chain" || name == "tool_call" && toolbox.mode is .Code && has(args, "steps")
+    let result: Result<std.json.Value, ToolFailure> = if name == "tool_search" {
+        try search_tools(toolbox.business, args, toolbox.mode)
+    } else if chained {
+        operation = "tool_chain"
+        try timed_chain(toolbox, args, token)
+    } else if name == "tool_call" {
+        match (try unpack_tool_call(toolbox, args)) {
+            .Ok(target) => {
+                operation = target.clone()
+                try guided(toolbox, target, member(args, "arguments"), token)
+            }
+            .Err(problem) => .Err(problem),
+        }
+    } else {
+        try guided(toolbox, name, args, token)
+    }
+    match result {
+        .Ok(payload) => success_reply(payload, token),
+        .Err(problem) => {
+            let transient = problem.code == "MCP_TIMEOUT" || problem.code == "MCP_SERVICE_UNAVAILABLE" || problem.code == "MCP_RATE_LIMITED"
+            failure_reply(problem, transient && can_repeat(toolbox, operation))
+        }
+    }
+}

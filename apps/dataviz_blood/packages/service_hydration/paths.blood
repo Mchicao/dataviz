@@ -1,0 +1,87 @@
+namespace dv.service_hydration
+
+priv fn trimmed_path(path: str) -> str {
+    let end = path.len()
+    while true {
+        if end > 1 && path.byte(end - 1) == '/' {
+            end -= 1
+        } else if end > 1 && path.byte(end - 1) == '.' && path.byte(end - 2) == '/' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    path[0..end].clone()
+}
+
+priv fn file_name_of(path: str) -> Option<str> {
+    let whole = trimmed_path(path)
+    let start = whole.len()
+    while start > 0 && whole.byte(start - 1) != '/' { start -= 1 }
+    let name = whole[start..].clone()
+    if name.is_empty() || name == ".." || name == "." { .None } else { .Some(name) }
+}
+
+priv fn parent_of(path: str) -> str {
+    let whole = trimmed_path(path)
+    let at = whole.len()
+    while at > 0 && whole.byte(at - 1) != '/' { at -= 1 }
+    while at > 1 && whole.byte(at - 1) == '/' { at -= 1 }
+    whole[0..at].clone()
+}
+
+priv fn join_path(root: str, name: str) -> str {
+    if name.starts_with("/") || root.is_empty() { return name.clone() }
+    if root.ends_with("/") { "$root$name" } else { "$root/$name" }
+}
+
+priv fn raw_extension(path: str) -> Option<str> {
+    let name = file_name_of(path)?
+    let found: Option<u64> = try name.rfind(".")
+    let at = found?
+    if at == 0 { .None } else { .Some(name[at + 1..].clone()) }
+}
+
+priv fn ascii_lower(text: str) -> str { std.text.ascii_lower_str(text) }
+
+priv fn file_extension(path: str) -> str {
+    if raw_extension(path) is .Some(extension) { ".${ascii_lower(extension)}" } else { "" }
+}
+
+priv fn with_extension(path: str, extension: str) -> str {
+    let .Some(name) = file_name_of(path) else { return path.clone() }
+    let stem = if raw_extension(path) is .Some(old) { name[0..name.len() - old.len() - 1].clone() } else { name.clone() }
+    let parent = parent_of(path)
+    if parent.is_empty() { "$stem.$extension" } else { join_path(parent, "$stem.$extension") }
+}
+
+priv fn is_inside(path: str, root: str) -> bool {
+    let base = if root.ends_with("/") { root.clone() } else { "$root/" }
+    path == root || path.starts_with(base)
+}
+
+priv fn has_drive_letter(path: str) -> bool {
+    if path.len() < 2 || path.byte(1) != ':' { return false }
+    let c = path.byte(0)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+
+priv fn random_token() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail dv.service_core.ServiceError.internal("the system random source failed") }
+    id.text().replace("-", "")
+}
+
+priv fn io_failure(problem: std.sys.IoError) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(io_text(problem)) }
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let parent = parent_of(path)
+    if parent.is_empty() { return }
+    std.sys.Fs.make_dir_all(parent) catch { problem => fail io_failure(problem) }
+}
+
+priv fn canonical_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat(path)?
+    std.sys.Fs.resolve(path)?
+}

@@ -1,0 +1,166 @@
+namespace dv.store_authoring_check
+
+priv fn apply(seed: Seed, change: dv.store_authoring.AuthoringRequest) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.apply_authoring_operations_to_draft(seed.tenant, seed.project, change)?
+}
+
+priv fn authoring_is_durable() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let change = request(seed, "mutation-1", [metric("Revenue")?])
+    change.message = "Add Revenue"
+    refused(try apply(seed, change), 403, "requires author")?
+    grant_editor(seed, EDITOR)?
+    let created = apply(seed, change)?
+    expect(created.version_number == 2, "a change creates the next version")?
+    expect(apply(seed, change)?.id == created.id, "a repeated request returns the same version")?
+    let state = dv.store_authoring.get_authoring_state(seed.tenant, seed.project)?
+    expect(state.head.metadata.version_number == 2, "the head advances")?
+    expect(shown(state.head.documents.semantic, "metrics.0.name") == "\"Revenue\"", "the head holds the new metric")?
+    expect(state.head.metadata.parent_version_id == .Some(seed.version.clone()), "the head names its parent")?
+    expect(state.head.metadata.created_by == .Some(EDITOR), "the head names its author")?
+    expect(state.head.metadata.message == .Some("Add Revenue"), "the head keeps its message")?
+    expect(state.history.len() == 2 && state.history[0].documents.is_some(), "the history keeps both versions")?
+    change.message = "Changed message"
+    refused(try apply(seed, change), 409, "different immutable content")?
+    refused(try apply(seed, request(seed, "mutation-stale", [metric("Margin")?])), 409, "stale")?
+    let foreign = Seed { tenant: "foreign-tenant", project: seed.project.clone(), version: seed.version.clone(), checksum: seed.checksum.clone() }
+    refused(try apply(foreign, request(seed, "foreign", [metric("Margin")?])), 403, "requires author")?
+    refused(try dv.store_authoring.get_authoring_state("foreign-tenant", seed.project), 404, "Project")?
+}
+
+priv fn write_alone(config: sql.pg.PoolConfig, seed: Seed, wanted: dv.store_authoring.AuthoringRequest) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome = try {
+        provide { sql.pg.Open(config), dv.store_platform.SnapshotStorage.Absent, dv.store_platform.RuntimeResults.Absent } { try apply(seed, wanted) }
+    } catch { problem => .Err(dv.store.failed(problem)) }
+    match outcome {
+        .Ok(version) => "ok ${version.version_number}"
+        .Err(problem) => "${problem.status} ${problem.message}"
+    }
+}
+
+priv fn two_writers_cannot_both_advance(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let first = request(seed, "writer-a", [metric("Metric A")?])
+    let second = request(seed, "writer-b", [metric("Metric B")?])
+    let outcomes = scope {
+        let one: std.tasks.Task<str, std.tasks.NoError> = fork { write_alone(config, seed, first) }
+        let two: std.tasks.Task<str, std.tasks.NoError> = fork { write_alone(config, seed, second) }
+        [(std.tasks.Task.join<str, std.tasks.NoError>(move one)).ok() ?? "", (std.tasks.Task.join<str, std.tasks.NoError>(move two)).ok() ?? ""]
+    }
+    let wins = 0u64
+    let stale = 0u64
+    for outcome in outcomes {
+        if outcome == "ok 2" { wins += 1 }
+        if outcome.starts_with("409") && outcome.contains("stale") { stale += 1 }
+    }
+    expect(wins == 1 && stale == 1, "one writer wins and the other is stale")?
+}
+
+priv fn semantic_rls_needs_capability_and_grant() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let change = request(seed, "rls-add", [policy()?])
+    refused(try apply(seed, change), 409, "dedicated security capability")?
+    change.can_manage_rls = true
+    refused(try apply(seed, change), 403, "manage_rls")?
+    grant(seed, EDITOR, "manage_rls")?
+    let second = apply(seed, change)?
+    let rollback = dv.store_authoring.RollbackRequest {
+        principal_id: EDITOR,
+        idempotency_key: "rollback",
+        base_version: 2,
+        base_checksum: second.checksum.clone(),
+        target_version: 1,
+        message: "",
+        can_manage_rls: false,
+    }
+    refused(try dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, rollback), 403, "revert")?
+    grant(seed, EDITOR, "revert")?
+    refused(try dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, rollback), 409, "Rollback cannot mutate semantic RLS policy")?
+    rollback.can_manage_rls = true
+    let third = dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, rollback)?
+    expect(third.version_number == 3 && third.checksum == seed.checksum, "a rollback restores the earlier content")?
+    expect(dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, rollback)?.id == third.id, "a repeated rollback returns the same version")?
+    let head = dv.store_authoring.get_authoring_head(seed.tenant, seed.project, false)?
+    expect(head.metadata.message == .Some("Rollback to version 1"), "a rollback explains itself")?
+    rollback.message = "other"
+    refused(try dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, rollback), 409, "different immutable content")?
+    let late = rollback.clone()
+    late.idempotency_key = "rollback-stale"
+    refused(try dv.store_authoring.rollback_authoring_to_draft(seed.tenant, seed.project, late), 409, "stale")?
+}
+
+priv fn drafts_rederive_the_render_plan() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let invalid = request(seed, "invalid", [])
+    invalid.presentation_ops = [visual("v1", "NonExistentField")?]
+    refused(try apply(seed, invalid), 400, "references nonexistent semantic field")?
+    let change = request(seed, "plan", [])
+    change.presentation_ops = [visual("authored-bar", "Amount")?]
+    let created = apply(seed, change)?
+    let row = dv.store_authoring.runtime_row(seed.tenant, created.id)?
+    let plan = row.render_plan ?? std.json.Value.Null
+    expect(shown(plan, "metadata.derivation") == "\"semantic+presentation+interaction\"", "the plan is derived from the three documents")?
+    expect(at_path(plan, "visuals").len() == 1, "the plan has one visual")?
+    expect(shown(plan, "visuals.0.name") == "\"authored-bar\"" && shown(plan, "visuals.0.page") == "\"page-1\"", "the plan shows the new visual")?
+    expect(row.runtime_results.is_none(), "a draft without data has no results")?
+}
+
+priv layer FakeResults(problem_code: str): dv.store_platform.RuntimeResults {
+    fn available() -> bool { true }
+    fn materialize_runtime_results(render_plan: std.json.Value, semantic_model: std.json.Value, datasets: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if !problem_code.is_empty() { fail dv.service_core.ServiceError.new("results failed", 500, problem_code) }
+        json("{\"visuals\":{\"authored\":{\"rows\":[]}},\"forecast_models\":{},\"scan\":1}")?
+    }
+}
+
+priv fn drafts_carry_derived_results() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let _ = change(
+        seed.tenant, "UPDATE versions SET datasets=$$3, credential_scan='{\"clean\":true}' WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(seed.tenant), sql.text(seed.version), sql.text(legacy_data())],
+    )?
+    let wanted = request(seed, "results", [metric("Revenue")?])
+    refused(try apply(seed, wanted), 500, "runtime results materializer is not configured")?
+    provide { FakeResults("OTHER") } { refused(try apply(seed, wanted), 500, "results failed")? }
+    let created = provide { FakeResults(dv.store_platform.RUNTIME_MATERIALIZATION_ERROR) } { apply(seed, wanted)? }
+    let row = dv.store_authoring.runtime_row(seed.tenant, created.id)?
+    expect(row.runtime_results.is_none(), "results that cannot be computed are left out")?
+    expect(shown(row.credential_scan ?? std.json.Value.Null, "clean") == "true", "the credential scan is inherited")?
+    let next = request(seed, "results-2", [metric("Margin")?])
+    next.base_version = 2
+    next.base_checksum = created.checksum.clone()
+    let second = provide { FakeResults("") } { apply(seed, next)? }
+    let computed = dv.store_authoring.runtime_row(seed.tenant, second.id)?.runtime_results ?? std.json.Value.Null
+    expect(shown(computed, "scan") == "1", "computed results are stored")?
+    let stored = dv.store_authoring.query_dataset_row(seed.tenant, second.id, "sales", 10)?
+    expect(stored.status == .Ready && shown(stored.dataset ?? std.json.Value.Null, "rows.1.0") == "2", "the data is inherited")?
+}
+
+priv fn history_is_traversed_by_anchor() needs { sql.Db, std.sys.Random, std.sys.Clock, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    grant_editor(seed, EDITOR)?
+    let created = apply(seed, request(seed, "history", [metric("Revenue")?]))?
+    let context = dv.store_authoring.get_authoring_history_context(seed.tenant, seed.project, .None, false)?
+    let .Some(anchor) = context.anchor else { fail dv.service_core.ServiceError.internal("failed: the history has no anchor") }
+    expect(anchor.id == created.id && context.published_version.is_none(), "the anchor is the newest version")?
+    let listed = dv.store_authoring.list_authoring_version_metadata(seed.tenant, seed.project, 2, .Some(2), 1, false)?
+    expect(listed.len() == 1 && listed[0].version_number == 1, "earlier versions follow the anchor")?
+    expect(dv.store_authoring.list_authoring_version_metadata(seed.tenant, seed.project, 2, .None, 1, false)?.len() == 2, "one more row than the limit is read")?
+    refused(try dv.store_authoring.list_authoring_version_metadata(seed.tenant, seed.project, 2, .None, 101, false), 400, "between 1 and 100")?
+    refused(try dv.store_authoring.list_authoring_version_metadata(seed.tenant, seed.project, 2, .None, 0, false), 400, "between 1 and 100")?
+    let gone = dv.store_authoring.HistoryAnchor { id: created.id.clone(), version_number: 7 }
+    refused(try dv.store_authoring.get_authoring_history_context(seed.tenant, seed.project, .Some(gone), false), 409, "restart the traversal")?
+    let detail = dv.store_authoring.get_authoring_version_detail(seed.tenant, seed.project, seed.version)?
+    expect(detail.metadata.checksum == seed.checksum && detail.documents.is_some(), "a version is read with its documents")?
+    refused(try dv.store_authoring.get_authoring_version_detail("foreign-tenant", seed.project, seed.version), 404, "Version")?
+    let tampered = canonical("tampered")?
+    tampered.checksum = std.text.repeat("0", 64)
+    insert_version(seed, "${seed.project}-v3", 3, tampered, .None)?
+    refused(try dv.store_authoring.get_authoring_version_detail(seed.tenant, seed.project, "${seed.project}-v3"), 409, "does not match its canonical snapshot")?
+    refused(try dv.store_authoring.get_authoring_head(seed.tenant, seed.project, false), 409, "authoring head checksum")?
+    refused(try dv.store_authoring.get_authoring_state(seed.tenant, seed.project), 409, "authoring head checksum")?
+}

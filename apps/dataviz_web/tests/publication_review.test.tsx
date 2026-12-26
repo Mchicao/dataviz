@@ -237,7 +237,7 @@ describe('remote editor review integration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close review' }));
     fireEvent.click(screen.getByRole('button', { name: /Versions/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Actualizar historial' }));
-    await screen.findByText('published');
+    await screen.findByText('publicada', { selector: '.dv-version-status' });
     expect(api.calls.filter(({ init }) => init?.method === 'POST')).toHaveLength(2);
   });
 
@@ -308,8 +308,8 @@ describe('remote editor review integration', () => {
     api.setVersion(3);
     fireEvent.click(screen.getByRole('button', { name: /Versions/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Actualizar historial' }));
-    await screen.findByText(/Head v3/);
-    expect(read.init?.signal?.aborted).toBe(true);
+    await screen.findByText(/Versión de trabajo v3/);
+    await waitFor(() => expect(read.init?.signal?.aborted).toBe(true));
     await act(async () => api.review.resolve(response(evidence())));
     expect(screen.queryByText('Verified data comparison')).toBeNull();
     expect(screen.queryByLabelText('Candidate ID')).toBeNull();

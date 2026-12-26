@@ -79,9 +79,9 @@ describe('FE-04 bookmark capture does not re-query', () => {
     const { fetchImpl } = recordingFetch();
     render(<App initialPayload={payload} versionId="v1" fetchImpl={fetchImpl} persistBookmarks={false} />);
     fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
-    fireEvent.change(await screen.findByLabelText('New bookmark name'), { target: { value: 'Baseline' } });
+    fireEvent.change(await screen.findByLabelText('Nombre del marcador nuevo'), { target: { value: 'Baseline' } });
     const before = fetchImpl.mock.calls.length;
-    fireEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
     const option = await screen.findByRole('option', { name: /Baseline/ });
     await flush();
     expect(option.getAttribute('aria-selected')).toBe('true');
@@ -230,10 +230,10 @@ describe('FE-03 cartesian scale safety', () => {
         x_axis: { data: Array.from({ length: size }, (_, index) => index), ref: 'measure:Sales' },
       },
     }} />);
-    expect(container.textContent).toContain(`Top 30 of ${size} by value`);
+    expect(container.textContent).toContain(`Top 30 de ${size} por valor`);
   });
 
-  it('keeps first-match stacking and per-category running sums with duplicate category and series pairs', () => {
+  it('adds rows that share a category and a series and stacks them in one series order', () => {
     const { container } = render(<CartesianVisual variant="stacked_column" visual={{
       geometry: {}, kind: 'stacked_column', name: 'stack', supported: true, title: 'Stack',
       roles: {
@@ -242,14 +242,15 @@ describe('FE-03 cartesian scale safety', () => {
         series: { data: ['s1', 's2', 's1', 's1', 's2'], ref: 'field:Segment' },
       },
     }} />);
-    const bars = [...container.querySelectorAll('path.dv-bar')];
-    expect(bars.map((bar) => bar.querySelector('title')?.textContent)).toEqual(['A / s1: 10', 'A / s2: 5', 'B / s1: 4', 'A / s1: 99', 'B / s2: 6']);
+    const bars = [...container.querySelectorAll<SVGPathElement>('path.dv-bar')];
+    expect(bars.map((bar) => bar.querySelector('title')?.textContent)).toEqual(['A / s1: 109', 'B / s1: 4', 'A / s2: 5', 'B / s2: 6']);
     const stackHeights = bars.map((bar) => {
       const numbers = (bar.getAttribute('d') ?? '').match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
-      return (numbers[1] ?? 0) - (numbers[5] ?? 0);
+      return (numbers[3] ?? 0) - (numbers[1] ?? 0);
     });
-    const unit = stackHeights[0] / 10;
-    expect(stackHeights.map((height) => Math.round(height / unit))).toEqual([10, 15, 4, 114, 10]);
+    const unit = stackHeights[0] / 109;
+    expect(stackHeights.map((height) => Math.round(height / unit))).toEqual([109, 4, 5, 6]);
+    expect(new Set(bars.filter((bar) => bar.dataset.stackCategory === 'A').map((bar) => /^M([\d.]+),/.exec(bar.getAttribute('d') ?? '')?.[1])).size).toBe(1);
     const horizontal = render(<CartesianVisual variant="stacked_bar" visual={{
       geometry: {}, kind: 'stacked_bar', name: 'hstack', supported: true, title: 'HStack',
       roles: {
@@ -259,7 +260,7 @@ describe('FE-03 cartesian scale safety', () => {
       },
     }} />);
     const segments = [...horizontal.container.querySelectorAll('rect.dv-bar > title')].map((node) => node.textContent);
-    expect(segments).toEqual(['A / s1: 10', 'A / s2: 5']);
+    expect(segments).toEqual(['A / s1: 109', 'A / s2: 5']);
   });
 });
 

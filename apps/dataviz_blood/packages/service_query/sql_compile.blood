@@ -1,0 +1,128 @@
+namespace dv.service_query
+
+priv struct Statement {
+    sql: str
+    names: Vec<str>
+}
+
+priv const MAX_STATEMENT_BYTES: u64 = 8388608
+
+priv fn output_names(q: QuerySpec) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let counts = std.BTreeMap.new<str, u64>()
+    let names: Vec<str> = []
+    for s in q.select {
+        let name = item_name(s).to_owned()
+        let _ = ident(name)?
+        let count = counts.get_cloned(name) ?? 0
+        let alias = if count == 0 { name.clone() } else { "${name}_$count" }
+        counts.insert(name, count + 1)
+        if names.contains(alias) { fail unsupported() }
+        names.push(alias)
+    }
+    names
+}
+
+priv fn omitted_when_blank(q: QuerySpec) -> Vec<u64> {
+    if !q.omit_blank_rows || q.group_by.is_empty() { return [] }
+    [i for i in 0..q.select.len() if !item_name(q.select[i]).starts_with("__sort_") && key_position(q, q.select[i].expression).is_none()]
+}
+
+priv fn sorted_column(key: SortKey, names: [str]) -> u64 fails { dv.service_core.ServiceError } {
+    if !is_name(key.expression) { fail unsupported() }
+    let .Some(i) = index_of(names, key.expression.name) else { fail unsupported() }
+    i
+}
+
+priv fn blank_order(sql: Sql, q: QuerySpec, index: u64, is_desc: bool) -> str {
+    let dir = if is_desc { "DESC" } else { "ASC" }
+    let kind: Option<PhysicalType> = if index < q.select.len() { kind_of(sql, q.select[index].expression) } else { .None }
+    if !q.blanks_as_zero { return "c$index $dir NULLS ${if is_desc { "FIRST" } else { "LAST" }}" }
+    if kind is .Some(.Int64) || kind is .Some(.Float64) || kind is .Some(.Decimal) {
+        return "coalesce(c$index,0) $dir,(c$index IS NOT NULL) $dir"
+    }
+    "c$index $dir NULLS ${if is_desc { "LAST" } else { "FIRST" }}"
+}
+
+priv fn arranged(sql: Sql, q: QuerySpec, names: [str], projections: [str], rows: str, tie: Option<str>, measures: [u64]) -> str fails { dv.service_core.ServiceError } {
+    let inner: Vec<str> = [text.clone() for text in projections]
+    let columns: Vec<str> = ["c$i" for i in 0..projections.len()]
+    let shown: Vec<str> = []
+    for i in 0..names.len() { shown.push("c$i AS ${ident(names[i])?}") }
+    let keys: Vec<str> = []
+    for s in q.sort_by { keys.push(blank_order(sql, q, sorted_column(s, names)?, s.direction == "desc")) }
+    if tie is .Some(last) {
+        inner.push(last.clone())
+        columns.push("c${projections.len()}")
+        keys.push("c${projections.len()}")
+    }
+    let tests: Vec<str> = ["c$i IS NOT NULL" for i in measures]
+    let kept = if tests.is_empty() { "" } else { " WHERE ${joined(tests, " OR ")}" }
+    let order = if keys.is_empty() { "" } else { " ORDER BY ${joined(keys, ",")}" }
+    "SELECT ${joined(shown, ",")} FROM (SELECT ${joined(inner, ",")} FROM $rows) r(${joined(columns, ",")})$kept$order"
+}
+
+priv fn selection(sql: Sql, q: QuerySpec, names: [str], projections: [str], rows: str, tie: Option<str>, measures: [u64]) -> str fails { dv.service_core.ServiceError } {
+    if q.blanks_as_zero || !measures.is_empty() { return arranged(sql, q, names, projections, rows, tie, measures)? }
+    "SELECT ${joined(projections, ",")} FROM $rows${order_sql(q, names, tie)?}"
+}
+
+priv fn order_sql(q: QuerySpec, names: [str], tie: Option<str>) -> str fails { dv.service_core.ServiceError } {
+    let keys: Vec<str> = []
+    for s in q.sort_by {
+        let i = sorted_column(s, names)?
+        keys.push("${i + 1} ${if s.direction == "desc" { "DESC NULLS FIRST" } else { "ASC NULLS LAST" }}")
+    }
+    if tie is .Some(last) { keys.push(last.clone()) }
+    if keys.is_empty() { "" } else { " ORDER BY ${joined(keys, ",")}" }
+}
+
+priv fn plain_statement(q: QuerySpec, table: str, sql: Sql, mut b: Bindings, names: [str], measures: [u64]) -> str fails { dv.service_core.ServiceError } {
+    let filters: Vec<str> = []
+    for p in q.filters { filters.push("(${filter_sql(sql, mut b, p)?})") }
+    let data = if filters.is_empty() { table.clone() } else { "(SELECT * FROM $table WHERE ${joined(filters, " AND ")})" }
+    let derived = Derived { entries: [] }
+    let group: Vec<str> = []
+    for g in q.group_by { group.push(derived_column(mut derived, sql, mut b, g)?) }
+    let aggregate = false
+    for s in q.select { aggregate = aggregate || (s.expression.kind != "lod" && contains_kind(s.expression, "agg")) }
+    let projections: Vec<str> = []
+    for i in 0..q.select.len() {
+        let e = q.select[i].expression
+        let text = match position_of(q.group_by, e) {
+            .Some(at) => group[at].clone(),
+            .None => projection(mut derived, sql, mut b, e, aggregate || !group.is_empty())?,
+        }
+        projections.push("($text) AS ${ident(names[i])?}")
+    }
+    data = derived_source(derived, data)
+    let tie: Option<str> = if !group.is_empty() {
+        .Some("MIN(__snapshot_data.__snapshot_row)")
+    } else if !aggregate {
+        .Some("__snapshot_data.__snapshot_row")
+    } else {
+        .None
+    }
+    let grouping = if group.is_empty() { "" } else { " GROUP BY ${joined(group, ",")}" }
+    selection(sql, q, names, projections, "$data AS __snapshot_data$grouping", tie, measures)?
+}
+
+priv fn compile_statement(plan: Plan, model: SemanticModel, mut source: Source, mut b: Bindings) -> Statement fails { dv.service_core.ServiceError } {
+    let names = output_names(plan.query)?
+    let body = if plan.context {
+        let sql = sql_scope(source.fields, plan.query)
+        context_statement(plan, model, sql, mut b, mut source.ctes, names)?
+    } else {
+        let mapped = rewrite_mapped(plan, mut source, mut b)?
+        let table = if mapped.is_some() { "__mapped" } else { "__secured" }
+        let q = mapped ?? plan.query.clone()
+        let measures = omitted_when_blank(plan.query)
+        if rewrite_fixed(q, table, mut source, mut b)? is .Some(fixed) {
+            plain_statement(fixed.0, fixed.1, sql_scope(source.fields, fixed.0), mut b, names, measures)?
+        } else {
+            plain_statement(q, table, sql_scope(source.fields, q), mut b, names, measures)?
+        }
+    }
+    let sql = "WITH ${joined(source.ctes, ",")} $body"
+    if sql.len() > MAX_STATEMENT_BYTES { fail too_large("Query compiler output exceeds byte budget.") }
+    Statement { sql, names }
+}

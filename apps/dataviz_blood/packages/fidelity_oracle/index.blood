@@ -1,0 +1,255 @@
+namespace dv.fidelity_oracle
+
+priv struct NamedLabels {
+    page_name: str
+    labels: Vec<str>
+}
+
+priv struct Page {
+    name: str
+    display: str
+    data: std.json.Value
+}
+
+priv struct PbirVisual {
+    page_name: str
+    name: Option<str>
+    kind: str
+    fields: Vec<str>
+    title: str
+    position: std.json.Value
+}
+
+priv struct Index {
+    tables: Vec<Table>
+    measures: std.BTreeMap<str, ()>
+    measure_file: str
+    links: Vec<Link>
+    model_file: str
+    relationship_file: str
+    pages: Vec<Page>
+    visuals: Vec<PbirVisual>
+    report_labels: Vec<str>
+    page_labels: Vec<NamedLabels>
+    visual_labels: Vec<NamedLabels>
+    report_file: str
+}
+
+priv fn at_path(value: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let current = value.clone()
+    for key in path {
+        let next = current.get_view(key)
+        let .Some(found) = next else { return .None }
+        current = found.to_owned()
+    }
+    .Some(current)
+}
+
+priv fn display_text(value: Option<std.json.Value>) -> str {
+    let .Some(found) = value else { return "" }
+    if found.is_null() { "" } else { py_text(found) }
+}
+
+priv fn text_or_empty(value: Option<std.json.Value>) -> str {
+    if value is .Some(found) { py_text(found) } else { "" }
+}
+
+priv fn read_artifact(content: str) -> Option<std.json.Value> fails { dv.fidelity_corpus.Failure } {
+    match dv.fidelity_corpus.preflight(content, MAX_BYTES, MAX_DEPTH, MAX_NODES) {
+        .Accepted => {}
+        .TooComplex => fail .Bounds,
+        .TooLarge | .BadNesting | .Unbalanced => return .None,
+    }
+    let parsed: Option<std.json.Value> = try dv.fidelity_corpus.parse_loose(content)
+    let .Some(value) = parsed else { return .None }
+    if value.is_object() { .Some(value) } else { .None }
+}
+
+priv fn filter_label(entry: std.json.Value) -> Option<str> {
+    for key in ["displayName", "name"] {
+        if entry.get_view(key) is .Some(value) && py_truthy(value) { return .Some(py_text(value)) }
+    }
+    .None
+}
+
+priv fn filter_labels(data: std.json.Value) -> Option<Vec<str>> {
+    let .Some(config) = data.get_view("filterConfig") else { return .Some([]) }
+    if !config.is_object() { return .Some([]) }
+    let .Some(filters) = config.get_view("filters") else { return .Some([]) }
+    if !filters.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..filters.len() {
+        let .Some(entry) = filters.at_view(i) else { continue }
+        if filter_label(entry) is .Some(label) { out.push(label.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn position_of(groups: Vec<NamedLabels>, page_name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].page_name == page_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn replace_labels(mut groups: Vec<NamedLabels>, page_name: str, labels: Vec<str>) {
+    if position_of(groups, page_name) is .Some(at) {
+        groups[at].labels = labels.clone()
+    } else {
+        groups.push(NamedLabels { page_name: page_name.clone(), labels: labels.clone() })
+    }
+}
+
+priv fn extend_labels(mut groups: Vec<NamedLabels>, page_name: str, labels: Vec<str>) {
+    if position_of(groups, page_name) is .Some(at) {
+        for label in labels { groups[at].labels.push(label.clone()) }
+    } else {
+        groups.push(NamedLabels { page_name: page_name.clone(), labels: labels.clone() })
+    }
+}
+
+priv fn projected_field(projection: std.json.Value) -> Option<str> {
+    let .Some(owner) = projection.get_view("field") else { return .None }
+    for key in ["Measure", "Column"] {
+        let .Some(expression) = owner.get_view(key) else { continue }
+        if !py_truthy(expression) { continue }
+        let .Some(property) = expression.get_view("Property") else { return .None }
+        return if py_truthy(property) { .Some(py_text(property)) } else { .None }
+    }
+    .None
+}
+
+priv fn pbir_fields(data: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(state) = at_path(data, ["visual", "query", "queryState"]) else { return out }
+    let .Object { values, .. } = state else { return out }
+    for i in 0..values.len() {
+        let .Some(projections) = values.get(i).get_view("projections") else { continue }
+        if !projections.is_array() { continue }
+        for j in 0..projections.len() {
+            let .Some(projection) = projections.at_view(j) else { continue }
+            if projected_field(projection) is .Some(name) { out.push(name.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn pbir_title(data: std.json.Value) -> str {
+    let .Some(titles) = at_path(data, ["visual", "visualContainerObjects", "title"]) else { return "" }
+    if !titles.is_array() { return "" }
+    let .Some(first) = titles.at_view(0) else { return "" }
+    let raw = text_or_empty(at_path(first, ["properties", "text", "expr", "Literal", "Value"]))
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && raw.byte(start) == '\'' { start += 1 }
+    while end > start && raw.byte(end - 1) == '\'' { end -= 1 }
+    raw[start..end].clone()
+}
+
+priv fn pbir_visual(page_name: str, data: std.json.Value) -> PbirVisual {
+    let name = at_path(data, ["name"])
+    PbirVisual {
+        page_name: page_name.clone(),
+        name: if name is .Some(value) { .Some(py_text(value)) } else { .None },
+        kind: text_or_empty(at_path(data, ["visual", "visualType"])),
+        fields: pbir_fields(data),
+        title: pbir_title(data),
+        position: at_path(data, ["position"]) ?? std.json.Value.Null,
+    }
+}
+
+priv fn add_page(mut index: Index, data: std.json.Value) {
+    let raw_name = data.get_view("name")
+    let name = if raw_name is .Some(value) { value.as_str() ?? "" } else { "" }
+    if name.is_empty() { return }
+    if filter_labels(data) is .Some(labels) { replace_labels(mut index.page_labels, name, labels) }
+    let page = Page { name: name.clone(), display: display_text(at_path(data, ["displayName"])), data: data.clone() }
+    for i in 0..index.pages.len() {
+        if index.pages[i].name == name {
+            index.pages[i] = page
+            return
+        }
+    }
+    index.pages.push(page)
+}
+
+priv fn add_visual(mut index: Index, path: str, data: std.json.Value) {
+    let parts = path.split("/")
+    if parts.len() < 4 { return }
+    let page_name = parts[parts.len() - 4].clone()
+    if filter_labels(data) is .Some(labels) { extend_labels(mut index.visual_labels, page_name, labels) }
+    index.visuals.push(pbir_visual(page_name, data))
+}
+
+priv fn add_tmdl(mut index: Index, path: str, content: str, patterns: Patterns) {
+    if path.ends_with("model.tmdl") {
+        index.model_file = path.clone()
+        for link in parse_model_links(content, patterns) { index.links.push(link.clone()) }
+    } else if path.ends_with("relationships.tmdl") {
+        index.relationship_file = path.clone()
+        for link in parse_links(content) { index.links.push(link.clone()) }
+    } else if path.contains("/tables/") || path.ends_with(".tmdl") {
+        let .Some(table) = parse_table(path, content, patterns) else { return }
+        index.tables.push(table)
+        let measures = parse_measures(content, patterns)
+        if !measures.is_empty() { index.measure_file = path.clone() }
+        for name in measures { index.measures.insert(name.clone(), ()) }
+    }
+}
+
+priv fn add_artifact(mut index: Index, path: str, content: str) fails { dv.fidelity_corpus.Failure } {
+    let .Some(data) = read_artifact(content)? else { return }
+    if path.ends_with("report.json") {
+        index.report_file = path.clone()
+        index.report_labels = filter_labels(data) ?? []
+    } else if path.ends_with("page.json") {
+        add_page(mut index, data)
+    } else if path.ends_with("visual.json") {
+        add_visual(mut index, path, data)
+    }
+}
+
+priv fn build_index(project: std.json.Value) -> Index fails { dv.fidelity_corpus.Failure } {
+    let patterns = compile_patterns()?
+    let index = Index {
+        tables: [],
+        measures: std.BTreeMap.new<str, ()>(),
+        measure_file: "",
+        links: [],
+        model_file: "",
+        relationship_file: "",
+        pages: [],
+        visuals: [],
+        report_labels: [],
+        page_labels: [],
+        visual_labels: [],
+        report_file: "",
+    }
+    let files = dv.fidelity_corpus.members(project, "files", MAX_FILES)?
+    for i in 0..files.len() {
+        let .Some(file) = files.at_view(i) else { continue }
+        let path = text(file, "relative_path")?
+        let kind = text(file, "kind")?
+        let content = dv.fidelity_corpus.text_member(file, "content", MAX_FILE_BYTES)?
+        if kind == "tmdl" { add_tmdl(mut index, path, content, patterns) }
+        if kind == "pbir_json" { add_artifact(mut index, path, content)? }
+    }
+    index
+}
+
+priv fn page_by_display(index: Index, display: str) -> Option<Page> {
+    for page in index.pages {
+        if page.display == display { return .Some(page.clone()) }
+    }
+    .None
+}
+
+priv fn labels_for_display(index: Index, groups: Vec<NamedLabels>, display: str) -> Vec<str> {
+    for group in groups {
+        for page in index.pages {
+            if page.name == group.page_name && page.display == display { return group.labels.clone() }
+        }
+    }
+    []
+}

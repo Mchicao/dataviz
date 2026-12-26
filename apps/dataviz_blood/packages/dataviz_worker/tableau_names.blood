@@ -1,0 +1,176 @@
+namespace dv.dataviz_worker
+
+priv struct Caption {
+    name: str
+    content: Option<str>
+}
+
+priv fn filled_text(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    if !dv.pycompat.truthy(found) { return "" }
+    dv.pycompat.scalar_text(found) ?? ""
+}
+
+priv fn logical_field_name(name: str) -> str {
+    let raw = dv.pycompat.strip(name)
+    let tail = if split_last(raw, "].[") is .Some(parts) { parts.1.clone() } else { raw }
+    let clean = dv.pycompat.strip_brackets(tail)
+    while clean.starts_with(":") { clean = clean[1..].clone() }
+    let parts = clean.split(":")
+    let at = parts.len()
+    while at > 1 {
+        at -= 1
+        if among(["nk", "ok", "qk", "uk"], dv.pycompat.lower(parts[at])) { return parts[at - 1].clone() }
+    }
+    clean
+}
+
+priv fn walk_nodes(node: dv.service_migration.SourceNode, visit: |dv.service_migration.SourceNode| -> ()) {
+    visit(node)
+    for child in node.children { walk_nodes(child, visit) }
+}
+
+priv fn nesting(expression: std.json.Value) -> u64 {
+    let deepest: u64 = 0
+    for child in items(expression, "children") { deepest = std.num.max(deepest, nesting(child) + 1) }
+    deepest
+}
+
+priv fn any_of(tests: Vec<std.json.Value>) -> std.json.Value {
+    if tests.len() == 1 { return tests[0].clone() }
+    let half = tests.len() / 2
+    let either = with(expression_of("binary", "", "", [any_of(tests[..half].to_vec()), any_of(tests[half..].to_vec())]), "op", quoted("or"))
+    with(either, "data_type", quoted("boolean"))
+}
+
+priv fn first_match(choice: std.json.Value, tests: Vec<std.json.Value>, values: Vec<std.json.Value>) -> std.json.Value {
+    if values.len() == 1 { return values[0].clone() }
+    let half = values.len() / 2
+    let first = first_match(choice, tests[..half].to_vec(), values[..half].to_vec())
+    let rest = first_match(choice, tests[half..].to_vec(), values[half..].to_vec())
+    with(choice, "children", listed([any_of(tests[..half].to_vec()), first, rest]))
+}
+
+priv fn halved(expression: std.json.Value) -> std.json.Value {
+    let tests: Vec<std.json.Value> = []
+    let values: Vec<std.json.Value> = []
+    let rest = expression.clone()
+    while is_kind(rest, "conditional") && size_of(rest, "children") == 3 {
+        let sides = items(rest, "children")
+        tests.push(halved(sides[0]))
+        values.push(halved(sides[1]))
+        rest = sides[2].clone()
+    }
+    if tests.len() > 1 {
+        values.push(halved(rest))
+        return first_match(expression, tests, values)
+    }
+    if size_of(expression, "children") == 0 { return expression.clone() }
+    let children: Vec<std.json.Value> = [halved(child) for child in items(expression, "children")]
+    with(expression, "children", listed(move children))
+}
+
+priv fn within_nesting(expression: std.json.Value) -> Option<std.json.Value> {
+    if nesting(expression) <= dv.source_semantic.MAX_NESTING { return .Some(expression.clone()) }
+    let found = halved(expression)
+    if nesting(found) <= dv.source_semantic.MAX_NESTING { .Some(found) } else { .None }
+}
+
+priv const FORMULA_DEPTH: u64 = 2048
+
+priv fn parsed_formula(formula: str, sources: Vec<str>) -> Option<std.json.Value> {
+    let request = record()
+    put(mut request, "protocol", quoted(dv.tableau_formula.PROTOCOL))
+    put(mut request, "formula", quoted(formula))
+    if !sources.is_empty() { put(mut request, "sources", texts(sources)) }
+    let output = dv.tableau_formula.run(std.bytes.of_str(finished(move request).encode()))
+    let limits = dv.json.Limits { max_depth: FORMULA_DEPTH, max_nodes: output.len() + 1, max_string: output.len(), max_number_len: output.len() }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins }
+    let .Ok(answer) = (try dv.json.parse_with(output.view_of(), limits, policy)) else { return .None }
+    if !is_text(answer, "status", "ok") || !has(answer, "expression") { return .None }
+    within_nesting(field(answer, "expression"))
+}
+
+priv fn parameter_default(value: std.json.Value) -> std.json.Value {
+    let content = if dv.pycompat.truthy(value) { dv.pycompat.strip(dv.pycompat.scalar_text(value) ?? "") } else { "" }
+    if content.is_empty() { return .Null }
+    if parsed_formula(content, []) is .Some(expression) && is_kind(expression, "literal") { return field(expression, "value") }
+    quoted(content)
+}
+
+priv fn option_domain(option: std.json.Value) -> Option<std.json.Value> {
+    let value = parameter_default(field(option, "value"))
+    let label = text(option, "label")
+    if label.is_empty() { label = dv.pycompat.scalar_text(value)? }
+    if value.is_null() { return .None }
+    .Some(object([("value", value), ("label", quoted(label))]))
+}
+
+priv fn parameter_domains(document: dv.service_migration.SourceAst) -> std.BTreeMap<str, std.json.Value> {
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    walk_nodes(document.root, { node =>
+        if node.kind == "parameter" && !node.has_truthy("security_policy") {
+            let domain = record()
+            if list_field(node.attributes, "options") is .Some(options) {
+                let known: Vec<std.json.Value> = []
+                for option in options {
+                    if option_domain(option) is .Some(found) { known.push(found.clone()) }
+                }
+                put(mut domain, "options", listed(move known))
+            }
+            let range = field(node.attributes, "range")
+            if range.is_object() {
+                let limits = record()
+                for key in names_of(range) {
+                    let value = parameter_default(field(range, key))
+                    if !value.is_null() { put(mut limits, key, value) }
+                }
+                put(mut domain, "range", finished(move limits))
+            }
+            if domain.keys.len() > 0 { out.insert(logical_field_name(node.name), finished(move domain)) }
+        }
+    })
+    out
+}
+
+priv fn option_values(domain: std.json.Value) -> std.json.Value { listed([field(option, "value") for option in items(domain, "options")]) }
+
+priv fn allow_parameter_values(model: std.json.Value, domains: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    mapped(model, "parameters", { parameter =>
+        if domains.get_cloned(text(parameter, "name")) is .Some(domain) && has(domain, "options") {
+            with(parameter, "allowed_values", option_values(domain))
+        } else {
+            parameter.clone()
+        }
+    })
+}
+
+priv fn captions(document: dv.service_migration.SourceAst) -> std.BTreeMap<str, Option<str>> {
+    let out = std.BTreeMap.new<str, Option<str>>()
+    walk_nodes(document.root, { node =>
+        if node.kind is "field" | "calculation" | "parameter" && !node.has_truthy("security_policy") {
+            let caption = dv.pycompat.strip(filled_text(node.attributes, "caption"))
+            let name = logical_field_name(node.name)
+            if !caption.is_empty() && caption != name {
+                if !out.contains(name) {
+                    out.insert(name, .Some(caption))
+                } else if (out.get_cloned(name) ?? .None) != .Some(caption) {
+                    out.insert(name, .None)
+                }
+            }
+        }
+    })
+    out
+}
+
+priv fn described(item: std.json.Value, known: std.BTreeMap<str, Option<str>>) -> std.json.Value {
+    if !is_text(item, "description", "") { return item.clone() }
+    if (known.get_cloned(text(item, "name")) ?? .None) is .Some(caption) { return with(item, "description", quoted(caption)) }
+    item.clone()
+}
+
+priv fn describe_with_captions(model: std.json.Value, known: std.BTreeMap<str, Option<str>>) -> std.json.Value {
+    let metrics = mapped(model, "metrics", { item => described(item, known) })
+    let parameters = mapped(metrics, "parameters", { item => described(item, known) })
+    mapped(parameters, "entities", { entity => mapped(entity, "fields", { item => described(item, known) }) })
+}

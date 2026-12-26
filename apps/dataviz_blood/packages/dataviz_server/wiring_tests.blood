@@ -1,0 +1,119 @@
+namespace dv.dataviz_server
+
+priv fn fake_key(byte: u8, count: u64) -> str {
+    let raw: Vec<u8> = []
+    for _ in 0..count { raw.push(byte) }
+    std.enc.base64_str(raw, .Standard)
+}
+
+priv fn cipher_from(entries: Vec<(str, str)>) -> Option<dv.service_catalog.CredentialCipher> fails { dv.service_core.ServiceError, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(entries)?) } { dv.service_catalog.CredentialCipher.from_environment()? }
+}
+
+test "the credential cipher follows its variables" {
+    let single = dv.service_catalog.MASTER_KEY_VARIABLE
+    let many = dv.service_catalog.MASTER_KEYS_VARIABLE
+    let active = dv.service_catalog.KEY_ID_VARIABLE
+    assert cipher_from([])?.is_none()
+    assert cipher_from([(single.clone(), "  "), (many.clone(), " ")])?.is_none()
+    assert cipher_from([(single.clone(), " ${fake_key(1, 32)} ")])? is .Some(cipher) && cipher.active_key_id() == "primary" && cipher.known_key_ids() == ["primary"]
+    assert cipher_from([(single.clone(), fake_key(1, 32)), (active.clone(), " v7 ")])? is .Some(cipher) && cipher.known_key_ids() == ["v7"]
+    let ring = "{\"v1\":\"${fake_key(1, 32)}\",\"v2\":\"${fake_key(2, 32)}\"}"
+    let both = cipher_from([(single.clone(), fake_key(9, 32)), (many.clone(), ring.clone()), (active.clone(), "v2")])?
+    assert both is .Some(cipher) && cipher.active_key_id() == "v2" && cipher.known_key_ids() == ["v1", "v2"]
+}
+
+priv fn refused_cipher(entries: Vec<(str, str)>) -> str fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(entries)?) } {
+        match (try dv.service_catalog.CredentialCipher.from_environment()) {
+            .Ok(_) => "accepted",
+            .Err(problem) => "${problem.status} ${problem.message} ${problem.detail}",
+        }
+    }
+}
+
+test "a bad keyring is refused without naming its keys" {
+    let single = dv.service_catalog.MASTER_KEY_VARIABLE
+    let many = dv.service_catalog.MASTER_KEYS_VARIABLE
+    let active = dv.service_catalog.KEY_ID_VARIABLE
+    let good = fake_key(1, 32)
+    let cases: Vec<Vec<(str, str)>> = [
+        [(many.clone(), "{")], [(many.clone(), "[]")], [(many.clone(), "{\"v1\":1}")], [(many.clone(), "{}")],
+        [(many.clone(), "{\"v1\":\"${fake_key(1, 16)}\"}"), (active.clone(), "v1")],
+        [(many.clone(), "{\"v1\":\"$good\"}")], [(many.clone(), "{\"v1\":\"$good\"}"), (active.clone(), "v3")],
+        [(single.clone(), fake_key(1, 31))], [(single.clone(), fake_key(1, 33))], [(single.clone(), "not base64!")],
+        [(single.clone(), good.clone()), (many.clone(), "{")],
+    ]
+    for entries in cases {
+        let said = refused_cipher(entries)?
+        assert said.starts_with("400 ") && !said.contains(good)
+    }
+}
+
+priv fn refusal<T>(outcome: Result<T, dv.service_core.ServiceError>) -> str { if outcome is .Err(problem) { "${problem.status} ${problem.code} ${problem.message}" } else { "accepted" } }
+
+test "bookmark payloads keep unset, null and wrong values apart" {
+    let minimal = bookmark_creation(json("{\"name\":\"Q1\",\"state\":{}}")?)?
+    assert minimal.visibility == .Private && minimal.shared_with.is_empty() && minimal.description.is_none()
+    let refused: Vec<(str, str)> = [
+        ("[]", "Expected a JSON object."), ("{\"state\":{}}", "Invalid name."), ("{\"name\":\"a\"}", "Invalid state."),
+        ("{\"name\":\"a\",\"state\":[]}", "Invalid state."), ("{\"name\":\"a\",\"state\":{},\"description\":1}", "Invalid description."),
+        ("{\"name\":\"a\",\"state\":{},\"visibility\":\"all\"}", "Invalid visibility."),
+        ("{\"name\":\"a\",\"state\":{},\"visibility\":null}", "Invalid visibility."),
+        ("{\"name\":\"a\",\"state\":{},\"shared_with\":null}", "Invalid shared_with."),
+        ("{\"name\":\"a\",\"state\":{},\"shared_with\":[1]}", "Invalid shared_with."),
+    ]
+    for (payload, message) in refused { assert refusal(try bookmark_creation(json(payload)?)) == "400 INVALID_BOOKMARK_REQUEST $message" }
+    let untouched = bookmark_changes(json("{}")?)?
+    assert untouched.name.is_unset() && untouched.description.is_unset() && untouched.state.is_unset() && untouched.visibility.is_unset()
+    let cleared = bookmark_changes(json("{\"description\":null,\"shared_with\":[\"bob\"]}")?)?
+    assert cleared.description is .Value(kept) && kept.is_none() && cleared.name.is_unset()
+    assert cleared.shared_with is .Value(people) && people == ["bob"]
+    for payload in ["{\"name\":null}", "{\"state\":null}", "{\"visibility\":1}", "{\"shared_with\":\"bob\"}", "{\"description\":[]}"] {
+        assert refusal(try bookmark_changes(json(payload)?)).starts_with("400 INVALID_BOOKMARK_REQUEST Invalid ")
+    }
+}
+
+test "invitation payloads have a default lifetime" {
+    let plain = invitation_request(json("{\"role\":\"viewer\"}")?)?
+    assert plain.role == "viewer" && plain.ttl_hours == 72 && plain.label.is_none() && plain.invitee_principal_id.is_none()
+    assert invitation_request(json("{\"role\":\"viewer\",\"ttl_hours\":24,\"label\":\"x\"}")?)?.ttl_hours == 24
+    let refused: Vec<(str, str)> = [
+        ("1", "Expected a JSON object."), ("{}", "Invalid role."), ("{\"role\":\"viewer\",\"ttl_hours\":-1}", "Invalid ttl_hours."),
+        ("{\"role\":\"viewer\",\"ttl_hours\":1.5}", "Invalid ttl_hours."), ("{\"role\":\"viewer\",\"ttl_hours\":null}", "Invalid ttl_hours."),
+        ("{\"role\":\"viewer\",\"label\":1}", "Invalid label."), ("{\"role\":\"viewer\",\"invitee_principal_id\":1}", "Invalid invitee_principal_id."),
+    ]
+    for (payload, message) in refused { assert refusal(try invitation_request(json(payload)?)) == "400 INVALID_WORKSPACE_REQUEST $message" }
+}
+
+priv const CANDIDATE: str = """
+{"id": "c", "tenant_id": "t", "organization_id": "t", "project_id": "p", "target_version": 2, "expected_published_version": null, "kind": "publish",
+ "target_checksum": "x", "diff_sha256": "y", "requested_by": "ana", "requested_at": "2026-01-02T03:04:05.000006Z", "extra": 1}
+"""
+
+test "publication records are read as strictly as they were" {
+    let source = json(CANDIDATE)?
+    let read = read_publication_candidate(source)?
+    assert read.target_version == 2 && read.expected_published_version.is_none() && read.kind == .Publish
+    assert dv.store_authoring.moment_text(read.requested_at) == "2026-01-02T03:04:05.000006Z"
+    assert read_publication_candidate(replaced(source, "expected_published_version", json("7")?))?.expected_published_version == .Some(7)
+    let wrong: Vec<(str, str)> = [
+        ("id", "1"), ("tenant_id", "null"), ("target_version", "\"2\""), ("target_version", "2.0"), ("target_version", "9223372036854775808"),
+        ("target_version", "null"), ("expected_published_version", "\"1\""), ("expected_published_version", "1.5"), ("kind", "\"Publish\""),
+        ("kind", "null"), ("requested_at", "\"yesterday\""), ("requested_at", "5"), ("requested_by", "[]"),
+    ]
+    for (key, content) in wrong {
+        assert refusal(try read_publication_candidate(replaced(source, key, json(content)?))).starts_with("500 ")
+    }
+    let approval = replaced(replaced(replaced(source, "candidate_id", json("\"c\"")?), "approved_by", json("\"bo\"")?), "approved_at", json("\"2026-01-02T03:04:05Z\"")?)
+    assert read_approval_record(approval)?.approved_by == "bo"
+    assert refusal(try read_approval_record(source)).starts_with("500 ")
+}
+
+test "governance refusals keep their class" {
+    assert text(activation("approve", .Publish)?, "action") == "publish" && text(activation("activate", .Rollback)?, "action") == "revert"
+    let rollback = record_of([("current_version", .Null), ("target_version", whole(1)), ("published_targets", .Null)])
+    assert refusal(try decide("rollback_eligibility", move rollback)).starts_with("409 PUBLICATION_CONFLICT Cannot roll back")
+    assert refusal(try decide("unknown", dv.service_http.Record.new())) == "500 INTERNAL_ERROR ${dv.service_core.ServiceError.internal("x").message}"
+    assert refusal(try history_anchor(.Some("a"), .None)) == "400 BAD_REQUEST Invalid history anchor"
+}

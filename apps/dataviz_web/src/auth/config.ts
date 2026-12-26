@@ -17,12 +17,12 @@ export interface OidcAuthConfig {
   readonly prompt?: 'login' | 'consent';
 }
 
-export interface LocalDemoAuthConfig {
+interface LocalDemoAuthConfig {
   readonly kind: 'local-demo';
   readonly appOrigin: string;
 }
 
-export interface DisabledAuthConfig {
+interface DisabledAuthConfig {
   readonly kind: 'disabled';
   readonly reason: AuthDisabledReason;
   readonly problems: readonly string[];

@@ -1,0 +1,274 @@
+namespace dv.dataviz_mcp
+
+priv fn repeats(repeated: Vec<str>, prefix: str, names: Vec<str>) -> bool {
+    for name in names {
+        if repeated.contains("$prefix\n$name") { return true }
+    }
+    false
+}
+
+priv fn optional(value: std.json.Value, key: str, valid: |std.json.Value| -> bool) -> bool {
+    let found = member(value, key)
+    found.is_null() || valid(found)
+}
+
+priv fn is_flag(value: std.json.Value) -> bool { value is .Bool { .. } }
+
+priv fn is_object_map(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    for key in keys_of(value) {
+        if !member(value, key).is_object() { return false }
+    }
+    true
+}
+
+priv fn is_text_map(value: std.json.Value) -> bool {
+    if !value.is_object() { return false }
+    for key in keys_of(value) {
+        if !member(value, key).as_str().is_some() { return false }
+    }
+    true
+}
+
+priv fn is_text_list(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for entry in items_of(value) {
+        if !entry.as_str().is_some() { return false }
+    }
+    true
+}
+
+priv fn is_elicitation(value: std.json.Value) -> bool {
+    value.is_object()
+        && optional(value, "form", { form => form.is_object() && optional(form, "schemaValidation", { entry => is_flag(entry) }) })
+        && optional(value, "url", { url => url.is_object() || url.is_array() && url.len() == 0 })
+}
+
+priv fn is_sampling(value: std.json.Value) -> bool {
+    value.is_object() && optional(value, "tools", { entry => entry.is_object() })
+        && optional(value, "context", { entry => entry.is_object() })
+}
+
+pub fn is_client_capabilities(value: std.json.Value) -> bool {
+    value.is_object()
+        && optional(value, "experimental", { entry => is_object_map(entry) })
+        && optional(value, "extensions", { entry => is_object_map(entry) })
+        && optional(value, "roots", { roots => roots.is_object() && optional(roots, "listChanged", { entry => is_flag(entry) }) })
+        && optional(value, "sampling", { entry => is_sampling(entry) })
+        && optional(value, "elicitation", { entry => is_elicitation(entry) })
+}
+
+priv fn is_icon_list(value: std.json.Value) -> bool {
+    if !value.is_array() { return false }
+    for icon in items_of(value) {
+        let theme = member(icon, "theme")
+        let valid = icon.is_object() && member(icon, "src").as_str().is_some()
+            && optional(icon, "mimeType", { entry => entry.as_str().is_some() })
+            && optional(icon, "sizes", { entry => is_text_list(entry) })
+            && (theme.is_null() || is_text(icon, "theme", "light") || is_text(icon, "theme", "dark"))
+        if !valid { return false }
+    }
+    true
+}
+
+priv fn is_implementation(value: std.json.Value) -> bool {
+    value.is_object() && member(value, "name").as_str().is_some() && member(value, "version").as_str().is_some()
+        && optional(value, "title", { entry => entry.as_str().is_some() })
+        && optional(value, "description", { entry => entry.as_str().is_some() })
+        && optional(value, "websiteUrl", { entry => entry.as_str().is_some() })
+        && optional(value, "icons", { entry => is_icon_list(entry) })
+}
+
+priv fn is_initialize(params: std.json.Value, repeated: Vec<str>) -> bool {
+    member(params, "protocolVersion").as_str().is_some() && is_client_capabilities(member(params, "capabilities"))
+        && is_implementation(member(params, "clientInfo"))
+        && !repeats(repeated, "params", ["protocolVersion", "capabilities", "clientInfo"])
+        && !repeats(repeated, "params\ncapabilities", ["experimental", "extensions", "roots", "sampling", "elicitation"])
+        && !repeats(repeated, "params\ncapabilities\nroots", ["listChanged"])
+        && !repeats(repeated, "params\ncapabilities\nsampling", ["tools", "context"])
+        && !repeats(repeated, "params\ncapabilities\nelicitation", ["form", "url"])
+        && !repeats(repeated, "params\nclientInfo", ["name", "title", "version", "description", "icons", "websiteUrl"])
+}
+
+priv fn is_resumable(params: std.json.Value, repeated: Vec<str>) -> bool {
+    optional(params, "inputResponses", { entry => entry.is_object() })
+        && optional(params, "requestState", { entry => entry.as_str().is_some() })
+        && !repeats(repeated, "params", ["inputResponses", "requestState"])
+}
+
+priv fn is_named_call(params: std.json.Value, repeated: Vec<str>) -> bool {
+    member(params, "name").as_str().is_some() && optional(params, "arguments", { entry => entry.is_object() })
+        && is_resumable(params, repeated) && !repeats(repeated, "params", ["name", "arguments"])
+}
+
+priv fn has_only_text(params: std.json.Value, repeated: Vec<str>, key: str) -> bool {
+    member(params, key).as_str().is_some() && !repeats(repeated, "params", [key.clone()])
+}
+
+priv fn is_reference(value: std.json.Value) -> bool {
+    match text_member(value, "type") ?? "" {
+        "ref/resource" => member(value, "uri").as_str().is_some(),
+        "ref/prompt" => member(value, "name").as_str().is_some() && optional(value, "title", { entry => entry.as_str().is_some() }),
+        _ => false,
+    }
+}
+
+priv fn is_completion(params: std.json.Value, repeated: Vec<str>) -> bool {
+    let argument = member(params, "argument")
+    is_reference(member(params, "ref")) && member(argument, "name").as_str().is_some() && member(argument, "value").as_str().is_some()
+        && optional(params, "context", { found => found.is_object() && optional(found, "arguments", { entry => is_text_map(entry) }) })
+        && !repeats(repeated, "params", ["ref", "argument", "context"])
+        && !repeats(repeated, "params\nref", ["type", "uri", "name", "title"])
+        && !repeats(repeated, "params\nargument", ["name", "value"])
+        && !repeats(repeated, "params\ncontext", ["arguments"])
+}
+
+priv fn is_level(params: std.json.Value, repeated: Vec<str>) -> bool {
+    if repeats(repeated, "params", ["level"]) { return false }
+    match text_member(params, "level") ?? "" {
+        "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency" => true,
+        _ => false,
+    }
+}
+
+priv fn is_subscription(params: std.json.Value, repeated: Vec<str>) -> bool {
+    let filter = member(params, "notifications")
+    filter.is_object() && optional(filter, "toolsListChanged", { entry => is_flag(entry) })
+        && optional(filter, "promptsListChanged", { entry => is_flag(entry) })
+        && optional(filter, "resourcesListChanged", { entry => is_flag(entry) })
+        && optional(filter, "resourceSubscriptions", { entry => is_text_list(entry) })
+        && !repeats(repeated, "params", ["notifications"])
+        && !repeats(
+            repeated,
+            "params\nnotifications",
+            ["toolsListChanged", "promptsListChanged", "resourcesListChanged", "resourceSubscriptions"],
+        )
+}
+
+pub fn is_typed_request(request: RpcRequest) -> bool {
+    let params = request.params.clone()
+    let repeated = request.repeated.clone()
+    match request.method {
+        "ping" | "prompts/list" | "resources/list" | "resources/templates/list" | "tools/list" => true,
+        "server/discover" => params.is_object(),
+        "initialize" => is_initialize(params, repeated),
+        "completion/complete" => is_completion(params, repeated),
+        "logging/setLevel" => is_level(params, repeated),
+        "prompts/get" | "tools/call" => is_named_call(params, repeated),
+        "resources/read" => has_only_text(params, repeated, "uri") && is_resumable(params, repeated),
+        "resources/subscribe" | "resources/unsubscribe" => has_only_text(params, repeated, "uri"),
+        "subscriptions/listen" => is_subscription(params, repeated),
+        "tasks/get" | "tasks/cancel" => has_only_text(params, repeated, "taskId"),
+        "tasks/update" => has_only_text(params, repeated, "taskId") && member(params, "inputResponses").is_object()
+            && !repeats(repeated, "params", ["inputResponses"]),
+        _ => false,
+    }
+}
+
+pub fn cancelled_id(params: std.json.Value) -> Option<std.json.Value> {
+    if !optional(params, "reason", { entry => entry.as_str().is_some() }) { return .None }
+    request_id(member(params, "requestId"))
+}
+
+priv fn debug_value(value: std.json.Value) -> str {
+    match value {
+        .Null => "Null",
+        .Bool { value: held } => "Bool($held)",
+        .Str { value: held } => "String(${dv.json.debug_quoted(held)})",
+        .List { .. } => "Array [${std.text.join([debug_value(entry) for entry in items_of(value)], ", ")}]",
+        .Object { .. } => {
+            let parts: Vec<str> = []
+            for key in keys_of(value) { parts.push("${dv.json.debug_quoted(key)}: ${debug_value(member(value, key))}") }
+            "Object {${std.text.join(parts, ", ")}}"
+        }
+        _ => "Number(${value.encode()})",
+    }
+}
+
+priv fn debug_id(id: std.json.Value) -> str {
+    if id.as_str() is .Some(held) { "String(${dv.json.debug_quoted(held)})" } else { "Number(${id.encode()})" }
+}
+
+priv fn debug_optional_text(value: std.json.Value) -> str {
+    if value.as_str() is .Some(held) { "Some(${dv.json.debug_quoted(held)})" } else { "None" }
+}
+
+priv fn debug_cancelled(params: std.json.Value) -> Option<str> {
+    let raw = member(params, "requestId")
+    let shown = "None"
+    if !raw.is_null() {
+        let id = request_id(raw)?
+        shown = "Some(${debug_id(id)})"
+    }
+    if !optional(params, "reason", { entry => entry.as_str().is_some() }) { return .None }
+    let reason = debug_optional_text(member(params, "reason"))
+    .Some("CancelledNotification(Notification { method: CancelledNotificationMethod, params: CancelledNotificationParam { request_id: $shown, reason: $reason, meta: None }, extensions: Extensions })")
+}
+
+priv fn debug_float(value: std.json.Value) -> Option<str> {
+    if !value.is_number() { return .None }
+    let shown = "${value.as_f64()?}"
+    .Some(if shown.contains(".") || shown.contains("e") { shown } else { "$shown.0" })
+}
+
+priv fn debug_progress(params: std.json.Value) -> Option<str> {
+    let token = debug_id(request_id(member(params, "progressToken"))?)
+    let progress = debug_float(member(params, "progress"))?
+    let total = "None"
+    if !member(params, "total").is_null() { total = "Some(${debug_float(member(params, "total"))?})" }
+    if !optional(params, "message", { entry => entry.as_str().is_some() }) { return .None }
+    let message = debug_optional_text(member(params, "message"))
+    .Some("ProgressNotification(Notification { method: ProgressNotificationMethod, params: ProgressNotificationParam { progress_token: ProgressToken($token), progress: $progress, total: $total, message: $message, meta: None }, extensions: Extensions })")
+}
+
+priv fn debug_custom(method: str, params: std.json.Value) -> str {
+    let shown = if params.is_null() { "None" } else { "Some(${debug_value(without_ordered(params, "_meta"))})" }
+    "CustomNotification(CustomNotification { method: ${dv.json.debug_quoted(method)}, params: $shown, extensions: Extensions })"
+}
+
+priv fn without_ordered(value: std.json.Value, dropped: str) -> std.json.Value {
+    let out = Record.new()
+    for key in keys_of(value) {
+        if key != dropped { out.put(key, member(value, key)) }
+    }
+    out.finish()
+}
+
+priv fn debug_notification(method: str, params: std.json.Value) -> str {
+    match method {
+        "notifications/initialized" =>
+            "InitializedNotification(NotificationNoParam { method: InitializedNotificationMethod, extensions: Extensions })",
+        "notifications/roots/list_changed" =>
+            "RootsListChangedNotification(NotificationNoParam { method: RootsListChangedNotificationMethod, extensions: Extensions })",
+        "notifications/progress" => debug_progress(params) ?? debug_custom(method, params),
+        "notifications/cancelled" => debug_cancelled(params) ?? debug_custom(method, params),
+        _ => debug_custom(method, params),
+    }
+}
+
+priv fn debug_result(result: std.json.Value) -> str {
+    if result.len() == 0 && (result.is_object() || result.is_array()) { return "EmptyResult(EmptyObject)" }
+    "CustomResult(CustomResult(${debug_value(result)}))"
+}
+
+priv fn debug_error(id: Option<std.json.Value>, error: std.json.Value) -> str {
+    let shown: str = match id {
+        .Some(found) => "Some(${debug_id(found)})",
+        .None => "None",
+    }
+    let data = member(error, "data")
+    let extra = if data.is_null() { "None" } else { "Some(${debug_value(data)})" }
+    let message = dv.json.debug_quoted(text_member(error, "message") ?? "")
+    "Error(JsonRpcError { jsonrpc: JsonRpcVersion2_0, id: $shown, error: ErrorData { code: ErrorCode(${member(error, "code").encode()}), message: $message, data: $extra } })"
+}
+
+pub fn debug_incoming(message: Incoming) -> str {
+    match message {
+        .Notification { method, params } =>
+            "Notification(JsonRpcNotification { jsonrpc: JsonRpcVersion2_0, notification: ${debug_notification(method, params)} })",
+        .Response { id, result } =>
+            "Response(JsonRpcResponse { jsonrpc: JsonRpcVersion2_0, id: ${debug_id(id)}, result: ${debug_result(result)} })",
+        .ErrorReply { id, error } => debug_error(id, error),
+        .Request { request } => "Request(${dv.json.debug_quoted(request.method)})",
+    }
+}

@@ -1,0 +1,153 @@
+namespace dv.calculation_extractor
+
+priv struct Usage {
+    keys: Vec<str>
+    values: Vec<Vec<str>>
+    index: std.BTreeMap<str, u64>
+}
+
+priv fn empty_usage() -> Usage { Usage { keys: [], values: [], index: std.BTreeMap.new<str, u64>() } }
+
+priv fn put_usage(mut usage: Usage, key: str, move values: Vec<str>) {
+    if usage.index.get_cloned(key) is .Some(at) {
+        usage.values[at] = values
+        return
+    }
+    usage.index.insert(key.clone(), usage.keys.len())
+    usage.keys.push(key.clone())
+    usage.values.push(values)
+}
+
+priv fn trim_marks(text: str, first: u8, second: u8) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && (text.byte(from) == first || text.byte(from) == second) { from += 1 }
+    while to > from && (text.byte(to - 1) == first || text.byte(to - 1) == second) { to -= 1 }
+    text[from..to].clone()
+}
+
+priv fn trim_square(text: str) -> str { trim_marks(text, '[', ']') }
+
+priv fn trim_quotes(text: str) -> str { trim_marks(text, '\'', '"') }
+
+priv fn worksheet_field(raw: str) -> str {
+    let field = trim_square(dv.pycompat.strip(raw))
+    let .Some(first) = (try field.find_from(":", 0)).ok() else { return field }
+    let .Some(second) = (try field.find_from(":", first + 1)).ok() else { return field }
+    trim_square(field[first + 1..second])
+}
+
+priv fn filter_usage(doc: dv.tableau_parser.xml.Document, root: u64) -> Usage {
+    let usage = empty_usage()
+    for filter in doc.descendants(root, "groupfilter") {
+        let text = ""
+        for i in 0..doc.attribute_count(filter) {
+            if i > 0 { text.push(" ") }
+            text.push(doc.attribute_value(filter, i))
+        }
+        let label = "groupfilter:${doc.attr_or(filter, "function", "unknown")}"
+        for name in extract_referenced_parameters(text) {
+            if usage.index.get_cloned(name) is .Some(at) {
+                usage.values[at].push(label.clone())
+            } else {
+                put_usage(mut usage, name, [label.clone()])
+            }
+        }
+    }
+    for i in 0..usage.keys.len() { usage.values[i] = sorted_unique(usage.values[i]) }
+    usage
+}
+
+priv fn datasources(doc: dv.tableau_parser.xml.Document, root: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for container in doc.descendants(root, "datasources") {
+        for source in doc.children(container, "datasource") { out.push(source) }
+    }
+    out
+}
+
+priv fn sheet_text(doc: dv.tableau_parser.xml.Document, worksheet: u64) -> str {
+    let out = ""
+    let is_first = true
+    for node in worksheet..doc.subtree_end(worksheet) {
+        if !doc.is_element(node) { continue }
+        for i in 0..doc.attribute_count(node) {
+            if doc.attribute_value(node, i).is_empty() { continue }
+            if !is_first { out.push(" ") }
+            is_first = false
+            out.push(doc.attribute_value(node, i))
+        }
+        let text = doc.leading_text(node)
+        if text.is_empty() { continue }
+        if !is_first { out.push(" ") }
+        is_first = false
+        out.push(text)
+    }
+    out
+}
+
+priv fn field_usage(doc: dv.tableau_parser.xml.Document, root: u64) -> Usage {
+    let sources = std.BTreeSet.new<str>()
+    for source in datasources(doc, root) {
+        let _ = sources.insert(doc.attr_or(source, "name", "").to_owned())
+        let _ = sources.insert(doc.attr_or(source, "caption", "").to_owned())
+    }
+    let usage = empty_usage()
+    for worksheet in doc.descendants(root, "worksheet") {
+        let fields = std.BTreeSet.new<str>()
+        for dependencies in doc.descendants(worksheet, "datasource-dependencies") {
+            for column in doc.children(dependencies, "column") {
+                let _ = fields.insert(worksheet_field(doc.attr_or(column, "name", "").to_owned()))
+            }
+        }
+        for token in bracketed(sheet_text(doc, worksheet), "[") {
+            let field = worksheet_field(token)
+            if !sources.contains(field) { let _ = fields.insert(move field) }
+        }
+        let _ = fields.remove("")
+        put_usage(mut usage, doc.attr_or(worksheet, "name", "").to_owned(), fields.to_vec_cloned())
+    }
+    usage
+}
+
+priv fn is_generated_field(name: str) -> bool {
+    name.starts_with("Calculation_") || name.starts_with("Latitude") || name.starts_with("Longitude") ||
+        name == "Multiple Values"
+}
+
+priv fn assign_usage(mut analysis: Analysis) {
+    let calculations = std.BTreeMap.new<str, u64>()
+    let parameters = std.BTreeMap.new<str, u64>()
+    for i in 0..analysis.calculations.len() { calculations.insert(analysis.calculations[i].name.clone(), i) }
+    for i in 0..analysis.parameters.len() { parameters.insert(analysis.parameters[i].name.clone(), i) }
+    for calculation in analysis.calculations {
+        for name in calculation.referenced_parameters {
+            if parameters.get_cloned(name) is .Some(at) {
+                analysis.parameters[at].referenced_by.push("calculation:${calculation.name}")
+            }
+        }
+    }
+    for i in 0..analysis.filters.keys.len() {
+        if parameters.get_cloned(analysis.filters.keys[i]) is .Some(at) {
+            for label in analysis.filters.values[i] { analysis.parameters[at].referenced_by.push(label.clone()) }
+        }
+    }
+    for i in 0..analysis.fields.keys.len() {
+        let missing: Vec<str> = []
+        for field in analysis.fields.values[i] {
+            if calculations.get_cloned(field) is .Some(at) {
+                analysis.calculations[at].used_by.push(analysis.fields.keys[i].clone())
+            } else if parameters.get_cloned(field) is .Some(at) {
+                analysis.parameters[at].used_by.push(analysis.fields.keys[i].clone())
+            } else if is_generated_field(field) {
+                missing.push(field.clone())
+            }
+        }
+        if !missing.is_empty() { put_usage(mut analysis.unresolved, analysis.fields.keys[i], move missing) }
+    }
+    for calculation in mut analysis.calculations { calculation.used_by = sorted_unique(calculation.used_by) }
+    for parameter in mut analysis.parameters {
+        parameter.used_by = sorted_unique(parameter.used_by)
+        parameter.referenced_by = sorted_unique(parameter.referenced_by)
+    }
+}

@@ -1,0 +1,136 @@
+namespace dv.store_platform
+
+priv const MAX_ENTITY_CHARS: u64 = 500
+
+pub struct ExternalSourceRecord {
+    pub source: EntitySource
+    pub username: Option<str>
+    pub credential_updated_at: Option<dv.service_core.Moment>
+    pub loaded_at: Option<dv.service_core.Moment>
+    pub loaded_rows: Option<i64>
+}
+
+@derive(sql.Row)
+pub struct ExternalSecret {
+    pub username: str
+    pub key_id: str
+    pub secret: Vec<u8>
+}
+
+pub struct NewExternalSecret {
+    pub server_key: str
+    pub username: str
+    pub key_id: str
+    pub secret: Vec<u8>
+}
+
+@derive(sql.Row)
+priv struct SourceRow {
+    definition: str
+    loaded_at: Option<dv.service_core.Moment>
+    loaded_rows: Option<i64>
+    username: Option<str>
+    credential_updated_at: Option<dv.service_core.Moment>
+}
+
+priv fn require_connections(tx: dv.store.Tenant, tenant_id: str, actor_id: str, project_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.ManageConnections.text(), [])?
+}
+
+pub fn replace_external_sources(tx: dv.store.Tenant, tenant_id: str, project_id: str, sources: [EntitySource]) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.exec("DELETE FROM external_sources WHERE tenant_id=$$1 AND project_id=$$2", [sql.text(tenant_id), sql.text(project_id)])?
+    for source in sources {
+        let count: u64 = 0
+        for _ in source.entity.chars() { count += 1 }
+        if count < 1 || count > MAX_ENTITY_CHARS { continue }
+        let server_key: Option<str> = match source.outcome {
+            .Ready { source: ready } => .Some(ready.server.key())
+            .Unsupported { .. } => .None
+        }
+        let _ = tx.exec(
+            "INSERT INTO external_sources(tenant_id,project_id,entity,definition,server_key) VALUES ($$1,$$2,$$3,$$4,$$5) ON CONFLICT DO NOTHING",
+            [
+                sql.text(tenant_id), sql.text(project_id), sql.text(source.entity), json_param(source.to_value()),
+                optional_text(server_key),
+            ],
+        )?
+    }
+}
+
+pub fn external_sources(tenant_id: str, actor_id: str, project_id: str) -> Vec<ExternalSourceRecord> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<SourceRow> {
+        require_connections(tx, tenant_id, actor_id, project_id)?
+        tx.all<SourceRow>(
+            "SELECT s.definition,s.loaded_at,s.loaded_rows,c.username,c.updated_at AS credential_updated_at FROM external_sources s LEFT JOIN external_source_credentials c ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id AND c.server_key=s.server_key WHERE s.tenant_id=$$1 AND s.project_id=$$2 ORDER BY s.entity",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+    let out: Vec<ExternalSourceRecord> = []
+    for row in rows {
+        out.push(ExternalSourceRecord {
+            source: EntitySource.from_value(stored_json(row.definition)?)?,
+            username: row.username.clone(),
+            credential_updated_at: row.credential_updated_at,
+            loaded_at: row.loaded_at,
+            loaded_rows: row.loaded_rows,
+        })
+    }
+    out
+}
+
+pub fn migration_warnings(tenant_id: str, actor_id: str, project_id: str) -> Vec<std.json.Value> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> {
+        require_connections(tx, tenant_id, actor_id, project_id)?
+        tx.scalar<str>(
+            "SELECT result->'warnings' AS warnings FROM jobs WHERE tenant_id=$$1 AND project_id=$$2 AND status='COMPLETED' AND job_type IN ('TABLEAU_IMPORT','POWER_BI_IMPORT') ORDER BY completed_at DESC LIMIT 1",
+            [sql.text(tenant_id), sql.text(project_id)],
+        )?
+    })?
+    let out: Vec<std.json.Value> = []
+    if found is .Some(text) && !text.is_empty() {
+        let warnings = stored_json(text)?
+        if warnings is .List { items } {
+            for i in 0..items.len() { out.push(items.get(i).clone()) }
+        }
+    }
+    out
+}
+
+pub fn external_secret(tenant_id: str, actor_id: str, project_id: str, server_key: str) -> Option<ExternalSecret> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<ExternalSecret> {
+        require_connections(tx, tenant_id, actor_id, project_id)?
+        tx.first<ExternalSecret>(
+            "SELECT username,key_id,secret FROM external_source_credentials WHERE tenant_id=$$1 AND project_id=$$2 AND server_key=$$3",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(server_key)],
+        )?
+    })?
+}
+
+pub fn save_external_secret(tenant_id: str, actor_id: str, project_id: str, new: NewExternalSecret) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+        save_secret_in(tx, tenant_id, actor_id, project_id, new)?
+    })?
+}
+
+priv fn save_secret_in(tx: dv.store.Tenant, tenant_id: str, actor_id: str, project_id: str, new: NewExternalSecret) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    require_connections(tx, tenant_id, actor_id, project_id)?
+    workspace_lock(tx, tenant_id)?
+    let saved = tx.exec(
+        "INSERT INTO external_source_credentials(tenant_id,project_id,server_key,username,key_id,secret,updated_by) SELECT $$1,$$2,$$3,$$4,$$5,$$6,$$7 WHERE EXISTS (SELECT 1 FROM external_sources WHERE tenant_id=$$1 AND project_id=$$2 AND server_key=$$3) ON CONFLICT (tenant_id,project_id,server_key) DO UPDATE SET username=EXCLUDED.username,key_id=EXCLUDED.key_id,secret=EXCLUDED.secret,updated_by=EXCLUDED.updated_by,updated_at=now()",
+        [
+            sql.text(tenant_id), sql.text(project_id), sql.text(new.server_key), sql.text(new.username), sql.text(new.key_id),
+            sql.bytes(new.secret), sql.text(actor_id),
+        ],
+    )?
+    if saved == 0 { fail dv.service_core.ServiceError.not_found("Data source", new.server_key) }
+}
+
+pub fn delete_external_secret(tenant_id: str, actor_id: str, project_id: str, server_key: str) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+        require_connections(tx, tenant_id, actor_id, project_id)?
+        tx.exec(
+            "DELETE FROM external_source_credentials WHERE tenant_id=$$1 AND project_id=$$2 AND server_key=$$3",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(server_key)],
+        )? > 0
+    })?
+}

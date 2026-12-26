@@ -1,0 +1,352 @@
+namespace dv.visual_origin_oracle
+
+priv const NORMALIZED_LIMIT: f64 = 5000.0
+priv const NORMALIZED_SCALE: f64 = 100000.0
+priv const CANVAS_WIDTH: f64 = 1280.0
+priv const CANVAS_HEIGHT: f64 = 720.0
+priv const I64_BOUND: f64 = 9223372036854775808.0
+priv const CONTROL_KINDS: [str; 4] = ["filter", "paramctrl", "parameter", "quickfilter"]
+priv const LAYOUT_KINDS: [str; 4] = ["", "empty", "layout-basic", "layout-flow"]
+
+priv fn text_json(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn integer_json(value: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$value" } } }
+
+priv fn list_json(move values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in move values { items.push(move value) }
+    .List { items }
+}
+
+priv fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+priv struct Zone {
+    node: u64
+    kind: str
+}
+
+priv fn walk_zones(doc: dv.tableau_parser.xml.Document, dashboard: u64) -> Vec<Zone> {
+    let out: Vec<Zone> = []
+    let containers = children_named(doc, dashboard, "zones")
+    if containers.is_empty() { return out }
+    let stack = children_named(doc, containers[0], "zone")
+    stack.reverse()
+    while stack.try_pop() is .Some(node) {
+        out.push(Zone { node, kind: dv.pycompat.lower(dv.pycompat.strip(first_filled(doc, node, ["type", "type-v2"]))) })
+        let nested = children_named(doc, node, "zone")
+        nested.reverse()
+        for child in nested { stack.push(child) }
+    }
+    out
+}
+
+priv fn number_attr(doc: dv.tableau_parser.xml.Document, node: u64, name: str, fallback: str) -> Option<f64> {
+    let found = doc.attr(node, name)
+    if found.is_none() { found = doc.attr(node, fallback) }
+    let .Some(value) = found else { return .None }
+    dv.pycompat.parse_float(value.to_owned())
+}
+
+priv fn z_index(doc: dv.tableau_parser.xml.Document, zone: u64) -> Option<i64> fails { Rejected } {
+    let raw = (doc.attr(zone, "z-order") ?? doc.attr_or(zone, "z_order", "")).to_owned()
+    if raw.is_empty() { return .Some(0) }
+    let .Some(value) = dv.pycompat.parse_float(raw) else { return .None }
+    if std.f64.is_nan(value) { return .None }
+    if std.f64.is_infinite(value) { fail refused("z_index_overflow") }
+    let whole = std.f64.trunc(value)
+    if whole < -I64_BOUND || whole >= I64_BOUND { fail refused("z_index_budget") }
+    .Some(whole.to_i64())
+}
+
+priv fn geometry(doc: dv.tableau_parser.xml.Document, zone: u64, is_normalized: bool) -> Option<std.json.Value> fails { Rejected } {
+    let .Some(x) = number_attr(doc, zone, "x", "x") else { return .None }
+    let .Some(y) = number_attr(doc, zone, "y", "y") else { return .None }
+    let .Some(width) = number_attr(doc, zone, "w", "width") else { return .None }
+    let .Some(height) = number_attr(doc, zone, "h", "height") else { return .None }
+    let .Some(order) = z_index(doc, zone)? else { return .None }
+    if width <= 0.0 || height <= 0.0 { return .None }
+    let sizes: Vec<f64> = [x, y, width, height]
+    if is_normalized {
+        sizes = [
+            x * CANVAS_WIDTH / NORMALIZED_SCALE, y * CANVAS_HEIGHT / NORMALIZED_SCALE,
+            width * CANVAS_WIDTH / NORMALIZED_SCALE, height * CANVAS_HEIGHT / NORMALIZED_SCALE,
+        ]
+    }
+    for size in sizes {
+        if !std.f64.is_finite(size) { fail refused("non_finite_geometry") }
+    }
+    let out = std.json.object()
+    out.push("x", dv.tableau_parser.float_json(sizes[0]))
+    out.push("y", dv.tableau_parser.float_json(sizes[1]))
+    out.push("width", dv.tableau_parser.float_json(sizes[2]))
+    out.push("height", dv.tableau_parser.float_json(sizes[3]))
+    out.push("z_index", integer_json(order))
+    out.push("layout_mode", text_json(if is_true(doc, zone, "floating") { "floating" } else { "tiled" }))
+    .Some(out.finish())
+}
+
+priv fn uses_normalized_layout(doc: dv.tableau_parser.xml.Document, zones: Vec<Zone>) -> bool {
+    let names: Vec<str> = ["x", "y", "w", "h", "width", "height"]
+    for zone in zones {
+        for name in names {
+            let .Some(raw) = doc.filled_attr(zone.node, name) else { continue }
+            let .Some(value) = dv.pycompat.parse_float(raw.to_owned()) else { continue }
+            if value > NORMALIZED_LIMIT || value < -NORMALIZED_LIMIT { return true }
+        }
+    }
+    false
+}
+
+priv fn add_issue(mut issues: Vec<std.json.Value>, fact: str, scope: str, cause: str) {
+    let out = std.json.object()
+    out.push("fact", text_json(fact))
+    out.push("scope", text_json(scope))
+    out.push("status", text_json("not_evaluable"))
+    out.push("cause", text_json(cause))
+    issues.push(out.finish())
+}
+
+priv fn add_facts_issues(mut issues: Vec<std.json.Value>, facts: WorksheetFacts, scope: str) {
+    if facts.kind.is_empty() { add_issue(mut issues, "visual.kind", scope, facts.kind_cause) }
+    for cause in facts.role_causes { add_issue(mut issues, "visual.data_roles", scope, cause) }
+}
+
+priv struct Visual {
+    name: str
+    kind: str
+    page: str
+    title: str
+    roles: std.json.Value
+    geometry: std.json.Value
+}
+
+priv fn visual_json(move visual: Visual) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_json(visual.name))
+    out.push("kind", text_json(visual.kind))
+    out.push("page", text_json(visual.page))
+    out.push("title", text_json(visual.title))
+    out.push("data_roles", visual.roles)
+    out.push("geometry", visual.geometry)
+    out.finish()
+}
+
+priv fn roles_json(roles: Vec<Role>) -> std.json.Value {
+    let out = std.json.object()
+    for role in roles { out.push(role.key, text_json(role.reference)) }
+    out.finish()
+}
+
+priv fn page_json(name: str, count: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_json(name))
+    out.push("page_id", text_json(name))
+    out.push("visuals_count", integer_json(count.to_i64()))
+    out.finish()
+}
+
+priv struct Sheets {
+    facts: Vec<WorksheetFacts>
+    index: std.BTreeMap<str, u64>
+    captions: std.BTreeMap<str, str>
+}
+
+priv struct Plan {
+    pages: Vec<std.json.Value>
+    visuals: Vec<std.json.Value>
+    issues: Vec<std.json.Value>
+    placed: std.BTreeSet<str>
+}
+
+priv fn control_visual(
+    doc: dv.tableau_parser.xml.Document, zone: Zone, name: str, page: str, is_normalized: bool, sheets: Sheets,
+    mut plan: Plan,
+) fails { Rejected } {
+    let target = last_field_name(dv.pycompat.strip(first_filled(doc, zone.node, ["param", "field", "name"])))
+    let place = geometry(doc, zone.node, is_normalized)?
+    if place.is_none() {
+        let cause = "la zona de control no declara geometría numérica positiva completa"
+        add_issue(mut plan.issues, "control.geometry", name, cause)
+    }
+    let is_parameter = zone.kind == "paramctrl" || zone.kind == "parameter"
+    let title = doc.attr_or(zone.node, "title", "").to_owned()
+    if title.is_empty() && is_parameter { title = sheets.captions.get_cloned(target) ?? "" }
+    if title.is_empty() { title = target.clone() }
+    let roles = std.json.object()
+    if target.is_empty() {
+        let cause = "la zona de control no declara param, field ni name resoluble"
+        add_issue(mut plan.issues, "control.target", name, cause)
+    } else {
+        roles.push("filter_target", text_json(if is_parameter { "parameter:$target" } else { "field:$target" }))
+    }
+    plan.visuals.push(visual_json(Visual {
+        name: name.clone(),
+        kind: "slicer",
+        page: page.clone(),
+        title: dv.pycompat.strip(title),
+        roles: roles.finish(),
+        geometry: place ?? empty_object(),
+    }))
+}
+
+priv fn zone_scope(doc: dv.tableau_parser.xml.Document, page: str, zone: u64) -> str {
+    "$page::zone_${doc.attr_or(zone, "id", "")}"
+}
+
+priv fn sheet_visual(
+    doc: dv.tableau_parser.xml.Document, zone: Zone, page: str, is_normalized: bool, sheets: Sheets,
+    mut occurrences: std.BTreeMap<str, u64>, mut plan: Plan,
+) -> bool fails { Rejected } {
+    let sheet = dv.pycompat.strip(first_filled(doc, zone.node, ["name", "param"]))
+    let .Some(at) = sheets.index.get_cloned(sheet) else {
+        let cause = "la zona referencia una worksheet no declarada: $sheet"
+        add_issue(mut plan.issues, "visual.worksheet_reference", zone_scope(doc, page, zone.node), cause)
+        return false
+    }
+    let _ = plan.placed.insert(sheet.clone())
+    let name = "$page::$sheet"
+    let occurrence = occurrences.get_cloned(sheet) ?? 0
+    occurrences.insert(sheet.clone(), occurrence + 1)
+    if occurrence > 0 {
+        let suffix = if doc.attr(zone.node, "id") is .Some(id) { id.to_owned() } else { "$occurrence" }
+        name = "$name::$suffix"
+    }
+    let place = geometry(doc, zone.node, is_normalized)?
+    if place.is_none() {
+        let cause = "la zona no declara x, y, ancho y alto numéricos positivos"
+        add_issue(mut plan.issues, "visual.geometry", name, cause)
+    }
+    add_facts_issues(mut plan.issues, sheets.facts[at], name)
+    let title = doc.attr_or(zone.node, "title", "").to_owned()
+    if title.is_empty() { title = sheets.facts[at].title.clone() }
+    if dv.pycompat.casefold(doc.attr_or(zone.node, "show-title", "").to_owned()) == "false" { title = "" }
+    plan.visuals.push(visual_json(Visual {
+        name,
+        kind: sheets.facts[at].kind.clone(),
+        page: page.clone(),
+        title,
+        roles: roles_json(sheets.facts[at].roles),
+        geometry: place ?? empty_object(),
+    }))
+    true
+}
+
+priv fn dashboard_page(
+    doc: dv.tableau_parser.xml.Document, dashboard: u64, page: str, sheets: Sheets, mut plan: Plan,
+) fails { Rejected } {
+    let zones = walk_zones(doc, dashboard)
+    let is_normalized = uses_normalized_layout(doc, zones)
+    let occurrences = std.BTreeMap.new<str, u64>()
+    let unread: Vec<u64> = []
+    let sheet_count: u64 = 0
+    for at in 0..zones.len() {
+        if has(CONTROL_KINDS, zones[at].kind) { continue }
+        if zones[at].kind != "worksheet" && !sheets.index.contains(stripped_attr(doc, zones[at].node, "name")) {
+            if !has(LAYOUT_KINDS, zones[at].kind) { unread.push(at) }
+            continue
+        }
+        if sheet_visual(doc, zones[at], page, is_normalized, sheets, mut occurrences, mut plan)? { sheet_count += 1 }
+    }
+    let control_count: u64 = 0
+    for zone in zones {
+        if !has(CONTROL_KINDS, zone.kind) { continue }
+        control_visual(doc, zone, "$page::control_$control_count", page, is_normalized, sheets, mut plan)?
+        control_count += 1
+    }
+    for at in unread {
+        let cause = "zona Tableau '${zones[at].kind}' sin proyección visual compatible"
+        add_issue(mut plan.issues, "visual.zone", zone_scope(doc, page, zones[at].node), cause)
+    }
+    plan.pages.push(page_json(page, sheet_count + control_count))
+    if control_count > 0 {
+        let cause = "las zonas declaran controles, pero no su alcance completo por worksheet"
+        add_issue(mut plan.issues, "control.target_visuals", page, cause)
+    }
+}
+
+priv fn workbook_issues() -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let causes: Vec<(str, str)> = [
+        ("results.visuals[].marks_count", "el XML TWB/TWBX no declara el conteo de marcas renderizadas"),
+        ("visual.effective_colors", "el XML no determina la paleta efectiva después del render"),
+        ("visual.effective_fonts", "el XML no determina las fuentes efectivas del sistema de render"),
+        ("plan.interactions", "las acciones y controles Tableau no declaran siempre el alcance visual completo"),
+    ]
+    for (fact, cause) in causes { add_issue(mut out, fact, "workbook", cause) }
+    out
+}
+
+priv fn read_sheets(doc: dv.tableau_parser.xml.Document, root: u64, nodes: Vec<u64>, workbook: Workbook) -> Sheets {
+    let out = Sheets { facts: [], index: std.BTreeMap.new<str, u64>(), captions: std.BTreeMap.new<str, str>() }
+    for (name, caption) in parameter_captions(doc, root) { out.captions.insert(name.clone(), caption.clone()) }
+    let forecasts = forecast_worksheets(doc, root)
+    for node in nodes {
+        if stripped_attr(doc, node, "name").is_empty() { continue }
+        let facts = worksheet_facts(doc, node, workbook, forecasts)
+        if out.index.get_cloned(facts.name) is .Some(at) {
+            out.facts[at] = move facts
+        } else {
+            out.index.insert(facts.name.clone(), out.facts.len())
+            out.facts.push(move facts)
+        }
+    }
+    out
+}
+
+priv fn add_loose_sheets(sheets: Sheets, mut plan: Plan) {
+    for facts in sheets.facts {
+        if plan.placed.contains(facts.name) { continue }
+        plan.visuals.push(visual_json(Visual {
+            name: facts.name.clone(),
+            kind: facts.kind.clone(),
+            page: facts.name.clone(),
+            title: facts.title.clone(),
+            roles: roles_json(facts.roles),
+            geometry: empty_object(),
+        }))
+        plan.pages.push(page_json(facts.name, 1))
+        let cause = "una worksheet sin dashboard no declara geometría de lienzo en el XML"
+        add_issue(mut plan.issues, "visual.geometry", facts.name, cause)
+        add_facts_issues(mut plan.issues, facts, facts.name)
+    }
+}
+
+priv fn extract_plan(xml: str, workbook_member: str) -> std.json.Value fails { Rejected } {
+    let doc = parse_document(xml)?
+    let root = doc.root_element()
+    let worksheets = top_level_items(doc, root, "worksheets", "worksheet")
+    let dashboards = top_level_items(doc, root, "dashboards", "dashboard")
+    let stories = top_level_items(doc, root, "stories", "story")
+    let workbook = read_workbook(doc, root)
+    let sheets = read_sheets(doc, root, worksheets, workbook)
+    let plan = Plan { pages: [], visuals: [], issues: workbook_issues(), placed: std.BTreeSet.new<str>() }
+    for story in stories {
+        let name = doc.attr_or(story, "name", "").to_owned()
+        let cause = "los story points Tableau no están soportados por el contrato visual 1.0.0"
+        add_issue(mut plan.issues, "page.story", if name.is_empty() { "story" } else { name }, cause)
+    }
+    for dashboard in dashboards {
+        let page = stripped_attr(doc, dashboard, "name")
+        if !page.is_empty() { dashboard_page(doc, dashboard, page, sheets, mut plan)? }
+    }
+    add_loose_sheets(sheets, mut plan)
+    let counts = std.json.object()
+    counts.push("dashboards", integer_json(dashboards.len().to_i64()))
+    counts.push("worksheets", integer_json(worksheets.len().to_i64()))
+    counts.push("stories", integer_json(stories.len().to_i64()))
+    counts.push("parameters", integer_json(workbook.parameters.len().to_i64()))
+    counts.push("visuals", integer_json(plan.visuals.len().to_i64()))
+    let metadata = std.json.object()
+    metadata.push("oracle_source", text_json("raw_twb_xml"))
+    metadata.push("workbook_member", text_json(workbook_member))
+    metadata.push("source_counts", counts.finish())
+    metadata.push("not_evaluable", list_json(plan.issues.clone()))
+    let out = std.json.object()
+    out.push("schema_version", text_json("1.0.0"))
+    out.push("description", text_json("Tableau origin visual oracle reference payload"))
+    out.push("pages", list_json(plan.pages.clone()))
+    out.push("visuals", list_json(plan.visuals.clone()))
+    out.push("interactions", list_json([]))
+    out.push("metadata", metadata.finish())
+    out.finish()
+}

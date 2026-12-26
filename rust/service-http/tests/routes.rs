@@ -1,0 +1,1129 @@
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+
+use async_trait::async_trait;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request},
+};
+use chrono::{Duration, Utc};
+use dataviz_service_core::{
+    Job, JobStatus, MemoryObjects, ObjectBackend, Principal, Project, Scope, ServiceError,
+    ServiceResult, UploadLink, UploadLinkState,
+};
+use dataviz_service_http::*;
+use futures_util::stream;
+use serde_json::{Value, json};
+use tower_service::Service;
+
+mod auxiliary;
+mod csv_imports;
+mod upload_links;
+
+const ORIGIN: &str = "https://app.dataviz.test";
+const RUNTIME: &str = "/api/versions/v1/runtime";
+const SINGLE: &str = "/api/versions/v1/query";
+const BATCH: &str = "/api/versions/v1/queries";
+const HISTORY: &str = "/api/projects/p1/authoring/versions";
+const DRAFT: &str = "/api/projects/p1/authoring/drafts";
+const SUBMIT: &str = "/api/projects/p1/versions/v1/jobs";
+
+#[derive(Default)]
+struct Fake {
+    offline: AtomicBool,
+    exhausted: AtomicBool,
+    quota: Mutex<Vec<usize>>,
+    checks: AtomicUsize,
+    deny_at: AtomicUsize,
+    grant_reads: AtomicUsize,
+    revoke_at: AtomicUsize,
+    batches: Mutex<Vec<Vec<Value>>>,
+    outcomes: Mutex<Option<Vec<ServiceResult<Value>>>>,
+    single: AtomicUsize,
+    writes: AtomicUsize,
+    cancelled: AtomicBool,
+    links: Mutex<Vec<upload_links::Row>>,
+    tools: Mutex<Vec<String>>,
+    tool_failure: Mutex<Option<ServiceError>>,
+}
+
+#[async_trait]
+impl TokenVerifier for Fake {
+    async fn verify(&self, token: &str) -> ServiceResult<Principal> {
+        let scopes = match token {
+            "reader" | "expired" | "foreign" => [Scope::Read],
+            "writer" | "neighbor" => [Scope::Write],
+            "runner" => [Scope::Run],
+            "admin" => [Scope::Admin],
+            _ => return Err(token_error()),
+        };
+        Ok(Principal {
+            id: "user-1".into(),
+            tenant_id: match token {
+                "foreign" => "other",
+                "neighbor" => "tenant-beta",
+                _ => "tenant-alpha",
+            }
+            .into(),
+            issuer: "https://auth.dataviz.test".into(),
+            audiences: ["dataviz-api".into()].into(),
+            scopes: scopes.into(),
+            roles: ["owner".into()].into(),
+            email: None,
+            expires_at: Utc::now() + Duration::hours(if token == "expired" { -1 } else { 1 }),
+        })
+    }
+}
+
+#[async_trait]
+impl AuthorizationRepository for Fake {
+    async fn authorization_grants(
+        &self,
+        tenant: &str,
+        principal: &str,
+        org: &str,
+        project: Option<&str>,
+        _: Option<&str>,
+    ) -> ServiceResult<Grants> {
+        let count = self.grant_reads.fetch_add(1, SeqCst) + 1;
+        if !matches!(tenant, "tenant-alpha" | "tenant-beta")
+            || principal != "user-1"
+            || org != tenant
+            || self.revoke_at.load(SeqCst) == count
+        {
+            return Ok(Grants::default());
+        }
+        let role = match project {
+            Some("p1") => "editor",
+            Some("p2") => "viewer",
+            Some("p3") => "owner",
+            _ => return Ok(Grants::default()),
+        };
+        Ok(([role.into()].into(), Default::default()))
+    }
+}
+
+fn dataset(index: usize) -> Value {
+    json!({"name":"orders__result","columns":["total"],"rows":[{"total":index}]})
+}
+fn query() -> Value {
+    json!({"from_datasource":"orders"})
+}
+
+#[async_trait]
+impl RuntimeStore for Fake {
+    async fn ready(&self) -> ServiceResult<bool> {
+        if self.offline.load(SeqCst) {
+            Err(ServiceError::database_busy())
+        } else {
+            Ok(true)
+        }
+    }
+    async fn jobs_ahead(&self, _: &str, _: &str) -> ServiceResult<Option<i64>> {
+        Ok(Some(2))
+    }
+    async fn consume_api_request(
+        &self,
+        tenant: &str,
+        principal: &str,
+        units: usize,
+    ) -> ServiceResult<()> {
+        assert!(
+            matches!(tenant, "tenant-alpha" | "tenant-beta" | "other") && !principal.is_empty()
+        );
+        self.quota.lock().unwrap().push(units);
+        if self.exhausted.load(SeqCst) {
+            return Err(ServiceError::new("minute limit", 429, "QUOTA_EXCEEDED"));
+        }
+        Ok(())
+    }
+    async fn can_read_version(
+        &self,
+        tenant: &str,
+        user: &str,
+        version: &str,
+    ) -> ServiceResult<bool> {
+        let count = self.checks.fetch_add(1, SeqCst) + 1;
+        Ok(tenant == "tenant-alpha"
+            && user == "user-1"
+            && version != "hidden"
+            && self.deny_at.load(SeqCst) != count)
+    }
+    async fn can_read_drafts(&self, _: &str, _: &str, project: &str) -> ServiceResult<bool> {
+        Ok(project == "p1")
+    }
+    async fn create_upload_link(
+        &self,
+        p: &Principal,
+        project: &str,
+        name: &str,
+        token_sha256: &str,
+    ) -> ServiceResult<UploadLink> {
+        self.new_link(p, project, name, token_sha256)
+    }
+    async fn upload_link(
+        &self,
+        p: &Principal,
+        project: &str,
+        id: &str,
+    ) -> ServiceResult<Option<UploadLink>> {
+        Ok(self.find_link(|row| {
+            (row.link.id.as_str(), row.link.project_id.as_str()) == (id, project)
+                && row.link.principal_id == p.id
+        }))
+    }
+    async fn usable_upload_link(
+        &self,
+        tenant: &str,
+        token_sha256: &str,
+    ) -> ServiceResult<Option<UploadLink>> {
+        Ok(self.find_link(|row| {
+            row.link.tenant_id == tenant && row.token_sha256 == token_sha256 && row.usable()
+        }))
+    }
+    async fn claim_upload_link(&self, claim: LinkClaim<'_>, _: i32) -> ServiceResult<bool> {
+        Ok(self.change_link(claim, |row| {
+            let free = row.usable() && row.claim.is_none();
+            if free {
+                row.claim = Some(claim.claim_id.into());
+            }
+            free
+        }))
+    }
+    async fn hold_upload_link(&self, claim: LinkClaim<'_>, _: i32) -> ServiceResult<bool> {
+        Ok(self.change_link(claim, |row| row.claim.as_deref() == Some(claim.claim_id)))
+    }
+    async fn release_upload_link(&self, claim: LinkClaim<'_>) -> ServiceResult<bool> {
+        Ok(self.change_link(claim, |row| {
+            row.claim.take_if(|held| held == claim.claim_id).is_some()
+        }))
+    }
+    async fn complete_upload_link(
+        &self,
+        claim: LinkClaim<'_>,
+        source_key: &str,
+        size_bytes: i64,
+    ) -> ServiceResult<bool> {
+        Ok(self.change_link(claim, |row| {
+            let held = row.claim.take_if(|held| held == claim.claim_id).is_some();
+            if held {
+                row.link.state = UploadLinkState::Completed;
+                row.link.source_key = Some(source_key.into());
+                row.link.size_bytes = Some(size_bytes);
+            }
+            held
+        }))
+    }
+    async fn get_project(&self, tenant: &str, project: &str) -> ServiceResult<Project> {
+        Ok(Project {
+            id: project.into(),
+            tenant_id: tenant.into(),
+            name: "Project".into(),
+            description: None,
+            created_at: Utc::now(),
+        })
+    }
+    async fn get_version_image(
+        &self,
+        tenant: &str,
+        version: &str,
+        p: &Principal,
+        digest: &str,
+    ) -> ServiceResult<(&'static str, Vec<u8>)> {
+        assert_eq!(tenant, p.tenant_id);
+        if version != "v1" || digest != "a".repeat(64) {
+            return Err(ServiceError::not_found("Image", digest));
+        }
+        Ok((
+            "image/svg+xml",
+            br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec(),
+        ))
+    }
+    async fn get_runtime_payload(
+        &self,
+        tenant: &str,
+        _: &str,
+        p: &Principal,
+        page: Option<&str>,
+        first: bool,
+        token: Option<&str>,
+    ) -> ServiceResult<Value> {
+        assert_eq!(tenant, p.tenant_id);
+        if page == Some("missing") {
+            return Err(ServiceError::not_found("Runtime page", "missing"));
+        }
+        let mut value = json!({"plan":{"visuals":[]},"results":{"visuals":{}},"ignored":true});
+        if first || page.is_some() {
+            value["page_id"] = json!(page.unwrap_or("first"));
+            value["materialization_token"] =
+                json!(token.map(str::to_owned).unwrap_or_else(|| "a".repeat(64)));
+        }
+        Ok(value)
+    }
+    async fn execute_query(
+        &self,
+        tenant: &str,
+        version: &str,
+        q: Value,
+        p: &Principal,
+        _: Option<&str>,
+    ) -> ServiceResult<Value> {
+        assert_eq!((tenant, version), (p.tenant_id.as_str(), "v1"));
+        assert_eq!(q["from_datasource"], "orders");
+        self.single.fetch_add(1, SeqCst);
+        Ok(dataset(0))
+    }
+    async fn execute_query_batch(
+        &self,
+        tenant: &str,
+        version: &str,
+        queries: Vec<Value>,
+        p: &Principal,
+        _: Option<&str>,
+    ) -> ServiceResult<QueryOutcomes> {
+        assert_eq!((tenant, version), (p.tenant_id.as_str(), "v1"));
+        let count = queries.len();
+        self.batches.lock().unwrap().push(queries);
+        let rows = self
+            .outcomes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| (0..count).map(|n| Ok(dataset(n))).collect());
+        Ok(Box::pin(stream::iter(rows)))
+    }
+    async fn get_authoring_state(&self, _: &str, _: &str) -> ServiceResult<Value> {
+        Ok(json!({"head":2}))
+    }
+    async fn apply_authoring_operations_to_draft(
+        &self,
+        write: AuthoringWrite<'_>,
+        ops: Operations,
+    ) -> ServiceResult<Value> {
+        assert_eq!(
+            (
+                write.project_id,
+                write.base_version,
+                write.idempotency_key.as_str()
+            ),
+            ("p1", 2, "once")
+        );
+        assert!(!write.can_manage_rls);
+        assert_eq!(ops.semantic_ops.len(), 1);
+        self.writes.fetch_add(1, SeqCst);
+        Ok(json!({"version_number":3}))
+    }
+    async fn can_run_version_jobs(
+        &self,
+        t: &str,
+        u: &str,
+        project: &str,
+        version: &str,
+    ) -> ServiceResult<bool> {
+        Ok((t, u, project, version) == ("tenant-alpha", "user-1", "p1", "v1"))
+    }
+    async fn enqueue_job(&self, input: JobInput<'_>) -> ServiceResult<(Job, bool)> {
+        assert_eq!(input.job_type, "POWER_BI_IMPORT");
+        assert_eq!(input.input_payload["source_name"], "demo.pbix");
+        assert_eq!(input.idempotency_key, "once");
+        Ok((
+            self.get_job(input.tenant_id, "job-1").await?,
+            self.writes.fetch_add(1, SeqCst) == 0,
+        ))
+    }
+    async fn get_job(&self, tenant: &str, id: &str) -> ServiceResult<Job> {
+        if id != "job-1" {
+            return Err(ServiceError::not_found("Job", id));
+        }
+        Ok(Job {
+            id: id.into(),
+            tenant_id: tenant.into(),
+            project_id: "p1".into(),
+            version_id: "v1".into(),
+            job_type: "POWER_BI_IMPORT".into(),
+            status: if self.cancelled.load(SeqCst) {
+                JobStatus::Cancelled
+            } else {
+                JobStatus::Pending
+            },
+            idempotency_key: "once".into(),
+            created_at: Utc::now(),
+            started_at: None,
+            completed_at: None,
+            error_code: None,
+            error_message: None,
+        })
+    }
+    async fn cancel_job(&self, _: &str, _: &str) -> ServiceResult<bool> {
+        Ok(!self.cancelled.swap(true, SeqCst))
+    }
+}
+
+#[async_trait]
+impl AuthoringReadStore for Fake {
+    async fn get_authoring_history_context(
+        &self,
+        t: &str,
+        p: &str,
+        id: Option<&str>,
+        number: Option<i64>,
+        published_only: bool,
+    ) -> ServiceResult<Value> {
+        assert_eq!((t, published_only), ("tenant-alpha", p == "p2"));
+        assert!(matches!((id, number), (None, None) | (Some("v2"), Some(2))));
+        Ok(
+            json!({"anchor":{"id":"v2","version_number":2},"published_version":1,"published_version_id":"v1"}),
+        )
+    }
+    async fn list_authoring_version_metadata(
+        &self,
+        _: &str,
+        project: &str,
+        anchor: i64,
+        before: Option<i64>,
+        limit: usize,
+        published_only: bool,
+    ) -> ServiceResult<Vec<Value>> {
+        assert_eq!(published_only, project == "p2");
+        assert_eq!((anchor, limit), (2, 1));
+        Ok((1..before.unwrap_or(anchor + 1))
+            .rev()
+            .map(|n| json!({"id":format!("v{n}"),"version_number":n}))
+            .collect())
+    }
+    async fn get_authoring_version_detail(
+        &self,
+        _: &str,
+        _: &str,
+        id: &str,
+    ) -> ServiceResult<Value> {
+        Ok(json!({"id":id}))
+    }
+}
+
+#[async_trait]
+impl PublicationService for Fake {
+    async fn request_publication(
+        &self,
+        p: &Principal,
+        r: &ResourceRef,
+        v: i64,
+    ) -> ServiceResult<Value> {
+        assert_eq!(r.tenant_id, p.tenant_id);
+        Ok(json!({"project_id":r.project_id,"target_version":v,"id":"c1"}))
+    }
+    async fn request_rollback(
+        &self,
+        p: &Principal,
+        r: &ResourceRef,
+        v: i64,
+    ) -> ServiceResult<Value> {
+        self.request_publication(p, r, v).await
+    }
+    async fn open_requests(&self, _: &Principal, r: &ResourceRef) -> ServiceResult<Value> {
+        Ok(json!({"items":[{"candidate_id":"c1","project_id":r.project_id}]}))
+    }
+    async fn approve(&self, _: &Principal, id: &str) -> ServiceResult<Value> {
+        Ok(json!({"candidate_id":id,"id":"a1"}))
+    }
+    async fn activate(&self, _: &Principal, id: &str, approval: &str) -> ServiceResult<Value> {
+        if approval != "a1" {
+            return Err(ServiceError::access_denied());
+        }
+        Ok(json!({"candidate_id":id,"active":true}))
+    }
+    async fn review_candidate(&self, _: &Principal, id: &str) -> ServiceResult<Value> {
+        Ok(json!({"id":id}))
+    }
+}
+
+fn setup() -> (AppState, Arc<Fake>) {
+    let fake = Arc::new(Fake::default());
+    let mut state = AppState::new(
+        fake.clone(),
+        fake.clone(),
+        vec![ORIGIN.into()],
+        vec!["testserver".into()],
+    )
+    .unwrap();
+    state.history = Some(fake.clone());
+    state.publication = Some(fake.clone());
+    (state, fake)
+}
+
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    text: String,
+}
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.text).unwrap()
+    }
+    fn error(&self, status: u16, code: &str) {
+        assert_eq!(self.status, status);
+        assert_eq!(self.json()["error"], code);
+    }
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    identity: &str,
+    body: impl Into<Body>,
+    headers: &[(&str, &str)],
+) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    if !headers.iter().any(|(k, _)| *k == "host") {
+        request = request.header("host", "testserver");
+    }
+    if !identity.is_empty() {
+        request = request.header("authorization", format!("Bearer {identity}"));
+    }
+    for &(key, value) in headers {
+        request = request.header(key, value);
+    }
+    let response = app
+        .clone()
+        .call(request.body(body.into()).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, QUERY_BATCH_MAX_BYTES).await.unwrap();
+    Reply {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        text: String::from_utf8(bytes.to_vec()).unwrap(),
+    }
+}
+async fn get(app: &Router, path: &str, who: &str) -> Reply {
+    send(app, "GET", path, who, Body::empty(), &[]).await
+}
+async fn post(app: &Router, path: &str, who: &str, body: Value) -> Reply {
+    send(
+        app,
+        "POST",
+        path,
+        who,
+        body.to_string(),
+        &[
+            ("idempotency-key", "once"),
+            ("content-type", "application/json"),
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn health_and_readiness_are_public_and_do_not_charge() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    assert_eq!(
+        get(&app, "/readyz", "").await.json(),
+        json!({"status":"ready"})
+    );
+    fake.offline.store(true, SeqCst);
+    for (path, status, name) in [
+        ("/healthz", 200, "ok"),
+        ("/readyz", 503, "not_ready"),
+        ("/health", 503, "db_unavailable"),
+    ] {
+        let res = get(&app, path, "").await;
+        assert_eq!(res.status, status);
+        assert_eq!(res.json(), json!({"status":name}));
+    }
+    assert!(fake.quota.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn uploads_need_write_access_and_belong_to_the_uploader() {
+    const UPLOADS: &str = "/api/projects/p1/uploads?name=Sales.twb";
+    let workbook = "<?xml version='1.0'?><workbook/>";
+    let (state, _) = setup();
+    let app = build_router(state);
+    let upload = async |app: &Router, path: &str, who: &str, body: &'static str| {
+        send(app, "POST", path, who, body, &[]).await
+    };
+    upload(&app, UPLOADS, "admin", workbook)
+        .await
+        .error(503, "UPLOADS_UNAVAILABLE");
+    let (mut state, _) = setup();
+    let objects = Arc::new(MemoryObjects::default());
+    let staging = tempfile::tempdir().unwrap();
+    state.uploads = Some(Uploads {
+        objects: objects.clone(),
+        staging: staging.path().join("uploads"),
+    });
+    let app = build_router(state);
+    for (path, who, status, code) in [
+        (UPLOADS, "reader", 403, "ACCESS_DENIED"),
+        (
+            "/api/projects/p2/uploads?name=Sales.twb",
+            "admin",
+            403,
+            "ACCESS_DENIED",
+        ),
+        (
+            "/api/projects/p1/uploads",
+            "admin",
+            400,
+            "UPLOAD_NAME_INVALID",
+        ),
+        (
+            "/api/projects/p1/uploads?name=Sales.exe",
+            "admin",
+            415,
+            "UPLOAD_TYPE_UNSUPPORTED",
+        ),
+        (
+            "/api/projects/p1/uploads?name=Sales.pbix",
+            "admin",
+            400,
+            "UPLOAD_CONTENT_INVALID",
+        ),
+    ] {
+        upload(&app, path, who, workbook).await.error(status, code);
+    }
+    upload(&app, UPLOADS, "admin", "")
+        .await
+        .error(400, "UPLOAD_EMPTY");
+    assert!(objects.list("").await.unwrap().is_empty());
+    let stored = upload(&app, UPLOADS, "admin", workbook).await;
+    assert_eq!(stored.status, 201);
+    let stored = stored.json();
+    assert_eq!(stored["source_kind"], "tableau");
+    assert_eq!(stored["source_name"], "Sales.twb");
+    let key = stored["source_key"].as_str().unwrap();
+    assert!(key.starts_with("tenant-alpha/uploads/p1/"));
+    assert_eq!(objects.get(key).await.unwrap(), workbook.as_bytes());
+    assert_eq!(
+        std::fs::read_dir(staging.path().join("uploads"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let report = "/api/projects/p1/uploads?name=demo.pbix";
+    let mut submission = upload(&app, report, "runner", "PK\x03\x04").await.json();
+    submission
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| matches!(key.as_str(), "source_key" | "source_name" | "source_kind"));
+    let submitted = post(&app, SUBMIT, "runner", submission).await;
+    assert_eq!(submitted.status, 201);
+}
+
+#[tokio::test]
+async fn trusted_host_and_cors_precede_authentication() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            RUNTIME,
+            "reader",
+            "",
+            &[("host", "testserver.invalid")]
+        )
+        .await
+        .status,
+        400
+    );
+    for (origin, status) in [(ORIGIN, 200), ("https://other.test", 400)] {
+        let res = send(
+            &app,
+            "OPTIONS",
+            BATCH,
+            "",
+            "",
+            &[
+                ("origin", origin),
+                ("access-control-request-method", "POST"),
+                (
+                    "access-control-request-headers",
+                    "authorization, content-type",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(res.status, status);
+        assert_eq!(
+            res.headers.contains_key("access-control-allow-origin"),
+            status == 200
+        );
+    }
+    let res = send(
+        &app,
+        "GET",
+        RUNTIME,
+        "",
+        "",
+        &[("origin", ORIGIN), ("x-request-id", "client-id")],
+    )
+    .await;
+    res.error(401, "OIDC_TOKEN_INVALID");
+    assert_eq!(res.headers["access-control-allow-origin"], ORIGIN);
+    assert_ne!(res.headers["x-request-id"], "client-id");
+    assert_eq!(res.headers["cache-control"], "private, no-store");
+    let vary = res.headers["vary"].to_str().unwrap();
+    assert!(vary.contains("Origin") && vary.contains("Authorization"));
+    assert!(fake.quota.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn metrics_use_route_templates_and_never_echo_raw_identifiers() {
+    let (state, _) = setup();
+    let app = build_router(state);
+    for _ in 0..2 {
+        assert_eq!(
+            get(&app, "/api/versions/secret-version-42/runtime", "reader")
+                .await
+                .status,
+            200
+        );
+    }
+    assert_eq!(get(&app, "/unknown-id", "").await.status, 404);
+    let res = get(&app, "/metrics", "").await;
+    assert_eq!(res.status, 200);
+    assert!(res.text.contains(r#"dataviz_http_requests_total{method="GET",route="/api/versions/{version_id:str}/runtime",status_class="2xx"} 2"#));
+    assert!(
+        res.text
+            .contains("dataviz_http_request_latency_seconds_count")
+    );
+    assert!(res.text.contains(r#"route="unmatched""#));
+    for s in [
+        "secret-version-42",
+        "tenant-alpha",
+        "unknown-id",
+        "user-1",
+        "/metrics",
+    ] {
+        assert!(!res.text.contains(s));
+    }
+}
+
+#[tokio::test]
+async fn single_query_checks_access_before_body_and_again_before_delivery() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    for (user, status) in [
+        ("", 401),
+        ("invalid", 401),
+        ("writer", 403),
+        ("foreign", 403),
+        ("expired", 403),
+        ("reader", 413),
+    ] {
+        let res = send(
+            &app,
+            "POST",
+            SINGLE,
+            user,
+            "",
+            &[("content-length", "2097153")],
+        )
+        .await;
+        assert_eq!(res.status, status);
+    }
+    assert_eq!(*fake.quota.lock().unwrap(), vec![1; 4]);
+    assert_eq!(
+        post(&app, SINGLE, "reader", query()).await.json(),
+        dataset(0)
+    );
+    fake.deny_at.store(fake.checks.load(SeqCst) + 3, SeqCst);
+    let denied = post(&app, SINGLE, "reader", query()).await;
+    denied.error(403, "ACCESS_DENIED");
+    assert!(!denied.text.contains("rows"));
+    assert_eq!(fake.single.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn malformed_or_oversize_batches_never_reach_quota_or_store() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    for input in [
+        "{".into(),
+        "[]".into(),
+        "{}".into(),
+        json!({"queries":[]}).to_string(),
+        json!({"queries":[query()],"extra":1}).to_string(),
+        json!({"queries":vec![query();33]}).to_string(),
+    ] {
+        send(&app, "POST", BATCH, "reader", input, &[])
+            .await
+            .error(400, "INVALID_QUERY_BATCH");
+    }
+    send(
+        &app,
+        "POST",
+        BATCH,
+        "reader",
+        vec![b' '; MAX_JSON_BODY_BYTES + 1],
+        &[],
+    )
+    .await
+    .error(413, "REQUEST_BODY_TOO_LARGE");
+    post(&app, BATCH, "writer", json!({}))
+        .await
+        .error(403, "ACCESS_DENIED");
+    assert!(fake.quota.lock().unwrap().is_empty());
+    fake.exhausted.store(true, SeqCst);
+    let denied = post(&app, BATCH, "reader", json!({"queries":vec![query();3]})).await;
+    denied.error(429, "QUOTA_EXCEEDED");
+    assert!(!denied.text.contains("minute limit"));
+    assert_eq!(*fake.quota.lock().unwrap(), vec![3]);
+    assert_eq!(fake.checks.load(SeqCst), 0);
+    assert!(fake.batches.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn batch_deduplication_preserves_positions_and_charges_full_count() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let limited = json!({"from_datasource":"orders","limit":1});
+    let res=post(&app,BATCH,"reader",json!({"queries":[limited,query(),{"limit":1,"from_datasource":"orders"},{"from_datasource":["orders"]},query()]})).await;
+    assert_eq!(res.status, 200);
+    let rows = res.json();
+    let rows = &rows["results"];
+    assert_eq!(rows[0], json!({"status":200,"dataset":dataset(0)}));
+    assert_eq!(rows[1]["dataset"], dataset(1));
+    assert_eq!(rows[0], rows[2]);
+    assert_eq!(rows[1], rows[4]);
+    assert_eq!(
+        rows[3],
+        json!({"status":400,"error":"INVALID_QUERY","detail":"query.from_datasource must be a data source name"})
+    );
+    assert_eq!(*fake.batches.lock().unwrap(), vec![vec![limited, query()]]);
+    assert_eq!(*fake.quota.lock().unwrap(), vec![5]);
+    assert_eq!(fake.checks.load(SeqCst), 3);
+    assert_eq!(fake.single.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn batch_isolates_visual_errors_but_discards_results_on_version_failures() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let input = json!({"queries":[query(),{"from_datasource":"orders","limit":1}]});
+    for (code, status) in [
+        ("SEMANTIC_RLS_UNAVAILABLE", 403),
+        ("DATA_ROLE_REQUIRED", 403),
+        ("QUERY_DEADLINE_EXCEEDED", 504),
+        ("QUERY_RESULT_TOO_LARGE", 413),
+    ] {
+        *fake.outcomes.lock().unwrap() = Some(vec![
+            Ok(dataset(7)),
+            Err(ServiceError::new("private detail", status, code)),
+        ]);
+        let res = post(&app, BATCH, "reader", input.clone()).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            res.json()["results"][1],
+            json!({"status":status,"error":code})
+        );
+        assert!(!res.text.contains("private detail"));
+    }
+    for (code, status) in [
+        ("RESOURCE_NOT_FOUND", 403),
+        ("ACCESS_DENIED", 403),
+        ("RUNTIME_MATERIALIZATION_CHANGED", 412),
+    ] {
+        *fake.outcomes.lock().unwrap() = Some(vec![
+            Ok(dataset(7)),
+            Err(ServiceError::new("private detail", status, code)),
+        ]);
+        let res = post(&app, BATCH, "reader", input.clone()).await;
+        assert_eq!(res.status, status);
+        assert!(!res.text.contains("dataset"));
+        assert!(!res.text.contains("private detail"));
+    }
+    for count in [1, 3] {
+        *fake.outcomes.lock().unwrap() = Some(vec![Ok(dataset(7)); count]);
+        post(&app, BATCH, "reader", input.clone())
+            .await
+            .error(500, "RUNTIME_MATERIALIZATION_ERROR");
+    }
+}
+
+#[tokio::test]
+async fn repeated_multibyte_results_are_bounded_before_the_next_outcome() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    *fake.outcomes.lock().unwrap() = Some(vec![Ok(
+        json!({"rows":[{"value":"ñ".repeat(QUERY_BATCH_MAX_BYTES/64)}]}),
+    )]);
+    post(&app, BATCH, "reader", json!({"queries":vec![query();32]}))
+        .await
+        .error(413, "QUERY_RESULT_TOO_LARGE");
+    let expected = r#"{"name":"ñ","fraction":1e-07}"#.as_bytes();
+    let value = json!({"name":"ñ","fraction":1e-7});
+    assert_eq!(
+        JsonModelEncoder::render(&value, Some(expected.len())).unwrap(),
+        expected
+    );
+    assert_eq!(
+        JsonModelEncoder::render(&value, Some(expected.len() - 1))
+            .unwrap_err()
+            .status,
+        413
+    );
+}
+
+#[tokio::test]
+async fn image_delivery_requires_version_access_and_limits_browser_execution() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let path = format!("/api/versions/v1/images/{}", "a".repeat(64));
+    let image = get(&app, &path, "reader").await;
+    assert_eq!(image.status, 200);
+    assert!(image.text.starts_with("<svg"));
+    assert_eq!(image.headers["content-type"], "image/svg+xml");
+    assert_eq!(image.headers["x-content-type-options"], "nosniff");
+    assert!(
+        image.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    assert!(
+        image.headers["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    fake.deny_at.store(4, SeqCst);
+    get(&app, &path, "reader").await.error(403, "ACCESS_DENIED");
+    get(&app, &path.replace("/v1/", "/hidden/"), "reader")
+        .await
+        .error(403, "ACCESS_DENIED");
+    get(&app, &path.replace("/v1/", "/v2/"), "reader")
+        .await
+        .error(404, "RESOURCE_NOT_FOUND");
+    get(&app, &path, "foreign")
+        .await
+        .error(403, "ACCESS_DENIED");
+    assert_eq!(get(&app, &path, "").await.status, 401);
+}
+
+#[tokio::test]
+async fn missing_runtime_page_is_not_reported_as_denied() {
+    let (state, _) = setup();
+    let app = build_router(state);
+    get(&app, &format!("{RUNTIME}?page=missing"), "reader")
+        .await
+        .error(404, "RESOURCE_NOT_FOUND");
+    get(&app, "/api/versions/hidden/runtime?page=missing", "reader")
+        .await
+        .error(403, "ACCESS_DENIED");
+}
+
+#[tokio::test]
+async fn conditional_runtime_rechecks_delivery_even_on_a_matching_etag() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let first = get(&app, RUNTIME, "reader").await;
+    assert_eq!(
+        first.json(),
+        json!({"plan":{"visuals":[]},"results":{"visuals":{}}})
+    );
+    let weak = format!("W/{}", first.headers["etag"].to_str().unwrap());
+    let headers = [("if-none-match", weak.as_str())];
+    let unchanged = send(&app, "GET", RUNTIME, "reader", "", &headers).await;
+    assert_eq!(unchanged.status, 304);
+    assert!(unchanged.text.is_empty());
+    fake.deny_at.store(6, SeqCst);
+    let revoked = send(&app, "GET", RUNTIME, "reader", "", &headers).await;
+    revoked.error(403, "ACCESS_DENIED");
+    assert!(!revoked.headers.contains_key("etag"));
+    get(&app, &format!("{RUNTIME}?page=a&first_page=true"), "reader")
+        .await
+        .error(400, "INVALID_RUNTIME_PAGE_SELECTION");
+    get(
+        &app,
+        &format!("{RUNTIME}?materialization_token=abc"),
+        "reader",
+    )
+    .await
+    .error(400, "INVALID_RUNTIME_MATERIALIZATION_TOKEN");
+    let path = format!(
+        "{RUNTIME}?page=next&materialization_token={}",
+        "b".repeat(64)
+    );
+    assert_eq!(get(&app, &path, "reader").await.json()["page_id"], "next");
+}
+
+#[tokio::test]
+async fn runtime_results_only_requires_a_pinned_page_and_rechecks_conditional_delivery() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let token = "b".repeat(64);
+    let page = format!("{RUNTIME}?page=next&materialization_token={token}");
+    let path = format!("{page}&results_only=true");
+    let full = get(&app, &page, "reader").await;
+    assert_eq!(full.json()["plan"], json!({"visuals":[]}));
+    let full_tag = full.headers["etag"].to_str().unwrap();
+    let compact = send(
+        &app,
+        "GET",
+        &path,
+        "reader",
+        "",
+        &[("if-none-match", full_tag)],
+    )
+    .await;
+    assert_eq!(compact.status, 200);
+    assert_eq!(
+        compact.json(),
+        json!({"page_id":"next","materialization_token":token,"results":{"visuals":{}}})
+    );
+    let tag = compact.headers["etag"].to_str().unwrap();
+    assert_ne!(tag, full_tag);
+    let headers = [("if-none-match", tag)];
+    let unchanged = send(&app, "GET", &path, "reader", "", &headers).await;
+    assert_eq!(unchanged.status, 304);
+    assert!(unchanged.text.is_empty());
+    fake.deny_at.store(fake.checks.load(SeqCst) + 2, SeqCst);
+    let revoked = send(&app, "GET", &path, "reader", "", &headers).await;
+    revoked.error(403, "ACCESS_DENIED");
+    assert!(!revoked.headers.contains_key("etag"));
+    for invalid in [
+        format!("{RUNTIME}?first_page=true&results_only=true"),
+        format!("{RUNTIME}?page=next&results_only=true"),
+        format!("{page}&results_only=false"),
+        format!("{path}&results_only=true"),
+    ] {
+        get(&app, &invalid, "reader")
+            .await
+            .error(400, "INVALID_RUNTIME_PAGE_SELECTION");
+    }
+    get(&app, &path.replace(&token, "invalid"), "reader")
+        .await
+        .error(400, "INVALID_RUNTIME_MATERIALIZATION_TOKEN");
+    get(&app, &path.replace("next", "missing"), "reader")
+        .await
+        .error(404, "RESOURCE_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn scoped_history_cursor_and_access_rechecks_guard_each_page() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    for invalid in [
+        "limit=101",
+        "limit=0",
+        "limit=2&limit=3",
+        "cursor=v1.!!!!",
+        "offset=1",
+    ] {
+        get(&app, &format!("{HISTORY}?{invalid}"), "reader")
+            .await
+            .error(400, "INVALID_AUTHORING_READ");
+    }
+    assert!(fake.quota.lock().unwrap().is_empty());
+    let first = get(&app, &format!("{HISTORY}?limit=1"), "reader")
+        .await
+        .json();
+    assert_eq!(first["versions"][0]["id"], "v2");
+    assert_eq!(first["has_more"], true);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    assert!(cursor.starts_with("v1."));
+    let path = format!("{HISTORY}?limit=1&cursor={cursor}");
+    get(&app, &path, "foreign")
+        .await
+        .error(400, "INVALID_AUTHORING_READ");
+    let second = get(&app, &path, "reader").await.json();
+    assert_eq!(second["versions"][0]["id"], "v1");
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(*fake.quota.lock().unwrap(), vec![1, 1]);
+    let reader_history = HISTORY.replace("p1", "p2");
+    let published = get(&app, &format!("{reader_history}?limit=1"), "reader").await;
+    assert_eq!(published.status, 200);
+    get(&app, &format!("{reader_history}/hidden"), "reader")
+        .await
+        .error(404, "RESOURCE_NOT_FOUND");
+    fake.revoke_at
+        .store(fake.grant_reads.load(SeqCst) + 3, SeqCst);
+    let res = get(&app, &format!("{HISTORY}/v1"), "reader").await;
+    res.error(403, "ACCESS_DENIED");
+    assert!(!res.text.contains("v1"));
+}
+
+#[tokio::test]
+async fn authoring_requires_scope_and_project_permission_and_parses_operations() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let access = get(&app, "/api/projects/p1/access", "reader").await;
+    assert_eq!(access.status, 200);
+    assert_eq!(
+        access.json(),
+        json!({
+            "schema_version": "1.0",
+            "project_id": "p1",
+            "project_name": "Project",
+            "principal": {"id": "user-1", "tenant_id": "tenant-alpha", "organization_id": "tenant-alpha"},
+            "permissions": ["consume", "read"]
+        })
+    );
+    for (project, token) in [("p1", "foreign"), ("missing", "reader")] {
+        let denied = get(&app, &format!("/api/projects/{project}/access"), token).await;
+        assert_eq!(denied.status, 403);
+        assert_eq!(denied.json(), json!({"error": "ACCESS_DENIED"}));
+    }
+    let input = json!({"base_version":2,"base_checksum":"a".repeat(64),"semantic_ops":[{"kind":"remove","target":"metric","name":"amount"}]});
+    post(&app, DRAFT, "reader", input.clone())
+        .await
+        .error(403, "ACCESS_DENIED");
+    post(&app, &DRAFT.replace("p1", "p2"), "writer", input.clone())
+        .await
+        .error(403, "ACCESS_DENIED");
+    send(&app, "POST", DRAFT, "writer", "{", &[])
+        .await
+        .error(400, "INVALID_IDEMPOTENCY_KEY");
+    let mut malformed = input.clone();
+    malformed["semantic_ops"][0]["target"] = json!("unknown");
+    post(&app, DRAFT, "writer", malformed)
+        .await
+        .error(400, "INVALID_AUTHORING_REQUEST");
+    assert_eq!(post(&app, DRAFT, "writer", input).await.status, 201);
+    assert_eq!(fake.writes.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn jobs_restrict_uploads_to_the_project_and_keep_replay_and_cancel_idempotent() {
+    let (state, fake) = setup();
+    let app = build_router(state);
+    let mut input = json!({"source_name":"demo.pbix","source_kind":"power_bi"});
+    for key in [
+        "other/uploads/p1/x",
+        "tenant-alpha/uploads/p2/x",
+        "tenant-alpha/uploads/p1/../x",
+        "tenant-alpha/uploads/p1/other/x",
+    ] {
+        input["source_key"] = json!(key);
+        post(&app, SUBMIT, "runner", input.clone())
+            .await
+            .error(400, "INVALID_JOB_REQUEST");
+    }
+    assert_eq!(fake.writes.load(SeqCst), 0);
+    input["source_key"] = json!("tenant-alpha/uploads/p1/demo.pbix");
+    let created = post(&app, SUBMIT, "runner", input.clone()).await;
+    assert_eq!(created.status, 201);
+    assert_eq!(created.json()["jobs_ahead"], 2);
+    assert_eq!(post(&app, SUBMIT, "runner", input).await.status, 200);
+    let waiting = get(&app, "/api/jobs/job-1", "reader").await.json();
+    assert_eq!(
+        (&waiting["status"], &waiting["jobs_ahead"]),
+        (&json!("PENDING"), &json!(2))
+    );
+    get(&app, "/api/jobs/missing", "reader")
+        .await
+        .error(403, "ACCESS_DENIED");
+    for _ in 0..2 {
+        let res = post(&app, "/api/jobs/job-1/cancel", "runner", json!({})).await;
+        assert_eq!(res.json()["status"], "CANCELLED");
+        assert!(res.json().get("jobs_ahead").is_none());
+    }
+}

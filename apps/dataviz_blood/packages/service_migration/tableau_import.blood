@@ -1,0 +1,55 @@
+namespace dv.service_migration
+
+priv const TABLEAU_IMPORT_PROTOCOL: str = "dataviz.tableau_import.v1"
+priv const MAX_XML_BYTES: u64 = 67108864
+
+pub struct TableauPackage {
+    pub source_path: str
+    pub workbook_path: str
+    pub data_root: str
+    pub artifact_hash: str
+}
+
+pub fn open_tableau_package(source: str, workbook: str, data_root: str) -> TableauPackage needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    TableauPackage {
+        source_path: source.clone(),
+        workbook_path: workbook.clone(),
+        data_root: data_root.clone(),
+        artifact_hash: file_identity(source)?.sha256,
+    }
+}
+
+priv fn import_failure(code: str) -> dv.service_core.ServiceError { internal("Rust Tableau import failed: $code") }
+
+pub fn import_tableau_package(package: TableauPackage, workspace_root: str) -> SourceAst needs { ArtifactPaths, TableauImport, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let raw = std.sys.Fs.read(package.workbook_path) catch { error => fail io_failure(error) }
+    if raw.len() > MAX_XML_BYTES { fail import_failure("input_limit") }
+    let xml = std.bytes.to_str(without_mark(raw)) catch { _ => fail import_failure("unsupported_encoding") }
+    let source_name = file_name(package.source_path)
+    let artifact_path = sanitize_artifact_path(package.source_path, workspace_root) ?? fail import_failure("artifact_path")
+    let provenance = Provenance.new(artifact_path, package.artifact_hash, TABLEAU)
+    let request = Members.new()
+    request.push("protocol", json_text(TABLEAU_IMPORT_PROTOCOL))
+    request.push("xml", json_text(xml))
+    request.push("workbook_name", json_text(stem(source_name)))
+    request.push("source_name", json_text(source_name))
+    request.push("provenance", provenance.to_value())
+    let answer = TableauImport.import_request(request.finish().encode()) catch { error => fail import_failure(error.code) }
+    let document = SourceAst.from_value(answer) catch { error => fail internal(error.message) }
+    let same_name = document.metadata.len() == 1 && text_of(document.metadata, "source_name") == source_name
+    if document.origin_kind != TABLEAU || document.provenance != .Some(provenance) || !same_name { fail import_failure("identity_mismatch") }
+    document
+}
+
+pub fn import_tableau_with_security(package: TableauPackage, workspace_root: str) -> SafeSource
+    needs { ArchiveReader, ArtifactPaths, TableauImport, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    let extracted = package.workbook_path != package.source_path
+        && is_directory(package.data_root)
+        && posix_relative(package.workbook_path, package.data_root).is_some()
+    let files = scan_artifact(if extracted { package.data_root } else { package.workbook_path })?
+    let safe = sanitize_source_ast(import_tableau_package(package, workspace_root)?, .Connections)?
+    let report = files.with_findings_from(safe.report)
+    report.redactions += safe.report.redactions
+    SafeSource { document: safe.document.clone(), report }
+}

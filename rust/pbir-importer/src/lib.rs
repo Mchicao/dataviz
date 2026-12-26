@@ -46,7 +46,7 @@ pub fn rejection_code(error: &(dyn std::error::Error + 'static)) -> &'static str
 }
 
 pub fn fixture_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/pbi_import/synthetic_sales")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbi_import/synthetic_sales")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -504,7 +504,7 @@ fn table_node(
     provenance: &Value,
     limits: &InputLimits,
 ) -> Result<Value> {
-    let blocks = tmdl::parse(&text(path, root, limits)?);
+    let blocks = tmdl::parse(&text(path, root, limits)?)?;
     let [b] = blocks.as_slice() else {
         return Err("Table TMDL must contain exactly one top-level block".into());
     };
@@ -634,6 +634,42 @@ fn split_ref(raw: &str) -> (String, String) {
     (table.to_owned(), column)
 }
 
+fn role(b: &Block) -> Result<Value> {
+    let described = |child: &Block| {
+        matches!(
+            child.keyword.as_str(),
+            "annotation" | "extendedProperty" | "changedProperty"
+        )
+    };
+    let mut permissions = Vec::new();
+    let mut restricts_objects = false;
+    for child in &b.children {
+        match child.keyword.as_str() {
+            "tablePermission" => {
+                permissions.push(json!({"table":child.name,"filter_expression":child.expression}));
+                restricts_objects |= !child.properties.is_empty()
+                    || child.children.iter().any(|nested| !described(nested));
+            }
+            "member" => {}
+            _ => restricts_objects |= !described(child),
+        }
+    }
+    let mut attributes = json!({"model_permission":b.prop("modelPermission"),
+        "table_permissions":permissions,"requires_manual_review":true});
+    if restricts_objects {
+        attributes["object_permissions"] = json!(true);
+    }
+    node(
+        "filter",
+        "security_role",
+        &b.name,
+        &["security_role", &b.name],
+        attributes,
+        b.payload(),
+        vec![],
+    )
+}
+
 fn relationship(b: &Block) -> Result<Value> {
     let from_ref = b.prop("fromColumn");
     let to_ref = b.prop("toColumn");
@@ -707,7 +743,7 @@ fn model_children(definition: &Path, root: &Path, limits: &InputLimits) -> Resul
         return Ok(vec![]);
     }
     let include_relationships = !is_contained_file(&definition.join("relationships.tmdl"), root)?;
-    let blocks = tmdl::parse(&text(&path, root, limits)?);
+    let blocks = tmdl::parse(&text(&path, root, limits)?)?;
     let mut model = None;
     for block in &blocks {
         match block.keyword.as_str() {
@@ -734,6 +770,7 @@ fn model_children(definition: &Path, root: &Path, limits: &InputLimits) -> Resul
                 vec![],
             )?),
             "annotation" => nodes.push(annotation(&["model", &model.name], b, "1")?),
+            "role" => nodes.push(role(b)?),
             _ if culture_metadata(b) => {}
             _ => return Err(format!("Unsupported model block: {}", b.keyword).into()),
         }
@@ -746,7 +783,7 @@ fn relationships_file(definition: &Path, root: &Path, limits: &InputLimits) -> R
     if !is_contained_file(&path, root)? {
         return Ok(vec![]);
     }
-    tmdl::parse(&text(&path, root, limits)?)
+    tmdl::parse(&text(&path, root, limits)?)?
         .iter()
         .map(|b| {
             if b.keyword == "relationship" {
@@ -807,12 +844,12 @@ fn semantic_model(
             "Semantic models without a definition folder are outside the Rust import".into(),
         );
     }
-    for item in ["database.json", "model.bim", "roles"] {
+    for item in ["database.json", "model.bim"] {
         let candidate = definition.join(item);
         match fs::symlink_metadata(&candidate) {
             Ok(_) => {
                 ensure_contained(&candidate, root, false)?;
-                return Err("TOM models and security roles are outside the Rust import".into());
+                return Err("TOM models are outside the Rust import".into());
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -834,6 +871,21 @@ fn semantic_model(
         if table_file(file) {
             mapped.insert(format!("tables/{file}"));
             children.push(table_node(&path, root, sources, provenance, limits)?);
+        }
+    }
+    let role_files = definition.join("roles");
+    if is_contained_dir(&role_files, root, false)? {
+        for path in entries(&role_files, root, limits)? {
+            let file = name(&path)?;
+            if table_file(file) {
+                mapped.insert(format!("roles/{file}"));
+                for block in tmdl::parse(&text(&path, root, limits)?)? {
+                    if block.keyword != "role" {
+                        return Err(format!("Unsupported role block: {}", block.keyword).into());
+                    }
+                    children.push(role(&block)?);
+                }
+            }
         }
     }
     let lowered: HashSet<String> = mapped

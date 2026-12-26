@@ -1,0 +1,165 @@
+namespace dv.semantic_authoring
+
+priv struct Definition {
+    is_metric: bool
+    entity: str
+    name: str
+    owner: str
+    expression: std.json.Value
+}
+
+priv struct Definitions {
+    items: Vec<Definition>
+    ranks: std.BTreeMap<(bool, str, str), u64>
+}
+
+priv fn definitions(model: SemanticModel) -> Definitions {
+    let items: Vec<Definition> = []
+    let ranks = std.BTreeMap.new<(bool, str, str), u64>()
+    for entity in model.section(.Entity) {
+        let owner = text(entity, "name").to_owned()
+        for field in entries(entity, "fields", []) {
+            let .Some(expression) = present(field, "expression") else { continue }
+            let name = text(field, "name").to_owned()
+            items.push(Definition {
+                is_metric: false, entity: owner.clone(), name, owner: owner.clone(), expression: expression.to_owned(),
+            })
+        }
+    }
+    for metric in model.section(.Metric) {
+        items.push(Definition {
+            is_metric: true, entity: "", name: text(metric, "name").to_owned(), owner: text(metric, "entity").to_owned(),
+            expression: member(metric, "expression"),
+        })
+    }
+    for i in 0..items.len() { ranks.insert(definition_key(items[i]), i) }
+    Definitions { items, ranks }
+}
+
+priv fn definition_key(item: Definition) -> (bool, str, str) { (item.is_metric, item.entity.clone(), item.name.clone()) }
+
+priv fn key_repr(item: Definition) -> str {
+    "(${py_str(if item.is_metric { "metric" } else { "field" })}, ${py_str(item.entity)}, ${py_str(item.name)})"
+}
+
+priv fn changed_definitions(before: Definitions, after: Definitions) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..after.items.len() {
+        let now = after.items[i].clone()
+        if before.ranks.get_cloned(definition_key(now)) is .Some(position) {
+            let same = before.items[position].owner == now.owner
+                && values_equal(before.items[position].expression, now.expression, .Strict)
+            if same { continue }
+        }
+        out.push(i)
+    }
+    out
+}
+
+priv struct FieldNames {
+    by_name: std.BTreeMap<str, Vec<u64>>
+}
+
+priv fn field_names(table: Definitions) -> FieldNames {
+    let by_name = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..table.items.len() {
+        if table.items[i].is_metric { continue }
+        let known = by_name.remove(table.items[i].name) ?? []
+        known.push(i)
+        by_name.insert(table.items[i].name.clone(), known)
+    }
+    FieldNames { by_name }
+}
+
+priv fn collect_dependencies(
+    table: Definitions,
+    names: FieldNames,
+    owner: str,
+    node: std.json.Value,
+    mut found: std.BTreeMap<(bool, str, str), u64>,
+    mut work: Work,
+) fails { EngineError } {
+    spend(mut work, 1)?
+    let kind = text(node, "kind").to_owned()
+    if kind == "measure_ref" { depend(table, (true, "", text(node, "name").to_owned()), mut found) }
+    if kind == "field_ref" || kind == "lookup_map" || kind == "set_membership" {
+        let name = if kind == "set_membership" { text(node, "entity").to_owned() } else { text(node, "name").to_owned() }
+        let explicit = text(node, "entity").to_owned()
+        let entity = if kind == "field_ref" && explicit != "" { explicit } else { owner.clone() }
+        if entity != "" {
+            depend(table, (false, entity, name), mut found)
+        } else if names.by_name.get_view(name) is .Some(matches) {
+            spend(mut work, matches.len())?
+            for i in 0..matches.len() { depend(table, definition_key(table.items[matches[i]]), mut found) }
+        }
+    }
+    for child in entries(node, "children", []) {
+        collect_dependencies(table, names, owner, child, mut found, mut work)?
+    }
+}
+
+priv fn depend(table: Definitions, key: (bool, str, str), mut found: std.BTreeMap<(bool, str, str), u64>) {
+    if table.ranks.get_cloned(key) is .Some(position) { found.insert(key.clone(), position) }
+}
+
+priv fn check_new_expression_cycles(before: SemanticModel, after: SemanticModel, budget: Budget) fails { EngineError } {
+    let table = definitions(after)
+    let pending = changed_definitions(definitions(before), table)
+    if pending.is_empty() { return }
+    let names = field_names(table)
+    let work = new_work(budget.max_work)
+    let graph: Vec<Vec<u64>> = []
+    for _ in table.items { graph.push([]) }
+    let visited = std.Vec.filled<bool>(table.items.len(), false)
+    let discovered: Vec<u64> = []
+    while (try pending.pop()).ok() is .Some(position) {
+        if visited[position] { continue }
+        visited[position] = true
+        let found = std.BTreeMap.new<(bool, str, str), u64>()
+        collect_dependencies(table, names, table.items[position].owner, table.items[position].expression, mut found, mut work)?
+        let dependencies: Vec<u64> = []
+        found.for_each { _, target => dependencies.push(target) }
+        pending.append_copy(dependencies)
+        discovered.push(position)
+        graph[position] = dependencies
+    }
+    let .Some(cycle) = find_cycle(discovered, graph, mut work)? else { return }
+    let rendered = [key_repr(table.items[position]) for position in cycle]
+    fail EngineError.rejected("cycle", "Cyclic expression dependency: [${std.text.join(rendered, ", ")}]")
+}
+
+priv fn find_cycle(nodes: Vec<u64>, graph: Vec<Vec<u64>>, mut work: Work) -> Option<Vec<u64>> fails { EngineError } {
+    let state = std.Vec.filled<u8>(graph.len(), 0)
+    for root in nodes {
+        if state[root] != 0 { continue }
+        let path: Vec<u64> = [root]
+        let cursors: Vec<u64> = [0]
+        state[root] = 1
+        while !path.is_empty() {
+            spend(mut work, 1)?
+            let top = path.len() - 1
+            let position = path[top]
+            if cursors[top] == graph[position].len() {
+                state[position] = 2
+                path.truncate(top)
+                cursors.truncate(top)
+                continue
+            }
+            let next = graph[position][cursors[top]]
+            cursors[top] += 1
+            if state[next] == 1 {
+                let start = path.find_index({ entry => entry == next }) ?? 0
+                let cycle: Vec<u64> = []
+                for i in start..path.len() { cycle.push(path[i]) }
+                cycle.push(next)
+                return .Some(cycle)
+            }
+            if state[next] == 0 {
+                state[next] = 1
+                path.push(next)
+                cursors.push(0)
+            }
+        }
+    }
+    .None
+}

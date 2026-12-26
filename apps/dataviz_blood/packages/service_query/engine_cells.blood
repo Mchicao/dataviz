@@ -1,0 +1,96 @@
+namespace dv.service_query
+
+priv fn big_of(value: dv.wide.Wide) -> std.bigint.BigInt {
+    std.bigint.BigInt.from_i64(value.high).shl(64).add(std.bigint.BigInt.from_u64(value.low))
+}
+
+priv fn moment_of(ticks: i64, unit: i64, aware: bool) -> dv.query_runtime.Moment {
+    let (days, seconds, part) = split_ticks(ticks, unit)
+    let offset: Option<i64> = if aware { .Some(0) } else { .None }
+    dv.query_runtime.Moment { days, seconds, nanos: part * (1000000000 / unit), offset }
+}
+
+priv fn nano_cell(ticks: i64, aware: bool) -> Cell {
+    let (days, seconds, part) = split_ticks(ticks, 1000000000)
+    let fraction = if part % 1000 != 0 { ".${padded(part, 9)}" } else if part != 0 { ".${padded(part / 1000, 6)}" } else { "" }
+    let suffix = if aware { "+00:00" } else { "" }
+    .Timestamp("${day_text(std.time.civil_from_days(days))}T${clock_text(seconds)}$fraction$suffix")
+}
+
+priv const FIRST_MOMENT: i64 = -8334601228800
+priv const LAST_MOMENT: i64 = 8210266876799
+
+priv fn moment_cell(ticks: i64, unit: i64, aware: bool) -> Cell fails { dv.service_core.ServiceError } {
+    let whole = ticks / unit
+    if whole > LAST_MOMENT || whole < FIRST_MOMENT || (whole == FIRST_MOMENT && ticks % unit != 0) { fail bad_scalar() }
+    .Scalar(.DateTime(moment_of(ticks, unit, aware)))
+}
+
+priv fn stamp_cell(ticks: i64, kind: dv.duckdb.ColumnType) -> Cell fails { dv.service_core.ServiceError } {
+    match kind {
+        .TimestampNs => nano_cell(ticks, false),
+        .TimestampTzNs => nano_cell(ticks, true),
+        .TimestampS => moment_cell(ticks, 1, false)?,
+        .TimestampMs => moment_cell(ticks, 1000, false)?,
+        .TimestampTz => moment_cell(ticks, 1000000, true)?,
+        .Time => .Scalar(.Time(moment_of(ticks, 1000000, false))),
+        _ => moment_cell(ticks, 1000000, false)?,
+    }
+}
+
+priv fn cell_from(cell: dv.duckdb.Cell, kind: dv.duckdb.ColumnType) -> Cell fails { dv.service_core.ServiceError } {
+    match cell {
+        .Null => .Scalar(.Null),
+        .Bool(flag) => .Scalar(.Bool(flag)),
+        .Int(n) => .Scalar(.Int(std.bigint.BigInt.from_i64(n))),
+        .Huge(n) => .Scalar(.Int(big_of(n))),
+        .Float(f) => {
+            if !f.is_finite() { fail bad_scalar() }
+            .Scalar(.Float(f))
+        }
+        .Text(text) => .Scalar(.String(text.clone())),
+        .Date(days) => .Scalar(.Date(days.to_i64())),
+        .Decimal { value, scale } => {
+            let n = big_of(value)
+            .Scalar(.Decimal(dv.query_runtime.Decimal { sign: n.is_neg(), coeff: n.abs(), exp: -scale.to_i64() }))
+        }
+        .Timestamp(ticks) => stamp_cell(ticks, kind)?,
+    }
+}
+
+priv fn datum_from(cell: dv.duckdb.Cell, field: PhysicalField) -> Datum fails { dv.service_core.ServiceError } {
+    match cell {
+        .Null => .Null,
+        .Bool(flag) => .Bool(flag),
+        .Int(n) => if field.physical_type is .Timestamp { Datum.Stamp(n) } else { Datum.Int(n) },
+        .Float(f) => .Float(f),
+        .Text(text) => .Text(text.clone()),
+        .Date(days) => .Date(days.to_i64()),
+        .Decimal { value, .. } => {
+            let n = big_of(value)
+            if digit_count(n) > (field.precision ?? 38).to_i64() { fail broken() }
+            .Decimal(n)
+        }
+        _ => fail broken(),
+    }
+}
+
+priv fn cell_of(x: Datum, field: PhysicalField) -> Cell fails { dv.service_core.ServiceError } {
+    match x {
+        .Null => .Scalar(.Null),
+        .Bool(flag) => .Scalar(.Bool(flag)),
+        .Int(n) => .Scalar(.Int(std.bigint.BigInt.from_i64(n))),
+        .Float(f) => {
+            if !f.is_finite() { fail bad_scalar() }
+            .Scalar(.Float(f))
+        }
+        .Text(text) => .Scalar(.String(text.clone())),
+        .Date(days) => .Scalar(.Date(days)),
+        .Decimal(n) => .Scalar(.Decimal(dv.query_runtime.Decimal { sign: n.is_neg(), coeff: n.abs(), exp: -(field.scale ?? 0).to_i64() })),
+        .Stamp(ticks) => {
+            let aware = field.timezone.is_some()
+            if field.time_unit is .Some(.Ns) { return nano_cell(ticks, aware) }
+            .Scalar(.DateTime(moment_of(ticks, 1000000, aware)))
+        }
+    }
+}

@@ -1,0 +1,172 @@
+namespace dv.service_governance_publication
+
+priv const MAX_NUMBER_LEN: u64 = 4400
+
+priv struct Scan {
+    masked: Vec<u8>
+    tokens: Vec<str>
+    inexact: bool
+}
+
+priv fn is_digit_at(bytes: [u8], pos: u64) -> bool { pos < bytes.len() && bytes[pos] >= '0' && bytes[pos] <= '9' }
+
+priv fn digits_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    while is_digit_at(bytes, pos) { pos += 1 }
+    pos
+}
+
+priv fn fraction_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    if pos < bytes.len() && bytes[pos] == '.' { pos = digits_end(bytes, pos + 1) }
+    if pos < bytes.len() && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        pos = digits_end(bytes, pos)
+    }
+    pos
+}
+
+priv fn string_end(bytes: [u8], start: u64) -> u64 {
+    let pos = start + 1
+    while pos < bytes.len() && bytes[pos] != '"' { pos += if bytes[pos] == '\\' { 2 } else { 1 } }
+    pos + 1
+}
+
+priv fn scan_numbers(bytes: [u8]) -> Scan {
+    let scan = Scan { masked: bytes.to_vec(), tokens: [], inexact: false }
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        if bytes[pos] == '"' {
+            pos = string_end(bytes, pos)
+        } else if bytes[pos] == '-' || is_digit_at(bytes, pos) {
+            let start = pos
+            let first = if bytes[pos] == '-' { pos + 1 } else { pos }
+            let whole = if first < bytes.len() && bytes[first] == '0' { first + 1 } else { digits_end(bytes, first) }
+            let end = fraction_end(bytes, whole)
+            let token = std.bytes.to_str(bytes[start..end]) ?? ""
+            if end > whole { scan.inexact = true }
+            if end == whole && end - start > 18 && end - start <= MAX_NUMBER_LEN {
+                scan.inexact = true
+                for i in first + 1..end { scan.masked[i] = ' ' }
+            }
+            scan.tokens.push(if token == "-0" { "0" } else { token })
+            pos = std.num.max<u64>(end, start + 1)
+        } else {
+            pos += 1
+        }
+    }
+    scan
+}
+
+priv fn restore(value: std.json.Value, tokens: Vec<str>, mut next: u64) -> std.json.Value {
+    match value {
+        .Number { .. } => {
+            let token = tokens[next].clone()
+            next += 1
+            .Number { value: std.json.Number { text: token } }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(restore(items.get(i), tokens, mut next)) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..values.len() { out.push(restore(values.get(i), tokens, mut next)) }
+            .Object { keys: keys.clone(), values: out }
+        }
+        .Null | .Bool { .. } | .Str { .. } => value.clone(),
+    }
+}
+
+priv fn parse_exact(bytes: [u8], limits: dv.json.Limits) -> std.json.Value fails { dv.json.ParseError } {
+    let scan = scan_numbers(bytes)
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "json_non_finite_number" }
+    let value = dv.json.parse_with(scan.masked, limits, policy)?
+    if !scan.inexact { return value }
+    let next: u64 = 0
+    restore(value, scan.tokens, mut next)
+}
+
+priv fn write_canonical(value: std.json.Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: flag } => out.push_str(if flag { "true" } else { "false" }),
+        .Number { value: number } => out.push_str(dv.pycompat.number_text(number.text)),
+        .Str { value: content } => out.push_str(std.json.encode(content)),
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                write_canonical(items.get(i), mut out)
+            }
+            out.push_str("]")
+        }
+        .Object { keys, values } => {
+            let order: Vec<(str, u64)> = [(keys.get(i).clone(), i) for i in 0..keys.len()]
+            order.sort_by { a, b => a.0.cmp(b.0) }
+            out.push_str("{")
+            let first = true
+            for (key, at) in order {
+                if !first { out.push_str(",") }
+                first = false
+                out.push_str(std.json.encode(key))
+                out.push_str(":")
+                write_canonical(values.get(at), mut out)
+            }
+            out.push_str("}")
+        }
+    }
+}
+
+priv fn canonical_sha256(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_canonical(value, mut out)
+    std.text.to_hex(std.crypto.sha256(out).to_vec())
+}
+
+priv fn integer_text(value: std.json.Value) -> Option<str> {
+    match value {
+        .Bool { value: flag } => .Some(if flag { "1" } else { "0" }),
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return .Some(number.text.clone()) }
+            let parsed = std.num.parse_f64(number.text) catch { std.Malformed { .. } => return .None }
+            if !std.f64.is_finite(parsed) || std.f64.floor(parsed) != parsed { return .None }
+            if parsed == 0.0 { .Some("0") } else { .Some(std.text.fmt_f64_fixed(parsed, 0)) }
+        }
+        .Null | .Str { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn same_number(a: std.json.Value, b: std.json.Value) -> bool {
+    let left = integer_text(a)
+    let right = integer_text(b)
+    if left is .Some(x) && right is .Some(y) { return x == y }
+    if left is .Some(_) || right is .Some(_) { return false }
+    a.as_f64() == b.as_f64()
+}
+
+priv fn python_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { .. } | .Number { .. } => (b is .Bool { .. } || b is .Number { .. }) && same_number(a, b),
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !python_equal(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !python_equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}

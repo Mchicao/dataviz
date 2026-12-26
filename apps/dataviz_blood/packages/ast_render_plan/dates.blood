@@ -1,0 +1,112 @@
+namespace dv.ast_render_plan
+
+priv const MAX_ORDINAL: i64 = 3652059
+
+@derive(Copy)
+priv struct Date {
+    year: i64
+    month: i64
+    day: i64
+}
+
+priv fn days_before_year(year: i64) -> i64 {
+    let previous = year - 1
+    previous * 365 + previous / 4 - previous / 100 + previous / 400
+}
+
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn days_before_month(year: i64, month: i64) -> i64 {
+    let before: Vec<i64> = [0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
+    before[month.to_u64()] + (if month > 2 && is_leap(year) { 1 } else { 0 })
+}
+
+priv fn to_ordinal(year: i64, month: i64, day: i64) -> i64 fails { Fail } {
+    if year < 1 || year > 9999 { fail refused("date year range") }
+    days_before_year(year) + days_before_month(year, month) + day
+}
+
+priv fn from_ordinal(ordinal: i64) -> Date fails { Fail } {
+    if ordinal < 1 || ordinal > MAX_ORDINAL { fail refused("date ordinal range") }
+    let year: i64 = (ordinal - 1) / 366 + 1
+    while days_before_year(year + 1) < ordinal { year += 1 }
+    let month: i64 = 12
+    while days_before_year(year) + days_before_month(year, month) >= ordinal { month -= 1 }
+    Date { year, month, day: ordinal - days_before_year(year) - days_before_month(year, month) }
+}
+
+priv fn shift_month(ordinal: i64, months: i64) -> i64 fails { Fail } {
+    let date = from_ordinal(ordinal)?
+    let index = date.year * 12 + date.month - 1 + months
+    if index < 12 { fail refused("date year range") }
+    to_ordinal(index / 12, index % 12 + 1, 1)?
+}
+
+priv fn shift_period(ordinal: i64, period: str, count: i64) -> i64 fails { Fail } {
+    let shifted = match period {
+        "day" => ordinal + count,
+        "week" => ordinal + count * 7,
+        "month" => return shift_month(ordinal, count)?,
+        "quarter" => return shift_month(ordinal, count * 3)?,
+        _ => return to_ordinal(from_ordinal(ordinal)?.year + count, 1, 1)?,
+    }
+    let _ = from_ordinal(shifted)?
+    shifted
+}
+
+priv fn padded(value: i64, width: u64) -> str {
+    let digits = "$value"
+    let out = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn iso(ordinal: i64) -> str fails { Fail } {
+    let date = from_ordinal(ordinal)?
+    "${padded(date.year, 4)}-${padded(date.month, 2)}-${padded(date.day, 2)}"
+}
+
+priv fn period_start(today: i64, period: str) -> Option<i64> fails { Fail } {
+    let date = from_ordinal(today)?
+    match period {
+        "day" => .Some(today),
+        "week" => .Some(today - (today + 6) % 7),
+        "month" => .Some(to_ordinal(date.year, date.month, 1)?),
+        "quarter" => .Some(to_ordinal(date.year, (date.month - 1) / 3 * 3 + 1, 1)?),
+        "year" => .Some(to_ordinal(date.year, 1, 1)?),
+        _ => .None,
+    }
+}
+
+priv fn relative_offset(value: Whole) -> i64 fails { Fail } {
+    let .Small(count) = value else { fail refused("relative date period overflow") }
+    if count > FAR_AWAY || count < -FAR_AWAY { fail refused("relative date period overflow") }
+    count
+}
+
+priv fn offset_or_zero(spec: Py, key: str) -> Whole fails { Fail } {
+    let .Some(found) = find(spec, key) else { return .Small(0) }
+    if truthy(found) { whole_of(found)? } else { .Small(0) }
+}
+
+priv struct Bounds {
+    low: str
+    end: str
+}
+
+priv fn relative_bounds(today: i64, attrs: Py) -> Option<Bounds> fails { Fail } {
+    let .Some(spec) = find(attrs, "relative_date") else { return .None }
+    if !is_map(spec) { return .None }
+    let period = lower(text_or(spec, "period")?)
+    let .Some(start) = period_start(today, period)? else { return .None }
+    let first = offset_or_zero(spec, "first_period")?
+    if first is .NotNumber { return .None }
+    let last = offset_or_zero(spec, "last_period")?
+    if last is .NotNumber { return .None }
+    let from = relative_offset(first)?
+    let to = relative_offset(last)?
+    let low = shift_period(start, period, if from > to { to } else { from })?
+    let end = shift_period(start, period, (if from > to { from } else { to }) + 1)?
+    .Some(Bounds { low: iso(low)?, end: iso(end)? })
+}

@@ -50,7 +50,7 @@ describe('Redimensionado de visuales en el canvas', () => {
     fireEvent.pointerUp(window, { altKey: true, clientX: 90, clientY: 60 });
     expect(loadDraft(window.localStorage, 'resize-page-switch')!.versions.at(-1)!.presentation_ir.pages).toHaveLength(2);
     expect(headGeometry('resize-page-switch')).toEqual({ height: 240, width: 752, x: 24, y: 24 });
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('cancela al perder foco y permite redimensionar de nuevo', () => {
@@ -62,7 +62,7 @@ describe('Redimensionado de visuales en el canvas', () => {
     drag('se', [{ x: 30, y: 20 }]);
     fireEvent.pointerUp(window, { altKey: true, clientX: 30, clientY: 20 });
     expect(headGeometry('resize-blur')).toEqual({ height: 260, width: 782, x: 24, y: 24 });
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('la esquina seleccionada arrastra el tamaño y crea una versión con la geometría nueva', () => {
@@ -74,7 +74,7 @@ describe('Redimensionado de visuales en el canvas', () => {
     const geometry = headGeometry('resize-draft');
     expect(geometry).toEqual({ height: 240 + 28, width: 752 + 42, x: 24, y: 24 });
     expect(frame.style.width).not.toBe(widthBefore);
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('el borde izquierdo ancla el lado derecho y reduce desde la izquierda', () => {
@@ -112,7 +112,7 @@ describe('Redimensionado de visuales en el canvas', () => {
 
     expect(headGeometry('resize-escape')).toEqual({ height: 240, width: 752, x: 24, y: 24 });
     expect(frame.style.width).toBe(widthBefore);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('sin permiso de autoría no renderiza handles', () => {

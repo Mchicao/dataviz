@@ -1,0 +1,55 @@
+namespace dv.dataviz_mcp_check
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value { dv.dataviz_mcp.member(value, key) }
+
+priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> { dv.dataviz_mcp.items_of(member(value, key)) }
+
+priv fn example(properties: std.json.Value, key: str) -> std.json.Value {
+    let description = dv.dataviz_mcp.text_member(member(properties, key), "description") ?? ""
+    let parts = dv.dataviz_mcp.cut_first(description, "Example: ") ?? ("", "")
+    dv.dataviz_mcp.literal(parts.1)
+}
+
+test "documented examples are accepted by the authoring parsers" {
+    let properties = dv.dataviz_mcp.operation_properties(dv.dataviz_mcp.literal("{}"))
+    assert (try dv.semantic_authoring.Operation.parse(example(properties, "semantic_ops"))).is_ok()
+    let filter = dv.semantic_authoring.InteractionOperation.parse(example(properties, "interaction_ops"))?
+    let empty = dv.dataviz_mcp.literal(r#"{"doc_id":"d","pages":[],"global_filters":[]}"#)
+    let interaction = dv.semantic_authoring.materialize_interactions(empty, [filter.clone()], dv.semantic_authoring.DEFAULT_BUDGET)?
+    assert member(items(interaction, "global_filters")[0], "operator") == dv.dataviz_mcp.text("in")
+    let sorted = example(properties, "presentation_ops")
+    assert (try dv.semantic_authoring.PresentationOperation.parse(sorted)).is_ok()
+    let bindings = items(member(sorted, "payload"), "bindings")
+    let sorts = dv.dataviz_mcp.keys_of(member(member(member(sorted, "payload"), "properties"), "sort_by_columns"))
+    assert !sorts.is_empty()
+    for id in sorts {
+        let found = false
+        for binding in bindings {
+            if member(binding, "binding_id") == dv.dataviz_mcp.text(id) && member(binding, "sort_order") == dv.dataviz_mcp.text("asc") { found = true }
+        }
+        assert found
+    }
+}
+
+test "the documented query is typed and its expressions parse" {
+    let query = dv.dataviz_mcp.literal(dv.dataviz_mcp.QUERY_EXAMPLE)
+    assert dv.dataviz_mcp.is_typed_query(query)
+    for clause in ["select", "filters", "sort_by"] {
+        let entries = items(query, clause)
+        assert !entries.is_empty()
+        for entry in entries { assert (try dv.semantic_authoring.parse_expression(member(entry, "expression"))).is_ok() }
+    }
+}
+
+test "every visual example is an accepted presentation operation" {
+    let catalog = dv.custom_visual.search_visual_capabilities(.None, .None, .None, 50)?
+    let shown: u64 = 0
+    for entry in items(catalog, "items") {
+        let detail = dv.custom_visual.search_visual_capabilities(.None, .None, dv.dataviz_mcp.text_member(entry, "intent"), 1)?
+        let operation = member(detail, "example_operation")
+        if operation.is_null() { continue }
+        assert (try dv.semantic_authoring.PresentationOperation.parse(operation)).is_ok()
+        shown += 1
+    }
+    assert shown > 10
+}

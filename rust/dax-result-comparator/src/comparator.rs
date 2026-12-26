@@ -79,7 +79,7 @@ impl Arith {
             (Self::Float(l), Self::Float(r)) => l <= r,
             (Self::Int(l), Self::Float(r)) => {
                 if !r.is_finite() {
-                    r.is_sign_positive()
+                    r == f64::INFINITY
                 } else if r < 0.0 {
                     false
                 } else if r >= (1u128 << 126) as f64 {
@@ -90,7 +90,7 @@ impl Arith {
             }
             (Self::Float(l), Self::Int(r)) => {
                 if !l.is_finite() {
-                    l.is_sign_negative()
+                    l == f64::NEG_INFINITY
                 } else if r < 0 || l >= (1u128 << 126) as f64 {
                     false
                 } else {

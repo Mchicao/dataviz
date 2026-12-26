@@ -1,0 +1,242 @@
+namespace dv.twbx_extractor
+
+priv const MAX_ARCHIVE_BYTES: i64 = 1073741824
+priv const MAX_MEMBERS: i64 = 10000
+priv const TOTAL_BASE: u64 = 1000000000000000000
+
+pub struct OracleFail {
+    pub class: str
+    pub message: str
+}
+
+priv fn value_error(move message: str) -> OracleFail { OracleFail { class: "ValueError", message } }
+
+priv struct Entry {
+    filename: str
+    external_attr: u64
+    file_size: u64
+    compress_size: u64
+    is_dir: bool
+}
+
+priv struct Member {
+    relative_path: str
+    is_dir: bool
+    file_size: u64
+    compress_size: u64
+}
+
+priv struct Archive {
+    members: Vec<Member>
+    workbook: u64
+}
+
+priv struct Limits {
+    is_windows: bool
+    archive_size: u64
+    max_archive_bytes: i64
+    max_members: i64
+    max_twb_bytes: i64
+    max_file_bytes: i64
+    max_total_bytes: i64
+    max_ratio: f64
+    max_ratio_text: str
+}
+
+@derive(Copy)
+priv struct Total {
+    high: u64
+    low: u64
+}
+
+priv fn total_of(value: u64) -> Total { Total { high: value / TOTAL_BASE, low: value % TOTAL_BASE } }
+
+priv fn plus(total: Total, value: u64) -> Total {
+    let low = total.low + value % TOTAL_BASE
+    Total { high: total.high + value / TOTAL_BASE + low / TOTAL_BASE, low: low % TOTAL_BASE }
+}
+
+priv fn total_text(total: Total) -> str {
+    if total.high == 0 { return "${total.low}" }
+    let out = "${total.high}"
+    let low = "${total.low}"
+    for _ in low.len()..18 { out.push("0") }
+    out.push(low)
+    out
+}
+
+priv fn total_u64(total: Total) -> u64 {
+    if total.high > 18 || (total.high == 18 && total.low > 446744073709551615) { return std.u64.MAX }
+    total.high * TOTAL_BASE + total.low
+}
+
+priv fn exceeds(total: Total, limit: i64) -> bool {
+    if limit < 0 { return true }
+    total.high > 9 || total_u64(total) > limit.to_u64()
+}
+
+priv fn total_f64(total: Total) -> f64 {
+    if total.high <= 18 && total_u64(total) != std.u64.MAX { return total_u64(total).to_f64() }
+    std.num.parse_f64(total_text(total)) ?? std.f64.INFINITY
+}
+
+priv fn check_archive(count: u64, archive_size: u64, max_archive_bytes: i64, max_members: i64) fails { OracleFail } {
+    if exceeds(total_of(archive_size), max_archive_bytes) {
+        fail value_error("Límite de tamaño del archivo TWBX superado. Límite: $max_archive_bytes bytes, Requerido: $archive_size bytes.")
+    }
+    if exceeds(total_of(count), max_members) {
+        fail value_error("Límite de miembros del archivo TWBX superado. Límite: $max_members, Requerido: $count.")
+    }
+}
+
+priv fn check_ratio(size: Total, basis: Total, limits: Limits) fails { OracleFail } {
+    if size.high == 0 && size.low == 0 { return }
+    let shown = "inf"
+    if (basis.high != 0 || basis.low != 0) && !(limits.max_ratio < 0.0) {
+        let ratio = total_f64(size) / total_f64(basis)
+        if !(ratio > limits.max_ratio) { return }
+        shown = std.text.fmt_f64_fixed_ties_even(ratio, 2)
+    }
+    fail value_error("Ratio de expansión anormal detectado (posible Zip Bomb). Ratio: $shown, Límite: ${limits.max_ratio_text}")
+}
+
+priv fn check_file(size: u64, limit: i64) fails { OracleFail } {
+    if exceeds(total_of(size), limit) {
+        fail value_error("Límite de tamaño descomprimido por archivo superado. Límite: $limit bytes, Requerido: $size bytes.")
+    }
+}
+
+priv fn check_total(size: Total, limit: i64) fails { OracleFail } {
+    if exceeds(size, limit) {
+        fail value_error("Límite de tamaño descomprimido superado. Límite: $limit bytes, Requerido: ${total_text(size)} bytes.")
+    }
+}
+
+priv fn read_archive(entries: Vec<Entry>, is_windows: bool) -> Archive fails { OracleFail } {
+    let seen = std.BTreeMap.new<str, ()>()
+    let members: Vec<Member> = []
+    let workbook: Option<u64> = .None
+    for entry in entries {
+        let name = entry.filename.clone()
+        if is_symlink(entry.external_attr) || has_unsafe_part(name) {
+            fail value_error("Ruta de extracción insegura dentro del TWBX: $name")
+        }
+        let parts = relative_parts(name)?
+        let is_dir = entry.is_dir || name.ends_with("/") || name.ends_with("\\")
+        if !is_dir && parts.is_empty() { fail value_error("Ruta de extracción insegura dentro del TWBX: $name") }
+        let path = std.text.join(parts, "/")
+        if !is_dir {
+            let key = if is_windows { dv.pycompat.lower(path) } else { path.clone() }
+            if seen.contains(key) { fail value_error("Ruta de extracción duplicada dentro del TWBX: $name") }
+            seen.insert(move key, ())
+            if dv.pycompat.lower(name).ends_with(".twb") { workbook = .Some(members.len()) }
+        }
+        members.push(Member { relative_path: move path, is_dir, file_size: entry.file_size, compress_size: entry.compress_size })
+    }
+    let .Some(found) = workbook else {
+        fail OracleFail {
+            class: "FileNotFoundError",
+            message: "No se encontró ningún archivo .twb principal en el paquete .twbx",
+        }
+    }
+    Archive { members, workbook: found }
+}
+
+priv fn planned(index: u64, member: Member) -> std.json.Value {
+    let out = std.json.object()
+    out.push("index", std.json.Value.from_u64(index))
+    out.push("relative_path", .Str { value: member.relative_path.clone() })
+    out.push("is_dir", .Bool { value: member.is_dir })
+    out.finish()
+}
+
+priv fn plan_answer(workbook: str, size: Total, compressed: Total, move plan: buf<std.json.Value>) -> std.json.Value {
+    let out = answer("ok")
+    out.push("twb_relative_path", .Str { value: workbook.clone() })
+    out.push("total_uncompressed_size", std.json.Value.from_u64(total_u64(size)))
+    out.push("total_compressed_size", std.json.Value.from_u64(total_u64(compressed)))
+    out.push("plan", .List { items: plan })
+    out.finish()
+}
+
+priv fn basis_of(compressed: Total, archive_size: u64) -> Total {
+    if compressed.high == 0 && compressed.low == 0 { total_of(archive_size) } else { compressed }
+}
+
+priv fn plan_extract(entries: Vec<Entry>, limits: Limits) -> std.json.Value fails { OracleFail } {
+    check_archive(entries.len(), limits.archive_size, MAX_ARCHIVE_BYTES, MAX_MEMBERS)?
+    let size = total_of(0)
+    let compressed = total_of(0)
+    for entry in entries {
+        size = plus(size, entry.file_size)
+        compressed = plus(compressed, entry.compress_size)
+    }
+    check_total(size, limits.max_total_bytes)?
+    check_ratio(size, if limits.archive_size > 0 { total_of(limits.archive_size) } else { compressed }, limits)?
+    let archive = read_archive(entries, limits.is_windows)?
+    let plan = std.buf.new<std.json.Value>()
+    for i in 0..archive.members.len() { plan.push(planned(i, archive.members[i])) }
+    plan_answer(archive.members[archive.workbook].relative_path, size, compressed, move plan)
+}
+
+priv fn plan_selective_twb(entries: Vec<Entry>, limits: Limits) -> std.json.Value fails { OracleFail } {
+    check_archive(entries.len(), limits.archive_size, limits.max_archive_bytes, limits.max_members)?
+    let archive = read_archive(entries, limits.is_windows)?
+    let twb = archive.members[archive.workbook].clone()
+    check_file(twb.file_size, std.num.min(limits.max_twb_bytes, limits.max_file_bytes))?
+    check_total(total_of(twb.file_size), limits.max_total_bytes)?
+    check_ratio(total_of(twb.file_size), basis_of(total_of(twb.compress_size), limits.archive_size), limits)?
+    let out = answer("ok")
+    out.push("twb_index", std.json.Value.from_u64(archive.workbook))
+    out.push("twb_relative_path", .Str { value: twb.relative_path.clone() })
+    out.push("twb_file_size", std.json.Value.from_u64(twb.file_size))
+    out.push("twb_compress_size", std.json.Value.from_u64(twb.compress_size))
+    out.finish()
+}
+
+priv fn select_members(archive: Archive, references: Vec<str>) -> std.BTreeMap<u64, ()> {
+    let exact = std.BTreeMap.new<str, u64>()
+    let folded = std.BTreeMap.new<str, Option<u64>>()
+    for i in 0..archive.members.len() {
+        if archive.members[i].is_dir { continue }
+        let path = archive.members[i].relative_path.clone()
+        let lowered = dv.pycompat.lower(path)
+        folded.insert(lowered.clone(), if folded.contains(lowered) { Option<u64>.None } else { Option<u64>.Some(i) })
+        exact.insert(move path, i)
+    }
+    let out = std.BTreeMap.new<u64, ()>()
+    for reference in references {
+        if has_unsafe_part(reference) { continue }
+        let parts = relative_parts(reference) catch { OracleFail { .. } => Vec.new<str>() }
+        if parts.is_empty() { continue }
+        let path = std.text.join(parts, "/")
+        let found = exact.get_cloned(path)
+        if found.is_none() { found = folded.get_cloned(dv.pycompat.lower(path)) ?? .None }
+        if found is .Some(index) && index != archive.workbook { out.insert(index, ()) }
+    }
+    out
+}
+
+priv fn plan_selective_members(entries: Vec<Entry>, references: Vec<str>, limits: Limits) -> std.json.Value fails { OracleFail } {
+    check_archive(entries.len(), limits.archive_size, limits.max_archive_bytes, limits.max_members)?
+    let archive = read_archive(entries, limits.is_windows)?
+    let twb = archive.members[archive.workbook].clone()
+    let selected = select_members(archive, references)
+    check_file(twb.file_size, limits.max_file_bytes)?
+    check_ratio(total_of(twb.file_size), basis_of(total_of(twb.compress_size), limits.archive_size), limits)?
+    let size = total_of(twb.file_size)
+    let compressed = total_of(twb.compress_size)
+    let plan = std.buf.new<std.json.Value>()
+    for i in 0..archive.members.len() {
+        if !selected.contains(i) { continue }
+        let member = archive.members[i].clone()
+        check_file(member.file_size, limits.max_file_bytes)?
+        check_ratio(total_of(member.file_size), basis_of(total_of(member.compress_size), limits.archive_size), limits)?
+        size = plus(size, member.file_size)
+        compressed = plus(compressed, member.compress_size)
+        plan.push(planned(i, member))
+    }
+    check_total(size, limits.max_total_bytes)?
+    check_ratio(size, basis_of(compressed, limits.archive_size), limits)?
+    plan_answer(twb.relative_path, size, compressed, move plan)
+}

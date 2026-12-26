@@ -1,0 +1,157 @@
+namespace dv.dax_pending_corpus
+
+priv const PROTOCOL: str = "dataviz.dax_pending_corpus.v1"
+priv const STATUS: str = "blocked_pending_operator"
+priv const CAUSE: str = "requiere Power BI Desktop (operador Luna)"
+priv const NOTE: str = "Consultas generadas pero NO ejecutadas; la ejecución DAX contra Power BI Desktop normal corresponde al operador UI (Luna)."
+priv const ERROR_PREFIX: str = "error generando: "
+
+priv struct CaseInput {
+    id: str
+    sha: std.json.Value
+    error: std.json.Value
+    mapping: std.BTreeMap<(str, str), str>
+    files: Vec<str>
+    visuals: Vec<dv.dax_query_generator.Visual>
+    measures: std.BTreeMap<str, ()>
+}
+
+priv fn sha256(raw: std.json.Value) -> std.json.Value fails { dv.dax_oracle.Rejected } {
+    if raw.is_null() { return .Null }
+    let .Str(hex) = raw else { fail dv.dax_oracle.reject("invalid_payload_sha256") }
+    if hex.len() != 64 { fail dv.dax_oracle.reject("invalid_payload_sha256") }
+    for c in hex.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { fail dv.dax_oracle.reject("invalid_payload_sha256") }
+    }
+    raw.clone()
+}
+
+priv fn tmdl_files(raw: std.json.Value, mut work: dv.dax_oracle.Work) -> Vec<str> fails { dv.dax_oracle.Rejected } {
+    if !raw.is_array() { fail dv.dax_oracle.reject("invalid_tmdl_files") }
+    if raw.len() > 65536 { fail dv.dax_oracle.reject("collection_budget") }
+    let files: Vec<str> = []
+    for i in 0..raw.len() {
+        work.tick()?
+        let .Str(s) = dv.dax_oracle.item(raw, i)? else { fail dv.dax_oracle.reject("invalid_tmdl_files") }
+        files.push(s.clone())
+    }
+    files
+}
+
+priv fn parse_case(v: std.json.Value, mut work: dv.dax_oracle.Work) -> CaseInput fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    if !v.is_object() || v.len() != 8 { fail dv.dax_oracle.reject("invalid_case") }
+    let id = dv.dax_oracle.expect_str(v, "case_id")?
+    let state = dv.dax_oracle.expect_str(v, "state")?
+    let sha = sha256(dv.dax_oracle.field(v, "payload_sha256", "invalid_case")?)?
+    let error = dv.dax_oracle.field(v, "error", "invalid_case")?.to_owned()
+    let raw = dv.dax_oracle.array(v, "visuals", "invalid_case")?
+    let metrics = dv.dax_oracle.array(v, "metrics", "invalid_case")?
+    let mapping = dv.dax_query_generator.surrogates(dv.dax_oracle.field(v, "case_surrogates", "invalid_case")?, mut work)?
+    let files = tmdl_files(dv.dax_oracle.field(v, "tmdl_files", "invalid_case")?, mut work)?
+    let measures = std.BTreeMap.new<str, ()>()
+    let visuals: Vec<dv.dax_query_generator.Visual> = []
+    let populated = raw.len() != 0 || metrics.len() != 0
+    match state {
+        "missing" => {
+            if !error.is_null() || populated { fail dv.dax_oracle.reject("invalid_missing_case") }
+            error = std.json.Value.Str("falta payload.json o query_context.json")
+        }
+        "error" => {
+            let .Str(s) = error else { fail dv.dax_oracle.reject("invalid_error_case") }
+            if populated || !s.starts_with(ERROR_PREFIX) || s.len() <= ERROR_PREFIX.len() { fail dv.dax_oracle.reject("invalid_error_case") }
+        }
+        "ready" => {
+            if !error.is_null() { fail dv.dax_oracle.reject("invalid_ready_case") }
+            for i in 0..metrics.len() {
+                work.tick()?
+                let .Str(name) = dv.dax_oracle.item(metrics, i)? else { fail dv.dax_oracle.reject("invalid_metrics") }
+                measures.insert(name.clone(), ())
+            }
+            for i in 0..raw.len() { visuals.push(dv.dax_query_generator.visual(dv.dax_oracle.item(raw, i)?, mut work)?) }
+        }
+        _ => fail dv.dax_oracle.reject("invalid_case_state"),
+    }
+    CaseInput { id, sha, error, mapping, files, visuals, measures }
+}
+
+priv fn pending(input: CaseInput, with_id: bool, mut work: dv.dax_oracle.Work) -> std.json.Value fails { dv.dax_oracle.Rejected } {
+    work.tick()?
+    let mappings = discover(input.files, mut work)?
+    for pair in input.mapping.entries_cloned() { add_mapping(mut mappings, pair.0, pair.1)? }
+    let queries = if input.error.is_null() {
+        dv.dax_query_generator.generate(input.visuals, input.measures, mappings, mut work)?
+    } else { std.json.Value.List(std.buf.new<std.json.Value>()) }
+    let out = std.json.object()
+    if with_id { out.push("case_id", .Str(input.id.clone())) }
+    out.push("status", .Str(STATUS.clone()))
+    out.push("cause", .Str(CAUSE.clone()))
+    out.push("query_count", std.json.Value.from_u64(queries.len()))
+    out.push("queries", queries)
+    out.push("payload_sha256", input.sha)
+    out.push("error", input.error)
+    out.finish()
+}
+
+priv fn report(root: std.json.Value, mut work: dv.dax_oracle.Work) -> std.json.Value fails { dv.dax_oracle.Rejected } {
+    let generated = dv.dax_oracle.expect_str(root, "generated_at")?
+    if (generated.find("T") ?? 0) != 10 { fail dv.dax_oracle.reject("invalid_generated_at") }
+    let time: view str = generated[11..]
+    if !time.contains("+") && !time.contains("-") && !time.ends_with("Z") { fail dv.dax_oracle.reject("invalid_generated_at") }
+    let raw = dv.dax_oracle.array(root, "cases", "invalid_cases")?
+    let cases = std.BTreeMap.new<str, CaseInput>()
+    for i in 0..raw.len() {
+        let parsed = parse_case(dv.dax_oracle.item(raw, i)?, mut work)?
+        if cases.contains(parsed.id) { fail dv.dax_oracle.reject("duplicate_case_id") }
+        let id = parsed.id.clone()
+        cases.insert(move id, move parsed)
+    }
+    let demos = std.json.object()
+    while cases.pop_first() is .Some(pair) {
+        demos.push(pair.0, pending(pair.1, false, mut work)?)
+    }
+    let out = std.json.object()
+    out.push("schema_version", .Str("1.0.0"))
+    out.push("generated_at", .Str(generated))
+    out.push("operator_status", .Str(STATUS.clone()))
+    out.push("cause", .Str(CAUSE.clone()))
+    out.push("note", .Str(NOTE.clone()))
+    out.push("demos", demos.finish())
+    out.finish()
+}
+
+priv fn execute(input: [u8]) -> (str, std.json.Value) fails { dv.dax_oracle.Rejected } {
+    let work = dv.dax_oracle.budget(12000000)
+    let root = dv.dax_oracle.parse(input, 25165824)?
+    if (dv.dax_oracle.expect_str(root, "protocol") ?? "") != PROTOCOL { fail dv.dax_oracle.reject("protocol_mismatch") }
+    let op = dv.dax_oracle.expect_str(root, "op") catch { dv.dax_oracle.Rejected { .. } => fail dv.dax_oracle.reject("invalid_op") }
+    match op {
+        "pending_for_case" => {
+            if root.len() != 3 { fail dv.dax_oracle.reject("invalid_request_shape") }
+            let item = parse_case(dv.dax_oracle.field(root, "case", "invalid_request_shape")?, mut work)?
+            ("result", pending(item, true, mut work)?)
+        }
+        "build_pending_dax_report" => {
+            if root.len() != 4 { fail dv.dax_oracle.reject("invalid_request_shape") }
+            ("report", report(root, mut work)?)
+        }
+        _ => fail dv.dax_oracle.reject("unsupported_op"),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.json.object()
+    out.push("protocol", .Str(PROTOCOL.clone()))
+    let result = try execute(input)
+    match result {
+        .Ok(pair) => {
+            out.push("status", .Str("ok"))
+            out.push(pair.0, pair.1)
+        }
+        .Err(e) => {
+            out.push("status", .Str("rejected"))
+            out.push("reason", .Str(e.reason.clone()))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), 16777216)
+}

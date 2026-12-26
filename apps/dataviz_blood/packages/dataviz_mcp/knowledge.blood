@@ -1,0 +1,83 @@
+namespace dv.dataviz_mcp
+
+priv fn project_envelope(envelope: std.json.Value, project: str) -> std.json.Value {
+    if !envelope.is_object() { return envelope.clone() }
+    let out = Record.from_value(envelope)
+    let _ = out.swap_remove("tenant_id")
+    out.put("project_id", text(project))
+    out.finish()
+}
+
+pub fn knowledge_list_assets(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let kind = opt_nullable_str(args, "asset_kind")?
+    let limit = opt_int(args, "limit", 10)?
+    let offset = opt_int(args, "offset", 0)?
+    if offset < 0 { fail invalid_argument("offset must be non-negative.") }
+    let bounded = std.num.min<i64>(std.num.max<i64>(limit, 1), 100)
+    let query: Vec<(str, str)> = [("limit", "$bounded"), ("offset", "$offset")]
+    if kind is .Some(name) { query.push(("asset_kind", name)) }
+    project_envelope(get_query(token, ["api", "projects", project.clone(), "knowledge", "assets"], query)?, project)
+}
+
+priv fn knowledge_record(token: str, args: std.json.Value, key: str, section: str) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let id = req_id(args, key)?
+    project_envelope(get_json(token, ["api", "projects", project.clone(), "knowledge", section.clone(), id])?, project)
+}
+
+pub fn knowledge_get_asset(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    knowledge_record(token, args, "asset_id", "assets")?
+}
+
+pub fn knowledge_get_metric(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    knowledge_record(token, args, "metric_id", "metrics")?
+}
+
+pub fn knowledge_search(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let search = req_nonempty_trimmed(args, "search")?
+    if std.text.char_count(search) > 500 { fail invalid_argument("search must contain 1 to 500 characters.") }
+    let limit = opt_int(args, "limit", 5)?
+    if limit < 1 || limit > 100 { fail invalid_argument("limit must be between 1 and 100.") }
+    let top_k = opt_nullable_int(args, "top_k")?
+    if top_k is .Some(count) && (count < 1 || count > 25) { fail invalid_argument("top_k must be between 1 and 25.") }
+    let sources = opt_nullable_str_list(args, "source_ids", 20, 200)?
+    let kinds = opt_nullable_str_list(args, "kinds", 10, 64)?
+    let include_context = opt_bool(args, "include_context", false)?
+    let query: Vec<(str, str)> = [("q", search), ("limit", "$limit")]
+    if top_k is .Some(count) { query.push(("top_k", "$count")) }
+    for id in sources { query.push(("source_ids", id.clone())) }
+    for kind in kinds { query.push(("kinds", kind.clone())) }
+    if include_context { query.push(("include_context", "true")) }
+    let call = backend_call("GET", token, ["api", "projects", project, "knowledge", "search"])
+    call.query = query
+    let payload = filter_unsafe_knowledge_items(fetch_unchecked(call)?, token)
+    assert_output_safe(payload, token)?
+    trim_knowledge_search_budget(payload)
+}
+
+pub fn knowledge_get_document(token: str, args: std.json.Value) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let project = req_id(args, "project_id")?
+    let source = req_id(args, "source_id")?
+    if std.text.char_count(source) > 200 { fail invalid_argument("source_id must contain 1 to 200 characters.") }
+    let document = req_id(args, "document_id")?
+    let chunk = trimmed_filter(args, "chunk_id", "chunk_id must contain 1 to 512 characters.")?
+    let neighbors = opt_int(args, "neighbor_chunks", 1)?
+    if neighbors < 0 || neighbors > 2 { fail invalid_argument("neighbor_chunks must be between 0 and 2.") }
+    let start = opt_int(args, "char_start", 0)?
+    if start < 0 { fail invalid_argument("char_start must be a non-negative integer.") }
+    let count = opt_int(args, "max_chars", 8000)?
+    if count < 200 || count > 16000 { fail invalid_argument("max_chars must be between 200 and 16000.") }
+    let query: Vec<(str, str)> = [("neighbor_chunks", "$neighbors"), ("char_start", "$start"), ("max_chars", "$count")]
+    if chunk is .Some(id) { query.push(("chunk_id", id)) }
+    let payload = get_query(token, ["api", "projects", project, "knowledge", "documents", source, document], query) catch {
+        problem => fail if problem.code == "MCP_RESOURCE_UNAVAILABLE" {
+            failure("MCP_NOT_FOUND", "Document is not available.")
+        } else {
+            problem
+        }
+    }
+    trim_document_window_budget(payload)
+}

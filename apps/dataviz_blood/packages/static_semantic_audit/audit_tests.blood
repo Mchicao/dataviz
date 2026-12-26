@@ -1,0 +1,174 @@
+namespace dv.static_semantic_audit
+
+priv fn files(contents: [str]) -> str {
+    let parts: Vec<str> = []
+    for content in contents { parts.push("{\"path\":\"t.tmdl\",\"content\":${std.json.encode(content)}}") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn request(tables: [str], everything: [str]) -> str {
+    let head = "{\"protocol\":\"dataviz.static_semantic_audit.v1\",\"semantic_model_count\":1,\"model_path\":\"m\""
+    "$head,\"table_files\":${files(tables)},\"all_tmdl_files\":${files(everything)}}"
+}
+
+priv fn answer(input: str) -> std.json.Value {
+    std.json.Value.parse_bytes(run(input)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn reason(input: str) -> str { text_member(answer(input), "reason") ?? "accepted" }
+
+priv fn part(tables: [str], everything: [str], key: str) -> str {
+    let response = answer(request(tables, everything))
+    let .Some(report) = response.get_view("report") else { return response.encode() }
+    let .Some(found) = report.get_view(key) else { return "missing" }
+    found.encode()
+}
+
+priv fn shown(line: str) -> str {
+    let .Some(found) = declaration(line) else { return "none" }
+    "${found.name}|${found.expression}"
+}
+
+priv fn qualified(text: str) -> str {
+    let word = word_matcher() catch { Rejection { .. } => return "refused" }
+    let parts: Vec<str> = []
+    for found in qualified_references(text, word) { parts.push("${found.table}.${found.name}") }
+    std.text.join(parts, ";")
+}
+
+priv fn unqualified(text: str) -> str {
+    let word = word_matcher() catch { Rejection { .. } => return "refused" }
+    std.text.join(unqualified_references(text, qualified_references(text, word), word), ";")
+}
+
+test "a valid model reports its summary" {
+    let sales = "table Sales\n\tcolumn Amount\n\t\tdataType: double\n\tmeasure Total = SUM(Sales[Amount])\n\tmeasure Twice = [Total] * 2\n"
+    let relation = "relationship r1\n\tfromTable: Sales\n\tfromColumn: Amount\n\ttoTable: 'Sales'\n\ttoColumn: \"Total\"\n"
+    let tables: Vec<str> = [sales]
+    let everything: Vec<str> = [relation]
+    assert part(tables, everything, "ok") == "true"
+    assert part(tables, everything, "errors") == "[]"
+    assert part(tables, everything, "summary") == "{\"tables\":1,\"objects\":3,\"expressionReferences\":2,\"relationships\":1}"
+    assert part(tables, everything, "model") == "\"m\""
+}
+
+test "missing references and endpoints keep the Rust order" {
+    let first = "table A\ncolumn x\nmeasure m = A[nope] + [y] + [z] + 'B'[y]\n"
+    let second = "table 'B'\ncolumn y\ncolumn z\n"
+    let third = "table C\ncolumn z\n"
+    let relation = "fromTable: ignored\nrelationship 'r 1'\nfromTable: A\nfromColumn: x\n"
+    let errors = part([first, second, third], [relation], "errors")
+    assert errors == "[{\"code\":\"MISSING_QUALIFIED_REFERENCE\",\"source\":\"A.m\",\"target\":\"A.nope\"},{\"code\":\"MISSING_UNQUALIFIED_REFERENCE\",\"source\":\"A.m\",\"target\":\"z\"},{\"code\":\"INVALID_RELATIONSHIP_ENDPOINT\",\"relationship\":\"r 1\",\"target\":\".\"}]"
+}
+
+test "a dependency cycle names its path once" {
+    let table = "table T\nmeasure a = [b]\nmeasure b = [d] + [c]\nmeasure c = [b]\nmeasure d = 1\n"
+    assert part([table], [], "errors") == "[{\"code\":\"DEPENDENCY_CYCLE\",\"path\":[\"T.b\",\"T.c\",\"T.b\"]}]"
+    assert part(["table T\nmeasure a = [a]\n"], [], "errors") == "[{\"code\":\"DEPENDENCY_CYCLE\",\"path\":[\"T.a\",\"T.a\"]}]"
+    assert part(["table T\nmeasure a = [b] + [c]\nmeasure b = [c]\nmeasure c = 1\n"], [], "errors") == "[]"
+}
+
+test "declarations follow the Rust expression" {
+    assert shown("\tmeasure 'My M' = 1 + 2 ") == "My M|1 + 2 "
+    assert shown("column \"q\"") == "q|"
+    assert shown("\u{1f}column\u{1f}a\u{a0}=\u{1f}x=y") == "a|x=y"
+    assert shown("column 'a'x") == "'a'x|"
+    assert shown("column 'a b' c") == "none"
+    assert shown("column ' a ' =") == "a|"
+    assert shown("column 'open") == "'open|"
+    assert shown("column ''") == "''|"
+    for line in ["column a ", "column", "column ", "columns a", "Measure a", "column =1", "x column a", "column a b"] {
+        assert shown(line) == "none"
+    }
+}
+
+test "table headers follow the Rust expression" {
+    assert table_name("table 'My T'") == .Some("My T")
+    assert table_name("table \" T \"") == .Some("T")
+    assert table_name("table 'a' b") == .Some("'a' b")
+    assert table_name("table 'a'b'") == .Some("'a'b'")
+    assert table_name("table ''") == .Some("''")
+    assert table_name("table a b = c") == .Some("a b = c")
+    assert table_name("tables").is_none()
+    assert table_name("table").is_none()
+}
+
+test "expressions join lines and skip properties, comments and partitions" {
+    let text = "table T\nmeasure m =\n\n\t/// note\n\t\tVAR a = 1\n\tformatString: 0\n\tdataTypes: x\n\t\tRETURN a\n\tpartition p = m\n\t\tsource = [lost]\nmeasure n = 1\nmeasure n = 2"
+    let model = read_model([text])
+    assert model.tables[0].names == ["m", "n"]
+    assert model.tables[0].expressions == ["VAR a = 1\ndataTypes: x\nRETURN a", "2"]
+}
+
+test "a repeated table replaces the first one in place" {
+    let model = read_model(["table A\ncolumn x", "table B\ncolumn y", "", "model M", "table A\ncolumn z"])
+    assert model.tables.len() == 2
+    assert model.tables[0].names == ["z"]
+    assert !has_object(model, "A", "x")
+    assert has_object(model, "B", "y")
+}
+
+test "qualified references follow the Rust expression" {
+    assert qualified("'My T'[a b] + Sales[x]") == "My T.a b;Sales.x"
+    assert qualified("éabc[x] 1b[y] añoº[z]") == "abc.x;b.y;añoº.z"
+    assert qualified("''[a] 'x' [b] T [c] T[]") == ""
+    assert qualified("'a 'b[c]") == "b.c"
+    assert qualified("T[a[b]") == "T.a[b"
+    assert qualified("T[a") == ""
+    assert qualified("T[] U[a]") == "U.a"
+}
+
+test "unqualified references skip words, quotes and qualified spans" {
+    assert unqualified("[a] + T[b] + ([c d])") == "a;c d"
+    assert unqualified("x[a] ][b] '[c] é[d]") == ""
+    assert unqualified("[] [a[b] [") == "a[b"
+    assert unqualified("x[[a]") == ""
+    assert unqualified("é[[a]") == "a"
+    assert unqualified("T[a [b] c]") == ""
+}
+
+test "text literals are masked by character" {
+    assert mask_literals("a \"é[x]\" b") == "a${" ".repeat(8)}b"
+    assert mask_literals("\"a\"\"b\" c \"open") == "       c \"open"
+    assert mask_literals("\"a\"\"b") == "   \"b"
+}
+
+test "malformed requests name the same reason as Rust" {
+    let good = request([], [])
+    assert reason("") == "request_budget_exceeded"
+    assert reason("[]") == "invalid_request"
+    assert reason("{}") == "invalid_request_keys"
+    assert reason(good.replace("\"model_path\"", "\"other\"")) == "invalid_request_keys"
+    assert reason(good.replace("audit.v1", "audit.v2")) == "protocol_mismatch"
+    for count in ["1.0", "-1", "-0", "\"1\"", "18446744073709551616"] {
+        assert reason(good.replace("_count\":1", "_count\":$count")) == "invalid_model_count"
+    }
+    assert reason(good.replace("\"m\"", "1")) == "invalid_model_path"
+    assert reason(good.replace("\"m\"", "\"\"")) == "missing_model_path"
+    assert reason(good.replace("\"table_files\":[]", "\"table_files\":{}")) == "invalid_file_list"
+    assert reason(good.replace("\"table_files\":[]", "\"table_files\":[1]")) == "invalid_file_entry"
+    assert reason(good.replace("\"table_files\":[]", "\"table_files\":[{\"path\":1,\"content\":\"\"}]")) == "invalid_file_path"
+    assert reason(good.replace("\"table_files\":[]", "\"table_files\":[{\"path\":\"\",\"content\":1}]")) == "invalid_file_content"
+    assert reason(request(["x"], []).replace("_count\":1", "_count\":2")) == "unexpected_files_for_model_count"
+    assert reason("{\"a\":1,\"a\":2}") == "malformed_json"
+    assert reason("[\"\\ud800\"]") == "malformed_json"
+    assert reason("${"[".repeat(33)}${"]".repeat(33)}") == "structural_budget_exceeded"
+}
+
+test "content is long only inside the two file lists" {
+    let long = "x".repeat(16385)
+    assert reason("{\"table_files\":[{\"content\":\"$long\"}]}") == "invalid_request_keys"
+    assert reason("{\"a\":{\"table_files\":[{\"content\":\"$long\"}]}}") == "budget_exceeded"
+    assert reason("{\"other\":[{\"content\":\"$long\"}]}") == "budget_exceeded"
+    assert reason("{\"table_files\":[{\"content\":\"${"x".repeat(8388609)}\"}]}") == "budget_exceeded"
+    assert reason("[${"1,".repeat(4095)}1]") == "invalid_request"
+    assert reason("[${"1,".repeat(4096)}1]") == "budget_exceeded"
+}
+
+test "a large model stays fast" {
+    let table = "table T\ncolumn a\n${"measure m = SUM(T[a]) + [a] + \"text\"\n".repeat(50000)}"
+    assert part([table.clone()], [table], "ok") == "true"
+    let names: Vec<str> = ["table T", "measure m0 = 1"]
+    for i in 1..20000u64 { names.push("measure m$i = [m${i - 1}] + T[m0]") }
+    assert part([std.text.join(names, "\n")], [], "ok") == "true"
+}

@@ -1,0 +1,165 @@
+namespace dv.powerbi_compiler
+
+priv fn no_tables() -> Tables {
+    Tables { fold: std.BTreeMap.new<u32, str>(), lower: std.BTreeMap.new<u32, str>(), escapes: std.BTreeMap.new<u32, str>() }
+}
+
+priv fn read(source: str) -> std.json.Value fails { Fail } { parse_input(source)? }
+
+priv fn plenty() -> Work { Work { remaining: 10000, deadline: std.u64.MAX, ticks: 0 } }
+
+priv fn shown(source: str) -> str fails { Fail } {
+    let work = plenty()
+    let .Some(found) = native_filter_semantics(read(source)?, no_tables(), mut work)? else { return "none" }
+    let out = ""
+    for item in found { out.push("${item.clause_target} ${item.operator} ${list_json(item.values.clone()).encode()};") }
+    out
+}
+
+priv const DAY: str = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"c\"}},\"Property\":\"Day\"}}"
+
+priv fn card(property: str, condition: str) -> str {
+    "{\"field\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Calendar\"}},\"Property\":\"$property\"}},\"filter\":{\"From\":[{\"Name\":\"c\",\"Entity\":\"Calendar\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}}"
+}
+
+priv fn add(amount: i64, unit: u64, inner: str) -> str { "{\"DateAdd\":{\"Amount\":$amount,\"TimeUnit\":$unit,\"Expression\":$inner}}" }
+
+priv const NOW: str = "{\"Now\":{}}"
+
+priv fn span(unit: u64, inner: str) -> str { "{\"DateSpan\":{\"TimeUnit\":$unit,\"Expression\":$inner}}" }
+
+priv fn between(unit: u64, low: str, high: str) -> str {
+    "{\"Between\":{\"Expression\":$DAY,\"LowerBound\":${span(unit, low)},\"UpperBound\":${span(unit, high)}}}"
+}
+
+priv fn not_equal(literal: str) -> str {
+    "{\"Not\":{\"Expression\":{\"Comparison\":{\"ComparisonKind\":0,\"Left\":$DAY,\"Right\":{\"Literal\":{\"Value\":$literal}}}}}}"
+}
+
+priv fn both(left: str, right: str) -> str { "{\"And\":{\"Left\":$left,\"Right\":$right}}" }
+
+test "relative and null filters require exact operands and bindings" {
+    let bounds = between(0, add(-10, 3, add(1, 0, NOW)), NOW)
+    let blank = not_equal("\"null\"")
+    assert shown(card("Day", both(bounds, blank)))? == "Calendar.Day relative_date [\"last\",10,\"year\",true];Calendar.Day is_not_null [];"
+    assert shown("{\"filterType\":4,\"target\":{\"table\":\"Calendar\",\"column\":\"Day\"},\"operator\":0,\"timeUnitsCount\":2,\"timeUnitType\":3,\"includeToday\":true}")? == "Calendar.Day relative_date [\"last\",2,\"month\",true];"
+    assert shown(card("Day", between(0, add(1, 0, add(-10, 3, NOW)), NOW)))? == "none"
+    assert shown(card("Other", blank))? == "none"
+    let missing = "{\"Not\":{\"Expression\":{\"Comparison\":{\"ComparisonKind\":0,\"Left\":$DAY}}}}"
+    assert shown(card("Day", both(bounds, missing)))? == "none"
+}
+
+test "negated literals keep their exact values" {
+    for item in [("\"'null'\"", "\"null\""), ("\"''\"", "\"\""), ("0", "0"), ("false", "false")] {
+        assert shown(card("Day", not_equal(item.0)))? == "Calendar.Day not_equals [${item.1}];"
+    }
+    let rows = "[{\"Literal\":{\"Value\":\"null\"}}]"
+    let mixed = "{\"Not\":{\"Expression\":{\"In\":{\"Expressions\":[$DAY],\"Values\":[$rows,[{\"Literal\":{\"Value\":\"0L\"}}]]}}}}"
+    assert shown(card("Day", mixed))? == "Calendar.Day not_in [null,0];"
+    let null = "{\"Not\":{\"Expression\":{\"In\":{\"Expressions\":[$DAY],\"Values\":[$rows]}}}}"
+    assert shown(card("Day", null))? == "Calendar.Day is_not_null [];"
+}
+
+test "embedded filters accept only their documented shape" {
+    for item in [("IsNotBlank", "Calendar.Day is_not_null [];"), ("IsNotEmptyString", "none")] {
+        assert shown("{\"filterType\":0,\"target\":{\"table\":\"Calendar\",\"column\":\"Day\"},\"logicalOperator\":\"And\",\"conditions\":[{\"operator\":\"${item.0}\"}]}")? == item.1
+    }
+    let valid = "{\"filterType\":4,\"target\":{\"table\":\"Calendar\",\"column\":\"Day\"},\"operator\":\"InNext\",\"timeUnitsCount\":1,\"timeUnitType\":2,\"includeToday\":false}"
+    assert shown(valid)? == "Calendar.Day relative_date [\"next\",1,\"calendar_week\",false];"
+    for item in [("\"timeUnitsCount\":1", "\"timeUnitsCount\":false"), ("\"timeUnitsCount\":1", "\"timeUnitsCount\":1001"), ("\"includeToday\":false", "\"includeToday\":1"), ("\"filterType\":4", "\"filterType\":7"), ("\"filterType\":4", "\"anchor\":\"LastDataDate\",\"filterType\":4")] {
+        assert shown(valid.replace(item.0, item.1))? == "none"
+    }
+}
+
+test "relative bounds cover every documented window" {
+    let windows: Vec<(u64, str, str, str)> = [
+        (0, NOW, NOW, "\"this\",1,\"day\",true"),
+        (2, NOW, NOW, "\"this\",1,\"calendar_month\",true"),
+        (1, add(-3, 1, NOW), add(-1, 1, NOW), "\"last\",3,\"calendar_week\",false"),
+        (3, add(1, 3, NOW), add(2, 3, NOW), "\"next\",2,\"calendar_year\",false"),
+        (0, add(-3, 1, NOW), add(-1, 0, NOW), "\"last\",3,\"week\",false"),
+        (0, NOW, add(-1, 0, add(4, 2, NOW)), "\"next\",4,\"month\",true"),
+        (0, add(1, 0, NOW), add(-1, 0, add(4, 2, add(1, 0, NOW))), "\"next\",4,\"month\",false"),
+        (0, add(-6, 0, NOW), NOW, "\"last\",7,\"day\",true"),
+        (0, NOW, add(6, 0, NOW), "\"next\",7,\"day\",true"),
+        (0, add(1, 0, NOW), add(7, 0, NOW), "\"next\",7,\"day\",false"),
+    ]
+    for item in windows {
+        assert shown(card("Day", between(item.0, item.1, item.2)))? == "Calendar.Day relative_date [${item.3}];"
+    }
+    let extremes: Vec<i64> = [-1000, std.i64.MIN, std.i64.MAX]
+    for amount in extremes {
+        assert shown(card("Day", between(0, add(amount, 0, NOW), NOW)))? == "none"
+        assert shown(card("Day", between(0, NOW, add(amount, 0, NOW))))? == "none"
+    }
+}
+
+priv fn sales(condition: str) -> str { "{\"filter\":{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}}" }
+
+priv fn field(kind: str, name: str) -> str { "{\"$kind\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"$name\"}}" }
+
+priv fn literal(text: str) -> str { "{\"Literal\":{\"Value\":\"$text\"}}" }
+
+priv fn compare(left: str, op: u64, right: str) -> str { "{\"Comparison\":{\"ComparisonKind\":$op,\"Left\":$left,\"Right\":$right}}" }
+
+priv fn negate(inner: str) -> str { "{\"Not\":{\"Expression\":$inner}}" }
+
+priv fn either(left: str, right: str) -> str { "{\"Or\":{\"Left\":$left,\"Right\":$right}}" }
+
+test "measure moment and alternative filters have exact operators" {
+    let measure = field("Measure", "Revenue")
+    let column = field("Column", "Day")
+    let blank = negate(compare(measure, 0, literal("null")))
+    assert shown(sales(either(blank, negate(compare(measure, 0, literal("0L"))))))? == "measure:Sales.Revenue is_not_null [];"
+    assert shown(sales(compare(measure, 2, literal("5L"))))? == "measure:Sales.Revenue greater_than_or_equals [5];"
+    let total = "{\"Aggregation\":{\"Expression\":$column,\"Function\":0}}"
+    assert shown(sales(compare(total, 4, literal("5L"))))? == "aggregate:sum:Sales.Day less_than_or_equals [5];"
+    let moment = "{\"DateSpan\":{\"Expression\":${literal("datetime'2024-01-02T03:04:05.0000000'")},\"TimeUnit\":5}}"
+    let moments: Vec<(u64, str, str)> = [(1, "greater_than", "05.999999"), (2, "greater_than_or_equals", "05"), (3, "less_than", "05"), (4, "less_than_or_equals", "05.999999")]
+    for item in moments {
+        assert shown(sales(compare(column, item.0, moment)))? == "Sales.Day ${item.1} [\"2024-01-02T03:04:${item.2}\"];"
+    }
+    let first = compare(column, 0, literal("'a'"))
+    assert shown(sales(either(first, compare(column, 0, literal("'b'")))))? == "Sales.Day in [\"a\",\"b\"];"
+    assert shown(sales(either(compare(column, 1, literal("3L")), first)))? == "none"
+}
+
+test "alternative filters stop at the depth limit" {
+    let leaf = compare(field("Column", "Day"), 0, literal("'a'"))
+    let nested = leaf.clone()
+    for _ in 0..17u64 { nested = either(nested, leaf) }
+    assert shown(sales(nested))? == "Sales.Day in [\"a\"];"
+    assert shown(sales(either(nested, leaf)))? == "none"
+}
+
+test "imported date predicates keep qualified fields and exact arity" {
+    let day = field_reference("Calendar", "Day")
+    let values: Vec<std.json.Value> = [text_json("last"), count_json(2), text_json("day"), bool_json(true)]
+    let relative = predicate(query_operator("relative_date")?, day, values)?
+    assert relative.encode() == "{\"op\":\"relative_date\",\"expression\":{\"kind\":\"field_ref\",\"value\":null,\"data_type\":\"unknown\",\"name\":\"Day\",\"entity\":\"Calendar\",\"op\":\"\",\"distinct\":false,\"children\":[]},\"values\":[\"last\",2,\"day\",true]}"
+    assert at(predicate(query_operator("is_not_null")?, day, [])?, ["values"]).len() == 0
+    for item in [("relative_date", "relative_date requiere cuatro valores"), ("is_not_null", "is_not_null no admite valores"), ("between", "between requiere exactamente dos valores")] {
+        let failure = ""
+        let _ = predicate(item.0, day, [.Null]) catch { Fail { message, .. } => {
+            failure = message
+            .Null
+        } }
+        assert failure == item.1
+    }
+}
+
+priv fn ranked(value: str) -> str {
+    let field = "{\"Column\":{\"Expression\":{\"SourceRef\":{\"Entity\":\"Sales\"}},\"Property\":\"Region\"}}"
+    let column = field.replace("\"Entity\":\"Sales\"", "\"Source\":\"s\"")
+    let inner = "{\"Version\":2,\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Select\":[${column.replace("\"Region\"}}", "\"Region\"},\"Name\":\"any\"}")}],\"OrderBy\":[{\"Direction\":2,\"Expression\":$value}],\"Top\":5}"
+    "{\"type\":\"TopN\",\"field\":$field,\"filter\":{\"Version\":2,\"From\":[{\"Name\":\"r\",\"Expression\":{\"Subquery\":{\"Query\":$inner}},\"Type\":2},{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Where\":[{\"Condition\":{\"In\":{\"Expressions\":[$column],\"Table\":{\"SourceRef\":{\"Source\":\"r\"}}}}}]}}"
+}
+
+test "a ranking uses a measure or a numeric column aggregate" {
+    let source = "{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"Units\"}"
+    let total = "{\"Aggregation\":{\"Expression\":{\"Column\":$source},\"Function\":0}}"
+    assert shown(ranked("{\"Measure\":$source}"))? == "Sales.Region top_n [5,\"measure:Sales.Units\"];"
+    assert shown(ranked(total))? == "Sales.Region top_n [5,\"aggregate:sum:Sales.Units\"];"
+    assert shown(ranked(total.replace("\"Function\":0", "\"Function\":3")))? == "none"
+    assert shown(ranked("{\"Column\":$source}"))? == "none"
+}

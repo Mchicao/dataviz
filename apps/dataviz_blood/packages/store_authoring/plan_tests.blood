@@ -1,0 +1,214 @@
+namespace dv.store_authoring
+
+priv fn plan_visual(plan: std.json.Value, name: str) -> std.json.Value {
+    for visual in dv.semantic_authoring.entries(plan, "visuals", []) {
+        if dv.semantic_authoring.text(visual, "name") == name { return visual.clone() }
+    }
+    .Null
+}
+
+priv fn rule_names(plan: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for rule in dv.semantic_authoring.entries(plan, "interactions", []) { out.push(dv.semantic_authoring.text(rule, "name").to_owned()) }
+    out
+}
+
+priv const IMAGE_REFERENCE: str = r#"{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","content_type":"image/png","alt":"Logo","fit":"contain"}"#
+
+test "a canonical image recompiles without a query" {
+    let ir = parsed_documents(fixture_documents()?)?
+    let visual = "pages.0.visuals.0"
+    let shown = put_path(ir.presentation, "$visual.intent", "\"image\"")?
+    shown = put_path(shown, "$visual.bindings", "[]")?
+    shown = put_path(shown, "$visual.properties", "{\"image\":$IMAGE_REFERENCE}")?
+    shown = put_path(shown, "$visual.is_visible", "true")?
+    ir.presentation = shown.clone()
+    let image = at_path(compile_render_plan(ir)?, "visuals.0")
+    assert shown_at(image, "kind") == "\"image\""
+    assert strictly_equal(at_path(image, "image"), stored_json(IMAGE_REFERENCE)?)
+    assert shown_at(image, "liveness_policy") == "\"decorative\""
+    assert at_path(image, "query").is_null()
+    ir.presentation = put_path(shown, "$visual.properties.image.data", "\"inline\"")?
+    assert (try compile_render_plan(ir)).is_err()
+}
+
+test "a canonical shape keeps its form when recompiled" {
+    let ir = parsed_documents(fixture_documents()?)?
+    let visual = "pages.0.visuals.0"
+    let form = "{\"form\":\"ellipse\",\"fill\":\"#336699\"}"
+    let drawn = put_path(ir.presentation, "$visual.intent", "\"shape\"")?
+    drawn = put_path(drawn, "$visual.bindings", "[]")?
+    drawn = put_path(drawn, "$visual.properties", "{\"shape\":$form}")?
+    ir.presentation = put_path(drawn, "$visual.is_visible", "true")?
+    let shape = at_path(compile_render_plan(ir)?, "visuals.0")
+    assert shown_at(shape, "kind") == "\"shape\""
+    assert strictly_equal(at_path(shape, "shape"), stored_json(form)?)
+}
+
+test "only newly broken visuals are reported" {
+    let base = parsed_documents(fixture_documents()?)?
+    let candidate = base.clone()
+    candidate.presentation = put_path(base.presentation, "pages.0.visuals.0.properties.sort_by_columns", "[{\"field_name\":\"Sales\"}]")?
+    let broken = broken_visuals(base, candidate)?
+    assert broken.len() == 1
+    assert broken[0] == "visual bar: Executable query unavailable: sort_by_columns must map binding ids to field names"
+    assert broken_visuals(candidate, candidate)?.is_empty()
+}
+
+test "the render plan request matches the Python bridge" {
+    let request = render_plan_request(parsed_documents(fixture_documents()?)?)
+    let expected = stored_json(FIXTURE_REQUEST)?
+    let sections = ["protocol", "model", "presentation", "interaction", "casefold", "repr_escapes"]
+    for section in sections { assert strictly_equal(at_path(request, section), at_path(expected, section)) }
+}
+
+test "the render plan matches the Python compiler" {
+    let plan = compile_render_plan(parsed_documents(fixture_documents()?)?)?
+    assert python_equal(plan, stored_json(FIXTURE_PLAN)?)
+}
+
+priv fn slicer_query(interactive: bool) -> std.json.Value fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    let filter = "[{\"filter_id\":\"control\",\"name\":\"Order Date\",\"target_field\":\"yr:Order Date:ok\",\"operator\":\"equals\",\"values\":[],\"scope\":\"page\",\"target_visual_ids\":[\"bar\"],\"is_interactive_slicer\":$interactive}]"
+    let documents = put_path(fixture_documents()?, "interaction.pages.0.filters", filter)?
+    dv.semantic_authoring.member(plan_visual(compile_render_plan(parsed_documents(documents)?)?, "bar"), "query")
+}
+
+test "unselected slicers keep visual queries executable" {
+    let expected = dv.semantic_authoring.member(plan_visual(compile_render_plan(parsed_documents(fixture_documents()?)?)?, "bar"), "query")
+    assert expected.is_object()
+    assert identical(slicer_query(true)?, expected)
+    assert slicer_query(false)?.is_null()
+}
+
+test "context filters stay marked in the stored plan" {
+    let documents = put_path(fixture_documents()?, "semantic.filters.0.context", "true")?
+    let detail = plan_visual(compile_render_plan(parsed_documents(documents)?)?, "detail")
+    assert shown_at(detail, "query.filters.0.context") == "true"
+}
+
+test "slicers never filter visuals that their table does not reach" {
+    let names = rule_names(compile_render_plan(parsed_documents(fixture_documents()?)?)?)
+    assert std.text.join(names, ",") == "x->bar,dr,n"
+}
+
+priv struct MigratedProject {
+    documents: std.json.Value
+    stored: std.json.Value
+}
+
+priv fn field_reference(name: str) -> str {
+    "{\"kind\":\"field_ref\",\"value\":null,\"data_type\":\"unknown\",\"name\":\"$name\",\"entity\":\"\",\"op\":\"\",\"distinct\":false,\"children\":[]}"
+}
+
+priv fn migrated_project() -> MigratedProject fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    let documents = put_path(
+        fixture_documents()?,
+        "interaction.pages.0.filters",
+        "[{\"filter_id\":\"slicer\",\"name\":\"Region\",\"target_field\":\"Stores.Región\",\"operator\":\"equals\",\"values\":[\"Norte\"],\"scope\":\"page\",\"target_visual_ids\":[\"bar\"],\"is_interactive_slicer\":true}]",
+    )?
+    let stored = compile_render_plan(parsed_documents(documents)?)?
+    stored = put_path(stored, "metadata.navigation_contracts", "[{\"kind\":\"tree\"}]")?
+    stored = put_path(
+        stored,
+        "interactions",
+        "[{\"name\":\"slicer->bar\",\"source\":\"slicer\",\"target\":\"bar\",\"kind\":\"filter\",\"data_role\":\"field:Stores.Región\",\"values\":[\"Norte\"]},{\"name\":\"highlight\",\"source\":\"bar\",\"target\":\"notes\",\"kind\":\"highlight\",\"data_role\":\"\",\"values\":[]}]",
+    )?
+    stored = put_path(stored, "visuals.0.data_roles.detail", "\"field:City\"")?
+    stored = put_path(stored, "visuals.0.query.group_by.99", field_reference("City"))?
+    stored = put_path(stored, "visuals.0.query.select.99", "{\"alias\":\"City\",\"expression\":${field_reference("City")}}")?
+    stored = put_path(stored, "visuals.0.format_string", r#""\"$\"\u0023,##0""#)?
+    stored = put_path(stored, "visuals.0.liveness_policy", "\"requires_marks\"")?
+    stored = put_path(stored, "visuals.0.role_formats", "{\"measure:Margin\":\"0.0%\"}")?
+    MigratedProject { documents, stored }
+}
+
+priv fn edited_plan(project: MigratedProject, documents: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError, dv.semantic_authoring.Invalid } {
+    recompile_render_plan(parsed_documents(project.documents)?, .Some(project.stored.clone()), parsed_documents(documents)?)?
+}
+
+test "renaming a visual changes only its title" {
+    let project = migrated_project()?
+    let plan = edited_plan(project, put_path(project.documents, "presentation.pages.0.visuals.0.title", "\"Ventas\"")?)?
+    assert identical(plan, put_path(project.stored, "visuals.0.title", "\"Ventas\"")?)
+}
+
+test "a new binding joins what the visual already had" {
+    let project = migrated_project()?
+    let bindings = "presentation.pages.0.visuals.0.bindings"
+    let color = at_path(project.documents, "$bindings.0")
+    color = put_path(color, "binding_id", "\"color\"")?
+    color = put_path(color, "role", "\"color\"")?
+    color = put_path(color, "field_name", "\"Sales.StoreId\"")?
+    let bar = plan_visual(edited_plan(project, put_path(project.documents, "$bindings.99", color.encode())?)?, "bar")
+    assert shown_at(bar, "data_roles.detail") == "\"field:City\""
+    assert shown_at(bar, "data_roles.color") == "\"field:Sales.StoreId\""
+    assert shown_at(bar, "role_formats.measure:Margin") == "\"0.0%\""
+    let groups: Vec<str> = []
+    for group in dv.semantic_authoring.entries(at_path(bar, "query"), "group_by", []) { groups.push(dv.semantic_authoring.text(group, "name").to_owned()) }
+    assert std.text.join(groups, ",") == "Región,City,StoreId"
+}
+
+test "a new slicer default replaces the saved one" {
+    let project = migrated_project()?
+    let plan = edited_plan(project, put_path(project.documents, "interaction.pages.0.filters.0.values", "[\"Sur\"]")?)?
+    let rules: u64 = 0
+    for rule in dv.semantic_authoring.entries(plan, "interactions", []) {
+        if dv.semantic_authoring.text(rule, "name") == "slicer->bar" {
+            rules += 1
+            assert shown_at(rule, "values") == "[\"Sur\"]"
+            assert dv.semantic_authoring.text(rule, "data_role") == "field:Stores.Región"
+        }
+    }
+    assert rules == 1
+    let filters: u64 = 0
+    for filter in dv.semantic_authoring.entries(at_path(plan_visual(plan, "bar"), "query"), "filters", []) {
+        if shown_at(filter, "expression.name") == "\"Región\"" {
+            filters += 1
+            assert shown_at(filter, "values") == "[\"Sur\"]"
+        }
+    }
+    assert filters == 1
+}
+
+test "removed visuals take their rules with them" {
+    let project = migrated_project()?
+    let kept: Vec<std.json.Value> = []
+    for visual in dv.semantic_authoring.entries(at_path(project.documents, "presentation.pages.0"), "visuals", []) {
+        if dv.semantic_authoring.text(visual, "visual_id") != "notes" { kept.push(visual.clone()) }
+    }
+    let documents = put_path(project.documents, "presentation.pages.0.visuals", dv.semantic_authoring.list_value(kept).encode())?
+    let plan = edited_plan(project, documents)?
+    assert rule_names(plan).len() == 1
+    assert shown_at(plan, "metadata.navigation_contracts") == "[{\"kind\":\"tree\"}]"
+}
+
+test "a version without a saved plan is compiled from its documents" {
+    let ir = parsed_documents(migrated_project()?.documents)?
+    assert identical(recompile_render_plan(ir, .None, ir)?, compile_render_plan(ir)?)
+}
+
+priv const PARAMETER_MODEL: str = r#"{"entities":[{"name":"Sales","fields":[{"name":"Kind","expression":{"kind":"parameter_ref","name":"Metric"}}]}],"metrics":[{"name":"Chosen","expression":{"kind":"agg","children":[{"kind":"measure_ref","name":"Inner"}]}},{"name":"Inner","expression":{"kind":"agg","children":[{"kind":"parameter_ref","name":"Metric"}]}},{"name":"Plain","expression":{"kind":"agg","children":[]}}],"parameters":[{"name":"Metric","default_value":1,"is_set":false},{"name":"Unused","default_value":2,"is_set":false}]}"#
+
+priv fn plain_query(kind: str, name: str) -> str {
+    "{\"query\":{\"select\":[{\"expression\":{\"kind\":\"$kind\",\"name\":\"$name\"}}]}}"
+}
+
+test "visuals declare the parameters their measures use" {
+    let plan = stored_json(
+        "{\"visuals\":[${plain_query("measure_ref", "Chosen")},${plain_query("field_ref", "Kind")},${plain_query("measure_ref", "Plain")},{\"query\":null}]}",
+    )?
+    let declared = declare_parameters(plan, stored_json(PARAMETER_MODEL)?)
+    assert shown_at(declared, "visuals.0.query.parameters") == "{\"Metric\":1}"
+    assert shown_at(declared, "visuals.1.query.parameters") == "{\"Metric\":1}"
+    assert shown_at(declared, "visuals.2.query.parameters") == "{}"
+    assert at_path(declared, "visuals.3.query").is_null()
+}
+
+test "a stored model offers related tables only through two-way relationships" {
+    let documents = fixture_documents()?
+    assert semantic_request(parsed_documents(documents)?).get_view("related_lookups").is_none()
+    let changed = put_path(put_path(documents, "semantic.relationships.1.cardinality", "\"one_to_one\"")?, "semantic.relationships.1.cross_filter", "\"both\"")?
+    let request = semantic_request(parsed_documents(changed)?)
+    assert shown_at(request, "lookups") == "{\"Sales\":[\"Stores\"]}"
+    assert shown_at(request, "related_lookups") == "{\"Countries\":[\"Stores\"],\"Sales\":[\"Countries\"],\"Stores\":[\"Countries\"]}"
+}

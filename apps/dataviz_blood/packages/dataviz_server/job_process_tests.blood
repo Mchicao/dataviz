@@ -1,0 +1,91 @@
+namespace dv.dataviz_server
+
+priv fn answer_text(outcome: Result<(), dv.service_migration.JobFailure>) -> str {
+    match outcome {
+        .Ok(_) => "done",
+        .Err(.Lost { message }) => "lost: $message",
+        .Err(.Service { error }) => "${error.status} ${error.code}: ${error.message} [${error.detail}]",
+    }
+}
+
+priv fn repeated_answer(outcome: Result<(), dv.service_migration.JobFailure>) -> str {
+    answer_text(decode_answer(std.bytes.of_str(encode_answer(outcome)), std.sys.Exit.Code { code: 0 }))
+}
+
+test "a job answer survives the process boundary" {
+    assert repeated_answer(.Ok(())) == "done"
+    assert repeated_answer(.Err(.Lost { message: "gone" })) == "lost: gone"
+    let refused = dv.service_core.ServiceError.new("Wrong \"file\".", 422, "INVALID_MIGRATION_INPUT")
+    assert repeated_answer(.Err(.Service { error: refused })) == "422 INVALID_MIGRATION_INPUT: Wrong \"file\". []"
+    assert repeated_answer(.Err(.Service { error: dv.service_core.ServiceError.internal("cause") })) == "500 INTERNAL_ERROR: Internal service error. [cause]"
+}
+
+test "a job process that ends badly is an unexpected failure" {
+    let done = std.bytes.of_str("{\"outcome\":\"done\"}")
+    for status in [std.sys.Exit.Code { code: 101 }, std.sys.Exit.Signal { number: 9 }, std.sys.Exit.Unknown] {
+        assert decode_answer(done, status) is .Err(problem) && problem is .Service { error } && error.code == "INTERNAL_ERROR"
+    }
+    for text in ["", "{", "[]", "{\"outcome\":\"other\"}"] {
+        assert decode_answer(std.bytes.of_str(text), std.sys.Exit.Code { code: 0 }) is .Err(problem) && problem is .Service { error } && error.code == "INTERNAL_ERROR"
+    }
+}
+
+priv fn synthetic_claim() -> dv.store_platform.Claim {
+    let job = dv.store_platform.Job {
+        id: "job-1", tenant_id: "tenant-a", project_id: "project-a", version_id: "version-a", job_type: "compile", status: .Running, idempotency_key: "request-1",
+        created_at: dv.service_core.Moment { at: std.time.Timestamp { ns: 1767225600000000000 } }, started_at: .None, completed_at: .None, error_code: .None, error_message: .None,
+    }
+    dv.store_platform.Claim { job, lease_token: "lease" }
+}
+
+priv fn run_script(folder: str, body: str) -> str needs { dv.service_migration.ClaimRunner, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/program"), .Truncate, 448)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n"))
+    std.sys.Fs.close_quiet(move fd)
+    written?
+    answer_text(try dv.service_migration.ClaimRunner.run(synthetic_claim()))
+}
+
+test "a claimed job runs in its own process and folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, dv.service_migration.LeaseWatch.Memory, dv.service_migration.WorkerShutdown.Never } {
+        let folder = dv.service_migration.temporary_directory("ops-job-tests-")?
+        provide { ClaimRunner.Process("$folder/program") } {
+            let ticket = run_script(folder, "[ \"$$1$$DATAVIZ_WORKER_JOB_PROCESS\" = worker1 ] || exit 3; touch \"$$TMPDIR/left\"; printf '%s' \"$$TMPDIR\" > $folder/place; cat > $folder/ticket; printf '{\"outcome\":\"done\"}'")?
+            assert ticket == "done"
+            assert std.sys.Fs.read_text("$folder/ticket")? == "{\"tenant_id\":\"tenant-a\",\"job_id\":\"job-1\",\"lease_token\":\"lease\"}"
+            assert (try std.sys.Fs.lstat(std.sys.Fs.read_text("$folder/place")?)).is_err()
+            assert run_script(folder, "cat > /dev/null; exit 101")? == "500 INTERNAL_ERROR: Internal service error. [job handler panicked: exit code 101]"
+            assert run_script(folder, "cat > /dev/null; kill -9 $$$$")? == "500 INTERNAL_ERROR: Internal service error. [job handler panicked: signal 9]"
+        }
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+priv layer WorkerShutdown.Asked: dv.service_migration.WorkerShutdown {
+    fn requested() -> bool { true }
+}
+
+test "a stopping worker kills the running job process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, dv.service_migration.LeaseWatch.Memory, WorkerShutdown.Asked } {
+        let folder = dv.service_migration.temporary_directory("ops-job-tests-")?
+        provide { ClaimRunner.Process("$folder/program") } {
+            let started = std.sys.Clock.now()
+            assert run_script(folder, "sleep 20; printf '{\"outcome\":\"done\"}'")? == "lost: The worker is stopping"
+            assert std.sys.Clock.now() - started < 5000000000
+        }
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "a lost lease kills the running job process" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, dv.service_migration.LeaseWatch.Memory, dv.service_migration.WorkerShutdown.Never } {
+        let folder = dv.service_migration.temporary_directory("ops-job-tests-")?
+        dv.service_migration.LeaseWatch.mark_lost("lease")
+        provide { ClaimRunner.Process("$folder/program") } {
+            let started = std.sys.Clock.now()
+            assert run_script(folder, "sleep 20; printf '{\"outcome\":\"done\"}'")? == "lost: Job lease was lost while running"
+            assert std.sys.Clock.now() - started < 5000000000
+        }
+        std.sys.Fs.remove_tree(folder)?
+    }
+}

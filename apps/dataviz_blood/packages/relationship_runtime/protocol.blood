@@ -1,0 +1,83 @@
+namespace dv.relationship_runtime
+
+
+priv const MAX_BYTES: u64 = 4194304
+priv const MAX_CELL: u64 = 16384
+priv const LIMIT: u64 = 65536
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn check(condition: bool) fails { Invalid } {
+    if !condition { fail Invalid {} }
+}
+
+priv fn keys(obj: std.json.Value, allowed: Vec<str>) fails { Invalid } {
+    let .Object { keys: names, .. } = obj else { fail Invalid {} }
+    for key in names.view_of() { check(allowed.contains(key))? }
+}
+
+priv fn field(obj: std.json.Value, key: str) -> view std.json.Value from obj fails { Invalid } {
+    let .Some(v) = obj.get_view(key) else { fail Invalid {} }
+    v
+}
+
+priv fn text(obj: std.json.Value, key: str) -> str fails { Invalid } {
+    let .Some(s) = field(obj, key)?.as_str() else { fail Invalid {} }
+    s
+}
+
+priv fn number(obj: std.json.Value, key: str) -> u64 fails { Invalid } {
+    let .Some(n) = field(obj, key)?.as_u64() else { fail Invalid {} }
+    n
+}
+
+priv fn flag(obj: std.json.Value, key: str, fallback: bool) -> bool fails { Invalid } {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let .Some(b) = v.as_bool() else { fail Invalid {} }
+    b
+}
+
+priv fn array(v: std.json.Value, maximum: u64) -> view buf<std.json.Value> from v fails { Invalid } {
+    let .List { items } = v else { fail Invalid {} }
+    check(items.len() <= maximum)?
+    items
+}
+
+priv fn indices(obj: std.json.Value, key: str, maximum: u64, bound: u64) -> Vec<u64> fails { Invalid } {
+    let out: Vec<u64> = []
+    for v in array(field(obj, key)?, maximum)?.view_of() {
+        let .Some(i) = v.as_u64() else { fail Invalid {} }
+        check(i < bound)?
+        out.push(i)
+    }
+    out
+}
+
+priv fn append(mut out: std.bytes.Bytes, s: str) fails { Invalid } {
+    check(out.len() + s.len() <= MAX_BYTES)?
+    out.push_str(s)
+}
+
+priv fn execute(input: [u8]) -> std.bytes.Bytes fails { Invalid } {
+    check(input.len() <= MAX_BYTES && input.len() * 64 <= 268435456)?
+    let deadline = std.perf.now_ns() + 5000000000
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: MAX_BYTES, max_string: MAX_BYTES, max_number_len: MAX_BYTES }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { .. } => fail Invalid {} }
+    check(number(request, "protocol")? == 1)?
+    match text(request, "op")? {
+        "plan_lookups" => plan(request)?,
+        "materialize_lookups" => materialize(request, input.len(), deadline)?,
+        _ => fail Invalid {},
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    execute(input) catch {
+        Invalid {} => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"protocol\":1,\"status\":\"error\"}")
+            out
+        }
+    }
+}

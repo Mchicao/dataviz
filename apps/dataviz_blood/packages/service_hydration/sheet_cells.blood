@@ -1,0 +1,205 @@
+namespace dv.service_hydration
+
+priv const MAX_CELLS: u64 = 100000000
+priv const EPOCH_1904_DAYS: f64 = 1462.0
+priv const DAY_MILLIS: i64 = 86400000
+priv const EXCEL_EPOCH_DAY: i64 = -25569
+
+pub enum Cell {
+    Empty
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+    Bool { value: bool }
+    Moment { value: f64, from_1904: bool }
+    IsoMoment { value: str }
+    Fault { value: str }
+}
+
+@derive(Eq)
+pub struct SheetFault {
+    pub message: str
+}
+
+priv fn sheet_fault(message: str) -> SheetFault { SheetFault { message: message.clone() } }
+
+priv struct PlacedCell {
+    row: u32
+    column: u32
+    value: Cell
+}
+
+pub struct Sheet {
+    pub rows: u64
+    pub columns: u64
+    priv slots: Vec<u32>
+    priv cells: Vec<Cell>
+}
+
+pub fn Sheet.empty() -> Sheet { Sheet { rows: 0, columns: 0, slots: [], cells: [] } }
+
+pub fn Sheet.cell(sheet: Sheet, row: u64, column: u64) -> Cell {
+    if column >= sheet.columns || row >= sheet.rows { return .Empty }
+    let slot = sheet.slots[row * sheet.columns + column]
+    if slot == 0 { .Empty } else { sheet.cells[slot.to_u64() - 1].clone() }
+}
+
+priv fn place_cells(move placed: Vec<PlacedCell>) -> Sheet fails { SheetFault } {
+    if placed.is_empty() { return Sheet.empty() }
+    let top = placed[0].row
+    let left = placed[0].column
+    let bottom = top
+    let right = left
+    for cell in placed {
+        top = std.num.min(top, cell.row)
+        left = std.num.min(left, cell.column)
+        bottom = std.num.max(bottom, cell.row)
+        right = std.num.max(right, cell.column)
+    }
+    let rows = (bottom - top).to_u64() + 1
+    let columns = (right - left).to_u64() + 1
+    let wanted = rows * columns
+    if wanted > MAX_CELLS { fail sheet_fault("Cell limit exceeded ($wanted cells requested, max $MAX_CELLS)") }
+    let slots = std.Vec.filled<u32>(wanted, 0)
+    let cells: Vec<Cell> = []
+    cells.reserve(placed.len())
+    for cell in move placed {
+        let at = (cell.row - top).to_u64() * columns + (cell.column - left).to_u64()
+        cells.push(cell.value.clone())
+        slots[at] = cells.len().to_u32()
+    }
+    Sheet { rows, columns, slots, cells }
+}
+
+@derive(Copy, Eq)
+priv enum CellFormat {
+    Other
+    DateTime
+    TimeDelta
+}
+
+priv fn builtin_format(id: str) -> CellFormat {
+    let code: Option<u64> = try std.num.parse_u64(id)
+    if !(code is .Some(value) && "$value" == id) { return .Other }
+    format_of_code(code ?? 0)
+}
+
+priv fn format_of_code(code: u64) -> CellFormat {
+    if code == 46 { return .TimeDelta }
+    let is_date = (code >= 14 && code <= 22) || (code >= 27 && code <= 36) || code == 45 || code == 47 || (code >= 50 && code <= 58)
+    if is_date { .DateTime } else { .Other }
+}
+
+priv fn is_hms(c: u32) -> bool { c == 'm' || c == 'h' || c == 's' || c == 'M' || c == 'H' || c == 'S' }
+
+priv fn is_date_letter(c: u32) -> bool { is_hms(c) || c == 'd' || c == 'y' || c == 'D' || c == 'Y' }
+
+priv fn ascii_low(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn custom_format(format: str) -> CellFormat {
+    let escaped = false
+    let quoted = false
+    let brackets: u64 = 0
+    let prev: u32 = ' '
+    let hms = false
+    let half_day = false
+    for c: u32 in format.chars() {
+        if escaped {
+            escaped = false
+        } else if quoted {
+            if c == '"' { quoted = false }
+        } else if c == '_' || c == '\\' || c == '*' {
+            escaped = true
+        } else if c == '"' {
+            quoted = true
+        } else if c == ';' {
+            return .Other
+        } else if c == '[' {
+            brackets += 1
+        } else if c == ']' {
+            if brackets == 1 && hms { return .TimeDelta }
+            if brackets > 0 { brackets -= 1 }
+        } else if brackets == 0 && !half_day && (c == 'a' || c == 'A') {
+            half_day = true
+        } else if brackets == 0 && half_day && (c == 'p' || c == 'm' || c == '/' || c == 'P' || c == 'M') {
+            return .DateTime
+        } else if brackets == 0 && !half_day && is_date_letter(c) {
+            return .DateTime
+        } else if !(hms && ascii_low(c) == ascii_low(prev)) {
+            hms = prev == '[' && is_hms(c)
+        }
+        prev = c
+    }
+    .Other
+}
+
+priv fn number_cell(value: f64, format: CellFormat, from_1904: bool) -> Cell {
+    if format is .Other { .Float { value } } else { .Moment { value, from_1904 } }
+}
+
+priv fn whole_cell(value: i64, format: CellFormat, from_1904: bool) -> Cell {
+    if format is .Other { .Int { value } } else { .Moment { value: value.to_f64(), from_1904 } }
+}
+
+priv fn saturated_i64(value: f64) -> i64 {
+    if std.f64.is_nan(value) { return 0 }
+    if value >= 9223372036854775808.0 { return std.i64.MAX }
+    if value <= -9223372036854775808.0 { return std.i64.MIN }
+    value.to_i64()
+}
+
+priv fn serial_micros(value: f64, from_1904: bool) -> Option<i64> {
+    let days = if from_1904 { value + EPOCH_1904_DAYS } else { value }
+    if !(days >= 60.0) { days += 1.0 }
+    let millis = saturated_i64((days * 86400000.0).round())
+    let day = floor_div(millis, DAY_MILLIS) + EXCEL_EPOCH_DAY
+    if !is_chrono_day(day) { return .None }
+    .Some((millis - floor_div(millis, DAY_MILLIS) * DAY_MILLIS) * 1000 + day * DAY_MICROS)
+}
+
+priv fn iso_micros(raw: str) -> Option<i64> {
+    let text = std.text.trim(raw)
+    let strict = parse_moment(text, 'T')
+    if strict.is_some() { return strict }
+    let spaced = parse_moment(text, ' ')
+    if spaced.is_some() { return spaced }
+    let day = parse_day(text)?
+    .Some(day * DAY_MICROS)
+}
+
+priv fn plain_float(value: f64) -> str {
+    if std.f64.is_nan(value) { return "NaN" }
+    let text = dv.pycompat.float_repr(value)
+    let minus = if text.starts_with("-") { "-" } else { "" }
+    let body = text.replace("-", "")
+    if body == "inf" { return "${minus}inf" }
+    let found: Option<u64> = try body.find("e")
+    let .Some(split) = found else {
+        if body.ends_with(".0") { return "$minus${body[0..body.len() - 2]}" }
+        return "$minus$body"
+    }
+    let whole = body[0..split].clone()
+    let digits = whole.replace(".", "")
+    let exponent = body[split + 1..].clone()
+    let power: Option<u64> = try std.num.parse_u64(exponent.replace("+", ""))
+    let size = power ?? 0
+    if text.contains("e-") {
+        let out = "${minus}0."
+        for _ in 1..size { out.push("0") }
+        out.push(digits)
+        return out
+    }
+    let out = "$minus$digits"
+    for _ in digits.len()..size + 1 { out.push("0") }
+    out
+}
+
+priv fn cell_shown(cell: Cell) -> str {
+    match cell {
+        .Empty => ""
+        .Int { value } => "$value"
+        .Float { value } | .Moment { value, .. } => plain_float(value)
+        .Text { value } | .IsoMoment { value } | .Fault { value } => value.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+    }
+}

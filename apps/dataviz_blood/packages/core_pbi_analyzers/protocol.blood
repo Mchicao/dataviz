@@ -1,0 +1,46 @@
+namespace dv.core_pbi_analyzers
+
+pub const PROTOCOL: str = "dataviz.core_pbi_analyzers.v1"
+pub const MAX_REQUEST_BYTES: u64 = 67108864
+
+priv fn dispatch(op: str, payload: std.json.Value) -> std.json.Value fails { Failure } {
+    match op {
+        "pbix_partial_build_ast" => build(payload)?,
+        "pbix_report_layout" => report_layout(payload)?,
+        "migration_pipeline_security_nodes" => security_nodes(payload)?,
+        "pbir_logic_normalize_and_build" => pbir(payload)?,
+        "custom_visual_validate_and_cost" => custom_visual(payload)?,
+        "fidelity_compute_summary" => fidelity(payload)?,
+        "provenance_hash_and_sanitize" => provenance(payload)?,
+        _ => fail rejected("unknown_operation"),
+    }
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Failure } {
+    if input.len() > MAX_REQUEST_BYTES || !within_scan_budget(input) { fail rejected("budget_exceeded") }
+    let .Some(request) = parse(input, .Reject) else { fail rejected("invalid_request") }
+    if !within_tree_budget(request) { fail rejected("budget_exceeded") }
+    if !request.is_object() || request.len() != 3 || !is_text(at(request, "protocol"), PROTOCOL) { fail rejected("invalid_request") }
+    let op = at(request, "op").as_str() ?? { fail rejected("invalid_request") }
+    let payload = at(request, "payload")
+    if !payload.is_object() { fail rejected("invalid_request") }
+    let result = dispatch(op, payload)?
+    let response = record([("protocol", text(PROTOCOL)), ("status", text("ok")), ("result", result)])
+    if !within_tree_budget(response) { fail rejected("budget_exceeded") }
+    response
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = execute(input) catch {
+        Failure.Rejected { reason } => record([("protocol", text(PROTOCOL)), ("status", text("rejected")), ("reason", text(reason))]),
+        Failure.Domain { class, message } => record([
+            ("protocol", text(PROTOCOL)),
+            ("status", text("error")),
+            ("class", text(class)),
+            ("message", text(message)),
+        ]),
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(response.encode())
+    out
+}

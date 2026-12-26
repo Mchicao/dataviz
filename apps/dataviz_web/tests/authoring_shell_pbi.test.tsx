@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
+import LocalViewerEntry from '../src/authoring/LocalViewerEntry';
 import {
   VisualAuthoringEditor,
   createAuthoringDocument,
@@ -15,6 +16,26 @@ afterEach(() => {
 const inspector = () => screen.getByRole('complementary', { name: 'Propiedades y modelo' });
 
 describe('Barra de páginas estilo Power BI', () => {
+  it('opens every saved page in the local viewer, including an empty page', async () => {
+    const storageKey = 'pages-viewer';
+    const editor = render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey={storageKey} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar barras' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar página' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar un KPI' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Agregar página' }));
+    editor.unmount();
+
+    render(<LocalViewerEntry storageKey={storageKey} />);
+    const nav = within(await screen.findByRole('navigation', { name: 'Páginas del reporte' }));
+    expect(screen.getByRole('region', { name: 'Canvas' }).querySelector('[data-visual-kind="bar"]')).toBeTruthy();
+    fireEvent.click(nav.getByRole('button', { name: 'Página 2' }));
+    expect(screen.getByRole('region', { name: 'Página 2' }).querySelector('[data-visual-kind="card"]')).toBeTruthy();
+    expect(within(screen.getByRole('region', { name: 'Página 2' })).getByText('Ventas totales')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Canvas' })).toBeNull();
+    fireEvent.click(nav.getByRole('button', { name: 'Página 3' }));
+    expect(screen.getByRole('region', { name: 'Página 3' }).querySelector('article')).toBeNull();
+  });
+
   it('agrega una página desde la barra inferior y la activa', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey="pages-add" />);
     fireEvent.click(screen.getByRole('button', { name: 'Agregar página' }));
@@ -23,7 +44,7 @@ describe('Barra de páginas estilo Power BI', () => {
     expect(getHeadVersion(saved).presentation_ir.pages).toHaveLength(2);
     expect(getHeadVersion(saved).presentation_ir.pages[1].display_name).toBe('Página 2');
     expect(screen.getByRole('tab', { name: 'Página 2' }).getAttribute('aria-selected')).toBe('true');
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('renomina una página con doble clic y conserva la versión previa', () => {
@@ -38,7 +59,7 @@ describe('Barra de páginas estilo Power BI', () => {
     const saved = loadDraft(window.localStorage, 'pages-rename')!;
     expect(getHeadVersion(saved).presentation_ir.pages[0].display_name).toBe('Vista General');
     expect(screen.getByRole('tab', { name: 'Vista General' })).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 });
 
@@ -57,20 +78,6 @@ describe('HUD de zoom y barra de herramientas limpia', () => {
 });
 
 describe('Asistente minimizable', () => {
-  it('colapsa a una tira y conserva el texto al expandir', async () => {
-    render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} />);
-    const prompt = await screen.findByRole('textbox', { name: 'Describe el dashboard' });
-    const panel = screen.getByRole('region', { name: 'Asistente de diseño' });
-    fireEvent.change(prompt, { target: { value: 'crea un resumen' } });
-
-    fireEvent.click(within(panel).getByRole('button', { name: 'Minimizar asistente' }));
-    expect(within(screen.getByRole('button', { name: 'Expandir asistente' })).queryByRole('textbox', { name: 'Describe el dashboard' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Expandir asistente' }));
-    const expanded = screen.getByRole('region', { name: 'Asistente de diseño' });
-    expect((within(expanded).getByRole('textbox', { name: 'Describe el dashboard' }) as HTMLInputElement).value).toBe('crea un resumen');
-  });
-
   it('los paneles laterales ajustan su ancho arrastrando el borde', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} />);
     const resizer = [...document.querySelectorAll('.dv-pane-resizer')][0] as HTMLElement;

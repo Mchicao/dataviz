@@ -1,0 +1,55 @@
+namespace dv.service_insight
+
+pub fn safe_artifact_segment(value: str, field: str) -> str fails { dv.service_core.ServiceError } {
+    let cleaned = trimmed(value)
+    let valid = !cleaned.is_empty() && cleaned.len() <= 255 && cleaned != "." && cleaned != ".."
+    for i in 0..cleaned.len() {
+        let b = cleaned.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' { valid = false }
+    }
+    if !valid { fail bad_request("Invalid artifact key segment '$field': must be 1-255 characters of [A-Za-z0-9._-].") }
+    cleaned
+}
+
+pub fn artifact_key(resource: dv.service_http.ResourceRef, name: Option<str>) -> str fails { dv.service_core.ServiceError } {
+    let parts: Vec<str> = [safe_artifact_segment(resource.tenant_id, "tenant_id")?, safe_artifact_segment(resource.organization_id, "organization_id")?]
+    if resource.project_id is .Some(project) && !project.is_empty() { parts.push(safe_artifact_segment(project, "project_id")?) }
+    let version = resource.version_id ?? ""
+    if name.is_some() || !version.is_empty() { parts.push(safe_artifact_segment(version, "version_id")?) }
+    let .Some(blob) = name else { return "${joined(parts, "/")}/" }
+    parts.push(safe_artifact_segment(blob, "name")?)
+    joined(parts, "/")
+}
+
+pub fn artifact_immutable_error() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("Artifact version is immutable.", 409, "ARTIFACT_IMMUTABLE")
+}
+
+priv fn require_same_tenant(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+    if principal.tenant_id != resource.tenant_id { fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub fn put_artifact(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, name: str, data: [u8]) -> str needs { Objects } fails { dv.service_core.ServiceError } {
+    require_same_tenant(principal, resource)?
+    let key = artifact_key(resource, .Some(name.clone()))?
+    if !Objects.put_if_absent(key, data)? { fail artifact_immutable_error() }
+    key
+}
+
+pub fn get_artifact(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, name: str) -> Vec<u8> needs { Objects } fails { dv.service_core.ServiceError } {
+    require_same_tenant(principal, resource)?
+    Objects.get(artifact_key(resource, .Some(name.clone()))?)?
+}
+
+priv fn last_segment(key: str) -> str {
+    let out = key.clone()
+    for part in key.split("/") { out = part.clone() }
+    out
+}
+
+pub fn latest_artifact(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, prefix_name: str) -> Option<str> needs { Objects } fails { dv.service_core.ServiceError } {
+    require_same_tenant(principal, resource)?
+    let keys = sorted_set(Objects.list(artifact_key(resource, .Some(prefix_name.clone()))?)?)
+    if keys.is_empty() { return .None }
+    .Some(last_segment(keys[keys.len() - 1]))
+}

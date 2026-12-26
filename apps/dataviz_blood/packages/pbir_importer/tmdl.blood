@@ -1,0 +1,291 @@
+namespace dv.pbir_importer
+
+priv const FENCE: str = "\u{60}\u{60}\u{60}"
+priv const UNTERMINATED: str = "Unterminated fenced TMDL expression"
+
+priv struct Block {
+    keyword: str
+    name: str
+    signature: str
+    inline: str
+    expression: str
+    properties: std.BTreeMap<str, str>
+    children: Vec<Block>
+    raw: str
+}
+
+priv fn prop(b: Block, key: str) -> str { b.properties.get_cloned(key) ?? "" }
+
+priv fn given(b: Block, key: str) -> Option<str> { b.properties.get_cloned(key) }
+
+priv fn properties_json(b: Block) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for key in b.properties.keys_cloned() { out.push((key.clone(), .Str(prop(b, key)))) }
+    obj(out)
+}
+
+priv fn child(b: Block, keyword: str) -> Option<Block> {
+    for c in b.children {
+        if c.keyword == keyword { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn payload(b: Block) -> std.json.Value {
+    let children: Vec<std.json.Value> = []
+    for c in b.children {
+        children.push(obj([("keyword", .Str(c.keyword.clone())), ("name", .Str(c.name.clone())),
+            ("properties", properties_json(c)), ("expression", .Str(c.expression.clone()))]))
+    }
+    obj([("keyword", .Str(b.keyword.clone())), ("name", .Str(b.name.clone())), ("expression", .Str(b.expression.clone())),
+        ("properties", properties_json(b)), ("raw_text", .Str(b.raw.clone())), ("children", arr(children))])
+}
+
+priv fn indent(line: str, legacy: bool) -> u64 {
+    let tabs: u64 = 0
+    let spaces: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == '\t' { tabs += 1 } else if line.byte(i) == ' ' { spaces += 1 } else { break }
+    }
+    if legacy && tabs > 0 { tabs } else { tabs + spaces / 4 }
+}
+
+priv fn unquote(name: str) -> str {
+    if name.len() >= 2 && name.starts_with("'") && name.ends_with("'") {
+        return name[1..name.len() - 1].clone().replace("''", "'")
+    }
+    name.clone()
+}
+
+priv fn word(content: str) -> str {
+    let i: u64 = 0
+    while i < content.len() {
+        let point = std.text.decode_char(content, i)
+        if dv.pycompat.is_space(point.c) { break }
+        i += point.len
+    }
+    content[0..i].clone()
+}
+
+priv fn header(content: str, line: str) -> Block {
+    let keyword = word(content)
+    let rest = dv.pycompat.strip(content[keyword.len()..])
+    let quoted = false
+    let pos: u64 = 0
+    let name = rest.clone()
+    let expr = ""
+    while pos < rest.len() {
+        let c = rest.byte(pos)
+        if c == '\'' {
+            if quoted && pos + 1 < rest.len() && rest.byte(pos + 1) == '\'' {
+                pos += 2
+                continue
+            }
+            quoted = !quoted
+        } else if c == '=' && !quoted {
+            name = dv.pycompat.strip(rest[0..pos])
+            expr = dv.pycompat.strip(rest[pos + 1..])
+            break
+        }
+        pos += 1
+    }
+    Block { keyword, name: unquote(name), signature: rest, inline: expr.clone(), expression: expr,
+        properties: std.BTreeMap.new<str, str>(), children: [], raw: line.clone() }
+}
+
+priv fn known(key: str) -> bool {
+    match key {
+        "model" | "role" | "tablePermission" | "table" | "column" | "calculatedColumn" | "calculatedTableColumn"
+        | "measure" | "partition" | "hierarchy" | "relationship" | "expression" | "annotation" | "culture"
+        | "perspective" | "queryGroup" | "var" | "refreshPolicy" | "detailRowsDefinition" | "group"
+        | "modelExtensions" | "linguisticMetadata" | "dataSource" | "providerDataSource" | "structuredDataSource"
+        | "changedProperty" | "removedProperty" | "extendedProperty" | "alternateOf" => true,
+        _ => false,
+    }
+}
+
+priv fn identifier_len(content: str) -> u64 {
+    let i: u64 = 0
+    while i < content.len() {
+        let c = content.byte(i)
+        if !ascii_letter(c) && c != '_' && !(i > 0 && digit(c)) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn property(content: str) -> Option<(str, str)> {
+    let n = identifier_len(content)
+    if n == 0 || known(content[0..n]) { return .None }
+    let rest = dv.pycompat.strip(content[n..])
+    if !rest.starts_with(":") { return .None }
+    .Some((content[0..n].clone(), dv.pycompat.strip(rest[1..])))
+}
+
+priv fn metadata_line(content: str) -> bool {
+    let n = identifier_len(content)
+    if n > 0 && (n == content.len() || dv.pycompat.lstrip(content[n..]).starts_with(":")) { return true }
+    let keyword = word(content)
+    keyword != "var" && known(keyword)
+}
+
+priv fn indent_width(line: str) -> u64 {
+    let width: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == '\t' { width += 4 } else if line.byte(i) == ' ' { width += 1 } else { break }
+    }
+    width
+}
+
+priv fn strip_indent(line: str, width: u64) -> str {
+    let removed: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && removed < width {
+        if line.byte(at) == '\t' { removed += 4 } else if line.byte(at) == ' ' { removed += 1 } else { break }
+        at += 1
+    }
+    let out = " ".repeat(if removed > width { removed - width } else { 0 })
+    out.push(line[at..])
+    out
+}
+
+priv fn trim_indent(line: str) -> str {
+    let start: u64 = 0
+    let end = line.len()
+    while start < end && (line.byte(start) is ' ' | '\t') { start += 1 }
+    while end > start && (line.byte(end - 1) is ' ' | '\t') { end -= 1 }
+    line[start..end].clone()
+}
+
+priv fn join_lines(lines: Vec<str>, start: u64, end: u64) -> str {
+    let out = ""
+    for i in start..end {
+        if i > start { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn legacy_expression(lines: Vec<str>, mut at: u64, mut block: Block, level: u64) -> str fails { Error } {
+    let fenced = block.inline == FENCE
+    let body: Vec<str> = []
+    while at < lines.len() {
+        let line = lines[at]
+        let stripped = dv.pycompat.strip(line)
+        if stripped.is_empty() {
+            at += 1
+            continue
+        }
+        if !fenced && indent(line, true) <= level { break }
+        at += 1
+        block.raw.push("\n")
+        block.raw.push(line)
+        if fenced && stripped == FENCE { return join_lines(body, 0, body.len()) }
+        let item = trim_indent(line)
+        if item != FENCE { body.push(move item) }
+    }
+    if fenced { fail .Refused(UNTERMINATED) }
+    join_lines(body, 0, body.len())
+}
+
+priv fn expression(lines: Vec<str>, mut at: u64, b: Block, level: u64) -> str fails { Error } {
+    let start = at
+    let body: Vec<str> = []
+    if b.inline == FENCE {
+        while at < lines.len() && dv.pycompat.strip(lines[at]) != FENCE { at += 1 }
+        if at == lines.len() { fail .Refused(UNTERMINATED) }
+        let end = at
+        let boundary = indent_width(lines[end])
+        at += 1
+        for i in start..end {
+            if !dv.pycompat.strip(lines[i]).is_empty() && indent_width(lines[i]) < boundary {
+                return "$FENCE\n${join_lines(lines, start, end)}\n${lines[end]}"
+            }
+            body.push(strip_indent(lines[i], boundary))
+        }
+        let result = join_lines(body, 0, body.len())
+        return if result.is_empty() { FENCE } else { result }
+    }
+    let offset: u64 = if !b.name.is_empty() || known(b.keyword) { 2 } else { 1 }
+    let boundary = (level + offset) * 4
+    while at < lines.len() {
+        let line = lines[at]
+        if dv.pycompat.strip(line).is_empty() {
+            body.push("")
+        } else if indent_width(line) < boundary {
+            break
+        } else {
+            body.push(strip_indent(line, boundary))
+        }
+        at += 1
+    }
+    let result = dv.pycompat.rstrip(join_lines(body, 0, body.len()))
+    if at < lines.len() && indent_width(lines[at]) > level * 4 && !metadata_line(dv.pycompat.strip(lines[at])) {
+        return "=\n$result"
+    }
+    if result.is_empty() { "=" } else { result }
+}
+
+priv struct Frame {
+    start: u64
+    level: u64
+    legacy: bool
+    block: Block
+}
+
+priv fn parse_block(lines: Vec<str>, mut at: u64, security: bool) -> Frame fails { Error } {
+    let start = at
+    let content = dv.pycompat.strip(lines[at])
+    let b = header(content, lines[at])
+    let legacy = security || b.keyword == "role" || b.keyword == "tablePermission"
+    let level = indent(lines[at], legacy)
+    at += 1
+    if b.inline == FENCE || (content.ends_with("=") && b.inline.is_empty()) {
+        let expr = if legacy { legacy_expression(lines, mut at, mut b, level)? } else { expression(lines, mut at, b, level)? }
+        b.expression = move expr
+    } else if !b.inline.is_empty() && !legacy {
+        let following = at
+        while following < lines.len() && dv.pycompat.strip(lines[following]).is_empty() { following += 1 }
+        if following < lines.len() && indent_width(lines[following]) >= (level + 2) * 4 {
+            b.expression = "=${b.inline}"
+            b.inline = b.expression.clone()
+        }
+    }
+    Frame { start, level, legacy, block: b }
+}
+
+priv fn parse_tmdl(text: str) -> Vec<Block> fails { Error } {
+    let lines = dv.pycompat.splitlines(text)
+    let stack: Vec<Frame> = []
+    let out: Vec<Block> = []
+    let at: u64 = 0
+    while at < lines.len() || !stack.is_empty() {
+        if at < lines.len() && dv.pycompat.strip(lines[at]).is_empty() {
+            at += 1
+            continue
+        }
+        if stack.is_empty() {
+            stack.push(parse_block(lines, mut at, false)?)
+            continue
+        }
+        let top = stack.len() - 1
+        let legacy = stack[top].legacy
+        if at == lines.len() || indent(lines[at], legacy) <= stack[top].level {
+            let frame = stack.pop() catch { _ => fail .InvalidInput }
+            if !legacy {
+                let end = at
+                while end > frame.start && dv.pycompat.strip(lines[end - 1]).is_empty() { end -= 1 }
+                frame.block.raw = join_lines(lines, frame.start, end)
+            }
+            if stack.is_empty() { out.push(frame.block) } else { stack[top - 1].block.children.push(frame.block) }
+        } else if property(dv.pycompat.strip(lines[at])) is .Some((key, value)) {
+            stack[top].block.properties.insert(key.clone(), value.clone())
+            stack[top].block.raw.push("\n")
+            stack[top].block.raw.push(lines[at])
+            at += 1
+        } else {
+            stack.push(parse_block(lines, mut at, legacy)?)
+        }
+    }
+    out
+}

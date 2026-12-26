@@ -58,8 +58,24 @@ fn filter_query_payload<'a>(
     Ok(ci_get(raw, "filter", tables)?.as_object().unwrap_or(raw))
 }
 
+const AGGREGATES: [&str; 6] = ["sum", "avg", "count_distinct", "min", "max", "count"];
+
 fn filter_column(value: &Value, aliases: &HashMap<&str, &str>) -> Option<String> {
-    let column = &value["Column"];
+    if let Some(aggregation) = value.get("Aggregation") {
+        let field = filter_column(&aggregation["Expression"], aliases)?;
+        let function = *AGGREGATES.get(usize::try_from(aggregation["Function"].as_u64()?).ok()?)?;
+        return (value.as_object()?.len() == 1
+            && aggregation.as_object()?.len() == 2
+            && !field.contains(':'))
+        .then(|| {
+            format!(
+                "{}{function}:{field}",
+                dataviz_render_plan::AGGREGATE_FILTER
+            )
+        });
+    }
+    let measure = value.get("Measure").is_some();
+    let column = &value[if measure { "Measure" } else { "Column" }];
     let source = &column["Expression"]["SourceRef"];
     if value.as_object()?.len() != 1
         || column.as_object()?.len() != 2
@@ -73,8 +89,13 @@ fn filter_column(value: &Value, aliases: &HashMap<&str, &str>) -> Option<String>
         None => source["Entity"].as_str()?,
     };
     let property = column["Property"].as_str()?;
-    (!strip(entity).is_empty() && !property.is_empty() && strip(property) == property)
-        .then(|| format!("{entity}.{property}"))
+    let prefix = if measure { "measure:" } else { "" };
+    (!strip(entity).is_empty()
+        && !entity.starts_with("measure:")
+        && !(measure && entity.contains('.'))
+        && !property.is_empty()
+        && strip(property) == property)
+        .then(|| format!("{prefix}{entity}.{property}"))
 }
 
 type Bindings<'a> = (HashMap<&'a str, &'a str>, Option<String>);
@@ -153,6 +174,9 @@ pub fn decode_literal(value: &Value, tables: &Tables) -> Res<Value> {
         "false" => return Ok(Value::Bool(false)),
         _ => {}
     }
+    if let Some(moment) = datetime_text(token) {
+        return Ok(Value::String(moment.to_owned()));
+    }
     if let Some(inner) = token.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         return Ok(Value::String(inner.replace("''", "'")));
     }
@@ -173,6 +197,32 @@ pub fn decode_literal(value: &Value, tables: &Tables) -> Res<Value> {
         });
     }
     Ok(Value::String(token.to_owned()))
+}
+
+fn datetime_text(token: &str) -> Option<&str> {
+    let text = token.strip_prefix("datetime'")?.strip_suffix('\'')?;
+    let text = text
+        .split_once('.')
+        .filter(|(_, fraction)| fraction.bytes().all(|byte| byte == b'0'))
+        .map_or(text, |(seconds, _)| seconds);
+    (text.len() >= 19
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"-:T.".contains(&byte)))
+    .then_some(text)
+}
+
+fn second_span(value: &Value) -> Option<String> {
+    let span = &value["DateSpan"];
+    let literal = &span["Expression"]["Literal"];
+    (value.as_object()?.len() == 1
+        && span.as_object()?.len() == 2
+        && span["TimeUnit"] == 5
+        && literal.as_object()?.len() == 1)
+        .then(|| datetime_text(literal["Value"].as_str()?))
+        .flatten()
+        .filter(|text| text.len() == 19)
+        .map(str::to_owned)
 }
 
 fn check_finite(value: &Value) -> Res<()> {
@@ -406,12 +456,75 @@ fn embedded_filter(payload: &Map<String, Value>, target: String) -> Option<Seman
     })
 }
 
+fn either_semantics(
+    either: &Map<String, Value>,
+    aliases: &HashMap<&str, &str>,
+    card: Option<&str>,
+    tables: &Tables,
+    depth: usize,
+) -> Res<Option<Semantics>> {
+    if depth > 16 || either.len() != 2 {
+        return Ok(None);
+    }
+    let mut sides = Vec::with_capacity(2);
+    for key in ["Left", "Right"] {
+        let Some(condition) = ci_get(either, key, tables)?.as_object() else {
+            return Ok(None);
+        };
+        let Some(side) = native_condition_semantics(condition, aliases, card, tables, depth + 1)?
+        else {
+            return Ok(None);
+        };
+        sides.push(side);
+    }
+    let (Some(right), Some(left)) = (sides.pop(), sides.pop()) else {
+        return Ok(None);
+    };
+    if left.clause_target != right.clause_target {
+        return Ok(None);
+    }
+    let calculated = left.clause_target.starts_with("measure:") || left.clause_target.contains(':');
+    let present = |side: &Semantics| side.operator == "is_not_null";
+    let drops_blank = |side: &Semantics| {
+        present(side)
+            || (calculated
+                && side.operator == "not_equals"
+                && side.values.first().and_then(Value::as_f64) == Some(0.0))
+    };
+    if (present(&left) && drops_blank(&right)) || (present(&right) && drops_blank(&left)) {
+        return Ok(Some(Semantics {
+            operator: "is_not_null",
+            values: vec![],
+            clause_target: left.clause_target,
+        }));
+    }
+    let listed = |side: &Semantics| matches!(side.operator, "equals" | "in");
+    if calculated || !listed(&left) || !listed(&right) {
+        return Ok(None);
+    }
+    let mut values = left.values;
+    for value in right.values {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    Ok(Some(Semantics {
+        operator: "in",
+        values,
+        clause_target: left.clause_target,
+    }))
+}
+
 fn native_condition_semantics(
     mut condition: &Map<String, Value>,
     aliases: &HashMap<&str, &str>,
     card: Option<&str>,
     tables: &Tables,
+    depth: usize,
 ) -> Res<Option<Semantics>> {
+    if let Some(either) = ci_get(condition, "Or", tables)?.as_object() {
+        return either_semantics(either, aliases, card, tables, depth);
+    }
     let mut negated = false;
     if let Some(not) = ci_get(condition, "Not", tables)?.as_object() {
         let Some(expression) = ci_get(not, "Expression", tables)?.as_object() else {
@@ -504,6 +617,23 @@ fn native_condition_semantics(
         }
         ("comparison", 2) | ("contains" | "startswith", 1) => {
             let raw = ci_get(body, "Right", tables)?;
+            if let Some(start) = second_span(raw) {
+                let last = json!(format!("{start}.999999"));
+                let start = json!(start);
+                let compared = ci_get(body, "ComparisonKind", tables)?.as_i64();
+                return match (kind.as_str(), compared) {
+                    ("comparison", Some(0)) if !negated => result("between", vec![start, last]),
+                    ("comparison", Some(1)) if !negated => result("greater_than", vec![last]),
+                    ("comparison", Some(2)) if !negated => {
+                        result("greater_than_or_equals", vec![start])
+                    }
+                    ("comparison", Some(3)) if !negated => result("less_than", vec![start]),
+                    ("comparison", Some(4)) if !negated => {
+                        result("less_than_or_equals", vec![last])
+                    }
+                    _ => Ok(None),
+                };
+            }
             let Lit::Val(right) = literal_of(raw, tables)? else {
                 return Ok(None);
             };
@@ -524,7 +654,9 @@ fn native_condition_semantics(
                     Some(0) if negated => "not_equals",
                     Some(0) => "equals",
                     Some(1) if !negated => "greater_than",
+                    Some(2) if !negated => "greater_than_or_equals",
                     Some(3) if !negated => "less_than",
+                    Some(4) if !negated => "less_than_or_equals",
                     _ => return Ok(None),
                 },
                 "contains" if negated => "not_contains",
@@ -541,11 +673,71 @@ fn native_condition_semantics(
     }
 }
 
+fn top_n_semantics(raw: &Map<String, Value>) -> Option<Vec<Semantics>> {
+    let payload = raw.get("filter")?;
+    let [sub, outer] = payload["From"].as_array()?.as_slice() else {
+        return None;
+    };
+    let q = &sub["Expression"]["Subquery"]["Query"];
+    let [select] = q["Select"].as_array()?.as_slice() else {
+        return None;
+    };
+    let [order] = q["OrderBy"].as_array()?.as_slice() else {
+        return None;
+    };
+    let count = q["Top"].as_u64()?;
+    let name = sub["Name"].as_str()?;
+    let alias = outer["Name"].as_str()?;
+    let entity = outer["Entity"].as_str()?;
+    if [name, alias, entity].iter().any(|v| strip(v).is_empty())
+        || name == alias
+        || !(1..=10000).contains(&count)
+        || order["Direction"] != 2
+        || order.as_object()?.len() != 2
+        || q.as_object()?.len() != 5
+        || q["Version"] != 2
+        || select.as_object()?.len() != 2
+        || select["Name"].as_str()?.is_empty()
+        || q["From"].as_array()?.iter().any(|s| {
+            s.as_object()
+                .is_none_or(|obj| obj.len() != 3 || s["Type"] != 0)
+        })
+    {
+        return None;
+    }
+    let (bindings, _) = filter_bindings(&Map::new(), q.as_object()?)?;
+    let target = filter_column(raw.get("field")?, &HashMap::new())?;
+    let metric = filter_column(&order["Expression"], &bindings)?;
+    let column = json!({"Column":{"Expression":{"SourceRef":{"Source":alias}},"Property":raw["field"]["Column"]["Property"]}});
+    if target != filter_column(&json!({"Column":select["Column"]}), &bindings)?
+        || target != filter_column(&column, &HashMap::from([(alias, entity)]))?
+        || !(metric.starts_with("measure:")
+            || dataviz_render_plan::aggregate_filter(&metric)
+                .is_some_and(|(function, _)| dataviz_render_plan::ranks_by_aggregate(function)))
+        || payload
+            != &json!({
+               "Version":2,
+               "From":[{"Name":name,"Expression":{"Subquery":{"Query":q}},"Type":2},{"Name":alias,"Entity":entity,"Type":0}],
+               "Where":[{"Condition":{"In":{"Expressions":[column],"Table":{"SourceRef":{"Source":name}}}}}]
+            })
+    {
+        return None;
+    }
+    Some(vec![Semantics {
+        operator: "top_n",
+        values: vec![json!(count), json!(metric)],
+        clause_target: target,
+    }])
+}
+
 pub fn native_filter_semantics(
     raw: &Map<String, Value>,
     tables: &Tables,
     work: &mut Work,
 ) -> Res<Option<Vec<Semantics>>> {
+    if raw.get("type").is_some_and(|kind| kind == "TopN") {
+        return Ok(top_n_semantics(raw));
+    }
     let payload = filter_query_payload(raw, tables)?;
     let Some((aliases, card)) = filter_bindings(raw, payload) else {
         return Ok(None);
@@ -580,7 +772,7 @@ pub fn native_filter_semantics(
     let mut resolved = Vec::with_capacity(clauses.len());
     for condition in clauses {
         let Some(semantics) =
-            native_condition_semantics(condition, &aliases, card.as_deref(), tables)?
+            native_condition_semantics(condition, &aliases, card.as_deref(), tables, 0)?
         else {
             return Ok(None);
         };
@@ -661,4 +853,103 @@ fn relative_and_null_filters_require_exact_operands_and_bindings() {
         invalid[key] = value;
         assert!(parse(invalid).is_none());
     }
+}
+
+#[test]
+fn a_ranking_uses_a_measure_or_a_numeric_column_aggregate() {
+    let field = |kind: &str, name: &str| json!({(kind):{"Expression":{"SourceRef":{"Source":"s"}},"Property":name}});
+    let column = field("Column", "Region");
+    let ranked = |value: Value| {
+        let inner = json!({"Version":2,"From":[{"Name":"s","Entity":"Sales","Type":0}],
+            "Select":[{"Column":column["Column"],"Name":"any"}],
+            "OrderBy":[{"Direction":2,"Expression":value}],"Top":5});
+        let raw = json!({"type":"TopN",
+            "field":{"Column":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Region"}},
+            "filter":{"Version":2,"From":[{"Name":"r","Expression":{"Subquery":{"Query":inner}},"Type":2},
+                {"Name":"s","Entity":"Sales","Type":0}],
+                "Where":[{"Condition":{"In":{"Expressions":[column],"Table":{"SourceRef":{"Source":"r"}}}}}]}});
+        top_n_semantics(raw.as_object().unwrap()).map(|items| json!(items[0].values))
+    };
+    let total = |function: u64| json!({"Aggregation":{"Expression":field("Column", "Units"),"Function":function}});
+    assert_eq!(
+        ranked(field("Measure", "Units")),
+        Some(json!([5, "measure:Sales.Units"]))
+    );
+    assert_eq!(
+        ranked(total(0)),
+        Some(json!([5, "aggregate:sum:Sales.Units"]))
+    );
+    assert!(ranked(total(3)).is_none());
+    assert!(ranked(field("Column", "Units")).is_none());
+}
+
+#[test]
+fn measure_moment_and_alternative_filters_have_exact_operators() {
+    let parse = |condition: Value| {
+        let raw = json!({"filter":{"From":[{"Name":"s","Entity":"Sales","Type":0}],
+            "Where":[{"Condition":condition}]}});
+        let mut work = Work::new(10000, std::time::Instant::now() + crate::DEADLINE);
+        native_filter_semantics(raw.as_object().unwrap(), &Tables::default(), &mut work)
+            .unwrap()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| (item.clause_target, item.operator, json!(item.values)))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let field = |kind: &str, name: &str| json!({(kind):{"Expression":{"SourceRef":{"Source":"s"}},"Property":name}});
+    let literal = |value: &str| json!({"Literal":{"Value":value}});
+    let compare = |left: &Value, op: i64, right: Value| json!({"Comparison":{"ComparisonKind":op,"Left":left,"Right":right}});
+    let not = |inner: Value| json!({"Not":{"Expression":inner}});
+    let measure = field("Measure", "Revenue");
+    let column = field("Column", "Day");
+    let either = |left: Value, right: Value| json!({"Or":{"Left":left,"Right":right}});
+    let target = "measure:Sales.Revenue".to_owned();
+    assert_eq!(
+        parse(either(
+            not(compare(&measure, 0, literal("null"))),
+            not(compare(&measure, 0, literal("0L")))
+        )),
+        Some(vec![(target.clone(), "is_not_null", json!([]))])
+    );
+    assert_eq!(
+        parse(compare(&measure, 2, literal("5L"))),
+        Some(vec![(target, "greater_than_or_equals", json!([5]))])
+    );
+    let total = json!({"Aggregation":{"Expression":column,"Function":0}});
+    assert_eq!(
+        parse(compare(&total, 4, literal("5L"))),
+        Some(vec![(
+            "aggregate:sum:Sales.Day".into(),
+            "less_than_or_equals",
+            json!([5])
+        )])
+    );
+    let moment = json!({"DateSpan":{"Expression":literal("datetime'2024-01-02T03:04:05.0000000'"),"TimeUnit":5}});
+    for (op, operator, value) in [
+        (1, "greater_than", "2024-01-02T03:04:05.999999"),
+        (2, "greater_than_or_equals", "2024-01-02T03:04:05"),
+        (3, "less_than", "2024-01-02T03:04:05"),
+        (4, "less_than_or_equals", "2024-01-02T03:04:05.999999"),
+    ] {
+        assert_eq!(
+            parse(compare(&column, op, moment.clone())),
+            Some(vec![("Sales.Day".into(), operator, json!([value]))])
+        );
+    }
+    assert_eq!(
+        parse(either(
+            compare(&column, 0, literal("'a'")),
+            compare(&column, 0, literal("'b'"))
+        )),
+        Some(vec![("Sales.Day".into(), "in", json!(["a", "b"]))])
+    );
+    assert!(
+        parse(either(
+            compare(&column, 1, literal("3L")),
+            compare(&column, 0, literal("'b'"))
+        ))
+        .is_none()
+    );
 }

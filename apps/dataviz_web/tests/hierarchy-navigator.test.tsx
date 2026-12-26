@@ -20,6 +20,13 @@ test('builds a recursive hierarchy from aligned worksheet columns', () => {
   expect(roots[0].children[0].children[0].path).toEqual(['President', 'VP', 'Analyst']);
 });
 
+test('names nodes from a label column without Latin letters', () => {
+  const [root] = buildRecursiveHierarchy(recursive, {
+    'field:EmployeeId': [1], 'field:ManagerId': [null], 'field:Mark': ['?'], 'field:Office': ['Москва'],
+  }, { detail: 'field:Mark', label: 'field:Office' });
+  expect(root.label).toBe('Москва');
+});
+
 test('uses the neutral detail role for flat hierarchy levels absent as columns', () => {
   const flat: HierarchyNavigatorSpec = {
     ...recursive,
@@ -62,7 +69,7 @@ test('searches, expands and emits the selected recursive node', () => {
     }}
     sourceRoles={{}}
   />);
-  fireEvent.change(screen.getByRole('searchbox', { name: 'Search hierarchy' }), { target: { value: 'Analyst' } });
+  fireEvent.change(screen.getByRole('searchbox', { name: 'Buscar en la jerarquía' }), { target: { value: 'Analyst' } });
   fireEvent.click(screen.getByRole('button', { name: 'Analyst' }));
   expect(onSelect).toHaveBeenCalledWith({ id: '3', label: 'Analyst', path: ['President', 'VP', 'Analyst'] });
 });

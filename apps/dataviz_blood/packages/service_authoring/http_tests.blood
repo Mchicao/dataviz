@@ -1,0 +1,70 @@
+namespace dv.service_authoring
+
+priv fn request_text(name: str, args: str) -> str {
+    match (try authoring_request(name, json(args))) {
+        .Ok(found) => found.encode(),
+        .Err(problem) => "${problem.status} ${problem.code} ${problem.message}",
+    }
+}
+
+test "request bodies are strict" {
+    let refused = "400 INVALID_AUTHORING_REQUEST "
+    for key in ["approver", "confirm_high_cost", "acknowledge_high_cost", "analysis_snapshot", "expected_base_version", "render_unit_budget"] {
+        assert request_text(PROPOSE, with_path(json(PARAMETER), key, dv.semantic_authoring.string("x")).encode()) == refused
+    }
+    for args in ["[]", "{\"message\":null}", "{\"semantic_ops\":[false]}", "{\"semantic_ops\":{}}", "{\"expected_base_checksum\":42}"] {
+        assert request_text(PROPOSE, args) == refused
+    }
+    assert request_text(PROPOSE, "{}") == r#"{"semantic_ops":null,"presentation_ops":null,"interaction_ops":null,"message":"","expected_base_checksum":null}"#
+    assert request_text("preview_operations", "{\"message\":\"\"}") == refused
+    assert request_text("preview_operations", "{}") == r#"{"semantic_ops":null,"presentation_ops":null,"interaction_ops":null}"#
+    assert request_text(DASHBOARD, "{\"query\":[],\"title\":\"x\"}") == refused
+    assert request_text(DASHBOARD, "{\"query\":{}}") == refused
+    assert request_text(DASHBOARD, "{\"query\":{},\"title\":\"x\"}") == r#"{"query":{},"title":"x","version_id":null}"#
+    assert request_text("inspect_project", "{}") == refused
+}
+
+test "rate limits and server failures keep their status" {
+    let cases: [(str, u16, u16, str); 8] = [
+        ("QUOTA_EXCEEDED", 429, 429, "MCP_RATE_LIMITED"), ("MCP_RATE_LIMITED", 429, 429, "MCP_RATE_LIMITED"),
+        ("RUNTIME_MATERIALIZATION_ERROR", 500, 500, "MCP_INTERNAL_ERROR"), ("ANALYSIS_FAILED", 502, 502, "MCP_INTERNAL_ERROR"),
+        ("DATABASE_BUSY", 503, 503, "MCP_INTERNAL_ERROR"), ("INTERNAL_ERROR", 500, 500, "MCP_INTERNAL_ERROR"),
+        ("RUNTIME_MATERIALIZATION_CHANGED", 412, 400, "MCP_REQUEST_REJECTED"), ("OTHER", 418, 400, "MCP_REQUEST_REJECTED"),
+    ]
+    for (code, status, wanted_status, wanted) in cases {
+        let mapped = sanitize(error("private diagnostic", status, code))
+        assert mapped.status == wanted_status && mapped.code == wanted && !mapped.message.contains("private diagnostic")
+    }
+}
+
+test "numbers take the text the Rust service writes" {
+    let floats: [(str, str); 9] = [
+        ("24", "24.0"), ("1e16", "1e+16"), ("1e15", "1000000000000000.0"), ("0.00001", "0.00001"), ("0.000015", "0.000015"), ("1e-6", "1e-6"),
+        ("-0", "-0.0"), ("0.1", "0.1"), ("1.5e300", "1.5e+300"),
+    ]
+    for (raw, wanted) in floats { assert as_float(json(raw))?.encode() == wanted }
+    assert (try as_float(.Null)) is .Err(_)
+    let integers: [(str, str); 8] = [
+        ("3", "3"), ("3.9", "3"), ("-3.9", "-3"), ("-0.5", "-0"), ("0.0", "0"), ("1e3", "1000"), ("1e22", "10000000000000000000000"),
+        ("9007199254740993", "9007199254740993"),
+    ]
+    for (raw, wanted) in integers { assert as_integer(json(raw)).encode() == wanted }
+    assert as_count(json("-0")).is_none() && as_whole(json("-0")) == .Some(0) && as_whole(json("1.0")).is_none()
+}
+
+test "sensitive text is recognized" {
+    for text in [
+        "password=x", "pass word: PASSWORD : x", "x api-key:\u{3000}y", "paſſword=x", "toKen=x", "sqlite://u:p@host", "-----begin rsa private key-----",
+    ] { assert contains_sensitive_text(text) }
+    for text in [
+        "password", "password=", "password=  ", "=x", "mypassword=x", "my_password=x", "áᵃpassword=x", "scheme://host/u:p@x", "scheme://:p@x",
+        "scheme://u:@x", "-----begin private key-----", "-----begin x private key----", "https://example.org/a:b",
+    ] { assert !contains_sensitive_text(text) }
+}
+
+test "result sizes equal the encoded text" {
+    let sample = json(r#"{"a":[],"b":{},"c":[1,2.50,{"d":"é\n\u0001\"\\𐍈\u007f"}],"e":true,"f":null,"g":false}"#)
+    assert json_len(sample, true) == r#"{"a": [], "b": {}, "c": [1, 2.5, {"d": "\u00e9\n\u0001\"\\\ud800\udf48\u007f"}], "e": true, "f": null, "g": false}"#.len()
+    let pretty = "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1,\n    2.50,\n    {\n      \"d\": \"é\\n\\u0001\\\"\\\\𐍈\u{7f}\"\n    }\n  ],\n  \"e\": true,\n  \"f\": null,\n  \"g\": false\n}"
+    assert quoted_pretty_len(sample, 0) + 2 == quoted_len(pretty, true)
+}

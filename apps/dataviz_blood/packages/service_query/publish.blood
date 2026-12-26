@@ -1,0 +1,140 @@
+namespace dv.service_query
+
+priv const MANIFEST_LIMITS: dv.json.Limits = dv.json.Limits { max_depth: 128, max_nodes: 100000000, max_string: 1073741824, max_number_len: 1025 }
+
+priv fn fence_key(tenant: str) -> str fails { dv.service_core.ServiceError } {
+    let _ = snapshot_prefix(tenant)?
+    "tenants/$tenant/dataset-gc/fence.json"
+}
+
+priv fn fenced() -> dv.service_core.ServiceError { material("Dataset snapshot collection is fenced; recovery requires collector quiescence.") }
+
+pub fn assert_publication_unfenced(tenant: str) needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    if ObjectBackend.exists(fence_key(tenant)?)? { fail fenced() }
+}
+
+priv fn stored_manifest(path: str) -> (DatasetManifest, Vec<u8>) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let data = std.sys.Fs.read(path) catch { _ => fail io_failure() }
+    let value = dv.json.parse(data, MANIFEST_LIMITS) catch { _ => fail invalid() }
+    let manifest = manifest_fields(value) catch { Malformed { .. } => fail invalid() }
+    (manifest, data)
+}
+
+priv fn publish_manifest(m: DatasetManifest, name: str, dir: str) -> PreparedSnapshot needs { ObjectBackend, std.sys.Fs, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let hash = m.sha256()?
+    let key = "${snapshot_prefix(m.tenant_id)?}/manifests/$hash.json"
+    let body = canonical_json(m.to_value())?
+    let _ = ObjectBackend.put_if_absent(key, std.bytes.of_str(body))?
+    verify_object(key, hash, body.len(), "$dir/verify-manifest")?
+    PreparedSnapshot { manifest: m.clone(), manifest_sha256: hash, manifest_key: key, dataset_name: name.clone() }
+}
+
+priv fn resolve_logical(o: SnapshotOptions, tenant: str, source: str, name: str, logical: str, dir: str) -> PreparedSnapshot needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let prefix = snapshot_prefix(tenant)?
+    let path = "$dir/logical.json"
+    let _ = ObjectBackend.download_to("$prefix/logical/$logical.json", path, 1048576)?
+    let (m, _) = stored_manifest(path)?
+    if m.tenant_id != tenant || m.logical_content_sha256 != logical { fail material("Snapshot logical index identity mismatch") }
+    let hash = m.sha256()?
+    let key = "$prefix/manifests/$hash.json"
+    verify_object(key, hash, canonical_json(m.to_value())?.len(), "$dir/verify-manifest")?
+    verify_contents(o, tenant, m, hash, std.u64.MAX)?
+    if m.datasource != source {
+        m.datasource = source.clone()
+        return publish_manifest(m, name, dir)?
+    }
+    PreparedSnapshot { manifest: m, manifest_sha256: hash, manifest_key: key, dataset_name: name.clone() }
+}
+
+priv fn publish_staged(o: SnapshotOptions, tenant: str, source: str, name: str, dir: str, staged: StagedSnapshot) -> PreparedSnapshot needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    let prefix = snapshot_prefix(tenant)?
+    assert_publication_unfenced(tenant)?
+    let index = "$prefix/logical/${staged.logical}.json"
+    if ObjectBackend.exists(index)? { return resolve_logical(o, tenant, source, name, staged.logical, dir)? }
+    if !is_hash(staged.sha256) { fail invalid() }
+    let reference = "$prefix/blobs/sha256/${staged.sha256[..2]}/${staged.sha256}.parquet"
+    if staged.bytes > o.max_snapshot_bytes { fail too_large("Dataset exceeds snapshot byte budget.") }
+    let _ = ObjectBackend.put_file_if_absent(reference, staged.path, staged.bytes)?
+    verify_object(reference, staged.sha256, staged.bytes, "$dir/verify")?
+    let m = DatasetManifest {
+        tenant_id: tenant.clone(), datasource: source.clone(), schema: staged.schema.clone(), logical_content_sha256: staged.logical.clone(),
+        files: [DatasetFileReference { reference, sha256: staged.sha256.clone(), bytes: staged.bytes, rows: staged.rows }],
+        total_rows: staged.rows, provenance_references: [],
+    }
+    let prepared = publish_manifest(m, name, dir)?
+    let body = canonical_json(prepared.manifest.to_value())?
+    if !ObjectBackend.put_if_absent(index, std.bytes.of_str(body))? { return resolve_logical(o, tenant, source, name, staged.logical, dir)? }
+    verify_object(index, prepared.manifest_sha256, body.len(), "$dir/verify")?
+    prepared
+}
+
+priv fn check_publication(o: SnapshotOptions, tenant: str) fails { dv.service_core.ServiceError } {
+    o.validate()?
+    let _ = snapshot_prefix(tenant)?
+}
+
+priv fn check_source(tenant: str, source: str, name: str) needs { ObjectBackend } fails { dv.service_core.ServiceError } {
+    if source.is_empty() || name.is_empty() { fail invalid() }
+    assert_publication_unfenced(tenant)?
+}
+
+pub fn prepare_snapshot(o: SnapshotOptions, tenant: str, source: str, data: Dataset, schema: Option<Vec<PhysicalField>>) -> PreparedSnapshot needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc } fails { dv.service_core.ServiceError } {
+    check_publication(o, tenant)?
+    check_source(tenant, source, data.name)?
+    let dir = private_directory(o.staging_directory)?
+    defer drop_directory(dir)
+    let staged = stage_dataset(data, schema, dir, limits_of(o))?
+    publish_staged(o, tenant, source, data.name, dir, staged)?
+}
+
+pub linear struct ParquetIntake {
+    priv connection: dv.duckdb.Connection
+    priv dirs: Vec<str>
+}
+
+priv fn drop_directories(dirs: Vec<str>) needs { std.sys.Fs } {
+    for dir in dirs { drop_directory(dir) }
+}
+
+pub fn open_intake(o: SnapshotOptions, tenant: str, count: u64) -> ParquetIntake needs { std.sys.Fs, std.sys.Random, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    check_publication(o, tenant)?
+    let dirs: Vec<str> = []
+    let opened = try {
+        for _ in 0..count { dirs.push(private_directory(o.staging_directory)?) }
+        let sources: Vec<str> = [staged_source(dir) for dir in dirs]
+        open_reader(sources)?
+    }
+    match move opened {
+        .Ok(connection) => ParquetIntake { connection: move connection, dirs },
+        .Err(problem) => {
+            drop_directories(dirs)
+            fail problem
+        }
+    }
+}
+
+pub fn close_intake(move intake: ParquetIntake) needs { std.sys.Fs, dv.duckdb.Sys } {
+    let ParquetIntake { connection, dirs } = move intake
+    dv.duckdb.Connection.close(move connection)
+    drop_directories(dirs)
+}
+
+priv fn holds_staged(m: DatasetManifest, staged: StagedSnapshot) -> bool {
+    m.schema == staged.schema && m.files.len() == 1 && m.files[0].sha256 == staged.sha256 && m.files[0].rows == staged.rows
+}
+
+pub fn ParquetIntake.prepare(intake: ParquetIntake, at: u64, o: SnapshotOptions, tenant: str, source: str, input: ParquetDataset) -> PreparedSnapshot needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    check_source(tenant, source, input.name)?
+    let dir = intake.dirs[at].clone()
+    defer drop_directory(dir)
+    let staged = stage_parquet(intake.connection, input, dir, limits_of(o))?
+    let prepared = publish_staged(o, tenant, source, input.name, dir, staged)?
+    if holds_staged(prepared.manifest, staged) { SnapshotCache.mark_verified(prepared.manifest_sha256) }
+    prepared
+}
+
+pub fn prepare_parquet(o: SnapshotOptions, tenant: str, source: str, input: ParquetDataset) -> PreparedSnapshot needs { ObjectBackend, SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, dv.duckdb.Sys, std.os.Libc, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let intake = open_intake(o, tenant, 1)?
+    defer close_intake(move intake)
+    intake.prepare(0, o, tenant, source, input)?
+}

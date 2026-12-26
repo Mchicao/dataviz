@@ -1,0 +1,108 @@
+namespace dv.service_connectors
+
+priv fn serve_turns(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let accepted: Option<std.os.Fd> = (try std.sys.Net.accept(listener)).ok()
+    let .Some(fd) = move accepted else { return seen }
+    defer std.sys.Net.close_quiet(move fd)
+    for reply in replies {
+        let received = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(received.view_of()).contains("\r\n\r\n") {
+            if ((try std.sys.Net.recv_upto(fd, mut received, 4096)).ok() ?? 0) == 0 { return seen }
+        }
+        seen.push(std.text.from_utf8_lossy(received.view_of()))
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(reply))
+    }
+    seen
+}
+
+priv fn opened(url: str) -> Option<u16> needs { http.Client } {
+    let request = http.ClientRequest {
+        method: .Get, url: url.clone(), headers: http.ClientHeaders.new(), body: .Empty,
+        timeout: http.ClientTimeout { connect_ms: 3000, headers_ms: 3000, total_ms: 3000, idle_ms: 3000 },
+    }
+    let response = http.Client.open(request) catch { _ => return .None }
+    let (status, _, body) = response.into_parts()
+    let _ = try http.Client.read_body(mut body, 4096)
+    http.Client.close_body_quiet(move body)
+    .Some(status)
+}
+
+priv struct Exchanged {
+    statuses: Vec<Option<u16>>
+    seen: Vec<str>
+}
+
+priv fn exchanged(listener: std.os.Fd, rules: ProxyRules, secure: bool, urls: Vec<str>, replies: Vec<str>) -> Exchanged
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Poll, ProxyTls } fails { std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    scope {
+        let server = fork { serve_turns(listener, replies) }
+        let statuses: Vec<Option<u16>> = provide { http.DnsLookup, DualStack, SystemProxy(rules, secure), http.Client.Reactor(config) } { [opened(url) for url in urls] }
+        let nudged: Option<std.os.Fd> = (try std.sys.Net.connect(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port }, .None)).ok()
+        if move nudged is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        Exchanged { statuses, seen: server.join_ok() }
+    }
+}
+
+priv const DONE: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+test "a plain request names its whole target on every turn of a wide proxy" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, ProxyTls.Unavailable } {
+        let listener = std.sys.Net.listen(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set("proxy.test", ["::1"])
+        let rules = rules_from([("HTTP_PROXY", "http://user:pass@proxy.test:${std.sys.Net.local_port(listener)?}")])
+        let out = exchanged(listener, rules, false, ["http://store.test:9000/bucket/key?x=1", "http://store.test:9000/next"], [DONE, DONE])?
+        assert out.statuses == [.Some(200), .Some(200)] && out.seen.len() == 2
+        assert out.seen[0].starts_with("GET http://store.test:9000/bucket/key?x=1 HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+        assert out.seen[1].starts_with("GET http://store.test:9000/next HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+        assert std.text.lower(out.seen[0]).contains("\r\nhost: store.test:9000\r\n")
+    }
+}
+
+test "a secure request asks for a tunnel and never goes around a refusal" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, ProxyTls.Unavailable } {
+        let listener = std.sys.Net.listen(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let place = "user:pass@[::1]:${std.sys.Net.local_port(listener)?}"
+        let refused = exchanged(listener, rules_from([("HTTPS_PROXY", place.clone())]), true, ["https://store.test/key"], ["HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"])?
+        assert refused.statuses == [.None]
+        assert refused.seen == ["CONNECT store.test:443 HTTP/1.1\r\nHost: store.test:443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"]
+        for scheme in ["socks5"] {
+            let unsupported = exchanged(listener, rules_from([("HTTPS_PROXY", "$scheme://$place")]), true, ["https://store.test/key"], [DONE])?
+            assert unsupported.statuses == [.None] && unsupported.seen.is_empty()
+        }
+    }
+}
+
+test "an exempt host is reached directly" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs, ProxyTls.Unavailable } {
+        let listener = std.sys.Net.listen(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set("store.test", ["::1"])
+        let rules = rules_from([("HTTP_PROXY", "http://proxy.test:1"), ("NO_PROXY", "store.test")])
+        let out = exchanged(listener, rules, false, ["http://store.test:${std.sys.Net.local_port(listener)?}/key"], [DONE])?
+        assert out.statuses == [.Some(200)] && out.seen[0].starts_with("GET /key HTTP/1.1\r\n")
+    }
+}
+
+priv fn fresh_line() -> ProxiedLine {
+    ProxiedLine { host: "store.test", port: 443, authorization: "", stage: .Fresh, tunneled: false, waiting: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new() }
+}
+
+test "handshake bytes wait until the whole answer opens the tunnel" {
+    let line = fresh_line()
+    let hello: Vec<u8> = [0x16, 3, 1]
+    assert begin_sending(mut line, hello.view_of()) is .Lead { count, .. } && count == 3
+    assert begin_sending(mut line, b"more") is .Held { count } && count == 4
+    assert read_answer(mut line, b"HTTP/1.1 200 Connection established\r\nVia: x") is .More
+    assert read_answer(mut line, b"\r\n\r\n") is .Opened { waiting } && waiting.len() == 7
+    assert begin_sending(mut line, b"later") is .Pass
+    for answer in ["HTTP/1.1 2000 OK\r\n\r\n", "HTTP/1.1 204 No Content\r\n\r\n", "nonsense\r\n\r\n", "a".repeat(MAX_TUNNEL_HEAD)] {
+        let other = fresh_line()
+        let _ = begin_sending(mut other, hello.view_of())
+        assert read_answer(mut other, std.bytes.of_str(answer)) is .Refused
+    }
+}

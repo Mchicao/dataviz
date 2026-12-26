@@ -1,0 +1,91 @@
+namespace dv.dataviz_server
+
+priv layer InsightAuthorization: dv.service_insight.Authorization needs { dv.service_http.AuthorizationRepository } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        dv.service_http.Authorizer.new(false).authorize(principal, permission, resource)?
+    }
+}
+
+priv bundle InsightHost = { DatabaseHost, dv.service_http.RuntimeStore, dv.service_http.AuthorizationRepository, dv.service_query.ObjectBackend, dv.service_insight.Authorization, dv.service_insight.DocumentRecords, dv.service_insight.KnowledgeRecords, dv.service_insight.VersionAuthority }
+
+priv fn analysis_table(raw: std.json.Value) -> dv.service_insight.DatasetResult fails { dv.service_core.ServiceError } {
+    if !raw.is_object() { fail dv.service_core.ServiceError.internal("query result must be a JSON object") }
+    let columns: Vec<str> = []
+    for entry in items(raw, "columns") { if entry.as_str() is .Some(name) { columns.push(name.clone()) } }
+    let rows = items(raw, "rows")
+    for row in rows { if !row.is_object() { fail dv.service_core.ServiceError.internal("query row must be a JSON object") } }
+    dv.service_insight.DatasetResult { name: text(raw, "name"), columns, rows, has_more: field(raw, "has_more").as_bool() ?? false }
+}
+
+priv layer InsightStore(pool: sql.pg.Pool): dv.service_insight.AuthoringStore needs { DatabaseHost, dv.service_http.RuntimeStore, dv.service_http.AuthorizationRepository } {
+    fn get_authoring_state(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_state(tenant_id, project_id)?.to_value() }
+    }
+    fn get_authoring_head(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let drafts = dv.service_http.RuntimeStore.can_read_drafts(principal.tenant_id, principal.id, project_id)?
+        provide { sql.pg.Pooled(pool) } { dv.store_authoring.get_authoring_head(principal.tenant_id, project_id, !drafts)?.to_value() }
+    }
+    fn get_version(tenant_id: str, version_id: str) -> dv.service_insight.VersionRecord fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            let version = dv.store.get_version(tenant_id, version_id)?
+            let row = dv.store_authoring.query_version_row(tenant_id, version_id)?
+            dv.service_insight.VersionRecord { id: version.id, project_id: version.project_id, version_number: version.version_number, checksum: row.checksum, semantic_model: row.semantic_model, presentation_ir: row.presentation_ir, interaction_ir: row.interaction_ir }
+        }
+    }
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal) -> dv.service_insight.DatasetResult fails { dv.service_core.ServiceError } {
+        analysis_table(dv.service_http.RuntimeStore.execute_query(tenant_id, version_id, query, principal, .None)?)?
+    }
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        dv.service_http.AuthorizationRepository.authorization_grants(tenant_id, principal_id, organization_id, project_id, version_id)?
+    }
+}
+
+priv layer InsightObjects: dv.service_insight.Objects needs { dv.service_query.ObjectBackend } {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.put_if_absent(key, data)? }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.get(key)? }
+    fn delete(key: str) fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.delete(key)? }
+    fn list(prefix: str) -> Vec<str> fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.list_uploaded(prefix)?.keys_cloned() }
+}
+
+priv bundle AgentHost = { InsightHost, RuntimeHost, dv.service_connectors.ProxyTls, dv.service_http.AnalysisService, dv.service_http.AuthoringReadStore, std.tasks.Tasks }
+
+priv layer AgentApi(pool: sql.pg.Pool, api: Api): dv.service_http.NativeAnalysisAgent needs { AgentHost } {
+    fn wired() -> bool { !api.provider.api_key.is_empty() }
+    fn answer(principal: dv.service_core.Principal, project: str, question: str, version: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if api.provider.api_key.is_empty() { fail dv.service_core.ServiceError.uncorrelated(503, "ANALYSIS_AGENT_UNAVAILABLE", "Service unavailable") }
+            provide {
+                InsightStore(pool), InsightObjects, dv.service_insight.AnalysisRecords.Artifacts, dv.service_insight.SourceObserver.Artifacts,
+                dv.service_insight.ModelProvider.Zai, dv.service_insight.AnalysisProvider.Zai(api.provider), dv.service_insight.KnowledgeContext.GovernedMetric,
+                dv.service_insight.DocumentContext.Enterprise, ProposalSession(pool, api.runtime.options, .None), VerifyVisual, dv.service_insight.DashboardProposer.Bridge
+            } { dv.service_insight.answer_question(api.agent, principal, project, question, version)? }
+    }
+}
+
+priv layer BindingAccess(pool: sql.pg.Pool, cipher: Option<dv.service_catalog.CredentialCipher>): dv.service_insight.BindingCredentials needs { DatabaseHost } {
+    fn wired() -> bool { cipher.is_some() }
+    fn binding_generation(tenant_id: str, project_id: str, source_id: str) -> i64 fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.binding_generation(tenant_id, project_id, source_id)? }
+    }
+    fn allowed_principals(tenant_id: str, project_id: str, source_id: str) -> Option<Vec<str>> fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.allowed_principals(tenant_id, project_id, source_id)? }
+    }
+    fn disallowed_sources_for_reader(tenant_id: str, project_id: str, principal_id: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { service.disallowed_sources_for_reader(tenant_id, project_id, principal_id)? }
+    }
+    fn validate_commit(tenant_id: str, project_id: str, source_id: str, expected_generation: i64, document_readers: Vec<Vec<str>>) fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { let _ = service.validate_commit(tenant_id, project_id, source_id, expected_generation, document_readers)? }
+    }
+    fn invalidate_binding(tenant_id: str, project_id: str, source_id: str) fails { dv.service_core.ServiceError } {
+        let service = credential_service(cipher)?
+        defer dv.service_catalog.ConnectorCredentialService.close(move service)
+        provide { sql.pg.Pooled(pool), dv.service_catalog.ConnectorCredentialRecords.Postgres } { let _ = service.invalidate_binding(tenant_id, project_id, source_id)? }
+    }
+}

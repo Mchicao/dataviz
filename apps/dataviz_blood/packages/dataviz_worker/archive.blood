@@ -1,0 +1,354 @@
+namespace dv.dataviz_worker
+
+priv const END_BYTES: u64 = 22
+priv const MAX_COMMENT: u64 = 65535
+priv const CENTRAL_BYTES: u64 = 46
+priv const LOCAL_BYTES: u64 = 30
+priv const MAX_ENTRIES: u64 = 20000
+priv const MAX_DIRECTORY: u64 = 16777216
+priv const MAX_FIELD32: u64 = 4294967295
+priv const UNICODE_PATH: u16 = 0x7075
+priv const COPY_BYTES: u64 = 65536
+priv const DECODE_BYTES: u64 = 262144
+priv const PACKAGE_BYTES: u64 = 8589934592
+priv const TWBX_PROTOCOL: str = "dataviz.twbx_extractor.v1"
+priv const PACKAGE_MEMBERS: u64 = 10000
+
+priv struct ZipMember {
+    raw_name: Vec<u8>
+    entry: dv.service_migration.ArchiveEntry
+    crc: u32
+    compressed: u64
+    header: u64
+    mode: u32
+}
+
+priv struct ZipIndex {
+    path: str
+    size: u64
+    directory_bytes: u64
+    members: Vec<ZipMember>
+}
+
+priv fn read_block(file: std.os.Fd, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { dv.service_migration.ArchiveError } {
+    let out = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    while out.len() < size {
+        part.clear()
+        let count = std.sys.Fs.read_at(file, at + out.len(), std.num.min(size - out.len(), 1048576), mut part) catch { _ => fail .Io }
+        if count == 0 { fail .Invalid }
+        out.push_bytes(part.view_of())
+    }
+    out
+}
+
+priv fn directory_end(tail: [u8]) -> Option<u64> {
+    if tail.len < END_BYTES { return .None }
+    let at = tail.len - END_BYTES + 1
+    while at > 0 {
+        at -= 1
+        if std.bytes.load_u32_le(tail, at) != 0x06054b50 { continue }
+        if at + END_BYTES + std.bytes.load_u16_le(tail, at + 20).to_u64() == tail.len { return .Some(at) }
+    }
+    .None
+}
+
+priv fn wide_sizes(extra: [u8], mut member: ZipMember) fails { dv.service_migration.ArchiveError } {
+    let at: u64 = 0
+    while at + 4 <= extra.len {
+        let kind = std.bytes.load_u16_le(extra, at)
+        let size = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        at += 4
+        if size > extra.len - at { fail .Invalid }
+        if kind == 1 {
+            let from = at
+            for slot in 0..3 {
+                let current = if slot == 0 { member.entry.size } else if slot == 1 { member.compressed } else { member.header }
+                if current != MAX_FIELD32 { continue }
+                if from + 8 > at + size { fail .Invalid }
+                let value = std.bytes.load_u64_le(extra, from)
+                from += 8
+                if slot == 0 { member.entry.size = value } else if slot == 1 { member.compressed = value } else { member.header = value }
+            }
+        }
+        at += size
+    }
+}
+
+priv fn unix_mode(system: u8, external: u32) -> u32 {
+    if system == 3 { return external >> 16 & 0o170777 }
+    if system != 0 || external == 0 { return external >> 16 }
+    let mode: u32 = if external & 16 != 0 { 0o040775 } else { 0o100664 }
+    if external & 1 != 0 { mode & 0o177555 } else { mode }
+}
+
+priv fn is_unsafe_name(name: str) -> bool {
+    if name.contains(":") || name.contains("\u{0}") { return true }
+    let path = std.text.replace(name, "\\", "/")
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(" ") || part.ends_with(".") { return true }
+    }
+    false
+}
+
+priv fn member_name(raw: [u8], extra: [u8]) -> Vec<u8> fails { dv.service_migration.ArchiveError } {
+    let out = raw.to_vec()
+    let at: u64 = 0
+    while at + 4 <= extra.len {
+        let kind = std.bytes.load_u16_le(extra, at)
+        let size = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        at += 4
+        if size > extra.len - at { fail .Invalid }
+        if kind == UNICODE_PATH {
+            if size < 5 { fail .Invalid }
+            let name = extra[at + 5..at + size]
+            if std.bytes.load_u32_le(extra, at + 1) == std.hash.crc32(raw) && (try std.text.from_utf8_slice(name)) is .Ok(_) { out = name.to_vec() }
+        }
+        at += size
+    }
+    out
+}
+
+priv fn central_member(data: [u8], at: u64) -> (ZipMember, u64) fails { dv.service_migration.ArchiveError } {
+    if data.len - at < CENTRAL_BYTES || std.bytes.load_u32_le(data, at) != 0x02014b50 { fail .Invalid }
+    let name_at = at + CENTRAL_BYTES
+    let extra_at = name_at + std.bytes.load_u16_le(data, at + 28).to_u64()
+    let comment_at = extra_at + std.bytes.load_u16_le(data, at + 30).to_u64()
+    let next = comment_at + std.bytes.load_u16_le(data, at + 32).to_u64()
+    if next > data.len { fail .Invalid }
+    let flags = std.bytes.load_u16_le(data, at + 8)
+    let raw = member_name(data[name_at..extra_at], data[extra_at..comment_at])?
+    let name = std.text.from_utf8_slice(raw.view_of()) catch { _ => cp437_text(raw.view_of()) }
+    let member = ZipMember {
+        raw_name: raw,
+        entry: dv.service_migration.ArchiveEntry {
+            name: name.clone(),
+            original_name: name.clone(),
+            is_dir: name.ends_with("/") || name.ends_with("\\"),
+            size: std.bytes.load_u32_le(data, at + 24).to_u64(),
+            encrypted: flags & 1 == 1,
+            compression_method: std.bytes.load_u16_le(data, at + 10),
+        },
+        crc: std.bytes.load_u32_le(data, at + 16),
+        compressed: std.bytes.load_u32_le(data, at + 20).to_u64(),
+        header: std.bytes.load_u32_le(data, at + 42).to_u64(),
+        mode: unix_mode(data[at + 5], std.bytes.load_u32_le(data, at + 38)),
+    }
+    wide_sizes(data[extra_at..comment_at], mut member)?
+    (member, next)
+}
+
+priv fn check_member(member: ZipMember) fails { dv.service_migration.ArchiveError } {
+    if member.entry.encrypted || member.mode & 0o120000 == 0o120000 || is_unsafe_name(member.entry.name) { fail .Invalid }
+    let method = member.entry.compression_method
+    if method != dv.service_migration.ZIP_STORED && method != dv.service_migration.ZIP_DEFLATED { fail .Unsupported }
+}
+
+priv fn read_index(path: str, max_entries: u64, max_directory: u64) -> ZipIndex needs { std.sys.Fs } fails { dv.service_migration.ArchiveError } {
+    let file = std.sys.Fs.open(path, .Read) catch { _ => fail .Io }
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat(path) catch { _ => fail .Io }
+    let size = info.len
+    let length = std.num.min(size, MAX_COMMENT + END_BYTES)
+    let tail = read_block(file, size - length, length)?
+    let .Some(at) = directory_end(tail.view_of()) else { fail .Invalid }
+    let end = tail.view_range(at, tail.len())
+    let count = std.bytes.load_u16_le(end, 10).to_u64()
+    let directory = std.bytes.load_u32_le(end, 12).to_u64()
+    let start = std.bytes.load_u32_le(end, 16).to_u64()
+    if count > std.num.min(max_entries, MAX_ENTRIES) || directory > std.num.min(max_directory, MAX_DIRECTORY) { fail .TooLarge }
+    if start + directory + END_BYTES + std.bytes.load_u16_le(end, 20).to_u64() != size { fail .Invalid }
+    if std.bytes.load_u32_le(end, 4) != 0 || std.bytes.load_u16_le(end, 8).to_u64() != count { fail .Invalid }
+    let data = read_block(file, start, directory)?
+    let members: Vec<ZipMember> = []
+    let known = std.BTreeSet.new<Vec<u8>>()
+    let next: u64 = 0
+    for _ in 0..count {
+        let (member, following) = central_member(data.view_of(), next)?
+        if !known.insert(member.raw_name.clone()) { fail .Invalid }
+        members.push(member)
+        next = following
+    }
+    ZipIndex { path: path.clone(), size, directory_bytes: directory, members }
+}
+
+priv fn member_start(file: std.os.Fd, index: ZipIndex, member: ZipMember) -> u64 needs { std.sys.Fs } fails { dv.service_migration.ArchiveError } {
+    if member.header > index.size || index.size - member.header < LOCAL_BYTES { fail .Invalid }
+    let head = read_block(file, member.header, LOCAL_BYTES)?
+    if std.bytes.load_u32_le(head.view_of(), 0) != 0x04034b50 { fail .Invalid }
+    let start = member.header + LOCAL_BYTES + std.bytes.load_u16_le(head.view_of(), 26).to_u64() + std.bytes.load_u16_le(head.view_of(), 28).to_u64()
+    if start > index.size || member.compressed > index.size - start { fail .Invalid }
+    start
+}
+
+priv fn inflate_member(file: std.os.Fd, start: u64, member: ZipMember, sink: |[u8]| -> () fails E) -> u64
+    needs { std.sys.Fs } fails { dv.service_migration.ArchiveError, E } {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: member.entry.size })
+    let out: Vec<u8> = []
+    let written: u64 = 0
+    let head: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]
+    let _ = decoder.push_bounded(head, DECODE_BYTES, mut out) catch { _ => fail .Invalid }
+    let at: u64 = 0
+    let part = std.bytes.Bytes.new()
+    while at <= member.compressed {
+        part.clear()
+        if at < member.compressed {
+            let count = std.sys.Fs.read_at(file, start + at, std.num.min(member.compressed - at, COPY_BYTES), mut part) catch { _ => fail .Invalid }
+            if count == 0 { fail .Invalid }
+            at += count
+        } else {
+            part.push_u32_le(member.crc)
+            part.push_u32_le((member.entry.size & MAX_FIELD32).to_u32())
+            at += 1
+        }
+        let chunk = part.view_of()
+        loop {
+            let (_, made) = decoder.push_bounded(chunk, DECODE_BYTES, mut out) catch { _ => fail .Invalid }
+            if made > 0 {
+                sink(out.view_of())?
+                written += made
+                out.clear()
+            }
+            chunk = b""
+            if made < DECODE_BYTES { break }
+        }
+    }
+    loop {
+        let made = decoder.finish_bounded(DECODE_BYTES, mut out) catch { _ => fail .Invalid }
+        if made > 0 {
+            sink(out.view_of())?
+            written += made
+            out.clear()
+        }
+        if decoder.is_finished() { break }
+    }
+    written
+}
+
+priv fn store_member(file: std.os.Fd, start: u64, member: ZipMember, sink: |[u8]| -> () fails E) -> u64
+    needs { std.sys.Fs } fails { dv.service_migration.ArchiveError, E } {
+    if member.compressed != member.entry.size { fail .Invalid }
+    let at: u64 = 0
+    let sum: u32 = 0
+    let part = std.bytes.Bytes.new()
+    while at < member.compressed {
+        part.clear()
+        let count = std.sys.Fs.read_at(file, start + at, std.num.min(member.compressed - at, DECODE_BYTES), mut part) catch { _ => fail .Invalid }
+        if count == 0 { fail .Invalid }
+        sum = std.hash.crc32_from(sum, part.view_of())
+        sink(part.view_of())?
+        at += count
+    }
+    if sum != member.crc { fail .Invalid }
+    at
+}
+
+priv fn copy_member(index: ZipIndex, at: u64, max_bytes: u64, sink: |[u8]| -> () fails E) -> u64
+    needs { std.sys.Fs } fails { dv.service_migration.ArchiveError, E } {
+    if at >= index.members.len() { fail .Invalid }
+    let member = index.members[at].clone()
+    check_member(member)?
+    if member.entry.size > max_bytes { fail .TooLarge }
+    let file = std.sys.Fs.open(index.path, .Read) catch { _ => fail .Io }
+    defer std.sys.Fs.close_quiet(move file)
+    let start = member_start(file, index, member)?
+    let written = if member.entry.compression_method == dv.service_migration.ZIP_STORED {
+        store_member(file, start, member, sink)?
+    } else {
+        inflate_member(file, start, member, sink)?
+    }
+    if written != member.entry.size { fail .Invalid }
+    written
+}
+
+priv fn extract_member(index: ZipIndex, at: u64, destination: str, max_bytes: u64) -> u64 needs { std.sys.Fs } fails { dv.service_migration.ArchiveError } {
+    let target = std.sys.Fs.open(destination, .ReadWriteCreateNew) catch { _ => fail .Invalid }
+    defer std.sys.Fs.close_quiet(move target)
+    copy_member(index, at, max_bytes, { bytes => std.sys.Fs.write_all(target, bytes) catch { _ => fail .Invalid } })?
+}
+
+pub layer ArchiveReader.Live: dv.service_migration.ArchiveReader needs { std.sys.Fs } {
+    let cached: std.sync.Mutex<Option<ZipIndex>> = std.sync.Mutex.new<Option<ZipIndex>>(.None)
+
+    fn directory(archive: str, max_entries: u64, max_directory_bytes: u64) -> dv.service_migration.ArchiveDirectory fails { dv.service_migration.ArchiveError } {
+        let index = read_index(archive, max_entries, max_directory_bytes)?
+        for member in index.members { check_member(member)? }
+        cached.with { mut held => held = .Some(index.clone()) }
+        dv.service_migration.ArchiveDirectory {
+            entries: [member.entry.clone() for member in index.members],
+            declared_entries: index.members.len(),
+            directory_bytes: index.directory_bytes,
+        }
+    }
+
+    fn read(archive: str, index: u64, max_bytes: u64) -> Vec<u8> fails { dv.service_migration.ArchiveError } {
+        let known = held_index(cached, archive)?
+        let out: Vec<u8> = []
+        let _ = copy_member(known, index, max_bytes, { bytes => for i in 0..bytes.len { out.push(bytes[i]) } })?
+        out
+    }
+
+    fn extract(archive: str, index: u64, destination: str, max_bytes: u64) -> u64 fails { dv.service_migration.ArchiveError } {
+        extract_member(held_index(cached, archive)?, index, destination, max_bytes)?
+    }
+}
+
+priv fn held_index(cached: std.sync.Mutex<Option<ZipIndex>>, archive: str) -> ZipIndex needs { std.sys.Fs } fails { dv.service_migration.ArchiveError } {
+    let known = cached.with { mut held => held.clone() }
+    if known is .Some(index) && index.path == archive { return index.clone() }
+    let index = read_index(archive, std.u64.MAX, std.u64.MAX)?
+    cached.with { mut held => held = .Some(index.clone()) }
+    index
+}
+
+priv fn invalid_package() -> dv.service_core.ServiceError { dv.service_migration.invalid_migration_input("Invalid or unsafe Tableau package.") }
+
+priv fn package_entry(member: ZipMember) -> std.json.Value {
+    object([
+        ("filename", quoted(member.entry.name)),
+        ("external_attr", counted(member.mode.to_u64() << 16)),
+        ("file_size", counted(member.entry.size)),
+        ("compress_size", counted(member.compressed)),
+        ("is_dir", flag(member.entry.is_dir)),
+    ])
+}
+
+priv fn make_directory(path: str) needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    std.sys.Fs.make_dir_all(path) catch { problem => fail internal(problem.kind.message()) }
+}
+
+pub layer TableauPackageReader.Live: dv.service_migration.TableauPackageReader needs { std.Log, std.sys.Fs } {
+    fn extract_twb_from_twbx(source: str, destination: str) -> str fails { dv.service_core.ServiceError } {
+        let info = std.sys.Fs.stat(source) catch { problem => fail internal(problem.kind.message()) }
+        let index = read_index(source, PACKAGE_MEMBERS, std.u64.MAX) catch { _ => fail invalid_package() }
+        let entries: Vec<std.json.Value> = []
+        for member in index.members {
+            check_member(member) catch { _ => fail invalid_package() }
+            entries.push(package_entry(member))
+        }
+        let request = object([
+            ("protocol", quoted(TWBX_PROTOCOL)),
+            ("op", quoted("plan_extract")),
+            ("entries", listed(move entries)),
+            ("output_dir", quoted(destination)),
+            ("is_windows", flag(false)),
+            ("archive_size", counted(info.len)),
+            ("max_size_bytes", counted(PACKAGE_BYTES)),
+            ("max_ratio", decimal(100.0)),
+            ("max_ratio_text", quoted("100")),
+        ])
+        let plan = accepted(TWBX_PROTOCOL, dv.twbx_extractor.run(std.bytes.of_str(request.encode())).view_of())?
+        for item in items(plan, "plan") {
+            let .Some(at) = field(item, "index").as_u64() else { fail invalid_package() }
+            let target = std.path.join(destination, text_field(item, "relative_path") ?? fail invalid_package())
+            if is_flag(item, "is_dir") {
+                make_directory(target)?
+                continue
+            }
+            make_directory(std.path.parent(target) catch { _ => fail invalid_package() })?
+            let _ = extract_member(index, at, target, PACKAGE_BYTES) catch { _ => fail invalid_package() }
+        }
+        std.path.join(destination, text_field(plan, "twb_relative_path") ?? fail invalid_package())
+    }
+}

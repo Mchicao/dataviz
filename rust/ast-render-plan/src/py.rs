@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 pub const MAX_VALUE_DEPTH: usize = 16;
-pub const MAX_ITEMS: usize = 4096;
+pub const MAX_ITEMS: usize = 65_536;
 
 #[derive(Clone, Debug)]
 pub enum Py {

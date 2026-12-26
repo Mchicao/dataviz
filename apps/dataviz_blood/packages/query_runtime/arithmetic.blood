@@ -1,0 +1,239 @@
+namespace dv.query_runtime
+
+
+priv fn decimal_error(e: ScalarError) -> Error {
+    match e {
+        .Unsupported => .Unsupported("decimal operation outside the native exact range"),
+        .Bounds => .Resource("decimal operation exceeds bounds"),
+        .Invalid => .Evaluation("decimal operation raised"),
+    }
+}
+
+priv fn checked_integer(n: std.bigint.BigInt) -> Scalar fails { Error } {
+    if n.bit_len() * 30103 / 100000 >= 1024 && n.abs().to_str().len() > 1024 {
+        fail .Resource("integer result exceeds digit limit")
+    }
+    .Int(n.clone())
+}
+
+priv fn as_decimal(x: Scalar) -> Option<Decimal> {
+    if x is .Decimal(d) { return .Some(d.clone()) }
+    let n = int_operand(x)?
+    if n.abs().to_str().len() > 1024 { return .None }
+    .Some(Decimal { sign: n.is_neg(), coeff: n.abs(), exp: 0 })
+}
+
+priv fn float_operand(x: Scalar) -> Option<f64> fails { Error } {
+    if x is .Float(f) { return .Some(f) }
+    let .Some(n) = int_operand(x) else { return .None }
+    let f = rational.Rational.from_bigint(n).to_f64()
+    if !f.is_finite() { fail .Evaluation("int too large to convert to float") }
+    .Some(f)
+}
+
+priv fn finite(f: f64) -> Scalar fails { Error } {
+    if !f.is_finite() { fail .Unsupported("non-finite float results are not supported natively") }
+    .Float(f)
+}
+
+priv fn int_division(a: std.bigint.BigInt, b: std.bigint.BigInt) -> Scalar fails { Error } {
+    let q = rational.Rational.from_bigint_ratio(a, b) catch { std.DivByZero { .. } => fail .Evaluation("integer division raised") }
+    let f = q.to_f64()
+    if !f.is_finite() { fail .Evaluation("integer division raised") }
+    if f == 0.0 && a.is_neg() != b.is_neg() { return .Float(-0.0) }
+    .Float(f)
+}
+
+priv fn string_error() -> Error { .Resource("string result exceeds max_cell_bytes") }
+
+priv fn bounded_string(move s: str, maximum: u64) -> Scalar fails { Error } {
+    if s.len() > maximum { fail string_error() }
+    .String(s)
+}
+
+priv fn repeat_string(s: str, count: Scalar, maximum: u64) -> Scalar fails { Error } {
+    let .Some(n) = int_operand(count) else { return .Null }
+    if !n.is_pos() || s.is_empty() { return .String("") }
+    let times = n.to_u64_checked() catch { std.Overflow { .. } => fail string_error() }
+    if times > maximum / s.len() { fail string_error() }
+    .String(s.repeat(times))
+}
+
+priv fn decimal_arith(op: str, a: Decimal, b: Decimal) -> Decimal fails { ScalarError } {
+    if op == "add" || op == "sub" { decimal_add(a, b, op == "sub", 28)? }
+    else { decimal_product(a, b, op == "div")? }
+}
+
+priv fn arithmetic(op: str, left: Scalar, right: Scalar, maximum: u64) -> Scalar fails { Error } {
+    if left is .Decimal(_) || right is .Decimal(_) {
+        let .Some(a) = as_decimal(left) else { return .Null }
+        let .Some(b) = as_decimal(right) else { return .Null }
+        let result = try decimal_arith(op, a, b)
+        return match result {
+            .Ok(d) => .Decimal(d.clone()),
+            .Err(e) => fail decimal_error(e),
+        }
+    }
+    if left is .Float(_) || right is .Float(_) {
+        let lhs = float_operand(left)?
+        let rhs = float_operand(right)?
+        let .Some(a) = lhs else { return .Null }
+        let .Some(b) = rhs else { return .Null }
+        return finite(match op {
+            "add" => a + b,
+            "sub" => a - b,
+            "mul" => a * b,
+            _ => {
+                if b == 0.0 { fail .Evaluation("float division by zero") }
+                a / b
+            }
+        })?
+    }
+    if int_operand(left) is .Some(a) && int_operand(right) is .Some(b) {
+        return match op {
+            "add" => checked_integer(a.add(b))?,
+            "sub" => checked_integer(a.sub(b))?,
+            "mul" => checked_integer(a.mul(b))?,
+            _ => int_division(a, b)?,
+        }
+    }
+    match (op, left, right) {
+        ("add", .String(a), .String(b)) => bounded_string("$a$b", maximum)?,
+        ("mul", .String(s), other) | ("mul", other, .String(s)) => repeat_string(s, other, maximum)?,
+        ("sub", .Date(_), .Date(_)) => fail .Unsupported("timedelta results are not supported natively"),
+        ("sub", .DateTime(x), .DateTime(y)) if x.offset.is_some() == y.offset.is_some() => fail .Unsupported("timedelta results are not supported natively"),
+        _ => .Null,
+    }
+}
+
+priv fn compare_op(op: str, ord: Ordering) -> bool {
+    match op {
+        "gt" => ord is .Greater,
+        "gte" | "ge" => !(ord is .Less),
+        "lt" => ord is .Less,
+        _ => !(ord is .Greater),
+    }
+}
+
+priv fn binary(op: str, a: Scalar, b: Scalar, maximum: u64) -> Scalar fails { Error } {
+    match op {
+        "and" => return .Bool(truth(a) && truth(b)),
+        "or" => return .Bool(truth(a) || truth(b)),
+        "eq" => return .Bool(equal(a, b)),
+        "ne" => return .Bool(!equal(a, b)),
+        _ => {}
+    }
+    if a is .Null || b is .Null { return .Null }
+    if op == "concat" { return bounded_string("${python_text(a)?}${python_text(b)?}", maximum)? }
+    if op is "gt" | "ge" | "lt" | "le" {
+        let .Some(ord) = compare(a, b) else { return .Null }
+        return .Bool(compare_op(op, ord))
+    }
+    if op == "div" && (b is .Int(_) | .Bool(_) | .Float(_) | .Decimal(_)) && !truth(b) { return .Null }
+    arithmetic(op, a, b, maximum)?
+}
+
+priv fn aggregate_arith(op: str, a: Scalar, b: Scalar) -> Scalar fails { Error } {
+    let result = arithmetic(op, a, b, std.u64.MAX)?
+    if result is .Null { fail .Evaluation("unsupported operand types in aggregate") }
+    result
+}
+
+priv fn decimal_sum(values: Vec<Scalar>) -> Scalar fails { Error } {
+    let high: i64 = -2147483648
+    let low: i64 = 2147483647
+    for x in values {
+        let .Some(d) = as_decimal(x) else { fail .Resource("Decimal integer exceeds the digit budget") }
+        low = std.num.min(low, d.exp)
+        high = std.num.max(high, d.exp + d.coeff.to_str().len().to_i64() - 1)
+    }
+    let precision = high - low + 1 + "${values.len()}".len().to_i64()
+    if precision > 128 { fail .Unknown("Decimal sum exceeds the 128-digit precision budget.") }
+    let sum = Decimal { sign: false, coeff: std.bigint.BigInt.zero(), exp: 0 }
+    for x in values {
+        let .Some(d) = as_decimal(x) else { fail .Resource("Decimal integer exceeds the digit budget") }
+        let next = try decimal_add(sum, d, false, std.num.max(precision, 28))
+        sum = match next {
+            .Ok(result) => result.clone(),
+            .Err(e) => fail decimal_error(e),
+        }
+    }
+    .Decimal(sum)
+}
+
+priv fn sum_values(values: Vec<Scalar>) -> Scalar fails { Error } {
+    let decimals = false
+    let compatible = true
+    for x in values {
+        if x is .Decimal(_) { decimals = true }
+        else if !(x is .Int(_) | .Bool(_)) { compatible = false }
+    }
+    if decimals && compatible { return decimal_sum(values)? }
+    let sum = integer(0)
+    let small = true
+    let floating = false
+    let hi = 0.0f64
+    let lo = 0.0f64
+    for x in values {
+        if floating {
+            let .Some(f) = float_operand(x)? else { fail .Evaluation("unsupported operand types for +") }
+            let t = hi + f
+            if small {
+                if hi.abs() >= f.abs() { lo += (hi - t) + f } else { lo += (f - t) + hi }
+            }
+            hi = t
+        } else if x is .Float(f) {
+            let .Some(initial) = float_operand(sum)? else { fail .Evaluation("unsupported operand types for +") }
+            hi = initial + f
+            floating = true
+        } else {
+            let .Some(n) = int_operand(x) else { fail .Evaluation("unsupported operand types for +") }
+            sum = arithmetic("add", sum, x, std.u64.MAX)?
+            if (try n.to_i64_checked()).is_err() || (sum is .Int(total) && (try total.to_i64_checked()).is_err()) { small = false }
+        }
+    }
+    if floating { return finite(if lo != 0.0 && lo.is_finite() { hi + lo } else { hi })? }
+    sum
+}
+
+priv fn extreme(values: Vec<Scalar>, minimum: bool, label: str) -> Scalar fails { Error } {
+    let best: u64 = 0
+    for i in 1..values.len() {
+        let .Some(ord) = compare(values[i], values[best]) else { fail .Evaluation("incomparable values in $label") }
+        if (minimum && ord is .Less) || (!minimum && ord is .Greater) { best = i }
+    }
+    values[best].clone()
+}
+
+priv fn finish_values(name: str, move values: Vec<Scalar>, window: bool) -> Scalar fails { Error } {
+    if values.is_empty() { return .Null }
+    if name == "sum" { return sum_values(values)? }
+    if window { return extreme(values, name == "min", "window")? }
+    match name {
+        "avg" => aggregate_arith("div", sum_values(values)?, integer(values.len().to_i64()))?,
+        "min" | "max" => extreme(values, name == "min", name)?,
+        "median" => {
+            let failed = false
+            values.sort_by { a, b =>
+                let .Some(ord) = compare(a, b) else {
+                    failed = true
+                    return Ordering.Equal
+                }
+                ord
+            }
+            if failed { fail .Evaluation("incomparable values in median") }
+            let mid = values.len() / 2
+            if values.len() % 2 == 1 { return values[mid].clone() }
+            let sum = aggregate_arith("add", values[mid - 1], values[mid])?
+            aggregate_arith("div", sum, integer(2))?
+        }
+        _ => fail .Unsupported("unsupported aggregate ${quoted(name)}"),
+    }
+}
+
+test "compensated sum and mixed numeric identity" {
+    assert sum_values([.Float(1e16), .Float(1.0), .Float(-1e16)])? is .Float(total) && total == 1.0
+    assert equal(.Bool(true), .Decimal(parse_decimal("1.0")?))
+    assert !equal(.Float(0.1), .Decimal(parse_decimal("0.1")?))
+    assert int_division(std.bigint.BigInt.zero(), std.bigint.BigInt.from_i64(-1))? is .Float(f) && f.to_bits() == 0x8000000000000000
+}

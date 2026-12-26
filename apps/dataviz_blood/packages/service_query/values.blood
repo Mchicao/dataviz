@@ -1,0 +1,308 @@
+namespace dv.service_query
+
+pub enum Cell {
+    Scalar(dv.query_runtime.Scalar)
+    Timestamp(str)
+}
+
+pub struct Window {
+    pub has_more: bool
+    pub total: Option<u64>
+}
+
+pub struct Dataset {
+    pub name: str
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<Cell>>
+    pub window: Option<Window>
+}
+
+priv struct Encoded {
+    value: std.json.Value
+    tag: str
+}
+
+@derive(Copy, Eq)
+priv struct Stamp {
+    seconds: i64
+    nanos: i64
+    aware: bool
+}
+
+priv const FIRST_SECOND: i64 = -62135596800
+priv const LAST_SECOND: i64 = 253402300799
+priv const MAX_SCALAR_BYTES: u64 = 1048576
+
+priv fn bad_scalar() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.bad_request("Invalid dataset scalar encoding")
+}
+
+priv fn bad_declarations() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.bad_request("Invalid dataset scalar declarations")
+}
+
+priv fn whole_signed(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    if dv.pycompat.is_float_text(number.text) { return .None }
+    (try std.num.parse_i64(number.text)).ok()
+}
+
+priv fn padded(value: i64, width: u64) -> str {
+    let text = "$value"
+    if text.len() >= width { text } else { "${"0".repeat(width - text.len())}$text" }
+}
+
+priv fn day_text(day: std.time.Date) -> str {
+    "${padded(day.year.to_i64(), 4)}-${padded(day.month.to_i64(), 2)}-${padded(day.day.to_i64(), 2)}"
+}
+
+priv fn number_value(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    std.json.decode_value_bytes(std.bytes.of_str(text), 1) catch { std.json.Bad { .. } => fail bad_scalar() }
+}
+
+priv fn float_text(f: f64) -> str {
+    let text = dv.pycompat.float_repr(f)
+    let .Some(at) = (try text.find("e")).ok() else { return text }
+    if text.byte(at + 1) == '+' { return text }
+    let exponent = std.num.parse_i64(text[at + 1..]) ?? 0
+    let mantissa = text[..at].clone()
+    if exponent != -5 { return "${mantissa}e$exponent" }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${mantissa.replace("-", "").replace(".", "")}"
+}
+
+priv fn scalar_of(value: std.json.Value) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool(flag),
+        .Str { value: text } => .String(text.clone()),
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) {
+                let f = std.num.parse_f64(number.text) catch { _ => fail bad_scalar() }
+                if !f.is_finite() { fail bad_scalar() }
+                return .Float(f)
+            }
+            if number.text.len() > 1025 { fail bad_scalar() }
+            .Int(std.bigint.BigInt.parse(number.text) catch { std.Malformed { .. } => fail bad_scalar() })
+        }
+        _ => fail bad_scalar(),
+    }
+}
+
+priv fn wire_text(x: dv.query_runtime.Scalar) -> str fails { dv.service_core.ServiceError } {
+    dv.query_runtime.wire_text(x) catch { _ => fail bad_scalar() }
+}
+
+priv fn encode_cell(cell: Cell) -> Encoded fails { dv.service_core.ServiceError } {
+    match cell {
+        .Timestamp(text) => Encoded { value: string_value(text), tag: "timestamp" },
+        .Scalar(x) => match x {
+            .Null => Encoded { value: .Null, tag: "" },
+            .Bool(flag) => Encoded { value: .Bool(flag), tag: "" },
+            .Int(n) => Encoded { value: number_value(n.to_str())?, tag: "" },
+            .Float(f) => {
+                if !f.is_finite() { fail bad_scalar() }
+                Encoded { value: number_value(float_text(f))?, tag: "" }
+            }
+            .String(text) => Encoded { value: string_value(text), tag: "" },
+            .Decimal(_) => Encoded { value: string_value(wire_text(x)?), tag: "decimal" },
+            .Date(_) => Encoded { value: string_value(wire_text(x)?), tag: "date" },
+            .DateTime(_) => Encoded { value: string_value(wire_text(x)?), tag: "datetime" },
+            .Time(_) => Encoded { value: string_value(wire_text(x)?), tag: "time" },
+            .Sequence(_, _) => fail bad_scalar(),
+        },
+    }
+}
+
+pub fn Cell.value(cell: Cell) -> std.json.Value fails { dv.service_core.ServiceError } { encode_cell(cell)?.value }
+
+priv fn parsed_scalar(kind: str, text: str) -> dv.query_runtime.Scalar fails { dv.service_core.ServiceError } {
+    dv.query_runtime.parse_scalar(kind, text, MAX_SCALAR_BYTES) catch { _ => fail bad_scalar() }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+priv fn parsed_stamp(text: str) -> Stamp fails { dv.service_core.ServiceError } {
+    if text.len() < 19 || !is_ascii(text) || !(text.byte(10) is 'T' | ' ') || text.byte(13) != ':' || text.byte(16) != ':' {
+        fail bad_scalar()
+    }
+    let _ = parsed_scalar("date", text[..10].clone())?
+    let .DateTime(moment) = parsed_scalar("timestamp", text)? else { fail bad_scalar() }
+    let seconds = moment.days * 86400 + moment.seconds - (moment.offset ?? 0)
+    if moment.nanos >= 1000000000 || seconds < FIRST_SECOND || seconds > LAST_SECOND { fail bad_scalar() }
+    Stamp { seconds, nanos: moment.nanos, aware: moment.offset.is_some() }
+}
+
+priv fn timestamp_cell(text: str) -> Cell fails { dv.service_core.ServiceError } {
+    let moment = parsed_stamp(text)?
+    let precision: u64 = if moment.nanos % 1000 != 0 { 9 } else if moment.nanos != 0 { 6 } else { 0 }
+    let expected: u64 = 19 + (if precision > 0 { precision + 1 } else { 0 }) + (if moment.aware { 6 } else { 0 })
+    if text.len() != expected || text.byte(10) != 'T' { fail bad_scalar() }
+    .Timestamp(text.clone())
+}
+
+priv fn decode_cell(value: std.json.Value, tag: Option<std.json.Value>) -> Cell fails { dv.service_core.ServiceError } {
+    let .Some(declared) = tag else { return .Scalar(scalar_of(value)?) }
+    let .Some(text) = value.as_str() else { fail bad_scalar() }
+    if !is_ascii(text) { fail bad_scalar() }
+    let kind = declared.as_str() ?? ""
+    let cell: Cell = match kind {
+        "decimal" | "date" | "datetime" => .Scalar(parsed_scalar(kind, text)?),
+        "timestamp" => timestamp_cell(text)?,
+        _ => fail dv.service_core.ServiceError.bad_request("Unsupported dataset scalar declaration"),
+    }
+    if !same_value(cell.value()?, value) { fail bad_scalar() }
+    cell
+}
+
+pub fn Dataset.to_value(dataset: Dataset) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let rows: Vec<std.json.Value> = []
+    let types = json_object()
+    let typed = false
+    for i in 0..dataset.rows.len() {
+        if dataset.rows[i].len() != dataset.columns.len() { fail bad_scalar() }
+        let values = json_object()
+        let tags = json_object()
+        let tagged = false
+        for c in 0..dataset.columns.len() {
+            let encoded = encode_cell(dataset.rows[i][c])?
+            values.push(dataset.columns[c], encoded.value.clone())
+            if !encoded.tag.is_empty() {
+                tags.push(dataset.columns[c], string_value(encoded.tag))
+                tagged = true
+            }
+        }
+        rows.push(values.finish())
+        if tagged {
+            types.push("$i", tags.finish())
+            typed = true
+        }
+    }
+    let out = json_object()
+    out.push("name", string_value(dataset.name))
+    out.push("columns", strings_value(dataset.columns))
+    out.push("rows", list_value(rows))
+    if typed {
+        out.push("scalar_encoding_version", std.json.Value.from_u64(1))
+        out.push("scalar_types", types.finish())
+    }
+    out.finish()
+}
+
+priv fn without_last_columns(move dataset: Dataset, hidden: u64) -> Dataset {
+    if hidden == 0 { return dataset }
+    let count = dataset.columns.len().saturating_sub(hidden)
+    dataset.columns.truncate(count)
+    for i in 0..dataset.rows.len() { dataset.rows[i].truncate(count) }
+    dataset
+}
+
+priv fn windowed(move dataset: Dataset, limit: Option<u64>, offset: Option<u64>, cap: u64) -> Dataset fails { dv.service_core.ServiceError } {
+    let start = offset ?? 0
+    let n = std.num.min(limit ?? cap, cap)
+    let more = dataset.rows.len() > n
+    if more && (limit ?? std.u64.MAX) > cap {
+        fail dv.service_core.ServiceError.new("Query exceeds max_result_rows ($cap).", 413, "QUERY_RESULT_TOO_LARGE")
+    }
+    dataset.rows.truncate(n)
+    if limit.is_some() || offset.is_some() {
+        let total: Option<u64> = .None
+        if !more && !(start > 0 && dataset.rows.is_empty()) && dataset.rows.len() <= std.u64.MAX - start {
+            total = .Some(start + dataset.rows.len())
+        }
+        dataset.window = .Some(Window { has_more: more, total })
+    }
+    dataset
+}
+
+priv fn row_columns(data: std.json.Value, rows: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let columns: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    if data.get_view("columns") is .Some(found) && !found.is_null() {
+        columns = texts_at(data, "columns", true) catch { Malformed { .. } => fail bad_declarations() }
+        for name in columns {
+            if !seen.insert(name.clone()) { fail bad_declarations() }
+        }
+        return columns
+    }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail bad_declarations() }
+        let .Object { keys, .. } = row else { fail bad_declarations() }
+        for key in keys.view_of() {
+            if seen.insert(key.clone()) { columns.push(key.clone()) }
+        }
+    }
+    columns
+}
+
+priv fn row_index(text: str) -> Option<u64> {
+    if text.is_empty() || (text.len() > 1 && text.starts_with("0")) { return .None }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return .None }
+    }
+    (try std.num.parse_u64(text)).ok()
+}
+
+priv fn check_types(data: std.json.Value, rows: std.json.Value, columns: [str]) fails { dv.service_core.ServiceError } {
+    if data.get_view("scalar_types").is_none() && data.get_view("scalar_encoding_version").is_none() { return }
+    let version = data.get("scalar_encoding_version") ?? std.json.Value.Null
+    if (whole_number(version) ?? 0) != 1 {
+        fail dv.service_core.ServiceError.bad_request("Unsupported dataset scalar encoding version")
+    }
+    let types = data.get("scalar_types") ?? std.json.Value.Null
+    let .Object { keys, values } = types else { fail bad_declarations() }
+    let known = std.BTreeSet.new<str>()
+    for name in columns { let _ = known.insert(name.clone()) }
+    for i in 0..keys.len() {
+        let index = row_index(keys.get(i)) ?? rows.len()
+        let .Some(row) = rows.at_view(index) else {
+            fail dv.service_core.ServiceError.bad_request("Invalid dataset scalar row index")
+        }
+        let .Object { keys: tagged, .. } = values.get(i) else { fail bad_declarations() }
+        for name in tagged.view_of() {
+            if !known.contains(name) || row.get_view(name).is_none() { fail bad_declarations() }
+        }
+    }
+}
+
+pub fn decode_dataset(data: std.json.Value, name: str) -> Dataset fails { dv.service_core.ServiceError } {
+    let .Some(raw) = data.get_view("rows") else { fail bad_declarations() }
+    if !raw.is_array() { fail bad_declarations() }
+    let columns = row_columns(data, raw)?
+    check_types(data, raw, columns)?
+    let types = data.get("scalar_types") ?? std.json.Value.Null
+    let rows: Vec<Vec<Cell>> = []
+    for i in 0..raw.len() {
+        let .Some(row) = raw.at_view(i) else { fail bad_declarations() }
+        if !row.is_object() { fail bad_declarations() }
+        let tags = types.get("$i") ?? std.json.Value.Null
+        let cells: Vec<Cell> = []
+        for key in columns {
+            cells.push(decode_cell(row.get(key) ?? std.json.Value.Null, (try tags.get(key)).ok())?)
+        }
+        rows.push(move cells)
+    }
+    let title = name.clone()
+    if data.get_view("name") is .Some(given) && given.as_str() is .Some(text) { title = text }
+    Dataset { name: title, columns, rows, window: .None }
+}
+
+pub fn serialize_datasets(data: std.BTreeMap<str, Dataset>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = json_object()
+    data.for_each { name, dataset => out.push(name, dataset.to_value()?) }
+    out.finish()
+}
+
+pub fn deserialize_datasets(raw: std.json.Value) -> std.BTreeMap<str, Dataset> fails { dv.service_core.ServiceError } {
+    let out = std.BTreeMap.new<str, Dataset>()
+    let .Object { keys, values } = raw else { return out }
+    for i in 0..keys.len() {
+        if values.get(i).is_object() { out.insert(keys.get(i).clone(), decode_dataset(values.get(i), keys.get(i))?) }
+    }
+    out
+}

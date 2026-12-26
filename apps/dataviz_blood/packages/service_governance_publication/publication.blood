@@ -1,0 +1,166 @@
+namespace dv.service_governance_publication
+
+priv const SNAPSHOT_CHANGED: str = "The authoritative target version or reviewed diff changed after the candidate was created; recreate the publication candidate."
+priv const OTHER_CANDIDATE: str = "Approval belongs to a different publication candidate."
+priv const SELF_APPROVAL: str = "The publication requester cannot approve the same candidate."
+priv const CONSUMED: str = "Publication approval was already consumed by a different activation."
+
+priv fn same_member(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    let .Some(a) = left.get_view(key) else { return false }
+    let .Some(b) = right.get_view(key) else { return false }
+    python_equal(a, b)
+}
+
+priv fn resolve_snapshot(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let purpose = string(request, "purpose")?
+    let details = match purpose {
+        "create" => "candidate",
+        "verify" => "expected",
+        _ => fail rejected("bad_purpose"),
+    }
+    let payload = payload_key(request, "diff_payload")
+    require_keys(request, ["protocol", "op", "purpose", "resource", "target_version", "snapshot", payload, details])?
+    let resource = object(request, "resource")?
+    let snapshot = object(request, "snapshot")?
+    let target_version = field(request, "target_version")?
+    let same = same_member(resource, snapshot, "tenant_id")
+        && same_member(resource, snapshot, "organization_id")
+        && same_member(resource, snapshot, "project_id")
+        && same_member(request, snapshot, "target_version")
+    if !same { fail conflict("Publication version resolver returned a snapshot for a different resource/version.") }
+    let diff = payload_sha256(request, "diff_payload", "publication diff")?
+    let out = std.json.object()
+    out.push("diff_sha256", text(diff))
+    if purpose == "verify" {
+        let expected = object(request, "expected")?
+        require_keys(expected, ["snapshot_checksum", "target_checksum", "diff_sha256"])?
+        if string(expected, "snapshot_checksum")? != string(expected, "target_checksum")? { fail conflict(SNAPSHOT_CHANGED) }
+        if diff != string(expected, "diff_sha256")? { fail conflict(SNAPSHOT_CHANGED) }
+        return out.finish()
+    }
+    let draft = object(request, "candidate")?
+    require_keys(draft, ["expected_published_version", "kind", "snapshot_checksum", "requested_by"])?
+    let candidate = std.json.object()
+    candidate.push("tenant_id", field(resource, "tenant_id")?)
+    candidate.push("organization_id", field(resource, "organization_id")?)
+    candidate.push("project_id", field(resource, "project_id")?)
+    candidate.push("target_version", target_version)
+    candidate.push("expected_published_version", field(draft, "expected_published_version")?)
+    candidate.push("kind", text(kind_of(draft)?))
+    candidate.push("target_checksum", field(draft, "snapshot_checksum")?)
+    candidate.push("diff_sha256", text(diff))
+    candidate.push("requested_by", field(draft, "requested_by")?)
+    out.push("candidate", candidate.finish())
+    out.finish()
+}
+
+priv fn activation_plan(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "operation", "kind"])?
+    let rollback = kind_of(request)? == "rollback"
+    let operation = string(request, "operation")?
+    if operation == "publish" && rollback { fail conflict("Rollback candidates must use rollback().") }
+    if operation == "rollback" && !rollback { fail conflict("Publication candidates must use publish().") }
+    let out = std.json.object()
+    match operation {
+        "approve" | "publish" | "rollback" | "activate" => out.push("action", text(if rollback { "revert" } else { "publish" })),
+        "review" => {
+            let actions: Vec<str> = ["request_publish", "publish"]
+            if rollback { actions.push("revert") }
+            out.push("actions", text_list(actions))
+        }
+        _ => fail rejected("bad_operation"),
+    }
+    out.finish()
+}
+
+priv fn approval_request(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "approver_id", "candidate"])?
+    let approver = string(request, "approver_id")?
+    let candidate = object(request, "candidate")?
+    require_keys(candidate, [
+        "id", "tenant_id", "organization_id", "project_id", "target_version", "kind", "target_checksum", "diff_sha256",
+        "requested_by",
+    ])?
+    if approver == string(candidate, "requested_by")? { fail approval_error(SELF_APPROVAL) }
+    let out = std.json.object()
+    out.push("candidate_id", field(candidate, "id")?)
+    for key in ["tenant_id", "organization_id", "project_id", "target_version"] { out.push(key, field(candidate, key)?) }
+    out.push("kind", text(kind_of(candidate)?))
+    out.push("target_checksum", field(candidate, "target_checksum")?)
+    out.push("diff_sha256", field(candidate, "diff_sha256")?)
+    out.push("approved_by", text(approver))
+    out.finish()
+}
+
+priv fn approval_validation(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "candidate", "approval"])?
+    let candidate = object(request, "candidate")?
+    require_keys(candidate, ["id", "target_checksum", "diff_sha256"])?
+    let approval = field(request, "approval")?
+    if approval is .Null { fail approval_error("Human approval is required before publication.") }
+    if !approval.is_object() { fail rejected("bad_approval") }
+    require_keys(approval, ["candidate_id", "target_checksum", "diff_sha256"])?
+    if string(approval, "candidate_id")? != string(candidate, "id")? { fail approval_error(OTHER_CANDIDATE) }
+    if string(approval, "target_checksum")? != string(candidate, "target_checksum")? {
+        fail approval_error("Approval version checksum does not match the candidate.")
+    }
+    if string(approval, "diff_sha256")? != string(candidate, "diff_sha256")? {
+        fail approval_error("Approval diff hash does not match the candidate.")
+    }
+    .Null
+}
+
+priv fn same_identity(record: std.json.Value, candidate: std.json.Value) -> bool fails { Rejected } {
+    if string(record, "target_checksum")? != string(candidate, "target_checksum")? { return false }
+    if string(record, "diff_sha256")? != string(candidate, "diff_sha256")? { return false }
+    if !python_equal(field(record, "target_version")?, field(candidate, "target_version")?) { return false }
+    kind_of(record)? == kind_of(candidate)?
+}
+
+priv fn replay_fence(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "stage", "actor_id", "candidate", "record"])?
+    let stage = string(request, "stage")?
+    let actor = string(request, "actor_id")?
+    let candidate = object(request, "candidate")?
+    require_keys(candidate, ["id", "target_version", "kind", "target_checksum", "diff_sha256", "requested_by", "approval_id"])?
+    let record = object(request, "record")?
+    require_keys(record, [
+        "candidate_id", "target_version", "kind", "target_checksum", "diff_sha256", "approved_by", "approval_id",
+        "published_by",
+    ])?
+    if string(record, "candidate_id")? != string(candidate, "id")? { fail approval_error(OTHER_CANDIDATE) }
+    if !same_identity(record, candidate)? {
+        fail approval_error("Approval immutable identity does not match the publication candidate.")
+    }
+    if string(record, "approved_by")? == string(candidate, "requested_by")? { fail approval_error(SELF_APPROVAL) }
+    match stage {
+        "approve" => {
+            if string(record, "approved_by")? != actor {
+                fail conflict("Publication candidate was already approved by a different actor.")
+            }
+        }
+        "activate" => {
+            if field(candidate, "approval_id")?.as_str() is .Some(expected) {
+                if string(record, "approval_id")? != expected { fail conflict(CONSUMED) }
+            }
+            if string(record, "published_by")? != actor { fail conflict(CONSUMED) }
+        }
+        _ => fail rejected("bad_stage"),
+    }
+    .Null
+}
+
+priv fn rollback_eligibility(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "current_version", "target_version", "published_targets"])?
+    let current = field(request, "current_version")?
+    let target = field(request, "target_version")?
+    if current is .Null { fail conflict("Cannot roll back a project with no published version.") }
+    if python_equal(target, current) { fail conflict("Rollback target is already the published version.") }
+    let targets = field(request, "published_targets")?
+    if targets is .Null { return .Null }
+    let .List { items } = targets else { fail rejected("bad_published_targets") }
+    for i in 0..items.len() {
+        if python_equal(items.get(i), target) { return .Null }
+    }
+    fail conflict("Rollback target was never published by this authority.")
+}

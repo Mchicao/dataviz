@@ -1,0 +1,114 @@
+namespace dv.service_motion
+
+priv fn check_fields(value: std.json.Value, allowed: [str]) fails { dv.service_core.ServiceError } {
+    let .Object { keys, .. } = value else { fail invalid("Input should be a valid mapping") }
+    for i in 0..keys.len() {
+        let known = false
+        for name in allowed {
+            if name == keys.get(i) { known = true }
+        }
+        if !known { fail invalid("Extra inputs are not permitted") }
+    }
+}
+
+priv fn required(value: std.json.Value, key: str) -> view std.json.Value from value fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { fail invalid("Field required") }
+    found
+}
+
+priv fn present(value: std.json.Value, key: str) -> Option<view std.json.Value> from value {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+priv fn as_text(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let .Str { value: text } = value else { fail invalid("Input should be a valid string") }
+    text.clone()
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn bounded(value: std.json.Value, min: u64, max: u64) -> str fails { dv.service_core.ServiceError } {
+    let text = as_text(value)?
+    let count = char_count(text)
+    if count < min || count > max { fail invalid("String should have between $min and $max characters") }
+    text
+}
+
+priv fn reference(value: std.json.Value) -> str fails { dv.service_core.ServiceError } { bounded(value, 1, 256)? }
+
+priv fn is_lower_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_digit(b) && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn sha256_field(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let text = as_text(value)?
+    if text.len() != 64 || !is_lower_hex(text) { fail invalid("String should match pattern '^[0-9a-f]{64}$$'") }
+    text
+}
+
+priv fn string_array(value: std.json.Value, min: u64) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail invalid("Input should be a valid array") }
+    if items.len() < min { fail invalid("Array should have at least $min items") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(reference(items.get(i))?) }
+    out
+}
+
+priv fn optional_strings(value: std.json.Value, key: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { return [] }
+    string_array(found, 0)?
+}
+
+priv fn lax_float(value: std.json.Value) -> f64 fails { dv.service_core.ServiceError } {
+    let parsed: Option<f64> = match value {
+        .Number { value: number } => parse_decimal(number.text),
+        .Bool { value: flag } => .Some(if flag { 1.0 } else { 0.0 }),
+        .Str { value: text } => parse_decimal(trim(text)),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+    finite(parsed) ?? fail invalid("Input should be a valid number")
+}
+
+priv fn strict_int(value: std.json.Value) -> i64 fails { dv.service_core.ServiceError } {
+    let .Number { value: number } = value else { fail invalid("Input should be a valid integer") }
+    parse_integer(number.text) ?? fail invalid("Input should be a valid integer")
+}
+
+priv fn literal_int(value: std.json.Value, allowed: [i64]) -> i64 fails { dv.service_core.ServiceError } {
+    let problem = "Input should be one of the allowed integer literals"
+    let .Number { value: number } = value else { fail invalid(problem) }
+    let parsed: Option<i64> = if dv.pycompat.is_float_text(number.text) {
+        let .Some(float) = finite(parse_decimal(number.text)) else { fail invalid(problem) }
+        if std.f64.floor(float) == float { .Some(saturated(float)) } else { .None }
+    } else {
+        parse_integer(number.text)
+    }
+    let .Some(integer) = parsed else { fail invalid(problem) }
+    for item in allowed {
+        if item == integer { return integer }
+    }
+    fail invalid(problem)
+}
+
+priv fn is_slug(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 { return false }
+    if text.byte(0) < 'a' || text.byte(0) > 'z' { return false }
+    for i in 1..text.len() {
+        let b = text.byte(i)
+        if !is_digit(b) && !(b >= 'a' && b <= 'z') && b != '_' { return false }
+    }
+    true
+}
+
+priv fn is_color(text: str) -> bool {
+    text.len() == 7 && text.byte(0) == '#' && is_lower_hex(std.text.lower(text[1..]))
+}

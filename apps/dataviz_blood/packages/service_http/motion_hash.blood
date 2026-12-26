@@ -1,0 +1,207 @@
+namespace dv.service_http
+
+priv const MOTION: str = "INVALID_MOTION_REQUEST"
+
+priv fn snapshot_fields() -> Vec<str> {
+    [
+        "schema_version", "snapshot_id", "tenant_id", "project_id", "query_hash", "version_ref", "created_at", "expires_at", "source_refs",
+        "policy_ref", "columns", "rows", "evidence", "freshness", "source_checked_at", "source_valid_until", "lineage_refs",
+        "policy_decisions",
+    ]
+}
+
+priv fn zeros(count: i64) -> str {
+    let out = ""
+    for _ in 0..count { out.push("0") }
+    out
+}
+
+priv fn digits_and_exponent(body: str) -> (str, i64) {
+    let mark = std.text.find_byte_in(body, 0, body.len(), 'e')
+    let mantissa = body[0..mark].clone()
+    let exponent: i64 = 0
+    if mark < body.len() { exponent = parse_integer(body[mark + 1..body.len()].clone()) ?? 0 }
+    let dot = std.text.find_byte_in(mantissa, 0, mantissa.len(), '.')
+    let whole_part = mantissa[0..dot].clone()
+    let fraction = if dot < mantissa.len() { mantissa[dot + 1..mantissa.len()].clone() } else { "" }
+    let digits = "$whole_part$fraction"
+    if whole_part == "0" {
+        let skipped: u64 = 0
+        while skipped < fraction.len() && fraction.byte(skipped) == '0' { skipped += 1 }
+        digits = fraction[skipped..fraction.len()].clone()
+        exponent = exponent - skipped.to_i64() - 1
+    } else {
+        exponent = exponent + whole_part.len().to_i64() - 1
+    }
+    let end = digits.len()
+    while end > 0 && digits.byte(end - 1) == '0' { end -= 1 }
+    (digits[0..end].clone(), exponent)
+}
+
+priv fn pydantic_float(value: f64) -> str {
+    let text = dv.pycompat.float_repr(value)
+    if value == 0.0 { return text }
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let (digits, exponent) = digits_and_exponent(text[sign.len()..text.len()].clone())
+    let length = digits.len().to_i64()
+    if exponent >= -5 && exponent <= 15 {
+        if exponent >= length - 1 { return "$sign$digits${zeros(exponent - length + 1)}.0" }
+        if exponent >= 0 {
+            let split = exponent.to_u64() + 1
+            return "$sign${digits[0..split]}.${digits[split..digits.len()]}"
+        }
+        return "${sign}0.${zeros(-exponent - 1)}$digits"
+    }
+    let tail = if length > 1 { ".${digits[1..digits.len()]}" } else { "" }
+    let direction = if exponent < 0 { "-" } else { "+" }
+    "$sign${digits[0..1]}${tail}e$direction${if exponent < 0 { -exponent } else { exponent }}"
+}
+
+priv fn finite(token: str) -> f64 fails { dv.service_core.ServiceError } {
+    let number = std.num.parse_f64(token) catch { _ => fail invalid(MOTION) }
+    if !number.is_finite() { fail invalid(MOTION) }
+    number
+}
+
+priv fn seconds_stamp(token: str) -> Option<Stamp> fails { dv.service_core.ServiceError } {
+    if !dv.pycompat.is_float_text(token) {
+        return if parse_integer(token) is .Some(seconds) { stamp_from_seconds(seconds, 0) } else { .None }
+    }
+    let seconds = finite(token)?
+    let start = std.f64.floor(seconds)
+    if start > 1.0e13 || start < -1.0e13 { return .None }
+    stamp_from_seconds(std.f64.to_i64(start), std.f64.to_i64((seconds - start) * 1000000000.0))
+}
+
+priv fn normalized_timestamp(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let found: Option<Stamp> = match value {
+        .Str { value: text } => parse_rfc3339(text.replace("t", "T").replace(" ", "T").replace("z", "Z")),
+        .Number { value: number } => seconds_stamp(number.text)?,
+        _ => .None,
+    }
+    let .Some(stamp) = found else { fail invalid(MOTION) }
+    stamp_text(stamp)
+}
+
+priv fn hash_text(mut out: Output, value: std.json.Value) fails { dv.service_core.ServiceError, Unrenderable } {
+    let .Some(text) = value.as_str() else { fail invalid(MOTION) }
+    write_string(mut out, text)?
+}
+
+priv fn hash_scalar(mut out: Output, value: std.json.Value) fails { dv.service_core.ServiceError, Unrenderable } {
+    match value {
+        .Null => write_text(mut out, "null")?,
+        .Bool { value: held } => write_text(mut out, if held { "true" } else { "false" })?,
+        .Str { value: text } => write_string(mut out, text)?,
+        .Number { value: number } => {
+            let token = number.text.clone()
+            if dv.pycompat.is_float_text(token) {
+                write_text(mut out, pydantic_float(finite(token)?))?
+            } else {
+                write_text(mut out, if token == "-0" { "0" } else { token })?
+            }
+        }
+        _ => fail invalid(MOTION),
+    }
+}
+
+priv fn hash_texts(mut out: Output, value: std.json.Value) fails { dv.service_core.ServiceError, Unrenderable } {
+    if !value.is_array() { fail invalid(MOTION) }
+    write_text(mut out, "[")?
+    let item_list = list_items(value)
+    for i in 0..item_list.len() {
+        let item = item_list[i].clone()
+        if i > 0 { write_text(mut out, ",")? }
+        hash_text(mut out, item)?
+    }
+    write_text(mut out, "]")?
+}
+
+priv fn hash_row(mut out: Output, row: std.json.Value) fails { dv.service_core.ServiceError, Unrenderable } {
+    let .Object { keys, values } = row else { fail invalid(MOTION) }
+    write_text(mut out, "{")?
+    for i in 0..keys.len() {
+        if i > 0 { write_text(mut out, ",")? }
+        write_string(mut out, keys.get(i))?
+        write_text(mut out, ":")?
+        hash_scalar(mut out, values.get(i))?
+    }
+    write_text(mut out, "}")?
+}
+
+priv fn hash_evidence(mut out: Output, item: std.json.Value) fails { dv.service_core.ServiceError, Unrenderable } {
+    let names: Vec<str> = ["evidence_id", "source_ref", "observed_at", "content_hash", "query_ref"]
+    if !fields(item, names) { fail invalid(MOTION) }
+    write_text(mut out, "{")?
+    let name_list = names
+    for i in 0..name_list.len() {
+        let name = name_list[i].clone()
+        if i > 0 { write_text(mut out, ",")? }
+        write_string(mut out, name)?
+        write_text(mut out, ":")?
+        let held = member(item, name)
+        if name == "observed_at" {
+            write_string(mut out, normalized_timestamp(held)?)?
+        } else if name == "query_ref" && held.is_null() {
+            write_text(mut out, "null")?
+        } else {
+            hash_text(mut out, held)?
+        }
+    }
+    write_text(mut out, "}")?
+}
+
+priv fn hash_items(mut out: Output, value: std.json.Value, evidence: bool) fails { dv.service_core.ServiceError, Unrenderable } {
+    if !value.is_array() { fail invalid(MOTION) }
+    write_text(mut out, "[")?
+    let item_list = list_items(value)
+    for i in 0..item_list.len() {
+        let item = item_list[i].clone()
+        if i > 0 { write_text(mut out, ",")? }
+        if evidence { hash_evidence(mut out, item)? } else { hash_row(mut out, item)? }
+    }
+    write_text(mut out, "]")?
+}
+
+priv fn hash_field(mut out: Output, snapshot: std.json.Value, name: str) fails { dv.service_core.ServiceError, Unrenderable } {
+    let held = member(snapshot, name)
+    let absent = !has(snapshot, name)
+    match name {
+        "schema_version" => if absent { write_string(mut out, "1.0.0")? } else { hash_text(mut out, held)? },
+        "freshness" => if absent { write_string(mut out, "unknown")? } else { hash_text(mut out, held)? },
+        "created_at" | "expires_at" => write_string(mut out, normalized_timestamp(held)?)?,
+        "source_checked_at" | "source_valid_until" => {
+            if held.is_null() { write_text(mut out, "null")? } else { write_string(mut out, normalized_timestamp(held)?)? }
+        }
+        "source_refs" => hash_texts(mut out, held)?,
+        "columns" | "lineage_refs" | "policy_decisions" => if absent { write_text(mut out, "[]")? } else { hash_texts(mut out, held)? },
+        "rows" => if absent { write_text(mut out, "[]")? } else { hash_items(mut out, held, false)? },
+        "evidence" => hash_items(mut out, held, true)?,
+        _ => hash_text(mut out, held)?,
+    }
+}
+
+priv fn snapshot_text(snapshot: std.json.Value) -> std.bytes.Bytes fails { dv.service_core.ServiceError, Unrenderable } {
+    let names = snapshot_fields()
+    if !fields(snapshot, names) { fail invalid(MOTION) }
+    let out = Output { bytes: std.bytes.Bytes.new(), max: std.u64.MAX, sorted: false }
+    write_text(mut out, "{")?
+    let name_list = names
+    for i in 0..name_list.len() {
+        let name = name_list[i].clone()
+        if i > 0 { write_text(mut out, ",")? }
+        write_string(mut out, name)?
+        write_text(mut out, ":")?
+        hash_field(mut out, snapshot, name)?
+    }
+    write_text(mut out, "}")?
+    out.bytes
+}
+
+pub fn snapshot_digest(snapshot: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let text = try { snapshot_text(snapshot)? } catch {
+        Unrenderable { .. } => fail internal("snapshot render failure"),
+        problem => fail problem,
+    }
+    sha256_hex(text.view_of())
+}

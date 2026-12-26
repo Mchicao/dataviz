@@ -1,6 +1,8 @@
 export { CartesianVisual } from './CartesianVisual';
 export { CircularVisual } from './CircularVisual';
 export { TableVisual } from './TableVisual';
+export { SlicerVisual } from './SlicerVisual';
+export { TextVisual } from './TextVisual';
 export { TreemapVisual } from './TreemapVisual';
 export { FunnelVisual } from './FunnelVisual';
 export { GaugeVisual } from './GaugeVisual';
@@ -12,7 +14,12 @@ export { ComboVisual } from './ComboVisual';
 export { BulletVisual } from './BulletVisual';
 export { PackedBubblesVisual } from './PackedBubblesVisual';
 export { GanttVisual } from './GanttVisual';
+export { RowLimitHint } from './RowLimitHint';
+export { ImageVisual } from './ImageVisual';
 
+export { ExtendedVisual } from '../extended/ExtendedVisual';
+export { ArrangedVisual } from './ArrangedVisual';
+export { UnavailableVisualData } from '../extended/UnavailableVisualData';
 export { MatrixVisual } from '../advanced/MatrixVisual';
 export { MapVisualAdvanced } from '../advanced/MapVisualAdvanced';
 export { CustomVisual } from '../custom/CustomVisual';

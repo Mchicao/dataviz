@@ -19,6 +19,12 @@ pub(crate) const ROLES: &[&str] = &[
     "filter_target",
     "target_metric",
     "comparison_metric",
+    "detail",
+    "path",
+    "small_multiple",
+    "play",
+    "min",
+    "max",
 ];
 const AGGS: &[&str] = &[
     "sum",
@@ -30,8 +36,8 @@ const AGGS: &[&str] = &[
     "median",
 ];
 
-const MAX_COMPILE_VISITS: usize = 100_000;
-const MAX_COMPILE_DEPTH: usize = 64;
+const MAX_COMPILE_VISITS: usize = 10_000_000;
+const MAX_COMPILE_DEPTH: usize = 120;
 
 struct CompileBudget {
     remaining: usize,
@@ -107,6 +113,12 @@ struct ModelLookup<'a> {
 }
 
 impl<'a> ModelLookup<'a> {
+    fn metric_format(&self, name: &str) -> Option<&'a str> {
+        self.metrics
+            .get(name)
+            .map(|metric| s(metric, "format_string"))
+    }
+
     fn new(model: &'a Value, escapes: &'a Value) -> Self {
         let mut lookup = Self {
             escapes,
@@ -201,6 +213,23 @@ fn dependencies(
     budget.visit(depth)?;
     match s(node, "kind") {
         "opaque" => return Err("opaque expression cannot be executed".into()),
+        "modify" if s(node, "name") == "selected_value" => return Ok(()),
+        "modify" if s(node, "name") == "blend" => {
+            let secondary = s(node, "entity");
+            let mut read = BTreeSet::new();
+            for child in array(node, "children") {
+                dependencies(lookup, child, seen, &mut read, budget, depth + 1, secondary)?;
+            }
+            read.remove(secondary);
+            if !context.is_empty() {
+                read.insert(context.to_owned());
+            }
+            sources.append(&mut read);
+            return Ok(());
+        }
+        "agg" if !s(node, "entity").is_empty() => {
+            sources.insert(s(node, "entity").to_owned());
+        }
         "measure_ref" => {
             let metric = lookup.metrics.get(s(node, "name")).ok_or_else(|| {
                 format!(
@@ -314,6 +343,35 @@ fn resolve_field(
     )?;
     Ok(expression)
 }
+fn blended_sources<'a>(
+    lookup: &ModelLookup<'a>,
+    node: &'a Value,
+    blended: &mut BTreeSet<&'a str>,
+    budget: &mut CompileBudget,
+    depth: usize,
+) -> Result<()> {
+    budget.visit(depth)?;
+    if s(node, "kind") == "modify" && s(node, "name") == "blend" {
+        blended.insert(s(node, "entity"));
+    }
+    if s(node, "kind") == "measure_ref"
+        && let Some(metric) = lookup.metrics.get(s(node, "name"))
+    {
+        blended_sources(lookup, &metric["expression"], blended, budget, depth + 1)?;
+    }
+    for child in array(node, "children") {
+        blended_sources(lookup, child, blended, budget, depth + 1)?;
+    }
+    Ok(())
+}
+fn sums_own_column(metric: &Value) -> bool {
+    let body = &metric["expression"];
+    s(body, "kind") == "agg"
+        && matches!(array(body, "children"), [operand] if s(operand, "kind") == "field_ref"
+            && (s(metric, "name") == s(operand, "name")
+                || s(metric, "name") == format!("{}.{}", s(metric, "entity"), s(operand, "name"))))
+}
+
 fn aggregated(
     lookup: &ModelLookup<'_>,
     node: &Value,
@@ -322,7 +380,10 @@ fn aggregated(
     depth: usize,
 ) -> Result<bool> {
     budget.visit(depth)?;
-    if s(node, "kind") == "agg" {
+    if s(node, "kind") == "agg"
+        || (s(node, "kind") == "modify"
+            && matches!(s(node, "name"), "in_scope" | "selected_value" | "blend"))
+    {
         return Ok(true);
     }
     let dependency = match s(node, "kind") {
@@ -333,6 +394,9 @@ fn aggregated(
                     py_repr(s(node, "name"), lookup.escapes)
                 )
             })?;
+            if sums_own_column(metric) && seen.iter().any(|name| name.starts_with("field:")) {
+                return Ok(false);
+            }
             Some((
                 format!("measure:{}", s(node, "name")),
                 &metric["expression"],
@@ -348,6 +412,7 @@ fn aggregated(
             lookup
                 .expressions
                 .get(&(entity.as_str(), field.as_str()))
+                .filter(|body| !(s(body, "kind") == "lod" && s(body, "name") == "fixed"))
                 .map(|expression| (format!("field:{entity}.{field}"), *expression))
         }
         _ => None,
@@ -573,6 +638,51 @@ fn semantic_predicate(
     Ok(json!({"op":op,"expression":expression,"values":values}))
 }
 
+fn aggregates_rows(body: &Value) -> bool {
+    s(body, "kind") == "agg"
+        && s(body, "entity").is_empty()
+        && matches!(array(body, "children"), [operand] if s(operand, "kind") != "field_ref")
+}
+
+pub fn needs_operands(body: &Value) -> bool {
+    aggregates_rows(body) || (s(body, "kind") == "lod" && s(body, "name") == "include")
+}
+
+fn binding_expression(
+    lookup: &ModelLookup<'_>,
+    expression: Value,
+    aggregation: &str,
+    budget: &mut CompileBudget,
+) -> Result<Value> {
+    const INVALID: &str = "binding aggregation requires an allowed aggregate over a field";
+    if aggregation.is_empty() {
+        return Ok(expression);
+    }
+    let (kind, child) = match s(&expression, "kind") {
+        "field_ref" if aggregation == "year" => ("func", expression),
+        "field_ref" if AGGS.contains(&aggregation) => ("agg", expression),
+        "measure_ref" if AGGS.contains(&aggregation) => {
+            let metric = lookup.metrics.get(s(&expression, "name")).ok_or(INVALID)?;
+            let body = &metric["expression"];
+            if s(body, "kind") == "agg" && (aggregates_rows(body) || sums_own_column(metric)) {
+                budget.input(body, 0)?;
+                let mut aggregate = body.clone();
+                aggregate["name"] = json!(aggregation);
+                return Ok(aggregate);
+            }
+            if s(body, "kind") != "lod" || s(body, "name") != "include" {
+                return Err(INVALID.into());
+            }
+            budget.input(body, 0)?;
+            ("agg", body.clone())
+        }
+        _ => return Err(INVALID.into()),
+    };
+    let mut result = expr(kind, aggregation, "");
+    result["children"] = Value::Array(vec![child]);
+    Ok(result)
+}
+
 fn query(
     model: &Value,
     lookup: &ModelLookup<'_>,
@@ -592,7 +702,8 @@ fn query(
     let mut roles = Map::new();
     let mut projections = Map::new();
     let mut sort_by: Vec<(Value, &str)> = Vec::new();
-    let mut sources = BTreeSet::new();
+    let mut combo = crate::ComboRoles::default();
+    let mut read = BTreeSet::new();
     let hidden_sorts = match visual["properties"].get("sort_by_columns") {
         None => None,
         Some(Value::Object(map))
@@ -609,25 +720,16 @@ fn query(
         if !ROLES.contains(&role) {
             continue;
         }
-        let mut expression = resolve(
+        let expression = resolve(
             lookup,
             s(binding, "field_name"),
             &BTreeSet::new(),
-            &mut sources,
+            &mut read,
             budget,
             0,
         )?;
         let aggregation = s(binding, "aggregation");
-        if !aggregation.is_empty() {
-            if !AGGS.contains(&aggregation) || s(&expression, "kind") != "field_ref" {
-                return Err(
-                    "binding aggregation requires an allowed aggregate over a field".into(),
-                );
-            }
-            let mut aggregate = expr("agg", aggregation, "");
-            aggregate["children"] = json!([expression]);
-            expression = aggregate;
-        }
+        let expression = binding_expression(lookup, expression, aggregation, budget)?;
         let mut reference = reference(lookup, s(binding, "field_name"));
         if s(&expression, "kind") == "parameter_ref" {
             add_role(&mut roles, role, &reference);
@@ -648,15 +750,19 @@ fn query(
             }
             reference = format!("field:{alias}");
         }
-        if !binding["sort_order"].is_null() {
+        let hidden_sort = hidden_sorts.and_then(|map| map.get(s(binding, "binding_id")));
+        let sorted = !binding["sort_order"].is_null();
+        combo.add(
+            role,
+            &alias,
+            hidden_sort.filter(|_| sorted).map(|_| sort_by.len()),
+        );
+        if sorted {
             let direction = s(binding, "sort_order");
             if !matches!(direction, "asc" | "desc") {
                 return Err("binding sort_order must be asc or desc".into());
             }
-            let target = hidden_sorts
-                .and_then(|map| map.get(s(binding, "binding_id")))
-                .cloned()
-                .unwrap_or_else(|| expression.clone());
+            let target = hidden_sort.cloned().unwrap_or_else(|| expression.clone());
             sort_by.push((target, direction));
         }
         projections.insert(alias, expression);
@@ -665,6 +771,12 @@ fn query(
     if projections.is_empty() {
         return Ok((roles, Value::Null));
     }
+    let shown: Vec<Value> = projections.values().cloned().collect();
+    let mut blended = BTreeSet::new();
+    for expression in &shown {
+        blended_sources(lookup, expression, &mut blended, budget, 0)?;
+    }
+    let mut sources = read.clone();
     let mut filters = Vec::new();
     for filter in array(model, "filters") {
         if !semantic_filter_applies(filter, s(visual, "visual_id"), semantic_scopes)? {
@@ -678,8 +790,12 @@ fn query(
                 } else {
                     format!("{}.{}", s(target, "entity"), s(target, "name"))
                 };
+                let mut filtered = BTreeSet::new();
                 let mut resolved =
-                    resolve_field(lookup, &name, &BTreeSet::new(), &mut sources, budget, 0)?;
+                    resolve_field(lookup, &name, &BTreeSet::new(), &mut filtered, budget, 0)?;
+                if !blended.contains(s(&resolved, "entity")) {
+                    sources.append(&mut filtered);
+                }
                 if let Some(data_type) = target.get("data_type") {
                     if !data_type.as_str().is_some_and(|kind| {
                         matches!(
@@ -722,7 +838,7 @@ fn query(
         if aggregated(lookup, &target, &BTreeSet::new(), budget, 0)? {
             return Err(format!("filter {} requires an aggregate predicate; row filters cannot represent it exactly", py_repr(s(filter,"name"), lookup.escapes)).into());
         }
-        filters.push(semantic_predicate(
+        let mut predicate = semantic_predicate(
             s(filter, "operator"),
             target,
             match filter.get("values") {
@@ -732,7 +848,11 @@ fn query(
                     .ok_or("semantic filter values must be an array")?,
             },
             lookup.escapes,
-        )?);
+        )?;
+        if filter["context"] == true {
+            predicate["context"] = json!(true);
+        }
+        filters.push(predicate);
     }
     if let Some(interaction) = interaction {
         let conditions = array(interaction, "global_filters").iter().chain(
@@ -742,6 +862,7 @@ fn query(
                     .filter(move |c| s(p, "page_id") == page || s(c, "scope") == "workbook")
             }),
         );
+        let filter_scope = crate::FilterScope::for_visual(&sources, &model["filter_reach"]);
         for c in conditions {
             let targets = array(c, "target_visual_ids");
             if s(c, "scope") == "visual" && targets.is_empty() {
@@ -750,11 +871,51 @@ fn query(
             if !targets.is_empty() && !targets.iter().any(|t| t == s(visual, "visual_id")) {
                 continue;
             }
+            if c["is_unselected"] == true {
+                continue;
+            }
+            if s(c, "operator") == "top_n" {
+                let (count, ranked) = crate::ranking_args(s(c, "scope"), array(c, "values"))
+                    .ok_or("unsupported visual ranking filter")?;
+                let column = resolve_field(
+                    lookup,
+                    s(c, "target_field"),
+                    &BTreeSet::new(),
+                    &mut read,
+                    budget,
+                    0,
+                )?;
+                if !projections.values().any(|field| field == &column) {
+                    return Err("unresolved visual ranking target".into());
+                }
+                let metric = match ranked {
+                    crate::RankedBy::Measure(owner, name)
+                        if lookup
+                            .metrics
+                            .get(name)
+                            .is_some_and(|m| s(m, "entity") == owner) =>
+                    {
+                        resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?
+                    }
+                    crate::RankedBy::Measure(..) => {
+                        return Err("unresolved visual ranking target".into());
+                    }
+                    crate::RankedBy::Aggregate(function, field) => {
+                        let field =
+                            resolve_field(lookup, field, &BTreeSet::new(), &mut read, budget, 0)?;
+                        binding_expression(lookup, field, function, budget)?
+                    }
+                };
+                filters.push(crate::ranking_predicate(count, column, metric));
+                continue;
+            }
             let op = match s(c, "operator") {
                 "equals" => "eq",
                 "not_equals" => "ne",
                 "greater_than" => "gt",
                 "less_than" => "lt",
+                "greater_than_or_equals" => "gte",
+                "less_than_or_equals" => "lte",
                 op @ ("is_not_null" | "relative_date" | "in" | "not_in" | "between"
                 | "contains" | "not_contains" | "starts_with" | "not_starts_with"
                 | "ends_with" | "not_ends_with") => op,
@@ -767,33 +928,81 @@ fn query(
                 }
             };
             let values = array(c, "values");
-            let resolver = if matches!(op, "relative_date" | "is_not_null")
-                || s(c, "target_field").contains('.')
-            {
-                resolve_field
-            } else {
-                resolve
-            };
+            if let Some((function, field)) = crate::aggregate_filter(s(c, "target_field")) {
+                if s(c, "scope") != "visual" || !crate::compares_measures(op, values) {
+                    return Err("unsupported visual aggregate filter".into());
+                }
+                let field = resolve_field(lookup, field, &BTreeSet::new(), &mut read, budget, 0)?;
+                let target = binding_expression(lookup, field, function, budget)?;
+                filters.push(semantic_predicate(op, target, values, lookup.escapes)?);
+                continue;
+            }
+            if let Some(qualified) = s(c, "target_field").strip_prefix("measure:") {
+                let name = qualified.match_indices('.').find_map(|(index, _)| {
+                    let (owner, name) = (&qualified[..index], &qualified[index + 1..]);
+                    lookup
+                        .metrics
+                        .get(name)
+                        .is_some_and(|metric| s(metric, "entity") == owner)
+                        .then_some(name)
+                });
+                let Some(name) = name
+                    .filter(|_| s(c, "scope") == "visual" && crate::compares_measures(op, values))
+                else {
+                    return Err("unsupported or unresolved visual measure filter".into());
+                };
+                let target = resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?;
+                filters.push(semantic_predicate(op, target, values, lookup.escapes)?);
+                continue;
+            }
+            let field_filter =
+                matches!(op, "relative_date" | "is_not_null") || s(c, "target_field").contains('.');
+            let resolver = if field_filter { resolve_field } else { resolve };
+            let mut filter_sources = BTreeSet::new();
             let expression = resolver(
                 lookup,
                 s(c, "target_field"),
                 &BTreeSet::new(),
-                &mut sources,
+                &mut filter_sources,
                 budget,
                 0,
             )?;
+            if !blended.contains(s(&expression, "entity")) {
+                if field_filter && filter_scope.excludes_field(s(&expression, "entity")) {
+                    continue;
+                }
+                sources.extend(filter_sources);
+            }
             filters.push(semantic_predicate(op, expression, values, lookup.escapes)?);
         }
+    }
+    if !blended.is_empty()
+        && filters.iter().any(|filter| {
+            matches!(
+                s(&filter["expression"], "kind"),
+                "agg" | "measure_ref" | "modify"
+            )
+        })
+    {
+        return Err("aggregate filters over blended sources have no exact translation".into());
     }
     let mut aggregate_flags: Vec<_> = projections
         .values()
         .map(|v| aggregated(lookup, v, &BTreeSet::new(), budget, 0))
         .collect::<Result<_>>()?;
-    let grouped = aggregate_flags.iter().any(|v| *v);
     let mut sort_keys = Vec::new();
     for (target, direction) in sort_by {
-        let expression = if let Value::String(name) = target {
-            let expression = resolve(lookup, &name, &BTreeSet::new(), &mut sources, budget, 0)?;
+        let expression = if let Some(name) = target
+            .as_str()
+            .and_then(|name| name.strip_prefix("measure:"))
+        {
+            let expression = resolve(lookup, name, &BTreeSet::new(), &mut read, budget, 0)?;
+            if s(&expression, "kind") != "measure_ref" {
+                return Err("sort_by_columns target must be a field".into());
+            }
+            expression
+        } else if let Value::String(name) = target {
+            let expression = resolve(lookup, &name, &BTreeSet::new(), &mut read, budget, 0)?;
             if s(&expression, "kind") != "field_ref" {
                 return Err("sort_by_columns target must be a field".into());
             }
@@ -809,6 +1018,7 @@ fn query(
         };
         sort_keys.push(json!({"expression":expression,"direction":direction}));
     }
+    sources.extend(read.iter().cloned());
     if sources.is_empty() && array(model, "entities").len() == 1 {
         sources.insert(s(&model["entities"][0], "name").into());
     }
@@ -816,24 +1026,109 @@ fn query(
     if !limit.is_null() && !crate::nonnegative_integer(limit) {
         return Err("query_limit must be a non-negative integer".into());
     }
-    let Some(source) = crate::query_source(&sources, grouped, &model["lookups"]) else {
-        return Err("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into());
+    let mut facts = Vec::new();
+    let mut constant = false;
+    let source = match crate::visual_source(
+        &sources,
+        aggregate_flags.iter().all(|v| *v),
+        s(&visual["properties"], "pbir_visual_type"),
+        &model["lookups"],
+    ) {
+        Some(source) => source,
+        None if blended.is_empty() => {
+            let mut groups = BTreeSet::new();
+            for (expression, _) in projections
+                .values()
+                .zip(&aggregate_flags)
+                .filter(|(_, aggregated)| !**aggregated)
+            {
+                dependencies(
+                    lookup,
+                    expression,
+                    &BTreeSet::new(),
+                    &mut groups,
+                    budget,
+                    0,
+                    "",
+                )?;
+            }
+            let reason = if aggregate_flags.contains(&true) {
+                match crate::query_facts(&read, &groups, &model["lookups"]) {
+                    Ok(found) => {
+                        facts = found;
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                }
+            } else {
+                Some("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into())
+            };
+            match reason {
+                None => facts[0].as_str(),
+                Some(reason) => match crate::related_source(
+                    &sources,
+                    &read,
+                    &groups,
+                    &model["lookups"],
+                    &model["related_lookups"],
+                ) {
+                    Some(source) => source,
+                    None => {
+                        constant = read.is_empty()
+                            && !aggregate_flags.contains(&true)
+                            && crate::reads_rows_only(&filters);
+                        let owner = projections
+                            .values()
+                            .find_map(|value| lookup.metrics.get(s(value, "name")))
+                            .map_or("", |metric| s(metric, "entity"));
+                        constant
+                            .then(|| {
+                                crate::constant_source(
+                                    owner,
+                                    array(model, "entities")
+                                        .iter()
+                                        .filter(|entity| !array(entity, "fields").is_empty())
+                                        .map(|entity| s(entity, "name")),
+                                    &model["filter_reach"],
+                                )
+                            })
+                            .flatten()
+                            .ok_or(reason)?
+                    }
+                },
+            }
+        }
+        None => return Err("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into()),
     };
+    if constant {
+        filters.clear();
+        sort_keys.clear();
+        for value in projections.values_mut() {
+            *value = crate::constant_value(value);
+        }
+    }
     let group_by: Vec<_> = projections
         .values()
         .zip(aggregate_flags)
-        .filter_map(|(v, aggregated)| (!aggregated).then_some(v))
+        .filter_map(|(v, aggregated)| (!aggregated && !constant).then_some(v))
         .collect();
     let select: Vec<_> = projections
         .iter()
         .map(|(alias, e)| json!({"alias":alias,"expression":e}))
         .collect();
+    let mut query = json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_keys,"limit":limit,"parameters":{},"selections":[]});
+    if !facts.is_empty() {
+        query["facts"] = json!(facts);
+    }
+    let native_type = s(&visual["properties"], "pbir_visual_type");
+    let query = crate::blank_rules(
+        combo.restore_lines(query, native_type),
+        native_type,
+        visual["properties"]["keep_blank_rows"] == true,
+    );
     Ok((
         roles,
-        crate::initial_window(
-            json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_keys,"limit":limit,"parameters":{},"selections":[]}),
-            visual["properties"].get("data_reduction"),
-        ),
+        crate::initial_window(query, visual["properties"].get("data_reduction")),
     ))
 }
 pub fn analysis_plan(visual: &mut Value) {
@@ -871,7 +1166,14 @@ fn project_analysis(visual: &mut Value) -> Option<()> {
     for (_, reference) in dimensions {
         let item = lookup(reference)?;
         let expression = &item["expression"];
-        if item == target || expression["kind"] != "field_ref" || !groups.contains(expression) {
+        let factor = visual["kind"] == "key_influencers"
+            && expression["kind"] == "agg"
+            && matches!(s(expression, "name"), "avg" | "sum")
+            && array(expression, "children").len() == 1
+            && expression["children"][0]["kind"] == "field_ref";
+        if item == target
+            || (!factor && (expression["kind"] != "field_ref" || !groups.contains(expression)))
+        {
             return None;
         }
         fields.push(
@@ -933,6 +1235,16 @@ fn intent_kind(intent: &str) -> &str {
         | "percent_stacked_column"
         | "line"
         | "area"
+        | "percent_stacked_area"
+        | "multi_row_card"
+        | "shape"
+        | "circle_view"
+        | "density"
+        | "radar"
+        | "sankey"
+        | "word_cloud"
+        | "sunburst"
+        | "polygon"
         | "stacked_area"
         | "ribbon"
         | "packed_bubbles"
@@ -974,20 +1286,54 @@ const SHARED_FORMAT_KINDS: &[&str] = &[
     "pie",
     "ribbon",
     "scatter",
+    "percent_stacked_area",
+    "multi_row_card",
+    "shape",
+    "circle_view",
+    "density",
+    "radar",
+    "sankey",
+    "word_cloud",
+    "sunburst",
+    "polygon",
     "stacked_area",
     "stacked_bar",
     "stacked_column",
     "table",
     "treemap",
     "waterfall",
+    "map",
+    "gauge",
+    "funnel",
 ];
-fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Option<&'a str> {
+fn binding_format<'a>(
+    binding: &'a Value,
+    metric_format: impl Fn(&str) -> Option<&'a str>,
+) -> &'a str {
+    let format = s(binding, "format_string");
+    if format.is_empty() && s(binding, "aggregation").is_empty() {
+        metric_format(s(binding, "field_name")).unwrap_or("")
+    } else {
+        format
+    }
+}
+
+fn visual_format<'a>(lookup: &ModelLookup<'a>, v: &'a Value, kind: &str) -> Option<&'a str> {
     let bindings = array(v, "bindings");
+    let format_of = |binding| binding_format(binding, |name| lookup.metric_format(name));
+    if kind == "key_influencers" {
+        return bindings
+            .iter()
+            .find(|b| s(b, "role") == "value")
+            .map(format_of)
+            .filter(|f| !f.is_empty());
+    }
     if matches!(kind, "card" | "kpi" | "decomposition_tree") {
         return ["value", "y_axis", "label"].into_iter().find_map(|role| {
             bindings.iter().find_map(|binding| {
-                (s(binding, "role") == role && !s(binding, "format_string").is_empty())
-                    .then(|| s(binding, "format_string"))
+                (s(binding, "role") == role)
+                    .then(|| format_of(binding))
+                    .filter(|format| !format.is_empty())
             })
         });
     }
@@ -1008,7 +1354,7 @@ fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Opti
             continue;
         }
         quantities.insert((name, aggregation));
-        let format = s(binding, "format_string");
+        let format = format_of(binding);
         if !counted && !format.is_empty() {
             formats.insert(format);
             formatted.insert((name, aggregation));
@@ -1018,6 +1364,48 @@ fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Opti
         return None;
     }
     formats.into_iter().next()
+}
+pub fn role_formats<'a>(
+    visual: &'a Value,
+    metric_format: impl Fn(&str) -> Option<&'a str>,
+) -> serde_json::Map<String, Value> {
+    let mut aliases: HashMap<&str, &str> = HashMap::new();
+    let mut quantities = BTreeSet::new();
+    let mut formats = serde_json::Map::new();
+    for binding in array(visual, "bindings") {
+        let name = s(binding, "field_name");
+        let aggregation = s(binding, "aggregation");
+        let counted = matches!(aggregation, "count" | "count_distinct");
+        let first = *aliases.entry(name).or_insert(aggregation);
+        if !counted
+            && !matches!(aggregation, "sum" | "avg" | "min" | "max" | "median")
+            && (!aggregation.is_empty() || metric_format(name).is_none())
+        {
+            continue;
+        }
+        quantities.insert((name, aggregation));
+        let format = binding_format(binding, &metric_format);
+        if counted || format.is_empty() {
+            continue;
+        }
+        let reference = if first != aggregation {
+            let suffix = if aggregation.is_empty() {
+                "value"
+            } else {
+                aggregation
+            };
+            format!("field:{name}__{suffix}")
+        } else if metric_format(name).is_some() {
+            format!("measure:{name}")
+        } else {
+            format!("field:{name}")
+        };
+        formats.insert(reference, json!(format));
+    }
+    if quantities.len() < 2 {
+        formats.clear();
+    }
+    formats
 }
 pub fn compile(
     model: &Value,
@@ -1054,11 +1442,17 @@ pub fn compile(
         let lookup = LazyCell::new(|| ModelLookup::new(model, escapes));
         let semantic_scopes = semantic_filter_scopes(presentation, folds, escapes);
         let mut names = BTreeSet::new();
+        let mut undrawn = BTreeSet::new();
         for page in array(presentation, "pages") {
             for v in array(page, "visuals") {
                 let name = s(v, "visual_id");
                 let page_id = s(page, "page_id");
-                if v["is_visible"] == false {
+                let concealed = v["is_visible"] == false;
+                if concealed
+                    && intent_kind(s(v, "intent")) != "slicer"
+                    && v["properties"]["shown_by_action"] != true
+                {
+                    undrawn.insert(name);
                     diagnostics.push(diagnostic(
                         "visual",
                         name,
@@ -1104,6 +1498,9 @@ pub fn compile(
                 let mut geometry = v["geometry"].clone();
                 if let Some(g) = geometry.as_object_mut() {
                     g.remove("padding");
+                    if concealed {
+                        g.insert("visibility".into(), json!("hidden"));
+                    }
                 }
                 let kind = match (
                     intent_kind(s(v, "intent")),
@@ -1133,9 +1530,41 @@ pub fn compile(
                 }
                 let mut compiled_visual =
                     visual(name, kind, roles, page_id, s(v, "title"), geometry, query);
+                for key in ["shape", "map_style"] {
+                    if let Some(value) = v["properties"].get(key) {
+                        compiled_visual[key] = value.clone();
+                    }
+                }
+                crate::apply_display(&mut compiled_visual, &v["properties"]);
+                if kind == "shape" {
+                    compiled_visual["liveness_policy"] = json!("decorative");
+                }
+                if kind == "image" {
+                    compiled_visual["liveness_policy"] = json!("decorative");
+                    if let Some(image) = v["properties"].get("image") {
+                        compiled_visual["image"] = image.clone();
+                    }
+                }
+                let mut blended = BTreeSet::new();
+                for item in array(&compiled_visual["query"], "select") {
+                    blended_sources(&lookup, &item["expression"], &mut blended, &mut budget, 0)?;
+                }
+                let blended = json!(blended);
+                if blended != json!([]) {
+                    compiled_visual["blended_sources"] = blended;
+                }
                 analysis_plan(&mut compiled_visual);
+                if kind == "key_influencers"
+                    && let Some(target) = v["properties"]["analysis_target"].as_str()
+                {
+                    compiled_visual["analysis_target"] = json!(target);
+                }
                 if let Some(format) = visual_format(&lookup, v, kind) {
                     compiled_visual["format_string"] = json!(format);
+                }
+                let formats = role_formats(v, |name| lookup.metric_format(name));
+                if !formats.is_empty() {
+                    compiled_visual["role_formats"] = formats.into();
                 }
                 if let Some(spec) = custom {
                     compiled_visual["custom_spec"] = spec.normalized;
@@ -1145,6 +1574,9 @@ pub fn compile(
         }
         if let Some(i) = interaction {
             derive_interactions(i, &mut interactions, &mut diagnostics);
+            interactions.retain(|rule| {
+                !undrawn.contains(s(rule, "source")) && !undrawn.contains(s(rule, "target"))
+            });
         }
         body["description"] =
             json!("DataVIZ render plan derived from the durable three-IR snapshot");

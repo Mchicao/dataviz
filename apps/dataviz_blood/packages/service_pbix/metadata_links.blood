@@ -1,0 +1,130 @@
+namespace dv.service_pbix
+
+priv const RELATIONSHIP_SQL: str = "SELECT Name,Type,State,IsActive,CrossFilteringBehavior,FromTableID,FromColumnID, FromCardinality,ToTableID,ToColumnID,ToCardinality,JoinOnDateBehavior FROM Relationship ORDER BY ID"
+
+priv struct Endpoint {
+    table: str
+    column: str
+    is_date: bool
+}
+
+priv struct RoleRecord {
+    id: i64
+    name: str
+    permission: str
+    restricts_objects: bool
+    tables: Vec<(str, str)>
+}
+
+priv fn endpoint(
+    tables: Vec<TableRecord>, by_id: std.BTreeMap<i64, u64>, names: std.BTreeMap<(i64, i64), str>, table_id: i64, column_id: i64,
+) -> Option<Endpoint> {
+    let .Some(at) = by_id.get_cloned(table_id) else { return .None }
+    let .Some(column) = names.get_cloned((table_id, column_id)) else { return .None }
+    let is_date = tables[at].has_date_column(column)
+    .Some(Endpoint { table: tables[at].name.clone(), column, is_date })
+}
+
+priv fn extract_relationships(
+    mut db: bsqlite.Database, tables: Vec<TableRecord>, by_id: std.BTreeMap<i64, u64>, names: std.BTreeMap<(i64, i64), str>,
+    omitted: std.BTreeSet<(i64, i64)>, mut date_parts: std.BTreeSet<(str, str)>,
+) -> std.json.Value needs { std.sys.Fs } fails { PbixModelError } {
+    let rows = query_rows(mut db, RELATIONSHIP_SQL, [])?
+    let listed: Vec<str> = []
+    let out = std.buf.new<std.json.Value>()
+    for row in 0..rows.len() {
+        let is_omitted = omitted.contains((code_at(rows, row, 5)?, code_at(rows, row, 6)?)) || omitted.contains((code_at(rows, row, 8)?, code_at(rows, row, 9)?))
+        if is_omitted { continue }
+        let name = cell_text(rows, row, 0)? ?? ""
+        let state = code_at(rows, row, 2)?
+        let active = code_at(rows, row, 3)?
+        let join = code_at(rows, row, 11)?
+        if code_at(rows, row, 1)? != 1 { fail PbixModelError.unsupported("relationship_type_other") }
+        if state != 1 { fail PbixModelError.unsupported(relationship_state_reason(state)) }
+        if active != 0 && active != 1 { fail PbixModelError.unsupported("relationship_active_other") }
+        if join != 1 && join != 2 { fail PbixModelError.unsupported("relationship_join_on_date_other") }
+        let from_cardinality = cardinality_name(code_at(rows, row, 7)?)?
+        let to_cardinality = cardinality_name(code_at(rows, row, 10)?)?
+        let cross = cross_filter_name(code_at(rows, row, 4)?)?
+        let from = endpoint(tables, by_id, names, code_at(rows, row, 5)?, code_at(rows, row, 6)?) ?? fail invalid("relationship_missing_endpoint")
+        let to = endpoint(tables, by_id, names, code_at(rows, row, 8)?, code_at(rows, row, 9)?) ?? fail invalid("relationship_missing_endpoint")
+        let link = std.json.object()
+        put_text(mut link, "name", name)
+        put_bool(mut link, "isActive", active == 1)
+        put_text(mut link, "fromTable", from.table)
+        put_text(mut link, "fromColumn", from.column)
+        put_text(mut link, "toTable", to.table)
+        put_text(mut link, "toColumn", to.column)
+        put_text(mut link, "fromCardinality", from_cardinality)
+        put_text(mut link, "toCardinality", to_cardinality)
+        put_text(mut link, "crossFilteringBehavior", cross)
+        if join == 2 {
+            if !from.is_date || !to.is_date { fail PbixModelError.unsupported("relationship_join_date_part_only") }
+            put_text(mut link, "joinOnDateBehavior", "datePartOnly")
+            date_parts.insert(name_pair(from.table, from.column))
+            date_parts.insert(name_pair(to.table, to.column))
+        }
+        listed.push(name)
+        out.push(link.finish())
+    }
+    ensure_unique_names(listed)?
+    .List { items: out }
+}
+
+priv fn read_roles(mut db: bsqlite.Database) -> Vec<RoleRecord> needs { std.sys.Fs } fails { PbixModelError } {
+    let rows = query_rows(mut db, "SELECT ID,Name,ModelPermission FROM [Role] ORDER BY ID", [])?
+    let roles: Vec<RoleRecord> = []
+    let names: Vec<str> = []
+    for row in 0..rows.len() {
+        let id = cell_integer(rows, row, 0)? ?? fail PbixModelError.security("security_role")
+        let name = cell_text(rows, row, 1)? ?? ""
+        if trim_white(name).is_empty() { fail PbixModelError.security("security_role") }
+        names.push(name.clone())
+        roles.push(RoleRecord { id, name, permission: permission_name(cell_integer(rows, row, 2)?), restricts_objects: false, tables: [] })
+    }
+    ensure_unique_names(names)?
+    roles
+}
+
+priv fn role_json(role: RoleRecord) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "name", role.name)
+    put_text(mut out, "modelPermission", role.permission)
+    let permissions = std.buf.new<std.json.Value>()
+    for (table, filter) in role.tables {
+        let item = std.json.object()
+        put_text(mut item, "name", table)
+        put_text(mut item, "filterExpression", filter)
+        permissions.push(item.finish())
+    }
+    put(mut out, "tablePermissions", .List { items: permissions })
+    if role.restricts_objects { put_bool(mut out, "objectPermissions", true) }
+    out.finish()
+}
+
+priv fn role_position(roles: Vec<RoleRecord>, id: i64) -> Option<u64> {
+    for i in 0..roles.len() {
+        if roles[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extract_roles(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs } fails { PbixModelError } {
+    let roles = read_roles(mut db)?
+    let granted = query_rows(mut db, "SELECT ID FROM TablePermission LIMIT 1", [])?
+    let object_permission = if table_has_column(mut db, "TablePermission", "MetadataPermission")? {
+        "COALESCE(p.MetadataPermission,0)<>0"
+    } else {
+        "0"
+    }
+    let sql = "SELECT p.RoleID,t.Name,p.FilterExpression,$object_permission,EXISTS(SELECT 1 FROM ColumnPermission c WHERE c.TablePermissionID=p.ID) FROM TablePermission p LEFT JOIN [Table] t ON t.ID=p.TableID ORDER BY p.ID${if granted.is_empty() { " LIMIT 0" } else { "" }}"
+    let rows = query_rows(mut db, sql, [])?
+    for row in 0..rows.len() {
+        let owner = cell_integer(rows, row, 0)? ?? fail PbixModelError.security("security_table_permission")
+        let table = cell_text(rows, row, 1)? ?? fail PbixModelError.security("security_table_permission")
+        let at = role_position(roles, owner) ?? fail PbixModelError.security("security_table_permission")
+        if (cell_integer(rows, row, 3)? ?? 0) != 0 || (cell_integer(rows, row, 4)? ?? 0) != 0 { roles[at].restricts_objects = true }
+        roles[at].tables.push((table, cell_text(rows, row, 2)? ?? ""))
+    }
+    json_list(roles, role_json)
+}

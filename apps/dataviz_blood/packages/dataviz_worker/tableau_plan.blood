@@ -1,0 +1,391 @@
+namespace dv.dataviz_worker
+
+priv const DASHBOARD_KEYS: [str; 3] = ["controls", "hierarchy_navigators", "size"]
+priv const ZONE_KEYS: [str; 18] = [
+    "name", "type", "type-v2", "x", "y", "w", "width", "h", "height", "z_order", "floating", "hidden", "hidden-by-user", "id", "text_content",
+    "dashboard_image", "story_points", "button",
+]
+priv const WORKSHEET_KEYS: [str; 19] = [
+    "datasources", "title", "columns", "rows", "measures", "measure_columns", "measure_rows", "encodings", "sorts", "formats", "mark_type",
+    "hidden_window", "unread_pills", "mixed_detail", "disaggregated", "measure_values", "blended_sources", "blend_unavailable", "panes",
+]
+priv const FORECAST_KEYS: [str; 7] = ["enabled", "period", "confidence_level", "ignore_last", "fill_missing", "model_family", "prediction_intervals"]
+priv const FILTER_KEYS: [str; 9] = ["filter_type", "class", "type", "filter_kind", "relative_date", "manual_reason", "operator", "values", "context"]
+priv const ACTION_KEYS: [str; 24] = [
+    "command", "type", "target_url", "source_dashboard", "source_worksheet", "source_excluded", "action_kind", "activation", "aggregation",
+    "caption", "clear_option", "clear_value", "command_exclude", "command_field_captions", "command_special_fields", "command_target",
+    "navigation_targets", "param_selection_clear_set_option", "param_source_field", "param_target_group", "param_target_parameter", "set_field",
+    "set_mode", "url_escape",
+]
+priv const MAX_WHOLE_FLOAT: f64 = 170141183460469231731687303715884105728.0
+priv const MAX_WHOLE: str = "170141183460469231731687303715884105727"
+priv const DAYS_TO_EPOCH: i64 = 719163
+
+priv struct Sheets {
+    datasources: Vec<dv.service_migration.SourceNode>
+    worksheets: Vec<dv.service_migration.SourceNode>
+    set_targets: std.BTreeMap<str, str>
+}
+
+priv fn target_key(datasource: str, name: str) -> str { "$datasource\u{0}$name" }
+
+priv fn attrs_subset(attributes: std.json.Value, keys: [str]) -> std.json.Value fails { dv.service_core.ServiceError } { tagged(pick(attributes, keys))? }
+
+priv fn sheets_of(document: dv.service_migration.SourceAst) -> Sheets {
+    let out = Sheets { datasources: [], worksheets: [], set_targets: std.BTreeMap.new<str, str>() }
+    for node in document.root.children {
+        if node.kind == "page" && node.origin_tag == "worksheet" { out.worksheets.push(node.clone()) }
+        if node.kind != "datasource" { continue }
+        out.datasources.push(node.clone())
+        for child in node.children {
+            if child.origin_tag != "set" || child.has_truthy("security_policy") || is_set_dynamic(child.raw_payload.clone() ?? .Null) { continue }
+            let target = filled_text(child.attributes, "set_target")
+            if !target.is_empty() { out.set_targets.insert(target_key(node.name, logical_field_name(child.name)), logical_field_name(target)) }
+        }
+    }
+    out
+}
+
+priv fn Sheets.datasource_for(sheets: Sheets, reference: str) -> str {
+    let raw = dv.pycompat.strip(reference)
+    if raw.is_empty() { return "" }
+    let captioned: Vec<str> = []
+    let stored: Vec<str> = []
+    for source in sheets.datasources {
+        if source.name == raw { return source.name.clone() }
+        if has(source.attributes, "caption") && dv.pycompat.scalar_text(field(source.attributes, "caption")) is .Some(caption) && dv.pycompat.strip(caption) == raw {
+            captioned.push(source.name.clone())
+        }
+        if source.name != "Parameters" { stored.push(source.name.clone()) }
+    }
+    if captioned.len() == 1 { return captioned[0].clone() }
+    for sheet in sheets.worksheets {
+        if sheet.name != raw { continue }
+        let used: Vec<str> = []
+        for item in items(sheet.attributes, "datasources") {
+            if dv.pycompat.scalar_text(item) is .Some(name) && !dv.pycompat.strip(name).is_empty() { used.push(name.clone()) }
+        }
+        if used.len() == 1 { return used[0].clone() }
+        break
+    }
+    if stored.len() == 1 { stored[0].clone() } else { "" }
+}
+
+priv fn owner_of(reference: str) -> str {
+    let .Some(parts) = split_last(reference, "].[") else { return "" }
+    without_prefix(parts.0, "[") ?? parts.0.clone()
+}
+
+priv fn Sheets.membership_control(sheets: Sheets, zone: dv.service_migration.SourceNode) -> Option<std.json.Value> {
+    if zone.kind != "layout_zone" { return .None }
+    let kind = filled_text(zone.attributes, "type-v2")
+    if kind.is_empty() { kind = filled_text(zone.attributes, "type") }
+    if dv.pycompat.lower(kind) != "setmembership" { return .None }
+    let reference = filled_text(zone.attributes, "param")
+    let name = logical_field_name(reference)
+    let datasource = sheets.datasource_for(owner_of(reference))
+    let target = sheets.set_targets.get_cloned(target_key(datasource, name))?
+    .Some(object([
+        ("field", quoted(target)),
+        ("set_parameter", quoted(name)),
+        ("datasource", quoted(datasource)),
+        ("title", if is_filled(zone.attributes, "title") { field(zone.attributes, "title") } else { quoted(name) }),
+        ("type", quoted("setmembership")),
+        ("layout", zone.attributes.clone()),
+    ]))
+}
+
+priv fn Sheets.dashboard_attributes(sheets: Sheets, dashboard: dv.service_migration.SourceNode) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if sheets.set_targets.is_empty() { return attrs_subset(dashboard.attributes, DASHBOARD_KEYS)? }
+    let controls = items(dashboard.attributes, "controls")
+    walk_nodes(dashboard, { zone => if sheets.membership_control(zone) is .Some(control) { controls.push(control.clone()) } })
+    attrs_subset(with(dashboard.attributes, "controls", listed(controls)), DASHBOARD_KEYS)?
+}
+
+priv fn unnamed_values(attributes: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    for key in names_of(attributes) {
+        if key.ends_with("}unnamed") { return listed([tagged(field(attributes, key))?]) }
+    }
+    listed([])
+}
+
+priv fn positive_whole(raw: str) -> Option<str> {
+    let digits = without_prefix(raw, "+") ?? raw.clone()
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return .None }
+    }
+    while digits.starts_with("0") { digits = digits[1..].clone() }
+    if digits.is_empty() || digits.len() > MAX_WHOLE.len() || (digits.len() == MAX_WHOLE.len() && digits > MAX_WHOLE) { return .None }
+    .Some(digits)
+}
+
+priv fn whole_text(value: f64) -> str {
+    if value >= MAX_WHOLE_FLOAT { return MAX_WHOLE.clone() }
+    let part = value
+    let doublings: u64 = 0
+    while part >= 9223372036854775808.0 {
+        part /= 2.0
+        doublings += 1
+    }
+    let digits: Vec<u8> = []
+    digits.push_bytes("${part.to_u64()}")
+    for _ in 0..doublings {
+        let carry: u8 = 0
+        let at = digits.len()
+        while at > 0 {
+            at -= 1
+            let sum = (digits[at] - '0') * 2 + carry
+            digits[at] = '0' + sum % 10
+            carry = sum / 10
+        }
+        if carry > 0 { digits.insert(0, '0' + carry) catch { _ => {} } }
+    }
+    std.text.from_utf8_lossy(digits.view_of())
+}
+
+priv fn row_limit(count: std.json.Value) -> Option<str> {
+    if count.as_str() is .Some(content) { return positive_whole(dv.pycompat.strip(content)) }
+    let .Number { value: number } = count else { return .None }
+    if !dv.pycompat.is_float_text(number.text) { return positive_whole(number.text) }
+    let parsed = count.as_f64()?
+    if !parsed.is_finite() || parsed < 1.0 { return .None }
+    .Some(whole_text(parsed))
+}
+
+priv fn direction_of(spec: std.json.Value) -> str {
+    let raw = dv.pycompat.lower(filled_text(spec, "direction"))
+    if raw == "asc" || raw == "desc" { return raw }
+    if dv.pycompat.lower(filled_text(spec, "end")) == "bottom" { "asc" } else { "desc" }
+}
+
+priv fn top_n_value(attributes: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let spec = field(attributes, "top_n")
+    let .Some(limit) = row_limit(field(spec, "count")) else { return .Null }
+    let formula = dv.pycompat.strip(filled_text(spec, "expression"))
+    if formula.is_empty() { return .Null }
+    let .Some(parsed) = parsed_formula(formula, []) else { return .Null }
+    object([("expression", tag_expression(parsed)?), ("direction", quoted(direction_of(spec))), ("limit", quoted(limit))])
+}
+
+priv fn metric_aggregation(metric: std.json.Value) -> str {
+    let expression = field(metric, "expression")
+    match text(expression, "kind") {
+        "agg" => text(expression, "name"),
+        "lod" => if is_text(expression, "name", "include") { "include" } else { "lod" },
+        _ => "",
+    }
+}
+
+priv fn compact_model(model: std.json.Value) -> std.json.Value {
+    let metrics: Vec<std.json.Value> = []
+    let parameters: Vec<std.json.Value> = []
+    let fields: Vec<std.json.Value> = []
+    let blended = blended_metrics(model)
+    each(model, "metrics", { metric =>
+        let name = text(metric, "name")
+        let aggregation = if blended.contains(name) { "blend" } else { metric_aggregation(metric) }
+        metrics.push(object([("name", quoted(name)), ("aggregation", quoted(aggregation)), ("entity", quoted(text(metric, "entity")))]))
+    })
+    each(model, "parameters", { parameter =>
+        let state = if is_null_field(parameter, "default_value") { "none" } else if is_filled(parameter, "default_value") { "filled" } else { "empty" }
+        parameters.push(object([("name", quoted(text(parameter, "name"))), ("is_set", flag(is_flag(parameter, "is_set"))), ("default", quoted(state))]))
+    })
+    each(model, "entities", { entity =>
+        each(entity, "fields", { item =>
+            if !is_null_field(item, "expression") {
+                let sets: Vec<str> = []
+                walk_expression(field(item, "expression"), { node =>
+                    if is_kind(node, "set_membership") && text_field(node, "name") is .Some(name) { sets.push(name.clone()) }
+                })
+                fields.push(object([("name", quoted(text(item, "name"))), ("sets", texts(sets))]))
+            }
+        })
+    })
+    object([("metrics", listed(move metrics)), ("parameters", listed(move parameters)), ("fields", listed(move fields))])
+}
+
+priv fn worksheet_mark(worksheet: dv.service_migration.SourceNode) -> str {
+    for (shelf, axis) in [("rows", "y-axis-name"), ("columns", "x-axis-name")] {
+        for item in items(worksheet.attributes, shelf) {
+            let .Some(pill) = item.as_str() else { continue }
+            for pane in worksheet.children {
+                if pane.kind == "visual" && text(pane.attributes, axis).ends_with("[$pill]") { return pane.name.clone() }
+            }
+        }
+    }
+    for pane in worksheet.children {
+        if pane.kind == "visual" { return pane.name.clone() }
+    }
+    ""
+}
+
+priv fn count_filters(node: dv.service_migration.SourceNode) -> u64 {
+    let count: u64 = 0
+    walk_nodes(node, { found => if found.kind == "filter" { count += 1 } })
+    count
+}
+
+priv fn worksheet_request(sheet: dv.service_migration.SourceNode, first_filter: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let filters: Vec<std.json.Value> = []
+    let forecast: Option<std.json.Value> = .None
+    let next = first_filter
+    for child in sheet.children {
+        if child.kind == "filter" { filters.push(counted(next)) }
+        next += count_filters(child)
+        if child.kind == "forecast" && forecast.is_none() { forecast = .Some(attrs_subset(child.attributes, FORECAST_KEYS)?) }
+    }
+    object([
+        ("name", quoted(sheet.name)),
+        ("attributes", attrs_subset(sheet.attributes, WORKSHEET_KEYS)?),
+        ("mark", quoted(worksheet_mark(sheet))),
+        ("forecast", forecast ?? .Null),
+        ("filters", listed(move filters)),
+    ])
+}
+
+priv fn worksheet_requests(document: dv.service_migration.SourceAst) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    let next: u64 = if document.root.kind == "filter" { 1 } else { 0 }
+    for node in document.root.children {
+        let own: u64 = if node.kind == "filter" { 1 } else { 0 }
+        if node.kind == "page" && node.origin_tag == "worksheet" { out.push(worksheet_request(node, next + own)?) }
+        next += count_filters(node)
+    }
+    listed(move out)
+}
+
+priv fn Sheets.dashboard_requests(sheets: Sheets, document: dv.service_migration.SourceAst) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for node in document.root.children {
+        if node.kind != "page" || node.origin_tag != "dashboard" { continue }
+        let zones: Vec<dv.service_migration.SourceNode> = []
+        walk_nodes(node, { zone => if zone.kind == "layout_zone" { zones.push(zone.clone()) } })
+        let shown: Vec<std.json.Value> = []
+        for zone in zones { shown.push(object([("name", quoted(zone.name)), ("attributes", attrs_subset(zone.attributes, ZONE_KEYS)?)])) }
+        out.push(object([("name", quoted(node.name)), ("attributes", sheets.dashboard_attributes(node)?), ("zones", listed(move shown))]))
+    }
+    listed(move out)
+}
+
+priv fn Sheets.datasource_requests(sheets: Sheets) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for source in sheets.datasources {
+        let fields: Vec<std.json.Value> = []
+        for child in source.children {
+            if !(child.kind is "field" | "calculation") { continue }
+            fields.push(object([
+                ("name", quoted(child.name)),
+                ("attributes", attrs_subset(child.attributes, ["caption", "datatype", "default-format"])?),
+                ("unnamed", unnamed_values(child.attributes)?),
+            ]))
+        }
+        out.push(object([
+            ("name", quoted(source.name)), ("attributes", attrs_subset(source.attributes, ["caption", "drill_paths"])?), ("fields", listed(move fields)),
+        ]))
+    }
+    listed(move out)
+}
+
+priv fn classification_of(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> std.json.Value {
+    let reason = if filled_text(node.attributes, "formula").is_empty() {
+        "Empty Tableau calculation cannot be executed"
+    } else if blended_formula(node, owner, sources).is_some() {
+        ""
+    } else {
+        "Formula is outside the executable neutral grammar"
+    }
+    object([("supported", flag(reason.is_empty())), ("reason", quoted(reason))])
+}
+
+priv fn calculation_request(node: dv.service_migration.SourceNode, owner: str, sources: Vec<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let grouped = !is_null_field(node.attributes, "group_mapping")
+    object([
+        ("name", quoted(node.name)),
+        ("attributes", attrs_subset(node.attributes, ["formula", "datatype"])?),
+        ("grouped", flag(grouped)),
+        ("classification", if grouped { .Null } else { classification_of(node, owner, sources) }),
+    ])
+}
+
+priv fn add_calculations(node: dv.service_migration.SourceNode, owner: str, depth: u64, sources: Vec<str>, mut out: Vec<std.json.Value>) fails { dv.service_core.ServiceError } {
+    if node.kind == "calculation" { out.push(calculation_request(node, owner, sources)?) }
+    let next = if depth == 1 && node.kind == "datasource" { node.name.clone() } else { "" }
+    for child in node.children { add_calculations(child, next, depth + 1, sources, mut out)? }
+}
+
+priv fn add_parameters(node: dv.service_migration.SourceNode, domains: std.BTreeMap<str, std.json.Value>, mut out: Vec<std.json.Value>) fails { dv.service_core.ServiceError } {
+    if node.kind == "parameter" {
+        let attributes = node.attributes.clone()
+        if domains.get_cloned(logical_field_name(node.name)) is .Some(domain) {
+            attributes = with(attributes, "allowed", option_values(domain))
+            attributes = with(attributes, "is_range", flag(field(domain, "range").is_object()))
+        }
+        out.push(object([
+            ("name", quoted(node.name)),
+            ("attributes", attrs_subset(attributes, ["caption", "alias", "value", "allowed", "is_range"])?),
+            ("secured", flag(node.has_truthy("security_policy"))),
+        ]))
+    }
+    for child in node.children { add_parameters(child, domains, mut out)? }
+}
+
+priv fn add_filters(node: dv.service_migration.SourceNode, mut out: Vec<std.json.Value>) fails { dv.service_core.ServiceError } {
+    if node.kind == "filter" {
+        out.push(object([
+            ("name", quoted(node.name)), ("attributes", attrs_subset(node.attributes, FILTER_KEYS)?), ("top_n", top_n_value(node.attributes)?),
+        ]))
+    }
+    for child in node.children { add_filters(child, mut out)? }
+}
+
+priv fn Sheets.add_actions(sheets: Sheets, node: dv.service_migration.SourceNode, mut out: Vec<std.json.Value>) fails { dv.service_core.ServiceError } {
+    if node.origin_tag == "action" {
+        let attributes = node.attributes.clone()
+        let group = filled_text(attributes, "param_target_group")
+        if group.contains("].[") {
+            let datasource = sheets.datasource_for(owner_of(group))
+            if sheets.set_targets.get_cloned(target_key(datasource, logical_field_name(group))) is .Some(target) { attributes = with(attributes, "set_field", quoted(target)) }
+        }
+        out.push(object([("name", quoted(node.name)), ("attributes", attrs_subset(attributes, ACTION_KEYS)?)]))
+    }
+    for child in node.children { sheets.add_actions(child, mut out)? }
+}
+
+priv fn render_plan_request(document: dv.service_migration.SourceAst, model: std.json.Value, today: i64) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let sheets = sheets_of(document)
+    let calculations: Vec<std.json.Value> = []
+    let parameters: Vec<std.json.Value> = []
+    let filters: Vec<std.json.Value> = []
+    let actions: Vec<std.json.Value> = []
+    add_calculations(document.root, "", 0, source_names(document), mut calculations)?
+    add_parameters(document.root, parameter_domains(document), mut parameters)?
+    add_filters(document.root, mut filters)?
+    sheets.add_actions(document.root, mut actions)?
+    let path = ""
+    let hash = ""
+    if document.provenance is .Some(known) {
+        path = known.artifact_path.clone()
+        hash = known.artifact_hash.clone()
+    }
+    object([
+        ("protocol", quoted(dv.ast_render_plan.PROTOCOL)),
+        ("origin", quoted("tableau")),
+        ("today", std.json.Value.from_i64(today + DAYS_TO_EPOCH)),
+        ("source", object([
+            ("schema_version", quoted(dv.service_migration.SCHEMA_VERSION)),
+            ("origin_kind", quoted(document.origin_kind)),
+            ("artifact_path", quoted(path)),
+            ("artifact_hash", quoted(hash)),
+            ("semantic_schema_version", quoted(SEMANTIC_SCHEMA_VERSION)),
+        ])),
+        ("model", compact_model(model)),
+        ("dashboards", sheets.dashboard_requests(document)?),
+        ("worksheets", worksheet_requests(document)?),
+        ("datasources", sheets.datasource_requests()?),
+        ("calculations", listed(move calculations)),
+        ("parameters", listed(move parameters)),
+        ("filters", listed(move filters)),
+        ("actions", listed(move actions)),
+    ])
+}

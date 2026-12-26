@@ -1,0 +1,125 @@
+namespace dv.service_insight
+
+priv const FIXED_NOW_SECONDS: i64 = 1791460800
+priv const FAR_FUTURE_NS: i64 = 2051222400000000000
+
+priv fn set_fixed_now() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.Duration { ns: FIXED_NOW_SECONDS * 1000000000 }) }
+
+priv fn fixed_now() -> Instant { Instant { seconds: FIXED_NOW_SECONDS, nanos: 0 } }
+
+priv fn issued(id: str, issuer: str, scopes: [dv.service_core.Scope]) -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: "tenant", issuer: issuer.clone(), audiences: [], scopes: std.slice.to_vec(scopes), roles: [], email: .None,
+        expires_at: std.time.Timestamp { ns: FAR_FUTURE_NS },
+    }
+}
+
+priv fn person(id: str, scopes: [dv.service_core.Scope]) -> dv.service_core.Principal { issued(id, "https://issuer.test", scopes) }
+
+priv fn project_scope_of(principal: dv.service_core.Principal) -> dv.service_http.ResourceRef { dv.service_http.ResourceRef.project(principal, "project") }
+
+priv fn status_of<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> u16 {
+    match outcome {
+        .Ok(_) => 200,
+        .Err(problem) => problem.status,
+    }
+}
+
+priv fn refusal<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(problem) => "${problem.status} ${problem.code}",
+    }
+}
+
+priv fn message_of<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "ok",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+priv fn parsed(text: str) -> std.json.Value fails { dv.service_core.ServiceError } { read_json(std.bytes.of_str(text)) catch { _ => fail internal("bad fixture") } }
+
+priv fn repeated(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+priv fn sum_query() -> std.json.Value fails { dv.service_core.ServiceError } {
+    parsed("{\"from_datasource\":\"orders\",\"select\":[{\"alias\":\"total\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"amount\",\"entity\":\"orders\"}]}}],\"filters\":[],\"group_by\":[],\"sort_by\":[],\"limit\":null,\"parameters\":{},\"selections\":[]}")?
+}
+
+priv struct FixtureState {
+    roles: Vec<str>
+    model_name: str
+    total: i64
+    executions: u64
+    decisions: u64
+    checksum: str
+}
+
+priv shareable service InsightFixture {
+    fn read() -> FixtureState;
+    fn allow(role: str);
+    fn revoke_all();
+    fn set_total(total: i64);
+    fn set_model_name(name: str);
+    fn set_checksum(checksum: str);
+    fn count_decision();
+}
+
+priv layer MemoryInsight: Authorization, AuthoringStore, InsightFixture {
+    let state: std.sync.Mutex<FixtureState> = std.sync.Mutex.new(FixtureState {
+        roles: ["viewer"], model_name: "Orders", total: 20, executions: 0, decisions: 0, checksum: repeated("a", 64),
+    })
+
+    fn read() -> FixtureState {
+        let out: Option<FixtureState> = .None
+        state.with { mut held => { out = .Some(held.clone()) } }
+        out ?? FixtureState { roles: [], model_name: "", total: 0, executions: 0, decisions: 0, checksum: "" }
+    }
+    fn allow(role: str) { state.with { mut held => held.roles.push(role.clone()) } }
+    fn revoke_all() { state.with { mut held => { held.roles = [] } } }
+    fn set_total(total: i64) { state.with { mut held => { held.total = total } } }
+    fn set_model_name(name: str) { state.with { mut held => { held.model_name = name.clone() } } }
+    fn set_checksum(checksum: str) { state.with { mut held => { held.checksum = checksum.clone() } } }
+    fn count_decision() { state.with { mut held => { held.decisions += 1 } } }
+
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        let allowed = false
+        state.with { mut held => { allowed = !held.roles.is_empty() } }
+        if principal.tenant_id != resource.tenant_id || !allowed { fail dv.service_core.ServiceError.access_denied() }
+    }
+
+    fn get_authoring_state(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let name = ""
+        state.with { mut held => { name = held.model_name.clone() } }
+        let head = parsed("{\"id\":\"v1\",\"semantic\":{\"entities\":[]}}")?
+        with_member(empty_object(), "head", with_member(head, "semantic", with_member(member(head, "semantic"), "name", text_value(name))))
+    }
+    fn get_authoring_head(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let name = ""
+        state.with { mut held => { name = held.model_name.clone() } }
+        let head = parsed("{\"id\":\"v1\",\"semantic\":{\"entities\":[]}}")?
+        with_member(head, "semantic", with_member(member(head, "semantic"), "name", text_value(name)))
+    }
+    fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError } {
+        VersionRecord { id: version_id.clone(), project_id: "project", version_number: 1, checksum: repeated("a", 64) }
+    }
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal) -> DatasetResult fails { dv.service_core.ServiceError } {
+        let total: i64 = 0
+        state.with { mut held =>
+            held.executions += 1
+            total = held.total
+        }
+        let row = with_member(empty_object(), "total", std.json.Value.from_i64(total))
+        DatasetResult { name: "orders", columns: ["total"], rows: [row], has_more: false }
+    }
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        let roles: Vec<str> = []
+        state.with { mut held => { roles = held.roles.clone() } }
+        dv.service_http.Grants { roles, permissions: [] }
+    }
+}

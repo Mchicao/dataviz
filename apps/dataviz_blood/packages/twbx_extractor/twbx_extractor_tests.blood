@@ -1,0 +1,114 @@
+namespace dv.twbx_extractor
+
+priv fn entry(name: str, size: u64, compressed: u64) -> str {
+    "{\"filename\":${std.json.encode(name)},\"external_attr\":0,\"file_size\":$size,\"compress_size\":$compressed,\"is_dir\":false}"
+}
+
+priv fn call(op: str, fields: str, entries: Vec<str>) -> std.json.Value {
+    let text = "{\"protocol\":\"$PROTOCOL\",\"op\":\"$op\",\"output_dir\":\"/tmp/out\",$fields,\"entries\":[${std.text.join(entries, ",")}]}"
+    std.json.Value.parse(run(text).to_str() ?? "") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn read(answer: std.json.Value, key: str) -> str {
+    match answer.get_view(key) {
+        .Some(found) => found.as_str() ?? found.encode(),
+        .None => "",
+    }
+}
+
+priv fn members(file_limit: str, total_limit: str, references: str) -> str {
+    "\"is_windows\":true,\"archive_size\":300000000,\"max_archive_bytes\":524288000,\"max_members\":10000,\"max_file_bytes\":$file_limit,\"max_total_bytes\":$total_limit,\"max_ratio\":100.0,\"max_ratio_text\":\"100\",\"referenced_paths\":[$references]"
+}
+
+priv fn workbook(archive: str, ratio: str) -> str {
+    "\"is_windows\":true,\"archive_size\":$archive,\"max_archive_bytes\":524288000,\"max_members\":3,\"max_twb_bytes\":67108864,\"max_file_bytes\":524288000,\"max_total_bytes\":1073741824,\"max_ratio\":$ratio,\"max_ratio_text\":\"R\""
+}
+
+priv fn extract(archive: str, size: str, ratio: str) -> str {
+    "\"is_windows\":true,\"archive_size\":$archive,\"max_size_bytes\":$size,\"max_ratio\":$ratio,\"max_ratio_text\":\"R\""
+}
+
+priv fn book() -> Vec<str> {
+    [
+        entry("book.twb", 1000, 200),
+        entry("Data/Extracts/used.hyper", 400000000, 200000000),
+        entry("Data/Extracts/used2.hyper", 200000000, 100000000),
+        entry("Images/huge_unused.png", 900000000, 900000000),
+    ]
+}
+
+priv fn refusal(name: str) -> str { read(call("plan_extract", extract("100", "1000", "100"), [entry("a.twb", 1, 1), entry(name, 1, 1)]), "message") }
+
+test "a selective plan skips unreferenced members and enforces budgets" {
+    let twb = call("plan_selective_twb", "\"is_windows\":true,\"archive_size\":300000000,\"max_archive_bytes\":524288000,\"max_members\":10000,\"max_twb_bytes\":67108864,\"max_file_bytes\":524288000,\"max_total_bytes\":1073741824,\"max_ratio\":100.0,\"max_ratio_text\":\"100\"", book())
+    assert twb.encode() == "{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"twb_index\":0,\"twb_relative_path\":\"book.twb\",\"twb_file_size\":1000,\"twb_compress_size\":200}"
+    let both = call("plan_selective_members", members("524288000", "1073741824", "\"Data/Extracts/used.hyper\",\"data/extracts/USED2.hyper\""), book())
+    assert read(both, "status") == "ok"
+    assert read(both, "plan") == "[{\"index\":1,\"relative_path\":\"Data/Extracts/used.hyper\",\"is_dir\":false},{\"index\":2,\"relative_path\":\"Data/Extracts/used2.hyper\",\"is_dir\":false}]"
+    assert read(both, "total_uncompressed_size") == "600001000"
+    let file = call("plan_selective_members", members("300000000", "1073741824", "\"Data/Extracts/used.hyper\""), book())
+    assert read(file, "class") == "ValueError"
+    assert read(file, "message") == "Límite de tamaño descomprimido por archivo superado. Límite: 300000000 bytes, Requerido: 400000000 bytes."
+    let total = call("plan_selective_members", members("524288000", "500000000", "\"Data/Extracts/used.hyper\",\"Data/Extracts/used2.hyper\""), book())
+    assert read(total, "message") == "Límite de tamaño descomprimido superado. Límite: 500000000 bytes, Requerido: 600001000 bytes."
+}
+
+test "zip bombs are refused with the measured ratio" {
+    let bomb: Vec<str> = [entry("book.twb", 500, 200), entry("Data/bomb.hyper", 10000000, 1000)]
+    assert read(call("plan_selective_members", members("524288000", "1073741824", "\"Data/bomb.hyper\""), bomb), "message") == "Ratio de expansión anormal detectado (posible Zip Bomb). Ratio: 10000.00, Límite: 100"
+    assert read(call("plan_extract", extract("8", "1000", "100"), [entry("a.twb", 801, 1)]), "message") == "Ratio de expansión anormal detectado (posible Zip Bomb). Ratio: 100.12, Límite: R"
+    assert read(call("plan_extract", extract("8", "1000", "100"), [entry("a.twb", 800, 1)]), "status") == "ok"
+    assert read(call("plan_extract", extract("0", "1000", "100"), [entry("a.twb", 800, 0)]), "message").contains("Ratio: inf")
+    assert read(call("plan_extract", extract("8", "1000", "-1"), [entry("a.twb", 1, 1)]), "message").contains("Ratio: inf")
+    assert read(call("plan_selective_twb", workbook("10", "2"), [entry("a.twb", 30, 0)]), "message").contains("Ratio: 3.00")
+}
+
+test "paths that leave the destination are refused" {
+    let unsafe = "Ruta de extracción insegura dentro del TWBX: "
+    for name in ["C:evil", "a/CON", "a/com¹.txt", "nul .txt", "a./b", "a /b", "x\0y", "LPT9", "."] {
+        assert refusal(name) == "$unsafe$name"
+    }
+    for name in ["../escape.hyper", "/etc/passwd", "\\\\host\\x", "a/../../b", "a\\..\\..\\b"] {
+        assert refusal(name) == "$ZIP_SLIP$name (Zip Slip)"
+    }
+    assert refusal("COM10") == ""
+    assert refusal("a/../b") == ""
+    assert refusal("A.TWB") == "Ruta de extracción duplicada dentro del TWBX: A.TWB"
+    let link = "{\"filename\":\"l\",\"external_attr\":2717843456,\"file_size\":1,\"compress_size\":1,\"is_dir\":false}"
+    assert read(call("plan_extract", extract("100", "1000", "100"), [entry("a.twb", 1, 1), link]), "message") == "${unsafe}l"
+}
+
+test "archive, member and workbook checks come first" {
+    let one: Vec<str> = [entry("a.twb", 1, 1)]
+    assert read(call("plan_selective_twb", workbook("524288001", "2"), one), "message") == "Límite de tamaño del archivo TWBX superado. Límite: 524288000 bytes, Requerido: 524288001 bytes."
+    let four: Vec<str> = [entry("a.twb", 1, 1), entry("b", 1, 1), entry("c", 1, 1), entry("d", 1, 1)]
+    assert read(call("plan_selective_twb", workbook("10", "2"), four), "message") == "Límite de miembros del archivo TWBX superado. Límite: 3, Requerido: 4."
+    let missing = call("plan_extract", extract("10", "10", "2"), [entry("a.txt", 1, 1)])
+    assert read(missing, "class") == "FileNotFoundError"
+    assert read(call("plan_selective_twb", workbook("9999", "2"), [entry("a.twb", 67108865, 67108865)]), "message").contains("Límite: 67108864 bytes")
+    assert read(call("plan_extract", extract("10", "10", "9"), [entry("dir/", 0, 0), entry("a.TWB", 1, 1), entry("z\\b.twb", 1, 1)]), "twb_relative_path") == "z/b.twb"
+}
+
+test "totals past 64 bits are exact in messages" {
+    let huge: Vec<str> = [entry("a.twb", std.u64.MAX, 1), entry("b", std.u64.MAX, 1)]
+    assert read(call("plan_extract", extract("10", "-1", "9"), huge), "message") == "Límite de tamaño descomprimido superado. Límite: -1 bytes, Requerido: 36893488147419103230 bytes."
+    assert total_u64(plus(total_of(std.u64.MAX), 0)) == std.u64.MAX
+    assert total_u64(plus(total_of(std.u64.MAX), 1)) == std.u64.MAX
+    assert total_text(plus(total_of(std.u64.MAX), 1)) == "18446744073709551616"
+    assert total_f64(plus(total_of(std.u64.MAX), 1)) == 18446744073709551616.0
+    assert exceeds(total_of(9223372036854775808), std.i64.MAX)
+    assert !exceeds(total_of(9223372036854775807), std.i64.MAX)
+}
+
+test "malformed requests name the reason" {
+    let one: Vec<str> = [entry("a.twb", 1, 1)]
+    assert read(call("other", extract("1", "1", "1"), one), "reason") == "unsupported_op"
+    assert read(call("plan_extract", "\"is_windows\":true", one), "reason") == "bad_request_keys"
+    assert read(call("plan_extract", extract("-1", "1", "1"), one), "reason") == "bad_uint_field"
+    assert read(call("plan_extract", extract("1", "1.5", "1"), one), "reason") == "bad_int_field"
+    assert read(call("plan_extract", extract("1", "1", "null"), one), "reason") == "bad_float_field"
+    assert read(call("plan_extract", extract("1", "1", "1"), ["1"]), "reason") == "bad_entry_item"
+    assert read(call("plan_extract", extract("1", "1", "1"), ["{}"]), "reason") == "bad_request_keys"
+    assert read(call("plan_selective_members", members("1", "1", "1"), one), "reason") == "bad_str_field"
+    assert read(call("plan_selective_members", members("1", "1", "\"\\u0000\""), one), "reason") == "string_budget"
+}

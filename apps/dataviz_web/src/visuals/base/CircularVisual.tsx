@@ -1,8 +1,12 @@
 import React from 'react';
+import type { InterpretedVisual } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { formatAxisValue, formatScalar, getRole } from './data';
+import { addition, withRowTotals } from './RowTotals';
+import { formatAxisValue, formatScalar, getRole, roleFormat } from './data';
+import { markTooltip } from './markTooltip';
+import { inkOn, textOf } from './markPrimitives';
 import { displayTitle } from './title';
-import { AXIS_TEXT, roleColumn, visualSid } from './chartPrimitives';
+import { AXIS_TEXT, roleByNames, roleColumn, roleLabel, visualSid, tr } from './chartPrimitives';
 
 export interface CircularVisualProps extends VisualProps {
   variant: 'pie' | 'donut';
@@ -13,14 +17,22 @@ const sliceFormatter = (format: string | null | undefined) => (value: number): s
   format ? formatAxisValue(value, format) : value >= 10_000 ? COMPACT_FMT.format(value) : formatScalar(value)
 );
 
-export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant }) => {
+function circularRoles(visual: InterpretedVisual) {
+  const valueRole = getRole(visual, ['value', 'y_axis', 'y', 'size', 'x_axis']);
+  const nameRole = roleByNames(Object.fromEntries(Object.entries(visual.roles).filter(([, role]) => role.ref !== valueRole?.ref)), ['category', 'x_axis', 'x', 'label', 'color', 'series'], 'field:');
+  return { nameRole, valueRole };
+}
+
+const CircularPlot: React.FC<CircularVisualProps> = ({ visual, variant }) => {
   const title = displayTitle(visual.title, visual.name);
-  const fmtSliceVal = sliceFormatter(visual.format_string);
-  const labels = roleColumn(getRole(visual, ['category', 'x_axis', 'x', 'label', 'color']));
-  const values = roleColumn(getRole(visual, ['value', 'y_axis', 'y', 'size', 'x_axis']));
+  const { nameRole, valueRole } = circularRoles(visual);
+  const format = roleFormat(visual, valueRole?.ref);
+  const fmtSliceVal = sliceFormatter(format);
+  const labels = roleColumn(nameRole);
+  const values = roleColumn(valueRole);
   const slices = values
     .map((value, index) => ({
-      label: labels[index] ?? index,
+      label: nameRole ? textOf(labels[index]) : roleLabel(visual, valueRole?.ref),
       value: typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0,
     }))
     .filter((slice) => slice.value > 0);
@@ -33,13 +45,14 @@ export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant 
   if (slices.length === 0) {
     return (
       <section className="dv-circular dv-circular--empty" role="img" aria-labelledby={`${sid}-title`} style={frameStyle}>
-        <span id={`${sid}-title`} style={{ color: '#718096' }}>{title}: no data</span>
+        <span id={`${sid}-title`} style={{ color: '#718096' }}>{title}: {tr('la consulta no devolvió valores', 'the query returned no values')}</span>
       </section>
     );
   }
 
   const total = slices.reduce((sum, slice) => sum + slice.value, 0);
   const centerLabel = fmtSliceVal(total);
+  const adds = slices.length === 1 || !valueRole || addition(visual, valueRole.ref) !== 'no';
   let cursor = -Math.PI / 2;
   const radius = 72;
   const cx = 100;
@@ -97,9 +110,10 @@ export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant 
           style={{ display: 'block', height: '100%', minHeight: 0, minWidth: 0, width: '100%' }}
           viewBox="0 0 200 200"
           aria-labelledby={`${sid}-title ${sid}-desc`}
+          {...markTooltip}
         >
           <title id={`${sid}-title`}>{`${title} (${variant})`}</title>
-          <desc id={`${sid}-desc`}>{`${variant} chart with ${slices.length} slices totaling ${fmtSliceVal(total)}.`}</desc>
+          <desc id={`${sid}-desc`}>{`${variant === 'donut' ? tr('dona', 'donut') : tr('circular', 'pie')}: ${slices.length} ${tr('sectores', 'slices')}${adds ? `, total ${centerLabel}` : ''}`}</desc>
           {slices.map((slice, index) => {
             const start = cursor;
             const end = cursor + (slice.value / total) * Math.PI * 2;
@@ -107,8 +121,17 @@ export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant 
             const share = (slice.value / total) * 100;
             const mid = (start + end) / 2;
             const labelRadius = variant === 'donut' ? (radius + donutHole) / 2 : radius * 0.65;
-            const [lx, ly] = point(cx, cy, labelRadius, mid);
             const lbl = String(slice.label);
+            const percent = `${share.toFixed(0)}%`;
+            const size = share >= 15 ? 8.5 : 7.5;
+            const spot = [`${fmtSliceVal(slice.value)} (${percent})`, percent].flatMap((text) => [labelRadius, radius * 0.55, radius * 0.45].map((distance) => ({ at: point(cx, cy, distance, mid), text }))).find(({ at: [lx, ly], text }) => (
+              [-1, 1].every((side) => [-1, 1].every((edge) => {
+                const [x, y] = [lx - cx + side * text.length * size * 0.3, ly - cy + edge * size * 0.5];
+                const reach = Math.hypot(x, y);
+                const turn = Math.atan2(Math.sin(Math.atan2(y, x) - mid), Math.cos(Math.atan2(y, x) - mid));
+                return reach < radius - 1 && reach > (variant === 'donut' ? donutHole + 1 : 0) && Math.abs(turn) < (end - start) / 2;
+              }))
+            ));
 
             return (
               <g key={`${lbl}-${index}`}>
@@ -121,28 +144,28 @@ export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant 
                 >
                   <title>{`${lbl}: ${fmtSliceVal(slice.value)} (${share.toFixed(1)}%)`}</title>
                 </path>
-                {showDataLabels && share >= 6 && (
+                {showDataLabels && spot && (
                   <text
-                    x={lx}
-                    y={ly}
+                    x={spot.at[0]}
+                    y={spot.at[1]}
                     dominantBaseline="central"
-                    fill="#ffffff"
-                    fontSize={share >= 15 ? '8.5' : '7.5'}
+                    fill={inkOn(sliceColor(index))}
+                    fontSize={size}
                     fontWeight="700"
-                    style={{ pointerEvents: 'none', textShadow: '0 1px 2px rgba(0,0,0,0.6)' }}
+                    style={{ pointerEvents: 'none' }}
                     textAnchor="middle"
                   >
-                    {share >= 16 ? `${fmtSliceVal(slice.value)} (${share.toFixed(0)}%)` : `${share.toFixed(0)}%`}
+                    {spot.text}
                   </text>
                 )}
               </g>
             );
           })}
-          {variant === 'donut' && (
+          {variant === 'donut' && <circle cx={cx} cy={cy} r={donutHole} fill="#ffffff" />}
+          {variant === 'donut' && adds && (
             <>
-              <circle cx={cx} cy={cy} r={donutHole} fill="#ffffff" />
               <text
-                data-donut-total={formatScalar(total, undefined, visual.format_string)}
+                data-donut-total={formatScalar(total, undefined, format)}
                 dominantBaseline="middle"
                 fill="var(--dv-text, #172536)"
                 fontSize="15"
@@ -170,6 +193,11 @@ export const CircularVisual: React.FC<CircularVisualProps> = ({ visual, variant 
     </section>
   );
 };
+
+export const CircularVisual = withRowTotals(CircularPlot, (visual) => {
+  const { nameRole, valueRole } = circularRoles(visual);
+  return { area: true, keys: [nameRole], values: [valueRole] };
+});
 
 const COLORS = ['#3182ce', '#805ad5', '#38a169', '#dd6b20', '#d53f8c', '#718096'];
 const sliceColor = (index: number): string => (

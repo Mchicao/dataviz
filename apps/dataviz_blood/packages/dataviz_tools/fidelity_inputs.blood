@@ -1,0 +1,167 @@
+namespace dv.dataviz_tools
+
+priv const FORECAST_KEYS: [str; 4] = ["time_field", "value_field", "period", "horizon"]
+
+pub fn field_text(value: std.json.Value, key: str) -> std.json.Value { text(text_or(value, key, "")) }
+
+priv fn field_number(value: std.json.Value, key: str) -> std.json.Value { real(member(value, key).as_f64() ?? 0.0) }
+
+priv fn checked_number(item: std.json.Value, index: u64, key: str) -> std.json.Value fails { Failure } {
+    if member(item, key).as_f64() is .Some(number) && std.f64.is_finite(number) { return real(number) }
+    fail message("--values item $index requires a finite JSON number in '$key'")
+}
+
+pub fn picked(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let row = std.json.object()
+    for key in keys { row.push(key, field_text(value, key)) }
+    row.finish()
+}
+
+pub fn picked_rows(value: std.json.Value, key: str, keys: Vec<str>) -> std.json.Value {
+    list([picked(item, keys) for item in items_of(member(value, key))])
+}
+
+pub fn texts_of(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_of(member(value, key)) {
+        if item.as_str() is .Some(found) { out.push(found.clone()) }
+    }
+    out
+}
+
+pub fn fidelity_model(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    if !raw.is_object() { fail message("--model must point to a JSON object") }
+    let entities: Vec<std.json.Value> = []
+    for entity in items_of(member(raw, "entities")) {
+        let row = std.json.object()
+        row.push("name", field_text(entity, "name"))
+        row.push("fields", picked_rows(entity, "fields", ["name"]))
+        entities.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("name", field_text(raw, "name"))
+    out.push("entities", list(entities))
+    out.push("metrics", picked_rows(raw, "metrics", ["name"]))
+    out.push("relationships", picked_rows(raw, "relationships", ["name", "from_entity", "to_entity"]))
+    out.push("parameters", picked_rows(raw, "parameters", ["name"]))
+    out.push("filters", picked_rows(raw, "filters", ["name", "operator"]))
+    out.finish()
+}
+
+pub fn fidelity_project(raw: std.json.Value, max_files: u64) -> std.json.Value fails { Failure } {
+    let files = member(raw, "files")
+    if !files.is_array() { fail message("--project must contain a files list") }
+    if files.len() > max_files { fail message("Fidelity oracle project file count exceeded.") }
+    let out = std.json.object()
+    out.push("files", picked_rows(raw, "files", ["relative_path", "kind", "content"]))
+    out.finish()
+}
+
+priv fn presentation_visual(visual: std.json.Value) -> std.json.Value {
+    let placed = member(visual, "geometry")
+    let geometry = std.json.object()
+    for key in ["x", "y", "width", "height"] { geometry.push(key, field_number(placed, key)) }
+    let row = std.json.object()
+    for key in ["visual_id", "intent", "title"] { row.push(key, field_text(visual, key)) }
+    row.push("geometry", geometry.finish())
+    row.push("bindings", picked_rows(visual, "bindings", ["field_name"]))
+    row.finish()
+}
+
+pub fn fidelity_presentation(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    let pages = member(raw, "pages")
+    if !pages.is_array() { fail message("--presentation must contain a pages list") }
+    let rows: Vec<std.json.Value> = []
+    for page in items_of(pages) {
+        let row = std.json.object()
+        for key in ["page_id", "name", "display_name"] { row.push(key, field_text(page, key)) }
+        for key in ["width", "height"] { row.push(key, field_number(page, key)) }
+        row.push("visuals", list([presentation_visual(visual) for visual in items_of(member(page, "visuals"))]))
+        rows.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("pages", list(rows))
+    out.finish()
+}
+
+priv fn cross_filter(rule: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("rule_id", field_text(rule, "rule_id"))
+    row.push("source_visual_id", field_text(rule, "source_visual_id"))
+    row.push("target_visual_ids", texts(texts_of(rule, "target_visual_ids")))
+    row.push("behavior", field_text(rule, "behavior"))
+    row.push("bidirectional", flag(member(rule, "bidirectional").as_bool() ?? false))
+    row.finish()
+}
+
+pub fn fidelity_interaction(raw: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(member(raw, "pages")) {
+        let row = std.json.object()
+        row.push("page_id", field_text(page, "page_id"))
+        row.push("filters", picked_rows(page, "filters", ["name", "operator"]))
+        row.push("cross_filters", list([cross_filter(rule) for rule in items_of(member(page, "cross_filters"))]))
+        pages.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("global_filters", picked_rows(raw, "global_filters", ["name", "operator"]))
+    out.push("pages", list(pages))
+    out.finish()
+}
+
+priv fn filled(value: std.json.Value, key: str, fallback: str) -> str {
+    let found = text_or(value, key, "")
+    if found.is_empty() { fallback.clone() } else { found }
+}
+
+pub fn fidelity_values(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    if !raw.is_array() { fail message("--values must point to a JSON list of value checks") }
+    let rows: Vec<std.json.Value> = []
+    let items = items_of(raw)
+    for index in 0..items.len() {
+        let item = items[index].clone()
+        if !item.is_object() { fail message("--values item $index must be a JSON object") }
+        let row = std.json.object()
+        row.push("name", field_text(item, "name"))
+        row.push("expected", checked_number(item, index, "expected")?)
+        row.push("actual", checked_number(item, index, "actual")?)
+        row.push("source_id", text(filled(item, "source_id", "value:${text_or(item, "name", "")}")))
+        row.push("element_kind", text(filled(item, "element_kind", "calculation")))
+        rows.push(row.finish())
+    }
+    list(rows)
+}
+
+priv fn forecast_row(item: std.json.Value) -> std.json.Value fails { Failure } {
+    let spec = member(item, "spec")
+    if !spec.is_object() { fail message("ForecastAssessment.spec must be a mapping") }
+    for key in FORECAST_KEYS {
+        if !has(spec, key) { fail message("ForecastAssessment.spec is missing forecast-contract key: $key") }
+    }
+    let metadata = member(item, "metadata")
+    if !metadata.is_object() { fail message("ForecastAssessment.metadata must be a mapping") }
+    if ascii_lower(dv.tableau_parser.trim(text_or(metadata, "fidelity", ""))) != "approximate" {
+        fail message("ForecastAssessment.metadata['fidelity'] must be 'approximate'")
+    }
+    let limitations: Vec<str> = []
+    for found in texts_of(metadata, "limitations") {
+        let kept = dv.tableau_parser.trim(found)
+        if !kept.is_empty() { limitations.push(kept) }
+    }
+    let row = std.json.object()
+    row.push("name", field_text(item, "name"))
+    row.push("source_id", text(filled(item, "source_id", "forecast:${text_or(item, "name", "")}")))
+    row.push("trace_path", field_text(item, "trace_path"))
+    row.push("algorithm", text(text_or(metadata, "algorithm", "unknown")))
+    row.push("limitations", texts(limitations))
+    row.finish()
+}
+
+pub fn fidelity_forecasts(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    if !raw.is_array() { fail message("--forecasts must point to a JSON list of forecast assessments") }
+    let rows: Vec<std.json.Value> = []
+    for item in items_of(raw) {
+        if item.is_object() { rows.push(forecast_row(item)?) }
+    }
+    list(rows)
+}

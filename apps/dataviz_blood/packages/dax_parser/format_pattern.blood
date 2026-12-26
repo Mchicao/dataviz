@@ -1,0 +1,223 @@
+namespace dv.dax_parser.format_pattern
+
+priv const FORMAT_SCALE: u64 = 15
+
+pub struct Unsupported {}
+
+@derive(Copy, Eq)
+pub enum Field {
+    Day
+    PaddedDay
+    ShortWeekday
+    LongWeekday
+    Month
+    PaddedMonth
+    ShortMonth
+    LongMonth
+    ShortYear
+    LongYear
+    Quarter
+}
+
+@derive(Copy, Eq)
+pub enum Mark {
+    Literal { character: u32 }
+    Field { field: Field }
+}
+
+@derive(Copy, Eq)
+pub struct NumberPattern {
+    pub whole: u64
+    pub scale: u64
+    pub grouped: bool
+    pub percent: bool
+}
+
+pub enum Pattern {
+    Date { marks: Vec<Mark> }
+    Number { number: NumberPattern }
+}
+
+priv fn all_zeros(text: str, from: u64) -> bool {
+    for i in from..text.len() { if text.byte(i) != '0' { return false } }
+    true
+}
+
+pub fn number_pattern(text: str) -> NumberPattern fails { Unsupported } {
+    let percent = text.ends_with("%")
+    let body = if percent { text[0..text.len() - 1].clone() } else { text.clone() }
+    let found: Option<u64> = try body.find(".")
+    let split = found ?? body.len()
+    if split + 1 == body.len() { fail Unsupported {} }
+    let integer = body[0..split].clone()
+    let fraction = if split < body.len() { body[split + 1..].clone() } else { "" }
+    if integer.starts_with(",") || integer.ends_with(",") || fraction.len() > FORMAT_SCALE || !all_zeros(fraction, 0) {
+        fail Unsupported {}
+    }
+    let places = integer.replace(",", "")
+    let hashes: u64 = 0
+    while hashes < places.len() && places.byte(hashes) == '#' { hashes += 1 }
+    if places.is_empty() || !all_zeros(places, hashes) { fail Unsupported {} }
+    NumberPattern { whole: places.len() - hashes, scale: fraction.len(), grouped: integer.contains(","), percent }
+}
+
+priv fn ascii_lower(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn field_of(character: u32, count: u64) -> Field fails { Unsupported } {
+    let lower = ascii_lower(character)
+    if lower == 'd' && count == 1 { return .Day }
+    if lower == 'd' && count == 2 { return .PaddedDay }
+    if lower == 'd' && count == 3 { return .ShortWeekday }
+    if lower == 'd' && count == 4 { return .LongWeekday }
+    if lower == 'm' && count == 1 { return .Month }
+    if lower == 'm' && count == 2 { return .PaddedMonth }
+    if lower == 'm' && count == 3 { return .ShortMonth }
+    if lower == 'm' && count == 4 { return .LongMonth }
+    if lower == 'y' && count == 2 { return .ShortYear }
+    if lower == 'y' && count == 4 { return .LongYear }
+    if lower == 'q' && count == 1 { return .Quarter }
+    fail Unsupported {}
+}
+
+pub fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+pub fn date_pattern(text: str) -> Vec<Mark> fails { Unsupported } {
+    let given = scalars(text)
+    let marks: Vec<Mark> = []
+    let fields: u64 = 0
+    let at: u64 = 0
+    while at < given.len() {
+        let character = given[at]
+        at += 1
+        match character {
+            ' ' | '-' | '/' | '.' | ',' => marks.push(.Literal(character)),
+            '\\' => {
+                if at >= given.len() { fail Unsupported {} }
+                marks.push(.Literal(given[at]))
+                at += 1
+            }
+            '"' => {
+                while at < given.len() && given[at] != '"' {
+                    marks.push(.Literal(given[at]))
+                    at += 1
+                }
+                if at >= given.len() { fail Unsupported {} }
+                at += 1
+            }
+            _ => {
+                let count: u64 = 1
+                while at < given.len() && ascii_lower(given[at]) == ascii_lower(character) {
+                    count += 1
+                    at += 1
+                }
+                marks.push(.Field(field_of(character, count)?))
+                fields += 1
+            }
+        }
+    }
+    if fields == 0 { fail Unsupported {} }
+    marks
+}
+
+pub fn parse(text: str) -> Pattern fails { Unsupported } {
+    let number: Option<NumberPattern> = try number_pattern(text)
+    if number is .Some(found) { return .Number(found) }
+    .Date(date_pattern(text)?)
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const WEEKDAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+priv fn push_padded(mut out: str, value: i64, width: u64) {
+    std.text.push_u64_pad_start(mut out, value.to_u64(), width, std.text.Char('0'))
+}
+
+priv fn push_field(mut out: str, field: Field, day: i64) {
+    let parts = dv.dax_parser.dates.parts(day)
+    let month = MONTHS[(parts.month - 1).to_u64()]
+    let weekday = WEEKDAYS[dv.dax_parser.dates.weekday(day)]
+    match field {
+        .Day => push_padded(mut out, parts.day, 1),
+        .PaddedDay => push_padded(mut out, parts.day, 2),
+        .ShortWeekday => out.push(weekday[0..3]),
+        .LongWeekday => out.push(weekday),
+        .Month => push_padded(mut out, parts.month, 1),
+        .PaddedMonth => push_padded(mut out, parts.month, 2),
+        .ShortMonth => out.push(month[0..3]),
+        .LongMonth => out.push(month),
+        .ShortYear => push_padded(mut out, dv.dax_parser.dates.floor_mod(parts.year, 100), 2),
+        .LongYear => push_padded(mut out, parts.year, 4),
+        .Quarter => push_padded(mut out, (parts.month - 1) / 3 + 1, 1),
+    }
+}
+
+pub fn date_text(marks: Vec<Mark>, day: i64) -> str {
+    let out = ""
+    for mark in marks {
+        match mark {
+            .Literal { character } => {
+                if std.text.Char.check(character) is .Some(valid) { out.push_char(valid) }
+            }
+            .Field { field } => push_field(mut out, field, day),
+        }
+    }
+    out
+}
+
+priv fn rounded_up(mut digits: Vec<u8>) {
+    let at = digits.len()
+    while at > 0 {
+        at -= 1
+        if digits[at] != '9' {
+            digits[at] = digits[at] + 1
+            return
+        }
+        digits[at] = '0'
+    }
+}
+
+pub fn number_text(plain: str, pattern: NumberPattern) -> str {
+    let negative = plain.starts_with("-")
+    let unsigned = if negative { plain[1..].clone() } else { plain.clone() }
+    let digits: Vec<u8> = ['0']
+    let point: u64 = 0
+    let split = false
+    for i in 0..unsigned.len() {
+        if unsigned.byte(i) == '.' {
+            split = true
+        } else {
+            digits.push(unsigned.byte(i))
+            if !split { point += 1 }
+        }
+    }
+    point += if pattern.percent { 3 } else { 1 }
+    let keep = point + pattern.scale
+    let up = digits.len() > keep && digits[keep] >= '5'
+    digits.truncate(keep)
+    while digits.len() < keep { digits.push('0') }
+    if up { rounded_up(mut digits) }
+    let start: u64 = 0
+    while start < point && digits[start] == '0' { start += 1 }
+    let nonzero = false
+    for digit in digits { nonzero = nonzero || digit != '0' }
+    let out = if negative && nonzero { "-" } else { "" }
+    let width = std.num.max<u64>(point - start, pattern.whole)
+    for i in 0..width {
+        if pattern.grouped && i > 0 && (width - i) % 3 == 0 { out.push(",") }
+        let digit: u8 = if width - i > point - start { '0' } else { digits[point - (width - i)] }
+        out.push_char(std.text.Char(digit.to_u32()))
+    }
+    if pattern.scale > 0 {
+        out.push(".")
+        for i in point..keep { out.push_char(std.text.Char(digits[i].to_u32())) }
+    }
+    if pattern.percent { out.push("%") }
+    out
+}

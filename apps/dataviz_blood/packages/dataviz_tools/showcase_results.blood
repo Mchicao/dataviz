@@ -1,0 +1,155 @@
+namespace dv.dataviz_tools
+
+priv const SHOWCASE_ROWS: u64 = 12
+
+pub fn showcase_regions() -> Vec<Option<str>> { [.None, .Some("North"), .Some("South"), .Some("West"), .Some("Missing")] }
+
+pub fn region_json(zone: Option<str>) -> std.json.Value { if zone is .Some(name) { text(name) } else { .Null } }
+
+priv fn roles_are_known(visual: std.json.Value, columns: std.json.Value) -> bool fails { Failure } {
+    let roles = member(visual, "data_roles")
+    if !roles.is_object() { fail broken_showcase() }
+    for role in keys_of(roles) {
+        let .Some(column) = text_of(roles, role) else { return false }
+        if !has(columns, column) { return false }
+    }
+    true
+}
+
+priv fn kpi_matches(value: std.json.Value, oracle: std.json.Value, metric: str) -> bool {
+    if u64_of(oracle, "row_count") == .Some(0) { return value.is_null() }
+    let expected = member(oracle, metric).as_f64()
+    if value.as_f64() is .Some(actual) { expected is .Some(wanted) && wanted == actual } else { expected.is_none() }
+}
+
+priv fn single(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn grouped_records(name: str, labels: std.json.Value, values: std.json.Value, expected: std.json.Value, field: str, metric: str) -> Vec<std.json.Value> fails { Failure } {
+    let unique = std.BTreeMap.new<str, bool>()
+    let records: Vec<std.json.Value> = []
+    for i in 0..labels.len() {
+        let label = (labels.at(i) ?? .Null).as_str() ?? fail broken_showcase()
+        let value = values.at(i) ?? .Null
+        let same = has(expected, label) && member(expected, label).as_f64() == value.as_f64()
+        if unique.contains(label) || !same { fail message("Grouped value mismatch: $name") }
+        unique.insert(label.clone(), true)
+        records.push(with_member(single(field, text(label)), metric, value))
+    }
+    records
+}
+
+pub fn check_results(runtime: std.json.Value, oracle: std.json.Value) -> std.json.Value fails { Failure } {
+    let seen = std.BTreeMap.new<str, bool>()
+    let results = std.json.object().finish()
+    for visual in showcase_list(member(runtime, "plan"), "visuals")? {
+        let name = text_of(visual, "name") ?? fail broken_showcase()
+        let columns = member(member(member(runtime, "results"), "visuals"), name)
+        if !columns.is_object() { fail broken_showcase() }
+        if !roles_are_known(visual, columns)? || !member(visual, "query").is_object() { fail broken_showcase() }
+        let by_category = has(columns, "measure:TotalRevenue")
+        let field = if by_category { "Category" } else { "Month" }
+        let metric = if by_category { "TotalRevenue" } else { "GrossProfit" }
+        let group = if by_category { "revenue_by_category" } else { "profit_by_month" }
+        let values = columns.get("measure:$metric") ?? fail broken_showcase()
+        let records: Vec<std.json.Value> = []
+        if text_is(visual, "kind", "kpi") {
+            if seen.contains(metric) || !kpi_matches(values, oracle, metric) { fail message("KPI mismatch: $name") }
+            seen.insert(metric.clone(), true)
+            records.push(single(metric, values))
+        } else {
+            let labels = member(columns, "field:$field")
+            let expected = member(oracle, group)
+            if !(labels is .List { .. }) || !(values is .List { .. }) || !expected.is_object() { fail broken_showcase() }
+            if seen.contains(group) || labels.len() != values.len() || labels.len() != expected.len() { fail message("Group count mismatch: $name") }
+            seen.insert(group.clone(), true)
+            records = grouped_records(name, labels, values, expected, field, metric)?
+        }
+        results = with_member(results, name, list(records))
+    }
+    if seen.len() != 4 || results.len() != 4 { fail broken_showcase() }
+    results
+}
+
+pub fn filter_timings(milliseconds: Vec<f64>) -> std.json.Value {
+    let samples = milliseconds.clone()
+    samples.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = samples.len()
+    let slowest = samples[n - 1]
+    let out = std.json.object()
+    out.push("samples", whole(n))
+    out.push("p50_ms", real((samples[(n - 1) / 2] + samples[n / 2]) / 2.0))
+    out.push("p95_ms", real(samples[(n * 95 + 99) / 100 - 1]))
+    out.push("max_ms", real(slowest))
+    out.push("target_ms", whole(200))
+    out.push("verdict", text(if slowest < 200.0 { "pass" } else { "fail" }))
+    out.finish()
+}
+
+priv fn region_request(repetitions: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("field", text("Region"))
+    out.push("values", list([region_json(zone) for zone in showcase_regions()]))
+    out.push("repetitions", whole(repetitions))
+    out.finish()
+}
+
+priv fn region_case(snapshot: std.json.Value, zone: Option<str>, rows: Vec<std.json.Value>) -> std.json.Value fails { Failure } {
+    if !same_value(member(snapshot, "value"), region_json(zone)) { fail broken_showcase() }
+    let oracle = numeric_oracle(rows, zone)?
+    let runtime = member(snapshot, "runtime")
+    let results = check_results(runtime, oracle)?
+    let out = std.json.object()
+    out.push("region", region_json(zone))
+    out.push("oracle", oracle)
+    out.push("results", results)
+    out.push("runtime", runtime)
+    out.push("verdict", text("pass"))
+    out.finish()
+}
+
+pub fn showcase_source(data: Migration, entry: str, origin: str, rows: Vec<std.json.Value>, repetitions: u64) -> std.json.Value fails { Failure } {
+    let import_ms = member(data.validation, "import_compile_ms").as_f64() ?? fail broken_showcase()
+    let hydrated = showcase_list(member(member(data.validation, "datasets"), "Orders"), "rows")?
+    if rows.len() != SHOWCASE_ROWS || !same_value(list(hydrated), list(rows)) { fail message("$origin row hydration differs from retained orders") }
+    let snapshots = showcase_list(data.validation, "cases")?
+    let regions = showcase_regions()
+    if snapshots.len() != regions.len() { fail broken_showcase() }
+    let cases: Vec<std.json.Value> = []
+    let samples: Vec<f64> = []
+    for i in 0..regions.len() {
+        cases.push(region_case(snapshots[i], regions[i], rows)?)
+        for sample in showcase_list(snapshots[i], "milliseconds")? { samples.push(sample.as_f64() ?? fail broken_showcase()) }
+    }
+    if samples.len() != regions.len() * repetitions { fail broken_showcase() }
+    let selected = member(cases[1], "runtime")
+    let timings = std.json.object()
+    timings.push("import_compile_ms", real(import_ms))
+    timings.push("filter_compile_and_query", filter_timings(samples))
+    let out = std.json.object()
+    out.push("origin", text(origin))
+    out.push("entry", text(entry))
+    out.push("source_sha256", text(data.hash))
+    out.push("source_hash_scope", text("sorted relative member paths, NUL, and raw member SHA-256 digests"))
+    out.push("hydration", text(if origin == "tableau" { "packaged relative CSV" } else { "embedded M partition" }))
+    out.push("source_row_count", whole(rows.len()))
+    out.push("hydrated_row_count", whole(hydrated.len()))
+    out.push("render_plan_derivation", text("three_ir_snapshot"))
+    out.push("semantic_model", data.model)
+    out.push("presentation_ir", data.presentation)
+    out.push("interaction_ir", data.interaction)
+    out.push("imported_render_plan", data.plan)
+    out.push("render_plan", member(selected, "plan"))
+    out.push("runtime_results", member(selected, "results"))
+    out.push("cases", list(cases))
+    out.push("timings", timings.finish())
+    out.finish()
+}
+
+pub fn migrated_source(server: str, root: str, entry: str, origin: str, rows: Vec<std.json.Value>, repetitions: u64) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Failure } {
+    let data = run_migration(server, join(root, entry), .Some(region_request(repetitions)))?
+    showcase_source(data, entry, origin, rows, repetitions)?
+}

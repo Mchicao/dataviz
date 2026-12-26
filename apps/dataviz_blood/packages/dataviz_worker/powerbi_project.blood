@@ -1,0 +1,145 @@
+namespace dv.dataviz_worker
+
+priv const PBIP_PROTOCOL: str = "dataviz.pbip_export.v1"
+priv const DAY_SECONDS: i64 = 86400
+
+priv fn padded(value: i64, width: u64) -> str {
+    let out = "$value"
+    while out.len() < width { out = "0$out" }
+    out
+}
+
+priv fn day_shown(days: i64) -> str {
+    let date = std.time.civil_from_days(days)
+    let year = date.year.to_i64()
+    let shown = if year < 0 { "-${padded(-year, 4)}" } else if year > 9999 { "+$year" } else { padded(year, 4) }
+    "$shown-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}"
+}
+
+priv fn moment_shown(ticks: i64, unit: i64, is_aware: bool) -> str {
+    let seconds = ticks.div_floor(unit)
+    let nanos = (ticks - seconds * unit) * (1000000000 / unit)
+    let days = seconds.div_floor(DAY_SECONDS)
+    let rest = seconds - days * DAY_SECONDS
+    let fraction = if nanos == 0 {
+        ""
+    } else if nanos % 1000000 == 0 {
+        ".${padded(nanos / 1000000, 3)}"
+    } else if nanos % 1000 == 0 {
+        ".${padded(nanos / 1000, 6)}"
+    } else {
+        ".${padded(nanos, 9)}"
+    }
+    let clock = "${padded(rest / 3600, 2)}:${padded(rest / 60 % 60, 2)}:${padded(rest % 60, 2)}"
+    "${day_shown(days)}T$clock$fraction${if is_aware { "+00:00" } else { "" }}"
+}
+
+priv fn stamp_shown(ticks: i64, kind: dv.duckdb.ColumnType) -> std.json.Value {
+    match kind {
+        .TimestampS => quoted(moment_shown(ticks, 1, false)),
+        .TimestampMs => quoted(moment_shown(ticks, 1000, false)),
+        .Timestamp => quoted(moment_shown(ticks, 1000000, false)),
+        .TimestampTz => quoted(moment_shown(ticks, 1000000, true)),
+        .TimestampNs => quoted(moment_shown(ticks, 1000000000, false)),
+        .TimestampTzNs => quoted(moment_shown(ticks, 1000000000, true)),
+        _ => .Null,
+    }
+}
+
+priv fn cell_value(cell: dv.duckdb.Cell, kind: dv.duckdb.ColumnType) -> std.json.Value {
+    match cell {
+        .Null => .Null,
+        .Bool { value } => flag(value),
+        .Int { value } => std.json.Value.from_i64(value),
+        .Huge { value } => .Number { value: std.json.Number { text: value.text(0) } },
+        .Float { value } => if value.is_finite() { decimal(value) } else { .Null },
+        .Text { value } => quoted(value),
+        .Date { days } => quoted(day_shown(days.to_i64())),
+        .Timestamp { ticks } => stamp_shown(ticks, kind),
+        .Decimal { value, scale } => quoted(value.text(scale)),
+    }
+}
+
+priv fn parquet_scan(path: str) -> str fails { dv.service_core.ServiceError } {
+    if path.contains("\u{0}") { fail internal("Dataset path is unsupported.") }
+    let literal = std.text.replace(path, "[", "[[]")
+    literal = std.text.replace(literal, "*", "[*]")
+    literal = std.text.replace(literal, "?", "[?]")
+    "SELECT * FROM read_parquet('${std.text.replace(literal, "'", "''")}',hive_partitioning=false)"
+}
+
+pub fn open_reader() -> dv.duckdb.Connection needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let settings: Vec<dv.duckdb.Setting> = [dv.duckdb.Setting { name: "autoload_known_extensions", value: "false" }, dv.duckdb.Setting { name: "threads", value: "1" }]
+    dv.duckdb.Connection.open(":memory:", settings)?
+}
+
+priv fn export_dataset(connection: dv.duckdb.Connection, name: str, dataset: dv.service_migration.MaterializedDataset) -> dv.pbip_exporter.Dataset needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let sql = parquet_scan(dataset.parquet_path)?
+    let rows: Vec<Vec<std.json.Value>> = []
+    let columns = connection.scan(sql, [], { chunk =>
+        for r in 0..chunk.len() {
+            let row = Vec.with_capacity<std.json.Value>(chunk.columns.len())
+            for c in 0..chunk.columns.len() { row.push(cell_value(chunk.cell(c, r), chunk.columns[c].kind)) }
+            rows.push(move row)
+        }
+        true
+    }) catch { dv.duckdb.Error { message } => fail internal(message) }
+    dv.pbip_exporter.Dataset { key: name.clone(), name: dataset.name.clone(), columns: [column.name.clone() for column in columns], rows }
+}
+
+priv fn export_datasets(datasets: std.BTreeMap<str, dv.service_migration.MaterializedDataset>) -> Vec<dv.pbip_exporter.Dataset> needs { dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let out: Vec<dv.pbip_exporter.Dataset> = []
+    if datasets.is_empty() { return out }
+    let connection = open_reader() catch { dv.duckdb.Error { message } => fail internal(message) }
+    defer dv.duckdb.Connection.close(move connection)
+    datasets.for_each { name, dataset => out.push(export_dataset(connection, name, dataset)?) }
+    out
+}
+
+pub layer PbipProjectBuilder.Live: dv.service_migration.PbipProjectBuilder needs { std.Log, dv.duckdb.Sys } {
+    fn build_project(request: dv.service_migration.PbipProjectRequest) -> Vec<dv.service_migration.PbipFile> fails { dv.service_core.ServiceError } {
+        let datasets = export_datasets(request.datasets)?
+        let payload = object([
+            ("protocol", quoted(PBIP_PROTOCOL)),
+            ("operation", quoted("build_project")),
+            ("origin", quoted(request.origin)),
+            ("display_name", quoted(request.display_name)),
+            ("relationship_strategy", quoted(request.relationship_strategy)),
+            ("model", request.semantic_model.clone()),
+            ("presentation", request.presentation.clone()),
+            ("interaction", request.interaction.clone()),
+        ])
+        let files = dv.pbip_exporter.build_files(std.bytes.of_str(payload.encode()), move datasets) catch {
+            problem => {
+                let _ = accepted(PBIP_PROTOCOL, dv.pbip_exporter.refusal(problem).view_of())?
+                fail engine_rejected()
+            }
+        }
+        [dv.service_migration.PbipFile { relative_path: file.relative_path.clone(), content: file.content.clone() } for file in files]
+    }
+}
+
+priv fn refused_project(error: dv.pbir_importer.Error) -> dv.service_core.ServiceError {
+    let is_limit = dv.pbir_importer.rejection_code(error) == "input_limit"
+    dv.service_migration.invalid_migration_input(if is_limit { "Power BI project exceeded input limits." } else { "Invalid Power BI project." })
+}
+
+pub layer ProjectReader.Live: dv.service_migration.ProjectReader needs { std.sys.Fs } {
+    fn import_project(project: str, workspace_root: str) -> dv.service_migration.SourceAst fails { dv.service_core.ServiceError } {
+        let value = dv.pbir_importer.import_project(project, workspace_root) catch { problem => fail refused_project(problem) }
+        dv.service_migration.SourceAst.from_value(value) catch { _ => fail internal("Imported Power BI project is not a valid SourceAST") }
+    }
+}
+
+pub layer SourceDiagnosis.Live: dv.service_migration.SourceDiagnosis needs { std.Log } {
+    fn diagnose_sources(root: dv.service_migration.SourceNode) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        let request = object([
+            ("protocol", quoted(dv.powerbi_source_diagnosis.PROTOCOL)),
+            ("op", quoted("diagnose_sources")),
+            ("connector_schema_version", quoted("1.0.0")),
+            ("root", root.to_value()),
+        ])
+        let output = dv.powerbi_source_diagnosis.run(std.bytes.of_str(request.encode()))
+        items(accepted(dv.powerbi_source_diagnosis.PROTOCOL, output.view_of())?, "entries")
+    }
+}

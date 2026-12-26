@@ -1,0 +1,145 @@
+namespace dv.dataset_snapshot
+
+@derive(Eq)
+pub enum CellInput {
+    Null
+    Boolean { value: bool }
+    Int64 { value: i64 }
+    Float64 { value: f64 }
+    Decimal { value: ParsedDecimal }
+    String { value: str }
+    Date { days: i64 }
+    Timestamp { value: ParsedTimestamp }
+}
+
+priv struct Seen {
+    kind: Option<PhysicalType>
+    present: u64
+    max_scale: i64
+    max_integral: i64
+    aware: bool
+    naive: bool
+    nanos: bool
+}
+
+pub fn CellInput.physical_type(cell: CellInput) -> Option<PhysicalType> {
+    match cell {
+        .Null => .None,
+        .Boolean { .. } => .Some(.Boolean),
+        .Int64 { .. } => .Some(.Int64),
+        .Float64 { .. } => .Some(.Float64),
+        .Decimal { .. } => .Some(.Decimal),
+        .String { .. } => .Some(.String),
+        .Date { .. } => .Some(.Date),
+        .Timestamp { .. } => .Some(.Timestamp),
+    }
+}
+
+priv fn estimated_bytes(cell: CellInput) -> u64 {
+    match cell {
+        .Null => 8,
+        .Boolean { .. } | .Int64 { .. } | .Float64 { .. } | .Date { .. } => 16,
+        .Decimal { value } => 32 + value.digits.len(),
+        .String { value } => 32 + value.len(),
+        .Timestamp { .. } => 24,
+    }
+}
+
+priv fn protocol_invalid(message: str) -> SnapshotError { invalid("protocol_invalid", message) }
+
+priv fn cell_text(items: std.json.Value, at: u64, missing: str, max_cell_bytes: u64) -> str fails { SnapshotError } {
+    let .Some(found) = items.at_view(at) else { fail protocol_invalid(missing) }
+    let .Some(text) = found.as_str() else { fail protocol_invalid(missing) }
+    if text.len() > max_cell_bytes { fail budget("cell_budget", "Cell exceeds byte budget.") }
+    text
+}
+
+priv fn parse_timestamp_cell(items: std.json.Value, max_cell_bytes: u64) -> CellInput fails { SnapshotError } {
+    let named = item_str(items, 1)
+    let .Some(unit) = named else { fail protocol_invalid("Timestamp unit must be string.") }
+    if unit != "us" && unit != "ns" { fail protocol_invalid("Timestamp unit must be us or ns.") }
+    let raw = cell_text(items, 2, "Timestamp value must be string.", max_cell_bytes)?
+    .Timestamp { value: ParsedTimestamp.parse(raw, unit == "ns")? }
+}
+
+priv fn parse_cell(value: std.json.Value, max_cell_bytes: u64) -> CellInput fails { SnapshotError } {
+    if value.is_null() { return .Null }
+    if !value.is_array() { fail protocol_invalid("Cell must be null or tagged array.") }
+    let size = value.len()
+    if size < 2 || size > 3 { fail protocol_invalid("Cell array length is invalid.") }
+    let tagged = item_str(value, 0)
+    let .Some(tag) = tagged else { fail protocol_invalid("Cell type tag must be string.") }
+    let .Some(kind) = physical_type(tag) else { fail invalid("unsupported_scalar", "Unsupported dataset scalar type") }
+    if size != (if kind == .Timestamp { 3u64 } else { 2u64 }) { fail protocol_invalid("Invalid $tag cell.") }
+    match kind {
+        .Boolean => {
+            let flag = item_bool(value, 1)
+            .Boolean { value: flag ?? fail protocol_invalid("Boolean value must be bool.") }
+        }
+        .Int64 => .Int64 { value: parse_int64(cell_text(value, 1, "Int64 value must be string.", max_cell_bytes)?)? },
+        .Float64 => .Float64 { value: parse_float64(cell_text(value, 1, "Float64 value must be string.", max_cell_bytes)?)? },
+        .Decimal => .Decimal { value: ParsedDecimal.parse(cell_text(value, 1, "Decimal value must be string.", max_cell_bytes)?)? },
+        .String => .String { value: cell_text(value, 1, "String value must be string.", max_cell_bytes)? },
+        .Date => .Date { days: parse_date(cell_text(value, 1, "Date value must be string.", max_cell_bytes)?)? },
+        .Timestamp => parse_timestamp_cell(value, max_cell_bytes)?,
+    }
+}
+
+priv fn observe(mut seen: Seen, cell: CellInput, name: str) fails { SnapshotError } {
+    let .Some(kind) = cell.physical_type() else { return }
+    seen.present += 1
+    if seen.kind is .Some(existing) && existing != kind {
+        fail invalid("mixed_types", "Mixed physical types in ${dv.json.debug_quoted(name)}; explicit schema required")
+    }
+    seen.kind = .Some(kind)
+    match cell {
+        .Decimal { value } => {
+            let top = value.adjusted()?
+            if value.exp != MIN_I32 { seen.max_scale = std.num.max(seen.max_scale, -value.exp) }
+            if top != MAX_I32 { seen.max_integral = std.num.max(seen.max_integral, top + 1) }
+        }
+        .Timestamp { value } => {
+            if value.aware { seen.aware = true } else { seen.naive = true }
+            if seen.aware && seen.naive { fail invalid("mixed_timezones", "Mixed naive and aware timestamps") }
+            if value.origin_ns { seen.nanos = true }
+        }
+        .Null | .Boolean { .. } | .Int64 { .. } | .Float64 { .. } | .String { .. } | .Date { .. } => {}
+    }
+}
+
+priv fn inferred(name: str, seen: Seen, rows: u64) -> PhysicalField fails { SnapshotError } {
+    let field = PhysicalField {
+        name: name.clone(),
+        nullable: seen.present < rows || seen.present == 0,
+        physical_type: seen.kind ?? .String,
+        precision: .None,
+        scale: .None,
+        time_unit: .None,
+        timezone: .None,
+    }
+    if field.physical_type == .Decimal {
+        let precision = std.num.max(seen.max_integral + seen.max_scale, 1)
+        if precision > 38 { fail invalid("schema_invalid", "Invalid decimal precision/scale") }
+        field.precision = .Some(precision.to_u8())
+        field.scale = .Some(seen.max_scale.to_u8())
+    }
+    if field.physical_type == .Timestamp {
+        field.time_unit = .Some(if seen.nanos { TimestampUnit.Ns } else { TimestampUnit.Us })
+        if seen.aware { field.timezone = .Some("UTC") }
+    }
+    field
+}
+
+pub fn infer_schema(columns: Vec<str>, rows: Vec<Vec<CellInput>>) -> Vec<PhysicalField> fails { SnapshotError } {
+    if columns.is_empty() { fail invalid("schema_invalid", MANIFEST_REQUIRED) }
+    let fields: Vec<PhysicalField> = []
+    for at in 0..columns.len() {
+        let seen = Seen { kind: .None, present: 0, max_scale: 0, max_integral: 0, aware: false, naive: false, nanos: false }
+        for row in rows {
+            if at >= row.len() { fail invalid("row_width_mismatch", "Dataset row/schema mismatch") }
+            observe(mut seen, row[at], columns[at])?
+        }
+        fields.push(inferred(columns[at], seen, rows.len())?)
+    }
+    fields
+}

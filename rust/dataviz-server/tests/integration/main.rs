@@ -1,0 +1,12 @@
+mod adapters_authorization;
+mod adapters_catalog;
+mod adapters_connectors;
+mod adapters_insight;
+mod adapters_motion;
+mod adapters_sources;
+mod adapters_stores;
+mod isolated_imports;
+mod knowledge_publication;
+mod managed_sources_postgres;
+mod migration_demos;
+mod runtime_postgres;

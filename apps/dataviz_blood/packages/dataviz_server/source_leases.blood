@@ -1,0 +1,64 @@
+namespace dv.dataviz_server
+
+priv struct LeaseTable {
+    slots: Vec<Option<dv.store_platform.LifecycleLease>>
+    free: Vec<u64>
+}
+
+priv fn keep_lease(table: std.sync.Shared<std.sync.Mutex<LeaseTable>>, move lease: dv.store_platform.LifecycleLease) -> (u64, Option<dv.store_platform.LifecycleLease>) {
+    std.sync.Shared.with_mutex<LeaseTable, (u64, Option<dv.store_platform.LifecycleLease>)>(table, |mut state: LeaseTable| -> (u64, Option<dv.store_platform.LifecycleLease>) {
+        let reusable: Option<u64> = try state.free.pop()
+        if reusable is .Some(id) {
+            return (id, std.mem.replace<Option<dv.store_platform.LifecycleLease>>(mut state.slots[id], .Some(move lease)))
+        }
+        state.slots.push(.Some(move lease))
+        (state.slots.len() - 1, .None)
+    })
+}
+
+priv fn take_lease(table: std.sync.Shared<std.sync.Mutex<LeaseTable>>, id: u64) -> Option<dv.store_platform.LifecycleLease> {
+    std.sync.Shared.with_mutex<LeaseTable, Option<dv.store_platform.LifecycleLease>>(table, |mut state: LeaseTable| -> Option<dv.store_platform.LifecycleLease> {
+        if id >= state.slots.len() { return .None }
+        let taken = std.mem.replace<Option<dv.store_platform.LifecycleLease>>(mut state.slots[id], .None)
+        if taken.is_some() { state.free.push(id) }
+        move taken
+    })
+}
+
+priv fn drop_lease(move found: Option<dv.store_platform.LifecycleLease>) needs { dv.store_platform.Sessions } {
+    match move found {
+        .Some(lease) => dv.store_platform.LifecycleLease.release(move lease)
+        .None => ()
+    }
+}
+
+priv fn drop_leases(move table: std.sync.Shared<std.sync.Mutex<LeaseTable>>) needs { dv.store_platform.Sessions } {
+    std.sync.Shared.release_mutex_with<LeaseTable>(move table, |move state: LeaseTable| {
+        let LeaseTable { slots, .. } = move state
+        for slot in move slots { drop_lease(move slot) }
+    })
+}
+
+pub layer SourceLeases.Postgres(pool: sql.pg.Pool, runtime: Runtime): dv.service_sources.LifecycleLease needs { DatabaseHost, SnapshotHost, dv.store_platform.Sessions, std.Log } {
+    let table: std.sync.Shared<std.sync.Mutex<LeaseTable>> = std.sync.Shared.new_mutex<LeaseTable>(LeaseTable { slots: [], free: [] })
+    defer drop_leases(move table)
+
+    fn acquire(tenant_id: str, publication_version: str) -> u64 fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool), SnapshotStorage.Live(runtime.options) } {
+            let (id, displaced) = keep_lease(table, dv.store_platform.publication_lease(runtime.lifecycle, tenant_id, publication_version)?)
+            drop_lease(move displaced)
+            id
+        }
+    }
+    fn release(guard: u64, finished: bool) {
+        match move take_lease(table, guard) {
+            .None => ()
+            .Some(lease) => provide { sql.pg.Pooled(pool), LifecycleEvents.Logged } {
+                if (try dv.store_platform.finish_lease(runtime.lifecycle, move lease, finished)) is .Err(problem) {
+                    dv.store_platform.log_internal(problem)
+                    std.Log.warn("lifecycle_lease_finish_failed", [.Str("error_code", problem.code)])
+                }
+            }
+        }
+    }
+}

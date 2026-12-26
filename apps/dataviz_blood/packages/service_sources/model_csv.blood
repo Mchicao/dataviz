@@ -1,0 +1,178 @@
+namespace dv.service_sources
+
+pub struct ModelColumn {
+    pub name: str
+    pub aliases: Vec<str>
+    pub data_type: str
+    pub nullable: bool
+}
+
+pub struct ModelTable {
+    pub entity: str
+    pub columns: Vec<ModelColumn>
+}
+
+priv fn member_text(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn members(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(found) = value.get_view(key) else { return out }
+    if !found.is_array() { return out }
+    for i in 0..found.len() {
+        if found.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn is_usable_alias(alias: str) -> bool {
+    if dv.dax_parser.chars.trimmed(alias).is_empty() || alias.char_count() > 128 { return false }
+    for c in alias.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) { return false }
+    }
+    true
+}
+
+priv fn add_alias(mut column: ModelColumn, alias: str) {
+    if !is_usable_alias(alias) || alias == column.name { return }
+    for known in column.aliases { if known == alias { return } }
+    column.aliases.push(alias.clone())
+}
+
+priv fn model_columns(entity: std.json.Value) -> Vec<ModelColumn> {
+    let columns: Vec<ModelColumn> = []
+    let indices = std.BTreeMap.new<str, u64>()
+    for field in members(entity, "fields") {
+        if field.get_view("expression") is .Some(expression) && !expression.is_null() { continue }
+        let logical = member_text(field, "name")
+        let source = member_text(field, "source_column")
+        let physical = if source.is_empty() { logical.clone() } else { source }
+        let nullable = !(field.get_view("nullable") is .Some(flag) && flag.as_bool() == .Some(false))
+        let index = indices.get_cloned(physical) ?? columns.len()
+        if index == columns.len() {
+            indices.insert(physical.clone(), index)
+            columns.push(ModelColumn { name: physical, aliases: [], data_type: member_text(field, "data_type"), nullable })
+        }
+        if !nullable { columns[index].nullable = false }
+        for alias in [logical, member_text(field, "caption"), member_text(field, "description")] { add_alias(mut columns[index], alias) }
+    }
+    columns
+}
+
+pub fn model_tables(model: std.json.Value) -> Vec<ModelTable> {
+    let tables: Vec<ModelTable> = []
+    for entity in members(model, "entities") {
+        let name = member_text(entity, "name")
+        if name.is_empty() || is_pgsrc_id(name) { continue }
+        let columns = model_columns(entity)
+        if !columns.is_empty() { tables.push(ModelTable { entity: name, columns }) }
+    }
+    tables
+}
+
+priv fn invalid_model(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 422, "INVALID_MODEL_CSV") }
+
+priv fn folded_name(name: str) -> str { dv.pycompat.casefold(dv.dax_parser.chars.trimmed(name)) }
+
+priv fn header_positions(table: ModelTable, headers: Vec<PhysicalField>) -> Vec<u64> fails { dv.service_core.ServiceError } {
+    let folded: Vec<str> = [folded_name(header.name) for header in headers]
+    let used = std.BTreeSet.new<u64>()
+    let missing: Vec<str> = []
+    let out: Vec<u64> = []
+    for column in table.columns {
+        let names = std.BTreeSet.new<str>()
+        names.insert(folded_name(column.name))
+        for alias in column.aliases { names.insert(folded_name(alias)) }
+        let matches: Vec<u64> = [i for i in 0..folded.len() if names.contains(folded[i])]
+        if matches.is_empty() {
+            missing.push(column.name.clone())
+            continue
+        }
+        if matches.len() > 1 || !used.insert(matches[0]) {
+            fail invalid_model("Ambiguous CSV header for ${column.name}. Use one distinct header per model column.")
+        }
+        out.push(matches[0])
+    }
+    if !missing.is_empty() { fail invalid_model("Missing CSV columns: ${std.text.join(missing, ", ")}.") }
+    out
+}
+
+priv fn model_field(column: ModelColumn) -> PhysicalField fails { dv.service_core.ServiceError } {
+    match column.data_type {
+        "integer" => PhysicalField.new(column.name, .Int64, column.nullable),
+        "decimal" => PhysicalField.decimal(column.name, column.nullable, 38, 12),
+        "boolean" => PhysicalField.new(column.name, .Boolean, column.nullable),
+        "date" => PhysicalField.new(column.name, .Date, column.nullable),
+        "datetime" => PhysicalField.timestamp(column.name, column.nullable, .Us, .None),
+        "string" | "time" | "unknown" | "variant" => PhysicalField.new(column.name, .String, column.nullable),
+        _ => fail invalid_model("Unsupported CSV type for ${column.name}: ${column.data_type}."),
+    }
+}
+
+priv fn model_values<T>(cells: Vec<Option<str>>, start: u64, column: ModelColumn, read: |str| -> Option<T>) -> Vec<Option<T>> fails { dv.service_core.ServiceError } {
+    let out: Vec<Option<T>> = []
+    for i in 0..cells.len() {
+        let value: Option<T> = if cells[i] is .Some(text) { read(text) } else { .None }
+        if value.is_none() && (cells[i].is_some() || !column.nullable) {
+            fail invalid_model("CSV row ${start + i + 1}, column ${column.name}: expected ${column.data_type}.")
+        }
+        out.push(value)
+    }
+    out
+}
+
+priv fn loose_integer(text: str) -> Option<i64> {
+    let trimmed = dv.dax_parser.chars.trimmed(text)
+    let digits = if trimmed.starts_with("-") || trimmed.starts_with("+") { trimmed[1..] } else { trimmed[..] }
+    if digits.is_empty() || !all_digits(digits) { return .None }
+    try std.num.parse_i64(if trimmed.starts_with("+") { digits } else { trimmed })
+}
+
+priv fn loose_boolean(text: str) -> Option<bool> {
+    let trimmed = dv.dax_parser.chars.trimmed(text)
+    if trimmed == "1" || dv.dax_parser.chars.same_ascii(trimmed, "true") { return .Some(true) }
+    if trimmed == "0" || dv.dax_parser.chars.same_ascii(trimmed, "false") { .Some(false) } else { .None }
+}
+
+priv fn model_column(cells: Vec<Option<str>>, start: u64, column: ModelColumn) -> ColumnData fails { dv.service_core.ServiceError } {
+    match column.data_type {
+        "integer" => .Int64 { values: model_values(cells, start, column, |text| loose_integer(text))? },
+        "decimal" => .Decimal { values: model_values(cells, start, column, |text| decimal_units(text, 38, 12))? },
+        "boolean" => .Boolean { values: model_values(cells, start, column, |text| loose_boolean(text))? },
+        "date" => .Date { values: model_values(cells, start, column, |text| iso_date_days(dv.dax_parser.chars.trimmed(text)))? },
+        "datetime" => .Timestamp { values: model_values(cells, start, column, |text| loose_micros(dv.dax_parser.chars.trimmed(text)))? },
+        "time" => .String { values: model_values(cells, start, column, |text| if is_loose_time(text) { .Some(text.clone()) } else { .None })? },
+        _ => .String { values: model_values(cells, start, column, |text| .Some(text.clone()))? },
+    }
+}
+
+pub fn read_model_csv(body: [u8], table: ModelTable) -> TypedTable fails { dv.service_core.ServiceError } {
+    let preview = preview_csv(body)?
+    let indices = header_positions(table, preview.schema)?
+    if preview.row_count == 0 { fail invalid_model("Include a header and at least one data row.") }
+    let schema: Vec<PhysicalField> = []
+    for column in table.columns { schema.push(model_field(column)?) }
+    validate_schema_fields(schema)?
+    let input: Vec<dv.tabular_ingest.Field> = []
+    for field in preview.schema { input.push(field_to_ingest(field)?) }
+    let limits = TabularLimits.standard()
+    let cells = open_cells(body, input, ingest_limits(limits, limits.max_rows))?
+    let batches: Vec<Batch> = []
+    let used: u64 = 0
+    let start: u64 = 0
+    while next_cells(mut cells, limits.batch_rows)? is .Some(columns) {
+        let data: Vec<ColumnData> = []
+        for i in 0..table.columns.len() { data.push(model_column(columns[indices[i]], start, table.columns[i])?) }
+        admit_batch(mut used, data)?
+        let batch = Batch.new(data)?
+        start += batch.rows
+        batches.push(batch)
+    }
+    let count = cells.count
+    let loaded = TypedTable.from_batches(table.entity, schema, batches)?
+    if count != preview.row_count || count != loaded.row_count { fail invalid_model("CSV source and target row counts differ.") }
+    loaded
+}

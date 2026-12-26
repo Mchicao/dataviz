@@ -1,0 +1,260 @@
+namespace dv.service_connectors
+
+priv const MICROS_PER_SECOND: i64 = 1000000
+priv const SECONDS_PER_DAY: i64 = 86400
+priv const MAX_YEAR: i64 = 262142
+priv const MIN_YEAR: i64 = -262143
+priv const MONTHS: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+priv const WEEKDAYS: str = "montuewedthufrisatsun"
+priv const LONG_WEEKDAYS: [str; 7] = ["day", "sday", "nesday", "rsday", "day", "urday", "day"]
+
+priv struct NotADate {
+    at: u64
+}
+
+priv struct Scanner {
+    rest: str
+}
+
+priv struct Moment {
+    seconds: i64
+    second_of_day: i64
+    leap: bool
+}
+
+priv struct Calendar {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    weekday: Option<i64>
+}
+
+priv fn not_a_date() -> NotADate { NotADate { at: 0 } }
+
+priv fn advance(mut s: Scanner, count: u64) { s.rest = s.rest[count..].clone() }
+
+priv fn skip_space(mut s: Scanner) { s.rest = trim_start(s.rest) }
+
+priv fn need_space(mut s: Scanner) fails { NotADate } {
+    let before = s.rest.len()
+    skip_space(mut s)
+    if s.rest.len() == before { fail not_a_date() }
+}
+
+priv fn need(mut s: Scanner, wanted: str) fails { NotADate } {
+    if !s.rest.starts_with(wanted) { fail not_a_date() }
+    advance(mut s, wanted.len())
+}
+
+priv fn digits(mut s: Scanner, least: u64, most: u64) -> i64 fails { NotADate } {
+    let count: u64 = 0
+    let value: i64 = 0
+    while count < most && count < s.rest.len() && is_digit(s.rest.byte(count)) {
+        if value > 100000000000 { fail not_a_date() }
+        value = value * 10 + (s.rest.byte(count) - '0').to_i64()
+        count += 1
+    }
+    if count < least || count == 0 { fail not_a_date() }
+    advance(mut s, count)
+    value
+}
+
+priv fn named(mut s: Scanner, names: str) -> i64 fails { NotADate } {
+    if s.rest.len() < 3 { fail not_a_date() }
+    for i in 0..names.len() / 3 {
+        let matched = true
+        for j in 0..3u64 {
+            if (s.rest.byte(j) | 32) != names.byte(i * 3 + j) { matched = false }
+        }
+        if matched {
+            advance(mut s, 3)
+            return i.to_i64()
+        }
+    }
+    fail not_a_date()
+}
+
+priv fn offset_seconds(mut s: Scanner) -> i64 fails { NotADate } {
+    let end: u64 = 0
+    while end < s.rest.len() && is_letter(s.rest.byte(end)) { end += 1 }
+    if end > 0 {
+        let name = std.text.lower(s.rest[0..end])
+        advance(mut s, end)
+        return match name {
+            "gmt" | "ut" | "z" => 0,
+            "edt" => -14400,
+            "est" | "cdt" => -18000,
+            "cst" | "mdt" => -21600,
+            "mst" | "pdt" => -25200,
+            "pst" => -28800,
+            _ => {
+                if name.len() != 1 || name == "j" { fail not_a_date() }
+                0
+            }
+        }
+    }
+    if s.rest.is_empty() { fail not_a_date() }
+    let sign: i64 = if s.rest.byte(0) == '-' { -1 } else { 1 }
+    if s.rest.byte(0) != '-' && s.rest.byte(0) != '+' { fail not_a_date() }
+    advance(mut s, 1)
+    let hours = digits(mut s, 2, 2)?
+    let minutes = digits(mut s, 2, 2)?
+    if minutes >= 60 || hours >= 24 { fail not_a_date() }
+    sign * (hours * 3600 + minutes * 60)
+}
+
+priv fn skip_comments(mut s: Scanner) {
+    loop {
+        let text = trim_start(s.rest)
+        if !text.starts_with("(") { return }
+        let depth: u64 = 0
+        let at: u64 = 0
+        loop {
+            if at >= text.len() { return }
+            let b = text.byte(at)
+            if b == '\\' && at + 1 < text.len() {
+                at += 1
+            } else if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                depth -= 1
+            }
+            at += 1
+            if depth == 0 { break }
+        }
+        s.rest = text[at..].clone()
+    }
+}
+
+priv fn moment(c: Calendar, offset: i64) -> Moment fails { NotADate } {
+    if c.year > MAX_YEAR || c.year < MIN_YEAR { fail not_a_date() }
+    let year = c.year.to_i32()
+    if c.month < 1 || c.month > 12 { fail not_a_date() }
+    let .Some(month) = std.time.Month.check(c.month.to_u8()) else { fail not_a_date() }
+    if c.day < 1 || c.day > std.time.days_in_month(year, month).to_i64() { fail not_a_date() }
+    if c.hour > 23 || c.minute > 59 || c.second > 60 { fail not_a_date() }
+    let .Some(day) = std.time.Day.check(c.day.to_u8()) else { fail not_a_date() }
+    let date = std.time.date(year, month, day) catch { std.Malformed { .. } => fail not_a_date() }
+    let days = std.time.days_from_civil(date)
+    if c.weekday is .Some(expected) && std.i64.rem_floor(days + 3, 7) != expected { fail not_a_date() }
+    let leap = c.second == 60
+    let of_day = c.hour * 3600 + c.minute * 60 + (if leap { 59 } else { c.second })
+    let seconds = days * SECONDS_PER_DAY + of_day - offset
+    Moment { seconds, second_of_day: std.i64.rem_floor(seconds, SECONDS_PER_DAY), leap }
+}
+
+priv fn parse_rfc2822(text: str) -> Moment fails { NotADate } {
+    let s = Scanner { rest: trim_start(text) }
+    let weekday: Option<i64> = .None
+    if s.rest.len() >= 3 && is_letter(s.rest.byte(0)) {
+        weekday = .Some(named(mut s, WEEKDAYS)?)
+        need(mut s, ",")?
+    }
+    skip_space(mut s)
+    let day = digits(mut s, 1, 2)?
+    need_space(mut s)?
+    let month = named(mut s, MONTHS)? + 1
+    need_space(mut s)?
+    let before = s.rest.len()
+    let year = digits(mut s, 2, std.u64.MAX)?
+    let width = before - s.rest.len()
+    if width == 2 { year += if year < 50 { 2000 } else { 1900 } } else if width == 3 { year += 1900 }
+    need_space(mut s)?
+    let hour = digits(mut s, 2, 2)?
+    skip_space(mut s)
+    need(mut s, ":")?
+    skip_space(mut s)
+    let minute = digits(mut s, 2, 2)?
+    let second: i64 = 0
+    if trim_start(s.rest).starts_with(":") {
+        skip_space(mut s)
+        need(mut s, ":")?
+        second = digits(mut s, 2, 2)?
+    }
+    need_space(mut s)?
+    let offset = offset_seconds(mut s)?
+    skip_comments(mut s)
+    if !s.rest.is_empty() { fail not_a_date() }
+    moment(Calendar { year, month, day, hour, minute, second, weekday }, offset)?
+}
+
+priv fn number(mut s: Scanner, most: u64) -> i64 fails { NotADate } {
+    skip_space(mut s)
+    digits(mut s, 1, most)?
+}
+
+priv fn skip_long_weekday(mut s: Scanner, weekday: i64) {
+    let suffix = LONG_WEEKDAYS[weekday.to_u64()]
+    if s.rest.len() < suffix.len() { return }
+    for i in 0..suffix.len() {
+        if (s.rest.byte(i) | 32) != suffix.byte(i) { return }
+    }
+    advance(mut s, suffix.len())
+}
+
+priv fn clock(mut s: Scanner) -> (i64, i64, i64) fails { NotADate } {
+    let hour = number(mut s, 2)?
+    need(mut s, ":")?
+    let minute = number(mut s, 2)?
+    need(mut s, ":")?
+    (hour, minute, number(mut s, 2)?)
+}
+
+priv fn parse_rfc850(text: str) -> Moment fails { NotADate } {
+    let s = Scanner { rest: text.clone() }
+    let weekday = named(mut s, WEEKDAYS)?
+    skip_long_weekday(mut s, weekday)
+    need(mut s, ",")?
+    let day = number(mut s, 2)?
+    need(mut s, "-")?
+    let month = named(mut s, MONTHS)? + 1
+    need(mut s, "-")?
+    let short_year = number(mut s, 2)?
+    let year = short_year + (if short_year < 70 { 2000 } else { 1900 })
+    let (hour, minute, second) = clock(mut s)?
+    skip_space(mut s)
+    need(mut s, "GMT")?
+    if !s.rest.is_empty() { fail not_a_date() }
+    moment(Calendar { year, month, day, hour, minute, second, weekday: .Some(weekday) }, 0)?
+}
+
+priv fn parse_asctime(text: str) -> Moment fails { NotADate } {
+    let s = Scanner { rest: text.clone() }
+    let weekday = named(mut s, WEEKDAYS)?
+    skip_space(mut s)
+    let month = named(mut s, MONTHS)? + 1
+    let day = number(mut s, 2)?
+    let (hour, minute, second) = clock(mut s)?
+    skip_space(mut s)
+    let sign: i64 = if s.rest.starts_with("-") { -1 } else { 1 }
+    let signed = sign < 0 || s.rest.starts_with("+")
+    if signed { advance(mut s, 1) }
+    let year = sign * digits(mut s, 1, if signed { std.u64.MAX } else { 4 })?
+    if !s.rest.is_empty() { fail not_a_date() }
+    moment(Calendar { year, month, day, hour, minute, second, weekday: .Some(weekday) }, 0)?
+}
+
+priv fn parse_http_date(raw: str) -> Option<Moment> {
+    let text = dv.pycompat.rstrip(trim_start(raw))
+    let modern: Option<Moment> = try parse_rfc2822(text)
+    if modern.is_some() { return modern }
+    let dashed: Option<Moment> = try parse_rfc850(text)
+    if dashed.is_some() { return dashed }
+    try parse_asctime(text)
+}
+
+priv fn seconds_until(date: Moment, now: std.time.Timestamp) -> f64 {
+    let now_seconds = std.i64.div_floor(now.ns, 1000000000)
+    let now_nanos = std.i64.rem_floor(now.ns, 1000000000)
+    let whole = date.seconds - now_seconds
+    if date.leap && date.second_of_day >= std.i64.rem_floor(now_seconds, SECONDS_PER_DAY) { whole += 1 }
+    let micros = if whole > 0 || now_nanos == 0 {
+        whole * MICROS_PER_SECOND - (now_nanos + 999) / 1000
+    } else {
+        whole * MICROS_PER_SECOND - now_nanos / 1000
+    }
+    micros.to_f64() / 1000000.0
+}

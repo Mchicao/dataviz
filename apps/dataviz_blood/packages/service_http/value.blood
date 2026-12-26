@@ -1,0 +1,153 @@
+namespace dv.service_http
+
+pub struct Record {
+    priv keys: buf<str>
+    priv values: buf<std.json.Value>
+}
+
+pub fn Record.new() -> Record { Record { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+pub fn Record.put(mut record: Record, key: str, move value: std.json.Value) {
+    record.keys.push(key.clone())
+    record.values.push(move value)
+}
+
+pub fn Record.finish(move record: Record) -> std.json.Value { .Object { keys: record.keys, values: record.values } }
+
+pub fn string(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+priv fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+pub fn list_value(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    items.drain_with { move entry => out.push(move entry) }
+    .List { items: out }
+}
+
+pub fn single(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    out.put(key, move value)
+    out.finish()
+}
+
+pub fn member(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+pub fn text_of(value: std.json.Value, key: str) -> str { member(value, key).as_str() ?? "" }
+
+priv fn same_text(value: std.json.Value, key: str, wanted: str) -> bool {
+    value.get_view(key) is .Some(found) && found.as_str_view() is .Some(content) && content == wanted
+}
+
+priv fn is_true(value: std.json.Value, key: str) -> bool {
+    value.get_view(key) is .Some(.Bool { value: true })
+}
+
+priv fn is_false(value: std.json.Value, key: str) -> bool {
+    value.get_view(key) is .Some(.Bool { value: false })
+}
+
+priv fn with_member(value: std.json.Value, key: str, move replacement: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    let replaced = has(value, key)
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { out.put(key, replacement.clone()) } else { out.put(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    if !replaced { out.put(key, move replacement) }
+    out.finish()
+}
+
+priv fn with_default(move value: std.json.Value, key: str, move fallback: std.json.Value) -> std.json.Value {
+    if has(value, key) { value } else { with_member(value, key, move fallback) }
+}
+
+priv fn without_members(value: std.json.Value, dropped: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !dropped.contains(keys.get(i)) { out.put(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    out.finish()
+}
+
+priv fn list_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn checksum(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn is_checksum(value: std.json.Value) -> bool {
+    value.as_str_view() is .Some(content) && checksum(content)
+}
+
+priv fn is_text(value: std.json.Value, min: u64, max: u64) -> bool {
+    let .Some(content) = value.as_str_view() else { return false }
+    let count = std.text.char_count(content)
+    count >= min && count <= max
+}
+
+priv fn null_or_text(value: std.json.Value, min: u64, max: u64) -> bool {
+    value.is_null() || is_text(value, min, max)
+}
+
+priv fn fields(value: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object { keys, .. } = value else { return false }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys.get(i)) { return false }
+    }
+    true
+}
+
+priv fn decimal(text: str, width: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > width { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    (try std.text.parse_u64(text)).ok()
+}
+
+priv fn bounded(value: Option<u64>, min: u64, max: u64) -> Option<u64> {
+    if value is .Some(found) && found >= min && found <= max { .Some(found) } else { .None }
+}
+
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 32 || c >= 127 && c < 160 { return true }
+    }
+    false
+}
+
+priv fn contains_nul(text: str) -> bool { text.contains("\0") }
+
+priv fn is_whitespace(c: u32) -> bool { dv.pycompat.is_space(c) && !(c >= 28 && c <= 31) }
+
+pub fn trimmed(text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    for (at, c) in text.char_indices() {
+        if is_whitespace(c) { continue }
+        if start == text.len() { start = at }
+        end = at + std.text.scalar_len(text.byte(at))
+    }
+    if start >= end { return "" }
+    text[start..end].clone()
+}
+
+priv fn is_blank(text: str) -> bool { trimmed(text).is_empty() }

@@ -1,0 +1,190 @@
+namespace dv.tableau_importer
+
+priv const EMPTY_VALUES_FILTER: str = "filters that keep or drop the empty values of this kind of field are not applied"
+
+priv struct ColumnFacts {
+    caption: str
+    datatype: str
+    role: str
+    aggregation: str
+}
+
+priv struct Derived {
+    source: str
+    name: str
+    formula: str
+    node: Node
+}
+
+priv fn bound_text(value: std.json.Value, is_number: bool) -> Option<str> {
+    if is_number {
+        let .Number { value: number } = value else { return .None }
+        return if number.text.contains("e") || number.text.contains("E") { .None } else { .Some(number.text.clone()) }
+    }
+    let .Some(text) = value.as_str() else { return .None }
+    let digits = text.replace("-", "")
+    if text.len() != 10 || digits.len() != 8 { return .None }
+    for i in 0..8 {
+        if !is_digit(digits.byte(i)) { return .None }
+    }
+    .Some(digits)
+}
+
+priv fn empty_values_formula(
+    name: str, column: ColumnFacts, choice: str, operator: str, values: Option<std.json.Value>,
+) -> Option<str> {
+    let datatype = dv.pycompat.lower(column.datatype)
+    let is_number = datatype == "integer" || datatype == "real"
+    let is_counted = dv.pycompat.lower(column.aggregation).starts_with("count")
+    if dv.pycompat.lower(column.role) == "measure" && (!is_number || is_counted) { return .None }
+    let empty = "ISNULL([$name])"
+    if choice == "null" { return .Some(empty) }
+    if choice == "non-null" { return .Some("NOT $empty") }
+    if !is_number && datatype != "date" { return .None }
+    let shown = if is_number { "[$name]" } else { "(YEAR([$name]) * 10000 + MONTH([$name]) * 100 + DAY([$name]))" }
+    let .Some(found) = values else { return .None }
+    if !found.is_array() { return .None }
+    let bounds: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(item) = found.at_view(i) else { return .None }
+        let .Some(text) = bound_text(item.to_owned(), is_number) else { return .None }
+        bounds.push(text)
+    }
+    if operator == "between" && bounds.len() == 2 {
+        return .Some("$empty OR ($shown >= ${bounds[0]} AND $shown <= ${bounds[1]})")
+    }
+    if operator == "gte" && bounds.len() == 1 { return .Some("$empty OR $shown >= ${bounds[0]}") }
+    if operator == "lte" && bounds.len() == 1 { return .Some("$empty OR $shown <= ${bounds[0]}") }
+    .None
+}
+
+priv fn column_facts(children: Vec<Node>) -> std.BTreeMap<(str, str), ColumnFacts> {
+    let out = std.BTreeMap.new<(str, str), ColumnFacts>()
+    for source in children {
+        if source.kind != "datasource" { continue }
+        for column in source.children {
+            if column.kind != "field" && column.kind != "calculation" { continue }
+            out.insert((source.name.clone(), dv.pycompat.strip_brackets(column.name)), ColumnFacts {
+                caption: string_at(column.attributes, "caption") ?? "",
+                datatype: string_at(column.attributes, "datatype") ?? "",
+                role: string_at(column.attributes, "role") ?? "",
+                aggregation: string_at(column.attributes, "aggregation") ?? "",
+            })
+        }
+    }
+    out
+}
+
+priv fn filter_target(source: str) -> Option<(str, str)> {
+    let .Some(found) = qualified(source) else { return .None }
+    let .Some(colon) = find(found.name, ":", 0) else { return .None }
+    let pill = found.name[colon + 1..].clone()
+    let .Some(end) = last(pill, ":") else { return .None }
+    .Some((found.owner ?? "", pill[0..end].clone()))
+}
+
+priv struct DerivedColumn {
+    source: str
+    group: str
+    name: str
+    path_name: str
+    caption: str
+    datatype: str
+    formula: str
+    scale: str
+}
+
+priv fn derived_node(mut s: State, column: DerivedColumn) -> Node fails { Rejected } {
+    let attrs = attributes()
+    let name = "[${column.name}]"
+    put(mut attrs, "caption", text_json(column.caption))
+    put(mut attrs, "datatype", text_json(column.datatype))
+    put(mut attrs, "formula", text_json(column.formula))
+    put(mut attrs, "name", text_json(name))
+    put(mut attrs, "role", text_json("dimension"))
+    put(mut attrs, "type", text_json(column.scale))
+    let path: Vec<str> = ["datasource", column.source.clone(), column.group.clone(), column.path_name.clone()]
+    new_node(mut s, path, "calculation", "calculation", name, move attrs, .Null, [])?
+}
+
+priv fn empty_label(choice: str) -> str {
+    if choice == "null" { "empty" } else if choice == "non-null" { "not empty" } else { "range or empty" }
+}
+
+priv fn derive_column(
+    mut s: State, mut columns: std.BTreeMap<(str, str), ColumnFacts>, mut derived: Vec<Derived>,
+    target: (str, str), choice: str, formula: str,
+) -> str fails { Rejected } {
+    let (source, base) = target.clone()
+    for known in derived {
+        if known.source == source && known.formula == formula { return known.name.clone() }
+    }
+    let label = empty_label(choice)
+    let name = "$base ($label)"
+    let index: u64 = 1
+    while columns.contains((source.clone(), name.clone())) {
+        index += 1
+        name = "$base ($label $index)"
+    }
+    let caption = if columns.get_cloned(target) is .Some(facts) && !facts.caption.is_empty() { facts.caption } else { base }
+    let shown = "$caption ($label)"
+    let node = derived_node(mut s, DerivedColumn {
+        source: source.clone(),
+        group: "empty values",
+        name: name.clone(),
+        path_name: name.clone(),
+        caption: shown.clone(),
+        datatype: "boolean",
+        formula: formula.clone(),
+        scale: "nominal",
+    })?
+    let facts = ColumnFacts { caption: shown, datatype: "boolean", role: "dimension", aggregation: "" }
+    columns.insert((source.clone(), name.clone()), facts)
+    derived.push(Derived { source, name: name.clone(), formula: formula.clone(), node: move node })
+    name
+}
+
+priv fn choose_filter(
+    mut s: State, mut columns: std.BTreeMap<(str, str), ColumnFacts>, mut derived: Vec<Derived>, mut filter: Node,
+) fails { Rejected } {
+    let .Some(chosen) = take(mut filter.attributes, "empty_values") else { return }
+    let choice = chosen.as_str() ?? ""
+    let operator = if take(mut filter.attributes, "operator") is .Some(value) { value.as_str() ?? "" } else { "" }
+    let values = take(mut filter.attributes, "values")
+    let _ = take(mut filter.attributes, "filter_kind")
+    let target = filter_target(filter.name)
+    let formula: Option<str> = .None
+    if target is .Some(found) && columns.get_cloned(found) is .Some(facts) {
+        formula = empty_values_formula(found.1, facts, choice, operator, values)
+    }
+    if target is .Some(found) && formula is .Some(text) {
+        let name = derive_column(mut s, mut columns, mut derived, found, choice, text)?
+        filter.name = "[${found.0}].[none:$name:nk]"
+        put(mut filter.attributes, "operator", text_json("eq"))
+        put(mut filter.attributes, "values", list_json([bool_json(true)]))
+        return
+    }
+    put(mut filter.attributes, "manual_reason", text_json(EMPTY_VALUES_FILTER))
+}
+
+priv fn choose_empty_values(mut s: State, mut children: Vec<Node>) fails { Rejected } {
+    let columns = column_facts(children)
+    let derived: Vec<Derived> = []
+    for i in 0..children.len() {
+        if children[i].kind != "page" { continue }
+        for j in 0..children[i].children.len() {
+            if children[i].children[j].kind == "filter" {
+                choose_filter(mut s, mut columns, mut derived, mut children[i].children[j])?
+            }
+        }
+    }
+    for found in move derived {
+        let owned = found.node
+        for i in 0..children.len() {
+            if children[i].kind == "datasource" && children[i].name == found.source {
+                children[i].children.push(move owned)
+                break
+            }
+        }
+    }
+}

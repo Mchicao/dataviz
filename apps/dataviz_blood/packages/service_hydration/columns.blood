@@ -1,0 +1,167 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+pub struct CalendarSpan {
+    pub months: i32
+    pub days: i32
+    pub nanos: i64
+}
+
+pub enum ColumnData {
+    Null { rows: u64 }
+    Bool { values: Vec<Option<bool>> }
+    Int64 { values: Vec<Option<i64>> }
+    Float64 { values: Vec<Option<f64>> }
+    Utf8 { values: Vec<Option<str>> }
+    Date32 { values: Vec<Option<i32>> }
+    TimestampMicros { values: Vec<Option<i64>> }
+    Decimal { values: Vec<Option<dv.wide.Wide>>, precision: u8, scale: u8 }
+    Binary { values: Vec<Option<Vec<u8>>> }
+    TimeMicros { values: Vec<Option<i64>> }
+    ZonedMicros { values: Vec<Option<i64>>, zone: str }
+    Interval { values: Vec<Option<CalendarSpan>> }
+}
+
+pub fn ColumnData.len(column: ColumnData) -> u64 {
+    match column {
+        .Null { rows } => rows
+        .Bool { values } => values.len()
+        .Int64 { values } => values.len()
+        .Float64 { values } => values.len()
+        .Utf8 { values } => values.len()
+        .Date32 { values } => values.len()
+        .TimestampMicros { values } => values.len()
+        .Decimal { values, .. } => values.len()
+        .Binary { values } => values.len()
+        .TimeMicros { values } => values.len()
+        .ZonedMicros { values, .. } => values.len()
+        .Interval { values } => values.len()
+    }
+}
+
+pub fn ColumnData.is_empty(column: ColumnData) -> bool { column.len() == 0 }
+
+pub fn ColumnData.data_type(column: ColumnData) -> str {
+    match column {
+        .Null { .. } => "null"
+        .Bool { .. } => "boolean"
+        .Int64 { .. } => "int64"
+        .Float64 { .. } => "float64"
+        .Utf8 { .. } => "string"
+        .Date32 { .. } => "date"
+        .TimestampMicros { .. } => "timestamp"
+        .Decimal { precision, scale, .. } => "decimal($precision,$scale)"
+        .Binary { .. } => "binary"
+        .TimeMicros { .. } => "time"
+        .ZonedMicros { zone, .. } => "timestamptz($zone)"
+        .Interval { .. } => "Interval(MonthDayNano)"
+    }
+}
+
+pub fn ColumnData.is_null(column: ColumnData, index: u64) -> bool {
+    match column {
+        .Null { .. } => true
+        .Bool { values } => values[index].is_none()
+        .Int64 { values } => values[index].is_none()
+        .Float64 { values } => match values[index] {
+            .Some(value) => std.f64.is_nan(value)
+            .None => true
+        }
+        .Utf8 { values } => values[index].is_none()
+        .Date32 { values } => values[index].is_none()
+        .TimestampMicros { values } => values[index].is_none()
+        .Decimal { values, .. } => values[index].is_none()
+        .Binary { values } => values[index].is_none()
+        .TimeMicros { values } => values[index].is_none()
+        .ZonedMicros { values, .. } => values[index].is_none()
+        .Interval { values } => values[index].is_none()
+    }
+}
+
+pub fn ColumnData.empty_like(column: ColumnData) -> ColumnData {
+    match column {
+        .Null { .. } => .Null { rows: 0 }
+        .Bool { .. } => .Bool { values: [] }
+        .Int64 { .. } => .Int64 { values: [] }
+        .Float64 { .. } => .Float64 { values: [] }
+        .Utf8 { .. } => .Utf8 { values: [] }
+        .Date32 { .. } => .Date32 { values: [] }
+        .TimestampMicros { .. } => .TimestampMicros { values: [] }
+        .Decimal { precision, scale, .. } => .Decimal { values: [], precision, scale }
+        .Binary { .. } => .Binary { values: [] }
+        .TimeMicros { .. } => .TimeMicros { values: [] }
+        .ZonedMicros { zone, .. } => .ZonedMicros { values: [], zone: zone.clone() }
+        .Interval { .. } => .Interval { values: [] }
+    }
+}
+
+priv fn pick<T: std.Clone>(values: Vec<Option<T>>, indices: Vec<Option<u64>>) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = []
+    out.reserve(indices.len())
+    for index in indices {
+        out.push(if index is .Some(at) { values[at].clone() } else { Option<T>.None })
+    }
+    out
+}
+
+pub fn ColumnData.gather(column: ColumnData, indices: Vec<Option<u64>>) -> ColumnData {
+    match column {
+        .Null { .. } => .Null { rows: indices.len() }
+        .Bool { values } => .Bool { values: pick(values, indices) }
+        .Int64 { values } => .Int64 { values: pick(values, indices) }
+        .Float64 { values } => .Float64 { values: pick(values, indices) }
+        .Utf8 { values } => .Utf8 { values: pick(values, indices) }
+        .Date32 { values } => .Date32 { values: pick(values, indices) }
+        .TimestampMicros { values } => .TimestampMicros { values: pick(values, indices) }
+        .Decimal { values, precision, scale } => .Decimal { values: pick(values, indices), precision, scale }
+        .Binary { values } => .Binary { values: pick(values, indices) }
+        .TimeMicros { values } => .TimeMicros { values: pick(values, indices) }
+        .ZonedMicros { values, zone } => .ZonedMicros { values: pick(values, indices), zone: zone.clone() }
+        .Interval { values } => .Interval { values: pick(values, indices) }
+    }
+}
+
+pub struct TypedTable {
+    pub columns: Vec<str>
+    pub data: Vec<ColumnData>
+    pub row_count: u64
+}
+
+pub fn TypedTable.new(move columns: Vec<str>, move data: Vec<ColumnData>, row_count: u64) -> TypedTable {
+    TypedTable { columns, data, row_count }
+}
+
+pub fn TypedTable.column_index(table: TypedTable, name: str) -> Option<u64> { position(table.columns, name) }
+
+pub fn TypedTable.schema(table: TypedTable) -> Vec<DatasetColumn> {
+    let out: Vec<DatasetColumn> = []
+    for i in 0..table.columns.len() {
+        out.push(DatasetColumn { name: table.columns[i].clone(), data_type: table.data[i].data_type(), nullable: true })
+    }
+    out
+}
+
+pub fn TypedTable.project_aliases(mut table: TypedTable, aliases: std.BTreeMap<str, str>) {
+    let existing = name_set(table.columns)
+    for (logical, source) in aliases.entries_cloned() {
+        if existing.contains(logical) { continue }
+        if table.column_index(source) is .Some(index) {
+            table.columns.push(logical.clone())
+            let copy = table.data[index].clone()
+            table.data.push(copy)
+        }
+    }
+}
+
+priv fn position(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn name_set(names: Vec<str>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for name in names { out.insert(name.clone()) }
+    out
+}

@@ -1,0 +1,73 @@
+namespace dv.dataviz_mcp
+
+priv fn wide_page() -> std.json.Value {
+    let page = doc(r#"{"page_id":"Overview","plan":{"visuals":[{"name":"p::a","title":"A","kind":"bar","page":"Overview"},{"name":"p::b","title":"B","kind":"kpi","page":"Overview"}]},"results":{"visuals":{"p::a":{"field:x":[]},"p::b":{"measure:y":5}}}}"#)
+    with_at(page, "results.visuals.p::a.field:x", texts(["row $i" for i in 0..20000]))
+}
+
+test "a page over the budget lists its visuals and reads them one by one" {
+    let page = wide_page()
+    let listed = bounded_runtime(page, doc(r#"{"version_id":"v","visual":null}"#))?
+    assert text_at(listed, "visuals.1.name") == "p::b"
+    assert at(listed, "truncated") == flag(true)
+    assert at(bounded_runtime(page, doc(r#"{"version_id":"v","visual":"B"}"#))?, "values.measure:y") == number(5)
+    let cut = bounded_runtime(page, doc(r#"{"version_id":"v","visual":"p::a"}"#))?
+    assert at(cut, "rows") == number(20000)
+    let shown = u64_member(cut, "rows_shown") ?? 0
+    assert shown > 0 && shown < 20000
+    assert items_of(at(cut, "values.field:x")).len() == shown
+    assert (try bounded_runtime(page, doc(r#"{"version_id":"v","visual":"nope"}"#))) is .Err(problem) && problem.code == "MCP_NOT_FOUND"
+}
+
+test "model discovery distinguishes empty snapshots from unloaded tables" {
+    let value = doc(r#"{"base_version":3,"base_checksum":"<b64>","sources":[{"id":"A","row_count":0}],"model_tables":[{"entity":"A"},{"entity":"B","columns":[{"name":"code","aliases":["Key"],"data_type":"string","nullable":false}]}]}"#)
+    let tables = model_page(value, doc("{}"))?
+    assert at(tables, "tables.0.loaded") == flag(true)
+    assert at(tables, "tables.1.loaded") == flag(false)
+    let schema = model_page(value, doc(r#"{"entity":"B"}"#))?
+    assert at(schema, "base_version") == number(3)
+    assert same(at(schema, "columns.0.aliases"), r#"["Key"]"#)
+}
+
+test "listed sources never carry logins or embedded secrets" {
+    let listed = migrated_source(doc(r#"{"entity":"Orders","status":"loaded","username":"reader","password":"hidden","host":"db.example.com","port":5432,"loaded_rows":3,"loaded_at":null,"custom_sql":["select 1","select dblink('password=hunter2 host=x')"]}"#))?
+    assert same(listed, r#"{"entity":"Orders","status":"loaded","host":"db.example.com","port":5432,"loaded_rows":3,"custom_sql":["select 1","[redacted by output safety policy]"]}"#)
+    assert (try migrated_source(doc(r#"{"entity":"","status":"loaded"}"#))).is_err()
+}
+
+test "a load names between one and fifty tables" {
+    assert valid_tables(doc(r#"["Orders","Clientes 2024"]"#))
+    assert valid_tables(texts(["x" for _ in 0..50]))
+    for refused in ["[]", "[\" \"]", "[1]", "\"Orders\""] { assert !valid_tables(doc(refused)) }
+    assert !valid_tables(texts(["x" for _ in 0..51]))
+}
+
+test "bind requires the exact table and bounded CSV" {
+    let args = normalize_csv(doc(r#"{"action":"bind","project_id":"p","entity":"Sales & tax","csv_text":["Amount","10"],"base_version":1,"base_checksum":"<a64>","idempotency_key":"load-1"}"#))?
+    assert text_at(args, "csv_text") == "Amount\n10"
+    assert resolve_task("manage_data_sources", args)? == "csv_bind"
+    let nameless = without_member(args, "entity")
+    assert (try resolve_task("manage_data_sources", nameless)).is_err()
+    let wide = with_member(nameless, "csv_text", text("a".repeat(60001)))
+    assert (try normalize_csv(wide)) is .Err(problem) && problem.message.contains("64 MiB")
+}
+
+test "a new table takes the types found in its values" {
+    let preview = doc(r#"{"schema":[{"name":"id","physical_type":"string","suggested_type":{"physical_type":"int64"}},{"name":"zip","physical_type":"string","suggested_type":{"physical_type":"string"}},{"name":"code","physical_type":"string","suggested_type":{"physical_type":"int64"}},{"name":"price","physical_type":"string","suggested_type":{"physical_type":"decimal","precision":5,"scale":2}}]}"#)
+    let steps = canonical_types(doc(r#"[{"op":"change_type","column":"code","physical_type":"text"}]"#))
+    assert text_at(steps, "0.physical_type") == "string"
+    assert same(list(inferred_steps(preview, items_of(steps))), r#"[{"op":"change_type","column":"id","physical_type":"int64"},{"op":"change_type","column":"price","physical_type":"decimal","precision":5,"scale":2}]"#)
+}
+
+test "preview rows carry exact numbers and booleans" {
+    let result = typed_rows(doc(r#"{"schema":[{"name":"units","physical_type":"int64"},{"name":"price","physical_type":"decimal"},{"name":"active","physical_type":"boolean"},{"name":"region","physical_type":"string"}],"rows":[{"units":"12","price":"10.50","active":"true","region":"7"},{"units":null,"price":"1234567890.1234567","active":"false","region":null},{"units":"9007199254740993","price":"-0.25","active":null,"region":"Sur"}]}"#))
+    assert same(at(result, "rows"), r#"[{"units":12,"price":10.5,"active":true,"region":"7"},{"units":null,"price":"1234567890.1234567","active":false,"region":null},{"units":"9007199254740993","price":-0.25,"active":null,"region":"Sur"}]"#)
+}
+
+test "a visual is still answered when the page results have no readable shape" {
+    for results in ["[]", "\"x\"", "7", r#"{"visuals":[]}"#, "null"] {
+        let page = doc("{\"page_id\":\"p\",\"plan\":{\"visuals\":[{\"name\":\"a\",\"title\":\"A\"}]},\"results\":$results}")
+        let shown = bounded_runtime(page, doc(r#"{"version_id":"v","visual":"A"}"#))?
+        assert same(shown, r#"{"page_id":"p","visual":{"name":"a","title":"A"},"values":null,"rows":1,"rows_shown":1}"#)
+    }
+}

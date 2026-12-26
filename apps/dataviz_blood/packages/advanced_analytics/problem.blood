@@ -1,0 +1,177 @@
+namespace dv.advanced_analytics
+
+priv struct Level {
+    key: str
+    value: std.json.Value
+    sample: Sample
+}
+
+priv struct Cell {
+    levels: Vec<u64>
+    sample: Sample
+}
+
+priv struct Problem {
+    factors: Factors
+    levels: Vec<Vec<Level>>
+    cells: Vec<Cell>
+    limits: Thresholds
+}
+
+priv struct Design {
+    columns: Vec<Vec<Option<u64>>>
+    reference: Vec<Option<u64>>
+    included: Vec<bool>
+    separated: Vec<Vec<bool>>
+    width: u64
+}
+
+priv fn grow(mut sample: Sample, n: f64, hits: f64) {
+    sample.n += n
+    sample.hits += hits
+}
+
+priv fn empty_sample() -> Sample { Sample { n: 0.0, hits: 0.0 } }
+
+priv fn compare_levels(a: Vec<u64>, b: Vec<u64>) -> std.Ordering {
+    for i in 0..a.len() {
+        let order = std.Ord.cmp(a[i], b[i])
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn rank_levels(mut levels: Vec<Level>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..levels.len()]
+    order.sort_by(|a, b| {
+        let by_size = total_order(levels[b].sample.n, levels[a].sample.n)
+        if by_size != .Equal { by_size } else { std.text.cmp(levels[a].key, levels[b].key) }
+    })
+    let remap: Vec<u64> = [0 for _ in 0..levels.len()]
+    for i in 0..order.len() { remap[order[i]] = i }
+    levels.sort_by(|a, b| {
+        let by_size = total_order(b.sample.n, a.sample.n)
+        if by_size != .Equal { by_size } else { std.text.cmp(a.key, b.key) }
+    })
+    remap
+}
+
+priv fn parse_problem(input: std.json.Value) -> Problem fails { Failure } {
+    let names = factor_names(input)?
+    let target = scalar_key(required(input, "target")?) ?? fail failure("invalid_target")
+    let limits = thresholds(input)?
+    let rows = array(input, "rows")?
+    let observed = observations(rows, names.len(), .Some(target))?
+    let factors = bin_factors(input, rows, observed, names)?
+    let width = factors.names.len()
+    let lookups: Vec<Lookup> = [new_lookup() for _ in 0..width]
+    let samples: Vec<Vec<Sample>> = [[] for _ in 0..width]
+    let positions = std.BTreeMap.new<str, u64>()
+    let cells: Vec<Cell> = []
+    for item in observed {
+        let hit = item.count * item.measure
+        let levels: Vec<u64> = []
+        for factor in 0..width {
+            let member = member_at(rows, item.row, factor)
+            let position = level_position(mut lookups[factor], factors.cuts[factor], member)?
+            if position == samples[factor].len() { samples[factor].push(empty_sample()) }
+            grow(mut samples[factor][position], item.count, hit)
+            levels.push(position)
+        }
+        let key = std.text.join(["$level" for level in levels], ",")
+        let at = positions.get_cloned(key) ?? cells.len()
+        if at == cells.len() {
+            positions.insert(key, at)
+            cells.push(Cell { levels, sample: empty_sample() })
+        }
+        grow(mut cells[at].sample, item.count, hit)
+    }
+    let ranked: Vec<Vec<Level>> = []
+    let remaps: Vec<Vec<u64>> = []
+    for factor in 0..width {
+        let levels: Vec<Level> = []
+        for i in 0..samples[factor].len() {
+            let key = lookups[factor].keys[i].clone()
+            levels.push(Level { key, value: lookups[factor].values[i].clone(), sample: samples[factor][i] })
+        }
+        remaps.push(rank_levels(mut levels))
+        ranked.push(levels)
+    }
+    for cell in mut cells { cell.levels = [remaps[i][cell.levels[i]] for i in 0..width] }
+    cells.sort_by(|a, b| compare_levels(a.levels, b.levels))
+    Problem { factors, levels: ranked, cells, limits }
+}
+
+priv fn model_level(problem: Problem, factor: u64, level: u64) -> u64 {
+    if problem.levels[factor][level].sample.n < problem.limits.min_group { problem.levels[factor].len() } else { level }
+}
+
+priv fn level_totals(problem: Problem, included: Vec<bool>) -> Vec<Vec<Sample>> {
+    let totals: Vec<Vec<Sample>> = [[empty_sample() for _ in 0..levels.len() + 1] for levels in problem.levels]
+    for i in 0..problem.cells.len() {
+        if !included[i] { continue }
+        for factor in 0..totals.len() {
+            let level = model_level(problem, factor, problem.cells[i].levels[factor])
+            grow(mut totals[factor][level], problem.cells[i].sample.n, problem.cells[i].sample.hits)
+        }
+    }
+    totals
+}
+
+priv fn mark_separated(mut separated: Vec<Vec<bool>>, totals: Vec<Vec<Sample>>) -> bool {
+    let changed = false
+    for factor in 0..totals.len() {
+        for level in 0..totals[factor].len() {
+            let sample = totals[factor][level]
+            let pure = sample.n > 0.0 && (sample.hits == 0.0 || sample.hits == sample.n)
+            if pure && !separated[factor][level] {
+                separated[factor][level] = true
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn largest_level(counts: Vec<Sample>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..counts.len() {
+        if counts[i].n <= 0.0 { continue }
+        if best is .Some(at) && counts[at].n >= counts[i].n { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+priv fn build_design(problem: Problem) -> Design fails { Failure } {
+    let included: Vec<bool> = [true for _ in 0..problem.cells.len()]
+    let separated: Vec<Vec<bool>> = [[false for _ in 0..levels.len() + 1] for levels in problem.levels]
+    let totals = level_totals(problem, included)
+    while mark_separated(mut separated, totals) {
+        for i in 0..problem.cells.len() {
+            for factor in 0..separated.len() {
+                if separated[factor][model_level(problem, factor, problem.cells[i].levels[factor])] { included[i] = false }
+            }
+        }
+        totals = level_totals(problem, included)
+    }
+    let width: u64 = 1
+    let columns: Vec<Vec<Option<u64>>> = []
+    let reference: Vec<Option<u64>> = []
+    for counts in totals {
+        let chosen = largest_level(counts)
+        let slots: Vec<Option<u64>> = []
+        for i in 0..counts.len() {
+            if counts[i].n > 0.0 && chosen != .Some(i) {
+                slots.push(.Some(width))
+                width += 1
+            } else {
+                slots.push(.None)
+            }
+        }
+        columns.push(slots)
+        reference.push(chosen)
+    }
+    if width > MAX_PARAMETERS { fail failure("too_many_levels") }
+    Design { columns, reference, included, separated, width }
+}

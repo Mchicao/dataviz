@@ -1,0 +1,176 @@
+namespace dv.powerbi_compiler
+
+priv struct Members {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+priv fn members() -> Members { Members { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn put(mut out: Members, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+priv fn finish(move out: Members) -> std.json.Value { .Object { keys: out.keys, values: out.values } }
+
+priv fn text_json(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn bool_json(flag: bool) -> std.json.Value { .Bool { value: flag } }
+
+priv fn count_json(count: u64) -> std.json.Value { std.json.Value.from_u64(count) }
+
+priv fn number_json(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn put_text(mut out: Members, key: str, value: str) { put(mut out, key, text_json(value)) }
+
+priv fn put_option(mut out: Members, key: str, value: Option<str>) {
+    if value is .Some(text) { put_text(mut out, key, text) } else { put(mut out, key, .Null) }
+}
+
+priv fn list_json(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+priv fn text_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(text_json(item)) }
+    list_json(move out)
+}
+
+priv fn step(value: std.json.Value, keys: Vec<str>, index: u64) -> Option<view std.json.Value> from value {
+    if index == keys.len() { return .Some(value) }
+    let .Some(next) = value.get_view(keys[index]) else { return .None }
+    step(next, keys, index + 1)
+}
+
+priv fn at(value: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let .Some(found) = step(value, keys, 0) else { return .Null }
+    found.to_owned()
+}
+
+priv fn text_at(value: std.json.Value, keys: Vec<str>) -> Option<str> {
+    let .Some(found) = step(value, keys, 0) else { return .None }
+    found.as_str()
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+priv fn has_any(value: std.json.Value, keys: Vec<str>) -> bool {
+    for key in keys {
+        if has(value, key) { return true }
+    }
+    false
+}
+
+priv fn object_of_size(value: std.json.Value, size: u64) -> bool { value.is_object() && value.len() == size }
+
+priv fn is_text(value: std.json.Value, expected: str) -> bool {
+    let .Some(found) = value.as_str_view() else { return false }
+    found == expected
+}
+
+priv fn is_scalar(value: std.json.Value) -> bool { !value.is_array() && !value.is_object() }
+
+priv fn i64_of(value: std.json.Value) -> Option<i64> {
+    let .Number(number) = value else { return .None }
+    try std.num.parse_i64(number.text)
+}
+
+priv fn u64_of(value: std.json.Value) -> Option<u64> {
+    let .Number(number) = value else { return .None }
+    if number.text.starts_with("-") { return .None }
+    try std.num.parse_u64(number.text)
+}
+
+priv fn is_int(value: std.json.Value, expected: i64) -> bool {
+    let .Some(found) = i64_of(value) else { return false }
+    found == expected
+}
+
+priv fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List(items) {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out
+}
+
+priv fn member_at(value: std.json.Value, index: u64) -> std.json.Value {
+    let .Object { values, .. } = value else { return .Null }
+    if index < values.len() { values.get(index).clone() } else { .Null }
+}
+
+priv fn set_member(mut object: std.json.Value, key: str, move value: std.json.Value) {
+    let out = members()
+    let placed = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                put(mut out, key, value.clone())
+                placed = true
+            } else {
+                put(mut out, keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if !placed { put(mut out, key, move value) }
+    object = finish(move out)
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Number(x) => b is .Number(y) && x.text == y.text,
+        .Str(x) => b is .Str(y) && x == y,
+        .List(x) => {
+            let .List(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !equal(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn split_once(source: str, separator: str) -> Option<(str, str)> {
+    let at = source.find(separator) catch { NotFound { .. } => return .None }
+    .Some((source[0..at].clone(), source[at + separator.len()..].clone()))
+}
+
+priv fn rsplit_once(source: str, separator: str) -> Option<(str, str)> {
+    let at = source.rfind(separator) catch { NotFound { .. } => return .None }
+    .Some((source[0..at].clone(), source[at + separator.len()..].clone()))
+}
+
+priv fn after_colon(reference: str) -> str {
+    let .Some(parts) = split_once(reference, ":") else { return reference.clone() }
+    parts.1.clone()
+}
+
+priv fn is_digits(source: str) -> bool {
+    for i in 0..source.len() {
+        if !std.text.is_ascii_digit(source.byte(i)) { return false }
+    }
+    !source.is_empty()
+}

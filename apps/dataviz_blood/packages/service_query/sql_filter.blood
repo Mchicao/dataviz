@@ -1,0 +1,90 @@
+namespace dv.service_query
+
+priv fn moment_at(text: str) -> Option<dv.query_runtime.Moment> {
+    let parsed = (try dv.query_runtime.parse_scalar("datetime", text, MAX_SCALAR_BYTES)).ok()
+    if parsed is .Some(x) && x is .DateTime(moment) { return .Some(moment) }
+    .None
+}
+
+priv fn is_wire_date(text: str) -> bool { (try dv.query_runtime.parse_scalar("date", text, MAX_SCALAR_BYTES)).is_ok() }
+
+priv fn stamp_type(sql: Sql, e: Expression, text: str) -> str fails { dv.service_core.ServiceError } {
+    let .Some(field) = sql.fields.get_view(e.name) else { fail unsupported() }
+    let aware = field.timezone.is_some()
+    let valid = match moment_at(text) {
+        .Some(moment) => moment.offset.is_some() == aware,
+        .None => !aware && is_wire_date(text),
+    }
+    if !valid { fail unsupported() }
+    let ns = field.time_unit is .Some(.Ns)
+    if aware {
+        if ns { "TIMESTAMPTZ_NS" } else { "TIMESTAMPTZ" }
+    } else if ns { "TIMESTAMP_NS" } else { "TIMESTAMP" }
+}
+
+priv fn operand(sql: Sql, mut b: Bindings, e: Expression, kind: Option<PhysicalType>, v: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    if !v.is_null() && (kind is .Some(.Boolean)) != v.is_bool() { fail unsupported() }
+    if v.is_null() { return "NULL" }
+    if kind is .Some(.Decimal) && v is .Number { value: n } && dv.pycompat.is_float_text(n.text) {
+        let .Float(f) = scalar_of(v)? else { fail unsupported() }
+        let raw = dv.pycompat.float_repr(f)
+        let parsed = dv.query_runtime.parse_scalar("decimal", raw, MAX_SCALAR_BYTES) catch { _ => fail unsupported() }
+        let .Decimal(d) = parsed else { fail unsupported() }
+        let scale = std.num.max(0 - d.exp, 0)
+        if scale > 38 { fail unsupported() }
+        return "CAST(${bind(mut b, .String(raw))?} AS DECIMAL(38,$scale))"
+    }
+    let value = bind(mut b, scalar_of(v)?)?
+    if !(kind is .Some(.Date) | .Some(.Timestamp)) { return value }
+    let .Some(text) = v.as_str() else { fail unsupported() }
+    if !is_ascii(text) { fail unsupported() }
+    if kind is .Some(.Timestamp) { return "CAST($value AS ${stamp_type(sql, e, text)?})" }
+    if is_wire_date(text) { return "CAST($value AS DATE)" }
+    if moment_at(text) is .Some(moment) && moment.offset.is_none() { return "CAST($value AS TIMESTAMP)" }
+    fail unsupported()
+}
+
+priv fn text_test(mut b: Bindings, p: Predicate, x: str) -> str fails { dv.service_core.ServiceError } {
+    if p.values.len() != 1 { fail unsupported() }
+    let .Some(text) = p.values[0].as_str() else { fail unsupported() }
+    let .Some(folded) = cased(text, "casefold") else { fail unsupported() }
+    let arg = bind(mut b, .String(folded))?
+    let not = if p.op.starts_with("not_") { "NOT " } else { "" }
+    "$not${positive(p.op)}(${mapped_text(x, "casefold")?},$arg)"
+}
+
+priv fn positive(op: str) -> str { if op.starts_with("not_") { op[4..].clone() } else { op.clone() } }
+
+priv fn filter_sql(sql: Sql, mut b: Bindings, p: Predicate) -> str fails { dv.service_core.ServiceError } {
+    let e = p.expression
+    let kind = kind_of(sql, e)
+    let dates = e.kind == "func" && e.name is "year" | "month" | "day" | "quarter" | "date_trunc"
+    let typed = e.kind is "func" | "conditional" | "binary" | "unary" && kind.is_some()
+        && !(kind is .Some(.Decimal) | .Some(.Timestamp))
+    if e.kind != "field_ref" && !dates && !typed { fail unsupported() }
+    let x = render(sql, mut b, e)?
+    if positive(p.op) is "contains" | "starts_with" | "ends_with" && kind is .Some(.String) { return text_test(mut b, p, x)? }
+    if p.values.len() > MAX_OPERANDS { fail too_large("Query compiler operand budget exceeded.") }
+    let vals: Vec<str> = []
+    for v in p.values { vals.push(operand(sql, mut b, e, kind, v)?) }
+    if p.op == "is_null" && vals.is_empty() { return "($x) IS NULL" }
+    if p.op == "is_not_null" && vals.is_empty() { return "($x) IS NOT NULL" }
+    if p.op is "in" | "not_in" {
+        let out = if p.op == "in" { "(FALSE" } else { "NOT (FALSE" }
+        for v in vals { out.push(" OR ($x) IS NOT DISTINCT FROM $v") }
+        out.push(")")
+        return out
+    }
+    if p.op == "between" && vals.len() == 2 { return "($x) BETWEEN ${vals[0]} AND ${vals[1]}" }
+    if vals.len() != 1 { fail unsupported() }
+    let symbol = match p.op {
+        "eq" => "IS NOT DISTINCT FROM",
+        "ne" => "IS DISTINCT FROM",
+        "gt" => ">",
+        "gte" | "ge" => ">=",
+        "lt" => "<",
+        "lte" | "le" => "<=",
+        _ => fail unsupported(),
+    }
+    "($x) $symbol ${vals[0]}"
+}

@@ -1,0 +1,298 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const MAX_VARIABLES: u64 = 32
+priv const MAX_LISTED: u64 = 512
+priv const MAX_ROWS: u64 = 64
+
+priv struct Added {
+    name: str
+    node: Node
+}
+
+priv struct Row {
+    keys: Vec<Node>
+    added: Vec<Added>
+}
+
+priv fn is_table(node: Node) -> bool {
+    match node.kind {
+        "table" | "filtered_table" | "filtered_values" | "values" | "replacing" | "cleared" | "restored" | "reset_rows"
+            | "selected_rows" | "ALL" | "ALLSELECTED" | "constructed" | "summarized" => true,
+        _ => is_rows(node),
+    }
+}
+
+priv fn column_names(table: Node) -> Vec<str> {
+    let names: Vec<str> = []
+    if table.value is .List { items } {
+        for i in 0..items.len() { names.push(items.get(i).as_str() ?? "") }
+    }
+    names
+}
+
+priv fn listing(kind: str, names: Vec<str>, move parts: Vec<Node>) -> Node fails { Fail } {
+    let items = std.buf.new<std.json.Value>()
+    for name in names { items.push(json_text(name)) }
+    node(kind, .List { items }, "unknown", "", "", "", move parts)?
+}
+
+priv fn keyword(mut p: Parser, name: str) -> bool {
+    if token_kind(p) != .Some(TokenKind.Name) || !std.text.eq_ignore_ascii_case(p.tokens[p.pos].text, name) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn formula(mut p: Parser) -> Node fails { Fail } {
+    let bindings: u64 = 0
+    while keyword(mut p, "VAR") {
+        bindings += 1
+        if bindings > MAX_VARIABLES || token_kind(p) != .Some(TokenKind.Name) { fail .Unsupported }
+        let name = folded(p.context, p.tokens[p.pos].text)
+        p.pos += 1
+        if !accept(mut p, "=") { fail .Unsupported }
+        let parsed = expression(mut p)?
+        let value = placed(p, move parsed)?
+        if !measure(value) && !is_table(value) { fail .Unsupported }
+        if p.context.tables.contains(name) || p.scope.variables.contains(name) { fail .Unsupported }
+        p.scope.variables.insert(name, Variable { node: value, shifted: p.scope.shifted })
+    }
+    if bindings > 0 && !keyword(mut p, "RETURN") { fail .Unsupported }
+    expression(mut p)?
+}
+
+priv fn active_frames(p: Parser) -> u64 { if p.contextual { p.scope.frames.len() - p.scope.barrier } else { 0 } }
+
+priv fn placed(p: Parser, move value: Node) -> Node fails { Fail } {
+    if active_frames(p) == 0 || p.scope.row.is_some() || p.scope.filtering { return value }
+    let columns: Vec<Node> = []
+    for i in p.scope.barrier..p.scope.frames.len() { columns.append_cloned(p.scope.frames[i]) }
+    with_row_values(move value, columns)?
+}
+
+priv fn iterated_table(function: str, position: u64) -> Option<u64> {
+    let even = position % 2 == 0
+    match function {
+        "AVERAGEX" | "SUMX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" | "RANKX" | "FILTER VALUES" if position == 1 => .Some(0),
+        "CONCATENATEX" if !even => .Some(0),
+        "TOPN" if position > 1 && even => .Some(1),
+        "ADDCOLUMNS" if position > 1 && even => .Some(0),
+        _ => .None,
+    }
+}
+
+priv fn row_keys(p: Parser, function: str, position: u64, args: Vec<Node>) -> Option<Row> fails { Fail } {
+    if !p.contextual { return .None }
+    let .Some(at) = iterated_table(function, position) else { return .None }
+    let .Some(table) = args.get_view(at) else { return .None }
+    if !is_rows(table) { return .None }
+    let added: Vec<Added> = []
+    let names = column_names(table)
+    for i in 0..names.len() { added.push(Added { name: names[i].clone(), node: child(table, i + 1)? }) }
+    .Some(Row { keys: row_columns(table), added })
+}
+
+priv fn is_sorting(function: str, position: u64) -> bool {
+    match function {
+        "RANKX" => position > 2,
+        "CONCATENATEX" => position > 3 && position % 2 == 0,
+        "TOPN" => position > 2 && position % 2 != 0,
+        _ => false,
+    }
+}
+
+priv fn unit_argument(mut p: Parser, sorting: bool) -> Node fails { Fail } {
+    let kind = token_kind(p)
+    if kind != .Some(TokenKind.Name) && !(sorting && kind == .Some(TokenKind.Number)) { fail .Unsupported }
+    let unit = std.text.ascii_upper_str(p.tokens[p.pos].text)
+    p.pos += 1
+    named("unit", unit, [])?
+}
+
+priv fn enter_row(mut p: Parser, move row: Row) fails { Fail } {
+    if row.keys.is_empty() { fail .Unsupported }
+    for key in row.keys {
+        for frame in p.scope.frames { if holds(frame, key) { fail .Unsupported } }
+    }
+    let shifted = p.scope.shifted + 1
+    let Row { keys, added } = row
+    p.scope.frames.push(keys)
+    p.scope.filtering = false
+    p.scope.row = .None
+    for item in move added {
+        let Added { name, node } = item
+        p.scope.variables.insert(name, Variable { node, shifted })
+    }
+}
+
+priv fn nested_formula(mut p: Parser) -> Node fails { Fail } {
+    let nested = token_kind(p) == .Some(TokenKind.Name) && std.text.eq_ignore_ascii_case(p.tokens[p.pos].text, "VAR")
+    if !nested { return expression(mut p)? }
+    let outer = p.scope.variables.clone()
+    let result = formula(mut p)?
+    p.scope.variables = outer
+    result
+}
+
+priv fn argument(mut p: Parser, function: str, position: u64, move row: Option<Row>) -> Node fails { Fail } {
+    if !p.contextual { return expression(mut p)? }
+    let dated = function == "DATEADD" || function == "PARALLELPERIOD" || function == "DATEDIFF"
+    let sorting = is_sorting(function, position)
+    if (dated && position == 2) || sorting { return unit_argument(mut p, sorting)? }
+    let body = position == 0
+        && (function == "CALCULATE" || function == "TOTALYTD" || function == "TOTALQTD" || function == "TOTALMTD")
+    let framed = row.is_some()
+    let aggregated = function == "AVERAGEX" || function == "SUMX" || function == "MINX" || function == "MAXX"
+    let moved: u64 = if body || framed || (aggregated && position == 1) { 1 } else { 0 }
+    let filtering = p.scope.filtering
+    let barrier = p.scope.barrier
+    let outer = if framed { p.scope.variables.clone() } else { std.BTreeMap.new<str, Variable>() }
+    match move row {
+        .Some(given) => enter_row(mut p, move given)?,
+        .None => {}
+    }
+    if body { p.scope.barrier = p.scope.frames.len() }
+    if body || function == "CALCULATE" || function == "KEEPFILTERS" { p.scope.filtering = !body }
+    p.scope.shifted += moved
+    let result = nested_formula(mut p)?
+    if framed {
+        let shown = placed(p, move result)?
+        result = closed(move shown)?
+    }
+    p.scope.shifted -= moved
+    p.scope.filtering = filtering
+    p.scope.barrier = barrier
+    if framed {
+        p.scope.frames.pop() catch { NotFound { .. } => fail .Unsupported }
+        p.scope.variables = outer
+    }
+    result
+}
+
+priv fn contextual_identifier(mut p: Parser, text: str) -> Node fails { Fail } {
+    if !p.contextual { fail .Unsupported }
+    let key = folded(p.context, text)
+    if !p.scope.variables.contains(key) {
+        let .Some(table) = p.context.tables.get_cloned(key) else { fail .Unsupported }
+        return named("table", table, [])?
+    }
+    let .Some(found) = p.scope.variables.get_view(key) else { fail .Unsupported }
+    let work = p.context.work + found.node.size
+    if work > REQUEST_WORK { fail .Exhausted }
+    let value = found.node.clone()
+    let levels: u64 = if p.scope.shifted > found.shifted { p.scope.shifted - found.shifted } else { 0 }
+    p.context.work = work
+    if is_table(value) {
+        if levels > 0 || p.scope.row.is_some() { fail .Unsupported }
+        return value
+    }
+    if !calculated(value) { return value }
+    let shown = captured(move value, levels)?
+    if p.scope.row.is_some() || p.scope.filtering { return named("modify", OUTER, [shown])? }
+    shown
+}
+
+priv fn constructed_cells(mut p: Parser) -> Vec<Node> fails { Fail } {
+    p.pos += 1
+    let start = p.pos
+    let cells: Vec<Node> = [boolean_node(true)?]
+    if accept(mut p, "(") {
+        cells.push(expression(mut p)?)
+        while accept(mut p, ",") { cells.push(expression(mut p)?) }
+        close(mut p)?
+    }
+    if cells.len() < 3 {
+        cells.truncate(1)
+        p.pos = start
+        cells.push(expression(mut p)?)
+    }
+    let shown: Vec<Node> = []
+    for cell in move cells { shown.push(placed(p, move cell)?) }
+    shown
+}
+
+priv fn constructed(mut p: Parser) -> Node fails { Fail } {
+    let rows: Vec<Node> = []
+    while rows.len() < MAX_ROWS {
+        let cells = constructed_cells(mut p)?
+        let width = if rows.is_empty() { cells.len() } else { rows[0].children.len() }
+        if cells.len() != width { fail .Unsupported }
+        for cell in cells { if !measure(cell) { fail .Unsupported } }
+        rows.push(named("row", "", move cells)?)
+        if accept(mut p, "}") {
+            let names: Vec<str> = []
+            if width == 2 { names.push("[value]") } else { for i in 1..width { names.push("[value$i]") } }
+            return listing("constructed", names, move rows)?
+        }
+        if !peek(p, ",") { break }
+    }
+    fail .Unsupported
+}
+
+priv fn logical_or(mut p: Parser) -> Node fails { Fail } {
+    let left = logical_and(mut p)?
+    while accept(mut p, "||") {
+        let right = logical_and(mut p)?
+        left = logical("or", move left, move right)?
+    }
+    left
+}
+
+priv fn logical_and(mut p: Parser) -> Node fails { Fail } {
+    let left = comparison(mut p)?
+    while accept(mut p, "&&") {
+        let right = comparison(mut p)?
+        left = logical("and", move left, move right)?
+    }
+    left
+}
+
+priv fn negated_comparison(p: Parser) -> bool {
+    token_kind(p) == .Some(TokenKind.Name) && std.text.eq_ignore_ascii_case(p.tokens[p.pos].text, "NOT")
+        && (p.pos + 1 >= p.tokens.len() || p.tokens[p.pos + 1].text != "(")
+}
+
+priv fn comparison_operator(p: Parser) -> Option<str> {
+    if token_kind(p) != .Some(TokenKind.Symbol) { return .None }
+    match p.tokens[p.pos].text {
+        "==" => .Some("same"),
+        "=" => .Some("eq"),
+        "<>" => .Some("ne"),
+        "<" => .Some("lt"),
+        "<=" => .Some("le"),
+        ">" => .Some("gt"),
+        ">=" => .Some("ge"),
+        _ => .None,
+    }
+}
+
+priv fn comparison(mut p: Parser) -> Node fails { Fail } {
+    if negated_comparison(p) {
+        p.pos += 1
+        p.depth += 1
+        if p.depth > PARSE_DEPTH { fail .Unsupported }
+        let inner = comparison(mut p)?
+        p.depth -= 1
+        return negated(move inner)?
+    }
+    let left = concatenation(mut p)?
+    if keyword(mut p, "IN") { return membership(mut p, left)? }
+    let .Some(op) = comparison_operator(p) else { return left }
+    p.pos += 1
+    let right = concatenation(mut p)?
+    if op == "same" { return equal("eq", move left, move right)? }
+    compared(op, move left, move right)?
+}
+
+priv fn membership(mut p: Parser, given: Node) -> Node fails { Fail } {
+    if !accept(mut p, "{") { fail .Unsupported }
+    let tests: Vec<Node> = []
+    loop {
+        let value = concatenation(mut p)?
+        let fields: Vec<Node> = []
+        outer_free_fields(value, mut fields)
+        if !fields.is_empty() || tests.len() >= MAX_LISTED { fail .Unsupported }
+        tests.push(equal("eq", given.clone(), move value)?)
+        if accept(mut p, "}") { return balanced("or", move tests)? }
+        if !accept(mut p, ",") { fail .Unsupported }
+    }
+}

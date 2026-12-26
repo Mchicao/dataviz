@@ -10,8 +10,8 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 const FIRST_TOKEN = 'a'.repeat(64);
 const UPDATED_TOKEN = 'b'.repeat(64);
-function payload(): RuntimePayload {
-  const visuals = Array.from({ length: 24 }, (_, index) => ({
+function payload(pages = 2): RuntimePayload {
+  const visuals = Array.from({ length: pages * 12 }, (_, index) => ({
     name: `visual-${index}`,
     title: `Visual ${index}`,
     page: `Page ${Math.floor(index / 12)}`,
@@ -50,6 +50,11 @@ function pagePayload(report: RuntimePayload, page: string, token = FIRST_TOKEN):
   };
 }
 
+function pageResults(report: RuntimePayload, page: string, token = FIRST_TOKEN) {
+  const { page_id, materialization_token, results } = pagePayload(report, page, token);
+  return { page_id, materialization_token, results };
+}
+
 function batch(init: RuntimeFetchInit, sales: (filters: readonly unknown[]) => number): RuntimeResponse {
   const { queries } = JSON.parse(init.body ?? '{}') as { queries: { filters: unknown[] }[] };
   return json({ results: queries.map(({ filters }) => ({ dataset: { rows: [{ Sales: sales(filters) }] }, status: 200 })) });
@@ -60,14 +65,14 @@ function json(body: unknown): RuntimeResponse {
 }
 
 function navigate(page: number): void {
-  fireEvent.click(screen.getByRole('button', { name: `Page ${page}`, exact: true }));
+  fireEvent.click(screen.getByRole('button', { name: `Página ${page}`, exact: true }));
 }
 
 test('keeps only the active page mounted without fetching on navigation', () => {
   const fetchImpl = vi.fn();
   const { container } = render(<App initialPayload={payload()} fetchImpl={fetchImpl} />);
   const previous = container.querySelector('.dv-visual');
-  const page = [...container.querySelectorAll('.dv-page-nav button')].find((button) => button.textContent === 'Page 1');
+  const page = [...container.querySelectorAll('.dv-page-nav button')].find((button) => button.textContent === 'Página 1');
   fireEvent.click(page!);
   expect(previous?.isConnected).toBe(false);
   expect(container.querySelector<HTMLElement>('.dv-page')?.dataset.page).toBe('Page 1');
@@ -86,7 +91,7 @@ test('preserves pending interaction queries, results and slicer state across pag
   await waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
   const signal = fetchImpl.mock.calls[0][1].signal;
 
-  fireEvent.click(screen.getByRole('button', { name: 'Page 1', exact: true }));
+  fireEvent.click(screen.getByRole('button', { name: 'Página 1', exact: true }));
   expect(signal?.aborted).toBe(false);
   expect(container.querySelectorAll('.dv-visual')).toHaveLength(12);
   expect(screen.getByRole('status').textContent).toContain('Datos actualizando');
@@ -96,7 +101,7 @@ test('preserves pending interaction queries, results and slicer state across pag
     complete?.({ json: async () => ({ results: [{ dataset: { rows: [{ Sales: 84 }] }, status: 200 }] }), ok: true, status: 200, statusText: '' });
   });
   expect(screen.getByRole('figure', { name: 'Visual 14: 42' })).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Page 0', exact: true }));
+  fireEvent.click(screen.getByRole('button', { name: 'Página 0', exact: true }));
   expect(screen.getByRole('combobox')).toHaveProperty('value', 'Category 1');
   expect(screen.getByRole('figure', { name: 'Visual 2: 84' })).toBeTruthy();
   expect(screen.getByRole('status').textContent).toContain('Datos listos');
@@ -135,7 +140,7 @@ test('loads the first page, deduplicates navigation and retains cross-page filte
   navigate(0);
   expect(screen.getByRole('combobox')).toHaveProperty('value', 'Category 1');
   navigate(1);
-  await act(async () => {completePage?.(json(pagePayload(data, 'Page 1')));});
+  await act(async () => {completePage?.(json(pageResults(data, 'Page 1')));});
   expect(screen.getByRole('figure', { name: 'Visual 14: 84' })).toBeTruthy();
   expect(screen.getByRole('figure', { name: 'Visual 15: 42' })).toBeTruthy();
   expect(container.querySelectorAll('.dv-page')).toHaveLength(1);
@@ -147,7 +152,7 @@ test('loads the first page, deduplicates navigation and retains cross-page filte
   expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
     '/api/versions/v1/runtime?first_page=true',
     `/api/versions/v1/queries?materialization_token=${FIRST_TOKEN}`,
-    `/api/versions/v1/runtime?page=Page+1&materialization_token=${FIRST_TOKEN}`,
+    `/api/versions/v1/runtime?page=Page+1&materialization_token=${FIRST_TOKEN}&results_only=true`,
   ]);
 
   navigate(0);
@@ -156,6 +161,27 @@ test('loads the first page, deduplicates navigation and retains cross-page filte
   navigate(1);
   expect(screen.getByRole('figure', { name: 'Visual 14: 42' })).toBeTruthy();
   expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'GET')).toHaveLength(2);
+});
+
+test('loads one plan across five pages without query posts or refetching cached pages', async () => {
+  const report = payload(5);
+  const fetchImpl = vi.fn<RuntimeFetch>(async (url) => {
+    const params = new URL(url, 'https://example.test').searchParams;
+    const page = params.get('page') ?? 'Page 0';
+    return json(params.get('results_only') === 'true' ? pageResults(report, page) : pagePayload(report, page));
+  });
+  render(<App fetchImpl={fetchImpl} versionId="v1" persistBookmarks={false} />);
+  await screen.findByRole('figure', { name: 'Visual 2: 42' });
+  for (const index of [1, 2, 3, 4, 1, 0]) {
+    navigate(index);
+    await screen.findByRole('figure', { name: `Visual ${index * 12 + 2}: 42` });
+  }
+  expect(fetchImpl.mock.calls.map(([url, init]) => [init.method, url])).toEqual([
+    ['GET', '/api/versions/v1/runtime?first_page=true'],
+    ...[1, 2, 3, 4].map((index) => [
+      'GET', `/api/versions/v1/runtime?page=Page+${index}&materialization_token=${FIRST_TOKEN}&results_only=true`,
+    ]),
+  ]);
 });
 
 test('loads a report tooltip page on demand and reuses it for navigation', async () => {
@@ -167,8 +193,8 @@ test('loads a report tooltip page on demand and reuses it for navigation', async
   render(<App fetchImpl={fetchImpl} versionId="v1" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Vista previa de detalle para Visual 2' }));
   await expect(screen.findByRole('figure', { name: 'Visual 14: 42' })).resolves.toBeTruthy();
-  expect(screen.getByRole('tooltip').textContent).toContain('Page 1');
-  fireEvent.click(screen.getByRole('button', { name: 'Cerrar vista previa de página' }));
+  expect(screen.getByRole('tooltip').textContent).toContain('Página 1');
+  fireEvent.click(screen.getByRole('button', { name: 'Cerrar vista previa' }));
   navigate(1);
   expect(screen.getByRole('figure', { name: 'Visual 14: 42' })).toBeTruthy();
   expect(fetchImpl).toHaveBeenCalledTimes(2);
@@ -212,6 +238,7 @@ test('discards cached pages and reopens the report after same-version rematerial
   let materialized = false;
   const fetchImpl = vi.fn<RuntimeFetch>(async (url) => {
     const page = url.endsWith('?first_page=true') ? 'Page 0' : 'Page 1';
+    if (page === 'Page 1') {return json(pageResults(replacement, page, UPDATED_TOKEN));}
     return json(materialized ? pagePayload(replacement, page, UPDATED_TOKEN) : pagePayload(original, page));
   });
   render(<App fetchImpl={fetchImpl} versionId="v1" />);
@@ -224,8 +251,8 @@ test('discards cached pages and reopens the report after same-version rematerial
   navigate(1);
   await expect(screen.findByRole('figure', { name: 'New Visual 14: 99' })).resolves.toBeTruthy();
   expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
-    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${FIRST_TOKEN}`,
-    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${UPDATED_TOKEN}`,
+    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${FIRST_TOKEN}&results_only=true`,
+    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${UPDATED_TOKEN}&results_only=true`,
   ]);
 });
 
@@ -243,8 +270,8 @@ test('restoring a bookmark from another page refreshes previously filtered cache
   render(<App fetchImpl={fetchImpl} versionId="v1" />);
   await screen.findByRole('figure', { name: 'Visual 2: 42' });
   fireEvent.click(screen.getByRole('button', { name: 'Marcadores personales' }));
-  fireEvent.change(await screen.findByLabelText('New bookmark name'), { target: { value: 'Unfiltered' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Capture' }));
+  fireEvent.change(await screen.findByLabelText('Nombre del marcador nuevo'), { target: { value: 'Unfiltered' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Guardar vista' }));
 
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Category 1' } });
   await screen.findByRole('figure', { name: 'Visual 2: 84' });
@@ -287,6 +314,6 @@ test.each(['page', 'query', 'query item'] as const)('reopens the report when a s
   await expect(screen.findByRole('figure', { name: 'New Visual 14: 99' })).resolves.toBeTruthy();
   expect(fetchImpl.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(stale === 'page' ? 0 : 1);
   expect(fetchImpl.mock.calls.map(([url]) => url).slice(-2)).toEqual([
-    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${UPDATED_TOKEN}`,
+    '/api/versions/v1/runtime?first_page=true', `/api/versions/v1/runtime?page=Page+1&materialization_token=${UPDATED_TOKEN}&results_only=true`,
   ]);
 });

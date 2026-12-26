@@ -1,0 +1,155 @@
+namespace dv.data_prep
+
+priv fn quoted(content: str) -> str { (std.json.Value.Str { value: content.clone() }).encode() }
+
+priv fn answer(request: str) -> str { std.text.from_utf8_lossy(run(request).view_of()) }
+
+priv fn ask(csv: str, steps: str, tables: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.decode_value_bytes(answer("{\"csv_text\":${quoted(csv)},\"steps\":$steps,\"tables\":$tables,\"limit\":100}"), 20)?
+}
+
+priv fn rows(csv: str, steps: str, tables: str) -> str {
+    let output = try { ask(csv, steps, tables)? } catch { std.json.Bad { .. } => return "bad" }
+    let .Some(found) = output.get_view("rows") else { return output.encode() }
+    found.encode()
+}
+
+priv fn failure(csv: str, steps: str, tables: str) -> str {
+    let output = try { ask(csv, steps, tables)? } catch { std.json.Bad { .. } => return "bad" }
+    let .Some(code) = output.get_view("error") else { return output.encode() }
+    let name = code.as_str() ?? ""
+    if output.get_view("step_index") is .Some(index) { "$name ${index.encode()}" } else { name }
+}
+
+test "columns are renamed, removed and selected" {
+    assert rows("a,b,c\n1,2,3\n", "[{\"op\": \"rename\", \"column\": \"b\", \"to\": \"x\"}, {\"op\": \"remove\", \"columns\": [\"c\"]}, {\"op\": \"select\", \"columns\": [\"x\", \"a\"]}]", "{}") == "[{\"x\":\"2\",\"a\":\"1\"}]"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"trim\", \"column\": \"id\"}, {\"op\": \"rename\", \"column\": \"id\", \"to\": \"zip\"}]", "{}") == "duplicate_column 1"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"remove\", \"columns\": [\"id\", \"zip\", \"amount\", \"flag\", \"day\", \"note\"]}]", "{}") == "invalid_step 0"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"remove\", \"columns\": []}]", "{}") == "invalid_step 0"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"select\", \"columns\": [\"id\", \"id\"]}]", "{}") == "invalid_step 0"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"rename\", \"column\": \"nope\", \"to\": \"x\"}]", "{}") == "unknown_column 0"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"rename\", \"column\": \"id\", \"to\": \"  \"}]", "{}") == "invalid_column_name 0"
+    assert failure("id,zip,amount,flag,day,note\n1,00123,10.50,true,2024-01-02,alpha\n2,04000,3,FALSE,2024-02-29,\n3,00123,-7.25,true,2023-12-31,gamma\n", "[{\"op\": \"rename\", \"column\": \"id\", \"to\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}]", "{}") == "invalid_column_name 0"
+}
+
+test "typed filters compare by value" {
+    assert rows("v\n10.50\n3\n-7.25\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"gt\", \"value\": \"3\"}]", "{}") == "[{\"v\":\"10.50\"}]"
+    assert rows("v\n10.50\n3\n-7.25\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"lte\", \"value\": \"3.000\"}]", "{}") == "[{\"v\":\"3.00\"},{\"v\":\"-7.25\"}]"
+    assert rows("v\n10.50\n3\n-7.25\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"eq\", \"value\": \"+10.5\"}]", "{}") == "[{\"v\":\"10.50\"}]"
+    assert rows("v\n10.50\n3\n-7.25\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"ne\", \"value\": \"3\"}]", "{}") == "[{\"v\":\"10.50\"},{\"v\":\"-7.25\"}]"
+    assert rows("v\nab\n\nc\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"contains\", \"value\": \"b\"}]", "{}") == "[{\"v\":\"ab\"}]"
+    assert rows("v,w\nab,1\n,2\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"is_null\"}]", "{}") == "[{\"v\":null,\"w\":\"2\"}]"
+    assert rows("v,w\nab,1\n,2\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"not_null\"}]", "{}") == "[{\"v\":\"ab\",\"w\":\"1\"}]"
+    assert rows("v,w\nab,1\n,2\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"contains\", \"value\": \"\"}]", "{}") == "[{\"v\":\"ab\",\"w\":\"1\"}]"
+    assert failure("v\n1\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"int64\"}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"eq\", \"value\": \"one\"}]", "{}") == "invalid_filter_value 1"
+    assert failure("v\n1\n", "[{\"op\": \"change_type\", \"column\": \"v\", \"physical_type\": \"int64\"}, {\"op\": \"filter\", \"column\": \"v\", \"operator\": \"contains\", \"value\": \"1\"}]", "{}") == "type_mismatch 1"
+    assert failure("v\n1\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"is_null\", \"value\": \"x\"}]", "{}") == "invalid_step 0"
+    assert failure("v\n1\n", "[{\"op\": \"filter\", \"column\": \"v\", \"operator\": \"eq\"}]", "{}") == "invalid_step 0"
+}
+
+test "types are canonicalized" {
+    assert rows("f,d,z\nTRUE, 2024-02-29 ,00123\n", "[{\"op\": \"change_type\", \"column\": \"f\", \"physical_type\": \"boolean\", \"nullable\": false}, {\"op\": \"change_type\", \"column\": \"d\", \"physical_type\": \"date\"}, {\"op\": \"change_type\", \"column\": \"z\", \"physical_type\": \"int64\"}]", "{}") == "[{\"f\":\"true\",\"d\":\"2024-02-29\",\"z\":\"123\"}]"
+    assert rows("i,a\n1,1250.5\n2,-3.125\n3,\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\"}]", "{}") == "[{\"i\":\"1\",\"a\":\"1250.500\"},{\"i\":\"2\",\"a\":\"-3.125\"},{\"i\":\"3\",\"a\":null}]"
+    assert failure("a\nten\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\"}]", "{}") == "conversion_failed 0"
+    assert failure("a\n2023-02-29\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"date\"}]", "{}") == "conversion_failed 0"
+    assert failure("a\n+1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}]", "{}") == "conversion_failed 0"
+    assert failure("a\n9223372036854775808\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}]", "{}") == "conversion_failed 0"
+    assert failure("a,b\n1,\n", "[{\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"string\", \"nullable\": false}]", "{}") == "null_violation 0"
+    assert failure("a\n10.50\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 3, \"scale\": 2}]", "{}") == "conversion_failed 0"
+    assert failure("a\n10.55\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 1}]", "{}") == "conversion_failed 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"scale\": 2}]", "{}") == "invalid_step 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 39, \"scale\": 2}]", "{}") == "invalid_step 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 0, \"scale\": 0}]", "{}") == "invalid_step 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 2, \"scale\": 3}]", "{}") == "invalid_step 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\", \"scale\": 2}]", "{}") == "invalid_step 0"
+    assert failure("a\n999999999999999999999999999999999999999\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\"}]", "{}") == "conversion_failed 0"
+}
+
+test "text steps" {
+    assert rows("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"trim\", \"column\": \"name\"}, {\"op\": \"replace\", \"column\": \"name\", \"from\": \"Ann\", \"to\": \"Anna\"}, {\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"|\", \"into\": [\"last\", \"rest\"]}, {\"op\": \"combine\", \"columns\": [\"rest\", \"name\"], \"delimiter\": \" \", \"to\": \"label\"}]", "{}") == "[{\"label\":\"Smith|Jr Anna\",\"last\":\"Lee\"},{\"label\":\"Bob\",\"last\":\"Ray\"},{\"label\":null,\"last\":null}]"
+    assert rows("a\nxx\n", "[{\"op\": \"replace\", \"column\": \"a\", \"from\": \"x\", \"to\": \"\"}]", "{}") == "[{\"a\":null}]"
+    assert rows("a\nbaaab\n", "[{\"op\": \"replace\", \"column\": \"a\", \"from\": \"aa\", \"to\": \"c\"}]", "{}") == "[{\"a\":\"bcab\"}]"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"|\", \"into\": [\"name\", \"x\"]}]", "{}") == "duplicate_column 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"|\", \"into\": [\"x\", \"x\"]}]", "{}") == "duplicate_column 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"\", \"into\": [\"x\"]}]", "{}") == "invalid_step 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"|\", \"into\": []}]", "{}") == "invalid_step 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"split\", \"column\": \"full\", \"delimiter\": \"|\", \"into\": [\"c0\", \"c1\", \"c2\", \"c3\", \"c4\", \"c5\", \"c6\", \"c7\", \"c8\", \"c9\", \"c10\", \"c11\", \"c12\", \"c13\", \"c14\", \"c15\", \"c16\", \"c17\", \"c18\", \"c19\", \"c20\", \"c21\", \"c22\", \"c23\", \"c24\", \"c25\", \"c26\", \"c27\", \"c28\", \"c29\", \"c30\", \"c31\", \"c32\", \"c33\", \"c34\", \"c35\", \"c36\", \"c37\", \"c38\", \"c39\", \"c40\", \"c41\", \"c42\", \"c43\", \"c44\", \"c45\", \"c46\", \"c47\", \"c48\", \"c49\", \"c50\", \"c51\", \"c52\", \"c53\", \"c54\", \"c55\", \"c56\", \"c57\", \"c58\", \"c59\", \"c60\", \"c61\", \"c62\", \"c63\", \"c64\", \"c65\", \"c66\", \"c67\", \"c68\", \"c69\", \"c70\", \"c71\", \"c72\", \"c73\", \"c74\", \"c75\", \"c76\", \"c77\", \"c78\", \"c79\", \"c80\", \"c81\", \"c82\", \"c83\", \"c84\", \"c85\", \"c86\", \"c87\", \"c88\", \"c89\", \"c90\", \"c91\", \"c92\", \"c93\", \"c94\", \"c95\", \"c96\", \"c97\", \"c98\", \"c99\", \"c100\", \"c101\", \"c102\", \"c103\", \"c104\", \"c105\", \"c106\", \"c107\", \"c108\", \"c109\", \"c110\", \"c111\", \"c112\", \"c113\", \"c114\", \"c115\", \"c116\", \"c117\", \"c118\", \"c119\", \"c120\", \"c121\", \"c122\", \"c123\", \"c124\", \"c125\", \"c126\", \"c127\"]}]", "{}") == "column_limit_exceeded 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"replace\", \"column\": \"name\", \"from\": \"\", \"to\": \"x\"}]", "{}") == "invalid_step 0"
+    assert failure("name,full\n  Ann  ,Lee|Smith|Jr\nBob,Ray\n   ,\n", "[{\"op\": \"combine\", \"columns\": [\"name\"], \"delimiter\": \"\", \"to\": \"full\"}]", "{}") == "duplicate_column 0"
+    assert failure("a\n1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"trim\", \"column\": \"a\"}]", "{}") == "type_mismatch 1"
+}
+
+test "rows are skipped and deduplicated" {
+    assert rows("a,b\nx,1\nx,1\ny,1\nx,2\n", "[{\"op\": \"deduplicate\", \"columns\": []}]", "{}") == "[{\"a\":\"x\",\"b\":\"1\"},{\"a\":\"y\",\"b\":\"1\"},{\"a\":\"x\",\"b\":\"2\"}]"
+    assert rows("a,b\nx,1\nx,1\ny,1\nx,2\n", "[{\"op\": \"deduplicate\", \"columns\": [\"a\"]}, {\"op\": \"skip\", \"count\": 1}]", "{}") == "[{\"a\":\"y\",\"b\":\"1\"}]"
+    assert rows("a,b\nx,1\nx,1\ny,1\nx,2\n", "[{\"op\": \"skip\", \"count\": 99}]", "{}") == "[]"
+}
+
+test "append unions by name and converts" {
+    assert rows("id,amount\n1,2.5\n", "[{\"op\": \"change_type\", \"column\": \"amount\", \"physical_type\": \"decimal\", \"precision\": 8, \"scale\": 2}, {\"op\": \"append\", \"table\": \"more\"}]", "{\"more\": \"amount,extra\\n3,x\\n\"}") == "[{\"id\":\"1\",\"amount\":\"2.50\",\"extra\":null},{\"id\":null,\"amount\":\"3.00\",\"extra\":\"x\"}]"
+    assert failure("id\n1\n", "[{\"op\": \"change_type\", \"column\": \"id\", \"physical_type\": \"int64\"}, {\"op\": \"append\", \"table\": \"more\"}]", "{\"more\": \"id\\nabc\\n\"}") == "conversion_failed 1"
+    assert failure("id\n1\n", "[{\"op\": \"change_type\", \"column\": \"id\", \"physical_type\": \"int64\", \"nullable\": false}, {\"op\": \"append\", \"table\": \"more\"}]", "{\"more\": \"x\\nabc\\n\"}") == "null_violation 1"
+    assert failure("id\n1\n", "[{\"op\": \"append\", \"table\": \"missing\"}]", "{}") == "unknown_table 0"
+    assert failure("id\n1\n", "[{\"op\": \"append\", \"table\": \"t\"}]", "{\"t\": \"a,b\\n1\\n\"}") == "invalid_csv 0"
+}
+
+test "join matches typed keys" {
+    assert rows("id,name\n1,l1\n2,l2\n3,l3\n", "[{\"op\": \"change_type\", \"column\": \"id\", \"physical_type\": \"int64\"}, {\"op\": \"join\", \"table\": \"dim\", \"left_on\": \"id\", \"right_on\": \"key\", \"how\": \"inner\"}]", "{\"dim\": \"key,name,region\\n001,d1,n\\n2,d2,s\\n2,d3,e\\n\"}") == "[{\"id\":\"1\",\"name\":\"l1\",\"dim.name\":\"d1\",\"region\":\"n\"},{\"id\":\"2\",\"name\":\"l2\",\"dim.name\":\"d2\",\"region\":\"s\"},{\"id\":\"2\",\"name\":\"l2\",\"dim.name\":\"d3\",\"region\":\"e\"}]"
+    assert rows("id,name\n1,l1\n2,l2\n3,l3\n", "[{\"op\": \"change_type\", \"column\": \"id\", \"physical_type\": \"int64\"}, {\"op\": \"join\", \"table\": \"dim\", \"left_on\": \"id\", \"right_on\": \"key\", \"how\": \"left\"}]", "{\"dim\": \"key,name,region\\n001,d1,n\\n2,d2,s\\n2,d3,e\\n\"}") == "[{\"id\":\"1\",\"name\":\"l1\",\"dim.name\":\"d1\",\"region\":\"n\"},{\"id\":\"2\",\"name\":\"l2\",\"dim.name\":\"d2\",\"region\":\"s\"},{\"id\":\"2\",\"name\":\"l2\",\"dim.name\":\"d3\",\"region\":\"e\"},{\"id\":\"3\",\"name\":\"l3\",\"dim.name\":null,\"region\":null}]"
+    assert rows("id\n1\n", "[{\"op\": \"join\", \"table\": \"d\", \"left_on\": \"id\", \"right_on\": \"k\", \"how\": \"inner\"}]", "{\"d\": \"k,v\\n001,a\\n1,b\\n\"}") == "[{\"id\":\"1\",\"v\":\"b\"}]"
+    assert failure("id\n1\n", "[{\"op\": \"join\", \"table\": \"d\", \"left_on\": \"id\", \"right_on\": \"x\", \"how\": \"inner\"}]", "{\"d\": \"k,v\\n1,b\\n\"}") == "unknown_column 0"
+    assert failure("id,v,d.v\n1,2,3\n", "[{\"op\": \"join\", \"table\": \"d\", \"left_on\": \"id\", \"right_on\": \"k\", \"how\": \"inner\"}]", "{\"d\": \"k,v\\n1,b\\n\"}") == "duplicate_column 0"
+}
+
+test "pivot and unpivot" {
+    assert rows("region,q1,q2\nnorth,10,20\nsouth,,5\n", "[{\"op\": \"unpivot\", \"columns\": [\"q1\", \"q2\"], \"attribute\": \"q\", \"value\": \"s\"}]", "{}") == "[{\"region\":\"north\",\"q\":\"q1\",\"s\":\"10\"},{\"region\":\"north\",\"q\":\"q2\",\"s\":\"20\"},{\"region\":\"south\",\"q\":\"q2\",\"s\":\"5\"}]"
+    assert rows("region,q1,q2\nnorth,10,20\nsouth,,5\n", "[{\"op\": \"unpivot\", \"columns\": [\"q1\", \"q2\"], \"attribute\": \"q\", \"value\": \"s\"}, {\"op\": \"pivot\", \"column\": \"q\", \"values_from\": \"s\"}]", "{}") == "[{\"region\":\"north\",\"q1\":\"10\",\"q2\":\"20\"},{\"region\":\"south\",\"q1\":null,\"q2\":\"5\"}]"
+    assert failure("region,q1,q2\nnorth,10,20\nsouth,,5\n", "[{\"op\": \"unpivot\", \"columns\": [\"q1\"], \"attribute\": \"a\", \"value\": \"a\"}]", "{}") == "duplicate_column 0"
+    assert failure("region,q1,q2\nnorth,10,20\nsouth,,5\n", "[{\"op\": \"unpivot\", \"columns\": [\"q1\"], \"attribute\": \"region\", \"value\": \"a\"}]", "{}") == "duplicate_column 0"
+    assert failure("region,q1,q2\nnorth,10,20\nsouth,,5\n", "[{\"op\": \"unpivot\", \"columns\": [\"q1\"], \"attribute\": \"\", \"value\": \"a\"}]", "{}") == "invalid_column_name 0"
+    assert failure("k,a,v\nx,p,1\nx,p,2\n", "[{\"op\": \"pivot\", \"column\": \"a\", \"values_from\": \"v\"}]", "{}") == "pivot_conflict 0"
+    assert failure("k,a,v\nx,k,1\n", "[{\"op\": \"pivot\", \"column\": \"a\", \"values_from\": \"v\"}]", "{}") == "duplicate_column 0"
+    assert failure("k,a,v\nx,,1\n", "[{\"op\": \"pivot\", \"column\": \"a\", \"values_from\": \"v\"}]", "{}") == "invalid_step 0"
+    assert failure("k,a,v\nx,p,1\n", "[{\"op\": \"pivot\", \"column\": \"a\", \"values_from\": \"a\"}]", "{}") == "invalid_step 0"
+    assert failure("k,a,v\nx,p0,1\nx,p1,1\nx,p2,1\nx,p3,1\nx,p4,1\nx,p5,1\nx,p6,1\nx,p7,1\nx,p8,1\nx,p9,1\nx,p10,1\nx,p11,1\nx,p12,1\nx,p13,1\nx,p14,1\nx,p15,1\nx,p16,1\nx,p17,1\nx,p18,1\nx,p19,1\nx,p20,1\nx,p21,1\nx,p22,1\nx,p23,1\nx,p24,1\nx,p25,1\nx,p26,1\nx,p27,1\nx,p28,1\nx,p29,1\nx,p30,1\nx,p31,1\nx,p32,1\nx,p33,1\nx,p34,1\nx,p35,1\nx,p36,1\nx,p37,1\nx,p38,1\nx,p39,1\nx,p40,1\nx,p41,1\nx,p42,1\nx,p43,1\nx,p44,1\nx,p45,1\nx,p46,1\nx,p47,1\nx,p48,1\nx,p49,1\nx,p50,1\nx,p51,1\nx,p52,1\nx,p53,1\nx,p54,1\nx,p55,1\nx,p56,1\nx,p57,1\nx,p58,1\nx,p59,1\nx,p60,1\nx,p61,1\nx,p62,1\nx,p63,1\nx,p64,1\nx,p65,1\nx,p66,1\nx,p67,1\nx,p68,1\nx,p69,1\nx,p70,1\nx,p71,1\nx,p72,1\nx,p73,1\nx,p74,1\nx,p75,1\nx,p76,1\nx,p77,1\nx,p78,1\nx,p79,1\nx,p80,1\nx,p81,1\nx,p82,1\nx,p83,1\nx,p84,1\nx,p85,1\nx,p86,1\nx,p87,1\nx,p88,1\nx,p89,1\nx,p90,1\nx,p91,1\nx,p92,1\nx,p93,1\nx,p94,1\nx,p95,1\nx,p96,1\nx,p97,1\nx,p98,1\nx,p99,1\nx,p100,1\nx,p101,1\nx,p102,1\nx,p103,1\nx,p104,1\nx,p105,1\nx,p106,1\nx,p107,1\nx,p108,1\nx,p109,1\nx,p110,1\nx,p111,1\nx,p112,1\nx,p113,1\nx,p114,1\nx,p115,1\nx,p116,1\nx,p117,1\nx,p118,1\nx,p119,1\nx,p120,1\nx,p121,1\nx,p122,1\nx,p123,1\nx,p124,1\nx,p125,1\nx,p126,1\nx,p127,1\n", "[{\"op\": \"pivot\", \"column\": \"a\", \"values_from\": \"v\"}]", "{}") == "column_limit_exceeded 0"
+}
+
+test "arithmetic is exact" {
+    assert rows("a,b\n7,2\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"multiply\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"14\"}]"
+    assert rows("a,b\n7,2\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"divide\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"3.500000\"}]"
+    assert rows("a,b\n-3,0\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"divide\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":null}]"
+    assert rows("a,b\n2,3\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"divide\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"0.666667\"}]"
+    assert rows("a,b\n-2,3\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"divide\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"-0.666667\"}]"
+    assert rows("a,b\n1.10,0.20\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"add\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"1.30\"}]"
+    assert rows("a,b\n1.10,0.20\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"subtract\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"0.90\"}]"
+    assert rows("a,b\n1.10,0.20\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"multiply\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"0.2200\"}]"
+    assert rows("a,b\n1.10,7\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"divide\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"0.157143\"}]"
+    assert rows("a,b\n0,-5\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"subtract\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"5.00\"}]"
+    assert rows("a,b\n-1,1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\", \"precision\": 10, \"scale\": 2}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"add\", \"to\": \"r\"}, {\"op\": \"select\", \"columns\": [\"r\"]}]", "{}") == "[{\"r\":\"0.00\"}]"
+    assert failure("a,b\n9223372036854775807,1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"int64\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"add\", \"to\": \"r\"}]", "{}") == "arithmetic_overflow 2"
+    assert failure("a,b\n99999999999999999999999999999999999999,9\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"multiply\", \"to\": \"r\"}]", "{}") == "arithmetic_overflow 2"
+    assert failure("a,b\n99999999999999999999999999999999999999,1\n", "[{\"op\": \"change_type\", \"column\": \"a\", \"physical_type\": \"decimal\"}, {\"op\": \"change_type\", \"column\": \"b\", \"physical_type\": \"int64\"}, {\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"add\", \"to\": \"r\"}]", "{}") == "arithmetic_overflow 2"
+    assert failure("a,b\n1,2\n", "[{\"op\": \"calculate\", \"left\": \"a\", \"right\": \"b\", \"operator\": \"add\", \"to\": \"r\"}]", "{}") == "type_mismatch 0"
+}
+
+test "sort puts nulls last" {
+    assert rows("n,l\n10,b\n9,\n,a\n-2,c\n", "[{\"op\": \"sort\", \"column\": \"n\"}, {\"op\": \"select\", \"columns\": [\"n\"]}]", "{}") == "[{\"n\":\"-2\"},{\"n\":\"10\"},{\"n\":\"9\"},{\"n\":null}]"
+    assert rows("n,l\n10,b\n9,\n,a\n-2,c\n", "[{\"op\": \"change_type\", \"column\": \"n\", \"physical_type\": \"int64\"}, {\"op\": \"sort\", \"column\": \"n\", \"descending\": true}, {\"op\": \"select\", \"columns\": [\"n\"]}]", "{}") == "[{\"n\":\"10\"},{\"n\":\"9\"},{\"n\":\"-2\"},{\"n\":null}]"
+    assert rows("n,l\n10,b\n9,\n,a\n-2,c\n", "[{\"op\": \"sort\", \"column\": \"l\"}, {\"op\": \"select\", \"columns\": [\"n\"]}]", "{}") == "[{\"n\":null},{\"n\":\"10\"},{\"n\":\"-2\"},{\"n\":\"9\"}]"
+}
+
+test "csv dialect" {
+    assert rows("\u{feff}a\n1\n", "[]", "{}") == "[{\"a\":\"1\"}]"
+    assert rows("\u{feff}\u{feff}a\n1\n", "[]", "{}") == "[{\"a\":\"1\"}]"
+    assert rows("a,b\r\n\r\n1,\"x\"\"y\"\r3,\"m\nn\"z\n", "[]", "{}") == "[{\"a\":\"1\",\"b\":\"x\\\"y\"},{\"a\":\"3\",\"b\":\"m\\nnz\"}]"
+    assert rows("a,b\n1,\"open", "[]", "{}") == "[{\"a\":\"1\",\"b\":\"open\"}]"
+    assert rows("a,b\n1,", "[]", "{}") == "[{\"a\":\"1\",\"b\":null}]"
+    assert rows("a\nx\"y\"\n", "[]", "{}") == "[{\"a\":\"x\\\"y\\\"\"}]"
+    assert failure("a,b\n1\n", "[]", "{}") == "invalid_csv"
+    assert failure("", "[]", "{}") == "invalid_csv"
+    assert failure("\n\n", "[]", "{}") == "invalid_csv"
+    assert failure("a,a\n1,2\n", "[]", "{}") == "duplicate_column"
+    assert failure("a, \n1,2\n", "[]", "{}") == "invalid_column_name"
+    assert failure("a\n1\n", "[]", "{}") == "invalid_column_name"
+    assert failure("c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19,c20,c21,c22,c23,c24,c25,c26,c27,c28,c29,c30,c31,c32,c33,c34,c35,c36,c37,c38,c39,c40,c41,c42,c43,c44,c45,c46,c47,c48,c49,c50,c51,c52,c53,c54,c55,c56,c57,c58,c59,c60,c61,c62,c63,c64,c65,c66,c67,c68,c69,c70,c71,c72,c73,c74,c75,c76,c77,c78,c79,c80,c81,c82,c83,c84,c85,c86,c87,c88,c89,c90,c91,c92,c93,c94,c95,c96,c97,c98,c99,c100,c101,c102,c103,c104,c105,c106,c107,c108,c109,c110,c111,c112,c113,c114,c115,c116,c117,c118,c119,c120,c121,c122,c123,c124,c125,c126,c127,c128\n", "[]", "{}") == "column_limit_exceeded"
+}

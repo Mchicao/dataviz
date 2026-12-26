@@ -1,0 +1,160 @@
+namespace dv.dax_parser.project_table
+
+priv struct Span {
+    end: u64
+    start: u64
+    guard: bool
+    filter: Expr
+}
+
+priv struct Bounds {
+    end: Option<f64>
+    start: Option<f64>
+}
+
+priv struct Pending {
+    target: u64
+    expr: Expr
+    refs: Vec<u64>
+}
+
+priv fn bound(mut p: Parser, source: dv.dax_parser.tables.Source, op: str) -> u64 fails { Unsupported } {
+    sequence(mut p, [op.clone(), "("])?
+    let index = column_token(mut p, source, source.columns)?
+    require(mut p, ")")?
+    index
+}
+
+priv fn guarded_ends(mut p: Parser, source: dv.dax_parser.tables.Source) -> (u64, u64) fails { Unsupported } {
+    let high = variable_token(mut p)?
+    require(mut p, "=")?
+    let end = bound(mut p, source, "MAX")?
+    require(mut p, "VAR")?
+    let low = variable_token(mut p)?
+    if dv.dax_parser.chars.same_ascii(high, low) { fail Unsupported {} }
+    require(mut p, "=")?
+    let start = bound(mut p, source, "MIN")?
+    sequence(mut p, ["RETURN", "IF", "(", "ISBLANK", "(", high.clone(), ")", ",", "BLANK", "(", ")", ",", high, "-", low, ")"])?
+    (end, start)
+}
+
+priv fn plain_ends(mut p: Parser, source: dv.dax_parser.tables.Source) -> (u64, u64) fails { Unsupported } {
+    let end = bound(mut p, source, "MAX")?
+    require(mut p, "-")?
+    (end, bound(mut p, source, "MIN")?)
+}
+
+priv fn read_span(mut p: Parser, source: dv.dax_parser.tables.Source) -> Span fails { Unsupported } {
+    require(mut p, "(")?
+    let guard = take(mut p, "VAR")
+    let ends = if guard { guarded_ends(mut p, source)? } else { plain_ends(mut p, source)? }
+    sequence(mut p, [",", "KEEPFILTERS", "(", "FILTER", "("])?
+    table_token(mut p, source)?
+    require(mut p, ",")?
+    let filter = expression(mut p, source, source.columns)?
+    sequence(mut p, [")", ")", ")"])?
+    done(p)?
+    Span { end: ends.0, start: ends.1, guard, filter }
+}
+
+priv fn measured(value: std.json.Value) -> Option<f64> fails { Unsupported } {
+    if value.is_null() { return .None }
+    .Some(number(value)?)
+}
+
+priv fn include(mut bounds: Bounds, row: Vec<std.json.Value>, span: Span) fails { Unsupported } {
+    if measured(row[span.end])? is .Some(value) { bounds.end = .Some(std.f64.max(bounds.end ?? value, value)) }
+    if measured(row[span.start])? is .Some(value) { bounds.start = .Some(std.f64.min(bounds.start ?? value, value)) }
+}
+
+priv fn span_value(bounds: Bounds, guard: bool) -> std.json.Value fails { Unsupported } {
+    if bounds.end.is_none() && (guard || bounds.start.is_none()) { return .Null }
+    numeric((bounds.end ?? 0.0) - (bounds.start ?? 0.0))?
+}
+
+priv fn key(value: std.json.Value) -> str fails { Unsupported } {
+    if value.as_str() is .Some(found) {
+        if found.is_empty() || !dv.dax_parser.chars.is_ascii_text(found) { fail Unsupported {} }
+        return "s${std.text.ascii_upper_str(found)}"
+    }
+    let .Some(real) = dv.dax_parser.serde.number_f64(value) else { fail Unsupported {} }
+    if std.f64.trunc(real) != real || std.f64.abs(real) >= dv.dax_parser.reals.LARGEST_EXACT { fail Unsupported {} }
+    "n${real.to_i64()}"
+}
+
+priv fn grouped(output: dv.dax_parser.tables.Response, source: dv.dax_parser.tables.Source, relation: Relationship) -> Vec<Vec<u64>> fails { Unsupported } {
+    let .Some(target) = index_of(output.columns, relation.target) else { fail Unsupported {} }
+    let .Some(foreign) = index_of(source.columns, relation.foreign) else { fail Unsupported {} }
+    let ids = std.BTreeMap.new<str, u64>()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..output.rows.len() {
+        let id = key(output.rows[i][target])?
+        if ids.contains(id) { fail Unsupported {} }
+        ids.insert(id, i)
+        groups.push([])
+    }
+    for i in 0..source.rows.len() {
+        if ids.get_cloned(key(source.rows[i][foreign])?) is .Some(group) { groups[group].push(i) }
+    }
+    groups
+}
+
+priv fn all_ready(refs: Vec<u64>, ready: Vec<bool>) -> bool {
+    for index in refs { if !ready[index] { return false } }
+    true
+}
+
+priv fn next_pending(pending: Vec<Pending>, ready: Vec<bool>) -> u64 fails { Unsupported } {
+    for i in 0..pending.len() { if all_ready(pending[i].refs, ready) { return i } }
+    fail Unsupported {}
+}
+
+priv fn settle(mut output: dv.dax_parser.tables.Response, mut pending: Vec<Pending>, mut ready: Vec<bool>, mut budget: Budget) fails { Unsupported } {
+    while !pending.is_empty() {
+        let next = next_pending(pending, ready)?
+        let last = pending.len() - 1
+        let chosen = pending[next].clone()
+        pending[next] = pending[last].clone()
+        pending.truncate(last)
+        for i in 0..output.rows.len() {
+            let value = evaluate(chosen.expr, output.rows[i], mut budget)?
+            if !value.is_null() && !value.is_number() { fail Unsupported {} }
+            output.rows[i][chosen.target] = value
+        }
+        ready[chosen.target] = true
+    }
+}
+
+priv fn calculate(
+    mut output: dv.dax_parser.tables.Response,
+    source: dv.dax_parser.tables.Source,
+    relation: Relationship,
+    calculated: Vec<dv.dax_parser.tables.Calculation>,
+    mut budget: Budget,
+) fails { Unsupported } {
+    let groups = grouped(output, source, relation)?
+    let base = output.columns.len()
+    for calculation in calculated { add_name(mut output.columns, calculation.name)? }
+    for i in 0..output.rows.len() { for calculation in calculated { output.rows[i].push(.Null) } }
+    let pending: Vec<Pending> = []
+    let ready: Vec<bool> = [true for _ in 0..output.columns.len()]
+    for i in 0..calculated.len() {
+        let p = new_parser(calculated[i].expression)?
+        if take(mut p, "CALCULATE") {
+            let span = read_span(mut p, source)?
+            for row in 0..output.rows.len() {
+                let bounds = Bounds { end: .None, start: .None }
+                for event in groups[row] {
+                    if truth(evaluate(span.filter, source.rows[event], mut budget)?)? { include(mut bounds, source.rows[event], span)? }
+                }
+                output.rows[row][base + i] = span_value(bounds, span.guard)?
+            }
+        } else {
+            let expr = expression(mut p, source, output.columns)?
+            done(p)?
+            ready[base + i] = false
+            pending.push(Pending { target: base + i, expr, refs: p.refs.clone() })
+        }
+    }
+    settle(mut output, mut pending, mut ready, mut budget)?
+}

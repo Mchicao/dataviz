@@ -1,0 +1,236 @@
+namespace dv.hyper_boundary
+
+@derive(Eq, Show, Copy)
+pub enum ColumnType { Any, Int64, Text, Logical }
+
+pub fn ColumnType.code(kind: ColumnType) -> str {
+    match kind { .Any => "any", .Int64 => "int64", .Text => "text", .Logical => "logical" }
+}
+
+pub struct Table {
+    columns: Vec<str>
+    types: Vec<ColumnType>
+    rows: Vec<Vec<std.json.Value>>
+}
+
+pub fn Table.row_count(t: Table) -> u64 { t.rows.len() }
+
+@derive(Copy)
+priv struct Scalar {
+    kind: ColumnType
+    nullable: bool = false
+}
+
+priv struct TableRef {
+    columns: Vec<str>
+    types: Vec<ColumnType>
+    rows: u64
+}
+
+priv enum Value {
+    Cell(std.json.Value)
+    List(Vec<u64>)
+    Record(Vec<(str, u64)>)
+    Binary(Vec<u8>)
+    Table(TableRef)
+    Constant(str)
+    Scalar(Scalar)
+    Fields(Vec<(str, Scalar)>)
+}
+
+priv struct Evaluator {
+    tokens: Vec<Token>
+    pos: u64 = 0
+    scope: std.BTreeMap<str, (u64, bool)>
+    budget: Budget
+    pool: Vec<Value>
+    rows: Vec<Vec<Vec<std.json.Value>>>
+}
+
+priv fn save(mut pool: Vec<Value>, move v: Value) -> u64 {
+    let id = pool.len()
+    pool.push(move v)
+    id
+}
+
+priv fn builtin(name: str) -> bool {
+    name is "Binary.FromText" | "Binary.Decompress" | "Json.Document" | "Table.FromRecords" | "Table.FromRows" | "Table.TransformColumnTypes"
+}
+
+priv fn constant(name: str) -> Option<Value> {
+    match name {
+        "BinaryEncoding.Base64" | "Compression.GZip" | "Compression.Deflate" | "MissingField.UseNull" | "MissingField.Error" => .Some(.Constant(name.clone())),
+        "Int64.Type" => .Some(.Scalar(Scalar { kind: .Int64 })),
+        "Text.Type" => .Some(.Scalar(Scalar { kind: .Text })),
+        "Logical.Type" => .Some(.Scalar(Scalar { kind: .Logical })),
+        _ => .None,
+    }
+}
+
+priv fn Evaluator.resolve(mut e: Evaluator, name: str) -> u64 fails { DecodeError } {
+    if e.scope.get_cloned(name) is .Some(pair) {
+        if !pair.1 { e.scope.insert(name.clone(), (pair.0, true)) }
+        return pair.0
+    }
+    let .Some(value) = constant(name) else { fail DecodeError.Unsupported }
+    save(mut e.pool, move value)
+}
+
+priv fn Evaluator.take(mut e: Evaluator) -> Token fails { DecodeError } {
+    if e.pos >= e.tokens.len() { fail DecodeError.Invalid }
+    e.pos += 1
+    e.tokens[e.pos - 1].clone()
+}
+
+priv fn Evaluator.consume(mut e: Evaluator, token: Token) -> bool {
+    if e.pos >= e.tokens.len() || e.tokens[e.pos] != token { return false }
+    e.pos += 1
+    true
+}
+
+priv fn Evaluator.expect(mut e: Evaluator, token: Token) fails { DecodeError } {
+    if !e.consume(token) { fail DecodeError.Invalid }
+}
+
+priv fn Evaluator.sequence(mut e: Evaluator, close: u8, depth: u64) -> Vec<u64> fails { DecodeError } {
+    let values: Vec<u64> = []
+    if e.consume(.Punct(close)) { return values }
+    loop {
+        charge_bytes(mut e.budget, VALUE_BYTES)?
+        values.push(e.expression(depth + 1)?)
+        if e.consume(.Punct(close)) { return values }
+        e.expect(.Punct(','))?
+    }
+}
+
+priv fn Evaluator.let_expression(mut e: Evaluator, depth: u64, types_only: bool) -> u64 fails { DecodeError } {
+    let names: Vec<str> = []
+    loop {
+        let name = match e.take()? {
+            .Ident(s) | .Quoted(s) => s.clone(),
+            _ => fail DecodeError.Invalid,
+        }
+        if builtin(name) || constant(name) is .Some(_) { fail DecodeError.Unsupported }
+        if e.scope.contains(name) { fail DecodeError.Invalid }
+        e.expect(.Punct('='))?
+        let value = e.expression(depth + 1)?
+        if types_only && !(e.pool[value] is .Scalar(_)) { fail DecodeError.Unsupported }
+        charge_bytes(mut e.budget, VALUE_BYTES + 8)?
+        names.push(name.clone())
+        e.scope.insert(move name, (value, false))
+        if !e.consume(.Punct(',')) { break }
+    }
+    e.expect(.Keyword("in"))?
+    let result = e.expression(depth + 1)?
+    for name in names {
+        let .Some(binding) = e.scope.remove(name) else { fail DecodeError.Invalid }
+        if !binding.1 { fail DecodeError.Unsupported }
+    }
+    if types_only && !(e.pool[result] is .Fields(_)) { fail DecodeError.Unsupported }
+    result
+}
+
+priv fn Evaluator.primary_type(mut e: Evaluator, depth: u64, allow_value: bool) -> u64 fails { DecodeError } {
+    if depth > MAX_DEPTH { fail DecodeError.Budget }
+    let token = e.take()?
+    if token is .Ident("nullable") {
+        let id = e.primary_type(depth + 1, allow_value)?
+        let .Scalar(t) = e.pool[id] else { fail DecodeError.Unsupported }
+        let kind = t.kind
+        return save(mut e.pool, .Scalar(Scalar { kind, nullable: true }))
+    }
+    if token is .Ident("text") { return save(mut e.pool, .Scalar(Scalar { kind: .Text })) }
+    if token is .Ident("logical") { return save(mut e.pool, .Scalar(Scalar { kind: .Logical })) }
+    if token is .Ident("table") {
+        e.expect(.Punct('['))?
+        let fields: Vec<(str, Scalar)> = []
+        let seen = std.BTreeMap.new<str, ()>()
+        if !e.consume(.Punct(']')) {
+            loop {
+                if fields.len() >= MAX_COLUMNS { fail DecodeError.Budget }
+                let name = match e.take()? {
+                    .Ident(s) | .Quoted(s) => s.clone(),
+                    _ => fail DecodeError.Unsupported,
+                }
+                if name.is_empty() || seen.contains(name) { fail DecodeError.Invalid }
+                seen.insert(name.clone(), ())
+                e.expect(.Punct('='))?
+                let id = e.primary_type(depth + 1, true)?
+                let .Scalar(t) = e.pool[id] else { fail DecodeError.Unsupported }
+                charge_work(mut e.budget, 1)?
+                charge_bytes(mut e.budget, 24)?
+                fields.push((name.clone(), t))
+                if e.consume(.Punct(']')) { break }
+                e.expect(.Punct(','))?
+            }
+        }
+        return save(mut e.pool, .Fields(fields))
+    }
+    match token {
+        .Ident(name) | .Quoted(name) => {
+            if !allow_value { fail DecodeError.Unsupported }
+            let id = e.resolve(name)?
+            if !(e.pool[id] is .Scalar(_)) { fail DecodeError.Unsupported }
+            id
+        }
+        _ => fail DecodeError.Unsupported,
+    }
+}
+
+priv fn Evaluator.expression(mut e: Evaluator, depth: u64) -> u64 fails { DecodeError } {
+    if depth > MAX_DEPTH { fail DecodeError.Budget }
+    let id = match e.take()? {
+        .Text(s) => save(mut e.pool, .Cell(.Str(s.clone()))),
+        .Number(n) => save(mut e.pool, .Cell(std.json.Value.from_i64(n))),
+        .Keyword("null") => save(mut e.pool, .Cell(.Null)),
+        .Keyword("true") => save(mut e.pool, .Cell(.Bool(true))),
+        .Keyword("false") => save(mut e.pool, .Cell(.Bool(false))),
+        .Keyword("type") => e.primary_type(depth + 1, false)?,
+        .Keyword("let") => e.let_expression(depth + 1, true)?,
+        .Punct('(') => {
+            let inner = e.expression(depth + 1)?
+            e.expect(.Punct(')'))?
+            inner
+        }
+        .Punct('{') => {
+            let items = e.sequence('}', depth)?
+            save(mut e.pool, .List(items))
+        }
+        .Intrinsic("table") => {
+            e.expect(.Punct('('))?
+            let args = e.sequence(')', depth)?
+            if args.len() != 2 { fail DecodeError.Unsupported }
+            invoke(mut e, "Table.FromRows", [args[1], args[0]])?
+        }
+        .Ident(name) | .Quoted(name) => {
+            if e.consume(.Punct('(')) {
+                if e.scope.contains(name) || !builtin(name) { fail DecodeError.Unsupported }
+                let args = e.sequence(')', depth)?
+                invoke(mut e, name, args)?
+            } else { e.resolve(name)? }
+        }
+        .Punct(_) => fail DecodeError.Invalid,
+        _ => fail DecodeError.Unsupported,
+    }
+    if e.consume(.Keyword("meta")) {
+        if !(e.pool[id] is .Scalar(Scalar { kind: .Text, .. })) { fail DecodeError.Unsupported }
+        e.expect(.Punct('['))?
+        if !e.consume(.Ident("Serialized.Text")) && !e.consume(.Quoted("Serialized.Text")) { fail DecodeError.Unsupported }
+        e.expect(.Punct('='))?
+        if !e.consume(.Keyword("true")) || !e.consume(.Punct(']')) { fail DecodeError.Unsupported }
+    }
+    id
+}
+
+pub fn decode(expression: str) -> Table fails { DecodeError } {
+    if expression.len() > MAX_EXPRESSION_BYTES { fail DecodeError.Budget }
+    let b = Budget {}
+    let input = tokens(expression, mut b)?
+    let e = Evaluator {
+        tokens: input, budget: b, scope: std.BTreeMap.new<str, (u64, bool)>(), pool: [], rows: []
+    }
+    let id = if e.consume(.Keyword("let")) { e.let_expression(0, false)? } else { e.expression(0)? }
+    if e.pos != e.tokens.len() { fail DecodeError.Unsupported }
+    let .Table(t) = e.pool[id] else { fail DecodeError.Unsupported }
+    Table { columns: t.columns.clone(), types: t.types.clone(), rows: e.rows[t.rows].clone() }
+}

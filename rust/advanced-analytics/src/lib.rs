@@ -3,6 +3,7 @@ mod decomposition;
 mod influencers;
 mod input;
 mod linalg;
+mod plan;
 mod stats;
 
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub fn execute(request: &Value) -> Result<Value, &'static str> {
     let request = request.as_object().ok_or("invalid_request")?;
     match request.get("operation").and_then(Value::as_str) {
+        Some("plan") => plan::run(request),
         Some("key_influencers") => influencers::run(request),
         Some("decomposition") => decomposition::run(request),
         Some("ask") => ask::run(request),
@@ -41,7 +43,7 @@ pub fn run(bytes: &[u8]) -> Vec<u8> {
             },
         }
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
+    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }
 
 #[cfg(test)]
@@ -81,21 +83,77 @@ mod tests {
     }
 
     #[test]
-    fn separated_levels_fall_back_to_unadjusted_tests() {
-        let rows = json!([
-            {"outcome": true, "members": ["A"], "count": 30},
-            {"outcome": false, "members": ["B"], "count": 30},
-            {"outcome": true, "members": ["C"], "count": 15},
-            {"outcome": false, "members": ["C"], "count": 15},
-        ]);
-        let request = json!({"operation": "key_influencers", "factors": ["Group"], "target": true, "rows": rows});
-        let result = execute(&request).unwrap();
-        let statuses = result["influencers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| i["status"].as_str().unwrap())
+    fn wide_models_bin_observations_before_counting_levels() {
+        let factors = (0..12).map(|i| format!("f{i}")).collect::<Vec<_>>();
+        let rows = (0..1024)
+            .map(|i| {
+                let mut members = (0..10).map(|bit| (i >> bit) & 1).collect::<Vec<_>>();
+                members.extend([1, i]);
+                json!({"outcome": i % 2 == 0, "members": members, "count": 1})
+            })
             .collect::<Vec<_>>();
-        assert!(statuses.contains(&"separated"));
+        let mut request = json!({"operation": "key_influencers", "factors": factors,
+            "numeric_factors": ["f11"], "target": true, "rows": rows});
+        let result = execute(&request).unwrap();
+        assert_eq!(result["total"], 1024.0);
+        assert_eq!(result["constant_factors"], json!(["f10"]));
+        assert_eq!(
+            result["numeric_factors"][0]["cut_points"],
+            json!([255.0, 511.0, 767.0])
+        );
+        assert_eq!(result["influencers"].as_array().unwrap().len(), 24);
+        request["numeric_factors"] = json!([]);
+        assert_eq!(execute(&request), Err("too_many_levels"));
+        request["factors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("f12"));
+        assert_eq!(execute(&request), Err("invalid_factors"));
+    }
+
+    #[test]
+    fn quartiles_weight_counts_keep_ties_and_preserve_missing_values() {
+        let mut request = json!({"operation": "key_influencers", "factors": ["cost"],
+        "numeric_factors": ["cost"], "target": true, "rows": [
+            {"outcome": true, "members": [1], "count": 30},
+            {"outcome": false, "members": [1], "count": 40},
+            {"outcome": false, "members": [2], "count": 5},
+            {"outcome": true, "members": [3], "count": 25},
+            {"outcome": true, "members": [null], "count": 20},
+            {"outcome": null, "members": [100], "count": 500}
+        ]});
+        let result = execute(&request).unwrap();
+        assert_eq!(
+            result["numeric_factors"][0]["cut_points"],
+            json!([1.0, 2.0])
+        );
+        let levels = result["influencers"].as_array().unwrap();
+        assert_eq!(levels.len(), 4);
+        assert!(
+            levels
+                .iter()
+                .any(|i| i["member"] == "≤ 1" && i["count"] == 70.0)
+        );
+        assert!(
+            levels
+                .iter()
+                .any(|i| i["member"].is_null() && i["count"] == 20.0)
+        );
+        request["rows"][0]["members"][0] = json!("1");
+        assert_eq!(execute(&request), Err("invalid_numeric_member"));
+    }
+
+    #[test]
+    fn parameter_and_row_limits_apply_before_fitting() {
+        let mut rows = Vec::new();
+        for i in 0..129 {
+            for outcome in [true, false] {
+                rows.push(json!({"outcome": outcome, "members": [i, i], "count": 10}));
+            }
+        }
+        let mut request = json!({"operation": "key_influencers", "factors": ["a", "b"], "target": true, "rows": rows});
+        assert_eq!(execute(&request), Err("too_many_levels"));
+        request["rows"] = Value::Array(vec![Value::Null; 50_001]);
+        assert_eq!(execute(&request), Err("too_many_rows"));
     }
 }

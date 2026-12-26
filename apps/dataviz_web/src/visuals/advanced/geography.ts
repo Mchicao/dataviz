@@ -1,12 +1,8 @@
 import earth from './natural-earth.json';
 import type { MapUnresolvedReason } from './types';
+import { tr } from '../../uiText';
 
-export interface ApproximateCoordinate {
-  latitude: number;
-  longitude: number;
-}
-
-export interface GeographicRegionPolygon {
+interface GeographicRegionPolygon {
   readonly b: readonly [number, number, number, number];
   readonly d: string;
   readonly l: 'country' | 'us_state';
@@ -39,7 +35,7 @@ const STATES = earth.states as unknown as Readonly<Record<string, RegionTuple>>;
 const COUNTRY_ALIASES = new Map<string, string>(Object.entries(earth.countryAliases));
 const STATE_ALIASES = new Map<string, string>(Object.entries(earth.stateAliases));
 
-export function normalizeGeographicKey(raw: string): string {
+function normalizeGeographicKey(raw: string): string {
   return raw
     .normalize('NFD')
     .replaceAll(/\p{Diacritic}/gu, '')
@@ -103,14 +99,14 @@ export function resolveGeographicLocation(
   const field = options.field ?? '';
   if (UNSUPPORTED_GRANULARITY_FIELD.test(field)) {
     return {
-      detail: `Campo de nivel detallado (${field.split(':').at(-1) ?? field}) sin coordenadas.`,
+      detail: tr(`Campo de nivel detallado (${field.split(':').at(-1) ?? field}) sin coordenadas.`, `Detail-level field (${field.split(':').at(-1) ?? field}) without coordinates.`),
       reason: 'unsupported_granularity',
       resolved: false,
     };
   }
   const trimmed = location.trim();
   if (!trimmed) {
-    return { detail: 'Nombre de ubicación vacío.', reason: 'unknown_region', resolved: false };
+    return { detail: tr('Nombre de ubicación vacío.', 'Empty location name.'), reason: 'unknown_region', resolved: false };
   }
 
   const parts = trimmed.split(',').map((part) => normalizeGeographicKey(part)).filter(Boolean);
@@ -133,12 +129,12 @@ export function resolveGeographicLocation(
   if (COUNTRY_FIELD.test(field)) {
     return countryId
       ? countryEntry(countryId)
-      : { detail: `País no reconocido: ${trimmed}.`, reason: 'unknown_region', resolved: false };
+      : { detail: tr(`País no reconocido: ${trimmed}.`, `Country not recognized: ${trimmed}.`), reason: 'unknown_region', resolved: false };
   }
   if (STATE_FIELD.test(field)) {
     return stateId
       ? stateEntry(stateId)
-      : { detail: `Estado o provincia sin geometría offline: ${trimmed}.`, reason: 'unknown_region', resolved: false };
+      : { detail: tr(`Estado o provincia sin geometría offline: ${trimmed}.`, `State or province without an outline: ${trimmed}.`), reason: 'unknown_region', resolved: false };
   }
 
   if (countryId && stateId) {
@@ -148,7 +144,7 @@ export function resolveGeographicLocation(
     const stateName = STATES[stateId][2];
     return {
       candidates: [`${countryName} (country)`, `${stateName} (US state)`],
-      detail: `Región ambigua: coincide con ${countryName} (país) y ${stateName} (estado de EE. UU.).`,
+      detail: tr(`Región ambigua: coincide con ${countryName} (país) y ${stateName} (estado de EE. UU.).`, `Ambiguous region: matches ${countryName} (country) and ${stateName} (US state).`),
       reason: 'ambiguous',
       resolved: false,
     };
@@ -157,22 +153,13 @@ export function resolveGeographicLocation(
   if (countryId) {return countryEntry(countryId);}
   if (stateId) {return stateEntry(stateId);}
   return {
-    detail: `Región no encontrada en catálogo geográfico offline: ${trimmed}.`,
+    detail: tr(`Región no encontrada en catálogo geográfico offline: ${trimmed}.`, `Region not found in the map catalog: ${trimmed}.`),
     reason: 'unknown_region',
     resolved: false,
   };
 }
 
-export function lookupApproximateCoordinate(location: string, field = ''): ApproximateCoordinate | null {
-  const result = resolveGeographicLocation(location, { field });
-  return result.resolved ? { latitude: result.latitude, longitude: result.longitude } : null;
-}
-
 let cachedAtlasPromise: Promise<GeographicPolygonAtlas | null> | null = null;
-
-export function resetGeographyAtlasCache(): void {
-  cachedAtlasPromise = null;
-}
 
 export async function loadGeographyAtlas(
   fetchAtlas?: () => Promise<GeographicPolygonAtlas | null>,
@@ -189,6 +176,10 @@ export async function loadGeographyAtlas(
       if (!regions || typeof regions !== 'object') {return null;}
       return { regions: regions as Record<string, GeographicRegionPolygon> };
     })
-    .catch(() => null);
+    .catch(() => null)
+    .then((atlas) => {
+      if (!atlas) {cachedAtlasPromise = null;}
+      return atlas;
+    });
   return cachedAtlasPromise;
 }

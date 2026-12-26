@@ -1,0 +1,165 @@
+namespace dv.dataviz_server
+
+priv const JOB_PROCESS_VARIABLE: str = "DATAVIZ_WORKER_JOB_PROCESS"
+priv const JOB_SLICE_NS: u64 = 100000000
+priv const MAX_TICKET_BYTES: u64 = 65536
+priv const MAX_ANSWER_BYTES: u64 = 1048576
+
+@derive(Eq)
+priv struct JobTicket {
+    tenant_id: str
+    job_id: str
+    lease_token: str
+}
+
+priv fn JobTicket.encode(ticket: JobTicket) -> str {
+    record_of([
+        ("tenant_id", dv.service_http.string(ticket.tenant_id)), ("job_id", dv.service_http.string(ticket.job_id)), ("lease_token", dv.service_http.string(ticket.lease_token)),
+    ]).finish().encode()
+}
+
+priv fn job_message(bytes: [u8]) -> Option<std.json.Value> {
+    let bound = std.num.max<u64>(bytes.len(), 1)
+    let limits = dv.json.Limits { max_depth: 8, max_nodes: 64, max_string: bound, max_number_len: 32 }
+    (try dv.json.parse_with(bytes, limits, dv.json.Policy.standard())).ok()
+}
+
+priv fn read_ticket() -> JobTicket needs { std.sys.Stdio } fails { Refused } {
+    let received = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in_max(mut received, MAX_TICKET_BYTES) catch { _ => fail refuse(WORKER_FAILED) }
+        if got == 0 { break }
+        if received.len() > MAX_TICKET_BYTES { fail refuse(WORKER_FAILED) }
+    }
+    let .Some(found) = job_message(received.view_of()) else { fail refuse(WORKER_FAILED) }
+    JobTicket { tenant_id: text(found, "tenant_id"), job_id: text(found, "job_id"), lease_token: text(found, "lease_token") }
+}
+
+priv fn encode_answer(outcome: Result<(), dv.service_migration.JobFailure>) -> str {
+    match outcome {
+        .Ok(_) => record_of([("outcome", dv.service_http.string("done"))]).finish().encode(),
+        .Err(.Lost { message }) => record_of([("outcome", dv.service_http.string("lost")), ("message", dv.service_http.string(message))]).finish().encode(),
+        .Err(.Service { error }) => record_of([
+            ("outcome", dv.service_http.string("failed")), ("message", dv.service_http.string(error.message)), ("code", dv.service_http.string(error.code)),
+            ("detail", dv.service_http.string(error.detail)), ("status", std.json.Value.from_u64(error.status.to_u64())),
+        ]).finish().encode(),
+    }
+}
+
+priv fn crashed(cause: str) -> dv.service_migration.JobFailure {
+    dv.service_migration.JobFailure.Service { error: dv.service_core.ServiceError.internal("job handler panicked: $cause") }
+}
+
+priv fn decode_answer(bytes: [u8], status: std.sys.Exit) -> Result<(), dv.service_migration.JobFailure> {
+    if !(status is .Code { code } && code == 0) {
+        return .Err(crashed(match status {
+            .Code { code } => "exit code $code",
+            .Signal { number } => "signal $number",
+            .Unknown => "unknown exit",
+        }))
+    }
+    let .Some(answer) = job_message(bytes) else { return .Err(crashed("invalid answer")) }
+    match text(answer, "outcome") {
+        "done" => .Ok(()),
+        "lost" => .Err(dv.service_migration.JobFailure.Lost { message: text(answer, "message") }),
+        "failed" => {
+            let code = field(answer, "status").as_u64() ?? 500
+            let error = dv.service_core.ServiceError.new(text(answer, "message"), if code < 65536 { code.to_u16() } else { 500 }, text(answer, "code"))
+            error.detail = text(answer, "detail")
+            .Err(dv.service_migration.JobFailure.Service { error })
+        }
+        _ => .Err(crashed("unknown answer")),
+    }
+}
+
+priv fn answer_ticket(ticket: JobTicket) needs { dv.service_migration.ClaimRunner, std.sys.Stdio, std.sys.Random, sql.Db, std.Log } fails { Refused } {
+    let job = dv.store_platform.get_job(ticket.tenant_id, ticket.job_id) catch { problem => fail startup_refused(problem, WORKER_FAILED) }
+    if is_import(job.job_type) {
+        let refused = dv.service_migration.JobFailure.Service { error: dv.service_migration.import_sandbox_unavailable() }
+        std.sys.Stdio.write_out(std.bytes.of_str(encode_answer(.Err(refused)))) catch { _ => fail refuse(WORKER_FAILED) }
+        return
+    }
+    let outcome = try dv.service_migration.ClaimRunner.run(dv.store_platform.Claim { job, lease_token: ticket.lease_token.clone() })
+    std.sys.Stdio.write_out(std.bytes.of_str(encode_answer(outcome))) catch { _ => fail refuse(WORKER_FAILED) }
+}
+
+priv fn job_environment(folder: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["TMPDIR=$folder", "$JOB_PROCESS_VARIABLE=1"]
+    for (name, value) in std.sys.Env.vars() {
+        if name != "TMPDIR" && name != JOB_PROCESS_VARIABLE { out.push("$name=$value") }
+    }
+    out
+}
+
+priv fn watch_job(mut child: std.sys.IoChild, ticket: JobTicket) -> Result<(), dv.service_migration.JobFailure>
+    needs { std.sys.Process, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str(ticket.encode()))?
+    child.close_stdin()
+    let answer = std.bytes.Bytes.new()
+    let open = true
+    loop {
+        if dv.service_migration.WorkerShutdown.requested() { return .Err(dv.service_migration.JobFailure.Lost { message: "The worker is stopping" }) }
+        if dv.service_migration.LeaseWatch.is_lost(ticket.lease_token) { return .Err(dv.service_migration.JobFailure.Lost { message: "Job lease was lost while running" }) }
+        if open {
+            match (try child.read_stdout_within(mut answer, JOB_SLICE_NS)) {
+                .Ok(read) => { open = read > 0 }
+                .Err(problem) => { if problem.kind != std.sys.IoKind.TimedOut { fail problem } }
+            }
+            if answer.len() > MAX_ANSWER_BYTES { return .Err(crashed("oversized answer")) }
+            continue
+        }
+        if child.wait_within(JOB_SLICE_NS)? is .Some(status) { return decode_answer(answer.view_of(), status) }
+    }
+}
+
+priv fn run_job_process(program: str, ticket: JobTicket, folder: str) -> Result<(), dv.service_migration.JobFailure>
+    needs { std.sys.Env, std.sys.Process, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown } fails { std.sys.IoError } {
+    let launch = std.sys.Command {
+        program: program.clone(), args: ["worker"], cwd: "", env: .Some(job_environment(folder)), stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(launch, options)?
+    match (try watch_job(mut child, ticket)) {
+        .Ok(settled) => {
+            child.abort()
+            settled
+        }
+        .Err(problem) => {
+            child.abort()
+            fail problem
+        }
+    }
+}
+
+pub layer ClaimRunner.Process(program: str): dv.service_migration.ClaimRunner
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown } {
+    fn run(claim: dv.store_platform.Claim) fails { dv.service_migration.JobFailure } {
+        let folder = dv.service_migration.temporary_directory("dataviz-job-") catch { problem => fail dv.service_migration.JobFailure.Service { error: problem.clone() } }
+        let ticket = JobTicket { tenant_id: claim.job.tenant_id.clone(), job_id: claim.job.id.clone(), lease_token: claim.lease_token.clone() }
+        let outcome = try run_job_process(program, ticket, folder)
+        let _ = try std.sys.Fs.remove_tree(folder)
+        match outcome {
+            .Ok(settled) => settled?,
+            .Err(problem) => fail crashed(std.text.show(problem)),
+        }
+    }
+}
+
+pub layer ClaimRunner.Chosen(isolated: bool): dv.service_migration.ClaimRunner
+    needs {
+        dv.service_migration.CheckpointWriter, dv.service_migration.DurableJobStore, dv.service_migration.EnterpriseRefresh, dv.service_migration.JobHandler,
+        dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown, dv.service_query.ObjectBackend, dv.process_sandbox.Sys, std.Log, std.os.Libc,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process
+    } {
+    fn run(claim: dv.store_platform.Claim) fails { dv.service_migration.JobFailure } {
+        if !isolated { return provide { dv.service_migration.ClaimRunner.InProcess } { dv.service_migration.ClaimRunner.run(claim)? } }
+        let program = std.sys.Process.self_path() catch { problem => fail crashed(std.text.show(problem)) }
+        if is_import(claim.job.job_type) {
+            let settings = import_settings() catch { problem => fail crashed(problem.reason) }
+            return provide { ObjectStore.Backed, JobHandler.Isolated(program, settings), dv.service_migration.ClaimRunner.InProcess } { dv.service_migration.ClaimRunner.run(claim)? }
+        }
+        provide { ClaimRunner.Process(program) } { dv.service_migration.ClaimRunner.run(claim)? }
+    }
+}

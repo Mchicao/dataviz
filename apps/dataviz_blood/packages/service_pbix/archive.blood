@@ -1,0 +1,180 @@
+namespace dv.service_pbix
+
+priv const MAX_ARCHIVE_FILES: u64 = 20000
+priv const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 2147483648
+priv const MAX_ARCHIVE_BYTES: u64 = 1073741824
+priv const MAX_ZIP_DIRECTORY_BYTES: u64 = 8388608
+priv const MAX_DATA_MODEL_BYTES: u64 = 268435456
+priv const MAX_JSON_BYTES: u64 = 16777216
+priv const MAX_JSON_NESTING: u64 = 127
+priv const EOCD_MAX_COMMENT: u64 = 65535
+priv const LAYOUT_PROBE_BYTES: u64 = 2048
+
+pub struct PbixArchive {
+    pub data: [u8]
+    pub entries: Vec<ZipEntry>
+}
+
+priv fn closing_record(data: [u8]) -> u64 fails { PbixModelError } {
+    let at = data.len - EOCD_BYTES
+    let lowest = std.u64.saturating_sub(at, EOCD_MAX_COMMENT)
+    while true {
+        if has_signature(data, at, EOCD_SIGNATURE) && at + EOCD_BYTES + std.bytes.load_u16_le(data, at + 20).to_u64() == data.len { return at }
+        if at == lowest { break }
+        at -= 1
+    }
+    fail bad_zip()
+}
+
+priv fn preflight_directory(data: [u8], max_files: u64) fails { PbixModelError } {
+    if data.len > MAX_ARCHIVE_BYTES { fail PbixModelError.budget("output_limit") }
+    if data.len < EOCD_BYTES { fail bad_zip() }
+    let at = closing_record(data)?
+    let files = std.bytes.load_u16_le(data, at + 10).to_u64()
+    let size = std.bytes.load_u32_le(data, at + 12).to_u64()
+    let tail_start = std.u64.saturating_sub(data.len, EOCD_BYTES + EOCD_MAX_COMMENT)
+    if at - tail_start >= LOCATOR64_BYTES && has_signature(data, at - LOCATOR64_BYTES, LOCATOR64_SIGNATURE) {
+        let record = std.bytes.load_u64_le(data, at - 12)
+        if record <= data.len && data.len - record >= EOCD64_BYTES && has_signature(data, record, EOCD64_SIGNATURE) {
+            files = std.bytes.load_u64_le(data, record + 32)
+            size = std.bytes.load_u64_le(data, record + 40)
+        }
+    }
+    if files > max_files || size > MAX_ZIP_DIRECTORY_BYTES { fail PbixModelError.budget("output_limit") }
+}
+
+pub fn open_bounded_archive(data: [u8], max_files: u64, max_expanded_bytes: u64) -> PbixArchive fails { PbixModelError } {
+    let file_limit = std.num.min(max_files, MAX_ARCHIVE_FILES)
+    let expanded_limit = std.num.min(max_expanded_bytes, MAX_ARCHIVE_EXPANDED_BYTES)
+    preflight_directory(data, file_limit)?
+    let entries = read_zip_directory(data)?
+    if entries.len() > file_limit { fail PbixModelError.budget("output_limit") }
+    let expanded: u64 = 0
+    for entry in entries {
+        let _ = entry.data_start(data)?
+        expanded = add_within(expanded, entry.size, expanded_limit, "output_limit")?
+    }
+    PbixArchive { data, entries }
+}
+
+pub fn hash_archive(data: [u8]) -> str fails { PbixModelError } {
+    if data.len > MAX_ARCHIVE_BYTES { fail PbixModelError.budget("output_limit") }
+    std.text.to_hex(std.crypto.sha256(data).to_vec())
+}
+
+pub fn read_archive_json(archive: PbixArchive, index: u64) -> Vec<u8> fails { PbixModelError } {
+    if index >= archive.entries.len() { fail bad_zip() }
+    let entry: view ZipEntry = archive.entries[index]
+    let _ = entry.data_start(archive.data)?
+    if entry.encrypted { fail bad_zip() }
+    if entry.size > MAX_JSON_BYTES { fail PbixModelError.budget("output_limit") }
+    entry.read(archive.data)?
+}
+
+pub struct DecodedLayout {
+    pub text: str
+    pub encoding: str
+}
+
+priv fn wide_layout(body: [u8], big_endian: bool, encoding: str) -> DecodedLayout fails { PbixModelError } {
+    if body.len % 2 != 0 { fail invalid("ValueError") }
+    DecodedLayout { text: utf16_strict(body, big_endian, "ValueError")?, encoding: encoding.clone() }
+}
+
+priv fn narrow_layout(body: [u8], encoding: str) -> DecodedLayout fails { PbixModelError } {
+    let text = std.text.from_utf8_slice(body) catch { _ => fail invalid("ValueError") }
+    DecodedLayout { text, encoding: encoding.clone() }
+}
+
+pub fn decode_layout_bytes(data: [u8]) -> DecodedLayout fails { PbixModelError } {
+    if data.len >= 2 && ((data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)) {
+        return wide_layout(data[2..], data[0] == 0xfe, "utf-16-bom")?
+    }
+    if data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return narrow_layout(data[3..], "utf-8-sig")? }
+    let probe = std.num.min(data.len, LAYOUT_PROBE_BYTES)
+    let nulls: u64 = 0
+    let even: u64 = 0
+    for i in 0..probe {
+        if data[i] != 0 { continue }
+        nulls += 1
+        if i % 2 == 0 { even += 1 }
+    }
+    if nulls * 8 > probe {
+        let big_endian = nulls - even < even
+        return wide_layout(data, big_endian, if big_endian { "utf-16-be" } else { "utf-16-le" })?
+    }
+    narrow_layout(data, "utf-8")?
+}
+
+priv fn parse_document(text: str) -> std.json.Value fails { PbixModelError } {
+    let limits = dv.json.Limits { max_depth: MAX_JSON_NESTING, max_nodes: std.u64.MAX, max_string: std.u64.MAX, max_number_len: std.u64.MAX }
+    let policy = dv.json.Policy.standard()
+    policy.numbers = .Text
+    policy.duplicates = .LastWins
+    dv.json.parse_with(text, limits, policy) catch { _ => fail invalid("ValueError") }
+}
+
+priv fn parse_json_text(text: str) -> std.json.Value fails { PbixModelError } {
+    let trimmed = trim_white(text)
+    if trimmed.is_empty() { return std.json.object().finish() }
+    parse_document(trimmed)?
+}
+
+pub struct ArchiveMembers {
+    pub layout: Option<u64>
+    pub model_present: bool
+    pub has_definition: bool
+    pub files: u64
+}
+
+priv fn is_bad_member(entry: ZipEntry, raw_name: str, trimmed: str, lower: str) -> bool {
+    if entry.encrypted || trimmed.contains("\0") || trimmed.contains(":") || lower == "datamodelschema" { return true }
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return true }
+    }
+    lower == "datamodel" && (raw_name != "DataModel" || entry.size == 0 || !entry.is_readable())
+}
+
+pub fn validate_and_index_members(archive: PbixArchive, strict: bool) -> ArchiveMembers fails { PbixModelError } {
+    let members = ArchiveMembers { layout: .None, model_present: false, has_definition: false, files: 0 }
+    for i in 0..archive.entries.len() {
+        let entry: view ZipEntry = archive.entries[i]
+        let raw_name = entry.name()
+        if !entry.is_dir() { members.files += 1 }
+        let normalized = raw_name.replace("\\", "/")
+        let end = normalized.len()
+        while end > 0 && normalized.byte(end - 1) == '/' { end -= 1 }
+        let trimmed = normalized[0..end].clone()
+        let lower = std.text.ascii_lower_str(trimmed)
+        if strict && is_bad_member(entry, raw_name, trimmed, lower) { fail invalid("Unsupported PBIX member") }
+        if lower == "report/layout" {
+            if members.layout.is_some() { fail invalid("Duplicate report layout") }
+            members.layout = .Some(i)
+        } else if lower == "datamodel" {
+            if members.model_present { fail invalid("Duplicate data model") }
+            members.model_present = true
+        } else if lower.starts_with("report/definition/") {
+            members.has_definition = true
+        }
+    }
+    members
+}
+
+pub fn read_data_model(data: [u8], mut budget: DecodeBudget) -> Vec<u8> needs { std.sys.Clock } fails { PbixModelError } {
+    let archive = open_bounded_archive(data, MAX_ARCHIVE_FILES, MAX_DATA_MODEL_BYTES)?
+    let found: Option<u64> = .None
+    for i in 0..archive.entries.len() {
+        let entry: view ZipEntry = archive.entries[i]
+        if entry.name() != "DataModel" { continue }
+        if found.is_some() || entry.encrypted || entry.size == 0 || !entry.is_readable() { fail invalid("missing_data_model") }
+        found = .Some(i)
+    }
+    let index = found ?? fail invalid("missing_data_model")
+    let size = archive.entries[index].size
+    budget.reserve(size)?
+    budget.check_deadline()?
+    let out = archive.entries[index].read(data)?
+    budget.check_deadline()?
+    budget.release(size)
+    out
+}

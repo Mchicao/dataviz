@@ -1,0 +1,82 @@
+namespace dv.dataviz_worker
+
+priv fn plain_cell(cell: dv.duckdb.Cell, kind: dv.duckdb.ColumnType) -> Option<std.json.Value> {
+    match cell {
+        .Huge { .. } => .None,
+        .Float { value } => if value.is_finite() { .Some(decimal(value)) } else { .None },
+        .Decimal { value, scale } => .Some(.Number { value: std.json.Number { text: value.text(scale) } }),
+        .Timestamp { ticks } => match kind {
+            .TimestampMs => .Some(quoted(moment_shown(ticks, 1000, false))),
+            .Timestamp | .TimestampTz => .Some(quoted(moment_shown(ticks, 1000000, false))),
+            _ => .None,
+        },
+        _ => .Some(cell_value(cell, kind)),
+    }
+}
+
+pub struct ValidationBudget {
+    pub bytes: u64
+}
+
+priv fn ValidationBudget.take(mut budget: ValidationBudget, size: u64) -> bool {
+    if size > budget.bytes { return false }
+    budget.bytes -= size
+    true
+}
+
+priv fn push_plain(chunk: dv.duckdb.Chunk, column: u64, row: u64, mut spare: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { dv.duckdb.Sys } {
+    if chunk.is_text(column) && !chunk.is_null(column, row) {
+        chunk.push_json_text(column, row, mut spare, mut out)
+        return true
+    }
+    let cell = chunk.cell(column, row)
+    match cell {
+        .Null => { out.push_str("null") }
+        .Int { value } => { out.push_i64(value) }
+        .Float { value } if value.is_finite() => { out.push_str(dv.pycompat.json_float(value)) }
+        _ => {
+            let .Some(shown) = plain_cell(cell, chunk.columns[column].kind) else { return false }
+            out.push_str(shown.encode())
+        }
+    }
+    true
+}
+
+priv fn row_marks(columns: Vec<dv.duckdb.Column>) -> Vec<str> {
+    let marks: Vec<str> = []
+    for column in columns { marks.push("${if marks.is_empty() { "{" } else { "," }}${std.json.encode(column.name)}:") }
+    marks
+}
+
+pub fn push_validation_rows(
+    connection: dv.duckdb.Connection, dataset: dv.service_migration.MaterializedDataset, mut budget: ValidationBudget, mut out: std.bytes.Bytes,
+) -> bool needs { dv.duckdb.Sys } {
+    let .Ok(sql) = (try parquet_scan(dataset.parquet_path)) else { return false }
+    out.push_str("{\"rows\":[")
+    let spare = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let is_plain = true
+    let left = ValidationBudget { bytes: budget.bytes }
+    let outcome = try connection.scan(sql, [], { chunk =>
+        let marks = row_marks(chunk.columns)
+        for row in 0..chunk.len() {
+            if count > 0 { out.push_byte(',') }
+            let start = out.len()
+            for column in 0..marks.len() {
+                out.push_str(marks[column])
+                is_plain = is_plain && push_plain(chunk, column, row, mut spare, mut out)
+            }
+            out.push_byte('}')
+            if !is_plain || !left.take(out.len() - start + 1) {
+                is_plain = false
+                return false
+            }
+            count += 1
+        }
+        true
+    })
+    budget.bytes = left.bytes
+    if outcome is .Err(_) || !is_plain || count != dataset.row_count { return false }
+    out.push_str("]}")
+    true
+}

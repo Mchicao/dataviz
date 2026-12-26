@@ -1,0 +1,164 @@
+namespace dv.dataviz_mcp
+
+priv fn invalid_governance() -> ToolFailure { failure("MCP_INTERNAL_ERROR", "Invalid governance metadata.") }
+
+priv fn metadata(value: std.json.Value, fields: Vec<str>) -> Record fails { ToolFailure } {
+    let out = Record.new()
+    for key in fields {
+        if !has(value, key) { continue }
+        let entry = member(value, key)
+        if !is_scalar(entry) { fail invalid_governance() }
+        out.put(key, entry)
+    }
+    out
+}
+
+pub struct PageRange {
+    pub offset: u64
+    pub limit: u64
+}
+
+pub fn page_range(args: std.json.Value, limit: u64) -> PageRange {
+    PageRange { offset: u64_member(args, "offset") ?? 0, limit: u64_member(args, "limit") ?? limit }
+}
+
+pub fn page_slice(items: Vec<std.json.Value>, range: PageRange) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let at = range.offset
+    while at < items.len() && out.len() < range.limit {
+        out.push(items[at].clone())
+        at += 1
+    }
+    out
+}
+
+pub fn page_record(field: str, items: Vec<std.json.Value>, total: u64, offset: u64) -> Record {
+    let out = Record.new()
+    out.put(field, list(items))
+    if offset < total && offset + items.len() < total { out.put("next_offset", number(offset + items.len())) }
+    out
+}
+
+pub fn records_of(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { ToolFailure } {
+    let records = member(value, key)
+    if !records.is_array() { fail invalid_governance() }
+    items_of(records)
+}
+
+priv fn connection(record: std.json.Value, project: str, source: Option<str>) -> std.json.Value fails { ToolFailure } {
+    let id = text_member(record, "source_id") ?? ""
+    if id.is_empty() || !is_text(record, "project_id", project) { fail invalid_governance() }
+    if source is .Some(expected) && expected != id { fail invalid_governance() }
+    metadata(record, ["project_id", "source_id", "binding_generation", "created_at", "updated_at"])?.finish()
+}
+
+pub fn list_connections(token: str, project: str, source: Option<str>, args: std.json.Value) -> std.json.Value
+    needs { Backend } fails { ToolFailure } {
+    let path: Vec<str> = ["api", "projects", project.clone(), "connector-credentials"]
+    if source is .Some(id) { path.push(id.clone()) }
+    let value = get_raw(token, path)?
+    if source.is_some() { return checked(connection(value, project, source)?, token)? }
+    let records = records_of(value, "credentials")?
+    let range = page_range(args, 10)
+    let shown: Vec<std.json.Value> = []
+    for record in page_slice(records, range) { shown.push(connection(record, project, .None)?) }
+    checked(page_record("connections", shown, records.len(), range.offset).finish(), token)?
+}
+
+pub fn candidate_view(value: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    if (text_member(value, "id") ?? "").is_empty() || u64_member(value, "target_version").is_none() {
+        fail invalid_governance()
+    }
+    metadata(value, [
+        "id",
+        "project_id",
+        "target_version",
+        "expected_published_version",
+        "kind",
+        "target_checksum",
+        "diff_sha256",
+        "requested_at",
+    ])?.finish()
+}
+
+priv fn source_counts(sources: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let added: u64 = 0
+    let removed: u64 = 0
+    let modified: u64 = 0
+    let unchanged: u64 = 0
+    for source in items_of(sources) {
+        match text_member(source, "change") ?? "" {
+            "added" => { added += 1 }
+            "removed" => { removed += 1 }
+            "modified" => { modified += 1 }
+            "unchanged" => { unchanged += 1 }
+            _ => fail invalid_governance(),
+        }
+    }
+    let out = Record.new()
+    out.put("added", number(added))
+    out.put("removed", number(removed))
+    out.put("modified", number(modified))
+    out.put("unchanged", number(unchanged))
+    out.finish()
+}
+
+priv fn same_member(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    has(left, key) == has(right, key) && same_json(member(left, key), member(right, key))
+}
+
+pub fn summarize_candidate(value: std.json.Value, id: str) -> std.json.Value fails { ToolFailure } {
+    let candidate = candidate_view(member(value, "candidate"))?
+    if !is_text(candidate, "id", id) { fail invalid_governance() }
+    if !same_json(member(candidate, "diff_sha256"), member(value, "diff_sha256")) { fail invalid_governance() }
+    let out = metadata(value, ["published_version", "diff_sha256"])?
+    out.put("candidate", candidate)
+    out.put("diff_redacted", flag(true))
+    let diff = member(value, "diff")
+    let before = member(member(diff, "base"), "ir")
+    let after = member(member(diff, "target"), "ir")
+    if after.is_object() {
+        let sections: Vec<str> = []
+        for section in ["semantic", "presentation", "interaction"] {
+            if !same_member(before, after, section) { sections.push(section.clone()) }
+        }
+        out.put("changed_sections", texts(sections))
+    }
+    let changes = member(diff, "data_changes")
+    let comparison = text_member(changes, "comparison") ?? ""
+    if comparison == "verified" || comparison == "initial" || comparison == "unverifiable" {
+        out.put("comparison", text(comparison))
+        let sources = member(changes, "sources")
+        if sources.is_array() { out.put("source_counts", source_counts(sources)?) }
+    }
+    out.finish()
+}
+
+priv fn listed(value: std.json.Value, fields: Vec<str>) -> std.json.Value fails { ToolFailure } {
+    let out: Vec<std.json.Value> = []
+    for entry in records_of(value, "items")? { out.push(metadata(entry, fields)?.finish()) }
+    single("items", list(out))
+}
+
+pub fn open_requests(value: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    listed(value, ["candidate_id", "target_version", "kind", "requested_at", "status", "approved"])?
+}
+
+pub fn proposals_view(value: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    listed(value, [
+        "proposal_id",
+        "status",
+        "message",
+        "base_version",
+        "current",
+        "change_count",
+        "created_at",
+        "decided_at",
+        "draft_version_id",
+    ])?
+}
+
+pub fn review_candidate(token: str, id: str) -> std.json.Value needs { Backend } fails { ToolFailure } {
+    let value = get_raw(token, ["api", "publication-candidates", id.clone()])?
+    checked(summarize_candidate(value, id)?, token)?
+}

@@ -2,15 +2,19 @@ use dataviz_pycompat::strip as py_trim;
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 
 pub const PROTOCOL: &str = "dataviz.service_connector_credentials.v1";
-pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
-pub const MAX_JSON_NODES: usize = 100_000;
+pub const MAX_JSON_NODES: usize = 1_000_000;
 pub const MAX_STRING: usize = MAX_INPUT_BYTES;
 pub const MAX_ITEMS: usize = 16_384;
 
+pub const MULTI_SECRET_UNSUPPORTED: &str = "CONNECTOR_MULTI_SECRET_UNSUPPORTED";
+
+const MULTI_SECRET_SOURCES: [&str; 2] = ["trello", "datadog"];
 const AAD_VERSION: &str = "connector-credentials/v1";
 const NONCE_BYTES: usize = 12;
 const MASTER_KEY_ENV_VAR: &str = "DATAVIZ_CONNECTOR_CREDENTIALS_KEY";
@@ -161,6 +165,53 @@ fn parse_port(port_str: &str) -> Result<Option<u16>, ()> {
     port_str.parse::<u16>().map(Some).map_err(|_| ())
 }
 
+fn expands_to_url_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2047}'
+            ..='\u{2049}'
+                | '\u{2100}'
+                | '\u{2101}'
+                | '\u{2105}'
+                | '\u{2106}'
+                | '\u{2a74}'
+                | '\u{fe13}'
+                | '\u{fe16}'
+                | '\u{fe55}'
+                | '\u{fe56}'
+                | '\u{fe5f}'
+                | '\u{fe6b}'
+                | '\u{ff03}'
+                | '\u{ff0f}'
+                | '\u{ff1a}'
+                | '\u{ff1f}'
+                | '\u{ff20}'
+    )
+}
+
+fn is_bracketed_address(host: &str) -> bool {
+    if let Some(future) = host.strip_prefix(['v', 'V']) {
+        return future.split_once('.').is_some_and(|(version, address)| {
+            !version.is_empty()
+                && version.bytes().all(|b| b.is_ascii_hexdigit())
+                && !address.is_empty()
+        });
+    }
+    let (address, zone) = match host.split_once('%') {
+        Some((address, zone)) => (address, Some(zone)),
+        None => (host, None),
+    };
+    address.parse::<Ipv6Addr>().is_ok()
+        && zone.is_none_or(|zone| !zone.is_empty() && !zone.contains('%'))
+}
+
+fn lower_host(host: &str) -> String {
+    match host.split_once('%') {
+        Some((name, zone)) => format!("{}%{zone}", name.to_lowercase()),
+        None => host.to_lowercase(),
+    }
+}
+
 fn split_url(raw: &str) -> Result<SplitOrigin, ()> {
     let trimmed = raw.trim_matches(|c: char| c <= ' ');
     let cleaned: String = trimmed
@@ -209,6 +260,9 @@ fn split_url(raw: &str) -> Result<SplitOrigin, ()> {
     let mut port: Option<u16> = None;
 
     if let Some(auth) = authority {
+        if auth.chars().any(expands_to_url_delimiter) {
+            return Err(());
+        }
         let hostport = if let Some((userinfo, hp)) = auth.rsplit_once('@') {
             if let Some((user, pass)) = userinfo.split_once(':') {
                 has_username = !user.is_empty();
@@ -226,20 +280,25 @@ fn split_url(raw: &str) -> Result<SplitOrigin, ()> {
                 return Err(());
             };
             let inside = &after_open[..close_idx];
-            if !inside.is_empty() {
-                hostname = Some(inside.to_ascii_lowercase());
+            if !is_bracketed_address(inside) {
+                return Err(());
             }
+            hostname = Some(lower_host(inside));
             let after_close = &after_open[close_idx + 1..];
             if let Some(port_str) = after_close.strip_prefix(':') {
                 port = parse_port(port_str)?;
+            } else if !after_close.is_empty() {
+                return Err(());
             }
+        } else if hostport.contains(['[', ']']) {
+            return Err(());
         } else if let Some((host, port_str)) = hostport.split_once(':') {
             if !host.is_empty() {
-                hostname = Some(host.to_ascii_lowercase());
+                hostname = Some(lower_host(host));
             }
             port = parse_port(port_str)?;
         } else if !hostport.is_empty() {
-            hostname = Some(hostport.to_ascii_lowercase());
+            hostname = Some(lower_host(hostport));
         }
     }
 
@@ -547,16 +606,6 @@ fn op_validate_secret_json(obj: &Map<String, Value>) -> Result<Value, &'static s
     }
 }
 
-fn op_extract_hostname(obj: &Map<String, Value>) -> Result<Value, &'static str> {
-    require_keys(obj, &["protocol", "op", "base_url"])?;
-    let base_url = req_str(obj, "base_url", MAX_STRING)?;
-    let hostname = match split_url(base_url) {
-        Ok(parsed) => parsed.hostname.unwrap_or_default(),
-        Err(()) => return Ok(value_error("Invalid URL")),
-    };
-    Ok(envelope("ok", json!({"result": {"hostname": hostname}})))
-}
-
 fn is_b64_data_byte(b: u8) -> bool {
     matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/')
 }
@@ -687,16 +736,6 @@ fn check_scope_id(value: &Value, label: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
-fn op_validate_scope_id(obj: &Map<String, Value>) -> Result<Value, &'static str> {
-    require_keys(obj, &["protocol", "op", "value", "label"])?;
-    let label = req_str(obj, "label", 256)?;
-    let value = req_any(obj, "value")?;
-    match check_scope_id(value, label) {
-        Ok(valid) => Ok(envelope("ok", json!({"result": {"value": valid}}))),
-        Err(msg) => Ok(value_error(&msg)),
-    }
-}
-
 fn format_aad(tenant_id: &str, source_id: &str) -> String {
     format!("{AAD_VERSION}:{tenant_id}:{source_id}")
 }
@@ -780,6 +819,15 @@ fn op_prepare_save(obj: &Map<String, Value>) -> Result<Value, &'static str> {
         Ok(s) => s,
         Err(msg) => return Ok(value_error(&msg)),
     };
+    if MULTI_SECRET_SOURCES.contains(&valid_source_id.as_str()) {
+        return Ok(sanitized_error(
+            400,
+            MULTI_SECRET_UNSUPPORTED,
+            &format!(
+                "The {valid_source_id} connector needs more than one secret, and multi-secret connector authentication is not supported yet."
+            ),
+        ));
+    }
     Ok(envelope(
         "ok",
         json!({"result": {"aad": format_aad(tenant_id, &valid_source_id)}}),
@@ -838,12 +886,14 @@ fn op_prepare_resolve(obj: &Map<String, Value>) -> Result<Value, &'static str> {
 
 fn op_next_binding_generation(obj: &Map<String, Value>) -> Result<Value, &'static str> {
     require_keys(obj, &["protocol", "op", "current_generation"])?;
-    let current = req_i64(obj, "current_generation")?;
-    if current < 0 {
+    let Some(current) = req_any(obj, "current_generation")?
+        .as_i64()
+        .filter(|generation| *generation >= 0)
+    else {
         return Ok(value_error(
             "binding generation must be a non-negative integer",
         ));
-    }
+    };
     let Some(next) = current.checked_add(1) else {
         return Ok(value_error("binding generation overflow"));
     };
@@ -863,8 +913,8 @@ fn op_validate_binding_commit(obj: &Map<String, Value>) -> Result<Value, &'stati
             "document_readers",
         ],
     )?;
-    let expected = req_i64(obj, "expected_generation")?;
-    let current = req_i64(obj, "current_generation")?;
+    let expected = req_any(obj, "expected_generation")?.as_i64();
+    let current = req_any(obj, "current_generation")?.as_i64();
     let credential_present = req_bool(obj, "credential_present")?;
     let allowed_principals = match req_any(obj, "allowed_principals")? {
         Value::Null => None,
@@ -898,16 +948,16 @@ fn op_validate_binding_commit(obj: &Map<String, Value>) -> Result<Value, &'stati
         parsed_readers.push(readers);
     }
 
-    if expected < 1 {
+    let Some(expected) = expected.filter(|generation| *generation >= 1) else {
         return Ok(value_error(
             "expected binding generation must be a positive integer",
         ));
-    }
-    if current < 0 {
+    };
+    let Some(current) = current.filter(|generation| *generation >= 0) else {
         return Ok(value_error(
             "current binding generation must be a non-negative integer",
         ));
-    }
+    };
     if !credential_present || expected != current {
         return Ok(sanitized_error(
             409,
@@ -953,10 +1003,8 @@ fn dispatch(input: &[u8]) -> Result<Value, &'static str> {
     match req_str(obj, "op", 64)? {
         "validate_secret" => op_validate_secret(obj),
         "validate_secret_json" => op_validate_secret_json(obj),
-        "extract_hostname" => op_extract_hostname(obj),
         "validate_base64_key" => op_validate_base64_key(obj),
         "validate_cipher_keys" => op_validate_cipher_keys(obj),
-        "validate_scope_id" => op_validate_scope_id(obj),
         "build_aad" => op_build_aad(obj),
         "validate_decrypt_envelope" => op_validate_decrypt_envelope(obj),
         "prepare_save" => op_prepare_save(obj),
@@ -1069,6 +1117,78 @@ mod tests {
             }
         }));
         assert_eq!(bad_token["status"], "validation_error");
+    }
+
+    #[test]
+    fn origin_hosts_follow_url_syntax() {
+        for host in [
+            "[zz]",
+            "[]",
+            "[::1]x",
+            "[::1%]",
+            "[::1%a%b]",
+            "[1.2.3.4]",
+            "[v1]",
+            "[vz.a]",
+            "x[::1]",
+            "a]b.example",
+            "a[b.example",
+            "a\u{ff0f}b.example",
+            "a\u{2100}b.example",
+            "a.example\u{ff1a}443",
+        ] {
+            assert!(validate_https_origin(&https_url(host)).is_err(), "{host}");
+        }
+        for (host, expected) in [
+            ("[::1]:443", "::1"),
+            ("[FE80::1%Eth0]", "fe80::1%Eth0"),
+            ("[::ffff:1.2.3.4]", "::ffff:1.2.3.4"),
+            ("[V1.A]", "v1.a"),
+            ("\u{c1}.Example", "\u{e1}.example"),
+        ] {
+            assert_eq!(
+                validate_https_origin(&https_url(host)).as_deref(),
+                Ok(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn generations_must_be_integers() {
+        for bad in [json!(true), json!(1.0), json!(null), json!("1"), json!(-1)] {
+            let next = run_val(json!({
+                "protocol": PROTOCOL,
+                "op": "next_binding_generation",
+                "current_generation": bad,
+            }));
+            assert_eq!(
+                next["message"],
+                "binding generation must be a non-negative integer"
+            );
+            for (expected, current, message) in [
+                (
+                    bad.clone(),
+                    json!(1),
+                    "expected binding generation must be a positive integer",
+                ),
+                (
+                    json!(1),
+                    bad.clone(),
+                    "current binding generation must be a non-negative integer",
+                ),
+            ] {
+                let commit = run_val(json!({
+                    "protocol": PROTOCOL,
+                    "op": "validate_binding_commit",
+                    "expected_generation": expected,
+                    "current_generation": current,
+                    "credential_present": true,
+                    "allowed_principals": null,
+                    "document_readers": [],
+                }));
+                assert_eq!(commit["message"], message);
+            }
+        }
     }
 
     #[test]

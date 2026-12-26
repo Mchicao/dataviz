@@ -1,0 +1,118 @@
+namespace dv.service_hydration
+
+priv const EIGHT_THIRTY: i64 = 30600000000
+
+priv fn rare_rows(zone: str) -> TypedTable {
+    let columns: Vec<ColumnData> = [
+        .Int64 { values: [.Some(1), .Some(2), .Some(3)] },
+        .Binary { values: [.Some(['O', 'K']), .Some([0xff, 0]), .None] },
+        .TimeMicros { values: [.Some(EIGHT_THIRTY), .Some(EIGHT_THIRTY + 250000), .None] },
+        .ZonedMicros { values: [parse_moment("2024-01-01 00:00:00", ' '), parse_moment("2024-01-01 08:30:00.000005", ' '), .None], zone: zone.clone() },
+    ]
+    TypedTable.new(["Id", "Raw", "At", "Seen"], move columns, 3)
+}
+
+priv fn rare_ids(zone: str, column: str, comparison: dv.store_platform.Comparison, literal: dv.store_platform.SourceLiteral) -> str {
+    let kept = keep_rows(rare_rows(zone), [matches(column, comparison, literal)]) catch { PackagedDataError { message, .. } => return message }
+    let .Int64 { values } = kept.data[0] else { return "wrong type" }
+    let out: Vec<str> = []
+    for value in values { out.push("${value ?? 0}") }
+    std.text.join(out, " ")
+}
+
+test "binary, time and zoned columns are named like Arrow" {
+    let names: Vec<str> = []
+    for column in rare_rows("UTC").schema() { names.push(column.data_type.clone()) }
+    assert names == ["int64", "binary", "time", "timestamptz(UTC)"]
+    let picked = rare_rows("UTC").data[3].gather([.Some(1), .None])
+    assert picked.len() == 2 && picked.data_type() == "timestamptz(UTC)" && !picked.is_null(0) && picked.is_null(1)
+    assert picked.empty_like().data_type() == "timestamptz(UTC)" && picked.empty_like().is_empty()
+    assert shape_of_type("BYTEA").data_type() == "binary" && shape_of_type("TIME").data_type() == "string" && shape_of_type("TIMESTAMP WITH TIME ZONE").data_type() == "timestamptz(UTC)"
+}
+
+test "a Hyper CSV shows bytes as hex, zoned moments in UTC and no times" {
+    let table = rare_rows("+02:00")
+    let rows: Vec<str> = []
+    for row in 0..3 {
+        let fields: Vec<str> = []
+        for column in table.data { fields.push(export_cell(column, row)) }
+        rows.push(std.text.join(fields, "|"))
+    }
+    assert rows == ["1|4f4b||2024-01-01 00:00:00", "2|ff00||2024-01-01 08:30:00.000005", "3|||"]
+}
+
+priv fn span(months: i32, days: i32, nanos: i64) -> Option<CalendarSpan> { .Some(CalendarSpan { months, days, nanos }) }
+
+priv fn span_rows() -> TypedTable {
+    let spans: Vec<Option<CalendarSpan>> = [
+        span(0, 0, 0), span(1, -2, 10921000000005), span(0, 0, -3600000000000), span(0, 0, -1), span(-13, 0, -61500000000), .None,
+    ]
+    TypedTable.new(["Id", "Span"], [ColumnData.Int64 { values: [.Some(1), .Some(2), .Some(3), .Some(4), .Some(5), .Some(6)] }, .Interval { values: spans }], 6)
+}
+
+test "intervals have the name and the text that Arrow gives them" {
+    let table = span_rows()
+    assert table.schema()[1].data_type == "Interval(MonthDayNano)" && table.data[1].is_null(5) && !table.data[1].is_null(0)
+    let shown: Vec<str> = []
+    for row in 0..6u64 { shown.push(text_of(table.data[1], row)? ?? "null") }
+    assert shown == ["0 secs", "1 mons -2 days 3 hours 2 mins 1.000000005 secs", "-1 hours", "-0.000000001 secs", "-13 mons -1 mins -1.500000000 secs", "null"]
+    assert export_cell(table.data[1], 1) == ""
+    let kept = keep_rows(table, [matches("Span", .Eq, .Text("-1 hours"))])?
+    assert kept.row_count == 1 && kept.data[0] is .Int64 { values } && values == [Option<i64>.Some(3)]
+    assert keep_rows(table, [matches("Span", .Ge, .Number("0"))])?.row_count == 0
+}
+
+test "Parquet refuses interval rows with an internal error and keeps the empty column" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Live } {
+        let table = span_rows()
+        let refused = try write_parquet_batches("/out/spans.parquet", table.schema(), table.data, [table.clone()])
+        assert refused is .Err(problem) && problem.status == 500 && problem.code == "INTERNAL_ERROR" && problem.message == "Internal service error."
+        assert refused is .Err(problem) && problem.detail == "NYI: Attempting to write an Arrow interval type MonthDayNano to parquet that is not yet implemented"
+        let none = keep_rows(table, [matches("Span", .Eq, .Text("x"))])?
+        assert write_parquet_batches("/out/spans.parquet", table.schema(), table.data, [none.clone()])? == 0
+        assert hex_text(std.sys.Fs.read("/out/spans.parquet")?.view_of()).contains("150e1518150218045370616e252a00")
+    }
+}
+
+test "filters read binary, time and zoned values like Arrow" {
+    assert rare_ids("UTC", "Raw", .Eq, .Text("OK")) == "1"
+    assert rare_ids("UTC", "Raw", .Ne, .Text("OK")) == "2 3"
+    assert rare_ids("UTC", "Raw", .Eq, .Null) == "3"
+    assert rare_ids("UTC", "Raw", .Eq, .Number("1")) == ""
+    assert rare_ids("UTC", "At", .Eq, .Text("08:30:00")) == "1"
+    assert rare_ids("UTC", "At", .Eq, .Text("08:30:00.250")) == "2"
+    assert rare_ids("UTC", "At", .Ge, .Number("1")) == "" && rare_ids("UTC", "At", .Eq, .DateTime("1970-01-01 08:30:00")) == ""
+    assert rare_ids("UTC", "Seen", .Eq, .Date("2024-01-01")) == "1"
+    assert rare_ids("UTC", "Seen", .Gt, .DateTime("2024-01-01 08:00:00")) == "2"
+    assert rare_ids("UTC", "Seen", .Eq, .Number("1704067200000000")) == "1"
+    assert rare_ids("+00:00", "Seen", .Eq, .Text("2024-01-01T00:00:00Z")) == "1"
+    assert rare_ids("+0530", "Seen", .Eq, .Text("2024-01-01T14:00:00.000005+05:30")) == "2"
+    assert rare_ids("-03", "Seen", .Eq, .Text("2023-12-31T21:00:00-03:00")) == "1"
+    assert rare_ids("UTC", "Seen", .Eq, .Text("x")) == "A data source filter could not be applied: Parser error: Invalid timezone \"UTC\": only offset based timezones supported without chrono-tz feature"
+    let late = TypedTable.new(["At"], [ColumnData.TimeMicros { values: [.Some(DAY_MICROS)] }], 1)
+    assert (try keep_rows(late, [matches("At", .Eq, .Text("x"))])) is .Err(PackagedDataError { message, .. }) && message == "A data source filter could not be applied: Cast error: Failed to convert 86400000000 to temporal for Time64(µs)"
+}
+
+priv fn named(name: str, nullable: bool, shape: ColumnData) -> DatasetColumn {
+    DatasetColumn { name: name.clone(), data_type: shape.data_type(), nullable }
+}
+
+test "Parquet keeps binary, time and zoned types" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Random.Live } {
+        let shapes: Vec<ColumnData> = [
+            .Binary { values: [] }, .TimeMicros { values: [] }, .ZonedMicros { values: [], zone: "UTC" }, .TimestampMicros { values: [] },
+        ]
+        let schema: Vec<DatasetColumn> = [named("b", true, shapes[0]), named("t", true, shapes[1]), named("z", false, shapes[2]), named("n", false, shapes[3])]
+        assert write_parquet_batches("/out/leaves.parquet", schema, shapes, [])? == 0
+        let leaves = hex_text(std.sys.Fs.read("/out/leaves.parquet")?.view_of())
+        assert leaves.contains("150c250218016200")
+        assert leaves.contains("1504250218017425104c7c121c2c0000000000")
+        assert leaves.contains("1504250018017a25144c8c111c2c0000000000")
+        assert leaves.contains("1504250018016e25144c8c121c2c0000000000")
+        let table = rare_rows("UTC")
+        assert write_parquet_batches("/out/rare.parquet", table.schema(), table.data, [table.clone()])? == 3
+        let file = std.sys.Fs.read("/out/rare.parquet")?
+        let meta = parquet.read_metadata_slice(file)?
+        assert meta.num_rows == 3 && parquet.sum_column_slice(file, meta, 2)?.nulls == 1
+    }
+}

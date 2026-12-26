@@ -1,0 +1,262 @@
+namespace dv.service_migration
+
+pub const SCHEMA_VERSION: str = "2.0.0"
+pub const PROVENANCE_VERSION: str = "1.0"
+pub const TABLEAU: str = "tableau"
+pub const POWER_BI: str = "power_bi"
+
+priv const NODE_KINDS: [str; 12] = [
+    "document",
+    "datasource",
+    "field",
+    "calculation",
+    "parameter",
+    "filter",
+    "page",
+    "visual",
+    "layout_zone",
+    "relationship",
+    "forecast",
+    "unknown",
+]
+priv const NODE_KEYS: [str; 8] = [
+    "node_id",
+    "kind",
+    "origin_kind",
+    "origin_tag",
+    "name",
+    "attributes",
+    "raw_payload",
+    "children",
+]
+priv const PROVENANCE_KEYS: [str; 5] = ["schema_version", "artifact_path", "artifact_hash", "hash_algorithm", "origin"]
+
+pub struct BadSource {
+    pub message: str
+}
+
+priv fn bad_source(message: str) -> BadSource { BadSource { message: message.clone() } }
+
+@derive(Eq)
+pub struct Provenance {
+    pub schema_version: str
+    pub artifact_path: str
+    pub artifact_hash: str
+    pub hash_algorithm: str
+    pub origin: str
+}
+
+pub fn Provenance.new(artifact_path: str, artifact_hash: str, origin: str) -> Provenance {
+    Provenance {
+        schema_version: PROVENANCE_VERSION,
+        artifact_path: artifact_path.clone(),
+        artifact_hash: artifact_hash.clone(),
+        hash_algorithm: "sha256",
+        origin: origin.clone(),
+    }
+}
+
+pub fn Provenance.to_value(provenance: Provenance) -> std.json.Value {
+    let out = Members.new()
+    out.push("schema_version", json_text(provenance.schema_version))
+    out.push("artifact_path", json_text(provenance.artifact_path))
+    out.push("artifact_hash", json_text(provenance.artifact_hash))
+    out.push("hash_algorithm", json_text(provenance.hash_algorithm))
+    out.push("origin", json_text(provenance.origin))
+    out.finish()
+}
+
+priv fn provenance_from(value: std.json.Value) -> Provenance fails { BadSource } {
+    let invalid = "SourceAST.provenance is invalid"
+    let .Object { keys, .. } = value else { fail bad_source(invalid) }
+    if keys.len() != PROVENANCE_KEYS.len() { fail bad_source(invalid) }
+    let read: Vec<str> = []
+    for key in PROVENANCE_KEYS {
+        let .Some(found) = value.get_view(key) else { fail bad_source(invalid) }
+        let .Some(content) = found.as_str() else { fail bad_source(invalid) }
+        read.push(content)
+    }
+    Provenance {
+        schema_version: read[0].clone(),
+        artifact_path: read[1].clone(),
+        artifact_hash: read[2].clone(),
+        hash_algorithm: read[3].clone(),
+        origin: read[4].clone(),
+    }
+}
+
+pub struct SourceNode {
+    pub node_id: str
+    pub kind: str
+    pub origin_kind: str
+    pub origin_tag: str
+    pub name: str
+    pub attributes: std.json.Value
+    pub raw_payload: Option<std.json.Value>
+    pub children: Vec<SourceNode>
+}
+
+pub fn SourceNode.power_bi(node_id: str, kind: str, origin_tag: str, name: str) -> SourceNode {
+    SourceNode {
+        node_id: node_id.clone(),
+        kind: kind.clone(),
+        origin_kind: POWER_BI,
+        origin_tag: origin_tag.clone(),
+        name: name.clone(),
+        attributes: empty_object(),
+        raw_payload: .None,
+        children: [],
+    }
+}
+
+pub fn SourceNode.has_truthy(node: SourceNode, key: str) -> bool {
+    node.attributes.get_view(key) is .Some(found) && dv.pycompat.truthy(found)
+}
+
+priv fn scalar_member(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    if found.as_str() is .Some(content) { return content.clone() }
+    dv.pycompat.scalar_text(found) ?? ""
+}
+
+priv fn origin_of(value: std.json.Value) -> str fails { BadSource } {
+    let .Some(found) = value.get_view("origin_kind") else { return "unknown" }
+    if found.as_str() is .Some(kind) && (kind == TABLEAU || kind == POWER_BI || kind == "unknown") { return kind.clone() }
+    fail bad_source("origin_kind must be an OriginKind")
+}
+
+pub fn SourceNode.from_value(value: std.json.Value) -> SourceNode fails { BadSource } {
+    let .Object { keys, .. } = value else { fail bad_source("SourceNode must be a mapping") }
+    for i in 0..keys.len() {
+        if !among(NODE_KEYS, keys.get(i)) { fail bad_source("Unexpected SourceNode keys: ${keys.get(i)}") }
+    }
+    let node_id = scalar_member(value, "node_id")
+    if node_id.is_empty() { fail bad_source("node_id must be a non-empty string") }
+    let kind = scalar_member(value, "kind")
+    if !among(NODE_KINDS, kind) { fail bad_source("kind must be a NodeKind") }
+    let origin_kind = origin_of(value)?
+    let attributes = if value.get_view("attributes") is .Some(found) {
+        if !found.is_object() { fail bad_source("attributes must be a mapping") }
+        found.to_owned()
+    } else {
+        empty_object()
+    }
+    let payload = member(value, "raw_payload")
+    if !payload.is_null() && !payload.is_object() { fail bad_source("raw_payload must be a mapping") }
+    let children: Vec<SourceNode> = []
+    if value.get_view("children") is .Some(found) {
+        let .List { items } = found else { fail bad_source("children must be a list") }
+        for i in 0..items.len() { children.push(SourceNode.from_value(items.get(i))?) }
+    }
+    SourceNode {
+        node_id,
+        kind,
+        origin_kind,
+        origin_tag: scalar_member(value, "origin_tag"),
+        name: scalar_member(value, "name"),
+        attributes,
+        raw_payload: if payload.is_null() { .None } else { .Some(payload) },
+        children,
+    }
+}
+
+pub fn SourceNode.to_value(node: SourceNode) -> std.json.Value {
+    let children: Vec<std.json.Value> = []
+    for child in node.children { children.push(child.to_value()) }
+    let out = Members.new()
+    out.push("node_id", json_text(node.node_id))
+    out.push("kind", json_text(node.kind))
+    out.push("origin_kind", json_text(node.origin_kind))
+    out.push("origin_tag", json_text(node.origin_tag))
+    out.push("name", json_text(node.name))
+    out.push("attributes", node.attributes.clone())
+    out.push("raw_payload", node.raw_payload.clone() ?? .Null)
+    out.push("children", json_list(move children))
+    out.finish()
+}
+
+pub struct SourceAst {
+    pub origin_kind: str
+    pub root: SourceNode
+    pub provenance: Option<Provenance>
+    pub metadata: std.json.Value
+}
+
+pub fn SourceAst.from_value(value: std.json.Value) -> SourceAst fails { BadSource } {
+    if !value.is_object() { fail bad_source("SourceAST must be a mapping") }
+    if text_of(value, "schema_version") != SCHEMA_VERSION { fail bad_source("Incompatible schema_version") }
+    let origin_kind = origin_of(value)?
+    let .Some(raw_root) = value.get_view("root") else { fail bad_source("SourceAST.root must be a mapping") }
+    let root = SourceNode.from_value(raw_root)?
+    let raw_provenance = member(value, "provenance")
+    let provenance: Option<Provenance> = if raw_provenance.is_null() { .None } else { .Some(provenance_from(raw_provenance)?) }
+    let metadata = if value.get_view("metadata") is .Some(found) { found.to_owned() } else { empty_object() }
+    if !metadata.is_object() { fail bad_source("SourceAST.metadata must be a mapping") }
+    let document = SourceAst { origin_kind, root, provenance, metadata }
+    document.validate()?
+    document
+}
+
+pub fn SourceAst.name_after(mut document: SourceAst, path: str) {
+    let normalized = std.text.replace(path, "\\", "/")
+    let start: u64 = 0
+    for i in 0..normalized.len() {
+        if normalized.byte(i) == '/' { start = i + 1 }
+    }
+    let file = path[start..].clone()
+    document.root.name = stem(file)
+    let source_name = if document.origin_kind == TABLEAU { file.clone() } else { stem(file) }
+    document.metadata = with_member(document.metadata, "source_name", json_text(source_name))
+    if document.provenance is .Some(old) {
+        document.provenance = .Some(Provenance { artifact_path: file, ..old.clone() })
+    }
+}
+
+priv fn check_unique(node: SourceNode, mut seen: std.BTreeMap<str, ()>) fails { BadSource } {
+    if seen.contains(node.node_id) { fail bad_source("Duplicate node_id detected: ${node.node_id}") }
+    seen.insert(node.node_id.clone(), ())
+    for child in node.children { check_unique(child, mut seen)? }
+}
+
+pub fn SourceAst.validate(document: SourceAst) fails { BadSource } {
+    let seen = std.BTreeMap.new<str, ()>()
+    check_unique(document.root, mut seen)?
+}
+
+pub fn SourceAst.to_value(document: SourceAst) -> std.json.Value {
+    let provenance: std.json.Value = if document.provenance is .Some(found) { found.to_value() } else { .Null }
+    let out = Members.new()
+    out.push("schema_version", json_text(SCHEMA_VERSION))
+    out.push("origin_kind", json_text(document.origin_kind))
+    out.push("root", document.root.to_value())
+    out.push("provenance", provenance)
+    out.push("metadata", document.metadata.clone())
+    out.finish()
+}
+
+pub fn SourceAst.to_json(document: SourceAst) -> str fails { dv.service_core.ServiceError } {
+    sorted_json(document.to_value(), CONTRACT_JSON)?
+}
+
+priv fn holds_security(node: SourceNode) -> bool {
+    if node.origin_tag == "security_role" || node.has_truthy("security_policy") { return true }
+    for child in node.children {
+        if holds_security(child) { return true }
+    }
+    false
+}
+
+pub fn SourceAst.has_untranslated_security(document: SourceAst) -> bool { holds_security(document.root) }
+
+pub fn stable_node_id(origin: str, path: [str]) -> str fails { BadSource } {
+    if path.is_empty() { fail bad_source("stable_node_id requires at least one path segment") }
+    for i in 0..path.len() {
+        if path[i].is_empty() { fail bad_source("path segment #$i must be a non-empty string") }
+    }
+    let hashed = origin.clone()
+    for segment in path {
+        hashed.push("\u{1f}")
+        hashed.push(segment)
+    }
+    "sn_${std.enc.hex_32(std.crypto.sha256(hashed))[0..16]}"
+}

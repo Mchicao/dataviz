@@ -1,7 +1,7 @@
 import { createContext } from 'react';
 import type { MapViewState } from './types';
 
-export interface MapViewStateContextValue {
+interface MapViewStateContextValue {
   readonly views: Readonly<Record<string, MapViewState>>;
   readonly onChange: (visualName: string, state: MapViewState) => void;
 }

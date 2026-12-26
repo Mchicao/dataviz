@@ -1,0 +1,35 @@
+namespace dv.dataviz_tools_check
+
+priv fn put_oracle(root: str, rows: u64, extra: str) needs { std.sys.Fs } fails { dv.dataviz_tools.Failure } {
+    put(root, "Demo.SemanticModel/Data/Orders.csv", "Category,Sales\nFurniture,10.5\nOffice,20.0\n")?
+    let columns = "\"columns\":[\"Category\",\"Sales\"],\"numericSums\":{\"Sales\":30.5}"
+    let counts = "\"nonNull\":{\"Category\":2,\"Sales\":2},\"distinct\":{\"Category\":2,\"Sales\":2}"
+    put(root, "oracle.json", "{\"schemaVersion\":1,\"tables\":{\"Orders.csv\":{\"rowCount\":$rows,$columns,$counts}}$extra}")?
+}
+
+test "the migration oracle checks rows and the pinned source hash" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("tables")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let args: Vec<str> = ["validate-migration-oracle", "--manifest", "$root/oracle.json", "--migration-root", root.clone()]
+        put_oracle(root, 2, "")?
+        let good = invoke(args)
+        assert good.code == 0
+        assert at(parsed(good.out), ["success"]).as_bool() == .Some(true)
+        assert at(parsed(good.out), ["tables", "Orders.csv", "errors"]).encode() == "[]"
+        put_oracle(root, 3, "")?
+        let bad = invoke(args)
+        assert bad.code == 1
+        assert at(parsed(bad.out), ["success"]).as_bool() == .Some(false)
+        assert at(parsed(bad.out), ["tables", "Orders.csv", "errors"]).encode() == "[\"rowCount esperado=3 actual=2\"]"
+        put(root, "demo.twbx", "public tableau fixture")?
+        let digest = dv.dataviz_tools.sha256_lower(std.bytes.of_str("public tableau fixture"))
+        put_oracle(root, 2, ",\"source\":{\"sha256\":\"$digest\"}")?
+        args.push("--source")
+        args.push("$root/demo.twbx")
+        let pinned = invoke(args)
+        assert pinned.code == 0
+        assert at(parsed(pinned.out), ["source", "verified"]).as_bool() == .Some(true)
+    }
+}

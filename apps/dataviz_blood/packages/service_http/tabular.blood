@@ -1,0 +1,188 @@
+namespace dv.service_http
+
+priv const TABULAR: str = "INVALID_TABULAR_REQUEST"
+priv const STORAGE: str = "TABULAR_STORAGE_UNAVAILABLE"
+priv const POSTGRES: str = "POSTGRES_SOURCES_UNCONFIGURED"
+priv const MAX_CSV_BYTES: u64 = 67108864
+priv const MAX_CSV_ROWS: u64 = 1000000
+priv const MAX_CSV_NS: u64 = 300000000000
+priv const MAX_PREPARE_BYTES: u64 = 17039360
+priv const CSV_BUDGET: str = "Direct CSV uploads allow 64 MiB, 1,000,000 rows, 128 columns and 1 MiB per cell. Reduce the file if decoded data or time limits are exceeded."
+
+priv fn tabular_error(problem: dv.service_core.ServiceError, bad: str) -> dv.service_core.ServiceError {
+    match problem.code {
+        "RESOURCE_NOT_FOUND" | "ACCESS_DENIED" => denied(),
+        "IDEMPOTENCY_CONFLICT" => error(409, "TABULAR_CONFLICT"),
+        "RUNTIME_MATERIALIZATION_ERROR" => error(409, "TABULAR_INTEGRITY_ERROR"),
+        "TABULAR_BUDGET_EXCEEDED" | "TABULAR_INPUT_TOO_LARGE" => error(413, "TABULAR_INPUT_TOO_LARGE"),
+        "SOURCE_READ_ERROR" | "POSTGRES_SOURCE_READ_FAILED" => error(502, "POSTGRES_SOURCE_READ_FAILED"),
+        "PREPARATION_UNAVAILABLE" => unavailable("PREPARATION_UNAVAILABLE"),
+        _ => bad_input(problem, bad),
+    }
+}
+
+priv fn csv_error(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "INVALID_MODEL_CSV" => explained(400, "INVALID_MODEL_CSV", problem.message),
+        "TABULAR_BUDGET_EXCEEDED" => explained(413, "TABULAR_INPUT_TOO_LARGE", CSV_BUDGET),
+        _ => tabular_error(problem, "INVALID_TABULAR_CSV"),
+    }
+}
+
+priv fn named_profile(source: std.json.Value, profiles: Vec<std.json.Value>) -> std.json.Value {
+    for profile in profiles {
+        if member(profile, "source_id") == member(source, "id") {
+            let named = with_member(source, "name", member(profile, "name"))
+            named = with_member(named, "refresh_modes", texts(["postgres_on_demand"]))
+            return with_member(named, "profile_id", member(profile, "id"))
+        }
+    }
+    source.clone()
+}
+
+priv fn configured(value: bool) -> std.json.Value { string(if value { "configured" } else { "unconfigured" }) }
+
+pub fn Context.tabular_sources(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.authorize(.Author)?
+    if !TabularStore.wired() { fail unavailable(STORAGE) }
+    let project = context.project()
+    let data = TabularStore.tabular_source_state(context.p.tenant_id, project) catch { problem => fail tabular_error(problem, TABULAR) }
+    context.authorize(.Author)?
+    let profiles: Vec<std.json.Value> = []
+    if PostgresSourceDirectory.wired() { profiles = PostgresSourceDirectory.available(context.p.tenant_id, project, context.p.id)? }
+    let sources = member(data, "sources")
+    if !sources.is_array() { fail error(409, "TABULAR_INTEGRITY_ERROR") }
+    let named: Vec<std.json.Value> = []
+    for source in list_items(sources) {
+        if !source.is_object() { fail error(409, "TABULAR_INTEGRITY_ERROR") }
+        named.push(named_profile(source, profiles))
+    }
+    data = with_member(data, "sources", list_value(named))
+    data = with_member(data, "connectors", connectors()?)
+    data = with_member(data, "remote_import_modes", texts(["csv_reimport", "csv_create"]))
+    data = with_member(data, "postgres_status", configured(PostgresSourceDirectory.wired()))
+    data = with_member(data, "postgres_profiles", list_value(profiles))
+    data = with_member(data, "dataset_refresh_status", configured(TabularRefreshService.wired()))
+    data = with_member(data, "max_import_bytes", std.json.Value.from_u64(MAX_CSV_BYTES))
+    data = with_member(data, "max_import_rows", std.json.Value.from_u64(MAX_CSV_ROWS))
+    let managing = try context.authorize(.ManageConnections)
+    if managing is .Err(problem) { absorbed(problem) }
+    if managing.is_err() { return ok(without_members(data, ["model_tables"]))? }
+    if has(data, "model_tables") { data = with_member(data, "remote_import_modes", texts(["csv_reimport", "csv_create", "csv_bind"])) }
+    if ExternalSourceService.wired() {
+        let migrated = ExternalSourceService.list(context.p, project)?.len()
+        if migrated > 0 { data = with_member(data, "migrated_sources", std.json.Value.from_u64(migrated)) }
+        let warnings = ExternalSourceService.warnings(context.p, project)?.len()
+        if warnings > 0 { data = with_member(data, "migration_warnings", std.json.Value.from_u64(warnings)) }
+    }
+    ok(data)?
+}
+
+pub fn Context.tabular_request(context: Context, key: str, version: i64, sum: str) -> TabularImport {
+    TabularImport {
+        principal: context.p.clone(),
+        project_id: context.project(),
+        idempotency_key: key.clone(),
+        base_version: version,
+        base_checksum: sum.clone(),
+    }
+}
+
+pub fn Context.import_postgres(context: Context) -> std.json.Value needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if !PostgresSourceDirectory.wired() { fail unavailable(POSTGRES) }
+    let key = checked_key(context.headers, TABULAR)?
+    if media_type(context.headers) != "application/json" { fail error(415, "JSON_CONTENT_TYPE_REQUIRED") }
+    let data = read_json(context.headers, 4096, TABULAR) catch {
+        problem => fail if problem.status == 413 { error(413, "TABULAR_INPUT_TOO_LARGE") } else { problem },
+    }
+    let mode = text_of(data, "mode")
+    if !fields(data, ["profile_id", "mode", "base_version", "base_checksum"]) || !is_text(member(data, "profile_id"), 1, 128)
+        || mode != "import" && mode != "refresh" {
+        fail invalid(TABULAR)
+    }
+    let .Some(version) = signed(member(data, "base_version")) else { fail invalid(TABULAR) }
+    if version < 1 || version > 999999999 || !is_checksum(member(data, "base_checksum")) { fail invalid(TABULAR) }
+    let request = context.tabular_request(key, version, text_of(data, "base_checksum"))
+    TabularStore.import_tabular_postgres(request, text_of(data, "profile_id"), mode, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch {
+        problem => fail tabular_error(problem, "POSTGRES_SCHEMA_DRIFT"),
+    }
+}
+
+pub fn Context.prepare_table(context: Context) -> PreparationResult needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if !TabularStore.supports_prepare() { fail unavailable(STORAGE) }
+    if !trimmed(media_type(context.headers)).eq_ignore_ascii_case("application/json") { fail error(415, "JSON_CONTENT_TYPE_REQUIRED") }
+    Slots.acquire(.Preparation)
+    defer Slots.release(.Preparation)
+    let input = read_json(context.headers, MAX_PREPARE_BYTES, TABULAR)?
+    if !input.is_object() { fail invalid(TABULAR) }
+    let key = trimmed(header_value(context.headers, "idempotency-key"))
+    TabularStore.prepare(context.p, context.project(), key, input, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch {
+        problem => fail tabular_error(problem, TABULAR),
+    }
+}
+
+pub fn Context.csv_import(context: Context, mode: str) -> TabularImport fails { dv.service_core.ServiceError } {
+    let key = checked_key(context.headers, TABULAR)?
+    let .Some(version) = bounded(decimal(context.param("base_version") ?? "", 9), 1, 999999999) else { fail invalid(TABULAR) }
+    let sum = context.param("base_checksum") ?? ""
+    if !checksum(sum) { fail invalid(TABULAR) }
+    context.tabular_request(key, version.to_i64(), sum)
+}
+
+pub fn Context.store_csv(context: Context, mode: str, request: TabularImport, body: std.bytes.Bytes) -> std.json.Value needs { Backend } fails { dv.service_core.ServiceError } {
+    let source = context.path_value("source_id") ?? context.param("source_id") ?? ""
+    match mode {
+        "bind" => {
+            if is_blank(source) || std.text.char_count(source) > 500 || has_control(source) { fail invalid(TABULAR) }
+            TabularStore.bind_model_csv(request, source, body, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch { problem => fail csv_error(problem) }
+        }
+        "create" => {
+            let text = context.param("schema") ?? ""
+            if std.text.char_count(text) > 32768 { fail invalid("INVALID_TABULAR_SCHEMA") }
+            let schema = parse_json(std.bytes.of_str(text), "INVALID_TABULAR_CSV")?
+            TabularStore.create_tabular_csv(request, source, body, schema, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch {
+                problem => fail csv_error(problem),
+            }
+        }
+        _ => TabularStore.reimport_tabular_csv(request, source, body, || -> Result<(), dv.service_core.ServiceError> { try context.may_import() }) catch {
+            problem => fail csv_error(problem),
+        },
+    }
+}
+
+pub fn Context.import_csv(context: Context) -> std.json.Value needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let mode = context.path_value("operation") ?? "reimport"
+    if mode != "preview" && mode != "create" && mode != "reimport" && mode != "bind" { fail error(404, "NOT_FOUND") }
+    let request: Option<TabularImport> = .None
+    if mode != "preview" { request = .Some(context.csv_import(mode)?) }
+    if media_type(context.headers) != "text/csv" { fail error(415, "CSV_CONTENT_TYPE_REQUIRED") }
+    if mode == "bind" { context.query_keys(["source_id", "base_version", "base_checksum"], TABULAR)? }
+    if !Slots.try_import(context.p.tenant_id) { fail error(429, "DATA_SOURCES_BUSY") }
+    defer Slots.end_import(context.p.tenant_id)
+    if !Slots.try_acquire(.Preparation) { fail error(429, "DATA_SOURCES_BUSY") }
+    defer Slots.release(.Preparation)
+    let body = read_paced_body(context.headers, MAX_CSV_BYTES, MAX_SILENCE_NS, MAX_CSV_NS) catch {
+        problem => fail if problem.status == 413 { explained(413, "TABULAR_INPUT_TOO_LARGE", CSV_BUDGET) } else { problem },
+    }
+    if request is .Some(held) { return context.store_csv(mode, held, body)? }
+    TabularStore.preview_csv(body) catch { problem => fail csv_error(problem) }
+}
+
+pub fn Context.tabular_import(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.may_import()?
+    let postgres = context.endpoint == Endpoint.Postgres
+    if !TabularStore.wired() { fail unavailable(if postgres { POSTGRES } else { STORAGE }) }
+    if context.endpoint == Endpoint.Prepare {
+        match context.prepare_table()? {
+            .InvalidStep { detail } => return reply(400, detail)?,
+            .Success { value } => {
+                context.may_import()?
+                return reply(if is_false(value, "replayed") { 201 } else { 200 }, value)?
+            }
+        }
+    }
+    let result = if postgres { context.import_postgres()? } else { context.import_csv()? }
+    context.may_import()?
+    let created = context.id("operation") != "preview" && !is_true(result, "replayed")
+    reply(if created { 201 } else { 200 }, result)?
+}

@@ -1,0 +1,131 @@
+namespace dv.dataviz_tools
+
+priv const SOURCE_BYTES: u64 = 134217728
+priv const TABLEAU_XML_BYTES: u64 = 16777216
+priv const SOURCE_XML_NODES: u64 = 2000000
+priv const TABLEAU_PROTOCOL: str = "dataviz.tableau_parser.v1"
+
+priv struct FilterUse {
+    worksheet: str
+    field: str
+    class: str
+}
+
+pub fn calculation_analysis(path: str, xml: str) -> std.json.Value fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text(dv.calculation_extractor.PROTOCOL))
+    request.push("op", text("extract_calculations"))
+    request.push("file_path", text(path))
+    request.push("xml", text(xml))
+    let response = answer(dv.calculation_extractor.run(std.bytes.of_str(request.finish().encode())), "Calculation extractor")?
+    if !accepted(response) { fail message("Calculation extractor rejected: ${text_or(response, "reason", "unknown")}") }
+    if !has(response, "analysis") { fail message("Calculation extractor missing analysis.") }
+    member(response, "analysis")
+}
+
+priv fn workbook_ir(xml: str) -> std.json.Value fails { Failure } {
+    let request = std.json.object()
+    request.push("protocol", text(TABLEAU_PROTOCOL))
+    request.push("op", text("workbook_ir"))
+    request.push("xml", text(xml))
+    request.push("typed", flag(true))
+    let response = answer(dv.tableau_parser.run(std.bytes.of_str(request.finish().encode())), "Tableau parser")?
+    if !accepted(response) { fail message("Tableau parser rejected: ${text_or(response, "reason", "unknown")}") }
+    if !has(response, "result") { fail message("Tableau parser missing result.") }
+    member(response, "result")
+}
+
+priv fn local_children(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for child in d.child_elements(node) {
+        if d.has_local_name(child, name) { out.push(child) }
+    }
+    out
+}
+
+priv fn worksheet_filters(d: dv.tableau_parser.xml.Document, node: u64, worksheet: str, mut filters: Vec<FilterUse>) {
+    for i in node + 1..d.subtree_end(node) {
+        if d.is_element(i) && d.has_local_name(i, "filter") {
+            filters.push(FilterUse {
+                worksheet: worksheet.clone(), field: d.attr_or(i, "column", "").to_owned(), class: d.attr_or(i, "class", "").to_owned(),
+            })
+        }
+    }
+}
+
+priv fn worksheets(xml: str, mut names: Vec<str>, mut filters: Vec<FilterUse>) fails { Failure } {
+    let d = dv.tableau_parser.xml.parse(xml, dv.tableau_parser.xml.Options { max_nodes: SOURCE_XML_NODES }) catch {
+        problem => fail message("Invalid Tableau XML: ${problem.message}")
+    }
+    for i in 0..d.len() {
+        if !d.is_element(i) || !d.has_local_name(i, "worksheets") { continue }
+        for sheet in local_children(d, i, "worksheet") {
+            let name = d.attr_or(sheet, "name", "").to_owned()
+            if name.is_empty() { continue }
+            names.push(name.clone())
+            worksheet_filters(d, sheet, name, mut filters)
+        }
+    }
+}
+
+pub fn names_in(items: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_of(items) {
+        if text_of(item, "name") is .Some(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn count_kinds(fields: std.json.Value) -> std.json.Value {
+    let counts = std.BTreeMap.new<str, u64>()
+    for item in items_of(fields) {
+        if text_of(item, "calc_type") is .Some(kind) { counts.insert(kind.clone(), (counts.get_cloned(kind) ?? 0) + 1) }
+    }
+    let out = std.json.object()
+    for kind in counts.keys_cloned() { out.push(kind, whole(counts.get_cloned(kind) ?? 0)) }
+    out.finish()
+}
+
+pub fn source_inventory(path: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let source = read_twb_xml(path, std.num.min(dv.calculation_extractor.MAX_XML_BYTES, TABLEAU_XML_BYTES), SOURCE_BYTES)?
+    let analysis = calculation_analysis(path, source.xml)?
+    let ir = workbook_ir(source.xml)?
+    let sheets: Vec<str> = []
+    let filters: Vec<FilterUse> = []
+    worksheets(source.xml, mut sheets, mut filters)?
+    let dashboards = names_in(member(ir, "dashboards"))
+    let pages = dashboards.clone()
+    for item in items_of(member(ir, "standalone")) {
+        if item.as_str() is .Some(name) { pages.push(name.clone()) }
+    }
+    let fields = member(analysis, "calculated_fields")
+    let calculations = names_in(fields)
+    calculations.sort()
+    let declared = member(analysis, "parameters")
+    let parameters = names_in(declared)
+    parameters.sort()
+    let uses: Vec<std.json.Value> = []
+    for used in filters {
+        let row = std.json.object()
+        row.push("worksheet", text(used.worksheet))
+        row.push("field", text(used.field))
+        row.push("class", text(used.class))
+        uses.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("sha256", text(source.sha256))
+    out.push("worksheetCount", whole(sheets.len()))
+    out.push("worksheetNames", texts(sheets))
+    out.push("dashboardCount", whole(dashboards.len()))
+    out.push("dashboardNames", texts(dashboards))
+    out.push("expectedPageCount", whole(pages.len()))
+    out.push("expectedPageNames", texts(pages))
+    out.push("calculationCount", whole(items_of(fields).len()))
+    out.push("calculationNames", texts(calculations))
+    out.push("calculationKinds", count_kinds(fields))
+    out.push("parameterCount", whole(items_of(declared).len()))
+    out.push("parameterNames", texts(parameters))
+    out.push("filterOccurrenceCount", whole(filters.len()))
+    out.push("filterOccurrences", list(uses))
+    out.finish()
+}

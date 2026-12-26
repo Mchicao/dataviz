@@ -1,0 +1,186 @@
+namespace dv.service_governance_publication
+
+priv const PROTOCOL: str = "dataviz.service_governance_publication.v1"
+priv const MAX_INPUT_BYTES: u64 = 67108864
+priv const MAX_OUTPUT_BYTES: u64 = 1048576
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub struct DomainError {
+    pub class: str
+    pub message: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn domain(class: str, message: str) -> DomainError { DomainError { class: class.clone(), message: message.clone() } }
+
+priv fn value_error(message: str) -> DomainError { domain("ValueError", message) }
+
+priv fn conflict(message: str) -> DomainError { domain("PublicationConflictError", message) }
+
+priv fn approval_error(message: str) -> DomainError { domain("PublicationApprovalError", message) }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items }
+}
+
+priv fn empty_list() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn string(request: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Some(found) = field(request, key)?.as_str() else { fail rejected("bad_string_field") }
+    found
+}
+
+priv fn boolean(request: std.json.Value, key: str) -> bool fails { Rejected } {
+    let .Some(flag) = field(request, key)?.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn object(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let value = field(request, key)?
+    if !value.is_object() { fail rejected("bad_object_field") }
+    value
+}
+
+priv fn kind_of(request: std.json.Value) -> str fails { Rejected } {
+    let kind = string(request, "kind")?
+    if kind != "publish" && kind != "rollback" { fail rejected("bad_kind") }
+    kind
+}
+
+priv fn sha256_field(value: std.json.Value, name: str) -> str fails { Rejected, DomainError } {
+    let .Some(raw) = value.as_str() else { fail rejected("unsupported_sha256_type") }
+    let stripped = dv.pycompat.strip(raw)
+    if stripped.len() != 64 { fail value_error("$name must be a lowercase SHA-256 hex digest") }
+    for i in 0..stripped.len() {
+        if !std.text.is_ascii_hexdigit(stripped.byte(i)) { fail value_error("$name must be a lowercase SHA-256 hex digest") }
+    }
+    std.text.ascii_lower_str(stripped)
+}
+
+priv fn payload_sha256(request: std.json.Value, key: str, label: str) -> str fails { Rejected, DomainError } {
+    if request.get_view("payload_error") is .Some(flag) && flag is .Bool { value: true } {
+        fail value_error("$label must be finite JSON data")
+    }
+    canonical_sha256(field(request, key)?)
+}
+
+priv fn payload_key(request: std.json.Value, normal: str) -> str {
+    if request.get_view("payload_error").is_some() { "payload_error" } else { normal.clone() }
+}
+
+priv fn validate_identifier(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "value"])?
+    let stripped = dv.pycompat.strip(string(request, "value")?)
+    if stripped.is_empty() { fail value_error("identifier must not be empty") }
+    text(stripped)
+}
+
+priv fn validate_sha256(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "value", "field_name"])?
+    let name = string(request, "field_name")?
+    text(sha256_field(field(request, "value")?, name)?)
+}
+
+priv fn require_project(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "project_id"])?
+    let project = field(request, "project_id")?
+    if project is .Null { fail value_error("publication resource must identify a project") }
+    let .Some(found) = project.as_str() else { fail rejected("bad_project_id") }
+    text(found)
+}
+
+priv fn hash_payload(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "label", payload_key(request, "payload")])?
+    let label = string(request, "label")?
+    if label.is_empty() || label.len() > 64 { fail rejected("bad_label") }
+    text(payload_sha256(request, "payload", label)?)
+}
+
+priv fn hash_schema(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", payload_key(request, "fields")])?
+    if request.get_view("payload_error").is_some() { fail value_error("physical schema must be finite JSON data") }
+    let .List { items } = field(request, "fields")? else { fail value_error("physical schema must be an ordered sequence") }
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        for key in ["name", "physical_type", "nullable", "precision", "scale", "time_unit", "timezone"] {
+            if !entry.is_object() || entry.get_view(key).is_none() { fail value_error("physical schema field is incomplete") }
+        }
+    }
+    text(payload_sha256(request, "fields", "physical schema")?)
+}
+
+priv fn route(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    if !request.is_object() { fail rejected("bad_request_type") }
+    if string(request, "protocol")? != PROTOCOL { fail rejected("bad_protocol") }
+    match string(request, "op")? {
+        "validate_identifier" => validate_identifier(request)?,
+        "validate_sha256" => validate_sha256(request)?,
+        "require_project" => require_project(request)?,
+        "canonical_sha256" => hash_payload(request)?,
+        "schema_sha256" => hash_schema(request)?,
+        "data_evidence" => data_evidence(request)?,
+        "version_diff" => version_diff(request)?,
+        "resolve_snapshot" => resolve_snapshot(request)?,
+        "activation_plan" => activation_plan(request)?,
+        "approval_request" => approval_request(request)?,
+        "approval_validation" => approval_validation(request)?,
+        "replay_fence" => replay_fence(request)?,
+        "rollback_eligibility" => rollback_eligibility(request)?,
+        _ => fail rejected("unsupported_op"),
+    }
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Rejected, DomainError } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = dv.json.Limits { max_depth: 1024, max_nodes: 8000000, max_string: MAX_INPUT_BYTES, max_number_len: MAX_NUMBER_LEN }
+    let request = parse_exact(input, limits) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    route(request)?
+}
+
+priv fn answer(input: [u8]) -> std.json.Value {
+    let result = try { dispatch(input)? } catch {
+        Rejected { reason } => {
+            let out = envelope("rejected")
+            out.push("reason", text(reason))
+            return out.finish()
+        }
+        DomainError { class, message } => {
+            let out = envelope("error")
+            out.push("class", text(class))
+            out.push("message", text(message))
+            return out.finish()
+        }
+    }
+    let out = envelope("ok")
+    out.push("result", result)
+    out.finish()
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { dv.json.finish_response(PROTOCOL, answer(input), MAX_OUTPUT_BYTES) }

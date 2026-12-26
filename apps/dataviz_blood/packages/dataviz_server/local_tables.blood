@@ -1,0 +1,215 @@
+namespace dv.dataviz_server
+
+priv const LOCAL_TENANT: str = "pbix-local"
+priv const LOCAL_VERSION: str = "migration"
+
+priv fn decimal_part(raw: str) -> Option<u8> {
+    let n = unsigned(dv.service_http.trimmed(raw))?
+    if n > 255 { .None } else { .Some(n.to_u8()) }
+}
+
+priv fn physical_field(column: dv.service_migration.DatasetColumn) -> dv.service_query.PhysicalField fails { dv.service_core.ServiceError } {
+    let out = dv.service_query.PhysicalField { name: column.name.clone(), physical_type: .String, nullable: column.nullable }
+    let kind = column.data_type.clone()
+    out.physical_type = match kind {
+        "boolean" => .Boolean,
+        "int64" => .Int64,
+        "float64" => .Float64,
+        "date" => .Date,
+        "string" => .String,
+        "timestamp" | "datetime" | "timestamp[us]" | "timestamp[ns]" | "timestamptz(UTC)" => {
+            out.time_unit = if kind == "timestamp[ns]" { .Some(.Ns) } else { .Some(.Us) }
+            if kind == "timestamptz(UTC)" { out.timezone = .Some("UTC") }
+            .Timestamp
+        }
+        _ if kind.starts_with("decimal(") && kind.ends_with(")") => {
+            let suffix = kind[8..kind.len() - 1].clone()
+            let pieces = suffix.split(",")
+            if pieces.len() < 2 { fail dv.service_core.ServiceError.internal("Invalid decimal field") }
+            out.precision = decimal_part(pieces[0])
+            if pieces.len() == 2 { out.scale = decimal_part(pieces[1]) }
+            .Decimal
+        }
+        _ => fail dv.service_core.ServiceError.internal("Invalid physical field"),
+    }
+    out
+}
+
+priv fn to_parquet(source: dv.service_migration.MaterializedDataset) -> dv.service_query.ParquetDataset fails { dv.service_core.ServiceError } {
+    dv.service_query.ParquetDataset {
+        name: source.name.clone(), parquet_path: source.parquet_path.clone(), schema: [physical_field(column)? for column in source.schema], row_count: source.row_count,
+    }
+}
+
+priv fn copy_local(source: str, destination: str, size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(destination, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move output)
+    let copied: u64 = 0
+    let part = std.bytes.Bytes.new()
+    while copied < size {
+        part.clear()
+        let count = std.sys.Fs.read_at(input, copied, std.num.min(size - copied, 1048576), mut part)?
+        if count == 0 { break }
+        std.sys.Fs.write_all(output, part)?
+        copied += count
+    }
+    copied
+}
+
+pub shareable service LocalTables {
+    fn file(key: str) -> Option<(str, u64)>;
+    fn register(key: str, path: str, bytes: u64);
+    fn prepared(name: str, path: str) -> Option<dv.service_query.PreparedSnapshot>;
+    fn keep(name: str, path: str, snapshot: dv.service_query.PreparedSnapshot);
+}
+
+priv struct TableRegistry {
+    files: std.BTreeMap<str, (str, u64)>
+    prepared: std.BTreeMap<(str, str), dv.service_query.PreparedSnapshot>
+}
+
+pub layer LocalTables.Memory: LocalTables {
+    let state: std.sync.Mutex<TableRegistry> = std.sync.Mutex.new(TableRegistry {
+        files: std.BTreeMap.new<str, (str, u64)>(), prepared: std.BTreeMap.new<(str, str), dv.service_query.PreparedSnapshot>(),
+    })
+    fn file(key: str) -> Option<(str, u64)> { state.with { mut held => held.files.get_cloned(key) } }
+    fn register(key: str, path: str, bytes: u64) { state.with { mut held => let _ = held.files.insert(key.clone(), (path.clone(), bytes)) } }
+    fn prepared(name: str, path: str) -> Option<dv.service_query.PreparedSnapshot> { state.with { mut held => held.prepared.get_cloned((name.clone(), path.clone())) } }
+    fn keep(name: str, path: str, snapshot: dv.service_query.PreparedSnapshot) {
+        state.with { mut held => let _ = held.prepared.insert((name.clone(), path.clone()), snapshot.clone()) }
+    }
+}
+
+priv layer LocalFiles: dv.service_query.ObjectBackend needs { dv.service_query.ObjectBackend, LocalTables, std.sys.Fs } {
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } { LocalTables.file(key).is_some() || dv.service_query.ObjectBackend.exists(key)? }
+    fn delete(key: str) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn list_uploaded(prefix: str) -> std.BTreeMap<str, std.time.Timestamp> fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn put_file_if_absent(key: str, source: str, size: u64) -> bool fails { dv.service_core.ServiceError } {
+        if LocalTables.file(key) is .Some(found) && found.1 == size { return false }
+        fail dv.store_platform.runtime_materialization("Local Parquet identity changed.")
+    }
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        let .Some(file) = LocalTables.file(key) else { return dv.service_query.ObjectBackend.download_to(key, destination, max_bytes)? }
+        if file.1 > max_bytes { fail dv.service_core.ServiceError.bad_request("Object exceeds download budget") }
+        copy_local(file.0, destination, file.1) catch { _ => fail dv.service_core.ServiceError.internal("Local snapshot I/O failed") }
+    }
+    ..
+}
+
+priv struct LocalVersion {
+    identity: std.json.Value
+    digest: str
+}
+
+priv fn local_version(snapshots: std.BTreeMap<str, dv.service_query.PreparedSnapshot>) -> LocalVersion fails { dv.service_core.ServiceError } {
+    let entries: Vec<std.json.Value> = []
+    snapshots.for_each { name, snapshot =>
+        entries.push(dv.service_http.list_value([dv.service_http.string(name), dv.service_http.string(snapshot.manifest_sha256), dv.service_http.string(snapshot.dataset_name)]))
+    }
+    let identity = dv.service_http.list_value(entries)
+    let digest = dv.store_platform.canonical_sha256(identity)?
+    LocalVersion { identity, digest }
+}
+
+priv fn local_binding(bound: LocalVersion, snapshots: std.BTreeMap<str, dv.service_query.PreparedSnapshot>, datasource: str) -> Option<dv.service_query.SnapshotBinding> {
+    let .Some(snapshot) = snapshots.get_view(datasource) else { return .None }
+    .Some(dv.service_query.SnapshotBinding {
+        runtime_revision: LOCAL_VERSION.clone(), checksum: .None, dataset_binding_sha256: .Some(bound.digest.clone()), binding_identity: bound.identity.clone(),
+        snapshot: .Some(dv.service_query.BoundSnapshot { manifest: snapshot.manifest.to_value(), manifest_sha256: snapshot.manifest_sha256.clone(), dataset_name: snapshot.dataset_name.clone() }),
+    })
+}
+
+priv layer LocalReads(semantic: std.json.Value, bound: LocalVersion, snapshots: std.BTreeMap<str, dv.service_query.PreparedSnapshot>): dv.service_query.QueryReads {
+    fn lifecycle_lease(tenant: str) fails { dv.service_core.ServiceError } { if tenant != LOCAL_TENANT { fail dv.service_core.ServiceError.access_denied() } }
+    fn end_lifecycle_lease(tenant: str) {}
+    fn version_state(tenant: str, principal: str, version: str) -> dv.service_query.VersionState {
+        let known = tenant == LOCAL_TENANT && version == LOCAL_VERSION
+        dv.service_query.VersionState { revision: if known { .Some(LOCAL_VERSION.clone()) } else { .None }, readable: false }
+    }
+    fn query_version_row(tenant: str, version: str, known_revision: Option<str>) -> std.sync.Shared<dv.service_query.LoadedVersion> fails { dv.service_core.ServiceError } {
+        if tenant != LOCAL_TENANT || version != LOCAL_VERSION { fail dv.service_core.ServiceError.access_denied() }
+        let row = record_of([("semantic_model", semantic.clone()), ("runtime_revision", dv.service_http.string(LOCAL_VERSION)), ("dataset_binding_sha256", dv.service_http.string(bound.digest))]).finish()
+        std.sync.Shared.new<dv.service_query.LoadedVersion>(dv.service_query.LoadedVersion.new(move row))
+    }
+    fn snapshot_query_metadata(tenant: str, version: str, datasource: str) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
+        if tenant != LOCAL_TENANT || version != LOCAL_VERSION { fail dv.service_core.ServiceError.access_denied() }
+        local_binding(bound, snapshots, datasource)
+    }
+    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError } {
+        if tenant != LOCAL_TENANT || version != LOCAL_VERSION { fail dv.service_core.ServiceError.access_denied() }
+        let found: Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> = []
+        for name in datasources { found.push(.Ok(local_binding(bound, snapshots, name))) }
+        found
+    }
+    fn query_dataset(tenant: str, version: str, datasource: str, max_query_rows: u64) -> std.json.Value fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn get_version(tenant: str, version: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn authorization_grants(tenant: str, principal: str, organization: str, project: str, version: str) -> Vec<str> fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn runtime_revision(tenant: str, version: str) -> Option<str> {
+        if tenant == LOCAL_TENANT && version == LOCAL_VERSION { .Some(LOCAL_VERSION.clone()) } else { .None }
+    }
+}
+
+priv bundle LocalHost = {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys, dv.hyper_bridge.Sys, std.tasks.Tasks, std.Log,
+    LocalTables, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, dv.service_query.QueryEngine
+}
+
+priv fn local_options(runtime: Runtime) -> dv.service_query.SnapshotOptions {
+    let options = runtime.options.clone()
+    options.limits.deadline_ms = 600000
+    options
+}
+
+priv fn local_snapshot(intake: dv.service_query.ParquetIntake, at: u64, options: dv.service_query.SnapshotOptions, name: str, source: dv.service_migration.MaterializedDataset) -> dv.service_query.PreparedSnapshot needs { LocalHost } fails { dv.service_core.ServiceError } {
+    let started = std.sys.Clock.now()
+    let id = dv.service_migration.file_identity(source.parquet_path)?
+    LocalTables.register("tenants/$LOCAL_TENANT/datasets/blobs/sha256/${id.sha256[..2]}/${id.sha256}.parquet", source.parquet_path, id.bytes)
+    let snapshot = intake.prepare(at, options, LOCAL_TENANT, name, to_parquet(source)?)?
+    let seconds = std.u64.saturating_sub(std.sys.Clock.now(), started) / 1000000000
+    std.Log.info("local_table_prepared", [.Uint("rows", source.row_count), .Uint("columns", source.schema.len()), .Uint("seconds", seconds)])
+    LocalTables.keep(name, source.parquet_path, snapshot)
+    snapshot
+}
+
+priv fn local_snapshots(runtime: Runtime, sources: std.BTreeMap<str, dv.service_migration.MaterializedDataset>) -> std.BTreeMap<str, dv.service_query.PreparedSnapshot> needs { LocalHost } fails { dv.service_core.ServiceError } {
+    let out = std.BTreeMap.new<str, dv.service_query.PreparedSnapshot>()
+    let missing: Vec<str> = []
+    sources.for_each { name, source =>
+        if LocalTables.prepared(name, source.parquet_path) is .Some(found) { out.insert(name.clone(), found.clone()) } else { missing.push(name.clone()) }
+    }
+    if missing.is_empty() { return out }
+    let options = local_options(runtime)
+    let intake = dv.service_query.open_intake(options, LOCAL_TENANT, missing.len())?
+    defer dv.service_query.close_intake(move intake)
+    for i in 0..missing.len() {
+        let .Some(source) = sources.get_view(missing[i]) else { continue }
+        out.insert(missing[i].clone(), local_snapshot(intake, i, options, missing[i], source)?)
+    }
+    out
+}
+
+priv fn local_query(runtime: Runtime, semantic: std.json.Value, sources: std.BTreeMap<str, dv.service_migration.MaterializedDataset>, raw: std.json.Value) -> dv.service_query.Dataset needs { LocalHost } fails { dv.service_core.ServiceError } {
+    if !query_model(semantic)?.rls_intents.is_empty() { fail dv.store_platform.semantic_rls_unavailable("Semantic row-level security requires an authenticated principal.") }
+    let spec = dv.service_query.QuerySpec.from_value(raw) catch { _ => fail dv.service_core.ServiceError.internal("Invalid local query") }
+    let snapshots = local_snapshots(runtime, sources)?
+    let bound = local_version(snapshots)?
+    let config = dv.service_query.QueryConfig { storage: .Some(runtime.options.clone()), max_query_rows: 1000000 }
+    provide { LocalReads(semantic, bound, snapshots) } { dv.service_query.execute_query(config, LOCAL_TENANT, LOCAL_VERSION, spec, .None, .None)? }
+}
+
+priv fn local_rows(runtime: Runtime, semantic: std.json.Value, sources: std.BTreeMap<str, dv.service_migration.MaterializedDataset>, raw: std.json.Value) -> std.json.Value needs { LocalHost } fails { dv.service_core.ServiceError } {
+    let data = local_query(runtime, semantic, sources, raw)?
+    let rows = data.to_value()?
+    let .Some(window) = data.window else { return rows }
+    replaced(rows, "window", record_of([("has_more", .Bool(window.has_more)), ("total", if window.total is .Some(n) { std.json.Value.from_u64(n) } else { .Null })]).finish())
+}
+
+priv fn windowed_dataset(rows: std.json.Value, name: str) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+    let data = dv.service_query.decode_dataset(rows, name)?
+    if rows.get_view("window") is .Some(window) {
+        data.window = .Some(dv.service_query.Window { has_more: field(window, "has_more").as_bool() ?? false, total: field(window, "total").as_u64() })
+    }
+    data
+}

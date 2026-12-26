@@ -1,0 +1,449 @@
+namespace dv.dax_parser.calculated_columns
+
+priv const FORMULA_BYTES: u64 = 16384
+priv const TOKENS: u64 = 2048
+priv const DEPTH: u64 = 64
+priv const WIDE_SYMBOLS: [str; 6] = ["<>", "<=", ">=", "==", "&&", "||"]
+
+@derive(Copy, Eq)
+priv enum Operator {
+    Or
+    And
+    Compare { comparison: Comparison }
+    Concatenate
+    Arithmetic { operation: Arithmetic }
+}
+
+@derive(Copy, Eq)
+priv enum Function {
+    If
+    IsBlank
+    Coalesce
+    Divide
+    Absolute
+    Floor
+    Truncate
+    Round
+    Trim
+    Left
+    Right
+    Middle
+    Length
+    Upper
+    Lower
+    Substitute
+    Switch
+    Date
+    MonthEnd
+    MonthShift
+    Year
+    Quarter
+    Month
+    Day
+}
+
+priv enum Action {
+    Literal { value: Scalar }
+    Column { index: u64 }
+    Negate
+    Not
+    Binary { operator: Operator }
+    DateDiff { unit: Unit }
+    Format { pattern: dv.dax_parser.format_pattern.Pattern }
+    Call { function: Function }
+}
+
+priv struct Expr {
+    action: Action
+    args: Vec<Expr>
+    height: u64
+}
+
+priv enum Token {
+    Number { value: Scalar }
+    Text { text: str }
+    Table { text: str }
+    Column { text: str }
+    Name { text: str }
+    Symbol { text: str }
+}
+
+priv struct Catalog {
+    table: str
+    columns: std.BTreeMap<str, u64>
+    today: Option<dv.dax_parser.dates.Moment>
+}
+
+priv struct Formula {
+    expression: Expr
+    references: Vec<u64>
+    cost: u64
+}
+
+priv struct Parser {
+    catalog: Catalog
+    tokens: Vec<Token>
+    at: u64
+    depth: u64
+    references: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Ranked {
+    rank: u64
+    operator: Operator
+}
+
+priv fn new_catalog(table: str, names: Vec<str>, today: Option<dv.dax_parser.dates.Moment>) -> Catalog fails { dv.dax_parser.format_pattern.Unsupported } {
+    let columns = std.BTreeMap.new<str, u64>()
+    for index in 0..names.len() {
+        let key = dv.pycompat.lower(names[index])
+        if names[index].is_empty() || columns.contains(key) { fail refused() }
+        columns.insert(key, index)
+    }
+    Catalog { table: dv.pycompat.lower(table), columns, today }
+}
+
+priv fn delimited(given: Vec<u32>, mut at: u64, end: u32) -> str fails { dv.dax_parser.format_pattern.Unsupported } {
+    let out = ""
+    at += 1
+    loop {
+        if at >= given.len() { fail refused() }
+        let character = given[at]
+        at += 1
+        if character == end {
+            if at >= given.len() || given[at] != end { return out }
+            at += 1
+        }
+        push_scalar(mut out, character)
+    }
+}
+
+priv fn is_word(c: u32) -> bool {
+    if c < 0x80 { return dv.dax_parser.chars.is_ascii_word(c) }
+    let .Some(valid) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(valid)
+}
+
+priv fn word_span(given: Vec<u32>, mut at: u64, points: bool) -> str {
+    let out = ""
+    while at < given.len() && (is_word(given[at]) || (points && given[at] == '.')) {
+        push_scalar(mut out, given[at])
+        at += 1
+    }
+    out
+}
+
+priv fn number_token(text: str) -> Scalar fails { dv.dax_parser.format_pattern.Unsupported } {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if (byte < '0' || byte > '9') && byte != '.' { fail refused() }
+    }
+    if text.contains(".") {
+        let .Some(real) = dv.dax_parser.reals.parsed(text) else { fail refused() }
+        return .Real(real)
+    }
+    let whole: Option<i64> = try std.num.parse_i64(text)
+    exact(whole)?
+}
+
+priv fn symbol_token(given: Vec<u32>, mut at: u64) -> str fails { dv.dax_parser.format_pattern.Unsupported } {
+    for wide in WIDE_SYMBOLS {
+        if at + 1 < given.len() && given[at] == wide.byte(0).to_u32() && given[at + 1] == wide.byte(1).to_u32() {
+            at += 2
+            return wide.clone()
+        }
+    }
+    let known = match given[at] {
+        '+' | '-' | '*' | '/' | '&' | '=' | '<' | '>' | '(' | ')' | ',' => true,
+        _ => false,
+    }
+    if !known { fail refused() }
+    let out = ""
+    push_scalar(mut out, given[at])
+    at += 1
+    out
+}
+
+priv fn next_token(given: Vec<u32>, mut at: u64) -> Token fails { dv.dax_parser.format_pattern.Unsupported } {
+    let current = given[at]
+    if current == '"' { return .Text(delimited(given, mut at, '"')?) }
+    if current == '\'' { return .Table(delimited(given, mut at, '\'')?) }
+    if current == '[' { return .Column(delimited(given, mut at, ']')?) }
+    if (current >= '0' && current <= '9') || current == '.' {
+        return .Number(number_token(word_span(given, mut at, true))?)
+    }
+    if is_word(current) { return .Name(word_span(given, mut at, false)) }
+    .Symbol(symbol_token(given, mut at)?)
+}
+
+priv fn skipped(given: Vec<u32>, mut at: u64) -> bool fails { dv.dax_parser.format_pattern.Unsupported } {
+    let current = given[at]
+    if dv.dax_parser.chars.is_white_space(current) {
+        at += 1
+        return true
+    }
+    if at + 1 >= given.len() { return false }
+    let next = given[at + 1]
+    if (current == '/' && next == '/') || (current == '-' && next == '-') {
+        while at < given.len() && given[at] != '\n' && given[at] != '\r' { at += 1 }
+        return true
+    }
+    if current != '/' || next != '*' { return false }
+    at += 2
+    loop {
+        if at + 1 >= given.len() { fail refused() }
+        if given[at] == '*' && given[at + 1] == '/' { break }
+        at += 1
+    }
+    at += 2
+    true
+}
+
+priv fn tokenize(text: str) -> Vec<Token> fails { dv.dax_parser.format_pattern.Unsupported } {
+    if text.len() > FORMULA_BYTES { fail refused() }
+    let given = dv.dax_parser.format_pattern.scalars(text)
+    let tokens: Vec<Token> = []
+    let at: u64 = 0
+    while at < given.len() {
+        if skipped(given, mut at)? { continue }
+        let token = next_token(given, mut at)?
+        if tokens.len() >= TOKENS { fail refused() }
+        tokens.push(token)
+    }
+    tokens
+}
+
+priv fn comparing(comparison: Comparison) -> Option<Ranked> { .Some(Ranked { rank: 3, operator: .Compare(comparison) }) }
+
+priv fn calculating(rank: u64, operation: Arithmetic) -> Option<Ranked> { .Some(Ranked { rank, operator: .Arithmetic(operation) }) }
+
+priv fn binary_operator(symbol: str) -> Option<Ranked> {
+    match symbol {
+        "||" => .Some(Ranked { rank: 1, operator: .Or }),
+        "&&" => .Some(Ranked { rank: 2, operator: .And }),
+        "=" => comparing(.Equal),
+        "==" => comparing(.Same),
+        "<>" => comparing(.NotEqual),
+        "<" => comparing(.Less),
+        "<=" => comparing(.LessEqual),
+        ">" => comparing(.Greater),
+        ">=" => comparing(.GreaterEqual),
+        "&" => .Some(Ranked { rank: 4, operator: .Concatenate }),
+        "+" => calculating(5, .Add),
+        "-" => calculating(5, .Subtract),
+        "*" => calculating(6, .Multiply),
+        "/" => calculating(6, .Divide),
+        _ => .None,
+    }
+}
+
+priv fn leaf(move action: Action) -> Expr { Expr { action, args: [], height: 1 } }
+
+priv fn literal(move value: Scalar) -> Expr { leaf(.Literal(value)) }
+
+priv fn grown(move action: Action, move args: Vec<Expr>) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    let below: u64 = 0
+    for arg in args { below = std.num.max<u64>(below, arg.height) }
+    if below >= DEPTH { fail refused() }
+    Expr { action, args, height: below + 1 }
+}
+
+priv fn accept(mut p: Parser, symbol: str) -> bool {
+    let found = p.at < p.tokens.len() && p.tokens[p.at] is .Symbol { text } && text == symbol
+    if found { p.at += 1 }
+    found
+}
+
+priv fn expect(mut p: Parser, symbol: str) fails { dv.dax_parser.format_pattern.Unsupported } {
+    if !accept(mut p, symbol) { fail refused() }
+}
+
+priv fn next_operator(p: Parser) -> Option<Ranked> {
+    if p.at >= p.tokens.len() { return .None }
+    let .Symbol { text } = p.tokens[p.at] else { return .None }
+    binary_operator(text)
+}
+
+priv fn expression(mut p: Parser, lowest: u64) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    p.depth += 1
+    if p.depth > DEPTH { fail refused() }
+    let left = operand(mut p)?
+    while next_operator(p) is .Some(found) && found.rank >= lowest {
+        p.at += 1
+        let right = expression(mut p, found.rank + 1)?
+        let args: Vec<Expr> = [left, right]
+        left = grown(.Binary(found.operator), move args)?
+    }
+    p.depth -= 1
+    left
+}
+
+priv fn operand(mut p: Parser) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    if accept(mut p, "-") {
+        let args: Vec<Expr> = [expression(mut p, 7)?]
+        return grown(.Negate, move args)?
+    }
+    if accept(mut p, "(") {
+        let value = expression(mut p, 0)?
+        expect(mut p, ")")?
+        return value
+    }
+    if p.at >= p.tokens.len() { fail refused() }
+    let token = p.tokens[p.at].clone()
+    p.at += 1
+    match token {
+        .Number { value } => literal(value.clone()),
+        .Text { text } => literal(.Text(text.clone())),
+        .Column { text } => column(mut p, text)?,
+        .Table { text } => qualified(mut p, text)?,
+        .Name { text } => {
+            if dv.dax_parser.chars.same_ascii(text, "NOT") {
+                let args: Vec<Expr> = [expression(mut p, 3)?]
+                return grown(.Not, move args)?
+            }
+            if accept(mut p, "(") { return call(mut p, std.text.ascii_upper_str(text))? }
+            qualified(mut p, text)?
+        }
+        .Symbol { .. } => fail refused(),
+    }
+}
+
+priv fn qualified(mut p: Parser, table: str) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    if dv.pycompat.lower(table) != p.catalog.table || p.at >= p.tokens.len() { fail refused() }
+    let .Column { text } = p.tokens[p.at] else { fail refused() }
+    let name = text.clone()
+    p.at += 1
+    column(mut p, name)?
+}
+
+priv fn column(mut p: Parser, name: str) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    let .Some(index) = p.catalog.columns.get_cloned(dv.pycompat.lower(name)) else { fail refused() }
+    if !references_column(p.references, index) { p.references.push(index) }
+    leaf(.Column(index))
+}
+
+priv fn references_column(references: Vec<u64>, wanted: u64) -> bool {
+    for index in references { if index == wanted { return true } }
+    false
+}
+
+priv fn unit_token(mut p: Parser) -> Unit fails { dv.dax_parser.format_pattern.Unsupported } {
+    if p.at >= p.tokens.len() { fail refused() }
+    let .Name { text } = p.tokens[p.at] else { fail refused() }
+    let unit: Unit = match std.text.ascii_upper_str(text) {
+        "SECOND" => .Second,
+        "MINUTE" => .Minute,
+        "HOUR" => .Hour,
+        "DAY" => .Day,
+        "WEEK" => .Week,
+        "MONTH" => .Month,
+        "QUARTER" => .Quarter,
+        "YEAR" => .Year,
+        _ => fail refused(),
+    }
+    p.at += 1
+    unit
+}
+
+priv fn date_diff(mut p: Parser) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    let start = expression(mut p, 0)?
+    expect(mut p, ",")?
+    let end = expression(mut p, 0)?
+    expect(mut p, ",")?
+    let unit = unit_token(mut p)?
+    expect(mut p, ")")?
+    let args: Vec<Expr> = [start, end]
+    grown(.DateDiff(unit), move args)?
+}
+
+priv fn format_call(mut p: Parser) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    let value = expression(mut p, 0)?
+    expect(mut p, ",")?
+    if p.at >= p.tokens.len() { fail refused() }
+    let .Text { text } = p.tokens[p.at] else { fail refused() }
+    let pattern = dv.dax_parser.format_pattern.parse(text)?
+    p.at += 1
+    expect(mut p, ")")?
+    let args: Vec<Expr> = [value]
+    grown(.Format(pattern), move args)?
+}
+
+priv fn arguments(mut p: Parser) -> Vec<Expr> fails { dv.dax_parser.format_pattern.Unsupported } {
+    let args: Vec<Expr> = []
+    if accept(mut p, ")") { return args }
+    loop {
+        args.push(expression(mut p, 0)?)
+        if accept(mut p, ")") { return args }
+        expect(mut p, ",")?
+    }
+}
+
+priv fn constant_call(p: Parser, name: str) -> Option<Scalar> {
+    match name {
+        "BLANK" => .Some(.Blank),
+        "TRUE" => .Some(.Boolean(true)),
+        "FALSE" => .Some(.Boolean(false)),
+        "TODAY" => {
+            let .Some(today) = p.catalog.today else { return .None }
+            .Some(.Date(today))
+        }
+        _ => .None,
+    }
+}
+
+priv fn function_named(name: str, count: u64) -> Option<Function> {
+    match name {
+        "IF" => if count == 2 || count == 3 { .Some(.If) } else { .None },
+        "ISBLANK" => if count == 1 { .Some(.IsBlank) } else { .None },
+        "COALESCE" => if count >= 2 { .Some(.Coalesce) } else { .None },
+        "DIVIDE" => if count == 2 || count == 3 { .Some(.Divide) } else { .None },
+        "ABS" => if count == 1 { .Some(.Absolute) } else { .None },
+        "INT" => if count == 1 { .Some(.Floor) } else { .None },
+        "TRUNC" => if count == 1 { .Some(.Truncate) } else { .None },
+        "ROUND" => if count == 2 { .Some(.Round) } else { .None },
+        "TRIM" => if count == 1 { .Some(.Trim) } else { .None },
+        "LEFT" => if count == 1 || count == 2 { .Some(.Left) } else { .None },
+        "RIGHT" => if count == 1 || count == 2 { .Some(.Right) } else { .None },
+        "MID" => if count == 3 { .Some(.Middle) } else { .None },
+        "LEN" => if count == 1 { .Some(.Length) } else { .None },
+        "UPPER" => if count == 1 { .Some(.Upper) } else { .None },
+        "LOWER" => if count == 1 { .Some(.Lower) } else { .None },
+        "SUBSTITUTE" => if count == 3 { .Some(.Substitute) } else { .None },
+        "SWITCH" => if count >= 3 { .Some(.Switch) } else { .None },
+        "DATE" => if count == 3 { .Some(.Date) } else { .None },
+        "EOMONTH" => if count == 2 { .Some(.MonthEnd) } else { .None },
+        "EDATE" => if count == 2 { .Some(.MonthShift) } else { .None },
+        "YEAR" => if count == 1 { .Some(.Year) } else { .None },
+        "QUARTER" => if count == 1 { .Some(.Quarter) } else { .None },
+        "MONTH" => if count == 1 { .Some(.Month) } else { .None },
+        "DAY" => if count == 1 { .Some(.Day) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn call(mut p: Parser, name: str) -> Expr fails { dv.dax_parser.format_pattern.Unsupported } {
+    if name == "DATEDIFF" { return date_diff(mut p)? }
+    if name == "FORMAT" { return format_call(mut p)? }
+    let args = arguments(mut p)?
+    if args.is_empty() {
+        let .Some(value) = constant_call(p, name) else { fail refused() }
+        return literal(value)
+    }
+    if args.len() == 2 {
+        if name == "AND" { return grown(.Binary(.And), move args)? }
+        if name == "OR" { return grown(.Binary(.Or), move args)? }
+        if name == "CONCATENATE" { return grown(.Binary(.Concatenate), move args)? }
+    }
+    let .Some(function) = function_named(name, args.len()) else { fail refused() }
+    grown(.Call(function), move args)?
+}
+
+priv fn parse_formula(text: str, catalog: Catalog) -> Formula fails { dv.dax_parser.format_pattern.Unsupported } {
+    let tokens = tokenize(text)?
+    let cost = tokens.len()
+    let parser = Parser { catalog: catalog.clone(), tokens, at: 0, depth: 0, references: [] }
+    let parsed = expression(mut parser, 0)?
+    if parser.at != parser.tokens.len() { fail refused() }
+    Formula { expression: parsed, references: parser.references.clone(), cost }
+}

@@ -1,0 +1,252 @@
+namespace dv.service_http
+
+priv const FIELD: str = "{\"kind\":\"field_ref\",\"name\":\"Sales\"}"
+
+priv fn read_value(text: str) -> std.json.Value fails { dv.service_core.ServiceError } { parse_json(std.bytes.of_str(text), "BAD")? }
+
+priv fn clause_query(clause: str, item: str) -> str { "{\"from_datasource\":\"Orders\",\"$clause\":[$item]}" }
+
+priv fn query_reason(text: str) -> str fails { dv.service_core.ServiceError } {
+    match (try check_query(read_value(text)?)) {
+        .Ok(_) => "",
+        .Err(problem) => {
+            assert problem.status == 400
+            assert problem.code == "INVALID_QUERY"
+            problem.message
+        }
+    }
+}
+
+test "invalid queries say what to change" {
+    assert query_reason(clause_query("group_by", FIELD))? == ""
+    assert query_reason(clause_query("filters", "{\"op\":\"eq\",\"expression\":$FIELD,\"values\":[1],\"context\":true}"))? == ""
+    let cases: Vec<(str, str)> = [
+        ("{\"measures\":[]}", "unknown key 'measures'"),
+        ("{}", "from_datasource must be"),
+        (clause_query("select", "{\"name\":\"x\",\"expression\":$FIELD}"), "query.select[0] has an unknown key 'name'; allowed: expression, alias"),
+        (
+            clause_query("select", "{\"expression\":{\"kind\":\"agg\",\"op\":\"sum\",\"children\":[$FIELD]}}"),
+            "query.select[0].expression: aggregation function not allowed",
+        ),
+        (clause_query("filters", "{\"op\":\"like\",\"expression\":$FIELD,\"values\":[\"a\"]}"), "query.filters[0].op must be one of eq"),
+        (clause_query("filters", "{\"op\":\"between\",\"expression\":$FIELD,\"values\":[1]}"), "between needs exactly two values"),
+        (clause_query("filters", "{\"op\":\"eq\",\"expression\":$FIELD,\"values\":[1],\"context\":\"yes\"}"), "query.filters[0].context must be true or false"),
+        (clause_query("sort_by", "{\"expression\":$FIELD,\"direction\":\"down\"}"), "direction must be asc or desc"),
+        ("{\"from_datasource\":\"Orders\",\"omit_blank_rows\":1}", "query.omit_blank_rows must be true or false"),
+        ("{\"from_datasource\":\"Orders\",\"blanks_as_zero\":null}", "query.blanks_as_zero must be true or false"),
+        ("{\"from_datasource\":\"Orders\",\"limit\":\"5\"}", "query.limit must be a whole number"),
+        ("{\"from_datasource\":\"Orders\",\"facts\":[\"Returns\",\"Orders\"]}", "query.facts must list 2 to 8 data source names"),
+    ]
+    for (text, expected) in cases {
+        let message = query_reason(text)?
+        assert message.contains(expected)
+    }
+}
+
+test "snapshot hash matches the python pydantic fixed vector" {
+    let snapshot = read_value("{\"policy_decisions\":[\"ok\"],\"snapshot_id\":\"snap-vec\",\"tenant_id\":\"tenant-a\",\"project_id\":\"proj-1\",\"query_hash\":\"${"a".repeat(64)}\",\"version_ref\":\"v1\",\"created_at\":\"2026-10-08T00:00:00.123456+00:00\",\"expires_at\":\"2026-10-08T00:30:00Z\",\"source_refs\":[\"ds-1\"],\"policy_ref\":\"pol-1\",\"columns\":[\"label\",\"small\",\"tiny\",\"big_f\",\"neg_zero\",\"big_int\"],\"rows\":[{\"label\":\"Café — 日本語 😀\",\"small\":1e-5,\"tiny\":1e-6,\"big_f\":1e16,\"neg_zero\":-0.0,\"big_int\":9007199254740993}],\"evidence\":[{\"content_hash\":\"${"b".repeat(64)}\",\"evidence_id\":\"ev-1\",\"source_ref\":\"ds-1\",\"observed_at\":\"2026-10-08T00:00:00.123456+00:00\"}],\"freshness\":\"fresh\",\"source_checked_at\":\"2026-10-07T23:59:59.500000Z\",\"source_valid_until\":\"2026-10-08T00:30:00Z\",\"lineage_refs\":[\"lin-1\"]}")?
+    assert snapshot_digest(snapshot)? == "3ae34eff8687f2e1d9174f6dfe6b2aeea70d31f4e419abed76c27b6534d2f4b2"
+    assert (try snapshot_digest(with_member(snapshot, "extra", .Null))) is .Err(_)
+    assert (try snapshot_digest(with_member(snapshot, "created_at", string("2026-10-08")))) is .Err(_)
+}
+
+priv fn restamped(text: str) -> str {
+    if parse_rfc3339(text) is .Some(stamp) { stamp_text(stamp) } else { "refused" }
+}
+
+priv fn second_text(seconds: i64, nanos: i64) -> str {
+    if stamp_from_seconds(seconds, nanos) is .Some(stamp) { stamp_text(stamp) } else { "refused" }
+}
+
+test "timestamps follow the RFC 3339 reader" {
+    let cases: Vec<(str, str)> = [
+        ("2026-10-08T00:00:00Z", "2026-10-08T00:00:00Z"),
+        ("2026-10-08t00:00:00.5z", "2026-10-08T00:00:00.500000Z"),
+        ("2026-10-08 23:59:60-03:30", "2026-10-08T23:59:59.1000000-03:30"),
+        ("2026-10-08T00:00:00.1234567891+23:59", "2026-10-08T00:00:00.123456+23:59"),
+        ("2026-10-08T00:00:00-00:00", "2026-10-08T00:00:00Z"),
+        ("2024-02-29T00:00:00Z", "2024-02-29T00:00:00Z"),
+        ("2026-02-29T00:00:00Z", "refused"),
+        ("2026-10-08T24:00:00Z", "refused"),
+        ("2026-10-08T00:00:00", "refused"),
+        ("2026-10-08T00:00:00.Z", "refused"),
+        ("2026-10-08T00:00:00+24:00", "refused"),
+        ("2026-10-08T00:00:00+0100", "refused"),
+        ("2026-10-08T00:00:00Z ", "refused"),
+        ("2026-10-8", "refused"),
+        ("", "refused"),
+    ]
+    for (text, expected) in cases { assert restamped(text) == expected }
+    assert second_text(0, 0) == "1970-01-01T00:00:00Z"
+    assert second_text(-1, 0) == "1969-12-31T23:59:59Z"
+    assert second_text(951782400, 250000000) == "2000-02-29T00:00:00.250000Z"
+    assert second_text(std.i64.MAX, 0) == "refused"
+    assert second_text(std.i64.MIN, 0) == "refused"
+}
+
+test "a motion draft binds numeric cells to their evidence" {
+    provide { std.sys.Random.Live } {
+        let snapshot = read_value("{\"snapshot_id\":\"s1\",\"evidence\":[{\"evidence_id\":\"e1\"}],\"rows\":[{\"label\":\"x\",\"total\":3},{\"total\":4}]}")?
+        let spec = member(motion_draft(snapshot, "digest")?, "spec")
+        let scenes = list_items(member(spec, "scenes"))
+        assert scenes.len() == 2
+        assert text_of(scenes[1], "scene_id") == "scene_1"
+        assert text_of(spec, "motion_id").starts_with("motion_")
+        let labels = read_value("{\"snapshot_id\":\"s1\",\"evidence\":[{\"evidence_id\":\"e1\"}],\"rows\":[{\"label\":\"x\"}]}")?
+        assert (try motion_draft(labels, "digest")) is .Err(_)
+    }
+}
+
+test "upload names choose the source kind and never carry paths" {
+    let accepted: Vec<(str, str)> = [
+        ("Ventas 2026.twbx", "tableau"), ("a.TWB", "tableau"), ("report.pbix", "power_bi"), ("template.pbit", "power_bi"),
+        ("project.zip", "power_bi"),
+    ]
+    for (name, kind) in accepted { assert upload_format(name)?.kind == kind }
+    let refused: Vec<(str, u16)> = [
+        ("", 400), (" a.twb", 400), ("../a.twb", 400), ("a\\b.twb", 400), ("a\n.twb", 400), ("a.exe", 415), (".twb", 415), ("twbx", 415),
+    ]
+    for (name, status) in refused { assert (try upload_format(name)) is .Err(problem) && problem.status == status }
+}
+
+test "upload content must match the extension" {
+    assert content_matches(upload_format("a.twb")?, b"\xEF\xBB\xBF\r\n<?xml version='1.0'?>")
+    assert content_matches(upload_format("a.pbix")?, b"PK\x03\x04rest")
+    assert !content_matches(upload_format("a.twb")?, b"PK\x03\x04rest")
+    assert !content_matches(upload_format("a.twbx")?, b"<workbook/>")
+    assert !content_matches(upload_format("a.zip")?, b"MZ")
+}
+
+priv layer RequestBody.Fixed(text: str): RequestBody {
+    let sent: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault } {
+        if sent.swap(true, .SeqCst) { return 0 }
+        into.push_str(text)
+        text.len()
+    }
+}
+
+priv layer RequestBody.Failing(fault: BodyFault): RequestBody {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault } { fail fault }
+}
+
+test "a stalled body times out and a broken one is refused" {
+    provide { std.sys.Host } {
+        let stalled = provide { RequestBody.Failing(.Timeout) } { try read_bounded_body([], 10) }
+        assert stalled is .Err(problem) && problem.status == 408 && problem.code == "REQUEST_TIMEOUT"
+        let broken = provide { RequestBody.Failing(.Broken) } { try read_bounded_body([], 10) }
+        assert broken is .Err(problem) && problem.status == 413
+    }
+}
+
+priv layer RequestBody.Dripping(pause: u64, count: u64): RequestBody needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let sent: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault } {
+        if sent.load(.SeqCst) == count { return 0 }
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.num.min(left, pause).cast_signed() })
+        if pause > left { fail BodyFault.Timeout }
+        sent.store(sent.load(.SeqCst) + 1, .SeqCst)
+        into.push_str("x")
+        1
+    }
+}
+
+priv fn read_paced_summary() -> str needs { std.sys.Clock, RequestBody } {
+    let outcome = try read_paced_body([], 4, 30, 100)
+    let answer = match outcome {
+        .Ok(body) => "${body.len()}",
+        .Err(problem) => "${problem.status}",
+    }
+    "$answer at ${std.sys.Clock.now()}"
+}
+
+test "a paced body is bounded by silence, total time and size" {
+    assert provide { std.sys.Clock.Test } { provide { RequestBody.Dripping(20, 4) } { read_paced_summary() } } == "4 at 80"
+    assert provide { std.sys.Clock.Test } { provide { RequestBody.Dripping(31, 4) } { read_paced_summary() } } == "408 at 30"
+    assert provide { std.sys.Clock.Test } { provide { RequestBody.Dripping(29, 4) } { read_paced_summary() } } == "408 at 100"
+    assert provide { std.sys.Clock.Test } { provide { RequestBody.Dripping(1, 5) } { read_paced_summary() } } == "413 at 5"
+    provide { std.sys.Clock.Test } {
+        let broken = provide { RequestBody.Failing(.Broken) } { try read_paced_body([], 4, 30, 100) }
+        assert broken is .Err(problem) && problem.status == 400
+    }
+}
+
+layer RuntimeStore.Idle: RuntimeStore {
+    fn ready() -> bool { true }
+    fn consume_api_request(tenant_id: str, principal_id: str, units: u64) { () }
+}
+
+priv fn received_text(text: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Journal } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    let outcome = provide { RequestBody.Fixed(text), RuntimeStore.Idle } { try receive([], 4, file, .None) }
+    let _ = try std.sys.Fs.close(move file)
+    let _ = try std.sys.Fs.remove(path)
+    match outcome {
+        .Ok(found) => "${found.size} ${std.text.from_utf8_lossy(found.start)}",
+        .Err(problem) => "${problem.status}",
+    }
+}
+
+test "receiving stops at the limit" {
+    provide { std.sys.Host, Journal.Silent } {
+        assert received_text("12345", "/tmp/dv-service-http-receive")? == "413"
+        assert received_text("1234", "/tmp/dv-service-http-receive")? == "4 1234"
+    }
+}
+
+test "tool errors become HTTP errors without their message" {
+    let cases: [(str, u16, u16, str); 13] = [
+        ("MCP_AUTH_EXPIRED", 401, 401, "OIDC_TOKEN_INVALID"), ("MCP_ACCESS_DENIED", 403, 403, "ACCESS_DENIED"),
+        ("ACCESS_DENIED", 403, 403, "ACCESS_DENIED"), ("MCP_INVALID_ARGUMENT", 400, 400, INVALID_AUTHORING),
+        ("MCP_REQUEST_REJECTED", 418, 400, INVALID_AUTHORING), ("MCP_RESOURCE_UNAVAILABLE", 404, 404, "RESOURCE_NOT_FOUND"),
+        ("MCP_STATE_CONFLICT", 409, 409, "AUTHORING_CONFLICT"), ("MCP_RATE_LIMITED", 429, 429, "QUOTA_EXCEEDED"),
+        ("MCP_ANALYSIS_UNAVAILABLE", 503, 503, "ANALYSIS_UNAVAILABLE"), ("MCP_OUTPUT_BLOCKED", 500, 500, "AUTHORING_TOOL_FAILED"),
+        ("MCP_INTERNAL_ERROR", 500, 500, "AUTHORING_TOOL_FAILED"), ("MCP_INTERNAL_ERROR", 502, 502, "AUTHORING_TOOL_FAILED"),
+        ("MCP_INTERNAL_ERROR", 503, 503, "AUTHORING_TOOL_FAILED"),
+    ]
+    for (code, status, wanted_status, wanted) in cases {
+        let mapped = tool_error(dv.service_core.ServiceError.new("private diagnostic", status, code))
+        assert mapped.status == wanted_status && mapped.code == wanted && mapped.message.is_empty() && !mapped.correlated
+    }
+    assert tool_error(dv.service_core.ServiceError.new("the reason", 400, "MCP_OPERATION_REJECTED")).message == "the reason"
+}
+
+test "a refused credential names only its error code" {
+    for text in ["[]", "{}", "{\"password\":1}"] {
+        assert (try validate_secret(read_value(text)?)) is .Err(problem) && problem.code == SECRET && problem.message.is_empty()
+    }
+}
+
+test "documents with secrets are refused" {
+    let accepted = read_value("{\"document_id\":\"d-1\",\"title\":\"T\",\"text\":\"the password policy\",\"source_url\":\"\"}")?
+    assert document_valid(accepted)
+    let secrets: Vec<str> = [
+        "password = hunter2", "PASSWORD:x", "paſſword:x", "api-key=1", "postgres://u:p@host", "-----BEGIN RSA PRIVATE KEY-----",
+        "token =\u{a0}x",
+    ]
+    for text in secrets { assert !document_valid(with_member(accepted, "text", string(text))) }
+    assert document_valid(with_member(accepted, "text", string("mypassword: x")))
+}
+
+test "one tenant never takes every upload slot" {
+    provide { Slots.Fixed } {
+        assert Slots.try_upload("a") && Slots.try_upload("a")
+        assert !Slots.try_upload("a")
+        assert Slots.try_upload("b") && Slots.try_upload("c")
+        assert !Slots.try_upload("d")
+        Slots.end_upload("a")
+        assert Slots.try_upload("d")
+    }
+}
+
+test "one tenant never takes every CSV import slot" {
+    provide { Slots.Fixed } {
+        assert Slots.try_import("a")
+        assert !Slots.try_import("a")
+        assert Slots.try_import("b")
+        assert !Slots.try_import("c")
+        Slots.end_import("a")
+        assert Slots.try_import("a")
+    }
+}

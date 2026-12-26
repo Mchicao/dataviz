@@ -1,0 +1,181 @@
+namespace dv.service_sources
+
+priv fn json_of(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 32, max_nodes: 100000, max_string: std.u64.MAX, max_number_len: 100 }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "", numbers: .Text, duplicates: .LastWins }
+    dv.json.parse_with(text, limits, policy) catch { _ => fail refused("Invalid JSON.") }
+}
+
+priv fn import_status(outcome: Result<TypedTable, dv.service_core.ServiceError>) -> u16 {
+    match outcome {
+        .Ok(_) => 200,
+        .Err(problem) => problem.status,
+    }
+}
+
+priv fn import_status_of(body: [u8], schema: Vec<PhysicalField>, rows: u64) -> u16 {
+    import_status(try read_csv_batches(body, "test", schema, rows))
+}
+
+test "csv larger than the old limits arrives in bounded batches" {
+    let limits = TabularLimits.standard()
+    assert limits.max_bytes == 67108864
+    assert limits.max_rows == 1000000
+    let line = "${"x".repeat(85)}\n"
+    let input = "label\n${line.repeat(100001)}"
+    let table = read_csv_batches(input, "labels", [PhysicalField.new("label", .String, true)], limits.max_rows)?
+    assert table.row_count == 100001
+    assert table.batches.len() == 13
+    for batch in table.batches { assert batch.rows <= limits.batch_rows }
+}
+
+test "csv keeps precision nulls and blank strings" {
+    let schema = sample_schema()
+    let table = read_csv_batches("id,text,amount\n9007199254740993,\"\",1234567890123456.1234\n2,,\n", "test", schema, 10)?
+    assert table.row_count == 2
+    assert table.batches[0].columns[0] is .Int64 { values: ids } && ids[0] == .Some(9007199254740993) && ids[1] == .Some(2)
+    assert table.batches[0].columns[1] is .String { values: texts } && texts[0] == .Some("") && texts[1].is_none()
+    assert table.batches[0].columns[2] is .Decimal { values: amounts } && amounts[0] is .Some(amount) && amount.text(0) == "12345678901234561234" && amounts[1].is_none()
+    assert import_status_of("", schema, 10) == 400
+    let oversized: Vec<u8> = ['a' for _ in 0..MAX_IMPORT_BYTES + 1]
+    assert import_status_of(oversized, schema, 10) == 413
+    assert import_status_of("id,text,amount\n\"unterminated", schema, 10) == 400
+    assert import_status_of("id,text,amount\n1,a,NaN\n", schema, 10) == 400
+    assert import_status_of("id,text,amount\n1,a,1\n2,b,2\n", schema, 1) == 413
+    assert import_status_of("id,text,amount\n1,a,1\n", schema, 1000001) == 413
+}
+
+test "csv strings survive quoting escapes and unicode" {
+    let body = "a,b\n\"x \"\"y\"\"\\, z\",\"line\nbreak\"\n\u{1}é,\"null\"\n"
+    let table = read_csv_batches(body, "t", [PhysicalField.new("a", .String, true), PhysicalField.new("b", .String, true)], 10)?
+    assert table.batches[0].columns[0] is .String { values: first } && first[0] == .Some("x \"y\"\\, z") && first[1] == .Some("\u{1}é")
+    assert table.batches[0].columns[1] is .String { values: second } && second[0] == .Some("line\nbreak") && second[1] == .Some("null")
+}
+
+test "a preview schema can be validated and imported" {
+    let body = "id,amount,label\n9007199254740993,1234567890123456.1234,\"\"\n"
+    let preview = preview_csv(body)?
+    assert preview.row_count == 1
+    let raw = std.buf.new<std.json.Value>()
+    for field in preview.schema { raw.push(field.to_compact_json()) }
+    let validated = validate_schema(.List { items: raw })?
+    assert read_csv_batches(body, "new", validated, 10)?.row_count == 1
+    assert canonical_json_bytes(preview.to_json_value())?.into_str()?.starts_with("{\"row_count\":1,")
+    for bad in ["a,a\n1,2\n", "A,a\n1,2\n", ",b\n1,2\n", "a\n1,2\n"] { assert (try preview_csv(bad)) is .Err(_) }
+    let broken: Vec<u8> = [0xff, '\n', '1', '\n']
+    assert (try preview_csv(broken)) is .Err(_)
+}
+
+test "blank lines are null rows and strict columns refuse them" {
+    let labels: Vec<PhysicalField> = [PhysicalField.new("label", .String, true)]
+    let body = "label\r\nx\r\n\r\ny\r\n"
+    let table = read_csv_batches(body, "labels", labels, 10)?
+    assert table.row_count == 3
+    assert preview_csv(body)?.row_count == 3
+    assert table.batches[0].columns[0] is .String { values } && values[0] == .Some("x") && values[1].is_none() && values[2] == .Some("y")
+    let strict: Vec<PhysicalField> = [PhysicalField.decimal("amount", false, 20, 4)]
+    for bad in ["amount\n1\n\n3\n", "amount\n\"\"\n", "wrong\n1\n", "amount\n2.55555\n"] { assert import_status_of(bad, strict, 10) == 400 }
+    let dated: Vec<PhysicalField> = [PhysicalField.new("d", .Date, false), PhysicalField.new("flag", .Boolean, false)]
+    let days = read_csv_batches("d,flag\n2026-11-10,true\n1970-01-01,false\n", "dt", dated, 10)?
+    assert days.batches[0].columns[0] is .Date { values: found } && found[0] == .Some(20767) && found[1] == .Some(0)
+    assert days.batches[0].columns[1] is .Boolean { values: flags } && flags[0] == .Some(true) && flags[1] == .Some(false)
+}
+
+test "tabular limits have closed bounds" {
+    let cases: Vec<(str, TabularLimits)> = []
+    let limits = TabularLimits.standard()
+    limits.max_bytes = 0
+    cases.push(("max_bytes", limits))
+    limits = TabularLimits.standard()
+    limits.max_rows = 1000001
+    cases.push(("max_rows", limits))
+    limits = TabularLimits.standard()
+    limits.max_columns = 129
+    cases.push(("max_columns", limits))
+    limits = TabularLimits.standard()
+    limits.max_cell_bytes = 1048577
+    cases.push(("max_cell_bytes", limits))
+    limits = TabularLimits.standard()
+    limits.deadline_ms = 60001
+    cases.push(("deadline_ms", limits))
+    limits = TabularLimits.standard()
+    limits.batch_rows = 0
+    cases.push(("batch_rows", limits))
+    for case in cases {
+        let (name, broken) = case
+        let outcome = try preview_csv_with_limits("a\n1\n", broken)
+        assert outcome is .Err(problem) && problem.message == "Tabular ingest $name is out of bounds."
+    }
+    let small = TabularLimits.standard()
+    small.max_columns = 1
+    let wide: Vec<PhysicalField> = [PhysicalField.new("a", .String, true), PhysicalField.new("b", .String, true)]
+    assert import_status(try read_csv_batches_with_limits("a,b\n1,2\n", "t", wide, 5, small)) == 413
+    assert import_status(try read_csv_batches("a\n1\n", "t", [], 5)) == 400
+    assert import_status(try read_csv_batches("a\n1\n", "t", [PhysicalField.new("a", .Float64, true)], 5)) == 400
+}
+
+test "decimal and date readers match the import rules" {
+    assert parse_decimal_to_i128(" +1.50 ", 5, 1)?.text(0) == "15"
+    assert parse_decimal_to_i128("-0.0", 5, 2)?.text(0) == "0"
+    assert parse_decimal_to_i128(".5", 5, 2)?.text(0) == "50"
+    assert parse_decimal_to_i128("5.", 5, 2)?.text(0) == "500"
+    assert parse_decimal_to_i128("-${"9".repeat(38)}", 38, 0)?.text(0) == "-${"9".repeat(38)}"
+    for bad in ["", ".", "1e2", "1.2.3", "1.234", "1000", "٣"] { assert (try parse_decimal_to_i128(bad, 5, 2)) is .Err(_) }
+    assert (try parse_decimal_to_i128("1", 0, 0)) is .Err(_)
+    assert (try parse_decimal_to_i128("1", 2, 3)) is .Err(_)
+    assert parse_iso_date_days("1970-1-2")? == 1
+    for bad in ["0000-01-01", "10000-01-01", "2024-02-30", "2024 -01-01", "2024-01-01 "] { assert (try parse_iso_date_days(bad)) is .Err(_) }
+}
+
+priv fn model() -> ModelTable fails { dv.service_core.ServiceError } {
+    let source = "{\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Id\",\"source_column\":\"sale_id\",\"data_type\":\"integer\",\"nullable\":false},{\"name\":\"amount\",\"description\":\"Net total\",\"data_type\":\"decimal\"},{\"name\":\"Paid\",\"data_type\":\"boolean\"},{\"name\":\"When\",\"data_type\":\"datetime\"},{\"name\":\"Day\",\"data_type\":\"date\"},{\"name\":\"Computed\",\"expression\":{\"kind\":\"literal\"}}]}]}"
+    model_tables(json_of(source)?)[0].clone()
+}
+
+test "model csv maps captions and model names to typed columns" {
+    let data = read_model_csv("paid,NET TOTAL,id,when,day,extra\nTRUE,12.35,9,1970-01-01T00:00:01,1970-01-02,x\n", model()?)?
+    assert data.name == "Sales"
+    assert data.column_names() == ["sale_id", "amount", "Paid", "When", "Day"]
+    let columns = data.batches[0].columns.clone()
+    assert columns[0] is .Int64 { values: ids } && ids[0] == .Some(9)
+    assert columns[1] is .Decimal { values: amounts } && amounts[0] is .Some(amount) && amount.text(0) == "12350000000000"
+    assert columns[2] is .Boolean { values: flags } && flags[0] == .Some(true)
+    assert columns[3] is .Timestamp { values: moments } && moments[0] == .Some(1000000)
+    assert columns[4] is .Date { values: days } && days[0] == .Some(1)
+}
+
+priv fn model_problem(body: str) -> str fails { dv.service_core.ServiceError } {
+    let outcome = try read_model_csv(body, model()?)
+    if outcome is .Err(problem) { problem.message } else { "" }
+}
+
+test "model csv reports missing ambiguous and invalid fields without echoing data" {
+    assert model_problem("sale_id\n2\n")? == "Missing CSV columns: amount, Paid, When, Day."
+    assert model_problem("Id,sale_id\n2,3\n")? == "Ambiguous CSV header for sale_id. Use one distinct header per model column."
+    assert model_problem("sale_id,amount,Paid,When,Day\nprivate,2,true,,\n")? == "CSV row 1, column sale_id: expected integer."
+    assert model_problem("sale_id,amount,Paid,When,Day\n1,2,true,,\n,2,true,,\n")? == "CSV row 2, column sale_id: expected integer."
+    assert model_problem("sale_id,amount,Paid,When,Day\n")? == "Include a header and at least one data row."
+}
+
+test "model tables merge repeated columns and skip managed sources" {
+    let source = "{\"entities\":[{\"name\":\"pgsrc_${"a".repeat(64)}\",\"fields\":[{\"name\":\"x\"}]},{\"name\":\"\"},{\"name\":\"T\",\"fields\":[{\"name\":\"A\",\"source_column\":\"c\",\"data_type\":\"string\",\"caption\":\" \"},{\"name\":\"B\",\"source_column\":\"c\",\"nullable\":false,\"caption\":\"A\",\"description\":\"${"d".repeat(129)}\"}]}]}"
+    let tables = model_tables(json_of(source)?)
+    assert tables.len() == 1
+    assert tables[0].columns.len() == 1
+    assert tables[0].columns[0].aliases == ["A", "B"]
+    assert tables[0].columns[0].nullable == false
+}
+
+test "loose dates and times follow chrono" {
+    assert loose_micros("1970-01-01T00:00:01.5") == .Some(1500000)
+    assert loose_micros("1970-01-01 00:00:01.000002") == .Some(1000002)
+    assert loose_micros("1970-1-2") == .Some(86400000000)
+    assert loose_micros("1970 - 1 - 2 ") == .Some(86400000000)
+    assert loose_micros("1969-12-31T23:59:59") == .Some(-1000000)
+    assert loose_micros("+1970-01-0110:00:00") == .Some(36000000000)
+    for bad in ["1970-01-01T00:00:60", "1970-01-01T00:00:00.0000001", "1970-01-01T24:00:00", "1970-01-01T00:00", "1970-01-01T00:00:00.", "1970-13-01", "x"] {
+        assert loose_micros(bad).is_none()
+    }
+    for good in ["10:20", " 1:2 ", "10:20:60", "10 : 20 : 30.1234567891 "] { assert is_loose_time(good) }
+    for bad in ["24:00", "10", "10:60", "10:20:", "10:20:61", "10:20:30.", "10:20x"] { assert !is_loose_time(bad) }
+}

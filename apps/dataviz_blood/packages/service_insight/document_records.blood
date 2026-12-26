@@ -1,0 +1,131 @@
+namespace dv.service_insight
+
+pub struct CandidateQuery {
+    pub as_of: Instant
+    pub terms: Vec<str>
+    pub identifier: str
+    pub source_ids: Option<Vec<str>>
+    pub kinds: Option<Vec<str>>
+    pub require_all: bool
+}
+
+pub shareable service DocumentRecords {
+    fn write_private(tenant_id: str, project_id: str, document: EnterpriseDocument, expected: Option<str>) fails { dv.service_core.ServiceError };
+    fn candidates(tenant_id: str, project_id: str, principal_id: str, query: CandidateQuery) -> Vec<CandidateRow> fails { dv.service_core.ServiceError };
+    fn replace_source(tenant_id: str, project_id: str, source_id: str, documents: Vec<EnterpriseDocument>) fails { dv.service_core.ServiceError };
+    fn revoke_source(tenant_id: str, project_id: str, source_id: str) fails { dv.service_core.ServiceError };
+    fn get_documents(tenant_id: str, project_id: str, principal_id: str, references: Vec<DocumentRef>) -> Vec<EnterpriseDocument> fails { dv.service_core.ServiceError };
+}
+
+priv struct StoredDocument {
+    document: EnterpriseDocument
+    checksum: str
+    chunks: Vec<DocumentChunk>
+}
+
+priv fn check_snapshot_documents(source_id: str, documents: Vec<EnterpriseDocument>) fails { dv.service_core.ServiceError } {
+    let ids = std.BTreeMap.new<str, bool>()
+    for item in documents {
+        if item.source_id != source_id { fail bad_request("Documento ajeno al origen de sincronización") }
+        if ids.contains(item.id) { fail bad_request("IDs duplicados en snapshot de origen") }
+        ids.insert(item.id.clone(), true)
+    }
+}
+
+priv fn search_text_of(document: EnterpriseDocument) -> str { dv.pycompat.casefold("${document.title}\n${document.text}") }
+
+priv fn built_documents(source_id: str, documents: Vec<EnterpriseDocument>) -> Vec<StoredDocument> fails { dv.service_core.ServiceError } {
+    let ids = std.BTreeMap.new<str, bool>()
+    let out: Vec<StoredDocument> = []
+    for item in documents {
+        if item.source_id != source_id { fail bad_request("Documento ajeno al origen de sincronización") }
+        if ids.contains(item.id) { fail bad_request("IDs duplicados en snapshot de origen") }
+        ids.insert(item.id.clone(), true)
+        item.validate()?
+        out.push(StoredDocument { document: item.clone(), checksum: item.content_checksum(), chunks: item.chunks()? })
+    }
+    out
+}
+
+priv fn source_prefix(tenant_id: str, project_id: str, source_id: str) -> str { "$tenant_id\0$project_id\0$source_id\0" }
+
+priv fn replace_in_map(mut held: std.BTreeMap<str, StoredDocument>, prefix: str, built: Vec<StoredDocument>) {
+    for key in held.keys_cloned() {
+        if key.starts_with(prefix) { let _ = held.remove(key) }
+    }
+    for entry in built { held.insert("$prefix${entry.document.id}", entry.clone()) }
+}
+
+priv fn is_allowed(filter: Option<Vec<str>>, value: str) -> bool { if filter is .Some(allowed) { allowed.contains(value) } else { true } }
+
+priv fn is_match(chunk: DocumentChunk, query: CandidateQuery) -> bool {
+    if chunk.lexemes.contains(query.identifier) { return true }
+    let hits: u64 = 0
+    for term in query.terms {
+        if chunk.lexemes.contains(term) { hits += 1 }
+    }
+    if query.require_all { hits >= query.terms.len() } else { hits > 0 }
+}
+
+priv fn matching_rows(stored: StoredDocument, query: CandidateQuery, mut out: Vec<CandidateRow>) {
+    for chunk in stored.chunks {
+        if !is_match(chunk, query) { continue }
+        out.push(CandidateRow {
+            source_id: stored.document.source_id.clone(), document_id: stored.document.id.clone(), ordinal: chunk.ordinal, chunk_id: chunk.chunk_id.clone(),
+            start_char: chunk.start_char, title: stored.document.title.clone(), heading: chunk.heading.clone(), body: chunk.body.clone(),
+            document_checksum: stored.checksum.clone(), chunk_checksum: chunk.content_checksum.clone(),
+        })
+    }
+}
+
+priv fn too_many_references() -> dv.service_core.ServiceError { bad_request("Límite de citas excedido") }
+
+pub layer DocumentRecords.Memory: DocumentRecords {
+    let state: std.sync.Mutex<std.BTreeMap<str, StoredDocument>> = std.sync.Mutex.new(std.BTreeMap.new<str, StoredDocument>())
+
+    fn write_private(tenant_id: str, project_id: str, document: EnterpriseDocument, expected: Option<str>) fails { dv.service_core.ServiceError } {
+        let built = built_documents(document.source_id, [document.clone()])?
+        let prefix = source_prefix(tenant_id, project_id, document.source_id)
+        let outcome: Result<(), dv.service_core.ServiceError> = .Ok(())
+        state.with { mut held =>
+            let existing: Vec<EnterpriseDocument> = []
+            for (key, stored) in held.entries_cloned() {
+                if key.starts_with(prefix) && existing.len() < 2 { existing.push(stored.document.clone()) }
+            }
+            outcome = try check_private_write(existing, document, expected)
+            if outcome.is_ok() { replace_in_map(mut held, prefix, built) }
+        }
+        if outcome is .Err(problem) { fail problem }
+    }
+    fn candidates(tenant_id: str, project_id: str, principal_id: str, query: CandidateQuery) -> Vec<CandidateRow> fails { dv.service_core.ServiceError } {
+        let out: Vec<CandidateRow> = []
+        let prefix = "$tenant_id\0$project_id\0"
+        state.with { mut held =>
+            for (key, stored) in held.entries_cloned() {
+                if !key.starts_with(prefix) || !stored.document.readers.contains(principal_id) || stored.document.is_expired(query.as_of) { continue }
+                if !is_allowed(query.source_ids, stored.document.source_id) || !is_allowed(query.kinds, stored.document.kind) { continue }
+                matching_rows(stored, query, mut out)
+            }
+        }
+        while out.len() > MAX_CANDIDATES + 1 { let _ = try out.pop() }
+        out
+    }
+    fn replace_source(tenant_id: str, project_id: str, source_id: str, documents: Vec<EnterpriseDocument>) fails { dv.service_core.ServiceError } {
+        let built = built_documents(source_id, documents)?
+        state.with { mut held => replace_in_map(mut held, source_prefix(tenant_id, project_id, source_id), built) }
+    }
+    fn revoke_source(tenant_id: str, project_id: str, source_id: str) fails { dv.service_core.ServiceError } {
+        state.with { mut held => replace_in_map(mut held, source_prefix(tenant_id, project_id, source_id), []) }
+    }
+    fn get_documents(tenant_id: str, project_id: str, principal_id: str, references: Vec<DocumentRef>) -> Vec<EnterpriseDocument> fails { dv.service_core.ServiceError } {
+        if references.len() > MAX_DOCUMENT_RESULTS { fail too_many_references() }
+        let out: Vec<EnterpriseDocument> = []
+        state.with { mut held =>
+            for reference in references {
+                let key = "${source_prefix(tenant_id, project_id, reference.source_id)}${reference.document_id}"
+                if held.get_cloned(key) is .Some(stored) && stored.document.readers.contains(principal_id) { out.push(stored.document.clone()) }
+            }
+        }
+        out
+    }
+}

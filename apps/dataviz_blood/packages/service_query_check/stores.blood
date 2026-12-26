@@ -1,0 +1,125 @@
+namespace dv.service_query_check
+
+priv fn read_request(link: std.os.Fd) -> (str, u64) needs { std.sys.Net } {
+    let received = std.bytes.Bytes.new()
+    let head = ""
+    loop {
+        let count: Option<u64> = try std.sys.Net.recv_upto(link, mut received, 1048576)
+        if (count ?? 0) == 0 { return (head.clone(), received.len()) }
+        if head.is_empty() {
+            let text = std.text.from_utf8_lossy(received.view_of())
+            let end: Option<u64> = try text.find("\r\n\r\n")
+            if end is .Some(at) { head = text[0..at + 4].clone() }
+        }
+        if !head.is_empty() && received.len() >= head.len() + declared(head) { return (head.clone(), received.len() - head.len()) }
+    }
+}
+
+priv fn declared(head: str) -> u64 {
+    for line in std.text.lower(head).split("\r\n") {
+        if line.starts_with("content-length: ") { return (try std.num.parse_u64(line[16..])).ok() ?? 0 }
+    }
+    0
+}
+
+priv const UPLOAD_BYTES: u64 = 8388608
+priv const EXISTING: str = "existing object"
+priv const STANDARD: str = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+
+priv struct Served {
+    head: str
+    size: u64
+    status: str
+}
+
+priv struct Upload {
+    outcome: Result<bool, dv.service_core.ServiceError>
+    after: str
+    seen: Vec<Served>
+}
+
+priv fn whole(status: str, body: str) -> str { "HTTP/1.1 $status\r\nConnection: close\r\nETag: \"part\"\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+priv fn store_reply(head: str, mut object: str, aborted: str) -> str {
+    if head.starts_with("GET /bucket/key ") { return whole("200 OK", object) }
+    if head.starts_with("POST /bucket/key?uploads") {
+        return whole("200 OK", "<InitiateMultipartUploadResult><UploadId>job</UploadId></InitiateMultipartUploadResult>")
+    }
+    if head.starts_with("PUT /bucket/key?partNumber=1&") { return whole("200 OK", "") }
+    if head.starts_with("DELETE /bucket/key?uploadId=job") { return aborted.clone() }
+    if std.text.lower(head).contains("\r\nif-none-match: *\r\n") { return whole("412 Precondition Failed", "<Error><Code>PreconditionFailed</Code></Error>") }
+    object = "replaced"
+    whole("200 OK", "<CompleteMultipartUploadResult><ETag>new</ETag></CompleteMultipartUploadResult>")
+}
+
+priv fn serve(listener: std.os.Fd, aborted: str) -> Vec<Served> needs { std.sys.Net } {
+    let object = EXISTING.clone()
+    let seen: Vec<Served> = []
+    loop {
+        let accepted: Option<std.os.Fd> = try std.sys.Net.accept(listener)
+        let .Some(link) = move accepted else { return seen }
+        let (head, size) = read_request(link)
+        let stopped = head.is_empty()
+        if !stopped {
+            let reply = store_reply(head, mut object, aborted)
+            let _ = try std.sys.Net.send(link, std.bytes.of_str(reply))
+            seen.push(Served { head, size, status: reply[9..12].clone() })
+        }
+        std.sys.Net.close(move link) ?? ()
+        if stopped { return seen }
+    }
+}
+
+priv fn upload_over_existing(root: str, aborted: str) -> Upload needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, http.Client } fails { dv.service_core.ServiceError } {
+    let path = "$root/upload"
+    std.sys.Fs.write(path, Vec.filled<u8>(UPLOAD_BYTES, 0)) catch { _ => fail dv.service_core.ServiceError.internal("write") }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) catch { _ => fail dv.service_core.ServiceError.internal("listen") }
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { _ => fail dv.service_core.ServiceError.internal("port") }
+    let o = dv.service_query.S3Options.new("bucket", "http://127.0.0.1:$port", "test", "test", "us-east-1", true)?
+    scope {
+        let serving: std.tasks.Task<Vec<Served>, std.tasks.NoError> = fork { serve(listener, aborted) }
+        let (outcome, read) = provide { dv.service_query.ObjectBackend.S3(o) } {
+            let put = try dv.service_query.ObjectBackend.put_file_if_absent("key", path, UPLOAD_BYTES)
+            (put, try dv.service_query.ObjectBackend.get("key"))
+        }
+        let released: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        if move released is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+        let seen = match std.tasks.Task.join<Vec<Served>, std.tasks.NoError>(move serving) {
+            .Ok(found) => found,
+            .Err(_) => [],
+        }
+        let after = match read {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(problem) => shown(problem),
+        }
+        Upload { outcome, after, seen }
+    }
+}
+
+priv fn expect_upload_steps(name: str, upload: Upload) needs { Report } {
+    let seen = upload.seen
+    expect("$name: five requests", seen.len() == 5)
+    if seen.len() == 5 {
+        expect("$name: the upload starts", seen[0].head.starts_with("POST /bucket/key?uploads"))
+        expect("$name: the part is whole", seen[1].head.starts_with("PUT /bucket/key?partNumber=1&") && seen[1].size == UPLOAD_BYTES)
+        expect("$name: completion is conditional", seen[2].head.starts_with("POST /bucket/key?uploadId=job") && std.text.lower(seen[2].head).contains("\r\nif-none-match: *\r\n"))
+        expect_text("$name: the completion never succeeded", seen[2].status, "412")
+        expect("$name: the abort was sent", seen[3].head.starts_with("DELETE /bucket/key?uploadId=job"))
+    }
+    expect_text("$name: the existing object is unchanged", upload.after, EXISTING)
+}
+
+priv fn refused_upload(root: str, name: str, aborted: str) needs { Report, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, http.Client } fails { dv.service_core.ServiceError } {
+    let upload = upload_over_existing(root, aborted)?
+    match upload.outcome {
+        .Ok(stored) => expect("$name: not stored", !stored),
+        .Err(problem) => Report.check("$name: not stored", false, shown(problem)),
+    }
+    expect_upload_steps(name, upload)
+}
+
+pub fn store_checks(root: str) needs { Report, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, http.Client } {
+    guard("competing_upload", try refused_upload(root, "competing upload", STANDARD))
+    guard("sized_abort", try refused_upload(root, "abort answered by a 204 with a length", whole("204 No Content", "")))
+}

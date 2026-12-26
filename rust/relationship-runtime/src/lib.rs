@@ -1,3 +1,5 @@
+mod planner;
+
 use dataviz_query_runtime::scalar::{CanonicalKey, Scalar, parse_tagged_scalar};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -246,7 +248,10 @@ fn execute(raw: &[u8]) -> Result<Vec<u8>, ()> {
         return Err(());
     }
     let start = Instant::now();
-    let request: Request = serde_json::from_slice(raw).map_err(|_| ())?;
+    let request: Request = match serde_json::from_slice(raw) {
+        Ok(request) => request,
+        Err(_) => return planner::execute(raw),
+    };
     let tables = &request.tables.0;
     if request.protocol != 1 || request.op != "materialize_lookups" || tables.is_empty() {
         return Err(());

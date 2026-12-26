@@ -1,0 +1,218 @@
+namespace dv.validate_pbip_output
+
+priv const KEYWORDS: [str; 8] = ["elseif", "then", "end", "case", "when", "fixed", "include", "exclude"]
+priv const FUNCTIONS: [str; 6] = ["iif", "str", "datepart", "datetrunc", "ifnull", "zn"]
+priv const TABLE_CALCULATIONS: [str; 4] = ["lookup", "index", "first", "last"]
+
+priv struct Name {
+    text: str
+    end: u64
+}
+
+priv fn one_of(word: str, options: [str]) -> bool {
+    for option in options { if word == option { return true } }
+    false
+}
+
+priv fn find_byte(text: str, from: u64, c: u8) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != c { at += 1 }
+    at
+}
+
+priv fn literal_end(text: str, from: u64) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    let at = find_byte(text, from + 1, '"')
+    while at < text.len() {
+        if at + 1 == text.len() || text.byte(at + 1) != '"' { return .Some(at + 1) }
+        fallback = .Some(at + 1)
+        at = find_byte(text, at + 2, '"')
+    }
+    fallback
+}
+
+priv fn without_literals(text: str) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    loop {
+        let start = find_byte(text, cursor, '"')
+        let .Some(end) = literal_end(text, start) else { break }
+        out.push(text[cursor..start])
+        out.push("\"\"")
+        cursor = end
+    }
+    out.push(text[cursor..])
+    out
+}
+
+priv fn without_identifiers(text: str) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    let from: u64 = 0
+    loop {
+        let start = find_byte(text, from, '[')
+        if start == text.len() { break }
+        if start + 1 < text.len() && text.byte(start + 1) == ']' {
+            from = start + 1
+            continue
+        }
+        let end = find_byte(text, start + 1, ']')
+        if end == text.len() { break }
+        out.push(text[cursor..start])
+        out.push("[]")
+        cursor = end + 1
+        from = cursor
+    }
+    out.push(text[cursor..])
+    out
+}
+
+priv fn is_called(text: str, from: u64) -> bool {
+    let at = from
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(decoded.c) { return text.byte(at) == '(' }
+        at += decoded.len
+    }
+    false
+}
+
+priv fn is_residual_word(text: str, word: str, start: u64, end: u64) -> bool {
+    if one_of(word, KEYWORDS) { return true }
+    if one_of(word, FUNCTIONS) { return is_called(text, end) }
+    if !one_of(word, TABLE_CALCULATIONS) && !word.starts_with("running_") && !word.starts_with("window_") { return false }
+    (start == 0 || text.byte(start - 1) != '.') && is_called(text, end)
+}
+
+priv fn folded(word: str) -> str { std.text.ascii_lower_str(word).replace("\u{17f}", "s").replace("\u{212a}", "k") }
+
+priv fn contains_residual_syntax(expression: str) -> bool {
+    let text = without_identifiers(without_literals(expression))
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let decoded = std.text.decode_char(text, at)
+        while at < text.len() && regex.is_word_scalar(decoded.c) {
+            at += decoded.len
+            if at < text.len() { decoded = std.text.decode_char(text, at) }
+        }
+        if at == start {
+            at += decoded.len
+        } else if is_residual_word(text, folded(text[start..at].clone()), start, at) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unix_newlines(content: str) -> str { content.replace("\r\n", "\n").replace("\r", "\n") }
+
+priv fn code_of_line(raw: str, mut in_block_comment: bool) -> str {
+    let line = dv.pycompat.strip(raw)
+    if in_block_comment {
+        let end = line.find("*/") catch { std.NotFound { .. } => return "" }
+        line = dv.pycompat.strip(line[end + 2..].clone())
+        in_block_comment = false
+    }
+    if line.starts_with("//") { return "" }
+    let opening: Option<u64> = try line.find("/*")
+    if opening is .Some(start) {
+        in_block_comment = !line[start + 2..].contains("*/")
+        line = dv.pycompat.strip(line[0..start].clone())
+    }
+    let comment: Option<u64> = try line.find("//")
+    if comment is .Some(start) { line = dv.pycompat.strip(line[0..start].clone()) }
+    line
+}
+
+priv fn residual_lines(model: SemanticModel) -> Vec<str> {
+    let out: Vec<str> = []
+    if !model.tables_dir_exists { return out }
+    let files = model.tmdl_files.clone()
+    files.sort_by { a, b => a.filename.cmp(b.filename) }
+    for file in files {
+        if !file.filename.ends_with(".tmdl") || !file.readable { continue }
+        let in_block_comment = false
+        let number: u64 = 0
+        for raw in unix_newlines(file.content).split("\n") {
+            number += 1
+            let code = code_of_line(raw, mut in_block_comment)
+            if !code.is_empty() && contains_residual_syntax(code) { out.push("${file.filename}:$number") }
+        }
+    }
+    out
+}
+
+priv fn table_name(content: str) -> Option<str> {
+    let end = content.find("\n") ?? content.len()
+    let first = dv.pycompat.strip(content[0..end].clone())
+    if !first.starts_with("table ") { return .None }
+    .Some(dv.pycompat.strip(first.replace("table ", "")).trim_matches("'").trim_matches("\"").clone())
+}
+
+priv fn skip_whitespace(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(decoded.c) { break }
+        at += decoded.len
+    }
+    at
+}
+
+priv fn name_at(text: str, from: u64) -> Option<Name> {
+    if from == text.len() { return .None }
+    let quote = text.byte(from)
+    if quote == '\'' || quote == '"' {
+        let end = find_byte(text, from + 1, quote)
+        if end < text.len() && end > from + 1 { return .Some(Name { text: text[from + 1..end].clone(), end: end + 1 }) }
+    }
+    let end = from
+    while end < text.len() && text.byte(end) != '=' {
+        let decoded = std.text.decode_char(text, end)
+        if std.text.is_whitespace(decoded.c) { break }
+        end += decoded.len
+    }
+    if end == from { .None } else { .Some(Name { text: text[from..end].clone(), end }) }
+}
+
+priv fn declaration_at(text: str, from: u64) -> Option<Name> {
+    let word: u64 = if text[from..].starts_with("column") { 6 } else if text[from..].starts_with("measure") { 7 } else { 0 }
+    if word == 0 { return .None }
+    let start = skip_whitespace(text, from + word)
+    if start == from + word { .None } else { name_at(text, start) }
+}
+
+priv fn declared_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: u64 = 0
+    while line < text.len() {
+        let from = line
+        let at = skip_whitespace(text, line)
+        if declaration_at(text, at) is .Some(name) {
+            out.push(name.text.clone())
+            from = name.end
+        } else {
+            from = at
+        }
+        line = find_byte(text, from, '\n') + 1
+    }
+    out
+}
+
+priv fn model_objects(model: SemanticModel) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if !model.tables_dir_exists { return out }
+    for file in model.tmdl_files {
+        if !file.filename.ends_with(".tmdl") || !file.readable { continue }
+        let content = unix_newlines(file.content)
+        let .Some(table) = table_name(content) else { continue }
+        for raw in declared_names(content) {
+            let name = dv.pycompat.strip(raw)
+            if name.is_empty() { continue }
+            let _ = out.insert("$table.$name")
+            let _ = out.insert("$table.${dv.pycompat.lower(name)}")
+        }
+    }
+    out
+}

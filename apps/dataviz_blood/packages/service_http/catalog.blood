@@ -1,0 +1,207 @@
+namespace dv.service_http
+
+priv const BOOKMARK: str = "INVALID_BOOKMARK_REQUEST"
+priv const JOB: str = "INVALID_JOB_REQUEST"
+priv const DATA_ROLE: str = "INVALID_DATA_ROLE_REQUEST"
+
+priv fn names_uploader(tenant: str, project: str, principal: str, key: str) -> bool fails { dv.service_core.ServiceError } {
+    for i in 0..key.len() {
+        if key.byte(i) < 32 || key.byte(i) == '\\' { fail invalid(JOB) }
+    }
+    let parts = key.split("/")
+    if parts.any({ part => part.is_empty() || part == "." || part == ".." }) || parts.len() < 4 || parts.len() > 5
+        || parts[0] != tenant || parts[1] != "uploads" || parts[2] != project {
+        fail invalid(JOB)
+    }
+    if parts.len() == 4 { return false }
+    if parts[3] != sha256_hex(std.bytes.of_str(principal)) { fail invalid(JOB) }
+    true
+}
+
+priv fn optional_stamp(value: Option<std.time.Timestamp>) -> std.json.Value {
+    if value is .Some(stamp) { string(dv.service_core.zuluformat(stamp)) } else { .Null }
+}
+
+pub fn Job.to_value(job: Job) -> std.json.Value {
+    let out = Record.new()
+    out.put("id", string(job.id))
+    out.put("tenant_id", string(job.tenant_id))
+    out.put("project_id", string(job.project_id))
+    out.put("version_id", string(job.version_id))
+    out.put("job_type", string(job.job_type))
+    out.put("status", string(job.status.text()))
+    out.put("idempotency_key", string(job.idempotency_key))
+    out.put("created_at", string(dv.service_core.zuluformat(job.created_at)))
+    out.put("started_at", optional_stamp(job.started_at))
+    out.put("completed_at", optional_stamp(job.completed_at))
+    out.put("error_code", optional_text(job.error_code))
+    out.put("error_message", optional_text(job.error_message))
+    out.finish()
+}
+
+priv fn job_type(input: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    if !has(input, "source_kind") || same_text(input, "source_kind", "tableau") { return "TABLEAU_IMPORT" }
+    if same_text(input, "source_kind", "power_bi") { return "POWER_BI_IMPORT" }
+    fail invalid(JOB)
+}
+
+pub fn Context.submit_job(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Run])?
+    let key = checked_key(context.headers, "INVALID_IDEMPOTENCY_KEY")?
+    let input = context.json(JOB)?
+    if !fields(input, ["source_key", "source_name", "source_kind", "display_name"]) || !is_text(member(input, "source_key"), 1, 512)
+        || !is_text(member(input, "source_name"), 1, 255) || !null_or_text(member(input, "display_name"), 0, 200) {
+        fail invalid(JOB)
+    }
+    let source = trimmed(text_of(input, "source_key"))
+    let name = trimmed(text_of(input, "source_name"))
+    if source.is_empty() || name.is_empty() { fail invalid(JOB) }
+    let kind = job_type(input)?
+    if !RuntimeStore.can_run_version_jobs(context.p.tenant_id, context.p.id, context.project(), context.version())? { fail denied() }
+    context.unexpired()?
+    let display = trimmed(text_of(input, "display_name"))
+    let payload = Record.new()
+    payload.put("source_key", string(source))
+    payload.put("source_name", string(name))
+    payload.put("display_name", if display.is_empty() { std.json.Value.Null } else { string(display) })
+    if names_uploader(context.p.tenant_id, context.project(), context.p.id, source)? { payload.put("source_actor_id", string(context.p.id)) }
+    let queued = RuntimeStore.enqueue_job(JobInput {
+        tenant_id: context.p.tenant_id.clone(),
+        job_id: new_id(),
+        project_id: context.project(),
+        version_id: context.version(),
+        job_type: kind,
+        input_payload: payload.finish(),
+        idempotency_key: key,
+    })?
+    if queued.job.tenant_id != context.p.tenant_id || queued.job.project_id != context.project()
+        || queued.job.version_id != context.version() {
+        fail denied()
+    }
+    reply(if queued.created { 201 } else { 200 }, queued_value(queued.job)?)?
+}
+
+priv fn queued_value(job: Job) -> std.json.Value needs { RuntimeStore } fails { dv.service_core.ServiceError } {
+    let out = job.to_value()
+    if job.status != dv.service_core.JobStatus.Pending { return out }
+    let .Some(ahead) = RuntimeStore.jobs_ahead(job.tenant_id, job.id)? else { return out }
+    dv.semantic_authoring.with_member(out, "jobs_ahead", std.json.Value.from_i64(ahead))
+}
+
+pub fn Context.find_job(context: Context, id: str) -> Job needs { Backend } fails { dv.service_core.ServiceError } {
+    let job = RuntimeStore.get_job(context.p.tenant_id, id) catch { problem => fail hide_missing(problem) }
+    if job.tenant_id != context.p.tenant_id || job.id != id { fail denied() }
+    job
+}
+
+pub fn Context.job(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let cancels = context.endpoint == Endpoint.CancelJob
+    if cancels { context.scope([.Run])? } else { context.scope([.Read, .Run])? }
+    let id = context.id("job_id")
+    let job = context.find_job(id)?
+    if !cancels {
+        if !RuntimeStore.can_read_version(context.p.tenant_id, context.p.id, job.version_id)? { fail denied() }
+        return ok(queued_value(job)?)?
+    }
+    if !RuntimeStore.can_run_version_jobs(context.p.tenant_id, context.p.id, job.project_id, job.version_id)? { fail denied() }
+    if job.status == dv.service_core.JobStatus.Cancelled { return ok(queued_value(job)?)? }
+    if !RuntimeStore.cancel_job(context.p.tenant_id, id)? { fail error(409, "JOB_NOT_CANCELABLE") }
+    let updated = context.find_job(id)?
+    if updated.project_id != job.project_id || updated.version_id != job.version_id { fail denied() }
+    ok(queued_value(updated)?)?
+}
+
+pub fn Context.list_bookmarks(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.query_keys(["include_shared", "limit"], BOOKMARK)?
+    let include = match context.param("include_shared") ?? "true" {
+        "true" => true,
+        "false" => false,
+        _ => fail invalid(BOOKMARK),
+    }
+    let .Some(limit) = decimal(context.param("limit") ?? "100", 3) else { fail invalid(BOOKMARK) }
+    ok(single("items", list_value(BookmarkService.list_bookmarks(context.p, context.version(), include, limit)?)))?
+}
+
+priv fn is_visibility(value: std.json.Value) -> bool {
+    value.as_str() is .Some(text) && (text == "private" || text == "shared" || text == "version")
+}
+
+priv fn bookmark_valid(input: std.json.Value, shares: bool) -> bool {
+    let allowed: Vec<str> = if shares { ["visibility", "shared_with"] } else { ["name", "description", "visibility", "shared_with", "state"] }
+    let shared = member(input, "shared_with")
+    let shared_valid = !has(input, "shared_with")
+        || shared.is_array() && shared.len() <= 50 && !list_items(shared).any({ item => !item.is_str() })
+    fields(input, allowed) && input.len() > 0 && (!has(input, "name") || is_text(member(input, "name"), 1, 120))
+        && null_or_text(member(input, "description"), 0, 500) && (!has(input, "state") || member(input, "state").is_object())
+        && (!has(input, "visibility") || is_visibility(member(input, "visibility"))) && shared_valid
+}
+
+pub fn Context.bookmark(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Read, .Write])?
+    if !BookmarkService.wired() { fail denied() }
+    if context.endpoint == Endpoint.Bookmarks && !context.is("POST") { return context.list_bookmarks()? }
+    context.query_keys([], BOOKMARK)?
+    let version = context.version()
+    let id = context.id("bookmark_id")
+    if context.is("DELETE") {
+        BookmarkService.delete_bookmark(context.p, version, id)?
+        let out = Record.new()
+        out.put("deleted", flag(true))
+        out.put("id", string(id))
+        return ok(out.finish())?
+    }
+    if context.is("GET") || context.is("HEAD") { return ok(BookmarkService.get_bookmark(context.p, version, id)?)? }
+    let input = read_json(context.headers, 32768, BOOKMARK)?
+    if !bookmark_valid(input, context.endpoint == Endpoint.Share) { fail invalid(BOOKMARK) }
+    if context.endpoint != Endpoint.Bookmark { input = with_default(input, "shared_with", list_value([])) }
+    match context.endpoint {
+        .Bookmarks => {
+            if !member(input, "name").is_str() || !member(input, "state").is_object() { fail invalid(BOOKMARK) }
+            input = with_default(input, "visibility", string("private"))
+            input = with_default(input, "description", .Null)
+            reply(201, BookmarkService.create_bookmark(context.p, version, input)?)?
+        }
+        .Share => {
+            if !has(input, "visibility") { fail invalid(BOOKMARK) }
+            ok(BookmarkService.share_bookmark(context.p, version, id, input)?)?
+        }
+        _ => ok(BookmarkService.update_bookmark(context.p, version, id, input)?)?,
+    }
+}
+
+priv fn role_members(input: std.json.Value, key: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+    if !has(input, key) { return [] }
+    let value = member(input, key)
+    if !value.is_array() || value.len() > 1000 { fail invalid(DATA_ROLE) }
+    let out = std.BTreeSet.new<str>()
+    for item in list_items(value) {
+        if !is_text(item, 1, 200) { fail invalid(DATA_ROLE) }
+        out.insert(item.as_str() ?? "")
+    }
+    let sorted: Vec<str> = []
+    out.for_each { name => sorted.push(name.clone()) }
+    sorted
+}
+
+pub fn Context.data_roles(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let write = context.is("POST")
+    context.scope([if write { dv.service_core.Scope.Write } else { dv.service_core.Scope.Read }])?
+    context.query_keys([], DATA_ROLE)?
+    context.authorize(.ManageRls)?
+    if write {
+        let input = read_json(context.headers, 262144, DATA_ROLE)?
+        if !fields(input, ["role", "add", "remove"]) || !is_text(member(input, "role"), 1, 200) { fail invalid(DATA_ROLE) }
+        let add = role_members(input, "add")?
+        let remove = role_members(input, "remove")?
+        if add.is_empty() && remove.is_empty() || add.any({ name => remove.contains(name) }) { fail invalid(DATA_ROLE) }
+        RuntimeStore.change_data_role_members(context.p, context.project(), text_of(input, "role"), add, remove)?
+    }
+    let items: Vec<std.json.Value> = []
+    for entry in RuntimeStore.data_role_members(context.p, context.project())? {
+        let out = Record.new()
+        out.put("role", string(entry.role))
+        out.put("members", texts(entry.members))
+        items.push(out.finish())
+    }
+    ok(single("items", list_value(move items)))?
+}

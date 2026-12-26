@@ -1,0 +1,156 @@
+namespace dv.dataviz_server_check
+
+priv const WORKER_WAIT_NS: u64 = 40000000000
+priv const WAKE_LIMIT_NS: u64 = 10000000000
+priv const ISSUES: str = r#"{"isLast":true,"issues":[{"key":"OPS-7","fields":{"summary":"Turbine outage","description":"The zephyrine relay failed","status":{"name":"Open"},"updated":"2026-01-02T03:04:05Z","project":{"key":"OPS"},"issuelinks":[]}}]}"#
+
+priv layer ServiceDesk(phrase: str, calls: std.sync.Atomic<u64>): dv.service_connectors.HttpTransport {
+    fn send(request: dv.service_connectors.HttpRequest, timeout_seconds: f64) -> dv.service_connectors.HttpResponse fails { dv.service_connectors.TransportError } {
+        let _ = calls.fetch_add(1, .SeqCst)
+        let identity = ""
+        if request.headers.get_cloned("Authorization") is .Some(found) { identity = found }
+        let accepted = request.url == "https://jira.example.com/rest/api/3/search/jql" && identity == "Bearer $phrase" && timeout_seconds > 0.0
+        if !accepted { return dv.service_connectors.HttpResponse { status: 401, payload: .None, headers: std.BTreeMap.new<str, str>() } }
+        dv.service_connectors.HttpResponse { status: 200, payload: .Some(value(ISSUES)), headers: std.BTreeMap.new<str, str>() }
+    }
+}
+
+priv fn run_until(service: dv.dataviz_server.WorkerService, pool: sql.pg.Pool, phrase: str, calls: std.sync.Atomic<u64>, stopping: std.sync.Atomic<bool>) -> Result<(), Failed>
+    needs { dv.dataviz_server.Host, dv.service_query.ObjectBackend } {
+    provide { dv.dataviz_server.ServiceLog.Stderr, dv.dataviz_server.WorkerShutdown.Flag(stopping), ServiceDesk(phrase, calls) } {
+        try { service.run(pool) catch { problem => fail Failed { what: "worker: ${problem.reason}" } } }
+    }
+}
+
+priv fn worker_variables(database_url: str, bench: Bench) -> Vec<(str, str)> {
+    let variables = service_variables(database_url, .Some(bench.clone()))
+    variables.push(("DATAVIZ_WORKER_TENANTS", bench.seed.tenant.clone()))
+    variables.push(("DATAVIZ_WORKER_FALLBACK_SECONDS", "300"))
+    variables
+}
+
+priv fn schedule_a_database(client: Client, bench: Bench, owner: str) -> str needs { Calls } fails { Failed } {
+    let root = "/api/projects/${bench.seed.project}/dataset-refresh-schedules"
+    let saved = keyed(client, root, owner, "worker", "{\"profile_id\":\"$PROFILE\",\"interval_seconds\":300}")?
+    saved.is(200, "save a schedule")?
+    let id = said(saved, "id")
+    change(bench.seed.tenant, "UPDATE tabular_refresh_schedules SET next_due_at=now() - interval '1 second' WHERE id=$$1", [sql.text(id)])?
+    define("INSERT INTO public.${bench.table} VALUES (11, 9.5)")?
+    "$root/$id/runs"
+}
+
+priv fn schedule_a_service(client: Client, seed: Seed, owner: str, phrase: str) needs { Calls } fails { Failed } {
+    let project = "/api/projects/${seed.project}"
+    let secret = "{\"base_url\":\"https://jira.example.com\",\"allowed_principals\":[\"one#owner\"],\"scope\":\"OPS\",\"ttl_seconds\":3600,\"auth_kind\":\"token_ref\",\"token\":\"$phrase\"}"
+    keyed(client, "$project/connector-credentials/jira", owner, "worker", secret)?.is(201, "a credential")?
+    let schedule = "{\"version_id\":\"${seed.version}\",\"source_id\":\"jira\",\"interval_seconds\":3600,\"next_due_at\":\"2026-01-01T00:00:00Z\"}"
+    let saved = keyed(client, "$project/refresh-schedules", owner, "worker", schedule)?
+    require(saved.status == 200 || saved.status == 201, "a refresh schedule: ${saved.status} ${saved.text}")?
+}
+
+priv fn settled(limit_ns: u64, body: || -> Result<bool, Failed>) -> bool needs { std.sys.Clock } fails { Failed } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < limit_ns {
+        if body()? { return true }
+        std.time.sleep(std.time.millis(100))
+    }
+    false
+}
+
+priv fn refresh_state(tenant: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant, |mut tx: dv.store.Tenant| -> Option<str> {
+        tx.scalar<str>("SELECT status || ' ' || coalesce(error_code, '') FROM jobs WHERE tenant_id=$$1 AND job_type='ENTERPRISE_REFRESH' ORDER BY created_at LIMIT 1", [sql.text(tenant)])?
+    })?
+}
+
+priv fn first_run(client: Client, runs: str, owner: str) -> std.json.Value needs { Calls } fails { Failed } {
+    let found = listed(client.get(runs, owner)?, "items")
+    if found.is_empty() { .Null } else { found[0].clone() }
+}
+
+priv fn run_finished(client: Client, runs: str, owner: str) -> bool needs { Calls } fails { Failed } {
+    let status = dv.service_http.text_of(first_run(client, runs, owner)?, "status")
+    !status.is_empty() && status != "running" && status != "pending"
+}
+
+priv fn read_finished(tenant: str) -> bool needs { sql.Db } fails { Failed } {
+    let state = stored(try refresh_state(tenant))? ?? "PENDING"
+    !state.starts_with("PENDING") && !state.starts_with("RUNNING")
+}
+
+priv fn job_failed(client: Client, path: str, owner: str) -> bool needs { Calls } fails { Failed } { said(client.get(path, owner)?, "status") == "FAILED" }
+
+priv fn database_is_refreshed(client: Client, bench: Bench, runs: str, owner: str) needs { Calls } fails { Failed } {
+    let finished = settled(WORKER_WAIT_NS, || { try run_finished(client, runs, owner) })?
+    let run = first_run(client, runs, owner)?
+    require(finished && dv.service_http.text_of(run, "status") == "succeeded", "the scheduled import succeeds: ${run.encode()}")?
+    let profiles = listed(client.get("/api/projects/${bench.seed.project}/tabular-sources", owner)?, "postgres_profiles")
+    let source = dv.service_http.text_of(profiles[0], "source_id")
+    query_rows(total_of(client, dv.service_http.text_of(run, "draft_version_id"), owner, source, "amount")?, "[{\"total\":50.4872}]")?
+    let query = "{\"from_datasource\":\"$source\",\"select\":[{\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"amount\"}]},\"alias\":\"total\"}]}"
+    let version = dv.service_http.text_of(run, "draft_version_id")
+    let evidence = client.post("/api/projects/${bench.seed.project}/analysis", owner, "{\"query\":$query,\"version_id\":\"$version\"}")?
+    evidence.is(200, "analysis of the refreshed source")?
+    require(said(evidence, "freshness") == "fresh", "a refreshed source is fresh: ${evidence.text}")?
+}
+
+priv fn service_is_refreshed(client: Client, seed: Seed, owner: str, calls: std.sync.Atomic<u64>) needs { Calls } fails { Failed } {
+    let finished = settled(WORKER_WAIT_NS, || { try read_finished(seed.tenant) })?
+    let state = stored(try refresh_state(seed.tenant))? ?? "absent"
+    require(finished && state == "COMPLETED ", "the scheduled read succeeds: $state")?
+    require(calls.load(.SeqCst) == 1, "the service is read once")?
+    let search = "/api/projects/${seed.project}/knowledge/search?q=zephyrine"
+    let hits = client.get(search, owner)?
+    require(listed(hits, "items").len() == 1, "its records can be searched: ${hits.text}")?
+    require(listed(client.get(search, token(seed.tenant, "second", FULL))?, "items").is_empty(), "its records stay with the people it names")?
+}
+
+priv fn empty_project(tenant: str) -> Seed needs { Calls } fails { Failed } {
+    let project = unique("server_p_")?
+    let seed = Seed { tenant: tenant.clone(), version: "$project-v1", project, checksum: std.text.repeat("0", 64) }
+    change(tenant, "INSERT INTO projects(tenant_id,id,name) VALUES ($$1,$$2,'Empty')", [sql.text(tenant), sql.text(seed.project)])?
+    change(
+        tenant, "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum) VALUES ($$1,$$2,$$3,1,$$4)",
+        [sql.text(tenant), sql.text(seed.project), sql.text(seed.version), sql.text(seed.checksum)],
+    )?
+    grant_role(seed, "one#owner", "owner")?
+    seed
+}
+
+priv fn new_jobs_wake_it(client: Client, seed: Seed, owner: str) needs { Calls } fails { Failed } {
+    let created = keyed(client, "/api/projects/${seed.project}/versions/${seed.version}/jobs", owner, "wake", job_body(seed, "missing.twbx"))?
+    created.is(201, "a new job")?
+    let path = "/api/jobs/${said(created, "id")}"
+    let woke = settled(WAKE_LIMIT_NS, || { try job_failed(client, path, owner) })?
+    let job = client.get(path, owner)?
+    require(woke && said(job, "error_code") == "RESOURCE_NOT_FOUND", "a new job wakes the worker: ${job.text}")?
+}
+
+priv fn watch_worker(client: Client, bench: Bench, owner: str, runs: str, calls: std.sync.Atomic<u64>) needs { Calls } fails { Failed } {
+    service_is_refreshed(client, bench.seed, owner, calls)?
+    database_is_refreshed(client, bench, runs, owner)?
+    new_jobs_wake_it(client, empty_project(bench.seed.tenant)?, owner)?
+}
+
+priv fn worker_keeps_sources_fresh(client: Client, database_url: str, pool: sql.pg.Pool, bench: Bench)
+    needs { Calls, dv.dataviz_server.Host, dv.service_query.ObjectBackend } fails { Failed } {
+    let owner = token(bench.seed.tenant, "owner", FULL)
+    let phrase = unique("synthetic")?
+    let runs = schedule_a_database(client, bench, owner)?
+    schedule_a_service(client, bench.seed, owner, phrase)?
+    let held = std.sys.EnvMap.from(worker_variables(database_url, bench)) catch { _ => fail Failed { what: "environment" } }
+    provide { std.Log.Null, std.sys.Env.Fixed(held) } {
+        let runtime = dv.dataviz_server.Runtime.from_environment(database_url) catch { problem => fail Failed { what: problem.reason } }
+        let service = dv.dataviz_server.WorkerService.new(move runtime) catch { problem => fail Failed { what: problem.reason } }
+        let calls = std.sync.Atomic.new<u64>(0)
+        let stopping = std.sync.Atomic.new<bool>(false)
+        scope {
+            let working = fork { run_until(service, pool, phrase, calls, stopping) }
+            let seen = try watch_worker(client, bench, owner, runs, calls)
+            stopping.store(true, .SeqCst)
+            let ended = working.join_ok()
+            seen?
+            ended?
+        }
+    }
+}

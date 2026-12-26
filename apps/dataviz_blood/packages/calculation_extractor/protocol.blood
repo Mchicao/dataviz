@@ -1,0 +1,196 @@
+namespace dv.calculation_extractor
+
+pub const PROTOCOL: str = "dataviz.calculation_extractor.v1"
+pub const MAX_XML_BYTES: u64 = 16777216
+pub const MAX_INPUT_BYTES: u64 = 33554432
+pub const MAX_OUTPUT_BYTES: u64 = 16777216
+pub const MAX_JSON_DEPTH: u64 = 64
+pub const MAX_JSON_NODES: u64 = 1500000
+pub const MAX_ITEMS: u64 = 65536
+
+priv fn require_keys(given: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if given.len() != keys.len() { fail refused("bad_request_keys") }
+    for key in keys {
+        if given.get_view(key).is_none() { fail refused("bad_request_keys") }
+    }
+}
+
+priv fn string_field(given: std.json.Value, key: str) -> str fails { Rejected } {
+    if given.get_view(key) is .Some(value) && value.as_str() is .Some(text) {
+        if text.len() > MAX_XML_BYTES { fail refused("string_budget") }
+        return text
+    }
+    fail refused("bad_string_field")
+}
+
+priv fn optional_string(given: std.json.Value, key: str) -> Option<str> fails { Rejected } {
+    let .Some(value) = given.get_view(key) else { fail refused("bad_optional_string") }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { fail refused("bad_optional_string") }
+    if text.len() > MAX_XML_BYTES { fail refused("string_budget") }
+    .Some(text)
+}
+
+priv fn string_items(given: std.json.Value, key: str) -> Vec<str> fails { Rejected } {
+    let .Some(items) = given.get_view(key) else { fail refused("bad_string_list") }
+    if !items.is_array() { fail refused("bad_string_list") }
+    if items.len() > MAX_ITEMS { fail refused("item_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail refused("bad_string_list") }
+        let .Some(text) = item.as_str() else { fail refused("bad_string_list") }
+        if text.len() > MAX_XML_BYTES { fail refused("string_budget") }
+        out.push(move text)
+    }
+    out
+}
+
+priv fn report_items(given: std.json.Value, key: str) -> Vec<std.json.Value> fails { Rejected } {
+    let .Some(items) = given.get_view(key) else { fail refused("bad_report_list") }
+    if !items.is_array() { fail refused("bad_report_list") }
+    if items.len() > MAX_ITEMS { fail refused("item_budget") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn report_calculation(given: std.json.Value) -> Calculation fails { Rejected } {
+    if !given.is_object() { fail refused("bad_calculation_payload") }
+    require_keys(given, ["caption", "formula", "calc_type", "referenced_columns", "complexity_score"])?
+    let .Some(score) = given.get_view("complexity_score") else { fail refused("bad_complexity_score") }
+    let .Some(complexity) = score.as_i64() else { fail refused("bad_complexity_score") }
+    let caption = string_field(given, "caption")?
+    let formula = string_field(given, "formula")?
+    let calc_type = string_field(given, "calc_type")?
+    if !is_known_type(calc_type) { fail refused("bad_calc_type") }
+    let referenced_columns = string_items(given, "referenced_columns")?
+    Calculation { caption, formula, calc_type, referenced_columns, complexity }
+}
+
+priv fn report_parameter(given: std.json.Value) -> Parameter fails { Rejected } {
+    if !given.is_object() { fail refused("bad_parameter_payload") }
+    require_keys(given, ["caption", "datatype", "default_value", "allowable_values"])?
+    let caption = string_field(given, "caption")?
+    let datatype = string_field(given, "datatype")?
+    let default_value = optional_string(given, "default_value")?
+    let allowable_values = string_items(given, "allowable_values")?
+    Parameter { caption, datatype, default_value, allowable_values }
+}
+
+priv fn report_analysis(given: std.json.Value) -> Analysis fails { Rejected } {
+    if !given.is_object() { fail refused("bad_analysis_payload") }
+    require_keys(given, ["file_path", "calculated_fields", "parameters"])?
+    let analysis = empty_analysis(string_field(given, "file_path")?)
+    for item in report_items(given, "calculated_fields")? { analysis.calculations.push(report_calculation(item)?) }
+    for item in report_items(given, "parameters")? { analysis.parameters.push(report_parameter(item)?) }
+    analysis
+}
+
+priv fn text_json(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn optional_json(value: Option<str>) -> std.json.Value {
+    if value is .Some(text) { text_json(text) } else { .Null }
+}
+
+priv fn list_json(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text_json(value)) }
+    .List { items }
+}
+
+priv fn usage_json(usage: Usage) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..usage.keys.len() { out.push(usage.keys[i], list_json(usage.values[i])) }
+    out.finish()
+}
+
+priv fn calculation_json(calculation: Calculation) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_json(calculation.name))
+    out.push("caption", text_json(calculation.caption))
+    out.push("formula", text_json(calculation.formula))
+    out.push("datatype", text_json(calculation.datatype))
+    out.push("calc_type", text_json(calculation.calc_type))
+    out.push("referenced_columns", list_json(calculation.referenced_columns))
+    out.push("is_used", .Bool { value: !calculation.used_by.is_empty() })
+    out.push("complexity_score", .Number { value: std.json.Number { text: "${calculation.complexity}" } })
+    out.push("source_datasource", text_json(calculation.source))
+    out.push("used_by_worksheets", list_json(calculation.used_by))
+    out.push("referenced_parameters", list_json(calculation.referenced_parameters))
+    out.finish()
+}
+
+priv fn parameter_json(parameter: Parameter) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_json(parameter.name))
+    out.push("caption", text_json(parameter.caption))
+    out.push("datatype", text_json(parameter.datatype))
+    out.push("default_value", optional_json(parameter.default_value))
+    out.push("allowable_values", list_json(parameter.allowable_values))
+    out.push("min_value", optional_json(parameter.min_value))
+    out.push("max_value", optional_json(parameter.max_value))
+    out.push("source_datasource", text_json(parameter.source))
+    out.push("used_by_worksheets", list_json(parameter.used_by))
+    out.push("referenced_by", list_json(parameter.referenced_by))
+    out.finish()
+}
+
+priv fn analysis_json(analysis: Analysis) -> std.json.Value {
+    let calculations = std.buf.new<std.json.Value>()
+    for calculation in analysis.calculations { calculations.push(calculation_json(calculation)) }
+    let parameters = std.buf.new<std.json.Value>()
+    for parameter in analysis.parameters { parameters.push(parameter_json(parameter)) }
+    let out = std.json.object()
+    out.push("file_path", text_json(analysis.file_path))
+    out.push("calculated_fields", .List { items: calculations })
+    out.push("parameters", .List { items: parameters })
+    out.push("worksheet_field_usage", usage_json(analysis.fields))
+    out.push("unresolved_worksheet_fields", usage_json(analysis.unresolved))
+    out.push("parameter_filter_usage", usage_json(analysis.filters))
+    out.finish()
+}
+
+priv fn answer(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", text_json(PROTOCOL))
+    out.push("status", text_json(status))
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejected } {
+    if input.len() > MAX_INPUT_BYTES { fail refused("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_XML_BYTES,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail refused(reason) }
+    if !request.is_object() { fail refused("bad_request") }
+    if !(request.get_view("protocol") is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail refused("protocol_mismatch")
+    }
+    let .Some(named) = request.get_view("op") else { fail refused("missing_op") }
+    let .Some(op) = named.as_str() else { fail refused("missing_op") }
+    if op == "extract_calculations" {
+        require_keys(request, ["protocol", "op", "file_path", "xml"])?
+        let file_path = string_field(request, "file_path")?
+        return answer("ok", "analysis", analysis_json(extract_calculations(file_path, string_field(request, "xml")?)?))
+    }
+    if op == "generate_calculation_report" {
+        require_keys(request, ["protocol", "op", "analysis"])?
+        let .Some(given) = request.get_view("analysis") else { fail refused("bad_analysis_payload") }
+        return answer("ok", "report", text_json(report_text(report_analysis(given.to_owned())?)))
+    }
+    fail refused("unsupported_op")
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { execute(input)? } catch {
+        Rejected { reason } => answer("rejected", "reason", text_json(reason))
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

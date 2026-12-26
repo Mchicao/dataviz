@@ -1,0 +1,101 @@
+namespace dv.service_hydration
+
+priv const MAX_PART_BYTES: u64 = 1073741824
+priv const INFLATE_WINDOW: u64 = 32768
+priv const UNEXPECTED_END: str = "failed to fill whole buffer"
+
+pub struct PartBytes {
+    data: Vec<u8>
+    tail: Option<str>
+}
+
+@derive(Copy, Eq)
+pub enum ArchiveProblem {
+    Invalid
+    Unsupported
+    Reading
+    Missing
+}
+
+pub struct ArchiveFault {
+    kind: ArchiveProblem
+    reason: str
+}
+
+priv fn has_directory_end(data: [u8]) -> bool {
+    if data.len < 22 { return false }
+    let at = data.len - 21
+    while at > 0 {
+        at -= 1
+        if data[at] == 'P' && data[at + 1] == 'K' && data[at + 2] == 5 && data[at + 3] == 6 { return true }
+    }
+    false
+}
+
+priv fn archive_fault(problem: zip.Error) -> ArchiveFault {
+    match problem {
+        .Unsupported { .. } => ArchiveFault { kind: .Unsupported, reason: "unsupported feature" }
+        .CrcMismatch => ArchiveFault { kind: .Reading, reason: "Invalid checksum" }
+        .Missing => ArchiveFault { kind: .Missing, reason: "" }
+        .Truncated => ArchiveFault { kind: .Invalid, reason: "unexpected end of data" }
+        .Malformed => ArchiveFault { kind: .Invalid, reason: "malformed structure" }
+        .InvalidName { .. } => ArchiveFault { kind: .Invalid, reason: "invalid entry name" }
+        .DuplicateEntry => ArchiveFault { kind: .Invalid, reason: "duplicate entry name" }
+        .Overlap => ArchiveFault { kind: .Invalid, reason: "overlapping entries" }
+        .SizeMismatch => ArchiveFault { kind: .Invalid, reason: "size mismatch" }
+        _ => ArchiveFault { kind: .Invalid, reason: "declared size is out of range" }
+    }
+}
+
+priv fn open_archive(data: [u8]) -> zip.Archive fails { ArchiveFault } {
+    if !has_directory_end(data) { fail ArchiveFault { kind: .Invalid, reason: "Could not find EOCD" } }
+    zip.Archive.from_bytes_with(data, unlimited_zip()) catch { problem => fail archive_fault(problem) }
+}
+
+pub fn ArchiveFault.shown(fault: ArchiveFault) -> str {
+    match fault.kind {
+        .Invalid => "invalid Zip archive: ${fault.reason}"
+        .Unsupported => "unsupported Zip archive: ${fault.reason}"
+        .Reading => "i/o error: ${fault.reason}"
+        .Missing => "specified file not found in archive"
+    }
+}
+
+pub fn ArchiveFault.debug(fault: ArchiveFault) -> str {
+    let quoted = dv.json.debug_quoted(fault.reason)
+    match fault.kind {
+        .Invalid => "InvalidArchive($quoted)"
+        .Unsupported => "UnsupportedArchive($quoted)"
+        .Reading => "Io(Custom { kind: InvalidData, error: $quoted })"
+        .Missing => "FileNotFound"
+    }
+}
+
+priv fn plain_archive_fault(fault: ArchiveFault) -> SheetFault { sheet_fault("Zip error: ${fault.shown()}") }
+
+priv fn debug_archive_fault(fault: ArchiveFault) -> SheetFault { sheet_fault("Zip error: ${fault.debug()}") }
+
+priv fn read_part(archive: zip.Archive, index: u64) -> PartBytes fails { SheetFault } {
+    let entries = archive.entries()
+    let raw = entries[index].raw_compressed.view_of()
+    let declared = entries[index].uncompressed_size
+    let data: Vec<u8> = []
+    let tail: Option<str> = .None
+    if entries[index].method is .Stored {
+        data = raw.to_vec()
+    } else {
+        let limit = std.num.min(declared, MAX_PART_BYTES) + 1
+        let options = std.compress.deflate.Options { max_out: limit, max_blocks: std.u64.MAX }
+        let step = try std.compress.deflate.inflate_prefix_into(raw, options, INFLATE_WINDOW, mut data)
+        if step.is_err() { tail = .Some("corrupt deflate stream") }
+    }
+    if data.len() > MAX_PART_BYTES { fail sheet_fault("I/O error: workbook part is larger than $MAX_PART_BYTES bytes") }
+    if data.len() > declared {
+        data.truncate(declared)
+        tail = .Some("File is larger than its declared uncompressed size")
+    }
+    if tail.is_none() && std.hash.crc32(data.view_of()) != entries[index].crc32 { tail = .Some("Invalid checksum") }
+    PartBytes { data, tail }
+}
+
+pub fn PartBytes.end_reason(part: PartBytes) -> str { part.tail.clone() ?? UNEXPECTED_END }

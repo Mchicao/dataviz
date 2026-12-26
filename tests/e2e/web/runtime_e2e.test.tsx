@@ -9,19 +9,15 @@ import {
   type RenderPlan,
   type RuntimeResults,
 } from '../../../apps/dataviz_web/src/runtime/types';
-import { renderPlan } from '../../../apps/dataviz_web/src/visuals/base';
+import { renderPlan } from '../../../apps/dataviz_web/src/visuals/base/registry';
 import {
   InteractionEngine,
   INTERACTION_IR_SCHEMA_VERSION,
   type InteractionIR,
 } from '../../../apps/dataviz_web/src/interactions';
-import {
-  MatrixVisual,
-  MapVisualAdvanced,
-  ParameterControl,
-  PageTooltipOverlay,
-  type ParameterSpec,
-} from '../../../apps/dataviz_web/src/visuals/advanced';
+import { MapVisualAdvanced } from '../../../apps/dataviz_web/src/visuals/advanced/MapVisualAdvanced';
+import { MatrixVisual } from '../../../apps/dataviz_web/src/visuals/advanced/MatrixVisual';
+import { PageTooltipOverlay } from '../../../apps/dataviz_web/src/visuals/advanced/PageTooltip';
 
 describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
   const fullVisualPlan: RenderPlan = {
@@ -57,8 +53,19 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
       { name: 'v_ribbon', kind: 'ribbon', data_roles: { category: 'entity:sales.category', value: 'measure:sales', series: 'entity:sales.region' }, page: 'Overview' },
       { name: 'v_bubbles', kind: 'packed_bubbles', data_roles: { category: 'entity:sales.region', value: 'measure:sales' }, page: 'Overview' },
       { name: 'v_gantt', kind: 'gantt', data_roles: { category: 'entity:sales.region', x_axis: 'entity:sales.month', value: 'measure:prices' }, page: 'Overview' },
+      { name: 'v_percent_area', kind: 'percent_stacked_area', data_roles: { category: 'entity:sales.month', value: 'measure:sales', series: 'entity:sales.region' }, page: 'Overview' },
+      { name: 'v_multi_card', kind: 'multi_row_card', data_roles: { value: 'measure:sales', value_1: 'measure:profit' }, page: 'Overview' },
+      { name: 'v_circles', kind: 'circle_view', data_roles: { category: 'entity:sales.category', value: 'measure:sales' }, page: 'Overview' },
+      { name: 'v_density', kind: 'density', data_roles: { x_axis: 'measure:sales', y_axis: 'measure:profit' }, page: 'Overview' },
+      { name: 'v_radar', kind: 'radar', data_roles: { x_axis: 'entity:sales.category', value: 'measure:sales' }, page: 'Overview' },
+      { name: 'v_sankey', kind: 'sankey', data_roles: { row: 'entity:sales.region', column: 'entity:sales.category', value: 'measure:sales' }, page: 'Overview' },
+      { name: 'v_words', kind: 'word_cloud', data_roles: { x_axis: 'entity:sales.category', value: 'measure:sales' }, page: 'Overview' },
+      { name: 'v_sunburst', kind: 'sunburst', data_roles: { row: 'entity:sales.region', row_1: 'entity:sales.category', value: 'measure:sales' }, page: 'Overview' },
+      { name: 'v_polygon', kind: 'polygon', data_roles: { x_axis: 'measure:x', y_axis: 'measure:y', series: 'entity:sales.region', path: 'measure:order' }, page: 'Overview' },
+      { name: 'v_shape', kind: 'shape', shape: { form: 'ellipse', fill: '#336699' }, page: 'Overview' },
       { name: 'v_map', kind: 'map', data_roles: { data: 'entity:stores' }, page: 'Overview' },
       { name: 'v_text', kind: 'text_box', page: 'Overview' },
+      { name: 'v_image', kind: 'image', image: { href: 'https://example.com/', alt: 'Site' }, page: 'Overview' },
       { name: 'v_slicer', kind: 'slicer', data_roles: { filter_target: 'entity:sales.region' }, page: 'Overview' },
       {
         name: 'v_custom',
@@ -123,6 +130,16 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
       v_ribbon: { 'entity:sales.category': ['Tech', 'Tech', 'Furniture', 'Furniture'], 'entity:sales.region': ['North', 'South', 'North', 'South'], 'measure:sales': [800000, 200000, 300000, 250000] },
       v_bubbles: { 'entity:sales.region': ['North', 'South', 'West'], 'measure:sales': [700000, 550000, 300000] },
       v_gantt: { 'entity:sales.region': ['North', 'South'], 'entity:sales.month': ['2025-01-01', '2025-02-01'], 'measure:prices': [30, 45] },
+      v_percent_area: { 'entity:sales.month': ['Jan', 'Feb', 'Mar'], 'entity:sales.region': ['North', 'North', 'North'], 'measure:sales': [800000, 450000, 300000] },
+      v_multi_card: { 'measure:sales': [800000], 'measure:profit': [200000] },
+      v_circles: { 'entity:sales.category': ['Tech', 'Furniture', 'Office'], 'measure:sales': [800000, 450000, 300000] },
+      v_density: { 'measure:sales': [800000, 450000, 300000], 'measure:profit': [200000, 90000, 40000] },
+      v_radar: { 'entity:sales.category': ['Tech', 'Furniture', 'Office'], 'measure:sales': [800000, 450000, 300000] },
+      v_sankey: { 'entity:sales.region': ['North', 'South', 'West'], 'entity:sales.category': ['Tech', 'Furniture', 'Office'], 'measure:sales': [800000, 450000, 300000] },
+      v_words: { 'entity:sales.category': ['Tech', 'Furniture', 'Office'], 'measure:sales': [800000, 450000, 300000] },
+      v_sunburst: { 'entity:sales.region': ['North', 'South', 'West'], 'entity:sales.category': ['Tech', 'Furniture', 'Office'], 'measure:sales': [800000, 450000, 300000] },
+      v_polygon: { 'measure:x': [0, 4, 2], 'measure:y': [0, 0, 3], 'measure:order': [1, 2, 3], 'entity:sales.region': ['North', 'North', 'North'] },
+      v_shape: {},
       v_map: {
         'entity:stores': [
           { city: 'New York', lat: 40.71, lng: -74.00, sales: 500000 },
@@ -153,9 +170,9 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
       expect(html).toContain(`data-visual-kind="${kind}"`);
     });
 
-    expect(html).toContain('dv-unsupported');
-    expect(html).toContain('Tipo de visual no soportado: <code>unsupported_custom_kind</code>');
-    expect(html).toContain('role="alert"');
+    expect(html).toContain('dv-visual-data-unavailable');
+    expect(html).toContain('visual no disponible.');
+    expect(html).toContain('role="note"');
   });
 
   it('2. Enforces strict runtime result isolation per visual', () => {
@@ -203,7 +220,7 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
     const emptyCardResults: RuntimeResults = { schema_version: '2.0.0', visuals: {} };
     const emptyVisualElements = renderPlan(emptyCardPlan, emptyCardResults);
     const emptyVisualHtml = renderToString(emptyVisualElements[0]);
-    expect(emptyVisualHtml).toContain('no data');
+    expect(emptyVisualHtml).toContain('la consulta no devolvió valores');
   });
 
   it('4. Executes interaction engine, filters, parameters, tooltips, and drill navigation', () => {
@@ -238,19 +255,6 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
     engine.drillDown('v_matrix');
     expect(engine.getState().activeDrills.v_matrix.current_level_index).toBe(1);
 
-    const paramSpec: ParameterSpec = {
-      id: 'p_discount',
-      name: 'DiscountRate',
-      type: 'choice',
-      currentValue: 0.15,
-      allowedValues: [0.05, 0.10, 0.15, 0.20],
-    };
-    const paramHtml = renderToString(
-      <ParameterControl parameter={paramSpec} onChange={() => {}} />,
-    );
-    expect(paramHtml).toContain('DiscountRate');
-    expect(paramHtml).toContain('0.15');
-
     const tooltipState = {
       isVisible: true,
       position: { x: 100, y: 150 },
@@ -261,7 +265,7 @@ describe('DataVIZ Web Runtime E2E Path & Service Contract Validation', () => {
     const tooltipHtml = renderToString(
       <PageTooltipOverlay state={tooltipState} />,
     );
-    expect(tooltipHtml).toContain('Page Tooltip: page_detail');
+    expect(tooltipHtml).toContain('Vista previa: page_detail');
     expect(tooltipHtml).toContain('North');
   });
 

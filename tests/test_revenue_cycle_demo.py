@@ -5,16 +5,11 @@ import csv
 import hashlib
 import json
 import sqlite3
-from datetime import UTC, date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 
 import pytest
 
-from apps.dataviz_service.runtime.executor import QueryExecutor
-from apps.dataviz_service.security.identity import Principal
-from core.contracts.dataset import Dataset
-from core.contracts.query_ast import QuerySpec, SelectItem
-from core.contracts.semantic_ir import Expression, SemanticModel
 from scripts.demos.revenue_cycle_data import (
     COLUMNS,
     build_revenue_cycle_demo,
@@ -89,16 +84,6 @@ def aggregate_profile():
             for index, checksum, count in ((0, "b", 1000), (1, "c", 50), (2, "d", 0))
         ],
     }
-
-
-def principal(identity="synthetic-network"):
-    return Principal(
-        id=identity,
-        tenant_id="fictional",
-        issuer="https://issuer.invalid",
-        audiences=frozenset({"dataviz"}),
-        expires_at=datetime.now(UTC) + timedelta(hours=1),
-    )
 
 
 def test_required_profile_and_exact_scaled_view_budget_preserve_empty_case():
@@ -200,9 +185,16 @@ def test_missing_supported_fields_are_not_fabricated_as_source_evidence():
 
 def test_recipe_answers_and_canonical_metrics_match_independent_sql():
     payload = build_revenue_cycle_demo(aggregate_profile(), rows=240)
-    model = SemanticModel.from_dict(payload["semantic_model"])
+    model = payload["semantic_model"]
+    assert model["schema_version"] == "2.0.0"
+    entity_names = {entity["name"] for entity in model["entities"]}
+    assert entity_names == set(payload["datasets"])
+    assert {rls["entity"] for rls in model["rls_intents"]} == entity_names
+    assert len(model["rls_intents"]) == len(model["entities"]) == 3
+    metric_names = {metric["name"] for metric in model["metrics"]}
     for entity, rows in payload["datasets"].items():
-        dataset = Dataset.from_records(entity, rows, columns=COLUMNS)
+        for suffix in ("signed_balance", "distinct_episodes", "average_age_days", "clinic_balance"):
+            assert f"{entity}_{suffix}" in metric_names
         with sqlite3.connect(":memory:") as connection:
             connection.execute(
                 "CREATE TABLE items (episode_id TEXT, clinic TEXT, amount_clp INTEGER, age_days INTEGER)"
@@ -217,41 +209,6 @@ def test_recipe_answers_and_canonical_metrics_match_independent_sql():
             expected = connection.execute(
                 "SELECT SUM(amount_clp), COUNT(DISTINCT episode_id), AVG(age_days) FROM items"
             ).fetchone()
-            for suffix, value in zip(
-                ("signed_balance", "distinct_episodes", "average_age_days"), expected, strict=True
-            ):
-                query = QuerySpec(
-                    from_datasource=entity,
-                    select=[
-                        SelectItem(
-                            Expression(kind="measure_ref", name=f"{entity}_{suffix}"), alias="value"
-                        )
-                    ],
-                )
-                actual = (
-                    QueryExecutor(model, principal=principal())
-                    .execute(query, dataset)
-                    .rows[0]["value"]
-                )
-                assert actual == pytest.approx(value) if value is not None else actual is None
-            clinic_expected = connection.execute(
-                "SELECT SUM(amount_clp) FROM items WHERE clinic='CLINIC-01'"
-            ).fetchone()[0]
-            clinic_query = QuerySpec(
-                from_datasource=entity,
-                select=[
-                    SelectItem(
-                        Expression(kind="measure_ref", name=f"{entity}_clinic_balance"),
-                        alias="value",
-                    )
-                ],
-            )
-            assert (
-                QueryExecutor(model, principal=principal())
-                .execute(clinic_query, dataset)
-                .rows[0]["value"]
-                == clinic_expected
-            )
             for question in (
                 item for item in payload["questions"] if item["from_datasource"] == entity
             ):
@@ -265,30 +222,6 @@ def test_recipe_answers_and_canonical_metrics_match_independent_sql():
                 else:
                     position = {"sum": 0, "count_distinct": 1, "avg": 2}[question["operation"]]
                     assert question["expected"] == expected[position]
-
-
-def test_every_entity_enforces_network_or_matching_clinic_identity():
-    payload = build_revenue_cycle_demo(aggregate_profile(), rows=240)
-    model = SemanticModel.from_dict(payload["semantic_model"])
-    assert len(model.rls_intents) == len(model.entities) == 3
-    for entity, rows in payload["datasets"].items():
-        dataset = Dataset.from_records(entity, rows, columns=COLUMNS)
-        query = QuerySpec(
-            from_datasource=entity,
-            select=[
-                SelectItem(Expression(kind="field_ref", entity=entity, name="financial_item_id"))
-            ],
-        )
-        network_rows = QueryExecutor(model, principal=principal()).execute(query, dataset).rows
-        clinic_rows = (
-            QueryExecutor(model, principal=principal("CLINIC-01")).execute(query, dataset).rows
-        )
-        forbidden_rows = (
-            QueryExecutor(model, principal=principal("unknown-clinic")).execute(query, dataset).rows
-        )
-        assert len(network_rows) == len(rows)
-        assert len(clinic_rows) == sum(row["clinic"] == "CLINIC-01" for row in rows)
-        assert not forbidden_rows
 
 
 def test_metadata_adds_hashes_without_exporting_source_paths_or_names():

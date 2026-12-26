@@ -1,0 +1,141 @@
+namespace dv.fidelity_oracle
+
+priv fn hex_digit(value: u32) -> u32 { if value < 10 { value + 48 } else { value + 87 } }
+
+priv fn py_repr(text: str, escapes: std.BTreeMap<str, str>) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    let pos: u64 = 0
+    while pos < text.len() {
+        let found = std.text.decode_char(text, pos)
+        let c = text[pos..pos + found.len].clone()
+        pos += found.len
+        if c == "\\" {
+            out.push("\\\\")
+        } else if c == "\n" {
+            out.push("\\n")
+        } else if c == "\r" {
+            out.push("\\r")
+        } else if c == "\t" {
+            out.push("\\t")
+        } else if c == quote {
+            out.push("\\$c")
+        } else if escapes.get_cloned(c) is .Some(escaped) {
+            out.push(escaped)
+        } else if found.c < 0x20 || (found.c >= 0x7f && found.c < 0xa0) {
+            out.push("\\x")
+            out.push_scalar(hex_digit(found.c >> 4))
+            out.push_scalar(hex_digit(found.c & 15))
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn py_repr_items(items: Vec<str>, escapes: std.BTreeMap<str, str>) -> str {
+    let shown_items = [py_repr(item, escapes) for item in items]
+    std.text.join(shown_items, ", ")
+}
+
+priv fn py_repr_tuple(items: Vec<str>, escapes: std.BTreeMap<str, str>) -> str {
+    let inner = py_repr_items(items, escapes)
+    if items.len() == 1 { "($inner,)" } else { "($inner)" }
+}
+
+priv fn finite_number(value: std.json.Value) -> Option<f64> {
+    let .Number { value: number } = value else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    let .Some(found) = parsed else { return .None }
+    if std.f64.is_finite(found) { .Some(found) } else { .None }
+}
+
+priv fn is_machine_integer(text: str) -> bool {
+    if dv.pycompat.is_float_text(text) { return false }
+    let signed: Option<i64> = try std.num.parse_i64(text)
+    let unsigned: Option<u64> = try std.num.parse_u64(text)
+    signed.is_some() || unsigned.is_some()
+}
+
+priv fn py_number_text(value: std.json.Value) -> str {
+    let .Number { value: number } = value else { return value.encode() }
+    if is_machine_integer(number.text) { return if number.text == "-0" { "0" } else { number.text.clone() } }
+    if finite_number(value) is .Some(found) { dv.pycompat.float_repr(found) } else { number.text.clone() }
+}
+
+priv fn py_text(value: std.json.Value) -> str {
+    match value {
+        .Null => "None",
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Number { .. } => py_number_text(value),
+        .Str { value: text } => text.clone(),
+        .List { .. } | .Object { .. } => value.encode(),
+    }
+}
+
+priv fn py_truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { .. } => finite_number(value) is .Some(found) && found != 0.0,
+        .Str { value: text } => !text.is_empty(),
+        .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+priv fn rust_trim(text: str) -> str {
+    let start: u64 = text.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let found = std.text.decode_char(text, pos)
+        let blank = dv.pycompat.is_space(found.c) && !(found.c >= 0x1c && found.c <= 0x1f)
+        if !blank {
+            start = std.num.min(start, pos)
+            end = pos + found.len
+        }
+        pos += found.len
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn count_digits(text: str, mut pos: u64) -> u64 {
+    let start = pos
+    while pos < text.len() && std.text.is_ascii_digit(text.byte(pos)) { pos += 1 }
+    pos - start
+}
+
+priv fn is_rust_float(text: str) -> bool {
+    let pos: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    let digits = count_digits(text, mut pos)
+    if pos < text.len() && text.byte(pos) == '.' {
+        pos += 1
+        digits += count_digits(text, mut pos)
+    }
+    if digits == 0 { return false }
+    if pos < text.len() && (text.byte(pos) == 'e' || text.byte(pos) == 'E') {
+        pos += 1
+        if pos < text.len() && (text.byte(pos) == '+' || text.byte(pos) == '-') { pos += 1 }
+        if count_digits(text, mut pos) == 0 { return false }
+    }
+    pos == text.len()
+}
+
+priv fn pbir_number(value: std.json.Value) -> f64 fails { dv.fidelity_corpus.Failure } {
+    match value {
+        .Number { .. } => {
+            let .Some(found) = finite_number(value) else { fail invalid("nonfinite number in PBIR JSON") }
+            found
+        }
+        .Bool { value: flag } => if flag { 1.0 } else { 0.0 },
+        .Str { value: raw } => {
+            let text = rust_trim(raw)
+            let parsed: Option<f64> = if is_rust_float(text) { dv.pycompat.parse_float(text) } else { .None }
+            let .Some(found) = parsed else { fail invalid("invalid numeric string in PBIR JSON") }
+            if !std.f64.is_finite(found) { fail invalid("invalid numeric string in PBIR JSON") }
+            found
+        }
+        .Null | .List { .. } | .Object { .. } => fail invalid("expected numeric value in PBIR JSON"),
+    }
+}

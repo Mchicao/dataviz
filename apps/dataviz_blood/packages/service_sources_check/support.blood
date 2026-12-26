@@ -1,0 +1,205 @@
+namespace dv.service_sources_check
+
+priv const FAR_FUTURE_NS: i64 = 2051222400000000000
+priv const SEMANTIC: str = "{\"name\":\"SalesModel\",\"entities\":[{\"name\":\"Orders\",\"fields\":[{\"name\":\"id\",\"data_type\":\"integer\",\"nullable\":false,\"source_column\":\"id\",\"expression\":null},{\"name\":\"Total\",\"data_type\":\"decimal\",\"nullable\":true,\"source_column\":\"total\",\"expression\":null}]}]}"
+priv const PRESENTATION: str = "{\"doc_id\":\"doc-1\",\"pages\":[]}"
+priv const INTERACTION: str = "{\"doc_id\":\"doc-1\",\"pages\":[]}"
+
+priv struct Seed {
+    tenant: str
+    project: str
+}
+
+priv struct Kept {
+    sha256: str
+    table: dv.service_sources.TypedTable
+}
+
+priv fn failed(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("failed: $message") }
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } { if !holds { fail failed(name) } }
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok $name") }
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail failed("bad fixture") }
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn entities_of(model: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if model.get_view("entities") is .Some(found) && found is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(6)? } catch { _ => fail failed("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn outcome<T>(move result: Result<T, dv.service_core.ServiceError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(problem) => "${problem.status} ${problem.message}",
+    }
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn count(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.scalar<i64>(statement, params)? ?? -1 })?
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let seed = Seed { tenant: "sources_t_$run", project: "sources_p_$run" }
+    let _ = change(seed.tenant, "INSERT INTO tenants(id,name) VALUES ($$1::text,'Sources')", [sql.text(seed.tenant)])?
+    let _ = change(seed.tenant, "INSERT INTO projects(tenant_id,id,name) VALUES ($$1::text,$$2::text,'Sources')", [sql.text(seed.tenant), sql.text(seed.project)])?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum,semantic_model,presentation_ir,interaction_ir) VALUES ($$1::text,$$2::text,$$3::text,1,$$4::text,$$5::jsonb,$$6::jsonb,$$7::jsonb)",
+        [
+            sql.text(seed.tenant), sql.text(seed.project), sql.text("${seed.project}-v1"), sql.text(document_checksum(json(SEMANTIC)?, json(PRESENTATION)?, json(INTERACTION)?)?),
+            sql.text(SEMANTIC), sql.text(PRESENTATION), sql.text(INTERACTION),
+        ],
+    )?
+    seed
+}
+
+priv fn document_checksum(semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let items = std.buf.new<std.json.Value>()
+    items.push(semantic.clone())
+    items.push(presentation.clone())
+    items.push(interaction.clone())
+    dv.service_sources.sha256_hex(dv.service_sources.canonical_json_bytes(.List { items })?.view_of())
+}
+
+priv fn data_type(kind: dv.service_sources.PhysicalType) -> str {
+    match kind {
+        .Int64 => "integer",
+        .Decimal => "decimal",
+        .Boolean => "boolean",
+        .Date => "date",
+        .Timestamp => "datetime",
+        _ => "string",
+    }
+}
+
+priv fn entity_value(name: str, schema: Vec<dv.service_sources.PhysicalField>) -> std.json.Value {
+    let fields = std.buf.new<std.json.Value>()
+    for field in schema {
+        let out = std.json.object()
+        out.push("name", .Str { value: field.name.clone() })
+        out.push("data_type", .Str { value: data_type(field.physical_type) })
+        out.push("nullable", .Bool { value: field.nullable })
+        out.push("source_column", .Str { value: field.name.clone() })
+        fields.push(out.finish())
+    }
+    let out = std.json.object()
+    out.push("name", .Str { value: name.clone() })
+    out.push("fields", .List { items: fields })
+    out.finish()
+}
+
+priv layer TestRuntime: dv.service_sources.VersionRuntimeAdapter {
+    fn publication_version_checksum(semantic_model: std.json.Value, presentation_ir: std.json.Value, interaction_ir: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+        document_checksum(semantic_model, presentation_ir, interaction_ir)?
+    }
+    fn entity_names(semantic_model: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } { [text_of(entity, "name") for entity in entities_of(semantic_model)] }
+    fn put_entity_and_plan(documents: dv.service_sources.VersionDocuments, datasource: str, schema: Vec<dv.service_sources.PhysicalField>) -> dv.service_sources.DerivedVersionPayload
+        fails { dv.service_core.ServiceError } {
+        let entities = std.buf.new<std.json.Value>()
+        for entity in entities_of(documents.semantic_model) { if text_of(entity, "name") != datasource { entities.push(entity.clone()) } }
+        entities.push(entity_value(datasource, schema))
+        let model = std.json.object()
+        model.push("name", .Str { value: "SalesModel" })
+        model.push("entities", .List { items: entities })
+        let semantic = model.finish()
+        let checksum = document_checksum(semantic, documents.presentation_ir, documents.interaction_ir)?
+        dv.service_sources.DerivedVersionPayload {
+            semantic_model: semantic, presentation_ir: documents.presentation_ir.clone(), interaction_ir: documents.interaction_ir.clone(), render_plan: json("{\"visuals\":[]}")?, checksum,
+        }
+    }
+}
+
+priv fn stored_field(field: dv.service_sources.PhysicalField) -> dv.store_platform.DatasetPhysicalField {
+    dv.store_platform.DatasetPhysicalField {
+        name: field.name.clone(), physical_type: field.physical_type.text(), nullable: field.nullable,
+        precision: if field.precision is .Some(precision) { .Some(precision.to_i64()) } else { .None },
+        scale: if field.scale is .Some(scale) { .Some(scale.to_i64()) } else { .None },
+        time_unit: if field.time_unit is .Some(unit) { .Some(unit.text()) } else { .None }, timezone: field.timezone.clone(),
+    }
+}
+
+priv layer MemorySnapshots: dv.service_sources.SnapshotStorage {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<Kept>>> = std.sync.Shared.new_mutex<Vec<Kept>>([])
+
+    fn prepare(tenant_id: str, datasource: str, table: dv.service_sources.TypedTable, schema: Vec<dv.service_sources.PhysicalField>) -> dv.store_platform.PreparedSnapshot
+        fails { dv.service_core.ServiceError } {
+        let digest = dv.service_sources.canonical_frames_digest(schema, table.batches)?
+        let rows = table.row_count.to_i64()
+        let manifest = dv.store_platform.DatasetManifest {
+            tenant_id: tenant_id.clone(), datasource: datasource.clone(), schema: [stored_field(field) for field in schema], logical_content_sha256: digest.sha256.clone(),
+            files: [dv.store_platform.DatasetFileReference { reference: "tenants/$tenant_id/${digest.sha256}.parquet", sha256: digest.sha256.clone(), bytes: digest.bytes.to_i64(), rows }],
+            total_rows: rows, provenance_references: [], format_version: 1, encoding_version: 1, canonicalization_version: 1, format: "parquet", codec: "zstd",
+        }
+        let sha256 = manifest.sha256()?
+        let copy = table.clone()
+        if datasource == "corrupt" { copy.batches = [] }
+        std.sync.Shared.with_mutex<Vec<Kept>, ()>(kept, |mut all: Vec<Kept>| { all.push(Kept { sha256: sha256.clone(), table: copy.clone() }) })
+        dv.store_platform.PreparedSnapshot { manifest, manifest_sha256: sha256.clone(), manifest_key: "manifests/$sha256.json", dataset_name: table.name.clone() }
+    }
+    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> dv.service_sources.TypedTable fails { dv.service_core.ServiceError } {
+        let found = std.sync.Shared.with_mutex<Vec<Kept>, Option<dv.service_sources.TypedTable>>(kept, |mut all: Vec<Kept>| -> Option<dv.service_sources.TypedTable> {
+            for item in all { if item.sha256 == manifest_sha256 { return .Some(item.table.clone()) } }
+            .None
+        })
+        found ?? fail failed("the snapshot was stored")
+    }
+}
+
+priv fn person(seed: Seed, id: str) -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: seed.tenant.clone(), issuer: "https://issuer.test", audiences: [], scopes: [.Read, .Write], roles: [], email: .None,
+        expires_at: std.time.Timestamp { ns: FAR_FUTURE_NS },
+    }
+}
+
+priv layer ProjectMembers: dv.service_sources.Authorizer {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_sources.ResourceRef) fails { dv.service_core.ServiceError } {
+        if principal.id == "stranger" || principal.tenant_id != resource.tenant_id { fail dv.service_core.ServiceError.access_denied() }
+    }
+}
+
+priv layer KnownPrincipals: dv.service_sources.PrincipalResolver {
+    fn resolve(tenant_id: str, principal_id: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError } {
+        person(Seed { tenant: tenant_id.clone(), project: "" }, principal_id)
+    }
+}
+
+priv layer ReaderPassword(password: str): dv.service_sources.SecretResolver {
+    fn resolve(reference: dv.service_sources.CredentialRef) -> str fails { dv.service_core.ServiceError } { password.clone() }
+}
+
+priv fn allowed() -> Result<(), dv.service_core.ServiceError> { .Ok(()) }
+
+priv fn denied() -> Result<(), dv.service_core.ServiceError> { .Err(dv.service_core.ServiceError.access_denied()) }
+
+priv fn never() -> bool { false }
+
+priv fn target(seed: Seed, base: dv.service_sources.SourceState, key: str) -> dv.service_sources.ImportTarget {
+    dv.service_sources.ImportTarget {
+        tenant_id: seed.tenant.clone(), project_id: seed.project.clone(), principal_id: "author", base_version: base.base_version,
+        base_checksum: base.base_checksum.clone(), idempotency_key: key.clone(),
+    }
+}
+
+priv fn state_of(seed: Seed) -> dv.service_sources.SourceState needs { sql.Db, dv.service_sources.VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    dv.service_sources.tabular_source_state(seed.tenant, seed.project, .None)?
+}

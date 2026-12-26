@@ -1,6 +1,8 @@
 use chrono::{Datelike, NaiveDate};
 
 pub const MAX_COUNT: i64 = 1000;
+pub const MAX_BATCH: usize = 4096;
+pub const MAX_CLAUSES: usize = 4096;
 pub const INVALID: &str = "invalid relative_date values";
 pub const OUT_OF_RANGE: &str = "relative_date window is out of range";
 
@@ -176,6 +178,145 @@ pub fn resolve(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    ModelRequired,
+    UnknownField,
+    AnchorType,
+    TooMany,
+    Invalid,
+    OutOfRange,
+    Clauses,
+}
+
+impl Rejection {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ModelRequired => "model_required",
+            Self::UnknownField => "unknown_field",
+            Self::AnchorType => "anchor_type",
+            Self::TooMany => "too_many",
+            Self::Invalid => "invalid_values",
+            Self::OutOfRange => "out_of_range",
+            Self::Clauses => "clauses",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field<'a> {
+    pub entity: &'a str,
+    pub name: &'a str,
+    pub data_type: &'a str,
+    pub physical: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model<'a> {
+    pub fields: Vec<Field<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target<'a> {
+    pub entity: &'a str,
+    pub name: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pending<'a> {
+    pub target: Option<Target<'a>>,
+    pub direction: &'a str,
+    pub count: i64,
+    pub unit: &'a str,
+    pub include_today: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query<'a> {
+    pub source: &'a str,
+    pub clauses: [usize; 5],
+    pub pending: Vec<Pending<'a>>,
+}
+
+fn accepted(model: &Model, source: &str, target: Target) -> bool {
+    let owner = if target.entity.is_empty() {
+        source
+    } else {
+        target.entity
+    };
+    model.fields.iter().any(|field| {
+        field.entity == owner
+            && field.name == target.name
+            && field.physical
+            && matches!(field.data_type, "date" | "datetime")
+    })
+}
+
+fn parse_all(queries: &[Query]) -> Result<Vec<Vec<RelativeDate>>, Rejection> {
+    let mut parsed = Vec::with_capacity(queries.len());
+    for query in queries {
+        let mut specs = Vec::with_capacity(query.pending.len());
+        for pending in &query.pending {
+            let spec = parse(
+                pending.direction,
+                pending.count,
+                pending.unit,
+                pending.include_today,
+            );
+            specs.push(spec.map_err(|_| Rejection::Invalid)?);
+        }
+        parsed.push(specs);
+    }
+    Ok(parsed)
+}
+
+pub fn expand(
+    model: Option<&Model>,
+    anchor: Option<NaiveDate>,
+    queries: &[Query],
+) -> Result<Vec<Vec<(NaiveDate, NaiveDate)>>, Rejection> {
+    let total = queries.iter().fold(0_usize, |sum, query| {
+        sum.saturating_add(query.pending.len())
+    });
+    if total == 0 {
+        return Ok(queries.iter().map(|_| Vec::new()).collect());
+    }
+    let model = model.ok_or(Rejection::ModelRequired)?;
+    for query in queries {
+        for pending in &query.pending {
+            if pending
+                .target
+                .is_none_or(|target| !accepted(model, query.source, target))
+            {
+                return Err(Rejection::UnknownField);
+            }
+        }
+    }
+    let anchor = anchor.ok_or(Rejection::AnchorType)?;
+    if total > MAX_BATCH {
+        return Err(Rejection::TooMany);
+    }
+    let specs = parse_all(queries)?;
+    let mut windows = Vec::with_capacity(specs.len());
+    for query_specs in &specs {
+        let mut resolved = Vec::with_capacity(query_specs.len());
+        for spec in query_specs {
+            resolved.push(resolve(spec, anchor).map_err(|_| Rejection::OutOfRange)?);
+        }
+        windows.push(resolved);
+    }
+    for (query, query_specs) in queries.iter().zip(&specs) {
+        let clauses = query
+            .clauses
+            .iter()
+            .fold(query_specs.len(), |sum, count| sum.saturating_add(*count));
+        if !query_specs.is_empty() && clauses > MAX_CLAUSES {
+            return Err(Rejection::Clauses);
+        }
+    }
+    Ok(windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +395,219 @@ mod tests {
             assert_eq!(
                 window(anchor, direction, count, unit, today),
                 Err(OUT_OF_RANGE)
+            );
+        }
+    }
+
+    fn field<'a>(entity: &'a str, name: &'a str, data_type: &'a str, physical: bool) -> Field<'a> {
+        Field {
+            entity,
+            name,
+            data_type,
+            physical,
+        }
+    }
+
+    fn calendar() -> Model<'static> {
+        Model {
+            fields: vec![
+                field("Calendar", "Day", "date", true),
+                field("Calendar", "Stamp", "datetime", true),
+                field("Sales", "Day", "string", true),
+                field("Sales", "Made", "date", false),
+            ],
+        }
+    }
+
+    fn pending<'a>(entity: &'a str, spec: (&'a str, i64, &'a str, bool)) -> Pending<'a> {
+        Pending {
+            target: Some(Target {
+                entity,
+                name: "Day",
+            }),
+            direction: spec.0,
+            count: spec.1,
+            unit: spec.2,
+            include_today: spec.3,
+        }
+    }
+
+    fn query<'a>(source: &'a str, clauses: [usize; 5], pending: Vec<Pending<'a>>) -> Query<'a> {
+        Query {
+            source,
+            clauses,
+            pending,
+        }
+    }
+
+    fn text(windows: &[Vec<(NaiveDate, NaiveDate)>]) -> Vec<Vec<(String, String)>> {
+        let mut text = Vec::new();
+        for bounds in windows {
+            let mut query = Vec::new();
+            for (start, end) in bounds {
+                query.push((start.to_string(), end.to_string()));
+            }
+            text.push(query);
+        }
+        text
+    }
+
+    #[test]
+    fn expansion_resolves_every_pending_window_in_order() {
+        let model = calendar();
+        let queries = [
+            query(
+                "Calendar",
+                [2, 3, 1, 1, 2],
+                vec![
+                    pending("", ("last", 2, "day", true)),
+                    pending("Calendar", ("next", 1, "month", true)),
+                ],
+            ),
+            query("Sales", [1, 0, 0, 0, 0], vec![]),
+            query(
+                "Sales",
+                [0, 1, 0, 0, 1],
+                vec![pending("Calendar", ("last", 1, "calendar_month", false))],
+            ),
+        ];
+        let windows = expand(Some(&model), Some(day("2024-03-01")), &queries).unwrap();
+        assert_eq!(
+            text(&windows),
+            vec![
+                vec![
+                    ("2024-02-29".to_string(), "2024-03-02".to_string()),
+                    ("2024-03-01".to_string(), "2024-04-01".to_string()),
+                ],
+                vec![],
+                vec![("2024-02-01".to_string(), "2024-03-01".to_string())],
+            ]
+        );
+    }
+
+    #[test]
+    fn expansion_rejects_targets_before_resolving_windows() {
+        let model = calendar();
+        let ok = pending("Calendar", ("last", 1, "day", true));
+        let invalid = pending("Calendar", ("this", 2, "day", true));
+        let missing = Pending {
+            target: None,
+            ..invalid
+        };
+        let computed = Pending {
+            target: Some(Target {
+                entity: "Sales",
+                name: "Made",
+            }),
+            ..invalid
+        };
+        let unqualified = Pending {
+            target: Some(Target {
+                entity: "",
+                name: "Day",
+            }),
+            ..invalid
+        };
+        assert_eq!(
+            expand(None, None, &[query("Calendar", [0; 5], vec![])]).unwrap(),
+            vec![vec![]]
+        );
+        assert_eq!(
+            expand(None, None, &[query("Calendar", [0; 5], vec![ok])]),
+            Err(Rejection::ModelRequired)
+        );
+        for broken in [
+            missing,
+            computed,
+            unqualified,
+            pending("Nope", ("last", 1, "day", true)),
+            pending("Sales", ("last", 1, "day", true)),
+            pending("", ("next", 1, "week", false)),
+        ] {
+            assert_eq!(
+                expand(Some(&model), None, &[query("Sales", [0; 5], vec![broken])]),
+                Err(Rejection::UnknownField)
+            );
+        }
+        let unqualified = query(
+            "Calendar",
+            [0; 5],
+            vec![pending("", ("last", 1, "day", true))],
+        );
+        assert_eq!(
+            expand(Some(&model), Some(day("2024-03-01")), &[unqualified])
+                .unwrap()
+                .len(),
+            1
+        );
+        let many = vec![invalid; MAX_BATCH + 1];
+        assert_eq!(
+            expand(
+                Some(&model),
+                None,
+                &[query("Calendar", [0; 5], many.clone())]
+            ),
+            Err(Rejection::AnchorType)
+        );
+        assert_eq!(
+            expand(
+                Some(&model),
+                Some(day("2024-03-01")),
+                &[query("Calendar", [0; 5], many)]
+            ),
+            Err(Rejection::TooMany)
+        );
+    }
+
+    #[test]
+    fn expansion_keeps_the_range_and_clause_limits() {
+        let model = calendar();
+        let anchor = Some(day("9000-01-01"));
+        let ok = pending("Calendar", ("last", 1, "day", true));
+        let invalid = pending("Calendar", ("this", 2, "day", true));
+        let far = pending("Calendar", ("next", 1000, "year", false));
+        assert_eq!(
+            expand(
+                Some(&model),
+                anchor,
+                &[query("Calendar", [0; 5], vec![ok; MAX_BATCH])]
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert_eq!(
+            expand(
+                Some(&model),
+                anchor,
+                &[query("Calendar", [0; 5], vec![far, invalid])]
+            ),
+            Err(Rejection::Invalid)
+        );
+        assert_eq!(
+            expand(
+                Some(&model),
+                anchor,
+                &[query("Calendar", [usize::MAX; 5], vec![far])]
+            ),
+            Err(Rejection::OutOfRange)
+        );
+        let fitting = query("Calendar", [MAX_CLAUSES - 1, 0, 0, 0, 0], vec![ok]);
+        let untouched = query("Calendar", [usize::MAX; 5], vec![]);
+        assert_eq!(
+            expand(Some(&model), anchor, &[fitting, untouched])
+                .unwrap()
+                .len(),
+            2
+        );
+        for clauses in [[MAX_CLAUSES, 0, 0, 0, 0], [0, 0, 2048, 2048, 1]] {
+            assert_eq!(
+                expand(
+                    Some(&model),
+                    anchor,
+                    &[query("Calendar", clauses, vec![ok])]
+                ),
+                Err(Rejection::Clauses)
             );
         }
     }

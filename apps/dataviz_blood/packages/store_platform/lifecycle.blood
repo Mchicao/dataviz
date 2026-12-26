@@ -1,0 +1,124 @@
+namespace dv.store_platform
+
+pub linear struct LifecycleLease {
+    priv session: Option<u64>
+    priv tenant_id: str
+    priv publication_version: Option<str>
+    priv exclusive: bool
+    priv started_ns: u64
+}
+
+pub fn LifecycleLease.tenant(lease: LifecycleLease) -> str { lease.tenant_id.clone() }
+
+pub fn LifecycleLease.session_for(lease: LifecycleLease, tenant_id: str) -> Option<u64> {
+    if lease.publication_version.is_some() && lease.tenant_id == tenant_id { lease.session } else { .None }
+}
+
+pub fn LifecycleLease.release(move lease: LifecycleLease) needs { Sessions } {
+    let LifecycleLease { session, .. } = move lease
+    if session is .Some(id) { Sessions.close(id) }
+}
+
+priv fn ping(session: u64) needs { Sessions } fails { dv.service_core.ServiceError } {
+    let _ = try { Sessions.run(session, .Auto, .Query, "SELECT 1", [], 0)? } catch { e => fail dv.store.failed(e) }
+}
+
+priv fn confirm_exclusive(lease: LifecycleLease) needs { Sessions } fails { dv.service_core.ServiceError } {
+    if lease.exclusive && lease.session is .Some(id) { return ping(id)? }
+    fail runtime_materialization("Dataset collection requires its exclusive lease session.")
+}
+
+priv fn maintenance_active() -> dv.service_core.ServiceError {
+    runtime_materialization("Dataset lifecycle maintenance is active; retry operation.")
+}
+
+pub fn lifecycle_lease(settings: LifecycleSettings, tenant_id: str) -> LifecycleLease needs { sql.Db, Sessions, SnapshotStorage, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    match move acquire_lease(settings, tenant_id, .None, false)? {
+        .Some(lease) => move lease
+        .None => fail maintenance_active()
+    }
+}
+
+pub fn publication_lease(settings: LifecycleSettings, tenant_id: str, publication_version: str) -> LifecycleLease needs { sql.Db, Sessions, SnapshotStorage, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    match move acquire_lease(settings, tenant_id, .Some(publication_version.clone()), false)? {
+        .Some(lease) => move lease
+        .None => fail maintenance_active()
+    }
+}
+
+priv fn take_advisory_lock(session: u64, segment: str, exclusive: bool) -> bool needs { sql.Db, Sessions } fails { dv.service_core.ServiceError } {
+    let key = advisory_key("dataviz:lifecycle:$segment")
+    let statement = if exclusive { "SELECT pg_try_advisory_lock($$1::bigint)" } else { "SELECT pg_try_advisory_lock_shared($$1::bigint)" }
+    try {
+        provide { LeaseDb(.Some(session)) } { sql.scalar<bool>(statement, [sql.int(key)])? }
+    } catch { e => fail dv.store.failed(e) }
+}
+
+priv fn acquire_lease(
+    settings: LifecycleSettings,
+    tenant_id: str,
+    publication_version: Option<str>,
+    exclusive: bool,
+) -> Option<LifecycleLease> needs { sql.Db, Sessions, SnapshotStorage, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if !settings.enabled {
+        if exclusive { fail dv.service_core.ServiceError.internal("GC requires lifecycle coordination") }
+        return .Some(LifecycleLease {
+            session: .None, tenant_id: tenant_id.clone(), publication_version: publication_version.clone(), exclusive, started_ns: std.sys.Clock.now(),
+        })
+    }
+    let segment = safe_segment(tenant_id, "tenant_id")?
+    let session = try { Sessions.open()? } catch { e => fail dv.store.checkout_failed(e) }
+    let started_ns = std.sys.Clock.now()
+    let outcome: Result<bool, dv.service_core.ServiceError> = try {
+        let acquired = take_advisory_lock(session, segment, exclusive)?
+        if acquired && publication_version.is_some() && SnapshotStorage.available() {
+            SnapshotStorage.assert_publication_unfenced(segment)?
+        }
+        .Ok(acquired)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Err(problem) => {
+            Sessions.close(session)
+            fail problem
+        }
+        .Ok(acquired) => {
+            if !acquired {
+                Sessions.close(session)
+                return .None
+            }
+        }
+    }
+    .Some(LifecycleLease {
+        session: .Some(session), tenant_id: segment, publication_version: publication_version.clone(), exclusive, started_ns,
+    })
+}
+
+priv fn publication_is_bound(lease: LifecycleLease, version_id: str) -> bool needs { sql.Db, Sessions } fails { dv.service_core.ServiceError } {
+    let tenant_id = lease.tenant()
+    provide { LeaseDb(lease.session_for(tenant_id)) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool {
+            tx.scalar<str>(
+                "SELECT dataset_binding_sha256 FROM versions WHERE tenant_id=$$1 AND id=$$2",
+                [sql.text(tenant_id), sql.text(version_id)],
+            )?.is_some()
+        })?
+    }
+}
+
+pub fn finish_lease(settings: LifecycleSettings, move lease: LifecycleLease, finished: bool) needs { sql.Db, Sessions, LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let outcome = try settle_lease(settings, lease, finished)
+    lease.release()
+    if outcome is .Err(problem) { fail problem }
+}
+
+priv fn settle_lease(settings: LifecycleSettings, lease: LifecycleLease, finished: bool) needs { sql.Db, Sessions, LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let .Some(session) = lease.session else { return }
+    ping(session)?
+    let elapsed_ns = std.u64.saturating_sub(std.sys.Clock.now(), lease.started_ns)
+    if lease.exclusive || elapsed_ns.to_f64() / 1000000000.0 <= settings.lease_seconds { return }
+    let version = lease.publication_version.clone()
+    let committed = finished
+    if !finished && version is .Some(id) { committed = publication_is_bound(lease, id)? }
+    if !committed { fail runtime_materialization("Dataset lifecycle lease budget exceeded.") }
+    LifecycleEvents.emit("snapshot_publication", lease.tenant_id, version ?? "")
+}

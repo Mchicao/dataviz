@@ -1,0 +1,188 @@
+namespace dv.dataviz_worker
+
+priv struct FlatNode {
+    kind: str
+    tag: str
+    name: str
+    id: str
+    attributes: std.json.Value
+    raw: Option<std.json.Value>
+    children: Vec<u64>
+    parent: Option<u64>
+}
+
+priv struct HierarchyLevel {
+    owner: str
+    hierarchy: str
+    level: str
+    column: Option<str>
+}
+
+priv fn add_flat(node: dv.service_migration.SourceNode, parent: Option<u64>, mut out: Vec<FlatNode>) -> u64 {
+    let at = out.len()
+    out.push(FlatNode {
+        kind: node.kind.clone(), tag: node.origin_tag.clone(), name: node.name.clone(), id: node.node_id.clone(), attributes: node.attributes.clone(),
+        raw: node.raw_payload.clone(), children: [], parent,
+    })
+    let children: Vec<u64> = []
+    for child in node.children { children.push(add_flat(child, .Some(at), mut out)) }
+    out[at].children = children
+    at
+}
+
+priv fn flat_nodes(root: dv.service_migration.SourceNode) -> Vec<FlatNode> {
+    let out: Vec<FlatNode> = []
+    let _ = add_flat(root, .None, mut out)
+    out
+}
+
+priv fn has_parent(nodes: Vec<FlatNode>, at: u64, kind: Option<str>, tag: str) -> bool {
+    let .Some(parent) = nodes[at].parent else { return false }
+    nodes[parent].tag == tag && (kind.is_none() || kind == .Some(nodes[parent].kind.clone()))
+}
+
+priv fn key_of(parts: Vec<str>) -> str { std.text.join(parts, "\u{0}") }
+
+priv fn attr_shown(attributes: std.json.Value, key: str) -> str {
+    if !has(attributes, key) { return "" }
+    dv.pycompat.scalar_text(field(attributes, key)) ?? ""
+}
+
+priv fn unquoted_name(part: str) -> str {
+    let clean = dv.pycompat.strip(part)
+    if clean.len() < 2 || !clean.starts_with("'") || !clean.ends_with("'") { return clean }
+    std.text.replace(clean[1..clean.len() - 1].clone(), "''", "'")
+}
+
+priv fn split_property(reference: str) -> (str, str) {
+    let .Some((table, column)) = split_last(dv.pycompat.strip(reference), ".") else { return ("", "") }
+    (unquoted_name(table), unquoted_name(column))
+}
+
+priv fn column_format(node: FlatNode) -> Option<str> {
+    let raw = node.raw.clone() ?? .Null
+    let value = if is_filled(node.attributes, "format_string") { field(node.attributes, "format_string") } else { field(raw, "formatString") }
+    let properties = field(raw, "properties")
+    if !dv.pycompat.truthy(value) && properties.is_object() { value = field(properties, "formatString") }
+    let shown = value.as_str()?
+    if shown.is_empty() { .None } else { .Some(shown) }
+}
+
+priv fn column_sort_by(node: FlatNode) -> Option<str> {
+    let raw = node.raw.clone() ?? .Null
+    let value = field(raw, "sortByColumn")
+    if value.is_null() { value = field(field(raw, "properties"), "sortByColumn") }
+    let name = unquoted_name(value.as_str()?)
+    if name.is_empty() || name == node.name { .None } else { .Some(name) }
+}
+
+priv fn page_dimension(value: std.json.Value, fallback: f64) -> std.json.Value {
+    let parsed: Option<f64> = match value {
+        .Number { .. } => value.as_f64(),
+        .Str { value: content } => dv.pycompat.parse_float(content),
+        .Bool { value: set } => .Some(if set { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+    let found = parsed ?? fallback
+    decimal(if found.is_finite() && found > 0.0 { found } else { fallback })
+}
+
+priv fn legacy_projections(raw: std.json.Value) -> std.json.Value {
+    let config = field(raw, "config")
+    if config.as_str() is .Some(content) {
+        let parsed: Option<std.json.Value> = (try dv.service_migration.parse_json(content)).ok()
+        config = parsed ?? .Null
+    }
+    let projections = field(field(config, "singleVisual"), "projections")
+    if projections.is_object() { projections } else { .Null }
+}
+
+priv fn unsupported_level() -> dv.service_core.ServiceError {
+    dv.service_migration.invalid_migration_input("Unsupported PBIR projection: HierarchyLevel shape")
+}
+
+priv fn holds_exactly(value: std.json.Value, keys: [str]) -> bool {
+    if !value.is_object() || value.len() != keys.len() { return false }
+    for key in keys {
+        if !has(value, key) { return false }
+    }
+    true
+}
+
+priv fn level_text(value: std.json.Value, key: str) -> str fails { dv.service_core.ServiceError } {
+    let found = text(value, key)
+    if found.is_empty() { fail unsupported_level() }
+    found
+}
+
+priv fn source_entity(expression: std.json.Value) -> Option<str> {
+    let source = field(expression, "SourceRef")
+    if !holds_exactly(expression, ["SourceRef"]) || !holds_exactly(source, ["Entity"]) { return .None }
+    let entity = text(source, "Entity")
+    if entity.is_empty() { .None } else { .Some(entity) }
+}
+
+priv fn hierarchy_level_key(expression: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let source = field(expression, "Expression")
+    let hierarchy = field(source, "Hierarchy")
+    if !holds_exactly(expression, ["Expression", "Level"]) || !holds_exactly(source, ["Hierarchy"]) || !holds_exactly(hierarchy, ["Expression", "Hierarchy"]) {
+        fail unsupported_level()
+    }
+    let name = level_text(hierarchy, "Hierarchy")?
+    let level = level_text(expression, "Level")?
+    let owner = field(hierarchy, "Expression")
+    if source_entity(owner) is .Some(entity) { return [entity.clone(), name, level] }
+    let variation = field(owner, "PropertyVariationSource")
+    if !holds_exactly(owner, ["PropertyVariationSource"]) || !holds_exactly(variation, ["Expression", "Name", "Property"]) { fail unsupported_level() }
+    let entity = source_entity(field(variation, "Expression")) ?? fail unsupported_level()
+    let variation_name = level_text(variation, "Name")?
+    [entity, level_text(variation, "Property")?, variation_name, name, level]
+}
+
+priv fn query_state_fields(raw: std.json.Value) -> Vec<std.json.Value> {
+    let state = field(field(field(raw, "visual"), "query"), "queryState")
+    let out: Vec<std.json.Value> = []
+    for bucket in names_of(state) {
+        each(field(state, bucket), "projections", { item => if has(item, "field") { out.push(field(item, "field")) } })
+    }
+    out
+}
+
+priv fn hierarchy_columns(nodes: Vec<FlatNode>) -> std.BTreeMap<str, HierarchyLevel> {
+    let out = std.BTreeMap.new<str, HierarchyLevel>()
+    for i in 0..nodes.len() {
+        if nodes[i].tag != "hierarchy" || !has_parent(nodes, i, .None, "table") { continue }
+        let owner = nodes[nodes[i].parent ?? 0].name.clone()
+        let .Some(levels) = list_field(nodes[i].attributes, "levels") else { continue }
+        let .Some(columns) = list_field(nodes[i].attributes, "level_columns") else { continue }
+        if levels.len() != columns.len() { continue }
+        for at in 0..levels.len() {
+            let .Some(level) = levels[at].as_str() else { continue }
+            let key = key_of([owner.clone(), nodes[i].name.clone(), level.clone()])
+            let column = columns[at].as_str() ?? ""
+            let target: Option<str> = if column.is_empty() || out.contains(key) { .None } else { .Some(column) }
+            out.insert(key, HierarchyLevel { owner: owner.clone(), hierarchy: nodes[i].name.clone(), level: level.clone(), column: target })
+        }
+    }
+    out
+}
+
+priv fn tagged_children(nodes: Vec<FlatNode>, table: u64, tags: [str], name: Option<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in nodes[table].children {
+        if among(tags, nodes[at].tag) && (name.is_none() || name == .Some(nodes[at].name.clone())) { out.push(at) }
+    }
+    out
+}
+
+priv fn only_tagged(nodes: Vec<FlatNode>, tag: str, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..nodes.len() {
+        if nodes[i].tag != tag || nodes[i].name != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn spaced(content: str) -> str { std.text.join(dv.pycompat.split_whitespace(content), " ") }

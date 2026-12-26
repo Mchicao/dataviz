@@ -1,0 +1,157 @@
+namespace dv.dataviz_mcp
+
+priv const READ_CHUNK_BYTES: u64 = 65536
+priv const MAX_CONNECT_MS: u64 = 5000
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn is_plain_segment_byte(b: u8) -> bool {
+    if b <= 0x20 || b >= 0x7f { return false }
+    match b {
+        '"' | '#' | '<' | '>' | '?' | '^' | '`' | '{' | '}' | '/' | '%' | '\\' => false,
+        _ => true,
+    }
+}
+
+pub fn encode_segment(segment: str) -> str {
+    let out = ""
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { continue }
+        if is_plain_segment_byte(b) {
+            out.push(segment[i..i + 1])
+        } else {
+            let high = (b / 16).to_u64()
+            let low = (b % 16).to_u64()
+            out.push("%")
+            out.push(HEX[high..high + 1])
+            out.push(HEX[low..low + 1])
+        }
+    }
+    out
+}
+
+pub fn build_url(base: str, segments: Vec<str>, query: Vec<(str, str)>) -> str {
+    let out = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    for segment in segments {
+        if segment == "." || segment == ".." { continue }
+        out.push("/")
+        out.push(encode_segment(segment))
+    }
+    for i in 0..query.len() {
+        out.push(if i == 0 { "?" } else { "&" })
+        std.url.encode_form(mut out, query[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, query[i].1)
+    }
+    out
+}
+
+priv fn method_of(name: str) -> http.Method {
+    match name {
+        "POST" => http.Method.Post,
+        "PATCH" => http.Method.Patch,
+        "PUT" => http.Method.Put,
+        "DELETE" => http.Method.Delete,
+        _ => http.Method.Get,
+    }
+}
+
+priv fn fault_of(problem: http.ClientError) -> BackendFault {
+    match problem {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Timeout,
+            .Connect { .. } | .Dns { .. } | .Tls { .. } => .Unreachable,
+            _ => .Transport,
+        },
+        .Response { .. } => .Transport,
+    }
+}
+
+priv fn set_header(mut headers: http.ClientHeaders, name: str, value: str) fails { BackendFault } {
+    headers.set(name, value) catch { _ => fail BackendFault.Transport }
+}
+
+priv fn outgoing(base: str, timeout_ms: u64, call: BackendCall) -> http.ClientRequest fails { BackendFault } {
+    let headers = http.ClientHeaders.new()
+    set_header(mut headers, "authorization", "Bearer ${call.token}")?
+    set_header(mut headers, "accept", "application/json")?
+    if call.idempotency_key is .Some(key) { set_header(mut headers, "idempotency-key", key)? }
+    let body: http.ClientBody = match call.payload {
+        .Empty => .Empty,
+        .Json { value } => {
+            set_header(mut headers, "content-type", "application/json")?
+            .Bytes { data: std.bytes.of_str(value.encode()) }
+        }
+        .Csv { content } => {
+            set_header(mut headers, "content-type", "text/csv")?
+            .Bytes { data: std.bytes.of_str(content) }
+        }
+        .File { data } => {
+            set_header(mut headers, "content-type", "application/octet-stream")?
+            .Bytes { data: data.clone() }
+        }
+    }
+    let total_ms = std.num.max<u64>(timeout_ms, call.min_timeout_ms)
+    http.ClientRequest {
+        method: method_of(call.method),
+        url: build_url(base, call.segments, call.query),
+        headers,
+        body,
+        timeout: http.ClientTimeout {
+            connect_ms: std.num.min<u64>(timeout_ms, MAX_CONNECT_MS),
+            headers_ms: total_ms,
+            total_ms,
+            idle_ms: total_ms,
+        },
+        max_response_bytes: std.u64.MAX,
+    }
+}
+
+priv fn header_text(headers: http.ClientHeaders, name: str) -> Option<str> {
+    let entries = headers.entries()
+    for i in 0..entries.len() {
+        if std.text.ascii_lower_str(entries[i].name) != name { continue }
+        return (try std.text.from_utf8_slice(entries[i].value.view_of())).ok()
+    }
+    .None
+}
+
+priv fn read_limited(mut body: http.BodyHandle, limit: u64) -> Vec<u8> needs { http.Client } fails { BackendFault } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES) catch { problem => fail fault_of(problem) }
+        if out.len() + chunk.data.len() > limit { fail BackendFault.TooLarge }
+        for b in chunk.data { out.push(b) }
+        if chunk.done { return out }
+    }
+}
+
+priv fn exceeds(headers: http.ClientHeaders, limit: u64) -> bool {
+    let .Some(raw) = header_text(headers, "content-length") else { return false }
+    let parsed: Option<u64> = try std.text.parse_u64(trimmed(raw))
+    let .Some(length) = parsed else { return false }
+    length > limit
+}
+
+pub layer HttpBackend(base: str, timeout_ms: u64, max_upstream_bytes: u64): Backend needs { http.Client } {
+    fn send(call: BackendCall) -> BackendReply fails { BackendFault } {
+        let request = outgoing(base, timeout_ms, call)?
+        let opened = http.Client.open(request) catch { problem => fail fault_of(problem) }
+        let (status, headers, body) = opened.into_parts()
+        if status >= 300 && status < 400 {
+            http.Client.close_body_quiet(move body)
+            fail BackendFault.Redirect
+        }
+        let limit = std.num.min<u64>(max_upstream_bytes, call.byte_limit ?? max_upstream_bytes)
+        if exceeds(headers, limit) {
+            http.Client.close_body_quiet(move body)
+            fail BackendFault.TooLarge
+        }
+        let outcome: Result<Vec<u8>, BackendFault> = try read_limited(mut body, limit)
+        http.Client.close_body_quiet(move body)
+        match move outcome {
+            .Ok(bytes) => BackendReply { status, retry_after: header_text(headers, "retry-after"), body: bytes },
+            .Err(problem) => fail problem,
+        }
+    }
+}

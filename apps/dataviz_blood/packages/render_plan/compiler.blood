@@ -1,0 +1,282 @@
+namespace dv.render_plan
+
+pub const SCHEMA_VERSION: str = "2.1.0"
+
+priv struct Rendered {
+    visuals: Vec<std.json.Value>
+    diagnostics: Vec<std.json.Value>
+    undrawn: std.BTreeMap<str, ()>
+}
+
+priv fn diagnostic(kind: str, name: str, page: str, reason: str) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "kind", kind)
+    put_text(mut out, "name", name)
+    put_text(mut out, "page_id", page)
+    put_text(mut out, "reason", reason)
+    finish(move out)
+}
+
+priv fn visual_json(name: str, kind: str, move roles: std.json.Value, page: str, title: str, move geometry: std.json.Value, move query: std.json.Value) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", name)
+    put_text(mut out, "kind", kind)
+    put(mut out, "data_roles", move roles)
+    put_text(mut out, "page", page)
+    put_text(mut out, "title", title)
+    put(mut out, "geometry", move geometry)
+    put(mut out, "query", move query)
+    put(mut out, "forecast", .Null)
+    finish(move out)
+}
+
+priv fn intent_kind(intent: str) -> str {
+    match intent {
+        "kpi_card" => "kpi",
+        "pivot_matrix" => "matrix",
+        "slicer_filter" => "slicer",
+        "bar" | "stacked_bar" | "percent_stacked_bar" | "column" | "stacked_column" | "percent_stacked_column" | "line"
+        | "area" | "percent_stacked_area" | "multi_row_card" | "shape" | "circle_view" | "density" | "radar" | "sankey" | "word_cloud" | "sunburst" | "polygon"
+        | "stacked_area" | "ribbon" | "packed_bubbles" | "gantt" | "pie" | "donut" | "scatter" | "treemap"
+        | "heatmap" | "funnel" | "histogram" | "box_plot" | "bullet" | "pareto" | "lollipop" | "combo" | "map" | "table"
+        | "waterfall" | "gauge" | "text_box" | "container" | "image" => intent.clone(),
+        _ => "custom_visual",
+    }
+}
+
+priv fn visual_kind(intent: str, native_type: str) -> str {
+    let kind = intent_kind(intent)
+    if kind != "custom_visual" { return kind }
+    match native_type {
+        "decompositionTreeVisual" => "decomposition_tree",
+        "keyDriversVisual" => "key_influencers",
+        "qnaVisual" => "qna",
+        _ => kind,
+    }
+}
+
+priv fn is_white_space(c: u32) -> bool { dv.pycompat.is_space(c) && !(c >= 0x1c && c <= 0x1f) }
+
+priv fn is_blank(source: str) -> bool {
+    for c in source.chars() {
+        if !is_white_space(c) { return false }
+    }
+    true
+}
+
+priv fn fallback_roles(lookup: ModelLookup, visual: std.json.Value) -> Roles {
+    let out = empty_roles()
+    for binding in array(visual, "bindings") {
+        let role = text(binding, "role").to_owned()
+        if is_role(role) { add_role(mut out, role, reference(lookup, text(binding, "field_name"))) }
+    }
+    out
+}
+
+priv fn limit_points(mut query: std.json.Value, points: i64) {
+    if !query.is_object() { return }
+    let limit = member_copy(query, "limit").as_i64() ?? points
+    set_member(mut query, "limit", std.json.Value.from_i64(std.num.min(limit, points)))
+}
+
+priv fn drawn_geometry(visual: std.json.Value) -> std.json.Value {
+    let geometry = member_copy(visual, "geometry")
+    if geometry.is_object() && !is_true(visual, "is_visible") { set_member(mut geometry, "visibility", text_json("hidden")) }
+    geometry
+}
+
+priv fn render_visual(lookup: ModelLookup, scopes: SemanticScopes, request: std.json.Value, page_id: str, visual: std.json.Value, mut out: Rendered, mut budget: Budget) fails { Failure } {
+    let name = text(visual, "visual_id")
+    let attempt = try build_query(lookup, scopes, request, page_id, visual, mut budget)
+    let resolved = match move attempt {
+        .Ok(found) => found,
+        .Err(error) => {
+            if budget.exhausted { fail failure(error.message) }
+            out.diagnostics.push(diagnostic("query", name, page_id, "Executable query unavailable: ${error.message}"))
+            Resolved { roles: fallback_roles(lookup, visual), query: .Null }
+        }
+    }
+    let query = resolved.query.clone()
+    let properties = member(visual, "properties")?
+    let kind = visual_kind(text(visual, "intent").to_owned(), text(properties, "pbir_visual_type").to_owned())
+    let custom = std.json.Value.Null
+    if kind == "custom_visual" && !is_absent(properties, "custom_visual_spec") {
+        let spec = custom_spec(member(properties, "custom_visual_spec")?)?
+        limit_points(mut query, spec.max_data_points)
+        custom = spec.normalized
+    }
+    let blended = std.BTreeMap.new<str, ()>()
+    for item in array(query, "select") { blended_sources(lookup, member(item, "expression")?, mut blended, mut budget, 0)? }
+    let compiled = visual_json(name, kind, roles_json(resolved.roles), page_id, text(visual, "title"), drawn_geometry(visual), move query)
+    for key in ["shape", "map_style"] {
+        if properties.get_view(key) is .Some(value) { set_member(mut compiled, key, value.to_owned()) }
+    }
+    apply_display(mut compiled, properties)
+    if kind == "shape" { set_member(mut compiled, "liveness_policy", text_json("decorative")) }
+    if kind == "image" {
+        set_member(mut compiled, "liveness_policy", text_json("decorative"))
+        if properties.get_view("image") is .Some(image) { set_member(mut compiled, "image", image.to_owned()) }
+    }
+    if !blended.is_empty() { set_member(mut compiled, "blended_sources", text_list(blended.keys_cloned())) }
+    compiled = analysis_plan(compiled)
+    if kind == "key_influencers" && member_copy(properties, "analysis_target").is_str() {
+        set_member(mut compiled, "analysis_target", member_copy(properties, "analysis_target"))
+    }
+    if visual_format(lookup, visual, kind) is .Some(format) { set_member(mut compiled, "format_string", text_json(format)) }
+    let formats = role_formats(visual, { field => metric_format(lookup, field) })
+    if formats.len() > 0 { set_member(mut compiled, "role_formats", move formats) }
+    if !custom.is_null() { set_member(mut compiled, "custom_spec", move custom) }
+    out.visuals.push(move compiled)
+}
+
+priv fn render_presentation(request: std.json.Value, mut budget: Budget) -> Rendered fails { Failure } {
+    let presentation = member(request, "presentation")?
+    let lookup = model_lookup(member(request, "model")?, text_map(member(request, "repr_escapes")?))
+    let scopes = semantic_scopes(presentation, text_map(member(request, "casefold")?))
+    let out = Rendered { visuals: [], diagnostics: [], undrawn: std.BTreeMap.new<str, ()>() }
+    let names = std.BTreeMap.new<str, ()>()
+    for page in array(presentation, "pages") {
+        let page_id = text(page, "page_id")
+        for visual in array(page, "visuals") {
+            let name = text(visual, "visual_id")
+            if is_true(visual, "is_visible") || intent_kind(text(visual, "intent").to_owned()) == "slicer" || is_true(member(visual, "properties")?, "shown_by_action") {
+                if is_blank(name) || names.contains(name) { fail failure("empty or duplicate visual name") }
+                names.insert(name.to_owned(), ())
+                render_visual(lookup, scopes, request, page_id, visual, mut out, mut budget)?
+            } else {
+                out.undrawn.insert(name.to_owned(), ())
+                out.diagnostics.push(diagnostic("visual", name, page_id, "visual is authored hidden and cannot be represented as a rendered visual"))
+            }
+        }
+    }
+    out
+}
+
+priv fn semantic_visuals(model: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for metric in array(model, "metrics") {
+        if !is_true(metric, "hidden") {
+            let name = text(metric, "name")
+            let roles = members()
+            put_text(mut roles, "value", "measure:$name")
+            let card = visual_json("card_$name", "card", finish(move roles), "", "", finish(members()), .Null)
+            let format = text(metric, "format_string").to_owned()
+            if !format.is_empty() { set_member(mut card, "format_string", text_json(format)) }
+            out.push(move card)
+        }
+    }
+    for entity in array(model, "entities") {
+        if !is_true(entity, "hidden") {
+            let owner = text(entity, "name")
+            let roles = members()
+            let seen = std.BTreeMap.new<str, ()>()
+            for field in array(entity, "fields") {
+                let name = text(field, "name").to_owned()
+                if !is_true(field, "hidden") && !seen.contains(name) {
+                    seen.insert(name.clone(), ())
+                    put_text(mut roles, name, "entity:$owner.$name")
+                }
+            }
+            out.push(visual_json("table_$owner", "table", finish(move roles), "", "", finish(members()), .Null))
+        }
+    }
+    out
+}
+
+priv fn interaction_json(name: str, source: str, target: str, kind: str) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", name)
+    put_text(mut out, "source", source)
+    put_text(mut out, "target", target)
+    put_text(mut out, "kind", kind)
+    put_text(mut out, "data_role", "")
+    put(mut out, "values", empty_list())
+    finish(move out)
+}
+
+priv fn derive_cross_filter(rule: std.json.Value, page: str, mut out: Vec<std.json.Value>, mut diagnostics: Vec<std.json.Value>) {
+    let id = text(rule, "rule_id")
+    let behavior = text(rule, "behavior")
+    if behavior == "none" {
+        diagnostics.push(diagnostic("cross_filter", id, page, "cross-filter behavior 'none' is not representable as an interaction"))
+        return
+    }
+    for entry in array(rule, "target_visual_ids") {
+        let target = entry.as_str() ?? ""
+        out.push(interaction_json("$id->$target", text(rule, "source_visual_id"), target, behavior))
+    }
+}
+
+priv fn derive_navigation(action: std.json.Value, page: str, mut out: Vec<std.json.Value>, mut diagnostics: Vec<std.json.Value>) {
+    let id = text(action, "action_id")
+    let kind = text(action, "kind")
+    let target = text(action, "target_page_id")
+    if kind == "page_nav" && !target.is_empty() {
+        out.push(interaction_json(id, text(action, "trigger_source_id"), target, "page_navigation"))
+    } else {
+        diagnostics.push(diagnostic("navigation", id, page, "navigation kind '$kind' is not representable as page_navigation"))
+    }
+}
+
+priv fn derive_interactions(interaction: std.json.Value, mut diagnostics: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for page in array(interaction, "pages") {
+        let page_id = text(page, "page_id")
+        for rule in array(page, "cross_filters") { derive_cross_filter(rule, page_id, mut out, mut diagnostics) }
+        for drill in array(page, "drills") {
+            let target = text(drill, "target_visual_id")
+            out.push(interaction_json(text(drill, "drill_id"), target, target, "drill"))
+        }
+        for action in array(page, "navigations") { derive_navigation(action, page_id, mut out, mut diagnostics) }
+        for entry in array(page, "selections") {
+            diagnostics.push(diagnostic("selection", text(entry, "selection_id"), page_id, "selection contracts are not representable as inter-visual render-plan interactions"))
+        }
+        for entry in array(page, "tooltips") {
+            diagnostics.push(diagnostic("tooltip", text(entry, "tooltip_id"), page_id, "tooltip behaviors are not representable in the render plan"))
+        }
+        for entry in array(page, "filters") {
+            diagnostics.push(diagnostic("filter", text(entry, "filter_id"), page_id, "filter condition has no source visual; render-plan interactions require a source->target visual pair"))
+        }
+    }
+    for entry in array(interaction, "global_filters") {
+        diagnostics.push(diagnostic("filter", text(entry, "filter_id"), "", "global filter condition has no source visual; render-plan interactions require a source->target visual pair"))
+    }
+    out
+}
+
+priv fn body_json(description: str, move visuals: Vec<std.json.Value>, move interactions: Vec<std.json.Value>) -> Members {
+    let out = members()
+    put_text(mut out, "schema_version", SCHEMA_VERSION)
+    put_text(mut out, "description", description)
+    put(mut out, "visuals", list_json(move visuals))
+    put(mut out, "interactions", list_json(move interactions))
+    out
+}
+
+priv fn compile_plan(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let budget = Budget { remaining: MAX_COMPILE_VISITS, exhausted: false }
+    let presented = !is_absent(request, "presentation")
+    let interactive = !is_absent(request, "interaction")
+    visit_input(mut budget, member(request, "model")?, 0)?
+    if presented { visit_input(mut budget, member(request, "presentation")?, 0)? }
+    if interactive { visit_input(mut budget, member(request, "interaction")?, 0)? }
+    if !presented {
+        if interactive { fail failure("compile requires presentation when interaction is provided") }
+        return finish(body_json("", semantic_visuals(member(request, "model")?), []))
+    }
+    let rendered = render_presentation(request, mut budget)?
+    let interactions: Vec<std.json.Value> = []
+    if interactive {
+        for rule in derive_interactions(member(request, "interaction")?, mut rendered.diagnostics) {
+            if !rendered.undrawn.contains(text(rule, "source")) && !rendered.undrawn.contains(text(rule, "target")) {
+                interactions.push(rule.clone())
+            }
+        }
+    }
+    let metadata = members()
+    put_text(mut metadata, "derivation", if interactive { "semantic+presentation+interaction" } else { "semantic+presentation" })
+    if !rendered.diagnostics.is_empty() { put(mut metadata, "diagnostics", list_json(std.mem.take(mut rendered.diagnostics))) }
+    let out = body_json("DataVIZ render plan derived from the durable three-IR snapshot", std.mem.take(mut rendered.visuals), move interactions)
+    put(mut out, "metadata", finish(move metadata))
+    finish(move out)
+}

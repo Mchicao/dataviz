@@ -1,0 +1,112 @@
+namespace dv.render_plan
+
+priv struct Dimension {
+    order: u64
+    target: str
+}
+
+pub fn analysis_plan(visual: std.json.Value) -> std.json.Value {
+    let kind = text(visual, "kind")
+    if (kind != "decomposition_tree" && kind != "key_influencers") || is_absent(visual, "query") { return visual.clone() }
+    if project_analysis(visual, kind == "key_influencers") is .Some(projected) { return projected.clone() }
+    let out = visual.clone()
+    set_member(mut out, "query", .Null)
+    out
+}
+
+priv fn selected(query: std.json.Value, target: str) -> Option<u64> {
+    let .Some(parts) = split_once(target, ":") else { return .None }
+    let items = array(query, "select")
+    for i in 0..items.len() {
+        if items[i].get_view("alias") is .Some(alias) {
+            if alias.as_str() is .Some(name) && name == parts.1 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn dimensions(roles: std.json.Value) -> Vec<Dimension> {
+    let out: Vec<Dimension> = []
+    if roles is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key == "x_axis" || key.starts_with("x_axis_") {
+                let order: Option<u64> = if key == "x_axis" { .None } else { try std.num.parse_u64(key["x_axis_".len()..]) }
+                out.push(Dimension { order: order ?? 1, target: values.get(i).as_str() ?? "" })
+            }
+        }
+    }
+    out.sort_by { a, b => a.order.cmp(b.order) }
+    out
+}
+
+priv fn contains_value(items: [std.json.Value], value: std.json.Value) -> bool {
+    for item in items {
+        if equal(item, value) { return true }
+    }
+    false
+}
+
+priv fn is_factor(expression: std.json.Value) -> bool {
+    let name = text(expression, "name")
+    let operands = array(expression, "children")
+    text(expression, "kind") == "agg" && (name == "avg" || name == "sum") && operands.len() == 1
+        && text(operands[0], "kind") == "field_ref"
+}
+
+priv fn explained_fields(query: std.json.Value, roles: std.json.Value, target: u64, influencers: bool) -> Option<Vec<std.json.Value>> {
+    let items = array(query, "select")
+    let out: Vec<std.json.Value> = []
+    for dimension in dimensions(roles) {
+        let .Some(position) = selected(query, dimension.target) else { return .None }
+        let expression = member_copy(items[position], "expression")
+        let plain = text(expression, "kind") == "field_ref" && contains_value(array(query, "group_by"), expression)
+        if equal(items[position], items[target]) || !(plain || (influencers && is_factor(expression))) { return .None }
+        let entry = members()
+        put(mut entry, "alias", member_copy(items[position], "alias"))
+        put(mut entry, "entity", member_copy(expression, "entity"))
+        put(mut entry, "name", member_copy(expression, "name"))
+        out.push(finish(move entry))
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn project_analysis(visual: std.json.Value, influencers: bool) -> Option<std.json.Value> {
+    let roles = member_copy(visual, "data_roles")
+    let query = member_copy(visual, "query")
+    let .Some(target) = selected(query, text(roles, "value")) else { return .None }
+    if roles.get_view("value_2").is_some() || !is_absent(query, "limit") { return .None }
+    let .Some(fields) = explained_fields(query, roles, target, influencers) else { return .None }
+    let expression = member_copy(array(query, "select")[target], "expression")
+    let grouped = contains_value(array(query, "group_by"), expression)
+    let kind = text(expression, "kind").to_owned()
+    let out = visual.clone()
+    if influencers {
+        if kind != "field_ref" || !grouped { return .None }
+        let select: Vec<std.json.Value> = []
+        for item in array(query, "select") {
+            if text(item, "alias") == "__observations" { return .None }
+            select.push(item.clone())
+        }
+        let count = members()
+        put_text(mut count, "alias", "__observations")
+        put(mut count, "expression", expression_node("agg", "count", "", [expression]))
+        select.push(finish(move count))
+        set_member(mut query, "select", list_json(move select))
+        set_member(mut roles, "observations", text_json("field:__observations"))
+        set_member(mut out, "query", move query)
+        set_member(mut out, "data_roles", move roles)
+        return .Some(out)
+    }
+    if grouped || (kind != "agg" && kind != "measure_ref") { return .None }
+    let only = array(query, "select")[target].clone()
+    set_member(mut query, "select", list_json([only]))
+    set_member(mut query, "group_by", empty_list())
+    set_member(mut query, "sort_by", empty_list())
+    let value = members()
+    put(mut value, "value", member_copy(roles, "value"))
+    set_member(mut out, "query", move query)
+    set_member(mut out, "data_roles", finish(move value))
+    set_member(mut out, "explain_by", list_json(fields.clone()))
+    .Some(out)
+}

@@ -1,0 +1,203 @@
+namespace dv.service_insight
+
+pub struct AnalysisSettings {
+    policy: QueryPolicy
+    ttl_seconds: i64
+}
+
+pub fn AnalysisSettings.new(policy: QueryPolicy, snapshot_ttl_seconds: i64) -> AnalysisSettings fails { dv.service_core.ServiceError } {
+    if snapshot_ttl_seconds < 1 || snapshot_ttl_seconds > 3600 { fail bad_request("snapshot_ttl_seconds must be between 1 and 3600.") }
+    AnalysisSettings { policy: policy.clone(), ttl_seconds: snapshot_ttl_seconds }
+}
+
+pub shareable service SourceObserver {
+    fn wired() -> bool { true }
+    fn observe(principal: dv.service_core.Principal, project_id: str, version_id: str, datasource: str) -> Option<SourceObservation> fails { dv.service_core.ServiceError };
+}
+
+pub layer SourceObserver.Absent: SourceObserver {
+    fn wired() -> bool { false }
+    fn observe(principal: dv.service_core.Principal, project_id: str, version_id: str, datasource: str) -> Option<SourceObservation> fails { dv.service_core.ServiceError } { .None }
+}
+
+pub fn authorize_analysis(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> dv.service_http.ResourceRef
+    needs { Authorization, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let project = trimmed(project_id)
+    if project.is_empty() { fail dv.service_core.ServiceError.access_denied() }
+    require_active_and_scope(principal, .Read, Instant.now())?
+    let resource = dv.service_http.ResourceRef.project(principal, project)
+    resource.version_id = version_id.clone()
+    Authorization.authorize(principal, .Read, resource)?
+    resource
+}
+
+priv fn policy_ref(settings: AnalysisSettings, principal: dv.service_core.Principal, project_id: str, version_id: str) -> str
+    needs { AuthoringStore } fails { dv.service_core.ServiceError } {
+    let grants = AuthoringStore.authorization_grants(principal.tenant_id, principal.id, principal.tenant_id, .Some(project_id.clone()), .Some(version_id.clone()))?
+    let identity = Record.new()
+    identity.put("tenant", text_value(principal.tenant_id))
+    identity.put("issuer", text_value(principal.issuer))
+    identity.put("email", optional_value(principal.email))
+    let out = Record.new()
+    out.put("principal", text_value(principal.id))
+    out.put("roles", text_list(sorted_set(grants.roles)))
+    out.put("grants", text_list(sorted_set(grants.permissions)))
+    out.put("identity", identity.finish())
+    out.put("query_policy", settings.policy.to_value())
+    analysis_checksum(out.finish())?
+}
+
+priv fn stored_analysis(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> StoredAnalysis
+    needs { Authorization, AnalysisRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let resource = authorize_analysis(principal, project_id, .None)?
+    if !AnalysisRecords.wired() { fail no_persistence() }
+    let project = resource.project_id ?? ""
+    let record = AnalysisRecords.get(principal, project, snapshot_id)?
+    if !belongs_to(record, principal, project, snapshot_id) { fail dv.service_core.ServiceError.access_denied() }
+    record
+}
+
+pub fn validate_analysis(settings: AnalysisSettings, principal: dv.service_core.Principal, snapshot: AnalysisSnapshot)
+    needs { Authorization, AuthoringStore, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    if snapshot.tenant_id != principal.tenant_id || !Instant.now().is_before(snapshot.expires_at) { fail dv.service_core.ServiceError.access_denied() }
+    let _ = authorize_analysis(principal, snapshot.project_id, .Some(snapshot.version_ref.clone()))?
+    let version = AuthoringStore.get_version(principal.tenant_id, snapshot.version_ref)?
+    if version.project_id != snapshot.project_id { fail dv.service_core.ServiceError.access_denied() }
+    if policy_ref(settings, principal, snapshot.project_id, snapshot.version_ref)? != snapshot.policy_ref { fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub fn get_analysis(settings: AnalysisSettings, principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> AnalysisSnapshot
+    needs { Authorization, AuthoringStore, AnalysisRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let record = stored_analysis(principal, project_id, snapshot_id)?
+    validate_analysis(settings, principal, record.snapshot)?
+    record.snapshot.clone()
+}
+
+pub fn replay_analysis(settings: AnalysisSettings, principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> AnalysisSnapshot
+    needs { Authorization, AuthoringStore, AnalysisRecords, SourceObserver, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let record = stored_analysis(principal, project_id, snapshot_id)?
+    let query = QuerySpec.from_value(record.query)?
+    run_analysis(settings, principal, project_id, query, AnalysisSource { version_id: .Some(record.snapshot.version_ref.clone()), replay_of: .Some(snapshot_id.clone()) })?
+}
+
+pub fn analysis_context(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value
+    needs { Authorization, AuthoringStore, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let resource = authorize_analysis(principal, project_id, version_id)?
+    let head = AuthoringStore.get_authoring_head(principal, resource.project_id ?? "")?
+    let head_id = text_at(head, "id") ?? fail bad_request("authoring head is missing")
+    if version_id is .Some(requested) && requested != head_id { fail bad_request("El contexto del agente requiere la versión head actual.") }
+    let semantic = member(head, "semantic")
+    if !semantic.is_object() { fail bad_request("No hay modelo semántico disponible.") }
+    let out = Record.new()
+    out.put("version_id", text_value(head_id))
+    out.put("semantic_model", move semantic)
+    out.finish()
+}
+
+pub struct AnalysisSource {
+    pub version_id: Option<str> = .None
+    pub replay_of: Option<str> = .None
+}
+
+priv fn resolved_version(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> str
+    needs { AuthoringStore } fails { dv.service_core.ServiceError } {
+    let out = if version_id is .Some(found) { found.clone() } else { text_of(AuthoringStore.get_authoring_head(principal, project_id)?, "id") }
+    if is_blank(out) { fail bad_request("version_id is required.") }
+    out
+}
+
+pub fn run_analysis(settings: AnalysisSettings, principal: dv.service_core.Principal, project_id: str, query: QuerySpec, source: AnalysisSource) -> AnalysisSnapshot
+    needs { Authorization, AuthoringStore, AnalysisRecords, SourceObserver, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let resource = authorize_analysis(principal, project_id, source.version_id)?
+    let project = resource.project_id ?? ""
+    let planned = settings.policy.plan(query)?
+    let version_id = resolved_version(principal, project, source.version_id)?
+    let version = AuthoringStore.get_version(principal.tenant_id, version_id)?
+    if version.project_id != project { fail dv.service_core.ServiceError.access_denied() }
+    let _ = authorize_analysis(principal, project_id, .Some(version_id.clone()))?
+    let policy = policy_ref(settings, principal, project, version_id)?
+    let planned_value = planned.query.to_value()
+    let result = AuthoringStore.execute_query(principal.tenant_id, version_id, planned_value, principal)?
+    for row in result.rows {
+        if row is .Object { values, .. } {
+            for i in 0..values.len() {
+                if !is_scalar(values.get(i)) { fail bad_request("The result contains a non-scalar value.") }
+            }
+        }
+    }
+    let query_hash = analysis_checksum(planned_value)?
+    let datasource = planned.query.from_datasource.clone()
+    let content_hash = table_checksum(result.columns, result.rows)?
+    let _ = authorize_analysis(principal, project_id, .Some(version_id.clone()))?
+    if policy_ref(settings, principal, project, version_id)? != policy { fail dv.service_core.ServiceError.access_denied() }
+    let now = Instant.now()
+    let observation = SourceObserver.observe(principal, project, version_id, datasource)?
+    if observation is .Some(seen) && (now.is_before(seen.checked_at) || seen.version_id != version_id || seen.datasource != datasource) {
+        fail bad_request("Atestación de origen inválida.")
+    }
+    let snapshot = assembled_snapshot(settings, principal, Outcome {
+        project, version_id, datasource, policy, query_hash, content_hash, now, observation, applied: planned.applied.clone(),
+        columns: result.columns.clone(), rows: result.rows.clone(),
+    })?
+    snapshot.validate()?
+    if AnalysisRecords.wired() {
+        AnalysisRecords.save(principal, StoredAnalysis {
+            principal_id: principal.id.clone(), query: planned_value, snapshot: snapshot.clone(), replay_of: source.replay_of.clone(),
+        })?
+    }
+    validate_analysis(settings, principal, snapshot)?
+    snapshot
+}
+
+priv struct Outcome {
+    project: str
+    version_id: str
+    datasource: str
+    policy: str
+    query_hash: str
+    content_hash: str
+    now: Instant
+    observation: Option<SourceObservation>
+    applied: Vec<str>
+    columns: Vec<str>
+    rows: Vec<std.json.Value>
+}
+
+priv fn assembled_snapshot(settings: AnalysisSettings, principal: dv.service_core.Principal, outcome: Outcome) -> AnalysisSnapshot
+    needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let source_ref = "version:${outcome.version_id}/datasource:${outcome.datasource}"
+    let freshness = evaluate_freshness(outcome.observation, outcome.now)
+    let expires_at = outcome.now.plus_seconds(settings.ttl_seconds)
+    let checked: Option<Instant> = .None
+    let valid_until: Option<Instant> = .None
+    if outcome.observation is .Some(seen) {
+        checked = .Some(seen.checked_at)
+        valid_until = .Some(seen.valid_until)
+        if freshness == FreshnessStatus.Fresh { expires_at = expires_at.earlier(seen.valid_until) }
+    }
+    AnalysisSnapshot {
+        snapshot_id: random_uuid()?,
+        tenant_id: principal.tenant_id.clone(),
+        project_id: outcome.project.clone(),
+        query_hash: outcome.query_hash.clone(),
+        version_ref: outcome.version_id.clone(),
+        created_at: outcome.now,
+        expires_at,
+        source_refs: [source_ref.clone()],
+        policy_ref: outcome.policy.clone(),
+        columns: outcome.columns.clone(),
+        rows: outcome.rows.clone(),
+        evidence: [AnalysisEvidence {
+            evidence_id: "query:${outcome.query_hash[..16]}:${outcome.content_hash[..16]}",
+            source_ref: source_ref.clone(),
+            observed_at: outcome.now,
+            content_hash: outcome.content_hash.clone(),
+            query_ref: .Some(outcome.query_hash.clone()),
+        }],
+        freshness,
+        source_checked_at: checked,
+        source_valid_until: valid_until,
+        lineage_refs: ["version:${outcome.version_id}", source_ref],
+        policy_decisions: outcome.applied.clone(),
+    }
+}

@@ -1,0 +1,162 @@
+namespace dv.service_motion
+
+priv const BUILD_FAILED: str = "FFrames no pudo compilar offline/locked; revisar dependencias locales"
+
+test "a scripted render is verified, recorded and delivered" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(Script { approvals: 2, ..script() }) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .Some("owner"))?
+            worker.claim(job.job_id)?
+            let metadata = worker.execute(job.job_id, true)?
+            assert member(metadata, "status").as_str() == .Some("completed")
+            assert member(metadata, "render_verified").as_bool() == .Some(true)
+            assert member(metadata, "inspection_passed").as_bool() == .Some(true)
+            assert member(metadata, "engine").as_str() == .Some("fframes")
+            assert member(metadata, "output").as_str() == .Some("out.mp4")
+            assert member(metadata, "output_sha256").as_str() == .Some(digest("scripted video"))
+            assert member(metadata, "attempts").as_u64() == .Some(1)
+            assert render(member(metadata, "probe"), CANONICAL) == "{\"streams\":[$VIDEO_STREAM]}"
+            let entries = some(JsonFields.read(metadata))?.entries.clone()
+            let tail: Vec<str> = [entries[i].key.clone() for i in entries.len() - 11..entries.len()]
+            assert std.text.join(tail, " ")
+                == "audio annotation_semantics job_id principal_id spec_hash status attempts inspection_passed output output_sha256 probe"
+            assert text_of(worker.get_output(job.job_id)?)? == "scripted video"
+            assert text_of(join_path(job.directory, "inspection.json"))? == "{}\n"
+            assert text_of(join_path(job.directory, "build.log"))? == "scripted"
+            assert text_of(join_path(job.directory, "render.json"))?.contains("\"render_verified\": true")
+            assert member(member(some(read_json(join_path(job.directory, "state.json")))?, "result"), "status").as_str() == .Some("completed")
+            assert shown(try worker.release_claim(job.job_id)) == "ok"
+            assert status(worker, job.job_id)? == "completed"
+            write_text(join_path(job.directory, "out.mp4"), "replaced")?
+            assert shown(try worker.get_output(job.job_id)) == "${DENIED_CODE}vídeo ausente o modificado"
+        }
+    }
+}
+
+test "every child gets the declared command, budget and directory" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(Script { approvals: 2, ..script() }) } {
+            install()?
+            let own = std.BTreeMap.new<str, str>()
+            own.insert("DATAVIZ_FAKE_MODE", "1")
+            let worker = MotionWorker.open(MotionWorkerOptions { build_environment: own, max_output_bytes: 77, ..stage_options() })?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            let _ = worker.execute(job.job_id, true)?
+            let commands: Vec<JobCommand> = []
+            Stage.change { mut held => commands = held.commands.clone() }
+            let lines: Vec<str> = ["${command.program} ${std.text.join(command.arguments, " ")} | ${command.timeout_ms}" for command in commands]
+            let engine = join_path(job.directory, "engine")
+            assert lines.len() == 4
+            assert lines[0] == "/w/bin/cargo build --release --locked --offline --target-dir /w/jobs/cargo-target | 600000"
+            assert lines[1] == "$engine inspect --fail-on warning --json | 120000"
+            assert lines[2] == "$engine render -o out.mp4 | 600000"
+            assert lines[3]
+                == "/w/bin/ffprobe -v error -show_entries stream=codec_type,width,height,nb_frames,duration -of json ${job.directory}/out.mp4 | 30000"
+            for i in 0..3 {
+                assert commands[i].directory == job.directory
+                assert commands[i].own_group
+                assert commands[i].max_output_bytes == 77
+                assert std.text.join(commands[i].environment ?? [], ",") == "DATAVIZ_FAKE_MODE=1"
+            }
+            assert commands[3].environment.is_none()
+        }
+    }
+}
+
+test "build failures are recorded and mark the job failed" {
+    let cases: Vec<(Fault, str)> = [
+        (Fault.BuildFails, BUILD_FAILED),
+        (Fault.BuildWritesNothing, "FFrames no produjo el binario esperado"),
+        (Fault.TimedOut, "FFrames excedió el tiempo de ejecución"),
+        (Fault.OutputLimit, "FFrames excedió el límite de salida"),
+        (Fault.InspectFails, "inspect no aprobó el bundle; el vídeo no se renderizó"),
+    ]
+    for (fault, message) in cases {
+        provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+            provide { ScriptedStage(Script { fault, ..script() }) } {
+                install()?
+                let worker = MotionWorker.open(stage_options())?
+                let snapshot = single_snapshot()?
+                let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+                assert shown(try worker.execute(job.job_id, false)) == "$UNAVAILABLE_CODE$message"
+                assert status(worker, job.job_id)? == "failed"
+                assert field(worker, job.job_id, "error")?.as_str() == .Some(message.clone())
+                assert shown(try worker.execute(job.job_id, false)) == "$INVALID_CODE$NOT_PREPARED"
+            }
+        }
+    }
+}
+
+test "a missing Cargo.lock or cargo stops before any child runs" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let snapshot = single_snapshot()?
+            let worker = MotionWorker.open(MotionWorkerOptions { cargo_lock: .None, ..stage_options() })?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            assert shown(try worker.execute(job.job_id, false))
+                == "${UNAVAILABLE_CODE}falta Cargo.lock revisado; no se resolverán dependencias online"
+            let bare = MotionWorker.open(MotionWorkerOptions { program_directories: [], ..stage_options() })?
+            let other = bare.prepare(spec_for(snapshot)?, snapshot, .None)?
+            assert shown(try bare.execute(other.job_id, false)) == "${UNAVAILABLE_CODE}cargo no disponible"
+            let ran: u64 = 0
+            Stage.change { mut held => ran = held.commands.len() }
+            assert ran == 0
+        }
+    }
+}
+
+test "a probe mismatch, a probe timeout or a missing video fails closed" {
+    let small = "{\"streams\":[{\"codec_type\":\"video\",\"width\":1280,\"height\":720,\"nb_frames\":\"120\",\"duration\":\"4.000000\"}]}"
+    let cases: Vec<(Script, str)> = [
+        (Script { approvals: 2, probe: small, ..script() }, "${UNAVAILABLE_CODE}MP4 no coincide con dimensiones y frames declarados"),
+        (Script { approvals: 2, probe: "not json", ..script() }, "${INVALID_CODE}Expecting value"),
+        (Script { approvals: 2, has_video: false, ..script() }, "${UNAVAILABLE_CODE}FFrames no produjo un MP4 verificable"),
+        (Script { approvals: 2, fault: Fault.ProbeTimedOut, ..script() }, "500 INTERNAL_ERROR Internal service error."),
+    ]
+    for (plan, expected) in cases {
+        provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+            provide { ScriptedStage(plan) } {
+                install()?
+                let worker = MotionWorker.open(stage_options())?
+                let snapshot = single_snapshot()?
+                let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+                assert shown(try worker.execute(job.job_id, true)) == expected
+                assert status(worker, job.job_id)? == "failed"
+                assert field(worker, job.job_id, "output_sha256")?.is_null()
+                assert shown(try worker.get_output(job.job_id)) == "${UNAVAILABLE_CODE}el job no contiene un vídeo aprobado"
+            }
+        }
+    }
+}
+
+test "an internal failure is stored only as the generic worker error" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(Script { approvals: 2, fault: Fault.ProbeTimedOut, ..script() }) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            assert shown(try worker.execute(job.job_id, true)).starts_with("500 ")
+            assert field(worker, job.job_id, "error")?.as_str() == .Some("fallo inesperado del worker")
+        }
+    }
+}
+
+test "an approval revoked between the checks stops the render" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(Script { approvals: 1, ..script() }) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            assert shown(try worker.execute(job.job_id, true)) == "${DENIED_CODE}aprobación revocada"
+            assert status(worker, job.job_id)? == "failed"
+            assert field(worker, job.job_id, "error")?.as_str() == .Some("aprobación revocada")
+        }
+    }
+}

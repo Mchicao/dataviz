@@ -1,0 +1,164 @@
+namespace dv.service_migration
+
+pub service MaintenanceStore {
+    fn prune_terminal_jobs(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
+    fn prune_settled_proposals(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
+    fn prune_api_usage(tenant_id: str, older_than: std.time.Duration, now: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
+    fn collect_snapshot_garbage(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError };
+    fn collect_abandoned_uploads(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
+    fn clean_abandoned_staging() -> u64 fails { dv.service_core.ServiceError };
+}
+
+pub service ExpiredDocuments {
+    fn purge_documents(tenant_id: str, as_of: std.time.Timestamp) -> u64 fails { dv.service_core.ServiceError };
+}
+
+pub service ExpiredAnalyses {
+    fn purge_analyses(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError };
+}
+
+pub layer ExpiredAnalyses.Absent: ExpiredAnalyses {
+    fn purge_analyses(tenant_id: str, as_of: std.time.Timestamp) fails { dv.service_core.ServiceError } { let _ = tenant_id.len(); let _ = as_of }
+}
+
+@derive(Copy, Eq)
+priv enum Pass {
+    Purge
+    Jobs
+    Proposals
+    ApiUsage
+    SnapshotGarbage
+}
+
+priv fn pass_name(pass: Pass) -> str {
+    match pass {
+        .Purge => "purge",
+        .Jobs => "jobs",
+        .Proposals => "proposals",
+        .ApiUsage => "api_usage",
+        .SnapshotGarbage => "gc",
+    }
+}
+
+@derive(Copy)
+priv struct Schedule {
+    pass: Pass
+    interval: f64
+}
+
+pub struct MaintenancePass {
+    priv tenants: Vec<str>
+    priv schedules: Vec<Schedule>
+}
+
+pub fn MaintenancePass.new(tenants: Vec<str>, intervals: MaintenanceIntervals) -> MaintenancePass fails { Misconfigured } {
+    let schedules: Vec<Schedule> = []
+    let configured: Vec<(Pass, Option<f64>)> = [
+        (.Purge, intervals.purge_seconds),
+        (.Jobs, intervals.jobs_seconds),
+        (.Proposals, intervals.proposals_seconds),
+        (.ApiUsage, intervals.api_usage_seconds),
+        (.SnapshotGarbage, intervals.gc_seconds),
+    ]
+    for (pass, wanted) in configured {
+        let .Some(interval) = wanted else { continue }
+        if !(interval > 0.0) { fail misconfigured("interval_seconds must be positive") }
+        if pass == Pass.SnapshotGarbage && (!std.f64.is_finite(interval) || interval < 1.0) { fail misconfigured("gc_seconds must be finite and >= 1") }
+        schedules.push(Schedule { pass, interval })
+    }
+    MaintenancePass { tenants: tenants.clone(), schedules }
+}
+
+priv fn take_due(maintenance: MaintenancePass, mut last_runs: std.BTreeMap<str, f64>, now: f64) -> Vec<Schedule> {
+    let due: Vec<Schedule> = []
+    for schedule in maintenance.schedules {
+        let name = pass_name(schedule.pass)
+        if last_runs.get_cloned(name) is .Some(last) && now - last < schedule.interval { continue }
+        last_runs.insert(name, now)
+        due.push(schedule)
+    }
+    due
+}
+
+priv fn prune_horizon(seconds: f64) -> Option<std.time.Duration> {
+    if !(seconds >= 0.0) || seconds >= 9000000000.0 { return .None }
+    .Some(std.time.nanos(to_nanoseconds(seconds)))
+}
+
+priv fn prune(tenants: Vec<str>, schedule: Schedule, as_of: std.time.Timestamp) needs { MaintenanceStore, std.Log, std.sys.Random } {
+    let table = pass_name(schedule.pass)
+    let horizon = prune_horizon(schedule.interval)
+    for tenant in tenants {
+        let .Some(older_than) = horizon else {
+            std.Log.error("maintenance_prune_failed", [.Str("table", table), .Str("tenant", tenant)])
+            continue
+        }
+        let outcome = match schedule.pass {
+            .Jobs => try MaintenanceStore.prune_terminal_jobs(tenant, older_than, as_of),
+            .Proposals => try MaintenanceStore.prune_settled_proposals(tenant, older_than, as_of),
+            _ => try MaintenanceStore.prune_api_usage(tenant, older_than, as_of),
+        }
+        match outcome {
+            .Ok(0) => {}
+            .Ok(pruned) => std.Log.info("maintenance_prune", [.Str("table", table), .Str("tenant", tenant), .Uint("pruned", pruned)]),
+            .Err(error) => {
+                dv.store_platform.log_internal(error)
+                std.Log.error("maintenance_prune_failed", [.Str("table", table), .Str("tenant", tenant), .Str("error_code", error.code)])
+            }
+        }
+    }
+}
+
+priv fn purge(tenants: Vec<str>, as_of: std.time.Timestamp) needs { ExpiredDocuments, std.Log, std.sys.Random } {
+    for tenant in tenants {
+        match (try ExpiredDocuments.purge_documents(tenant, as_of)) {
+            .Ok(0) => {}
+            .Ok(purged) => std.Log.info("maintenance_purge", [.Str("tenant", tenant), .Uint("purged", purged)]),
+            .Err(error) => {
+                dv.store_platform.log_internal(error)
+                std.Log.error("maintenance_purge_failed", [.Str("tenant", tenant), .Str("error_code", error.code)])
+            }
+        }
+    }
+}
+
+priv fn collect_garbage(tenants: Vec<str>, as_of: std.time.Timestamp) needs { ExpiredAnalyses, MaintenanceStore, std.Log, std.sys.Random } {
+    for tenant in tenants {
+        if (try MaintenanceStore.collect_snapshot_garbage(tenant, as_of)) is .Err(error) {
+            dv.store_platform.log_internal(error)
+            std.Log.error("maintenance_snapshot_gc_failed", [.Str("tenant", tenant), .Str("error_code", error.code)])
+        }
+        match (try MaintenanceStore.collect_abandoned_uploads(tenant, as_of)) {
+            .Ok(0) => {}
+            .Ok(removed) => std.Log.info("maintenance_upload_gc", [.Str("tenant", tenant), .Uint("removed", removed)]),
+            .Err(error) => {
+                dv.store_platform.log_internal(error)
+                std.Log.error("maintenance_upload_gc_failed", [.Str("tenant", tenant), .Str("error_code", error.code)])
+            }
+        }
+        if (try ExpiredAnalyses.purge_analyses(tenant, as_of)) is .Err(error) {
+            dv.store_platform.log_internal(error)
+            std.Log.error("maintenance_analysis_gc_failed", [.Str("tenant", tenant), .Str("error_code", error.code)])
+        }
+    }
+    match (try MaintenanceStore.clean_abandoned_staging()) {
+        .Ok(0) => {}
+        .Ok(removed) => std.Log.info("abandoned_staging_removed", [.Uint("removed", removed)]),
+        .Err(error) => {
+            dv.store_platform.log_internal(error)
+            std.Log.error("maintenance_staging_cleanup_failed", [.Str("error_code", error.code)])
+        }
+    }
+}
+
+priv fn run_schedules(tenants: Vec<str>, due: Vec<Schedule>) needs { ExpiredAnalyses, ExpiredDocuments, MaintenanceStore, std.Log, std.sys.Clock, std.sys.Random } {
+    if due.is_empty() { return }
+    let as_of = dv.service_core.Moment.now().at
+    for schedule in due {
+        match schedule.pass {
+            .Purge => purge(tenants, as_of),
+            .SnapshotGarbage => collect_garbage(tenants, as_of),
+            .Jobs | .Proposals | .ApiUsage => prune(tenants, schedule, as_of),
+        }
+    }
+}

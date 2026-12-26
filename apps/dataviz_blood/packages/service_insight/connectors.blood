@@ -1,0 +1,111 @@
+namespace dv.service_insight
+
+pub struct EnterpriseBindingInfo {
+    pub tenant_id: str
+    pub source_id: str
+    pub allowed_principals: Vec<str>
+    pub scope: str
+    pub ttl_seconds: i64
+}
+
+pub struct EnterpriseReadContext {
+    pub tenant_id: str
+    pub principal_id: str
+    pub max_records: u64 = 500
+    pub max_pages: u64 = 10
+}
+
+pub struct EnterpriseEvidenceRecord {
+    pub tenant_id: str
+    pub source_id: str
+    pub connector_id: str
+    pub record_id: str
+    pub kind: str
+    pub title: str
+    pub text: str
+    pub source_url: str
+    pub observed_at: Instant
+    pub source_updated_at: Option<str>
+    pub expires_at: Instant
+    pub allowed_principals: Vec<str>
+    pub scope: str
+    pub content_hash: str
+}
+
+pub struct EnterpriseReadResult {
+    pub records: Vec<EnterpriseEvidenceRecord>
+    pub complete: bool
+    pub stopped_reason: str
+    pub pages_read: u64
+    pub warnings: Vec<str>
+}
+
+pub struct ConnectorAccess {
+    pub base_url: str = ""
+    pub allowed_hosts: Vec<str> = []
+    pub token: str = ""
+}
+
+impl std.Show for ConnectorAccess {
+    fn show(x: Self, mut out: str) { out.push("ConnectorAccess { base_url: ${x.base_url}, token: [REDACTED] }") }
+}
+
+pub struct ResolvedConnector {
+    pub binding: EnterpriseBindingInfo
+    pub binding_generation: Option<i64> = .None
+    pub access: ConnectorAccess = ConnectorAccess {}
+}
+
+pub shareable service EnterpriseConnectors {
+    fn resolve(tenant_id: str, project_id: str, source_id: str) -> ResolvedConnector fails { dv.service_core.ServiceError };
+    fn read(
+        connector: ResolvedConnector,
+        context: EnterpriseReadContext,
+        checkpoint: (std.json.Value) -> Result<(), dv.service_core.ServiceError>,
+        is_cancelled: () -> bool,
+    ) -> EnterpriseReadResult fails { dv.service_core.ServiceError };
+}
+
+pub shareable service BindingCredentials {
+    fn wired() -> bool { true }
+    fn binding_generation(tenant_id: str, project_id: str, source_id: str) -> i64 fails { dv.service_core.ServiceError };
+    fn allowed_principals(tenant_id: str, project_id: str, source_id: str) -> Option<Vec<str>> fails { dv.service_core.ServiceError };
+    fn disallowed_sources_for_reader(tenant_id: str, project_id: str, principal_id: str) -> Vec<str> fails { dv.service_core.ServiceError };
+    fn validate_commit(tenant_id: str, project_id: str, source_id: str, expected_generation: i64, document_readers: Vec<Vec<str>>) fails { dv.service_core.ServiceError };
+    fn invalidate_binding(tenant_id: str, project_id: str, source_id: str) fails { dv.service_core.ServiceError };
+}
+
+pub layer BindingCredentials.Absent: BindingCredentials {
+    fn wired() -> bool { false }
+    fn binding_generation(tenant_id: str, project_id: str, source_id: str) -> i64 fails { dv.service_core.ServiceError } { 0 }
+    fn allowed_principals(tenant_id: str, project_id: str, source_id: str) -> Option<Vec<str>> fails { dv.service_core.ServiceError } { .None }
+    fn disallowed_sources_for_reader(tenant_id: str, project_id: str, principal_id: str) -> Vec<str> fails { dv.service_core.ServiceError } { [] }
+    fn validate_commit(tenant_id: str, project_id: str, source_id: str, expected_generation: i64, document_readers: Vec<Vec<str>>) fails { dv.service_core.ServiceError } {}
+    fn invalidate_binding(tenant_id: str, project_id: str, source_id: str) fails { dv.service_core.ServiceError } {}
+}
+
+priv fn evidence_document(record: EnterpriseEvidenceRecord) -> EnterpriseDocument fails { dv.service_core.ServiceError } {
+    let updated_at: Option<Instant> = .None
+    if record.source_updated_at is .Some(raw) {
+        updated_at = .Some(Instant.parse(raw) ?? fail bad_request("source_updated_at must be timezone-aware (UTC)"))
+    }
+    let out = EnterpriseDocument {
+        id: record.record_id.clone(), source_id: record.source_id.clone(), title: record.title.clone(), text: record.text.clone(),
+        source_url: record.source_url.clone(), kind: record.kind.clone(), updated_at, observed_at: record.observed_at, expires_at: .Some(record.expires_at),
+        readers: record.allowed_principals.clone(),
+    }
+    out.validate()?
+    out
+}
+
+priv fn evidence_documents(records: Vec<EnterpriseEvidenceRecord>, tenant_id: str, source_id: str, principals: Vec<str>) -> Vec<EnterpriseDocument>
+    fails { dv.service_core.ServiceError } {
+    let out: Vec<EnterpriseDocument> = []
+    for record in records {
+        if record.tenant_id != tenant_id || record.source_id != source_id || record.allowed_principals != principals {
+            fail bad_request("Evidencia ajena al binding autorizado")
+        }
+        out.push(evidence_document(record)?)
+    }
+    out
+}

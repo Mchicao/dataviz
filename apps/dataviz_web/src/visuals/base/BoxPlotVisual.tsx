@@ -1,24 +1,18 @@
 import React from 'react';
 import type { VisualProps } from './types';
-import { formatScalar, getRole } from './data';
-import { truncateLabel } from './axisDensity';
+import { formatScalar, roleFormat } from './data';
 import {
-  ACCENT_COLOR,
-  AXIS_TEXT,
-  ChartFrame,
-  EmptyVisual,
-  GRID_COLOR,
-  formatAxis,
-  roleColumn,
-  useVisualMeta,
+  ACCENT_COLOR, AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, dateOrder, formatAxis, maxOf, minOf, roleColumn, tr, useVisualMeta,
 } from './chartPrimitives';
+import {
+  CategoryTicks, PlotAxes, familyRole, isField, isNumber, labelGutter, markSelection, measureRole, planCategories, rangeScale, textOf,
+} from './markPrimitives';
 
 interface BoxStats {
   label: string;
-  max: number;
   median: number;
-  min: number;
-  outliers: number[];
+  highFence: number;
+  lowFence: number;
   q1: number;
   q3: number;
   whiskerHigh: number;
@@ -46,10 +40,9 @@ function boxStats(label: string, values: number[]): BoxStats | null {
   const inliers = sorted.filter((v) => v >= lowFence && v <= highFence);
   return {
     label,
-    max: sorted.at(-1) ?? 0,
     median,
-    min: sorted[0] ?? 0,
-    outliers: sorted.filter((v) => v < lowFence || v > highFence),
+    highFence,
+    lowFence,
     q1,
     q3,
     whiskerHigh: inliers.length > 0 ? inliers.at(-1) ?? 0 : q3,
@@ -57,118 +50,104 @@ function boxStats(label: string, values: number[]): BoxStats | null {
   };
 }
 
-export const BoxPlotVisual: React.FC<VisualProps> = ({ visual }) => {
+const MAX_POINTS = 1500;
+
+export const BoxPlotVisual: React.FC<VisualProps> = (props) => {
+  const { visual } = props;
   const frame = useVisualMeta(visual);
-  const { sid, title, typeScale } = frame;
+  const { sid, title, typeScale, width, height } = frame;
 
-  const categoryRole = getRole(visual, ['category', 'x_axis', 'detail']);
-  const valueRole = getRole(visual, ['value', 'y_axis', 'y']);
+  const categoryRole = familyRole(visual, ['category', 'x_axis', 'row'], isField);
+  const detailRole = familyRole(visual, ['detail', 'series', 'color'], isField);
+  const valueRole = measureRole(visual, ['value', 'y_axis', 'y']);
   const labels = roleColumn(categoryRole);
-  const values = roleColumn(valueRole).map((cell) => (typeof cell === 'number' && Number.isFinite(cell) ? cell : null));
-
-  const groups = new Map<string, number[]>();
-  const single: number[] = [];
-  for (let i = 0; i < values.length; i += 1) {
-    const value = values[i];
-    if (value === null) {continue;}
-    const label = labels.length > 0 ? String(labels[i] ?? '') : '';
-    if (label) {
-      const group = groups.get(label) ?? [];
-      group.push(value);
-      groups.set(label, group);
-    } else {
-      single.push(value);
-    }
+  const values = roleColumn(valueRole);
+  const groups = new Map<string, { row: number; value: number }[]>();
+  for (const [row, value] of values.entries()) {
+    if (!isNumber(value)) {continue;}
+    const label = categoryRole ? textOf(labels[row]) : '';
+    const group = groups.get(label);
+    if (group) {group.push({ row, value });} else {groups.set(label, [{ row, value }]);}
   }
-  const boxes = (labels.length > 0
-    ? [...groups.entries()].map(([label, groupValues]) => boxStats(label, groupValues))
-    : [boxStats('', single)]).filter((box): box is BoxStats => box !== null);
-
-  if (boxes.length === 0) {
-    return <EmptyVisual className="dv-boxplot" reason="no data" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
+  const unordered = [...groups].flatMap(([label, points]) => {
+    const box = boxStats(label, points.map((point) => point.value));
+    return box ? [{ ...box, points }] : [];
+  });
+  if (unordered.length === 0) {
+    return <EmptyVisual className="dv-boxplot" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
-  const format = visual.format_string;
+  const boxes = dateOrder(unordered.map((box) => labels[box.points[0].row] ?? null)).map((index) => unordered[index]);
   const valueRef = valueRole?.ref ?? '';
-  const allValues = boxes.flatMap((box) => [...box.outliers, box.whiskerLow, box.whiskerHigh]);
-  const yMin = Math.min(...allValues);
-  const yMax = Math.max(...allValues);
-  const span = Math.max(yMax - yMin, 1);
-  const maxTickLen = Math.max(formatAxis(yMax, valueRef, format).length, formatAxis(yMin, valueRef, format).length);
-  const left = Math.min(Math.max(48, maxTickLen * 6.2 + 16), frame.width * 0.3);
+  const format = roleFormat(visual, valueRef);
+  const numbers = values.filter(isNumber);
+  const [low, high] = [minOf(numbers), maxOf(numbers)];
+  const fontSize = Math.max(7, 10 * typeScale);
   const right = 14;
-  const top = 16;
-  const bottom = 34;
-  const innerWidth = frame.width - left - right;
-  const innerHeight = frame.height - top - bottom;
-  const baseline = frame.height - bottom;
-  const yAt = (value: number) => top + ((yMax - value) / span) * innerHeight;
-  const bandWidth = innerWidth / boxes.length;
-  const boxWidth = Math.max(8, Math.min(64, bandWidth * 0.5));
-  const tickCount = Math.max(2, Math.min(6, Math.floor(innerHeight / 26)));
-  const ticks = Array.from({ length: tickCount }, (_, i) => yMin + (span * i) / (tickCount - 1));
-  const fontSz = Math.max(7, 10 * typeScale);
+  const top = 14;
+  const scale = rangeScale(low, high, Math.max(2, Math.min(6, Math.floor((height - 60) / 30))));
+  const left = Math.min(Math.max(40, labelGutter(scale.ticks.map((tick) => formatAxis(tick, valueRef, format)), fontSize)), width * 0.3);
+  const band = (width - left - right) / boxes.length;
+  const axis = planCategories(boxes.map((box) => box.label), width - left - right, height, fontSize);
+  const baseline = height - (categoryRole ? axis.height : 10);
+  const yAt = (value: number) => baseline - ((value - scale.min) / (scale.max - scale.min)) * (baseline - top);
+  const boxWidth = Math.max(4, Math.min(64, band * 0.5));
+  const showPoints = numbers.length <= MAX_POINTS;
+  const selection = markSelection(props);
+  const write = (value: number) => formatScalar(value, valueRef, format);
 
   return (
     <ChartFrame
       className="dv-boxplot"
-      desc={`box plot of ${valueRef} across ${boxes.length} group(s), overall range ${formatScalar(yMin, valueRef, format)} to ${formatScalar(yMax, valueRef, format)}; whiskers at 1.5x IQR.`}
-      height={frame.height}
+      desc={chartSummary(tr('diagrama de caja', 'box plot'), valueRef, boxes.length, `${write(low)} – ${write(high)}`)}
+      height={height}
       ref={frame.ref}
       sectionProps={{ 'data-boxplot-groups': boxes.length }}
       sid={sid}
       title={title}
       typeScale={typeScale}
-      width={frame.width}
+      width={width}
     >
-      {ticks.map((tick) => {
-        const y = yAt(tick);
-        return (
-          <g key={tick}>
-            <line x1={left} y1={y} x2={frame.width - right} y2={y} stroke={GRID_COLOR} strokeDasharray="3 3" />
-            <text x={left - 6} y={y + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={fontSz}>
-              {formatAxis(tick, valueRef, format)}
-            </text>
-          </g>
-        );
-      })}
-      {boxes.map((box, i) => {
-        const cx = left + i * bandWidth + bandWidth / 2;
+      <PlotAxes bottom={baseline} fontSize={fontSize} left={left} right={width - right} top={top}
+        y={{ at: yAt, format: (tick) => formatAxis(tick, valueRef, format), ticks: scale.ticks }} />
+      {boxes.map((box, index) => {
+        const cx = left + (index + 0.5) * band;
         const label = box.label || 'Total';
         const cap = boxWidth * 0.22;
+        const isOutlier = (value: number) => value < box.lowFence || value > box.highFence;
+        const outliers = box.points.filter((point) => isOutlier(point.value));
+        const { row } = box.points[0];
         return (
           <g data-boxplot-group={label} key={label}>
-            <line stroke={AXIS_TEXT} strokeWidth="1.2" x1={cx} x2={cx} y1={yAt(box.whiskerLow)} y2={yAt(box.q1)} />
-            <line stroke={AXIS_TEXT} strokeWidth="1.2" x1={cx} x2={cx} y1={yAt(box.q3)} y2={yAt(box.whiskerHigh)} />
-            <line stroke={AXIS_TEXT} strokeWidth="1.2" x1={cx - cap} x2={cx + cap} y1={yAt(box.whiskerLow)} y2={yAt(box.whiskerLow)} />
-            <line stroke={AXIS_TEXT} strokeWidth="1.2" x1={cx - cap} x2={cx + cap} y1={yAt(box.whiskerHigh)} y2={yAt(box.whiskerHigh)} />
+            <path d={`M${cx},${yAt(box.whiskerLow)}V${yAt(box.q1)}M${cx},${yAt(box.q3)}V${yAt(box.whiskerHigh)}M${cx - cap},${yAt(box.whiskerLow)}h${cap * 2}M${cx - cap},${yAt(box.whiskerHigh)}h${cap * 2}`} fill="none" stroke={AXIS_TEXT} strokeWidth="1.2" />
             <rect
               className="dv-boxplot-box"
               fill={ACCENT_COLOR}
-              fillOpacity="0.55"
-              height={Math.max(2, Math.abs(yAt(box.q1) - yAt(box.q3)))}
-              rx="2"
+              fillOpacity={selection.muted(row) ? 0.15 : 0.45}
+              height={Math.max(2, yAt(box.q1) - yAt(box.q3))}
+              stroke={ACCENT_COLOR}
               width={boxWidth}
               x={cx - boxWidth / 2}
-              y={Math.min(yAt(box.q1), yAt(box.q3))}
+              y={yAt(box.q3)}
+              {...selection.attrs(categoryRole, row, label)}
             >
-              <title>{`${label}: mediana ${formatScalar(box.median, valueRef, format)}, IQR ${formatScalar(box.q1, valueRef, format)}–${formatScalar(box.q3, valueRef, format)}, bigotes ${formatScalar(box.whiskerLow, valueRef, format)}–${formatScalar(box.whiskerHigh, valueRef, format)}, outliers ${box.outliers.length}`}</title>
+              <title>{`${label}: ${tr('mediana', 'median')} ${write(box.median)}, IQR ${write(box.q1)}–${write(box.q3)}, ${tr('bigotes', 'whiskers')} ${write(box.whiskerLow)}–${write(box.whiskerHigh)}, ${tr('atípicos', 'outliers')} ${outliers.length}`}</title>
             </rect>
-            <line data-boxplot-median={label} stroke="#172536" strokeWidth="2" x1={cx - boxWidth / 2} x2={cx + boxWidth / 2} y1={yAt(box.median)} y2={yAt(box.median)} />
-            {box.outliers.map((outlier, oi) => (
-              <circle className="dv-boxplot-outlier" cx={cx} cy={yAt(outlier)} fill="none" key={oi} r="2.5" stroke="#e15759" strokeWidth="1.2">
-                <title>{`${label}: outlier ${formatScalar(outlier, valueRef, format)}`}</title>
-              </circle>
-            ))}
-            <text textAnchor="middle" x={cx} y={baseline + 14} fill={AXIS_TEXT} fontSize={fontSz}>
-              <title>{label}</title>
-              {truncateLabel(label, 12)}
-            </text>
+            <line data-boxplot-median={label} pointerEvents="none" stroke="var(--dv-text, #172536)" strokeWidth="2" x1={cx - boxWidth / 2} x2={cx + boxWidth / 2} y1={yAt(box.median)} y2={yAt(box.median)} />
+            {(showPoints ? box.points : outliers).map((point) => {
+              const outlier = isOutlier(point.value);
+              const name = detailRole ? textOf(roleColumn(detailRole)[point.row]) : label;
+              return (
+                <circle className={outlier ? 'dv-boxplot-outlier' : 'dv-boxplot-point'} cx={cx} cy={yAt(point.value)} fill={outlier ? 'none' : AXIS_TEXT} fillOpacity={selection.muted(point.row) ? 0.1 : 0.35}
+                  key={point.row} r={outlier ? 2.5 : 1.8} stroke={outlier ? '#e15759' : undefined} strokeWidth={outlier ? 1.2 : undefined} {...selection.attrs(detailRole ?? categoryRole, point.row, name)}>
+                  <title>{`${name}: ${outlier ? `${tr('atípico', 'outlier')} ` : ''}${write(point.value)}`}</title>
+                </circle>
+              );
+            })}
           </g>
         );
       })}
-      <line x1={left} y1={baseline} x2={frame.width - right} y2={baseline} stroke="var(--dv-axis-line, #b9c2cb)" />
+      {categoryRole && <CategoryTicks categories={axis} fontSize={fontSize} xAt={(index) => left + (index + 0.5) * band} y={baseline} />}
     </ChartFrame>
   );
 };
-

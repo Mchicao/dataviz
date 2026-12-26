@@ -1,0 +1,217 @@
+namespace dv.service_query_check
+
+priv const JSON_LIMITS: dv.json.Limits = dv.json.Limits { max_depth: 2000, max_nodes: 10000000, max_string: 10000000, max_number_len: 400 }
+
+priv struct Canned {
+    model: str
+    snapshots: Vec<dv.service_query.PreparedSnapshot>
+    roles: Vec<str>
+    revoke_roles: bool = false
+    readable_checks: u64 = 1000
+    revision_after: Option<str> = .Some("rev")
+    unbound: Vec<str> = []
+    damaged: Vec<str> = []
+}
+
+pub shareable service Tally {
+    fn note(name: str) -> u64;
+    fn count(name: str) -> u64;
+}
+
+pub layer Tally.Memory: Tally {
+    let counts: std.sync.Mutex<std.BTreeMap<str, u64>> = std.sync.Mutex.new(std.BTreeMap.new<str, u64>())
+
+    fn note(name: str) -> u64 {
+        counts.with { mut held => {
+            let next = (held.get_cloned(name) ?? 0) + 1
+            held.insert(name.clone(), next)
+            next
+        } }
+    }
+
+    fn count(name: str) -> u64 { counts.with { mut held => held.get_cloned(name) ?? 0 } }
+}
+
+pub layer dv.service_query.QueryReads.Canned(canned: Canned): dv.service_query.QueryReads needs { Tally, std.sys.Clock } {
+    fn lifecycle_lease(tenant: str) { let _ = Tally.note("lease") }
+    fn end_lifecycle_lease(tenant: str) { let _ = Tally.note("release") }
+    fn version_state(tenant: str, principal: str, version: str) -> dv.service_query.VersionState {
+        let check = Tally.note("access")
+        dv.service_query.VersionState { revision: if check > 1 { canned.revision_after.clone() } else { .Some("rev") }, readable: check <= canned.readable_checks }
+    }
+    fn query_version_row(tenant: str, version: str, known_revision: Option<str>) -> std.sync.Shared<dv.service_query.LoadedVersion> fails { dv.service_core.ServiceError } {
+        let _ = Tally.note("rows")
+        if known_revision.is_none() { let _ = Tally.note("revision") }
+        std.sync.Shared.new<dv.service_query.LoadedVersion>(dv.service_query.LoadedVersion.new(version_row(canned)?))
+    }
+    fn snapshot_query_metadata(tenant: str, version: str, datasource: str) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
+        let _ = Tally.note("reads")
+        for s in canned.snapshots {
+            if s.manifest.datasource == datasource { return .Some(snapshot_binding(canned, s)?) }
+        }
+        .None
+    }
+    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str]) -> Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError } {
+        let _ = Tally.note("batches")
+        let found: Vec<Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError>> = []
+        for name in datasources {
+            let _ = Tally.note("batched $name")
+            let _ = Tally.note("batched")
+            let held: Result<Option<dv.service_query.SnapshotBinding>, dv.service_core.ServiceError> = try canned_binding(canned, name)
+            found.push(move held)
+        }
+        found
+    }
+    fn query_dataset(tenant: str, version: str, datasource: str, max_query_rows: u64) -> std.json.Value fails { dv.service_core.ServiceError } {
+        fail dv.service_core.ServiceError.bad_request("unexpected fallback")
+    }
+    fn get_version(tenant: str, version: str) -> dv.service_core.Version {
+        dv.service_core.Version { id: version.clone(), project_id: "p", version_number: 1, checksum: "content", is_active: true, created_at: dv.service_core.Moment.now() }
+    }
+    fn authorization_grants(tenant: str, principal: str, organization: str, project: str, version: str) -> Vec<str> {
+        if Tally.note("grants") > 1 && canned.revoke_roles { return [] }
+        canned.roles.clone()
+    }
+    fn runtime_revision(tenant: str, version: str) -> Option<str> {
+        let _ = Tally.note("revision")
+        canned.revision_after.clone()
+    }
+}
+
+priv fn hashed(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+priv fn binding_identity(canned: Canned) -> std.json.Value {
+    let ordered = std.BTreeMap.new<str, dv.service_query.PreparedSnapshot>()
+    for s in canned.snapshots { ordered.insert(s.manifest.datasource.clone(), s.clone()) }
+    let entries: Vec<str> = []
+    ordered.for_each { name, s => entries.push("['$name','${s.manifest_sha256}','${s.dataset_name}']") }
+    j("[${listed(entries)}]")
+}
+
+priv fn snapshot_binding(canned: Canned, s: dv.service_query.PreparedSnapshot) -> dv.service_query.SnapshotBinding fails { dv.service_core.ServiceError } {
+    let identity = binding_identity(canned)
+    let digest = hashed(dv.service_query.canonical_json(identity)?)
+    dv.service_query.SnapshotBinding {
+        runtime_revision: "rev", checksum: .Some("content"), dataset_binding_sha256: .Some(digest), binding_identity: identity,
+        snapshot: .Some(dv.service_query.BoundSnapshot { manifest: s.manifest.to_value(), manifest_sha256: s.manifest_sha256.clone(), dataset_name: s.dataset_name.clone() }),
+    }
+}
+
+priv fn canned_binding(canned: Canned, name: str) -> Option<dv.service_query.SnapshotBinding> fails { dv.service_core.ServiceError } {
+    if canned.damaged.contains(name) { fail dv.service_core.ServiceError.new("Invalid snapshot manifest.", 500, "RUNTIME_MATERIALIZATION_ERROR") }
+    if canned.unbound.contains(name) {
+        let identity = binding_identity(canned)
+        let digest = hashed(dv.service_query.canonical_json(identity)?)
+        return .Some(dv.service_query.SnapshotBinding { runtime_revision: "rev", checksum: .Some("content"), dataset_binding_sha256: .Some(digest), binding_identity: identity, snapshot: .None })
+    }
+    for s in canned.snapshots {
+        if s.manifest.datasource == name { return .Some(snapshot_binding(canned, s)?) }
+    }
+    .None
+}
+
+priv fn version_row(canned: Canned) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let row = std.json.object()
+    row.push("semantic_model", j(canned.model))
+    row.push("runtime_revision", .Str("rev"))
+    row.push("checksum", .Str("content"))
+    row.push("dataset_binding_sha256", .Str(hashed(dv.service_query.canonical_json(binding_identity(canned))?)))
+    row.finish()
+}
+
+priv fn listed(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn j(text: str) -> std.json.Value {
+    dv.json.parse(std.bytes.of_str(text.replace("'", "\"")), JSON_LIMITS) catch { dv.json.ParseError { .. } => std.json.Value.Str { value: "not JSON: $text" } }
+}
+
+priv fn canon(value: std.json.Value) -> str { (try dv.service_query.canonical_json(value)).ok() ?? "not canonical" }
+
+priv fn spec(text: str) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    dv.service_query.QuerySpec.from_value(j(text)) catch { problem => fail dv.service_core.ServiceError.bad_request("bad test query: ${problem.reason}") }
+}
+
+priv fn model_of(text: str) -> dv.service_query.SemanticModel fails { dv.service_core.ServiceError } {
+    dv.service_query.SemanticModel.from_value(j(text)) catch { problem => fail dv.service_core.ServiceError.bad_request("bad test model: ${problem.reason}") }
+}
+
+priv fn table(text: str, name: str) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } { dv.service_query.decode_dataset(j(text), name)? }
+
+priv fn field(entity: str, name: str) -> str { "{'kind':'field_ref','entity':'$entity','name':'$name'}" }
+priv fn col(name: str) -> str { "{'kind':'field_ref','name':'$name'}" }
+priv fn lit(value: str) -> str { "{'kind':'literal','value':$value}" }
+priv fn agg(name: str, inner: str) -> str { "{'kind':'agg','name':'$name','children':[$inner]}" }
+priv fn sum(entity: str, name: str) -> str { agg("sum", field(entity, name)) }
+priv fn bin(op: str, left: str, right: str) -> str { "{'kind':'binary','op':'$op','children':[$left,$right]}" }
+priv fn func(name: str, children: [str]) -> str { "{'kind':'func','name':'$name','children':[${listed(children)}]}" }
+priv fn when(children: [str]) -> str { "{'kind':'conditional','children':[${listed(children)}]}" }
+priv fn modify(name: str, entity: str, op: str, children: [str]) -> str {
+    "{'kind':'modify','name':'$name','entity':'$entity','op':'$op','children':[${listed(children)}]}"
+}
+priv fn picked(alias: str, expression: str) -> str { "{'alias':'$alias','expression':$expression}" }
+priv fn member(role: str) -> str { "{'kind':'principal','name':'data_role:$role','data_type':'boolean'}" }
+
+priv const SECURITY: str = "{'entities':[{'name':'fact','fields':[{'name':'owner'},{'name':'k'},{'name':'amount'}]}],'rls_intents':[{'entity':'fact','roles':['owners'],'expression':{'kind':'binary','op':'eq','children':[{'kind':'field_ref','name':'owner'},{'kind':'principal'}]}}]}"
+priv const FACT: str = "{'name':'fact','columns':['k','amount','owner'],'rows':[{'k':'b','amount':2,'owner':'u'},{'k':'a','amount':5,'owner':'u'},{'k':'b','amount':3,'owner':'u'},{'k':'b','amount':600,'owner':'v'},{'k':null,'amount':1,'owner':null}]}"
+
+priv fn totals() -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    spec("{'from_datasource':'fact','select':[{'expression':${col("k")}},${picked("total", agg("sum", col("amount")))}],'group_by':[${col("k")}],'sort_by':[{'expression':${col("total")},'direction':'desc'}]}")?
+}
+
+priv fn person(name: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: name.clone(), tenant_id: "tenant", issuer: "local", audiences: [], scopes: [], roles: ["owners"], email: .None,
+        expires_at: std.time.Timestamp { ns: std.sys.Clock.wall().ns + 3600000000000 },
+    }
+}
+
+priv fn options(root: str) -> dv.service_query.SnapshotOptions { dv.service_query.SnapshotOptions { staging_directory: "$root/stage" } }
+
+priv fn limits(cap: u64) -> dv.service_query.DuckDBLimits {
+    let l = dv.service_query.DuckDBLimits.for_machine(dv.service_query.Machine { cores: 8, memory: 8589934592 })
+    l.threads = 1
+    l.max_result_rows = cap
+    l
+}
+
+priv fn stored(root: str, name: str, text: str) -> dv.service_query.PreparedSnapshot needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    dv.service_query.prepare_snapshot(options(root), "tenant", name, table(text, name)?, .None)?
+}
+
+priv fn canned(model: str, snapshots: Vec<dv.service_query.PreparedSnapshot>) -> Canned { Canned { model: model.clone(), snapshots: snapshots.clone(), roles: ["owners"] } }
+
+priv fn ask_all(root: str, l: dv.service_query.DuckDBLimits, max_rows: u64, c: Canned, queries: Vec<dv.service_query.QuerySpec>, who: Option<dv.service_core.Principal>) -> Vec<Result<dv.service_query.Dataset, dv.service_core.ServiceError>> needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys, Tally } fails { dv.service_core.ServiceError } {
+    let config = dv.service_query.QueryConfig { storage: .Some(options(root)), max_query_rows: max_rows }
+    provide { std.Log.Null, dv.service_core.Callers.Present, dv.service_query.QueryEngine.Live(l, "$root/work"), dv.service_query.QueryReads.Canned(c) } {
+        dv.service_query.execute_query_batch(config, "tenant", "v1", queries, who, .None)?
+    }
+}
+
+priv fn ask(root: str, cap: u64, max_rows: u64, c: Canned, q: dv.service_query.QuerySpec) -> dv.service_query.Dataset needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let results = provide { Tally.Memory } { ask_all(root, limits(cap), max_rows, c, [q.clone()], .Some(person("u")))? }
+    let last = results.try_pop() ?? fail dv.service_core.ServiceError.internal("no result")
+    last?
+}
+
+priv fn rows_text(data: dv.service_query.Dataset) -> str {
+    let value: Option<std.json.Value> = try data.to_value()
+    let .Some(found) = value else { return "not encodable" }
+    match found.get_view("rows") {
+        .Some(rows) => canon(rows.to_owned()),
+        .None => "no rows",
+    }
+}
+
+priv fn expect_rows(name: str, outcome: Result<dv.service_query.Dataset, dv.service_core.ServiceError>, wanted: str) needs { Report } {
+    match outcome {
+        .Ok(data) => expect_text(name, rows_text(data), canon(j(wanted))),
+        .Err(problem) => Report.check(name, false, "stopped: ${shown(problem)}"),
+    }
+}

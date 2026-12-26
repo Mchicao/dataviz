@@ -1,0 +1,202 @@
+namespace dv.service_hydration
+
+priv const MANIFEST: str = "<?xml version=\"1.0\"?><!DOCTYPE m [<!ENTITY a \">\"><!-- ] -->]><manifest:manifest><manifest:file-entry manifest:full-path=\"/\"/></manifest:manifest>"
+
+priv fn content_xml(body: str) -> str { "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content><office:body><office:spreadsheet>$body</office:spreadsheet></office:body></office:document-content>" }
+
+priv fn document_archive(content: str) -> zip.Archive fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("mimetype", ODS_MIMETYPE, .Stored)?
+    archive.put("META-INF/manifest.xml", MANIFEST, .Deflated)?
+    archive.put("content.xml", content, .Deflated)?
+    archive
+}
+
+priv fn table_xml(rows: str) -> str { content_xml("<table:table table:name=\"S\">$rows</table:table>") }
+
+priv fn row_xml(cells: str) -> str { "<table:table-row>$cells</table:table-row>" }
+
+priv fn open_document_text(content: str) -> OdsBook fails { SheetFault, zip.Error } { OdsBook.open(document_archive(content)?.to_bytes())? }
+
+priv fn ods_sheet(rows: str) -> Sheet fails { SheetFault, zip.Error } { open_document_text(table_xml(rows))?.sheet("S")? }
+
+priv fn archive_refusal(archive: zip.Archive) -> str { if (try OdsBook.open(archive.to_bytes())) is .Err(SheetFault { message }) { message.clone() } else { "accepted" } }
+
+priv fn document_refusal(content: str) -> str fails { zip.Error } { archive_refusal(document_archive(content)?) }
+
+priv fn rows_refusal(rows: str) -> str fails { zip.Error } { document_refusal(table_xml(rows))? }
+
+priv const FLOAT_CELL: str = "<table:table-cell office:value-type=\"float\" office:value=\"1\"/>"
+
+test "an ods workbook gives every cell kind" {
+    let head = row_xml("<table:table-cell office:value-type=\"string\"><text:p>Na<text:span>me</text:span></text:p></table:table-cell><table:table-cell office:value-type=\"string\" office:string-value=\"a&amp;b &#xe9;\"><text:p>shown</text:p></table:table-cell>")
+    let kinds = row_xml("<table:table-cell office:value-type=\"float\" office:value=\"-2.5e1\"><text:p>x</text:p></table:table-cell>
+        <table:table-cell office:value-type=\"date\" office:date-value=\"2024-02-03T04:05:06.5\"/><table:covered-table-cell/><table:table-cell office:value-type=\"time\" office:time-value=\"PT01H02M03S\"/><table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"/><table:table-cell office:value-type=\"boolean\" office:boolean-value=\"1\"/>")
+    let sheet = ods_sheet("$head$kinds")?
+    assert sheet.rows == 2 && sheet.columns == 6
+    assert row_texts(sheet, 0) == ["Name", "a&b é", "", "", "", ""]
+    assert row_texts(sheet, 1) == ["-25", "2024-02-03T04:05:06.5", "", "PT01H02M03S", "True", "False"]
+    assert sheet.cell(1, 0) is .Float { .. }
+    assert sheet.cell(1, 1) is .IsoMoment { .. }
+    assert infer_pandas_kind(sheet, RowSpan { from: 1, to: 2 }, 1) == .TimestampMicros
+    assert infer_pandas_kind(sheet, RowSpan { from: 1, to: 2 }, 3) == .Utf8
+}
+
+test "ods text keeps paragraphs, spaces, tabs and references" {
+    let text = "<table:table-cell office:value-type=\"string\"><office:annotation><text:p>note</text:p></office:annotation><text:p>a<text:s/>b<text:s text:c=\"3\"/>c<text:tab/>d<text:line-break/>e</text:p><text:p>&lt;&#65;&#x42;&gt;\r\nz<![CDATA[gone]]><!-- no --></text:p></table:table-cell>"
+    let failed = "<table:table-cell calcext:value-type=\"error\" office:value-type=\"string\" office:string-value=\"\"><text:p>#REF!</text:p></table:table-cell>"
+    let sheet = ods_sheet(row_xml("$text$failed"))?
+    assert row_texts(sheet, 0) == ["a b   c\td\ne\n<AB>\nz", "#REF!"]
+    assert sheet.cell(0, 1) is .Text { .. }
+}
+
+test "repeated ods rows and columns expand only inside the used area" {
+    let empty = "<table:table-row table:number-rows-repeated=\"3\"><table:table-cell table:number-columns-repeated=\"16384\"/></table:table-row>"
+    let first = row_xml("<table:table-cell table:number-columns-repeated=\"2\"/><table:table-cell office:value=\"1\" table:number-columns-repeated=\"2\"/><table:table-cell/><table:table-cell office:value=\"2\"/><table:table-cell table:number-columns-repeated=\"16378\"/>")
+    let gap = "<table:table-row table:number-rows-repeated=\"2\"><table:table-cell/></table:table-row>"
+    let last = "<table:table-row table:number-rows-repeated=\"2\"><table:table-cell/><table:table-cell office:value=\"9\"/></table:table-row>"
+    let tail = "<table:table-row table:number-rows-repeated=\"1048576\"><table:table-cell table:number-columns-repeated=\"16384\"/></table:table-row>"
+    let sheet = ods_sheet("$empty$first$gap$last$tail")?
+    assert sheet.rows == 5 && sheet.columns == 5
+    assert row_texts(sheet, 0) == ["", "1", "1", "", "2"]
+    assert row_texts(sheet, 2) == ["", "", "", "", ""]
+    assert row_texts(sheet, 3) == ["9", "", "", "", ""]
+    assert row_texts(sheet, 4) == ["9", "", "", "", ""]
+    assert ods_sheet("$empty$tail")?.rows == 0
+    assert ods_sheet("<table:table-row table:number-rows-repeated=\"0\">$FLOAT_CELL</table:table-row>")?.rows == 0
+}
+
+test "a formula without a value holds its place" {
+    let sheet = ods_sheet(row_xml("<table:table-cell table:formula=\"of:=1\" table:number-columns-repeated=\"2\"/>$FLOAT_CELL"))?
+    assert sheet.columns == 1 && row_texts(sheet, 0) == ["1"]
+}
+
+test "ods sheets keep document order and the last duplicate" {
+    let style = "<style:style style:name=\"ta1\"><style:table-properties table:display=\"false\"/></style:style>"
+    let one = "<table:table table:name=\"Z\" table:style-name=\"ta1\">${row_xml(FLOAT_CELL)}</table:table>"
+    let two = "<table:table table:name=\"A\"/><table:table><table:table-row/></table:table><table:table table:name=\"Z\"/>"
+    let names = "<table:named-expressions><table:named-range table:name=\"n\" table:cell-range-address=\"$$Z.$$A$$1\"/></table:named-expressions>"
+    let book = open_document_text(content_xml("$style$one$two$names"))?
+    assert book.sheet_names() == ["Z", "A", "Z"]
+    assert book.sheet("Z")?.rows == 0
+    assert (try book.sheet("Q")) is .Err(SheetFault { message }) && message == "Worksheet 'Q' not found"
+}
+
+test "ods packages without their parts are refused" {
+    let without = [("mimetype", "'mimetype' file not found in archive"), ("META-INF/manifest.xml", "'META-INF/manifest.xml' file not found in archive"), ("content.xml", "'content.xml' file not found in archive")]
+    for (name, reason) in without {
+        let archive = document_archive("<a/>")?
+        assert archive.remove(name)
+        assert archive_refusal(archive) == reason
+    }
+    let short = document_archive("<a/>")?
+    short.put("mimetype", "application", .Stored)?
+    assert archive_refusal(short) == "I/O error: failed to fill whole buffer"
+    let other = document_archive("<a/>")?
+    other.put("mimetype", "application/vnd.oasis.opendocument.spreadsheeT", .Stored)?
+    assert archive_refusal(other).starts_with("Invalid MIME type: [97, 112, 112,") && archive_refusal(other).ends_with(", 101, 84]")
+    let locked = document_archive("<a/>")?
+    locked.put("META-INF/manifest.xml", "<m><manifest:file-entry><manifest:encryption-data/></manifest:file-entry></m>", .Stored)?
+    assert archive_refusal(locked) == "Workbook is password protected"
+    assert (try OdsBook.open("text")) is .Err(SheetFault { message }) && message == "Zip error: InvalidArchive(\"Could not find EOCD\")"
+}
+
+test "ods values that do not parse are refused" {
+    let cases = [
+        ("<table:table-cell office:value=\"1_0\"/>", "Parse float error: invalid float literal"),
+        ("<table:table-cell office:value=\"\"/>", "Parse float error: cannot parse float from empty string"),
+        ("<table:table-cell table:number-columns-repeated=\"-1\"/>", "Parse integer error: invalid digit found in string"),
+        ("<table:table-cell table:number-columns-repeated=\"99999999999999999999\"/>", "Parse integer error: number too large to fit in target type"),
+        ("<table:table-cell office:value-type=string/>", "Xml attribute error: position 19: attribute value must be enclosed in `\"` or `'`"),
+        ("<table:table-cell lone/>", "Xml attribute error: position 1: attribute key must be directly followed by `=` or space"),
+        ("<table:table-cell office:string-value=\"&no;\"/>", "Xml error: at 1..3: unrecognized entity `no`"),
+        ("<table:table-cell office:value-type=\"string\">&no;</table:table-cell>", "Xml error: at 0..0: unrecognized entity `&no;`"),
+        ("<table:table-cell office:value-type=\"string\">&#0;</table:table-cell>", "Xml error: invalid character reference: 0x0 character is not permitted in XML"),
+        ("<table:table-cell office:value-type=\"string\"><text:s text:c=\"4000000000\"/></table:table-cell>", "Repeated spaces are more than 268435456"),
+        ("<b x=\"1\"/>", "Expecting 'table-cell', found 'Start(BytesStart { buf: Borrowed(\"b x=\\\"1\\\"\"), name_len: 1 })'"),
+        ("word", "Expecting 'table-cell', found 'Text(BytesText { content: Borrowed(\"word\") })'"),
+        ("&amp;", "Expecting 'table-cell', found 'GeneralRef(BytesRef { content: Borrowed(\"amp\") })'"),
+        ("<!--c-->", "Expecting 'table-cell', found 'Comment(BytesText { content: Borrowed(\"c\") })'"),
+        ("</x >", "Expecting 'table-cell', found 'End(BytesEnd { name: Borrowed(\"x\") })'"),
+    ]
+    for (cells, reason) in cases { assert rows_refusal(row_xml(cells))? == reason }
+    assert document_refusal(content_xml("<table:named-expressions> </table:named-expressions>"))? == "Expecting 'table:named-expressions', found 'Text(BytesText { content: Borrowed(\" \") })'"
+    let style = "<style:style style:name=\"a\"><style:table-properties table:display=\"yes\"/></style:style>"
+    assert document_refusal(content_xml(style))? == "Parse bool error: provided string was not `true` or `false`"
+}
+
+test "ods documents that end early are refused" {
+    let cases = [
+        ("<table:table table:name=\"S\">", "Expecting 'table:table' node, found end of xml file"),
+        ("<table:table table:name=\"S\"><table:table-row>", "Expecting 'table-cell', found 'Eof'"),
+        ("<table:table table:name=\"S\"><table:table-row><table:table-cell>", "Xml error: ill-formed document: start tag not closed: `</table:table-cell>` not found before end of input"),
+        ("<table:table table:name=\"S\"><table:table-row><table:table-cell office:value-type=\"string\">", "Expecting 'table:table-cell' node, found end of xml file"),
+        ("<a", "Xml error: syntax error: tag not closed: `>` not found before end of input"),
+        ("<a b=\"", "Xml error: syntax error: attribute value not closed: `\"` not found before end of input"),
+        ("<!-- a", "Xml error: syntax error: comment not closed: `-->` not found before end of input"),
+        ("<![CDATA[ a", "Xml error: syntax error: CDATA not closed: `]]>` not found before end of input"),
+        ("<!DOCTYPE a [", "Xml error: syntax error: DOCTYPE not closed: `>` not found before end of input"),
+        ("<!DOCTYPE >", "Xml error: ill-formed document: `<!DOCTYPE>` declaration does not contain a name of a document type"),
+        ("<!x>", "Xml error: syntax error: unknown or missed symbol in markup"),
+        ("<?xml", "Xml error: syntax error: XML declaration not closed: `?>` not found before end of input"),
+        ("<?pi", "Xml error: syntax error: processing instruction not closed: `?>` not found before end of input"),
+        ("a & b", "Xml error: ill-formed document: entity or character reference not closed: `;` not found before end of input"),
+        ("<a></a></b>", "Xml error: ill-formed document: close tag `</b>` does not match any open tag"),
+    ]
+    for (content, reason) in cases { assert document_refusal(content)? == reason }
+    let broken = document_archive("<a/>")?
+    broken.put("content.xml", [0xef, 0xbb, 0xbf, '<', 'a', '>', 'x', 0xc3, 0x28, '<'], .Stored)?
+    assert archive_refusal(broken) == "Xml error: cannot decode input using UTF-8: invalid utf-8 sequence of 1 bytes from index 1"
+}
+
+test "hostile ods repeats are refused before memory is used" {
+    let wide = "<table:table-row table:number-rows-repeated=\"1048576\"><table:table-cell office:value=\"1\" table:number-columns-repeated=\"16384\"/></table:table-row>"
+    assert rows_refusal(wide)? == "Cell limit exceeded (17179869184 cells requested, max 100000000)"
+    assert rows_refusal(wide.replace("office:value=\"1\"", "table:formula=\"x\""))? == "Cell limit exceeded (17179869184 cells requested, max 100000000)"
+    let far = "$FLOAT_CELL<table:table-cell table:number-columns-repeated=\"18446744073709551615\"/>$FLOAT_CELL"
+    let sheet = ods_sheet(row_xml(far))?
+    assert sheet.rows == 1 && sheet.columns == 1
+    let long = ""
+    for _ in 0..70000 { long.push("0123456789") }
+    let text = "<table:table-row><table:table-cell office:string-value=\"$long\" table:number-columns-repeated=\"16384\"/></table:table-row>"
+    let long_book = open_document_text(table_xml(text))?
+    assert (try long_book.sheet("S")) is .Err(SheetFault { message }) && message == "Repeated text is larger than 1073741824 bytes"
+}
+
+test "deep and damaged ods documents never trap" {
+    let deep = ""
+    for _ in 0..100000 { deep.push("<a>") }
+    assert document_refusal(deep)? == "accepted"
+    let whole = table_xml(row_xml("<table:table-cell office:value-type=\"string\"><text:p>a&amp;<text:s text:c=\"2\"/></text:p></table:table-cell>$FLOAT_CELL"))
+    for i in 0..whole.len() {
+        let _ = document_refusal(whole[0..i])?
+        for mask in [0xffu8, 0x02] {
+            let changed = std.bytes.Bytes.new()
+            changed.push_str(whole)
+            changed.set(i, whole.byte(i) ^ mask)
+            let archive = document_archive("")?
+            archive.put("content.xml", changed.view_of(), .Stored)?
+            let _ = archive_refusal(archive)
+        }
+    }
+}
+
+test "the extension decides between xlsb and ods" {
+    provide { std.sys.MemFs } {
+        let document = document_archive(table_xml(row_xml("<table:table-cell office:string-value=\"Id\"/>").replace("</table:table-row>", "</table:table-row>${row_xml(FLOAT_CELL)}")))?.to_bytes()
+        std.sys.Fs.write("/a.ods", document)?
+        std.sys.Fs.write("/a.other", document)?
+        std.sys.Fs.write("/a.xlsb", binary_file(BinarySpec {})?)?
+        std.sys.Fs.write("/b.other", binary_file(BinarySpec {})?)?
+        std.sys.Fs.write("/bad.ods", std.slice.to_vec<u8>("text"))?
+        assert Workbook.open("/a.ods")?.sheet_names() == ["S"]
+        assert Workbook.open("/a.other")?.sheet_names() == ["S"]
+        assert Workbook.open("/a.xlsb")?.sheet_names() == ["Orders", "Hidden"]
+        assert Workbook.open("/b.other")?.sheet_names() == ["Orders", "Hidden"]
+        assert (try Workbook.open("/bad.ods")) is .Err(bad) && bad.message == "Ods error: Zip error: InvalidArchive(\"Could not find EOCD\")"
+        assert (try Workbook.open("/gone.xlsb")) is .Err(gone) && gone.message == "Xlsb error: I/O error: No such file or directory (os error 2)"
+        assert (try Workbook.open("/a.xlsb")?.sheet("No")) is .Err(none) && none.message == "Xlsb error: Worksheet 'No' not found"
+        let _ = export_excel_table("/a.ods", "/out/S.csv", .Some("S"))?
+        assert std.sys.Fs.read_text("/out/S.csv")? == "Id\n1\n"
+    }
+}

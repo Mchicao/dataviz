@@ -1,0 +1,447 @@
+namespace dv.service_powerquery
+
+priv const MAX_CELLS: u64 = 2000000
+priv const MAX_WORK_CELLS: u64 = 16000000
+priv const MAX_CONCAT_BYTES: u64 = 131072
+priv const MAX_SHARED_DEPTH: u64 = 32
+priv const MAX_EVALUATION_DEPTH: u64 = 350
+priv const MAX_SHARED_CACHE: u64 = 256
+priv const BUILTIN_NAMES: [str; 6] = ["null", "true", "false", "Int64.Type", "ExtraValues.Error", "Order.Ascending"]
+
+@derive(Copy)
+enum Progress { Pending, Evaluating, Evaluated }
+
+struct Binding {
+    node: u64
+    progress: Progress
+    value: Option<MValue>
+}
+
+struct Scope {
+    parent: Option<u64>
+    values: std.BTreeMap<str, MValue>
+    bindings: std.BTreeMap<str, Binding>
+}
+
+@derive(Copy)
+struct Pin {
+    scope: u64
+    scopes: u64
+}
+
+pub struct EvaluatorConfig {
+    pub deadline: u64
+    pub max_source_bytes: u64
+    pub max_rows: u64
+    pub max_cells: u64
+    pub evaluation_time: Option<dv.dax_parser.timestamps.Timestamp>
+    pub shared_queries: std.BTreeMap<str, str>
+}
+
+pub struct Evaluator {
+    inputs: std.BTreeMap<str, Vec<u8>>
+    json_inputs: Option<std.BTreeMap<str, Vec<u8>>>
+    shared_queries: std.BTreeMap<str, str>
+    shared_tables: std.BTreeMap<str, EvalTable>
+    evaluating: std.BTreeMap<str, ()>
+    deadline: u64
+    max_source_bytes: u64
+    max_rows: u64
+    max_cells: u64
+    evaluation_time: Option<dv.dax_parser.timestamps.Timestamp>
+    work_cells: u64
+    source_bytes: u64
+    inflated_bytes: u64
+    workbook_indices: std.BTreeMap<str, u64>
+    workbooks: Vec<LoadedWorkbook>
+    syntax: Syntax
+    scopes: Vec<Scope>
+    depth: u64
+    pins: Vec<Pin>
+}
+
+pub fn Evaluator.new(move inputs: std.BTreeMap<str, Vec<u8>>, move json_inputs: Option<std.BTreeMap<str, Vec<u8>>>, move config: EvaluatorConfig) -> Evaluator {
+    Evaluator {
+        inputs,
+        json_inputs,
+        shared_queries: config.shared_queries,
+        shared_tables: std.BTreeMap.new<str, EvalTable>(),
+        evaluating: std.BTreeMap.new<str, ()>(),
+        deadline: config.deadline,
+        max_source_bytes: config.max_source_bytes,
+        max_rows: config.max_rows,
+        max_cells: std.num.min<u64>(config.max_cells, MAX_CELLS),
+        evaluation_time: config.evaluation_time,
+        work_cells: 0,
+        source_bytes: 0,
+        inflated_bytes: 0,
+        workbook_indices: std.BTreeMap.new<str, u64>(),
+        workbooks: [],
+        syntax: Syntax.new(),
+        scopes: [],
+        depth: 0,
+        pins: [],
+    }
+}
+
+priv fn budget() -> PowerQueryError { PowerQueryError.new("hydration_budget") }
+
+priv fn check_deadline(deadline: u64) needs { std.sys.Clock } fails { PowerQueryError } {
+    if std.sys.Clock.now() >= deadline { fail PowerQueryError.new("hydration_deadline") }
+}
+
+pub fn Evaluator.uses_shared_query(e: Evaluator, source: str) -> bool fails { PowerQueryError } {
+    if e.shared_queries.is_empty() { return false }
+    let parsed = parse_power_query(source) catch {
+        PowerQueryError { reason } => {
+            if reason == "m_parser_unavailable" { fail PowerQueryError.new(reason) }
+            return false
+        }
+    }
+    for node in parsed.nodes {
+        if node.kind == .Name && e.shared_queries.contains(node.value) { return true }
+    }
+    false
+}
+
+pub fn Evaluator.evaluate(mut e: Evaluator, source: str) -> ExcelTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let nodes = e.syntax.nodes.len()
+    let links = e.syntax.links.len()
+    let scopes = e.scopes.len()
+    let pins = e.pins.len()
+    let outcome = try e.evaluate_source(source)
+    e.syntax.nodes.truncate(nodes)
+    e.syntax.links.truncate(links)
+    e.scopes.truncate(scopes)
+    e.pins.truncate(pins)
+    match move outcome {
+        .Ok(table) => table,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn Evaluator.evaluate_source(mut e: Evaluator, source: str) -> ExcelTable needs { std.sys.Clock } fails { PowerQueryError } {
+    let root = parse_into(mut e.syntax, source)?
+    let scope = e.open_scope(.None)
+    let table = e.eval(root, scope)?.into_table()?
+    let rows: Vec<Vec<Scalar>> = []
+    for row in table.rows {
+        check_deadline(e.deadline)?
+        let cells: Vec<Scalar> = []
+        for cell in row { cells.push(cell.clone().into_scalar()?) }
+        rows.push(cells)
+    }
+    ExcelTable { columns: table.columns, types: table.types, rows }
+}
+
+fn Evaluator.reserve(mut e: Evaluator, rows: u64, columns: u64) needs { std.sys.Clock } fails { PowerQueryError } {
+    check_deadline(e.deadline)?
+    let cells = std.u64.checked_mul(rows, columns) catch { _ => fail budget() }
+    e.work_cells = std.u64.checked_add(e.work_cells, std.num.max<u64>(cells, rows)) catch { _ => fail budget() }
+    if rows > e.max_rows || cells > e.max_cells || e.work_cells > MAX_WORK_CELLS { fail budget() }
+}
+
+priv fn Evaluator.open_scope(mut e: Evaluator, parent: Option<u64>) -> u64 {
+    e.scopes.push(Scope { parent, values: std.BTreeMap.new<str, MValue>(), bindings: std.BTreeMap.new<str, Binding>() })
+    e.scopes.len() - 1
+}
+
+fn Evaluator.is_bound(e: Evaluator, scope: u64, name: str) -> bool {
+    let cursor: Option<u64> = .Some(scope)
+    while cursor is .Some(at) {
+        if e.scopes[at].values.contains(name) || e.scopes[at].bindings.contains(name) { return true }
+        cursor = e.scopes[at].parent
+    }
+    false
+}
+
+priv fn Evaluator.lookup(mut e: Evaluator, scope: u64, name: str) -> Option<MValue> needs { std.sys.Clock } fails { PowerQueryError } {
+    let cursor: Option<u64> = .Some(scope)
+    while cursor is .Some(at) {
+        let value = e.scopes[at].values.get_cloned(name)
+        if value.is_some() { return value }
+        if e.scopes[at].bindings.contains(name) { return .Some(e.force(at, name)?) }
+        cursor = e.scopes[at].parent
+    }
+    .None
+}
+
+priv fn Evaluator.shared_table(mut e: Evaluator, name: str) -> EvalTable needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.evaluating.contains(name) { fail PowerQueryError.new("m_cyclic_query") }
+    if e.shared_tables.get_cloned(name) is .Some(cached) { return cached }
+    if e.evaluating.len() >= MAX_SHARED_DEPTH || e.shared_tables.len() >= MAX_SHARED_CACHE { fail PowerQueryError.new("m_budget") }
+    let .Some(source) = e.shared_queries.get_cloned(name) else { fail unsupported() }
+    e.evaluating.insert(name.clone(), ())
+    let evaluated = try e.evaluate(source)
+    let _ = e.evaluating.remove(name)
+    match move evaluated {
+        .Ok(found) => {
+            let table = from_excel(found)
+            e.shared_tables.insert(name.clone(), table.clone())
+            table
+        }
+        .Err(error) => fail error,
+    }
+}
+
+fn Evaluator.child(e: Evaluator, node: u64, index: u64) -> u64 { e.syntax.child(node, index) }
+
+fn Evaluator.label(e: Evaluator, node: u64) -> str { e.syntax.nodes[node].value.clone() }
+
+fn Evaluator.count(e: Evaluator, node: u64) -> u64 { e.syntax.nodes[node].count }
+
+fn Evaluator.eval(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    check_deadline(e.deadline)?
+    if e.depth >= MAX_EVALUATION_DEPTH { fail PowerQueryError.new("m_budget") }
+    e.depth += 1
+    let outcome = try e.eval_node(node, scope)
+    e.depth -= 1
+    match move outcome {
+        .Ok(value) => value,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn Evaluator.eval_node(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    match e.syntax.nodes[node].kind {
+        .Name => e.eval_name(node, scope)?,
+        .Let => e.eval_let(node, scope)?,
+        .Each | .Type | .Text | .Number | .Binding => e.eval_leaf(node, scope)?,
+        .List => e.eval_list(node, scope)?,
+        .Record => e.eval_record(node, scope)?,
+        .Not => e.eval_not(node, scope)?,
+        .Operation => e.eval_operation(node, scope)?,
+        .Select => e.eval_select(node, scope)?,
+        .Field => e.eval_field(node, scope)?,
+        .Call => e.eval_call(node, scope)?,
+    }
+}
+
+priv fn Evaluator.eval_leaf(e: Evaluator, node: u64, scope: u64) -> MValue fails { PowerQueryError } {
+    match e.syntax.nodes[node].kind {
+        .Each => {
+            if e.count(node) != 1 { fail invalid() }
+            .Each { node: e.child(node, 0), scope }
+        }
+        .Type => .Type { name: e.label(node) },
+        .Text => text_value(e.label(node)),
+        .Number => number_literal(e.label(node))?,
+        _ => fail unsupported(),
+    }
+}
+
+priv fn Evaluator.eval_list(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    .List { items: e.eval_range(node, 0, scope)? }
+}
+
+priv fn Evaluator.eval_not(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.count(node) != 1 { fail invalid() }
+    bool_value(!e.eval(e.child(node, 0), scope)?.logical()?)
+}
+
+priv fn Evaluator.eval_select(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.count(node) != 2 { fail invalid() }
+    let source = e.eval(e.child(node, 0), scope)?
+    let selector = e.eval(e.child(node, 1), scope)?
+    e.select_item(source, selector)?
+}
+
+priv fn number_literal(text: str) -> MValue fails { PowerQueryError } {
+    if text.contains(".") {
+        let .Some(number) = dv.pycompat.parse_float(text) else { fail invalid() }
+        return .Scalar { scalar: .Float { value: valid_number(number)? } }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    let .Some(number) = parsed else { fail invalid() }
+    int_value(valid_int(number)?)
+}
+
+priv fn Evaluator.eval_name(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let name = e.label(node)
+    if e.lookup(scope, name)? is .Some(value) { return value }
+    if builtin_value(name) is .Some(value) { return value }
+    e.shared_value(name)?
+}
+
+priv fn builtin_value(name: str) -> Option<MValue> {
+    match name {
+        "null" => .Some(null_value()),
+        "true" => .Some(bool_value(true)),
+        "false" => .Some(bool_value(false)),
+        "Int64.Type" => .Some(.Type { name: "Int64.Type" }),
+        "ExtraValues.Error" => .Some(.ExtraValuesError),
+        "Order.Ascending" => .Some(.OrderAscending),
+        _ => .None,
+    }
+}
+
+priv fn Evaluator.shared_value(mut e: Evaluator, name: str) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Some(query) = e.shared_queries.get_cloned(name) else { fail unsupported() }
+    if e.has_json_input(name) && is_text_parameter(query) { return text_value(name) }
+    .Table { table: e.shared_table(name)? }
+}
+
+priv fn Evaluator.has_json_input(e: Evaluator, name: str) -> bool {
+    match e.json_inputs {
+        .Some(inputs) => inputs.contains(name),
+        .None => false,
+    }
+}
+
+priv fn Evaluator.eval_let(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let count = e.count(node)
+    if count == 0 { fail invalid() }
+    let bindings = std.BTreeMap.new<str, Binding>()
+    for i in 0..count - 1 {
+        let child = e.child(node, i)
+        if e.count(child) != 1 { fail invalid() }
+        bindings.insert(e.label(child), Binding { node: e.child(child, 0), progress: .Pending, value: .None })
+    }
+    let inner = e.open_scope(.Some(scope))
+    e.scopes[inner].bindings = bindings
+    e.eval(e.child(node, count - 1), inner)?
+}
+
+priv fn Evaluator.eval_range(mut e: Evaluator, node: u64, from: u64, scope: u64) -> Vec<MValue> needs { std.sys.Clock } fails { PowerQueryError } {
+    let items: Vec<MValue> = []
+    for i in from..e.count(node) { items.push(e.eval(e.child(node, i), scope)?) }
+    items
+}
+
+priv fn Evaluator.eval_record(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let fields = std.BTreeMap.new<str, MValue>()
+    for i in 0..e.count(node) {
+        let child = e.child(node, i)
+        if e.count(child) != 1 { fail invalid() }
+        let value = e.eval(e.child(child, 0), scope)?
+        fields.insert(e.label(child), value)
+    }
+    .Record { fields }
+}
+
+priv fn Evaluator.eval_field(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let record = if e.count(node) > 0 {
+        e.eval(e.child(node, 0), scope)?
+    } else {
+        let .Some(found) = e.lookup(scope, "_")? else { fail invalid() }
+        found
+    }
+    match record {
+        .Record { fields } => {
+            let .Some(value) = fields.get_cloned(e.syntax.nodes[node].value) else { fail invalid() }
+            value
+        }
+        _ => fail invalid(),
+    }
+}
+
+priv fn Evaluator.eval_operation(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.count(node) != 2 { fail invalid() }
+    let op = e.label(node)
+    let first = e.eval(e.child(node, 0), scope)?
+    if op == "and" || op == "or" {
+        let flag = first.logical()?
+        if flag == (op == "or") { return bool_value(flag) }
+        return bool_value(e.eval(e.child(node, 1), scope)?.logical()?)
+    }
+    let right = e.eval(e.child(node, 1), scope)?.into_scalar()?
+    let left = first.into_scalar()?
+    match op {
+        "&" => concatenated(left, right)?,
+        "=" => bool_value(scalars_equal(left, right)),
+        "<>" => bool_value(!scalars_equal(left, right)),
+        _ => bool_value(scalar_order(op, left, right)?),
+    }
+}
+
+priv fn concatenated(left: Scalar, right: Scalar) -> MValue fails { PowerQueryError } {
+    if left is .Text { value: first } {
+        if right is .Text { value: second } {
+            if first.len() + second.len() > MAX_CONCAT_BYTES { fail PowerQueryError.new("m_budget") }
+            return text_value("$first$second")
+        }
+    }
+    let known = (left is .Null || left is .Text { .. }) && (right is .Null || right is .Text { .. })
+    if !known { fail unsupported() }
+    null_value()
+}
+
+priv fn Evaluator.eval_call(mut e: Evaluator, node: u64, scope: u64) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    if e.count(node) == 0 { fail unsupported() }
+    let function = e.child(node, 0)
+    let name = e.label(function)
+    if e.syntax.nodes[function].kind != .Name || e.is_bound(scope, name) { fail unsupported() }
+    if name == "Json.Document" { return e.json_document(node, scope)? }
+    if !takes_arguments(name, e.count(node) - 1) { fail unsupported() }
+    let arguments = e.eval_range(node, 1, scope)?
+    if name is "Table.SelectRows" | "Table.AddColumn" | "Table.TransformColumns" { return e.row_function(name, mut arguments)? }
+    e.call_function(name, mut arguments)?
+}
+
+priv fn takes_arguments(name: str, count: u64) -> bool {
+    match name {
+        "Splitter.SplitByNothing" | "DateTimeZone.UtcNow" => count == 0,
+        "File.Contents" | "Web.Contents" | "Table.Buffer" | "Table.RowCount" => count == 1,
+        "Excel.Workbook" => count >= 1 && count <= 3,
+        "Table.Distinct" | "Table.PromoteHeaders" => count == 1 || count == 2,
+        "#table" | "Table.Sort" | "Table.RenameColumns" | "Table.SelectColumns" | "Table.RemoveColumns" | "Table.SelectRows" | "Table.TransformColumns" | "Number.IntegerDivide" | "Date.AddDays" => count == 2,
+        "Table.TransformColumnTypes" => count == 2 || count == 3,
+        "Table.AddIndexColumn" => count >= 2 && count <= 4,
+        "Table.AddColumn" => count == 3 || count == 4,
+        "Table.ExpandRecordColumn" => count == 4,
+        "Table.FromList" => count == 5,
+        _ => false,
+    }
+}
+
+priv fn optional(mut arguments: Vec<MValue>, index: u64) -> Option<MValue> {
+    if index < arguments.len() { .Some(taken(mut arguments, index)) } else { .None }
+}
+
+priv fn Evaluator.call_function(mut e: Evaluator, name: str, mut arguments: Vec<MValue>) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    match name {
+        "File.Contents" => local_file(arguments[0])?,
+        "Web.Contents" => web_file(arguments[0])?,
+        "Excel.Workbook" => e.open_workbook(taken(mut arguments, 0), optional(mut arguments, 1), optional(mut arguments, 2))?,
+        "Splitter.SplitByNothing" => .SplitByNothing,
+        "Table.Buffer" => .Table { table: taken(mut arguments, 0).into_table()? },
+        "Table.RowCount" => int_value(valid_int(taken(mut arguments, 0).into_table()?.rows.len().to_i64())?),
+        "Number.IntegerDivide" => {
+            let left = taken(mut arguments, 0).into_scalar()?
+            let right = taken(mut arguments, 1).into_scalar()?
+            .Scalar { scalar: integer_divide(left, right)? }
+        }
+        "Date.AddDays" => {
+            let value = taken(mut arguments, 0).into_scalar()?
+            let days = taken(mut arguments, 1).into_scalar()?
+            .Scalar { scalar: add_days(value, days)? }
+        }
+        "DateTimeZone.UtcNow" => {
+            let .Some(at) = e.evaluation_time else { fail PowerQueryError.new("excel_evaluation_time_required") }
+            .Scalar { scalar: .DateTimeZone { at } }
+        }
+        _ => .Table { table: e.table_function(name, mut arguments)? },
+    }
+}
+
+fn Evaluator.apply(mut e: Evaluator, function: MValue, move argument: MValue) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Each { node, scope } = function else { fail unsupported() }
+    let mark = e.scopes.len()
+    let first_pin = e.pins.len()
+    let inner = e.open_scope(.Some(scope))
+    e.scopes[inner].values.insert("_", argument)
+    let value = e.eval(node, inner)?
+    let keep = mark
+    let kept = first_pin
+    for i in first_pin..e.pins.len() {
+        if e.pins[i].scope < mark {
+            keep = std.num.max<u64>(keep, e.pins[i].scopes)
+            let pin = e.pins[i]
+            e.pins[kept] = pin
+            kept += 1
+        }
+    }
+    e.pins.truncate(kept)
+    e.scopes.truncate(keep)
+    value
+}

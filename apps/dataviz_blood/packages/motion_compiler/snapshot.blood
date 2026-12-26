@@ -1,0 +1,107 @@
+namespace dv.motion_compiler
+
+priv const SNAPSHOT_KEYS: [str; 18] = [
+    "schema_version", "snapshot_id", "tenant_id", "project_id", "query_hash", "version_ref", "created_at",
+    "expires_at", "source_refs", "policy_ref", "columns", "rows", "evidence", "freshness", "source_checked_at",
+    "source_valid_until", "lineage_refs", "policy_decisions",
+]
+priv const EVIDENCE_KEYS: [str; 5] = ["evidence_id", "source_ref", "observed_at", "content_hash", "query_ref"]
+
+priv struct Snapshot {
+    schema_version: str
+    snapshot_id: str
+    tenant_id: str
+    project_id: str
+    query_hash: str
+    version_ref: str
+    policy_ref: str
+    source_refs: Vec<str>
+    freshness: str
+    expires_at: str
+    columns: Vec<str>
+    rows: std.json.Value
+    evidence_ids: Vec<str>
+    observed_at: Vec<str>
+}
+
+priv struct CellValue {
+    text: str
+    float: f64
+}
+
+priv fn read_snapshot(content: str) -> Snapshot fails { MotionError } {
+    let value = parse_json(content)?
+    record(value, SNAPSHOT_KEYS)?
+    let _ = text(value, SNAPSHOT_KEYS, "created_at")?
+    optional_string(value, SNAPSHOT_KEYS, "source_checked_at")?
+    optional_string(value, SNAPSHOT_KEYS, "source_valid_until")?
+    let _ = texts(value, SNAPSHOT_KEYS, "lineage_refs")?
+    let _ = texts(value, SNAPSHOT_KEYS, "policy_decisions")?
+    let rows = field(value, SNAPSHOT_KEYS, "rows")?
+    check(rows.is_array())?
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail MotionError.Invalid }
+        check(row.is_object())?
+    }
+    let evidence = field(value, SNAPSHOT_KEYS, "evidence")?
+    check(evidence.is_array())?
+    let evidence_ids: Vec<str> = []
+    let observed_at: Vec<str> = []
+    for i in 0..evidence.len() {
+        let .Some(item) = evidence.at_view(i) else { fail MotionError.Invalid }
+        record(item, EVIDENCE_KEYS)?
+        let _ = text(item, EVIDENCE_KEYS, "source_ref")?
+        let _ = text(item, EVIDENCE_KEYS, "content_hash")?
+        optional_string(item, EVIDENCE_KEYS, "query_ref")?
+        evidence_ids.push(text(item, EVIDENCE_KEYS, "evidence_id")?)
+        observed_at.push(text(item, EVIDENCE_KEYS, "observed_at")?)
+    }
+    Snapshot {
+        schema_version: text(value, SNAPSHOT_KEYS, "schema_version")?,
+        snapshot_id: text(value, SNAPSHOT_KEYS, "snapshot_id")?,
+        tenant_id: text(value, SNAPSHOT_KEYS, "tenant_id")?,
+        project_id: text(value, SNAPSHOT_KEYS, "project_id")?,
+        query_hash: text(value, SNAPSHOT_KEYS, "query_hash")?,
+        version_ref: text(value, SNAPSHOT_KEYS, "version_ref")?,
+        policy_ref: text(value, SNAPSHOT_KEYS, "policy_ref")?,
+        source_refs: texts(value, SNAPSHOT_KEYS, "source_refs")?,
+        freshness: text(value, SNAPSHOT_KEYS, "freshness")?,
+        expires_at: text(value, SNAPSHOT_KEYS, "expires_at")?,
+        columns: texts(value, SNAPSHOT_KEYS, "columns")?,
+        rows: rows.to_owned(),
+        evidence_ids,
+        observed_at,
+    }
+}
+
+priv fn check_snapshot(snapshot: Snapshot) fails { MotionError } {
+    check(snapshot.schema_version == "1.0.0")?
+    let columns = std.BTreeMap.new<str, ()>()
+    for column in snapshot.columns {
+        check(is_reference(column) && !columns.contains(column))?
+        columns.insert(column.clone(), ())
+    }
+    if snapshot.rows.len() > MAX_ROW_COUNT { fail MotionError.Bounds }
+    for i in 0..snapshot.rows.len() {
+        let .Some(row) = snapshot.rows.at_view(i) else { fail MotionError.Invalid }
+        let .Object { keys, .. } = row else { fail MotionError.Invalid }
+        check_unique(keys)?
+    }
+    check(!snapshot.evidence_ids.is_empty())?
+    for item in snapshot.source_refs { check(is_reference(item))? }
+}
+
+priv fn cell_value(snapshot: Snapshot, scene: Scene) -> CellValue fails { MotionError } {
+    let .Some(row) = snapshot.rows.at_view(scene.row) else { fail MotionError.Invalid }
+    check(snapshot.columns.contains(scene.column) && snapshot.evidence_ids.contains(scene.evidence_id))?
+    let .Some(cell) = row.get_view(scene.column) else { fail MotionError.Invalid }
+    let raw = token_of(cell)?
+    if !is_int_token(raw) {
+        let float = number(raw)?
+        return CellValue { text: dv.pycompat.float_repr(float), float }
+    }
+    if !int_token_is_bounded(raw) { fail MotionError.Unsupported }
+    if scene.kind != "bar" { return CellValue { text: raw, float: 0.0 } }
+    let .Some(float) = int_exact_f64(raw) else { fail MotionError.Unsupported }
+    CellValue { text: raw, float }
+}

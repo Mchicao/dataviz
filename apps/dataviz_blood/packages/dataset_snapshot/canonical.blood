@@ -1,0 +1,142 @@
+namespace dv.dataset_snapshot
+
+priv const EPOCH_CE_DAYS: i64 = 719163
+priv const MIN_CLOCK_YEAR: i64 = -262143
+priv const MAX_CLOCK_YEAR: i64 = 262142
+priv const MAX_NANO_SECONDS: i64 = 9223372036
+
+@derive(Eq)
+priv enum Slot {
+    Null
+    Flag { value: bool }
+    Whole { value: i64 }
+    Real { value: f64 }
+    Exact { value: dv.wide.Wide }
+    Text { value: str }
+}
+
+priv fn nullability(field: PhysicalField) -> SnapshotError {
+    invalid("nullability_error", "Non-nullable field ${dv.json.debug_quoted(field.name)}")
+}
+
+priv fn incompatible(field: PhysicalField) -> SnapshotError {
+    let shown = dv.json.debug_quoted(field.name)
+    invalid("schema_value_mismatch", "Value incompatible with physical field $shown: ${field.physical_type.label()}")
+}
+
+priv fn stored_timestamp(field: PhysicalField, at: ParsedTimestamp) -> Slot fails { SnapshotError } {
+    if at.aware != is_utc(field) { fail invalid("timezone_mismatch", "Timestamp timezone mismatch") }
+    if !in_calendar(at.seconds) { fail calendar_range() }
+    let nanos = at.nanos.to_i64()
+    if !is_nanos(field) {
+        if nanos % 1000 != 0 { fail invalid("timestamp_precision_loss", "Timestamp precision loss") }
+        return .Whole { value: at.seconds * 1000000 + nanos / 1000 }
+    }
+    let overflow = at.seconds < -MAX_NANO_SECONDS || at.seconds > MAX_NANO_SECONDS
+    if overflow || (at.seconds == MAX_NANO_SECONDS && nanos > 854775807) {
+        fail invalid("timestamp_calendar_range", "Timestamp outside representable nanosecond range")
+    }
+    .Whole { value: at.seconds * 1000000000 + nanos }
+}
+
+priv fn stored(field: PhysicalField, cell: CellInput) -> Slot fails { SnapshotError } {
+    let .Some(kind) = cell.physical_type() else {
+        if !field.nullable { fail nullability(field) }
+        return .Null
+    }
+    if kind != field.physical_type { fail incompatible(field) }
+    match cell {
+        .Null => .Null,
+        .Boolean { value } => .Flag { value },
+        .Int64 { value } => .Whole { value },
+        .Float64 { value } => .Real { value: if value == 0.0 { 0.0 } else { value } },
+        .Decimal { value } => .Exact { value: value.quantize_exact(field.precision ?? 38, field.scale ?? 0)? },
+        .String { value } => .Text { value: value.clone() },
+        .Date { days } => .Whole { value: days },
+        .Timestamp { value } => stored_timestamp(field, value)?,
+    }
+}
+
+priv fn date_refused(message: str) -> SnapshotError { invalid("invalid_date", message) }
+
+priv fn verify_date(days: i64) fails { SnapshotError } {
+    if days + EPOCH_CE_DAYS > MAX_I32 { fail date_refused("Date out of range.") }
+    let year = moment(days * DAY_SECONDS).year
+    if year < MIN_CLOCK_YEAR || year > MAX_CLOCK_YEAR { fail date_refused("Date out of range.") }
+    if year < 1 || year > 9999 { fail date_refused("Date outside representable calendar range.") }
+}
+
+priv fn verify_timestamp(field: PhysicalField, value: i64) fails { SnapshotError } {
+    let seconds = floor_div(value, if is_nanos(field) { 1000000000 } else { 1000000 })
+    let year = moment(seconds).year
+    if year < MIN_CLOCK_YEAR || year > MAX_CLOCK_YEAR {
+        fail invalid("timestamp_calendar_range", "Timestamp outside representable range")
+    }
+    if !in_calendar(seconds) { fail calendar_range() }
+}
+
+priv fn verify_decimal(field: PhysicalField, value: dv.wide.Wide, max_cell_bytes: u64) fails { SnapshotError } {
+    let plain = value.text(0)
+    let digits = if value.high < 0 { plain.len() - 1 } else { plain.len() }
+    if digits > (field.precision ?? 38).to_u64() { fail decimal_overflow() }
+    if plain != "0" && value.text(field.scale ?? 0).len() > max_cell_bytes {
+        fail budget("cell_budget", "Cell exceeds byte budget.")
+    }
+}
+
+priv fn verify(field: PhysicalField, slot: Slot, max_cell_bytes: u64) fails { SnapshotError } {
+    match slot {
+        .Null => { if !field.nullable { fail nullability(field) } }
+        .Flag { .. } => {}
+        .Whole { value } => {
+            if field.physical_type == .Date { verify_date(value)? }
+            if field.physical_type == .Timestamp { verify_timestamp(field, value)? }
+        }
+        .Real { value } => { if !std.f64.is_finite(value) { fail invalid("non_finite_float", "Non-finite float") } }
+        .Exact { value } => { verify_decimal(field, value, max_cell_bytes)? }
+        .Text { value } => { if value.len() > max_cell_bytes { fail budget("cell_budget", "Cell exceeds byte budget.") } }
+    }
+}
+
+priv fn whole_text(field: PhysicalField, value: i64) -> str {
+    match field.physical_type {
+        .Date => date_text(moment(value * DAY_SECONDS)),
+        .Timestamp => {
+            let per_second: i64 = if is_nanos(field) { 1000000000 } else { 1000000 }
+            let seconds = floor_div(value, per_second)
+            let fraction = (value - seconds * per_second).to_u64()
+            timestamp_text(seconds, fraction, if is_nanos(field) { 9 } else { 6 }, is_utc(field))
+        }
+        .Boolean | .Int64 | .Float64 | .Decimal | .String => "$value",
+    }
+}
+
+priv fn append_canonical(mut row: std.bytes.Bytes, field: PhysicalField, slot: Slot) {
+    match slot {
+        .Null => { row.push_str("null") }
+        .Flag { value } => { row.push_str(if value { "true" } else { "false" }) }
+        .Whole { value } => { row.push_str("\"${whole_text(field, value)}\"") }
+        .Real { value } => {
+            let shown = if value == 0.0 { 0.0 } else { value }
+            row.push_byte('"')
+            row.push_hex(shown.to_bits(), 16, .Lower)
+            row.push_byte('"')
+        }
+        .Exact { value } => { row.push_str("\"${value.text(field.scale ?? 0)}\"") }
+        .Text { value } => { row.push_str(string(value).encode()) }
+    }
+}
+
+priv fn hash_framed(mut state: std.crypto.Sha256, content: [u8]) {
+    let size = std.bytes.Bytes.with_capacity(8)
+    size.push_u64_be(content.len())
+    state.update(size.view_of())
+    state.update(content)
+}
+
+priv fn canonical_start(schema_text: str) -> std.crypto.Sha256 {
+    let state = std.crypto.Sha256.new()
+    state.update(std.bytes.of_str(CANONICAL_MAGIC))
+    hash_framed(mut state, std.bytes.of_str(schema_text))
+    state
+}

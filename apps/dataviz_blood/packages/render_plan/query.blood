@@ -1,0 +1,460 @@
+namespace dv.render_plan
+
+priv struct Roles {
+    entries: Vec<(str, str)>
+    keys: std.BTreeMap<str, ()>
+}
+
+priv struct Projection {
+    alias: str
+    expression: std.json.Value
+}
+
+priv struct Projections {
+    entries: Vec<Projection>
+    positions: std.BTreeMap<str, u64>
+}
+
+priv struct SortKey {
+    column: Option<str>
+    expression: std.json.Value
+    direction: str
+}
+
+priv struct Draft {
+    roles: Roles
+    projections: Projections
+    sort_by: Vec<SortKey>
+    combo: ComboRoles
+    read: std.BTreeMap<str, ()>
+    sources: std.BTreeMap<str, ()>
+    blended: std.BTreeMap<str, ()>
+    filters: Vec<std.json.Value>
+}
+
+priv struct Resolved {
+    roles: Roles
+    query: std.json.Value
+}
+
+priv fn empty_roles() -> Roles { Roles { entries: [], keys: std.BTreeMap.new<str, ()>() } }
+
+priv fn roles_json(roles: Roles) -> std.json.Value {
+    let out = members()
+    for entry in roles.entries { put_text(mut out, entry.0, entry.1) }
+    finish(move out)
+}
+
+priv fn is_role(role: str) -> bool { dv.custom_visual.field_roles().contains(role) }
+
+priv fn add_role(mut roles: Roles, role: str, target: str) {
+    let prefix = "${role}_"
+    for entry in roles.entries {
+        if (entry.0 == role || entry.0.starts_with(prefix)) && entry.1 == target { return }
+    }
+    let key = role.clone()
+    let number: u64 = 1
+    while roles.keys.contains(key) {
+        number += 1
+        key = "$prefix$number"
+    }
+    roles.keys.insert(key.clone(), ())
+    roles.entries.push((key, target.clone()))
+}
+
+priv fn conflicts(projections: Projections, alias: str, expression: std.json.Value) -> bool {
+    let .Some(position) = projections.positions.get_cloned(alias) else { return false }
+    !equal(projections.entries[position].expression, expression)
+}
+
+priv fn project(mut projections: Projections, alias: str, move expression: std.json.Value) {
+    if projections.positions.get_cloned(alias) is .Some(position) {
+        projections.entries[position] = Projection { alias: alias.clone(), expression }
+    } else {
+        projections.positions.insert(alias.clone(), projections.entries.len())
+        projections.entries.push(Projection { alias: alias.clone(), expression })
+    }
+}
+
+priv fn is_aggregate(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median" => true,
+        _ => false,
+    }
+}
+
+priv fn aggregates_rows(body: std.json.Value) -> bool {
+    let operands = array(body, "children")
+    text(body, "kind") == "agg" && text(body, "entity").is_empty() && operands.len() == 1
+        && text(operands[0], "kind") != "field_ref"
+}
+
+pub fn needs_operands(body: std.json.Value) -> bool {
+    aggregates_rows(body) || (text(body, "kind") == "lod" && text(body, "name") == "include")
+}
+
+priv fn binding_expression(lookup: ModelLookup, move expression: std.json.Value, aggregation: str, mut budget: Budget) -> std.json.Value fails { Failure } {
+    let invalid = "binding aggregation requires an allowed aggregate over a field"
+    if aggregation.is_empty() { return expression }
+    let kind = text(expression, "kind").to_owned()
+    if kind == "field_ref" {
+        if aggregation == "year" { return expression_node("func", aggregation, "", [expression]) }
+        if is_aggregate(aggregation) { return expression_node("agg", aggregation, "", [expression]) }
+    }
+    if kind != "measure_ref" || !is_aggregate(aggregation) { fail failure(invalid) }
+    let name = text(expression, "name").to_owned()
+    let metric = find_metric(lookup, name)?
+    if text(metric.expression, "kind") == "agg" && (aggregates_rows(metric.expression) || sums_own_column(name, metric)) {
+        visit_input(mut budget, metric.expression, 0)?
+        let aggregate = metric.expression.clone()
+        set_member(mut aggregate, "name", text_json(aggregation))
+        return aggregate
+    }
+    if text(metric.expression, "kind") != "lod" || text(metric.expression, "name") != "include" { fail failure(invalid) }
+    visit_input(mut budget, metric.expression, 0)?
+    expression_node("agg", aggregation, "", [metric.expression.clone()])
+}
+
+priv fn check_hidden_sorts(properties: std.json.Value) fails { Failure } {
+    let .Some(sorts) = properties.get_view("sort_by_columns") else { return }
+    let valid = sorts.is_object()
+    if sorts is .Object { values, .. } {
+        for i in 0..values.len() {
+            if (values.get(i).as_str() ?? "").is_empty() { valid = false }
+        }
+    }
+    if !valid { fail failure("sort_by_columns must map binding ids to field names") }
+}
+
+priv fn hidden_sort(properties: std.json.Value, binding: std.json.Value) -> Option<str> {
+    let .Some(sorts) = properties.get_view("sort_by_columns") else { return .None }
+    let .Some(column) = sorts.get_view(text(binding, "binding_id")) else { return .None }
+    column.as_str()
+}
+
+priv fn read_binding(lookup: ModelLookup, properties: std.json.Value, binding: std.json.Value, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let role = text(binding, "role")
+    if !is_role(role) { return }
+    let name = text(binding, "field_name").to_owned()
+    let aggregation = text(binding, "aggregation")
+    let source = resolve(lookup, name, mut draft.read, mut budget)?
+    let expression = binding_expression(lookup, move source, aggregation, mut budget)?
+    let target = reference(lookup, name)
+    if text(expression, "kind") == "parameter_ref" {
+        add_role(mut draft.roles, role.to_owned(), target)
+        return
+    }
+    let alias = name.clone()
+    if conflicts(draft.projections, alias, expression) {
+        alias = "${name}__${if aggregation.is_empty() { "value" } else { aggregation.to_owned() }}"
+        if conflicts(draft.projections, alias, expression) { fail failure("binding aliases collide") }
+        target = "field:$alias"
+    }
+    let hidden = if is_absent(binding, "sort_order") { Option<str>.None } else { hidden_sort(properties, binding) }
+    draft.combo.add(role.to_owned(), alias, if hidden.is_some() { .Some(draft.sort_by.len()) } else { .None })
+    if !is_absent(binding, "sort_order") {
+        let direction = text(binding, "sort_order")
+        if direction != "asc" && direction != "desc" { fail failure("binding sort_order must be asc or desc") }
+        draft.sort_by.push(SortKey {
+            column: hidden, expression: expression.clone(), direction: direction.to_owned(),
+        })
+    }
+    project(mut draft.projections, alias, move expression)
+    add_role(mut draft.roles, role.to_owned(), target)
+}
+
+priv fn is_data_type(name: str) -> bool {
+    match name {
+        "string" | "integer" | "decimal" | "boolean" | "date" | "datetime" | "time" | "binary" | "variant" | "unknown" => true,
+        _ => false,
+    }
+}
+
+priv fn model_filter(lookup: ModelLookup, filter: std.json.Value, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let source = member(filter, "target")?
+    let label = py_repr(text(filter, "name"), lookup.escapes)
+    let target = match text(source, "kind") {
+        "field_ref" => {
+            let read = std.BTreeMap.new<str, ()>()
+            let name = qualified_name(text(source, "entity").to_owned(), text(source, "name").to_owned())
+            let resolved = resolve_field(lookup, name, mut read, mut budget)?
+            if !draft.blended.contains(text(resolved, "entity")) { union(mut draft.sources, read) }
+            let data_type = text(source, "data_type").to_owned()
+            if !is_data_type(data_type) { fail failure("semantic filter data_type is not a known DataType") }
+            set_member(mut resolved, "data_type", text_json(data_type))
+            resolved
+        }
+        "measure_ref" => resolve(lookup, text(source, "name").to_owned(), mut draft.sources, mut budget)?,
+        _ => fail failure("filter $label has unsupported target kind ${py_repr(text(source, "kind"), lookup.escapes)}"),
+    }
+    if is_aggregated(lookup, target, mut budget)? {
+        fail failure("filter $label requires an aggregate predicate; row filters cannot represent it exactly")
+    }
+    let predicate = semantic_predicate(text(filter, "operator"), move target, array(filter, "values"), lookup.escapes)?
+    if is_true(filter, "context") { set_member(mut predicate, "context", .Bool { value: true }) }
+    draft.filters.push(move predicate)
+}
+
+priv fn condition_operator(operator: str, escapes: std.BTreeMap<str, str>) -> str fails { Failure } {
+    match operator {
+        "equals" => "eq",
+        "not_equals" => "ne",
+        "greater_than" => "gt",
+        "less_than" => "lt",
+        "greater_than_or_equals" => "gte",
+        "less_than_or_equals" => "lte",
+        "is_not_null" | "relative_date" | "in" | "not_in" | "between" | "contains" | "not_contains" | "starts_with"
+        | "not_starts_with" | "ends_with" | "not_ends_with" => operator.clone(),
+        _ => fail failure("filter operator ${py_repr(operator, escapes)} has no exact query translation"),
+    }
+}
+
+priv fn owns_metric(lookup: ModelLookup, owner: str, name: str) -> bool {
+    if lookup.metrics.get_view(name) is .Some(metric) { metric.entity == owner } else { false }
+}
+
+priv fn ranking_condition(lookup: ModelLookup, condition: std.json.Value, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let .Some(ranking) = ranking_args(text(condition, "scope"), array(condition, "values")) else {
+        fail failure("unsupported visual ranking filter")
+    }
+    let column = resolve_field(lookup, text(condition, "target_field").to_owned(), mut draft.read, mut budget)?
+    let shown = false
+    for entry in draft.projections.entries {
+        if equal(entry.expression, column) { shown = true }
+    }
+    if !shown || (ranking.aggregate.is_none() && !owns_metric(lookup, ranking.owner, ranking.name)) { fail failure("unresolved visual ranking target") }
+    let metric = if ranking.aggregate is .Some(found) {
+        binding_expression(lookup, resolve_field(lookup, found.field, mut draft.read, mut budget)?, found.function, mut budget)?
+    } else {
+        resolve(lookup, ranking.name, mut draft.read, mut budget)?
+    }
+    draft.filters.push(ranking_predicate(ranking.count, column, metric))
+}
+
+priv fn filtered_measure(lookup: ModelLookup, qualified: str) -> Option<str> {
+    for index in 0..qualified.len() {
+        if qualified.byte(index) == '.' && owns_metric(lookup, qualified[0..index], qualified[index + 1..]) {
+            return .Some(qualified[index + 1..].clone())
+        }
+    }
+    .None
+}
+
+priv fn targets_visual(condition: std.json.Value, id: str) -> bool {
+    let targets = array(condition, "target_visual_ids")
+    for target in targets {
+        if (target.as_str() ?? "") == id { return true }
+    }
+    targets.len() == 0
+}
+
+priv fn interaction_condition(lookup: ModelLookup, condition: std.json.Value, visual_id: str, scope: FilterScope, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let visual_scope = text(condition, "scope") == "visual"
+    if visual_scope && array(condition, "target_visual_ids").len() == 0 {
+        fail failure("visual filter requires explicit target visual ids")
+    }
+    if !targets_visual(condition, visual_id) || is_true(condition, "is_unselected") { return }
+    if text(condition, "operator") == "top_n" { return ranking_condition(lookup, condition, mut draft, mut budget)? }
+    let op = condition_operator(text(condition, "operator").to_owned(), lookup.escapes)?
+    let values = array(condition, "values")
+    let field = text(condition, "target_field").to_owned()
+    if aggregate_filter(field) is .Some(aggregate) {
+        if !visual_scope || !compares_measures(op, values) { fail failure("unsupported visual aggregate filter") }
+        let column = resolve_field(lookup, aggregate.field, mut draft.read, mut budget)?
+        let target = binding_expression(lookup, move column, aggregate.function, mut budget)?
+        draft.filters.push(semantic_predicate(op, move target, values, lookup.escapes)?)
+        return
+    }
+    if field.starts_with("measure:") {
+        let found = filtered_measure(lookup, field["measure:".len()..].clone())
+        if found is .Some(name) {
+            if visual_scope && compares_measures(op, values) {
+                let target = resolve(lookup, name, mut draft.read, mut budget)?
+                draft.filters.push(semantic_predicate(op, move target, values, lookup.escapes)?)
+                return
+            }
+        }
+        fail failure("unsupported or unresolved visual measure filter")
+    }
+    let only_fields = op == "relative_date" || op == "is_not_null" || field.contains(".")
+    let read = std.BTreeMap.new<str, ()>()
+    let expression = if only_fields {
+        resolve_field(lookup, field, mut read, mut budget)?
+    } else {
+        resolve(lookup, field, mut read, mut budget)?
+    }
+    let entity = text(expression, "entity").to_owned()
+    if !draft.blended.contains(entity) {
+        if only_fields && scope.excludes_field(entity) { return }
+        union(mut draft.sources, read)
+    }
+    draft.filters.push(semantic_predicate(op, move expression, values, lookup.escapes)?)
+}
+
+priv fn interaction_filters(lookup: ModelLookup, model: std.json.Value, interaction: std.json.Value, page_id: str, visual_id: str, mut draft: Draft, mut budget: Budget) fails { Failure } {
+    let scope = FilterScope.for_visual(draft.sources, member_copy(model, "filter_reach"))
+    for condition in array(interaction, "global_filters") {
+        interaction_condition(lookup, condition, visual_id, scope, mut draft, mut budget)?
+    }
+    for page in array(interaction, "pages") {
+        let same_page = text(page, "page_id") == page_id
+        for condition in array(page, "filters") {
+            if same_page || text(condition, "scope") == "workbook" {
+                interaction_condition(lookup, condition, visual_id, scope, mut draft, mut budget)?
+            }
+        }
+    }
+}
+
+priv fn refuse_blended_aggregates(draft: Draft) fails { Failure } {
+    if draft.blended.is_empty() { return }
+    for filter in draft.filters {
+        let kind = text(member(filter, "expression")?, "kind")
+        if kind == "agg" || kind == "measure_ref" || kind == "modify" {
+            fail failure("aggregate filters over blended sources have no exact translation")
+        }
+    }
+}
+
+priv fn sort_json(lookup: ModelLookup, mut draft: Draft, mut flags: Vec<bool>, mut budget: Budget) -> std.json.Value fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    let sorts = std.mem.take(mut draft.sort_by)
+    for sort in sorts {
+        let expression = sort.expression.clone()
+        let column = sort.column ?? ""
+        if column.starts_with("measure:") {
+            expression = resolve(lookup, column["measure:".len()..].clone(), mut draft.read, mut budget)?
+            if text(expression, "kind") != "measure_ref" { fail failure("sort_by_columns target must be a field") }
+        } else if sort.column is .Some(name) {
+            expression = resolve(lookup, name, mut draft.read, mut budget)?
+            if text(expression, "kind") != "field_ref" { fail failure("sort_by_columns target must be a field") }
+            let alias = "__sort_${out.len()}"
+            if draft.projections.positions.contains(alias) { fail failure("binding aliases collide") }
+            project(mut draft.projections, alias, expression.clone())
+            flags.push(false)
+        }
+        let entry = members()
+        put(mut entry, "expression", move expression)
+        put_text(mut entry, "direction", sort.direction)
+        out.push(finish(move entry))
+    }
+    list_json(move out)
+}
+
+priv struct QuerySource {
+    table: str
+    facts: Vec<str>
+    constant: bool
+}
+
+priv fn constant_table(lookup: ModelLookup, model: std.json.Value, draft: Draft) -> Option<str> {
+    let owner = ""
+    for entry in draft.projections.entries {
+        if lookup.metrics.get_cloned(text(entry.expression, "name")) is .Some(metric) {
+            owner = metric.entity.clone()
+            break
+        }
+    }
+    let tables: Vec<str> = []
+    for entity in array(model, "entities") {
+        if !array(entity, "fields").is_empty() { tables.push(text(entity, "name").to_owned()) }
+    }
+    constant_source(owner, tables, member_copy(model, "filter_reach"))
+}
+
+priv fn other_source(lookup: ModelLookup, model: std.json.Value, draft: Draft, flags: Vec<bool>, mut budget: Budget) -> QuerySource fails { Failure } {
+    if !draft.blended.is_empty() { fail failure(NO_SINGLE_ENTITY) }
+    let groups = std.BTreeMap.new<str, ()>()
+    for i in 0..flags.len() {
+        if !flags[i] {
+            let seen = std.BTreeMap.new<(str, str, str), ()>()
+            dependencies(lookup, draft.projections.entries[i].expression, seen, mut groups, mut budget, 0, "")?
+        }
+    }
+    let lookups = member_copy(model, "lookups")
+    let reason = NO_SINGLE_ENTITY
+    if flags.contains(true) {
+        match (try query_facts(draft.read, groups, lookups)) {
+            .Ok(facts) => return QuerySource { table: facts[0].clone(), facts: facts.clone(), constant: false },
+            .Err(problem) => reason = problem.message.clone(),
+        }
+    }
+    if related_source(draft.sources, draft.read, groups, lookups, member_copy(model, "related_lookups")) is .Some(table) {
+        return QuerySource { table: table.clone(), facts: [], constant: false }
+    }
+    if draft.read.is_empty() && !flags.contains(true) && reads_rows_only(draft.filters) && constant_table(lookup, model, draft) is .Some(table) {
+        return QuerySource { table: table.clone(), facts: [], constant: true }
+    }
+    fail failure(reason)
+}
+
+priv fn finish_query(lookup: ModelLookup, model: std.json.Value, properties: std.json.Value, mut draft: Draft, mut budget: Budget) -> std.json.Value fails { Failure } {
+    refuse_blended_aggregates(draft)?
+    let flags: Vec<bool> = []
+    for entry in draft.projections.entries { flags.push(is_aggregated(lookup, entry.expression, mut budget)?) }
+    let sort_by = sort_json(lookup, mut draft, mut flags, mut budget)?
+    let entities = array(model, "entities")
+    union(mut draft.sources, draft.read)
+    if draft.sources.is_empty() && entities.len() == 1 { draft.sources.insert(text(entities[0], "name").to_owned(), ()) }
+    let limit = member_copy(properties, "query_limit")
+    if !limit.is_null() && !nonnegative_integer(limit) { fail failure("query_limit must be a non-negative integer") }
+    let all_aggregated = !flags.contains(false)
+    let source = visual_source(draft.sources, all_aggregated, text(properties, "pbir_visual_type"), member_copy(model, "lookups"))
+    let origin = match source {
+        .Some(found) => QuerySource { table: found.clone(), facts: [], constant: false },
+        .None => other_source(lookup, model, draft, flags, mut budget)?,
+    }
+    let filters = std.mem.take(mut draft.filters)
+    if origin.constant {
+        filters = []
+        sort_by = empty_list()
+    }
+    let select: Vec<std.json.Value> = []
+    let group_by: Vec<std.json.Value> = []
+    for i in 0..draft.projections.entries.len() {
+        let item = members()
+        put_text(mut item, "alias", draft.projections.entries[i].alias)
+        let expression = draft.projections.entries[i].expression.clone()
+        put(mut item, "expression", if origin.constant { constant_value(expression) } else { expression })
+        select.push(finish(move item))
+        if !flags[i] && !origin.constant { group_by.push(draft.projections.entries[i].expression.clone()) }
+    }
+    let out = members()
+    put_text(mut out, "from_datasource", origin.table)
+    put(mut out, "select", list_json(move select))
+    put(mut out, "group_by", list_json(move group_by))
+    put(mut out, "filters", list_json(move filters))
+    put(mut out, "sort_by", move sort_by)
+    put(mut out, "limit", move limit)
+    put(mut out, "parameters", finish(members()))
+    put(mut out, "selections", empty_list())
+    if !origin.facts.is_empty() { put(mut out, "facts", list_json([text_json(fact) for fact in origin.facts])) }
+    initial_window(finish(move out), member_copy(properties, "data_reduction"))
+}
+
+priv fn build_query(lookup: ModelLookup, scopes: SemanticScopes, request: std.json.Value, page_id: str, visual: std.json.Value, mut budget: Budget) -> Resolved fails { Failure } {
+    let model = member(request, "model")?
+    let properties = member(visual, "properties")?
+    if properties.get_view("query_unavailable_reason").is_some() { fail failure("source query has no exact translation") }
+    check_hidden_sorts(properties)?
+    let draft = Draft {
+        roles: empty_roles(),
+        projections: Projections { entries: [], positions: std.BTreeMap.new<str, u64>() },
+        sort_by: [], combo: ComboRoles.empty(), read: std.BTreeMap.new<str, ()>(), sources: std.BTreeMap.new<str, ()>(), blended: std.BTreeMap.new<str, ()>(), filters: [],
+    }
+    for binding in array(visual, "bindings") { read_binding(lookup, properties, binding, mut draft, mut budget)? }
+    if draft.projections.entries.is_empty() { return Resolved { roles: draft.roles, query: .Null } }
+    for entry in draft.projections.entries { blended_sources(lookup, entry.expression, mut draft.blended, mut budget, 0)? }
+    union(mut draft.sources, draft.read)
+    let visual_id = text(visual, "visual_id").to_owned()
+    for filter in array(model, "filters") {
+        if semantic_filter_applies(filter, visual_id, scopes, lookup.escapes)? { model_filter(lookup, filter, mut draft, mut budget)? }
+    }
+    if !is_absent(request, "interaction") {
+        interaction_filters(lookup, model, member(request, "interaction")?, page_id, visual_id, mut draft, mut budget)?
+    }
+    let query = finish_query(lookup, model, properties, mut draft, mut budget)?
+    let native_type = text(properties, "pbir_visual_type").to_owned()
+    let drawn = draft.combo.restore_lines(query, native_type)
+    Resolved { roles: draft.roles, query: blank_rules(drawn, native_type, is_true(properties, "keep_blank_rows")) }
+}

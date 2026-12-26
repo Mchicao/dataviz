@@ -1,0 +1,180 @@
+namespace dv.service_pbix
+
+pub struct MetadataLimits {
+    pub max_tables: u64
+    pub max_rows: u64
+    pub max_cells: u64
+}
+
+pub struct ExtractedMetadata {
+    pub model: std.json.Value
+    pub counts: Vec<u64>
+    pub date_part_endpoints: std.BTreeSet<(str, str)>
+}
+
+priv struct ModelTables {
+    order: Vec<i64>
+    tables: Vec<TableRecord>
+    index: std.BTreeMap<i64, u64>
+    column_names: std.BTreeMap<(i64, i64), str>
+    omitted: std.BTreeSet<(i64, i64)>
+    counts: Vec<u64>
+    group_ids: std.BTreeMap<i64, bool>
+    group_names: Vec<str>
+}
+
+pub fn open_metadata(image: [u8]) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { PbixModelError } {
+    let key = std.crypto.SipKey.random() catch { _ => fail PbixModelError.failed("TempFileError") }
+    let readable = readable_image(image)?
+    bsqlite.Database.open_memory_with_key(readable.view_of(), .Reader, key) catch { _ => fail sql_error() }
+}
+
+priv fn check_model(mut db: bsqlite.Database) needs { std.sys.Fs } fails { PbixModelError } {
+    let modes = query_rows(mut db, "SELECT DefaultMode FROM Model", [])?
+    for row in 0..modes.len() {
+        if cell_integer(modes, row, 0)?.is_none() { fail sql_error() }
+    }
+    if modes.len() != 1 { fail invalid("model_row_count") }
+    let mode = cell_integer(modes, 0, 0)? ?? fail sql_error()
+    if mode != 0 { fail PbixModelError.unsupported(model_mode_reason(mode)) }
+}
+
+priv fn model_culture(mut db: bsqlite.Database) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(rows) = try query_rows(mut db, "SELECT Culture FROM Model", []) else { return .None }
+    let .Ok(.Some(culture)) = try cell_text(rows, 0, 0) else { return .None }
+    if culture.is_empty() { .None } else { .Some(culture) }
+}
+
+priv fn calculation_group_tables(mut db: bsqlite.Database) -> std.BTreeMap<i64, bool> needs { std.sys.Fs } fails { PbixModelError } {
+    let rows = query_rows(mut db, "SELECT g.TableID,EXISTS(SELECT 1 FROM Measure m WHERE m.TableID=g.TableID) FROM CalculationGroup g", [])?
+    let out = std.BTreeMap.new<i64, bool>()
+    for row in 0..rows.len() { out.insert(cell_integer(rows, row, 0)? ?? fail sql_error(), cell_integer(rows, row, 1)? == .Some(1)) }
+    out
+}
+
+priv fn add_within(total: u64, more: u64, limit: u64, reason: str) -> u64 fails { PbixModelError } {
+    if more > limit || total > limit - more { fail PbixModelError.budget(reason) }
+    total + more
+}
+
+priv fn read_tables(mut db: bsqlite.Database, limits: MetadataLimits) -> ModelTables needs { std.sys.Fs } fails { PbixModelError } {
+    let model = ModelTables {
+        order: [], tables: [], index: std.BTreeMap.new<i64, u64>(), column_names: std.BTreeMap.new<(i64, i64), str>(),
+        omitted: std.BTreeSet.new<(i64, i64)>(), counts: [], group_ids: calculation_group_tables(mut db)?, group_names: [],
+    }
+    let rows = query_rows(mut db, "SELECT ID,Name,IsHidden FROM [Table] WHERE SystemFlags<>1 ORDER BY ID", [])?
+    let listed: Vec<TableRecord> = []
+    for row in 0..rows.len() {
+        let table = TableRecord.empty()
+        table.id = cell_integer(rows, row, 0)? ?? fail sql_error()
+        table.name = cell_text(rows, row, 1)? ?? ""
+        table.hidden = (cell_integer(rows, row, 2)? ?? 0) != 0
+        listed.push(table)
+    }
+    let total_rows: u64 = 0
+    let total_cells: u64 = 0
+    for i in 0..listed.len() {
+        if model.tables.len() >= limits.max_tables { fail PbixModelError.budget("max_tables") }
+        let table = std.mem.replace(mut listed[i], TableRecord.empty())
+        let group = model.group_ids.get_cloned(table.id)
+        if group.is_some() { model.group_names.push(required_text(.Some(table.name.clone()))?) }
+        if group == .Some(false) { continue }
+        let count: u64 = 0
+        if group.is_none() {
+            extract_columns(mut db, mut table, mut model.column_names, mut model.omitted)?
+            count = extract_partitions(mut db, mut table)?
+        }
+        let filled = !table.columns.is_empty()
+        if filled {
+            total_rows = add_within(total_rows, count, limits.max_rows, "max_rows")?
+            let cells = std.u64.saturating_mul(count, table.columns.len())
+            total_cells = add_within(total_cells, cells, limits.max_cells, "max_cells")?
+        }
+        model.counts.push(if filled { count } else { 0 })
+        model.order.push(table.id)
+        if model.index.get_cloned(table.id) is .Some(at) {
+            model.tables[at] = table
+        } else {
+            model.index.insert(table.id, model.tables.len())
+            model.tables.push(table)
+        }
+    }
+    if model.order.is_empty() { fail PbixModelError.unsupported("model_no_tables") }
+    model
+}
+
+priv fn read_hierarchies(mut db: bsqlite.Database, mut model: ModelTables) needs { std.sys.Fs } fails { PbixModelError } {
+    if !sqlite_table_exists(mut db, "Hierarchy")? { return }
+    let sql = "SELECT h.TableID,h.ID,h.Name,l.Name,l.ColumnID FROM [Hierarchy] h JOIN [Level] l ON l.HierarchyID=h.ID ORDER BY h.ID,l.Ordinal"
+    let rows = query_rows(mut db, sql, [])?
+    let positions = std.BTreeMap.new<(i64, i64), u64>()
+    for row in 0..rows.len() {
+        let .Some(table_id) = cell_integer(rows, row, 0)? else { continue }
+        if model.group_ids.contains(table_id) { continue }
+        let .Some(at) = model.index.get_cloned(table_id) else { continue }
+        let id = cell_integer(rows, row, 1)? ?? fail sql_error()
+        let name = required_text(cell_text(rows, row, 2)?)?
+        let level = required_text(cell_text(rows, row, 3)?)?
+        let column = model.column_names.get_cloned((table_id, cell_integer(rows, row, 4)? ?? 0))
+        let position = positions.get_cloned((table_id, id)) ?? model.tables[at].hierarchies.len()
+        if position == model.tables[at].hierarchies.len() {
+            positions.insert((table_id, id), position)
+            model.tables[at].hierarchies.push(HierarchyRecord { id, name, levels: [] })
+        }
+        model.tables[at].hierarchies[position].levels.push(LevelRecord { name: level, column })
+    }
+}
+
+priv fn check_table_contents(tables: Vec<TableRecord>) fails { PbixModelError } {
+    let has_data = false
+    for table in tables {
+        if table.columns.is_empty() && table.measures.is_empty() { fail PbixModelError.unsupported("table_no_columns") }
+        if !table.columns.is_empty() { has_data = true }
+    }
+    if !has_data { fail PbixModelError.unsupported("model_no_data_tables") }
+}
+
+priv fn read_expressions(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs } fails { PbixModelError } {
+    let rows = query_rows(mut db, "SELECT Name,Kind,Expression FROM Expression ORDER BY ID", [])?
+    let names: Vec<str> = []
+    let out = std.buf.new<std.json.Value>()
+    for row in 0..rows.len() {
+        let name = cell_text(rows, row, 0)? ?? ""
+        if cell_integer(rows, row, 1)? != .Some(0) { fail PbixModelError.unsupported("expression_kind_other") }
+        let expression = required_text(cell_text(rows, row, 2)?)?
+        let item = std.json.object()
+        put_text(mut item, "name", name)
+        put_text(mut item, "kind", "m")
+        put_text(mut item, "expression", expression)
+        out.push(item.finish())
+        names.push(name)
+    }
+    ensure_unique_names(names)?
+    .List { items: out }
+}
+
+pub fn extract_metadata(mut db: bsqlite.Database, limits: MetadataLimits) -> ExtractedMetadata needs { std.sys.Fs } fails { PbixModelError } {
+    check_model(mut db)?
+    let culture = model_culture(mut db)
+    let model = read_tables(mut db, limits)?
+    read_hierarchies(mut db, mut model)?
+    let names: Vec<str> = []
+    for id in model.order { names.push(model.tables[model.index.get_cloned(id) ?? 0].name.clone()) }
+    ensure_unique_names(names)?
+    let groups = std.BTreeSet.new<str>()
+    for name in model.group_names { groups.insert(dv.pycompat.casefold(name)) }
+    read_measures(mut db, mut model.tables, model.index, groups)?
+    check_table_contents(model.tables)?
+    let expressions = read_expressions(mut db)?
+    let endpoints = std.BTreeSet.new<(str, str)>()
+    let relationships = extract_relationships(mut db, model.tables, model.index, model.column_names, model.omitted, mut endpoints)?
+    let roles = extract_roles(mut db)?
+    let out = std.json.object()
+    put(mut out, "tables", json_list(model.tables, table_json))
+    put(mut out, "relationships", relationships)
+    put(mut out, "expressions", expressions)
+    if roles.len() > 0 { put(mut out, "roles", roles) }
+    if !model.group_names.is_empty() { put(mut out, "calculationGroups", json_list(model.group_names, |name| std.json.Value.Str { value: name.clone() })) }
+    if culture is .Some(name) { put(mut out, "culture", .Str { value: name.clone() }) }
+    ExtractedMetadata { model: out.finish(), counts: model.counts, date_part_endpoints: endpoints }
+}

@@ -1,0 +1,13 @@
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_OUTPUT_CSV_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_WORKING_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ROWS: usize = 100_000;
+pub const MAX_COLUMNS: usize = 128;
+pub const MAX_STEPS: usize = 64;
+pub const MAX_TABLES: usize = 16;
+pub const MAX_NAME_CHARS: usize = 128;
+pub const DEFAULT_SAMPLE_ROWS: u64 = 10;
+pub const MAX_SAMPLE_ROWS: u64 = 100;
+pub const MAX_DECIMAL_PRECISION: u8 = 38;
+pub const MIN_DIVIDE_SCALE: u32 = 6;

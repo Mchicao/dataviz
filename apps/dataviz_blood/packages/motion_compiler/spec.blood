@@ -1,0 +1,214 @@
+namespace dv.motion_compiler
+
+priv const SPEC_KEYS: [str; 12] = [
+    "schema_version", "motion_id", "snapshot_id", "snapshot_hash", "title", "format", "fps", "background",
+    "foreground", "accent", "audio", "scenes",
+]
+priv const SCENE_KEYS: [str; 7] = [
+    "scene_id", "kind", "title", "annotation", "duration_seconds", "binding", "bar_maximum",
+]
+priv const BINDING_KEYS: [str; 3] = ["row", "column", "evidence_id"]
+
+priv struct SceneInput {
+    scene_id: str
+    kind: str
+    title: str
+    annotation: str
+    duration: str
+    row: str
+    column: str
+    evidence_id: str
+    bar_maximum: Option<str>
+}
+
+priv struct SpecInput {
+    schema_version: str
+    motion_id: str
+    snapshot_id: str
+    snapshot_hash: str
+    title: str
+    format: str
+    fps: str
+    background: str
+    foreground: str
+    accent: str
+    scenes: Vec<SceneInput>
+}
+
+priv struct Scene {
+    scene_id: str
+    kind: str
+    title: str
+    annotation: str
+    duration: f64
+    row: u64
+    column: str
+    evidence_id: str
+    bar_maximum: Option<f64>
+}
+
+priv struct Spec {
+    motion_id: str
+    snapshot_id: str
+    snapshot_hash: str
+    width: u64
+    height: u64
+    fps: u64
+    background: str
+    foreground: str
+    accent: str
+    scenes: Vec<Scene>
+}
+
+priv fn read_scene(value: std.json.Value) -> SceneInput fails { MotionError } {
+    record(value, SCENE_KEYS)?
+    let binding = field(value, SCENE_KEYS, "binding")?
+    record(binding, BINDING_KEYS)?
+    SceneInput {
+        scene_id: text(value, SCENE_KEYS, "scene_id")?,
+        kind: text(value, SCENE_KEYS, "kind")?,
+        title: text(value, SCENE_KEYS, "title")?,
+        annotation: text(value, SCENE_KEYS, "annotation")?,
+        duration: token(value, SCENE_KEYS, "duration_seconds")?,
+        row: token(binding, BINDING_KEYS, "row")?,
+        column: text(binding, BINDING_KEYS, "column")?,
+        evidence_id: text(binding, BINDING_KEYS, "evidence_id")?,
+        bar_maximum: if optional(value, SCENE_KEYS, "bar_maximum") is .Some(found) { .Some(token_of(found)?) } else { .None },
+    }
+}
+
+priv fn read_spec(value: std.json.Value) -> SpecInput fails { MotionError } {
+    record(value, SPEC_KEYS)?
+    if optional(value, SPEC_KEYS, "audio") is .Some(_) { fail MotionError.Invalid }
+    let items = field(value, SPEC_KEYS, "scenes")?
+    if !items.is_array() { fail MotionError.Invalid }
+    let scenes: Vec<SceneInput> = []
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { fail MotionError.Invalid }
+        scenes.push(read_scene(item)?)
+    }
+    SpecInput {
+        schema_version: text(value, SPEC_KEYS, "schema_version")?,
+        motion_id: text(value, SPEC_KEYS, "motion_id")?,
+        snapshot_id: text(value, SPEC_KEYS, "snapshot_id")?,
+        snapshot_hash: text(value, SPEC_KEYS, "snapshot_hash")?,
+        title: text(value, SPEC_KEYS, "title")?,
+        format: text(value, SPEC_KEYS, "format")?,
+        fps: token(value, SPEC_KEYS, "fps")?,
+        background: text(value, SPEC_KEYS, "background")?,
+        foreground: text(value, SPEC_KEYS, "foreground")?,
+        accent: text(value, SPEC_KEYS, "accent")?,
+        scenes,
+    }
+}
+
+priv fn check(valid: bool) fails { MotionError } {
+    if !valid { fail MotionError.Invalid }
+}
+
+priv fn is_reference(content: str) -> bool {
+    !content.is_empty() && content.len() <= MAX_REFERENCE_BYTES && content.char_count() <= 256
+}
+
+priv fn is_slug(content: str) -> bool {
+    if content.is_empty() || content.len() > 64 || !std.text.is_ascii_lower(content.byte(0)) { return false }
+    for i in 0..content.len() {
+        let c = content.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != '_' { return false }
+    }
+    true
+}
+
+priv fn is_sha256(content: str) -> bool {
+    if content.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = content.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn is_color(content: str) -> bool {
+    if content.len() != 7 || content.byte(0) != '#' { return false }
+    for i in 1..7u64 {
+        if !std.text.is_ascii_hexdigit(content.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn number(raw: str) -> f64 fails { MotionError } {
+    let .Some(value) = token_f64(raw) else { fail MotionError.Invalid }
+    value
+}
+
+priv fn parse_scene(input: SceneInput) -> Scene fails { MotionError } {
+    check(is_slug(input.scene_id))?
+    check(input.kind == "metric" || input.kind == "bar")?
+    check(!input.title.is_empty() && input.title.char_count() <= 80)?
+    check(input.annotation.char_count() <= 160)?
+    let duration = number(input.duration)?
+    check(duration >= 2.0 && duration <= 12.0)?
+    check(is_int_token(input.row))?
+    let row = number(input.row)?
+    check(row >= 0.0 && row <= 9999.0)?
+    check(is_reference(input.column) && is_reference(input.evidence_id))?
+    let bar_maximum: Option<f64> = .None
+    if input.bar_maximum is .Some(raw) {
+        let maximum = number(raw)?
+        check(maximum > 0.0)?
+        bar_maximum = .Some(maximum)
+    }
+    check((input.kind == "bar") == bar_maximum.is_some())?
+    Scene {
+        scene_id: input.scene_id.clone(),
+        kind: input.kind.clone(),
+        title: input.title.clone(),
+        annotation: input.annotation.clone(),
+        duration,
+        row: row.to_u64(),
+        column: input.column.clone(),
+        evidence_id: input.evidence_id.clone(),
+        bar_maximum,
+    }
+}
+
+priv fn frame_size(format: str) -> (u64, u64) fails { MotionError } {
+    match format {
+        "landscape" => (1920, 1080),
+        "portrait" => (1080, 1920),
+        "square" => (1080, 1080),
+        _ => fail MotionError.Invalid,
+    }
+}
+
+priv fn parse_spec(input: SpecInput) -> Spec fails { MotionError } {
+    check(input.schema_version == "1.0.0")?
+    check(is_slug(input.motion_id) && is_reference(input.snapshot_id) && is_sha256(input.snapshot_hash))?
+    check(!input.title.is_empty() && input.title.char_count() <= 80)?
+    let (width, height) = frame_size(input.format)?
+    check(is_int_token(input.fps))?
+    let fps = number(input.fps)?
+    check(fps == 24.0 || fps == 30.0 || fps == 60.0)?
+    check(is_color(input.background) && is_color(input.foreground) && is_color(input.accent))?
+    if input.scenes.is_empty() || input.scenes.len() > MAX_SCENE_COUNT { fail MotionError.Bounds }
+    let scenes: Vec<Scene> = []
+    for scene in input.scenes { scenes.push(parse_scene(scene)?) }
+    let total = 0.0
+    for i in 0..scenes.len() {
+        for j in 0..i { check(scenes[i].scene_id != scenes[j].scene_id)? }
+        total += scenes[i].duration
+    }
+    check(total <= 180.0)?
+    Spec {
+        motion_id: input.motion_id.clone(),
+        snapshot_id: input.snapshot_id.clone(),
+        snapshot_hash: input.snapshot_hash.clone(),
+        width,
+        height,
+        fps: fps.to_u64(),
+        background: input.background.clone(),
+        foreground: input.foreground.clone(),
+        accent: input.accent.clone(),
+        scenes,
+    }
+}

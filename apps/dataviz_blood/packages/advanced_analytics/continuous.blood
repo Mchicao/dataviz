@@ -1,0 +1,159 @@
+namespace dv.advanced_analytics
+
+@derive(Copy)
+priv struct Aggregate {
+    count: f64
+    value: f64
+    correction: f64
+}
+
+@derive(Copy)
+priv struct Effect {
+    factor: u64
+    level: u64
+    count: f64
+    mean: f64
+    other_mean: f64
+    delta: f64
+    strength: f64
+}
+
+priv fn empty_aggregate() -> Aggregate { Aggregate { count: 0.0, value: 0.0, correction: 0.0 } }
+
+priv fn add_term(mut sum: Aggregate, term: f64) {
+    let next = sum.value + term
+    let larger = std.f64.abs(sum.value) >= std.f64.abs(term)
+    sum.correction += if larger { (sum.value - next) + term } else { (term - next) + sum.value }
+    sum.value = next
+}
+
+priv fn observe(mut sum: Aggregate, item: Observation) {
+    sum.count += item.count
+    add_term(mut sum, item.count * item.measure)
+}
+
+priv fn finite(value: f64) -> f64 fails { Failure } {
+    if !std.f64.is_finite(value) { fail failure("outcome_overflow") }
+    value
+}
+
+priv fn mean_of(sum: Aggregate) -> f64 fails { Failure } { finite((sum.value + sum.correction) / sum.count)? }
+
+priv fn parameter_width(levels: Vec<Vec<Aggregate>>, min_group: f64) -> u64 {
+    let width: u64 = 1
+    for sums in levels {
+        let supported: u64 = 0
+        for sum in sums {
+            if sum.count >= min_group { supported += 1 }
+        }
+        if supported < sums.len() { supported += 1 }
+        width += std.num.max(supported, 1) - 1
+    }
+    width
+}
+
+priv fn complement(sums: Vec<Aggregate>, excluded: u64) -> Aggregate {
+    let rest = empty_aggregate()
+    for i in 0..sums.len() {
+        if i == excluded { continue }
+        rest.count += sums[i].count
+        add_term(mut rest, sums[i].value)
+        add_term(mut rest, sums[i].correction)
+    }
+    rest
+}
+
+@derive(Copy)
+priv struct Comparison {
+    increase: bool
+    min_group: f64
+    tolerance: f64
+}
+
+priv fn effects(levels: Vec<Vec<Aggregate>>, comparison: Comparison) -> Vec<Effect> fails { Failure } {
+    let out: Vec<Effect> = []
+    for factor in 0..levels.len() {
+        for level in 0..levels[factor].len() {
+            let count = levels[factor][level].count
+            if count < comparison.min_group { continue }
+            let rest = complement(levels[factor], level)
+            if rest.count < comparison.min_group { continue }
+            let mean = mean_of(levels[factor][level])?
+            let other_mean = mean_of(rest)?
+            let delta = finite(mean - other_mean)?
+            let strength = if comparison.increase { delta } else { -delta }
+            if strength > comparison.tolerance {
+                out.push(Effect { factor, level, count, mean, other_mean, delta, strength })
+            }
+        }
+    }
+    out
+}
+
+priv fn effect_order(a: Effect, b: Effect, lookups: Vec<Lookup>) -> std.Ordering {
+    let by_strength = total_order(b.strength, a.strength)
+    if by_strength != .Equal { return by_strength }
+    let by_count = total_order(b.count, a.count)
+    if by_count != .Equal { return by_count }
+    let by_factor = std.Ord.cmp(a.factor, b.factor)
+    if by_factor != .Equal { return by_factor }
+    std.text.cmp(lookups[a.factor].keys[a.level], lookups[b.factor].keys[b.level])
+}
+
+priv fn effect_json(effect: Effect, names: Vec<str>, lookups: Vec<Lookup>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("factor", text(names[effect.factor]))
+    out.push("member", lookups[effect.factor].values[effect.level].clone())
+    out.push("count", number(effect.count))
+    out.push("mean", number(effect.mean))
+    out.push("other_mean", number(effect.other_mean))
+    out.push("delta", number(effect.delta))
+    out.finish()
+}
+
+priv fn is_constant(observed: Vec<Observation>) -> bool {
+    for item in observed {
+        if item.measure != observed[0].measure { return false }
+    }
+    true
+}
+
+priv fn run_continuous(input: std.json.Value, direction: std.json.Value) -> std.json.Value fails { Failure } {
+    let name = direction.as_str() ?? ""
+    if name != "increase" && name != "decrease" { fail failure("invalid_direction") }
+    let names = factor_names(input)?
+    if !required(input, "target")?.is_null() { fail failure("invalid_target") }
+    let limits = thresholds(input)?
+    let rows = array(input, "rows")?
+    let observed = observations(rows, names.len(), .None)?
+    if observed.is_empty() { fail failure("no_observations") }
+    if is_constant(observed) { fail failure("constant_outcome") }
+    let factors = bin_factors(input, rows, observed, names)?
+    let width = factors.names.len()
+    let lookups: Vec<Lookup> = [new_lookup() for _ in 0..width]
+    let levels: Vec<Vec<Aggregate>> = [[] for _ in 0..width]
+    let overall = empty_aggregate()
+    let magnitude = 0.0
+    for item in observed {
+        observe(mut overall, item)
+        magnitude = std.f64.max(magnitude, std.f64.abs(item.measure))
+        for factor in 0..width {
+            let position = level_position(mut lookups[factor], factors.cuts[factor], member_at(rows, item.row, factor))?
+            if position == levels[factor].len() { levels[factor].push(empty_aggregate()) }
+            observe(mut levels[factor][position], item)
+        }
+    }
+    if parameter_width(levels, limits.min_group) > MAX_PARAMETERS { fail failure("too_many_levels") }
+    let mean = mean_of(overall)?
+    let tolerance = magnitude * 8.881784197001252e-16
+    let found = effects(levels, Comparison { increase: name == "increase", min_group: limits.min_group, tolerance })?
+    found.sort_by(|a, b| effect_order(a, b, lookups))
+    let out = std.json.object()
+    out.push("direction", text(name))
+    out.push("total", number(overall.count))
+    out.push("mean", number(mean))
+    out.push("numeric_factors", list(factors.summary.clone()))
+    out.push("constant_factors", constant_factors(factors.names, [sums.len() for sums in levels]))
+    out.push("influencers", list([effect_json(effect, factors.names, lookups) for effect in found]))
+    out.finish()
+}

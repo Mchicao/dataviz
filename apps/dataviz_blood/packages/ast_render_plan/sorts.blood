@@ -1,0 +1,196 @@
+namespace dv.ast_render_plan
+
+priv struct MeasureKey {
+    index: u64
+    key: SortKey
+}
+
+priv fn sort_direction(sort: Py) -> Option<str> {
+    let direction = lower(dv.pycompat.strip(maybe_text_at(sort, "direction") ?? ""))
+    if direction == "asc" || direction == "desc" { .Some(direction) } else { .None }
+}
+
+priv fn alphabetic_direction(c: Compiler, sorts: Vec<Py>, name: str, datasource: str) -> str {
+    for sort in sorts {
+        let .Some(column) = maybe_text_at(sort, "column") else { continue }
+        let .Some(direction) = sort_direction(sort) else { continue }
+        if maybe_text_at(sort, "kind") != .Some("alphabetic") { continue }
+        if lookup_field(c.lookups, .Some(datasource.clone()), logical(column)) == name { return direction.clone() }
+    }
+    "asc"
+}
+
+priv fn group_name(group: std.json.Value) -> Option<str> {
+    if text_at(group, "kind").is_none() { return .None }
+    if is_text_at(group, "kind", "func") { text_at(first_child(group), "name") } else { text_at(group, "name") }
+}
+
+priv fn is_on_axis(roles: Vec<Role>, reference: str) -> bool {
+    for role in roles {
+        if (role.reference == reference || role.reference.starts_with("${reference}__")) && axis_role(role.name).is_some() { return true }
+    }
+    false
+}
+
+priv fn default_sort(c: Compiler, attrs: Py, roles: Vec<Role>, query: Query) -> Vec<SortKey> {
+    let sorts = items_at(attrs, "sorts")
+    let out: Vec<SortKey> = []
+    for dimension in query.group_by {
+        let .Some(name) = group_name(dimension) else { continue }
+        if !is_on_axis(roles, "field:$name") { continue }
+        out.push(SortKey { expression: dimension.clone(), direction: alphabetic_direction(c, sorts, name, query.datasource) })
+    }
+    out
+}
+
+priv fn axis_of(roles: Vec<Role>, dimension: std.json.Value) -> Option<bool> {
+    let .Some(name) = text_at(dimension, "name") else { return .None }
+    for role in roles {
+        if role.reference != "field:$name" { continue }
+        if axis_role(role.name) is .Some(axis) { return .Some(axis.vertical) }
+    }
+    .None
+}
+
+priv fn is_foreign(reference: str, datasource: str) -> bool {
+    let .Some(parts) = rsplit_once(reference, "].[") else { return false }
+    dv.pycompat.strip_brackets(parts.0) != datasource
+}
+
+priv fn sorted_dimension(c: Compiler, column: str, query: Query) -> Option<u64> {
+    if column.is_empty() { return if query.group_by.len() == 1 { .Some(0) } else { .None } }
+    let name = logical(column)
+    let resolved = exact_field(c.lookups, .Some(query.datasource.clone()), name) ?? name
+    for i in 0..query.group_by.len() {
+        if is_text_at(query.group_by[i], "name", resolved) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sort_aggregate(using: str) -> Option<str> {
+    let pill = dv.pycompat.strip_brackets(last_segment(using))
+    if bare_field(pill).is_none() { return .None }
+    let .Some(raw) = before_colon(pill) else { return .None }
+    let prefix = lower(raw)
+    match prefix {
+        "cnt" | "count" => .Some("count"),
+        "cntd" | "ctd" => .Some("count_distinct"),
+        "sum" | "avg" | "min" | "max" | "usr" => .Some(prefix.clone()),
+        _ => .None,
+    }
+}
+
+priv fn measure_sort(c: Compiler, sort: Py, roles: Vec<Role>, query: Query) -> Option<MeasureKey> {
+    let .Some(direction) = sort_direction(sort) else { return .None }
+    let kind = maybe_text_at(sort, "kind") ?? ""
+    if kind != "shelf" && kind != "computed" && kind != "sort" { return .None }
+    let column = dv.pycompat.strip(text_or(sort, "column") catch { Fail { .. } => return .None })
+    let using = dv.pycompat.strip(text_or(sort, "using") catch { Fail { .. } => return .None })
+    if is_foreign(column, query.datasource) || is_foreign(using, query.datasource) { return .None }
+    let .Some(index) = sorted_dimension(c, column, query) else { return .None }
+    let dimension = query.group_by[index].clone()
+    if !is_text_at(dimension, "kind", "field_ref") { return .None }
+    let .Some(aggregate) = sort_aggregate(using) else { return .None }
+    let source: Option<str> = .Some(query.datasource.clone())
+    let raw = logical(using)
+    let field = exact_field(c.lookups, source, raw) ?? raw
+    let axis = axis_of(roles, dimension)
+    let others: Vec<std.json.Value> = []
+    for other in query.group_by {
+        if !dv.json.same(other, dimension) && (kind == "computed" || axis_of(roles, other) != axis) { others.push(other.clone()) }
+    }
+    let is_plain = others.is_empty() && aggregate != "usr" && is_known_field(c.lookups, source, field) && formula_of(c, field).is_none()
+    let total = MeasureKey { index, key: SortKey { expression: expression_of("agg", aggregate, "", [expression("field_ref", field, "")]), direction: direction.clone() } }
+    let .Some(name) = resolve_measure(c, field, source) else { return if is_plain { .Some(total) } else { .None } }
+    let metric = metric_of(c, name)
+    let measure = expression("measure_ref", name, "")
+    if metric == "lod" || metric == "include" { return .Some(MeasureKey { index, key: SortKey { expression: measure, direction } }) }
+    if aggregate != "usr" && metric != aggregate { return if is_plain { .Some(total) } else { .None } }
+    let outside: Vec<std.json.Value> = [measure.clone()]
+    for other in others { outside.push(other.clone()) }
+    if outside.len() == 1 { return .Some(MeasureKey { index, key: SortKey { expression: measure, direction } }) }
+    if metric == "blend" { return .None }
+    .Some(MeasureKey { index, key: SortKey { expression: expression_of("lod", "exclude", "", outside), direction } })
+}
+
+priv fn listed_value(bucket: str) -> Option<std.json.Value> {
+    if bucket == "%null%" { return .Some(list_json([text_json("null"), .Null])) }
+    if bucket == "true" || bucket == "false" { return .Some(list_json([text_json("boolean"), bool_json(bucket == "true")])) }
+    if bucket.len() > 1 && bucket.starts_with("\"") && bucket.ends_with("\"") {
+        let inner = bucket[1..bucket.len() - 1].clone()
+        return .Some(list_json([text_json("string"), text_json(inner.replace("\\\"", "\""))]))
+    }
+    let digits = strip_prefix(bucket, "-") ?? bucket
+    if !has_only_digits(digits) || digits.len() > 15 || (digits.len() > 1 && digits.starts_with("0")) { return .None }
+    .Some(list_json([text_json("integer"), text_json(bucket)]))
+}
+
+priv fn ranked(kind: str, op: str, value: std.json.Value, move children: Vec<std.json.Value>) -> std.json.Value {
+    object_json([
+        ("kind", text_json(kind)), ("value", value.clone()), ("data_type", text_json("unknown")), ("name", text_json("")),
+        ("entity", text_json("")), ("op", text_json(op)), ("distinct", bool_json(false)), ("children", list_json(move children)),
+    ])
+}
+
+priv fn literal_of(value: std.json.Value) -> std.json.Value { ranked("literal", "", value, []) }
+
+priv fn manual_sort(c: Compiler, sort: Py, query: Query) -> Option<MeasureKey> {
+    let .Some(direction) = sort_direction(sort) else { return .None }
+    if maybe_text_at(sort, "kind") != .Some("manual") { return .None }
+    let column = dv.pycompat.strip(text_or(sort, "column") catch { Fail { .. } => return .None })
+    let listed = texts_at(sort, "values") catch { Fail { .. } => return .None }
+    let buckets = [bucket.clone() for bucket in listed if bucket != "%all%"]
+    if column.is_empty() || buckets.is_empty() || is_foreign(column, query.datasource) { return .None }
+    let .Some(index) = sorted_dimension(c, column, query) else { return .None }
+    let dimension = query.group_by[index].clone()
+    if !is_text_at(dimension, "kind", "field_ref") { return .None }
+    let rank = literal_of(list_json([text_json("integer"), text_json("${buckets.len()}")]))
+    let nothing = list_json([text_json("null"), .Null])
+    let at = buckets.len()
+    while at > 0 {
+        at -= 1
+        let .Some(value) = listed_value(buckets[at]) else { return .None }
+        let is_here = ranked("binary", "eq", nothing, [dimension.clone(), literal_of(value)])
+        let place = literal_of(list_json([text_json("integer"), text_json("$at")]))
+        rank = ranked("conditional", "", nothing, [is_here, place, rank])
+    }
+    .Some(MeasureKey { index, key: SortKey { expression: expression_of("agg", "min", "", [rank]), direction } })
+}
+
+priv fn sheet_sort(c: Compiler, sort: Py, roles: Vec<Role>, query: Query) -> Option<MeasureKey> {
+    if measure_sort(c, sort, roles, query) is .Some(key) { .Some(key) } else { manual_sort(c, sort, query) }
+}
+
+priv fn push_sorted(mut out: Vec<SortKey>, keys: Vec<MeasureKey>, query: Query, dimension: SortKey) {
+    for item in keys {
+        if dv.json.same(query.group_by[item.index], dimension.expression) {
+            out.push(item.key.clone())
+            break
+        }
+    }
+    out.push(dimension.clone())
+}
+
+priv fn has_key(keys: Vec<MeasureKey>, index: u64) -> bool {
+    for key in keys {
+        if key.index == index { return true }
+    }
+    false
+}
+
+priv fn worksheet_sort(c: Compiler, attrs: Py, roles: Vec<Role>, query: Query) -> Vec<SortKey> {
+    let keys: Vec<MeasureKey> = []
+    for sort in items_at(attrs, "sorts") {
+        let .Some(found) = sheet_sort(c, sort, roles, query) else { continue }
+        if !has_key(keys, found.index) { keys.push(found.clone()) }
+    }
+    if keys.is_empty() { return [] }
+    if query.group_by.len() == 1 { return [item.key.clone() for item in keys] }
+    let leading = axis_of(roles, query.group_by[keys[0].index])
+    let dimensions = default_sort(c, attrs, roles, query)
+    let out: Vec<SortKey> = []
+    for dimension in dimensions { if axis_of(roles, dimension.expression) == leading { push_sorted(mut out, keys, query, dimension) } }
+    for dimension in dimensions { if axis_of(roles, dimension.expression) != leading { push_sorted(mut out, keys, query, dimension) } }
+    for item in keys { if axis_of(roles, query.group_by[item.index]).is_none() { out.push(item.key.clone()) } }
+    out
+}

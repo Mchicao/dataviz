@@ -1,0 +1,62 @@
+namespace dv.dataviz_tools_check
+
+test "visual pairings are rescored against the workbook" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("rescore")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "demo.twb", "<?xml version=\"1.0\" encoding=\"utf-8\"?><workbook version=\"18.1\"><worksheets><worksheet name=\"Sales\"><table><view/><panes><pane><mark class=\"Bar\"/></pane></panes></table></worksheet></worksheets><dashboards><dashboard name=\"Overview\"><size maxwidth=\"1000\" maxheight=\"800\"/><zones><zone name=\"Sales\" x=\"0\" y=\"0\" w=\"100000\" h=\"100000\"/></zones></dashboard></dashboards></workbook>")?
+        put(root, "payload.json", "{\"plan\":{\"pages\":[{\"name\":\"Overview\",\"page_id\":\"Overview\",\"visuals_count\":1}],\"visuals\":[{\"name\":\"Sales\",\"kind\":\"bar\",\"page\":\"Overview\",\"title\":\"Sales\",\"data_roles\":{},\"geometry\":{\"x\":0.0,\"y\":0.0,\"width\":1000.0,\"height\":800.0,\"z_index\":0}}],\"interactions\":[]},\"results\":{\"visuals\":{\"Sales\":{\"amount\":[10.0]}}}}")?
+        put(root, "pairings.json", "[{\"case_id\":\"demo\",\"source_artifact\":\"demo.twb\",\"actual_payload_path\":\"payload.json\"}]")?
+        let args: Vec<str> = [
+            "rescore-visual", "--pairings", "$root/pairings.json", "--oracle-dir", "$root/oracles", "--output", "$root/rescore.json", "--root", root.clone(),
+        ]
+        let ran = invoke(args)
+        assert ran.code == 0 && ran.err == ""
+        let report = parsed(std.sys.Fs.read_text("$root/rescore.json")?)
+        assert at(report, ["summary", "cases"]).as_u64() == .Some(1)
+        assert at(report, ["matrix", "0", "source_artifact"]).as_str() == .Some("demo.twb")
+        assert dv.dataviz_tools.is_file("$root/oracles/demo/reference_payload.json")
+        put(root, "pairings.json", "[{\"case_id\":\"demo\",\"source_artifact\":\"demo.twb\",\"actual_payload_path\":\"payload.json\",\"source_artifact_sha256\":\"00\"}]")?
+        let pinned = invoke(args)
+        assert pinned.code == 1 && pinned.err == "ValueError: source hash mismatch for demo\n"
+    }
+}
+
+test "image buffers are compared by region" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("pixels")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "ref.rgb", "dddddddddddddddddddddddddddddddddddddddddddddddd")?
+        put(root, "act.rgb", "dddddddddddddddddddddddddddddddddddddddddddddddd")?
+        put(root, "regions.json", "[{\"name\":\"full\",\"x\":0,\"y\":0,\"width\":4,\"height\":4,\"max_mean_difference\":0.05,\"max_changed_ratio\":0.05,\"max_ink_loss\":0.05}]")?
+        let args: Vec<str> = [
+            "compare-visual", "--reference", "$root/ref.rgb", "--actual", "$root/act.rgb", "--width", "4", "--height", "4", "--regions", "$root/regions.json",
+        ]
+        let same = invoke(args)
+        assert same.code == 0 && at(parsed(same.out), ["status"]).as_str() == .Some("passed")
+        let changed = std.bytes.Bytes.new()
+        for _ in 0..48 { changed.push_byte(240) }
+        dv.dataviz_tools.write_bytes("$root/act.rgb", changed.view_of())?
+        let other = invoke(args)
+        assert other.code == 1 && at(parsed(other.out), ["status"]).as_str() == .Some("failed")
+        let bare = invoke(["compare-visual"])
+        assert bare.code == 2 && bare.err.ends_with("error: provide --request or --reference/--actual/--width/--height/--regions\n")
+        args.push("--background-floor")
+        args.push("256")
+        let wide = invoke(args)
+        assert wide.code == 2 && wide.err.ends_with("error: argument --background-floor: invalid int value: '256'\n")
+    }
+}
+
+test "an invalid fidelity corpus manifest is a value error" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("corpus")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "manifest.json", "{\"schema_version\":\"0.0.0\"}")?
+        let ran = invoke(["validate-fidelity-corpus", "--manifest", "$root/manifest.json"])
+        assert ran.code == 1 && ran.err.contains("ValueError")
+    }
+}

@@ -1,0 +1,133 @@
+namespace dv.service_http
+
+priv struct Stamp {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    micros: i64
+    offset: i64
+}
+
+priv fn digits_at(text: [u8], at: u64, count: u64) -> Option<i64> {
+    if text.len() < count || at > text.len() - count { return .None }
+    let out: i64 = 0
+    for i in at..at + count {
+        if !std.text.is_ascii_digit(text[i]) { return .None }
+        out = out * 10 + (text[i] - '0').to_i64()
+    }
+    .Some(out)
+}
+
+priv fn byte_at(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0 } }
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+priv fn parse_offset(text: [u8], at: u64) -> Option<i64> {
+    let sign = byte_at(text, at)
+    let start = at + 1
+    let negative = sign == '-'
+    if sign == 'Z' || sign == 'z' { return if start == text.len() { .Some(0) } else { .None } }
+    if sign == 0xe2 && byte_at(text, at + 1) == 0x88 && byte_at(text, at + 2) == 0x92 {
+        negative = true
+        start = at + 3
+    } else if sign != '+' && !negative {
+        return .None
+    }
+    let .Some(hours) = digits_at(text, start, 2) else { return .None }
+    let .Some(minutes) = digits_at(text, start + 3, 2) else { return .None }
+    if byte_at(text, start + 2) != ':' || hours > 23 || minutes > 59 || start + 5 != text.len() { return .None }
+    let total = hours * 3600 + minutes * 60
+    .Some(if negative { -total } else { total })
+}
+
+priv fn parse_rfc3339(source: str) -> Option<Stamp> {
+    let text = std.bytes.of_str(source)
+    let .Some(year) = digits_at(text, 0, 4) else { return .None }
+    let .Some(month) = digits_at(text, 5, 2) else { return .None }
+    let .Some(day) = digits_at(text, 8, 2) else { return .None }
+    let .Some(hour) = digits_at(text, 11, 2) else { return .None }
+    let .Some(minute) = digits_at(text, 14, 2) else { return .None }
+    let .Some(second) = digits_at(text, 17, 2) else { return .None }
+    let separator = byte_at(text, 10)
+    if text[4] != '-' || text[7] != '-' || text[13] != ':' || text[16] != ':' || separator != 'T' && separator != 't' && separator != ' ' {
+        return .None
+    }
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 { return .None }
+    let at: u64 = 19
+    let micros: i64 = 0
+    if byte_at(text, at) == '.' {
+        at += 1
+        let first = at
+        let scale: i64 = 100000
+        while at < text.len() && std.text.is_ascii_digit(text[at]) {
+            micros += (text[at] - '0').to_i64() * scale
+            scale = scale / 10
+            at += 1
+        }
+        if at == first { return .None }
+    }
+    let .Some(offset) = parse_offset(text, at) else { return .None }
+    if second == 60 {
+        second = 59
+        micros += 1000000
+    }
+    .Some(Stamp { year, month, day, hour, minute, second, micros, offset })
+}
+
+priv fn floor_rem(value: i64, divisor: i64) -> i64 {
+    let rest = value % divisor
+    if rest < 0 { rest + divisor } else { rest }
+}
+
+priv fn stamp_from_seconds(seconds: i64, nanos: i64) -> Option<Stamp> {
+    if seconds > 8300000000000 || seconds < -8400000000000 { return .None }
+    let clock = floor_rem(seconds, 86400)
+    if nanos >= 2000000000 || nanos >= 1000000000 && clock % 60 != 59 { return .None }
+    let shifted = (seconds - clock) / 86400 + 719468
+    let day_of_era = floor_rem(shifted, 146097)
+    let era = (shifted - day_of_era) / 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted_month = (5 * day_of_year + 2) / 153
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    if year < -262143 || year > 262142 { return .None }
+    .Some(Stamp {
+        year,
+        month,
+        day: day_of_year - (153 * shifted_month + 2) / 5 + 1,
+        hour: clock / 3600,
+        minute: clock % 3600 / 60,
+        second: clock % 60,
+        micros: nanos / 1000,
+        offset: 0,
+    })
+}
+
+priv fn padded(value: i64, width: u64) -> str {
+    let digits = "${if value < 0 { -value } else { value }}"
+    let sign = if value < 0 { "-" } else { "" }
+    let out = sign.clone()
+    for _ in digits.len() + sign.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn stamp_text(stamp: Stamp) -> str {
+    let out = "${padded(stamp.year, 4)}-${padded(stamp.month, 2)}-${padded(stamp.day, 2)}T${padded(stamp.hour, 2)}:${padded(stamp.minute, 2)}:${padded(stamp.second, 2)}"
+    if stamp.micros != 0 { out.push(".${padded(stamp.micros, 6)}") }
+    if stamp.offset == 0 {
+        out.push("Z")
+    } else {
+        let size = if stamp.offset < 0 { -stamp.offset } else { stamp.offset }
+        out.push(if stamp.offset < 0 { "-" } else { "+" })
+        out.push("${padded(size / 3600, 2)}:${padded(size % 3600 / 60, 2)}")
+    }
+    out
+}

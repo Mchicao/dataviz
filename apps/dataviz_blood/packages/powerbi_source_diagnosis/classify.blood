@@ -1,0 +1,139 @@
+namespace dv.powerbi_source_diagnosis
+
+priv const NON_CONNECTION_KINDS: [str; 6] = ["m", "calculated", "calculationgroup", "entity", "policyrange", ""]
+priv const CREDENTIALS_NOT_AVAILABLE: str = "credentials_not_available"
+
+priv struct Partition {
+    name: str
+    table: str
+    source_kind: str
+    m_text: str
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn text_or_null(text: Option<str>) -> std.json.Value {
+    let .Some(found) = text else { return .Null }
+    text_value(found)
+}
+
+priv fn reference_label(function: str) -> str {
+    for url in ["Web.Contents", "WebAction.Request", "SharePoint.Contents", "SharePoint.Files"] {
+        if function == url { return "url" }
+    }
+    if function == "File.Contents" { "path" } else { "ref" }
+}
+
+priv fn safe_reference(raw: str, patterns: Patterns) -> std.json.Value {
+    let candidate = if raw.contains("://") { sanitize_url_identity(raw) } else { raw.clone() }
+    text_value(sanitize_text(candidate, patterns))
+}
+
+priv fn connection_ref(function: str, text: str, calls: Vec<Call>, patterns: Patterns) -> std.json.Value {
+    let has_database = function == "Sql.Database" || function == "PostgreSQL.Database"
+    let args = first_string_literals(function, text, calls, if has_database { 2 } else { 1 })
+    if args.is_empty() { return .Null }
+    let out = std.json.object()
+    out.push(if has_database { "server" } else { reference_label(function) }, safe_reference(args[0], patterns))
+    if args.len() > 1 { out.push("database", safe_reference(args[1], patterns)) }
+    out.finish()
+}
+
+priv fn file_connector(text: str, calls: Vec<Call>) -> Option<str> {
+    let args = first_string_literals("File.Contents", text, calls, 1)
+    if args.is_empty() { return .None }
+    let path = args[0].replace("\\", "/")
+    let slash: Option<u64> = try path.rfind("/")
+    let start: u64 = if slash is .Some(at) { at + 1 } else { 0 }
+    let name = path[start..].clone()
+    let dot: Option<u64> = try name.rfind(".")
+    let .Some(at) = dot else { return .None }
+    if at == 0 { return .None }
+    let suffix = dv.pycompat.lower(name[at + 1..].clone())
+    if suffix == "csv" || suffix == "parquet" { .Some(suffix) } else { .None }
+}
+
+priv fn connector_id(functions: Vec<str>, text: str, calls: Vec<Call>) -> Option<str> {
+    for function in functions {
+        if function == "Sql.Database" || function == "Sql.Databases" { return .Some("sqlserver") }
+        if function == "PostgreSQL.Database" { return .Some("postgresql") }
+        if function == "Web.Contents" || function == "WebAction.Request" { return .Some("http") }
+        if function == "File.Contents" { return file_connector(text, calls) }
+    }
+    .None
+}
+
+priv fn push_migration(mut out: std.json.ObjectBuilder, requires_connection: bool, connector: Option<str>, version: str) {
+    let known = requires_connection && connector.is_some()
+    let support = if !requires_connection { "not_applicable" } else if known { "recognized" } else { "unsupported" }
+    let state = if !requires_connection { "declared" } else if known { "pending_connection" } else { "unsupported" }
+    out.push("connector_id", if known { text_or_null(connector) } else { std.json.Value.Null })
+    out.push("connector_contract_version", if known { text_value(version) } else { std.json.Value.Null })
+    out.push("source_support", text_value(support))
+    out.push("connection_state", text_value(state))
+    out.push("manual_review_required", .Bool { value: requires_connection })
+    out.push("manual_review_cause", if !requires_connection {
+        std.json.Value.Null
+    } else if known {
+        text_value(CREDENTIALS_NOT_AVAILABLE)
+    } else {
+        text_value("unsupported_source_type")
+    })
+}
+
+priv fn push_status(mut out: std.json.ObjectBuilder, requires_connection: bool) {
+    out.push("status", text_value(if requires_connection { "pending_credentials" } else { "declared" }))
+    out.push("cause", if requires_connection { text_value(CREDENTIALS_NOT_AVAILABLE) } else { std.json.Value.Null })
+}
+
+priv fn is_external_kind(kind: str) -> bool {
+    for internal in NON_CONNECTION_KINDS {
+        if kind == internal { return false }
+    }
+    true
+}
+
+priv fn classify_partition(partition: Partition, version: str, patterns: Patterns) -> std.json.Value {
+    let kind = trim(partition.source_kind)
+    let kind_lower = dv.pycompat.lower(kind)
+    let calls: Vec<Call> = if kind_lower == "m" { scan_calls(partition.m_text, patterns) } else { [] }
+    let functions = connection_functions(calls)
+    let requires_connection = is_external_kind(kind_lower) || !functions.is_empty()
+    let identity = ""
+    let names = std.buf.new<std.json.Value>()
+    for function in functions {
+        if identity.is_empty() && function != "Value.NativeQuery" { identity = function.clone() }
+        names.push(text_value(function))
+    }
+    let out = std.json.object()
+    out.push("datasource", text_value("${partition.table}/${partition.name}"))
+    out.push("element", text_value("partition"))
+    out.push("table", text_value(partition.table))
+    out.push("kind", text_value(kind))
+    out.push("requires_connection", .Bool { value: requires_connection })
+    out.push("connection_functions", .List { items: names })
+    out.push("native_query", .Bool { value: functions.contains("Value.NativeQuery") })
+    out.push("connection_ref", if identity.is_empty() {
+        std.json.Value.Null
+    } else {
+        connection_ref(identity, partition.m_text, calls, patterns)
+    })
+    push_migration(mut out, requires_connection, connector_id(functions, partition.m_text, calls), version)
+    push_status(mut out, requires_connection)
+    out.finish()
+}
+
+priv fn data_source_entry(name: str, origin_tag: str, kind: str, version: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("datasource", text_value(name))
+    out.push("element", text_value(origin_tag))
+    out.push("table", .Null)
+    out.push("kind", text_value(kind))
+    out.push("requires_connection", .Bool { value: true })
+    out.push("connection_functions", .List { items: std.buf.new<std.json.Value>() })
+    out.push("native_query", .Bool { value: false })
+    out.push("connection_ref", .Null)
+    push_status(mut out, true)
+    push_migration(mut out, true, .None, version)
+    out.finish()
+}

@@ -1,0 +1,512 @@
+namespace dv.source_semantic
+
+priv struct SetDefinition {
+    target: str
+    members: std.json.Value
+    rule: SetRule
+}
+
+priv struct Metric {
+    name: str
+    source: str
+    expression: Expr
+    entity: str
+    data_type: str
+}
+
+priv struct ModelField {
+    name: str
+    data_type: str
+    source_column: str
+    expression: Option<Expr>
+}
+
+priv struct Entity {
+    name: str
+    fields: Vec<ModelField>
+}
+
+priv struct Parameter {
+    name: str
+    data_type: str
+    is_set: bool
+    default_value: std.json.Value
+}
+
+priv struct Model {
+    entities: Vec<Entity>
+    metrics: Vec<Metric>
+    parameters: Vec<Parameter>
+    metric_names: std.BTreeMap<(str, str), str>
+    failed_index: Option<u64>
+}
+
+priv struct Types {
+    entity_index: std.BTreeMap<str, u64>
+    entities: Vec<std.BTreeMap<str, str>>
+    names: std.BTreeMap<str, str>
+    ambiguous: std.BTreeMap<str, ()>
+    metrics: std.BTreeMap<str, str>
+    parameters: std.BTreeMap<str, str>
+}
+
+priv struct Scope {
+    current: str
+    source: str
+    owner: str
+}
+
+priv fn trimmed(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let decoded = std.text.decode_char(raw, start)
+        if !std.text.is_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    while end > start {
+        let at = std.text.char_start_before(raw, end)
+        if !std.text.is_whitespace(std.text.decode_char(raw, at).c) { break }
+        end = at
+    }
+    raw[start..end].clone()
+}
+
+priv fn datatype(raw: str) -> str {
+    match dv.pycompat.lower(raw) {
+        "bool" | "boolean" => "boolean",
+        "date" => "date",
+        "datetime" => "datetime",
+        "integer" | "int" => "integer",
+        "real" | "float" | "double" | "number" => "decimal",
+        "string" => "string",
+        _ => "unknown",
+    }
+}
+
+priv fn aggregation(raw: str) -> str {
+    match dv.pycompat.lower(trimmed(raw)) {
+        "average" | "avg" => "avg",
+        "count" => "count",
+        "countd" | "count distinct" => "count_distinct",
+        "median" => "median",
+        "min" | "minimum" => "min",
+        "max" | "maximum" => "max",
+        _ => "sum",
+    }
+}
+
+priv fn resolve_set(name: str, definition: SetDefinition, mut budget: Budget) -> Expr fails { Failure } {
+    charge(mut budget, 1024 + definition.target.len() * 6, 16)?
+    if definition.rule == SetRule.Everything {
+        let everything = expr("literal", "")
+        everything.value = pair("boolean", .Bool { value: true })
+        return everything
+    }
+    let result = expr("set_membership", name)
+    result.entity = definition.target.clone()
+    result.value = copy_of(mut budget, definition.members)?
+    if definition.rule == SetRule.AllButListed {
+        let inverse = expr("unary", "")
+        inverse.op = "not"
+        inverse.children.push(move result)
+        return inverse
+    }
+    result
+}
+
+priv fn part_named(key: str) -> Part fails { Failure } {
+    match key {
+        "kind" => .Kind,
+        "name" => .Name,
+        "value" => .Value,
+        "data_type" => .DataType,
+        "entity" => .Entity,
+        "op" => .Op,
+        "distinct" => .Distinct,
+        _ => fail failure("expression object"),
+    }
+}
+
+priv fn resolve_sets(value: std.json.Value, sets: std.BTreeMap<str, SetDefinition>, mut budget: Budget) -> Expr fails { Failure } {
+    let kind = text(value, "kind")?.to_owned()
+    let name = text(value, "name")?.to_owned()
+    if kind == "field_ref" && text(value, "entity")?.is_empty() {
+        if sets.get_view(name) is .Some(definition) { return resolve_set(name, definition, mut budget)? }
+    }
+    charge(mut budget, 32, 1)?
+    let .Object { keys, values } = value else { fail failure("expression object") }
+    let order: Vec<Part> = []
+    for i in 0..keys.len() {
+        if keys.get(i) != "children" {
+            charge(mut budget, keys.get(i).len() * 6 + 8, 0)?
+            reserve(mut budget, values.get(i))?
+            order.push(part_named(keys.get(i))?)
+        }
+    }
+    order.push(.Children)
+    let children: Vec<Expr> = []
+    for i in 0..array_len(value, "children", 65536)? {
+        charge(mut budget, 8, 0)?
+        let resolved = resolve_sets(array_item(value, "children", i)?, sets, mut budget)?
+        let splits_nothing = kind == "lod" && !children.is_empty() && resolved.kind == "literal"
+        if !splits_nothing { children.push(move resolved) }
+    }
+    Expr {
+        order,
+        kind,
+        name,
+        value: member(value, "value")?.to_owned(),
+        data_type: text(value, "data_type")?.to_owned(),
+        entity: text(value, "entity")?.to_owned(),
+        op: text(value, "op")?.to_owned(),
+        distinct: boolean(value, "distinct")?,
+        children,
+    }
+}
+
+priv fn allocate_metric_name(entity: str, source: str, used: std.BTreeMap<str, str>) -> str {
+    if !used.contains(source) { return source.clone() }
+    let base = if entity.is_empty() { source.clone() } else { "$entity.$source" }
+    if !used.contains(base) { return base }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "${base}_$suffix"
+        if !used.contains(candidate) { return candidate }
+        suffix += 1
+    }
+}
+
+priv fn known_field(types: Types, entity: str, name: str) -> Option<str> {
+    let .Some(index) = types.entity_index.get_cloned(entity) else { return .None }
+    types.entities[index].get_cloned(name)
+}
+
+priv fn finish_foreign(mut value: Expr, metric_names: std.BTreeMap<(str, str), str>, types: Types) {
+    if known_field(types, value.entity, value.name) is .Some(data_type) {
+        value.data_type = data_type.clone()
+        return
+    }
+    if metric_names.get_cloned((value.entity.clone(), value.name.clone())) is .Some(target) {
+        value = expr("measure_ref", target)
+        value.data_type = types.metrics.get_cloned(target) ?? "unknown"
+    }
+}
+
+priv fn inferred_type(value: Expr, types: Types) -> str {
+    match value.kind {
+        "literal" => {
+            let .Some(tag) = tag_of(value.value) else { return "unknown" }
+            if one_of(tag, ["boolean", "integer", "decimal", "string"]) { tag.to_owned() } else { "unknown" }
+        }
+        "parameter_ref" => types.parameters.get_cloned(value.name) ?? "unknown",
+        "measure_ref" => types.metrics.get_cloned(value.name) ?? "unknown",
+        "field_ref" => {
+            if !value.entity.is_empty() { return known_field(types, value.entity, value.name) ?? "unknown" }
+            if types.ambiguous.contains(value.name) { return "unknown" }
+            types.names.get_cloned(value.name) ?? "unknown"
+        }
+        "set_membership" => "boolean",
+        "binary" => {
+            if one_of(value.op, ["eq", "ne", "lt", "le", "gt", "ge", "and", "or"]) {
+                "boolean"
+            } else if value.op == "concat" {
+                "string"
+            } else {
+                "unknown"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
+priv fn finish(mut value: Expr, scope: Scope, metric_names: std.BTreeMap<(str, str), str>, types: Types) {
+    for child in mut value.children { finish(mut child, scope, metric_names, types) }
+    if value.kind == "field_ref" && !value.entity.is_empty() {
+        finish_foreign(mut value, metric_names, types)
+        return
+    }
+    if value.kind == "field_ref" && value.name != scope.current && (scope.source.is_empty() || value.name != scope.source) {
+        let target = metric_names.get_cloned((scope.owner.clone(), value.name.clone()))
+        if target.is_none() && types.metrics.contains(value.name) { target = .Some(value.name.clone()) }
+        if target is .Some(found) && found != scope.current { value = expr("measure_ref", found) }
+    }
+    if value.data_type != "unknown" { return }
+    value.data_type = inferred_type(value, types)
+}
+
+priv struct SourceSets {
+    field_types: std.BTreeMap<str, str>
+    sets: std.BTreeMap<str, SetDefinition>
+}
+
+priv fn collect_sets(request: std.json.Value, mut budget: Budget) -> SourceSets fails { Failure } {
+    let out = SourceSets { field_types: std.BTreeMap.new<str, str>(), sets: std.BTreeMap.new<str, SetDefinition>() }
+    for i in 0..array_len(request, "datasources", 1024)? {
+        let source = array_item(request, "datasources", i)?
+        for j in 0..array_len(source, "children", 65536)? {
+            let child = array_item(source, "children", j)?
+            let name = dv.pycompat.strip_brackets(text(child, "name")?)
+            let kind = text(child, "kind")?
+            if kind == "field" { out.field_types.insert(name.clone(), datatype(text(child, "datatype")?)) }
+            if kind == "parameter" && boolean(child, "is_set")? && !boolean(child, "security")? {
+                let rule = set_rule(member(child, "raw_set")?)?
+                let listed = if rule == SetRule.Computed || rule == SetRule.Everything {
+                    null_scalar()
+                } else {
+                    copy_of(mut budget, member(child, "members")?)?
+                }
+                out.sets.insert(move name, SetDefinition { target: text(child, "target")?.to_owned(), members: listed, rule })
+            }
+        }
+    }
+    out
+}
+
+priv fn parameter_of(child: std.json.Value, name: str, known: SourceSets, mut budget: Budget) -> Parameter fails { Failure } {
+    if boolean(child, "is_set")? {
+        let .Some(definition) = known.sets.get_view(name) else { fail failure("missing set") }
+        return Parameter {
+            name: name.clone(),
+            data_type: known.field_types.get_cloned(definition.target) ?? "unknown",
+            is_set: true,
+            default_value: copy_of(mut budget, definition.members)?,
+        }
+    }
+    Parameter {
+        name: name.clone(),
+        data_type: datatype(text(child, "datatype")?),
+        is_set: false,
+        default_value: copy_of(mut budget, member(child, "default")?)?,
+    }
+}
+
+priv fn collect_model(request: std.json.Value, known: SourceSets, mut budget: Budget) -> Model fails { Failure } {
+    let model = Model {
+        entities: [],
+        metrics: [],
+        parameters: [],
+        metric_names: std.BTreeMap.new<(str, str), str>(),
+        failed_index: .None,
+    }
+    let used = std.BTreeMap.new<str, str>()
+    let seen_parameters = std.BTreeMap.new<str, ()>()
+    for i in 0..array_len(request, "datasources", 1024)? {
+        let source = array_item(request, "datasources", i)?
+        let entity = dv.pycompat.strip_brackets(text(source, "name")?)
+        charge(mut budget, 512 + entity.len() * 6, 12)?
+        let fields: Vec<ModelField> = []
+        let has_calculation = false
+        for j in 0..array_len(source, "children", 65536)? {
+            let child = array_item(source, "children", j)?
+            let name = dv.pycompat.strip_brackets(text(child, "name")?)
+            charge(mut budget, 1024 + name.len() * 24 + entity.len() * 6, 40)?
+            let kind = text(child, "kind")?
+            let data_type = datatype(text(child, "datatype")?)
+            let role = dv.pycompat.lower(text(child, "role")?)
+            let exists = model.metric_names.contains((entity.clone(), name.clone()))
+            if kind == "parameter" {
+                if boolean(child, "security")? || seen_parameters.contains(name) { continue }
+                seen_parameters.insert(name.clone(), ())
+                model.parameters.push(parameter_of(child, name, known, mut budget)?)
+                continue
+            }
+            let expression = expr("field_ref", name)
+            if kind == "field" {
+                if dv.pycompat.lower(name).starts_with("__tableau_internal_object_id__") { continue }
+                fields.push(ModelField {
+                    name: name.clone(),
+                    data_type: data_type.clone(),
+                    source_column: name.clone(),
+                    expression: .None,
+                })
+                if role != "measure" || exists { continue }
+                expression = aggregate(move expression, aggregation(text(child, "aggregation")?))
+            } else {
+                has_calculation = true
+                if exists || !boolean(child, "supported")? { continue }
+                if boolean(child, "failed")? {
+                    model.failed_index = .Some(index_of(member(child, "index")?)?)
+                    return model
+                }
+                expression = resolve_sets(member(child, "proof")?, known.sets, mut budget)?
+                if role == "dimension" {
+                    fields.push(ModelField { name, data_type, source_column: "", expression: .Some(move expression) })
+                    continue
+                }
+                if !has_aggregate(expression) {
+                    expression = aggregate(move expression, aggregation(text(child, "aggregation")?))
+                }
+            }
+            let export_name = allocate_metric_name(entity, name, used)
+            charge(mut budget, export_name.len() * 6, 0)?
+            used.insert(export_name.clone(), data_type.clone())
+            model.metric_names.insert((entity.clone(), name.clone()), export_name.clone())
+            model.metrics.push(Metric { name: export_name, source: name, expression, entity: entity.clone(), data_type })
+        }
+        if !fields.is_empty() || has_calculation { model.entities.push(Entity { name: entity, fields }) }
+    }
+    model
+}
+
+priv fn collect_types(model: Model) -> Types fails { Failure } {
+    let types = Types {
+        entity_index: std.BTreeMap.new<str, u64>(),
+        entities: [],
+        names: std.BTreeMap.new<str, str>(),
+        ambiguous: std.BTreeMap.new<str, ()>(),
+        metrics: std.BTreeMap.new<str, str>(),
+        parameters: std.BTreeMap.new<str, str>(),
+    }
+    for entity in model.entities {
+        if entity.fields.len() > 4096 { fail failure("collection bound") }
+        let fields = std.BTreeMap.new<str, str>()
+        for field in entity.fields {
+            fields.insert(field.name.clone(), field.data_type.clone())
+            if types.names.get_view(field.name) is .Some(known) {
+                if known != field.data_type { types.ambiguous.insert(field.name.clone(), ()) }
+            } else {
+                types.names.insert(field.name.clone(), field.data_type.clone())
+            }
+        }
+        types.entity_index.insert(entity.name.clone(), types.entities.len())
+        types.entities.push(move fields)
+    }
+    for metric in model.metrics { types.metrics.insert(metric.name.clone(), metric.data_type.clone()) }
+    for parameter in model.parameters { types.parameters.insert(parameter.name.clone(), parameter.data_type.clone()) }
+    types
+}
+
+priv fn finish_model(mut model: Model, types: Types) {
+    for metric in mut model.metrics {
+        let scope = Scope { current: metric.name.clone(), source: metric.source.clone(), owner: metric.entity.clone() }
+        finish(mut metric.expression, scope, model.metric_names, types)
+    }
+    for entity in mut model.entities {
+        let scope = Scope { current: "", source: "", owner: entity.name.clone() }
+        for field in mut entity.fields {
+            let expression = std.mem.replace(mut field.expression, .None)
+            match move expression {
+                .Some(pending) => {
+                    let finished = move pending
+                    finish(mut finished, scope, model.metric_names, types)
+                    field.expression = .Some(move finished)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn field_value(move field: ModelField) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", field.name)
+    put_text(mut out, "data_type", field.data_type)
+    put_flag(mut out, "is_key", false)
+    put_flag(mut out, "nullable", true)
+    put_flag(mut out, "hidden", false)
+    put_text(mut out, "description", "")
+    put_text(mut out, "source_column", field.source_column)
+    put(mut out, "expression", match move field.expression {
+        .Some(expression) => expr_value(move expression),
+        .None => std.json.Value.Null,
+    })
+    object(move out)
+}
+
+priv fn entity_value(move entity: Entity) -> std.json.Value {
+    let fields: Vec<std.json.Value> = []
+    for field in move entity.fields { fields.push(field_value(move field)) }
+    let out = members()
+    put_text(mut out, "name", entity.name)
+    put(mut out, "fields", list(move fields))
+    put(mut out, "grain", .Null)
+    put_text(mut out, "description", "")
+    put_flag(mut out, "hidden", false)
+    object(move out)
+}
+
+priv fn metric_value(move metric: Metric) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", metric.name)
+    put(mut out, "expression", expr_value(move metric.expression))
+    put_text(mut out, "entity", metric.entity)
+    put_text(mut out, "data_type", metric.data_type)
+    put_text(mut out, "format_string", "")
+    put_text(mut out, "description", "")
+    put_flag(mut out, "hidden", false)
+    object(move out)
+}
+
+priv fn parameter_value(move parameter: Parameter) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "name", parameter.name)
+    put_text(mut out, "data_type", parameter.data_type)
+    put_flag(mut out, "is_set", parameter.is_set)
+    put(mut out, "default_value", move parameter.default_value)
+    put(mut out, "allowed_values", list([]))
+    put(mut out, "expression", .Null)
+    put_text(mut out, "description", "")
+    object(move out)
+}
+
+priv fn model_value(name: str, move model: Model) -> std.json.Value {
+    let entities: Vec<std.json.Value> = []
+    for entity in move model.entities { entities.push(entity_value(move entity)) }
+    let metrics: Vec<std.json.Value> = []
+    for metric in move model.metrics { metrics.push(metric_value(move metric)) }
+    let parameters: Vec<std.json.Value> = []
+    for parameter in move model.parameters { parameters.push(parameter_value(move parameter)) }
+    let out = members()
+    put_text(mut out, "schema_version", "2.0.0")
+    put_text(mut out, "name", name)
+    put(mut out, "entities", list(move entities))
+    put(mut out, "relationships", list([]))
+    put(mut out, "metrics", list(move metrics))
+    put(mut out, "parameters", list(move parameters))
+    put(mut out, "filters", list([]))
+    put(mut out, "rls_intents", list([]))
+    put_text(mut out, "description", "Compiled directly from Tableau SourceAST.")
+    object(move out)
+}
+
+priv const DEADLINE_NANOS: u64 = 60000000000
+
+pub fn compile(request: std.json.Value) -> std.json.Value fails { Failure } {
+    validate(request)?
+    let budget = Budget { bytes: 0, nodes: 0, deadline: std.perf.now_ns() + DEADLINE_NANOS }
+    let name = text(request, "name")?
+    charge(mut budget, 2048 + name.len() * 6, 40)?
+    let known = collect_sets(request, mut budget)?
+    let model = collect_model(request, known, mut budget)?
+    let out = members()
+    put_text(mut out, "protocol", PROTOCOL)
+    if model.failed_index is .Some(index) {
+        put_text(mut out, "status", "calculation_error")
+        put(mut out, "index", std.json.Value.from_u64(index))
+        return object(move out)
+    }
+    let types = collect_types(model)?
+    finish_model(mut model, types)
+    put_text(mut out, "status", "ok")
+    put(mut out, "model", model_value(name, move model))
+    object(move out)
+}
+
+pub fn execute(input: [u8]) -> std.bytes.Bytes fails { Failure } {
+    let encoded = compile(parse(input)?)?.encode()
+    if encoded.len() > MAX_BYTES { fail failure("output bound") }
+    let out = std.bytes.Bytes.with_capacity(encoded.len())
+    out.push_str(encoded)
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    try { execute(input)? } catch {
+        Failure { .. } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"protocol\":\"dataviz.source_semantic.v1\",\"status\":\"error\"}")
+            out
+        }
+    }
+}

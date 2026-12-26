@@ -1,0 +1,223 @@
+namespace dv.service_authoring
+
+priv const MAX_CACHED_HEADS: u64 = 8
+
+pub struct Head {
+    pub project_id: str
+    pub version_id: str
+    pub version_number: i64
+    pub checksum: str
+    pub semantic: dv.semantic_authoring.SemanticModel
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+}
+
+@derive(Eq)
+pub struct HeadOwner {
+    pub tenant_id: str
+    pub actor: str
+    pub project_id: str
+}
+
+pub struct HeadIdentity {
+    pub version_id: str
+    pub version_number: i64
+    pub checksum: str
+}
+
+priv struct CachedHead {
+    owner: HeadOwner
+    head: Head
+}
+
+pub shareable service HeadCache {
+    fn find(owner: HeadOwner, identity: HeadIdentity) -> Option<Head>
+    fn keep(owner: HeadOwner, head: Head)
+}
+
+priv fn cached(held: Vec<CachedHead>, owner: HeadOwner, identity: HeadIdentity) -> Option<Head> {
+    for entry in held {
+        if entry.owner != owner { continue }
+        let same = entry.head.version_id == identity.version_id
+            && entry.head.version_number == identity.version_number
+            && entry.head.checksum == identity.checksum
+        return if same { .Some(entry.head.clone()) } else { .None }
+    }
+    .None
+}
+
+priv fn remember(mut held: Vec<CachedHead>, owner: HeadOwner, head: Head) {
+    let fresh = CachedHead { owner: owner.clone(), head: head.clone() }
+    for i in 0..held.len() {
+        if held[i].owner == owner {
+            held[i] = fresh
+            return
+        }
+    }
+    held.push(fresh)
+    if held.len() > MAX_CACHED_HEADS { let _ = (try held.remove(0)).ok() }
+}
+
+pub layer HeadCache.Memory: HeadCache {
+    let state: std.sync.Mutex<Vec<CachedHead>> = std.sync.Mutex.new<Vec<CachedHead>>([])
+
+    fn find(owner: HeadOwner, identity: HeadIdentity) -> Option<Head> {
+        state.with(|mut held: Vec<CachedHead>| -> Option<Head> { cached(held, owner, identity) })
+    }
+    fn keep(owner: HeadOwner, head: Head) { state.with(|mut held: Vec<CachedHead>| { remember(mut held, owner, head) }) }
+}
+
+priv fn canonical_checksum(
+    semantic: dv.semantic_authoring.SemanticModel,
+    presentation: std.json.Value,
+    interaction: std.json.Value,
+) -> str fails { dv.service_core.ServiceError } {
+    let payload = dv.semantic_authoring.Record.new()
+    payload.put("semantic", semantic.to_value())
+    payload.put("presentation", presentation.clone())
+    payload.put("interaction", interaction.clone())
+    canonical_sha256(payload.finish())?
+}
+
+priv fn head_presentation(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let document = try { dv.semantic_authoring.parse_presentation(raw)? } catch { _ => fail invalid() }
+    dv.semantic_authoring.validate_presentation(document) catch { _ => fail invalid() }
+    let out = dv.semantic_authoring.with_member(document, "theme", theme_numbers(dv.semantic_authoring.member(document, "theme"))?)
+    let pages: Vec<std.json.Value> = []
+    for page in list_argument(dv.semantic_authoring.member(out, "pages"))? { pages.push(page_numbers(page)?) }
+    dv.semantic_authoring.with_member(out, "pages", dv.semantic_authoring.list_value(pages))
+}
+
+priv fn head_interaction(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let document = try { dv.semantic_authoring.parse_interaction(raw)? } catch { _ => fail invalid() }
+    dv.semantic_authoring.validate_interaction(document) catch { _ => fail invalid() }
+    let pages: Vec<std.json.Value> = []
+    for page in list_argument(dv.semantic_authoring.member(document, "pages"))? { pages.push(interaction_numbers(page)?) }
+    dv.semantic_authoring.with_member(document, "pages", dv.semantic_authoring.list_value(pages))
+}
+
+priv fn parse_head(raw: std.json.Value, project_id: str, identity: HeadIdentity) -> Head fails { dv.service_core.ServiceError } {
+    let semantic = try { dv.semantic_authoring.SemanticModel.parse(dv.semantic_authoring.member(raw, "semantic"))? } catch { _ => fail invalid() }
+    let presentation = head_presentation(dv.semantic_authoring.member(raw, "presentation"))?
+    let interaction = head_interaction(dv.semantic_authoring.member(raw, "interaction"))?
+    let _ = dv.semantic_authoring.validate_coherence(semantic, .Some(presentation.clone()), .Some(interaction.clone())) catch { _ => fail invalid() }
+    if canonical_checksum(semantic, presentation, interaction)? != identity.checksum { fail conflict() }
+    Head {
+        project_id: project_id.clone(), version_id: identity.version_id.clone(), version_number: identity.version_number,
+        checksum: identity.checksum.clone(), semantic, presentation, interaction,
+    }
+}
+
+priv fn head_identity(raw: std.json.Value) -> HeadIdentity fails { dv.service_core.ServiceError } {
+    for key in ["semantic", "presentation", "interaction"] {
+        if !dv.semantic_authoring.member(raw, key).is_object() { fail invalid() }
+    }
+    let checksum = text_argument(raw, "checksum")?
+    let version_id = text_argument(raw, "id")?
+    let version_number = as_whole(dv.semantic_authoring.member(raw, "version_number")) ?? 0
+    if version_number < 1 || char_count(checksum) != 64 || version_id.is_empty() { fail invalid() }
+    HeadIdentity { version_id, version_number, checksum }
+}
+
+priv fn read_head(session: McpSession, resource: ResourceRef) -> Head needs { McpStore, HeadCache } fails { dv.service_core.ServiceError } {
+    let raw = McpStore.get_authoring_head(resource.tenant_id, resource.project_id)?
+    let identity = head_identity(raw)?
+    let owner = HeadOwner { tenant_id: resource.tenant_id.clone(), actor: session.principal.id.clone(), project_id: resource.project_id.clone() }
+    if HeadCache.find(owner, identity) is .Some(found) { return found.clone() }
+    let head = parse_head(raw, resource.project_id, identity)?
+    HeadCache.keep(owner, head)
+    head
+}
+
+priv fn load_head(session: McpSession, project: str, permission: dv.service_core.Permission) -> Head needs { Reading } fails { dv.service_core.ServiceError } {
+    read_head(session, charge_and_authorize(session, project, permission)?)?
+}
+
+priv fn put_head_identity(mut out: dv.semantic_authoring.Record, head: Head) {
+    out.put("id", dv.semantic_authoring.string(head.version_id))
+    out.put("version_number", whole(head.version_number))
+    out.put("checksum", dv.semantic_authoring.string(head.checksum))
+}
+
+pub fn McpSession.authoring_head_context(session: McpSession, project: str) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    check_active(session)?
+    let resource = charge_and_authorize(session, project, .Read)?
+    let head = read_head(session, authorize(session, project, .Author)?)?
+    resource.version_id = .Some(head.version_id.clone())
+    Authorization.authorize(session.principal, .Read, resource)?
+    let out = dv.semantic_authoring.Record.new()
+    put_head_identity(mut out, head)
+    out.put("semantic", head.semantic.to_value())
+    out.put("presentation", head.presentation.clone())
+    out.put("interaction", head.interaction.clone())
+    out.finish()
+}
+
+priv fn semantic_summary(head: Head) -> std.json.Value {
+    let counts = dv.semantic_authoring.Record.new()
+    for target in dv.semantic_authoring.Target.all() { counts.put(target.section(), dv.semantic_authoring.count(head.semantic.section(target).len())) }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("name", dv.semantic_authoring.string(head.semantic.name))
+    out.put("schema_version", dv.semantic_authoring.string(dv.semantic_authoring.MODEL_SCHEMA_VERSION))
+    out.put("counts", counts.finish())
+    out.finish()
+}
+
+priv fn presentation_summary(head: Head) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let pages: Vec<std.json.Value> = []
+    for page in list_argument(dv.semantic_authoring.member(head.presentation, "pages"))? {
+        let item = dv.semantic_authoring.Record.new()
+        item.put("page_id", dv.semantic_authoring.member(page, "page_id"))
+        item.put("name", dv.semantic_authoring.member(page, "name"))
+        item.put("visual_count", row_count(page, "visuals"))
+        pages.push(item.finish())
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("schema_version", dv.semantic_authoring.member(head.presentation, "schema_version"))
+    out.put("page_count", dv.semantic_authoring.count(pages.len()))
+    out.put("pages", dv.semantic_authoring.list_value(pages))
+    out.finish()
+}
+
+pub fn McpSession.inspect_project(session: McpSession, project: str) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    let head = load_head(session, project, .Read)?
+    let identity = dv.semantic_authoring.Record.new()
+    put_head_identity(mut identity, head)
+    let interaction = dv.semantic_authoring.Record.new()
+    interaction.put("schema_version", dv.semantic_authoring.member(head.interaction, "schema_version"))
+    interaction.put("page_count", row_count(head.interaction, "pages"))
+    interaction.put("global_filter_count", row_count(head.interaction, "global_filters"))
+    let out = dv.semantic_authoring.Record.new()
+    out.put("project_id", dv.semantic_authoring.string(head.project_id))
+    out.put("doc_id", dv.semantic_authoring.member(head.presentation, "doc_id"))
+    out.put("custom_visual_capabilities", parsed(std.bytes.of_str(dv.custom_visual.CUSTOM_VISUAL_CAPABILITIES_JSON))?)
+    out.put("head", identity.finish())
+    out.put("semantic", semantic_summary(head))
+    out.put("presentation", presentation_summary(head)?)
+    out.put("interaction", interaction.finish())
+    out.finish()
+}
+
+priv fn inspect_semantic_element(session: McpSession, project: str, args: std.json.Value) -> std.json.Value needs { Reading } fails { dv.service_core.ServiceError } {
+    let head = load_head(session, project, .Read)?
+    let .Some(target) = dv.semantic_authoring.Target.parse(text_argument(args, "target")?) else { fail invalid() }
+    let name = dv.pycompat.strip(text_argument(args, "name")?)
+    if name.is_empty() { fail invalid() }
+    let found: Option<std.json.Value> = .None
+    for item in head.semantic.section(target) {
+        if found.is_none() && is_text(dv.semantic_authoring.member(item, "name"), name) { found = .Some(item.clone()) }
+    }
+    let .Some(element) = found else { fail missing() }
+    let data = if target == .Relationship && element.get_view("join_key_mode").is_none() {
+        dv.semantic_authoring.with_member(element, "join_key_mode", dv.semantic_authoring.string("exact"))
+    } else {
+        element.clone()
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("project_id", dv.semantic_authoring.string(head.project_id))
+    out.put("version_number", whole(head.version_number))
+    out.put("target", dv.semantic_authoring.string(target.label()))
+    out.put("name", dv.semantic_authoring.string(name))
+    out.put("data", data)
+    out.finish()
+}

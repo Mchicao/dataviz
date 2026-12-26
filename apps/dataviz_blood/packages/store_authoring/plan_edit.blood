@@ -1,0 +1,334 @@
+namespace dv.store_authoring
+
+priv const BOUND: [str; 3] = ["data_roles", "query", "forecast"]
+priv const QUERY_LISTS: [str; 4] = ["select", "group_by", "sort_by", "filters"]
+
+priv fn same_option(left: Option<view std.json.Value>, right: Option<view std.json.Value>) -> bool {
+    match left {
+        .Some(a) => right is .Some(b) && identical(a, b),
+        .None => right.is_none(),
+    }
+}
+
+priv fn merged_keys(stored: std.json.Value, base: std.json.Value, edited: std.json.Value) -> Fields {
+    let keys = std.BTreeMap.new<str, ()>()
+    for source in [stored.clone(), base.clone(), edited.clone()] {
+        for key in fields_of(source).keys { keys.insert(key.clone(), ()) }
+    }
+    let out = no_fields()
+    for key in keys.keys_cloned() {
+        let unchanged = same_option(base.get_view(key), edited.get_view(key))
+        let chosen = if unchanged { stored.get_view(key) } else { edited.get_view(key) }
+        if chosen is .Some(value) {
+            out.keys.push(key.clone())
+            out.values.push(value.to_owned())
+        }
+    }
+    out
+}
+
+priv fn same_meaning(left: std.json.Value, right: std.json.Value) -> bool {
+    if left is .List { items: a } && right is .List { items: b } {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            if !same_meaning(a.get(i), b.get(i)) { return false }
+        }
+        return true
+    }
+    if left is .Object { keys, values } && right.is_object() {
+        if keys.len() != right.len() { return false }
+        for i in 0..keys.len() {
+            if keys.get(i) == "entity" || keys.get(i) == "data_type" { continue }
+            let .Some(other) = right.get_view(keys.get(i)) else { return false }
+            if !same_meaning(values.get(i), other) { return false }
+        }
+        return true
+    }
+    identical(left, right)
+}
+
+priv fn holds_meaning(items: [std.json.Value], value: std.json.Value) -> bool {
+    for item in items {
+        if same_meaning(item, value) { return true }
+    }
+    false
+}
+
+priv fn without(values: [std.json.Value], removed: [std.json.Value]) -> Vec<std.json.Value> {
+    let taken = std.Vec.filled<bool>(values.len(), false)
+    for value in removed {
+        for i in 0..values.len() {
+            if !taken[i] && same_meaning(values[i], value) {
+                taken[i] = true
+                break
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..values.len() {
+        if !taken[i] { out.push(values[i].clone()) }
+    }
+    out
+}
+
+priv fn merged_query(stored: std.json.Value, base: std.json.Value, edited: std.json.Value) -> Option<std.json.Value> {
+    if !(stored.is_object() && base.is_object() && edited.is_object()) || !same_member(base, edited, "from_datasource")
+        || !same_member(base, edited, "facts") {
+        return .None
+    }
+    let query = merged_keys(stored, base, edited)
+    for key in QUERY_LISTS {
+        let before = dv.semantic_authoring.list_items(base, key)
+        let after = dv.semantic_authoring.list_items(edited, key)
+        let list = without(dv.semantic_authoring.list_items(stored, key), without(before, after))
+        for value in without(after, before) {
+            if !holds_meaning(list, value) { list.push(value.clone()) }
+        }
+        set_field(mut query, key, dv.semantic_authoring.list_value(list))
+    }
+    .Some(fields_value(query))
+}
+
+priv fn reference_names(ir: CanonicalIr) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for entity in ir.semantic.section(.Entity) {
+        for field in dv.semantic_authoring.entries(entity, "fields", []) {
+            out.insert("field_ref:${dv.semantic_authoring.text(field, "name")}", ())
+        }
+    }
+    for metric in ir.semantic.section(.Metric) { out.insert("measure_ref:${dv.semantic_authoring.text(metric, "name")}", ()) }
+    for parameter in ir.semantic.section(.Parameter) {
+        out.insert("parameter_ref:${dv.semantic_authoring.text(parameter, "name")}", ())
+    }
+    out
+}
+
+priv fn uses_removed(value: std.json.Value, removed: std.BTreeMap<str, ()>) -> bool {
+    let kind = dv.semantic_authoring.text(value, "kind")
+    if (kind == "field_ref" || kind == "measure_ref" || kind == "parameter_ref")
+        && removed.contains("$kind:${dv.semantic_authoring.text(value, "name")}") {
+        return true
+    }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                if uses_removed(items.get(i), removed) { return true }
+            }
+            false
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if uses_removed(values.get(i), removed) { return true }
+            }
+            false
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false,
+    }
+}
+
+priv struct MergedBinding {
+    roles: std.json.Value
+    query: std.json.Value
+}
+
+priv fn merged_binding(stored: std.json.Value, base: std.json.Value, edited: std.json.Value) -> Option<MergedBinding> {
+    if !dv.semantic_authoring.member(stored, "forecast").is_null() { return .None }
+    let stored_roles = dv.semantic_authoring.member(stored, "data_roles")
+    let base_roles = dv.semantic_authoring.member(base, "data_roles")
+    let edited_roles = dv.semantic_authoring.member(edited, "data_roles")
+    if !edited_roles.is_object() { return .None }
+    for key in fields_of(edited_roles).keys {
+        if stored_roles.get_view(key).is_some() && base_roles.get_view(key).is_none() { return .None }
+    }
+    let merged = merged_query(
+        dv.semantic_authoring.member(stored, "query"),
+        dv.semantic_authoring.member(base, "query"),
+        dv.semantic_authoring.member(edited, "query"),
+    )
+    let .Some(query) = merged else { return .None }
+    .Some(MergedBinding { roles: fields_value(merged_keys(stored_roles, base_roles, edited_roles)), query })
+}
+
+priv fn survives_change(key: str, base: std.json.Value, edited: std.json.Value) -> bool {
+    key == "blended_sources" || key == "liveness_policy" || key == "role_formats" || key == "role_labels"
+        || base.get_view(key).is_some() || edited.get_view(key).is_some()
+}
+
+priv fn merged_visual(
+    stored: std.json.Value,
+    base: std.json.Value,
+    edited: std.json.Value,
+    removed: std.BTreeMap<str, ()>,
+) -> std.json.Value {
+    let same_kind = same_member(base, edited, "kind")
+    let same_roles = same_member(base, edited, "data_roles")
+    let visual = merged_keys(stored, base, edited)
+    if !same_kind || !same_roles {
+        let kept = no_fields()
+        for i in 0..visual.keys.len() {
+            if survives_change(visual.keys[i], base, edited) {
+                kept.keys.push(visual.keys[i].clone())
+                kept.values.push(visual.values[i].clone())
+            }
+        }
+        visual = kept
+    }
+    let untouched = same_roles && same_member(base, edited, "query")
+        && (same_kind || dv.semantic_authoring.member(stored, "forecast").is_null())
+    let usable = !uses_removed(dv.semantic_authoring.member(stored, "query"), removed)
+    if usable && untouched {
+        for key in BOUND {
+            if stored.get_view(key) is .Some(value) { set_field(mut visual, key, value.to_owned()) }
+        }
+        return fields_value(visual)
+    }
+    for key in BOUND {
+        if edited.get_view(key) is .Some(value) {
+            set_field(mut visual, key, value.to_owned())
+        } else {
+            remove_field(mut visual, key)
+        }
+    }
+    if usable && merged_binding(stored, base, edited) is .Some(merged) {
+        set_field(mut visual, "data_roles", merged.roles.clone())
+        set_field(mut visual, "query", merged.query.clone())
+    }
+    fields_value(visual)
+}
+
+priv fn slicer_role(slicer: std.json.Value) -> str {
+    let roles = dv.semantic_authoring.member(slicer, "data_roles")
+    if roles.get_view("filter_target").is_some() {
+        dv.semantic_authoring.text(roles, "filter_target").to_owned()
+    } else {
+        dv.semantic_authoring.text(roles, "value").to_owned()
+    }
+}
+
+priv fn slicer_rules(ir: CanonicalIr, plan: std.json.Value) -> Vec<std.json.Value> {
+    let visuals = dv.semantic_authoring.entries(plan, "visuals", [])
+    let positions = names_of(visuals, "name")
+    let out: Vec<std.json.Value> = []
+    for page in dv.semantic_authoring.entries(ir.interaction, "pages", []) {
+        for condition in dv.semantic_authoring.entries(page, "filters", []) {
+            if !is_true(condition, "is_interactive_slicer") { continue }
+            let source = dv.semantic_authoring.text(condition, "filter_id").to_owned()
+            let .Some(position) = positions.get_cloned(source) else { continue }
+            let role = slicer_role(visuals[position])
+            for listed in dv.semantic_authoring.entries(condition, "target_visual_ids", []) {
+                let .Some(target) = listed.as_str() else { continue }
+                let rule = dv.semantic_authoring.Record.new()
+                rule.put("name", dv.semantic_authoring.string("$source->$target"))
+                rule.put("source", dv.semantic_authoring.string(source))
+                rule.put("target", dv.semantic_authoring.string(target))
+                rule.put("kind", dv.semantic_authoring.string("filter"))
+                rule.put("data_role", dv.semantic_authoring.string(role))
+                rule.put("values", dv.semantic_authoring.member(condition, "values"))
+                out.push(rule.finish())
+            }
+        }
+    }
+    out
+}
+
+priv fn plan_rules(ir: CanonicalIr, plan: std.json.Value) -> Vec<std.json.Value> {
+    let out = slicer_rules(ir, plan)
+    for rule in dv.semantic_authoring.entries(plan, "interactions", []) { out.push(rule.clone()) }
+    out
+}
+
+priv fn places(ir: CanonicalIr, plan: std.json.Value) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for page in dv.semantic_authoring.entries(ir.presentation, "pages", []) {
+        out.insert(dv.semantic_authoring.text(page, "page_id").to_owned(), ())
+    }
+    for visual in dv.semantic_authoring.entries(plan, "visuals", []) {
+        out.insert(dv.semantic_authoring.text(visual, "name").to_owned(), ())
+    }
+    out
+}
+
+priv fn lost_place(rule: std.json.Value, known: std.BTreeMap<str, ()>, left: std.BTreeMap<str, ()>) -> bool {
+    let source = dv.semantic_authoring.text(rule, "source")
+    let target = dv.semantic_authoring.text(rule, "target")
+    (known.contains(source) && !left.contains(source)) || (known.contains(target) && !left.contains(target))
+}
+
+priv fn merged_rules(
+    stored: std.json.Value,
+    base_ir: CanonicalIr,
+    base: std.json.Value,
+    edited_ir: CanonicalIr,
+    edited: std.json.Value,
+) -> Vec<std.json.Value> {
+    let before = plan_rules(base_ir, base)
+    let after = plan_rules(edited_ir, edited)
+    let before_names = names_of(before, "name")
+    let after_names = names_of(after, "name")
+    let saved = names_of(dv.semantic_authoring.entries(stored, "interactions", []), "name")
+    let known = places(base_ir, base)
+    let left = places(edited_ir, edited)
+    let out: Vec<std.json.Value> = []
+    for rule in dv.semantic_authoring.entries(stored, "interactions", []) {
+        if lost_place(rule, known, left) { continue }
+        let name = dv.semantic_authoring.text(rule, "name")
+        if before_names.get_cloned(name) is .Some(old) {
+            if after_names.get_cloned(name) is .Some(new) {
+                out.push(fields_value(merged_keys(rule, before[old], after[new])))
+            }
+        } else {
+            out.push(rule.clone())
+        }
+    }
+    for rule in after {
+        let name = dv.semantic_authoring.text(rule, "name")
+        if !saved.contains(name) && !before_names.contains(name) && !lost_place(rule, known, left) { out.push(rule.clone()) }
+    }
+    out
+}
+
+priv fn merged_metadata(plan: std.json.Value, stored: std.json.Value) -> std.json.Value {
+    let saved = dv.semantic_authoring.member(stored, "metadata")
+    if !saved.is_object() { return plan.clone() }
+    let metadata = fields_of(dv.semantic_authoring.member(plan, "metadata"))
+    let saved_fields = fields_of(saved)
+    for i in 0..saved_fields.keys.len() {
+        let key = saved_fields.keys[i].clone()
+        if field_position(metadata, key).is_none() && key != "diagnostics" {
+            set_field(mut metadata, key, saved_fields.values[i].clone())
+        }
+    }
+    dv.semantic_authoring.with_member(plan, "metadata", fields_value(metadata))
+}
+
+pub fn recompile_render_plan(
+    base_ir: CanonicalIr,
+    stored: Option<std.json.Value>,
+    edited_ir: CanonicalIr,
+) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let edited = compile_render_plan(edited_ir)?
+    let .Some(saved_plan) = stored else { return edited }
+    if !dv.semantic_authoring.member(saved_plan, "visuals").is_array() { return edited }
+    let compiled = (try compile_render_plan(base_ir)).ok()
+    let .Some(base) = compiled else { return edited }
+    let removed = reference_names(base_ir)
+    for name in reference_names(edited_ir).keys_cloned() { let _ = removed.remove(name) }
+    let saved_visuals = dv.semantic_authoring.entries(saved_plan, "visuals", [])
+    let base_visuals = dv.semantic_authoring.entries(base, "visuals", [])
+    let saved = names_of(saved_visuals, "name")
+    let before = names_of(base_visuals, "name")
+    let visuals: Vec<std.json.Value> = []
+    for visual in dv.semantic_authoring.entries(edited, "visuals", []) {
+        let name = dv.semantic_authoring.text(visual, "name")
+        if saved.get_cloned(name) is .Some(old) && before.get_cloned(name) is .Some(first) {
+            visuals.push(merged_visual(saved_visuals[old], base_visuals[first], visual, removed))
+        } else {
+            visuals.push(visual.clone())
+        }
+    }
+    let rules = merged_rules(saved_plan, base_ir, base, edited_ir, edited)
+    let plan = merged_metadata(edited, saved_plan)
+    plan = dv.semantic_authoring.with_member(plan, "visuals", dv.semantic_authoring.list_value(visuals))
+    plan = dv.semantic_authoring.with_member(plan, "interactions", dv.semantic_authoring.list_value(rules))
+    declare_parameters(plan, edited_ir.semantic.to_value())
+}

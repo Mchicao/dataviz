@@ -1,0 +1,184 @@
+namespace dv.semantic_authoring
+
+priv const PLAIN_LAYER: str = r#"{"mark":"bar","x_role":"x_axis","y_role":"y_axis"}"#
+priv const POINT_LINE: str = r#"{"mark":"line","x_role":"x_axis","y_role":"y_axis","show_points":true}"#
+
+priv fn cost_spec_text(points: str, layers: str) -> str {
+    "{\"schema_version\":\"1.0.0\",\"max_data_points\":$points,\"layers\":[$layers]}"
+}
+
+priv fn estimate_text(spec: str, render: str, query: str, extra: str) -> str {
+    let head = ",\"spec\":$spec,\"page_id\":\"p\u{e1}gina-1\",\"visual_id\":\"viz-\u{fc}nicode\",\"operation_kind\":\"add\""
+    request_text("estimate_custom_visual", "$head,\"render_unit_budget\":$render,\"query_cell_budget\":$query$extra")
+}
+
+priv fn estimated(spec: str) -> std.json.Value fails { std.json.Bad } {
+    answer_with(estimate_text(spec, "5000", "20000", ""), DEFAULT_BUDGET)?
+}
+
+priv fn cost_visual(id: str, intent: str, properties: str) -> str {
+    "{\"visual_id\":${quoted(id)},\"intent\":${quoted(intent)},\"properties\":{$properties}}"
+}
+
+priv fn custom_cost_visual(id: str, points: str, layers: str) -> str {
+    cost_visual(id, "custom_visual", "\"custom_visual_spec\":${cost_spec_text(points, layers)}")
+}
+
+priv fn cost_visual_op(page: str, kind: str, name: str, payload: str) -> str {
+    "{\"kind\":${quoted(kind)},\"target\":\"visual\",\"name\":${quoted(name)},\"page_id\":${quoted(page)},\"payload\":$payload}"
+}
+
+priv fn cost_page_op(name: str, visuals: str) -> str {
+    let id = quoted(name)
+    "{\"kind\":\"add\",\"target\":\"page\",\"name\":$id,\"payload\":{\"page_id\":$id,\"name\":$id,\"visuals\":[$visuals]}}"
+}
+
+priv fn report_text(ops: str, render: str) -> str {
+    request_text("estimate_presentation_operations", ",\"ops\":[$ops],\"render_unit_budget\":$render,\"query_cell_budget\":20000")
+}
+
+priv fn report_of(ops: str) -> std.json.Value fails { std.json.Bad } {
+    answer_with(report_text(ops, "5000"), DEFAULT_BUDGET)?
+}
+
+test "an estimate uses unique roles and layer units" {
+    let layers = r#"{"mark":"area","x_role":"x_axis","y_role":"y_axis","show_points":false},{"mark":"point","x_role":"color","y_role":"size"}"#
+    let response = estimated(cost_spec_text("1000", "$PLAIN_LAYER,$POINT_LINE,$layers"))?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["estimate", "estimated_query_cells"]) == "4000"
+    assert shown(response, ["estimate", "estimated_render_units"]) == "5000"
+    assert shown(response, ["estimate", "referenced_roles"]) == r#"["color","size","x_axis","y_axis"]"#
+    assert shown(response, ["estimate", "layer_count"]) == "4"
+    assert shown(response, ["estimate", "level"]) == "\"normal\""
+    assert shown(response, ["estimate", "requires_user_confirmation"]) == "false"
+    assert shown(response, ["estimate", "page_id"]) == "\"p\u{e1}gina-1\""
+    assert shown(response, ["estimate", "visual_id"]) == "\"viz-\u{fc}nicode\""
+    assert shown(response, ["estimate", "operation"]) == "\"add\""
+}
+
+test "an estimate is high only strictly over a budget" {
+    let at = estimated(cost_spec_text("2500", POINT_LINE))?
+    assert shown(at, ["estimate", "estimated_render_units"]) == "5000"
+    assert shown(at, ["estimate", "level"]) == "\"normal\""
+    let over = estimated(cost_spec_text("2501", POINT_LINE))?
+    assert shown(over, ["estimate", "estimated_render_units"]) == "5002"
+    assert shown(over, ["estimate", "level"]) == "\"high\""
+    assert shown(over, ["estimate", "requires_user_confirmation"]) == "true"
+    let query = estimated(cost_spec_text("10001", PLAIN_LAYER))?
+    assert shown(query, ["estimate", "estimated_query_cells"]) == "20002"
+    assert shown(query, ["estimate", "level"]) == "\"high\""
+}
+
+test "an estimate rejects invalid specs, budgets and keys" {
+    let unknown = estimated(cost_spec_text("10", r#"{"mark":"bar","x_role":"x_axis","y_role":"y_axis","extra":1}"#))?
+    assert verdict(unknown) == "invalid/invalid_custom_visual_spec"
+    assert verdict(estimated(cost_spec_text("10.5", PLAIN_LAYER))?) == "invalid/invalid_custom_visual_spec"
+    let spec = cost_spec_text("10", PLAIN_LAYER)
+    assert verdict(answer_with(estimate_text(spec, "true", "20000", ""), DEFAULT_BUDGET)?) == "invalid/invalid_request"
+    let big = answer_with(estimate_text(spec, "5000", "9223372036854775808", ""), DEFAULT_BUDGET)?
+    assert verdict(big) == "invalid/budget_out_of_range"
+    let surprise = answer_with(estimate_text(spec, "5000", "20000", ",\"surprise\":1"), DEFAULT_BUDGET)?
+    assert verdict(surprise) == "invalid/invalid_request"
+    let huge = r#"{"schema_version":"1.0.0","max_data_points":10,"layers":[],"extra":-9223372036854775809}"#
+    assert verdict(estimated(huge)?) == "bounds/int_bits"
+}
+
+test "a report skips removed, ordinary and missing specs" {
+    let removed = r#"{"kind":"remove","target":"visual","name":"gone","page_id":"page-1","payload":null}"#
+    let smuggled = cost_visual("smuggled", "bar", "\"custom_visual_spec\":${cost_spec_text("50000", PLAIN_LAYER)}")
+    let first = cost_visual_op("page-1", "add", "viz-1", custom_cost_visual("viz-1", "1000", PLAIN_LAYER))
+    let plain = cost_visual_op("page-1", "update", "plain", cost_visual("plain", "bar", ""))
+    let response = report_of("$first,$removed,$plain,${cost_visual_op("page-1", "update", "smuggled", smuggled)}")?
+    assert verdict(response) == "ok/"
+    assert list_len(member(response, "report"), "visuals") == 1
+    assert shown(response, ["report", "totals", "custom_visual_count"]) == "1"
+    assert shown(response, ["report", "totals", "estimated_query_cells"]) == "2000"
+    assert shown(response, ["report", "level"]) == "\"normal\""
+    assert list_len(member(response, "report"), "warnings") == 1
+}
+
+test "a report walks page visuals in order and totals them" {
+    let page = cost_page_op("page-a", "${custom_cost_visual("viz-low", "100", PLAIN_LAYER)},${custom_cost_visual("viz-high", "50000", PLAIN_LAYER)}")
+    let last = cost_visual_op("page-b", "update", "viz-c", custom_cost_visual("viz-c", "10", POINT_LINE))
+    let response = report_of("$page,$last")?
+    assert verdict(response) == "ok/"
+    let expected = [("viz-low", "page-a", "normal"), ("viz-high", "page-a", "high"), ("viz-c", "page-b", "normal")]
+    for i in 0..expected.len() {
+        let (id, page_id, level) = expected[i]
+        assert shown(response, ["report", "visuals", "$i", "visual_id"]) == quoted(id)
+        assert shown(response, ["report", "visuals", "$i", "page_id"]) == quoted(page_id)
+        assert shown(response, ["report", "visuals", "$i", "level"]) == quoted(level)
+    }
+    assert shown(response, ["report", "visuals", "2", "operation"]) == "\"update\""
+    assert shown(response, ["report", "totals", "custom_visual_count"]) == "3"
+    assert shown(response, ["report", "totals", "estimated_query_cells"]) == "100220"
+    assert shown(response, ["report", "totals", "estimated_render_units"]) == "50120"
+    assert shown(response, ["report", "level"]) == "\"high\""
+    assert shown(response, ["report", "requires_user_confirmation"]) == "true"
+}
+
+test "a report without custom visuals is empty" {
+    let response = report_of(cost_visual_op("page-1", "add", "plain", cost_visual("plain", "bar", "")))?
+    assert shown(response, ["report", "visuals"]) == "[]"
+    assert shown(response, ["report", "totals", "custom_visual_count"]) == "0"
+    assert shown(response, ["report", "level"]) == "\"normal\""
+    assert shown(response, ["report", "warnings"]) == "[]"
+}
+
+test "a report rejects invalid operations, budgets and huge integers" {
+    let bad = cost_visual("viz-1", "custom_visual", r#""custom_visual_spec":{"schema_version":"9.9.9"}"#)
+    assert verdict(report_of(cost_visual_op("page-1", "add", "viz-1", bad))?) == "invalid/invalid_custom_visual_spec"
+    assert verdict(answer_with(report_text("", "1.5"), DEFAULT_BUDGET)?) == "invalid/invalid_request"
+    let empty = report_of("")?
+    assert verdict(empty) == "ok/"
+    assert shown(empty, ["report", "visuals"]) == "[]"
+    let big = cost_visual("big", "bar", "\"big\":9223372036854775808")
+    assert verdict(report_of(cost_visual_op("page-1", "add", "big", big))?) == "bounds/int_bits"
+}
+
+test "a report honours tight output, work and depth budgets" {
+    let visuals: Vec<str> = [custom_cost_visual("viz-$i", "100", PLAIN_LAYER) for i in 0..3]
+    let request = report_text(cost_page_op("page-a", std.text.join(visuals, ",")), "5000")
+    assert verdict(answer_with(request, Budget { max_output_bytes: 512, ..DEFAULT_BUDGET })?) == "bounds/output_bytes"
+    assert verdict(answer_with(request, DEFAULT_BUDGET)?) == "ok/"
+    let one = report_text(cost_page_op("page-a", custom_cost_visual("viz-1", "100", PLAIN_LAYER)), "5000")
+    assert verdict(answer_with(one, Budget { max_work: 4, ..DEFAULT_BUDGET })?) == "bounds/work"
+    let nested = "${std.text.repeat("{\"child\":", 64)}{\"leaf\":1}${std.text.repeat("}", 64)}"
+    let deep = report_text(cost_visual_op("page-1", "add", "deep", cost_visual("deep", "custom_visual", "\"deep\":$nested")), "5000")
+    assert verdict(answer_with(deep, Budget { max_depth: 16, ..DEFAULT_BUDGET })?) == "bounds/depth"
+}
+
+priv fn admission(operations: [PresentationOperation], budget: Budget) -> str {
+    try {
+        cost_preflight_operations(operations, budget)?
+        "ok"
+    } catch { error => error.code.clone() }
+}
+
+priv fn scalar_admission(size: u64) -> str {
+    try {
+        cost_preflight_value(string(std.text.repeat("x", size)), Budget { max_input_bytes: 1024, ..DEFAULT_BUDGET })?
+        "ok"
+    } catch { error => "${error.status}/${error.code}" }
+}
+
+test "a preflight value honours the scalar byte budget" {
+    assert scalar_admission(2048) == "bounds/scalar_bytes"
+    assert scalar_admission(64) == "ok"
+}
+
+test "report admission counts repeated page identifiers" {
+    let visuals: Vec<str> = [custom_cost_visual("v$i", "10", PLAIN_LAYER) for i in 0..10]
+    let raw = cost_page_op(std.text.repeat("x", 4096), std.text.join(visuals, ","))
+    let operation = PresentationOperation.parse(std.json.Value.parse(raw)?)?
+    assert admission([operation], Budget { max_output_bytes: 8192, ..DEFAULT_BUDGET }) == "output_bytes"
+}
+
+test "the report work budget is shared across operations" {
+    let nulls: Vec<str> = ["null" for _ in 0..20]
+    let raw = cost_visual_op("p", "add", "v", cost_visual("v", "bar", "\"items\":[${std.text.join(nulls, ",")}]"))
+    let operation = PresentationOperation.parse(std.json.Value.parse(raw)?)?
+    let budget = Budget { max_work: 160, ..DEFAULT_BUDGET }
+    assert admission([operation.clone()], budget) == "ok"
+    assert admission([operation.clone(), operation], budget) == "work"
+}

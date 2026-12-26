@@ -1,0 +1,122 @@
+namespace dv.dataviz_tools
+
+priv fn tagged(kind: str, value: std.json.Value) -> std.json.Value { list([text(kind), value.clone()]) }
+
+pub fn encode_tagged_scalar(value: std.json.Value) -> std.json.Value fails { Failure } {
+    match value {
+        .Null => tagged("null", .Null),
+        .Bool { value: held } => tagged("bool", flag(held)),
+        .Str { value: held } => tagged("str", text(held)),
+        .Number { value: held } => {
+            if !held.text.contains(".") && !held.text.contains("e") && !held.text.contains("E") {
+                return tagged("int", text(if held.text == "-0" { "0" } else { held.text }))
+            }
+            let .Some(number) = value.as_f64() else { fail message("DAX scalar number is out of f64 range.") }
+            tagged("float", real(number))
+        }
+        _ => fail message("DAX scalar type is unsupported."),
+    }
+}
+
+priv fn encode_expression(value: std.json.Value, named: bool, label: str) -> std.json.Value fails { Failure } {
+    if !value.is_object() { fail message("DAX $label expression must be a JSON object.") }
+    let kind = text_or(value, "kind", "")
+    let encoded = if kind == "literal" { encode_tagged_scalar(member(value, "value"))? } else { tagged("null", .Null) }
+    let children: Vec<std.json.Value> = []
+    for child in items_of(member(value, "children")) { children.push(encode_expression(child, named, label)?) }
+    let out = std.json.object()
+    out.push("kind", text(kind))
+    out.push("value", encoded)
+    if named {
+        out.push("name", field_text(value, "name"))
+        out.push("entity", field_text(value, "entity"))
+    }
+    out.push("op", field_text(value, "op"))
+    out.push("children", list(children))
+    out.finish()
+}
+
+pub fn encode_query_expr(value: std.json.Value) -> std.json.Value fails { Failure } { encode_expression(value, true, "query")? }
+
+pub fn encode_oracle_expr(value: std.json.Value) -> std.json.Value fails { Failure } { encode_expression(value, false, "oracle")? }
+
+pub fn encode_data_roles(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    let out = std.json.object()
+    if raw.is_null() { return out.finish() }
+    if !raw.is_object() { fail message("visual.data_roles must be an object.") }
+    for key in keys_of(raw) {
+        let .Some(role) = text_of(raw, key) else { fail message("visual.data_roles values must be strings.") }
+        out.push(key, text(role))
+    }
+    out.finish()
+}
+
+priv fn encode_forecast(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    if raw.is_null() { return .Null }
+    if !raw.is_object() { fail message("visual.forecast must be an object or null.") }
+    let out = std.json.object()
+    out.push("time_field", field_text(raw, "time_field"))
+    out.push("period", field_text(raw, "period"))
+    out.push("ignore_last", std.json.Value.from_i64(member(raw, "ignore_last").as_i64() ?? 0))
+    out.finish()
+}
+
+priv fn encode_predicate(value: std.json.Value) -> std.json.Value fails { Failure } {
+    if !value.is_object() { fail message("query filter predicate must be an object.") }
+    if !has(value, "expression") { fail message("query filter predicate missing expression.") }
+    let values: Vec<std.json.Value> = []
+    for item in items_of(member(value, "values")) { values.push(encode_tagged_scalar(item)?) }
+    let out = std.json.object()
+    out.push("op", field_text(value, "op"))
+    out.push("expression", encode_query_expr(member(value, "expression"))?)
+    out.push("values", list(values))
+    out.finish()
+}
+
+priv fn encode_query(raw: std.json.Value) -> std.json.Value fails { Failure } {
+    if raw.is_null() { return .Null }
+    if !raw.is_object() { fail message("visual.query must be an object or null.") }
+    let select: Vec<std.json.Value> = []
+    for item in items_of(member(raw, "select")) {
+        select.push(if nothing(item, "expression") { std.json.Value.Null } else { encode_query_expr(member(item, "expression"))? })
+    }
+    let group_by: Vec<std.json.Value> = []
+    for item in items_of(member(raw, "group_by")) { group_by.push(encode_query_expr(item)?) }
+    let filters: Vec<std.json.Value> = []
+    for item in items_of(member(raw, "filters")) { filters.push(encode_predicate(item)?) }
+    let out = std.json.object()
+    out.push("from_datasource", field_text(raw, "from_datasource"))
+    out.push("select", list(select))
+    out.push("group_by", list(group_by))
+    out.push("filters", list(filters))
+    out.finish()
+}
+
+pub fn plan_visuals(plan: std.json.Value) -> Vec<std.json.Value> fails { Failure } {
+    let visuals = member(plan, "visuals")
+    if !visuals.is_array() { fail message("RenderPlan missing visuals list.") }
+    items_of(visuals)
+}
+
+pub fn encode_query_visuals(plan: std.json.Value) -> std.json.Value fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for visual in plan_visuals(plan)? {
+        if !visual.is_object() { fail message("RenderPlan visual must be an object.") }
+        let row = std.json.object()
+        row.push("name", field_text(visual, "name"))
+        row.push("data_roles", encode_data_roles(member(visual, "data_roles"))?)
+        row.push("forecast", encode_forecast(member(visual, "forecast"))?)
+        row.push("query", encode_query(member(visual, "query"))?)
+        out.push(row.finish())
+    }
+    list(out)
+}
+
+pub fn encode_metric_names(model: std.json.Value) -> std.json.Value fails { Failure } {
+    let out: Vec<std.json.Value> = []
+    for metric in items_of(member(model, "metrics")) {
+        let .Some(name) = text_of(metric, "name") else { fail message("SemanticModel metric missing name.") }
+        out.push(text(name))
+    }
+    list(out)
+}

@@ -1,0 +1,157 @@
+namespace dv.store_platform_check
+
+priv fn claim(seed: Seed) -> dv.store_platform.Claim needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.claim_job(seed.tenant, 60)? ?? fail dv.service_core.ServiceError.internal("failed: a pending job is claimed")
+}
+
+priv fn every_write_is_fenced(tenant: str, job_id: str, token: str, name: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    expect(!dv.store_platform.heartbeat_job(tenant, job_id, token, 60)?, "$name cannot renew")?
+    expect(!dv.store_platform.checkpoint_job(tenant, job_id, token, json("{\"step\":9}")?)?, "$name cannot checkpoint")?
+    expect(!dv.store_platform.complete_job(tenant, job_id, token, json("{}")?)?, "$name cannot complete")?
+    expect(!dv.store_platform.fail_job(tenant, job_id, token, "X", "x", true)?, "$name cannot fail")?
+}
+
+priv fn expire(seed: Seed, job_id: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = change(
+        seed.tenant,
+        "UPDATE jobs SET lease_expires_at=clock_timestamp() - interval '1 second' WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(seed.tenant), sql.text(job_id)],
+    )?
+}
+
+priv fn leases_fence_completion() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    let target = "${seed.project}-import"
+    empty_version(seed, target, 2)?
+    let request = job(seed, "import", target)?
+    let first = dv.store_platform.enqueue_job(request)?
+    expect(first.created && first.job.status == dv.service_core.JobStatus.Pending, "a new job is created")?
+    let replayed = dv.store_platform.enqueue_job(request)?
+    expect(!replayed.created && replayed.job.id == first.job.id, "a replay returns the same job")?
+    let same_key = job(seed, "import", target)?
+    same_key.input_payload = json("{\"source_artifact\":\"other.twbx\"}")?
+    refused(try dv.store_platform.enqueue_job(same_key), 409, "different job request")?
+    same_key.input_payload = json("{\"source_artifact\":\"demo.twbx\"}")?
+    expect(!dv.store_platform.enqueue_job(same_key)?.created, "the job id is not part of the identity")?
+    same_key.max_attempts = 4
+    refused(try dv.store_platform.enqueue_job(same_key), 409, "different job request")?
+    same_key.max_attempts = 3
+    same_key.job_type = "ENTERPRISE_REFRESH"
+    refused(try dv.store_platform.enqueue_job(same_key), 409, "different job request")?
+    refused(try dv.store_platform.enqueue_job(job(seed, "import", seed.version)?), 409, "different job request")?
+
+    let claimed = claim(seed)?
+    let id = claimed.job.id.clone()
+    let token = claimed.lease_token.clone()
+    expect(id == first.job.id && claimed.job.status == dv.service_core.JobStatus.Running && token.len() == 43, "the claim runs the job")?
+    expect(dv.store_platform.claim_job(seed.tenant, 60)? is .None, "a running job is not claimed twice")?
+    expect(dv.store_platform.claim_job(other.tenant, 60)? is .None, "another tenant claims nothing")?
+    every_write_is_fenced(seed.tenant, id, "forged", "a forged token")?
+    every_write_is_fenced(other.tenant, id, token, "another tenant")?
+    refused(try dv.store_platform.heartbeat_job(seed.tenant, id, token, 0), 400, "lease_seconds must be positive")?
+    refused(try dv.store_platform.claim_job(seed.tenant, 0), 400, "lease_seconds must be positive")?
+    expect(dv.store_platform.heartbeat_job(seed.tenant, id, token, 60)?, "the holder renews")?
+    expect(dv.store_platform.get_job_checkpoint(seed.tenant, id)? is .None, "no checkpoint yet")?
+    expect(dv.store_platform.checkpoint_job(seed.tenant, id, token, json("{\"step\":1}")?)?, "the holder checkpoints")?
+    let saved = dv.store_platform.get_job_checkpoint(seed.tenant, id)? ?? json("null")?
+    expect(saved.encode() == "{\"step\":1}", "the checkpoint is stored")?
+    expect(dv.store_platform.count_jobs_by_status(seed.tenant, "RUNNING")? == 1, "one running job")?
+    expect(dv.store_platform.complete_job(seed.tenant, id, token, json("{\"status\":\"ok\"}")?)?, "the holder completes")?
+    every_write_is_fenced(seed.tenant, id, token, "a finished lease")?
+    expect(dv.store_platform.get_job(seed.tenant, id)?.status == dv.service_core.JobStatus.Completed, "the job is completed")?
+    expect(dv.store_platform.get_job_input(seed.tenant, id)?.encode() == "{\"source_artifact\":\"demo.twbx\"}", "the input is kept")?
+    refused(try dv.store_platform.get_job(other.tenant, id), 404, "")?
+    refused(try dv.store_platform.get_job_input(other.tenant, id), 404, "")?
+    refused(try dv.store_platform.get_job_checkpoint(other.tenant, id), 404, "")?
+}
+
+priv fn expired_leases_are_recovered() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let other = seed_untouched()?
+    let request = job(seed, "expiring", seed.version)?
+    request.max_attempts = 2
+    let _ = dv.store_platform.enqueue_job(request)?
+    let first = claim(seed)?
+    let id = first.job.id.clone()
+    expect(dv.store_platform.recover_expired_jobs(seed.tenant)? == dv.store_platform.Recovered { requeued: 0, failed: 0 }, "a live lease is not recovered")?
+    expire(seed, id)?
+    every_write_is_fenced(seed.tenant, id, first.lease_token, "an expired lease")?
+    expect(dv.store_platform.recover_expired_jobs(other.tenant)? == dv.store_platform.Recovered { requeued: 0, failed: 0 }, "another tenant recovers nothing")?
+    expect(dv.store_platform.recover_expired_jobs(seed.tenant)? == dv.store_platform.Recovered { requeued: 1, failed: 0 }, "an expired lease is requeued")?
+    let second = claim(seed)?
+    expect(second.job.id == id && second.lease_token != first.lease_token, "a new claim has a new token")?
+    every_write_is_fenced(seed.tenant, id, first.lease_token, "the previous holder")?
+    expect(dv.store_platform.heartbeat_job(seed.tenant, id, second.lease_token, 60)?, "the new holder renews")?
+    expire(seed, id)?
+    expect(dv.store_platform.recover_expired_jobs(seed.tenant)? == dv.store_platform.Recovered { requeued: 0, failed: 1 }, "the retry budget ends")?
+    let ended = dv.store_platform.get_job(seed.tenant, id)?
+    expect(ended.status == dv.service_core.JobStatus.Failed && ended.error_code == .Some("ATTEMPTS_EXHAUSTED"), "the job failed for good")?
+    expect(dv.store_platform.claim_job(seed.tenant, 60)? is .None, "a failed job is not claimed")?
+}
+
+priv fn a_failed_job_waits() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let _ = dv.store_platform.enqueue_job(job(seed, "transient", seed.version)?)?
+    let first = claim(seed)?
+    let id = first.job.id.clone()
+    expect(dv.store_platform.fail_job(seed.tenant, id, first.lease_token, "INTERNAL_JOB_ERROR", "Storage is starting.", true)?, "the holder fails the job")?
+    let waiting = dv.store_platform.get_job(seed.tenant, id)?
+    expect(waiting.status == dv.service_core.JobStatus.Pending, "a retryable failure is pending")?
+    expect(waiting.error_code == .Some("INTERNAL_JOB_ERROR") && waiting.error_message == .Some("Storage is starting."), "polling preserves retry details")?
+    expect(dv.store_platform.claim_job(seed.tenant, 60)? is .None, "the retry waits")?
+    let waits = read_text(
+        seed.tenant,
+        "UPDATE jobs SET lease_expires_at = lease_expires_at - interval '6 seconds' WHERE tenant_id=$$1 AND id=$$2 RETURNING (extract(epoch FROM lease_expires_at + interval '6 seconds' - clock_timestamp()) BETWEEN 3 AND 5)::text",
+        [sql.text(seed.tenant), sql.text(id)],
+    )?
+    expect(waits == "true", "the first retry waits three to five seconds")?
+    let second = claim(seed)?
+    expect(second.job.id == id, "the same job is retried")?
+    expect(dv.store_platform.fail_job(seed.tenant, id, second.lease_token, "BAD_INPUT", "No.", false)?, "a permanent failure is stored")?
+    expect(dv.store_platform.get_job(seed.tenant, id)?.status == dv.service_core.JobStatus.Failed, "a permanent failure ends the job")?
+}
+
+priv fn imports_need_an_untouched_version() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let authored = seed_canonical()?
+    refused(try dv.store_platform.enqueue_job(job(authored, "import", authored.version)?), 409, "already populated or authored")?
+    let refresh = job(authored, "refresh", authored.version)?
+    refresh.job_type = "ENTERPRISE_REFRESH"
+    expect(dv.store_platform.enqueue_job(refresh)?.created, "other job types accept a populated version")?
+    let listed = job(authored, "list", authored.version)?
+    listed.input_payload = json("[]")?
+    refused(try dv.store_platform.enqueue_job(listed), 400, "job input must be an object")?
+    let untouched = seed_untouched()?
+    expect(dv.store_platform.enqueue_job(job(untouched, "import", untouched.version)?)?.created, "an untouched project accepts an import")?
+    empty_version(untouched, "${untouched.project}-v2", 2)?
+    refused(try dv.store_platform.enqueue_job(job(untouched, "again", untouched.version)?), 409, "already populated or authored")?
+}
+
+priv fn job_quotas_and_suspension() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let _ = change(seed.tenant, "INSERT INTO api_quotas(tenant_id,concurrent_jobs,queued_jobs) VALUES ($$1,1,2)", [sql.text(seed.tenant)])?
+    let _ = dv.store_platform.enqueue_job(job(seed, "one", seed.version)?)?
+    let two = dv.store_platform.enqueue_job(job(seed, "two", seed.version)?)?
+    let running = claim(seed)?
+    expect(dv.store_platform.claim_job(seed.tenant, 60)? is .None, "the quota stops a second claim")?
+    let three = dv.store_platform.enqueue_job(job(seed, "three", seed.version)?)?
+    refused(try dv.store_platform.enqueue_job(job(seed, "full", seed.version)?), 429, "The job queue is full (2 waiting).")?
+    expect(dv.store_platform.jobs_ahead(seed.tenant, running.job.id)?.is_none(), "a running job has no place in the queue")?
+    expect(dv.store_platform.jobs_ahead(seed.tenant, two.job.id)? == .Some(0), "the oldest waiting job is next")?
+    expect(dv.store_platform.jobs_ahead(seed.tenant, three.job.id)? == .Some(1), "a later job waits behind it")?
+    expect(!dv.store_platform.enqueue_job(job(seed, "one", seed.version)?)?.created, "a replay is answered at the quota")?
+    let other = seed_untouched()?
+    expect(!dv.store_platform.cancel_job(other.tenant, running.job.id)?, "another tenant cannot cancel")?
+    expect(dv.store_platform.cancel_job(seed.tenant, running.job.id)?, "a running job is cancelled")?
+    expect(!dv.store_platform.cancel_job(seed.tenant, running.job.id)?, "a cancelled job is not cancelled twice")?
+    every_write_is_fenced(seed.tenant, running.job.id, running.lease_token, "a cancelled lease")?
+    let next = claim(seed)?
+    expire(seed, next.job.id)?
+    suspend(seed)?
+    refused(try dv.store_platform.enqueue_job(job(seed, "four", seed.version)?), 403, "Tenant is suspended")?
+    refused(try dv.store_platform.enqueue_job(job(seed, "one", seed.version)?), 403, "Tenant is suspended")?
+    expect(dv.store_platform.claim_job(seed.tenant, 60)? is .None, "a suspended tenant claims nothing")?
+    expect(dv.store_platform.recover_expired_jobs(seed.tenant)? == dv.store_platform.Recovered { requeued: 0, failed: 0 }, "a suspended tenant recovers nothing")?
+    let missing = Seed { tenant: "nobody", project: "p", version: "v" }
+    refused(try dv.store_platform.enqueue_job(job(missing, "one", "v")?), 404, "")?
+}

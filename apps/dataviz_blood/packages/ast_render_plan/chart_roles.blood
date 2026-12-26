@@ -1,0 +1,253 @@
+namespace dv.ast_render_plan
+
+priv const LAYER_POINTS: u64 = 5000
+
+priv fn references_of(bindings: Bindings, pill: str) -> Vec<str> { [bound.reference.clone() for bound in bindings.pills if bound.pill == pill] }
+
+priv fn is_value(bindings: Bindings, reference: str) -> bool {
+    if bindings.projections.get_cloned(reference) is .Some(projection) && projection.operation is .Some(operation) { return operation != "year" }
+    reference.starts_with("measure:")
+}
+
+priv fn is_axis(family: str) -> bool { family == "x_axis" || family == "y_axis" }
+
+priv fn swapped(roles: Vec<Role>) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for role in roles {
+        let family = role_family(role.name)
+        add_role(mut out, if family == "x_axis" { "y_axis" } else if family == "y_axis" { "x_axis" } else { family }, role.reference)
+    }
+    out
+}
+
+priv fn renamed(roles: Vec<Role>, from: str, to: str) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for role in roles {
+        let family = role_family(role.name)
+        add_role(mut out, if family == from { to } else { family }, role.reference)
+    }
+    out
+}
+
+priv fn flattened(bindings: Bindings, value: str, is_horizontal: bool) -> Vec<Role> {
+    let out: Vec<Role> = []
+    let shelves: Vec<str> = if is_horizontal { ["y_axis", "x_axis"] } else { ["x_axis", "y_axis"] }
+    for shelf in shelves {
+        for role in bindings.roles {
+            if role_family(role.name) == shelf && !is_value(bindings, role.reference) { add_role(mut out, "x_axis", role.reference) }
+        }
+    }
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        if !is_axis(family) {
+            add_role(mut out, family, role.reference)
+        } else if is_value(bindings, role.reference) {
+            add_role(mut out, value, role.reference)
+        }
+    }
+    out
+}
+
+priv fn moved(roles: Vec<Role>, from: str, to: str, chosen: Vec<str>) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for role in roles {
+        let family = role_family(role.name)
+        add_role(mut out, if family == from && holds_text(chosen, role.reference) { to } else { family }, role.reference)
+    }
+    out
+}
+
+priv fn has_measured(bindings: Bindings, family: str) -> bool {
+    for role in bindings.roles { if role_family(role.name) == family && is_value(bindings, role.reference) { return true } }
+    false
+}
+
+priv fn heatmap_roles(bindings: Bindings) -> Vec<Role> {
+    let source = if has_measured(bindings, "color") { "color" } else { "size" }
+    let out: Vec<Role> = []
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        let name = match family {
+            "y_axis" => "row",
+            "x_axis" => "column",
+            _ => if family == source && is_value(bindings, role.reference) { "value" } else { family },
+        }
+        add_role(mut out, name, role.reference)
+    }
+    out
+}
+
+priv fn pie_roles(bindings: Bindings) -> Vec<Role> {
+    let has_angle = false
+    for role in bindings.roles { if role_family(role.name) == "value" { has_angle = true } }
+    let out: Vec<Role> = []
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        if has_angle && is_axis(family) && is_value(bindings, role.reference) { continue }
+        add_role(mut out, family, role.reference)
+    }
+    out
+}
+
+priv fn bubble_name(bindings: Bindings) -> Option<str> {
+    for family in ["label", "detail", "color"] {
+        for role in bindings.roles { if role_family(role.name) == family && !is_value(bindings, role.reference) { return .Some(role.reference.clone()) } }
+    }
+    .None
+}
+
+priv fn bubble_roles(bindings: Bindings) -> Vec<Role> {
+    let out: Vec<Role> = []
+    if bubble_name(bindings) is .Some(name) { add_role(mut out, "label", name) }
+    let tint: Option<str> = .None
+    let has_size = false
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        let is_measured = is_value(bindings, role.reference)
+        if family == "size" { has_size = true }
+        if family == "color" && is_measured && tint.is_none() { tint = .Some(role.reference.clone()) }
+        add_role(mut out, if family == "label" && is_measured { "tooltip" } else { family }, role.reference)
+    }
+    if tint is .Some(reference) && !has_size { add_role(mut out, "size", reference) }
+    out
+}
+
+priv fn word_roles(bindings: Bindings) -> Vec<Role> {
+    let has_text = false
+    for role in bindings.roles { if role_family(role.name) == "label" && !is_value(bindings, role.reference) { has_text = true } }
+    let out: Vec<Role> = []
+    for role in bindings.roles {
+        let family = role_family(role.name)
+        let is_measured = is_value(bindings, role.reference)
+        let name = match family {
+            "size" => if is_measured { "value" } else { "size" },
+            "label" => if is_measured { "tooltip" } else { "x_axis" },
+            "detail" => if is_measured || has_text { "detail" } else { "x_axis" },
+            _ => family,
+        }
+        add_role(mut out, name, role.reference)
+    }
+    out
+}
+
+priv fn flow_role(kind: str, index: u64) -> str {
+    match kind {
+        "sunburst" => "row",
+        "sankey" => if index == 0 { "row" } else if index == 1 { "column" } else { "detail" },
+        _ => if index == 0 { "x_axis" } else if index == 1 { "series" } else { "detail" },
+    }
+}
+
+priv fn flow_kind(kind: str, mut bindings: Bindings) -> str {
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for role in bindings.roles {
+        if role.reference.starts_with("parameter:") { continue }
+        if is_value(bindings, role.reference) { values.push(role.reference.clone()) } else { names.push(role.reference.clone()) }
+    }
+    if values.is_empty() || names.len() < (if kind == "sankey" { 2 } else { 1 }) { return "table" }
+    let out: Vec<Role> = []
+    for i in 0..names.len() { add_role(mut out, flow_role(kind, i), names[i]) }
+    for i in 0..values.len() { add_role(mut out, if i == 0 || kind == "radar" { "value" } else { "tooltip" }, values[i]) }
+    bindings.roles = out
+    kind.clone()
+}
+
+priv fn layer_role(index: u64) -> str {
+    match index {
+        0 => "y_axis",
+        1 => "comparison_metric",
+        2 => "target_metric",
+        _ => "value",
+    }
+}
+
+priv struct LayerMark {
+    mark: str
+    index: u64
+    side: u64
+}
+
+priv fn is_added_up(chart: Chart, bindings: Bindings, reference: str) -> bool {
+    if bindings.projections.get_cloned(reference) is .Some(projection) && projection.operation is .Some(operation) { return operation == "sum" || operation == "count" }
+    chart.additive.contains(reference)
+}
+
+priv fn layer_json(layer: LayerMark, is_split: bool) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "mark", layer.mark)
+    put_text(mut out, "x_role", "x_axis")
+    put_text(mut out, "y_role", layer_role(layer.index))
+    put_text(mut out, "axis", if layer.side == 0 { "left" } else { "right" })
+    if is_split { put_text(mut out, "color_role", "color") }
+    finish(move out)
+}
+
+priv fn layered_kind(mut chart: Chart, mut bindings: Bindings) -> str {
+    let measures: Vec<str> = []
+    let marks: Vec<LayerMark> = []
+    for side in 0..chart.drawn.len() {
+        let layer = chart.drawn[side].clone()
+        let found = if is_measure_values(layer.pill) { bindings.listed.clone() } else { references_of(bindings, layer.pill) }
+        for i in 0..found.len() {
+            if i > 0 && !is_measure_values(layer.pill) { break }
+            let index: u64 = 0
+            while index < measures.len() && measures[index] != found[i] { index += 1 }
+            if index == measures.len() { measures.push(found[i].clone()) }
+            marks.push(LayerMark { mark: layer.mark.clone(), index, side })
+        }
+    }
+    if measures.len() < 2 || measures.len() > 4 || marks.len() > 6 { return "line" }
+    let roles = [role.clone() for role in flattened(bindings, "y_axis", false) if role_family(role.name) != "y_axis"]
+    for i in 0..measures.len() { add_role(mut roles, layer_role(i), measures[i]) }
+    let is_split = false
+    for role in roles { if role.name == "color" && !is_value(bindings, role.reference) { is_split = true } }
+    chart.spec = .Some(object_json([
+        ("schema_version", text_json("2.0.0")),
+        ("max_data_points", std.json.Value.from_u64(LAYER_POINTS / marks.len())),
+        ("layers", list_json([layer_json(layer, is_split) for layer in marks])),
+    ]))
+    bindings.roles = roles
+    "custom_visual"
+}
+
+priv fn total_kind(chart: Chart, mut bindings: Bindings) -> str {
+    let roles = flattened(bindings, "y_axis", false)
+    let totals = [role.reference.clone() for role in roles if role_family(role.name) == "y_axis"]
+    if totals.len() != 1 || !is_added_up(chart, bindings, totals[0]) { return "line" }
+    add_role(mut roles, "comparison_metric", totals[0])
+    bindings.roles = roles
+    "combo"
+}
+
+priv fn arrange(mut chart: Chart, mut bindings: Bindings) {
+    let .Some(found) = chart.kind else { return }
+    let kind = found.clone()
+    match kind {
+        "line" | "area" | "stacked_area" | "percent_stacked_area" => if chart.is_horizontal { bindings.roles = swapped(bindings.roles) },
+        "combo" if chart.has_split_lines => { chart.kind = .Some(total_kind(chart, mut bindings)) }
+        "combo" => {
+            let seconds = if chart.second is .Some(second) { references_of(bindings, second) } else { [] }
+            bindings.roles = moved(flattened(bindings, "y_axis", chart.is_horizontal), "y_axis", "comparison_metric", seconds)
+        }
+        "pareto" | "waterfall" | "box_plot" | "histogram" | "lollipop" => { bindings.roles = flattened(bindings, "y_axis", chart.is_horizontal) }
+        "circle_view" => { bindings.roles = flattened(bindings, "value", chart.is_horizontal) }
+        "scatter" => {
+            let panels = if chart.panel is .Some(panel) { references_of(bindings, panel) } else { [] }
+            bindings.roles = moved(moved(bindings.roles, "x_axis", "row", panels), "y_axis", "row", panels)
+        }
+        "bullet" => {
+            let targets = if chart.target is .Some(target) { references_of(bindings, target) } else { [] }
+            bindings.roles = moved(flattened(bindings, "y_axis", chart.is_horizontal), "detail", "target_metric", targets)
+        }
+        "gantt" => { bindings.roles = renamed(if chart.is_horizontal { bindings.roles.clone() } else { swapped(bindings.roles) }, "y_axis", "row") }
+        "heatmap" => { bindings.roles = heatmap_roles(bindings) }
+        "pie" | "donut" => { bindings.roles = pie_roles(bindings) }
+        "packed_bubbles" => { bindings.roles = bubble_roles(bindings) }
+        "word_cloud" => { bindings.roles = word_roles(bindings) }
+        "polygon" => { bindings.roles = renamed(renamed(bindings.roles, "series", "path"), "detail", "series") }
+        "sankey" | "sunburst" | "radar" => { chart.kind = .Some(flow_kind(kind, mut bindings)) }
+        "custom_visual" => { chart.kind = .Some(layered_kind(mut chart, mut bindings)) }
+        _ => (),
+    }
+}

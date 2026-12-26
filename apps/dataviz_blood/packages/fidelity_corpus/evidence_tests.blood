@@ -1,0 +1,240 @@
+namespace dv.fidelity_corpus
+
+priv const RUNTIME_NAMES: [str; 3] = ["visual", "interactive", "operational"]
+priv const SUM: str = "\"recompute\":{\"operation\":\"sum\",\"field\":\"v\"}"
+
+priv fn artifact(observed: str) -> str {
+    let checks = ["\"$name\":{\"observed\":$observed}" for name in ["visual", "interactive", "operational"]]
+    "{\"demo_id\":\"d1\",\"source_sha256\":\"${sha(SALES)}\",\"observations\":{\"v1\":{${std.text.join(checks, ",")},\"numeric\":{\"observed\":4}}}}"
+}
+
+priv fn evidence(content: str) -> str { "\"evidence\":{\"path\":\"ev/a\",\"sha256\":\"${sha(content)}\"}" }
+
+priv fn check(name: str, tolerance: str, more: str) -> str {
+    "\"$name\":{\"status\":\"observed\",\"cause\":\"c\",\"tolerance\":$tolerance,$more}"
+}
+
+priv fn rooted_with(source: str, name: str, replacement: str, extra: str) -> str {
+    let body = manifest(demo("d1", "simple", "synthetic", source, plain_visual("v1")))
+    request(swap(body, blocked_part(name), replacement), true, "${sources(source)}$extra")
+}
+
+priv fn rooted(name: str, replacement: str, content: str) -> str {
+    rooted_with(SALES, name, replacement, ",${file("ev/a", content)}")
+}
+
+priv fn numeric(tolerance: str, more: str) -> str { rooted("numeric", check("numeric", tolerance, more), artifact("1")) }
+
+priv fn verify_numeric(tolerance: str, more: str, message: str) fails { std.Malformed } {
+    verify_invalid(numeric(tolerance, more), "d1.v1.numeric$message")?
+}
+
+test "rooted sources must exist with the declared bytes" {
+    let good = rooted_with(SALES, "numeric", blocked_part("numeric"), "")
+    verify_ok(good, "\"visual_count\":3")?
+    verify_invalid(swap(good, "\"src/d1\":{", "\"src/dx\":{"), "source.path does not exist: src/d1")?
+    verify_invalid(swap(good, file("src/d1", SALES), "\"src/d1\":{\"is_file\":false,\"raw_b64\":null}"), "source.path does not exist: src/d1")?
+    verify_invalid(swap(good, file("src/d1", SALES), file("src/d1", "$SALES ")), "source.sha256 mismatch for src/d1")?
+    verify_invalid(swap(good, file("src/d2", "two"), file("src/d2", "twO")), "source.sha256 mismatch for src/d2")?
+}
+
+test "synthetic sources are checked for shape" {
+    let shown = if std.os.target() is .Windows { "src\\d1" } else { "src/d1" }
+    for content in ["", "{", "}", "{\"a\":1,\"a\":2}", "\"\\ud800\"", "1 2"] {
+        verify_invalid(rooted_with(content, "numeric", blocked_part("numeric"), ""), "synthetic source must contain JSON: $shown")?
+    }
+    let cases = [
+        ("[]", " must be an object"),
+        ("{\"demo_id\":\"d2\",\"rows\":[{}],\"row_count\":1}", ".demo_id must match the demo"),
+        ("{\"demo_id\":\"d1\",\"rows\":[],\"row_count\":0}", ".rows must contain row objects"),
+        ("{\"demo_id\":\"d1\",\"rows\":[{},1],\"row_count\":2}", ".rows must contain row objects"),
+        ("{\"demo_id\":\"d1\",\"rows\":{},\"row_count\":0}", ".rows must contain row objects"),
+        ("{\"demo_id\":\"d1\",\"rows\":[{}]}", ".row_count does not match rows"),
+        ("{\"demo_id\":\"d1\",\"rows\":[{}],\"row_count\":2}", ".row_count does not match rows"),
+        ("{\"demo_id\":\"d1\",\"rows\":[{}],\"row_count\":\"1\"}", ".row_count does not match rows"),
+    ]
+    for case in cases {
+        verify_invalid(rooted_with(case.0, "numeric", blocked_part("numeric"), ""), "d1.source.payload${case.1}")?
+    }
+    for count in ["1", "1.0", "true"] {
+        let content = "{\"demo_id\":\"d1\",\"rows\":[{}],\"row_count\":$count}"
+        verify_ok(rooted_with(content, "numeric", blocked_part("numeric"), ""), "\"visual_count\":3")?
+    }
+}
+
+test "an oversized source document is refused as a bound" {
+    let deep = "${"[".repeat(65)}${"]".repeat(65)}"
+    verify_bounds(rooted_with(deep, "numeric", blocked_part("numeric"), ""))?
+    verify_bounds(rooted_with("\"${"a".repeat(16385)}\"", "numeric", blocked_part("numeric"), ""))?
+}
+
+test "numeric checks recompute the source" {
+    verify_ok(numeric("{\"absolute\":0.1}", "$SUM,\"expected\":4,\"observed\":4.05"), "\"observation_path\":null,\"observation_sha256\":null,\"recomputed\":4.0,\"expected\":4,\"observed\":4.05,\"within_tolerance\":true}")?
+    verify_numeric("{\"absolute\":0.1}", "$SUM,\"expected\":5,\"observed\":4", ".expected does not match the recomputed synthetic source value")?
+    verify_numeric("{\"absolute\":0.1}", "$SUM,\"expected\":4,\"observed\":4.2", ".observed does not match the recomputed synthetic source value")?
+    verify_numeric("{\"absolute\":0.1}", "$SUM,\"expected\":\"4\",\"observed\":4", ".observed must be numeric")?
+    verify_numeric("{\"absolute\":\"1\"}", "$SUM,\"expected\":4,\"observed\":4", ".tolerance.absolute must be numeric")?
+    verify_numeric("{\"relative\":null}", "$SUM,\"expected\":4,\"observed\":4", ".tolerance.relative must be numeric")?
+    verify_numeric("{\"absolute\":-0.1}", "$SUM,\"expected\":4,\"observed\":4", ".tolerance values must be non-negative")?
+    verify_numeric("{\"relative\":-1}", "$SUM,\"expected\":4,\"observed\":4", ".tolerance values must be non-negative")?
+}
+
+test "recompute recipes are validated" {
+    let values = "\"expected\":4,\"observed\":4"
+    let cases = [
+        ("1", ".recompute must be an object"),
+        ("{}", ".recompute.operation must be a non-empty string"),
+        ("{\"operation\":\"avg\"}", ".recompute.operation is unsupported: avg"),
+        ("{\"operation\":\"sum\"}", ".recompute.field must be a non-empty string"),
+        ("{\"operation\":\"sum\",\"field\":\"z\"}", ".recompute.field is absent from synthetic source rows"),
+        ("{\"operation\":\"sum\",\"field\":\"n\"}", ".source.n must be numeric"),
+        ("{\"operation\":\"fields\"}", ".recompute.fields must be a non-empty string list"),
+        ("{\"operation\":\"fields\",\"fields\":[]}", ".recompute.fields must be a non-empty string list"),
+        ("{\"operation\":\"fields\",\"fields\":[\"v\",1]}", ".recompute.fields must be a non-empty string list"),
+        ("{\"operation\":\"fields\",\"fields\":[\"v\",\"n\"]}", ".recompute.fields are absent from synthetic source rows"),
+    ]
+    for case in cases { verify_numeric("{\"a\":0}", "\"recompute\":${case.0},$values", case.1)? }
+    verify_ok(numeric("{\"a\":0}", "\"recompute\":{\"operation\":\"fields\",\"fields\":[\"v\"]},\"expected\":[\"v\"],\"observed\":[\"v\"]"), "\"recomputed\":[\"v\"]")?
+    let huge = "{\"demo_id\":\"d1\",\"rows\":[{\"v\":1e308},{\"v\":1e308}],\"row_count\":2}"
+    verify_invalid(rooted_with(huge, "numeric", check("numeric", "{\"a\":0}", "$SUM,$values"), ""), "d1.v1.numeric must be finite")?
+}
+
+test "numeric checks need a rooted synthetic source" {
+    let part = check("numeric", "{\"a\":0}", "$SUM,\"expected\":4,\"observed\":4")
+    let message = "d1.v1.numeric observed numeric checks require rooted synthetic evidence"
+    let body = swap(manifest(demo("d1", "simple", "synthetic", SALES, plain_visual("v1"))), blocked_part("numeric"), part)
+    verify_invalid(request(body, false, sources(SALES)), message)?
+    verify_invalid(request(swap(body, "\"synthetic\"", "\"public\""), true, sources(SALES)), message)?
+}
+
+test "numeric evidence must repeat the observed value exactly" {
+    let good = artifact("1")
+    verify_ok(numeric("{\"absolute\":1}", "$SUM,\"expected\":4,\"observed\":4.0,${evidence(good)}"), "\"observation_path\":\"ev/a\"")?
+    verify_numeric("{\"absolute\":1}", "$SUM,\"expected\":4,\"observed\":4.5,${evidence(good)}", ".observed differs from the hashed observation artifact")?
+    verify_numeric("{\"absolute\":1}", "$SUM,\"expected\":4,\"observed\":4,\"evidence\":1", ".evidence must be an object")?
+    verify_ok(numeric("{\"absolute\":1}", "$SUM,\"expected\":4,\"observed\":4,\"evidence\":null"), "\"observation_path\":null")?
+}
+
+test "semantic checks compare bindings without evidence" {
+    let good = check("semantic", "{\"a\":0}", "\"expected\":{\"x\":[1,true]},\"observed\":{\"x\":[1.0,1]}")
+    verify_ok(rooted("semantic", good, "x"), "\"semantic\":{\"blocked\":2,\"missing\":0,\"not_evaluated\":0,\"observed\":1}")?
+    let bad = check("semantic", "{\"a\":0}", "\"expected\":{\"x\":1},\"observed\":{\"y\":1}")
+    verify_invalid(rooted("semantic", bad, "x"), "d1.v1.semantic.observed does not match expected semantic bindings")?
+}
+
+test "runtime checks need bound and hashed evidence" {
+    for name in RUNTIME_NAMES { verify_runtime(name)? }
+}
+
+priv fn verify_runtime(name: str) fails { std.Malformed } {
+    let label = "d1.v1.$name"
+    let values = "\"expected\":{\"ms\":12},\"observed\":{\"ms\":13}"
+    let wide = "{\"absolute\":1}"
+    let good = artifact("{\"ms\":14}")
+    verify_ok(rooted(name, check(name, wide, "$values,${evidence(good)}"), good), "\"dimension\":\"$name\",\"source_sha256\":\"${sha(SALES)}\",\"observation_path\":\"ev/a\",\"observation_sha256\":\"${sha(good)}\",\"recomputed\":null")?
+    let far = artifact("{\"ms\":15}")
+    verify_invalid(rooted(name, check(name, wide, "$values,${evidence(far)}"), far), "$label.observed differs from the hashed observation artifact")?
+    verify_invalid(rooted(name, check(name, "{\"absolute\":0.5}", "$values,${evidence(good)}"), good), "$label.observed does not match expected within tolerance")?
+    verify_invalid(rooted(name, check(name, wide, values), good), "$label.evidence must be an object")?
+    let body = swap(manifest(demo("d1", "simple", "synthetic", SALES, plain_visual("v1"))), blocked_part(name), check(name, wide, "$values,${evidence(good)}"))
+    verify_invalid(request(body, false, ""), "$label observed runtime checks require rooted evidence")?
+    let cases = [
+        ("[]", ".evidence.payload must be an object"),
+        ("{", ".evidence.path must contain JSON"),
+        (swap(good, "\"d1\"", "\"d2\""), ".evidence is not bound to the demo source"),
+        (swap(good, sha(SALES), sha("other")), ".evidence is not bound to the demo source"),
+        (swap(good, "\"observations\"", "\"others\""), ".evidence.observations must be an object"),
+        (swap(good, "\"v1\"", "\"v9\""), ".evidence.visual must be an object"),
+        (swap(good, "\"$name\"", "\"none\""), ".evidence.check must be an object"),
+        (swap(good, "\"$name\":{\"observed\"", "\"$name\":{\"seen\""), ".evidence.check must contain observed"),
+    ]
+    for case in cases {
+        verify_invalid(rooted(name, check(name, wide, "$values,${evidence(case.0)}"), case.0), "$label${case.1}")?
+    }
+    let part = check(name, wide, "$values,${evidence(good)}")
+    verify_invalid(rooted(name, part, "$good "), "$label.evidence.sha256 mismatch for ev/a")?
+    verify_invalid(rooted(name, swap(part, "\"ev/a\"", "\"ev/b\""), good), "$label.evidence.path does not exist: ev/b")?
+    verify_invalid(rooted(name, swap(part, "\"ev/a\"", "\"../a\""), good), "$label.evidence.path must be relative to the corpus root")?
+    verify_invalid(rooted(name, swap(part, sha(good), "abc"), good), "$label.evidence.sha256 must be a lowercase SHA-256 digest")?
+}
+
+priv fn json(text: str) -> std.json.Value fails { Failure } { parse_document(text, .Internal)? }
+
+priv fn same(left: str, right: str) -> bool fails { Failure } { py_equal(json(left)?, json(right)?) }
+
+test "equality follows Python across kinds" {
+    for pair in [("null", "null"), ("1", "1.0"), ("true", "1"), ("0.0", "false"), ("-0.0", "0"), ("[1,{\"a\":2}]", "[true,{\"a\":2.0}]"), ("{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}"), ("18446744073709551615", "18446744073709551615"), ("-9223372036854775808", "-9223372036854775808.0")] {
+        assert same(pair.0, pair.1)?
+        assert same(pair.1, pair.0)?
+    }
+    for pair in [("null", "0"), ("null", "false"), ("1", "\"1\""), ("true", "2"), ("[1]", "[1,1]"), ("{\"a\":1}", "{\"b\":1}"), ("{\"a\":1}", "{\"a\":1,\"b\":1}"), ("9007199254740993", "9007199254740992.0"), ("18446744073709551615", "18446744073709551616.0"), ("9223372036854775807", "9223372036854775808.0"), ("1", "1.5"), ("[]", "{}")] {
+        assert !same(pair.0, pair.1)?
+        assert !same(pair.1, pair.0)?
+    }
+}
+
+test "closeness is inclusive and symmetric in the relative part" {
+    assert is_close(10.0, 11.0, 0.0, 1.0)
+    assert !is_close(10.0, 11.5, 0.0, 1.0)
+    assert is_close(10.0, 11.0, 0.1, 0.0)
+    assert is_close(11.0, 10.0, 0.1, 0.0)
+    assert !is_close(10.0, 12.0, 0.1, 0.0)
+    assert !is_close(1.0, std.f64.INFINITY, 1.0, 1.0)
+}
+
+test "nested comparisons name the failing place" {
+    let limits = json("{\"absolute\":0}")?
+    let place = ""
+    let _ = matches_value(json("{\"a\":[1,2]}")?, json("{\"a\":[1,\"2\"]}")?, limits, "top") catch {
+        Failure.Invalid(message) => { place = message.clone(); false }
+        Failure.Bounds => false,
+        Failure.Internal => false,
+    }
+    assert place == "top.a[1].observed must be numeric"
+    assert !matches_value(json("[1]")?, json("[1,2]")?, limits, "top")?
+    assert !matches_value(json("[1]")?, json("1")?, limits, "top")?
+    assert !matches_value(json("{\"a\":1}")?, json("[]")?, limits, "top")?
+    assert !matches_value(json("true")?, json("0")?, limits, "top")?
+    assert matches_value(json("true")?, json("1")?, limits, "top")?
+}
+
+priv fn kind(text: str) -> str {
+    try { let _ = parse_document(text, .Internal)?; "ok" } catch {
+        Failure.Invalid(message) => message.clone(),
+        Failure.Bounds => "bounds",
+        Failure.Internal => "internal",
+    }
+}
+
+test "the strict parser refuses malformed text" {
+    for text in ["{", "]", "\"a", "[1,]", "{\"a\":1,}", "{\"a\"}", "{a:1}", "01", "1.", "-", "+1", ".5", "1e", "NaN", "tru", "\"\\x\"", "\"\\u12g4\"", "\"\\udc00\"", "\"\\ud800x\"", "\"\t\"", "1e999", "[1 2]", "{\"a\":1,\"\\u0061\":2}", " "] {
+        assert kind(text) == "internal"
+    }
+    for text in ["1", " [ ] ", "{ }", "\"\\ud83d\\ude00\"", "[1.5e-3,-2,\"\\/\"]"] { assert kind(text) == "ok" }
+    assert kind("") == "bounds"
+}
+
+test "the strict parser keeps every budget at its edge" {
+    assert kind("${"[".repeat(64)}${"]".repeat(64)}") == "ok"
+    assert kind("${"[".repeat(65)}${"]".repeat(65)}") == "bounds"
+    assert kind("\"${"a".repeat(16384)}\"") == "ok"
+    assert kind("\"${"a".repeat(16385)}\"") == "bounds"
+    assert kind("{\"${"a".repeat(16384)}\":1}") == "ok"
+    assert kind("{\"${"a".repeat(16385)}\":1}") == "bounds"
+    assert kind("[${"0,".repeat(8191)}0]") == "ok"
+    assert kind("[${"0,".repeat(8192)}0]") == "bounds"
+    let row = "[${"0,".repeat(7999)}0],"
+    assert kind("[${row.repeat(24)}0]") == "ok"
+    assert kind("[${row.repeat(25)}0]") == "bounds"
+}
+
+test "file payloads have their own string and count limits" {
+    let entry = "{\"files\":{\"a\":{\"raw_b64\":\"${"A".repeat(16388)}\"}}}"
+    assert kind(entry) == "ok"
+    assert kind(swap(entry, "raw_b64", "raw_b65")) == "bounds"
+    assert kind(swap(entry, "files", "filez")) == "bounds"
+    let files = ["\"$i\":0" for i in 0..4097]
+    let joined = std.text.join(files, ",")
+    assert kind("{\"files\":{$joined}}") == "bounds"
+    assert kind("{\"other\":{$joined}}") == "ok"
+}

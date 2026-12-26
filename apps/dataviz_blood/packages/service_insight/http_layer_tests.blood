@@ -1,0 +1,89 @@
+namespace dv.service_insight
+
+test "the analysis layer serves the http interface" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, Objects.Memory, SourceObserver.Absent, AnalysisRecords.Artifacts,
+        AnalysisService.Live(AnalysisSettings.new(QueryPolicy {}, 300)?)
+    } {
+        set_fixed_now()
+        let reader = person("reader", [.Read])
+        assert dv.service_http.AnalysisService.wired()
+        let snapshot = dv.service_http.AnalysisService.run(reader, "project", sum_query()?, .None)?
+        let id = text_of(snapshot, "snapshot_id")
+        assert json_equal(dv.service_http.AnalysisService.get_snapshot(reader, "project", id)?, snapshot)
+        dv.service_http.AnalysisService.validate_snapshot(reader, snapshot)?
+        assert message_of(try dv.service_http.AnalysisService.validate_snapshot(reader, empty_object())) == "Invalid analysis snapshot."
+        assert dv.service_http.AnalysisService.authorize(reader, "project")?.project_id == Option.Some("project")
+        assert text_of(dv.service_http.AnalysisService.replay(reader, "project", id)?, "snapshot_id") != id
+        assert status_of(try dv.service_http.AnalysisService.run(reader, "project", parsed("{\"sql\":\"select 1\"}")?, .None)) == 400
+    }
+}
+
+test "the knowledge layers refuse malformed input" {
+    provide { std.sys.Clock.Test, MemoryGrants, MemoryKnowledge, LocalVersions, DocumentRecords.Memory, KnowledgeReadService.Live, EnterpriseKnowledgeService.Live } {
+        set_fixed_now()
+        let user = person("u1", [.Read, .Write])
+        let resource = project_scope_of(user)
+        GrantSwitch.grant("u1", .Read)
+        GrantSwitch.grant("u1", .ManageConnections)
+        assert refusal(try dv.service_http.KnowledgeReadService.list_assets(user, resource, .Some("chart"), 10, 0)) == "400 INVALID_ASSET_KIND"
+        assert refusal(try dv.service_http.KnowledgeReadService.list_assets(user, resource, .None, -1, 0)) == "400 INVALID_PAGINATION"
+        assert message_of(try dv.service_http.KnowledgeReadService.list_assets(user, resource, .None, 1, -1)) == "Invalid offset."
+        assert status_of(try dv.service_http.KnowledgeReadService.list_assets(user, resource, .Some("dataset"), 0, 0)) == 200
+        let document = parsed("{\"document_id\":\"d\",\"title\":\"t\",\"text\":\"hola mundo\",\"source_url\":\"https://example.test/x\"}")?
+        assert refusal(try dv.service_http.EnterpriseKnowledgeService.index_private(user, resource, with_member(document, "readers", list_value([])))) == "400 INVALID_KNOWLEDGE_DOCUMENT"
+        assert status_of(try dv.service_http.EnterpriseKnowledgeService.index_private(user, resource, document)) == 200
+        let search = dv.service_http.Search { query: "mundo", limit: 5, source_ids: .None, kinds: .None, include_context: false }
+        let found = items_at(dv.service_http.EnterpriseKnowledgeService.search_passages(user, resource, search)?, "items")
+        assert found.len() == 1
+        for source_id in ["", " ", "a\0b", "a".repeat(201), text_of(found[0], "source_id")] {
+            assert status_of(try dv.service_http.EnterpriseKnowledgeService.revoke_source(user, resource, source_id)) == 400
+        }
+        DocumentRecords.replace_source("tenant", "project", "jira", [report("OPS-1", "hola equipo", "u1")])?
+        DocumentRecords.replace_source("tenant", "other", "jira", [report("OPS-1", "hola equipo", "u1")])?
+        let reader = person("u2", [.Read, .Write])
+        GrantSwitch.grant("u2", .Read)
+        assert status_of(try dv.service_http.EnterpriseKnowledgeService.revoke_source(reader, resource, "jira")) == 403
+        let team = dv.service_http.Search { query: "equipo", limit: 5, source_ids: .None, kinds: .None, include_context: false }
+        assert items_at(dv.service_http.EnterpriseKnowledgeService.search_passages(user, resource, team)?, "items").len() == 1
+        dv.service_http.EnterpriseKnowledgeService.revoke_source(user, resource, "jira")?
+        let greeting = dv.service_http.Search { query: "hola", limit: 5, source_ids: .None, kinds: .None, include_context: false }
+        assert items_at(dv.service_http.EnterpriseKnowledgeService.search_passages(user, resource, greeting)?, "items").len() == 1
+        assert DocumentRecords.get_documents("tenant", "other", "u1", [DocumentRef { source_id: "jira", document_id: "OPS-1" }])?.len() == 1
+    }
+}
+
+test "refresh schedules are read in the documented order" {
+    let good = parsed("{\"version_id\":\"v\",\"source_id\":\"s\",\"interval_seconds\":3600}")?
+    let request = schedule_request("project", good)?
+    assert request.enabled && request.next_due_at.is_none() && request.interval_seconds == 3600
+    assert schedule_request("project", with_member(good, "next_due_at", text_value("2026-10-08T09:00:00-03:00")))?.next_due_at is .Some(due) && due == fixed_now()
+    let rejected = [
+        (parsed("[]")?, "Expected a JSON object."), (parsed("{}")?, "Invalid version_id."), (parsed("{\"version_id\":\"v\",\"interval_seconds\":-1}")?, "Invalid source_id."),
+        (with_member(good, "interval_seconds", parsed("-1")?), "Invalid interval_seconds."), (with_member(good, "interval_seconds", parsed("2147483648")?), "Invalid interval_seconds."),
+        (with_member(good, "enabled", .Null), "Invalid enabled."), (with_member(good, "next_due_at", text_value("2026-10-08")), "Invalid next_due_at."),
+        (with_member(good, "next_due_at", parsed("5")?), "Invalid next_due_at."),
+    ]
+    for (payload, message) in rejected {
+        assert message_of(try schedule_request("project", payload)) == message
+        assert refusal(try schedule_request("project", payload)) == "400 INVALID_REFRESH_SCHEDULE"
+    }
+}
+
+priv layer NoReviews: ProposalReviewStore {
+    fn list_agent_proposals(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [] }
+    fn agent_proposal_detail(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.not_found("proposal", proposal_id) }
+    fn review_agent_proposal(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { .Null }
+    fn reject_agent_proposal(tenant: str, project: str, proposal_id: str, principal_id: str, expected_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } { .Null }
+}
+
+test "approvals pass through the reviewed repository" {
+    provide { NoReviews, ApprovingRepository, ProposalRepository.Reviewed } {
+        let alice = person("alice", [.Write])
+        let version = dv.service_http.ProposalRepository.approve_proposal(alice, "project", "p1", empty_object())?
+        assert is_text_at(version, "created_at", "2026-10-01T00:00:00Z") && member(version, "version_number").encode() == "2"
+        assert refusal(try dv.service_http.ProposalRepository.approve_proposal(alice, "project", "p1", list_value([]))) == "400 INVALID_PROPOSAL_DECISION"
+        assert message_of(try dv.service_http.ProposalRepository.approve_proposal(alice, "project", "p1", parsed("{\"confirm_high_cost\":1}")?)) == "Invalid confirm_high_cost."
+        assert status_of(try dv.service_http.ProposalRepository.agent_proposal_detail("tenant", "project", "p1")) == 404
+    }
+}

@@ -1,0 +1,143 @@
+namespace dv.service_hydration
+
+priv const MAX_ODS_ROWS: u64 = 1048576
+priv const MAX_ODS_COLUMNS: u64 = 16384
+
+pub struct CellRun {
+    slot: u32
+    has_formula: bool
+    count: u64
+}
+
+pub struct TableRow {
+    from: u64
+    to: u64
+    repeats: u64
+}
+
+pub struct TableArea {
+    first_row: u64
+    last_row: u64
+    left: u64
+    right: u64
+}
+
+pub struct OdsTable {
+    rows: Vec<TableRow>
+    runs: Vec<CellRun>
+    cells: Vec<Cell>
+    total_rows: u64
+}
+
+pub fn OdsTable.new() -> OdsTable { OdsTable { rows: [], runs: [], cells: [], total_rows: 0 } }
+
+priv fn CellRun.is_filled(run: CellRun, formulas: bool) -> bool { if formulas { run.has_formula } else { run.slot != 0 } }
+
+pub fn OdsTable.claim_rows(mut table: OdsTable, wanted: u64) -> u64 {
+    let out = std.num.min(wanted, MAX_ODS_ROWS - table.total_rows)
+    table.total_rows += out
+    out
+}
+
+pub fn OdsTable.push_run(mut table: OdsTable, slot: u32, has_formula: bool, count: u64) {
+    if count > 0 { table.runs.push(CellRun { slot, has_formula, count }) }
+}
+
+pub fn OdsTable.add_cell(mut table: OdsTable, cell: Cell) -> u32 {
+    if cell is .Empty { return 0 }
+    table.cells.push(cell.clone())
+    table.cells.len().to_u32()
+}
+
+pub fn OdsTable.row_area(table: OdsTable, row: TableRow, formulas: bool) -> Option<Span> {
+    let out: Option<Span> = .None
+    let column: u64 = 0
+    for i in row.from..row.to {
+        let run = table.runs[i]
+        if run.is_filled(formulas) {
+            let from = if out is .Some(found) { found.from } else { column }
+            out = .Some(Span { from, to: column + run.count })
+        }
+        column += run.count
+    }
+    out
+}
+
+pub fn OdsTable.area(table: OdsTable, formulas: bool) -> Option<TableArea> {
+    let out: Option<TableArea> = .None
+    for i in 0..table.rows.len() {
+        let .Some(span) = table.row_area(table.rows[i], formulas) else { continue }
+        out = .Some(match out {
+            .None => TableArea { first_row: i, last_row: i, left: span.from, right: span.to }
+            .Some(area) => TableArea { first_row: area.first_row, last_row: i, left: std.num.min(area.left, span.from), right: std.num.max(area.right, span.to) }
+        })
+    }
+    out
+}
+
+priv fn grown(have: u64, rows: u64, width: u64) -> u64 fails { SheetFault } {
+    let wanted = have + rows * width
+    if wanted > MAX_CELLS { fail sheet_fault("Cell limit exceeded ($wanted cells requested, max $MAX_CELLS)") }
+    wanted
+}
+
+pub fn OdsTable.check_area(table: OdsTable, formulas: bool) fails { SheetFault } {
+    let .Some(area) = table.area(formulas) else { return }
+    let width = area.right - area.left
+    let have: u64 = 0
+    let waiting: u64 = 0
+    for i in area.first_row..area.last_row + 1 {
+        let row = table.rows[i]
+        if table.row_area(row, formulas).is_none() {
+            waiting += row.repeats
+            continue
+        }
+        have = grown(have, waiting, width)?
+        waiting = 0
+        have = grown(have, row.repeats, width)?
+    }
+}
+
+pub fn OdsTable.check(table: OdsTable) fails { SheetFault } {
+    table.check_area(false)?
+    table.check_area(true)?
+}
+
+pub fn OdsTable.row_slots(table: OdsTable, row: TableRow, area: TableArea) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let column: u64 = 0
+    for i in row.from..row.to {
+        let run = table.runs[i]
+        for at in std.num.max(column, area.left)..std.num.min(column + run.count, area.right) {
+            if at >= column { out.push(run.slot) }
+        }
+        column += run.count
+    }
+    while out.len() < area.right - area.left { out.push(0) }
+    out
+}
+
+pub fn OdsTable.sheet(table: OdsTable) -> Sheet fails { SheetFault } {
+    let .Some(area) = table.area(false) else { return Sheet.empty() }
+    let width = area.right - area.left
+    let slots: Vec<u32> = []
+    let waiting: u64 = 0
+    let text: u64 = 0
+    for i in area.first_row..area.last_row + 1 {
+        let row = table.rows[i]
+        if table.row_area(row, false).is_none() {
+            waiting += row.repeats
+            continue
+        }
+        for _ in 0..waiting * width { slots.push(0) }
+        waiting = 0
+        let line = table.row_slots(row, area)
+        let size: u64 = 0
+        for slot in line { if slot != 0 && table.cells[slot.to_u64() - 1] is .Text { value } { size += value.len() } }
+        text += size * row.repeats
+        if text > MAX_REPEATED_TEXT { fail sheet_fault("Repeated text is larger than $MAX_REPEATED_TEXT bytes") }
+        for _ in 0..row.repeats { for slot in line { slots.push(slot) } }
+    }
+    if slots.is_empty() { return Sheet.empty() }
+    Sheet { rows: slots.len() / width, columns: width, slots, cells: table.cells.clone() }
+}

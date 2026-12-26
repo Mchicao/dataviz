@@ -1,0 +1,59 @@
+namespace dv.powerbi_compiler
+
+pub const PROTOCOL: str = "dataviz.powerbi_compiler.v1"
+pub const MAX_INPUT_BYTES: u64 = 25165824
+pub const MAX_OUTPUT_BYTES: u64 = 25165824
+priv const MAX_DEPTH: u64 = 80
+priv const MAX_NODES: u64 = 1500000
+priv const MAX_STRING: u64 = 4194304
+priv const MAX_NUMBER: u64 = 4400
+priv const WORK_BUDGET: u64 = 20000000
+priv const DEADLINE_NS: u64 = 8000000000
+
+priv fn envelope(status: str) -> Members {
+    let out = members()
+    put_text(mut out, "protocol", PROTOCOL)
+    put_text(mut out, "status", status)
+    out
+}
+
+priv fn parse_input(input: [u8]) -> std.json.Value fails { Fail } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let limits = dv.json.Limits { max_depth: MAX_DEPTH, max_nodes: MAX_NODES, max_string: MAX_STRING, max_number_len: MAX_NUMBER }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "json_bad_number", numbers: .Text }
+    dv.json.parse_with(input, limits, policy) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+}
+
+priv fn execute(input: [u8], deadline: u64) -> std.json.Value fails { Fail } {
+    let request = parse_request(parse_input(input)?)?
+    let output = compile(request, Work { remaining: WORK_BUDGET, deadline, ticks: 0 })?
+    let destination = members()
+    put_text(mut destination, "schema_version", "1.0.0")
+    put_text(mut destination, "destination", request.destination)
+    put_text(mut destination, "origin", request.origin)
+    put_text(mut destination, "source_model", request.model.name)
+    put_text(mut destination, "source_schema_version", request.model.schema_version)
+    let out = envelope("ok")
+    put(mut out, "presentation", output.presentation.clone())
+    put(mut out, "interaction", output.interaction.clone())
+    put(mut out, "body", output.body.clone())
+    put(mut out, "notes", text_list(output.notes))
+    put(mut out, "destination", finish(move destination))
+    finish(move out)
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = execute(input, std.perf.now_ns() + DEADLINE_NS) catch {
+        Fail { class, message } => {
+            let out = envelope(if class.is_empty() { "rejected" } else { "oracle_error" })
+            if class.is_empty() {
+                put_text(mut out, "reason", message)
+            } else {
+                put_text(mut out, "class", class)
+                put_text(mut out, "message", message)
+            }
+            finish(move out)
+        }
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

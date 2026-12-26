@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePanelFocus } from '../usePanelFocus';
+import { DataRoles } from './DataRoles';
 import type { InvitableRole, Invitation, IssuedInvitation, Member, MemberTarget, WorkspaceApi, WorkspaceRole } from './api';
 import { errorMessage, formatDate, roleName, workspaceCopy } from './copy';
 import type { WorkspaceCopy, WorkspaceLocale } from './copy';
 
-export interface AccessPanelProps {
+interface AccessPanelProps {
   api: WorkspaceApi;
   locale: WorkspaceLocale;
   target: MemberTarget;
@@ -21,12 +23,11 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
 }) {
   const [role, setRole] = useState<WorkspaceRole | ''>(member.role ?? '');
   const [confirming, setConfirming] = useState(false);
-  useEffect(() => { setRole(member.role ?? ''); setConfirming(false); }, [member.role]);
   const selectId = useId();
   return <tr>
     <th scope="row"><span className="dv-ws-id">{member.principal_id}</span> {member.is_self && <span>{t.you}</span>}
       {member.permissions.length > 0 && <div className="dv-ws-muted">{t.directPermissions(member.permissions.join(', '))}</div>}</th>
-    <td>
+    <td data-label={t.inviteRole}>
       <label className="dv-ws-visually-hidden" htmlFor={selectId}>{t.roleLabel(member.principal_id)}</label>
       <select id={selectId} value={role} disabled={busy} onChange={(event) => setRole(event.target.value as WorkspaceRole)}>
         {member.role === null && <option value="" disabled>{t.role.none}</option>}
@@ -46,7 +47,7 @@ function MemberRow({ member, t, busy, onSave, onRemove }: {
 
 function IssuedLink({ issued, t }: { issued: IssuedInvitation; t: WorkspaceCopy }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
-  const value = issued.accept_url ?? issued.token;
+  const value = issued.accept_url ?? `${location.origin}/app/invitations/accept#invite=${encodeURIComponent(issued.token)}`;
   const inputId = useId();
   const copy = async () => {
     try { await navigator.clipboard.writeText(value); setCopyState('copied'); }
@@ -54,7 +55,7 @@ function IssuedLink({ issued, t }: { issued: IssuedInvitation; t: WorkspaceCopy 
   };
   const status = issued.delivery.status;
   return <div className="dv-ws-issued">
-    <label htmlFor={inputId}>{issued.accept_url ? t.linkReady : t.acceptCode}</label>
+    <label htmlFor={inputId}>{t.linkReady}</label>
     <div className="dv-ws-row">
       <input id={inputId} readOnly value={value} onFocus={(event) => event.currentTarget.select()} spellCheck={false} autoComplete="off" />
       <button type="button" onClick={copy}>{t.copy}</button>
@@ -75,7 +76,7 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   const t = workspaceCopy[locale];
   const { workspaceId, projectId } = requested;
   const target = useMemo<MemberTarget>(() => (projectId === undefined ? { workspaceId } : { projectId, workspaceId }), [workspaceId, projectId]);
-  const heading = useRef<HTMLHeadingElement>(null);
+  const panel = usePanelFocus<HTMLElement>(true, 'h2');
   const [load, setLoad] = useState<Load>({ status: 'loading' });
   const [members, setMembers] = useState<Member[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -111,13 +112,8 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
   useLayoutEffect(() => () => operation.current?.abort(), []);
 
   useEffect(() => {
-    const opener = document.activeElement;
-    heading.current?.focus();
     reload();
-    return () => {
-      controller.current?.abort();
-      if (opener instanceof HTMLElement && opener.isConnected) { opener.focus(); }
-    };
+    return () => controller.current?.abort();
   }, [reload]);
 
   const run = async (action: (signal: AbortSignal) => Promise<string>, reloadOnConflict = true) => {
@@ -184,9 +180,14 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
     return t.revoked;
   }, false);
 
-  return <section className="dv-ws-panel" aria-labelledby={`${ids.role}-title`}>
+  return <section className="dv-ws-panel" role="dialog" ref={panel} aria-labelledby={`${ids.role}-title`} onKeyDown={(event) => {
+    if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+      event.stopPropagation();
+      onClose();
+    }
+  }}>
     <header className="dv-ws-row dv-ws-between">
-      <h2 id={`${ids.role}-title`} ref={heading} tabIndex={-1}>{title}</h2>
+      <h2 id={`${ids.role}-title`} tabIndex={-1}>{title}</h2>
       <button type="button" onClick={onClose}>{t.close}</button>
     </header>
     {notice?.text && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'dv-ws-error' : undefined}>{notice.text}</p>}
@@ -197,19 +198,21 @@ function AccessPanelSession({ api, locale, target: requested, title, onClose }: 
         <table>
           <caption>{t.members}</caption>
           <thead><tr><th scope="col">{t.member}</th><th scope="col">{t.inviteRole}</th><th scope="col">{t.actions}</th></tr></thead>
-          <tbody>{members.map((member) => <MemberRow key={member.principal_id} member={member} t={t} busy={busy} onSave={saveRole} onRemove={remove} />)}</tbody>
+          <tbody>{members.map((member) => <MemberRow key={`${member.role}:${member.principal_id}`} member={member} t={t} busy={busy} onSave={saveRole} onRemove={remove} />)}</tbody>
         </table>
       </div>
       {cursor && <button type="button" disabled={busy} onClick={loadMore}>{t.loadMore}</button>}
+
+      {projectId !== undefined && <DataRoles api={api} projectId={projectId} t={t} people={members.map((member) => member.principal_id)} />}
 
       <h3>{t.pending}</h3>
       {invitations.length === 0 ? <p className="dv-ws-muted">{t.noPending}</p> : <div className="dv-ws-table"><table>
         <thead><tr><th scope="col">{t.invitedFor}</th><th scope="col">{t.inviteRole}</th><th scope="col">{t.expires}</th><th scope="col">{t.actions}</th></tr></thead>
         <tbody>{invitations.map((item) => <tr key={item.id}>
           <th scope="row">{item.label ?? item.invitee_principal_id ?? t.anyone}{item.label && item.invitee_principal_id && <div className="dv-ws-muted dv-ws-id">{item.invitee_principal_id}</div>}</th>
-          <td>{roleName(t, item.role)}</td>
-          <td><time dateTime={item.expires_at}>{formatDate(locale, item.expires_at)}</time></td>
-          <td><button type="button" disabled={busy} onClick={() => revoke(item)}>{t.revoke}</button></td>
+          <td data-label={t.inviteRole}>{roleName(t, item.role)}</td>
+          <td data-label={t.expires}><time dateTime={item.expires_at}>{formatDate(locale, item.expires_at)}</time></td>
+          <td className="dv-ws-actions"><button type="button" disabled={busy} onClick={() => revoke(item)}>{t.revoke}</button></td>
         </tr>)}</tbody>
       </table></div>}
 

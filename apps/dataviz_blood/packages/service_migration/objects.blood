@@ -1,0 +1,55 @@
+namespace dv.service_migration
+
+pub service ObjectStore {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError };
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError };
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError };
+}
+
+priv struct ObjectEntry {
+    key: str
+    data: Vec<u8>
+}
+
+priv fn object_at(entries: Vec<ObjectEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub layer ObjectStore.Memory: ObjectStore needs { std.sys.Fs } {
+    let entries: std.sync.Mutex<Vec<ObjectEntry>> = std.sync.Mutex.new<Vec<ObjectEntry>>([])
+
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        if key.is_empty() { fail dv.service_core.ServiceError.bad_request("key must be a non-empty string") }
+        let added = false
+        entries.with { mut held =>
+            if object_at(held, key).is_none() {
+                held.push(ObjectEntry { key: key.clone(), data: std.slice.to_vec(data) })
+                added = true
+            }
+        }
+        added
+    }
+
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found: Option<Vec<u8>> = .None
+        entries.with { mut held =>
+            if object_at(held, key) is .Some(at) { found = .Some(held[at].data.clone()) }
+        }
+        found ?? fail dv.service_core.ServiceError.not_found("object", key)
+    }
+
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        let found: Option<Vec<u8>> = .None
+        entries.with { mut held =>
+            if object_at(held, key) is .Some(at) { found = .Some(held[at].data.clone()) }
+        }
+        let data = found ?? fail dv.service_core.ServiceError.not_found("object", key)
+        let size = data.len()
+        if size > max_bytes { fail dv.service_core.ServiceError.bad_request("Object exceeds download budget") }
+        std.sys.Fs.write_atomic(destination, data) catch { error => fail io_failure(error) }
+        size
+    }
+}

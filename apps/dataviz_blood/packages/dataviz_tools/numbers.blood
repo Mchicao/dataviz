@@ -1,0 +1,117 @@
+namespace dv.dataviz_tools
+
+pub fn rust_float(text: str) -> Option<f64> {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '_' || c <= ' ' || c >= 0x7f { return .None }
+    }
+    dv.pycompat.parse_float(text)
+}
+
+pub fn rust_int(text: str) -> Option<i64> {
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let body = if signed { text[1..].clone() } else { text.clone() }
+    if body.is_empty() { return .None }
+    for i in 0..body.len() {
+        if body.byte(i) < '0' || body.byte(i) > '9' { return .None }
+    }
+    try std.num.parse_i64(if text.starts_with("-") { text } else { body })
+}
+
+priv fn scale_digits(mut digits: Vec<u8>, factor: u8) {
+    let carry: u8 = 0
+    for i in 0..digits.len() {
+        let value = digits[i] * factor + carry
+        digits[i] = value % 10
+        carry = value / 10
+    }
+    if carry > 0 { digits.push(carry) }
+}
+
+priv fn exact_digits(mantissa: u64, power: u64, factor: u8) -> Vec<u8> {
+    let digits: Vec<u8> = []
+    let left = mantissa
+    while left > 0 {
+        digits.push((left % 10).to_u8())
+        left /= 10
+    }
+    for _ in 0..power { scale_digits(mut digits, factor) }
+    digits
+}
+
+priv fn cut_digits(mut digits: Vec<u8>, dropped: u64) {
+    let half = digits[dropped - 1]
+    let rest = false
+    for i in 0..dropped - 1 { rest = rest || digits[i] != 0 }
+    let kept = digits.slice(dropped, digits.len())
+    if half > 5 || (half == 5 && (rest || (kept.len() > 0 && kept[0] % 2 == 1))) {
+        let at: u64 = 0
+        while at < kept.len() && kept[at] == 9 {
+            kept[at] = 0
+            at += 1
+        }
+        if at == kept.len() { kept.push(1) } else { kept[at] += 1 }
+    }
+    digits = kept
+}
+
+priv fn padded_digits(digits: Vec<u8>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(0) }
+    for digit in digits { out.push(digit) }
+    out
+}
+
+pub fn fixed_text(value: f64, places: u64) -> str {
+    let bits = std.f64.to_bits(value)
+    let exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0xfffffffffffff
+    let mantissa = if exponent == 0 { fraction } else { fraction | 0x10000000000000 }
+    let shift = std.num.max(exponent, 1)
+    let digits: Vec<u8> = []
+    if shift >= 1075 {
+        digits = exact_digits(mantissa, shift - 1075, 2)
+        digits = padded_digits(digits, places)
+    } else {
+        let point = 1075 - shift
+        digits = exact_digits(mantissa, point, 5)
+        while digits.len() < point { digits.push(0) }
+        if point > places { cut_digits(mut digits, point - places) } else { digits = padded_digits(digits, places - point) }
+    }
+    while digits.len() < places + 1 { digits.push(0) }
+    let out = if bits >> 63 == 1 { "-" } else { "" }
+    let at = digits.len()
+    while at > 0 {
+        if at == places { out.push(".") }
+        at -= 1
+        out.push("${digits[at]}")
+    }
+    out
+}
+
+pub fn float_display(value: f64) -> str {
+    if std.f64.is_nan(value) { return "NaN" }
+    let shown = dv.pycompat.float_repr(value)
+    let minus = if shown.starts_with("-") { "-" } else { "" }
+    let body = shown.replace("-", "")
+    if body == "inf" { return "${minus}inf" }
+    let found: Option<u64> = try body.find("e")
+    let .Some(split) = found else {
+        if body.ends_with(".0") { return "$minus${body[..body.len() - 2]}" }
+        return "$minus$body"
+    }
+    let digits = body[..split].clone().replace(".", "")
+    let power: Option<u64> = try std.num.parse_u64(body[split + 1..].clone().replace("+", ""))
+    let size = power ?? 0
+    let out = std.bytes.Bytes.new()
+    out.push_str(minus)
+    if shown.contains("e-") {
+        out.push_str("0.")
+        for _ in 1..size { out.push_str("0") }
+        out.push_str(digits)
+    } else {
+        out.push_str(digits)
+        for _ in digits.len()..size + 1 { out.push_str("0") }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

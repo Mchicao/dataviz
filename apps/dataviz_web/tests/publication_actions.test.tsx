@@ -312,4 +312,41 @@ describe('governed publication actions', () => {
     await screen.findByText('Activación guardada por el servicio');
     expect(api.mock.calls.at(-1)).toMatchObject(['/api/publication-candidates/candidate/activate', { method: 'POST', body: '{"approval_id":"approval"}' }]);
   });
+
+  describe('open request list', () => {
+    const open = { approval_id: null, approved: false, candidate_id: 'candidate', kind: 'publish', requested_at: '2026-11-11T00:00:00Z', requested_by: 'requester', target_version: 2 };
+    const listing = (status: number, items: unknown[] = []) => {
+      const base = service();
+      return vi.fn<ReviewFetch>(async (path, init) => path.endsWith('/publication-requests')
+        ? response(status === 200 ? { items } : { error: 'X' }, status) : base(path, init));
+    };
+
+    it('shows version, requester and date and opens a review with one click', async () => {
+      mount(listing(200, [open]), { initialCandidateId: undefined });
+      const row = (await screen.findByRole('rowheader', { name: 'v2' })).closest('tr')!;
+      expect(row.textContent).toContain('requester');
+      expect(row.querySelector('time')?.getAttribute('datetime')).toBe(open.requested_at);
+      fireEvent.click(screen.getByRole('button', { name: 'Review v2' }));
+      await loaded();
+    });
+
+    it('fills in the approval of an approved request', async () => {
+      mount(listing(200, [{ ...open, approval_id: 'approval-7', approved: true }]), { initialCandidateId: undefined });
+      fireEvent.click(await screen.findByRole('button', { name: 'Review v2' }));
+      await loaded();
+      expect(screen.getByLabelText('Approval ID')).toHaveProperty('value', 'approval-7');
+    });
+
+    it.each([[404, null], [405, null], [403, 'You do not have permission to review requests in this project.']])('keeps manual entry when the list answers %i', async (status, message) => {
+      const api = listing(status);
+      mount(api, { initialCandidateId: undefined });
+      await (message ? screen.findByText(message) : waitFor(() => expect(screen.queryByText('Open requests')).toBeNull()));
+      expect(screen.getByText('Enter a request ID')).toBeTruthy();
+    });
+
+    it('says an unknown request was not found instead of blaming permissions', async () => {
+      mount(vi.fn<ReviewFetch>(async () => response({ error: 'ACCESS_DENIED' }, 403)));
+      expect((await screen.findByRole('alert')).textContent).toContain('was not found in this project');
+    });
+  });
 });

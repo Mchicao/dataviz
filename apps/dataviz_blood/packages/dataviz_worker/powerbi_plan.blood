@@ -1,0 +1,411 @@
+namespace dv.dataviz_worker
+
+priv const COMPILER_DESTINATION: str = "dataviz_render"
+priv const PLAN_SCHEMA_VERSION: str = "1.0.0"
+priv const MAX_COMPILER_NODES: u64 = 1000000
+priv const MAX_EXPRESSION_NODES: u64 = 4000000
+priv const MAX_TEXT_BYTES: u64 = 134217728
+priv const MAX_STRING_CHARS: u64 = 4194304
+priv const MAX_JSON_NODES: u64 = 8000000
+priv const MAX_JSON_DEPTH: u64 = 64
+
+priv struct TextTables {
+    fold: std.BTreeMap<str, std.json.Value>
+    lower: std.BTreeMap<str, std.json.Value>
+    escapes: std.BTreeMap<str, std.json.Value>
+    bytes: u64
+    values: u64
+}
+
+priv struct ArenaNode {
+    kind: str
+    name: str
+    entity: str
+    children: Vec<u64>
+}
+
+priv fn text_tables() -> TextTables {
+    TextTables {
+        fold: std.BTreeMap.new<str, std.json.Value>(), lower: std.BTreeMap.new<str, std.json.Value>(),
+        escapes: std.BTreeMap.new<str, std.json.Value>(), bytes: 0, values: 0,
+    }
+}
+
+priv fn admit(mut t: TextTables, value: str) fails { dv.service_core.ServiceError } {
+    t.bytes += value.len()
+    if value.len() > MAX_STRING_CHARS {
+        let count: u64 = 0
+        for _ in value.chars() { count += 1 }
+        if count > MAX_STRING_CHARS { fail internal("PowerBI compiler text budget exceeded.") }
+    }
+    if t.bytes > MAX_TEXT_BYTES { fail internal("PowerBI compiler request budget exceeded.") }
+    for (at, c) in value.char_indices() {
+        if c >= 32 && c < 127 { continue }
+        let key = value[at..at + std.text.scalar_len(value.byte(at))].clone()
+        if c > 127 && !t.fold.contains(key) {
+            t.fold.insert(key.clone(), quoted(dv.pycompat.casefold(key)))
+            t.lower.insert(key.clone(), quoted(dv.pycompat.lower(key)))
+        }
+        if !dv.pycompat.is_printable(c) && !t.escapes.contains(key) {
+            let shown = dv.pycompat.repr(key)
+            t.escapes.insert(key, quoted(shown[1..shown.len() - 1].clone()))
+        }
+    }
+}
+
+priv fn admit_value(mut t: TextTables, value: std.json.Value, depth: u64) fails { dv.service_core.ServiceError } {
+    t.values += 1
+    if t.values > MAX_JSON_NODES || depth > MAX_JSON_DEPTH { fail internal("PowerBI compiler structural budget exceeded.") }
+    match value {
+        .Null | .Bool { .. } => {}
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) && !(value.as_f64() ?? std.f64.NAN).is_finite() {
+                fail internal("PowerBI compiler nonfinite number is unsupported.")
+            }
+        }
+        .Str { value: content } => admit(mut t, content)?,
+        .List { items: entries } => {
+            for i in 0..entries.len() { admit_value(mut t, entries.get(i), depth + 1)? }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                admit(mut t, keys.get(i))?
+                admit_value(mut t, values.get(i), depth + 1)?
+            }
+        }
+    }
+}
+
+priv fn add_expression(expression: std.json.Value, mut arena: Vec<ArenaNode>, mut t: TextTables) -> u64 fails { dv.service_core.ServiceError } {
+    let at = arena.len()
+    if at > MAX_EXPRESSION_NODES { fail internal("PowerBI compiler expression budget exceeded.") }
+    let made = ArenaNode { kind: text(expression, "kind"), name: text(expression, "name"), entity: text(expression, "entity"), children: [] }
+    admit(mut t, made.name)?
+    admit(mut t, made.entity)?
+    arena.push(made)
+    let children: Vec<u64> = []
+    for child in items(expression, "children") { children.push(add_expression(child, mut arena, mut t)?) }
+    arena[at].children = children
+    at
+}
+
+priv fn root_expression(expression: std.json.Value, mut arena: Vec<ArenaNode>, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !expression.is_object() { fail internal("PowerBI compiler expression must be an object.") }
+    counted(add_expression(expression, mut arena, mut t)?)
+}
+
+priv fn entity_requests(model: std.json.Value, mut arena: Vec<ArenaNode>, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for entity in items(model, "entities") {
+        let name = text(entity, "name")
+        admit(mut t, name)?
+        let fields: Vec<std.json.Value> = []
+        for item in items(entity, "fields") {
+            let field_name = text(item, "name")
+            admit(mut t, field_name)?
+            let expression: std.json.Value = if is_null_field(item, "expression") { .Null } else { root_expression(field(item, "expression"), mut arena, mut t)? }
+            fields.push(object([("name", quoted(field_name)), ("expr", expression)]))
+        }
+        out.push(object([("name", quoted(name)), ("fields", listed(move fields))]))
+    }
+    listed(move out)
+}
+
+priv fn metric_requests(model: std.json.Value, mut arena: Vec<ArenaNode>, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for metric in items(model, "metrics") {
+        for key in ["name", "entity", "format_string"] { admit(mut t, text(metric, key))? }
+        if is_null_field(metric, "expression") { fail internal("PowerBI compiler metric expression is missing.") }
+        out.push(object([
+            ("name", quoted(text(metric, "name"))),
+            ("entity", quoted(text(metric, "entity"))),
+            ("format_string", quoted(text(metric, "format_string"))),
+            ("expr", root_expression(field(metric, "expression"), mut arena, mut t)?),
+        ]))
+    }
+    listed(move out)
+}
+
+priv fn model_request(model: std.json.Value, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if size_of(model, "filters") > 0 { fail dv.service_migration.invalid_migration_input("PowerBI compiler semantic filters are unsupported.") }
+    admit(mut t, text(model, "name"))?
+    admit(mut t, text(model, "schema_version"))?
+    let arena: Vec<ArenaNode> = []
+    let entities = entity_requests(model, mut arena, mut t)?
+    let metrics = metric_requests(model, mut arena, mut t)?
+    let parameters: Vec<str> = []
+    for parameter in items(model, "parameters") {
+        admit(mut t, text(parameter, "name"))?
+        parameters.push(text(parameter, "name"))
+    }
+    let lookups = record()
+    let direct = dv.service_migration.direct_lookups(model)
+    for name in direct.keys_cloned() { put(mut lookups, name, texts(direct.get_cloned(name) ?? [])) }
+    let reach = record()
+    let reached = dv.service_migration.model_filter_reach(model)
+    for name in reached.keys_cloned() {
+        admit(mut t, name)?
+        put(mut reach, name, texts(if reached.get_cloned(name) is .Some(found) { found.keys_cloned() } else { [] }))
+    }
+    let nodes: Vec<std.json.Value> = []
+    for node in arena { nodes.push(listed([quoted(node.kind), quoted(node.name), quoted(node.entity), listed([counted(at) for at in node.children])])) }
+    let request = object([
+        ("name", quoted(text(model, "name"))),
+        ("schema_version", quoted(text(model, "schema_version"))),
+        ("relationships", counted(size_of(model, "relationships"))),
+        ("lookups", finished(move lookups)),
+        ("filter_reach", finished(move reach)),
+        ("entities", entities),
+        ("metrics", metrics),
+        ("parameters", texts(parameters)),
+        ("nodes", listed(move nodes)),
+    ])
+    if dv.service_migration.related_lookups(model) is .Some(related) { with(request, "related_lookups", related.clone()) } else { request }
+}
+
+priv struct NodeParts {
+    attributes: std.json.Value
+    raw: std.json.Value
+}
+
+priv fn page_parts(node: FlatNode, mut t: TextTables) -> NodeParts fails { dv.service_core.ServiceError } {
+    let id = text(node.attributes, "page_id")
+    if id.is_empty() { id = node.name.clone() }
+    admit(mut t, id)?
+    let raw = node.raw.clone() ?? .Null
+    if node.raw.is_some() { admit_value(mut t, raw, 0)? }
+    NodeParts {
+        attributes: object([
+            ("page_id", quoted(id)), ("width", page_dimension(field(node.attributes, "width"), 1280.0)),
+            ("height", page_dimension(field(node.attributes, "height"), 720.0)),
+        ]),
+        raw,
+    }
+}
+
+priv fn visual_parts(node: FlatNode, mut t: TextTables) -> NodeParts fails { dv.service_core.ServiceError } {
+    let kind = text(node.attributes, "visual_type")
+    let id = if has(node.attributes, "visual_id") { dv.pycompat.scalar_text(field(node.attributes, "visual_id")) ?? node.name.clone() } else { node.name.clone() }
+    let projections = legacy_projections(node.raw.clone() ?? .Null)
+    admit(mut t, kind)?
+    admit(mut t, id)?
+    admit_value(mut t, projections, 0)?
+    let raw: std.json.Value = .Null
+    if node.raw is .Some(payload) {
+        let kept: Vec<str> = [key.clone() for key in names_of(payload) if key != "config"]
+        raw = pick(payload, kept)
+        admit_value(mut t, raw, 0)?
+    }
+    NodeParts { attributes: object([("visual_type", quoted(kind)), ("visual_id", quoted(id)), ("projections", projections)]), raw }
+}
+
+priv fn hierarchy_attributes(node: FlatNode, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(levels) = list_field(node.attributes, "levels") else { return empty_object() }
+    let .Some(columns) = list_field(node.attributes, "level_columns") else { return empty_object() }
+    if levels.len() != columns.len() { return empty_object() }
+    let pairs: Vec<std.json.Value> = []
+    for at in 0..levels.len() {
+        let .Some(level) = levels[at].as_str() else { continue }
+        let column = columns[at].as_str() ?? ""
+        admit(mut t, level)?
+        admit(mut t, column)?
+        pairs.push(listed([quoted(level), if column.is_empty() { .Null } else { quoted(column) }]))
+    }
+    object([("level_columns", listed(move pairs))])
+}
+
+priv fn node_parts(nodes: Vec<FlatNode>, at: u64, mut t: TextTables) -> NodeParts fails { dv.service_core.ServiceError } {
+    let node = nodes[at].clone()
+    if node.kind == "page" && node.tag == "page" { return page_parts(node, mut t)? }
+    if node.kind == "visual" && has_parent(nodes, at, .Some("page"), "page") { return visual_parts(node, mut t)? }
+    if node.kind == "filter" {
+        let raw = node.raw.clone() ?? .Null
+        if node.raw.is_some() { admit_value(mut t, raw, 0)? }
+        return NodeParts { attributes: empty_object(), raw }
+    }
+    let is_owned = has_parent(nodes, at, .None, "table")
+    if is_owned && node.tag == "hierarchy" { return NodeParts { attributes: hierarchy_attributes(node, mut t)?, raw: .Null } }
+    if is_owned && node.tag is "column" | "calculated_column" {
+        let format = column_format(node)
+        let sort = column_sort_by(node)
+        admit(mut t, format ?? "")?
+        admit(mut t, sort ?? "")?
+        return NodeParts { attributes: object([("format", optional_text(format)), ("sort_by", optional_text(sort))]), raw: .Null }
+    }
+    NodeParts { attributes: empty_object(), raw: .Null }
+}
+
+priv fn node_requests(nodes: Vec<FlatNode>, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for at in 0..nodes.len() {
+        let parts = node_parts(nodes, at, mut t)?
+        for shown in [nodes[at].tag.clone(), nodes[at].name.clone(), nodes[at].id.clone()] { admit(mut t, shown)? }
+        out.push(object([
+            ("k", quoted(nodes[at].kind)),
+            ("t", quoted(nodes[at].tag)),
+            ("n", quoted(nodes[at].name)),
+            ("i", quoted(nodes[at].id)),
+            ("a", parts.attributes.clone()),
+            ("r", parts.raw.clone()),
+            ("c", listed([counted(child) for child in nodes[at].children])),
+        ]))
+    }
+    listed(move out)
+}
+
+priv fn level_requests(levels: std.BTreeMap<str, VariationLevel>, mut t: TextTables) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for key in levels.keys_cloned() {
+        let level = levels.get_cloned(key) ?? continue
+        let entry = level.key.clone()
+        entry.push(level.entity.clone())
+        entry.push(level.name.clone())
+        for part in entry { admit(mut t, part)? }
+        out.push(texts(entry))
+    }
+    listed(move out)
+}
+
+priv fn table_value(entries: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let out = record()
+    entries.for_each { key, value => put(mut out, key, value.clone()) }
+    finished(move out)
+}
+
+priv fn compile_request(document: dv.service_migration.SourceAst, nodes: Vec<FlatNode>, resolved: ResolvedLevels, notes: Vec<str>) -> std.json.Value
+    fails { dv.service_core.ServiceError } {
+    let t = text_tables()
+    let path = ""
+    let hash = ""
+    if document.provenance is .Some(known) {
+        path = known.artifact_path.clone()
+        hash = known.artifact_hash.clone()
+    }
+    for shown in [COMPILER_DESTINATION, document.root.name.clone(), document.origin_kind.clone(), path.clone(), hash.clone(), dv.service_migration.SCHEMA_VERSION] { admit(mut t, shown)? }
+    let model = model_request(resolved.model, mut t)?
+    for note in notes { admit(mut t, note)? }
+    let encoded = node_requests(nodes, mut t)?
+    let levels = level_requests(resolved.levels, mut t)?
+    object([
+        ("protocol", quoted(dv.powerbi_compiler.PROTOCOL)),
+        ("destination", quoted(COMPILER_DESTINATION)),
+        ("origin", quoted(dv.service_migration.POWER_BI)),
+        ("doc_name", quoted(document.root.name)),
+        ("source", object([
+            ("origin", quoted(document.origin_kind)),
+            ("artifact_path", quoted(path)),
+            ("artifact_hash", quoted(hash)),
+            ("source_ast_schema_version", quoted(dv.service_migration.SCHEMA_VERSION)),
+        ])),
+        ("model", model),
+        ("semantic_notes", texts(notes)),
+        ("nodes", encoded),
+        ("variation_levels", levels),
+        ("fold", table_value(t.fold)),
+        ("lower", table_value(t.lower)),
+        ("escapes", table_value(t.escapes)),
+    ])
+}
+
+priv fn spliced_entry(entry: std.json.Value, nodes: Vec<FlatNode>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !entry.is_object() { fail internal("PowerBI compiler preserved-filter entry is malformed.") }
+    let out = record()
+    for key in names_of(entry) {
+        if !among(["page_id", "visual_id", "raw_node"], key) { fail internal("PowerBI compiler preserved-filter entry is malformed.") }
+        if key != "raw_node" { put(mut out, key, field(entry, key)) }
+    }
+    let at = field(entry, "raw_node").as_u64() ?? nodes.len()
+    if at >= nodes.len() { fail internal("PowerBI compiler preserved-filter index is invalid.") }
+    let .Some(raw) = nodes[at].raw.clone() else { fail internal("PowerBI compiler preserved-filter target is invalid.") }
+    if nodes[at].kind != "filter" { fail internal("PowerBI compiler preserved-filter target is invalid.") }
+    put(mut out, "raw", raw)
+    finished(move out)
+}
+
+priv fn spliced_body(body: std.json.Value, nodes: Vec<FlatNode>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let metadata = field(body, "metadata")
+    let out: Vec<std.json.Value> = []
+    for entry in required_list(metadata, "raw_filters_preserved", "PowerBI compiler preserved-filter section is malformed.")? { out.push(spliced_entry(entry, nodes)?) }
+    with(body, "metadata", with(metadata, "raw_filters_preserved", listed(move out)))
+}
+
+priv fn compiled_notes(answer: std.json.Value, notes: Vec<str>) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let out: Vec<str> = []
+    for entry in required_list(answer, "notes", "PowerBI compiler notes must be an array.")? {
+        out.push(entry.as_str() ?? fail internal("PowerBI compiler note must be a string."))
+    }
+    if out.len() < notes.len() { fail internal("PowerBI compiler notes disagree with the semantic notes.") }
+    for i in 0..notes.len() {
+        if out[i] != notes[i] { fail internal("PowerBI compiler notes disagree with the semantic notes.") }
+    }
+    out
+}
+
+priv fn required_object(answer: std.json.Value, key: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let found = field(answer, key)
+    if !found.is_object() { fail internal("PowerBI compiler response missing $key.") }
+    found
+}
+
+priv fn announced_visuals(presentation: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    each(presentation, "pages", { page =>
+        let id = text(page, "page_id")
+        each(page, "visuals", { visual =>
+            if (field(visual, "is_visible").as_bool() ?? true) || text(visual, "intent") == "slicer_filter" || (field(field(visual, "properties"), "shown_by_action").as_bool() ?? false) {
+                out.push(key_of([text(visual, "visual_id"), id.clone(), text(visual, "title")]))
+            }
+        })
+    })
+    out
+}
+
+priv fn unpacked_compilation(answer: std.json.Value, model: std.json.Value, notes: Vec<str>, nodes: Vec<FlatNode>) -> dv.service_migration.PowerBiCompilation
+    fails { dv.service_core.ServiceError } {
+    if !holds_exactly(answer, ["protocol", "status", "presentation", "interaction", "body", "notes", "destination"]) {
+        fail internal("PowerBI compiler response shape is invalid.")
+    }
+    let shown = compiled_notes(answer, notes)?
+    let envelope = object([
+        ("schema_version", quoted(PLAN_SCHEMA_VERSION)),
+        ("destination", quoted(COMPILER_DESTINATION)),
+        ("origin", quoted(dv.service_migration.POWER_BI)),
+        ("source_model", quoted(text(model, "name"))),
+        ("source_schema_version", quoted(text(model, "schema_version"))),
+    ])
+    if !dv.json.same(field(answer, "destination"), envelope) { fail internal("PowerBI compiler destination envelope disagrees.") }
+    let presentation = required_object(answer, "presentation")?
+    let interaction = required_object(answer, "interaction")?
+    let body = spliced_body(required_object(answer, "body")?, nodes)?
+    if !dv.json.same(field(field(body, "metadata"), "diagnostics"), field(answer, "notes")) { fail internal("PowerBI compiler diagnostics disagree with the notes.") }
+    let declared = [key_of([text(visual, "name"), text(visual, "page"), text(visual, "title")]) for visual in items(body, "visuals")]
+    if announced_visuals(presentation) != declared { fail internal("PowerBI compiler render plan disagrees with the presentation.") }
+    dv.service_migration.PowerBiCompilation { semantic_model: model.clone(), presentation_ir: presentation, interaction_ir: interaction, render_plan: body, notes: shown }
+}
+
+priv fn omitted_column_notes(document: dv.service_migration.SourceAst) -> Vec<str> {
+    [
+        "column ${text(column, "table")}.${text(column, "name")}: ${text(column, "data_type")} data is not supported; column omitted, dependent queries are unavailable"
+        for column in items(document.metadata, "omitted_columns")
+    ]
+}
+
+pub layer PowerBiRenderPlanCompiler.Live: dv.service_migration.PowerBiRenderPlanCompiler needs { std.Log } {
+    fn compile_native(document: dv.service_migration.SourceAst, compiled: dv.service_migration.CompiledModel) -> dv.service_migration.PowerBiCompilation
+        fails { dv.service_core.ServiceError } {
+        if document.origin_kind != dv.service_migration.POWER_BI {
+            fail dv.service_migration.invalid_migration_input("PowerBiRenderPlanCompiler expects a power_bi SourceAST.")
+        }
+        let sources = flat_nodes(document.root)
+        if sources.len() > MAX_COMPILER_NODES { fail internal("PowerBI compiler node budget exceeded.") }
+        let resolved = resolve_variation_levels(sources, compiled.model)?
+        let shared = resolve_shares(sources, resolved.model)
+        let nodes = shared.nodes.clone()
+        resolved.model = shared.model.clone()
+        let notes = omitted_column_notes(document)
+        for note in compiled.notes { notes.push(note.clone()) }
+        let request = compile_request(document, nodes, resolved, notes)?
+        let output = dv.powerbi_compiler.run(std.bytes.of_str(request.encode()))
+        unpacked_compilation(accepted(dv.powerbi_compiler.PROTOCOL, output.view_of())?, resolved.model, notes, nodes)?
+    }
+}

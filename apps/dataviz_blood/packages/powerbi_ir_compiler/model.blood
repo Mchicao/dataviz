@@ -1,0 +1,165 @@
+namespace dv.powerbi_ir_compiler
+
+priv struct FieldOut {
+    name: str
+    data_type: str
+    is_key: bool
+    hidden: bool
+    source_column: std.json.Value
+    expression: Option<Expr>
+}
+
+priv struct MetricOut {
+    name: str
+    expression: Expr
+    entity: str
+    data_type: str
+    format_string: std.json.Value
+    description: std.json.Value
+    hidden: bool
+}
+
+priv struct EntityOut {
+    name: str
+    fields: Vec<FieldOut>
+    grain_fields: Vec<str>
+    description: std.json.Value
+}
+
+priv struct RelationshipOut {
+    name: str
+    from_entity: str
+    from_fields: Vec<str>
+    to_entity: str
+    to_fields: Vec<str>
+    cardinality: str
+    cross_filter: str
+    active: bool
+    date_part: bool
+}
+
+priv struct ParameterOut {
+    name: str
+    data_type: str
+    is_set: bool
+    default_value: std.json.Value
+    allowed_values: std.json.Value
+    description: str
+}
+
+priv struct Model {
+    entities: Vec<EntityOut>
+    relationships: Vec<RelationshipOut>
+    metrics: Vec<MetricOut>
+    parameters: Vec<ParameterOut>
+}
+
+priv fn empty_list() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+
+priv fn text_list(texts: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for text in texts { items.push(text_value(text)) }
+    .List { items }
+}
+
+priv fn field_json(field: FieldOut) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_value(field.name))
+    out.push("data_type", text_value(field.data_type))
+    out.push("is_key", .Bool { value: field.is_key })
+    out.push("nullable", .Bool { value: true })
+    out.push("hidden", .Bool { value: field.hidden })
+    out.push("description", text_value(""))
+    out.push("source_column", field.source_column)
+    out.push("expression", match field.expression {
+        .Some(expr) => expr_to_json(expr),
+        .None => std.json.Value.Null,
+    })
+    out.finish()
+}
+
+priv fn grain_json(fields: Vec<str>) -> std.json.Value {
+    if fields.is_empty() { return .Null }
+    let out = std.json.object()
+    out.push("fields", text_list(fields))
+    out.push("description", text_value(""))
+    out.finish()
+}
+
+priv fn entity_json(entity: EntityOut) -> std.json.Value {
+    let fields = std.buf.new<std.json.Value>()
+    for field in entity.fields { fields.push(field_json(field)) }
+    let out = std.json.object()
+    out.push("name", text_value(entity.name))
+    out.push("fields", .List { items: fields })
+    out.push("grain", grain_json(entity.grain_fields))
+    out.push("description", entity.description)
+    out.push("hidden", .Bool { value: false })
+    out.finish()
+}
+
+priv fn relationship_json(r: RelationshipOut) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_value(r.name))
+    out.push("from_entity", text_value(r.from_entity))
+    out.push("from_fields", text_list(r.from_fields))
+    out.push("to_entity", text_value(r.to_entity))
+    out.push("to_fields", text_list(r.to_fields))
+    out.push("cardinality", text_value(r.cardinality))
+    out.push("cross_filter", text_value(r.cross_filter))
+    out.push("active", .Bool { value: r.active })
+    out.push("description", text_value(""))
+    if r.date_part { out.push("join_key_mode", text_value("date_part")) }
+    out.finish()
+}
+
+priv fn metric_json(metric: MetricOut) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_value(metric.name))
+    out.push("expression", expr_to_json(metric.expression))
+    out.push("entity", text_value(metric.entity))
+    out.push("data_type", text_value(metric.data_type))
+    out.push("format_string", metric.format_string)
+    out.push("description", metric.description)
+    out.push("hidden", .Bool { value: metric.hidden })
+    out.finish()
+}
+
+priv fn parameter_json(p: ParameterOut) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", text_value(p.name))
+    out.push("data_type", text_value(p.data_type))
+    out.push("is_set", .Bool { value: p.is_set })
+    out.push("default_value", p.default_value)
+    out.push("allowed_values", p.allowed_values)
+    out.push("expression", .Null)
+    out.push("description", text_value(p.description))
+    out.finish()
+}
+
+priv fn model_json(request: Request, model: Model, notes: Vec<str>) -> std.json.Value {
+    let entities = std.buf.new<std.json.Value>()
+    for entity in model.entities { entities.push(entity_json(entity)) }
+    let relationships = std.buf.new<std.json.Value>()
+    for relationship in model.relationships { relationships.push(relationship_json(relationship)) }
+    let metrics = std.buf.new<std.json.Value>()
+    for metric in model.metrics { metrics.push(metric_json(metric)) }
+    let parameters = std.buf.new<std.json.Value>()
+    for parameter in model.parameters { parameters.push(parameter_json(parameter)) }
+    let description = "Compiled from Power BI Source AST (best-effort)."
+    if !notes.is_empty() {
+        description.push(" Approximations:\n - ")
+        description.push(std.text.join(notes, "\n - "))
+    }
+    let out = std.json.object()
+    out.push("schema_version", text_value(request.model_schema_version))
+    out.push("name", text_value(if request.root_name.is_empty() { "powerbi_model" } else { request.root_name.clone() }))
+    out.push("entities", .List { items: entities })
+    out.push("relationships", .List { items: relationships })
+    out.push("metrics", .List { items: metrics })
+    out.push("parameters", .List { items: parameters })
+    out.push("filters", empty_list())
+    out.push("rls_intents", empty_list())
+    out.push("description", text_value(description))
+    out.finish()
+}

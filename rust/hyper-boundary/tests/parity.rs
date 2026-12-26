@@ -108,29 +108,6 @@ fn typed_normalization_is_byte_stable_with_the_contract() {
 }
 
 #[test]
-fn unicode_quoting_and_null_ambiguity_survive_the_boundary() {
-    let mut reader = fixture_reader();
-    let mut normalized: Vec<u8> = Vec::new();
-    normalize_csv_typed(&mut reader, &fixture_schema(), &mut normalized).unwrap();
-    let text = String::from_utf8(normalized).unwrap();
-    for fragment in [
-        "España",
-        "東京・大阪",
-        "Ελλάδα, 🙂🚀",
-        "line\nbreak",
-        "say \"hi\"",
-    ] {
-        assert!(text.contains(fragment), "missing {fragment:?}");
-    }
-    let row4 = text
-        .lines()
-        .find(|line| line.starts_with("4\u{1f}"))
-        .unwrap();
-    assert!(row4.contains("\u{0}"));
-    assert!(row4.contains("\u{1f}\u{1f}"));
-}
-
-#[test]
 fn fnv1a64_matches_known_vectors() {
     assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);

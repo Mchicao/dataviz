@@ -1,0 +1,217 @@
+namespace dv.pbir_importer
+
+priv struct ColumnInfo {
+    table: str
+    name: str
+    calculated: bool
+    summary: str
+    hint: str
+    variations: Vec<std.json.Value>
+}
+
+priv struct TableInfo {
+    columns: Vec<ColumnInfo>
+    annotations: Vec<(str, str)>
+    partitions: Vec<(str, str)>
+}
+
+priv struct HierarchyLevel {
+    table: str
+    hierarchy: str
+    level: str
+    column: Option<str>
+}
+
+priv struct Tree {
+    ids: std.BTreeSet<str>
+    tables: std.BTreeMap<str, Vec<TableInfo>>
+    columns: Vec<ColumnInfo>
+    named: std.BTreeMap<str, Vec<ColumnInfo>>
+    measures: std.BTreeMap<str, Vec<str>>
+    parameters: std.BTreeSet<str>
+    relationships: std.BTreeMap<str, Vec<(std.json.Value, std.json.Value)>>
+    levels: std.BTreeMap<str, HierarchyLevel>
+}
+
+priv struct Declared {
+    tree: Tree
+    tokens: FieldTokens
+    shadows: std.BTreeSet<str>
+    dates: std.BTreeMap<str, Option<(str, str)>>
+}
+
+priv fn path_key(parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts { out.push("${part.len()}:$part") }
+    out
+}
+
+priv fn add_level(mut t: Tree, table: str, hierarchy: str, level: str, column: str) {
+    let key = path_key([table.clone(), hierarchy.clone(), level.clone()])
+    let known = t.levels.contains(key)
+    let target: Option<str> = if known || column.is_empty() { .None } else { .Some(column.clone()) }
+    t.levels.insert(key, HierarchyLevel { table: table.clone(), hierarchy: hierarchy.clone(), level: level.clone(), column: target })
+}
+
+priv fn add_column(mut t: Tree, table: str, v: std.json.Value) -> ColumnInfo {
+    let attrs = get(v, "attributes")
+    let found = ColumnInfo {
+        table: table.clone(), name: s(v, "name"), calculated: s(v, "origin_tag") == "calculated_column",
+        summary: dv.pycompat.lower(s(attrs, "summarize_by")), hint: s(attrs, "data_type_hint"), variations: array(attrs, "variations"),
+    }
+    t.columns.push(found.clone())
+    let same_name = t.named.get_cloned(found.name) ?? []
+    same_name.push(found.clone())
+    t.named.insert(found.name.clone(), same_name)
+    found
+}
+
+priv fn add_table(mut t: Tree, v: std.json.Value) {
+    let name = s(v, "name")
+    let table = TableInfo { columns: [], annotations: [], partitions: [] }
+    if v.get_view("children") is .Some(.List { items }) {
+        for c in items.view_of() {
+            let attrs = get(c, "attributes")
+            match s(c, "origin_tag") {
+                "column" | "calculated_column" => table.columns.push(add_column(mut t, name, c)),
+                "measure" => {
+                    let owners = t.measures.get_cloned(s(c, "name")) ?? []
+                    owners.push(name.clone())
+                    t.measures.insert(s(c, "name"), owners)
+                }
+                "annotation" => table.annotations.push((s(c, "name"), s(attrs, "value"))),
+                "partition" => table.partitions.push((s(attrs, "source_kind"), s(attrs, "source_expression"))),
+                "hierarchy" => {
+                    let levels = array(attrs, "levels")
+                    let columns = array(attrs, "level_columns")
+                    for i in 0..levels.len() { add_level(mut t, name, s(c, "name"), levels[i].as_str() ?? "", columns[i].as_str() ?? "") }
+                }
+                _ => {}
+            }
+        }
+    }
+    let found = t.tables.get_cloned(name) ?? []
+    found.push(table)
+    t.tables.insert(name, found)
+}
+
+priv fn collect_node(mut t: Tree, v: std.json.Value) fails { Error } {
+    let id = s(v, "node_id")
+    if t.ids.contains(id) { fail .Refused("Duplicate node_id rejected by the SourceAST contract") }
+    t.ids.insert(id)
+    match s(v, "origin_tag") {
+        "table" => add_table(mut t, v),
+        "expression" => t.parameters.insert(s(v, "name")),
+        "relationship" => {
+            let links = t.relationships.get_cloned(s(v, "name")) ?? []
+            links.push((get(v, "attributes"), get(get(v, "raw_payload"), "properties")))
+            t.relationships.insert(s(v, "name"), links)
+        }
+        _ => {}
+    }
+    if v.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { collect_node(mut t, items.get(items.len() - 1 - i))? }
+    }
+}
+
+priv fn owned(d: Declared, entity: str, name: str) -> Vec<ColumnInfo> {
+    let out: Vec<ColumnInfo> = []
+    for c in d.tree.named.get_cloned(name) ?? [] { if c.table == entity { out.push(c.clone()) } }
+    out
+}
+
+priv fn is_grouping(d: Declared, entity: str, name: str) -> bool {
+    if owned(d, entity, name).len() != 1 || d.tree.measures.contains(name) || d.tree.parameters.contains(name) { return false }
+    (try resolve_token(d.tokens, entity, name, d.shadows, false)) is .Ok(_)
+}
+
+priv fn check_group(d: Declared, expression: std.json.Value) fails { Error } {
+    let group = group_ref(expression)?
+    let columns = owned(d, group.entity, group.target)
+    let valid = is_grouping(d, group.entity, group.target) && columns[0].calculated && is_plain_summary(columns[0].summary)
+    for name in group.dependencies { if !is_grouping(d, group.entity, name) { valid = false } }
+    if !valid { fail .Refused("Unsupported PBIR projection: GroupRef target or grouped column is not a declared grouping identity") }
+}
+
+priv fn check_aggregation(d: Declared, expression: std.json.Value) fails { Error } {
+    let found = aggregation(expression)?
+    let columns = owned(d, found.entity, found.name)
+    let numeric = !columns.is_empty() && (columns[0].hint == "integer" || columns[0].hint == "decimal")
+    if columns.len() != 1 || ((found.operation == "sum" || found.operation == "avg") && !numeric) {
+        fail .Refused("Unsupported PBIR projection: aggregation target is not a declared column of a compatible type")
+    }
+    let _ = resolve_token(d.tokens, found.entity, found.name, d.shadows, true)?
+}
+
+priv fn check_level(d: Declared, expression: std.json.Value) fails { Error } {
+    let key = hierarchy_level(expression)?
+    let entity = key[0].clone()
+    let name = ""
+    if key.len() == 5 {
+        if d.dates.get_cloned(path_key(key)) is .Some(.Some(target)) {
+            entity = target.0.clone()
+            name = target.1.clone()
+        }
+    } else if d.tree.levels.get_cloned(path_key(key)) is .Some(level) {
+        name = level.column ?? ""
+    }
+    if owned(d, entity, name).len() != 1 { fail .Refused("Unsupported PBIR projection: HierarchyLevel has no declared physical column") }
+    let _ = resolve_token(d.tokens, entity, name, d.shadows, true)?
+}
+
+priv fn check_measure(d: Declared, entity: str, name: str) fails { Error } {
+    let owners = d.tree.measures.get_cloned(name) ?? []
+    let valid = owners.len() == 1 && owners[0] == entity
+    for c in d.tree.named.get_cloned(name) ?? [] { if !is_plain_summary(c.summary) { valid = false } }
+    if !valid { fail .Refused("Unsupported PBIR projection: missing or ambiguous measure") }
+}
+
+priv fn check_projection(d: Declared, projection: std.json.Value) fails { Error } {
+    let .Some(field) = only_member(get(projection, "field")) else { fail .Refused("Unsupported PBIR projection field") }
+    let entity = s(get(get(field.1, "Expression"), "SourceRef"), "Entity")
+    let name = s(field.1, "Property")
+    match field.0 {
+        "GroupRef" => check_group(d, field.1)?,
+        "Aggregation" => check_aggregation(d, field.1)?,
+        "HierarchyLevel" => check_level(d, field.1)?,
+        "Column" => {
+            let columns = owned(d, entity, name)
+            if columns.len() != 1 || !is_plain_summary(columns[0].summary) { fail .Refused("Unsupported PBIR projection: ambiguous or implicit measure column") }
+            let _ = resolve_token(d.tokens, entity, name, d.shadows, false)?
+        }
+        "Measure" => check_measure(d, entity, name)?,
+        _ => fail .Refused("Unsupported PBIR projection expression"),
+    }
+}
+
+priv fn check_visuals(d: Declared, v: std.json.Value) fails { Error } {
+    if s(v, "kind") == "visual" {
+        if get(get(get(get(v, "raw_payload"), "visual"), "query"), "queryState") is .Object { values, .. } {
+            for bucket in values.view_of() {
+                for projection in array(bucket, "projections") { check_projection(d, projection)? }
+            }
+        }
+    }
+    if v.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { check_visuals(d, items.get(items.len() - 1 - i))? }
+    }
+}
+
+priv fn validate_tree(root: std.json.Value) fails { Error } {
+    let t = Tree {
+        ids: std.BTreeSet.new<str>(), tables: std.BTreeMap.new<str, Vec<TableInfo>>(), columns: [],
+        named: std.BTreeMap.new<str, Vec<ColumnInfo>>(), measures: std.BTreeMap.new<str, Vec<str>>(),
+        parameters: std.BTreeSet.new<str>(), relationships: std.BTreeMap.new<str, Vec<(std.json.Value, std.json.Value)>>(),
+        levels: std.BTreeMap.new<str, HierarchyLevel>(),
+    }
+    collect_node(mut t, root)?
+    let identities: Vec<(str, str)> = []
+    let shadows = t.parameters.clone()
+    for name in t.measures.keys_cloned() { shadows.insert(name.clone()) }
+    for c in t.columns {
+        identities.push((c.table.clone(), c.name.clone()))
+        if !is_plain_summary(c.summary) { shadows.insert(c.name.clone()) }
+    }
+    let dates = auto_date_levels(t)
+    check_visuals(Declared { tree: t, tokens: field_tokens(identities), shadows, dates }, root)?
+}

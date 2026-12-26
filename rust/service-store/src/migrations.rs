@@ -1,0 +1,358 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use dataviz_service_core::{ServiceError, ServiceResult};
+use serde_json::Value;
+use tokio_postgres::Client;
+
+use crate::canonical::sha256_hex;
+use crate::store::PostgresStore;
+
+const MIGRATION_LOCK_NAME: &str = "dataviz_schema_migrations";
+const SOURCE_COMPATIBILITY: &str = include_str!("../migrations/source_compatibility.json");
+const HASH_COLUMN_SQL: &str = "SELECT EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                           WHERE table_schema='public'
+                             AND table_name='schema_migrations'
+                             AND column_name='sha256'
+                       )";
+
+macro_rules! migration {
+    ($version:literal, $file:literal) => {
+        ($version, include_str!(concat!("../migrations/", $file)))
+    };
+}
+
+const MIGRATIONS: [(i64, &str); 31] = [
+    migration!(1, "0001_platform.sql"),
+    migration!(2, "0002_query_datasets.sql"),
+    migration!(3, "0003_credential_scan.sql"),
+    migration!(4, "0004_query_semantic_model.sql"),
+    migration!(6, "0006_publication_governance.sql"),
+    migration!(7, "0007_publication_three_ir.sql"),
+    migration!(8, "0008_agent_governance.sql"),
+    migration!(9, "0009_knowledge_postgres.sql"),
+    migration!(10, "0010_authoring_drafts.sql"),
+    migration!(11, "0011_version_authority_fences.sql"),
+    migration!(12, "0012_runtime_authority_hardening.sql"),
+    migration!(13, "0013_admin_version_delete_boundary.sql"),
+    migration!(14, "0014_enterprise_documents.sql"),
+    migration!(15, "0015_enterprise_refresh.sql"),
+    migration!(16, "0016_enterprise_connector_credentials.sql"),
+    migration!(17, "0017_enterprise_connector_credentials_project.sql"),
+    migration!(18, "0018_dataset_snapshots.sql"),
+    migration!(19, "0019_nullable_legacy_datasets.sql"),
+    migration!(20, "0020_job_input_retention.sql"),
+    migration!(21, "0021_workspace_catalog.sql"),
+    migration!(22, "0022_tabular_refresh.sql"),
+    migration!(23, "0023_job_notifications.sql"),
+    migration!(24, "0024_version_bookmarks.sql"),
+    migration!(25, "0025_enterprise_document_chunks.sql"),
+    migration!(26, "0026_enterprise_source_bindings.sql"),
+    migration!(27, "0027_data_preparation.sql"),
+    migration!(28, "0028_data_role_members.sql"),
+    migration!(29, "0029_external_sources.sql"),
+    migration!(30, "0030_proposal_document_names.sql"),
+    migration!(31, "0031_fair_usage.sql"),
+    migration!(32, "0032_upload_links.sql"),
+];
+
+fn normalized(source: &str) -> String {
+    source.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MigrationManifestEntry {
+    pub sha256: String,
+    pub legacy_sha256: Vec<String>,
+}
+
+static MIGRATION_MANIFEST: LazyLock<BTreeMap<i64, String>> = LazyLock::new(|| {
+    MIGRATIONS
+        .iter()
+        .map(|(version, source)| (*version, sha256_hex(normalized(source).as_bytes())))
+        .collect()
+});
+
+pub fn migration_manifest_entries() -> ServiceResult<BTreeMap<i64, MigrationManifestEntry>> {
+    let manifest = LazyLock::force(&MIGRATION_MANIFEST);
+    let compatibility = source_compatibility()?;
+    let mut entries = BTreeMap::new();
+    for (&version, sha256) in manifest {
+        let mut legacy = Vec::new();
+        if let Some(compatible) = compatibility.get(version.to_string())
+            && compatible.get("source_sha256").and_then(Value::as_str) == Some(sha256.as_str())
+            && let Some(items) = compatible.get("legacy_sha256").and_then(Value::as_array)
+        {
+            for item in items {
+                if let Some(digest) = item.as_str() {
+                    legacy.push(digest.to_owned());
+                }
+            }
+        }
+        entries.insert(
+            version,
+            MigrationManifestEntry {
+                sha256: sha256.clone(),
+                legacy_sha256: legacy,
+            },
+        );
+    }
+    Ok(entries)
+}
+
+fn source_compatibility() -> ServiceResult<Value> {
+    serde_json::from_str(SOURCE_COMPATIBILITY).map_err(ServiceError::internal)
+}
+
+fn migration_digest_matches(
+    compatibility: &Value,
+    version: i64,
+    digest: Option<&str>,
+    expected: &str,
+) -> bool {
+    if digest == Some(expected) {
+        return true;
+    }
+    let Some(compatible) = compatibility.get(version.to_string()) else {
+        return false;
+    };
+    compatible["source_sha256"].as_str() == Some(expected)
+        && digest.is_some()
+        && compatible["legacy_sha256"]
+            .as_array()
+            .is_some_and(|legacy| legacy.iter().any(|known| known.as_str() == digest))
+}
+
+async fn schema_exists(client: &Client) -> ServiceResult<bool> {
+    let row = client
+        .query_one(
+            "SELECT to_regclass('public.schema_migrations') IS NOT NULL",
+            &[],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+async fn has_hash_column(client: &Client) -> ServiceResult<bool> {
+    Ok(client.query_one(HASH_COLUMN_SQL, &[]).await?.try_get(0)?)
+}
+
+async fn recorded_digests(client: &Client) -> ServiceResult<BTreeMap<i64, Option<String>>> {
+    let rows = client
+        .query(
+            "SELECT version::bigint, sha256 FROM schema_migrations ORDER BY version",
+            &[],
+        )
+        .await?;
+    let mut digests = BTreeMap::new();
+    for row in rows {
+        digests.insert(row.try_get(0)?, row.try_get(1)?);
+    }
+    Ok(digests)
+}
+
+async fn applied_versions(client: &Client) -> ServiceResult<BTreeSet<i64>> {
+    let rows = client
+        .query("SELECT version::bigint FROM schema_migrations", &[])
+        .await?;
+    let mut versions = BTreeSet::new();
+    for row in rows {
+        versions.insert(row.try_get(0)?);
+    }
+    Ok(versions)
+}
+
+fn drift(version: i64) -> ServiceError {
+    ServiceError::internal(format!("migration {version:04} checksum drift detected"))
+}
+
+async fn verify_applied(
+    client: &Client,
+    expected: &BTreeMap<i64, String>,
+    compatibility: &Value,
+) -> ServiceResult<()> {
+    for (version, digest) in recorded_digests(client).await? {
+        let Some(known) = expected.get(&version) else {
+            return Err(ServiceError::internal(format!(
+                "database contains unknown migration {version:04}"
+            )));
+        };
+        if digest.is_some()
+            && !migration_digest_matches(compatibility, version, digest.as_deref(), known)
+        {
+            return Err(drift(version));
+        }
+    }
+    Ok(())
+}
+
+async fn run_migrations(client: &Client) -> ServiceResult<()> {
+    let expected = LazyLock::force(&MIGRATION_MANIFEST);
+    let compatibility = source_compatibility()?;
+    let mut applied = BTreeSet::new();
+    if schema_exists(client).await? {
+        applied = applied_versions(client).await?;
+        if has_hash_column(client).await? {
+            verify_applied(client, expected, &compatibility).await?;
+        }
+    }
+    for (version, source) in MIGRATIONS {
+        if applied.contains(&version) {
+            continue;
+        }
+        client.batch_execute(&normalized(source)).await?;
+        let recorded = client
+            .query_opt(
+                "SELECT 1 FROM schema_migrations WHERE version::bigint=$1",
+                &[&version],
+            )
+            .await?;
+        if recorded.is_none() {
+            return Err(ServiceError::internal(format!(
+                "migration {version:04} did not record completion"
+            )));
+        }
+    }
+    if !has_hash_column(client).await? {
+        return Err(ServiceError::internal(
+            "schema_migrations.sha256 is required after migration 0012",
+        ));
+    }
+    for (version, digest) in expected {
+        client
+            .execute(
+                "UPDATE schema_migrations SET sha256=$1 WHERE version::bigint=$2 AND sha256 IS NULL",
+                &[digest, version],
+            )
+            .await?;
+    }
+    let recorded = recorded_digests(client).await?;
+    for (version, digest) in expected {
+        let Some(actual) = recorded.get(version) else {
+            return Err(ServiceError::internal(format!(
+                "migration {version:04} is missing after migration run"
+            )));
+        };
+        if !migration_digest_matches(&compatibility, *version, actual.as_deref(), digest) {
+            return Err(drift(*version));
+        }
+    }
+    if !recorded.keys().eq(expected.keys()) {
+        return Err(ServiceError::internal(
+            "database migration set does not match the application manifest",
+        ));
+    }
+    Ok(())
+}
+
+async fn schema_is_current(client: &Client) -> ServiceResult<bool> {
+    if !schema_exists(client).await? || !has_hash_column(client).await? {
+        return Ok(false);
+    }
+    let expected = LazyLock::force(&MIGRATION_MANIFEST);
+    let compatibility = source_compatibility()?;
+    let actual = recorded_digests(client).await?;
+    Ok(actual.keys().eq(expected.keys())
+        && actual
+            .iter()
+            .zip(expected.values())
+            .all(|((version, recorded), digest)| {
+                migration_digest_matches(&compatibility, *version, recorded.as_deref(), digest)
+            }))
+}
+
+impl PostgresStore {
+    pub async fn ready(&self) -> ServiceResult<bool> {
+        let connection = self.database.connection().await?;
+        Ok(schema_is_current(&connection).await.unwrap_or(false))
+    }
+
+    pub async fn migrate(&self) -> ServiceResult<()> {
+        let connection = self.database.dedicated().await?;
+        connection
+            .execute(
+                "SELECT pg_advisory_lock(hashtext($1::text))",
+                &[&MIGRATION_LOCK_NAME],
+            )
+            .await?;
+        let outcome = run_migrations(&connection).await;
+        let unlocked = connection
+            .execute(
+                "SELECT pg_advisory_unlock(hashtext($1::text))",
+                &[&MIGRATION_LOCK_NAME],
+            )
+            .await;
+        if unlocked.is_err() {
+            tracing::warn!("migration_unlock_failed");
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_digests_ignore_checkout_line_endings() {
+        assert_eq!(normalized("a\r\nb\rc\n"), "a\nb\nc\n");
+        let manifest = LazyLock::force(&MIGRATION_MANIFEST);
+        assert_eq!(manifest.len(), 31);
+        let compatibility = source_compatibility().unwrap();
+        for version in [1i64, 2, 3, 4, 6, 7, 12, 18, 22] {
+            assert_eq!(
+                compatibility[version.to_string()]["source_sha256"].as_str(),
+                manifest.get(&version).map(String::as_str),
+                "migration {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_digests_match_sources_and_reject_tampering() {
+        let compatibility = source_compatibility().unwrap();
+        let tampered = "0".repeat(64);
+        for (version, source) in MIGRATIONS {
+            let expected = &MIGRATION_MANIFEST[&version];
+            assert_eq!(expected, &sha256_hex(normalized(source).as_bytes()));
+            assert!(!migration_digest_matches(
+                &compatibility,
+                version,
+                Some(&tampered),
+                expected
+            ));
+        }
+    }
+
+    #[test]
+    fn only_reviewed_legacy_digests_are_accepted() {
+        let compatibility = source_compatibility().unwrap();
+        let expected = MIGRATION_MANIFEST[&1].clone();
+        let legacy = "acef3cd5c876b4b06ce64b6cdb8a2bfb100962119bb48138fd76f420a7c7a277";
+        assert!(migration_digest_matches(
+            &compatibility,
+            1,
+            Some(legacy),
+            &expected
+        ));
+        assert!(!migration_digest_matches(
+            &compatibility,
+            2,
+            Some(legacy),
+            &expected
+        ));
+        assert!(!migration_digest_matches(
+            &compatibility,
+            1,
+            None,
+            &expected
+        ));
+        assert!(!migration_digest_matches(
+            &compatibility,
+            27,
+            Some(legacy),
+            &expected
+        ));
+    }
+}

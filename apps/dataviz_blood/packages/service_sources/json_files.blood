@@ -1,0 +1,118 @@
+namespace dv.service_sources
+
+priv const READ_FAILED: str = "JSON file cannot be read."
+priv const OPEN_FAILED: str = "JSON file cannot be opened."
+
+pub struct JsonPayloadInfo {
+    pub columns: Vec<str>
+    pub row_count: u64
+}
+
+pub struct LocalJsonConnector {
+    base_dir: str
+    relative_path: str
+    resolved: str
+    max_file_bytes: u64
+    limits: JsonLimits
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    found is .Some(stat) && stat.kind == .Symlink
+}
+
+priv fn sandbox_base(base_dir: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let base: Option<str> = try std.sys.Fs.resolve(base_dir)
+    let .Some(found) = base else { fail refused("JSON sandbox base directory is invalid.") }
+    let present: Option<bool> = try std.sys.Fs.exists(found)
+    if present != .Some(true) { fail refused("JSON sandbox base directory is invalid.") }
+    found
+}
+
+priv fn resolve_within_sandbox(base_dir: str, relative_path: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if relative_path.is_empty() || relative_path.contains("\u{0}") { fail refused("JSON path must be non-empty.") }
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, relative_path) || std.path.is_sep_in(flavor, relative_path.byte(0)) {
+        fail refused("Absolute paths are forbidden in JSON connector.")
+    }
+    for part in std.text.split(relative_path, "/") {
+        if part == ".." { fail refused("Path traversal is forbidden in JSON connector.") }
+    }
+    let base = sandbox_base(base_dir)?
+    let candidate = std.path.join_in(flavor, base, relative_path)
+    if is_link(candidate) { fail refused("JSON symlink path is forbidden.") }
+    let present: Option<bool> = try std.sys.Fs.exists(candidate)
+    let found: Option<str> = try std.sys.Fs.resolve(candidate)
+    let .Some(resolved) = found else { fail refused("JSON file does not exist.") }
+    if present != .Some(true) { fail refused("JSON file does not exist.") }
+    if resolved != base && !std.path.is_under_in(flavor, resolved, base) { fail refused("JSON path escapes the configured sandbox.") }
+    resolved
+}
+
+priv fn file_too_large() -> dv.service_core.ServiceError { budget_error("JSON file size exceeds the configured maximum.") }
+
+pub fn LocalJsonConnector.new(base_dir: str, relative_path: str, max_file_bytes: u64, batch_size: u64) -> LocalJsonConnector needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let limits = JsonLimits.standard()
+    limits.max_bytes = std.num.min(max_file_bytes, DEFAULT_MAX_FILE_BYTES)
+    limits.batch_size = batch_size
+    LocalJsonConnector.with_limits(base_dir, relative_path, max_file_bytes, batch_size, limits)?
+}
+
+pub fn LocalJsonConnector.with_limits(
+    base_dir: str, relative_path: str, max_file_bytes: u64, batch_size: u64, limits: JsonLimits,
+) -> LocalJsonConnector needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if max_file_bytes == 0 { fail refused("max_file_bytes must be a positive int.") }
+    if batch_size == 0 { fail refused("batch_size must be a positive int.") }
+    limits.validate()?
+    let resolved = resolve_within_sandbox(base_dir, relative_path)?
+    let found = std.path.extension_view_in(std.path.host_flavor(), resolved)
+    let extension = if found is .Some(view) { ascii_lower(view) } else { "" }
+    if extension != "json" { fail refused("unsupported JSON extension '.$extension'; expected .json") }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(resolved)
+    let .Some(meta) = stat else { fail refused("JSON file does not exist.") }
+    if meta.kind != .File { fail refused("JSON file is not a regular file.") }
+    if meta.len > std.num.min(max_file_bytes, limits.max_bytes) { fail file_too_large() }
+    LocalJsonConnector { base_dir: base_dir.clone(), relative_path: relative_path.clone(), resolved, max_file_bytes, limits }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code >= 'A' && code <= 'Z' { out.push(std.text.from_utf8_lossy([(code + 32).to_u8()])) } else { out.push_char(c) }
+    }
+    out
+}
+
+priv fn read_open(fd: std.os.Fd, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let stat = std.sys.Fs.stat_fd(fd) catch { _ => fail refused(OPEN_FAILED) }
+    if stat.kind != .File { fail refused("JSON file is not a regular file.") }
+    if stat.len > limit { fail file_too_large() }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Fs.read_at(fd, out.len(), std.num.min<u64>(65536, limit + 1 - out.len()), mut out) catch { _ => fail refused(READ_FAILED) }
+        if got == 0 { return out }
+        if out.len() > limit { fail file_too_large() }
+    }
+}
+
+priv fn connector_bytes(connector: LocalJsonConnector) -> std.bytes.Bytes needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    if resolve_within_sandbox(connector.base_dir, connector.relative_path)? != connector.resolved {
+        fail refused("JSON file path changed after initialization.")
+    }
+    let raw = std.path.join_in(std.path.host_flavor(), sandbox_base(connector.base_dir)?, connector.relative_path)
+    if is_link(raw) || is_link(connector.resolved) { fail refused("JSON symlink path is forbidden.") }
+    let fd = std.sys.Fs.open(connector.resolved, .ReadNonBlockNoFollow) catch { _ => fail refused(OPEN_FAILED) }
+    let outcome = try read_open(fd, std.num.min(connector.max_file_bytes, connector.limits.max_bytes))
+    std.sys.Fs.close_quiet(fd)
+    outcome?
+}
+
+pub fn LocalJsonConnector.payload_info(connector: LocalJsonConnector) -> JsonPayloadInfo needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let table = parse_json_table(connector_bytes(connector)?.view_of(), false, connector.limits)?
+    JsonPayloadInfo { columns: [column.name.clone() for column in table.columns], row_count: table.rows }
+}
+
+pub fn LocalJsonConnector.read_batches(connector: LocalJsonConnector, name: str, columns: Option<Vec<str>>) -> TypedTable needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    read_json_bytes_batches(name, connector_bytes(connector)?.view_of(), columns, connector.limits)?
+}

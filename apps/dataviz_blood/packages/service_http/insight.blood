@@ -1,0 +1,241 @@
+namespace dv.service_http
+
+priv const ANALYSIS: str = "INVALID_ANALYSIS_REQUEST"
+priv const SEARCH: str = "INVALID_KNOWLEDGE_SEARCH"
+priv const DOCUMENT: str = "INVALID_KNOWLEDGE_DOCUMENT"
+priv const SOURCE: str = "INVALID_KNOWLEDGE_SOURCE"
+priv const ENTERPRISE: str = "ENTERPRISE_KNOWLEDGE_UNAVAILABLE"
+priv const FORBIDDEN: str = "(?i)\\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|connection[_-]?string)\\s*[:=]\\s*\\S+|://[^\\s/@]+:[^\\s/@]+@|-----BEGIN [^-]+ PRIVATE KEY-----"
+
+priv fn is_document_id(value: std.json.Value) -> bool {
+    if !is_text(value, 1, 100) { return false }
+    let text = value.as_str() ?? ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn holds_secret(value: std.json.Value) -> bool {
+    let .Ok(pattern) = try regex.Matcher.compile(FORBIDDEN, regex.CompileOptions {}) else { return true }
+    if value is .Object { values, .. } {
+        for i in 0..values.len() {
+            if values.get(i).as_str() is .Some(text) && regex.is_match(pattern, text) { return true }
+        }
+    }
+    false
+}
+
+priv fn document_valid(value: std.json.Value) -> bool {
+    let sum = member(value, "content_checksum")
+    fields(value, ["document_id", "title", "text", "source_url", "content_checksum"]) && is_document_id(member(value, "document_id"))
+        && is_text(member(value, "title"), 1, 1000) && is_text(member(value, "text"), 1, 32000)
+        && is_text(member(value, "source_url"), 0, 2048) && (sum.is_null() || is_checksum(sum)) && !holds_secret(value)
+}
+
+priv fn analysis_failure(problem: dv.service_core.ServiceError, stored: bool) -> dv.service_core.ServiceError {
+    match problem.code {
+        "BAD_REQUEST" | "POLICY_VIOLATION" | "INVALID_QUERY" | "QUERY_EXECUTION_ERROR" | "UNSUPPORTED_QUERY" => {
+            explained(400, ANALYSIS, problem.message)
+        }
+        "ASSISTANT_ERROR" | "ANALYSIS_PROVIDER_ERROR" => error(problem.status, "ANALYSIS_PROVIDER_ERROR"),
+        "RESOURCE_NOT_FOUND" => denied(),
+        "SEMANTIC_RLS_UNAVAILABLE" | "QUERY_INPUT_TOO_LARGE" | "RUNTIME_NOT_MATERIALIZED" => {
+            if stored && problem.code == "SEMANTIC_RLS_UNAVAILABLE" { denied() } else { error(problem.status, problem.code) }
+        }
+        _ => problem.clone(),
+    }
+}
+
+pub fn Context.insight(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    match context.endpoint {
+        .Assets | .Asset | .Metric => return context.assets()?,
+        .Snapshot | .Replay => return context.stored_analysis()?,
+        .PrivateDocument => return context.private_document()?,
+        .RevokeSource => return context.revoke_source()?,
+        _ => {}
+    }
+    context.authorize(.Read)?
+    context.scope([.Read])?
+    match context.endpoint {
+        .KnowledgeSearch => context.search()?,
+        .Document => context.document()?,
+        _ => context.analyze()?,
+    }
+}
+
+pub fn Context.stored_analysis(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Read])?
+    context.authorize(.Read)?
+    if !AnalysisService.wired() { fail unavailable("ANALYSIS_UNAVAILABLE") }
+    let id = context.id("snapshot_id")
+    if context.endpoint != Endpoint.Replay {
+        return ok(AnalysisService.get_snapshot(context.p, context.project(), id) catch { problem => fail analysis_failure(problem, true) })?
+    }
+    if !read_bounded_body(context.headers, MAX_JSON_BODY_BYTES)?.is_empty() { fail invalid(ANALYSIS) }
+    ok(AnalysisService.replay(context.p, context.project(), id) catch { problem => fail analysis_failure(problem, true) })?
+}
+
+priv fn media_type(headers: Vec<Header>) -> str {
+    let value = header_value(headers, "content-type")
+    value[0..std.text.find_byte_in(value, 0, value.len(), ';')].clone()
+}
+
+pub fn Context.private_document(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Write])?
+    context.authorize(.ManageConnections)?
+    if !EnterpriseKnowledgeService.wired() { fail unavailable(ENTERPRISE) }
+    context.query_keys([], DOCUMENT)?
+    if media_type(context.headers) != "application/json" { fail invalid(DOCUMENT) }
+    let input = read_json(context.headers, 65536, DOCUMENT)?
+    if !document_valid(input) { fail invalid(DOCUMENT) }
+    ok(EnterpriseKnowledgeService.index_private(context.p, context.resource(), input) catch { problem => fail bad_input(problem, DOCUMENT) })?
+}
+
+pub fn Context.revoke_source(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Write])?
+    context.authorize(.ManageConnections)?
+    if !EnterpriseKnowledgeService.wired() { fail unavailable(ENTERPRISE) }
+    context.query_keys([], SOURCE)?
+    let source_id = context.id("source_id")
+    if is_blank(source_id) || std.text.char_count(source_id) > 200 || contains_nul(source_id) { fail invalid(SOURCE) }
+    if !read_bounded_body(context.headers, MAX_JSON_BODY_BYTES)?.is_empty() { fail invalid(SOURCE) }
+    EnterpriseKnowledgeService.revoke_source(context.p, context.resource(), source_id) catch { problem => fail bad_input(problem, SOURCE) }
+    ok(single("revoked", flag(true)))?
+}
+
+pub fn Context.analyze(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let agent = context.endpoint == Endpoint.AgentAnalysis
+    if agent && !NativeAnalysisAgent.wired() { fail unavailable("ANALYSIS_AGENT_UNAVAILABLE") }
+    if !agent && !AnalysisService.wired() { fail unavailable("ANALYSIS_UNAVAILABLE") }
+    let data = context.json(ANALYSIS)?
+    let key = if agent { "question" } else { "query" }
+    let asked = member(data, key)
+    let version = member(data, "version_id")
+    if !fields(data, ["version_id", key]) || !(version.is_null() || version.is_str() && !is_blank(version.as_str() ?? "")) {
+        fail invalid(ANALYSIS)
+    }
+    let result = if agent {
+        let .Some(question) = asked.as_str() else { fail invalid(ANALYSIS) }
+        NativeAnalysisAgent.answer(context.p, context.project(), question, version.as_str()) catch {
+            problem => fail analysis_failure(problem, false),
+        }
+    } else {
+        let specification = plan_query(asked) catch { problem => fail analysis_failure(problem, false) }
+        AnalysisService.run(context.p, context.project(), specification, version.as_str()) catch {
+            problem => fail analysis_failure(problem, false),
+        }
+    }
+    ok(result)?
+}
+
+pub fn Context.csv_param(context: Context, name: str, max: u64, width: u64) -> Option<Vec<str>> fails { dv.service_core.ServiceError } {
+    let values = context.param_values(name)
+    if values.is_empty() { return .None }
+    let out: Vec<str> = []
+    for value in values {
+        for part in value.split(",") {
+            let cleaned = trimmed(part)
+            if cleaned.is_empty() || std.text.char_count(cleaned) > width { fail invalid(SEARCH) }
+            if !out.contains(cleaned) { out.push(cleaned) }
+            if out.len() > max { fail invalid(SEARCH) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn check_search_keys(params: Vec<Parameter>) fails { dv.service_core.ServiceError } {
+    for entry in params {
+        let accepted = match entry.name {
+            "kinds" | "source_ids" => true,
+            "q" | "limit" | "top_k" | "include_context" => entry.values.len() == 1,
+            _ => false,
+        }
+        if !accepted { fail invalid(SEARCH) }
+    }
+}
+
+pub fn Context.search(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    if !EnterpriseKnowledgeService.wired() { fail unavailable(ENTERPRISE) }
+    check_search_keys(context.params)?
+    let .Some(limit) = bounded(decimal(context.param("limit") ?? "20", 10), 1, 100) else { fail invalid(SEARCH) }
+    let top: Option<u64> = .None
+    if context.param("top_k") is .Some(text) {
+        top = bounded(decimal(text, 10), 1, 25)
+        if top.is_none() { fail invalid(SEARCH) }
+    }
+    let include_context = match std.text.ascii_lower_str(trimmed(context.param("include_context") ?? "false")) {
+        "true" => true,
+        "false" => false,
+        _ => fail invalid(SEARCH),
+    }
+    let source_ids = context.csv_param("source_ids", 20, 200)?
+    let kinds = context.csv_param("kinds", 10, 64)?
+    let query = context.param("q") ?? ""
+    let search = Search { query, limit: top ?? std.num.min(limit, 25), source_ids, kinds, include_context }
+    ok(EnterpriseKnowledgeService.search_passages(context.p, context.resource(), search) catch { problem => fail bad_input(problem, SEARCH) })?
+}
+
+pub fn Context.document(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    if !EnterpriseKnowledgeService.wired() { fail unavailable(ENTERPRISE) }
+    let source_id = context.id("source_id")
+    let document_id = context.id("document_id")
+    if is_blank(source_id) || std.text.char_count(source_id) > 200 || contains_nul(source_id) || is_blank(document_id)
+        || std.text.char_count(document_id) > 512 || contains_nul(document_id) {
+        fail invalid(DOCUMENT)
+    }
+    context.query_keys(["chunk_id", "neighbor_chunks", "char_start", "max_chars"], DOCUMENT)?
+    let chunk_id: Option<str> = .None
+    if context.param("chunk_id") is .Some(text) {
+        if is_blank(text) || std.text.char_count(text) > 512 { fail invalid(DOCUMENT) }
+        chunk_id = .Some(trimmed(text))
+    }
+    let .Some(neighbor_chunks) = bounded(decimal(context.param("neighbor_chunks") ?? "1", 10), 0, 2) else { fail invalid(DOCUMENT) }
+    let .Some(char_start) = decimal(context.param("char_start") ?? "0", 10) else { fail invalid(DOCUMENT) }
+    let .Some(max_chars) = bounded(decimal(context.param("max_chars") ?? "8000", 10), 200, 16000) else { fail invalid(DOCUMENT) }
+    let window = DocumentWindow { source_id, document_id, chunk_id, neighbor_chunks, char_start, max_chars }
+    ok(EnterpriseKnowledgeService.get_document_window(context.p, context.resource(), window) catch {
+        problem => fail if problem.code == "RESOURCE_NOT_FOUND" { error(404, "RESOURCE_NOT_FOUND") } else { bad_input(problem, DOCUMENT) },
+    })?
+}
+
+priv fn asset_failure(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "ACCESS_DENIED" => denied(),
+        "RESOURCE_NOT_FOUND" => error(404, "RESOURCE_NOT_FOUND"),
+        _ => bad_input(problem, "INVALID_PAGINATION"),
+    }
+}
+
+priv fn is_asset_kind(kind: str) -> bool {
+    match kind {
+        "source_artifact" | "connection" | "dataset" | "semantic_model" | "dashboard" | "report_page" | "visual" | "metric" | "column"
+        | "table" | "insight" => true,
+        _ => false,
+    }
+}
+
+pub fn Context.page_number(context: Context, name: str, fallback: str) -> i64 fails { dv.service_core.ServiceError } {
+    let .Some(number) = parse_integer(trimmed(context.param(name) ?? fallback)) else { fail invalid("INVALID_PAGINATION") }
+    number
+}
+
+pub fn Context.assets(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.scope([.Read])?
+    if !KnowledgeReadService.wired() { fail denied() }
+    let resource = context.resource()
+    if context.endpoint == Endpoint.Asset {
+        return ok(KnowledgeReadService.get_asset(context.p, resource, context.id("asset_id")) catch { problem => fail asset_failure(problem) })?
+    }
+    if context.endpoint == Endpoint.Metric {
+        return ok(KnowledgeReadService.get_metric(context.p, resource, context.id("metric_id")) catch { problem => fail asset_failure(problem) })?
+    }
+    let kind = context.param("asset_kind")
+    if kind is .Some(name) {
+        if name.is_empty() { kind = .None } else if !is_asset_kind(name) { fail invalid("INVALID_ASSET_KIND") }
+    }
+    let limit = context.page_number("limit", "50")?
+    let offset = context.page_number("offset", "0")?
+    ok(KnowledgeReadService.list_assets(context.p, resource, kind, limit, offset) catch { problem => fail asset_failure(problem) })?
+}

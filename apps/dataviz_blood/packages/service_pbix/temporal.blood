@@ -1,0 +1,116 @@
+namespace dv.service_pbix
+
+priv const MICROS_PER_SECOND: i64 = 1000000
+priv const SECONDS_PER_DAY: i64 = 86400
+priv const MICROS_PER_DAY: i64 = 86400000000
+priv const EXCEL_EPOCH_MICROS: i64 = -2209161600000000
+priv const MIN_TIMESTAMP_MICROS: i64 = -62135596800000000
+priv const MAX_TIMESTAMP_MICROS: i64 = 253402300799999999
+priv const DAYS_FROM_ERA_TO_EPOCH: i64 = 719468
+priv const DAYS_PER_ERA: i64 = 146097
+priv const MAX_EXCEL_DAYS: i64 = 10000000
+
+priv fn put_digits(mut out: [u8], at: u64, value: i64, width: u64) {
+    let left = value.to_u64()
+    let end = at + width
+    while end > at {
+        end -= 1
+        out[end] = '0' + (left % 10).to_u8()
+        left /= 10
+    }
+}
+
+priv fn put_date(mut out: [u8], days: i64) {
+    let shifted = days + DAYS_FROM_ERA_TO_EPOCH
+    let era = shifted / DAYS_PER_ERA
+    let day_of_era = shifted % DAYS_PER_ERA
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted_month = (5 * day_of_year + 2) / 153
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    put_digits(mut out, 0, year, 4)
+    out[4] = '-'
+    put_digits(mut out, 5, month, 2)
+    out[7] = '-'
+    put_digits(mut out, 8, day_of_year - (153 * shifted_month + 2) / 5 + 1, 2)
+}
+
+priv fn timestamp_text(micros: i64) -> str fails { PbixModelError } {
+    if micros < MIN_TIMESTAMP_MICROS || micros > MAX_TIMESTAMP_MICROS { fail invalid("invalid_row_value") }
+    let from_minimum = micros - MIN_TIMESTAMP_MICROS
+    let time = from_minimum % MICROS_PER_DAY
+    let seconds = time / MICROS_PER_SECOND
+    let out: [u8; 26] = [0; 26]
+    put_date(mut out, from_minimum / MICROS_PER_DAY + MIN_TIMESTAMP_MICROS / MICROS_PER_DAY)
+    out[10] = 'T'
+    put_digits(mut out, 11, seconds / 3600, 2)
+    out[13] = ':'
+    put_digits(mut out, 14, seconds / 60 % 60, 2)
+    out[16] = ':'
+    put_digits(mut out, 17, seconds % 60, 2)
+    let length: u64 = 19
+    if time % MICROS_PER_SECOND != 0 {
+        out[19] = '.'
+        put_digits(mut out, 20, time % MICROS_PER_SECOND, 6)
+        length = 26
+    }
+    std.text.from_utf8_slice(out[0..length]) catch { std.Malformed { .. } => fail invalid("invalid_row_value") }
+}
+
+priv fn excel_days_text(days: f64) -> str fails { PbixModelError } {
+    let micros = std.f64.round_ties_even(days * MICROS_PER_DAY.to_f64())
+    let limit = MAX_TIMESTAMP_MICROS.to_f64() * 2.0
+    if !std.f64.is_finite(micros) || micros > limit || micros < -limit { fail invalid("invalid_row_value") }
+    timestamp_text(EXCEL_EPOCH_MICROS + micros.to_i64())?
+}
+
+priv fn excel_whole_days_text(days: i64) -> str fails { PbixModelError } {
+    if days > MAX_EXCEL_DAYS || days < -MAX_EXCEL_DAYS { fail invalid("invalid_row_value") }
+    timestamp_text(EXCEL_EPOCH_MICROS + days * MICROS_PER_DAY)?
+}
+
+priv fn digits_value(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    let value: u64 = 0
+    for i in start..end {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        4 | 6 | 9 | 11 => 30
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+pub fn is_valid_naive_temporal(value: str) -> bool {
+    let bytes: [u8] = value
+    if bytes.len < 19 { return false }
+    if bytes[4] != '-' || bytes[7] != '-' || bytes[10] != 'T' || bytes[13] != ':' || bytes[16] != ':' { return false }
+    let .Some(year) = digits_value(bytes, 0, 4) else { return false }
+    let .Some(month) = digits_value(bytes, 5, 7) else { return false }
+    let .Some(day) = digits_value(bytes, 8, 10) else { return false }
+    let .Some(hour) = digits_value(bytes, 11, 13) else { return false }
+    let .Some(minute) = digits_value(bytes, 14, 16) else { return false }
+    let .Some(second) = digits_value(bytes, 17, 19) else { return false }
+    if bytes.len > 19 {
+        if bytes[19] != '.' || bytes.len == 20 || bytes.len > 29 { return false }
+        if digits_value(bytes, 20, bytes.len).is_none() { return false }
+    }
+    if year < 1 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return false }
+    hour < 24 && minute < 60 && second < 60
+}
+
+priv fn is_whole_day_text(value: str) -> bool {
+    if !value.ends_with("T00:00:00") { return false }
+    let marks: u64 = 0
+    for i in 0..value.len() {
+        if value.byte(i) == 'T' { marks += 1 }
+    }
+    marks == 1
+}

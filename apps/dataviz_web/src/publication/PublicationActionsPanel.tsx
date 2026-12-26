@@ -1,13 +1,14 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { PublicationReviewEvidence, PublicationReviewPanel } from './PublicationReviewPanel';
 import type { PublicationReviewPanelProps } from './PublicationReviewPanel';
+import { PublicationRequests } from './PublicationRequests';
 import { ReviewError } from './api';
 import { activatePublication, approvePublication, readGovernedReview, samePublicationReview } from './actions';
 import type { GovernedPublicationReview, PublicationApproval, PublicationPrincipal, PublicationRecord } from './actions';
 import { publicationActionCopy } from './actionCopy';
 import { publicationCopy } from './copy';
 
-export interface PublicationActionPermissions {
+interface PublicationActionPermissions {
   readonly canRequest: boolean;
   readonly canApprove: boolean;
   readonly canActivate: boolean;
@@ -54,7 +55,7 @@ function ActionsSession({ projectId, initialCandidateId = '', fetchReview, princ
   const reloadHost = useRef(onActivated);
   reloadHost.current = onActivated;
   const [draft, setDraft] = useState(initialCandidateId);
-  const [selection, setSelection] = useState({ id: initialCandidateId, attempt: 0 });
+  const [selection, setSelection] = useState<{ id: string; attempt: number; approvalId: string | null }>({ approvalId: null, attempt: 0, id: initialCandidateId });
   const [review, setReview] = useState<GovernedPublicationReview | null>(null);
   const [busy, setBusy] = useState<'review' | Action | 'reload' | null>(null);
   const [error, setError] = useState<Failure | null>(null);
@@ -99,18 +100,19 @@ function ActionsSession({ projectId, initialCandidateId = '', fetchReview, princ
   }, []);
   useEffect(() => {
     if (!selection.id) { return; }
-    setReview(null); setApproval(null); setApprovalId(''); setResult(null); setRetryApprovalId(null);
+    setReview(null); setApproval(null); setApprovalId(selection.approvalId ?? ''); setResult(null); setRetryApprovalId(null);
     setApproveConfirmed(false); setActivateConfirmed(false); setError(null); setBlocked(false); setReloadFailed(false); setBusy('review');
     const current = begin();
     void readGovernedReview(fetchReview, projectId, selection.id, principal, current.controller.signal).then((value) => {
       if (active(current)) { setReview(value); }
     }).catch((error_: unknown) => {
-      if (active(current)) { setError(error_ instanceof ReviewError ? error_.reason : 'unavailable'); }
+      if (active(current)) { setError(error_ instanceof ReviewError ? error_.reason === 'denied' ? 'not_found' : error_.reason : 'unavailable'); }
     }).finally(() => { finish(current); });
     return () => { dispose(); };
   }, [selection]);
 
   const stale = review !== null && review.published_version !== review.candidate.expected_published_version;
+  const approved = Boolean(approval ?? selection.approvalId);
   const selfApproval = review?.candidate.requested_by === principal.id;
   const canActivate = review?.candidate.kind === 'rollback' ? permissions.canRollback : permissions.canActivate;
   const disabled = Boolean(busy || blocked || stale || result || !review);
@@ -123,7 +125,7 @@ function ActionsSession({ projectId, initialCandidateId = '', fetchReview, princ
   }
   function submit(action: Action) {
     if (!isCurrentContext() || operation.current || disabled || !review) { return; }
-    if (action === 'approve' ? !permissions.canApprove || selfApproval || !approveConfirmed || Boolean(approval) || Boolean(retryApprovalId)
+    if (action === 'approve' ? !permissions.canApprove || selfApproval || !approveConfirmed || approved || Boolean(retryApprovalId)
       : !canActivate || !activateConfirmed || !approvalId.trim() || approvalId.length > 200) { return; }
     const selectedApprovalId = retryApprovalId ?? approvalId.trim();
     setApproveConfirmed(false); setActivateConfirmed(false); setError(null); setBusy(action);
@@ -157,28 +159,32 @@ function ActionsSession({ projectId, initialCandidateId = '', fetchReview, princ
       else if (current.sent === 'activate') { setRetryApprovalId(selectedApprovalId); }
     }).finally(() => { finish(current); });
   }
-  function selectCandidate() {
-    if (operation.current || !draft.trim()) { return; }
-    setReview(null); setApproveConfirmed(false); setActivateConfirmed(false);
-    setSelection({ id: draft.trim(), attempt: selection.attempt + 1 });
+  function selectCandidate(candidateId: string, savedApprovalId: string | null = null) {
+    if (operation.current || !candidateId) { return; }
+    setDraft(candidateId); setReview(null); setApproveConfirmed(false); setActivateConfirmed(false);
+    setSelection({ approvalId: savedApprovalId, attempt: selection.attempt + 1, id: candidateId });
   }
   function close() { dispose(); onClose(); }
 
   return <section className="dv-publication-review" aria-labelledby={`${id}-heading`} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } }}>
     <header><h2 id={`${id}-heading`} ref={heading} tabIndex={-1}>{t.title}</h2><button onClick={close} type="button">{r.close}</button></header>
-    <form onSubmit={(event) => { event.preventDefault(); selectCandidate(); }}>
-      <label htmlFor={`${id}-candidate`}>{r.id}</label><input id={`${id}-candidate`} autoComplete="off" maxLength={256} disabled={Boolean(busy)} value={draft} onChange={(event) => setDraft(event.target.value)} />
-      <button type="submit" disabled={Boolean(busy) || !draft.trim()}>{review ? t.reload : r.review}</button>
-    </form>
+    {!initialCandidateId && <PublicationRequests projectId={projectId} fetchReview={fetchReview} principalId={principal.id} locale={locale}
+      revision={`${approval?.id ?? ''}:${result?.id ?? ''}`} selectedId={selection.id} busy={Boolean(busy)} onReview={selectCandidate} />}
+    <details open={initialCandidateId ? true : undefined}><summary>{t.manual}</summary>
+      <form onSubmit={(event) => { event.preventDefault(); selectCandidate(draft.trim()); }}>
+        <label htmlFor={`${id}-candidate`}>{r.id}</label><input id={`${id}-candidate`} autoComplete="off" maxLength={256} disabled={Boolean(busy)} value={draft} onChange={(event) => setDraft(event.target.value)} />
+        <button type="submit" disabled={Boolean(busy) || !draft.trim()}>{review ? t.reload : r.review}</button>
+      </form>
+    </details>
     {busy && <div role="status" aria-busy="true"><p>{busy === 'review' ? r.loading : t.pending}</p><button type="button" onClick={() => cancel()}>{t.cancel}</button></div>}
     {error && <p role="alert">{t[error]}</p>}
     {review && <>
       <dl><dt>{r.id}</dt><dd><code>{review.candidate.id}</code></dd><dt>{t.kind}</dt><dd>{review.candidate.kind === 'rollback' ? t.rollbackKind : t.publishKind}</dd></dl>
       <PublicationReviewEvidence review={review} locale={locale} />
       <section className="dv-publication-actions" aria-label={t.title}>
-        {permissions.canApprove && <fieldset disabled={disabled || selfApproval || Boolean(approval) || Boolean(retryApprovalId)}>
+        {permissions.canApprove && <fieldset disabled={disabled || selfApproval || approved || Boolean(retryApprovalId)}>
           <legend>{t.approve}</legend>
-          {selfApproval && <p>{t.selfApproval}</p>}
+          {selfApproval ? <p>{t.selfApproval}</p> : selection.approvalId && !approval && <p>{t.approved}</p>}
           <label><input type="checkbox" checked={approveConfirmed} onChange={(event) => setApproveConfirmed(event.target.checked)} />{t.approveConfirm}</label>
           <button type="button" disabled={!approveConfirmed} onClick={() => { void submit('approve'); }}>{t.approve}</button>
         </fieldset>}

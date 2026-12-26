@@ -1,0 +1,150 @@
+namespace dv.advanced_analytics
+
+priv const PI: f64 = 3.141592653589793
+priv const LANCZOS: [f64; 9] = [
+    0.9999999999998099, 676.5203681218851, -1259.1392167224028, 771.3234287776531, -176.6150291621406,
+    12.507343278686905, -0.13857109526572012, 9.984369578019572e-6, 1.5056327351493116e-7,
+]
+priv const A: [f64; 6] = [
+    -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2, -3.066479806614716e1,
+    2.506628277459239,
+]
+priv const B: [f64; 6] = [
+    -5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1, -1.328068155288572e1, 1.0,
+]
+priv const C: [f64; 6] = [
+    -7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734, 4.374664141464968,
+    2.938163982698783,
+]
+priv const D: [f64; 5] = [
+    7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416, 1.0,
+]
+
+priv fn total_order(a: f64, b: f64) -> std.Ordering { std.Ord.cmp(order_key(a), order_key(b)) }
+
+priv fn order_key(value: f64) -> u64 {
+    let bits = value.to_bits()
+    if bits >> 63 == 1 { ~bits } else { bits | 0x8000000000000000 }
+}
+
+pub fn ln_gamma(x: f64) -> f64 {
+    if x < 0.5 { return ln(PI / std.f64.sin(PI * x)) - ln_gamma(1.0 - x) }
+    let base = x - 1.0
+    let t = base + 7.5
+    let sum = LANCZOS[0]
+    for i in 1..9u64 { sum += LANCZOS[i] / (base + i.to_f64()) }
+    0.5 * ln(2.0 * PI) + (base + 0.5) * ln(t) - t + ln(sum)
+}
+
+priv fn gamma_p_series(a: f64, x: f64) -> f64 {
+    let term = 1.0 / a
+    let sum = term
+    let ap = a
+    for _ in 0..1000 {
+        ap += 1.0
+        term *= x / ap
+        sum += term
+        if std.f64.abs(term) < std.f64.abs(sum) * 1e-17 { break }
+    }
+    sum * exp(-x + a * ln(x) - ln_gamma(a))
+}
+
+priv fn away_from_zero(value: f64) -> f64 { if std.f64.abs(value) < 1e-300 { 1e-300 } else { value } }
+
+priv fn gamma_q_fraction(a: f64, x: f64) -> f64 {
+    let b = x + 1.0 - a
+    let c = 1.0 / 1e-300
+    let d = 1.0 / b
+    let h = d
+    for i in 1..1000u64 {
+        let step = i.to_f64()
+        let an = -step * (step - a)
+        b += 2.0
+        d = away_from_zero(an * d + b)
+        c = away_from_zero(b + an / c)
+        d = 1.0 / d
+        let delta = d * c
+        h *= delta
+        if std.f64.abs(delta - 1.0) < 1e-17 { break }
+    }
+    exp(-x + a * ln(x) - ln_gamma(a)) * h
+}
+
+pub fn gamma_q(a: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 1.0 }
+    std.f64.clamp(if x < a + 1.0 { 1.0 - gamma_p_series(a, x) } else { gamma_q_fraction(a, x) }, 0.0, 1.0)
+}
+
+pub fn chi2_sf(statistic: f64, df: f64) -> f64 {
+    if !std.f64.is_finite(statistic) || statistic <= 0.0 || df <= 0.0 { return 1.0 }
+    gamma_q(df / 2.0, statistic / 2.0)
+}
+
+pub fn two_sided_normal_p(z: f64) -> f64 { if std.f64.is_finite(z) { gamma_q(0.5, z * z / 2.0) } else { 0.0 } }
+
+priv fn normal_cdf(z: f64) -> f64 {
+    let tail = 0.5 * gamma_q(0.5, z * z / 2.0)
+    if z < 0.0 { tail } else { 1.0 - tail }
+}
+
+priv fn horner(coefficients: [f64], x: f64) -> f64 {
+    let out = coefficients[0]
+    for i in 1..coefficients.len() { out = out * x + coefficients[i] }
+    out
+}
+
+pub fn normal_quantile(p: f64) -> f64 {
+    let low = 0.02425
+    let x = 0.0
+    if p < low {
+        let q = std.f64.sqrt(-2.0 * ln(p))
+        x = horner(C, q) / horner(D, q)
+    } else if p <= 1.0 - low {
+        let q = p - 0.5
+        x = horner(A, q * q) * q / horner(B, q * q)
+    } else {
+        let q = std.f64.sqrt(-2.0 * ln(1.0 - p))
+        x = -horner(C, q) / horner(D, q)
+    }
+    let e = normal_cdf(x) - p
+    let u = e * std.f64.sqrt(2.0 * PI) * exp(x * x / 2.0)
+    x - u / (1.0 + x * u / 2.0)
+}
+
+pub fn benjamini_hochberg(p_values: Vec<f64>) -> Vec<f64> {
+    let count = p_values.len()
+    let order: Vec<u64> = [i for i in 0..count]
+    order.sort_by(|a, b| total_order(p_values[a], p_values[b]))
+    let adjusted: Vec<f64> = [1.0 for _ in 0..count]
+    let running = 1.0
+    for back in 0..count {
+        let rank = count - back
+        let value = p_values[order[rank - 1]] * count.to_f64() / rank.to_f64()
+        running = std.f64.min(std.f64.min(running, value), 1.0)
+        adjusted[order[rank - 1]] = running
+    }
+    adjusted
+}
+
+@derive(Copy)
+priv struct Sample {
+    n: f64
+    hits: f64
+}
+
+pub fn two_proportion_p(a: Sample, b: Sample) -> f64 {
+    if a.n <= 0.0 || b.n <= 0.0 { return 1.0 }
+    let pooled = (a.hits + b.hits) / (a.n + b.n)
+    let variance = pooled * (1.0 - pooled) * (1.0 / a.n + 1.0 / b.n)
+    if variance <= 0.0 { return 1.0 }
+    two_sided_normal_p((a.hits / a.n - b.hits / b.n) / std.f64.sqrt(variance))
+}
+
+pub fn chi2_two_by_two_p(a: Sample, b: Sample) -> f64 {
+    let n = a.n + b.n
+    let hits = a.hits + b.hits
+    let misses = n - hits
+    if a.n <= 0.0 || b.n <= 0.0 || hits <= 0.0 || misses <= 0.0 { return 1.0 }
+    let cross = a.hits * (b.n - b.hits) - (a.n - a.hits) * b.hits
+    chi2_sf(n * cross * cross / (a.n * b.n * hits * misses), 1.0)
+}

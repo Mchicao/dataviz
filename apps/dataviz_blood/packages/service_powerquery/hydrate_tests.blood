@@ -1,0 +1,301 @@
+namespace dv.service_powerquery
+
+priv struct Field {
+    name: str
+    kind: str
+    source: str
+}
+
+layer NoDecoder: EmbeddedM {
+    fn respond(_expression: str, _max_output_bytes: u64) -> Vec<u8> fails { EmbeddedRefusal } { fail EmbeddedRefusal.Decode { code: "unsupported" } }
+}
+
+layer TwoRows: EmbeddedM {
+    fn respond(_expression: str, max_output_bytes: u64) -> Vec<u8> fails { EmbeddedRefusal } {
+        let output = "{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"table\":{\"columns\":[\"A\",\"B\"],\"types\":[\"int64\",\"text\"],\"rows\":[[1,\"x\"],[2,\"y\"]]}}"
+        if output.len() > max_output_bytes { fail EmbeddedRefusal.Output { code: "budget" } }
+        std.bytes.of_str(output)
+    }
+}
+
+priv fn field(name: str, kind: str, source: str) -> Field { Field { name: name.clone(), kind: kind.clone(), source: source.clone() } }
+
+priv fn text_json(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn record(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (name, value) in pairs { out.push(name, value) }
+    out.finish()
+}
+
+priv fn empty_record() -> std.json.Value { std.json.object().finish() }
+
+priv fn node(kind: NodeKind, tag: str, name: str, move attributes: std.json.Value, move children: Vec<SourceNode>) -> SourceNode {
+    SourceNode { node_id: name.clone(), kind, origin_kind: "power_bi", origin_tag: tag.clone(), name: name.clone(), attributes, raw_payload: .None, children }
+}
+
+priv fn column_nodes(fields: Vec<Field>) -> Vec<SourceNode> {
+    let out: Vec<SourceNode> = []
+    for item in fields {
+        out.push(node(.Field, "column", item.name, record([("tmdl_data_type", text_json(item.kind)), ("source_column", text_json(item.source))]), []))
+    }
+    out
+}
+
+priv fn partition_node(table: str, expression: str) -> SourceNode {
+    node(.Relationship, "partition", table, record([
+        ("mode", text_json("import")),
+        ("source_kind", text_json("m")),
+        ("table", text_json(table)),
+        ("source_expression", text_json(expression)),
+    ]), [])
+}
+
+priv fn node_table(name: str, fields: Vec<Field>, expression: str) -> SourceNode {
+    let children = column_nodes(fields)
+    children.push(partition_node(name, expression))
+    node(.Datasource, "table", name, empty_record(), children)
+}
+
+priv fn calculated_table(name: str, expression: str, column: str, source: str, calculated: Vec<Field>) -> SourceNode {
+    let fields: Vec<Field> = [field(column, "int64", column)]
+    let columns = std.buf.new<std.json.Value>()
+    columns.push(record([("type", text_json("calculatedTableColumn")), ("sourceColumn", text_json(source)), ("name", text_json(column)), ("dataType", text_json("int64"))]))
+    for item in calculated {
+        fields.push(field(item.name, item.kind, item.name))
+        columns.push(record([("type", text_json("calculated")), ("name", text_json(item.name)), ("dataType", text_json(item.kind)), ("expression", text_json(item.source))]))
+    }
+    let partitions = std.buf.new<std.json.Value>()
+    partitions.push(record([("mode", text_json("import")), ("source", record([("type", text_json("calculated")), ("expression", text_json(expression))]))]))
+    let table = node(.Datasource, "table", name, empty_record(), column_nodes(fields))
+    table.raw_payload = .Some(record([("partitions", .List { items: partitions }), ("columns", .List { items: columns })]))
+    table
+}
+
+priv fn request_of(tables: Vec<SourceNode>, embedded: bool) -> HydrateRequest {
+    let attributes = if embedded { record([("mode", text_json("vertipaq"))]) } else { empty_record() }
+    HydrateRequest {
+        source_ast: SourceAst { schema_version: "2.0.0", origin_kind: "power_bi", root: node(.Document, "", "", attributes, tables.clone()), metadata: empty_record() },
+        output_dir: "/data/out",
+        decoder: .None,
+        limits: HydrationLimits.default(),
+        excel_inputs: .None,
+        json_inputs: .None,
+        evaluation_time: .None,
+    }
+}
+
+priv fn reason_of(result: PowerBIHydration, name: str) -> str {
+    let .Some(status) = result.sources.get_cloned(name) else { return "absent" }
+    status.reason ?? ""
+}
+
+priv fn column_of(result: PowerBIHydration, name: str, index: u64) -> parquet.ColStatsResult needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, parquet.Error } {
+    let .Some(dataset) = result.datasets.get_cloned(name) else { fail std.NotFound {} }
+    let bytes = std.sys.Fs.read(dataset.parquet_path)?
+    let meta = parquet.read_metadata_slice(bytes)?
+    parquet.stats_column_slice(bytes, meta, index)?
+}
+
+test "offline workbooks and web files need authorization and refuse formulas or a DTD" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let fields: Vec<Field> = [field("Amount", "int64", "A"), field("Day", "datetime", "Day"), field("Label", "string", "Label")]
+        for (function, key) in [("File", "input.xlsx"), ("Web", "https://example.invalid/source.xlsx")] {
+            let query = "let Source = Excel.Workbook($function.Contents(\"$key\"), null, true),
+                Sheet = Source{[Item=\"Sheet\", Kind=\"Sheet\"]}[Data],
+                Headers = Table.PromoteHeaders(Sheet, [PromoteAllScalars=true]),
+                Typed = Table.TransformColumnTypes(Headers, {{\"A\", Int64.Type}, {\"Day\", type date}})
+                in Table.SelectRows(Typed, each [A] > 0)"
+            let request = request_of([node_table("Facts", fields, query)], false)
+            request.excel_inputs = .Some(no_inputs())
+            assert reason_of(hydrate_powerbi_datasets(request)?, "Facts") == "excel_input_not_authorized"
+            let value = "<c r=\"A3\"><v>3</v></c>"
+            request.excel_inputs = .Some(one_input(key, sample_book(value, "")?))
+            let result = hydrate_powerbi_datasets(request)?
+            assert reason_of(result, "Facts") == ""
+            let .Some(dataset) = result.datasets.get_cloned("Facts") else { fail std.NotFound {} }
+            assert dataset.row_count == 1
+            assert dataset.aliases.get_cloned("Amount") == .Some("A")
+            assert [column.data_type.clone() for column in dataset.schema] == ["int64", "timestamp", "string", "int64"]
+            let .Some(metadata) = result.metadata.get_cloned("Facts") else { fail std.NotFound {} }
+            assert metadata.whole_day_columns == ["Day"]
+            assert column_of(result, "Facts", 0)?.max_int == 3
+            assert column_of(result, "Facts", 2)?.max_bytes == std.bytes.of_str("001")
+            request.excel_inputs = .Some(one_input(key, sample_book("<c r=\"A3\"><f>1+1</f><v>2</v></c>", "")?))
+            assert reason_of(hydrate_powerbi_datasets(request)?, "Facts") == "excel_cell_unsupported"
+            request.excel_inputs = .Some(one_input(key, sample_book(value, "<!DOCTYPE x [<!ENTITY a \"b\">]>")?))
+            assert reason_of(hydrate_powerbi_datasets(request)?, "Facts") == "excel_input_invalid"
+        }
+    }
+}
+
+test "named JSON inputs are authorized by exact name and keep the event order" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let query = r#"let Source = Json.Document(File.Contents(LogInput)),
+        Events = Table.FromList(Source[events], Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+        Fields = Table.ExpandRecordColumn(Events, "Column1", {"name", "start", "metrics"}, {"name", "start", "metrics"}),
+        Metrics = Table.ExpandRecordColumn(Fields, "metrics", {"rowCount"}, {"rowCount"}),
+        Typed = Table.TransformColumnTypes(Metrics, {{"name", type text}, {"start", type datetimezone}, {"rowCount", Int64.Type}}),
+        Sorted = Table.Sort(Typed, {{"start", Order.Ascending}}),
+        Named = Table.AddColumn(Sorted, "event_type", each "DAX_" & [name], type text)
+        in Table.Buffer(Named)"#
+        let payload = r#"{"events":[
+        {"name":"Late","start":"2025-01-01T00:00:02Z","metrics":null},
+        {"name":"Early","start":"2025-01-01T00:00:01+00:00","metrics":{"rowCount":7}}
+    ]}"#
+        let fields: Vec<Field> = [field("start", "datetime", "start"), field("rowCount", "int64", "rowCount"), field("event_type", "string", "event_type")]
+        let request = request_of([node_table("Events", fields, query)], false)
+        request.json_inputs = .Some(one_input("loginput", std.bytes.of_str(payload)))
+        assert reason_of(hydrate_powerbi_datasets(request)?, "Events") == "json_input_not_authorized"
+        let json = one_input("LogInput", std.bytes.of_str(payload))
+        request.json_inputs = .Some(json.clone())
+        let result = hydrate_powerbi_datasets(request)?
+        let names = column_of(result, "Events", 2)?
+        assert names.min_bytes == std.bytes.of_str("DAX_Early")
+        assert names.max_bytes == std.bytes.of_str("DAX_Late")
+        let e = evaluator_of(no_inputs(), .Some(json), no_queries())
+        assert evaluated(mut e, "Table.SelectColumns($query, \"event_type\")")? == "text:DAX_Early\ntext:DAX_Late"
+    }
+}
+
+test "calculated tables chain within the call budget" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let request = request_of([
+            calculated_table("Copy", "SELECTCOLUMNS(FILTER(VALUES(Scale),[Offset]=2),\"a]b\",[Offset])", "Kept", "[a]]b]", [field("Next", "int64", "[Kept] + 1")]),
+        ], true)
+        request.source_ast.root.children.insert(0, calculated_table("Scale", "GENERATESERIES(1,3)", "Offset", "[Value]", []))?
+        request.excel_inputs = .Some(no_inputs())
+        request.limits.max_decoder_calls = 3
+        let result = hydrate_powerbi_datasets(request)?
+        assert reason_of(result, "Copy") == ""
+        assert column_of(result, "Copy", 0)?.max_int == 2
+        assert column_of(result, "Copy", 1)?.max_int == 3
+        request.limits.max_decoder_calls = 2
+        assert reason_of(hydrate_powerbi_datasets(request)?, "Copy") == "hydration_budget"
+    }
+}
+
+priv struct Derived {
+    expression: str
+    source: str
+    calculated: Vec<Field>
+    reason: str
+}
+
+priv fn derived(expression: str, source: str, calculated: Vec<Field>, reason: str) -> Derived {
+    Derived { expression: expression.clone(), source: source.clone(), calculated: calculated.clone(), reason: reason.clone() }
+}
+
+test "calculated tables report why they are unavailable" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        for item in [
+            derived("{1}", "Value", [], "source_column_missing"),
+            derived("{1}", "[]", [], "field_identity_conflict"),
+            derived("{1}", "[Value]", [field("offset", "int64", "1")], "field_identity_conflict"),
+            derived("{1}", "[Value]", [field("Unit", "decimal", "1")], "column_type_unsupported"),
+            derived("{1}", "[Value]", [field("Unit", "int64", "\"$REDACTED\"")], "calculation_invalid"),
+            derived("{1", "[Value]", [field("Unit", "decimal", "1")], "calculation_unsupported"),
+            derived("ROW(\"Value\",1)", "[Value]", [], "calculation_unsupported"),
+            derived("VALUES(Absent[Value])", "[Value]", [], "calculation_dependency_missing"),
+            derived("ADDCOLUMNS(VALUES(Scale[Offset]),\"N\",1)", "[Value]", [], "calculation_relationship_unsupported"),
+        ] {
+            let request = request_of([
+                calculated_table("Scale", "GENERATESERIES(1,3)", "Offset", "[Value]", []),
+                calculated_table("Derived", item.expression, "Offset", item.source, item.calculated),
+            ], true)
+            request.excel_inputs = .Some(no_inputs())
+            assert (item.expression.clone(), reason_of(hydrate_powerbi_datasets(request)?, "Derived")) == (item.expression.clone(), item.reason.clone())
+        }
+    }
+}
+
+test "event calculations keep nanoseconds and full number precision" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let query = r#"Table.AddColumn(let Source = Json.Document(File.Contents(Log)),
+        Events = Table.FromList(Source[events], Splitter.SplitByNothing(), null, null, ExtraValues.Error),
+        Fields = Table.ExpandRecordColumn(Events, "Column1", {"start"}, {"start"})
+        in Table.TransformColumnTypes(Fields, {{"start", type datetimezone}}), "id", each "A", type text)"#
+        let fields: Vec<Field> = [field("start", "dateTime", "start"), field("Ms", "double", "Ms"), field("Rank", "int64", "Rank"), field("id", "string", "id")]
+        let sessions = node_table("Sessions", fields, query)
+        let columns = std.buf.new<std.json.Value>()
+        columns.push(record([("type", text_json("calculated")), ("name", text_json("Ms")), ("dataType", text_json("double")), ("expression", text_json("[start] * 86400000"))]))
+        columns.push(record([("type", text_json("calculated")), ("name", text_json("Rank")), ("dataType", text_json("int64")), ("expression", text_json("RANKX(Sessions, [Ms] & [id], [Ms] & [id], ASC, Dense)"))]))
+        sessions.raw_payload = .Some(record([("columns", .List { items: columns })]))
+        let request = request_of([sessions], true)
+        request.json_inputs = .Some(one_input("Log", std.bytes.of_str(r#"{"events":[{"start":"2020-04-15T22:04:41.923333577Z"}]}"#)))
+        let result = hydrate_powerbi_datasets(request)?
+        assert reason_of(result, "Sessions") == ""
+        assert column_of(result, "Sessions", 0)?.max_int == 1586988281923333577
+        assert column_of(result, "Sessions", 1)?.max_float == 3796149881923.3335
+        assert column_of(result, "Sessions", 2)?.max_int == 1
+    }
+}
+
+test "the embedded decoder respects row, output and configuration limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let fields: Vec<Field> = [field("A", "int64", "A")]
+        let request = request_of([node_table("First", fields, "one"), node_table("Second", fields, "two")], false)
+        request.decoder = .Some(EmbeddedMDecoder.default())
+        request.limits.max_rows = 3
+        provide { TwoRows } {
+            let result = hydrate_powerbi_datasets(request)?
+            assert result.datasets.contains("First") && !result.datasets.contains("Second")
+            assert reason_of(result, "Second") == "hydration_budget"
+            request.limits = HydrationLimits.default()
+            request.limits.max_output_bytes = 200
+            let small = hydrate_powerbi_datasets(request)?
+            assert reason_of(small, "First") == "" && reason_of(small, "Second") == "hydration_budget"
+            let decoder = EmbeddedMDecoder { sha256: .None, max_output_bytes: 10, max_expression_bytes: 3 }
+            assert (try decoder.decode("long", 4096)).is_err()
+            request.decoder = .Some(decoder)
+            assert reason_of(hydrate_powerbi_datasets(request)?, "First") == "decoder_output_limit"
+        }
+        assert reason_of(hydrate_powerbi_datasets(request)?, "First") == "m_unsupported"
+        request.decoder = .None
+        let unconfigured = hydrate_powerbi_datasets(request)?
+        assert unconfigured.datasets.is_empty()
+        assert reason_of(unconfigured, "First") == "decoder_not_configured"
+    }
+}
+
+test "partitions must match, keys must be unique and names may not collide" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let fields: Vec<Field> = [field("A", "int64", "A")]
+        let request = request_of([node_table("T", fields, "one")], false)
+        request.decoder = .Some(EmbeddedMDecoder.default())
+        provide { TwoRows } {
+            request.source_ast.root.children[0].children.push(partition_node("T", "two"))
+            let doubled = hydrate_powerbi_datasets(request)?
+            let .Some(dataset) = doubled.datasets.get_cloned("T") else { fail std.NotFound {} }
+            assert dataset.row_count == 4
+            request.source_ast.root.children[0].children[0].attributes = record([("tmdl_data_type", text_json("int64")), ("source_column", text_json("A")), ("is_key", .Bool { value: true })])
+            assert reason_of(hydrate_powerbi_datasets(request)?, "T") == "key_violation"
+            for (expression, table, reason) in [
+                (" \n", "T", "partition_expression_missing"),
+                ("x $REDACTED", "T", "partition_expression_redacted"),
+                ("x", "U", "partition_table_mismatch"),
+            ] {
+                let broken = partition_node(table, expression)
+                request.source_ast.root.children[0].children[1] = broken
+                assert reason_of(hydrate_powerbi_datasets(request)?, "T") == reason
+            }
+            let twins = request_of([node_table("T", fields, "one"), node_table("T", fields, "one")], false)
+            twins.decoder = .Some(EmbeddedMDecoder.default())
+            assert reason_of(hydrate_powerbi_datasets(twins)?, "T") == "table_identity_conflict"
+            let typed = request_of([node_table("T", [field("B", "int64", "B")], "one")], false)
+            typed.decoder = .Some(EmbeddedMDecoder.default())
+            assert reason_of(hydrate_powerbi_datasets(typed)?, "T") == "column_type_mismatch"
+        }
+    }
+}
+
+test "limits must be positive" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, NoDecoder } {
+        let request = request_of([], false)
+        request.limits.max_rows = 0
+        assert (try hydrate_powerbi_datasets(request)).is_err()
+        request.limits = HydrationLimits.default()
+        request.limits.max_seconds = std.f64.INFINITY
+        assert (try hydrate_powerbi_datasets(request)).is_err()
+    }
+}

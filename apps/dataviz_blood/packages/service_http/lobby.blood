@@ -1,0 +1,316 @@
+namespace dv.service_http
+
+priv const LOBBY_SLICE_NS: u64 = 250000000
+priv const LINGER_NS: u64 = 2000000000
+priv const ACCEPT_PAUSE_NS: u64 = 1000000000
+priv const MAX_LINGER_BYTES: u64 = 8388608
+priv const MAX_ACCEPTS: u64 = 64
+priv const LISTENER_TOKEN: u64 = 18446744073709551600
+priv const WAKER_TOKEN: u64 = 18446744073709551601
+priv const SEAT_BITS: u64 = 4294967296
+priv const WATCH_READ: u8 = 1
+priv const WATCH_WRITE: u8 = 2
+priv const H2_PREFACE_TEXT: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Free
+    Reading
+    Away
+    Writing
+    Lingering
+    Multiplexed
+}
+
+priv struct Seat {
+    token: u64
+    raw: i32
+    phase: Phase
+    watched: u8
+    received: std.bytes.Bytes
+    ahead: std.bytes.Bytes
+    scanned: u64
+    used: bool
+    out: Outgoing
+    close: bool
+    linger: bool
+    until: u64
+    drained: u64
+    session: Option<Session>
+}
+
+priv struct Floor {
+    seats: Vec<Seat>
+    free: Vec<u64>
+    serial: u64
+    open: u64
+    lingering: u64
+    running: u64
+    boxes: u64
+    stopping: bool
+    accepts_at: u64
+}
+
+priv bundle LobbyHost = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Desk, dv.service_core.Callers }
+
+priv fn empty_seat() -> Seat {
+    Seat {
+        token: 0, raw: -1, phase: .Free, watched: 0, received: std.bytes.Bytes.new(), ahead: std.bytes.Bytes.new(), scanned: 0, used: false, out: nothing_out(),
+        close: false, linger: false, until: 0, drained: 0, session: .None,
+    }
+}
+
+priv fn interest_of(want: u8) -> std.sys.Interest {
+    if want == WATCH_READ { return std.sys.Interest.of(.Readable) }
+    if want == WATCH_WRITE { return std.sys.Interest.of(.Writable) }
+    std.sys.Interest.of(.Readable).with(.Writable)
+}
+
+priv fn watch(mut floor: Floor, index: u64, mut poller: std.sys.Poller, want: u8) needs { LobbyHost } {
+    let watched = floor.seats[index].watched
+    if watched == want { return () }
+    let raw = floor.seats[index].raw
+    let token = std.sys.Token { raw: floor.seats[index].token }
+    let changed = if want == 0 {
+        try std.sys.Poll.deregister(mut poller, raw)
+    } else if watched == 0 {
+        try std.sys.Poll.register(mut poller, raw, token, interest_of(want))
+    } else {
+        try std.sys.Poll.modify(mut poller, raw, token, interest_of(want))
+    }
+    floor.seats[index].watched = want
+    if changed is .Err(_) && want != 0 { leave(mut floor, index, mut poller) }
+}
+
+priv fn leave(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    if floor.seats[index].phase == .Free { return () }
+    if floor.seats[index].watched != 0 { let _ = try std.sys.Poll.deregister(mut poller, floor.seats[index].raw) }
+    if floor.seats[index].phase == .Lingering { floor.lingering -= 1 }
+    if floor.seats[index].phase == .Multiplexed { dv.service_core.Callers.leave(floor.seats[index].token, false) }
+    close_raw(floor.seats[index].raw)
+    floor.seats[index] = empty_seat()
+    floor.free.push(index)
+    floor.open -= 1
+}
+
+priv fn seat_client(mut floor: Floor, mut poller: std.sys.Poller, raw: i32) needs { LobbyHost } {
+    let index = floor.free.pop() ?? floor.seats.len()
+    if index == floor.seats.len() { floor.seats.push(empty_seat()) }
+    floor.serial = (floor.serial + 1) % (SEAT_BITS - 1)
+    floor.open += 1
+    floor.seats[index].token = floor.serial * SEAT_BITS + index
+    floor.seats[index].raw = raw
+    floor.seats[index].phase = .Reading
+    watch(mut floor, index, mut poller, WATCH_READ)
+}
+
+priv fn is_lost_client(kind: std.sys.IoKind) -> bool {
+    kind is .Other { code: 4 } | .Other { code: 103 } | .Other { code: 104 } | .Other { code: 111 }
+}
+
+priv fn accept_clients(mut floor: Floor, listener: std.os.Fd, mut poller: std.sys.Poller) needs { LobbyHost } {
+    for _ in 0..MAX_ACCEPTS {
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(peer) => {
+                let raw = std.os.into_raw(move peer)
+                if floor.stopping { close_raw(raw) } else { seat_client(mut floor, mut poller, raw) }
+            }
+            .Err(problem) => {
+                if problem.kind is .WouldBlock { return () }
+                if is_lost_client(problem.kind) { continue }
+                let _ = try std.sys.Poll.deregister_fd(mut poller, listener.borrow())
+                floor.accepts_at = std.sys.Clock.now() + ACCEPT_PAUSE_NS
+                return ()
+            }
+        }
+    }
+}
+
+priv fn watch_listener(listener: std.os.Fd, mut poller: std.sys.Poller) -> bool needs { LobbyHost } {
+    (try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+priv fn finish_answer(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    if !floor.seats[index].close && !floor.stopping {
+        floor.seats[index].phase = .Reading
+        floor.seats[index].used = true
+        floor.seats[index].out = nothing_out()
+        watch(mut floor, index, mut poller, WATCH_READ)
+        if floor.seats[index].phase == .Reading { read_head(mut floor, index, mut poller) }
+        return ()
+    }
+    if !floor.seats[index].linger { return leave(mut floor, index, mut poller) }
+    let fd = std.os.from_raw(floor.seats[index].raw)
+    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+    floor.seats[index].phase = .Lingering
+    floor.seats[index].until = std.sys.Clock.now() + LINGER_NS
+    floor.lingering += 1
+    watch(mut floor, index, mut poller, WATCH_READ)
+}
+
+priv fn send_answer(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    match send_out(floor.seats[index].raw, mut floor.seats[index].out) {
+        .Done => finish_answer(mut floor, index, mut poller),
+        .Broken => leave(mut floor, index, mut poller),
+        .Waiting => {
+            floor.seats[index].phase = .Writing
+            watch(mut floor, index, mut poller, WATCH_WRITE)
+        }
+    }
+}
+
+priv fn preface_match(seat: Seat) -> Option<bool> {
+    let preface = std.bytes.of_str(H2_PREFACE_TEXT)
+    let size = std.num.min(seat.received.len(), preface.len())
+    if !std.bytes.eq(seat.received.view_of()[0..size], preface[0..size]) { return .Some(false) }
+    if size == preface.len() { .Some(true) } else { .None }
+}
+
+priv fn send_away(mut floor: Floor, index: u64, mut poller: std.sys.Poller, move head: RequestHead) needs { LobbyHost } {
+    floor.seats[index].received.consume(head.end)
+    if head.chunked || head.content_length > floor.seats[index].received.len() { watch(mut floor, index, mut poller, 0) }
+    if floor.seats[index].phase == .Free { return () }
+    let received = std.mem.replace<std.bytes.Bytes>(mut floor.seats[index].received, std.bytes.Bytes.new())
+    floor.seats[index].phase = .Away
+    floor.running += 1
+    Desk.hand(Work.Exchange { seat: floor.seats[index].token, raw: floor.seats[index].raw, received: move received, head: move head })
+}
+
+priv fn read_head(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    if floor.seats[index].received.is_empty() {
+        floor.seats[index].scanned = 0
+        return ()
+    }
+    if !floor.seats[index].used {
+        match preface_match(floor.seats[index]) {
+            .None => return (),
+            .Some(true) => return open_session(mut floor, index, mut poller),
+            .Some(false) => {}
+        }
+    }
+    let scan = scan_head(floor.seats[index].received.view_of(), mut floor.seats[index].scanned)
+    match move scan {
+        .Partial => {}
+        .Whole { head } => send_away(mut floor, index, mut poller, move head),
+        .Refused { status } => {
+            if floor.seats[index].received.view_of().starts_with(std.bytes.of_str(H2_PREFACE_TEXT)) { return leave(mut floor, index, mut poller) }
+            floor.seats[index].close = true
+            floor.seats[index].linger = true
+            floor.seats[index].out = refusal_of(status)
+            send_answer(mut floor, index, mut poller)
+        }
+    }
+}
+
+priv fn drain_seat(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    let sink = std.bytes.Bytes.new()
+    let ended = receive_now(floor.seats[index].raw, mut sink) is .Ended
+    floor.seats[index].drained += sink.len()
+    if ended || floor.seats[index].drained > MAX_LINGER_BYTES { leave(mut floor, index, mut poller) }
+}
+
+priv fn watch_caller(mut floor: Floor, index: u64, mut poller: std.sys.Poller) needs { LobbyHost } {
+    match receive_now(floor.seats[index].raw, mut floor.seats[index].ahead) {
+        .Waiting => return (),
+        .Some => {}
+        .Ended => dv.service_core.Callers.leave(floor.seats[index].token, true),
+    }
+    watch(mut floor, index, mut poller, 0)
+}
+
+priv fn attend(mut floor: Floor, event: std.sys.PollEvent, mut poller: std.sys.Poller) needs { LobbyHost } {
+    let index = event.token.raw % SEAT_BITS
+    if index >= floor.seats.len() || floor.seats[index].token != event.token.raw { return () }
+    match floor.seats[index].phase {
+        .Free => {}
+        .Away => watch_caller(mut floor, index, mut poller),
+        .Writing => send_answer(mut floor, index, mut poller),
+        .Lingering => drain_seat(mut floor, index, mut poller),
+        .Multiplexed => attend_session(mut floor, index, mut poller, event.readable || event.hangup || event.error),
+        .Reading => {
+            match receive_now(floor.seats[index].raw, mut floor.seats[index].received) {
+                .Some => read_head(mut floor, index, mut poller),
+                .Waiting => {}
+                .Ended => leave(mut floor, index, mut poller),
+            }
+        }
+    }
+}
+
+priv fn seat_of(floor: Floor, token: u64) -> Option<u64> {
+    let index = token % SEAT_BITS
+    if index < floor.seats.len() && floor.seats[index].token == token { .Some(index) } else { .None }
+}
+
+priv fn open_letter(mut floor: Floor, mut poller: std.sys.Poller, move letter: Mail) needs { LobbyHost } {
+    match move letter {
+        .Answered { seat, received, out, progress, close, linger } => {
+            floor.running -= 1
+            let .Some(index) = seat_of(floor, seat) else { return () }
+            floor.seats[index].received = move received
+            floor.seats[index].received.push_bytes(floor.seats[index].ahead.view_of())
+            floor.seats[index].ahead = std.bytes.Bytes.new()
+            floor.seats[index].out = move out
+            floor.seats[index].close = close
+            floor.seats[index].linger = linger
+            match progress {
+                .Done => finish_answer(mut floor, index, mut poller),
+                .Broken => leave(mut floor, index, mut poller),
+                .Waiting => {
+                    floor.seats[index].phase = .Writing
+                    watch(mut floor, index, mut poller, WATCH_WRITE)
+                }
+            }
+        }
+        .Replied { seat, stream, head_only, response } => {
+            floor.running -= 1
+            if seat_of(floor, seat) is .Some(index) { answer_session(mut floor, index, mut poller, stream, head_only, move response) }
+        }
+        .Consumed { seat, stream, count } => {
+            if seat_of(floor, seat) is .Some(index) { credit_session(mut floor, index, mut poller, stream, count) }
+        }
+    }
+}
+
+priv fn is_idle(seat: Seat) -> bool {
+    seat.phase == .Reading && (seat.used || seat.received.is_empty() || preface_match(seat) is .None)
+}
+
+priv fn begin_stop(mut floor: Floor, mut poller: std.sys.Poller) needs { LobbyHost } {
+    floor.stopping = true
+    for index in 0..floor.seats.len() {
+        if is_idle(floor.seats[index]) { leave(mut floor, index, mut poller) }
+        if floor.seats[index].phase == .Multiplexed { stop_session(mut floor, index, mut poller) }
+    }
+}
+
+priv fn expire_seats(mut floor: Floor, mut poller: std.sys.Poller) needs { LobbyHost } {
+    let now = std.sys.Clock.now()
+    for index in 0..floor.seats.len() {
+        if floor.seats[index].phase == .Lingering && now >= floor.seats[index].until { leave(mut floor, index, mut poller) }
+    }
+}
+
+priv fn run_lobby(listener: std.os.Fd, mut poller: std.sys.Poller) needs { LobbyHost, Shutdown } {
+    let floor = Floor { seats: [], free: [], serial: 0, open: 0, lingering: 0, running: 0, boxes: 0, stopping: false, accepts_at: 0 }
+    let events: Vec<std.sys.PollEvent> = []
+    if !watch_listener(listener, mut poller) { return () }
+    loop {
+        if !floor.stopping && Shutdown.requested() { begin_stop(mut floor, mut poller) }
+        if floor.stopping && floor.open == 0 && floor.running == 0 { return () }
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(LOBBY_SLICE_NS))) is .Err(_) { return () }
+        for event in events {
+            if event.token.raw == LISTENER_TOKEN {
+                accept_clients(mut floor, listener, mut poller)
+            } else if event.token.raw != WAKER_TOKEN {
+                attend(mut floor, event, mut poller)
+            }
+        }
+        for letter in move Desk.collect() { open_letter(mut floor, mut poller, move letter) }
+        if floor.lingering > 0 { expire_seats(mut floor, mut poller) }
+        if floor.accepts_at > 0 && std.sys.Clock.now() >= floor.accepts_at {
+            floor.accepts_at = if watch_listener(listener, mut poller) { 0 } else { std.sys.Clock.now() + ACCEPT_PAUSE_NS }
+        }
+    }
+}

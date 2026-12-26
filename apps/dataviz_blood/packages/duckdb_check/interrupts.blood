@@ -1,0 +1,50 @@
+namespace dv.duckdb_check
+
+priv const LONG_READ: str = "SELECT count(*) FROM range(10000000) a, range(1000000) b"
+
+priv fn interrupt_after(handle: std.sync.Shared<dv.duckdb.Interrupter>, wait_ms: i64) -> u64 needs { dv.duckdb.Sys, std.tasks.Tasks } {
+    let sent: u64 = 0
+    std.tasks.sleep(std.time.Duration { ns: wait_ms * 1000000 }) catch { std.tasks.Cancelled {} => return sent }
+    while dv.duckdb.interrupt(handle) {
+        sent += 1
+        std.tasks.sleep(std.time.Duration { ns: 20000000 }) catch { std.tasks.Cancelled {} => return sent }
+    }
+    sent
+}
+
+priv fn stopped_reads(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.duckdb.Error } {
+    let handle = connection.interrupter()
+    let started = std.perf.now_ns()
+    let message = scope {
+        let timer = fork { interrupt_after(handle, 200) }
+        let found = rejected(connection, LONG_READ)
+        timer.cancel()
+        found
+    }
+    let waited = (std.perf.now_ns() - started) / 1000000
+    handle.release()
+    expect(message.contains("INTERRUPT"), "a running read is interrupted: $message")?
+    expect(waited >= 200 && waited < 5000, "the read stops near its deadline, after $waited ms")?
+    expect(connection.query("SELECT 1", [], 1)?.rows.len() == 1, "the connection answers after an interrupt")?
+}
+
+priv fn handles_after_close() needs { dv.duckdb.Sys, std.tasks.Tasks } fails { dv.duckdb.Error } {
+    for _ in 0..50u64 {
+        let connection = dv.duckdb.Connection.open(":memory:", [dv.duckdb.Setting { name: "threads", value: "1" }])?
+        let handle = connection.interrupter()
+        let copy = handle.share()
+        let live = dv.duckdb.interrupt(handle) && dv.duckdb.interrupt(copy)
+        handle.release()
+        scope {
+            let first = fork { while dv.duckdb.interrupt(copy) {} }
+            let second = fork { while dv.duckdb.interrupt(copy) {} }
+            dv.duckdb.Connection.close(move connection)
+            first.join_ok()
+            second.join_ok()
+        }
+        let after = dv.duckdb.interrupt(copy)
+        copy.release()
+        expect(live, "handles reach an open connection")?
+        expect(!after, "a handle does nothing after its connection closed")?
+    }
+}

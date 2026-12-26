@@ -1,0 +1,294 @@
+namespace dv.pbip_exporter
+
+priv fn column_target(entity: str, property: str) -> FilterTarget {
+    FilterTarget { kind: "column", entity: entity.clone(), property: property.clone() }
+}
+
+pub fn Export.metric_named(x: Export, name: str) -> Option<Metric> {
+    for metric in x.model.metrics {
+        if metric.name == name { return .Some(metric.clone()) }
+    }
+    .None
+}
+
+pub fn Export.owners(x: Export, field: str) -> Vec<str> {
+    [entity.name.clone() for entity in x.model.entities if x.has_field(entity.name, field)]
+}
+
+priv fn Export.semantic_target(x: Export, target: Expression) -> Option<FilterTarget> {
+    if target.kind == "measure_ref" {
+        let .Some(metric) = x.metric_named(target.name) else { return .None }
+        return .Some(FilterTarget { kind: "measure", entity: x.metric_home(metric), property: metric.name.clone() })
+    }
+    if target.kind != "field_ref" { return .None }
+    if !target.entity.is_empty() && x.has_field(target.entity, target.name) {
+        return .Some(column_target(target.entity, target.name))
+    }
+    let owners = x.owners(target.name)
+    if owners.len() == 1 { .Some(column_target(owners[0], target.name)) } else { .None }
+}
+
+priv fn Export.interaction_target(x: Export, name: str) -> Option<FilterTarget> {
+    if split_pair(name, ".") is .Some(parts) {
+        if x.has_field(parts.0, parts.1) { return .Some(column_target(parts.0, parts.1)) }
+    }
+    let owners = x.owners(name)
+    let metric = x.metric_named(name)
+    let is_parameter = false
+    for parameter in x.model.parameters {
+        if parameter.name == name { is_parameter = true }
+    }
+    let candidates = owners.len() + if metric.is_some() { 1 } else { 0 } + if is_parameter { 1 } else { 0 }
+    if candidates != 1 { return .None }
+    if !owners.is_empty() { return .Some(column_target(owners[0], name)) }
+    if metric is .Some(found) {
+        return .Some(FilterTarget { kind: "measure", entity: x.metric_home(found), property: found.name.clone() })
+    }
+    .Some(column_target("_Parameter_$name", "Value"))
+}
+
+priv fn Export.filter_note(mut x: Export, source: str, detail: str) {
+    x.approximate("filter", if source.is_empty() { "unnamed_filter" } else { source }, detail)
+}
+
+priv fn Export.native(mut x: Export, request: FilterRequest, target: Option<FilterTarget>) -> Option<std.json.Value> {
+    let source = if request.display_name.is_empty() { request.stable_key.clone() } else { request.display_name.clone() }
+    let .Some(found) = target else {
+        x.filter_note(source, "target field/measure is missing or ambiguous; filter not emitted to PBIR")
+        return .None
+    }
+    let outcome = filter_container(request, found) catch {
+        ExportError { message, .. } => {
+            x.filter_note(source, "invalid PBIR filter literal: $message")
+            return .None
+        }
+    }
+    if outcome.container.is_none() { x.filter_note(source, "${outcome.reason}; retained only in canonical IR") }
+    outcome.container
+}
+
+priv fn Export.semantic_filter(mut x: Export, filter: Filter, scope: str, mut items: Vec<std.json.Value>) {
+    let request = FilterRequest {
+        stable_key: "semantic:${filter.name}:$scope", display_name: filter.name.clone(), operator: filter.operator.clone(),
+        values: filter.values.clone(),
+    }
+    if x.native(request, x.semantic_target(filter.target)) is .Some(native) { items.push(native) }
+}
+
+priv fn condition_label(condition: Condition) -> str {
+    if condition.name.is_empty() { condition.filter_id.clone() } else { condition.name.clone() }
+}
+
+priv fn Export.interaction_filter(mut x: Export, condition: Condition, scope: str) -> Option<std.json.Value> {
+    let request = FilterRequest {
+        stable_key: "interaction:${condition.filter_id}:$scope", display_name: condition_label(condition),
+        operator: condition.operator.clone(), values: condition.values.clone(),
+    }
+    x.native(request, x.interaction_target(condition.target_field))
+}
+
+priv fn scope_tokens(applies_to: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in applies_to {
+        let trimmed = trim_text(item)
+        if !trimmed.is_empty() { out.push(trimmed) }
+    }
+    if out.is_empty() { out.push("report") }
+    out
+}
+
+priv fn page_matches(token: str, page: Page, index: u64) -> bool {
+    let lowered = dv.pycompat.casefold(token)
+    let candidate = if lowered.starts_with("page:") { trim_text(lowered[5..]) } else { lowered }
+    candidate == dv.pycompat.casefold(page.page_id) || candidate == dv.pycompat.casefold(page.name)
+        || candidate == dv.pycompat.casefold(page.display_name) || candidate == "$index"
+}
+
+priv fn visual_matches(token: str, visual_id: str) -> bool {
+    let lowered = dv.pycompat.casefold(token)
+    lowered.starts_with("visual:") && trim_text(lowered[7..]) == dv.pycompat.casefold(visual_id)
+}
+
+priv fn is_report_scope(token: str) -> bool {
+    let lowered = dv.pycompat.casefold(token)
+    lowered == "report" || lowered == "workbook"
+}
+
+priv fn is_known_scope(token: str, pages: Vec<Page>) -> bool {
+    let lowered = dv.pycompat.casefold(token)
+    if is_report_scope(token) || lowered.starts_with("page:") || lowered.starts_with("visual:") { return true }
+    for i in 0..pages.len() {
+        if page_matches(token, pages[i], i + 1) { return true }
+    }
+    false
+}
+
+pub fn Export.report_filters(mut x: Export, pages: Vec<Page>, interaction: Vec<Interaction>) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    for filter in x.model.filters.clone() {
+        let scopes = scope_tokens(filter.applies_to)
+        let applies = false
+        for scope in scopes {
+            if is_report_scope(scope) { applies = true }
+        }
+        if applies { x.semantic_filter(filter, "report", mut items) }
+        for scope in scopes {
+            if !is_known_scope(scope, pages) {
+                x.filter_note(filter.name, "unknown applies_to scope ${dv.pycompat.repr(scope)}; filter not widened to report scope")
+            }
+        }
+    }
+    for source in interaction {
+        let conditions = source.global_filters.clone()
+        for page in source.pages {
+            for condition in page.filters {
+                if condition.scope == "workbook" { conditions.push(condition.clone()) }
+            }
+        }
+        for condition in conditions {
+            if x.interaction_filter(condition, "report") is .Some(native) { items.push(native) }
+        }
+    }
+    items
+}
+
+pub fn Export.page_filters(mut x: Export, page: Page, index: u64, interaction: Vec<PageInteraction>) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    let scope = "page:${page.page_id}"
+    for filter in x.model.filters.clone() {
+        let applies = false
+        for token in scope_tokens(filter.applies_to) {
+            if page_matches(token, page, index) { applies = true }
+        }
+        if applies { x.semantic_filter(filter, scope, mut items) }
+    }
+    for source in interaction {
+        for condition in source.filters {
+            if condition.scope != "page" || !condition.target_visual_ids.is_empty() { continue }
+            if x.interaction_filter(condition, scope) is .Some(native) { items.push(native) }
+        }
+    }
+    items
+}
+
+priv fn Export.condition_applies(mut x: Export, condition: Condition, visual_id: str) -> bool {
+    if condition.is_interactive_slicer { return visual_id == condition.filter_id && !condition.values.is_empty() }
+    if has_text(condition.target_visual_ids, visual_id) { return true }
+    if condition.scope == "visual" && condition.target_visual_ids.is_empty() {
+        x.filter_note(
+            condition_label(condition),
+            "visual-scoped filter has no target_visual_ids; filter not widened to every visual",
+        )
+    }
+    false
+}
+
+pub fn Export.visual_filters(mut x: Export, visual_id: str, interaction: Vec<PageInteraction>) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    let scope = "visual:$visual_id"
+    for filter in x.model.filters.clone() {
+        let applies = false
+        for token in scope_tokens(filter.applies_to) {
+            if visual_matches(token, visual_id) { applies = true }
+        }
+        if applies { x.semantic_filter(filter, scope, mut items) }
+    }
+    for source in interaction {
+        for condition in source.filters {
+            if !x.condition_applies(condition, visual_id) { continue }
+            let .Some(native) = x.interaction_filter(condition, scope) else { continue }
+            if condition.is_interactive_slicer {
+                items.push(object_value([("filter", any_value(native, "filter")), ("selection", bool_value(true))]))
+            } else {
+                items.push(native)
+            }
+        }
+    }
+    items
+}
+
+priv fn Export.calculated_field_expression(x: Export, entity: str, field_name: str) -> Option<(str, Expression)> {
+    for candidate in x.model.entities {
+        if !entity.is_empty() && candidate.name != entity { continue }
+        for field in candidate.fields {
+            if field.name == field_name {
+                for expr in field.expression {
+                    return .Some((candidate.name.clone(), expr.clone()))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn Export.expression_uses_fixed(
+    x: Export,
+    expr: Expression,
+    mut seen_metrics: std.BTreeSet<str>,
+    mut seen_fields: std.BTreeSet<str>,
+) -> bool {
+    if expr.kind == "lod" && expr.name == "fixed" { return true }
+    if expr.kind == "measure_ref" {
+        if x.metric_named(expr.name) is .Some(metric) && seen_metrics.insert(metric.name.clone()) {
+            let found = x.expression_uses_fixed(metric.expression, mut seen_metrics, mut seen_fields)
+            let _ = seen_metrics.remove(metric.name)
+            if found { return true }
+        }
+    }
+    if expr.kind == "field_ref" {
+        if x.calculated_field_expression(expr.entity, expr.name) is .Some(found_field) {
+            let key = pair_key(found_field.0, expr.name)
+            if seen_fields.insert(key.clone()) {
+                let found = x.expression_uses_fixed(found_field.1, mut seen_metrics, mut seen_fields)
+                let _ = seen_fields.remove(key)
+                if found { return true }
+            }
+        }
+    }
+    for child in expr.children {
+        if x.expression_uses_fixed(child, mut seen_metrics, mut seen_fields) { return true }
+    }
+    false
+}
+
+pub fn Export.visual_uses_fixed(x: Export, visual: Visual) -> bool {
+    let seen_metrics = std.BTreeSet.new<str>()
+    let seen_fields = std.BTreeSet.new<str>()
+    for binding in visual.bindings {
+        if x.metric_named(binding.field_name) is .Some(metric) {
+            let _ = seen_metrics.insert(metric.name.clone())
+            let found = x.expression_uses_fixed(metric.expression, mut seen_metrics, mut seen_fields)
+            let _ = seen_metrics.remove(metric.name)
+            if found { return true }
+            continue
+        }
+        let target: Option<(str, Expression)> = .None
+        if split_pair(binding.field_name, ".") is .Some(parts) {
+            target = x.calculated_field_expression(parts.0, parts.1)
+        }
+        if target.is_none() {
+            target = x.calculated_field_expression("", binding.field_name)
+        }
+        if target is .Some(found_field) {
+            let key = pair_key(found_field.0, binding.field_name)
+            let _ = seen_fields.insert(key.clone())
+            let found = x.expression_uses_fixed(found_field.1, mut seen_metrics, mut seen_fields)
+            let _ = seen_fields.remove(key)
+            if found { return true }
+        }
+    }
+    false
+}
+
+pub fn Export.visual_has_context_filter(x: Export, page: Page, index: u64, visual_id: str) -> bool {
+    for filter in x.model.filters {
+        if !filter.context { continue }
+        for token in scope_tokens(filter.applies_to) {
+            if is_report_scope(token) || page_matches(token, page, index) || visual_matches(token, visual_id) {
+                return true
+            }
+        }
+    }
+    false
+}

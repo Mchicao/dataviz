@@ -1,0 +1,84 @@
+namespace dv.service_query
+
+priv struct Merging {
+    groups: u64
+    fields: std.BTreeMap<str, PhysicalField>
+    checks: Vec<Check>
+    ctes: Vec<str>
+    unions: Vec<str>
+    evaluated: Vec<str>
+    columns: Vec<str>
+    joins: str
+}
+
+priv fn add_checks(mut known: Vec<Check>, checks: Vec<Check>) {
+    for check in checks {
+        let repeated = false
+        for other in known { repeated = repeated || (other.sql == check.sql && other.message == check.message) }
+        if !repeated { known.push(check.clone()) }
+    }
+}
+
+priv fn add_part(mut out: Merging, mut part: Part, index: u64, counted: Vec<u64>, model: SemanticModel, manifests: [DatasetManifest], access: Access, mut b: Bindings) fails { dv.service_core.ServiceError } {
+    let own: Vec<DatasetManifest> = []
+    for view in part.plan.views {
+        if view >= manifests.len() { fail invalid() }
+        own.push(manifests[view].clone())
+    }
+    let source = build_source(mut part.plan, model, own, access, mut b)?
+    add_checks(mut out.checks, source.checks)
+    out.ctes.push("rows_$index AS (WITH ${joined(source.ctes, ",")} SELECT * FROM __secured)")
+    let rows = "__secured AS (SELECT * FROM rows_$index)"
+    let _ = source.ctes.try_pop()
+    source.ctes.push(rows.clone())
+    let names = output_names(part.plan.query)?
+    let sql = sql_scope(source.fields, part.plan.query)
+    for i in 0..names.len() {
+        let kind = kind_of(sql, part.plan.query.select[i].expression) ?? PhysicalType.Float64
+        out.fields.insert(names[i].clone(), PhysicalField { name: names[i].clone(), physical_type: kind })
+    }
+    let place = source.ctes.len()
+    let statement = context_statement(part.plan, model, sql, mut b, mut source.ctes, names)?
+    let keys = joined(["k$i" for i in 0..out.groups], ",")
+    if out.groups > 0 {
+        let driving = source.ctes[place].clone()
+        source.ctes[place] = "__groups AS (SELECT $keys,__snapshot_row FROM __merged)"
+        out.ctes.push("groups_$index AS (WITH $rows,$driving SELECT $keys FROM __groups)")
+        out.unions.push("SELECT $keys FROM groups_$index")
+        let equal: Vec<str> = ["p$index.\"__group_$i\" IS NOT DISTINCT FROM m.k$i" for i in 0..out.groups]
+        out.joins.push(" JOIN part_$index p$index ON ${joined(equal, " AND ")}")
+    } else {
+        out.joins.push(" CROSS JOIN part_$index p$index")
+    }
+    out.evaluated.push("part_$index AS (WITH ${joined(source.ctes, ",")} $statement)")
+    for column in part.columns {
+        let name = "p$index.\"__part_$column\""
+        out.columns.push(if counted.contains(column) { "nullif($name,0) AS \"__part_$column\"" } else { name })
+    }
+}
+
+priv fn compile_facts(mut plan: Plan, model: SemanticModel, manifests: [DatasetManifest], access: Access, mut b: Bindings) -> Compiled fails { dv.service_core.ServiceError } {
+    let groups: u64 = 0
+    for key in plan.query.group_by {
+        if key.name.starts_with("__group_") { groups += 1 }
+    }
+    let out = Merging {
+        groups, fields: std.BTreeMap.new<str, PhysicalField>(), checks: [], ctes: [], unions: [], evaluated: [],
+        columns: ["m.k$i AS \"__group_$i\"" for i in 0..groups], joins: "",
+    }
+    for i in 0..plan.parts.len() { add_part(mut out, mut plan.parts[i], i, plan.counted, model, manifests, access, mut b)? }
+    let keys = joined(["k$i" for i in 0..groups], ",")
+    out.ctes.push(if groups > 0 {
+        "__merged AS (SELECT $keys,row_number() OVER (ORDER BY $keys) AS __snapshot_row FROM (${joined(out.unions, " UNION ")}))"
+    } else {
+        "__merged AS (SELECT 0 AS __snapshot_row)"
+    })
+    out.ctes.append_cloned(out.evaluated)
+    out.ctes.push("__secured AS (SELECT ${joined(out.columns, ",")},m.__snapshot_row FROM __merged m${out.joins})")
+    let names = output_names(plan.query)?
+    let body = context_statement(plan, model, sql_scope(out.fields, plan.query), mut b, mut out.ctes, names)?
+    let statement = "WITH ${joined(out.ctes, ",")} $body"
+    if statement.len() > MAX_STATEMENT_BYTES { fail too_large("Query compiler output exceeds byte budget.") }
+    let used = keep_used(mut b, statement)
+    Compiled { statement: used, columns: names, params: Bindings { items: b.items.clone() }, maps: [], checks: out.checks }
+}

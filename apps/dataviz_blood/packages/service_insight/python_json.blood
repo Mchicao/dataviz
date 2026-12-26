@@ -1,0 +1,71 @@
+namespace dv.service_insight
+
+priv struct PythonStyle {
+    sort_keys: bool
+    ensure_ascii: bool
+}
+
+priv fn push_unit(mut out: str, unit: u32) {
+    out.push("\\u")
+    for shift in [4096u32, 256u32, 16u32, 1u32] { out.push(hex_digit(unit / shift % 16)) }
+}
+
+priv fn push_python_string(mut out: str, text: str, ensure_ascii: bool) {
+    let quoted = ""
+    push_json_string(mut quoted, text)
+    if !ensure_ascii {
+        out.push(quoted)
+        return ()
+    }
+    for (at, c) in quoted.char_indices() {
+        if c < 0x7f {
+            out.push(quoted[at..at + 1])
+        } else if c < 0x10000 {
+            push_unit(mut out, c)
+        } else {
+            push_unit(mut out, 0xd800 + (c - 0x10000) / 1024)
+            push_unit(mut out, 0xdc00 + (c - 0x10000) % 1024)
+        }
+    }
+}
+
+priv fn push_python(mut out: str, value: std.json.Value, style: PythonStyle) {
+    match value {
+        .Null => out.push("null"),
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" }),
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) && finite_number(number.text) is .Some(found) {
+                out.push(dv.pycompat.float_repr(found))
+            } else {
+                out.push(number.text)
+            }
+        }
+        .Str { value: content } => push_python_string(mut out, content, style.ensure_ascii),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                push_python(mut out, items.get(i), style)
+            }
+            out.push("]")
+        }
+        .Object { .. } => {
+            let keys = keys_of(value)
+            if style.sort_keys { keys = sorted_set(keys) }
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                push_python_string(mut out, keys[i], style.ensure_ascii)
+                out.push(": ")
+                push_python(mut out, member(value, keys[i]), style)
+            }
+            out.push("}")
+        }
+    }
+}
+
+priv fn python_json(value: std.json.Value, sort_keys: bool, ensure_ascii: bool) -> str {
+    let out = ""
+    push_python(mut out, value, PythonStyle { sort_keys, ensure_ascii })
+    out
+}

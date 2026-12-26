@@ -1,0 +1,359 @@
+namespace dv.dax_parser.calendar_table
+
+pub struct Unsupported {}
+
+priv const TEXT: u64 = 4096
+priv const EPOCH: i64 = -25569
+priv const DAY_MILLIS: f64 = 86400000.0
+priv const DAY_NANOS: f64 = 86400000000000.0
+priv const FIRST_SERIAL: f64 = -657434.0
+priv const END_SERIAL: f64 = 2958466.0
+priv const MONTH_SPAN: i64 = 32767
+
+priv enum Scalar {
+    Blank
+    Bool { value: bool }
+    Int { value: i64 }
+    Real { value: f64 }
+    Date { value: f64 }
+    Text { value: str }
+}
+
+@derive(Copy, Eq)
+priv enum Binary {
+    Or
+    And
+    Equal
+    NotEqual
+    Less
+    LessEqual
+    Greater
+    GreaterEqual
+    Concat
+    Add
+    Subtract
+    Multiply
+    Divide
+}
+
+@derive(Copy, Eq)
+priv enum Interval {
+    Day
+    Month
+    Quarter
+    Year
+}
+
+@derive(Copy, Eq)
+priv enum Function {
+    Blank
+    Date
+    Year
+    Quarter
+    Month
+    Day
+    Weekday
+    Weeknum
+    Difference { interval: Interval }
+    Format
+    Left
+    Right
+    RoundDown
+    Int
+    IsBlank
+}
+
+priv fn kind_of(value: Scalar) -> Option<u64> {
+    match value {
+        .Blank => .None,
+        .Bool { .. } => .Some(0),
+        .Int { .. } => .Some(1),
+        .Real { .. } => .Some(1),
+        .Date { .. } => .Some(2),
+        .Text { .. } => .Some(3),
+    }
+}
+
+priv fn stamp(serial: f64) -> dv.dax_parser.dates.Moment {
+    let millis = std.f64.round(serial * DAY_MILLIS).to_i64()
+    let day = dv.dax_parser.dates.floor_div(millis, 86400000)
+    let rest = dv.dax_parser.dates.floor_mod(millis, 86400000)
+    dv.dax_parser.dates.Moment { day: day + EPOCH, nanos: rest.to_u64() * 1000000 }
+}
+
+priv fn to_json(value: Scalar) -> std.json.Value {
+    match value {
+        .Blank => .Null,
+        .Bool { value: flag } => .Bool(flag),
+        .Int { value: whole } => std.json.Value.from_i64(whole),
+        .Real { value: real } => dv.dax_parser.reals.json(real) ?? std.json.Value.Null,
+        .Text { value: text } => .Str(text.clone()),
+        .Date { value: serial } => .Str(dv.dax_parser.dates.stamp_text(stamp(serial))),
+    }
+}
+
+priv fn checked_date(serial: f64) -> Scalar fails { Unsupported } {
+    if !(serial >= FIRST_SERIAL && serial < END_SERIAL) || (serial < 0.0 && std.f64.trunc(serial) != serial) { fail Unsupported {} }
+    .Date(serial)
+}
+
+priv fn checked_real(value: f64) -> Scalar fails { Unsupported } {
+    if !std.f64.is_finite(value) { fail Unsupported {} }
+    .Real(value)
+}
+
+priv fn checked_int(value: Option<i64>) -> Scalar fails { Unsupported } {
+    let .Some(whole) = value else { fail Unsupported {} }
+    .Int(whole)
+}
+
+priv fn number_of(value: Scalar) -> f64 fails { Unsupported } {
+    match value {
+        .Int { value: whole } => whole.to_f64(),
+        .Real { value: real } => real,
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn day_value(value: Scalar) -> i64 fails { Unsupported } {
+    let .Date { value: serial } = value else { fail Unsupported {} }
+    std.f64.floor(serial).to_i64() + EPOCH
+}
+
+priv fn text_of(value: Scalar) -> str fails { Unsupported } {
+    match value {
+        .Blank => "",
+        .Int { value: whole } => "$whole",
+        .Text { value: text } => text.clone(),
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn parse_date(raw: str) -> Scalar fails { Unsupported } {
+    let size = raw.len()
+    if size != 10 && size != 19 && (size < 21 || size > 29) { fail Unsupported {} }
+    let .Some(day) = dv.dax_parser.dates.day_at(raw, 0) else { fail Unsupported {} }
+    let days = (day - EPOCH).to_f64()
+    if size == 10 { return checked_date(days)? }
+    if (raw.byte(10) != 'T' && raw.byte(10) != ' ') || raw.byte(13) != ':' || raw.byte(16) != ':' { fail Unsupported {} }
+    let nanos = clock_of(raw)
+    let .Some(found) = nanos else { fail Unsupported {} }
+    checked_date(days + found.to_f64() / DAY_NANOS)?
+}
+
+priv fn clock_of(raw: str) -> Option<u64> {
+    let .Some(hour) = dv.dax_parser.dates.digits_at(raw, 11, 2) else { return .None }
+    let .Some(minute) = dv.dax_parser.dates.digits_at(raw, 14, 2) else { return .None }
+    let .Some(second) = dv.dax_parser.dates.digits_at(raw, 17, 2) else { return .None }
+    let .Some(fraction) = dv.dax_parser.dates.fraction_at(raw, 19) else { return .None }
+    if fraction.end != raw.len() { return .None }
+    dv.dax_parser.dates.clock_nanos(hour, minute, second, fraction.nanos)
+}
+
+priv fn signed(negative: bool, value: Scalar) -> Scalar fails { Unsupported } {
+    match value {
+        .Int { value: whole } => {
+            if !negative { return .Int(whole) }
+            let opposite: Option<i64> = try whole.checked_neg()
+            checked_int(opposite)?
+        }
+        .Real { value: real } => .Real(if negative { -real } else { real }),
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn arithmetic(op: Binary, left: Scalar, right: Scalar) -> Scalar fails { Unsupported } {
+    if left is .Int { value: a } && right is .Int { value: b } && op != Binary.Divide {
+        let found: Option<i64> = match op {
+            .Add => try a.checked_add(b),
+            .Subtract => try a.checked_sub(b),
+            _ => try a.checked_mul(b),
+        }
+        return checked_int(found)?
+    }
+    if left is .Date { value: a } {
+        if op == Binary.Subtract && right is .Date { value: b } { return checked_date(a - b)? }
+        let b = number_of(right)?
+        return match op {
+            .Subtract => checked_date(a - b)?,
+            .Add => checked_date(a + b)?,
+            .Divide => checked_real(a / b)?,
+            _ => fail Unsupported {},
+        }
+    }
+    if op == Binary.Add && right is .Date { value: b } { return checked_date(b + number_of(left)?)? }
+    let a = number_of(left)?
+    let b = number_of(right)?
+    checked_real(match op {
+        .Add => a + b,
+        .Subtract => a - b,
+        .Multiply => a * b,
+        _ => a / b,
+    })?
+}
+
+priv fn order(left: Scalar, right: Scalar) -> Ordering fails { Unsupported } {
+    if left is .Int { value: a } && right is .Int { value: b } { return a.cmp(b) }
+    if left is .Date { value: a } && right is .Date { value: b } { return real_order(a, b) }
+    real_order(number_of(left)?, number_of(right)?)
+}
+
+priv fn real_order(left: f64, right: f64) -> Ordering {
+    if left < right { .Less } else if left > right { .Greater } else { .Equal }
+}
+
+priv fn equal(left: Scalar, right: Scalar) -> bool fails { Unsupported } {
+    if left is .Bool { value: a } && right is .Bool { value: b } { return a == b }
+    if left is .Text { value: a } && right is .Text { value: b } {
+        if !dv.dax_parser.chars.is_ascii_text(a) || !dv.dax_parser.chars.is_ascii_text(b) { fail Unsupported {} }
+        return dv.dax_parser.chars.same_ascii(a, b)
+    }
+    order(left, right)? == Ordering.Equal
+}
+
+priv fn binary(op: Binary, left: Scalar, right: Scalar) -> Scalar fails { Unsupported } {
+    match op {
+        .Equal => .Bool(equal(left, right)?),
+        .NotEqual => .Bool(!equal(left, right)?),
+        .Less => .Bool(order(left, right)? == Ordering.Less),
+        .LessEqual => .Bool(order(left, right)? != Ordering.Greater),
+        .Greater => .Bool(order(left, right)? == Ordering.Greater),
+        .GreaterEqual => .Bool(order(left, right)? != Ordering.Less),
+        .Concat => {
+            let joined = text_of(left)?
+            joined.push(text_of(right)?)
+            if joined.len() > TEXT { fail Unsupported {} }
+            .Text(joined)
+        }
+        _ => arithmetic(op, left, right)?,
+    }
+}
+
+priv fn construct(year: i64, month: i64, offset: i64) -> Scalar fails { Unsupported } {
+    if year < 1900 || year > 9999 || month < -MONTH_SPAN || month > MONTH_SPAN || offset < -MONTH_SPAN || offset > MONTH_SPAN {
+        fail Unsupported {}
+    }
+    let months = year * 12 + month - 1
+    let first = dv.dax_parser.dates.day_of(dv.dax_parser.dates.floor_div(months, 12), dv.dax_parser.dates.floor_mod(months, 12) + 1, 1)
+    let .Some(day) = first else { fail Unsupported {} }
+    checked_date((day - EPOCH + offset - 1).to_f64())?
+}
+
+priv fn week(day: i64, system: i64) -> i64 fails { Unsupported } {
+    let ordinal = dv.dax_parser.dates.ordinal(day)
+    let first = dv.dax_parser.dates.weekday(day - ordinal).to_i64()
+    match system {
+        1 => (ordinal + (first + 1) % 7) / 7 + 1,
+        2 => (ordinal + first) / 7 + 1,
+        21 => dv.dax_parser.dates.iso_week(day),
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn position(interval: Interval, day: i64) -> i64 {
+    let parts = dv.dax_parser.dates.parts(day)
+    match interval {
+        .Day => day,
+        .Month => parts.year * 12 + parts.month - 1,
+        .Quarter => parts.year * 4 + (parts.month - 1) / 3,
+        .Year => parts.year,
+    }
+}
+
+priv fn padded_whole(value: i64, mask: str) -> str fails { Unsupported } {
+    if value < 0 || mask.len() > 18 { fail Unsupported {} }
+    for i in 0..mask.len() { if mask.byte(i) != '0' { fail Unsupported {} } }
+    let out = ""
+    std.text.push_u64_pad_start(mut out, value.to_u64(), mask.len(), std.text.Char('0'))
+    out
+}
+
+priv fn format_value(value: Scalar, mask: str) -> str fails { Unsupported } {
+    if mask.is_empty() || mask.len() > 64 { fail Unsupported {} }
+    if value is .Int { value: whole } { return padded_whole(whole, mask)? }
+    let day = day_value(value)?
+    if mask.len() == 1 { fail Unsupported {} }
+    let fields = false
+    for i in 0..mask.len() {
+        if dv.dax_parser.tokens.is_symbol(mask.byte(i), "yYmMdD") {
+            fields = true
+        } else if !dv.dax_parser.tokens.is_symbol(mask.byte(i), " -/,") {
+            fail Unsupported {}
+        }
+    }
+    if !fields { return mask.clone() }
+    let marks = dv.dax_parser.format_pattern.date_pattern(mask) catch { dv.dax_parser.format_pattern.Unsupported { .. } => fail Unsupported {} }
+    dv.dax_parser.format_pattern.date_text(marks, day)
+}
+
+priv fn cut(source: str, count: i64, right: bool) -> Scalar fails { Unsupported } {
+    if count < 0 { fail Unsupported {} }
+    let total: u64 = 0
+    for c in source.chars() { total += 1 }
+    let wanted = count.to_u64()
+    let skipped = if right && total > wanted { total - wanted } else { 0 }
+    let out = ""
+    let index: u64 = 0
+    for c in source.chars() {
+        if index >= skipped && index - skipped < wanted { out.push_char(c) }
+        index += 1
+    }
+    .Text(out)
+}
+
+priv fn whole_argument(args: Vec<Scalar>, index: u64) -> i64 fails { Unsupported } {
+    let .Int { value: whole } = args[index] else { fail Unsupported {} }
+    whole
+}
+
+priv fn floored(value: Scalar) -> i64 fails { Unsupported } {
+    let real: f64 = match value {
+        .Int { value: whole } => return whole,
+        .Real { value: found } => found,
+        .Date { value: found } => found,
+        _ => fail Unsupported {},
+    }
+    let floor = std.f64.floor(real)
+    if std.f64.abs(floor) > dv.dax_parser.reals.LARGEST_EXACT { fail Unsupported {} }
+    floor.to_i64()
+}
+
+priv fn weekday_number(day: i64, system: i64) -> i64 fails { Unsupported } {
+    let monday = dv.dax_parser.dates.weekday(day).to_i64()
+    match system {
+        1 => (monday + 1) % 7 + 1,
+        2 => monday + 1,
+        3 => monday,
+        _ => fail Unsupported {},
+    }
+}
+
+priv fn apply(function: Function, args: Vec<Scalar>) -> Scalar fails { Unsupported } {
+    match function {
+        .Blank => .Blank,
+        .IsBlank => .Bool(args[0] is .Blank),
+        .Date => construct(whole_argument(args, 0)?, whole_argument(args, 1)?, whole_argument(args, 2)?)?,
+        .Format => {
+            let .Text { value: mask } = args[1] else { fail Unsupported {} }
+            .Text(format_value(args[0], mask)?)
+        }
+        .Left => cut(text_of(args[0])?, whole_argument(args, 1)?, false)?,
+        .Right => cut(text_of(args[0])?, whole_argument(args, 1)?, true)?,
+        .RoundDown => {
+            if whole_argument(args, 1)? != 0 { fail Unsupported {} }
+            match args[0] {
+                .Real { value: real } => .Real(std.f64.trunc(real)),
+                .Int { value: whole } => .Int(whole),
+                _ => fail Unsupported {},
+            }
+        }
+        .Int => .Int(floored(args[0])?),
+        .Year => .Int(dv.dax_parser.dates.parts(day_value(args[0])?).year),
+        .Quarter => .Int((dv.dax_parser.dates.parts(day_value(args[0])?).month - 1) / 3 + 1),
+        .Month => .Int(dv.dax_parser.dates.parts(day_value(args[0])?).month),
+        .Day => .Int(dv.dax_parser.dates.parts(day_value(args[0])?).day),
+        .Weekday => .Int(weekday_number(day_value(args[0])?, whole_argument(args, 1)?)?),
+        .Weeknum => .Int(week(day_value(args[0])?, whole_argument(args, 1)?)?),
+        .Difference { interval } => .Int(position(interval, day_value(args[1])?) - position(interval, day_value(args[0])?)),
+    }
+}

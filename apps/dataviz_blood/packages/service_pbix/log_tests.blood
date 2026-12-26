@@ -1,0 +1,47 @@
+namespace dv.service_pbix
+
+priv shareable service Lines {
+    fn add(text: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer Lines.Memory: Lines {
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+
+    fn add(text: str) { state.with({ mut held => held.push(text.clone()) }) }
+    fn all() -> Vec<str> { state.with({ mut held => held.clone() }) }
+}
+
+priv layer PbixLog.Recorded: std.Log needs { Lines } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = "${level.as_str()} $msg"
+        for i in 0..fields.len() {
+            if fields[i] is .Str(key, value) { out.push(" $key=$value") }
+            if fields[i] is .Uint(key, value) { out.push(" $key=$value") }
+        }
+        Lines.add(out)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+test "a refusal logs the reason that its answer hides" {
+    provide { Lines.Memory, PbixLog.Recorded } {
+        let refused = PbixModelError.budget("max_rows").to_service_error()
+        assert refused.status == 413 && !refused.message.contains("max_rows")
+        let _ = PbixModelError.failed("IOError").to_service_error()
+        assert Lines.all() == ["info pbix_model_rejected code=budget error=max_rows", "error pbix_model_rejected code=failed error=IOError"]
+    }
+}
+
+test "invalid measures are logged by reason and never by name" {
+    provide { Lines.Memory, PbixLog.Recorded } {
+        let measures = "[{\"table\":\"T\",\"name\":\"Private\",\"reason\":\"measure_state_other\"},{\"table\":\"T\",\"name\":\"B\",\"reason\":\"measure_state_no_data\"}]"
+        log_invalid_measures(parse_document("{\"invalid_measures\":$measures}")?)
+        log_invalid_measures(parse_document("{}")?)
+        assert Lines.all() == ["info pbix_model_invalid_measures count=2 reasons=measure_state_no_data,measure_state_other"]
+    }
+}

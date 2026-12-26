@@ -1,0 +1,227 @@
+namespace dv.service_motion
+
+pub const MOTION_SCHEMA_VERSION: str = "1.0.0"
+pub const MAX_SCENES: u64 = 30
+
+priv const MAX_TIMELINE_SECONDS: f64 = 180.0
+priv const SLUG_PROBLEM: str = "String should match pattern '^[a-z][a-z0-9_]{0,63}$$'"
+priv const SPEC_FIELDS: [str; 12] = [
+    "schema_version",
+    "motion_id",
+    "snapshot_id",
+    "snapshot_hash",
+    "title",
+    "format",
+    "fps",
+    "background",
+    "foreground",
+    "accent",
+    "audio",
+    "scenes",
+]
+priv const SCENE_FIELDS: [str; 7] = ["scene_id", "kind", "title", "annotation", "duration_seconds", "binding", "bar_maximum"]
+priv const BINDING_FIELDS: [str; 3] = ["row", "column", "evidence_id"]
+
+@derive(Copy, Eq)
+pub enum Format {
+    Landscape
+    Portrait
+    Square
+}
+
+pub fn Format.as_str(format: Format) -> str {
+    match format {
+        .Landscape => "landscape",
+        .Portrait => "portrait",
+        .Square => "square",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SceneKind {
+    Metric
+    Bar
+}
+
+pub fn SceneKind.as_str(kind: SceneKind) -> str {
+    match kind {
+        .Metric => "metric",
+        .Bar => "bar",
+    }
+}
+
+@derive(Eq)
+pub struct MotionBinding {
+    pub row: i64
+    pub column: str
+    pub evidence_id: str
+}
+
+@derive(Eq)
+pub struct MotionScene {
+    pub scene_id: str
+    pub kind: SceneKind
+    pub title: str
+    pub annotation: str
+    pub duration_seconds: f64
+    pub binding: MotionBinding
+    pub bar_maximum: Option<f64>
+}
+
+@derive(Eq)
+pub struct MotionSpec {
+    pub motion_id: str
+    pub snapshot_id: str
+    pub snapshot_hash: str
+    pub title: str
+    pub format: Format
+    pub fps: i64
+    pub background: str
+    pub foreground: str
+    pub accent: str
+    pub scenes: Vec<MotionScene>
+}
+
+priv fn binding_from(value: std.json.Value) -> MotionBinding fails { dv.service_core.ServiceError } {
+    check_fields(value, BINDING_FIELDS)?
+    let row = strict_int(required(value, "row")?)?
+    if row < 0 || row > 9999 { fail invalid("Input should be less than or equal to 9999") }
+    let column = reference(required(value, "column")?)?
+    MotionBinding { row, column, evidence_id: reference(required(value, "evidence_id")?)? }
+}
+
+priv fn float_or(value: std.json.Value, key: str, default: f64) -> f64 fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { return default }
+    lax_float(found)?
+}
+
+priv fn kind_from(value: std.json.Value) -> SceneKind fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view("kind") else { return SceneKind.Metric }
+    if found is .Str { value: text } {
+        if text == "metric" { return SceneKind.Metric }
+        if text == "bar" { return SceneKind.Bar }
+    }
+    fail invalid("Input should be 'metric' or 'bar'")
+}
+
+priv fn duration_from(value: std.json.Value) -> f64 fails { dv.service_core.ServiceError } {
+    let seconds = float_or(value, "duration_seconds", 4.0)?
+    if seconds < 2.0 { fail invalid("Input should be greater than or equal to 2") }
+    if seconds > 12.0 { fail invalid("Input should be less than or equal to 12") }
+    seconds
+}
+
+priv fn slug_from(value: std.json.Value, key: str) -> str fails { dv.service_core.ServiceError } {
+    let text = as_text(required(value, key)?)?
+    if !is_slug(text) { fail invalid(SLUG_PROBLEM) }
+    text
+}
+
+pub fn MotionScene.from_value(value: std.json.Value) -> MotionScene fails { dv.service_core.ServiceError } {
+    check_fields(value, SCENE_FIELDS)?
+    let scene_id = slug_from(value, "scene_id")?
+    let kind = kind_from(value)?
+    let duration_seconds = duration_from(value)?
+    let bar_maximum: Option<f64> = if present(value, "bar_maximum") is .Some(found) { .Some(lax_float(found)?) } else { .None }
+    if bar_maximum is .Some(maximum) && maximum <= 0.0 { fail invalid("Input should be greater than 0") }
+    if kind == SceneKind.Bar && bar_maximum.is_none() { fail invalid("una barra requiere escala positiva explícita") }
+    if kind == SceneKind.Metric && bar_maximum.is_some() { fail invalid("la composición metric no usa bar_maximum") }
+    let title = bounded(required(value, "title")?, 1, 80)?
+    let annotation = if value.get_view("annotation") is .Some(found) { bounded(found, 0, 160)? } else { "" }
+    let binding = binding_from(required(value, "binding")?)?
+    MotionScene { scene_id, kind, title, annotation, duration_seconds, binding, bar_maximum }
+}
+
+priv fn format_from(value: std.json.Value) -> Format fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view("format") else { return Format.Landscape }
+    if found is .Str { value: text } {
+        if text == "landscape" { return Format.Landscape }
+        if text == "portrait" { return Format.Portrait }
+        if text == "square" { return Format.Square }
+    }
+    fail invalid("Input should be 'landscape', 'portrait' or 'square'")
+}
+
+priv fn color_from(value: std.json.Value, key: str, default: str) -> str fails { dv.service_core.ServiceError } {
+    let color = if value.get_view(key) is .Some(found) { as_text(found)? } else { default.clone() }
+    if !is_color(color) { fail invalid("String should match pattern '^#[0-9a-fA-F]{6}$$'") }
+    color
+}
+
+priv fn scenes_from(value: std.json.Value) -> Vec<MotionScene> fails { dv.service_core.ServiceError } {
+    let .List { items } = value else { fail invalid("Input should be a valid array") }
+    if items.len() == 0 || items.len() > MAX_SCENES { fail invalid("scenes should have between 1 and $MAX_SCENES items") }
+    let out: Vec<MotionScene> = []
+    for i in 0..items.len() { out.push(MotionScene.from_value(items.get(i))?) }
+    let ids: Vec<str> = [scene.scene_id.clone() for scene in out]
+    if has_duplicates(ids) { fail invalid("scene_id debe ser único") }
+    if total_seconds(out) > MAX_TIMELINE_SECONDS { fail invalid("timeline excede 180 segundos") }
+    out
+}
+
+priv fn total_seconds(scenes: Vec<MotionScene>) -> f64 {
+    let total = 0.0
+    for scene in scenes { total += scene.duration_seconds }
+    total
+}
+
+pub fn MotionSpec.from_value(value: std.json.Value) -> MotionSpec fails { dv.service_core.ServiceError } {
+    check_fields(value, SPEC_FIELDS)?
+    check_version(value, MOTION_SCHEMA_VERSION)?
+    let motion_id = slug_from(value, "motion_id")?
+    let format = format_from(value)?
+    let fps: i64 = if value.get_view("fps") is .Some(found) { literal_int(found, [24, 30, 60])? } else { 30 }
+    let background = color_from(value, "background", "#111827")?
+    let foreground = color_from(value, "foreground", "#f8fafc")?
+    let accent = color_from(value, "accent", "#38bdf8")?
+    if present(value, "audio") is .Some(_) { fail invalid("Motion no admite audio") }
+    let scenes = scenes_from(required(value, "scenes")?)?
+    let snapshot_id = reference(required(value, "snapshot_id")?)?
+    let snapshot_hash = sha256_field(required(value, "snapshot_hash")?)?
+    let title = bounded(required(value, "title")?, 1, 80)?
+    MotionSpec { motion_id, snapshot_id, snapshot_hash, title, format, fps, background, foreground, accent, scenes }
+}
+
+pub fn MotionSpec.duration_seconds(spec: MotionSpec) -> f64 { total_seconds(spec.scenes) }
+
+priv fn binding_json(binding: MotionBinding) -> std.json.Value {
+    let out = std.json.object()
+    out.push("row", int_json(binding.row))
+    out.push("column", text_json(binding.column))
+    out.push("evidence_id", text_json(binding.evidence_id))
+    out.finish()
+}
+
+priv fn scene_json(scene: MotionScene) -> std.json.Value {
+    let out = std.json.object()
+    out.push("scene_id", text_json(scene.scene_id))
+    out.push("kind", text_json(scene.kind.as_str()))
+    out.push("title", text_json(scene.title))
+    out.push("annotation", text_json(scene.annotation))
+    out.push("duration_seconds", float_json(scene.duration_seconds))
+    out.push("binding", binding_json(scene.binding))
+    let bar_maximum: std.json.Value = if scene.bar_maximum is .Some(maximum) { float_json(maximum) } else { .Null }
+    out.push("bar_maximum", bar_maximum)
+    out.finish()
+}
+
+pub fn MotionSpec.to_value(spec: MotionSpec) -> std.json.Value {
+    let out = std.json.object()
+    out.push("schema_version", text_json(MOTION_SCHEMA_VERSION))
+    out.push("motion_id", text_json(spec.motion_id))
+    out.push("snapshot_id", text_json(spec.snapshot_id))
+    out.push("snapshot_hash", text_json(spec.snapshot_hash))
+    out.push("title", text_json(spec.title))
+    out.push("format", text_json(spec.format.as_str()))
+    out.push("fps", int_json(spec.fps))
+    out.push("background", text_json(spec.background))
+    out.push("foreground", text_json(spec.foreground))
+    out.push("accent", text_json(spec.accent))
+    out.push("audio", .Null)
+    out.push("scenes", values_json([scene_json(scene) for scene in spec.scenes]))
+    out.finish()
+}
+
+pub fn MotionSpec.to_json(spec: MotionSpec) -> str { render(spec.to_value(), PYDANTIC) }
+
+pub fn MotionSpec.to_json_pretty(spec: MotionSpec) -> str { render(spec.to_value(), PYDANTIC_PRETTY) }

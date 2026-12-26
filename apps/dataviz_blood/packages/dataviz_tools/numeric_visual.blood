@@ -1,0 +1,300 @@
+namespace dv.dataviz_tools
+
+pub const RELATIVE_TOLERANCE: f64 = 1e-9
+pub const ABSOLUTE_TOLERANCE: f64 = 1e-8
+priv const SHOWN_DIFFERENCES: u64 = 25
+
+priv struct Grouping {
+    fields: Vec<str>
+    keys: Vec<str>
+}
+
+priv struct Measures {
+    keys: Vec<str>
+    expressions: Vec<std.json.Value>
+    unsupported: Vec<str>
+}
+
+priv fn query_list(value: std.json.Value, key: str) -> std.json.Value fails { Blocked } {
+    let .Some(found) = value.get_view(key) else { return list([]) }
+    if !found.is_array() { fail blocked("malformed query list") }
+    found.to_owned()
+}
+
+priv fn direct_field(expr: std.json.Value, source: str, rows: std.json.Value) -> Option<str> {
+    let .Some(name) = text_of(expr, "name") else { return .None }
+    if !text_is(expr, "kind", "field_ref") || !owned_by(expr, source) { return .None }
+    if rows.at_view(0) is .Some(first) && !has(first, name) { return .None }
+    .Some(name)
+}
+
+priv fn contains_value(values: std.json.Value, wanted: std.json.Value) -> bool {
+    let number = number_key(wanted)
+    for i in 0..values.len() {
+        let .Some(entry) = values.at_view(i) else { continue }
+        let same = if number.is_some() { number_key(entry) == number } else { same_value(entry, wanted) }
+        if same { return true }
+    }
+    false
+}
+
+priv fn filter_shape(op: str, count: u64) -> bool {
+    match op {
+        "eq" | "ne" | "neq" => count == 1,
+        "in" | "not_in" => count > 0,
+        "is_null" | "is_not_null" => count == 0,
+        _ => false,
+    }
+}
+
+priv fn filter_accepts(op: str, held: std.json.Value, values: std.json.Value) -> bool {
+    match op {
+        "eq" | "in" => contains_value(values, held),
+        "ne" | "neq" | "not_in" => !contains_value(values, held),
+        _ => held.is_null() == (op == "is_null"),
+    }
+}
+
+priv fn filtered_rows(query: std.json.Value, source: str, rows: std.json.Value) -> Vec<u64> fails { Blocked } {
+    let selected: Vec<u64> = [index for index in 0..rows.len()]
+    for predicate in items_of(query_list(query, "filters")?) {
+        let .Some(field) = direct_field(member(predicate, "expression"), source, rows) else { fail blocked("computed or related filter") }
+        let values = query_list(predicate, "values")?
+        let .Some(op) = text_of(predicate, "op") else { fail blocked("missing filter op") }
+        if !filter_shape(op, values.len()) { fail blocked("unsupported or malformed filter") }
+        let kept: Vec<u64> = []
+        for index in selected {
+            let .Some(row) = rows.at_view(index) else { fail blocked("missing filter field") }
+            let .Some(held) = row.get_view(field) else { fail blocked("missing filter field") }
+            if filter_accepts(op, held, values) { kept.push(index) }
+        }
+        selected = kept
+    }
+    selected
+}
+
+priv fn role_used(visual: std.json.Value, reference: str) -> bool {
+    let roles = member(visual, "data_roles")
+    if !roles.is_object() { return false }
+    let wanted = text(reference)
+    for key in keys_of(roles) {
+        let held = member(roles, key)
+        if same_value(held, wanted) || contains_value(held, wanted) { return true }
+    }
+    false
+}
+
+priv fn result_role(visual: std.json.Value, alias: str, inline: bool) -> str {
+    if inline && !role_used(visual, "measure:$alias") && role_used(visual, "field:$alias") { "field:$alias" } else { "measure:$alias" }
+}
+
+priv fn mismatch(reason: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", text("failed"))
+    out.push("differences", texts([reason.clone()]))
+    out.push("checked_values", whole(0))
+    out.finish()
+}
+
+priv fn grouping_of(query: std.json.Value, select: std.json.Value, source: str, rows: std.json.Value) -> Grouping fails { Blocked } {
+    let fields: Vec<str> = []
+    let keys: Vec<str> = []
+    for group in items_of(query_list(query, "group_by")?) {
+        let .Some(field) = direct_field(group, source, rows) else { fail blocked("computed group_by") }
+        let aliases: Vec<str> = []
+        for item in items_of(select) {
+            if direct_field(member(item, "expression"), source, rows) is .Some(name) && name == field && text_of(item, "alias") is .Some(alias) {
+                aliases.push(alias)
+            }
+        }
+        let key = "field:${if aliases.is_empty() { field.clone() } else { aliases[0].clone() }}"
+        if aliases.len() > 1 || fields.contains(field) || keys.contains(key) { fail blocked("ambiguous group alias") }
+        fields.push(field)
+        keys.push(key)
+    }
+    Grouping { fields, keys }
+}
+
+priv fn forecast_period(forecast: std.json.Value, fields: Vec<str>) -> str fails { Blocked } {
+    if forecast.is_null() { return "" }
+    let period = text_or(forecast, "period", "")
+    if fields.len() != 1 || !text_is(forecast, "time_field", fields[0]) || !(period == "month" || period == "year") {
+        fail blocked("unsupported forecast grouping")
+    }
+    period
+}
+
+priv fn grouped_rows(query: std.json.Value, source: str, rows: std.json.Value, fields: Vec<str>, period: str) -> std.BTreeMap<str, Vec<u64>> fails { Blocked } {
+    let grouped = std.BTreeMap.new<str, Vec<u64>>()
+    if fields.is_empty() { grouped.insert("", []) }
+    for index in filtered_rows(query, source, rows)? {
+        let group = std.bytes.Bytes.new()
+        for field in fields {
+            let .Some(row) = rows.at_view(index) else { fail blocked("missing grouping key") }
+            let .Some(held) = row.get_view(field) else { fail blocked("missing grouping key") }
+            group.push_str(group_key(held, period)?)
+            group.push_str("\0")
+        }
+        let key = group.to_str() catch { std.Malformed { .. } => fail blocked("missing grouping key") }
+        let bucket = grouped.remove(key) ?? []
+        bucket.push(index)
+        grouped.insert(key, bucket)
+    }
+    grouped
+}
+
+priv fn measures_of(
+    visual: std.json.Value, select: std.json.Value, metrics: std.json.Value, source: str, rows: std.json.Value,
+    grouping: Grouping, grouped: std.BTreeMap<str, Vec<u64>>,
+) -> Measures fails { Blocked } {
+    let out = Measures { keys: grouping.keys.clone(), expressions: [], unsupported: [] }
+    let groups = grouped.keys_cloned()
+    for item in items_of(select) {
+        let expr = member(item, "expression")
+        if direct_field(expr, source, rows) is .Some(field) && grouping.fields.contains(field) { continue }
+        let .Some(alias) = text_of(item, "alias") else { fail blocked("missing projection alias") }
+        let inline = text_is(expr, "kind", "agg")
+        let metric = expr.clone()
+        if !inline {
+            if !text_is(expr, "kind", "measure_ref") || !owned_by(expr, source) {
+                out.unsupported.push(alias)
+                continue
+            }
+            let .Some(name) = text_of(expr, "name") else { fail blocked("unnamed measure") }
+            let definition = member(metrics, name)
+            if !owned_by(definition, source) {
+                out.unsupported.push(alias)
+                continue
+            }
+            metric = member(definition, "expression")
+        }
+        let supported = !(aggregate(metric, rows, [], source) is .Unsupported)
+        for group in groups {
+            if !supported { break }
+            supported = !(aggregate(metric, rows, grouped.get_cloned(group) ?? [], source) is .Unsupported)
+        }
+        if !supported {
+            out.unsupported.push(alias)
+            continue
+        }
+        let reference = result_role(visual, alias, inline)
+        if out.keys.contains(reference) { fail blocked("duplicate role") }
+        out.keys.push(reference)
+        out.expressions.push(metric)
+    }
+    if out.expressions.is_empty() { fail blocked("no independently supported measure") }
+    out
+}
+
+priv fn close_enough(actual: f64, expected: f64) -> bool {
+    let a = std.f64.abs(actual)
+    let b = std.f64.abs(expected)
+    let relative = RELATIVE_TOLERANCE * (if a > b { a } else { b })
+    std.f64.abs(actual - expected) <= (if relative > ABSOLUTE_TOLERANCE { relative } else { ABSOLUTE_TOLERANCE })
+}
+
+priv fn answer_matches(value: std.json.Value, expected: Answer) -> bool {
+    match expected {
+        .Number { value: number } => value.as_f64() is .Some(actual) && close_enough(actual, number),
+        _ => value.is_null(),
+    }
+}
+
+priv fn result_index(columns: Vec<std.json.Value>, fields: u64, count: u64) -> Option<std.BTreeMap<str, u64>> fails { Blocked } {
+    let indexes = std.BTreeMap.new<str, u64>()
+    for index in 0..count {
+        let group = std.bytes.Bytes.new()
+        for i in 0..fields {
+            group.push_str(group_key(columns[i].at_view(index) ?? std.json.Value.Null, "")?)
+            group.push_str("\0")
+        }
+        let key = group.to_str() catch { std.Malformed { .. } => fail blocked("missing grouping key") }
+        if indexes.contains(key) { return .None }
+        indexes.insert(key, index)
+    }
+    .Some(indexes)
+}
+
+priv fn compare_visual_values(visual: std.json.Value, actual: std.json.Value, datasets: std.json.Value, metrics: std.json.Value) -> std.json.Value fails { Blocked } {
+    let query = member(visual, "query")
+    let .Some(source) = text_of(query, "from_datasource") else { fail blocked("no query") }
+    let offset = member(query, "offset")
+    if !nothing(query, "limit") || !(offset.is_null() || offset.as_i64() == .Some(0)) || query_list(query, "selections")?.len() > 0 {
+        fail blocked("limited or interactive query")
+    }
+    if !member(query, "facts").is_null() { fail blocked("several fact tables") }
+    let rows = member(member(datasets, source), "rows")
+    if !rows.is_array() { fail blocked("dataset unavailable") }
+    for i in 0..rows.len() {
+        if !(rows.at_view(i) is .Some(row) && row.is_object()) { fail blocked("invalid raw rows") }
+    }
+    let select = query_list(query, "select")?
+    let grouping = grouping_of(query, select, source, rows)?
+    let forecast = member(visual, "forecast")
+    let period = forecast_period(forecast, grouping.fields)?
+    let grouped = grouped_rows(query, source, rows, grouping.fields, period)?
+    if !period.is_empty() {
+        let dropped = u64_of(forecast, "ignore_last") ?? 0
+        while dropped > 0 && !grouped.is_empty() {
+            let _ = grouped.pop_last()
+            dropped -= 1
+        }
+    }
+    let measures = measures_of(visual, select, metrics, source, rows, grouping, grouped)?
+    let fields = grouping.fields.len()
+    let columns: Vec<std.json.Value> = []
+    for name in measures.keys {
+        let .Some(column) = actual.get_view(name) else { return mismatch("missing result column") }
+        if column.is_array() {
+            columns.push(column.to_owned())
+        } else if fields == 0 {
+            columns.push(list([column.to_owned()]))
+        } else {
+            return mismatch("invalid column")
+        }
+    }
+    let count = columns[0].len()
+    for column in columns {
+        if column.len() != count { return mismatch("ragged result") }
+    }
+    let .Some(indexes) = result_index(columns, fields, count)? else { return mismatch("duplicate group") }
+    if period.is_empty() && indexes.len() != grouped.len() { return mismatch("missing or extra groups") }
+    let differences: Vec<str> = []
+    let checked: u64 = 0
+    for group in grouped.keys_cloned() {
+        let .Some(index) = indexes.get_cloned(group) else { return mismatch("missing group") }
+        let picked = grouped.get_cloned(group) ?? []
+        for i in 0..measures.expressions.len() {
+            let value = columns[fields + i].at_view(index) ?? std.json.Value.Null
+            let expected = aggregate(measures.expressions[i], rows, picked, source)
+            if expected is .Unsupported { fail blocked("unsupported calculation") }
+            checked += 1
+            if !answer_matches(value, expected) && differences.len() < SHOWN_DIFFERENCES {
+                let shown = if expected is .Number { value: number } { real(number).encode() } else { "null" }
+                differences.push("${measures.keys[fields + i]}: actual=${value.encode()} expected=$shown")
+            }
+        }
+    }
+    let partial = !measures.unsupported.is_empty() || !period.is_empty() || checked == 0
+    let limitations: Vec<str> = if period.is_empty() { [] } else { ["forecast estimates not independently evaluated"] }
+    let out = std.json.object()
+    out.push("status", text(if !differences.is_empty() { "failed" } else if partial { "partial" } else { "passed" }))
+    out.push("groups", whole(grouped.len()))
+    out.push("checked_values", whole(checked))
+    out.push("differences", texts(differences))
+    out.push("unsupported_measures", texts(measures.unsupported))
+    out.push("limitations", texts(limitations))
+    out.finish()
+}
+
+pub fn validate_visual(visual: std.json.Value, actual: std.json.Value, datasets: std.json.Value, metrics: std.json.Value) -> std.json.Value {
+    let result = compare_visual_values(visual, actual, datasets, metrics) catch {
+        problem => {
+            let out = std.json.object()
+            out.push("status", text("not_evaluable"))
+            out.push("blockers", texts([problem.reason]))
+            out.finish()
+        }
+    }
+    with_member(result, "visual", member(visual, "name"))
+}

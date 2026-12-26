@@ -1,0 +1,140 @@
+namespace dv.service_connectors
+
+priv service LookupLog {
+    fn lookups() -> u64;
+}
+
+priv layer Dns(addresses: Vec<str>, broken: bool): DnsResolver, LookupLog {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+
+    fn resolve(host: str, port: u16) -> Vec<std.sys.IpAddr> fails { LookupFailed } {
+        calls.with(|mut held: u64| { held += 1 })
+        if broken || port != 443 { fail LookupFailed { host: host.clone() } }
+        let out: Vec<std.sys.IpAddr> = []
+        for text in addresses { out.push(parse_address(text) ?? fail LookupFailed { host: host.clone() }) }
+        out
+    }
+    fn lookups() -> u64 { calls.with(|mut held: u64| -> u64 { held }) }
+}
+
+priv fn address(text: str) -> std.sys.IpAddr fails { LookupFailed } {
+    parse_address(text) ?? fail LookupFailed { host: text.clone() }
+}
+
+priv fn verdict(url: str, addresses: Vec<str>, broken: bool = false, seconds: f64 = 5.0) -> str {
+    provide { std.sys.Clock.Test, Dns(addresses, broken) } {
+        let found: Result<PinnedTarget, TransportError> = try validate_and_resolve_pinned(url, seconds)
+        match move found {
+            .Ok(target) => std.text.join([ip.text() for ip in target.addresses], ","),
+            .Err(problem) => problem.message(),
+        }
+    }
+}
+
+priv const BLOCKED: str = "private destinations require a separate approved transport"
+
+test "an origin needs https and no credentials, port or fragment" {
+    assert validate_https_origin("https://api.example.com/v1/query")?.host == "api.example.com"
+    assert validate_https_origin("https://api.example.com:443/v1")?.host == "api.example.com"
+    assert validate_https_origin("https://[2606:2800:220:1:248:1893:25c8:1946]/path")?.host == "2606:2800:220:1:248:1893:25c8:1946"
+    let refused: Vec<str> = [
+        "http://api.example.com/",
+        "ftp://api.example.com/",
+        "file:///etc/passwd",
+        "https://api.example.com:8443/",
+        "https://user:pass@api.example.com/",
+        "https://api.example.com/#frag",
+        "https:///no-host",
+        "https://[::1",
+        "not-a-url",
+    ]
+    for url in refused {
+        let found: Result<Origin, TransportError> = try validate_https_origin(url)
+        assert found is .Err(problem) && problem is .InvalidOrigin { .. }
+    }
+}
+
+test "only public addresses pass the address check" {
+    for text in ["93.184.216.34", "2606:4700:4700::1111", "fec0::1"] {
+        assert is_globally_routable(address(text)?)
+        check_ip_ssrf(address(text)?)?
+    }
+    let refused: Vec<str> = [
+        "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.0.0.9", "192.0.2.1",
+        "192.168.0.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::",
+        "::1", "::192.0.2.1", "::ffff:8.8.8.8", "::ffff:127.0.0.1", "64:ff9b::1", "64:ff9b:1::1", "2001::1",
+        "2001:db8::1", "2002::1", "3fff::1", "fc00::1", "fe80::1", "ff02::1",
+    ]
+    for text in refused {
+        let checked: Result<(), TransportError> = try check_ip_ssrf(address(text)?)
+        assert checked is .Err(problem) && problem is .SsrfBlocked { .. }
+    }
+    for text in ["192.0.2.1", "198.51.100.1", "203.0.113.1", "2001:db8::1", "3fff::1"] {
+        assert !is_globally_routable(address(text)?)
+    }
+}
+
+test "every resolved address is validated before it is pinned" {
+    assert verdict("https://public.example.com/data", ["93.184.216.34"]) == "93.184.216.34"
+    assert verdict("https://rebind.example.com/", ["93.184.216.34", "10.0.0.5"]) == BLOCKED
+    assert verdict("https://doc.example.com/", ["93.184.216.34", "192.0.2.1"]) == BLOCKED
+    assert verdict("https://v6.example.com/", ["::ffff:127.0.0.1"]) == BLOCKED
+    assert verdict("https://nat64.example.com/", ["64:ff9b::192.168.1.1"]) == BLOCKED
+    assert verdict("https://empty.example.com/", []) == "no source address available"
+    assert verdict("https://missing.example.com/", [], true) == "source DNS lookup failed"
+}
+
+test "a blocked name or a literal address never reaches DNS" {
+    provide { std.sys.Clock.Test, Dns(["93.184.216.34"], false) } {
+        for url in ["https://metadata.google.internal/", "https://127.0.0.1/"] {
+            let found: Result<PinnedTarget, TransportError> = try validate_and_resolve_pinned(url, 5.0)
+            assert found is .Err(problem) && problem is .SsrfBlocked { .. }
+        }
+        assert validate_and_resolve_pinned("https://93.184.216.34/", 5.0)?.addresses.len() == 1
+        assert LookupLog.lookups() == 0
+        let _ = validate_and_resolve_pinned("https://public.example.com/", 5.0)?
+        assert LookupLog.lookups() == 1
+    }
+}
+
+test "a connection without time left is refused" {
+    for seconds in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] {
+        assert verdict("https://public.example.com/", ["93.184.216.34"], false, seconds) == "source connection deadline exceeded"
+    }
+}
+
+priv fn pins(texts: Vec<str>, remaining_ns: u64 = 5000000000) -> Option<TransportError> fails { LookupFailed } {
+    let addresses: Vec<std.sys.IpAddr> = []
+    for text in texts { addresses.push(address(text)?) }
+    let checked: Result<(), TransportError> = try check_pins("public.example.com", addresses, remaining_ns)
+    match move checked {
+        .Ok(_) => .None,
+        .Err(problem) => .Some(problem),
+    }
+}
+
+test "pins are checked again before the connection opens" {
+    assert pins(["93.184.216.34"])?.is_none()
+    assert pins([])? is .Some(problem) && problem is .Unavailable { .. }
+    assert pins(["93.184.216.34"], 0)? is .Some(problem) && problem is .Timeout { .. }
+    assert pins(["10.0.0.1"])? is .Some(problem) && problem is .SsrfBlocked { .. }
+    assert pins(["192.0.2.1"])? is .Some(problem) && problem is .SsrfBlocked { .. }
+}
+
+test "the pinned lookup answers only for the approved host" {
+    provide { PinnedLookup("api.example.com", ["93.184.216.34"]) } {
+        assert http.HostLookup.resolve("api.example.com")? == ["93.184.216.34"]
+        let other: Result<Vec<str>, http.FetchError> = try http.HostLookup.resolve("other.example.com")
+        assert other.is_err()
+    }
+}
+
+test "request headers drop host and refuse control characters" {
+    let headers = one_header("HOST", "evil.example")
+    headers.insert("Accept", "application/json")
+    let kept = filter_request_headers(headers)?
+    assert kept.entries().len() == 1 && kept.entries()[0].name == "Accept"
+    for bad in [("X-A", "a\r\nB: c"), ("X-A", "a\0"), ("bad name", "x"), ("", "x")] {
+        assert (try filter_request_headers(one_header(bad.0, bad.1))).is_err()
+    }
+}

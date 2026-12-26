@@ -1,0 +1,217 @@
+namespace dv.service_authoring
+
+priv const QUERY: str = r#"{"from_datasource":"orders","select":[{"expression":{"kind":"agg","name":"sum","data_type":"integer","children":[{"kind":"field_ref","name":"amount","entity":"orders","data_type":"integer"}]},"alias":"total"}]}"#
+
+@derive(Copy)
+priv struct Runs {
+    runs: u64 = 0
+    validations: u64 = 0
+    empty: bool = false
+    expired: bool = false
+    persistence: bool = false
+    deny_validation: u64 = 0
+}
+
+priv service Meter {
+    fn runs() -> Runs
+}
+
+priv fn dashboard() -> std.json.Value { json("{\"query\":$QUERY,\"title\":\"Visible total\"}") }
+
+priv fn snapshot_of(held: Runs) -> std.json.Value {
+    let found = if held.empty { "[]" } else { "[{\"total\":20}]" }
+    let expires = if held.expired { "2026-01-01T00:00:00Z" } else { "2026-01-01T01:00:00Z" }
+    json("{\"snapshot_id\":\"observed\",\"version_ref\":\"project-a-v1\",\"rows\":$found,\"freshness\":\"unknown\",\"expires_at\":\"$expires\",\"query_hash\":\"synthetic-hash\"}")
+}
+
+priv fn runs_state(initial: Runs) -> std.sync.Mutex<Runs> { std.sync.Mutex.new<Runs>(initial) }
+
+priv layer Analyst(initial: Runs): AnalysisService, Meter {
+    let state: std.sync.Mutex<Runs> = runs_state(initial)
+
+    fn runs() -> Runs { state.with(|mut held: Runs| -> Runs { held }) }
+    fn available() -> bool { true }
+    fn persistence_enabled() -> bool { state.with(|mut held: Runs| -> bool { held.persistence }) }
+    fn parse_query(query: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if query.get_view("raw_sql").is_some() || shown(query, "select") != shown(json(QUERY), "select") { fail dv.service_core.ServiceError.bad_request("private diagnostic") }
+        query.clone()
+    }
+    fn plan_query(parsed: std.json.Value) -> std.json.Value { parsed.clone() }
+    fn run(parsed: std.json.Value, principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if parsed.encode() != QUERY || project_id != PROJECT || (version_id ?? "project-a-v1") != "project-a-v1" { fail dv.service_core.ServiceError.internal("run") }
+        state.with(|mut held: Runs| -> std.json.Value {
+            held.runs += 1
+            snapshot_of(held)
+        })
+    }
+    fn validate_snapshot(principal: dv.service_core.Principal, snapshot: std.json.Value) fails { dv.service_core.ServiceError } {
+        if principal.id != "agent-a" || shown(snapshot, "snapshot_id") != "\"observed\"" { fail dv.service_core.ServiceError.internal("snapshot") }
+        let denied = state.with(|mut held: Runs| -> bool {
+            held.validations += 1
+            held.validations == held.deny_validation
+        })
+        if denied { fail dv.service_core.ServiceError.access_denied() }
+    }
+    fn get_snapshot(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value { json("{\"snapshot_id\":\"$snapshot_id\"}") }
+    fn replay(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value { json("{\"replayed\":\"$snapshot_id\"}") }
+    fn context(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value { json("{\"version_id\":\"${version_id ?? ""}\"}") }
+}
+
+priv layer Responder: AnalysisAgent {
+    fn available() -> bool { true }
+    fn answer(principal: dv.service_core.Principal, project_id: str, question: str, version_id: Option<str>) -> std.json.Value { json("{\"question\":\"$question\"}") }
+}
+
+priv fn prepare_board(session: McpSession, project_id: str, planned: std.json.Value, version_id: Option<str>) -> PreparedDashboard needs { Reading } fails { dv.service_core.ServiceError } {
+    if planned.encode() != QUERY { fail dv.service_core.ServiceError.bad_request("unsupported query") }
+    let head = at_path(session.inspect_project(project_id)?, "head")
+    if version_id is .Some(id) && shown(head, "id") != "\"$id\"" { fail diagnostic() }
+    let context = session.authoring_head_context(project_id)?
+    if shown(context, "checksum") != shown(head, "checksum") { fail dv.service_core.ServiceError.internal("context") }
+    PreparedDashboard { version_id: text_argument(head, "id")?, draft: head }
+}
+
+priv fn board_operations(head: std.json.Value, snapshot: std.json.Value) -> std.json.Value {
+    let visual = "{\"visual_id\":\"observed\",\"title\":\"Visible total\",\"intent\":\"kpi_card\",\"properties\":{\"analysis_snapshot_id\":${shown(snapshot, "snapshot_id")},\"analysis_query_hash\":${shown(snapshot, "query_hash")}}}"
+    json("{\"expected_base_version_id\":${shown(head, "id")},\"expected_base_version\":${shown(head, "version_number")},\"expected_base_checksum\":${shown(head, "checksum")},\"presentation_ops\":[{\"kind\":\"add\",\"target\":\"page\",\"name\":\"analysis\",\"payload\":{\"page_id\":\"analysis\",\"name\":\"Visible total\",\"visuals\":[$visual]}}],\"interaction_ops\":[{\"kind\":\"add\",\"target\":\"page\",\"name\":\"analysis\",\"payload\":{\"page_id\":\"analysis\",\"filters\":[]}}]}")
+}
+
+priv layer Board: DashboardBridge needs { Clock, Authorization, McpStore, HeadCache, AnalysisService, std.sys.Random } {
+    fn available() -> bool { true }
+    fn prepare(session: McpSession, project_id: str, planned: std.json.Value, title: str, version_id: Option<str>) -> PreparedDashboard fails { dv.service_core.ServiceError } {
+        prepare_board(session, project_id, planned, version_id)?
+    }
+    fn submit(session: McpSession, prepared: PreparedDashboard, snapshot: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let operations = board_operations(prepared.draft, snapshot)
+        let out = dv.semantic_authoring.Record.new()
+        out.put("preview", session.preview_operations(PROJECT, operations)?)
+        out.put("proposal", session.request_authoring_proposal(PROJECT, operations, .Some(snapshot.clone()))?)
+        out.finish()
+    }
+}
+
+test "an observed dashboard is pinned, validated again and charged once" {
+    for granted in [false, true] {
+        let initial = world()
+        initial.grant = granted
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+            KnowledgeSearch.Absent, Analyst(Runs {}), Responder, Board
+        } {
+            let result = session().call(PROJECT, DASHBOARD, dashboard())?
+            assert shown(result, "snapshot.rows") == "[{\"total\":20}]" && shown(result, "snapshot.freshness") == "\"unknown\""
+            assert shown(result, "preview.base_checksum") == "\"$BASE\""
+            assert shown(result, "proposal.status") == if granted { "\"applied\"" } else { "\"pending\"" }
+            let metered = Meter.runs()
+            assert metered.runs == 1 && metered.validations == if granted { 4 } else { 3 }
+            let seen = Bench.seen()
+            assert seen.quota == 1 && seen.saved[0].status == "pending"
+            let properties = at_path(seen.saved[0].candidate.presentation, "pages.1.visuals.0.properties")
+            assert shown(properties, "analysis_snapshot_id") == shown(result, "snapshot.snapshot_id")
+            assert shown(properties, "analysis_query_hash") == shown(result, "snapshot.query_hash")
+            assert shown(call("inspect_project", "{}")?, "head.version_number") == if granted { "2" } else { "1" }
+            assert Bench.seen().quota == 2
+        }
+    }
+}
+
+test "a call its caller already charged costs nothing more" {
+    let calls: [(str, std.json.Value); 4] = [
+        ("validate_operations", json(PARAMETER)), ("preview_operations", json(PARAMETER)), (PROPOSE, json(PARAMETER)), (DASHBOARD, dashboard()),
+    ]
+    let sessions: [(McpSession, u64); 2] = [(session(), 1), (already_charged(session()), 0)]
+    for (name, args) in calls {
+        for (active, wanted) in sessions {
+            provide {
+                Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+                KnowledgeSearch.Absent, Analyst(Runs {}), Responder, Board
+            } {
+                let _ = active.call(PROJECT, name, args)?
+                assert Bench.seen().quota == wanted
+            }
+        }
+    }
+}
+
+test "title, identity, scope and preflight failures never run queries" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, Analyst(Runs {}), Responder, Board
+    } {
+        for scope in [dv.service_core.Scope.Read, dv.service_core.Scope.Write] {
+            let limited = principal()
+            limited.scopes = [scope]
+            assert refusal_of(open_session(limited, .ExternalAgent), DASHBOARD, dashboard()) == "403 MCP_ACCESS_DENIED"
+        }
+        let titled = with_path(dashboard(), "title", dv.semantic_authoring.string("password=synthetic"))
+        assert refusal_of(session(), DASHBOARD, titled) == "400 MCP_INVALID_ARGUMENT"
+        let stale = with_path(dashboard(), "version_id", dv.semantic_authoring.string("old-version"))
+        assert refusal_of(session(), DASHBOARD, stale) == "409 MCP_STATE_CONFLICT"
+        let unsupported = with_path(dashboard(), "query.parameters", json("{\"unused\":\"unsupported\"}"))
+        assert refusal_of(session(), DASHBOARD, unsupported) == "400 MCP_INVALID_ARGUMENT"
+        assert refusal("analysis_query", "{\"query\":$QUERY,\"tenant_id\":\"other\"}") == "400 MCP_IDENTITY_SPOOF_REJECTED"
+        assert refusal("analysis_query", r#"{"query":{"from_datasource":"orders","raw_sql":"SELECT 1"}}"#) == "400 MCP_INVALID_ARGUMENT"
+        let malformed = with_path(dashboard(), "query.select.0.expression.raw_sql", dv.semantic_authoring.string("SELECT 1"))
+        assert refusal_of(session(), DASHBOARD, malformed) == "400 MCP_INVALID_ARGUMENT"
+        assert refusal("analysis_query", "{\"query\":${shown(malformed, "query")}}") == "400 MCP_INVALID_ARGUMENT"
+        assert Meter.runs().runs == 0 && Bench.seen().saved.is_empty()
+    }
+}
+
+test "evidence is checked before saving and again before applying" {
+    let cases: [(Runs, str, u64); 4] = [
+        (Runs { empty: true }, "400 MCP_INVALID_ARGUMENT", 0), (Runs { expired: true }, "403 MCP_ACCESS_DENIED", 0),
+        (Runs { deny_validation: 2 }, "403 MCP_ACCESS_DENIED", 0), (Runs { deny_validation: 3 }, "403 MCP_ACCESS_DENIED", 1),
+    ]
+    for (metered, wanted, saved) in cases {
+        let initial = world()
+        initial.grant = true
+        provide {
+            Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+            KnowledgeSearch.Absent, Analyst(metered), Responder, Board
+        } {
+            assert refusal_of(session(), DASHBOARD, dashboard()) == wanted
+            let seen = Bench.seen()
+            assert seen.saved.len() == saved && seen.applied.is_empty() && seen.quota == 1
+        }
+    }
+}
+
+test "analysis without its services is unavailable" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        assert refusal_of(session(), DASHBOARD, dashboard()) == "503 MCP_ANALYSIS_UNAVAILABLE"
+        assert refusal("analysis_answer", r#"{"question":"total"}"#) == "503 MCP_AGENT_UNAVAILABLE"
+        assert ((try call("analysis_replay", r#"{"snapshot_id":"x"}"#)) is .Err(problem) && problem.message == NO_PERSISTENCE)
+        assert ((try call("analysis_context", "{}")) is .Err(problem) && problem.message == "Analysis is not configured.")
+    }
+}
+
+test "analysis delegates to its services and the native origin is not charged" {
+    let stateless = Runs {}
+    let stored = Runs { persistence: true }
+    let native = open_session(principal(), .NativeAgent)
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, Analyst(stateless), Responder, Board
+    } {
+        for name in ["analysis_get_snapshot", "analysis_replay"] {
+            assert refusal_of(native, name, json(r#"{"snapshot_id":"observed"}"#)) == "503 MCP_ANALYSIS_UNAVAILABLE"
+        }
+    }
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, Analyst(stored), Responder, Board
+    } {
+        let one = json(r#"{"snapshot_id":"observed"}"#)
+        assert shown(native.call(PROJECT, "analysis_get_snapshot", one)?, "snapshot_id") == "\"observed\""
+        assert shown(native.call(PROJECT, "analysis_replay", one)?, "replayed") == "\"observed\""
+        assert shown(native.call(PROJECT, "analysis_query", json("{\"query\":$QUERY}"))?, "rows") == "[{\"total\":20}]"
+        assert shown(native.call(PROJECT, "analysis_context", json(r#"{"version_id":"v1"}"#))?, "version_id") == "\"v1\""
+        assert shown(native.call(PROJECT, "analysis_answer", json(r#"{"question":"total"}"#))?, "question") == "\"total\""
+        assert shown(native.call(PROJECT, PROPOSE, json(PARAMETER))?, "origin") == "\"native_agent\""
+        assert Bench.seen().quota == 0
+    }
+}

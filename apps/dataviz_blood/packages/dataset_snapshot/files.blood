@@ -1,0 +1,73 @@
+namespace dv.dataset_snapshot
+
+priv const HASH_BLOCK: u64 = 65536
+
+priv fn checked_path(raw: str, code: str, blank: str, relative: str, traversal: str) -> str fails { SnapshotError } {
+    if raw.is_empty() || raw.contains("\0") { fail invalid(code, blank) }
+    if !raw.starts_with("/") { fail invalid(code, relative) }
+    for part in raw.split("/") {
+        if part == ".." { fail invalid(code, traversal) }
+    }
+    raw.clone()
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if found is .Some(stat) { .Some(stat.kind) } else { .None }
+}
+
+priv fn validate_staging_dir(raw: str) -> str needs { std.sys.Fs } fails { SnapshotError } {
+    let code = "invalid_staging_dir"
+    let path = checked_path(raw, code, "Invalid staging directory.", "Staging directory must be absolute.", "Path traversal is forbidden in staging directory.")?
+    let kind = kind_of(path) ?? fail invalid(code, "Staging directory does not exist.")
+    if kind != std.sys.FileKind.Dir { fail invalid(code, "Staging directory must be a real non-symlink directory.") }
+    let listed = std.sys.Fs.list_lossless(path) catch {
+        std.sys.IoError { .. } => fail invalid(code, "Staging directory is unreadable.")
+    }
+    if !listed.entries.is_empty() || !listed.invalid.is_empty() { fail invalid(code, "Staging directory must be empty.") }
+    path
+}
+
+priv fn validate_input_file(raw: str) -> str needs { std.sys.Fs } fails { SnapshotError } {
+    let code = "invalid_input_path"
+    let path = checked_path(raw, code, "Invalid snapshot input file path.", "Snapshot input file path must be absolute.", "Path traversal is forbidden in snapshot input file path.")?
+    let kind = kind_of(path) ?? fail invalid(code, "Snapshot input file does not exist.")
+    if kind != std.sys.FileKind.File { fail invalid(code, "Snapshot input file must be a real non-symlink file.") }
+    path
+}
+
+priv fn joined(directory: str, name: str) -> str { if directory.ends_with("/") { "$directory$name" } else { "$directory/$name" } }
+
+priv fn discard(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+priv fn create_staged(path: str, message: str) -> std.os.Fd needs { std.sys.Fs } fails { SnapshotError } {
+    std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => fail invalid("staging_write_failed", message) }
+}
+
+priv fn hashed_blocks(fd: std.os.Fd, mut state: std.crypto.Sha256, max_bytes: u64) -> u64
+    needs { std.sys.Fs } fails { SnapshotError } {
+    let total: u64 = 0
+    let block = std.bytes.Bytes.new()
+    loop {
+        block.clear()
+        let size = std.sys.Fs.read_at(fd, total, HASH_BLOCK, mut block) catch {
+            std.sys.IoError { .. } => fail invalid("staging_read_failed", "Failed reading staged Parquet file.")
+        }
+        if size == 0 { return total }
+        total += size
+        if total > max_bytes { fail budget("snapshot_byte_budget", "Snapshot exceeds byte budget") }
+        state.update(block.view_of())
+    }
+}
+
+priv fn hash_file(path: str, max_bytes: u64) -> (str, u64) needs { std.sys.Fs } fails { SnapshotError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { .. } => fail invalid("staging_read_failed", "Failed opening staged Parquet file.")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = std.crypto.Sha256.new()
+    let total = hashed_blocks(fd, mut state, max_bytes)?
+    (std.enc.hex_32(state.finish()), total)
+}
+
+priv fn is_digest(text: str) -> bool { text.len() == 64 && std.enc.is_lower_hex(text) }

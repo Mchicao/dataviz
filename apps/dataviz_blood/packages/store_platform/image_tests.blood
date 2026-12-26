@@ -1,0 +1,68 @@
+namespace dv.store_platform
+
+priv struct StoredObject {
+    key: str
+    bytes: Vec<u8>
+}
+
+priv layer MemoryImages: ImageObjects {
+    let objects: std.sync.Mutex<Vec<StoredObject>> = std.sync.Mutex.new<Vec<StoredObject>>([])
+
+    fn available() -> bool { true }
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredObject>| -> bool {
+            for item in held { if item.key == key { return false } }
+            held.push(StoredObject { key: key.clone(), bytes: std.slice.to_vec(data) })
+            true
+        })
+    }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found = objects.with(|mut held: Vec<StoredObject>| -> Option<Vec<u8>> {
+            for item in held { if item.key == key { return .Some(item.bytes.clone()) } }
+            .None
+        })
+        found ?? fail dv.service_core.ServiceError.not_found("Object", key)
+    }
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredObject>| { held.retain(|item| item.key != key) })
+    }
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredObject>| -> bool { held.any(|item| item.key == key) })
+    }
+    fn list_uploaded(prefix: str) -> Vec<SnapshotCandidate> fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredObject>| -> Vec<SnapshotCandidate> {
+            let out: Vec<SnapshotCandidate> = []
+            for item in held {
+                if item.key.starts_with(prefix) { out.push(SnapshotCandidate { key: item.key.clone(), uploaded: std.time.Timestamp { ns: 0 } }) }
+            }
+            out
+        })
+    }
+}
+
+test "images are immutable and project scoped" {
+    let bytes = "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+    let digest = dv.store.sha256_hex(bytes)
+    provide { MemoryImages } {
+        persist_image("one", "a", digest, bytes)?
+        persist_image("one", "a", digest, bytes)?
+        assert ImageObjects.list_uploaded("one/images/")?.len() == 1
+        assert !ImageObjects.exists(image_key("two", "a", digest)?)?
+        assert !ImageObjects.exists(image_key("one", "b", digest)?)?
+        assert (try persist_image("one", "a", digest, "wrong")).is_err()
+    }
+    assert (try image_key("one", "../a", digest)).is_err()
+    assert (try image_key("one", "a", "../other")).is_err()
+}
+
+test "a stored image that no longer matches its digest is refused" {
+    let digest = dv.store.sha256_hex("right")
+    provide { MemoryImages } {
+        let _ = ImageObjects.put_if_absent(image_key("one", "a", digest)?, "wrong")?
+        assert reason(try persist_image("one", "a", digest, "right")) == "Dashboard image integrity failure"
+    }
+    provide { ImageObjects.Absent } {
+        assert reason(try persist_images("one", "a", [ImageFile { digest, bytes: [1] }])) == "Image storage is unavailable"
+        assert (try persist_images("one", "a", [])).is_ok()
+    }
+}

@@ -1,0 +1,141 @@
+namespace dv.service_runtime_bridges
+
+priv fn summary(raw: std.bytes.Bytes) -> str {
+    let response = std.json.Value.parse(raw.to_str() ?? "") catch { std.json.Bad { .. } => return "bad response" }
+    if response.get_view("result") is .Some(result) { return result.encode() }
+    for key in ["reason", "class"] {
+        if response.get_view(key) is .Some(value) && value.as_str() is .Some(found) { return found }
+    }
+    "no answer"
+}
+
+priv fn answer(request: str) -> str { summary(run(request)) }
+
+priv fn call(op: str, args: str) -> str {
+    answer("{\"protocol\":\"dataviz.service_runtime_bridges.v1\",\"op\":\"$op\",\"args\":$args}")
+}
+
+priv fn access(tenant: str, resource: str, scopes: str, required: str) -> str {
+    call("authorize", "{\"tenant\":\"$tenant\",\"resource_tenant\":\"$resource\",\"scopes\":[$scopes],\"required\":[$required]}")
+}
+
+test "authorization checks the tenant before the scope" {
+    assert access("a", "a", "\"read\"", "\"read\",\"write\"") == "\"allowed\""
+    assert access("a", "b", "\"admin:all\"", "") == "\"tenant\""
+    assert access("a", "A", "\"admin:all\"", "") == "\"tenant\""
+    assert access("a", "a", "", "\"read\"") == "\"scope\""
+    assert access("a", "a", "\"write\",\"READ\"", "\"read\"") == "\"scope\""
+    assert access("a", "a", "\"admin:all\"", "\"read\"") == "\"allowed\""
+    assert access("a", "a", "", "") == "\"allowed\""
+    assert call("has_scope", "{\"scopes\":[\"admin\"],\"required\":[\"read\"]}") == "false"
+    assert call("has_scope", "{\"scopes\":[],\"required\":[]}") == "true"
+}
+
+test "malformed arguments never reach a decision" {
+    for args in [
+        "{}", "{\"scopes\":[]}", "{\"scopes\":[],\"required\":[],\"extra\":1}", "{\"scopes\":null,\"required\":[]}",
+        "{\"scopes\":[1],\"required\":[]}", "{\"scopes\":[],\"required\":\"read\"}",
+    ] {
+        assert call("has_scope", args) == "invalid_argument"
+    }
+    assert call("read_timestamp", "{\"aware\":1}") == "invalid_argument"
+    assert call("http_outcome", "{\"status\":401.0,\"attempt\":0,\"max_retries\":0}") == "invalid_argument"
+    assert call("http_outcome", "{\"status\":9223372036854775808,\"attempt\":0,\"max_retries\":0}") == "invalid_argument"
+    assert call("document_terms", "{\"folded\":\"a\",\"length\":-1}") == "invalid_argument"
+    assert call("grant", "{}") == "unknown_operation"
+}
+
+test "row security needs every reference to name a physical field" {
+    let head = "{\"entity\":\"Sales\",\"fields\":[[\"Region\",\"Region\",false],[\"Alias\",\"Region\",false],[\"Calc\",null,true],[\"Bare\",null,false],[\"Blank\",\"\",false]],\"references\":"
+    assert call("physical_rls_identity", "$head[[\"\",\"Region\"],[\"Sales\",\"Bare\"],[\"\",\"Blank\"],[\"\",\"Unknown\"]]}") == "true"
+    assert call("physical_rls_identity", "$head[[\"\",\"Region\"],[\"\",\"Alias\"]]}") == "false"
+    assert call("physical_rls_identity", "$head[[\"Sales\",\"Calc\"]]}") == "false"
+    assert call("physical_rls_identity", "$head[[\"Other\",\"Calc\"]]}") == "true"
+    assert call("physical_rls_identity", "$head[[\"Other\"]]}") == "invalid_argument"
+    let repeated = "{\"entity\":\"S\",\"fields\":[[\"A\",null,false],[\"A\",null,true]],\"references\":[[\"\",\"A\"]]}"
+    assert call("physical_rls_identity", repeated) == "false"
+}
+
+test "visual selections name what is missing" {
+    let args = "{\"references\":[\"x\",\"field:\",\"parameter:P\",\"parameter:Q\",\"field:A\",\"field:B\",\"field:A:C\"],\"columns\":[\"A\",\"A:C\"],\"parameters\":[\"P\"],\"visual_kind\":\"KIND\",\"row_count\":1}"
+    let head = "[[\"invalid\",\"\"],[\"invalid\",\"\"],[\"parameter\",\"P\"],[\"missing_parameter\",\"Q\"],"
+    assert call("visual_selections", args.replace("KIND", "card")) == "$head[\"scalar\",\"A\"],[\"missing_result\",\"B\"],[\"scalar\",\"A:C\"]]"
+    assert call("visual_selections", args.replace("KIND", "bar")) == "$head[\"column\",\"A\"],[\"missing_result\",\"B\"],[\"column\",\"A:C\"]]"
+}
+
+test "document pages show only rows the principal can read" {
+    let rows = "[[\"b\",\"1\",[\"ann\"],\"red blue\"],[\"a\",\"2\",[\"ann\",\"bob\"],\"blue\"],[\"a\",\"1\",[\"bob\"],\"blue\"],[\"a\",\"2\",[\"ann\"],\"blue\"]]"
+    assert call("document_page", "{\"principal\":\"ann\",\"terms\":[\"blue\"],\"rows\":$rows}") == "[1,3,0]"
+    assert call("document_page", "{\"principal\":\"ann\",\"terms\":[\"blue\",\"red\"],\"rows\":$rows}") == "[0]"
+    assert call("document_page", "{\"principal\":\"ann\",\"terms\":[\"\"],\"rows\":$rows}") == "[1,3,0]"
+    assert call("document_page", "{\"principal\":\"\",\"terms\":[],\"rows\":$rows}") == "[]"
+    assert call("document_page", "{\"principal\":\"ann\",\"terms\":[],\"rows\":[[\"a\",\"1\",null,\"x\"]]}") == "invalid_argument"
+    assert call("document_terms", "{\"folded\":\"b\\u001ca  b\\u00a0c\",\"length\":500}") == "[\"b\",\"a\",\"c\"]"
+    assert call("document_terms", "{\"folded\":\"a\",\"length\":501}") == "null"
+    assert call("document_terms", "{\"folded\":\" \\u2003\",\"length\":2}") == "null"
+}
+
+test "retry delays stay finite" {
+    assert call("retry_delay", "{\"attempt\":3}") == "8.0"
+    assert call("retry_delay", "{\"attempt\":0,\"seconds\":null}") == "1.0"
+    assert call("retry_delay", "{\"attempt\":-1}") == "0.5"
+    assert call("retry_delay", "{\"attempt\":1024}") == "OverflowError"
+    assert call("retry_delay", "{\"attempt\":1024,\"seconds\":2}") == "2.0"
+    assert call("retry_delay", "{\"attempt\":1,\"seconds\":-5.0}") == "0.0"
+    assert call("retry_delay", "{\"attempt\":1,\"seconds\":\"5\"}") == "invalid_argument"
+    assert call("retry_delay", "{\"attempt\":1,\"other\":5}") == "invalid_argument"
+    assert power_of_two(1023) == 8.98846567431158e307
+    assert power_of_two(-1022) == 2.2250738585072014e-308
+    assert power_of_two(-1023) == 1.1125369292536007e-308
+    assert power_of_two(-1024) == 0.0
+    assert power_of_two(std.i64.MIN) == 0.0
+}
+
+test "HTTP outcomes retry only transient statuses" {
+    let cases: Vec<(u64, u64, str)> = [
+        (429, 0, "retry"), (429, 2, "rate_limited"), (503, 1, "retry"), (503, 2, "source_error"), (401, 0, "authentication"),
+        (403, 0, "authorization"), (404, 0, "not_found"), (500, 0, "source_error"),
+    ]
+    for entry in cases {
+        assert call("http_outcome", "{\"status\":${entry.0},\"attempt\":${entry.1},\"max_retries\":2}") == "\"${entry.2}\""
+    }
+}
+
+test "text helpers follow Rust" {
+    assert call("read_tenant", "{\"tenant\":\"\\u001f a b \\u3000\"}") == "\"a b\""
+    assert call("header_positions", "{\"keys\":[\"HOST\",\"x\",\"Host\"],\"name\":\"host\"}") == "[0,2]"
+    assert call("header_positions", "{\"keys\":[\"host\"],\"name\":\"Host\"}") == "[]"
+    assert call("cursor_repeated", "{\"cursor\":\"a\",\"seen\":[\"b\",\"a\"]}") == "true"
+    assert call("source_registry", "{\"schema_version\":\"1\",\"sources\":{\"b\":1,\"a\":[]}}") == "{\"schema_version\":\"1\",\"sources\":{\"a\":[],\"b\":1}}"
+    assert call("source_registry", "{\"schema_version\":\"1\",\"sources\":[]}") == "invalid_argument"
+}
+
+test "requests are read as serde reads them" {
+    let name = "\"dataviz.service_runtime_bridges.v1\""
+    let args = "{\"aware\":true}"
+    assert answer(" [$name,\"read_timestamp\",$args] ") == "true"
+    assert answer("{\"args\":$args,\"\\u006fp\":\"read_timestamp\",\"protocol\":$name}") == "true"
+    for bad in [
+        "", "1", "{}", "[]", "[$name,\"read_timestamp\"]", "[$name,\"read_timestamp\",$args,1]",
+        "{\"protocol\":$name,\"op\":\"read_timestamp\",\"args\":$args,\"x\":1}",
+        "{\"protocol\":$name,\"op\":\"read_timestamp\",\"op\":\"read_timestamp\"}",
+        "{\"protocol\":$name,\"op\":\"read_timestamp\",\"args\":$args} 1",
+        "{\"protocol\":$name,\"op\":\"read_timestamp\",\"args\":$args,}", "[$name,1,$args]", "[$name,\"read_timestamp\",[]]",
+        "[$name,\"read_timestamp\",{\"aware\":true,\"aware\":true}]", "[$name,\"read_timestamp\",{\"aware\":01}]",
+        "[$name,\"read_timestamp\",{\"aware\":1e999}]", "[$name,\"read_timestamp\",{\"\\ud800\":1}]", "[1)", "]",
+    ] {
+        assert answer(bad) == "invalid_request"
+    }
+    assert answer("[\"other\",\"read_timestamp\",{\"a\":1e999,\"a\":\"\\ud800\"}]") == "protocol"
+    assert answer("[\"other\",\"read_timestamp\",{\"a\":01}]") == "invalid_request"
+}
+
+test "structure and size budgets reject before parsing" {
+    assert answer(std.text.repeat("[", 65)) == "request_limit"
+    assert answer(std.text.repeat("[", 64)) == "invalid_request"
+    assert answer(std.text.repeat(",", 1000000)) == "request_limit"
+    assert answer(std.text.repeat(",", 999999)) == "invalid_request"
+    assert answer("\"[[[[") == "invalid_request"
+    let request = "[\"dataviz.service_runtime_bridges.v1\",\"read_timestamp\",{\"aware\":true}]"
+    assert summary(run_with_budget(request, 32)) == "output_limit"
+}

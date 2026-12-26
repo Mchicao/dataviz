@@ -1,0 +1,61 @@
+namespace dv.dataviz_server
+
+priv const MEBIBYTE: u64 = 1048576
+priv const GIBIBYTE: u64 = 1073741824
+
+@derive(Copy, Eq)
+pub struct SnapshotLimits {
+    pub max_snapshot_bytes: u64
+    pub max_cache_bytes: u64
+    pub max_cache_entries: u64
+    pub max_disk_cache_bytes: u64
+    pub max_disk_cache_entries: u64
+    pub row_group_rows: u64
+    pub row_group_bytes: u64
+    pub batch_rows: u64
+}
+
+priv fn configured(name: str) -> Option<str> needs { std.sys.Env } fails { Refused } {
+    let .Some(raw) = std.sys.Env.var_bytes(name) else { return .None }
+    let text = try { raw.to_str()? } catch { _ => fail refuse("Invalid $name") }
+    .Some(text)
+}
+
+priv fn unsigned(text: str) -> Option<u64> {
+    let digits = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { return .None }
+    (try std.text.parse_u64(digits)).ok()
+}
+
+priv fn configured_count(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { Refused } {
+    let .Some(raw) = configured(name)? else { return fallback }
+    let .Some(count) = unsigned(dv.service_http.trimmed(raw)) else { fail refuse("Invalid $name") }
+    count
+}
+
+pub fn staging_directory() -> str needs { std.sys.Env } fails { Refused } {
+    let .Some(raw) = configured("DATAVIZ_SNAPSHOT_STAGING_DIRECTORY")? else { return ".cache/dataset_snapshots" }
+    dv.service_http.trimmed(raw)
+}
+
+pub fn SnapshotLimits.from_environment(session_cache_bytes: u64) -> SnapshotLimits needs { std.sys.Env } fails { Refused } {
+    let max_snapshot_bytes = configured_count("DATAVIZ_SNAPSHOT_MAX_BYTES", GIBIBYTE)?
+    let max_cache_bytes = configured_count("DATAVIZ_SNAPSHOT_CACHE_BYTES", std.num.min(64 * MEBIBYTE, session_cache_bytes / 8))?
+    let max_cache_entries = configured_count("DATAVIZ_SNAPSHOT_CACHE_ENTRIES", 32)?
+    let max_disk_cache_bytes = configured_count("DATAVIZ_SNAPSHOT_DISK_CACHE_BYTES", 4 * GIBIBYTE)?
+    let max_disk_cache_entries = configured_count("DATAVIZ_SNAPSHOT_DISK_CACHE_ENTRIES", 1024)?
+    let row_group_rows = configured_count("DATAVIZ_SNAPSHOT_ROW_GROUP_ROWS", 122880)?
+    let row_group_bytes = configured_count("DATAVIZ_SNAPSHOT_ROW_GROUP_BYTES", 64 * MEBIBYTE)?
+    if row_group_rows == 0 || row_group_bytes == 0 { fail refuse("Invalid snapshot row group limits") }
+    let batch_rows = std.num.min(configured_count("DATAVIZ_SNAPSHOT_BATCH_ROWS", 8192)?, row_group_rows)
+    SnapshotLimits {
+        max_snapshot_bytes,
+        max_cache_bytes,
+        max_cache_entries,
+        max_disk_cache_bytes,
+        max_disk_cache_entries,
+        row_group_rows,
+        row_group_bytes,
+        batch_rows,
+    }
+}

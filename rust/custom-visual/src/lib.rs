@@ -24,6 +24,12 @@ pub const FIELD_ROLES: &[&str] = &[
     "filter_target",
     "target_metric",
     "comparison_metric",
+    "detail",
+    "path",
+    "small_multiple",
+    "play",
+    "min",
+    "max",
 ];
 
 fn repr_string(text: &str) -> String {
@@ -466,6 +472,237 @@ pub fn parse_spec(raw: &Value) -> Result<CustomVisualSpec, Error> {
     })
 }
 
+pub const VISUAL_CAPABILITIES_JSON: &str = include_str!("visual_capabilities.json");
+pub const VISUAL_CATEGORIES: &[&str] = &[
+    "comparison",
+    "trend",
+    "part_to_whole",
+    "distribution",
+    "correlation",
+    "geo",
+    "kpi_table",
+    "layout",
+    "analysis",
+    "custom",
+];
+pub const MAX_VISUAL_SEARCH_LIMIT: usize = 50;
+pub const MAX_VISUAL_QUERY_CHARS: usize = 100;
+pub const MAX_VISUAL_INTENT_CHARS: usize = 64;
+const MAX_VISUAL_SUGGESTIONS: usize = 3;
+
+struct VisualCatalog {
+    root: Value,
+    visuals: Vec<Value>,
+    haystacks: Vec<String>,
+}
+
+fn catalog_text(visual: &Value, key: &str) -> String {
+    visual[key].as_str().unwrap_or_default().to_owned()
+}
+
+fn catalog_texts<'a>(visual: &'a Value, key: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+    visual[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+static VISUAL_CATALOG: LazyLock<VisualCatalog> = LazyLock::new(|| {
+    let root: Value =
+        serde_json::from_str(VISUAL_CAPABILITIES_JSON).expect("visual capability catalog");
+    let visuals = root["visuals"].as_array().cloned().unwrap_or_default();
+    let haystacks = visuals
+        .iter()
+        .map(|visual| {
+            let mut parts = vec![
+                catalog_text(visual, "intent"),
+                catalog_text(visual, "render_kind"),
+            ];
+            parts.extend(catalog_texts(visual, "aliases").map(str::to_owned));
+            parts.push(catalog_text(visual, "category"));
+            parts.push(catalog_text(visual, "summary"));
+            parts.extend(catalog_texts(visual, "use_cases").map(str::to_owned));
+            parts.join("\n").to_lowercase()
+        })
+        .collect();
+    VisualCatalog {
+        root,
+        visuals,
+        haystacks,
+    }
+});
+
+fn bounded<'a>(raw: Option<&'a str>, name: &str, max: usize) -> Result<Option<&'a str>, String> {
+    let Some(text) = raw.map(dataviz_pycompat::strip) else {
+        return Ok(None);
+    };
+    if text.chars().count() > max {
+        return Err(format!("{name} must be at most {max} characters"));
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (row, left_char) in left.chars().enumerate() {
+        let mut current = vec![row + 1];
+        for (column, right_char) in right.iter().enumerate() {
+            current.push(
+                (previous[column + 1] + 1)
+                    .min(current[column] + 1)
+                    .min(previous[column] + usize::from(left_char != *right_char)),
+            );
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+fn visual_names(visual: &Value) -> impl Iterator<Item = &str> {
+    ["intent", "render_kind"]
+        .into_iter()
+        .filter_map(|key| visual[key].as_str())
+        .chain(catalog_texts(visual, "aliases"))
+}
+
+fn visual_detail(catalog: &VisualCatalog, raw: &str) -> Value {
+    let needle = raw.to_lowercase();
+    let visuals = &catalog.visuals;
+    let found = ["intent", "render_kind"]
+        .into_iter()
+        .find_map(|key| visuals.iter().find(|visual| visual[key] == needle.as_str()))
+        .or_else(|| {
+            visuals
+                .iter()
+                .find(|visual| catalog_texts(visual, "aliases").any(|alias| alias == needle))
+        });
+    let Some(found) = found else {
+        let mut ranked: Vec<(usize, usize)> = visuals
+            .iter()
+            .enumerate()
+            .map(|(index, visual)| {
+                let distance = visual_names(visual)
+                    .map(|name| edit_distance(&needle, name))
+                    .min()
+                    .unwrap_or(usize::MAX);
+                (distance, index)
+            })
+            .collect();
+        ranked.sort_unstable();
+        let suggestions: Vec<Value> = ranked
+            .iter()
+            .take(MAX_VISUAL_SUGGESTIONS)
+            .map(|(_, index)| visuals[*index]["intent"].clone())
+            .collect();
+        return json!({
+            "schema_version": catalog.root["schema_version"],
+            "mode": "not_found",
+            "intent": raw,
+            "suggestions": suggestions,
+        });
+    };
+    let mut visual = found.clone();
+    if visual["intent"] == "custom_visual" {
+        visual["custom_visual_capabilities"] =
+            serde_json::from_str(CUSTOM_VISUAL_CAPABILITIES_JSON)
+                .expect("custom visual capabilities");
+    }
+    json!({
+        "schema_version": catalog.root["schema_version"],
+        "mode": "detail",
+        "visual": visual,
+        "example_operation": example_operation(&visual),
+    })
+}
+
+fn example_operation(visual: &Value) -> Value {
+    if visual["authoring_supported"] != true || visual["intent"] == "custom_visual" {
+        return Value::Null;
+    }
+    let bindings: Vec<Value> = catalog_texts(&visual["roles"], "required")
+        .enumerate()
+        .map(|(index, role)| {
+            json!({
+                "binding_id": format!("b{}", index + 1),
+                "field_name": format!("<field or metric for {role}>"),
+                "role": role,
+            })
+        })
+        .collect();
+    json!({
+        "kind": "add",
+        "target": "visual",
+        "page_id": "<page_id>",
+        "name": "new-visual",
+        "payload": {
+            "visual_id": "new-visual",
+            "intent": visual["intent"],
+            "title": "New visual",
+            "geometry": {"x": 0, "y": 0, "width": 480, "height": 320},
+            "bindings": bindings,
+        },
+    })
+}
+
+fn visual_search_item(visual: &Value) -> Value {
+    json!({
+        "intent": visual["intent"],
+        "render_kind": visual["render_kind"],
+        "category": visual["category"],
+        "summary": visual["summary"],
+        "required_roles": visual["roles"]["required"],
+        "optional_roles": visual["roles"]["optional"],
+        "supports_custom_spec": visual["supports_custom_spec"],
+        "authoring_supported": visual["authoring_supported"],
+    })
+}
+
+pub fn search_visual_capabilities(
+    query: Option<&str>,
+    category: Option<&str>,
+    intent: Option<&str>,
+    limit: usize,
+) -> Result<Value, String> {
+    if !(1..=MAX_VISUAL_SEARCH_LIMIT).contains(&limit) {
+        return Err(format!(
+            "limit must be between 1 and {MAX_VISUAL_SEARCH_LIMIT}"
+        ));
+    }
+    let query = bounded(query, "query", MAX_VISUAL_QUERY_CHARS)?;
+    let intent = bounded(intent, "intent", MAX_VISUAL_INTENT_CHARS)?;
+    let category = bounded(category, "category", MAX_VISUAL_QUERY_CHARS)?;
+    if category.is_some_and(|name| !VISUAL_CATEGORIES.contains(&name)) {
+        return Err("unknown visual category".to_owned());
+    }
+    let catalog = &*VISUAL_CATALOG;
+    if let Some(intent) = intent {
+        return Ok(visual_detail(catalog, intent));
+    }
+    let query = query.map(str::to_lowercase).unwrap_or_default();
+    let tokens: Vec<&str> = dataviz_pycompat::split_whitespace(&query).collect();
+    let matches: Vec<Value> = catalog
+        .visuals
+        .iter()
+        .zip(&catalog.haystacks)
+        .filter(|(visual, haystack)| {
+            category.is_none_or(|name| visual["category"] == name)
+                && tokens.iter().all(|token| haystack.contains(token))
+        })
+        .map(|(visual, _)| visual_search_item(visual))
+        .collect();
+    let total = matches.len();
+    Ok(json!({
+        "schema_version": catalog.root["schema_version"],
+        "mode": "search",
+        "total": total,
+        "items": matches.into_iter().take(limit).collect::<Vec<_>>(),
+        "has_more": total > limit,
+        "native_vs_custom_rule": catalog.root["native_vs_custom_rule"],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,5 +882,141 @@ mod tests {
             raw["max_data_points"] = points;
             assert!(parse_spec(&raw).is_err());
         }
+    }
+
+    fn visual_catalog() -> Value {
+        serde_json::from_str(VISUAL_CAPABILITIES_JSON).unwrap()
+    }
+
+    fn intents(result: &Value) -> Vec<&str> {
+        result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["intent"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn visual_catalog_entries_use_valid_categories_roles_and_unique_names() {
+        let catalog = visual_catalog();
+        assert_eq!(catalog["schema_version"], V1);
+        assert!(catalog["native_vs_custom_rule"].is_string());
+        let visuals = catalog["visuals"].as_array().unwrap();
+        assert_eq!(visuals.len(), 45);
+        let mut owners = std::collections::BTreeMap::new();
+        for visual in visuals {
+            let intent = visual["intent"].as_str().unwrap();
+            assert!(VISUAL_CATEGORIES.contains(&visual["category"].as_str().unwrap()));
+            assert_eq!(visual["roles"]["enforcement"], "advisory");
+            for kind in ["required", "optional"] {
+                for role in visual["roles"][kind].as_array().unwrap() {
+                    assert!(FIELD_ROLES.contains(&role.as_str().unwrap()), "{intent}");
+                }
+            }
+            assert_eq!(visual["supports_custom_spec"], intent == "custom_visual");
+            for name in visual_names(visual) {
+                assert_eq!(name, name.to_lowercase());
+                assert_eq!(*owners.entry(name).or_insert(intent), intent, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn visual_intent_lookup_resolves_render_kinds_and_aliases() {
+        for (raw, intent) in [
+            ("kpi", "kpi_card"),
+            (" KPI ", "kpi_card"),
+            ("card", "kpi_card"),
+            ("matrix", "pivot_matrix"),
+            ("slicer", "slicer_filter"),
+            ("Filter", "slicer_filter"),
+            ("bar", "bar"),
+        ] {
+            let result = search_visual_capabilities(None, None, Some(raw), 1).unwrap();
+            assert_eq!(result["mode"], "detail");
+            assert_eq!(result["visual"]["intent"], intent);
+            assert!(result["visual"]["custom_visual_capabilities"].is_null());
+        }
+        let custom = search_visual_capabilities(None, None, Some("custom_visual"), 1).unwrap();
+        let descriptor: Value = serde_json::from_str(CUSTOM_VISUAL_CAPABILITIES_JSON).unwrap();
+        assert_eq!(custom["visual"]["custom_visual_capabilities"], descriptor);
+        assert_eq!(custom["visual"]["supports_custom_spec"], true);
+    }
+
+    #[test]
+    fn unknown_visual_intent_returns_ranked_suggestions() {
+        assert_eq!(
+            search_visual_capabilities(None, None, Some(" Pie_Chrt "), 5).unwrap(),
+            json!({"schema_version": V1, "mode": "not_found", "intent": "Pie_Chrt",
+                   "suggestions": ["pie", "line", "bar"]})
+        );
+        assert_eq!(
+            search_visual_capabilities(None, None, Some("zzzz"), 5).unwrap()["suggestions"],
+            json!(["bar", "column", "line"])
+        );
+    }
+
+    #[test]
+    fn visual_search_filters_by_tokens_category_and_limit() {
+        let all = search_visual_capabilities(None, None, Some("  "), 15).unwrap();
+        assert_eq!(
+            (&all["mode"], &all["total"], &all["has_more"]),
+            (&json!("search"), &json!(45), &json!(true))
+        );
+        assert_eq!(all["items"].as_array().unwrap().len(), 15);
+        assert_eq!(
+            all["native_vs_custom_rule"],
+            visual_catalog()["native_vs_custom_rule"]
+        );
+        let share = search_visual_capabilities(Some("Share  TOTAL"), None, None, 50).unwrap();
+        assert_eq!(
+            (intents(&share), &share["has_more"]),
+            (vec!["pie", "donut"], &json!(false))
+        );
+        let spread = search_visual_capabilities(None, Some("distribution"), None, 1).unwrap();
+        assert_eq!(
+            (intents(&spread), &spread["total"]),
+            (vec!["histogram"], &json!(2))
+        );
+        assert_eq!(spread["has_more"], true);
+        assert_eq!(
+            spread["items"][0],
+            json!({"intent": "histogram", "render_kind": "histogram", "category": "distribution",
+                   "summary": "Binned bars showing the frequency distribution of a measure.",
+                   "required_roles": ["value"], "optional_roles": ["x_axis", "tooltip"],
+                   "supports_custom_spec": false, "authoring_supported": true})
+        );
+    }
+
+    #[test]
+    fn visual_search_rejects_invalid_arguments() {
+        let long_query = "q".repeat(101);
+        let long_intent = "i".repeat(65);
+        for (query, category, intent, limit, message) in [
+            (None, None, None, 0, "limit must be between 1 and 50"),
+            (None, None, None, 51, "limit must be between 1 and 50"),
+            (
+                Some(long_query.as_str()),
+                None,
+                None,
+                1,
+                "query must be at most 100 characters",
+            ),
+            (
+                None,
+                None,
+                Some(long_intent.as_str()),
+                1,
+                "intent must be at most 64 characters",
+            ),
+            (None, Some("maps"), None, 1, "unknown visual category"),
+        ] {
+            assert_eq!(
+                search_visual_capabilities(query, category, intent, limit),
+                Err(message.to_owned())
+            );
+        }
+        assert!(search_visual_capabilities(Some(&"q".repeat(100)), None, None, 50).is_ok());
     }
 }

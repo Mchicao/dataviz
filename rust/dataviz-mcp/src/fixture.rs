@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ToolsMode;
+use crate::safety::ToolFailure;
+use crate::service::{custom_request_error, failure_result, unknown_tool};
+
 type Checked<T> = Result<T, String>;
 
 #[derive(Clone)]
@@ -173,14 +177,12 @@ impl FixtureServer {
     }
     pub fn invoke(&self, name: &str, arguments: Value) -> Result<CallToolResult, ErrorData> {
         if !["inspect_project", "analysis_query"].contains(&name) {
-            return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
+            return Err(unknown_tool(name, "", ToolsMode::Full));
         }
         let result = self.execute(name, arguments);
         Ok(match result {
             Ok(value) => CallToolResult::structured(value),
-            Err(message) => CallToolResult::error(vec![ContentBlock::text(format!(
-                "MCP_INVALID_ARGUMENT: {message}"
-            ))]),
+            Err(message) => failure_result(ToolFailure::invalid_argument(message)),
         })
     }
     fn execute(&self, name: &str, arguments: Value) -> Checked<Value> {
@@ -359,6 +361,13 @@ impl ServerHandler for FixtureServer {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         Ok(ListToolsResult::with_all_items(Self::tools()))
+    }
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        Err(custom_request_error(request))
     }
     async fn call_tool(
         &self,

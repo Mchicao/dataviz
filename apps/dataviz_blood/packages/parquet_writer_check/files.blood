@@ -1,0 +1,114 @@
+namespace dv.parquet_writer_check
+
+@derive(std.Show)
+struct Failed {
+    message: str
+}
+
+priv fn column(name: str, kind: dv.parquet_writer.Kind) -> dv.parquet_writer.Column {
+    dv.parquet_writer.Column { name: name.clone(), kind: kind.clone(), nullable: true }
+}
+
+priv fn table_columns() -> Vec<dv.parquet_writer.Column> {
+    [
+        dv.parquet_writer.Column { name: "id", kind: .Int64, nullable: false }, column("few", .Int64), column("label", .Text), column("unique", .Text),
+        column("price", .Float64), column("flag", .Boolean), column("day", .Date), column("micro", .Timestamp { unit: .Micros, timezone: .None }),
+        column("nano", .Timestamp { unit: .Nanos, timezone: .None }), column("zoned", .Timestamp { unit: .Micros, timezone: .Some("UTC") }),
+        column("d9", .Decimal { precision: 9, scale: 2 }), column("d18", .Decimal { precision: 18, scale: 3 }),
+        column("d38", .Decimal { precision: 38, scale: 6 }), column("raw", .Binary), column("nothing", .Null),
+        column("clock", .Time { unit: .Micros }), column("milli", .Timestamp { unit: .Millis, timezone: .None }),
+        column("zoned_nano", .Timestamp { unit: .Nanos, timezone: .Some("UTC") }), column("d25", .Decimal { precision: 25, scale: 0 }),
+    ]
+}
+
+@overflow(wrap)
+priv fn wide_product(value: i64, by: u64) -> dv.wide.Wide {
+    let size = if value < 0 { (-value).cast_unsigned() } else { value.cast_unsigned() }
+    let bottom = (size & 0xffffffff) * by
+    let top = (size >> 32) * by + (bottom >> 32)
+    let low = (top << 32) | (bottom & 0xffffffff)
+    let high = (top >> 32).cast_signed()
+    if value >= 0 { return dv.wide.Wide { low, high } }
+    let flipped = ~low + 1
+    dv.wide.Wide { low: flipped, high: (~high.cast_unsigned() + (if flipped == 0 { 1u64 } else { 0u64 })).cast_signed() }
+}
+
+priv fn push_values(mut w: dv.parquet_writer.ParquetWriter, i: i64) fails { dv.parquet_writer.WriteError } {
+    w.push_whole(1, i % 7)?
+    w.push_text(2, "etiqueta ñ ${i % 5}")?
+    w.push_text(3, "row-$i")?
+    w.push_real(4, (i - 1000).to_f64() / 8.0)?
+    w.push_boolean(5, i % 3 == 0)?
+    w.push_whole(6, i % 3000 - 1500)?
+    w.push_whole(7, (i - 1000) * 1000003)?
+    w.push_whole(8, (i - 1000) * 1000000007)?
+    w.push_whole(9, i * 1000003)?
+    w.push_decimal(10, dv.wide.Wide.from_i64(i * 7 - 1000))?
+    w.push_decimal(11, dv.wide.Wide.from_i64((i - 500) * 1000000007))?
+    w.push_decimal(12, wide_product((i - 500) * 1000000007, 4000000007))?
+    w.push_binary(13, std.bytes.of_str("${i % 11}"))?
+    w.push_null(14)?
+    w.push_whole(15, i % 86400 * 1000001)?
+    w.push_whole(16, (i - 1000) * 1003)?
+    w.push_whole(17, i * 1000000007)?
+    w.push_decimal(18, wide_product(i - 500, 1000000007))?
+}
+
+priv fn push_row(mut w: dv.parquet_writer.ParquetWriter, i: i64) fails { dv.parquet_writer.WriteError } {
+    w.push_whole(0, i)?
+    if i % 13 == 5 {
+        for at in 1..19u64 { w.push_null(at)? }
+    } else {
+        push_values(mut w, i)?
+    }
+}
+
+priv fn save(path: str, parts: Vec<std.bytes.Bytes>, how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close_quiet(move file)
+    for part in parts { std.sys.Fs.write_all(file, part.view_of())? }
+}
+
+priv fn write_table(path: str, rows: u64, options: dv.parquet_writer.Options) needs { std.sys.Fs } fails { dv.parquet_writer.WriteError, std.sys.IoError } {
+    let w = dv.parquet_writer.ParquetWriter.new(table_columns(), options)?
+    save(path, w.take(), .CreateNew)?
+    let at: u64 = 0
+    while at < rows {
+        let batch = w.room(std.num.min(rows - at, 8192))?
+        for i in at..at + batch { push_row(mut w, i.to_i64())? }
+        w.end_rows(batch)?
+        save(path, w.take(), .Append)?
+        at += batch
+    }
+    save(path, w.finish()?, .Append)?
+}
+
+priv fn write_reals(path: str) needs { std.sys.Fs } fails { dv.parquet_writer.WriteError, std.sys.IoError } {
+    let w = dv.parquet_writer.ParquetWriter.new([column("v", .Float64), column("w", .Float64)], dv.parquet_writer.Options { codec: .Zstd })?
+    let zero: f64 = 0.0
+    let below: f64 = -0.0
+    let values: Vec<f64> = [zero / zero, 1.0 / zero, -1.0 / zero, below, 0.0, 5e-324, 1.7976931348623157e308]
+    for value in values {
+        w.push_real(0, value)?
+        if std.f64.is_nan(value) { w.push_null(1)? } else { w.push_real(1, value)? }
+    }
+    w.end_rows(values.len())?
+    save(path, w.finish()?, .CreateNew)?
+}
+
+priv fn write_groups(path: str) needs { std.sys.Fs } fails { dv.parquet_writer.WriteError, std.sys.IoError } {
+    let w = dv.parquet_writer.ParquetWriter.new([column("v", .Float64)], dv.parquet_writer.Options { codec: .Zstd, group_rows: .Some(2) })?
+    let zero: f64 = 0.0
+    for value in [zero / zero, 0.5, 0.25, 0.5, zero / zero, zero / zero] {
+        w.push_real(0, value)?
+        w.end_rows(1)?
+    }
+    save(path, w.finish()?, .CreateNew)?
+}
+
+priv fn write_long_texts(path: str) needs { std.sys.Fs } fails { dv.parquet_writer.WriteError, std.sys.IoError } {
+    let w = dv.parquet_writer.ParquetWriter.new([column("t", .Text)], dv.parquet_writer.Options { codec: .Snappy })?
+    for i in 0..60u64 { w.push_text(0, "${"é$i-".repeat(12000)}")? }
+    w.end_rows(60)?
+    save(path, w.finish()?, .CreateNew)?
+}

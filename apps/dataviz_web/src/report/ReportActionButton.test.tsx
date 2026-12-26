@@ -71,6 +71,41 @@ describe('report action buttons', () => {
     ]);
   });
 
+  it('keeps a button whose page is empty in the source report, without opening it', () => {
+    const base = plan();
+    render(<App initialPayload={{
+      plan: { ...base, interactions: [{ kind: 'page_navigation', name: 'open', source: 'nav_btn', target: 'blank' }], metadata: { origin: 'tableau' } },
+      results: { schema_version: '2.0.0', visuals: {} },
+    }} />);
+    expect(screen.getByTitle('La página de destino está vacía').hasAttribute('disabled')).toBe(true);
+  });
+
+  it('opens the page of a migrated Tableau button and leaves mark actions on their sheet', () => {
+    const base = plan();
+    const migrated: RuntimePayload['plan'] = {
+      ...base,
+      interactions: [
+        { kind: 'page_navigation', name: 'open', source: 'nav_btn', target: 'detail' },
+        { kind: 'page_navigation', name: 'mark', source: 'hidden_chart', target: 'detail', values: ['Go', 'select'] },
+      ],
+      metadata: { origin: 'tableau' },
+      visuals: [...base.visuals, { kind: 'bar', name: 'hidden_chart', page: 'overview', title: 'Unavailable chart' }],
+    };
+    expect([...reportActionsFromPlan(migrated).keys()]).toEqual(['nav_btn']);
+    render(<App initialPayload={{
+      plan: migrated,
+      results: {
+        schema_version: '2.0.0',
+        visuals: {
+          detail_card: { 'measure:Sales': [42] },
+          region_chart: { 'field:Region': ['East'], 'measure:Sales': [42] },
+        },
+      },
+    }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open detail' }));
+    expect(document.querySelector('[data-page="detail"]')).not.toBeNull();
+  });
+
   it('drills through with the selected value, then navigates back and by page action', async () => {
     const originalFetch = globalThis.fetch;
     const queryFetch = vi.fn().mockResolvedValue({
@@ -96,12 +131,12 @@ describe('report action buttons', () => {
       expect(drillButton().title).toContain('Region');
       expect(screen.queryByRole('button', { name: 'Insights' })).toBeNull();
 
-      fireEvent.click(screen.getAllByRole('button', { name: 'Select West' })[0]);
+      fireEvent.click(screen.getAllByRole('button', { name: 'Seleccionar West' })[0]);
       expect(drillButton().disabled).toBe(false);
       rerender(<App endpoint="/api/versions/v-1/runtime" initialPayload={{ ...payload, plan: { ...payload.plan } }} />);
       expect(drillButton().disabled).toBe(true);
 
-      fireEvent.click(screen.getAllByRole('button', { name: 'Select West' })[0]);
+      fireEvent.click(screen.getAllByRole('button', { name: 'Seleccionar West' })[0]);
       const drill = drillButton();
       expect(drill.disabled).toBe(false);
       expect(queryFetch).not.toHaveBeenCalled();
@@ -123,5 +158,21 @@ describe('report action buttons', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('reads the visuals a bookmark button shows and hides', () => {
+    const base = plan();
+    const withBookmark = (navigation: Record<string, unknown>): RuntimePayload['plan'] => ({
+      ...base,
+      interactions: [],
+      metadata: { interaction_ir: { pages: [{ navigations: [{ kind: 'bookmark', trigger_source_id: 'nav_btn', ...navigation }], page_id: 'overview' }] } },
+    });
+    const lists = { hide: ['region_chart'], show: ['drill_btn'] };
+    expect(reportActionsFromPlan(withBookmark({ parameters: lists, target_page_id: null })).get('nav_btn'))
+      .toEqual({ ...lists, kind: 'bookmark', targetPageId: null });
+    expect(reportActionsFromPlan(withBookmark({ target_page_id: 'detail' })).get('nav_btn'))
+      .toEqual({ hide: [], kind: 'bookmark', show: [], targetPageId: 'detail' });
+    expect(reportActionsFromPlan(withBookmark({ parameters: lists, target_page_id: 'missing' })).size).toBe(0);
+    expect(reportActionsFromPlan(withBookmark({ target_page_id: null })).size).toBe(0);
   });
 });

@@ -1,0 +1,142 @@
+namespace dv.ast_render_plan
+
+priv struct Lookups {
+    fields: std.BTreeMap<str, std.BTreeMap<str, str>>
+    field_display: std.BTreeMap<str, std.BTreeMap<str, str>>
+    parameter_names: std.BTreeMap<str, str>
+    parameter_display: std.BTreeMap<str, str>
+    parameter_values: std.BTreeMap<str, str>
+}
+
+priv struct Candidates {
+    found: std.BTreeMap<str, Option<str>>
+}
+
+priv fn candidates() -> Candidates { Candidates { found: std.BTreeMap.new<str, Option<str>>() } }
+
+priv fn propose(mut all: Candidates, key: str, value: str) {
+    let kept: Option<str> = .Some(value.clone())
+    if all.found.get_cloned(key) is .Some(known) && known != kept { kept = .None }
+    all.found.insert(key.clone(), kept)
+}
+
+priv fn unique(all: Candidates) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for entry in all.found.entries_cloned() {
+        if entry.1 is .Some(value) { out.insert(entry.0.clone(), value.clone()) }
+    }
+    out
+}
+
+priv fn with_aliases(names: Vec<str>, aliases: Candidates) -> std.BTreeMap<str, str> {
+    let out = unique(aliases)
+    for name in names { out.insert(name.clone(), name.clone()) }
+    out
+}
+
+priv fn field_caption(field: SourceField) -> str fails { Fail } {
+    let unnamed = if field.unnamed is .Some(value) { dv.pycompat.strip(text_of(value)?) } else { "" }
+    let caption = dv.pycompat.strip(text_or(field.attrs, "caption")?)
+    if caption.is_empty() || (!unnamed.is_empty() && is_function_caption(caption)) { unnamed } else { caption }
+}
+
+priv fn add_fields(mut out: Lookups, datasource: Datasource) fails { Fail } {
+    let names: Vec<str> = []
+    let aliases = candidates()
+    let captions = candidates()
+    for field in datasource.fields {
+        names.push(field.logical.clone())
+        let display = field_caption(field)?
+        if !display.is_empty() {
+            propose(mut aliases, display, field.logical)
+            propose(mut captions, field.logical, display)
+        }
+    }
+    out.fields.insert(datasource.name.clone(), with_aliases(names, aliases))
+    out.field_display.insert(datasource.name.clone(), unique(captions))
+}
+
+priv fn parameter_value(parameter: Parameter) -> str fails { Fail } {
+    let alias = dv.pycompat.strip(text_or(parameter.attrs, "alias")?)
+    if !alias.is_empty() { return alias }
+    let raw = dv.pycompat.strip(text_or(parameter.attrs, "value")?)
+    if raw.len() > 1 && raw.starts_with("\"") && raw.ends_with("\"") { raw[1..raw.len() - 1].clone() } else { short_number(raw) }
+}
+
+priv fn short_number(raw: str) -> str {
+    if raw.len() <= 17 || !raw.contains(".") { return raw.clone() }
+    let is_leading = true
+    for c in raw.chars() {
+        if c != '.' && !(c >= '0' && c <= '9') && !(is_leading && c == '-') { return raw.clone() }
+        if c != '-' { is_leading = false }
+    }
+    let .Some(value) = dv.pycompat.parse_float(raw) else { return raw.clone() }
+    let size = if value < 0.0 { 0.0 - value } else { value }
+    if size < 0.0001 || size >= 1000000000000000.0 { raw.clone() } else { dv.pycompat.float_repr(value) }
+}
+
+priv fn build_lookups(request: Request) -> Lookups fails { Fail } {
+    let out = Lookups {
+        fields: std.BTreeMap.new<str, std.BTreeMap<str, str>>(),
+        field_display: std.BTreeMap.new<str, std.BTreeMap<str, str>>(),
+        parameter_names: std.BTreeMap.new<str, str>(),
+        parameter_display: std.BTreeMap.new<str, str>(),
+        parameter_values: std.BTreeMap.new<str, str>(),
+    }
+    for datasource in request.datasources { add_fields(mut out, datasource)? }
+    let names: Vec<str> = []
+    let aliases = candidates()
+    let captions = candidates()
+    let values = candidates()
+    for parameter in request.parameters {
+        names.push(parameter.logical.clone())
+        let caption = dv.pycompat.strip(text_or(parameter.attrs, "caption")?)
+        if !caption.is_empty() {
+            propose(mut aliases, caption, parameter.logical)
+            propose(mut captions, parameter.logical, caption)
+        }
+        let value = parameter_value(parameter)?
+        if !value.is_empty() { propose(mut values, parameter.logical, value) }
+    }
+    out.parameter_names = with_aliases(names, aliases)
+    out.parameter_display = unique(captions)
+    out.parameter_values = unique(values)
+    out
+}
+
+priv fn exact_field(lookups: Lookups, datasource: Option<str>, name: str) -> Option<str> {
+    let .Some(source) = datasource else { return .None }
+    let .Some(fields) = lookups.fields.get_view(source) else { return .None }
+    fields.get_cloned(name)
+}
+
+priv fn lookup_field(lookups: Lookups, datasource: Option<str>, raw: str) -> str {
+    if exact_field(lookups, datasource, raw) is .Some(found) { return found.clone() }
+    exact_field(lookups, datasource, logical(raw)) ?? raw.clone()
+}
+
+priv fn caption_of(lookups: Lookups, datasource: str, name: str) -> Option<str> {
+    if is_parameters(datasource) { return lookups.parameter_display.get_cloned(name) }
+    if lookups.field_display.get_view(datasource) is .Some(captions) && captions.get_cloned(name) is .Some(caption) { return .Some(caption.clone()) }
+    let found: Option<str> = .None
+    for source in lookups.field_display.keys_cloned() {
+        let .Some(captions) = lookups.field_display.get_view(source) else { continue }
+        let .Some(caption) = captions.get_cloned(name) else { continue }
+        if found is .Some(known) && known != caption { return .None }
+        found = .Some(caption)
+    }
+    found
+}
+
+priv fn shown_name(c: Compiler, datasource: str, reference: str, name: str) -> str {
+    if reference.starts_with("parameter:") { return caption_of(c.lookups, "Parameters", name) ?? name.clone() }
+    for item in c.request.datasources {
+        if item.name.is_empty() { continue }
+        if strip_prefix(name, "${item.name}.") is .Some(rest) { return caption_of(c.lookups, item.name, rest) ?? rest.clone() }
+    }
+    caption_of(c.lookups, datasource, name) ?? name.clone()
+}
+
+priv fn is_known_field(lookups: Lookups, datasource: Option<str>, name: str) -> bool {
+    exact_field(lookups, datasource, name) == .Some(name.clone())
+}

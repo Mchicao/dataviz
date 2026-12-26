@@ -1,0 +1,452 @@
+namespace dv.ast_render_plan
+
+priv struct DrawnLayer {
+    mark: str
+    pill: str
+}
+
+priv struct Chart {
+    kind: Option<str>
+    attrs: Py
+    map_style: Option<str>
+    spec: Option<std.json.Value>
+    target: Option<str>
+    second: Option<str>
+    drawn: Vec<DrawnLayer>
+    panel: Option<str>
+    connector: Option<str>
+    has_split_lines: bool
+    additive: Vec<str>
+    has_second_axis: bool
+    is_horizontal: bool
+}
+
+priv struct DrawnSheet {
+    chart: Chart
+    bindings: Bindings
+    is_bar: bool
+}
+
+priv fn plain_chart(attrs: Py) -> Chart {
+    Chart { kind: .None, attrs: attrs.clone(), map_style: .None, spec: .None, target: .None, second: .None, drawn: [], panel: .None, connector: .None, has_split_lines: false, additive: [], has_second_axis: false, is_horizontal: false }
+}
+
+priv fn with_key(attrs: Py, key: str, value: Py) -> Py {
+    let .Map(pairs) = attrs else { return attrs.clone() }
+    let out: Vec<Pair> = []
+    for pair in pairs {
+        if !(pair.key is .Str(name) && name == key) { out.push(pair.clone()) }
+    }
+    out.push(Pair { key: .Str(key.clone()), value: value.clone() })
+    .Map(out)
+}
+
+priv struct Change {
+    pill: str
+    plain: Option<str>
+    drops_size: bool = false
+}
+
+priv fn changed_pills(value: Py, change: Change, channel: str) -> Py {
+    let .List(pills) = value else { return value.clone() }
+    let out: Vec<Py> = []
+    for item in pills {
+        if item is .Str(pill) {
+            if channel == "size" && change.drops_size { continue }
+            if pill == change.pill {
+                if channel.is_empty() && change.plain is .Some(plain) { out.push(.Str(plain.clone())) }
+                continue
+            }
+        }
+        out.push(item.clone())
+    }
+    .List(out)
+}
+
+priv fn change_chart(mut chart: Chart, change: Change) {
+    let .Map(pairs) = chart.attrs else { return }
+    let out: Vec<Pair> = []
+    for pair in pairs {
+        let name = if pair.key is .Str(text) { text.clone() } else { "" }
+        if name == "rows" || name == "columns" {
+            out.push(Pair { key: pair.key.clone(), value: changed_pills(pair.value, change, "") })
+        } else if name == "encodings" && pair.value is .Map(channels) {
+            let kept: Vec<Pair> = []
+            for channel in channels {
+                let text = lower(maybe_text(channel.key) ?? "")
+                kept.push(Pair { key: channel.key.clone(), value: changed_pills(channel.value, change, if text.is_empty() { "?" } else { text }) })
+            }
+            out.push(Pair { key: pair.key.clone(), value: .Map(kept) })
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    chart.attrs = .Map(out)
+}
+
+priv fn bracketed_name(text: str) -> Option<str> {
+    if text.len() < 3 || !text.starts_with("[") || !text.ends_with("]") { return .None }
+    let name = text[1..text.len() - 1].clone()
+    if name.contains("[") || name.contains("]") { .None } else { .Some(name) }
+}
+
+priv fn call_of(formula: str) -> Option<(str, str)> {
+    let text = dv.pycompat.strip(formula)
+    if !text.ends_with(")") { return .None }
+    let .Some(parts) = split_once(text[0..text.len() - 1].clone(), "(") else { return .None }
+    .Some((lower(dv.pycompat.strip(parts.0)), dv.pycompat.strip(parts.1)))
+}
+
+priv fn running_total(formula: str) -> Option<str> {
+    let .Some(total) = call_of(formula) else { return .None }
+    if total.0 != "running_sum" { return .None }
+    if bracketed_name(total.1) is .Some(name) { return .Some("usr:$name:qk") }
+    let .Some(inner) = call_of(total.1) else { return .None }
+    if pill_operation(inner.0).is_none() { return .None }
+    let .Some(name) = bracketed_name(inner.1) else { return .None }
+    .Some("${inner.0}:$name:qk")
+}
+
+priv fn plain_total(c: Compiler, pill: Shelved) -> Option<str> {
+    if strip_prefix(pill.pill, "cum:") is .Some(inner) { return .Some(inner.clone()) }
+    if !is_user_pill(pill.pill) { return .None }
+    let .Some(formula) = formula_of(c, pill.name) else { return .None }
+    running_total(formula)
+}
+
+priv fn instance_name(pill: str) -> str {
+    let parts = pill.split(":")
+    let size = parts.len()
+    if size > 3 && is_ascii_digits(parts[size - 1]) { size -= 1 }
+    let out = ""
+    for i in 0..size - 1 {
+        if i > 0 { out.push(":") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn accumulates(c: Compiler, line: Shelved, bar: Shelved) -> bool {
+    if strip_prefix(line.pill, "pcto:cum:") is .Some(inner) { return instance_name(inner) == instance_name(bar.pill) }
+    let .Some(formula) = formula_of(c, line.name) else { return false }
+    let .Some(parts) = split_once(formula, "/") else { return false }
+    let .Some(whole) = split_once(dv.pycompat.strip(parts.1), "(") else { return false }
+    if lower(dv.pycompat.strip(whole.0)) != "total" { return false }
+    let .Some(inner) = running_total(parts.0) else { return false }
+    instance_name(inner) == instance_name(bar.pill)
+}
+
+priv fn extension_chart(mut chart: Chart, extension: str, marks: Marks) {
+    let pills: Vec<Py> = []
+    for pill in marks.rows { pills.push(.Str(pill.pill.clone())) }
+    for pill in marks.columns { pills.push(.Str(pill.pill.clone())) }
+    for channel in marks.channels { for pill in channel.pills { pills.push(.Str(pill.pill.clone())) } }
+    for pill in marks.unread { pills.push(.Str(pill.pill.clone())) }
+    if pills.is_empty() { return }
+    let kind = "table"
+    for name in ["radar", "sunburst", "sankey"] { if extension.contains(name) { kind = name.clone() } }
+    chart.kind = .Some(kind)
+    for key in ["rows", "columns", "unread_pills"] { chart.attrs = with_key(chart.attrs, key, .List([])) }
+    chart.attrs = with_key(chart.attrs, "encodings", .Map([Pair { key: .Str("detail"), value: .List(pills) }]))
+}
+
+priv fn unplaced_chart(raw: str, marks: Marks) -> Option<str> {
+    let names: Vec<str> = ["label", "text", "detail", "lod"]
+    match raw {
+        "circle" | "shape" => if encodes_dimension(marks, ["label", "text", "detail", "lod", "color"]) && encodes_value(marks, ["size", "color"]) { .Some("packed_bubbles") } else { .None },
+        "text" => if encodes_value(marks, ["size"]) && encodes_dimension(marks, names) { .Some("word_cloud") } else { .None },
+        "pie" => .Some("pie"),
+        _ => .None,
+    }
+}
+
+priv fn stacked_kind(mut chart: Chart, marks: Marks, plain: str, stacked: str) -> str {
+    let values = values_on(marks, true)
+    for pill in values_on(marks, false) { values.push(pill.clone()) }
+    let .Some(color) = split_color(marks) else { return plain.clone() }
+    if values.len() != 1 || marks.is_apart || is_measure_values(values[0].name) { return plain.clone() }
+    let value = values[0].pill.clone()
+    let is_share = false
+    for share in marks.shares { if share.pill == value && share.field == color.name { is_share = true } }
+    let .Some(inner) = strip_prefix(value, "pcto:") else { return stacked.clone() }
+    if !is_share { return stacked.clone() }
+    change_chart(mut chart, Change { pill: value, plain: .Some(inner) })
+    "percent_$stacked"
+}
+
+priv fn bar_chart(c: Compiler, mut chart: Chart, marks: Marks) {
+    let values = values_on(marks, !chart.is_horizontal)
+    let across = if chart.is_horizontal { marks.rows.clone() } else { marks.columns.clone() }
+    let is_single = values.len() == 1 && !is_measure_values(values[0].name)
+    if marks.target is .Some(target) && is_single && is_continuous_pill(target) {
+        chart.target = .Some(target.clone())
+        chart.kind = .Some("bullet")
+        return
+    }
+    if is_single && marks.rows.len() + marks.columns.len() == 2 && split_color(marks).is_none() && across.len() == 1 && across[0].is_bin {
+        chart.kind = .Some("histogram")
+        return
+    }
+    let plain = if chart.is_horizontal { "bar" } else { "column" }
+    chart.kind = .Some(if encodes_dimension(marks, ["size"]) { plain } else { stacked_kind(mut chart, marks, plain, "stacked_$plain") })
+}
+
+priv fn gantt_chart(c: Compiler, mut chart: Chart, marks: Marks) {
+    let values = values_on(marks, !chart.is_horizontal)
+    if values.len() == 1 && plain_total(c, values[0]) is .Some(plain) {
+        change_chart(mut chart, Change { pill: values[0].pill.clone(), plain: .Some(plain.clone()), drops_size: true })
+        chart.kind = .Some("waterfall")
+        return
+    }
+    if !encodes_value(marks, ["size"]) {
+        chart.kind = .Some(if values.is_empty() { "table" } else { "circle_view" })
+        return
+    }
+    if values.is_empty() { chart.is_horizontal = has_span(marks.columns) }
+    chart.kind = .Some(if has_span(marks.columns) || has_span(marks.rows) { "gantt" } else if is_grid(marks) { "heatmap" } else { "table" })
+}
+
+priv fn sized_bars(mut chart: Chart, marks: Marks) -> str {
+    let sizes = [pill.clone() for pill in encoded(marks, ["size"]) if is_value_pill(pill) && !is_measure_values(pill.name)]
+    let is_flat = marks.columns.is_empty()
+    if sizes.len() != 1 || is_flat == marks.rows.is_empty() || has_span(marks.rows) || has_span(marks.columns) { return "table" }
+    change_chart(mut chart, Change { pill: "", plain: .None, drops_size: true })
+    chart.attrs = with_key(chart.attrs, if is_flat { "columns" } else { "rows" }, .List([.Str(sizes[0].pill.clone())]))
+    chart.is_horizontal = is_flat
+    let plain = if is_flat { "bar" } else { "column" }
+    if split_color(marks).is_some() { "stacked_$plain" } else { plain }
+}
+
+priv fn single_chart(c: Compiler, mut chart: Chart, marks: Marks, raw: str) {
+    let has_values = !values_on(marks, true).is_empty() || !values_on(marks, false).is_empty()
+    let is_plane = has_number(marks.rows) && has_number(marks.columns)
+    let is_heated = is_grid(marks) && encodes_value(marks, ["color", "size"])
+    let headers: Vec<Shelved> = []
+    for shelf in [marks.rows.clone(), marks.columns.clone()] { for pill in shelf { if !pill.is_continuous { headers.push(pill.clone()) } } }
+    if is_plane && headers.len() == 1 && is_plain_header(headers[0]) { chart.panel = .Some(headers[0].pill.clone()) }
+    let mark = drawn_mark(marks, raw)
+    let kind = match mark {
+        "pie" | "line" => mark,
+        "area" => stacked_kind(mut chart, marks, "area", "stacked_area"),
+        "bar" => {
+            if has_values {
+                bar_chart(c, mut chart, marks)
+                return
+            }
+            if encodes_value(marks, ["size"]) {
+                gantt_chart(c, mut chart, marks)
+                return
+            }
+            "table"
+        }
+        "ganttbar" => {
+            gantt_chart(c, mut chart, marks)
+            return
+        }
+        "circle" | "square" | "shape" | "heatmap" => {
+            if is_plane { if mark == "heatmap" { "density" } else { "scatter" } } else if has_values { "circle_view" } else if is_heated { "heatmap" } else { "table" }
+        }
+        "polygon" => if is_plane { "polygon" } else { "table" },
+        "automatic" => sized_bars(mut chart, marks),
+        _ => "table",
+    }
+    chart.kind = .Some(kind)
+}
+
+priv fn is_plain_header(pill: Shelved) -> bool { !pill.is_continuous && pill.name != "Measure Names" }
+
+priv fn split_pills(marks: Marks, layer: MarkLayer) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for channel in layer.channels {
+        for pill in channel.pills { if splits_marks(marks, pill) { out.push((channel.name.clone(), pill.pill.clone())) } }
+    }
+    out
+}
+
+priv fn split_lines(mut chart: Chart, marks: Marks, kinds: Vec<str>, splits: Vec<Vec<(str, str)>>) -> bool {
+    if kinds.len() != 2 || chart.is_horizontal { return false }
+    for pill in marks.rows { if is_plain_header(pill) { return false } }
+    let line: u64 = if kinds[1] == "line" { 1 } else { 0 }
+    let bar = 1 - line
+    if kinds[line] != "line" || kinds[bar] != "bar" || !splits[bar].is_empty() || splits[line].len() != 1 || splits[line][0].0 != "color" { return false }
+    chart.has_split_lines = true
+    chart.has_second_axis = !marks.is_synchronized
+    chart.kind = .Some("combo")
+    true
+}
+
+priv fn is_point(mark: str) -> bool { mark == "circle" || mark == "shape" || mark == "square" }
+
+priv fn layer_detail(marks: Marks, layer: MarkLayer) -> str {
+    let names = std.BTreeSet.new<str>()
+    for channel in layer.channels {
+        for pill in channel.pills { if splits_marks(marks, pill) { names.insert(pill.name.clone()) } }
+    }
+    let out = ""
+    for name in names.to_vec_cloned() {
+        out.push(name)
+        out.push("\0")
+    }
+    out
+}
+
+priv fn paired_chart(c: Compiler, mut chart: Chart, marks: Marks, bar: Shelved, line: Shelved) {
+    let is_ranked = is_header(marks.columns) && !marks.columns[0].is_date
+    if is_ranked && accumulates(c, line, bar) {
+        change_chart(mut chart, Change { pill: line.pill.clone(), plain: .None })
+        chart.kind = .Some("pareto")
+        return
+    }
+    chart.second = .Some(line.pill.clone())
+    chart.kind = .Some("combo")
+}
+
+priv fn shared_names(marks: Marks) -> Option<Shelved> {
+    if marks.columns.len() != 1 { return .None }
+    let pill = marks.columns[0].clone()
+    let is_count = strip_prefix(pill.pill, "pcto:cum:ctd:").is_some() || strip_prefix(pill.pill, "pcto:cum:cnt:").is_some()
+    if !is_count { return .None }
+    if split_color(marks) is .Some(color) && color.name != pill.name { return .None }
+    .Some(pill)
+}
+
+priv fn ranked_chart(c: Compiler, mut chart: Chart, marks: Marks, axes: Vec<Shelved>) -> bool {
+    let .Some(names) = shared_names(marks) else { return false }
+    if axes.len() != 2 { return false }
+    for i in 0..2u64 {
+        if !accumulates(c, axes[i], axes[1 - i]) { continue }
+        change_chart(mut chart, Change { pill: axes[i].pill.clone(), plain: .None })
+        change_chart(mut chart, Change { pill: names.pill.clone(), plain: .Some("none:${names.name}:nk") })
+        chart.kind = .Some("pareto")
+        return true
+    }
+    false
+}
+
+priv fn layered_chart(c: Compiler, mut chart: Chart, marks: Marks) -> bool {
+    let kinds: Vec<str> = []
+    let axes: Vec<Shelved> = []
+    let details = std.BTreeSet.new<str>()
+    let splits: Vec<Vec<(str, str)>> = []
+    let set = std.BTreeSet.new<str>()
+    for layer in marks.layers {
+        let .Some(axis) = layer.axis else { continue }
+        let kind = drawn_mark(marks, layer.mark)
+        set.insert(kind.clone())
+        kinds.push(kind)
+        axes.push(shelved(c, axis, .None, []))
+        details.insert(layer_detail(marks, layer))
+        splits.push(split_pills(marks, layer))
+    }
+    if !marks.is_dual || kinds.len() < 2 { return false }
+    if set.contains("pie") && set.len() - (if set.contains("circle") { 1 } else { 0 }) == 1 {
+        chart.kind = .Some("donut")
+        return true
+    }
+    if ranked_chart(c, mut chart, marks, axes) { return true }
+    if set.len() < 2 || (!values_on(marks, true).is_empty() && !values_on(marks, false).is_empty()) { return false }
+    let is_uniform = details.len() == 1
+    let is_bare = is_uniform && details.contains("")
+    let is_same = true
+    let has_points = false
+    for axis in axes { if axis.pill != axes[0].pill { is_same = false } }
+    for kind in kinds { if is_point(kind) { has_points = true } }
+    let has_lists = is_measure_values(axes[0].name) || is_measure_values(axes[1].name)
+    if axes.len() == 2 && !is_same && !chart.is_horizontal && !has_lists && is_bare && set.contains("bar") && set.contains("line") {
+        let first = if kinds[0] == "bar" { 0 } else { 1 }
+        paired_chart(c, mut chart, marks, axes[first], axes[1 - first])
+        return true
+    }
+    if is_same && split_lines(mut chart, marks, kinds, splits) { return true }
+    if is_same && has_points && set.contains("bar") && is_bare {
+        chart.kind = .Some("lollipop")
+        return true
+    }
+    if is_same && has_points && set.contains("line") && automatic_mark(marks) != "line" {
+        for i in 0..kinds.len() {
+            if kinds[i] != "line" { continue }
+            if splits[i].len() == 1 && splits[i][0].0 == "path" { chart.connector = .Some(splits[i][0].1.clone()) }
+            break
+        }
+        chart.kind = .Some("circle_view")
+        return true
+    }
+    let is_split = [pill.pill.clone() for pill in marks.rows if is_plain_header(pill)].len() > 0
+    if is_uniform && !is_same && !is_split && !chart.is_horizontal && add_layers(mut chart, kinds, axes) { return true }
+    for kind in ["bar", "area", "line"] {
+        if set.contains(kind) {
+            single_chart(c, mut chart, marks, kind)
+            return true
+        }
+    }
+    false
+}
+
+priv fn add_layers(mut chart: Chart, kinds: Vec<str>, axes: Vec<Shelved>) -> bool {
+    let drawn: Vec<DrawnLayer> = []
+    for i in 0..kinds.len() {
+        let mark = if is_point(kinds[i]) { "point" } else { kinds[i].clone() }
+        if mark != "point" && mark != "bar" && mark != "line" && mark != "area" { return false }
+        drawn.push(DrawnLayer { mark, pill: axes[i].pill.clone() })
+    }
+    chart.drawn = drawn
+    chart.kind = .Some("custom_visual")
+    true
+}
+
+priv fn is_known_mark(raw: str) -> bool {
+    match raw {
+        "area" | "automatic" | "bar" | "circle" | "ganttbar" | "heatmap" | "line" | "multipolygon" | "pie" | "polygon" | "shape" | "square" | "text" => true,
+        _ => false,
+    }
+}
+
+priv fn read_chart(c: Compiler, attrs: Py, mark: str, datasource: Option<str>, mut work: u64) -> Chart fails { Fail } {
+    let chart = plain_chart(attrs)
+    let raw = lower(if mark.is_empty() { text_or(attrs, "mark_type")? } else { mark.clone() })
+    if raw.is_empty() { raw = "automatic" }
+    if !is_known_mark(raw) { return chart }
+    let marks = read_marks(c, attrs, datasource, mut work)?
+    if raw == "multipolygon" || is_mapped(marks) {
+        chart.kind = .Some("map")
+        if raw == "heatmap" { chart.map_style = .Some("density") }
+        return chart
+    }
+    if marks.extension is .Some(extension) {
+        extension_chart(mut chart, extension, marks)
+        return chart
+    }
+    if marks.rows.is_empty() && marks.columns.is_empty() {
+        chart.kind = unplaced_chart(raw, marks)
+        return chart
+    }
+    if raw == "text" { return chart }
+    chart.is_horizontal = is_sideways(marks)
+    if marks.has_boxes && (chart.is_horizontal || !values_on(marks, true).is_empty()) {
+        chart.kind = .Some("box_plot")
+        return chart
+    }
+    if !layered_chart(c, mut chart, marks) { single_chart(c, mut chart, marks, raw) }
+    chart
+}
+
+priv fn read_sheet(c: Compiler, worksheet: Worksheet, datasource: Option<str>, forecast: bool, mut work: u64) -> DrawnSheet fails { Fail } {
+    let chart = if forecast { plain_chart(worksheet.attrs) } else { read_chart(c, worksheet.attrs, worksheet.mark, datasource, mut work)? }
+    let bindings = read_bindings(c, chart.attrs, worksheet.filters, datasource, forecast, mut work)?
+    if forecast && is_undated(c, bindings.roles, datasource) {
+        chart = read_chart(c, worksheet.attrs, worksheet.mark, datasource, mut work)?
+        bindings = read_bindings(c, chart.attrs, worksheet.filters, datasource, forecast, mut work)?
+    }
+    if chart.has_split_lines {
+        for role in bindings.roles {
+            let metric = c.request.metrics.get_cloned(strip_prefix(role.reference, "measure:") ?? "") ?? ""
+            if metric == "sum" || metric == "count" { chart.additive.push(role.reference.clone()) }
+        }
+    }
+    let is_bar = draw_as_bar(c, chart.attrs, worksheet.mark, mut bindings)?
+    if is_bar { chart.kind = .None }
+    if chart.target is .Some(target) && references_of(bindings, target).is_empty() {
+        bind_pill(c, mut bindings, "detail", target, pill_reference(c, target, datasource), datasource, false)?
+    }
+    DrawnSheet { chart, bindings, is_bar }
+}

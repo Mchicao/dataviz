@@ -1,0 +1,186 @@
+namespace dv.dataviz_server
+
+pub struct Runtime {
+    pub database: sql.pg.PoolConfig
+    pub lifecycle: dv.store_platform.LifecycleSettings
+    pub options: dv.service_query.SnapshotOptions
+    pub limits: dv.service_query.DuckDBLimits
+    pub work: str
+}
+
+priv fn startup_refused(problem: dv.service_core.ServiceError, reason: str) -> Refused needs { std.Log, std.sys.Random } {
+    dv.store_platform.log_internal(problem)
+    refuse(reason)
+}
+
+pub fn Runtime.from_environment(url: str) -> Runtime needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, std.Log } fails { Refused } {
+    let limits = dv.service_query.DuckDBLimits.from_environment(dv.service_query.Machine.current()) catch { problem => fail startup_refused(problem, problem.message) }
+    let directory = staging_directory()?
+    let storage = SnapshotLimits.from_environment(limits.session_cache_bytes)?
+    let options = dv.service_query.SnapshotOptions {
+        staging_directory: directory, max_snapshot_bytes: storage.max_snapshot_bytes, max_cache_bytes: storage.max_cache_bytes,
+        max_cache_entries: storage.max_cache_entries, max_disk_cache_bytes: storage.max_disk_cache_bytes, max_disk_cache_entries: storage.max_disk_cache_entries,
+        limits: dv.service_query.SnapshotLimits { batch_rows: storage.batch_rows, row_group_rows: .Some(storage.row_group_rows), row_group_bytes: .Some(storage.row_group_bytes) },
+    }
+    let work = dv.service_http.trimmed(configured("DATAVIZ_DUCKDB_WORK_DIR")? ?? ".cache/duckdb_workers")
+    options.validate() catch { problem => fail startup_refused(problem, problem.message) }
+    dv.service_query.check_engine(limits, work) catch { problem => fail startup_refused(problem, problem.message) }
+    let lifecycle = dv.store_platform.LifecycleSettings.from_env() catch { problem => fail startup_refused(problem, problem.detail) }
+    let database = dv.store.pool_config(url, POOL_CONNECTIONS) catch { problem => fail startup_refused(problem, problem.message) }
+    Runtime { database, lifecycle, options, limits, work }
+}
+
+priv fn query_config(runtime: Runtime) -> dv.service_query.QueryConfig {
+    dv.service_query.QueryConfig { storage: .Some(runtime.options.clone()), max_query_rows: dv.store_platform.DEFAULT_MAX_QUERY_ROWS.to_u64() }
+}
+
+priv fn query_model(value: std.json.Value) -> dv.service_query.SemanticModel fails { dv.service_core.ServiceError } {
+    dv.service_query.SemanticModel.from_value(value) catch { _ => fail materialization_failed() }
+}
+
+priv fn query_spec(value: std.json.Value) -> dv.service_query.QuerySpec fails { dv.service_core.ServiceError } {
+    dv.service_query.QuerySpec.from_value(value) catch { _ => fail dv.service_core.ServiceError.new("Invalid query", 400, "INVALID_QUERY") }
+}
+
+pub layer QueryPlanner.Live: dv.service_http.QueryPlanner {
+    fn wired() -> bool { true }
+    fn plan(raw: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_query.plan_query(query_spec(raw)?, dv.service_query.QueryPolicy {})?.query.to_value()
+    }
+}
+
+priv fn public_cell(cell: dv.service_query.Cell) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let encoded = cell.value()?
+    if cell is .Scalar(.Decimal(_)) {
+        let number = std.num.parse_f64(encoded.as_str() ?? "") catch { std.Malformed { .. } => return .Null }
+        if !number.is_finite() { return .Null }
+        return std.json.Value.from_f64(number)
+    }
+    encoded
+}
+
+priv fn public_dataset(data: dv.service_query.Dataset) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let rows: Vec<std.json.Value> = []
+    for row in data.rows {
+        if row.len() != data.columns.len() { fail dv.store_platform.runtime_materialization("Invalid dataset row.") }
+        let values = dv.service_http.Record.new()
+        for i in 0..row.len() { values.put(data.columns[i], public_cell(row[i])?) }
+        rows.push(values.finish())
+    }
+    let out = record_of([("name", dv.service_http.string(data.name)), ("columns", dv.service_http.list_value([dv.service_http.string(c) for c in data.columns])), ("rows", dv.service_http.list_value(rows))])
+    if data.window is .Some(w) {
+        out.put("has_more", .Bool(w.has_more))
+        out.put("total_rows", if w.total is .Some(n) { std.json.Value.from_u64(n) } else { .Null })
+    }
+    out.finish()
+}
+
+priv struct Delivery {
+    principal: dv.service_core.Principal
+    version: str
+    roles: Vec<str>
+    revision: str
+    token: str
+}
+
+priv fn ensure_access(t: str, v: str, p: dv.service_core.Principal) -> str needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.assert_rls_identity(t, .Some(p.clone()))?
+    if p.expires_at <= std.sys.Clock.wall() { fail dv.service_core.ServiceError.access_denied() }
+    let state = dv.store_platform.version_state(t, p.id, v)?
+    if !state.readable { fail dv.service_core.ServiceError.access_denied() }
+    state.revision ?? fail dv.service_core.ServiceError.access_denied()
+}
+
+priv fn version_model(p: dv.service_core.Principal, v: str, row: dv.store_authoring.QueryVersion) -> std.sync.Shared<VersionModel> needs { VersionCache } fails { dv.service_core.ServiceError } {
+    match move VersionCache.model(p.tenant_id, v, row.runtime_revision) {
+        .Some(found) => return move found
+        .None => ()
+    }
+    let model = dv.store_authoring.load_semantic_model_for_analytics(row, .Some(p.clone()))?
+    VersionCache.keep_model(p.tenant_id, v, row.runtime_revision, VersionModel.new(move model))
+}
+
+priv fn current_model(p: dv.service_core.Principal, v: str, revision: str) -> (str, std.sync.Shared<VersionModel>) needs { sql.Db, VersionCache } fails { dv.service_core.ServiceError } {
+    match move VersionCache.model(p.tenant_id, v, revision) {
+        .Some(found) => return (revision.clone(), move found)
+        .None => ()
+    }
+    let row = dv.store_authoring.query_version_row(p.tenant_id, v)?
+    (row.runtime_revision.clone(), version_model(p, v, row)?)
+}
+
+priv fn delivery(p: dv.service_core.Principal, v: str, revision: str, model: VersionModel) -> Delivery needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let token = dv.service_query.runtime_materialization_token(p.tenant_id, v, revision)
+    let roles = dv.store_authoring.query_rls_roles(p.tenant_id, v, model.authored, .Some(p.clone()))?
+    Delivery { principal: p.clone(), version: v.clone(), roles, revision: revision.clone(), token }
+}
+
+priv fn validate_delivery(d: Delivery, model: VersionModel) needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let observed = ensure_access(d.principal.tenant_id, d.version, d.principal)?
+    dv.store_authoring.validate_query_delivery(d.principal.tenant_id, d.version, .Some(d.principal.clone()), model.authored, d.roles, .Some(d.revision.clone()), observed)?
+}
+
+priv fn changed() -> dv.service_core.ServiceError { dv.store_platform.runtime_changed("Dashboard materialization is no longer current.") }
+priv fn deadline() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("Query deadline exceeded.", 504, "QUERY_DEADLINE_EXCEEDED") }
+priv fn today() -> std.time.Date needs { std.sys.Clock } { std.time.civil_from_days(std.sys.Clock.wall().ns.div_floor(86400000000000)) }
+
+priv fn version_image(t: str, v: str, p: dv.service_core.Principal, digest: str) -> dv.service_http.ImageFile needs { sql.Db, std.sys.Clock, dv.store_platform.ImageObjects, VersionCache } fails { dv.service_core.ServiceError } {
+    let current = ensure_access(t, v, p)?
+    let (revision, model) = current_model(p, v, current)?
+    defer std.sync.Shared.release(move model)
+    let image: Result<dv.service_http.ImageFile, dv.service_core.ServiceError> = model.with { held => try delivered_image(t, v, p, digest, revision, held) }
+    image?
+}
+
+priv fn delivered_image(t: str, v: str, p: dv.service_core.Principal, digest: str, revision: str, model: VersionModel) -> dv.service_http.ImageFile needs { sql.Db, std.sys.Clock, dv.store_platform.ImageObjects } fails { dv.service_core.ServiceError } {
+    let held = delivery(p, v, revision, model)?
+    let bytes = dv.store_platform.version_image(t, v, digest)?
+    let mime = dv.service_migration.image_content_type(bytes) ?? fail dv.service_core.ServiceError.internal("Invalid stored image")
+    validate_delivery(held, model)?
+    dv.service_http.ImageFile { media_type: mime, bytes: std.bytes.Bytes.from_vec(move bytes) }
+}
+
+priv bundle RuntimeHost = { DatabaseHost, QueryHost, VersionCache }
+priv bundle QuerySession = { RuntimeHost, sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents }
+
+priv fn execute_one(runtime: Runtime, pool: sql.pg.Pool, t: str, v: str, spec: dv.service_query.QuerySpec, p: dv.service_core.Principal, token: Option<str>) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.assert_rls_identity(t, .Some(p.clone()))?
+    let lease = dv.store_platform.lifecycle_lease(runtime.lifecycle, t)?
+    defer dv.store_platform.LifecycleLease.release(move lease)
+    let tenant = lease.tenant()
+    provide { LeasedReads(pool, runtime.options, tenant) } {
+        let data = dv.service_query.execute_query(query_config(runtime), t, v, spec, .Some(p.clone()), token)?
+        public_dataset(data)?
+    }
+}
+
+priv fn batch_item(runtime: Runtime, pool: sql.pg.Pool, d: Delivery, model: VersionModel, queried: dv.service_query.SemanticModel, raw: std.json.Value, anchor: std.time.Date) -> std.json.Value needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let spec = query_spec(raw)?
+    spec.expand_relative_dates(queried, anchor)?
+    let result = try execute_one(runtime, pool, d.principal.tenant_id, d.version, spec, d.principal, .Some(d.token.clone()))
+    validate_delivery(d, model)?
+    result?
+}
+
+priv fn stream_queries(runtime: Runtime, pool: sql.pg.Pool, t: str, v: str, queries: Vec<std.json.Value>, p: dv.service_core.Principal, token: Option<str>, deliver: (Result<std.json.Value, dv.service_core.ServiceError>) -> bool) needs { QuerySession } fails { dv.service_core.ServiceError } {
+    if queries.is_empty() || queries.len() > dv.service_query.QUERY_BATCH_LIMIT { fail dv.service_core.ServiceError.bad_request("Invalid query batch size.") }
+    let end = std.perf.now_ns().checked_add(runtime.limits.deadline_ns) catch { _ => fail deadline() }
+    let current = ensure_access(t, v, p)?
+    let (revision, model) = current_model(p, v, current)?
+    defer std.sync.Shared.release(move model)
+    let streamed: Result<(), dv.service_core.ServiceError> = model.with { held => try stream_held(runtime, pool, v, queries, p, token, revision, held, end, deliver) }
+    streamed?
+}
+
+priv fn stream_held(runtime: Runtime, pool: sql.pg.Pool, v: str, queries: Vec<std.json.Value>, p: dv.service_core.Principal, token: Option<str>, revision: str, model: VersionModel, end: u64, deliver: (Result<std.json.Value, dv.service_core.ServiceError>) -> bool) needs { QuerySession } fails { dv.service_core.ServiceError } {
+    let held = delivery(p, v, revision, model)?
+    if std.perf.now_ns() >= end { fail deadline() }
+    if token is .Some(given) && given != held.token { fail changed() }
+    let anchor = today()
+    let queried = model.queryable()?
+    for raw in queries {
+        let result: Result<std.json.Value, dv.service_core.ServiceError> = if std.perf.now_ns() >= end { .Err(deadline()) } else { try batch_item(runtime, pool, held, model, queried, raw, anchor) }
+        if std.perf.now_ns() >= end { result = .Err(deadline()) }
+        if !deliver(result) { break }
+    }
+}

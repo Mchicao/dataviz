@@ -1,0 +1,97 @@
+namespace dv.service_migration
+
+priv struct Subscription {
+    conn: Option<pg.Conn>
+}
+
+priv fn swap_subscription(held: std.sync.Shared<std.sync.Mutex<Subscription>>, move next: Option<pg.Conn>) -> Option<pg.Conn> {
+    std.sync.Shared.with_mutex<Subscription, Option<pg.Conn>>(held, |mut state: Subscription| -> Option<pg.Conn> { std.mem.replace<Option<pg.Conn>>(mut state.conn, move next) })
+}
+
+priv fn close_connection(move found: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+    match move found {
+        .Some(conn) => pg.Conn.close(move conn)
+        .None => ()
+    }
+}
+
+priv fn close_subscription(move held: std.sync.Shared<std.sync.Mutex<Subscription>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with<Subscription>(move held, |move state: Subscription| {
+        let Subscription { conn } = move state
+        close_connection(move conn)
+    })
+}
+
+priv fn listener_config(config: pg.Config) -> pg.Config {
+    let named = config.clone()
+    named.application_name = LISTENER_NAME
+    named.connect_timeout_ms = LISTENER_CONNECT_MS
+    named
+}
+
+priv fn subscribe(config: pg.Config) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ListenerError } {
+    let conn = pg.connect(listener_config(config)) catch { _ => fail ListenerError.Unreachable }
+    let listening = try conn.listen(JOB_NOTIFY_CHANNEL)
+    if listening is .Err(_) {
+        pg.Conn.close(move conn)
+        fail ListenerError.Unreachable
+    }
+    move conn
+}
+
+priv fn drain_payloads(mut conn: pg.Conn) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { ListenerError } {
+    let payloads: Vec<str> = []
+    while true {
+        match (try conn.poll_notification()) {
+            .Ok(.Some(note)) => { if note.channel == JOB_NOTIFY_CHANNEL { payloads.push(note.payload.clone()) } }
+            .Ok(.None) => { return payloads }
+            .Err(_) => {
+                if payloads.is_empty() { fail ListenerError.Disconnected }
+                return payloads
+            }
+        }
+    }
+    payloads
+}
+
+priv fn await_payloads(mut conn: pg.Conn, timeout_seconds: f64) -> Vec<str> needs { WorkerShutdown, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ListenerError } {
+    let payloads = drain_payloads(mut conn)?
+    if !payloads.is_empty() || timeout_seconds <= 0.0 { return payloads }
+    if !std.f64.is_finite(timeout_seconds) { fail ListenerError.Disconnected }
+    let limit = to_nanoseconds(timeout_seconds)
+    let waiting = std.time.Timer.start()
+    while !WorkerShutdown.requested() {
+        let elapsed = waiting.elapsed_ns()
+        if elapsed >= limit { break }
+        std.time.sleep(std.time.nanos(std.num.min(limit - elapsed, LISTENER_SLICE_NS)))
+        let received = drain_payloads(mut conn)?
+        if !received.is_empty() { return received }
+    }
+    payloads
+}
+
+pub layer JobListener.Postgres(config: pg.Config): JobListener
+    needs { WorkerShutdown, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let held: std.sync.Shared<std.sync.Mutex<Subscription>> = std.sync.Shared.new_mutex<Subscription>(Subscription { conn: .None })
+    defer close_subscription(move held)
+
+    fn available() -> bool { true }
+
+    fn connect() fails { ListenerError } {
+        let conn = subscribe(config)?
+        close_connection(move swap_subscription(held, .Some(move conn)))
+    }
+
+    fn wait(timeout_seconds: f64) -> Vec<str> fails { ListenerError } {
+        match move swap_subscription(held, .None) {
+            .None => fail ListenerError.Disconnected
+            .Some(conn) => {
+                let outcome = try await_payloads(mut conn, timeout_seconds)
+                close_connection(move swap_subscription(held, .Some(move conn)))
+                outcome?
+            }
+        }
+    }
+
+    fn close() { close_connection(move swap_subscription(held, .None)) }
+}

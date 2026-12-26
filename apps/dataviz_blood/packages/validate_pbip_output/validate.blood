@@ -1,0 +1,241 @@
+namespace dv.validate_pbip_output
+
+pub const PROTOCOL: str = "dataviz.validate_pbip_output.v1"
+priv const MAX_LISTED_RESIDUALS: u64 = 50
+
+priv struct Outcome {
+    success: bool
+    pages: u64
+    visuals: u64
+    missing: Vec<str>
+    residuals: Vec<str>
+    errors: Vec<str>
+    expected_empty: Vec<str>
+    message: str
+    extras: Option<Vec<str>>
+}
+
+priv fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn text_values(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(text_value(item)) }
+    .List { items: out }
+}
+
+priv fn outcome_value(outcome: Outcome) -> std.json.Value {
+    let out = std.json.object()
+    out.push("exito", .Bool { value: outcome.success })
+    out.push("total_creadas", std.json.Value.from_u64(outcome.pages))
+    out.push("total_visuales", std.json.Value.from_u64(outcome.visuals))
+    out.push("faltantes", text_values(outcome.missing))
+    out.push("dax_residuals", text_values(outcome.residuals))
+    out.push("errores", text_values(outcome.errors))
+    out.push("paginas_vacias_esperadas", text_values(outcome.expected_empty))
+    out.push("mensaje", text_value(outcome.message))
+    if outcome.extras is .Some(extras) { out.push("extras", text_values(extras)) }
+    out.finish()
+}
+
+priv fn stop(mut outcome: Outcome, error: str, message: str) {
+    outcome.errors.push(error.clone())
+    outcome.message = message.clone()
+}
+
+priv fn pbip_names(project: Project) -> Vec<str> {
+    if project.selected_pbip is .Some(name) { return [name.clone()] }
+    let out: Vec<str> = []
+    for entry in project.root_entries { if entry.ends_with(".pbip") { out.push(entry.clone()) } }
+    out
+}
+
+priv fn referenced_report(names: Vec<str>, project: Project) -> Option<ReportCandidate> {
+    let files: std.BTreeMap<str, SourceFile> = std.BTreeMap.new<str, SourceFile>()
+    for file in project.pbip_files { files.insert(file.filename.clone(), file.clone()) }
+    for name in names {
+        let .Some(file) = files.get_cloned(name) else { continue }
+        if !file.readable { continue }
+        let .Some(document) = embedded_json(file.content) else { continue }
+        let .Some(.List { items }) = document.get_view("artifacts") else { continue }
+        for i in 0..items.len() {
+            let path = text_at(items.get(i), ["report", "path"]) ?? ""
+            if path.is_empty() { continue }
+            for candidate in project.report_candidates {
+                if candidate.is_pbip_ref && candidate.is_dir && candidate.key == path { return .Some(candidate.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn folder_report(project: Project) -> Option<ReportCandidate> {
+    for entry in project.root_entries {
+        if !entry.ends_with(".Report") { continue }
+        for candidate in project.report_candidates {
+            if !candidate.is_pbip_ref && candidate.key == entry { return .Some(candidate.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn has_visual_type(content: str) -> bool {
+    let .Some(document) = embedded_json(content) else { return false }
+    let .Some(visual) = object_at(document, "visual") else { return false }
+    let .Some(kind) = visual.get_view("visualType") else { return false }
+    dv.pycompat.truthy(kind)
+}
+
+priv fn count_visuals(pages: Vec<Page>, mut errors: Vec<str>) -> u64 {
+    let total: u64 = 0
+    for page in pages {
+        if !page.page_json_exists {
+            errors.push("Página ${page.folder} sin page.json")
+            continue
+        }
+        if !page.visuals_dir_exists { continue }
+        for visual in page.visuals {
+            if visual.is_dir && visual.visual_json_exists && visual.readable && has_visual_type(visual.content) { total += 1 }
+        }
+    }
+    total
+}
+
+priv fn has_tables(model: SemanticModel) -> bool {
+    if !model.tables_dir_exists { return model.model_bim_exists }
+    for entry in model.tables_entries { if entry.ends_with(".tmdl") { return true } }
+    false
+}
+
+priv fn compare_pages(expected: Vec<ExpectedPage>, pages: Vec<Page>, mut outcome: Outcome) {
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let order: Vec<ExpectedPage> = []
+    for page in expected {
+        if page.raw.is_empty() { continue }
+        if index.get_cloned(page.normalized) is .Some(at) {
+            order[at].raw = page.raw.clone()
+        } else {
+            index.insert(page.normalized.clone(), order.len())
+            order.push(page.clone())
+        }
+    }
+    let actual: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let extras: Vec<str> = []
+    for page in pages {
+        if !page.page_json_exists || page.display_name.is_empty() { continue }
+        let _ = actual.insert(page.normalized_display_name.clone())
+        if !index.contains(page.normalized_display_name) { extras.push(page.display_name.clone()) }
+    }
+    for page in order { if !actual.contains(page.normalized) { outcome.missing.push(page.raw.clone()) } }
+    outcome.extras = .Some(extras)
+    if !outcome.missing.is_empty() { outcome.errors.push("FALTAN_${outcome.missing.len()}_PAGINAS_ESPERADAS") }
+}
+
+priv fn is_critical(error: str) -> bool {
+    error == "SIN_TABLAS_SEMANTIC" || error.starts_with("BINDING_ROTO_") || error.starts_with("VISUAL_VACIO_")
+        || error.starts_with("ROL_INVALIDO_SERIES_") || error.starts_with("DAX_TABLEAU_RESIDUAL_")
+}
+
+priv fn conclude(mut outcome: Outcome) {
+    if outcome.errors.is_empty() {
+        outcome.success = true
+        outcome.message = "✅ Validación exitosa: ${outcome.pages} páginas, ${outcome.visuals} visuales."
+        return
+    }
+    if !outcome.missing.is_empty() {
+        outcome.message = "❌ Fallo de contrato: faltan ${outcome.missing.len()} páginas esperadas"
+        return
+    }
+    for error in outcome.errors {
+        if is_critical(error) {
+            outcome.message = "❌ Fallo semántico, de bindings o visuales vacíos"
+            return
+        }
+    }
+    outcome.success = true
+    outcome.message = "⚠️ Validación con advertencias: ${std.text.join(outcome.errors, ", ")}"
+}
+
+priv fn inspect(project: Project, mut outcome: Outcome) {
+    if !project.project_exists { return stop(mut outcome, "RUTA_NO_EXISTE", "La ruta del proyecto no existe.") }
+    let names = pbip_names(project)
+    if names.is_empty() { return stop(mut outcome, "SIN_ARCHIVO_PBIP", "No se encontró archivo .pbip") }
+    let chosen = referenced_report(names, project)
+    if chosen.is_none() { chosen = folder_report(project) }
+    let .Some(report) = chosen else {
+        return stop(mut outcome, "SIN_CARPETA_REPORT", "No se encontró la carpeta .Report")
+    }
+    let model = project.semantic_model.clone()
+    if !model.found { return stop(mut outcome, "SIN_CARPETA_SEMANTIC", "No se encontró la carpeta .SemanticModel") }
+    if !report.pages_dir_exists {
+        return stop(mut outcome, "SIN_CARPETA_PAGES", "No existe la carpeta de páginas: ${report.pages_path}")
+    }
+    if !report.pages_json_exists { outcome.errors.push("SIN_PAGES_JSON") }
+    outcome.visuals = count_visuals(report.pages, mut outcome.errors)
+    outcome.pages = report.pages.len()
+    if outcome.pages < 1 {
+        return stop(mut outcome, "POCAS_PAGINAS", "Se esperaba al menos 1 página, se encontraron 0")
+    }
+    if outcome.visuals < 1 {
+        return stop(mut outcome, "POCOS_VISUALES", "Se esperaba al menos 1 visual, se encontraron 0")
+    }
+    if !has_tables(model) { outcome.errors.push("SIN_TABLAS_SEMANTIC") }
+    let residuals = residual_lines(model)
+    if !residuals.is_empty() {
+        for i in 0..std.num.min<u64>(residuals.len(), MAX_LISTED_RESIDUALS) { outcome.residuals.push(residuals[i].clone()) }
+        outcome.errors.push("DAX_TABLEAU_RESIDUAL_${residuals.len()}")
+    }
+    if project.expected_pages is .Some(expected) { compare_pages(expected, report.pages, mut outcome) }
+    let bindings = check_bindings(project, report.pages)
+    outcome.expected_empty = bindings.expected_empty.clone()
+    for error in bindings.errors { outcome.errors.push(error.clone()) }
+    conclude(mut outcome)
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejection } {
+    let request = parse_request(input)?
+    if !request.is_object() { fail rejection("invalid_request") }
+    if (text_at(request, ["protocol"]) ?? "") != PROTOCOL { fail rejection("protocol_mismatch") }
+    if text(request, "op", "invalid_op")? != "validar_proyecto" { fail rejection("unsupported_op") }
+    let project = read_project(request)?
+    let outcome = Outcome {
+        success: false,
+        pages: 0,
+        visuals: 0,
+        missing: [],
+        residuals: [],
+        errors: [],
+        expected_empty: [],
+        message: "",
+        extras: .None,
+    }
+    inspect(project, mut outcome)
+    outcome_value(outcome)
+}
+
+priv fn rejected(reason: str) -> std.bytes.Bytes {
+    let response = std.json.object()
+    response.push("protocol", text_value(PROTOCOL))
+    response.push("status", text_value("rejected"))
+    response.push("reason", text_value(reason))
+    let out = std.bytes.Bytes.new()
+    out.push_str(response.finish().encode())
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    try {
+        let result = execute(input)?
+        let response = std.json.object()
+        response.push("protocol", text_value(PROTOCOL))
+        response.push("status", text_value("ok"))
+        response.push("resultado", result)
+        let encoded = response.finish().encode()
+        if encoded.len() > MAX_BYTES { fail rejection("response_budget_exceeded") }
+        let out = std.bytes.Bytes.new()
+        out.push_str(encoded)
+        out
+    } catch {
+        Rejection { reason } => rejected(reason),
+    }
+}

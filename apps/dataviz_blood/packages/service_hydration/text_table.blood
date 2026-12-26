@@ -1,0 +1,269 @@
+namespace dv.service_hydration
+
+priv const WINDOWS_1252: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+priv const COMMA_LANGUAGES: [str; 18] = ["bg", "cs", "da", "de", "el", "es", "fi", "fr", "hr", "it", "nb", "nl", "pl", "pt", "ru", "sk", "sv", "tr"]
+priv const POINT_REGIONS: [str; 11] = ["CH", "DO", "GT", "HN", "LI", "MX", "NI", "PA", "PE", "SV", "US"]
+priv const CURRENCY: [str; 4] = ["$", "\u{20ac}", "\u{a3}", "\u{a5}"]
+priv const GROUP_SPACES: [str; 2] = ["\u{a0}", "\u{202f}"]
+
+priv struct TextFormat {
+    separator: str
+    charset: str
+    locale: str
+    header: bool
+}
+
+priv fn mismatched_encoding() -> PackagedDataError { packaged("A packaged text file does not match its encoding") }
+
+priv fn decoded_wide(bytes: [u8], big: bool) -> str fails { PackagedDataError } {
+    let units: Vec<u16> = []
+    let at: u64 = 0
+    while at + 1 < bytes.len {
+        let first = bytes[at].to_u16()
+        let second = bytes[at + 1].to_u16()
+        units.push(if big { first << 8 | second } else { second << 8 | first })
+        at += 2
+    }
+    let i: u64 = 0
+    while i < units.len() {
+        if std.utf16.is_low_surrogate(units[i]) { fail mismatched_encoding() }
+        if std.utf16.is_high_surrogate(units[i]) {
+            if i + 1 >= units.len() || !std.utf16.is_low_surrogate(units[i + 1]) { fail mismatched_encoding() }
+            i += 1
+        }
+        i += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+priv fn decoded_plain(bytes: [u8]) -> str fails { PackagedDataError } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail mismatched_encoding() }
+}
+
+priv fn decoded_text(bytes: [u8], charset: str) -> str fails { PackagedDataError } {
+    if bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return decoded_plain(bytes[3..])? }
+    if bytes.len >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { return decoded_wide(bytes[2..], false)? }
+    if bytes.len >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { return decoded_wide(bytes[2..], true)? }
+    match ascii_lower(charset) {
+        "" | "utf-8" | "us-ascii" => decoded_plain(bytes)?
+        "utf-16" | "utf-16le" => decoded_wide(bytes, false)?
+        "utf-16be" => decoded_wide(bytes, true)?
+        "windows-1252" | "iso-8859-1" => {
+            let out = ""
+            for byte in bytes { out.push_char(std.text.Char(if byte >= 0x80 && byte < 0xa0 { WINDOWS_1252[byte - 0x80] } else { byte.to_u32() })) }
+            out
+        }
+        _ => fail packaged("A packaged text file uses an encoding that is not supported")
+    }
+}
+
+priv fn read_text_rows(path: str, format: TextFormat, max_rows: u64) -> Vec<Vec<str>> needs { std.sys.Fs } fails { PackagedDataError } {
+    if format.separator.len() != 1 { fail packaged("A packaged text file uses a separator that is not supported") }
+    let bytes = std.sys.Fs.read(path) catch { problem => fail packaged("Failed to open CSV: ${io_text(problem)}") }
+    let text = std.slice.to_vec<u8>(decoded_text(bytes, format.charset)?)
+    let reader = CsvReader.new(text)
+    reader.separator = format.separator.byte(0)
+    let out: Vec<Vec<str>> = []
+    while out.len() <= max_rows {
+        let found = reader.next(text) catch { PackagedDataError { message, .. } => fail packaged("Failed to read CSV row: $message") }
+        let .Some(row) = found else { break }
+        out.push(row.fields.clone())
+    }
+    out
+}
+
+priv fn uses_comma(locale: str) -> bool {
+    let end: u64 = 0
+    while end < locale.len() && locale.byte(end) != '_' && locale.byte(end) != '-' { end += 1 }
+    let language = locale[0..end].clone()
+    let territory = if end < locale.len() { locale[end + 1..].clone() } else { "" }
+    for code in POINT_REGIONS { if code == territory { return false } }
+    for known in COMMA_LANGUAGES { if known == language { return true } }
+    false
+}
+
+priv fn without_currency(text: str) -> str {
+    let out = text.clone()
+    let changed = true
+    while changed {
+        changed = false
+        for sign in CURRENCY {
+            if out.starts_with(sign) {
+                out = out[sign.len()..].clone()
+                changed = true
+            }
+            if out.ends_with(sign) {
+                out = out[0..out.len() - sign.len()].clone()
+                changed = true
+            }
+        }
+    }
+    std.text.trim(out)
+}
+
+priv fn plain_number(text: str, is_comma: bool) -> Option<str> {
+    let is_negative = text.len() >= 2 && text.starts_with("(") && text.ends_with(")")
+    let body = without_currency(if is_negative { text[1..text.len() - 1].clone() } else { text.clone() })
+    if body.starts_with("-") && !is_negative {
+        is_negative = true
+        body = body[1..].clone()
+    } else if body.starts_with("+") {
+        body = body[1..].clone()
+    }
+    body = without_currency(body)
+    if is_comma { for space in GROUP_SPACES { body = body.replace(space, " ") } }
+    let point: u8 = if is_comma { ',' } else { '.' }
+    let whole = body.clone()
+    let fraction = ""
+    let split = std.text.find_byte_in(body, 0, body.len(), point)
+    if split < body.len() {
+        whole = body[0..split].clone()
+        fraction = body[split + 1..].clone()
+    }
+    let sections: Vec<str> = []
+    let from: u64 = 0
+    for at in 0..whole.len() {
+        let c = whole.byte(at)
+        if (is_comma && (c == '.' || c == ' ')) || (!is_comma && c == ',') {
+            sections.push(whole[from..at].clone())
+            from = at + 1
+        }
+    }
+    sections.push(whole[from..].clone())
+    if !all_digits(sections[0]) || (sections[0].is_empty() && fraction.is_empty()) { return .None }
+    if sections.len() > 1 && (sections[0].is_empty() || sections[0].len() > 3) { return .None }
+    let out = if is_negative { "-" } else { "" }
+    for i in 0..sections.len() {
+        if i > 0 && (sections[i].len() != 3 || !all_digits(sections[i])) { return .None }
+        out.push(sections[i])
+    }
+    if !fraction.is_empty() {
+        if !std.text.is_ascii_digit(fraction.byte(0)) { return .None }
+        out.push(".")
+        out.push(fraction)
+    }
+    .Some(out)
+}
+
+priv fn number_text(text: str, is_comma: bool) -> str { plain_number(text, is_comma) ?? (if is_comma { "" } else { text.clone() }) }
+
+priv fn local_day(text: str, locale: str) -> Option<i64> {
+    let at: u64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    if at == text.len() { return .None }
+    let separator = text.byte(at)
+    if separator != '-' && separator != '/' && separator != '.' { return .None }
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == separator {
+            parts.push(text[from..i].clone())
+            from = i + 1
+        }
+    }
+    parts.push(text[from..].clone())
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<i64> = []
+    for part in parts {
+        if part.is_empty() || !all_digits(part) { return .None }
+        let number: Option<i64> = try std.num.parse_i64(part)
+        numbers.push(number?)
+    }
+    let is_iso = parts[0].len() == 4
+    let is_month_first = locale.is_empty() || locale.ends_with("US")
+    let year = if is_iso { numbers[0] } else { numbers[2] }
+    let width = if is_iso { 4u64 } else { parts[2].len() }
+    if width == 2 { year += if year < 70 { 2000 } else { 1900 } } else if width != 4 { return .None }
+    let month = if is_iso { numbers[1] } else if is_month_first { numbers[0] } else { numbers[1] }
+    let day = if is_iso { numbers[2] } else if is_month_first { numbers[1] } else { numbers[0] }
+    day_number(year, month, day)
+}
+
+priv fn local_time(text: str) -> Option<i64> {
+    let clock = std.text.trim(text)
+    if clock.ends_with("Z") { clock = clock[0..clock.len() - 1].clone() }
+    clock = ascii_lower(clock)
+    let half: i64 = -1
+    if clock.ends_with("am") { half = 0 } else if clock.ends_with("pm") { half = 12 }
+    if half >= 0 { clock = std.text.trim(clock[0..clock.len() - 2]) }
+    let split = std.text.find_byte_in(clock, 0, clock.len(), ':')
+    if split >= clock.len() { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(clock[0..split])
+    let hour = parsed?
+    if hour < 0 { return .None }
+    if half >= 0 {
+        if hour < 1 || hour > 12 { return .None }
+        hour = hour % 12 + half
+    }
+    let rest = clock[split + 1..].clone()
+    let digits = Digits { text: if rest.contains(":") { "${two(hour)}:$rest" } else { "${two(hour)}:$rest:00" }, at: 0 }
+    let time = read_time(mut digits)?
+    if digits.at == digits.text.len() { .Some(micros_of(0, time)) } else { .None }
+}
+
+priv fn local_moment(text: str, locale: str) -> Option<i64> {
+    let split: u64 = 0
+    while split < text.len() && text.byte(split) != 'T' && text.byte(split) != ' ' { split += 1 }
+    let time = if split < text.len() { local_time(text[split + 1..])? } else { 0i64 }
+    .Some(local_day(text[0..split], locale)? * DAY_MICROS + time)
+}
+
+priv fn flag_of(text: str) -> Option<bool> {
+    match dv.pycompat.lower(text) {
+        "true" | "t" | "yes" | "y" | "1" => .Some(true)
+        "false" | "f" | "no" | "n" | "0" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn date_of(text: str, locale: str) -> Option<i32> {
+    let day = floor_div(local_moment(text, locale)?, DAY_MICROS)
+    .Some(day.to_i32())
+}
+
+priv fn is_parsed<T>(texts: Vec<Option<str>>, found: Vec<Option<T>>) -> bool {
+    for value in found { if value.is_some() { return true } }
+    for text in texts { if text.is_some() { return false } }
+    true
+}
+
+priv fn coerce_text(values: Vec<Option<str>>, datatype: str, locale: str) -> ColumnData {
+    let is_comma = uses_comma(locale)
+    let texts: Vec<Option<str>> = []
+    for value in values {
+        let text = dv.pycompat.strip(value ?? "")
+        texts.push(if text.is_empty() { .None } else { .Some(text) })
+    }
+    match datatype {
+        "real" | "float" | "decimal" => {
+            let found: Vec<Option<f64>> = []
+            for value in texts { found.push(if value is .Some(text) { dv.pycompat.parse_float(number_text(text, is_comma)) } else { .None }) }
+            if is_parsed<f64>(texts, found) { return .Float64 { values: found } }
+        }
+        "integer" | "int" | "long" => {
+            let found: Vec<Option<i64>> = []
+            for value in texts { found.push(if value is .Some(text) { parse_integral(number_text(text, is_comma)) } else { .None }) }
+            if is_parsed<i64>(texts, found) { return .Int64 { values: found } }
+        }
+        "boolean" => {
+            let found: Vec<Option<bool>> = []
+            for value in texts { found.push(if value is .Some(text) { flag_of(text) } else { .None }) }
+            if is_parsed<bool>(texts, found) { return .Bool { values: found } }
+        }
+        "date" => {
+            let found: Vec<Option<i32>> = []
+            for value in texts { found.push(if value is .Some(text) { date_of(text, locale) } else { .None }) }
+            if is_parsed<i32>(texts, found) { return .Date32 { values: found } }
+        }
+        "datetime" => {
+            let found: Vec<Option<i64>> = []
+            for value in texts { found.push(if value is .Some(text) { local_moment(text, locale) } else { .None }) }
+            if is_parsed<i64>(texts, found) { return .TimestampMicros { values: found } }
+        }
+        _ => {}
+    }
+    stripped_texts(values)
+}

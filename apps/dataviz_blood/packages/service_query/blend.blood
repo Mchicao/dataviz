@@ -1,0 +1,202 @@
+namespace dv.service_query
+
+priv struct Link {
+    left: Expression
+    right: Expression
+}
+
+priv struct Blend {
+    entity: str
+    body: Expression
+    links: Vec<Link>
+    filters: Vec<Predicate>
+}
+
+priv const BLEND_COLUMN: str = "__blend_"
+
+priv fn refused(reason: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(reason, 422, "UNSUPPORTED_QUERY") }
+
+priv fn is_blend(e: Expression) -> bool { e.kind == "modify" && e.name == "blend" }
+
+priv fn is_blend_column(e: Expression) -> bool { e.kind == "field_ref" && e.entity.is_empty() && e.name.starts_with(BLEND_COLUMN) }
+
+priv fn same_untyped(a: Expression, b: Expression) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op || a.distinct != b.distinct
+        || a.children.len() != b.children.len() || !same_value(a.value, b.value) {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !same_untyped(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn owned_by(e: Expression, entity: str, wanted: bool) -> bool {
+    if e.kind == "field_ref" && (e.entity == entity) != wanted { return false }
+    for child in e.children {
+        if !owned_by(child, entity, wanted) { return false }
+    }
+    true
+}
+
+priv fn is_plain(e: Expression) -> bool {
+    if e.kind is "field_ref" | "lod" | "window" | "modify" { return false }
+    for child in e.children {
+        if e.kind == "agg" {
+            if aggregates(child) { return false }
+        } else if !is_plain(child) { return false }
+    }
+    true
+}
+
+priv fn same_links(a: [Link], b: [Link]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_expression(a[i].left, b[i].left) || !same_expression(a[i].right, b[i].right) { return false }
+    }
+    true
+}
+
+priv fn detach(e: Expression, model: SemanticModel, keys: [Expression], mut aliases: std.BTreeMap<Slot, str>, mut blends: Vec<Blend>) -> Expression fails { dv.service_core.ServiceError } {
+    if !is_blend(e) {
+        let children: Vec<Expression> = []
+        for child in e.children { children.push(detach(child, model, keys, mut aliases, mut blends)?) }
+        return Expression.with_children(e, move children)
+    }
+    let entity = e.entity.clone()
+    if e.children.is_empty() || find_entity(model, entity).is_none() { fail unsupported() }
+    if !is_plain(e.children[0]) || !owned_by(e.children[0], entity, true) {
+        fail refused("A blended value must be a plain aggregate of its own source.")
+    }
+    let links: Vec<Link> = []
+    for i in 1..e.children.len() {
+        let link = e.children[i]
+        if link.kind != "binary" || link.op != "eq" || link.children.len() != 2 { fail unsupported() }
+        let left = link.children[0]
+        let right = link.children[1]
+        if aggregates(left) || aggregates(right) || !owned_by(left, entity, false) || !owned_by(right, entity, true) { fail unsupported() }
+        for key in keys {
+            if same_untyped(key, left) {
+                links.push(Link { left: left.clone(), right: right.clone() })
+                break
+            }
+        }
+    }
+    let body = lower_fields(e.children[0], mut aliases)
+    for i in 0..links.len() {
+        links[i].left = lower_fields(links[i].left, mut aliases)
+        links[i].right = lower_fields(links[i].right, mut aliases)
+    }
+    let index = blends.len()
+    for i in 0..blends.len() {
+        if blends[i].entity == entity && same_expression(blends[i].body, body) && same_links(blends[i].links, links) {
+            index = i
+            break
+        }
+    }
+    if index == blends.len() { blends.push(Blend { entity, body, links, filters: [] }) }
+    Expression { kind: "agg", name: "max", children: [Expression.field("$BLEND_COLUMN$index")] }
+}
+
+priv fn owners_read(aliases: std.BTreeMap<Slot, str>, read: std.BTreeSet<str>) -> Vec<str> {
+    let owners = std.BTreeSet.new<str>()
+    aliases.for_each { slot, alias =>
+        if read.contains(alias) { let _ = owners.insert(slot.entity.clone()) }
+    }
+    owners.to_vec_cloned()
+}
+
+priv fn read_by(e: Expression) -> std.BTreeSet<str> {
+    let names = std.BTreeSet.new<str>()
+    collect_fields(e, mut names)
+    names
+}
+
+priv fn claim_filters(filters: Vec<Predicate>, aliases: std.BTreeMap<Slot, str>, mut blends: Vec<Blend>) -> Vec<Predicate> fails { dv.service_core.ServiceError } {
+    let kept: Vec<Predicate> = []
+    for filter in filters {
+        let owners = owners_read(aliases, read_by(filter.expression))
+        let blended = false
+        for blend in blends { blended = blended || listed_in(owners, blend.entity) }
+        if !blended {
+            kept.push(filter.clone())
+            continue
+        }
+        if owners.len() != 1 { fail refused("A filter cannot combine fields of blended sources.") }
+        for i in 0..blends.len() {
+            if blends[i].entity == owners[0] { blends[i].filters.push(filter.clone()) }
+        }
+    }
+    kept
+}
+
+priv fn direct_owners(q: QuerySpec, having: [Predicate], aliases: std.BTreeMap<Slot, str>) -> Vec<str> {
+    let read = std.BTreeSet.new<str>()
+    for item in q.select { collect_fields(item.expression, mut read) }
+    for e in q.group_by { collect_fields(e, mut read) }
+    for p in q.filters { collect_fields(p.expression, mut read) }
+    for p in having { collect_fields(p.expression, mut read) }
+    owners_read(aliases, read)
+}
+
+priv fn comparable(left: PhysicalType, right: PhysicalType) -> bool {
+    left == right || (left is .Int64 && right is .Decimal) || (left is .Decimal && right is .Int64)
+}
+
+priv fn is_zoned(sql: Sql, e: Expression) -> bool {
+    for name in field_names(e) {
+        if sql.fields.get_view(name) is .Some(field) && field.timezone.is_some() { return true }
+    }
+    false
+}
+
+priv fn is_numeric_body(sql: Sql, e: Expression) -> bool {
+    if e.kind == "agg" && e.name is "min" | "max" && first_kind(sql, e) is .Some(kind) && kind is .Boolean | .String | .Date | .Timestamp {
+        return false
+    }
+    for child in e.children {
+        if !is_numeric_body(sql, child) { return false }
+    }
+    true
+}
+
+priv fn blend_ctes(plan: Plan, columns: [Vec<str>], mut fields: std.BTreeMap<str, PhysicalField>, mut b: Bindings) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let ctes: Vec<str> = []
+    let values = ""
+    let joins = ""
+    for n in 0..plan.blends.len() {
+        let blend = plan.blends[n]
+        let .Some(i) = index_of(plan.owners, blend.entity) else { fail insecure() }
+        let sql = sql_scope(fields, plan.query)
+        if !is_numeric_body(sql, blend.body) { fail refused("A blended value must be a number.") }
+        let selected = columns[i].clone()
+        selected.push("t$i.__snapshot_row AS __snapshot_row")
+        let rows = "(SELECT ${joined(selected, ",")} FROM secured_$i t$i)"
+        let tests: Vec<str> = []
+        for filter in blend.filters { tests.push("(${filter_sql(sql, mut b, filter)?})") }
+        if !tests.is_empty() { rows = "(SELECT * FROM $rows WHERE ${joined(tests, " AND ")})" }
+        let keys: Vec<str> = []
+        let matches: Vec<str> = []
+        for k in 0..blend.links.len() {
+            let link = blend.links[k]
+            let typed = kind_of(sql, link.left) is .Some(x) && kind_of(sql, link.right) is .Some(y) && comparable(x, y)
+            if !typed || is_zoned(sql, link.left) != is_zoned(sql, link.right) {
+                fail refused("Blended sources must be linked by fields of the same type.")
+            }
+            rows = "(SELECT *,${render(sql, mut b, link.right)?} AS __link_$k FROM $rows)"
+            keys.push("__link_$k")
+            matches.push("__blended_$n.__link_$k = ${render(sql, mut b, link.left)?}")
+        }
+        let name = "$BLEND_COLUMN$n"
+        let projected = keys.clone()
+        projected.push("${render(sql, mut b, blend.body)?} AS ${ident(name)?}")
+        let grouping = if keys.is_empty() { "" } else { " GROUP BY ${joined(keys, ",")}" }
+        ctes.push("__blended_$n AS (SELECT ${joined(projected, ",")} FROM $rows$grouping)")
+        let on = if matches.is_empty() { "TRUE" } else { joined(matches, " AND ") }
+        values.push(",__blended_$n.${ident(name)?}")
+        joins.push(" LEFT JOIN __blended_$n ON $on")
+        fields.insert(name.clone(), PhysicalField { name, physical_type: .Float64 })
+    }
+    ctes.push("__secured AS (SELECT __rows.*$values FROM __primary AS __rows$joins)")
+    ctes
+}

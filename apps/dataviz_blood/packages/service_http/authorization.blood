@@ -1,0 +1,275 @@
+namespace dv.service_http
+
+priv const AUTHORIZATION_PROTOCOL: str = "dataviz.service_authorization.v1"
+pub const APPLY_AUTHORING_PERMISSION: str = "apply_authoring"
+
+@derive(Copy, Eq)
+pub enum ResourceScope {
+    Organization
+    Project
+    Version
+}
+
+@derive(Copy, Eq)
+pub enum Role {
+    Viewer
+    Editor
+    Owner
+}
+
+pub fn Role.text(role: Role) -> str {
+    match role {
+        .Viewer => "viewer",
+        .Editor => "editor",
+        .Owner => "owner",
+    }
+}
+
+pub struct ResourceRef {
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: Option<str>
+    pub version_id: Option<str>
+}
+
+pub fn ResourceRef.project(principal: dv.service_core.Principal, project: str) -> ResourceRef {
+    ResourceRef {
+        tenant_id: principal.tenant_id.clone(),
+        organization_id: principal.tenant_id.clone(),
+        project_id: .Some(project.clone()),
+        version_id: .None,
+    }
+}
+
+@derive(Eq)
+pub struct Assignment {
+    pub principal_id: str
+    pub tenant_id: str
+    pub scope: ResourceScope
+    pub resource_id: str
+    pub issuer: Option<str>
+}
+
+pub struct Grants {
+    pub roles: Vec<str>
+    pub permissions: Vec<str>
+}
+
+pub fn Grants.none() -> Grants { Grants { roles: [], permissions: [] } }
+
+pub shareable service AuthorizationRepository {
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> Grants fails { dv.service_core.ServiceError };
+    fn has_issuer_scoped_grants() -> bool { false }
+    fn mark_issuer_scoped() {}
+    fn upsert_role_assignment(assignment: Assignment, role: Role) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn delete_role_assignment(assignment: Assignment) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn upsert_permission_assignment(assignment: Assignment, permission: str) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+    fn delete_permission_assignment(assignment: Assignment, permission: str) fails { dv.service_core.ServiceError } { fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub fn effective_principal_id(principal_id: str, issuer: Option<str>) -> str {
+    let .Some(raw) = issuer else { return principal_id.clone() }
+    let cleaned = trimmed(raw)
+    if cleaned.is_empty() { return principal_id.clone() }
+    let prefix = "${cleaned.replace("%", "%25").replace("#", "%23")}#"
+    if principal_id.starts_with(prefix) { principal_id.clone() } else { "$prefix$principal_id" }
+}
+
+priv fn names_issuer(assignment: Assignment) -> bool { assignment.issuer is .Some(issuer) && !is_blank(issuer) }
+
+priv fn normalized(assignment: Assignment) -> Assignment fails { dv.service_core.ServiceError } {
+    if is_blank(assignment.tenant_id) || is_blank(assignment.principal_id) || is_blank(assignment.resource_id) {
+        fail dv.service_core.ServiceError.bad_request("Assignment identifier must not be empty")
+    }
+    Assignment {
+        principal_id: effective_principal_id(trimmed(assignment.principal_id), assignment.issuer),
+        tenant_id: trimmed(assignment.tenant_id),
+        scope: assignment.scope,
+        resource_id: trimmed(assignment.resource_id),
+        issuer: .None,
+    }
+}
+
+priv fn is_covered(assignment: Assignment, organization: str, project: Option<str>, version: Option<str>) -> bool {
+    match assignment.scope {
+        .Organization => assignment.resource_id == organization,
+        .Project => project is .Some(id) && id == assignment.resource_id,
+        .Version => version is .Some(id) && id == assignment.resource_id,
+    }
+}
+
+priv struct Granted {
+    key: Assignment
+    value: str
+}
+
+priv struct Assignments {
+    roles: Vec<Granted>
+    permissions: Vec<Granted>
+    scoped: bool
+}
+
+priv fn granted_values(items: Vec<Granted>, tenant: str, principal: str, organization: str, project: Option<str>, version: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if item.key.tenant_id == tenant && item.key.principal_id == principal
+            && is_covered(item.key, organization, project, version) && !out.contains(item.value) {
+            out.push(item.value.clone())
+        }
+    }
+    out
+}
+
+pub layer AuthorizationRepository.Memory: AuthorizationRepository {
+    let state: std.sync.Mutex<Assignments> = std.sync.Mutex.new(Assignments { roles: [], permissions: [], scoped: false })
+
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> Grants fails { dv.service_core.ServiceError } {
+        let out = Grants.none()
+        state.with { mut held =>
+            out.roles = granted_values(held.roles, tenant_id, principal_id, organization_id, project_id, version_id)
+            out.permissions = granted_values(held.permissions, tenant_id, principal_id, organization_id, project_id, version_id)
+        }
+        out
+    }
+
+    fn has_issuer_scoped_grants() -> bool {
+        let out = false
+        state.with { mut held => { out = held.scoped } }
+        out
+    }
+
+    fn mark_issuer_scoped() { state.with { mut held => { held.scoped = true } } }
+
+    fn upsert_role_assignment(assignment: Assignment, role: Role) fails { dv.service_core.ServiceError } {
+        let key = normalized(assignment)?
+        let scoped = names_issuer(assignment)
+        state.with { mut held =>
+            if scoped { held.scoped = true }
+            held.roles.retain { item => item.key != key }
+            held.roles.push(Granted { key: key.clone(), value: role.text() })
+        }
+    }
+
+    fn delete_role_assignment(assignment: Assignment) fails { dv.service_core.ServiceError } {
+        let key = normalized(assignment)?
+        state.with { mut held => held.roles.retain { item => item.key != key } }
+    }
+
+    fn upsert_permission_assignment(assignment: Assignment, permission: str) fails { dv.service_core.ServiceError } {
+        let key = normalized(assignment)?
+        let scoped = names_issuer(assignment)
+        state.with { mut held =>
+            if scoped { held.scoped = true }
+            held.permissions.retain { item => item.key != key || item.value != permission }
+            held.permissions.push(Granted { key: key.clone(), value: permission.clone() })
+        }
+    }
+
+    fn delete_permission_assignment(assignment: Assignment, permission: str) fails { dv.service_core.ServiceError } {
+        let key = normalized(assignment)?
+        state.with { mut held => held.permissions.retain { item => item.key != key || item.value != permission } }
+    }
+}
+
+pub struct Authorizer {
+    pub issuer_scoped: bool
+}
+
+pub fn Authorizer.new(issuer_scoped: bool) -> Authorizer { Authorizer { issuer_scoped } }
+
+priv fn Authorizer.grant_key(mut authorizer: Authorizer, assignment: Assignment) -> Assignment needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    let key = normalized(assignment)?
+    if names_issuer(assignment) {
+        authorizer.issuer_scoped = true
+        AuthorizationRepository.mark_issuer_scoped()
+    }
+    key
+}
+
+pub fn Authorizer.grant(mut authorizer: Authorizer, assignment: Assignment, role: Role) needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    AuthorizationRepository.upsert_role_assignment(authorizer.grant_key(assignment)?, role)?
+}
+
+pub fn Authorizer.revoke(_authorizer: Authorizer, assignment: Assignment) needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    AuthorizationRepository.delete_role_assignment(normalized(assignment)?)?
+}
+
+priv fn usable_id(id: Option<str>) -> bool {
+    let .Some(text) = id else { return true }
+    !text.is_empty() && trimmed(text) == text && !contains_nul(text)
+}
+
+priv fn check_target(resource: ResourceRef) fails { dv.service_core.ServiceError } {
+    if !usable_id(resource.project_id) || !usable_id(resource.version_id) || is_blank(resource.tenant_id) || is_blank(resource.organization_id) {
+        fail dv.service_core.ServiceError.access_denied()
+    }
+}
+
+priv fn Authorizer.grants(authorizer: Authorizer, principal: dv.service_core.Principal, resource: ResourceRef) -> Grants needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    if principal.tenant_id != resource.tenant_id { return Grants.none() }
+    check_target(resource)?
+    let scoped = authorizer.issuer_scoped || AuthorizationRepository.has_issuer_scoped_grants()
+    let issuer: Option<str> = if scoped { .Some(principal.issuer.clone()) } else { .None }
+    AuthorizationRepository.authorization_grants(
+        principal.tenant_id, effective_principal_id(principal.id, issuer), resource.organization_id, resource.project_id, resource.version_id,
+    )?
+}
+
+priv fn optional_text(value: Option<str>) -> std.json.Value { if value is .Some(text) { string(text) } else { .Null } }
+
+priv fn authorization_request(op: str, principal: dv.service_core.Principal, resource: ResourceRef, permissions: Vec<str>) -> Record {
+    let out = Record.new()
+    out.put("protocol", string(AUTHORIZATION_PROTOCOL))
+    out.put("op", string(op))
+    out.put("principal_id", string(principal.id))
+    out.put("principal_tenant_id", string(principal.tenant_id))
+    out.put("resource_tenant_id", string(resource.tenant_id))
+    out.put("organization_id", string(resource.organization_id))
+    out.put("project_id", optional_text(resource.project_id))
+    out.put("version_id", optional_text(resource.version_id))
+    out.put("permission_values", texts(permissions))
+    out
+}
+
+priv fn ask_authorization(move request: Record) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let answer = dv.service_authorization.run(std.bytes.of_str(request.finish().encode()))
+    parse_json(answer.view_of(), "ACCESS_DENIED") catch { _ => fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub fn Authorizer.effective_permissions(authorizer: Authorizer, principal: dv.service_core.Principal, resource: ResourceRef) -> Vec<dv.service_core.Permission>
+    needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    let grants = authorizer.grants(principal, resource)?
+    check_target(resource)?
+    let request = authorization_request("effective_permissions", principal, resource, grants.permissions)
+    request.put("role_values", texts(grants.roles))
+    let answer = ask_authorization(move request)?
+    if !same_text(answer, "status", "ok") { fail dv.service_core.ServiceError.access_denied() }
+    let out: Vec<dv.service_core.Permission> = []
+    for name in text_items(member(member(answer, "result"), "permissions")) {
+        if dv.service_core.Permission.parse(name) is .Some(permission) { out.push(permission) }
+    }
+    out
+}
+
+pub fn Authorizer.is_authorized(authorizer: Authorizer, principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef) -> bool
+    needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    authorizer.effective_permissions(principal, resource)?.contains(permission)
+}
+
+pub fn Authorizer.authorize(authorizer: Authorizer, principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef)
+    needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    if !authorizer.is_authorized(principal, permission, resource)? { fail dv.service_core.ServiceError.access_denied() }
+}
+
+pub fn Authorizer.is_apply_authoring_authorized(authorizer: Authorizer, principal: dv.service_core.Principal, resource: ResourceRef) -> bool
+    needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    let grants = authorizer.grants(principal, resource)?
+    check_target(resource)?
+    let request = authorization_request("authorize_apply_authoring", principal, resource, grants.permissions)
+    same_text(ask_authorization(move request)?, "status", "ok")
+}
+
+pub fn Authorizer.authorize_apply_authoring(authorizer: Authorizer, principal: dv.service_core.Principal, resource: ResourceRef)
+    needs { AuthorizationRepository } fails { dv.service_core.ServiceError } {
+    if !authorizer.is_apply_authoring_authorized(principal, resource)? { fail dv.service_core.ServiceError.access_denied() }
+}

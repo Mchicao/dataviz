@@ -1,0 +1,330 @@
+namespace dv.service_migration
+
+pub const DATA_ROLE_PREFIX: str = "data_role:"
+pub const ASSIGNED_ROLE_PREFIX: str = "data_role_assigned:"
+priv const MAX_POLICY_NODES: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum Dialect {
+    Tableau
+    Dax
+}
+
+@derive(Eq)
+priv enum Predicate {
+    Null
+    Bool(bool)
+    Text(str)
+    Number(str)
+    Field { entity: str, name: str, data_type: str }
+    Identity
+    Role(str)
+    AssignedRole(str)
+    Not(Vec<Predicate>)
+    Binary { op: str, sides: Vec<Predicate> }
+    Call { name: str, args: Vec<Predicate> }
+    When { conditions: Vec<Predicate>, values: Vec<Predicate>, fallback: Vec<Predicate> }
+}
+
+priv fn is_literal_bool(item: Predicate, wanted: bool) -> bool { item is .Bool(value) && value == wanted }
+
+priv fn is_equality(op: str) -> bool { op == "eq" || op == "ne" }
+
+priv fn binary(op: str, left: Predicate, right: Predicate) -> Predicate { .Binary { op: op.clone(), sides: [left.clone(), right.clone()] } }
+
+priv fn call_of(name: str, item: Predicate) -> Predicate { .Call { name: name.clone(), args: [item.clone()] } }
+
+priv fn user_literal(raw: str) -> Predicate {
+    let name = trimmed(raw)
+    if name.contains("@") { binary("eq", call_of("lower", .Identity), .Text(std.text.lower(name))) } else { .Role(name) }
+}
+
+priv fn all_of(items: Vec<Predicate>) -> Predicate { combine(items, "and", true) }
+
+priv fn any_of(items: Vec<Predicate>) -> Predicate { combine(items, "or", false) }
+
+priv fn holds(items: Vec<Predicate>, wanted: Predicate) -> bool {
+    for item in items {
+        if item == wanted { return true }
+    }
+    false
+}
+
+priv fn combine(items: Vec<Predicate>, op: str, neutral: bool) -> Predicate {
+    let kept: Vec<Predicate> = []
+    for item in items {
+        let value = truth(item)
+        if value is .Bool(flag) {
+            if flag == neutral { continue }
+            return .Bool(flag)
+        }
+        if !holds(kept, value) { kept.push(value) }
+    }
+    while kept.len() > 1 {
+        let next: Vec<Predicate> = []
+        let at: u64 = 0
+        while at < kept.len() {
+            next.push(if at + 1 < kept.len() { binary(op, kept[at], kept[at + 1]) } else { kept[at].clone() })
+            at += 2
+        }
+        kept = next
+    }
+    if kept.is_empty() { .Bool(neutral) } else { kept[0].clone() }
+}
+
+priv fn negate(item: Predicate) -> Predicate {
+    match truth(item) {
+        .Bool(value) => .Bool(!value),
+        .Not(inner) => inner[0].clone(),
+        other => .Not([other.clone()]),
+    }
+}
+
+priv fn truth(item: Predicate) -> Predicate {
+    match item {
+        .Null => .Bool(false),
+        .When { conditions, values, fallback } => {
+            let reached: Vec<Predicate> = []
+            let options: Vec<Predicate> = []
+            for i in 0..conditions.len() {
+                let condition = truth(conditions[i])
+                let value = truth(values[i])
+                let grants = is_literal_bool(value, true)
+                let path = reached.clone()
+                path.push(condition.clone())
+                path.push(value)
+                options.push(all_of(path))
+                if !grants { reached.push(negate(condition)) }
+            }
+            reached.push(truth(fallback[0]))
+            options.push(all_of(reached))
+            any_of(options)
+        }
+        _ => item.clone(),
+    }
+}
+
+priv fn is_boolean(item: Predicate) -> bool {
+    match item {
+        .Bool(_) | .Role(_) | .AssignedRole(_) | .Not(_) => true,
+        .Binary { op: _, sides: _ } => true,
+        .Call { name, args: _ } => name == "contains",
+        .Field { entity: _, name: _, data_type } => data_type == "boolean",
+        .When { conditions: _, values, fallback } => all_boolean(values) && is_boolean(fallback[0]),
+        .Null | .Text(_) | .Number(_) | .Identity => false,
+    }
+}
+
+priv fn all_boolean(items: Vec<Predicate>) -> bool {
+    for item in items {
+        if !is_boolean(item) { return false }
+    }
+    true
+}
+
+priv fn kind_of(item: Predicate) -> str {
+    match item {
+        .Text(_) | .Identity => "text",
+        .Number(_) => "number",
+        .Call { name, args: _ } => if name == "contains" { "boolean" } else { "text" },
+        .Field { entity: _, name: _, data_type } => match data_type {
+            "string" => "text",
+            "integer" | "decimal" | "float" => "number",
+            "boolean" => "boolean",
+            "date" | "datetime" | "time" => "time",
+            _ => "",
+        },
+        _ => if is_boolean(item) { "boolean" } else { "" },
+    }
+}
+
+priv fn may_hide_nulls(item: Predicate) -> bool {
+    match item {
+        .Null => true,
+        .When { conditions: _, values: _, fallback: _ } => true,
+        .Call { name, args } => name == "contains" || any_hides_nulls(args),
+        .Not(inner) => may_hide_nulls(inner[0]),
+        .Binary { op: _, sides } => any_hides_nulls(sides),
+        _ => false,
+    }
+}
+
+priv fn any_hides_nulls(items: Vec<Predicate>) -> bool {
+    for item in items {
+        if may_hide_nulls(item) { return true }
+    }
+    false
+}
+
+priv fn mentions_identity(item: Predicate) -> bool {
+    match item {
+        .Identity => true,
+        .Call { name: _, args } => any_mentions_identity(args),
+        _ => false,
+    }
+}
+
+priv fn any_mentions_identity(items: Vec<Predicate>) -> bool {
+    for item in items {
+        if mentions_identity(item) { return true }
+    }
+    false
+}
+
+priv fn compare_branches(op: str, item: Predicate, other: Predicate, dialect: Dialect) -> Predicate fails { Unsupported } {
+    let .When { conditions, values, fallback } = item else { return compare(op, item, other, dialect)? }
+    let compared: Vec<Predicate> = []
+    for value in values { compared.push(compare(op, value, other, dialect)?) }
+    let last = compare(op, fallback[0], other, dialect)?
+    truth(.When { conditions: conditions.clone(), values: compared, fallback: [last] })
+}
+
+priv fn against_flag(op: str, item: Predicate, expected: bool) -> Predicate {
+    if expected == (op == "eq") { truth(item) } else { negate(item) }
+}
+
+priv fn folded_side(item: Predicate, folded: bool) -> Predicate {
+    match item {
+        .Text(content) => if folded { .Text(std.text.lower(content)) } else { item.clone() },
+        .Call { name, args: _ } => if name == "lower" || !folded { item.clone() } else { call_of("lower", item) },
+        _ => if folded { call_of("lower", item) } else { item.clone() },
+    }
+}
+
+priv fn is_conditional(item: Predicate) -> bool { item is .When { conditions: _, values: _, fallback: _ } }
+
+priv fn compare(op: str, left: Predicate, right: Predicate, dialect: Dialect) -> Predicate fails { Unsupported } {
+    if is_conditional(left) || is_conditional(right) {
+        if !is_equality(op) { fail unsupported("conditional values can only be compared for equality") }
+        return if is_conditional(left) { compare_branches(op, left, right, dialect)? } else { compare_branches(op, right, left, dialect)? }
+    }
+    if left is .Null || right is .Null { return .Bool(false) }
+    if is_equality(op) {
+        if left is .Bool(expected) && is_boolean(right) { return against_flag(op, right, expected) }
+        if right is .Bool(expected) && is_boolean(left) { return against_flag(op, left, expected) }
+        if left is .Text(a) && right is .Text(b) {
+            let same = if dialect == Dialect.Tableau { a == b } else { std.text.lower(a) == std.text.lower(b) }
+            return .Bool(same == (op == "eq"))
+        }
+        let user: Option<Predicate> = .None
+        if left is .Identity && right is .Text(name) { user = .Some(user_literal(name)) }
+        if right is .Identity && left is .Text(name) { user = .Some(user_literal(name)) }
+        if user is .Some(found) { return if op == "eq" { found.clone() } else { negate(found) } }
+    }
+    let a = kind_of(left)
+    let b = kind_of(right)
+    if a == "time" || b == "time" || !a.is_empty() && !b.is_empty() && a != b { fail unsupported("comparison between different types") }
+    let folded = (if a.is_empty() { b } else { a }) == "text" && (dialect == Dialect.Dax || mentions_identity(left) || mentions_identity(right))
+    binary(op, folded_side(left, folded), folded_side(right, folded))
+}
+
+priv fn roles_in(item: Predicate, mut found: std.BTreeSet<str>) {
+    match item {
+        .Role(name) | .AssignedRole(name) => { let _ = found.insert(name.clone()) }
+        .Not(inner) => roles_in(inner[0], mut found),
+        .Binary { op: _, sides } => { for side in sides { roles_in(side, mut found) } }
+        .Call { name: _, args } => { for arg in args { roles_in(arg, mut found) } }
+        .When { conditions, values, fallback } => {
+            for condition in conditions { roles_in(condition, mut found) }
+            for value in values { roles_in(value, mut found) }
+            roles_in(fallback[0], mut found)
+        }
+        _ => {}
+    }
+}
+
+priv fn excluding_roles(item: Predicate, grants: bool, mut found: std.BTreeSet<str>) {
+    match item {
+        .Role(_) => { if !grants { roles_in(item, mut found) } }
+        .Not(inner) => excluding_roles(inner[0], !grants, mut found),
+        .Binary { op, sides } => {
+            if op == "and" || op == "or" {
+                for side in sides { excluding_roles(side, grants, mut found) }
+            } else {
+                roles_in(item, mut found)
+            }
+        }
+        _ => roles_in(item, mut found),
+    }
+}
+
+priv fn once_excluded_roles_have_members(raw: Predicate) -> Predicate {
+    let item = truth(raw)
+    let found = std.BTreeSet.new<str>()
+    excluding_roles(item, true, mut found)
+    let out: Vec<Predicate> = []
+    for name in found.to_vec_cloned() { out.push(.AssignedRole(name.clone())) }
+    out.push(item)
+    all_of(out)
+}
+
+priv fn to_expression(raw: Predicate) -> std.json.Value fails { Unsupported } {
+    let item = truth(raw)
+    if !is_boolean(item) { fail unsupported("the policy does not return true or false") }
+    let budget = MAX_POLICY_NODES
+    render_policy(item, mut budget)?
+}
+
+priv struct PolicyNode {
+    kind: str
+    data_type: str = "unknown"
+    entity: str = ""
+    name: str = ""
+    op: str = ""
+    value: std.json.Value = .Null
+    children: Vec<std.json.Value> = []
+}
+
+priv fn PolicyNode.to_value(node: PolicyNode) -> std.json.Value {
+    let out = Members.new()
+    out.push("children", json_list(node.children.clone()))
+    out.push("data_type", json_text(node.data_type))
+    out.push("distinct", json_flag(false))
+    out.push("entity", json_text(node.entity))
+    out.push("kind", json_text(node.kind))
+    out.push("name", json_text(node.name))
+    out.push("op", json_text(node.op))
+    out.push("value", node.value.clone())
+    out.finish()
+}
+
+priv fn number_node(raw: str) -> PolicyNode fails { Unsupported } {
+    let integer: Option<i64> = try std.text.parse_i64(if raw.starts_with("+") { raw[1..].clone() } else { raw.clone() })
+    if integer is .Some(value) { return PolicyNode { kind: "literal", data_type: "integer", value: std.json.Value.from_i64(value) } }
+    let parsed: Option<f64> = try std.num.parse_f64(raw)
+    if parsed is .Some(value) && std.f64.is_finite(value) {
+        return PolicyNode { kind: "literal", data_type: "decimal", value: std.json.Value.from_f64(value) }
+    }
+    fail unsupported("invalid number")
+}
+
+priv fn render_all(items: Vec<Predicate>, mut budget: u64) -> Vec<std.json.Value> fails { Unsupported } {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(render_policy(item, mut budget)?) }
+    out
+}
+
+priv fn render_policy(item: Predicate, mut budget: u64) -> std.json.Value fails { Unsupported } {
+    if budget == 0 { fail unsupported("the policy is too large") }
+    budget -= 1
+    let node = match item {
+        .Null => fail unsupported("unresolved conditional value"),
+        .When { conditions: _, values: _, fallback: _ } => fail unsupported("unresolved conditional value"),
+        .Bool(value) => PolicyNode { kind: "literal", data_type: "boolean", value: json_flag(value) },
+        .Text(value) => PolicyNode { kind: "literal", data_type: "string", value: json_text(value) },
+        .Number(raw) => number_node(raw)?,
+        .Field { entity, name, data_type } => PolicyNode { kind: "field_ref", data_type: data_type.clone(), entity: entity.clone(), name: name.clone() },
+        .Identity => PolicyNode { kind: "principal", data_type: "string", name: "email" },
+        .Role(name) => PolicyNode { kind: "principal", data_type: "boolean", name: "$DATA_ROLE_PREFIX$name" },
+        .AssignedRole(name) => PolicyNode { kind: "principal", data_type: "boolean", name: "$ASSIGNED_ROLE_PREFIX$name" },
+        .Not(inner) => PolicyNode { kind: "unary", data_type: "boolean", op: "not", children: render_all(inner, mut budget)? },
+        .Binary { op, sides } => PolicyNode { kind: "binary", data_type: "boolean", op: op.clone(), children: render_all(sides, mut budget)? },
+        .Call { name, args } => PolicyNode {
+            kind: "func",
+            data_type: if name == "contains" { "boolean" } else { "string" },
+            name: name.clone(),
+            children: render_all(args, mut budget)?,
+        },
+    }
+    node.to_value()
+}

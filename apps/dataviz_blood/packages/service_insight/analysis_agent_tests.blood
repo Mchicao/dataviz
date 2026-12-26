@@ -1,0 +1,154 @@
+namespace dv.service_insight
+
+priv layer Scripted(mode: str): AnalysisProvider needs { InsightFixture } {
+    fn name() -> str { "fixture:$mode" }
+    fn decide(context: std.json.Value) -> AnalysisDecision fails { dv.service_core.ServiceError } {
+        InsightFixture.count_decision()
+        let observed = items_at(context, "observations")
+        if mode == "knowledge" { return AnalysisDecision { action: "knowledge", search: .Some("incident") } }
+        if mode == "loop" || observed.is_empty() { return AnalysisDecision { action: "query", query: .Some(sum_query()?) } }
+        let snapshot = member(observed[0], "payload")
+        if mode == "dashboard" && observed.len() == 1 || mode == "repeat" {
+            return AnalysisDecision { action: "dashboard", snapshot_id: text_at(snapshot, "snapshot_id"), title: .Some("Total") }
+        }
+        if mode == "uncited" { return AnalysisDecision { action: "answer", answer: .Some("Total visible: 20.") } }
+        if mode == "bad_citation" { return AnalysisDecision { action: "answer", answer: .Some("Total inventado"), citations: ["proposal:fake"] } }
+        AnalysisDecision { action: "answer", answer: .Some("Total visible: 20."), citations: [text_of(items_at(snapshot, "evidence")[0], "evidence_id")] }
+    }
+}
+
+priv layer RevokingKnowledge: KnowledgeContext needs { InsightFixture } {
+    fn read_context(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value fails { dv.service_core.ServiceError } {
+        InsightFixture.revoke_all()
+        parsed("{\"reference\":\"document:1\",\"payload\":{\"text\":\"private\"}}")?
+    }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } {}
+}
+
+priv layer FixedKnowledge(context: std.json.Value): KnowledgeContext {
+    fn read_context(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value fails { dv.service_core.ServiceError } { context.clone() }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } {}
+}
+
+priv layer EchoProposer: DashboardProposer {
+    fn propose_dashboard(principal: dv.service_core.Principal, project_id: str, snapshot: AnalysisSnapshot, query: QuerySpec, title: str) -> std.json.Value
+        fails { dv.service_core.ServiceError } { parsed("{\"preview\":{\"ok\":true},\"proposal\":{\"proposal_id\":\"p1\"}}")? }
+}
+
+priv fn agent_settings(max_steps: u64) -> AgentSettings fails { dv.service_core.ServiceError } { AgentSettings.new(AnalysisSettings.new(QueryPolicy {}, 300)?, max_steps)? }
+
+priv fn asked(max_steps: u64) -> std.json.Value
+    needs { Authorization, AuthoringStore, AnalysisProvider, KnowledgeContext, DashboardProposer, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    provide { AnalysisRecords.Absent, SourceObserver.Absent, DocumentContext.Absent } {
+        answer_question(agent_settings(max_steps)?, person("reader", [.Read]), "project", " Total? ", .None)?
+    }
+}
+
+test "the agent answers with cited evidence" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent, Scripted("ok") } {
+        set_fixed_now()
+        let answer = asked(6)?
+        assert is_text_at(answer, "status", "answered") && is_text_at(answer, "text_validation", "citations_checked")
+        assert is_text_at(answer, "answer", "Total visible: 20.") && is_text_at(answer, "provider", "fixture:ok")
+        assert member(answer, "steps").encode() == "2" && items_at(answer, "snapshots").len() == 1
+    }
+}
+
+test "answers without citations or with invented ones are refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent } {
+        set_fixed_now()
+        assert refusal(provide { Scripted("bad_citation") } { try asked(6) }) == "502 ASSISTANT_ERROR"
+        assert refusal(provide { Scripted("uncited") } { try asked(6) }) == "502 ASSISTANT_ERROR"
+    }
+}
+
+test "the agent stops at its step limit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent, Scripted("loop") } {
+        set_fixed_now()
+        assert refusal(try asked(2)) == "409 ASSISTANT_ERROR"
+        assert InsightFixture.read().decisions == 2 && InsightFixture.read().executions == 2
+        assert status_of(try agent_settings(0)) == 400
+        assert status_of(try agent_settings(13)) == 400
+    }
+}
+
+test "an answer without evidence says so" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent,
+        FakeModel("{\"action\":\"answer\",\"answer\":\"No tengo evidencia\",\"citations\":[]}", "stop"), AnalysisProvider.Zai(ZaiSettings {})
+    } {
+        set_fixed_now()
+        let answer = asked(6)?
+        assert is_text_at(answer, "status", "insufficient_evidence") && is_text_at(answer, "provider", "zai:glm-5.3")
+        assert is_text_at(answer, "answer", "No hay evidencia observada suficiente para responder esta pregunta.")
+    }
+}
+
+test "an oversized context never reaches the provider" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent, Scripted("ok") } {
+        set_fixed_now()
+        InsightFixture.set_model_name(repeated("x", 300000))
+        assert refusal(try asked(6)) == "413 ASSISTANT_ERROR"
+        assert InsightFixture.read().decisions == 0
+    }
+}
+
+test "a revocation during a knowledge read stops the answer" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, DashboardProposer.Absent, Scripted("knowledge") } {
+        set_fixed_now()
+        assert refusal(provide { KnowledgeContext.Absent } { try asked(6) }) == "503 ASSISTANT_ERROR"
+        assert refusal(provide { FixedKnowledge(parsed("{\"payload\":{}}")?) } { try asked(6) }) == "400 BAD_REQUEST"
+        let long = with_member(parsed("{\"reference\":\"document:1\"}")?, "payload", text_value(repeated("x", 64000)))
+        assert refusal(provide { FixedKnowledge(long) } { try asked(6) }) == "400 BAD_REQUEST"
+        assert refusal(provide { RevokingKnowledge } { try asked(6) }) == "403 ACCESS_DENIED"
+    }
+}
+
+test "the agent proposes one dashboard per snapshot" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent } {
+        set_fixed_now()
+        let answer = provide { EchoProposer, Scripted("dashboard") } { asked(6)? }
+        let proposals = items_at(answer, "dashboard_proposals")
+        assert proposals.len() == 1 && is_text_at(member(proposals[0], "proposal"), "proposal_id", "p1")
+        assert is_text_at(proposals[0], "snapshot_id", text_of(items_at(answer, "snapshots")[0], "snapshot_id"))
+        assert refusal(provide { EchoProposer, Scripted("repeat") } { try asked(6) }) == "400 BAD_REQUEST"
+        assert refusal(provide { DashboardProposer.Absent, Scripted("dashboard") } { try asked(6) }) == "503 ASSISTANT_ERROR"
+    }
+}
+
+test "questions are bounded" {
+    provide {
+        std.sys.Clock.Test, std.sys.Random.Live, MemoryInsight, KnowledgeContext.Absent, DashboardProposer.Absent, Scripted("ok"), AnalysisRecords.Absent,
+        SourceObserver.Absent, DocumentContext.Absent
+    } {
+        set_fixed_now()
+        let reader = person("reader", [.Read])
+        for bad in ["", "  ", repeated("é", 2001)] {
+            assert status_of(try answer_question(agent_settings(6)?, reader, "project", bad, .None)) == 400
+        }
+        assert status_of(try answer_question(agent_settings(6)?, person("reader", []), "project", "Total?", .None)) == 403
+        assert status_of(try answer_question(agent_settings(6)?, reader, "project", "Total?", .Some("v0"))) == 400
+    }
+}
+
+priv fn decided(text: str) -> str {
+    let decision = decision_from(text) catch { _ => return "shape" }
+    message_of(try decision.validate())
+}
+
+test "decisions accept exactly the members of their action" {
+    for good in ["{\"action\":\"query\",\"query\":{}}", "{\"action\":\"knowledge\",\"search\":\"x\"}", "{\"action\":\"knowledge\",\"metric_id\":\"x\",\"search\":null}", "{\"action\":\"dashboard\",\"snapshot_id\":\"s\",\"title\":\"t\"}", "{\"action\":\"answer\",\"answer\":\"a\",\"citations\":[\"e\"]}"] {
+        assert decided(good) == "ok"
+    }
+    assert decided("{\"action\":\"query\",\"query\":null}") == "query requiere solamente un QuerySpec."
+    assert decided("{\"action\":\"query\",\"query\":{},\"title\":\"t\"}") == "query requiere solamente un QuerySpec."
+    assert decided("{\"action\":\"knowledge\",\"metric_id\":\"m\",\"search\":\"s\"}") == "knowledge requiere metric_id o search."
+    assert decided("{\"action\":\"knowledge\"}") == "knowledge requiere metric_id o search."
+    assert decided("{\"action\":\"knowledge\",\"search\":\"\"}") == "Invalid search."
+    assert decided("{\"action\":\"dashboard\",\"snapshot_id\":\"s\",\"title\":\" \"}") == "dashboard requiere solamente snapshot_id y title."
+    assert decided("{\"action\":\"answer\",\"answer\":\" \"}") == "answer requiere texto y sólo citas."
+    assert decided("{\"action\":\"publish\"}") == "Unsupported decision action."
+    for bad in ["{}", "[]", "{\"action\":\"query\",\"sql\":1}", "{\"action\":\"query\",\"action\":\"query\",\"query\":{}}", "{\"action\":\"answer\",\"citations\":null}"] {
+        assert decided(bad) == "shape"
+    }
+}

@@ -1,0 +1,146 @@
+namespace dv.pbip_exporter
+
+pub struct Export {
+    pub model: SemanticModel
+    pub datasets: Vec<Dataset>
+    pub surrogates: std.BTreeMap<str, str>
+    pub home: str
+    pub synthesized: bool
+    pub fields: std.BTreeMap<str, ()>
+    pub files: Vec<ProjectFile> = []
+    pub approximations: Vec<Approximation> = []
+}
+
+pub fn Export.approximate(mut x: Export, category: str, source: str, detail: str) {
+    x.approximations.push(approximation(category, source, detail))
+}
+
+pub fn Export.has_field(x: Export, entity: str, field: str) -> bool { x.fields.contains(pair_key(entity, field)) }
+
+pub fn Export.has_entity(x: Export, name: str) -> bool {
+    for entity in x.model.entities {
+        if entity.name == name { return true }
+    }
+    false
+}
+
+pub fn Export.write_json(mut x: Export, path: str, content: std.json.Value, kind: str) fails { ExportError } {
+    x.files.push(project_file(path, canonical_json(content), kind)?)
+}
+
+priv fn reads_blend(expr: Expression, omitted: Names) -> bool {
+    if expr.kind == "modify" && expr.name == "blend" { return true }
+    if expr.kind == "measure_ref" && omitted.seen.contains(expr.name) { return true }
+    for child in expr.children {
+        if reads_blend(child, omitted) { return true }
+    }
+    false
+}
+
+priv fn drop_blended_metrics(mut model: SemanticModel) -> Vec<Approximation> {
+    let omitted = Names.new()
+    loop {
+        let known = omitted.seen.len()
+        for metric in model.metrics {
+            if !omitted.seen.contains(metric.name) && reads_blend(metric.expression, omitted) { let _ = omitted.claim(metric.name) }
+        }
+        if omitted.seen.len() == known { break }
+    }
+    let out: Vec<Approximation> = []
+    for metric in model.metrics {
+        if omitted.seen.contains(metric.name) {
+            out.push(approximation(
+                "blended_measure", metric.name,
+                "measure blends two data sources and has no exact DAX translation; not emitted",
+            ))
+        }
+    }
+    if !out.is_empty() { model.metrics = [metric.clone() for metric in model.metrics if !omitted.seen.contains(metric.name)] }
+    out
+}
+
+priv fn Export.locate_home(mut x: Export) {
+    if !x.model.entities.is_empty() {
+        let first = x.model.entities[0].name.clone()
+        let collision = false
+        for metric in x.model.metrics {
+            if x.has_field(if metric.entity.is_empty() { first } else { metric.entity }, metric.name) { collision = true }
+        }
+        if !collision {
+            x.home = first
+            return
+        }
+    }
+    x.synthesized = true
+    x.home = "_measures"
+    let suffix: u64 = 2
+    while x.has_entity(x.home) {
+        x.home = "_measures_$suffix"
+        suffix += 1
+    }
+}
+
+pub fn Export.metric_home(x: Export, metric: Metric) -> str {
+    let requested = if !metric.entity.is_empty() {
+        metric.entity.clone()
+    } else if x.model.entities.is_empty() {
+        x.home.clone()
+    } else {
+        x.model.entities[0].name.clone()
+    }
+    if x.has_field(requested, metric.name) { x.home.clone() } else { requested }
+}
+
+pub fn new_export(model: SemanticModel, move datasets: Vec<Dataset>, surrogates: std.BTreeMap<str, str>) -> Export {
+    let x = Export {
+        model: model.clone(), datasets, surrogates: surrogates.clone(), home: "", synthesized: false,
+        fields: std.BTreeMap.new<str, ()>(),
+    }
+    for entity in model.entities {
+        for field in entity.fields { x.fields.insert(pair_key(entity.name, field.name), ()) }
+    }
+    x.locate_home()
+    x
+}
+
+pub fn Export.platform_file(mut x: Export, folder: str, item_type: str, display_name: str) fails { ExportError } {
+    x.write_json("$folder/.platform", object_value([
+        ("$$schema", schema_url("gitIntegration/platformProperties/2.0.0")),
+        ("metadata", object_value([("type", string_value(item_type)), ("displayName", string_value(display_name))])),
+        ("config", object_value([
+            ("version", string_value("2.0")), ("logicalId", string_value(uuid5_url("bi-bridge:$folder"))),
+        ])),
+    ]), "platform")?
+}
+
+priv fn Export.entry_file(mut x: Export, stem: str) fails { ExportError } {
+    x.approximate("pbip_entry", stem, "manifiesto PBIP Desktop 1.0 con artefacto Report")
+    let report = object_value([("report", object_value([("path", string_value("$stem.Report"))]))])
+    x.write_json("$stem.pbip", object_value([
+        ("$$schema", schema_url("pbip/pbipProperties/1.0.0")),
+        ("version", string_value("1.0")),
+        ("artifacts", list_value([report])),
+        ("settings", object_value([("enableAutoRecovery", bool_value(true))])),
+    ]), "pbip_entry")?
+}
+
+pub fn build_project(move request: ExportRequest) -> Project fails { ExportError } {
+    validate_inputs(request)?
+    let model = request.model[0].clone()
+    let omitted = drop_blended_metrics(mut model)
+    let prepared = prepare_surrogates(model, std.mem.take(mut request.datasets), request.presentation)
+    let x = new_export(prepared.model, std.mem.take(mut prepared.datasets), prepared.surrogates)
+    for note in prepared.notes { x.approximations.push(note.clone()) }
+    for note in omitted { x.approximations.push(note.clone()) }
+    let display_name = if request.display_name.is_empty() { model.name.clone() } else { request.display_name.clone() }
+    let stem = safe_stem(display_name)
+    x.semantic_model("$stem.SemanticModel", display_name, request.relationship_strategy)?
+    x.report(request, "$stem.Report", display_name)?
+    x.entry_file(stem)?
+    let project = Project {
+        display_name, origin: request.origin.clone(), source_model: model.name.clone(), files: x.files.clone(),
+        approximations: x.approximations.clone(),
+    }
+    check_project(project)?
+    project
+}

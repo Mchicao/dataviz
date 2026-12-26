@@ -119,10 +119,10 @@ describe('Atajos de teclado del canvas de autoría', () => {
     expect(frame.getAttribute('aria-pressed')).toBe('false');
     expect(frame.dataset.selected).toBeUndefined();
     expect(document.activeElement).toBe(frame);
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
 
     fireEvent.keyDown(frame, { key: 'ArrowLeft' });
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     expect(headInfo('keyboard-escape').bar?.geometry).toEqual(DEFAULT_GEOMETRY);
   });
 

@@ -1,0 +1,136 @@
+namespace dv.dataviz_tools
+
+priv const EXPANDED_BYTES: u64 = 268435456
+priv const MIGRATION_NS: u64 = 120000000000
+priv const WORK_MODE: u32 = 448
+priv const WORK_ATTEMPTS: u64 = 64
+
+pub struct Migration {
+    pub hash: str
+    pub model: std.json.Value
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+    pub plan: std.json.Value
+    pub results: std.json.Value
+    pub validation: std.json.Value
+    pub metadata: std.json.Value
+}
+
+priv struct Prepared {
+    path: str
+    hash: str
+}
+
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+    write_bytes(path, bytes) catch { problem => fail os_failure(problem) }
+}
+
+priv fn with_extension(path: str, suffix: str) -> str { join(parent(path) ?? "", "${file_stem(path) ?? ""}.$suffix") }
+
+priv fn prepare(source: str, work: str) -> Prepared needs { std.sys.Fs } fails { Failure } {
+    check_no_linked_ancestors(source, "Source")?
+    let files = project_members(source)?
+    let target = join(work, file_name(source) ?? fail message("Invalid source"))
+    let format = lower_extension(source)
+    if files.len() == 1 && format != "pbip" {
+        let raw = read_bounded_bytes(source, EVIDENCE_BYTES, "Source")?
+        save(target, raw.view_of())?
+        if format == "twbx" || format == "pbix" { check_archive(raw.view_of(), EXPANDED_BYTES)? }
+        return Prepared { path: target, hash: sha256_lower(raw.view_of()) }
+    }
+    let archive = zip.Archive.new()
+    let budget = EXPANDED_BYTES
+    let hashed = std.bytes.Bytes.new()
+    for file in files {
+        check_no_linked_ancestors(file, "Project member")?
+        let parts = strip_prefix(file, parent(source) ?? "") ?? fail message("Invalid member path")
+        let name = std.text.replace(std.text.join(parts, "/"), "\\", "/")
+        let raw = read_bounded_bytes(file, budget, "Project member")?
+        budget -= raw.len()
+        hashed.push_str(name)
+        hashed.push_byte(0)
+        hashed.push_bytes(std.crypto.sha256(raw.view_of()))
+        archive.put(name, raw.view_of(), .Deflated) catch { _ => fail message("Cannot package source") }
+    }
+    let packed = with_extension(target, if format == "pbip" { "zip" } else { "twbx" })
+    save(packed, archive.to_bytes())?
+    Prepared { path: packed, hash: sha256_lower(hashed.view_of()) }
+}
+
+pub fn work_directory() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let attempt: u64 = 0
+    loop {
+        let name = random_name("dataviz-validation-") catch { problem => fail os_failure(problem) }
+        let path = join(base, name)
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, WORK_MODE)
+        if made is .Err(problem) {
+            attempt += 1
+            if !(problem.kind is .Exists) || attempt >= WORK_ATTEMPTS { fail os_failure(problem) }
+            continue
+        }
+        return canonicalize(path)?
+    }
+}
+
+priv fn server_environment(root: str, filters: Option<std.json.Value>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["DATAVIZ_LOCAL_VALIDATION_DIR=$root"]
+    let passed: Vec<str> = ["SYSTEMROOT", "WINDIR", "PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]
+    for key in passed {
+        if std.sys.Env.var(key) is .Some(value) { out.push("$key=$value") }
+    }
+    let homes: Vec<str> = ["HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR"]
+    for key in homes { out.push("$key=$root") }
+    if filters is .Some(request) { out.push("DATAVIZ_LOCAL_FILTER_CASES=${request.encode()}") }
+    out
+}
+
+priv fn run_server(server: str, input: str, root: str, filters: Option<std.json.Value>) needs { std.sys.Env, std.sys.Process } fails { Failure } {
+    let command = std.sys.command(server)
+    command.args = ["migrate-workbook", "--source", input.clone(), "--output", root.clone(), "--name", "run", "--json"]
+    command.cwd = root.clone()
+    command.env = .Some(server_environment(root, filters))
+    command.stdout = .File { path: "$root/summary.json" }
+    command.stderr = .Null
+    command.timeout_ns = MIGRATION_NS
+    let result = std.sys.Process.run_status(command) catch {
+        problem => {
+            if problem.kind is .TimedOut { fail message("Migration timed out") }
+            fail message("Cannot start dataviz-server migrate-workbook")
+        }
+    }
+    if result.timed_out { fail message("Migration timed out") }
+    if !(result.status is .Code { code: 0 }) { fail message("Native migration failed") }
+}
+
+priv fn neutral(root: str, name: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    read_evidence("$root/run/neutral/$name.json")?
+}
+
+priv fn migrate_in(server: str, source: str, root: str, filters: Option<std.json.Value>) -> Migration needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let prepared = prepare(source, root)?
+    run_server(server, prepared.path, root, filters)?
+    let summary = read_evidence("$root/summary.json")?
+    let validation = read_evidence("$root/validation.json")?
+    if member(summary, "ok").as_bool() != .Some(true) || !member(validation, "datasets").is_object() {
+        fail message("Invalid migration output")
+    }
+    let metadata = if lower_extension(source) == "pbix" { member(neutral(root, "source_ast")?, "metadata") } else { std.json.object().finish() }
+    Migration {
+        hash: prepared.hash,
+        model: neutral(root, "semantic_model")?,
+        presentation: neutral(root, "presentation_ir")?,
+        interaction: neutral(root, "interaction_ir")?,
+        plan: neutral(root, "render_plan")?,
+        results: neutral(root, "runtime_results")?,
+        validation,
+        metadata,
+    }
+}
+
+pub fn run_migration(server: str, source: str, filters: Option<std.json.Value>) -> Migration needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Failure } {
+    let root = work_directory()?
+    let done: Result<Migration, Failure> = try migrate_in(server, source, root, filters)
+    let _ = try std.sys.Fs.remove_tree(root)
+    (move done)?
+}

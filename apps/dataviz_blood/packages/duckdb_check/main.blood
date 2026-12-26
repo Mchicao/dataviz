@@ -1,0 +1,72 @@
+namespace dv.duckdb_check
+
+priv fn expect(holds: bool, name: str) fails { dv.duckdb.Error } {
+    if !holds { fail dv.duckdb.Error { message: "failed: $name" } }
+}
+
+priv fn rejected(connection: dv.duckdb.Connection, sql: str) -> str needs { dv.duckdb.Sys } {
+    try {
+        let _ = connection.query(sql, [], 10)?
+        ""
+    } catch { dv.duckdb.Error { message } => message.clone() }
+}
+
+priv fn typed_results(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    expect(dv.duckdb.version() == "v2.0.0", "engine version")?
+    let table = connection.query(
+        "SELECT ?::BIGINT + 1 AS n, ?::VARCHAR AS t, NULL::DOUBLE AS missing, 12.345::DECIMAL(10,3) AS d, DATE '1970-01-11' AS day, sum(x) AS total FROM range(5) r(x)",
+        [.Int(41), .Text("a text longer than twelve bytes, ñ")],
+        10,
+    )?
+    expect(table.rows.len() == 1, "one row")?
+    expect(table.columns[5].kind == dv.duckdb.ColumnType.HugeInt, "sum is a wide integer")?
+    let row = table.rows[0].clone()
+    expect(row[0] == dv.duckdb.Cell.Int(42), "integer parameter")?
+    expect(row[1] == dv.duckdb.Cell.Text("a text longer than twelve bytes, ñ"), "text parameter")?
+    expect(row[2] == dv.duckdb.Cell.Null, "null")?
+    expect(row[3] == dv.duckdb.Cell.Decimal { value: dv.wide.Wide.from_i64(12345), scale: 3 }, "decimal")?
+    expect(row[4] == dv.duckdb.Cell.Date(10), "date")?
+    expect(row[5] == dv.duckdb.Cell.Huge(dv.wide.Wide.from_i64(10)), "wide integer")?
+}
+
+priv fn chunks_and_limit(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    let table = connection.query("SELECT CASE WHEN x % 3 = 0 THEN NULL ELSE x END FROM range(5000) r(x)", [], 5000)?
+    expect(table.rows.len() == 5000, "all chunks")?
+    expect(table.rows[4999][0] == dv.duckdb.Cell.Int(4999), "last value")?
+    expect(table.rows[4998][0] == dv.duckdb.Cell.Null, "null in the last chunk")?
+    expect(rejected(connection, "SELECT * FROM range(11)") == "the result exceeds 10 rows", "row limit")?
+    expect(rejected(connection, "SELECT nothing_here").contains("nothing_here"), "engine message")?
+}
+
+priv fn locked_session(connection: dv.duckdb.Connection) needs { dv.duckdb.Sys } fails { dv.duckdb.Error } {
+    connection.run("SET enable_external_access=false; SET lock_configuration=true;")?
+    expect(rejected(connection, "SELECT * FROM read_csv('/etc/passwd')").contains("disabled"), "file access")?
+    expect(rejected(connection, "SET enable_external_access=true").contains("locked"), "locked settings")?
+    expect(connection.query("SELECT 1", [], 1)?.rows.len() == 1, "still answers")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let problem = provide { dv.duckdb.Sys, std.tasks.PoolTasks } {
+        try {
+            let connection = dv.duckdb.Connection.open(":memory:", [dv.duckdb.Setting { name: "threads", value: "2" }])?
+            defer dv.duckdb.Connection.close(move connection)
+            typed_results(connection)?
+            chunks_and_limit(connection)?
+            time_types(connection)?
+            wide_parameters(connection)?
+            streamed_chunks(connection)?
+            broken_streams(connection)?
+            nested_statements(connection)?
+            stopped_reads(connection)?
+            handles_after_close()?
+            locked_session(connection)?
+            ""
+        } catch { dv.duckdb.Error { message } => message.clone() }
+    }
+    if problem != "" {
+        std.sys.Stdio.eprintln(problem)
+        return 1
+    }
+    std.sys.Stdio.eprintln("DuckDB checks passed")
+    0
+}

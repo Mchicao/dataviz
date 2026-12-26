@@ -1,11 +1,13 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ImageClientContext } from '../visuals/base/imageClient';
 import type { LocalDataset } from './csv';
 import type { PresentationSnapshot, SemanticModel, VisualLayoutSpec } from './types';
 import type { RequestAnalysis } from '../visuals/advanced/analysisClient';
 import type { CanvasRuntime } from './CanvasVisuals';
 import './canvasVisuals.css';
+import { tr, uiLang } from '../uiText';
 
-export type { CanvasRuntime, RemoteVisualDataState } from './CanvasVisuals';
+export type { CanvasRuntime } from './CanvasVisuals';
 
 const loadRenderer = () => import('./CanvasVisuals');
 const INNER_CONTROLS = 'input, select, textarea, button, a[href], [contenteditable]:not([contenteditable="false"])';
@@ -25,6 +27,7 @@ interface AuthoringCanvasProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   onSelect: (id: string) => void;
   onAdd: (kind: string) => void;
+  onImportDashboard?: () => void;
   onResize: (visual: VisualLayoutSpec, message: string) => void;
   onMove: (visual: VisualLayoutSpec, message: string) => void;
   onDeselect: () => void;
@@ -34,16 +37,17 @@ interface AuthoringCanvasProps {
   pageId?: string;
   runtime?: CanvasRuntime;
   analyze?: RequestAnalysis;
+  images?: React.ContextType<typeof ImageClientContext>;
 }
 
-export interface SnapResult {
+interface SnapResult {
   x: number;
   y: number;
   guidesX: number[];
   guidesY: number[];
 }
 
-export function computeSnap(
+function computeSnap(
   target: { x: number; y: number; width: number; height: number },
   others: { geometry: { x: number; y: number; width: number; height: number } }[],
   canvas: { width: number; height: number },
@@ -128,6 +132,11 @@ export function computeSnap(
   };
 }
 
+const PLAIN_KINDS = new Set(['image', 'shape', 'text_box']);
+const isPlain = (visual: VisualLayoutSpec) => (PLAIN_KINDS.has(visual.kind) || visual.title === 'visualGroup')
+  && /^#fff(?:fff)?$/i.test(visual.format_settings.background_color);
+const canvasLayer = (visual: VisualLayoutSpec) => (visual.title === 'visualGroup' ? -1 : visual.layer ?? 0);
+
 export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   presentation,
   selectedId,
@@ -138,6 +147,7 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   viewportRef,
   onSelect,
   onAdd,
+  onImportDashboard,
   onResize,
   onMove,
   onDeselect,
@@ -147,6 +157,7 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   pageId,
   runtime,
   analyze,
+  images,
 }) => {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const [guides, setGuides] = useState<{ x?: number[]; y?: number[] }>({});
@@ -161,10 +172,17 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
     }).catch(() => {if (active) {setFailed(true);}});
     return () => {active = false;};
   }, [hasVisuals, renderer, failed]);
+  const language = uiLang();
   const rendered = useMemo(() => hasVisuals && renderer
-    ? renderer.renderCanvasVisuals({ analyze, dataset, model, pageId, presentation, runtime })
-    : [], [analyze, dataset, hasVisuals, model, pageId, presentation, renderer, runtime]);
+    ? renderer.renderCanvasVisuals({ analyze, images, dataset, model, pageId, presentation, runtime })
+    : [], [analyze, images, dataset, hasVisuals, language, model, pageId, presentation, renderer, runtime]);
 
+  const [showHidden, setShowHidden] = useState(false);
+  const hiddenCount = presentation.visuals.filter((visual) => visual.hidden).length;
+  const drawn = presentation.visuals
+    .map((visual, index) => ({ element: rendered[index], visual }))
+    .filter(({ visual }) => showHidden || !visual.hidden || visual.id === selectedId)
+    .sort((left, right) => canvasLayer(left.visual) - canvasLayer(right.visual));
   useEffect(() => {
     const node = viewportRef.current;
     if (!node) {return;}
@@ -178,19 +196,25 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
   }, [zoom, onZoomChange]);
 
   return (
-    <section className="dv-authoring-workspace" aria-label="Canvas de autoría">
-      {failed && hasVisuals && <div role="alert">No se pudieron cargar los visuales. <button type="button" onClick={() => setFailed(false)}>Reintentar</button></div>}
+    <section className="dv-authoring-workspace" aria-label={tr('Canvas de autoría', 'Authoring canvas')}>
+      {failed && hasVisuals && <div role="alert">{tr('No se pudieron cargar los visuales.', 'The visuals could not be loaded.')} <button type="button" onClick={() => setFailed(false)}>{tr('Reintentar', 'Retry')}</button></div>}
       {proposalPreview && (
-        <div className="dv-canvas-toolbar dv-canvas-toolbar--proposal-preview" role="region" aria-label="Aviso de vista previa">
+        <div className="dv-canvas-toolbar dv-canvas-toolbar--proposal-preview" role="region" aria-label={tr('Aviso de vista previa', 'Preview notice')}>
           <div className="dv-proposal-preview-banner">
-            <span className="dv-preview-badge" aria-hidden="true">✦</span>
-            <span className="dv-preview-title">Vista previa de propuesta (sin aplicar)</span>
-            <span className="dv-preview-subtitle">Revisa los cambios en el lienzo antes de aplicar o descartar en el asistente.</span>
-            <span className="dv-preview-pill" style={{ display: 'none' }}>Vista previa del asistente</span>
+            <span className="dv-preview-title">{tr('Vista previa de propuesta (sin aplicar)', 'Proposal preview (not applied)')}</span>
+            <span className="dv-preview-subtitle">{tr('Revisa los cambios en el lienzo antes de aplicar o descartar en el asistente.', 'Review the changes on the canvas before applying or discarding them in the assistant.')}</span>
           </div>
         </div>
       )}
 
+      {hiddenCount > 0 && (
+        <div className="dv-canvas-toolbar">
+          <label className="dv-hidden-toggle">
+            <input checked={showHidden} onChange={(event) => setShowHidden(event.target.checked)} type="checkbox" />
+            {tr(`Mostrar visuales ocultos (${hiddenCount})`, `Show hidden visuals (${hiddenCount})`)}
+          </label>
+        </div>
+      )}
       <div className="dv-authoring-canvas-viewport" ref={viewportRef}>
         <div
           className="dv-authoring-canvas-scale"
@@ -203,7 +227,7 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
             className="dv-authoring-canvas"
             data-proposal-preview={proposalPreview || undefined}
             ref={canvasRef}
-            onClick={onDeselect}
+            onClick={(event) => { if (!fromInnerControl(event)) {onDeselect();} }}
             style={{
               backgroundColor: presentation.canvas.background_color,
               height: presentation.canvas.height,
@@ -213,11 +237,11 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
             }}
           >
             {presentation.visuals.length === 0 && (
-              <div className="dv-canvas-empty">
+              <div className="dv-canvas-empty" style={{ '--dv-empty-scale': 100 / zoom } as React.CSSProperties}>
                 <div className="dv-empty-illustration" aria-hidden="true"><span /><span /><span /></div>
-                <h2>{canEdit ? 'Construye tu primera vista' : 'Esta página no contiene visuales'}</h2>
-                {canEdit && <p>Agrega un visual manualmente o prueba una instrucción del asistente local.</p>}
-                {canEdit && <div><button onClick={() => onAdd('card')} type="button">Agregar un KPI</button><button onClick={() => onAdd('bar')} type="button">Agregar barras</button></div>}
+                <h2>{canEdit ? onImportDashboard ? tr('Empieza por importar un dashboard', 'Start by importing a dashboard') : tr('Construye tu primera vista', 'Build your first view') : tr('Esta página no contiene visuales', 'This page has no visuals')}</h2>
+                {canEdit && <p>{onImportDashboard ? tr('Sube un archivo de Tableau o Power BI. También puedes agregar un visual manualmente.', 'Upload a Tableau or Power BI file. You can also add a visual manually.') : tr('Agrega un visual manualmente o prueba una instrucción del asistente local.', 'Add a visual manually or try an instruction in the local assistant.')}</p>}
+                {canEdit && <div>{onImportDashboard && <button onClick={onImportDashboard} type="button">{tr('Importar dashboard', 'Import dashboard')}</button>}<button onClick={() => onAdd('card')} type="button">{tr('Agregar un KPI', 'Add a KPI')}</button><button onClick={() => onAdd('bar')} type="button">{tr('Agregar barras', 'Add bars')}</button></div>}
               </div>
             )}
             {guides.x?.map((gx) => (
@@ -226,11 +250,11 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
             {guides.y?.map((gy) => (
               <div aria-hidden="true" className="dv-canvas-guide dv-canvas-guide--y" key={`guide-y-${gy}`} style={{ top: `${gy}px` }} />
             ))}
-            {presentation.visuals.map((visual, index) => (
+            {drawn.map(({ element, visual }) => (
               <VisualFrame
                 canEdit={canEdit}
                 canvasRef={canvasRef}
-                element={rendered[index] ?? <span aria-busy={!failed}>{visual.format_settings.show_title && visual.title}</span>}
+                element={element ?? <span aria-busy={!failed}>{visual.format_settings.show_title && visual.title}</span>}
                 key={visual.id}
                 onMove={onMove}
                 onResize={onResize}
@@ -251,15 +275,15 @@ export const AuthoringCanvas: React.FC<AuthoringCanvasProps> = ({
 
 type ResizeHandleId = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 
-const RESIZE_HANDLES: readonly { id: ResizeHandleId; label: string }[] = [
-  { id: 'nw', label: 'Redimensionar: esquina superior izquierda' },
-  { id: 'n', label: 'Redimensionar: borde superior' },
-  { id: 'ne', label: 'Redimensionar: esquina superior derecha' },
-  { id: 'e', label: 'Redimensionar: borde derecho' },
-  { id: 'se', label: 'Redimensionar: esquina inferior derecha' },
-  { id: 's', label: 'Redimensionar: borde inferior' },
-  { id: 'sw', label: 'Redimensionar: esquina inferior izquierda' },
-  { id: 'w', label: 'Redimensionar: borde izquierdo' },
+const resizeHandles = (): readonly { id: ResizeHandleId; label: string }[] => [
+  { id: 'nw', label: tr('Redimensionar: esquina superior izquierda', 'Resize: top left corner') },
+  { id: 'n', label: tr('Redimensionar: borde superior', 'Resize: top edge') },
+  { id: 'ne', label: tr('Redimensionar: esquina superior derecha', 'Resize: top right corner') },
+  { id: 'e', label: tr('Redimensionar: borde derecho', 'Resize: right edge') },
+  { id: 'se', label: tr('Redimensionar: esquina inferior derecha', 'Resize: bottom right corner') },
+  { id: 's', label: tr('Redimensionar: borde inferior', 'Resize: bottom edge') },
+  { id: 'sw', label: tr('Redimensionar: esquina inferior izquierda', 'Resize: bottom left corner') },
+  { id: 'w', label: tr('Redimensionar: borde izquierdo', 'Resize: left edge') },
 ];
 
 export const MIN_VISUAL_WIDTH = 80;
@@ -289,7 +313,7 @@ const VisualFrame: React.FC<{
   const style = {
     '--dv-accent': visual.format_settings.accent_color,
     '--dv-ink': visual.format_settings.text_color,
-    backgroundColor: visual.format_settings.background_color,
+    backgroundColor: isPlain(visual) ? undefined : visual.format_settings.background_color,
     color: visual.format_settings.text_color,
     height: `${(geometry.height / canvasHeight) * 100}%`,
     left: `${(geometry.x / canvasWidth) * 100}%`,
@@ -358,6 +382,7 @@ const VisualFrame: React.FC<{
     const south = handle.includes('s');
     let latest: VisualLayoutSpec['geometry'] | null = null;
     const apply = (clientX: number, clientY: number, altKey = false) => {
+      if (!latest && event.pointerType === 'touch' && Math.hypot(clientX - start.x, clientY - start.y) < 4) {return;}
       const dx = (clientX - start.x) * scaleX;
       const dy = (clientY - start.y) * scaleY;
       const right = start.geometry.x + start.geometry.width;
@@ -486,7 +511,7 @@ const VisualFrame: React.FC<{
         || next.width !== start.geometry.width || next.height !== start.geometry.height
       );
       if (commitChange && next && changed) {
-        onResize({ ...visual, geometry: next }, `Redimensionar ${visual.title}`);
+        onResize({ ...visual, geometry: next }, tr(`Redimensionar ${visual.title}`, `Resize ${visual.title}`));
       }
     };
     trackGesture(event.pointerId, onMovePointer, finish);
@@ -527,7 +552,7 @@ const VisualFrame: React.FC<{
       const next = latest;
       if (commitChange && moved && next
         && (next.x !== start.geometry.x || next.y !== start.geometry.y)) {
-        onMove({ ...visual, geometry: next }, `Mover ${visual.title}`);
+        onMove({ ...visual, geometry: next }, tr(`Mover ${visual.title}`, `Move ${visual.title}`));
       }
     };
     const onMovePointer = (moveEvent: PointerEvent) => apply(moveEvent.clientX, moveEvent.clientY, moveEvent.altKey);
@@ -544,10 +569,12 @@ const VisualFrame: React.FC<{
 
   return (
     <article
-      aria-label={`Editar ${visual.title}`}
+      aria-label={tr(`Editar ${visual.title}`, `Edit ${visual.title}`)}
+      aria-haspopup="menu"
       aria-pressed={selected}
       className="dv-editable-visual"
       id={`dv-visual-${visual.id}`}
+      data-plain={isPlain(visual) || undefined}
       data-selected={selected || undefined}
       data-show-title={String(visual.format_settings.show_title)}
       data-resizing={draftGeometry ? 'true' : undefined}
@@ -565,6 +592,13 @@ const VisualFrame: React.FC<{
       onPointerDown={beginMove}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget) {return;}
+        if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+          event.preventDefault();
+          const rect = event.currentTarget.getBoundingClientRect();
+          onSelect();
+          onVisualContextMenu(rect.left, rect.top, visual.id);
+          return;
+        }
         if (event.key === 'Enter' || event.key === ' ') {
           if (event.key === ' ') {event.preventDefault();}
           onSelect();
@@ -574,9 +608,9 @@ const VisualFrame: React.FC<{
       style={style}
       tabIndex={0}
     >
-      {!visual.format_settings.show_title && <span aria-hidden="true" className="dv-hidden-title">Título oculto</span>}
+      {!visual.format_settings.show_title && <span aria-hidden="true" className="dv-hidden-title">{tr('Título oculto', 'Hidden title')}</span>}
       <div className="dv-editable-content">{element}</div>
-      {selected && canEdit && RESIZE_HANDLES.map((handle) => (
+      {selected && canEdit && resizeHandles().map((handle) => (
         <button
           aria-label={handle.label}
           className={`dv-resize-handle dv-resize-handle--${handle.id}`}

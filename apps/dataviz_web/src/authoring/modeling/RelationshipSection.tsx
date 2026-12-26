@@ -1,14 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Cardinality, CrossFilterDirection, Operation, Relationship, SemanticModel } from '../types';
 import {
-  CARDINALITY_LABELS,
-  CROSS_FILTER_LABELS,
+  cardinalityLabels,
+  crossFilterLabels,
   removeRelationship,
   upsertRelationshipOperation,
 } from './relationships';
 import { preflightModelOperations } from './expression';
+import { tr } from '../../uiText';
 
-export interface FieldPair {
+interface FieldPair {
   from: string;
   to: string;
 }
@@ -129,15 +130,15 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
   const submit = () => {
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setError('Escribe un nombre de relación.');
+      setError(tr('Escribe un nombre de relación.', 'Enter a relationship name.'));
       return;
     }
     if (!fromEntity || !toEntity) {
-      setError('Selecciona las tablas De y A.');
+      setError(tr('Selecciona las tablas De y A.', 'Select the From and To tables.'));
       return;
     }
     if (pairs.some((p) => !p.from || !p.to)) {
-      setError('Completa el campo De y el campo A de cada par de la relación.');
+      setError(tr('Completa el campo De y el campo A de cada par de la relación.', 'Complete the From field and the To field of each pair.'));
       return;
     }
     const relationship: Relationship = {
@@ -157,7 +158,7 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
       setError(error_ instanceof Error ? error_.message : String(error_));
       return;
     }
-    if (apply(ops, `${editing ? 'Actualizar' : 'Crear'} relación ${relationship.name}`)) {
+    if (apply(ops, tr(`${editing ? 'Actualizar' : 'Crear'} relación ${relationship.name}`, `${editing ? 'Update' : 'Create'} relationship ${relationship.name}`))) {
       resetForm();
     }
   };
@@ -169,12 +170,12 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
 
   return (
     <section className="dv-property-section">
-      <div className="dv-section-heading"><h2>Relaciones</h2><span>{model.relationships.length}</span></div>
+      <div className="dv-section-heading"><h2>{tr('Relaciones', 'Relationships')}</h2><span>{model.relationships.length}</span></div>
       <div className="dv-compact-form">
         <label>
-          Nombre de relación
+          {tr('Nombre de relación', 'Relationship name')}
           <input
-            aria-label="Nombre de relación"
+            aria-label={tr('Nombre de relación', 'Relationship name')}
             disabled={noEntities}
             onChange={(e) => setName(e.target.value)}
             placeholder="ventas_pedidos"
@@ -184,14 +185,14 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
         </label>
         <div className="dv-property-grid">
           <label>
-            Tabla (De)
-            <select aria-label="Tabla (De)" disabled={noEntities} onChange={(e) => changeFromEntity(e.target.value)} value={fromEntity}>
+            {tr('Tabla (De)', 'Table (From)')}
+            <select aria-label={tr('Tabla (De)', 'Table (From)')} disabled={noEntities} onChange={(e) => changeFromEntity(e.target.value)} value={fromEntity}>
               {model.entities.map((e) => <option key={e.name} value={e.name}>{e.name}</option>)}
             </select>
           </label>
           <label>
-            Tabla (A)
-            <select aria-label="Tabla (A)" disabled={noEntities} onChange={(e) => changeToEntity(e.target.value)} value={toEntity}>
+            {tr('Tabla (A)', 'Table (To)')}
+            <select aria-label={tr('Tabla (A)', 'Table (To)')} disabled={noEntities} onChange={(e) => changeToEntity(e.target.value)} value={toEntity}>
               {model.entities.map((e) => <option key={e.name} value={e.name}>{e.name}</option>)}
             </select>
           </label>
@@ -199,9 +200,9 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
         {pairs.map((pair, idx) => (
           <div className="dv-property-grid" key={idx}>
             <label>
-              {`Campo De ${idx + 1}`}
+              {tr(`Campo De ${idx + 1}`, `From field ${idx + 1}`)}
               <select
-                aria-label={`Campo De ${idx + 1}`}
+                aria-label={tr(`Campo De ${idx + 1}`, `From field ${idx + 1}`)}
                 disabled={noEntities}
                 onChange={(e) => setPairs((cur) => cur.map((ex, pos) => (pos === idx ? { ...ex, from: e.target.value } : ex)))}
                 value={pair.from}
@@ -211,9 +212,9 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
               </select>
             </label>
             <label>
-              {`Campo A ${idx + 1}`}
+              {tr(`Campo A ${idx + 1}`, `To field ${idx + 1}`)}
               <select
-                aria-label={`Campo A ${idx + 1}`}
+                aria-label={tr(`Campo A ${idx + 1}`, `To field ${idx + 1}`)}
                 disabled={noEntities}
                 onChange={(e) => setPairs((cur) => cur.map((ex, pos) => (pos === idx ? { ...ex, to: e.target.value } : ex)))}
                 value={pair.to}
@@ -224,55 +225,55 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
             </label>
             {pairs.length > 1 && (
               <button
-                aria-label={`Quitar par ${idx + 1}`}
+                aria-label={tr(`Quitar par ${idx + 1}`, `Remove pair ${idx + 1}`)}
                 onClick={() => setPairs((cur) => cur.filter((_, pos) => pos !== idx))}
                 type="button"
               >
-                {`Quitar par ${idx + 1}`}
+                {tr(`Quitar par ${idx + 1}`, `Remove pair ${idx + 1}`)}
               </button>
             )}
           </div>
         ))}
-        <button disabled={noEntities} onClick={() => setPairs((cur) => [...cur, { from: firstFieldOf(fromEntity), to: firstFieldOf(toEntity) }])} type="button">Agregar par de campos</button>
+        <button disabled={noEntities} onClick={() => setPairs((cur) => [...cur, { from: firstFieldOf(fromEntity), to: firstFieldOf(toEntity) }])} type="button">{tr('Agregar par de campos', 'Add field pair')}</button>
         <label>
-          Cardinalidad
-          <select aria-label="Cardinalidad" onChange={(e) => setCardinality(e.target.value as Cardinality)} value={cardinality}>
-            {(Object.keys(CARDINALITY_LABELS) as Cardinality[]).map((v) => (
-              <option key={v} value={v}>{CARDINALITY_LABELS[v]}</option>
+          {tr('Cardinalidad', 'Cardinality')}
+          <select aria-label={tr('Cardinalidad', 'Cardinality')} onChange={(e) => setCardinality(e.target.value as Cardinality)} value={cardinality}>
+            {(Object.keys(cardinalityLabels()) as Cardinality[]).map((v) => (
+              <option key={v} value={v}>{cardinalityLabels()[v]}</option>
             ))}
           </select>
         </label>
         <label>
-          Dirección de filtro
-          <select aria-label="Dirección de filtro" onChange={(e) => setCrossFilter(e.target.value as CrossFilterDirection)} value={crossFilter}>
-            {(Object.keys(CROSS_FILTER_LABELS) as CrossFilterDirection[]).map((v) => (
-              <option key={v} value={v}>{CROSS_FILTER_LABELS[v]}</option>
+          {tr('Dirección de filtro', 'Filter direction')}
+          <select aria-label={tr('Dirección de filtro', 'Filter direction')} onChange={(e) => setCrossFilter(e.target.value as CrossFilterDirection)} value={crossFilter}>
+            {(Object.keys(crossFilterLabels()) as CrossFilterDirection[]).map((v) => (
+              <option key={v} value={v}>{crossFilterLabels()[v]}</option>
             ))}
           </select>
         </label>
         <label className="dv-check-row">
           <input checked={active} onChange={(e) => setActive(e.target.checked)} type="checkbox" />
-          Relación activa
+          {tr('Relación activa', 'Active relationship')}
         </label>
         {error && <p className="dv-proposal-error" role="alert">{error}</p>}
         <button
           disabled={!onApplyOperations || noEntities || (creating && !name.trim())}
           onClick={submit}
-          title={onApplyOperations ? undefined : 'Requiere la vista de edición con operaciones del modelo'}
+          title={onApplyOperations ? undefined : tr('Requiere la vista de edición con operaciones del modelo', 'Requires the editing view with model operations')}
           type="button"
         >
-          {creating ? 'Crear relación' : 'Guardar relación'}
+          {creating ? tr('Crear relación', 'Create relationship') : tr('Guardar relación', 'Save relationship')}
         </button>
-        {!creating && <button onClick={resetForm} type="button">Cancelar</button>}
+        {!creating && <button onClick={resetForm} type="button">{tr('Cancelar', 'Cancel')}</button>}
       </div>
       <ul className="dv-model-list">
-        {model.relationships.length === 0 && <li className="dv-list-empty">No hay relaciones definidas.</li>}
+        {model.relationships.length === 0 && <li className="dv-list-empty">{tr('No hay relaciones definidas.', 'No relationships defined.')}</li>}
         {model.relationships.map((rel) => {
           const summary = [
             `${rel.from_entity} → ${rel.to_entity}`,
-            rel.cardinality ? CARDINALITY_LABELS[rel.cardinality] : '',
-            rel.cross_filter ? CROSS_FILTER_LABELS[rel.cross_filter] : '',
-            rel.active === false ? 'Inactiva' : '',
+            rel.cardinality ? cardinalityLabels()[rel.cardinality] : '',
+            rel.cross_filter ? crossFilterLabels()[rel.cross_filter] : '',
+            rel.active === false ? tr('Inactiva', 'Inactive') : '',
           ].filter(Boolean).join(' · ');
           return (
             <li key={rel.name}>
@@ -281,14 +282,14 @@ export const RelationshipSection: React.FC<RelationshipSectionProps> = ({
                 <small>{summary}</small>
               </span>
               <div className="dv-proposal-actions">
-                <button aria-label={`Editar relación ${rel.name}`} disabled={!onApplyOperations} onClick={() => startEdit(rel)} type="button">Editar</button>
+                <button aria-label={tr(`Editar relación ${rel.name}`, `Edit relationship ${rel.name}`)} disabled={!onApplyOperations} onClick={() => startEdit(rel)} type="button">{tr('Editar', 'Edit')}</button>
                 <button
-                  aria-label={`Eliminar relación ${rel.name}`}
+                  aria-label={tr(`Eliminar relación ${rel.name}`, `Delete relationship ${rel.name}`)}
                   disabled={!onApplyOperations}
-                  onClick={() => apply([removeRelationship(rel.name)], `Eliminar relación ${rel.name}`)}
+                  onClick={() => apply([removeRelationship(rel.name)], tr(`Eliminar relación ${rel.name}`, `Delete relationship ${rel.name}`))}
                   type="button"
                 >
-                  Eliminar
+                  {tr('Eliminar', 'Delete')}
                 </button>
               </div>
             </li>

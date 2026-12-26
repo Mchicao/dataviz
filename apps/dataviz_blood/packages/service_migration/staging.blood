@@ -1,0 +1,131 @@
+namespace dv.service_migration
+
+priv const ABANDONED_AFTER_NS: i64 = 86400000000000
+priv const ABANDONED_UPLOAD_AFTER_NS: i64 = 7200000000000
+
+priv fn has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) < 32 { return true }
+    }
+    false
+}
+
+pub fn source_key(tenant_id: str, value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let .Some(key) = value.as_str() else { fail invalid_migration_source() }
+    if key.contains("\\") || has_control(key) { fail invalid_migration_source() }
+    let parts = key.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { fail invalid_migration_source() }
+    }
+    if parts[0] != tenant_id { fail invalid_migration_source() }
+    key.clone()
+}
+
+pub fn validate_migration_source(tenant_id: str, project_id: str, value: std.json.Value, actor_id: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let key = source_key(tenant_id, value)?
+    let parts = key.split("/")
+    if project_id.is_empty() || parts.len() < 3 || parts[1] != "uploads" || parts[2] != project_id { fail invalid_migration_source() }
+    if parts.len() == 4 { return key }
+    let actor = actor_id.as_str() ?? ""
+    if parts.len() == 5 && !actor.is_empty() && parts[3] == std.enc.hex_32(std.crypto.sha256(actor)) { return key }
+    fail invalid_migration_source()
+}
+
+pub fn tableau_suffix(source_name: str) -> str fails { dv.service_core.ServiceError } {
+    let extension = suffix(source_name)
+    if !among([".twb", ".twbx"], extension) { fail invalid_migration_input("The source must be a Tableau TWB or TWBX file.") }
+    extension
+}
+
+pub fn powerbi_suffix(source_name: str) -> str fails { dv.service_core.ServiceError } {
+    let extension = suffix(source_name)
+    if !among([".pbit", ".pbix", ".zip"], extension) {
+        fail invalid_migration_input("Power BI imports require PBIX, PBIT, or a ZIP containing one PBIP/PbixProj project.")
+    }
+    extension
+}
+
+pub fn input_text(input: std.json.Value, key: str) -> str { scalar_member(input, key) }
+
+pub fn download_source(key: str, destination: str, max_bytes: u64) needs { ObjectStore } fails { dv.service_core.ServiceError } {
+    let _ = ObjectStore.download_to(key, destination, max_bytes) catch {
+        error => {
+            if error.status == 400 { fail invalid_migration_input("The source exceeds the configured size limit.") }
+            fail error
+        }
+    }
+}
+
+pub fn put_immutable(key: str, data: [u8]) needs { ObjectStore } fails { dv.service_core.ServiceError } {
+    if ObjectStore.put_if_absent(key, data)? { return }
+    if (try ObjectStore.get(key)) is .Ok(existing) && existing.view_of() == data { return }
+    fail artifact_immutable()
+}
+
+pub struct StagedFile {
+    pub path: str
+    pub content: str
+}
+
+priv fn stage_under(prefix: str, files: Vec<StagedFile>) -> Vec<str> needs { ObjectStore } fails { dv.service_core.ServiceError } {
+    let keys: Vec<str> = []
+    for file in files {
+        let key = "$prefix/${file.path}"
+        put_immutable(key, file.content)?
+        keys.push(key)
+    }
+    keys
+}
+
+pub fn stage_artifacts(job: dv.store_platform.Job, files: Vec<StagedFile>) -> Vec<str> needs { ObjectStore, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let prefix = "${job.tenant_id}/projects/${job.project_id}/versions/${job.version_id}/staging/${job.id}"
+    stage_under(prefix, files) catch {
+        error => {
+            if error.code != "ARTIFACT_IMMUTABLE" { fail error }
+            let random = std.sys.Random.bytes(16) catch { _ => fail dv.service_core.ServiceError.internal("secure randomness is unavailable") }
+            stage_under("$prefix/retry-${std.text.to_hex(random)}", files)?
+        }
+    }
+}
+
+pub fn remove_abandoned_directories(root: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return 0 }
+    let now = dv.service_core.Moment.now().at.ns
+    let removed: u64 = 0
+    for entry in entries {
+        if !entry.name.starts_with("dataviz-") { continue }
+        let path = join_path(root, entry.name)
+        let .Ok(found) = try std.sys.Fs.lstat(path) else { continue }
+        if found.kind != std.sys.FileKind.Dir || now - found.modified.ns <= ABANDONED_AFTER_NS { continue }
+        if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { removed += 1 }
+    }
+    removed
+}
+
+pub fn remove_abandoned_uploads(root: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    remove_abandoned_uploads_at(root, dv.service_core.Moment.now().at.ns)
+}
+
+priv fn remove_abandoned_uploads_at(root: str, now_ns: i64) -> u64 needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return 0 }
+    let removed: u64 = 0
+    for entry in entries {
+        if !entry.name.starts_with("upload-") { continue }
+        let path = join_path(root, entry.name)
+        let .Ok(found) = try std.sys.Fs.lstat(path) else { continue }
+        if found.kind != std.sys.FileKind.File || now_ns - found.modified.ns <= ABANDONED_UPLOAD_AFTER_NS { continue }
+        if (try std.sys.Fs.remove(path)) is .Ok(_) { removed += 1 }
+    }
+    removed
+}
+
+pub fn temporary_directory(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let root = std.sys.Env.var("TMPDIR") ?? ""
+    if root.is_empty() { root = "/tmp" }
+    let random = std.sys.Random.bytes(16) catch { _ => fail internal("secure randomness is unavailable") }
+    let path = join_path(root, "$prefix${std.text.to_hex(random)}")
+    std.sys.Fs.create_dir_mode(path, 448) catch { error => fail io_failure(error) }
+    path
+}
+
+priv fn discard_directory(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }

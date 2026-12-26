@@ -1,0 +1,236 @@
+namespace dv.service_insight
+
+priv const VISIBLE_ASSET_SQL: str = "(asset_kind <> 'insight' OR EXISTS (SELECT 1 FROM versions v WHERE v.tenant_id = knowledge_assets.tenant_id AND v.id = knowledge_assets.canonical_version_id AND v.semantic_model -> 'rls_intents' = '[]'::jsonb))"
+priv const VISIBLE_EDGE_SQL: str = "(a.asset_kind <> 'insight' OR EXISTS (SELECT 1 FROM versions v WHERE v.tenant_id = a.tenant_id AND v.id = a.canonical_version_id AND v.semantic_model -> 'rls_intents' = '[]'::jsonb))"
+
+pub struct AssetPage {
+    pub items: Vec<KnowledgeAsset>
+    pub has_more: bool
+}
+
+pub struct AssetQuery {
+    pub version_id: Option<str> = .None
+    pub asset_kind: Option<AssetKind> = .None
+    pub limit: u64
+    pub offset: u64 = 0
+}
+
+@derive(sql.Row)
+priv struct DescribedMetricRow {
+    schema_version: str
+    metric_id: str
+    tenant_id: str
+    asset_id: str
+    canonical_version_id: str
+    ir_version: str
+    node_path: str
+    metric_checksum: str
+    owner: str
+    certification: str
+    certified_by: Option<str>
+    certified_at: Option<Instant>
+    grain: Option<str>
+    default_filter_context: Option<str>
+    created_at: Instant
+    created_by: str
+    display_name: str
+    description: Option<str>
+    natural_key: str
+}
+
+@derive(sql.Row)
+priv struct EdgeRow {
+    edge_id: str
+    from_asset_id: str
+    edge_kind: str
+    evidence_ref: str
+}
+
+@derive(sql.Row)
+priv struct InsightSummaryRow {
+    insight_id: str
+    statement: str
+    grain: str
+    filter_context: str
+    time_range: str
+    certification: str
+    as_of: Instant
+}
+
+@derive(sql.Row)
+priv struct RuleSummaryRow {
+    rule_id: str
+    node_path: str
+    statement: str
+    references_rls: bool
+    owner: str
+}
+
+priv fn described_metric(row: DescribedMetricRow) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = Record.new()
+    out.put("schema_version", text_value(row.schema_version))
+    out.put("metric_id", text_value(row.metric_id))
+    out.put("tenant_id", text_value(row.tenant_id))
+    out.put("asset_id", text_value(row.asset_id))
+    out.put("canonical_version_id", text_value(row.canonical_version_id))
+    out.put("ir_version", text_value(row.ir_version))
+    out.put("node_path", text_value(row.node_path))
+    out.put("metric_checksum", text_value(row.metric_checksum))
+    out.put("owner", text_value(row.owner))
+    out.put("certification", text_value(row.certification))
+    out.put("certified_by", optional_value(row.certified_by))
+    out.put("certified_at", optional_iso(row.certified_at))
+    out.put("grain", optional_value(row.grain))
+    out.put("default_filter_context", if row.default_filter_context is .Some(text) { read_internal(text, "default_filter_context")? } else { .Null })
+    out.put("created_at", iso_value(row.created_at))
+    out.put("created_by", text_value(row.created_by))
+    out.put("display_name", text_value(row.display_name))
+    out.put("description", optional_value(row.description))
+    out.put("natural_key", text_value(row.natural_key))
+    out.finish()
+}
+
+priv fn edge_value(row: EdgeRow) -> std.json.Value {
+    let out = Record.new()
+    out.put("edge_id", text_value(row.edge_id))
+    out.put("from_asset_id", text_value(row.from_asset_id))
+    out.put("edge_kind", text_value(row.edge_kind))
+    out.put("evidence_ref", text_value(row.evidence_ref))
+    out.finish()
+}
+
+priv fn insight_summary(row: InsightSummaryRow) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = Record.new()
+    out.put("insight_id", text_value(row.insight_id))
+    out.put("statement", text_value(row.statement))
+    out.put("grain", text_value(row.grain))
+    out.put("filter_context", read_internal(row.filter_context, "filter_context")?)
+    out.put("time_range", read_internal(row.time_range, "time_range")?)
+    out.put("certification", text_value(row.certification))
+    out.put("as_of", iso_value(row.as_of))
+    out.finish()
+}
+
+priv fn rule_summary(row: RuleSummaryRow) -> std.json.Value {
+    let out = Record.new()
+    out.put("rule_id", text_value(row.rule_id))
+    out.put("node_path", text_value(row.node_path))
+    out.put("statement", text_value(row.statement))
+    out.put("references_rls", flag_value(row.references_rls))
+    out.put("owner", text_value(row.owner))
+    out.finish()
+}
+
+pub struct MetricScope {
+    pub project_id: Option<str> = .None
+    pub version_id: Option<str> = .None
+    pub lineage_limit: u64 = 101
+}
+
+priv fn describe_metric_in(tx: dv.store.Tenant, tenant_id: str, metric_id: str, scope: MetricScope) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let metric = tx.first<DescribedMetricRow>(
+        "SELECT m.*, a.display_name, a.description, a.natural_key FROM knowledge_metric_registry m JOIN knowledge_assets a ON a.tenant_id=m.tenant_id AND a.asset_id=m.asset_id WHERE m.tenant_id=$$1::text AND m.metric_id=$$2::text",
+        [sql.text(tenant_id), sql.text(metric_id)],
+    )? ?? fail bad_request("metric not found in tenant")
+    let verified = version_snapshot(tx, tenant_id, metric.canonical_version_id)?
+    if scope.project_id is .Some(project_id) && verified.project_id != project_id { fail bad_request("metric not found in project") }
+    if scope.version_id is .Some(version_id) && metric.canonical_version_id != version_id { fail bad_request("metric not found in version") }
+    let edges = tx.all<EdgeRow>(
+        "SELECT e.edge_id, e.from_asset_id, e.edge_kind, e.evidence_ref FROM knowledge_lineage_edges e JOIN knowledge_assets a ON a.tenant_id=e.tenant_id AND a.asset_id=e.from_asset_id LEFT JOIN versions v ON v.tenant_id=a.tenant_id AND v.id=a.canonical_version_id WHERE e.tenant_id=$$1::text AND e.to_asset_id=$$2::text AND $VISIBLE_EDGE_SQL AND ($$3::text IS NULL OR v.project_id=$$3::text) AND ($$4::text IS NULL OR v.id=$$4::text) ORDER BY e.observed_at, e.edge_id LIMIT $$5::bigint",
+        [
+            sql.text(tenant_id), sql.text(metric.asset_id), dv.store_platform.optional_text(scope.project_id), dv.store_platform.optional_text(scope.version_id),
+            sql.int(scope.lineage_limit.cast_signed()),
+        ],
+    )?
+    let insights: Vec<std.json.Value> = []
+    if !has_row_security(verified.semantic) {
+        let rows = tx.all<InsightSummaryRow>(
+            "SELECT insight_id, statement, grain, filter_context, time_range, certification, as_of FROM knowledge_insights WHERE tenant_id=$$1::text AND metric_ref=$$2::text ORDER BY as_of DESC",
+            [sql.text(tenant_id), sql.text(metric_id)],
+        )?
+        for row in rows { insights.push(insight_summary(row)?) }
+    }
+    let rules = tx.all<RuleSummaryRow>(
+        "SELECT rule_id, node_path, statement, references_rls, owner FROM knowledge_business_rules WHERE tenant_id=$$1::text AND canonical_version_id=$$2::text ORDER BY node_path",
+        [sql.text(tenant_id), sql.text(metric.canonical_version_id)],
+    )?
+    let out = Record.new()
+    out.put("metric", described_metric(metric)?)
+    out.put("used_by", list_value([edge_value(row) for row in edges]))
+    out.put("business_rules", list_value([rule_summary(row) for row in rules]))
+    out.put("insights", list_value(insights))
+    out.finish()
+}
+
+pub fn describe_metric(tenant_id: str, metric_id: str, scope: MetricScope) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if scope.lineage_limit < 1 || scope.lineage_limit > 101 { fail bad_request("Invalid lineage limit") }
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> std.json.Value { describe_metric_in(tx, tenant_id, metric_id, scope)? })?
+}
+
+priv fn kind_param(kind: Option<AssetKind>) -> sql.Val { if kind is .Some(found) { sql.text(found.text()) } else { sql.null() } }
+
+priv fn bounded_offset(offset: u64) -> i64 fails { dv.service_core.ServiceError } {
+    if offset > 9223372036854775807 { fail internal("asset list offset overflow") }
+    offset.cast_signed()
+}
+
+pub fn list_stored_assets(tenant_id: str, project_id: Option<str>, query: AssetQuery) -> AssetPage needs { sql.Db } fails { dv.service_core.ServiceError } {
+    if query.limit < 1 || query.limit > 100 { fail bad_request("asset list limit must be between 1 and 100") }
+    let offset = bounded_offset(query.offset)?
+    let version = dv.store_platform.optional_text(query.version_id)
+    let kind = kind_param(query.asset_kind)
+    let wanted = sql.int((query.limit + 1).cast_signed())
+    let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<AssetRow> {
+        if project_id is .Some(project) {
+            tx.all<AssetRow>(
+                "SELECT knowledge_assets.* FROM knowledge_assets JOIN versions project_version ON project_version.tenant_id=knowledge_assets.tenant_id AND project_version.id=knowledge_assets.canonical_version_id WHERE knowledge_assets.tenant_id=$$1::text AND knowledge_assets.state<>'deleted' AND project_version.project_id=$$2::text AND ($$3::text IS NULL OR knowledge_assets.canonical_version_id=$$3::text) AND $VISIBLE_ASSET_SQL AND ($$4::text IS NULL OR knowledge_assets.asset_kind=$$4::text) ORDER BY knowledge_assets.asset_id LIMIT $$5::bigint OFFSET $$6::bigint",
+                [sql.text(tenant_id), sql.text(project), version.clone(), kind.clone(), wanted.clone(), sql.int(offset)],
+            )?
+        } else {
+            tx.all<AssetRow>(
+                "SELECT knowledge_assets.* FROM knowledge_assets WHERE knowledge_assets.tenant_id=$$1::text AND knowledge_assets.state<>'deleted' AND ($$2::text IS NULL OR knowledge_assets.canonical_version_id=$$2::text) AND $VISIBLE_ASSET_SQL AND ($$3::text IS NULL OR knowledge_assets.asset_kind=$$3::text) ORDER BY knowledge_assets.asset_id LIMIT $$4::bigint OFFSET $$5::bigint",
+                [sql.text(tenant_id), version.clone(), kind.clone(), wanted.clone(), sql.int(offset)],
+            )?
+        }
+    })?
+    let items: Vec<KnowledgeAsset> = []
+    for row in rows {
+        if items.len() < query.limit { items.push(asset_of(row)?) }
+    }
+    AssetPage { items, has_more: rows.len() > query.limit }
+}
+
+pub fn get_stored_asset(tenant_id: str, asset_id: str) -> Option<KnowledgeAsset> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<AssetRow> {
+        tx.first<AssetRow>("SELECT * FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_id=$$2::text AND $VISIBLE_ASSET_SQL", [sql.text(tenant_id), sql.text(asset_id)])?
+    })?
+    let .Some(row) = found else { return .None }
+    .Some(asset_of(row)?)
+}
+
+pub fn stored_asset_version(tenant_id: str, asset_id: str) -> Option<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<VersionIdRow> {
+        tx.first<VersionIdRow>("SELECT canonical_version_id FROM knowledge_assets WHERE tenant_id=$$1::text AND asset_id=$$2::text", [sql.text(tenant_id), sql.text(asset_id)])?
+    })?
+    let .Some(row) = found else { return .None }
+    row.canonical_version_id.clone()
+}
+
+priv fn optional_ir(text: Option<str>, what: str) -> Option<std.json.Value> fails { dv.service_core.ServiceError } {
+    let .Some(found) = text else { return .None }
+    .Some(read_internal(found, what)?)
+}
+
+pub fn get_stored_version(tenant_id: str, version_id: str) -> VersionRecord needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let row = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<SnapshotRow> {
+        tx.first<SnapshotRow>(
+            "SELECT id, project_id, version_number, checksum, semantic_model, presentation_ir, interaction_ir FROM versions WHERE tenant_id=$$1::text AND id=$$2::text",
+            [sql.text(tenant_id), sql.text(version_id)],
+        )?
+    })? ?? fail dv.service_core.ServiceError.not_found("version", version_id)
+    VersionRecord {
+        id: row.id.clone(), project_id: row.project_id.clone(), version_number: row.version_number, checksum: row.checksum.clone(),
+        semantic_model: optional_ir(row.semantic_model, "semantic_model")?, presentation_ir: optional_ir(row.presentation_ir, "presentation_ir")?,
+        interaction_ir: optional_ir(row.interaction_ir, "interaction_ir")?,
+    }
+}

@@ -19,7 +19,7 @@ export type AuthErrorCode =
   | 'network'
   | 'unavailable';
 
-export interface ProviderIdentity {
+interface ProviderIdentity {
   readonly subject: string;
   readonly issuer: string;
   readonly displayName: string | null;
@@ -43,7 +43,7 @@ export type AuthSessionEvent =
 
 export type AuthCallbackResult =
   | { readonly ok: true; readonly returnPath: string }
-  | { readonly ok: false; readonly code: AuthErrorCode };
+  | { readonly ok: false; readonly code: AuthErrorCode; readonly returnPath?: string };
 
 export interface AuthController {
   readonly config: AuthConfig;
@@ -51,6 +51,7 @@ export interface AuthController {
   readonly subscribe: (listener: () => void) => () => void;
   readonly onSessionChange: (listener: (event: AuthSessionEvent) => void) => () => void;
   readonly signIn: (returnPath?: string) => Promise<void>;
+  readonly restoreSession: (returnPath?: string) => Promise<void>;
   readonly completeSignIn: (callbackUrl: string) => Promise<AuthCallbackResult>;
   readonly signOut: () => Promise<void>;
   readonly getAccessToken: () => Promise<string | null | undefined>;
@@ -71,6 +72,7 @@ export interface AuthControllerOptions {
 const bestEffort = (): null => null;
 
 const EXPIRY_SKEW_SECONDS = 30;
+const RESTORE_KEY = 'dataviz.auth.restore';
 const FILTERED_PROTOCOL_CLAIMS = ['nbf', 'jti', 'auth_time', 'nonce', 'acr', 'amr', 'at_hash'];
 
 class AuthFlowError extends Error {
@@ -166,6 +168,16 @@ export function createAuthController(config: AuthConfig, options: AuthController
   };
 
   const oidc = config.kind === 'oidc' ? config : undefined;
+  const stateStorage = (): Storage => options.stateStorage ?? globalThis.sessionStorage;
+  const markRestorable = (restorable: boolean) => {
+    try {
+      if (restorable) {stateStorage().setItem(RESTORE_KEY, '1');}
+      else {stateStorage().removeItem(RESTORE_KEY);}
+    } catch {}
+  };
+  const isRestorable = (): boolean => {
+    try { return stateStorage().getItem(RESTORE_KEY) === '1'; } catch { return false; }
+  };
 
   const onPageShow = (event: PageTransitionEvent) => {
     if (event.persisted && snapshot.status === 'working' && snapshot.action === 'redirecting') {
@@ -181,7 +193,6 @@ export function createAuthController(config: AuthConfig, options: AuthController
     if (!oidc) {return Promise.reject(new AuthFlowError('unavailable'));}
     managerPromise ??= (async () => {
       const sdk = await (options.loadSdk ?? (() => import('oidc-client-ts')))();
-      const stateStorage = options.stateStorage ?? globalThis.sessionStorage;
       const created = new sdk.UserManager({
         authority: oidc.authority,
         client_id: oidc.clientId,
@@ -192,7 +203,7 @@ export function createAuthController(config: AuthConfig, options: AuthController
         scope: oidc.scopes.join(' '),
         resource: oidc.resource,
         ...(oidc.prompt ? { prompt: oidc.prompt } : {}),
-        stateStore: new sdk.WebStorageStateStore({ store: stateStorage, prefix: 'dataviz.oidc.' }),
+        stateStore: new sdk.WebStorageStateStore({ store: stateStorage(), prefix: 'dataviz.oidc.' }),
         userStore: new sdk.WebStorageStateStore({ store: new sdk.InMemoryWebStorage() }),
         staleStateAgeInSeconds: 600,
         requestTimeoutInSeconds: 10,
@@ -237,6 +248,7 @@ export function createAuthController(config: AuthConfig, options: AuthController
   const endSession = (reason: 'user' | 'expired' | 'rejected'): Promise<void> => {
     if (ending) {return ending;}
     if (snapshot.status !== 'authenticated') {return Promise.resolve();}
+    if (reason !== 'expired') {markRestorable(false);}
     const epoch = snapshot.epoch + 1;
     const pending = [refreshing, ...pendingCallbacks.values()];
     ending = cleanSession(reason, pending).finally(() => {
@@ -321,10 +333,17 @@ export function createAuthController(config: AuthConfig, options: AuthController
       }
       setSnapshot({ status: 'authenticated', epoch, identity });
       emit({ type: 'signed-in', epoch });
+      markRestorable(true);
       const state = user.state as { returnPath?: unknown } | undefined;
       return { ok: true, returnPath: sanitizeReturnPath(state?.returnPath, returnPolicy as NonNullable<typeof returnPolicy>) };
     } catch (error) {
       if (!owned()) {return { ok: false, code: 'cancelled' };}
+      const restoring = error instanceof Error && error.name === 'ErrorResponse'
+        ? (error as Error & { state?: { restoring?: unknown; returnPath?: unknown } }).state : undefined;
+      if (restoring?.restoring === true && !previous) {
+        setSnapshot({ status: 'signed-out', epoch: snapshot.epoch, reason: 'expired' });
+        return { ok: false, code: 'cancelled', returnPath: sanitizeReturnPath(restoring.returnPath, returnPolicy as NonNullable<typeof returnPolicy>) };
+      }
       const code = mapError(error, 'provider_error');
       if (exchanged) {
         if (previous) {
@@ -360,7 +379,7 @@ export function createAuthController(config: AuthConfig, options: AuthController
     return run;
   };
 
-  const signIn = async (returnPath?: string) => {
+  const redirect = async (returnPath: string | undefined, restoring: boolean) => {
     if (!oidc || !returnPolicy || ending || disposed || snapshot.status === 'working' || snapshot.status === 'authenticated') {return;}
     const target = sanitizeReturnPath(returnPath, returnPolicy);
     setSnapshot({ status: 'working', epoch: snapshot.epoch, action: 'redirecting' });
@@ -369,13 +388,24 @@ export function createAuthController(config: AuthConfig, options: AuthController
       await validateMetadata(current, oidc);
       await current.signinRedirect({
         nonce: randomNonce(),
-        state: { returnPath: target },
+        state: { returnPath: target, ...(restoring ? { restoring } : {}) },
+        ...(restoring ? { prompt: 'none' } : {}),
         extraTokenParams: { resource: oidc.resource },
         redirectMethod: 'assign',
       });
     } catch (error) {
-      setSnapshot({ status: 'error', epoch: snapshot.epoch, code: mapError(error, 'unavailable') });
+      setSnapshot(restoring
+        ? { status: 'signed-out', epoch: snapshot.epoch, reason: 'expired' }
+        : { status: 'error', epoch: snapshot.epoch, code: mapError(error, 'unavailable') });
     }
+  };
+
+  const signIn = (returnPath?: string) => redirect(returnPath, false);
+
+  const restoreSession = async (returnPath?: string) => {
+    if (snapshot.status !== 'signed-out' || snapshot.reason !== 'initial' || oidc?.prompt === 'login' || !isRestorable()) {return;}
+    markRestorable(false);
+    await redirect(returnPath, true);
   };
 
   const signOut = () => endSession('user');
@@ -401,6 +431,7 @@ export function createAuthController(config: AuthConfig, options: AuthController
     subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     onSessionChange: (listener) => { sessionListeners.add(listener); return () => { sessionListeners.delete(listener); }; },
     signIn,
+    restoreSession,
     completeSignIn,
     signOut,
     getAccessToken,

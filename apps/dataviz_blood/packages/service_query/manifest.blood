@@ -1,0 +1,274 @@
+namespace dv.service_query
+
+@derive(Eq)
+pub struct DatasetFileReference {
+    pub reference: str
+    pub sha256: str
+    pub bytes: u64
+    pub rows: u64
+}
+
+@derive(Eq)
+pub struct DatasetManifest {
+    pub tenant_id: str
+    pub datasource: str
+    pub schema: Vec<PhysicalField>
+    pub logical_content_sha256: str
+    pub files: Vec<DatasetFileReference>
+    pub total_rows: u64
+    pub provenance_references: Vec<str>
+    pub format_version: u64 = 1
+    pub encoding_version: u64 = 1
+    pub canonicalization_version: u64 = 1
+    pub format: str = "parquet"
+    pub codec: str = "zstd"
+}
+
+pub struct PreparedSnapshot {
+    pub manifest: DatasetManifest
+    pub manifest_sha256: str
+    pub manifest_key: str
+    pub dataset_name: str
+}
+
+priv fn sha256_hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn push_canonical(value: std.json.Value, mut out: std.text.Builder) fails { dv.service_core.ServiceError } {
+    match value {
+        .Object { keys, .. } => {
+            out.push_str("{")
+            let names: Vec<str> = []
+            for key in keys.view_of() { names.push(key.clone()) }
+            names.sort()
+            for i in 0..names.len() {
+                if i > 0 { out.push_str(",") }
+                out.push_str(std.json.encode(names[i]))
+                out.push_str(":")
+                let .Some(member) = value.get_view(names[i]) else { fail invalid() }
+                push_canonical(member, mut out)?
+            }
+            out.push_str("}")
+        }
+        .List { items } => {
+            out.push_str("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(",") }
+                push_canonical(items.get(i), mut out)?
+            }
+            out.push_str("]")
+        }
+        .Number { value: n } => {
+            if dv.pycompat.is_float_text(n.text) {
+                let f = std.num.parse_f64(n.text) catch { _ => fail invalid() }
+                if !f.is_finite() { fail invalid() }
+                out.push_str(dv.pycompat.float_repr(f))
+            } else {
+                out.push_str(n.text)
+            }
+        }
+        _ => out.push_str(value.encode()),
+    }
+}
+
+pub fn canonical_json(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let out = std.text.Builder.new()
+    push_canonical(value, mut out)?
+    out.finish()
+}
+
+pub fn snapshot_prefix(tenant: str) -> str fails { dv.service_core.ServiceError } {
+    let valid = tenant.len() >= 1 && tenant.len() <= 128
+    for i in 0..tenant.len() {
+        let c = tenant.byte(i)
+        valid = valid && (std.text.is_ascii_alnum(c) || c == '_' || c == '-')
+    }
+    if !valid { fail dv.service_core.ServiceError.bad_request("Invalid dataset tenant") }
+    "tenants/$tenant/datasets"
+}
+
+priv fn is_hash(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..64 {
+        let c = text.byte(i)
+        if !std.text.is_ascii_hexdigit(c) || std.text.is_ascii_upper(c) { return false }
+    }
+    true
+}
+
+priv fn optional_member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = value.get_view(key)?
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+priv fn small_at(value: std.json.Value, key: str) -> Option<u8> fails { Malformed } {
+    let .Some(found) = optional_member(value, key) else { return .None }
+    let .Some(n) = whole_number(found) else { fail malformed("$key must be a small number") }
+    if n > 255 { fail malformed("$key must be a small number") }
+    .Some(n.to_u8())
+}
+
+priv fn physical_field_from(value: std.json.Value) -> PhysicalField fails { Malformed } {
+    only_keys(value, ["name", "physical_type", "nullable", "precision", "scale", "time_unit", "timezone"])?
+    let .Some(kind) = PhysicalType.parse(text_at(value, "physical_type", .None)?) else { fail malformed("unknown physical type") }
+    if value.get_view("nullable").is_none() { fail malformed("missing field nullable") }
+    let unit: Option<TimestampUnit> = .None
+    if optional_member(value, "time_unit").is_some() {
+        unit = match text_at(value, "time_unit", .None)? {
+            "us" => .Some(.Us),
+            "ns" => .Some(.Ns),
+            _ => fail malformed("unknown time unit"),
+        }
+    }
+    let timezone: Option<str> = .None
+    if optional_member(value, "timezone").is_some() { timezone = .Some(text_at(value, "timezone", .None)?) }
+    PhysicalField {
+        name: text_at(value, "name", .None)?, nullable: flag_at(value, "nullable", true)?, physical_type: kind,
+        precision: small_at(value, "precision")?, scale: small_at(value, "scale")?, time_unit: unit, timezone,
+    }
+}
+
+priv fn needed_count(value: std.json.Value, key: str) -> u64 fails { Malformed } {
+    let .Some(n) = count_at(value, key)? else { fail malformed("missing field $key") }
+    n
+}
+
+priv fn version_at(value: std.json.Value, key: str) -> u64 fails { Malformed } {
+    if value.get_view(key).is_none() { return 1 }
+    let .Some(n) = small_at(value, key)? else { fail malformed("$key must be a small number") }
+    n.to_u64()
+}
+
+priv fn manifest_fields(value: std.json.Value) -> DatasetManifest fails { Malformed } {
+    only_keys(value, [
+        "tenant_id", "datasource", "schema", "logical_content_sha256", "files", "total_rows", "provenance_references",
+        "format_version", "encoding_version", "canonicalization_version", "format", "codec",
+    ])?
+    let schema: Vec<PhysicalField> = []
+    for i in 0..size_at(value, "schema", true)? { schema.push(physical_field_from(entry_at(value, "schema", i)?)?) }
+    let files: Vec<DatasetFileReference> = []
+    for i in 0..size_at(value, "files", true)? {
+        let entry = entry_at(value, "files", i)?
+        only_keys(entry, ["reference", "sha256", "bytes", "rows"])?
+        files.push(DatasetFileReference {
+            reference: text_at(entry, "reference", .None)?, sha256: text_at(entry, "sha256", .None)?,
+            bytes: needed_count(entry, "bytes")?, rows: needed_count(entry, "rows")?,
+        })
+    }
+    DatasetManifest {
+        tenant_id: text_at(value, "tenant_id", .None)?, datasource: text_at(value, "datasource", .None)?, schema,
+        logical_content_sha256: text_at(value, "logical_content_sha256", .None)?, files,
+        total_rows: needed_count(value, "total_rows")?,
+        provenance_references: texts_at(value, "provenance_references", true)?,
+        format_version: version_at(value, "format_version")?, encoding_version: version_at(value, "encoding_version")?,
+        canonicalization_version: version_at(value, "canonicalization_version")?,
+        format: text_at(value, "format", .Some("parquet"))?, codec: text_at(value, "codec", .Some("zstd"))?,
+    }
+}
+
+pub fn DatasetManifest.from_value(value: std.json.Value) -> DatasetManifest fails { dv.service_core.ServiceError } {
+    let manifest = manifest_fields(value) catch { Malformed { .. } => fail invalid() }
+    let _ = manifest.validate()?
+    manifest
+}
+
+priv fn small_value(n: Option<u8>) -> std.json.Value {
+    match n {
+        .Some(x) => std.json.Value.from_u64(x.to_u64()),
+        .None => .Null,
+    }
+}
+
+pub fn PhysicalField.to_value(f: PhysicalField) -> std.json.Value {
+    let out = json_object()
+    out.push("name", string_value(f.name))
+    out.push("nullable", .Bool(f.nullable))
+    out.push("physical_type", string_value(f.physical_type.text()))
+    out.push("precision", small_value(f.precision))
+    out.push("scale", small_value(f.scale))
+    out.push("time_unit", match f.time_unit {
+        .Some(unit) => string_value(unit.text()),
+        .None => std.json.Value.Null,
+    })
+    out.push("timezone", match f.timezone {
+        .Some(zone) => string_value(zone),
+        .None => std.json.Value.Null,
+    })
+    out.finish()
+}
+
+pub fn DatasetManifest.to_value(m: DatasetManifest) -> std.json.Value {
+    let files: Vec<std.json.Value> = []
+    for f in m.files {
+        let file = json_object()
+        file.push("reference", string_value(f.reference))
+        file.push("sha256", string_value(f.sha256))
+        file.push("bytes", std.json.Value.from_u64(f.bytes))
+        file.push("rows", std.json.Value.from_u64(f.rows))
+        files.push(file.finish())
+    }
+    let out = json_object()
+    out.push("tenant_id", string_value(m.tenant_id))
+    out.push("datasource", string_value(m.datasource))
+    out.push("schema", list_value([PhysicalField.to_value(f) for f in m.schema]))
+    out.push("logical_content_sha256", string_value(m.logical_content_sha256))
+    out.push("files", list_value(files))
+    out.push("total_rows", std.json.Value.from_u64(m.total_rows))
+    out.push("provenance_references", strings_value(m.provenance_references))
+    out.push("format_version", std.json.Value.from_u64(m.format_version))
+    out.push("encoding_version", std.json.Value.from_u64(m.encoding_version))
+    out.push("canonicalization_version", std.json.Value.from_u64(m.canonicalization_version))
+    out.push("format", string_value(m.format))
+    out.push("codec", string_value(m.codec))
+    out.finish()
+}
+
+priv fn validate_schema(fields: [PhysicalField]) fails { dv.service_core.ServiceError } {
+    if fields.is_empty() { fail invalid() }
+    let seen = std.BTreeSet.new<str>()
+    for f in fields {
+        if f.name.is_empty() || !seen.insert(f.name.clone()) || f.name.contains("\0") { fail invalid() }
+        if f.physical_type is .Decimal {
+            if !(f.precision is .Some(p) && f.scale is .Some(s) && p >= 1 && p <= 38 && s <= p) { fail invalid() }
+        } else if f.precision.is_some() || f.scale.is_some() { fail invalid() }
+        if f.physical_type is .Timestamp {
+            if f.time_unit.is_none() || (f.timezone is .Some(zone) && zone != "UTC") { fail invalid() }
+        } else if f.time_unit.is_some() || f.timezone.is_some() { fail invalid() }
+    }
+}
+
+pub fn DatasetManifest.validate(m: DatasetManifest) -> u64 fails { dv.service_core.ServiceError } {
+    let prefix = snapshot_prefix(m.tenant_id)?
+    if m.datasource.is_empty() || m.files.is_empty() || !is_hash(m.logical_content_sha256) || m.format_version != 1
+        || m.encoding_version != 1 || m.canonicalization_version != 1 || m.format != "parquet"
+        || !(m.codec is "zstd" | "snappy" | "uncompressed") {
+        fail invalid()
+    }
+    for reference in m.provenance_references {
+        if reference.is_empty() { fail invalid() }
+    }
+    validate_schema(m.schema)?
+    let size: u64 = 0
+    let rows: u64 = 0
+    for f in m.files {
+        if !is_hash(f.sha256) || f.bytes == 0 || f.reference != "$prefix/blobs/sha256/${f.sha256[..2]}/${f.sha256}.parquet" {
+            fail material("Invalid snapshot object reference")
+        }
+        size = size.checked_add(f.bytes) catch { std.Overflow { .. } => fail invalid() }
+        rows = rows.checked_add(f.rows) catch { std.Overflow { .. } => fail invalid() }
+    }
+    if rows != m.total_rows { fail material("Dataset manifest row count mismatch") }
+    size
+}
+
+pub fn DatasetManifest.sha256(m: DatasetManifest) -> str fails { dv.service_core.ServiceError } {
+    let _ = m.validate()?
+    sha256_hex(canonical_json(m.to_value())?)
+}
+
+pub fn DatasetManifest.verify(m: DatasetManifest, tenant: str, expected: str, max: u64) -> u64 fails { dv.service_core.ServiceError } {
+    if m.tenant_id != tenant { fail material("Snapshot tenant mismatch") }
+    let bytes = m.validate()?
+    if sha256_hex(canonical_json(m.to_value())?) != expected { fail material("Snapshot manifest digest mismatch") }
+    if bytes > max { fail too_large("Snapshot exceeds byte budget") }
+    bytes
+}

@@ -1,0 +1,204 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+priv enum CodePage {
+    Utf16
+    Latin
+    Utf8
+}
+
+priv const LATIN_HIGH: [u16; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+
+priv fn code_page(code: u16) -> CodePage fails { SheetFault } {
+    match code {
+        1200 => .Utf16
+        1252 => .Latin
+        65001 => .Utf8
+        _ => fail cfb_fault("Codepage ${hex_number(code.to_u64(), true)} not found")
+    }
+}
+
+priv struct Decoded {
+    letters: u64
+    bytes: u64
+}
+
+priv fn push_encoded(mut out: str, data: [u8], page: CodePage) {
+    match page {
+        .Latin => for i in 0..data.len {
+            let c = data[i]
+            out.push_scalar(if c >= 0x80 && c < 0xa0 { LATIN_HIGH[(c - 0x80).to_u64()].to_u32() } else { c.to_u32() })
+        }
+        .Utf8 => out.push(std.text.from_utf8_lossy(data))
+        .Utf16 => {
+            let units: Vec<u16> = []
+            for i in 0..data.len / 2 { units.push(u16_at(data, i * 2)) }
+            push_units(mut out, units)
+            if data.len % 2 == 1 { out.push_scalar(0xfffd) }
+        }
+    }
+}
+
+priv fn decode_letters(mut out: str, data: [u8], letters: u64, page: CodePage, high: Option<bool>) -> Decoded {
+    let wide = if high.is_none() && page is .Utf16 { Option<bool>.Some(false) } else { high }
+    match wide {
+        .None => {
+            let size = std.num.min(data.len, letters)
+            push_encoded(mut out, data[0..size], page)
+            Decoded { letters: size, bytes: size }
+        }
+        .Some(true) => {
+            let size = std.num.min(data.len / 2, letters)
+            push_encoded(mut out, data[0..size * 2], page)
+            Decoded { letters: size, bytes: size * 2 }
+        }
+        .Some(false) => {
+            let size = std.num.min(data.len, letters)
+            for i in 0..size {
+                if page is .Utf16 {
+                    out.push_scalar(data[i].to_u32())
+                } else {
+                    push_encoded(mut out, data[i..i + 1], page)
+                    out.push_scalar(0)
+                }
+            }
+            Decoded { letters: size, bytes: size }
+        }
+    }
+}
+
+priv fn short_fault(typ: str, expected: u64, found: u64) -> SheetFault {
+    sheet_fault("Invalid $typ length, expected at least $expected, found $found")
+}
+
+priv fn stream_end(name: str) -> SheetFault { sheet_fault("End of stream '$name'") }
+
+priv struct Span {
+    from: u64
+    to: u64
+}
+
+pub struct BiffRecord {
+    pub kind: u16
+    pub from: u64
+    pub to: u64
+    pub rest: Vec<Span>
+}
+
+pub struct BiffStream {
+    pub at: u64
+}
+
+pub fn BiffStream.next(mut reader: BiffStream, stream: [u8]) -> Option<BiffRecord> fails { SheetFault } {
+    let left = stream.len - reader.at
+    if left == 0 { return .None }
+    if left < 4 { fail stream_end("record type and length") }
+    let kind = u16_at(stream, reader.at)
+    let size = u16_at(stream, reader.at + 2).to_u64()
+    if left < size + 4 { fail stream_end("record length") }
+    let from = reader.at + 4
+    reader.at = from + size
+    let rest: Vec<Span> = []
+    while stream.len - reader.at > 4 && u16_at(stream, reader.at) == 0x3c {
+        let more = u16_at(stream, reader.at + 2).to_u64()
+        if stream.len - reader.at < more + 4 { fail stream_end("continue record length") }
+        rest.push(Span { from: reader.at + 4, to: reader.at + 4 + more })
+        reader.at += more + 4
+    }
+    .Some(BiffRecord { kind, from, to: from + size, rest })
+}
+
+pub struct SharedText {
+    pub spans: Vec<Span>
+    pub index: u64
+    pub at: u64
+}
+
+pub fn SharedText.left(text: SharedText) -> u64 { text.spans[text.index].to - text.at }
+
+pub fn SharedText.advance(mut text: SharedText) -> bool {
+    if text.index + 1 >= text.spans.len() { return false }
+    text.index += 1
+    text.at = text.spans[text.index].from
+    true
+}
+
+pub fn SharedText.skip(mut text: SharedText, size: u64) fails { SheetFault } {
+    let wanted = size
+    while wanted > 0 {
+        if text.left() == 0 && !text.advance() { fail sheet_fault("Continued record too short while reading extended string") }
+        let step = std.num.min(wanted, text.left())
+        text.at += step
+        wanted -= step
+    }
+}
+
+pub fn SharedText.entry(mut text: SharedText, stream: [u8], page: CodePage) -> str fails { SheetFault } {
+    if text.left() == 0 { return "" }
+    if text.left() < 3 { fail short_fault("rich extended string", 3, text.left()) }
+    let letters = u16_at(stream, text.at).to_u64()
+    let flags = stream[text.at + 2]
+    text.at += 3
+    let high = flags & 1 != 0
+    let runs: u64 = 0
+    let extra: u64 = 0
+    if flags & 8 != 0 {
+        if text.left() < 2 { fail short_fault("rich extended string", 2, text.left()) }
+        runs = u16_at(stream, text.at).to_u64()
+        text.at += 2
+    }
+    if flags & 4 != 0 {
+        if text.left() < 4 { fail short_fault("rich extended string", 4, text.left()) }
+        extra = u32_at(stream, text.at).to_u64()
+        text.at += 4
+    }
+    let out = ""
+    while letters > 0 {
+        let read = decode_letters(mut out, stream[text.at..text.at + text.left()], letters, page, .Some(high))
+        text.at += read.bytes
+        letters -= read.letters
+        if letters > 0 {
+            if !text.advance() || text.left() == 0 { fail stream_end("dbcs") }
+            high = stream[text.at] & 1 != 0
+            text.at += 1
+        }
+    }
+    text.skip(runs * 4)?
+    text.skip(extra)?
+    out
+}
+
+priv fn biff_string(data: [u8], page: CodePage, is_modern: bool) -> str fails { SheetFault } {
+    let expected: u64 = if is_modern { 3 } else { 2 }
+    if data.len < expected {
+        if data.len == 2 && u16_at(data, 0) == 0 { return "" }
+        fail short_fault("string", expected, data.len)
+    }
+    let out = ""
+    let high = if is_modern { Option<bool>.Some(data[2] & 1 != 0) } else { Option<bool>.None }
+    decode_letters(mut out, data[expected..], u16_at(data, 0).to_u64(), page, high)
+    out
+}
+
+priv fn error_cell(code: u8) -> Cell fails { SheetFault } {
+    .Fault {
+        value: match code {
+            0x00 => "#NULL!"
+            0x07 => "#DIV/0!"
+            0x0f => "#VALUE!"
+            0x17 => "#REF!"
+            0x1d => "#NAME?"
+            0x24 => "#NUM!"
+            0x2a => "#N/A"
+            0x2b => "#DATA!"
+            _ => fail unrecognized("error", code)
+        }
+    }
+}
+
+priv fn unrecognized(typ: str, value: u8) -> SheetFault { sheet_fault("Unrecognized $typ: 0x${hex_number(value.to_u64(), true)}") }

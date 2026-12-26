@@ -1,0 +1,119 @@
+namespace dv.tabular_ingest
+
+pub struct Field {
+    name: str
+    kind: str
+    nullable: bool
+    precision: u64
+    scale: u64
+}
+
+priv fn schema_error(message: str) -> IngestError { invalid("schema_invalid", message) }
+
+priv fn is_blank(content: str) -> bool {
+    let at: u64 = 0
+    while at < content.len() {
+        let decoded = std.text.decode_char(content, at)
+        if !std.text.is_whitespace(decoded.c) { return false }
+        at += decoded.len
+    }
+    true
+}
+
+priv fn check_name(name: str) fails { IngestError } {
+    let valid = !is_blank(name) && name.char_count() <= 128
+    for i in 0..name.len() {
+        if name.byte(i) < 32 { valid = false }
+    }
+    if !valid { fail schema_error("Invalid column name or nullability.") }
+}
+
+priv fn as_i64(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    let .Number { value: number } = found else { return .None }
+    try std.num.parse_i64(number.text)
+}
+
+priv fn text_of(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn flag_of(value: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+priv fn is_set(value: std.json.Value, key: str) -> bool { value.get_view(key) is .Some(found) && !found.is_null() }
+
+priv fn check_count(count: u64, max_columns: u64) fails { IngestError } {
+    if count == 0 || count > MAX_IMPORT_COLUMNS { fail schema_error("Between 1 and 128 columns are required.") }
+    if count > max_columns { fail budget("column_budget", "CSV exceeds the import column budget.") }
+}
+
+priv fn parse_field(item: std.json.Value) -> Field fails { IngestError } {
+    let .Object { keys, .. } = item else { fail schema_error("Invalid column schema.") }
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "name" | "physical_type" | "nullable" | "precision" | "scale" => {}
+            _ => fail schema_error("Invalid column schema."),
+        }
+    }
+    let .Some(name) = text_of(item, "name") else { fail schema_error("Invalid column name or nullability.") }
+    let .Some(nullable) = flag_of(item, "nullable") else { fail schema_error("Invalid column name or nullability.") }
+    check_name(name)?
+    let kind = text_of(item, "physical_type") ?? ""
+    match kind {
+        "string" | "int64" | "boolean" | "date" => {
+            if is_set(item, "precision") || is_set(item, "scale") {
+                fail schema_error("Only decimal fields declare precision/scale.")
+            }
+            Field { name, kind, nullable, precision: 0, scale: 0 }
+        }
+        "decimal" => {
+            let precision = as_i64(item, "precision") ?? 0
+            let scale = as_i64(item, "scale") ?? -1
+            if precision < 1 || precision > 38 || scale < 0 || scale > precision {
+                fail schema_error("Invalid decimal precision/scale.")
+            }
+            Field { name, kind, nullable, precision: precision.to_u64(), scale: scale.to_u64() }
+        }
+        _ => fail schema_error("Unsupported CSV column type."),
+    }
+}
+
+pub fn parse_schema(raw: std.json.Value, max_columns: u64) -> Vec<Field> fails { IngestError } {
+    check_count(if raw.is_array() { raw.len() } else { 0 }, max_columns)?
+    let fields: Vec<Field> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    for i in 0..raw.len() {
+        let .Some(item) = raw.at_view(i) else { fail schema_error("Invalid column schema.") }
+        let field = parse_field(item)?
+        let folded = dv.pycompat.casefold(field.name)
+        if seen.contains(folded) { fail schema_error("Duplicate column names.") }
+        seen.insert(folded, ())
+        fields.push(field)
+    }
+    fields
+}
+
+priv fn parse_read_schema(raw: std.json.Value, max_columns: u64) -> Vec<Field> fails { IngestError } {
+    if !raw.is_array() { fail schema_error("Invalid column schema.") }
+    check_count(raw.len(), max_columns)?
+    for i in 0..raw.len() {
+        let .Some(item) = raw.at_view(i) else { fail schema_error("Invalid column schema.") }
+        if text_of(item, "physical_type") is .Some(kind) && (kind == "float64" || kind == "timestamp") {
+            fail unsupported("unsupported_type", "Unsupported CSV column type for native ingest.")
+        }
+    }
+    parse_schema(raw, max_columns)?
+}
+
+priv fn schema_json(fields: Vec<Field>) -> str {
+    let items: Vec<str> = []
+    for field in fields {
+        let shape = if field.kind == "decimal" { ",\"precision\":${field.precision},\"scale\":${field.scale}" } else { "" }
+        items.push("{\"name\":${quoted(field.name)},\"nullable\":${field.nullable},\"physical_type\":\"${field.kind}\"$shape}")
+    }
+    "[${std.text.join(items, ",")}]"
+}

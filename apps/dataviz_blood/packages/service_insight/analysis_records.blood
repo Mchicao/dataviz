@@ -1,0 +1,92 @@
+namespace dv.service_insight
+
+pub shareable service AnalysisRecords {
+    fn wired() -> bool { true }
+    fn save(principal: dv.service_core.Principal, record: StoredAnalysis) fails { dv.service_core.ServiceError };
+    fn get(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> StoredAnalysis fails { dv.service_core.ServiceError };
+}
+
+priv fn no_persistence() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new("Analysis persistence is not configured.", 503, "ANALYSIS_PERSISTENCE_UNAVAILABLE")
+}
+
+pub layer AnalysisRecords.Absent: AnalysisRecords {
+    fn wired() -> bool { false }
+    fn save(principal: dv.service_core.Principal, record: StoredAnalysis) fails { dv.service_core.ServiceError } { fail no_persistence() }
+    fn get(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> StoredAnalysis fails { dv.service_core.ServiceError } { fail no_persistence() }
+}
+
+pub fn analysis_blob_name(principal_id: str) -> str { "analysis-${text_sha256(principal_id)}.json" }
+
+pub layer AnalysisRecords.Artifacts: AnalysisRecords needs { Objects } {
+    fn save(principal: dv.service_core.Principal, record: StoredAnalysis) fails { dv.service_core.ServiceError } {
+        let text = record.to_json()?
+        let validated = StoredAnalysis.from_json_bytes(std.bytes.of_str(text))?
+        if validated.principal_id != principal.id || validated.snapshot.tenant_id != principal.tenant_id { fail dv.service_core.ServiceError.access_denied() }
+        let resource = version_resource(principal.tenant_id, validated.snapshot.project_id, validated.snapshot.snapshot_id)
+        let _ = put_artifact(principal, resource, analysis_blob_name(principal.id), std.bytes.of_str(text))?
+    }
+    fn get(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> StoredAnalysis fails { dv.service_core.ServiceError } {
+        let resource = version_resource(principal.tenant_id, project_id, snapshot_id)
+        let record = StoredAnalysis.from_json_bytes(get_artifact(principal, resource, analysis_blob_name(principal.id))?)?
+        if !belongs_to(record, principal, project_id, snapshot_id) { fail dv.service_core.ServiceError.access_denied() }
+        record
+    }
+}
+
+priv fn belongs_to(record: StoredAnalysis, principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> bool {
+    record.principal_id == principal.id && record.snapshot.tenant_id == principal.tenant_id && record.snapshot.project_id == project_id
+        && record.snapshot.snapshot_id == snapshot_id
+}
+
+priv fn is_analysis_filename(name: str) -> bool {
+    name.starts_with("analysis-") && name.ends_with(".json") && name.len() == 78 && is_sha256_hex(name[9..73])
+}
+
+priv fn skipped(event: str, tenant_id: str, key: str) needs { std.Log } { std.Log.warn(event, [.Str("tenant", tenant_id), .Str("key", key)]) }
+
+priv fn expired_digest(tenant_id: str, key: str, as_of: Instant) -> Option<str> needs { Objects, std.Log } {
+    let parts: Vec<str> = []
+    for part in key.split("/") { parts.push(part.clone()) }
+    if parts.len() != 5 || !is_analysis_filename(parts[4]) { return .None }
+    let loaded: Option<Vec<u8>> = try Objects.get(key)
+    let .Some(payload) = loaded else {
+        skipped("analysis_gc_skipped", tenant_id, key)
+        return .None
+    }
+    let parsed: Option<StoredAnalysis> = try StoredAnalysis.from_json_bytes(payload)
+    let .Some(record) = parsed else {
+        skipped("analysis_gc_skipped", tenant_id, key)
+        return .None
+    }
+    if record.snapshot.tenant_id != tenant_id || record.snapshot.project_id != parts[2] || record.snapshot.snapshot_id != parts[3]
+        || parts[4] != analysis_blob_name(record.principal_id) {
+        skipped("analysis_gc_identity_mismatch", tenant_id, key)
+        return .None
+    }
+    if as_of.is_before(record.snapshot.expires_at) { return .None }
+    .Some(sha256_hex(payload))
+}
+
+priv struct Expired {
+    key: str
+    digest: str
+}
+
+pub fn purge_expired_analyses(tenant_id: str, as_of: Instant) -> u64 needs { Objects, std.Log } fails { dv.service_core.ServiceError } {
+    let tenant = safe_artifact_segment(tenant_id, "tenant_id")?
+    let candidates: Vec<Expired> = []
+    for key in sorted_set(Objects.list("$tenant/$tenant/")?) {
+        if expired_digest(tenant, key, as_of) is .Some(digest) { candidates.push(Expired { key: key.clone(), digest }) }
+    }
+    let count: u64 = 0
+    for candidate in candidates {
+        let loaded: Option<Vec<u8>> = try Objects.get(candidate.key)
+        let .Some(payload) = loaded else { continue }
+        if sha256_hex(payload) != candidate.digest { continue }
+        Objects.delete(candidate.key)?
+        count += 1
+        std.Log.info("analysis_gc_deleted", [.Str("tenant", tenant), .Str("key", candidate.key)])
+    }
+    count
+}

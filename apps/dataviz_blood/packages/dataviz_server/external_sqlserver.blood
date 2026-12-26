@@ -1,0 +1,36 @@
+namespace dv.dataviz_server
+
+priv const TRUST_VARIABLES: [str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+
+pub bundle SqlServerHost = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, dv.openssl.Sys }
+
+priv fn trust_variables() -> std.sys.EnvMap needs { std.sys.Env } fails { dv.service_core.ServiceError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = []
+    for name in TRUST_VARIABLES {
+        if std.sys.Env.var_bytes(name) is .Some(value) {
+            let key = std.bytes.Bytes.new()
+            key.push_str(name)
+            entries.push(std.sys.EnvEntryBytes { key: move key, value: value.clone() })
+        }
+    }
+    std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), move entries) catch { _ => fail dv.service_core.ServiceError.internal("Invalid certificate variables") }
+}
+
+priv fn check_sql_server(source: dv.store_platform.ExternalSource, endpoint: dv.service_sources.Endpoint, login: dv.service_sources.Login, limits: dv.service_sources.LoadLimits) -> Vec<dv.service_sources.SkippedColumn>
+    needs { SqlServerHost, std.sys.Env } fails { dv.service_core.ServiceError } {
+    provide { dv.service_sources.SqlServerReader.Live } { dv.service_sources.SqlServerReader.check(source, endpoint, login, limits)? }
+}
+
+priv fn load_sql_server(entity: str, source: dv.store_platform.ExternalSource, endpoint: dv.service_sources.Endpoint, login: dv.service_sources.Login, limits: dv.service_sources.LoadLimits, cancelled: || -> bool) -> dv.service_sources.LoadedTable
+    needs { SqlServerHost, std.sys.Env } fails { dv.service_core.ServiceError } {
+    provide { dv.service_sources.SqlServerReader.Live } { dv.service_sources.SqlServerReader.load(entity, source, endpoint, login, limits, cancelled)? }
+}
+
+pub layer SqlServerReader.Trusting(move trust: std.sys.EnvMap): dv.service_sources.SqlServerReader needs { SqlServerHost } {
+    fn check(source: dv.store_platform.ExternalSource, endpoint: dv.service_sources.Endpoint, login: dv.service_sources.Login, limits: dv.service_sources.LoadLimits) -> Vec<dv.service_sources.SkippedColumn> fails { dv.service_core.ServiceError } {
+        provide { std.sys.Env.Fixed(trust.clone()) } { check_sql_server(source, endpoint, login, limits)? }
+    }
+    fn load(entity: str, source: dv.store_platform.ExternalSource, endpoint: dv.service_sources.Endpoint, login: dv.service_sources.Login, limits: dv.service_sources.LoadLimits, cancelled: || -> bool) -> dv.service_sources.LoadedTable fails { dv.service_core.ServiceError } {
+        provide { std.sys.Env.Fixed(trust.clone()) } { load_sql_server(entity, source, endpoint, login, limits, cancelled)? }
+    }
+}

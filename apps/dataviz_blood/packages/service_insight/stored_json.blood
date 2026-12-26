@@ -1,0 +1,82 @@
+namespace dv.service_insight
+
+priv const STORED_DEPTH: u64 = 127
+priv const UNBOUNDED: u64 = 1152921504606846976
+
+priv struct Span {
+    key: str
+    text: str
+}
+
+priv fn read_json(bytes: [u8]) -> std.json.Value fails { dv.json.ParseError } {
+    let policy = dv.json.Policy.standard()
+    policy.numbers = .Text
+    policy.duplicates = .LastWins
+    dv.json.parse_with(bytes, dv.json.Limits { max_depth: STORED_DEPTH, max_nodes: UNBOUNDED, max_string: UNBOUNDED, max_number_len: UNBOUNDED }, policy)?
+}
+
+priv fn read_internal(text: str, what: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    read_json(std.bytes.of_str(text)) catch { _ => fail dv.service_core.ServiceError.internal("invalid stored JSON in $what") }
+}
+
+priv fn string_end(text: str, from: u64) -> u64 {
+    let at = from + 1
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '"' { return at + 1 }
+        at += if b == '\\' { 2 } else { 1 }
+    }
+    text.len()
+}
+
+priv fn spans(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) <= ' ' { start += 1 }
+    if start == text.len() { return out }
+    let is_object = text.byte(start) == '{'
+    if !is_object && text.byte(start) != '[' { return out }
+    let depth: u64 = 0
+    let key = ""
+    let from = start + 1
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '"' {
+            at = string_end(text, at)
+            continue
+        }
+        if depth == 1 && (b == ',' || b == '}' || b == ']') {
+            let entry = text[from..at].clone()
+            if !is_blank(entry) { out.push(Span { key: key.clone(), text: entry }) }
+            from = at + 1
+        }
+        if depth == 1 && is_object && b == ':' {
+            let raw = read_json(std.bytes.of_str(text[from..at])) ?? .Null
+            key = string_from(raw) ?? ""
+            from = at + 1
+        }
+        if b == '{' || b == '[' { depth += 1 }
+        if b == '}' || b == ']' { depth -= 1 }
+        at += 1
+    }
+    out
+}
+
+priv fn repeats_a_key(text: str) -> bool {
+    let seen = std.BTreeMap.new<str, bool>()
+    for entry in spans(text) {
+        if seen.contains(entry.key) { return true }
+        seen.insert(entry.key.clone(), true)
+    }
+    false
+}
+
+priv fn span_text(text: str, key: str) -> str {
+    for entry in spans(text) {
+        if entry.key == key { return entry.text.clone() }
+    }
+    ""
+}
+
+priv fn is_repeated_struct(text: str) -> bool { trimmed(text).starts_with("{") && repeats_a_key(text) }

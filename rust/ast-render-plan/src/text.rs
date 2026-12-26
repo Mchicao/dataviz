@@ -11,6 +11,14 @@ fn is_bracket(item: char) -> bool {
     item == '[' || item == ']'
 }
 
+fn name_start(parts: &[&str], level: usize) -> usize {
+    let mut start = level - 1;
+    while start > 1 && parts[start].starts_with(' ') {
+        start -= 1;
+    }
+    start
+}
+
 pub fn logical(name: &str) -> String {
     let raw = strip(name);
     let tail = raw.rsplit_once("].[").map_or(raw, |(_, tail)| tail);
@@ -18,18 +26,22 @@ pub fn logical(name: &str) -> String {
     let parts: Vec<&str> = clean.split(':').collect();
     for index in (1..parts.len()).rev() {
         if matches!(lower(parts[index]).as_str(), "nk" | "ok" | "qk" | "uk") {
-            return parts[index - 1].to_owned();
+            return parts[name_start(&parts, index)..index].join(":");
         }
     }
     clean.to_owned()
 }
 
 pub fn tableau_field_title(segments: &str) -> String {
-    let parts: Vec<&str> = segments
+    let mut parts: Vec<&str> = segments
         .split(':')
         .map(strip)
         .filter(|part| !part.is_empty())
         .collect();
+    let is_level = |part: &str| matches!(lower(part).as_str(), "nk" | "ok" | "qk");
+    if parts.len() > 3 && is_digits(parts[parts.len() - 1]) && is_level(parts[parts.len() - 2]) {
+        parts.pop();
+    }
     match parts.len() {
         0 => String::new(),
         1 => parts[0].to_owned(),
@@ -51,9 +63,28 @@ fn last_meaningful_segment(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+fn escaped_name_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    let mut escaped = false;
+    while index < chars.len() {
+        if chars[index] != ']' {
+            index += 1;
+        } else if chars.get(index + 1) == Some(&']') {
+            escaped = true;
+            index += 2;
+        } else {
+            return escaped.then_some(index);
+        }
+    }
+    None
+}
+
 fn bracket_end(chars: &[char], start: usize) -> Option<usize> {
     if chars.get(start) != Some(&'[') {
         return None;
+    }
+    if let Some(end) = escaped_name_end(chars, start) {
+        return Some(end);
     }
     let mut index = start + 1;
     while index < chars.len() && !is_bracket(chars[index]) {
@@ -178,8 +209,9 @@ fn word_at(chars: &[char], start: usize, word: &str) -> bool {
 }
 
 pub fn bare_field(text: &str) -> Option<String> {
-    const PREFIXES: [&str; 13] = [
+    const PREFIXES: [&str; 14] = [
         "none", "yr", "mn", "wk", "dy", "sum", "avg", "min", "max", "attr", "cnt", "count", "cntd",
+        "ctd",
     ];
     let chars: Vec<char> = text.chars().collect();
     let prefix = PREFIXES
@@ -199,6 +231,99 @@ pub fn bare_field(text: &str) -> Option<String> {
     }
     let middle = &chars[prefix..length - 3];
     (!middle.contains(&'\n')).then(|| middle.iter().collect())
+}
+
+pub fn pill_prefixes(pill: &str) -> Vec<String> {
+    let clean = pill.rsplit("].[").next().unwrap_or(pill);
+    let parts: Vec<&str> = clean.trim_matches(['[', ']']).split(':').collect();
+    (2..parts.len())
+        .rev()
+        .find(|index| matches!(lower(parts[*index]).as_str(), "nk" | "ok" | "qk"))
+        .map(|index| {
+            parts[..name_start(&parts, index)]
+                .iter()
+                .map(|part| lower(part))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn lod_keys(formula: &str) -> Option<(String, Vec<String>)> {
+    let body = strip(formula).strip_prefix('{')?;
+    let mut is_name = false;
+    let end = body.char_indices().find_map(|(index, item)| {
+        match item {
+            '[' => is_name = true,
+            ']' => is_name = false,
+            ':' if !is_name => return Some(index),
+            _ => {}
+        }
+        None
+    });
+    let Some(end) = end else {
+        return Some(("fixed".to_owned(), Vec::new()));
+    };
+    let head = &body[..end];
+    if head.contains("//") || head.contains("/*") {
+        return None;
+    }
+    let kind = head
+        .split(|item: char| is_space(item) || item == '[')
+        .find(|word| !word.is_empty())?;
+    Some((lower(kind), bracketed(head)))
+}
+
+pub fn called_functions(formula: &str) -> Vec<String> {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut found = Vec::new();
+    let mut name = String::new();
+    for (index, item) in chars.iter().enumerate() {
+        if item.is_ascii_alphanumeric() || *item == '_' {
+            name.push(item.to_ascii_uppercase());
+            continue;
+        }
+        if chars.get(skip_space(&chars, index)) == Some(&'(') && !name.is_empty() {
+            found.push(std::mem::take(&mut name));
+        }
+        name.clear();
+    }
+    found
+}
+
+pub fn bracketed(formula: &str) -> Vec<String> {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if let Some(end) = bracket_end(&chars, index) {
+            found.push(chars[index + 1..end].iter().collect());
+            index = end;
+        }
+        index += 1;
+    }
+    found
+}
+
+pub fn url_template(raw: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut rest = raw;
+    while let Some((literal, tail)) = rest.split_once('<') {
+        let (field, tail) = tail.split_once('>')?;
+        if field.is_empty() {
+            return None;
+        }
+        parts.push(literal.to_owned());
+        parts.push(field.to_owned());
+        rest = tail;
+    }
+    parts.push(rest.to_owned());
+    let (scheme, address) = parts[0].split_once("://")?;
+    let host = address.split(['/', '?', '#']).next()?;
+    let is_safe = ["http", "https"].contains(&lower(scheme).as_str())
+        && !host.is_empty()
+        && !host.contains(|item: char| is_space(item) || matches!(item, '@' | '\\'))
+        && (parts.len() == 1 || host.len() < address.len());
+    is_safe.then_some(parts)
 }
 
 pub fn function_caption(text: &str) -> bool {
@@ -233,7 +358,28 @@ fn collapse_space(text: &str) -> String {
     result
 }
 
-pub fn display_title(raw: &str, fallback: &str, values: &HashMap<String, String>) -> String {
+pub fn parameter_text(
+    raw: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+    caption: impl Fn(&str, &str) -> Option<String>,
+) -> String {
+    let raw = raw.replace("<[", "[").replace("]>", "]");
+    substitute(&raw, true, |found| {
+        let field = tableau_field_title(&found.field);
+        if fold(strip(&found.source)) == "parameters" {
+            resolve(&field).unwrap_or(field)
+        } else {
+            caption(&found.source, &field).unwrap_or(field)
+        }
+    })
+}
+
+pub fn display_title(
+    raw: &str,
+    fallback: &str,
+    values: &HashMap<String, String>,
+    caption: impl Fn(&str, &str) -> Option<String>,
+) -> String {
     let raw_text = strip(raw);
     let placeholder = qualified_matches(raw_text).iter().any(|found| {
         fold(strip(&found.source)) == "parameters"
@@ -255,15 +401,18 @@ pub fn display_title(raw: &str, fallback: &str, values: &HashMap<String, String>
         base
     };
     if let Some(field) = bare_field(unwrapped) {
-        return strip(&field).to_owned();
+        let field = strip(&field).to_owned();
+        return caption("", &field).unwrap_or(field);
     }
     let resolved = substitute(unwrapped, true, |found| {
         let field = tableau_field_title(&found.field);
-        if fold(strip(&found.source)) == "parameters" {
-            values.get(&field).cloned().unwrap_or(field)
-        } else {
-            field
-        }
+        let is_parameter = fold(strip(&found.source)) == "parameters";
+        values
+            .get(&field)
+            .filter(|_| is_parameter)
+            .cloned()
+            .or_else(|| caption(&found.source, &field))
+            .unwrap_or(field)
     });
     let resolved = substitute(&resolved, false, |found| {
         let field = tableau_field_title(&found.source);

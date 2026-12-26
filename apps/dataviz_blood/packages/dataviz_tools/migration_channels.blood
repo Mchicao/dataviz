@@ -1,0 +1,195 @@
+namespace dv.dataviz_tools
+
+priv const REPORT_BYTES: u64 = 33554432
+
+pub struct Verdict {
+    pub name: str
+    pub causes: Vec<str>
+}
+
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_lower_hex(c: u8) -> bool { is_ascii_digit(c) || (c >= 'a' && c <= 'f') }
+
+pub fn demo_name(directory: str) -> str {
+    let at = directory.len()
+    while at > 0 && is_lower_hex(directory.byte(at - 1)) { at -= 1 }
+    if directory.len() - at < 8 || at == 0 || directory.byte(at - 1) != '-' { return directory.clone() }
+    directory[..at - 1].clone()
+}
+
+priv fn digit_count(raw: str) -> u64 {
+    let count: u64 = 0
+    for c in raw.chars() {
+        if dv.pycompat.decimal(c).is_none() { return 0 }
+        count += 1
+    }
+    count
+}
+
+priv fn without_date(name: str) -> str {
+    let parts = name.split("-")
+    let count = parts.len()
+    let last = parts[count - 1].clone()
+    let dated = if last.starts_with("r") && count > 1 && digit_count(last[1..].clone()) > 0 { count - 1 } else { count }
+    if dated < 2 { return name.clone() }
+    let day = parts[dated - 1].clone()
+    if !day.starts_with("20") || digit_count(day) != 8 { return name.clone() }
+    std.text.join(parts.slice(0, dated - 1), "-")
+}
+
+priv fn first_pbip_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Vec<str> = list_paths(dir) catch { _ => return .None }
+    sort_paths(mut found)
+    for path in found {
+        if extension(path) is .Some(suffix) && suffix == "pbip" { return .Some(path.clone()) }
+    }
+    .None
+}
+
+pub fn newest_project(demo: str, neutral_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_dir(neutral_dir) { return .None }
+    let wanted = demo_name(demo)
+    let best: Option<str> = .None
+    let best_time: i64 = 0
+    let paths: Vec<str> = list_paths(neutral_dir) catch { _ => return .None }
+    for path in paths {
+        if !is_dir(path) || first_pbip_file(path).is_none() { continue }
+        if without_date(file_name(path) ?? "") != wanted { continue }
+        let time = modified_ns(path)
+        if best.is_none() || time > best_time {
+            best = .Some(path.clone())
+            best_time = time
+        }
+    }
+    best
+}
+
+pub fn channel_state(state: str, cause: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("estado", text(state))
+    out.push("causa", text(cause))
+    out.finish()
+}
+
+priv fn failed_channel(result: std.json.Value, channel: std.json.Value) -> std.json.Value {
+    let errors = list(items_of(member(result, "errores")))
+    let shown = text_or(result, "mensaje", "")
+    if shown.is_empty() {
+        let parts: Vec<str> = []
+        for problem in items_of(errors) {
+            if problem.as_str() is .Some(line) { parts.push(line) }
+        }
+        shown = std.text.join(parts, "; ")
+    }
+    with_member(with_member(channel, "causa", text(shown)), "errores", errors)
+}
+
+pub fn structural_channel(demo: str, neutral_dir: str) -> std.json.Value needs { std.sys.Fs } {
+    let absent = with_member(channel_state("not_evaluable", "No hay PBIP neutral bajo $neutral_dir que corresponda a la demo"), "pbip", .Null)
+    let .Some(project) = newest_project(demo, neutral_dir) else { return absent }
+    let .Some(entry) = first_pbip_file(project) else { return absent }
+    let result = validate_project(entry, [], []) catch {
+        problem => return with_member(
+            channel_state("not_evaluable", "validar_proyecto lanzó excepción: ${problem.debug()}"), "pbip", text(project),
+        )
+    }
+    let passed = member(result, "exito").as_bool() ?? false
+    let out = std.json.object()
+    out.push("estado", text(if passed { "ok" } else { "fallo" }))
+    out.push("pbip", text(project))
+    out.push("paginas", whole(u64_of(result, "total_creadas") ?? 0))
+    out.push("visuales", whole(u64_of(result, "total_visuales") ?? 0))
+    let channel = out.finish()
+    if passed { channel } else { failed_channel(result, channel) }
+}
+
+priv fn listed_demo(entries: std.json.Value, demo: str) -> Option<std.json.Value> {
+    for entry in items_of(entries) {
+        if text_is(entry, "demo", demo) { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn demo_entry(data: std.json.Value, demo: str) -> Option<std.json.Value> {
+    let demos = member(data, "demos")
+    if demos.is_object() {
+        let entry = member(demos, demo)
+        return if entry.is_object() { .Some(entry) } else { .None }
+    }
+    let listed_entry = listed_demo(demos, demo)
+    if listed_entry.is_some() { return listed_entry }
+    let result = listed_demo(member(data, "resultados"), demo)
+    if result.is_some() { return result }
+    if text_is(data, "demo", demo) && (has(data, "total") || has(data, "checks")) { .Some(data.clone()) } else { .None }
+}
+
+priv fn first_whole(entry: std.json.Value, key: str, other: str) -> i64 {
+    member(entry, if has(entry, key) { key } else { other }).as_i64() ?? 0
+}
+
+priv fn read_dax_report(path: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(path, REPORT_BYTES, "DAX numeric report")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "DAX numeric report")?
+    parse_json(std.bytes.of_str(content)) catch { problem => fail message("JSON error: ${problem.text()}") }
+}
+
+pub fn numeric_channel(demo: str, report: Option<str>) -> std.json.Value needs { std.sys.Fs } {
+    let path = report ?? ""
+    if path.is_empty() || !is_file(path) {
+        return channel_state("not_evaluable", "Reporte DAX numérico ausente (dax_numeric_report no encontrado)")
+    }
+    let data = read_dax_report(path) catch { problem => return channel_state("not_evaluable", "Reporte DAX ilegible: ${problem.debug()}") }
+    let .Some(entry) = demo_entry(data, demo) else {
+        return channel_state("not_evaluable", "El reporte DAX no contiene entradas para la demo '$demo'")
+    }
+    let total = first_whole(entry, "total", "checks")
+    let differences = first_whole(entry, "diferencias", "mismatches")
+    if total == 0 { return channel_state("not_evaluable", "Reporte DAX presente pero sin checks numéricos registrados") }
+    let out = std.json.object()
+    out.push("estado", text(if differences == 0 { "evaluada_ok" } else { "evaluada_con_diferencias" }))
+    out.push("total_checks", std.json.Value.from_i64(total))
+    out.push("diferencias", std.json.Value.from_i64(differences))
+    out.finish()
+}
+
+pub fn web_channel(demo: str, classifications: Option<std.BTreeMap<str, std.json.Value>>) -> std.json.Value {
+    let .Some(known) = classifications else {
+        return channel_state("not_evaluable", "Clasificación web ausente (classification jsonl no encontrado)")
+    }
+    let .Some(entry) = known.get_cloned(demo) else {
+        return channel_state("not_evaluable", "La demo '$demo' no aparece en la clasificación web")
+    }
+    let out = std.json.object()
+    out.push("estado", member(entry, "estado"))
+    out.push("estetica", member(entry, "estetica"))
+    out.push("parecido", member(entry, "parecido_dashboard_original"))
+    out.push("recomendacion", member(entry, "recomendacion"))
+    out.finish()
+}
+
+priv fn cause_line(label: str, channel: std.json.Value) -> str { dv.pbip_exporter.trim_end("$label: ${text_or(channel, "causa", "")}") }
+
+priv fn count_shown(channel: std.json.Value, key: str) -> str { if has(channel, key) { member(channel, key).encode() } else { "?" } }
+
+pub fn decide_verdict(structural: std.json.Value, numeric: std.json.Value, web: std.json.Value) -> Verdict {
+    let structure = text_or(structural, "estado", "")
+    let numbers = text_or(numeric, "estado", "")
+    let missing = "not_evaluable"
+    if structure == "fallo" { return Verdict { name: "failed", causes: [cause_line("Validación estructural falló", structural)] } }
+    if structure == missing && numbers == missing {
+        return Verdict { name: missing, causes: [cause_line("Estructural", structural), cause_line("Numérica", numeric)] }
+    }
+    let improve = text_is(web, "recomendacion", "mejorar")
+    let matched = numbers == "evaluada_ok"
+    if structure == "ok" && matched && !improve { return Verdict { name: "migrated_full", causes: [] } }
+    let causes: Vec<str> = []
+    if structure == missing { causes.push(cause_line("Estructural", structural)) }
+    if numbers == missing {
+        causes.push(cause_line("Numérica", numeric))
+    } else if !matched {
+        causes.push("Numérica con diferencias: ${count_shown(numeric, "diferencias")} de ${count_shown(numeric, "total_checks")} checks")
+    }
+    if improve { causes.push("Web recomienda 'mejorar'") }
+    Verdict { name: "migrated_partial", causes }
+}

@@ -1,0 +1,157 @@
+namespace dv.dataviz_tools
+
+priv const EXACT_LIMIT: f64 = 9007199254740992.0
+
+@derive(Copy)
+pub enum Answer {
+    Unsupported
+    Blank
+    Number { value: f64 }
+}
+
+pub fn same_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && x.text == y.text,
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !same_value(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !same_value(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+pub fn text_is(value: std.json.Value, key: str, wanted: str) -> bool {
+    if value.get_view(key) is .Some(found) { found is .Str { value: held } && held == wanted } else { false }
+}
+
+pub fn nothing(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(found) { found.is_null() } else { true }
+}
+
+pub fn owned_by(expr: std.json.Value, source: str) -> bool {
+    nothing(expr, "entity") || text_is(expr, "entity", "") || text_is(expr, "entity", source)
+}
+
+priv fn scalar_value(value: std.json.Value) -> Answer {
+    if value.is_null() { return .Blank }
+    if value.as_f64() is .Some(number) { .Number { value: number } } else { .Unsupported }
+}
+
+priv fn finite(value: f64) -> Answer { if std.f64.is_finite(value) { .Number { value } } else { .Unsupported } }
+
+priv fn same_answer(a: Answer, b: Answer) -> bool {
+    match a {
+        .Number { value: x } => b is .Number { value: y } && x == y,
+        .Blank => b is .Blank,
+        .Unsupported => false,
+    }
+}
+
+priv fn combined(op: str, a: Answer, b: Answer) -> Answer {
+    if op == "eq" { return .Number { value: if same_answer(a, b) { 1.0 } else { 0.0 } } }
+    let .Number { value: x } = a else { return .Blank }
+    let .Number { value: y } = b else { return .Blank }
+    match op {
+        "add" => finite(x + y),
+        "sub" => finite(x - y),
+        "mul" => finite(x * y),
+        "div" => if y != 0.0 { finite(x / y) } else { .Unsupported },
+        _ => .Unsupported,
+    }
+}
+
+priv fn distinct_key(value: std.json.Value) -> Option<str> {
+    if value.is_object() || value.is_array() { return .None }
+    let .Some(number) = value.as_f64() else { return .Some(value.encode()) }
+    if std.f64.abs(number) >= EXACT_LIMIT { return .None }
+    .Some(if number == 0.0 { "0" } else { dv.pycompat.json_float(number) })
+}
+
+priv fn folded(op: str, first: bool, held: f64, next: f64) -> f64 {
+    match op {
+        "min" => if first || next < held { next } else { held },
+        "max" => if first || next > held { next } else { held },
+        _ => held + next,
+    }
+}
+
+priv fn aggregated(op: str, child: std.json.Value, rows: std.json.Value, picked: Vec<u64>) -> Answer {
+    let supported: Vec<str> = ["sum", "min", "max", "count", "count_distinct", "avg"]
+    if !supported.contains(op) { return .Unsupported }
+    let kind = text_or(child, "kind", "")
+    let named = kind == "field_ref" || kind == "measure_ref"
+    if !named && kind != "literal" { return .Unsupported }
+    if named && text_of(child, "name").is_none() { return .Unsupported }
+    let name = if named { text_or(child, "name", "") } else { "value" }
+    let count: u64 = 0
+    let distinct = std.BTreeMap.new<str, bool>()
+    let result = 0.0
+    for index in picked {
+        let .Some(row) = rows.at_view(index) else { return .Unsupported }
+        let .Some(value) = (if named { row.get_view(name) } else { child.get_view(name) }) else { return .Unsupported }
+        if value.is_null() { continue }
+        count += 1
+        if op == "count_distinct" {
+            let .Some(key) = distinct_key(value) else { return .Unsupported }
+            distinct.insert(key, true)
+            continue
+        }
+        if op == "count" { continue }
+        let .Some(number) = value.as_f64() else { return .Unsupported }
+        if std.f64.abs(number) >= EXACT_LIMIT { return .Unsupported }
+        result = folded(op, count == 1, result, number)
+    }
+    match op {
+        "count" => .Number { value: count.to_f64() },
+        "count_distinct" => .Number { value: distinct.len().to_f64() },
+        _ => {
+            if count == 0 { return .Blank }
+            finite(if op == "avg" { result / count.to_f64() } else { result })
+        }
+    }
+}
+
+pub fn aggregate(expr: std.json.Value, rows: std.json.Value, picked: Vec<u64>, source: str) -> Answer {
+    if !owned_by(expr, source) || (member(expr, "distinct").as_bool() ?? false) { return .Unsupported }
+    let children = expr.get("children") ?? list([])
+    if !children.is_array() { return .Unsupported }
+    let count = children.len()
+    let kind = text_or(expr, "kind", "")
+    if kind == "literal" && count == 0 {
+        if expr.get_view("value") is .Some(value) { return scalar_value(value) }
+        return .Unsupported
+    }
+    let .Some(first) = children.at_view(0) else { return .Unsupported }
+    if kind == "agg" && count == 1 && owned_by(first, source) {
+        let .Some(op) = text_of(expr, "name") else { return .Unsupported }
+        return aggregated(op, first, rows, picked)
+    }
+    let .Some(second) = children.at_view(1) else { return .Unsupported }
+    if kind == "binary" && count == 2 {
+        let a = aggregate(first, rows, picked, source)
+        if a is .Unsupported { return a }
+        let b = aggregate(second, rows, picked, source)
+        if b is .Unsupported { return b }
+        return combined(text_or(expr, "op", ""), a, b)
+    }
+    let .Some(third) = children.at_view(2) else { return .Unsupported }
+    if kind == "conditional" && count == 3 {
+        let .Number { value: condition } = aggregate(first, rows, picked, source) else { return .Unsupported }
+        return aggregate(if condition == 0.0 { third } else { second }, rows, picked, source)
+    }
+    .Unsupported
+}

@@ -1,0 +1,96 @@
+namespace dv.render_plan
+
+priv fn linked(from: str, to: str, cardinality: str, cross_filter: str) -> Relationship {
+    Relationship { from_entity: from.clone(), to_entity: to.clone(), cardinality: cardinality.clone(), cross_filter: cross_filter.clone() }
+}
+
+priv fn related(lookups: str, links: Vec<Relationship>) -> str fails { Failure } {
+    if related_lookups(json(lookups)?, links) is .Some(found) { found.encode() } else { "none" }
+}
+
+test "related tables need one path with one row at every step" {
+    let one = "many_to_one"
+    let customer = linked("Sales", "Customer", one, "both")
+    assert related("{}", [customer.clone()])? == "{\"Sales\":[\"Customer\"]}"
+    for (left, right) in [("Sales", "Order"), ("Order", "Sales")] {
+        assert related("{}", [linked(left, right, "one_to_one", "both")])? == "{\"Order\":[\"Sales\"],\"Sales\":[\"Order\"]}"
+    }
+    let diamond = [customer.clone(), linked("Sales", "Store", one, "single"), linked("Customer", "City", one, "single"), linked("Store", "City", one, "single")]
+    assert related("{\"Sales\":[\"Store\"],\"Customer\":[\"City\"],\"Store\":[\"City\"]}", diamond.to_vec())? == "{\"Sales\":[\"Customer\"]}"
+    assert related("{}", [customer.clone(), customer.clone()])? == "none"
+    assert related("{}", [customer.clone(), linked("Customer", "Sales", one, "both")])? == "none"
+    let bridge = [linked("Sales", "Bridge", "many_to_many", "both"), linked("Bridge", "Group", one, "both")]
+    assert related("{}", bridge.to_vec())? == "{\"Bridge\":[\"Group\"]}"
+    assert related("{\"Sales\":[\"Date\"]}", [linked("Sales", "Date", one, "single")])? == "none"
+}
+
+priv fn driving(sources: Vec<str>, groups: Vec<str>, lookups: str) -> str fails { Failure } {
+    let pair = json("{\"Order\":[\"Sales\"],\"Sales\":[\"Order\"]}")?
+    related_source(names(sources), names(sources), names(groups), json(lookups)?, pair) ?? "none"
+}
+
+test "the measured table drives a query over related tables" {
+    assert driving(["Order", "Sales"], ["Order"], "{}")? == "Sales"
+    assert driving(["Order", "Sales"], ["Sales"], "{}")? == "Order"
+    assert driving(["Order", "Sales"], [], "{}")? == "none"
+    assert driving(["Order", "Sales"], ["Order", "Sales"], "{}")? == "none"
+    let pair = json("{\"Order\":[\"Sales\"],\"Sales\":[\"Order\"]}")?
+    for read in [names(["Order"]), names([])] {
+        assert related_source(names(["Order", "Sales"]), read, names(["Order"]), json("{}")?, pair) == .Some("Order")
+    }
+    assert driving(["Date", "Order", "Sales"], ["Date", "Order"], "{}")? == "none"
+    assert driving(["Date", "Order", "Sales"], ["Date", "Order"], "{\"Sales\":[\"Date\"]}")? == "Sales"
+}
+
+priv fn plain_field(name: str) -> str { "{\"name\":\"$name\",\"hidden\":false,\"expression\":null}" }
+
+priv fn owned_metric(name: str, owner: str, expression: str) -> str {
+    "{\"name\":\"$name\",\"entity\":\"$owner\",\"hidden\":false,\"format_string\":\"\",\"expression\":$expression}"
+}
+
+priv fn summed(owner: str) -> str { node("agg", "sum", "", "", node("field_ref", "Amount", owner, "", "")) }
+
+priv fn bound_field(name: str, role: str) -> str {
+    "{\"field_name\":\"$name\",\"role\":\"$role\",\"aggregation\":null,\"sort_order\":null,\"format_string\":null}"
+}
+
+priv fn related_query(native: str, bindings: Vec<str>, conditions: Vec<str>) -> std.json.Value fails { Failure } {
+    let tables: Vec<str> = [
+        entity("Date", plain_field("Year")), entity("Notes", plain_field("Text")),
+        entity("Order", "${plain_field("Number")},${plain_field("Amount")}"), entity("Sales", "${plain_field("Amount")},${plain_field("Kind")}"),
+    ]
+    let label = node("literal", "", "", "", "").replace("\"value\":null", "\"value\":\"Last Full Month: 2013-Dec\"")
+    let metrics: Vec<str> = [owned_metric("Total", "Sales", summed("Sales")), owned_metric("Ordered", "Order", summed("Order")), owned_metric("Label", "Sales", label)]
+    let base = source_of(Synthetic {
+        entities: std.text.join(tables, ","), metrics: std.text.join(metrics, ","),
+        presentation: page("table", "{\"pbir_visual_type\":\"$native\"}", std.text.join(bindings, ",")),
+        interaction: "{\"global_filters\":[${std.text.join(conditions, ",")}],\"pages\":[]}",
+    })
+    let keys = "\"parameters\":[],\"lookups\":{\"Sales\":[\"Date\"]},\"related_lookups\":{\"Order\":[\"Date\",\"Sales\"],\"Sales\":[\"Order\"]},\"filter_reach\":{\"Date\":[],\"Notes\":[],\"Order\":[\"Date\",\"Sales\"],\"Sales\":[\"Date\",\"Order\"]}"
+    at(compiled(base.replace("\"parameters\":[]", keys))?, "visuals/0/query")
+}
+
+test "related tables are read only when no other query exists" {
+    let recovered = related_query("tableEx", [bound_field("Order.Number", "row"), bound_field("Total", "value")], [])?
+    assert shows(recovered, "from_datasource", "\"Sales\"")? && recovered.get_view("facts").is_none()
+    let known = related_query("tableEx", [bound_field("Date.Year", "row"), bound_field("Total", "value")], [])?
+    assert shows(known, "from_datasource", "\"Sales\"")?
+    let measured: Vec<str> = [bound_field("Total", "value"), bound_field("Ordered", "value")]
+    assert shows(related_query("tableEx", measured, [])?, "facts", "[\"Order\",\"Sales\"]")?
+    let card = related_query("multiRowCard", measured, [])?
+    assert shows(card, "from_datasource", "\"Sales\"")? && card.get_view("facts").is_none()
+}
+
+priv fn condition_on(id: str, target: str, operator: str) -> str {
+    "{\"filter_id\":\"$id\",\"scope\":\"visual\",\"target_visual_ids\":[\"regions\"],\"target_field\":\"$target\",\"operator\":\"$operator\",\"values\":[1]}"
+}
+
+test "a constant measure gives one row whatever the filters" {
+    let label: Vec<str> = [bound_field("Label", "value")]
+    let query = related_query("card", label, [])?
+    assert shows(query, "from_datasource", "\"Date\"")? && shows(query, "group_by", "[]")?
+    assert shows(query, "select/0/expression/name", "\"all_selected\"")? && shows(query, "select/0/expression/children/0/name", "\"Label\"")?
+    let filtered = related_query("card", label, [condition_on("a", "Notes.Text", "equals"), condition_on("b", "Order.Number", "equals")])?
+    assert equal(filtered, query)
+    assert related_query("card", label, [condition_on("c", "measure:Sales.Label", "greater_than")])?.is_null()
+}

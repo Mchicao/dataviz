@@ -1,0 +1,197 @@
+namespace dv.dataviz_mcp_demo
+
+priv enum Story {
+    Intelligence
+    Generated { digest: str, revenue: u64 }
+    Proposal
+    Stdio
+}
+
+priv const CAPACITY: str = r#"{"from_datasource":"capacity_slots","select":[{"alias":"capacity","expression":{"kind":"measure_ref","name":"capacity"}}]}"#
+
+priv fn call(name: str, args: str) -> std.json.Value needs { DemoHost } fails { Refusal } {
+    invoke(name, dv.dataviz_mcp.with_member(dv.dataviz_mcp.literal(args), "project_id", dv.dataviz_mcp.text(DemoWorld.project())))?
+}
+
+priv fn refusal_of(name: str, args: str) -> str needs { DemoHost } {
+    match (try call(name, args)) {
+        .Ok(_) => "ok",
+        .Err(refusal) => refusal.code.clone(),
+    }
+}
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let found = value.clone()
+    for key in std.text.split(path, ".") { found = dv.dataviz_mcp.member(found, key) }
+    found
+}
+
+priv fn intelligence_story() needs { DemoHost } fails { Refusal } {
+    let query = r#"{"query":{"from_datasource":"orders","select":[{"alias":"private_alias","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","entity":"orders","name":"amount"}]}}]}}"#
+    let snapshot = call("analysis_query", query)?
+    assert at(snapshot, "rows").encode() == r#"[{"private_alias":20}]"#
+    let id = "{\"snapshot_id\":${at(snapshot, "snapshot_id").encode()}}"
+    assert call("analysis_get_snapshot", id)?.encode() == snapshot.encode()
+    let replay = call("analysis_replay", id)?
+    assert at(replay, "rows") == at(snapshot, "rows") && at(replay, "snapshot_id") != at(snapshot, "snapshot_id")
+    assert at(call("knowledge_search", r#"{"search":"CPU"}"#)?, "items").len() == 2
+    assert refusal_of("analysis_query", r#"{"query":{"from_datasource":"orders","raw_sql":"do_not_log"}}"#) == "MCP_INVALID_ARGUMENT"
+    assert refusal_of("inspect_project", "{}") == "MCP_TOOL_NOT_ALLOWED"
+}
+
+priv fn generated_story(digest: str, revenue: u64) needs { DemoHost } fails { Refusal } {
+    let context = call("analysis_context", "{}")?
+    assert (at(context, "demo_content_fingerprint.sha256").as_str() ?? "") == digest
+    let total = call("analysis_query", r#"{"query":{"from_datasource":"capacity_slots","select":[{"alias":"revenue","expression":{"kind":"measure_ref","name":"revenue_clp"}}]}}"#)?
+    assert at(total, "rows").encode() == "[{\"revenue\":$revenue}]"
+    assert refusal_of("analysis_query", "{\"query\":${CAPACITY.replace("capacity_slots", "forbidden")}}") == "MCP_INTERNAL_ERROR"
+    assert refusal_of("analysis_query", r#"{"query":{"from_datasource":"capacity_slots"}}"#) == "MCP_INTERNAL_ERROR"
+}
+
+priv fn proposal_story() needs { DemoHost } fails { Refusal } {
+    let before = call("inspect_project", "{}")?
+    let proposal = call("analysis_propose_dashboard", "{\"title\":\"Clinic capacity\",\"query\":$CAPACITY}")?
+    let checksum = at(before, "head.checksum")
+    assert at(proposal, "proposal.status").encode() == "\"pending\"" && at(proposal, "proposal.persisted").encode() == "true"
+    assert at(proposal, "preview.base_checksum") == checksum && at(proposal, "snapshot.rows").encode() == r#"[{"capacity":32}]"#
+    let saved = DemoWorld.proposals()
+    assert saved.len() == 1 && saved[0].status == "pending" && saved[0].base_checksum == (checksum.as_str() ?? "")
+    assert call("inspect_project", "{}")?.encode() == before.encode()
+    let document = call("knowledge_get_document", "{\"source_id\":\"$HEALTHCARE_PROJECT\",\"document_id\":\"definitions\"}")?
+    let definitions = dv.dataviz_mcp.literal(at(document, "text").as_str() ?? "")
+    assert (at(definitions, "scheduled").as_str() ?? "").contains("scheduled_flag")
+}
+
+priv fn reply_to(line: str) -> std.json.Value needs { DemoHost, std.tasks.Tasks } {
+    let server = demo_server(true)
+    provide { DemoBackend(server.tools.clone()) } {
+        let host = dv.dataviz_mcp.McpHost.Local { server }
+        let talk = dv.dataviz_mcp.Conversation.new()
+        let _ = talk.accept(host, std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#))
+        match talk.accept(host, std.bytes.of_str(line)) {
+            .Spawn { session, request } => dv.dataviz_mcp.literal(host.answer(session, request)),
+            _ => std.json.Value.Null,
+        }
+    }
+}
+
+priv fn call_line(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}" }
+
+priv fn stdio_story() needs { DemoHost, std.tasks.Tasks } {
+    let listed = reply_to(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+    assert at(listed, "result.tools").len() == 10
+    let missing = reply_to(call_line("request_authoring_proposal", "{}"))
+    assert at(missing, "error").encode() == r#"{"code":-32601,"message":"tools/call"}"#
+    let unknown = reply_to(call_line("inspect_project", r#"{"project_id":"synthetic-healthcare","tenant_id":"other"}"#))
+    assert at(unknown, "result").encode() == r#"{"content":[{"type":"text","text":"MCP_INVALID_ARGUMENT"}],"isError":true}"#
+    let found = reply_to(call_line("inspect_project", r#"{"project_id":"synthetic-healthcare"}"#))
+    assert at(found, "result.isError").encode() == "false" && at(found, "result.structuredContent.project_id").encode() == "\"synthetic-healthcare\""
+}
+
+priv fn tell(options: Options, story: Story) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError, Refusal } {
+    let setup = prepare_demo(options)?
+    provide { DemoWorld.Memory(setup.state), dv.service_insight.DocumentRecords.Memory, AuditLog.File(options.audit ?? "/calls.jsonl") } {
+        load_documents(setup.documents)?
+        provide {
+            DemoAuthority, DemoRegistry, DemoStore, DemoInsightAuthority, DemoInsightStore, dv.service_insight.Objects.Memory, dv.service_insight.AnalysisRecords.Artifacts,
+            dv.service_insight.SourceObserver.Absent, DemoAnalysis, DemoKnowledge, dv.service_authoring.Clock.System,
+            dv.service_authoring.HeadCache.Memory, dv.service_authoring.KnowledgeRepository.Absent, dv.service_authoring.KnowledgeRead.Absent,
+            dv.service_authoring.EnterpriseSearch.Absent, dv.service_authoring.KnowledgeSearch.Absent, dv.service_authoring.AnalysisAgent.Absent, DemoDashboard
+        } {
+            match story {
+                .Intelligence => intelligence_story()?,
+                .Generated { digest, revenue } => generated_story(digest, revenue)?,
+                .Proposal => proposal_story()?,
+                .Stdio => stdio_story(),
+            }
+        }
+    }
+}
+
+priv fn logged(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    [dv.dataviz_mcp.literal(line) for line in dv.pycompat.splitlines(std.sys.Fs.read_text(path)?)]
+}
+
+test "intelligence filters before aggregation and only audits metadata" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let options = Options.standard(false)
+        options.audit = .Some("/logs/deep/calls.jsonl")
+        create_audit_log("/logs/deep/calls.jsonl")?
+        tell(options, .Intelligence)?
+        assert (try create_audit_log("/logs/deep/calls.jsonl")).is_err()
+        let text = std.sys.Fs.read_text("/logs/deep/calls.jsonl")?
+        assert !text.contains("private_alias") && !text.contains("do_not_log")
+        let lines = logged("/logs/deep/calls.jsonl")?
+        assert lines.len() == 5
+        for i in 0..5 {
+            let keys = std.text.join(dv.dataviz_mcp.keys_of(lines[i]), " ")
+            assert keys == if i == 4 { "timestamp_utc tool error_code" } else { "timestamp_utc tool" }
+        }
+    }
+}
+
+priv fn generated_matches(seed: u32, days: u32, digest: str, revenue: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError, Refusal } {
+    let options = Options.standard(true)
+    options.seed = seed
+    options.days = days
+    tell(options, .Generated { digest: digest.clone(), revenue })?
+}
+
+test "short generated content matches and governs queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        generated_matches(42, 1, "3501e76f8f79c879458f677abbf4e9845b5a3d3fe857abd8e378c0a88b356cd3", 3001000)?
+        generated_matches(0, 2, "0421953db008c6e4fb2b6ef68c37e9f3ec4cb9b9bad7c307cbd3d89888beb4a9", 5500000)?
+    }
+}
+
+test "quarterly generated content matches and governs queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        generated_matches(42, 90, "fd6e798a4012bc5b5a24a18c6f5b841760a5586f61a89fc2ab085a4eae511053", 236617000)?
+        generated_matches(1847, 90, "6071ee8b294d9aa3364ce8adac05c978d3f15b7dd0d63d5fbeeef2ac89d2f730", 238812000)?
+    }
+}
+
+test "yearly generated content matches and governs queries" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        generated_matches(4294967295, 366, "67ad53164c38460f273ef76fabd0f37c810df6e1cfd1dace1d22d9e4022a13a1", 949585000)?
+    }
+}
+
+test "a pending proposal round trips without changing the head" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let options = Options.standard(true)
+        options.days = 1
+        options.clinic = .Some("CLINIC-B")
+        options.audit = .Some("/audit.jsonl")
+        tell(options, .Proposal)?
+        assert !std.sys.Fs.read_text("/audit.jsonl")?.contains("Clinic capacity")
+        for entry in logged("/audit.jsonl")? {
+            assert dv.dataviz_mcp.keys_of(entry).len() == 4
+            assert at(entry, "kind").encode() == "\"synthetic\"" && at(entry, "outcome").encode() == "\"ok\""
+        }
+    }
+}
+
+test "the stdio host serves the closed synthetic catalog" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let options = Options.standard(true)
+        options.days = 1
+        tell(options, .Stdio)?
+    }
+}
+
+test "synthetic catalogs are closed and do not expose publication" {
+    for healthcare in [true, false] {
+        let expected = common_tools()
+        if healthcare { for name in healthcare_tools() { expected.push(name.clone()) } }
+        let listed: Vec<str> = []
+        for tool in demo_tools(healthcare) {
+            listed.push(tool.name.clone())
+            assert dv.dataviz_mcp.member(tool.input_schema, "additionalProperties").encode() == "false"
+        }
+        expected.sort()
+        listed.sort()
+        assert listed == expected && listed.len() == if healthcare { 10 } else { 6 }
+    }
+}

@@ -1,0 +1,301 @@
+namespace dv.dataviz_mcp
+
+pub const MODERN_VERSION: str = "2026-07-28"
+pub const DEFAULT_HTTP_VERSION: str = "2025-03-26"
+
+priv const FALLBACK_VERSION: str = "2025-11-25"
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+priv const SERVER_INFO_KEY: str = "io.modelcontextprotocol/serverInfo"
+priv const COMMON_INSTRUCTIONS: str = "Use a closed set of typed query ASTs only. Never send free-form SQL, secrets or identity. Cite project, version and snapshot. Read passages with knowledge_search and knowledge_get_document. Before editing, check search_visual_capabilities and inspect_project.custom_visual_capabilities (arc uses theta_role and color_role). Validate and preview against the current head. Submit pending proposals awaiting human approval. Direct edits require the apply_authoring permission and normal cost. Never publish, approve or roll back."
+
+pub enum Identity {
+    Configured { token: str }
+    PerRequest
+}
+
+pub enum McpHost {
+    Fixture
+    Service { toolbox: Toolbox, identity: Identity }
+    Local { server: LocalServer }
+}
+
+pub struct LocalServer {
+    pub name: str
+    pub version: str
+    pub instructions: str
+    pub tools: Vec<Tool>
+}
+
+pub enum LocalReply {
+    Structured { payload: std.json.Value }
+    Refused { reason: str }
+}
+
+pub struct Session {
+    pub peer_version: Option<str>
+    pub metadata_required: bool
+    pub token: Option<str>
+}
+
+pub fn known_versions() -> Vec<str> { ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] }
+
+pub fn is_known_version(version: str) -> bool { known_versions().contains(version) }
+
+pub fn negotiate_version(requested: str) -> str {
+    if is_known_version(requested) && requested < MODERN_VERSION { requested.clone() } else { FALLBACK_VERSION }
+}
+
+pub fn meta_version(request: RpcRequest) -> Option<str> { text_member(request.meta, VERSION_KEY) }
+
+pub fn missing_metadata(request: RpcRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    if meta_version(request).is_none() { out.push(VERSION_KEY.clone()) }
+    if !is_client_capabilities(member(request.meta, CAPABILITIES_KEY)) { out.push(CAPABILITIES_KEY.clone()) }
+    out
+}
+
+pub fn missing_metadata_fault(missing: Vec<str>) -> RpcFault {
+    rpc_fault(-32602, "request _meta is missing or has malformed required fields: ${std.text.join(missing, ", ")}")
+}
+
+pub fn unsupported_version_fault(requested: str) -> RpcFault {
+    let data = Record.new()
+    data.put("requested", text(requested))
+    data.put("supported", texts(known_versions()))
+    RpcFault { code: -32022, message: "Unsupported protocol version", data: data.finish() }
+}
+
+priv fn discovery_hint(mode: ToolsMode) -> str {
+    match mode {
+        .Code => "Batch related reads in tool_call.steps, including independent ones. Use tool_search for brief signatures. Use tool_call with name and arguments for other actions. ",
+        .Adaptive | .Compact => "Prefer tool_chain for related reads. Use tool_search for other schemas, then tool_call with name and arguments. ",
+        .Full => "",
+    }
+}
+
+pub fn McpHost.server_info(host: McpHost) -> std.json.Value {
+    let out = Record.new()
+    match host {
+        .Fixture => {
+            out.put("name", text("dataviz-mcp-experiment"))
+            out.put("version", text("0.1.0"))
+        }
+        .Service { .. } => {
+            out.put("name", text("dataviz"))
+            out.put("title", text("DataVIZ"))
+            out.put("version", text(MCP_SERVER_VERSION))
+        }
+        .Local { server } => {
+            out.put("name", text(server.name))
+            out.put("version", text(server.version))
+        }
+    }
+    out.finish()
+}
+
+priv fn McpHost.capabilities(host: McpHost) -> std.json.Value {
+    match host {
+        .Fixture | .Local { .. } => literal(r#"{"tools":{}}"#),
+        .Service { .. } => literal(r#"{"tools":{"listChanged":false}}"#),
+    }
+}
+
+priv fn McpHost.instructions(host: McpHost) -> str {
+    match host {
+        .Fixture => FIXTURE_INSTRUCTIONS,
+        .Local { server } => server.instructions.clone(),
+        .Service { toolbox, identity } => {
+            let source: str = match identity {
+                .Configured { .. } => "the server-configured OIDC token",
+                .PerRequest => "the per-request OIDC bearer token",
+            }
+            "DataVIZ governed BI. ${discovery_hint(toolbox.mode)}Identity comes from $source. $COMMON_INSTRUCTIONS"
+        }
+    }
+}
+
+priv fn McpHost.resolve_token(host: McpHost, session: Session) -> str fails { ToolFailure } {
+    let .Service { identity, .. } = host else { return "" }
+    match identity {
+        .Configured { token } => token.clone(),
+        .PerRequest => {
+            let .Some(found) = session.token else {
+                fail failure("MCP_AUTH_EXPIRED", "Authentication has expired or was rejected.")
+            }
+            found.clone()
+        }
+    }
+}
+
+priv fn McpHost.require_token(host: McpHost, session: Session) -> str fails { RpcFault } {
+    host.resolve_token(session) catch { problem => fail rpc_fault(-32600, problem.format_text()) }
+}
+
+priv fn cacheable_list(modern: bool, key: str, items: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    if modern {
+        out.put("resultType", text("complete"))
+        out.put("ttlMs", number(0))
+        out.put("cacheScope", text("private"))
+    }
+    out.put(key, items.clone())
+    out.finish()
+}
+
+priv fn McpHost.initialize_result(host: McpHost, requested: str) -> std.json.Value {
+    let out = Record.new()
+    out.put("protocolVersion", text(negotiate_version(requested)))
+    out.put("capabilities", host.capabilities())
+    out.put("serverInfo", host.server_info())
+    out.put("instructions", text(host.instructions()))
+    out.finish()
+}
+
+priv fn McpHost.discover_result(host: McpHost) -> std.json.Value {
+    let out = Record.new()
+    out.put("resultType", text("complete"))
+    out.put("supportedVersions", texts(known_versions()))
+    out.put("capabilities", host.capabilities())
+    out.put("instructions", text(host.instructions()))
+    out.put("ttlMs", number(0))
+    out.put("cacheScope", text("private"))
+    out.put("_meta", single(SERVER_INFO_KEY, host.server_info()))
+    out.finish()
+}
+
+priv fn McpHost.advertised(host: McpHost) -> std.json.Value {
+    match host {
+        .Fixture => fixture_tools(),
+        .Service { toolbox, .. } => list([tool.to_json() for tool in toolbox.advertised]),
+        .Local { server } => list([tool.to_json() for tool in server.tools]),
+    }
+}
+
+pub fn tool_result(reply: ToolReply, modern: bool) -> std.json.Value {
+    let shown: str = match reply.failure {
+        .Some(problem) => problem.format_text(),
+        .None => reply.payload.encode(),
+    }
+    content_result(shown, .Some(reply.payload.clone()), reply.failure.is_some(), modern)
+}
+
+pub fn local_result(reply: LocalReply, modern: bool) -> std.json.Value {
+    match reply {
+        .Structured { payload } => content_result(payload.encode(), .Some(payload.clone()), false, modern),
+        .Refused { reason } => content_result(reason, .None, true, modern),
+    }
+}
+
+priv fn content_result(shown: str, structured: Option<std.json.Value>, refused: bool, modern: bool) -> std.json.Value {
+    let block = Record.new()
+    block.put("type", text("text"))
+    block.put("text", text(shown))
+    let out = Record.new()
+    if modern { out.put("resultType", text("complete")) }
+    out.put("content", list([block.finish()]))
+    if structured is .Some(payload) { out.put("structuredContent", payload.clone()) }
+    out.put("isError", flag(refused))
+    out.finish()
+}
+
+priv fn call_arguments(params: std.json.Value) -> std.json.Value {
+    let given = member(params, "arguments")
+    if given.is_null() { Record.new().finish() } else { given }
+}
+
+priv fn call_local(server: LocalServer, params: std.json.Value, modern: bool) -> std.json.Value needs { Backend } fails { RpcFault } {
+    let name = text_member(params, "name") ?? ""
+    if find_tool(server.tools, name).is_none() { fail rpc_fault(-32601, "tools/call") }
+    local_result(Backend.call_local(name, call_arguments(params)), modern)
+}
+
+priv fn McpHost.call_tool(host: McpHost, session: Session, params: std.json.Value) -> ToolReply
+    needs { Backend, std.tasks.Tasks } fails { RpcFault } {
+    let name = text_member(params, "name") ?? ""
+    let args = call_arguments(params)
+    let .Service { toolbox, .. } = host else {
+        return call_fixture(name, args) catch { problem => fail rpc_fault(problem.code, problem.message) }
+    }
+    let resolved: Result<str, ToolFailure> = try host.resolve_token(session)
+    match resolved {
+        .Ok(token) => call_tool_by_name(toolbox, name, args, token) catch {
+            problem => fail rpc_fault(problem.code, problem.message)
+        },
+        .Err(problem) => failure_reply(problem, false),
+    }
+}
+
+priv fn custom_fault(method: str) -> RpcFault {
+    if method == "tools/call" {
+        rpc_fault(-32602, "Expected a tool name and an arguments object.")
+    } else {
+        rpc_fault(-32601, "Method not found")
+    }
+}
+
+priv fn empty_result() -> std.json.Value { Record.new().finish() }
+
+priv fn completion_result(modern: bool) -> std.json.Value {
+    let out = Record.new()
+    if modern { out.put("resultType", text("complete")) }
+    out.put("completion", single("values", list([])))
+    out.finish()
+}
+
+priv fn McpHost.dispatch(host: McpHost, session: Session, request: RpcRequest, modern: bool, legacy: bool) -> std.json.Value
+    needs { Backend, std.tasks.Tasks } fails { RpcFault } {
+    match request.method {
+        "initialize" => host.initialize_result(text_member(request.params, "protocolVersion") ?? ""),
+        "server/discover" => {
+            let _ = host.require_token(session)?
+            host.discover_result()
+        }
+        "ping" => {
+            if !legacy { fail rpc_fault(-32601, request.method) }
+            empty_result()
+        }
+        "completion/complete" => completion_result(modern),
+        "prompts/list" => cacheable_list(modern, "prompts", list([])),
+        "resources/list" => cacheable_list(modern, "resources", list([])),
+        "resources/templates/list" => cacheable_list(modern, "resourceTemplates", list([])),
+        "tools/list" => {
+            let _ = host.require_token(session)?
+            cacheable_list(modern, "tools", host.advertised())
+        }
+        "tools/call" => {
+            if host is .Local { server } { return call_local(server, request.params, modern)? }
+            tool_result(host.call_tool(session, request.params)?, modern)
+        }
+        _ => fail rpc_fault(-32601, request.method),
+    }
+}
+
+pub fn McpHost.handle(host: McpHost, session: Session, request: RpcRequest) -> std.json.Value
+    needs { Backend, std.tasks.Tasks } fails { RpcFault } {
+    let typed = is_typed_request(request)
+    let declared = meta_version(request)
+    let negotiates = !(typed && request.method == "initialize")
+    if negotiates && declared is .Some(version) {
+        if !is_known_version(version) { fail unsupported_version_fault(version) }
+    }
+    let declares_modern = (declared ?? "") >= MODERN_VERSION
+    let requires_metadata = negotiates
+        && (typed && request.method == "server/discover" || session.metadata_required || declares_modern)
+    if requires_metadata {
+        let missing = missing_metadata(request)
+        if !missing.is_empty() { fail missing_metadata_fault(missing) }
+    }
+    let version: str = if declared is .Some(found) { found.clone() } else { session.peer_version.clone() ?? "" }
+    let modern = version >= MODERN_VERSION
+    if !typed { fail custom_fault(request.method) }
+    host.dispatch(session, request, modern, !requires_metadata && !modern)?
+}
+
+pub fn McpHost.answer(host: McpHost, session: Session, request: RpcRequest) -> str needs { Backend, std.tasks.Tasks } {
+    let outcome: Result<std.json.Value, RpcFault> = try host.handle(session, request)
+    match outcome {
+        .Ok(result) => result_frame(request.id, result),
+        .Err(fault) => fault_frame(.Some(request.id.clone()), fault),
+    }
+}

@@ -1,0 +1,310 @@
+namespace dv.service_http
+
+priv enum Work {
+    Exchange { seat: u64, raw: i32, received: std.bytes.Bytes, head: RequestHead }
+    Stream { seat: u64, stream: u32, body: u64, request: Request }
+}
+
+priv enum Mail {
+    Answered { seat: u64, received: std.bytes.Bytes, out: Outgoing, progress: Progress, close: bool, linger: bool }
+    Replied { seat: u64, stream: u32, head_only: bool, response: Response }
+    Consumed { seat: u64, stream: u32, count: u64 }
+}
+
+priv struct BodyBox {
+    bytes: std.bytes.Bytes
+    ended: bool
+    broken: bool
+    reader: Option<u64>
+}
+
+priv enum BoxRead {
+    Taken { count: u64 }
+    Waiting
+    Broken
+}
+
+priv shareable service Desk {
+    fn hand(move work: Work);
+    fn next(worker: u64) -> Option<Work> from {};
+    fn pass(worker: u64, move item: Work);
+    fn passed(worker: u64) -> Option<Work> from {};
+    fn close();
+    fn post(move letter: Mail);
+    fn collect() -> Vec<Mail> from {};
+    fn open_box(id: u64, ended: bool);
+    fn drop_box(id: u64);
+    fn fill_box(id: u64, bytes: [u8], ended: bool, broken: bool) -> bool;
+    fn take(id: u64, bell: u64, mut into: std.bytes.Bytes, max: u64) -> BoxRead;
+    fn wait(bell: u64, timeout: u64);
+}
+
+priv struct Crew {
+    idle: Vec<u64>
+    spare: Option<u64>
+    started: u64
+    queued: std.VecDeque<Work>
+    urgent: std.VecDeque<Work>
+    heavy: Vec<bool>
+    running: u64
+    limit: u64
+    closed: bool
+}
+
+priv fn new_crew(workers: u64) -> Crew {
+    Crew {
+        idle: [], spare: .None, started: 0, queued: std.VecDeque.new<Work>(), urgent: std.VecDeque.new<Work>(), heavy: Vec.filled<bool>(workers, false), running: 0,
+        limit: workers - std.num.min<u64>(LIGHT_WORKERS, workers / 4), closed: false,
+    }
+}
+
+priv fn is_light(work: Work) -> bool {
+    match work {
+        .Exchange { head, .. } => needs_no_database(head.request),
+        .Stream { request, .. } => needs_no_database(request),
+    }
+}
+
+priv fn needs_no_database(request: Request) -> bool { request.method == "OPTIONS" || request.path == "/healthz" || request.path == "/metrics" }
+
+priv fn take_worker(mut crew: Crew) -> Option<u64> {
+    if (try crew.idle.pop()) is .Ok(worker) { return .Some(worker) }
+    std.mem.replace<Option<u64>>(mut crew.spare, .None)
+}
+
+priv fn begin_heavy(mut crew: Crew, worker: u64) {
+    crew.heavy[worker] = true
+    crew.running += 1
+}
+
+priv enum Turn {
+    Work { item: Work }
+    Wait
+    Stop
+}
+
+priv fn idle_or_queue(mut crew: Crew, mut parcel: Vec<Work>) -> Option<u64> {
+    let light = parcel.len() == 1 && is_light(parcel[0])
+    if (light || crew.running < crew.limit) && take_worker(mut crew) is .Some(worker) {
+        if !light { begin_heavy(mut crew, worker) }
+        return .Some(worker)
+    }
+    while (try parcel.pop()) is .Ok(held) { if light { crew.urgent.push_back(held) } else { crew.queued.push_back(held) } }
+    .None
+}
+
+priv fn take_turn(mut crew: Crew, worker: u64) -> Turn {
+    let fresh = worker == crew.started
+    if fresh { crew.started += 1 }
+    if crew.heavy[worker] {
+        crew.heavy[worker] = false
+        crew.running -= 1
+    }
+    if crew.urgent.pop_front() is .Some(item) { return Turn.Work { item } }
+    if crew.running < crew.limit && crew.queued.pop_front() is .Some(item) {
+        begin_heavy(mut crew, worker)
+        return Turn.Work { item }
+    }
+    if crew.closed { return .Stop }
+    if fresh { crew.spare = .Some(worker) } else { crew.idle.push(worker) }
+    .Wait
+}
+
+priv layer Desk.Shared(
+    crew: std.sync.Mutex<Crew>, lines: Vec<std.sync.Channel<Work>>, mail: std.sync.Mutex<Vec<Mail>>, boxes: std.sync.Mutex<std.BTreeMap<u64, BodyBox>>,
+    bells: Vec<std.sync.Channel<bool>>, waker: std.sys.Waker
+): Desk {
+    fn hand(move item: Work) {
+        let parcel: Vec<Work> = [move item]
+        let chosen: Option<u64> = crew.with(|mut held: Crew| -> Option<u64> { idle_or_queue(mut held, mut parcel) })
+        if chosen is .Some(worker) {
+            while (try parcel.pop()) is .Ok(held) { let _ = Vec.view_linear<std.sync.Channel<Work>>(lines)[worker].send(held) }
+        }
+    }
+
+    fn next(worker: u64) -> Option<Work> {
+        let turn: Turn = crew.with(|mut held: Crew| -> Turn { take_turn(mut held, worker) })
+        match move turn {
+            .Work { item } => .Some(item),
+            .Wait => (try Vec.view_linear<std.sync.Channel<Work>>(lines)[worker].recv()).ok(),
+            .Stop => .None,
+        }
+    }
+
+    fn pass(worker: u64, move item: Work) { let _ = Vec.view_linear<std.sync.Channel<Work>>(lines)[worker].send(item) }
+
+    fn passed(worker: u64) -> Option<Work> { (try Vec.view_linear<std.sync.Channel<Work>>(lines)[worker].recv()).ok() }
+
+    fn close() {
+        crew.with({ mut held => held.closed = true })
+        for i in 0..Vec.view_linear<std.sync.Channel<Work>>(lines).len() { Vec.view_linear<std.sync.Channel<Work>>(lines)[i].close() }
+    }
+
+    fn post(move letter: Mail) {
+        let parcel: Vec<Mail> = [move letter]
+        mail.with({ mut letters =>
+            while (try parcel.pop()) is .Ok(held) { letters.push(held) }
+        })
+        waker.wake()
+    }
+
+    fn collect() -> Vec<Mail> { mail.with(|mut letters: Vec<Mail>| -> Vec<Mail> { std.mem.replace<Vec<Mail>>(mut letters, []) }) }
+
+    fn open_box(id: u64, ended: bool) {
+        boxes.with({ mut held => held.insert(id, BodyBox { bytes: std.bytes.Bytes.new(), ended, broken: false, reader: .None }) })
+    }
+
+    fn drop_box(id: u64) { boxes.with({ mut held => { let _ = held.remove(id) } }) }
+
+    fn fill_box(id: u64, bytes: [u8], ended: bool, broken: bool) -> bool {
+        let reader: Option<u64> = .None
+        let known = false
+        boxes.with({ mut held =>
+            if held.remove(id) is .Some(found) {
+                known = true
+                found.bytes.push_bytes(bytes)
+                found.ended = found.ended || ended
+                found.broken = found.broken || broken
+                reader = found.reader
+                found.reader = .None
+                held.insert(id, found)
+            }
+        })
+        if reader is .Some(bell) { let _ = Vec.view_linear<std.sync.Channel<bool>>(bells)[bell].try_send(true) }
+        known
+    }
+
+    fn take(id: u64, bell: u64, mut into: std.bytes.Bytes, max: u64) -> BoxRead {
+        let outcome: BoxRead = .Broken
+        boxes.with({ mut held =>
+            if held.remove(id) is .Some(found) {
+                outcome = take_from_box(mut found, bell, mut into, max)
+                held.insert(id, found)
+            }
+        })
+        outcome
+    }
+
+    fn wait(bell: u64, timeout: u64) { let _ = Vec.view_linear<std.sync.Channel<bool>>(bells)[bell].recv_timeout(timeout) }
+}
+
+priv fn take_from_box(mut found: BodyBox, bell: u64, mut into: std.bytes.Bytes, max: u64) -> BoxRead {
+    if !found.bytes.is_empty() {
+        let count = std.num.min(max, found.bytes.len())
+        into.push_bytes(found.bytes.view_of()[0..count])
+        found.bytes.consume(count)
+        return .Taken { count }
+    }
+    if found.broken { return .Broken }
+    if found.ended { return .Taken { count: 0 } }
+    found.reader = .Some(bell)
+    .Waiting
+}
+
+priv layer RequestBody.Stream(seat: u64, stream: u32, id: u64, bell: u64): RequestBody needs { Desk, std.sys.Clock } {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault } {
+        loop {
+            match Desk.take(id, bell, mut into, max) {
+                .Broken => fail BodyFault.Broken,
+                .Taken { count } => {
+                    if count > 0 { Desk.post(Mail.Consumed { seat, stream, count }) }
+                    return count
+                }
+                .Waiting => {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { fail BodyFault.Timeout }
+                    Desk.wait(bell, deadline - now)
+                }
+            }
+        }
+    }
+}
+
+priv layer RequestBody.Socket(wire: std.sync.Mutex<Wire>): RequestBody needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn read(mut into: std.bytes.Bytes, max: u64, deadline: u64) -> u64 fails { BodyFault } {
+        let outcome: Result<u64, BodyFault> = wire.with(|mut held: Wire| -> Result<u64, BodyFault> { try read_wire(mut held, mut into, max, deadline) })
+        outcome?
+    }
+}
+
+priv fn respond_on(settings: Settings, request: Request, line: std.sync.Mutex<Wire>) -> Response needs { Backend, std.sys.Net, std.sys.Poll } {
+    provide { RequestBody.Socket(line) } { respond_to(settings, request) }
+}
+
+priv fn answer_exchange(settings: Settings, seat: u64, raw: i32, move received: std.bytes.Bytes, move head: RequestHead)
+    needs { Backend, Desk, std.sys.Net, std.sys.Poll, Shutdown } {
+    let RequestHead { request, modern, keep_alive, chunked, content_length, wants_continue, .. } = head
+    let line = std.sync.Mutex.new<Wire>(Wire {
+        raw,
+        received: move received,
+        decoded: std.bytes.Bytes.new(),
+        remaining: content_length,
+        chunked,
+        decoder: http.ChunkedDecoder.new(),
+        wants_continue,
+        broken: false,
+    })
+    let response = respond_on(settings, request, line)
+    let wire = line.into_inner()
+    let read = finish_unread(mut wire)
+    let close = !keep_alive || !read || Shutdown.requested()
+    let sends_body = has_length(response.status) && request.method != "HEAD"
+    let head = response_head(response, modern, close)
+    let Response { body, .. } = response
+    let out = Outgoing { head: move head, body: if sends_body { body } else { std.bytes.Bytes.new() }, at: 0 }
+    let progress = send_out(raw, mut out)
+    let Wire { received: rest, .. } = wire
+    Desk.post(Mail.Answered { seat, received: rest, out, progress, close, linger: !read })
+}
+
+priv fn answer_stream(settings: Settings, seat: u64, stream: u32, body: u64, bell: u64, request: Request)
+    needs { Backend, Desk } {
+    let response = provide { RequestBody.Stream(seat, stream, body, bell) } { respond_to(settings, request) }
+    Desk.drop_box(body)
+    Desk.post(Mail.Replied { seat, stream, head_only: request.method == "HEAD", response })
+}
+
+priv fn handle_work(settings: Settings, bell: u64, move item: Work) needs { Backend, Desk, std.sys.Net, std.sys.Poll, Shutdown } {
+    match move item {
+        .Exchange { seat, raw, received, head } => {
+            if dv.service_core.Callers.arrive(seat) {
+                answer_exchange(settings, seat, raw, move received, move head)
+                dv.service_core.Callers.finish()
+            } else {
+                Desk.post(Mail.Answered { seat, received, out: nothing_out(), progress: .Broken, close: true, linger: false })
+            }
+        }
+        .Stream { seat, stream, body, request } => {
+            let _ = dv.service_core.Callers.arrive(seat)
+            answer_stream(settings, seat, stream, body, bell, request)
+            dv.service_core.Callers.finish()
+        }
+    }
+}
+
+priv fn serve_desk(settings: Settings, bell: u64) needs { Backend, Desk, std.sys.Net, std.sys.Poll, Shutdown } {
+    let next = Desk.passed(bell)
+    while move next is .Some(item) {
+        handle_work(settings, bell, move item)
+        next = Desk.next(bell)
+    }
+}
+
+priv fn serve_crew(settings: Settings, bell: u64, count: u64) needs { Backend, Desk, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Shutdown } {
+    let next = Desk.next(bell)
+    let .Some(first) = move next else { return () }
+    Desk.pass(bell, move first)
+    if bell + 1 == count { return serve_desk(settings, bell) }
+    scope {
+        let worker = fork { serve_desk(settings, bell) }
+        serve_crew(settings, bell + 1, count)
+        worker.join_ok()
+    }
+}
+
+priv fn serve_at(
+    settings: Settings, listener: std.os.Fd, mut poller: std.sys.Poller, workers: u64, crew: std.sync.Mutex<Crew>, lines: Vec<std.sync.Channel<Work>>, mail: std.sync.Mutex<Vec<Mail>>,
+    boxes: std.sync.Mutex<std.BTreeMap<u64, BodyBox>>, bells: Vec<std.sync.Channel<bool>>, waker: std.sys.Waker
+) needs { Backend, std.sys.Net, std.sys.Poll, std.tasks.Tasks, Shutdown } {
+    provide { Desk.Shared(crew, lines, mail, boxes, bells, waker) } { serve_with(workers, settings, listener, mut poller) }
+}

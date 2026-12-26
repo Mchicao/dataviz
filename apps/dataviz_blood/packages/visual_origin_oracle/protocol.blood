@@ -1,0 +1,73 @@
+namespace dv.visual_origin_oracle
+
+pub const PROTOCOL: str = "dataviz.visual_origin_oracle.v1"
+pub const MAX_XML_BYTES: u64 = 16777216
+pub const MAX_INPUT_BYTES: u64 = 25165824
+pub const MAX_OUTPUT_BYTES: u64 = 16777216
+pub const MAX_MEMBER_BYTES: u64 = 4096
+priv const MAX_JSON_DEPTH: u64 = 4
+priv const MAX_JSON_NODES: u64 = 16
+
+priv fn require_keys(given: std.json.Value, keys: Vec<str>) fails { Rejected } {
+    if given.len() != keys.len() { fail refused("bad_request_keys") }
+    for key in keys {
+        if given.get_view(key).is_none() { fail refused("bad_request_keys") }
+    }
+}
+
+priv fn string_field(given: std.json.Value, key: str, limit: u64) -> str fails { Rejected } {
+    if given.get_view(key) is .Some(value) && value.as_str() is .Some(text) {
+        if text.len() > limit { fail refused("string_budget") }
+        return text
+    }
+    fail refused("bad_string_field")
+}
+
+priv fn answer(status: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", text_json(PROTOCOL))
+    out.push("status", text_json(status))
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn captions_json(xml: str) -> std.json.Value fails { Rejected } {
+    let doc = parse_document(xml)?
+    let out = std.json.object()
+    for (name, caption) in parameter_captions(doc, doc.root_element()) { out.push(name, text_json(caption)) }
+    out.finish()
+}
+
+priv fn execute(input: [u8]) -> std.json.Value fails { Rejected } {
+    if input.len() > MAX_INPUT_BYTES { fail refused("input_budget") }
+    let limits = dv.json.Limits {
+        max_depth: MAX_JSON_DEPTH,
+        max_nodes: MAX_JSON_NODES,
+        max_string: MAX_XML_BYTES,
+        max_number_len: 4400,
+    }
+    let request = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail refused(reason) }
+    if !request.is_object() { fail refused("bad_request") }
+    if !(request.get_view("protocol") is .Some(value) && value.as_str() is .Some(text) && text == PROTOCOL) {
+        fail refused("protocol_mismatch")
+    }
+    let .Some(named) = request.get_view("op") else { fail refused("missing_op") }
+    let .Some(op) = named.as_str() else { fail refused("missing_op") }
+    if op == "parameter_captions" {
+        require_keys(request, ["protocol", "op", "xml"])?
+        return answer("ok", "captions", captions_json(string_field(request, "xml", MAX_XML_BYTES)?)?)
+    }
+    if op == "extract_origin_plan" {
+        require_keys(request, ["protocol", "op", "xml", "workbook_member"])?
+        let xml = string_field(request, "xml", MAX_XML_BYTES)?
+        return answer("ok", "plan", extract_plan(xml, string_field(request, "workbook_member", MAX_MEMBER_BYTES)?)?)
+    }
+    fail refused("unsupported_op")
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { execute(input)? } catch {
+        Rejected { reason } => answer("rejected", "reason", text_json(reason))
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

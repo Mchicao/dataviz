@@ -1,0 +1,274 @@
+namespace dv.dataviz_worker
+
+priv const WORKBOOK: str = """
+    <workbook><datasources><datasource name='ds'>
+    <column name='[Region]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Sales]' datatype='real' role='measure' type='quantitative'/>
+    <column name='[Double]' datatype='real' role='measure' type='quantitative'><calculation class='tableau' formula='[Sales] * 2'/></column>
+    </datasource></datasources><worksheets>
+    <worksheet name='Lowest'><table><view><datasource-dependencies datasource='ds'/>
+    <filter class='quantitative' column='[ds].[none:Sales:qk]' included-values='in-range-or-null'><min>1</min><max>5</max></filter></view>
+    <rows>[ds].[none:Region:nk]</rows><cols>[ds].[min:Sales:qk]</cols></table></worksheet>
+    <worksheet name='Highest'><table><view><datasource-dependencies datasource='ds'/></view>
+    <rows>[ds].[none:Region:nk]</rows><cols>[ds].[max:Double:qk]</cols></table></worksheet>
+    <worksheet name='Listed'><table><view><datasource-dependencies datasource='ds'>
+    <column-instance column='[Sales]' derivation='Sum' name='[sum:Sales:qk]' pivot='key' type='quantitative'/>
+    <column-instance column='[Double]' derivation='Sum' name='[sum:Double:qk]' pivot='key' type='quantitative'/></datasource-dependencies></view>
+    <panes><pane><mark class='Text'/><encodings><text column='[ds].[Multiple Values]'/></encodings></pane></panes>
+    <rows>[ds].[none:Region:nk]</rows><cols>[ds].[:Measure Names]</cols></table></worksheet>
+    </worksheets><dashboards><dashboard name='Main'><zones>
+    <zone id='1' name='Lowest' type-v2='worksheet' x='0' y='0' w='50000' h='50000'/>
+    <zone id='2' type-v2='dashboard-object' x='50000' y='0' w='10000' h='5000'><button action='tabdoc:goto-sheet window-id=&quot;{0A}&quot;'><button-visual-state><caption>See more</caption></button-visual-state></button></zone>
+    </zones></dashboard></dashboards>
+    <windows><window class='worksheet' name='Highest'><simple-id uuid='{0A}'/></window></windows></workbook>
+    """
+
+priv const BLENDED_SOURCES: str = """
+    <datasources>
+    <datasource name='Sales'>
+    <column name='[Region]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Product]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Amount]' datatype='real' role='measure' type='quantitative'/>
+    <column name='[Attainment]' datatype='real' role='measure' type='quantitative'>
+    <calculation class='tableau' formula='SUM([Amount]) / SUM([Targets].[Goal])'/></column></datasource>
+    <datasource name='Targets'>
+    <column name='[Region]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Kind]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Goal]' datatype='real' role='measure' type='quantitative'/></datasource>
+    </datasources>
+    """
+
+priv fn blended_sheet(name: str, linked: str, view: str, rows: str, columns: str) -> str {
+    "<worksheet name='$name'><table><view><datasources><datasource name='Sales'/><datasource name='Targets'/></datasources><datasource-dependencies datasource='Targets'>$linked<column-instance column='[Goal]' derivation='Sum' name='[sum:Goal:qk]' type='quantitative'/></datasource-dependencies><datasource-dependencies datasource='Sales'/>$view</view><rows>$rows</rows><cols>$columns</cols></table></worksheet>"
+}
+
+priv fn blended_workbook() -> str {
+    let place = "<column-instance column='[Region]' derivation='None' name='[none:Region:nk]' type='nominal'/>"
+    let kind = "<column-instance column='[Kind]' derivation='None' name='[none:Kind:nk]' type='nominal'/>"
+    let filter = "<filter class='categorical' column='[Targets].[none:Kind:nk]' context='true'><groupfilter function='member' level='[none:Kind:nk]' member='&quot;Base&quot;'/></filter>"
+    let by_region = "[Sales].[none:Region:nk]"
+    let by_product = "[Sales].[none:Product:nk]"
+    let goal = "[Targets].[sum:Goal:qk]"
+    let sheets: Vec<str> = [
+        blended_sheet("Blended", "$place$kind", filter, by_region, goal), blended_sheet("Mixed", place, "", by_region, "[Sales].[usr:Attainment:qk]"),
+        blended_sheet("Unlinked", "", "", by_product, goal), blended_sheet("Outside", place, "", by_product, goal),
+        blended_sheet("Secondary", "$place$kind", "", "([Sales].[none:Region:nk] / [Targets].[none:Kind:nk])", goal),
+    ]
+    "<workbook>${trimmed(BLENDED_SOURCES)}<worksheets>${std.text.join(sheets, "")}</worksheets></workbook>"
+}
+
+priv fn compiled_workbook(xml: str) -> dv.service_migration.SourceAstCompilation needs { dv.service_migration.TableauImport, dv.service_migration.SourceAstCompiler } fails { dv.service_core.ServiceError } {
+    let provenance = dv.service_migration.Provenance.new("book.twb", "a".repeat(64), "tableau")
+    let request = object([
+        ("protocol", quoted("dataviz.tableau_import.v1")), ("xml", quoted(trimmed(xml))), ("workbook_name", quoted("book")), ("source_name", quoted("book.twb")),
+        ("provenance", provenance.to_value()),
+    ])
+    let imported = dv.service_migration.TableauImport.import_request(std.bytes.of_str(request.encode())) catch { problem => fail internal(problem.code) }
+    let document = dv.service_migration.SourceAst.from_value(imported) catch { problem => fail internal(problem.message) }
+    dv.service_migration.SourceAstCompiler.compile_source_ast(document)?
+}
+
+priv fn stored_plan(output: dv.service_migration.SourceAstCompilation) -> std.json.Value fails { dv.service_core.ServiceError } {
+    dv.service_migration.derive_render_plan(output.semantic_model, output.presentation_ir, output.interaction_ir) catch { _ => fail internal("derived plan") }
+}
+
+priv fn named_in(value: std.json.Value, key: str, name: str) -> std.json.Value {
+    for entry in items(value, key) {
+        if is_text(entry, "name", name) { return entry.clone() }
+    }
+    .Null
+}
+
+priv fn measures_of(plan: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for entry in items(field(named_in(plan, "visuals", name), "query"), "select") {
+        let expression = field(entry, "expression")
+        if !is_kind(expression, "field_ref") { out.push(expression) }
+    }
+    out
+}
+
+test "blended sheets read each source on its own" {
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(blended_workbook())? }
+    let shared = named_in(output.semantic_model, "metrics", "Goal (Targets)")
+    assert text(shared, "entity") == "Sales" && text(shared, "description") == "Goal"
+    let mixed = items(field(named_in(output.semantic_model, "metrics", "Attainment"), "expression"), "children")[1].clone()
+    for blend in [field(shared, "expression"), mixed] {
+        assert text(blend, "name") == "blend" && text(blend, "entity") == "Targets"
+        let children = items(blend, "children")
+        assert children.len() == 2 && is_kind(children[0], "agg")
+        let sides = items(children[1], "children")
+        assert text(sides[0], "entity") == "Sales" && text(sides[1], "entity") == "Targets"
+        assert text(sides[0], "name") == "Region" && text(sides[1], "name") == "Region"
+    }
+    for plan in [output.render_plan.clone(), stored_plan(output)?] {
+        for name in ["Blended", "Mixed", "Unlinked"] {
+            let visual = named_in(plan, "visuals", name)
+            let query = field(visual, "query")
+            assert text(query, "from_datasource") == "Sales" && field(visual, "blended_sources") == texts(["Targets"]) && size_of(query, "group_by") == 1
+        }
+        let kept = items(field(named_in(plan, "visuals", "Blended"), "query"), "filters")[0].clone()
+        assert field(kept, "context").as_bool() ?? false
+        let filter = field(kept, "expression")
+        assert text(filter, "name") == "Kind" && text(filter, "entity") == "Targets"
+        for name in ["Outside", "Secondary"] {
+            let visual = named_in(plan, "visuals", name)
+            assert visual.is_object() && field(visual, "query").is_null()
+        }
+    }
+    let report = field(output.capability_report, "capabilities").encode()
+    assert report.contains("by a field that is not in the view") && report.contains("without adding it up")
+    assert !report.contains("outside the executable neutral grammar")
+}
+
+priv fn long_choice(count: u64) -> str {
+    let formula = ""
+    for n in 0..count { formula.push("${if n == 0 { "" } else { " ELSE" }}IF [Pick] = $n THEN [Value $n]") }
+    "$formula ELSE 0 END"
+}
+
+priv fn chosen(expression: std.json.Value, pick: str) -> str {
+    let children = items(expression, "children")
+    match text(expression, "kind") {
+        "conditional" => if chosen(children[0], pick) == "true" { chosen(children[1], pick) } else { chosen(children[2], pick) },
+        "binary" => if is_text(expression, "op", "or") {
+            if chosen(children[0], pick) == "true" { "true" } else { chosen(children[1], pick) }
+        } else {
+            "${field(children[1], "value").encode() == pick}"
+        },
+        "field_ref" => text(expression, "name"),
+        _ => field(expression, "value").encode(),
+    }
+}
+
+test "long choices are halved until they fit" {
+    let short = parsed_formula(long_choice(3), []) ?? std.json.Value.Null
+    assert nesting(short) == 4
+    let long = parsed_formula(long_choice(200), []) ?? std.json.Value.Null
+    assert nesting(long) <= dv.source_semantic.MAX_NESTING
+    for pick in ["0", "1", "99", "100", "199"] { assert chosen(long, pick) == "Value $pick" }
+    assert chosen(long, "200") == "0"
+}
+
+priv const REGION_COLUMN: str = "<column name='[Region]' datatype='string' role='dimension' type='nominal'/>"
+
+test "blended sheets link columns the workbook only lists and follow aliases" {
+    let targets = "<datasource name='Targets'>\n$REGION_COLUMN"
+    let listed = "<datasource name='Targets'><connection><metadata-records><metadata-record class='column'><local-name>[Region]</local-name><local-type>string</local-type></metadata-record></metadata-records></connection>"
+    let aliased = "<column name='[Region]' datatype='string' role='dimension' type='nominal'><aliases><alias key='&quot;Intensive&quot;' value='ICU'/></aliases></column>"
+    let workbook = std.text.replace(std.text.replace(blended_workbook(), targets, listed), REGION_COLUMN, aliased)
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    let goal = field(named_in(output.semantic_model, "metrics", "Goal (Targets)"), "expression")
+    let link = items(items(goal, "children")[1], "children")
+    assert text(link[0], "name") == "Region" && is_kind(link[1], "conditional")
+    let renamed = items(link[1], "children")
+    assert text(items(renamed[0], "children")[1], "value") == "ICU" && text(renamed[1], "value") == "Intensive"
+    let raw = items(renamed[2], "children")
+    assert text(items(raw[0], "children")[1], "value") == "Intensive" && field(raw[1], "value").is_null() && text(raw[2], "name") == "Region"
+    assert field(named_in(output.render_plan, "visuals", "Blended"), "query").is_object()
+}
+
+test "blended sheets without a common field are refused" {
+    let workbook = std.text.replace(blended_workbook(), "<datasource name='Targets'>\n$REGION_COLUMN", "<datasource name='Targets'>")
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(workbook)? }
+    for name in ["Mixed", "Unlinked"] { assert field(named_in(output.render_plan, "visuals", name), "query").is_null() }
+    assert field(output.capability_report, "capabilities").encode().contains("share no usable field")
+}
+
+test "sheets keep their numbers and buttons in the stored plan" {
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(WORKBOOK)? }
+    let stored = stored_plan(output)?
+    let lowest = measures_of(stored, "Main::Lowest")
+    assert lowest.len() == 1 && text(lowest[0], "name") == "min"
+    let highest = measures_of(stored, "Highest")
+    assert highest.len() == 1 && text(highest[0], "name") == "max" && highest[0].encode().contains("\"value\":2")
+    assert measures_of(stored, "Listed").len() == 2
+    let filters = field(field(named_in(output.render_plan, "visuals", "Main::Lowest"), "query"), "filters").encode()
+    assert filters.contains("Sales (range or empty)")
+    for plan in [output.render_plan.clone(), stored] {
+        let rule: std.json.Value = .Null
+        for entry in items(plan, "interactions") {
+            if rule.is_null() && is_kind(entry, "page_navigation") { rule = entry.clone() }
+        }
+        assert text(rule, "target") == "Highest"
+        let button = named_in(plan, "visuals", text(rule, "source"))
+        assert text(button, "title") == "See more" && field(button, "query").is_null()
+    }
+}
+
+priv const DRAWINGS: str = """
+    <workbook><datasources><datasource name='ds'>
+    <column name='[Day]' datatype='date' role='dimension' type='ordinal'/>
+    <column name='[City]' datatype='string' role='dimension' type='nominal' semantic-role='[City].[Name]'/>
+    <column name='[Kind]' datatype='string' role='dimension' type='nominal'/>
+    <column name='[Sales]' datatype='real' role='measure' type='quantitative'/>
+    <column name='[Goal]' datatype='real' role='measure' type='quantitative'/>
+    </datasource></datasources><worksheets>
+    <worksheet name='Layers'><table><view><datasource-dependencies datasource='ds'>
+    <column-instance column='[Day]' derivation='Month-Trunc' name='[tmn:Day:qk]' pivot='key' type='quantitative'/>
+    <column-instance column='[City]' derivation='None' name='[none:City:nk]' pivot='key' type='nominal'/>
+    <column-instance column='[Sales]' derivation='Sum' name='[sum:Sales:qk]' pivot='key' type='quantitative'/>
+    <column-instance column='[Goal]' derivation='Sum' name='[sum:Goal:qk]' pivot='key' type='quantitative'/></datasource-dependencies></view>
+    <style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Goal:qk]' field-type='quantitative' fold='true' scope='rows' type='space'/></style-rule></style>
+    <panes><pane><mark class='Automatic'/></pane>
+    <pane id='1' y-axis-name='[ds].[sum:Sales:qk]'><mark class='Area'/><encodings><color column='[ds].[none:City:nk]'/></encodings></pane>
+    <pane id='2' y-axis-name='[ds].[sum:Goal:qk]'><mark class='Circle'/><encodings><color column='[ds].[none:City:nk]'/></encodings></pane></panes>
+    <rows>([ds].[sum:Sales:qk] + [ds].[sum:Goal:qk])</rows><cols>[ds].[tmn:Day:qk]</cols></table></worksheet>
+    <worksheet name='Joined'><table><view><datasource-dependencies datasource='ds'>
+    <column-instance column='[City]' derivation='None' name='[none:City:nk]' pivot='key' type='nominal'/>
+    <column-instance column='[Kind]' derivation='None' name='[none:Kind:nk]' pivot='key' type='nominal'/>
+    <column-instance column='[Sales]' derivation='Sum' name='[sum:Sales:qk]' pivot='key' type='quantitative'/></datasource-dependencies></view>
+    <style><style-rule element='axis'><encoding attr='space' class='0' field='[ds].[sum:Sales:qk]' field-type='quantitative' fold='true' scope='cols' type='space'/></style-rule></style>
+    <panes><pane><mark class='Automatic'/></pane>
+    <pane id='1' x-axis-name='[ds].[sum:Sales:qk]'><mark class='Circle'/><encodings><color column='[ds].[none:Kind:nk]'/></encodings></pane>
+    <pane id='2' x-axis-name='[ds].[sum:Sales:qk]' x-index='1'><mark class='Line'/><encodings><path column='[ds].[none:Kind:nk]'/></encodings></pane></panes>
+    <rows>[ds].[none:City:nk]</rows><cols>([ds].[sum:Sales:qk] + [ds].[sum:Sales:qk])</cols></table></worksheet>
+    <worksheet name='Places'><table><view><datasource-dependencies datasource='ds'>
+    <column-instance column='[City]' derivation='None' name='[none:City:nk]' pivot='key' type='nominal'/></datasource-dependencies></view>
+    <panes><pane><mark class='Heatmap'/><encodings><lod column='[ds].[none:City:nk]'/></encodings></pane></panes>
+    <rows>[ds].[Latitude (generated)]</rows><cols>[ds].[Longitude (generated)]</cols></table></worksheet>
+    </worksheets><dashboards><dashboard name='Main'><zones>
+    <zone id='1' name='Layers' type-v2='worksheet' x='0' y='0' w='50000' h='50000'/>
+    <zone id='2' name='Places' type-v2='worksheet' x='50000' y='0' w='50000' h='50000'/>
+    <zone id='3' name='Joined' type-v2='worksheet' x='0' y='50000' w='50000' h='50000'/>
+    </zones></dashboard></dashboards></workbook>
+    """
+
+test "layered sheets and density maps keep their drawing in the stored plan" {
+    let output = provide { std.Log.Null, std.sys.Clock.Test, dv.service_migration.TableauImport.Live, SourceAstCompiler.Live } { compiled_workbook(DRAWINGS)? }
+    let layered: Vec<std.json.Value> = []
+    each(output.presentation_ir, "pages", { page => each(page, "visuals", { visual =>
+        if text(visual, "visual_id") == "Main::Layers" { layered.push(visual.clone()) }
+    }) })
+    assert layered.len() == 1 && text(layered[0], "intent") == "custom_visual"
+    assert size_of(field(field(layered[0], "properties"), "custom_visual_spec"), "layers") == 2
+    for plan in [output.render_plan.clone(), stored_plan(output)?] {
+        let layers = named_in(plan, "visuals", "Main::Layers")
+        assert text(layers, "kind") == "custom_visual" && size_of(field(layers, "custom_spec"), "layers") == 2
+        assert text(field(layers, "data_roles"), "comparison_metric") == "measure:Goal"
+        let places = named_in(plan, "visuals", "Main::Places")
+        assert text(places, "kind") == "map" && text(places, "map_style") == "density"
+        let joined = named_in(plan, "visuals", "Main::Joined")
+        assert text(joined, "kind") == "circle_view" && text(joined, "connect_by") == "field:Kind"
+        assert field(joined, "horizontal").encode() == "true" && field(layers, "horizontal").is_null()
+    }
+}
+
+test "a drawing that is not valid becomes a table" {
+    for item in [
+        ("{'kind':'custom_visual','custom_spec':{'schema_version':'2.0.0','layers':'x'}}", "{'kind':'table'}"),
+        ("{'kind':'map','map_style':'satellite'}", "{'kind':'map'}"), ("{'kind':'bar','map_style':'density'}", "{'kind':'bar'}"),
+        ("{'kind':'map','map_style':'density'}", "{'kind':'map','map_style':'density'}"),
+        ("{'kind':'combo','second_axis':{'show':true},'horizontal':true}", "{'kind':'combo','second_axis':{'show':true}}"),
+    ] {
+        let out = record()
+        add_drawing(mut out, std.json.Value.parse(item.0.replace("'", "\""))?)
+        assert finished(move out).encode() == item.1.replace("'", "\"")
+    }
+}
+
+test "tagged mappings keep the first place and the last value of a repeated key" {
+    let raw = "['mapping',[[['string','a'],['integer','1']],[['string','b'],['null',null]],[['string','a'],['sequence',[['boolean',true]]]]]]"
+    assert untagged(std.json.Value.parse(raw.replace("'", "\""))?)?.encode() == "{\"a\":[true],\"b\":null}"
+    assert (try untagged(std.json.Value.parse("[\"mapping\",[[[\"string\",\"a\"]]]]")?)).is_err()
+}

@@ -5,20 +5,37 @@ use rmcp::{
     service::{RequestContext, RoleServer},
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use crate::client::BackendClient;
-use crate::config::{HttpServerConfig, ServiceConfig};
+use crate::config::{HttpServerConfig, ServiceConfig, ToolsMode};
+use crate::discovery;
 use crate::safety::{
     DEFAULT_HISTORY_LIMIT, MAX_DISCOVERY_ITEMS_BYTES, MAX_HISTORY_CURSOR_LENGTH, MAX_HISTORY_LIMIT,
     MAX_TOOL_ARGUMENT_BYTES, ToolFailure, assert_output_safe, contains_sensitive_text,
-    json_ascii_wire_len, reject_reserved_top_level_keys, scan_authoring_carriers,
-    scan_forbidden_carriers, sdk_result_fits, validate_path_id,
+    filter_unsafe_knowledge_items, reject_reserved_top_level_keys, scan_authoring_carriers,
+    scan_forbidden_carriers, sdk_result_fits, trim_document_window_budget,
+    trim_knowledge_search_budget, validate_path_id,
 };
 
+mod analysis_context;
+pub(crate) mod chain;
+mod operation_schema;
+
+use operation_schema::operation_properties;
+
 pub const MCP_SERVER_VERSION: &str = "1.0.0";
+const DEFAULT_SEARCH_LIMIT: i64 = 10;
+const DEFAULT_KNOWLEDGE_LIMIT: i64 = 5;
+
+static BUSINESS_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(DataVizMcpService::tools);
+static COMPACT_TOOLS: LazyLock<Vec<Tool>> =
+    LazyLock::new(|| discovery::compact_tools(&BUSINESS_TOOLS));
+static ADAPTIVE_TOOLS: LazyLock<Vec<Tool>> =
+    LazyLock::new(|| discovery::profile_tools(&BUSINESS_TOOLS, ToolsMode::Adaptive));
+static CODE_TOOLS: LazyLock<Vec<Tool>> =
+    LazyLock::new(|| discovery::profile_tools(&BUSINESS_TOOLS, ToolsMode::Code));
 
 static CUSTOM_VISUAL_CAPABILITIES: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../custom-visual/src/capabilities.json"))
@@ -33,10 +50,12 @@ const SUPPORTED_TOOL_NAMES: &[&str] = &[
     "list_versions_page",
     "get_authoring_version",
     "connector_capabilities",
+    "search_visual_capabilities",
     "knowledge_list_assets",
     "knowledge_get_asset",
     "knowledge_get_metric",
     "knowledge_search",
+    "knowledge_get_document",
     "analysis_context",
     "analysis_query",
     "analysis_get_snapshot",
@@ -75,26 +94,32 @@ enum IdentityMode {
 
 #[derive(Clone)]
 pub struct DataVizMcpService {
+    tools_mode: ToolsMode,
     client: BackendClient,
     identity: IdentityMode,
 }
 
 impl DataVizMcpService {
     pub fn from_config(config: ServiceConfig) -> Result<Self, String> {
-        let client = BackendClient::from_service_config(&config)?;
         Ok(Self {
-            client,
+            tools_mode: config.tools_mode,
+            client: BackendClient::new(
+                config.service_url,
+                config.timeout,
+                config.max_upstream_bytes,
+            )?,
             identity: IdentityMode::StaticToken(config.oidc_token),
         })
     }
 
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_config(ServiceConfig::from_env()?)
-    }
-
     pub fn for_http(config: &HttpServerConfig) -> Result<Self, String> {
         Ok(Self {
-            client: BackendClient::from_http_config(config)?,
+            tools_mode: config.tools_mode,
+            client: BackendClient::new(
+                config.service_url.clone(),
+                config.timeout,
+                config.max_upstream_bytes,
+            )?,
             identity: IdentityMode::PerRequestHttp,
         })
     }
@@ -121,61 +146,27 @@ impl DataVizMcpService {
         }
     }
 
+    fn advertised_tools(&self) -> &'static [Tool] {
+        match self.tools_mode {
+            ToolsMode::Compact => &COMPACT_TOOLS,
+            ToolsMode::Adaptive => &ADAPTIVE_TOOLS,
+            ToolsMode::Code => &CODE_TOOLS,
+            ToolsMode::Full => &BUSINESS_TOOLS,
+        }
+    }
+
     pub fn tools() -> Vec<Tool> {
         let mut tools = vec![
-            make_tool(
-                "analysis_query",
-                "Run typed analysis",
-                "Run a closed typed QuerySpec against the authorized DataVIZ service API with RLS; returns rows plus an evidence snapshot id (persisted when configured). Workflow: call analysis_context first to inspect the authorized semantic model and version; reference only entities, fields, and metrics from it; then call analysis_query; use analysis_get_snapshot with snapshot_id to cite evidence. Example query: {\"from_datasource\":\"telemetry_events\",\"select\":[{\"alias\":\"service_tier\",\"expression\":{\"kind\":\"field_ref\",\"entity\":\"telemetry_events\",\"name\":\"service_tier\"}},{\"alias\":\"total_latency\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"telemetry_events\",\"name\":\"latency_ms\"}]}}],\"group_by\":[{\"kind\":\"field_ref\",\"entity\":\"telemetry_events\",\"name\":\"service_tier\"}],\"limit\":100}.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "query": {"type": "object", "description": "Typed QuerySpec object containing from_datasource, select, and optional filters, group_by, and limit."},
-                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional target version identifier; defaults to current canonical head."}
-                }),
-                &["project_id", "query"],
-                false,
-            ),
-            make_tool(
-                "analysis_get_snapshot",
-                "Read saved analysis",
-                "Recover an immutable analysis snapshot after current authorization, policy, and expiry checks.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "snapshot_id": {"type": "string", "description": "Immutable analysis snapshot identifier."}
-                }),
-                &["project_id", "snapshot_id"],
-                true,
-            ),
-            make_tool(
-                "analysis_replay",
-                "Replay saved analysis",
-                "Rerun a saved typed query under current RLS policy; retains the original snapshot and creates a new snapshot.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "snapshot_id": {"type": "string", "description": "Identifier of the saved analysis snapshot to replay."}
-                }),
-                &["project_id", "snapshot_id"],
-                false,
-            ),
-            make_tool(
-                "analysis_context",
-                "Inspect analysis schema",
-                "Read the authorized canonical semantic schema before planning a typed query.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional target version identifier; must match current canonical head if provided."}
-                }),
-                &["project_id"],
-                true,
-            ),
+            crate::tasks::batch::tool(),
+            analysis_context::tool(),
             make_tool(
                 "analysis_answer",
                 "Ask the DataVIZ analysis agent",
-                "Ask the configured native agent for a cited natural-language answer; returns checked citations and snapshots. Use knowledge_search first for business rules or docs.",
+                "Ask a question for a cited answer. Use analysis_query for a prepared QuerySpec.",
                 json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "question": {"type": "string", "description": "Natural-language analytical question for the agent."},
-                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional target version identifier; defaults to current canonical head."}
+                    "project_id": {"type": "string", "description": "Project ID."},
+                    "question": {"type": "string", "description": "Analytical question."},
+                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional version ID."}
                 }),
                 &["project_id", "question"],
                 false,
@@ -183,127 +174,65 @@ impl DataVizMcpService {
             make_tool(
                 "knowledge_search",
                 "Search enterprise knowledge",
-                "Search project knowledge (business rules, metric definitions, documentation) through the configured source ACL boundary with a bounded page.",
+                "Find authorized passages on business rules or documents. Use knowledge_get_document for more text.",
                 json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "search": {"type": "string", "description": "Search text query (1 to 500 characters)."},
-                    "limit": {"type": "integer", "default": 20, "minimum": 1, "maximum": 100, "description": "Maximum number of search results to return (1 to 100)."}
+                    "project_id": {"type": "string", "description": "Project ID."},
+                    "search": {"type": "string", "description": "Search query (1-500 chars)."},
+                    "limit": {"type": "integer", "default": DEFAULT_KNOWLEDGE_LIMIT, "minimum": 1, "maximum": 100, "description": "Max results (1-100)."},
+                    "source_ids": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null, "description": "Optional source ID filter."},
+                    "kinds": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}], "default": null, "description": "Optional document kind filter."},
+                    "top_k": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 25}, {"type": "null"}], "default": null, "description": "Max passages (1-25)."},
+                    "include_context": {"type": "boolean", "default": false, "description": "Include neighbor passage context."}
                 }),
                 &["project_id", "search"],
                 true,
             ),
             make_tool(
+                "knowledge_get_document",
+                "Get knowledge document",
+                "Read a bounded text window of an authorized enterprise document by source_id and document_id, optionally centered on chunk_id, within the 64 KiB wire budget.",
+                json!({
+                    "project_id": {"type": "string", "description": "Project ID."},
+                    "source_id": {"type": "string", "description": "Knowledge source ID."},
+                    "document_id": {"type": "string", "description": "Document ID."},
+                    "chunk_id": {"anyOf": [{"type": "string", "maxLength": 512}, {"type": "null"}], "default": null, "description": "Chunk ID to center window."},
+                    "neighbor_chunks": {"type": "integer", "default": 1, "minimum": 0, "maximum": 2, "description": "Neighbor chunks (0-2)."},
+                    "char_start": {"type": "integer", "default": 0, "minimum": 0, "description": "Start char offset."},
+                    "max_chars": {"type": "integer", "default": 8000, "minimum": 200, "maximum": 16000, "description": "Max chars (200-16000)."}
+                }),
+                &["project_id", "source_id", "document_id"],
+                true,
+            ),
+            make_tool(
                 "inspect_project",
                 "Inspect project",
-                "Inspect the authorized project head, component counts and custom_visual_capabilities.",
+                "Inspect current project head, component counts and custom_visual_capabilities.",
                 json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."}
+                    "project_id": {"type": "string", "description": "Project ID."}
                 }),
                 &["project_id"],
-                true,
-            ),
-            make_tool(
-                "inspect_semantic_element",
-                "Inspect semantic element",
-                "Inspect one semantic entity, metric, parameter, filter, relationship, or rls_intent by stable name.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "target": {"type": "string", "description": "Target semantic section kind: entity, metric, parameter, filter, relationship, or rls_intent."},
-                    "name": {"type": "string", "description": "Stable name of the semantic element to inspect."}
-                }),
-                &["project_id", "target", "name"],
-                true,
-            ),
-            make_tool(
-                "search_semantic_elements",
-                "Discover semantic fields and metrics",
-                "Search canonical entity, field, and metric names and descriptions without returning formulas or data. Follows 64 KiB MCP result budget and head-pinned pagination.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "search": {"type": "string", "default": "", "maxLength": 200, "description": "Substring search filter matched against element names and descriptions."},
-                    "target": {"anyOf": [{"type": "string", "enum": ["entity", "field", "metric"]}, {"type": "null"}], "default": null, "description": "Optional filter to restrict results to entities, fields, or metrics."},
-                    "entity": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}], "default": null, "description": "Optional entity name to scope field searches."},
-                    "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 100, "description": "Maximum number of items to return (1 to 100)."},
-                    "offset": {"type": "integer", "default": 0, "minimum": 0, "description": "Zero-based index of the first item to return."},
-                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional version identifier to anchor pagination to a specific head."}
-                }),
-                &["project_id"],
-                true,
-            ),
-            make_tool(
-                "list_versions",
-                "List versions",
-                "List authorized durable version metadata for a project.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."}
-                }),
-                &["project_id"],
-                true,
-            ),
-            make_tool(
-                "list_versions_page",
-                "Read version history page",
-                "Read bounded version metadata without IR or datasets using an anchored history cursor.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "limit": {"type": "integer", "default": DEFAULT_HISTORY_LIMIT, "minimum": 1, "maximum": MAX_HISTORY_LIMIT, "description": "Maximum number of version records to return."},
-                    "cursor": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": MAX_HISTORY_CURSOR_LENGTH}, {"type": "null"}], "default": null, "description": "Opaque pagination cursor from a previous page's next_cursor."}
-                }),
-                &["project_id"],
-                true,
-            ),
-            make_tool(
-                "get_authoring_version",
-                "Read exact authoring version",
-                "Read and verify the complete canonical three-IR snapshot of one exact version within the 64 KiB response budget.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "version_id": {"type": "string", "description": "Exact version identifier to retrieve."}
-                }),
-                &["project_id", "version_id"],
-                true,
-            ),
-            make_tool(
-                "knowledge_list_assets",
-                "List Knowledge assets",
-                "List authorized durable Knowledge assets bound to this project.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "asset_kind": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional Knowledge asset kind filter (e.g., metric, document)."},
-                    "limit": {"type": "integer", "default": 50, "description": "Maximum number of assets to return (1 to 100)."},
-                    "offset": {"type": "integer", "default": 0, "description": "Zero-based index offset for pagination."}
-                }),
-                &["project_id"],
-                true,
-            ),
-            make_tool(
-                "knowledge_get_asset",
-                "Get Knowledge asset",
-                "Read one authorized durable Knowledge asset bound to this project.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "asset_id": {"type": "string", "description": "Unique Knowledge asset identifier."}
-                }),
-                &["project_id", "asset_id"],
-                true,
-            ),
-            make_tool(
-                "knowledge_get_metric",
-                "Get governed metric",
-                "Read authorized metric governance, bounded lineage, and prior insights.",
-                json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "metric_id": {"type": "string", "description": "Governed metric identifier."}
-                }),
-                &["project_id", "metric_id"],
                 true,
             ),
             make_tool(
                 "connector_capabilities",
                 "Connector capabilities",
-                "Discover actual connector capabilities after verifying project read access; roadmap sources remain unsupported.",
+                "Discover supported connector capabilities; roadmap sources remain unsupported.",
                 json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."}
+                    "project_id": {"type": "string", "description": "Project ID."}
+                }),
+                &["project_id"],
+                true,
+            ),
+            make_tool(
+                "search_visual_capabilities",
+                "Search visual capabilities",
+                "Search visual intents by query/category or inspect exact roles, properties, and examples by intent before authoring presentation_ops.",
+                json!({
+                    "project_id": {"type": "string", "description": "Project ID."},
+                    "query": {"anyOf": [{"type": "string", "maxLength": 100}, {"type": "null"}], "default": null, "description": "Keyword search."},
+                    "category": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Visual category filter."},
+                    "intent": {"anyOf": [{"type": "string", "maxLength": 64}, {"type": "null"}], "default": null, "description": "Exact visual intent or alias for detail, such as bar. Use query for free text."},
+                    "limit": {"type": "integer", "default": 15, "minimum": 1, "maximum": 50, "description": "Max visuals (1-50)."}
                 }),
                 &["project_id"],
                 true,
@@ -319,7 +248,7 @@ impl DataVizMcpService {
             make_tool(
                 "preview_operations",
                 "Preview authoring operations",
-                "Preview typed operations against the current canonical head without applying them.",
+                "Preview typed operations against the current head without applying them. Send new metrics and the visuals that use them in one call.",
                 operation_properties(&[]),
                 &["project_id"],
                 true,
@@ -327,15 +256,15 @@ impl DataVizMcpService {
             make_write_tool(
                 "request_authoring_proposal",
                 "Request authoring proposal",
-                "Persist a typed authoring proposal. Workflow: run validate_operations and preview_operations first, then submit here. Applies directly to the head only with the explicit apply_authoring grant and normal cost. High-cost proposals always stay pending for human review. Never publishes.",
+                "Submit after validation and preview. Direct changes require the apply_authoring permission. High-cost changes always await approval.",
                 operation_properties(&[
                     (
                         "message",
-                        json!({"type": "string", "default": "", "description": "Descriptive commit or proposal message for the authoring change."}),
+                        json!({"type": "string", "default": "", "description": "Proposal message."}),
                     ),
                     (
                         "expected_base_checksum",
-                        json!({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Expected SHA-256 checksum of current head for optimistic concurrency control."}),
+                        json!({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Expected head SHA-256 checksum."}),
                     ),
                 ]),
                 &["project_id"],
@@ -343,17 +272,19 @@ impl DataVizMcpService {
             make_write_tool(
                 "analysis_propose_dashboard",
                 "Propose dashboard from analysis",
-                "Run an authorized typed QuerySpec and create a dashboard preview and pending proposal for human review. Workflow: confirm field/entity names with analysis_context and test the query with analysis_query first, then propose. Requires read and authoring permissions. Use simple aggregates with explicit field entities, at most eight columns and one selected grouping dimension; no parameters, selections or sort. Filter ops must be eq, ne, in, not_in, gt, lt, between; other analysis filters cannot be translated to a dashboard proposal. Applies directly only with the explicit apply_authoring grant; otherwise the proposal stays pending. Each successful call creates a new proposal; retrying may create duplicates.",
+                "Create a dashboard proposal from a tested aggregate QuerySpec with up to 8 columns and one grouping field. Requires read and author access.",
                 json!({
-                    "project_id": {"type": "string", "description": "Unique project identifier."},
-                    "query": {"type": "object", "description": "Typed QuerySpec object defining the analysis to convert into a dashboard proposal."},
-                    "title": {"type": "string", "description": "Title for the proposed dashboard (1 to 200 characters)."},
-                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional target version identifier; defaults to current canonical head."}
+                    "project_id": {"type": "string", "description": "Project ID."},
+                    "query": {"type": "object", "description": "Typed QuerySpec for the dashboard proposal."},
+                    "title": {"type": "string", "description": "Dashboard title (1-200 chars)."},
+                    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Optional version ID."}
                 }),
                 &["project_id", "query", "title"],
             ),
         ];
         tools.extend(crate::advanced::tools());
+        tools.extend(crate::tasks::tools());
+        tools.push(crate::motion::tool());
         tools
     }
 
@@ -380,24 +311,65 @@ impl DataVizMcpService {
         args: Map<String, Value>,
         token: &str,
     ) -> Result<CallToolResult, ErrorData> {
-        if !SUPPORTED_TOOL_NAMES.contains(&name) && !crate::advanced::TOOL_NAMES.contains(&name) {
-            return Err(ErrorData::method_not_found::<CallToolRequestMethod>());
+        let meta = self.tools_mode != ToolsMode::Full
+            && matches!(name, "tool_search" | "tool_call" | "tool_chain")
+            && self.advertised_tools().iter().any(|tool| tool.name == name);
+        if !meta && !is_business_tool(name) {
+            return Err(unknown_tool(name, token, self.tools_mode));
         }
 
         let wire_size = serde_json::to_vec(&args)
             .map(|b| b.len())
             .unwrap_or(usize::MAX);
-        if wire_size > MAX_TOOL_ARGUMENT_BYTES {
-            return Ok(failure_result(ToolFailure::invalid_argument(
-                "Tool arguments exceed the maximum byte budget.",
-            )));
+        if wire_size.saturating_sub(crate::tasks::upload_allowance(name, &args))
+            > MAX_TOOL_ARGUMENT_BYTES
+        {
+            let csv = name == "manage_data_sources"
+                || (name == "tool_call"
+                    && args.get("name").and_then(Value::as_str) == Some("manage_data_sources"));
+            return Ok(failure_result(ToolFailure::invalid_argument(if csv {
+                "MCP accepts at most 65,536 bytes of arguments and 60,000 CSV characters. Use Connections in the web app for up to 64 MiB and 1,000,000 rows."
+            } else {
+                "Tool arguments exceed the maximum byte budget."
+            })));
         }
 
         if let Err(failure) = reject_reserved_top_level_keys(&args) {
             return Ok(failure_result(failure));
         }
 
-        match self.dispatch_tool(name, &args, token).await {
+        let mut operation = name;
+        let result = match name {
+            "tool_search" => discovery::search(&BUSINESS_TOOLS, &args, self.tools_mode),
+            "tool_chain" | "tool_call"
+                if name == "tool_chain"
+                    || (self.tools_mode == ToolsMode::Code && args.contains_key("steps")) =>
+            {
+                operation = "tool_chain";
+                tokio::time::timeout(self.client.timeout(), self.chain(&args, token))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ToolFailure::new(
+                            "MCP_TIMEOUT",
+                            "Chain deadline exceeded. Use fewer steps.",
+                        ))
+                    })
+            }
+            "tool_call" => match unpack_tool_call(&args) {
+                Ok((target, arguments)) => {
+                    operation = target;
+                    self.dispatch_tool(target, arguments, token)
+                        .await
+                        .map_err(|failure| failure.with_usage(usage(target)).with_hint(target))
+                }
+                Err(failure) => Err(failure),
+            },
+            _ => self
+                .dispatch_tool(name, &args, token)
+                .await
+                .map_err(|failure| failure.with_usage(usage(name)).with_hint(name)),
+        };
+        match result {
             Ok(payload) => {
                 if let Err(failure) = assert_output_safe(&payload, Some(token)) {
                     return Ok(failure_result(failure));
@@ -411,7 +383,13 @@ impl DataVizMcpService {
                     Err(failure) => Ok(failure_result(failure)),
                 }
             }
-            Err(failure) => Ok(failure_result(failure)),
+            Err(failure) => {
+                let retryable = matches!(
+                    failure.code,
+                    "MCP_TIMEOUT" | "MCP_SERVICE_UNAVAILABLE" | "MCP_RATE_LIMITED"
+                ) && can_repeat(operation);
+                Ok(tool_error(failure, retryable))
+            }
         }
     }
 
@@ -421,6 +399,33 @@ impl DataVizMcpService {
         args: &Map<String, Value>,
         token: &str,
     ) -> Result<Value, ToolFailure> {
+        if name == "manage_motion" {
+            return crate::motion::execute(&self.client, token, args).await;
+        }
+        let mut fields;
+        let (name, args) = if crate::tasks::recognizes(name) {
+            fields = args.clone();
+            if name == "manage_data_sources" {
+                crate::tasks::normalize_csv(&mut fields)?;
+            }
+            if !token.is_empty()
+                && fields
+                    .values()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains(token)))
+            {
+                return Err(ToolFailure::invalid_argument(
+                    "Do not include credentials in arguments.",
+                ));
+            }
+            let operation = crate::tasks::resolve(name, &fields)?;
+            fields.remove("action");
+            if !is_existing_operation(operation) {
+                return crate::tasks::execute(&self.client, token, operation, &fields).await;
+            }
+            (operation, &fields)
+        } else {
+            (name, args)
+        };
         let allowed = allowed_keys(name);
         for key in args.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -435,10 +440,12 @@ impl DataVizMcpService {
             "list_versions_page" => self.list_versions_page(args, token).await,
             "get_authoring_version" => self.get_authoring_version(args, token).await,
             "connector_capabilities" => self.connector_capabilities(args, token).await,
+            "search_visual_capabilities" => self.search_visual_capabilities(args, token).await,
             "knowledge_list_assets" => self.knowledge_list_assets(args, token).await,
             "knowledge_get_asset" => self.knowledge_get_asset(args, token).await,
             "knowledge_get_metric" => self.knowledge_get_metric(args, token).await,
             "knowledge_search" => self.knowledge_search(args, token).await,
+            "knowledge_get_document" => self.knowledge_get_document(args, token).await,
             "analysis_context" => self.analysis_context(args, token).await,
             "analysis_query" => self.analysis_query(args, token).await,
             "analysis_get_snapshot" => self.analysis_get_snapshot(args, token).await,
@@ -448,6 +455,23 @@ impl DataVizMcpService {
                 self.authoring_operations(name, args, token).await
             }
             "analysis_propose_dashboard" => self.analysis_propose_dashboard(args, token).await,
+            "tabular_sources_list" => {
+                let include = match args.get("include_connectors") {
+                    None => self.tools_mode == ToolsMode::Full,
+                    Some(Value::Bool(include)) => *include,
+                    _ => {
+                        return Err(ToolFailure::invalid_argument(
+                            "include_connectors must be boolean.",
+                        ));
+                    }
+                };
+                let mut sources =
+                    crate::advanced::dispatch(&self.client, name, args, token).await?;
+                if !include && let Some(fields) = sources.as_object_mut() {
+                    fields.remove("connectors");
+                }
+                Ok(sources)
+            }
             name if crate::advanced::TOOL_NAMES.contains(&name) => {
                 crate::advanced::dispatch(&self.client, name, args, token).await
             }
@@ -635,7 +659,7 @@ impl DataVizMcpService {
             }
             None => None,
         };
-        let limit = opt_int(args, "limit", 50)?;
+        let limit = opt_int(args, "limit", DEFAULT_SEARCH_LIMIT)?;
         if !(1..=100).contains(&limit) {
             return Err(ToolFailure::invalid_argument(
                 "limit must be between 1 and 100.",
@@ -882,7 +906,7 @@ impl DataVizMcpService {
         if !sdk_result_fits(&result)? {
             return Err(ToolFailure::new(
                 "MCP_HISTORY_TOO_LARGE",
-                "Version list exceeds the 64 KiB response budget; use list_versions_page.",
+                "Version list exceeds the 64 KiB response budget. Use versions with action list.",
             ));
         }
         Ok(result)
@@ -1002,7 +1026,7 @@ impl DataVizMcpService {
         if !sdk_result_fits(&result)? {
             return Err(ToolFailure::new(
                 "MCP_VERSION_TOO_LARGE",
-                "The complete version exceeds the response budget.",
+                "The complete version exceeds the response budget. Read its model with analysis_context sections and its values with runtime_state_get and visual.",
             ));
         }
         Ok(result)
@@ -1029,6 +1053,54 @@ impl DataVizMcpService {
             .await
     }
 
+    async fn search_visual_capabilities(
+        &self,
+        args: &Map<String, Value>,
+        token: &str,
+    ) -> Result<Value, ToolFailure> {
+        let project_id = req_id(args, "project_id")?;
+        let query = opt_nullable_str(args, "query")?;
+        if let Some(ref q) = query
+            && q.chars().count() > 100
+        {
+            return Err(ToolFailure::invalid_argument(
+                "query must be at most 100 characters.",
+            ));
+        }
+        let category = opt_nullable_str(args, "category")?;
+        let intent = opt_nullable_str(args, "intent")?;
+        if let Some(ref i) = intent
+            && i.chars().count() > 64
+        {
+            return Err(ToolFailure::invalid_argument(
+                "intent must be at most 64 characters.",
+            ));
+        }
+        let limit = opt_int(args, "limit", 15)?;
+        if !(1..=50).contains(&limit) {
+            return Err(ToolFailure::invalid_argument(
+                "limit must be between 1 and 50.",
+            ));
+        }
+        let _ = self
+            .client
+            .request_json(
+                token,
+                Method::GET,
+                &["api", "projects", &project_id, "access"],
+                &[],
+                None,
+            )
+            .await?;
+        dataviz_custom_visual::search_visual_capabilities(
+            query.as_deref(),
+            category.as_deref(),
+            intent.as_deref(),
+            limit as usize,
+        )
+        .map_err(ToolFailure::invalid_argument)
+    }
+
     async fn knowledge_list_assets(
         &self,
         args: &Map<String, Value>,
@@ -1036,7 +1108,7 @@ impl DataVizMcpService {
     ) -> Result<Value, ToolFailure> {
         let project_id = req_id(args, "project_id")?;
         let asset_kind = opt_nullable_str(args, "asset_kind")?;
-        let limit = opt_int(args, "limit", 50)?;
+        let limit = opt_int(args, "limit", DEFAULT_SEARCH_LIMIT)?;
         let offset = opt_int(args, "offset", 0)?;
         if offset < 0 {
             return Err(ToolFailure::invalid_argument(
@@ -1141,56 +1213,138 @@ impl DataVizMcpService {
                 "search must contain 1 to 500 characters.",
             ));
         }
-        let limit = opt_int(args, "limit", 20)?;
+        let limit = opt_int(args, "limit", DEFAULT_KNOWLEDGE_LIMIT)?;
         if !(1..=100).contains(&limit) {
             return Err(ToolFailure::invalid_argument(
                 "limit must be between 1 and 100.",
             ));
         }
+        let top_k = opt_nullable_int(args, "top_k")?;
+        if let Some(k) = top_k
+            && !(1..=25).contains(&k)
+        {
+            return Err(ToolFailure::invalid_argument(
+                "top_k must be between 1 and 25.",
+            ));
+        }
+        let source_ids = opt_nullable_str_list(args, "source_ids", 20, 200)?;
+        let kinds = opt_nullable_str_list(args, "kinds", 10, 64)?;
+        let include_context = opt_bool(args, "include_context", false)?;
+
         let limit_str = limit.to_string();
+        let top_k_str = top_k.map(|k| k.to_string());
+        let mut query: Vec<(&str, &str)> = vec![("q", &search), ("limit", &limit_str)];
+        if let Some(ref k) = top_k_str {
+            query.push(("top_k", k));
+        }
+        if let Some(ref ids) = source_ids {
+            for id in ids {
+                query.push(("source_ids", id));
+            }
+        }
+        if let Some(ref ks) = kinds {
+            for kind in ks {
+                query.push(("kinds", kind));
+            }
+        }
+        if include_context {
+            query.push(("include_context", "true"));
+        }
         self.client
-            .request_json(
+            .get_projected(
                 token,
-                Method::GET,
                 &["api", "projects", &project_id, "knowledge", "search"],
-                &[("q", &search), ("limit", &limit_str)],
-                None,
+                &query,
+                |payload| {
+                    let mut payload = payload.clone();
+                    filter_unsafe_knowledge_items(&mut payload, Some(token));
+                    assert_output_safe(&payload, Some(token))?;
+                    trim_knowledge_search_budget(payload)
+                },
             )
             .await
     }
 
-    async fn analysis_context(
+    async fn knowledge_get_document(
         &self,
         args: &Map<String, Value>,
         token: &str,
     ) -> Result<Value, ToolFailure> {
         let project_id = req_id(args, "project_id")?;
-        let version_id = match opt_nullable_str(args, "version_id")? {
-            Some(raw) => Some(validate_path_id(&raw, "version_id")?),
-            None => None,
-        };
-        let state = self.fetch_authoring_state(&project_id, token).await?;
-        let head = require_head(&state)?;
-        let head_id = head
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ToolFailure::new("MCP_INTERNAL_ERROR", "Missing head version id."))?;
-        if let Some(ref req_ver) = version_id
-            && req_ver != head_id
-        {
+        let source_id = req_id(args, "source_id")?;
+        if source_id.chars().count() > 200 {
             return Err(ToolFailure::invalid_argument(
-                "Analysis context requires the current canonical head version.",
+                "source_id must contain 1 to 200 characters.",
             ));
         }
-        let semantic = head
-            .get("semantic")
-            .filter(|v| v.is_object())
-            .cloned()
-            .ok_or_else(|| ToolFailure::new("MCP_INTERNAL_ERROR", "Missing semantic model."))?;
-        Ok(json!({
-            "version_id": head_id,
-            "semantic_model": semantic,
-        }))
+        let document_id = req_id(args, "document_id")?;
+        let chunk_id = match opt_nullable_str(args, "chunk_id")? {
+            Some(raw) => {
+                let trimmed = dataviz_pycompat::strip(&raw).to_string();
+                if trimmed.is_empty() || raw.chars().count() > 512 {
+                    return Err(ToolFailure::invalid_argument(
+                        "chunk_id must contain 1 to 512 characters.",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let neighbor_chunks = opt_int(args, "neighbor_chunks", 1)?;
+        if !(0..=2).contains(&neighbor_chunks) {
+            return Err(ToolFailure::invalid_argument(
+                "neighbor_chunks must be between 0 and 2.",
+            ));
+        }
+        let char_start = opt_int(args, "char_start", 0)?;
+        if char_start < 0 {
+            return Err(ToolFailure::invalid_argument(
+                "char_start must be a non-negative integer.",
+            ));
+        }
+        let max_chars = opt_int(args, "max_chars", 8000)?;
+        if !(200..=16000).contains(&max_chars) {
+            return Err(ToolFailure::invalid_argument(
+                "max_chars must be between 200 and 16000.",
+            ));
+        }
+        let neighbor_str = neighbor_chunks.to_string();
+        let start_str = char_start.to_string();
+        let max_str = max_chars.to_string();
+        let mut query: Vec<(&str, &str)> = vec![
+            ("neighbor_chunks", &neighbor_str),
+            ("char_start", &start_str),
+            ("max_chars", &max_str),
+        ];
+        if let Some(ref cid) = chunk_id {
+            query.push(("chunk_id", cid));
+        }
+        let payload = self
+            .client
+            .request_json(
+                token,
+                Method::GET,
+                &[
+                    "api",
+                    "projects",
+                    &project_id,
+                    "knowledge",
+                    "documents",
+                    &source_id,
+                    &document_id,
+                ],
+                &query,
+                None,
+            )
+            .await
+            .map_err(|err| {
+                if err.code == "MCP_RESOURCE_UNAVAILABLE" {
+                    ToolFailure::new("MCP_NOT_FOUND", "Document is not available.")
+                } else {
+                    err
+                }
+            })?;
+        trim_document_window_budget(payload)
     }
 
     async fn analysis_query(
@@ -1198,6 +1352,9 @@ impl DataVizMcpService {
         args: &Map<String, Value>,
         token: &str,
     ) -> Result<Value, ToolFailure> {
+        if args.contains_key("queries") {
+            return crate::tasks::batch::execute(&self.client, token, args).await;
+        }
         let project_id = req_id(args, "project_id")?;
         let query = args
             .get("query")
@@ -1205,6 +1362,12 @@ impl DataVizMcpService {
             .cloned()
             .ok_or_else(|| ToolFailure::invalid_argument("query must be a QuerySpec object."))?;
         scan_forbidden_carriers(&query, "query")?;
+        if !crate::tasks::batch::typed_query(&query) {
+            return Err(ToolFailure::invalid_argument(format!(
+                "query must be a valid QuerySpec with from_datasource and typed expression clauses. Example: {}",
+                crate::tasks::batch::QUERY_EXAMPLE
+            )));
+        }
         let version_id = match opt_nullable_str(args, "version_id")? {
             Some(raw) => Some(validate_path_id(&raw, "version_id")?),
             None => None,
@@ -1322,7 +1485,7 @@ impl DataVizMcpService {
         }
         let payload = Value::Object(body);
         if name == "request_authoring_proposal" {
-            return self
+            let mut proposal = self
                 .client
                 .request_json(
                     token,
@@ -1331,7 +1494,13 @@ impl DataVizMcpService {
                     &[],
                     Some(&payload),
                 )
-                .await;
+                .await?;
+            if proposal["status"] == "pending" {
+                proposal["next"] = json!(
+                    "Nothing changed yet. A person with editor access reviews and applies it in the web app, under Agent proposals. No tool can approve it."
+                );
+            }
+            return Ok(proposal);
         }
         let operation = if name == "validate_operations" {
             "validate"
@@ -1368,6 +1537,12 @@ impl DataVizMcpService {
             .cloned()
             .ok_or_else(|| ToolFailure::invalid_argument("query must be a QuerySpec object."))?;
         scan_forbidden_carriers(&query, "query")?;
+        if !crate::tasks::batch::typed_query(&query) {
+            return Err(ToolFailure::invalid_argument(format!(
+                "query must be a valid QuerySpec with from_datasource and typed expression clauses. Example: {}",
+                crate::tasks::batch::QUERY_EXAMPLE
+            )));
+        }
         let title = req_nonempty_trimmed(args, "title")?;
         if contains_sensitive_text(&title) {
             return Err(ToolFailure::invalid_argument(
@@ -1412,12 +1587,21 @@ impl ServerHandler for DataVizMcpService {
             IdentityMode::StaticToken(_) => "the server-configured OIDC token",
             IdentityMode::PerRequestHttp => "the per-request OIDC bearer token",
         };
+        let discovery = match self.tools_mode {
+            ToolsMode::Code => {
+                "Batch related reads in tool_call.steps, including independent ones. Use tool_search for brief signatures. Use tool_call with name and arguments for other actions. "
+            }
+            ToolsMode::Adaptive | ToolsMode::Compact => {
+                "Prefer tool_chain for related reads. Use tool_search for other schemas, then tool_call with name and arguments. "
+            }
+            ToolsMode::Full => "",
+        };
         ServerConfig::new(capabilities)
             .with_server_info(
                 Implementation::new("dataviz", MCP_SERVER_VERSION).with_title("DataVIZ"),
             )
             .with_instructions(format!(
-                "DataVIZ governed BI access. Analytical queries run through a closed set of typed query ASTs only: free-form SQL, secrets, and caller identity are never accepted (identity comes from {identity_source}). Read the canonical semantic model, Knowledge, and immutable analysis snapshots; returned evidence keeps provenance (source project, version, and snapshot). Validate and preview authoring operations against the current head, and record mutations as pending proposals awaiting human approval. Direct draft changes require the explicit apply_authoring grant. inspect_project returns custom_visual_capabilities. For custom_visual_spec 2.0.0, declare max_data_points (1–50000) and 1–6 layers. Use Cartesian marks (bar, line, area, point, text, rect or rule) with left/right axes, or only arc layers with theta_role and color_role. For arcs, inner_radius is 0 for pie or up to 0.9 for donut. Optional label_role adds one render unit per row. Bind canonical roles and set optional selection.role to a layer role. Above 5000 render units or 20000 query cells per visual, human confirmation is mandatory even with a grant. This server never publishes, approves, or rolls back changes."
+                "DataVIZ governed BI. {discovery}Identity comes from {identity_source}. Use a closed set of typed query ASTs only. Never send free-form SQL, secrets or identity. Cite project, version and snapshot. Read passages with knowledge_search and knowledge_get_document. Before editing, check search_visual_capabilities and inspect_project.custom_visual_capabilities (arc uses theta_role and color_role). Validate and preview against the current head. Submit pending proposals awaiting human approval. Direct edits require the apply_authoring permission and normal cost. Never publish, approve or roll back."
             ))
     }
 
@@ -1435,9 +1619,11 @@ impl ServerHandler for DataVizMcpService {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        Self::tools()
-            .into_iter()
+        self.advertised_tools()
+            .iter()
+            .chain(BUSINESS_TOOLS.iter())
             .find(|tool| tool.name.as_ref() == name)
+            .cloned()
     }
 
     async fn list_tools(
@@ -1448,7 +1634,17 @@ impl ServerHandler for DataVizMcpService {
         if let Err(failure) = self.resolve_token(&context.extensions) {
             return Err(ErrorData::invalid_request(failure.format_text(), None));
         }
-        Ok(ListToolsResult::with_all_items(Self::tools()))
+        Ok(ListToolsResult::with_all_items(
+            self.advertised_tools().to_vec(),
+        ))
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, ErrorData> {
+        Err(custom_request_error(request))
     }
 
     async fn call_tool(
@@ -1475,7 +1671,59 @@ impl ServerHandler for DataVizMcpService {
     }
 }
 
-fn make_tool(
+fn is_business_tool(name: &str) -> bool {
+    name == "manage_motion" || crate::tasks::recognizes(name) || is_existing_operation(name)
+}
+
+fn is_existing_operation(name: &str) -> bool {
+    SUPPORTED_TOOL_NAMES.contains(&name) || crate::advanced::TOOL_NAMES.contains(&name)
+}
+
+fn unpack_tool_call(args: &Map<String, Value>) -> Result<(&str, &Map<String, Value>), ToolFailure> {
+    let name = args.get("name").and_then(Value::as_str);
+    let arguments = args.get("arguments").and_then(Value::as_object);
+    match (name, arguments) {
+        (Some(name), Some(arguments)) if args.len() == 2 && is_business_tool(name) => {
+            reject_reserved_top_level_keys(arguments)?;
+            Ok((name, arguments))
+        }
+        (Some(name), Some(_)) if args.len() == 2 && !closest_tools(name).is_empty() => {
+            Err(ToolFailure::invalid_argument(format!(
+                "Unknown tool name. Closest: {}.",
+                closest_tools(name).join(", ")
+            )))
+        }
+        _ => Err(ToolFailure::invalid_argument(
+            "Expected a DataVIZ tool name and an arguments object. Use tool_search to find a tool.",
+        )),
+    }
+}
+
+fn closest_tools(name: &str) -> Vec<String> {
+    let query = json!({"query": name.replace('_', " "), "detail": "index"});
+    let found = query
+        .as_object()
+        .and_then(|args| discovery::search(&BUSINESS_TOOLS, args, ToolsMode::Code).ok());
+    found
+        .as_ref()
+        .and_then(|found| found["tools"].as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn usage(name: &str) -> Option<String> {
+    crate::tasks::usage(name).or_else(|| {
+        let keys = allowed_keys(name);
+        (!keys.is_empty()).then(|| format!("{name}({})", keys.join(",")))
+    })
+}
+
+pub(crate) fn make_tool(
     name: &'static str,
     title: &'static str,
     description: &'static str,
@@ -1529,37 +1777,55 @@ fn make_write_tool(
     tool
 }
 
-fn operation_properties(extra: &[(&str, Value)]) -> Value {
-    let mut properties = Map::new();
-    properties.insert(
-        "project_id".into(),
-        json!({"type": "string", "description": "Unique project identifier."}),
-    );
-    for (key, description) in [
-        ("semantic_ops", "Batch of typed Semantic operations."),
-        (
-            "presentation_ops",
-            "Batch of typed Presentation operations.",
-        ),
-        ("interaction_ops", "Batch of typed Interaction operations."),
-    ] {
-        properties.insert(
-            key.into(),
-            json!({
-                "anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "null"}],
-                "default": null,
-                "description": description
-            }),
-        );
+pub(crate) fn custom_request_error(request: CustomRequest) -> ErrorData {
+    if request.method == "tools/call" {
+        return ErrorData::invalid_params("Expected a tool name and an arguments object.", None);
     }
-    for (key, value) in extra {
-        properties.insert((*key).into(), value.clone());
-    }
-    Value::Object(properties)
+    ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None)
 }
 
-fn failure_result(failure: ToolFailure) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(failure.format_text())])
+pub(crate) fn unknown_tool(name: &str, token: &str, mode: ToolsMode) -> ErrorData {
+    let hint = if mode == ToolsMode::Full {
+        "tools/list"
+    } else {
+        "tool_search"
+    };
+    let safe = (1..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && (token.is_empty() || !name.contains(token))
+        && ![
+            "token", "secret", "password", "bearer", "api_key", "sk_", "ghp_",
+        ]
+        .iter()
+        .any(|marker| name.contains(marker));
+    let label = if safe { name } else { "[redacted]" };
+    ErrorData::new(
+        ErrorCode::METHOD_NOT_FOUND,
+        format!("Unknown tool '{label}'. Use {hint} to find available tools."),
+        None,
+    )
+}
+
+pub(crate) fn failure_result(failure: ToolFailure) -> CallToolResult {
+    tool_error(failure, false)
+}
+
+fn can_repeat(operation: &str) -> bool {
+    operation == "tool_chain"
+        || BUSINESS_TOOLS
+            .iter()
+            .find(|tool| tool.name == operation)
+            .and_then(|tool| tool.annotations.as_ref())
+            .is_some_and(|hints| {
+                hints.read_only_hint == Some(true) || hints.idempotent_hint == Some(true)
+            })
+}
+
+fn tool_error(failure: ToolFailure, retryable: bool) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(failure.format_text())]);
+    result.structured_content =
+        Some(json!({"code": failure.code, "message": failure.message, "retryable": retryable}));
+    result
 }
 
 fn require_head(state: &Value) -> Result<&Map<String, Value>, ToolFailure> {
@@ -1625,9 +1891,81 @@ fn opt_int(args: &Map<String, Value>, key: &str, default: i64) -> Result<i64, To
     }
 }
 
+fn opt_nullable_int(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => num
+            .as_i64()
+            .filter(|_| num.is_i64() || num.is_u64())
+            .map(Some)
+            .ok_or_else(|| {
+                ToolFailure::invalid_argument(format!("{key} must be an integer or null."))
+            }),
+        Some(_) => Err(ToolFailure::invalid_argument(format!(
+            "{key} must be an integer or null."
+        ))),
+    }
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, ToolFailure> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(ToolFailure::invalid_argument(format!(
+            "{key} must be a boolean."
+        ))),
+    }
+}
+
+fn opt_nullable_str_list(
+    args: &Map<String, Value>,
+    key: &str,
+    max_items: usize,
+    max_len: usize,
+) -> Result<Option<Vec<String>>, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            if items.len() > max_items {
+                return Err(ToolFailure::invalid_argument(format!(
+                    "{key} must contain at most {max_items} items."
+                )));
+            }
+            let mut result = Vec::with_capacity(items.len());
+            for item in items {
+                let raw = item.as_str().ok_or_else(|| {
+                    ToolFailure::invalid_argument(format!("{key} entries must be strings."))
+                })?;
+                let trimmed = dataviz_pycompat::strip(raw);
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > max_len
+                    || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b',')
+                {
+                    return Err(ToolFailure::invalid_argument(format!(
+                        "{key} contains an invalid entry."
+                    )));
+                }
+                let owned = trimmed.to_string();
+                if !result.contains(&owned) {
+                    result.push(owned);
+                }
+            }
+            if result.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(result))
+            }
+        }
+        Some(_) => Err(ToolFailure::invalid_argument(format!(
+            "{key} must be an array of strings or null."
+        ))),
+    }
+}
+
 fn allowed_keys(name: &str) -> &'static [&'static str] {
     match name {
         "inspect_project" | "list_versions" | "connector_capabilities" => &["project_id"],
+        "search_visual_capabilities" => &["project_id", "query", "category", "intent", "limit"],
         "inspect_semantic_element" => &["project_id", "target", "name"],
         "search_semantic_elements" => &[
             "project_id",
@@ -1643,9 +1981,33 @@ fn allowed_keys(name: &str) -> &'static [&'static str] {
         "knowledge_list_assets" => &["project_id", "asset_kind", "limit", "offset"],
         "knowledge_get_asset" => &["project_id", "asset_id"],
         "knowledge_get_metric" => &["project_id", "metric_id"],
-        "knowledge_search" => &["project_id", "search", "limit"],
-        "analysis_context" => &["project_id", "version_id"],
-        "analysis_query" => &["project_id", "query", "version_id"],
+        "knowledge_search" => &[
+            "project_id",
+            "search",
+            "limit",
+            "source_ids",
+            "kinds",
+            "top_k",
+            "include_context",
+        ],
+        "knowledge_get_document" => &[
+            "project_id",
+            "source_id",
+            "document_id",
+            "chunk_id",
+            "neighbor_chunks",
+            "char_start",
+            "max_chars",
+        ],
+        "analysis_context" => &[
+            "project_id",
+            "version_id",
+            "section",
+            "entity",
+            "limit",
+            "offset",
+        ],
+        "analysis_query" => &["project_id", "query", "queries", "version_id"],
         "analysis_get_snapshot" | "analysis_replay" => &["project_id", "snapshot_id"],
         "analysis_answer" => &["project_id", "question", "version_id"],
         "validate_operations" | "preview_operations" => &[
@@ -1665,10 +2027,4 @@ fn allowed_keys(name: &str) -> &'static [&'static str] {
         "analysis_propose_dashboard" => &["project_id", "query", "title", "version_id"],
         name => crate::advanced::allowed_keys(name),
     }
-}
-
-pub fn check_tool_names_unique() -> bool {
-    let tools = DataVizMcpService::tools();
-    let unique: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    unique.len() == tools.len() && json_ascii_wire_len(&json!({"ok": true})).is_ok()
 }

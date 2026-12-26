@@ -1,0 +1,146 @@
+namespace dv.pbir_importer
+
+priv struct Group {
+    entity: str
+    target: str
+    dependencies: Vec<str>
+}
+
+priv struct Aggregate {
+    entity: str
+    name: str
+    operation: str
+}
+
+priv fn has_exactly(v: std.json.Value, names: Vec<str>) -> bool {
+    if !v.is_object() || v.len() != names.len() { return false }
+    for name in names { if !has(v, name) { return false } }
+    true
+}
+
+priv fn source_entity(expression: std.json.Value) -> Option<str> {
+    if !has_exactly(expression, ["SourceRef"]) { return .None }
+    let source = get(expression, "SourceRef")
+    if !has_exactly(source, ["Entity"]) { return .None }
+    let entity = s(source, "Entity")
+    if entity.is_empty() { .None } else { .Some(entity) }
+}
+
+priv fn group_ref(expression: std.json.Value) -> Group fails { Error } {
+    if !has_exactly(expression, ["Expression", "Property", "GroupedColumns"]) { fail .Refused("Unsupported PBIR projection: GroupRef shape") }
+    let target = s(expression, "Property")
+    let .Some(entity) = source_entity(get(expression, "Expression")) else { fail .Refused("Unsupported PBIR projection: GroupRef identity") }
+    if target.is_empty() { fail .Refused("Unsupported PBIR projection: GroupRef identity") }
+    if length(expression, "GroupedColumns") == 0 { fail .Refused("Unsupported PBIR projection: GroupRef grouped columns") }
+    let dependencies: Vec<str> = []
+    for item in array(expression, "GroupedColumns") {
+        let column = get(item, "Column")
+        let valid = has_exactly(item, ["Column"]) && has_exactly(column, ["Expression", "Property"])
+            && source_entity(get(column, "Expression")) == .Some(entity.clone())
+        let name = s(column, "Property")
+        if !valid || name.is_empty() || name == target || holds(dependencies, name) { fail .Refused("Unsupported PBIR projection: GroupRef grouped column") }
+        dependencies.push(name)
+    }
+    Group { entity: entity.clone(), target, dependencies }
+}
+
+priv fn aggregate_name(v: std.json.Value) -> Option<str> {
+    match if v is .Number { value } { value.text.clone() } else { "" } {
+        "0" => .Some("sum"),
+        "1" => .Some("avg"),
+        "2" => .Some("count_distinct"),
+        "3" => .Some("min"),
+        "4" => .Some("max"),
+        "5" => .Some("count"),
+        _ => .None,
+    }
+}
+
+priv fn aggregation(expression: std.json.Value) -> Aggregate fails { Error } {
+    if !has_exactly(expression, ["Expression", "Function"]) { fail .Refused("Unsupported PBIR projection: Aggregation shape") }
+    let argument = get(expression, "Expression")
+    let column = get(argument, "Column")
+    let shaped = has_exactly(argument, ["Column"]) && has_exactly(column, ["Expression", "Property"])
+    let .Some(operation) = aggregate_name(get(expression, "Function")) else { fail .Refused("Unsupported PBIR projection: Aggregation function or argument") }
+    if !shaped { fail .Refused("Unsupported PBIR projection: Aggregation function or argument") }
+    let identity = identity_of(column)?
+    Aggregate { entity: identity.0.clone(), name: identity.1.clone(), operation: operation.clone() }
+}
+
+priv fn identity_of(body: std.json.Value) -> (str, str) fails { Error } {
+    let name = s(body, "Property")
+    let .Some(entity) = source_entity(get(body, "Expression")) else { fail .Refused("Unsupported PBIR projection identity") }
+    if name.is_empty() { fail .Refused("Unsupported PBIR projection identity") }
+    (entity.clone(), name)
+}
+
+priv fn hierarchy_level(expression: std.json.Value) -> Vec<str> fails { Error } {
+    if !has_exactly(expression, ["Expression", "Level"]) { fail .Refused("Unsupported PBIR projection: HierarchyLevel shape") }
+    let holder = get(expression, "Expression")
+    let source = get(holder, "Hierarchy")
+    if !has_exactly(holder, ["Hierarchy"]) || !has_exactly(source, ["Expression", "Hierarchy"]) { fail .Refused("Unsupported PBIR projection: HierarchyLevel source") }
+    let name = s(source, "Hierarchy")
+    let level = s(expression, "Level")
+    let refused = "Unsupported PBIR projection identity"
+    if name.is_empty() || level.is_empty() { fail .Refused(refused) }
+    let owner = get(source, "Expression")
+    if source_entity(owner) is .Some(entity) { return [entity.clone(), name, level] }
+    let variation = get(owner, "PropertyVariationSource")
+    if !has_exactly(owner, ["PropertyVariationSource"]) || !has_exactly(variation, ["Expression", "Name", "Property"]) { fail .Refused(refused) }
+    let label = s(variation, "Name")
+    let identity = identity_of(variation)?
+    if label.is_empty() { fail .Refused(refused) }
+    [identity.0.clone(), identity.1.clone(), label, name, level]
+}
+
+priv fn query_ref(entity: str, name: str) -> str { "'${entity.replace("'", "''")}'[$name]" }
+
+priv fn projected(kind: str, expression: std.json.Value) -> std.json.Value fails { Error } {
+    match kind {
+        "GroupRef" => {
+            let group = group_ref(expression)?
+            obj([("queryRef", .Str(query_ref(group.entity, group.target)))])
+        }
+        "HierarchyLevel" => {
+            let key = hierarchy_level(expression)?
+            obj([("queryRef", .Str(query_ref(key[0], key[1]))), ("hierarchy_level", .Str(key[key.len() - 1].clone()))])
+        }
+        "Aggregation" => {
+            let found = aggregation(expression)?
+            obj([("queryRef", .Str(query_ref(found.entity, found.name))), ("aggregation", .Str(found.operation.clone()))])
+        }
+        _ => {
+            if (kind != "Column" && kind != "Measure") || !expression.is_object() {
+                fail .Refused("Unsupported PBIR projection expression; requires Column, Measure, GroupRef, Aggregation or HierarchyLevel")
+            }
+            if !has_exactly(expression, ["Expression", "Property"]) { fail .Refused("Unsupported PBIR projection identity") }
+            let identity = identity_of(expression)?
+            obj([("queryRef", .Str(query_ref(identity.0, identity.1)))])
+        }
+    }
+}
+
+priv fn only_member(v: std.json.Value) -> Option<(str, std.json.Value)> {
+    let .Object { keys, values } = v else { return .None }
+    if keys.len() != 1 { return .None }
+    .Some((keys.get(0).clone(), values.get(0).clone()))
+}
+
+priv fn projection_config(data: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    let visual = get(data, "visual")
+    let .Object { keys, values } = get(get(visual, "query"), "queryState") else { return .None }
+    if keys.len() == 0 { return .None }
+    let projections: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let bucket = values.get(i).clone()
+        if !(bucket.get_view("projections") is .Some(.List { .. })) { fail .Refused("Unsupported PBIR projection bucket") }
+        let normalized: Vec<std.json.Value> = []
+        for item in array(bucket, "projections") {
+            let .Some(field) = only_member(get(item, "field")) else { fail .Refused("Unsupported PBIR projection field") }
+            normalized.push(projected(field.0, field.1)?)
+        }
+        projections.push((keys.get(i).clone(), arr(normalized)))
+    }
+    let kind: std.json.Value = if has(visual, "visualType") { get(visual, "visualType") } else { .Str("") }
+    .Some(obj([("singleVisual", obj([("visualType", kind), ("projections", obj(projections))]))]))
+}

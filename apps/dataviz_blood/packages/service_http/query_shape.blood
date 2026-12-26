@@ -1,0 +1,137 @@
+namespace dv.service_http
+
+priv fn clauses() -> Vec<str> { ["select", "group_by", "sort_by", "filters", "selections"] }
+priv fn header_keys() -> Vec<str> {
+    [
+        "from_datasource", "select", "filters", "group_by", "sort_by", "limit", "parameters", "selections", "offset", "facts",
+        "omit_blank_rows", "blanks_as_zero",
+    ]
+}
+priv const PREDICATES: str = "eq, ne, gt, gte, lt, lte, in, not_in, between, contains, not_contains, starts_with, not_starts_with, ends_with, not_ends_with, is_null, is_not_null, relative_date"
+
+priv struct Mistake { message: str }
+
+priv fn mistake(message: str) -> Mistake { Mistake { message: message.clone() } }
+
+priv fn only(value: std.json.Value, at: str, allowed: Vec<str>) fails { Mistake } {
+    let .Object { keys, .. } = value else { fail mistake("$at must be an object") }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys.get(i)) {
+            fail mistake("$at has an unknown key '${keys.get(i)}'; allowed: ${std.text.join(allowed, ", ")}")
+        }
+    }
+}
+
+priv fn check_expression(value: std.json.Value, at: str) fails { Mistake } {
+    let _ = dv.semantic_authoring.parse_expression(value) catch {
+        dv.semantic_authoring.Invalid { message } => fail mistake("$at: $message"),
+    }
+}
+
+priv fn whole(value: std.json.Value) -> Option<u64> {
+    if value is .Number { value: number } && !dv.pycompat.is_float_text(number.text) { value.as_u64() } else { .None }
+}
+
+priv fn signed(value: std.json.Value) -> Option<i64> {
+    if value is .Number { value: number } && !dv.pycompat.is_float_text(number.text) { value.as_i64() } else { .None }
+}
+
+priv fn is_relative(values: Vec<std.json.Value>) -> bool {
+    if values.len() != 4 { return false }
+    let .Some(direction) = values[0].as_str() else { return false }
+    let .Some(count) = signed(values[1]) else { return false }
+    let .Some(unit) = values[2].as_str() else { return false }
+    let .Some(today) = values[3].as_bool() else { return false }
+    (try dv.relative_date.parse(direction, count, unit, today)) is .Ok(_)
+}
+
+priv fn missing_values(op: str, values: Vec<std.json.Value>) -> Option<str> {
+    let count = values.len()
+    let (holds, needs_text) = match op {
+        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "contains" | "not_contains" | "starts_with" | "not_starts_with" | "ends_with"
+        | "not_ends_with" => (count == 1, "exactly one value"),
+        "is_null" | "is_not_null" => (count == 0, "no values"),
+        "in" | "not_in" => (count > 0, "at least one value"),
+        "between" => (count == 2, "exactly two values"),
+        _ => (is_relative(values), "[direction, count, unit, include_today]"),
+    }
+    if holds { .None } else { .Some(needs_text) }
+}
+
+priv fn check_predicate(value: std.json.Value, at: str) fails { Mistake } {
+    only(value, at, ["op", "expression", "values", "context"])?
+    check_expression(member(value, "expression"), "$at.expression")?
+    if has(value, "values") && !member(value, "values").is_array() { fail mistake("$at.values must be a list") }
+    if has(value, "context") && !member(value, "context").is_bool() { fail mistake("$at.context must be true or false") }
+    let op = text_of(value, "op")
+    if op.is_empty() || !PREDICATES.split(", ").contains(op) { fail mistake("$at.op must be one of $PREDICATES") }
+    if missing_values(op, list_items(member(value, "values"))) is .Some(wanted) { fail mistake("$at.values: $op needs $wanted") }
+}
+
+priv fn names_facts(raw: std.json.Value) -> bool {
+    let listed = member(raw, "facts")
+    let names = list_items(listed)
+    if !listed.is_array() || names.len() < 2 || names.len() > 8 || names[0].as_str() != member(raw, "from_datasource").as_str() { return false }
+    for name in names {
+        if !name.is_str() { return false }
+    }
+    true
+}
+
+priv fn check_header(raw: std.json.Value) fails { Mistake } {
+    only(raw, "query", header_keys())?
+    if !member(raw, "from_datasource").is_str() { fail mistake("query.from_datasource must be a data source name") }
+    if has(raw, "parameters") && !member(raw, "parameters").is_object() { fail mistake("query.parameters must be an object") }
+    if has(raw, "facts") && !names_facts(raw) {
+        fail mistake("query.facts must list 2 to 8 data source names, starting with from_datasource")
+    }
+    for key in ["omit_blank_rows", "blanks_as_zero"] {
+        if has(raw, key) && !member(raw, key).is_bool() { fail mistake("query.$key must be true or false") }
+    }
+    for key in clauses() {
+        if has(raw, key) && !member(raw, key).is_array() { fail mistake("query.$key must be a list") }
+    }
+}
+
+priv fn check_clause(key: str, value: std.json.Value, at: str) fails { Mistake } {
+    match key {
+        "select" => {
+            only(value, at, ["expression", "alias"])?
+            check_expression(member(value, "expression"), "$at.expression")?
+        }
+        "sort_by" => {
+            only(value, at, ["expression", "direction"])?
+            check_expression(member(value, "expression"), "$at.expression")?
+            if has(value, "direction") && !same_text(value, "direction", "asc") && !same_text(value, "direction", "desc") {
+                fail mistake("$at.direction must be asc or desc")
+            }
+        }
+        "group_by" => check_expression(value, at)?,
+        _ => check_predicate(value, at)?,
+    }
+}
+
+priv fn check_clauses(raw: std.json.Value) fails { Mistake } {
+    if same_text(raw, "from_datasource", "") { fail mistake("query.from_datasource must not be empty") }
+    for key in ["limit", "offset"] {
+        let value = member(raw, key)
+        if !value.is_null() && whole(value).is_none() { fail mistake("query.$key must be a whole number of rows") }
+    }
+    for key in clauses() {
+        let items = list_items(member(raw, key))
+        for i in 0..items.len() { check_clause(key, items[i], "query.$key[$i]")? }
+    }
+}
+
+priv fn check_query(raw: std.json.Value) fails { dv.service_core.ServiceError } {
+    try { check_header(raw)? } catch { Mistake { message } => fail explained(400, "INVALID_QUERY", message) }
+    let total: u64 = 0
+    let widest: u64 = 0
+    for key in clauses() {
+        let size = member(raw, key).len()
+        total += size
+        if key == "select" || key == "group_by" { widest = std.num.max(widest, size) }
+    }
+    if widest > 1024 || total > 4096 { fail invalid("POLICY_VIOLATION") }
+    try { check_clauses(raw)? } catch { Mistake { message } => fail explained(400, "INVALID_QUERY", message) }
+}

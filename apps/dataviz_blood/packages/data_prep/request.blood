@@ -1,0 +1,139 @@
+namespace dv.data_prep
+
+priv const REQUEST_KEYS: [str; 6] = ["csv_text", "tables", "steps", "limit", "offset", "include_csv"]
+
+pub struct Source {
+    alias: str
+    text: str
+}
+
+pub struct Request {
+    csv_text: str
+    tables: Vec<Source>
+    steps: Vec<Step>
+    limit: Option<u64>
+    offset: Option<u64>
+    include_csv: Option<bool>
+}
+
+pub fn Request.new(csv_text: str, tables: std.BTreeMap<str, str>, move steps: Vec<Step>, limit: u64, offset: u64, include_csv: bool) -> Request {
+    let sources: Vec<Source> = []
+    for (alias, text) in tables.entries_cloned() { sources.push(Source { alias: alias.clone(), text: text.clone() }) }
+    Request { csv_text: csv_text.clone(), tables: sources, steps, limit: .Some(limit), offset: .Some(offset), include_csv: .Some(include_csv) }
+}
+
+pub fn parse_step(step: std.json.Value) -> Option<Step> {
+    let input = step.encode()
+    let reader = Reader { at: 0, depth: 0 }
+    let parsed: Result<Step, Fault> = try read_step(mut reader, input)
+    parsed.ok()
+}
+
+priv struct Draft {
+    csv_text: Option<str>
+    tables: Vec<Source>
+    steps: Option<Vec<Step>>
+    limit: Option<u64>
+    offset: Option<u64>
+    include_csv: Option<bool>
+}
+
+priv fn read_u64(mut reader: Reader, input: [u8]) -> Option<u64> fails { Fault } {
+    if take_null(mut reader, input)? { return .None }
+    let c = peek(mut reader, input)
+    if c != '-' && !std.text.is_ascii_digit(c) { mismatch(mut reader, input)? }
+    let parsed: Option<u64> = try std.num.parse_u64(number(mut reader, input)?)
+    if parsed.is_none() { fail Fault.Data }
+    parsed
+}
+
+priv fn read_flag(mut reader: Reader, input: [u8]) -> Option<bool> fails { Fault } {
+    if take_null(mut reader, input)? { return .None }
+    let c = peek(mut reader, input)
+    if c != 't' && c != 'f' { mismatch(mut reader, input)? }
+    value(mut reader, input)?.as_bool()
+}
+
+priv fn read_tables(mut reader: Reader, input: [u8]) -> Vec<Source> fails { Fault } {
+    let out: Vec<Source> = []
+    if take_null(mut reader, input)? { return out }
+    if peek(mut reader, input) != '{' { mismatch(mut reader, input)? }
+    enter(mut reader)?
+    while next_key(mut reader, input, out.is_empty())? is .Some(alias) {
+        expect(mut reader, input, ':')?
+        let content = expect_string(mut reader, input)?
+        if out.len() >= MAX_TABLES { fail Fault.Data }
+        for source in out {
+            if source.alias == alias { fail Fault.Data }
+        }
+        out.push(Source { alias, text: content })
+    }
+    leave(mut reader, input, '}')?
+    out
+}
+
+priv fn read_steps(mut reader: Reader, input: [u8]) -> Vec<Step> fails { Fault } {
+    if peek(mut reader, input) != '[' { mismatch(mut reader, input)? }
+    enter(mut reader)?
+    let out: Vec<Step> = []
+    while next_item(mut reader, input, out.is_empty())? { out.push(read_step(mut reader, input)?) }
+    leave(mut reader, input, ']')?
+    out
+}
+
+priv fn read_member(mut reader: Reader, input: [u8], mut draft: Draft, index: u64) fails { Fault } {
+    if index == 0 {
+        draft.csv_text = .Some(expect_string(mut reader, input)?)
+    } else if index == 1 {
+        draft.tables = read_tables(mut reader, input)?
+    } else if index == 2 {
+        draft.steps = .Some(read_steps(mut reader, input)?)
+    } else if index == 3 {
+        draft.limit = read_u64(mut reader, input)?
+    } else if index == 4 {
+        draft.offset = read_u64(mut reader, input)?
+    } else {
+        draft.include_csv = read_flag(mut reader, input)?
+    }
+}
+
+priv fn read_object(mut reader: Reader, input: [u8], mut draft: Draft) fails { Fault } {
+    let seen: [bool; 6] = [false, false, false, false, false, false]
+    let first = true
+    while next_key(mut reader, input, first)? is .Some(key) {
+        first = false
+        let .Some(index) = position(REQUEST_KEYS, key) else { fail Fault.Data }
+        if index >= 6 || seen[index] { fail Fault.Data }
+        seen[index] = true
+        expect(mut reader, input, ':')?
+        read_member(mut reader, input, mut draft, index)?
+    }
+    if draft.csv_text.is_none() || draft.steps.is_none() { fail Fault.Data }
+}
+
+priv fn read_list(mut reader: Reader, input: [u8], mut draft: Draft) fails { Fault } {
+    for index in 0..REQUEST_KEYS.len() {
+        if !next_item(mut reader, input, index == 0)? { fail Fault.Data }
+        read_member(mut reader, input, mut draft, index)?
+    }
+}
+
+pub fn parse_request(input: [u8]) -> Request fails { Fault } {
+    let reader = Reader { at: 0, depth: 0 }
+    let draft = Draft { csv_text: .None, tables: [], steps: .None, limit: .None, offset: .None, include_csv: .None }
+    let open = peek(mut reader, input)
+    if open != '{' && open != '[' { mismatch(mut reader, input)? }
+    enter(mut reader)?
+    if open == '{' { read_object(mut reader, input, mut draft)? } else { read_list(mut reader, input, mut draft)? }
+    leave(mut reader, input, if open == '{' { '}' } else { ']' })?
+    skip_space(mut reader, input)
+    if reader.at < input.len() { fail Fault.Syntax }
+    Request {
+        csv_text: draft.csv_text ?? "",
+        tables: draft.tables,
+        steps: draft.steps ?? [],
+        limit: draft.limit,
+        offset: draft.offset,
+        include_csv: draft.include_csv,
+    }
+}

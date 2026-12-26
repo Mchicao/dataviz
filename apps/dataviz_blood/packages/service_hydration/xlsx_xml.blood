@@ -1,0 +1,311 @@
+namespace dv.service_hydration
+
+@derive(Copy, Eq)
+pub enum XmlEvent {
+    Start
+    End
+    Text
+    Cdata
+    Other
+    Eof
+}
+
+pub struct XmlPart {
+    priv scanner: xml.Scanner
+    priv token: Option<xml.Token>
+    priv closing: bool
+}
+
+pub fn XmlPart.new(data: [u8]) -> XmlPart {
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: std.u64.MAX,
+        max_attributes: std.u64.MAX,
+        reject_duplicate_attrs: false,
+    })
+    let has_mark = data.len >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+    scanner.push(if has_mark { data[3..] } else { data })
+    scanner.finish()
+    XmlPart { scanner, token: .None, closing: false }
+}
+
+priv fn xml_reason(problem: xml.Error) -> str {
+    match problem {
+        .Truncated { .. } => "syntax error: tag not closed: `>` not found before end of input"
+        .Malformed { at, .. } => "ill-formed document near byte $at"
+        _ => "syntax error: unknown or missed symbol in markup"
+    }
+}
+
+pub fn XmlPart.next(mut part: XmlPart) -> XmlEvent fails { SheetFault } {
+    if part.closing {
+        part.closing = false
+        return .End
+    }
+    let step = part.scanner.next() catch { problem => fail sheet_fault("Xml error: ${xml_reason(problem)}") }
+    match step {
+        .Token { token } => {
+            part.token = .Some(token)
+            match token.kind {
+                .StartTag => .Start
+                .EmptyTag => {
+                    part.closing = true
+                    .Start
+                }
+                .EndTag => .End
+                .Text => .Text
+                .Cdata => .Cdata
+                _ => .Other
+            }
+        }
+        _ => .Eof
+    }
+}
+
+pub fn XmlPart.is_local(part: XmlPart, name: str) -> bool {
+    let .Some(token) = part.token else { return false }
+    token.named(part.scanner.buffer(), name)
+}
+
+pub fn XmlPart.is_name(part: XmlPart, name: str) -> bool {
+    let .Some(token) = part.token else { return false }
+    std.bytes.eq(token.qualified(part.scanner.buffer()), name)
+}
+
+priv fn owned_text(bytes: [u8]) -> str fails { SheetFault } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail sheet_fault("XML encoding error: cannot decode input using UTF-8") }
+}
+
+pub fn XmlPart.name(part: XmlPart) -> str fails { SheetFault } {
+    let .Some(token) = part.token else { return "" }
+    owned_text(token.qualified(part.scanner.buffer()))?
+}
+
+pub fn XmlPart.local(part: XmlPart) -> str fails { SheetFault } {
+    let .Some(token) = part.token else { return "" }
+    owned_text(token.local(part.scanner.buffer()))?
+}
+
+pub fn XmlPart.attr(part: XmlPart, name: str) -> Option<str> fails { SheetFault } {
+    let .Some(token) = part.token else { return .None }
+    let found = token.attr_qualified(part.scanner.buffer(), name)
+    let .Some(attribute) = found else { return .None }
+    .Some(owned_text(attribute.raw_value(part.scanner.buffer()))?)
+}
+
+priv struct NamedValue {
+    name: str
+    value: str
+}
+
+pub fn XmlPart.attributes(part: XmlPart) -> Vec<NamedValue> fails { SheetFault } {
+    let out: Vec<NamedValue> = []
+    let .Some(token) = part.token else { return out }
+    let attributes = token.attrs(part.scanner.buffer())
+    while attributes.next(part.scanner.buffer()) is .Some(attribute) {
+        out.push(NamedValue {
+            name: owned_text(attribute.qualified(part.scanner.buffer()))?,
+            value: owned_text(attribute.raw_value(part.scanner.buffer()))?,
+        })
+    }
+    out
+}
+
+pub fn XmlPart.raw_text(part: XmlPart) -> str fails { SheetFault } {
+    let .Some(token) = part.token else { return "" }
+    owned_text(token.content(part.scanner.buffer()))?
+}
+
+pub fn XmlPart.open_until(mut part: XmlPart, name: str) fails { SheetFault } {
+    while true {
+        match part.next()? {
+            .Start if part.is_local(name) => return
+            .Eof => fail missing_end(name)
+            _ => {}
+        }
+    }
+}
+
+pub fn XmlPart.skip_section(mut part: XmlPart, name: str) fails { SheetFault } {
+    while true {
+        match part.next()? {
+            .End if part.is_local(name) => return
+            .Eof => fail missing_end(name)
+            _ => {}
+        }
+    }
+}
+
+pub fn XmlPart.skip_element(mut part: XmlPart, name: str) fails { SheetFault } {
+    let depth: u64 = 0
+    while true {
+        match part.next()? {
+            .Start if part.is_name(name) => depth += 1
+            .End if part.is_name(name) => {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            .Eof => fail sheet_fault("Xml error: ill-formed document: start tag not closed: `</$name>` not found before end of input")
+            _ => {}
+        }
+    }
+}
+
+priv fn missing_end(name: str) -> SheetFault { sheet_fault("Unexpected end of xml, expecting '</$name>'") }
+
+priv fn reference_fault(reason: str) -> SheetFault { sheet_fault("Xml error: invalid character reference: $reason") }
+
+priv fn is_xml_char(c: u64) -> bool {
+    c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 0xd7ff) || (c >= 0xe000 && c <= 0xfffd) || (c >= 0x10000 && c <= 0x10ffff)
+}
+
+priv fn push_reference(mut out: str, name: str) fails { SheetFault } {
+    match name {
+        "amp" => out.push("&")
+        "lt" => out.push("<")
+        "gt" => out.push(">")
+        "quot" => out.push("\"")
+        "apos" => out.push("'")
+        _ => {
+            if !name.starts_with("#") { fail sheet_fault("Xml error: at 0..0: unrecognized entity `&$name;`") }
+            let is_hex = name.starts_with("#x")
+            let digits = name[if is_hex { 2 } else { 1 }..]
+            if digits.is_empty() { fail reference_fault("cannot parse integer from empty string") }
+            if digits.starts_with("+") || digits.starts_with("-") { fail reference_fault("unexpected number sign") }
+            let parsed: Option<i64> = try std.num.parse_i64_radix(digits, if is_hex { 16 } else { 10 })
+            let .Some(code) = parsed else { fail reference_fault("invalid digit found in string") }
+            if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { fail reference_fault("`$code` is not a valid codepoint") }
+            if !is_xml_char(code.to_u64()) { fail reference_fault("0x${hex_number(code.to_u64(), false)} character is not permitted in XML") }
+            out.push_scalar(code.to_u32())
+        }
+    }
+}
+
+priv fn decode_text(raw: str, normalize: bool) -> str fails { SheetFault } {
+    if !raw.contains("&") && !(normalize && raw.contains("\r")) { return raw.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c == '&' {
+            out.push(raw[from..at])
+            let ended: Option<u64> = try raw[at..].find(";")
+            let .Some(size) = ended else {
+                fail sheet_fault("Xml error: ill-formed document: entity or character reference not closed: `;` not found before end of input")
+            }
+            push_reference(mut out, raw[at + 1..at + size])?
+            at += size + 1
+            from = at
+        } else if c == '\r' && normalize {
+            out.push(raw[from..at])
+            out.push("\n")
+            at += 1
+            if at < raw.len() && raw.byte(at) == '\n' { at += 1 }
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    out.push(raw[from..])
+    out
+}
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+priv fn escape_at(text: str, at: u64) -> Option<u32> {
+    if at + 7 > text.len() || text.byte(at) != '_' || text.byte(at + 1) != 'x' || text.byte(at + 6) != '_' { return .None }
+    let unit: u32 = 0
+    for i in at + 2..at + 6 { unit = unit * 16 + hex_value(text.byte(i))? }
+    .Some(unit)
+}
+
+priv fn unescape_units(text: str) -> str {
+    if !text.contains("_x") { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(unit) = escape_at(text, at) else {
+            at += 1
+            continue
+        }
+        out.push(text[from..at])
+        at += 7
+        if unit >= 0xd800 && unit <= 0xdbff {
+            if escape_at(text, at) is .Some(low) && low >= 0xdc00 && low <= 0xdfff {
+                out.push_scalar(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                at += 7
+            } else {
+                out.push_scalar(0xfffd)
+            }
+        } else if unit >= 0xdc00 && unit <= 0xdfff {
+            out.push_scalar(0xfffd)
+        } else {
+            out.push_scalar(unit)
+        }
+        from = at
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn trim_blanks(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && is_blank(text.byte(from)) { from += 1 }
+    while to > from && is_blank(text.byte(to - 1)) { to -= 1 }
+    text[from..to].clone()
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+pub fn XmlPart.content(mut part: XmlPart, name: str, eof: str) -> str fails { SheetFault } {
+    let out = ""
+    while true {
+        match part.next()? {
+            .Text => out.push(decode_text(part.raw_text()?, true)?)
+            .End if part.is_name(name) => return out
+            .Eof => fail missing_end(eof)
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn XmlPart.rich_text(mut part: XmlPart, closing: str) -> str fails { SheetFault } {
+    let out: Option<str> = .None
+    let phonetic = false
+    while true {
+        match part.next()? {
+            .Start if part.is_local("r") => if out.is_none() { out = .Some("") }
+            .Start if part.is_local("rPh") => phonetic = true
+            .Start if part.is_local("t") && !phonetic => {
+                let keeps = part.attr("xml:space")? ?? ""
+                let name = part.name()?
+                let value = ""
+                while true {
+                    match part.next()? {
+                        .Text => value.push(decode_text(part.raw_text()?, true)?)
+                        .Cdata => value.push(part.raw_text()?.replace("\r\n", "\n").replace("\r", "\n"))
+                        .End if part.is_name(name) => break
+                        .Eof => fail missing_end("t")
+                        _ => {}
+                    }
+                }
+                let whole = out ?? ""
+                whole.push(unescape_units(if keeps == "preserve" { value } else { trim_blanks(value) }))
+                out = .Some(whole)
+            }
+            .End if part.is_name(closing) => return out ?? ""
+            .End if part.is_local("rPh") => phonetic = false
+            .Eof => fail missing_end("")
+            _ => {}
+        }
+    }
+    ""
+}

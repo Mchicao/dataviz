@@ -1,0 +1,129 @@
+namespace dv.service_hydration
+
+@derive(Eq)
+pub struct HyperExport {
+    pub path: str
+    pub column_types: std.BTreeMap<str, str>
+}
+
+priv fn is_name_wrap(c: u8) -> bool { c == '[' || c == ']' || c == '$' || c == '"' || c == '\'' }
+
+pub fn normalized_table_name(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    while start < end && is_name_wrap(value.byte(start)) { start += 1 }
+    while end > start && is_name_wrap(value.byte(end - 1)) { end -= 1 }
+    dv.pycompat.casefold(value[start..end])
+}
+
+priv fn choose_sheet(names: Vec<str>, preferred_sheet: Option<str>) -> str fails { dv.service_core.ServiceError } {
+    let asked = preferred_sheet ?? ""
+    let preferred = normalized_table_name(asked)
+    if !preferred.is_empty() {
+        for name in names { if normalized_table_name(name) == preferred { return name.clone() } }
+    }
+    if names.len() == 1 { return names[0].clone() }
+    fail dv.service_core.ServiceError.bad_request("No se pudo asociar la hoja '$asked' con Excel. Disponibles: ${std.text.join(names, ", ")}")
+}
+
+priv fn m_type_of(kind: InferredKind) -> str {
+    match kind {
+        .Bool => "type logical"
+        .Int64 => "Int64.Type"
+        .Float64 | .Null => "type number"
+        .TimestampMicros => "type datetime"
+        .Utf8 => "type text"
+    }
+}
+
+priv fn bad_request(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request(message) }
+
+pub fn export_excel_table(excel_path: str, output_csv: str, preferred_sheet: Option<str>) -> HyperExport needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    ensure_parent(output_csv)?
+    let workbook = Workbook.open(excel_path) catch { SheetFault { message } => fail bad_request("Failed to open Excel workbook: $message") }
+    let names = workbook.sheet_names()
+    if names.is_empty() { fail bad_request("The workbook contains no data tables") }
+    let selected = choose_sheet(names, preferred_sheet)?
+    let sheet = workbook.sheet(selected) catch { SheetFault { message } => fail bad_request("Failed to read Excel sheet: $message") }
+    let headers = pandas_headers(sheet)
+    let rows = data_rows(sheet)
+    let column_types = std.BTreeMap.new<str, str>()
+    let columns: Vec<ColumnData> = []
+    let date_only: Vec<bool> = []
+    for i in 0..headers.len() {
+        let kind = infer_pandas_kind(sheet, rows, i)
+        column_types.insert(headers[i].clone(), m_type_of(kind))
+        let column = build_column(sheet, rows, i, kind, true) catch { ExcelConnectorError { message } => fail bad_request(message) }
+        date_only.push(is_date_only(column))
+        columns.push(move column)
+    }
+    let out = std.bytes.Bytes.new()
+    push_csv_row(mut out, headers)
+    for row in 0..rows.to - rows.from {
+        let fields: Vec<str> = []
+        for i in 0..columns.len() { fields.push(csv_cell(columns[i], row, date_only[i])) }
+        push_csv_row(mut out, fields)
+    }
+    std.sys.Fs.write_atomic(output_csv, out.into_vec()) catch { problem => fail io_failure(problem) }
+    HyperExport { path: output_csv.clone(), column_types }
+}
+
+pub fn load_excel_sheets(datasource_name: str, path: str, sheet_names: Vec<str>, max_rows: u64) -> std.BTreeMap<str, TypedTable> needs { std.sys.Fs } fails { PackagedDataError } {
+    let workbook = open_packaged(path)?
+    let out = std.BTreeMap.new<str, TypedTable>()
+    for name in sheet_names {
+        let sheet = workbook.sheet(name) catch { SheetFault { message } => fail packaged("Failed to read sheet '$name': $message") }
+        let headers = pandas_headers(sheet)
+        let rows = data_rows(sheet)
+        let count = rows.to - rows.from
+        if count > max_rows { fail size_limit("Datasource '$datasource_name' exceeds the row limit") }
+        let columns: Vec<ColumnData> = []
+        for i in 0..headers.len() {
+            let kind = infer_pandas_kind(sheet, rows, i)
+            columns.push(build_column(sheet, rows, i, kind, true) catch { ExcelConnectorError { message } => fail packaged(message) })
+        }
+        out.insert(name.clone(), TypedTable.new(headers, move columns, count))
+    }
+    out
+}
+
+priv fn open_packaged(path: str) -> Workbook needs { std.sys.Fs } fails { PackagedDataError } {
+    Workbook.open(path) catch { SheetFault { message } => fail packaged("Failed to open Excel workbook: $message") }
+}
+
+pub fn list_excel_sheet_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { PackagedDataError } {
+    let workbook = open_packaged(path)?
+    workbook.sheet_names()
+}
+
+priv fn is_date_only(column: ColumnData) -> bool {
+    let .TimestampMicros { values } = column else { return false }
+    let saw_any = false
+    for value in values {
+        let .Some(micros) = value else { continue }
+        saw_any = true
+        let day = floor_div(micros, DAY_MICROS)
+        if is_chrono_day(day) && micros != day * DAY_MICROS { return false }
+    }
+    saw_any
+}
+
+priv fn csv_cell(column: ColumnData, row: u64, date_only: bool) -> str {
+    if column.is_null(row) { return "" }
+    match column {
+        .Null { .. } => ""
+        .Bool { values } => if values[row] ?? false { "True" } else { "False" }
+        .Int64 { values } => "${values[row] ?? 0}"
+        .Float64 { values } => dv.pycompat.float_repr(values[row] ?? 0.0)
+        .Utf8 { values } => if values[row] is .Some(text) { text.clone() } else { "" }
+        .Date32 { values } => {
+            let day = (values[row] ?? 0).to_i64()
+            if is_chrono_day(day) { day_text(day) } else { "" }
+        }
+        .TimestampMicros { values } => {
+            let shown = moment_text(values[row] ?? 0)
+            if date_only && shown.len() > 9 { shown[0..shown.len() - 9].clone() } else { shown }
+        }
+        .Decimal { .. } | .Binary { .. } | .TimeMicros { .. } | .ZonedMicros { .. } | .Interval { .. } => ""
+    }
+}

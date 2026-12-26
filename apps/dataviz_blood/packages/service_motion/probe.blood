@@ -1,0 +1,73 @@
+namespace dv.service_motion
+
+priv fn py_float(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Bool { value: flag } => .Some(if flag { 1.0 } else { 0.0 }),
+        .Number { value: number } => parse_decimal(number.text),
+        .Str { value: text } => dv.pycompat.parse_float(text),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn py_int(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Bool { value: flag } => .Some(if flag { 1 } else { 0 }),
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return parse_integer(number.text) }
+            .Some(saturated(parse_decimal(number.text)?))
+        }
+        .Str { value: text } => parse_integer(trim(text)),
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn number_equals(left: std.json.Value, right: std.json.Value) -> bool {
+    let .Number { value: a } = left else { return false }
+    let .Number { value: b } = right else { return false }
+    if !dv.pycompat.is_float_text(a.text) && !dv.pycompat.is_float_text(b.text) { return a.text == b.text }
+    finite(parse_decimal(a.text)) == finite(parse_decimal(b.text))
+}
+
+priv fn read_videos(report: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let problem = "ffprobe report has an unexpected shape"
+    if !report.is_object() { fail internal(problem) }
+    let out: Vec<std.json.Value> = []
+    let .Some(found) = report.get_view("streams") else { return out }
+    let .List { items } = found else { fail invalid(problem) }
+    for i in 0..items.len() {
+        let stream = items.get(i)
+        if !stream.is_object() { fail internal(problem) }
+        if text_member(stream, "codec_type") == "video" { out.push(stream.clone()) }
+    }
+    out
+}
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+priv fn verify_video(metadata: std.json.Value, report: std.json.Value) fails { dv.service_core.ServiceError } {
+    let mismatch = "MP4 no coincide con dimensiones y frames declarados"
+    let missing = "probe metadata is incomplete"
+    let videos = read_videos(report)?
+    let duration = py_float(member(metadata, "duration_seconds")) ?? fail invalid(missing)
+    let fps = (py_int(member(metadata, "fps")) ?? fail invalid(missing)).to_f64()
+    if videos.is_empty() { fail unavailable(mismatch) }
+    let video = videos[0].clone()
+    let frames: i64 = if video.get_view("nb_frames") is .Some(found) {
+        py_int(found) ?? fail invalid("invalid literal for int() with base 10")
+    } else {
+        -1
+    }
+    let stream_duration: f64 = if video.get_view("duration") is .Some(found) {
+        py_float(found) ?? fail invalid("could not convert string to float")
+    } else {
+        0.0
+    }
+    let sized = number_equals(member(video, "width"), member(metadata, "width"))
+        && number_equals(member(video, "height"), member(metadata, "height"))
+    let timed = frames.to_f64() == std.f64.round_ties_even(duration * fps)
+        && !(std.f64.abs(stream_duration - duration) > 1.0 / fps)
+    if videos.len() != 1 || !sized || !timed { fail unavailable(mismatch) }
+}

@@ -1,0 +1,81 @@
+namespace dv.dataviz_mcp
+
+priv const HANDLER_EXTRA_MS: u64 = 5000
+priv const RESERVED_CARRIERS: u64 = 8
+
+pub struct HttpServer {
+    pub config: HttpServerConfig
+    pub host: McpHost
+}
+
+pub struct Load {
+    running: std.sync.Atomic<u64>
+    connected: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+}
+
+pub struct Room {
+    pub connections: u64
+    pub requests: u64
+}
+
+pub enum Errand {
+    Verify { token: str }
+    Answer { token: str, body: Vec<u8> }
+}
+
+pub struct HttpJob {
+    pub stream: u32
+    pub request: HttpRequest
+    pub errand: Errand
+}
+
+pub enum Verdict {
+    Admitted
+    Replied { reply: HttpReply }
+}
+
+pub fn Load.new() -> Load {
+    Load {
+        running: std.sync.Atomic.new<u64>(0),
+        connected: std.sync.Atomic.new<u64>(0),
+        stop: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub fn Load.request_stop(load: Load) { load.stop.store(true, .SeqCst) }
+
+pub fn Load.stops(load: Load) -> bool { load.stop.load(.SeqCst) }
+
+pub fn Load.enter(load: Load, room: Room) -> bool {
+    if load.running.fetch_add(1, .SeqCst) < room.requests { return true }
+    load.leave()
+    false
+}
+
+pub fn Load.leave(load: Load) { let _ = load.running.fetch_sub(1, .SeqCst) }
+
+pub fn room_for(config: HttpServerConfig, carriers: u64) -> Room {
+    let wanted = config.max_concurrent_requests
+    if carriers <= RESERVED_CARRIERS + 3 { return Room { connections: 1, requests: 1 } }
+    let free = carriers - RESERVED_CARRIERS
+    Room { connections: std.num.min<u64>(wanted * 2, free * 2 / 3), requests: std.num.min<u64>(wanted, free / 3) }
+}
+
+pub fn answer_limit_ms(config: HttpServerConfig) -> u64 {
+    std.num.max<u64>(config.timeout_ms, MAX_LOAD_MS) + HANDLER_EXTRA_MS
+}
+
+pub fn timed_out_reply() -> HttpReply { json_error(504, "REQUEST_TIMEOUT") }
+
+pub fn run_job(server: HttpServer, load: Load, job: HttpJob) -> Verdict needs { Backend, std.tasks.Tasks } {
+    match job.errand {
+        .Verify { token } => match (try verify_token(token)) {
+            .Ok(_) => .Admitted,
+            .Err(reply) => .Replied { reply: reply.clone() },
+        },
+        .Answer { token, body } => .Replied {
+            reply: answer_http(server.host, server.config, job.request, body.view_of(), token),
+        },
+    }
+}

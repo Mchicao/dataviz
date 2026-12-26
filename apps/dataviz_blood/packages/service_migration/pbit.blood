@@ -1,0 +1,315 @@
+namespace dv.service_migration
+
+priv const INVALID_MEMBER: str = "Power BI model member has an unexpected shape"
+
+priv fn unshaped() -> BadSource { bad_source(INVALID_MEMBER) }
+
+priv fn required_member(fields: std.json.Value, key: str) -> std.json.Value fails { BadSource } {
+    if fields.get_view(key) is .Some(found) { return found.to_owned() }
+    fail unshaped()
+}
+
+priv fn objects_at(fields: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadSource } {
+    let out = listed(fields, key)?
+    for item in out {
+        if !item.is_object() { fail unshaped() }
+    }
+    out
+}
+
+priv fn listed(fields: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadSource } {
+    let .Some(found) = fields.get_view(key) else { return [] }
+    if !found.is_array() { fail unshaped() }
+    list_items(found)
+}
+
+priv fn name_or(fields: std.json.Value, fallback: str) -> str fails { BadSource } {
+    let .Some(found) = fields.get_view("name") else { return fallback.clone() }
+    found.as_str() ?? fail unshaped()
+}
+
+priv fn value_or(fields: std.json.Value, key: str, move fallback: std.json.Value) -> std.json.Value {
+    if fields.get_view(key) is .Some(found) { found.to_owned() } else { fallback }
+}
+
+priv fn text_or_empty(fields: std.json.Value, key: str) -> str fails { BadSource } {
+    let found = member(fields, key)
+    if !dv.pycompat.truthy(found) { return "" }
+    dv.pycompat.scalar_text(found) ?? fail unshaped()
+}
+
+priv fn is_flagged(fields: std.json.Value, key: str) -> bool {
+    fields.get_view(key) is .Some(found) && dv.pycompat.truthy(found)
+}
+
+priv fn json_document(text: str) -> std.json.Value fails { BadSource } {
+    let content = dv.pycompat.strip(text)
+    if content.is_empty() { return empty_object() }
+    parse_json(content) catch { _ => fail bad_source("Invalid JSON in the Power BI template") }
+}
+
+priv fn payload_of(value: std.json.Value) -> Option<std.json.Value> {
+    if value.is_object() && value.len() > 0 { .Some(value.clone()) } else { .None }
+}
+
+pub fn import_pbit(source: str, workspace_root: str, limits: ArchiveLimits) -> SourceAst needs { ArchiveReader, ArtifactPaths, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    let unreadable = "PBIT archive could not be read"
+    let directory = ArchiveReader.directory(source, UNLIMITED, UNLIMITED) catch { _ => fail internal(unreadable) }
+    let schema: Option<u64> = .None
+    let layout: Option<u64> = .None
+    for i in 0..directory.entries.len() {
+        if directory.entries[i].is_dir { continue }
+        let name = dv.pycompat.lower(std.text.replace(directory.entries[i].name, "\\", "/"))
+        let repeated = name == "datamodelschema" && schema.is_some() || name == "report/layout" && layout.is_some()
+        if repeated { fail internal("PBIT archive contains duplicate member") }
+        if name == "datamodelschema" { schema = .Some(i) }
+        if name == "report/layout" { layout = .Some(i) }
+    }
+    let name = stem(file_name(source))
+    let remaining = limits.max_expanded_bytes
+    let children: Vec<SourceNode> = []
+    if schema is .Some(at) {
+        let raw = ArchiveReader.read(source, at, remaining) catch { _ => fail internal(unreadable) }
+        let text = member_text(raw, "DataModelSchema", mut remaining) catch { error => fail internal(error.message) }
+        children.push(schema_node(text, name) catch { error => fail internal(error.message) })
+    }
+    if layout is .Some(at) {
+        let raw = ArchiveReader.read(source, at, remaining) catch { _ => fail internal(unreadable) }
+        let text = member_text(raw, "Report/Layout", mut remaining) catch { error => fail internal(error.message) }
+        children.push(layout_node(text, name) catch { error => fail internal(error.message) })
+    }
+    let artifact_path = sanitize_artifact_path(source, workspace_root) ?? fail internal("artifact path could not be sanitized")
+    let identity = file_identity(source)?
+    let root = power_bi_node(["pbit", name.clone()], "document", "pbit", name) catch { error => fail internal(error.message) }
+    root.attributes = single("format", json_text("pbit"))
+    root.children = move children
+    SourceAst {
+        origin_kind: POWER_BI,
+        root,
+        provenance: .Some(Provenance.new(artifact_path, identity.sha256, POWER_BI)),
+        metadata: single("source_name", json_text(name)),
+    }
+}
+
+priv fn single(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = Members.new()
+    out.push(key, move value)
+    out.finish()
+}
+
+priv fn power_bi_node(path: Vec<str>, kind: str, origin_tag: str, name: str) -> SourceNode fails { BadSource } {
+    SourceNode.power_bi(stable_node_id(POWER_BI, path)?, kind, origin_tag, name)
+}
+
+priv fn without_mark(raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { std.slice.to_vec(raw[3..raw.len()]) } else { raw.clone() }
+}
+
+priv fn member_text(raw: Vec<u8>, part: str, mut remaining: u64) -> str fails { BadSource } {
+    let decoded = decode_member(raw, part)?
+    let size = std.num.max<u64>(raw.len(), decoded.text.len())
+    if size > remaining { fail bad_source("PBIT archive exceeds expanded size budget") }
+    remaining -= size
+    decoded.text.clone()
+}
+
+priv fn schema_node(text: str, name: str) -> SourceNode fails { BadSource } {
+    let document = json_document(text)?
+    let model = if !document.is_object() {
+        empty_object()
+    } else if document.get_view("model") is .Some(found) {
+        found.to_owned()
+    } else {
+        document
+    }
+    tom_model_node(model, "pbit", name)?
+}
+
+pub fn tom_model_node(model: std.json.Value, format: str, name: str) -> SourceNode fails { BadSource } {
+    let children: Vec<SourceNode> = []
+    if model.is_object() {
+        let tables = objects_at(model, "tables")?
+        for i in 0..tables.len() { children.push(table_node(tables[i], i, format)?) }
+        let relationships = objects_at(model, "relationships")?
+        for i in 0..relationships.len() { children.push(relationship_node(relationships[i], i)?) }
+        let roles = listed(model, "roles")?
+        for i in 0..roles.len() {
+            if roles[i].is_object() { children.push(role_node(roles[i], i)?) }
+        }
+        let expressions = objects_at(model, "expressions")?
+        for i in 0..expressions.len() { children.push(expression_node(expressions[i], i)?) }
+    } else if dv.pycompat.truthy(model) {
+        fail unshaped()
+    }
+    let node = power_bi_node([format.clone(), name.clone(), "data_model"], "datasource", "data_model", "DataModelSchema")?
+    node.attributes = single("format", json_text("tom"))
+    node.children = move children
+    node.raw_payload = payload_of(model)
+    node
+}
+
+priv fn table_node(table: std.json.Value, index: u64, format: str) -> SourceNode fails { BadSource } {
+    let name = name_or(table, "table_$index")?
+    let children: Vec<SourceNode> = []
+    let columns = objects_at(table, "columns")?
+    for i in 0..columns.len() { children.push(column_node(name, columns[i], i, format)?) }
+    let measures = objects_at(table, "measures")?
+    for i in 0..measures.len() { children.push(measure_node(name, measures[i], i)?) }
+    let hierarchies = objects_at(table, "hierarchies")?
+    for i in 0..hierarchies.len() { children.push(hierarchy_node(name, hierarchies[i], i)?) }
+    let node = power_bi_node(["pbit_table", name.clone()], "datasource", "table", name)?
+    node.attributes = single("source", json_text(format))
+    node.children = move children
+    node.raw_payload = .Some(table.clone())
+    node
+}
+
+priv fn hierarchy_node(table: str, hierarchy: std.json.Value, index: u64) -> SourceNode fails { BadSource } {
+    let name = required_member(hierarchy, "name")?.as_str() ?? fail unshaped()
+    if !required_member(hierarchy, "levels")?.is_array() { fail unshaped() }
+    let names: Vec<std.json.Value> = []
+    let columns: Vec<std.json.Value> = []
+    for level in objects_at(hierarchy, "levels")? {
+        names.push(required_member(level, "name")?)
+        columns.push(member(level, "column"))
+    }
+    let node = power_bi_node(["table", table.clone(), "hierarchy", name.clone(), std.text.show(index)], "layout_zone", "hierarchy", name)?
+    let attributes = Members.new()
+    attributes.push("levels", json_list(move names))
+    attributes.push("level_columns", json_list(move columns))
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(hierarchy.clone())
+    node
+}
+
+priv fn data_type_hint(data_type: str) -> str {
+    match dv.pycompat.lower(dv.pycompat.strip(data_type)) {
+        "string" => "string",
+        "int64" | "int32" => "integer",
+        "decimal" | "double" => "decimal",
+        "boolean" => "boolean",
+        "datetime" => "datetime",
+        "date" => "date",
+        "time" => "time",
+        "binary" => "binary",
+        "variant" => "variant",
+        _ => "unknown",
+    }
+}
+
+priv fn column_node(table: str, column: std.json.Value, index: u64, format: str) -> SourceNode fails { BadSource } {
+    let name = name_or(column, "col_$index")?
+    let data_type = value_or(column, "dataType", json_text("")).as_str() ?? fail unshaped()
+    let calculated = is_flagged(column, "expression") || text_of(column, "type") == "calculated"
+    let materialized = format == "pbix"
+    let attributes = Members.new()
+    attributes.push("data_type_hint", json_text(data_type_hint(data_type)))
+    attributes.push("tmdl_data_type", json_text(data_type))
+    attributes.push("summarize_by", value_or(column, "summarizeBy", json_text("")))
+    attributes.push("source_column", if materialized { json_text(name) } else { value_or(column, "sourceColumn", json_text(name)) })
+    if is_flagged(column, "isKey") { attributes.push("is_key", json_flag(true)) }
+    if is_flagged(column, "isHidden") { attributes.push("is_hidden", json_flag(true)) }
+    if materialized && is_flagged(column, "snapshotWholeDays") { attributes.push("snapshot_whole_days", json_flag(true)) }
+    if materialized && calculated { attributes.push("materialized_calculation", json_flag(true)) }
+    let is_calculation = calculated && !materialized
+    let node = power_bi_node(
+        ["pbit_table", table.clone(), "column", name.clone()],
+        if is_calculation { "calculation" } else { "field" },
+        if is_calculation { "calculated_column" } else { "column" },
+        name,
+    )?
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(column.clone())
+    node
+}
+
+priv fn measure_node(table: str, measure: std.json.Value, index: u64) -> SourceNode fails { BadSource } {
+    let name = name_or(measure, "measure_$index")?
+    let node = power_bi_node(["pbit_table", table.clone(), "measure", name.clone()], "calculation", "measure", name)?
+    let attributes = Members.new()
+    attributes.push("expression", value_or(measure, "expression", json_text("")))
+    attributes.push("format_string", value_or(measure, "formatString", json_text("")))
+    if is_flagged(measure, "isHidden") { attributes.push("is_hidden", json_flag(true)) }
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(measure.clone())
+    node
+}
+
+priv fn scalar_or(fields: std.json.Value, key: str, fallback: str) -> str fails { BadSource } {
+    dv.pycompat.scalar_text(value_or(fields, key, json_text(fallback))) ?? fail unshaped()
+}
+
+priv fn relationship_cardinality(relationship: std.json.Value) -> str fails { BadSource } {
+    let token = ""
+    if relationship.get_view("fromCardinality").is_some() || relationship.get_view("toCardinality").is_some() {
+        token = "${scalar_or(relationship, "fromCardinality", "many")?}_to_${scalar_or(relationship, "toCardinality", "one")?}"
+    } else if relationship.get_view("cardinality") is .Some(found) {
+        token = found.as_str() ?? "unsupported"
+    }
+    match dv.pycompat.lower(token) {
+        "onetoone" => "one_to_one",
+        "onetomany" => "one_to_many",
+        "manytoone" => "many_to_one",
+        "manytomany" => "many_to_many",
+        _ => token,
+    }
+}
+
+priv fn relationship_node(relationship: std.json.Value, index: u64) -> SourceNode fails { BadSource } {
+    let from_table = scalar_or(relationship, "fromTable", "")?
+    let to_table = scalar_or(relationship, "toTable", "")?
+    let name = name_or(relationship, "${from_table}_${to_table}_$index")?
+    let cross_filter = if member(relationship, "crossFilteringBehavior").as_str() is .Some(found) { dv.pycompat.lower(found) } else { "single" }
+    let attributes = Members.new()
+    attributes.push("from_table", value_or(relationship, "fromTable", json_text("")))
+    attributes.push("from_columns", json_list([value_or(relationship, "fromColumn", json_text(""))]))
+    attributes.push("to_table", value_or(relationship, "toTable", json_text("")))
+    attributes.push("to_columns", json_list([value_or(relationship, "toColumn", json_text(""))]))
+    attributes.push("cardinality", json_text(relationship_cardinality(relationship)?))
+    attributes.push("cross_filter", json_text(cross_filter))
+    attributes.push("is_active", value_or(relationship, "isActive", json_flag(true)))
+    let behavior = member(relationship, "joinOnDateBehavior")
+    if !behavior.is_null() && behavior.as_str() != .Some("dateAndTime") {
+        if behavior.as_str() != .Some("datePartOnly") { fail bad_source("Unsupported Power BI relationship joinOnDateBehavior") }
+        attributes.push("join_key_mode", json_text("date_part"))
+    }
+    let node = power_bi_node(["pbit_relationship", name.clone()], "relationship", "relationship", name)?
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(relationship.clone())
+    node
+}
+
+priv fn role_node(role: std.json.Value, index: u64) -> SourceNode fails { BadSource } {
+    let given = text_or_empty(role, "name")?
+    let name = if given.is_empty() { "role_$index" } else { given }
+    let restricts_objects = is_true(role, "objectPermissions")
+    let permissions: Vec<std.json.Value> = []
+    for permission in listed(role, "tablePermissions")? {
+        if !permission.is_object() { continue }
+        if permission.get_view("columnPermissions").is_some() || permission.get_view("metadataPermission").is_some() { restricts_objects = true }
+        let entry = Members.new()
+        entry.push("table", json_text(text_or_empty(permission, "name")?))
+        entry.push("filter_expression", json_text(text_or_empty(permission, "filterExpression")?))
+        permissions.push(entry.finish())
+    }
+    let node = power_bi_node(["security_role", name.clone()], "filter", "security_role", name)?
+    let attributes = Members.new()
+    attributes.push("model_permission", json_text(text_or_empty(role, "modelPermission")?))
+    attributes.push("table_permissions", json_list(move permissions))
+    attributes.push("requires_manual_review", json_flag(true))
+    if restricts_objects { attributes.push("object_permissions", json_flag(true)) }
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(role.clone())
+    node
+}
+
+priv fn expression_node(expression: std.json.Value, index: u64) -> SourceNode fails { BadSource } {
+    let name = name_or(expression, "expr_$index")?
+    let node = power_bi_node(["pbit_expression", name.clone()], "parameter", "expression", name)?
+    let attributes = Members.new()
+    attributes.push("expression", value_or(expression, "expression", json_text("")))
+    attributes.push("kind", value_or(expression, "kind", json_text("")))
+    node.attributes = attributes.finish()
+    node.raw_payload = .Some(expression.clone())
+    node
+}

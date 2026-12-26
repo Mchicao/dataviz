@@ -1,0 +1,241 @@
+namespace dv.powerbi_compiler
+
+priv const MAX_EITHER_DEPTH: u64 = 16
+priv const MAX_PENDING: u64 = 32
+priv const MAX_ATOMS: u64 = 256
+
+priv fn filter_query_payload(raw: std.json.Value, tables: Tables) -> std.json.Value fails { Fail } {
+    let payload = ci_get(raw, "filter", tables)?
+    if payload.is_object() { payload } else { raw.clone() }
+}
+
+priv fn unapplied_filter_card(raw: std.json.Value, tables: Tables) -> bool fails { Fail } {
+    let field = if has(raw, "field") { at(raw, ["field"]) } else { at(raw, ["expression"]) }
+    if !at(raw, ["type"]).is_str() || !field.is_object() || !at(raw, ["filter"]).is_null() { return false }
+    if has(raw, "operator") || has(raw, "conditions") { return false }
+    ci_get(raw, "Where", tables)?.is_null()
+}
+
+priv fn clause_atoms(condition: std.json.Value, mut atoms: Vec<std.json.Value>, tables: Tables, mut work: Work) -> bool fails { Fail } {
+    let pending: Vec<std.json.Value> = [condition.clone()]
+    while (try pending.pop()).ok() is .Some(current) {
+        tick(mut work)?
+        if current.len() != 1 || pending.len() > MAX_PENDING || atoms.len() >= MAX_ATOMS { return false }
+        let both = ci_get(current, "And", tables)?
+        if both.is_object() {
+            if both.len() != 2 { return false }
+            let left = ci_get(both, "Left", tables)?
+            if !left.is_object() { return false }
+            let right = ci_get(both, "Right", tables)?
+            if !right.is_object() { return false }
+            pending.push(right)
+            pending.push(left)
+        } else {
+            atoms.push(current.clone())
+        }
+    }
+    true
+}
+
+priv fn native_filter_clauses(raw: std.json.Value, tables: Tables, mut work: Work) -> Vec<std.json.Value> fails { Fail } {
+    let atoms: Vec<std.json.Value> = []
+    for clause in items_of(ci_get(filter_query_payload(raw, tables)?, "Where", tables)?) {
+        tick(mut work)?
+        if !clause.is_object() { return [] }
+        let condition = ci_get(clause, "Condition", tables)?
+        if !condition.is_object() || !clause_atoms(condition, mut atoms, tables, mut work)? { return [] }
+    }
+    atoms
+}
+
+priv fn one(operator: str, move values: Vec<std.json.Value>, target: str) -> Option<Semantics> {
+    .Some(Semantics { operator: operator.clone(), values, clause_target: target.clone() })
+}
+
+priv fn drops_blank(side: Semantics, calculated: bool) -> bool {
+    if side.operator == "is_not_null" { return true }
+    if !calculated || side.operator != "not_equals" || side.values.is_empty() { return false }
+    let .Number(number) = side.values[0] else { return false }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    parsed is .Some(value) && value == 0.0
+}
+
+priv fn is_listed(side: Semantics) -> bool { side.operator == "equals" || side.operator == "in" }
+
+priv fn either_semantics(either: std.json.Value, bindings: FilterBindings, tables: Tables, depth: u64) -> Option<Semantics> fails { Fail } {
+    if depth > MAX_EITHER_DEPTH || either.len() != 2 { return .None }
+    let left_condition = ci_get(either, "Left", tables)?
+    if !left_condition.is_object() { return .None }
+    let .Some(left) = condition_semantics(left_condition, bindings, tables, depth + 1)? else { return .None }
+    let right_condition = ci_get(either, "Right", tables)?
+    if !right_condition.is_object() { return .None }
+    let .Some(right) = condition_semantics(right_condition, bindings, tables, depth + 1)? else { return .None }
+    if left.clause_target != right.clause_target { return .None }
+    let calculated = left.clause_target.contains(":")
+    if (left.operator == "is_not_null" && drops_blank(right, calculated)) || (right.operator == "is_not_null" && drops_blank(left, calculated)) {
+        return one("is_not_null", [], left.clause_target)
+    }
+    if calculated || !is_listed(left) || !is_listed(right) { return .None }
+    let values = left.values.clone()
+    for value in right.values {
+        let known = false
+        for existing in values { if equal(existing, value) { known = true } }
+        if !known { values.push(value.clone()) }
+    }
+    one("in", move values, left.clause_target)
+}
+
+priv struct Condition {
+    kind: str
+    body: std.json.Value
+    negated: bool
+    explicit: bool
+    target: str
+}
+
+priv fn condition_target(kind: str, body: std.json.Value, explicit: bool, bindings: FilterBindings, tables: Tables) -> Option<str> fails { Fail } {
+    let key = if kind == "in" { "expressions" } else if kind == "between" { "expression" } else { "left" }
+    let operand = ci_get(body, key, tables)?
+    if !explicit { return bindings.card.clone() }
+    if kind != "in" { return filter_column(operand, bindings.aliases) }
+    let columns = items_of(operand)
+    if columns.len() != 1 { return .None }
+    filter_column(columns[0], bindings.aliases)
+}
+
+priv fn read_condition(source: std.json.Value, bindings: FilterBindings, tables: Tables) -> Option<Condition> fails { Fail } {
+    let condition = source.clone()
+    let negated = false
+    let inner = ci_get(condition, "Not", tables)?
+    if inner.is_object() {
+        let expression = ci_get(inner, "Expression", tables)?
+        if !expression.is_object() || inner.len() != 1 || expression.len() != 1 { return .None }
+        condition = expression
+        negated = true
+    }
+    let body = member_at(condition, 0)
+    if !body.is_object() { return .None }
+    let kind = std.text.ascii_lower_str(keys_of(condition)[0])
+    let key = if kind == "in" { "expressions" } else if kind == "between" { "expression" } else { "left" }
+    let explicit = ci_has_key(body, key, tables)?
+    let .Some(target) = condition_target(kind, body, explicit, bindings, tables)? else { return .None }
+    if !agrees(bindings.card, target) { return .None }
+    .Some(Condition { kind, body, negated, explicit, target })
+}
+
+priv fn condition_semantics(source: std.json.Value, bindings: FilterBindings, tables: Tables, depth: u64) -> Option<Semantics> fails { Fail } {
+    let either = ci_get(source, "Or", tables)?
+    if either.is_object() { return either_semantics(either, bindings, tables, depth)? }
+    let .Some(condition) = read_condition(source, bindings, tables)? else { return .None }
+    let operands = condition.body.len() - (if condition.explicit { 1u64 } else { 0u64 })
+    match condition.kind {
+        "in" if operands == 1 => in_semantics(condition, tables)?,
+        "between" if operands == 2 && !condition.negated => between_semantics(condition, tables)?,
+        "comparison" if operands == 2 => compared_semantics(condition, tables)?,
+        "contains" | "startswith" if operands == 1 => compared_semantics(condition, tables)?,
+        _ => .None,
+    }
+}
+
+priv fn in_semantics(condition: Condition, tables: Tables) -> Option<Semantics> fails { Fail } {
+    let rows = items_of(ci_get(condition.body, "Values", tables)?)
+    if rows.is_empty() { return .None }
+    let values: Vec<std.json.Value> = []
+    for row in rows {
+        let .Some(value) = literal_of(row, tables)? else { return .None }
+        if !is_scalar(value) { return .None }
+        values.push(value)
+    }
+    if condition.negated && values.len() == 1 && values[0].is_null() {
+        return if condition.explicit { one("is_not_null", [], condition.target) } else { .None }
+    }
+    one(if condition.negated { "not_in" } else { "in" }, move values, condition.target)
+}
+
+priv fn between_semantics(condition: Condition, tables: Tables) -> Option<Semantics> fails { Fail } {
+    let low = ci_get(condition.body, "LowerBound", tables)?
+    let high = ci_get(condition.body, "UpperBound", tables)?
+    if relative_bounds(low, high) is .Some(bounds) {
+        return if condition.explicit { one("relative_date", bounds.clone(), condition.target) } else { .None }
+    }
+    let first = literal_of(low, tables)?
+    let last = literal_of(high, tables)?
+    let .Some(from) = first else { return .None }
+    let .Some(until) = last else { return .None }
+    if from.is_null() || until.is_null() || !is_scalar(from) || !is_scalar(until) { return .None }
+    one("between", [from.clone(), until.clone()], condition.target)
+}
+
+priv fn moment_semantics(condition: Condition, start: str, tables: Tables) -> Option<Semantics> fails { Fail } {
+    let compared = i64_of(ci_get(condition.body, "ComparisonKind", tables)?) ?? -1
+    if condition.kind != "comparison" || condition.negated { return .None }
+    let first = text_json(start)
+    let last = text_json("$start.999999")
+    match compared {
+        0 => one("between", [first, last], condition.target),
+        1 => one("greater_than", [last], condition.target),
+        2 => one("greater_than_or_equals", [first], condition.target),
+        3 => one("less_than", [first], condition.target),
+        4 => one("less_than_or_equals", [last], condition.target),
+        _ => .None,
+    }
+}
+
+priv fn comparison_operator(compared: i64, negated: bool) -> Option<str> {
+    if negated { return if compared == 0 { .Some("not_equals") } else { .None } }
+    match compared {
+        0 => .Some("equals"),
+        1 => .Some("greater_than"),
+        2 => .Some("greater_than_or_equals"),
+        3 => .Some("less_than"),
+        4 => .Some("less_than_or_equals"),
+        _ => .None,
+    }
+}
+
+priv fn compared_semantics(condition: Condition, tables: Tables) -> Option<Semantics> fails { Fail } {
+    let raw = ci_get(condition.body, "Right", tables)?
+    if second_span(raw) is .Some(start) { return moment_semantics(condition, start, tables)? }
+    let .Some(right) = literal_of(raw, tables)? else { return .None }
+    if !is_scalar(right) { return .None }
+    let operator: Option<str> = .Some(
+        if condition.kind == "contains" {
+            if condition.negated { "not_contains" } else { "contains" }
+        } else if condition.negated { "not_starts_with" } else { "starts_with" }
+    )
+    if condition.kind == "comparison" {
+        let compared = i64_of(ci_get(condition.body, "ComparisonKind", tables)?) ?? -1
+        if compared == 0 && condition.negated && right.is_null() && condition.explicit {
+            if !object_of_size(raw, 1) || !ci_get(raw, "Literal", tables)?.is_object() { return .None }
+            return one("is_not_null", [], condition.target)
+        }
+        operator = comparison_operator(compared, condition.negated)
+    }
+    let .Some(name) = operator else { return .None }
+    if right.is_null() { return .None }
+    one(name, [right.clone()], condition.target)
+}
+
+priv fn native_filter_semantics(raw: std.json.Value, tables: Tables, mut work: Work) -> Option<Vec<Semantics>> fails { Fail } {
+    if is_text(at(raw, ["type"]), "TopN") {
+        let .Some(ranking) = top_n_semantics(raw) else { return .None }
+        return .Some([ranking.clone()])
+    }
+    let payload = filter_query_payload(raw, tables)?
+    let .Some(bindings) = filter_bindings(raw, payload) else { return .None }
+    let kind = at(raw, ["filterType"])
+    if is_text(at(raw, ["type"]), "RelativeTime") || is_int(kind, 7) || is_text(kind, "RelativeTime") || has_any(raw, ["anchor", "anchorDate"]) { return .None }
+    if has_any(payload, ["timeUnitType", "conditions", "includeToday", "operator", "anchor", "anchorDate"]) {
+        let .Some(target) = bindings.card else { return .None }
+        let .Some(found) = embedded_filter(payload, target) else { return .None }
+        return .Some([found.clone()])
+    }
+    let clauses = native_filter_clauses(raw, tables, mut work)?
+    if clauses.is_empty() { return .None }
+    let resolved: Vec<Semantics> = []
+    for condition in clauses {
+        let .Some(semantics) = condition_semantics(condition, bindings, tables, 0)? else { return .None }
+        resolved.push(semantics)
+    }
+    .Some(resolved)
+}

@@ -1,0 +1,96 @@
+namespace dv.web_numeric_oracle
+
+priv const PROTOCOL: str = "dataviz.web_numeric_oracle.v1"
+priv const MAX_REQUEST_BYTES: u64 = 33554432
+
+priv fn normalized_json(v: std.json.Value) -> std.json.Value fails { Rejected } {
+    match v {
+        .Number(n) => {
+            if n.text != "-0" && (v.as_i64().is_some() || v.as_u64().is_some()) { return v.clone() }
+            let .Some(x) = number(v) else { fail reject("invalid_json") }
+            if !x.is_finite() { fail reject("invalid_json") }
+            float(x)
+        }
+        .Object { keys, values } => {
+            let unique = std.BTreeMap.new<str, u64>()
+            let names = std.buf.new<str>()
+            let vals: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                let value = normalized_json(values.get(i))?
+                if unique.get_cloned(key) is .Some(at) {
+                    vals[at] = move value
+                } else {
+                    unique.insert(key.clone(), vals.len())
+                    names.push(key.clone())
+                    vals.push(move value)
+                }
+            }
+            let items = std.buf.new<std.json.Value>()
+            for item in move vals { items.push(move item) }
+            .Object { keys: names, values: items }
+        }
+        .List(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(normalized_json(items.get(i))?) }
+            .List(out)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn check_range(v: std.json.Value) fails { Rejected } {
+    match v {
+        .List(items) => { for i in 0..items.len() { check_range(items.get(i))? } }
+        .Object { values, .. } => { for i in 0..values.len() { check_range(values.get(i))? } }
+        .Number(_) => { if v.as_u64() is .Some(n) && n > 9223372036854775807 { fail reject("integer_out_of_range") } }
+        _ => {}
+    }
+}
+
+priv fn required(v: std.json.Value, key: str, reason: str) -> view std.json.Value from v fails { Rejected } {
+    let .Some(item) = v.get_view(key) else { fail reject(reason) }
+    item
+}
+
+priv fn process(input: [u8]) -> std.json.Value fails { Rejected } {
+    if input.len() > MAX_REQUEST_BYTES { fail reject("request_too_large") }
+    let raw = std.json.decode_value_bytes(input, 127) catch { std.json.Bad { .. } => fail reject("invalid_json") }
+    if dv.json.has_lone_surrogate(input) { fail reject("invalid_json") }
+    let request = normalized_json(raw)?
+    if !request.is_object() { fail reject("invalid_request") }
+    if (field(request, "protocol").as_str() ?? "") != PROTOCOL { fail reject("protocol_mismatch") }
+    check_range(request)?
+    match field(request, "op").as_str() ?? "" {
+        "evaluate_visual" => {
+            let visual = required(request, "visual", "invalid_request")?
+            let context = required(request, "context", "invalid_request")?
+            let verdict = evaluate(visual, field(request, "runtime_result"), context)?
+            verdict_json(verdict, true)
+        }
+        "evaluate_case" => {
+            let item = required(request, "case", "invalid_request")?
+            if !item.is_object() { fail reject("invalid_request") }
+            evaluate_case(item)?
+        }
+        "summarize_corpus" => summarize(request)?,
+        _ => fail reject("unknown_op"),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.json.object()
+    out.push("protocol", string(PROTOCOL.clone()))
+    let result = try process(input)
+    match result {
+        .Ok(value) => {
+            out.push("status", string("ok"))
+            out.push("result", value)
+        }
+        .Err(Rejected { reason }) => {
+            out.push("status", string("rejected"))
+            out.push("reason", string(reason.clone()))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), std.u64.MAX)
+}

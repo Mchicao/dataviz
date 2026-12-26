@@ -1,0 +1,156 @@
+namespace dv.ast_render_plan
+
+priv fn is_whole_view_function(name: str) -> bool {
+    match name {
+        "ATTR" | "COLLECT" | "CORR" | "COVAR" | "COVARP" | "FIRST" | "INDEX" | "LAST" | "LOOKUP" | "MEDIAN" | "PERCENTILE" => return true,
+        "PREVIOUS_VALUE" | "RANK" | "RANK_DENSE" | "RANK_MODIFIED" | "RANK_PERCENTILE" | "RANK_UNIQUE" | "SIZE" | "STDEV" | "STDEVP" | "TOTAL" | "VAR" => return true,
+        _ => (),
+    }
+    for prefix in ["MODEL_", "RUNNING_", "SCRIPT_", "VARP", "WINDOW_"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn is_plain_metric(c: Compiler, name: str, datasource: str) -> bool {
+    let .Some(metric) = resolve_measure(c, name, .Some(datasource.clone())) else { return true }
+    match metric_of(c, metric) {
+        "" | "sum" | "avg" | "min" | "max" | "count" | "count_distinct" => true,
+        _ => false,
+    }
+}
+
+priv fn reads_the_whole_view(calculation: Calculation, formula: str) -> bool {
+    if calculation.unsupported.is_some() || formula.contains("{") { return true }
+    for function in called_functions(formula) {
+        if is_whole_view_function(function) { return true }
+    }
+    false
+}
+
+priv fn needs_the_whole_view(c: Compiler, start: str, datasource: str) -> bool {
+    let seen = std.BTreeSet.new<str>()
+    let pending: Vec<str> = [start.clone()]
+    while (try pending.pop()).ok() is .Some(raw) {
+        let name = strip_prefix(raw, "$datasource.") ?? raw.clone()
+        if !seen.insert(name.clone()) { continue }
+        if !is_plain_metric(c, name, datasource) { return true }
+        for calculation in c.request.calculations {
+            if calculation.logical != name { continue }
+            let formula = text_or(calculation.attrs, "formula") catch { Fail { .. } => return true }
+            if reads_the_whole_view(calculation, formula) { return true }
+            for field in bracketed(formula) { pending.push(lookup_field(c.lookups, .Some(datasource.clone()), field)) }
+        }
+    }
+    false
+}
+
+priv fn aggregate_target(c: Compiler, pill: str, datasource: str) -> Option<std.json.Value> {
+    if is_foreign(pill, datasource) { return .None }
+    let clean = dv.pycompat.strip_brackets(last_segment(pill))
+    let .Some(raw_prefix) = before_colon(clean) else { return .None }
+    let prefix = lower(raw_prefix)
+    let function = match prefix {
+        "cnt" | "count" => "count",
+        "cntd" | "ctd" => "count_distinct",
+        "sum" | "avg" | "min" | "max" | "usr" => prefix.clone(),
+        _ => return .None,
+    }
+    let source: Option<str> = .Some(datasource.clone())
+    let .Some(name) = exact_field(c.lookups, source, logical(clean)) else { return .None }
+    if needs_the_whole_view(c, name, datasource) { return .None }
+    if resolve_measure(c, name, source) is .Some(metric) {
+        let is_own = c.request.entities.get_cloned(metric) == .Some(dv.pycompat.strip_brackets(datasource))
+        if is_own && (function == "usr" || metric_of(c, metric) == function) { return .Some(expression("measure_ref", metric, "")) }
+    }
+    if function == "usr" { return .None }
+    for calculation in c.request.calculations {
+        if calculation.logical == name { return .None }
+    }
+    .Some(expression_of("agg", function, "", [expression("field_ref", name, "")]))
+}
+
+priv fn is_number_tag(value: Py) -> bool { value is .Int(_) || value is .Float(_, _) }
+
+priv fn aggregate_predicates(c: Compiler, filter: SourceFilter, datasource: str) -> Option<Vec<Predicate>> fails { Fail } {
+    let .Some(target) = aggregate_target(c, filter.name, datasource) else { return .None }
+    if !is_list_at(filter.attrs, "values") { return .None }
+    let values = items_at(filter.attrs, "values")
+    for value in values { if !is_number_tag(value) { return .None } }
+    let bounds: Vec<str> = []
+    match text_or(filter.attrs, "operator")? {
+        "is_not_null" if values.is_empty() => (),
+        "gte" if values.len() == 1 => bounds.push("gte"),
+        "lte" if values.len() == 1 => bounds.push("lte"),
+        "between" if values.len() == 2 => {
+            bounds.push("gte")
+            bounds.push("lte")
+        }
+        _ => return .None,
+    }
+    let out: Vec<Predicate> = [Predicate { op: "is_not_null", target: target.clone(), values: [] }]
+    for i in 0..bounds.len() { out.push(Predicate { op: bounds[i].clone(), target: target.clone(), values: [encode(values[i])] }) }
+    .Some(out)
+}
+
+priv fn every_pill(attrs: Py) -> Vec<str> fails { Fail } {
+    let out = texts_at(attrs, "unread_pills")?
+    for source in binding_sources() { for pill in texts_at(attrs, source.0)? { out.push(pill.clone()) } }
+    for channel in pairs_at(attrs, "encodings") { for pill in texts_of(channel.value)? { out.push(pill.clone()) } }
+    out
+}
+
+priv fn is_kept_pill(c: Compiler, pill: str, query: Query) -> bool {
+    let name = logical(pill)
+    if is_virtual(name) { return true }
+    let source: Option<str> = .Some(query.datasource.clone())
+    let clean = dv.pycompat.strip_brackets(last_segment(pill))
+    let field = lookup_field(c.lookups, source, name)
+    let reference = neutral_ref(c, field, source)
+    match lower(before_colon(clean) ?? "") {
+        "none" | "yr" => {
+            if !reference.starts_with("field:") { return false }
+            for group in query.group_by {
+                if group_name(group) == .Some(field.clone()) { return true }
+            }
+            false
+        }
+        "sum" | "avg" | "min" | "max" | "usr" => reference.starts_with("measure:"),
+        "cnt" | "count" | "cntd" | "ctd" => bare_field(clean).is_some(),
+        _ => false,
+    }
+}
+
+priv fn is_plain_expression(c: Compiler, value: std.json.Value, datasource: str) -> bool {
+    let .Some(name) = text_at(value, "name") else { return false }
+    !needs_the_whole_view(c, name, datasource)
+}
+
+priv fn is_plain_key(query: Query, key: std.json.Value) -> bool {
+    if holds(query.group_by, key) && !holds(query.group_by, first_child(key)) { return true }
+    if !is_text_at(key, "kind", "measure_ref") { return false }
+    for item in query.select {
+        if item.aggregation.is_none() && dv.json.same(item.expression, key) { return true }
+    }
+    false
+}
+
+priv fn keeps_the_view_detail(c: Compiler, attrs: Py, query: Query) -> bool fails { Fail } {
+    if is_set(attrs, "mixed_detail") || query.limit.is_some() { return false }
+    for name in texts_at(attrs, "datasources")? {
+        if name != "Parameters" && name != query.datasource { return false }
+    }
+    for pill in every_pill(attrs)? {
+        if !is_kept_pill(c, pill, query) { return false }
+    }
+    for item in query.select {
+        if !is_text_at(item.expression, "kind", "parameter_ref") && !is_plain_expression(c, item.expression, query.datasource) { return false }
+    }
+    for predicate in query.filters {
+        if !is_aggregate(predicate) && !is_plain_expression(c, predicate.target, query.datasource) { return false }
+    }
+    for key in query.sort_by {
+        if !is_plain_key(query, key.expression) { return false }
+    }
+    true
+}

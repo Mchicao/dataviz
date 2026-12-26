@@ -1,0 +1,104 @@
+namespace dv.dataviz_tools_check
+
+test "verdicts follow the four rules" {
+    assert dv.dataviz_tools.demo_name("kpi-disponibilidad-cba99b656a") == "kpi-disponibilidad"
+    assert dv.dataviz_tools.demo_name("kpi-1234567") == "kpi-1234567" && dv.dataviz_tools.demo_name("deadbeef") == "deadbeef"
+    let failed = dv.dataviz_tools.decide_verdict(parsed("{\"estado\":\"fallo\",\"causa\":\"errores\"}"), parsed("{\"estado\":\"evaluada_ok\"}"), parsed("{}"))
+    assert failed.name == "failed" && failed.causes.len() == 1
+    let blind = dv.dataviz_tools.decide_verdict(parsed("{\"estado\":\"not_evaluable\",\"causa\":\"sin pbip\"}"), parsed("{\"estado\":\"not_evaluable\",\"causa\":\"sin reporte\"}"), parsed("{}"))
+    assert blind.name == "not_evaluable"
+    let full = dv.dataviz_tools.decide_verdict(parsed("{\"estado\":\"ok\"}"), parsed("{\"estado\":\"evaluada_ok\"}"), parsed("{\"recomendacion\":\"aceptar\"}"))
+    assert full.name == "migrated_full" && full.causes.is_empty()
+    let partial = dv.dataviz_tools.decide_verdict(parsed("{\"estado\":\"ok\"}"), parsed("{\"estado\":\"evaluada_ok\"}"), parsed("{\"recomendacion\":\"mejorar\"}"))
+    assert partial.name == "migrated_partial" && std.text.join(partial.causes, "|").contains("mejorar")
+}
+
+test "the numeric channel reports missing and differing evidence" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("channel")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let missing = dv.dataviz_tools.numeric_channel("demo-a", .None)
+        assert at(missing, ["estado"]).as_str() == .Some("not_evaluable") && (at(missing, ["causa"]).as_str() ?? "").contains("ausente")
+        put(root, "diff.json", "{\"demos\":[{\"demo\":\"demo-a\",\"total\":10,\"diferencias\":3}]}")?
+        let differing = dv.dataviz_tools.numeric_channel("demo-a", .Some("$root/diff.json"))
+        assert at(differing, ["estado"]).as_str() == .Some("evaluada_con_diferencias") && at(differing, ["diferencias"]).as_u64() == .Some(3)
+    }
+}
+
+test "a migrated corpus gets one verdict of each kind" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("migration")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        for demo in ["full-aaaa1111", "partial-bbbb2222", "failed-cccc3333", "sinpbip-dddd4444"] { std.sys.Fs.make_dir_all("$root/corpus/$demo")? }
+        put(root, "neutral/full-20260801/full.SemanticModel/definition/tables/t.tmdl", "table t")?
+        put(root, "neutral/full-20260801/full.pbip", "{}")?
+        put(root, "neutral/full-20260801/full.Report/definition/pages/pages.json", "[]")?
+        put(root, "neutral/full-20260801/full.Report/definition/pages/p1/page.json", "{\"displayName\": \"P1\"}")?
+        put(root, "neutral/full-20260801/full.Report/definition/pages/p1/visuals/v1/visual.json", "{\"visual\": {\"visualType\": \"barChart\"}}")?
+        put(root, "neutral/partial-20260801/partial.SemanticModel/definition/tables/t.tmdl", "table t")?
+        put(root, "neutral/partial-20260801/partial.pbip", "{}")?
+        put(root, "neutral/partial-20260801/partial.Report/definition/pages/pages.json", "[]")?
+        put(root, "neutral/partial-20260801/partial.Report/definition/pages/p1/page.json", "{\"displayName\": \"P1\"}")?
+        put(root, "neutral/partial-20260801/partial.Report/definition/pages/p1/visuals/v1/visual.json", "{\"visual\": {\"visualType\": \"barChart\"}}")?
+        put(root, "neutral/failed-20260801/failed.SemanticModel/definition/tables/t.tmdl", "table t")?
+        put(root, "neutral/failed-20260801/failed.pbip", "{}")?
+        put(root, "neutral/failed-20260801/failed.Report/definition/pages/pages.json", "[]")?
+        put(root, "classification.jsonl", "{\"demo\": \"full\", \"estado\": \"observado\", \"estetica\": \"alta\", \"parecido_dashboard_original\": \"alta\", \"recomendacion\": \"aceptar\"}\n{\"demo\": \"partial\", \"estado\": \"observado\", \"estetica\": \"baja\", \"parecido_dashboard_original\": \"baja\", \"recomendacion\": \"mejorar\"}\n")?
+        put(root, "dax.json", "{\"demos\": {\"full\": {\"total\": 5, \"diferencias\": 0}}}")?
+        let args: Vec<str> = [
+            "validate-migration", "--corpus", "$root/corpus", "--neutral-dir", "$root/neutral", "--dax-report", "$root/dax.json",
+            "--classifications", "$root/classification.jsonl", "--out", "$root/report.json",
+        ]
+        let ran = invoke(args)
+        assert ran.code == 0
+        assert ran.out == "{\"migrated_full\":1,\"migrated_partial\":1,\"failed\":1,\"not_evaluable\":1}\nSalida: $root/report.json\n"
+        let known = dv.dataviz_tools.load_classifications("$root/classification.jsonl")?
+        let blind = dv.dataviz_tools.validate_migration_corpus("$root/corpus", "$root/neutral", .None, known)
+        let entry = at(blind, ["demos", "1"])
+        assert at(entry, ["demo"]).as_str() == .Some("full") && at(entry, ["veredicto"]).as_str() == .Some("migrated_partial")
+        assert at(entry, ["causas"]).encode().contains("Numérica")
+        let good = dv.dataviz_tools.structural_channel("full", "$root/neutral")
+        assert at(good, ["estado"]).as_str() == .Some("ok") && (at(good, ["visuales"]).as_u64() ?? 0) >= 1
+        let absent = dv.dataviz_tools.structural_channel("sinpbip", "$root/neutral")
+        assert at(absent, ["estado"]).as_str() == .Some("not_evaluable") && at(absent, ["causa"]).is_str()
+    }
+}
+
+test "similar project names are not credited" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("similar")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let demo = "kpi-disponibilidad-equipos"
+        put(root, "kpi-disponibilidad-lineas-20260801/demo.pbip", "{}")?
+        put(root, "$demo-2-20260801/demo.pbip", "{}")?
+        assert dv.dataviz_tools.newest_project(demo, root).is_none()
+        assert at(dv.dataviz_tools.structural_channel(demo, root), ["estado"]).as_str() == .Some("not_evaluable")
+        put(root, "$demo-20260802-r2/demo.pbip", "{}")?
+        let found = dv.dataviz_tools.newest_project(demo, root) ?? ""
+        assert found.ends_with("$demo-20260802-r2")
+    }
+}
+
+test "numeric reports only credit the demo they name" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("named")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let cases: Vec<(str, str)> = [
+            ("{\"demos\":[{\"demo\":\"demo-a\",\"total\":5,\"diferencias\":0}],\"total\":5,\"diferencias\":0}", "evaluada_ok"),
+            ("{\"resultados\":[{\"demo\":\"demo-a\",\"total\":5,\"diferencias\":0}],\"checks\":5,\"mismatches\":0}", "evaluada_ok"),
+            ("{\"demo\":\"demo-a\",\"total\":5,\"diferencias\":0}", "evaluada_ok"),
+            ("{\"total\":5,\"diferencias\":0}", "not_evaluable"),
+        ]
+        for (report, named) in cases {
+            put(root, "dax.json", report)?
+            assert at(dv.dataviz_tools.numeric_channel("demo-a", .Some("$root/dax.json")), ["estado"]).as_str() == .Some(named.clone())
+            for absent in ["demo-b", "demo-a-2"] {
+                assert at(dv.dataviz_tools.numeric_channel(absent, .Some("$root/dax.json")), ["estado"]).as_str() == .Some("not_evaluable")
+            }
+        }
+    }
+}

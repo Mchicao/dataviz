@@ -1,0 +1,310 @@
+namespace dv.ast_render_plan
+
+priv const OPEN: u32 = '['
+priv const CLOSE: u32 = ']'
+
+priv struct Qualified {
+    source: str
+    field: str
+    end: u64
+}
+
+priv struct Lod {
+    kind: str
+    keys: Vec<str>
+}
+
+priv fn is_level_code(part: str) -> bool {
+    let code = lower(part)
+    code == "nk" || code == "ok" || code == "qk"
+}
+
+priv fn name_start(parts: Vec<str>, level: u64) -> u64 {
+    let start = level - 1
+    while start > 1 && parts[start].starts_with(" ") { start -= 1 }
+    start
+}
+
+priv fn named_between(parts: Vec<str>, start: u64, end: u64) -> str {
+    let out = parts[start].clone()
+    for i in start + 1..end { out.push(":${parts[i]}") }
+    out
+}
+
+priv fn logical(name: str) -> str {
+    let clean = dv.pycompat.strip_brackets(last_segment(dv.pycompat.strip(name)))
+    let start: u64 = 0
+    while start < clean.len() && clean.byte(start) == ':' { start += 1 }
+    let body = clean[start..].clone()
+    let parts = body.split(":")
+    let index = parts.len()
+    while index > 1 {
+        index -= 1
+        if is_level_code(parts[index]) || lower(parts[index]) == "uk" { return named_between(parts, name_start(parts, index), index) }
+    }
+    body
+}
+
+priv fn meaningful(text: str, separator: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(separator) {
+        let clean = dv.pycompat.strip(part)
+        if !clean.is_empty() { out.push(clean) }
+    }
+    out
+}
+
+priv fn tableau_field_title(segments: str) -> str {
+    let parts = meaningful(segments, ":")
+    let count = parts.len()
+    if count > 3 && has_only_digits(parts[count - 1]) && is_level_code(parts[count - 2]) { count -= 1 }
+    if parts.is_empty() { return "" }
+    if parts.len() == 1 { return parts[0].clone() }
+    if parts.len() == 2 { return parts[1].clone() }
+    let out = parts[1].clone()
+    for i in 2..count - 1 {
+        out.push(":")
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn has_only_digits(text: str) -> bool {
+    for c in text.chars() {
+        if !dv.pycompat.is_digit(c) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn last_meaningful_segment(value: str) -> str {
+    let parts = meaningful(value, "::")
+    let index = parts.len()
+    while index > 0 {
+        index -= 1
+        if !has_only_digits(parts[index]) { return parts[index].clone() }
+    }
+    value.clone()
+}
+
+priv fn escaped_name_end(chars: Vec<u32>, start: u64) -> Option<u64> {
+    let index = start + 1
+    let escaped = false
+    while index < chars.len() {
+        if chars[index] != CLOSE {
+            index += 1
+        } else if scalar_at(chars, index + 1) == CLOSE {
+            escaped = true
+            index += 2
+        } else {
+            return if escaped { .Some(index) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn bracket_end(chars: Vec<u32>, start: u64) -> Option<u64> {
+    if scalar_at(chars, start) != OPEN { return .None }
+    if escaped_name_end(chars, start) is .Some(end) { return .Some(end) }
+    let index = start + 1
+    while index < chars.len() && chars[index] != OPEN && chars[index] != CLOSE { index += 1 }
+    if index < chars.len() && chars[index] == CLOSE && index > start + 1 { .Some(index) } else { .None }
+}
+
+priv fn qualified_at(chars: Vec<u32>, start: u64) -> Option<Qualified> {
+    let .Some(first) = bracket_end(chars, start) else { return .None }
+    if scalar_at(chars, first + 1) != '.' { return .None }
+    let .Some(second) = bracket_end(chars, first + 2) else { return .None }
+    .Some(Qualified { source: slice_text(chars, start + 1, first), field: slice_text(chars, first + 3, second), end: second + 1 })
+}
+
+priv fn qualified_matches(text: str) -> Vec<Qualified> {
+    let chars = scalars(text)
+    let out: Vec<Qualified> = []
+    let index: u64 = 0
+    while index < chars.len() {
+        if qualified_at(chars, index) is .Some(found) {
+            index = found.end
+            out.push(found.clone())
+        } else {
+            index += 1
+        }
+    }
+    out
+}
+
+priv fn qualified_full(text: str) -> Option<Qualified> {
+    let chars = scalars(text)
+    let .Some(found) = qualified_at(chars, 0) else { return .None }
+    if found.end == chars.len() { .Some(found) } else { .None }
+}
+
+priv fn skip_space(chars: Vec<u32>, start: u64) -> u64 {
+    let index = start
+    while index < chars.len() && dv.pycompat.is_space(chars[index]) { index += 1 }
+    index
+}
+
+priv fn closing(chars: Vec<u32>, start: u64) -> Option<u64> {
+    if scalar_at(chars, start) != OPEN { return .None }
+    let index = start + 1
+    while index < chars.len() && chars[index] != CLOSE { index += 1 }
+    if index < chars.len() && index > start + 1 { .Some(index) } else { .None }
+}
+
+priv fn is_technical_only(text: str) -> bool {
+    let chars = scalars(text)
+    let start = skip_space(chars, 0)
+    if scalar_at(chars, start) != '<' { return false }
+    let .Some(first) = closing(chars, skip_space(chars, start + 1)) else { return false }
+    if scalar_at(chars, first + 1) != '.' { return false }
+    let .Some(second) = closing(chars, first + 2) else { return false }
+    let end = skip_space(chars, second + 1)
+    scalar_at(chars, end) == '>' && skip_space(chars, end + 1) == chars.len()
+}
+
+priv fn ignores_case(item: u32, expected: u32) -> bool {
+    if item < 0x80 { return item == expected || (item >= 'A' && item <= 'Z' && item + 32 == expected) }
+    (expected == 'i' && (item == 0x130 || item == 0x131)) || (expected == 'k' && item == 0x212a) || (expected == 's' && item == 0x17f)
+}
+
+priv fn word_at(chars: Vec<u32>, start: u64, word: str) -> bool {
+    if chars.len() < start + word.len() { return false }
+    for i in 0..word.len() {
+        if !ignores_case(chars[start + i], word.byte(i).to_u32()) { return false }
+    }
+    true
+}
+
+priv fn bare_prefix(chars: Vec<u32>) -> Option<u64> {
+    for word in ["none", "yr", "mn", "wk", "dy", "sum", "avg", "min", "max", "attr", "cnt", "count", "cntd", "ctd"] {
+        if word_at(chars, 0, word) && scalar_at(chars, word.len()) == ':' { return .Some(word.len() + 1) }
+    }
+    .None
+}
+
+priv fn bare_field(text: str) -> Option<str> {
+    let chars = scalars(text)
+    let .Some(prefix) = bare_prefix(chars) else { return .None }
+    let length = chars.len()
+    if length < prefix + 4 || chars[length - 3] != ':' { return .None }
+    if !word_at(chars, length - 2, "nk") && !word_at(chars, length - 2, "ok") && !word_at(chars, length - 2, "qk") { return .None }
+    for i in prefix..length - 3 {
+        if chars[i] == '\n' { return .None }
+    }
+    .Some(slice_text(chars, prefix, length - 3))
+}
+
+priv fn pill_prefixes(pill: str) -> Vec<str> {
+    let parts = dv.pycompat.strip_brackets(last_segment(pill)).split(":")
+    let index = parts.len()
+    while index > 2 {
+        index -= 1
+        if is_level_code(parts[index]) {
+            let out: Vec<str> = []
+            for i in 0..name_start(parts, index) { out.push(lower(parts[i])) }
+            return out
+        }
+    }
+    []
+}
+
+priv fn bracketed(formula: str) -> Vec<str> {
+    let chars = scalars(formula)
+    let out: Vec<str> = []
+    let index: u64 = 0
+    while index < chars.len() {
+        if bracket_end(chars, index) is .Some(end) {
+            out.push(slice_text(chars, index + 1, end))
+            index = end
+        }
+        index += 1
+    }
+    out
+}
+
+priv fn lod_head(body: str) -> Option<str> {
+    let is_name = false
+    for i in 0..body.len() {
+        let byte = body.byte(i)
+        if byte == '[' {
+            is_name = true
+        } else if byte == ']' {
+            is_name = false
+        } else if byte == ':' && !is_name {
+            return .Some(body[0..i].clone())
+        }
+    }
+    .None
+}
+
+priv fn lod_keys(formula: str) -> Option<Lod> {
+    let .Some(body) = strip_prefix(dv.pycompat.strip(formula), "{") else { return .None }
+    let .Some(head) = lod_head(body) else { return .Some(Lod { kind: "fixed", keys: [] }) }
+    if head.contains("//") || head.contains("/*") { return .None }
+    let words = dv.pycompat.split_whitespace(head.replace("[", " "))
+    if words.is_empty() { return .None }
+    .Some(Lod { kind: lower(words[0]), keys: bracketed(head) })
+}
+
+priv fn is_word(c: u32) -> bool {
+    c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn called_functions(formula: str) -> Vec<str> {
+    let chars = scalars(formula)
+    let out: Vec<str> = []
+    let name = ""
+    for i in 0..chars.len() {
+        let item = chars[i]
+        if is_word(item) {
+            name.push_scalar(if item >= 'a' && item <= 'z' { item - 32 } else { item })
+            continue
+        }
+        if !name.is_empty() && scalar_at(chars, skip_space(chars, i)) == '(' { out.push(name.clone()) }
+        name = ""
+    }
+    out
+}
+
+priv fn is_safe_host(host: str) -> bool {
+    for c in host.chars() {
+        if dv.pycompat.is_space(c) || c == '@' || c == '\\' { return false }
+    }
+    !host.is_empty()
+}
+
+priv fn host_of(address: str) -> str {
+    for i in 0..address.len() {
+        let byte = address.byte(i)
+        if byte == '/' || byte == '?' || byte == '#' { return address[0..i].clone() }
+    }
+    address.clone()
+}
+
+priv fn url_template(raw: str) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    let rest = raw.clone()
+    while split_once(rest, "<") is .Some(opened) {
+        let .Some(closed) = split_once(opened.1, ">") else { return .None }
+        if closed.0.is_empty() { return .None }
+        parts.push(opened.0.clone())
+        parts.push(closed.0.clone())
+        rest = closed.1.clone()
+    }
+    parts.push(rest)
+    let .Some(address) = split_once(parts[0], "://") else { return .None }
+    let scheme = lower(address.0)
+    let host = host_of(address.1)
+    if (scheme != "http" && scheme != "https") || !is_safe_host(host) { return .None }
+    if parts.len() == 1 || host.len() < address.1.len() { .Some(parts) } else { .None }
+}
+
+priv fn is_function_caption(text: str) -> bool {
+    let index: u64 = 0
+    while std.text.is_ascii_alpha(byte_at(text, index)) { index += 1 }
+    if index == 0 || byte_at(text, index) != '(' { return false }
+    for i in index + 1..text.len() {
+        if text.byte(i) == ')' { return i == text.len() - 1 }
+    }
+    false
+}

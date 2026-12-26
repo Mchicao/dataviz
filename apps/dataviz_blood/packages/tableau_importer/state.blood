@@ -1,0 +1,210 @@
+namespace dv.tableau_importer
+
+priv const MAX_OUTPUT_BYTES: u64 = 268435456
+priv const MAX_VISITS: u64 = 40000000
+
+priv struct Rules {
+    wildcard: regex.Matcher
+    any_wildcard: regex.Matcher
+    negation: regex.Matcher
+    security: regex.Matcher
+}
+
+priv struct State {
+    xml: str
+    visits: u64
+    output: u64
+    window_names: std.BTreeMap<str, str>
+    date_fields: std.BTreeMap<(str, u64), ()>
+    shares: std.BTreeMap<str, Share>
+    unrecognized: std.BTreeMap<str, ()>
+    rules: Rules
+}
+
+priv fn compiled(pattern: str) -> regex.Matcher fails { Rejected } {
+    regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { regex.Refused { .. } => fail rejected("internal") }
+}
+
+priv fn rules() -> Rules fails { Rejected } {
+    Rules {
+        wildcard: compiled("(?is)^(CONTAINS|STARTSWITH|ENDSWITH)\\s*\\(\\s*(?:STR\\s*\\(\\s*\\[[^\\]]+\\]\\s*\\)|\\[[^\\]]+\\])\\s*,\\s*(\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*')\\s*\\)$")?,
+        any_wildcard: compiled("(?i)\\b(?:CONTAINS|STARTSWITH|ENDSWITH)\\s*\\(")?,
+        negation: compiled("(?i)^\\s*NOT\\s+")?,
+        security: compiled("(?i)\\b(?:ISCURRENTUSER|ISMEMBEROF|USERNAME|FULLNAME|USERDOMAIN|USERATTRIBUTE)\\s*\\(")?,
+    }
+}
+
+priv fn new_state() -> State fails { Rejected } {
+    State {
+        xml: "",
+        visits: 0,
+        output: 0,
+        window_names: std.BTreeMap.new<str, str>(),
+        date_fields: std.BTreeMap.new<(str, u64), ()>(),
+        shares: std.BTreeMap.new<str, Share>(),
+        unrecognized: std.BTreeMap.new<str, ()>(),
+        rules: rules()?,
+    }
+}
+
+priv fn charge(mut s: State, bytes: u64) fails { Rejected } {
+    if bytes > MAX_OUTPUT_BYTES - s.output { fail rejected("output_limit") }
+    s.output += bytes
+}
+
+priv fn visit(mut s: State) fails { Rejected } {
+    if s.visits >= MAX_VISITS { fail rejected("traversal_limit") }
+    s.visits += 1
+}
+
+priv fn walk(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Vec<u64> fails { Rejected } {
+    let out: Vec<u64> = []
+    for i in node..d.subtree_end(node) {
+        visit(mut s)?
+        if d.is_element(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn attribute(d: dv.tableau_parser.xml.Document, node: u64, key: str) -> str { d.attr_or(node, key, "").to_owned() }
+
+priv fn attribute_or(d: dv.tableau_parser.xml.Document, node: u64, key: str, fallback: str) -> str {
+    match d.attr(node, key) {
+        .Some(found) => found.to_owned(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn optional_attribute(d: dv.tableau_parser.xml.Document, node: u64, key: str) -> Option<str> {
+    match d.attr(node, key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn says(d: dv.tableau_parser.xml.Document, node: u64, key: str, wanted: str) -> bool {
+    std.text.eq_ignore_ascii_case(attribute(d, node, key), wanted)
+}
+
+priv fn first(d: dv.tableau_parser.xml.Document, node: u64, keys: [str], fallback: str) -> str {
+    for key in keys {
+        if d.filled_attr(node, key) is .Some(found) { return found.to_owned() }
+    }
+    fallback.clone()
+}
+
+priv fn tag(d: dv.tableau_parser.xml.Document, node: u64) -> str { d.name(node).to_owned() }
+
+priv fn elements(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> Vec<u64> {
+    let out = d.child_elements(node)
+    out.retain { x => d.has_local_name(x, name) }
+    out
+}
+
+priv fn child(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let next = d.first_child(node)
+    while next is .Some(at) {
+        if d.has_local_name(at, name) {
+            if d.is_plain(at) { return .Some(at) }
+            if found.is_none() { found = .Some(at) }
+        }
+        next = d.next_sibling(at)
+    }
+    found
+}
+
+priv fn parent_is(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> bool {
+    d.parent(node) is .Some(parent) && d.has_local_name(parent, name)
+}
+
+priv fn trimmed_text(d: dv.tableau_parser.xml.Document, node: u64) -> str { dv.tableau_parser.trim(d.leading_text(node)) }
+
+priv fn read_attributes(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Attributes fails { Rejected } {
+    let out = attributes()
+    for i in 0..d.attribute_count(node) {
+        let name = d.attribute_name(node, i)
+        let value = d.attribute_value(node, i)
+        let key = name.to_owned()
+        let extra: u64 = 0
+        if d.attribute_namespace(node, i) is .Some(uri) {
+            extra = uri.len()
+            key = "{$uri}$name"
+        }
+        charge(mut s, 32 + 6 * (name.len() + extra + value.len()))?
+        put(mut out, key, text_json(value.to_owned()))
+    }
+    out
+}
+
+priv fn known_structure(
+    d: dv.tableau_parser.xml.Document, mut s: State, root: u64, allowed: [str], retained: [str],
+) fails { Rejected } {
+    let pending: Vec<u64> = [root]
+    while pending.try_pop() is .Some(node) {
+        visit(mut s)?
+        let name = tag(d, node)
+        if listed(retained, name) { continue }
+        if !listed(allowed, name) {
+            s.unrecognized.insert("${d.name(root)}/$name", ())
+            continue
+        }
+        let next = d.first_child(node)
+        while next is .Some(at) {
+            if d.is_element(at) { pending.push(at) }
+            next = d.next_sibling(at)
+        }
+    }
+}
+
+priv fn raw(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> std.json.Value fails { Rejected } {
+    let name = tag(d, node)
+    let text = d.leading_text(node)
+    charge(mut s, 64 + 6 * (name.len() + text.len()))?
+    let out = attributes()
+    put(mut out, "tag", text_json(name))
+    let found = read_attributes(d, mut s, node)?
+    if found.keys.len() > 0 { put(mut out, "attrib", object(move found)) }
+    let shown = dv.tableau_parser.trim(text)
+    if !shown.is_empty() { put(mut out, "text", text_json(shown)) }
+    let children = std.buf.new<std.json.Value>()
+    for next in d.child_elements(node) { children.push(raw(d, mut s, next)?) }
+    if children.len() > 0 { put(mut out, "children", .List { items: children }) }
+    object(move out)
+}
+
+priv fn identity(path: Vec<str>) -> str fails { Rejected } {
+    let digest = std.crypto.Sha256.new()
+    digest.update("tableau")
+    for segment in path {
+        if segment.is_empty() { fail rejected("invalid_identity") }
+        digest.update("\x1f")
+        digest.update(segment)
+    }
+    "sn_${std.enc.hex_32(digest.finish())[0..16]}"
+}
+
+priv fn new_node(
+    mut s: State, path: Vec<str>, kind: str, origin: str, name: str,
+    move attrs: Attributes, move payload: std.json.Value, move children: Vec<Node>,
+) -> Node fails { Rejected } {
+    charge(mut s, 256 + 6 * (name.len() + origin.len()))?
+    Node {
+        id: identity(path)?,
+        kind: kind.clone(),
+        tag: origin.clone(),
+        name: name.clone(),
+        attributes: move attrs,
+        raw: move payload,
+        children: move children,
+    }
+}
+
+priv fn unknown(
+    d: dv.tableau_parser.xml.Document, mut s: State, node: u64, owner: str, name: str, index: u64,
+) -> Node fails { Rejected } {
+    let origin = tag(d, node)
+    let attrs = read_attributes(d, mut s, node)?
+    let payload = raw(d, mut s, node)?
+    new_node(mut s, [owner.clone(), name.clone(), origin.clone(), "$index"], "unknown", origin, origin, move attrs, move payload, [])?
+}

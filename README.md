@@ -29,36 +29,40 @@ DataVIZ is an authoring and consumption studio for dashboards where humans and A
 
 ## Quick start
 
-Requirements: Node 20.19+ (24/26 recommended) and Python 3.11–3.14 with [uv](https://docs.astral.sh/uv/).
+Requirements: Node 26.7 or later for the web app and Rust 1.100.1 for the backend.
 
 ```bash
-# 1. Frontend (port 3000)
+# Web app (port 3000)
 cd apps/dataviz_web
-npm install
+npm ci
 npm run dev
-
-# 2. Assistant backend (port 8766, proxied at /api/assistant)
-#    optional: copy .env.example to .env and set ZAI_API_KEY
-uv sync
-uv run python -m apps.dataviz_service.local_assistant --port 8766
 ```
 
-Open `http://localhost:3000`. Without `ZAI_API_KEY` the assistant falls back to deterministic local rules.
+Open `http://localhost:3000`.
+
+```bash
+# Backend: download the prebuilt DuckDB library once, then check the server
+bash scripts/dev/fetch_duckdb.sh
+cd rust
+cargo check --locked -p dataviz-server
+```
+
+Some migration tests use Tableau sample workbooks that this repository does not redistribute.
 
 ## Architecture
 
 | Layer | Technology |
 | --- | --- |
-| Frontend | React 19 · Effect 4 · TypeScript 7 (tsgo) · Vite 8 |
-| Backend | Rust (2024 workspace) · Python 3.11–3.14 · Starlette · DuckDB · MCP |
-| Engine | `rust/` & `core/`: typed IR, Custom Visual v2 grammar, render-plan/PBIP compilers, connectors and fidelity validation |
+| Frontend | React 19 · Effect 4 · TypeScript 7 · Vite 8 |
+| Backend | Rust (2024 workspace) · PostgreSQL · DuckDB · Parquet · MCP |
 
-- `apps/dataviz_web`: authoring editor, Custom Visual v2 renderer & lazy layer editor, viewer, Clinic X demo and `/migration` showcase.
-- `apps/dataviz_service`: governed API, Parquet/DuckDB snapshot storage, durable refresh/scheduler, enterprise knowledge, and MCP adapter.
-- `rust/`: Cargo workspace with `dataviz-mcp`, `custom-visual`, `dataviz-stdio` persistent workers (`--serve`), DAX/Power BI/Tableau compilers, and security/budget engines.
-- `core/`: canonical contracts (interaction, semantic and presentation IR), render-plan and PBIP compilers, connectors, and fidelity gates.
-- `deploy/`: self-hosted Docker Compose stacks (`deploy/compose` and `deploy/g2a` with Logto OIDC and MinIO).
-- `landing/`: static landing site (`https://dataviz.matiaschicao.cl/`).
+- `apps/dataviz_web`: authoring editor, viewer, Clinic X demo and `/migration` showcase.
+- `apps/dataviz_landings`: static landing site (`https://dataviz.matiaschicao.cl/`).
+- `apps/dataviz_blood`: port of the backend to the Blood language, checked against the same recorded cases.
+- `rust/`: the whole backend: API and worker (`dataviz-server`), MCP server (`dataviz-mcp`), Tableau and Power BI importers, compilers, PBIP exporter and validation tools.
+- `deploy/`: self-hosted Docker Compose stacks (`deploy/compose` and `deploy/g2a` with Logto OIDC).
+- `Demos/`: synthetic and openly licensed sample dashboards.
+- `scripts/` and `tests/`: demo data generators, deployment scripts and their tests, in Python.
 
 ## Clinic X public demo
 
@@ -110,7 +114,6 @@ add a **standard Z.ai API** key as the Worker's `ZAI_API_KEY` secret through the
 Cloudflare dashboard or `npx wrangler secret put ZAI_API_KEY`. Never put this key
 in frontend variables or source files. The public Worker uses the standard
 `https://api.z.ai/api/paas/v4` endpoint, not Coding Plan subscription quota.
-The existing Python assistant is a separate localhost development integration.
 
 The public assistant proposes current-page visual changes for human approval;
 it cannot create formulas, query source rows, publish, or run arbitrary code.
@@ -123,4 +126,4 @@ enabling the key. Hosting allowances and model usage are separate.
 
 ## Project status
 
-DataVIZ is under active development as a SaaS product. This repository contains the local authoring and consumption vertical. No license granted: all rights reserved.
+DataVIZ is under active development as a SaaS product. This repository is a periodic snapshot of the platform. No license granted: all rights reserved.

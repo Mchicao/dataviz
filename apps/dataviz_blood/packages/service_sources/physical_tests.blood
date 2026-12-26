@@ -1,0 +1,94 @@
+namespace dv.service_sources
+
+priv fn sample_schema() -> Vec<PhysicalField> {
+    [PhysicalField.new("id", .Int64, false), PhysicalField.new("text", .String, true), PhysicalField.decimal("amount", true, 20, 4)]
+}
+
+priv fn is_refused(field: PhysicalField, message: str) -> bool {
+    let outcome: Result<(), dv.service_core.ServiceError> = try field.validate()
+    outcome is .Err(problem) && problem.status == 400 && problem.message == message
+}
+
+test "reference digests and identifiers match python" {
+    let schema = sample_schema()
+    let empty = canonical_frames_digest(schema, [])?
+    assert empty.bytes == 384
+    assert empty.sha256 == "da317f7cec8becad1010752364d0765f98842071ff9d32c199cc02b967aed773"
+    let batch = Batch.new([
+        .Int64 { values: [.Some(9007199254740993), .Some(2)] },
+        .String { values: [.Some(""), .None] },
+        .Decimal { values: [.Some(decimal_from_text("1234567890123456.1234", 20, 4)?), .None] },
+    ])?
+    assert canonical_frames_digest(schema, [batch])?.sha256 == "bcba49538ab4e3fc2c8623047089be4c22f049a74114c60e120a490004a47019"
+    assert uuid_v5_url("tenant-a:project-a:sales") == "ac8627aa-b10f-5d9a-9aa9-8d1758ad88d5"
+    assert draft_version_id("project-a", "import-1") == "import-99502fd014890f3fbc8737c7684ecaef"
+    let bindings: Vec<Binding> = [
+        Binding { datasource: "lookup", manifest_sha256: "a".repeat(64), dataset_name: "Lookup" },
+        Binding { datasource: "orders", manifest_sha256: "b".repeat(64), dataset_name: "Orders" },
+    ]
+    assert binding_digest(bindings)? == "b934700511dd246f60d29e6729b0a1c23761ece19163f5f5200e16f57bb89f14"
+    assert SourceKind.Csv.text() == "csv" && SourceKind.Json.text() == "json" && SourceKind.Postgres.text() == "postgres"
+}
+
+test "physical fields refuse contradictory semantics" {
+    assert is_refused(PhysicalField.new("", .String, true), "Invalid physical field")
+    assert is_refused(PhysicalField.new("a", .Decimal, true), "Invalid decimal precision/scale")
+    assert is_refused(PhysicalField.decimal("a", true, 0, 0), "Invalid decimal precision/scale")
+    assert is_refused(PhysicalField.decimal("a", true, 39, 0), "Invalid decimal precision/scale")
+    assert is_refused(PhysicalField.decimal("a", true, 4, 5), "Invalid decimal precision/scale")
+    let scaled = PhysicalField.new("a", .Int64, true)
+    scaled.scale = .Some(1)
+    assert is_refused(scaled, "Only decimal fields declare precision/scale")
+    assert is_refused(PhysicalField.new("a", .Timestamp, true), "Invalid timestamp semantics")
+    assert is_refused(PhysicalField.timestamp("a", true, .Us, .Some("America/Santiago")), "Invalid timestamp semantics")
+    let zoned = PhysicalField.new("a", .Date, true)
+    zoned.timezone = .Some("UTC")
+    assert is_refused(zoned, "Only timestamps declare time unit/timezone")
+}
+
+test "canonical json sorts keys and refuses infinite numbers" {
+    let value = dv.json.parse_with("{\"b\":1.50,\"a\":[1e2,-0,\"\\u001f\\u007f\\b\\f/é\"]}", dv.json.Limits { max_depth: 20, max_nodes: 100, max_string: 1000, max_number_len: 100 }, dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "", numbers: .Text, duplicates: .LastWins })?
+    assert canonical_json_bytes(value)?.into_str()? == "{\"a\":[100.0,-0,\"\\u001f\u{7f}\\b\\f/é\"],\"b\":1.5}"
+    let endless: std.json.Value = .Number { value: std.json.Number { text: "1e999" } }
+    let outcome = try canonical_json_bytes(endless)
+    assert outcome is .Err(problem) && problem.message == "Out of range float values are not JSON compliant."
+}
+
+test "canonical cells keep exact values" {
+    let schema: Vec<PhysicalField> = [
+        PhysicalField.new("b", .Boolean, true), PhysicalField.new("f", .Float64, true), PhysicalField.new("d", .Date, true),
+        PhysicalField.timestamp("u", true, .Us, .Some("UTC")), PhysicalField.timestamp("n", true, .Ns, .None),
+    ]
+    let batch = Batch.new([
+        .Boolean { values: [.Some(false)] }, .Float64 { values: [.Some(-0.0)] }, .Date { values: [.Some(-1)] },
+        .Timestamp { values: [.Some(-1)] }, .Timestamp { values: [.Some(1000000001)] },
+    ])?
+    let row = std.bytes.Bytes.new()
+    push_row(mut row, schema, batch, 0)?
+    assert row.into_str()? == "[false,\"0000000000000000\",\"1969-12-31\",\"1969-12-31T23:59:59.999999Z\",\"1970-01-01T00:00:01.000000001\"]"
+    assert float_cell(1.5)? == "3ff8000000000000"
+    assert (try float_cell(std.f64.NAN)).is_err()
+    assert (try format_date_days(2932897)).is_err() && format_date_days(2932896)? == "9999-12-31" && format_date_days(-719162)? == "0001-01-01"
+    assert (try format_date_days(-719163)).is_err()
+    let wide = PhysicalField.decimal("x", true, 3, 1)
+    assert decimal_cell(wide, dv.wide.Wide.from_i64(-999))? == "-99.9" && (try decimal_cell(wide, dv.wide.Wide.from_i64(1000))).is_err()
+}
+
+test "canonical rows refuse nulls and mismatched columns" {
+    let schema: Vec<PhysicalField> = [PhysicalField.new("a\"b", .Int64, false)]
+    let empty = Batch.new([.Int64 { values: [.None] }])?
+    let missing = try hash_batch_canonical_bytes(schema, empty)
+    assert missing is .Err(problem) && problem.message == "Non-nullable field \"a\\\"b\""
+    let text = Batch.new([.String { values: [.Some("1")] }])?
+    let wrong = try hash_batch_canonical_bytes(schema, text)
+    assert wrong is .Err(other) && other.message == "Value incompatible with int64"
+    assert (try hash_batch_canonical_bytes(sample_schema(), text)).is_err()
+    let uneven: Result<Batch, dv.service_core.ServiceError> = try Batch.new([.Int64 { values: [.None] }, .Int64 { values: [] }])
+    assert uneven is .Err(gap) && gap.status == 500
+}
+
+test "source names and identifiers are bounded" {
+    assert is_valid_source_name("Ventas") && !is_valid_source_name("  ") && !is_valid_source_name("a\u{1f}")
+    assert is_valid_source_name("é".repeat(128)) && !is_valid_source_name("é".repeat(129))
+    assert is_pgsrc_id("pgsrc_${"a".repeat(64)}") && !is_pgsrc_id("pgsrc_${"A".repeat(64)}") && !is_pgsrc_id("orders")
+}

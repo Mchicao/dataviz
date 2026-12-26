@@ -1,0 +1,76 @@
+namespace dv.service_migration
+
+pub struct PowerBiImport {
+    pub source_ast: SourceAst
+    pub credential_report: CredentialScanReport
+    pub hydration: Option<PowerBiHydration>
+}
+
+pub struct ImportedSource {
+    pub import: PowerBiImport
+    pub model_cache: Option<str>
+}
+
+pub enum PbixImportFailure {
+    AnalyzerUnavailable
+    Model { reason: str }
+    Invalid
+    Service { error: dv.service_core.ServiceError }
+}
+
+pub fn import_power_bi_source(source: str, extension: str, workspace: str, limits: ArchiveLimits) -> ImportedSource
+    needs { ArchiveReader, ArtifactPaths, ProjectReader, SourceDiagnosis, std.sys.Fs }
+    fails { dv.service_core.ServiceError } {
+    if extension == ".pbit" {
+        validate_pbit_archive(source, limits)?
+        let files = scan_artifact(source)?
+        let import = secured_import(import_pbit(source, workspace, limits)?, files)?
+        return ImportedSource { import, model_cache: .None }
+    }
+    let expanded = join_path(workspace, "powerbi-project")
+    extract_powerbi_archive(source, expanded, limits)?
+    let project = locate_powerbi_project(expanded)?
+    let files = scan_artifact(project)?
+    let import = secured_import(ProjectReader.import_project(project, workspace)?, files)?
+    ImportedSource { import, model_cache: pbip_model_cache(project)? }
+}
+
+priv fn secured_import(source: SourceAst, files: CredentialScanReport) -> PowerBiImport needs { SourceDiagnosis } fails { dv.service_core.ServiceError } {
+    let safe = sanitize_source_ast(source, .All)?
+    let report = files.with_findings_from(safe.report)
+    report.redactions += safe.report.redactions
+    PowerBiImport { source_ast: with_data_sources(safe.document)?, credential_report: report, hydration: .None }
+}
+
+priv fn with_data_sources(source: SourceAst) -> SourceAst needs { SourceDiagnosis } fails { dv.service_core.ServiceError } {
+    let document = source.clone()
+    let provenance: std.json.Value = if document.provenance is .Some(found) { found.to_value() } else { .Null }
+    let sources: Vec<std.json.Value> = []
+    for found in SourceDiagnosis.diagnose_sources(document.root)? {
+        if !found.is_object() { fail internal("source diagnosis must be an object") }
+        sources.push(with_member(found, "provenance", provenance.clone()))
+    }
+    let safe = sanitize_json_value(json_list(move sources), "metadata.data_sources")?
+    document.metadata = with_member(document.metadata, "data_sources", safe.value.clone())
+    document
+}
+
+pub fn pbix_failure(failure: PbixImportFailure) -> dv.service_core.ServiceError {
+    match failure {
+        .AnalyzerUnavailable => pbix_extraction_unavailable(),
+        .Model { reason } => match reason {
+            "pbix_model_security" => source_security_policy_unsupported(),
+            "pbix_model_worker_failed" => pbix_extraction_unavailable(),
+            _ => pbix_extraction_failed(),
+        },
+        .Invalid => invalid_migration_input("The PBIX archive is invalid or unsupported."),
+        .Service { error } => error.clone(),
+    }
+}
+
+test "model failures keep their public error codes" {
+    assert pbix_failure(.Model { reason: "pbix_model_security" }).code == "SOURCE_SECURITY_POLICY_UNSUPPORTED"
+    assert pbix_failure(.Model { reason: "pbix_model_worker_failed" }).code == "PBIX_EXTRACTION_UNAVAILABLE"
+    assert pbix_failure(.Model { reason: "pbix_model_invalid" }).code == "PBIX_EXTRACTION_FAILED"
+    assert pbix_failure(.Invalid).code == "INVALID_MIGRATION_INPUT"
+}

@@ -1,0 +1,193 @@
+namespace dv.data_prep
+
+priv const MAX_CONTAINERS: u64 = 127
+
+@derive(Copy, Eq)
+priv enum Fault {
+    Syntax
+    Data
+}
+
+@derive(Copy)
+priv struct Reader {
+    at: u64
+    depth: u64
+}
+
+priv fn skip_space(mut reader: Reader, input: [u8]) {
+    while reader.at < input.len() {
+        let c = input[reader.at]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return }
+        reader.at += 1
+    }
+}
+
+priv fn peek(mut reader: Reader, input: [u8]) -> u8 {
+    skip_space(mut reader, input)
+    if reader.at < input.len() { input[reader.at] } else { 0 }
+}
+
+priv fn expect(mut reader: Reader, input: [u8], wanted: u8) fails { Fault } {
+    if peek(mut reader, input) != wanted { fail Fault.Syntax }
+    reader.at += 1
+}
+
+priv fn word(mut reader: Reader, input: [u8], wanted: str) fails { Fault } {
+    let end = reader.at + wanted.len()
+    if end > input.len() || !std.bytes.starts_with(input[reader.at..end], wanted) { fail Fault.Syntax }
+    reader.at = end
+}
+
+priv fn hex_unit(input: [u8], at: u64) -> u32 fails { Fault } {
+    if at + 4 > input.len() { fail Fault.Syntax }
+    let value: u32 = 0
+    for i in at..at + 4 {
+        let .Some(digit) = std.enc.hex_nibble(input[i]) else { fail Fault.Syntax }
+        value = value * 16 + digit.to_u32()
+    }
+    value
+}
+
+priv fn skip_escape(mut reader: Reader, input: [u8]) fails { Fault } {
+    if reader.at + 1 >= input.len() { fail Fault.Syntax }
+    if input[reader.at + 1] != 'u' {
+        reader.at += 2
+        return
+    }
+    let unit = hex_unit(input, reader.at + 2)?
+    reader.at += 6
+    if unit < 0xd800 || unit >= 0xe000 { return }
+    if unit >= 0xdc00 || reader.at + 2 > input.len() { fail Fault.Syntax }
+    if input[reader.at] != '\\' || input[reader.at + 1] != 'u' { fail Fault.Syntax }
+    let low = hex_unit(input, reader.at + 2)?
+    if low < 0xdc00 || low >= 0xe000 { fail Fault.Syntax }
+    reader.at += 6
+}
+
+priv fn string(mut reader: Reader, input: [u8]) -> str fails { Fault } {
+    let start = reader.at
+    reader.at += 1
+    while reader.at < input.len() && input[reader.at] != '"' {
+        if input[reader.at] == '\\' { skip_escape(mut reader, input)? } else { reader.at += 1 }
+    }
+    if reader.at >= input.len() { fail Fault.Syntax }
+    reader.at += 1
+    let token = input[start..reader.at]
+    std.bytes.validate_utf8(token) catch { std.Malformed { .. } => fail Fault.Syntax }
+    let value = std.json.decode_value_bytes(token, 1) catch { std.json.Bad { .. } => fail Fault.Syntax }
+    value.as_str() ?? ""
+}
+
+priv fn digits(mut reader: Reader, input: [u8]) -> u64 {
+    let start = reader.at
+    while reader.at < input.len() && std.text.is_ascii_digit(input[reader.at]) { reader.at += 1 }
+    reader.at - start
+}
+
+priv fn number(mut reader: Reader, input: [u8]) -> str fails { Fault } {
+    let start = reader.at
+    if input[reader.at] == '-' { reader.at += 1 }
+    let first = reader.at
+    let count = digits(mut reader, input)
+    if count == 0 || (count > 1 && input[first] == '0') { fail Fault.Syntax }
+    if reader.at < input.len() && input[reader.at] == '.' {
+        reader.at += 1
+        if digits(mut reader, input) == 0 { fail Fault.Syntax }
+    }
+    if reader.at < input.len() && (input[reader.at] == 'e' || input[reader.at] == 'E') {
+        reader.at += 1
+        if reader.at < input.len() && (input[reader.at] == '+' || input[reader.at] == '-') { reader.at += 1 }
+        if digits(mut reader, input) == 0 { fail Fault.Syntax }
+    }
+    let raw = std.text.from_utf8_lossy(input[start..reader.at])
+    let parsed: Option<f64> = try std.num.parse_f64(raw)
+    if parsed is .Some(value) && std.f64.is_finite(value) { raw } else { fail Fault.Syntax }
+}
+
+priv fn enter(mut reader: Reader) fails { Fault } {
+    if reader.depth >= MAX_CONTAINERS { fail Fault.Syntax }
+    reader.depth += 1
+    reader.at += 1
+}
+
+priv fn leave(mut reader: Reader, input: [u8], close: u8) fails { Fault } {
+    expect(mut reader, input, close)?
+    reader.depth -= 1
+}
+
+priv fn next_key(mut reader: Reader, input: [u8], first: bool) -> Option<str> fails { Fault } {
+    if peek(mut reader, input) == '}' { return .None }
+    if !first { expect(mut reader, input, ',')? }
+    if peek(mut reader, input) != '"' { fail Fault.Syntax }
+    .Some(string(mut reader, input)?)
+}
+
+priv fn next_item(mut reader: Reader, input: [u8], first: bool) -> bool fails { Fault } {
+    if peek(mut reader, input) == ']' { return false }
+    if !first {
+        expect(mut reader, input, ',')?
+        if peek(mut reader, input) == ']' { fail Fault.Syntax }
+    }
+    true
+}
+
+priv fn value(mut reader: Reader, input: [u8]) -> std.json.Value fails { Fault } {
+    let c = peek(mut reader, input)
+    if c == '"' { return .Str { value: string(mut reader, input)? } }
+    if c == '-' || std.text.is_ascii_digit(c) {
+        return .Number { value: std.json.Number { text: number(mut reader, input)? } }
+    }
+    if c == 'n' {
+        word(mut reader, input, "null")?
+        return .Null
+    }
+    if c == 't' {
+        word(mut reader, input, "true")?
+        return .Bool { value: true }
+    }
+    if c == 'f' {
+        word(mut reader, input, "false")?
+        return .Bool { value: false }
+    }
+    if c == '[' { return list(mut reader, input)? }
+    if c == '{' { return object(mut reader, input)? }
+    fail Fault.Syntax
+}
+
+priv fn list(mut reader: Reader, input: [u8]) -> std.json.Value fails { Fault } {
+    enter(mut reader)?
+    let items = std.buf.new<std.json.Value>()
+    while next_item(mut reader, input, items.len() == 0)? { items.push(value(mut reader, input)?) }
+    leave(mut reader, input, ']')?
+    .List { items }
+}
+
+priv fn object(mut reader: Reader, input: [u8]) -> std.json.Value fails { Fault } {
+    enter(mut reader)?
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    while next_key(mut reader, input, keys.len() == 0)? is .Some(key) {
+        expect(mut reader, input, ':')?
+        keys.push(key)
+        values.push(value(mut reader, input)?)
+    }
+    leave(mut reader, input, '}')?
+    .Object { keys, values }
+}
+
+priv fn mismatch(mut reader: Reader, input: [u8]) fails { Fault } {
+    let c = peek(mut reader, input)
+    if c != '[' && c != '{' { let _ = value(mut reader, input)? }
+    fail Fault.Data
+}
+
+priv fn expect_string(mut reader: Reader, input: [u8]) -> str fails { Fault } {
+    if peek(mut reader, input) != '"' { mismatch(mut reader, input)? }
+    string(mut reader, input)?
+}
+
+priv fn take_null(mut reader: Reader, input: [u8]) -> bool fails { Fault } {
+    if peek(mut reader, input) != 'n' { return false }
+    word(mut reader, input, "null")?
+    true
+}

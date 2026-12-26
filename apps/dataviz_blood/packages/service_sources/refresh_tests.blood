@@ -1,0 +1,44 @@
+namespace dv.service_sources
+
+priv fn after_start(seconds: i64) -> dv.service_core.Moment { dv.service_core.Moment { at: std.time.Timestamp { ns: (1767225600 + seconds) * 1000000000 } } }
+
+test "retries wait longer up to a limit" {
+    assert backoff_seconds(1)? == 30 && backoff_seconds(2)? == 60 && backoff_seconds(5)? == 480 && backoff_seconds(6)? == 900
+    let refused_attempt = try backoff_seconds(0)
+    assert refused_attempt.is_err()
+}
+
+test "missed slots are skipped or coalesced" {
+    let skipped = plan_refresh_tick(after_start(0), 60, .Skip, after_start(180))?
+    assert skipped.missed_slots == 4 && skipped.skip && skipped.slot == after_start(180) && skipped.next_due_at == after_start(240)
+    let merged = plan_refresh_tick(after_start(0), 60, .Coalesce, after_start(180))?
+    assert !merged.skip && merged.slot == after_start(180) && merged.next_due_at == after_start(240)
+    let current = plan_refresh_tick(after_start(0), 60, .Skip, after_start(0))?
+    assert !current.skip && current.slot == after_start(0) && current.next_due_at == after_start(60)
+}
+
+test "failures are retried until the last attempt" {
+    assert failure_transition("running", true, 1, 2) == "pending"
+    assert failure_transition("running", true, 2, 2) == "failed"
+    assert failure_transition("running", false, 1, 2) == "failed"
+    assert import_idempotency_key("abc")?.starts_with("tabular-refresh:")
+}
+
+test "a lease ends with its time its run or a cancellation" {
+    let now = after_start(0)
+    assert lease_valid("running", false, .Some(after_start(1)), now)
+    assert !lease_valid("running", false, .Some(now), now)
+    assert !lease_valid("running", true, .Some(after_start(1)), now)
+    assert !lease_valid("pending", false, .Some(after_start(1)), now)
+    assert !lease_valid("running", false, .None, now)
+}
+
+priv fn poller_refused(runs: u64, enqueued: u64) -> bool {
+    let built = try TabularRefreshPoller.new(TabularRefreshRunner.new(false), runs, enqueued)
+    built.is_err()
+}
+
+test "a poller has bounded work" {
+    assert poller_refused(0, 20) && poller_refused(6, 20) && poller_refused(1, 0) && poller_refused(1, 101)
+    let _ = TabularRefreshPoller.new(TabularRefreshRunner.new(false), 5, 100)?
+}

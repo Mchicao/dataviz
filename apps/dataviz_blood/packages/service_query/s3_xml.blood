@@ -1,0 +1,108 @@
+namespace dv.service_query
+
+priv struct XmlLeaf {
+    path: str
+    text: str
+}
+
+priv struct ListedPage {
+    objects: Vec<(str, std.time.Timestamp)>
+    next: Option<str>
+}
+
+priv fn bad_xml(why: str) -> dv.service_core.ServiceError { store_failure("invalid XML response: $why") }
+
+priv fn xml_text(bytes: [u8]) -> str fails { dv.service_core.ServiceError } {
+    std.bytes.to_str(bytes) catch { std.Malformed { .. } => fail bad_xml("not UTF-8") }
+}
+
+priv fn close_element(mut open: Vec<str>, mut text: str, mut out: Vec<XmlLeaf>) {
+    let below: Vec<str> = [open[i].clone() for i in 1..open.len()]
+    if !below.is_empty() { out.push(XmlLeaf { path: joined(below, "/"), text: text.clone() }) }
+    text = ""
+    let _ = open.try_pop()
+}
+
+priv fn xml_leaves(data: [u8]) -> Vec<XmlLeaf> fails { dv.service_core.ServiceError } {
+    let scanner = xml.Scanner.with_options(xml.Options { max_token_bytes: std.u64.MAX })
+    scanner.push(data)
+    scanner.finish()
+    let open: Vec<str> = []
+    let out: Vec<XmlLeaf> = []
+    let text = ""
+    let roots: u64 = 0
+    loop {
+        let step = scanner.next() catch { problem => fail bad_xml(std.text.show(problem)) }
+        let .Token { token } = step else { break }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if open.is_empty() { roots += 1 }
+                open.push(xml_text(token.local(scanner.buffer()))?)
+                text = ""
+                if token.kind is .EmptyTag { close_element(mut open, mut text, mut out) }
+            }
+            .EndTag => {
+                let name = xml_text(token.local(scanner.buffer()))?
+                if open.is_empty() || open[open.len() - 1] != name { fail bad_xml("unexpected closing tag") }
+                close_element(mut open, mut text, mut out)
+            }
+            .Text => text.push(xml.decode(token.content(scanner.buffer()))),
+            .Cdata => text.push(xml_text(token.content(scanner.buffer()))?),
+            _ => (),
+        }
+    }
+    if !open.is_empty() || roots == 0 { fail bad_xml("incomplete document") }
+    out
+}
+
+priv fn single_leaf(leaves: Vec<XmlLeaf>, path: str) -> Option<str> fails { dv.service_core.ServiceError } {
+    let found: Option<str> = .None
+    for leaf in leaves {
+        if leaf.path != path { continue }
+        if found.is_some() { fail bad_xml("duplicate $path") }
+        found = .Some(leaf.text.clone())
+    }
+    found
+}
+
+priv fn required_leaf(data: [u8], path: str) -> str fails { dv.service_core.ServiceError } {
+    single_leaf(xml_leaves(data)?, path)? ?? fail bad_xml("missing $path")
+}
+
+priv fn listed_page(data: [u8]) -> ListedPage fails { dv.service_core.ServiceError } {
+    let leaves = xml_leaves(data)?
+    let objects: Vec<(str, std.time.Timestamp)> = []
+    let entry: Vec<XmlLeaf> = []
+    for leaf in leaves {
+        if leaf.path.starts_with("Contents/") {
+            entry.push(leaf.clone())
+        } else if leaf.path == "Contents" {
+            let key = single_leaf(entry, "Contents/Key")? ?? fail bad_xml("missing key")
+            let size = single_leaf(entry, "Contents/Size")? ?? fail bad_xml("missing size")
+            let changed_at = single_leaf(entry, "Contents/LastModified")? ?? fail bad_xml("missing date")
+            if decimal_length(size).is_none() { fail bad_xml("invalid size") }
+            let at = std.time.parse_rfc3339(changed_at) catch { _ => fail bad_xml("invalid date") }
+            objects.push((listed_key(key)?, at))
+            entry = []
+        }
+    }
+    ListedPage { objects, next: single_leaf(leaves, "NextContinuationToken")? }
+}
+
+priv fn completion_body(parts: Vec<(str, Option<str>)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<CompleteMultipartUpload>")
+    for i in 0..parts.len() {
+        out.push_str("<Part><ETag>")
+        xml.escape_text(mut out, parts[i].0)
+        out.push_str("</ETag><PartNumber>${i + 1}</PartNumber>")
+        if parts[i].1 is .Some(checksum) {
+            out.push_str("<ChecksumSHA256>")
+            xml.escape_text(mut out, checksum)
+            out.push_str("</ChecksumSHA256>")
+        }
+        out.push_str("</Part>")
+    }
+    out.push_str("</CompleteMultipartUpload>")
+    std.text.from_utf8_lossy(out.view_of())
+}

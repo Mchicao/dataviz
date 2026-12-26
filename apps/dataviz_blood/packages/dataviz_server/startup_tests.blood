@@ -1,0 +1,159 @@
+namespace dv.dataviz_server
+
+priv fn environment(changes: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } {
+    let held = std.sys.EnvMap.from([
+        ("DATAVIZ_DATABASE_URL", "postgresql://runtime@db/app"),
+        ("DATAVIZ_JWKS_JSON", "{\"https://issuer.test\": {\"keys\": []}}"),
+        ("DATAVIZ_OIDC_AUDIENCES", "dataviz, other"),
+        ("DATAVIZ_CORS_ORIGINS", "https://app.test"),
+        ("DATAVIZ_ALLOWED_HOSTS", "api.test"),
+        ("DATAVIZ_S3_ENDPOINT_URL", "https://s3.test"),
+        ("DATAVIZ_S3_BUCKET", "bucket"),
+        ("DATAVIZ_S3_ACCESS_KEY_ID", "synthetic"),
+        ("DATAVIZ_S3_SECRET_ACCESS_KEY", "synthetic"),
+    ])?
+    for (name, value) in changes { held = std.sys.EnvMap.set(move held, name, value)? }
+    held
+}
+
+test "defaults match the python service" {
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(environment([])?) } {
+        let settings = ServiceSettings.from_environment()?
+        assert settings.port == 8000
+        assert settings.audiences == ["dataviz", "other"]
+        assert !settings.s3.allow_http
+        assert settings.motion.is_none() && settings.workspace_accept_url.is_none()
+        assert staging_directory()? == ".cache/dataset_snapshots"
+    }
+}
+
+test "an internal failure at start keeps its cause in the log" {
+    provide { std.sys.Random.Live, std.sys.Stdio.Capture } {
+        provide { ServiceLog.Stderr } {
+            assert startup_refused(dv.service_core.ServiceError.internal("synthetic"), WORKER_FAILED).reason == WORKER_FAILED
+            assert startup_refused(dv.service_core.ServiceError.bad_request("known"), WORKER_FAILED).reason == WORKER_FAILED
+        }
+        let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert lines[0].starts_with("{\"event\":\"internal_error\",\"level\":\"error\",\"correlation_id\":\"") && lines[0].ends_with("\"error\":\"synthetic\"}")
+        assert lines[1] == ""
+    }
+}
+
+test "unsafe or partial values are rejected" {
+    let cases: Vec<(str, str, str)> = [
+        ("DATAVIZ_CORS_ORIGINS", "*", "DATAVIZ_CORS_ORIGINS must contain explicit values"),
+        ("DATAVIZ_ALLOWED_HOSTS", "api.test, *", "DATAVIZ_ALLOWED_HOSTS must contain explicit values"),
+        ("DATAVIZ_OIDC_AUDIENCES", " , ", "DATAVIZ_OIDC_AUDIENCES must contain explicit values"),
+        ("DATAVIZ_DATABASE_URL", "", "Set exactly one of DATAVIZ_DATABASE_URL or DATAVIZ_DATABASE_URL_FILE"),
+        ("DATAVIZ_S3_BUCKET_FILE", "/x", "Set exactly one of DATAVIZ_S3_BUCKET or DATAVIZ_S3_BUCKET_FILE"),
+        ("DATAVIZ_JWKS_JSON", "{", "DATAVIZ_JWKS_JSON must be valid JSON"),
+        ("DATAVIZ_JWKS_JSON", "{}", "DATAVIZ_JWKS_JSON must map issuers to JWKS documents"),
+        ("DATAVIZ_JWKS_JSON", "[1]", "DATAVIZ_JWKS_JSON must map issuers to JWKS documents"),
+        ("PORT", "70000", "PORT must be between 1 and 65535"),
+        ("PORT", "0", "PORT must be between 1 and 65535"),
+        ("PORT", "", "PORT must be between 1 and 65535"),
+        ("DATAVIZ_MOTION_ROOT", "/motion", "Motion requiere root, font_file y Cargo.lock juntos."),
+    ]
+    for (name, value, message) in cases {
+        provide { std.sys.SystemFs, std.sys.Env.Fixed(environment([(name.clone(), value.clone())])?) } {
+            assert (try ServiceSettings.from_environment()) is .Err(problem) && problem.reason == message
+        }
+    }
+}
+
+test "optional values are read" {
+    let held = environment([
+        ("PORT", " 8080 "), ("DATAVIZ_S3_ALLOW_HTTP", "TRUE"), ("DATAVIZ_WORKSPACE_ACCEPT_URL", " https://app.test/accept "),
+        ("DATAVIZ_MOTION_ROOT", "/m"), ("DATAVIZ_MOTION_FONT_FILE", "/f"), ("DATAVIZ_MOTION_CARGO_LOCK", "/c"),
+    ])?
+    provide { std.sys.SystemFs, std.sys.Env.Fixed(held) } {
+        let settings = ServiceSettings.from_environment()?
+        assert settings.port == 8080 && settings.s3.allow_http
+        assert settings.workspace_accept_url == .Some("https://app.test/accept")
+        assert settings.motion is .Some(motion) && motion.font_family == "Inter" && motion.cargo_lock == "/c"
+    }
+}
+
+test "snapshot limits follow the environment" {
+    provide { std.sys.Env.Fixed(environment([])?) } {
+        let limits = SnapshotLimits.from_environment(134217728)?
+        assert limits.max_snapshot_bytes == 1073741824 && limits.max_cache_bytes == 16777216
+        assert limits.row_group_rows == 122880 && limits.batch_rows == 8192
+        assert SnapshotLimits.from_environment(std.u64.MAX)?.max_cache_bytes == 67108864
+    }
+    provide { std.sys.Env.Fixed(environment([("DATAVIZ_SNAPSHOT_ROW_GROUP_ROWS", " 100 ")])?) } {
+        assert SnapshotLimits.from_environment(1)?.batch_rows == 100
+    }
+    for value in ["", "-1", "1.5", "x", "18446744073709551616", "+-1", "1_0"] {
+        provide { std.sys.Env.Fixed(environment([("DATAVIZ_SNAPSHOT_MAX_BYTES", value.clone())])?) } {
+            assert (try SnapshotLimits.from_environment(1)) is .Err(problem) && problem.reason == "Invalid DATAVIZ_SNAPSHOT_MAX_BYTES"
+        }
+    }
+    provide { std.sys.Env.Fixed(environment([("DATAVIZ_SNAPSHOT_ROW_GROUP_BYTES", "0")])?) } {
+        assert (try SnapshotLimits.from_environment(1)) is .Err(problem) && problem.reason == "Invalid snapshot row group limits"
+    }
+}
+
+test "commands are explicit and ports are bounded" {
+    assert parse_command(["serve", "--port", "8080"])? == Command.Serve { port: .Some(8080) }
+    assert parse_command(["serve"])? == Command.Serve { port: .None }
+    assert parse_command(["worker"])? == Command.Worker
+    for name in ["serve", "worker", "migrate", "migrate-workbook"] { assert parse_command([name.clone(), "--help"])? == Command.Help }
+    assert parse_command(["-h"])? == Command.Help
+    let refused: Vec<Vec<str>> = [[], ["migrate", "worker"], ["serve", "--help", "x"], ["serve", "8080"], ["other"], ["other", "--help"]]
+    for arguments in refused { assert (try parse_command(arguments)) is .Err(problem) && problem.reason == USAGE }
+    for port in ["0", "65536", "abc", "", " 80", "-1", "99999999999999999999999"] {
+        assert (try parse_command(["serve", "--port", port.clone()])) is .Err(problem) && problem.reason == "Port must be between 1 and 65535"
+    }
+}
+
+test "migrate workbook collects repeated pages in order" {
+    let full = parse_command([
+        "migrate-workbook", "--source", "book.twbx", "--page", "Sales", "--output", "out", "--page", "Résumé", "--json",
+    ])?
+    assert full == Command.MigrateWorkbook {
+        request: WorkbookMigration { source: "book.twbx", output: "out", name: .None, pages: ["Sales", "Résumé"], json: true },
+    }
+    let short = parse_command(["migrate-workbook", "--source", "a.twb", "--output", "o"])?
+    assert short == Command.MigrateWorkbook { request: WorkbookMigration { source: "a.twb", output: "o", name: .None, pages: [], json: false } }
+    let refused: Vec<Vec<str>> = [
+        ["migrate-workbook"], ["migrate-workbook", "--source", "a.twb"], ["migrate-workbook", "--source", "a.twb", "--output", "o", "--page"],
+        ["migrate-workbook", "--source", "a.twb", "--output", "o", "extra", "x"],
+    ]
+    for arguments in refused { assert (try parse_command(arguments)) is .Err(problem) && problem.reason == USAGE }
+    assert USAGE.contains("[--page NAME]...")
+}
+
+layer PrincipalIdentityGrants.Stub(roles: Vec<str>, permissions: Vec<str>): PrincipalIdentityGrants {
+    fn principal_identity_grants(tenant_id: str, principal_id: str) -> dv.service_http.Grants fails { dv.service_core.ServiceError } {
+        dv.service_http.Grants { roles: roles.clone(), permissions: permissions.clone() }
+    }
+}
+
+test "a refresh identity gets the scopes of its durable grants" {
+    let cases: Vec<(Vec<str>, Vec<str>, Vec<dv.service_core.Scope>)> = [
+        (["viewer"], [], [.Read]),
+        (["editor"], [], [.Read, .Write]),
+        (["owner"], [], [.Read, .Write, .Admin]),
+        (["viewer"], ["manage_connections"], [.Read, .Write]),
+        ([], ["author"], [.Write]),
+        (["unknown"], [], []),
+    ]
+    for (roles, permissions, scopes) in cases {
+        provide { std.sys.Clock.Live, PrincipalIdentityGrants.Stub(roles, permissions) } {
+            let found = DurablePrincipalResolver.new().resolve("tenant-a", "alice")?
+            assert found.id == "alice" && found.tenant_id == "tenant-a" && found.issuer == "dataviz://worker/refresh"
+            assert found.audiences == ["dataviz-worker"] && found.scopes == scopes && found.email.is_none() && found.roles.is_empty()
+            assert found.expires_at.ns > std.time.wall_ns()
+        }
+    }
+    provide { std.sys.Clock.Live, PrincipalIdentityGrants.Stub([], []) } {
+        assert (try DurablePrincipalResolver.new().resolve("tenant-a", "revoked")) is .Err(problem) && problem.status == 403
+            && problem.code == "REFRESH_IDENTITY_REVOKED"
+    }
+    provide { std.sys.Clock.Live, PrincipalIdentityGrants.Stub(["viewer"], []) } {
+        let endless = DurablePrincipalResolver.with_ttl_seconds(9223372036854775807)?
+        assert (try endless.resolve("tenant-a", "alice")) is .Err(problem) && problem.status == 500
+    }
+    assert (try DurablePrincipalResolver.with_ttl_seconds(0)) is .Err(problem) && problem.status == 400
+}

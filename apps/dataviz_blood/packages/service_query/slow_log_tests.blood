@@ -1,0 +1,40 @@
+namespace dv.service_query
+
+priv layer SlowLog.Recorded: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out = "${level.as_str()} $msg"
+        for i in 0..fields.len() {
+            match fields[i] {
+                .Str(key, value) => out.push(" $key=$value"),
+                .Uint(key, value) => out.push(" $key=$value"),
+                _ => {}
+            }
+        }
+        std.sys.Stdio.eprintln(out)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn counted(rows: u64) -> PreparedSnapshot {
+    let manifest = DatasetManifest {
+        tenant_id: "tenant", datasource: "fact", schema: [], logical_content_sha256: "", files: [], total_rows: rows, provenance_references: [],
+    }
+    PreparedSnapshot { manifest, manifest_sha256: "", manifest_key: "", dataset_name: "fact" }
+}
+
+test "only work above five seconds is reported as slow" {
+    provide { std.sys.Stdio.Capture } {
+        provide { SlowLog.Recorded } {
+            report_slow("fact", [counted(3)], 9000000000, 5000000000)
+            report_slow("fact", [counted(3), counted(4)], 2500000000, 6900000000)
+            report_slow_visual("Sales", 5000000000)
+            report_slow_visual("Sales", 7200000000)
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "warn duckdb_statement_slow datasource=fact tables=2 rows=7 load_seconds=2 run_seconds=6\nwarn visual_query_slow visual=Sales seconds=7\n"
+    }
+}

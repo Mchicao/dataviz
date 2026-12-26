@@ -1,0 +1,80 @@
+namespace dv.openssl
+
+priv const BUNDLES: [str; 8] = [
+    "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem",
+    "/etc/ssl/cert.pem", "/opt/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/cacert.pem",
+]
+priv const DIRECTORIES: [str; 3] = ["/etc/ssl/certs", "/etc/pki/tls/certs", "/etc/security/certificates"]
+priv const CERT_BEGIN: str = "-----BEGIN CERTIFICATE-----"
+priv const CERT_END: str = "-----END CERTIFICATE-----"
+
+priv fn ca_block(store: u64, data: [u8]) -> bool needs { Sys } fails { Error } {
+    let bio = new_buffer()?
+    defer { let _ = Sys.free_bio(bio) }
+    feed(bio, data)?
+    let cert = Sys.pem_cert(bio, 0, 0, 0)
+    if cert == 0 { Sys.clear(); return false }
+    defer Sys.free_cert(cert)
+    if Sys.add_cert(store, cert) != 1 { fail Error {} }
+    true
+}
+
+priv fn ca_file(store: u64, path: str) -> u64 needs { Sys, std.sys.Fs } fails { Error } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return 0 }
+    let info = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => return 0 }
+    if info.kind != .File || info.len == 0 || info.len > 16777216 { return 0 }
+    let fd = std.sys.Fs.open(real, .Read) catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, info.len, mut raw) catch { std.sys.IoError { .. } => return 0 }
+    if n != info.len { fail Error {} }
+    let pem = std.text.from_utf8_lossy(raw.view_of())
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < pem.len() {
+        let start = pem.find_from(CERT_BEGIN, at) ?? break
+        if start > 0 && pem.byte(start - 1) != 10 { at = start + CERT_BEGIN.len(); continue }
+        let end = pem.find_from(CERT_END, start + CERT_BEGIN.len()) ?? break
+        at = end + CERT_END.len()
+        if ca_block(store, pem[start..at])? { count += 1 }
+    }
+    count
+}
+
+priv fn ca_dir(store: u64, path: str) -> u64 needs { Sys, std.sys.Fs } fails { Error } {
+    let files = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 0 }
+    let count: u64 = 0
+    for file in files {
+        if file.kind == .File || file.kind == .Symlink { count += ca_file(store, std.path.join(path, file.name))? }
+    }
+    count
+}
+
+priv fn native_roots(ctx: u64) needs { Sys, std.sys.Fs, std.sys.Env } fails { Error } {
+    let store = Sys.store(ctx)
+    if store == 0 { fail Error {} }
+    let count: u64 = 0
+    let custom = false
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(file) {
+        custom = true
+        count += ca_file(store, file)?
+    } else if std.sys.Env.var_bytes("SSL_CERT_FILE").is_some() { fail Error {} }
+    if std.sys.Env.var("SSL_CERT_DIR") is .Some(paths) {
+        for path in paths.split(":") {
+            if path.is_empty() { continue }
+            custom = true
+            count += ca_dir(store, path)?
+        }
+    } else if std.sys.Env.var_bytes("SSL_CERT_DIR").is_some() { fail Error {} }
+    if !custom {
+        for file in BUNDLES {
+            if (std.sys.Fs.exists(file) ?? false) {
+                count += ca_file(store, file)?
+                break
+            }
+        }
+        for path in DIRECTORIES { count += ca_dir(store, path)? }
+    }
+    if count == 0 { fail Error {} }
+}

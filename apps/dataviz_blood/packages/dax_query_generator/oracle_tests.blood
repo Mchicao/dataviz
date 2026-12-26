@@ -1,0 +1,80 @@
+namespace dv.dax_query_generator
+
+priv fn input(visual: str, mapping: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"visuals\":[$visual],\"metrics\":[\"M\"],\"case_surrogates\":$mapping}"
+}
+
+priv fn node(kind: str, name: str, children: Vec<dv.dax_oracle.Expr>) -> dv.dax_oracle.Expr {
+    dv.dax_oracle.Expr { kind: kind.clone(), name: name.clone(), children: children.clone(), value: .Null, entity: "", op: "" }
+}
+
+priv fn expect_error(raw: str, reason: str) fails { std.json.Bad, NotFound } {
+    let response = std.json.Value.parse_bytes(run(raw))?
+    assert response.get("reason")?.as_str() == Option.Some(reason.clone())
+}
+
+test "case surrogate replacements retain grouping order and last dot resolution" {
+    let v = r#"{"name":"V","data_roles":{"value":"measure:M","x":"entity:O'Hare.T.City","y":"entity:O'Hare.T.Alias","z":"entity:Q.K"},"forecast":null,"query":null}"#
+    let req = input(v, r#"[["O'Hare.T","City","Alias"]]"#)
+    let output = std.json.Value.parse_bytes(run(req))?
+    let dax = output.get("queries")?.at(0)?.get("dax")?.as_str() ?? ""
+    assert dax == "EVALUATE SUMMARIZE('O''Hare.T', 'O''Hare.T'[Alias], 'Q'[K], \"value\", [M])"
+    expect_error(input(v, r#"[["a","b","c"],["a","b","c"]]"#), "duplicate_case_surrogate")?
+    expect_error(input(v, r#"[["a","b",1]]"#), "invalid_case_surrogates")?
+    expect_error(input(v.replace("null", "{}"), "[]"), "invalid_forecast")?
+    expect_error(input(v.replace("\"query\":null", "\"query\":[]"), "[]"), "invalid_query")?
+    expect_error(input(v.replace("\"value\":\"measure:M\"", "\"value\":1"), "[]"), "invalid_data_roles")?
+}
+
+test "expression compilation distinguishes a skipped visual and malformed operands" {
+    let w = dv.dax_oracle.budget(50)
+    let field = node("field_ref", "k", [])
+    let measure = node("measure_ref", "M", [])
+    let modify = node("modify", "sum_values", [measure.clone(), field.clone()])
+    assert expression(modify, mut w)? == "SUMX(VALUES([k]), [M])"
+    let agg = node("agg", "avg", [field.clone(), measure.clone()])
+    assert expression(agg, mut w)? == "CALCULATE(AVERAGE([k]), [M])"
+    let func = node("func", "substring", [field.clone()])
+    assert expression(func, mut w)? == "MID([k])"
+    assert expression(node("conditional", "", [func, field, measure]), mut w)? == "IF(MID([k]), [k], [M])"
+    let cases: Vec<(str, str, str)> = [("unary", "", "invalid_unary_expr"), ("agg", "sum", "invalid_agg_expr"), ("modify", "", "invalid_modify_expr"), ("binary", "", "skip"), ("agg", "unknown", "skip")]
+    for entry in cases {
+        let actual = expression(node(entry.0, entry.1, []), mut w) catch {
+            Skip { .. } => "skip",
+            dv.dax_oracle.Rejected { reason } => reason.clone(),
+        }
+        assert actual == entry.2
+    }
+}
+
+test "predicate spelling and literal escaping" {
+    let w = dv.dax_oracle.budget(20)
+    let pred = Predicate { op: "not_in", expression: node("field_ref", "x", []), values: [.Str("a\"b"), .Float(-0.0), .Nonfinite("-inf"), .Bool(true), .Null] }
+    assert condition(pred, "T", mut w)? == "NOT 'T'[x] IN {\"a\"\"b\", -0.0, -inf, TRUE(), BLANK()}"
+    pred.op = "ends_with"
+    assert condition(pred, "", mut w)? == "RIGHT([x], LEN(\"a\"\"b\")) = \"a\"\"b\""
+    pred.values = []
+    let reason = condition(pred, "", mut w) catch {
+        dv.dax_oracle.Rejected { reason } => reason.clone(),
+        Skip { .. } => "skip",
+    }
+    assert reason == "invalid_predicate_values"
+    assert symbol("gte", true)? == ">="
+    assert (try symbol("gte", false)).is_err()
+    assert (try symbol("ge", true)).is_err()
+}
+
+test "forecast uses single time group only and skips invalid periods" {
+    let q = Query { source: "T", select: [node("measure_ref", "M", [])], groups: [node("field_ref", "D", [])], filters: [] }
+    let v = Visual { name: "trend", roles: [("value","measure:unknown")], forecast: .Some(Forecast { period: "week", time_field: "D", ignore_last: -1 }), query: .Some(q) }
+    let known = std.BTreeMap.new<str, ()>()
+    known.insert("M", ())
+    assert resolve(v, known) == Option.Some("M")
+    let dax = forecast_dax(v, "M", ["[y] = 1"])? ?? ""
+    assert dax.contains("WEEKDAY('T'[D], 2)")
+    assert dax.contains("COUNTROWS(__g0_all_periods) - -1")
+    assert dax.contains("CALCULATE([M], [y] = 1, FILTER(ALL('T'[D])")
+    assert period_bounds("x", "day")?.1 == "(x + 1)"
+    assert period_bounds("x", "quarter")?.1 == "EDATE(__g0_start, 3)"
+    assert (try period_bounds("x", "hour")).is_err()
+}

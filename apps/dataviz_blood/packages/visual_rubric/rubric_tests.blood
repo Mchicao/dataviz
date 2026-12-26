@@ -1,0 +1,164 @@
+namespace dv.visual_rubric
+
+priv const BAR: str = "{\"name\":\"a\",\"kind\":\"bar\",\"title\":\"Sales  Total\",\"geometry\":{\"x\":0,\"y\":0,\"width\":10,\"height\":10},\"data_roles\":{\"color\":\"Region\"}}"
+
+priv fn call(body: str) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    std.json.Value.parse(run("{\"protocol\":\"$PROTOCOL\",$body}").to_str()?)?
+}
+
+priv fn pick(value: std.json.Value, path: Vec<str>) -> std.json.Value {
+    if path.is_empty() { return value.clone() }
+    let .Some(next) = value.get_view(path[0]) else { return std.json.Value.Null }
+    pick(next, path.slice(1, path.len()))
+}
+
+priv fn show(value: std.json.Value, path: Vec<str>) -> str { pick(value, path).encode() }
+
+priv fn reason(body: str) -> str fails { std.Malformed, std.json.Bad } { show(call(body)?, ["reason"]) }
+
+priv fn payload(visuals: str, marks: str) -> str {
+    "{\"plan\":{\"visuals\":[$visuals]},\"results\":{\"visuals\":{$marks}}}"
+}
+
+priv fn evaluated(actual: str, reference: str) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    call("\"op\":\"evaluate_case\",\"case_id\":\"c\",\"payload\":$actual,\"reference_payload\":$reference")?
+}
+
+priv fn verdict_of(actual: str, reference: str) -> str fails { std.Malformed, std.json.Bad } {
+    show(evaluated(actual, reference)?, ["result", "verdict"])
+}
+
+priv fn round_text(value: f64, digits: u8) -> str {
+    try { float_text(py_round(value, digits)?) } catch { dv.visual_similarity.Rejected { reason } => reason.clone() }
+}
+
+test "rounding is exact half to even" {
+    assert round_text(2.675, 2) == "2.67"
+    assert round_text(0.125, 2) == "0.12"
+    assert round_text(0.375, 2) == "0.38"
+    assert round_text(-0.125, 2) == "-0.12"
+    assert round_text(-0.001, 2) == "-0.0"
+    assert round_text(0.00005, 4) == "0.0001"
+    assert round_text(66.66666666666667, 2) == "66.67"
+    assert round_text(5e-324, 4) == "0.0"
+    assert round_text(9007199254740991.0, 4) == "9007199254740991.0"
+    assert round_text(2251799813685249.5, 4) == "2251799813685249.5"
+    assert round_text(1e300, 2) == "1e+300"
+    assert round_text(std.f64.INFINITY, 2) == "nonfinite_float"
+    assert round_text(std.f64.NAN, 2) == "nonfinite_float"
+}
+
+test "numbers print and parse as in Python" {
+    assert float_text(1e16) == "1e+16"
+    assert float_text(1234.5) == "1234.5"
+    assert float_text(0.0001) == "0.0001"
+    assert float_text(0.00001) == "1e-05"
+    assert float_text(100.0) == "100.0"
+    assert float_text(-0.0) == "-0.0"
+    assert parse_float_text(" 1_0.5 ") == Option.Some(10.5)
+    assert parse_float_text("1__0").is_none()
+    assert parse_float_text("_1").is_none()
+    assert parse_float_text("nan").is_none()
+    assert parse_float_text("Infinity").is_none()
+    assert parse_float_text("٣").is_none()
+    assert parse_float_text("").is_none()
+}
+
+test "geometry text overflow is rejected instead of ignored" {
+    let visual = "\"op\":\"score_layout\",\"visuals\":[{\"geometry\":{\"x\":SIZE,\"y\":0,\"width\":1,\"height\":1}}]"
+    assert reason(visual.replace("SIZE", "\"1e999\""))? == "\"nonfinite_float\""
+    let nines = ""
+    for i in 0..400u64 { nines.push("9") }
+    assert reason(visual.replace("SIZE", nines))? == "\"float_overflow\""
+    assert show(call(visual.replace("SIZE", "\"oops\""))?, ["result", "status"]) == "\"not_evaluable\""
+}
+
+test "an identical payload is a design equivalence" {
+    let same = payload(BAR, "\"a\":{\"x\":[1,2]}")
+    let report = evaluated(same, same)?
+    assert show(report, ["result", "verdict"]) == "\"design_equivalence\""
+    assert show(report, ["result", "score_fidelidad"]) == "100.0"
+    assert show(report, ["result", "p0_breaches"]) == "[]"
+    assert show(report, ["result", "causes"]) == "[\"interaccion: payload sin interacciones ni slicers declarados: no distinguible entre ausencia legítima y pérdida\"]"
+}
+
+test "every breach prevents equivalence" {
+    let marks = "\"a\":{\"x\":[1,2]}"
+    let reference = payload(BAR, marks)
+    let titled = BAR.replace("Sales  Total", "sales total")
+    assert verdict_of(payload(titled, marks), reference)? == "\"design_equivalence\""
+    assert verdict_of(payload(BAR.replace("Sales", "Sale"), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR.replace("\"bar\"", "\"line\""), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR.replace("\"width\":10", "\"width\":4"), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR.replace("\"geometry\"", "\"other\""), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR.replace("\"name\":\"a\"", "\"name\":\"b\""), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR.replace("\"Region\"", "\"City\""), marks), reference)? == "\"partial\""
+    assert verdict_of(payload(BAR, "\"a\":{\"x\":[1]}"), reference)? == "\"partial\""
+    assert verdict_of("{\"other\":1}", reference)? == "\"partial\""
+    assert verdict_of(reference, "null")? == "\"requires_manual_review\""
+    assert verdict_of(reference, "{}")? == "\"requires_manual_review\""
+    assert verdict_of("null", reference)? == "\"blocked\""
+    assert verdict_of("{}", reference)? == "\"blocked\""
+}
+
+test "mark reductions and weak components are explained" {
+    let reference = payload(BAR, "\"a\":{\"x\":[1,2,3]}")
+    let reduced = evaluated(payload(BAR, "\"a\":{\"x\":[1]}"), reference)?
+    assert show(reduced, ["result", "causes"]).contains("marks_ratio_median=0.3333; reducciones de marcas clasificadas como approximation (a=0.3333) requieren")
+    let recolored = evaluated(payload(BAR.replace("\"Region\"", "\"City\""), "\"a\":{\"x\":[1,2,3]}"), reference)?
+    assert show(recolored, ["result", "causes"]).contains("fidelidad 90.0 por debajo del umbral de equivalencia de diseño 95.0; componentes débiles: color_role_match_ratio=0.0;")
+    let several = BAR.replace("\"bar\"", "\"line\"").replace("Sales", "Sale")
+    let broken = evaluated(payload(several, "\"a\":{\"x\":[1]}"), reference)?
+    assert show(broken, ["result", "causes"]).contains("brechas P0 (2) que impiden la equivalencia de diseño: kind_mismatch, title_mismatch;")
+}
+
+test "malformed requests name their reason" {
+    assert run("[]").to_str()?.contains("\"request_not_object\"")
+    assert run("{}").to_str()?.contains("\"missing_field\"")
+    assert run("{\"protocol\":1}").to_str()?.contains("\"protocol_not_string\"")
+    assert run("{\"protocol\":\"x\"}").to_str()?.contains("\"protocol_mismatch\"")
+    assert reason("\"op\":1")? == "\"op_not_string\""
+    assert reason("\"op\":\"other\"")? == "\"unknown_op\""
+    assert reason("\"op\":\"score_layout\",\"visuals\":[],\"more\":1")? == "\"unexpected_field\""
+    assert reason("\"op\":\"score_layout\",\"visuals\":null")? == "\"visuals_not_array\""
+    assert reason("\"op\":\"score_layout\",\"other\":[]")? == "\"missing_field\""
+    assert reason("\"op\":\"score_layout\",\"visuals\":[1]")? == "\"invalid_visual\""
+    assert reason("\"op\":\"score_density\",\"visuals\":[],\"results_visuals\":[]")? == "\"results_visuals_not_object\""
+    assert reason("\"op\":\"score_density\",\"visuals\":[{\"name\":1}],\"results_visuals\":{}")? == "\"invalid_visual_name\""
+    assert reason("\"op\":\"score_titles\",\"visuals\":[{\"title\":[1]}]")? == "\"non_scalar_text\""
+    assert reason("\"op\":\"score_interaction\",\"visuals\":[],\"interactions\":{}")? == "\"interactions_not_array\""
+    assert reason("\"op\":\"score_interaction\",\"visuals\":[],\"interactions\":[1]")? == "\"invalid_interaction\""
+    assert reason("\"op\":\"score_fidelity\",\"reference_payload\":[],\"actual_payload\":null")? == "\"reference_payload_not_object\""
+    assert reason("\"op\":\"score_fidelity\",\"reference_payload\":null,\"actual_payload\":1")? == "\"actual_payload_not_object\""
+    assert reason("\"op\":\"score_fidelity\",\"reference_payload\":{\"plan\":1},\"actual_payload\":null")? == "\"invalid_plan\""
+    assert reason("\"op\":\"score_fidelity\",\"reference_payload\":{\"plan\":{\"visuals\":{}}},\"actual_payload\":null")? == "\"invalid_visuals\""
+}
+
+test "a malformed payload is rejected before scoring" {
+    let start = "\"op\":\"evaluate_case\",\"case_id\":\"c\",\"reference_payload\":null,\"payload\":"
+    assert reason("$start 1")? == "\"payload_not_object\""
+    assert reason("$start{\"plan\":1}")? == "\"invalid_plan\""
+    assert reason("$start{\"plan\":{\"visuals\":1}}")? == "\"invalid_visuals\""
+    assert reason("$start{\"plan\":{\"interactions\":1}}")? == "\"invalid_interactions\""
+    assert reason("$start{\"results\":1}")? == "\"invalid_results\""
+    assert reason("$start{\"results\":{\"visuals\":1}}")? == "\"invalid_results_visuals\""
+}
+
+test "scores count duplicates and unresolved names" {
+    let density = call("\"op\":\"score_density\",\"visuals\":[{\"name\":\"a\"},{\"name\":\"a\"},{\"name\":\"b\"},{\"kind\":\"slicer\"}],\"results_visuals\":{\"b\":{\"x\":[1],\"y\":[1,2]}}")?
+    assert show(density, ["result", "score"]) == "66.67"
+    assert show(density, ["result", "observations", "marks_por_visual"]) == "{\"a\":0,\"b\":2}"
+    let interaction = call("\"op\":\"score_interaction\",\"visuals\":[{\"name\":\"a\"}],\"interactions\":[{\"source\":\"a\",\"target\":\"a\"},{\"source\":\"a\",\"target\":\"z\"}]")?
+    assert show(interaction, ["result", "score"]) == "50.0"
+    assert show(interaction, ["result", "observations", "unresolved_names"]) == "[\"index_1\"]"
+    let layout = call("\"op\":\"score_layout\",\"visuals\":[$BAR,$BAR,{}]")?
+    assert show(layout, ["result", "score"]) == "33.33"
+    assert show(layout, ["result", "observations", "overlap_index"]) == "0.5"
+}
+
+test "work and time are bounded" {
+    let spent = Work { remaining: 0, deadline: std.u64.MAX, ticks: 0 }
+    assert (try tick(mut spent)) is .Err(dv.visual_similarity.Rejected { reason }) && reason == "work_budget"
+    let late = Work { remaining: 9, deadline: 0, ticks: 255 }
+    assert (try tick(mut late)) is .Err(dv.visual_similarity.Rejected { reason }) && reason == "deadline"
+}

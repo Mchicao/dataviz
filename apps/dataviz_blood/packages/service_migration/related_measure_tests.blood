@@ -1,0 +1,87 @@
+namespace dv.service_migration
+
+priv const RELATED_WORKBOOK: str = r#"<workbook><datasources><datasource name='ds'><connection class='federated'><cols><map key='[Región]' value='[Ventas].[Región]'/><map key='[Monto]' value='[Ventas].[Monto]'/><map key='[Región (Metas)]' value='[Metas].[Región]'/><map key='[Meta]' value='[Metas].[Meta]'/><map key='[Región (Año)]' value='[Año].[Región]'/><map key='[Cuota]' value='[Año].[Cuota]'/></cols></connection><object-graph><objects><object id='V_1'><properties context=''><relation name='Ventas' type='table'/></properties></object><object id='M_2'><properties context=''><relation name='Metas' type='table'/></properties></object><object id='A_3'><properties context=''><relation name='Año' type='table'/></properties></object></objects><relationships><relationship><expression op='='><expression op='[Región]'/><expression op='[Región (Metas)]'/></expression><first-end-point object-id='V_1'/><second-end-point object-id='M_2'/></relationship><relationship><expression op='='><expression op='[Región (Año)]'/><expression op='[Región]'/></expression><first-end-point object-id='A_3'/><second-end-point object-id='V_1'/></relationship></relationships></object-graph></datasource></datasources></workbook>"#
+priv const RELATED_MODEL: str = r#"{"metrics":[{"name":"Monto","entity":"ds","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Monto"}]}},{"name":"Meta","entity":"ds","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Meta"}]}},{"name":"Promedio","entity":"ds","expression":{"kind":"agg","name":"avg","children":[{"kind":"field_ref","name":"Meta"}]}},{"name":"Mediana","entity":"ds","expression":{"kind":"agg","name":"median","children":[{"kind":"field_ref","name":"Meta"}]}},{"name":"Cuenta","entity":"ds","expression":{"kind":"agg","name":"count","children":[{"kind":"field_ref","name":"Meta"}]}},{"name":"Máximo","entity":"ds","expression":{"kind":"agg","name":"max","children":[{"kind":"measure_ref","name":"Meta"}]}},{"name":"Distintas","entity":"ds","expression":{"kind":"agg","name":"count_distinct","children":[{"kind":"field_ref","name":"Meta"}]}},{"name":"Cumple","entity":"ds","expression":{"kind":"binary","op":"ge","children":[{"kind":"agg","name":"sum","children":[{"kind":"measure_ref","name":"Monto"}]},{"kind":"agg","name":"sum","children":[{"kind":"measure_ref","name":"Meta"}]}]}},{"name":"Doble","entity":"ds","expression":{"kind":"agg","name":"sum","children":[{"kind":"binary","op":"mul","children":[{"kind":"measure_ref","name":"Meta"},{"kind":"literal","value":2}]}]}},{"name":"Mezcla","entity":"ds","expression":{"kind":"agg","name":"sum","children":[{"kind":"binary","op":"mul","children":[{"kind":"field_ref","name":"Meta"},{"kind":"field_ref","name":"Monto"}]}]}},{"name":"Cuota","entity":"ds","expression":{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Cuota"}]}},{"name":"Usa Cuota","entity":"ds","expression":{"kind":"binary","op":"div","children":[{"kind":"measure_ref","name":"Monto"},{"kind":"measure_ref","name":"Cuota"}]}},{"name":"Fijo","entity":"ds","expression":{"kind":"lod","name":"fixed","children":[{"kind":"agg","name":"sum","children":[{"kind":"field_ref","name":"Meta"}]},{"kind":"field_ref","name":"Región"}]}}],"entities":[{"name":"ds","fields":[{"name":"Región","expression":null},{"name":"Monto","expression":null},{"name":"Meta","expression":null},{"name":"Alta","expression":{"kind":"binary","op":"gt","children":[{"kind":"measure_ref","name":"Meta"},{"kind":"literal","value":5}]}}]}]}"#
+priv const RELATED_PLAN: str = r#"{"visuals":[{"name":"metas","title":"metas","query":{"from_datasource":"ds","group_by":[{"kind":"field_ref","name":"Región"}],"filters":[],"select":[{"alias":"Región","expression":{"kind":"field_ref","name":"Región"}},{"alias":"Meta","expression":{"kind":"measure_ref","name":"Meta"}},{"alias":"propia","expression":{"kind":"agg","name":"avg","children":[{"kind":"field_ref","name":"Meta"}]}}]}},{"name":"cuotas","title":"cuotas","query":{"from_datasource":"ds","group_by":[{"kind":"field_ref","name":"Región"}],"filters":[],"select":[{"alias":"Región","expression":{"kind":"field_ref","name":"Región"}},{"alias":"Usa Cuota","expression":{"kind":"measure_ref","name":"Usa Cuota"}}]}},{"name":"solas","title":"solas","query":{"from_datasource":"ds","group_by":[{"kind":"field_ref","name":"Región (Metas)"}],"filters":[],"select":[{"alias":"Región (Metas)","expression":{"kind":"field_ref","name":"Región (Metas)"}},{"alias":"Meta","expression":{"kind":"measure_ref","name":"Meta"}}]}}]}"#
+priv const RELATED_PAGES: str = r#"{"pages":[{"visuals":[{"visual_id":"metas","bindings":[{"field_name":"Meta"}],"properties":{}},{"visual_id":"cuotas","bindings":[{"field_name":"Meta"}],"properties":{}},{"visual_id":"solas","bindings":[{"field_name":"Meta"}],"properties":{}}]}]}"#
+
+priv fn expression_shape(expression: std.json.Value) -> str {
+    let kind = text_of(expression, "kind")
+    if kind == "literal" { return canonical(member(expression, "value")) }
+    let name = if kind == "binary" { text_of(expression, "op") } else { text_of(expression, "name") }
+    let children = [expression_shape(child) for child in items_of(expression, "children")]
+    if children.is_empty() { name } else { "$name(${std.text.join(children, ",")})" }
+}
+
+priv fn related_datasets(omitted: [str]) -> std.BTreeMap<str, MaterializedDataset> {
+    let out = std.BTreeMap.new<str, MaterializedDataset>()
+    for (name, dataset) in materialized(["ds"]).entries_cloned() {
+        let changed = dataset.clone()
+        for column in ["Región","Monto","Región (Metas)","Meta","Región (Año)","Cuota"] { changed.schema.push(DatasetColumn { name: column.clone(), data_type: "string", nullable: true }) }
+        for entry in omitted { changed.omitted_columns.push(entry.clone()) }
+        out.insert(name.clone(), move changed)
+    }
+    out
+}
+
+priv fn related_document(attributes: str) -> SourceAst { tableau_document([tableau_source("ds", attributes)]) }
+
+test "values of a related table are added once or refused" {
+    let datasets = related_datasets(["[A_3].[repeated rows]", "[Metas].[unmatched rows]"])
+    let tables = related_tables_of(RELATED_WORKBOOK, related_document("{}"), datasets)
+    let counted = count_related_once(parse_json(RELATED_MODEL)?, parse_json(RELATED_PLAN)?, parse_json(RELATED_PAGES)?, tables, datasets, no_titles())
+    let shapes = ["${text_of(metric, "name")}=${expression_shape(member(metric, "expression"))}" for metric in items_of(counted.semantic_model, "metrics")]
+    assert shapes == ["Monto=sum(Monto)","Meta=sum(fixed(min(Meta),Región (Metas)))","Promedio=avg(fixed(min(Meta),Región (Metas)))","Mediana=median(fixed(min(Meta),Región (Metas)))","Cuenta=count(fixed(min(Meta),Región (Metas)))","Máximo=max(Meta)","Distintas=count_distinct(Meta)","Cumple=ge(sum(Monto),sum(fixed(min(Meta),Región (Metas))))","Doble=sum(fixed(min(mul(Meta,2),ne(Región (Metas),null)),Región (Metas)))"]
+    let fields = items_of(first_of(member(counted.semantic_model, "entities")), "fields")
+    assert expression_shape(member(fields[3], "expression")) == "gt(Meta,5)"
+    assert text_of(fields[4], "name") == "Región (Metas)" && is_true(fields[4], "hidden")
+    let visuals = items_of(counted.render_plan, "visuals")
+    let selected = items_of(member(visuals[0], "query"), "select")
+    assert expression_shape(member(selected[2], "expression")) == "avg(fixed(min(Meta),Región (Metas)))"
+    assert member(visuals[1], "query").is_null() && member(visuals[2], "query").is_null()
+    let shown = items_of(first_of(member(counted.presentation, "pages")), "visuals")
+    assert items_of(shown[0], "bindings").len() == 1 && items_of(shown[1], "bindings").is_empty()
+    assert text_of(member(shown[1], "properties"), "query_unavailable_reason") == REFUSED_SHEET
+    assert [text_of(warning, "message") for warning in counted.warnings] == ["Not migrated from Tableau: a calculation adds up values that combine fields of two related tables (Mezcla).","Not migrated from Tableau: a related table has repeated rows that cannot be told apart (Cuota, Usa Cuota, cuotas).","Not migrated from Tableau: a sheet shows only a related table that has rows without a match (solas).","Not migrated from Tableau: a total inside another calculation adds up values of a related table (Fijo).","Not migrated from Tableau: rows of related tables without a match in the main table (Metas)."]
+}
+
+test "a sheet of one related table shows only its rows" {
+    let datasets = related_datasets([])
+    let counted = count_related_once(parse_json(RELATED_MODEL)?, parse_json(RELATED_PLAN)?, parse_json(RELATED_PAGES)?, related_tables_of(RELATED_WORKBOOK, related_document("{}"), datasets), datasets, no_titles())
+    let visuals = items_of(counted.render_plan, "visuals")
+    assert items_of(member(visuals[0], "query"), "filters").is_empty()
+    let filters = items_of(member(visuals[2], "query"), "filters")
+    assert filters.len() == 1 && expression_shape(member(filters[0], "expression")) == "Región (Metas)"
+    assert text_of(filters[0], "op") == "ne" && canonical(member(filters[0], "values")) == "[null]"
+}
+
+test "tables that are not related change nothing" {
+    assert related_tables_of(RELATED_WORKBOOK.replace("object-graph", "other-graph"), related_document("{}"), related_datasets([])).is_empty()
+    assert related_tables_of(RELATED_WORKBOOK, related_document("{}"), materialized([])).is_empty()
+}
+
+test "extracts record the table of each column" {
+    let recorded = r#"<workbook><datasources><datasource name='ds'><connection class='federated'/><extract enabled='true'><connection class='hyper'><metadata-records><metadata-record class='column'><remote-name>Región</remote-name><local-name>[Región]</local-name><parent-name>[M_1]</parent-name></metadata-record><metadata-record class='column'><remote-name>Región</remote-name><local-name>[Región (Metas)]</local-name><parent-name>[S_2]</parent-name></metadata-record><metadata-record class='column'><remote-name>Meta</remote-name><local-name>[Meta]</local-name><parent-name>[S_2]</parent-name></metadata-record></metadata-records></connection></extract><object-graph><objects><object id='M_1'><properties context=''><relation name='Main' type='table'/></properties></object><object id='S_2'><properties context=''><relation name='Mapper' type='table'/></properties></object></objects><relationships><relationship><expression op='='><expression op='[Región]'/><expression op='[Región (Metas)]'/></expression><first-end-point object-id='M_1'/><second-end-point object-id='S_2'/></relationship></relationships></object-graph></datasource></datasources></workbook>"#
+    let .Some(tables) = related_tables_of(recorded, related_document("{}"), related_datasets([])).get_cloned("ds") else {
+        assert false
+        return
+    }
+    assert tables.len() == 1 && tables[0].name == "Mapper" && tables[0].key == .Some("Región (Metas)")
+    assert tables[0].fields.to_vec_cloned() == ["Meta", "Región (Metas)"]
+}
+
+test "the base relation of the workbook is not a related table" {
+    let pair = RELATED_WORKBOOK.replace("object-id='A_3'", "object-id='M_2'")
+    let cases = [
+        (r#"{"federation":{"kind":"unsupported"}}"#, "Metas"),
+        (r#"{"federation":{"kind":"table","name":"m"}}"#, "Ventas"),
+        (r#"{"federation":{"kind":"files","root":{"kind":"table","name":"Metas"}}}"#, "Ventas"),
+    ]
+    for (attributes, expected) in cases {
+        let .Some(tables) = related_tables_of(pair, related_document(attributes), related_datasets([])).get_cloned("ds") else {
+            assert false
+            return
+        }
+        assert tables.len() == 2 && tables[0].name == expected && tables[1].name == "Año"
+    }
+}

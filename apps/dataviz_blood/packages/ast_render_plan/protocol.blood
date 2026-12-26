@@ -1,0 +1,99 @@
+namespace dv.ast_render_plan
+
+pub const PROTOCOL: str = "dataviz.ast_render_plan.v4"
+pub const MAX_BYTES: u64 = 67108864
+pub const MAX_NODES: u64 = 4000000
+pub const MAX_DEPTH: u64 = 120
+pub const MAX_STRING: u64 = 262144
+priv const ERROR: str = "{\"protocol\":\"dataviz.ast_render_plan.v4\",\"status\":\"error\"}"
+
+pub struct Fail {
+    pub reason: str
+}
+
+priv fn refused(reason: str) -> Fail { Fail { reason: reason.clone() } }
+
+pub fn preflight(input: [u8]) fails { Fail } {
+    if input.len() == 0 || input.len() > MAX_BYTES { fail refused("byte bound") }
+    let quoted = false
+    let escaped = false
+    let depth: u64 = 0
+    let nodes: u64 = 1
+    for i in 0..input.len() {
+        let byte = input[i]
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+            continue
+        }
+        if byte == '"' {
+            quoted = true
+        } else if byte == '{' || byte == '[' {
+            depth += 1
+            nodes += 1
+        } else if byte == '}' || byte == ']' {
+            if depth == 0 { fail refused("invalid nesting") }
+            depth -= 1
+        } else if byte == ',' || byte == ':' {
+            nodes += 1
+        }
+        if depth > MAX_DEPTH || nodes > MAX_NODES { fail refused("structural bound") }
+    }
+    if quoted || depth != 0 { fail refused("invalid JSON") }
+}
+
+priv fn is_whole_number(text: str) -> bool {
+    if dv.pycompat.is_float_text(text) { return false }
+    if text.starts_with("-") {
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        return parsed.is_some()
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed.is_some()
+}
+
+priv fn has_whole_numbers(value: std.json.Value) -> bool {
+    match value {
+        .Number(number) => is_whole_number(number.text),
+        .List(items) => {
+            for i in 0..items.len() {
+                if !has_whole_numbers(items.get(i)) { return false }
+            }
+            true
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if !has_whole_numbers(values.get(i)) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+pub fn parse(input: [u8]) -> std.json.Value fails { Fail } {
+    preflight(input)?
+    let limits = dv.json.Limits { max_depth: MAX_DEPTH, max_nodes: MAX_NODES, max_string: MAX_STRING, max_number_len: MAX_BYTES }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Integer, non_finite: "json_bad_number", numbers: .Text }
+    let value = dv.json.parse_with(input, limits, policy) catch { dv.json.ParseError { reason } => fail refused(reason) }
+    if !has_whole_numbers(value) { fail refused("integer number required") }
+    value
+}
+
+pub fn execute(input: [u8]) -> str fails { Fail } {
+    let text = compile(parse(input)?)?.encode()
+    if text.len() > MAX_BYTES { fail refused("output byte bound") }
+    text
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let text = execute(input) catch { Fail { .. } => ERROR }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str(text)
+    out
+}

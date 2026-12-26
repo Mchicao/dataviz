@@ -1,0 +1,354 @@
+namespace dv.service_migration
+
+priv const IDENTITY_FUNCTIONS: [str; 8] = ["ISCURRENTUSER", "ISUSERNAME", "ISFULLNAME", "ISMEMBEROF", "USERNAME", "FULLNAME", "USERDOMAIN", "USERATTRIBUTE"]
+
+priv struct ColumnInstance {
+    column: str
+    derivation: str
+}
+
+priv struct PolicySource {
+    name: str
+    title: str
+    formulas: std.BTreeMap<str, str>
+    captions: std.BTreeMap<str, str>
+    instances: std.BTreeMap<str, ColumnInstance>
+    groups: std.BTreeMap<str, u64>
+    types: std.BTreeMap<str, str>
+}
+
+priv fn is_name_scalar(c: u32) -> bool { c == 95 || is_word_scalar(c) }
+
+priv fn is_called(upper: str, at: u64, end: u64) -> bool {
+    if at > 0 {
+        let start = at - 1
+        while start > 0 && upper.byte(start) >= 128 && upper.byte(start) < 192 { start -= 1 }
+        for c in upper[start..at].chars() {
+            if is_name_scalar(c) { return false }
+        }
+    }
+    trimmed(upper[end..].clone()).starts_with("(")
+}
+
+priv fn calls_identity(source: str) -> bool {
+    if source.len() < 8 { return false }
+    let upper = std.text.upper(source)
+    for name in IDENTITY_FUNCTIONS {
+        let next = std.text.find_sub_in(upper, 0, upper.len(), name)
+        while next is .Some(at) {
+            let end = at + name.len()
+            if is_called(upper, at, end) { return true }
+            next = std.text.find_sub_in(upper, end, upper.len(), name)
+        }
+    }
+    false
+}
+
+priv fn PolicySource.collect(mut source: PolicySource, doc: dv.tableau_parser.xml.Document, container: u64) {
+    for column in xml_children(doc, container, "column") {
+        let name = bare(xml_attr(doc, column, "name"))
+        for calculation in xml_children(doc, column, "calculation") {
+            let formula = xml_attr(doc, calculation, "formula")
+            if formula.is_empty() { continue }
+            if !source.formulas.contains(name) { source.formulas.insert(name.clone(), formula) }
+            break
+        }
+        let caption = xml_attr(doc, column, "caption")
+        if !caption.is_empty() && !source.captions.contains(caption) { source.captions.insert(caption, name.clone()) }
+        if !source.types.contains(name) { source.types.insert(name.clone(), xml_attr(doc, column, "datatype")) }
+    }
+    for instance in xml_children(doc, container, "column-instance") {
+        let name = bare(xml_attr(doc, instance, "name"))
+        if source.instances.contains(name) { continue }
+        source.instances.insert(name, ColumnInstance { column: bare(xml_attr(doc, instance, "column")), derivation: xml_attr(doc, instance, "derivation") })
+    }
+    for group in xml_children(doc, container, "group") {
+        let name = bare(xml_attr(doc, group, "name"))
+        if !source.groups.contains(name) { source.groups.insert(name, group) }
+    }
+}
+
+priv fn policy_knows(source: PolicySource, name: str) -> bool { source.types.contains(name) || source.groups.contains(name) }
+
+priv fn before_last_colon(text: str) -> Option<str> {
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == ':' { return .Some(text[0..at].clone()) }
+    }
+    .None
+}
+
+priv fn policy_base(source: PolicySource, reference: str) -> (str, str) {
+    if source.instances.get_cloned(reference) is .Some(instance) { return (instance.column.clone(), instance.derivation.clone()) }
+    let first = std.text.find_byte_in(reference, 0, reference.len(), ':')
+    if first < reference.len() && !source.types.contains(reference) {
+        if before_last_colon(reference[first + 1..].clone()) is .Some(name) {
+            let derivation = reference[0..first].clone()
+            if before_last_colon(name) is .Some(column) && !policy_knows(source, name) && policy_knows(source, column) { return (column.clone(), derivation) }
+            return (name.clone(), derivation)
+        }
+    }
+    (reference.clone(), "None")
+}
+
+priv fn PolicySource.secures(source: PolicySource, doc: dv.tableau_parser.xml.Document, group: u64) -> bool {
+    if std.text.eq_ignore_ascii_case(xml_attr(doc, group, "ui-builder"), "identity-set") { return true }
+    for node in group..doc.subtree_end(group) {
+        if doc.is_element(node) && calls_identity(xml_attr(doc, node, "expression")) { return true }
+    }
+    false
+}
+
+priv fn PolicySource.sensitive(source: PolicySource, doc: dv.tableau_parser.xml.Document, wanted: str) -> bool {
+    let pending: Vec<str> = [wanted.clone()]
+    let seen = std.BTreeSet.new<str>()
+    while pending.try_pop() is .Some(reference) {
+        let (base, _) = policy_base(source, reference)
+        let name = source.captions.get_cloned(base) ?? base
+        if !seen.insert(name.clone()) { continue }
+        if source.groups.get_cloned(name) is .Some(group) && source.secures(doc, group) { return true }
+        if source.formulas.get_cloned(name) is .Some(formula) {
+            if calls_identity(formula) { return true }
+            for next in brackets(formula) { pending.push(next.clone()) }
+        }
+    }
+    false
+}
+
+priv fn policy_literal(raw: str) -> Predicate fails { Unsupported } {
+    if is_quoted(raw, "\"") { return .Text(std.text.replace(raw[1..raw.len() - 1].clone(), "\"\"", "\"")) }
+    let lower = ascii_lower(raw)
+    if lower == "true" { return .Bool(true) }
+    if lower == "false" { return .Bool(false) }
+    let parsed: Option<f64> = try std.num.parse_f64(raw)
+    if parsed is .Some(number) && std.f64.is_finite(number) { return .Number(raw.clone()) }
+    fail unsupported("the value $raw is not supported")
+}
+
+priv fn filter_level(scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, level: str) -> Predicate fails { Unsupported } {
+    let parts = brackets(level)
+    if parts.len() == 1 { return resolve_column(scope, mut hidden, .None, parts[0], 0)? }
+    if parts.len() == 2 { return resolve_column(scope, mut hidden, .Some(parts[0].clone()), parts[1], 0)? }
+    fail unsupported("the filtered field is not clear")
+}
+
+priv fn nested_members(doc: dv.tableau_parser.xml.Document, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, node: u64, level: str) -> Vec<Predicate> fails { Unsupported } {
+    let out: Vec<Predicate> = []
+    for child in xml_children(doc, node, "groupfilter") { out.push(filter_members(doc, scope, mut hidden, child, level)?) }
+    out
+}
+
+priv fn range_bound(op: str, level: Predicate, raw: str) -> Predicate fails { Unsupported } {
+    if raw.is_empty() { return .Bool(true) }
+    compare(op, level, policy_literal(raw)?, .Tableau)?
+}
+
+priv fn filter_members(doc: dv.tableau_parser.xml.Document, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, node: u64, inherited: str) -> Predicate fails { Unsupported } {
+    let own = xml_attr(doc, node, "level")
+    let level = if own.is_empty() { inherited.clone() } else { own }
+    let function = xml_attr(doc, node, "function")
+    match function {
+        "union" => any_of(nested_members(doc, scope, mut hidden, node, level)?),
+        "intersection" | "crossjoin" => all_of(nested_members(doc, scope, mut hidden, node, level)?),
+        "except" => {
+            let parts = nested_members(doc, scope, mut hidden, node, level)?
+            if parts.is_empty() { fail unsupported("the exclusion list is empty") }
+            let excluded: Vec<Predicate> = []
+            for i in 1..parts.len() { excluded.push(parts[i].clone()) }
+            all_of([parts[0].clone(), negate(any_of(excluded))])
+        }
+        "level-members" => .Bool(true),
+        "empty-level" => .Bool(false),
+        "filter" => {
+            let parsed = parse_policy(xml_attr(doc, node, "expression"), .Tableau, scope, mut hidden, 0)?
+            let condition = compare("eq", parsed, .Bool(true), .Tableau)?
+            let parts = nested_members(doc, scope, mut hidden, node, level)?
+            parts.push(condition)
+            all_of(parts)
+        }
+        "member" => {
+            let raw = xml_attr(doc, node, "member")
+            if raw == "%all%" { return .Bool(true) }
+            let field = filter_level(scope, mut hidden, level)?
+            compare("eq", field, policy_literal(raw)?, .Tableau)?
+        }
+        "range" => {
+            let field = filter_level(scope, mut hidden, level)?
+            let low = range_bound("ge", field, xml_attr(doc, node, "from"))?
+            let high = range_bound("le", field, xml_attr(doc, node, "to"))?
+            all_of([low, high])
+        }
+        _ => fail unsupported("the \"$function\" selection is not supported"),
+    }
+}
+
+priv fn filter_selection(doc: dv.tableau_parser.xml.Document, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, node: u64) -> Predicate fails { Unsupported } {
+    all_of(nested_members(doc, scope, mut hidden, node, "")?)
+}
+
+priv fn policy_sources(doc: dv.tableau_parser.xml.Document) -> Vec<PolicySource> {
+    let sources: Vec<PolicySource> = []
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        if name.is_empty() || name == "Parameters" { continue }
+        let caption = xml_attr(doc, datasource, "caption")
+        let source = PolicySource {
+            name: name.clone(),
+            title: if caption.is_empty() { name.clone() } else { caption },
+            formulas: std.BTreeMap.new<str, str>(),
+            captions: std.BTreeMap.new<str, str>(),
+            instances: std.BTreeMap.new<str, ColumnInstance>(),
+            groups: std.BTreeMap.new<str, u64>(),
+            types: std.BTreeMap.new<str, str>(),
+        }
+        source.collect(doc, datasource)
+        for record in datasource..doc.subtree_end(datasource) {
+            if !doc.has_local_name(record, "metadata-record") || xml_attr(doc, record, "class") != "column" { continue }
+            let local = bare(xml_child_text(doc, record, "local-name"))
+            if !local.is_empty() && !source.types.contains(local) { source.types.insert(local, xml_child_text(doc, record, "local-type")) }
+        }
+        sources.push(source)
+    }
+    for node in doc.root_element()..doc.len() {
+        if !doc.has_local_name(node, "datasource-dependencies") { continue }
+        let owner = xml_attr(doc, node, "datasource")
+        for i in 0..sources.len() {
+            if sources[i].name != owner { continue }
+            sources[i].collect(doc, node)
+            break
+        }
+    }
+    sources
+}
+
+priv fn enclosing_datasource(doc: dv.tableau_parser.xml.Document, node: u64) -> Option<str> {
+    let current: Option<u64> = .Some(node)
+    while current is .Some(at) {
+        let parent = doc.parent(at)
+        if parent is .Some(above) {
+            if doc.has_local_name(at, "datasource") && doc.has_local_name(above, "datasources") { return .Some(datasource_name(doc, at)) }
+        }
+        current = parent
+    }
+    .None
+}
+
+priv fn filter_is_sensitive(doc: dv.tableau_parser.xml.Document, source: PolicySource, filter: u64, reference: str) -> bool {
+    if source.sensitive(doc, reference) { return true }
+    for node in filter..doc.subtree_end(filter) {
+        if !doc.is_element(node) { continue }
+        for i in 0..doc.attribute_count(node) {
+            let value = doc.attribute_value(node, i).to_owned()
+            if calls_identity(value) { return true }
+            for name in brackets(value) {
+                if source.sensitive(doc, name) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn keeps_outsiders(doc: dv.tableau_parser.xml.Document, filter: u64) -> bool {
+    for node in filter..doc.subtree_end(filter) {
+        if doc.is_element(node) && std.text.eq_ignore_ascii_case(xml_attr(doc, node, "member"), "false") { return true }
+    }
+    false
+}
+
+priv fn read_policy_filter(doc: dv.tableau_parser.xml.Document, scope: PolicyScope, mut hidden: std.BTreeMap<str, str>, filter: u64, group: Option<u64>) -> Predicate fails { Unsupported } {
+    if group is .Some(set) {
+        if keeps_outsiders(doc, filter) { fail unsupported("the filter keeps the users outside the set") }
+        if xml_children(doc, set, "groupfilter").is_empty() { fail unsupported("the user filter has no members") }
+        return filter_selection(doc, scope, mut hidden, set)?
+    }
+    let class = xml_attr(doc, filter, "class")
+    if !class.is_empty() && class != "categorical" { fail unsupported("only selection filters are supported") }
+    filter_selection(doc, scope, mut hidden, filter)?
+}
+
+priv fn caption_for(source: PolicySource, base: str) -> str {
+    for caption in source.captions.keys_cloned() {
+        if source.captions.get_cloned(caption) == .Some(base.clone()) { return caption.clone() }
+    }
+    base.clone()
+}
+
+priv fn hidden_field(name: str, data_type: str) -> std.json.Value {
+    let out = Members.new()
+    out.push("name", json_text(name))
+    out.push("data_type", json_text(data_type))
+    out.push("description", json_text(""))
+    out.push("expression", .Null)
+    out.push("hidden", json_flag(true))
+    out.push("is_key", json_flag(false))
+    out.push("nullable", json_flag(true))
+    out.push("source_column", json_text(name))
+    out.finish()
+}
+
+priv fn already_planned(policies: Vec<Policy>, entity: str, predicate: Option<Predicate>, refused: str) -> bool {
+    for policy in policies {
+        if policy.entity == entity && policy.predicate == predicate && policy.refused == refused { return true }
+    }
+    false
+}
+
+pub fn tableau_security_plan(xml: str, semantic_model: std.json.Value) -> SecurityPlan fails { dv.service_core.ServiceError } {
+    let doc = parse_workbook(xml)?
+    let sources = policy_sources(doc)
+    let entities = items_of(semantic_model, "entities")
+    let scopes: Vec<PolicyScope> = []
+    let hidden: Vec<std.BTreeMap<str, str>> = []
+    for source in sources {
+        scopes.push(entity_scope(entities, source.name, .Some(source.clone())))
+        hidden.push(std.BTreeMap.new<str, str>())
+    }
+    let plan = SecurityPlan.new()
+    let applied = std.BTreeSet.new<str>()
+    let seen: Vec<Policy> = []
+    for filter in doc.root_element()..doc.len() {
+        if !doc.has_local_name(filter, "filter") { continue }
+        let column = xml_attr(doc, filter, "column")
+        let parts = brackets(if column.is_empty() { xml_attr(doc, filter, "name") } else { column.clone() })
+        let owner = if parts.len() == 2 { parts[0].clone() } else if parts.len() == 1 { enclosing_datasource(doc, filter) ?? continue } else { continue }
+        let reference = parts[parts.len() - 1].clone()
+        let found: Option<u64> = .None
+        for i in 0..sources.len() {
+            if found.is_none() && sources[i].name == owner { found = .Some(i) }
+        }
+        let .Some(at) = found else { continue }
+        if !filter_is_sensitive(doc, sources[at], filter, reference) { continue }
+        let _ = plan.secured_filters.insert(secured_key(owner, column))
+        let (raw_base, _) = policy_base(sources[at], reference)
+        let base = sources[at].captions.get_cloned(raw_base) ?? raw_base
+        let group = sources[at].groups.get_cloned(base)
+        if group.is_some() { let _ = applied.insert(secured_key(owner, base)) }
+        let name = if group.is_some() { base.clone() } else { caption_for(sources[at], base) }
+        let collected = hidden[at].clone()
+        let policy = Policy { name: "$name (${sources[at].title})", entity: owner.clone(), source: sources[at].formulas.get_cloned(base) ?? "", predicate: .None, refused: "" }
+        match (try read_policy_filter(doc, scopes[at], mut collected, filter, group)) {
+            .Ok(predicate) => { policy.predicate = .Some(predicate.clone()) }
+            .Err(refused) => { policy.refused = refused.reason.clone() }
+        }
+        hidden[at] = collected
+        if policy.predicate is .Some(predicate) && is_literal_bool(predicate, true) { continue }
+        if already_planned(seen, owner, policy.predicate, policy.refused) { continue }
+        seen.push(policy.clone())
+        let translated = policy.predicate.clone()
+        if translated is .Some(predicate) { policy.predicate = .Some(once_excluded_roles_have_members(predicate)) }
+        plan.policies.push(policy)
+    }
+    for source in sources {
+        for name in source.groups.keys_cloned() {
+            let .Some(group) = source.groups.get_cloned(name) else { continue }
+            if source.secures(doc, group) && !applied.contains(secured_key(source.name, name)) { plan.ignored.push(name.clone()) }
+        }
+    }
+    for i in 0..sources.len() {
+        let fields: Vec<std.json.Value> = []
+        for name in hidden[i].keys_cloned() { fields.push(hidden_field(name, hidden[i].get_cloned(name) ?? "")) }
+        if !fields.is_empty() { plan.hidden_fields.insert(sources[i].name.clone(), fields) }
+    }
+    plan
+}

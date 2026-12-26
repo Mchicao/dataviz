@@ -1,165 +1,116 @@
 import React from 'react';
 import type { VisualProps } from './types';
-import { formatScalar, getRole } from './data';
-import { truncateLabel } from './axisDensity';
+import { formatScalar, roleFormat } from './data';
 import {
-  ACCENT_COLOR,
-  AXIS_TEXT,
-  ChartFrame,
-  EmptyVisual,
-  formatAxis,
-  formatDetail,
-  niceMax,
-  roleColumn,
-  useVisualMeta,
+  ACCENT_COLOR, AXIS_TEXT, ChartFrame, EmptyVisual, chartSummary, formatAxis, formatDetail, maxOf, minOf, roleColumn, tr, useVisualMeta,
 } from './chartPrimitives';
+import {
+  MUTED_OPACITY, PlotAxes, RowTicks, familyRole, familyRoles, isField, isMeasure, isNumber, labelGutter, markSelection, measureRole, rangeScale, textOf,
+} from './markPrimitives';
 
 interface BulletRow {
   label: string;
-  target: number;
+  row: number;
+  target: number | null;
   value: number;
 }
 
 const BANDS = [
-  { fill: '#e9eef4', share: 0.6 },
-  { fill: '#d7e0ea', share: 0.8 },
-  { fill: '#c2cfdd', share: 1 },
+  { fill: '#e4eaf1', share: 1 },
+  { fill: '#cfd9e4', share: 0.8 },
+  { fill: '#b7c5d4', share: 0.6 },
 ];
 
-export const BulletVisual: React.FC<VisualProps> = ({ visual }) => {
+export const BulletVisual: React.FC<VisualProps> = (props) => {
+  const { visual } = props;
   const frame = useVisualMeta(visual);
-  const { sid, title, typeScale } = frame;
+  const { sid, title, typeScale, width, height } = frame;
 
-  const categoryRole = getRole(visual, ['category', 'x_axis']);
-  const valueRole = getRole(visual, ['value', 'y_axis', 'y']);
-  const targetRole = getRole(visual, ['comparison_metric', 'target_metric', 'target']);
+  const categoryRole = familyRole(visual, ['category', 'row', 'y_axis', 'x_axis', 'series'], isField);
+  const targetName = familyRole(visual, ['comparison_metric', 'target_metric', 'target']);
+  const measures = familyRoles(visual, ['value', 'y_axis', 'x_axis'], (role) => isMeasure(role) && role.ref !== targetName?.ref);
+  const valueRole = measures[0] ?? measureRole(visual, ['value']);
   const labels = roleColumn(categoryRole);
   const values = roleColumn(valueRole);
-  const targets = targetRole && targetRole.ref !== valueRole?.ref ? roleColumn(targetRole) : [];
-
-  const rowValue = (column: typeof values, index: number) => {
-    const cell = column[index];
-    return typeof cell === 'number' && Number.isFinite(cell) ? cell : null;
-  };
-  const hasCategory = labels.length > 0;
-  const rows: BulletRow[] = [];
-  const groups = new Map<string, { sum: number; target: number }>();
-  for (let index = 0; index < Math.max(values.length, 1); index += 1) {
-    const value = rowValue(values, index);
-    if (value === null) {continue;}
-    if (!hasCategory) {
-      rows.push({ label: 'Total', target: rowValue(targets, 0) ?? 0, value });
-      break;
-    }
-    const label = String(labels[index] ?? '');
-    if (!label) {continue;}
-    const group = groups.get(label) ?? { sum: 0, target: rowValue(targets, index) ?? 0 };
-    group.sum += value;
-    if (group.target === 0) {group.target = rowValue(targets, index) ?? 0;}
+  const targets = roleColumn(targetName ?? measures[1]);
+  const groups = new Map<string, BulletRow>();
+  for (const [row, value] of values.entries()) {
+    if (!isNumber(value)) {continue;}
+    const label = categoryRole ? textOf(labels[row]) : 'Total';
+    const target = targets[row];
+    const group = groups.get(label) ?? { label, row, target: null, value: 0 };
+    group.value += value;
+    group.target ??= isNumber(target) ? target : null;
     groups.set(label, group);
   }
-  if (hasCategory) {
-    for (const [label, group] of groups) {
-      rows.push({ label, target: group.target, value: group.sum });
-    }
+  const rows = [...groups.values()];
+  if (rows.length === 0) {
+    return <EmptyVisual className="dv-bullet" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
-  if (rows.every((row) => row.value <= 0)) {
-    return <EmptyVisual className="dv-bullet" reason="no data" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
-  }
-
-  const format = visual.format_string;
   const valueRef = valueRole?.ref ?? '';
-  const scaleMax = niceMax(Math.max(...rows.map((row) => Math.max(row.value, row.target)), 0));
-  const top = 14;
-  const bottom = 26;
-  const longest = Math.max(...rows.map((row) => row.label.length), 4);
-  const left = Math.min(Math.max(48, Math.min(longest, 16) * 6.4 + 12), frame.width * 0.3);
-  const right = 14;
-  const innerWidth = frame.width - left - right;
-  const band = (frame.height - top - bottom) / rows.length;
-  const barHeight = Math.max(4, Math.min(30, band * 0.42));
-  const valueAt = (value: number) => left + (Math.max(0, value) / scaleMax) * innerWidth;
-  const tickCount = Math.max(2, Math.min(6, Math.floor(innerWidth / 70)));
-  const ticks = Array.from({ length: tickCount }, (_, i) => (scaleMax * i) / (tickCount - 1));
-  const fontSz = Math.max(7, 10 * typeScale);
+  const format = roleFormat(visual, valueRef);
+  const fontSize = Math.max(7, 10 * typeScale);
+  const labelSize = Math.max(7, 9.5 * typeScale);
+  const top = 10;
+  const bottom = height - fontSize - 12;
+  const left = categoryRole ? Math.min(Math.max(48, labelGutter(rows.map((row) => row.label), fontSize)), width * 0.32) : 16;
+  const valueTexts = rows.map((row) => formatAxis(row.value, valueRef, format));
+  const right = maxOf(valueTexts.map((text) => text.length)) * labelSize * 0.58 + 14;
+  const ends = rows.flatMap((row) => [row.value, row.target ?? 0]);
+  const scale = rangeScale(minOf(ends, 0), maxOf(ends, 0), Math.max(2, Math.min(6, Math.floor((width - left - right) / 70))));
+  const xAt = (value: number) => left + ((value - scale.min) / (scale.max - scale.min)) * (width - left - right);
+  const band = (bottom - top) / rows.length;
+  const barHeight = Math.max(3, Math.min(34, band * 0.6));
+  const selection = markSelection(props);
 
   return (
     <ChartFrame
       className="dv-bullet"
-      desc={`bullet chart of ${valueRef} against target across ${rows.length} row(s), scale up to ${formatScalar(scaleMax, valueRef, format)}.`}
-      height={frame.height}
+      desc={chartSummary('bullet', valueRef, rows.length, `${formatScalar(scale.min, valueRef, format)} – ${formatScalar(scale.max, valueRef, format)}`)}
+      height={height}
       ref={frame.ref}
       sectionProps={{ 'data-bullet-rows': rows.length }}
       sid={sid}
       title={title}
       typeScale={typeScale}
-      width={frame.width}
+      width={width}
     >
-      {ticks.map((tick) => {
-        const x = valueAt(tick);
-        return (
-          <g key={tick}>
-            <line x1={x} y1={top} x2={x} y2={frame.height - bottom} stroke="var(--dv-grid, #dde3e9)" strokeDasharray={tick === 0 ? undefined : '3 3'} />
-            <text x={x} y={frame.height - 10} textAnchor="middle" fill={AXIS_TEXT} fontSize={fontSz}>
-              {formatAxis(tick, valueRef, format)}
-            </text>
-          </g>
-        );
-      })}
+      <PlotAxes bottom={bottom} fontSize={fontSize} left={left} right={width - right} top={top}
+        x={{ at: xAt, format: (tick) => formatAxis(tick, valueRef, format), ticks: scale.ticks }}
+        y={{ at: () => bottom, format: () => '', ticks: [] }} />
+      {categoryRole && <RowTicks band={band} fontSize={fontSize} names={rows.map((row) => row.label)} top={top} x={left - 8} />}
       {rows.map((row, index) => {
         const y = top + index * band + (band - barHeight) / 2;
-        const onTarget = row.target > 0 && row.value >= row.target;
+        const { target } = row;
+        const onTarget = target !== null && row.value >= target;
         return (
           <g data-bullet-row={row.label} key={row.label}>
-            <text x={left - 8} y={y + barHeight / 2 + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={fontSz}>
-              <title>{row.label}</title>
-              {truncateLabel(row.label, 16)}
-            </text>
-            {BANDS.map((bandStyle) => (
-              <rect
-                fill={bandStyle.fill}
-                height={barHeight}
-                key={bandStyle.share}
-                rx="1.5"
-                width={valueAt(scaleMax * bandStyle.share) - left}
-                x={left}
-                y={y}
-              />
+            {target !== null && target > 0 && BANDS.map((zone) => (
+              <rect data-bullet-band={zone.share} fill={zone.fill} height={barHeight} key={zone.share} width={xAt(target * zone.share) - xAt(0)} x={xAt(0)} y={y} />
             ))}
             <rect
               className="dv-bullet-bar"
               data-bullet-on-target={onTarget ? 'true' : 'false'}
               fill={onTarget ? '#59a14f' : ACCENT_COLOR}
-              height={barHeight * 0.55}
-              rx="1.5"
-              width={Math.max(1, valueAt(row.value) - left)}
-              x={left}
-              y={y + barHeight * 0.225}
+              fillOpacity={selection.muted(row.row) ? MUTED_OPACITY : undefined}
+              height={barHeight * 0.46}
+              width={Math.max(1, Math.abs(xAt(row.value) - xAt(0)))}
+              x={Math.min(xAt(row.value), xAt(0))}
+              y={y + barHeight * 0.27}
+              {...selection.attrs(categoryRole, row.row, row.label)}
             >
-              <title>{`${row.label}: ${formatDetail(row.value, valueRef, format)}${row.target > 0 ? ` de objetivo ${formatDetail(row.target, valueRef, format)} (${Math.round((row.value / row.target) * 100)}%)` : ''}`}</title>
+              <title>{`${row.label}: ${formatDetail(row.value, valueRef, format)}${target === null ? '' : ` ${tr('de objetivo', 'of target')} ${formatDetail(target, valueRef, format)}${target > 0 ? ` (${Math.round((row.value / target) * 100)}%)` : ''}`}`}</title>
             </rect>
-            {row.target > 0 && (
-              <line
-                className="dv-bullet-target"
-                data-bullet-target={row.label}
-                stroke="#172536"
-                strokeLinecap="round"
-                strokeWidth="2.5"
-                x1={valueAt(row.target)}
-                x2={valueAt(row.target)}
-                y1={y - 2}
-                y2={y + barHeight + 2}
-              />
+            {target !== null && (
+              <line className="dv-bullet-target" data-bullet-target={row.label} stroke="var(--dv-text, #172536)" strokeWidth="2.5" x1={xAt(target)} x2={xAt(target)} y1={y - 1} y2={y + barHeight + 1} />
             )}
-            <text fill={AXIS_TEXT} fontSize={Math.max(7, 9.5 * typeScale)} textAnchor="start" x={valueAt(row.value) + 5} y={y + barHeight / 2 + 3}>
-              {formatAxis(row.value, valueRef, format)}
-            </text>
+            {band >= labelSize && (
+              <text fill={AXIS_TEXT} fontSize={labelSize} x={xAt(Math.max(row.value, target ?? 0, 0)) + 6} y={y + barHeight / 2 + labelSize * 0.35}>{valueTexts[index]}</text>
+            )}
           </g>
         );
       })}
-      <line x1={left} y1={frame.height - bottom} x2={frame.width - right} y2={frame.height - bottom} stroke="var(--dv-grid, #c9ced3)" />
     </ChartFrame>
   );
 };
-

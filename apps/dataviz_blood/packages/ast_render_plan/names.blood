@@ -1,0 +1,157 @@
+namespace dv.ast_render_plan
+
+priv enum Pill {
+    Own
+    Aggregated(str)
+    Fixed
+    Rows
+    Refused(str)
+}
+
+priv fn metric_of(c: Compiler, name: str) -> str { c.request.metrics.get_cloned(name) ?? "" }
+
+priv fn resolve_measure(c: Compiler, clean: str, datasource: Option<str>) -> Option<str> {
+    if datasource is .Some(source) && !source.is_empty() {
+        let qualified = "$source.$clean"
+        if c.request.metrics.contains(qualified) { return .Some(qualified) }
+        let owner = c.request.entities.get_cloned(clean) ?? ""
+        if !owner.is_empty() && owner != source && exact_field(c.lookups, datasource, clean).is_some() { return .None }
+    }
+    if c.request.metrics.contains(clean) { .Some(clean.clone()) } else { .None }
+}
+
+priv fn worksheet_datasource(c: Compiler, attrs: Py) -> Option<str> fails { Fail } {
+    let found = [name.clone() for name in texts_at(attrs, "datasources")? if name != "Parameters"]
+    if found.len() == 1 { .Some(found[0].clone()) } else { c.default_datasource.clone() }
+}
+
+priv fn neutral_ref(c: Compiler, clean: str, datasource: Option<str>) -> str {
+    if resolve_measure(c, clean, datasource) is .Some(resolved) { return "measure:$resolved" }
+    if c.parameter_names.contains(clean) { "parameter:$clean" } else { "field:$clean" }
+}
+
+priv fn pill_reference(c: Compiler, pill: str, datasource: Option<str>) -> str {
+    let name = logical(pill)
+    neutral_ref(c, exact_field(c.lookups, datasource, name) ?? name, datasource)
+}
+
+priv fn formula_of(c: Compiler, metric: str) -> Option<str> {
+    for calculation in c.request.calculations {
+        if metric == calculation.logical || metric.ends_with(".${calculation.logical}") { return maybe_text_at(calculation.attrs, "formula") }
+    }
+    .None
+}
+
+priv fn constant_body(formula: str) -> str {
+    if !formula.ends_with(")") { return formula.clone() }
+    let .Some(parts) = split_once(formula[0..formula.len() - 1].clone(), "(") else { return formula.clone() }
+    match lower(dv.pycompat.strip(parts.0)) {
+        "avg" | "min" | "max" | "sum" | "attr" => parts.1.clone(),
+        _ => formula.clone(),
+    }
+}
+
+priv fn is_constant_measure(c: Compiler, reference: str) -> bool {
+    let .Some(name) = strip_prefix(reference, "measure:") else { return false }
+    for calculation in c.request.calculations {
+        if calculation.logical != name { continue }
+        let .Some(formula) = maybe_text_at(calculation.attrs, "formula") else { continue }
+        let body = dv.pycompat.strip(constant_body(dv.pycompat.strip(formula)))
+        if is_float_syntax(body) || is_float_word(body) { return true }
+    }
+    false
+}
+
+priv fn read_metric_pill(c: Compiler, metric: str, reference: str, prefix: str) -> Pill {
+    let standard = metric_of(c, metric)
+    let operation = pill_operation(prefix)
+    let is_counted = operation == .Some("count") || operation == .Some("count_distinct")
+    if standard == "lod" && prefix != "usr" { return if is_counted { .Refused(PILL_AGGREGATION) } else { .Fixed } }
+    let .Some(name) = operation else {
+        return match prefix {
+            "usr" => .Own,
+            "none" => .Rows,
+            "attr" if is_constant_measure(c, reference) => .Aggregated("min"),
+            _ => .Refused(PILL_AGGREGATION),
+        }
+    }
+    if name == "sum" && (standard == "" || standard == "include" || standard == "blend") { return .Own }
+    if standard == "" || standard == "blend" { return .Refused(PILL_AGGREGATION) }
+    if standard == name && name != "avg" && !is_counted { .Own } else { .Aggregated(name) }
+}
+
+priv fn is_date_level(prefix: str) -> bool {
+    match prefix {
+        "hr" | "mi" | "qy" | "sc" | "thr" | "tmi" | "tsc" | "wd" | "wy" => true,
+        _ => false,
+    }
+}
+
+priv fn read_pill(c: Compiler, pill: str, reference: str, forecast: bool) -> Pill {
+    let prefixes = pill_prefixes(pill)
+    if prefixes.is_empty() { return .Own }
+    let prefix = prefixes[0].clone()
+    if prefixes.len() > 1 && pill_operation(prefixes[1]).is_some() {
+        if !forecast { return .Refused(PILL_TABLE_CALCULATION) }
+        prefix = prefixes[1].clone()
+    }
+    if is_statistic(prefix) { return .Refused(PILL_AGGREGATION) }
+    if reference.starts_with("field:") && is_date_level(prefix) { return .Refused(PILL_DATE_LEVEL) }
+    if strip_prefix(reference, "measure:") is .Some(metric) { return read_metric_pill(c, metric, reference, prefix) }
+    if pill_operation(prefix) is .Some(operation) && reference.starts_with("field:") { return .Aggregated(operation.clone()) }
+    .Own
+}
+
+priv fn source_field(c: Compiler, datasource: str, name: str) -> Option<Py> {
+    for item in c.request.datasources {
+        if item.name != datasource { continue }
+        for field in item.fields {
+            if field.logical == name { return .Some(field.attrs.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn has_plain_rows(c: Compiler, metric: str, datasource: Option<str>) -> bool {
+    let .Some(source) = datasource else { return false }
+    source_field(c, source, metric).is_some() && !c.request.metrics.contains("$source.$metric") && formula_of(c, metric).is_none()
+}
+
+priv fn is_aggregate_filter(filter: SourceFilter) -> bool fails { Fail } {
+    let kind = text_or(filter.attrs, "filter_kind")?
+    if !kind.is_empty() { return kind == "aggregate" }
+    let prefixes = pill_prefixes(filter.name)
+    if prefixes.is_empty() { return false }
+    let prefix = prefixes[0].clone()
+    prefix == "attr" || prefix == "usr" || pill_operation(prefix).is_some() || is_statistic(prefix)
+}
+
+priv fn has_virtual_encoding(attrs: Py, field: str) -> bool fails { Fail } {
+    for channel in pairs_at(attrs, "encodings") {
+        for name in texts_of(channel.value)? {
+            if logical(name) == field { return true }
+        }
+    }
+    false
+}
+
+priv fn shows_measures_as_text(attrs: Py) -> bool fails { Fail } {
+    let shelves = texts_at(attrs, "rows")?
+    for field in texts_at(attrs, "columns")? { shelves.push(field.clone()) }
+    let has_values = false
+    for channel in pairs_at(attrs, "encodings") {
+        let name = lower(text_of(channel.key)?)
+        let fields = texts_of(channel.value)?
+        if name == "size" && !fields.is_empty() { return false }
+        if name == "label" || name == "text" {
+            for field in fields { if is_measure_values(field) { has_values = true } }
+        }
+    }
+    if !has_values || has_virtual_encoding(attrs, "Measure Names")? { return false }
+    let has_names = false
+    for field in shelves {
+        if is_measure_values(field) || is_quantitative(lower(field)) { return false }
+        if logical(field) == "Measure Names" { has_names = true }
+    }
+    has_names
+}

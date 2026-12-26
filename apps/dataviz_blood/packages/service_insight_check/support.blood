@@ -1,0 +1,100 @@
+namespace dv.service_insight_check
+
+priv const FAR_FUTURE_NS: i64 = 2051222400000000000
+priv const SEMANTIC: str = "{\"schema_version\":\"2.0.0\",\"name\":\"Create Date\",\"description\":\"\",\"entities\":[{\"name\":\"Sales\",\"description\":\"\",\"grain\":{\"fields\":[\"Secretaría\"],\"description\":\"\"},\"hidden\":false,\"fields\":[{\"name\":\"Revenue\",\"data_type\":\"decimal\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Revenue\",\"expression\":null},{\"name\":\"Secretaría\",\"data_type\":\"string\",\"is_key\":false,\"nullable\":true,\"hidden\":false,\"description\":\"\",\"source_column\":\"Secretaría\",\"expression\":null}]}],\"relationships\":[],\"metrics\":[{\"name\":\"Token count\",\"expression\":{\"kind\":\"agg\",\"value\":null,\"data_type\":null,\"name\":\"sum\",\"entity\":null,\"op\":null,\"distinct\":false,\"children\":[{\"kind\":\"field_ref\",\"value\":null,\"data_type\":null,\"name\":\"Revenue\",\"entity\":\"Sales\",\"op\":null,\"distinct\":false,\"children\":[]}]},\"entity\":\"Sales\",\"data_type\":\"decimal\",\"format_string\":\"\",\"description\":\"\",\"hidden\":false}],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}"
+priv const PRESENTATION: str = "{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"title\":\"Sales\",\"theme\":{\"font_family\":\"Inter\",\"font_size_pt\":11,\"primary_color\":\"#126ca8\",\"background_color\":\"#ffffff\",\"card_background_color\":\"#ffffff\",\"text_color\":\"#172536\",\"color_palette\":[],\"border_color\":\"#d0d7de\",\"border_width_px\":1,\"border_radius_px\":4,\"shadow_enabled\":false},\"pages\":[],\"metadata\":{}}"
+priv const INTERACTION: str = "{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc-1\",\"global_filters\":[],\"pages\":[],\"metadata\":{}}"
+
+priv struct Seed {
+    tenant: str
+    project: str
+    version: str
+    checksum: str
+}
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok $name") }
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("bad fixture") }
+}
+
+priv fn member(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+
+priv fn text_of(value: std.json.Value, key: str) -> str { member(value, key).as_str() ?? "" }
+
+priv fn items_of(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if member(value, key) is .List { items } { for item in items.view_of() { out.push(item.clone()) } }
+    out
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(6)? } catch { _ => fail dv.service_core.ServiceError.internal("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn outcome<T>(move result: Result<T, dv.service_core.ServiceError>) -> str {
+    match result {
+        .Ok(_) => "ok",
+        .Err(problem) => "${problem.status} ${problem.code}",
+    }
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let seed = Seed {
+        tenant: "insight_t_$run", project: "insight_p_$run", version: "insight_v_$run",
+        checksum: dv.service_insight.publication_version_checksum(json(SEMANTIC)?, json(PRESENTATION)?, json(INTERACTION)?)?,
+    }
+    let _ = change(seed.tenant, "INSERT INTO tenants(id,name) VALUES ($$1::text,'Insight')", [sql.text(seed.tenant)])?
+    let _ = change(seed.tenant, "INSERT INTO projects(tenant_id,id,name) VALUES ($$1::text,$$2::text,'Insight')", [sql.text(seed.tenant), sql.text(seed.project)])?
+    add_version(seed, seed.version, 1, seed.checksum)?
+    seed
+}
+
+priv fn add_version(seed: Seed, id: str, number: i64, checksum: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum,semantic_model,presentation_ir,interaction_ir) VALUES ($$1::text,$$2::text,$$3::text,$$4::int,$$5::text,$$6::jsonb,$$7::jsonb,$$8::jsonb)",
+        [
+            sql.text(seed.tenant), sql.text(seed.project), sql.text(id), sql.int(number), sql.text(checksum), dv.store_platform.json_param(json(SEMANTIC)?),
+            dv.store_platform.json_param(json(PRESENTATION)?), dv.store_platform.json_param(json(INTERACTION)?),
+        ],
+    )?
+}
+
+priv fn person(seed: Seed, id: str) -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: seed.tenant.clone(), issuer: "https://issuer.test", audiences: [], scopes: [.Read, .Write], roles: [], email: .None,
+        expires_at: std.time.Timestamp { ns: FAR_FUTURE_NS },
+    }
+}
+
+priv layer ProjectMembers: dv.service_insight.Authorization {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        if principal.id == "stranger" || principal.tenant_id != resource.tenant_id || principal.id == "reader" && permission != .Read {
+            fail dv.service_core.ServiceError.access_denied()
+        }
+    }
+}
+
+priv layer StoredJobs(pool: sql.pg.Pool): dv.service_insight.JobEnqueuer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn enqueue_job(tenant_id: str, request: dv.service_insight.RefreshJobRequest) -> Option<str> fails { dv.service_core.ServiceError } {
+        provide { sql.pg.Pooled(pool) } {
+            let queued = dv.store_platform.enqueue_job(dv.store_platform.JobRequest {
+                tenant_id: tenant_id.clone(), job_id: request.job_id.clone(), project_id: request.project_id.clone(), version_id: request.version_id.clone(),
+                job_type: request.job_type.clone(), input_payload: request.input_payload.clone(), idempotency_key: request.idempotency_key.clone(), max_attempts: 3,
+            })?
+            if queued.created { .Some(queued.job.id.clone()) } else { .None }
+        }
+    }
+}

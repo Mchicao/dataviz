@@ -1,0 +1,138 @@
+namespace dv.tableau_importer
+
+priv const MAX_LAYERS: u64 = 64
+priv const MAX_LAYER_PILLS: u64 = 64
+priv const MAX_LAYER_TEXT: u64 = 1024
+
+priv fn short_pills(pills: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pill in pills {
+        if pill.len() <= MAX_LAYER_TEXT && out.len() < MAX_LAYER_PILLS { out.push(pill.clone()) }
+    }
+    out
+}
+
+priv fn layer_encodings(d: dv.tableau_parser.xml.Document, mut s: State, pane: u64, sheet: Sheet) -> Vec<Channel> {
+    let out: Vec<Channel> = []
+    let .Some(encodings) = child(d, pane, "encodings") else { return out }
+    for node in d.child_elements(encodings) {
+        let name = dv.pycompat.lower(tag(d, node))
+        if !listed(READ_CHANNELS, name) { continue }
+        let at: u64 = 0
+        while at < out.len() && out[at].name != name { at += 1 }
+        if at == out.len() { out.push(Channel { name, fields: [] }) }
+        for pill in short_pills(sheet_fields(mut s, sheet, first(d, node, ["column", "field"], ""))) {
+            if out[at].fields.len() < MAX_LAYER_PILLS { out[at].fields.push(pill.clone()) }
+        }
+    }
+    out
+}
+
+priv fn read_line(d: dv.tableau_parser.xml.Document, mut s: State, line: u64, sheet: Sheet, mut layer: Attributes) {
+    if !attribute(d, line, "boxplot-whisker-type").is_empty() { put(mut layer, "boxplot", bool_json(true)) }
+    let target = short_pills(sheet_fields(mut s, sheet, attribute(d, line, "value-column")))
+    let measured = short_pills(sheet_fields(mut s, sheet, attribute(d, line, "axis-column")))
+    if target.len() == 1 && measured.len() == 1 && target[0] != measured[0] { put(mut layer, "target", text_json(target[0])) }
+}
+
+priv fn sheet_layer(d: dv.tableau_parser.xml.Document, mut s: State, pane: u64, sheet: Sheet) -> Attributes {
+    let layer = attributes()
+    let mark = if child(d, pane, "mark") is .Some(at) { attribute(d, at, "class") } else { "automatic" }
+    if mark.len() <= MAX_LAYER_TEXT { put(mut layer, "mark", text_json(mark)) }
+    let axis = short_pills(sheet_fields(mut s, sheet, first(d, pane, ["y-axis-name", "x-axis-name"], "")))
+    if !axis.is_empty() { put(mut layer, "axis", text_json(axis[0])) }
+    let channels = layer_encodings(d, mut s, pane, sheet)
+    if !channels.is_empty() {
+        let encodings = attributes()
+        for channel in channels { put(mut encodings, channel.name, texts_json(channel.fields)) }
+        put(mut layer, "encodings", object(move encodings))
+    }
+    if child(d, pane, "view") is .Some(view) && child(d, view, "breakdown") is .Some(at) && says(d, at, "value", "off") {
+        put(mut layer, "apart", bool_json(true))
+    }
+    for line in elements(d, pane, "reference-line") { read_line(d, mut s, line, sheet, mut layer) }
+    for node in d.child_elements(pane) {
+        let name = tag(d, node)
+        if name != "add-in" && !name.ends_with("...add-in") { continue }
+        let id = attribute(d, node, "add-in-id")
+        if id.len() <= MAX_LAYER_TEXT { put(mut layer, "extension", text_json(id)) }
+        break
+    }
+    layer
+}
+
+priv fn is_notable(layer: Attributes) -> bool {
+    for i in 0..layer.keys.len() {
+        let key = layer.keys[i]
+        if key == "apart" || key == "boxplot" || key == "target" || key == "extension" { return true }
+    }
+    false
+}
+
+priv fn folded_axes(d: dv.tableau_parser.xml.Document, table: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(style) = child(d, table, "style") else { return out }
+    for rule in d.child_elements(style) {
+        for node in elements(d, rule, "encoding") {
+            if attribute(d, node, "attr") == "space" && says(d, node, "fold", "true") { out.push(node) }
+        }
+    }
+    out
+}
+
+priv fn sheet_bins(d: dv.tableau_parser.xml.Document, table: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(view) = child(d, table, "view") else { return out }
+    for source in elements(d, view, "datasource-dependencies") {
+        for column in elements(d, source, "column") {
+            let .Some(calc) = child(d, column, "calculation") else { continue }
+            if attribute(d, calc, "class") != "bin" || out.len() == MAX_LAYERS { continue }
+            let names = short_pills(refs(attribute(d, column, "name")))
+            if !names.is_empty() { out.push(names[names.len() - 1].clone()) }
+        }
+    }
+    out
+}
+
+priv fn sheet_shares(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, sheet: Sheet) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(view) = child(d, table, "view") else { return out }
+    for source in elements(d, view, "datasource-dependencies") {
+        for instance in elements(d, source, "column-instance") {
+            let .Some(calc) = child(d, instance, "table-calc") else { continue }
+            if attribute(d, calc, "type") != "PctTotal" || out.len() == MAX_LAYERS { continue }
+            let pills = short_pills(sheet_fields(mut s, sheet, attribute(d, instance, "name")))
+            let fields = short_pills(sheet_fields(mut s, sheet, attribute(d, calc, "ordering-field")))
+            if pills.is_empty() || fields.is_empty() { continue }
+            let share = attributes()
+            put(mut share, "pill", text_json(pills[pills.len() - 1]))
+            put(mut share, "field", text_json(fields[fields.len() - 1]))
+            out.push(object(move share))
+        }
+    }
+    out
+}
+
+priv fn sheet_layers(d: dv.tableau_parser.xml.Document, mut s: State, table: u64, sheet: Sheet) -> Attributes {
+    let out = attributes()
+    let panes: Vec<u64> = if child(d, table, "panes") is .Some(at) { d.child_elements(at) } else { [] }
+    if panes.len() > MAX_LAYERS { return out }
+    let layers: Vec<std.json.Value> = []
+    let has_notable = false
+    for pane in panes {
+        let layer = sheet_layer(d, mut s, pane, sheet)
+        if is_notable(layer) { has_notable = true }
+        layers.push(object(move layer))
+    }
+    if layers.len() > 1 || has_notable { put(mut out, "layers", list_json(move layers)) }
+    let folded = folded_axes(d, table)
+    let is_synchronized = !folded.is_empty()
+    for node in folded { if !says(d, node, "synchronized", "true") { is_synchronized = false } }
+    if !folded.is_empty() { put(mut out, "dual", bool_json(true)) }
+    if is_synchronized { put(mut out, "synchronized", bool_json(true)) }
+    let bins = sheet_bins(d, table)
+    if !bins.is_empty() { put(mut out, "bins", texts_json(bins)) }
+    let shares = sheet_shares(d, mut s, table, sheet)
+    if !shares.is_empty() { put(mut out, "shares", list_json(move shares)) }
+    out
+}

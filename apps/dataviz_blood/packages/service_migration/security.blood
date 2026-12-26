@@ -1,0 +1,317 @@
+namespace dv.service_migration
+
+priv const MAX_POLICIES: u64 = 512
+priv const MAX_ROLE_CHARS: u64 = 200
+priv const MAX_DESCRIPTION_CHARS: u64 = 1000
+priv const MAX_LISTED: u64 = 20
+
+priv struct Policy {
+    name: str
+    entity: str
+    source: str
+    predicate: Option<Predicate>
+    refused: str
+}
+
+pub struct ReviewNote {
+    pub name: str
+    pub reason: str
+}
+
+pub struct RolePair {
+    pub left: str
+    pub right: str
+}
+
+pub struct SecurityPlan {
+    priv policies: Vec<Policy>
+    pub ignored: Vec<str>
+    pub review: Vec<ReviewNote>
+    pub hidden_fields: std.BTreeMap<str, Vec<std.json.Value>>
+    pub secured_filters: std.BTreeSet<str>
+    pub conflicts: Vec<RolePair>
+}
+
+pub fn SecurityPlan.new() -> SecurityPlan {
+    SecurityPlan {
+        policies: [],
+        ignored: [],
+        review: [],
+        hidden_fields: std.BTreeMap.new<str, Vec<std.json.Value>>(),
+        secured_filters: std.BTreeSet.new<str>(),
+        conflicts: [],
+    }
+}
+
+pub fn SecurityPlan.is_empty(plan: SecurityPlan) -> bool {
+    plan.policies.is_empty() && plan.ignored.is_empty() && plan.review.is_empty()
+}
+
+pub struct SecurityOutcome {
+    pub policies: u64
+    pub roles: std.BTreeSet<str>
+    pub diagnostics: Vec<std.json.Value>
+}
+
+pub struct SecuredModel {
+    pub model: std.json.Value
+    pub outcome: SecurityOutcome
+}
+
+pub fn SecurityOutcome.new() -> SecurityOutcome { SecurityOutcome { policies: 0, roles: std.BTreeSet.new<str>(), diagnostics: [] } }
+
+pub fn SecurityOutcome.is_active(outcome: SecurityOutcome) -> bool { outcome.policies > 0 }
+
+pub fn SecurityOutcome.summary(outcome: SecurityOutcome) -> std.json.Value {
+    let review: u64 = 0
+    for entry in outcome.diagnostics {
+        if text_of(entry, "code") == "SECURITY_POLICY_REQUIRES_REVIEW" { review += 1 }
+    }
+    let out = Members.new()
+    out.push("policies", json_count(outcome.policies))
+    out.push("roles", json_texts(outcome.roles.to_vec_cloned()))
+    out.push("requires_review", json_count(review))
+    out.finish()
+}
+
+priv fn warning(code: str, message: str) -> std.json.Value {
+    let out = Members.new()
+    out.push("code", json_text(code))
+    out.push("severity", json_text("warning"))
+    out.push("message", json_text(message))
+    out.finish()
+}
+
+priv fn valid_role(name: str) -> bool {
+    let clean = trimmed(name)
+    !clean.is_empty() && clean == name && std.text.char_count(name) <= MAX_ROLE_CHARS && !has_control_scalar(name)
+}
+
+priv fn needs_review(name: str, reason: str) -> std.json.Value {
+    warning("SECURITY_POLICY_REQUIRES_REVIEW", "\"$name\" could not be translated ($reason). The data it protects stays hidden until the policy is defined in DataVIZ.")
+}
+
+priv fn unavailable(reason: str) -> std.json.Value {
+    let out = Members.new()
+    out.push("status", json_text("data_unavailable"))
+    out.push("reason", json_text(reason))
+    out.finish()
+}
+
+pub fn withhold_results(results: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !results.is_object() { fail internal("runtime results must be an object") }
+    let out = with_member(results, "forecast_models", empty_object())
+    if member(out, "visuals") is .Object { keys, values } {
+        let visuals = Members.new()
+        for i in 0..keys.len() {
+            let state = values.get(i).clone()
+            visuals.push(keys.get(i), if text_of(state, "status") == "data_unavailable" { state } else { unavailable("requires_viewer_identity") })
+        }
+        return with_member(out, "visuals", visuals.finish())
+    }
+    out
+}
+
+pub fn report_diagnostics(results: std.json.Value, diagnostics: [std.json.Value]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if !results.is_object() { fail internal("runtime results must be an object") }
+    if diagnostics.is_empty() { return results.clone() }
+    let known = results.get_view("diagnostics") is .Some(_)
+    if known && !(member(results, "diagnostics") is .List { items: _ }) { return results.clone() }
+    let entries = items_of(results, "diagnostics")
+    for diagnostic in diagnostics { entries.push(diagnostic.clone()) }
+    with_member(results, "diagnostics", json_list(move entries))
+}
+
+priv struct FieldUse {
+    entity: str
+    name: str
+}
+
+priv fn fields_in(item: Predicate, mut found: std.BTreeMap<str, FieldUse>) {
+    match item {
+        .Field { entity, name, data_type: _ } => { found.insert(secured_key(entity, name), FieldUse { entity: entity.clone(), name: name.clone() }) }
+        .Not(inner) => fields_in(inner[0], mut found),
+        .Binary { op: _, sides } => { for side in sides { fields_in(side, mut found) } }
+        .Call { name: _, args } => { for arg in args { fields_in(arg, mut found) } }
+        .When { conditions, values, fallback } => {
+            for condition in conditions { fields_in(condition, mut found) }
+            for value in values { fields_in(value, mut found) }
+            fields_in(fallback[0], mut found)
+        }
+        _ => {}
+    }
+}
+
+priv struct EntityDraft {
+    entity: std.json.Value
+    name: str
+    has_fields: bool
+    fields: Vec<std.json.Value>
+}
+
+priv fn draft_entities(entities: Vec<std.json.Value>) -> Vec<EntityDraft> {
+    let out: Vec<EntityDraft> = []
+    for entity in entities {
+        out.push(EntityDraft {
+            entity: entity.clone(),
+            name: text_of(entity, "name"),
+            has_fields: member(entity, "fields") is .List { items: _ },
+            fields: items_of(entity, "fields"),
+        })
+    }
+    out
+}
+
+priv fn draft_of(drafts: Vec<EntityDraft>, name: str) -> Option<u64> {
+    for i in 0..drafts.len() {
+        if drafts[i].name == name { return if drafts[i].has_fields { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+priv fn finished_entities(drafts: Vec<EntityDraft>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for draft in drafts {
+        out.push(if draft.has_fields { with_member(draft.entity, "fields", json_list(draft.fields.clone())) } else { draft.entity.clone() })
+    }
+    json_list(move out)
+}
+
+priv fn field_named(fields: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for field in fields {
+        if text_of(field, "name") == name { return .Some(field.clone()) }
+    }
+    .None
+}
+
+priv fn physical_name(field: std.json.Value) -> str {
+    let source = text_of(field, "source_column")
+    if source.is_empty() { text_of(field, "name") } else { source }
+}
+
+priv fn bind_physical_columns(mut drafts: Vec<EntityDraft>, policies: Vec<Policy>) -> std.BTreeMap<str, str> {
+    let used = std.BTreeMap.new<str, FieldUse>()
+    for policy in policies {
+        if policy.predicate is .Some(predicate) { fields_in(predicate, mut used) }
+    }
+    let columns = std.BTreeMap.new<str, str>()
+    for key in used.keys_cloned() {
+        let .Some(field_use) = used.get_cloned(key) else { continue }
+        let .Some(at) = draft_of(drafts, field_use.entity) else { continue }
+        let .Some(field) = field_named(drafts[at].fields, field_use.name) else { continue }
+        let physical = physical_name(field)
+        if field_named(drafts[at].fields, physical) is .Some(existing) {
+            if member(existing, "expression").is_null() && physical_name(existing) == physical { columns.insert(key.clone(), physical.clone()) }
+            continue
+        }
+        let hidden = with_member(field, "name", json_text(physical))
+        hidden = with_member(hidden, "hidden", json_flag(true))
+        drafts[at].fields.push(with_member(hidden, "is_key", json_flag(false)))
+        columns.insert(key.clone(), physical.clone())
+    }
+    columns
+}
+
+priv fn with_physical_columns(expression: std.json.Value, columns: std.BTreeMap<str, str>) -> std.json.Value fails { Unsupported } {
+    let out = expression.clone()
+    if text_of(expression, "kind") == "field_ref" {
+        let key = secured_key(text_of(expression, "entity"), text_of(expression, "name"))
+        let physical = columns.get_cloned(key) ?? fail unsupported("a policy column has no safe physical source")
+        out = with_member(out, "name", json_text(physical))
+    }
+    let children: Vec<std.json.Value> = []
+    for child in items_of(expression, "children") { children.push(with_physical_columns(child, columns)?) }
+    with_member(out, "children", json_list(move children))
+}
+
+priv fn policy_expression(policy: Policy, columns: std.BTreeMap<str, str>, mut roles: std.BTreeSet<str>) -> std.json.Value fails { Unsupported } {
+    let .Some(predicate) = policy.predicate else { fail unsupported(policy.refused) }
+    let found = std.BTreeSet.new<str>()
+    roles_in(predicate, mut found)
+    for role in found.to_vec_cloned() {
+        if !valid_role(role) { fail unsupported("a role or user name is not valid") }
+    }
+    let expression = with_physical_columns(to_expression(predicate)?, columns)?
+    for role in found.to_vec_cloned() { let _ = roles.insert(role.clone()) }
+    expression
+}
+
+priv fn first_texts(items: Vec<str>, limit: u64) -> str {
+    let out: Vec<str> = []
+    for item in items {
+        if out.len() == limit { break }
+        out.push(item.clone())
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn plan_diagnostics(plan: SecurityPlan) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for name in plan.ignored {
+        out.push(warning("SECURITY_POLICY_NOT_APPLIED", "\"$name\" is defined in the source but no filter uses it, so it was not migrated."))
+    }
+    for note in plan.review { out.push(needs_review(note.name, note.reason)) }
+    if !plan.conflicts.is_empty() {
+        let pairs = first_texts([("${pair.left} + ${pair.right}") for pair in plan.conflicts], MAX_LISTED)
+        out.push(warning("SECURITY_ROLES_CANNOT_COMBINE", "These roles filter different tables, so a person with both sees no data. Give each person only one of them: $pairs."))
+    }
+    out
+}
+
+priv fn unused_name(base: str, mut names: std.BTreeSet<str>) -> str {
+    let name = base.clone()
+    let next: u64 = 2
+    while !names.insert(name.clone()) {
+        name = "$base ($next)"
+        next += 1
+    }
+    name
+}
+
+pub fn apply_security(plan: SecurityPlan, semantic_model: std.json.Value) -> SecuredModel fails { dv.service_core.ServiceError } {
+    let outcome = SecurityOutcome.new()
+    outcome.diagnostics = plan_diagnostics(plan)
+    if plan.policies.is_empty() { return SecuredModel { model: semantic_model.clone(), outcome } }
+    if plan.policies.len() > MAX_POLICIES { fail source_security_policy_unsupported() }
+    if !(member(semantic_model, "entities") is .List { items: _ }) { fail internal("semantic model must list its entities") }
+    let drafts = draft_entities(items_of(semantic_model, "entities"))
+    for owner in plan.hidden_fields.keys_cloned() {
+        let .Some(at) = draft_of(drafts, owner) else { continue }
+        for field in plan.hidden_fields.get_cloned(owner) ?? [] { drafts[at].fields.push(field.clone()) }
+    }
+    let physical = bind_physical_columns(mut drafts, plan.policies)
+    let known = std.BTreeSet.new<str>()
+    for draft in drafts {
+        if member(draft.entity, "name").as_str().is_some() { let _ = known.insert(draft.name.clone()) }
+    }
+    let names = std.BTreeSet.new<str>()
+    let intents = items_of(semantic_model, "rls_intents")
+    for intent in intents {
+        if member(intent, "name").as_str().is_some() { let _ = names.insert(text_of(intent, "name")) }
+    }
+    for policy in plan.policies {
+        if !known.contains(policy.entity) { fail source_security_policy_unsupported() }
+        let expression: std.json.Value = .Null
+        match (try policy_expression(policy, physical, mut outcome.roles)) {
+            .Ok(found) => { expression = found.clone() }
+            .Err(refused) => {
+                outcome.diagnostics.push(needs_review(policy.name, refused.reason))
+                expression = to_expression(.Bool(false)) catch { error => fail internal(error.reason) }
+            }
+        }
+        let intent = Members.new()
+        intent.push("name", json_text(unused_name(first_chars(trimmed(policy.name), MAX_ROLE_CHARS), mut names)))
+        intent.push("entity", json_text(policy.entity))
+        intent.push("expression", expression)
+        intent.push("roles", empty_list())
+        intent.push("description", json_text(first_chars(policy.source, MAX_DESCRIPTION_CHARS)))
+        intents.push(intent.finish())
+        outcome.policies += 1
+    }
+    let model = with_member(with_member(semantic_model, "entities", finished_entities(drafts)), "rls_intents", json_list(move intents))
+    if outcome.roles.len() > 0 {
+        let listed = first_texts(outcome.roles.to_vec_cloned(), MAX_LISTED)
+        outcome.diagnostics.push(warning("SECURITY_ROLES_REQUIRE_MEMBERS", "Assign members to the migrated roles before sharing: $listed."))
+    }
+    SecuredModel { model, outcome }
+}

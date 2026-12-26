@@ -1,0 +1,115 @@
+namespace dv.service_http
+
+priv const DOMAIN_PROTOCOL: str = "dataviz.service_domain_core.v1"
+priv const HISTORY_ERROR: str = "INVALID_AUTHORING_READ"
+
+priv fn ask_cursor(move request: Record, op: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    request.put("protocol", string(DOMAIN_PROTOCOL))
+    request.put("op", string(op))
+    let answer = dv.service_domain_core.run(std.bytes.of_str(request.finish().encode()))
+    let result = parse_json(answer.view_of(), HISTORY_ERROR)?
+    if !same_text(result, "status", "ok") { fail invalid(HISTORY_ERROR) }
+    member(result, "result")
+}
+
+priv fn cursor_scope(tenant: str, project: str) -> Record {
+    let out = Record.new()
+    out.put("tenant_id", string(tenant))
+    out.put("project_id", string(project))
+    out
+}
+
+pub fn Context.authorize_delivery(context: Context, resource: ResourceRef) needs { Backend } fails { dv.service_core.ServiceError } {
+    context.unexpired()?
+    context.scope([.Read])?
+    context.authorizer.authorize(context.p, .Read, resource)?
+    context.unexpired()?
+}
+
+pub fn Context.published_only(context: Context) -> bool needs { Backend } fails { dv.service_core.ServiceError } {
+    !RuntimeStore.can_read_drafts(context.p.tenant_id, context.p.id, trimmed(context.project()))?
+}
+
+pub fn Context.history(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let project = trimmed(context.project())
+    if project.is_empty() || contains_nul(project) { fail invalid(HISTORY_ERROR) }
+    let resource = ResourceRef.project(context.p, project)
+    let limit: u64 = 50
+    let selector: std.json.Value = .Null
+    let detail = context.endpoint == Endpoint.Detail
+    if detail {
+        context.query_keys([], HISTORY_ERROR)?
+        let version = trimmed(context.version())
+        if version.is_empty() || contains_nul(version) { fail invalid(HISTORY_ERROR) }
+        resource.version_id = .Some(version)
+    } else {
+        context.query_keys(["limit", "cursor"], HISTORY_ERROR)?
+        let .Some(found) = bounded(decimal(context.param("limit") ?? "50", 3), 1, 100) else { fail invalid(HISTORY_ERROR) }
+        limit = found
+        if context.param("cursor") is .Some(cursor) {
+            let request = cursor_scope(context.p.tenant_id, project)
+            request.put("value", string(cursor))
+            selector = ask_cursor(move request, "authoring_decode_cursor")?
+        }
+    }
+    context.authorize_delivery(resource)?
+    context.consume(1)?
+    if !AuthoringReadStore.wired() { fail unavailable("AUTHORING_READ_UNAVAILABLE") }
+    let out = Record.new()
+    out.put("schema_version", string("1.0"))
+    out.put("project_id", string(project))
+    let data = if detail {
+        out.put("version", context.version_detail(project, context.version())?)
+        out.finish()
+    } else {
+        context.history_page(out.finish(), project, selector, limit)?
+    }
+    context.authorize_delivery(resource)?
+    let response = ok(data)?
+    context.authorize_delivery(resource)?
+    response
+}
+
+pub fn Context.version_detail(context: Context, project: str, raw_version: str) -> std.json.Value needs { Backend } fails { dv.service_core.ServiceError } {
+    let version = trimmed(raw_version)
+    if !RuntimeStore.can_read_version(context.p.tenant_id, context.p.id, version)? { fail error(404, "RESOURCE_NOT_FOUND") }
+    AuthoringReadStore.get_authoring_version_detail(context.p.tenant_id, project, version) catch {
+        problem => fail if problem.code == "PUBLICATION_CONFLICT" || problem.code == "IDEMPOTENCY_CONFLICT" {
+            error(409, "AUTHORING_VERSION_INVALID")
+        } else {
+            problem
+        },
+    }
+}
+
+pub fn Context.history_page(context: Context, base: std.json.Value, project: str, selector: std.json.Value, limit: u64) -> std.json.Value needs { Backend } fails { dv.service_core.ServiceError } {
+    let tenant = context.p.tenant_id.clone()
+    let published = context.published_only()?
+    let found = AuthoringReadStore.get_authoring_history_context(
+        tenant, project, member(selector, "anchor_id").as_str(), signed(member(selector, "anchor_number")), published,
+    )?
+    let anchor = member(found, "anchor")
+    let rows: Vec<std.json.Value> = []
+    if !anchor.is_null() {
+        let .Some(number) = signed(member(anchor, "version_number")) else { fail invalid(HISTORY_ERROR) }
+        rows = AuthoringReadStore.list_authoring_version_metadata(
+            tenant, project, number, signed(member(selector, "before_number")), limit, published,
+        )?
+    }
+    let more = rows.len() > limit
+    if more { rows.truncate(limit) }
+    let next: std.json.Value = .Null
+    if more {
+        let request = cursor_scope(tenant, project)
+        request.put("anchor_id", member(anchor, "id"))
+        request.put("anchor_number", member(anchor, "version_number"))
+        request.put("before_number", member(rows[rows.len() - 1], "version_number"))
+        next = ask_cursor(move request, "authoring_encode_cursor")?
+    }
+    let .Object { keys, values } = found else { fail error(500, "AUTHORING_READ_FAILED") }
+    let data = base.clone()
+    for i in 0..keys.len() { data = with_member(data, keys.get(i), values.get(i).clone()) }
+    data = with_member(data, "versions", list_value(move rows))
+    data = with_member(data, "has_more", flag(more))
+    with_member(data, "next_cursor", next)
+}

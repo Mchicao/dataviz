@@ -1,0 +1,214 @@
+namespace dv.ast_render_plan
+
+priv const MAX_WORK: u64 = 20000000
+
+@derive(Eq)
+priv struct Role {
+    name: str
+    reference: str
+}
+
+@derive(Eq)
+priv struct Projection {
+    name: str
+    operation: Option<str>
+}
+
+@derive(Copy)
+priv struct Geometry {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    z: i64
+    floating: bool
+    hidden: bool
+    full: bool
+}
+
+priv struct Predicate {
+    op: str
+    target: std.json.Value
+    values: Vec<std.json.Value>
+    context: bool = false
+}
+
+priv struct SortKey {
+    expression: std.json.Value
+    direction: str
+}
+
+priv struct Selected {
+    expression: std.json.Value
+    alias: str
+    aggregation: Option<str>
+}
+
+priv struct Query {
+    datasource: str
+    select: Vec<Selected>
+    filters: Vec<Predicate>
+    group_by: Vec<std.json.Value>
+    sort_by: Vec<SortKey>
+    limit: Option<str>
+    aggregate_filters: Vec<u64>
+}
+
+priv struct Visual {
+    image: Option<std.json.Value>
+    name: str
+    sheet: str
+    kind: str
+    page: str
+    title: str
+    roles: Vec<Role>
+    geometry: Geometry
+    query: Option<Query>
+    map_style: Option<str>
+    connect_by: Option<str>
+    is_horizontal: bool
+    has_second_axis: bool
+    custom_spec: Option<std.json.Value>
+    forecast: Option<std.json.Value>
+    liveness: str
+    format: Option<str>
+    role_formats: std.BTreeMap<str, str>
+    role_labels: std.BTreeMap<str, str>
+    unavailable: Option<str>
+}
+
+priv struct Compiler {
+    request: Request
+    lookups: Lookups
+    formats: std.BTreeMap<str, std.BTreeMap<str, Option<str>>>
+    by_name: std.BTreeMap<str, u64>
+    pages: Vec<Dashboard>
+    page_ids: std.BTreeMap<str, str>
+    parameter_names: std.BTreeSet<str>
+    default_datasource: Option<str>
+}
+
+priv fn spend(mut work: u64, amount: u64) fails { Fail } {
+    if amount > MAX_WORK - work { fail refused("work budget") }
+    work += amount
+}
+
+priv fn presented_geometry(geometry: Geometry) -> Members fails { Fail } {
+    let out = members()
+    put(mut out, "x", number_json(geometry.x)?)
+    put(mut out, "y", number_json(geometry.y)?)
+    put(mut out, "width", number_json(geometry.width)?)
+    put(mut out, "height", number_json(geometry.height)?)
+    put(mut out, "z_index", std.json.Value.from_i64(geometry.z))
+    put_text(mut out, "layout_mode", if geometry.floating { "floating" } else { "tiled" })
+    out
+}
+
+priv fn geometry_spec(geometry: Geometry) -> std.json.Value fails { Fail } {
+    if !geometry.full { return object_json([("layout_mode", text_json("tiled"))]) }
+    let out = presented_geometry(geometry)?
+    if geometry.hidden { put_text(mut out, "visibility", "hidden") }
+    finish(move out)
+}
+
+priv fn no_geometry() -> Geometry {
+    Geometry { x: 0.0, y: 0.0, width: 0.0, height: 0.0, z: 0, floating: false, hidden: false, full: false }
+}
+
+priv fn is_aggregate(predicate: Predicate) -> bool { !is_text_at(predicate.target, "kind", "field_ref") }
+
+priv fn selected_json(item: Selected) -> std.json.Value {
+    object_json([("expression", item.expression.clone()), ("alias", text_json(item.alias)), ("aggregation", option_json(item.aggregation))])
+}
+
+priv fn predicate_json(predicate: Predicate) -> std.json.Value {
+    let members: Vec<(str, std.json.Value)> = [
+        ("op", text_json(predicate.op)), ("expression", predicate.target.clone()), ("values", list_json(predicate.values.clone())),
+    ]
+    if predicate.context { members.push(("context", .Bool(true))) }
+    object_json(members)
+}
+
+priv fn sort_json(key: SortKey) -> std.json.Value {
+    object_json([("expression", key.expression.clone()), ("direction", text_json(key.direction))])
+}
+
+priv fn query_json(query: Query) -> std.json.Value {
+    object_json([
+        ("from_datasource", text_json(query.datasource)),
+        ("select", list_json([selected_json(item) for item in query.select])),
+        ("filters", list_json([predicate_json(item) for item in query.filters])),
+        ("group_by", list_json(query.group_by.clone())),
+        ("sort_by", list_json([sort_json(item) for item in query.sort_by])),
+        ("limit", option_json(query.limit)),
+    ])
+}
+
+priv fn control_query(datasource: str, name: str) -> Query {
+    let field = expression("field_ref", name, "")
+    Query {
+        datasource: datasource.clone(),
+        select: [Selected { expression: field.clone(), alias: name.clone(), aggregation: .None }],
+        filters: [],
+        group_by: [field],
+        sort_by: [],
+        limit: .None,
+        aggregate_filters: [],
+    }
+}
+
+priv fn text_map(map: std.BTreeMap<str, str>) -> std.json.Value {
+    let out = members()
+    for entry in map.entries_cloned() { put_text(mut out, entry.0, entry.1) }
+    finish(move out)
+}
+
+priv fn visual_json(visual: Visual) -> std.json.Value fails { Fail } {
+    let roles = members()
+    for role in visual.roles { put_text(mut roles, role.name, role.reference) }
+    let out = members()
+    put_text(mut out, "name", visual.name)
+    put_text(mut out, "kind", visual.kind)
+    put_text(mut out, "page", visual.page)
+    put_text(mut out, "title", visual.title)
+    put(mut out, "data_roles", finish(move roles))
+    put(mut out, "geometry", geometry_spec(visual.geometry)?)
+    put(mut out, "query", if visual.query is .Some(query) { query_json(query) } else { .Null })
+    put(mut out, "forecast", visual.forecast.clone() ?? .Null)
+    put_text(mut out, "liveness_policy", visual.liveness)
+    put(mut out, "format_string", option_json(visual.format))
+    if visual.image is .Some(image) { put(mut out, "image", image.clone()) }
+    if visual.map_style is .Some(style) { put_text(mut out, "map_style", style) }
+    if visual.connect_by is .Some(field) { put_text(mut out, "connect_by", field) }
+    if visual.is_horizontal { put(mut out, "horizontal", .Bool { value: true }) }
+    if visual.has_second_axis { put(mut out, "second_axis", object_json([("show", bool_json(true))])) }
+    if visual.custom_spec is .Some(spec) { put(mut out, "custom_spec", spec.clone()) }
+    if !visual.role_formats.is_empty() { put(mut out, "role_formats", text_map(visual.role_formats)) }
+    if !visual.role_labels.is_empty() { put(mut out, "role_labels", text_map(visual.role_labels)) }
+    finish(move out)
+}
+
+priv fn plain_visual(name: str, kind: str, page: str, title: str, geometry: Geometry, liveness: str) -> Visual {
+    Visual {
+        image: .None,
+        name: name.clone(),
+        sheet: "",
+        kind: kind.clone(),
+        page: page.clone(),
+        title: title.clone(),
+        roles: [],
+        geometry,
+        query: .None,
+        map_style: .None,
+        connect_by: .None,
+        is_horizontal: false,
+        has_second_axis: false,
+        custom_spec: .None,
+        forecast: .None,
+        liveness: liveness.clone(),
+        format: .None,
+        role_formats: std.BTreeMap.new<str, str>(),
+        role_labels: std.BTreeMap.new<str, str>(),
+        unavailable: .None,
+    }
+}

@@ -1,0 +1,134 @@
+namespace dv.semantic_authoring
+
+priv fn require_object(raw: std.json.Value, label: str) fails { Invalid } {
+    if !raw.is_object() { fail invalid("$label must be an object") }
+}
+
+priv fn check_keys(object: std.json.Value, allowed: Vec<str>, label: str) fails { Invalid } {
+    let unknown: Vec<str> = []
+    if object is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !allowed.contains(keys.get(i)) { unknown.push(keys.get(i).clone()) }
+        }
+    }
+    if unknown.is_empty() { return }
+    fail invalid("unknown $label field(s): ${sorted_py_list(unknown)}")
+}
+
+priv fn keyed_object(raw: std.json.Value, allowed: Vec<str>, label: str) fails { Invalid } {
+    require_object(raw, label)?
+    check_keys(raw, allowed, label)?
+}
+
+priv fn required_str(object: std.json.Value, key: str, label: str) -> str fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { fail invalid("$label $key is required") }
+    found.as_str() ?? fail invalid("$label $key must be a string")
+}
+
+priv fn string_or(object: std.json.Value, key: str, default: str, label: str) -> str fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { return default.clone() }
+    found.as_str() ?? fail invalid("$label $key must be a string")
+}
+
+priv fn optional_str(object: std.json.Value, key: str, label: str) -> str fails { Invalid } {
+    string_or(object, key, "", label)?
+}
+
+priv fn optional_bool(object: std.json.Value, key: str, default: bool, label: str) -> bool fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { return default }
+    found.as_bool() ?? fail invalid("$label $key must be a boolean")
+}
+
+priv fn string_list(object: std.json.Value, key: str, label: str) -> Vec<str> fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { return [] }
+    let .List { items } = found else { fail invalid("$label $key must be a list") }
+    let out: Vec<str> = []
+    for i in 0..items.len() { out.push(items.get(i).as_str() ?? fail invalid("$label $key items must be strings")) }
+    out
+}
+
+priv fn string_values(items: Vec<str>) -> std.json.Value { list_value([string(entry) for entry in items]) }
+
+priv fn identifier(object: std.json.Value, key: str, label: str) -> std.json.Value fails { Invalid } {
+    let content = member(object, key).as_str() ?? ""
+    if content == "" { fail invalid("$label $key must be a non-empty string") }
+    .Str { value: content }
+}
+
+priv fn text_or(object: std.json.Value, key: str, default: str, label: str) -> std.json.Value fails { Invalid } {
+    .Str { value: string_or(object, key, default, label)? }
+}
+
+priv fn flag_or(object: std.json.Value, key: str, default: bool, label: str) -> std.json.Value fails { Invalid } {
+    .Bool { value: optional_bool(object, key, default, label)? }
+}
+
+priv fn number_or(object: std.json.Value, key: str, default: str, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(found) = object.get_view(key) else {
+        return .Number { value: std.json.Number { text: default.clone() } }
+    }
+    if !found.is_number() { fail invalid("$label $key must be a number") }
+    found.to_owned()
+}
+
+priv fn numeric(value: std.json.Value) -> f64 {
+    if value is .Number { value: number } { number_value(number.text) } else { std.f64.NAN }
+}
+
+priv fn enum_or(object: std.json.Value, key: str, allowed: Vec<str>, default: Option<str>, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(found) = object.get_view(key) else {
+        let .Some(content) = default else { fail invalid("$label $key is required") }
+        return string(content)
+    }
+    let .Some(content) = found.as_str() else { fail invalid("$label $key is required") }
+    if !allowed.contains(content) { fail invalid("$label $key ${py_str(content)} is not allowed") }
+    .Str { value: content }
+}
+
+priv fn string_items(object: std.json.Value, key: str, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { return list_value([]) }
+    let .List { items } = found else { fail invalid("$label $key must be a list of strings") }
+    for i in 0..items.len() {
+        if !items.get(i).is_str() { fail invalid("$label $key must be a list of strings") }
+    }
+    found.to_owned()
+}
+
+priv fn scalar_items(object: std.json.Value, key: str, label: str) -> std.json.Value fails { Invalid } {
+    let .Some(found) = object.get_view(key) else { return list_value([]) }
+    let .List { items } = found else { fail invalid("$label $key must contain scalars") }
+    for i in 0..items.len() {
+        if !is_scalar_or_null(items.get(i)) { fail invalid("$label $key must contain scalars") }
+    }
+    found.to_owned()
+}
+
+priv fn parsed_items<E>(
+    object: std.json.Value,
+    key: str,
+    label: str,
+    parse: (std.json.Value) -> std.json.Value fails E,
+) -> std.json.Value fails { Invalid, E } {
+    let .Some(found) = object.get_view(key) else { return list_value([]) }
+    let .List { items } = found else { fail invalid("$label $key must be a list") }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(parse(items.get(i))?) }
+    .List { items: out }
+}
+
+priv fn safe_properties(object: std.json.Value, key: str, context: str) -> std.json.Value fails { Invalid } {
+    let .Some(properties) = object.get_view(key) else { return Record.new().finish() }
+    scan_properties(properties, context)?
+    properties.to_owned()
+}
+
+priv fn nested_or<E>(
+    object: std.json.Value,
+    key: str,
+    label: str,
+    parse: (std.json.Value) -> std.json.Value fails E,
+) -> std.json.Value fails { Invalid, E } {
+    let .Some(found) = present(object, key) else { return parse(Record.new().finish())? }
+    if !found.is_object() { fail invalid("$label $key must be an object or null") }
+    parse(found)?
+}

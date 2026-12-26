@@ -1,0 +1,282 @@
+namespace dv.service_sources
+
+pub const MAX_PREPARATION_BODY: u64 = 17039360
+pub const MAX_PREPARATION_STEPS: u64 = 64
+pub const MAX_STEPS_JSON_BYTES: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum PreparationAction {
+    Preview
+    Create
+    Reimport
+    Recipe
+}
+
+pub fn PreparationAction.parse(value: str) -> Option<PreparationAction> {
+    match value {
+        "preview" => .Some(PreparationAction.Preview),
+        "create" => .Some(PreparationAction.Create),
+        "reimport" => .Some(PreparationAction.Reimport),
+        "recipe" => .Some(PreparationAction.Recipe),
+        _ => .None,
+    }
+}
+
+pub struct PreparationRequest {
+    pub action: PreparationAction
+    pub source_id: Option<str>
+    pub csv_text: Option<str>
+    pub tables: std.BTreeMap<str, str>
+    pub steps: Vec<std.json.Value>
+    pub limit: Option<u64>
+    pub offset: Option<u64>
+    pub base_version: Option<i64>
+    pub base_checksum: Option<str>
+}
+
+pub struct PreparationPreview {
+    pub schema: std.json.Value
+    pub rows: std.json.Value
+    pub row_count: u64
+    pub next_offset: Option<u64>
+}
+
+pub struct RecipeResponse {
+    pub source_id: str
+    pub steps: Vec<std.json.Value>
+}
+
+pub struct PreparedCommitPayload {
+    pub source_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub csv_text: str
+    pub create_schema: Option<Vec<PhysicalField>>
+    pub retyped: Vec<PhysicalField>
+    pub preparation: RecipeResponse
+    pub input_sha256: str
+}
+
+pub enum PreparationResponse {
+    Preview { page: PreparationPreview }
+    Commit { payload: PreparedCommitPayload }
+}
+
+pub fn PreparationPreview.to_json_value(page: PreparationPreview) -> std.json.Value {
+    let out = std.json.object()
+    out.push("schema", page.schema.clone())
+    out.push("rows", page.rows.clone())
+    out.push("row_count", std.json.Value.from_u64(page.row_count))
+    out.push("next_offset", if page.next_offset is .Some(next) { std.json.Value.from_u64(next) } else { .Null })
+    out.finish()
+}
+
+priv fn value_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(value.clone()) }
+    .List { items }
+}
+
+pub fn RecipeResponse.to_json_value(recipe: RecipeResponse) -> std.json.Value {
+    let out = std.json.object()
+    out.push("source_id", text_value(recipe.source_id))
+    out.push("steps", value_list(recipe.steps))
+    out.finish()
+}
+
+pub fn validate_preparation_source_id(source_id: str) fails { dv.service_core.ServiceError } {
+    if !is_valid_source_name(source_id) || is_pgsrc_id(source_id) { fail refused("Invalid source_id.") }
+}
+
+priv fn natural_number(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    if !all_digits(number.text) { return .None }
+    try std.num.parse_u64(number.text)
+}
+
+priv fn signed_number(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    if !all_digits(if number.text.starts_with("-") { number.text[1..] } else { number.text[..] }) { return .None }
+    try std.num.parse_i64(number.text)
+}
+
+priv fn page_number(body: std.json.Value, key: str) -> Option<u64> fails { dv.service_core.ServiceError } {
+    let .Some(found) = body.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(natural_number(found) ?? fail refused("Invalid $key."))
+}
+
+priv fn needed_text(body: std.json.Value, key: str, message: str) -> str fails { dv.service_core.ServiceError } {
+    let .Some(found) = body.get_view(key) else { fail refused(message) }
+    found.as_str() ?? fail refused(message)
+}
+
+priv fn check_keys(body: std.json.Value, writes: bool) fails { dv.service_core.ServiceError } {
+    let .Object { keys, .. } = body else { fail refused("Unexpected field in preparation request.") }
+    for i in 0..keys.len() {
+        let allowed = match keys.get(i) {
+            "action" | "csv_text" | "tables" | "steps" | "limit" | "offset" => true,
+            "source_id" | "base_version" | "base_checksum" => writes,
+            _ => false,
+        }
+        if !allowed { fail refused("Unexpected field in preparation request.") }
+    }
+}
+
+priv fn auxiliary_tables(body: std.json.Value) -> std.BTreeMap<str, str> fails { dv.service_core.ServiceError } {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(raw) = body.get_view("tables") else { return out }
+    let .Object { keys, values } = raw else { fail refused("tables must be an object.") }
+    for i in 0..keys.len() { out.insert(keys.get(i).clone(), values.get(i).as_str() ?? fail refused("Auxiliary table values must be strings.")) }
+    out
+}
+
+priv fn requested_steps(body: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    let .Some(raw) = body.get_view("steps") else { return out }
+    let .List { items } = raw else { fail refused("steps must be an array.") }
+    if items.len() > MAX_PREPARATION_STEPS { fail refused("The request exceeds 64 steps.") }
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+pub fn PreparationRequest.from_json_object(body: std.json.Value) -> PreparationRequest fails { dv.service_core.ServiceError } {
+    let action = PreparationAction.parse(needed_text(body, "action", "Invalid preparation action.")?) ?? fail refused("Invalid preparation action.")
+    let request = PreparationRequest {
+        action, source_id: .None, csv_text: .None, tables: std.BTreeMap.new<str, str>(), steps: [], limit: .None, offset: .None, base_version: .None, base_checksum: .None,
+    }
+    if action == .Recipe {
+        let exact = body is .Object { keys, .. } && keys.len() == 2 && body.get_view("source_id").is_some()
+        if !exact { fail refused("Recipe requests accept only action and source_id.") }
+        let source_id = needed_text(body, "source_id", "Invalid source_id.")?
+        validate_preparation_source_id(source_id)?
+        request.source_id = .Some(source_id)
+        return request
+    }
+    let writes = action != .Preview
+    check_keys(body, writes)?
+    if writes {
+        let source_id = needed_text(body, "source_id", "Invalid source_id.")?
+        validate_preparation_source_id(source_id)?
+        let .Some(raw_version) = body.get_view("base_version") else { fail refused("Invalid base_version.") }
+        let version = signed_number(raw_version) ?? fail refused("Invalid base_version.")
+        if version < 1 { fail refused("Invalid base_version.") }
+        let checksum = needed_text(body, "base_checksum", "Invalid base_checksum.")?
+        validate_sha256(checksum)?
+        request.source_id = .Some(source_id)
+        request.base_version = .Some(version)
+        request.base_checksum = .Some(checksum)
+    }
+    request.csv_text = .Some(needed_text(body, "csv_text", "csv_text must be a string.")?)
+    request.tables = auxiliary_tables(body)?
+    request.steps = requested_steps(body)?
+    request.limit = page_number(body, "limit")?
+    request.offset = page_number(body, "offset")?
+    request
+}
+
+pub fn fetch_recipe(tenant_id: str, project_id: str, principal_id: str, source_id: str) -> RecipeResponse needs { sql.Db } fails { dv.service_core.ServiceError } {
+    validate_preparation_source_id(source_id)?
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> {
+        tx.scalar<str>(
+            "SELECT preparation FROM authoring_mutations WHERE tenant_id=$$1::text AND project_id=$$2::text AND created_by=$$3::text AND preparation IS NOT NULL AND preparation->>'source_id'=$$4::text ORDER BY base_version DESC LIMIT 1",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(principal_id), sql.text(source_id)],
+        )?
+    })?
+    let recipe = RecipeResponse { source_id: source_id.clone(), steps: [] }
+    let .Some(text) = found else { return recipe }
+    let saved = stored_json(text)?
+    if saved.get_view("source_id") is .Some(id) { recipe.source_id = id.as_str() ?? source_id.clone() }
+    if saved.get_view("steps") is .Some(steps) && steps is .List { items } { for i in 0..items.len() { recipe.steps.push(items.get(i).clone()) } }
+    recipe
+}
+
+priv fn invalid_preparation(code: str, step_index: Option<u64>, reason: str) -> dv.service_core.ServiceError {
+    let message = if step_index is .Some(index) { "$code (step_index=$index) $reason" } else { code.clone() }
+    dv.service_core.ServiceError.new(message, 400, "INVALID_STEP")
+}
+
+priv fn check_write(request: PreparationRequest, idempotency_key: str) fails { dv.service_core.ServiceError } {
+    if idempotency_key.is_empty() || idempotency_key.len() > 255 { fail refused("A bounded idempotency key is required.") }
+    let version = request.base_version ?? 0
+    if version < 1 { fail refused("Invalid base_version.") }
+    let .Some(checksum) = request.base_checksum else { fail refused("Invalid base_checksum.") }
+    validate_sha256(checksum)?
+    let .Some(source_id) = request.source_id else { fail refused("Invalid source_id.") }
+    validate_preparation_source_id(source_id)?
+}
+
+priv fn typed_steps(steps: Vec<std.json.Value>) -> Vec<dv.data_prep.Step> fails { dv.service_core.ServiceError } {
+    let out: Vec<dv.data_prep.Step> = []
+    for i in 0..steps.len() {
+        out.push(dv.data_prep.parse_step(steps[i]) ?? fail invalid_preparation("invalid_step", .Some(i), "A field is missing, unknown or has an invalid value."))
+    }
+    out
+}
+
+priv fn prepared_schema(schema: std.json.Value) -> Vec<PhysicalField> fails { dv.service_core.ServiceError } {
+    let cleaned = std.buf.new<std.json.Value>()
+    if schema is .List { items } {
+        for i in 0..items.len() {
+            let .Object { keys, values } = items.get(i) else { continue }
+            let out = std.json.object()
+            for at in 0..keys.len() { if keys.get(at) != "suggested_type" { out.push(keys.get(at), values.get(at).clone()) } }
+            cleaned.push(out.finish())
+        }
+    }
+    validate_schema(.List { items: cleaned })?
+}
+
+priv fn changes_type(steps: Vec<std.json.Value>, column: str) -> bool {
+    for step in steps { if member_text(step, "op") == "change_type" && member_text(step, "column") == column { return true } }
+    false
+}
+
+priv fn input_digest(request: PreparationRequest, csv_text: str) -> str fails { dv.service_core.ServiceError } {
+    let tables = std.json.object()
+    for (alias, text) in request.tables.entries_cloned() { tables.push(alias, text_value(text)) }
+    let inputs = std.json.object()
+    inputs.push("csv_text", text_value(csv_text))
+    inputs.push("tables", tables.finish())
+    inputs.push("steps", value_list(request.steps))
+    sha256_hex(canonical_json_bytes(inputs.finish())?.view_of())
+}
+
+priv fn unavailable(detail: str) -> dv.service_core.ServiceError { preparation_unavailable_error("Data preparation $detail") }
+
+pub fn prepare(request: PreparationRequest, idempotency_key: str) -> PreparationResponse fails { dv.service_core.ServiceError } {
+    let .Some(csv_text) = request.csv_text else { fail refused("csv_text must be a string.") }
+    if request.steps.len() > MAX_PREPARATION_STEPS { fail refused("The request exceeds 64 steps.") }
+    let writes = request.action == .Create || request.action == .Reimport
+    if writes { check_write(request, idempotency_key)? }
+    let combined = csv_text.len()
+    for (_, text) in request.tables.entries_cloned() { combined += text.len() }
+    if canonical_json_bytes(value_list(request.steps))?.len() > MAX_STEPS_JSON_BYTES || combined > dv.data_prep.MAX_SOURCE_BYTES {
+        fail budget_error("Preparation inputs exceed the import byte budget.")
+    }
+    let limit = if writes { 1 } else { request.limit ?? 10 }
+    let offset = if writes { 0 } else { request.offset ?? 0 }
+    let input = dv.data_prep.Request.new(csv_text, request.tables, typed_steps(request.steps)?, limit, offset, writes)
+    let raw = dv.data_prep.transform(input) catch { problem => fail invalid_preparation(problem.code, problem.step_index, problem.message) }
+    let text = raw.to_str() ?? fail unavailable("returned invalid output.")
+    let output = try { std.json.Value.parse(text)? } catch { _ => fail unavailable("returned invalid output.") }
+    let .Some(schema) = output.get_view("schema") else { fail unavailable("returned invalid schema.") }
+    let .Some(rows) = output.get_view("rows") else { fail unavailable("returned invalid rows.") }
+    let .Some(counted) = output.get_view("row_count") else { fail unavailable("returned invalid row_count.") }
+    let row_count = natural_number(counted) ?? fail unavailable("returned invalid row_count.")
+    let .Some(next) = output.get_view("next_offset") else { fail unavailable("returned invalid next_offset.") }
+    if !writes { return .Preview { page: PreparationPreview { schema: schema.to_owned(), rows: rows.to_owned(), row_count, next_offset: natural_number(next) } } }
+    let .Some(written) = output.get_view("csv_text") else { fail unavailable("did not emit CSV text.") }
+    let fields = prepared_schema(schema)?
+    let retyped: Vec<PhysicalField> = [field.clone() for field in fields if field.physical_type != .String || changes_type(request.steps, field.name)]
+    let source_id = (request.source_id ?? "").clone()
+    let creates = request.action == .Create
+    .Commit {
+        payload: PreparedCommitPayload {
+            source_id: source_id.clone(), base_version: request.base_version ?? 0, base_checksum: (request.base_checksum ?? "").clone(),
+            csv_text: written.as_str() ?? fail unavailable("did not emit CSV text."),
+            create_schema: if creates { .Some(fields) } else { .None }, retyped: if creates { [] } else { retyped },
+            preparation: RecipeResponse { source_id: source_id.clone(), steps: request.steps.clone() }, input_sha256: input_digest(request, csv_text)?,
+        }
+    }
+}

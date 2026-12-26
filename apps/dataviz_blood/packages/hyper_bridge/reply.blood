@@ -1,0 +1,211 @@
+namespace dv.hyper_bridge
+
+priv struct Reply {
+    bytes: Vec<u8>
+    at: u64
+}
+
+priv fn reply_of(move bytes: Vec<u8>) -> Reply { Reply { bytes, at: 0 } }
+
+priv fn fault(message: str) -> dv.service_hydration.HyperFault { dv.service_hydration.HyperFault { message: message.clone() } }
+
+priv fn malformed() -> dv.service_hydration.HyperFault { fault("protocol error: the Hyper bridge sent a malformed reply") }
+
+priv fn advance(mut reply: Reply, size: u64) -> u64 fails { dv.service_hydration.HyperFault } {
+    if size > reply.bytes.len() - reply.at { fail malformed() }
+    let start = reply.at
+    reply.at += size
+    start
+}
+
+priv fn read_byte(mut reply: Reply) -> u8 fails { dv.service_hydration.HyperFault } {
+    let at = advance(mut reply, 1)?
+    reply.bytes[at]
+}
+
+priv fn read_flag(mut reply: Reply) -> bool fails { dv.service_hydration.HyperFault } {
+    match read_byte(mut reply)? {
+        0 => false
+        1 => true
+        _ => fail malformed()
+    }
+}
+
+priv fn read_word(mut reply: Reply) -> u64 fails { dv.service_hydration.HyperFault } {
+    let at = advance(mut reply, 8)?
+    std.bytes.load_u64_le(reply.bytes, at)
+}
+
+priv fn read_signed(mut reply: Reply) -> i64 fails { dv.service_hydration.HyperFault } { read_word(mut reply)?.cast_signed() }
+
+priv fn read_size(mut reply: Reply) -> u64 fails { dv.service_hydration.HyperFault } {
+    let at = advance(mut reply, 4)?
+    std.bytes.load_u32_le(reply.bytes, at).to_u64()
+}
+
+priv fn text_at(bytes: Vec<u8>, at: u64, size: u64) -> str fails { dv.service_hydration.HyperFault } {
+    std.text.from_utf8_slice(bytes[at..at + size]) catch { std.Malformed { .. } => fail malformed() }
+}
+
+priv fn read_text(mut reply: Reply) -> str fails { dv.service_hydration.HyperFault } {
+    let size = read_size(mut reply)?
+    let at = advance(mut reply, size)?
+    text_at(reply.bytes, at, size)?
+}
+
+priv fn finish(reply: Reply) fails { dv.service_hydration.HyperFault } {
+    if reply.at != reply.bytes.len() { fail malformed() }
+}
+
+priv fn read_texts(mut reply: Reply) -> Vec<str> fails { dv.service_hydration.HyperFault } {
+    let out: Vec<str> = []
+    for _ in 0..read_size(mut reply)? { out.push(read_text(mut reply)?) }
+    out
+}
+
+priv fn read_columns(mut reply: Reply) -> Vec<dv.service_hydration.HyperColumn> fails { dv.service_hydration.HyperFault } {
+    let out: Vec<dv.service_hydration.HyperColumn> = []
+    for _ in 0..read_size(mut reply)? {
+        let name = read_text(mut reply)?
+        let type_name = read_text(mut reply)?
+        out.push(dv.service_hydration.HyperColumn { name, type_name, nullable: read_flag(mut reply)? })
+    }
+    out
+}
+
+priv struct Shape {
+    shapes: Vec<dv.service_hydration.ColumnData>
+    nullable: Vec<bool>
+}
+
+priv fn read_shape(mut reply: Reply) -> Shape fails { dv.service_hydration.HyperFault } {
+    let out = Shape { shapes: [], nullable: [] }
+    for _ in 0..read_size(mut reply)? {
+        let kind = read_byte(mut reply)?
+        out.nullable.push(read_flag(mut reply)?)
+        let precision = read_byte(mut reply)?
+        let scale = read_byte(mut reply)?
+        let zone = read_text(mut reply)?
+        out.shapes.push(match kind {
+            0 => dv.service_hydration.ColumnData.Null { rows: 0 }
+            1 => dv.service_hydration.ColumnData.Bool { values: [] }
+            2 => dv.service_hydration.ColumnData.Int64 { values: [] }
+            3 => dv.service_hydration.ColumnData.Float64 { values: [] }
+            4 => dv.service_hydration.ColumnData.Utf8 { values: [] }
+            5 => dv.service_hydration.ColumnData.Date32 { values: [] }
+            6 => dv.service_hydration.ColumnData.TimestampMicros { values: [] }
+            7 => dv.service_hydration.ColumnData.Decimal { values: [], precision, scale }
+            8 => dv.service_hydration.ColumnData.Binary { values: [] }
+            9 => dv.service_hydration.ColumnData.TimeMicros { values: [] }
+            10 => dv.service_hydration.ColumnData.ZonedMicros { values: [], zone }
+            11 => dv.service_hydration.ColumnData.Interval { values: [] }
+            _ => fail malformed()
+        })
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Validity {
+    has_nulls: bool
+    at: u64
+}
+
+priv fn read_validity(mut reply: Reply, rows: u64) -> Validity fails { dv.service_hydration.HyperFault } {
+    let has_nulls = read_flag(mut reply)?
+    let size: u64 = if has_nulls { rows / 8 + (if rows % 8 == 0 { 0u64 } else { 1u64 }) } else { 0 }
+    Validity { has_nulls, at: advance(mut reply, size)? }
+}
+
+priv fn is_known(bytes: Vec<u8>, validity: Validity, row: u64) -> bool {
+    !validity.has_nulls || (bytes[validity.at + row / 8] >> (row % 8).to_u8()) & 1 == 1
+}
+
+priv fn fixed<T>(mut reply: Reply, rows: u64, width: u64, value: (Vec<u8>, u64) -> T) -> Vec<Option<T>> fails { dv.service_hydration.HyperFault } {
+    let validity = read_validity(mut reply, rows)?
+    let start = advance(mut reply, std.u64.saturating_mul(rows, width))?
+    let out = Vec.with_capacity<Option<T>>(rows)
+    for row in 0..rows {
+        out.push(if is_known(reply.bytes, validity, row) { Option<T>.Some(value(reply.bytes, start + row * width)) } else { Option<T>.None })
+    }
+    out
+}
+
+priv fn read_strings(mut reply: Reply, rows: u64) -> Vec<Option<str>> fails { dv.service_hydration.HyperFault } {
+    let validity = read_validity(mut reply, rows)?
+    let sizes = advance(mut reply, std.u64.saturating_mul(rows, 4))?
+    let out = Vec.with_capacity<Option<str>>(rows)
+    for row in 0..rows {
+        let size = std.bytes.load_u32_le(reply.bytes, sizes + row * 4).to_u64()
+        let at = advance(mut reply, size)?
+        out.push(if is_known(reply.bytes, validity, row) { Option<str>.Some(text_at(reply.bytes, at, size)?) } else { Option<str>.None })
+    }
+    out
+}
+
+priv fn read_blobs(mut reply: Reply, rows: u64) -> Vec<Option<Vec<u8>>> fails { dv.service_hydration.HyperFault } {
+    let validity = read_validity(mut reply, rows)?
+    let sizes = advance(mut reply, std.u64.saturating_mul(rows, 4))?
+    let out = Vec.with_capacity<Option<Vec<u8>>>(rows)
+    for row in 0..rows {
+        let size = std.bytes.load_u32_le(reply.bytes, sizes + row * 4).to_u64()
+        let at = advance(mut reply, size)?
+        out.push(if is_known(reply.bytes, validity, row) { Option<Vec<u8>>.Some(std.slice.to_vec<u8>(reply.bytes[at..at + size])) } else { Option<Vec<u8>>.None })
+    }
+    out
+}
+
+priv fn read_values(mut reply: Reply, shape: dv.service_hydration.ColumnData, rows: u64) -> dv.service_hydration.ColumnData fails { dv.service_hydration.HyperFault } {
+    let kind = read_byte(mut reply)?
+    match shape {
+        .Null { .. } if kind == 0 => .Null { rows }
+        .Bool { .. } if kind == 1 => .Bool { values: fixed<bool>(mut reply, rows, 1, { bytes, at => bytes[at] != 0 })? }
+        .Int64 { .. } if kind == 2 => .Int64 { values: fixed<i64>(mut reply, rows, 8, { bytes, at => std.bytes.load_i64_le(bytes, at) })? }
+        .Float64 { .. } if kind == 3 => .Float64 { values: fixed<f64>(mut reply, rows, 8, { bytes, at => std.f64.from_bits(std.bytes.load_u64_le(bytes, at)) })? }
+        .Utf8 { .. } if kind == 4 => .Utf8 { values: read_strings(mut reply, rows)? }
+        .Date32 { .. } if kind == 5 => .Date32 { values: fixed<i32>(mut reply, rows, 4, { bytes, at => std.bytes.load_i32_le(bytes, at) })? }
+        .TimestampMicros { .. } if kind == 6 => .TimestampMicros { values: fixed<i64>(mut reply, rows, 8, { bytes, at => std.bytes.load_i64_le(bytes, at) })? }
+        .Decimal { precision, scale, .. } if kind == 7 => .Decimal {
+            values: fixed<dv.wide.Wide>(mut reply, rows, 16, { bytes, at => dv.wide.Wide { low: std.bytes.load_u64_le(bytes, at), high: std.bytes.load_i64_le(bytes, at + 8) } })?,
+            precision,
+            scale,
+        }
+        .Binary { .. } if kind == 8 => .Binary { values: read_blobs(mut reply, rows)? }
+        .TimeMicros { .. } if kind == 9 => .TimeMicros { values: fixed<i64>(mut reply, rows, 8, { bytes, at => std.bytes.load_i64_le(bytes, at) })? }
+        .ZonedMicros { zone, .. } if kind == 10 => .ZonedMicros { values: fixed<i64>(mut reply, rows, 8, { bytes, at => std.bytes.load_i64_le(bytes, at) })?, zone: zone.clone() }
+        .Interval { .. } if kind == 11 => .Interval {
+            values: fixed<dv.service_hydration.CalendarSpan>(mut reply, rows, 16, { bytes, at =>
+                dv.service_hydration.CalendarSpan {
+                    months: std.bytes.load_i32_le(bytes, at),
+                    days: std.bytes.load_i32_le(bytes, at + 4),
+                    nanos: std.bytes.load_i64_le(bytes, at + 8),
+                }
+            })?
+        }
+        _ => fail malformed()
+    }
+}
+
+priv fn read_batch(mut reply: Reply, shapes: Vec<dv.service_hydration.ColumnData>) -> Option<dv.service_hydration.TypedTable> fails { dv.service_hydration.HyperFault } {
+    if !read_flag(mut reply)? {
+        finish(reply)?
+        return .None
+    }
+    let rows = read_word(mut reply)?
+    if read_size(mut reply)? != shapes.len() { fail malformed() }
+    let data: Vec<dv.service_hydration.ColumnData> = []
+    for shape in shapes { data.push(read_values(mut reply, shape, rows)?) }
+    finish(reply)?
+    .Some(dv.service_hydration.TypedTable.new([], move data, rows))
+}
+
+priv fn packed(parameters: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (name, value) in parameters {
+        for text in [name.clone(), value.clone()] {
+            out.push_u32_le(text.len().to_u32())
+            out.push_str(text)
+        }
+    }
+    out.into_vec()
+}

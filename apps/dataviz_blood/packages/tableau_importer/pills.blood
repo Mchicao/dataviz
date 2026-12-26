@@ -1,0 +1,251 @@
+namespace dv.tableau_importer
+
+priv struct DatePart {
+    token: str
+    label: str
+    caption: str
+    formula: str
+}
+
+priv const DATE_PARTS: [DatePart; 12] = [
+    DatePart { token: "yr", label: "year", caption: "Year of", formula: "YEAR({})" },
+    DatePart { token: "qr", label: "quarter", caption: "Quarter of", formula: "QUARTER({})" },
+    DatePart { token: "mn", label: "month", caption: "Month of", formula: "MONTH({})" },
+    DatePart { token: "dy", label: "day", caption: "Day of", formula: "DAY({})" },
+    DatePart { token: "tyr", label: "year start", caption: "Year of", formula: "DATETRUNC('year', {})" },
+    DatePart { token: "tqr", label: "quarter start", caption: "Quarter of", formula: "DATETRUNC('quarter', {})" },
+    DatePart { token: "tmn", label: "month start", caption: "Month of", formula: "DATETRUNC('month', {})" },
+    DatePart { token: "my", label: "month start", caption: "Month of", formula: "DATETRUNC('month', {})" },
+    DatePart { token: "twk", label: "week start", caption: "Week of", formula: "DATETRUNC('week', {}, '<start>')" },
+    DatePart { token: "tdy", label: "date", caption: "Day of", formula: "DATETRUNC('day', {})" },
+    DatePart { token: "mdy", label: "date", caption: "Day of", formula: "DATETRUNC('day', {})" },
+    DatePart { token: "md", label: "date", caption: "Day of", formula: "DATETRUNC('day', {})" },
+]
+
+priv const AGGREGATES: [str; 16] = [
+    "attr", "avg", "cnt", "cntd", "count", "ctd", "max", "med", "median", "min", "std", "stp", "sum", "usr", "var", "vrp",
+]
+
+priv fn listed(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted { return true }
+    }
+    false
+}
+
+priv fn date_part(token: str) -> Option<u64> {
+    for i in 0..DATE_PARTS.len() {
+        if DATE_PARTS[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find(text: str, wanted: str, from: u64) -> Option<u64> {
+    if from > text.len() { return .None }
+    (try text.find_from(wanted, from)).ok()
+}
+
+priv fn last(text: str, wanted: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while find(text, wanted, from) is .Some(at) {
+        found = .Some(at)
+        from = at + 1
+    }
+    found
+}
+
+priv struct Reference {
+    start: u64
+    end: u64
+    owner: Option<str>
+    name: str
+}
+
+priv fn bracket_end(text: str, open: u64) -> Option<u64> {
+    let .Some(close) = find(text, "]", open + 1) else { return .None }
+    if close == open + 1 { .None } else { .Some(close) }
+}
+
+priv fn pill_end(text: str, open: u64) -> Option<u64> {
+    let at = open + 1
+    let paired: Option<u64> = .None
+    while at < text.len() {
+        if text.byte(at) != ']' {
+            at += 1
+        } else if at + 1 < text.len() && text.byte(at + 1) == ']' {
+            if at > open + 1 { paired = .Some(at) }
+            at += 2
+        } else {
+            return if at == open + 1 { .None } else { .Some(at) }
+        }
+    }
+    paired
+}
+
+priv fn qualified_at(text: str, open: u64) -> Option<Reference> {
+    let .Some(close) = bracket_end(text, open) else { return .None }
+    if !text.matches_at(close, "].[") { return .None }
+    let .Some(end) = pill_end(text, close + 2) else { return .None }
+    .Some(Reference {
+        start: open,
+        end: end + 1,
+        owner: .Some(text[open + 1..close].clone()),
+        name: text[close + 3..end].clone(),
+    })
+}
+
+priv fn qualified(text: str) -> Option<Reference> {
+    let at: u64 = 0
+    while find(text, "[", at) is .Some(open) {
+        if qualified_at(text, open) is .Some(found) { return .Some(found) }
+        let .Some(close) = find(text, "]", open + 1) else { break }
+        at = close + 1
+    }
+    .None
+}
+
+priv fn references(text: str) -> Vec<Reference> {
+    let out: Vec<Reference> = []
+    let at: u64 = 0
+    while find(text, "[", at) is .Some(open) {
+        if qualified_at(text, open) is .Some(found) {
+            at = found.end
+            out.push(move found)
+            continue
+        }
+        if find(text, "]", open + 1).is_none() { break }
+        at = open + 1
+        if pill_end(text, open) is .Some(close) {
+            at = close + 1
+            out.push(Reference { start: open, end: at, owner: .None, name: text[open + 1..close].clone() })
+        }
+    }
+    out
+}
+
+priv fn unique(values: Vec<str>) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    let out: Vec<str> = []
+    for value in values {
+        if seen.contains(value) { continue }
+        seen.insert(value.clone(), ())
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn refs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for found in references(text) { out.push(found.name.clone()) }
+    unique(out)
+}
+
+priv fn last_ref(text: str) -> Option<str> {
+    let found = refs(text)
+    found.try_pop()
+}
+
+priv fn is_decimal(text: str) -> bool {
+    for c in text.chars() {
+        if dv.pycompat.decimal(c).is_none() { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn is_pill_kind(text: str) -> bool { text == "nk" || text == "ok" || text == "qk" }
+
+priv fn pill_kind_at(body: str) -> Option<u64> {
+    let .Some(colon) = last(body, ":") else { return .None }
+    let tail = body[colon + 1..].clone()
+    if is_pill_kind(tail) { return if colon == 0 { .None } else { .Some(colon) } }
+    if !is_decimal(tail) { return .None }
+    let head = body[0..colon].clone()
+    let .Some(previous) = last(head, ":") else { return .None }
+    if previous == 0 || !is_pill_kind(head[previous + 1..].clone()) { return .None }
+    .Some(previous)
+}
+
+priv struct Pill {
+    prefix: str
+    base: str
+    kind: str
+}
+
+priv fn pill_of(body: str) -> Option<Pill> {
+    let .Some(colon) = find(body, ":", 0) else { return .None }
+    let rest = body[colon + 1..].clone()
+    let .Some(at) = pill_kind_at(rest) else { return .None }
+    let base = rest[0..at].clone()
+    let kind = rest[at + 1..].clone()
+    .Some(Pill { prefix: body[0..colon].clone(), base, kind })
+}
+
+priv fn pill_prefix(text: str) -> Option<str> {
+    if !text.ends_with("]") { return .None }
+    let .Some(open) = last(text, "[") else { return .None }
+    let body = text[open + 1..text.len() - 1].clone()
+    if body.contains("]") { return .None }
+    let .Some(pill) = pill_of(body) else { return .None }
+    if pill.prefix.is_empty() { return .None }
+    for i in 0..pill.prefix.len() {
+        if !std.text.is_ascii_alpha(pill.prefix.byte(i)) { return .None }
+    }
+    .Some(pill.prefix.clone())
+}
+
+priv fn dated(mut s: State, text: str, with_year: bool) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let at: u64 = 0
+    while find(text, "[", at) is .Some(open) {
+        at = open + 1
+        let .Some(close) = find(text, "]", at) else { break }
+        let body = text[at..close].clone()
+        if body.contains("[") { continue }
+        at = close + 1
+        let .Some(pill) = pill_of(body) else { continue }
+        let .Some(part) = date_part(pill.prefix) else { continue }
+        if !with_year && pill.prefix == "yr" { continue }
+        s.date_fields.insert((pill.base.clone(), part), ())
+        out.push(text[copied..open])
+        out.push("[none:${pill.base} (${DATE_PARTS[part].label}):${pill.kind}]")
+        copied = at
+    }
+    out.push(text[copied..])
+    out
+}
+
+priv fn is_dimension_pill(reference: str) -> bool {
+    let start = match last(reference, "].[") {
+        .Some(at) => at + 3,
+        .None => 0,
+    }
+    let pill = reference[start..].clone()
+    let .Some(colon) = find(pill, ":", 0) else { return false }
+    colon > 0 && !listed(AGGREGATES, pill[0..colon].clone())
+}
+
+priv fn is_virtual_pill(pill: str) -> bool {
+    pill.starts_with(":") || pill.ends_with("(generated)") || pill == "Measure Values" || pill == "Multiple Values"
+}
+
+priv struct Blend {
+    primary: str
+    sources: Vec<str>
+}
+
+priv fn owned_refs(text: str, blend: Option<Blend>) -> Vec<str> {
+    let .Some(mixed) = blend else { return refs(text) }
+    let out: Vec<str> = []
+    for found in references(text) {
+        let whole = text[found.start..found.end].clone()
+        let owner = match last(whole, "].[") {
+            .Some(at) => dv.tableau_parser.trim_start_byte(whole[0..at].clone(), '['),
+            .None => "",
+        }
+        let is_secondary = owner != mixed.primary && mixed.sources.contains(owner)
+        out.push(if is_secondary && !is_virtual_pill(found.name) { move whole } else { found.name.clone() })
+    }
+    unique(out)
+}

@@ -1,0 +1,255 @@
+namespace dv.dataviz_worker
+
+priv struct Link {
+    left: std.json.Value
+    right: std.json.Value
+    read: std.json.Value
+}
+
+priv struct Alias {
+    key: std.json.Value
+    label: std.json.Value
+}
+
+priv struct Linker {
+    document: dv.service_migration.SourceAst
+    model: std.json.Value
+    known: std.BTreeMap<str, Vec<Link>>
+}
+
+priv struct Placement {
+    prefix: str
+    name: str
+}
+
+priv fn linker(document: dv.service_migration.SourceAst, model: std.json.Value) -> Linker {
+    Linker { document: document.clone(), model: model.clone(), known: std.BTreeMap.new<str, Vec<Link>>() }
+}
+
+priv fn plain_link(left: std.json.Value, read: std.json.Value) -> Link { Link { left: left.clone(), right: read.clone(), read: read.clone() } }
+
+priv fn Link.reads(link: Link, prefix: str, name: str) -> bool {
+    if !is_kind(link.left, "func") { return prefix == "none" && is_text(link.left, "name", name) }
+    prefix == "yr" && is_text(items(link.left, "children")[0], "name", name)
+}
+
+priv fn aliases_of(document: dv.service_migration.SourceAst, source: str, name: str) -> Vec<Alias> {
+    let out: Vec<Alias> = []
+    for column in columns_of(document, source) {
+        if column.name != name { continue }
+        each(document.root.children[column.source].children[column.at].attributes, "aliases", { alias =>
+            let sides = elements(alias)
+            if sides.len() == 2 { out.push(Alias { key: sides[0].clone(), label: sides[1].clone() }) }
+        })
+        break
+    }
+    out
+}
+
+priv fn text_literal(value: std.json.Value) -> std.json.Value {
+    let data_type = if value.is_null() { "unknown" } else { "string" }
+    with(with(expression_of("literal", "", "", []), "value", value.clone()), "data_type", quoted(data_type))
+}
+
+priv fn source_value(shown: std.json.Value, from: Vec<Alias>) -> std.json.Value {
+    for alias in from { if dv.json.same(alias.label, shown) { return alias.key.clone() } }
+    for alias in from { if dv.json.same(alias.key, shown) { return .Null } }
+    shown.clone()
+}
+
+priv fn matched(read: std.json.Value, from: Vec<Alias>, to: Vec<Alias>) -> std.json.Value {
+    let values: Vec<std.json.Value> = [alias.key.clone() for alias in to]
+    for alias in from {
+        values.push(alias.key.clone())
+        values.push(alias.label.clone())
+    }
+    let seen: Vec<std.json.Value> = []
+    let right = read.clone()
+    for value in values {
+        let is_seen = false
+        for known in seen { is_seen = is_seen || dv.json.same(known, value) }
+        if is_seen { continue }
+        seen.push(value.clone())
+        let shown = value.clone()
+        for alias in to {
+            if !dv.json.same(alias.key, value) { continue }
+            shown = alias.label.clone()
+            break
+        }
+        let source = source_value(shown, from)
+        if dv.json.same(source, value) { continue }
+        let equal = with(expression_of("binary", "", "", [read.clone(), text_literal(value)]), "op", quoted("eq"))
+        right = expression_of("conditional", "", "", [with(equal, "data_type", quoted("boolean")), text_literal(source), right])
+    }
+    right
+}
+
+priv fn link_pairs(document: dv.service_migration.SourceAst, primary: str, secondary: str) -> Vec<(Pill, Pill)> {
+    let out: Vec<(Pill, Pill)> = []
+    each(document.root.attributes, "blend_links", { link =>
+        each(link, "fields", { sides =>
+            let names = elements(sides)
+            if names.len() >= 2 && names[0].as_str() is .Some(first) && names[1].as_str() is .Some(second)
+                && pill_of(first) is .Some(left) && pill_of(second) is .Some(right) {
+                if left.source == primary && right.source == secondary {
+                    out.push((left.clone(), right.clone()))
+                } else if left.source == secondary && right.source == primary {
+                    out.push((right.clone(), left.clone()))
+                }
+            }
+        })
+    })
+    out
+}
+
+priv fn only_titled(columns: Vec<Column>, title: str) -> Option<str> {
+    let found: Option<str> = .None
+    for column in columns {
+        if column.is_measure || column.title != title { continue }
+        if found.is_some() { return .None }
+        found = .Some(column.name.clone())
+    }
+    found
+}
+
+priv fn same_names(document: dv.service_migration.SourceAst, primary: str, secondary: str) -> Vec<(str, str)> {
+    let left = columns_of(document, primary)
+    let right = columns_of(document, secondary)
+    let out: Vec<(str, str)> = []
+    for column in left {
+        if column.is_measure { continue }
+        if only_titled(left, column.title) is .Some(ours) && only_titled(right, column.title) is .Some(theirs) { out.push((ours.clone(), theirs.clone())) }
+    }
+    out
+}
+
+priv fn date_parts(model: std.json.Value, primary: str, base: str, target: std.json.Value) -> Vec<Link> {
+    let out: Vec<Link> = []
+    each(model, "entities", { entity =>
+        if is_text(entity, "name", primary) {
+            each(entity, "fields", { item =>
+                let body = field(item, "expression")
+                let read = read_fields(body)
+                let is_part = text(item, "name").starts_with("$base (") && is_kind(body, "func") && !read.is_empty()
+                for column in read { is_part = is_part && is_text(column, "name", base) }
+                if is_part {
+                    out.push(plain_link(column_ref(primary, text(item, "name"), text(item, "data_type")), edit_fields(body, { _ => target.clone() })))
+                }
+            })
+        }
+    })
+    out
+}
+
+priv fn add_links(document: dv.service_migration.SourceAst, model: std.json.Value, primary: str, left: str, secondary: str, right: str, prefixes: Vec<str>, mut links: Vec<Link>) {
+    let .Some(from) = field_of(model, primary, left) else { return }
+    let .Some(to) = field_of(model, secondary, right) else { return }
+    let source = column_ref(primary, left, text(from, "data_type"))
+    let target = column_ref(secondary, right, text(to, "data_type"))
+    let is_date = among(["date", "datetime"], text(from, "data_type"))
+    let is_whole = prefixes.is_empty() || prefixes == ["none"]
+    let found: Vec<Link> = []
+    if is_whole {
+        let ours = aliases_of(document, primary, left)
+        let theirs = aliases_of(document, secondary, right)
+        let is_named = is_text(from, "data_type", "string") && is_text(to, "data_type", "string")
+        if !is_named && !(ours.is_empty() && theirs.is_empty()) { return }
+        found.push(Link { left: source.clone(), right: matched(target, ours, theirs), read: target.clone() })
+    }
+    if is_date && (is_whole || prefixes == ["yr"]) { found.push(plain_link(year_of(source), year_of(target))) }
+    if is_date && is_whole {
+        for part in date_parts(model, primary, left, target) { found.push(part.clone()) }
+    }
+    for link in found {
+        let is_known = false
+        for known in links { is_known = is_known || dv.json.same(known.left, link.left) }
+        if !is_known { links.push(link.clone()) }
+    }
+}
+
+priv fn read_links(l: Linker, primary: str, secondary: str) -> Vec<Link> {
+    let links: Vec<Link> = []
+    let explicit = link_pairs(l.document, primary, secondary)
+    if explicit.is_empty() {
+        for (left, right) in same_names(l.document, primary, secondary) { add_links(l.document, l.model, primary, left, secondary, right, [], mut links) }
+    }
+    for (left, right) in explicit {
+        if left.prefixes == right.prefixes { add_links(l.document, l.model, primary, left.name, secondary, right.name, left.prefixes, mut links) }
+    }
+    links
+}
+
+priv fn Linker.links(mut l: Linker, primary: str, secondary: str) -> Vec<Link> {
+    let key = "$primary\u{0}$secondary"
+    if l.known.get_cloned(key) is .Some(found) { return found.clone() }
+    let links = read_links(l, primary, secondary)
+    l.known.insert(key, links.clone())
+    links
+}
+
+priv fn link_conditions(mut l: Linker, primary: str, secondary: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for link in l.links(primary, secondary) {
+        let equal = with(expression_of("binary", "", "", [link.left.clone(), link.right.clone()]), "op", quoted("eq"))
+        out.push(with(equal, "data_type", quoted("boolean")))
+    }
+    out
+}
+
+priv fn is_active_link(mut l: Linker, primary: str, link: Pill, placed: Vec<Placement>) -> bool {
+    let shapes: Vec<std.json.Value> = [expression_of("field_ref", link.name, "", [])]
+    if is_only_prefix(link, "yr") {
+        shapes = [year_of(shapes[0])]
+    } else if field_of(l.model, link.source, link.name) is .Some(column) && !is_null_field(column, "expression") {
+        shapes.push(field(column, "expression"))
+    }
+    for known in l.links(primary, link.source) {
+        let is_shown = false
+        for shape in shapes { is_shown = is_shown || has_same_shape(shape, known.read) }
+        if !is_shown { continue }
+        for place in placed {
+            if known.reads(place.prefix, place.name) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_exact_link(mut l: Linker, primary: str, secondary: str, placed: Vec<Placement>) -> bool {
+    if placed.is_empty() { return true }
+    let links = l.links(primary, secondary)
+    if links.is_empty() { return false }
+    let wanted: Vec<Placement> = []
+    for (left, _) in link_pairs(l.document, primary, secondary) {
+        wanted.push(Placement { prefix: if left.prefixes.is_empty() { "none" } else { left.prefixes[0].clone() }, name: left.name.clone() })
+    }
+    if wanted.is_empty() {
+        for (left, _) in same_names(l.document, primary, secondary) { wanted.push(Placement { prefix: "none", name: left.clone() }) }
+    }
+    for pill in wanted {
+        let is_placed = false
+        for place in placed { is_placed = is_placed || (place.prefix == pill.prefix && place.name == pill.name) }
+        if !is_placed { continue }
+        let is_linked = false
+        for link in links { is_linked = is_linked || link.reads(pill.prefix, pill.name) }
+        if !is_linked { return false }
+    }
+    true
+}
+
+priv fn Linker.completed(mut l: Linker, expression: std.json.Value, owner: str) -> std.json.Value {
+    let children = items(expression, "children")
+    if is_blend(expression) {
+        for condition in link_conditions(mut l, owner, text(expression, "entity")) { children.push(condition.clone()) }
+        return with(expression, "children", listed(children))
+    }
+    if children.is_empty() { return expression.clone() }
+    let out: Vec<std.json.Value> = []
+    for child in children { out.push(l.completed(child, owner)) }
+    with(expression, "children", listed(move out))
+}
+
+priv fn link_calculations(document: dv.service_migration.SourceAst, model: std.json.Value) -> std.json.Value {
+    if blended_metrics(model).is_empty() { return model.clone() }
+    let known = linker(document, model)
+    mapped(model, "metrics", { metric => with(metric, "expression", known.completed(field(metric, "expression"), text(metric, "entity"))) })
+}

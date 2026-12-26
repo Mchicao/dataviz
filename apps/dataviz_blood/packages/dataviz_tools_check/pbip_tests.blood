@@ -1,0 +1,113 @@
+namespace dv.dataviz_tools_check
+
+test "a valid project passes and a missing page fails" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("pbip")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        put_project(held.path(), "SUM(Sales[Amount])", "card", "Main")?
+        let ran = invoke(["validate-pbip", held.path(), "--expected-page", "Main", "--json"])
+        assert ran.code == 0
+        let report = parsed(ran.out)
+        assert at(report, ["exito"]).as_bool() == .Some(true)
+        assert at(report, ["total_creadas"]).as_u64() == .Some(1)
+        assert at(report, ["total_visuales"]).as_u64() == .Some(1)
+        let failed = invoke(["validate-pbip", held.path(), "--expected-page", "Missing Page"])
+        assert failed.code == 1 && failed.out.contains("RESULTADO: FALLO")
+        let bare = invoke(["validate-pbip"])
+        assert bare.code == 2 && bare.err.contains("required")
+    }
+}
+
+test "a referenced report is counted once" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("pbiplarge")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put_project(root, "SUM(Sales[Amount])", "card", "Main")?
+        let visual = "Demo.Report/definition/pages/page1/visuals/vis1/visual.json"
+        let content = std.sys.Fs.read_text("$root/$visual")?
+        put(root, visual, "$content${" ".repeat(6815744)}")?
+        let ran = invoke(["validate-pbip", root.clone(), "--json"])
+        assert ran.code == 0
+        assert at(parsed(ran.out), ["total_visuales"]).as_u64() == .Some(1)
+    }
+}
+
+test "an unreferenced project uses its first root report" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("pbiproot")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "Zeta.Report/marker.txt", "")?
+        put_project(root, "SUM(Sales[Amount])", "card", "Main")?
+        put(root, "Demo.pbip", "{}")?
+        let ran = invoke(["validate-pbip", root.clone(), "--json"])
+        assert ran.code == 0
+        assert at(parsed(ran.out), ["total_visuales"]).as_u64() == .Some(1)
+    }
+}
+
+test "unreadable fidelity values are rejected" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("fidelityvalues")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "model.json", "{\"name\":\"SalesModel\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\"}]}]}")?
+        put(root, "project.json", "{\"files\":[{\"relative_path\":\"Sales.SemanticModel/definition/tables/Sales.tmdl\",\"kind\":\"tmdl\",\"content\":\"table Sales\\n\\tcolumn Amount\\n\"}]}")?
+        let args: Vec<str> = [
+            "validate-fidelity", "assess", "--model", "$root/model.json", "--project", "$root/project.json",
+            "--values", "$root/values.json", "--origin", "tableau", "--out", "$root/report.json",
+        ]
+        let unreadable_expected: Vec<str> = [
+            "[{\"name\":\"x\",\"expected\":\"120\",\"actual\":\"95\"}]",
+            "[{\"name\":\"x\",\"expected\":null,\"actual\":null}]",
+            "[{\"name\":\"x\"}]",
+        ]
+        for raw in unreadable_expected {
+            put(root, "values.json", raw)?
+            let ran = invoke(args)
+            assert ran.code == 1 && ran.err.contains("--values item 0 requires a finite JSON number in 'expected'")
+            assert !dv.dataviz_tools.exists("$root/report.json")
+        }
+        for raw in ["[{\"name\":\"x\",\"expected\":0,\"actual\":\"0\"}]", "[{\"name\":\"x\",\"expected\":0}]"] {
+            put(root, "values.json", raw)?
+            let ran = invoke(args)
+            assert ran.code == 1 && ran.err.contains("--values item 0 requires a finite JSON number in 'actual'")
+        }
+        put(root, "values.json", "[\"x\"]")?
+        let dropped = invoke(args)
+        assert dropped.code == 1 && dropped.err.contains("--values item 0 must be a JSON object")
+        put(root, "values.json", "[{\"name\":\"x\",\"expected\":120,\"actual\":95}]")?
+        assert invoke(args).code == 0
+        assert std.sys.Fs.read_text("$root/report.json")?.contains("value outside tolerance (expected=120.0, actual=95.0)")
+    }
+}
+
+test "fidelity reports are written and read back verbatim" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("fidelity")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        put(root, "model.json", "{\"name\":\"SalesModel\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\"}]}],\"metrics\":[],\"relationships\":[],\"parameters\":[],\"filters\":[]}")?
+        put(root, "project.json", "{\"files\":[{\"relative_path\":\"Sales.SemanticModel/definition/tables/Sales.tmdl\",\"kind\":\"tmdl\",\"content\":\"table Sales\\n\\tcolumn Amount\\n\\t\\tdataType: double\\n\"}]}")?
+        let assessed = invoke([
+            "validate-fidelity", "assess", "--model", "$root/model.json", "--project", "$root/project.json", "--origin", "tableau",
+            "--out", "$root/report.json", "--strict",
+        ])
+        assert assessed.code == 1 && assessed.err == ""
+        assert assessed.out.ends_with("report written: $root/report.json\n")
+        let verified = invoke(["validate-fidelity", "verify", "--report", "$root/report.json", "--require-accepted"])
+        assert verified.code == 1 && verified.out.contains("FAIL: report is not accepted")
+    }
+}
+
+test "fidelity arguments fail like argparse" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let bare = invoke(["validate-fidelity"])
+        assert bare.code == 2 && bare.err.contains("required: command")
+        let bogus = invoke(["validate-fidelity", "assess", "--bogus"])
+        assert bogus.code == 2 && bogus.err.contains("required")
+        let help = invoke(["validate-fidelity", "verify", "--help"])
+        assert help.code == 0 && help.err.is_empty()
+    }
+}

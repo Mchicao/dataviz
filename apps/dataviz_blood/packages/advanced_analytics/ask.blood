@@ -1,0 +1,318 @@
+namespace dv.advanced_analytics
+
+priv struct Mentions {
+    found: Vec<Target>
+    ambiguous: Option<std.json.Value>
+}
+
+@derive(Copy)
+priv struct Group {
+    field: u64
+    grain: Option<u64>
+}
+
+priv struct Filter {
+    field: u64
+    values: Vec<std.json.Value>
+}
+
+@derive(Copy)
+priv struct Top {
+    count: u64
+    descending: bool
+}
+
+priv struct Interpretation {
+    measure: u64
+    groups: Vec<Group>
+    filters: Vec<Filter>
+    top: Option<Top>
+}
+
+priv fn ambiguous(catalog: Catalog, term: str, targets: Vec<Target>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", text("ambiguous"))
+    out.push("term", text(term))
+    out.push("candidates", list([candidate_json(catalog, item) for item in targets]))
+    out.finish()
+}
+
+priv fn starts_at(words: Vec<str>, start: u64, phrase: Vec<str>) -> bool {
+    if start + phrase.len() > words.len() { return false }
+    for i in 0..phrase.len() {
+        if words[start + i] != phrase[i] { return false }
+    }
+    true
+}
+
+priv fn longest_match(catalog: Catalog, words: Vec<str>, start: u64, mut length: u64) -> Vec<Target> {
+    let best: Vec<Target> = []
+    for phrase in catalog.phrases {
+        if phrase.words.len() < length || !starts_at(words, start, phrase.words) { continue }
+        if phrase.words.len() > length {
+            length = phrase.words.len()
+            best.truncate(0)
+        }
+        best.push(phrase.target)
+    }
+    best.sort_by(target_order)
+    let named = false
+    for item in best {
+        if item.kind != .Member { named = true }
+    }
+    let out: Vec<Target> = []
+    for item in best {
+        if named && item.kind == .Member { continue }
+        if out.is_empty() || target_order(out[out.len() - 1], item) != .Equal { out.push(item) }
+    }
+    out
+}
+
+priv fn scan(catalog: Catalog, words: Vec<str>) -> Mentions {
+    let out = Mentions { found: [], ambiguous: .None }
+    let start: u64 = 0
+    while start < words.len() {
+        let length: u64 = 0
+        let chosen = longest_match(catalog, words, start, mut length)
+        if chosen.len() > 1 {
+            let term = std.text.join([words[i].clone() for i in start..start + length], " ")
+            out.ambiguous = .Some(ambiguous(catalog, term, chosen))
+            return out
+        }
+        if chosen.len() == 1 { out.found.push(chosen[0]) }
+        start += std.num.max(length, 1)
+    }
+    out
+}
+
+priv fn top_count(word: str) -> Option<u64> {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !std.text.is_ascii_digit(c) && c != 'e' && c != 'E' { return .None }
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(word)
+    let value = parsed?
+    if value < 1.0 || value > 1000.0 || std.f64.fract(value) != 0.0 { return .None }
+    .Some(value.to_u64())
+}
+
+priv fn top_request(words: Vec<str>) -> Option<Top> {
+    for i in 1..words.len() {
+        let .Some(count) = top_count(words[i]) else { continue }
+        match words[i - 1] {
+            "top" | "mejore" | "primero" | "mayore" | "highest" | "largest" | "biggest" => {
+                return .Some(Top { count, descending: true })
+            }
+            "bottom" | "peore" | "ultimo" | "menore" | "lowest" | "smallest" => {
+                return .Some(Top { count, descending: false })
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn is_follow_up(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    let second = if words.len() > 1 { words[1].clone() } else { "" }
+    if second == "is" || second == "are" || second == "es" || second == "son" { return false }
+    match words[0] {
+        "and" | "y" | "also" | "tambien" | "only" | "solo" | "now" | "ahora" | "what" | "how" | "que" => true,
+        _ => false,
+    }
+}
+
+priv fn find_named(items: Vec<Named>, item: std.json.Value) -> Option<u64> {
+    let entity = text_at(item, "entity")
+    let name = (item.get_view("name")?).as_str()?
+    for i in 0..items.len() {
+        if items[i].name == name && items[i].entity == entity { return .Some(i) }
+    }
+    .None
+}
+
+priv fn grain_index(value: std.json.Value) -> Option<u64> {
+    let name = value.as_str()?
+    for i in 0..GRAINS.len() {
+        if GRAINS[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn restore_group(catalog: Catalog, item: std.json.Value) -> Option<Group> {
+    let grain: Option<u64> = .None
+    if optional(item, "grain") is .Some(found) { grain = .Some(grain_index(found)?) }
+    .Some(Group { field: find_named(catalog.fields, item)?, grain })
+}
+
+priv fn holds(values: Vec<std.json.Value>, wanted: std.json.Value) -> bool {
+    for value in values {
+        if same(value, wanted) { return true }
+    }
+    false
+}
+
+priv fn restore_filter(catalog: Catalog, item: std.json.Value) -> Option<Filter> {
+    let field = find_named(catalog.fields, item)?
+    if !(item.get_view("values")?).is_array() { return .None }
+    let values = members_of(item, "values")
+    if values.is_empty() || values.len() > MAX_CATALOG_MEMBERS { return .None }
+    for value in values {
+        if !holds(catalog.fields[field].members, value) { return .None }
+    }
+    .Some(Filter { field, values })
+}
+
+priv fn restore_top(value: std.json.Value) -> Option<Top> {
+    let .Number { value: raw } = value.get_view("count")? else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(raw.text)
+    let count = parsed?
+    if count < 1 || count > 1000 { return .None }
+    .Some(Top { count, descending: (value.get_view("direction")?).as_str()? == "desc" })
+}
+
+priv fn restore_context(catalog: Catalog, context: std.json.Value) -> Option<Interpretation> {
+    if !context.is_object() { return .None }
+    let measure = find_named(catalog.measures, context.get_view("measure")?)?
+    let groups: Vec<Group> = []
+    let raw_groups = context.get_view("group_by")?
+    if !raw_groups.is_array() { return .None }
+    for i in 0..std.num.min(raw_groups.len(), 2) { groups.push(restore_group(catalog, raw_groups.at_view(i)?)?) }
+    let filters: Vec<Filter> = []
+    let raw_filters = context.get_view("filters")?
+    if !raw_filters.is_array() { return .None }
+    for i in 0..std.num.min(raw_filters.len(), 16) { filters.push(restore_filter(catalog, raw_filters.at_view(i)?)?) }
+    let top: Option<Top> = .None
+    if optional(context, "top") is .Some(found) { top = .Some(restore_top(found)?) }
+    .Some(Interpretation { measure, groups, filters, top })
+}
+
+priv fn is_filtered(filters: Vec<Filter>, field: u64) -> bool {
+    for filter in filters {
+        if filter.field == field { return true }
+    }
+    false
+}
+
+priv fn unfiltered_groups(move groups: Vec<Group>, filters: Vec<Filter>) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for group in move groups {
+        if group.grain.is_some() || !is_filtered(filters, group.field) { out.push(group) }
+    }
+    out
+}
+
+priv fn add_member(catalog: Catalog, mut filters: Vec<Filter>, item: Target) {
+    let value = catalog.fields[item.index].members[item.member].clone()
+    for filter in mut filters {
+        if filter.field != item.index { continue }
+        if !holds(filter.values, value) { filter.values.push(value) }
+        return
+    }
+    filters.push(Filter { field: item.index, values: [value] })
+}
+
+priv fn unrecognized(reason: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("status", text("unrecognized"))
+    out.push("reason", text(reason))
+    out.push("suggestions", list([]))
+    out.finish()
+}
+
+priv fn apply_grain(catalog: Catalog, mut groups: Vec<Group>, grain: u64) -> Option<std.json.Value> {
+    for group in mut groups {
+        if catalog.fields[group.field].temporal && group.grain.is_none() {
+            group.grain = .Some(grain)
+            return .None
+        }
+    }
+    let temporal: Vec<Target> = [target(.Field, i) for i in 0..catalog.fields.len() if catalog.fields[i].temporal]
+    if temporal.is_empty() { return .Some(unrecognized("no_temporal_field")) }
+    if temporal.len() > 1 { return .Some(ambiguous(catalog, GRAINS[grain], temporal)) }
+    groups.push(Group { field: temporal[0].index, grain: .Some(grain) })
+    .None
+}
+
+priv fn suggestions(catalog: Catalog) -> std.json.Value {
+    let count = std.num.min(catalog.measures.len(), 8)
+    let out = std.json.object()
+    out.push("status", text("unrecognized"))
+    out.push("suggestions", list([text(catalog.measures[i].name) for i in 0..count]))
+    out.finish()
+}
+
+priv fn continued(move previous: Interpretation, move groups: Vec<Group>, move filters: Vec<Filter>, top: Option<Top>) -> Interpretation {
+    let kept: Vec<Filter> = []
+    for filter in move previous.filters {
+        if !is_filtered(filters, filter.field) { kept.push(filter) }
+    }
+    kept.append_move(filters)
+    let chosen = unfiltered_groups(if groups.is_empty() { previous.groups } else { groups }, kept)
+    let limit = if top.is_some() { top } else { previous.top }
+    if chosen.is_empty() { limit = .None }
+    Interpretation { measure: previous.measure, groups: chosen, filters: kept, top: limit }
+}
+
+priv fn is_valid_question(question: str, datasource: str) -> bool {
+    !is_blank(question) && question.char_count() <= 500 && !datasource.is_empty()
+}
+
+priv fn mentioned_measures(mentions: Vec<Target>) -> Vec<Target> {
+    let out: Vec<Target> = [item for item in mentions if item.kind == .Measure]
+    out.sort_by(target_order)
+    let unique: Vec<Target> = []
+    for item in out {
+        if unique.is_empty() || unique[unique.len() - 1].index != item.index { unique.push(item) }
+    }
+    unique
+}
+
+priv fn run_ask(input: std.json.Value) -> std.json.Value fails { Failure } {
+    check_fields(input, ["operation", "question", "datasource", "measures", "fields", "context"])?
+    let question = string(input, "question")?
+    let datasource = string(input, "datasource")?
+    if !is_valid_question(question, datasource) { fail failure("invalid_question") }
+    let catalog = read_catalog(input)?
+    let words = tokens(question)
+    let mentions = scan(catalog, words)
+    if mentions.ambiguous is .Some(reply) { return reply.clone() }
+    let context: Option<Interpretation> = .None
+    if optional(input, "context") is .Some(raw) { context = restore_context(catalog, raw) }
+    let measures = mentioned_measures(mentions.found)
+    if measures.len() > 1 { return ambiguous(catalog, "measure", measures) }
+    let follow_up = context.is_some() && (measures.is_empty() || is_follow_up(words))
+    if measures.is_empty() && !follow_up { return suggestions(catalog) }
+    let groups: Vec<Group> = []
+    let filters: Vec<Filter> = []
+    let grains: Vec<u64> = []
+    for item in mentions.found {
+        match item.kind {
+            .Measure => {}
+            .Field => {
+                let repeated = false
+                for group in groups {
+                    if group.field == item.index { repeated = true }
+                }
+                if !repeated { groups.push(Group { field: item.index, grain: .None }) }
+            }
+            .Member => add_member(catalog, mut filters, item),
+            .Grain => grains.push(item.index),
+        }
+    }
+    for grain in grains {
+        if apply_grain(catalog, mut groups, grain) is .Some(reply) { return reply }
+    }
+    groups = unfiltered_groups(groups, filters)
+    if groups.len() > 2 { return unrecognized("too_many_groups") }
+    let top = top_request(words)
+    if follow_up && context is .Some(previous) {
+        let measure = if measures.is_empty() { previous.measure } else { measures[0].index }
+        let base = Interpretation {
+            measure, groups: previous.groups.clone(), filters: previous.filters.clone(), top: previous.top,
+        }
+        return answered(catalog, datasource, continued(base, groups, filters, top), true)
+    }
+    if groups.is_empty() { top = .None }
+    answered(catalog, datasource, Interpretation { measure: measures[0].index, groups, filters, top }, false)
+}

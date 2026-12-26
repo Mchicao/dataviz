@@ -1,0 +1,165 @@
+namespace dv.render_plan
+
+pub struct Failure {
+    pub message: str
+}
+
+priv struct Members {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+priv fn failure(message: str) -> Failure { Failure { message: message.clone() } }
+
+priv fn members() -> Members { Members { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn put(mut out: Members, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+priv fn finish(move out: Members) -> std.json.Value { .Object { keys: out.keys, values: out.values } }
+
+priv fn text_json(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn put_text(mut out: Members, key: str, value: str) { put(mut out, key, text_json(value)) }
+
+priv fn list_json(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+priv fn empty_list() -> std.json.Value { .List { items: std.buf.new<std.json.Value>() } }
+
+priv fn text_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items { out.push(text_json(item)) }
+    list_json(move out)
+}
+
+priv fn items_of(value: std.json.Value, nothing: buf<std.json.Value>) -> [std.json.Value] from { value, nothing } {
+    match value {
+        .List { items } => std.buf.view_of(items),
+        _ => std.buf.view_of(nothing),
+    }
+}
+
+priv fn array(value: std.json.Value, key: str, nothing: buf<std.json.Value> = std.buf.new<std.json.Value>()) -> [std.json.Value] from { value, nothing } {
+    let .Some(found) = value.get_view(key) else { return std.buf.view_of(nothing) }
+    items_of(found, nothing)
+}
+
+priv fn text(value: std.json.Value, key: str) -> view str from value {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str_view() ?? ""
+}
+
+priv fn is_true(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    found.as_bool() ?? false
+}
+
+priv fn is_absent(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return true }
+    found.is_null()
+}
+
+priv fn member(value: std.json.Value, key: str) -> view std.json.Value from value fails { Failure } {
+    let .Some(found) = value.get_view(key) else { fail failure("missing member") }
+    found
+}
+
+priv fn member_copy(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+priv fn set_member(mut object: std.json.Value, key: str, move value: std.json.Value) {
+    let out = members()
+    let pending: Option<std.json.Value> = .Some(value)
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key && pending.is_some() {
+                put(mut out, key, std.mem.take(mut pending) ?? .Null)
+            } else {
+                put(mut out, keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if std.mem.take(mut pending) is .Some(last) { put(mut out, key, last.clone()) }
+    object = finish(move out)
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: x } => b is .Bool { value: y } && x == y,
+        .Number { value: x } => b is .Number { value: y } && x.text == y.text,
+        .Str { value: x } => b is .Str { value: y } && x == y,
+        .List { items: x } => {
+            let .List { items: y } = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !equal(x.get(i), y.get(i)) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || a.len() != b.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn split_once(source: str, separator: str) -> Option<(str, str)> {
+    let at = source.find(separator) catch { NotFound { .. } => return .None }
+    .Some((source[0..at].clone(), source[at + separator.len()..].clone()))
+}
+
+priv fn union(mut target: std.BTreeMap<str, ()>, source: std.BTreeMap<str, ()>) {
+    for key in source.keys_cloned() { target.insert(key.clone(), ()) }
+}
+
+priv fn text_map(value: std.json.Value) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { out.insert(keys.get(i).clone(), values.get(i).as_str() ?? "") }
+    }
+    out
+}
+
+priv fn py_repr(source: str, escapes: std.BTreeMap<str, str>) -> str {
+    let quote: u32 = if source.contains("'") && !source.contains("\"") { '"' } else { '\'' }
+    let out = std.text.from_scalar(quote)
+    for c in source.chars() {
+        let shown = std.text.from_scalar(c)
+        if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\\' || c == quote {
+            out.push("\\")
+            out.push(shown)
+        } else if escapes.get_cloned(shown) is .Some(escape) {
+            out.push(escape)
+        } else if c < 0x20 || (c >= 0x7f && c <= 0x9f) {
+            let digits = "0123456789abcdef"
+            let high = (c >> 4).to_u64()
+            let low = (c & 0xf).to_u64()
+            out.push("\\x")
+            out.push(digits[high..high + 1])
+            out.push(digits[low..low + 1])
+        } else {
+            out.push(shown)
+        }
+    }
+    out.push_scalar(quote)
+    out
+}

@@ -1,0 +1,196 @@
+namespace dv.dataviz_mcp
+
+pub struct Tool {
+    pub name: str
+    pub title: Option<str>
+    pub description: str
+    pub input_schema: std.json.Value
+    pub declares_output: bool
+    pub read_only: bool
+    pub destructive: bool
+    pub idempotent: bool
+    pub annotated: bool = true
+}
+
+pub fn Tool.plain(name: str, description: str, input_schema: std.json.Value) -> Tool {
+    Tool {
+        name: name.clone(),
+        title: .None,
+        description: description.clone(),
+        input_schema: input_schema.clone(),
+        declares_output: false,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        annotated: false,
+    }
+}
+
+pub fn Tool.to_json(tool: Tool) -> std.json.Value {
+    let out = Record.new()
+    out.put("name", text(tool.name))
+    if tool.title is .Some(title) { out.put("title", text(title)) }
+    out.put("description", text(tool.description))
+    out.put("inputSchema", tool.input_schema.clone())
+    if tool.declares_output { out.put("outputSchema", single("type", text("object"))) }
+    if !tool.annotated { return out.finish() }
+    let hints = Record.new()
+    hints.put("readOnlyHint", flag(tool.read_only))
+    hints.put("destructiveHint", flag(tool.destructive))
+    hints.put("idempotentHint", flag(tool.idempotent))
+    hints.put("openWorldHint", flag(false))
+    out.put("annotations", hints.finish())
+    out.finish()
+}
+
+pub fn closed_schema(properties: std.json.Value, required: Vec<str>) -> std.json.Value {
+    let out = Record.new()
+    out.put("type", text("object"))
+    out.put("properties", properties.clone())
+    out.put("required", texts(required))
+    out.put("additionalProperties", flag(false))
+    out.finish()
+}
+
+pub fn make_tool(
+    name: str,
+    title: str,
+    description: str,
+    properties: std.json.Value,
+    required: Vec<str>,
+    access: Access,
+    idempotent: bool,
+) -> Tool {
+    Tool {
+        name: name.clone(),
+        title: .Some(title.clone()),
+        description: description.clone(),
+        input_schema: closed_schema(properties, required),
+        declares_output: true,
+        read_only: access is .Read,
+        destructive: access is .Replace,
+        idempotent,
+    }
+}
+
+pub fn find_tool(tools: Vec<Tool>, name: str) -> Option<Tool> {
+    for tool in tools {
+        if tool.name == name { return .Some(tool.clone()) }
+    }
+    .None
+}
+
+priv fn analysis_query_tool() -> Tool {
+    let guide = "QuerySpec: from_datasource, select, filters, group_by, sort_by, limit. Take names from analysis_context; use measure_ref for its metrics. Expression kinds: literal, field_ref, parameter_ref, measure_ref, unary, binary, func, agg, modify, conditional, lod, window, lookup_map, set_membership. Example: $QUERY_EXAMPLE"
+    let query = with_member(
+        literal(r#"{"type":"object","required":["from_datasource"]}"#),
+        "description",
+        text(guide),
+    )
+    let fields = Record.new()
+    fields.put("project_id", literal(r#"{"type":"string"}"#))
+    fields.put("query", query)
+    fields.put("version_id", literal(r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#))
+    fields.put(
+        "queries",
+        literal(
+            r#"{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","description":"QuerySpec, same shape as query","required":["from_datasource"],"properties":{"from_datasource":{"type":"string","minLength":1}}}}"#,
+        ),
+    )
+    let tool = make_tool(
+        "analysis_query",
+        "Run typed analysis",
+        "Use project_id and query for rows and a snapshot, or version_id and queries ([QuerySpec, ...]) for an ordered batch without snapshots. eq takes one value, in takes several. has_more means rows remain beyond limit. Use analysis_answer for questions.",
+        fields.finish(),
+        [],
+        .Read,
+        false,
+    )
+    tool.input_schema = with_member(
+        tool.input_schema,
+        "oneOf",
+        literal(
+            r#"[{"required":["project_id","query"],"not":{"required":["queries"]}},{"required":["version_id","queries"],"properties":{"version_id":{"type":"string","minLength":1}},"not":{"anyOf":[{"required":["query"]},{"required":["project_id"]}]}}]"#,
+        ),
+    )
+    tool
+}
+
+priv fn analysis_context_tool() -> Tool {
+    make_tool(
+        "analysis_context",
+        "Inspect analysis schema",
+        "Read the authorized canonical semantic schema before planning a typed query. Omit section for the full model, or select a section to read ordered items. Follow next_offset until null, using the same project_id, section, entity and returned version_id. An item that cannot fit on its own yields an error.",
+        literal(r#"{
+    "project_id": {"type": "string", "description": "Project ID."},
+    "version_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Current canonical head version. Required for positive offsets. Start from offset zero if the head changes."},
+    "section": {"type": "string", "enum": ["entities", "relationships", "metrics", "parameters", "filters", "rls_intents", "metadata", "fields"], "description": "entities returns entity properties without fields. Use fields for the full field definitions of one entity. metadata returns the model properties outside the named collections."},
+    "entity": {"type": "string", "minLength": 1, "description": "Exact canonical entity name, required only for fields."},
+    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Page item limit, default 10. The wire budget may yield fewer complete items. Requires section."},
+    "offset": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Zero-based section offset, default 0. Requires section."}
+}"#),
+        ["project_id"],
+        .Read,
+        true,
+    )
+}
+
+priv fn validate_operations_tool() -> Tool {
+    make_tool(
+        "validate_operations",
+        "Validate authoring operations",
+        "Validate a closed batch of typed Semantic/Presentation/Interaction operations.",
+        operation_properties(.Null),
+        ["project_id"],
+        .Read,
+        true,
+    )
+}
+
+priv fn preview_operations_tool() -> Tool {
+    make_tool(
+        "preview_operations",
+        "Preview authoring operations",
+        "Preview typed operations against the current head without applying them. Send new metrics and the visuals that use them in one call.",
+        operation_properties(.Null),
+        ["project_id"],
+        .Read,
+        true,
+    )
+}
+
+priv fn request_authoring_proposal_tool() -> Tool {
+    make_tool(
+        "request_authoring_proposal",
+        "Request authoring proposal",
+        "Submit after validation and preview. Direct changes require the apply_authoring permission. High-cost changes always await approval.",
+        operation_properties(literal(r#"{
+    "message": {"type": "string", "default": "", "description": "Proposal message."},
+    "expected_base_checksum": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "description": "Expected head SHA-256 checksum."}
+}"#)),
+        ["project_id"],
+        .Write,
+        false,
+    )
+}
+
+pub fn business_tools() -> Vec<Tool> {
+    let out: Vec<Tool> = [
+        analysis_query_tool(),
+        analysis_context_tool(),
+        analysis_answer_tool(),
+        knowledge_search_tool(),
+        knowledge_get_document_tool(),
+        inspect_project_tool(),
+        connector_capabilities_tool(),
+        search_visual_capabilities_tool(),
+        validate_operations_tool(),
+        preview_operations_tool(),
+        request_authoring_proposal_tool(),
+        analysis_propose_dashboard_tool(),
+    ]
+    for tool in report_tools() { out.push(tool.clone()) }
+    for tool in task_tools() { out.push(tool.clone()) }
+    out.push(motion_tool())
+    out
+}

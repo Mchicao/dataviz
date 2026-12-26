@@ -1,0 +1,87 @@
+namespace dv.tableau_importer
+
+priv fn action_kind(name: str) -> Option<str> {
+    match name {
+        "action" => .Some(""),
+        "edit-group-action" => .Some("set"),
+        "edit-parameter-action" => .Some("parameter"),
+        "nav-action" => .Some("navigation"),
+        _ => .None,
+    }
+}
+
+priv fn read_params(d: dv.tableau_parser.xml.Document, node: u64, start: str, mut attrs: Attributes) {
+    for param in elements(d, node, "param") {
+        let name = attribute(d, param, "name")
+        if !name.is_empty() { put(mut attrs, "${start}_${name.replace("-", "_")}", text_json(attribute(d, param, "value"))) }
+    }
+}
+
+priv fn read_source(d: dv.tableau_parser.xml.Document, node: u64, mut attrs: Attributes) {
+    put(mut attrs, "source_dashboard", text_json(attribute(d, node, "dashboard")))
+    put(mut attrs, "source_worksheet", text_json(attribute_or(d, node, "worksheet", attribute(d, node, "sheet"))))
+    let excluded: Vec<str> = []
+    for sheet in elements(d, node, "exclude-sheet") { excluded.push(attribute(d, sheet, "name")) }
+    if !excluded.is_empty() { put(mut attrs, "source_excluded", texts_json(excluded)) }
+}
+
+priv fn navigation_targets(d: dv.tableau_parser.xml.Document, s: State, node: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for param in d.child_elements(node) {
+        let value = attribute(d, param, "value")
+        out.push(s.window_names.get_cloned(dv.pycompat.upper(value)) ?? value)
+    }
+    out
+}
+
+priv fn read_action_part(d: dv.tableau_parser.xml.Document, s: State, node: u64, kind: str, mut attrs: Attributes) {
+    let name = tag(d, node)
+    match versioned_name(name) ?? name {
+        "activation" => {
+            put(mut attrs, "activation", text_json(attribute(d, node, "type")))
+            put(mut attrs, "auto_clear", bool_json(says(d, node, "auto-clear", "true")))
+        }
+        "source" => read_source(d, node, mut attrs),
+        "params" => {
+            if kind == "navigation" {
+                put(mut attrs, "navigation_targets", texts_json(navigation_targets(d, s, node)))
+            } else {
+                read_params(d, node, "param", mut attrs)
+            }
+        }
+        "agg-type" => put(mut attrs, "aggregation", text_json(attribute(d, node, "type"))),
+        "clear-option" => {
+            put(mut attrs, "clear_option", text_json(attribute(d, node, "type")))
+            put(mut attrs, "clear_value", text_json(attribute(d, node, "value")))
+        }
+        "add-or-remove-marks" => put(mut attrs, "set_mode", text_json(attribute(d, node, "value"))),
+        "command" => {
+            put(mut attrs, "command", text_json(attribute(d, node, "command")))
+            read_params(d, node, "command", mut attrs)
+        }
+        "link" => {
+            put(mut attrs, "target_url", text_json(attribute(d, node, "expression")))
+            if says(d, node, "url-escape", "true") { put(mut attrs, "url_escape", bool_json(true)) }
+        }
+        _ => {}
+    }
+}
+
+priv fn actions(
+    d: dv.tableau_parser.xml.Document, mut s: State, container: u64, owner: str, owner_kind: str,
+) -> Vec<Node> fails { Rejected } {
+    known_structure(d, mut s, container, ACTION_TAGS, RETAINED_ACTION_TAGS)?
+    let out: Vec<Node> = []
+    for node in d.child_elements(container) {
+        let .Some(kind) = action_kind(tag(d, node)) else { continue }
+        let index = out.len()
+        let name = first(d, node, ["name"], "action_$index")
+        let attrs = read_attributes(d, mut s, node)?
+        if !kind.is_empty() { put(mut attrs, "action_kind", text_json(kind)) }
+        for part in d.child_elements(node) { read_action_part(d, s, part, kind, mut attrs) }
+        let payload = raw(d, mut s, node)?
+        let path: Vec<str> = [owner_kind.clone(), owner.clone(), "action", name.clone(), "$index"]
+        out.push(new_node(mut s, path, "unknown", "action", name, move attrs, move payload, [])?)
+    }
+    out
+}

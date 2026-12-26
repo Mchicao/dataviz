@@ -1,0 +1,57 @@
+namespace dv.process_supervisor
+
+priv fn scratch() -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let random = std.sys.Random.bytes(16) catch { _ => fail std.sys.io_of(std.os.EAGAIN, "random") }
+    let path = "/tmp/supervisor-tests-${std.text.to_hex(random)}"
+    std.sys.Fs.create_dir_mode(path, 448)?
+    path
+}
+
+priv fn supervised_script(folder: str, body: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/server"), .Truncate, 448)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\necho \"$$1$$2\" >> $folder/starts\n$body\n"))
+    std.sys.Fs.close_quiet(move fd)
+    written?
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    let outcome = try supervise("$folder/server", ["serve", "--port"], watcher, |cause: str, early: u64| { std.sys.Stdio.eprintln("$cause, $early") })
+    let _ = try watcher.close()
+    outcome?
+}
+
+priv fn starts(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("$folder/starts")?
+    std.sys.Fs.remove("$folder/starts")?
+    let lines = text.trim().split("\n")
+    for line in lines { assert line == "serve--port" }
+    lines.len()
+}
+
+test "a crashed server starts again and a finished one does not" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        let folder = scratch()?
+        assert supervised_script(folder, "[ -n \"$$DATAVIZ_SERVER_SUPERVISOR\" ] && kill -0 $$DATAVIZ_SERVER_SUPERVISOR || exit 9; exit 0")? == 0
+        assert starts(folder)? == 1
+        assert supervised_script(folder, "exit 1")? == 1
+        assert starts(folder)? == 1
+        assert supervised_script(folder, "[ -e $folder/once ] && exit 0; touch $folder/once; exit 101")? == 0
+        assert starts(folder)? == 2
+        assert supervised_script(folder, "[ -e $folder/twice ] && exit 0; touch $folder/twice; kill -9 $$$$")? == 0
+        assert starts(folder)? == 2
+        assert supervised_script(folder, "[ $$(wc -l < $folder/starts) = 4 ] && exit 0; exit 101")? == 0
+        assert starts(folder)? == 4
+        let lines = std.sys.Stdio.Capture.stderr_text()?.trim().split("\n")
+        assert lines[0] == "exit code 101, 1"
+        assert lines[1] == "signal 9, 1"
+        assert lines[4] == "exit code 101, 3"
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "a stop request reaches the server and its exit code is kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        let folder = scratch()?
+        assert supervised_script(folder, "trap 'exit 7' TERM; kill -TERM $$DATAVIZ_SERVER_SUPERVISOR; while :; do sleep 0.05; done")? == 7
+        assert starts(folder)? == 1
+        std.sys.Fs.remove_tree(folder)?
+    }
+}

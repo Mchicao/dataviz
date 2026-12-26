@@ -1,0 +1,74 @@
+namespace dv.service_hydration
+
+priv fn day_value(text: str) -> Option<i32> { .Some((parse_day(text) ?? 0).to_i32()) }
+
+priv fn cents(value: i64) -> Option<dv.wide.Wide> { .Some(dv.wide.Wide.from_i64(value)) }
+
+priv fn filter_rows() -> TypedTable {
+    let columns: Vec<ColumnData> = [
+        .Int64 { values: [.Some(1), .Some(2), .Some(3), .Some(4)] },
+        .Utf8 { values: [.Some("West"), .Some("East"), .None, .Some("west")] },
+        .Float64 { values: [.Some(10.0), .Some(20.5), .None, .Some(std.f64.NAN)] },
+        .Decimal { values: [cents(110), cents(250), .None, cents(110)], precision: 10, scale: 2 },
+        .Date32 { values: [day_value("2024-01-01"), day_value("2024-06-30"), .None, day_value("2025-01-01")] },
+        .TimestampMicros { values: [parse_moment("2024-01-01 00:00:00", ' '), parse_moment("2024-01-01 08:30:00", ' '), .None, parse_moment("2025-01-01 00:00:00", ' ')] },
+        .Null { rows: 4 },
+    ]
+    TypedTable.new(["Id", "Region", "Sales", "Price", "Day", "Moment", "Empty"], move columns, 4)
+}
+
+priv fn matches(column: str, comparison: dv.store_platform.Comparison, literal: dv.store_platform.SourceLiteral) -> dv.store_platform.RowFilter {
+    .Compare { column: dv.store_platform.ColumnRef { relation: "", column: column.clone() }, comparison, literal: literal.clone() }
+}
+
+priv fn ids(filters: Vec<dv.store_platform.RowFilter>) -> str fails { PackagedDataError } {
+    let kept = keep_rows(filter_rows(), filters)?
+    let .Int64 { values } = kept.data[0] else { return "wrong type" }
+    let out: Vec<str> = []
+    for value in values { out.push("${value ?? 0}") }
+    std.text.join(out, " ")
+}
+
+test "included and excluded members treat missing values like Tableau" {
+    assert ids([matches("Region", .Eq, .Text("West"))])? == "1"
+    assert ids([matches("Region", .Ne, .Text("West"))])? == "2 3 4"
+    assert ids([matches("Region", .Eq, .Null)])? == "3"
+    assert ids([matches("Region", .Ne, .Null)])? == "1 2 4"
+    assert ids([matches("Empty", .Eq, .Null)])? == "1 2 3 4"
+}
+
+test "ranges drop missing values" {
+    assert ids([matches("Sales", .Ge, .Number("10"))])? == "1 2"
+    assert ids([matches("Sales", .Lt, .Number("20.5"))])? == "1"
+    assert ids([matches("Price", .Eq, .Number("1.1"))])? == "1 4"
+    assert ids([matches("Id", .Gt, .Number("2"))])? == "3 4"
+    assert ids([matches("Id", .Le, .Number("2.5"))])? == "1 2"
+}
+
+test "dates compare with dates and moments" {
+    assert ids([matches("Day", .Le, .Date("2024-12-31"))])? == "1 2"
+    assert ids([matches("Moment", .Le, .Date("2024-12-31"))])? == "1 2"
+    assert ids([matches("Moment", .Eq, .Date("2024-01-01"))])? == "1"
+    assert ids([matches("Moment", .Gt, .DateTime("2024-01-01 08:00:00"))])? == "2 4"
+}
+
+test "decimals compare with moments by their whole part, like Arrow" {
+    assert ids([matches("Price", .Eq, .DateTime("1970-01-01 00:00:00.000001"))])? == "1 4"
+    assert ids([matches("Price", .Gt, .DateTime("1970-01-01 00:00:00.000001"))])? == "2"
+    assert ids([matches("Price", .Eq, .Date("1970-01-01"))])? == ""
+    assert whole_part("-0.75") == .Some(0) && whole_part("-12.99") == .Some(-12) && whole_part("9223372036854775808.1").is_none()
+}
+
+test "filters combine and skip columns that are not packaged" {
+    let either: dv.store_platform.RowFilter = .Any { items: [matches("Region", .Eq, .Text("East")), matches("Region", .Eq, .Null)] }
+    assert ids([either.clone()])? == "2 3"
+    assert ids([either, matches("Sales", .Gt, .Number("0"))])? == "2"
+    assert ids([matches("Gone", .Eq, .Number("1"))])? == "1 2 3 4"
+    assert ids([.Any { items: [] }])? == ""
+}
+
+test "a value of another type matches nothing" {
+    assert ids([matches("Region", .Eq, .Number("1"))])? == ""
+    assert ids([matches("Day", .Eq, .Boolean(true))])? == ""
+    assert (try ids([matches("Day", .Eq, .Date("x"))])).is_err()
+}

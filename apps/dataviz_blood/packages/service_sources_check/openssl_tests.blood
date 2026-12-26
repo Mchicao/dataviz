@@ -1,0 +1,70 @@
+namespace dv.service_sources_check
+
+priv fn hello(host: str, verify: bool) -> Vec<u8> needs { dv.openssl.Sys, std.sys.Fs, std.sys.Env } fails { dv.openssl.Error } {
+    let session = dv.openssl.client(host, verify)?
+    defer session.close()
+    let tx = std.bytes.Bytes.new()
+    if session.step("", mut tx)? { fail dv.openssl.Error {} }
+    tx.into_vec()
+}
+
+priv fn hello_length(bytes: [u8], at: u64) -> u64 {
+    bytes[at].to_u64() * 256 + bytes[at + 1].to_u64()
+}
+
+priv fn hello_extensions(bytes: [u8]) -> std.BTreeMap<u64, str> {
+    assert bytes.len() > 43 && bytes[0] == 22 && bytes[5] == 1
+    let at = 44 + bytes[43].to_u64()
+    let suites = hello_length(bytes, at)
+    at += 2
+    assert std.enc.hex_str(bytes[at..at + suites]) == "130213011303c02cc02bcca9c030c02fcca800ff"
+    at += suites
+    assert bytes[at] == 1 && bytes[at + 1] == 0
+    at += 2
+    assert at + 2 + hello_length(bytes, at) == bytes.len()
+    at += 2
+    let extensions = std.BTreeMap.new<u64, str>()
+    while at < bytes.len() {
+        let tag = hello_length(bytes, at)
+        let size = hello_length(bytes, at + 2)
+        at += 4
+        let _ = extensions.insert(tag, std.enc.hex_str(bytes[at..at + size]))
+        at += size
+    }
+    extensions
+}
+
+test "OpenSSL ClientHello limits versions suites and groups and sends DNS SNI only" {
+    provide { dv.openssl.Sys, std.sys.Host } {
+        let dns = hello_extensions(hello("tds.example.", false)?)
+        assert dns.get_cloned(0) == .Some("000e00000b7464732e6578616d706c65")
+        assert dns.get_cloned(10) == .Some("0006001d00170018")
+        assert dns.get_cloned(43) == .Some("0403040303")
+        assert dns.get_cloned(16).is_none()
+        for address in ["127.0.0.1", "::1"] { assert hello_extensions(hello(address, false)?).get_cloned(0).is_none() }
+        let fallback = hello_extensions(hello("invalid name", false)?)
+        assert fallback.get_cloned(0) == .Some("0019000016706c616365686f6c6465722e646f6d61696e2e636f6d")
+    }
+}
+
+test "OpenSSL native root discovery and invalid hostname rejection" {
+    provide { dv.openssl.Sys, std.sys.SystemFs, std.sys.Env.Empty } {
+        let dns = hello_extensions(hello("tds.example", true)?)
+        assert dns.get_cloned(13) == .Some("00140503040306030807080608050804060105010401")
+        assert (try hello("invalid name", true)).is_err()
+        assert hello("127.0.0.1", true)?.len() > 43
+    }
+}
+
+test "An empty configured trust store cannot fall back to machine roots; the memory BIO is bounded" {
+    let env = std.sys.EnvMap.from([("SSL_CERT_FILE", "/missing.pem")])?
+    provide { dv.openssl.Sys, std.sys.SystemFs, std.sys.Env.Fixed(env) } {
+        assert (try hello("tds.example", true)).is_err()
+        let session = dv.openssl.client("tds.example", false)?
+        defer session.close()
+        let tx = std.bytes.Bytes.new()
+        assert !session.step("", mut tx)?
+        let oversized = Vec.filled<u8>(1048577, 0)
+        assert (try session.step(oversized, mut tx)).is_err()
+    }
+}

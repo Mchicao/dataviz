@@ -1,0 +1,74 @@
+namespace dv.dax_result_comparator
+
+priv struct Item {
+    id: str
+    measure: Option<str>
+    expected: Option<Number>
+    tolerance: Option<Number>
+}
+
+priv fn parse_item(item: std.json.Value, oracle: bool, mut work: Work) -> Item fails { Error } {
+    tick(mut work)?
+    let kind = if oracle { "oracle" } else { "query" }
+    let .Object { keys, values } = item else { fail .Rejected("invalid_${kind}_item") }
+    let id: Option<str> = .None
+    let measure: Option<str> = .Some("")
+    let expected: Option<Number> = .None
+    let tolerance: Option<Number> = .Some(.Float(0.001))
+    for i in 0..keys.len() {
+        tick(mut work)?
+        let key = keys.get(i)
+        let v = values.get(i)
+        if key == "visual_id" {
+            id = v.as_str()
+            if id.is_none() { fail .Rejected("invalid_${kind}_visual_id") }
+        } else if key == "measure" {
+            measure = v.as_str()
+            if measure.is_none() && !v.is_null() { fail .Rejected("invalid_${kind}_measure") }
+        } else if oracle && key == "expected_value" {
+            expected = optional(v)?
+        } else if oracle && key == "tolerance" {
+            tolerance = optional(v)?
+        } else {
+            fail .Rejected("invalid_${kind}_item")
+        }
+    }
+    let .Some(name) = id else { fail .Rejected("missing_${kind}_visual_id") }
+    Item { id: name.clone(), measure, expected, tolerance }
+}
+
+priv fn corpus(root: std.json.Value, mut work: Work) -> std.json.Value fails { Error } {
+    let .Some(.List { items: refs }) = root.get_view("oracles") else { fail .Rejected("invalid_oracles") }
+    let .Some(.List { items: queries }) = root.get_view("queries") else { fail .Rejected("invalid_queries") }
+    let .Some(.Object { keys, values }) = root.get_view("results") else { fail .Rejected("invalid_results") }
+    let oracles: Vec<Item> = []
+    for item in refs.view_of() { oracles.push(parse_item(item, true, mut work)?) }
+    let parsed: Vec<Item> = []
+    for item in queries.view_of() { parsed.push(parse_item(item, false, mut work)?) }
+    let results = std.BTreeMap.new<str, Option<Number>>()
+    for i in 0..keys.len() {
+        tick(mut work)?
+        results.insert(keys.get(i).clone(), optional(values.get(i))?)
+    }
+    let measures = std.BTreeMap.new<str, Option<str>>()
+    for q in parsed {
+        tick(mut work)?
+        measures.insert(q.id.clone(), q.measure.clone())
+    }
+    let items = std.buf.new<std.json.Value>()
+    let bytes: u64 = 0
+    for oracle in oracles {
+        tick(mut work)?
+        let measure = oracle.measure.clone() ?? ""
+        if measure.is_empty() && measures.get_view(oracle.id) is .Some(found) {
+            let .Some(name) = found else { fail .Rejected("invalid_query_measure") }
+            if bytes <= MAX_BYTES { measure = name.clone() }
+        }
+        let actual = results.get_cloned(oracle.id) ?? Option.None
+        let entry = compare(oracle.id, measure, oracle.expected, oracle.tolerance, actual)?
+        bytes += oracle.id.len() + measure.len()
+        if bytes <= MAX_BYTES { items.push(move entry) }
+    }
+    if bytes > MAX_BYTES { fail .Rejected("output_budget") }
+    .List { items }
+}

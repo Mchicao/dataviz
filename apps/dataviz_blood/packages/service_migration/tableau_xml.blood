@@ -1,0 +1,74 @@
+namespace dv.service_migration
+
+priv fn is_xml_name(doc: dv.tableau_parser.xml.Document, node: u64, tag: str) -> bool { doc.has_local_name(node, tag) }
+
+priv fn xml_attr(doc: dv.tableau_parser.xml.Document, node: u64, name: str) -> str {
+    if doc.any_attr(node, name) is .Some(found) { found.to_owned() } else { "" }
+}
+
+priv fn xml_children(doc: dv.tableau_parser.xml.Document, node: u64, tag: str) -> Vec<u64> {
+    [child for child in doc.child_elements(node) if is_xml_name(doc, child, tag)]
+}
+
+priv fn xml_grandchildren(doc: dv.tableau_parser.xml.Document, node: u64, outer: str, inner: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for parent in xml_children(doc, node, outer) {
+        for child in xml_children(doc, parent, inner) { out.push(child) }
+    }
+    out
+}
+
+priv fn xml_child_text(doc: dv.tableau_parser.xml.Document, node: u64, tag: str) -> str {
+    let found = xml_children(doc, node, tag)
+    if found.is_empty() { return "" }
+    trimmed(doc.text_or(found[0], "").to_owned())
+}
+
+priv fn datasource_name(doc: dv.tableau_parser.xml.Document, node: u64) -> str {
+    let name = xml_attr(doc, node, "name")
+    if name.is_empty() { xml_attr(doc, node, "caption") } else { name }
+}
+
+priv fn bare(name: str) -> str {
+    if name.len() >= 2 && name.starts_with("[") && name.ends_with("]") { name[1..name.len() - 1].clone() } else { name.clone() }
+}
+
+priv fn brackets(source: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let start = std.text.find_byte_in(source, at, source.len(), '[')
+        if start >= source.len() { break }
+        at = start + 1
+        let name = ""
+        while true {
+            let end = std.text.find_byte_in(source, at, source.len(), ']')
+            if end >= source.len() { return found }
+            name.push(source[at..end])
+            at = end + 1
+            if at >= source.len() || source.byte(at) != ']' { break }
+            name.push("]")
+            at += 1
+        }
+        found.push(name)
+    }
+    found
+}
+
+priv fn parse_workbook(xml: str) -> dv.tableau_parser.xml.Document fails { dv.service_core.ServiceError } {
+    let start: u64 = 0
+    while begins(xml, start, "\u{feff}") { start += 3 }
+    dv.tableau_parser.xml.parse(xml[start..].clone(), dv.tableau_parser.xml.Options {}) catch {
+        _ => fail dv.service_core.ServiceError.bad_request("The Tableau workbook is not valid XML.")
+    }
+}
+
+priv fn workbook_datasources(doc: dv.tableau_parser.xml.Document) -> Vec<u64> {
+    xml_grandchildren(doc, doc.root_element(), "datasources", "datasource")
+}
+
+test "bracketed names keep escaped brackets" {
+    assert brackets("[a].[b]]c] x [d") == ["a", "b]c"]
+    assert bare("[Region]") == "Region"
+    assert bare("Region") == "Region"
+}

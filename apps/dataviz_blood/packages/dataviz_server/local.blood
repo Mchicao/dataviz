@@ -1,0 +1,119 @@
+namespace dv.dataviz_server
+
+priv fn lookup_plan(semantic: std.json.Value, raw: std.json.Value) -> Option<dv.service_migration.LookupPlan> fails { dv.service_core.ServiceError } {
+    let model = query_model(semantic)?
+    if !model.rls_intents.is_empty() { fail dv.store_platform.semantic_rls_unavailable("Secured query cannot be evaluated safely.") }
+    let spec = dv.service_query.QuerySpec.from_value(raw) catch { _ => fail materialization_failed() }
+    let entities = dv.service_query.queried_entities(model, spec)
+    if entities.len() < 2 { return .None }
+    .Some(dv.service_migration.LookupPlan { entities, contextual: false, plan: raw.clone() })
+}
+
+priv fn snapshot_query(runtime: Runtime, request: dv.service_migration.SnapshotQuery, sources: std.BTreeMap<str, dv.service_migration.LocalSnapshot>) -> std.json.Value needs { LocalHost } fails { dv.service_migration.SnapshotQueryFailure } {
+    let datasets = dv.service_migration.local_datasets(sources)
+    local_rows(runtime, request.semantic_model, datasets, request.query) catch {
+        problem => {
+            if problem.code is "UNSUPPORTED_QUERY" | "RUNTIME_NOT_MATERIALIZED" | "QUERY_INPUT_TOO_LARGE" { fail .Execution(problem.message.clone()) }
+            fail dv.service_migration.SnapshotQueryFailure.Runtime(.Service(problem))
+        }
+    }
+}
+
+pub layer LocalQueryExecutor.Live(runtime: Runtime): dv.service_migration.LocalQueryExecutor needs { LocalHost } {
+    fn plan_lookups(semantic_model: std.json.Value, query: std.json.Value) -> Option<dv.service_migration.LookupPlan> fails { dv.service_migration.RuntimeFailure } {
+        lookup_plan(semantic_model, query) catch { problem => fail .Service(problem) }
+    }
+    fn execute_relationships(plan: dv.service_migration.LookupPlan, sources: std.BTreeMap<str, dv.service_migration.LocalSnapshot>, query: dv.service_migration.SnapshotQuery) -> std.json.Value fails { dv.service_migration.SnapshotQueryFailure } {
+        snapshot_query(runtime, query, sources)?
+    }
+    fn execute_snapshot(source: dv.service_migration.LocalSnapshot, query: dv.service_migration.SnapshotQuery) -> std.json.Value fails { dv.service_migration.SnapshotQueryFailure } {
+        let sources = std.BTreeMap.new<str, dv.service_migration.LocalSnapshot>()
+        sources.insert(source.manifest.datasource.clone(), source.clone())
+        snapshot_query(runtime, query, sources)?
+    }
+    fn execute_lookup_rows(semantic_model: std.json.Value, plan: dv.service_migration.LookupPlan, datasets: std.BTreeMap<str, dv.service_migration.MaterializedDataset>) -> std.json.Value fails { dv.service_migration.RuntimeFailure } {
+        local_rows(runtime, semantic_model, datasets, plan.plan) catch { problem => fail .Service(problem) }
+    }
+    fn execute_rows(semantic_model: std.json.Value, query: std.json.Value, dataset: dv.service_migration.MaterializedDataset) -> std.json.Value fails { dv.service_migration.RuntimeFailure } {
+        let spec = dv.service_query.QuerySpec.from_value(query) catch { _ => fail .Service(materialization_failed()) }
+        let datasets = std.BTreeMap.new<str, dv.service_migration.MaterializedDataset>()
+        datasets.insert(spec.from_datasource, dataset.clone())
+        local_rows(runtime, semantic_model, datasets, query) catch { problem => fail .Service(problem) }
+    }
+}
+
+priv shareable service RunnerFailure {
+    fn note(failure: dv.service_migration.RuntimeFailure);
+    fn first() -> Option<dv.service_migration.RuntimeFailure>;
+}
+
+priv layer RunnerFailure.Memory: RunnerFailure {
+    let state: std.sync.Mutex<Option<dv.service_migration.RuntimeFailure>> = std.sync.Mutex.new<Option<dv.service_migration.RuntimeFailure>>(.None)
+    fn note(failure: dv.service_migration.RuntimeFailure) { state.with { mut held => if held.is_none() { held = .Some(failure.clone()) } } }
+    fn first() -> Option<dv.service_migration.RuntimeFailure> { state.with { mut held => held.clone() } }
+}
+
+priv layer DirectVisuals(runtime: Runtime, request: dv.service_migration.RuntimeResultsRequest): dv.service_query.VisualQueryRunner needs { LocalHost } {
+    fn authorized_principal() -> Option<dv.service_core.Principal> { .None }
+    fn max_result_rows() -> u64 { runtime.limits.max_result_rows }
+    fn execute_visual(q: dv.service_query.QuerySpec) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+        local_query(runtime, request.semantic_model, request.datasets, q.to_value())?
+    }
+}
+
+priv layer RunnerVisuals(runtime: Runtime, runner: dv.service_migration.ParquetQueryRunner): dv.service_query.VisualQueryRunner needs { LocalHost, RunnerFailure } {
+    fn authorized_principal() -> Option<dv.service_core.Principal> { .None }
+    fn max_result_rows() -> u64 { runtime.limits.max_result_rows }
+    fn execute_visual(q: dv.service_query.QuerySpec) -> dv.service_query.Dataset fails { dv.service_core.ServiceError } {
+        let raw = q.to_value()
+        let rows = provide { LocalQueryExecutor.Live(runtime) } {
+            runner.run_query(raw) catch {
+                problem => {
+                    RunnerFailure.note(problem)
+                    fail problem.to_service_error()
+                }
+            }
+        }
+        windowed_dataset(rows, q.from_datasource)?
+    }
+}
+
+priv struct LocalPlan {
+    plan: dv.service_query.RenderPlan
+    model: dv.service_query.SemanticModel
+    options: dv.service_query.MaterializationOptions
+}
+
+priv fn local_plan(request: dv.service_migration.RuntimeResultsRequest) -> LocalPlan fails { dv.service_migration.RuntimeFailure } {
+    let plan = dv.service_query.RenderPlan.from_value(request.render_plan) catch { _ => fail .Service(materialization_failed()) }
+    let model = query_model(request.semantic_model) catch { problem => fail .Service(problem) }
+    let options = dv.service_query.MaterializationOptions.new()
+    options.anchor = request.anchor
+    options.reuse_query_results = true
+    options.isolate_failures = request.isolate_failures
+    LocalPlan { plan, model, options }
+}
+
+priv fn local_results(runtime: Runtime, request: dv.service_migration.RuntimeResultsRequest) -> std.json.Value needs { LocalHost } fails { dv.service_migration.RuntimeFailure } {
+    let local = local_plan(request)?
+    provide { DirectVisuals(runtime, request), ForecastRunner.Live(runtime.limits) } {
+        dv.service_query.materialize_runtime_results(local.plan, local.model, .None, local.options) catch { problem => fail .Service(problem) }
+    }
+}
+
+pub layer RuntimeResultsMaterializer.Live(runtime: Runtime): dv.service_migration.RuntimeResultsMaterializer needs { LocalHost } {
+    fn materialize_runtime_results(request: dv.service_migration.RuntimeResultsRequest) -> std.json.Value fails { dv.service_migration.RuntimeFailure } {
+        local_results(runtime, request)?
+    }
+    fn materialize_with_runner(request: dv.service_migration.RuntimeResultsRequest, runner: dv.service_migration.ParquetQueryRunner) -> std.json.Value fails { dv.service_migration.RuntimeFailure } {
+        let local = local_plan(request)?
+        provide { RunnerFailure.Memory, RunnerVisuals(runtime, runner), ForecastRunner.Live(runtime.limits) } {
+            let outcome = try dv.service_query.materialize_runtime_results(local.plan, local.model, .None, local.options)
+            if RunnerFailure.first() is .Some(failure) { fail failure.clone() }
+            match move outcome {
+                .Ok(results) => results,
+                .Err(problem) => fail .Service(problem),
+            }
+        }
+    }
+}

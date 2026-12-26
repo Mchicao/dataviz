@@ -1,6 +1,6 @@
 import { LOADING_TEXT } from '../language';
 
-export { getDemoLang, setDemoLang, useDemoLang } from '../language';
+export { setDemoLang, useDemoLang } from '../language';
 export type { DemoLang } from '../language';
 
 export const DEMO_TEXTS = {
@@ -28,14 +28,6 @@ export const DEMO_TEXTS = {
     filters: 'Filters',
     data: 'Data',
     assistant: 'Assistant',
-    minimize_visualizations: 'Minimize visualizations panel',
-    minimize_filters: 'Minimize filters panel',
-    minimize_data: 'Minimize data panel',
-    minimize_assistant: 'Minimize assistant panel',
-    expand_visualizations: 'Expand visualizations',
-    expand_filters: 'Expand filters',
-    expand_data: 'Expand data',
-    expand_assistant: 'Expand assistant',
 
     clinic_title: 'Clinic X',
     dashboard_subtitle: 'Outpatient operation · January to March 2026',
@@ -81,10 +73,10 @@ export const DEMO_TEXTS = {
     view_dashboard: 'Ver dashboard',
     agents: 'Agentes',
     migration: 'Migración BI',
-    loading: LOADING_TEXT.es, fit_zoom: 'Ajustar al espacio disponible', zoom_out: 'Reducir zoom', zoom_in: 'Aumentar zoom', canvas_zoom: 'Zoom del canvas',
+    loading: LOADING_TEXT.es, fit_zoom: 'Ajustar al espacio disponible', zoom_out: 'Reducir zoom', zoom_in: 'Aumentar zoom', canvas_zoom: 'Zoom del lienzo',
     switch_lang_aria: 'Cambiar idioma de la demo',
 
-    canvas: 'Canvas',
+    canvas: 'Lienzo',
     changes: 'Cambios',
     versions: 'Versiones',
     undo: 'Deshacer',
@@ -100,14 +92,6 @@ export const DEMO_TEXTS = {
     filters: 'Filtros',
     data: 'Datos',
     assistant: 'Asistente',
-    minimize_visualizations: 'Minimizar panel de visualizaciones',
-    minimize_filters: 'Minimizar panel de filtros',
-    minimize_data: 'Minimizar panel de datos',
-    minimize_assistant: 'Minimizar panel de asistente',
-    expand_visualizations: 'Expandir visualizaciones',
-    expand_filters: 'Expandir filtros',
-    expand_data: 'Expandir datos',
-    expand_assistant: 'Expandir asistente',
 
     clinic_title: 'Clínica X',
     dashboard_subtitle: 'Operación ambulatoria · enero a marzo de 2026',

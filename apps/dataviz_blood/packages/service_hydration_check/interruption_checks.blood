@@ -1,0 +1,116 @@
+namespace dv.service_hydration_check
+
+priv const KILLED: i32 = 9
+
+priv fn hyper_children() -> Vec<u64> needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let parent = "${std.sys.Process.pid()}"
+    let out: Vec<u64> = []
+    let entries = std.sys.Fs.list("/proc") catch { _ => fail stopped("the processes cannot be listed") }
+    for entry in entries {
+        let pid: Option<u64> = try std.text.parse_u64(entry.name)
+        let .Some(pid) = pid else { continue }
+        let read: Option<str> = try std.sys.Fs.read_text("/proc/${entry.name}/stat")
+        let .Some(stat) = read else { continue }
+        let after: Option<u64> = try stat.find(") ")
+        let .Some(at) = after else { continue }
+        if stat.contains("(hyperd") && stat[at + 3..stat.len()].starts_with(" $parent ") { out.push(pid) }
+    }
+    out
+}
+
+priv fn running_hyper() -> Vec<u64> needs { std.sys.Fs, std.sys.Process } { if (try hyper_children()) is .Ok(found) { found.clone() } else { [] } }
+
+priv fn kill_hyper() needs { std.sys.Fs, std.sys.Process } {
+    for pid in running_hyper() { let _ = try std.sys.Process.kill(pid, KILLED) }
+}
+
+priv fn hidden_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(folder) catch { _ => return out }
+    for entry in entries { if entry.name.starts_with(".") { out.push("$folder/${entry.name}") } }
+    out
+}
+
+priv fn leftovers(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let out: Vec<str> = ["hyperd $pid" for pid in hyper_children()?]
+    for name in ["temporary", "memory", "disk", "interrupted"] { for path in hidden_in("$root/live/$name") { out.push(path.clone()) } }
+    std.text.join(out, ", ")
+}
+
+priv layer EngineKilled: dv.service_hydration.HyperEngine needs { dv.service_hydration.HyperEngine, std.sys.Fs, std.sys.Process } {
+    fn start(hyperd_path: str, parameters: Vec<(str, str)>) -> u64 fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.start(hyperd_path, parameters)? }
+    fn stop(process: u64, timeout_seconds: u64) fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.stop(process, timeout_seconds)? }
+    fn connect(process: u64, path: str) -> u64 fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.connect(process, path)? }
+    fn disconnect(connection: u64) { dv.service_hydration.HyperEngine.disconnect(connection) }
+    fn schema_names(connection: u64) -> Vec<str> fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.schema_names(connection)? }
+    fn table_names(connection: u64, schema: str) -> Vec<str> fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.table_names(connection, schema)? }
+    fn columns(connection: u64, table: dv.service_hydration.HyperTable) -> Vec<dv.service_hydration.HyperColumn> fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.columns(connection, table)? }
+    fn count(connection: u64, sql: str) -> Option<i64> fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.count(connection, sql)? }
+    fn query(connection: u64, sql: str) -> dv.service_hydration.HyperBatches fails { dv.service_hydration.HyperFault } {
+        kill_hyper()
+        dv.service_hydration.HyperEngine.query(connection, sql)?
+    }
+    fn execute(connection: u64, sql: str) fails { dv.service_hydration.HyperFault } {
+        kill_hyper()
+        dv.service_hydration.HyperEngine.execute(connection, sql)?
+    }
+    fn open_spill(path: str, batch_rows: u64) -> dv.service_hydration.HyperSpill fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.open_spill(path, batch_rows)? }
+    fn next_spill(handle: u64) -> Option<dv.service_hydration.TypedTable> fails { dv.service_hydration.HyperFault } { dv.service_hydration.HyperEngine.next_spill(handle)? }
+    fn close_spill(handle: u64) { dv.service_hydration.HyperEngine.close_spill(handle) }
+}
+
+priv fn superstore_answer(hyperd: str, folder: str, root: str, spill_above: u64) -> str needs { dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let options = dv.service_hydration.MaterializeOptions.new("$root/live/interrupted")
+    options.hyperd_path = .Some(hyperd.clone())
+    options.spill_above = spill_above
+    let package = dv.service_hydration.TableauPackage { source_path: "$folder.twbx", workbook_path: "$folder/a.twb", data_root: folder.clone(), artifact_hash: "superstore" }
+    let outcome = try dv.service_hydration.materialize_tableau_datasets(read_ast(SUPERSTORE_AST)?, package, options)
+    if outcome is .Err(problem) { "${problem.status} ${problem.code} ${problem.message}" } else { "accepted" }
+}
+
+priv fn refused_with(name: str, found: str, start: str, root: str) needs { Report, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.eprintln("$name: ${found.replace(root, "ROOT")}")
+    Report.check(name, found.starts_with(start), "\n  found  $found\n  wanted $start...")
+    expect_text("$name leaves nothing", leftovers(root)?, "")
+}
+
+priv fn damaged_checks(hyperd: str, folder: str, root: str) needs { Report, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let good = std.sys.Fs.read("$folder/$EXTRACT") catch { _ => fail stopped("the extract cannot be read") }
+    let damaged = "$root/live/damaged"
+    std.sys.Fs.make_dir_all("$damaged/Data/Extracts") catch { _ => fail stopped("the damaged folder could not be made") }
+    let zeroed = good.clone()
+    for at in 0..std.num.min(good.len(), 65536) { zeroed[at] = 0 }
+    let cases: Vec<(str, Vec<u8>)> = [("an empty extract", []), ("a text extract", std.slice.to_vec<u8>("not an extract")), ("half an extract", good.slice(0, good.len() / 2)), ("an extract without its header", zeroed)]
+    for (name, bytes) in cases {
+        std.sys.Fs.write("$damaged/$EXTRACT", bytes.clone()) catch { _ => fail stopped("the damaged extract could not be written") }
+        refused_with(name, superstore_answer(hyperd, damaged, root, 0)?, "400 PACKAGED_DATA_ERROR Failed to open Hyper extract: ", root)?
+    }
+}
+
+priv fn cancelled_check(hyperd: str, folder: str, root: str) needs { Report, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    let was_running = scope {
+        let work = fork { superstore_answer(hyperd, folder, root, 0)? }
+        let seen = false
+        for _ in 0..500 {
+            if !running_hyper().is_empty() {
+                seen = true
+                break
+            }
+            let _ = try std.tasks.sleep(std.time.millis(10))
+        }
+        std.tasks.Task.cancel(move work)
+        seen
+    }
+    expect("the job was cancelled while Hyper was running", was_running)
+    expect_text("a cancelled job leaves nothing", leftovers(root)?, "")
+}
+
+priv fn interruption_checks(hyperd: str, folder: str, root: str) needs { Report, dv.service_hydration.HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, std.sys.Stdio } fails { Problem } {
+    damaged_checks(hyperd, folder, root)?
+    provide { EngineKilled } {
+        refused_with("Hyper killed before the query", superstore_answer(hyperd, folder, root, 18446744073709551615)?, "400 PACKAGED_DATA_ERROR Failed to query Hyper extract: ", root)?
+        refused_with("Hyper killed before the export", superstore_answer(hyperd, folder, root, 0)?, "400 PACKAGED_DATA_ERROR Failed to export Hyper extract: ", root)?
+    }
+    cancelled_check(hyperd, folder, root)?
+    expect_text("a new job works after the interruptions", superstore_answer(hyperd, folder, root, 0)?, "accepted")
+}

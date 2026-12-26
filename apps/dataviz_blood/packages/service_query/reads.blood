@@ -1,0 +1,224 @@
+namespace dv.service_query
+
+pub shareable service QueryReads {
+    fn lifecycle_lease(tenant: str) fails { dv.service_core.ServiceError };
+    fn end_lifecycle_lease(tenant: str);
+    fn version_state(tenant: str, principal: str, version: str) -> VersionState fails { dv.service_core.ServiceError };
+    fn query_version_row(tenant: str, version: str, known_revision: Option<str>) -> std.sync.Shared<LoadedVersion> fails { dv.service_core.ServiceError };
+    fn snapshot_query_metadata(tenant: str, version: str, datasource: str) -> Option<SnapshotBinding> fails { dv.service_core.ServiceError };
+    fn snapshot_query_metadata_batch(tenant: str, version: str, datasources: [str]) -> Vec<Result<Option<SnapshotBinding>, dv.service_core.ServiceError>> fails { dv.service_core.ServiceError };
+    fn query_dataset(tenant: str, version: str, datasource: str, max_query_rows: u64) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn get_version(tenant: str, version: str) -> dv.service_core.Version fails { dv.service_core.ServiceError };
+    fn authorization_grants(tenant: str, principal: str, organization: str, project: str, version: str) -> Vec<str> fails { dv.service_core.ServiceError };
+    fn runtime_revision(tenant: str, version: str) -> Option<str> fails { dv.service_core.ServiceError };
+}
+
+pub struct VersionState {
+    pub revision: Option<str>
+    pub readable: bool
+}
+
+pub struct BoundSnapshot {
+    pub manifest: std.json.Value
+    pub manifest_sha256: str
+    pub dataset_name: str
+}
+
+pub struct SnapshotBinding {
+    pub runtime_revision: str
+    pub checksum: Option<str>
+    pub dataset_binding_sha256: Option<str>
+    pub binding_identity: std.json.Value
+    pub snapshot: Option<BoundSnapshot>
+}
+
+priv fn member(row: std.json.Value, key: str) -> std.json.Value {
+    match row.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn python_text(text: str) -> str {
+    let out = ""
+    let quoted = std.json.Value.Str { value: text.clone() }.encode()
+    for c in quoted.chars() {
+        let code: u32 = c
+        if code < 127 { out.push_char(c) } else if code < 65536 { push_escape(mut out, code) } else {
+            push_escape(mut out, 55296 + ((code - 65536) >> 10))
+            push_escape(mut out, 56320 + ((code - 65536) & 1023))
+        }
+    }
+    out
+}
+
+priv fn push_escape(mut out: str, unit: u32) {
+    let digits = "0123456789abcdef"
+    out.push("\\u")
+    for shift in [12u32, 8, 4, 0] {
+        let at = ((unit >> shift) & 15).to_u64()
+        out.push(digits[at..at + 1])
+    }
+}
+
+pub fn runtime_materialization_token(tenant: str, version: str, revision: str) -> str {
+    sha256_hex(std.bytes.of_str("[${python_text(tenant)}, ${python_text(version)}, ${python_text(revision)}]"))
+}
+
+priv fn bad_model() -> dv.service_core.ServiceError { material("Persisted semantic model is invalid.") }
+
+priv fn has_repeats(names: [str]) -> bool {
+    let seen = std.BTreeSet.new<str>()
+    for name in names {
+        if !seen.insert(name.clone()) { return true }
+    }
+    false
+}
+
+priv fn has_bad_names(model: SemanticModel) -> bool {
+    for entity in model.entities {
+        let fields: Vec<str> = [f.name.clone() for f in entity.fields]
+        if entity.name.is_empty() || fields.contains("") || has_repeats(fields) { return true }
+    }
+    let entities: Vec<str> = [e.name.clone() for e in model.entities]
+    let metrics: Vec<str> = [m.name.clone() for m in model.metrics]
+    let parameters: Vec<str> = [p.name.clone() for p in model.parameters]
+    has_repeats(entities) || has_repeats(metrics) || has_repeats(parameters)
+}
+
+priv fn parsed_model(row: std.json.Value) -> SemanticModel fails { dv.service_core.ServiceError } {
+    let .Some(raw) = row.get_view("semantic_model") else { fail bad_model() }
+    if raw.is_null() { return SemanticModel.empty() }
+    let presentation = member(row, "presentation_ir")
+    let interaction = member(row, "interaction_ir")
+    if !presentation.is_null() && !interaction.is_null() {
+        let payload = json_object()
+        payload.push("semantic", raw.to_owned())
+        payload.push("presentation", presentation)
+        payload.push("interaction", interaction)
+        let expected = sha256_hex(std.bytes.of_str(canonical_json(payload.finish())?))
+        if member(row, "checksum").as_str() != .Some(expected) {
+            fail material("Persisted canonical version checksum does not match its three-IR content.")
+        }
+    }
+    let model = SemanticModel.from_value(raw) catch { Malformed { .. } => fail bad_model() }
+    if has_bad_names(model) { fail bad_model() }
+    model
+}
+
+pub struct LoadedVersion {
+    priv row: std.json.Value
+    priv model: SemanticModel
+    priv refusal: Option<dv.service_core.ServiceError>
+}
+
+pub fn LoadedVersion.new(move row: std.json.Value) -> LoadedVersion {
+    let refusal: Option<dv.service_core.ServiceError> = .None
+    let model = parsed_model(row) catch {
+        problem => {
+            refusal = .Some(problem)
+            SemanticModel.empty()
+        }
+    }
+    LoadedVersion { row, model, refusal }
+}
+
+priv fn check_model_access(model: SemanticModel, principal: Option<dv.service_core.Principal>) fails { dv.service_core.ServiceError } {
+    if !model.rls_intents.is_empty() && principal.is_none() {
+        fail denied("Semantic row-level security requires an authenticated principal.")
+    }
+    for policy in model.rls_intents {
+        if find_entity(model, policy.entity).is_none() { fail insecure() }
+    }
+}
+
+pub fn LoadedVersion.semantic(version: LoadedVersion, principal: Option<dv.service_core.Principal>) -> view SemanticModel fails { dv.service_core.ServiceError } {
+    if version.refusal is .Some(problem) { fail problem.clone() }
+    check_model_access(version.model, principal)?
+    version.model
+}
+
+priv fn revision_changed() -> dv.service_core.ServiceError { changed("Dashboard materialization changed during the request.") }
+
+priv fn content_changed() -> dv.service_core.ServiceError { changed("Dashboard version content or dataset binding changed during the request.") }
+
+priv fn verify_binding(expected: std.json.Value, found: SnapshotBinding) fails { dv.service_core.ServiceError } {
+    if member(expected, "runtime_revision").as_str() != .Some(found.runtime_revision.clone()) { fail revision_changed() }
+    if member(expected, "checksum").as_str() != found.checksum || member(expected, "dataset_binding_sha256").as_str() != found.dataset_binding_sha256 {
+        fail content_changed()
+    }
+}
+
+priv fn verify_version(expected: std.json.Value, row: std.json.Value) fails { dv.service_core.ServiceError } {
+    if !same_value(member(row, "runtime_revision"), member(expected, "runtime_revision")) { fail revision_changed() }
+    for key in ["checksum", "dataset_binding_sha256", "semantic_model", "presentation_ir", "interaction_ir"] {
+        if !same_value(member(row, key), member(expected, key)) {
+            fail content_changed()
+        }
+    }
+}
+
+priv fn unknown_name(e: Expression, source: str, model: SemanticModel) -> Option<str> {
+    let missing = match e.kind {
+        "field_ref" => {
+            let owner = if e.entity.is_empty() { source.clone() } else { e.entity.clone() }
+            if find_field(model, owner, e.name).is_none() { Option<str>.Some("Field '${e.name}' is not defined in '$owner'.") } else { Option<str>.None }
+        }
+        "measure_ref" => if find_metric(model, e.name).is_none() {
+            Option<str>.Some("Measure '${e.name}' is not defined in the model.")
+        } else {
+            Option<str>.None
+        },
+        "parameter_ref" => if !(model.parameters.any { p => p.name == e.name }) {
+            Option<str>.Some("Parameter '${e.name}' is not defined in the model.")
+        } else {
+            Option<str>.None
+        },
+        _ => Option<str>.None,
+    }
+    if missing.is_some() { return missing }
+    for child in e.children {
+        let found = unknown_name(child, source, model)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn unknown_reference(q: QuerySpec, model: SemanticModel) -> Option<str> {
+    let source = q.from_datasource.clone()
+    let sources: Vec<str> = [source.clone()]
+    sources.append_cloned(q.facts)
+    for name in sources {
+        if find_entity(model, name).is_none() { return .Some("Data source '$name' is not defined in the model.") }
+    }
+    let asked: Vec<Expression> = [s.expression.clone() for s in q.select]
+    for p in q.filters { asked.push(p.expression.clone()) }
+    for p in q.selections { asked.push(p.expression.clone()) }
+    asked.append_cloned(q.group_by)
+    for key in q.sort_by { asked.push(key.expression.clone()) }
+    for e in asked {
+        let found = unknown_name(e, source, model)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn not_materialized() -> dv.service_core.ServiceError { dv.service_core.ServiceError.new("query datasource is not materialized", 409, "RUNTIME_NOT_MATERIALIZED") }
+
+priv fn snapshot_metadata(tenant: str, owner: str, found: SnapshotBinding) -> PreparedSnapshot fails { dv.service_core.ServiceError } {
+    let identity = found.binding_identity
+    if !identity.is_array() || found.dataset_binding_sha256 != .Some(sha256_hex(std.bytes.of_str(canonical_json(identity)?))) {
+        fail material("Version dataset binding digest mismatch.")
+    }
+    let .Some(stored) = found.snapshot else { fail not_materialized() }
+    let m = DatasetManifest.from_value(stored.manifest)?
+    let dataset_name = stored.dataset_name.clone()
+    let hash = m.sha256()?
+    let wanted = strings_value([owner.clone(), hash.clone(), dataset_name.clone()])
+    let bound = false
+    for i in 0..identity.len() {
+        if identity.at_view(i) is .Some(entry) && same_value(entry, wanted) { bound = true }
+    }
+    if m.datasource != owner || m.tenant_id != tenant || stored.manifest_sha256 != hash || !bound { fail invalid() }
+    PreparedSnapshot { manifest: m, manifest_key: "tenants/$tenant/datasets/manifests/$hash.json", manifest_sha256: hash, dataset_name }
+}

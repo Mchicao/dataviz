@@ -1,0 +1,224 @@
+namespace dv.service_http_check
+
+pub layer EnterpriseKnowledgeService.Fake: dv.service_http.EnterpriseKnowledgeService needs { World } {
+    fn wired() -> bool { World.wiring().insight }
+    fn search_passages(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, search: dv.service_http.Search) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(principal.tenant_id == resource.tenant_id && resource.project_id == .Some("p1"), "search scope")
+        if search.query.is_empty() { fail dv.service_core.ServiceError.bad_request("the query is empty") }
+        if search.query == "broken" { fail dv.service_core.ServiceError.internal("index at /srv/private") }
+        let sources = std.text.join(search.source_ids ?? [], "|")
+        let kinds = std.text.join(search.kinds ?? [], "|")
+        value("{\"q\":\"${search.query}\",\"limit\":${search.limit},\"sources\":\"$sources\",\"kinds\":\"$kinds\",\"context\":${search.include_context}}")
+    }
+    fn index_private(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, document: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        World.edit({ mut seen => seen.writes += 1 })
+        value("{\"document_id\":\"${dv.service_http.text_of(document, "document_id")}\"}")
+    }
+    fn revoke_source(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, source_id: str) fails { dv.service_core.ServiceError } {
+        expect(principal.tenant_id == resource.tenant_id && resource.project_id == .Some("p3"), "revoke scope")
+        if source_id == "reserved" { fail dv.service_core.ServiceError.bad_request("hidden reason") }
+        expect(source_id == "jira cloud", "revoked source")
+        World.edit({ mut seen => seen.writes += 1 })
+    }
+    fn get_document_window(principal: dv.service_core.Principal, resource: dv.service_http.ResourceRef, window: dv.service_http.DocumentWindow) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if window.document_id == "missing" { fail dv.service_core.ServiceError.not_found("Document", window.document_id) }
+        value("{\"source\":\"${window.source_id}\",\"chunk\":\"${window.chunk_id ?? "-"}\",\"near\":${window.neighbor_chunks},\"from\":${window.char_start},\"max\":${window.max_chars}}")
+    }
+}
+
+pub layer McpStore.Fake: dv.service_http.McpStore needs { World } {
+    fn wired() -> bool { World.wiring().insight }
+    fn call(principal: dv.service_core.Principal, project_id: str, name: str, arguments: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(principal.tenant_id == "tenant-alpha" && project_id == "p1", "tool scope")
+        let operations = dv.service_http.member(arguments, "semantic_ops")
+        let kind = if operations is .List { items } && items.len() > 0 { dv.service_http.text_of(items.get(0), "kind") } else { "" }
+        match kind {
+            "conflict" => fail dv.service_core.ServiceError.new("moved", 409, "MCP_STATE_CONFLICT"),
+            "rejected" => fail dv.service_core.ServiceError.new("say why", 400, "MCP_OPERATION_REJECTED"),
+            "missing" => fail dv.service_core.ServiceError.new("gone", 404, "MCP_RESOURCE_UNAVAILABLE"),
+            "limited" => fail dv.service_core.ServiceError.new("minute limit", 429, "MCP_RATE_LIMITED"),
+            "busy" => fail dv.service_core.ServiceError.new("pool at /srv/private", 503, "MCP_INTERNAL_ERROR"),
+            "broken" => fail dv.service_core.ServiceError.new("tool at /srv/private", 502, "MCP_TOOL_CRASHED"),
+            "revoked" => World.edit({ mut seen => { seen.writes = 99 } }),
+            _ => {}
+        }
+        value("{\"tool\":\"$name\",\"message\":\"${dv.service_http.text_of(arguments, "message")}\"}")
+    }
+    fn authorize_authoring_delivery(principal: dv.service_core.Principal, project_id: str) fails { dv.service_core.ServiceError } {
+        if World.seen().writes == 99 { fail dv.service_core.ServiceError.new("revoked", 403, "MCP_ACCESS_DENIED") }
+    }
+}
+
+pub layer ProposalRepository.Fake: dv.service_http.ProposalRepository needs { World } {
+    fn wired() -> bool { World.wiring().insight }
+    fn list_agent_proposals(tenant: str, project: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"proposal_id\":\"x\",\"project\":\"$project\"}")] }
+    fn agent_proposal_detail(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { value("{\"proposal_id\":\"$proposal_id\"}") }
+    fn review_agent_proposal(tenant: str, project: str, proposal_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value("{\"proposal_sha256\":\"${"b".repeat(64)}\",\"base_checksum\":\"${"a".repeat(64)}\"}")
+    }
+    fn reject_agent_proposal(tenant: str, project: str, proposal_id: str, principal_id: str, expected_sha256: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        expect(principal_id == "user-1" && expected_sha256 == "b".repeat(64), "rejection")
+        value("{\"status\":\"rejected\"}")
+    }
+    fn approve_proposal(principal: dv.service_core.Principal, project: str, proposal_id: str, decision: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        value("{\"destructive\":${dv.service_http.member(decision, "confirm_destructive").encode()},\"cost\":${dv.service_http.member(decision, "confirm_high_cost").encode()}}")
+    }
+}
+
+pub layer AdvancedAnalytics.Fake: dv.service_http.AdvancedAnalytics needs { World } {
+    fn wired() -> bool { World.wiring().insight }
+    fn execute(raw: std.json.Value, run: (Vec<std.json.Value>) -> Result<Vec<std.json.Value>, dv.service_core.ServiceError>, model: () -> Result<std.json.Value, dv.service_core.ServiceError>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if dv.service_http.text_of(raw, "method") == "model" { return model()? }
+        let queries: Vec<std.json.Value> = []
+        for _ in 0..dv.service_http.text_of(raw, "method").len() { queries.push(value("{\"from_datasource\":\"orders\"}")) }
+        value("{\"rows\":${run(queries)?.len()}}")
+    }
+}
+
+pub layer PostgresSourceDirectory.Fake: dv.service_http.PostgresSourceDirectory needs { World } {
+    fn wired() -> bool { World.wiring().insight }
+    fn available(tenant: str, project: str, principal: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { [value("{\"id\":\"pg\",\"name\":\"Warehouse\",\"source_id\":\"s\"}")] }
+}
+
+pub fn knowledge_is_searched_within_bounds(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1/knowledge"
+    c.get("$base/search?q=sales", "reader")?.equals("{\"q\":\"sales\",\"limit\":20,\"sources\":\"\",\"kinds\":\"\",\"context\":false}")?
+    c.get("$base/search?q=sales&top_k=3&source_ids=a,b&source_ids=b&kinds=metric&include_context=TRUE", "reader")?
+        .equals("{\"q\":\"sales\",\"limit\":3,\"sources\":\"a|b\",\"kinds\":\"metric\",\"context\":true}")?
+    c.get("$base/search?q=sales&limit=100", "reader")?.equals("{\"q\":\"sales\",\"limit\":25,\"sources\":\"\",\"kinds\":\"\",\"context\":false}")?
+    for wrong in ["limit=0", "limit=101", "top_k=26", "include_context=yes", "source_ids=a,,b", "other=1", "q=b"] {
+        c.get("$base/search?q=a&$wrong", "reader")?.error(400, "INVALID_KNOWLEDGE_SEARCH")?
+    }
+    c.get("$base/search?q=", "reader")?.error(400, "INVALID_KNOWLEDGE_SEARCH")?
+    let broken = c.get("$base/search?q=broken", "reader")?
+    require(broken.status == 500 && !broken.text.contains("/srv/private"), "an internal search cause is hidden")?
+    c.get("$base/search?q=sales", "foreign")?.error(403, "ACCESS_DENIED")?
+    let shown = c.get("$base/documents/src/doc?chunk_id=%20c1%20&neighbor_chunks=2&char_start=5&max_chars=200", "reader")?
+    shown.equals("{\"source\":\"src\",\"chunk\":\"c1\",\"near\":2,\"from\":5,\"max\":200}")?
+    c.get("$base/documents/src/missing", "reader")?.error(404, "RESOURCE_NOT_FOUND")?
+    c.get("$base/documents/src/doc", "foreign")?.error(403, "ACCESS_DENIED")?
+    for wrong in ["neighbor_chunks=3", "max_chars=199", "max_chars=16001", "char_start=-1", "chunk_id=%20", "extra=1"] {
+        c.get("$base/documents/src/doc?$wrong", "reader")?.error(400, "INVALID_KNOWLEDGE_DOCUMENT")?
+    }
+}
+
+pub fn private_documents_need_connection_rights(c: Client) needs { Calls } fails { Failed } {
+    let path = "/api/projects/p3/knowledge/private-documents"
+    let body = "{\"document_id\":\"d1\",\"title\":\"T\",\"text\":\"plain words\",\"source_url\":\"\"}"
+    c.post("/api/projects/p1/knowledge/private-documents", "writer", body)?.error(403, "ACCESS_DENIED")?
+    c.post(path, "reader", body)?.error(403, "ACCESS_DENIED")?
+    c.post(path, "writer", body)?.equals("{\"document_id\":\"d1\"}")?
+    c.send("POST", path, "writer", body, [("content-type", "text/plain")])?.error(400, "INVALID_KNOWLEDGE_DOCUMENT")?
+    for text in ["password: hunter2", "postgres://user:hunter2@host/db"] {
+        let refused = c.post(path, "writer", "{\"document_id\":\"d1\",\"title\":\"T\",\"text\":\"$text\",\"source_url\":\"\"}")?
+        refused.error(400, "INVALID_KNOWLEDGE_DOCUMENT")?
+        require(!refused.text.contains("hunter2"), "a refused document is not repeated")?
+    }
+    c.post(path, "writer", "{\"document_id\":\"a b\",\"title\":\"T\",\"text\":\"x\",\"source_url\":\"\"}")?.error(400, "INVALID_KNOWLEDGE_DOCUMENT")?
+    require(World.seen().writes == 1, "refused documents are never indexed")?
+}
+
+pub fn revoking_a_source_needs_connection_rights(c: Client) needs { Calls } fails { Failed } {
+    let sources = "/api/projects/p3/knowledge/sources"
+    let path = "$sources/jira%20cloud/revoke"
+    for caller in ["reader", "foreign"] { c.post(path, caller, "")?.error(403, "ACCESS_DENIED")? }
+    for project in ["p1", "p2", "elsewhere"] {
+        c.post("/api/projects/$project/knowledge/sources/jira%20cloud/revoke", "writer", "")?.error(403, "ACCESS_DENIED")?
+    }
+    for wrong in ["$sources/%20/revoke", "$sources/a%00b/revoke", "$sources/${"a".repeat(201)}/revoke", "$path?force=true"] {
+        c.post(wrong, "writer", "")?.error(400, "INVALID_KNOWLEDGE_SOURCE")?
+    }
+    c.post(path, "writer", "{\"tenant_id\":\"other\"}")?.error(400, "INVALID_KNOWLEDGE_SOURCE")?
+    let reserved = c.post("$sources/reserved/revoke", "writer", "")?
+    reserved.error(400, "INVALID_KNOWLEDGE_SOURCE")?
+    require(!reserved.text.contains("hidden reason"), "the refusal cause is hidden")?
+    require(World.seen().writes == 0, "refused requests revoke nothing")?
+    c.post(path, "writer", "")?.equals("{\"revoked\":true}")?
+    require(World.seen().writes == 1, "the source is revoked once")?
+}
+
+priv fn operations(kind: str) -> str { "{\"semantic_ops\":[{\"kind\":\"$kind\"}]}" }
+
+pub fn authoring_tools_translate_their_failures(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1"
+    c.post("$base/authoring/operations/validate", "writer", operations("ok"))?.equals("{\"tool\":\"validate_operations\",\"message\":\"\"}")?
+    c.post("$base/authoring/operations/preview", "writer", operations("ok"))?.equals("{\"tool\":\"preview_operations\",\"message\":\"\"}")?
+    let proposed = c.post("$base/agent/proposals", "writer", "{\"semantic_ops\":[{\"kind\":\"ok\"}],\"message\":\"why\"}")?
+    proposed.is(201, "a proposal")?
+    proposed.equals("{\"tool\":\"request_authoring_proposal\",\"message\":\"why\"}")?
+    c.post("$base/agent/dashboard-proposals", "writer", "{\"query\":{},\"title\":\"T\"}")?.is(201, "a dashboard proposal")?
+    require(World.seen().quota == [1, 1, 1, 1], "each authoring call is charged once")?
+    c.post("$base/agent/dashboard-proposals", "writer", "{\"query\":[],\"title\":\"T\"}")?.error(400, "INVALID_AUTHORING_REQUEST")?
+    let validate = "$base/authoring/operations/validate"
+    c.post(validate, "writer", "{\"message\":\"x\"}")?.error(400, "INVALID_AUTHORING_REQUEST")?
+    c.post(validate, "writer", "{\"semantic_ops\":[1]}")?.error(400, "INVALID_AUTHORING_REQUEST")?
+    c.post(validate, "writer", operations("conflict"))?.error(409, "AUTHORING_CONFLICT")?
+    c.post(validate, "writer", operations("missing"))?.error(404, "RESOURCE_NOT_FOUND")?
+    let rejected = c.post(validate, "writer", operations("rejected"))?
+    rejected.error(400, "INVALID_AUTHORING_REQUEST")?
+    require(rejected.text.contains("say why"), "a rejected operation explains itself")?
+    let broken = c.post(validate, "writer", operations("broken"))?
+    broken.error(502, "AUTHORING_TOOL_FAILED")?
+    require(!broken.text.contains("/srv/private"), "a tool cause is hidden")?
+    let busy = c.post(validate, "writer", operations("busy"))?
+    busy.error(503, "AUTHORING_TOOL_FAILED")?
+    require(!busy.text.contains("/srv/private"), "a busy cause is hidden")?
+    let limited = c.post(validate, "writer", operations("limited"))?
+    limited.error(429, "QUOTA_EXCEEDED")?
+    require(!limited.text.contains("minute limit"), "a tool limit is hidden")?
+    c.post(validate, "reader", operations("ok"))?.error(403, "ACCESS_DENIED")?
+    c.post(validate, "writer", operations("revoked"))?.error(403, "ACCESS_DENIED")?
+}
+
+pub fn proposals_are_reviewed_before_a_decision(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p1/agent/proposals"
+    c.get(base, "admin")?.equals("{\"items\":[{\"proposal_id\":\"x\",\"project\":\"p1\"}]}")?
+    c.get("$base/x", "admin")?.equals("{\"proposal_id\":\"x\"}")?
+    c.get("/api/projects/p2/agent/proposals", "admin")?.error(403, "ACCESS_DENIED")?
+    c.get("$base?limit=1", "admin")?.is(400, "an unknown parameter")?
+    let sums = "\"proposal_sha256\":\"${"b".repeat(64)}\",\"base_checksum\":\"${"a".repeat(64)}\""
+    c.post("$base/x/reject", "writer", "{$sums}")?.equals("{\"status\":\"rejected\"}")?
+    c.post("$base/x/approve", "writer", "{$sums,\"confirm_destructive\":true}")?.equals("{\"destructive\":true,\"cost\":false}")?
+    c.post("$base/x/postpone", "writer", "{$sums}")?.error(404, "UNKNOWN_PROPOSAL_DECISION")?
+    c.post("$base/x/approve", "writer", "{$sums,\"confirm_high_cost\":1}")?.error(400, "INVALID_PROPOSAL_DECISION")?
+    c.post("$base/x/approve", "writer", "{\"base_checksum\":\"${"a".repeat(64)}\"}")?.error(400, "INVALID_PROPOSAL_DECISION")?
+    let other = "{\"proposal_sha256\":\"${"c".repeat(64)}\",\"base_checksum\":\"${"a".repeat(64)}\"}"
+    c.post("$base/x/approve", "writer", other)?.error(409, "PROPOSAL_REVIEW_CHANGED")?
+    c.post("$base/x/approve", "reader", "{$sums}")?.error(403, "ACCESS_DENIED")?
+}
+
+pub fn advanced_analytics_run_through_the_store(c: Client) needs { Calls } fails { Failed } {
+    let path = "/api/versions/v1/analysis"
+    c.post(path, "admin", "{\"method\":\"xx\"}")?.equals("{\"rows\":2}")?
+    require(World.seen().quota == [1, 2], "the request and its queries are charged")?
+    require(World.seen().batches.len() == 1 && World.seen().batches[0].len() == 2, "the queries run in one batch")?
+    c.post(path, "admin", "{\"method\":\"\"}")?.error(400, "ANALYSIS_TOO_MANY_QUERIES")?
+    c.post(path, "admin", "{\"method\":\"model\"}")?.error(409, "RUNTIME_NOT_MATERIALIZED")?
+    c.post("/api/versions/hidden/analysis", "admin", "{\"method\":\"x\"}")?.error(403, "ACCESS_DENIED")?
+    require(World.seen().batches.len() == 1, "refused analyses reach no data")?
+}
+
+pub fn postgres_tables_are_imported_and_prepared(c: Client) needs { Calls } fails { Failed } {
+    let base = "/api/projects/p3/tabular-sources"
+    let listed = c.get(base, "admin")?
+    listed.is(200, "the sources")?
+    require(listed.text.contains("\"postgres_status\":\"configured\"") && listed.text.contains("Warehouse"), "the profile is shown")?
+    let body = "{\"profile_id\":\"pg\",\"mode\":\"import\",\"base_version\":2,\"base_checksum\":\"${"a".repeat(64)}\"}"
+    c.post("$base/postgres", "writer", body)?.is(201, "an import")?
+    c.post("$base/postgres", "writer", body.replace("import", "refresh"))?.is(200, "a replayed refresh")?
+    c.post("$base/postgres", "writer", body.replace("\"pg\"", "\"drift\""))?.error(400, "POSTGRES_SCHEMA_DRIFT")?
+    let unread = c.post("$base/postgres", "writer", body.replace("\"pg\"", "\"down\""))?
+    unread.error(502, "POSTGRES_SOURCE_READ_FAILED")?
+    require(!unread.text.contains("db.internal"), "the source address is hidden")?
+    c.post("$base/postgres", "writer", body.replace("import", "drop"))?.error(400, "INVALID_TABULAR_REQUEST")?
+    c.post("$base/postgres", "writer", body.replace(":2,", ":0,"))?.error(400, "INVALID_TABULAR_REQUEST")?
+    c.send("POST", "$base/postgres", "writer", body, [("idempotency-key", "once"), ("content-type", "text/plain")])?.error(415, "JSON_CONTENT_TYPE_REQUIRED")?
+    c.post("$base/postgres", "writer", "{\"profile_id\":\"${"x".repeat(5000)}\"}")?.error(413, "TABULAR_INPUT_TOO_LARGE")?
+    c.post("/api/projects/p2/tabular-sources/postgres", "writer", body)?.error(403, "ACCESS_DENIED")?
+    c.post("$base/prepare", "writer", "{\"step\":\"good\"}")?.is(200, "a replayed preparation")?
+    let wrong = c.post("$base/prepare", "writer", "{\"step\":\"bad\"}")?
+    wrong.is(400, "a wrong step")?
+    wrong.equals("{\"step\":1}")?
+    c.post("$base/prepare", "writer", "[]")?.error(400, "INVALID_TABULAR_REQUEST")?
+    c.send("POST", "$base/prepare", "writer", "{}", [("content-type", "text/csv")])?.error(415, "JSON_CONTENT_TYPE_REQUIRED")?
+}

@@ -1,0 +1,209 @@
+namespace dv.service_sources
+
+priv const CONNECT_MILLIS: u64 = 10000
+priv const FETCH_ROWS: u64 = 500
+priv const OPEN_SOURCE_SQL: str = "DECLARE dataviz_source NO SCROLL CURSOR FOR "
+priv const FETCH_SOURCE_SQL: str = "FETCH FORWARD 500 FROM dataviz_source"
+priv const BEGIN_SOURCE_SQL: str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+priv const TYPE_KIND_SQL: str = "SELECT typtype::text FROM pg_catalog.pg_type WHERE oid = $$1::oid"
+
+priv fn code_problem(code: str) -> dv.service_core.ServiceError {
+    match code {
+        "57014" => too_slow(),
+        "28P01" | "28000" => login_failed(),
+        "42501" => source_forbidden(),
+        "42P01" | "42703" | "3F000" | "3D000" => source_changed(),
+        _ => rejected_query(),
+    }
+}
+
+priv fn query_problem(problem: pg.Error, expires: u64) -> dv.service_core.ServiceError needs { std.sys.Clock } {
+    if server_code(problem) is .Some(code) { return code_problem(code) }
+    if std.sys.Clock.now() >= expires { too_slow() } else { source_read_error("The connection with the database was lost.") }
+}
+
+priv fn connect_source(source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login) -> pg.Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let patience = after_millis(CONNECT_MILLIS * 2)
+    let stream = dial([endpoint.address], source.server.port, after_millis(CONNECT_MILLIS)) catch { _ => fail unreachable_source() }
+    let config = pg.Config {
+        host: source.server.host.clone(), port: source.server.port, user: login.username.clone(), password: login.password.clone(),
+        database: source.server.database.clone(), sslmode: if endpoint.encrypted { .Require } else { .Disable }, application_name: "dataviz",
+        connect_timeout_ms: std.num.max<u64>(millis_left(patience), 1),
+    }
+    pg.connect_with_stream(config, move stream) catch {
+        problem => fail if server_code(problem) is .Some(code) { code_problem(code) } else { unreachable_source() }
+    }
+}
+
+priv fn simple(mut conn: pg.Conn, statement: str, expires: u64) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    match move before<Vec<pg.QueryResult>>(expires, || -> Result<Vec<pg.QueryResult>, pg.Error> { try conn.simple_query(statement) }) {
+        .Ok(found) => found,
+        .Err(problem) => fail query_problem(problem, expires),
+    }
+}
+
+priv fn prepared(mut conn: pg.Conn, statement: str, params: Vec<pg.Param>, expires: u64) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    match move before<pg.QueryResult>(expires, || -> Result<pg.QueryResult, pg.Error> { try conn.query(statement, params, 0, .None) }) {
+        .Ok(found) => found,
+        .Err(problem) => fail query_problem(problem, expires),
+    }
+}
+
+priv fn begin_source(mut conn: pg.Conn, limits: LoadLimits, expires: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let _ = simple(mut conn, BEGIN_SOURCE_SQL, expires)?
+    let _ = simple(mut conn, "SET LOCAL statement_timeout = ${limits.max_millis}", expires)?
+    let settings = exact_text_settings(conn)
+    if !settings.is_empty() { let _ = simple(mut conn, settings, expires)? }
+}
+
+priv fn numeric_scale(modifier: i32) -> Option<u16> {
+    if modifier < 4 { return .None }
+    let scale = (modifier - 4) & 0x7ff
+    if scale < 1024 { .Some(scale.to_u16()) } else { .None }
+}
+
+priv fn built_in_type(oid: u32, modifier: i32) -> Option<NativeType> {
+    if oid == TEXT_OID || oid == VARCHAR_OID || oid == BPCHAR_OID || oid == NAME_OID { return .Some(.Text) }
+    if oid == UUID_OID || oid == JSON_OID || oid == JSONB_OID { return .Some(.Named) }
+    if oid == INT2_OID || oid == INT4_OID || oid == INT8_OID { return .Some(.Integer) }
+    if oid == NUMERIC_OID { return .Some(.Numeric { scale: numeric_scale(modifier) }) }
+    if oid == FLOAT4_OID || oid == FLOAT8_OID { return .Some(.Float) }
+    if oid == BOOL_OID { return .Some(.Boolean) }
+    if oid == DATE_OID { return .Some(.Date) }
+    if oid == TIMESTAMP_OID { return .Some(.Timestamp) }
+    if oid == TIMESTAMPTZ_OID { .Some(.ZonedTimestamp) } else { .None }
+}
+
+priv fn native_types(mut conn: pg.Conn, fields: Vec<pg.FieldDesc>, expires: u64) -> Vec<NativeType> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let out: Vec<NativeType> = []
+    for field in fields {
+        if built_in_type(field.type_oid, field.type_mod) is .Some(known) {
+            out.push(known)
+            continue
+        }
+        if field.type_oid < 16384 {
+            out.push(.Unsupported)
+            continue
+        }
+        let found = prepared(mut conn, TYPE_KIND_SQL, [pg.Param.text("${field.type_oid}")], expires)?
+        let kind: Option<str> = if found.rows.is_empty() { .None } else { text_at(found.rows[0], 0)? }
+        out.push(if kind == .Some("e") { .Named } else { .Unsupported })
+    }
+    out
+}
+
+priv fn probe_source(mut conn: pg.Conn, source: dv.store_platform.ExternalSource, statement: Statement, expires: u64) -> Projected
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let probe = prepared(mut conn, "${statement.probe()?} LIMIT 0", [], expires)?
+    projections(source, statement, native_types(mut conn, probe.fields, expires)?)?
+}
+
+priv fn check_open(mut conn: pg.Conn, source: dv.store_platform.ExternalSource, limits: LoadLimits) -> Vec<SkippedColumn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let expires = after_millis(std.u64.saturating_add(std.u64.saturating_mul(limits.max_millis, 2), ANSWER_GRACE_MILLIS))
+    begin_source(mut conn, limits, expires)?
+    let statement = Statement.new(source)
+    let projected = probe_source(mut conn, source, statement, expires)?
+    let _ = prepared(mut conn, statement.select(projected.columns, 1)?, [], expires)?
+    projected.skipped
+}
+
+priv fn check_postgres(source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login, limits: LoadLimits) -> Vec<SkippedColumn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let conn = connect_source(source, endpoint, login)?
+    let outcome: Result<Vec<SkippedColumn>, dv.service_core.ServiceError> = try check_open(mut conn, source, limits)
+    pg.Conn.close(move conn)
+    match move outcome {
+        .Ok(skipped) => skipped,
+        .Err(problem) => fail problem,
+    }
+}
+
+priv fn wire_bytes(row: Vec<Option<Vec<u8>>>, schema: Vec<PhysicalField>) -> u64 {
+    let total: u64 = 0
+    for i in 0..row.len() {
+        total += 4
+        if row[i] is .Some(bytes) {
+            total += match schema[i].physical_type {
+                .Boolean => 1,
+                .Date => 4,
+                .String => bytes.len(),
+                _ => 8,
+            }
+        }
+    }
+    total
+}
+
+priv struct SourceLoad {
+    schema: Vec<PhysicalField>
+    fields: Vec<pg.FieldDesc>
+    page: Vec<Vec<Option<Vec<u8>>>>
+    batches: Vec<Batch>
+    meter: Meter
+    expires: u64
+}
+
+priv fn flush_page(mut load: SourceLoad, cancelled: || -> bool) fails { dv.service_core.ServiceError } {
+    if cancelled() { fail budget_error("The load was cancelled.") }
+    if load.page.is_empty() { return }
+    let rows = std.mem.replace<Vec<Vec<Option<Vec<u8>>>>>(mut load.page, [])
+    let found = PgRows { fields: load.fields.clone(), rows }
+    let columns: Vec<ColumnData> = []
+    for i in 0..load.schema.len() { columns.push(column_from_rows(found, i, load.schema[i])?) }
+    load.batches.push(Batch.new(columns)?)
+}
+
+priv fn take_rows(mut load: SourceLoad, move found: pg.QueryResult, cancelled: || -> bool) fails { dv.service_core.ServiceError } {
+    let pg.QueryResult { fields, rows, .. } = move found
+    if fields.len() != load.schema.len() { fail source_read_error("The database returned other columns.") }
+    load.fields = fields
+    for row in move rows {
+        if row.len() != load.schema.len() { fail source_read_error("The database returned other columns.") }
+        let bytes = wire_bytes(row, load.schema)
+        let full = page_is_full(mut load.meter, load.schema.len(), bytes)?
+        load.page.push(row)
+        if full { flush_page(mut load, cancelled)? }
+    }
+}
+
+priv fn read_source(mut conn: pg.Conn, mut load: SourceLoad, select: str, cancelled: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let expires = load.expires
+    let _ = prepared(mut conn, "$OPEN_SOURCE_SQL$select", [], expires)?
+    while true {
+        let left = millis_left(expires)
+        if left == 0 { fail too_slow() }
+        let _ = simple(mut conn, "SET LOCAL statement_timeout = $left", expires)?
+        let found = prepared(mut conn, FETCH_SOURCE_SQL, [], expires)?
+        let count = found.rows.len()
+        take_rows(mut load, move found, cancelled)?
+        if count < FETCH_ROWS { break }
+    }
+    flush_page(mut load, cancelled)?
+}
+
+priv fn load_open(mut conn: pg.Conn, entity: str, source: dv.store_platform.ExternalSource, limits: LoadLimits, expires: u64, cancelled: || -> bool) -> LoadedTable
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    begin_source(mut conn, limits, expires)?
+    let statement = Statement.new(source)
+    let projected = probe_source(mut conn, source, statement, expires)?
+    let schema: Vec<PhysicalField> = [projected_field(column) for column in projected.columns]
+    validate_schema_fields(schema)?
+    let select = statement.select(projected.columns, std.u64.saturating_add(limits.max_rows, 1))?
+    let load = SourceLoad { schema: schema.clone(), fields: [], page: [], batches: [], meter: new_meter(limits), expires }
+    read_source(mut conn, mut load, select, cancelled)?
+    LoadedTable { table: TypedTable.from_batches(entity, schema, load.batches)?, skipped: projected.skipped }
+}
+
+priv fn load_postgres(entity: str, source: dv.store_platform.ExternalSource, endpoint: Endpoint, login: Login, limits: LoadLimits, cancelled: || -> bool) -> LoadedTable
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let expires = after_millis(limits.max_millis)
+    let conn = connect_source(source, endpoint, login)?
+    let outcome: Result<LoadedTable, dv.service_core.ServiceError> = try load_open(mut conn, entity, source, limits, expires, cancelled)
+    pg.Conn.close(move conn)
+    match move outcome {
+        .Ok(loaded) => loaded,
+        .Err(problem) => fail problem,
+    }
+}

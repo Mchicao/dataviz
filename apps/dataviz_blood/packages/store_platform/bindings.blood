@@ -1,0 +1,81 @@
+namespace dv.store_platform
+
+pub fn prepare_snapshots(tenant_id: str, datasets: Option<std.json.Value>) -> Option<std.BTreeMap<str, PreparedSnapshot>> needs { SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if !SnapshotStorage.available() { return .None }
+    let .Some(entries) = datasets else { return .None }
+    let .Object { keys, values } = entries else {
+        fail dv.service_core.ServiceError.bad_request("datasets materialization is invalid")
+    }
+    let prepared = std.BTreeMap.new<str, PreparedSnapshot>()
+    for i in 0..keys.len() {
+        prepared.insert(keys.get(i).clone(), SnapshotStorage.prepare(tenant_id, keys.get(i), values.get(i))?)
+    }
+    .Some(prepared)
+}
+
+@derive(sql.Row)
+priv struct BindingSource {
+    dataset_binding_sha256: Option<str>
+    has_legacy_data: bool
+}
+
+pub fn inherit_dataset_bindings(tx: dv.store.Tenant, tenant_id: str, source_id: str, destination_id: str) needs { sql.Db, SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if !SnapshotStorage.available() { return }
+    let found = tx.first<BindingSource>(
+        "SELECT dataset_binding_sha256, COALESCE(datasets <> '{}'::jsonb, false) AS has_legacy_data FROM versions WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(tenant_id), sql.text(source_id)],
+    )?
+    let .Some(source) = found else { fail dv.service_core.ServiceError.not_found("Version", source_id) }
+    if source.dataset_binding_sha256 is .None && source.has_legacy_data { return }
+    let _ = tx.exec(
+        "INSERT INTO version_dataset_bindings(tenant_id,version_id,datasource,manifest_sha256,dataset_name) SELECT tenant_id,$$1::text,datasource,manifest_sha256,dataset_name FROM version_dataset_bindings WHERE tenant_id=$$2 AND version_id=$$3",
+        [sql.text(destination_id), sql.text(tenant_id), sql.text(source_id)],
+    )?
+    let bound = source.dataset_binding_sha256.clone() ?? ""
+    let digest = if bound.is_empty() { dv.store.sha256_hex("[]") } else { bound }
+    let _ = tx.exec(
+        "UPDATE versions SET dataset_binding_sha256=$$1 WHERE tenant_id=$$2 AND id=$$3",
+        [sql.text(digest), sql.text(tenant_id), sql.text(destination_id)],
+    )?
+}
+
+pub fn bind_prepared_snapshots(tx: dv.store.Tenant, tenant_id: str, version_id: str, prepared: std.BTreeMap<str, PreparedSnapshot>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let digest = snapshot_binding_digest(prepared)?
+    let found = tx.first<OptionalTextRow>(
+        "SELECT dataset_binding_sha256 AS value FROM versions WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(version_id)],
+    )?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    if row.value is .Some(bound) {
+        if bound == digest { return }
+        fail dv.service_core.ServiceError.idempotency_conflict("Version dataset bindings are write-once.")
+    }
+    for entry in prepared.entries_cloned() { bind_snapshot(tx, tenant_id, version_id, entry.0, entry.1)? }
+    let _ = tx.exec(
+        "UPDATE versions SET dataset_binding_sha256=$$1 WHERE tenant_id=$$2 AND id=$$3",
+        [sql.text(digest), sql.text(tenant_id), sql.text(version_id)],
+    )?
+}
+
+priv fn bind_snapshot(tx: dv.store.Tenant, tenant_id: str, version_id: str, name: str, item: PreparedSnapshot) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let manifest = item.manifest.clone()
+    if manifest.tenant_id != tenant_id || manifest.datasource != name {
+        fail dv.service_core.ServiceError.bad_request("Snapshot binding identity mismatch")
+    }
+    let sizes: Vec<i64> = []
+    for file in manifest.files { sizes.push(file.bytes) }
+    let .Some(physical_bytes) = checked_total(sizes) else {
+        fail dv.service_core.ServiceError.internal("snapshot byte count overflow")
+    }
+    let _ = tx.exec(
+        "INSERT INTO dataset_snapshots(tenant_id,manifest_sha256,manifest_key,manifest,logical_content_sha256,total_rows,physical_bytes) VALUES ($$1,$$2,$$3,$$4,$$5,$$6,$$7) ON CONFLICT DO NOTHING",
+        [
+            sql.text(tenant_id), sql.text(item.manifest_sha256), sql.text(item.manifest_key), json_param(manifest.to_value()),
+            sql.text(manifest.logical_content_sha256), sql.int(manifest.total_rows), sql.int(physical_bytes),
+        ],
+    )?
+    let _ = tx.exec(
+        "INSERT INTO version_dataset_bindings(tenant_id,version_id,datasource,manifest_sha256,dataset_name) VALUES ($$1,$$2,$$3,$$4,$$5)",
+        [sql.text(tenant_id), sql.text(version_id), sql.text(name), sql.text(item.manifest_sha256), sql.text(item.dataset_name)],
+    )?
+}

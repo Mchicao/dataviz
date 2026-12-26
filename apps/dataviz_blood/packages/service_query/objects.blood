@@ -1,0 +1,99 @@
+namespace dv.service_query
+
+pub shareable service ObjectBackend {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError };
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError };
+    fn delete(key: str) fails { dv.service_core.ServiceError };
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError };
+    fn list_uploaded(prefix: str) -> std.BTreeMap<str, std.time.Timestamp> fails { dv.service_core.ServiceError };
+    fn put_file_if_absent(key: str, source: str, size: u64) -> bool fails { dv.service_core.ServiceError };
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError };
+    fn ready() -> bool;
+}
+
+priv struct StoredObject {
+    data: Vec<u8>
+    uploaded: std.time.Timestamp
+}
+
+priv fn object_failure(problem: std.sys.IoError) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(std.text.show(problem)) }
+
+priv fn size_mismatch() -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request("Object size mismatch") }
+
+priv fn over_budget() -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request("Object exceeds download budget") }
+
+priv fn missing_object(key: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.not_found("object", key) }
+
+pub layer ObjectBackend.Memory: ObjectBackend needs { std.sys.Fs, std.sys.Clock } {
+    let objects: std.sync.Mutex<std.BTreeMap<str, StoredObject>> = std.sync.Mutex.new(std.BTreeMap.new<str, StoredObject>())
+
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        if key.is_empty() { fail dv.service_core.ServiceError.bad_request("key must be a non-empty string") }
+        let added = false
+        let now = std.sys.Clock.wall()
+        objects.with { mut held =>
+            if !held.contains(key) {
+                held.insert(key.clone(), StoredObject { data: std.slice.to_vec(data), uploaded: now })
+                added = true
+            }
+        }
+        added
+    }
+
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found: Option<Vec<u8>> = .None
+        objects.with { mut held =>
+            if held.get_view(key) is .Some(entry) { found = .Some(entry.data.clone()) }
+        }
+        found ?? fail missing_object(key)
+    }
+
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        let removed = false
+        objects.with { mut held => { removed = held.remove(key).is_some() } }
+        if !removed { fail missing_object(key) }
+    }
+
+    fn exists(key: str) -> bool {
+        let found = false
+        objects.with { mut held => { found = held.contains(key) } }
+        found
+    }
+
+    fn list_uploaded(prefix: str) -> std.BTreeMap<str, std.time.Timestamp> {
+        let out = std.BTreeMap.new<str, std.time.Timestamp>()
+        objects.with { mut held =>
+            held.for_each { key, entry => if key.starts_with(prefix) { out.insert(key.clone(), entry.uploaded) } }
+        }
+        out
+    }
+
+    fn put_file_if_absent(key: str, source: str, size: u64) -> bool fails { dv.service_core.ServiceError } {
+        let data = std.sys.Fs.read(source) catch { problem => fail object_failure(problem) }
+        if data.len() != size { fail size_mismatch() }
+        if key.is_empty() { fail dv.service_core.ServiceError.bad_request("key must be a non-empty string") }
+        let added = false
+        let now = std.sys.Clock.wall()
+        objects.with { mut held =>
+            if !held.contains(key) {
+                held.insert(key.clone(), StoredObject { data: data.clone(), uploaded: now })
+                added = true
+            }
+        }
+        added
+    }
+
+    fn download_to(key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        let found: Option<Vec<u8>> = .None
+        objects.with { mut held =>
+            if held.get_view(key) is .Some(entry) { found = .Some(entry.data.clone()) }
+        }
+        let data = found ?? fail missing_object(key)
+        let size = data.len()
+        if size > max_bytes { fail over_budget() }
+        std.sys.Fs.write_atomic(destination, data) catch { problem => fail object_failure(problem) }
+        size
+    }
+
+    fn ready() -> bool { true }
+}

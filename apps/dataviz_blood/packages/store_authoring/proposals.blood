@@ -1,0 +1,350 @@
+namespace dv.store_authoring
+
+priv const MAX_LISTED_PROPOSALS: i64 = 50
+priv const LISTED_COLUMNS: str = "p.proposal_id, p.proposal_sha256, p.status, p.author, p.base_version, p.base_checksum, p.created_at, p.decided_at, p.draft_version_id, p.proposal_payload->'identity' AS identity, COALESCE(p.base_checksum = (SELECT v.checksum FROM versions v WHERE v.tenant_id=p.tenant_id AND v.project_id=p.project_id ORDER BY v.version_number DESC LIMIT 1), false) AS current"
+
+@derive(sql.Row)
+priv struct ListedRow {
+    proposal_id: str
+    proposal_sha256: str
+    status: str
+    author: str
+    base_version: i64
+    base_checksum: Option<str>
+    created_at: dv.service_core.Moment
+    decided_at: Option<dv.service_core.Moment>
+    draft_version_id: Option<str>
+    identity: str
+    current: bool
+}
+
+@derive(sql.Row)
+priv struct DetailRow {
+    proposal_id: str
+    proposal_sha256: str
+    status: str
+    author: str
+    base_version: i64
+    base_checksum: Option<str>
+    created_at: dv.service_core.Moment
+    decided_at: Option<dv.service_core.Moment>
+    draft_version_id: Option<str>
+    identity: str
+    current: bool
+    candidate: Option<str>
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ProposalRow {
+    proposal_id: str
+    project_id: Option<str>
+    proposal_type: Option<str>
+    base_version: i64
+    base_checksum: Option<str>
+    head_checksum: Option<str>
+    proposal_payload: Option<str>
+    proposal_sha256: str
+    author: str
+    status: str
+    decided_by: Option<str>
+    draft_version_id: Option<str>
+}
+
+@derive(sql.Row)
+priv struct ProposalReplay {
+    status: str
+    proposal_sha256: str
+    proposal_payload: str
+}
+
+@derive(sql.Row)
+priv struct BaseRow {
+    checksum: str
+    semantic_model: Option<str>
+    presentation_ir: Option<str>
+    interaction_ir: Option<str>
+}
+
+@derive(sql.Row)
+priv struct HeadIdentity {
+    version_number: i64
+    checksum: str
+}
+
+@derive(sql.Row)
+priv struct DecisionRow {
+    status: str
+    decided_by: Option<str>
+    proposal_sha256: str
+}
+
+priv fn is_proposal_replay(row: ProposalReplay, prepared: PreparedProposal) -> bool fails { dv.service_core.ServiceError } {
+    if row.proposal_sha256 != prepared.digest { return false }
+    let stored = stored_json(row.proposal_payload)?
+    if dv.semantic_authoring.values_equal(stored, prepared.payload, .Python) { return true }
+    (row.status == APPROVED || row.status == REJECTED) && dv.semantic_authoring.values_equal(stored, prepared.compacted, .Python)
+}
+
+priv fn proposal_from_row(row: ProposalRow) -> StoredProposal fails { dv.service_core.ServiceError } {
+    let .Some(project_id) = row.project_id else { fail conflict("Legacy proposal lacks durable authoring identity.") }
+    if row.proposal_type != .Some(PROPOSAL_TYPE) { fail conflict("Legacy proposal lacks durable authoring identity.") }
+    StoredProposal {
+        proposal_id: row.proposal_id.clone(),
+        project_id: project_id.clone(),
+        base_version: row.base_version,
+        base_checksum: row.base_checksum.clone(),
+        head_checksum: row.head_checksum.clone(),
+        payload: json_column(row.proposal_payload)? ?? std.json.Value.Null,
+        digest: row.proposal_sha256.clone(),
+        author: row.author.clone(),
+        status: row.status.clone(),
+        decided_by: row.decided_by.clone(),
+        draft_version_id: row.draft_version_id.clone(),
+    }
+}
+
+priv fn listed_proposal(row: ListedRow, identity: std.json.Value, high_cost: bool) -> std.json.Value {
+    let operations = stored_operations(identity)
+    let origin = dv.semantic_authoring.member(identity, "origin")
+    let decided_at: std.json.Value = match row.decided_at {
+        .Some(moment) => moment_value(moment),
+        .None => .Null,
+    }
+    let out = dv.semantic_authoring.Record.new()
+    out.put("proposal_id", dv.semantic_authoring.string(row.proposal_id))
+    out.put("proposal_sha256", dv.semantic_authoring.string(row.proposal_sha256))
+    out.put("status", dv.semantic_authoring.string(row.status))
+    out.put("author", dv.semantic_authoring.string(row.author))
+    out.put("origin", if origin.is_str() { origin } else { dv.semantic_authoring.string(EXTERNAL_AGENT) })
+    out.put("message", dv.semantic_authoring.string(dv.semantic_authoring.text(identity, "message").to_owned()))
+    out.put("base_version", whole(row.base_version))
+    out.put("base_checksum", optional_string(row.base_checksum))
+    out.put("current", boolean(row.current))
+    out.put("destructive", boolean(is_destructive(identity)))
+    out.put("high_cost", boolean(high_cost))
+    out.put("change_count", dv.semantic_authoring.count(operations.len()))
+    out.put("changes", listed_changes(operations))
+    out.put("created_at", moment_value(row.created_at))
+    out.put("decided_at", decided_at)
+    out.put("draft_version_id", optional_string(row.draft_version_id))
+    out.finish()
+}
+
+pub fn save_agent_proposal(proposal: Proposal) -> Proposal needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let checked = proposal.validated()?.normalized()
+    let prepared = prepare_proposal(checked)?
+    dv.store.tenant(checked.tenant_id, |mut tx: dv.store.Tenant| { save_proposal_in(tx, checked, prepared)? })?
+    checked
+}
+
+priv fn save_proposal_in(tx: dv.store.Tenant, proposal: Proposal, prepared: PreparedProposal) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let existing = tx.first<ProposalReplay>(
+        "SELECT status, proposal_sha256, proposal_payload FROM agent_proposals WHERE tenant_id=$$1 AND proposal_id=$$2 FOR SHARE",
+        [sql.text(proposal.tenant_id), sql.text(proposal.proposal_id)],
+    )?
+    if existing is .Some(row) {
+        if !is_proposal_replay(row, prepared)? { fail conflict("The proposal_id is already bound to different immutable content.") }
+        return
+    }
+    let found = tx.first<BaseRow>(
+        "SELECT id, checksum, semantic_model, presentation_ir, interaction_ir FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND version_number=$$3::bigint FOR SHARE",
+        [sql.text(proposal.tenant_id), sql.text(proposal.project_id), sql.int(proposal.base_version)],
+    )?
+    let .Some(base) = found else { fail dv.service_core.ServiceError.not_found("Version", std.text.show(proposal.base_version)) }
+    let base_ir = stored_ir(base.semantic_model, base.presentation_ir, base.interaction_ir)?
+    validate_proposal_base(proposal, base_ir, base.checksum, prepared.candidate_checksum)?
+    let head = tx.first<HeadIdentity>(
+        "SELECT version_number, checksum FROM versions WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY version_number DESC LIMIT 1 FOR SHARE",
+        [sql.text(proposal.tenant_id), sql.text(proposal.project_id)],
+    )?
+    let current = head is .Some(row) && row.version_number == proposal.base_version && row.checksum == proposal.head_checksum
+    if !current { fail conflict("The proposal was created against a stale project head.") }
+    let _ = tx.exec(
+        "INSERT INTO agent_proposals(tenant_id, proposal_id, doc_id, project_id, proposal_type, base_version, base_checksum, head_checksum, proposal_payload, proposal_sha256, status, author, created_at) VALUES ($$1,$$2,$$3,$$4,$$5,$$6::bigint,$$7,$$8,$$9,$$10,'pending',$$11,$$12::text::timestamptz)",
+        [
+            sql.text(proposal.tenant_id), sql.text(proposal.proposal_id), sql.text(proposal.doc_id), sql.text(proposal.project_id),
+            sql.text(PROPOSAL_TYPE), sql.int(proposal.base_version), sql.text(proposal.base_checksum), sql.text(proposal.head_checksum),
+            dv.store_platform.json_param(prepared.payload), sql.text(prepared.digest), sql.text(proposal.author), sql.text(proposal.created_at),
+        ],
+    )?
+}
+
+pub fn list_agent_proposals(tenant_id: str, project_id: str) -> Vec<std.json.Value> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Vec<ListedRow> {
+        tx.all<ListedRow>(
+            "SELECT $LISTED_COLUMNS FROM agent_proposals p WHERE p.tenant_id=$$1 AND p.project_id=$$2 AND p.proposal_type=$$3 AND jsonb_typeof(p.proposal_payload->'identity')='object' ORDER BY (p.status='pending') DESC, p.created_at DESC, p.proposal_id LIMIT $$4",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(PROPOSAL_TYPE), sql.int(MAX_LISTED_PROPOSALS)],
+        )?
+    })?
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        let identity = stored_json(row.identity)?
+        out.push(listed_proposal(row, identity, listed_high_cost(identity)))
+    }
+    out
+}
+
+priv fn listed_part(row: DetailRow) -> ListedRow {
+    ListedRow {
+        proposal_id: row.proposal_id.clone(),
+        proposal_sha256: row.proposal_sha256.clone(),
+        status: row.status.clone(),
+        author: row.author.clone(),
+        base_version: row.base_version,
+        base_checksum: row.base_checksum.clone(),
+        created_at: row.created_at,
+        decided_at: row.decided_at,
+        draft_version_id: row.draft_version_id.clone(),
+        identity: row.identity.clone(),
+        current: row.current,
+    }
+}
+
+pub fn agent_proposal_detail(tenant_id: str, project_id: str, proposal_id: str) -> std.json.Value needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<DetailRow> {
+        tx.first<DetailRow>(
+            "SELECT $LISTED_COLUMNS, p.proposal_payload->'candidate' AS candidate, b.semantic_model, b.presentation_ir, b.interaction_ir FROM agent_proposals p JOIN versions b ON b.tenant_id=p.tenant_id AND b.project_id=p.project_id AND b.version_number=p.base_version WHERE p.tenant_id=$$1 AND p.project_id=$$2 AND p.proposal_type=$$3 AND p.proposal_id=$$4 AND jsonb_typeof(p.proposal_payload->'identity')='object'",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(PROPOSAL_TYPE), sql.text(proposal_id)],
+        )?
+    })?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Agent proposal", proposal_id) }
+    let identity = stored_json(row.identity)?
+    let detail = listed_proposal(listed_part(row), identity, is_high_cost(identity)?)
+    let stored = stored_ir(row.semantic_model, row.presentation_ir, row.interaction_ir)?
+    let candidate: std.json.Value = .Null
+    if row.candidate is .Some(content) { candidate = stored_json(content)? }
+    if row.proposal_sha256 != dv.store_platform.canonical_sha256(identity)? {
+        fail conflict("Stored proposal immutable identity was tampered with.")
+    }
+    if row.candidate.is_some() && dv.semantic_authoring.text(identity, "candidate_checksum") != dv.store_platform.canonical_sha256(candidate)? {
+        fail conflict("Stored proposal candidate was tampered with.")
+    }
+    let base = ir_snapshot(stored)?
+    if row.base_checksum != .Some(base.checksum.clone()) {
+        fail conflict("The proposal base version has an invalid canonical checksum.")
+    }
+    detail = dv.semantic_authoring.with_member(detail, "base", base.ir.payload())
+    dv.semantic_authoring.with_member(detail, "candidate", candidate)
+}
+
+pub fn review_agent_proposal(tenant_id: str, project_id: str, proposal_id: str) -> ProposalReview needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<ProposalReview> {
+        tx.first<ProposalReview>(
+            "SELECT project_id, author, status, proposal_sha256, base_checksum FROM agent_proposals WHERE tenant_id=$$1 AND project_id=$$2 AND proposal_id=$$3",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(proposal_id)],
+        )?
+    })?
+    found ?? fail dv.service_core.ServiceError.not_found("Agent proposal", proposal_id)
+}
+
+pub fn reject_agent_proposal(
+    tenant_id: str,
+    project_id: str,
+    proposal_id: str,
+    principal_id: str,
+    expected_sha256: str,
+) -> ProposalDecision needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+        dv.store_platform.workspace_lock(tx, tenant_id)?
+        let found = tx.first<DecisionRow>(
+            "SELECT status, decided_by, proposal_sha256 FROM agent_proposals WHERE tenant_id=$$1 AND project_id=$$2 AND proposal_id=$$3 FOR UPDATE",
+            [sql.text(tenant_id), sql.text(project_id), sql.text(proposal_id)],
+        )?
+        let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Agent proposal", proposal_id) }
+        dv.store_platform.ProjectAccess.new(tenant_id, principal_id, project_id).require(tx, dv.service_core.Permission.Author.text(), [])?
+        if row.proposal_sha256 != expected_sha256 { fail conflict("La propuesta cambió después de la revisión.") }
+        let repeated = row.status == REJECTED && row.decided_by == .Some(principal_id.clone())
+        if !repeated {
+            if row.status != PENDING { fail conflict("La propuesta ya fue decidida.") }
+            let _ = tx.exec(
+                "UPDATE agent_proposals SET status='rejected', decided_by=$$1, decided_at=now() WHERE tenant_id=$$2 AND project_id=$$3 AND proposal_id=$$4",
+                [sql.text(principal_id), sql.text(tenant_id), sql.text(project_id), sql.text(proposal_id)],
+            )?
+        }
+    })?
+    ProposalDecision { proposal_id: proposal_id.clone(), status: REJECTED }
+}
+
+pub fn approve_agent_proposal_to_draft(
+    tenant_id: str,
+    proposal_id: str,
+    approver_id: str,
+    confirm_destructive: bool,
+    confirm_high_cost: bool,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    if is_blank(approver_id) { fail conflict("An authenticated approver is required.") }
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> dv.service_core.Version {
+        approve_in(tx, tenant_id, proposal_id, approver_id, confirm_destructive, confirm_high_cost)?
+    })?
+}
+
+priv fn approve_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    proposal_id: str,
+    approver_id: str,
+    confirm_destructive: bool,
+    confirm_high_cost: bool,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    dv.store_platform.workspace_lock(tx, tenant_id)?
+    let found = tx.first<ProposalRow>(
+        "SELECT * FROM agent_proposals WHERE tenant_id=$$1 AND proposal_id=$$2 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(proposal_id)],
+    )?
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Agent proposal", proposal_id) }
+    let proposal = proposal_from_row(row)?
+    dv.store_platform.ProjectAccess.new(tenant_id, approver_id, proposal.project_id).require(tx, dv.service_core.Permission.Author.text(), [])?
+    validate_proposal_identity(proposal, approver_id)?
+    if proposal.status == APPROVED { return approved_replay(tx, tenant_id, proposal, approver_id)? }
+    if proposal.status != PENDING { fail conflict("The proposal is no longer pending.") }
+    validate_confirmations(proposal, confirm_destructive, confirm_high_cost)?
+    approve_to_draft_in(tx, tenant_id, proposal, approver_id)?
+}
+
+priv fn approved_replay(tx: dv.store.Tenant, tenant_id: str, proposal: StoredProposal, approver_id: str) -> dv.service_core.Version needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let id = proposal.draft_version_id.clone() ?? ""
+    if id.is_empty() || proposal.decided_by != .Some(approver_id.clone()) {
+        fail conflict("The proposal was already decided by another principal.")
+    }
+    let version = version_by_id(tx, tenant_id, id)?
+    version ?? fail conflict("Approved proposal is missing its durable draft.")
+}
+
+priv fn approve_to_draft_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    proposal: StoredProposal,
+    approver_id: str,
+) -> dv.service_core.Version needs { sql.Db, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults } fails { dv.service_core.ServiceError } {
+    lock_project(tx, tenant_id, proposal.project_id)?
+    let .Some(head) = lock_authoring_head(tx, tenant_id, proposal.project_id)? else { fail conflict("The proposal base version is stale.") }
+    if head.version_number != proposal.base_version { fail conflict("The proposal base version is stale.") }
+    assert_authoring_snapshot_reader(head.snapshot_backed)?
+    let base = validate_head(proposal, head.ir, head.checksum)?
+    let candidate = stored_candidate(proposal)?
+    let render_plan = recompile_render_plan(base.ir, head.render_plan, candidate.ir)?
+    let id = "agent-${proposal.proposal_id}"
+    let message = dv.semantic_authoring.text(proposal_identity(proposal), "message").to_owned()
+    let version = insert_draft(tx, tenant_id, proposal.project_id, DraftVersion {
+        id: id.clone(),
+        parent_id: head.id.clone(),
+        version_number: head.version_number + 1,
+        created_by: approver_id.clone(),
+        message: if message.is_empty() { .None } else { .Some(message) },
+        runtime_results: derived_authoring_results(candidate, render_plan, head.datasets)?,
+        snapshot: candidate,
+        render_plan,
+        datasets: head.datasets.clone(),
+        credential_scan: head.credential_scan.clone(),
+    })?
+    dv.store_platform.inherit_dataset_bindings(tx, tenant_id, head.id, id)?
+    let decided = tx.exec(
+        "UPDATE agent_proposals SET status='approved', decided_by=$$1, decided_at=now(), draft_version_id=$$2 WHERE tenant_id=$$3 AND proposal_id=$$4 AND status='pending'",
+        [sql.text(approver_id), sql.text(id), sql.text(tenant_id), sql.text(proposal.proposal_id)],
+    )?
+    if decided != 1 { fail conflict("Proposal decision raced with another approver.") }
+    version
+}

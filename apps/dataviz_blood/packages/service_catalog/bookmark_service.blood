@@ -1,0 +1,142 @@
+namespace dv.service_catalog
+
+pub struct BookmarkCreateRequest {
+    pub name: str
+    pub state: std.json.Value
+    pub description: Option<str>
+    pub visibility: BookmarkVisibility
+    pub shared_with: Vec<str>
+}
+
+pub struct BookmarkUpdateRequest {
+    pub name: Patch<str> = .Unset
+    pub description: Patch<Option<str>> = .Unset
+    pub state: Patch<std.json.Value> = .Unset
+    pub visibility: Patch<BookmarkVisibility> = .Unset
+    pub shared_with: Patch<Vec<str>> = .Unset
+}
+
+@derive(Copy)
+pub struct BookmarkService {
+    priv max_per_owner_version: i64
+}
+
+pub fn BookmarkService.new() -> BookmarkService { BookmarkService { max_per_owner_version: MAX_BOOKMARKS_PER_USER_VERSION } }
+
+pub fn BookmarkService.with_limit(max_per_owner_version: i64) -> BookmarkService fails { dv.service_core.ServiceError } {
+    if max_per_owner_version < 1 { fail dv.service_core.ServiceError.bad_request("max_per_owner_version must be a positive integer.") }
+    BookmarkService { max_per_owner_version }
+}
+
+priv fn admitted_version(principal: dv.service_core.Principal, version_id: str) -> str needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let tenant: Result<str, dv.service_core.ServiceError> = try clean_identifier(principal.tenant_id, "tenant_id", 128)
+    let identity: Result<str, dv.service_core.ServiceError> = try clean_identifier(principal.id, "principal_id", 200)
+    let scoped = principal.has_scope(.Admin) || principal.has_scope(.Write) || principal.has_scope(.Read)
+    if tenant.is_err() || identity.is_err() || principal.expires_at.ns <= dv.service_core.Moment.now().at.ns || !scoped {
+        fail dv.service_core.ServiceError.access_denied()
+    }
+    clean_identifier(version_id, "version_id", 200)?
+}
+
+priv fn can_view(record: BookmarkRecord, principal: dv.service_core.Principal, version_id: str) -> bool {
+    if record.tenant_id != principal.tenant_id || record.version_id != version_id { return false }
+    record.owner_principal_id == principal.id || shared_with_reader(record, principal.id)
+}
+
+priv fn view_of(record: BookmarkRecord, principal: dv.service_core.Principal) -> BookmarkView {
+    let is_owner = record.owner_principal_id == principal.id
+    BookmarkView {
+        id: record.id.clone(), version_id: record.version_id.clone(), project_id: record.project_id.clone(),
+        owner_principal_id: record.owner_principal_id.clone(), is_owner, name: record.name.clone(), description: record.description.clone(),
+        visibility: record.visibility, shared_with: if is_owner { record.shared_with.clone() } else { [] }, state: record.state.clone(),
+        created_at: record.created_at, updated_at: record.updated_at,
+    }
+}
+
+priv fn log_bookmark(name: str, principal: dv.service_core.Principal, version_id: str, bookmark_id: str, visibility: str) needs { std.Log } {
+    std.Log.info(name, [
+        .Str("tenant", principal.tenant_id), .Str("version", version_id), .Str("bookmark", bookmark_id), .Str("owner", principal.id),
+        .Str("visibility", visibility),
+    ])
+}
+
+pub fn BookmarkService.list_bookmarks(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkView> needs { BookmarkRepository, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let version = admitted_version(principal, version_id)?
+    let clean_limit = validate_bookmark_limit(limit)?
+    let out: Vec<BookmarkView> = []
+    for record in BookmarkRepository.list(principal.tenant_id, version, principal.id, include_shared, clean_limit)? {
+        if can_view(record, principal, version) { out.push(view_of(record, principal)) }
+    }
+    out
+}
+
+pub fn BookmarkService.get_bookmark(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, bookmark_id: str) -> BookmarkView needs { BookmarkRepository, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let version = admitted_version(principal, version_id)?
+    let id = validate_bookmark_id(bookmark_id)?
+    let found = BookmarkRepository.get(principal.tenant_id, version, id, principal.id)?
+    if found is .Some(record) && can_view(record, principal, version) { return view_of(record, principal) }
+    fail dv.service_core.ServiceError.access_denied()
+}
+
+pub fn BookmarkService.create_bookmark(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, request: BookmarkCreateRequest) -> BookmarkView needs { BookmarkRepository, std.sys.Clock, std.sys.Random, std.Log } fails { dv.service_core.ServiceError } {
+    let version = admitted_version(principal, version_id)?
+    let name = clean_text(.Some(request.name.clone()), 1, 120, "name")?
+    let description = clean_description(request.description)?
+    let recipients = validate_recipients(request.visibility, request.shared_with, principal.id)?
+    let state = validate_bookmark_state(request.state)?
+    let bookmark_id = random_id("bm_")?
+    let record = BookmarkRepository.create(principal.tenant_id, BookmarkCreate {
+        bookmark_id: bookmark_id.clone(), version_id: version.clone(), owner_principal_id: principal.id.clone(), name, description,
+        visibility: request.visibility, shared_with: recipients, state, now: dv.service_core.Moment.now(), project_id: .None,
+        max_per_owner: service.max_per_owner_version,
+    })?
+    log_bookmark("bookmark_created", principal, version, bookmark_id, request.visibility.text())
+    view_of(record, principal)
+}
+
+priv fn cleaned_patch(principal: dv.service_core.Principal, request: BookmarkUpdateRequest) -> BookmarkUpdateRequest fails { dv.service_core.ServiceError } {
+    let out = BookmarkUpdateRequest { visibility: request.visibility.clone() }
+    if request.name is .Value { value } { out.name = .Value { value: clean_text(.Some(value.clone()), 1, 120, "name")? } }
+    if request.description is .Value { value } { out.description = .Value { value: clean_description(value)? } }
+    if request.state is .Value { value } { out.state = .Value { value: validate_bookmark_state(value)? } }
+    if request.shared_with is .Value { value } {
+        if value.len() > MAX_SHARED_RECIPIENTS { fail recipient_count_error() }
+        let cleaned: Vec<str> = []
+        for recipient in value { cleaned.push(clean_identifier(recipient, "shared_with recipient", 200)?) }
+        if request.visibility is .Value { value: visibility } { cleaned = validate_recipients(visibility, cleaned, principal.id)? }
+        out.shared_with = .Value { value: cleaned }
+    }
+    out
+}
+
+pub fn BookmarkService.update_bookmark(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, bookmark_id: str, request: BookmarkUpdateRequest) -> BookmarkView needs { BookmarkRepository, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let version = admitted_version(principal, version_id)?
+    let id = validate_bookmark_id(bookmark_id)?
+    let unchanged = request.name.is_unset() && request.description.is_unset() && request.state.is_unset() && request.visibility.is_unset()
+        && request.shared_with.is_unset()
+    if unchanged { fail bookmark_validation_error("At least one bookmark field must be updated.") }
+    let patch = cleaned_patch(principal, request)?
+    let updated = BookmarkRepository.update(principal.tenant_id, BookmarkUpdate {
+        version_id: version.clone(), bookmark_id: id.clone(), owner_principal_id: principal.id.clone(), name: patch.name.clone(),
+        description: patch.description.clone(), visibility: patch.visibility.clone(), shared_with: patch.shared_with.clone(), state: patch.state.clone(),
+        now: dv.service_core.Moment.now(),
+    })?
+    let .Some(record) = updated else { fail dv.service_core.ServiceError.access_denied() }
+    if record.tenant_id != principal.tenant_id || record.version_id != version || record.owner_principal_id != principal.id {
+        fail dv.service_core.ServiceError.access_denied()
+    }
+    log_bookmark("bookmark_updated", principal, version, id, record.visibility.text())
+    view_of(record, principal)
+}
+
+pub fn BookmarkService.share_bookmark(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, bookmark_id: str, visibility: BookmarkVisibility, shared_with: Vec<str>) -> BookmarkView needs { BookmarkRepository, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let request = BookmarkUpdateRequest { visibility: .Value { value: visibility }, shared_with: .Value { value: shared_with.clone() } }
+    service.update_bookmark(principal, version_id, bookmark_id, request)?
+}
+
+pub fn BookmarkService.delete_bookmark(service: BookmarkService, principal: dv.service_core.Principal, version_id: str, bookmark_id: str) needs { BookmarkRepository, std.sys.Clock, std.Log } fails { dv.service_core.ServiceError } {
+    let version = admitted_version(principal, version_id)?
+    let id = validate_bookmark_id(bookmark_id)?
+    if !BookmarkRepository.delete(principal.tenant_id, version, id, principal.id)? { fail dv.service_core.ServiceError.access_denied() }
+    log_bookmark("bookmark_deleted", principal, version, id, "")
+}

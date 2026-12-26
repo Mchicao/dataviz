@@ -1,0 +1,72 @@
+namespace dv.service_insight
+
+pub shareable service KnowledgeContext {
+    fn wired() -> bool { true }
+    fn read_context(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError };
+}
+
+priv fn knowledge_unavailable() -> dv.service_core.ServiceError { assistant_error("La lectura de conocimiento no está configurada.", 503) }
+
+priv fn revalidation_unavailable() -> dv.service_core.ServiceError { assistant_error("La revalidación del conocimiento no está configurada.", 503) }
+
+pub layer KnowledgeContext.Absent: KnowledgeContext {
+    fn wired() -> bool { false }
+    fn read_context(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value fails { dv.service_core.ServiceError } { fail knowledge_unavailable() }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } { fail revalidation_unavailable() }
+}
+
+pub shareable service DocumentContext {
+    fn wired() -> bool { true }
+    fn read_context(principal: dv.service_core.Principal, project_id: str, search: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError };
+}
+
+pub layer DocumentContext.Absent: DocumentContext {
+    fn wired() -> bool { false }
+    fn read_context(principal: dv.service_core.Principal, project_id: str, search: str) -> std.json.Value fails { dv.service_core.ServiceError } { fail knowledge_unavailable() }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } { fail revalidation_unavailable() }
+}
+
+pub layer DocumentContext.Enterprise: DocumentContext needs { Authorization, DocumentRecords, std.sys.Clock } {
+    fn read_context(principal: dv.service_core.Principal, project_id: str, search: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        document_context(principal, project_id, search)?
+    }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } {
+        validate_document_context(principal, project_id, context)?
+    }
+}
+
+pub fn metric_context(principal: dv.service_core.Principal, project_id: str, metric_id: str) -> std.json.Value
+    needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let resource = dv.service_http.ResourceRef.project(principal, project_id)
+    let payload = without_member(get_knowledge_metric(principal, resource, metric_id, .Some(project_id.clone()))?, "as_of")
+    let out = Record.new()
+    out.put("kind", text_value("governed_metric"))
+    out.put("metric_id", text_value(metric_id))
+    out.put("reference", text_value("metric:${analysis_checksum(payload)?}"))
+    out.put("payload", payload)
+    out.finish()
+}
+
+pub fn validate_metric_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value)
+    needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let metric_id = text_at(context, "metric_id") ?? fail bad_request("metric_id is missing.")
+    let current = metric_context(principal, project_id, metric_id)?
+    if !is_text_at(context, "reference", text_of(current, "reference")) { fail bad_request("La métrica gobernada cambió durante el análisis.") }
+}
+
+pub layer KnowledgeContext.GovernedMetric: KnowledgeContext needs { Authorization, KnowledgeRecords, VersionAuthority, std.sys.Clock } {
+    fn read_context(principal: dv.service_core.Principal, project_id: str, decision: AnalysisDecision) -> std.json.Value fails { dv.service_core.ServiceError } {
+        metric_context(principal, project_id, decision.metric_id ?? fail bad_request("metric_id is required."))?
+    }
+    fn validate_context(principal: dv.service_core.Principal, project_id: str, context: std.json.Value) fails { dv.service_core.ServiceError } {
+        validate_metric_context(principal, project_id, context)?
+    }
+}
+
+pub layer SourceObserver.Artifacts: SourceObserver needs { Objects } {
+    fn observe(principal: dv.service_core.Principal, project_id: str, version_id: str, datasource: str) -> Option<SourceObservation> fails { dv.service_core.ServiceError } {
+        read_observation(principal, project_id, version_id, datasource)?
+    }
+}

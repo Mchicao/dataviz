@@ -1,0 +1,104 @@
+namespace dv.service_assistant_check
+
+priv const KEY: str = "synthetic-key-0123456789"
+priv const LARGEST_REPLY: u64 = 2000000
+priv const PROPOSALS: str = "/api/assistant/proposals"
+priv const REQUEST: str = r#"{"prompt":"hola","model":"glm-5.3","thinking":"high","base_version":1,"page_id":"canvas","semantic_model":{"schema_version":"2.0.0","name":"demo","entities":[{"name":"sales","fields":[{"name":"Sales","data_type":"decimal"}]}],"metrics":[]},"presentation":{"schema_version":"1.0.0","doc_id":"demo","pages":[{"page_id":"canvas","name":"Canvas","width":1200,"height":760}]}}"#
+priv const MODEL_ANSWER: str = r#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"reply\":\"Propuesta lista\",\"presentation_ops\":[]}"}}]}"#
+priv const UNAVAILABLE: str = "Z.ai no respondió a tiempo o no está disponible. Puedes reintentar."
+
+pub bundle Host = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, dv.service_connectors.ProxyTls }
+
+priv fn expect(holds: bool, what: str) fails { Failed } { if !holds { fail Failed { what: what.clone() } } }
+
+priv fn post(port: u16, body: str) -> Reply needs { Wires } fails { Failed } {
+    exchange(port, "POST $PROPOSALS HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")?
+}
+
+priv fn refused(port: u16, answer: Answer, status: u16, message: str) needs { Wires, Upstream } fails { Failed } {
+    Upstream.plan(answer)
+    let reply = post(port, REQUEST)?
+    expect(reply.status == status && reply.body == "{\"error\":\"$message\"}", "expected $status $message, got ${reply.status} ${reply.body}")?
+    expect(Upstream.requests().len() == 1, "the provider is asked once")?
+}
+
+priv fn scenarios(port: u16) needs { Wires, Upstream, std.sys.Stdio } fails { Failed } {
+    Upstream.plan(Answer { body: MODEL_ANSWER })
+    let good = post(port, REQUEST)?
+    expect(good.status == 200 && good.body.contains("\"reply\":\"Propuesta lista\""), "a proposal is returned, got ${good.status} ${good.body}")?
+    let seen = Upstream.requests()
+    expect(seen.len() == 1 && seen[0].starts_with("POST /chat/completions HTTP/1.1"), "one completion is requested")?
+    expect(header_of(seen[0], "authorization") == "Bearer $KEY" && header_of(seen[0], "content-type") == "application/json", "the key travels in its header")?
+    expect(seen[0].contains("\"model\":\"glm-5.3\"") && !good.body.contains(KEY), "the key stays on the server")?
+    std.sys.Stdio.eprintln("ok a proposal travels to the provider and back")
+
+    let secret = "SECRET_PROVIDER_ERROR $KEY"
+    refused(port, Answer { status: 401, body: secret.clone() }, 502, "Z.ai rechazó la clave. Revisa ZAI_API_KEY en el servidor.")?
+    refused(port, Answer { status: 403, body: secret.clone() }, 502, "Z.ai denegó el acceso al modelo o a esta integración.")?
+    refused(port, Answer { status: 429, body: secret.clone() }, 502, "Z.ai alcanzó el límite de cuota o concurrencia. Intenta más tarde.")?
+    refused(port, Answer { status: 307, body: secret.clone() }, 502, "Z.ai no completó la solicitud (HTTP 307).")?
+    refused(port, Answer { status: 500, body: secret.clone() }, 502, "Z.ai no completó la solicitud (HTTP 500).")?
+    std.sys.Stdio.eprintln("ok provider failures are sanitized and redirects are not followed")
+
+    refused(port, Answer { body: "not json" }, 502, "Z.ai devolvió una respuesta ilegible.")?
+    refused(port, Answer { body: "[]" }, 502, "Z.ai devolvió una respuesta inválida.")?
+    refused(port, Answer { body: " ".repeat(LARGEST_REPLY) }, 502, "Z.ai devolvió una respuesta ilegible.")?
+    refused(port, Answer { body: " ".repeat(LARGEST_REPLY + 1) }, 502, "La respuesta de Z.ai supera el límite permitido.")?
+    std.sys.Stdio.eprintln("ok unreadable and oversized answers are refused")
+
+    refused(port, Answer { body: MODEL_ANSWER, delay_ms: 8000 }, 504, UNAVAILABLE)?
+    std.sys.Stdio.eprintln("ok a slow provider times out")
+
+    Upstream.plan(Answer { body: MODEL_ANSWER })
+    let config = exchange(port, "GET /api/assistant/config HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")?
+    expect(config.status == 200 && config.body.contains("\"configured\":true") && !config.body.contains(KEY), "the configuration hides the key")?
+    let foreign = exchange(port, "POST $PROPOSALS HTTP/1.1\r\nhost: 127.0.0.1\r\norigin: https://evil.example\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")?
+    expect(foreign.status == 403, "a foreign origin is refused, got ${foreign.status}")?
+    expect(post(port, " ".repeat(256001))?.status == 413, "an oversized request is refused")?
+    expect(Upstream.requests().is_empty(), "refused requests never reach the provider")?
+    std.sys.Stdio.eprintln("ok refused requests never reach the provider")
+}
+
+priv fn listener_on() -> (std.os.Fd, u16) needs { std.sys.Net } fails { Failed } {
+    let listener = dv.service_http.listen(0) catch { problem => fail Failed { what: "listen: $problem" } }
+    match (try std.sys.Net.local_port(listener)) {
+        .Ok(port) => (move listener, port),
+        .Err(problem) => {
+            std.sys.Net.close_quiet(move listener)
+            fail Failed { what: "port: $problem" }
+        }
+    }
+}
+
+priv fn check() needs { Host, Upstream, dv.service_http.Shutdown, dv.service_http.ShutdownSwitch, std.sys.Stdio } fails { Failed } {
+    let (upstream, upstream_port) = listener_on()?
+    defer std.sys.Net.close_quiet(move upstream)
+    let (listener, port) = listener_on()?
+    defer std.sys.Net.close_quiet(move listener)
+    let settings = dv.service_insight.ZaiSettings { api_key: KEY }
+    provide { std.Log.Null, dv.service_assistant.ModelProvider.Direct(dv.service_assistant.ZaiEndpoint.on_loopback(upstream_port, 2000)) } {
+        scope {
+            let provider = fork { run_upstream(upstream) }
+            let server = fork { dv.service_assistant.serve(settings, listener) }
+            let outcome = try scenarios(port)
+            dv.service_http.ShutdownSwitch.request()
+            server.join_ok()
+            provider.join_ok()
+            outcome?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), Failed> = provide { std.tasks.PoolTasks, dv.service_connectors.ProxyTls.Unavailable, Upstream.Memory, dv.service_http.Shutdown.Switch } { try check() }
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("service assistant checks passed: 5 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("FAILED: ${problem.what}")
+            1
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace dv.duckdb
+
+priv const INLINE_TEXT: u64 = 12
+
+pub struct Chunk {
+    pub columns: Vec<Column>
+    priv data: Vec<std.bytes.Bytes>
+    priv validity: Vec<std.bytes.Bytes>
+    priv size: u64
+}
+
+fn Chunk.new(move columns: Vec<Column>) -> Chunk {
+    let data: Vec<std.bytes.Bytes> = []
+    let validity: Vec<std.bytes.Bytes> = []
+    for _ in columns {
+        data.push(std.bytes.Bytes.new())
+        validity.push(std.bytes.Bytes.new())
+    }
+    Chunk { columns, data, validity, size: 0 }
+}
+
+priv fn load_bytes(mut out: std.bytes.Bytes, address: u64, size: u64) needs { Sys } {
+    out.resize(size, 0)
+    if size == 0 { return }
+    let part = out.slice_mut(0, size)
+    let _ = Sys.copy(mut part, address, size)
+}
+
+fn Chunk.load(mut chunk: Chunk, address: u64, size: u64) needs { Sys } {
+    chunk.size = size
+    for c in 0..chunk.columns.len() {
+        let vector = Sys.chunk_vector(address, c)
+        load_bytes(mut chunk.data[c], Sys.vector_data(vector), size * width(chunk.columns[c].kind))
+        let mask = Sys.vector_validity(vector)
+        load_bytes(mut chunk.validity[c], mask, if mask == 0 { 0 } else { (size + 63) / 64 * 8 })
+    }
+}
+
+pub fn Chunk.len(chunk: Chunk) -> u64 { chunk.size }
+
+pub fn Chunk.is_null(chunk: Chunk, column: u64, row: u64) -> bool {
+    if chunk.columns[column].kind == .Null { return true }
+    !chunk.validity[column].is_empty() && (chunk.validity[column].byte(row / 8) >> (row % 8).to_u8()) & 1 == 0
+}
+
+pub fn Chunk.cell(chunk: Chunk, column: u64, row: u64) -> Cell needs { Sys } {
+    if chunk.is_null(column, row) { return .Null }
+    read_cell(chunk.columns[column].kind, chunk.data[column].view_of(), row)
+}
+
+pub fn Chunk.is_text(chunk: Chunk, column: u64) -> bool { chunk.columns[column].kind == .Varchar }
+
+pub fn Chunk.text_len(chunk: Chunk, column: u64, row: u64) -> u64 {
+    if !chunk.is_text(column) || chunk.is_null(column, row) { return 0 }
+    word(chunk.data[column].view_of(), row * 16, 4)
+}
+
+pub fn Chunk.push_json_text(chunk: Chunk, column: u64, row: u64, mut spare: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Sys } {
+    let data = chunk.data[column].view_of()
+    let at = row * 16
+    let length = chunk.text_len(column, row)
+    if length > INLINE_TEXT { load_bytes(mut spare, word(data, at + 8, 8), length) }
+    let text = if length > INLINE_TEXT { spare.view_of() } else { data[at + 4..at + 4 + length] }
+    std.bytes.validate_utf8(text) catch {
+        std.Malformed { .. } => {
+            std.json.push_str(mut out, std.text.from_utf8_lossy(text))
+            return
+        }
+    }
+    std.json.push_str_bytes(mut out, text)
+}

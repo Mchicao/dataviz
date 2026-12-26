@@ -1,0 +1,332 @@
+namespace dv.core_pbi_analyzers
+
+priv const MAX_DEPTH: u64 = 96
+priv const MAX_NODES: u64 = 500000
+
+priv enum Failure {
+    Rejected { reason: str }
+    Domain { class: str, message: str }
+}
+
+priv fn rejected(reason: str) -> Failure { .Rejected { reason: reason.clone() } }
+
+priv fn invalid() -> Failure { rejected("invalid_payload") }
+
+priv fn value_error(message: str) -> Failure { .Domain { class: "ValueError", message: message.clone() } }
+
+priv fn within_scan_budget(input: [u8]) -> bool {
+    let depth: u64 = 0
+    let marks: u64 = 0
+    let quoted = false
+    let escaped = false
+    for c in input {
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                quoted = false
+            }
+            continue
+        }
+        if c == '"' {
+            quoted = true
+        } else if c == '{' || c == '[' {
+            depth += 1
+            marks += 1
+        } else if (c == '}' || c == ']') && depth > 0 {
+            depth -= 1
+        } else if c == ',' || c == ':' {
+            marks += 1
+        }
+        if depth > MAX_DEPTH + 1 || marks > 2 * MAX_NODES { return false }
+    }
+    true
+}
+
+priv fn count_nodes(value: std.json.Value, depth: u64, mut nodes: u64) -> bool {
+    nodes += 1
+    if depth > MAX_DEPTH || nodes > MAX_NODES { return false }
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { if !count_nodes(items.get(i), depth + 1, mut nodes) { return false } }
+            true
+        }
+        .Object { values, .. } => {
+            nodes += values.len()
+            for i in 0..values.len() { if !count_nodes(values.get(i), depth + 1, mut nodes) { return false } }
+            nodes <= MAX_NODES
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => true,
+    }
+}
+
+priv fn within_tree_budget(value: std.json.Value) -> bool {
+    let nodes: u64 = 0
+    count_nodes(value, 0, mut nodes)
+}
+
+priv fn number_value(raw: str) -> Option<std.json.Value> {
+    let text = raw.replace("E", "e")
+    let exponent = text.find("e") ?? text.len()
+    if exponent < text.len() && std.text.is_ascii_digit(text.byte(exponent + 1)) { text = text.replace("e", "e+") }
+    let number: std.json.Value = .Number { value: std.json.Number { text: text.clone() } }
+    if (text.contains(".") || text.contains("e")) && as_f64(number).is_none() { return .None }
+    .Some(number)
+}
+
+priv fn normalized(value: std.json.Value) -> Option<std.json.Value> {
+    match value {
+        .Number { value: number } => number_value(number.text),
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(normalized(items.get(i))?) }
+            .Some(.List { items: out })
+        }
+        .Object { keys, values } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..values.len() { out.push(normalized(values.get(i))?) }
+            .Some(.Object { keys: keys.clone(), values: out })
+        }
+        .Null | .Bool { .. } | .Str { .. } => .Some(value.clone()),
+    }
+}
+
+priv fn parse(input: [u8], duplicates: dv.json.Duplicates) -> Option<std.json.Value> {
+    let bound = input.len() + 1
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let policy = dv.json.Policy { big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates }
+    let parsed = try dv.json.parse_with(input, limits, policy)
+    let .Ok(value) = parsed else { return .None }
+    normalized(value)
+}
+
+priv fn parse_embedded(text: str) -> Option<std.json.Value> {
+    if !within_scan_budget(text) { return .None }
+    let value = parse(text, .LastWins)?
+    if within_tree_budget(value) { .Some(value) } else { .None }
+}
+
+priv fn embedded_json(text: str) -> std.json.Value fails { Failure } {
+    if !within_scan_budget(text) { fail invalid() }
+    let .Some(value) = parse(text, .Reject) else { fail invalid() }
+    if !within_tree_budget(value) { fail invalid() }
+    value
+}
+
+priv fn layout_json(text: str) -> std.json.Value fails { Failure } {
+    let value = embedded_json(text)?
+    if !value.is_object() { fail invalid() }
+    value
+}
+
+priv fn embedded(value: std.json.Value) -> Option<std.json.Value> {
+    let .Str { value: text } = value else { return .Some(value.clone()) }
+    if text.is_empty() { return .Some(.Null) }
+    try { .Some(embedded_json(text)?) } catch {
+        Failure.Rejected { .. } => .None,
+        Failure.Domain { .. } => .None,
+    }
+}
+
+priv fn along(value: std.json.Value, path: [str]) -> std.json.Value {
+    if path.is_empty() { return value.clone() }
+    let .Some(found) = value.get_view(path[0]) else { return .Null }
+    along(found, path[1..])
+}
+
+priv fn at(value: std.json.Value, key: str) -> std.json.Value { along(value, [key.clone()]) }
+
+priv fn head(value: std.json.Value) -> std.json.Value {
+    let .Some(found) = value.at_view(0) else { return .Null }
+    found.to_owned()
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+priv fn list(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .List { items } = value else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    .Some(out)
+}
+
+priv fn list_or_empty(value: std.json.Value) -> Vec<std.json.Value> { list(value) ?? [] }
+
+priv fn required_list(value: std.json.Value) -> Vec<std.json.Value> fails { Failure } { list(value) ?? { fail invalid() } }
+
+priv fn required_text(value: std.json.Value) -> str fails { Failure } { value.as_str() ?? { fail invalid() } }
+
+priv fn is_text(value: std.json.Value, expected: str) -> bool {
+    let .Str { value: text } = value else { return false }
+    text == expected
+}
+
+priv fn is_bool(value: std.json.Value, expected: bool) -> bool { value.as_bool() == .Some(expected) }
+
+priv fn as_u64(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(number.text)
+    parsed
+}
+
+priv fn as_i64(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(number.text)
+    parsed
+}
+
+priv fn as_f64(value: std.json.Value) -> Option<f64> {
+    let .Number { value: number } = value else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(number.text)
+    let found = parsed?
+    if std.f64.is_finite(found) { .Some(found) } else { .None }
+}
+
+priv fn is_number(value: std.json.Value, expected: i64) -> bool { as_i64(value) == .Some(expected) }
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { .. } => as_f64(value) != .Some(0.0),
+        .Str { .. } | .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+priv fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value: flag } => is_bool(b, flag),
+        .Number { value: x } => b is .Number { value: y } && x.text == y.text,
+        .Str { value: text } => is_text(b, text),
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(other) = b.at_view(i) else { return false }
+                if !equal(items.get(i), other) { return false }
+            }
+            true
+        }
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != keys.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !equal(values.get(i), other) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn count(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn optional_text(value: Option<str>) -> std.json.Value { if value is .Some(found) { text(found) } else { .Null } }
+
+priv fn array(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    .List { items: out }
+}
+
+priv fn record(move entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for entry in entries { out.push(entry.0, entry.1) }
+    out.finish()
+}
+
+priv fn with_member(value: std.json.Value, key: str, replacement: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let replaced = false
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                out.push(key, replacement)
+                replaced = true
+            } else {
+                out.push(keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if !replaced { out.push(key, replacement) }
+    out.finish()
+}
+
+priv fn trim(value: str) -> str {
+    let start: u64 = 0
+    while start < value.len() {
+        let decoded = std.text.decode_char(value, start)
+        if !std.text.is_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    let end = value.len()
+    while end > start {
+        let before = std.text.char_start_before(value, end)
+        if !std.text.is_whitespace(std.text.decode_char(value, before).c) { break }
+        end = before
+    }
+    value[start..end].clone()
+}
+
+priv fn unquoted(value: str) -> Option<str> {
+    if value.len() < 2 || !value.starts_with("'") || !value.ends_with("'") { return .None }
+    .Some(value[1..value.len() - 1].clone())
+}
+
+priv fn label(value: std.json.Value, fallback: str) -> Option<str> {
+    match value {
+        .Null => .Some(fallback.clone()),
+        .Str { value: found } => {
+            if found.is_empty() { return .Some(fallback.clone()) }
+            if found.len() <= 1024 && !found.contains("\0") { .Some(found.clone()) } else { .None }
+        }
+        .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn required_label(value: std.json.Value, fallback: str) -> str fails { Failure } { label(value, fallback) ?? { fail invalid() } }
+
+priv fn identifier(value: std.json.Value) -> Option<str> {
+    let found = label(value, "")?
+    if trim(found).is_empty() { .None } else { .Some(found) }
+}
+
+priv fn node_id(path: [str]) -> str fails { Failure } {
+    let hashed = "power_bi"
+    let position: u64 = 0
+    for segment in path {
+        if segment.is_empty() { fail value_error("path segment #$position must be a non-empty string, got ''") }
+        hashed.push("\u{1f}")
+        hashed.push(segment)
+        position += 1
+    }
+    "sn_${std.enc.hex_32(std.crypto.sha256(hashed))[0..16]}"
+}
+
+priv struct Node {
+    id: str
+    kind: str
+    tag: str
+    name: str
+    attributes: std.json.Value
+    raw: std.json.Value
+    children: Vec<std.json.Value>
+}
+
+priv fn node_value(move node: Node) -> std.json.Value {
+    record([
+        ("node_id", text(node.id)),
+        ("kind", text(node.kind)),
+        ("origin_kind", text("power_bi")),
+        ("origin_tag", text(node.tag)),
+        ("name", text(node.name)),
+        ("attributes", node.attributes.clone()),
+        ("raw_payload", node.raw.clone()),
+        ("children", array(node.children.clone())),
+    ])
+}

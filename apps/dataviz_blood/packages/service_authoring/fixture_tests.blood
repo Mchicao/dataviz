@@ -1,0 +1,253 @@
+namespace dv.service_authoring
+
+priv const BASE: str = "c2f6704b3900f30af50625ec370d78aae05f2781ac0fa36c1e268a3de84cc671"
+priv const REGION: str = "871b2f9ed9f31fc284771d7747b984c4f32192b54b72d34d8bb809d3a3845f3d"
+priv const CUSTOM: str = "961440f76748463685381684d2598b3870f59bdd1059095d3f200dec95d4a973"
+priv const PROJECT: str = "project-a"
+priv const PROPOSE: str = "request_authoring_proposal"
+priv const DASHBOARD: str = "analysis_propose_dashboard"
+priv const PARAMETER: str = r#"{"semantic_ops":[{"kind":"add","target":"parameter","name":"Region","payload":{"name":"Region","data_type":"string"}}]}"#
+priv const FIXED_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1767225600000000000 }
+priv const EXPIRY: std.time.Timestamp = std.time.Timestamp { ns: 1767229200000000000 }
+
+priv struct World {
+    head: std.json.Value
+    saved: Vec<Proposal> = []
+    applied: Vec<ApplyRequest> = []
+    reads: u64 = 0
+    quota: u64 = 0
+    auth: u64 = 0
+    apply_auth: u64 = 0
+    deny_at: u64 = 1000000
+    grant: bool = false
+    revoke_after_save: bool = false
+    expire_after_read: bool = false
+    fail_apply: bool = false
+    fail_save: bool = false
+    fail_read: bool = false
+    block_output: bool = false
+    overtake: bool = false
+    history_size: u64 = 0
+    broken: Vec<str> = []
+    violations: Vec<str> = []
+}
+
+priv service Bench {
+    fn seen() -> World
+    fn edit(change: |mut World| -> ())
+}
+
+priv fn expect(mut held: World, holds: bool, what: str) { if !holds { held.violations.push(what.clone()) } }
+
+priv fn diagnostic() -> dv.service_core.ServiceError { dv.service_core.ServiceError.idempotency_conflict("private diagnostic") }
+
+priv fn fixture_version(id: str, project_id: str, version_number: i64, checksum: str) -> dv.service_core.Version {
+    dv.service_core.Version {
+        id: id.clone(), project_id: project_id.clone(), version_number, checksum: checksum.clone(), is_active: true,
+        created_at: dv.service_core.Moment { at: FIXED_NOW },
+    }
+}
+
+priv fn authorize_in(mut held: World, principal: dv.service_core.Principal, resource: ResourceRef) -> Result<(), dv.service_core.ServiceError> {
+    expect(mut held, resource.tenant_id == principal.tenant_id && resource.organization_id == principal.tenant_id, "the resource belongs to the tenant")
+    held.auth += 1
+    if resource.project_id != PROJECT || held.auth >= held.deny_at { return .Err(dv.service_core.ServiceError.access_denied()) }
+    .Ok(())
+}
+
+priv fn save_in(mut held: World, proposal: Proposal) -> Result<Proposal, dv.service_core.ServiceError> {
+    if held.fail_save { return .Err(diagnostic()) }
+    held.saved.push(proposal.clone())
+    if held.overtake { held.head = dv.semantic_authoring.with_member(held.head, "version_number", whole(2)) }
+    .Ok(proposal.clone())
+}
+
+priv fn apply_in(mut held: World, tenant_id: str, project_id: str, request: ApplyRequest) -> Result<dv.service_core.Version, dv.service_core.ServiceError> {
+    let same = is_text(dv.semantic_authoring.member(held.head, "checksum"), request.base_checksum)
+        && as_whole(dv.semantic_authoring.member(held.head, "version_number")) == .Some(request.base_version)
+    if held.fail_apply || !same { return .Err(diagnostic()) }
+    let found: Option<Proposal> = .None
+    for proposal in held.saved {
+        if proposal.proposal_id == request.applied_proposal_id { found = .Some(proposal.clone()) }
+    }
+    let .Some(proposal) = found else { return .Err(dv.service_core.ServiceError.internal("unknown proposal")) }
+    expect(mut held, proposal.tenant_id == tenant_id && proposal.project_id == project_id, "the proposal belongs to the project")
+    let version = fixture_version("$project_id-v2", project_id, request.base_version + 1, proposal.candidate.checksum)
+    let head = dv.semantic_authoring.Record.new()
+    head.put("id", dv.semantic_authoring.string(version.id))
+    head.put("version_number", whole(version.version_number))
+    head.put("checksum", dv.semantic_authoring.string(version.checksum))
+    head.put("semantic", proposal.candidate.semantic.to_value())
+    head.put("presentation", proposal.candidate.presentation.clone())
+    head.put("interaction", proposal.candidate.interaction.clone())
+    head.put("created_by", dv.semantic_authoring.string(request.principal_id))
+    head.put("message", dv.semantic_authoring.string(request.message))
+    held.head = head.finish()
+    held.applied.push(request.clone())
+    .Ok(version)
+}
+
+priv fn read_in(mut held: World, project_id: str) -> Result<std.json.Value, dv.service_core.ServiceError> {
+    expect(mut held, project_id == PROJECT, "only the project is read")
+    held.reads += 1
+    if held.fail_read { return .Err(dv.service_core.ServiceError.new("private diagnostic", 500, "INTERNAL_ERROR")) }
+    .Ok(held.head.clone())
+}
+
+priv fn metadata_rows(size: u64, start: i64, limit: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let number = start - 1
+    while number >= 1 && out.len() < limit + 1 {
+        let row = dv.semantic_authoring.Record.new()
+        row.put("id", dv.semantic_authoring.string("v$number"))
+        row.put("version_number", whole(number))
+        row.put("message", dv.semantic_authoring.string(std.text.repeat("界", size)))
+        out.push(row.finish())
+        number -= 1
+    }
+    out
+}
+
+priv fn world_state(initial: World) -> std.sync.Mutex<World> { std.sync.Mutex.new<World>(initial.clone()) }
+
+priv layer Fixture(initial: World): Clock, Authorization, McpStore, ConnectorRegistry, Bench {
+    let state: std.sync.Mutex<World> = world_state(initial)
+
+    fn seen() -> World { state.with(|mut held: World| -> World { held.clone() }) }
+    fn edit(change: |mut World| -> ()) { state.with(|mut held: World| { change(mut held) }) }
+    fn now() -> std.time.Timestamp { state.with(|mut held: World| -> std.time.Timestamp { if held.expire_after_read && held.reads > 0 { EXPIRY } else { FIXED_NOW } }) }
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef) fails { dv.service_core.ServiceError } {
+        settled(state.with(|mut held: World| -> Result<(), dv.service_core.ServiceError> { authorize_in(mut held, principal, resource) }))?
+    }
+    fn is_apply_authoring_authorized(principal: dv.service_core.Principal, resource: ResourceRef) -> bool {
+        state.with(|mut held: World| -> bool { resource.project_id == PROJECT && held.grant })
+    }
+    fn authorize_apply_authoring(principal: dv.service_core.Principal, resource: ResourceRef) fails { dv.service_core.ServiceError } {
+        let allowed = state.with(|mut held: World| -> bool {
+            held.apply_auth += 1
+            resource.project_id == PROJECT && held.grant && !held.revoke_after_save
+        })
+        if !allowed { fail dv.service_core.ServiceError.access_denied() }
+    }
+    fn to_registry_dict() -> std.json.Value fails { dv.service_core.ServiceError } {
+        let blocked_output = state.with(|mut held: World| -> bool { held.block_output })
+        json(if blocked_output { r#"{"nested":[{"password":"blocked"}]}"# } else {
+            r#"{"sources":{"csv":{"implementation":"supported"},"bigquery":{"implementation":"unsupported"},"databricks":{"implementation":"unsupported"}}}"#
+        })
+    }
+    fn consume_api_request(tenant_id: str, principal_id: str) {
+        state.with(|mut held: World| {
+            expect(mut held, tenant_id == "tenant-a", "the tenant is charged")
+            held.quota += 1
+        })
+    }
+    fn get_version(tenant_id: str, version_id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+        match version_id {
+            "project-a-v1" | "old-version" => fixture_version(version_id, PROJECT, 1, BASE),
+            "project-b-v1" => fixture_version(version_id, "project-b", 1, BASE),
+            _ => fail dv.service_core.ServiceError.not_found("Version", version_id),
+        }
+    }
+    fn save_agent_proposal(proposal: Proposal) -> Proposal fails { dv.service_core.ServiceError } {
+        settled(state.with(|mut held: World| -> Result<Proposal, dv.service_core.ServiceError> { save_in(mut held, proposal) }))?
+    }
+    fn apply_authoring_operations_to_draft(tenant_id: str, project_id: str, request: ApplyRequest) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+        settled(state.with(|mut held: World| -> Result<dv.service_core.Version, dv.service_core.ServiceError> { apply_in(mut held, tenant_id, project_id, request) }))?
+    }
+    fn broken_visuals(base: Documents, candidate: Documents) -> Vec<str> { state.with(|mut held: World| -> Vec<str> { held.broken.clone() }) }
+    fn get_authoring_head(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        settled(state.with(|mut held: World| -> Result<std.json.Value, dv.service_core.ServiceError> { read_in(mut held, project_id) }))?
+    }
+    fn get_authoring_history_summaries(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let head = settled(state.with(|mut held: World| -> Result<std.json.Value, dv.service_core.ServiceError> { read_in(mut held, project_id) }))?
+        let out = dv.semantic_authoring.Record.new()
+        out.put("published_version", .Null)
+        out.put("history", dv.semantic_authoring.list_value([head]))
+        out.finish()
+    }
+    fn get_authoring_history_context(tenant_id: str, project_id: str, anchor_id: Option<str>, anchor_number: Option<i64>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        state.with(|mut held: World| {
+            expect(mut held, (anchor_id ?? "v80") == "v80" && (anchor_number ?? 80) == 80, "the anchor is kept")
+        })
+        json(r#"{"anchor":{"id":"v80","version_number":80},"published_version":1}"#)
+    }
+    fn list_authoring_version_metadata(tenant_id: str, project_id: str, anchor_number: i64, before_number: Option<i64>, limit: u64) -> Vec<std.json.Value> {
+        metadata_rows(state.with(|mut held: World| -> u64 { held.history_size }), before_number ?? (anchor_number + 1), limit)
+    }
+    fn get_authoring_version_detail(tenant_id: str, project_id: str, version_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        if version_id == "corrupt" { fail diagnostic() }
+        let out = dv.semantic_authoring.Record.new()
+        out.put("id", dv.semantic_authoring.string(version_id))
+        out.put("message", dv.semantic_authoring.string(std.text.repeat("界", state.with(|mut held: World| -> u64 { held.history_size }))))
+        out.finish()
+    }
+}
+
+priv fn settled<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> T fails { dv.service_core.ServiceError } {
+    match move outcome {
+        .Ok(value) => value,
+        .Err(problem) => fail problem,
+    }
+}
+
+priv fn json(content: str) -> std.json.Value { (try parsed(std.bytes.of_str(content))).ok() ?? dv.semantic_authoring.string("bad fixture") }
+
+priv fn at_path(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split(".") {
+        if rows(current) is .Some(items) {
+            let index = step.parse_u64() ?? 0
+            current = if index < items.len() { items[index].clone() } else { .Null }
+        } else {
+            current = dv.semantic_authoring.member(current, step)
+        }
+    }
+    current
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { at_path(value, path).encode() }
+
+priv fn with_path(value: std.json.Value, path: str, replacement: std.json.Value) -> std.json.Value {
+    let at = path.find(".") ?? path.len()
+    let step = path[..at].clone()
+    if at == path.len() { return dv.semantic_authoring.with_member(value, step, replacement.clone()) }
+    let rest = path[at + 1..].clone()
+    if rows(value) is .Some(items) {
+        let out: Vec<std.json.Value> = []
+        let index = step.parse_u64() ?? 0
+        for i in 0..items.len() { out.push(if i == index { with_path(items[i], rest, replacement) } else { items[i].clone() }) }
+        return dv.semantic_authoring.list_value(out)
+    }
+    dv.semantic_authoring.with_member(value, step, with_path(dv.semantic_authoring.member(value, step), rest, replacement))
+}
+
+priv fn head() -> std.json.Value {
+    json(r#"{"id":"project-a-v1","version_number":1,"checksum":"c2f6704b3900f30af50625ec370d78aae05f2781ac0fa36c1e268a3de84cc671","semantic":{"schema_version":"2.0.0","name":"mcp-base"},"presentation":{"schema_version":"1.0.0","doc_id":"doc-project-a","pages":[{"page_id":"page-1","name":"Overview"}]},"interaction":{"schema_version":"1.1.0","doc_id":"doc-project-a","pages":[{"page_id":"page-1"}]},"message":"seed","created_by":"human-seed"}"#)
+}
+
+priv fn custom_head() -> std.json.Value {
+    let out = with_path(head(), "checksum", dv.semantic_authoring.string(CUSTOM))
+    with_path(out, "semantic", json(r#"{"schema_version":"2.0.0","name":"Sales model","entities":[{"name":"Orders","fields":[{"name":"Region","data_type":"string"},{"name":"Sales","data_type":"integer"}]}]}"#))
+}
+
+priv fn world() -> World { World { head: head() } }
+
+priv fn principal() -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: "agent-a", tenant_id: "tenant-a", issuer: "https://issuer.example", audiences: ["dataviz"], scopes: [.Read, .Write], roles: [],
+        email: .None, expires_at: EXPIRY,
+    }
+}
+
+priv fn session() -> McpSession { open_session(principal(), .ExternalAgent) }
+
+priv fn call(name: str, args: str) -> std.json.Value needs { Tools } fails { dv.service_core.ServiceError } { session().call(PROJECT, name, json(args))? }
+
+priv fn refusal_of(active: McpSession, name: str, args: std.json.Value) -> str needs { Tools } {
+    match (try active.call(PROJECT, name, args)) {
+        .Ok(_) => "accepted",
+        .Err(problem) => if problem.message.contains("private diagnostic") { "leaked" } else { "${problem.status} ${problem.code}" },
+    }
+}
+
+priv fn refusal(name: str, args: str) -> str needs { Tools } { refusal_of(session(), name, json(args)) }

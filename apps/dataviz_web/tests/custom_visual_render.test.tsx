@@ -6,7 +6,7 @@ import { RENDER_PLAN_SCHEMA_VERSION, RUNTIME_RESULTS_SCHEMA_VERSION } from '../s
 import type { InterpretedVisual, QueryResults, RenderPlan, VisualSpec } from '../src/runtime/types';
 import { CustomVisual } from '../src/visuals/custom/CustomVisual';
 import { estimateActualCost, estimateStructuralCost, parseCustomVisualSpec, uniqueRolesForSpec } from '../src/visuals/custom/spec';
-import { renderPlanForPresentation } from '../src/authoring/preview';
+import { renderPlanForPresentation } from '../src/authoring/presentationPlan';
 import { presentationFromIR, presentationToIR, visualFromIR, visualToIR } from '../src/authoring/presentationBridge';
 import { createPresentation, getHeadVersion } from '../src/authoring/versioning';
 import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
@@ -77,13 +77,6 @@ describe('CustomVisual — marcas superpuestas', () => {
     expect(container.querySelector('desc#dvc-combo-desc')?.textContent).toContain('comparison_metric');
   });
 
-  it('respeta los colores declarados por capa (#RRGGBB)', () => {
-    const visual = interpretCustom(combinedSpec, combinedRoles, combinedResults);
-    const { container } = render(<CustomVisual visual={visual} />);
-    const line = container.querySelector('polyline');
-    expect(line?.getAttribute('stroke')).toBe('#f28e2b');
-  });
-
   it('muestra el aviso de límite y recorta los datos a max_data_points', () => {
     const limited = { ...combinedSpec, max_data_points: 2 };
     const visual = interpretCustom(limited, combinedRoles, combinedResults);
@@ -92,7 +85,7 @@ describe('CustomVisual — marcas superpuestas', () => {
     expect(container.querySelector('.dv-custom-limit')?.textContent).toBe('Límite · 2 de 4 filas');
     expect(container.querySelector('section.dv-custom')?.dataset.truncated).toBe('true');
     expect(container.querySelectorAll('rect.dv-bar')).toHaveLength(2);
-    expect(container.querySelector('desc')?.textContent).toContain('truncados de 4 filas');
+    expect(container.querySelector('desc')?.textContent).toContain('2 puntos de 4');
   });
 
   it('con spec ausente muestra un alert explícito en vez de renderizar', () => {
@@ -107,7 +100,7 @@ describe('CustomVisual — marcas superpuestas', () => {
     expect(visual.custom_spec).toBeUndefined();
 
     const { container } = render(<CustomVisual visual={visual} />);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain('spec válida');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('no es válida');
     expect(container.querySelector('svg')).toBeNull();
   });
 });
@@ -130,7 +123,7 @@ describe('CustomVisual — presupuesto de render', () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert).not.toBeNull();
     expect(alert?.dataset.costRenderUnits).toBe('5001');
-    expect(alert?.textContent).toContain('5001 unidades de render');
+    expect(alert?.textContent).toContain('5001 / 5000');
     expect(container.querySelector('svg')).toBeNull();
     expect(getByRole('button', { name: 'Renderizar de todas formas' }).textContent)
       .toBe('Renderizar de todas formas');
@@ -317,6 +310,90 @@ const thresholds = [
 ];
 const seriesRoles = { ...combinedRoles, series: 'field:Team' };
 
+const arc = { mark: 'arc', theta_role: 'y_axis', color_role: 'x_axis' };
+
+describe('CustomVisual — capas polares v2', () => {
+  it('preserva las opciones sin agregar ejes, cuenta theta una vez y cobra etiquetas por fila', () => {
+    const raw = { ...v2, axes: { left: { format: 'percent' } }, selection: { role: 'y_axis' }, layers: [
+      arc, { ...arc, inner_radius: 0 }, { ...arc, inner_radius: 0.9, label_role: 'label', tooltip_role: 'tooltip' },
+    ] };
+    const spec = parseCustomVisualSpec(raw);
+    expect(spec).toEqual(raw);
+    expect(estimateStructuralCost(spec)).toMatchObject({ query_cells: 40, render_units: 40 });
+    expect(estimateActualCost(spec, 0).render_units).toBe(0);
+    expect(estimateActualCost(spec, 1251)).toMatchObject({ render_units: 5004, within_render_budget: false });
+  });
+
+  it('rechaza capas mixtas, versiones y canales incompatibles y radios inválidos', () => {
+    expect(() => parseCustomVisualSpec({ ...combinedSpec, layers: [arc] })).toThrow();
+    const bar = { ...xy, mark: 'bar' };
+    for (const layers of [[arc, bar], [bar, arc], [arc, ...thresholds], Array.from({ length: 7 }, () => arc)]) {
+      expect(() => parseCustomVisualSpec({ ...v2, layers })).toThrow();
+    }
+    for (const layer of [
+      { mark: 'arc', theta_role: 'value' }, { mark: 'arc', color_role: 'row' },
+      { ...arc, theta_role: 'theta' }, { ...arc, color_role: 'category' }, { ...arc, label_role: 'other' },
+      { ...arc, tooltip_role: null }, { ...arc, color: 'red' }, { ...arc, axis: 'left' }, { ...arc, ...xy },
+      { ...arc, show_points: false }, { ...arc, position: 'stack' }, { ...arc, series_role: 'series' },
+      ...[null, false, '0.5', -0.01, 0.9001, Number.NaN, Infinity].map((inner_radius) => ({ ...arc, inner_radius })),
+    ]) {
+      expect(() => parseCustomVisualSpec({ ...v2, layers: [layer] })).toThrow();
+    }
+    expect(() => parseCustomVisualSpec({ ...v2, axes: { top: {} }, layers: [arc] })).toThrow();
+  });
+
+  it('omite pesos inválidos sin perder los índices, la leyenda, las etiquetas ni la selección', () => {
+    const visual = interpretCustom({ ...v2, selection: { role: 'x_axis' }, palette: 'sequential',
+      layers: [{ ...arc, label_role: 'series', tooltip_role: 'comparison_metric' }] }, seriesRoles, {
+      'measure:Sales': [null, 1, 0, -1, Number.NaN, Infinity, 3], 'field:Region': ['X', 'Norte', 'X', 'X', 'X', 'X', 'Sur'],
+      'field:Team': [null, 'A', null, null, null, null, 'B'], 'measure:Profit': [null, 42],
+    });
+    const onDataSelect = vi.fn();
+    const { container, getAllByRole } = render(<CustomVisual visual={visual} onDataSelect={onDataSelect} />);
+    const slices = getAllByRole('button');
+    expect(slices).toHaveLength(2);
+    expect(slices[0].querySelector('title')?.textContent).toMatch(/Norte.*1.*42/);
+    expect(slices[0].getAttribute('fill')).toBe('#164b83');
+    expect(slices[1].getAttribute('fill')).toBe('#2069a5');
+    expect(container.querySelector('[aria-label="Capas"]')?.textContent).toBe('NorteSur');
+    expect(container.querySelectorAll('[data-layer-mark="arc"] text')).toHaveLength(2);
+    expect(container.querySelector('[data-axis]')).toBeNull();
+    expect(container.querySelector('section')?.dataset.renderedMarkCount).toBe('4');
+    fireEvent.click(slices[0]);
+    for (const key of ['Enter', ' ', 'Escape']) {fireEvent.keyDown(slices[0], { key });}
+    expect(onDataSelect).toHaveBeenCalledTimes(3);
+    expect(onDataSelect).toHaveBeenCalledWith(visual, 'field:Region', 'Norte', 1);
+  });
+
+  it('cierra círculos completos y representa hasta seis anillos distintos sin desbordar la suma', () => {
+    const chart = (layers: unknown[], values: number[]) => <CustomVisual visual={interpretCustom({ ...v2, layers },
+      combinedRoles, { 'measure:Sales': values, 'field:Region': ['A', 'B'] })} />;
+    const { container, rerender } = render(chart([arc], [1]));
+    const paths = () => [...container.querySelectorAll('path')].map((p) => p.getAttribute('d') ?? '');
+    expect(paths()[0].match(/A/g)).toHaveLength(2);
+    rerender(chart([{ ...arc, inner_radius: 0.5, color: '#Aa00ff' }], [1]));
+    expect(paths()[0].match(/A/g)).toHaveLength(4);
+    expect(container.querySelector('path')?.getAttribute('fill')).toBe('#Aa00ff');
+    rerender(chart(Array.from({ length: 6 }, () => arc), [Number.MAX_VALUE, Number.MAX_VALUE]));
+    expect(new Set(paths()).size).toBe(12);
+    expect(paths().join('')).not.toMatch(/NaN|Infinity/);
+    rerender(chart([arc], [0, -2]));
+    expect(container.querySelector('.dv-custom--empty')).toBeTruthy();
+  });
+
+  it('mantiene el color fijo en su propio anillo y recorta antes de calcular las proporciones', () => {
+    const visual = interpretCustom({ ...v2, max_data_points: 2, layers: [
+      { ...arc, theta_role: 'comparison_metric', color: '#012345' }, arc,
+    ] }, combinedRoles, combinedResults);
+    const { container } = render(<CustomVisual visual={visual} />);
+    const slices = [...container.querySelectorAll('path')];
+    expect(slices.map((p) => p.getAttribute('fill'))).toEqual(['#012345', '#012345', '#4e79a7', '#f28e2b']);
+    expect(slices[0].querySelector('title')?.textContent).toContain('Profit: 24');
+    expect(slices[3].querySelector('title')?.textContent).toContain('Sales: 224');
+    expect(container.querySelector('section')?.dataset.truncated).toBe('true');
+  });
+});
+
 describe('CustomVisual — versiones y costo', () => {
   it('normaliza los opcionales null de v1 y rechaza opciones de v2', () => {
     const bar = { ...xy, mark: 'bar' };
@@ -502,6 +579,46 @@ describe('CustomVisual — geometría e interacción', () => {
 
 
 describe('CustomVisualEditor — edición manual v2 y deshacer', () => {
+  it('convierte capas, edita canales polares y solo guarda radios válidos', async () => {
+    const { x_axis, ...otherRoles } = seriesRoles;
+    const visual = createVisual('custom_visual', 0, { data_roles: { ...otherRoles, category: x_axis }, title: 'Distribución',
+      custom_spec: parseCustomVisualSpec({ ...v2, layers: [{ ...xy, mark: 'bar', position: 'stack' }] }) });
+    let doc = createAuthoringDocument();
+    const { findByLabelText, getByRole } = render(<VisualAuthoringEditor initialDocument={doc} initialVisuals={[visual]}
+      onDocumentChange={(next) => { doc = next; }} />);
+    fireEvent.click(getByRole('button', { name: /Editar Distribución/ }));
+    const editor = within(await findByLabelText('Editor de capas personalizado'));
+    const change = (label: string, value: string) => fireEvent.change(editor.getByLabelText(`${label} capa 1`), { target: { value } });
+    const spec = () => getHeadVersion(doc).presentation.visuals[0].custom_spec;
+    change('Marca', 'arc');
+    expect(spec()?.layers).toEqual([arc]);
+    const saved = getHeadVersion(doc).presentation.visuals[0];
+    expect(saved.data_roles).toEqual(seriesRoles);
+    expect(visualFromIR(validateCanonicalVisual(visualToIR(saved))).custom_spec).toEqual(spec());
+    expect(editor.queryByLabelText('Eje capa 1')).toBeNull();
+    expect(editor.queryByLabelText('Formato eje izquierdo')).toBeNull();
+    change('Rol angular', 'comparison_metric');
+    change('Rol de color', 'series');
+    change('Rol de etiqueta', 'x_axis');
+    change('Rol de tooltip', 'y_axis');
+    change('Radio interior', '0.95');
+    expect(editor.getByRole('alert').textContent).toContain('inner_radius');
+    expect(spec()?.layers[0]).not.toHaveProperty('inner_radius');
+    change('Radio interior', '0.6');
+    expect(spec()?.layers[0]).toEqual({ mark: 'arc', theta_role: 'comparison_metric', color_role: 'series',
+      label_role: 'x_axis', tooltip_role: 'y_axis', inner_radius: 0.6 });
+    change('Rol de etiqueta', '');
+    expect(spec()?.layers[0]).not.toHaveProperty('label_role');
+    fireEvent.click(editor.getByRole('button', { name: 'Agregar capa' }));
+    expect(spec()?.layers[1].mark).toBe('arc');
+    expect(editor.queryByRole('alert')).toBeNull();
+    change('Marca', 'line');
+    expect(spec()?.layers[0]).toMatchObject({ mark: 'line', axis: 'left', x_role: 'series', y_role: 'comparison_metric' });
+    expect(spec()?.layers[1].mark).toBe('line');
+    change('Marca', 'arc');
+    expect(spec()?.layers.map((layer) => layer.mark)).toEqual(['arc', 'arc']);
+  });
+
   it('agrega, edita, valida, reordena, elimina capas y soporta deshacer en el estudio', async () => {
     const initialSpec = parseCustomVisualSpec({
       axes: { left: { format: 'currency' } },

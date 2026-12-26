@@ -1,0 +1,90 @@
+namespace dv.knowledge_rag
+
+priv const MAX_TERM_BYTES: u64 = 384
+
+pub struct Token {
+    pub term: str
+    pub position: u64
+}
+
+priv struct Scanner {
+    tokens: Vec<Token>
+    word: str
+    start: u64
+}
+
+priv fn find(keys: [u32], width: u64, code: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = keys.len() / width
+    while low < high {
+        let middle = (low + high) / 2
+        if code < keys[middle * width] {
+            high = middle
+        } else if code > keys[middle * width + width - 1] {
+            low = middle + 1
+        } else {
+            return .Some(middle * width)
+        }
+    }
+    .None
+}
+
+priv fn push_code(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) { out.push_char(c) }
+}
+
+priv fn decomposed(code: u32) -> str {
+    let out = ""
+    if code >= 0xac00 && code <= 0xd7a3 {
+        let offset = code - 0xac00
+        push_code(mut out, 0x1100 + offset / 588)
+        push_code(mut out, 0x1161 + offset % 588 / 28)
+        if offset % 28 != 0 { push_code(mut out, 0x11a7 + offset % 28) }
+    } else if find(DECOMPOSED_FROM, 1, code) is .Some(at) {
+        for i in DECOMPOSED_AT[at].to_u64()..DECOMPOSED_AT[at + 1].to_u64() { push_code(mut out, DECOMPOSED_TO[i]) }
+    } else {
+        push_code(mut out, code)
+    }
+    out
+}
+
+priv fn digest(content: str) -> str {
+    let hash = std.crypto.sha256(content)
+    std.enc.hex_str(hash[..])
+}
+
+priv fn consume(mut scanner: Scanner, code: u32, position: u64) {
+    if dv.pycompat.is_alnum(code) {
+        if scanner.word.is_empty() { scanner.start = position }
+        push_code(mut scanner.word, code)
+    } else if !scanner.word.is_empty() && find(COMBINING, 2, code).is_none() {
+        let word = std.mem.take(mut scanner.word)
+        let term = if word.len() > MAX_TERM_BYTES { "x${digest(word)}" } else { word }
+        scanner.tokens.push(Token { term, position: scanner.start })
+    }
+}
+
+pub fn tokens(content: str) -> Vec<Token> {
+    let scanner = Scanner { tokens: [], word: "", start: 0 }
+    let position: u64 = 0
+    for c in content.chars() {
+        let code: u32 = c
+        if code < 0x80 {
+            consume(mut scanner, if code >= 65 && code <= 90 { code + 32 } else { code }, position)
+        } else {
+            for folded in dv.pycompat.casefold(decomposed(code)).chars() { consume(mut scanner, folded, position) }
+        }
+        position += 1
+    }
+    consume(mut scanner, 32, position)
+    scanner.tokens
+}
+
+priv fn words(content: str) -> Vec<str> { [token.term.clone() for token in tokens(content)] }
+
+priv fn contains_word(list: [str], wanted: str) -> bool {
+    for word in list {
+        if word == wanted { return true }
+    }
+    false
+}

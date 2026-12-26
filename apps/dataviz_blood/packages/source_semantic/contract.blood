@@ -1,0 +1,289 @@
+namespace dv.source_semantic
+
+pub const PROTOCOL: str = "dataviz.source_semantic.v1"
+
+@derive(Copy, Eq)
+priv enum SetRule {
+    Listed
+    AllButListed
+    Everything
+    Computed
+}
+
+priv fn member(value: std.json.Value, key: str) -> view std.json.Value from value fails { Failure } {
+    let .Some(found) = value.get_view(key) else { fail failure("missing member") }
+    found
+}
+
+priv fn shape(value: std.json.Value, names: [str]) fails { Failure } {
+    if !value.is_object() { fail failure("object required") }
+    if value.len() != names.len() { fail failure("closed shape") }
+    for name in names {
+        if value.get_view(name).is_none() { fail failure("closed shape") }
+    }
+}
+
+priv fn text(value: std.json.Value, key: str) -> view str from value fails { Failure } {
+    let .Some(found) = value.get_view(key) else { fail failure("string required") }
+    let .Some(content) = found.as_str_view() else { fail failure("string required") }
+    content
+}
+
+priv fn boolean(value: std.json.Value, key: str) -> bool fails { Failure } {
+    let .Some(flag) = member(value, key)?.as_bool() else { fail failure("boolean required") }
+    flag
+}
+
+priv fn array_len(value: std.json.Value, key: str, cap: u64) -> u64 fails { Failure } {
+    let .Some(items) = value.get_view(key) else { fail failure("array required") }
+    if !items.is_array() { fail failure("array required") }
+    if items.len() > cap { fail failure("collection bound") }
+    items.len()
+}
+
+priv fn array_item(value: std.json.Value, key: str, index: u64) -> view std.json.Value from value fails { Failure } {
+    let .Some(found) = member(value, key)?.at_view(index) else { fail failure("array item") }
+    found
+}
+
+priv fn element(value: std.json.Value, index: u64) -> view std.json.Value from value fails { Failure } {
+    let .Some(found) = value.at_view(index) else { fail failure("array item") }
+    found
+}
+
+priv fn tag_of(value: std.json.Value) -> Option<view str> {
+    let .Some(tag) = value.at_view(0) else { return .None }
+    tag.as_str_view()
+}
+
+priv fn one_of(needle: str, options: [str]) -> bool {
+    for option in options {
+        if option == needle { return true }
+    }
+    false
+}
+
+priv fn is_digits(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    for i in 0..raw.len() {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn integer_text(raw: str) -> bool {
+    let digits: view str = if raw.starts_with("-") { raw[1..] } else { raw }
+    is_digits(digits) && raw.len() <= 1024 && !(digits.len() > 1 && digits.starts_with("0")) && raw != "-0"
+}
+
+priv fn decimal_text(raw: str) -> bool {
+    if raw.len() > 64 { return false }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E' { return false }
+    }
+    dv.pycompat.parse_float(raw) is .Some(number) && std.f64.is_finite(number)
+}
+
+priv fn tagged_items(payload: std.json.Value, is_mapping: bool, depth: u64) fails { Failure } {
+    if !payload.is_array() { fail failure("scalar collection") }
+    if payload.len() > 4096 { fail failure("scalar collection bound") }
+    let keys = std.BTreeMap.new<str, ()>()
+    for i in 0..payload.len() {
+        let item = element(payload, i)?
+        if !is_mapping {
+            tagged(item, depth + 1)?
+            continue
+        }
+        if !item.is_array() { fail failure("mapping pair") }
+        if item.len() != 2 { fail failure("mapping pair length") }
+        tagged(element(item, 0)?, depth + 1)?
+        tagged(element(item, 1)?, depth + 1)?
+        let key = element(item, 0)?.encode()
+        if keys.contains(key) { fail failure("duplicate scalar key") }
+        keys.insert(move key, ())
+    }
+}
+
+priv fn tagged(value: std.json.Value, depth: u64) fails { Failure } {
+    if depth > MAX_NESTING { fail failure("scalar depth") }
+    if !value.is_array() { fail failure("tagged scalar") }
+    if value.len() != 2 { fail failure("scalar pair") }
+    let payload = element(value, 1)?
+    let .Some(tag) = tag_of(value) else { fail failure("scalar tag") }
+    if tag == "sequence" || tag == "tuple" || tag == "mapping" {
+        tagged_items(payload, tag == "mapping", depth)?
+    } else if tag == "integer" {
+        let .Some(raw) = payload.as_str_view() else { fail failure("integer string") }
+        if !integer_text(raw) { fail failure("integer encoding") }
+    } else if tag == "decimal" {
+        let .Some(raw) = payload.as_str_view() else { fail failure("decimal string") }
+        if !decimal_text(raw) { fail failure("float encoding") }
+    } else {
+        let valid = (tag == "null" && payload.is_null()) || (tag == "boolean" && payload.is_bool())
+            || (tag == "string" && payload.is_str())
+        if !valid { fail failure("invalid scalar") }
+    }
+}
+
+priv fn scalar(value: std.json.Value, nullable: bool) -> bool {
+    let .Some(tag) = tag_of(value) else { return false }
+    one_of(tag, ["boolean", "integer", "decimal", "string"]) || (nullable && tag == "null")
+}
+
+priv fn scalar_pairs(value: std.json.Value) -> bool {
+    let .Some(items) = value.at_view(1) else { return false }
+    if !items.is_array() { return false }
+    for i in 0..items.len() {
+        let .Some(pair) = items.at_view(i) else { return false }
+        let .Some(key) = pair.at_view(0) else { return false }
+        let .Some(entry) = pair.at_view(1) else { return false }
+        if !scalar(key, false) || !scalar(entry, true) { return false }
+    }
+    true
+}
+
+priv fn scalar_items(value: std.json.Value) -> bool {
+    let .Some(items) = value.at_view(1) else { return false }
+    if !items.is_array() { return false }
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { return false }
+        if !scalar(item, true) { return false }
+    }
+    true
+}
+
+priv fn expression_contract(value: std.json.Value, count: u64, tag: str) -> bool fails { Failure } {
+    let name = text(value, "name")?
+    let op = text(value, "op")?
+    let entity = text(value, "entity")?
+    let payload = member(value, "value")?
+    match text(value, "kind")? {
+        "literal" => count == 0 && scalar(payload, true),
+        "field_ref" | "parameter_ref" | "measure_ref" => count == 0 && !name.is_empty(),
+        "principal" => count == 0,
+        "unary" => count == 1 && one_of(op, ["neg", "not"]),
+        "binary" => count == 2 && one_of(op, [
+            "add", "sub", "mul", "div", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or",
+        ]),
+        "func" => one_of(name, [
+            "abs", "round", "floor", "ceil", "coalesce", "is_blank", "lower", "upper", "substring", "length",
+            "trim", "year", "month", "day", "quarter", "date_add", "date_diff", "date_trunc", "today", "now",
+            "cast", "contains", "regexp_extract", "regexp_replace", "split", "to_string", "to_integer",
+        ]),
+        "agg" => count >= 1 && count <= 2
+            && one_of(name, ["sum", "avg", "count", "count_distinct", "min", "max", "median"]),
+        "modify" => count > 0,
+        "conditional" => count == 3,
+        "lod" => count > 0 && one_of(name, ["fixed", "include", "exclude"]),
+        "window" => one_of(name, ["lookup", "min", "max", "sum", "size"]) && (tag == "null" || tag == "mapping"),
+        "lookup_map" => count == 0 && !name.is_empty() && tag == "mapping" && scalar_pairs(payload),
+        "set_membership" => count == 0 && !name.is_empty() && !entity.is_empty()
+            && (tag == "null" || (one_of(tag, ["sequence", "tuple"]) && scalar_items(payload))),
+        _ => false,
+    }
+}
+
+priv fn expression(value: std.json.Value, depth: u64) fails { Failure } {
+    if depth > MAX_NESTING { fail failure("expression depth") }
+    shape(value, ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"])?
+    for key in ["kind", "data_type", "name", "entity", "op"] { let _ = text(value, key)? }
+    let _ = boolean(value, "distinct")?
+    let payload = member(value, "value")?
+    tagged(payload, 0)?
+    let kind = text(value, "kind")?
+    if !one_of(kind, [
+        "literal", "field_ref", "parameter_ref", "measure_ref", "principal", "unary", "binary", "func", "agg",
+        "modify", "conditional", "lod", "window", "lookup_map", "set_membership", "opaque",
+    ]) {
+        fail failure("expression kind")
+    }
+    let count = array_len(value, "children", 65536)?
+    for i in 0..count { expression(array_item(value, "children", i)?, depth + 1)? }
+    let .Some(tag) = tag_of(payload) else { fail failure("value tag") }
+    if !one_of(text(value, "data_type")?, [
+        "string", "integer", "decimal", "boolean", "date", "datetime", "time", "binary", "variant", "unknown",
+    ]) {
+        fail failure("expression data type")
+    }
+    if !one_of(kind, ["literal", "lookup_map", "set_membership", "window"]) && tag != "null" {
+        fail failure("unexpected expression value")
+    }
+    if !expression_contract(value, count, tag)? { fail failure("expression contract") }
+}
+
+priv fn set_functions(value: std.json.Value, depth: u64, mut found: Vec<str>) fails { Failure } {
+    if value.is_null() { return }
+    if depth > MAX_NESTING { fail failure("set depth") }
+    shape(value, ["function", "children"])?
+    let function = dv.pycompat.lower(text(value, "function")?)
+    if !function.is_empty() { found.push(move function) }
+    for i in 0..array_len(value, "children", 65536)? {
+        set_functions(array_item(value, "children", i)?, depth + 1, mut found)?
+    }
+}
+
+priv fn only_members(functions: Vec<str>, from: u64) -> bool {
+    for i in from..functions.len() {
+        if !one_of(functions[i], ["member", "union", "empty-level"]) { return false }
+    }
+    true
+}
+
+priv fn set_rule(value: std.json.Value) -> SetRule fails { Failure } {
+    let functions: Vec<str> = []
+    set_functions(value, 0, mut functions)?
+    if functions.len() == 1 && functions[0] == "level-members" { return .Everything }
+    if functions.len() > 2 && functions[0] == "except" && functions[1] == "level-members" && only_members(functions, 2) {
+        return .AllButListed
+    }
+    for function in functions {
+        if one_of(function, ["end", "filter", "except"]) { return .Computed }
+    }
+    .Listed
+}
+
+priv fn index_of(value: std.json.Value) -> u64 fails { Failure } {
+    let .Number { value: number } = value else { fail failure("index") }
+    if !is_digits(number.text) { fail failure("index") }
+    std.num.parse_u64(number.text) catch {
+        std.Malformed { .. } => fail failure("index"),
+        std.Overflow { .. } => fail failure("index"),
+    }
+}
+
+priv fn validate_child(child: std.json.Value, mut indices: std.BTreeMap<u64, ()>) fails { Failure } {
+    shape(child, [
+        "index", "kind", "name", "datatype", "role", "aggregation", "is_set", "security", "target", "members",
+        "raw_set", "default", "supported", "failed", "proof",
+    ])?
+    let index = index_of(member(child, "index")?)?
+    if index == 0 || indices.contains(index) { fail failure("duplicate index") }
+    indices.insert(index, ())
+    for key in ["kind", "name", "datatype", "role", "aggregation", "target"] { let _ = text(child, key)? }
+    if !one_of(text(child, "kind")?, ["field", "calculation", "parameter"]) { fail failure("source kind") }
+    for key in ["is_set", "security", "supported", "failed"] { let _ = boolean(child, key)? }
+    tagged(member(child, "members")?, 0)?
+    tagged(member(child, "default")?, 0)?
+    let _ = set_rule(member(child, "raw_set")?)?
+    let proof = member(child, "proof")?
+    if !proof.is_null() { expression(proof, 0)? }
+}
+
+priv fn validate(request: std.json.Value) fails { Failure } {
+    shape(request, ["protocol", "name", "datasources"])?
+    if text(request, "protocol")? != PROTOCOL { fail failure("protocol") }
+    let _ = text(request, "name")?
+    let count: u64 = 0
+    let indices = std.BTreeMap.new<u64, ()>()
+    for i in 0..array_len(request, "datasources", 1024)? {
+        let source = array_item(request, "datasources", i)?
+        shape(source, ["name", "children"])?
+        let _ = text(source, "name")?
+        for j in 0..array_len(source, "children", 65536)? {
+            count += 1
+            if count > 262144 { fail failure("source item bound") }
+            validate_child(array_item(source, "children", j)?, mut indices)?
+        }
+    }
+}

@@ -1,0 +1,142 @@
+namespace dv.service_connectors
+
+@derive(Copy)
+priv struct BlockV4 {
+    base: u32
+    prefix: u32
+}
+
+@derive(Copy)
+priv struct BlockV6 {
+    high: u64
+    low: u64
+    prefix: u32
+}
+
+priv const SPECIAL_V4: [BlockV4; 15] = [
+    BlockV4 { base: 0x64400000, prefix: 10 },
+    BlockV4 { base: 0xf0000000, prefix: 4 },
+    BlockV4 { base: 0x00000000, prefix: 8 },
+    BlockV4 { base: 0x0a000000, prefix: 8 },
+    BlockV4 { base: 0x7f000000, prefix: 8 },
+    BlockV4 { base: 0xa9fe0000, prefix: 16 },
+    BlockV4 { base: 0xac100000, prefix: 12 },
+    BlockV4 { base: 0xc0000000, prefix: 24 },
+    BlockV4 { base: 0xc00000aa, prefix: 31 },
+    BlockV4 { base: 0xc0000200, prefix: 24 },
+    BlockV4 { base: 0xc0a80000, prefix: 16 },
+    BlockV4 { base: 0xc6120000, prefix: 15 },
+    BlockV4 { base: 0xc6336400, prefix: 24 },
+    BlockV4 { base: 0xcb007100, prefix: 24 },
+    BlockV4 { base: 0xffffffff, prefix: 32 },
+]
+
+priv const RESERVED_V6: [BlockV6; 15] = [
+    BlockV6 { high: 0x0000000000000000, low: 0, prefix: 8 },
+    BlockV6 { high: 0x0100000000000000, low: 0, prefix: 8 },
+    BlockV6 { high: 0x0200000000000000, low: 0, prefix: 7 },
+    BlockV6 { high: 0x0400000000000000, low: 0, prefix: 6 },
+    BlockV6 { high: 0x0800000000000000, low: 0, prefix: 5 },
+    BlockV6 { high: 0x1000000000000000, low: 0, prefix: 4 },
+    BlockV6 { high: 0x4000000000000000, low: 0, prefix: 3 },
+    BlockV6 { high: 0x6000000000000000, low: 0, prefix: 3 },
+    BlockV6 { high: 0x8000000000000000, low: 0, prefix: 3 },
+    BlockV6 { high: 0xa000000000000000, low: 0, prefix: 3 },
+    BlockV6 { high: 0xc000000000000000, low: 0, prefix: 3 },
+    BlockV6 { high: 0xe000000000000000, low: 0, prefix: 4 },
+    BlockV6 { high: 0xf000000000000000, low: 0, prefix: 5 },
+    BlockV6 { high: 0xf800000000000000, low: 0, prefix: 6 },
+    BlockV6 { high: 0xfe00000000000000, low: 0, prefix: 9 },
+]
+
+priv const GLOBAL_EXCEPTIONS_V6: [BlockV6; 6] = [
+    BlockV6 { high: 0x2001000100000000, low: 1, prefix: 128 },
+    BlockV6 { high: 0x2001000100000000, low: 2, prefix: 128 },
+    BlockV6 { high: 0x2001000300000000, low: 0, prefix: 32 },
+    BlockV6 { high: 0x2001000401120000, low: 0, prefix: 48 },
+    BlockV6 { high: 0x2001002000000000, low: 0, prefix: 28 },
+    BlockV6 { high: 0x2001003000000000, low: 0, prefix: 28 },
+]
+
+priv const SPECIAL_V6: [BlockV6; 6] = [
+    BlockV6 { high: 0x2001000000000000, low: 0, prefix: 23 },
+    BlockV6 { high: 0x20010db800000000, low: 0, prefix: 32 },
+    BlockV6 { high: 0x2002000000000000, low: 0, prefix: 16 },
+    BlockV6 { high: 0x3fff000000000000, low: 0, prefix: 20 },
+    BlockV6 { high: 0xfc00000000000000, low: 0, prefix: 7 },
+    BlockV6 { high: 0xfe80000000000000, low: 0, prefix: 10 },
+]
+
+priv fn in_v4(addr: u32, blocks: [BlockV4]) -> bool {
+    for i in 0..blocks.len() {
+        if (addr ^ blocks[i].base) >> (32 - blocks[i].prefix) == 0 { return true }
+    }
+    false
+}
+
+priv fn in_v6(high: u64, low: u64, blocks: [BlockV6]) -> bool {
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        let matched = if block.prefix <= 64 {
+            (high ^ block.high) >> (64 - block.prefix) == 0
+        } else {
+            high == block.high && (low ^ block.low) >> (128 - block.prefix) == 0
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn is_v4_routable(addr: u32) -> bool {
+    if addr == 0xc0000009 || addr == 0xc000000a { return true }
+    !in_v4(addr, SPECIAL_V4)
+}
+
+pub fn is_globally_routable(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_v4_routable(v4.addr),
+        .V6(v6) => {
+            if v6.hi == 0 && v6.lo >> 32 == 0xffff { return is_v4_routable((v6.lo & 0xffffffff).to_u32()) }
+            if in_v6(v6.hi, v6.lo, RESERVED_V6) { return false }
+            in_v6(v6.hi, v6.lo, GLOBAL_EXCEPTIONS_V6) || !in_v6(v6.hi, v6.lo, SPECIAL_V6)
+        }
+    }
+}
+
+priv fn parse_address(text: str) -> Option<std.sys.IpAddr> {
+    let bare = if text.starts_with("[") && text.ends_with("]") { text[1..text.len() - 1].clone() } else { text.clone() }
+    let marker: Option<u64> = try bare.find("%")
+    let unscoped = bare[0..marker ?? bare.len()].clone()
+    try std.sys.IpAddr.parse_bytes(unscoped)
+}
+
+priv fn blocked() -> TransportError {
+    TransportError.SsrfBlocked { message: "private destinations require a separate approved transport" }
+}
+
+priv fn ssrf_validate(url: str, host: str, resolved: Option<Vec<str>>) fails { TransportError } {
+    let request = std.json.object()
+    request.push("protocol", json_text("dataviz.service_ssrf.v1"))
+    request.push("op", json_text("validate_url"))
+    request.push("url", json_text(url))
+    request.push("parsed_scheme", json_text("https"))
+    request.push("parsed_hostname", json_text(host))
+    request.push("resolved_ips", match resolved {
+        .Some(ips) => json_texts(ips),
+        .None => .Null,
+    })
+    request.push("allowed_schemes", json_texts(["https"]))
+    request.push("allowed_domains", .Null)
+    let reply = dv.service_ssrf.run(request.finish().encode())
+    let response = parse_payload(reply.view_of()) catch { _ => fail blocked() }
+    let ok = response.get_view("status") is .Some(status) && status.as_str() is .Some(text) && text == "ok"
+    let allowed = response.get_view("allowed") is .Some(verdict) && verdict.as_bool() is .Some(flag) && flag
+    if !ok || !allowed { fail blocked() }
+}
+
+pub fn check_ip_ssrf(ip: std.sys.IpAddr) fails { TransportError } {
+    let text = ip.text()
+    let url = if ip is .V6(_) { "https://[$text]/" } else { "https://$text/" }
+    ssrf_validate(url, text, .None)?
+    if !is_globally_routable(ip) { fail blocked() }
+}

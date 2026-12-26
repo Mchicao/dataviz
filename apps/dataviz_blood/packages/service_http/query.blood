@@ -1,0 +1,318 @@
+namespace dv.service_http
+
+pub const QUERY_BATCH_LIMIT: u64 = 32
+pub const QUERY_BATCH_MAX_BYTES: u64 = 16777216
+priv const IMAGE_POLICY: str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+
+priv fn query_failure(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "RESOURCE_NOT_FOUND" => denied(),
+        "RUNTIME_NOT_MATERIALIZED" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" => error(409, problem.code),
+        "SEMANTIC_RLS_UNAVAILABLE" | "DATA_ROLE_REQUIRED" => error(403, problem.code),
+        "QUERY_INPUT_TOO_LARGE" | "QUERY_RESULT_TOO_LARGE" => error(413, problem.code),
+        "QUERY_DEADLINE_EXCEEDED" => error(504, problem.code),
+        "RUNTIME_MATERIALIZATION_CHANGED" => error(412, problem.code),
+        "RUNTIME_MATERIALIZATION_ERROR" => error(500, problem.code),
+        "BAD_REQUEST" | "UNSUPPORTED_QUERY" | "QUERY_EXECUTION_ERROR" => explained(400, "QUERY_EXECUTION_ERROR", problem.message),
+        _ => problem.clone(),
+    }
+}
+
+priv fn runtime_failure(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    if problem.code == "RESOURCE_NOT_FOUND" { problem.clone() } else { query_failure(problem) }
+}
+
+priv fn failed_item(status: u16, code: str, message: str) -> std.json.Value {
+    let out = Record.new()
+    out.put("status", std.json.Value.from_u64(status.to_u64()))
+    out.put("error", string(code))
+    if !message.is_empty() { out.put("detail", string(message)) }
+    out.finish()
+}
+
+priv fn batch_failure(cause: dv.service_core.ServiceError) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let problem = query_failure(cause)
+    match problem.code {
+        "QUERY_EXECUTION_ERROR" => failed_item(problem.status, problem.code, problem.message),
+        "RUNTIME_NOT_MATERIALIZED" | "OPAQUE_DAX_EXECUTION_UNAVAILABLE" | "SEMANTIC_RLS_UNAVAILABLE" | "DATA_ROLE_REQUIRED" | "QUERY_INPUT_TOO_LARGE"
+        | "QUERY_RESULT_TOO_LARGE" | "QUERY_DEADLINE_EXCEEDED" | "RUNTIME_MATERIALIZATION_ERROR" => {
+            failed_item(problem.status, problem.code, "")
+        }
+        _ => fail problem,
+    }
+}
+
+pub fn Context.can_deliver(context: Context) needs { Backend } fails { dv.service_core.ServiceError } {
+    let allowed = RuntimeStore.can_read_version(context.p.tenant_id, context.p.id, context.version()) catch {
+        problem => fail hide_missing(problem),
+    }
+    if !allowed { fail denied() }
+    context.unexpired()?
+}
+
+priv fn plan_query(raw: std.json.Value) -> std.json.Value needs { QueryPlanner } fails { dv.service_core.ServiceError } {
+    check_query(raw)?
+    if !QueryPlanner.wired() { return raw.clone() }
+    QueryPlanner.plan(raw) catch {
+        problem => fail match problem.code {
+            "POLICY_VIOLATION" => explained(400, "POLICY_VIOLATION", problem.message),
+            "BAD_REQUEST" | "UNSUPPORTED_QUERY" | "INVALID_QUERY" => explained(400, "INVALID_QUERY", problem.message),
+            _ => problem,
+        },
+    }
+}
+
+pub fn Context.token(context: Context) -> Option<str> { context.param("materialization_token") }
+
+pub fn Context.check_selection(context: Context) fails { dv.service_core.ServiceError } {
+    let page = context.param("page")
+    let runtime = context.endpoint == Endpoint.Runtime
+    if runtime {
+        let repeated = context.param_values("page").len() > 1 || context.param_values("first_page").len() > 1
+        let blank = page is .Some(name) && name.is_empty()
+        let first = context.param("first_page")
+        let results_only = context.param_values("results_only")
+        if results_only.len() > 1 || !results_only.is_empty() && (results_only[0] != "true" || page.is_none() || context.token().is_none()) {
+            fail invalid("INVALID_RUNTIME_PAGE_SELECTION")
+        }
+        if repeated || blank || first is .Some(text) && (text != "true" || page.is_some()) {
+            fail invalid("INVALID_RUNTIME_PAGE_SELECTION")
+        }
+    }
+    if context.token() is .Some(token) {
+        if !checksum(token) || context.param_values("materialization_token").len() != 1 || runtime && page.is_none() {
+            fail invalid("INVALID_RUNTIME_MATERIALIZATION_TOKEN")
+        }
+    }
+}
+
+pub fn Context.queries(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Read])?
+    match context.endpoint {
+        .Batch => context.query_keys(["materialization_token"], "INVALID_QUERY_BATCH")?,
+        .Advanced => context.query_keys(["materialization_token"], "INVALID_ANALYSIS_REQUEST")?,
+        _ => context.can_deliver()?,
+    }
+    context.check_selection()?
+    let response = match context.endpoint {
+        .Runtime => context.runtime()?,
+        .Image => context.image()?,
+        .Batch => context.batch()?,
+        .Advanced => context.advanced()?,
+        _ => context.single_query()?,
+    }
+    context.can_deliver()?
+    response
+}
+
+pub fn Context.single_query(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let query = plan_query(context.json("INVALID_QUERY")?)?
+    context.can_deliver()?
+    let result = RuntimeStore.execute_query(context.p.tenant_id, context.version(), query, context.p, context.token()) catch {
+        problem => fail query_failure(problem),
+    }
+    ok(result)?
+}
+
+pub fn Context.advanced(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let input = context.json("INVALID_ANALYSIS_REQUEST")?
+    context.consume(1)?
+    context.can_deliver()?
+    if !AdvancedAnalytics.wired() { fail unavailable("ANALYSIS_ENGINE_UNAVAILABLE") }
+    let result = AdvancedAnalytics.execute(
+        input,
+        { queries => try context.run_analysis(queries) },
+        { => try RuntimeStore.get_query_semantic_model(context.p.tenant_id, context.version(), context.p) },
+    ) catch { problem => fail query_failure(problem) }
+    ok(result)?
+}
+
+pub fn Context.image(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let digest = context.id("digest")
+    if !checksum(digest) { fail error(404, "RESOURCE_NOT_FOUND") }
+    let found = RuntimeStore.get_version_image(context.p.tenant_id, context.version(), context.p, digest)?
+    let response = respond(200, found.bytes.clone(), found.media_type)
+    set_header(mut response.headers, "x-content-type-options", "nosniff")
+    set_header(mut response.headers, "content-security-policy", IMAGE_POLICY)
+    response.immutable = true
+    response
+}
+
+priv fn runtime_data(payload: std.json.Value, results_only: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out = Record.new()
+    if !results_only {
+        let plan = member(payload, "plan")
+        let metadata = member(plan, "metadata")
+        if metadata.is_object() {
+            let kept = without_members(metadata, ["calculated_fields", "capabilities", "diagnostics", "semantic_ir", "source_counts"])
+            plan = with_member(plan, "metadata", kept)
+        }
+        out.put("plan", plan)
+    }
+    out.put("results", member(payload, "results"))
+    if has(payload, "page_id") {
+        if !has(payload, "materialization_token") { fail error(500, "RUNTIME_MATERIALIZATION_ERROR") }
+        out.put("page_id", member(payload, "page_id"))
+        out.put("materialization_token", member(payload, "materialization_token"))
+    }
+    out.finish()
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = [0; 32]
+    std.crypto.sha256_into(bytes, mut digest)
+    std.enc.hex_str(digest)
+}
+
+priv fn matches_etag(headers: Vec<Header>, etag: str) -> bool {
+    for value in header_values(headers, "if-none-match") {
+        let .Some(text) = value else { continue }
+        for part in text.split(",") {
+            let candidate = std.text.trim(part)
+            let strong = if candidate.starts_with("W/") { candidate[2..candidate.len()].clone() } else { candidate.clone() }
+            if candidate == "*" || strong == etag { return true }
+        }
+    }
+    false
+}
+
+pub fn Context.runtime(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    let payload = RuntimeStore.get_runtime_payload(
+        context.p.tenant_id, context.version(), context.p, context.param("page"), context.param("first_page").is_some(), context.token(),
+    ) catch { problem => fail runtime_failure(problem) }
+    if member(payload, "plan").is_null() || member(payload, "results").is_null() { fail error(409, "RUNTIME_NOT_MATERIALIZED") }
+    let bytes = render_json(runtime_data(payload, context.param("results_only").is_some())?, .None)?
+    let etag = "\"${sha256_hex(bytes.view_of())}\""
+    let response = if matches_etag(context.headers, etag) {
+        Response { status: 304, headers: [], body: std.bytes.Bytes.new(), route: "", immutable: false }
+    } else {
+        json_bytes(200, move bytes)
+    }
+    set_header(mut response.headers, "etag", etag)
+    response
+}
+
+priv struct Batch {
+    items: Vec<std.bytes.Bytes>
+    groups: Vec<Vec<u64>>
+    delivered: u64
+    remaining: u64
+    problem: Option<dv.service_core.ServiceError>
+}
+
+priv fn mismatch() -> dv.service_core.ServiceError { error(500, "RUNTIME_MATERIALIZATION_ERROR") }
+
+priv fn Batch.place(mut batch: Batch, outcome: Result<std.json.Value, dv.service_core.ServiceError>) fails { dv.service_core.ServiceError } {
+    if batch.delivered >= batch.groups.len() { fail mismatch() }
+    let row = match outcome {
+        .Ok(dataset) => {
+            if !dataset.is_object() { fail mismatch() }
+            let out = Record.new()
+            out.put("status", std.json.Value.from_u64(200))
+            out.put("dataset", dataset.clone())
+            out.finish()
+        }
+        .Err(problem) => batch_failure(problem)?,
+    }
+    let group = batch.groups[batch.delivered].clone()
+    let bytes = render_json(row, .Some(batch.remaining / group.len()))?
+    batch.remaining -= bytes.len() * group.len()
+    for i in group { batch.items[i] = bytes.clone() }
+    batch.delivered += 1
+}
+
+priv fn Batch.accept(mut batch: Batch, outcome: Result<std.json.Value, dv.service_core.ServiceError>) -> bool {
+    if batch.problem.is_some() { return false }
+    if (try batch.place(outcome)) is .Err(problem) {
+        batch.problem = .Some(problem)
+        return false
+    }
+    true
+}
+
+priv fn Batch.render(batch: Batch) -> std.bytes.Bytes {
+    let out = bytes_of("{\"results\":[")
+    for i in 0..batch.items.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_bytes(batch.items[i].view_of())
+    }
+    out.push_str("]}")
+    out
+}
+
+pub fn Context.batch(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let input = context.json("INVALID_QUERY_BATCH")?
+    if !fields(input, ["queries"]) || !member(input, "queries").is_array() { fail invalid("INVALID_QUERY_BATCH") }
+    let queries = list_items(member(input, "queries"))
+    if queries.is_empty() || queries.len() > QUERY_BATCH_LIMIT { fail invalid("INVALID_QUERY_BATCH") }
+    context.consume(queries.len())?
+    context.can_deliver()?
+    let batch = Batch { items: [], groups: [], delivered: 0, remaining: 0, problem: .None }
+    let planned: Vec<std.json.Value> = []
+    let indexes = std.BTreeMap.new<str, u64>()
+    let used: u64 = "{\"results\":[]}".len() + queries.len() - 1
+    for i in 0..queries.len() {
+        batch.items.push(std.bytes.Bytes.new())
+        let key = std.text.from_utf8_lossy(render_with(queries[i], std.u64.MAX, true)?.view_of())
+        if indexes.get_cloned(key) is .Some(at) {
+            batch.groups[at].push(i)
+            continue
+        }
+        let shaped = try plan_query(queries[i])
+        match move shaped {
+            .Ok(found) => {
+                indexes.insert(key, batch.groups.len())
+                batch.groups.push([i])
+                planned.push(found)
+            }
+            .Err(problem) => {
+                if problem.code != "INVALID_QUERY" && problem.code != "POLICY_VIOLATION" { fail problem }
+                let bytes = render_json(failed_item(400, problem.code, problem.message), .None)?
+                used += bytes.len()
+                batch.items[i] = bytes
+            }
+        }
+    }
+    context.can_deliver()?
+    batch.remaining = if used < QUERY_BATCH_MAX_BYTES { QUERY_BATCH_MAX_BYTES - used } else { 0 }
+    if !planned.is_empty() {
+        let outcome = try RuntimeStore.execute_query_batch(
+            context.p.tenant_id, context.version(), planned, context.p, context.token(), { row => batch.accept(row) },
+        )
+        if batch.problem.clone() is .Some(problem) { fail problem }
+        if outcome is .Err(problem) { fail query_failure(problem) }
+        if batch.delivered != batch.groups.len() { fail mismatch() }
+    }
+    json_bytes(200, batch.render())
+}
+
+pub fn Context.run_analysis(context: Context, queries: Vec<std.json.Value>) -> Vec<std.json.Value> needs { Backend } fails { dv.service_core.ServiceError } {
+    if queries.is_empty() || queries.len() > QUERY_BATCH_LIMIT { fail invalid("ANALYSIS_TOO_MANY_QUERIES") }
+    let planned: Vec<std.json.Value> = []
+    for query in queries {
+        planned.push(plan_query(query) catch {
+            problem => fail if problem.status == 400 { explained(400, "INVALID_ANALYSIS_QUERY", problem.message) } else { problem },
+        })
+    }
+    let count = planned.len()
+    context.consume(count)?
+    context.can_deliver()?
+    let rows: Vec<Result<std.json.Value, dv.service_core.ServiceError>> = []
+    let excess = false
+    RuntimeStore.execute_query_batch(context.p.tenant_id, context.version(), planned, context.p, context.token(), { row =>
+        excess = rows.len() >= count
+        if !excess { rows.push(row.clone()) }
+        !excess
+    })?
+    if excess { fail mismatch() }
+    context.can_deliver()?
+    if rows.len() != count { fail mismatch() }
+    let out: Vec<std.json.Value> = []
+    for row in rows {
+        match row {
+            .Ok(value) => out.push(value.clone()),
+            .Err(problem) => fail problem.clone(),
+        }
+    }
+    out
+}

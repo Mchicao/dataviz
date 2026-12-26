@@ -1,0 +1,232 @@
+namespace dv.service_sources
+
+pub const MAX_IMPORT_BYTES: u64 = 67108864
+pub const MAX_IMPORT_ROWS: u64 = 1000000
+pub const MAX_IMPORT_SECONDS: u64 = 60
+pub const MAX_IMPORT_COLUMNS: u64 = 128
+pub const MAX_CELL_BYTES: u64 = 1048576
+pub const DEFAULT_BATCH_ROWS: u64 = 8192
+
+priv const MAX_ARROW_BYTES: u64 = 201326592
+priv const MAX_OUTPUT_BYTES: u64 = 268435456
+
+@derive(Copy)
+pub struct TabularLimits {
+    pub max_bytes: u64
+    pub max_rows: u64
+    pub max_columns: u64
+    pub max_cell_bytes: u64
+    pub deadline_ms: u64
+    pub batch_rows: u64
+}
+
+pub fn TabularLimits.standard() -> TabularLimits {
+    TabularLimits {
+        max_bytes: MAX_IMPORT_BYTES,
+        max_rows: MAX_IMPORT_ROWS,
+        max_columns: MAX_IMPORT_COLUMNS,
+        max_cell_bytes: MAX_CELL_BYTES,
+        deadline_ms: MAX_IMPORT_SECONDS * 1000,
+        batch_rows: DEFAULT_BATCH_ROWS,
+    }
+}
+
+priv fn check_bound(value: u64, least: u64, most: u64, name: str) fails { dv.service_core.ServiceError } {
+    if value < least || value > most { fail refused("Tabular ingest $name is out of bounds.") }
+}
+
+pub fn TabularLimits.validate(limits: TabularLimits) fails { dv.service_core.ServiceError } {
+    check_bound(limits.max_bytes, 1, MAX_IMPORT_BYTES, "max_bytes")?
+    check_bound(limits.max_rows, 0, MAX_IMPORT_ROWS, "max_rows")?
+    check_bound(limits.max_columns, 1, MAX_IMPORT_COLUMNS, "max_columns")?
+    check_bound(limits.max_cell_bytes, 1, MAX_CELL_BYTES, "max_cell_bytes")?
+    check_bound(limits.deadline_ms, 1, MAX_IMPORT_SECONDS * 1000, "deadline_ms")?
+    check_bound(limits.batch_rows, 1, MAX_IMPORT_ROWS, "batch_rows")?
+}
+
+priv fn ingest_limits(limits: TabularLimits, max_rows: u64) -> dv.tabular_ingest.Limits {
+    dv.tabular_ingest.Limits {
+        max_bytes: limits.max_bytes,
+        max_rows,
+        max_columns: limits.max_columns,
+        max_cell_bytes: limits.max_cell_bytes,
+        max_output_bytes: MAX_OUTPUT_BYTES,
+        deadline_ms: limits.deadline_ms,
+    }
+}
+
+priv fn ingest_failure(error: dv.tabular_ingest.IngestError) -> dv.service_core.ServiceError {
+    if error.status == "budget" { budget_error(error.message) } else { refused(error.message) }
+}
+
+priv fn incompatible() -> dv.service_core.ServiceError {
+    refused("CSV is malformed or contains values incompatible with the source schema.")
+}
+
+priv fn field_from_ingest(field: dv.tabular_ingest.Field) -> PhysicalField {
+    match field.kind {
+        "decimal" => PhysicalField.decimal(field.name, field.nullable, field.precision.to_u8(), field.scale.to_u8()),
+        "int64" => PhysicalField.new(field.name, .Int64, field.nullable),
+        "boolean" => PhysicalField.new(field.name, .Boolean, field.nullable),
+        "date" => PhysicalField.new(field.name, .Date, field.nullable),
+        _ => PhysicalField.new(field.name, .String, field.nullable),
+    }
+}
+
+priv fn field_to_ingest(field: PhysicalField) -> dv.tabular_ingest.Field fails { dv.service_core.ServiceError } {
+    if field.physical_type == .Float64 || field.physical_type == .Timestamp {
+        fail refused("Unsupported CSV column type for native ingest.")
+    }
+    dv.tabular_ingest.Field {
+        name: field.name.clone(),
+        kind: field.physical_type.text(),
+        nullable: field.nullable,
+        precision: (field.precision ?? 0).to_u64(),
+        scale: (field.scale ?? 0).to_u64(),
+    }
+}
+
+pub struct CsvPreview {
+    pub schema: Vec<PhysicalField>
+    pub row_count: u64
+}
+
+pub fn CsvPreview.to_json_value(preview: CsvPreview) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for field in preview.schema { items.push(field.to_compact_json()) }
+    let out = std.json.object()
+    out.push("schema", .List { items })
+    out.push("row_count", std.json.Value.from_u64(preview.row_count))
+    out.finish()
+}
+
+pub fn validate_schema(raw: std.json.Value) -> Vec<PhysicalField> fails { dv.service_core.ServiceError } {
+    validate_schema_with_limits(raw, TabularLimits.standard())?
+}
+
+pub fn validate_schema_with_limits(raw: std.json.Value, limits: TabularLimits) -> Vec<PhysicalField> fails { dv.service_core.ServiceError } {
+    limits.validate()?
+    let found = dv.tabular_ingest.parse_schema(raw, limits.max_columns) catch { error => fail ingest_failure(error) }
+    let fields: Vec<PhysicalField> = [field_from_ingest(field) for field in found]
+    validate_schema_fields(fields)?
+    fields
+}
+
+pub fn preview_csv(body: [u8]) -> CsvPreview fails { dv.service_core.ServiceError } {
+    preview_csv_with_limits(body, TabularLimits.standard())?
+}
+
+pub fn preview_csv_with_limits(body: [u8], limits: TabularLimits) -> CsvPreview fails { dv.service_core.ServiceError } {
+    limits.validate()?
+    let found = dv.tabular_ingest.preview_csv(body, ingest_limits(limits, limits.max_rows)) catch { error => fail ingest_failure(error) }
+    CsvPreview { schema: [field_from_ingest(field) for field in found.fields], row_count: found.rows }
+}
+
+pub fn read_csv_batches(body: [u8], name: str, schema: Vec<PhysicalField>, max_rows: u64) -> TypedTable fails { dv.service_core.ServiceError } {
+    read_csv_batches_with_limits(body, name, schema, max_rows, TabularLimits.standard())?
+}
+
+priv fn check_import(body: [u8], schema: Vec<PhysicalField>, max_rows: u64, limits: TabularLimits) fails { dv.service_core.ServiceError } {
+    limits.validate()?
+    if body.len() == 0 { fail refused("CSV is empty.") }
+    if body.len() > limits.max_bytes { fail budget_error("CSV exceeds the import byte budget.") }
+    if max_rows > MAX_IMPORT_ROWS { fail budget_error("CSV exceeds the import row budget.") }
+    if schema.is_empty() || schema.len() > MAX_IMPORT_COLUMNS { fail refused("Between 1 and 128 columns are required.") }
+    if schema.len() > limits.max_columns { fail budget_error("CSV exceeds the import column budget.") }
+}
+
+pub fn read_csv_batches_with_limits(
+    body: [u8], name: str, schema: Vec<PhysicalField>, max_rows: u64, limits: TabularLimits,
+) -> TypedTable fails { dv.service_core.ServiceError } {
+    check_import(body, schema, max_rows, limits)?
+    let fields: Vec<dv.tabular_ingest.Field> = []
+    for field in schema {
+        field.validate()?
+        fields.push(field_to_ingest(field)?)
+    }
+    let started = std.perf.now_ns()
+    let cells = open_cells(body, fields, ingest_limits(limits, std.num.min(limits.max_rows, max_rows)))?
+    let batches: Vec<Batch> = []
+    let used: u64 = 0
+    let row_count: u64 = 0
+    while next_cells(mut cells, limits.batch_rows)? is .Some(columns) {
+        let data: Vec<ColumnData> = []
+        for i in 0..schema.len() { data.push(typed_column(schema[i], columns[i])?) }
+        admit_batch(mut used, data)?
+        let batch = Batch.new(data)?
+        row_count += batch.rows
+        batches.push(batch)
+    }
+    if std.perf.now_ns().saturating_sub(started) / 1000000 > limits.deadline_ms { fail budget_error("CSV exceeds the import time budget.") }
+    if row_count != cells.count { fail refused("CSV source and target row counts differ.") }
+    TypedTable { name: name.clone(), schema: schema.clone(), batches, row_count }
+}
+
+priv fn admit_batch(mut used: u64, columns: Vec<ColumnData>) fails { dv.service_core.ServiceError } {
+    for column in columns { used += column_memory(column) }
+    if used > MAX_ARROW_BYTES { fail budget_error("CSV exceeds the 192 MiB decoded data limit.") }
+}
+
+priv fn typed_column(field: PhysicalField, cells: Vec<Option<str>>) -> ColumnData fails { dv.service_core.ServiceError } {
+    match field.physical_type {
+        .String => .String { values: cells.clone() },
+        .Int64 => .Int64 { values: converted(cells, |text| try std.num.parse_i64(text))? },
+        .Boolean => .Boolean { values: converted(cells, |text| .Some(text == "true"))? },
+        .Date => .Date { values: converted(cells, |text| iso_date_days(text))? },
+        .Decimal => {
+            let .Some(precision) = field.precision else { fail incompatible() }
+            let .Some(scale) = field.scale else { fail incompatible() }
+            .Decimal { values: converted(cells, |text| decimal_units(text, precision, scale))? }
+        }
+        .Float64 | .Timestamp => fail incompatible(),
+    }
+}
+
+priv fn converted<T>(cells: Vec<Option<str>>, read: |str| -> Option<T>) -> Vec<Option<T>> fails { dv.service_core.ServiceError } {
+    let out: Vec<Option<T>> = []
+    for cell in cells {
+        let .Some(text) = cell else {
+            out.push(.None)
+            continue
+        }
+        let .Some(value) = read(text) else { fail incompatible() }
+        out.push(.Some(value))
+    }
+    out
+}
+
+priv fn iso_date_days(text: str) -> Option<i32> {
+    let day = plain_date(text, false)?
+    if day < FIRST_DAY || day > LAST_DAY { return .None }
+    .Some(day.to_i32())
+}
+
+pub fn parse_iso_date_days(text: str) -> i32 fails { dv.service_core.ServiceError } {
+    let .Some(day) = iso_date_days(text) else { fail incompatible() }
+    day
+}
+
+priv fn decimal_units(text: str, precision: u8, scale: u8) -> Option<dv.wide.Wide> {
+    if precision < 1 || precision > 38 || scale > precision { return .None }
+    let trimmed = dv.dax_parser.chars.trimmed(text)
+    let negative = trimmed.starts_with("-")
+    let body = if negative || trimmed.starts_with("+") { trimmed[1..].clone() } else { trimmed }
+    let point = body.find(".") ?? body.len()
+    let whole = body[..point].clone()
+    let fraction = if point < body.len() { body[point + 1..].clone() } else { "" }
+    if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) { return .None }
+    let kept = fraction.len()
+    while kept > 0 && fraction.byte(kept - 1) == '0' { kept -= 1 }
+    if kept > scale.to_u64() { return .None }
+    let digits = "$whole${fraction[..kept]}${"0".repeat(scale.to_u64() - kept)}"
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if digits.len() - first > precision.to_u64() { return .None }
+    if first == digits.len() { return .Some(dv.wide.Wide.from_i64(0)) }
+    .Some(wide_from_digits(digits[first..], negative))
+}
+
+pub fn parse_decimal_to_i128(text: str, precision: u8, scale: u8) -> dv.wide.Wide fails { dv.service_core.ServiceError } {
+    let .Some(value) = decimal_units(text, precision, scale) else { fail incompatible() }
+    value
+}

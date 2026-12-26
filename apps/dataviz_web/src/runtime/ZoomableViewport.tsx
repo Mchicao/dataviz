@@ -3,13 +3,15 @@ import type { ReactNode } from 'react';
 import './zoom.css';
 
 const clampZoom = (value: number) => Math.min(200, Math.max(30, value));
+const TALL_PAGE_RATIO = 0.6;
 const COPY = {
   en: { canvas: 'Dashboard canvas', zoom: 'Dashboard zoom', fit: 'Fit to available space', less: 'Zoom out', more: 'Zoom in', range: 'Canvas zoom' },
-  es: { canvas: 'Canvas del dashboard', zoom: 'Zoom del dashboard', fit: 'Ajustar al espacio disponible', less: 'Reducir zoom', more: 'Aumentar zoom', range: 'Zoom del canvas' },
+  es: { canvas: 'Lienzo del dashboard', zoom: 'Zoom del dashboard', fit: 'Ajustar al espacio disponible', less: 'Reducir zoom', more: 'Aumentar zoom', range: 'Zoom del lienzo' },
 };
 
-export function ZoomableViewport({ children, width, height, locale = 'es' }: {
+export function ZoomableViewport({ children, width, height, locale = 'es', footer }: {
   children: ReactNode;
+  footer?: ReactNode;
   width: number;
   height: number;
   locale?: 'en' | 'es';
@@ -40,8 +42,9 @@ export function ZoomableViewport({ children, width, height, locale = 'es' }: {
     setStackWidth(narrow ? clientWidth - 32 : 0);
     setContentHeight(measuredHeight);
     if (fit.current) {
-      setZoom(narrow ? 100 : clampZoom(Math.floor(Math.min((clientWidth - 32) / width,
-        (clientHeight - 32) / Math.max(height, measuredHeight)) * 100)));
+      const widthScale = (clientWidth - 32) / width;
+      const pageScale = Math.min(widthScale, (clientHeight - 32) / Math.max(height, measuredHeight));
+      setZoom(narrow ? 100 : clampZoom(Math.floor((pageScale < widthScale * TALL_PAGE_RATIO ? widthScale : pageScale) * 100)));
     }
   }, [width, height]);
 
@@ -87,19 +90,19 @@ export function ZoomableViewport({ children, width, height, locale = 'es' }: {
   const scale = zoom / 100;
   const naturalHeight = stackWidth ? contentHeight : Math.max(height, contentHeight);
   return <div className="dv-viewer-zoom" data-stacked={stackWidth > 0}>
-    <div aria-label={copy.canvas} className="dv-viewer-zoom-viewport" ref={viewport}>
+    <div aria-label={copy.canvas} className="dv-viewer-zoom-viewport" ref={viewport} role="region" tabIndex={0}>
       <div className="dv-viewer-zoom-size" style={{ width: (stackWidth || width) * scale, height: (naturalHeight || height) * scale }}>
         <div ref={content} className="dv-viewer-zoom-content" style={{ width: stackWidth || width, minHeight: stackWidth ? undefined : height, transform: `scale(${scale})` }}>
           {children}
         </div>
       </div>
     </div>
-    <div aria-label={copy.zoom} className="dv-viewer-zoom-controls" role="group">
+    <div className="dv-viewer-zoom-bar">{footer}<div aria-label={copy.zoom} className="dv-viewer-zoom-controls" role="group">
       <button aria-label={copy.fit} onClick={fitToSpace} title={copy.fit} type="button">⤢</button>
       <button aria-label={copy.less} disabled={zoom === 30} onClick={() => adjustZoom(-10)} type="button">−</button>
-      <input aria-label={copy.range} min="30" max="200" onChange={(event) => changeZoom(Number(event.target.value))} type="range" value={zoom} />
+      <input aria-label={copy.range} aria-valuetext={`${zoom}%`} min="30" max="200" onChange={(event) => changeZoom(Number(event.target.value))} type="range" value={zoom} />
       <button aria-label={copy.more} disabled={zoom === 200} onClick={() => adjustZoom(10)} type="button">+</button>
       <output aria-live="polite">{zoom}%</output>
-    </div>
+    </div></div>
   </div>;
 }

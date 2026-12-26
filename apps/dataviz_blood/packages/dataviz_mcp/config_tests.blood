@@ -1,0 +1,66 @@
+namespace dv.dataviz_mcp
+
+priv const LOCAL_URL: (str, str) = ("DATAVIZ_MCP_SERVICE_URL", "http://127.0.0.1:8080")
+priv const LOCAL_HOST: (str, str) = ("DATAVIZ_MCP_ALLOWED_HOSTS", "127.0.0.1")
+
+priv fn web_problem(pairs: Vec<(str, str)>) -> str fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match (try http_config_from_env()) {
+            .Ok(_) => "",
+            .Err(problem) => problem.message.clone(),
+        }
+    }
+}
+
+test "web mode fails closed on forbidden or invalid settings" {
+    let url = LOCAL_URL
+    let host = LOCAL_HOST
+    assert web_problem([url.clone(), host.clone()])? == ""
+    let forbidden = web_problem([url.clone(), host.clone(), ("DATAVIZ_MCP_OIDC_TOKEN", "forbidden-static-token")])?
+    assert forbidden == "Static OIDC token environment variables are forbidden in --http mode"
+    assert web_problem([url.clone()])? == "DATAVIZ_MCP_ALLOWED_HOSTS is required in --http mode"
+    assert !web_problem([url.clone(), host.clone(), ("DATAVIZ_MCP_HTTP_BIND", "0.0.0.0:8787")])?.is_empty()
+    assert web_problem([url.clone(), host.clone(), ("DATAVIZ_MCP_HTTP_BIND", "0.0.0.0:8787"), ("DATAVIZ_MCP_HTTP_ALLOW_NON_LOOPBACK", "true")])? == ""
+    assert web_problem([url.clone(), host.clone(), ("DATAVIZ_MCP_HTTP_ALLOW_NON_LOOPBACK", "yes")])? == "DATAVIZ_MCP_HTTP_ALLOW_NON_LOOPBACK must be true or false"
+    assert web_problem([url.clone(), host.clone(), ("DATAVIZ_MCP_TIMEOUT_MS", "soon")])? == "DATAVIZ_MCP_TIMEOUT_MS must be an integer"
+    assert web_problem([url.clone(), ("DATAVIZ_MCP_ALLOWED_HOSTS", "a.test,,b.test")])? == "DATAVIZ_MCP_ALLOWED_HOSTS must not contain empty entries"
+}
+
+priv fn service_outcome(pairs: Vec<(str, str)>) -> (str, str) needs { std.sys.Fs } fails { std.Malformed } {
+    let map = std.sys.EnvMap.from(pairs)?
+    provide { std.sys.Env.Fixed(move map) } {
+        match (try service_config_from_env()) {
+            .Ok(config) => (config.oidc_token.clone(), "$config"),
+            .Err(problem) => ("", problem.message.clone()),
+        }
+    }
+}
+
+test "service mode fails closed when it is not configured" {
+    let url = LOCAL_URL
+    provide { std.sys.MemFs } {
+        assert service_outcome([])?.1 == "DATAVIZ_MCP_SERVICE_URL is required"
+        assert service_outcome([url.clone()])?.1 == "Set one of DATAVIZ_MCP_OIDC_TOKEN or DATAVIZ_MCP_OIDC_TOKEN_FILE"
+        let both = service_outcome([url.clone(), ("DATAVIZ_MCP_OIDC_TOKEN", "secret-a"), ("DATAVIZ_MCP_OIDC_TOKEN_FILE", "/t")])?
+        assert both.1 == "Set exactly one of DATAVIZ_MCP_OIDC_TOKEN or DATAVIZ_MCP_OIDC_TOKEN_FILE"
+        let absent = service_outcome([url.clone(), ("DATAVIZ_MCP_OIDC_TOKEN_FILE", "/absent")])?
+        assert absent.1 == "DATAVIZ_MCP_OIDC_TOKEN_FILE could not be accessed"
+        let good = service_outcome([url.clone(), ("DATAVIZ_MCP_OIDC_TOKEN", "secret-a")])?
+        assert good.0 == "secret-a" && !good.1.contains("secret-a") && good.1.contains("[REDACTED]")
+    }
+}
+
+test "a token file may be a mounted link but never a folder" {
+    let url = LOCAL_URL
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("token")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        std.sys.Fs.write("$root/token", std.bytes.of_str("secret-a\n"))?
+        std.sys.Fs.symlink("$root/token", "$root/link")?
+        assert service_outcome([url.clone(), ("DATAVIZ_MCP_OIDC_TOKEN_FILE", "$root/link")])?.0 == "secret-a"
+        let folder = service_outcome([url.clone(), ("DATAVIZ_MCP_OIDC_TOKEN_FILE", root.clone())])?
+        assert folder.1 == "DATAVIZ_MCP_OIDC_TOKEN_FILE must point to a bounded regular file"
+    }
+}

@@ -10,9 +10,6 @@ test('renders unified top header with DataVIZ brand link, language toggle, and n
   expect(brand).not.toBeNull();
   expect(brand?.textContent).toBe('DataVIZ');
 
-  const dvSquare = [...document.querySelectorAll('.dv-studio-brand span')].find(el => el.textContent === 'DV');
-  expect(dvSquare).toBeUndefined();
-
   const navLinks = document.querySelector('.dv-nav-links');
   expect(navLinks).not.toBeNull();
   expect(navLinks?.textContent).toContain('Create dashboards');

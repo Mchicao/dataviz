@@ -1,0 +1,113 @@
+namespace dv.service_catalog
+
+priv const SAMPLE_STATE: str = "{\"schema_version\":\"1.0.0\",\"target_page_id\":\"Overview\",\"active_filters\":{\"region\":{\"filter_id\":\"region\",\"target_field\":\"Region\",\"operator\":\"equals\",\"values\":[\"West\"]}},\"active_selections\":{},\"active_drills\":{},\"slicer_values\":{\"region\":\"West\"},\"navigator_selections\":{},\"navigator_mark_selections\":{}}"
+priv const TOP_N: str = "{\"top_n\":10}"
+priv const TREE: str = "{\"tree_1\":{\"path\":[{\"alias\":\"Region\",\"value\":\"West\"}],\"tree\":[{\"key\":\"n1\",\"alias\":\"Region\",\"value\":\"West\"},{\"key\":\"n2\",\"alias\":\"State\",\"value\":\"California\",\"parent\":\"n1\"}],\"mode\":\"high\",\"question\":\"Top sales by state\",\"context\":{\"measure\":{\"name\":\"Sales\",\"entity\":\"Orders\"},\"group_by\":[{\"name\":\"State\",\"entity\":\"Orders\",\"grain\":null}],\"filters\":[{\"name\":\"Region\",\"entity\":\"Orders\",\"values\":[\"West\"]}],\"top\":{\"count\":10,\"direction\":\"desc\"}}}}"
+priv const MAP: str = "{\"sales_map\":{\"mode\":\"polygons\",\"zoom\":2.5,\"centerLon\":-98.5,\"centerLat\":39.5,\"clustering\":false}}"
+
+priv fn state_of(parameters: str, analysis: str, maps: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    with_member(with_member(with_member(parsed(SAMPLE_STATE)?, "parameter_states", parameters)?, "analysis", analysis)?, "map_views", maps)?
+}
+
+priv fn sample_state() -> std.json.Value fails { dv.service_core.ServiceError } { state_of(TOP_N, TREE, MAP)? }
+
+priv fn draft_request(name: str, visibility: BookmarkVisibility, shared_with: [str]) -> BookmarkCreateRequest fails { dv.service_core.ServiceError } {
+    let recipients: Vec<str> = []
+    for recipient in shared_with { recipients.push(recipient.clone()) }
+    BookmarkCreateRequest { name: name.clone(), state: sample_state()?, description: .None, visibility, shared_with: recipients }
+}
+
+priv fn seed_bookmarks() needs { BookmarkFixture, std.sys.Clock.TestControl } {
+    set_fixed_now()
+    BookmarkFixture.register_version("tenant-alpha", "proj-1", "ver-1")
+    BookmarkFixture.register_version("tenant-alpha", "proj-1", "ver-2")
+    BookmarkFixture.register_version("tenant-beta", "proj-b", "ver-b1")
+    for user in ["alice", "bob", "carol"] {
+        BookmarkFixture.grant_version_read("tenant-alpha", user, "ver-1")
+        BookmarkFixture.grant_version_read("tenant-alpha", user, "ver-2")
+    }
+    BookmarkFixture.grant_version_read("tenant-beta", "dave", "ver-b1")
+}
+
+test "the owner lock key matches the Python vector" { assert bookmark_owner_lock_key("tenant-a", "ver-1", "alice") == -4609950089428851536 }
+
+test "sharing, redaction, revocation and isolation" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryBookmarks } {
+        seed_bookmarks()
+        let service = BookmarkService.new()
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let bob = person("bob", "tenant-alpha", [.Read])
+        let carol = person("carol", "tenant-alpha", [.Read])
+        let dave = person("dave", "tenant-beta", [.Read])
+        let request = draft_request("Q4 Review", .Shared, ["bob", "alice"])?
+        request.description = .Some("Initial")
+        let created = service.create_bookmark(alice, "ver-1", request)?
+        let id = created.id.clone()
+        assert id.starts_with("bm_") && created.is_owner
+        assert created.shared_with.len() == 1 && created.shared_with[0] == "bob"
+        let seen = service.get_bookmark(bob, "ver-1", id)?
+        assert !seen.is_owner && seen.shared_with.is_empty()
+        assert refusal(try service.get_bookmark(carol, "ver-1", id)) == "403 ACCESS_DENIED"
+        assert refusal(try service.get_bookmark(dave, "ver-1", id)) == "403 ACCESS_DENIED"
+        assert refusal(try service.get_bookmark(alice, "ver-2", id)) == "403 ACCESS_DENIED"
+        assert refusal(try service.delete_bookmark(bob, "ver-1", id)) == "403 ACCESS_DENIED"
+        let rename = BookmarkUpdateRequest { name: .Value { value: "Mine" } }
+        assert refusal(try service.update_bookmark(bob, "ver-1", id, rename)) == "403 ACCESS_DENIED"
+        assert refusal(try service.update_bookmark(alice, "ver-1", id, BookmarkUpdateRequest {})) == "400 INVALID_BOOKMARK_REQUEST"
+        assert service.share_bookmark(alice, "ver-1", id, .Version, [])?.visibility == BookmarkVisibility.Version
+        assert service.get_bookmark(carol, "ver-1", id)?.name == "Q4 Review"
+        let cleared = BookmarkUpdateRequest { description: .Value { value: .None } }
+        assert service.update_bookmark(alice, "ver-1", id, cleared)?.description.is_none()
+        BookmarkFixture.revoke_version_read("tenant-alpha", "bob", "ver-1")
+        assert refusal(try service.list_bookmarks(bob, "ver-1", true, 100)) == "403 ACCESS_DENIED"
+        BookmarkFixture.suspend_tenant("tenant-alpha")
+        assert refusal(try service.get_bookmark(carol, "ver-1", id)) == "403 ACCESS_DENIED"
+        assert refusal(try service.create_bookmark(dave, "ver-b1", draft_request("Beta unaffected", .Private, [])?)) == "ok"
+    }
+}
+
+test "invalid bookmarks are refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryBookmarks } {
+        seed_bookmarks()
+        let service = BookmarkService.new()
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let cycle = "{\"tree_1\":{\"tree\":[{\"key\":\"a\",\"alias\":\"Region\",\"parent\":\"b\"},{\"key\":\"b\",\"alias\":\"State\",\"parent\":\"a\"}]}}"
+        let doubled = "{\"m\":{\"mode\":\"polygons\",\"zoom\":2.5,\"centerLon\":-98.5,\"center_lon\":-98.5,\"centerLat\":39.5,\"clustering\":false}}"
+        let bad_states: Vec<std.json.Value> = [
+            state_of(TOP_N, cycle, MAP)?, state_of("{\"api_key\":\"leaked\"}", TREE, MAP)?, state_of(TOP_N, TREE, doubled)?,
+        ]
+        for state in bad_states {
+            let request = draft_request("Bad state", .Private, [])?
+            request.state = state.clone()
+            assert refusal(try service.create_bookmark(alice, "ver-1", request)) == "400 INVALID_BOOKMARK_REQUEST"
+        }
+        for request in [
+            draft_request("Bad\u{85}Name", .Private, [])?, draft_request("Empty share", .Shared, [])?, draft_request("Owner private", .Private, ["alice"])?,
+            draft_request("Stranger", .Shared, ["dave"])?, draft_request("", .Private, [])?,
+        ] {
+            assert refusal(try service.create_bookmark(alice, "ver-1", request)) == "400 INVALID_BOOKMARK_REQUEST"
+        }
+        assert refusal(try service.create_bookmark(alice, "ver-1", draft_request("Good", .Private, [])?)) == "ok"
+        let expired = person("alice", "tenant-alpha", [.Read])
+        expired.expires_at = at(-1000000000).at
+        assert refusal(try service.list_bookmarks(expired, "ver-1", true, 100)) == "403 ACCESS_DENIED"
+        assert refusal(try service.list_bookmarks(person("alice", "tenant-alpha", []), "ver-1", true, 100)) == "403 ACCESS_DENIED"
+    }
+}
+
+test "the bookmark quota holds" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, MemoryBookmarks } {
+        seed_bookmarks()
+        let service = BookmarkService.with_limit(5)?
+        let alice = person("alice", "tenant-alpha", [.Read])
+        let created: i64 = 0
+        let limited: i64 = 0
+        for i in 0..16 {
+            let outcome = refusal(try service.create_bookmark(alice, "ver-1", draft_request("Bookmark $i", .Private, [])?))
+            if outcome == "ok" { created += 1 }
+            if outcome == "409 BOOKMARK_LIMIT_EXCEEDED" { limited += 1 }
+        }
+        assert created == 5 && limited == 11
+        assert (try BookmarkService.with_limit(0)).is_err()
+    }
+}

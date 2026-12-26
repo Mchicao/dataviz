@@ -1,0 +1,266 @@
+namespace dv.service_ssrf
+
+@derive(Copy)
+priv struct Wide {
+    high: u64
+    low: u64
+}
+
+priv enum Address {
+    V4 { bits: u32 }
+    V6 { bits: Wide, scope: Option<str> }
+}
+
+@derive(Copy)
+priv struct NetworkV4 {
+    address: u32
+    prefix: u32
+}
+
+@derive(Copy)
+priv struct NetworkV6 {
+    high: u64
+    low: u64
+    prefix: u64
+}
+
+@derive(Copy)
+priv struct Groups {
+    bits: Wide
+    count: u64
+    has_ipv4: bool
+}
+
+priv const BLOCKED_V4: [NetworkV4; 12] = [
+    NetworkV4 { address: 0x00000000, prefix: 8 },
+    NetworkV4 { address: 0x7f000000, prefix: 8 },
+    NetworkV4 { address: 0x0a000000, prefix: 8 },
+    NetworkV4 { address: 0xac100000, prefix: 12 },
+    NetworkV4 { address: 0xc0a80000, prefix: 16 },
+    NetworkV4 { address: 0xa9fe0000, prefix: 16 },
+    NetworkV4 { address: 0x64400000, prefix: 10 },
+    NetworkV4 { address: 0xc0000000, prefix: 24 },
+    NetworkV4 { address: 0xc6120000, prefix: 15 },
+    NetworkV4 { address: 0xe0000000, prefix: 4 },
+    NetworkV4 { address: 0xf0000000, prefix: 4 },
+    NetworkV4 { address: 0xffffffff, prefix: 32 },
+]
+
+priv const BLOCKED_V6: [NetworkV6; 9] = [
+    NetworkV6 { high: 0, low: 0, prefix: 96 },
+    NetworkV6 { high: 0xfc00000000000000, low: 0, prefix: 7 },
+    NetworkV6 { high: 0xfe80000000000000, low: 0, prefix: 10 },
+    NetworkV6 { high: 0, low: 0x0000ffff00000000, prefix: 96 },
+    NetworkV6 { high: 0x0064ff9b00000000, low: 0, prefix: 96 },
+    NetworkV6 { high: 0x0064ff9b00010000, low: 0, prefix: 48 },
+    NetworkV6 { high: 0x2002000000000000, low: 0, prefix: 16 },
+    NetworkV6 { high: 0x2001000000000000, low: 0, prefix: 32 },
+    NetworkV6 { high: 0xff00000000000000, low: 0, prefix: 8 },
+]
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn read_octet(text: str, mut pos: u64) -> Option<u32> {
+    let start = pos
+    let value: u32 = 0
+    while pos < text.len() && text.byte(pos) >= '0' && text.byte(pos) <= '9' {
+        value = value * 10 + (text.byte(pos) - '0').to_u32()
+        pos += 1
+        if pos - start > 3 { return .None }
+    }
+    if pos == start || value > 255 { return .None }
+    if text.byte(start) == '0' && pos - start > 1 { return .None }
+    .Some(value)
+}
+
+priv fn read_ipv4(text: str, mut pos: u64) -> Option<u32> {
+    let at = pos
+    let value: u32 = 0
+    for i in 0..4u64 {
+        if i > 0 {
+            if at >= text.len() || text.byte(at) != '.' { return .None }
+            at += 1
+        }
+        let .Some(octet) = read_octet(text, mut at) else { return .None }
+        value = (value << 8) | octet
+    }
+    pos = at
+    .Some(value)
+}
+
+priv fn read_group(text: str, mut pos: u64) -> Option<u32> {
+    let at = pos
+    let value: u32 = 0
+    while at < text.len() && hex_value(text.byte(at)) is .Some(digit) {
+        if at - pos == 4 { return .None }
+        value = value * 16 + digit
+        at += 1
+    }
+    if at == pos { return .None }
+    pos = at
+    .Some(value)
+}
+
+priv fn shifted(bits: Wide, group: u32) -> Wide {
+    Wide { high: (bits.high << 16) | (bits.low >> 48), low: (bits.low << 16) | group.to_u64() }
+}
+
+priv fn read_groups(text: str, mut pos: u64, limit: u64) -> Groups {
+    let bits = Wide { high: 0, low: 0 }
+    for i in 0..limit {
+        let after = pos
+        if i > 0 {
+            if pos >= text.len() || text.byte(pos) != ':' { return Groups { bits, count: i, has_ipv4: false } }
+            after += 1
+        }
+        if i + 1 < limit {
+            let end = after
+            if read_ipv4(text, mut end) is .Some(ipv4) {
+                pos = end
+                return Groups { bits: shifted(shifted(bits, ipv4 >> 16), ipv4 & 0xffff), count: i + 2, has_ipv4: true }
+            }
+        }
+        let .Some(group) = read_group(text, mut after) else { return Groups { bits, count: i, has_ipv4: false } }
+        bits = shifted(bits, group)
+        pos = after
+    }
+    Groups { bits, count: limit, has_ipv4: false }
+}
+
+priv fn parse_ipv4(text: str) -> Option<u32> {
+    let pos: u64 = 0
+    let value = read_ipv4(text, mut pos)
+    if pos == text.len() { value } else { .None }
+}
+
+priv fn parse_ipv6(text: str) -> Option<Wide> {
+    let pos: u64 = 0
+    let head = read_groups(text, mut pos, 8)
+    if head.count == 8 { return if pos == text.len() { .Some(head.bits) } else { .None } }
+    if head.has_ipv4 { return .None }
+    if pos + 2 > text.len() || text.byte(pos) != ':' || text.byte(pos + 1) != ':' { return .None }
+    pos += 2
+    let tail = read_groups(text, mut pos, 7 - head.count)
+    if pos != text.len() { return .None }
+    let placed = head.bits
+    for i in 0..8 - head.count { placed = shifted(placed, 0) }
+    .Some(Wide { high: placed.high | tail.bits.high, low: placed.low | tail.bits.low })
+}
+
+priv fn parse_address(raw: str) -> Option<Address> {
+    if parse_ipv4(raw) is .Some(bits) { return .Some(.V4(bits)) }
+    let marker: Option<u64> = try raw.find("%")
+    if marker is .Some(at) {
+        let scope = raw[at + 1..].clone()
+        if scope.is_empty() || scope.contains("%") { return .None }
+        let .Some(bits) = parse_ipv6(raw[0..at]) else { return .None }
+        return .Some(.V6 { bits, scope: .Some(scope) })
+    }
+    let .Some(bits) = parse_ipv6(raw) else { return .None }
+    .Some(.V6 { bits, scope: .None })
+}
+
+priv fn ipv4_text(bits: u32) -> str {
+    "${bits >> 24}.${(bits >> 16) & 0xff}.${(bits >> 8) & 0xff}.${bits & 0xff}"
+}
+
+priv fn mapped_ipv4(bits: Wide) -> Option<u32> {
+    if bits.high == 0 && bits.low >> 32 == 0xffff { .Some((bits.low & 0xffffffff).to_u32()) } else { .None }
+}
+
+priv fn group_at(bits: Wide, index: u64) -> u64 {
+    let half = if index < 4 { bits.high } else { bits.low }
+    (half >> (48 - (index % 4) * 16)) & 0xffff
+}
+
+priv fn push_groups(mut out: str, bits: Wide, from: u64, to: u64) {
+    for i in from..to {
+        if i > from { out.push(":") }
+        std.text.push_hex_u64(mut out, group_at(bits, i), 1)
+    }
+}
+
+priv fn ipv6_text(bits: Wide) -> str {
+    if mapped_ipv4(bits) is .Some(ipv4) { return "::ffff:${ipv4_text(ipv4)}" }
+    let best_start: u64 = 0
+    let best_len: u64 = 0
+    let run: u64 = 0
+    for i in 0..8u64 {
+        if group_at(bits, i) == 0 {
+            run += 1
+            if run > best_len {
+                best_len = run
+                best_start = i + 1 - run
+            }
+        } else {
+            run = 0
+        }
+    }
+    let out = ""
+    if best_len > 1 {
+        push_groups(mut out, bits, 0, best_start)
+        out.push("::")
+        push_groups(mut out, bits, best_start + best_len, 8)
+    } else {
+        push_groups(mut out, bits, 0, 8)
+    }
+    out
+}
+
+priv fn is_blocked_ipv4(bits: u32) -> bool {
+    for network in BLOCKED_V4 {
+        if bits >> (32 - network.prefix) == network.address >> (32 - network.prefix) { return true }
+    }
+    false
+}
+
+priv fn is_blocked_ipv6(bits: Wide) -> bool {
+    for network in BLOCKED_V6 {
+        let matches = if network.prefix <= 64 {
+            bits.high >> (64 - network.prefix) == network.high >> (64 - network.prefix)
+        } else {
+            bits.high == network.high && bits.low >> (128 - network.prefix) == network.low >> (128 - network.prefix)
+        }
+        if matches { return true }
+    }
+    false
+}
+
+priv fn restricted(text: str) -> Option<str> { .Some("Destination IP '$text' is in a restricted range.") }
+
+priv fn address_violation(address: Address) -> Option<str> {
+    match address {
+        .V4(bits) => if is_blocked_ipv4(bits) { restricted(ipv4_text(bits)) } else { .None },
+        .V6 { bits, scope } => {
+            if mapped_ipv4(bits) is .Some(ipv4) && is_blocked_ipv4(ipv4) { return restricted(ipv4_text(ipv4)) }
+            if !is_blocked_ipv6(bits) { return .None }
+            let text = ipv6_text(bits)
+            if scope is .Some(name) {
+                text.push("%")
+                text.push(name)
+            }
+            restricted(text)
+        }
+    }
+}
+
+priv fn is_ambiguous_ipv4(hostname: str) -> bool {
+    for part in hostname.split(".") {
+        if part.starts_with("0x") {
+            for i in 2..part.len() {
+                if hex_value(part.byte(i)).is_none() { return false }
+            }
+        } else {
+            if part.is_empty() { return false }
+            for i in 0..part.len() {
+                if part.byte(i) < '0' || part.byte(i) > '9' { return false }
+            }
+        }
+    }
+    true
+}

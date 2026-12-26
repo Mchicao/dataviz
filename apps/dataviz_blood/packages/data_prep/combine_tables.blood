@@ -1,0 +1,119 @@
+namespace dv.data_prep
+
+priv struct Match {
+    lookup: std.BTreeMap<str, Vec<u64>>
+    columns: Vec<u64>
+    sizes: Vec<u64>
+}
+
+priv fn append(mut table: Table, alias: str, mut sources: Sources) fails { PrepError } {
+    let current = estimated_bytes(table)
+    let other = load(mut sources, alias, current)?
+    let limit = available(sources)
+    let before = table.columns.len()
+    let targets: Vec<u64> = []
+    for column in other.columns {
+        targets.push(find_column(table.columns, column.name) ?? table.columns.len())
+        if find_column(table.columns, column.name).is_none() { table.columns.push(string_column(column.name)) }
+    }
+    let width = table.columns.len()
+    if width > MAX_COLUMNS { fail column_limit() }
+    if table.rows.len() + other.rows.len() > MAX_ROWS { fail row_limit() }
+    let estimate = current + table.rows.len() * (width - before) * CELL_OVERHEAD
+    estimate += other.rows.len() * (ROW_OVERHEAD + width * CELL_OVERHEAD) + text_bytes(other)
+    ensure_budget(estimate, limit)?
+    for i in 0..width {
+        if !targets.contains(i) && !table.columns[i].ty.nullable && !other.rows.is_empty() { fail null_violation() }
+    }
+    for i in 0..table.rows.len() {
+        for _ in before..width { table.rows[i].push(.None) }
+    }
+    for source in other.rows {
+        let row: Vec<Option<str>> = [.None for _ in 0..width]
+        for j in 0..targets.len() {
+            let target = targets[j]
+            row[target] = convert_cell(source[j], table.columns[target].ty)?
+        }
+        table.rows.push(row)
+    }
+}
+
+priv fn joined_columns(table: Table, right: Table, picked: Vec<u64>, alias: str) -> Vec<Column> fails { PrepError } {
+    let columns = table.columns.clone()
+    for index in picked {
+        let original = right.columns[index].name.clone()
+        let name = if find_column(columns, original).is_some() { "$alias.$original" } else { original }
+        if !valid_name(name) { fail invalid_column_name() }
+        if find_column(columns, name).is_some() { fail duplicate_column() }
+        columns.push(string_column(name))
+    }
+    if columns.len() > MAX_COLUMNS { fail column_limit() }
+    columns
+}
+
+priv fn matching_rows(found: Match, key: Option<str>) -> Vec<u64> {
+    let .Some(content) = key else { return [] }
+    found.lookup.get_cloned(content) ?? []
+}
+
+priv fn check_join(table: Table, found: Match, left_index: u64, keep_left: bool, limit: u64) fails { PrepError } {
+    let total: u64 = 0
+    let estimate = schema_bytes(table)
+    for row in table.rows {
+        let positions = matching_rows(found, row[left_index])
+        let left_bytes = row_bytes(row)
+        if positions.is_empty() && keep_left {
+            total += 1
+            estimate += left_bytes + found.columns.len() * CELL_OVERHEAD
+        }
+        total += positions.len()
+        for position in positions { estimate += left_bytes + found.sizes[position] }
+        if total > MAX_ROWS { fail problem("row_limit_exceeded", "The join would exceed 100000 rows.") }
+        ensure_budget(estimate, limit)?
+    }
+}
+
+priv fn key_positions(right: Table, index: u64, ty: ColumnType) -> std.BTreeMap<str, Vec<u64>> {
+    let lookup = std.BTreeMap.new<str, Vec<u64>>()
+    for i in 0..right.rows.len() {
+        let .Some(content) = right.rows[i][index] else { continue }
+        let .Some(key) = canonicalize(content, ty) else { continue }
+        let positions = lookup.remove(key) ?? []
+        positions.push(i)
+        lookup.insert(key, positions)
+    }
+    lookup
+}
+
+priv fn join(mut table: Table, step: JoinStep, mut sources: Sources) fails { PrepError } {
+    let left_index = index_of(table, step.left_on)?
+    let right = load(mut sources, step.alias, estimated_bytes(table))?
+    let right_index = index_of(right, step.right_on)?
+    let picked = other_columns(right, [right_index])
+    let columns = joined_columns(table, right, picked, step.alias)?
+    let found = Match {
+        lookup: key_positions(right, right_index, table.columns[left_index].ty), columns: picked, sizes: [],
+    }
+    for row in right.rows {
+        let size: u64 = 0
+        for index in found.columns { size += cell_bytes(row[index]) }
+        found.sizes.push(size)
+    }
+    check_join(table, found, left_index, step.keep_left, available(sources))?
+    let rows: Vec<Vec<Option<str>>> = []
+    for left in std.mem.take(mut table.rows) {
+        let positions = matching_rows(found, left[left_index])
+        if positions.is_empty() && step.keep_left {
+            let row = left.clone()
+            for _ in found.columns { row.push(.None) }
+            rows.push(row)
+        }
+        for position in positions {
+            let row = left.clone()
+            for index in found.columns { row.push(right.rows[position][index].clone()) }
+            rows.push(row)
+        }
+    }
+    table.columns = columns
+    table.rows = rows
+}

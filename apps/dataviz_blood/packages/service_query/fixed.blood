@@ -1,0 +1,172 @@
+namespace dv.service_query
+
+priv const FIRST_ROW: str = "first_row"
+priv const FIRST_VALUE: str = "first"
+
+priv fn same_within(e: Expression, mut dimensions: Vec<Expression>) -> bool {
+    match e.kind {
+        "lod" => {
+            if e.name != "fixed" { return e.name == "exclude" }
+            for i in 1..e.children.len() {
+                if position_of(dimensions, e.children[i]).is_none() { dimensions.push(e.children[i].clone()) }
+            }
+            true
+        }
+        "literal" | "parameter_ref" => true,
+        "func" | "conditional" | "binary" | "unary" => {
+            for child in e.children {
+                if !same_within(child, mut dimensions) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn count_once(e: Expression) -> Expression fails { dv.service_core.ServiceError } {
+    let children: Vec<Expression> = []
+    if e.kind != "agg" {
+        for child in e.children { children.push(count_once(child)?) }
+        return Expression.with_children(e, move children)
+    }
+    let dimensions: Vec<Expression> = []
+    if e.children.is_empty() || !contains_kind(e.children[0], "lod") || !same_within(e.children[0], mut dimensions) { return e.clone() }
+    if e.children.len() > 1 { fail unsupported() }
+    children.push(e.children[0].clone())
+    children.push(Expression { kind: FIRST_ROW, children: dimensions })
+    Expression.with_children(e, move children)
+}
+
+priv fn fixed_column(index: u64) -> str { "__snapshot_fixed_$index" }
+
+priv fn without_fixed(e: Expression, per_row: bool, mut totals: Vec<Expression>, start: u64) -> Expression {
+    if e.kind == "lod" && e.name == "fixed" {
+        let index = start + (position_of(totals[start..], e) ?? (totals.len() - start))
+        if index == totals.len() { totals.push(e.clone()) }
+        let total = Expression.field(fixed_column(index))
+        return if per_row { total } else { Expression { kind: "lod", name: FIRST_VALUE, children: [total] } }
+    }
+    let in_row = per_row || e.kind is "agg" | "lod"
+    Expression.with_children(e, [without_fixed(c, in_row, mut totals, start) for c in e.children])
+}
+
+priv fn over_window(sql: Sql, mut b: Bindings, e: Expression, window: str) -> str fails { dv.service_core.ServiceError } {
+    if e.kind == "agg" { return "${render(sql, mut b, e)?} OVER ($window)" }
+    if !contains_kind(e, "agg") { return render(sql, mut b, e)? }
+    let args: Vec<str> = []
+    for i in 0..e.children.len() {
+        args.push(if is_constant(e, i) { "" } else { over_window(sql, mut b, e.children[i], window)? })
+    }
+    combine(sql, mut b, e, args)?
+}
+
+priv fn partition_by(sql: Sql, mut b: Bindings, keys: [Expression]) -> str fails { dv.service_core.ServiceError } {
+    let columns: Vec<str> = []
+    for key in keys { columns.push(render(sql, mut b, key)?) }
+    if columns.is_empty() { "" } else { "PARTITION BY ${joined(columns, ",")}" }
+}
+
+priv fn is_total(e: Expression) -> bool {
+    if e.children.is_empty() || !contains_kind(e.children[0], "agg") { return false }
+    for child in e.children {
+        if contains_kind(child, "lod") { return false }
+    }
+    true
+}
+
+priv fn has_lod(q: QuerySpec) -> bool {
+    for item in q.select {
+        if contains_kind(item.expression, "lod") { return true }
+    }
+    for key in q.group_by {
+        if contains_kind(key, "lod") { return true }
+    }
+    for p in q.filters {
+        if contains_kind(p.expression, "lod") { return true }
+    }
+    false
+}
+
+priv fn rewrite_fixed(q: QuerySpec, table: str, mut source: Source, mut b: Bindings) -> Option<(QuerySpec, str)> fails { dv.service_core.ServiceError } {
+    if !has_lod(q) { return .None }
+    let query = q.clone()
+    let totals: Vec<Expression> = []
+    for i in 0..query.filters.len() {
+        if q.filters[i].context { query.filters[i].expression = without_fixed(q.filters[i].expression, true, mut totals, 0) }
+    }
+    let start = totals.len()
+    if start > 0 {
+        for p in q.filters { if p.context && !contains_kind(p.expression, "lod") { fail unsupported() } }
+    }
+    for i in 0..query.select.len() {
+        let is_grouped = position_of(q.group_by, q.select[i].expression).is_some()
+        query.select[i].expression = without_fixed(count_once(q.select[i].expression)?, is_grouped, mut totals, start)
+    }
+    for i in 0..query.group_by.len() { query.group_by[i] = without_fixed(q.group_by[i], true, mut totals, start) }
+    for i in 0..query.filters.len() {
+        if !q.filters[i].context { query.filters[i].expression = without_fixed(q.filters[i].expression, true, mut totals, start) }
+    }
+    let data = table.clone()
+    if start > 0 { data = fixed_stage(q, data, mut source, mut b, totals[..start], 0)? }
+    if start < totals.len() { data = fixed_stage(query, data, mut source, mut b, totals[start..], start)? }
+    .Some((query, data))
+}
+
+priv fn fixed_stage(q: QuerySpec, table: str, mut source: Source, mut b: Bindings, totals: [Expression], offset: u64) -> str fails { dv.service_core.ServiceError } {
+    let sql = sql_scope(source.fields, q)
+    let before: Vec<str> = []
+    for p in q.filters {
+        if p.context && !contains_kind(p.expression, "lod") { before.push("(${filter_sql(sql, mut b, p)?})") }
+    }
+    let columns: Vec<str> = []
+    for i in 0..totals.len() {
+        let total = totals[i].clone()
+        if !is_total(total) { fail unsupported() }
+        let .Some(kind) = kind_of(sql, total.children[0]) else { fail unsupported() }
+        let name = fixed_column(offset + i)
+        let window = partition_by(sql, mut b, total.children[1..])?
+        columns.push("${over_window(sql, mut b, total.children[0], window)?} AS ${ident(name)?}")
+        source.fields.insert(name.clone(), PhysicalField { name, physical_type: kind })
+    }
+    let filter = if before.is_empty() { "" } else { " WHERE ${joined(before, " AND ")}" }
+    "(SELECT *,${joined(columns, ",")} FROM $table$filter)"
+}
+
+priv struct FixedSearch {
+    owner: str
+    filtered: bool
+    seen: std.BTreeSet<str>
+}
+
+priv fn finds_fixed(model: SemanticModel, mut search: FixedSearch, e: Expression, in_aggregate: bool) -> bool {
+    if e.kind == "lod" && e.name != "include" && (in_aggregate || (e.name == "fixed" && search.filtered)) { return true }
+    let known: Option<Expression> = .None
+    if e.kind == "measure_ref" {
+        if find_metric(model, e.name) is .Some(metric) { known = .Some(metric.expression.clone()) }
+    } else if e.kind == "field_ref" {
+        let owner = if e.entity.is_empty() { search.owner.clone() } else { e.entity.clone() }
+        if find_field(model, owner, e.name) is .Some(field) { known = field.expression.clone() }
+    }
+    if known is .Some(inner) && search.seen.insert("$in_aggregate:${e.kind}:${e.name}") && finds_fixed(model, mut search, inner, in_aggregate) {
+        return true
+    }
+    let inside = in_aggregate || e.kind == "agg"
+    for child in e.children {
+        if finds_fixed(model, mut search, child, inside) { return true }
+    }
+    false
+}
+
+priv fn needs_snapshot(q: QuerySpec, model: SemanticModel) -> bool {
+    let search = FixedSearch { owner: q.from_datasource.clone(), filtered: !q.filters.is_empty(), seen: std.BTreeSet.new<str>() }
+    for item in q.select {
+        if finds_fixed(model, mut search, item.expression, false) { return true }
+    }
+    for key in q.group_by {
+        if finds_fixed(model, mut search, key, false) { return true }
+    }
+    for p in q.filters {
+        if finds_fixed(model, mut search, p.expression, false) { return true }
+    }
+    false
+}

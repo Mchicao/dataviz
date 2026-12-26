@@ -1,0 +1,127 @@
+namespace dv.service_query
+
+priv struct Derived {
+    entries: Vec<(Expression, str)>
+}
+
+priv fn names_key(set: [Expression], key: Expression) -> bool {
+    for k in set {
+        if same_expression(k, key) || (k.kind == "field_ref" && key.kind == k.kind && k.name == key.name) { return true }
+    }
+    false
+}
+
+priv fn dimensions(e: Expression, group: [Expression]) -> Vec<Expression> fails { dv.service_core.ServiceError } {
+    if !is_total(e) { fail unsupported() }
+    let keys = e.children[1..]
+    match e.name {
+        "exclude" => [k.clone() for k in group if !names_key(keys, k)],
+        "include" => {
+            let out: Vec<Expression> = [k.clone() for k in group]
+            for k in keys {
+                if !names_key(group, k) { out.push(k.clone()) }
+            }
+            out
+        }
+        _ => fail unsupported(),
+    }
+}
+
+priv fn derived_column(mut d: Derived, sql: Sql, mut b: Bindings, e: Expression) -> str fails { dv.service_core.ServiceError } {
+    if e.kind == "field_ref" { return render(sql, mut b, e)? }
+    for i in 0..d.entries.len() {
+        if same_expression(d.entries[i].0, e) { return "__snapshot_derived_$i" }
+    }
+    let value = match e.kind {
+        "lod" => {
+            let keys = dimensions(e, sql.group_by)?
+            let window = partition_by(sql, mut b, keys)?
+            over_window(sql, mut b, e.children[0], window)?
+        }
+        "first_row" => {
+            let keys = sql.group_by.clone()
+            keys.append_cloned(e.children)
+            "row_number() OVER (${partition_by(sql, mut b, keys)?})=1"
+        }
+        "func" | "conditional" | "unary" | "literal" => render(sql, mut b, e)?,
+        "binary" => {
+            let text = render(sql, mut b, e)?
+            if e.op is "and" | "or" { "coalesce($text,FALSE)" } else { text }
+        }
+        _ => fail unsupported(),
+    }
+    let alias = "__snapshot_derived_${d.entries.len()}"
+    d.entries.push((e.clone(), "$value AS $alias"))
+    alias
+}
+
+priv fn derived_row(mut d: Derived, sql: Sql, mut b: Bindings, e: Expression) -> str fails { dv.service_core.ServiceError } {
+    if e.kind is "lod" | "first_row" { return derived_column(mut d, sql, mut b, e)? }
+    if !contains_kind(e, "lod") { return render(sql, mut b, e)? }
+    let args: Vec<str> = []
+    for i in 0..e.children.len() {
+        args.push(if is_constant(e, i) { "" } else { derived_row(mut d, sql, mut b, e.children[i])? })
+    }
+    combine(sql, mut b, e, args)?
+}
+
+priv fn projection(mut d: Derived, sql: Sql, mut b: Bindings, e: Expression, grouped: bool) -> str fails { dv.service_core.ServiceError } {
+    if e.kind == "lod" && e.name == FIRST_VALUE {
+        let col = render(sql, mut b, e.children[0])?
+        return if grouped { "first($col ORDER BY __snapshot_row)" } else { col }
+    }
+    if e.kind == "lod" {
+        let col = derived_column(mut d, sql, mut b, e)?
+        if !grouped { return col }
+        if e.name != "include" { return "first($col ORDER BY __snapshot_row)" }
+        return included(mut d, sql, mut b, "sum", e, .None)?
+    }
+    if e.kind == "agg" && !e.children.is_empty() && e.children[0].kind == "lod" && e.children[0].name == "include" {
+        let condition: Option<Expression> = if e.children.len() > 1 { .Some(e.children[1].clone()) } else { .None }
+        return included(mut d, sql, mut b, e.name, e.children[0], condition)?
+    }
+    if !contains_kind(e, "lod") && !contains_kind(e, "first_row") { return render(sql, mut b, e)? }
+    if e.kind == "window" {
+        check_window(sql, e)?
+        return window(sql, e, projection(mut d, sql, mut b, e.children[0], grouped)?)
+    }
+    let args: Vec<str> = []
+    for i in 0..e.children.len() {
+        let text = if is_constant(e, i) {
+            ""
+        } else if e.kind == "agg" {
+            derived_row(mut d, sql, mut b, e.children[i])?
+        } else {
+            projection(mut d, sql, mut b, e.children[i], grouped)?
+        }
+        args.push(text)
+    }
+    combine(sql, mut b, e, args)?
+}
+
+priv fn included(mut d: Derived, sql: Sql, mut b: Bindings, name: str, lod: Expression, condition: Option<Expression>) -> str fails { dv.service_core.ServiceError } {
+    let col = derived_column(mut d, sql, mut b, lod)?
+    let parts: Vec<str> = []
+    for k in dimensions(lod, sql.group_by)? {
+        let i = parts.len()
+        parts.push("k$i:=${derived_column(mut d, sql, mut b, k)?}")
+    }
+    parts.push("v:=$col")
+    let bucket = "struct_pack(${joined(parts, ",")})"
+    let filters: Vec<str> = []
+    if condition is .Some(c) { filters.push(render(sql, mut b, c)?) }
+    if name is "count" | "count_distinct" {
+        filters.push("$col IS NOT NULL")
+        let distinct = if name == "count" { bucket } else { col }
+        return "COUNT(DISTINCT $distinct) FILTER (WHERE ${joined(filters, " AND ")})"
+    }
+    if !(name is "sum" | "min" | "max" | "avg") { fail unsupported() }
+    let filter = if filters.is_empty() { "" } else { " FILTER (WHERE ${joined(filters, " AND ")})" }
+    "list_$name(list_transform(list_distinct(list($bucket)$filter),lambda s:s.v))"
+}
+
+priv fn derived_source(d: Derived, data: str) -> str {
+    if d.entries.is_empty() { return data.clone() }
+    let columns: Vec<str> = [entry.1.clone() for entry in d.entries]
+    "(SELECT *,${joined(columns, ",")} FROM $data)"
+}

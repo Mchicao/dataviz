@@ -1,0 +1,202 @@
+namespace dv.service_query
+
+priv struct Check {
+    sql: str
+    message: str
+}
+
+priv struct ValueMap {
+    name: str
+    statement: str
+    params: Bindings
+}
+
+priv struct Source {
+    ctes: Vec<str>
+    maps: Vec<ValueMap>
+    checks: Vec<Check>
+    fields: std.BTreeMap<str, PhysicalField>
+}
+
+priv struct Building {
+    checks: Vec<Check>
+    conditions: Vec<Vec<str>>
+    joins: Vec<str>
+    links: Vec<(u64, str)>
+}
+
+priv const DATE_PATTERN: str = r"[0-9]{4}-[0-9]{2}-[0-9]{2}(T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?)?"
+
+priv fn key_sql(i: u64, view: u64, f: PhysicalField, date: bool, unique: bool, as_text: bool, mut checks: Vec<Check>) -> str fails { dv.service_core.ServiceError } {
+    let col = ident(f.name)?
+    let rows = "snapshot_rows_$view"
+    if date {
+        if !(f.physical_type is .String | .Date | .Timestamp) || f.timezone.is_some() {
+            fail material("Date-part relationship keys require naive date, timestamp or ISO text storage.")
+        }
+        if unique {
+            checks.push(Check { sql: "SELECT 1 FROM $rows WHERE $col IS NULL LIMIT 1", message: "Date-part relationship one-side keys must not be blank." })
+        }
+        if !(f.physical_type is .String) { return "CAST(t$i.$col AS DATE)" }
+        checks.push(Check {
+            sql: "SELECT 1 FROM $rows WHERE $col IS NOT NULL AND (NOT regexp_full_match($col,'$DATE_PATTERN') OR substr($col,1,4)='0000' OR TRY_CAST(substr($col,1,10) AS DATE) IS NULL) LIMIT 1",
+            message: "Date-part relationship key is not a naive date or timestamp.",
+        })
+        return "CAST(substr(t$i.$col,1,10) AS DATE)"
+    }
+    if as_text { return "CAST(t$i.$col AS VARCHAR)" }
+    "t$i.$col"
+}
+
+priv fn duplicate_sql(i: u64, view: u64, keys: [str]) -> str {
+    let present: Vec<str> = ["$k IS NOT NULL" for k in keys]
+    "SELECT 1 FROM snapshot_rows_$view t$i WHERE ${joined(present, " AND ")} GROUP BY ${joined(keys, ",")} HAVING COUNT(*)>1 LIMIT 1"
+}
+
+priv fn check_reserved(schema: [PhysicalField]) fails { dv.service_core.ServiceError } {
+    let names = std.BTreeSet.new<str>()
+    for f in schema {
+        let name = dv.pycompat.lower(f.name)
+        if name is "file_row_number" | "__snapshot_row" || name.starts_with("__snapshot_derived_") || !names.insert(name.clone()) {
+            fail unsupported()
+        }
+    }
+}
+
+priv fn schema_field(schema: [PhysicalField], name: str) -> Option<PhysicalField> {
+    for f in schema {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn is_semi_child(plan: Plan, owner: u64) -> bool {
+    for s in plan.steps {
+        if s.child == owner && s.semi { return true }
+    }
+    false
+}
+
+priv fn key_field(plan: Plan, model: SemanticModel, manifests: [DatasetManifest], owner: u64, key: str) -> (str, PhysicalField) fails { dv.service_core.ServiceError } {
+    let .Some(f) = find_field(model, plan.owners[owner], key) else { fail unsupported() }
+    if f.expression.is_some() { fail unsupported() }
+    let .Some(physical) = schema_field(manifests[owner].schema, physical_name(f)) else { fail invalid() }
+    (f.data_type.clone(), physical)
+}
+
+priv fn compares_whole(f: PhysicalField, other: PhysicalField) -> bool {
+    f.physical_type is .Float64 | .Decimal && other.physical_type is .Int64
+}
+
+priv fn whole_key(key: str) -> str { "CASE WHEN $key=floor($key) THEN TRY_CAST($key AS BIGINT) END" }
+
+priv fn step_keys(plan: Plan, step: Step, model: SemanticModel, manifests: [DatasetManifest], mut checks: Vec<Check>) -> (Vec<str>, Vec<str>) fails { dv.service_core.ServiceError } {
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for k in 0..step.parent_keys.len() {
+        let l = key_field(plan, model, manifests, step.parent, step.parent_keys[k])?
+        let r = key_field(plan, model, manifests, step.child, step.child_keys[k])?
+        let a = l.1.clone()
+        let z = r.1.clone()
+        let integer = integer_owner(step, l.0, r.0)
+        let left_text = integer is .Some(owner) && owner == step.parent && a.physical_type is .Int64 && z.physical_type is .String
+        let right_text = integer is .Some(owner) && owner == step.child && z.physical_type is .Int64 && a.physical_type is .String
+        let left_whole = !step.date_part && compares_whole(a, z)
+        let right_whole = !step.date_part && compares_whole(z, a)
+        if !left_text && !right_text && !left_whole && !right_whole && !step.date_part
+            && (a.physical_type != z.physical_type || a.time_unit != z.time_unit || a.timezone != z.timezone) {
+            fail material("Relationship keys require identical physical types.")
+        }
+        let from = key_sql(step.parent, plan.views[step.parent], a, step.date_part, step.parent_unique, left_text, mut checks)?
+        let to = key_sql(step.child, plan.views[step.child], z, step.date_part, step.child_unique, right_text, mut checks)?
+        left.push(if left_whole { whole_key(from) } else { from })
+        right.push(if right_whole { whole_key(to) } else { to })
+    }
+    (left, right)
+}
+
+priv fn push_semi_filters(mut plan: Plan, c: u64, fields: std.BTreeMap<str, PhysicalField>, mut conditions: Vec<str>, mut b: Bindings) fails { dv.service_core.ServiceError } {
+    let given = plan.query.filters.clone()
+    plan.query.filters = []
+    for original in given {
+        let reads = false
+        for alias in field_names(original.expression) { reads = reads || alias_owner(plan, alias) is .Some(i) && i == c }
+        if !reads {
+            plan.query.filters.push(original.clone())
+            continue
+        }
+        if original.expression.kind != "field_ref" { fail unsupported() }
+        let .Some(f) = fields.get_cloned(original.expression.name) else { fail unsupported() }
+        let filter = original.clone()
+        filter.expression.name = f.name.clone()
+        let own = std.BTreeMap.new<str, PhysicalField>()
+        own.insert(f.name.clone(), f.clone())
+        conditions.push(filter_sql(sql_scope(own, plan.query), mut b, filter)?)
+    }
+}
+
+priv fn add_step(mut plan: Plan, step: Step, model: SemanticModel, manifests: [DatasetManifest], fields: std.BTreeMap<str, PhysicalField>, mut out: Building, mut b: Bindings) fails { dv.service_core.ServiceError } {
+    let p = step.parent
+    let c = step.child
+    let pair = step_keys(plan, step, model, manifests, mut out.checks)?
+    if step.child_unique {
+        out.checks.push(Check { sql: duplicate_sql(c, plan.views[c], pair.1), message: "Duplicate lookup key would cause aggregate fanout." })
+    }
+    if step.parent_unique {
+        out.checks.push(Check {
+            sql: duplicate_sql(p, plan.views[p], pair.0),
+            message: if step.child_unique { "Duplicate fact key violates one-to-one relationship." } else { "Duplicate key violates one-side relationship uniqueness." },
+        })
+    }
+    let equal: Vec<str> = []
+    for i in 0..pair.0.len() { equal.push("${pair.0[i]}=${pair.1[i]}") }
+    let on = joined(equal, " AND ")
+    if !step.semi { out.joins.push("LEFT JOIN secured_$c t$c ON $on") }
+    if step.required { out.links.push((p, "EXISTS (SELECT 1 FROM secured_$c t$c WHERE $on)")) }
+    if step.semi { push_semi_filters(mut plan, c, fields, mut out.conditions[c], mut b)? }
+}
+
+priv fn select_everything(mut plan: Plan, manifest: DatasetManifest) {
+    for f in manifest.schema {
+        let alias = alias_for(mut plan.aliases, Slot { entity: manifest.datasource.clone(), name: f.name.clone() })
+        plan.query.select.push(SelectItem { expression: Expression.field(alias), alias: f.name.clone() })
+    }
+}
+
+priv fn build_source(mut plan: Plan, model: SemanticModel, manifests: [DatasetManifest], access: Access, mut b: Bindings) -> Source fails { dv.service_core.ServiceError } {
+    let fields = std.BTreeMap.new<str, PhysicalField>()
+    let out = Building { checks: [], conditions: [], joins: [], links: [] }
+    let columns: Vec<Vec<str>> = []
+    let projections: Vec<str> = []
+    for i in 0..manifests.len() {
+        let m = manifests[i]
+        check_reserved(m.schema)?
+        out.conditions.push([row_policy_sql(model, m.datasource, m.schema, access, mut b)?])
+        if i == 0 && plan.query.select.is_empty() { select_everything(mut plan, m) }
+        let own: Vec<str> = []
+        for entry in plan.aliases.entries_cloned() {
+            if entry.0.entity != m.datasource { continue }
+            let .Some(f) = schema_field(m.schema, entry.0.name) else { fail material("Relationship physical source_column is missing.") }
+            fields.insert(entry.1.clone(), f)
+            let col = "t$i.${ident(entry.0.name)?} AS ${ident(entry.1)?}"
+            own.push(col.clone())
+            if !plan.detached.contains(i) && !is_semi_child(plan, i) { projections.push(col) }
+        }
+        columns.push(own)
+    }
+    for step in plan.steps.clone() { add_step(mut plan, step, model, manifests, fields, mut out, mut b)? }
+    for link in out.links.clone() { out.conditions[link.0].push(link.1.clone()) }
+    let ctes: Vec<str> = []
+    for k in 0..manifests.len() {
+        let i = manifests.len() - k - 1
+        ctes.push("secured_$i AS (SELECT * FROM snapshot_rows_${plan.views[i]} t$i WHERE ${joined(out.conditions[i], " AND ")})")
+        if plan.context && !columns[i].is_empty() {
+            ctes.push("dimension_$i AS (SELECT ${joined(columns[i], ",")} FROM secured_$i t$i)")
+        }
+    }
+    projections.push("t0.__snapshot_row AS __snapshot_row")
+    let rows = if plan.blends.is_empty() { "__secured" } else { "__primary" }
+    ctes.push("$rows AS (SELECT ${joined(projections, ",")} FROM secured_0 t0 ${joined(out.joins, " ")})")
+    if !plan.blends.is_empty() { ctes.append_move(blend_ctes(plan, columns, mut fields, mut b)?) }
+    Source { ctes, checks: out.checks.clone(), fields, maps: [] }
+}

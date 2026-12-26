@@ -1,0 +1,150 @@
+namespace dv.service_powerquery
+
+pub struct HydrateRequest {
+    pub source_ast: SourceAst
+    pub output_dir: str
+    pub decoder: Option<EmbeddedMDecoder>
+    pub limits: HydrationLimits
+    pub excel_inputs: Option<std.BTreeMap<str, Vec<u8>>>
+    pub json_inputs: Option<std.BTreeMap<str, Vec<u8>>>
+    pub evaluation_time: Option<dv.dax_parser.timestamps.Timestamp>
+}
+
+priv struct Refresh {
+    accounting: Accounting
+    evaluator: Evaluator
+    decoder: Option<EmbeddedMDecoder>
+    offline: bool
+    reads_json: bool
+    embedded: bool
+    today: Option<str>
+    bound: std.BTreeMap<str, BoundTable>
+    sources: std.BTreeMap<str, SourceStatus>
+}
+
+priv fn source_reason(error: PowerQueryError) -> SourceUnavailable { SourceUnavailable { reason: error.reason.clone() } }
+
+priv fn new_refresh(request: HydrateRequest, move shared: std.BTreeMap<str, str>, embedded: bool) -> Refresh needs { std.sys.Clock } {
+    let accounting = Accounting.new(request.limits)
+    let offline = request.excel_inputs.is_some() || request.json_inputs.is_some()
+    let inputs = request.excel_inputs.clone() ?? std.BTreeMap.new<str, Vec<u8>>()
+    let config = EvaluatorConfig {
+        deadline: accounting.deadline,
+        max_source_bytes: request.limits.max_output_bytes,
+        max_rows: request.limits.max_rows,
+        max_cells: request.limits.max_cells,
+        evaluation_time: request.evaluation_time,
+        shared_queries: shared,
+    }
+    let today: Option<str> = .None
+    if request.evaluation_time is .Some(at) { today = .Some(day_text(at.day)) }
+    Refresh {
+        accounting,
+        evaluator: Evaluator.new(inputs, request.json_inputs.clone(), config),
+        decoder: request.decoder.clone(),
+        offline,
+        reads_json: request.json_inputs.is_some(),
+        embedded,
+        today,
+        bound: std.BTreeMap.new<str, BoundTable>(),
+        sources: std.BTreeMap.new<str, SourceStatus>(),
+    }
+}
+
+priv fn refresh_order(catalog: Catalog, embedded: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let later: Vec<u64> = []
+    for i in 0..catalog.tables.len() {
+        if embedded && is_calculated(catalog.tables[i].partitions) { later.push(i) } else { out.push(i) }
+    }
+    for index in later { out.push(index) }
+    out
+}
+
+pub fn hydrate_powerbi_datasets(request: HydrateRequest) -> PowerBIHydration needs { EmbeddedM, std.sys.Clock, std.sys.Fs } fails { dv.service_core.ServiceError } {
+    request.limits.validate()?
+    let offline = request.excel_inputs.is_some() || request.json_inputs.is_some()
+    let embedded = offline && attribute_is(request.source_ast.root.attributes, "mode", "vertipaq")
+    let catalog = build_catalog(request.source_ast, embedded)
+    let refresh = new_refresh(request, catalog.shared.clone(), embedded)
+    for index in refresh_order(catalog, embedded) { refresh.refresh_table(catalog, catalog.tables[index]) }
+    let datasets = std.BTreeMap.new<str, MaterializedDataset>()
+    let metadata = std.BTreeMap.new<str, ParquetDatasetMeta>()
+    let position: u64 = 0
+    for name in refresh.bound.keys_cloned() {
+        let .Some(bound) = refresh.bound.get_view(name) else { continue }
+        let written = write_bound_table(request.output_dir, position, bound)?
+        datasets.insert(name.clone(), written.dataset)
+        metadata.insert(name.clone(), written.metadata)
+        position += 1
+    }
+    let decoder_sha256: Option<str> = .None
+    if request.decoder is .Some(decoder) { decoder_sha256 = decoder.sha256.clone() }
+    PowerBIHydration { datasets, metadata, sources: refresh.sources.clone(), decoder_sha256 }
+}
+
+priv fn Refresh.refresh_table(mut refresh: Refresh, catalog: Catalog, table: SourceTable) needs { EmbeddedM, std.sys.Clock } {
+    let count = table.partitions.len()
+    let name = table.node.name.clone()
+    if count == 0 { return }
+    if refresh.sources.contains(name) {
+        refresh.sources.insert(name.clone(), SourceStatus.unavailable("table_identity_conflict", 0))
+        let _ = refresh.bound.remove(name)
+        return
+    }
+    if refresh.decoder.is_none() && !refresh.offline {
+        refresh.sources.insert(name, SourceStatus.unavailable("decoder_not_configured", count))
+        return
+    }
+    let outcome = try refresh.materialize(catalog, table)
+    match move outcome {
+        .Ok(bound) => {
+            refresh.sources.insert(name.clone(), SourceStatus.materialized(bound.rows.len(), count))
+            refresh.bound.insert(name, bound)
+        }
+        .Err(error) => { refresh.sources.insert(name, SourceStatus.unavailable(error.reason, count)) }
+    }
+}
+
+priv fn Refresh.materialize(mut refresh: Refresh, catalog: Catalog, table: SourceTable) -> BoundTable needs { EmbeddedM, std.sys.Clock } fails { SourceUnavailable } {
+    let bound = bind_dataset(table.node, refresh.decode_table(catalog, table)?)?
+    refresh.accounting.admit(bound.rows.len(), bound.columns.len())?
+    bound
+}
+
+priv fn Refresh.decode_table(mut refresh: Refresh, catalog: Catalog, table: SourceTable) -> DecodedTable needs { EmbeddedM, std.sys.Clock } fails { SourceUnavailable } {
+    let name = table.node.name.clone()
+    if refresh.embedded && table.partitions.len() == 1 && is_calculated(table.partitions) {
+        let expression = partition_expression(name, table.partitions[0], true)?
+        return calculated_partition(table.node, expression, catalog, refresh.bound, mut refresh.accounting, refresh.today)?
+    }
+    let parts: Vec<DecodedTable> = []
+    for partition in table.partitions {
+        let expression = partition_expression(name, partition, false)?
+        parts.push(refresh.decode_expression(expression)?)
+    }
+    let combined = concatenate(mut parts)?
+    if refresh.embedded { refresh_columns(table.node, combined, mut refresh.accounting, refresh.today)? } else { combined }
+}
+
+priv fn Refresh.is_offline(refresh: Refresh, expression: str) -> bool fails { SourceUnavailable } {
+    if !refresh.offline { return false }
+    if expression.contains("Excel.Workbook") { return true }
+    if refresh.reads_json && expression.contains("Json.Document") && expression.contains("File.Contents") { return true }
+    refresh.evaluator.uses_shared_query(expression) catch { error => fail source_reason(error) }
+}
+
+priv fn Refresh.decode_expression(mut refresh: Refresh, expression: str) -> DecodedTable needs { EmbeddedM, std.sys.Clock } fails { SourceUnavailable } {
+    if refresh.is_offline(expression)? {
+        refresh.accounting.take_call()?
+        let result = refresh.evaluator.evaluate(expression) catch { error => fail source_reason(error) }
+        for row in result.rows {
+            let bytes = 2 + std.u64.saturating_sub(row.len(), 1)
+            for cell in row { bytes += cell.display_len_estimate() }
+            refresh.accounting.add_output(bytes)?
+        }
+        return DecodedTable { columns: result.columns, types: result.types, rows: result.rows }
+    }
+    let .Some(decoder) = refresh.decoder.clone() else { fail unavailable("decoder_not_configured") }
+    refresh.accounting.decode(decoder, expression)?
+}

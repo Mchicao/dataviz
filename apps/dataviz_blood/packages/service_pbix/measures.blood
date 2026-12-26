@@ -1,0 +1,116 @@
+namespace dv.service_pbix
+
+pub struct InvalidMeasureSummary {
+    pub table: str
+    pub name: str
+    pub reason: str
+}
+
+priv struct MeasureNames {
+    seen: std.BTreeSet<str>
+    columns: std.BTreeSet<(str, str)>
+    invalid: std.BTreeSet<str>
+    blocking: std.BTreeSet<str>
+}
+
+priv fn bad_schema() -> PbixModelError { invalid("invalid_table_schema") }
+
+priv fn bad_measure() -> PbixModelError { invalid("invalid_measure_metadata") }
+
+priv fn list_field(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(.List { items }) = value.get_view(key) else { return .None }
+    let out = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    let .Some(text) = found.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn collect_columns(tables: Vec<std.json.Value>) -> std.BTreeSet<(str, str)> fails { PbixModelError } {
+    let columns = std.BTreeSet.new<(str, str)>()
+    for table in tables {
+        let owner = dv.pycompat.casefold(text_field(table, "name") ?? fail bad_schema())
+        for column in list_field(table, "columns") ?? fail bad_schema() {
+            columns.insert(name_pair(owner, dv.pycompat.casefold(text_field(column, "name") ?? fail bad_schema())))
+        }
+    }
+    columns
+}
+
+priv fn check_measure_fields(measure: std.json.Value) fails { PbixModelError } {
+    let .Object { keys, .. } = measure else { fail bad_measure() }
+    for i in 0..keys.len() {
+        if !is_one_of(keys[i], ["name", "expression", "formatString", "isHidden", "invalidReason"]) { fail bad_measure() }
+    }
+}
+
+priv fn required_field(measure: std.json.Value, key: str) -> str fails { PbixModelError } {
+    let text = text_field(measure, key) ?? fail bad_measure()
+    if !is_nonempty_text(text) { fail bad_measure() }
+    text
+}
+
+priv fn read_measure(measure: std.json.Value, table: str, mut names: MeasureNames, mut expressions: Vec<str>, mut summary: Vec<InvalidMeasureSummary>) fails { PbixModelError } {
+    check_measure_fields(measure)?
+    let name = required_field(measure, "name")?
+    let expression = required_field(measure, "expression")?
+    if measure.get_view("formatString").is_some() {
+        let format = text_field(measure, "formatString") ?? fail bad_measure()
+        if format.contains("\0") { fail bad_measure() }
+    }
+    if measure.get_view("isHidden") is .Some(hidden) && !(hidden is .Bool { .. }) { fail bad_measure() }
+    let folded = dv.pycompat.casefold(name)
+    if names.seen.contains(folded) || names.columns.contains(name_pair(dv.pycompat.casefold(table), folded)) { fail bad_measure() }
+    names.seen.insert(folded.clone())
+    if measure.get_view("invalidReason").is_none() {
+        expressions.push(expression)
+        return
+    }
+    let reason = text_field(measure, "invalidReason") ?? fail bad_measure()
+    if expression != invalid_measure_expression(reason)? { fail bad_measure() }
+    if reason != CALCULATION_GROUP { names.blocking.insert(folded.clone()) }
+    names.invalid.insert(folded)
+    summary.push(InvalidMeasureSummary { table: table.clone(), name, reason })
+}
+
+priv fn uses_any(expression: str, refused: std.BTreeSet<str>, names: MeasureNames, own_table: Option<str>) -> bool {
+    let .Some(references) = scan_dax_measure_references(expression, names.seen, names.columns, own_table) else { return true }
+    for name in references.to_vec_cloned() {
+        if refused.contains(name) { return true }
+    }
+    false
+}
+
+priv fn check_dependents(tables: Vec<std.json.Value>, names: MeasureNames, expressions: Vec<str>) fails { PbixModelError } {
+    for expression in expressions {
+        if uses_any(expression, names.invalid, names, .None) { fail bad_measure() }
+    }
+    for table in tables {
+        let owner = dv.pycompat.casefold(text_field(table, "name") ?? "")
+        for column in list_field(table, "columns") ?? fail bad_schema() {
+            if (text_field(column, "type") ?? "") != "calculated" { continue }
+            let expression = text_field(column, "expression") ?? fail bad_schema()
+            if uses_any(expression, names.blocking, names, .Some(owner.clone())) { fail PbixModelError.unsupported("column_state_error") }
+        }
+    }
+}
+
+pub fn verify_measures(model: std.json.Value) -> Vec<InvalidMeasureSummary> fails { PbixModelError } {
+    let tables = list_field(model, "tables") ?? fail bad_schema()
+    let names = MeasureNames { seen: std.BTreeSet.new<str>(), columns: collect_columns(tables)?, invalid: std.BTreeSet.new<str>(), blocking: std.BTreeSet.new<str>() }
+    let expressions: Vec<str> = []
+    let summary: Vec<InvalidMeasureSummary> = []
+    for table in tables {
+        let owner = text_field(table, "name") ?? ""
+        if table.get_view("measures").is_none() { continue }
+        for measure in list_field(table, "measures") ?? fail bad_measure() {
+            read_measure(measure, owner, mut names, mut expressions, mut summary)?
+        }
+    }
+    if !names.invalid.is_empty() { check_dependents(tables, names, expressions)? }
+    summary
+}

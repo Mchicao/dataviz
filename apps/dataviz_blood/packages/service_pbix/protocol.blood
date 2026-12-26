@@ -1,0 +1,400 @@
+namespace dv.service_pbix
+
+priv const REPLAY_MEMORY_BYTES: u64 = 268435456
+
+priv fn bad_request() -> PbixModelError { invalid("bad_request") }
+
+priv fn number(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn json_text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn json_names(names: Vec<str>) -> std.json.Value { json_list(names, |name| json_text(name)) }
+
+priv fn json_numbers(values: Vec<u64>) -> std.json.Value { json_list(values, |value| number(value)) }
+
+priv fn json_bits(value: f64) -> std.json.Value { json_text("${value.to_bits()}") }
+
+priv fn json_signed(value: i64) -> std.json.Value { json_text("$value") }
+
+priv fn json_bytes(bytes: [u8]) -> std.json.Value {
+    let out = std.json.object()
+    put(mut out, "len", number(bytes.len))
+    put_text(mut out, "sha256", std.text.to_hex(std.crypto.sha256(bytes).to_vec()))
+    out.finish()
+}
+
+priv fn request_text(request: std.json.Value, key: str) -> str fails { PbixModelError } { text_field(request, key) ?? fail bad_request() }
+
+priv fn request_number(request: std.json.Value, key: str) -> u64 fails { PbixModelError } {
+    let .Some(found) = request.get_view(key) else { fail bad_request() }
+    found.as_u64() ?? fail bad_request()
+}
+
+priv fn request_flag(request: std.json.Value, key: str) -> bool {
+    if request.get_view(key) is .Some(.Bool { value }) { value } else { false }
+}
+
+priv fn request_bytes(request: std.json.Value, key: str) -> Vec<u8> fails { PbixModelError } {
+    std.enc.base64_decode_vec_with(request_text(request, key)?, .Standard, .Strict) catch { _ => fail bad_request() }
+}
+
+priv fn request_names(request: std.json.Value, key: str) -> Vec<str> fails { PbixModelError } {
+    let names: Vec<str> = []
+    for item in list_field(request, key) ?? fail bad_request() {
+        let .Some(text) = item.as_str() else { fail bad_request() }
+        names.push(text.clone())
+    }
+    names
+}
+
+priv fn run_xpress9(request: std.json.Value) -> std.json.Value fails { PbixModelError } {
+    let decoder = Xpress9Decoder.new(0)
+    let out: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    let failed = false
+    for chunk in list_field(request, "chunks") ?? fail bad_request() {
+        let input = request_bytes(chunk, "data")?
+        let size = request_number(chunk, "size")?
+        let before = out.len()
+        let step = try decoder.decode_chunk(input.view_of(), size, mut out)
+        if step.is_err() {
+            out.truncate(before)
+            failed = true
+            break
+        }
+        sizes.push(out.len() - before)
+    }
+    let result = std.json.object()
+    put(mut result, "chunks", json_numbers(sizes))
+    put(mut result, "output", json_bytes(out.view_of()))
+    put_bool(mut result, "failed", failed)
+    result.finish()
+}
+
+priv fn run_huffman(request: std.json.Value, mut budget: DecodeBudget) -> std.json.Value needs { std.sys.Clock } fails { PbixModelError } {
+    let offsets: Vec<u32> = []
+    for item in list_field(request, "offsets") ?? fail bad_request() {
+        let value = item.as_u64() ?? fail bad_request()
+        if value > 0xffffffff { fail bad_request() }
+        offsets.push(value.to_u32())
+    }
+    let bits = request_number(request, "bits")?
+    let charset = request_number(request, "charset")?
+    if bits > 0xffffffff || charset > 255 { fail bad_request() }
+    let data = request_bytes(request, "data")?
+    let lengths = request_bytes(request, "lengths")?
+    json_names(decode_page_strings(
+        data.view_of(), lengths.view_of(), offsets.view_of(), bits.to_u32(), request_flag(request, "general"), charset.to_u8(), mut budget,
+    )?)
+}
+
+priv fn segment_meta_json(meta: SegmentMeta) -> std.json.Value {
+    let out = std.json.object()
+    put(mut out, "min_data_id", number(meta.min_data_id))
+    put_bool(mut out, "has_nulls", meta.has_nulls)
+    put(mut out, "count_bit_packed", number(meta.count_bit_packed))
+    put(mut out, "bit_width", number(meta.bit_width.to_u64()))
+    put(mut out, "records", number(meta.records))
+    out.finish()
+}
+
+priv fn segment_json(segment: IdfSegment) -> std.json.Value {
+    let runs: Vec<u64> = []
+    for entry in segment.primary {
+        runs.push(entry.data_value.to_u64())
+        runs.push(entry.repeat_value.to_u64())
+    }
+    let words: Vec<str> = []
+    for word in segment.sub_segment { words.push("$word") }
+    let out = std.json.object()
+    put(mut out, "runs", json_numbers(runs))
+    put(mut out, "words", json_names(words))
+    out.finish()
+}
+
+priv fn dictionary_json(values: DictionaryValues) -> std.json.Value {
+    let out = std.json.object()
+    match values {
+        .Strings(items) => put(mut out, "strings", json_names(items))
+        .Integers(items) => put(mut out, "integers", json_list(items, |item| json_signed(item)))
+        .Floats(items) => put(mut out, "floats", json_list(items, |item| json_bits(item)))
+    }
+    out.finish()
+}
+
+priv fn hidx_json(table: std.BTreeMap<u32, u32>) -> std.json.Value {
+    let pairs: Vec<u64> = []
+    for key in table.keys_cloned() {
+        pairs.push(key.to_u64())
+        pairs.push((table.get_cloned(key) ?? 0).to_u64())
+    }
+    json_numbers(pairs)
+}
+
+priv fn run_abf(move data: Vec<u8>, mut budget: DecodeBudget) -> std.json.Value needs { std.sys.Clock } fails { PbixModelError } {
+    let model = AbfDataModel.from_bytes(move data, mut budget)?
+    let files = std.buf.new<std.json.Value>()
+    for i in 0..model.file_log.len() {
+        let entry = model.file_log[i].clone()
+        let out = std.json.object()
+        put_text(mut out, "path", entry.path)
+        put_text(mut out, "file_name", entry.file_name)
+        put_text(mut out, "storage_path", entry.storage_path)
+        put(mut out, "size", number(entry.size))
+        put(mut out, "size_from_log", number(entry.size_from_log))
+        put(mut out, "offset_header", number(entry.offset_header))
+        let outcome = try model.member(entry.file_name, mut budget)
+        match outcome {
+            .Ok(bytes) => put(mut out, "content", json_bytes(bytes.view_of()))
+            .Err(problem) => put(mut out, "content", problem_json(problem))
+        }
+        files.push(out.finish())
+    }
+    let result = std.json.object()
+    put(mut result, "buffer", json_bytes(model.buffer.view_of()))
+    put_bool(mut result, "error_code", model.error_code)
+    put_bool(mut result, "apply_compression", model.apply_compression)
+    put(mut result, "files", .List { items: files })
+    result.finish()
+}
+
+priv fn schema_entry_json(entry: ColumnSchemaEntry) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "table", entry.table_name)
+    put_text(mut out, "column", entry.column_name)
+    put_optional(mut out, "dictionary", entry.dictionary)
+    put_optional(mut out, "hidx", entry.hidx)
+    put(mut out, "idfs", json_names(entry.idfs))
+    put(mut out, "data_type", json_signed(entry.data_type))
+    if entry.base_id is .Some(value) { put(mut out, "base_id", json_bits(value)) }
+    if entry.magnitude is .Some(value) { put(mut out, "magnitude", json_bits(value)) }
+    out.finish()
+}
+
+priv fn pair_json(pair: (str, str)) -> std.json.Value {
+    let (first, second) = pair
+    json_names([first.clone(), second.clone()])
+}
+
+priv fn run_metadata(request: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Random } fails { PbixModelError } {
+    let image = request_bytes(request, "data")?
+    let db = open_metadata(image.view_of())?
+    let shown = try metadata_json(mut db, request)
+    db.close()
+    shown?
+}
+
+priv fn metadata_json(mut db: bsqlite.Database, request: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { PbixModelError } {
+    let limits = MetadataLimits {
+        max_tables: request_number(request, "max_tables")?, max_rows: request_number(request, "max_rows")?, max_cells: request_number(request, "max_cells")?,
+    }
+    let extracted = extract_metadata(mut db, limits)?
+    let out = std.json.object()
+    put(mut out, "model", extracted.model)
+    put(mut out, "counts", json_numbers(extracted.counts))
+    put(mut out, "endpoints", json_list(extracted.date_part_endpoints.to_vec_cloned(), |pair| pair_json(pair)))
+    if request_flag(request, "schema") {
+        let entries = query_column_schema(mut db)?
+        let scaled: Vec<str> = []
+        for (key, offset) in prepare_scaled_offsets(entries)?.entries_cloned() {
+            let (table, column) = key
+            scaled.push("$table/$column/${offset.base_id}/${offset.scale}")
+        }
+        put(mut out, "schema", json_list(entries, |entry| schema_entry_json(entry)))
+        put(mut out, "scaled", json_names(scaled))
+    }
+    out.finish()
+}
+
+priv fn members_json(archive: PbixArchive, strict: bool) -> std.json.Value {
+    let found = try validate_and_index_members(archive, strict)
+    let .Ok(members) = found else {
+        if found is .Err(problem) { return problem_json(problem) }
+        return .Null
+    }
+    let out = std.json.object()
+    put(mut out, "layout", if members.layout is .Some(at) { number(at) } else { .Null })
+    put_bool(mut out, "model_present", members.model_present)
+    put_bool(mut out, "has_definition", members.has_definition)
+    put(mut out, "files", number(members.files))
+    out.finish()
+}
+
+priv fn run_archive(data: [u8], mut budget: DecodeBudget) -> std.json.Value needs { std.sys.Clock } fails { PbixModelError } {
+    let archive = open_bounded_archive(data, MAX_ARCHIVE_FILES, MAX_ARCHIVE_EXPANDED_BYTES)?
+    let names: Vec<str> = []
+    let contents = std.buf.new<std.json.Value>()
+    for i in 0..archive.entries.len() {
+        names.push(archive.entries[i].name())
+        let outcome = try read_archive_json(archive, i)
+        match outcome {
+            .Ok(bytes) => contents.push(json_bytes(bytes.view_of()))
+            .Err(problem) => contents.push(problem_json(problem))
+        }
+    }
+    let out = std.json.object()
+    put(mut out, "names", json_names(names))
+    put(mut out, "contents", .List { items: contents })
+    put(mut out, "strict", members_json(archive, true))
+    put(mut out, "lenient", members_json(archive, false))
+    let outcome = try read_data_model(data, mut budget)
+    match outcome {
+        .Ok(bytes) => put(mut out, "data_model", json_bytes(bytes.view_of()))
+        .Err(problem) => put(mut out, "data_model", problem_json(problem))
+    }
+    out.finish()
+}
+
+priv fn run_layout(data: [u8]) -> std.json.Value fails { PbixModelError } {
+    let layout = decode_layout_bytes(data)?
+    let parsed = parse_json_text(layout.text)?
+    let out = std.json.object()
+    put_text(mut out, "encoding", layout.encoding)
+    put_text(mut out, "python", format_python_json(parsed))
+    put(mut out, "clean", sanitize_layout(parsed)?)
+    out.finish()
+}
+
+priv fn run_references(request: std.json.Value) -> std.json.Value fails { PbixModelError } {
+    let measures = std.BTreeSet.new<str>()
+    for name in request_names(request, "measures")? { measures.insert(name.clone()) }
+    let columns = std.BTreeSet.new<(str, str)>()
+    let flat = request_names(request, "columns")?
+    if flat.len() % 2 != 0 { fail bad_request() }
+    for i in 0..flat.len() / 2 { columns.insert(name_pair(flat[i * 2], flat[i * 2 + 1])) }
+    let found = scan_dax_measure_references(request_text(request, "expression")?, measures, columns, text_field(request, "table"))
+    if found is .Some(names) { json_names(names.to_vec_cloned()) } else { .Null }
+}
+
+priv fn verified_json(model: std.json.Value) -> std.json.Value fails { PbixModelError } {
+    json_list(verify_measures(model)?, |item| json_names([item.table.clone(), item.name.clone(), item.reason.clone()]))
+}
+
+priv fn cells_json(values: ColumnValues) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match values {
+        .Integers(items) => for item in items { out.push(if item is .Some(value) { json_signed(value) } else { .Null }) }
+        .Floats(items) => for item in items { out.push(if item is .Some(value) { json_bits(value) } else { .Null }) }
+        .Booleans(items) => for item in items { out.push(if item is .Some(value) { .Bool { value } } else { .Null }) }
+        .Texts(items) => for item in items { out.push(if item is .Some(value) { json_text(value) } else { .Null }) }
+    }
+    out
+}
+
+priv fn table_cells(table: std.json.Value, parts: ModelParts, mut budget: DecodeBudget) -> std.json.Value needs { std.sys.Clock, std.tasks.Tasks } fails { PbixModelError } {
+    let name = text_field(table, "name") ?? fail bad_schema()
+    let specs = column_specs(name, list_field(table, "columns") ?? fail bad_schema(), parts.endpoints)?
+    let out = std.json.object()
+    if specs.is_empty() { return out.finish() }
+    let decoders = build_decoders(name, specs, parts, mut budget)?
+    let cells: Vec<Vec<std.json.Value>> = []
+    for _ in specs { cells.push([]) }
+    let lengths = decoders[0].segment_lengths()
+    for segment in 0..lengths.len() {
+        for batch in segment_batches(decoders, mut specs, segment, lengths[segment], budget)? {
+            for i in 0..batch.len() {
+                for cell in cells_json(batch[i]) { cells[i].push(cell.clone()) }
+            }
+        }
+    }
+    for i in 0..specs.len() { put(mut out, specs[i].name, json_list(cells[i], |cell| cell.clone())) }
+    out.finish()
+}
+
+priv fn dataset_json(dataset: MaterializedDataset) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "name", dataset.name)
+    put(mut out, "schema", json_list(dataset.schema, |column| json_names([column.name.clone(), column.data_type.clone()])))
+    put(mut out, "rows", number(dataset.row_count))
+    put(mut out, "types", json_names(dataset.column_types))
+    put(mut out, "whole_days", json_names(dataset.whole_day_columns.to_vec_cloned()))
+    out.finish()
+}
+
+priv fn replay_limits(request: std.json.Value) -> HydrationLimits {
+    let limits = HydrationLimits { max_memory_bytes: REPLAY_MEMORY_BYTES }
+    let .Some(given) = request.get_view("limits") else { return limits }
+    if given.get_view("max_rows") is .Some(value) { limits.max_rows = value.as_u64() ?? 0 }
+    if given.get_view("max_cells") is .Some(value) { limits.max_cells = value.as_u64() ?? 0 }
+    if given.get_view("max_decoder_calls") is .Some(value) { limits.max_decoder_calls = value.as_u64() ?? 0 }
+    if given.get_view("max_output_bytes") is .Some(value) { limits.max_output_bytes = value.as_u64() ?? 0 }
+    if given.get_view("max_memory_bytes") is .Some(value) { limits.max_memory_bytes = value.as_u64() ?? 0 }
+    limits
+}
+
+priv fn run_model(request: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let data = request_bytes(request, "data")?
+    let limits = replay_limits(request)
+    let decoded = decode_pbix_model(data.view_of(), limits, .Some("/staging"))?
+    let budget = DecodeBudget.new(limits)?
+    let opened = open_model(read_data_model(data.view_of(), mut budget)?, limits, mut budget)?
+    let tables = std.json.object()
+    for table in list_field(opened.model, "tables") ?? fail bad_schema() {
+        put(mut tables, text_field(table, "name") ?? "", table_cells(table, opened.parts, mut budget)?)
+    }
+    let datasets = std.buf.new<std.json.Value>()
+    for name in decoded.hydration.datasets.keys_cloned() {
+        if decoded.hydration.datasets.get_cloned(name) is .Some(dataset) { datasets.push(dataset_json(dataset)) }
+    }
+    let out = std.json.object()
+    put(mut out, "model", decoded.model)
+    put(mut out, "counts", json_numbers(decoded.row_counts))
+    put(mut out, "scan", decoded.hydration.model_scan.to_json_value())
+    put(mut out, "datasets", .List { items: datasets })
+    put(mut out, "cells", tables.finish())
+    out.finish()
+}
+
+priv fn problem_json(problem: PbixModelError) -> std.json.Value {
+    let out = std.json.object()
+    put_text(mut out, "code", problem.code.as_code())
+    put_text(mut out, "detail", problem.detail)
+    out.finish()
+}
+
+priv fn dispatch(request: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let budget = DecodeBudget.new(replay_limits(request))?
+    match request_text(request, "op")? {
+        "xpress8" => {
+            let data = request_bytes(request, "data")?
+            let size = request_number(request, "size")?
+            let chunked = request_flag(request, "chunked")
+            let plain = if chunked { xpress8_decompress_chunked(data.view_of(), size, mut budget)? } else { xpress8_decompress(data.view_of(), size, mut budget)? }
+            json_bytes(plain.view_of())
+        }
+        "xpress9" => run_xpress9(request)?
+        "huffman" => run_huffman(request, mut budget)?
+        "idfmeta" => json_list(parse_idfmeta(request_bytes(request, "data")?.view_of())?, |meta| segment_meta_json(meta))
+        "idf" => json_list(parse_idf(request_bytes(request, "data")?.view_of(), budget)?, |segment| segment_json(segment))
+        "hidx" => hidx_json(parse_hidx_table(request_bytes(request, "data")?.view_of(), budget)?)
+        "dictionary" => dictionary_json(parse_dictionary(request_bytes(request, "data")?.view_of(), mut budget)?)
+        "abf" => run_abf(request_bytes(request, "data")?, mut budget)?
+        "metadata" => run_metadata(request)?
+        "archive" => run_archive(request_bytes(request, "data")?.view_of(), mut budget)?
+        "layout" => run_layout(request_bytes(request, "data")?.view_of())?
+        "references" => run_references(request)?
+        "measures" => verified_json(request.get_view("model") ?? fail bad_request())?
+        "model" => run_model(request)?
+        "import_file" => run_import(request)?
+        _ => fail bad_request()
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.json.object()
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        let outcome = try answer(input)
+        match outcome {
+            .Ok(value) => put(mut out, "ok", value)
+            .Err(problem) => put(mut out, "error", problem_json(problem))
+        }
+    }
+    let result = std.bytes.Bytes.new()
+    result.push_str(out.finish().encode())
+    result
+}
+
+priv fn answer(input: [u8]) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PbixModelError } {
+    let text = std.text.from_utf8_slice(input) catch { _ => fail bad_request() }
+    dispatch(parse_document(text)?)?
+}

@@ -1,0 +1,193 @@
+namespace dv.powerbi_compiler
+
+priv struct Page {
+    page_id: str
+    name: str
+    width: f64
+    height: f64
+    visuals: Vec<PageVisual>
+    conditions: Vec<Cond>
+    rules: Vec<Rule>
+    navigations: Vec<std.json.Value>
+    drills: Vec<std.json.Value>
+}
+
+priv fn page_id_of(node: Node) -> str { if node.page_id.is_empty() { node.name.clone() } else { node.page_id.clone() } }
+
+priv fn slicer_target(roles: Vec<RoleRef>) -> str {
+    for entry in roles {
+        if entry.role == "filter_target" {
+            if !entry.reference.is_empty() { return entry.reference.clone() }
+            break
+        }
+    }
+    for entry in roles { if entry.reference.starts_with("field:") { return entry.reference.clone() } }
+    ""
+}
+
+priv fn default_slicer_targets(name: str, explicit: Vec<Rule>, visuals: Vec<PageVisual>) -> Vec<str> {
+    let decided = std.BTreeMap.new<str, ()>()
+    for rule in explicit {
+        if rule.source == name { for target in rule.targets { decided.insert(target.clone(), ()) } }
+    }
+    let targets: Vec<str> = []
+    for visual in visuals {
+        if visual.spec.name != name && !decided.contains(visual.spec.name) { targets.push(visual.spec.name.clone()) }
+    }
+    targets
+}
+
+priv fn cross_filters(spec: Spec) -> bool { spec.kind != "slicer" && !is_undrawn(spec) && !spec.roles.is_empty() }
+
+priv fn has_field(roles: Vec<RoleRef>) -> bool {
+    for entry in roles { if entry.reference.starts_with("field:") { return true } }
+    false
+}
+
+priv fn default_chart_targets(name: str, explicit: Vec<Rule>, visuals: Vec<PageVisual>) -> Vec<str> {
+    let undecided = default_slicer_targets(name, explicit, visuals)
+    let out: Vec<str> = []
+    for visual in visuals {
+        if cross_filters(visual.spec) && undecided.contains(visual.spec.name) { out.push(visual.spec.name.clone()) }
+    }
+    out
+}
+
+priv fn add_explicit_rules(explicit: Vec<Rule>, mut interactions: Vec<InteractionSpec>) {
+    for rule in explicit {
+        if rule.behavior == "none" { continue }
+        for target in rule.targets {
+            interactions.push(InteractionSpec {
+                name: "${rule.rule_id}->$target",
+                source: rule.source.clone(),
+                target: target.clone(),
+                kind: rule.behavior.clone(),
+                data_role: "",
+            })
+        }
+    }
+}
+
+priv fn page_rules(explicit: Vec<Rule>, page_id: str, visuals: Vec<PageVisual>, tables: Tables, mut interactions: Vec<InteractionSpec>, mut state: State) -> Vec<Rule> {
+    add_explicit_rules(explicit, mut interactions)
+    let rules = explicit.clone()
+    for visual in visuals {
+        if visual.spec.kind != "slicer" { continue }
+        let name = visual.spec.name.clone()
+        let data_role = slicer_target(visual.spec.roles)
+        if data_role.is_empty() { continue }
+        let targets = default_slicer_targets(name, explicit, visuals)
+        if targets.is_empty() { continue }
+        for target in targets {
+            interactions.push(InteractionSpec { name: "$name->$target", source: name.clone(), target: target.clone(), kind: "filter", data_role: data_role.clone() })
+        }
+        rules.push(Rule { rule_id: "$name::cross", source: name.clone(), targets, behavior: "filter" })
+        note(mut state, "page ${repr(tables, page_id)}: default slicer->visual cross-filtering applied for ${repr(tables, name)}; no explicit PBIR source rule exists")
+    }
+    for visual in visuals {
+        if !cross_filters(visual.spec) || !has_field(visual.spec.roles) { continue }
+        let name = visual.spec.name.clone()
+        let targets = default_chart_targets(name, explicit, visuals)
+        if targets.is_empty() { continue }
+        for target in targets {
+            interactions.push(InteractionSpec { name: "$name->$target", source: name.clone(), target: target.clone(), kind: "filter", data_role: "" })
+        }
+        rules.push(Rule { rule_id: "$name::cross", source: name, targets, behavior: "filter" })
+    }
+    rules
+}
+
+priv fn page_actions(request: Request, index: Index, page_ids: std.BTreeMap<str, ()>, toggles: Toggles, mut page: Page, mut interactions: Vec<InteractionSpec>, mut state: State) {
+    for i in 0..page.visuals.len() {
+        let name = page.visuals[i].spec.name.clone()
+        let node_index = page.visuals[i].node_index
+        for (slot, source) in visual_actions(request.nodes[node_index].raw) {
+            let action = lower_action(source, page_ids, index.tokens, toggles, (node_index, slot)) catch {
+                Refusal { reason } => {
+                    note(mut state, "$name: PBIX action not lowered: $reason")
+                    continue
+                }
+            }
+            if action.kind == "drillthrough" {
+                page.drills.push(drill_json(name, action))
+                continue
+            }
+            if action.kind == "page_nav" {
+                interactions.push(InteractionSpec { name: "$name::action", source: name.clone(), target: (action.target ?? "").clone(), kind: "page_navigation", data_role: "" })
+            }
+            page.navigations.push(navigation_json(name, slot, action))
+        }
+    }
+}
+
+priv fn page_level_filters(request: Request, page_index: u64, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
+    let scope = FilterScopeArgs { scope: "page", targets: [], interactive: false, filter_id: "" }
+    for filter_index in children_of(request, page_index, "filter") {
+        subtree.insert(filter_index, ())
+        if filter_conditions(request.nodes[filter_index], scope, request.tables, mut state)? is .Some(lowered) {
+            for condition in lowered { page.conditions.push(condition.clone()) }
+        } else {
+            for visual in page.visuals { block(mut state, visual.spec.name, "page filter has no exact query translation") }
+        }
+        record_raw(request.nodes[filter_index], filter_index, page.page_id, .None, mut state)
+    }
+}
+
+priv fn slicer_filter_targets(rules: Vec<Rule>, spec: Spec) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.kind != "slicer" { return out }
+    for rule in rules {
+        if rule.source == spec.name && rule.behavior == "filter" { for target in rule.targets { out.push(target.clone()) } }
+    }
+    out
+}
+
+priv fn visual_level_filters(request: Request, mut page: Page, mut subtree: std.BTreeMap<u64, ()>, mut state: State) fails { Fail } {
+    let reason = "visual filter has no exact query translation"
+    for i in 0..page.visuals.len() {
+        let name = page.visuals[i].spec.name.clone()
+        let targets = slicer_filter_targets(page.rules, page.visuals[i].spec)
+        for filter_index in children_of(request, page.visuals[i].node_index, "filter") {
+            subtree.insert(filter_index, ())
+            let selection = at(request.nodes[filter_index].raw, ["selection"]).as_bool() ?? false
+            let scope = if selection {
+                FilterScopeArgs { scope: "page", targets: targets.clone(), interactive: true, filter_id: name.clone() }
+            } else {
+                FilterScopeArgs { scope: "visual", targets: [name.clone()], interactive: false, filter_id: "" }
+            }
+            if filter_conditions(request.nodes[filter_index], scope, request.tables, mut state)? is .Some(lowered) {
+                for condition in lowered { page.conditions.push(condition.clone()) }
+            } else {
+                for target in scope.targets { block(mut state, target, reason) }
+            }
+            record_raw(request.nodes[filter_index], filter_index, page.page_id, .Some(name.clone()), mut state)
+        }
+    }
+}
+
+priv fn compile_page(
+    request: Request, index: Index, page_index: u64, page_ids: std.BTreeMap<str, ()>, toggles: Toggles, mut interactions: Vec<InteractionSpec>, mut subtree: std.BTreeMap<u64, ()>, mut state: State,
+) -> Page fails { Fail } {
+    tick(mut state.work)?
+    let node = request.nodes[page_index].clone()
+    let page_id = page_id_of(node)
+    let visuals: Vec<PageVisual> = []
+    let natives = std.BTreeMap.new<str, str>()
+    let groups = std.BTreeMap.new<str, std.json.Value>()
+    for visual_index in children_of(request, page_index, "visual") {
+        groups.insert(request.nodes[visual_index].visual_id.clone(), request.nodes[visual_index].raw.clone())
+    }
+    for visual_index in children_of(request, page_index, "visual") {
+        let visual = page_visual(request, index, visual_index, page_id, groups, toggles, mut state)?
+        natives.insert(visual.native_id.clone(), visual.spec.name.clone())
+        visuals.push(visual)
+    }
+    let explicit = cross_filter_rules(node, page_id, natives, request.tables, mut state)?
+    let rules = page_rules(explicit, page_id, visuals, request.tables, mut interactions, mut state)
+    let page = Page { page_id, name: node.name.clone(), width: node.width, height: node.height, visuals, conditions: [], rules, navigations: [], drills: [] }
+    page_actions(request, index, page_ids, toggles, mut page, mut interactions, mut state)
+    page_level_filters(request, page_index, mut page, mut subtree, mut state)?
+    visual_level_filters(request, mut page, mut subtree, mut state)?
+    if page.page_id.is_empty() { fail value_error("page_id must be a non-empty string") }
+    page
+}

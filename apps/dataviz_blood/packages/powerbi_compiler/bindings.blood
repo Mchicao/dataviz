@@ -1,0 +1,206 @@
+namespace dv.powerbi_compiler
+
+priv fn resolve_projection_ref(index: Index, name: str) -> Option<str> {
+    let clean = dv.pycompat.strip(name)
+    if clean.is_empty() { return .None }
+    if index.metric_names.contains(clean) { return .Some("measure:$clean") }
+    if index.field_names.contains(clean) { .Some("field:$clean") } else { .None }
+}
+
+priv fn legacy_projections(node: Node) -> Vec<PbirBinding> {
+    let pairs: Vec<PbirBinding> = []
+    let roles = keys_of(node.projections)
+    for i in 0..roles.len() {
+        for item in items_of(member_at(node.projections, i)) {
+            let reference = at(item, ["queryRef"])
+            if !truthy(reference) { reference = at(item, ["ref"]) }
+            if reference is .Str(text) {
+                if !is_blank(text) { pairs.push(PbirBinding { role: roles[i].clone(), reference: text.clone(), aggregate: .None }) }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn known_aggregate(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count_distinct" | "min" | "max" | "count" => true,
+        _ => false,
+    }
+}
+
+priv fn pbix_level(item: std.json.Value, tokens: Tokens) -> Option<Column> {
+    let entity = text_at(item, ["entity"])?
+    let hierarchy = text_at(item, ["hierarchy"])?
+    let level = text_at(item, ["property"])?
+    let variation = at(item, ["variation"])
+    let key: Vec<str> = [entity.clone(), hierarchy.clone(), level.clone()]
+    if !variation.is_null() {
+        if text_at(item, ["date_table"]) is .Some(table) {
+            key = [table.clone(), hierarchy, level]
+        } else {
+            let source = items_of(variation)
+            if source.len() != 2 { return .None }
+            key = [entity, source[0].as_str()?, source[1].as_str()?, hierarchy, level]
+        }
+    }
+    tokens.levels.get_cloned(level_key(key)) ?? .None
+}
+
+priv fn pbix_role(item: std.json.Value, kind: str, index: Index, raw: std.json.Value) -> Option<RoleRef> {
+    let .Some(entity) = text_at(item, ["entity"]) else { return .None }
+    let .Some(name) = text_at(item, ["property"]) else { return .None }
+    let .Some(source_role) = text_at(item, ["role"]) else { return .None }
+    let .Some(role) = mapped_role(std.text.ascii_lower_str(source_role), kind, raw) else { return .None }
+    let operation = at(item, ["aggregation"])
+    let aggregate = operation.as_str()
+    if !operation.is_null() && !known_aggregate(aggregate ?? "") { return .None }
+    let .Some(source_kind) = text_at(item, ["kind"]) else { return .None }
+    if source_kind == "Measure" {
+        let owner = index.measures.get_cloned(name)
+        if aggregate.is_some() || !(owner is .Some(table) && table == entity) { return .None }
+        return .Some(RoleRef { role, reference: "measure:$name", aggregate })
+    }
+    let column = Column { entity, name }
+    if source_kind == "HierarchyLevel" {
+        let .Some(level) = pbix_level(item, index.tokens) else { return .None }
+        column = level
+    } else if source_kind != "Column" {
+        return .None
+    }
+    let .Some(token) = field_token(index.tokens, column.entity, column.name, true) else { return .None }
+    .Some(RoleRef { role, reference: "field:$token", aggregate })
+}
+
+priv fn pbix_roles(items: Vec<std.json.Value>, kind: str, index: Index, raw: std.json.Value) -> Vec<RoleRef> {
+    let roles: Vec<RoleRef> = []
+    for item in items {
+        let .Some(found) = pbix_role(item, kind, index, raw) else { return [] }
+        add_role(mut roles, found.role, found.reference, found.aggregate)
+    }
+    roles
+}
+
+priv fn visual_roles(node: Node, label: str, kind: str, index: Index, tables: Tables, mut state: State) -> Vec<RoleRef> fails { Fail } {
+    let physical = pbir_bindings(node.raw, index.tokens)?
+    let is_physical = physical.is_some()
+    let pairs = physical ?? legacy_projections(node)
+    let roles: Vec<RoleRef> = []
+    for pair in pairs {
+        let .Some(neutral) = mapped_role(lowered(tables, pair.role)?, kind, node.raw) else {
+            note(mut state, "$label: projection role ${repr(tables, pair.role)} has no neutral mapping; skipped")
+            continue
+        }
+        let found: Option<str> = if is_physical { .Some(pair.reference.clone()) } else { resolve_projection_ref(index, normalize_queryref(pair.reference, tables)?) }
+        let .Some(resolved) = found else {
+            note(mut state, "$label: projection ${repr(tables, pair.role)} -> ${repr(tables, pair.reference)} not resolvable against model; skipped")
+            continue
+        }
+        let repeated = resolved.is_empty()
+        for entry in roles { if (entry.role == neutral || entry.role.starts_with("${neutral}_")) && entry.reference == resolved && entry.aggregate == pair.aggregate { repeated = true } }
+        if !repeated { add_role(mut roles, neutral, resolved, pair.aggregate) }
+    }
+    roles
+}
+
+priv fn sort_reference_kind(field: std.json.Value) -> bool {
+    if !object_of_size(field, 1) { return false }
+    match keys_of(field)[0] {
+        "Aggregation" | "Column" | "GroupRef" | "HierarchyLevel" | "Measure" => true,
+        _ => false,
+    }
+}
+
+priv fn sort_direction(item: std.json.Value) -> Option<str> {
+    match text_at(item, ["direction"]) ?? "" {
+        "Ascending" => .Some("asc"),
+        "Descending" => .Some("desc"),
+        _ => .None,
+    }
+}
+
+priv fn is_projected(field: std.json.Value, fields: Vec<std.json.Value>) -> bool {
+    for candidate in fields { if py_eq(field, candidate) { return true } }
+    false
+}
+
+priv fn matches_roles(roles: Vec<RoleRef>, reference: str, aggregate: Option<str>) -> bool {
+    let matched = false
+    for entry in roles {
+        if entry.reference == reference {
+            if entry.aggregate != aggregate { return false }
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn sorted_column(field: std.json.Value) -> Option<(str, str)> {
+    let inner = if field.get_view("Aggregation").is_some() { at(field, ["Aggregation", "Expression"]) } else { field.clone() }
+    let body = if inner.get_view("Column").is_some() { at(inner, ["Column"]) } else { at(inner, ["Measure"]) }
+    let .Some(entity) = text_at(body, ["Expression", "SourceRef", "Entity"]) else { return .None }
+    let .Some(name) = text_at(body, ["Property"]) else { return .None }
+    .Some((entity.clone(), name.clone()))
+}
+
+priv fn is_not_shown(field: std.json.Value, shown: Vec<std.json.Value>) -> bool {
+    let .Some(sorted) = sorted_column(field) else { return false }
+    for other in shown {
+        let .Some(found) = sorted_column(other) else { return false }
+        if found == sorted { return false }
+    }
+    true
+}
+
+priv fn pbir_sort_keys(request: Request, raw: std.json.Value, roles: Vec<RoleRef>, kind: str, label: str, tokens: Tokens, mut state: State) -> Vec<SortKey> fails { Fail } {
+    let definition = at(raw, ["visual", "query", "sortDefinition"])
+    if !has_explicit_sort(definition) {
+        if is_bar(kind) { note(mut state, "$label: Power BI implicit sort is unavailable; input order preserved") }
+        return []
+    }
+    let fields = query_state_fields(raw)?
+    let sort = at(definition, ["sort"])
+    let entries: Vec<std.json.Value> = if sort.is_array() { items_of(sort) } else { [.Null] }
+    let keys: Vec<SortKey> = []
+    let identities = std.BTreeMap.new<str, ()>()
+    for item in entries {
+        tick(mut state.work)?
+        let field = at(item, ["field"])
+        let direction = sort_direction(item)
+        if direction.is_some() && is_not_shown(field, fields) {
+            if kind == "kpi" && has(field, "Measure") {
+                let measure = after_colon(pbir_reference(field, tokens)?)
+                if sortable_measure(request, measure, mut state.work)? {
+                    add_trend_sort(mut keys, roles, measure, direction ?? "")
+                } else {
+                    note_unsorted_trend(mut state, label)
+                }
+                continue
+            }
+            note(mut state, "$label: a sort by a field that is not in the visual is not applied")
+            continue
+        }
+        let accepted = direction.is_some() && sort_reference_kind(field) && is_projected(field, fields)
+        if accepted {
+            let reference = pbir_reference(field, tokens)?
+            accepted = matches_roles(roles, reference, pbir_aggregate(field)?)
+            if accepted {
+                let earlier = key_on(keys, reference)
+                if earlier is .Some(key) { if key.measure.is_some() { continue } }
+                keys.push(SortKey { reference, direction: direction ?? "", measure: .None })
+            }
+        }
+        if !accepted {
+            note(mut state, "$label: unsupported PBIR sort preserved in SourceAST; no partial order applied")
+            block(mut state, label, SORT_UNTRANSLATED)
+            return []
+        }
+    }
+    for key in keys { identities.insert(key.reference.clone(), ()) }
+    if identities.len() != keys.len() {
+        note(mut state, "$label: repeated PBIR sort key preserved in SourceAST; no partial order applied")
+        block(mut state, label, SORT_UNTRANSLATED)
+        return []
+    }
+    keys
+}

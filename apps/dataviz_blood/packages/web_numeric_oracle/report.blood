@@ -1,0 +1,128 @@
+namespace dv.web_numeric_oracle
+
+priv struct Verdict {
+    id: str
+    page: str
+    kind: str
+    status: str = "not_evaluable"
+    cause: std.json.Value = .Null
+    limitations: Vec<str> = []
+    checked: u64 = 0
+    groups: u64 = 0
+    differences: Vec<str> = []
+    detail: str = ""
+}
+
+priv fn strings(items: Vec<str>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items { out.push(string(item.clone())) }
+    .List(out)
+}
+
+priv fn verdict_json(v: Verdict, detail: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("visual_id", string(v.id.clone()))
+    out.push("page", string(v.page.clone()))
+    out.push("kind", string(v.kind.clone()))
+    out.push("status", string(v.status.clone()))
+    out.push("cause", v.cause)
+    out.push("limitations", strings(v.limitations))
+    out.push("checked_values", std.json.Value.from_u64(v.checked))
+    out.push("groups", std.json.Value.from_u64(v.groups))
+    out.push("differences", strings(v.differences))
+    if detail { out.push("detail", string(v.detail.clone())) }
+    out.finish()
+}
+
+priv const STATES: [str; 3] = ["match", "mismatch", "not_evaluable"]
+
+priv fn counts_json(totals: [u64]) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..3u64 { out.push(STATES[i], std.json.Value.from_u64(totals[i])) }
+    out.finish()
+}
+
+priv fn text_or_blank(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) { return py_str(v) }
+    ""
+}
+
+priv fn evaluate_case(item: std.json.Value) -> std.json.Value fails { Rejected } {
+    let out = std.json.object()
+    out.push("case_id", required(item, "case_id", "unsupported_request")?)
+    let counts: [u64; 3] = [0, 0, 0]
+    let checked: u64 = 0
+    let groups: u64 = 0
+    let visuals = std.buf.new<std.json.Value>()
+    let status = "not_evaluable"
+    let cause: std.json.Value = .Null
+    if field(item, "missing") is .Bool(true) {
+        cause = string("falta payload.json o query_context.json")
+    } else {
+        let payload = required(item, "payload", "unsupported_request")?
+        let context = required(item, "context", "unsupported_request")?
+        let results = attr(payload, "results", std.json.object().finish())?
+        let runtime = attr(results, "visuals", std.json.object().finish())?
+        let plan = attr(payload, "plan", std.json.object().finish())?
+        for visual in iter(attr(plan, "visuals", empty())?)? {
+            if !visual.is_object() { continue }
+            let actual = attr(runtime, text_or_blank(visual, "name"), .Null)?
+            let v = evaluate(visual, actual, context)?
+            for i in 0..3u64 { if v.status == STATES[i] { counts[i] += 1 } }
+            checked += v.checked
+            groups += v.groups
+            visuals.push(verdict_json(v, false))
+        }
+        if counts[1] > 0 { status = "mismatch" }
+        else if counts[0] > 0 && checked > 0 { status = "match" }
+        else { cause = string("todos los visuales no evaluables") }
+        let keys: Vec<str> = ["payload_path", "payload_sha256", "query_context_sha256", "source_artifact", "source_sha256"]
+        for key in keys { out.push(key, required(item, key, "unsupported_request")?) }
+    }
+    out.push("status", string(move status))
+    out.push("cause", cause)
+    out.push("counts", counts_json(counts))
+    out.push("checked_values", std.json.Value.from_u64(checked))
+    out.push("groups", std.json.Value.from_u64(groups))
+    out.push("visuals", .List(visuals))
+    out.finish()
+}
+
+priv fn count(obj: std.json.Value, key: str) -> u64 fails { Rejected } {
+    let .Some(n) = field(obj, key).as_u64() else { fail reject("unsupported_request") }
+    n
+}
+
+@overflow(wrap)
+priv fn summarize(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    let generated = field(request, "generated_at")
+    if !(generated is .Str(_)) { fail reject("unsupported_request") }
+    let cases = required(request, "cases", "unsupported_request")?
+    let .List(items) = cases else { fail reject("unsupported_request") }
+    let totals: [u64; 5] = [0, 0, 0, 0, 0]
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let visuals = required(item, "visuals", "unsupported_request")?
+        let counts = required(item, "counts", "unsupported_request")?
+        if !visuals.is_array() || !counts.is_object() { fail reject("unsupported_request") }
+        totals[0] += visuals.len()
+        for j in 0..3u64 { totals[j + 1] += count(counts, STATES[j])? }
+        totals[4] += count(item, "checked_values")?
+    }
+    let sum_out = std.json.object()
+    sum_out.push("demos", std.json.Value.from_u64(items.len()))
+    sum_out.push("visuals", std.json.Value.from_u64(totals[0]))
+    for i in 0..3u64 { sum_out.push(STATES[i], std.json.Value.from_u64(totals[i + 1])) }
+    sum_out.push("checked_values", std.json.Value.from_u64(totals[4]))
+    let tolerances = std.json.object()
+    tolerances.push("relative", float(RELATIVE))
+    tolerances.push("absolute", float(ABSOLUTE))
+    let out = std.json.object()
+    out.push("schema_version", string("1.0.0"))
+    out.push("oracle", string("independent-web-stdlib-aggregate-v2-g0"))
+    out.push("generated_at", generated)
+    out.push("tolerances", tolerances.finish())
+    out.push("cases", cases)
+    out.push("totals", sum_out.finish())
+    out.finish()
+}

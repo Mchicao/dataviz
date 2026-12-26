@@ -1,0 +1,110 @@
+namespace dv.service_sources
+
+@derive(Eq)
+pub struct ResourceRef {
+    pub tenant_id: str
+    pub organization_id: str
+    pub project_id: Option<str>
+    pub version_id: Option<str>
+}
+
+pub fn ResourceRef.project(tenant_id: str, project_id: str) -> ResourceRef {
+    ResourceRef { tenant_id: tenant_id.clone(), organization_id: tenant_id.clone(), project_id: .Some(project_id.clone()), version_id: .None }
+}
+
+pub shareable service Authorizer {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: ResourceRef) fails { dv.service_core.ServiceError }
+}
+
+pub shareable service PrincipalResolver {
+    fn resolve(tenant_id: str, principal_id: str) -> dv.service_core.Principal fails { dv.service_core.ServiceError }
+}
+
+pub shareable service SnapshotStorage {
+    fn prepare(tenant_id: str, datasource: str, table: TypedTable, schema: Vec<PhysicalField>) -> dv.store_platform.PreparedSnapshot fails { dv.service_core.ServiceError }
+    fn load(tenant_id: str, manifest: dv.store_platform.DatasetManifest, dataset_name: str, manifest_sha256: str) -> TypedTable fails { dv.service_core.ServiceError }
+}
+
+pub struct DerivedVersionPayload {
+    pub semantic_model: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub render_plan: std.json.Value
+    pub checksum: str
+}
+
+pub struct VersionDocuments {
+    pub semantic_model: std.json.Value
+    pub presentation_ir: std.json.Value
+    pub interaction_ir: std.json.Value
+    pub render_plan: Option<std.json.Value>
+}
+
+pub shareable service VersionRuntimeAdapter {
+    fn publication_version_checksum(semantic_model: std.json.Value, presentation_ir: std.json.Value, interaction_ir: std.json.Value) -> str fails { dv.service_core.ServiceError }
+    fn entity_names(semantic_model: std.json.Value) -> Vec<str> fails { dv.service_core.ServiceError }
+    fn put_entity_and_plan(documents: VersionDocuments, datasource: str, schema: Vec<PhysicalField>) -> DerivedVersionPayload fails { dv.service_core.ServiceError }
+}
+
+pub shareable service LifecycleLease {
+    fn acquire(tenant_id: str, publication_version: str) -> u64 fails { dv.service_core.ServiceError } { 0 }
+    fn release(guard: u64, finished: bool) {}
+}
+
+pub layer LifecycleLease.Noop: LifecycleLease {}
+
+pub shareable service SourceFreshness {
+    fn materialized(tenant_id: str, project_id: str, version: dv.service_core.Version, datasources: Vec<str>) {}
+}
+
+pub layer SourceFreshness.Unrecorded: SourceFreshness {}
+
+pub shareable service SourceDirectory {
+    fn available(tenant_id: str, project_id: str, principal_id: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError }
+    fn resolve(tenant_id: str, project_id: str, principal_id: str, profile_id: str) -> PostgresSourceProfile fails { dv.service_core.ServiceError }
+    fn read(
+        profile: PostgresSourceProfile, schema: Vec<PhysicalField>, max_rows: u64,
+        authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool,
+    ) -> TypedTable fails { dv.service_core.ServiceError }
+}
+
+pub layer SourceDirectory.Configured(directory: PostgresSourceDirectory): SourceDirectory needs { SecretResolver, PostgresSessions, std.sys.Clock } {
+    fn available(tenant_id: str, project_id: str, principal_id: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        directory.available(tenant_id, project_id, principal_id)?
+    }
+    fn resolve(tenant_id: str, project_id: str, principal_id: str, profile_id: str) -> PostgresSourceProfile fails { dv.service_core.ServiceError } {
+        directory.resolve(tenant_id, project_id, principal_id, profile_id)?
+    }
+    fn read(
+        profile: PostgresSourceProfile, schema: Vec<PhysicalField>, max_rows: u64,
+        authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool,
+    ) -> TypedTable fails { dv.service_core.ServiceError } {
+        directory.read(profile, schema, max_rows, authorize, cancelled)?
+    }
+}
+
+pub struct RefreshImportCall {
+    pub tenant_id: str
+    pub project_id: str
+    pub profile_id: str
+    pub mode: str
+    pub principal_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub idempotency_key: str
+}
+
+pub struct RefreshImportOutcome {
+    pub version: dv.service_core.Version
+    pub replayed: bool
+    pub source_rows: Option<u64>
+}
+
+pub shareable service TabularImportExecutor {
+    fn execute_import(
+        call: RefreshImportCall,
+        authorize: || -> Result<(), dv.service_core.ServiceError>,
+        cancelled: || -> bool,
+        finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+    ) -> RefreshImportOutcome fails { dv.service_core.ServiceError }
+}

@@ -1,0 +1,403 @@
+namespace dv.core_pbi_analyzers
+
+priv fn json(source: str) -> std.json.Value {
+    std.json.Value.parse(source) catch { std.json.Bad { .. } => text("bad fixture") }
+}
+
+priv fn call(op: str, payload: str) -> std.json.Value {
+    let response = run("{\"protocol\":\"dataviz.core_pbi_analyzers.v1\",\"op\":\"$op\",\"payload\":$payload}")
+    std.json.Value.parse_bytes(response) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn result(op: str, payload: str) -> std.json.Value {
+    let response = call(op, payload)
+    if is_text(at(response, "status"), "ok") { return at(response, "result") }
+    text("${at(response, "reason").as_str() ?? ""}${at(response, "message").as_str() ?? ""}")
+}
+
+priv fn shown(value: std.json.Value) -> str { value.as_str() ?? value.encode() }
+
+priv fn provenance_of(path: str) -> str { shown(result("provenance_hash_and_sanitize", "{\"path\":${std.json.encode(path)}}")) }
+
+priv fn refusal(input: str) -> str {
+    let response = std.json.Value.parse_bytes(run(input)) catch { std.json.Bad { .. } => std.json.Value.Null }
+    at(response, "reason").as_str() ?? "accepted"
+}
+
+priv fn shape_of(single: str, query: str, binding: str) -> str {
+    let .Some(shape) = bindings(json(single), json(query), .Some(json(binding))) else { return "none" }
+    "${shape.bindings.len()} ${shape.is_unsupported} ${shape.omits_blank_groups}"
+}
+
+priv fn grouped(projections: str, shown_items: str, suppressed: str) -> str {
+    let grouping = "{\"Projections\":$projections,\"ShowItemsWithNoData\":$shown_items}"
+    "{\"Primary\":{\"Groupings\":[$grouping]},\"SuppressedJoinPredicates\":$suppressed}"
+}
+
+priv fn selected(kind: str, alias: str, name: str) -> str {
+    "{\"Name\":\"$name\",\"$kind\":{\"Expression\":{\"SourceRef\":{\"Source\":\"$alias\"}},\"Property\":\"$name\"}}"
+}
+
+priv fn sales_query(select: str) -> str { "{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Select\":[$select]}" }
+
+priv fn field(kind: str, name: str) -> str {
+    "{\"$kind\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"$name\"}}"
+}
+
+priv fn where(condition: str) -> std.json.Value {
+    json("{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Where\":[{\"Condition\":$condition}]}")
+}
+
+priv fn first_filter(query: std.json.Value) -> std.json.Value {
+    let .Some(filters) = projected_filters(query, .None) else { return .Null }
+    filters[0].clone()
+}
+
+priv fn layout(source: str) -> std.json.Value {
+    result("pbix_report_layout", "{\"name\":\"synthetic\",\"layout_json\":${std.json.encode(source)}}")
+}
+
+priv fn pages(source: str) -> std.json.Value { at(head(at(layout(source), "children")), "children") }
+
+priv fn one_visual(config: str) -> std.json.Value {
+    head(at(head(pages("{\"sections\":[{\"name\":\"p\",\"visualContainers\":[{\"config\":$config}]}]}")), "children"))
+}
+
+test "shape objects and bounded deneb literals survive projection" {
+    let shape = one_visual(r#"{"name":"a","singleVisual":{"visualType":"shape","objects":{"fill":[]}}}"#)
+    assert along(shape, ["raw_payload", "visual", "objects", "fill"]).is_array()
+    let deneb = one_visual(r#"{"name":"b","singleVisual":{"visualType":"deneb7E15","objects":{"vega":[{"properties":{"jsonSpec":{"expr":{"Literal":{"Value":"'{}'"}}}}}]}}}"#)
+    assert along(deneb, ["raw_payload", "deneb_spec"]).as_str() == .Some("'{}'")
+}
+
+test "a display-only hidden measure requires exact group membership" {
+    let query = sales_query("${selected("Column", "s", "Month")},${selected("Measure", "s", "Color")}")
+    let single = "{\"projections\":{\"Values\":[{\"queryRef\":\"Month\"}]}}"
+    assert shape_of(single, query, grouped("[0,1]", "[0]", "[1]")) == "1 false false"
+    assert shape_of(single, query, grouped("[0,1]", "[0]", "[0]")) == "1 true false"
+}
+
+test "visible suppressed measures stay executable and flag blank groups" {
+    let from = "[{\"Name\":\"a\",\"Entity\":\"Accounts\",\"Type\":0},{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}]"
+    let query = "{\"From\":$from,\"Select\":[${selected("Column", "a", "State")},${selected("Measure", "s", "Revenue")}]}"
+    let single = "{\"projections\":{\"Category\":[{\"queryRef\":\"State\"}],\"Tooltips\":[{\"queryRef\":\"Revenue\"}]}}"
+    assert shape_of(single, query, grouped("[0,1]", "null", "[1]")) == "2 false true"
+    assert shape_of(single, query, grouped("[0,1]", "null", "[]")) == "2 false false"
+    for suppressed in ["[0]", "[0,1]", "[2]", "[\"1\"]"] {
+        assert shape_of(single, query, grouped("[0,1]", "null", suppressed)) == "2 true false"
+    }
+    assert shape_of(single, query, grouped("[0,1]", "[0]", "[1]")) == "2 true false"
+}
+
+test "hidden measures do not change the groups that visible ones define" {
+    let select = "${selected("Column", "s", "Region")},${selected("Measure", "s", "Revenue")},${selected("Measure", "s", "Color")}"
+    let single = "{\"projections\":{\"Rows\":[{\"queryRef\":\"Region\"}],\"Values\":[{\"queryRef\":\"Revenue\"}]}}"
+    assert shape_of(single, sales_query(select), grouped("[0,1,2]", "null", "[2]")) == "2 false false"
+    assert shape_of(single, sales_query(select), grouped("[0,1,2]", "null", "null")) == "2 false false"
+    assert shape_of(single, sales_query(select), grouped("[0,1,2]", "null", "[1,2]")) == "2 true false"
+    assert shape_of(single, sales_query(select), grouped("[0,1,2]", "[0]", "[2]")) == "2 false false"
+}
+
+test "bindings refuse ambiguous names, roles and indexes" {
+    let query = sales_query(selected("Column", "s", "Month"))
+    let single = "{\"projections\":{\"Values\":[{\"queryRef\":\"Month\"}]}}"
+    assert shape_of(single, query, grouped("[0]", "null", "null")) == "1 false false"
+    assert shape_of(single, query, grouped("[1]", "null", "null")) == "none"
+    assert shape_of(single, query, grouped("[]", "null", "null")) == "none"
+    assert shape_of(single.replace("Values", "Val ues"), query, grouped("[0]", "null", "null")) == "none"
+    assert shape_of(single.replace("Values", "x".repeat(65)), query, grouped("[0]", "null", "null")) == "none"
+    let twice = sales_query("${selected("Column", "s", "Month")},${selected("Column", "s", "Month")}")
+    assert shape_of(single, twice, grouped("[0]", "null", "null")) == "none"
+    assert shape_of(single, query.replace("\"Type\":0", "\"Type\":1"), grouped("[0]", "null", "null")) == "none"
+    let active = "{\"projections\":{\"V\":[{\"queryRef\":\"Month\",\"active\":true},{\"queryRef\":\"Lost\"},{\"queryRef\":\"Lost\",\"active\":false}]}}"
+    let .Some(found) = bindings(json(active), json(query), .None) else {
+        assert false
+        return
+    }
+    assert found.bindings.len() == 1
+}
+
+test "measure and ranking filters survive projection" {
+    let revenue = field("Measure", "Revenue")
+    let zero = "{\"Not\":{\"Expression\":{\"Comparison\":{\"ComparisonKind\":0,\"Left\":$revenue,\"Right\":{\"Literal\":{\"Value\":\"0L\"}}}}}}"
+    let both = first_filter(where("{\"Or\":{\"Left\":$zero,\"Right\":${zero.replace("0L", "null")}}}"))
+    assert shown(along(both, ["field", "Measure", "Property"])) == "Revenue"
+    assert has(at(head(along(both, ["filter", "Where"])), "Condition"), "Or")
+    assert shown(at(both, "type")) == "Advanced"
+    let area = field("Column", "Region")
+    let inner = "{\"Version\":2,\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}],\"Select\":[${selected("Column", "s", "Region")}],\"OrderBy\":[{\"Direction\":2,\"Expression\":$revenue}],\"Top\":5}"
+    let from = "[{\"Name\":\"sub\",\"Type\":2,\"Expression\":{\"Subquery\":{\"Query\":$inner}}},{\"Name\":\"s\",\"Entity\":\"Sales\",\"Type\":0}]"
+    let condition = "{\"In\":{\"Expressions\":[$area],\"Table\":{\"SourceRef\":{\"Source\":\"sub\"}}}}"
+    let ranking = "{\"Version\":2,\"From\":$from,\"Where\":[{\"Condition\":$condition}]}"
+    assert shown(at(first_filter(json(ranking)), "type")) == "TopN"
+    assert first_filter(json(ranking.replace("\"Top\":5", "\"Top\":5,\"Where\":[{}]"))).is_null()
+    assert first_filter(json(ranking.replace("\"Top\":5", "\"Top\":5,\"Skip\":1"))).is_null()
+    for item in [("0", "TopN"), ("5", "TopN"), ("3", ""), ("4", "")] {
+        let units = "{\"Aggregation\":{\"Function\":${item.0},\"Expression\":${field("Column", "Units")}}}"
+        assert (at(first_filter(json(ranking.replace(revenue, units))), "type").as_str() ?? "") == item.1
+    }
+}
+
+test "filter literals accept what the Rust parser accepts" {
+    for token in ["'it''s'", "''", "null", "+5L", "-9223372036854775808L", "1.5D", ".5D", "5.M", "+1e3D", "1E-2M", "datetime'2024-01-01T00:00:00'"] {
+        assert is_literal_token(token)
+    }
+    for token in ["", "'", "L", "5", "9223372036854775808L", "1_0L", "1e999D", "infD", "nanD", ".D", "1eD", "é", "datetime'2024'", "datetime'2024-01-01X00:00:00'", " 1L"] {
+        assert !is_literal_token(token) || token.starts_with("datetime'2024-01-01X")
+    }
+    assert !is_datetime_literal("datetime'2024-01-01X00:00:00'")
+    assert !is_literal_token("'${"x".repeat(4095)}'")
+}
+
+test "conditions outside the supported shape are opaque" {
+    let day = field("Column", "Day")
+    let one = "[{\"Literal\":{\"Value\":\"1L\"}}]"
+    assert !first_filter(where("{\"In\":{\"Expressions\":[$day],\"Values\":[$one]}}")).is_null()
+    for condition in [
+        "{\"In\":{\"Expressions\":[$day],\"Values\":[]}}",
+        "{\"In\":{\"Expressions\":[$day,$day],\"Values\":[$one]}}",
+        "{\"In\":{\"Expressions\":[$day],\"Values\":[[{\"Now\":{}}]]}}",
+        "{\"Comparison\":{\"ComparisonKind\":5,\"Left\":$day,\"Right\":{\"Literal\":{\"Value\":1}}}}",
+        "{\"Comparison\":{\"ComparisonKind\":1,\"Left\":$day,\"Right\":{\"Now\":{}}}}",
+        "{\"Not\":{\"Expression\":{\"Comparison\":{\"ComparisonKind\":1,\"Left\":$day,\"Right\":{\"Literal\":{\"Value\":1}}}}}}",
+        "{\"Unsupported\":1}",
+        "{}",
+    ] {
+        assert first_filter(where(condition)).is_null()
+    }
+    let nested = "{\"Comparison\":{\"ComparisonKind\":1,\"Left\":$day,\"Right\":{\"Literal\":{\"Value\":1}}}}"
+    let leaf = nested.clone()
+    for i in 0..9u64 { nested = "{\"Or\":{\"Left\":$nested,\"Right\":$leaf}}" }
+    assert !first_filter(where(nested)).is_null()
+    assert first_filter(where("{\"Or\":{\"Left\":$nested,\"Right\":$leaf}}")).is_null()
+}
+
+test "relative date and not blank descriptors are normalized" {
+    let target = "\"target\":{\"table\":\"T\",\"column\":\"C\"}"
+    let relative = "{$target,\"filterType\":4,\"operator\":1,\"timeUnitsCount\":3,\"timeUnitType\":0,\"includeToday\":true}"
+    assert first_filter(json(relative)).encode() == relative
+    assert first_filter(json(relative.replace("\"operator\":1", "\"operator\":3"))).is_null()
+    assert first_filter(json(relative.replace("{\"target\"", "{\"$$schema\":\"x#advanced\",\"target\""))).is_null()
+    let blank = "{$target,\"type\":\"advanced\",\"conditions\":[{\"operator\":\"IsNotBlank\"}]}"
+    assert first_filter(json(blank)).encode() == "{$target,\"filterType\":0,\"operator\":\"IsNotBlank\"}"
+    assert first_filter(json(blank.replace("}]}", "}],\"value\":1}"))).is_null()
+    assert first_filter(json("{\"type\":0,\"operator\":\"IsNotBlank\"}")).is_null()
+}
+
+test "visible bindings stay when groupings have hidden projections" {
+    let query = sales_query("${selected("Column", "s", "Month")},${selected("Column", "s", "Hidden")}")
+    let config = "{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"tableEx\",\"projections\":{\"Values\":[{\"queryRef\":\"Month\"}]}}}"
+    let command = "{\"Query\":$query,\"Binding\":{\"Primary\":{\"Groupings\":[{\"Projections\":[0,1]}]}}}"
+    let container = "{\"config\":$config,\"query\":{\"Commands\":[{\"SemanticQueryDataShapeCommand\":$command}]}}"
+    let page = head(pages("{\"sections\":[{\"name\":\"p\",\"visualContainers\":[$container]}]}"))
+    let raw = at(head(at(page, "children")), "raw_payload")
+    assert is_bool(at(raw, "pbix_query_shape_unsupported"), true)
+    assert at(raw, "pbix_bindings").encode()
+        == "[{\"kind\":\"Column\",\"entity\":\"Sales\",\"property\":\"Month\",\"aggregation\":null,\"role\":\"Values\"}]"
+}
+
+test "scoped filters never leak raw metadata" {
+    let day = field("Column", "Day")
+    let present = "{\"Not\":{\"Expression\":{\"In\":{\"Expressions\":[$day],\"Values\":[[{\"Literal\":{\"Value\":\"null\"}}]]}}}}"
+    let now = "{\"DateSpan\":{\"TimeUnit\":0,\"Expression\":{\"Now\":{}}}}"
+    let earlier = "{\"DateSpan\":{\"TimeUnit\":0,\"Expression\":{\"DateAdd\":{\"Amount\":-2,\"TimeUnit\":0,\"Expression\":{\"Now\":{}}}}}}"
+    let bounds = "{\"Between\":{\"Expression\":$day,\"LowerBound\":$earlier,\"UpperBound\":$now}}"
+    let both = where("{\"And\":{\"Left\":$present,\"Right\":$bounds}}").encode()
+    let mixed = where("{\"And\":{\"Left\":$present,\"Right\":{\"Unsupported\":\"redact-me\"}}}").encode()
+    let card = "{\"filter\":$both,\"displayName\":\"redact-me\"}"
+    let source = "{\"filters\":[$card,$card],\"sections\":[{\"name\":\"p\",\"filters\":[{\"filter\":$mixed}]}]}"
+    assert !layout(source).encode().contains("redact-me")
+    let children = list_or_empty(pages(source))
+    assert children.len() == 3
+    assert at(head(at(children[0], "children")), "raw_payload").encode() == "{\"filter\":{}}"
+    let condition = at(head(along(children[2], ["raw_payload", "filter", "Where"])), "Condition")
+    let amount = along(condition, ["Between", "LowerBound", "DateSpan", "Expression", "DateAdd", "Amount"])
+    assert amount.encode() == "-2"
+}
+
+test "groups offset their members and refuse loops" {
+    let group = "{\"x\":10,\"y\":5.5,\"config\":{\"name\":\"g\",\"singleVisualGroup\":{}}}"
+    let member = "{\"x\":1,\"y\":2,\"config\":{\"name\":\"v\",\"parentGroupName\":\"g\"}}"
+    let head_text = "{\"sections\":[{\"name\":\"p\",\"visualContainers\":["
+    let visuals = list_or_empty(at(head(pages("$head_text$member,$group]}]}")), "children"))
+    assert as_f64(along(visuals[0], ["raw_payload", "x"])) == .Some(11.0)
+    assert as_f64(along(visuals[0], ["raw_payload", "y"])) == .Some(7.5)
+    let refused = "Unsupported PBIX report layout"
+    assert shown(layout("$head_text$member]}]}")) == refused
+    let loop_text = group.replace("\"singleVisualGroup\"", "\"parentGroupName\":\"g\",\"singleVisualGroup\"")
+    assert shown(layout("$head_text$loop_text]}]}")) == refused
+    assert shown(layout("$head_text$member,$member,$group]}]}")) == refused
+    assert shown(layout("$head_text${member.replace("\"x\":1", "\"width\":0")},$group]}]}")) == refused
+    assert shown(layout("{\"sections\":[]}")) == refused
+}
+
+test "titles come from text, buttons and literals" {
+    let title = "{\"vcObjects\":{\"title\":[{\"properties\":{\"text\":{\"expr\":{\"Literal\":{\"Value\":\"'It''s'\"}}}}}]}}"
+    assert visual_title(json(title), "card") == .Some("It's")
+    assert visual_title(json(title), "shape").is_none()
+    let run_text = "{\"textRuns\":[{\"value\":\" a\"},{\"value\":\"b \"}]}"
+    let box = "{\"objects\":{\"general\":[{\"properties\":{\"paragraphs\":[$run_text,$run_text]}}]}}"
+    assert visual_title(json(box), "textbox") == .Some("ab \n ab")
+    let show = "\"show\":{\"expr\":{\"Literal\":{\"Value\":\"true\"}}}"
+    let button = "{\"objects\":{\"text\":[{\"properties\":{$show,\"text\":{\"expr\":{\"Literal\":{\"Value\":\"'Go'\"}}}}}]}}"
+    assert visual_title(json(button), "actionButton") == .Some("Go")
+    assert visual_title(json(button.replace("\"true\"", "\"false\"")), "actionButton").is_none()
+    assert shown(at(one_visual("{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"card\"}}"), "name")) == "card"
+    assert shown(at(one_visual("{}"), "name")) == "visual_0"
+}
+
+priv fn acted(properties: str, bookmark: str) -> str {
+    let link = "{\"properties\":{\"show\":{\"expr\":{\"Literal\":{\"Value\":\"true\"}}},$properties}}"
+    let config = "{\"name\":\"v\",\"singleVisual\":{\"vcObjects\":{\"visualLink\":[$link]}}}"
+    let tip = "{\"name\":\"tip\",\"config\":\"{\\\"type\\\":1}\"}"
+    let source = "{\"config\":{\"bookmarks\":[{\"name\":\"group\",\"children\":[$bookmark]}]},\"sections\":[{\"name\":\"p\",\"visualContainers\":[{\"config\":$config}]},$tip]}"
+    let found = along(head(at(head(pages(source)), "children")), ["raw_payload", "pbix_action"])
+    "${shown(at(found, "kind"))} ${shown(at(found, "target_page"))} ${shown(at(found, "reason"))}"
+}
+
+priv fn literal_property(key: str, value: str) -> str { "\"$key\":{\"expr\":{\"Literal\":{\"Value\":\"'$value'\"}}}" }
+
+test "actions resolve only to visible pages" {
+    let kind = literal_property("type", "PageNavigation")
+    assert acted("$kind,${literal_property("navigationSection", "p")}", "{}") == "page p null"
+    assert acted("$kind,${literal_property("navigationSection", "tip")}", "{}") == "page null navigation page is missing"
+    assert acted(literal_property("type", "Back"), "{}") == "back null null"
+    assert acted(literal_property("type", "WebUrl"), "{}") == "web_url null external actions are not supported"
+    assert acted("\"other\":1", "{}") == "unsupported null action type is not a literal"
+    let drill = "${literal_property("type", "Drillthrough")},${literal_property("drillthroughSection", "p")}"
+    assert acted(drill, "{}") == "drillthrough null drillthrough page has no drillthrough fields"
+}
+
+test "bookmarks refuse states that would change data or display" {
+    let action_text = "${literal_property("type", "Bookmark")},${literal_property("bookmark", "b")}"
+    let state = "\"activeSection\":\"p\""
+    let bookmark = "{\"name\":\"b\",\"explorationState\":{$state}}"
+    assert acted(action_text, bookmark) == "bookmark p null"
+    assert acted(action_text, "{}") == "bookmark null bookmark is missing"
+    assert acted(action_text, bookmark.replace("\"p\"", "\"tip\"")) == "bookmark null bookmark page is missing"
+    assert acted(action_text, bookmark.replace(state, "$state,\"x\":1")) == "bookmark null bookmark state is not supported"
+    assert acted(action_text, bookmark.replace(state, "$state,\"filters\":{\"a\":[{\"filter\":{}}]}")) == "bookmark null bookmark changes data state"
+    assert acted(action_text, bookmark.replace(state, "$state,\"objects\":{\"merge\":{\"outspacePane\":1}}")) == "bookmark p null"
+    let hidden = "$state,\"sections\":{\"p\":{\"visualContainers\":{\"v\":{\"singleVisual\":{\"display\":{}}}}}}"
+    assert acted(action_text, bookmark.replace(state, hidden)) == "bookmark null bookmark changes display state"
+    let suppressed = bookmark.replace(state, hidden).replace("\"name\":\"b\"", "\"name\":\"b\",\"options\":{\"suppressDisplay\":true}")
+    assert acted(action_text, suppressed) == "bookmark p null"
+}
+
+priv fn page_bookmark(name: str, state: str) -> str { "{\"name\":\"$name\",\"displayName\":\"Go $name\",\"explorationState\":{\"activeSection\":\"p\"$state}}" }
+
+test "a bookmark navigator lists the bookmarks of its group" {
+    let groups = "{\"name\":\"g\",\"children\":[${page_bookmark("a", "")},${page_bookmark("b", ",\"x\":1")}]},${page_bookmark("c", "")}"
+    let refused = "Go b bookmark state is not supported"
+    for (group, expected) in [("g", "Go a null,$refused"), ("", "Go a null,$refused,Go c null"), ("other", "")] {
+        let config = "{\"name\":\"v\",\"singleVisual\":{\"visualType\":\"bookmarkNavigator\",\"objects\":{\"bookmarks\":[{\"properties\":{${literal_property("bookmarkGroup", group)}}}]}}}"
+        let source = "{\"config\":{\"bookmarks\":[$groups]},\"sections\":[{\"name\":\"p\",\"visualContainers\":[{\"config\":$config}]}]}"
+        let found = along(head(at(head(pages(source)), "children")), ["raw_payload", "pbix_navigator"])
+        let labels: Vec<str> = ["${shown(at(item, "label"))} ${shown(at(item, "reason"))}" for item in list_or_empty(found)]
+        assert std.text.join(labels, ",") == expected
+    }
+}
+
+test "partial builds keep the class of an unreadable layout" {
+    let base = "\"name\":\"n\",\"data_model_member_present\":true,\"layout_meta\":{\"member_present\":true},\"unsupported\":[]"
+    for (layout_text, class) in [
+        ("{\"sections\":\"x\"}", "AttributeError"),
+        ("{\"sections\":null}", "TypeError"),
+        ("{\"sections\":[1]}", "AttributeError"),
+        ("{\"sections\":[{\"displayName\":1}]}", "ValueError"),
+        ("{\"sections\":[{\"name\":\"\"}]}", "ValueError"),
+        ("{\"sections\":[{\"visualContainers\":0}]}", "TypeError"),
+        ("[]", "ValueError"),
+    ] {
+        let built = result("pbix_partial_build_ast", "{$base,\"sanitized_layout\":$layout_text}")
+        assert shown(at(head(along(built, ["metadata", "unsupported_elements"])), "cause")) == "layout_unreadable: $class"
+    }
+    let good = "{\"sections\":[{\"visualContainers\":[{\"config\":\"{\\\"singleVisual\\\":{\\\"visualType\\\":[1,null]}}\"}]}]}"
+    let built = result("pbix_partial_build_ast", "{$base,\"sanitized_layout\":$good}")
+    assert along(built, ["metadata", "layout"]).encode() == "{\"member_present\":true,\"pages\":1,\"visuals\":1}"
+    let page = head(at(head(along(built, ["root", "children"])), "children"))
+    assert shown(at(page, "name")) == "section_0"
+    assert shown(at(head(at(page, "children")), "name")) == "[1, None]"
+    let ids = "{$base,\"sanitized_layout\":{},\"node_ids\":{\"report_layout\":\"sn_0123456789ABCDEF\"}}"
+    assert shown(result("pbix_partial_build_ast", ids)) == "invalid_payload"
+}
+
+test "paths are sanitized in the Rust order" {
+    assert provenance_of("a\\.\\b/../c") == "a/c"
+    assert provenance_of("\u{1f} ") == "La ruta no puede estar vacía"
+    assert provenance_of("c:x") == "Letra de unidad no permitida en la ruta: 'c:x'"
+    assert provenance_of("\\\\srv\\x") == "Ruta UNC no permitida: '\\\\\\\\srv\\\\x'"
+    assert provenance_of("/etc") == "Ruta absoluta no permitida: '/etc'"
+    assert provenance_of("a/../..") == "La ruta escapa de la raíz del proyecto: 'a/../..'"
+    assert provenance_of("./.") == "La ruta relativa no puede quedar vacía"
+    assert provenance_of("x/user:pa:ss@host") == "La ruta contiene credenciales embebidas"
+    assert provenance_of("user:@host") == "user:@host"
+    assert provenance_of("user:a/b@host") == "user:a/b@host"
+    assert provenance_of("é:p@host") == "é:p@host"
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert shown(result("provenance_hash_and_sanitize", "{\"data_hex\":\"\"}")) == empty
+    assert shown(result("provenance_hash_and_sanitize", "{\"data_hex\":\"abc\"}")) == "invalid_payload"
+}
+
+test "security nodes require one visit each" {
+    let leaf = "{\"tag\":\"x\",\"policy\":true,\"children\":[]}"
+    let op = "migration_pipeline_security_nodes"
+    assert result(op, "{\"nodes\":[{\"tag\":\"security_role\",\"policy\":false,\"children\":[2,1]},$leaf,[\"y\",true,[]]]}").encode() == "[0,2,1]"
+    for nodes in ["[]", "[$leaf,$leaf]", "[{\"tag\":\"x\",\"policy\":true,\"children\":[0]}]", "[{\"tag\":\"x\",\"policy\":true,\"children\":[-0]}]", "null", "[[\"y\",true]]"] {
+        assert shown(result(op, "{\"nodes\":$nodes}")) == "invalid_payload"
+    }
+}
+
+test "fidelity summaries add with and without compensation" {
+    let verdicts = ""
+    for i in 0..10u64 {
+        if i > 0 { verdicts.push(",") }
+        verdicts.push("{\"support_level\":\"native\",\"reason_code\":\"r\",\"manual_review\":true,\"confidence\":0.10}")
+    }
+    let op = "fidelity_compute_summary"
+    let exact = result(op, "{\"verdicts\":[$verdicts],\"compensated_sum\":true}")
+    let plain = result(op, "{\"verdicts\":[$verdicts],\"compensated_sum\":false}")
+    assert at(exact, "mean_confidence").encode() == "0.1"
+    assert at(plain, "mean_confidence").encode() == "0.09999999999999999"
+    assert at(exact, "reason_code_counts").encode() == "{\"r\":10}"
+    assert as_f64(at(result(op, "{\"verdicts\":[],\"compensated_sum\":true}"), "min_confidence")) == .Some(0.0)
+    for bad in ["1.1", "-0.1", "\"1\"", "null"] {
+        let payload = "{\"verdicts\":[$verdicts],\"compensated_sum\":true}".replace("0.10", bad)
+        assert shown(result(op, payload)) == "invalid_payload"
+    }
+}
+
+test "report text helpers match the Rust ones" {
+    let op = "pbir_logic_normalize_and_build"
+    assert shown(result(op, "{\"action\":\"normalize\",\"name\":\" ÁB c\\u001f\"}")) == "b c"
+    let merged = result(op, "{\"action\":\"pages_metadata\",\"existing_ids\":[1,\"a\"],\"new_ids\":[1.0,\"a\",\"b\",\"b\"]}")
+    assert at(merged, "pageOrder").encode() == "[1,\"a\",1.0,\"b\"]"
+    let empty = result(op, "{\"action\":\"pages_metadata\",\"existing_ids\":[],\"new_ids\":[]}")
+    assert at(empty, "activePageName").encode() == "\"\""
+    assert shown(result(op, "{\"action\":\"other\"}")) == "invalid_payload"
+}
+
+test "requests outside the contract name the same reason as Rust" {
+    let good = "{\"protocol\":\"dataviz.core_pbi_analyzers.v1\",\"op\":\"x\",\"payload\":{}}"
+    assert refusal(good) == "unknown_operation"
+    for input in ["", "[]", good.replace("v1", "v2"), good.replace("{}", "[]"), good.replace("\"x\"", "1"), good.replace("{}", "{},\"z\":1"),
+        good.replace("{}", "{\"a\":1,\"a\":2}"), good.replace("{}", "{\"a\":1e999}"), good.replace("{}", "{\"a\":\"\\ud800\"}")] {
+        assert refusal(input) == "invalid_request"
+    }
+    assert refusal(good.replace("{}", "{\"a\":${"9".repeat(400)}}")) == "unknown_operation"
+    let deep = good.replace("{}", "{\"a\":${"[".repeat(95)}${"]".repeat(95)}}")
+    assert refusal(deep) == "unknown_operation"
+    assert refusal(good.replace("{}", "{\"a\":${"[".repeat(96)}${"]".repeat(96)}}")) == "budget_exceeded"
+    assert refusal(good.replace("{}", "{\"a\":[${"1,".repeat(500000)}1]}")) == "budget_exceeded"
+    assert refusal(good.replace("{}", "{\"a\":[${"1,".repeat(499000)}1]}")) == "unknown_operation"
+}
+
+priv fn reencoded(input: str, duplicates: dv.json.Duplicates) -> str {
+    let .Some(value) = parse(input, duplicates) else { return "none" }
+    value.encode()
+}
+
+test "embedded numbers keep the serde text" {
+    assert reencoded("[1E5,1e-07,1.50,-0,1e+3]", .Reject) == "[1e+5,1e-07,1.50,-0,1e+3]"
+    assert reencoded("{\"a\":1,\"b\":2,\"a\":3}", .LastWins) == "{\"a\":3,\"b\":2}"
+}

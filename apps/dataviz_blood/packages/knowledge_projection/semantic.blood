@@ -1,0 +1,107 @@
+namespace dv.knowledge_projection
+
+priv const ENTITY_KEYS: [str; 5] = ["name", "fields", "grain", "description", "hidden"]
+priv const GRAIN_KEYS: [str; 2] = ["fields", "description"]
+priv const PARAMETER_KEYS: [str; 7] = [
+    "name", "data_type", "is_set", "default_value", "allowed_values", "expression", "description",
+]
+priv const FILTER_KEYS: [str; 9] = [
+    "name", "target", "operator", "values", "applies_to", "description", "viewer_hidden", "viewer_locked", "context",
+]
+priv const RLS_KEYS: [str; 5] = ["name", "entity", "expression", "roles", "description"]
+priv const EXPRESSION_KEYS: [str; 8] = ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"]
+
+@derive(Copy)
+priv struct Node {
+    value: view std.json.Value
+    depth: u64
+}
+
+priv fn check_expression(root: std.json.Value, max_depth: u64, mut tracker: Tracker) fails { ProjectionError } {
+    let stack: Vec<Node> = [Node { value: root, depth: 1 }]
+    while !stack.is_empty() {
+        let node = stack.pop() catch { NotFound { .. } => return }
+        tick(mut tracker)?
+        if node.depth > max_depth { fail bounds("ast_depth_exceeded", "expression exceeds max_ast_depth") }
+        if !node.value.is_object() { fail invalid("invalid_expression", "expression node must be an object") }
+        check_keys(node.value, EXPRESSION_KEYS, "unknown_expression_field")?
+        let missing = invalid("invalid_expression", "expression node requires kind")
+        let .Some(kind) = node.value.get_view("kind") else { fail missing }
+        let name = kind.as_str() ?? fail missing
+        if name.is_empty() { fail invalid("invalid_expression", "expression node kind must be non-empty") }
+        let .Some(children) = node.value.get_view("children") else { continue }
+        let .List { items } = children else { fail invalid("invalid_expression", "expression children must be an array") }
+        for i in 0..items.len() { stack.push(Node { value: items.get(i), depth: node.depth + 1 }) }
+    }
+}
+
+priv fn check_parameters(model: std.json.Value, max_depth: u64, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(model, "parameters") else { return }
+    let .List { items } = found else { fail invalid("invalid_parameters", "parameters must be an array") }
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), "invalid_parameter")?
+        check_keys(items.get(i), PARAMETER_KEYS, "unknown_parameter_field")?
+        let .Some(expression) = present(items.get(i), "expression") else { continue }
+        check_expression(expression, max_depth, mut tracker)?
+    }
+}
+
+priv fn check_model_filters(model: std.json.Value, max_depth: u64, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(model, "filters") else { return }
+    let .List { items } = found else { fail invalid("invalid_filters", "filters must be an array") }
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), "invalid_filter")?
+        check_keys(items.get(i), FILTER_KEYS, "unknown_filter_field")?
+        let .Some(target) = items.get(i).get_view("target") else {
+            fail invalid("invalid_filter", "filter target is required")
+        }
+        check_expression(target, max_depth, mut tracker)?
+    }
+}
+
+priv fn check_rls_intents(model: std.json.Value, max_depth: u64, mut tracker: Tracker) fails { ProjectionError } {
+    let .Some(found) = present(model, "rls_intents") else { return }
+    let .List { items } = found else { fail invalid("invalid_rls_intents", "rls_intents must be an array") }
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), "invalid_rls_intent")?
+        check_keys(items.get(i), RLS_KEYS, "unknown_rls_field")?
+        let .Some(expression) = items.get(i).get_view("expression") else {
+            fail invalid("invalid_rls_intent", "rls_intent expression is required")
+        }
+        check_expression(expression, max_depth, mut tracker)?
+    }
+}
+
+priv fn count_fields(entities: std.json.Value, max_fields: u64, mut tracker: Tracker) -> u64 fails { ProjectionError } {
+    let .List { items } = entities else { return 0 }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        tick(mut tracker)?
+        check_object(items.get(i), "invalid_entity")?
+        check_keys(items.get(i), ENTITY_KEYS, "unknown_entity_field")?
+        total += required_list(items.get(i), "fields", invalid("invalid_fields", "entity fields must be an array"))?.len()
+        if total > max_fields { fail bounds("too_many_fields", "fields exceed max_fields budget") }
+    }
+    total
+}
+
+priv fn grain_label(entity: std.json.Value) -> Option<str> fails { ProjectionError } {
+    let .Some(grain) = present(entity, "grain") else { return .None }
+    if !grain.is_object() { fail invalid("invalid_grain", "entity grain must be an object or null") }
+    check_keys(grain, GRAIN_KEYS, "unknown_grain_field")?
+    let fields = required_list(grain, "fields", invalid("invalid_grain", "grain.fields must be an array"))?
+    let parts: Vec<str> = []
+    for i in 0..fields.len() {
+        let .Some(field) = fields.at_view(i) else { break }
+        let name = field.as_str() ?? fail invalid("invalid_grain", "grain field name must be a string")
+        if name.is_empty() { fail invalid("invalid_grain", "grain field name must be non-empty") }
+        parts.push(name)
+    }
+    if parts.is_empty() { return .None }
+    let label = std.text.join(parts, ",")
+    if label.char_count() > 200 { fail rejected("grain_too_long", "entity grain label exceeds 200 chars") }
+    .Some(label)
+}

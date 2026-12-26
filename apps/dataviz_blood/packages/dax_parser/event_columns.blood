@@ -1,0 +1,153 @@
+namespace dv.dax_parser.event_columns
+
+pub const BYTES: u64 = 8388608
+priv const CELLS: u64 = 250000
+priv const ROWS: u64 = 50000
+priv const INPUT_TEXT: u64 = 65536
+priv const NUMBER_TEXT: u64 = 64
+
+pub struct Unsupported {}
+
+priv struct Loaded {
+    ready: bool
+    values: Vec<std.json.Value>
+}
+
+priv fn is_accepted_cell(value: std.json.Value) -> bool {
+    match value {
+        .Null => true,
+        .Bool { .. } => true,
+        .Str { value: found } => found.len() <= INPUT_TEXT,
+        .Number { value: found } => found.text.len() <= NUMBER_TEXT && dv.dax_parser.serde.number_f64(value).is_some(),
+        _ => false,
+    }
+}
+
+priv fn check_limits(request: dv.dax_parser.tables.Request) fails { Unsupported } {
+    let base = request.columns.len()
+    let total = base + request.calculated.len()
+    if !dv.dax_parser.chars.is_name(request.table) || base == 0 || total > 256 || request.calculated.is_empty() || request.calculated.len() > 64
+        || request.rows.len() > ROWS || request.rows.len() * total > CELLS {
+        fail Unsupported {}
+    }
+    if request.today is .Some(raw) { let _serial = date_serial(raw)? }
+}
+
+priv fn name_index(request: dv.dax_parser.tables.Request) -> std.BTreeMap<str, u64> fails { Unsupported } {
+    let all = request.columns.clone()
+    for column in request.calculated { all.push(column.name.clone()) }
+    let names = std.BTreeMap.new<str, u64>()
+    for i in 0..all.len() {
+        let name = std.text.ascii_upper_str(all[i])
+        if !dv.dax_parser.chars.is_name(all[i]) || names.contains(name) { fail Unsupported {} }
+        names.insert(name, i)
+    }
+    names
+}
+
+priv fn load(request: dv.dax_parser.tables.Request) -> Vec<Loaded> fails { Unsupported } {
+    let base = request.columns.len()
+    for row in request.rows {
+        if row.len() != base { fail Unsupported {} }
+        for cell in row { if !is_accepted_cell(cell) { fail Unsupported {} } }
+    }
+    let data: Vec<Loaded> = []
+    for column in 0..base {
+        let values: Vec<std.json.Value> = []
+        for row in request.rows { values.push(row[column].clone()) }
+        data.push(Loaded { ready: true, values })
+    }
+    for column in request.calculated { data.push(Loaded { ready: false, values: [] }) }
+    data
+}
+
+priv fn is_ready(plan: Plan, data: Vec<Loaded>) -> bool {
+    for input in plan.inputs { if !data[input].ready { return false } }
+    true
+}
+
+priv fn next_plan(plans: Vec<Plan>, data: Vec<Loaded>, base: u64) -> u64 fails { Unsupported } {
+    for i in 0..plans.len() { if !data[base + i].ready && is_ready(plans[i], data) { return i } }
+    fail Unsupported {}
+}
+
+priv fn compute(request: dv.dax_parser.tables.Request) -> dv.dax_parser.tables.Response fails { Unsupported } {
+    check_limits(request)?
+    let base = request.columns.len()
+    let names = name_index(request)?
+    let plans: Vec<Plan> = []
+    for column in request.calculated { plans.push(parse(column.expression, request.table, names)?) }
+    let data = load(request)?
+    let remaining = BYTES
+    for step in 0..plans.len() {
+        let i = next_plan(plans, data, base)?
+        let inputs: Vec<Vec<std.json.Value>> = []
+        for input in plans[i].inputs { inputs.push(data[input].values.clone()) }
+        let values = evaluate(plans[i].op, inputs, request.rows.len())?
+        for value in values {
+            if value.as_str() is .Some(found) {
+                if found.len() > TEXT || found.len() > remaining { fail Unsupported {} }
+                remaining -= found.len()
+            }
+        }
+        data[base + i] = Loaded { ready: true, values }
+    }
+    let rows: Vec<Vec<std.json.Value>> = []
+    for i in 0..request.rows.len() {
+        let row: Vec<std.json.Value> = []
+        for column in base..data.len() { row.push(data[column].values[i].clone()) }
+        rows.push(row)
+    }
+    dv.dax_parser.tables.Response { columns: [column.name.clone() for column in request.calculated], rows }
+}
+
+priv fn request_shape(input: [u8]) -> Option<u64> {
+    if input.len() > BYTES { return .None }
+    let first: u64 = 0
+    while first < input.len() && (input[first] == ' ' || input[first] == '\t' || input[first] == '\n' || input[first] == '\r' || input[first] == 12) { first += 1 }
+    if first >= input.len() || input[first] != '{' { return .None }
+    let quoted = false
+    let escaped = false
+    let depth: u64 = 0
+    let objects: u64 = 0
+    let separators: u64 = 0
+    for i in first..input.len() {
+        let byte = input[i]
+        if escaped {
+            escaped = false
+        } else if byte == '"' {
+            quoted = !quoted
+        } else if quoted {
+            escaped = byte == '\\'
+        } else if byte == '{' || byte == '[' {
+            depth += 1
+            if byte == '{' { objects += 1 }
+            if depth > 3 || objects > 65 { return .None }
+        } else if byte == '}' || byte == ']' {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if byte == ',' {
+            separators += 1
+            if separators > CELLS + 512 { return .None }
+        }
+    }
+    .Some(objects - 1)
+}
+
+pub fn compute_typed(request: dv.dax_parser.tables.Request) -> Option<dv.dax_parser.tables.Response> {
+    let response: Option<dv.dax_parser.tables.Response> = try compute(request)
+    response
+}
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let .Some(objects) = request_shape(input) else { return dv.dax_parser.tables.unsupported() }
+    let response = try {
+        let request = dv.dax_parser.tables.request(dv.dax_parser.serde.parse(input)?)?
+        if request.calculated.len() != objects { fail Unsupported {} }
+        compute(request)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return dv.dax_parser.tables.unsupported(),
+        Unsupported { .. } => return dv.dax_parser.tables.unsupported(),
+    }
+    dv.dax_parser.tables.encoded(response, BYTES)
+}

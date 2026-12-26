@@ -1,0 +1,231 @@
+namespace dv.render_plan
+
+priv fn native(intent: str, properties: str, bindings: str) -> str {
+    let out = formatted("table", bindings)
+    out.presentation = page(intent, properties, bindings)
+    source_of(out)
+}
+
+priv fn table_with(properties: str, bindings: str) -> std.json.Value fails { Failure } { compiled(native("table", properties, bindings))? }
+
+priv fn names(items: Vec<str>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for item in items { out.insert(item.clone(), ()) }
+    out
+}
+
+test "a hidden sort column is projected and grouped" {
+    let sorted = bind("region", "row", "", "").replace("\"sort_order\":null", "\"sort_order\":\"asc\"")
+    let query = at(table_with("{\"sort_by_columns\":{\"row_region\":\"amount\"}}", sorted)?, "visuals/0/query")
+    assert shows(query, "select/1/alias", "\"__sort_0\"")?
+    assert shows(query, "sort_by/0/expression/name", "\"amount\"")?
+    assert shows(query, "sort_by/0/direction", "\"asc\"")?
+    assert at(query, "group_by").len() == 2
+    let shape = "sort_by_columns must map binding ids to field names"
+    for sorts in ["{\"row_region\":\"\"}", "{\"row_region\":1}", "[]", "null"] {
+        assert reason_of(table_with("{\"sort_by_columns\":$sorts}", sorted)?) == shape
+    }
+    assert reason_of(table_with("{\"sort_by_columns\":{\"row_region\":\"revenue\"}}", sorted)?) == "sort_by_columns target must be a field"
+    let wrong = sorted.replace("\"asc\"", "\"up\"")
+    assert reason_of(table_with("{}", wrong)?) == "binding sort_order must be asc or desc"
+}
+
+test "repeated fields get an alias and collisions are refused" {
+    let twice = "${bind("amount", "value", "sum", "")},${bind("amount", "value", "avg", "")},${bind("amount", "value", "", "")}"
+    let output = table_with("{}", twice)?
+    assert shows(output, "visuals/0/data_roles", "{\"value\":\"field:amount\",\"value_2\":\"field:amount__avg\",\"value_3\":\"field:amount__value\"}")?
+    let odd = formatted("table", "${bind("amount__avg", "row", "", "")},${bind("amount", "value", "sum", "")},${bind("amount", "value", "avg", "")}")
+    odd.entities = entity("sales", "$FIELDS$AMOUNT,{\"name\":\"amount__avg\",\"hidden\":false,\"expression\":null}")
+    assert reason_of(compiled(source_of(odd))?) == "binding aliases collide"
+}
+
+test "binding aggregations are limited" {
+    let invalid = "binding aggregation requires an allowed aggregate over a field"
+    assert reason_of(table_with("{}", bind("amount", "value", "stdev", ""))?) == invalid
+    assert reason_of(table_with("{}", bind("revenue", "value", "year", ""))?) == invalid
+    let year = at(table_with("{}", bind("amount", "row", "year", ""))?, "visuals/0/query/select/0/expression")
+    assert shows(year, "kind", "\"func\"")?
+    assert shows(year, "name", "\"year\"")?
+    let include = node("lod", "include", "", "", total())
+    let output = compiled(source_of(formatted_with("table", bind("revenue", "value", "max", ""), metric("revenue", "", include))))?
+    assert shows(output, "visuals/0/query/select/0/expression/name", "\"max\"")?
+    assert shows(output, "visuals/0/query/select/0/expression/children", "[$include]")?
+}
+
+test "a query limit must be a plain non-negative integer" {
+    let bindings = bind("region", "row", "", "")
+    assert shows(table_with("{\"query_limit\":0}", bindings)?, "visuals/0/query/limit", "0")?
+    for limit in ["-1", "1.0", "1e2", "\"5\"", "true"] {
+        assert reason_of(table_with("{\"query_limit\":$limit}", bindings)?) == "query_limit must be a non-negative integer"
+    }
+    assert reason_of(table_with("{\"query_unavailable_reason\":null}", bindings)?) == "source query has no exact translation"
+    assert shows(table_with("{\"data_reduction\":{\"paged\":true}}", bindings)?, "visuals/0/query/offset", "0")?
+    assert at(table_with("{\"data_reduction\":{\"paged\":1}}", bindings)?, "visuals/0/query").get_view("offset").is_none()
+}
+
+test "expression cycles and opaque nodes make a query unavailable" {
+    for (expression, reason) in [
+        (node("measure_ref", "revenue", "", "", ""), "cyclic metric dependency"), (node("opaque", "", "", "", ""), "opaque expression cannot be executed"),
+        (node("measure_ref", "it's", "", "", ""), "metric \"it's\" is missing"), (node("field_ref", "gone", "", "", ""), "field 'sales.gone' is missing or ambiguous"),
+    ] {
+        assert reason_of(compiled(source_of(formatted_with("table", bind("revenue", "value", "", ""), metric("revenue", "", expression))))?) == reason
+    }
+    let looped = formatted("table", bind("a", "row", "", ""))
+    let a = "{\"name\":\"a\",\"hidden\":false,\"expression\":${node("field_ref", "b", "", "", "")}}"
+    let b = "{\"name\":\"b\",\"hidden\":false,\"expression\":${node("field_ref", "a", "", "", "")}}"
+    looped.entities = entity("sales", "$a,$b")
+    assert reason_of(compiled(source_of(looped))?) == "cyclic calculated field dependency"
+    looped.metrics = ""
+    looped.entities = "${entity("sales", FIELDS)},${entity("other", FIELDS)}"
+    looped.presentation = page("table", "{}", bind("region", "row", "", ""))
+    assert reason_of(compiled(source_of(looped))?) == "field 'region' is missing or ambiguous"
+}
+
+priv fn tree(bindings: str, type_name: str, more: str) -> std.json.Value fails { Failure } {
+    at(compiled(native("custom_visual", "{\"pbir_visual_type\":\"$type_name\"$more}", bindings))?, "visuals/0")
+}
+
+test "a decomposition tree keeps its measure and lists the explaining fields" {
+    let bindings = "${bind("revenue", "value", "", "$$0")},${bind("region", "x_axis", "", "")},${bind("amount", "x_axis", "", "")}"
+    let visual = tree(bindings, "decompositionTreeVisual", "")?
+    assert shows(visual, "kind", "\"decomposition_tree\"")?
+    assert shows(visual, "data_roles", "{\"value\":\"measure:revenue\"}")?
+    assert at(visual, "query/select").len() == 1
+    assert shows(visual, "query/group_by", "[]")?
+    assert shows(visual, "explain_by", "[{\"alias\":\"region\",\"entity\":\"sales\",\"name\":\"region\"},{\"alias\":\"amount\",\"entity\":\"sales\",\"name\":\"amount\"}]")?
+    assert shows(visual, "format_string", "\"$$0\"")?
+    assert at(tree(bindings, "decompositionTreeVisual", ",\"query_limit\":5")?, "query").is_null()
+    assert at(tree("${bind("amount", "value", "", "")},${bind("region", "x_axis", "", "")}", "decompositionTreeVisual", "")?, "query").is_null()
+    assert at(tree(bind("revenue", "value", "", ""), "decompositionTreeVisual", "")?, "query").is_null()
+}
+
+test "key influencers count observations of a grouped field" {
+    let bindings = "${bind("region", "value", "", "")},${bind("amount", "x_axis", "avg", "")}"
+    let visual = tree(bindings, "keyDriversVisual", ",\"analysis_target\":\"north\"")?
+    assert shows(visual, "data_roles/observations", "\"field:__observations\"")?
+    assert shows(visual, "query/select/2/alias", "\"__observations\"")?
+    assert shows(visual, "query/select/2/expression/name", "\"count\"")?
+    assert shows(visual, "query/select/2/expression/children/0/name", "\"region\"")?
+    assert shows(visual, "analysis_target", "\"north\"")?
+    assert at(tree("${bind("region", "value", "", "")},${bind("amount", "x_axis", "max", "")}", "keyDriversVisual", "")?, "query").is_null()
+    assert at(tree("${bind("revenue", "value", "", "")},${bind("region", "x_axis", "", "")}", "keyDriversVisual", "")?, "query").is_null()
+    assert shows(tree(bindings, "qnaVisual", "")?, "kind", "\"qna\"")?
+}
+
+test "intents map to their visual kind" {
+    for (intent, kind) in [("kpi_card", "kpi"), ("pivot_matrix", "matrix"), ("slicer_filter", "slicer"), ("packed_bubbles", "packed_bubbles"), ("container", "container"), ("sankey", "sankey")] {
+        assert visual_kind(intent, "") == kind
+    }
+    assert visual_kind("table", "qnaVisual") == "table"
+}
+
+test "an image keeps a checked reference and is decorative" {
+    let digest = "ab".repeat(32)
+    let image = "{\"alt\":\"Logo\",\"fit\":\"contain\",\"sha256\":\"$digest\",\"content_type\":\"image/png\",\"href\":\"https://example.test\"}"
+    let visual = at(compiled(native("image", "{\"image\":$image}", ""))?, "visuals/0")
+    assert shows(visual, "image", image)?
+    assert shows(visual, "liveness_policy", "\"decorative\"")?
+    for (from, to) in [
+        ("contain", "stretch"), ("https://", "ftp://"), ("https://", "https://${"a".repeat(2048)}"), ("image/png", "image/bmp"), ("ab", "AB"), ("$digest", "abc"),
+        ("Logo", "x".repeat(513)), (",\"content_type\":\"image/png\"", ""), ("\"alt\"", "\"extra\":1,\"alt\""),
+    ] {
+        assert refused(native("image", "{\"image\":${image.replace(from, to)}}", ""))?
+    }
+    assert !refused(native("image", "{\"image\":{\"alt\":\"${"é".repeat(512)}\",\"fit\":\"none\"}}", ""))?
+}
+
+priv fn reduced(kind: str, roles: Vec<(str, str)>, saved: str, ordered: bool) -> str fails { Failure } {
+    data_reduction(kind, roles, [], json(saved)?, ordered).encode()
+}
+
+test "data reduction applies only when one sorted axis is cut" {
+    let axis = [("row", "field:region")].to_vec()
+    assert reduced("tableEx", axis, "null", true)? == "{\"data_reduction\":{\"algorithm\":\"window\",\"count\":500,\"source\":\"documented_default\",\"applied\":true,\"paged\":true},\"query_limit\":500}"
+    assert reduced("pieChart", axis, "null", true)? == "{\"data_reduction\":{\"algorithm\":\"top\",\"count\":1000,\"source\":\"documented_default\",\"applied\":true,\"paged\":false},\"query_limit\":1000}"
+    assert reduced("tableEx", axis, "null", false)?.contains("data reduction without a source sort has no deterministic query translation")
+    assert reduced("lineChart", axis, "null", true)? == "{\"data_reduction\":{\"algorithm\":\"line_sampling\",\"count\":null,\"source\":\"documented_default\",\"applied\":false,\"reason\":\"data reduction algorithm has no exact query translation\"}}"
+    assert reduced("lineChart", axis, "{\"algorithm\":\"top\"}", true)?.contains("\"count\":1000,\"source\":\"saved\",\"applied\":true")
+    assert reduced("map", axis, "{\"algorithm\":\"top\",\"count\":null}", true)?.contains("\"query_limit\":3500")
+    assert reduced("map", axis, "{\"algorithm\":\"top\",\"count\":9}", true)?.contains("\"query_limit\":9")
+    assert reduced("unknown", axis, "null", true)? == "{}"
+    assert reduced("tableEx", [("value", "measure:revenue")], "null", true)? == "{}"
+}
+
+test "data reduction over more axes is refused with its reason" {
+    let several = "data reduction over several grouping axes has no exact query translation"
+    for role in ["series", "color_2", "label_10"] {
+        assert reduced("barChart", [("x_axis", "field:region"), (role.clone(), "field:amount")], "null", true)?.contains(several)
+    }
+    assert reduced("barChart", [("row", "field:region")], "{\"algorithm\":\"top\",\"secondary\":true}", true)?.contains(several)
+    let hierarchy = [("row", "field:region"), ("series_x", "field:amount")].to_vec()
+    assert reduced("barChart", hierarchy, "null", true)?.contains("data reduction over a grouping hierarchy has no exact query translation")
+    assert reduced("tableEx", hierarchy, "null", true)?.contains("\"applied\":true")
+    let one = data_reduction("barChart", hierarchy, [.None, .Some("sum")], .Null, true)
+    assert one.encode().contains("\"applied\":true")
+}
+
+priv fn reached(reach: std.BTreeMap<str, std.BTreeMap<str, ()>>, name: str) -> str {
+    std.text.join((reach.get_cloned(name) ?? names([])).keys_cloned(), ",")
+}
+
+test "filter reach follows active relationships in their direction" {
+    let links = [
+        Relationship { from_entity: "sales", to_entity: "date", cardinality: "many_to_one", cross_filter: "single" },
+        Relationship { from_entity: "date", to_entity: "year", cardinality: "many_to_one", cross_filter: "single" },
+        Relationship { from_entity: "sales", to_entity: "bridge", cardinality: "many_to_one", cross_filter: "both" },
+        Relationship { from_entity: "bridge", to_entity: "group", cardinality: "many_to_many", cross_filter: "single" },
+    ].to_vec()
+    let reach = filter_reach(["sales", "date", "group"], links)
+    assert reached(reach, "sales") == "bridge,date,group,year"
+    assert reached(reach, "date") == "year"
+    assert reached(reach, "group") == "bridge,date,sales,year"
+}
+
+test "a query reads from the only table that looks up the others" {
+    let lookups = json("{\"sales\":[\"date\",\"shop\"],\"stock\":[\"date\"]}")?
+    assert query_source(names(["date", "sales", "shop"]), lookups) == Option<str>.Some("sales")
+    assert query_source(names(["date"]), .Null) == Option<str>.Some("date")
+    assert query_source(names(["sales", "stock"]), lookups).is_none()
+    assert query_source(names([]), lookups).is_none()
+    let facts = names(["sales", "shop", "other"])
+    assert visual_source(facts, true, "multiRowCard", lookups) == Option<str>.Some("sales")
+    assert visual_source(facts, false, "multiRowCard", lookups).is_none()
+    assert visual_source(facts, true, "tableEx", lookups).is_none()
+    let mutual = json("{\"a\":[\"b\"],\"b\":[\"a\"]}")?
+    assert query_source(names(["a", "b"]), mutual).is_none()
+}
+
+test "an unselected slicer has no values" {
+    let slicer = "{\"is_interactive_slicer\":true,\"operator\":\"in\",\"values\":[]}"
+    assert is_unselected_slicer(json(slicer)?)
+    assert is_unselected_slicer(json("{\"is_interactive_slicer\":true,\"operator\":\"equals\"}")?)
+    assert !is_unselected_slicer(json(slicer.replace("[]", "[1]"))?)
+    assert !is_unselected_slicer(json(slicer.replace("\"in\"", "\"between\""))?)
+    assert !is_unselected_slicer(json(slicer.replace("true", "1"))?)
+}
+
+test "only power bi measures follow its blank rules" {
+    let grouped = bind("region", "row", "", "").replace("\"sort_order\":null", "\"sort_order\":\"asc\"")
+    let measured = "$grouped,${bind("revenue", "value", "", "")}"
+    for item in [
+        ("{}", measured.clone(), false, false),
+        ("{\"pbir_visual_type\":\"tableEx\"}", measured.clone(), true, true),
+        ("{\"pbir_visual_type\":\"tableEx\"}", grouped, false, true),
+        ("{\"pbir_visual_type\":\"tableEx\",\"keep_blank_rows\":true}", measured.clone(), false, true),
+    ] {
+        let query = at(table_with(item.0, item.1)?, "visuals/0/query")
+        assert is_true(query, "omit_blank_rows") == item.2
+        assert is_true(query, "blanks_as_zero") == item.3
+    }
+    assert refused(native("table", "{\"pbir_visual_type\":\"tableEx\",\"keep_blank_rows\":false}", measured))?
+}
+
+test "circles keep their direction and what joins them" {
+    let measured = bind("revenue", "value", "", "")
+    let output = table_with("{\"display_style\":{\"horizontal\":true,\"connect_by\":\"field:region\"}}", measured.clone())?
+    assert shows(output, "visuals/0/horizontal", "true")?
+    assert shows(output, "visuals/0/connect_by", "\"field:region\"")?
+    for style in ["{\"horizontal\":\"yes\"}", "{\"connect_by\":\"region\"}", "{\"connect_by\":null}"] {
+        assert refused(native("table", "{\"display_style\":$style}", measured.clone()))?
+    }
+}

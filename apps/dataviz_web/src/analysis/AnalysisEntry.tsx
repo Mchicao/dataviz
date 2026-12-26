@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-import { askAnalysis, buildAnalysisQuery, describeAnalysisError, runAnalysis, searchKnowledge } from './client';
+import { askAnalysis, buildAnalysisQuery, describeAnalysisError, openAnalysis, runAnalysis, searchKnowledge } from './client';
 import type { AgentAnswer, Aggregation, AnalysisConnection, AnalysisSnapshot, KnowledgeSearch } from './client';
 import { DashboardProposalPanel } from './DashboardProposal';
 import { MotionEditor } from '../motion/MotionEditor';
@@ -32,7 +32,7 @@ function Snapshot({ snapshot, connection }: { snapshot: AnalysisSnapshot; connec
   </section>;
 }
 
-type Work = 'query' | 'agent' | 'knowledge';
+type Work = 'query' | 'agent' | 'knowledge' | 'open';
 export default function AnalysisEntry(connection: AnalysisConnection) {
   const [panelOpen, setPanelOpen] = useState(true);
   const [active, setActive] = useState<Work | null>(null);
@@ -45,6 +45,7 @@ export default function AnalysisEntry(connection: AnalysisConnection) {
   const [filterValue, setFilterValue] = useState('');
   const [question, setQuestion] = useState('');
   const [search, setSearch] = useState('');
+  const [snapshotId, setSnapshotId] = useState('');
   const [snapshot, setSnapshot] = useState<AnalysisSnapshot | null>(null);
   const [answer, setAnswer] = useState<AgentAnswer | null>(null);
   const [knowledge, setKnowledge] = useState<KnowledgeSearch | null>(null);
@@ -57,6 +58,7 @@ export default function AnalysisEntry(connection: AnalysisConnection) {
     pending.current?.abort();
     pending.current = null;
     setActive(null);
+    setSnapshotId('');
     setSnapshot(null);
     setAnswer(null);
     setKnowledge(null);
@@ -69,7 +71,7 @@ export default function AnalysisEntry(connection: AnalysisConnection) {
     pending.current = controller;
     setError('');
     setActive(kind);
-    if (kind === 'query') {setSnapshot(null);}
+    if (kind === 'query' || kind === 'open') {setSnapshot(null);}
     if (kind === 'agent') {setAnswer(null);}
     if (kind === 'knowledge') {setKnowledge(null);}
     try {await work(controller.signal);}
@@ -85,6 +87,12 @@ export default function AnalysisEntry(connection: AnalysisConnection) {
       <aside className="dv-analysis-panel" aria-label="Consultas">
         <button className="dv-analysis-collapse" type="button" aria-expanded={panelOpen} aria-controls="dv-analysis-controls" onClick={() => setPanelOpen((open) => !open)}>{panelOpen ? 'Ocultar consultas' : 'Consultas'}</button>
         <div id="dv-analysis-controls" hidden={!panelOpen}>
+          <form onSubmit={(event) => {event.preventDefault(); void execute('open', async (signal) => {const result = await openAnalysis(connection, snapshotId, signal); retain(signal, () => setSnapshot(result));});}}>
+            <h2>Análisis guardado</h2>
+            <label htmlFor="dv-snapshot-id">Identificador del análisis</label>
+            <input id="dv-snapshot-id" value={snapshotId} onChange={(event) => setSnapshotId(event.target.value)} required maxLength={128} />
+            <button type="submit" disabled={!connected || busy || !snapshotId.trim()}>{active === 'open' ? 'Abriendo…' : 'Abrir análisis'}</button>
+          </form>
           <form onSubmit={(event) => {event.preventDefault(); void execute('agent', async (signal) => {const result = await askAnalysis(connection, question, signal); retain(signal, () => setAnswer(result));});}}>
             <h2>Pregunta al agente</h2>
             <label htmlFor="dv-analysis-question">Pregunta</label><textarea id="dv-analysis-question" value={question} onChange={(event) => setQuestion(event.target.value)} rows={3} required maxLength={2000} />

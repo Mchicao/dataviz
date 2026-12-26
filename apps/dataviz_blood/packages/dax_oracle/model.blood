@@ -1,0 +1,148 @@
+namespace dv.dax_oracle
+
+pub struct Rejected { pub reason: str }
+
+@derive(Copy)
+pub struct Work {
+    pub remaining: u64
+    pub deadline: u64
+    pub ticks: u64 = 0
+    pub expressions: u64 = 0
+    pub scalars: u64 = 0
+}
+
+pub fn reject(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+pub fn budget(remaining: u64) -> Work {
+    Work { remaining, deadline: std.perf.now_ns().checked_add(8000000000) ?? std.u64.MAX }
+}
+
+pub fn Work.tick(mut work: Work) fails { Rejected } {
+    if work.remaining == 0 { fail reject("work_budget") }
+    work.remaining -= 1
+    work.ticks += 1
+    if work.ticks % 256 == 0 && std.perf.now_ns() > work.deadline { fail reject("deadline") }
+}
+
+pub fn parse(input: [u8], max_bytes: u64) -> std.json.Value fails { Rejected } {
+    if input.len() > max_bytes { fail reject("input_budget") }
+    let limits = dv.json.Limits { max_depth: 200, max_nodes: 1500000, max_string: 4194304, max_number_len: 4400 }
+    let root = dv.json.parse(input, limits) catch { dv.json.ParseError { reason } => fail reject(reason) }
+    if !root.is_object() { fail reject("request_must_be_object") }
+    root
+}
+
+pub fn field(obj: std.json.Value, key: str, reason: str) -> view std.json.Value from obj fails { Rejected } {
+    let .Some(value) = obj.get_view(key) else { fail reject(reason) }
+    value
+}
+
+pub fn expect_str(obj: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Str(s) = field(obj, key, "invalid_request_field")? else { fail reject("invalid_request_field") }
+    s.clone()
+}
+
+pub fn array(obj: std.json.Value, key: str, reason: str) -> view std.json.Value from obj fails { Rejected } {
+    let value = field(obj, key, reason)?
+    if !value.is_array() { fail reject(reason) }
+    if value.len() > 65536 { fail reject("collection_budget") }
+    value
+}
+
+pub fn item(list: std.json.Value, i: u64) -> view std.json.Value from list fails { Rejected } {
+    let .Some(v) = list.at_view(i) else { fail reject("invalid_request_field") }
+    v
+}
+
+pub enum Scalar {
+    Null
+    Bool(bool)
+    Int(str)
+    Float(f64)
+    Nonfinite(str)
+    Str(str)
+}
+
+pub struct Expr {
+    pub kind: str
+    pub name: str
+    pub entity: str
+    pub op: str
+    pub value: Scalar
+    pub children: Vec<Expr>
+}
+
+priv fn valid_integer(raw: str) -> bool {
+    if raw == "-0" { return false }
+    let start: u64 = if raw.starts_with("-") { 1 } else { 0 }
+    let length = raw.len() - start
+    if length == 0 || length > 4300 || (length > 1 && raw.byte(start) == '0') { return false }
+    for i in start..raw.len() { if raw.byte(i) < '0' || raw.byte(i) > '9' { return false } }
+    true
+}
+
+pub fn scalar(v: std.json.Value, mut work: Work) -> Scalar fails { Rejected } {
+    work.tick()?
+    work.scalars += 1
+    if work.scalars > 262144 { fail reject("scalar_node_budget") }
+    if !v.is_array() || v.len() != 2 { fail reject("invalid_tagged_scalar") }
+    let .Str(tag) = item(v, 0)? else { fail reject("invalid_scalar_tag") }
+    let raw = item(v, 1)?
+    match tag {
+        "null" if raw.is_null() => .Null,
+        "bool" => {
+            let .Bool(flag) = raw else { fail reject("invalid_bool_scalar") }
+            .Bool(flag)
+        }
+        "int" => {
+            let .Str(s) = raw else { fail reject("invalid_int_scalar") }
+            if !valid_integer(s) { fail reject("invalid_int_encoding") }
+            .Int(s.clone())
+        }
+        "float" => {
+            let .Some(n) = raw.as_f64() else { fail reject("invalid_float_scalar") }
+            if !n.is_finite() { fail reject("nonfinite_float_scalar") }
+            .Float(n)
+        }
+        "nonfinite" => {
+            if raw is .Str(s) && (s is "nan" | "inf" | "-inf") { return .Nonfinite(s.clone()) }
+            fail reject("invalid_nonfinite_scalar")
+        }
+        "str" => {
+            let .Str(s) = raw else { fail reject("invalid_str_scalar") }
+            .Str(s.clone())
+        }
+        _ => fail reject("unknown_scalar_tag"),
+    }
+}
+
+pub fn expression(v: std.json.Value, named: bool, depth: u64, mut work: Work) -> Expr fails { Rejected } {
+    work.tick()?
+    work.expressions += 1
+    if depth > 64 { fail reject("expr_depth_budget") }
+    if work.expressions > 200000 { fail reject("expr_node_budget") }
+    let size: u64 = if named { 6 } else { 4 }
+    if !v.is_object() || v.len() != size { fail reject("invalid_expression_node") }
+    let kind = expect_str(v, "kind")?
+    let name = if named { expect_str(v, "name")? } else { "" }
+    let entity = if named { expect_str(v, "entity")? } else { "" }
+    let op = expect_str(v, "op")?
+    let value = scalar(field(v, "value", "invalid_expression_node")?, mut work)?
+    let args = array(v, "children", "invalid_expression_node")?
+    let children: Vec<Expr> = []
+    for i in 0..args.len() { children.push(expression(item(args, i)?, named, depth + 1, mut work)?) }
+    work.tick()?
+    Expr { kind, name, entity, op, value, children }
+}
+
+pub fn roles(v: std.json.Value, mut work: Work) -> Vec<(str, str)> fails { Rejected } {
+    let .Object { keys, values } = v else { fail reject("invalid_data_roles") }
+    if keys.len() > 65536 { fail reject("collection_budget") }
+    let result: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        work.tick()?
+        let .Str(s) = values.get(i) else { fail reject("invalid_data_roles") }
+        result.push((keys.get(i).clone(), s.clone()))
+    }
+    result
+}

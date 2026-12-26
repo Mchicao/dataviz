@@ -1,0 +1,127 @@
+namespace dv.hyper_boundary
+
+@derive(Eq, Show, Copy)
+pub enum MType { Int64, Number, Text, Logical, Date, Datetime }
+
+pub fn MType.parse(raw: str) -> MType fails { BoundaryError } {
+    let value = trimmed(raw)
+    match value {
+        "Int64.Type" => .Int64,
+        "type number" => .Number,
+        "type text" => .Text,
+        "type logical" => .Logical,
+        "type date" => .Date,
+        "type datetime" => .Datetime,
+        _ => fail BoundaryError.UnknownMType(value.clone()),
+    }
+}
+
+pub fn MType.token(kind: MType) -> str {
+    match kind {
+        .Int64 => "Int64.Type", .Number => "type number", .Text => "type text",
+        .Logical => "type logical", .Date => "type date", .Datetime => "type datetime",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Schema { pub columns: Vec<(str, MType)> }
+
+pub fn Schema.from_pairs(columns: Vec<(str, MType)>) -> Schema {
+    Schema { columns: columns.clone() }
+}
+
+@derive(Eq, Show)
+pub struct MExpression {
+    pub csv_path: str
+    pub columns: Vec<(str, MType)>
+}
+
+priv fn validate_columns(columns: Vec<(str, MType)>) fails { BoundaryError } {
+    let names = std.BTreeMap.new<str, ()>()
+    for pair in columns {
+        if pair.0.is_empty() || names.contains(pair.0) { fail BoundaryError.InvalidColumnName(pair.0.clone()) }
+        names.insert(pair.0.clone(), ())
+    }
+}
+
+priv fn skip_spaces(s: str, mut pos: u64) {
+    while pos < s.len() {
+        let d = std.text.decode_char(s, pos)
+        if !std.text.is_whitespace(d.c) { break }
+        pos += d.len
+    }
+}
+
+priv fn trimmed(s: str) -> str {
+    let start = 0u64
+    skip_spaces(s, mut start)
+    let end = start
+    let i = start
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !std.text.is_whitespace(d.c) { end = i }
+    }
+    s[start..end].clone()
+}
+
+priv fn eat(s: str, mut pos: u64, byte: u8) -> bool {
+    skip_spaces(s, mut pos)
+    if pos >= s.len() || s.byte(pos) != byte { return false }
+    pos += 1
+    true
+}
+
+priv fn quoted(s: str, mut pos: u64) -> Option<str> {
+    if !eat(s, mut pos, '"') { return .None }
+    let start = pos
+    while (try s.find_from("\"", pos)) is .Ok(end) {
+        pos = end + 1
+        if pos == s.len() || s.byte(pos) != '"' {
+            return .Some(s[start..end].clone().replace("\"\"", "\""))
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn call_offset(s: str, marker: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        if s[i..].starts_with(marker) { return .Some(i + marker.len()) }
+        if s.byte(i) == '"' { let _ = quoted(s, mut i)? }
+        else { i += std.text.decode_char(s, i).len }
+    }
+    .None
+}
+
+priv fn type_columns(s: str) -> Vec<(str, MType)> fails { BoundaryError } {
+    let columns: Vec<(str, MType)> = []
+    let .Some(start) = call_offset(s, "Table.TransformColumnTypes(") else { return columns }
+    let .Ok(begin) = try s.find_from("{", start) else { fail BoundaryError.MissingColumnTypes }
+    let i = begin + 1
+    if !eat(s, mut i, '}') {
+        loop {
+            if !eat(s, mut i, '{') { fail BoundaryError.MissingColumnTypes }
+            let .Some(name) = quoted(s, mut i) else { fail BoundaryError.MissingColumnTypes }
+            if !eat(s, mut i, ',') { fail BoundaryError.MissingColumnTypes }
+            let .Ok(end) = try s.find_from("}", i) else { fail BoundaryError.MissingColumnTypes }
+            columns.push((name, MType.parse(s[i..end])?))
+            i = end + 1
+            if eat(s, mut i, '}') { break }
+            if !eat(s, mut i, ',') { fail BoundaryError.MissingColumnTypes }
+        }
+    }
+    if eat(s, mut i, ',') && quoted(s, mut i) is .None { fail BoundaryError.MissingColumnTypes }
+    if !eat(s, mut i, ')') { fail BoundaryError.MissingColumnTypes }
+    validate_columns(columns)?
+    columns
+}
+
+pub fn parse_m_expression(text: str) -> MExpression fails { BoundaryError } {
+    let .Some(offset) = call_offset(text, "File.Contents(") else { fail BoundaryError.MissingCsvSource }
+    let i = offset
+    let .Some(path) = quoted(text, mut i) else { fail BoundaryError.MissingCsvSource }
+    if !eat(text, mut i, ')') { fail BoundaryError.MissingCsvSource }
+    MExpression { csv_path: path, columns: type_columns(text)? }
+}

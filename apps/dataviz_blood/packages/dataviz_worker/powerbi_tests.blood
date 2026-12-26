@@ -1,0 +1,144 @@
+namespace dv.dataviz_worker
+
+priv const SAMPLE_MODEL: str = "{\"schema_version\": \"2.0.0\", \"name\": \"SalesModel\", \"entities\": [{\"name\": \"Sales\", \"fields\": [{\"name\": \"Region\", \"data_type\": \"string\", \"expression\": null}, {\"name\": \"Amount\", \"data_type\": \"decimal\", \"expression\": {\"kind\": \"literal\", \"name\": \"1\", \"entity\": \"\", \"value\": 1, \"data_type\": \"decimal\", \"op\": \"\", \"distinct\": false, \"children\": []}}]}, {\"name\": \"Calendar\", \"fields\": [{\"name\": \"Month\", \"data_type\": \"string\", \"expression\": null}, {\"name\": \"MonthNum\", \"data_type\": \"integer\", \"expression\": null}]}], \"relationships\": [{\"name\": \"r1\", \"from_entity\": \"Sales\", \"from_fields\": [\"Date\"], \"to_entity\": \"Calendar\", \"to_fields\": [\"Date\"], \"cardinality\": \"many_to_one\", \"cross_filter\": \"single\", \"active\": true}], \"metrics\": [{\"name\": \"Total\", \"entity\": \"Sales\", \"format_string\": \"$$#,##0\", \"expression\": {\"kind\": \"agg\", \"name\": \"sum\", \"entity\": \"\", \"value\": null, \"data_type\": \"decimal\", \"op\": \"\", \"distinct\": false, \"children\": [{\"kind\": \"field_ref\", \"name\": \"Amount\", \"entity\": \"Sales\", \"value\": null, \"data_type\": \"decimal\", \"op\": \"\", \"distinct\": false, \"children\": []}]}}], \"parameters\": [{\"name\": \"TopN\", \"data_type\": \"integer\"}], \"filters\": [], \"rls_intents\": [], \"description\": \"\"}"
+
+priv fn parsed_json(content: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(content)? }
+
+priv fn sample_node(id: str, kind: str, tag: str, name: str, attributes: str, raw: str, move children: Vec<dv.service_migration.SourceNode>) -> dv.service_migration.SourceNode fails { std.json.Bad } {
+    let node = dv.service_migration.SourceNode.power_bi(id, kind, tag, name)
+    node.attributes = parsed_json(attributes)?
+    if !raw.is_empty() { node.raw_payload = .Some(parsed_json(raw)?) }
+    node.children = move children
+    node
+}
+
+priv fn sample_document() -> dv.service_migration.SourceAst fails { std.json.Bad } {
+    let month = sample_node("sn_month", "field", "column", "Month", "{}", "{\"formatString\": \"MMM\", \"sortByColumn\": \"'MonthNum'\"}", [])?
+    let hierarchy = sample_node("sn_hier", "field", "hierarchy", "DateHierarchy", "{\"levels\": [\"Year\", \"Month\"], \"level_columns\": [\"Year\", \"\"]}", "", [])?
+    let table = sample_node("sn_table", "datasource", "table", "Calendar", "{}", "", [month, hierarchy])?
+    let filter = sample_node("sn_flt", "filter", "filter", "RegionFilter", "{}", "{\"displayName\": \"Straße\\nFilter\", \"field\": {\"Column\": {\"Expression\": {\"SourceRef\": {\"Entity\": \"Sales\"}}, \"Property\": \"Region\"}}, \"filter\": {\"From\": [{\"Name\": \"s\", \"Entity\": \"Sales\", \"Type\": 0}], \"Where\": [{\"Condition\": {\"In\": {\"Expressions\": [{\"Column\": {\"Expression\": {\"SourceRef\": {\"Source\": \"s\"}}, \"Property\": \"Region\"}}], \"Values\": [[{\"Literal\": {\"Value\": \"'East'\"}}]]}}}]}}", [])?
+    let visual = sample_node("sn_vis", "visual", "visual", "Revenue", "{\"visual_type\": \"barChart\", \"visual_id\": \"v1\"}", "{\"config\": \"{\\\"singleVisual\\\": {\\\"projections\\\": {\\\"Category\\\": [{\\\"queryRef\\\": \\\"Sales.Region\\\"}], \\\"Y\\\": [{\\\"queryRef\\\": \\\"Sales.Total\\\"}]}}}\", \"position\": {\"x\": 10, \"y\": 20, \"width\": 300, \"height\": 200}}", [filter])?
+    let page = sample_node("sn_page", "page", "page", "Overview", "{\"page_id\": \"p1\"}", "", [visual])?
+    dv.service_migration.SourceAst {
+        origin_kind: dv.service_migration.POWER_BI, root: sample_node("sn_root", "document", "pbip", "SalesDoc", "{}", "", [table, page])?, provenance: .None, metadata: empty_object(),
+    }
+}
+
+priv fn encoded_node(request: std.json.Value, id: str) -> std.json.Value {
+    for node in items(request, "nodes") {
+        if is_text(node, "i", id) { return node.clone() }
+    }
+    .Null
+}
+
+test "the compile request follows the wire protocol and goes through the compiler" {
+    let document = sample_document()?
+    let nodes = flat_nodes(document.root)
+    let notes: Vec<str> = ["note-1"]
+    let resolved = resolve_variation_levels(nodes, parsed_json(SAMPLE_MODEL)?)?
+    let request = compile_request(document, nodes, resolved, notes)?
+    assert text(request, "destination") == "dataviz_render"
+    let model = field(request, "model")
+    assert field(model, "relationships").as_u64() == .Some(1)
+    assert field(model, "lookups") == parsed_json("{\"Sales\":[\"Calendar\"]}")?
+    assert field(model, "filter_reach") == parsed_json("{\"Calendar\":[],\"Sales\":[\"Calendar\"]}")?
+    assert field(model, "parameters") == texts(["TopN"]) && size_of(model, "nodes") == 3
+    assert field(items(model, "metrics")[0], "expr").as_u64() == .Some(1)
+    assert elements(items(model, "nodes")[1])[3] == parsed_json("[2]")?
+    assert text(field(request, "fold"), "ß") == "ss" && text(field(request, "lower"), "ß") == "ß" && text(field(request, "escapes"), "\n") == "\\n"
+    assert dv.json.same(field(encoded_node(request, "sn_page"), "a"), parsed_json("{\"page_id\":\"p1\",\"width\":1280.0,\"height\":720.0}")?)
+    let visual = encoded_node(request, "sn_vis")
+    assert field(visual, "r").is_object() && !has(field(visual, "r"), "config") && field(field(visual, "a"), "projections").is_object()
+    assert field(encoded_node(request, "sn_month"), "a") == parsed_json("{\"format\":\"MMM\",\"sort_by\":\"MonthNum\"}")?
+    assert field(encoded_node(request, "sn_hier"), "a") == parsed_json("{\"level_columns\":[[\"Year\",\"Year\"],[\"Month\",null]]}")?
+    let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
+        dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes })?
+    }
+    assert compiled.notes[0] == "note-1" && has(compiled.presentation_ir, "pages") && has(compiled.interaction_ir, "pages")
+    assert has(compiled.render_plan, "visuals") && !has(compiled.render_plan, "body")
+    let metadata = field(compiled.render_plan, "metadata")
+    let preserved = items(metadata, "raw_filters_preserved")
+    assert preserved.len() == 1 && !has(preserved[0], "raw_node") && text(field(preserved[0], "raw"), "displayName") == "Straße\nFilter"
+    assert field(metadata, "diagnostics") == texts(compiled.notes)
+}
+
+test "omitted columns are reported before other notes" {
+    let document = sample_document()?
+    document.metadata = parsed_json("{\"omitted_columns\":[{\"table\":\"Store\",\"name\":\"Photo\",\"data_type\":\"binary\"}]}")?
+    let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
+        dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes: ["note-1"] })?
+    }
+    assert compiled.notes[0] == "column Store.Photo: binary data is not supported; column omitted, dependent queries are unavailable"
+    assert compiled.notes[1] == "note-1"
+}
+
+test "semantic filters are refused before the compiler runs" {
+    let model = with(parsed_json(SAMPLE_MODEL)?, "filters", parsed_json("[{\"name\":\"f1\"}]")?)
+    let tables = text_tables()
+    assert (try model_request(model, mut tables)) is .Err(_)
+}
+
+priv fn date_link(column: str, active: bool) -> str {
+    "{\"from_entity\":\"Sales\",\"from_fields\":[\"$column\"],\"to_entity\":\"LocalDateTable_a\",\"to_fields\":[\"Date\"],\"active\":$active,\"cardinality\":\"many_to_one\"}"
+}
+
+priv fn date_level(links: str) -> Vec<str> fails { std.json.Bad, dv.service_core.ServiceError } {
+    let hierarchy = sample_node("h", "field", "hierarchy", "Date Hierarchy", "{\"levels\":[\"Month\"],\"level_columns\":[\"Month\"]}", "", [])?
+    let table = sample_node("t", "datasource", "table", "LocalDateTable_a", "{}", "", [hierarchy])?
+    let visual = sample_node("v", "visual", "visual", "v", "{}", "{\"pbix_bindings\":[{\"kind\":\"HierarchyLevel\",\"entity\":\"Sales\",\"property\":\"Month\",\"hierarchy\":\"Date Hierarchy\",\"variation\":[\"Ordered\",\"Variation\"]}]}", [])?
+    let root = sample_node("r", "document", "pbip", "Doc", "{}", "", [table, visual])?
+    let resolved = resolve_variation_levels(flat_nodes(root), parsed_json("{\"entities\":[],\"relationships\":[$links]}")?)?
+    let out: Vec<str> = []
+    for key in resolved.levels.keys_cloned() {
+        if resolved.levels.get_cloned(key) is .Some(level) { out.push(level.entity) }
+    }
+    out
+}
+
+test "an automatic date level follows the only active date relationship" {
+    assert date_level("${date_link("Ordered", true)},${date_link("Shipped", true)}")? == ["LocalDateTable_a"]
+    assert date_level(date_link("Ordered", false))?.is_empty()
+    assert date_level("${date_link("Ordered", true)},${date_link("Ordered", true)}")?.is_empty()
+}
+
+priv fn shared_visual(filter: str) -> dv.service_migration.SourceNode fails { std.json.Bad } {
+    let child = sample_node("f", "filter", "filter", "f", "{}", filter, [])?
+    sample_node("v", "visual", "visual", "v", "{}", "{\"pbix_bindings\":[{\"kind\":\"Share\",\"entity\":\"Sales\",\"property\":\"Total\",\"aggregation\":null,\"role\":\"Y\"},{\"kind\":\"Share\",\"entity\":\"Sales\",\"property\":\"Amount\",\"aggregation\":\"sum\",\"role\":\"Y\"},{\"kind\":\"Share\",\"entity\":\"Sales\",\"property\":\"Missing\",\"aggregation\":null,\"role\":\"Y\"}]}", [child])?
+}
+
+priv fn share_names(shared: SharedNodes) -> Vec<str> {
+    ["${text(item, "kind")} ${text(item, "property")}" for item in items(shared.nodes[0].raw.clone() ?? .Null, "pbix_bindings")]
+}
+
+test "a share of the grand total becomes a measure" {
+    let model = parsed_json(SAMPLE_MODEL)?
+    let shared = resolve_shares(flat_nodes(shared_visual("{\"field\":{},\"filter\":{}}")?), model)
+    assert share_names(shared) == ["Measure %GT Total", "Measure %GT Amount", "Share Missing"]
+    assert size_of(shared.model, "metrics") == size_of(model, "metrics") + 2
+    let .Some(metric) = named(shared.model, "metrics", "%GT Total") else {
+        assert false
+        return
+    }
+    let parts = items(field(metric, "expression"), "children")
+    assert text(field(metric, "expression"), "op") == "div" && text(parts[1], "name") == "all_selected"
+    assert dv.json.same(items(parts[1], "children")[0], parts[0])
+    assert dv.json.same(resolve_shares(flat_nodes(shared_visual("{\"field\":{}}")?), shared.model).model, shared.model)
+    let ranked = resolve_shares(flat_nodes(shared_visual("{\"type\":\"TopN\",\"field\":{}}")?), model)
+    assert share_names(ranked)[0] == "Share Total" && dv.json.same(ranked.model, model)
+    let taken = with(model, "entities", parsed_json("[{\"name\":\"Sales\",\"fields\":[{\"name\":\"%GT Total\"}]}]")?)
+    assert share_names(resolve_shares(flat_nodes(shared_visual("{\"field\":{}}")?), taken))[0] == "Share Total"
+}
+
+test "a share of the grand total is queried next to its groups" {
+    let document = sample_document()?
+    let visual = sample_node("sn_vis", "visual", "visual", "Share", "{\"visual_type\": \"barChart\", \"visual_id\": \"v1\"}", "{\"pbix_bindings\":[{\"kind\":\"Column\",\"entity\":\"Sales\",\"property\":\"Region\",\"aggregation\":null,\"role\":\"Category\"},{\"kind\":\"Share\",\"entity\":\"Sales\",\"property\":\"Total\",\"aggregation\":null,\"role\":\"Y\"}]}", [])?
+    let page = sample_node("sn_page", "page", "page", "Overview", "{\"page_id\": \"p1\"}", "", [visual])?
+    document.root = sample_node("sn_root", "document", "pbip", "SalesDoc", "{}", "", [page])?
+    let compiled = provide { std.Log.Null, PowerBiRenderPlanCompiler.Live } {
+        dv.service_migration.PowerBiRenderPlanCompiler.compile_native(document, dv.service_migration.CompiledModel { model: parsed_json(SAMPLE_MODEL)?, notes: [] })?
+    }
+    let query = field(items(compiled.render_plan, "visuals")[0], "query")
+    let shown = query.encode()
+    assert size_of(query, "group_by") == 1 && shown.contains("%GT Total")
+    assert named(compiled.semantic_model, "metrics", "%GT Total").is_some()
+}

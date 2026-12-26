@@ -1,0 +1,367 @@
+namespace dv.dataviz_mcp
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 10000
+pub const MIN_TIMEOUT_MS: u64 = 100
+pub const MAX_TIMEOUT_MS: u64 = 60000
+pub const DEFAULT_MAX_UPSTREAM_BYTES: u64 = 2097152
+pub const MIN_UPSTREAM_BYTES: u64 = 16384
+pub const MAX_UPSTREAM_BYTES: u64 = 4194304
+pub const DEFAULT_HTTP_BIND: str = "127.0.0.1:8787"
+pub const DEFAULT_HTTP_PATH: str = "/mcp"
+pub const DEFAULT_MAX_HTTP_BODY_BYTES: u64 = 1048576
+pub const MIN_HTTP_BODY_BYTES: u64 = 1024
+pub const MAX_HTTP_BODY_BYTES: u64 = 1048576
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: u64 = 64
+pub const MIN_CONCURRENT_REQUESTS: u64 = 1
+pub const MAX_CONCURRENT_REQUESTS: u64 = 1024
+pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 5000
+
+priv const MAX_TOKEN_FILE_BYTES: u64 = 65536
+
+@derive(Eq, Show)
+pub enum ToolsMode {
+    Compact
+    Adaptive
+    Code
+    Full
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub struct ServiceConfig {
+    pub tools_mode: ToolsMode
+    pub service_url: str
+    pub oidc_token: str
+    pub timeout_ms: u64
+    pub max_upstream_bytes: u64
+}
+
+impl std.Show for ServiceConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ServiceConfig { service_url: ${x.service_url}, oidc_token: [REDACTED], timeout_ms: ${x.timeout_ms}, max_upstream_bytes: ${x.max_upstream_bytes} }")
+    }
+}
+
+@derive(Show)
+pub struct HttpServerConfig {
+    pub tools_mode: ToolsMode
+    pub service_url: str
+    pub bind_host: str
+    pub bind_port: u16
+    pub path: str
+    pub allowed_hosts: Vec<str>
+    pub allowed_origins: Vec<str>
+    pub timeout_ms: u64
+    pub header_timeout_ms: u64
+    pub max_upstream_bytes: u64
+    pub max_request_body_bytes: u64
+    pub max_concurrent_requests: u64
+}
+
+pub struct HttpServerValues {
+    pub service_url: str
+    pub bind_addr: str
+    pub allow_non_loopback: bool
+    pub path: str
+    pub allowed_hosts: Vec<str>
+    pub allowed_origins: Vec<str>
+    pub timeout_ms: u64
+    pub max_upstream_bytes: u64
+    pub max_request_body_bytes: u64
+    pub max_concurrent_requests: u64
+}
+
+priv fn rejected(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+priv fn within(value: u64, low: u64, high: u64, name: str) fails { ConfigError } {
+    if value < low || value > high { fail rejected("$name must be within [$low, $high]") }
+}
+
+priv fn has_blank_byte(content: str) -> bool {
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        if b <= 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn is_loopback(address: std.sys.IpAddr) -> bool {
+    let shown = address.text()
+    shown == "::1" || shown.starts_with("127.")
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if std.text.ascii_lower_str(host) == "localhost" { return true }
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let parsed: Result<std.sys.IpAddr, std.Malformed> = try std.sys.IpAddr.parse(bare)
+    match parsed {
+        .Ok(address) => is_loopback(address),
+        .Err(_) => false,
+    }
+}
+
+pub fn parse_service_url(raw: str) -> str fails { ConfigError } {
+    let content = trimmed(raw)
+    if content.is_empty() { fail rejected("DATAVIZ_MCP_SERVICE_URL must not be empty") }
+    let url = std.url.parse(content) catch {
+        std.Malformed { .. } => fail rejected("DATAVIZ_MCP_SERVICE_URL must be a valid HTTP(S) URL")
+    }
+    if !url.userinfo.is_empty() { fail rejected("DATAVIZ_MCP_SERVICE_URL must not contain credentials") }
+    if url.query.is_some() || url.fragment.is_some() {
+        fail rejected("DATAVIZ_MCP_SERVICE_URL must not include query or fragment")
+    }
+    match url.scheme {
+        "https" => {}
+        "http" => if !is_loopback_host(url.host) {
+            fail rejected("Plain http DATAVIZ_MCP_SERVICE_URL is permitted only for loopback hosts")
+        }
+        _ => fail rejected("DATAVIZ_MCP_SERVICE_URL scheme must be https or loopback http"),
+    }
+    let end = url.path.len()
+    while end > 0 && url.path.byte(end - 1) == '/' { end -= 1 }
+    let port: str = match url.port {
+        .Some(number) => ":$number",
+        .None => "",
+    }
+    let path = if end == 0 { "/" } else { url.path[0..end].clone() }
+    "${url.scheme}://${url.host}$port$path"
+}
+
+priv fn validate_token(raw: str) -> str fails { ConfigError } {
+    let content = trimmed(raw)
+    if content.is_empty() || content.len() > MAX_TOKEN_FILE_BYTES {
+        fail rejected("DATAVIZ_MCP_OIDC_TOKEN must be non-empty and bounded")
+    }
+    if has_blank_byte(content) { fail rejected("DATAVIZ_MCP_OIDC_TOKEN must not contain whitespace or control bytes") }
+    content
+}
+
+pub fn service_config(service_url: str, oidc_token: str, timeout_ms: u64, max_upstream_bytes: u64) -> ServiceConfig
+    fails { ConfigError } {
+    let url = parse_service_url(service_url)?
+    let token = validate_token(oidc_token)?
+    within(timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, "DATAVIZ_MCP_TIMEOUT_MS")?
+    within(max_upstream_bytes, MIN_UPSTREAM_BYTES, MAX_UPSTREAM_BYTES, "DATAVIZ_MCP_MAX_UPSTREAM_BYTES")?
+    ServiceConfig { tools_mode: .Compact, service_url: url, oidc_token: token, timeout_ms, max_upstream_bytes }
+}
+
+priv fn parse_port(digits: str) -> Option<u16> {
+    if digits.is_empty() { return .None }
+    let port: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        port = port * 10 + (b - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    .Some(port.to_u16())
+}
+
+priv fn parse_bind(raw: str) -> (std.sys.IpAddr, u16) fails { ConfigError } {
+    let problem = "DATAVIZ_MCP_HTTP_BIND must be a valid IP:port socket address"
+    let split: Option<(str, str)> = cut_last(trimmed(raw), ":")
+    let .Some((host, digits)) = split else { fail rejected(problem) }
+    let .Some(port) = parse_port(digits) else { fail rejected(problem) }
+    let bracketed = host.starts_with("[") && host.ends_with("]") && host.len() > 2
+    if !bracketed && host.contains(":") { fail rejected(problem) }
+    let bare = if bracketed { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bracketed && !bare.contains(":") { fail rejected(problem) }
+    let address = std.sys.IpAddr.parse(bare) catch { std.Malformed { .. } => fail rejected(problem) }
+    (address, port)
+}
+
+priv fn validate_http_path(raw: str) -> str fails { ConfigError } {
+    let content = trimmed(raw)
+    if content.is_empty() || content.len() > 256 || !content.starts_with("/") {
+        fail rejected("DATAVIZ_MCP_HTTP_PATH must be a bounded path starting with '/'")
+    }
+    if content.contains("..") || has_blank_byte(content) || content.contains("?") || content.contains("#")
+        || content.contains("\\") || content.contains("%") {
+        fail rejected("DATAVIZ_MCP_HTTP_PATH contains disallowed characters")
+    }
+    if content.len() > 1 && content.ends_with("/") { fail rejected("DATAVIZ_MCP_HTTP_PATH must not have a trailing slash") }
+    content
+}
+
+priv fn validate_allowed_hosts(hosts: Vec<str>) -> Vec<str> fails { ConfigError } {
+    if hosts.is_empty() { fail rejected("DATAVIZ_MCP_ALLOWED_HOSTS must include at least one explicit host") }
+    let out: Vec<str> = []
+    for raw in hosts {
+        let host = trimmed(raw)
+        if host.is_empty() || host.contains("*") || host.contains("@") || has_blank_byte(host) {
+            fail rejected("DATAVIZ_MCP_ALLOWED_HOSTS entries must be explicit non-wildcard hosts")
+        }
+        if !is_authority(host) || authority_host(host).is_empty() {
+            fail rejected("DATAVIZ_MCP_ALLOWED_HOSTS contains an invalid host authority")
+        }
+        out.push(host)
+    }
+    out
+}
+
+priv fn is_plain_origin(url: std.url.Url, origin: str) -> bool {
+    (url.scheme == "http" || url.scheme == "https") && !url.host.is_empty() && url.userinfo.is_empty()
+        && url.query.is_none() && url.fragment.is_none() && (url.path.is_empty() || url.path == "/") && !origin.ends_with("/")
+}
+
+priv fn validate_allowed_origins(origins: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for raw in origins {
+        let origin = trimmed(raw)
+        if origin.is_empty() || origin.contains("*") || has_blank_byte(origin) {
+            fail rejected("DATAVIZ_MCP_ALLOWED_ORIGINS entries must be explicit non-wildcard origins")
+        }
+        if std.text.ascii_lower_str(origin) == "null" {
+            out.push("null")
+            continue
+        }
+        let url = std.url.parse(origin) catch {
+            std.Malformed { .. } => fail rejected("DATAVIZ_MCP_ALLOWED_ORIGINS contains an invalid origin URL")
+        }
+        if !is_plain_origin(url, origin) {
+            fail rejected("DATAVIZ_MCP_ALLOWED_ORIGINS entries must be scheme://host[:port]")
+        }
+        out.push(origin)
+    }
+    out
+}
+
+pub fn http_server_config(values: HttpServerValues) -> HttpServerConfig fails { ConfigError } {
+    let service_url = parse_service_url(values.service_url)?
+    let (address, port) = parse_bind(values.bind_addr)?
+    if !values.allow_non_loopback && !is_loopback(address) {
+        fail rejected("DATAVIZ_MCP_HTTP_BIND must use a loopback IP unless DATAVIZ_MCP_HTTP_ALLOW_NON_LOOPBACK=true")
+    }
+    let path = validate_http_path(values.path)?
+    let hosts = validate_allowed_hosts(values.allowed_hosts)?
+    let origins = validate_allowed_origins(values.allowed_origins)?
+    within(values.timeout_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS, "DATAVIZ_MCP_TIMEOUT_MS")?
+    within(values.max_upstream_bytes, MIN_UPSTREAM_BYTES, MAX_UPSTREAM_BYTES, "DATAVIZ_MCP_MAX_UPSTREAM_BYTES")?
+    within(values.max_request_body_bytes, MIN_HTTP_BODY_BYTES, MAX_HTTP_BODY_BYTES, "DATAVIZ_MCP_MAX_HTTP_BODY_BYTES")?
+    within(
+        values.max_concurrent_requests,
+        MIN_CONCURRENT_REQUESTS,
+        MAX_CONCURRENT_REQUESTS,
+        "DATAVIZ_MCP_MAX_CONCURRENT_REQUESTS",
+    )?
+    HttpServerConfig {
+        tools_mode: .Compact,
+        service_url,
+        bind_host: address.text(),
+        bind_port: port,
+        path,
+        allowed_hosts: hosts,
+        allowed_origins: origins,
+        timeout_ms: values.timeout_ms,
+        header_timeout_ms: std.num.min<u64>(DEFAULT_HEADER_TIMEOUT_MS, values.timeout_ms),
+        max_upstream_bytes: values.max_upstream_bytes,
+        max_request_body_bytes: values.max_request_body_bytes,
+        max_concurrent_requests: values.max_concurrent_requests,
+    }
+}
+
+priv fn filled_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    if is_blank(raw) { .None } else { .Some(raw) }
+}
+
+priv fn env_int(name: str, default: u64) -> u64 needs { std.sys.Env } fails { ConfigError } {
+    let .Some(raw) = filled_env(name) else { return default }
+    let content = trimmed(raw)
+    let digits = if content.starts_with("+") { content[1..].clone() } else { content.clone() }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { fail rejected("$name must be an integer") }
+    }
+    let parsed: Option<u64> = try std.text.parse_u64(digits)
+    let .Some(value) = parsed else { fail rejected("$name must be an integer") }
+    value
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } fails { ConfigError } {
+    match std.text.ascii_lower_str(trimmed(std.sys.Env.var(name) ?? "")) {
+        "" | "0" | "false" => false,
+        "1" | "true" => true,
+        _ => fail rejected("$name must be true or false"),
+    }
+}
+
+priv fn split_csv_list(raw: str, name: str) -> Vec<str> fails { ConfigError } {
+    let content = trimmed(raw)
+    if content.is_empty() { fail rejected("$name must not be empty") }
+    let out: Vec<str> = []
+    for part in std.text.split(content, ",") {
+        let entry = trimmed(part)
+        if entry.is_empty() { fail rejected("$name must not contain empty entries") }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn set_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .None }
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn read_secret_file(path: str, file_env: str) -> str needs { std.sys.Fs } fails { ConfigError } {
+    let found = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { _ => fail rejected("$file_env could not be accessed") }
+    if !(found.kind is .File) || found.len > MAX_TOKEN_FILE_BYTES {
+        fail rejected("$file_env must point to a bounded regular file")
+    }
+    std.sys.Fs.read_text(path) catch { _ => fail rejected("$file_env could not be read as UTF-8") }
+}
+
+priv fn load_secret(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let file_env = "${name}_FILE"
+    let direct = set_env(name)
+    let file = set_env(file_env)
+    if direct is .Some(value) {
+        if file.is_some() { fail rejected("Set exactly one of $name or $file_env") }
+        return value
+    }
+    let .Some(path) = file else { fail rejected("Set one of $name or $file_env") }
+    read_secret_file(trimmed(path), file_env)?
+}
+
+priv fn required_env(name: str, suffix: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let .Some(raw) = std.sys.Env.var(name) else { fail rejected("$name is required$suffix") }
+    raw
+}
+
+pub fn service_config_from_env() -> ServiceConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let url = required_env("DATAVIZ_MCP_SERVICE_URL", "")?
+    let token = load_secret("DATAVIZ_MCP_OIDC_TOKEN")?
+    let timeout_ms = env_int("DATAVIZ_MCP_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)?
+    let max_upstream_bytes = env_int("DATAVIZ_MCP_MAX_UPSTREAM_BYTES", DEFAULT_MAX_UPSTREAM_BYTES)?
+    service_config(url, token, timeout_ms, max_upstream_bytes)?
+}
+
+pub fn http_config_from_env() -> HttpServerConfig needs { std.sys.Env } fails { ConfigError } {
+    if filled_env("DATAVIZ_MCP_OIDC_TOKEN").is_some() || filled_env("DATAVIZ_MCP_OIDC_TOKEN_FILE").is_some() {
+        fail rejected("Static OIDC token environment variables are forbidden in --http mode")
+    }
+    let service_url = required_env("DATAVIZ_MCP_SERVICE_URL", "")?
+    let bind_addr = filled_env("DATAVIZ_MCP_HTTP_BIND") ?? DEFAULT_HTTP_BIND
+    let allow_non_loopback = env_bool("DATAVIZ_MCP_HTTP_ALLOW_NON_LOOPBACK")?
+    let path = filled_env("DATAVIZ_MCP_HTTP_PATH") ?? DEFAULT_HTTP_PATH
+    let raw_hosts = required_env("DATAVIZ_MCP_ALLOWED_HOSTS", " in --http mode")?
+    let allowed_hosts = split_csv_list(raw_hosts, "DATAVIZ_MCP_ALLOWED_HOSTS")?
+    let allowed_origins: Vec<str> = match filled_env("DATAVIZ_MCP_ALLOWED_ORIGINS") {
+        .Some(raw) => split_csv_list(raw, "DATAVIZ_MCP_ALLOWED_ORIGINS")?,
+        .None => [],
+    }
+    http_server_config(HttpServerValues {
+        service_url,
+        bind_addr,
+        allow_non_loopback,
+        path,
+        allowed_hosts,
+        allowed_origins,
+        timeout_ms: env_int("DATAVIZ_MCP_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)?,
+        max_upstream_bytes: env_int("DATAVIZ_MCP_MAX_UPSTREAM_BYTES", DEFAULT_MAX_UPSTREAM_BYTES)?,
+        max_request_body_bytes: env_int("DATAVIZ_MCP_MAX_HTTP_BODY_BYTES", DEFAULT_MAX_HTTP_BODY_BYTES)?,
+        max_concurrent_requests: env_int("DATAVIZ_MCP_MAX_CONCURRENT_REQUESTS", DEFAULT_MAX_CONCURRENT_REQUESTS)?,
+    })?
+}

@@ -1,0 +1,141 @@
+namespace dv.dataviz_server_check
+
+priv const VIEW: str = "{\"name\":\"Q1\",\"description\":\"First\",\"state\":{\"target_page_id\":\"page-1\",\"slicer_values\":{\"region\":\"West\"}}}"
+
+priv fn grant_workspace(seed: Seed, who: str, role: str) needs { sql.Db } fails { Failed } {
+    stored(try dv.store_platform.upsert_role_assignment(seed.tenant, who, "organization", seed.tenant, role))?
+}
+
+priv fn bookmarks_stay_private(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    for (who, role) in [("one#ana", "editor"), ("one#bo", "editor")] { grant_role(seed, who, role)? }
+    grant_role(other, "one#ana", "owner")?
+    let ana = token(seed.tenant, "ana", FULL)
+    let bo = token(seed.tenant, "bo", FULL)
+    let foreign = token(other.tenant, "ana", FULL)
+    let bookmarks = "/api/versions/${seed.version}/bookmarks"
+    let created = client.post(bookmarks, ana, VIEW)?
+    created.is(201, "a bookmark")?
+    require(said(created, "visibility") == "private" && said(created, "description") == "First", "a bookmark starts private")?
+    let one = "$bookmarks/${said(created, "id")}"
+    client.get(one, ana)?.equals(created.text)?
+    let id = said(created, "id")
+    let absent = "${id[0..id.len() - 1]}${if id.ends_with("0") { "1" } else { "0" }}"
+    let hidden = client.get("$bookmarks/$absent", bo)?
+    hidden.error(403, "ACCESS_DENIED")?
+    client.get(one, bo)?.equals(hidden.text)?
+    client.get(bookmarks, foreign)?.is(403, "a foreign list")?
+    client.post(bookmarks, foreign, VIEW)?.is(403, "a foreign bookmark")?
+    let json: Vec<(str, str)> = [("content-type", "application/json")]
+    let renamed = client.send("PATCH", one, ana, "{\"name\":\"Q2\"}", json)?
+    renamed.is(200, "a renamed bookmark")?
+    require(said(renamed, "name") == "Q2" && said(renamed, "description") == "First", "an absent field is kept")?
+    let cleared = client.send("PATCH", one, ana, "{\"description\":null}", json)?
+    require(dv.service_http.member(cleared.json(), "description").is_null() && said(cleared, "name") == "Q2", "a null field is cleared")?
+    client.send("PATCH", one, ana, "{\"name\":null}", json)?.error(400, "INVALID_BOOKMARK_REQUEST")?
+    client.post("$one/share", ana, "{\"visibility\":\"shared\",\"shared_with\":[\"one#stranger\"]}")?.is(400, "an unknown recipient")?
+    client.post("$one/share", ana, "{\"visibility\":\"shared\",\"shared_with\":[\"one#bo\"]}")?.is(200, "a shared bookmark")?
+    let shown = client.get(one, bo)?
+    shown.is(200, "a recipient")?
+    require(dv.service_http.member(shown.json(), "is_owner").encode() == "false", "a recipient does not own it")?
+    require(client.send("PATCH", one, bo, "{\"name\":\"mine\"}", json)?.status >= 400, "a recipient changes nothing")?
+    require(client.send("DELETE", one, bo, "", [])?.status >= 400, "a recipient deletes nothing")?
+    require(listed(client.get(bookmarks, bo)?, "items").len() == 1, "a shared bookmark is listed")?
+    require(listed(client.get("$bookmarks?include_shared=false", bo)?, "items").is_empty(), "own bookmarks only")?
+    client.send("DELETE", one, ana, "", [])?.is(200, "a deleted bookmark")?
+    client.get(one, ana)?.error(403, "ACCESS_DENIED")?
+}
+
+priv fn workspaces_are_shared_by_invitation(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    grant_workspace(seed, "one#owner", "owner")?
+    grant_workspace(other, "one#owner", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let guest = token(seed.tenant, "guest", FULL)
+    let foreign = token(other.tenant, "owner", FULL)
+    let mine = client.get("/api/workspaces", owner)?
+    mine.is(200, "the workspaces")?
+    require(listed(mine, "items").len() == 1 && mine.text.contains(seed.tenant) && !mine.text.contains(other.tenant), "one workspace is listed")?
+    let place = "/api/workspaces/${seed.tenant}"
+    let projects = "$place/projects"
+    let body = "{\"name\":\"New project\",\"description\":\"d\"}"
+    let created = client.post(projects, owner, body)?
+    created.is(201, "a project")?
+    client.post(projects, owner, body)?.is(200, "a replayed project")?
+    client.post(projects, owner, "{\"name\":\"Another\"}")?.is(409, "a reused project key")?
+    require(client.post(projects, guest, body)?.status >= 403, "a guest creates nothing")?
+    require(client.post(projects, foreign, body)?.status >= 403, "a foreign owner creates nothing")?
+    require(listed(client.get(projects, owner)?, "items").len() == 2, "both projects are listed")?
+    require(client.get("$place/members", foreign)?.status >= 403, "a foreign owner lists no member")?
+    let invited = client.post("$place/invitations", owner, "{\"role\":\"viewer\",\"invitee_principal_id\":\"one#guest\"}")?
+    invited.is(201, "an invitation")?
+    let phrase = said(invited, "token")
+    require(phrase.len() >= 32 && invited.text.contains("https://app.test/join"), "the invitation carries its link")?
+    require(!client.get("$place/invitations", owner)?.text.contains(phrase), "the token is shown once")?
+    let consent = "{\"token\":\"$phrase\"}"
+    require(client.post("/api/workspace-invitations/accept", foreign, consent)?.status >= 400, "another tenant cannot accept")?
+    require(client.post("/api/workspace-invitations/accept", token(seed.tenant, "thief", FULL), consent)?.status >= 400, "another person cannot accept")?
+    client.post("/api/workspace-invitations/accept", guest, consent)?.is(200, "an accepted invitation")?
+    require(listed(client.get("$place/members", owner)?, "items").len() == 2, "the guest is a member")?
+    let raised = "{\"principal_id\":\"one#guest\",\"role\":\"editor\",\"expected_role\":\"viewer\"}"
+    client.post("$place/members/role", guest, raised)?.error(403, "ACCESS_DENIED")?
+    client.post("$place/members/role", owner, raised)?.is(200, "a new role")?
+    client.post("$place/members/role", owner, "{\"principal_id\":\"one#guest\",\"role\":\"viewer\",\"expected_role\":\"owner\"}")?.error(409, "MEMBERSHIP_CONFLICT")?
+    client.post("$place/members/remove", owner, "{\"principal_id\":\"one#owner\",\"expected_role\":\"owner\"}")?.error(409, "LAST_OWNER")?
+    client.post("$place/members/remove", owner, "{\"principal_id\":\"one#guest\",\"expected_role\":\"editor\"}")?.is(200, "a removed member")?
+    let second = client.post("$place/invitations", owner, "{\"role\":\"viewer\"}")?
+    let link = "$place/invitations/${dv.service_http.text_of(first_invitation(client, place, owner)?, "id")}/revoke"
+    client.post(link, foreign, "")?.error(404, "WORKSPACE_NOT_FOUND")?
+    client.post(link, owner, "")?.is(200, "a revoked invitation")?
+    require(client.post("/api/workspace-invitations/accept", guest, "{\"token\":\"${said(second, "token")}\"}")?.status >= 400, "a revoked token is refused")?
+}
+
+priv fn first_invitation(client: Client, place: str, who: str) -> std.json.Value needs { Calls } fails { Failed } {
+    let pending = listed(client.get("$place/invitations", who)?, "items")
+    if pending.is_empty() { fail Failed { what: "no invitation is pending" } }
+    pending[0].clone()
+}
+
+priv fn secrets_in_the_clear(tenant: str, phrase: str) -> Option<i64> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant, |mut tx: dv.store.Tenant| -> Option<i64> {
+        tx.scalar<i64>(
+            "SELECT count(*) FROM connector_credentials WHERE tenant_id=$$1 AND position(convert_to($$2,'UTF8') in ciphertext) > 0",
+            [sql.text(tenant), sql.text(phrase)],
+        )?
+    })?
+}
+
+priv fn credentials_are_never_revealed(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    for (who, role) in [("one#owner", "owner"), ("one#editor", "editor")] { grant_role(seed, who, role)? }
+    grant_role(other, "one#owner", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let editor = token(seed.tenant, "editor", FULL)
+    let foreign = token(other.tenant, "owner", FULL)
+    let phrase = unique("synthetic")?
+    let all = "/api/projects/${seed.project}/connector-credentials"
+    let body = "{\"base_url\":\"https://jira.example.com\",\"allowed_principals\":[\"one#owner\"],\"scope\":\"issues:read\",\"ttl_seconds\":300,\"auth_kind\":\"token_ref\",\"token\":\"$phrase\"}"
+    client.get(all, owner)?.equals("{\"credentials\":[]}")?
+    client.post("$all/jira", editor, body)?.error(403, "ACCESS_DENIED")?
+    client.post("$all/jira", foreign, body)?.error(403, "ACCESS_DENIED")?
+    client.post("$all/jira", owner, "{\"token\":\"$phrase\"}")?.is(400, "an incomplete secret")?
+    let saved = client.post("$all/jira", owner, body)?
+    saved.is(201, "a credential")?
+    let shown = client.get("$all/jira", owner)?
+    shown.is(200, "a stored credential")?
+    let listing = client.get(all, owner)?
+    require(listed(listing, "credentials").len() == 1, "the credential is listed")?
+    for reply in [saved, shown, listing] {
+        require(!reply.text.contains(phrase) && !reply.text.contains("ciphertext"), "a reply reveals the secret")?
+    }
+    client.get(all, editor)?.error(403, "ACCESS_DENIED")?
+    client.get("$all/jira", foreign)?.error(403, "ACCESS_DENIED")?
+    let plain = stored(try secrets_in_the_clear(seed.tenant, phrase))?
+    require(plain == .Some(0), "the stored credential is encrypted")?
+    client.send("DELETE", "$all/jira", editor, "", [])?.error(403, "ACCESS_DENIED")?
+    client.send("DELETE", "$all/jira", owner, "", [])?.equals("{\"deleted\":true}")?
+    client.send("DELETE", "$all/jira", owner, "", [])?.error(404, "RESOURCE_NOT_FOUND")?
+}

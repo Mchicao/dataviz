@@ -1,0 +1,149 @@
+namespace dv.store_platform
+
+pub const DATA_ROLE_PREFIX: str = "data_role:"
+priv const ASSIGNED_ROLE_PREFIX: str = "data_role_assigned:"
+priv const MAX_ROLE_MEMBERS: i64 = 1000
+
+priv fn mentions_data_role(expression: std.json.Value) -> bool {
+    if expression.get_view("kind") is .Some(kind) && kind.as_str() == .Some("principal")
+        && expression.get_view("name") is .Some(value) && value.as_str() is .Some(name)
+        && (name.starts_with(DATA_ROLE_PREFIX) || name.starts_with(ASSIGNED_ROLE_PREFIX)) {
+        return true
+    }
+    let .Some(children) = expression.get_view("children") else { return false }
+    let .List { items } = children else { return false }
+    for i in 0..items.len() {
+        if mentions_data_role(items.get(i)) { return true }
+    }
+    false
+}
+
+pub fn uses_data_roles(policy: std.json.Value) -> bool {
+    match policy.get_view("expression") {
+        .Some(expression) => mentions_data_role(expression)
+        .None => false
+    }
+}
+
+priv fn is_white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == ' ' || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn valid_member_name(value: str) -> bool {
+    let count: u64 = 0
+    let trailing_blank = false
+    for c in value.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return false }
+        if count == 0 && is_white(c) { return false }
+        count += 1
+        trailing_blank = is_white(c)
+    }
+    count >= 1 && count <= 200 && !trailing_blank
+}
+
+@derive(sql.Row)
+priv struct HeldRole {
+    role_name: str
+    held: bool
+}
+
+@derive(sql.Row)
+priv struct RoleMember {
+    role_name: str
+    principal_id: str
+}
+
+pub struct RoleMembers {
+    pub role_name: str
+    pub members: Vec<str>
+}
+
+pub fn data_roles(tenant_id: str, project_id: str, principal_id: str) -> Vec<str> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = dv.store.read_all<HeldRole>(
+        tenant_id,
+        "SELECT role_name, bool_or(principal_id=$$3) AS held FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 GROUP BY role_name",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(principal_id)],
+    )?
+    let roles: Vec<str> = []
+    for row in rows {
+        roles.push("$ASSIGNED_ROLE_PREFIX${row.role_name}")
+        if row.held { roles.push("$DATA_ROLE_PREFIX${row.role_name}") }
+    }
+    sorted_unique(roles)
+}
+
+priv fn role_members_in(tx: dv.store.Tenant, tenant_id: str, actor_id: str, project_id: str) -> std.BTreeMap<str, Vec<str>> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.ManageRls.text(), [])?
+    let declared = texts(
+        tx,
+        "SELECT DISTINCT substr(name #>> '{}', length($$3::text) + 1) AS value FROM (SELECT semantic_model FROM versions WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY version_number DESC LIMIT 20) recent, jsonb_path_query(semantic_model -> 'rls_intents', 'strict $$.**.name ? (@ starts with \"data_role:\")', '{}', true) AS name",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(DATA_ROLE_PREFIX)],
+    )?
+    let rows = tx.all<RoleMember>(
+        "SELECT role_name,principal_id FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 ORDER BY role_name,principal_id",
+        [sql.text(tenant_id), sql.text(project_id)],
+    )?
+    let members = std.BTreeMap.new<str, Vec<str>>()
+    for name in declared { members.insert(name.clone(), []) }
+    for row in rows {
+        let known = members.remove(row.role_name) ?? []
+        known.push(row.principal_id.clone())
+        members.insert(row.role_name.clone(), known)
+    }
+    members
+}
+
+pub fn data_role_members(tenant_id: str, actor_id: str, project_id: str) -> Vec<RoleMembers> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let members = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> std.BTreeMap<str, Vec<str>> {
+        role_members_in(tx, tenant_id, actor_id, project_id)?
+    })?
+    let out: Vec<RoleMembers> = []
+    members.for_each(|role_name: str, held: Vec<str>| {
+        out.push(RoleMembers { role_name: role_name.clone(), members: held.clone() })
+    })
+    out
+}
+
+pub fn change_data_role_members(
+    tenant_id: str,
+    actor_id: str,
+    project_id: str,
+    role_name: str,
+    add: [str],
+    remove: [str],
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let valid = valid_member_name(role_name)
+    for member in add { valid = valid && valid_member_name(member) }
+    for member in remove { valid = valid && valid_member_name(member) }
+    if !valid { fail dv.service_core.ServiceError.bad_request("Invalid role members.") }
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+        change_members_in(tx, tenant_id, actor_id, project_id, role_name, add, remove)?
+    })?
+}
+
+priv fn change_members_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    actor_id: str,
+    project_id: str,
+    role_name: str,
+    add: [str],
+    remove: [str],
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    ProjectAccess.new(tenant_id, actor_id, project_id).require(tx, dv.service_core.Permission.ManageRls.text(), [])?
+    workspace_lock(tx, tenant_id)?
+    let _ = tx.exec(
+        "DELETE FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 AND role_name=$$3 AND principal_id=ANY($$4::text[])",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(role_name), text_array(sorted_unique(remove))],
+    )?
+    let _ = tx.exec(
+        "INSERT INTO data_role_members(tenant_id,project_id,role_name,principal_id,created_by) SELECT $$1,$$2,$$3,principal,$$5 FROM unnest($$4::text[]) AS principal ON CONFLICT DO NOTHING",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(role_name), text_array(sorted_unique(add)), sql.text(actor_id)],
+    )?
+    let members = tx.scalar<i64>(
+        "SELECT count(*) FROM data_role_members WHERE tenant_id=$$1 AND project_id=$$2 AND role_name=$$3",
+        [sql.text(tenant_id), sql.text(project_id), sql.text(role_name)],
+    )?
+    if (members ?? 0) > MAX_ROLE_MEMBERS { fail dv.service_core.ServiceError.bad_request("Too many role members.") }
+}

@@ -1,0 +1,66 @@
+namespace dv.store
+
+priv const RUST_MIGRATIONS: str = "../../rust/service-store/migrations"
+
+test "the embedded migrations equal the files of the Rust store" {
+    provide { std.sys.SystemFs } {
+        let files = load_migrations(RUST_MIGRATIONS)?
+        let embedded = embedded_migrations()?
+        assert files.len() == embedded.len()
+        for index in 0..files.len() {
+            assert embedded[index].version == files[index].version
+            assert embedded[index].source == files[index].source
+            assert embedded[index].legacy == files[index].legacy
+        }
+        let reviewed = std.sys.Fs.read_text("$RUST_MIGRATIONS/source_compatibility.json")?
+        assert compatibility_source() == normalized(reviewed)
+    }
+}
+
+test "the manifest ignores checkout line endings" {
+    assert normalized("a\r\nb\rc\n") == "a\nb\nc\n"
+    let embedded = embedded_migrations()?
+    assert embedded.len() == 31
+    let compatibility = std.json.Value.parse(compatibility_source())?
+    let reviewed: Vec<i64> = [1, 2, 3, 4, 6, 7, 12, 18, 22]
+    for version in reviewed {
+        let .Some(index) = known_as(embedded, version) else { fail std.NotFound {} }
+        assert compatibility.get(std.text.show(version))?.get("source_sha256")?.as_str() == .Some(embedded[index].sha256.clone())
+    }
+}
+
+test "only reviewed legacy digests are accepted" {
+    let embedded = embedded_migrations()?
+    let legacy = "acef3cd5c876b4b06ce64b6cdb8a2bfb100962119bb48138fd76f420a7c7a277"
+    assert embedded[0].version == 1 && embedded[0].accepts(legacy) && embedded[0].accepts(embedded[0].sha256)
+    assert embedded[1].version == 2 && !embedded[1].accepts(legacy)
+    let .Some(late) = known_as(embedded, 27) else { fail std.NotFound {} }
+    assert !embedded[late].accepts(legacy)
+}
+
+priv fn recorded_as(migrations: [Migration]) -> Vec<Applied> { [Applied { version: m.version, sha256: .Some(m.sha256.clone()) } for m in migrations] }
+
+priv fn problem_of(outcome: Result<(), dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "",
+        .Err(problem) => problem.detail.clone(),
+    }
+}
+
+test "drift, unknown and missing migrations are named" {
+    let migrations = embedded_migrations()?
+    let applied = recorded_as(migrations)
+    assert problem_of(try verify_complete(applied, migrations)) == ""
+    let unknown = applied.clone()
+    unknown.push(Applied { version: 33, sha256: .None })
+    assert problem_of(try verify_applied(unknown, migrations)) == "database contains unknown migration 0033"
+    assert problem_of(try verify_complete(unknown, migrations)) == "database migration set does not match the application manifest"
+    let changed = applied.clone()
+    changed[2].sha256 = .Some("abc")
+    assert problem_of(try verify_applied(changed, migrations)) == "migration 0003 checksum drift detected"
+    changed[2].sha256 = .None
+    assert problem_of(try verify_applied(changed, migrations)) == ""
+    assert problem_of(try verify_complete(changed, migrations)) == "migration 0003 checksum drift detected"
+    let short = applied.slice(0, 30)
+    assert problem_of(try verify_complete(short, migrations)) == "migration 0032 is missing after migration run"
+}

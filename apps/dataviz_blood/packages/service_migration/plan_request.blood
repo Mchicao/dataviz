@@ -1,0 +1,320 @@
+namespace dv.service_migration
+
+priv const MAX_EXPRESSION_DEPTH: u64 = 52
+priv const PLAN_AGGREGATIONS: [str; 7] = ["sum", "avg", "count", "count_distinct", "min", "max", "median"]
+priv const VISUAL_PROPERTIES: [str; 12] = ["shape", "map_style", "image", "query_limit", "data_reduction", "custom_visual_spec", "sort_by_columns", "pbir_visual_type", "analysis_target", "shown_by_action", "keep_blank_rows", "display_style"]
+priv const CONDITION_KEYS: [str; 6] = ["filter_id", "scope", "target_visual_ids", "target_field", "operator", "values"]
+
+priv fn pick(source: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = Members.new()
+    for key in keys { out.push(key, member(source, key)) }
+    out.finish()
+}
+
+priv fn projected(value: std.json.Value, name: str, keys: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items_of(value, name) { out.push(pick(item, keys)) }
+    json_list(move out)
+}
+
+priv fn plan_expression(value: std.json.Value, inline_values: bool, depth: u64) -> std.json.Value fails { Unsupported } {
+    if value.is_null() { return .Null }
+    if depth > MAX_EXPRESSION_DEPTH { fail unsupported("the expression is nested too deeply") }
+    let children: Vec<std.json.Value> = []
+    for child in items_of(value, "children") { children.push(plan_expression(child, inline_values, depth + 1)?) }
+    let out = Members.new()
+    out.push("kind", member(value, "kind"))
+    out.push("name", member(value, "name"))
+    out.push("entity", member(value, "entity"))
+    out.push("value", if inline_values && text_of(value, "kind") != "opaque" { member(value, "value") } else { .Null })
+    out.push("data_type", member(value, "data_type"))
+    out.push("op", member(value, "op"))
+    out.push("distinct", member(value, "distinct"))
+    out.push("children", json_list(move children))
+    out.finish()
+}
+
+priv fn active_relationships(model: std.json.Value) -> Vec<dv.render_plan.Relationship> {
+    let out: Vec<dv.render_plan.Relationship> = []
+    for relationship in items_of(model, "relationships") {
+        if !is_true(relationship, "active") { continue }
+        out.push(dv.render_plan.Relationship {
+            from_entity: text_of(relationship, "from_entity"),
+            to_entity: text_of(relationship, "to_entity"),
+            cardinality: text_of(relationship, "cardinality"),
+            cross_filter: text_of(relationship, "cross_filter"),
+        })
+    }
+    out
+}
+
+priv fn reachable(fact: str, lookups: std.BTreeMap<str, Vec<str>>) -> Vec<str> {
+    let seen = std.BTreeSet.new<str>()
+    let _ = seen.insert(fact.clone())
+    let duplicates = std.BTreeSet.new<str>()
+    let frontier: Vec<str> = [fact.clone()]
+    for _ in 0..4 {
+        let following: Vec<str> = []
+        for parent in frontier {
+            for child in lookups.get_cloned(parent) ?? [] {
+                if seen.insert(child.clone()) { following.push(child.clone()) } else { let _ = duplicates.insert(child.clone()) }
+            }
+        }
+        frontier = following
+        if frontier.is_empty() { break }
+    }
+    [name.clone() for name in seen.to_vec_cloned() if name != fact && !duplicates.contains(name)]
+}
+
+pub fn direct_lookups(model: std.json.Value) -> std.BTreeMap<str, Vec<str>> {
+    let ambiguous = std.BTreeSet.new<str>()
+    let seen = std.BTreeMap.new<str, RolePair>()
+    for relationship in active_relationships(model) {
+        let key = secured_key(relationship.from_entity, relationship.to_entity)
+        let direct = (relationship.cardinality == "many_to_one" || relationship.cardinality == "one_to_one") && relationship.cross_filter == "single"
+        if seen.contains(key) || !direct { let _ = ambiguous.insert(key.clone()) }
+        seen.insert(key.clone(), RolePair { left: relationship.from_entity.clone(), right: relationship.to_entity.clone() })
+    }
+    let lookups = std.BTreeMap.new<str, Vec<str>>()
+    for key in seen.keys_cloned() {
+        if ambiguous.contains(key) { continue }
+        let .Some(pair) = seen.get_cloned(key) else { continue }
+        let known = lookups.get_cloned(pair.left) ?? []
+        known.push(pair.right.clone())
+        lookups.insert(pair.left.clone(), known)
+    }
+    let out = std.BTreeMap.new<str, Vec<str>>()
+    for fact in lookups.keys_cloned() { out.insert(fact.clone(), reachable(fact, lookups)) }
+    out
+}
+
+pub fn related_lookups(model: std.json.Value) -> Option<std.json.Value> {
+    let direct = direct_lookups(model)
+    let lookups = Members.new()
+    for fact in direct.keys_cloned() { lookups.push(fact, json_texts(direct.get_cloned(fact) ?? [])) }
+    dv.render_plan.related_lookups(lookups.finish(), active_relationships(model))
+}
+
+pub fn model_filter_reach(model: std.json.Value) -> std.BTreeMap<str, std.BTreeMap<str, ()>> {
+    let entities: Vec<str> = []
+    for entity in items_of(model, "entities") { entities.push(text_of(entity, "name")) }
+    dv.render_plan.filter_reach(entities, active_relationships(model))
+}
+
+priv fn visible_visuals(presentation: std.json.Value) -> Vec<std.json.Value> {
+    [visual.clone() for visual in all_visuals(presentation) if is_true(visual, "is_visible") || is_true(member(visual, "properties"), "shown_by_action")]
+}
+
+priv fn all_visuals(presentation: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for page in items_of(presentation, "pages") {
+        for visual in items_of(page, "visuals") { out.push(visual.clone()) }
+    }
+    out
+}
+
+priv fn semantic_entities(model: std.json.Value) -> std.json.Value fails { Unsupported } {
+    let entities: Vec<std.json.Value> = []
+    for entity in items_of(model, "entities") {
+        let fields: Vec<std.json.Value> = []
+        for field in items_of(entity, "fields") {
+            let made = Members.new()
+            made.push("name", member(field, "name"))
+            made.push("hidden", member(field, "hidden"))
+            made.push("expression", plan_expression(member(field, "expression"), false, 0)?)
+            fields.push(made.finish())
+        }
+        let made = Members.new()
+        made.push("name", member(entity, "name"))
+        made.push("hidden", member(entity, "hidden"))
+        made.push("fields", json_list(move fields))
+        entities.push(made.finish())
+    }
+    json_list(move entities)
+}
+
+priv fn semantic_metrics(model: std.json.Value, presentation: std.json.Value) -> std.json.Value fails { Unsupported } {
+    let aggregated = std.BTreeSet.new<str>()
+    for visual in visible_visuals(presentation) {
+        for binding in items_of(visual, "bindings") {
+            if among(PLAN_AGGREGATIONS, text_of(binding, "aggregation")) { let _ = aggregated.insert(text_of(binding, "field_name")) }
+        }
+    }
+    let metrics: Vec<std.json.Value> = []
+    for metric in items_of(model, "metrics") {
+        let body = member(metric, "expression")
+        let inline_values = aggregated.contains(text_of(metric, "name")) && dv.render_plan.needs_operands(body)
+        let made = Members.new()
+        made.push("name", member(metric, "name"))
+        made.push("entity", member(metric, "entity"))
+        made.push("hidden", member(metric, "hidden"))
+        made.push("format_string", member(metric, "format_string"))
+        made.push("expression", plan_expression(body, inline_values, 0)?)
+        metrics.push(made.finish())
+    }
+    json_list(move metrics)
+}
+
+priv fn semantic_filters(model: std.json.Value) -> std.json.Value fails { Unsupported } {
+    let filters: Vec<std.json.Value> = []
+    for filter in items_of(model, "filters") {
+        let made = Members.new()
+        made.push("name", member(filter, "name"))
+        made.push("target", plan_expression(member(filter, "target"), false, 0)?)
+        made.push("operator", member(filter, "operator"))
+        made.push("values", member(filter, "values"))
+        made.push("applies_to", member(filter, "applies_to"))
+        if filter.get_view("context") is .Some(context) { made.push("context", context.to_owned()) }
+        filters.push(made.finish())
+    }
+    json_list(move filters)
+}
+
+priv fn semantic_request(model: std.json.Value, presentation: std.json.Value) -> std.json.Value fails { Unsupported } {
+    let direct = direct_lookups(model)
+    let lookups = Members.new()
+    for fact in direct.keys_cloned() { lookups.push(fact, json_texts(direct.get_cloned(fact) ?? [])) }
+    let reached = model_filter_reach(model)
+    let reach = Members.new()
+    for name in reached.keys_cloned() {
+        if reached.get_cloned(name) is .Some(tables) { reach.push(name, json_texts(tables.keys_cloned())) }
+    }
+    let out = Members.new()
+    out.push("schema_version", member(model, "schema_version"))
+    out.push("name", member(model, "name"))
+    out.push("lookups", lookups.finish())
+    if related_lookups(model) is .Some(related) { out.push("related_lookups", related.clone()) }
+    out.push("filter_reach", reach.finish())
+    out.push("entities", semantic_entities(model)?)
+    out.push("metrics", semantic_metrics(model, presentation)?)
+    out.push("parameters", projected(model, "parameters", ["name"]))
+    out.push("filters", semantic_filters(model)?)
+    out.finish()
+}
+
+priv fn visual_request(visual: std.json.Value) -> std.json.Value {
+    let source = member(visual, "properties")
+    let properties = Members.new()
+    for key in VISUAL_PROPERTIES {
+        if source.get_view(key) is .Some(found) { properties.push(key, found.to_owned()) }
+    }
+    if source.get_view("query_unavailable_reason") is .Some(_) { properties.push("query_unavailable_reason", json_flag(true)) }
+    let out = Members.new()
+    out.push("visual_id", member(visual, "visual_id"))
+    out.push("intent", member(visual, "intent"))
+    out.push("title", member(visual, "title"))
+    out.push("is_visible", member(visual, "is_visible"))
+    out.push("geometry", pick(member(visual, "geometry"), ["x", "y", "width", "height", "z_index", "layout_mode"]))
+    out.push("properties", properties.finish())
+    out.push("bindings", projected(visual, "bindings", ["binding_id", "field_name", "role", "aggregation", "sort_order", "format_string"]))
+    out.finish()
+}
+
+priv fn presentation_request(presentation: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(presentation, "pages") {
+        let visuals: Vec<std.json.Value> = []
+        for visual in items_of(page, "visuals") { visuals.push(visual_request(visual)) }
+        let made = Members.new()
+        made.push("page_id", member(page, "page_id"))
+        made.push("name", member(page, "name"))
+        made.push("display_name", member(page, "display_name"))
+        made.push("visuals", json_list(move visuals))
+        pages.push(made.finish())
+    }
+    with_member(empty_object(), "pages", json_list(move pages))
+}
+
+priv fn condition_requests(value: std.json.Value, key: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items_of(value, key) {
+        let request = pick(item, CONDITION_KEYS)
+        out.push(if dv.render_plan.is_unselected_slicer(item) { with_member(request, "is_unselected", json_flag(true)) } else { request })
+    }
+    json_list(move out)
+}
+
+priv fn interaction_request(interaction: std.json.Value) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in items_of(interaction, "pages") {
+        let made = Members.new()
+        made.push("page_id", member(page, "page_id"))
+        made.push("filters", condition_requests(page, "filters"))
+        made.push("cross_filters", projected(page, "cross_filters", ["rule_id", "source_visual_id", "target_visual_ids", "behavior"]))
+        made.push("drills", projected(page, "drills", ["drill_id", "target_visual_id"]))
+        made.push("navigations", projected(page, "navigations", ["action_id", "trigger_source_id", "target_page_id", "kind"]))
+        made.push("selections", projected(page, "selections", ["selection_id"]))
+        made.push("tooltips", projected(page, "tooltips", ["tooltip_id"]))
+        pages.push(made.finish())
+    }
+    let out = Members.new()
+    out.push("global_filters", condition_requests(interaction, "global_filters"))
+    out.push("pages", json_list(move pages))
+    out.finish()
+}
+
+priv struct TextIndex {
+    seen: std.BTreeSet<str>
+    entries: Members
+}
+
+priv fn new_index() -> TextIndex { TextIndex { seen: std.BTreeSet.new<str>(), entries: Members.new() } }
+
+priv fn add_fold(mut index: TextIndex, alias: str) {
+    if index.seen.insert(alias.clone()) { index.entries.push(alias, json_text(dv.pycompat.casefold(alias))) }
+}
+
+priv fn casefolds(model: std.json.Value, presentation: std.json.Value) -> std.json.Value {
+    let index = new_index()
+    for filter in items_of(model, "filters") {
+        for token in items_of(filter, "applies_to") {
+            if token.as_str() is .Some(alias) { add_fold(mut index, dv.pycompat.strip(alias)) }
+        }
+    }
+    let number: u64 = 0
+    for page in items_of(presentation, "pages") {
+        number += 1
+        for key in ["page_id", "name", "display_name"] { add_fold(mut index, text_of(page, key)) }
+        add_fold(mut index, std.text.show(number))
+        for visual in items_of(page, "visuals") { add_fold(mut index, text_of(visual, "visual_id")) }
+    }
+    index.entries.finish()
+}
+
+priv fn scan_escapes(source: str, mut index: TextIndex) {
+    for c in source.chars() {
+        let code: u32 = c
+        if dv.pycompat.is_printable(code) { continue }
+        let character = std.text.from_scalar(code)
+        if !index.seen.insert(character.clone()) { continue }
+        let quoted = dv.pycompat.repr(character)
+        index.entries.push(character, json_text(quoted[1..quoted.len() - 1].clone()))
+    }
+}
+
+priv fn collect_escapes(value: std.json.Value, mut index: TextIndex) {
+    match value {
+        .Str { value: source } => scan_escapes(source, mut index),
+        .List { items } => {
+            for i in 0..items.len() { collect_escapes(items.get(i), mut index) }
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { scan_escapes(keys.get(i), mut index) }
+            for i in 0..values.len() { collect_escapes(values.get(i), mut index) }
+        }
+        _ => {}
+    }
+}
+
+priv fn plan_request(model: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> std.json.Value fails { Unsupported } {
+    let out = Members.new()
+    out.push("protocol", json_text(dv.render_plan.PROTOCOL))
+    out.push("model", semantic_request(model, presentation)?)
+    out.push("presentation", presentation_request(presentation))
+    out.push("interaction", interaction_request(interaction))
+    out.push("casefold", casefolds(model, presentation))
+    let request = out.finish()
+    let index = new_index()
+    collect_escapes(request, mut index)
+    with_member(request, "repr_escapes", index.entries.finish())
+}

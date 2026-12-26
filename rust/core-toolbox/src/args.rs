@@ -46,21 +46,6 @@ pub fn list<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], 
         .ok_or(Failure::Reject("bad_list_argument"))
 }
 
-pub fn object<'a>(
-    args: &'a Map<String, Value>,
-    key: &str,
-) -> Result<&'a Map<String, Value>, Failure> {
-    field(args, key)?
-        .as_object()
-        .ok_or(Failure::Reject("bad_object_argument"))
-}
-
-pub fn flag(args: &Map<String, Value>, key: &str) -> Result<bool, Failure> {
-    field(args, key)?
-        .as_bool()
-        .ok_or(Failure::Reject("bad_bool_argument"))
-}
-
 pub fn strings(values: &[Value]) -> Result<Vec<&str>, Failure> {
     values
         .iter()

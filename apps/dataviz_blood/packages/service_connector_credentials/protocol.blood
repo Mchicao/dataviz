@@ -1,0 +1,149 @@
+namespace dv.service_connector_credentials
+
+priv const PROTOCOL: str = "dataviz.service_connector_credentials.v1"
+priv const MAX_INPUT_BYTES: u64 = 4194304
+priv const MAX_OUTPUT_BYTES: u64 = 1048576
+priv const MAX_STRING: u64 = 4194304
+priv const MAX_ITEMS: u64 = 16384
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub struct InvalidValue {
+    pub message: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_list(values: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for value in values { items.push(text(value)) }
+    .List { items }
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn ok(move result: std.json.ObjectBuilder) -> std.json.Value {
+    let out = envelope("ok")
+    out.push("result", result.finish())
+    out.finish()
+}
+
+priv fn value_error(message: str) -> std.json.Value {
+    let out = envelope("value_error")
+    out.push("error_class", text("ValueError"))
+    out.push("message", text(message))
+    out.finish()
+}
+
+priv fn sanitized_error(status: u64, code: str, message: str) -> std.json.Value {
+    let out = envelope("sanitized_service_error")
+    out.push("error_class", text("SanitizedServiceError"))
+    out.push("status_code", std.json.Value.from_u64(status))
+    out.push("error_code", text(code))
+    out.push("message", text(message))
+    out.finish()
+}
+
+priv fn rejection(reason: str) -> std.json.Value {
+    let out = envelope("rejected")
+    out.push("reason", text(reason))
+    out.finish()
+}
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn string(request: std.json.Value, key: str, max_len: u64) -> str fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("bad_string_field") }
+    let .Some(found) = value.as_str() else { fail rejected("bad_string_field") }
+    if found.len() > max_len { fail rejected("string_budget") }
+    found
+}
+
+priv fn boolean(request: std.json.Value, key: str) -> bool fails { Rejected } {
+    let .Some(flag) = field(request, key)?.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn integer(request: std.json.Value, key: str) -> i64 fails { Rejected } {
+    let .Some(number) = field(request, key)?.as_i64() else { fail rejected("bad_int_field") }
+    number
+}
+
+priv fn strings(value: std.json.Value) -> Vec<str> fails { Rejected } {
+    let .List { items } = value else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("item_budget") }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(found) = items.get(i).as_str() else { fail rejected("bad_string_item") }
+        if found.len() > MAX_STRING { fail rejected("string_budget") }
+        out.push(move found)
+    }
+    out
+}
+
+priv fn string_list(request: std.json.Value, key: str) -> Vec<str> fails { Rejected } { strings(field(request, key)?)? }
+
+priv fn limits() -> dv.json.Limits {
+    dv.json.Limits { max_depth: 32, max_nodes: 1000000, max_string: MAX_STRING, max_number_len: 4400 }
+}
+
+priv fn answer_secret(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "payload"])?
+    validate_secret(field(request, "payload")?)
+}
+
+priv fn answer_secret_json(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "raw_json"])?
+    let raw = string(request, "raw_json", MAX_STRING)?
+    let payload = dv.json.parse(raw, limits()) catch {
+        dv.json.ParseError { .. } => return validation_error([problem("json_invalid", [], "Invalid JSON")]),
+    }
+    validate_secret(payload)
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Rejected, InvalidValue } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let request = dv.json.parse(input, limits()) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    if !request.is_object() { fail rejected("bad_request_type") }
+    if string(request, "protocol", 64)? != PROTOCOL { fail rejected("bad_protocol") }
+    match string(request, "op", 64)? {
+        "validate_secret" => answer_secret(request)?,
+        "validate_secret_json" => answer_secret_json(request)?,
+        "validate_base64_key" => validate_base64_key(request)?,
+        "validate_cipher_keys" => validate_cipher_keys(request)?,
+        "build_aad" => build_aad(request)?,
+        "validate_decrypt_envelope" => validate_decrypt_envelope(request)?,
+        "prepare_save" => prepare_save(request)?,
+        "prepare_resolve" => prepare_resolve(request)?,
+        "next_binding_generation" => next_binding_generation(request)?,
+        "validate_binding_commit" => validate_binding_commit(request)?,
+        _ => fail rejected("unsupported_op"),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let response = try { dispatch(input)? } catch {
+        Rejected { reason } => rejection(reason),
+        InvalidValue { message } => value_error(message),
+    }
+    dv.json.finish_response(PROTOCOL, response, MAX_OUTPUT_BYTES)
+}

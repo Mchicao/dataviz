@@ -1,0 +1,257 @@
+namespace dv.service_hydration
+
+priv const MAX_FILE_ROWS: u64 = 1000000
+
+priv struct Selected {
+    datasource: SourceNode
+    member: str
+    size: u64
+}
+
+priv struct Session {
+    options: MaterializeOptions
+    data_root: str
+    hyper: Option<HyperSession>
+    used_cells: u64
+    index: u64
+    datasets: std.BTreeMap<str, MaterializedDataset>
+}
+
+priv fn is_source(node: SourceNode) -> bool { node.kind == NodeKind.Datasource && node.name != "Parameters" }
+
+pub fn materialize_tableau_datasets(source_ast: SourceAst, package: TableauPackage, options: MaterializeOptions) -> std.BTreeMap<str, MaterializedDataset> needs { HyperEngine, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    if options.max_rows == 0 { fail bad_request("max_rows must be positive") }
+    if options.max_cells == .Some(0) { fail bad_request("max_cells must be positive") }
+    let selected: Vec<Selected> = []
+    for datasource in source_ast.root.children {
+        if !is_source(datasource) { continue }
+        let found = try select_member(package.data_root, datasource)
+        if found is .Err(problem) {
+            if problem.message == UNCLEAR_EXTRACT { continue }
+            fail problem.service()
+        }
+        let .Ok(.Some(member)) = found else { continue }
+        let size: u64 = if (try std.sys.Fs.stat(member)) is .Ok(info) { info.len } else { 0 }
+        selected.push(Selected { datasource: datasource.clone(), member, size })
+    }
+    if options.skip_oversized && options.max_cells.is_some() { selected.sort_by { a, b => if a.size < b.size { .Less } else if a.size == b.size { .Equal } else { .Greater } } }
+    let session = Session {
+        options: options.clone(),
+        data_root: package.data_root.clone(),
+        hyper: .None,
+        used_cells: 0,
+        index: 0,
+        datasets: std.BTreeMap.new<str, MaterializedDataset>(),
+    }
+    let has_hyper = false
+    for item in selected { if file_extension(item.member) == ".hyper" { has_hyper = true } }
+    if has_hyper {
+        let .Some(hyperd_path) = options.hyperd_path else { fail packaged("Hyper extract requires configured hyperd_path").service() }
+        session.hyper = .Some(HyperSession.start(hyperd_path) catch { problem => fail problem.service() })
+    }
+    let outcome = try materialize_all(mut session, selected)
+    if session.hyper is .Some(active) { let _ = try active.shutdown() }
+    if outcome is .Err(problem) { fail problem.clone() }
+    session.datasets.clone()
+}
+
+priv fn materialize_all(mut session: Session, selected: Vec<Selected>) needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    for item in selected { materialize_one(mut session, item)? }
+}
+
+priv fn is_object_graph(tag: str) -> bool { tag == "object-graph" || tag.ends_with(".true...object-graph") }
+
+priv fn table_rows(move table: TypedTable) -> LoadedRows {
+    let shapes: Vec<ColumnData> = []
+    for column in table.data { shapes.push(column.empty_like()) }
+    let rows = table.row_count
+    LoadedRows { schema: table.schema(), shapes, batches: [table], spill: .None, rows }
+}
+
+priv fn load_excel_dataset(name: str, path: str, federation: Option<std.json.Value>, max_rows: u64) -> LoadedRows needs { std.sys.Fs } fails { PackagedDataError } {
+    let available = list_excel_sheet_names(path)?
+    let selected = referenced_excel_sheets(available, federation)?
+    let sheets = load_excel_sheets(name, path, selected, max_rows)?
+    let table = federate_tables(sheets, federation, .Some(max_rows))?
+    if table.row_count > max_rows { fail row_limit(name) }
+    table_rows(move table)
+}
+
+priv fn remaining_cells(session: Session) -> Option<u64> {
+    let limit = session.options.max_cells?
+    .Some(std.u64.saturating_sub(limit, session.used_cells))
+}
+
+priv fn load_member(session: Session, item: Selected, bindings: std.BTreeMap<str, str>) -> Option<LoadedRows> needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PackagedDataError } {
+    let datasource = item.datasource
+    let federation = object_at(datasource.attributes, "federation")
+    let file_rows = std.num.min(session.options.max_rows, MAX_FILE_ROWS)
+    if federation is .Some(files) && is_file_relation(federation) {
+        let found = load_file_relation(datasource, files, session.data_root, file_rows)?
+        let rows = table_rows(found.table.clone())
+        rows.omitted = found.omitted.clone()
+        return .Some(rows)
+    }
+    match file_extension(item.member) {
+        ".hyper" => {
+            let graph: Option<std.json.Value> = .None
+            for child in datasource.children {
+                if is_object_graph(child.origin_tag) {
+                    graph = child.raw_payload.clone()
+                    break
+                }
+            }
+            let .Some(active) = session.hyper else { fail packaged("Hyper session is not initialized") }
+            .Some(load_hyper_rows(active, HyperLoad {
+                name: datasource.name.clone(),
+                path: item.member.clone(),
+                federation,
+                max_rows: session.options.max_rows,
+                column_bindings: bindings.clone(),
+                graph,
+                max_cells: remaining_cells(session),
+                spill_above: session.options.spill_above,
+                spill_dir: session.options.output_dir.clone(),
+            })?)
+        }
+        ".xls" | ".xlsx" => .Some(load_excel_dataset(datasource.name, item.member, federation, file_rows)?)
+        ".csv" => .Some(table_rows(load_csv_table(datasource.name, item.member, file_rows, .Some(datasource.clone()))?))
+        _ => .None
+    }
+}
+
+priv struct Shape {
+    schema: Vec<DatasetColumn>
+    shapes: Vec<ColumnData>
+    sources: Vec<u64>
+}
+
+priv fn aliased_shape(loaded: LoadedRows, aliases: std.BTreeMap<str, str>) -> Shape {
+    let schema = loaded.schema.clone()
+    let shapes = loaded.shapes.clone()
+    let sources: Vec<u64> = []
+    let names: Vec<str> = []
+    for column in loaded.schema { names.push(column.name.clone()) }
+    for (logical, source) in aliases.entries_cloned() {
+        let .Some(at) = position(names, source) else { continue }
+        schema.push(DatasetColumn { name: logical.clone(), data_type: loaded.schema[at].data_type.clone(), nullable: loaded.schema[at].nullable })
+        let copy = shapes[at].clone()
+        shapes.push(copy)
+        sources.push(at)
+    }
+    Shape { schema, shapes, sources }
+}
+
+priv fn write_batch(batch: TypedTable, names: Vec<str>, sources: Vec<u64>, filters: Option<Vec<dv.store_platform.RowFilter>>, mut output: ParquetOutput) needs { std.sys.Fs, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let .Some(wanted) = filters else {
+        output.add_with(batch, sources)?
+        return
+    }
+    let data = batch.data.clone()
+    for source in sources { data.push(batch.data[source].clone()) }
+    output.add(keep_rows(TypedTable.new(names.clone(), move data, batch.row_count), wanted) catch { problem => fail problem.service() })?
+}
+
+priv fn write_shared(batch: TypedTable, names: Vec<str>, sources: Vec<u64>, filters: Option<Vec<dv.store_platform.RowFilter>>, sink: std.sync.Mutex<ParquetOutput>) needs { std.sys.Fs, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let written: Result<(), dv.service_core.ServiceError> = sink.with { mut output => try write_batch(batch, names, sources, filters, mut output) }
+    written?
+}
+
+priv fn write_batches(mut loaded: LoadedRows, shape: Shape, filters: Option<Vec<dv.store_platform.RowFilter>>, sink: std.sync.Mutex<ParquetOutput>) needs { HyperEngine, std.sys.Fs, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let names: Vec<str> = []
+    for column in shape.schema { names.push(column.name.clone()) }
+    let sources = shape.sources.clone()
+    let at: u64 = 1
+    let pending = loaded.next(0) catch { problem => fail problem.service() }
+    loop {
+        let .Some(batch) = move pending else { return }
+        let (written, found) = scope {
+            let writing = fork { try write_shared(batch, names, sources, filters, sink) }
+            let found = try loaded.next(at)
+            (std.tasks.Task.join_ok(move writing), found)
+        }
+        written?
+        at += 1
+        pending = match move found {
+            .Ok(next) => next,
+            .Err(problem) => fail problem.service(),
+        }
+    }
+}
+
+priv fn write_dataset(mut loaded: LoadedRows, shape: Shape, path: str, filters: Option<Vec<dv.store_platform.RowFilter>>) -> u64 needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let sink = std.sync.Mutex.new(ParquetOutput.create(path, shape.schema, shape.shapes)?)
+    let outcome = try write_batches(mut loaded, shape, filters, sink)
+    let output = std.sync.Mutex.into_inner(move sink)
+    try {
+        outcome?
+        output.commit()?
+    } catch {
+        problem => {
+            output.discard()
+            fail problem
+        }
+    }
+}
+
+priv fn materialize_one(mut session: Session, item: Selected) needs { HyperEngine, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let name = item.datasource.name.clone()
+    let bindings = std.BTreeMap.new<str, str>()
+    if file_extension(item.member) == ".hyper" { bindings = find_extract_bindings(item.datasource, session.data_root, item.member) }
+    let found = load_member(session, item, bindings) catch {
+        problem => {
+            let is_oversized = problem.kind == PackagedErrorKind.SizeLimit
+            let is_engine = file_extension(item.member) == ".hyper" && problem.message.starts_with("Failed to ")
+            if is_engine || (is_oversized && !session.options.skip_oversized) { fail problem.service() }
+            return
+        }
+    }
+    let .Some(loaded) = found else { return }
+    if loaded.schema.is_empty() && !loaded.omitted.is_empty() { return }
+    let columns: Vec<str> = []
+    for column in loaded.schema { columns.push(column.name.clone()) }
+    let aliases = if bindings.is_empty() { logical_aliases(columns, item.datasource) } else { std.BTreeMap.new<str, str>() }
+    let shape = aliased_shape(loaded, aliases)
+    let width = shape.schema.len()
+    let filters = session.options.row_filters.get_cloned(name)
+    let parquet_path = join_path(session.options.output_dir, dataset_parquet_filename(name, session.index))
+    let left = remaining_cells(session)
+    let oversized = filters.is_none() && left is .Some(cells) && times(loaded.rows, width) > cells
+    let rows = loaded.rows
+    if !oversized {
+        rows = write_dataset(mut loaded, shape, parquet_path, filters) catch {
+            problem => {
+                loaded.close()
+                fail problem
+            }
+        }
+    }
+    loaded.close()
+    let cells = std.u64.saturating_add(session.used_cells, times(rows, width))
+    if session.options.max_cells is .Some(limit) && cells > limit {
+        let _ = try std.sys.Fs.remove(parquet_path)
+        if session.options.skip_oversized { return }
+        fail size_limit("Datasource '$name' exceeds the cell limit").service()
+    }
+    session.used_cells = cells
+    session.index += 1
+    session.datasets.insert(name.clone(), MaterializedDataset { name, parquet_path, schema: shape.schema.clone(), row_count: rows, aliases, omitted_columns: loaded.omitted.clone() })
+}
+
+pub fn tableau_serving_mode(source_ast: SourceAst, materialized: Option<std.BTreeSet<str>>) -> str {
+    let packaged_names = std.BTreeSet.new<str>()
+    let live = std.BTreeSet.new<str>()
+    for node in source_ast.root.children {
+        if !is_source(node) { continue }
+        let files = node.attributes.get_view("packaged_files")
+        if files is .Some(value) && dv.pycompat.truthy(value.to_owned()) { packaged_names.insert(node.name.clone()) } else { live.insert(node.name.clone()) }
+    }
+    let present: u64 = 0
+    for name in packaged_names.to_vec_cloned() {
+        let is_here = if materialized is .Some(names) { names.contains(name) } else { true }
+        if is_here { present += 1 }
+    }
+    if present < packaged_names.len() { return if present == 0 { "unavailable" } else { "partial" } }
+    if !packaged_names.is_empty() && !live.is_empty() { return "mixed" }
+    if packaged_names.is_empty() { "live" } else { "extract" }
+}

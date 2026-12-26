@@ -1,0 +1,210 @@
+namespace dv.service_query_planner
+
+priv const MAX_CALCULATED_VISITS: u64 = 4096
+priv const MAX_FIELD_WALK: u64 = 1000000
+
+priv struct Node {
+    kind: str
+    name: str
+    entity: str
+    children: Vec<u64>
+}
+
+priv struct SelectItem {
+    alias: str
+    expression: u64
+}
+
+priv struct EntityField {
+    name: str
+    has_expression: bool
+}
+
+priv struct Entity {
+    name: str
+    fields: Vec<EntityField>
+}
+
+priv struct Metric {
+    name: str
+    expression: u64
+}
+
+priv struct CalculatedRequest {
+    nodes: Vec<Node>
+    model_present: bool
+    entities: Vec<Entity>
+    metrics: Vec<Metric>
+    select: Vec<SelectItem>
+    filters: Vec<u64>
+    selections: Vec<u64>
+    group_by: Vec<u64>
+    sort_by: Vec<u64>
+    dataset_name: str
+}
+
+priv struct QueryPolicy {
+    allowed_datasources: std.BTreeMap<str, ()>
+    allowed_fields: std.BTreeMap<str, ()>
+    denied_fields: std.BTreeMap<str, ()>
+    max_limit: Option<u64>
+    default_limit: Option<u64>
+    require_non_empty_select: bool
+    reject_raw_expressions: bool
+}
+
+priv struct PlanRequest {
+    nodes: Vec<Node>
+    raw_attributes: Vec<Vec<str>>
+    policy: QueryPolicy
+    from_datasource: str
+    select: Vec<SelectItem>
+    filters: Vec<u64>
+    selections: Vec<u64>
+    group_by: Vec<u64>
+    limit: Option<u64>
+}
+
+priv enum PlanOutcome {
+    Planned { limit: Option<u64>, applied: Vec<str> }
+    Violation { message: str }
+}
+
+priv fn raw_attrs() -> Vec<str> { ["raw_sql", "raw_expr", "raw_expression", "python_code"] }
+
+priv fn python_list_repr(items: Vec<str>) -> str {
+    let parts = [dv.pycompat.repr(item) for item in items]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn roots(select: Vec<SelectItem>, filters: Vec<u64>, selections: Vec<u64>, group_by: Vec<u64>) -> Vec<u64> {
+    let out = [item.expression for item in select]
+    out.append_copy(filters)
+    out.append_copy(selections)
+    out.append_copy(group_by)
+    out
+}
+
+priv fn has_calculated_query_fields(request: CalculatedRequest) -> bool {
+    if !request.model_present { return false }
+    let calculated = std.BTreeMap.new<(str, str), ()>()
+    for entity in request.entities {
+        for field in entity.fields {
+            if field.has_expression { calculated.insert((entity.name.clone(), field.name.clone()), ()) }
+        }
+    }
+    if calculated.is_empty() { return false }
+    let metrics = std.BTreeMap.new<str, u64>()
+    for metric in request.metrics { metrics.insert(metric.name.clone(), metric.expression) }
+    let pending = roots(request.select, request.filters, request.selections, request.group_by)
+    let aliases = std.BTreeMap.new<str, ()>()
+    for item in request.select {
+        if !item.alias.is_empty() { aliases.insert(item.alias.clone(), ()) }
+    }
+    for index in request.sort_by {
+        let is_alias = request.nodes[index].kind == "field_ref"
+            && request.nodes[index].entity.is_empty()
+            && aliases.contains(request.nodes[index].name)
+        if !is_alias { pending.push(index) }
+    }
+    let seen = std.BTreeMap.new<str, ()>()
+    let visits: u64 = 0
+    while (try pending.pop()).ok() is .Some(index) {
+        visits += 1
+        if visits > MAX_CALCULATED_VISITS { return true }
+        let kind = request.nodes[index].kind.clone()
+        let name = request.nodes[index].name.clone()
+        if kind == "field_ref" {
+            let entity = if request.nodes[index].entity.is_empty() {
+                request.dataset_name.clone()
+            } else {
+                request.nodes[index].entity.clone()
+            }
+            if calculated.contains((entity, name.clone())) { return true }
+        }
+        if kind == "measure_ref" && !seen.contains(name) {
+            if metrics.get_cloned(name) is .Some(metric) {
+                seen.insert(name.clone(), ())
+                pending.push(metric)
+            }
+        }
+        pending.append_copy(request.nodes[index].children)
+    }
+    false
+}
+
+priv fn field_violation(name: str, policy: QueryPolicy) -> Option<str> {
+    if policy.denied_fields.contains(name) {
+        return .Some("field ${dv.pycompat.repr(name)} is denied by policy")
+    }
+    if !policy.allowed_fields.is_empty() && !policy.allowed_fields.contains(name) {
+        return .Some("field ${dv.pycompat.repr(name)} not in field allowlist")
+    }
+    .None
+}
+
+priv fn check_fields(request: PlanRequest) -> Option<str> fails { Rejected } {
+    if request.policy.allowed_fields.is_empty() && request.policy.denied_fields.is_empty() { return .None }
+    let violation: Option<str> = .None
+    let visits: u64 = 0
+    for root in roots(request.select, request.filters, request.selections, request.group_by) {
+        let stack: Vec<u64> = [root]
+        while (try stack.pop()).ok() is .Some(index) {
+            visits += 1
+            if visits > MAX_FIELD_WALK { fail rejected("field_walk_budget") }
+            if violation.is_none() && request.nodes[index].kind == "field_ref" {
+                violation = field_violation(request.nodes[index].name, request.policy)
+            }
+            let count = request.nodes[index].children.len()
+            for offset in 0..count { stack.push(request.nodes[index].children[count - 1 - offset]) }
+        }
+    }
+    violation
+}
+
+priv fn check_raw_expressions(request: PlanRequest) -> Option<str> {
+    if !request.policy.reject_raw_expressions { return .None }
+    for attributes in request.raw_attributes {
+        let leaked = [attr.clone() for attr in raw_attrs() if attributes.contains(attr)]
+        if !leaked.is_empty() {
+            return .Some("raw expression attribute(s) ${python_list_repr(leaked)} are forbidden in the query AST")
+        }
+    }
+    .None
+}
+
+priv fn check_datasource(request: PlanRequest) -> Option<str> {
+    let allowed = request.policy.allowed_datasources.len()
+    if allowed == 0 || request.policy.allowed_datasources.contains(request.from_datasource) { return .None }
+    .Some("datasource ${dv.pycompat.repr(request.from_datasource)} not in policy allowlist ($allowed allowed)")
+}
+
+priv fn planned(request: PlanRequest) -> PlanOutcome {
+    match request.limit {
+        .None => match request.policy.default_limit {
+            .Some(value) => .Planned { limit: .Some(value), applied: ["default_limit applied: $value"] },
+            .None => .Planned { limit: .None, applied: [] },
+        },
+        .Some(value) => {
+            if request.policy.max_limit is .Some(max) && value > max {
+                return .Planned { limit: .Some(max), applied: ["limit clamped: $value -> $max"] }
+            }
+            .Planned { limit: .Some(value), applied: [] }
+        }
+    }
+}
+
+priv fn plan(request: PlanRequest) -> PlanOutcome fails { Rejected } {
+    if check_raw_expressions(request) is .Some(message) { return .Violation(message.clone()) }
+    if check_datasource(request) is .Some(message) { return .Violation(message.clone()) }
+    if check_fields(request)? is .Some(message) { return .Violation(message.clone()) }
+    if request.select.is_empty() {
+        if request.policy.require_non_empty_select {
+            return .Violation("policy requires an explicit select list (SELECT * is not allowed)")
+        }
+        if !request.policy.allowed_fields.is_empty() || !request.policy.denied_fields.is_empty() {
+            return .Violation("field policy requires an explicit select list (SELECT * is not allowed)")
+        }
+    }
+    planned(request)
+}

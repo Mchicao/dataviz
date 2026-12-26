@@ -1,0 +1,135 @@
+namespace dv.service_pbix
+
+priv const LOCAL_SIGNATURE: u32 = 0x04034b50
+priv const LOCAL_BYTES: u64 = 30
+priv const SIZE_IN_EXTRA: u64 = 0xffffffff
+priv const EXTRA_ZIP64: u16 = 0x0001
+priv const EXTRA_NTFS: u16 = 0x000a
+priv const EXTRA_TIMESTAMP: u16 = 0x5455
+priv const EXTRA_UNICODE_COMMENT: u16 = 0x6375
+priv const EXTRA_UNICODE_PATH: u16 = 0x7075
+priv const EXTRA_AES: u16 = 0x9901
+priv const EXTRA_ALIGNMENT: u16 = 0xa11e
+priv const EXTRA_ANDROID_ALIGNMENT: u16 = 0xd935
+
+pub struct ZipEntry {
+    pub raw_name: Vec<u8>
+    pub encrypted: bool
+    pub method: u16
+    pub crc: u32
+    pub compressed: u64
+    pub size: u64
+    pub header_start: u64
+}
+
+priv struct CentralHeader {
+    entry: ZipEntry
+    next: u64
+}
+
+pub fn ZipEntry.name(entry: ZipEntry) -> str {
+    std.text.from_utf8_slice(entry.raw_name.view_of()) catch { _ => cp437_text(entry.raw_name.view_of()) }
+}
+
+pub fn ZipEntry.is_dir(entry: ZipEntry) -> bool {
+    let count = entry.raw_name.len()
+    count > 0 && (entry.raw_name[count - 1] == '/' || entry.raw_name[count - 1] == '\\')
+}
+
+pub fn ZipEntry.is_readable(entry: ZipEntry) -> bool { entry.method == 0 || entry.method == 8 }
+
+priv fn is_known_extra(id: u16) -> bool {
+    id == EXTRA_ZIP64 || id == EXTRA_NTFS || id == EXTRA_TIMESTAMP || id == EXTRA_UNICODE_COMMENT || id == EXTRA_UNICODE_PATH
+        || id == EXTRA_AES || id == EXTRA_ALIGNMENT || id == EXTRA_ANDROID_ALIGNMENT
+}
+
+priv fn wide_field(extra: [u8], at: u64, len: u64, mut used: u64, mut value: u64) -> bool {
+    if value != SIZE_IN_EXTRA { return true }
+    if used + 8 > len || extra.len - at < used + 8 { return false }
+    value = std.bytes.load_u64_le(extra, at + used)
+    used += 8
+    true
+}
+
+priv fn apply_unicode_path(content: [u8], original_crc: u32, mut entry: ZipEntry) {
+    if std.bytes.load_u32_le(content, 1) != original_crc { return }
+    let name = content[5..]
+    if (try std.text.from_utf8_slice(name)) is .Ok(_) { entry.raw_name = name.to_vec() }
+}
+
+priv fn apply_extras(extra: [u8], mut entry: ZipEntry) -> bool {
+    let original_crc = std.hash.crc32(entry.raw_name.view_of())
+    let declared = (entry.size, entry.compressed, entry.header_start)
+    let at: u64 = 0
+    while extra.len - at >= 2 {
+        let id = std.bytes.load_u16_le(extra, at)
+        if extra.len - at < 4 { return !is_known_extra(id) }
+        let len = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        at += 4
+        if id == EXTRA_ZIP64 {
+            let used: u64 = 0
+            let (size, compressed, start) = declared
+            let any = size == SIZE_IN_EXTRA || compressed == SIZE_IN_EXTRA
+            let moved = start == SIZE_IN_EXTRA
+            if !wide_field(extra, at, len, mut used, mut size) || !wide_field(extra, at, len, mut used, mut compressed) { return false }
+            if !wide_field(extra, at, len, mut used, mut start) { return false }
+            if any {
+                entry.size = size
+                entry.compressed = compressed
+            }
+            if moved { entry.header_start = start }
+            at = std.num.min(at + len, extra.len)
+            continue
+        }
+        if extra.len - at < len { return false }
+        if id == EXTRA_TIMESTAMP && len == 0 { return false }
+        if (id == EXTRA_UNICODE_COMMENT || id == EXTRA_UNICODE_PATH) && len < 5 { return false }
+        if (id == EXTRA_ALIGNMENT || id == EXTRA_ANDROID_ALIGNMENT) && len < 2 { return false }
+        if id == EXTRA_UNICODE_PATH { apply_unicode_path(extra[at..at + len], original_crc, mut entry) }
+        at += len
+    }
+    true
+}
+
+priv fn central_header(data: [u8], at: u64) -> Option<CentralHeader> {
+    if !has_signature(data, at, CENTRAL_SIGNATURE) || data.len - at < CENTRAL_BYTES { return .None }
+    let name_start = at + CENTRAL_BYTES
+    let extra_start = name_start + std.bytes.load_u16_le(data, at + 28).to_u64()
+    let comment_start = extra_start + std.bytes.load_u16_le(data, at + 30).to_u64()
+    let next = comment_start + std.bytes.load_u16_le(data, at + 32).to_u64()
+    if next > data.len { return .None }
+    let entry = ZipEntry {
+        raw_name: data[name_start..extra_start].to_vec(), encrypted: std.bytes.load_u16_le(data, at + 8) & 1 == 1,
+        method: std.bytes.load_u16_le(data, at + 10), crc: std.bytes.load_u32_le(data, at + 16),
+        compressed: std.bytes.load_u32_le(data, at + 20).to_u64(), size: std.bytes.load_u32_le(data, at + 24).to_u64(),
+        header_start: std.bytes.load_u32_le(data, at + 42).to_u64(),
+    }
+    if !apply_extras(data[extra_start..comment_start], mut entry) { return .None }
+    if entry.header_start > std.u64.MAX - at { return .None }
+    .Some(CentralHeader { entry, next })
+}
+
+pub fn ZipEntry.data_start(entry: ZipEntry, data: [u8]) -> u64 fails { PbixModelError } {
+    let at = entry.header_start
+    if !has_signature(data, at, LOCAL_SIGNATURE) || data.len - at < LOCAL_BYTES { fail bad_zip() }
+    let start = at + LOCAL_BYTES + std.bytes.load_u16_le(data, at + 26).to_u64() + std.bytes.load_u16_le(data, at + 28).to_u64()
+    if entry.compressed > std.u64.MAX - start { fail bad_zip() }
+    start
+}
+
+priv fn inflated(raw: [u8], size: u64) -> Vec<u8> fails { PbixModelError } {
+    let options = std.compress.deflate.Options { max_out: std.u64.saturating_add(size, 1), max_blocks: std.u64.MAX }
+    let out: Vec<u8> = []
+    let _ = std.compress.deflate.inflate_prefix_into(raw, options, std.compress.deflate.WINDOW, mut out) catch { _ => fail bad_zip() }
+    out
+}
+
+pub fn ZipEntry.read(entry: ZipEntry, data: [u8]) -> Vec<u8> fails { PbixModelError } {
+    let start = std.num.min(entry.data_start(data)?, data.len)
+    if entry.encrypted || !entry.is_readable() { fail bad_zip() }
+    let raw = data[start..start + std.num.min(entry.compressed, data.len - start)]
+    if entry.method == 0 && raw.len > entry.size { fail bad_zip() }
+    let out = if entry.method == 0 { raw.to_vec() } else { inflated(raw, entry.size)? }
+    if out.len() > entry.size || std.hash.crc32(out.view_of()) != entry.crc { fail bad_zip() }
+    out
+}

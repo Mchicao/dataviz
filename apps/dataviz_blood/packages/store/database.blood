@@ -1,0 +1,159 @@
+namespace dv.store
+
+pub fn pool_config(dsn: str, max_connections: u64) -> sql.pg.PoolConfig fails { dv.service_core.ServiceError } {
+    if std.text.trim(dsn) == "" { fail dv.service_core.ServiceError.internal("PostgreSQL DSN is required") }
+    if max_connections == 0 { fail dv.service_core.ServiceError.internal("Invalid PostgreSQL pool bounds") }
+    if dsn.contains("sslmode=verify-ca") {
+        fail dv.service_core.ServiceError.internal("PostgreSQL DSN must use sslmode=verify-full")
+    }
+    let parsed = try { pg.Config.from_url(dsn)? } catch {
+        _ => fail dv.service_core.ServiceError.internal("PostgreSQL DSN is invalid")
+    }
+    parsed.connect_timeout_ms = 5000
+    let config = sql.pg.PoolConfig.from_pg(parsed)
+    config.max_size = max_connections
+    config.acquire_timeout_ms = 2000
+    config.test_on_checkout = true
+    config
+}
+
+pub fn failed(e: sql.Error) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal("postgres $e") }
+
+pub fn checkout_failed(e: sql.Error) -> dv.service_core.ServiceError {
+    if e is .Busy | .Timeout { dv.service_core.ServiceError.database_busy() } else { failed(e) }
+}
+
+pub linear struct Tenant {
+    priv id: u64
+    priv committed: bool
+}
+
+pub fn Tenant.id(tx: Tenant) -> u64 { tx.id }
+
+@inline
+pub fn tenant<T>(
+    tenant_id: str,
+    body: |mut Tenant| -> T from { body } fails E,
+) -> T needs { sql.Db } fails { dv.service_core.ServiceError, E } {
+    let tx = begin(tenant_id)?
+    defer {
+        let Tenant { id, committed } = move tx
+        if !committed { let _ = (try sql.Db.rollback(id)).ok() }
+    }
+    let out = body(mut tx)?
+    commit(tx.id)?
+    tx.committed = true
+    out
+}
+
+priv fn begin(tenant_id: str) -> Tenant needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let id = try { sql.Db.begin(sql.TxMode.Deferred)? } catch { e => fail checkout_failed(e) }
+    let tx = Tenant { id, committed: false }
+    let outcome = try tx.exec(ADOPT_TENANT, [sql.text(tenant_id)])
+    if outcome is .Err(problem) {
+        let Tenant { id, .. } = move tx
+        let _ = (try sql.Db.rollback(id)).ok()
+        fail problem
+    }
+    tx
+}
+
+priv fn commit(id: u64) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { sql.Db.commit(id)? } catch { e => fail failed(e) }
+}
+
+priv const ADOPT_TENANT: str = "SELECT set_config('app.tenant_id', $$1, true)"
+priv const REUSE_SEED: u64 = 4176210345
+
+priv fn reuse_id(statement: str) -> u64 {
+    let digest = std.hash.wyhash(statement, REUSE_SEED)
+    if digest == 0 { 1 } else { digest }
+}
+
+priv fn operation(kind: sql.BatchKind, statement: str, params: [sql.Val]) -> sql.BatchOp {
+    sql.BatchOp { kind, sql: statement.clone(), params: std.slice.to_vec(params), stmt_id: reuse_id(statement) }
+}
+
+priv fn rows_of(out: sql.BatchOut) -> sql.Rows fails { sql.Error } {
+    match out {
+        .Rows { rows } => rows.clone(),
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+priv fn decoded<T: sql.Row>(rows: sql.Rows) -> Vec<T> fails { sql.Error } {
+    if rows.items.is_empty() { return [] }
+    let columns: Vec<str> = T.columns()
+    let map = sql.resolve_columns(columns, rows.columns)?
+    [T.from_indexed(row, map)? for row in rows.items]
+}
+
+priv fn single<T: sql.Row>(rows: sql.Rows) -> Option<T> fails { sql.Error } {
+    if rows.items.len() > 1 { fail sql.Error.Decode }
+    let found = decoded<T>(rows)?
+    (try found.pop()).ok()
+}
+
+priv fn cell<T: sql.FromVal>(rows: sql.Rows) -> Option<T> fails { sql.Error } {
+    if rows.items.is_empty() { return .None }
+    if rows.items.len() > 1 || rows.items[0].vals.len() != 1 { fail sql.Error.Decode }
+    if rows.items[0].vals[0] is .Null { return .None }
+    .Some(T.from_val(rows.items[0].vals[0])?)
+}
+
+priv fn read_rows(tenant_id: str, statement: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let operations = [operation(.Exec, ADOPT_TENANT, [sql.text(tenant_id)]), operation(.Query, statement, params)]
+    let outs = try { sql.Db.run_batch(.Auto, operations)? } catch { e => fail checkout_failed(e) }
+    if outs.len() != 2 { fail failed(sql.Error.Internal) }
+    try { rows_of(outs[1])? } catch { e => fail failed(e) }
+}
+
+pub fn read_all<T: sql.Row>(tenant_id: str, statement: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = read_rows(tenant_id, statement, params)?
+    try { decoded<T>(rows)? } catch { e => fail failed(e) }
+}
+
+pub fn read_first<T: sql.Row>(tenant_id: str, statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = read_rows(tenant_id, statement, params)?
+    try { single<T>(rows)? } catch { e => fail failed(e) }
+}
+
+pub fn read_scalar<T: sql.FromVal>(tenant_id: str, statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let rows = read_rows(tenant_id, statement, params)?
+    try { cell<T>(rows)? } catch { e => fail failed(e) }
+}
+
+priv fn Tenant.rows(tx: Tenant, statement: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    rows_of(sql.Db.run(.In(tx.id), .Query, statement, params, reuse_id(statement))?)?
+}
+
+pub fn Tenant.try_exec(tx: Tenant, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.In(tx.id), .Exec, statement, params, reuse_id(statement))? {
+        .Exec { changes } => changes,
+        .Rows { .. } => fail sql.Error.Internal,
+    }
+}
+
+pub fn Tenant.exec(tx: Tenant, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { tx.try_exec(statement, params)? } catch { e => fail failed(e) }
+}
+
+pub fn Tenant.all<T: sql.Row>(tx: Tenant, statement: str, params: [sql.Val]) -> Vec<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { decoded<T>(tx.rows(statement, params)?)? } catch { e => fail failed(e) }
+}
+
+pub fn Tenant.first<T: sql.Row>(tx: Tenant, statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { single<T>(tx.rows(statement, params)?)? } catch { e => fail failed(e) }
+}
+
+pub fn Tenant.scalar<T: sql.FromVal>(tx: Tenant, statement: str, params: [sql.Val]) -> Option<T> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    try { cell<T>(tx.rows(statement, params)?)? } catch { e => fail failed(e) }
+}
+
+pub fn Tenant.scalar_each<T: sql.FromVal>(tx: Tenant, statement: str, sets: Vec<Vec<sql.Val>>) -> Vec<Option<T>> needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let operations = [operation(.Query, statement, params) for params in sets]
+    try {
+        let outs = sql.Db.run_batch(.In(tx.id), operations)?
+        [cell<T>(rows_of(out)?)? for out in outs]
+    } catch { e => fail failed(e) }
+}

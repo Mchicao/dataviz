@@ -1,0 +1,168 @@
+namespace dv.service_migration
+
+priv const MAX_EXPORT_CELLS: u64 = 20000000
+priv const EXPORT_REFUSED: str = "Not exported to Power BI: the Power BI project could not be generated because it uses a calculation or feature that the export does not support."
+
+@derive(Copy, Eq)
+pub struct TableauLimits {
+    pub max_source_bytes: u64 = 1073741824
+    pub max_runtime_rows: u64 = 50000000
+}
+
+pub fn TableauLimits.validate(limits: TableauLimits) fails { dv.service_core.ServiceError } {
+    if limits.max_source_bytes == 0 { fail dv.service_core.ServiceError.bad_request("max_source_bytes must be positive") }
+    if limits.max_runtime_rows == 0 { fail dv.service_core.ServiceError.bad_request("max_runtime_rows must be positive") }
+}
+
+priv fn read_workbook(path: str) -> str needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail invalid_migration_input("The Tableau workbook must be UTF-8 XML.") }
+}
+
+priv fn total_cells(datasets: std.BTreeMap<str, MaterializedDataset>) -> u64 {
+    let cells: u64 = 0
+    for (_, dataset) in datasets.entries_cloned() { cells = std.u64.saturating_add(cells, std.u64.saturating_mul(dataset.row_count, dataset.schema.len())) }
+    cells
+}
+
+priv fn covers_every_entity(semantic_model: std.json.Value, datasets: std.BTreeMap<str, MaterializedDataset>) -> bool {
+    for entity in items_of(semantic_model, "entities") {
+        if !datasets.contains(text_of(entity, "name")) { return false }
+    }
+    true
+}
+
+priv fn key_set(datasets: std.BTreeMap<str, MaterializedDataset>) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for name in datasets.keys_cloned() { let _ = out.insert(name.clone()) }
+    out
+}
+
+pub fn handle_tableau(run: JobRun, limits: TableauLimits) -> JobCompletion
+    needs {
+        ArchiveReader, ArtifactPaths, CheckpointWriter, ObjectStore, PbipProjectBuilder, RuntimeResultsMaterializer, SourceAstCompiler,
+        TableauDatasetMaterializer, TableauImport, TableauPackageReader, std.sys.Env, std.sys.Fs, std.sys.Random
+    }
+    fails { LeaseLost, dv.service_core.ServiceError } {
+    limits.validate()?
+    let job = run.job.clone()
+    let key = validate_migration_source(job.tenant_id, job.project_id, member(run.input, "source_key"), member(run.input, "source_actor_id"))?
+    let source_name = input_text(run.input, "source_name")
+    let extension = tableau_suffix(source_name)?
+    let workspace = temporary_directory("dataviz-job-")?
+    defer discard_directory(workspace)
+    let source = join_path(workspace, "source$extension")
+    download_source(key, source, limits.max_source_bytes)?
+    let extraction = temporary_directory("dataviz-twbx-")?
+    defer discard_directory(extraction)
+    let package = if extension == ".twbx" {
+        open_tableau_package(source, TableauPackageReader.extract_twb_from_twbx(source, extraction)?, extraction)?
+    } else {
+        open_tableau_package(source, source, workspace)?
+    }
+    let imported = import_tableau_with_security(package, workspace)?
+    let document = imported.document.clone()
+    let images = resolve_images(mut document, source)?
+    document.name_after(source_name)
+    CheckpointWriter.checkpoint(run, step("source_ast"))?
+    let workbook = read_workbook(package.workbook_path)?
+    attach_packaged_files(workbook, package.data_root, mut document)
+    let compilation = SourceAstCompiler.compile_source_ast(document)?
+    CheckpointWriter.checkpoint(run, step("neutral_ir"))?
+    let security_plan = tableau_security_plan(workbook, compilation.semantic_model)?
+    if document.has_untranslated_security() && security_plan.is_empty() { fail source_security_policy_unsupported() }
+    let filters = data_source_filters(workbook, security_plan.secured_filters)?
+    let datasets = TableauDatasetMaterializer.materialize_tableau_datasets(document, package, limits.max_runtime_rows, run.dataset_dir, applied_row_filters(filters))?
+    let titles = field_titles(document)
+    let counted = count_related_once(compilation.semantic_model, compilation.render_plan, compilation.presentation_ir, related_tables_of(workbook, document, datasets), datasets, titles)
+    let kept = refuse_lost_visuals(counted, datasets, titles)
+    counted.render_plan = dv.render_plan.with_role_aggregations(kept.render_plan, counted.semantic_model)
+    counted.presentation = kept.presentation.clone()
+    let split = split_live_visuals(counted.render_plan, datasets)
+    let results = mark_live_visuals(materialize_visuals(split.executable, counted.semantic_model, datasets)?, split.live)?
+    results = with_diagnostics(results, missing_data(workbook, package.data_root, document, datasets))
+    results = with_row_limits(results, items_of(results, "row_limited"))
+    results = report_omitted_columns(datasets, report_unmigrated(compilation.capability_report, titles, results))
+    results = report_unrecognized(document, with_diagnostics(with_diagnostics(results, counted.warnings), kept.warnings))
+    let filtered = report_ignored_filters(filters, datasets, compilation.capability_report, results)
+    let serving = serving_metadata(document, datasets)
+    if !filtered.results.is_object() { fail internal("runtime results must be an object") }
+    results = with_member(filtered.results, "serving", serving.clone())
+    CheckpointWriter.checkpoint(run, step("runtime_results"))?
+    let display_name = if dv.pycompat.truthy(member(run.input, "display_name")) { input_text(run.input, "display_name") } else { stem(source_name) }
+    let exportable = covers_every_entity(counted.semantic_model, datasets)
+    let secured = apply_security(security_plan, counted.semantic_model)?
+    let sources = tableau_sources(workbook, secured.model, security_plan.secured_filters, key_set(datasets))?
+    if secured.outcome.is_active() { results = withhold_results(results)? }
+    results = report_diagnostics(results, secured.outcome.diagnostics)?
+    let export_status = if !exportable {
+        "not_generated_external_data"
+    } else if secured.outcome.is_active() {
+        "not_generated_row_level_security"
+    } else if total_cells(datasets) > MAX_EXPORT_CELLS {
+        "not_generated_large_data"
+    } else {
+        "generated"
+    }
+    let detached = detach_unknown_fields(secured.model, counted.presentation, compilation.interaction_ir, titles, results)
+    let reported_results = detached.results.clone()
+    let project: Vec<PbipFile> = []
+    if export_status == "generated" {
+        project = PbipProjectBuilder.build_project(PbipProjectRequest {
+            semantic_model: detached.semantic_model.clone(),
+            datasets: datasets.clone(),
+            origin: "tableau",
+            presentation: detached.presentation.clone(),
+            interaction: detached.interaction.clone(),
+            display_name,
+            relationship_strategy: tableau_relationship_strategy(document, datasets),
+        }) catch {
+            problem => {
+                if problem.code != "INVALID_MIGRATION_INPUT" { fail problem }
+                export_status = "not_generated_unsupported"
+                []
+            }
+        }
+        reported_results = if export_status == "generated" {
+            report_unexported(detached.semantic_model, detached.presentation, reported_results)
+        } else {
+            with_diagnostics(reported_results, [not_migrated(EXPORT_REFUSED)])
+        }
+    }
+    let warnings = lasting(items_of(reported_results, "diagnostics"))
+    let credential_scan = imported.report.to_value()
+    let files: Vec<StagedFile> = [
+        StagedFile { path: "neutral/source_ast.json", content: document.to_json()? },
+        StagedFile { path: "neutral/semantic_model.json", content: sorted_json(detached.semantic_model, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/capability_report.json", content: sorted_json(filtered.capability_report, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/presentation_ir.json", content: sorted_json(detached.presentation, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/interaction_ir.json", content: sorted_json(detached.interaction, CONTRACT_JSON)? },
+        StagedFile { path: "neutral/render_plan.json", content: sorted_json(counted.render_plan, ASCII_JSON)? },
+        StagedFile { path: "neutral/runtime_results.json", content: sorted_json(reported_results, ASCII_JSON)? },
+        StagedFile { path: "neutral/security_scan.json", content: sorted_json(credential_scan, ASCII_JSON)? },
+    ]
+    for file in project { files.push(StagedFile { path: "pbip/${file.relative_path}", content: file.content.clone() }) }
+    let keys = stage_artifacts(job, files)?
+    CheckpointWriter.checkpoint(run, staged_step(keys.len()))?
+    let result = Members.new()
+    result.push("artifact_keys", json_texts(keys))
+    result.push("runtime_materialized", json_flag(split.live.is_empty()))
+    result.push("serving", move serving)
+    result.push("export_status", json_text(export_status))
+    result.push("security", secured.outcome.summary())
+    result.push("sources", source_summary(sources))
+    result.push("warnings", move warnings)
+    result.push("cache", resumed_cache(run))
+    result.push("credential_scan", credential_scan.clone())
+    let materialization = VersionMaterialization {
+        render_plan: counted.render_plan.clone(),
+        runtime_results: reported_results,
+        datasets,
+        semantic_model: detached.semantic_model.clone(),
+        presentation_ir: detached.presentation.clone(),
+        interaction_ir: detached.interaction.clone(),
+        credential_scan,
+        sources,
+    }
+    let completion = VersionJobCompletion { images: referenced_images(images, detached.presentation), result: result.finish(), materialization }
+    JobCompletion.Version { completion }
+}

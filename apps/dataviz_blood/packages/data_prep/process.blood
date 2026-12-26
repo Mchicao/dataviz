@@ -1,0 +1,114 @@
+namespace dv.data_prep
+
+pub const MAX_REQUEST_BYTES: u64 = 33554432
+pub const MAX_SOURCE_BYTES: u64 = 8388608
+pub const MAX_OUTPUT_CSV_BYTES: u64 = 8388608
+pub const MAX_RESPONSE_BYTES: u64 = 67108864
+pub const MAX_STEPS: u64 = 64
+pub const MAX_TABLES: u64 = 16
+pub const DEFAULT_SAMPLE_ROWS: u64 = 10
+pub const MAX_SAMPLE_ROWS: u64 = 100
+
+priv fn check_request(request: Request) -> u64 fails { PrepError } {
+    if request.steps.len() > MAX_STEPS { fail problem("step_limit_exceeded", "The request exceeds 64 steps.") }
+    let limit = request.limit ?? DEFAULT_SAMPLE_ROWS
+    if limit == 0 || limit > MAX_SAMPLE_ROWS { fail invalid_request("The sample limit must be between 1 and 100.") }
+    if request.tables.len() > MAX_TABLES { fail invalid_request("The request exceeds 16 auxiliary tables.") }
+    let bytes = request.csv_text.len()
+    for source in request.tables {
+        if !valid_name(source.alias) {
+            fail invalid_request("Table aliases must be non-blank, at most 128 characters and free of control characters.")
+        }
+        bytes += source.text.len()
+    }
+    if bytes > MAX_SOURCE_BYTES { fail problem("source_too_large", "The combined source CSV text exceeds 8 MiB.") }
+    limit
+}
+
+priv fn push_type(mut out: std.bytes.Bytes, ty: ColumnType) {
+    out.push_str("\"physical_type\":\"${type_name(ty.physical)}\"")
+}
+
+priv fn push_shape(mut out: std.bytes.Bytes, ty: ColumnType) {
+    if ty.precision is .Some(precision) { out.push_str(",\"precision\":$precision") }
+    if ty.scale is .Some(scale) { out.push_str(",\"scale\":$scale") }
+}
+
+priv fn push_schema(mut out: std.bytes.Bytes, table: Table) {
+    for i in 0..table.columns.len() {
+        let ty = table.columns[i].ty
+        out.push_str(if i > 0 { ",{\"name\":" } else { "{\"name\":" })
+        std.json.push_str(mut out, table.columns[i].name)
+        out.push_str(",")
+        push_type(mut out, ty)
+        out.push_str(",\"nullable\":${ty.nullable}")
+        push_shape(mut out, ty)
+        out.push_str(",\"suggested_type\":{")
+        let suggested = if ty.physical == .String { infer_type(table, i) } else { ty }
+        push_type(mut out, suggested)
+        push_shape(mut out, suggested)
+        out.push_str("}}")
+    }
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, columns: Vec<Column>, row: Vec<Option<str>>) {
+    for i in 0..columns.len() {
+        out.push_str(if i > 0 { "," } else { "{" })
+        std.json.push_str(mut out, columns[i].name)
+        out.push_str(":")
+        if row[i] is .Some(content) { std.json.push_str(mut out, content) } else { out.push_str("null") }
+    }
+    out.push_str("}")
+}
+
+priv fn render(table: Table, offset: u64, limit: u64, csv_text: Option<str>) -> std.bytes.Bytes fails { PrepError } {
+    let count = table.rows.len()
+    let start = std.num.min(offset, count)
+    let end = std.num.min(start + limit, count)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"schema\":[")
+    push_schema(mut out, table)
+    out.push_str("],\"row_count\":$count,\"rows\":[")
+    for i in start..end {
+        if i > start { out.push_str(",") }
+        push_row(mut out, table.columns, table.rows[i])
+    }
+    out.push_str("],\"next_offset\":${if end < count { "$end" } else { "null" }}")
+    if csv_text is .Some(content) {
+        out.push_str(",\"csv_text\":")
+        std.json.push_str(mut out, content)
+    }
+    out.push_str("}")
+    if out.len() > MAX_RESPONSE_BYTES { fail output_too_large("The response would exceed the output budget.") }
+    out
+}
+
+pub fn transform(request: Request) -> std.bytes.Bytes fails { PrepError } {
+    let limit = check_request(request)?
+    let sources = new_sources(request.tables)
+    let table = run_steps(parse_csv(request.csv_text, MAX_WORKING_BYTES)?, request.steps, mut sources)?
+    let csv_text = write_csv(table, MAX_OUTPUT_CSV_BYTES)?
+    render(table, request.offset ?? 0, limit, if request.include_csv ?? false { .Some(csv_text) } else { .None })?
+}
+
+priv fn execute(input: [u8]) -> std.bytes.Bytes fails { PrepError } {
+    if input.len() > MAX_REQUEST_BYTES {
+        fail problem("request_too_large", "The request exceeds the request size budget.")
+    }
+    let request = parse_request(input) catch {
+        Fault.Data => fail invalid_request("The request does not match the data preparation contract."),
+        Fault.Syntax => fail problem("invalid_json", "The request is not valid JSON."),
+    }
+    transform(request)?
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    execute(input) catch {
+        PrepError { code, message, step_index } => {
+            let content = error_json(PrepError { code, message, step_index })
+            let out = std.bytes.Bytes.with_capacity(content.len())
+            out.push_str(content)
+            out
+        }
+    }
+}

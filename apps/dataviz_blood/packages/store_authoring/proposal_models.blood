@@ -1,0 +1,302 @@
+namespace dv.store_authoring
+
+pub const PROPOSAL_TYPE: str = "authoring"
+
+priv const PENDING: str = "pending"
+priv const APPROVED: str = "approved"
+priv const REJECTED: str = "rejected"
+priv const NATIVE_AGENT: str = "native_agent"
+priv const EXTERNAL_AGENT: str = "external_agent"
+priv const MAX_LISTED_CHANGES: u64 = 50
+priv const COST_BUDGETS: dv.semantic_authoring.CostBudgets = dv.semantic_authoring.CostBudgets { render_unit_budget: 5000, query_cell_budget: 20000 }
+
+@derive(Copy, Eq)
+pub enum ProposalOrigin {
+    ExternalAgent
+    NativeAgent
+}
+
+pub fn ProposalOrigin.label(origin: ProposalOrigin) -> str {
+    match origin {
+        .ExternalAgent => EXTERNAL_AGENT,
+        .NativeAgent => NATIVE_AGENT,
+    }
+}
+
+pub fn ProposalOrigin.parse(name: str) -> Option<ProposalOrigin> {
+    match name {
+        "external_agent" => .Some(.ExternalAgent)
+        "native_agent" => .Some(.NativeAgent)
+        _ => .None
+    }
+}
+
+pub struct Proposal {
+    pub proposal_id: str
+    pub doc_id: str
+    pub tenant_id: str
+    pub project_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub head_checksum: str
+    pub message: str
+    pub author: str
+    pub origin: ProposalOrigin
+    pub status: str
+    pub created_at: str
+    pub semantic_ops: Vec<dv.semantic_authoring.Operation>
+    pub presentation_ops: Vec<dv.semantic_authoring.PresentationOperation>
+    pub interaction_ops: Vec<dv.semantic_authoring.InteractionOperation>
+    pub candidate: Option<CanonicalIr>
+}
+
+@derive(sql.Row)
+pub struct ProposalReview {
+    pub project_id: Option<str>
+    pub author: str
+    pub status: str
+    pub proposal_sha256: str
+    pub base_checksum: Option<str>
+}
+
+pub struct ProposalDecision {
+    pub proposal_id: str
+    pub status: str
+}
+
+pub fn ProposalReview.to_value(review: ProposalReview) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("project_id", optional_string(review.project_id))
+    out.put("author", dv.semantic_authoring.string(review.author))
+    out.put("status", dv.semantic_authoring.string(review.status))
+    out.put("proposal_sha256", dv.semantic_authoring.string(review.proposal_sha256))
+    out.put("base_checksum", optional_string(review.base_checksum))
+    out.finish()
+}
+
+pub fn ProposalDecision.to_value(decision: ProposalDecision) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("proposal_id", dv.semantic_authoring.string(decision.proposal_id))
+    out.put("status", dv.semantic_authoring.string(decision.status))
+    out.finish()
+}
+
+priv struct PreparedProposal {
+    payload: std.json.Value
+    compacted: std.json.Value
+    digest: str
+    candidate_checksum: str
+}
+
+priv struct StoredProposal {
+    proposal_id: str
+    project_id: str
+    base_version: i64
+    base_checksum: Option<str>
+    head_checksum: Option<str>
+    payload: std.json.Value
+    digest: str
+    author: str
+    status: str
+    decided_by: Option<str>
+    draft_version_id: Option<str>
+}
+
+pub fn Proposal.validated(proposal: Proposal) -> Proposal fails { dv.service_core.ServiceError } {
+    if proposal.proposal_id.is_empty() { fail dv.service_core.ServiceError.bad_request("proposal_id is required") }
+    if proposal.doc_id.is_empty() { fail dv.service_core.ServiceError.bad_request("doc_id is required") }
+    let checked = proposal.clone()
+    checked.tenant_id = dv.pycompat.strip(proposal.tenant_id)
+    if checked.tenant_id.is_empty() { fail dv.service_core.ServiceError.bad_request("tenant_id is required") }
+    if checked.project_id.is_empty() { checked.project_id = proposal.doc_id.clone() }
+    if proposal.base_version < 1 { fail dv.service_core.ServiceError.bad_request("base_version must be >= 1") }
+    if proposal.status != PENDING && proposal.status != APPROVED && proposal.status != REJECTED {
+        fail dv.service_core.ServiceError.bad_request("invalid proposal status")
+    }
+    checked
+}
+
+pub fn Proposal.identity_payload(proposal: Proposal, candidate_checksum: Option<str>) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("proposal_id", dv.semantic_authoring.string(proposal.proposal_id))
+    out.put("proposal_type", dv.semantic_authoring.string(PROPOSAL_TYPE))
+    out.put("tenant_id", dv.semantic_authoring.string(proposal.tenant_id))
+    out.put("project_id", dv.semantic_authoring.string(proposal.project_id))
+    out.put("doc_id", dv.semantic_authoring.string(proposal.doc_id))
+    out.put("base_version", whole(proposal.base_version))
+    out.put("base_checksum", dv.semantic_authoring.string(proposal.base_checksum))
+    out.put("head_checksum", dv.semantic_authoring.string(proposal.head_checksum))
+    out.put("candidate_checksum", optional_string(candidate_checksum))
+    out.put("author", dv.semantic_authoring.string(proposal.author))
+    if proposal.origin == .NativeAgent { out.put("origin", dv.semantic_authoring.string(NATIVE_AGENT)) }
+    out.put("message", dv.semantic_authoring.string(proposal.message))
+    put_operations(mut out, proposal.semantic_ops, proposal.presentation_ops, proposal.interaction_ops)
+    dv.store_platform.stored_numbers(out.finish())
+}
+
+priv fn stored_payload(payload: Option<std.json.Value>) -> Option<std.json.Value> {
+    match payload {
+        .Some(found) => .Some(dv.store_platform.stored_numbers(found)),
+        .None => .None,
+    }
+}
+
+pub fn Proposal.normalized(proposal: Proposal) -> Proposal {
+    let out = proposal.clone()
+    for operation in mut out.semantic_ops { operation.payload = stored_payload(operation.payload) }
+    for operation in mut out.presentation_ops { operation.payload = stored_payload(operation.payload) }
+    for operation in mut out.interaction_ops { operation.payload = stored_payload(operation.payload) }
+    if proposal.candidate is .Some(candidate) { out.candidate = .Some(candidate.normalized()) }
+    out
+}
+
+pub fn Proposal.sha256(proposal: Proposal) -> str fails { dv.service_core.ServiceError } {
+    let checksum: Option<str> = .None
+    if proposal.candidate is .Some(candidate) { checksum = .Some(dv.store_platform.canonical_sha256(candidate.payload())?) }
+    dv.store_platform.canonical_sha256(proposal.identity_payload(checksum))?
+}
+
+priv fn prepare_proposal(proposal: Proposal) -> PreparedProposal fails { dv.service_core.ServiceError } {
+    if proposal.status != PENDING { fail conflict("Only pending agent proposals can be persisted.") }
+    if is_blank(proposal.author) { fail conflict("A durable proposal requires an authenticated author.") }
+    if mutates_rls(proposal.semantic_ops) {
+        fail conflict("Agent proposals cannot mutate semantic RLS policy without a dedicated security capability.")
+    }
+    let .Some(ir) = proposal.candidate else { fail conflict("A durable proposal requires a complete three-IR candidate.") }
+    if dv.semantic_authoring.text(ir.presentation, "doc_id") != proposal.doc_id
+        || dv.semantic_authoring.text(ir.interaction, "doc_id") != proposal.doc_id {
+        fail conflict("Proposal document identity does not match its candidate IRs.")
+    }
+    let candidate = ir.payload()
+    let candidate_checksum = dv.store_platform.canonical_sha256(candidate)?
+    let identity = proposal.identity_payload(.Some(candidate_checksum.clone()))
+    let digest = dv.store_platform.canonical_sha256(identity)?
+    let payload = dv.semantic_authoring.Record.new()
+    payload.put("identity", identity.clone())
+    payload.put("candidate", candidate)
+    payload.put("candidate_checksum", dv.semantic_authoring.string(candidate_checksum))
+    let compacted = dv.semantic_authoring.Record.new()
+    compacted.put("identity", identity)
+    compacted.put("candidate_checksum", dv.semantic_authoring.string(candidate_checksum))
+    PreparedProposal { payload: payload.finish(), compacted: compacted.finish(), digest, candidate_checksum }
+}
+
+priv fn validate_proposal_base(
+    proposal: Proposal,
+    base: StoredIr,
+    stored_checksum: str,
+    candidate_checksum: str,
+) fails { dv.service_core.ServiceError } {
+    let snapshot = ir_snapshot(base)?
+    if stored_checksum != snapshot.checksum { fail conflict("The proposal base version has an invalid canonical checksum.") }
+    if proposal.base_checksum != snapshot.checksum || proposal.head_checksum != snapshot.checksum {
+        fail conflict("The proposal is not bound to the authoritative base checksum.")
+    }
+    let expected = materialize_authoring_candidate(snapshot.ir, proposal.semantic_ops, proposal.presentation_ops, proposal.interaction_ops)?
+    if dv.store_platform.canonical_sha256(expected.payload())? != candidate_checksum {
+        fail conflict("The proposal candidate does not match its typed operations.")
+    }
+}
+
+priv fn proposal_identity(proposal: StoredProposal) -> std.json.Value { dv.semantic_authoring.member(proposal.payload, "identity") }
+
+priv fn validate_proposal_identity(proposal: StoredProposal, approver_id: str) fails { dv.service_core.ServiceError } {
+    let identity = proposal_identity(proposal)
+    if !identity.is_object() { fail conflict("Stored proposal payload is invalid.") }
+    if dv.store_platform.canonical_sha256(identity)? != proposal.digest {
+        fail conflict("Stored proposal immutable identity was tampered with.")
+    }
+    if proposal.author == approver_id && dv.semantic_authoring.text(identity, "origin") != NATIVE_AGENT {
+        fail dv.service_core.ServiceError.new("A proposal author cannot approve their own proposal.", 409, "PROPOSAL_SELF_APPROVAL")
+    }
+}
+
+priv fn validate_confirmations(proposal: StoredProposal, confirm_destructive: bool, confirm_high_cost: bool) fails { dv.service_core.ServiceError } {
+    let identity = proposal_identity(proposal)
+    if is_destructive(identity) && !confirm_destructive {
+        fail dv.service_core.ServiceError.new("Destructive proposal requires explicit human confirmation.", 409, "PROPOSAL_CONFIRMATION_REQUIRED")
+    }
+    if is_high_cost(identity)? && !confirm_high_cost {
+        fail dv.service_core.ServiceError.new(
+            "High-cost custom visual proposal requires explicit human confirmation (confirm_high_cost).", 409, "PROPOSAL_CONFIRMATION_REQUIRED",
+        )
+    }
+}
+
+priv fn held_member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn stored_candidate(proposal: StoredProposal) -> IrSnapshot fails { dv.service_core.ServiceError } {
+    let candidate = dv.semantic_authoring.member(proposal.payload, "candidate")
+    if !candidate.is_object() { fail conflict("Stored proposal candidate is invalid.") }
+    let snapshot = canonical_ir_snapshot(held_member(candidate, "semantic"), held_member(candidate, "presentation"), held_member(candidate, "interaction"))?
+    if dv.semantic_authoring.text(proposal.payload, "candidate_checksum") != snapshot.checksum
+        || dv.semantic_authoring.text(proposal_identity(proposal), "candidate_checksum") != snapshot.checksum {
+        fail conflict("Stored proposal candidate was tampered with.")
+    }
+    snapshot
+}
+
+priv fn stored_operations(identity: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for group in ["semantic_ops", "presentation_ops", "interaction_ops"] {
+        for operation in dv.semantic_authoring.entries(identity, group, []) { out.push(operation.clone()) }
+    }
+    out
+}
+
+priv fn is_destructive(identity: std.json.Value) -> bool {
+    for operation in stored_operations(identity) {
+        if dv.semantic_authoring.text(operation, "kind") == "remove" { return true }
+    }
+    false
+}
+
+priv fn listed_high_cost(identity: std.json.Value) -> bool { (try is_high_cost(identity)).ok() ?? true }
+
+priv fn is_high_cost(identity: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+    let .Some(stored) = held_member(identity, "presentation_ops") else { return false }
+    if !stored.is_array() { fail conflict("Stored proposal operations are invalid.") }
+    let operations: Vec<dv.semantic_authoring.PresentationOperation> = []
+    for operation in dv.semantic_authoring.entries(identity, "presentation_ops", []) {
+        operations.push(dv.semantic_authoring.PresentationOperation.parse(operation) catch {
+            _ => fail conflict("Stored proposal operations are invalid."),
+        })
+    }
+    let estimate = dv.semantic_authoring.estimate_presentation_operations(operations, COST_BUDGETS) catch {
+        _ => fail conflict("Stored proposal operations are invalid."),
+    }
+    is_true(estimate, "requires_user_confirmation")
+}
+
+priv fn validate_head(proposal: StoredProposal, ir: StoredIr, checksum: str) -> IrSnapshot fails { dv.service_core.ServiceError } {
+    let base = ir_snapshot(ir)?
+    let authoritative = Option.Some(base.checksum.clone())
+    if checksum != base.checksum || proposal.base_checksum != authoritative || proposal.head_checksum != authoritative {
+        fail conflict("The authoritative proposal base changed after review.")
+    }
+    base
+}
+
+priv fn listed_change(operation: std.json.Value) -> std.json.Value {
+    let title = dv.semantic_authoring.member(dv.semantic_authoring.member(operation, "payload"), "title")
+    let out = dv.semantic_authoring.Record.new()
+    out.put("kind", dv.semantic_authoring.member(operation, "kind"))
+    out.put("target", dv.semantic_authoring.member(operation, "target"))
+    out.put("name", dv.semantic_authoring.member(operation, "name"))
+    out.put("title", if title.is_str() { title } else { .Null })
+    out.finish()
+}
+
+priv fn listed_changes(operations: [std.json.Value]) -> std.json.Value {
+    let changes: Vec<std.json.Value> = []
+    for operation in operations {
+        if changes.len() == MAX_LISTED_CHANGES { break }
+        changes.push(listed_change(operation))
+    }
+    dv.semantic_authoring.list_value(changes)
+}

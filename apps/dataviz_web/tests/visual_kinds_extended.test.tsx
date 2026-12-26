@@ -4,7 +4,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { render } from '@testing-library/react';
 
-import type { InterpretedVisual } from '../src/runtime/types';
+import { RenderPlanInterpreter } from '../src/runtime/interpreter';
+import type { InterpretedVisual, RenderPlan } from '../src/runtime/types';
 import { renderVisual } from '../src/visuals/base/registry';
 import { BoxPlotVisual } from '../src/visuals/base/BoxPlotVisual';
 import { BulletVisual } from '../src/visuals/base/BulletVisual';
@@ -109,7 +110,7 @@ describe('Nuevos kinds nativos — comportamiento observable', () => {
     expect(bins.length).toBeGreaterThanOrEqual(4);
     expect(bins.every((bin) => bin.querySelector('title')?.textContent.includes('valores'))).toBe(true);
     const desc = container.querySelector('desc')?.textContent ?? '';
-    expect(desc).toContain('9 values');
+    expect(desc).toContain('9 elementos');
     expect(container.querySelector('[data-bin-count]')).not.toBeNull();
   });
 
@@ -139,20 +140,6 @@ describe('Nuevos kinds nativos — comportamiento observable', () => {
     expect(container.querySelector('.dv-pareto-line')?.dataset.paretoCumulative).toBe('true');
     expect(container.querySelector('[data-pareto-guide="80"]')).not.toBeNull();
     expect(container.querySelectorAll('.dv-bar')).toHaveLength(3);
-  });
-
-  it('combo: dibuja columnas y línea de la segunda métrica', () => {
-    const comboVisual: InterpretedVisual = {
-      ...makeVisual('combo', {}),
-      roles: {
-        category: { data: ['Ene', 'Feb'], ref: 'field:month' },
-        comparison_metric: { data: [20, 30], ref: 'measure:profit' },
-        value: { data: [100, 200], ref: 'measure:sales' },
-      },
-    };
-    const { container } = render(<ComboVisual visual={comboVisual} />);
-    expect(container.querySelectorAll('.dv-bar')).toHaveLength(2);
-    expect(container.querySelector('[data-combo-line]')).not.toBeNull();
   });
 
   it('bullet: marca el objetivo por fila y el estado on-target', () => {
@@ -223,8 +210,9 @@ describe('Nuevos kinds nativos — comportamiento observable', () => {
     }));
     const segments = [...container.querySelectorAll<HTMLElement | SVGElement>('.dv-bar--percent')];
     expect(segments).toHaveLength(4);
-    expect(segments[0]?.dataset.percentShare).toBe('80%');
-    expect(segments[3]?.dataset.percentShare).toBe('60%');
+    const share = (title: string) => segments.find((segment) => segment.querySelector('title')?.textContent?.startsWith(title))?.dataset.percentShare;
+    expect(share('Q1 / Tech')).toBe('80%');
+    expect(share('Q2 / Home')).toBe('60%');
     expect(container.textContent).toContain('100%');
   });
 
@@ -317,7 +305,7 @@ describe('Nuevos kinds nativos — comportamiento observable', () => {
     for (const kind of ['funnel', 'gauge', 'heatmap', 'histogram', 'box_plot', 'bullet', 'pareto', 'combo', 'waterfall', 'stacked_bar', 'lollipop', 'percent_stacked_bar', 'percent_stacked_column', 'stacked_area', 'ribbon', 'packed_bubbles', 'gantt']) {
       const visual = makeVisual(kind, {});
       const { container } = render(renderVisual(visual));
-      expect(container.textContent).toMatch(/no data|sin fechas/);
+      expect(container.textContent).toMatch(/no devolvió valores|sin fechas/);
     }
   });
 });
@@ -340,36 +328,51 @@ describe('Migrated number formats in native kinds', () => {
     const bars = [...container.querySelectorAll('rect.dv-bar')].map((rect) => ({
       bottom: Number(rect.getAttribute('y')) + Number(rect.getAttribute('height')), top: Number(rect.getAttribute('y')),
     }));
+    expect(bars).toHaveLength(3);
     expect(bars[0]?.bottom).toBeCloseTo(zero, 1);
     expect(bars[0]?.top).toBeLessThan(zero);
     expect(bars[1]?.top).toBeCloseTo(zero, 1);
     expect(bars[1]?.bottom).toBeGreaterThan(zero);
     expect(bars[2]?.bottom).toBeCloseTo(zero, 1);
-    const points = (container.querySelector('[data-combo-line] polyline')?.getAttribute('points') ?? '')
-      .split(' ').map((point) => Number(point.split(',')[1]));
+    const points = (container.querySelector('[data-combo-line] path')?.getAttribute('d')?.slice(1) ?? '')
+      .split('L').map((point) => Number(point.split(',')[1]));
     expect(points[0]).toBeLessThan(zero);
     expect(points[1]).toBeGreaterThan(zero);
     expect(points[2]).toBeLessThan(zero);
-    expect(texts(container)).toEqual(expect.arrayContaining(['-$150', '-$25', '$0', '$100']));
+    expect(texts(container)).toEqual(expect.arrayContaining(['-$100', '$0', '$100']));
   });
 
   it('combo: applies format_string to the column axis and tooltips', () => {
     const { container } = render(<ComboVisual visual={signedCombo('$#,##0.00')} />);
-    expect(texts(container)).toEqual(expect.arrayContaining(['-$150.00', '$0.00', '$100.00']));
-    expect(container.querySelector('rect.dv-bar title')?.textContent).toContain('measure:sales: $100.00');
+    expect(texts(container)).toEqual(expect.arrayContaining(['-$100.00', '$0.00', '$100.00']));
+    expect(container.querySelector('rect.dv-bar title')?.textContent).toContain('sales: $100.00');
   });
 
-  it('combo: labels a negative extent even when it is shallower than one tick step', () => {
+  it('combo: a negative line leaves no empty space under columns of another unit', () => {
     const combo = signedCombo();
     const { container } = render(<ComboVisual visual={{ ...combo, roles: {
       ...combo.roles,
       value: { data: [100, 40, 60], ref: 'measure:sales' },
       comparison_metric: { data: [20, -2, 10], ref: 'measure:margin' },
     } }} />);
-    const lowest = [...container.querySelectorAll('text')].find((node) => node.textContent === '-$10');
-    const category = [...container.querySelectorAll('text')].find((node) => node.textContent?.startsWith('Ene'));
-    expect(lowest).toBeDefined();
-    expect(Number(lowest?.getAttribute('y'))).toBeLessThan(Number(category?.getAttribute('y')));
+    const labels = [...container.querySelectorAll('text')];
+    const zero = labels.find((node) => node.textContent === '$0');
+    const lowest = labels.find((node) => node.textContent?.startsWith('-'));
+    expect(texts(container)).not.toContain('-$25');
+    expect(lowest?.getAttribute('y')).toBe(zero?.getAttribute('y'));
+  });
+
+  it('combo: measures with the same unit share one axis', () => {
+    const combo = signedCombo('$#,##0');
+    const { container } = render(<ComboVisual visual={{ ...combo, roles: {
+      ...combo.roles,
+      value: { data: [100, 40, 60], ref: 'measure:sales' },
+      comparison_metric: { data: [80, 90, 70], ref: 'measure:goal' },
+    } }} />);
+    expect(texts(container).filter((text) => text === '$0')).toHaveLength(1);
+    const bar = container.querySelector('rect.dv-bar');
+    const dots = [...container.querySelectorAll('circle')].map((dot) => Number(dot.getAttribute('cy')));
+    expect(dots[1]).toBeGreaterThan(Number(bar?.getAttribute('y')));
   });
 
   it('donut: slice labels, legend and centre total use format_string', () => {
@@ -407,15 +410,15 @@ describe('Migrated number formats in native kinds', () => {
       [...container.querySelectorAll<HTMLElement>(`tr > *:nth-child(${index})`)].map((cell) => cell.style.textAlign);
 
     const single = render(<TableVisual visual={table(regionOrderSales, '$#,##0.00')} />).container;
-    expect(cells(single, 3)).toEqual(['Value', '$1,234.50', '$2,500.00']);
+    expect(cells(single, 3)).toEqual(['Sales', '$1,234.50', '$2,500.00']);
     expect(alignment(single, 3)).toEqual(['right', 'right', 'right']);
-    expect(cells(single, 2)).toEqual(['Order', '007', '1042']);
+    expect(cells(single, 2)).toEqual(['Order ID', '007', '1042']);
     expect(alignment(single, 2).every((align) => align !== 'right')).toBe(true);
     expect(alignment(single, 1).every((align) => align !== 'right')).toBe(true);
 
     const twoMeasures = { ...regionOrderSales, units: { data: [3, 4], ref: 'measure:Units' } };
     const several = render(<TableVisual visual={table(twoMeasures, '$#,##0.00')} />).container;
-    expect(cells(several, 3)).toEqual(['Value', '1,234.5', '2,500']);
+    expect(cells(several, 3)).toEqual(['Sales', '1,234.5', '2,500']);
     expect(cells(several, 4)).toEqual(['Units', '3', '4']);
     expect(alignment(several, 4)).toEqual(['right', 'right', 'right']);
   });
@@ -437,7 +440,7 @@ describe('Migrated number formats in native kinds', () => {
     expect(cellText('td.dataviz-matrix-grand-total')).toEqual(['$4,035']);
     expect([...container.querySelectorAll<HTMLElement>('th.dataviz-matrix-col-header')].map((cell) => cell.style.textAlign)).toEqual(['right', 'right']);
     const caption = container.querySelector('caption.sr-only');
-    expect(caption?.textContent).toContain('Region by Year');
+    expect(caption?.textContent).toContain('Region por Year');
     for (const cssPath of ['src/report/report.css', 'src/authoring/authoring.css']) {
       const css = readFileSync(resolve(process.cwd(), cssPath), 'utf8');
       expect(css).toMatch(/\.sr-only\b[\s\S]*position:\s*absolute[\s\S]*overflow:\s*hidden/);
@@ -454,10 +457,10 @@ describe('Migrated number formats in native kinds', () => {
         value: { data: [10, 12, 14, 16, 100], ref: 'measure:price' },
       },
     }} />).container;
-    expect(texts(box)).toEqual(expect.arrayContaining(['$10.00', '$100.00']));
+    expect(texts(box)).toEqual(expect.arrayContaining(['$20.00', '$100.00']));
     expect(box.querySelector('.dv-boxplot-box title')?.textContent).toContain('$14.00');
     expect(box.querySelector('.dv-boxplot-outlier title')?.textContent).toContain('$100.00');
-    expect(box.querySelector('desc')?.textContent).toContain('$10.00 to $100.00');
+    expect(box.querySelector('desc')?.textContent).toContain('$10.00 – $100.00');
 
     const bullet = render(<BulletVisual visual={{
       ...makeVisual('bullet', {}), format_string: fmt,
@@ -499,7 +502,7 @@ describe('Migrated number formats in native kinds', () => {
       },
     }} />).container;
     expect(texts(heatmap)).toEqual(expect.arrayContaining(['$25.00', '$12.50']));
-    expect(heatmap.querySelector('.dv-heatmap-cell title')?.textContent).toContain('$25.00');
+    expect(heatmap.querySelector('[data-heatmap-cell="Norte:Home"] title')?.textContent).toContain('$25.00');
 
     const histogram = render(<HistogramVisual visual={{
       ...makeVisual('histogram', {}), format_string: fmt,
@@ -507,7 +510,7 @@ describe('Migrated number formats in native kinds', () => {
     }} />).container;
     expect(texts(histogram)).toContain('$10.00');
     expect(histogram.querySelector('.dv-histogram-bin title')?.textContent).toContain('$10.00');
-    expect(histogram.querySelector('desc')?.textContent).toContain('$10.00 to $50.00');
+    expect(histogram.querySelector('desc')?.textContent).toContain('$10.00 – $50.00');
 
     const pareto = render(<ParetoVisual visual={{
       ...makeVisual('pareto', {}), format_string: fmt,
@@ -529,5 +532,25 @@ describe('Migrated number formats in native kinds', () => {
     }} />).container;
     expect(bubbles.querySelector('.dv-bubble title')?.textContent).toContain('$150.25');
     expect(bubbles.querySelector('desc')?.textContent).toContain('$150.25');
+  });
+});
+
+describe('Exact decimals', () => {
+  it('turns decimal measures into numbers and keeps text columns intact', () => {
+    const plan = {
+      interactions: [], schema_version: '2.1.0',
+      visuals: [{
+        data_roles: { x_axis: 'field:Code', y_axis: 'measure:Revenue', y_axis_2: 'field:Cost', y_axis_3: 'measure:Label' },
+        geometry: {}, kind: 'bar', name: 'sales', title: 'Sales',
+        query: { from_datasource: 'orders', select: [{ alias: 'Cost', expression: { kind: 'agg', name: 'sum' } }] },
+      }],
+    } as unknown as RenderPlan;
+    const [visual] = new RenderPlanInterpreter({
+      schema_version: '2.0.0',
+      visuals: { sales: { 'field:Code': ['10', '20'], 'field:Cost': ['1.50', null], 'measure:Label': ['12', 'n/a'], 'measure:Revenue': ['840.00', '-3'] } },
+    }).interpret(plan);
+    expect(Object.fromEntries(Object.entries(visual.roles).map(([role, value]) => [role, value.data]))).toEqual({
+      x_axis: ['10', '20'], y_axis: [840, -3], y_axis_2: [1.5, null], y_axis_3: ['12', 'n/a'],
+    });
   });
 });

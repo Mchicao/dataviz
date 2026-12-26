@@ -1,0 +1,158 @@
+namespace dv.tableau_parser
+
+priv const ROOMY: Budgets = Budgets { input: 100000, xml: 100000, xml_nodes: 1000, output: 100000 }
+
+priv fn request(op: str, xml_text: str, extra: str) -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"op\":\"$op\",\"xml\":${std.json.encode(xml_text)}$extra}"
+}
+
+priv fn reason(text: str, budgets: Budgets) -> str {
+    let answer = std.json.Value.parse(run_with(text, budgets).to_str() ?? "") catch { std.json.Bad { .. } => std.json.Value.Null }
+    match answer.get_view("reason") {
+        .Some(found) => found.as_str() ?? "",
+        .None => "accepted",
+    }
+}
+
+priv fn typed_reason(xml_text: str) -> str { reason(request("workbook_ir", xml_text, ",\"typed\":true"), ROOMY) }
+
+priv fn number(value: Option<i64>) -> str {
+    match value {
+        .Some(found) => "$found",
+        .None => "none",
+    }
+}
+
+priv fn whole(raw: str) -> str { try { number(int_text(raw)?) } catch { Rejected { reason } => reason.clone() } }
+
+priv fn from_float(raw: str) -> str { try { number(int_from_float_text(raw)?) } catch { Rejected { reason } => reason.clone() } }
+
+priv fn year(raw: str) -> str {
+    try {
+        match digit_value(raw)? {
+            .Some(found) => "$found",
+            .None => "none",
+        }
+    } catch { Rejected { reason } => reason.clone() }
+}
+
+priv fn titled(raw: str) -> str { try { title(raw)? } catch { Rejected { reason } => reason.clone() } }
+
+test "marks without a class keep the worksheet mark type" {
+    let cases = [
+        ("<mark/>", "automatic"),
+        ("<mark/><mark class='Bar'/>", "bar"),
+        ("<mark class='Line'/><mark class='Area'/>", "area"),
+    ]
+    for (panes, expected) in cases {
+        let text = "<worksheet><style><graph type='automatic'/></style><panes><pane>$panes</pane></panes></worksheet>"
+        let d = xml.parse(text, xml.Options {})?
+        assert resolve_mark_type(d, d.root_element()) == expected
+    }
+    let d = xml.parse("<worksheet><style><graph/></style></worksheet>", xml.Options {})?
+    assert resolve_mark_type(d, d.root_element()) == "unknown"
+}
+
+test "requests outside the contract name the reason" {
+    let sheet = "<workbook/>"
+    assert reason("[]", ROOMY) == "bad_request"
+    assert reason("{}", ROOMY) == "protocol_mismatch"
+    assert reason("{\"protocol\":\"$PROTOCOL\"}", ROOMY) == "bad_operation"
+    assert reason("{\"protocol\":\"$PROTOCOL\",\"op\":\"x\"}", ROOMY) == "unsupported_operation"
+    assert reason("{\"protocol\":\"$PROTOCOL\",\"op\":\"workbook_ir\",\"xml\":\"\"}", ROOMY) == "bad_request_keys"
+    assert reason("{\"protocol\":\"$PROTOCOL\",\"op\":\"detailed_datasources\",\"xml\":1}", ROOMY) == "bad_xml_field"
+    assert reason(request("workbook_ir", sheet, ",\"typed\":1"), ROOMY) == "bad_typed_flag"
+    assert reason(request("workbook_ir", "<a", ",\"typed\":1"), ROOMY) == "malformed_xml"
+    assert reason(request("workbook_ir", "<!DOCTYPE a><a/>", ",\"typed\":true"), ROOMY) == "xml_dtd_forbidden"
+    assert reason("{\"a\":[[[[[[[[1]]]]]]]]}", ROOMY) == "json_depth_budget"
+}
+
+test "each budget refuses one unit past its limit" {
+    let text = request("workbook_ir", "<workbook><a/></workbook>", ",\"typed\":true")
+    assert reason(text, ROOMY) == "accepted"
+    assert reason(text, Budgets { input: text.len() - 1, ..ROOMY }) == "request_budget"
+    assert reason(text, Budgets { input: text.len(), ..ROOMY }) == "accepted"
+    assert reason(text, Budgets { xml: 24, ..ROOMY }) == "xml_budget"
+    assert reason(text, Budgets { xml: 25, ..ROOMY }) == "accepted"
+    assert reason(text, Budgets { xml_nodes: 2, ..ROOMY }) == "xml_node_budget"
+    assert reason(text, Budgets { xml_nodes: 3, ..ROOMY }) == "accepted"
+    assert reason(text, Budgets { output: 20, ..ROOMY }) == "response_budget"
+}
+
+test "whole numbers follow Python and stop at 64 bits" {
+    assert whole(" 1_000 ") == "1000"
+    assert whole("+7") == "7"
+    assert whole("-9223372036854775808") == "-9223372036854775808"
+    assert whole("9223372036854775807") == "9223372036854775807"
+    assert whole("9223372036854775808") == "integer_overflow"
+    assert whole("-99999999999999999999999") == "integer_overflow"
+    assert whole("1__0") == "none"
+    assert whole("_1") == "none"
+    assert whole("") == "none"
+    assert whole("1.5") == "none"
+    assert whole("٣") == "unsupported_numeric_text"
+    assert whole("é") == "none"
+}
+
+test "coordinates are truncated and refuse values Python cannot convert" {
+    assert from_float("12.9") == "12"
+    assert from_float("-12.9") == "-12"
+    assert from_float("1e3") == "1000"
+    assert from_float("nan") == "none"
+    assert from_float("inf") == "python_overflow"
+    assert from_float("1e19") == "integer_overflow"
+    assert from_float("-9223372036854775808") == "-9223372036854775808"
+    assert from_float("x") == "none"
+    assert from_float("1_.5") == "none"
+}
+
+test "year defaults are digits or text" {
+    assert year("2024") == "2024"
+    assert year("18446744073709551615") == "18446744073709551615"
+    assert year("18446744073709551616") == "integer_overflow"
+    assert year("2024a") == "none"
+    assert year("٢") == "unsupported_numeric_text"
+}
+
+test "titles follow Python and refuse special casing" {
+    assert titled("order DATE it's") == "Order Date It'S"
+    assert titled("ámbito éxito") == "Ámbito Éxito"
+    assert titled("straße") == "unsupported_unicode_case"
+    assert titled("Σ") == "unsupported_unicode_case"
+}
+
+test "fields and breaks are read as the Rust patterns read them" {
+    assert bracketed("[a][b[c] [] [d") == ["a", "b[c"]
+    assert qualified("[ds].[sum:x:qk] [no] [a].[b]") == ["sum:x:qk", "b"]
+    assert qualified("[].[x].[]") == ["x"]
+    assert normalize_field("[ds].[none:Region:nk]") == "Region"
+    assert normalize_field(" plain ") == "plain"
+    assert normalize_field("[:Measure Names]") == "Measure Names"
+    assert collapse_breaks("a \t\n  b  c \n \n é ") == "a\nb  c\n\né "
+}
+
+test "quotes that would break the original XPath are refused" {
+    assert typed_reason("<workbook><datasource name=\"a'b\"/><worksheet name='s'><mark/><datasource-dependencies datasource=\"a'b\"/></worksheet></workbook>") == "python_xpath_syntax"
+}
+
+test "measure value tables follow the manual sort" {
+    let text = "<workbook><worksheet name='S'><table><panes><pane><mark class='Automatic'/><encodings><text column='[ds].[Multiple Values]'/></encodings></pane></panes><rows>[ds].[:Measure Names]</rows><cols/></table><datasource-dependencies datasource='ds'><column name='[A]' role='measure' datatype='real'/><column name='[B]' role='measure' datatype='real'/><column-instance column='[A]' derivation='Sum'/><column-instance column='[B]' derivation='Sum'/></datasource-dependencies><manual-sort column='[ds].[:Measure Names]'><dictionary><bucket>\"[ds].[sum:B:qk]\"</bucket></dictionary></manual-sort></worksheet></workbook>"
+    let d = xml.parse(text, xml.Options {})?
+    let info = worksheet_details(d, d.root_element(), d.descendants(0, "worksheet"))?.values[0].clone()
+    assert info.get_view("Campos_Medidas") is .Some(found) && found.encode() == "[\"B\",\"A\"]"
+    assert info.get_view("Tipo_Visual") is .Some(found) && found.encode() == "\"text\""
+}
+
+test "a later sheet with the same name replaces the details in place" {
+    let text = "<w><worksheet name='A'><mark class='Bar'/></worksheet><worksheet name='B'><mark/></worksheet><worksheet name='A'><mark/><style><graph type='pie'/></style></worksheet></w>"
+    let d = xml.parse(text, xml.Options {})?
+    let found = worksheet_details(d, d.root_element(), d.descendants(0, "worksheet"))?
+    assert found.keys == ["A", "B"]
+    assert found.values[0].get_view("Tipo_Marca") is .Some(mark) && mark.encode() == "\"pie\""
+}
+
+test "trimming follows the Unicode white space property" {
+    assert trim("\u{a0}\u{3000} a b\u{85}\t") == "a b"
+    assert trim("\u{1c}a\u{1f}") == "\u{1c}a\u{1f}"
+    assert trim(" \u{2028} ") == ""
+}

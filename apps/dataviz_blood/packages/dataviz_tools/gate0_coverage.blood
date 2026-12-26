@@ -1,0 +1,116 @@
+namespace dv.dataviz_tools
+
+priv const GATE0_PROTOCOL: str = "dataviz.gate0_coverage.v1"
+priv const GATE0_REQUEST_BYTES: u64 = 25165824
+
+priv fn invoke_gate0(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let encoded = request.encode()
+    if encoded.len() > GATE0_REQUEST_BYTES { fail message("$GATE0_LABEL request exceeds byte budget.") }
+    let response = answer(dv.gate0_coverage.run(std.bytes.of_str(encoded)), GATE0_LABEL)?
+    if !accepted(response) { fail message("$GATE0_LABEL rejected: ${text_or(response, "reason", "unknown")}") }
+    response
+}
+
+priv fn analyze_case(source: str, migration: str) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    check_path_budget(source, GATE0_PATH_BYTES, GATE0_LABEL)?
+    check_path_budget(migration, GATE0_PATH_BYTES, GATE0_LABEL)?
+    refuse_link(source)?
+    refuse_link(migration)?
+    let workbook = canonicalize(source)?
+    let root = canonicalize(migration)?
+    if !is_file(workbook) { fail message("Source is not a regular file: $workbook") }
+    if !is_dir(root) { fail message("Migration root is not a directory: $root") }
+    let inventory = source_inventory(workbook)?
+    let entries = names_of(root)?
+    let reader = RootReader { root, totals: ReadTotals {} }
+    let reports = ReportSet { values: std.BTreeMap.new<str, std.json.Value>(), resolved: std.json.object(), declared: [] }
+    let projects = reader.projects(entries, mut reports)?
+    let folders = reader.report_folders(entries, mut reports)?
+    let tables = reader.tables(entries)?
+    let manifest = reader.manifest()?
+    let ordered: Vec<std.json.Value> = []
+    for key in reports.values.keys_cloned() { ordered.push(reports.values.get_cloned(key) ?? .Null) }
+    let request = std.json.object()
+    request.push("protocol", text(GATE0_PROTOCOL))
+    request.push("op", text("analyze_gate0_case"))
+    request.push("source_file", text(file_name(workbook) ?? ""))
+    request.push("migration_run", text(file_name(reader.root) ?? ""))
+    request.push("source", inventory)
+    request.push("pbip_files", projects)
+    request.push("resolved_pbip_dirs", resolved_dirs(reports))
+    request.push("root_report_folders", texts(folders))
+    request.push("report_candidates", list(ordered))
+    request.push("tmdl_files", tables)
+    request.push("manifest", manifest)
+    let response = invoke_gate0(request.finish())?
+    if !has(response, "report") { fail message("$GATE0_LABEL response missing report.") }
+    member(response, "report")
+}
+
+priv fn resolved_dirs(move reports: ReportSet) -> std.json.Value { (move reports.resolved).finish() }
+
+priv fn case_member(value: std.json.Value, key: str) -> std.json.Value fails { Failure } {
+    if !has(value, key) { fail message("Gate 0 case missing $key.") }
+    member(value, key)
+}
+
+priv fn render_case(value: std.json.Value) -> std.json.Value fails { Failure } {
+    let source = case_member(value, "source")?
+    let target = case_member(value, "target")?
+    let comparison = case_member(value, "comparison")?
+    let omissions = member(value, "omissions")
+    if !omissions.is_array() { fail message("Gate 0 case missing omissions.") }
+    let out = std.json.object()
+    out.push("sourceFile", text(text_or(value, "sourceFile", "")))
+    for key in ["worksheetCount", "dashboardCount", "expectedPageCount", "calculationCount", "parameterCount", "filterOccurrenceCount"] {
+        out.push(key, whole(u64_of(source, key) ?? 0))
+    }
+    for key in ["visualCount", "slicerCount", "filterContractEntryCount"] { out.push(key, whole(u64_of(target, key) ?? 0)) }
+    let counted: Vec<(str, str)> = [
+        ("matchedExpectedPageCount", "matchedExpectedPages"),
+        ("representedCalculationCount", "representedCalculations"),
+        ("unsupportedCalculationCount", "unsupportedCalculations"),
+        ("unrepresentedCalculationCount", "unrepresentedCalculations"),
+        ("parameterStatusTraceableCount", "parameterStatusTraceable"),
+    ]
+    for (key, held) in counted { out.push(key, whole(items_of(member(comparison, held)).len())) }
+    out.push("omissions", omissions)
+    out.finish()
+}
+
+pub fn gate0_coverage(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools gate0-coverage",
+        description: "Genera evidencia JSON y Markdown para la matriz Gate 0.",
+        args: [
+            Arg { required: true, ..append_arg(["--case"], "Repeatable case in SOURCE=MIGRATION_ROOT format.") },
+            required_arg(["--json-output"], "Output path for Gate 0 JSON evidence."),
+            required_arg(["--markdown-output"], "Output path for Gate 0 Markdown evidence."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let cases: Vec<std.json.Value> = []
+    for raw in matches.all("--case") {
+        let mark: Option<u64> = try raw.find("=")
+        let at = mark ?? 0
+        if at == 0 || at + 1 >= raw.len() { fail message("El caso debe usar SOURCE=MIGRATION_ROOT") }
+        cases.push(analyze_case(raw[0..at].clone(), raw[at + 1..].clone())?)
+    }
+    let payload = std.json.object()
+    payload.push("schemaVersion", whole(1))
+    payload.push("cases", list(cases))
+    let rendered = json_pretty(payload.finish())
+    let rows: Vec<std.json.Value> = []
+    for value in cases { rows.push(render_case(value)?) }
+    let request = std.json.object()
+    request.push("protocol", text(GATE0_PROTOCOL))
+    request.push("op", text("render_gate0_markdown"))
+    request.push("cases", list(rows))
+    let .Some(markdown) = text_of(invoke_gate0(request.finish())?, "markdown") else { fail message("$GATE0_LABEL response missing markdown.") }
+    let json_output = matches.text("--json-output")
+    let markdown_output = matches.text("--markdown-output")
+    write_text_file(json_output, "$rendered\n")?
+    write_text_file(markdown_output, markdown)?
+    say("COV-CLI-03: casos=${cases.len()} json=$json_output markdown=$markdown_output")?
+    0
+}

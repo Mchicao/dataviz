@@ -1,0 +1,306 @@
+namespace dv.tableau_importer
+
+priv const UNREAD_ROW_COUNT: str = "COUNT_ROWS()"
+priv const CALC_KEYS: [str; 7] = [
+    "ordering-field", "field", "type", "at-the-level", "restarting-every", "sort-field", "sort-order",
+]
+
+priv fn table_calc(d: dv.tableau_parser.xml.Document, mut s: State, node: u64) -> Attributes fails { Rejected } {
+    let order: Vec<str> = []
+    let addressing: Vec<str> = []
+    for found in walk(d, mut s, node)? {
+        if d.has_local_name(found, "order") {
+            if last_ref(attribute(d, found, "field")) is .Some(name) { order.push(name) }
+        } else if d.has_local_name(found, "addressing") {
+            for field in elements(d, found, "field") {
+                let name = trimmed_text(d, field)
+                if !name.is_empty() { addressing.push(name) }
+            }
+        }
+    }
+    let out = attributes()
+    put(mut out, "ordering_type", text_json(attribute(d, node, "ordering-type")))
+    put(mut out, "order_fields", texts_json(order))
+    for key in CALC_KEYS {
+        let value = dv.tableau_parser.trim(attribute(d, node, key))
+        if !value.is_empty() { put(mut out, key.replace("-", "_"), text_json(value)) }
+    }
+    if !addressing.is_empty() { put(mut out, "addressing_fields", texts_json(addressing)) }
+    out
+}
+
+priv fn read_options(d: dv.tableau_parser.xml.Document, node: u64, mut attrs: Attributes) {
+    if child(d, node, "members") is .Some(members) {
+        let options: Vec<std.json.Value> = []
+        for member in elements(d, members, "member") {
+            let option = attributes()
+            put(mut option, "value", text_json(attribute(d, member, "value")))
+            put(mut option, "label", text_json(attribute(d, member, "alias")))
+            options.push(object(move option))
+        }
+        if !options.is_empty() { put(mut attrs, "options", list_json(move options)) }
+    }
+    if child(d, node, "range") is .Some(range) {
+        let limits = attributes()
+        put(mut limits, "min", text_json(attribute(d, range, "min")))
+        put(mut limits, "max", text_json(attribute(d, range, "max")))
+        put(mut limits, "step", text_json(attribute(d, range, "granularity")))
+        put(mut attrs, "range", object(move limits))
+    }
+}
+
+priv fn read_aliases(d: dv.tableau_parser.xml.Document, node: u64, mut attrs: Attributes) fails { Rejected } {
+    let .Some(list) = child(d, node, "aliases") else { return }
+    let out: Vec<std.json.Value> = []
+    for alias in elements(d, list, "alias") {
+        let key = attribute(d, alias, "key")
+        if key.is_empty() || key == "%null%" { continue }
+        out.push(list_json([literal(key)?, text_json(attribute(d, alias, "value"))]))
+    }
+    if !out.is_empty() { put(mut attrs, "aliases", list_json(move out)) }
+}
+
+priv fn read_groups(d: dv.tableau_parser.xml.Document, calc: u64, mut attrs: Attributes) fails { Rejected } {
+    let mapping = attributes()
+    for bin in elements(d, calc, "bin") {
+        let target = literal(attribute(d, bin, "value"))?
+        for value in elements(d, bin, "value") {
+            let text = d.leading_text(value)
+            if !text.is_empty() { put(mut mapping, literal_text(literal(text)?), target.clone()) }
+        }
+    }
+    if last_ref(attribute(d, calc, "column")) is .Some(source) {
+        put(mut attrs, "group_source", text_json(source))
+        put(mut attrs, "group_mapping", object(move mapping))
+    }
+}
+
+priv fn read_calculation(d: dv.tableau_parser.xml.Document, mut s: State, calc: u64, mut attrs: Attributes) fails { Rejected } {
+    put(mut attrs, "calculation", object(read_attributes(d, mut s, calc)?))
+    let formula = attribute(d, calc, "formula")
+    if !formula.is_empty() { put(mut attrs, "formula", text_json(formula)) }
+    let calcs = elements(d, calc, "table-calc")
+    if !calcs.is_empty() {
+        let spec = table_calc(d, mut s, calcs[0])?
+        let basic = attributes()
+        put(mut basic, spec.keys[0], spec.values[0].clone())
+        put(mut basic, spec.keys[1], spec.values[1].clone())
+        put(mut attrs, "table_calc", object(move basic))
+        if spec.keys.len() > 2 { put(mut attrs, "table_calc_spec", object(move spec)) }
+    }
+    if attribute(d, calc, "class") == "categorical-bin" { read_groups(d, calc, mut attrs)? }
+}
+
+priv fn column(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, source: str, index: u64) -> Node fails { Rejected } {
+    known_structure(d, mut s, node, COLUMN_TAGS, NO_TAGS)?
+    let name = first(d, node, ["name", "caption"], "col_$index")
+    let calc = child(d, node, "calculation")
+    let kind = "field"
+    let origin = "column"
+    if !attribute(d, node, "param-domain-type").is_empty() || dv.pycompat.lower(source) == "parameters" {
+        kind = "parameter"
+        origin = "parameter"
+    } else if calc.is_some() || d.attr(node, "formula").is_some() {
+        kind = "calculation"
+        origin = "calculation"
+    }
+    let attrs = read_attributes(d, mut s, node)?
+    if kind == "parameter" { read_options(d, node, mut attrs) } else { read_aliases(d, node, mut attrs)? }
+    if calc is .Some(at) { read_calculation(d, mut s, at, mut attrs)? }
+    let path: Vec<str> = ["datasource", source.clone(), origin.clone(), name.clone(), "$index"]
+    new_node(mut s, path, kind, origin, name, move attrs, .Null, [])?
+}
+
+priv fn identity_set(d: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    d.any_attr(node, "ui-builder") is .Some(found) && std.text.eq_ignore_ascii_case(found.to_owned(), "identity-set")
+}
+
+priv fn group_rule(d: dv.tableau_parser.xml.Document, node: u64, rule: str) -> bool {
+    d.has_local_name(node, "groupfilter") && attribute(d, node, "function") == rule
+}
+
+priv fn conditional_set(d: dv.tableau_parser.xml.Document, node: u64) -> Option<str> {
+    let filters = d.child_elements(node)
+    if filters.len() != 1 || !group_rule(d, filters[0], "filter") { return .None }
+    let expression = attribute(d, filters[0], "expression")
+    if !expression.starts_with("SUM(") { return .None }
+    let separator = ") > [Parameters]."
+    let .Some(split) = find(expression, separator, 4) else { return .None }
+    for field in [expression[4..split].clone(), expression[split + separator.len()..].clone()] {
+        if !field.starts_with("[") || field.contains("].[") { return .None }
+        let .Some(end) = pill_end(field, 0) else { return .None }
+        if end + 1 != field.len() { return .None }
+    }
+    let domains = d.child_elements(filters[0])
+    if domains.len() != 1 { return .None }
+    let all = domains[0]
+    let excluded: Vec<u64> = []
+    if group_rule(d, all, "except") {
+        let parts = d.child_elements(all)
+        if parts.len() != 2 || !group_rule(d, parts[1], "union") { return .None }
+        all = parts[0]
+        excluded = d.child_elements(parts[1])
+    }
+    if !group_rule(d, all, "level-members") || !d.child_elements(all).is_empty() || excluded.len() > 16 { return .None }
+    let level = attribute(d, all, "level")
+    if !level.starts_with("[none:") || !level.ends_with(":nk]") || level.len() <= 10 { return .None }
+    let key = level[6..level.len() - 4].clone()
+    if key.contains("[") || key.contains("]") { return .None }
+    let formula = "IFNULL({ FIXED [$key] : $expression }, FALSE)"
+    for member in excluded {
+        if !group_rule(d, member, "member") || attribute(d, member, "level") != level || !d.child_elements(member).is_empty() { return .None }
+        let value = attribute(d, member, "member")
+        if value == "%null%" {
+            formula.push(" AND NOT ISNULL([$key])")
+        } else {
+            if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return .None }
+            let text = inner_text(value)
+            if text.contains("\"") || text.contains("\\") { return .None }
+            formula.push(" AND (ISNULL([$key]) OR [$key] <> $value)")
+        }
+    }
+    .Some(formula)
+}
+
+priv fn member_set(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, source: str, index: u64) -> Node fails { Rejected } {
+    let name = first(d, node, ["name", "caption"], "set_$index")
+    let target = ""
+    let members: Vec<std.json.Value> = []
+    let security: Vec<str> = []
+    for group in walk(d, mut s, node)? {
+        if !d.has_local_name(group, "groupfilter") { continue }
+        let level = attribute(d, group, "level")
+        if target.is_empty() && !level.is_empty() { target = last_ref(level) ?? "" }
+        let member = attribute(d, group, "member")
+        if !member.is_empty() {
+            if target.is_empty() { target = last_ref(member) ?? "" }
+            if attribute(d, group, "function") != "empty-level" { members.push(if member == "%null%" { .Null } else { literal(member)? }) }
+        }
+        let expression = attribute(d, group, "expression")
+        if !expression.is_empty() && regex.is_match(s.rules.security, expression) { security.push(expression) }
+    }
+    let attrs = read_attributes(d, mut s, node)?
+    put(mut attrs, "set_target", text_json(target))
+    put(mut attrs, "default_members", list_json(move members))
+    let path: Vec<str> = ["datasource", source.clone(), "set", name.clone()]
+    if identity_set(d, node) || !security.is_empty() {
+        put(mut attrs, "security_policy", bool_json(true))
+        put(mut attrs, "security_kind", text_json("tableau_identity_set"))
+        put(mut attrs, "security_expressions", texts_json(security))
+        put(mut attrs, "requires_manual_review", bool_json(true))
+    } else if conditional_set(d, node) is .Some(formula) {
+        charge(mut s, 256 + 6 * formula.len())?
+        put(mut attrs, "role", text_json("dimension"))
+        put(mut attrs, "datatype", text_json("boolean"))
+        put(mut attrs, "formula", text_json(formula))
+        let payload = raw(d, mut s, node)?
+        return new_node(mut s, path, "calculation", "calculation", name, move attrs, move payload, [])?
+    }
+    let payload = raw(d, mut s, node)?
+    new_node(mut s, path, "parameter", "set", name, move attrs, move payload, [])?
+}
+
+priv fn drill_paths(d: dv.tableau_parser.xml.Document, node: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for path in elements(d, node, "drill-path") {
+        let levels: Vec<str> = []
+        for field in elements(d, path, "field") {
+            if last_ref(trimmed_text(d, field)) is .Some(name) { levels.push(name) }
+        }
+        if levels.len() < 2 { continue }
+        let found = attributes()
+        put(mut found, "name", text_json(attribute(d, path, "name")))
+        put(mut found, "levels", texts_json(levels))
+        out.push(object(move found))
+    }
+    out
+}
+
+priv fn is_table_column(d: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    if !d.is_element(node) || attribute(d, node, "datatype") != "table" || attribute(d, node, "name").is_empty() { return false }
+    let name = tag(d, node)
+    name == "column" || (name.starts_with("_.fcp.") && name.ends_with("...column"))
+}
+
+priv fn is_counted(s: State, table: str) -> bool {
+    let parts = dv.pycompat.strip_brackets(table).split("_")
+    let id = parts[parts.len() - 1].clone()
+    s.xml.contains("$id:") || s.xml.contains("$id])")
+}
+
+priv fn is_only_table(d: dv.tableau_parser.xml.Document, node: u64, name: str) -> bool {
+    let .Some(owner) = d.parent(node) else { return true }
+    for other in d.child_elements(owner) {
+        if is_table_column(d, other) && attribute(d, other, "name") != name { return false }
+    }
+    true
+}
+
+priv fn row_count(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, source: str) -> Node fails { Rejected } {
+    let attrs = read_attributes(d, mut s, node)?
+    let name = attribute(d, node, "name")
+    let caption = first(d, node, ["caption"], dv.pycompat.strip_brackets(name))
+    put(mut attrs, "caption", text_json("Count of $caption"))
+    put(mut attrs, "counted_table", text_json(caption))
+    put(mut attrs, "datatype", text_json("integer"))
+    put(mut attrs, "role", text_json("measure"))
+    put(mut attrs, "type", text_json("quantitative"))
+    put(mut attrs, "formula", text_json(if is_only_table(d, node, name) { "1" } else { UNREAD_ROW_COUNT }))
+    new_node(mut s, ["datasource", source.clone(), "row count", name.clone()], "calculation", "calculation", name, move attrs, .Null, [])?
+}
+
+priv fn datasource(d: dv.tableau_parser.xml.Document, mut s: State, node: u64, index: u64) -> Node fails { Rejected } {
+    let name = first(d, node, ["name", "caption"], "ds_$index")
+    let children: Vec<Node> = []
+    let drills: Vec<std.json.Value> = []
+    let count: u64 = 0
+    let counted = std.BTreeMap.new<str, ()>()
+    for next in d.child_elements(node) {
+        if d.has_local_name(next, "drill-paths") {
+            known_structure(d, mut s, next, DRILL_TAGS, NO_TAGS)?
+            drills.append_move(drill_paths(d, next))
+            continue
+        }
+        count += 1
+        let kind = tag(d, next)
+        if is_table_column(d, next) {
+            let table = attribute(d, next, "name")
+            if !counted.contains(table) && is_counted(s, table) { children.push(row_count(d, mut s, next, name)?) }
+            counted.insert(table, ())
+            continue
+        }
+        if kind == "filter" {
+            children.append_move(split_filters(d, mut s, next, name, "datasource", count)?)
+            continue
+        }
+        children.push(if kind == "relation" || kind == "connection" {
+            relation(d, mut s, next, name, "$count")?
+        } else if kind == "column" {
+            column(d, mut s, next, name, count)?
+        } else if kind == "group" {
+            member_set(d, mut s, next, name, count)?
+        } else {
+            unknown(d, mut s, next, "datasource", name, count)?
+        })
+        if kind == "group" { children.append_move(set_values(d, mut s, next, name)?) }
+    }
+    let attrs = read_attributes(d, mut s, node)?
+    if !drills.is_empty() { put(mut attrs, "drill_paths", list_json(move drills)) }
+    let files = packaged(d, mut s, node)?
+    let extract = extract_files(d, mut s, node, files)?
+    if !extract.is_empty() { put(mut attrs, "extract_files", texts_json(extract)) }
+    if !files.is_empty() { put(mut attrs, "packaged_files", texts_json(files)) }
+    let extracts = bindings(d, mut s, node)?
+    if extracts.keys.len() > 0 { put(mut attrs, "extract_column_bindings", object(move extracts)) }
+    if federation(d, mut s, node)? is .Some(spec) { put(mut attrs, "federation", spec) }
+    new_node(mut s, ["datasource", name.clone()], "datasource", "datasource", name, move attrs, .Null, move children)?
+}
+
+priv fn datasources(d: dv.tableau_parser.xml.Document, mut s: State, container: u64) -> Vec<Node> fails { Rejected } {
+    let out: Vec<Node> = []
+    for node in d.child_elements(container) {
+        if !d.has_local_name(node, "datasource") { fail rejected("unsupported_structure") }
+        out.push(datasource(d, mut s, node, out.len())?)
+    }
+    out
+}

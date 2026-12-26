@@ -1,0 +1,187 @@
+namespace dv.store_authoring_check
+
+priv const EDITOR: str = "human:author"
+priv const DOCUMENT_NAME: str = "Ventas México 2026"
+
+priv struct Seed {
+    tenant: str
+    project: str
+    version: str
+    checksum: str
+}
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn refused<T>(move outcome: Result<T, dv.service_core.ServiceError>, status: u16, text: str) fails { dv.service_core.ServiceError } {
+    match outcome {
+        .Ok(_) => fail dv.service_core.ServiceError.internal("failed: expected a refusal with $status $text")
+        .Err(problem) => {
+            if problem.status != status || !(problem.message.contains(text) || problem.detail.contains(text)) {
+                fail dv.service_core.ServiceError.internal("failed: expected $status '$text', got ${problem.status} '${problem.message}' '${problem.detail}'")
+            }
+        }
+    }
+}
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("bad fixture") }
+}
+
+priv fn at_path(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split(".") {
+        if current.is_array() {
+            current = (try current.at(step.parse_u64() ?? 0)).ok() ?? std.json.Value.Null
+        } else {
+            current = dv.semantic_authoring.member(current, step)
+        }
+    }
+    current
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { at_path(value, path).encode() }
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn read_text(tenant_id: str, statement: str, params: [sql.Val]) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> { tx.scalar<str>(statement, params)? })?
+    found ?? ""
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail dv.service_core.ServiceError.internal("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn canonical(title: str) -> dv.store_authoring.IrSnapshot fails { dv.service_core.ServiceError } {
+    let ir = dv.store_authoring.CanonicalIr.parse(
+        json("{\"schema_version\":\"2.0.0\",\"name\":\"Authoring Test\",\"entities\":[{\"name\":\"Sales\",\"fields\":[{\"name\":\"Amount\",\"data_type\":\"decimal\"}]}]}")?,
+        json("{\"schema_version\":\"1.0.0\",\"doc_id\":\"$DOCUMENT_NAME\",\"title\":\"$title\",\"pages\":[{\"page_id\":\"page-1\",\"name\":\"Overview\"}]}")?,
+        json("{\"schema_version\":\"1.1.0\",\"doc_id\":\"$DOCUMENT_NAME\",\"pages\":[{\"page_id\":\"page-1\"}]}")?,
+    ) catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.internal(message), _ => ? }
+    ir.snapshot()?
+}
+
+priv fn blank(project: str) -> dv.store_authoring.IrSnapshot fails { dv.service_core.ServiceError } {
+    let ir = dv.store_authoring.CanonicalIr.parse(
+        json("{\"schema_version\":\"2.0.0\",\"name\":\"New project\"}")?,
+        json("{\"schema_version\":\"1.0.0\",\"doc_id\":\"$project\",\"pages\":[{\"page_id\":\"page-1\",\"name\":\"Page 1\"}]}")?,
+        json("{\"schema_version\":\"1.1.0\",\"doc_id\":\"$project\",\"pages\":[{\"page_id\":\"page-1\"}]}")?,
+    ) catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.internal(message), _ => ? }
+    ir.snapshot()?
+}
+
+priv fn document(snapshot: dv.store_authoring.IrSnapshot, key: str) -> std.json.Value { dv.semantic_authoring.member(snapshot.payload, key) }
+
+priv fn insert_version(seed: Seed, id: str, number: i64, snapshot: dv.store_authoring.IrSnapshot, created_by: Option<str>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum,is_active,semantic_model,presentation_ir,interaction_ir,created_by,created_at) VALUES ($$1,$$2,$$3,$$4::bigint,$$5,true,$$6,$$7,$$8,$$9,now())",
+        [
+            sql.text(seed.tenant), sql.text(seed.project), sql.text(id), sql.int(number), sql.text(snapshot.checksum),
+            dv.store_platform.json_param(document(snapshot, "semantic")), dv.store_platform.json_param(document(snapshot, "presentation")),
+            dv.store_platform.json_param(document(snapshot, "interaction")), dv.store_platform.optional_text(created_by),
+        ],
+    )?
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let now = dv.service_core.Moment.now()
+    let seed = Seed { tenant: "store_t_$run", project: "store_p_$run", version: "store_p_$run-v1", checksum: "" }
+    dv.store.create_tenant(dv.service_core.Tenant { id: seed.tenant.clone(), name: "Store tenant", status: "active", quotas: "{}", created_at: now })?
+    dv.store.create_project(dv.service_core.Project {
+        id: seed.project.clone(), tenant_id: seed.tenant.clone(), name: "Store project", description: .None, created_at: now,
+    })?
+    seed
+}
+
+priv fn seed_canonical() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let snapshot = canonical("v1")?
+    insert_version(seed, seed.version, 1, snapshot, .None)?
+    seed.checksum = snapshot.checksum
+    seed
+}
+
+priv fn seed_untouched() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let snapshot = blank(seed.project)?
+    insert_version(seed, seed.version, 1, snapshot, .Some(EDITOR))?
+    seed.checksum = snapshot.checksum
+    grant_editor(seed, EDITOR)?
+    seed
+}
+
+priv fn grant(seed: Seed, principal: str, permission: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.upsert_permission_assignment(seed.tenant, principal, "project", seed.project, permission)?
+}
+
+priv fn grant_editor(seed: Seed, principal: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.upsert_role_assignment(seed.tenant, principal, "project", seed.project, "editor")?
+}
+
+priv fn semantic_op(text: str) -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError } {
+    dv.semantic_authoring.Operation.parse(json(text)?) catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.internal(message), _ => ? }
+}
+
+priv fn metric(name: str) -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError } {
+    semantic_op("{\"kind\":\"add\",\"target\":\"metric\",\"name\":\"$name\",\"payload\":{\"name\":\"$name\",\"entity\":\"Sales\",\"data_type\":\"decimal\",\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Sales\",\"name\":\"Amount\"}]}}}")?
+}
+
+priv fn policy() -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError } {
+    semantic_op("{\"kind\":\"add\",\"target\":\"rls_intent\",\"name\":\"SalesPolicy\",\"payload\":{\"name\":\"SalesPolicy\",\"entity\":\"Sales\",\"expression\":{\"kind\":\"literal\",\"value\":true,\"data_type\":\"boolean\"}}}")?
+}
+
+priv fn region_parameter() -> dv.semantic_authoring.Operation fails { dv.service_core.ServiceError } {
+    semantic_op("{\"kind\":\"add\",\"target\":\"parameter\",\"name\":\"Region\",\"payload\":{\"name\":\"Region\",\"data_type\":\"string\"}}")?
+}
+
+priv fn visual(name: str, field: str) -> dv.semantic_authoring.PresentationOperation fails { dv.service_core.ServiceError } {
+    dv.semantic_authoring.PresentationOperation.parse(json(
+        "{\"kind\":\"add\",\"target\":\"visual\",\"name\":\"$name\",\"page_id\":\"page-1\",\"payload\":{\"visual_id\":\"$name\",\"intent\":\"bar\",\"bindings\":[{\"binding_id\":\"b1\",\"field_name\":\"$field\",\"role\":\"value\"}]}}",
+    )?) catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.internal(message), _ => ? }
+}
+
+priv fn request(seed: Seed, key: str, operations: Vec<dv.semantic_authoring.Operation>) -> dv.store_authoring.AuthoringRequest {
+    dv.store_authoring.AuthoringRequest {
+        principal_id: EDITOR,
+        idempotency_key: key.clone(),
+        base_version: 1,
+        base_checksum: seed.checksum.clone(),
+        semantic_ops: operations.clone(),
+        presentation_ops: [],
+        interaction_ops: [],
+        message: "",
+        can_manage_rls: false,
+        applied_proposal_id: .None,
+    }
+}
+
+priv fn job(seed: Seed, key: str, version: str) -> dv.store_platform.JobRequest needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.JobRequest {
+        tenant_id: seed.tenant.clone(),
+        job_id: unique("job-")?,
+        project_id: seed.project.clone(),
+        version_id: version.clone(),
+        job_type: "TABLEAU_TO_PBIP",
+        input_payload: json("{\"source_artifact\":\"demo.twbx\",\"source_name\":\"demo.twbx\"}")?,
+        idempotency_key: key.clone(),
+        max_attempts: 3,
+    }
+}
+
+priv fn materialization(snapshot: dv.store_authoring.IrSnapshot) -> dv.store_authoring.Materialization fails { dv.service_core.ServiceError } {
+    dv.store_authoring.Materialization {
+        render_plan: json("{\"schema_version\":\"2.1.0\",\"visuals\":[],\"interactions\":[]}")?,
+        semantic_model: .Some(document(snapshot, "semantic")),
+        presentation_ir: .Some(document(snapshot, "presentation")),
+        interaction_ir: .Some(document(snapshot, "interaction")),
+    }
+}
+
+priv fn leasing() -> dv.store_platform.LifecycleSettings { dv.store_platform.LifecycleSettings { enabled: true } }

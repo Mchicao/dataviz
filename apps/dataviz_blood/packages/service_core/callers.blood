@@ -1,0 +1,68 @@
+namespace dv.service_core
+
+pub shareable service Callers {
+    fn arrive(seat: u64) -> bool;
+    fn finish();
+    fn leave(seat: u64, waiting: bool);
+    fn gone(job: u64) -> bool;
+}
+
+pub layer Callers.Present: Callers {
+    fn arrive(_seat: u64) -> bool { true }
+    fn finish() {}
+    fn leave(_seat: u64, _waiting: bool) {}
+    fn gone(_job: u64) -> bool { false }
+}
+
+priv struct Caller {
+    job: u64
+    seat: u64
+    gone: bool
+}
+
+priv struct Attendance {
+    active: Vec<Caller>
+    left: Vec<u64>
+}
+
+priv fn seat_caller(mut held: Attendance, job: u64, seat: u64) -> bool {
+    if (try held.left.index_of(seat)) is .Ok(at) {
+        let _ = try held.left.swap_remove(at)
+        return false
+    }
+    held.active.push(Caller { job, seat, gone: false })
+    true
+}
+
+priv fn mark_gone(mut held: Attendance, seat: u64, waiting: bool) {
+    let found = false
+    for i in 0..held.active.len() {
+        if held.active[i].seat == seat {
+            held.active[i].gone = true
+            found = true
+        }
+    }
+    if waiting && !found { held.left.push(seat) }
+}
+
+priv fn is_gone(held: Attendance, job: u64) -> bool {
+    for caller in held.active {
+        if caller.job == job { return caller.gone }
+    }
+    false
+}
+
+pub layer Callers.Seated: Callers {
+    let attendance: std.sync.Mutex<Attendance> = std.sync.Mutex.new<Attendance>(Attendance { active: [], left: [] })
+
+    fn arrive(seat: u64) -> bool {
+        let job = std.tasks.job_id()
+        attendance.with(|mut held: Attendance| -> bool { seat_caller(mut held, job, seat) })
+    }
+    fn finish() {
+        let job = std.tasks.job_id()
+        attendance.with({ mut held => held.active.retain({ caller => caller.job != job }) })
+    }
+    fn leave(seat: u64, waiting: bool) { attendance.with({ mut held => mark_gone(mut held, seat, waiting) }) }
+    fn gone(job: u64) -> bool { attendance.with(|mut held: Attendance| -> bool { is_gone(held, job) }) }
+}

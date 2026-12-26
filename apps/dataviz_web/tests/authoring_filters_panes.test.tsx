@@ -7,6 +7,7 @@ import {
   loadDraft,
 } from '../src/authoring';
 import { FiltersPanel } from '../src/authoring/FiltersPanel';
+import { validateCanonicalSemanticModel } from '../src/authoring/types';
 
 beforeEach(() => { window.localStorage.setItem('dataviz-demo-lang', 'es'); });
 
@@ -40,7 +41,7 @@ describe('Panel de filtros con alcances y permisos', () => {
   it('agrega un filtro de reporte con campo, operador y valor', async () => {
     await addReportFilter('filters-report');
 
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
     const [filter] = headFilters('filters-report');
     expect(filter.name).toBe('Region_eq_report');
     expect(filter.operator).toBe('eq');
@@ -74,7 +75,30 @@ describe('Panel de filtros con alcances y permisos', () => {
     const [filter] = headFilters('filters-flags');
     expect(filter.viewer_hidden).toBe(true);
     expect(filter.viewer_locked).toBe(true);
-    expect(screen.getByText(/Head v4/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v4/)).toBeTruthy();
+  });
+
+  it('ocultar o bloquear un filtro de contexto conserva su marca', () => {
+    const { model } = getHeadVersion(createAuthoringDocument());
+    const filter = {
+      applies_to: [], context: true, name: 'recent', operator: 'eq' as const,
+      target: { entity: 'sales', kind: 'field_ref' as const, name: 'Region' }, values: ['Norte'],
+    };
+    const marked = validateCanonicalSemanticModel({ ...model, filters: [filter] });
+    const onUpdateFilter = vi.fn();
+    render(<FiltersPanel
+      activePageId={null}
+      canAuthor
+      model={marked}
+      onAddFilter={vi.fn()}
+      onRemoveFilter={vi.fn()}
+      onUpdateFilter={onUpdateFilter}
+      selectedVisualId={null}
+    />);
+    fireEvent.click(screen.getByRole('button', { name: /Bloqueo del filtro recent/ }));
+    expect(onUpdateFilter).toHaveBeenCalledWith({ ...filter, viewer_locked: true });
+    expect(() => validateCanonicalSemanticModel({ ...model, filters: [{ ...filter, context: 'true' }] }))
+      .toThrow('filter.context must be a boolean');
   });
 
   it('sin permiso de autoría no se pueden agregar filtros ni alternar permisos', async () => {
@@ -84,7 +108,7 @@ describe('Panel de filtros con alcances y permisos', () => {
     expect(campo.disabled).toBe(true);
     const reportSection = within(filtros).getByText('Filtros de todas las páginas').closest('details')!;
     expect((within(reportSection as HTMLElement).getByRole('button', { name: 'Agregar campos de datos…' }) as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
   });
 
   it('carga FiltersPanel solo al expandir, soporta error/reintento y preserva el borrador al minimizar y reabrir', async () => {

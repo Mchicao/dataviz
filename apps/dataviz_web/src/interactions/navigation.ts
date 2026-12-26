@@ -1,5 +1,6 @@
 
 import type { VisualSpec } from '../runtime/types';
+import { querySources } from './slicerDefaults';
 import type { DrillSpec } from './types';
 
 const LEVEL_ROLE_PATTERN = /^(x|y)_axis(?:_(\d+))?$/;
@@ -74,8 +75,7 @@ export function hierarchyLevelsForVisual(
 ): string[] {
   const fields = axisFieldLevels(spec);
   if (fields.length < 2 || declaredPaths.length === 0) {return [];}
-  const datasource = String((spec.query as Record<string, unknown> | null | undefined)?.from_datasource ?? '');
-  return declaredPaths.some((path) => belongsToDeclaredPath(fields, path, datasource)) ? fields : [];
+  return declaredPaths.some((path) => querySources(spec).some((source) => belongsToDeclaredPath(fields, path, source))) ? fields : [];
 }
 
 export function derivePageDrills(
@@ -150,14 +150,14 @@ export function visualAtHierarchyLevel(
 
 
 
-export interface HierarchyNavigatorDataBindings {
+interface HierarchyNavigatorDataBindings {
   readonly idField: string;
   readonly labelField: string;
   readonly parentField: string;
   readonly pathFields: readonly string[];
 }
 
-export interface HierarchyNavigatorParameterBindings {
+interface HierarchyNavigatorParameterBindings {
   readonly id?: string;
   readonly label?: string;
   readonly path: readonly string[];

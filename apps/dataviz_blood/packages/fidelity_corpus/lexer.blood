@@ -1,0 +1,171 @@
+namespace dv.fidelity_corpus
+
+priv const NUMBER_LIMITS: dv.json.Limits = dv.json.Limits { max_depth: 1, max_nodes: 1, max_string: 0, max_number_len: 16777216 }
+
+pub enum Failure {
+    Invalid { message: str }
+    Bounds
+    Internal
+}
+
+pub fn invalid(message: str) -> Failure { .Invalid(message.clone()) }
+
+pub fn skip_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '\n' || bytes[pos] == '\r') {
+        pos += 1
+    }
+}
+
+pub fn take(bytes: [u8], mut pos: u64, wanted: u8) fails { std.Malformed } {
+    if pos >= bytes.len() || bytes[pos] != wanted { fail std.Malformed { at: pos } }
+    pos += 1
+}
+
+pub fn take_word(bytes: [u8], mut pos: u64, word: str) fails { std.Malformed } {
+    let end = pos + word.len()
+    if end > bytes.len() || !std.slice.eq(bytes[pos..end], word) { fail std.Malformed { at: pos } }
+    pos = end
+}
+
+pub fn raw_string(bytes: [u8], mut pos: u64) -> str fails { std.Malformed } {
+    take(bytes, mut pos, '"')?
+    let start = pos
+    while pos < bytes.len() && bytes[pos] != '"' {
+        if bytes[pos] < 0x20 { fail std.Malformed { at: pos } }
+        if bytes[pos] == '\\' {
+            pos += 1
+            if pos >= bytes.len() { fail std.Malformed { at: pos } }
+            match bytes[pos] {
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+                'u' => {
+                    if pos + 5 > bytes.len() || std.json.decode_hex4(bytes, pos + 1).is_none() { fail std.Malformed { at: pos } }
+                    pos += 4
+                }
+                _ => fail std.Malformed { at: pos },
+            }
+        }
+        pos += 1
+    }
+    let text = std.bytes.to_str(bytes[start..std.num.min(pos, bytes.len())])?
+    take(bytes, mut pos, '"')?
+    text
+}
+
+priv fn code_unit(bytes: [u8], mut pos: u64) -> u32 fails { std.Malformed } {
+    if pos + 4 > bytes.len() { fail std.Malformed { at: pos } }
+    let .Some(unit) = std.json.decode_hex4(bytes, pos) else { fail std.Malformed { at: pos } }
+    pos += 4
+    unit
+}
+
+pub fn unescape(raw: str) -> str fails { std.Malformed } {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = ""
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        while pos < raw.len() && raw.byte(pos) != '\\' { pos += 1 }
+        out.push(raw[start..pos])
+        if pos >= raw.len() { break }
+        if pos + 1 >= raw.len() { fail std.Malformed { at: pos } }
+        let escape = raw.byte(pos + 1)
+        pos += 2
+        match escape {
+            '"' => out.push("\""),
+            '\\' => out.push("\\"),
+            '/' => out.push("/"),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push("\n"),
+            'r' => out.push("\r"),
+            't' => out.push("\t"),
+            'u' => {
+                let first = code_unit(raw, mut pos)?
+                if first < 0xd800 || first >= 0xe000 {
+                    out.push_scalar(first)
+                } else {
+                    if first >= 0xdc00 { fail std.Malformed { at: pos } }
+                    take_word(raw, mut pos, "\\u")?
+                    let second = code_unit(raw, mut pos)?
+                    if second < 0xdc00 || second >= 0xe000 { fail std.Malformed { at: pos } }
+                    out.push_scalar(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00))
+                }
+            }
+            _ => fail std.Malformed { at: pos },
+        }
+    }
+    out
+}
+
+priv fn skip_digits(bytes: [u8], mut pos: u64) fails { std.Malformed } {
+    let start = pos
+    while pos < bytes.len() && std.text.is_ascii_digit(bytes[pos]) { pos += 1 }
+    if pos == start { fail std.Malformed { at: pos } }
+}
+
+pub fn raw_number(bytes: [u8], mut pos: u64) -> str fails { std.Malformed } {
+    let start = pos
+    if pos < bytes.len() && bytes[pos] == '-' { pos += 1 }
+    if pos < bytes.len() && bytes[pos] == '0' {
+        pos += 1
+        if pos < bytes.len() && std.text.is_ascii_digit(bytes[pos]) { fail std.Malformed { at: pos } }
+    } else {
+        skip_digits(bytes, mut pos)?
+    }
+    if pos < bytes.len() && bytes[pos] == '.' {
+        pos += 1
+        skip_digits(bytes, mut pos)?
+    }
+    if pos < bytes.len() && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        pos += 1
+        if pos < bytes.len() && (bytes[pos] == '+' || bytes[pos] == '-') { pos += 1 }
+        skip_digits(bytes, mut pos)?
+    }
+    std.bytes.to_str(bytes[start..pos])?
+}
+
+pub fn number_value(raw: str) -> std.json.Value fails { std.Malformed } {
+    dv.json.parse(raw, NUMBER_LIMITS) catch { dv.json.ParseError { .. } => fail std.Malformed { at: 0 } }
+}
+
+@derive(Copy, Eq)
+pub enum Preflight {
+    Accepted
+    TooLarge
+    BadNesting
+    TooComplex
+    Unbalanced
+}
+
+pub fn preflight(input: [u8], max_bytes: u64, max_depth: u64, max_nodes: u64) -> Preflight {
+    if input.len() == 0 || input.len() > max_bytes { return .TooLarge }
+    let quoted = false
+    let escaped = false
+    let depth: u64 = 0
+    let nodes: u64 = 1
+    for byte in input {
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+            continue
+        }
+        if byte == '"' {
+            quoted = true
+        } else if byte == '{' || byte == '[' {
+            depth += 1
+            nodes += 1
+        } else if byte == '}' || byte == ']' {
+            if depth == 0 { return .BadNesting }
+            depth -= 1
+        } else if byte == ',' || byte == ':' {
+            nodes += 1
+        }
+        if depth > max_depth || nodes > max_nodes { return .TooComplex }
+    }
+    if quoted || depth != 0 { .Unbalanced } else { .Accepted }
+}

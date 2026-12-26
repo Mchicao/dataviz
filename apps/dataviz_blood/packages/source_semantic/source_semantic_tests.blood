@@ -1,0 +1,238 @@
+namespace dv.source_semantic
+
+priv const ERROR: str = "{\"protocol\":\"dataviz.source_semantic.v1\",\"status\":\"error\"}"
+priv const NULL_SCALAR: str = "[\"null\",null]"
+
+priv fn child(index: u64, kind: str, name: str) -> str {
+    "{\"index\":$index,\"kind\":\"$kind\",\"name\":\"$name\",\"datatype\":\"string\",\"role\":\"dimension\",\"aggregation\":\"sum\",\"is_set\":false,\"security\":false,\"target\":\"\",\"members\":[\"null\",null],\"raw_set\":null,\"default\":[\"null\",null],\"supported\":true,\"failed\":false,\"proof\":null}"
+}
+
+priv fn request(children: Vec<str>) -> str {
+    "{\"protocol\":\"dataviz.source_semantic.v1\",\"name\":\"Book\",\"datasources\":[{\"name\":\"[ds]\",\"children\":[${std.text.join(children, ",")}]}]}"
+}
+
+priv fn reference(name: str) -> str {
+    "{\"kind\":\"field_ref\",\"name\":\"$name\",\"value\":[\"null\",null],\"data_type\":\"unknown\",\"entity\":\"\",\"op\":\"\",\"distinct\":false,\"children\":[]}"
+}
+
+priv fn answer(text: str) -> str { run(text).to_str() ?? "" }
+
+priv fn outcome(text: str) -> str {
+    try { execute(text)?.to_str()? } catch {
+        Failure { reason } => reason.clone(),
+        std.Malformed { .. } => "malformed",
+    }
+}
+
+priv fn group(function: str, children: str) -> str { "{\"function\":\"$function\",\"children\":[$children]}" }
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value fails { NotFound } {
+    let current = value.clone()
+    for step in path.split("/") {
+        let parsed: Option<u64> = try std.num.parse_u64(step)
+        current = if parsed is .Some(index) { current.at(index)? } else { current.get(step)? }
+    }
+    current
+}
+
+priv fn membership(raw_set: str) -> std.json.Value fails { std.json.Bad } {
+    let set = child(2, "parameter", "[Chosen]")
+        .replace("\"is_set\":false", "\"is_set\":true")
+        .replace("\"target\":\"\"", "\"target\":\"Region\"")
+        .replace("\"members\":[\"null\",null]", "\"members\":[\"tuple\",[[\"string\",\"North\"]]]")
+        .replace("\"raw_set\":null", "\"raw_set\":${group("", raw_set)}")
+    let flag = child(3, "calculation", "[Flag]").replace("\"proof\":null", "\"proof\":${reference("Chosen")}")
+    std.json.Value.parse(answer(request([child(1, "field", "[Region]"), set, flag])))?
+}
+
+test "sets keep the rule that picks their members" {
+    let listed = "[\"tuple\",[[\"string\",\"North\"]]]"
+    let all = group("level-members", "")
+    let one = group("member", "")
+
+    let plain = membership(one)?
+    assert at(plain, "model/entities/0/fields/1/expression/kind")?.encode() == "\"set_membership\""
+    assert at(plain, "model/entities/0/fields/1/expression/value")?.encode() == listed
+    assert at(plain, "model/parameters/0/default_value")?.encode() == listed
+
+    let everything = membership(all)?
+    assert at(everything, "model/entities/0/fields/1/expression/kind")?.encode() == "\"literal\""
+    assert at(everything, "model/entities/0/fields/1/expression/value")?.encode() == "[\"boolean\",true]"
+    assert at(everything, "model/parameters/0/default_value")?.encode() == NULL_SCALAR
+
+    let excluded = membership(group("except", "$all,${group("union", "$one,$one")}"))?
+    assert at(excluded, "model/entities/0/fields/1/expression/op")?.encode() == "\"not\""
+    assert at(excluded, "model/entities/0/fields/1/expression/children/0/value")?.encode() == listed
+    assert at(excluded, "model/parameters/0/default_value")?.encode() == listed
+
+    let nothing = group("empty-level", "")
+    let all_but_nothing = membership(group("except", "$all,$nothing"))?
+    assert at(all_but_nothing, "model/entities/0/fields/1/expression/op")?.encode() == "\"not\""
+    let empty = membership(nothing)?
+    assert at(empty, "model/entities/0/fields/1/expression/kind")?.encode() == "\"set_membership\""
+
+    for computed in [
+        group("end", group("order", all)),
+        group("filter", all),
+        group("except", "${group("filter", all)},$one"),
+        group("except", all),
+    ] {
+        let value = membership(computed)?
+        assert at(value, "model/entities/0/fields/1/expression/kind")?.encode() == "\"set_membership\""
+        assert at(value, "model/entities/0/fields/1/expression/value")?.encode() == NULL_SCALAR
+        assert at(value, "model/parameters/0/default_value")?.encode() == NULL_SCALAR
+    }
+}
+
+test "preflight and parsing keep every input limit" {
+    assert outcome("") == "byte bound"
+    assert outcome("]") == "invalid nesting"
+    assert outcome("[") == "invalid JSON"
+    assert outcome("\"a") == "invalid JSON"
+    assert outcome("nul") == "invalid JSON"
+    assert outcome("\"\\ud800\"") == "invalid JSON"
+    assert outcome("\"\\udc00\"") == "invalid JSON"
+    assert outcome("\"\\ud83d\\u0041\"") == "invalid JSON"
+    assert outcome("\"\\ud83d\\ude00 \\\\ud800\"") == "object required"
+    assert outcome("\"a\tb\"") == "invalid JSON"
+    assert outcome("{} {}") == "invalid JSON"
+    assert outcome("[01]") == "invalid JSON"
+    assert outcome("1e999") == "nonfinite"
+    assert outcome("{\"a\":1,\"a\":2}") == "invalid object"
+    assert outcome("{\"a\":1,\"\\u0061\":2}") == "invalid object"
+    assert outcome("1".repeat(1024)) == "object required"
+    assert outcome("1".repeat(1025)) == "number bound"
+    assert outcome("[${"[".repeat(119)}${"]".repeat(119)}]") == "object required"
+    assert outcome("[${"[".repeat(120)}${"]".repeat(120)}]") == "structural bound"
+    assert outcome("\"${"a".repeat(MAX_STRING)}\"") == "object required"
+    assert outcome("\"${"a".repeat(MAX_STRING + 1)}\"") == "string bound"
+    assert outcome("[${"0,".repeat(MAX_NODES)}0]") == "structural bound"
+    assert answer("[") == ERROR
+}
+
+test "the contract rejects open shapes and wrong types" {
+    let field = child(1, "field", "a")
+    assert outcome("{}") == "closed shape"
+    assert outcome(request([]).replace(".v1", ".v2")) == "protocol"
+    assert outcome(request([field.replace("\"index\":1", "\"index\":0")])) == "duplicate index"
+    assert outcome(request([field.replace("\"index\":1", "\"index\":1.0")])) == "index"
+    assert outcome(request([field.replace("\"index\":1", "\"index\":-0")])) == "index"
+    assert outcome(request([field.replace("\"index\":1", "\"index\":18446744073709551616")])) == "index"
+    assert outcome(request([field.clone(), field.clone()])) == "duplicate index"
+    assert outcome(request([child(1, "column", "a")])) == "source kind"
+    assert outcome(request([field.replace("\"failed\":false", "\"failed\":0")])) == "boolean required"
+    assert outcome(request([field.replace("\"proof\":null", "\"extra\":null")])) == "closed shape"
+}
+
+priv fn default_outcome(scalar_text: str) -> str {
+    let result = outcome(request([child(1, "field", "a").replace("\"default\":[\"null\",null]", "\"default\":$scalar_text")]))
+    if result.starts_with("{") { "ok" } else { result }
+}
+
+test "tagged scalars keep their encodings" {
+    for accepted in [
+        "[\"integer\",\"-12\"]", "[\"integer\",\"0\"]", "[\"decimal\",\"+1.5\"]", "[\"decimal\",\".5\"]",
+        "[\"decimal\",\"5.\"]", "[\"decimal\",\"1e-3\"]", "[\"sequence\",[]]", "[\"boolean\",true]",
+        "[\"mapping\",[[[\"string\",\"a\"],[\"null\",null]],[[\"string\",\"b\"],[\"null\",null]]]]",
+    ] {
+        assert default_outcome(accepted) == "ok"
+    }
+    for raw in ["-0", "01", "", "-", "1.0", "1".repeat(1025)] {
+        assert default_outcome("[\"integer\",\"$raw\"]") == "integer encoding"
+    }
+    for raw in ["inf", "nan", " 1", "1_0", "1e999", ".", "", "--1", "0".repeat(65)] {
+        assert default_outcome("[\"decimal\",\"$raw\"]") == "float encoding"
+    }
+    assert default_outcome("[\"null\",0]") == "invalid scalar"
+    assert default_outcome("[\"date\",\"2024-01-01\"]") == "invalid scalar"
+    assert default_outcome("[\"null\"]") == "scalar pair"
+    assert default_outcome("[1,null]") == "scalar tag"
+    assert default_outcome("[\"mapping\",[[[\"string\",\"a\"],[\"null\",null]],[[\"string\",\"\\u0061\"],[\"null\",null]]]]")
+        == "duplicate scalar key"
+    assert default_outcome("[\"tuple\",[${"[\"null\",null],".repeat(4096)}[\"null\",null]]]") == "scalar collection bound"
+    assert default_outcome("${"[\"tuple\",[".repeat(48)}[\"null\",null]${"]]".repeat(48)}") == "ok"
+    assert default_outcome("${"[\"tuple\",[".repeat(49)}[\"null\",null]${"]]".repeat(49)}") == "scalar depth"
+}
+
+priv fn proof(kind: str, name: str, op: str, value: str, children: str) -> str {
+    "{\"kind\":\"$kind\",\"name\":\"$name\",\"value\":$value,\"data_type\":\"unknown\",\"entity\":\"\",\"op\":\"$op\",\"distinct\":false,\"children\":[$children]}"
+}
+
+priv fn proof_outcome(text: str) -> str {
+    let result = outcome(request([child(1, "calculation", "c").replace("\"proof\":null", "\"proof\":$text")]))
+    if result.starts_with("{") { "ok" } else { result }
+}
+
+test "expressions follow the contract of their kind" {
+    let leaf = reference("a")
+    assert proof_outcome(leaf) == "ok"
+    assert proof_outcome(proof("unary", "", "not", NULL_SCALAR, leaf)) == "ok"
+    assert proof_outcome(proof("unary", "", "abs", NULL_SCALAR, leaf)) == "expression contract"
+    assert proof_outcome(proof("binary", "", "add", NULL_SCALAR, leaf)) == "expression contract"
+    assert proof_outcome(proof("func", "eval", "", NULL_SCALAR, "")) == "expression contract"
+    assert proof_outcome(proof("agg", "sum", "", NULL_SCALAR, "")) == "expression contract"
+    assert proof_outcome(proof("opaque", "", "", NULL_SCALAR, "")) == "expression contract"
+    assert proof_outcome(proof("macro", "", "", NULL_SCALAR, "")) == "expression kind"
+    assert proof_outcome(proof("field_ref", "a", "", "[\"boolean\",true]", "")) == "unexpected expression value"
+    assert proof_outcome(proof("window", "size", "", "[\"mapping\",[]]", "")) == "ok"
+    assert proof_outcome(proof("window", "size", "", "[\"tuple\",[]]", "")) == "expression contract"
+    assert proof_outcome(proof("lookup_map", "m", "", "[\"mapping\",[[[\"null\",null],[\"null\",null]]]]", ""))
+        == "expression contract"
+    assert proof_outcome(leaf.replace("\"data_type\":\"unknown\"", "\"data_type\":\"blob\"")) == "expression data type"
+    let head = "{\"kind\":\"unary\",\"name\":\"\",\"value\":[\"null\",null],\"data_type\":\"unknown\",\"entity\":\"\",\"op\":\"neg\",\"distinct\":false,\"children\":["
+    assert proof_outcome("${head.repeat(48)}$leaf${"]}".repeat(48)}") == "ok"
+    assert proof_outcome("${head.repeat(49)}$leaf${"]}".repeat(49)}") == "expression depth"
+}
+
+test "failed and missing calculations" {
+    let failed = child(7, "calculation", "c").replace("\"failed\":false", "\"failed\":true")
+    assert outcome(request([failed])) == "{\"protocol\":\"dataviz.source_semantic.v1\",\"status\":\"calculation_error\",\"index\":7}"
+    assert outcome(request([child(1, "calculation", "c")])) == "string required"
+}
+
+test "an entity keeps at most 4096 fields" {
+    let fitting: Vec<str> = [child(i + 1, "field", "f$i") for i in 0..4096u64]
+    assert outcome(request(fitting)).starts_with("{")
+    fitting.push(child(4097, "field", "last"))
+    assert outcome(request(fitting)) == "collection bound"
+}
+
+test "expressions keep the key order of their source" {
+    let calculation = child(1, "calculation", "c").replace("\"proof\":null",
+        "\"proof\":{\"children\":[],\"op\":\"\",\"entity\":\"\",\"name\":\"a\",\"kind\":\"field_ref\",\"distinct\":true,\"value\":[\"null\",null],\"data_type\":\"date\"}")
+    assert outcome(request([calculation])).contains(
+        "\"expression\":{\"op\":\"\",\"entity\":\"\",\"name\":\"a\",\"kind\":\"field_ref\",\"distinct\":true,\"value\":[\"null\",null],\"data_type\":\"date\",\"children\":[]}")
+}
+
+test "metric names, aggregations and types" {
+    assert aggregation(" Average ") == "avg"
+    assert aggregation("\u{a0}COUNTD") == "count_distinct"
+    assert aggregation("\u{1f}count") == "sum"
+    assert datatype("Double") == "decimal"
+    assert datatype("time") == "unknown"
+    let used = std.BTreeMap.new<str, str>()
+    for name in ["x", "e.x", "e.x_2"] { used.insert(name.clone(), "") }
+    assert allocate_metric_name("e", "y", used) == "y"
+    assert allocate_metric_name("e", "x", used) == "e.x_3"
+    assert allocate_metric_name("", "x", used) == "x_2"
+}
+
+test "work budgets are enforced" {
+    let budget = Budget { bytes: 0, nodes: 0, deadline: std.u64.MAX }
+    charge(mut budget, MAX_BYTES, 0)?
+    assert (try charge(mut budget, 1, 0)) is .Err(error) && error.reason == "output byte budget"
+    let nodes = Budget { bytes: 0, nodes: 0, deadline: std.u64.MAX }
+    charge(mut nodes, 0, 3145728)?
+    assert (try charge(mut nodes, 0, 1)) is .Err(error) && error.reason == "output memory estimate"
+    let work = Budget { bytes: 0, nodes: 0, deadline: std.u64.MAX }
+    assert (try charge(mut work, 0, MAX_NODES + 1)) is .Err(error) && error.reason == "output node budget"
+}
+
+test "an expired deadline stops the next charge" {
+    let budget = Budget { bytes: 0, nodes: 0, deadline: std.perf.now_ns() + 60000000000 }
+    let before = try charge(mut budget, 1, 1)
+    assert before is .Ok(_)
+    budget.deadline = 0
+    let after = try copy_of(mut budget, .Null)
+    assert after is .Err(error) && error.reason == "deadline budget"
+}

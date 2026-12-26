@@ -1,0 +1,126 @@
+namespace dv.dataviz_mcp
+
+priv fn admit(config: HttpServerConfig, request: HttpRequest) -> str needs { Backend } fails { HttpReply } {
+    let token = check_request(config, request)?
+    verify_token(token)?
+    token
+}
+
+priv fn values_for(bind: str, hosts: Vec<str>, origins: Vec<str>) -> HttpServerValues {
+    HttpServerValues {
+        service_url: "http://127.0.0.1:1",
+        bind_addr: bind.clone(),
+        allow_non_loopback: false,
+        path: "/mcp",
+        allowed_hosts: hosts.clone(),
+        allowed_origins: origins.clone(),
+        timeout_ms: 5000,
+        max_upstream_bytes: 256000,
+        max_request_body_bytes: 2048,
+        max_concurrent_requests: 1,
+    }
+}
+
+priv fn web_config(origins: Vec<str>) -> HttpServerConfig fails { ConfigError } {
+    http_server_config(values_for("127.0.0.1:0", ["127.0.0.1"], origins))?
+}
+
+priv fn web_request(extra: Vec<(str, str)>) -> HttpRequest {
+    let headers: Vec<HttpHeader> = []
+    for (name, value) in extra { headers.push(HttpHeader { name: name.clone(), value: std.bytes.of_str(value) }) }
+    HttpRequest { method: "POST", path: "/mcp", authority: "", headers }
+}
+
+priv fn admitted(origins: Vec<str>, headers: Vec<(str, str)>) -> (u16, str) needs { Backend } fails { ConfigError } {
+    let config = web_config(origins)?
+    match (try admit(config, web_request(headers))) {
+        .Ok(token) => (200, token.clone()),
+        .Err(reply) => (reply.status, reply.body.clone()),
+    }
+}
+
+priv fn guards_before_the_backend() needs { Backend, Journal } fails { ConfigError } {
+    let host = ("host", "127.0.0.1:80")
+    let bearer = ("authorization", "Bearer tok-alpha-111")
+    assert admitted([], [host.clone()])? == (401, r#"{"error":"OIDC_TOKEN_INVALID"}"#)
+    for bad in ["Basic dXNlcjpwYXNz", "Bearer ", "Bearer a b", "Bearer tok\tbar", "Bearer tok\u{7f}bar"] {
+        assert admitted([], [host.clone(), ("authorization", bad.clone())])?.0 == 401
+    }
+    assert admitted([], [host.clone(), bearer.clone(), ("authorization", "Bearer tok-beta-222")])?.0 == 401
+    assert admitted([], [host.clone(), ("host", "evil.example"), bearer.clone()])?.0 == 400
+    assert admitted([], [("host", "evil.internal"), bearer.clone()])?.0 == 403
+    assert admitted([], [host.clone(), bearer.clone(), ("origin", "http://127.0.0.1:3000")])?.0 == 403
+    assert admitted(["http://127.0.0.1:3000"], [host.clone(), bearer.clone(), ("origin", "https://evil.example")])?.0 == 403
+    assert admitted([], [host.clone(), bearer.clone(), ("content-length", "2049")])?.0 == 413
+    assert Journal.all().is_empty()
+    assert admitted(["http://127.0.0.1:3000"], [host.clone(), bearer.clone(), ("origin", "http://127.0.0.1:3000")])? == (200, "tok-alpha-111")
+    let seen = Journal.all()
+    assert seen.len() == 1 && seen[0].line == "GET /api/connectors" && seen[0].token == "tok-alpha-111"
+}
+
+test "requests are refused before their token reaches the backend" {
+    provide { Journal.Memory } {
+        provide { Scripted([on("*", "{}")]) } { guards_before_the_backend()? }
+    }
+}
+
+priv fn probe_reply(route: Route) -> (u16, str) fails { ConfigError } {
+    provide { Journal.Memory } {
+        provide { Scripted([route.clone()]) } {
+            admitted([], [("host", "127.0.0.1"), ("authorization", "Bearer tok-a")])?
+        }
+    }
+}
+
+test "the token probe maps backend answers to transport replies" {
+    let answers: Vec<(u16, u16)> = [(401, 401), (403, 403), (429, 429), (500, 503), (404, 503)]
+    for (status, code) in answers {
+        let seen = probe_reply(Route { line: "*", status, body: "{}", fault: .None })?
+        assert seen.0 == code
+    }
+    for fault in [BackendFault.Timeout, BackendFault.Unreachable, BackendFault.Transport, BackendFault.Redirect, BackendFault.TooLarge] {
+        let seen = probe_reply(Route { line: "*", status: 0, body: "", fault: .Some(fault.clone()) })?
+        assert seen == (503, r#"{"error":"AUTH_SERVICE_UNAVAILABLE"}"#)
+    }
+}
+
+test "retry hints are bounded whole seconds" {
+    assert sanitize_retry_after("7") == .Some("7") && sanitize_retry_after(" 3600 ") == .Some("3600")
+    for raw in ["", "-1", "3601", "1.5", "soon", "7\r\nx: y", "Wed, 21 Oct 2026 07:28:00 GMT"] { assert sanitize_retry_after(raw).is_none() }
+}
+
+test "the HTTP configuration fails closed" {
+    assert (try http_server_config(values_for("127.0.0.1:0", ["127.0.0.1"], []))).is_ok()
+    assert (try http_server_config(values_for("127.0.0.1:0", [], []))).is_err()
+    assert (try http_server_config(values_for("0.0.0.0:8787", ["127.0.0.1"], []))).is_err()
+    assert (try http_server_config(values_for("127.0.0.1:0", ["127.0.0.1"], ["https://example.test/path"]))).is_err()
+    for raw in ["ftp://127.0.0.1", "http://user:pass@127.0.0.1", "http://example.test", "not a url", ""] {
+        assert (try parse_service_url(raw)).is_err()
+    }
+    assert (try parse_service_url("https://example.test")).is_ok() && (try parse_service_url("http://127.0.0.1:8080")).is_ok()
+}
+
+test "backend paths and queries are encoded" {
+    let line = build_url("http://h/", ["api", "a b/../c", "..", "ñ"], [("name", "Q1 & Q2.twb")])
+    assert line == "http://h/api/a%20b%2F..%2Fc/%C3%B1?name=Q1+%26+Q2.twb"
+}
+
+priv fn shown_reply(headers: Vec<(str, str)>, body: str) -> HttpReply needs { Backend, std.tasks.Tasks } fails { ConfigError } {
+    let full: Vec<(str, str)> = [("host", "127.0.0.1"), ("accept", "application/json, text/event-stream"), ("content-type", "application/json")]
+    for (name, value) in headers { full.push((name.clone(), value.clone())) }
+    let host = McpHost.Service { toolbox: toolbox(.Full, 5000), identity: .PerRequest }
+    answer_http(host, web_config([])?, web_request(full), std.bytes.of_str(body), "tok-a")
+}
+
+priv fn web_answers() needs { Backend, std.tasks.Tasks } fails { ConfigError } {
+    let listed = shown_reply([("mcp-protocol-version", "2025-06-18")], r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?
+    assert listed.status == 200 && at(doc(listed.body), "result.tools").len() == 38
+    let project = shown_reply([("mcp-protocol-version", "2025-06-18")], tool_line(3, "inspect_project", r#"{"project_id":"../x"}"#))?
+    assert failed_with(at(doc(project.body), "result"), "MCP_INVALID_ARGUMENT")
+    assert shown_reply([("mcp-protocol-version", "1999-01-01")], r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?.status == 400
+    assert shown_reply([], "{")?.status == 415
+}
+
+test "the HTTP endpoint answers with the caller identity of each request" {
+    provide { Backend.Unused, std.tasks.PoolTasks } { web_answers()? }
+}

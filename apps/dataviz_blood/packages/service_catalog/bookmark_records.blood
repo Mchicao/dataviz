@@ -1,0 +1,158 @@
+namespace dv.service_catalog
+
+pub service BookmarkRepository {
+    fn list(tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRecord> fails { dv.service_core.ServiceError }
+    fn get(tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError }
+    fn create(tenant_id: str, params: BookmarkCreate) -> BookmarkRecord fails { dv.service_core.ServiceError }
+    fn update(tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError }
+    fn delete(tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool fails { dv.service_core.ServiceError }
+}
+
+pub service BookmarkFixture {
+    fn register_version(tenant_id: str, project_id: str, version_id: str)
+    fn grant_version_read(tenant_id: str, principal_id: str, version_id: str)
+    fn revoke_version_read(tenant_id: str, principal_id: str, version_id: str)
+    fn suspend_tenant(tenant_id: str)
+}
+
+priv struct BookmarkMemory {
+    records: std.BTreeMap<(str, str), BookmarkRecord>
+    versions: std.BTreeMap<(str, str), str>
+    readable: std.BTreeSet<(str, str, str)>
+    suspended: std.BTreeSet<str>
+}
+
+priv fn memory_project(held: BookmarkMemory, tenant_id: str, principal_id: str, version_id: str) -> Option<str> {
+    if held.suspended.contains(tenant_id) || !held.readable.contains(source_key(tenant_id, principal_id, version_id)) { return .None }
+    held.versions.get_cloned((tenant_id.clone(), version_id.clone()))
+}
+
+priv fn memory_access(held: BookmarkMemory, tenant_id: str, principal_id: str, version_id: str) -> str fails { dv.service_core.ServiceError } {
+    memory_project(held, tenant_id, principal_id, version_id) ?? fail dv.service_core.ServiceError.access_denied()
+}
+
+priv fn memory_recipients(held: BookmarkMemory, tenant_id: str, version_id: str, recipients: [str]) fails { dv.service_core.ServiceError } {
+    for recipient in recipients {
+        if memory_project(held, tenant_id, recipient, version_id).is_none() { fail bookmark_validation_error("Invalid shared_with recipient.") }
+    }
+}
+
+priv fn shared_with_reader(record: BookmarkRecord, principal_id: str) -> bool {
+    record.visibility == .Version || (record.visibility == .Shared && record.shared_with.contains(principal_id))
+}
+
+priv fn newest_first(a: dv.service_core.Moment, a_id: str, b: dv.service_core.Moment, b_id: str) -> std.Ordering {
+    if a.at.ns == b.at.ns { b_id.cmp(a_id) } else { b.at.ns.cmp(a.at.ns) }
+}
+
+priv fn memory_list(held: BookmarkMemory, tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRecord> fails { dv.service_core.ServiceError } {
+    let project_id = memory_access(held, tenant_id, principal_id, version_id)?
+    let out: Vec<BookmarkRecord> = []
+    for entry in held.records.entries_cloned() {
+        let record = entry.1
+        let visible = record.owner_principal_id == principal_id || (include_shared && shared_with_reader(record, principal_id))
+        if record.tenant_id == tenant_id && record.project_id == project_id && record.version_id == version_id && visible { out.push(record.clone()) }
+    }
+    out.sort_by(|a: BookmarkRecord, b: BookmarkRecord| newest_first(a.updated_at, a.id, b.updated_at, b.id))
+    out.truncate(limit.to_u64())
+    out
+}
+
+priv fn memory_get(held: BookmarkMemory, tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+    let project_id = memory_access(held, tenant_id, principal_id, version_id)?
+    let .Some(record) = held.records.get_cloned((tenant_id.clone(), bookmark_id.clone())) else { return .None }
+    if record.project_id != project_id || record.version_id != version_id { return .None }
+    if record.owner_principal_id == principal_id || shared_with_reader(record, principal_id) { .Some(record) } else { .None }
+}
+
+priv fn memory_create(mut held: BookmarkMemory, tenant_id: str, params: BookmarkCreate) -> BookmarkRecord fails { dv.service_core.ServiceError } {
+    if params.max_per_owner < 1 { fail bookmark_limit_error() }
+    let recipients = validate_recipients(params.visibility, params.shared_with, params.owner_principal_id)?
+    let project_id = memory_access(held, tenant_id, params.owner_principal_id, params.version_id)?
+    if params.project_id is .Some(wanted) && wanted != project_id { fail dv.service_core.ServiceError.access_denied() }
+    if params.visibility == .Shared { memory_recipients(held, tenant_id, params.version_id, recipients)? }
+    let key = (tenant_id.clone(), params.bookmark_id.clone())
+    if held.records.contains(key) { fail bookmark_validation_error("Duplicate bookmark identifier.") }
+    let owned: i64 = 0
+    for entry in held.records.entries_cloned() {
+        let record = entry.1
+        if record.tenant_id == tenant_id && record.project_id == project_id && record.version_id == params.version_id
+            && record.owner_principal_id == params.owner_principal_id {
+            owned += 1
+        }
+    }
+    if owned >= params.max_per_owner { fail bookmark_limit_error() }
+    let record = BookmarkRecord {
+        id: params.bookmark_id.clone(), tenant_id: tenant_id.clone(), project_id, version_id: params.version_id.clone(),
+        owner_principal_id: params.owner_principal_id.clone(), name: params.name.clone(), description: params.description.clone(),
+        visibility: params.visibility, shared_with: recipients, state: params.state.clone(), created_at: params.now, updated_at: params.now,
+    }
+    held.records.insert(key, record.clone())
+    record
+}
+
+priv fn memory_owned(held: BookmarkMemory, tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+    let project_id = memory_access(held, tenant_id, owner_principal_id, version_id)?
+    let .Some(record) = held.records.get_cloned((tenant_id.clone(), bookmark_id.clone())) else { return .None }
+    let same = record.project_id == project_id && record.version_id == version_id && record.owner_principal_id == owner_principal_id
+    if same { .Some(record) } else { .None }
+}
+
+priv fn memory_update(mut held: BookmarkMemory, tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+    let found = memory_owned(held, tenant_id, params.version_id, params.bookmark_id, params.owner_principal_id)?
+    let .Some(existing) = found else { return .None }
+    let sharing = next_sharing(existing, params)?
+    if sharing.changed && sharing.visibility == .Shared { memory_recipients(held, tenant_id, params.version_id, sharing.recipients)? }
+    let updated = updated_record(existing, params, sharing)
+    held.records.insert((tenant_id.clone(), params.bookmark_id.clone()), updated.clone())
+    .Some(updated)
+}
+
+priv fn memory_delete(mut held: BookmarkMemory, tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool fails { dv.service_core.ServiceError } {
+    if memory_owned(held, tenant_id, version_id, bookmark_id, owner_principal_id)?.is_none() { return false }
+    held.records.remove((tenant_id.clone(), bookmark_id.clone())).is_some()
+}
+
+pub layer MemoryBookmarks: BookmarkRepository, BookmarkFixture {
+    let state: std.sync.Mutex<BookmarkMemory> = std.sync.Mutex.new(BookmarkMemory {
+        records: std.BTreeMap.new<(str, str), BookmarkRecord>(), versions: std.BTreeMap.new<(str, str), str>(),
+        readable: std.BTreeSet.new<(str, str, str)>(), suspended: std.BTreeSet.new<str>(),
+    })
+
+    fn list(tenant_id: str, version_id: str, principal_id: str, include_shared: bool, limit: i64) -> Vec<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        let clean_limit = validate_bookmark_limit(limit)?
+        settle(state.with(|mut held: BookmarkMemory| -> Result<Vec<BookmarkRecord>, dv.service_core.ServiceError> {
+            try memory_list(held, tenant_id, version_id, principal_id, include_shared, clean_limit)
+        }))?
+    }
+    fn get(tenant_id: str, version_id: str, bookmark_id: str, principal_id: str) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: BookmarkMemory| -> Result<Option<BookmarkRecord>, dv.service_core.ServiceError> {
+            try memory_get(held, tenant_id, version_id, bookmark_id, principal_id)
+        }))?
+    }
+    fn create(tenant_id: str, params: BookmarkCreate) -> BookmarkRecord fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: BookmarkMemory| -> Result<BookmarkRecord, dv.service_core.ServiceError> { try memory_create(mut held, tenant_id, params) }))?
+    }
+    fn update(tenant_id: str, params: BookmarkUpdate) -> Option<BookmarkRecord> fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: BookmarkMemory| -> Result<Option<BookmarkRecord>, dv.service_core.ServiceError> {
+            try memory_update(mut held, tenant_id, params)
+        }))?
+    }
+    fn delete(tenant_id: str, version_id: str, bookmark_id: str, owner_principal_id: str) -> bool fails { dv.service_core.ServiceError } {
+        settle(state.with(|mut held: BookmarkMemory| -> Result<bool, dv.service_core.ServiceError> {
+            try memory_delete(mut held, tenant_id, version_id, bookmark_id, owner_principal_id)
+        }))?
+    }
+    fn register_version(tenant_id: str, project_id: str, version_id: str) {
+        state.with(|mut held: BookmarkMemory| { held.versions.insert((tenant_id.clone(), version_id.clone()), project_id.clone()) })
+    }
+    fn grant_version_read(tenant_id: str, principal_id: str, version_id: str) {
+        state.with(|mut held: BookmarkMemory| { let _ = held.readable.insert(source_key(tenant_id, principal_id, version_id)) })
+    }
+    fn revoke_version_read(tenant_id: str, principal_id: str, version_id: str) {
+        state.with(|mut held: BookmarkMemory| { let _ = held.readable.remove(source_key(tenant_id, principal_id, version_id)) })
+    }
+    fn suspend_tenant(tenant_id: str) {
+        state.with(|mut held: BookmarkMemory| { let _ = held.suspended.insert(tenant_id.clone()) })
+    }
+}

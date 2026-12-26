@@ -1,12 +1,10 @@
 
 import { WorkspaceApiError } from './errors';
 
-export { WorkspaceApiError } from './errors';
-
 export type WorkspaceRole = 'viewer' | 'editor' | 'owner';
 export type InvitableRole = 'viewer' | 'editor';
 
-export interface Capabilities {
+interface Capabilities {
   view: boolean;
   edit: boolean;
   request_publish: boolean;
@@ -20,8 +18,8 @@ export interface Workspace {
   capabilities: Capabilities;
   can_create_project: boolean;
 }
-export interface PublishedState { version_number: number; version_id: string; published_at: string | null }
-export interface DraftState { version_number: number; version_id: string; updated_at: string; has_unpublished_changes: boolean }
+interface PublishedState { version_number: number; version_id: string; published_at: string | null }
+interface DraftState { version_number: number; version_id: string; updated_at: string; has_unpublished_changes: boolean }
 export interface CatalogProject {
   id: string;
   name: string;
@@ -40,6 +38,7 @@ export interface Member {
   granted_at: string | null;
   is_self: boolean;
 }
+export interface DataRole { role: string; members: string[] }
 export interface MemberPage { items: Member[]; next_cursor: string | null }
 export interface MemberChange { principal_id: string; previous_role: WorkspaceRole | null; role: WorkspaceRole | null; retains_workspace_access: boolean }
 export interface Invitation {
@@ -59,10 +58,10 @@ export interface IssuedInvitation {
   accept_url: string | null;
   delivery: { status: string };
 }
-export interface AcceptedInvitation { workspace_id: string; scope: 'organization' | 'project'; project_id: string | null; role: WorkspaceRole }
+export interface AcceptedInvitation { workspace_id: string; scope: 'organization' | 'project'; project_id: string | null; role: WorkspaceRole; workspace_name: string | null; project_name: string | null }
 export interface MemberTarget { workspaceId: string; projectId?: string }
 
-export interface WorkspaceApiConfig {
+interface WorkspaceApiConfig {
   apiBaseUrl: string;
   getAccessToken: () => string | Promise<string>;
   fetchImpl?: typeof fetch;
@@ -118,6 +117,10 @@ function project(value: unknown): CatalogProject {
 function member(value: unknown): Member {
   const r = row(value);
   return { granted_at: optStr(r.granted_at), is_self: bool(r.is_self), permissions: list(r.permissions).map(str), principal_id: str(r.principal_id), role: role(r.role) };
+}
+function dataRole(value: unknown): DataRole {
+  const r = row(value);
+  return { members: list(r.members).map(str), role: str(r.role) };
 }
 function invitation(value: unknown): Invitation {
   const r = row(value);
@@ -202,6 +205,16 @@ export class WorkspaceApi {
     }));
   }
 
+  private static dataRoles(projectId: string): string { return `/api/projects/${encodeURIComponent(projectId)}/data-roles`; }
+
+  async listDataRoles(projectId: string, signal?: AbortSignal): Promise<DataRole[]> {
+    return list(row(await this.request(WorkspaceApi.dataRoles(projectId), signal)).items).map(dataRole);
+  }
+
+  async changeDataRole(projectId: string, input: { role: string; add?: string[]; remove?: string[] }, signal?: AbortSignal): Promise<DataRole[]> {
+    return list(row(await this.request(WorkspaceApi.dataRoles(projectId), signal, { body: input, method: 'POST' })).items).map(dataRole);
+  }
+
   async listInvitations(target: MemberTarget, signal?: AbortSignal): Promise<Invitation[]> {
     return list(row(await this.request(`${WorkspaceApi.base(target)}/invitations?limit=100`, signal)).items).map(invitation);
   }
@@ -221,6 +234,6 @@ export class WorkspaceApi {
     const r = row(await this.request('/api/workspace-invitations/accept', signal, { body: { token }, method: 'POST' }));
     const accepted = role(r.role);
     if (accepted === null) { invalid(); }
-    return { project_id: optStr(r.project_id), role: accepted, scope: scope(r.scope), workspace_id: str(r.workspace_id) };
+    return { project_id: optStr(r.project_id), project_name: optStr(r.project_name), workspace_name: optStr(r.workspace_name), role: accepted, scope: scope(r.scope), workspace_id: str(r.workspace_id) };
   }
 }

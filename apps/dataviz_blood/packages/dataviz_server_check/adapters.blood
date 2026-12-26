@@ -1,0 +1,67 @@
+namespace dv.dataviz_server_check
+
+priv bundle Links = { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+priv fn assignment(seed: Seed, who: str, issuer: Option<str>) -> dv.service_http.Assignment {
+    dv.service_http.Assignment { principal_id: who.clone(), tenant_id: seed.tenant.clone(), scope: .Project, resource_id: seed.project.clone(), issuer: issuer.clone() }
+}
+
+priv fn person(tenant: str, id: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: tenant.clone(), issuer: "https://issuer.example", audiences: [], scopes: [.Read, .Write], roles: [],
+        email: .None, expires_at: std.time.Timestamp { ns: std.time.wall_ns() + 3600000000000 },
+    }
+}
+
+priv fn grants_reach_the_store(pool: sql.pg.Pool) needs { Links } fails { Failed } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    provide { dv.dataviz_server.AuthorizationRepository.Postgres(pool) } {
+        let authorizer = dv.service_http.Authorizer.new(false)
+        let alice = person(seed.tenant, "alice")
+        let plain = assignment(seed, "alice", .None)
+        let place = dv.service_http.ResourceRef.project(alice, seed.project)
+        stored(try authorizer.grant(plain, .Editor))?
+        stored(try authorizer.authorize(alice, .Author, place))?
+        require((try authorizer.authorize(alice, .Manage, place)).is_err(), "an editor does not manage")?
+        require((try authorizer.authorize(person(seed.tenant, "bob"), .Read, place)).is_err(), "bob has no grant")?
+        require((try authorizer.authorize(person(other.tenant, "alice"), .Read, place)).is_err(), "another tenant has no grant")?
+        stored(try dv.service_http.AuthorizationRepository.upsert_permission_assignment(plain, dv.service_core.Permission.ManageConnections.text()))?
+        let resolver = dv.dataviz_server.DurablePrincipalResolver.new()
+        let found = stored(try resolver.resolve(seed.tenant, "alice"))?
+        require(found.scopes == [.Read, .Write], "the stored identity keeps its scopes")?
+        require((try resolver.resolve(other.tenant, "alice")).is_err(), "the identity stays in its tenant")?
+        stored(try dv.service_http.AuthorizationRepository.delete_permission_assignment(plain, dv.service_core.Permission.ManageConnections.text()))?
+        stored(try authorizer.revoke(plain))?
+        let revoked = try resolver.resolve(seed.tenant, "alice")
+        require(revoked is .Err(problem) && problem.code == "REFRESH_IDENTITY_REVOKED", "a revoked identity is refused")?
+        stored(try authorizer.grant(plain, .Viewer))?
+        stored(try authorizer.grant(assignment(seed, "carol", .Some("https://issuer.example")), .Viewer))?
+        require(dv.service_http.AuthorizationRepository.has_issuer_scoped_grants(), "issuer scoped grants are remembered")?
+        stored(try authorizer.authorize(person(seed.tenant, "carol"), .Read, place))?
+        require((try authorizer.authorize(alice, .Read, place)).is_err(), "a plain grant no longer names an issuer")?
+    }
+}
+
+priv fn refused_login(url: str) -> dv.service_core.ServiceError needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Failed } {
+    match (try dv.dataviz_server.open_runtime_pool(url)) {
+        .Ok(opened) => {
+            sql.pg.Pool.close(move opened)
+            fail Failed { what: "a login that must be refused was accepted" }
+        }
+        .Err(problem) => problem,
+    }
+}
+
+priv fn logins_and_schema_are_checked(admin_url: str, login: Login, pool: sql.pg.Pool, migrations: Vec<dv.store.Migration>) needs { Links } fails { Failed } {
+    let privileged = refused_login(admin_url)?
+    require(privileged.status == 500 && privileged.detail.contains("is not a restricted runtime login"), "the refusal names the login")?
+    let _ = refused_login(login.url.replace(login.role, "${login.role}x"))?
+    provide { sql.pg.Pooled(pool) } {
+        require(stored(try dv.dataviz_server.schema_is_current(migrations))?, "the schema is current")?
+        let fewer: Vec<dv.store.Migration> = []
+        for i in 0..migrations.len() - 1 { fewer.push(migrations[i].clone()) }
+        require(!stored(try dv.dataviz_server.schema_is_current(fewer))?, "an unknown migration is noticed")?
+        require((try sql.exec("CREATE TABLE intruder (id int)", [])).is_err(), "the runtime login cannot create tables")?
+    }
+}

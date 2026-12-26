@@ -1,0 +1,532 @@
+namespace dv.service_migration
+
+priv const MAX_RELATION_DEPTH: u64 = 32
+priv const HYPER_HEADER: [u8; 5] = [0x48, 0x79, 0x70, 0x65, 0x72]
+priv const OLD_EXTRACT_HEADER: [u8; 5] = [0x20, 0x02, 0x01, 0x62, 0xa0]
+priv const TEXT_FILE_SUFFIXES: [str; 4] = [".csv", ".tab", ".tsv", ".txt"]
+priv const EXCEL_FILE_SUFFIXES: [str; 2] = [".xls", ".xlsx"]
+
+priv fn safe_member(raw: str) -> Option<str> {
+    let path = std.text.trim(raw).replace("\\", "/")
+    if path.is_empty() || path.starts_with("/") || path.contains(":") { return .None }
+    for part in path.split("/") { if part == ".." { return .None } }
+    .Some(path)
+}
+
+priv fn has_suffix(path: str, suffixes: [str]) -> bool {
+    let lower = ascii_lower(path)
+    for suffix in suffixes { if lower.ends_with(suffix) { return true } }
+    false
+}
+
+priv fn is_member_file(root: str, raw: str) -> bool needs { std.sys.Fs } {
+    if safe_member(raw) is .Some(path) { is_file(join_path(root, path)) } else { false }
+}
+
+priv fn has_header(root: str, raw: str, wanted: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(path) = safe_member(raw) else { return false }
+    let fd = std.sys.Fs.open(join_path(root, path), .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let found = std.bytes.Bytes.new()
+    let size = std.sys.Fs.read_at(fd, 0, wanted.len, mut found) catch { std.sys.IoError { .. } => return false }
+    if size != wanted.len { return false }
+    let shown = found.view_of()
+    for i in 0..wanted.len { if shown[i] != wanted[i] { return false } }
+    true
+}
+
+priv fn is_readable(root: str, raw: str) -> bool needs { std.sys.Fs } {
+    if has_suffix(raw, [".hyper"]) { has_header(root, raw, HYPER_HEADER) } else { is_member_file(root, raw) }
+}
+
+priv fn relations(doc: dv.tableau_parser.xml.Document, node: u64) -> Vec<u64> {
+    [child for child in doc.child_elements(node) if is_xml_name(doc, child, "relation") || doc.name(child).ends_with("...relation")]
+}
+
+priv fn object_graph(doc: dv.tableau_parser.xml.Document, datasource: u64) -> Option<u64> {
+    for child in doc.child_elements(datasource) {
+        if is_xml_name(doc, child, "object-graph") || doc.name(child).ends_with(".true...object-graph") { return .Some(child) }
+    }
+    .None
+}
+
+priv fn main_relation(doc: dv.tableau_parser.xml.Document, connection: u64) -> Option<u64> {
+    let found = relations(doc, connection)
+    for node in found { if doc.name(node).ends_with(".true...relation") { return .Some(node) } }
+    if found.is_empty() { .None } else { .Some(found[0]) }
+}
+
+priv struct NamedConnection {
+    name: str
+    node: u64
+}
+
+priv struct SourceColumn {
+    name: str
+    datatype: str
+}
+
+priv struct SourceFiles {
+    connections: Vec<NamedConnection>
+    root: str
+    names: std.BTreeSet<str>
+    tables: Vec<std.json.Value>
+    members: Vec<str>
+}
+
+priv struct TableEdge {
+    tables: Vec<str>
+    fields: Vec<str>
+    keys: Vec<str>
+}
+
+priv struct RelatedFiles {
+    base: std.json.Value
+    lookups: Vec<std.json.Value>
+}
+
+priv struct PivotSource {
+    pivot: std.json.Value
+    fields: Vec<SourceColumn>
+}
+
+priv struct DescribedFiles {
+    federation: std.json.Value
+    members: Vec<str>
+}
+
+priv fn source_files(doc: dv.tableau_parser.xml.Document, connection: u64, root: str) -> SourceFiles {
+    let named: Vec<NamedConnection> = []
+    for entry in xml_grandchildren(doc, connection, "named-connections", "named-connection") {
+        let inner = xml_children(doc, entry, "connection")
+        if !inner.is_empty() { named.push(NamedConnection { name: xml_attr(doc, entry, "name"), node: inner[0] }) }
+    }
+    if named.is_empty() { named.push(NamedConnection { name: "", node: connection }) }
+    SourceFiles { connections: named, root: root.clone(), names: std.BTreeSet.new<str>(), tables: [], members: [] }
+}
+
+priv fn source_columns(doc: dv.tableau_parser.xml.Document, node: u64) -> Vec<SourceColumn> {
+    let out: Vec<SourceColumn> = []
+    for column in xml_children(doc, node, "column") {
+        out.push(SourceColumn { name: xml_attr(doc, column, "name"), datatype: ascii_lower(xml_attr(doc, column, "datatype")) })
+    }
+    out
+}
+
+priv fn column_pairs(columns: Vec<SourceColumn>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for column in columns { out.push(json_texts([column.name.clone(), column.datatype.clone()])) }
+    json_list(move out)
+}
+
+priv fn table_reference(name: str) -> std.json.Value {
+    let out = Members.new()
+    out.push("kind", json_text("table"))
+    out.push("name", json_text(name))
+    out.finish()
+}
+
+priv fn SourceFiles.add(mut files: SourceFiles, name: str, move table: Members) -> Option<std.json.Value> {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '$' { end -= 1 }
+    let key = dv.pycompat.casefold(name[0..end])
+    if name.is_empty() || files.names.contains(key) { return .None }
+    files.names.insert(key)
+    table.push("name", json_text(name))
+    files.tables.push(table.finish())
+    .Some(table_reference(name))
+}
+
+priv fn last_section(path: str) -> str {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' && path.byte(start - 1) != '\\' { start -= 1 }
+    path[start..].clone()
+}
+
+priv fn text_layout(doc: dv.tableau_parser.xml.Document, declared: Option<u64>) -> std.json.Value {
+    let separator = ","
+    let charset = ""
+    let locale = ""
+    let has_names = true
+    if declared is .Some(node) {
+        let shown = xml_attr(doc, node, "separator")
+        if !shown.is_empty() { separator = shown }
+        charset = xml_attr(doc, node, "character-set")
+        locale = xml_attr(doc, node, "locale")
+        has_names = xml_attr(doc, node, "header") != "no"
+    }
+    let out = Members.new()
+    out.push("separator", json_text(separator))
+    out.push("charset", json_text(charset))
+    out.push("locale", json_text(locale))
+    out.push("header", json_flag(has_names))
+    out.finish()
+}
+
+priv fn SourceFiles.part(mut files: SourceFiles, doc: dv.tableau_parser.xml.Document, node: u64, extra: Vec<SourceColumn>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if xml_attr(doc, node, "type") != "table" { return .None }
+    let id = xml_attr(doc, node, "connection")
+    let chosen: Option<u64> = .None
+    for entry in files.connections { if chosen.is_none() && (files.connections.len() == 1 || entry.name == id) { chosen = .Some(entry.node) } }
+    let connection = chosen?
+    let source = brackets(xml_attr(doc, node, "table"))
+    if source.len() != 1 { return .None }
+    let table = source[0].clone()
+    let filename = xml_attr(doc, connection, "filename")
+    let lists = xml_children(doc, node, "columns")
+    let declared: Option<u64> = if lists.is_empty() { .None } else { .Some(lists[0]) }
+    let columns: Vec<SourceColumn> = if declared is .Some(list) { source_columns(doc, list) } else { [] }
+    for column in extra { columns.push(column.clone()) }
+    let out = Members.new()
+    out.push("name", json_text(xml_attr(doc, node, "name")))
+    out.push("columns", column_pairs(columns))
+    let raw = filename.clone()
+    let is_text = false
+    match xml_attr(doc, connection, "class") {
+        "textscan" => {
+            is_text = true
+            let shown = last_section(table)
+            if filename.replace(".", "#") != shown { raw = shown.replace("#", ".") }
+            out.push("text", text_layout(doc, declared))
+            let directory = xml_attr(doc, connection, "directory")
+            if !directory.is_empty() { raw = "$directory/$raw" }
+        }
+        "excel-direct" | "excel" => out.push("sheet", json_text(table))
+        _ => return .None
+    }
+    let path = safe_member(raw)?
+    let is_known = if is_text { has_suffix(path, TEXT_FILE_SUFFIXES) } else { has_suffix(path, EXCEL_FILE_SUFFIXES) }
+    if !is_known || !is_file(join_path(files.root, path)) { return .None }
+    out.push("file", json_text(path))
+    if !files.members.contains(path) { files.members.push(path) }
+    .Some(out.finish())
+}
+
+priv fn one_part(move part: std.json.Value) -> Members {
+    let out = Members.new()
+    out.push("parts", json_list([part]))
+    out
+}
+
+priv fn SourceFiles.united(mut files: SourceFiles, doc: dv.tableau_parser.xml.Document, node: u64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let lists = xml_children(doc, node, "columns")
+    if lists.is_empty() { return .None }
+    let united = source_columns(doc, lists[0])
+    let parts: Vec<std.json.Value> = []
+    for table in relations(doc, node) { parts.push(files.part(doc, table, [])?) }
+    if united.is_empty() { return .None }
+    let out = Members.new()
+    out.push("parts", json_list(move parts))
+    out.push("united", column_pairs(united))
+    files.add(xml_attr(doc, node, "name"), move out)
+}
+
+priv fn SourceFiles.relation(mut files: SourceFiles, doc: dv.tableau_parser.xml.Document, node: u64, depth: u64) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if depth > MAX_RELATION_DEPTH { return .None }
+    let nested = relations(doc, node)
+    let kind = xml_attr(doc, node, "type")
+    if kind == "table" {
+        let part = files.part(doc, node, [])?
+        return files.add(xml_attr(doc, node, "name"), one_part(move part))
+    }
+    if kind == "union" && !nested.is_empty() { return files.united(doc, node) }
+    if kind == "pivot" && nested.len() == 1 {
+        let found = pivot_source(doc, node)?
+        let part = files.part(doc, nested[0], found.fields)?
+        let out = one_part(move part)
+        out.push("pivot", found.pivot.clone())
+        return files.add(xml_attr(doc, node, "name"), move out)
+    }
+    if (kind == "join" || kind.is_empty()) && nested.len() == 2 {
+        let left = files.relation(doc, nested[0], depth + 1)?
+        let right = files.relation(doc, nested[1], depth + 1)?
+        return join_source(doc, node, left, right)
+    }
+    if kind == "collection" && nested.len() == 1 { return files.relation(doc, nested[0], depth + 1) }
+    .None
+}
+
+priv fn relation_named(doc: dv.tableau_parser.xml.Document, nodes: Vec<u64>, name: str) -> Option<u64> {
+    for node in nodes { if xml_attr(doc, node, "name") == name { return .Some(node) } }
+    .None
+}
+
+priv fn central_table(edges: Vec<TableEdge>, leaf: str) -> Option<str> {
+    if edges.is_empty() { return .None }
+    for table in [leaf.clone(), edges[0].tables[0].clone(), edges[0].tables[1].clone()] {
+        let is_shared = true
+        for edge in edges { if !edge.tables.contains(table) { is_shared = false } }
+        if is_shared { return .Some(table.clone()) }
+    }
+    .None
+}
+
+priv fn SourceFiles.collection(mut files: SourceFiles, doc: dv.tableau_parser.xml.Document, nodes: Vec<u64>, datasource: u64, connection: u64, leaf: str) -> Option<RelatedFiles> needs { std.sys.Fs } {
+    let edges = related_tables(doc, object_graph(doc, datasource)?, connection)?
+    let root = central_table(edges, leaf)?
+    let base = files.relation(doc, relation_named(doc, nodes, root)?, 0)?
+    let lookups: Vec<std.json.Value> = []
+    for edge in edges {
+        let at: u64 = if edge.tables[0] == root { 0 } else { 1 }
+        let table = edge.tables[1 - at].clone()
+        let .Some(node) = relation_named(doc, nodes, table) else { continue }
+        let _ = files.relation(doc, node, 0)?
+        let lookup = Members.new()
+        lookup.push("table", json_text(table))
+        lookup.push("left", json_text(edge.fields[at]))
+        lookup.push("right", json_text(edge.fields[1 - at]))
+        lookup.push("key", json_text(edge.keys[1 - at]))
+        lookups.push(lookup.finish())
+    }
+    .Some(RelatedFiles { base, lookups })
+}
+
+priv fn datatype_named(columns: Vec<SourceColumn>, name: str) -> str {
+    let out = ""
+    for column in columns { if column.name == name { out = column.datatype.clone() } }
+    out
+}
+
+priv fn last_bracket(text: str) -> Option<str> {
+    let found = brackets(text)
+    if found.is_empty() { .None } else { .Some(found[found.len() - 1].clone()) }
+}
+
+priv fn pivot_source(doc: dv.tableau_parser.xml.Document, node: u64) -> Option<PivotSource> {
+    let lists = xml_children(doc, node, "columns")
+    let tags = xml_children(doc, node, "tag")
+    let groups = xml_grandchildren(doc, node, "groups", "group")
+    if lists.is_empty() || tags.len() != 1 || groups.len() != 1 { return .None }
+    let types = source_columns(doc, lists[0])
+    let names = xml_attr(doc, tags[0], "name")
+    let values = xml_attr(doc, groups[0], "name")
+    let labels: Vec<str> = []
+    for value in xml_children(doc, tags[0], "value") { labels.push(bare(xml_attr(doc, value, "name"))) }
+    let fields: Vec<str> = []
+    let columns: Vec<SourceColumn> = []
+    for field in xml_children(doc, groups[0], "field") {
+        let name = last_bracket(xml_attr(doc, field, "name"))?
+        fields.push(name.clone())
+        columns.push(SourceColumn { name, datatype: datatype_named(types, values) })
+    }
+    let out = Members.new()
+    out.push("names", json_text(names))
+    out.push("names_type", json_text(datatype_named(types, names)))
+    out.push("values", json_text(values))
+    out.push("labels", json_texts(labels))
+    out.push("fields", json_texts(fields))
+    .Some(PivotSource { pivot: out.finish(), fields: columns })
+}
+
+priv fn operands(doc: dv.tableau_parser.xml.Document, expression: u64) -> Option<Vec<str>> {
+    let sides = xml_children(doc, expression, "expression")
+    if sides.len() != 2 || xml_attr(doc, expression, "op") != "=" { return .None }
+    let out: Vec<str> = []
+    for side in sides {
+        if !xml_children(doc, side, "expression").is_empty() { return .None }
+        out.push(xml_attr(doc, side, "op"))
+    }
+    .Some(out)
+}
+
+priv fn join_source(doc: dv.tableau_parser.xml.Document, node: u64, left: std.json.Value, right: std.json.Value) -> Option<std.json.Value> {
+    let kind = ascii_lower(xml_attr(doc, node, "join"))
+    if kind.is_empty() { kind = "inner" }
+    let expressions = xml_grandchildren(doc, node, "clause", "expression")
+    if expressions.len() != 1 { return .None }
+    let sides = operands(doc, expressions[0])?
+    let is_cross = kind == "inner" && sides[0] == sides[1] && !sides[0].is_empty() && !sides[0].contains("[")
+    let out = Members.new()
+    out.push("kind", json_text("join"))
+    out.push("join", json_text(if is_cross { "cross" } else { kind }))
+    out.push("left", left.clone())
+    out.push("right", right.clone())
+    if !is_cross {
+        let first = brackets(sides[0])
+        let second = brackets(sides[1])
+        if first.len() != 2 || second.len() != 2 { return .None }
+        out.push("left_table", json_text(first[0]))
+        out.push("left_field", json_text(first[1]))
+        out.push("right_table", json_text(second[0]))
+        out.push("right_field", json_text(second[1]))
+    }
+    .Some(out.finish())
+}
+
+priv fn object_tables(doc: dv.tableau_parser.xml.Document, graph: u64) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for object in xml_grandchildren(doc, graph, "objects", "object") {
+        for properties in xml_children(doc, object, "properties") {
+            if !xml_attr(doc, properties, "context").is_empty() { continue }
+            let found = relations(doc, properties)
+            if !found.is_empty() { out.insert(xml_attr(doc, object, "id"), xml_attr(doc, found[0], "name")) }
+            break
+        }
+    }
+    out
+}
+
+priv fn related_tables(doc: dv.tableau_parser.xml.Document, graph: u64, connection: u64) -> Option<Vec<TableEdge>> {
+    let objects = object_tables(doc, graph)
+    let fields = std.BTreeMap.new<str, str>()
+    for map in xml_grandchildren(doc, connection, "cols", "map") {
+        if last_bracket(xml_attr(doc, map, "value")) is .Some(field) { fields.insert(xml_attr(doc, map, "key"), field.clone()) }
+    }
+    let out: Vec<TableEdge> = []
+    for edge in xml_grandchildren(doc, graph, "relationships", "relationship") {
+        let expressions = xml_children(doc, edge, "expression")
+        if expressions.is_empty() { return .None }
+        let keys = operands(doc, expressions[0])?
+        let sides: Vec<str> = []
+        for side in keys { sides.push(fields.get_cloned(side) ?? bare(side)) }
+        let tables: Vec<str> = []
+        for tag in ["first-end-point", "second-end-point"] {
+            let ends = xml_children(doc, edge, tag)
+            if ends.is_empty() { return .None }
+            tables.push(objects.get_cloned(xml_attr(doc, ends[0], "object-id"))?)
+        }
+        out.push(TableEdge { tables, fields: sides, keys })
+    }
+    .Some(out)
+}
+
+priv fn described_files(doc: dv.tableau_parser.xml.Document, datasource: u64, root: str, leaf: str) -> Option<DescribedFiles> needs { std.sys.Fs } {
+    let connections = xml_children(doc, datasource, "connection")
+    if connections.is_empty() { return .None }
+    let relation = main_relation(doc, connections[0])?
+    let nested = relations(doc, relation)
+    let files = source_files(doc, connections[0], root)
+    let related = if xml_attr(doc, relation, "type") == "collection" && nested.len() > 1 {
+        files.collection(doc, nested, datasource, connections[0], leaf)?
+    } else {
+        RelatedFiles { base: files.relation(doc, relation, 0)?, lookups: [] }
+    }
+    let out = Members.new()
+    out.push("kind", json_text("files"))
+    out.push("tables", json_list(files.tables.clone()))
+    out.push("root", related.base.clone())
+    out.push("lookups", json_list(related.lookups.clone()))
+    .Some(DescribedFiles { federation: out.finish(), members: files.members.clone() })
+}
+
+priv fn relates_tables(doc: dv.tableau_parser.xml.Document, datasource: u64) -> bool {
+    let connections = xml_children(doc, datasource, "connection")
+    if connections.is_empty() { return false }
+    let .Some(relation) = main_relation(doc, connections[0]) else { return false }
+    xml_attr(doc, relation, "type") == "collection" && relations(doc, relation).len() > 1
+}
+
+priv fn packaged_names(node: SourceNode) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_of(node.attributes, "packaged_files") { if item.as_str() is .Some(name) { out.push(name) } }
+    out
+}
+
+priv fn readable_extracts(node: SourceNode, key: str, root: str) -> std.BTreeSet<str> needs { std.sys.Fs } {
+    let out = std.BTreeSet.new<str>()
+    for item in items_of(node.attributes, key) {
+        let .Some(raw) = item.as_str() else { continue }
+        if !has_suffix(raw, [".hyper"]) || !is_readable(root, raw) { continue }
+        if safe_member(raw) is .Some(path) { let _ = out.insert(path) }
+    }
+    out
+}
+
+priv fn has_unclear_extract(node: SourceNode, root: str) -> bool needs { std.sys.Fs } {
+    let files = readable_extracts(node, "packaged_files", root)
+    if files.len() < 2 { return false }
+    let named: u64 = 0
+    for path in readable_extracts(node, "extract_files", root).to_vec_cloned() { if files.contains(path) { named += 1 } }
+    named != 1
+}
+
+priv fn count_table_rows(mut datasource: SourceNode, federation: std.json.Value) {
+    let root = member(federation, "root")
+    if text_of(root, "kind") == "table" { count_rows_as(mut datasource, text_of(root, "name"), "1") }
+    for lookup in items_of(federation, "lookups") { count_rows_as(mut datasource, text_of(lookup, "table"), "COUNT(${text_of(lookup, "key")})") }
+}
+
+priv fn count_rows_as(mut datasource: SourceNode, table: str, formula: str) {
+    let counts: Vec<u64> = []
+    for at in 0..datasource.children.len() {
+        let counted = text_of(datasource.children[at].attributes, "counted_table")
+        if !counted.is_empty() && counted == table { counts.push(at) }
+    }
+    if counts.len() != 1 { return }
+    let at = counts[0]
+    datasource.children[at].attributes = with_member(datasource.children[at].attributes, "formula", json_text(formula))
+}
+
+priv fn attach_packaged_files(workbook: str, root: str, mut document: SourceAst) needs { std.sys.Fs } {
+    let doc = parse_workbook(workbook) catch { _ => return }
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        if name == "Parameters" { continue }
+        let at: u64 = 0
+        while at < document.root.children.len() && !(document.root.children[at].kind == "datasource" && document.root.children[at].name == name) { at += 1 }
+        if at == document.root.children.len() { continue }
+        let attributes = document.root.children[at].attributes.clone()
+        let has_file = false
+        let has_extract = false
+        let listed = packaged_names(document.root.children[at])
+        for raw in listed {
+            if !is_readable(root, raw) { continue }
+            has_file = true
+            if has_suffix(raw, [".hyper"]) { has_extract = true }
+        }
+        let federation = member(attributes, "federation")
+        let is_unsupported = text_of(federation, "kind") == "unsupported"
+        let leaf = if text_of(federation, "kind") == "table" { text_of(federation, "name") } else { "" }
+        if has_extract || (has_file && listed.len() == 1 && !is_unsupported && !relates_tables(doc, datasource)) { continue }
+        let .Some(found) = described_files(doc, datasource, root, leaf) else { continue }
+        count_table_rows(mut document.root.children[at], found.federation)
+        document.root.children[at].attributes = with_member(with_member(attributes, "federation", found.federation.clone()), "packaged_files", json_texts(found.members))
+    }
+}
+
+priv fn is_old_extract(doc: dv.tableau_parser.xml.Document, datasource: u64, root: str) -> bool needs { std.sys.Fs } {
+    for connection in doc.descendants(datasource, "connection") {
+        if has_header(root, xml_attr(doc, connection, "dbname"), OLD_EXTRACT_HEADER) { return true }
+    }
+    false
+}
+
+priv fn missing_data(workbook: str, root: str, document: SourceAst, datasets: std.BTreeMap<str, MaterializedDataset>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let doc = parse_workbook(workbook) catch { _ => return out }
+    let old: Vec<str> = []
+    let unclear: Vec<str> = []
+    let unreadable: Vec<str> = []
+    for datasource in workbook_datasources(doc) {
+        let name = datasource_name(doc, datasource)
+        if name == "Parameters" || datasets.contains(name) { continue }
+        let caption = xml_attr(doc, datasource, "caption")
+        let shown = if caption.is_empty() { name.clone() } else { caption }
+        if is_old_extract(doc, datasource, root) {
+            old.push(shown)
+            continue
+        }
+        let has_file = false
+        let is_unclear = false
+        for node in document.root.children {
+            if node.name != name { continue }
+            if has_unclear_extract(node, root) { is_unclear = true }
+            for raw in packaged_names(node) { if is_member_file(root, raw) { has_file = true } }
+        }
+        if is_unclear {
+            unclear.push(shown)
+        } else if has_file {
+            unreadable.push(shown)
+        }
+    }
+    if !old.is_empty() {
+        out.push(not_migrated("Not migrated from Tableau: data in the old .tde extract format (${listed_names(old)}${and_more(old)}). Open the workbook in a current version of Tableau, refresh the extracts, save it and import it again."))
+    }
+    if !unclear.is_empty() {
+        out.push(not_migrated("Not migrated from Tableau: data sources with several packaged extracts where the workbook does not name one (${listed_names(unclear)}${and_more(unclear)}). Their visuals show no data."))
+    }
+    if !unreadable.is_empty() {
+        out.push(not_migrated("Not migrated from Tableau: packaged data that could not be read (${listed_names(unreadable)}${and_more(unreadable)}). Its visuals show no data."))
+    }
+    out
+}

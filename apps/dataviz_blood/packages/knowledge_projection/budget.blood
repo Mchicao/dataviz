@@ -1,0 +1,149 @@
+namespace dv.knowledge_projection
+
+pub const PROTOCOL: u64 = 1
+priv const SCHEMA_VERSION: str = "1.0.0"
+priv const MODEL_SCHEMA_VERSION: str = "2.0.0"
+
+pub struct Budget {
+    pub max_input_bytes: u64 = 16777216
+    pub max_output_bytes: u64 = 33554432
+    pub max_nodes: u64 = 2000000
+    pub max_json_depth: u64 = 128
+    pub max_ast_depth: u64 = 64
+    pub max_entities: u64 = 2048
+    pub max_fields: u64 = 16384
+    pub max_relationships: u64 = 4096
+    pub max_metrics: u64 = 4096
+    pub max_memory_bytes: u64 = 134217728
+    pub max_work_units: u64 = 1000000
+    pub deadline_ms: u64 = 15000
+}
+
+@derive(Copy)
+pub struct PrescanStats {
+    pub nodes: u64
+    pub estimated_memory_bytes: u64
+    pub work_units: u64
+}
+
+@derive(Copy)
+priv struct Tracker {
+    work_units: u64
+    max_work_units: u64
+    memory_bytes: u64
+    max_memory_bytes: u64
+    output_bytes: u64
+    max_output_bytes: u64
+    deadline: u64
+}
+
+priv fn count_nodes(input: [u8], budget: Budget) -> u64 fails { ProjectionError } {
+    let in_string = false
+    let escaped = false
+    let depth: u64 = 0
+    let nodes: u64 = 0
+    for byte in input {
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                in_string = false
+            }
+            continue
+        }
+        match byte {
+            '"' => {
+                in_string = true
+                nodes += 1
+            }
+            '{' | '[' => {
+                depth += 1
+                if depth > budget.max_json_depth { fail bounds("json_depth", "request exceeds max_json_depth") }
+                nodes += 1
+            }
+            '}' | ']' => {
+                if depth == 0 { fail invalid("malformed_json", "unmatched closing delimiter") }
+                depth -= 1
+            }
+            ',' | ':' => nodes += 1,
+            _ => {}
+        }
+        if nodes > budget.max_nodes { fail bounds("json_nodes", "request exceeds max_nodes") }
+    }
+    if in_string || depth != 0 { fail invalid("malformed_json", "unterminated JSON input") }
+    nodes
+}
+
+pub fn prescan(input: [u8], budget: Budget) -> PrescanStats fails { ProjectionError } {
+    if input.is_empty() { fail invalid("empty", "request body is empty") }
+    if input.len() > budget.max_input_bytes { fail bounds("input_bytes", "request exceeds max_input_bytes") }
+    if input.len() > budget.max_memory_bytes { fail bounds("memory_budget", "request exceeds max_memory_bytes") }
+    let byte_work = (input.len() + 255) / 256
+    if byte_work > budget.max_work_units {
+        fail bounds("work_budget_exceeded", "request prescan exceeded work budget")
+    }
+    let nodes = count_nodes(input, budget)?
+    let work_units = byte_work + (nodes + 31) / 32
+    if work_units > budget.max_work_units {
+        fail bounds("work_budget_exceeded", "request prescan exceeded work budget")
+    }
+    let estimated_memory_bytes = input.len() + nodes * 40
+    if estimated_memory_bytes > budget.max_memory_bytes {
+        fail bounds("memory_budget", "request exceeds max_memory_bytes")
+    }
+    PrescanStats { nodes, estimated_memory_bytes, work_units }
+}
+
+priv fn new_tracker(budget: Budget, stats: PrescanStats) -> Tracker fails { ProjectionError } {
+    if stats.work_units > budget.max_work_units {
+        fail bounds("work_budget_exceeded", "work unit budget exceeded")
+    }
+    if stats.estimated_memory_bytes > budget.max_memory_bytes {
+        fail bounds("memory_budget", "estimated memory exceeds max_memory_bytes")
+    }
+    let deadline = std.perf.now_ns().saturating_add(budget.deadline_ms.saturating_mul(1000000))
+    if budget.deadline_ms == 0 || std.perf.now_ns() >= deadline {
+        fail bounds("deadline_exceeded", "planning exceeded deadline")
+    }
+    Tracker {
+        work_units: stats.work_units, max_work_units: budget.max_work_units,
+        memory_bytes: stats.estimated_memory_bytes, max_memory_bytes: budget.max_memory_bytes,
+        output_bytes: 0, max_output_bytes: budget.max_output_bytes, deadline,
+    }
+}
+
+priv fn tick(mut tracker: Tracker) fails { ProjectionError } {
+    tracker.work_units += 1
+    if tracker.work_units > tracker.max_work_units {
+        fail bounds("work_budget_exceeded", "planning exceeded work unit budget")
+    }
+    if tracker.work_units % 512 == 0 && std.perf.now_ns() >= tracker.deadline {
+        fail bounds("deadline_exceeded", "planning exceeded deadline")
+    }
+}
+
+priv fn hash_step(mut tracker: Tracker) fails { ProjectionError } {
+    tracker.work_units += 1
+    if tracker.work_units > tracker.max_work_units {
+        fail bounds("work_budget_exceeded", "canonicalization exceeded work unit budget")
+    }
+    if tracker.work_units % 1024 == 0 && std.perf.now_ns() >= tracker.deadline {
+        fail bounds("deadline_exceeded", "canonicalization exceeded deadline")
+    }
+}
+
+priv fn reserve_memory(mut tracker: Tracker, bytes: u64) fails { ProjectionError } {
+    tracker.memory_bytes += bytes
+    if tracker.memory_bytes > tracker.max_memory_bytes {
+        fail bounds("memory_budget", "estimated memory exceeds max_memory_bytes")
+    }
+}
+
+priv fn reserve_output(mut tracker: Tracker, bytes: u64) fails { ProjectionError } {
+    tracker.output_bytes += bytes
+    if tracker.output_bytes > tracker.max_output_bytes {
+        fail bounds("output_bytes", "response exceeds max_output_bytes")
+    }
+}

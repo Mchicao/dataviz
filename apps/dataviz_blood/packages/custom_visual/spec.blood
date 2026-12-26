@@ -1,0 +1,359 @@
+namespace dv.custom_visual
+
+pub const CUSTOM_VISUAL_SPEC_PROPERTY: str = "custom_visual_spec"
+pub const V1: str = "1.0.0"
+pub const V2: str = "2.0.0"
+pub const DEFAULT_QUERY_CELL_BUDGET: i64 = 20000
+pub const DEFAULT_RENDER_UNIT_BUDGET: i64 = 5000
+priv const MAX_DATA_POINTS: i64 = 50000
+priv const MAX_LAYERS: u64 = 6
+priv const MAX_TEXT_CHARS: u64 = 80
+priv const UNSAFE_TEXT: str = r"(?i)[<>{}\[\];:=`\\]|//|/\*|\*/|--|\b(?:www\.|(?:[a-z0-9-]+\.)+[a-z]{2,}\b|(?:select|insert|update|delete|merge|create|drop|alter|truncate|exec|execute|grant|revoke|union|import|export|function|const|var|let|throw)\s+|(?:alert|confirm|prompt|eval|fetch|url|expression)\s*\()|[a-z_$][a-z0-9_$.]*\("
+
+pub enum Error {
+    Value { message: str }
+    Type { message: str }
+}
+
+pub struct CustomVisualSpec {
+    pub normalized: std.json.Value
+    pub max_data_points: i64
+    pub roles: std.BTreeMap<str, ()>
+    pub layer_render_units: Vec<i64>
+}
+
+@derive(Eq)
+pub struct Cost {
+    pub query_cells: i64
+    pub render_units: i64
+    pub level: str
+}
+
+pub fn field_roles() -> Vec<str> {
+    [
+        "x_axis", "y_axis", "color", "size", "label", "tooltip", "row", "column", "value", "series", "filter_target",
+        "target_metric", "comparison_metric", "detail", "path", "small_multiple", "play", "min", "max",
+    ]
+}
+
+priv fn role_keys() -> Vec<str> {
+    [
+        "theta_role", "x_role", "y_role", "y2_role", "series_role", "color_role", "size_role", "label_role",
+        "tooltip_role",
+    ]
+}
+
+pub fn Error.message(error: Error) -> str {
+    match error {
+        .Value(message) => message.clone(),
+        .Type(message) => message.clone(),
+    }
+}
+
+pub fn CustomVisualSpec.estimate_cost(spec: CustomVisualSpec, render_budget: i64, query_budget: i64) -> Cost {
+    let query_cells = spec.max_data_points * spec.roles.len().to_i64()
+    let render_units: i64 = 0
+    for units in spec.layer_render_units { render_units += if units == 0 { 1 } else { spec.max_data_points * units } }
+    let level = if render_units > render_budget || query_cells > query_budget { "high" } else { "normal" }
+    Cost { query_cells, render_units, level }
+}
+
+priv fn invalid(message: str) -> Error { .Value(message.clone()) }
+
+priv fn wrong_type(message: str) -> Error { .Type(message.clone()) }
+
+priv fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+priv fn text_at(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn text_is(value: std.json.Value, key: str, expected: str) -> bool {
+    text_at(value, key) is .Some(text) && text == expected
+}
+
+priv fn require_object(value: std.json.Value, name: str) fails { Error } {
+    if !value.is_object() { fail wrong_type("$name must be an object") }
+}
+
+priv fn refuse_names(name: str, message: str, names: Vec<str>) fails { Error } {
+    if names.is_empty() { return }
+    let sorted = names.clone()
+    sorted.sort()
+    let shown = [repr_string(entry) for entry in sorted]
+    fail invalid("$name $message [${std.text.join(shown, ", ")}]")
+}
+
+priv fn check_keys(value: std.json.Value, name: str, required: Vec<str>, optional: Vec<str>) fails { Error } {
+    let unknown: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if !required.contains(key) && !optional.contains(key) { unknown.push(key.clone()) }
+        }
+    }
+    refuse_names(name, "contains unknown field(s):", unknown)?
+    refuse_names(name, "is missing required field(s):", [key.clone() for key in required if !has(value, key)])?
+}
+
+priv fn role(value: std.json.Value, key: str) -> str fails { Error } {
+    let .Some(name) = value.as_str() else { fail wrong_type("custom visual layer $key must be a string") }
+    if !field_roles().contains(name) {
+        fail invalid("custom visual layer $key ${repr_string(name)} is not a canonical binding role")
+    }
+    name
+}
+
+priv fn choice(value: std.json.Value, key: str, options: Vec<str>) fails { Error } {
+    let .Some(found) = value.get_view(key) else { return }
+    if found.as_str() is .Some(text) {
+        if options.contains(text) { return }
+    }
+    fail invalid("invalid custom visual $key")
+}
+
+priv fn is_unsafe_text(text: str) -> bool {
+    let matcher = regex.Matcher.compile(UNSAFE_TEXT, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { .. } => return true
+    }
+    regex.is_match(matcher, text)
+}
+
+priv fn is_plain_text(text: str, required: bool) -> bool {
+    let count: u64 = 0
+    let blank = true
+    for c in text.chars() {
+        if is_control(c) { return false }
+        if !dv.pycompat.is_space(c) { blank = false }
+        count += 1
+    }
+    count <= MAX_TEXT_CHARS && !(required && blank) && !is_unsafe_text(text)
+}
+
+priv fn plain_text(value: std.json.Value, key: str) fails { Error } {
+    let .Some(found) = value.get_view(key) else { return }
+    if found.as_str() is .Some(text) {
+        if is_plain_text(text, key == "title") { return }
+    }
+    fail invalid("invalid custom visual $key")
+}
+
+priv fn finite(value: std.json.Value, key: str) -> f64 fails { Error } {
+    if value.get_view(key) is .Some(found) {
+        if found.as_f64() is .Some(number) { return number }
+    }
+    fail invalid("custom visual $key must be a finite number")
+}
+
+priv fn integer_at(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_i64()
+}
+
+priv fn check_arc(layer: std.json.Value) fails { Error } {
+    check_keys(layer, "custom visual layer", ["mark", "theta_role", "color_role"],
+        ["label_role", "tooltip_role", "inner_radius", "color"])?
+    if !has(layer, "inner_radius") { return }
+    let radius = finite(layer, "inner_radius")?
+    if radius < 0.0 || radius > 0.9 { fail invalid("custom visual inner_radius must be in [0, 0.9]") }
+}
+
+priv fn check_v2_layer(layer: std.json.Value, mark: str) fails { Error } {
+    if mark == "arc" { return check_arc(layer)? }
+    let optional: Vec<str> = ["axis", "color"]
+    let required: Vec<str> = ["mark"]
+    match mark {
+        "bar" | "line" | "area" | "point" | "text" => {
+            required.append_move(["x_role", "y_role"])
+            optional.append_move(["series_role", "color_role", "size_role", "label_role", "tooltip_role"])
+            if mark == "bar" || mark == "area" { optional.push("position") }
+            if mark == "line" || mark == "area" { optional.push("show_points") }
+        }
+        "rect" => {
+            if has(layer, "y_min") || has(layer, "y_max") {
+                optional.push("label")
+                required.append_move(["y_min", "y_max"])
+            } else {
+                optional.append_move(["series_role", "color_role", "tooltip_role"])
+                required.append_move(["x_role", "y_role", "y2_role"])
+            }
+        }
+        "rule" => {
+            optional.push("label")
+            if has(layer, "value") {
+                required.push("value")
+            } else {
+                optional.push("x_role")
+                required.push("y_role")
+            }
+        }
+        _ => fail invalid("invalid custom visual mark"),
+    }
+    check_keys(layer, "custom visual layer", required, optional)?
+    choice(layer, "axis", ["left", "right"])?
+    choice(layer, "position", ["group", "stack", "overlay"])?
+    plain_text(layer, "label")?
+    if has(layer, "value") { finite(layer, "value")? }
+    if !has(layer, "y_min") { return }
+    let low = finite(layer, "y_min")?
+    let high = finite(layer, "y_max")?
+    let reversed = low > high
+    if low == high && integer_at(layer, "y_min") is .Some(a) {
+        if integer_at(layer, "y_max") is .Some(b) { reversed = a > b }
+    }
+    if reversed { fail invalid("custom visual y_min must be <= y_max") }
+}
+
+priv fn is_color(value: std.json.Value) -> bool {
+    let .Some(text) = value.as_str() else { return false }
+    if text.len() != 7 || !text.starts_with("#") { return false }
+    for i in 1..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn check_mark(layer: std.json.Value, mark: str, version: str) fails { Error } {
+    if version == V2 { return check_v2_layer(layer, mark)? }
+    if version != V1 { fail invalid("invalid custom visual schema_version") }
+    if mark != "bar" && mark != "line" && mark != "area" && mark != "point" {
+        fail invalid("custom visual layer mark must be one of ['area', 'bar', 'line', 'point'], got ${repr_string(mark)}")
+    }
+}
+
+priv fn parse_layer(layer: std.json.Value, version: str, mut roles: std.BTreeMap<str, ()>) -> i64 fails { Error } {
+    require_object(layer, "custom visual layer")?
+    if version == V1 {
+        check_keys(layer, "custom visual layer", ["mark", "x_role", "y_role"], ["color", "show_points"])?
+    }
+    let .Some(mark) = text_at(layer, "mark") else { fail wrong_type("custom visual layer mark must be a string") }
+    check_mark(layer, mark, version)?
+    if layer.get_view("color") is .Some(color) {
+        if (version == V2 || !color.is_null()) && !is_color(color) {
+            fail invalid("custom visual layer color must be '#RRGGBB', got ${python_repr(color)}")
+        }
+    }
+    let overlay = false
+    if layer.get_view("show_points") is .Some(points) {
+        if !points.is_bool() && !(version == V1 && points.is_null()) {
+            fail wrong_type("custom visual layer show_points must be a bool")
+        }
+        overlay = (points.as_bool() ?? false) && (mark == "line" || mark == "area")
+    }
+    for key in role_keys() {
+        if layer.get_view(key) is .Some(value) { roles.insert(role(value, key)?, ()) }
+    }
+    if has(layer, "value") || has(layer, "y_min") { return 0 }
+    let units: i64 = 1
+    if overlay { units += 1 }
+    if has(layer, "label_role") { units += 1 }
+    units
+}
+
+pub fn layer_render_units(layer: std.json.Value, version: str) -> i64 fails { Error } {
+    let roles = std.BTreeMap.new<str, ()>()
+    parse_layer(layer, version, mut roles)?
+}
+
+priv fn check_axis(axis: std.json.Value) fails { Error } {
+    require_object(axis, "custom visual axis")?
+    check_keys(axis, "custom visual axis", [], ["format", "title"])?
+    choice(axis, "format", ["number", "currency", "percent", "compact"])?
+    plain_text(axis, "title")?
+}
+
+priv fn check_options(spec: std.json.Value, roles: std.BTreeMap<str, ()>) fails { Error } {
+    if spec.get_view("axes") is .Some(axes) {
+        require_object(axes, "custom visual axes")?
+        check_keys(axes, "custom visual axes", [], ["left", "right"])?
+        if axes is .Object { values, .. } {
+            for i in 0..values.len() { check_axis(values.get(i))? }
+        }
+    }
+    choice(spec, "palette", ["categorical", "sequential", "diverging"])?
+    if spec.get_view("selection") is .Some(selection) {
+        require_object(selection, "custom visual selection")?
+        check_keys(selection, "custom visual selection", ["role"], [])?
+        if selection.get_view("role") is .Some(value) {
+            if !roles.contains(role(value, "role")?) {
+                fail invalid("custom visual selection must reference a layer role")
+            }
+        }
+    }
+}
+
+priv fn read_data_points(value: std.json.Value) -> i64 fails { Error } {
+    let .Number { value: number } = value else {
+        fail wrong_type("custom_visual_spec.max_data_points must be an int")
+    }
+    if dv.pycompat.is_float_text(number.text) { fail wrong_type("custom_visual_spec.max_data_points must be an int") }
+    let points = value.as_i64() ?? 0
+    if points < 1 || points > MAX_DATA_POINTS {
+        fail invalid("custom_visual_spec.max_data_points must be in [1, 50000], got ${number.text}")
+    }
+    points
+}
+
+priv fn is_arc(layer: std.json.Value) -> bool { text_is(layer, "mark", "arc") }
+
+priv fn normalized_layer(layer: std.json.Value, version: str, polar: bool) -> std.json.Value {
+    let out = std.json.object()
+    if layer.get_view("mark") is .Some(mark) { out.push("mark", mark) }
+    let names = role_keys()
+    names.append_move(["color", "show_points", "axis", "position", "value", "y_min", "y_max", "label", "inner_radius"])
+    for key in names {
+        let present = false
+        if layer.get_view(key) is .Some(value) {
+            if !value.is_null() {
+                out.push(key, value)
+                present = true
+            }
+        }
+        if !present && version == V2 && !polar && key == "axis" { out.push(key, .Str { value: "left" }) }
+    }
+    out.finish()
+}
+
+priv fn member(value: std.json.Value, key: str) -> view std.json.Value from value fails { Error } {
+    let .Some(found) = value.get_view(key) else { fail invalid("missing $key") }
+    found
+}
+
+pub fn parse_spec(spec: std.json.Value) -> CustomVisualSpec fails { Error } {
+    require_object(spec, CUSTOM_VISUAL_SPEC_PROPERTY)?
+    let version = text_at(spec, "schema_version") ?? ""
+    let optional: Vec<str> = if version == V2 { ["axes", "palette", "selection"] } else { [] }
+    check_keys(spec, CUSTOM_VISUAL_SPEC_PROPERTY, ["schema_version", "max_data_points", "layers"], optional)?
+    if version != V1 && version != V2 {
+        let shown = python_repr(member(spec, "schema_version")?)
+        fail invalid("custom_visual_spec schema_version must be '1.0.0' or '2.0.0', got $shown")
+    }
+    let max_data_points = read_data_points(member(spec, "max_data_points")?)?
+    let .List { items: layers } = member(spec, "layers")? else {
+        fail wrong_type("custom_visual_spec.layers must be a list")
+    }
+    let count = layers.len()
+    if count < 1 || count > MAX_LAYERS {
+        fail invalid("custom_visual_spec.layers must contain between 1 and 6 layers, got $count")
+    }
+    let roles = std.BTreeMap.new<str, ()>()
+    let layer_render_units: Vec<i64> = []
+    let normalized_layers = std.buf.new<std.json.Value>()
+    let polar = is_arc(layers.get(0))
+    for i in 0..count {
+        let layer = layers.get(i)
+        layer_render_units.push(parse_layer(layer, version, mut roles)?)
+        if is_arc(layer) != polar { fail invalid("custom visual cannot mix polar and Cartesian layers") }
+        normalized_layers.push(normalized_layer(layer, version, polar))
+    }
+    check_options(spec, roles)?
+    let normalized = std.json.object()
+    normalized.push("schema_version", .Str { value: version.clone() })
+    normalized.push("max_data_points", std.json.Value.from_i64(max_data_points))
+    normalized.push("layers", .List { items: normalized_layers })
+    for key in optional {
+        if spec.get_view(key) is .Some(value) { normalized.push(key, value) }
+    }
+    CustomVisualSpec { normalized: normalized.finish(), max_data_points, roles, layer_render_units }
+}

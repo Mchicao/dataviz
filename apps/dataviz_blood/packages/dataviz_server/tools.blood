@@ -1,0 +1,87 @@
+namespace dv.dataviz_server
+
+priv fn tool_resource(r: dv.service_authoring.ResourceRef) -> dv.service_http.ResourceRef {
+    dv.service_http.ResourceRef { tenant_id: r.tenant_id.clone(), organization_id: r.organization_id.clone(), project_id: .Some(r.project_id.clone()), version_id: r.version_id.clone() }
+}
+
+priv layer ToolAuthorization: dv.service_authoring.Authorization needs { dv.service_http.AuthorizationRepository } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_authoring.ResourceRef) fails { dv.service_core.ServiceError } {
+        dv.service_http.Authorizer.new(false).authorize(principal, permission, tool_resource(resource))?
+    }
+    fn is_apply_authoring_authorized(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef) -> bool fails { dv.service_core.ServiceError } {
+        dv.service_http.Authorizer.new(false).is_apply_authoring_authorized(principal, tool_resource(resource))?
+    }
+    fn authorize_apply_authoring(principal: dv.service_core.Principal, resource: dv.service_authoring.ResourceRef) fails { dv.service_core.ServiceError } {
+        dv.service_http.Authorizer.new(false).authorize_apply_authoring(principal, tool_resource(resource))?
+    }
+}
+
+priv fn tool_documents(d: dv.service_authoring.Documents) -> dv.store_authoring.CanonicalIr {
+    dv.store_authoring.CanonicalIr { semantic: d.semantic.clone(), presentation: d.presentation.clone(), interaction: d.interaction.clone() }
+}
+
+priv fn save_proposal(p: dv.service_authoring.Proposal) -> dv.service_authoring.Proposal needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let saved = dv.store_authoring.save_agent_proposal(dv.store_authoring.Proposal {
+        proposal_id: p.proposal_id.clone(), doc_id: p.doc_id.clone(), tenant_id: p.tenant_id.clone(), project_id: p.project_id.clone(),
+        base_version: p.base_version, base_checksum: p.base_checksum.clone(), head_checksum: p.head_checksum.clone(), message: p.message.clone(),
+        author: p.author.clone(), origin: match p.origin { .ExternalAgent => .ExternalAgent, .NativeAgent => .NativeAgent },
+        status: p.status.clone(), created_at: p.created_at.clone(), semantic_ops: p.operations.semantic_ops.clone(),
+        presentation_ops: p.operations.presentation_ops.clone(), interaction_ops: p.operations.interaction_ops.clone(),
+        candidate: .Some(dv.store_authoring.CanonicalIr { semantic: p.candidate.semantic.clone(), presentation: p.candidate.presentation.clone(), interaction: p.candidate.interaction.clone() }),
+    })?
+    let c = saved.candidate ?? fail dv.service_core.ServiceError.internal("Missing persisted proposal candidate")
+    dv.service_authoring.Proposal {
+        proposal_id: saved.proposal_id, doc_id: saved.doc_id, tenant_id: saved.tenant_id, project_id: saved.project_id,
+        base_version: saved.base_version, base_checksum: saved.base_checksum, head_checksum: saved.head_checksum, message: saved.message,
+        author: saved.author, origin: p.origin, status: saved.status, created_at: saved.created_at, changes: p.changes.clone(),
+        operations: dv.service_authoring.Operations { semantic_ops: saved.semantic_ops, presentation_ops: saved.presentation_ops, interaction_ops: saved.interaction_ops },
+        candidate: dv.service_authoring.Candidate { semantic: c.semantic, presentation: c.presentation, interaction: c.interaction, checksum: p.candidate.checksum.clone() },
+    }
+}
+
+priv layer ToolStore: dv.service_authoring.McpStore needs { AuthoringHost, dv.service_http.AuthoringReadStore } {
+    fn consume_api_request(tenant_id: str, principal_id: str) fails { dv.service_core.ServiceError } { dv.store_platform.consume_api_request(tenant_id, principal_id, 1)? }
+    fn get_version(tenant_id: str, version_id: str) -> dv.service_core.Version fails { dv.service_core.ServiceError } { dv.store.get_version(tenant_id, version_id)? }
+    fn save_agent_proposal(proposal: dv.service_authoring.Proposal) -> dv.service_authoring.Proposal fails { dv.service_core.ServiceError } { save_proposal(proposal)? }
+    fn apply_authoring_operations_to_draft(tenant_id: str, project_id: str, request: dv.service_authoring.ApplyRequest) -> dv.service_core.Version fails { dv.service_core.ServiceError } {
+        dv.store_authoring.apply_authoring_operations_to_draft(tenant_id, project_id, dv.store_authoring.AuthoringRequest {
+            principal_id: request.principal_id.clone(), idempotency_key: request.idempotency_key.clone(), base_version: request.base_version,
+            base_checksum: request.base_checksum.clone(), semantic_ops: request.operations.semantic_ops.clone(), presentation_ops: request.operations.presentation_ops.clone(),
+            interaction_ops: request.operations.interaction_ops.clone(), message: request.message.clone(), can_manage_rls: false, applied_proposal_id: .Some(request.applied_proposal_id.clone()),
+        })?
+    }
+    fn broken_visuals(base: dv.service_authoring.Documents, candidate: dv.service_authoring.Documents) -> Vec<str> fails { dv.service_core.ServiceError } {
+        dv.store_authoring.broken_visuals(tool_documents(base), tool_documents(candidate))?
+    }
+    fn get_authoring_head(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { dv.store_authoring.get_authoring_head(tenant_id, project_id, false)?.to_value() }
+    fn get_authoring_history_summaries(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { dv.store_authoring.get_authoring_history_summaries(tenant_id, project_id, .None, false)?.to_value() }
+    fn get_authoring_history_context(tenant_id: str, project_id: str, anchor_id: Option<str>, anchor_number: Option<i64>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_http.AuthoringReadStore.get_authoring_history_context(tenant_id, project_id, anchor_id, anchor_number, false)?
+    }
+    fn list_authoring_version_metadata(tenant_id: str, project_id: str, anchor_number: i64, before_number: Option<i64>, limit: u64) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+        dv.service_http.AuthoringReadStore.list_authoring_version_metadata(tenant_id, project_id, anchor_number, before_number, limit, false)?
+    }
+    fn get_authoring_version_detail(tenant_id: str, project_id: str, version_id: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_http.AuthoringReadStore.get_authoring_version_detail(tenant_id, project_id, version_id)?
+    }
+}
+
+priv layer ToolRegistry: dv.service_authoring.ConnectorRegistry {
+    fn to_registry_dict() -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_http.connectors()? }
+}
+
+priv bundle AnalysisHost = { dv.service_http.AnalysisService, dv.service_insight.AuthoringStore, dv.service_insight.Authorization, std.sys.Clock }
+
+priv layer ToolAnalysis: dv.service_authoring.AnalysisService needs { AnalysisHost } {
+    fn available() -> bool { true }
+    fn persistence_enabled() -> bool { true }
+    fn parse_query(query: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_insight.QuerySpec.from_value(query)?.to_value() }
+    fn plan_query(parsed: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_insight.QueryPolicy {}.plan(dv.service_insight.QuerySpec.from_value(parsed)?)?.query.to_value() }
+    fn run(parsed: std.json.Value, principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } {
+        dv.service_http.AnalysisService.run(principal, project_id, parsed, version_id)?
+    }
+    fn validate_snapshot(principal: dv.service_core.Principal, snapshot: std.json.Value) fails { dv.service_core.ServiceError } { dv.service_http.AnalysisService.validate_snapshot(principal, snapshot)? }
+    fn get_snapshot(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_http.AnalysisService.get_snapshot(principal, project_id, snapshot_id)? }
+    fn replay(principal: dv.service_core.Principal, project_id: str, snapshot_id: str) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_http.AnalysisService.replay(principal, project_id, snapshot_id)? }
+    fn context(principal: dv.service_core.Principal, project_id: str, version_id: Option<str>) -> std.json.Value fails { dv.service_core.ServiceError } { dv.service_insight.analysis_context(principal, project_id, version_id)? }
+}

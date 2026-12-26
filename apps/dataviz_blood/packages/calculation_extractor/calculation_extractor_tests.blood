@@ -1,0 +1,120 @@
+namespace dv.calculation_extractor
+
+priv fn call(fields: str) -> std.json.Value {
+    let reply = run("{\"protocol\":\"$PROTOCOL\",$fields}").to_str() ?? ""
+    std.json.Value.parse(reply) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn extracted(xml: str) -> std.json.Value {
+    call("\"op\":\"extract_calculations\",\"file_path\":\"a.twb\",\"xml\":${std.json.encode(xml)}")
+}
+
+priv fn report(fields: str) -> std.json.Value {
+    call("\"op\":\"generate_calculation_report\",\"analysis\":{\"file_path\":\"f\",$fields}")
+}
+
+priv fn at(value: std.json.Value, path: str) -> std.json.Value {
+    let current = value.clone()
+    for step in path.split("/") {
+        let index: Option<u64> = try std.num.parse_u64(step)
+        let next = if index is .Some(i) { current.at_view(i) } else { current.get_view(step) }
+        let .Some(found) = next else { return .Null }
+        current = found.to_owned()
+    }
+    current
+}
+
+priv fn shown(value: std.json.Value, path: str) -> str { at(value, path).encode() }
+
+priv fn reason(value: std.json.Value) -> str { at(value, "reason").as_str() ?? "accepted" }
+
+priv fn decoded(text: str) -> str { try { decode_formula(text)? } catch { Rejected { reason } => "!$reason" } }
+
+test "character references follow the html5 rules" {
+    assert decoded("a &amp; b &lt c &gt;=&quot;") == "a & b < c >=\""
+    assert decoded("&notit; &notin; &nosuch; & &; &#; &#x; &#xg;") == "¬it; ∉ &nosuch; & &; &#; &#x; &#xg;"
+    assert decoded("&#65;&#x42&#X43;") == "ABC"
+    assert decoded("&#0;&#x80;&#13;&#1;&#xFFFF;&#xD800;&#x110000;&#99999999999999999999;") == "\u{fffd}€\n\u{fffd}\u{fffd}\u{fffd}"
+    assert decoded("x\r\ny\rz") == "x\ny\nz"
+    assert decoded("&#${"0".repeat(4298)}65;") == "A"
+    assert decoded("&#${"0".repeat(4300)}5;") == "!charref_digit_budget"
+    assert decoded("&#x${"0".repeat(5000)}41;") == "A"
+    assert decoded("&amp${"é".repeat(40)};") == "&${"é".repeat(40)};"
+    assert decoded("&&amp;&") == "&&&"
+}
+
+test "formulas are classified by the first matching family" {
+    assert classify_calculation("{ fixed [A]: SUM([B]) }") == "lod"
+    assert classify_calculation("{\u{a0}\u{1c}EXCLUDE") == "lod"
+    assert classify_calculation("{FIXEDX}") == "simple"
+    assert classify_calculation("{FIXED_}") == "simple"
+    assert classify_calculation("{{include:") == "lod"
+    assert classify_calculation("window_sum(SUM([A]))") == "table_calc"
+    assert classify_calculation("IF SUM([A])>1 THEN 1 END") == "conditional"
+    assert classify_calculation("sum([A])") == "aggregation"
+    assert classify_calculation("today()") == "date"
+    assert classify_calculation("trim([A])") == "string"
+    assert classify_calculation("[A]+1") == "simple"
+}
+
+test "references are unique and sorted" {
+    assert extract_referenced_columns("[b]+[a]+[b]+[]+[[c]+[d") == ["[c", "a", "b"]
+    assert extract_referenced_parameters("[Parameters].[z] [Parameters].[] [Parameters].[Parameters].[y] [parameters].[x]") == ["Parameters", "z"]
+}
+
+test "complexity is bounded" {
+    assert calculate_complexity("[A]", "simple") == 1
+    assert calculate_complexity("(".repeat(6), "string") == 3
+    assert calculate_complexity("é".repeat(200), "simple") == 1
+    assert calculate_complexity("é".repeat(201), "simple") == 2
+    assert calculate_complexity("${"(".repeat(501)}${"elseif".repeat(6)}", "simple") == 6
+    assert calculate_complexity("(".repeat(501), "table_calc") == 10
+}
+
+test "namespaced attributes do not replace plain ones" {
+    let answer = extracted("<w xmlns:user='u'><datasources><datasource name='D'><column user:name='wrong' user:caption='wrong' name='[right]'><calculation formula='1'/></column></datasource></datasources></w>")
+    assert shown(answer, "analysis/calculated_fields/0/name") == "\"right\""
+    assert shown(answer, "analysis/calculated_fields/0/caption") == "\"right\""
+}
+
+test "usage links sheets, filters, parameters and calculations" {
+    let answer = extracted("<workbook><datasources><datasource name='Parameters'><column name='[P]' caption='Pick'><calculation formula='&quot;x&quot;'/><range min='1' max='2'/><members><member value='&quot;a&quot;'/><member value=''/></members></column><column name='[P]'/></datasource><datasource name='D' caption='Data'><column name='[C]' datatype='real'><calculation formula='[Parameters].[P] + 1'/></column><column name='[S]'><calculation class='bin' formula='[C]' size-parameter='[Parameters].[P],[Parameters].[Q]'/></column><column name='[N]' param-domain-type='list'><calculation formula='1'/></column></datasource></datasources><worksheets><worksheet name='W'><t a='[D].[sum:C:qk]'>[Data].[P]<x/>[late]</t><datasource-dependencies><column name='[Latitude (generated)]'/><column/></datasource-dependencies><groupfilter function='f' expression='[Parameters].[P]'/></worksheet></worksheets></workbook>")
+    let analysis = at(answer, "analysis")
+    assert shown(analysis, "parameters") == "[{\"name\":\"P\",\"caption\":\"Pick\",\"datatype\":\"string\",\"default_value\":\"x\",\"allowable_values\":[\"a\"],\"min_value\":\"1\",\"max_value\":\"2\",\"source_datasource\":\"Parameters\",\"used_by_worksheets\":[\"W\"],\"referenced_by\":[\"calculation:C\",\"calculation:S\",\"groupfilter:f\"]}]"
+    assert shown(analysis, "calculated_fields/0/calc_type") == "\"bin\""
+    assert shown(analysis, "calculated_fields/0/referenced_parameters") == "[\"P\",\"Q\"]"
+    assert shown(analysis, "calculated_fields/1/used_by_worksheets") == "[\"W\"]"
+    assert at(analysis, "calculated_fields").len() == 2
+    assert shown(analysis, "worksheet_field_usage") == "{\"W\":[\"C\",\"Latitude (generated)\",\"P\"]}"
+    assert shown(analysis, "unresolved_worksheet_fields") == "{\"W\":[\"Latitude (generated)\"]}"
+    assert shown(analysis, "parameter_filter_usage") == "{\"P\":[\"groupfilter:f\"]}"
+}
+
+test "unsafe or deep workbooks are refused" {
+    assert reason(extracted("<!DOCTYPE w [<!ENTITY a 'b'>]><w>&a;</w>")) == "invalid_xml"
+    assert reason(extracted("<w>")) == "invalid_xml"
+    assert reason(extracted("${"<a>".repeat(255)}${"</a>".repeat(255)}")) == "accepted"
+    assert reason(extracted("${"<a>".repeat(255)}t${"</a>".repeat(255)}")) == "xml_depth_budget"
+    assert reason(extracted("${"<a>".repeat(100000)}${"</a>".repeat(100000)}")) == "xml_depth_budget"
+    assert reason(extracted("<w>${"<a/>".repeat(2000000)}</w>")) == "xml_node_budget"
+}
+
+test "malformed requests name the first problem" {
+    assert reason(call("\"op\":1")) == "missing_op"
+    assert reason(call("\"op\":\"x\"")) == "unsupported_op"
+    assert reason(call("\"op\":\"extract_calculations\",\"xml\":\"<a/>\"")) == "bad_request_keys"
+    assert reason(call("\"op\":\"extract_calculations\",\"xml\":\"<a/>\",\"file_path\":1")) == "bad_string_field"
+    assert reason(report("\"calculated_fields\":1,\"parameters\":[]")) == "bad_report_list"
+    assert reason(report("\"calculated_fields\":[1],\"parameters\":[]")) == "bad_calculation_payload"
+    let scored = "\"caption\":\"c\",\"formula\":\"f\",\"referenced_columns\":[]"
+    assert reason(report("\"calculated_fields\":[{$scored,\"calc_type\":\"odd\",\"complexity_score\":1}],\"parameters\":[]")) == "bad_calc_type"
+    assert reason(report("\"calculated_fields\":[{$scored,\"calc_type\":\"lod\",\"complexity_score\":1.0}],\"parameters\":[]")) == "bad_complexity_score"
+    let listed = "[${"\"a\",".repeat(65536)}\"a\"]"
+    assert reason(report("\"calculated_fields\":[],\"parameters\":[{\"caption\":\"c\",\"datatype\":\"d\",\"default_value\":null,\"allowable_values\":$listed}]")) == "item_budget"
+}
+
+test "the report shortens long formulas and lists" {
+    let text = at(report("\"calculated_fields\":[{\"caption\":\"c\",\"formula\":\"${"é".repeat(81)}\",\"referenced_columns\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\"],\"calc_type\":\"lod\",\"complexity_score\":-3}],\"parameters\":[{\"caption\":\"p\",\"datatype\":\"d\",\"default_value\":\"\",\"allowable_values\":[\"v\"]}]"), "report").as_str() ?? ""
+    assert text.contains("\n  - LOD (FIXED/INCLUDE): 1\n")
+    assert text.ends_with("\n\n📊 c\n   Tipo: lod | Complejidad: -3/10\n   Fórmula: ${"é".repeat(77)}...\n   Referencias: 1, 2, 3, 4, 5\n\n${"-".repeat(40)}\nPARÁMETROS:\n${"-".repeat(40)}\n\n🎛️ p\n   Tipo: d\n   Valores: v...")
+}

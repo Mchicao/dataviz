@@ -1,0 +1,184 @@
+namespace dv.service_pbix
+
+priv const X9_PADDING: u64 = 32
+priv const X9_ROOT_BITS: u64 = 12
+priv const X9_ROOT_SIZE: u64 = 4096
+priv const X9_LONG_CODE: u32 = 0xffffffff
+priv const X9_MAX_CODE_BITS: u64 = 27
+priv const X9_FILL: u64 = 28
+priv const X9_ZEROS: u64 = 29
+priv const X9_SAME: u64 = 30
+priv const X9_ROW: u64 = 31
+priv const X9_SMALL_ALPHABET: u64 = 33
+priv const X9_ROW_WIDTH: u64 = 16
+priv const X9_MIN_ZEROS: u64 = 5
+
+pub struct BitReader {
+    data: Vec<u8>
+    at: u64
+    end: u64
+}
+
+priv fn BitReader.peek(reader: BitReader) -> u64 {
+    std.bytes.load_u64_le(reader.data.view_of(), reader.at >> 3) >> (reader.at & 7)
+}
+
+pub fn BitReader.take(mut reader: BitReader, count: u64) -> u64 fails { PbixModelError } {
+    let value = reader.peek() & ((1u64 << count) - 1)
+    reader.at += count
+    if reader.at > reader.end { fail codec_error() }
+    value
+}
+
+priv fn codec_error() -> PbixModelError { invalid("RuntimeError") }
+
+pub struct CodeTable {
+    root: Vec<u32>
+    counts: Vec<u64>
+    symbols: Vec<u32>
+}
+
+priv fn reversed(code: u64, length: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..length { out = (out << 1) | ((code >> i) & 1) }
+    out
+}
+
+priv fn CodeTable.build(lengths: Vec<u8>) -> CodeTable fails { PbixModelError } {
+    let counts = Vec.filled<u64>(X9_MAX_CODE_BITS + 1, 0)
+    let only: u64 = 0
+    let present: u64 = 0
+    for symbol in 0..lengths.len() {
+        let length = lengths[symbol].to_u64()
+        if length > 0 {
+            counts[length] += 1
+            present += 1
+            only = symbol
+        }
+    }
+    if present == 0 { fail codec_error() }
+    if present == 1 {
+        let packed = (only << 4) + lengths[only].to_u64()
+        let entry = ((packed >> 4) << 8) | (packed & 15)
+        return CodeTable { root: Vec.filled<u32>(X9_ROOT_SIZE, entry.to_u32()), counts, symbols: [] }
+    }
+    let open: u64 = 1
+    for length in 1..X9_MAX_CODE_BITS + 1 {
+        open *= 2
+        if counts[length] > open { fail codec_error() }
+        open -= counts[length]
+    }
+    if open != 0 { fail codec_error() }
+    let root = Vec.filled<u32>(X9_ROOT_SIZE, X9_LONG_CODE)
+    let symbols = Vec.with_capacity<u32>(present)
+    let code: u64 = 0
+    for length in 1..X9_MAX_CODE_BITS + 1 {
+        code <<= 1
+        if counts[length] == 0 { continue }
+        for symbol in 0..lengths.len() {
+            if lengths[symbol].to_u64() != length { continue }
+            symbols.push(symbol.to_u32())
+            if length <= X9_ROOT_BITS {
+                let slot = reversed(code, length)
+                while slot < X9_ROOT_SIZE {
+                    root[slot] = ((symbol << 8) | length).to_u32()
+                    slot += 1u64 << length
+                }
+            }
+            code += 1
+        }
+    }
+    CodeTable { root, counts, symbols }
+}
+
+pub fn CodeTable.decode(table: CodeTable, mut reader: BitReader) -> u64 fails { PbixModelError } {
+    let bits = reader.peek()
+    let entry = table.root[bits & (X9_ROOT_SIZE - 1)]
+    if entry != X9_LONG_CODE {
+        reader.at += (entry & 0xff).to_u64()
+        if reader.at > reader.end { fail codec_error() }
+        return (entry >> 8).to_u64()
+    }
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for length in 1..X9_MAX_CODE_BITS + 1 {
+        code |= (bits >> (length - 1)) & 1
+        let count = table.counts[length]
+        if code - first < count {
+            let _ = reader.take(length)?
+            return table.symbols[index + code - first].to_u64()
+        }
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+    fail codec_error()
+}
+
+priv fn small_lengths(mut reader: BitReader) -> Vec<u8> fails { PbixModelError } {
+    let lengths = Vec.with_capacity<u8>(X9_SMALL_ALPHABET)
+    let previous: u64 = 4
+    for _ in 0..X9_SMALL_ALPHABET {
+        if reader.take(1)? == 1 {
+            let next = reader.take(3)?
+            previous = if next >= previous { next + 1 } else { next }
+        }
+        lengths.push(previous.to_u8())
+    }
+    lengths
+}
+
+priv fn stored_lengths(alphabet: u64) -> Vec<u8> {
+    let bits: u64 = 0
+    while alphabet >> (bits + 1) != 0 { bits += 1 }
+    let short = (2u64 << bits) - alphabet
+    let lengths = Vec.with_capacity<u8>(alphabet)
+    for i in 0..alphabet { lengths.push((if i < short { bits } else { bits + 1 }).to_u8()) }
+    lengths
+}
+
+priv fn zero_run(mut reader: BitReader, at: u64, alphabet: u64) -> u64 fails { PbixModelError } {
+    let step = reader.take(2)?
+    let run = X9_MIN_ZEROS + step
+    let more = step == 3
+    loop {
+        if more {
+            step = reader.take(3)?
+            run += step
+        }
+        if at + run > alphabet || (at ^ (at + run)) >= X9_ROW_WIDTH { fail codec_error() }
+        if !more || step != 7 { return run }
+    }
+}
+
+priv fn read_code_table(mut reader: BitReader, alphabet: u64) -> CodeTable fails { PbixModelError } {
+    let kind = reader.take(3)?
+    if kind == 0 { return CodeTable.build(stored_lengths(alphabet))? }
+    if kind != 1 { fail codec_error() }
+    let small = CodeTable.build(small_lengths(mut reader)?)?
+    let lengths = Vec.with_capacity<u8>(alphabet)
+    let previous: u64 = 8
+    while lengths.len() < alphabet {
+        let at = lengths.len()
+        let symbol = small.decode(mut reader)?
+        if symbol <= X9_MAX_CODE_BITS {
+            lengths.push(symbol.to_u8())
+            if symbol != 0 { previous = symbol }
+        } else if symbol == X9_FILL {
+            lengths.push(0)
+            while lengths.len() < alphabet && lengths.len() % X9_ROW_WIDTH != 0 { lengths.push(0) }
+        } else if symbol == X9_ZEROS {
+            for _ in 0..zero_run(mut reader, at, alphabet)? { lengths.push(0) }
+        } else if symbol == X9_SAME {
+            lengths.push(previous.to_u8())
+        } else {
+            if at < X9_ROW_WIDTH { fail codec_error() }
+            let above = lengths[at - X9_ROW_WIDTH].to_u64() + symbol - X9_ROW
+            if above == 0 || above > X9_MAX_CODE_BITS { fail codec_error() }
+            lengths.push(above.to_u8())
+            previous = above
+        }
+    }
+    CodeTable.build(lengths)?
+}

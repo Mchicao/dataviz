@@ -1,0 +1,85 @@
+namespace dv.service_catalog_check
+
+priv struct Seed {
+    tenant: str
+    other: str
+}
+
+priv layer AllowAll: dv.service_catalog.WorkspaceAuthorizer {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_catalog.ResourceRef) fails { dv.service_core.ServiceError } {}
+}
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn refused<T>(move outcome: Result<T, dv.service_core.ServiceError>, status: u16, code: str, name: str) fails { dv.service_core.ServiceError } {
+    match outcome {
+        .Ok(_) => fail dv.service_core.ServiceError.internal("failed: $name: expected $status $code")
+        .Err(problem) => {
+            if problem.status != status || problem.code != code {
+                fail dv.service_core.ServiceError.internal("failed: $name: expected $status $code, got ${problem.status} ${problem.code} '${problem.message}' '${problem.detail}'")
+            }
+        }
+    }
+}
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("bad fixture") }
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn read_text(tenant_id: str, statement: str, params: [sql.Val]) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> { tx.scalar<str>(statement, params)? })?
+    found ?? ""
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(8)? } catch { _ => fail dv.service_core.ServiceError.internal("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn person(id: str, tenant_id: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: id.clone(), tenant_id: tenant_id.clone(), issuer: "https://idp.test", audiences: ["dataviz"], scopes: [.Read, .Write], roles: [],
+        email: .None, expires_at: std.time.Timestamp { ns: std.time.wall_ns() + 3600000000000 },
+    }
+}
+
+priv fn project(tenant: str, id: str) needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store.create_project(dv.service_core.Project {
+        id: id.clone(), tenant_id: tenant.clone(), name: id.clone(), description: .None, created_at: dv.service_core.Moment.now(),
+    })?
+}
+
+priv fn version(tenant: str, project_id: str, id: str, number: i64) needs { sql.Db, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store.create_version(
+        tenant,
+        dv.service_core.Version {
+            id: id.clone(), project_id: project_id.clone(), version_number: number, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        },
+        .None,
+        .None,
+    )?
+}
+
+priv fn role(tenant: str, principal: str, scope: str, resource: str, name: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store_platform.upsert_role_assignment(tenant, principal, scope, resource, name)?
+}
+
+priv fn new_tenant() -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let tenant = unique("catalog-")?
+    dv.store.create_tenant(dv.service_core.Tenant {
+        id: tenant.clone(), name: "Catalog", status: "active", quotas: "{}", created_at: dv.service_core.Moment.now(),
+    })?
+    role(tenant, "owner", "organization", tenant, "owner")?
+    tenant
+}
+
+priv fn seed() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    Seed { tenant: new_tenant()?, other: new_tenant()? }
+}

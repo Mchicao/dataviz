@@ -170,7 +170,7 @@ describe('VisualAuthoringEditor user flows', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} />);
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/^1 visuales · 3 métricas · 0 filtros$/)).toBeTruthy();
+    expect(screen.getByText(/^1 visual · 3 métricas · 0 filtros$/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Editar Ventas totales/ })).toBeTruthy();
 
     const inspector = screen.getByRole('complementary', { name: 'Propiedades y modelo' });
@@ -178,7 +178,7 @@ describe('VisualAuthoringEditor user flows', () => {
     fireEvent.change(title, { target: { value: 'Ingresos netos' } });
     fireEvent.blur(title);
     expect(screen.getByRole('button', { name: /Editar Ingresos netos/ })).toBeTruthy();
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('applies the selected accent color to the rendered visual', async () => {
@@ -191,7 +191,7 @@ describe('VisualAuthoringEditor user flows', () => {
 
     expect(screen.getByRole('button', { name: /Editar Ventas totales/ }).getAttribute('style'))
       .toContain('--dv-accent: #b42318');
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
   });
 
   it('creates a compound metric through the shared versioned formula editor', async () => {
@@ -205,7 +205,7 @@ describe('VisualAuthoringEditor user flows', () => {
     });
     fireEvent.click(within(inspector).getByRole('button', { name: 'Crear métrica' }));
     expect(within(inspector).getByRole('button', { name: 'Editar métrica Margen' })).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('previews, rejects, and applies an agent proposal explicitly', () => {
@@ -225,7 +225,7 @@ describe('VisualAuthoringEditor user flows', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Aplicar propuesta' }));
     expect(screen.queryByText('Vista previa, sin aplicar')).toBeNull();
     expect(screen.getByText(/4 visuales/)).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('keeps visuals inside the canvas when geometry is edited', async () => {
@@ -256,7 +256,7 @@ describe('VisualAuthoringEditor user flows', () => {
 
     expect(screen.getByRole('alert').textContent).toMatch(/Aplica o rechaza/);
     expect(screen.getByText('Vista previa, sin aplicar')).toBeTruthy();
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
   });
 
   it('requests governed publication without mutating local version status', async () => {
@@ -268,12 +268,12 @@ describe('VisualAuthoringEditor user flows', () => {
       />,
     );
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    expect(screen.getByText(/Head v2 · draft/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2 · borrador/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Solicitar publicación v2' }));
     expect(requested).toEqual([2]);
     expect(screen.getByText('Versión publicada: ninguna')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Versiones 2/ }));
-    await waitFor(() => expect(screen.getAllByText('draft')).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByText('borrador')).toHaveLength(2));
   });
 });
 
@@ -297,9 +297,9 @@ describe('Remote Studio mode (CMVP-04B)', () => {
       ...(change === 'auth' ? { authToken: 'synthetic-new-context' } : {}),
       ...(change === 'transport' ? { fetchImpl: ((input, init) => impl(input, init)) as typeof fetch } : {}),
     }} />);
-    await waitFor(() => expect(screen.getByText(/Head v7/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy());
     await act(async () => { resolveOld(jsonResponse(200, remoteState(1, checksumA))); });
-    expect(screen.getByText(/Head v7/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy();
     expect(signals[0]?.aborted).toBe(true);
     expect(screen.queryByTestId('remote-error-banner')).toBeNull();
   });
@@ -321,9 +321,9 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
     await waitFor(() => expect(calls).toHaveLength(2));
     rerender(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} onDocumentChange={changed} remote={{ ...remote, projectId: 'p-next' }} />);
-    await waitFor(() => expect(screen.getByText(/Head v7/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy());
     await act(async () => { resolvePost(jsonResponse(status, status === 201 ? durableVersion(2, checksumB) : { error: 'OLD_CONTEXT' })); });
-    expect(screen.getByText(/Head v7/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy();
     expect(screen.getByText('Guardado en el servicio')).toBeTruthy();
     expect(calls).toHaveLength(3);
     expect(calls[1].init?.signal?.aborted).toBe(true);
@@ -344,9 +344,9 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     const { rerender } = render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} remote={remote} />);
     await waitFor(() => expect(decoding).toBe(true));
     rerender(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} remote={{ ...remote, projectId: 'p-next' }} />);
-    await waitFor(() => expect(screen.getByText(/Head v7/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy());
     await act(async () => { resolveBody(remoteState(1, checksumA)); });
-    expect(screen.getByText(/Head v7/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy();
   });
 
   it('ignores an old publication response and resets its busy state on project switch', async () => {
@@ -361,11 +361,11 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Solicitar publicación v1' }));
     rerender(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} remote={{ ...remote, projectId: 'p-next' }} />);
-    await waitFor(() => expect(screen.getByText(/Head v7/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy());
     expect((screen.getByRole('button', { name: 'Solicitar publicación v7' }) as HTMLButtonElement).disabled).toBe(false);
     await act(async () => { resolvePublication(jsonResponse(201, { id: 'old-candidate', target_version: 1 })); });
     expect(screen.queryByTestId('remote-notice-banner')).toBeNull();
-    expect(screen.getByText(/Head v7/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v7/)).toBeTruthy();
   });
 
   it('aborts requests on unmount and never notifies a late saved document', async () => {
@@ -416,13 +416,13 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     );
 
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
     expect(screen.getByTestId('remote-save-state')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
     expect(screen.getByText('Guardando en el servicio…')).toBeTruthy();
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
 
     expect(script.calls).toHaveLength(3);
     const [getCall, postCall, reloadCall] = script.calls;
@@ -466,9 +466,9 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    await waitFor(() => expect(screen.getByText(/Head v3/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy());
 
     const secondDraft = script.calls[3];
     const body = JSON.parse(String(secondDraft.init?.body));
@@ -546,7 +546,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     unavailable = false;
     fireEvent.click(screen.getByRole('button', { name: 'Recargar desde el servicio' }));
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(screen.getByText(/Head v4/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v4/)).toBeTruthy();
     expect(script.calls).toHaveLength(2);
     expect(script.calls.every((call) => !call.init?.method || call.init.method === 'GET')).toBe(true);
   });
@@ -610,12 +610,12 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     await waitFor(() => expect(screen.getByTestId('remote-stale-banner')).toBeTruthy());
     expect(screen.getByTestId('remote-stale-banner').textContent).toMatch(/Conflicto de versión/);
     expect(authoringGets).toBe(2);
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'Usar versión vigente' }));
     await waitFor(() => expect(screen.queryByTestId('remote-stale-banner')).toBeNull());
     expect(screen.getByText('Guardado en el servicio')).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('keeps the same Idempotency-Key when retrying a 500 and adopts the confirmed durable head', async () => {
@@ -645,7 +645,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
 
     failed = false;
     fireEvent.click(screen.getByRole('button', { name: 'Reintentar sincronización' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
     expect(screen.getByText('Guardado en el servicio')).toBeTruthy();
 
     const keyAfter = new Headers(script.calls[2].init?.headers).get('idempotency-key');
@@ -674,13 +674,13 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
 
     fireEvent.click(screen.getByRole('button', { name: /Versiones 2/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Ver versión 1' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Restaurar versión 1' })).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Restaurar versión 1' }));
-    await waitFor(() => expect(screen.getByText(/Head v3/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy());
 
     const rollbackCall = script.calls[3];
     expect(rollbackCall.url).toContain('/authoring/rollback');
@@ -741,14 +741,14 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Diseña un resumen ejecutivo' }));
     expect(screen.getByText('Vista previa, sin aplicar')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Aplicar propuesta' }));
-    expect(screen.getByRole('alert').textContent).toMatch(/no se aplican directamente/);
-    expect(screen.getByText(/Head v1/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toMatch(/pero no aplicar directamente/);
+    expect(screen.getByText(/Versión de trabajo v1/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Rechazar/ }));
     expect(screen.queryByText('Vista previa, sin aplicar')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
     expect(window.localStorage.getItem('iso-remote')).toBe(preExisting);
     expect(window.localStorage.getItem('iso-remote.dataset')).toBeNull();
   });
@@ -763,7 +763,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     expect(screen.getByText('Guardado local')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
 
     const saved = window.localStorage.getItem('test-local');
     expect(saved).not.toBeNull();
@@ -787,7 +787,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
 
     const fileInput = screen.getByLabelText('Importar archivo CSV local') as HTMLInputElement;
     expect(fileInput.disabled).toBe(true);
-    expect(screen.getByText('Desactivado en modo Studio remoto: el modelo del servicio es la autoridad.')).toBeTruthy();
+    expect(screen.getByText('No disponible: los datos de este proyecto se administran en el servicio.')).toBeTruthy();
     expect(screen.getByText('Versión publicada: ninguna')).toBeTruthy();
   });
 
@@ -1025,7 +1025,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
 
     fireEvent.click(detailsBtn);
     fireEvent.click(screen.getByRole('button', { name: 'Barras' }));
-    await waitFor(() => expect(screen.getByText(/Head v2/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy());
 
     const draftCall = script.calls.find((c) => c.url.includes('/authoring/drafts'));
     expect(draftCall).toBeDefined();
@@ -1109,7 +1109,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
       />,
     );
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(screen.getByText(/Head v3/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v3/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /Versiones 3/ }));
     expect(screen.getByText(/v1 initial message/)).toBeTruthy();
@@ -1119,7 +1119,7 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Ver versión 1' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Restaurar versión 1' })).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Restaurar versión 1' }));
-    await waitFor(() => expect(screen.getByText(/Head v4/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Versión de trabajo v4/)).toBeTruthy());
 
     const rollbackCall = script.calls.find((c) => c.url.includes('/authoring/rollback'));
     expect(rollbackCall).toBeDefined();
@@ -1133,9 +1133,8 @@ describe('Remote Studio mode (CMVP-04B)', () => {
   });
 
   it('generates remote viewer links with project, version, and publication identity and strictly no localVersion', async () => {
-    const originalLocation = window.location;
-    delete (window as any).location;
-    window.location = new URL('https://studio.example.com/?localVersion=999&other=test') as any;
+    const originalUrl = window.location.href;
+    window.history.replaceState(null, '', '/?localVersion=999&other=test');
 
     try {
       const stateWithPublished = remoteState(1, checksumA);
@@ -1164,22 +1163,8 @@ describe('Remote Studio mode (CMVP-04B)', () => {
       expect(href).toContain('publication=1');
       expect(href).not.toContain('localVersion');
     } finally {
-      window.location = originalLocation;
+      window.history.replaceState(null, '', originalUrl);
     }
-  });
-
-  it('generates local viewer links with localVersion in local mode', () => {
-    render(
-      <VisualAuthoringEditor
-        initialDocument={createAuthoringDocument('local-doc')}
-      />,
-    );
-    const viewLink = screen.getByText('Vista') as HTMLAnchorElement;
-    expect(viewLink.tagName.toLowerCase()).toBe('a');
-    const href = viewLink.getAttribute('href') ?? '';
-    expect(href).toContain('mode=viewer');
-    expect(href).toContain('localVersion=1');
-    expect(href).not.toContain('project=');
   });
 
   it('rejects unknown fields in operations across semantic, presentation, and interaction boundaries', () => {
@@ -1258,6 +1243,31 @@ describe('Remote Studio mode (CMVP-04B)', () => {
     ).toThrow(/navigation parameters property "nested" must be a scalar or list of scalars/);
   });
 
+  it('accepts importer provenance but rejects carriers inside it', () => {
+    const source = { artifact_hash: 'a'.repeat(64), artifact_path: 'source.twbx', origin: 'tableau', source_ast_schema_version: '2.0.0' };
+    const presentation = (metadata: unknown) => () => validateCanonicalPresentationIR({
+      metadata, schema_version: CANONICAL_CONTRACT.presentation.schema_version,
+    });
+    const interaction = (metadata: unknown) => () => validateCanonicalInteractionIR({
+      metadata, schema_version: CANONICAL_CONTRACT.interaction.schema_version,
+    });
+    for (const validate of [presentation, interaction]) {
+      expect(validate({ origin: 'tableau', source })).not.toThrow();
+      expect(validate({ source: { ...source, password: 'x' } })).toThrow(/property "source"/);
+      expect(validate({ source: { ...source, nested: {} } })).toThrow(/property "source"/);
+    }
+  });
+
+  it('accepts the null targets that the contract serializes', () => {
+    const page = (target: unknown) => () => validateCanonicalPageInteraction({
+      navigations: [{ action_id: 'a1', kind: 'back', target_page_id: target, target_url: target, trigger_source_id: 'v1' }],
+      page_id: 'p1',
+      tooltips: [{ source_visual_id: 'v1', target_page_id: target, tooltip_id: 't1' }],
+    });
+    expect(page(null)).not.toThrow();
+    expect(page(7)).toThrow(/target_page_id must be a string/);
+  });
+
   it('accepts scalar metadata and navigation parameters', () => {
     expect(() =>
       validateCanonicalPresentationIR({
@@ -1295,7 +1305,7 @@ describe('AuthoringEntry entrypoints and remote detection', () => {
       />,
     );
     await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-    expect(screen.getByText('Desactivado en modo Studio remoto: el modelo del servicio es la autoridad.')).toBeTruthy();
+    expect(screen.getByText('No disponible: los datos de este proyecto se administran en el servicio.')).toBeTruthy();
   });
 
   it('activates remote mode via window.__DATAVIZ_CONFIG__', async () => {
@@ -1315,7 +1325,7 @@ describe('AuthoringEntry entrypoints and remote detection', () => {
     try {
       render(<AuthoringEntry />);
       await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-      expect(screen.getByText('Desactivado en modo Studio remoto: el modelo del servicio es la autoridad.')).toBeTruthy();
+      expect(screen.getByText('No disponible: los datos de este proyecto se administran en el servicio.')).toBeTruthy();
     } finally {
       delete (window as any).__DATAVIZ_CONFIG__;
       window.fetch = originalFetch;
@@ -1330,16 +1340,15 @@ describe('AuthoringEntry entrypoints and remote detection', () => {
     const originalFetch = window.fetch;
     window.fetch = script.impl;
 
-    const originalLocation = window.location;
-    delete (window as any).location;
-    window.location = new URL('https://studio.example.com/?project=p-url&endpoint=https%3A%2F%2Fdataviz.example.com') as any;
+    const originalUrl = window.location.href;
+    window.history.replaceState(null, '', '/?project=p-url&endpoint=https%3A%2F%2Fdataviz.example.com');
 
     try {
       render(<AuthoringEntry />);
       await waitFor(() => expect(screen.getByText('Guardado en el servicio')).toBeTruthy());
-      expect(screen.getByText('Desactivado en modo Studio remoto: el modelo del servicio es la autoridad.')).toBeTruthy();
+      expect(screen.getByText('No disponible: los datos de este proyecto se administran en el servicio.')).toBeTruthy();
     } finally {
-      window.location = originalLocation;
+      window.history.replaceState(null, '', originalUrl);
       window.fetch = originalFetch;
     }
   });

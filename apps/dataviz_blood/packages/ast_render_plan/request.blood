@@ -1,0 +1,331 @@
+namespace dv.ast_render_plan
+
+priv const MAX_LIMIT_DIGITS: u64 = 1300
+priv const MAX_EXPRESSION_DEPTH: u64 = 48
+
+priv struct Zone {
+    name: str
+    attrs: Py
+}
+
+priv struct Dashboard {
+    name: str
+    title: str
+    source: str
+    is_sheet: bool
+    attrs: Py
+    zones: Vec<Zone>
+}
+
+priv struct Worksheet {
+    name: str
+    attrs: Py
+    mark: str
+    forecast: Option<Py>
+    filters: Vec<u64>
+}
+
+priv struct SourceField {
+    name: str
+    logical: str
+    attrs: Py
+    unnamed: Option<Py>
+}
+
+priv struct Datasource {
+    name: str
+    attrs: Py
+    fields: Vec<SourceField>
+}
+
+priv struct Calculation {
+    name: str
+    logical: str
+    attrs: Py
+    grouped: bool
+    unsupported: Option<str>
+}
+
+priv struct Parameter {
+    name: str
+    logical: str
+    attrs: Py
+    secured: bool
+}
+
+priv struct Clause {
+    expression: std.json.Value
+    direction: str
+    limit: str
+}
+
+priv enum TopN {
+    Absent
+    Failed
+    Ranked(Clause)
+}
+
+priv struct SourceFilter {
+    name: str
+    logical: str
+    attrs: Py
+    top_n: TopN
+}
+
+priv struct Action {
+    name: str
+    attrs: Py
+}
+
+priv struct Source {
+    schema_version: str
+    origin_kind: str
+    artifact_path: str
+    artifact_hash: str
+    semantic_schema_version: str
+}
+
+priv struct Request {
+    origin: str
+    today: i64
+    source: Source
+    metrics: std.BTreeMap<str, str>
+    entities: std.BTreeMap<str, str>
+    set_parameters: std.BTreeSet<str>
+    empty_set_parameters: std.BTreeSet<str>
+    empty_set_calculations: std.BTreeSet<str>
+    dashboards: Vec<Dashboard>
+    worksheets: Vec<Worksheet>
+    datasources: Vec<Datasource>
+    calculations: Vec<Calculation>
+    parameters: Vec<Parameter>
+    filters: Vec<SourceFilter>
+    actions: Vec<Action>
+}
+
+priv fn closed(value: std.json.Value, keys: Vec<str>) fails { Fail } {
+    if !value.is_object() || value.len() != keys.len() { fail refused("closed shape") }
+    for key in keys {
+        if value.get_view(key).is_none() { fail refused("closed shape") }
+    }
+}
+
+priv fn take(value: std.json.Value, key: str) -> view std.json.Value from value fails { Fail } {
+    let .Some(found) = value.get_view(key) else { fail refused("member required") }
+    found
+}
+
+priv fn string(value: std.json.Value, key: str) -> str fails { Fail } {
+    let .Some(text) = text_at(value, key) else { fail refused("string required") }
+    text
+}
+
+priv fn flag(value: std.json.Value, key: str) -> bool fails { Fail } {
+    let .Some(found) = take(value, key)?.as_bool() else { fail refused("boolean required") }
+    found
+}
+
+priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { Fail } {
+    let .List(found) = take(value, key)? else { fail refused("array required") }
+    if found.len() > MAX_ITEMS { fail refused("collection bound") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..found.len() { out.push(found.get(i).clone()) }
+    out
+}
+
+priv fn count_of(value: std.json.Value) -> u64 fails { Fail } {
+    let .Number(number) = value else { fail refused("count required") }
+    if number.text == "-0" { return 0 }
+    let parsed: Option<u64> = try std.num.parse_u64(number.text)
+    let .Some(count) = parsed else { fail refused("count required") }
+    count
+}
+
+priv fn mapping(value: std.json.Value) -> Py fails { Fail } {
+    let decoded = decode(value, 0)?
+    if !is_map(decoded) { fail refused("attribute mapping required") }
+    decoded
+}
+
+priv fn attributes(value: std.json.Value) -> Py fails { Fail } { mapping(take(value, "attributes")?)? }
+
+priv fn expression_shape(value: std.json.Value, depth: u64) fails { Fail } {
+    if depth > MAX_EXPRESSION_DEPTH { fail refused("expression depth") }
+    closed(value, ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"])?
+    for key in ["kind", "data_type", "name", "entity", "op"] { let _ = string(value, key)? }
+    let _ = flag(value, "distinct")?
+    let _ = decode(take(value, "value")?, 0)?
+    let .List(children) = take(value, "children")? else { fail refused("array required") }
+    if children.len() > MAX_ITEMS { fail refused("collection bound") }
+    for i in 0..children.len() { expression_shape(children.get(i), depth + 1)? }
+}
+
+priv fn read_top_n(value: std.json.Value) -> TopN fails { Fail } {
+    if value.is_null() { return .Absent }
+    if value is .Str(marker) && marker == "error" { return .Failed }
+    closed(value, ["expression", "direction", "limit"])?
+    let ranking = take(value, "expression")?
+    expression_shape(ranking, 0)?
+    let direction = string(value, "direction")?
+    let limit = string(value, "limit")?
+    if (direction != "asc" && direction != "desc") || limit.len() > MAX_LIMIT_DIGITS || limit.starts_with("0") || !is_ascii_digits(limit) {
+        fail refused("top-n clause")
+    }
+    .Ranked(Clause { expression: ranking.to_owned(), direction, limit })
+}
+
+priv fn read_filter(item: std.json.Value) -> SourceFilter fails { Fail } {
+    closed(item, ["name", "attributes", "top_n"])?
+    let name = string(item, "name")?
+    SourceFilter { name: name.clone(), logical: logical(name), attrs: attributes(item)?, top_n: read_top_n(take(item, "top_n")?)? }
+}
+
+priv fn read_worksheet(item: std.json.Value, filters: u64) -> Worksheet fails { Fail } {
+    closed(item, ["name", "attributes", "mark", "forecast", "filters"])?
+    let raw_forecast = take(item, "forecast")?
+    let forecast: Option<Py> = if raw_forecast.is_null() { .None } else { .Some(mapping(raw_forecast)?) }
+    let indices: Vec<u64> = []
+    for raw in items(item, "filters")? {
+        let index = count_of(raw)?
+        if index >= filters { fail refused("filter index range") }
+        indices.push(index)
+    }
+    Worksheet { name: string(item, "name")?, attrs: attributes(item)?, mark: string(item, "mark")?, forecast, filters: indices }
+}
+
+priv fn read_dashboard(item: std.json.Value) -> Dashboard fails { Fail } {
+    closed(item, ["name", "attributes", "zones"])?
+    let zones: Vec<Zone> = []
+    for raw in items(item, "zones")? {
+        closed(raw, ["name", "attributes"])?
+        zones.push(Zone { name: string(raw, "name")?, attrs: attributes(raw)? })
+    }
+    let name = string(item, "name")?
+    Dashboard { name: name.clone(), title: name.clone(), source: name, is_sheet: false, attrs: attributes(item)?, zones }
+}
+
+priv fn read_field(item: std.json.Value) -> SourceField fails { Fail } {
+    closed(item, ["name", "attributes", "unnamed"])?
+    let raw = items(item, "unnamed")?
+    if raw.len() > 1 { fail refused("unnamed bound") }
+    let unnamed: Option<Py> = if raw.is_empty() { .None } else { .Some(decode(raw[0], 0)?) }
+    let name = string(item, "name")?
+    SourceField { name: name.clone(), logical: logical(name), attrs: attributes(item)?, unnamed }
+}
+
+priv fn read_datasource(item: std.json.Value) -> Datasource fails { Fail } {
+    closed(item, ["name", "attributes", "fields"])?
+    let fields: Vec<SourceField> = []
+    for raw in items(item, "fields")? { fields.push(read_field(raw)?) }
+    Datasource { name: string(item, "name")?, attrs: attributes(item)?, fields }
+}
+
+priv fn read_calculation(item: std.json.Value) -> Calculation fails { Fail } {
+    closed(item, ["name", "attributes", "grouped", "classification"])?
+    let grouped = flag(item, "grouped")?
+    let classification = take(item, "classification")?
+    let unsupported: Option<str> = .None
+    if grouped {
+        if !classification.is_null() { fail refused("grouped classification") }
+    } else {
+        closed(classification, ["supported", "reason"])?
+        let reason = string(classification, "reason")?
+        if !flag(classification, "supported")? { unsupported = .Some(reason) }
+    }
+    let name = string(item, "name")?
+    Calculation { name: name.clone(), logical: logical(name), attrs: attributes(item)?, grouped, unsupported }
+}
+
+priv fn read_parameter(item: std.json.Value) -> Parameter fails { Fail } {
+    closed(item, ["name", "attributes", "secured"])?
+    let name = string(item, "name")?
+    Parameter { name: name.clone(), logical: logical(name), attrs: attributes(item)?, secured: flag(item, "secured")? }
+}
+
+priv fn read_action(item: std.json.Value) -> Action fails { Fail } {
+    closed(item, ["name", "attributes"])?
+    Action { name: string(item, "name")?, attrs: attributes(item)? }
+}
+
+priv fn read_source(item: std.json.Value) -> Source fails { Fail } {
+    closed(item, ["schema_version", "origin_kind", "artifact_path", "artifact_hash", "semantic_schema_version"])?
+    Source {
+        schema_version: string(item, "schema_version")?,
+        origin_kind: string(item, "origin_kind")?,
+        artifact_path: string(item, "artifact_path")?,
+        artifact_hash: string(item, "artifact_hash")?,
+        semantic_schema_version: string(item, "semantic_schema_version")?,
+    }
+}
+
+priv fn read_metrics(mut request: Request, model: std.json.Value) fails { Fail } {
+    for metric in items(model, "metrics")? {
+        closed(metric, ["name", "aggregation", "entity"])?
+        let name = string(metric, "name")?
+        request.metrics.insert(name.clone(), string(metric, "aggregation")?)
+        request.entities.insert(name, string(metric, "entity")?)
+    }
+}
+
+priv fn read_sets(mut request: Request, model: std.json.Value) fails { Fail } {
+    for parameter in items(model, "parameters")? {
+        closed(parameter, ["name", "is_set", "default"])?
+        let state = string(parameter, "default")?
+        if state != "none" && state != "empty" && state != "filled" { fail refused("parameter default state") }
+        if !flag(parameter, "is_set")? { continue }
+        let name = string(parameter, "name")?
+        if state == "empty" { request.empty_set_parameters.insert(name.clone()) }
+        request.set_parameters.insert(name)
+    }
+    for field in items(model, "fields")? {
+        closed(field, ["name", "sets"])?
+        let name = string(field, "name")?
+        let is_empty = false
+        for raw in items(field, "sets")? {
+            let .Some(set) = raw.as_str() else { fail refused("string item required") }
+            if request.empty_set_parameters.contains(set) { is_empty = true }
+        }
+        if is_empty { request.empty_set_calculations.insert(name) }
+    }
+}
+
+priv fn read_today(value: std.json.Value) -> i64 fails { Fail } {
+    let today = count_of(take(value, "today")?)?
+    if today < 1 || today > MAX_ORDINAL.to_u64() { fail refused("today ordinal range") }
+    today.to_i64()
+}
+
+priv fn read_request(value: std.json.Value) -> Request fails { Fail } {
+    closed(value, ["protocol", "origin", "today", "source", "model", "dashboards", "worksheets", "datasources", "calculations", "parameters", "filters", "actions"])?
+    if !is_text_at(value, "protocol", PROTOCOL) { fail refused("protocol") }
+    let model = take(value, "model")?
+    closed(model, ["metrics", "parameters", "fields"])?
+    let request = Request {
+        origin: string(value, "origin")?,
+        today: read_today(value)?,
+        source: read_source(take(value, "source")?)?,
+        metrics: std.BTreeMap.new<str, str>(),
+        entities: std.BTreeMap.new<str, str>(),
+        set_parameters: std.BTreeSet.new<str>(),
+        empty_set_parameters: std.BTreeSet.new<str>(),
+        empty_set_calculations: std.BTreeSet.new<str>(),
+        dashboards: [],
+        worksheets: [],
+        datasources: [],
+        calculations: [],
+        parameters: [],
+        filters: [],
+        actions: [],
+    }
+    read_metrics(mut request, model)?
+    read_sets(mut request, model)?
+    for item in items(value, "filters")? { request.filters.push(read_filter(item)?) }
+    let filters = request.filters.len()
+    for item in items(value, "worksheets")? { request.worksheets.push(read_worksheet(item, filters)?) }
+    for item in items(value, "dashboards")? { request.dashboards.push(read_dashboard(item)?) }
+    for item in items(value, "datasources")? { request.datasources.push(read_datasource(item)?) }
+    for item in items(value, "calculations")? { request.calculations.push(read_calculation(item)?) }
+    for item in items(value, "parameters")? { request.parameters.push(read_parameter(item)?) }
+    for item in items(value, "actions")? { request.actions.push(read_action(item)?) }
+    request
+}

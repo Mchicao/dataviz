@@ -1,0 +1,171 @@
+namespace dv.dataviz_tools_check
+
+priv fn orders() -> Vec<std.json.Value> { dv.dataviz_tools.synthetic_rows() catch { _ => [] } }
+
+priv fn grouped(name: str, page: str, field: str, metric: str) -> str {
+    "{\"name\":\"$name\",\"page\":\"$page\",\"kind\":\"bar\",\"query\":{},\"data_roles\":{\"x\":\"field:$field\",\"y\":\"measure:$metric\"}}"
+}
+
+priv fn total(name: str, page: str, metric: str) -> str {
+    "{\"name\":\"$name\",\"page\":\"$page\",\"kind\":\"kpi\",\"query\":{},\"data_roles\":{\"value\":\"measure:$metric\"}}"
+}
+
+priv fn columns(oracle: std.json.Value, group: str, field: str, metric: str) -> str {
+    let labels: Vec<str> = []
+    let values: Vec<str> = []
+    let held = at(oracle, [group.clone()])
+    for key in dv.dataviz_tools.keys_of(held) {
+        labels.push("\"$key\"")
+        values.push(at(held, [key.clone()]).encode())
+    }
+    "{\"field:$field\":[${std.text.join(labels, ",")}],\"measure:$metric\":[${std.text.join(values, ",")}]}"
+}
+
+priv fn runtime_of(oracle: std.json.Value) -> std.json.Value {
+    let empty = at(oracle, ["row_count"]).as_u64() == .Some(0)
+    let revenue = if empty { "null" } else { at(oracle, ["TotalRevenue"]).encode() }
+    let profit = if empty { "null" } else { at(oracle, ["GrossProfit"]).encode() }
+    let visuals: Vec<str> = [
+        total("r", "p2", "TotalRevenue"), grouped("rc", "p2", "Category", "TotalRevenue"),
+        total("g", "p1", "GrossProfit"), grouped("gm", "p1", "Month", "GrossProfit"),
+    ]
+    let results = "{\"r\":{\"measure:TotalRevenue\":$revenue},\"rc\":${columns(oracle, "revenue_by_category", "Category", "TotalRevenue")},\"g\":{\"measure:GrossProfit\":$profit},\"gm\":${columns(oracle, "profit_by_month", "Month", "GrossProfit")}}"
+    parsed("{\"plan\":{\"visuals\":[${std.text.join(visuals, ",")}]},\"results\":{\"visuals\":$results}}")
+}
+
+priv fn migrated(rows: Vec<std.json.Value>) -> dv.dataviz_tools.Migration fails { dv.dataviz_tools.Failure } {
+    let cases: Vec<str> = []
+    let elapsed: u64 = 1
+    for zone in dv.dataviz_tools.showcase_regions() {
+        let runtime = runtime_of(dv.dataviz_tools.numeric_oracle(rows, zone)?)
+        cases.push("{\"value\":${dv.dataviz_tools.region_json(zone).encode()},\"milliseconds\":[$elapsed,${elapsed + 10}],\"runtime\":${runtime.encode()}}")
+        elapsed += 1
+    }
+    dv.dataviz_tools.Migration {
+        hash: "abc",
+        model: parsed("{}"),
+        presentation: parsed("{\"pages\":[{\"page_id\":\"p1\",\"name\":\"Operations\",\"width\":1120.0,\"height\":630},{\"page_id\":\"p2\",\"name\":\"Overview\",\"width\":1120.0,\"height\":630}]}"),
+        interaction: parsed("{}"),
+        plan: parsed("{\"visuals\":[]}"),
+        results: parsed("{}"),
+        validation: parsed("{\"import_compile_ms\":5,\"datasets\":{\"Orders\":{\"rows\":${dv.dataviz_tools.list(rows).encode()}}},\"cases\":[${std.text.join(cases, ",")}]}"),
+        metadata: parsed("{}"),
+    }
+}
+
+priv fn checks_out(rows: Vec<std.json.Value>, zone: Option<str>, count: u64, revenue: i64, profit: i64) -> bool {
+    let oracle = dv.dataviz_tools.numeric_oracle(rows, zone) catch { _ => return false }
+    at(oracle, ["row_count"]).as_u64() == .Some(count) && at(oracle, ["TotalRevenue"]).as_i64() == .Some(revenue)
+        && at(oracle, ["GrossProfit"]).as_i64() == .Some(profit) && at(oracle, ["grain_unique"]).as_bool() == .Some(true)
+}
+
+test "independent totals and grain follow the actual orders" {
+    let rows = orders()
+    assert rows.len() == 12
+    assert checks_out(rows, .None, 12, 3090, 1460)
+    assert checks_out(rows, .Some("North"), 4, 790, 376)
+    assert checks_out(rows, .Some("South"), 4, 1010, 472)
+    assert checks_out(rows, .Some("West"), 4, 1290, 612)
+    assert checks_out(rows, .Some("Missing"), 0, 0, 0)
+    let north = dv.dataviz_tools.numeric_oracle(rows, .Some("North"))?
+    assert at(north, ["revenue_by_category"]).encode() == "{\"Hardware\":400,\"Services\":300,\"Supplies\":90}"
+    assert at(north, ["profit_by_month"]).encode() == "{\"2026-01\":132,\"2026-02\":180,\"2026-03\":64}"
+    rows[0] = dv.dataviz_tools.with_member(rows[0], "Revenue", dv.dataviz_tools.whole(257))
+    assert checks_out(rows, .Some("North"), 4, 807, 393)
+    rows[0] = dv.dataviz_tools.with_member(rows[0], "OrderId", dv.dataviz_tools.whole(2))
+    let repeated: Option<std.json.Value> = try dv.dataviz_tools.numeric_oracle(rows, .None)
+    assert repeated.is_none()
+}
+
+test "a showcase source keeps five verified cases and its timings" {
+    let rows = orders()
+    let source = dv.dataviz_tools.showcase_source(migrated(rows)?, "RetailOperations.twb", "tableau", rows, 2)?
+    assert at(source, ["cases"]).len() == 5
+    assert at(source, ["cases", "1", "results", "rc", "0"]).encode() == "{\"Category\":\"Hardware\",\"TotalRevenue\":400}"
+    assert at(source, ["cases", "4", "results"]).encode() == "{\"r\":[{\"TotalRevenue\":null}],\"rc\":[],\"g\":[{\"GrossProfit\":null}],\"gm\":[]}"
+    assert at(source, ["timings"]).encode() == "{\"import_compile_ms\":5.0,\"filter_compile_and_query\":{\"samples\":10,\"p50_ms\":8.0,\"p95_ms\":15.0,\"max_ms\":15.0,\"target_ms\":200,\"verdict\":\"pass\"}}"
+    let miscounted: Option<std.json.Value> = try dv.dataviz_tools.showcase_source(migrated(rows)?, "x", "tableau", rows, 3)
+    assert miscounted.is_none()
+    let changed = rows.clone()
+    changed[0] = dv.dataviz_tools.with_member(rows[0], "Units", dv.dataviz_tools.whole(9))
+    let refused: Result<std.json.Value, dv.dataviz_tools.Failure> = try dv.dataviz_tools.showcase_source(migrated(rows)?, "x", "tableau", changed, 2)
+    assert refused is .Err(problem) && problem.text() == "tableau row hydration differs from retained orders"
+}
+
+priv fn result_problem(runtime: std.json.Value, oracle: std.json.Value) -> str {
+    let found: Result<std.json.Value, dv.dataviz_tools.Failure> = try dv.dataviz_tools.check_results(runtime, oracle)
+    if found is .Err(problem) { problem.text() } else { "" }
+}
+
+priv fn altered(runtime: std.json.Value, visual: str, columns: str) -> std.json.Value {
+    let results = at(runtime, ["results"])
+    let visuals = dv.dataviz_tools.with_member(at(results, ["visuals"]), visual, parsed(columns))
+    dv.dataviz_tools.with_member(runtime, "results", dv.dataviz_tools.with_member(results, "visuals", visuals))
+}
+
+test "wrong showcase results are named" {
+    let oracle = dv.dataviz_tools.numeric_oracle(orders(), .Some("North"))?
+    let runtime = runtime_of(oracle)
+    assert result_problem(runtime, oracle) == ""
+    assert result_problem(altered(runtime, "r", "{\"measure:TotalRevenue\":791}"), oracle) == "KPI mismatch: r"
+    assert result_problem(altered(runtime, "gm", "{\"field:Month\":[\"2026-01\"],\"measure:GrossProfit\":[132]}"), oracle) == "Group count mismatch: gm"
+    assert result_problem(altered(runtime, "gm", "{\"field:Month\":[\"2026-01\",\"2026-01\",\"2026-03\"],\"measure:GrossProfit\":[132,132,64]}"), oracle) == "Grouped value mismatch: gm"
+    assert result_problem(altered(runtime, "g", "{}"), oracle) == "Incomplete synthetic source, query or evidence"
+}
+
+test "the web artifact replays each page and refuses failed cases" {
+    let rows = orders()
+    let first = dv.dataviz_tools.showcase_source(migrated(rows)?, "powerbi/RetailOperations.pbip", "power_bi", rows, 2)?
+    let second = dv.dataviz_tools.showcase_source(migrated(rows)?, "RetailOperations.twb", "tableau", rows, 2)?
+    let head = "{\"schema_version\":\"1.0.0\",\"artifact_version\":\"v1\",\"generated_at\":\"now\",\"origin\":\"original_synthetic\",\"source_sha256\":\"${dv.dataviz_tools.SHOWCASE_HASH}\""
+    let web = dv.dataviz_tools.ui_artifact(parsed("$head,\"sources\":[${first.encode()},${second.encode()}]}"))?
+    assert at(web, ["schema_version"]).as_str() == .Some("migration-showcase/1") && at(web, ["id"]).as_str() == .Some("v1")
+    assert at(web, ["examples", "0", "id"]).as_str() == .Some("power-bi") && at(web, ["examples", "1", "id"]).as_str() == .Some("tableau")
+    assert at(web, ["examples", "0", "mappings", "1", "source"]).as_str() == .Some("SUM(Orders[Revenue]) - SUM(Orders[Cost])")
+    assert at(web, ["examples", "0", "evidence", "1", "reference"]).encode() == "{\"source\":\"Demos/migration_showcase/powerbi/RetailOperations.pbip\",\"sha256\":\"abc\",\"timestamp\":\"now\"}"
+    let page = at(web, ["examples", "1", "pages", "0"])
+    assert at(page, ["title"]).encode() == "{\"en\":\"Overview\",\"es\":\"Overview\"}" && at(page, ["width"]).encode() == "1120.0"
+    assert at(page, ["variants"]).len() == 5
+    assert at(page, ["variants", "0", "filter"]).as_str() == .Some("all")
+    assert at(page, ["variants", "1", "sourceValues", "0"]).encode() == "{\"label\":{\"en\":\"Hardware\",\"es\":\"Hardware\"},\"value\":400}"
+    assert dv.dataviz_tools.keys_of(at(page, ["variants", "1", "runtime", "results", "visuals"])) == ["r", "rc"]
+    let failed = std.text.replace(first.encode(), "\"verdict\":\"pass\"}],\"timings\"", "\"verdict\":\"fail\"}],\"timings\"")
+    assert failed != first.encode()
+    let refused: Result<std.json.Value, dv.dataviz_tools.Failure> = try dv.dataviz_tools.ui_artifact(parsed("$head,\"sources\":[$failed,${second.encode()}]}"))
+    assert refused is .Err(problem) && problem.text() == "Cannot export failed numerical cases"
+}
+
+test "showcase arguments are checked before any source is read" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let held = std.test.TempDir.with_prefix("showcase")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let root = held.path()
+        let wrong = invoke(["build-showcase", "--repetitions", "x"])
+        assert wrong.code == 2 && wrong.err.ends_with("argument --repetitions: invalid integer value: 'x'\n")
+        let distinct = "Choose distinct output files outside the source folder.\n"
+        assert invoke(["build-showcase", "--sources", "$root/in", "--output", "$root/a.json", "--ui-output", "$root/a.json"]).err == distinct
+        assert invoke(["build-showcase", "--sources", "$root/in", "--output", "$root/in/a.json", "--ui-output", "$root/b.json"]).err == distinct
+        let places: Vec<str> = ["build-showcase", "--sources", "$root/in", "--output", "$root/a.json", "--ui-output", "$root/b.json"]
+        places.push("--repetitions")
+        places.push("101")
+        assert invoke(places).err == "Repetitions must be between 1 and 100.\n"
+        assert !std.sys.Fs.exists("$root/a.json")? && !std.sys.Fs.exists("$root/in")?
+    }
+}
+
+test "synthetic sources are written once and user changes are kept" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let held = std.test.TempDir.with_prefix("sources")?
+        defer { std.test.TempDir.close_quiet(move held) }
+        let first = "${held.path()}/a"
+        let manifest = dv.dataviz_tools.generate_showcase(first)?
+        assert manifest.len() == 19
+        assert dv.dataviz_tools.generate_showcase("${held.path()}/b")? == manifest
+        assert dv.dataviz_tools.generate_showcase(first)? == manifest
+        assert std.sys.Fs.read_text("$first/powerbi/RetailOperations.SemanticModel/definition/tables/Orders.tmdl")?.contains("Binary.FromText")
+        put(first, "orders.csv", "user change")?
+        let refused: Result<std.json.Value, dv.dataviz_tools.Failure> = try dv.dataviz_tools.generate_showcase(first)
+        assert refused is .Err(problem) && problem.text() == "Synthetic source differs; preserve and review: orders.csv"
+        assert std.sys.Fs.read_text("$first/orders.csv")? == "user change"
+    }
+}

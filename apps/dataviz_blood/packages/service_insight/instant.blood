@@ -1,0 +1,297 @@
+namespace dv.service_insight
+
+priv const NANOS: i64 = 1000000000
+priv const LAST_YEAR: i64 = 262142
+priv const FIRST_YEAR: i64 = -262143
+
+@derive(Copy, Eq, Show)
+pub struct Instant {
+    pub seconds: i64
+    pub nanos: i64
+}
+
+priv struct Scan {
+    text: str
+    at: u64
+}
+
+pub fn Instant.of(at: std.time.Timestamp) -> Instant {
+    let nanos = std.i64.rem_floor(at.ns, NANOS)
+    Instant { seconds: (at.ns - nanos) / NANOS, nanos }
+}
+
+pub fn Instant.now() -> Instant needs { std.sys.Clock } { Instant.of(dv.service_core.Moment.now().at) }
+
+pub fn Instant.is_before(a: Instant, b: Instant) -> bool { a.seconds < b.seconds || a.seconds == b.seconds && a.nanos < b.nanos }
+
+pub fn Instant.plus_seconds(at: Instant, seconds: i64) -> Instant { Instant { seconds: at.seconds + seconds, nanos: at.nanos } }
+
+pub fn Instant.earlier(a: Instant, b: Instant) -> Instant { if b.is_before(a) { b } else { a } }
+
+priv struct Civil {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+}
+
+priv fn civil(seconds: i64) -> Civil {
+    let clock = std.i64.rem_floor(seconds, 86400)
+    let shifted = (seconds - clock) / 86400 + 719468
+    let day_of_era = std.i64.rem_floor(shifted, 146097)
+    let era = (shifted - day_of_era) / 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted_month = (5 * day_of_year + 2) / 153
+    let month = if shifted_month < 10 { shifted_month + 3 } else { shifted_month - 9 }
+    Civil {
+        year: year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 }),
+        month,
+        day: day_of_year - (153 * shifted_month + 2) / 5 + 1,
+        hour: clock / 3600,
+        minute: clock % 3600 / 60,
+        second: clock % 60,
+    }
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let year_of_era = std.i64.rem_floor(y, 400)
+    let era = (y - year_of_era) / 400
+    let shifted_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1
+    era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468
+}
+
+priv fn padded(value: i64, width: u64) -> str {
+    let digits = "${if value < 0 { -value } else { value }}"
+    let out = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn year_text(year: i64) -> str {
+    if year >= 0 && year <= 9999 { padded(year, 4) } else { "${if year < 0 { "-" } else { "+" }}${padded(year, 4)}" }
+}
+
+priv fn seconds_and_micros(at: Instant) -> str {
+    let parts = civil(at.seconds)
+    let second = parts.second + at.nanos / NANOS
+    let out = "${year_text(parts.year)}-${padded(parts.month, 2)}-${padded(parts.day, 2)}T${padded(parts.hour, 2)}:${padded(parts.minute, 2)}:${padded(second, 2)}"
+    let micros = at.nanos % NANOS / 1000
+    if micros != 0 { out.push(".${padded(micros, 6)}") }
+    out
+}
+
+pub fn Instant.iso(at: Instant) -> str { "${seconds_and_micros(at)}+00:00" }
+
+pub fn Instant.zulu(at: Instant) -> str { "${seconds_and_micros(at)}Z" }
+
+priv fn compact_stamp(at: Instant) -> str {
+    let parts = civil(at.seconds)
+    let year = if parts.year < 0 { "-${padded(parts.year, 3)}" } else { padded(parts.year, 4) }
+    "$year${padded(parts.month, 2)}${padded(parts.day, 2)}${padded(parts.hour, 2)}${padded(parts.minute, 2)}${padded(parts.second, 2)}${padded(at.nanos / 1000, 6)}"
+}
+
+priv fn zulu_value(at: Instant) -> std.json.Value { text_value(at.zulu()) }
+
+priv fn optional_zulu(at: Option<Instant>) -> std.json.Value { if at is .Some(found) { zulu_value(found) } else { .Null } }
+
+priv fn iso_value(at: Instant) -> std.json.Value { text_value(at.iso()) }
+
+priv fn optional_iso(at: Option<Instant>) -> std.json.Value { if at is .Some(found) { iso_value(found) } else { .Null } }
+
+priv fn Scan.peek(scan: Scan) -> u8 { if scan.at < scan.text.len() { scan.text.byte(scan.at) } else { 0 } }
+
+priv fn Scan.skip_space(mut scan: Scan, colons: bool) {
+    while scan.at < scan.text.len() {
+        let c = std.text.scalar_at(scan.text, scan.at)
+        if !is_whitespace(c) && !(colons && c == ':') { return }
+        scan.at += std.text.scalar_len(scan.text.byte(scan.at))
+    }
+}
+
+priv fn Scan.number(mut scan: Scan, width: u64) -> Option<i64> {
+    let out: i64 = 0
+    let taken: u64 = 0
+    while taken < width && scan.at < scan.text.len() && std.text.is_ascii_digit(scan.text.byte(scan.at)) {
+        if out > 100000000000 { return .None }
+        out = out * 10 + (scan.text.byte(scan.at) - '0').to_i64()
+        taken += 1
+        scan.at += 1
+    }
+    if taken == 0 { .None } else { .Some(out) }
+}
+
+priv fn Scan.literal(mut scan: Scan, wanted: u8) -> bool {
+    scan.skip_space(false)
+    if scan.at >= scan.text.len() || scan.peek() != wanted { return false }
+    scan.at += 1
+    true
+}
+
+priv fn Scan.item(mut scan: Scan, width: u64) -> Option<i64> {
+    scan.skip_space(false)
+    scan.number(width)
+}
+
+priv fn Scan.year(mut scan: Scan) -> Option<i64> {
+    scan.skip_space(false)
+    let sign = scan.peek()
+    if sign != '-' && sign != '+' { return scan.number(4) }
+    scan.at += 1
+    let .Some(value) = scan.number(20) else { return .None }
+    .Some(if sign == '-' { -value } else { value })
+}
+
+priv fn Scan.fraction(mut scan: Scan) -> Option<i64> {
+    if scan.peek() != '.' { return .Some(0) }
+    scan.at += 1
+    let from = scan.at
+    let .Some(value) = scan.number(9) else { return .None }
+    let out = value
+    for _ in scan.at - from..9 { out = out * 10 }
+    while scan.at < scan.text.len() && std.text.is_ascii_digit(scan.text.byte(scan.at)) { scan.at += 1 }
+    .Some(out)
+}
+
+priv fn Scan.two_digits(mut scan: Scan) -> Option<i64> {
+    let from = scan.at
+    let value = scan.number(2)
+    if scan.at - from == 2 { value } else { .None }
+}
+
+priv fn Scan.offset(mut scan: Scan, relaxed: bool) -> Option<i64> {
+    let sign = scan.peek()
+    if sign == 'Z' || sign == 'z' {
+        scan.at += 1
+        return .Some(0)
+    }
+    if scan.at >= scan.text.len() { return .None }
+    let negative = false
+    if scan.text[scan.at..].starts_with("\u{2212}") {
+        negative = true
+        scan.at += 3
+    } else if sign == '+' || sign == '-' {
+        negative = sign == '-'
+        scan.at += 1
+    } else {
+        return .None
+    }
+    let .Some(hours) = scan.two_digits() else { return .None }
+    if relaxed { scan.skip_space(true) } else if !(scan.peek() == ':') { return .None } else { scan.at += 1 }
+    let left = scan.text.len() - scan.at
+    let minutes: i64 = 0
+    if left >= 2 {
+        let .Some(found) = scan.two_digits() else { return .None }
+        minutes = found
+    } else if left == 1 || !relaxed {
+        return .None
+    }
+    if minutes > 59 || hours > 23 { return .None }
+    let total = hours * 3600 + minutes * 60
+    .Some(if negative { -total } else { total })
+}
+
+priv struct Fields {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    nanos: i64
+    offset: i64
+}
+
+priv fn assembled(parts: Fields) -> Option<Instant> {
+    if parts.year < FIRST_YEAR || parts.year > LAST_YEAR || parts.month < 1 || parts.month > 12 { return .None }
+    if parts.day < 1 || parts.day > days_in_month(parts.year, parts.month) { return .None }
+    if parts.hour > 23 || parts.minute > 59 || parts.second > 60 { return .None }
+    let leap = parts.second == 60
+    let second = if leap { 59 } else { parts.second }
+    let days = days_from_civil(parts.year, parts.month, parts.day)
+    .Some(Instant {
+        seconds: days * 86400 + parts.hour * 3600 + parts.minute * 60 + second - parts.offset,
+        nanos: parts.nanos + (if leap { NANOS } else { 0 }),
+    })
+}
+
+priv fn has_strict_shape(text: str) -> bool {
+    if text.len() < 19 { return false }
+    for i in 0..19u64 {
+        let b = text.byte(i)
+        let ok = match i {
+            4 | 7 => b == '-',
+            10 => b == 't' || b == 'T' || b == ' ',
+            13 | 16 => b == ':',
+            _ => std.text.is_ascii_digit(b),
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn Instant.parse(text: str) -> Option<Instant> {
+    if !has_strict_shape(text) { return .None }
+    parse_parts(text, false)
+}
+
+priv fn parse_relaxed(text: str) -> Option<Instant> { parse_parts(text, true) }
+
+priv fn names_utc(text: str, at: u64) -> bool {
+    text.len() - at >= 3 && (text.byte(at) | 32) == 'u' && (text.byte(at + 1) | 32) == 't' && (text.byte(at + 2) | 32) == 'c'
+}
+
+priv fn parse_parts(text: str, relaxed: bool) -> Option<Instant> {
+    let scan = Scan { text: text.clone(), at: 0 }
+    let .Some(year) = scan.year() else { return .None }
+    if !scan.literal('-') { return .None }
+    let .Some(month) = scan.item(2) else { return .None }
+    if !scan.literal('-') { return .None }
+    let .Some(day) = scan.item(2) else { return .None }
+    let separator = scan.peek()
+    if separator != 't' && separator != 'T' && separator != ' ' { return .None }
+    scan.at += 1
+    let .Some(hour) = scan.item(2) else { return .None }
+    if !scan.literal(':') { return .None }
+    let .Some(minute) = scan.item(2) else { return .None }
+    if !scan.literal(':') { return .None }
+    let .Some(second) = scan.item(2) else { return .None }
+    let .Some(nanos) = scan.fraction() else { return .None }
+    if relaxed { scan.skip_space(false) }
+    let offset: i64 = 0
+    if relaxed && names_utc(text, scan.at) {
+        scan.at += 3
+    } else {
+        let .Some(found) = scan.offset(relaxed) else { return .None }
+        offset = found
+    }
+    if relaxed { scan.skip_space(false) }
+    if scan.at != text.len() { return .None }
+    assembled(Fields { year, month, day, hour, minute, second, nanos, offset })
+}
+
+impl sql.FromVal for Instant {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(text) = v.as_str() else { fail sql.Error.Decode }
+        let whole = text.to_owned()
+        if whole.len() >= 3 {
+            let sign = whole.byte(whole.len() - 3)
+            if sign == '+' || sign == '-' { whole.push(":00") }
+        }
+        Instant.parse(whole) ?? fail sql.Error.Decode
+    }
+}
+
+priv fn instant_param(at: Instant) -> sql.Val { sql.text(at.iso()) }
+
+priv fn optional_instant_param(at: Option<Instant>) -> sql.Val { if at is .Some(found) { instant_param(found) } else { sql.null() } }

@@ -1,0 +1,93 @@
+namespace dv.dataviz_server_check
+
+priv struct Seed {
+    tenant: str
+    project: str
+    version: str
+    checksum: str
+}
+
+priv struct Login {
+    role: str
+    url: str
+}
+
+priv fn failed(problem: dv.service_core.ServiceError) -> Failed { Failed { what: "${problem.status} ${problem.code}: ${problem.message} ${problem.detail}" } }
+
+priv fn stored<T>(move outcome: Result<T, dv.service_core.ServiceError>) -> T fails { Failed } {
+    match move outcome {
+        .Ok(found) => found,
+        .Err(problem) => fail failed(problem),
+    }
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { Failed } {
+    let raw = std.sys.Random.bytes(12) catch { _ => fail Failed { what: "random" } }
+    "$prefix${std.enc.hex_str(raw)}"
+}
+
+priv fn changed_rows(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) needs { sql.Db } fails { Failed } {
+    let _ = stored(try changed_rows(tenant_id, statement, params))?
+}
+
+priv fn seed_version(checksum: str, semantic: std.json.Value, presentation: std.json.Value, interaction: std.json.Value) -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Failed } {
+    let run = unique("")?
+    let now = dv.service_core.Moment.now()
+    let seed = Seed { tenant: "server_t_$run", project: "server_p_$run", version: "server_p_$run-v1", checksum: checksum.clone() }
+    stored(try dv.store.create_tenant(dv.service_core.Tenant {
+        id: seed.tenant.clone(), name: "Server tenant", status: "active", quotas: "{}", created_at: now,
+    }))?
+    stored(try dv.store.create_project(dv.service_core.Project {
+        id: seed.project.clone(), tenant_id: seed.tenant.clone(), name: "Server project", description: .None, created_at: now,
+    }))?
+    change(
+        seed.tenant,
+        "INSERT INTO versions(tenant_id,project_id,id,version_number,checksum,is_active,semantic_model,presentation_ir,interaction_ir,created_by,created_at) VALUES ($$1,$$2,$$3,1,$$4,true,$$5,$$6,$$7,'human:author',now())",
+        [
+            sql.text(seed.tenant), sql.text(seed.project), sql.text(seed.version), sql.text(checksum),
+            dv.store_platform.json_param(semantic), dv.store_platform.json_param(presentation), dv.store_platform.json_param(interaction),
+        ],
+    )?
+    seed
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Failed } {
+    seed_version(
+        std.text.repeat("1", 64),
+        value("{\"schema_version\":\"2.0.0\",\"name\":\"Test\",\"entities\":[],\"relationships\":[],\"metrics\":[],\"parameters\":[],\"filters\":[],\"rls_intents\":[]}"),
+        value("{\"pages\":[{\"page_id\":\"page-1\",\"visuals\":[]}]}"), value("{\"pages\":[]}"),
+    )?
+}
+
+priv fn grant_role(seed: Seed, who: str, role: str) needs { sql.Db } fails { Failed } {
+    stored(try dv.store_platform.upsert_role_assignment(seed.tenant, who, "project", seed.project, role))?
+}
+
+priv fn revoke_role(seed: Seed, who: str) needs { sql.Db } fails { Failed } {
+    stored(try dv.store_platform.delete_role_assignment(seed.tenant, who, "project", seed.project))?
+}
+
+priv fn define(statement: str) needs { sql.Db } fails { Failed } {
+    let _ = sql.exec(statement, []) catch { _ => fail Failed { what: "a role statement was refused" } }
+}
+
+priv fn create_login(admin_url: str) -> Login needs { sql.Db, std.sys.Random } fails { Failed } {
+    let role = unique("dv_server_check_")?
+    let phrase = unique("")?
+    let at = std.text.find_byte_in(admin_url, 0, admin_url.len(), '@')
+    if at == admin_url.len() { fail Failed { what: "the test address names no host" } }
+    define("CREATE ROLE $role LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '$phrase'")?
+    define("GRANT USAGE ON SCHEMA public TO $role")?
+    define("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO $role")?
+    define("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO $role")?
+    Login { url: "postgresql://$role:$phrase@${admin_url[at + 1..admin_url.len()]}", role }
+}
+
+priv fn drop_login(login: Login) needs { sql.Db } fails { Failed } {
+    define("DROP OWNED BY ${login.role}")?
+    define("DROP ROLE ${login.role}")?
+}

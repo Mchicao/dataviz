@@ -25,8 +25,8 @@ function DataStatus({ evidence, t }: { evidence: DataEvidence; t: Copy }) {
 function Inspection({ before, after, t }: { before: unknown; after: unknown; t: Copy }) {
   return <details><summary>{t.details}</summary><div className="dv-publication-pair"><div><h4>{t.before}</h4><pre>{JSON.stringify(before ?? null, null, 2)}</pre></div><div><h4>{t.after}</h4><pre>{JSON.stringify(after ?? null, null, 2)}</pre></div></div></details>;
 }
-function IRReview({ review, t }: { review: PublicationReview; t: Copy }) {
-  const { base, target } = review.diff;
+type ReviewSnapshot = Pick<PublicationReview['diff']['target'], 'ir'>;
+export function IRReview({ base, target, t }: { base: ReviewSnapshot | null; target: ReviewSnapshot; t: Copy }) {
   const semanticChanges = base ? diff(base.ir.semantic, target.ir.semantic).changes : [];
   return <section><h3>{t.ir}</h3>
     <h4>{t.semantic}</h4>
@@ -55,7 +55,7 @@ function ReviewEvidence({ review, t }: { review: PublicationReview; t: Copy }) {
         return <tr key={name}><th scope="row">{name}</th><td>{change ? <>{t[change.change]}{change.changed_fields.length > 0 && <ul>{change.changed_fields.map((field) => <li key={field}>{t[field]}</li>)}</ul>}</> : t.unverifiable}</td><td><SourceCell source={base?.data.sources.find((source) => source.datasource === name)} t={t} /></td><td><SourceCell source={target.data.sources.find((source) => source.datasource === name)} t={t} /></td></tr>;
       })}</tbody></table></div>}
     </section>
-    <IRReview review={review} t={t} />
+    <IRReview base={base} target={target} t={t} />
     <details><summary>{t.hashes}</summary><dl><dt>diff_sha256</dt><dd><code>{review.diff_sha256}</code></dd><dt>target_checksum</dt><dd><code>{review.candidate.target_checksum}</code></dd></dl></details>
   </>;
 }

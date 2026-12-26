@@ -1,0 +1,256 @@
+namespace dv.powerbi_compiler
+
+priv struct Output {
+    presentation: std.json.Value
+    interaction: std.json.Value
+    body: std.json.Value
+    notes: Vec<str>
+}
+
+priv fn is_filter(node: Node) -> bool { node.kind == "filter" && node.tag == "filter" }
+
+priv fn first_duplicate(names: Vec<str>) -> Option<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    for name in names {
+        if seen.contains(name) { return .Some(name.clone()) }
+        seen.insert(name.clone(), ())
+    }
+    .None
+}
+
+priv fn source_json(source: Source) -> std.json.Value {
+    object_json([
+        ("origin", text_json(source.origin)),
+        ("artifact_path", text_json(source.artifact_path)),
+        ("artifact_hash", text_json(source.artifact_hash)),
+        ("source_ast_schema_version", text_json(source.schema_version)),
+    ])
+}
+
+priv fn page_json(page: Page, blocked: std.BTreeMap<str, str>) -> std.json.Value {
+    let visuals: Vec<std.json.Value> = []
+    for visual in page.visuals { visuals.push(presentation_visual_json(visual.presentation, blocked.get_cloned(visual.spec.name))) }
+    object_json([
+        ("page_id", text_json(page.page_id)),
+        ("name", text_json(if page.name.is_empty() { page.page_id } else { page.name })),
+        ("display_name", text_json(page.name)),
+        ("is_hidden", bool_json(false)),
+        ("width", float_json(page.width)),
+        ("height", float_json(page.height)),
+        ("theme", theme()),
+        ("accessibility", accessibility()),
+        ("visuals", list_json(visuals)),
+        ("properties", object_json([("page_id", text_json(page.page_id))])),
+    ])
+}
+
+priv fn check_page_names(pages: Vec<Page>, tables: Tables) fails { Fail } {
+    let ids: Vec<str> = []
+    for page in pages { ids.push(page.page_id.clone()) }
+    if first_duplicate(ids) is .Some(name) { fail value_error("Duplicate page_id detected: ${repr(tables, name)}") }
+    for page in pages {
+        let names: Vec<str> = []
+        for visual in page.visuals { names.push(visual.spec.name.clone()) }
+        if first_duplicate(names) is .Some(name) { fail value_error("Duplicate visual_id ${repr(tables, name)} in page ${repr(tables, page.page_id)}") }
+    }
+}
+
+priv fn presentation_json(request: Request, pages: Vec<Page>, blocked: std.BTreeMap<str, str>) -> std.json.Value {
+    let shown: Vec<std.json.Value> = []
+    for page in pages { shown.push(page_json(page, blocked)) }
+    object_json([
+        ("schema_version", text_json("1.0.0")),
+        ("doc_id", text_json(request.doc_name)),
+        ("title", text_json(request.doc_name)),
+        ("theme", theme()),
+        ("pages", list_json(shown)),
+        ("metadata", object_json([("origin", text_json(request.origin)), ("source", source_json(request.source))])),
+    ])
+}
+
+priv fn interaction_page_json(page: Page) -> std.json.Value {
+    let rules: Vec<std.json.Value> = []
+    for rule in page.rules { rules.push(rule_json(rule)) }
+    object_json([
+        ("page_id", text_json(page.page_id)),
+        ("selections", list_json([])),
+        ("filters", conditions_json(page.conditions)),
+        ("cross_filters", list_json(rules)),
+        ("drills", list_json(page.drills.clone())),
+        ("tooltips", list_json([])),
+        ("navigations", list_json(page.navigations.clone())),
+    ])
+}
+
+priv fn interaction_document(request: Request, pages: Vec<Page>, global_filters: Vec<Cond>, preserved: u64) -> std.json.Value {
+    let shown: Vec<std.json.Value> = []
+    for page in pages { shown.push(interaction_page_json(page)) }
+    object_json([
+        ("schema_version", text_json("1.1.0")),
+        ("doc_id", text_json(request.doc_name)),
+        ("global_filters", conditions_json(global_filters)),
+        ("pages", list_json(shown)),
+        ("metadata", object_json([
+            ("origin", text_json(request.origin)),
+            ("source", source_json(request.source)),
+            ("raw_filters_preserved", count_json(preserved)),
+        ])),
+    ])
+}
+
+priv fn visual_entry(spec: Spec, visual: PresVisual, query: std.json.Value) -> std.json.Value {
+    let roles = members()
+    for entry in spec.roles { put_text(mut roles, entry.role, entry.reference) }
+    let entry = members()
+    put_text(mut entry, "name", spec.name)
+    put_text(mut entry, "kind", spec.kind)
+    put(mut entry, "data_roles", finish(move roles))
+    put_text(mut entry, "page", spec.page)
+    put_text(mut entry, "title", spec.title)
+    put(mut entry, "geometry", placed_geometry(spec.geometry))
+    put(mut entry, "query", query.clone())
+    put(mut entry, "forecast", .Null)
+    if spec.format_string is .Some(format) { put_text(mut entry, "format_string", format) }
+    if spec.kind == "shape" {
+        put_text(mut entry, "liveness_policy", "decorative")
+        put(mut entry, "shape", at(visual.properties, ["shape"]))
+    }
+    if has(visual.properties, "custom_visual_spec") { put(mut entry, "custom_spec", at(visual.properties, ["custom_visual_spec"])) }
+    if spec.kind == "image" {
+        put_text(mut entry, "liveness_policy", "decorative")
+        if has(visual.properties, "image") { put(mut entry, "image", at(visual.properties, ["image"])) }
+    }
+    let drawn = finish(move entry)
+    dv.render_plan.apply_display(mut drawn, visual.properties)
+    let planned = dv.render_plan.analysis_plan(drawn)
+    if has(visual.properties, "analysis_target") { set_member(mut planned, "analysis_target", at(visual.properties, ["analysis_target"])) }
+    planned
+}
+
+priv fn plan_visuals(request: Request, pages: Vec<Page>, global_filters: Vec<Cond>, mut state: State) -> Vec<std.json.Value> fails { Fail } {
+    let lookup = build_lookup(request.model)
+    let page_filters: Vec<PageFilters> = []
+    let latest = std.BTreeMap.new<str, (u64, u64)>()
+    for p in 0..pages.len() {
+        page_filters.push(PageFilters { page_id: pages[p].page_id.clone(), conditions: pages[p].conditions.clone() })
+        for v in 0..pages[p].visuals.len() { latest.insert(pages[p].visuals[v].spec.name.clone(), (p, v)) }
+    }
+    let planned: Vec<std.json.Value> = []
+    for page in pages {
+        for entry in page.visuals {
+            if is_undrawn(entry.spec) { continue }
+            let .Some(position) = latest.get_cloned(entry.spec.name) else { fail rejected("missing_presentation_visual") }
+            let visual = pages[position.0].visuals[position.1].presentation.clone()
+            let unavailable = state.blocked.contains(visual.visual_id)
+            let query = snapshot(request, lookup, visual, entry.spec.page, global_filters, page_filters, unavailable, mut state.work) catch {
+                Fail { class, message } => {
+                    if class != "ValueError" { fail Fail { class, message } }
+                    note(mut state, "${entry.spec.name}: executable PBIR query unavailable: $message")
+                    .Null
+                }
+            }
+            planned.push(visual_entry(entry.spec, visual, query))
+        }
+    }
+    planned
+}
+
+priv fn report_filters(request: Request, pages: Vec<Page>, subtree: std.BTreeMap<u64, ()>, mut state: State) -> Vec<Cond> fails { Fail } {
+    let scope = FilterScopeArgs { scope: "workbook", targets: [], interactive: false, filter_id: "" }
+    let filters: Vec<Cond> = []
+    for i in 0..request.nodes.len() {
+        if !is_filter(request.nodes[i]) || subtree.contains(i) { continue }
+        if filter_conditions(request.nodes[i], scope, request.tables, mut state)? is .Some(lowered) {
+            for condition in lowered { filters.push(condition.clone()) }
+        } else {
+            for page in pages {
+                for visual in page.visuals { block(mut state, visual.spec.name, "report filter has no exact query translation") }
+            }
+        }
+        record_raw(request.nodes[i], i, "", .None, mut state)
+    }
+    filters
+}
+
+priv fn counts_json(request: Request, pages: Vec<u64>) -> std.json.Value {
+    let visuals: u64 = 0
+    let filters: u64 = 0
+    for page in pages { visuals += children_of(request, page, "visual").len() }
+    for node in request.nodes { if is_filter(node) { filters += 1 } }
+    object_json([("pages", count_json(pages.len())), ("visuals", count_json(visuals)), ("filters", count_json(filters))])
+}
+
+priv fn body_json(request: Request, page_indices: Vec<u64>, move visuals: Vec<std.json.Value>, interactions: Vec<InteractionSpec>, state: State) -> std.json.Value {
+    let shown: Vec<std.json.Value> = []
+    for spec in interactions { shown.push(interaction_json(spec)) }
+    let limits: Vec<str> = []
+    for limit in LIMITS { limits.push(limit.clone()) }
+    let model = object_json([
+        ("name", text_json(request.model.name)),
+        ("schema_version", text_json(request.model.schema_version)),
+        ("entities", count_json(request.model.entities.len())),
+        ("metrics", count_json(request.model.metrics.len())),
+        ("parameters", count_json(request.model.parameters.len())),
+        ("relationships", count_json(request.model.relationships)),
+    ])
+    object_json([
+        ("schema_version", text_json("2.1.0")),
+        ("visuals", list_json(visuals)),
+        ("interactions", list_json(shown)),
+        ("description", text_json("Power BI SourceAST-derived neutral DataVIZ render plan")),
+        ("metadata", object_json([
+            ("source", source_json(request.source)),
+            ("model", model),
+            ("source_counts", counts_json(request, page_indices)),
+            ("raw_filters_preserved", list_json(state.preserved.clone())),
+            ("diagnostics", text_list(state.notes)),
+            ("limits", text_list(limits)),
+        ])),
+    ])
+}
+
+priv fn compile(request: Request, work: Work) -> Output fails { Fail } {
+    let state = State { notes: request.semantic_notes.clone(), blocked: std.BTreeMap.new<str, str>(), preserved: [], work }
+    let index = build_index(request, mut state.work)?
+    let page_indices: Vec<u64> = []
+    let page_ids = std.BTreeMap.new<str, ()>()
+    for i in 0..request.nodes.len() {
+        if request.nodes[i].kind == "page" && request.nodes[i].tag == "page" {
+            page_indices.push(i)
+            page_ids.insert(page_id_of(request.nodes[i]), ())
+        }
+        if request.nodes[i].tag == "security_role" {
+            note(mut state, "source security role ${repr(request.tables, request.nodes[i].name)} requires explicit RLS translation review; it is preserved in SourceAST and not lowered as a report filter")
+        }
+    }
+    let toggles = read_toggles(request, page_indices, mut state.work)?
+    let interactions: Vec<InteractionSpec> = []
+    let subtree = std.BTreeMap.new<u64, ()>()
+    let pages: Vec<Page> = []
+    for page_index in page_indices {
+        pages.push(compile_page(request, index, page_index, page_ids, toggles, mut interactions, mut subtree, mut state)?)
+    }
+    let global_filters = report_filters(request, pages, subtree, mut state)?
+    check_page_names(pages, request.tables)?
+    let presentation = presentation_json(request, pages, state.blocked)
+    let filter_ids: Vec<str> = []
+    for condition in global_filters { filter_ids.push(condition.filter_id.clone()) }
+    if first_duplicate(filter_ids) is .Some(name) { fail value_error("Duplicate global filter_id detected: ${repr(request.tables, name)}") }
+    let interaction = interaction_document(request, pages, global_filters, state.preserved.len())
+    let visuals = plan_visuals(request, pages, global_filters, mut state)?
+    let names: Vec<str> = []
+    let undrawn = std.BTreeMap.new<str, ()>()
+    for page in pages {
+        for visual in page.visuals {
+            names.push(visual.spec.name.clone())
+            if is_undrawn(visual.spec) { undrawn.insert(visual.spec.name.clone(), ()) }
+        }
+    }
+    let drawn: Vec<InteractionSpec> = []
+    for rule in interactions {
+        if !undrawn.contains(rule.source) && !undrawn.contains(rule.target) { drawn.push(rule.clone()) }
+    }
+    if first_duplicate(names) is .Some(name) { fail value_error("duplicate visual name: ${repr(request.tables, name)}") }
+    let body = body_json(request, page_indices, move visuals, drawn, state)
+    Output { presentation, interaction, body, notes: state.notes.clone() }
+}

@@ -1,0 +1,360 @@
+namespace dv.pbir_importer
+
+priv struct Identity {
+    columns: std.BTreeMap<str, Vec<(str, str)>>
+    measures: std.BTreeMap<str, Vec<str>>
+    metric_counts: std.BTreeMap<str, u64>
+    parameters: std.BTreeSet<str>
+    formats: std.BTreeMap<(str, str), str>
+}
+
+priv struct Bridge {
+    identity: Identity
+    tokens: FieldTokens
+    shadows: std.BTreeSet<str>
+    metric_formats: std.BTreeMap<str, str>
+}
+
+priv struct ModelParts {
+    identity: Identity
+    entities: Vec<std.json.Value>
+    metrics: Vec<std.json.Value>
+    parameters: Vec<std.json.Value>
+}
+
+priv fn has_empty_filters(v: std.json.Value) -> bool { !has(v, "filters") || (get(v, "filters").is_array() && length(v, "filters") == 0) }
+
+priv fn check_filters(v: std.json.Value) fails { Error } {
+    let config = get(v, "filterConfig")
+    if has(v, "filterConfig") && !config.is_object() { fail .Refused("filterConfig must be an object") }
+    if !has_empty_filters(v) || !has_empty_filters(config) { fail .Refused("presentation filters are outside the experimental bridge") }
+}
+
+priv fn reject_imported_filters(mut budget: CompileBudget, v: std.json.Value, depth: u64) fails { Error } {
+    visit(mut budget, depth)?
+    if s(v, "kind") == "filter" { fail .Refused("source filter nodes are outside the experimental bridge") }
+    let raw = get(v, "raw_payload")
+    check_filters(v)?
+    check_filters(raw)?
+    check_filters(get(raw, "visual"))?
+    if v.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { reject_imported_filters(mut budget, items.get(items.len() - 1 - i), depth + 1)? }
+    }
+}
+
+priv fn count_metric(mut parts: ModelParts, name: str) { parts.identity.metric_counts.insert(name.clone(), (parts.identity.metric_counts.get_cloned(name) ?? 0) + 1) }
+
+priv fn add_bridge_column(mut parts: ModelParts, entity: str, c: std.json.Value, mut fields: Vec<std.json.Value>) fails { Error } {
+    let name = s(c, "name")
+    let attrs = get(c, "attributes")
+    fields.push(obj([("name", get(c, "name")), ("hidden", flag_json(yes(attrs, "is_hidden")))]))
+    let format = s(attrs, "format_string")
+    if format.is_empty() { format = s(get(get(c, "raw_payload"), "properties"), "formatString") }
+    parts.identity.formats.insert((entity.clone(), name.clone()), format)
+    let summary = s(attrs, "summarize_by")
+    let owners = parts.identity.columns.get_cloned(name) ?? []
+    owners.push((entity.clone(), dv.pycompat.lower(summary)))
+    parts.identity.columns.insert(name.clone(), owners)
+    if summary.is_empty() || summary == "none" { return }
+    if !is_aggregate(summary) { fail .Refused("unsupported implicit aggregation") }
+    let expression = expression_of("agg", summary, "", [expression_of("field_ref", name, entity, [])])
+    parts.metrics.push(obj([("name", get(c, "name")), ("expression", expression)]))
+    count_metric(mut parts, name)
+}
+
+priv fn unquoted(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '\'' { start += 1 }
+    while end > start && text.byte(end - 1) == '\'' { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn measure_expression(raw: str) -> std.json.Value fails { Error } {
+    let outside = "DAX outside experimental aggregate subset"
+    let .Some(call) = split_once(raw, "(") else { fail .Refused(outside) }
+    let function = dv.pycompat.lower(trim(call.0))
+    if !is_aggregate(function) { fail .Refused(outside) }
+    let body = trim(call.1)
+    if !body.ends_with(")") { fail .Refused("invalid aggregate") }
+    let .Some(target) = split_once(trim(body[0..body.len() - 1].clone()), "[") else { fail .Refused("expected qualified DAX field") }
+    if !target.1.ends_with("]") { fail .Refused("invalid DAX field") }
+    let field = target.1[0..target.1.len() - 1].clone()
+    expression_of("agg", function, "", [expression_of("field_ref", field, unquoted(trim(target.0)), [])])
+}
+
+priv fn add_bridge_table(mut parts: ModelParts, v: std.json.Value) fails { Error } {
+    let entity = s(v, "name")
+    let fields: Vec<std.json.Value> = []
+    for c in array(v, "children") {
+        match s(c, "origin_tag") {
+            "column" => add_bridge_column(mut parts, entity, c, mut fields)?,
+            "measure" => {
+                let name = s(c, "name")
+                let attrs = get(c, "attributes")
+                let expression = measure_expression(s(attrs, "expression"))?
+                parts.metrics.push(obj([("name", get(c, "name")), ("expression", expression), ("format_string", .Str(s(attrs, "format_string")))]))
+                let owners = parts.identity.measures.get_cloned(name) ?? []
+                owners.push(entity.clone())
+                parts.identity.measures.insert(name.clone(), owners)
+                count_metric(mut parts, name)
+            }
+            "partition" => {}
+            _ => fail .Refused("unsupported semantic node in compiler bridge"),
+        }
+    }
+    parts.entities.push(obj([("name", .Str(entity)), ("fields", arr(fields))]))
+}
+
+priv fn bridge_model(model: std.json.Value) -> ModelParts fails { Error } {
+    let identity = Identity {
+        columns: std.BTreeMap.new<str, Vec<(str, str)>>(), measures: std.BTreeMap.new<str, Vec<str>>(),
+        metric_counts: std.BTreeMap.new<str, u64>(), parameters: std.BTreeSet.new<str>(), formats: std.BTreeMap.new<(str, str), str>(),
+    }
+    let parts = ModelParts { identity, entities: [], metrics: [], parameters: [] }
+    for v in array(model, "children") {
+        match s(v, "origin_tag") {
+            "table" => add_bridge_table(mut parts, v)?,
+            "expression" => {
+                parts.parameters.push(obj([("name", get(v, "name"))]))
+                parts.identity.parameters.insert(s(v, "name"))
+            }
+            "relationship" => {}
+            _ => fail .Refused("unsupported semantic node in compiler bridge"),
+        }
+    }
+    parts
+}
+
+priv fn projection_role(bucket: str, swap_axes: bool) -> Option<str> {
+    match bucket {
+        "category" | "axis" => .Some(if swap_axes { "y_axis" } else { "x_axis" }),
+        "x" | "trendline" => .Some("x_axis"),
+        "y" => .Some(if swap_axes { "x_axis" } else { "y_axis" }),
+        "values" | "value" | "data" | "indicator" => .Some("value"),
+        "series" => .Some("series"),
+        "legend" | "color" | "colorsaturation" | "saturation" => .Some("color"),
+        "tooltips" | "tooltip" => .Some("tooltip"),
+        "size" | "radius" => .Some("size"),
+        "rows" => .Some("row"),
+        "columns" => .Some("column"),
+        _ => .None,
+    }
+}
+
+priv struct FieldIdentity {
+    kind: str
+    entity: str
+    name: str
+}
+
+priv fn field_identity(field: std.json.Value) -> FieldIdentity fails { Error } {
+    let .Some(member) = only_member(field) else { fail .Refused("Unsupported PBIR projection field") }
+    if member.0 == "GroupRef" {
+        fail .Refused("PBIR GroupRef grouping columns are unavailable in the compiler bridge; calculated grouping expressions are not lowered")
+    }
+    if (member.0 != "Column" && member.0 != "Measure") || !member.1.is_object() {
+        fail .Refused("Unsupported PBIR projection expression; requires Column or Measure")
+    }
+    if !has_exactly(member.1, ["Property", "Expression"]) { fail .Refused("Unsupported PBIR projection identity") }
+    let place = identity_of(member.1)?
+    FieldIdentity { kind: member.0.clone(), entity: place.0.clone(), name: place.1.clone() }
+}
+
+priv fn check_identity(b: Bridge, found: FieldIdentity) -> str fails { Error } {
+    if found.kind == "Measure" {
+        let owners = b.identity.measures.get_cloned(found.name) ?? []
+        if owners.len() != 1 || owners[0] != found.entity || b.identity.metric_counts.get_cloned(found.name) != .Some(1u64) {
+            fail .Refused("Unsupported PBIR projection: missing or ambiguous measure")
+        }
+        return "measure:${found.name}"
+    }
+    let summaries: Vec<str> = []
+    for owner in b.identity.columns.get_cloned(found.name) ?? [] { if owner.0 == found.entity { summaries.push(owner.1.clone()) } }
+    if summaries.len() != 1 || !is_plain_summary(summaries[0]) { fail .Refused("Unsupported PBIR projection: ambiguous or implicit measure column") }
+    "field:${resolve_token(b.tokens, found.entity, found.name, b.shadows, false)?}"
+}
+
+priv struct Bound {
+    role: str
+    reference: str
+    field: std.json.Value
+    found: FieldIdentity
+    priority: u64
+    direction: str
+}
+
+priv fn bound_fields(state: std.json.Value, b: Bridge, swap_axes: bool) -> Vec<Bound> fails { Error } {
+    let out: Vec<Bound> = []
+    if state.is_null() { return out }
+    let .Object { keys, values } = state else { fail .Refused("PBIR queryState must be an object") }
+    for i in 0..keys.len() {
+        let .Some(role) = projection_role(dv.pycompat.lower(keys.get(i)), swap_axes) else { fail .Refused("unsupported PBIR projection role ${py_repr(keys.get(i))}") }
+        let bucket = values.get(i).clone()
+        if !get(bucket, "projections").is_array() { fail .Refused("Unsupported PBIR projection bucket") }
+        for projection in array(bucket, "projections") {
+            let field = get(projection, "field")
+            let found = field_identity(field)?
+            let reference = check_identity(b, found)?
+            let repeated = false
+            let occupied = false
+            for bound in out {
+                if bound.reference == reference { repeated = true }
+                if bound.role == role { occupied = true }
+            }
+            if repeated { continue }
+            if occupied { fail .Refused("repeated PBIR projection channel $role would be dropped by the neutral presentation contract; rejecting") }
+            out.push(Bound { role: role.clone(), reference, field, found, priority: 0, direction: "" })
+        }
+    }
+    out
+}
+
+priv fn apply_sorts(definition: std.json.Value, mut fields: Vec<Bound>) fails { Error } {
+    if definition.is_null() { return }
+    if !get(definition, "sort").is_array() { fail .Refused("PBIR sortDefinition must contain a sort array") }
+    let sorts = array(definition, "sort")
+    for i in 0..fields.len() { fields[i].priority = sorts.len() }
+    for at in 0..sorts.len() {
+        let direction = match s(sorts[at], "direction") {
+            "Ascending" => "asc",
+            "Descending" => "desc",
+            _ => fail .Refused("unsupported PBIR sort direction"),
+        }
+        let field = get(sorts[at], "field")
+        let wanted = field_identity(field) catch { error => fail .Refused("unsupported PBIR sort field: ${message(error)}") }
+        let index: Option<u64> = .None
+        for i in 0..fields.len() {
+            let own = fields[i].found.clone()
+            if own.kind == wanted.kind && own.entity == wanted.entity && own.name == wanted.name && dv.json.same(fields[i].field, field) { index = .Some(i) }
+        }
+        let .Some(i) = index else { fail .Refused("unsupported or unbound PBIR sort field; requires a bound physical Column or Measure") }
+        if fields[i].priority != sorts.len() { fail .Refused("duplicate PBIR sort key") }
+        fields[i].priority = at
+        fields[i].direction = direction
+    }
+}
+
+priv fn binding_json(b: Bridge, bound: Bound, visual: str, index: u64) -> std.json.Value {
+    let name = bound.reference[bound.reference.find(":") ?? 0 .. ].clone()
+    let field = name[1..].clone()
+    let out = obj([("binding_id", .Str("$visual::${bound.role}_$index")), ("field_name", .Str(field.clone())), ("role", .Str(bound.role.clone()))])
+    if bound.found.kind == "Column" {
+        let format = b.identity.formats.get_cloned((bound.found.entity.clone(), bound.found.name.clone())) ?? ""
+        if !format.is_empty() { put(mut out, "format_string", .Str(format)) }
+    }
+    if !bound.direction.is_empty() { put(mut out, "sort_order", .Str(bound.direction.clone())) }
+    if b.metric_formats.get_cloned(field) is .Some(format) { put(mut out, "format_string", .Str(format.clone())) }
+    out
+}
+
+priv fn coordinate(position: std.json.Value, key: str) -> f64 fails { Error } {
+    let .Number { value } = get(position, key) else { return 0.0 }
+    let found = std.num.parse_f64(value.text) catch { _ => std.f64.INFINITY }
+    if !std.f64.is_finite(found) { fail .Refused("visual position is not representable as a finite coordinate") }
+    found
+}
+
+priv fn geometry_of(position: std.json.Value) -> std.json.Value fails { Error } {
+    let z = coordinate(position, "z")?
+    if z < -9223372036854775808.0 || z >= 9223372036854775808.0 { fail .Refused("visual z is outside the z_index integer range") }
+    let layer = z.trunc().to_i64()
+    let out: Vec<(str, std.json.Value)> = [("layout_mode", .Str("tiled")), ("z_index", std.json.Value.from_i64(if layer < 0 { 0 } else { layer }))]
+    for key in ["x", "y", "width", "height"] {
+        out.push((key.clone(), .Number { value: std.json.Number { text: float_text(coordinate(position, key)?) } }))
+    }
+    obj(out)
+}
+
+priv fn float_text(value: f64) -> str {
+    let text = dv.pycompat.float_repr(value)
+    let .Some(parts) = split_once(text, "e") else { return text }
+    let negative = parts.1.starts_with("-")
+    let digits = "${std.num.parse_u64(parts.1[1..]) ?? 0}"
+    if !negative || digits != "5" { return "${parts.0}e${if negative { "-" } else { "+" }}$digits" }
+    let sign = if parts.0.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${parts.0.replace("-", "").replace(".", "")}"
+}
+
+priv fn bridge_intent(kind: str) -> str fails { Error } {
+    match kind {
+        "clusteredBarChart" | "barChart" => "bar",
+        "clusteredColumnChart" | "columnChart" => "column",
+        "card" | "cardVisual" | "kpi" => "kpi_card",
+        "lineChart" => "line",
+        "tableEx" => "table",
+        _ => fail .Refused("visual type outside experimental bridge scope"),
+    }
+}
+
+priv fn check_config(raw: std.json.Value) fails { Error } {
+    if !has(raw, "config") { return }
+    if projection_config(raw)? is .Some(config) { if dv.json.same(config, get(raw, "config")) { return } }
+    fail .Refused("legacy config visuals are outside the experimental bridge; pass neutral IR to compiler::compile")
+}
+
+priv fn bridge_visual(b: Bridge, page: str, v: std.json.Value) -> std.json.Value fails { Error } {
+    if s(v, "kind") != "visual" { fail .Refused("unsupported page node in compiler bridge") }
+    let raw = get(v, "raw_payload")
+    check_config(raw)?
+    let attrs = get(v, "attributes")
+    let kind = s(attrs, "visual_type")
+    let intent = bridge_intent(kind)?
+    let name = "$page::${s(attrs, "visual_id")}"
+    let query = get(get(raw, "visual"), "query")
+    let fields = bound_fields(get(query, "queryState"), b, intent == "bar")?
+    apply_sorts(get(query, "sortDefinition"), mut fields)?
+    let references = [(bound.role.clone(), bound.reference.clone()) for bound in fields]
+    let order: Vec<u64> = [i for i in 0..fields.len()]
+    order.sort_by(|a: u64, c: u64| fields[a].priority.cmp(fields[c].priority))
+    let ordered = false
+    let bindings: Vec<std.json.Value> = []
+    for i in order {
+        if !fields[i].direction.is_empty() { ordered = true }
+        bindings.push(binding_json(b, fields[i], name, i))
+    }
+    let geometry = geometry_of(get(raw, "position"))?
+    let properties = dv.render_plan.data_reduction(kind, references, [], .Null, ordered)
+    obj([
+        ("visual_id", .Str(name)), ("intent", .Str(intent)), ("title", get(v, "name")), ("geometry", geometry),
+        ("bindings", arr(bindings)), ("properties", properties), ("is_visible", flag_json(true)),
+    ])
+}
+
+priv fn tagged_child(root: std.json.Value, tag: str) -> Option<std.json.Value> {
+    for v in array(root, "children") { if s(v, "origin_tag") == tag { return .Some(v.clone()) } }
+    .None
+}
+
+pub fn compile_imported(ast: std.json.Value) -> std.json.Value fails { Error } {
+    if s(ast, "origin_kind") != "power_bi" || s(ast, "schema_version") != "2.0.0" { fail .Refused("expected Power BI SourceAST 2.0.0") }
+    let root = get(ast, "root")
+    let budget = CompileBudget { remaining: MAX_COMPILE_VISITS }
+    reject_imported_filters(mut budget, root, 0)?
+    let .Some(model_root) = tagged_child(root, "semantic_model") else { fail .Refused("missing semantic model") }
+    let parts = bridge_model(model_root)?
+    let identities: Vec<(str, str)> = []
+    for name in parts.identity.columns.keys_cloned() {
+        for owner in parts.identity.columns.get_cloned(name) ?? [] { identities.push((owner.0.clone(), name.clone())) }
+    }
+    let shadows = parts.identity.parameters.clone()
+    for name in parts.identity.metric_counts.keys_cloned() { shadows.insert(name.clone()) }
+    let metric_formats = std.BTreeMap.new<str, str>()
+    for metric in parts.metrics { if !s(metric, "format_string").is_empty() { metric_formats.insert(s(metric, "name"), s(metric, "format_string")) } }
+    let b = Bridge { identity: parts.identity.clone(), tokens: field_tokens(identities), shadows, metric_formats }
+    let model = obj([
+        ("schema_version", .Str("2.0.0")), ("name", get(root, "name")), ("entities", arr(parts.entities)), ("metrics", arr(parts.metrics)),
+        ("parameters", arr(parts.parameters)),
+    ])
+    let .Some(report) = tagged_child(root, "report") else { fail .Refused("missing report") }
+    let pages: Vec<std.json.Value> = []
+    for p in array(report, "children") {
+        if s(p, "kind") != "page" { continue }
+        let id = s(get(p, "attributes"), "page_id")
+        let visuals: Vec<std.json.Value> = []
+        for v in array(p, "children") { visuals.push(bridge_visual(b, id, v)?) }
+        pages.push(obj([("page_id", .Str(id)), ("visuals", arr(visuals))]))
+    }
+    let interaction = obj([("pages", arr([])), ("global_filters", arr([]))])
+    compile(model, .Some(obj([("pages", arr(pages))])), .Some(interaction), "power_bi")?
+}

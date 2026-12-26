@@ -1,151 +1,278 @@
 import React from 'react';
+import type { InterpretedRole, InterpretedVisual, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { getRole } from './data';
-import { planAxisDensity, truncateLabel } from './axisDensity';
+import { roleFormat } from './data';
 import {
-  ACCENT_COLOR,
-  AXIS_TEXT,
-  ChartFrame,
-  EmptyVisual,
-  GRID_COLOR,
-  formatAxis,
-  formatDetail,
-  minOf,
-  niceMax,
-  numericOf,
-  roleColumn,
-  seriesColor,
-  useVisualMeta,
+  AXIS_TEXT, ChartFrame, EmptyVisual, GRID_COLOR, dateOrder, formatAxis, formatDetail, maxOf, minOf, numericOf, roleColumn, roleLabel, seriesColor, tr, useVisualMeta,
 } from './chartPrimitives';
+import {
+  CategoryTicks, MUTED_OPACITY, familyRole, familyRoles, isField, isMeasure, isNumber, labelGutter, markSelection, planCategories, textOf,
+} from './markPrimitives';
+import { MeasureColorLegend, measureColor, measureColorText } from './measureColor';
+import { axisLevels } from './axisLevels';
+import { NotAddable, addition, sumNote, withRowTotals } from './RowTotals';
+import { planLegend, renderSeriesLegend } from './seriesLegend';
 
-export const ComboVisual: React.FC<VisualProps> = ({ visual }) => {
+interface Column {
+  name: string;
+  role: InterpretedRole;
+  series?: string;
+  values: Scalar[];
+}
+
+const ROUND_STEPS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+
+function roundStep(value: number): number {
+  if (value <= 0) {return 0;}
+  const power = 10 ** Math.floor(Math.log10(value));
+  return (ROUND_STEPS.find((step) => step >= value / power - 1e-9) ?? 10) * power;
+}
+
+interface Extent { high: number; low: number }
+
+function sharedGrid(extents: Extent[], intervals: number): { down: number; steps: number[]; up: number } {
+  const below = extents.some((extent) => extent.low < 0);
+  const above = extents.some((extent) => extent.high > 0) || !below;
+  const total = Math.max(intervals, Number(below) + Number(above));
+  const options = Array.from({ length: total + 1 }, (_, down) => ({ down, up: total - down }))
+    .filter(({ down, up }) => (below ? down > 0 : down === 0) && (above ? up > 0 : up === 0))
+    .map(({ down, up }) => {
+      const steps = extents.map(({ high, low }) => roundStep(Math.max(up > 0 ? high / up : 0, down > 0 ? -low / down : 0)) || 1 / Math.max(up, 1));
+      return { down, steps, up, waste: extents.reduce((sum, { high, low }, index) => sum + (high > low ? (steps[index] * total) / (high - low) : 0), 0) };
+    });
+  return options.reduce((best, option) => (option.waste < best.waste ? option : best));
+}
+
+interface Grid { count: number; first: number; step: number }
+
+function ownGrid({ high, low }: Extent, count: number): Grid {
+  let step = roundStep((high - low) / count) || 1 / count;
+  while (Math.floor(low / step + 1e-9) + count < high / step - 1e-9) {step = roundStep(step * 1.01);}
+  return { count, first: Math.floor(low / step + 1e-9), step };
+}
+
+function fixedGrid({ count, first, step }: Grid, start: number | null | undefined, end: number | null | undefined): Grid | undefined {
+  if (!isNumber(start) && !isNumber(end)) {return undefined;}
+  const low = start ?? first * step;
+  const size = ((end ?? (first + count) * step) - low) / count;
+  return size > 0 ? { count, first: low / size, step: size } : undefined;
+}
+
+function planGrids(extents: Extent[], intervals: number, sameUnit: boolean): Grid[] {
+  if (sameUnit) {
+    const grid = ownGrid({ high: Math.max(...extents.map(({ high }) => high)), low: Math.min(...extents.map(({ low }) => low)) }, intervals);
+    return extents.map(() => grid);
+  }
+  if (!extents.every(({ low }) => low < 0)) {return extents.map((extent) => ownGrid(extent, intervals));}
+  const { down, steps, up } = sharedGrid(extents, intervals);
+  return steps.map((step) => ({ count: up + down, first: -down, step }));
+}
+
+const unitOf = (sample: string): string => /[%$€£¥]/.exec(sample)?.[0] ?? '';
+
+const FLAT_LINE_SHARE = 20;
+const POWER_BI_LINE_SHARE = 2;
+
+const comboRoles = (visual: InterpretedVisual) => ({
+  categoryRole: familyRole(visual, ['category', 'x_axis', 'row'], isField),
+  comparisons: familyRoles(visual, ['comparison_metric', 'comparison']),
+  measures: familyRoles(visual, ['value', 'y_axis', 'y']),
+  seriesRole: familyRole(visual, ['series', 'color'], isField),
+});
+
+const ComboChart = withRowTotals((props: VisualProps) => <ComboPlot {...props} />, (visual) => {
+  const { categoryRole, comparisons, measures, seriesRole } = comboRoles(visual);
+  const nested = !seriesRole && familyRoles(visual, ['category', 'x_axis', 'row'], isField).length > 1;
+  return { keys: [categoryRole, seriesRole], values: !categoryRole || nested ? [] : [...measures, ...comparisons] };
+});
+
+export const ComboVisual: React.FC<VisualProps> = (props) => {
+  const { visual, onDataSelect } = props;
+  const levels = axisLevels(visual, false);
+  const selectPeriod: VisualProps['onDataSelect'] = onDataSelect && levels?.select && ((_periods, ref, value, row = 0) => {
+    const selection = levels.select?.(ref, value, row);
+    if (selection) {onDataSelect(visual, ...selection);}
+  });
+  return levels ? <ComboChart {...props} onDataSelect={selectPeriod} visual={levels.visual} /> : <ComboChart {...props} />;
+};
+
+const ComboPlot: React.FC<VisualProps> = (props) => {
+  const { visual } = props;
   const frame = useVisualMeta(visual);
-  const { sid, title, typeScale } = frame;
+  const { sid, title, typeScale, width, height } = frame;
 
-  const categoryRole = getRole(visual, ['category', 'x_axis']);
-  const barRole = getRole(visual, ['value', 'y_axis', 'y']);
-  const lineRole = getRole(visual, ['comparison_metric', 'comparison', 'value_2', 'y_axis_2']);
-  const labels = roleColumn(categoryRole);
-  const barValues = roleColumn(barRole).map(numericOf);
-  const lineValues = lineRole && lineRole.ref !== barRole?.ref ? roleColumn(lineRole).map(numericOf) : [];
-
-  const n = Math.max(labels.length, barValues.length, lineValues.length);
-  if (n === 0 || barValues.length === 0) {
-    return <EmptyVisual className="dv-combo" reason="no data" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
+  const { categoryRole, comparisons, measures, seriesRole } = comboRoles(visual);
+  const namesLines = comparisons.length > 0 || Boolean(visual.stacked);
+  const bars = namesLines ? measures : measures.slice(0, 1);
+  const lines = namesLines ? comparisons : measures.slice(1);
+  const totalled = Boolean(seriesRole) && !visual.clustered_measures && bars.length === 1 && lines.length === 1 && bars[0].ref === lines[0].ref;
+  const toColumn = (role: InterpretedRole): Column => ({ name: roleLabel(visual, role.ref), role, values: roleColumn(role) });
+  const categories = roleColumn(categoryRole);
+  const series = roleColumn(seriesRole).map(textOf);
+  const totals = new Map<string, Scalar>();
+  const differs = totalled || seriesRole && lines.some((role) => roleColumn(role).some((value, row) => {
+    const key = `${role.ref}\u0000${String(categories[row])}`;
+    if (!isNumber(value)) {return false;}
+    if (!totals.has(key)) {totals.set(key, value);}
+    return totals.get(key) !== value;
+  }));
+  const lineColumns = differs
+    ? lines.map(toColumn).flatMap((column) => [...new Set(series)].sort().map((name) => ({ ...column, name: totalled ? name : `${column.name} · ${name}`, series: name })))
+    : lines.map(toColumn);
+  const barColumns = seriesRole && bars.length > 0 && !totalled
+    ? [...new Set(series)].sort().map((name) => ({ ...toColumn(bars[0]), name, series: name }))
+    : bars.map(toColumn);
+  const all = [...barColumns, ...lineColumns];
+  const count = maxOf([categories.length, ...all.map((column) => column.values.length)], 0);
+  if (count === 0 || !all.some((column) => column.values.some(isNumber))) {
+    return <EmptyVisual className="dv-combo" ref={frame.ref} sid={sid} title={title} typeScale={typeScale} />;
   }
 
-  const barRef = barRole?.ref ?? '';
-  const lineRef = lineRole?.ref ?? '';
-  const format = visual.format_string;
-  const maxBar = niceMax(Math.max(...barValues, 0));
-  const maxLine = niceMax(Math.max(...lineValues, 0));
-  const minShare = Math.min(minOf(barValues, 0) / maxBar, minOf(lineValues, 0) / maxLine, 0);
-  const minus = minShare < 0 ? 1 : 0;
-  const left = Math.min(Math.max(38, (formatAxis(maxBar, barRef, format).length + minus) * 6.2 + 16), frame.width * 0.26);
-  const right = Math.max(30, (formatAxis(maxLine, lineRef).length + minus) * 6.2 + 12);
+  const groups = new Map<string, number[]>();
+  for (let row = 0; row < count; row += 1) {
+    const key = seriesRole ? textOf(categories[row]) : String(row);
+    const group = groups.get(key);
+    if (group) {group.push(row);} else {groups.set(key, [row]);}
+  }
+  const unordered = [...groups.values()];
+  const slots = dateOrder(unordered.map(([row]) => categories[row] ?? null)).map((index) => unordered[index]);
+  const addsUp = totalled ? addition(visual, bars[0].ref) : 'yes';
+  if (addsUp === 'no' && slots.some((slot) => slot.length > 1)) {return <NotAddable visual={visual} />;}
+  const stacked = !totalled && (visual.stacked ?? (Boolean(seriesRole) && !visual.clustered_measures));
+  const rowOf = (column: Column, slot: number[]) => slot.find((row) => isNumber(column.values[row]) && (column.series === undefined || series[row] === column.series));
+  const segments = slots.map((slot) => {
+    let ahead = 0;
+    let behind = 0;
+    return barColumns.map((column) => {
+      const row = rowOf(column, slot);
+      const value = row === undefined ? null : totalled ? slot.reduce((sum, own) => sum + numericOf(column.values[own]), 0) : column.values[row] as number;
+      const from = stacked && value !== null ? value < 0 ? behind : ahead : 0;
+      if (stacked && value !== null) {
+        if (value < 0) {behind += value;} else {ahead += value;}
+      }
+      return { from, row, to: from + (value ?? 0), value };
+    });
+  });
+  const points = lineColumns.map((column) => slots.map((slot) => {
+    const row = rowOf(column, slot);
+    return row === undefined ? null : { row, value: column.values[row] as number };
+  }));
+  const barEnds = segments.flatMap((slot) => slot.map((segment) => segment.to));
+  const lineEnds = points.flatMap((line) => line.flatMap((point) => (point ? [point.value] : [])));
+
+  const barRef = bars[0]?.ref ?? '';
+  const lineRef = lines[0]?.ref ?? '';
+  const format = roleFormat(visual, barRef);
+  const lineFormat = visual.role_formats?.[lineRef];
+  const fontSize = Math.max(7, 10 * typeScale);
+  const smallSize = Math.max(7, 9.5 * typeScale);
+  const roughFloor = height - 40 - fontSize;
+  const extents = [[...barEnds, ...(visual.value_range ?? [])], [...lineEnds, ...(visual.line_range ?? [])]].map((ends) => ({ high: maxOf(ends, 0), low: minOf(ends, 0) }));
+  const reaches = extents.map(({ high, low }) => high - low);
+  const unit = unitOf(formatAxis(1, barRef, format));
+  const intervals = Math.max(1, Math.min(5, Math.floor(roughFloor / 38)));
+  const { end, show, start } = visual.second_axis ?? {};
+  const fixed = show === false || lineEnds.length === 0 ? undefined : fixedGrid(ownGrid(extents[1], intervals), start, end);
+  const sameUnit = !fixed && (show === false || lineEnds.length === 0 || barEnds.length === 0 || (show !== true && (totalled
+    || (unit !== '' && unit === unitOf(formatAxis(1, lineRef, lineFormat))
+      && Math.max(...reaches) < (visual.clustered_measures ? POWER_BI_LINE_SHARE : FLAT_LINE_SHARE) * Math.min(...reaches)))));
+  const [barGrid, lineGrid] = fixed ? [ownGrid(extents[0], intervals), fixed] : planGrids(extents, intervals, sameUnit);
+  const ticks = Array.from({ length: barGrid.count + 1 }, (_, index) => index);
+  const tickValue = (grid: Grid, tick: number) => Number(((grid.first + tick) * grid.step).toPrecision(12));
+  const barText = (tick: number) => formatAxis(tickValue(barGrid, tick), barRef || lineRef, barRef ? format : lineFormat);
+  const lineText = (tick: number) => formatAxis(tickValue(lineGrid, tick), lineRef, lineFormat);
+  const ownLineAxis = lineEnds.length > 0 && !sameUnit;
+  const left = Math.min(labelGutter(ticks.map(barText), fontSize), width * 0.26);
+  const right = ownLineAxis ? Math.min(labelGutter(ticks.map(lineText), smallSize), width * 0.26) : 14;
+  const tint = seriesRole ? undefined : measureColor(familyRole(visual, ['color'], isMeasure), visual);
+  const tintHeight = tint ? Math.ceil(smallSize * 1.4) + 4 : 0;
+  const legend = planLegend(all.map((column) => column.name), width, height, smallSize);
   const top = 16;
-  const bottom = 34;
-  const innerWidth = frame.width - left - right;
-  const innerHeight = frame.height - top - bottom;
-  const tickCount = Math.max(2, Math.min(5, Math.floor(innerHeight / 30)));
-  const negativeTicks = minShare < 0 ? Math.max(1, Math.floor(-minShare * (tickCount - 1) + 1e-6)) : 0;
-  const shares = [
-    ...Array.from({ length: negativeTicks }, (_, i) => (minShare * (negativeTicks - i)) / negativeTicks),
-    ...Array.from({ length: tickCount }, (_, i) => i / (tickCount - 1)),
-  ];
-  const room = negativeTicks ? Math.min(14, innerHeight / 3) : 0;
-  const floor = frame.height - bottom;
-  const yAt = (share: number) => floor - room - ((share - minShare) / (1 - minShare)) * (innerHeight - room);
-  const yBar = (value: number) => yAt(value / maxBar);
-  const yLine = (value: number) => yAt(value / maxLine);
-  const baseline = yAt(0);
-  const barWidth = Math.max(4, Math.min(52, (innerWidth / n) * 0.62));
-  const xAt = (index: number) => left + ((index + 0.5) / n) * innerWidth;
-  const axisPlan = planAxisDensity(labels.map((l) => String(l ?? '')), innerWidth, Math.max(0, Math.min(52, innerHeight * 0.2)));
-  const linePath = lineValues.map((value, i) => `${xAt(i)},${yLine(value)}`).join(' ');
-  const lineColor = seriesColor(1);
-  const legend = [
-    { color: ACCENT_COLOR, name: barRef.replace(/^(measure|field):/, '') },
-    ...(lineValues.length > 0 ? [{ color: lineColor, name: lineRef.replace(/^(measure|field):/, '') }] : []),
-  ];
-  const fontSz = Math.max(7, 10 * typeScale);
-  const smallSz = Math.max(7, 9.5 * typeScale);
-  const legendWidth = (frame.width - left) / legend.length;
+  const innerWidth = width - left - right;
+  const axis = planCategories(slots.map(([row]) => categories[row] ?? null), innerWidth, height, fontSize);
+  const floor = height - (categoryRole ? axis.height : 8) - (legend?.height ?? 0) - tintHeight;
+  const innerHeight = Math.max(20, floor - top);
+  const yAt = (grid: Grid, value: number) => floor - ((value / grid.step - grid.first) / grid.count) * innerHeight;
+  const baseline = yAt(barGrid, 0);
+  const band = innerWidth / slots.length;
+  const lanes = stacked ? 1 : Math.max(1, barColumns.length);
+  const barWidth = Math.max(1, Math.min(52, (band * (lanes > 1 ? 0.8 : 0.62)) / lanes));
+  const xAt = (index: number) => left + (index + 0.5) * band;
+  const selection = markSelection(props);
+  const { onDataSelect } = props;
+  const barSelection = totalled ? markSelection({ ...props, onDataSelect: onDataSelect && ((source, ref, value) => onDataSelect(source, ref, value)) }) : selection;
+  const plotTop = yAt(lineGrid, tickValue(lineGrid, lineGrid.count));
+  const inPlot = (value: number) => !fixed || (yAt(lineGrid, value) >= plotTop - 0.01 && yAt(lineGrid, value) <= floor + 0.01);
 
   return (
     <ChartFrame
       className="dv-combo"
-      desc={`combination chart of ${barRef} as columns and ${lineRef || 'secondary measure'} as a line, ${n} categories, dual y axes.`}
-      height={frame.height}
+      desc={`${tr('Gráfico combinado', 'Combination chart')}: ${[...bars, ...lines].map((role) => roleLabel(visual, role.ref)).join(', ')}; ${slots.length} ${tr('categorías', 'categories')}.`}
+      height={height}
+      note={addsUp === 'unknown' ? sumNote(count) : undefined}
       ref={frame.ref}
-      sectionProps={{ 'data-combo-categories': n }}
+      sectionProps={{ 'data-combo-categories': slots.length }}
       sid={sid}
       title={title}
       typeScale={typeScale}
-      width={frame.width}
+      width={width}
     >
-      {shares.map((share) => {
-        const y = yAt(share);
+      {ticks.map((tick) => {
+        const y = floor - (tick / barGrid.count) * innerHeight;
         return (
-          <g key={share}>
-            <line x1={left} y1={y} x2={frame.width - right} y2={y} stroke={GRID_COLOR} strokeDasharray={share === 0 ? undefined : '3 3'} />
-            <text x={left - 6} y={y + 3.5} textAnchor="end" fill={AXIS_TEXT} fontSize={fontSz}>
-              {formatAxis(share * maxBar, barRef, format)}
-            </text>
-            {lineValues.length > 0 && (
-              <text x={frame.width - right + 6} y={y + 3.5} fill={lineColor} fontSize={smallSz}>
-                {formatAxis(share * maxLine, lineRef)}
-              </text>
+          <g key={tick}>
+            <line stroke={GRID_COLOR} strokeDasharray={barGrid.first + tick === 0 ? undefined : '3 3'} x1={left} x2={width - right} y1={y} y2={y} />
+            {(bars.length > 0 || !ownLineAxis) && <text fill={AXIS_TEXT} fontSize={fontSize} textAnchor="end" x={left - 6} y={y + 3.5}>{barText(tick)}</text>}
+            {ownLineAxis && (
+              <text fill={lines.length === 1 ? seriesColor(barColumns.length) : AXIS_TEXT} fontSize={smallSize} x={width - right + 6} y={y + 3.5}>{lineText(tick)}</text>
             )}
           </g>
         );
       })}
-      {barValues.map((value, index) => {
-        const lbl = String(labels[index] ?? '');
-        const y = yBar(value);
+      {segments.map((slot, index) => slot.map((segment, lane) => {
+        if (segment.row === undefined || segment.value === null) {return null;}
+        const column = barColumns[lane];
+        const from = yAt(barGrid, segment.from);
+        const to = yAt(barGrid, segment.to);
+        const name = [axis.names[index], column.series].filter(Boolean).join(' / ');
         return (
-          <g key={index}>
-            <rect
-              className="dv-bar"
-              fill={ACCENT_COLOR}
-              height={Math.max(1, Math.abs(y - baseline))}
-              rx="1.5"
-              width={barWidth}
-              x={xAt(index) - barWidth / 2}
-              y={Math.min(y, baseline)}
-            >
-              <title>{`${String(labels[index] ?? index)} · ${barRef}: ${formatDetail(value, barRef, format)}${lineValues.length > 0 ? ` · ${lineRef}: ${formatAxis(lineValues[index] ?? 0, lineRef)}` : ''}`}</title>
-            </rect>
-            {index % axisPlan.stride === 0 && (
-              <text textAnchor="middle" x={xAt(index)} y={floor + 14} fill={AXIS_TEXT} fontSize={fontSz}>
-                <title>{lbl}</title>
-                {truncateLabel(lbl, axisPlan.mode === 'rotated' ? 14 : axisPlan.maxChars)}
-              </text>
-            )}
+          <rect
+            className="dv-bar"
+            fill={tint?.fillAt(segment.row) ?? seriesColor(lane)}
+            fillOpacity={selection.muted(segment.row) ? MUTED_OPACITY : undefined}
+            height={Math.max(1, Math.abs(to - from))}
+            key={`${index}-${lane}`}
+            rx={stacked ? 0 : 1.5}
+            width={barWidth}
+            x={xAt(index) - (barWidth * lanes) / 2 + (stacked ? 0 : lane * barWidth)}
+            y={Math.min(from, to)}
+            {...barSelection.attrs(categoryRole, segment.row, name)}
+          >
+            <title>{`${name} · ${roleLabel(visual, column.role.ref)}: ${formatDetail(segment.value, column.role.ref, roleFormat(visual, column.role.ref))}${measureColorText(tint, segment.row)}`}</title>
+          </rect>
+        );
+      }))}
+      {fixed && <clipPath id={`${sid}-lines`}><rect height={innerHeight + 2} width={innerWidth} x={left} y={plotTop - 1} /></clipPath>}
+      {points.map((line, index) => {
+        const column = lineColumns[index];
+        const color = seriesColor(barColumns.length + index);
+        const path = line.map((point, slot) => (point ? `${slot > 0 && line[slot - 1] ? 'L' : 'M'}${xAt(slot)},${yAt(lineGrid, point.value)}` : '')).join('');
+        return (
+          <g data-combo-line="true" key={`${column.role.ref}${column.name}`}>
+            <path clipPath={fixed && `url(#${sid}-lines)`} d={path} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
+            {line.map((point, slot) => point && inPlot(point.value) && (
+              <circle cx={xAt(slot)} cy={yAt(lineGrid, point.value)} fill={color} fillOpacity={selection.muted(point.row) ? MUTED_OPACITY : undefined} key={slot}
+                r={band < 8 ? 1.5 : 3} stroke="transparent" strokeWidth="8" {...selection.attrs(categoryRole, point.row, axis.names[slot])}>
+                <title>{`${axis.names[slot]} · ${column.name}: ${formatDetail(point.value, column.role.ref, visual.role_formats?.[column.role.ref])}`}</title>
+              </circle>
+            ))}
           </g>
         );
       })}
-      {lineValues.length > 0 && (
-        <g data-combo-line="true">
-          <polyline fill="none" points={linePath} stroke={lineColor} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
-          {lineValues.map((value, index) => (
-            <circle cx={xAt(index)} cy={yLine(value)} fill={lineColor} key={index} r="3" />
-          ))}
-        </g>
-      )}
-      <line x1={left} y1={baseline} x2={frame.width - right} y2={baseline} stroke="var(--dv-axis-line, #b9c2cb)" />
-      <g aria-label="Series legend">
-        {legend.map((entry, index) => (
-          <g key={entry.name}>
-            <rect fill={entry.color} height="9" rx="2" width="9" x={left + index * legendWidth} y={frame.height - 14} />
-            <text fill={AXIS_TEXT} fontSize={smallSz} x={left + index * legendWidth + 14} y={frame.height - 6}>
-              <title>{entry.name}</title>
-              {truncateLabel(entry.name, Math.max(1, Math.floor((legendWidth - 20) / (0.6 * smallSz))))}
-            </text>
-          </g>
-        ))}
-      </g>
+      <line stroke="var(--dv-axis-line, #b9c2cb)" x1={left} x2={width - right} y1={baseline} y2={baseline} />
+      {categoryRole && <CategoryTicks categories={axis} fontSize={fontSize} xAt={xAt} y={floor} />}
+      {tint && <MeasureColorLegend color={tint} fontSize={smallSize} left={left} y={height - (legend?.height ?? 0) - 4} />}
+      {renderSeriesLegend(legend, height, smallSize)}
     </ChartFrame>
   );
 };
-

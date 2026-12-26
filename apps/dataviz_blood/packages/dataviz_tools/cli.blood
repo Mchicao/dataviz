@@ -1,0 +1,276 @@
+namespace dv.dataviz_tools
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Value
+    Append
+    Flag
+    Positional
+}
+
+pub struct Arg {
+    names: Vec<str>
+    kind: Kind
+    required: bool
+    help: str
+    choices: Vec<str> = []
+}
+
+priv fn argument(names: Vec<str>, kind: Kind, help: str) -> Arg {
+    Arg { names: names.clone(), kind, required: kind == Kind.Positional, help: help.clone() }
+}
+
+pub fn value_arg(names: Vec<str>, help: str) -> Arg { argument(names, .Value, help) }
+
+pub fn required_arg(names: Vec<str>, help: str) -> Arg { Arg { required: true, ..argument(names, .Value, help) } }
+
+pub fn append_arg(names: Vec<str>, help: str) -> Arg { argument(names, .Append, help) }
+
+pub fn flag_arg(names: Vec<str>, help: str) -> Arg { argument(names, .Flag, help) }
+
+pub fn positional_arg(names: Vec<str>, help: str) -> Arg { argument(names, .Positional, help) }
+
+pub fn report_arg() -> Arg { value_arg(["--report", "--output", "-o"], "Destination JSON report path.") }
+
+priv fn key_of(arg: Arg) -> str {
+    for name in arg.names {
+        if name.starts_with("--") { return name.clone() }
+    }
+    arg.names[0].clone()
+}
+
+priv fn label_of(arg: Arg) -> str { std.text.join(arg.names, "/") }
+
+priv fn metavar(arg: Arg) -> str {
+    if !arg.choices.is_empty() { return "{${std.text.join(arg.choices, ",")}}" }
+    let key = key_of(arg)
+    if arg.kind == Kind.Positional { return key }
+    let at: u64 = 0
+    while at < key.len() && key.byte(at) == '-' { at += 1 }
+    let tail = key[at..].clone()
+    std.text.upper(tail.replace("-", "_"))
+}
+
+priv fn usage_of(arg: Arg) -> str {
+    let body = match arg.kind {
+        .Positional => metavar(arg),
+        .Flag => arg.names[0].clone(),
+        .Value | .Append => "${arg.names[0]} ${metavar(arg)}",
+    }
+    if arg.required { body } else { "[$body]" }
+}
+
+pub struct Matches {
+    found: std.BTreeMap<str, Vec<str>>
+}
+
+pub fn Matches.all(it: Matches, key: str) -> Vec<str> { it.found.get_cloned(key) ?? [] }
+
+pub fn Matches.get(it: Matches, key: str) -> Option<str> {
+    let held = it.all(key)
+    if held.is_empty() { .None } else { .Some(held[held.len() - 1].clone()) }
+}
+
+pub fn Matches.text(it: Matches, key: str) -> str { it.get(key) ?? "" }
+
+pub fn Matches.or(it: Matches, key: str, fallback: str) -> str { it.get(key) ?? fallback.clone() }
+
+pub fn Matches.flag(it: Matches, key: str) -> bool { it.found.contains(key) }
+
+pub struct Parser {
+    prog: str
+    description: str
+    args: Vec<Arg>
+    exclusive: Vec<str> = []
+}
+
+priv struct Split {
+    index: u64
+    explicit: Option<str>
+}
+
+pub fn Parser.usage(it: Parser) -> str {
+    let parts: Vec<str> = []
+    for arg in it.args {
+        if arg.kind != Kind.Positional { parts.push(usage_of(arg)) }
+    }
+    for arg in it.args {
+        if arg.kind == Kind.Positional { parts.push(usage_of(arg)) }
+    }
+    dv.pycompat.rstrip("usage: ${it.prog} [-h] ${std.text.join(parts, " ")}")
+}
+
+pub fn Parser.error(it: Parser, text: str) -> Failure { .Usage { text: "${it.usage()}\n${it.prog}: error: $text" } }
+
+pub fn Parser.invalid(it: Parser, key: str, text: str) -> Failure {
+    let label = key.clone()
+    for arg in it.args {
+        if key_of(arg) == key {
+            label = label_of(arg)
+            break
+        }
+    }
+    it.error("argument $label: $text")
+}
+
+pub fn Parser.number(it: Parser, matches: Matches, key: str, most: u64, kind: str = "int") -> Option<u64> fails { Failure } {
+    let .Some(raw) = matches.get(key) else { return .None }
+    let trimmed = dv.tableau_parser.trim(raw)
+    let digits = if trimmed.starts_with("+") { trimmed[1..].clone() } else { trimmed }
+    let found = whole_u64(.Number { value: std.json.Number { text: digits } })
+    if found is .Some(value) && value <= most { return .Some(value) }
+    fail it.invalid(key, "invalid $kind value: ${dv.semantic_authoring.py_str(raw)}")
+}
+
+priv fn help_text(it: Parser) -> str {
+    let text = "${it.usage()}\n"
+    if !it.description.is_empty() { text.push("\n${it.description}\n") }
+    text.push("\noptions:\n  -h, --help\n        show this help message and exit\n")
+    for arg in it.args {
+        let names = match arg.kind {
+            .Positional => metavar(arg),
+            .Flag => std.text.join(arg.names, ", "),
+            .Value | .Append => "${std.text.join(arg.names, ", ")} ${metavar(arg)}",
+        }
+        text.push("  $names\n")
+        if !arg.help.is_empty() { text.push("        ${arg.help}\n") }
+    }
+    text
+}
+
+priv fn option_index(it: Parser, name: str) -> Option<u64> fails { Failure } {
+    for i in 0..it.args.len() {
+        if it.args[i].kind != Kind.Positional && it.args[i].names.contains(name) { return .Some(i) }
+    }
+    if !name.starts_with("--") || name == "--" { return .None }
+    let indexes: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..it.args.len() {
+        for option in it.args[i].names {
+            if option.starts_with(name) {
+                indexes.push(i)
+                names.push(option.clone())
+            }
+        }
+    }
+    if indexes.is_empty() { return .None }
+    if indexes.len() > 1 { fail it.error("ambiguous option: $name could match ${std.text.join(names, ", ")}") }
+    .Some(indexes[0])
+}
+
+priv fn split_option(it: Parser, raw: str) -> Option<Split> fails { Failure } {
+    if option_index(it, raw)? is .Some(index) { return .Some(Split { index, explicit: .None }) }
+    let mark: Option<u64> = try raw.find("=")
+    if mark is .Some(at) {
+        if option_index(it, raw[0..at])? is .Some(index) { return .Some(Split { index, explicit: .Some(raw[at + 1..].clone()) }) }
+    }
+    if !raw.starts_with("--") {
+        let cut: u64 = 1
+        while cut < raw.len() && !raw.is_char_boundary(cut) { cut += 1 }
+        cut += 1
+        while cut < raw.len() && !raw.is_char_boundary(cut) { cut += 1 }
+        if cut < raw.len() {
+            if option_index(it, raw[0..cut])? is .Some(index) { return .Some(Split { index, explicit: .Some(raw[cut..].clone()) }) }
+        }
+    }
+    .None
+}
+
+priv fn is_negative_number(raw: str) -> bool {
+    let rest = raw[1..]
+    if rest.starts_with("+") || rest.starts_with("-") { return false }
+    rust_float(rest).is_some()
+}
+
+priv fn is_option(it: Parser, raw: str) -> bool fails { Failure } {
+    if !raw.starts_with("-") || raw == "-" { return false }
+    if raw == "-h" || raw == "--help" { return true }
+    if split_option(it, raw)?.is_some() { return true }
+    !is_negative_number(raw) && !raw.contains(" ")
+}
+
+priv fn store_value(it: Parser, mut found: Matches, arg: Arg, value: str) fails { Failure } {
+    if !arg.choices.is_empty() && !arg.choices.contains(value) {
+        let shown = dv.semantic_authoring.py_str(value)
+        fail it.error("argument ${label_of(arg)}: invalid choice: $shown (choose from ${std.text.join(arg.choices, ", ")})")
+    }
+    let key = key_of(arg)
+    let held: Vec<str> = if arg.kind == Kind.Append { found.all(key) } else { [] }
+    held.push(value.clone())
+    found.found.insert(key, held)
+}
+
+priv fn option_value(it: Parser, args: Vec<str>, mut index: u64, arg: Arg, explicit: Option<str>) -> str fails { Failure } {
+    if arg.kind == Kind.Flag {
+        if explicit is .Some(text) {
+            fail it.invalid(key_of(arg), "ignored explicit argument ${dv.semantic_authoring.py_str(text)}")
+        }
+        return ""
+    }
+    if explicit is .Some(text) { return text.clone() }
+    if index < args.len() && args[index] != "--" && !is_option(it, args[index])? {
+        index += 1
+        return args[index - 1].clone()
+    }
+    fail it.invalid(key_of(arg), "expected one argument")
+}
+
+priv fn check_exclusive(it: Parser, key: str, mut excluded: Option<str>) fails { Failure } {
+    if !it.exclusive.contains(key) { return }
+    if excluded is .Some(previous) && previous != key { fail it.invalid(key, "not allowed with argument $previous") }
+    excluded = .Some(key.clone())
+}
+
+priv fn check_complete(it: Parser, found: Matches, unrecognized: Vec<str>) fails { Failure } {
+    let missing: Vec<str> = []
+    for arg in it.args {
+        if arg.required && !found.flag(key_of(arg)) { missing.push(label_of(arg)) }
+    }
+    if !missing.is_empty() { fail it.error("the following arguments are required: ${std.text.join(missing, ", ")}") }
+    if !unrecognized.is_empty() { fail it.error("unrecognized arguments: ${std.text.join(unrecognized, " ")}") }
+}
+
+pub fn Parser.parse(it: Parser, args: Vec<str>) -> Matches fails { Failure } {
+    let found = Matches { found: std.BTreeMap.new<str, Vec<str>>() }
+    let positionals: Vec<u64> = []
+    for i in 0..it.args.len() {
+        if it.args[i].kind == Kind.Positional { positionals.push(i) }
+    }
+    let taken: u64 = 0
+    let unrecognized: Vec<str> = []
+    let excluded: Option<str> = .None
+    let only_positionals = false
+    let index: u64 = 0
+    while index < args.len() {
+        let raw = args[index].clone()
+        index += 1
+        if !only_positionals && raw == "--" {
+            only_positionals = true
+            continue
+        }
+        if only_positionals || !is_option(it, raw)? {
+            if taken < positionals.len() {
+                store_value(it, mut found, it.args[positionals[taken]], raw)?
+                taken += 1
+            } else {
+                unrecognized.push(raw)
+            }
+            continue
+        }
+        if raw == "-h" || raw == "--help" { fail .Help { text: help_text(it) } }
+        let .Some(split) = split_option(it, raw)? else {
+            unrecognized.push(raw)
+            continue
+        }
+        let arg = it.args[split.index].clone()
+        check_exclusive(it, key_of(arg), mut excluded)?
+        let value = option_value(it, args, mut index, arg, split.explicit)?
+        store_value(it, mut found, arg, value)?
+    }
+    check_complete(it, found, unrecognized)?
+    found
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) catch { problem => fail os_failure(problem) }
+}

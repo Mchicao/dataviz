@@ -1,0 +1,227 @@
+namespace dv.service_hydration
+
+priv const MAX_SHEET_ROWS: u32 = 1048576
+priv const MAX_SHEET_COLUMNS: u32 = 16384
+
+pub struct CellReader {
+    pub part: XmlPart
+    pub strings: Vec<str>
+    pub formats: Vec<CellFormat>
+    pub from_1904: bool
+    pub row: u32
+    pub column: u32
+}
+
+priv struct Place {
+    row: u32
+    column: Option<u32>
+}
+
+priv struct CellAttributes {
+    style: Option<str>
+    kind: Option<str>
+}
+
+priv fn alphanumeric_fault(c: u8) -> SheetFault { sheet_fault("Expecting alphanumeric character, got ${hex_number(c.to_u64(), true)}") }
+
+priv fn read_place(text: str) -> Place fails { SheetFault } {
+    let column: u32 = 0
+    let row: u32 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c >= 'A' && c <= 'Z' {
+            column = column * 26 + (c - 'A').to_u32() + 1
+        } else if c >= 'a' && c <= 'z' {
+            column = column * 26 + (c - 'a').to_u32() + 1
+        } else if c >= '0' && c <= '9' {
+            row = (c - '0').to_u32()
+            break
+        } else {
+            fail alphanumeric_fault(c)
+        }
+        if column > MAX_SHEET_COLUMNS { fail sheet_fault("column number overflow") }
+    }
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c < '0' || c > '9' { fail alphanumeric_fault(c) }
+        row = row * 10 + (c - '0').to_u32()
+        if row > MAX_SHEET_ROWS { fail sheet_fault("row number overflow") }
+    }
+    if row == 0 { fail sheet_fault("Range is missing the expected row component.") }
+    Place { row: row - 1, column: if column == 0 { .None } else { .Some(column - 1) } }
+}
+
+priv fn read_corner(text: str) -> (u32, u32) fails { SheetFault } {
+    let place = read_place(text)?
+    let .Some(column) = place.column else { fail sheet_fault("Range is missing the expected column component.") }
+    (place.row, column)
+}
+
+priv fn check_dimension(text: str) fails { SheetFault } {
+    let count: u64 = 0
+    for corner in text.split(":") {
+        let _ = read_corner(corner)?
+        count += 1
+    }
+    if count > 2 { fail sheet_fault("Range dimension must be lower than 2. Got $count") }
+}
+
+priv fn plain_index(text: str) -> u64 {
+    if text.starts_with("+") { return 0 }
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn read_flag(text: str) -> Cell fails { SheetFault } {
+    let value = std.text.trim(text)
+    if value.is_empty() { return .Empty }
+    let lower = dv.pycompat.lower(value)
+    if value == "0" || (lower == "false" && value.len() == 5) { return .Bool { value: false } }
+    if value == "1" || (lower == "true" && value.len() == 4) { return .Bool { value: true } }
+    fail sheet_fault("Unrecognized boolean cell value: $text")
+}
+
+priv fn fault_text(text: str) -> str { if text == "#GETTING_DATA" { "#DATA!" } else { text.clone() } }
+
+priv fn CellReader.format(reader: CellReader, style: Option<str>) -> CellFormat {
+    let .Some(id) = style else { return .Other }
+    let at = plain_index(id)
+    if at < reader.formats.len() { reader.formats[at] } else { .Other }
+}
+
+priv fn CellReader.typed(reader: CellReader, text: str, attributes: CellAttributes) -> Cell fails { SheetFault } {
+    let kind = attributes.kind ?? ""
+    let is_untyped = attributes.kind.is_none()
+    if is_untyped || kind == "n" {
+        if text.is_empty() { return .Empty }
+        let number: Option<f64> = try std.num.parse_f64(text)
+        if number is .Some(value) { return number_cell(value, reader.format(attributes.style), reader.from_1904) }
+        if is_untyped { return .Text { value: text.clone() } }
+        fail sheet_fault("Parse float error: invalid float literal")
+    }
+    match kind {
+        "s" => {
+            if text.is_empty() { return .Empty }
+            let at = plain_index(text)
+            if at >= reader.strings.len() { fail sheet_fault("Cell string index not found in shared strings table") }
+            .Text { value: reader.strings[at].clone() }
+        }
+        "b" => read_flag(text)?
+        "d" => .IsoMoment { value: text.clone() }
+        "e" => .Fault { value: fault_text(text) }
+        "str" => .Text { value: unescape_units(text) }
+        _ => fail sheet_fault("Unknown cell 't' attribute: ${dv.json.debug_quoted(kind)}")
+    }
+}
+
+priv fn CellReader.plain_value(mut reader: CellReader, name: str, attributes: CellAttributes) -> Cell fails { SheetFault } {
+    let value: Cell = .Empty
+    match reader.part.next()? {
+        .Text => {
+            let raw = reader.part.raw_text()?
+            let split: Option<u64> = try raw.find("&")
+            match split {
+                .Some(0) => {}
+                .Some(at) => {
+                    let head = raw[0..at].clone()
+                    value = reader.typed(head, attributes)?
+                }
+                .None => value = reader.typed(raw, attributes)?
+            }
+        }
+        .End if reader.part.is_name(name) => return .Empty
+        .Eof => fail missing_end("v")
+        _ => {}
+    }
+    reader.part.skip_element(name)?
+    value
+}
+
+priv fn CellReader.value(mut reader: CellReader, attributes: CellAttributes) -> Cell fails { SheetFault } {
+    let name = reader.part.name()?
+    if reader.part.is_local("is") { return .Text { value: reader.part.rich_text(name)? } }
+    if reader.part.is_local("f") {
+        reader.part.skip_element(name)?
+        return .Empty
+    }
+    if !reader.part.is_local("v") { fail sheet_fault("Expecting 'v, f, or is' node") }
+    match attributes.kind ?? "n" {
+        "inlineStr" | "is" => {
+            reader.part.skip_element(name)?
+            .Empty
+        }
+        "n" | "s" | "b" => reader.plain_value(name, attributes)?
+        _ => {
+            let text = reader.part.content(name, "v")?
+            reader.typed(text, attributes)?
+        }
+    }
+}
+
+priv fn CellReader.read_header(mut reader: CellReader) -> bool fails { SheetFault } {
+    let other: Option<str> = .None
+    while true {
+        match reader.part.next()? {
+            .Start if reader.part.is_local("dimension") => {
+                let .Some(corners) = reader.part.attr("ref")? else { fail sheet_fault("Expecting 'dimension' node") }
+                check_dimension(corners)?
+            }
+            .Start if reader.part.is_local("sheetData") => return true
+            .Start => if other.is_none() { other = .Some(reader.part.local()?) }
+            .Eof => {
+                if other.is_some() { return false }
+                fail missing_end("worksheet")
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn CellReader.read_cell(mut reader: CellReader) -> PlacedCell fails { SheetFault } {
+    let attributes = CellAttributes { style: reader.part.attr("s")?, kind: reader.part.attr("t")? }
+    let row = reader.row
+    if reader.part.attr("r")? is .Some(place) {
+        let (at_row, at_column) = read_corner(place)?
+        row = at_row
+        reader.column = at_column
+    }
+    let column = reader.column
+    let value: Cell = .Empty
+    while true {
+        match reader.part.next()? {
+            .Start => value = reader.value(attributes)?
+            .End if reader.part.is_local("c") => break
+            .Eof => fail missing_end("c")
+            _ => {}
+        }
+    }
+    reader.column += 1
+    PlacedCell { row, column, value }
+}
+
+pub fn CellReader.read_sheet(mut reader: CellReader) -> Sheet fails { SheetFault } {
+    if !reader.read_header()? { return Sheet.empty() }
+    let placed: Vec<PlacedCell> = []
+    while true {
+        match reader.part.next()? {
+            .Start if reader.part.is_local("row") => {
+                if reader.part.attr("r")? is .Some(row) { reader.row = read_place(row)?.row }
+            }
+            .End if reader.part.is_local("row") => {
+                reader.row += 1
+                reader.column = 0
+            }
+            .Start if reader.part.is_local("c") => {
+                let cell = reader.read_cell()?
+                if !(cell.value is .Empty) { placed.push(move cell) }
+            }
+            .End if reader.part.is_local("sheetData") => break
+            .Eof => fail missing_end("sheetData")
+            _ => {}
+        }
+    }
+    place_cells(move placed)?
+}

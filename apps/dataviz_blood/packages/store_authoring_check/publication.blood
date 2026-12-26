@@ -1,0 +1,136 @@
+namespace dv.store_authoring_check
+
+priv fn candidate(seed: Seed, target: i64, kind: dv.store_authoring.PublicationKind) -> dv.store_authoring.PublicationCandidate needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let current = dv.store_authoring.get_published_version(seed.tenant, seed.project)?
+    let snapshot = dv.store_authoring.resolve_publication_snapshot(seed.tenant, seed.tenant, .Some(seed.project.clone()), target, current)?
+    dv.store_authoring.save_publication_candidate(dv.store_authoring.PublicationCandidate {
+        id: unique("")?,
+        tenant_id: seed.tenant.clone(),
+        organization_id: seed.tenant.clone(),
+        project_id: seed.project.clone(),
+        target_version: target,
+        expected_published_version: current,
+        kind,
+        target_checksum: snapshot.checksum.clone(),
+        diff_sha256: dv.store_authoring.publication_diff_sha256(snapshot.diff_payload)?,
+        requested_by: "requester",
+        requested_at: dv.service_core.Moment.now(),
+    })?
+}
+
+priv fn approval(requested: dv.store_authoring.PublicationCandidate, approver: str) -> dv.store_authoring.ApprovalRecord needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.save_publication_approval(dv.store_authoring.ApprovalRecord {
+        id: unique("")?,
+        candidate_id: requested.id.clone(),
+        tenant_id: requested.tenant_id.clone(),
+        organization_id: requested.organization_id.clone(),
+        project_id: requested.project_id.clone(),
+        target_version: requested.target_version,
+        kind: requested.kind,
+        target_checksum: requested.target_checksum.clone(),
+        diff_sha256: requested.diff_sha256.clone(),
+        approved_by: approver.clone(),
+        approved_at: dv.service_core.Moment.now(),
+    })?
+}
+
+priv fn activate(requested: dv.store_authoring.PublicationCandidate, approved: dv.store_authoring.ApprovalRecord) -> dv.store_authoring.PublicationRecord needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_authoring.activate_publication(requested.tenant_id, requested.id, approved.id, "approver")?
+}
+
+priv fn open_ids(tenant_id: str, project_id: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let out: Vec<str> = []
+    for found in dv.store_authoring.open_publication_requests(tenant_id, project_id)? {
+        out.push("${found.candidate.id}:${found.approval_id.clone() ?? "-"}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn publication_replays_and_rolls_back() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    insert_version(seed, "${seed.project}-v2", 2, canonical("v2")?, .None)?
+    let first = candidate(seed, 1, .Publish)?
+    let competing = candidate(seed, 2, .Publish)?
+    expect(dv.store_authoring.save_publication_candidate(first)?.id == first.id, "a repeated candidate is returned")?
+    let altered = first.clone()
+    altered.requested_by = "someone else"
+    refused(try dv.store_authoring.save_publication_candidate(altered), 409, "different immutable identity")?
+    let homeless = first.clone()
+    homeless.id = unique("")?
+    homeless.project_id = "missing"
+    refused(try dv.store_authoring.save_publication_candidate(homeless), 409, "does not reference an existing durable project/version")?
+    expect(open_ids(seed.tenant, seed.project)? == "${competing.id}:- ${first.id}:-", "both candidates are open, newest first")?
+    expect(open_ids("foreign-tenant", seed.project)? == "", "another tenant sees no candidate")?
+    refused(try approval(first, "requester"), 412, "The publication requester cannot approve the same candidate.")?
+    let first_approval = approval(first, "approver")?
+    expect(approval(first, "other")?.id == first_approval.id, "a candidate keeps its first approval")?
+    let competing_approval = approval(competing, "approver")?
+    expect(open_ids(seed.tenant, seed.project)?.ends_with("${first.id}:${first_approval.id}"), "an approval is listed with its candidate")?
+    refused(try activate(first, first_approval), 403, "requires publish")?
+    grant(seed, "approver", "publish")?
+    refused(try activate(first, competing_approval), 412, "belongs to a different publication candidate")?
+    let published = activate(first, first_approval)?
+    expect(activate(first, first_approval)?.id == published.id, "a repeated activation returns the same record")?
+    refused(try activate(competing, competing_approval), 409, "stale")?
+    expect(open_ids(seed.tenant, seed.project)? == "", "no candidate stays open")?
+    let next = candidate(seed, 2, .Publish)?
+    let _ = activate(next, approval(next, "approver")?)?
+    let rollback = candidate(seed, 1, .Rollback)?
+    let rollback_approval = approval(rollback, "approver")?
+    refused(try activate(rollback, rollback_approval), 403, "requires revert")?
+    grant(seed, "approver", "revert")?
+    let record = activate(rollback, rollback_approval)?
+    expect(record.previous_version == .Some(2) && record.target_version == 1, "the rollback moves the pointer back")?
+    let targets = ""
+    for entry in dv.store_authoring.get_publication_history(seed.tenant, seed.project)? { targets.push(std.text.show(entry.target_version)) }
+    expect(targets == "121", "every activation is recorded")?
+    refused(try dv.store_authoring.get_publication_candidate("foreign-tenant", first.id), 404, "publication_candidate")?
+    refused(try dv.store_authoring.get_publication_approval("foreign-tenant", first_approval.id), 404, "publication_approval")?
+    refused(try dv.store_authoring.resolve_publication_snapshot(seed.tenant, seed.tenant, .None, 1, .None), 400, "must identify a project")?
+    refused(try dv.store_authoring.resolve_publication_snapshot(seed.tenant, seed.tenant, .Some(seed.project.clone()), 9, .None), 409, "Authoritative target version does not exist.")?
+}
+
+priv fn reviewed_content_cannot_change() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    insert_version(seed, "${seed.project}-v2", 2, canonical("v2")?, .None)?
+    grant(seed, "approver", "publish")?
+    grant(seed, "approver", "revert")?
+    let never = candidate(seed, 2, .Rollback)?
+    refused(try activate(never, approval(never, "approver")?), 409, "never published by this authority")?
+    let reviewed = candidate(seed, 1, .Publish)?
+    let approved = approval(reviewed, "approver")?
+    let _ = change(
+        seed.tenant, "UPDATE versions SET datasets=$$3 WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(seed.tenant), sql.text(seed.version), sql.text(legacy_data())],
+    )?
+    refused(try activate(reviewed, approved), 409, "recreate the publication candidate")?
+    let forged = reviewed.clone()
+    forged.id = unique("")?
+    forged.target_checksum = std.text.repeat("0", 64)
+    let misled = dv.store_authoring.save_publication_candidate(forged)?
+    refused(try activate(misled, approval(misled, "approver")?), 409, "target version changed after the candidate was reviewed")?
+    let tampered = canonical("tampered")?
+    tampered.checksum = std.text.repeat("0", 64)
+    insert_version(seed, "${seed.project}-v3", 3, tampered, .None)?
+    refused(try candidate(seed, 3, .Publish), 409, "The durable target checksum does not match its canonical three-IR content.")?
+    expect(dv.store_authoring.get_publication_history(seed.tenant, seed.project)?.is_empty(), "nothing was published")?
+}
+
+priv fn versions_listed(summary: dv.store_authoring.AuthoringStateSummary) -> str {
+    let out = "${summary.head.metadata.version_number}:"
+    for version in summary.history { out.push(std.text.show(version.version_number)) }
+    out
+}
+
+priv fn readers_only_reach_published_history() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    for number in [2i64, 3i64] { insert_version(seed, "${seed.project}-v$number", number, canonical("v$number")?, .None)? }
+    refused(try dv.store_authoring.get_authoring_state_summary(seed.tenant, seed.project, true), 404, "Project version")?
+    let chosen = candidate(seed, 2, .Publish)?
+    grant(seed, "approver", "publish")?
+    let _ = activate(chosen, approval(chosen, "approver")?)?
+    expect(versions_listed(dv.store_authoring.get_authoring_state_summary(seed.tenant, seed.project, true)?) == "2:2", "readers see the published version")?
+    expect(versions_listed(dv.store_authoring.get_authoring_state_summary(seed.tenant, seed.project, false)?) == "3:123", "authors see every version")?
+    let context = dv.store_authoring.get_authoring_history_context(seed.tenant, seed.project, .None, true)?
+    expect(context.published_version == .Some(2) && context.published_version_id == .Some("${seed.project}-v2"), "the context names the published version")?
+}

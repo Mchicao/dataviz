@@ -3,8 +3,12 @@ import { connectionCopy } from './copy';
 import type { ConnectionsLocale } from './copy';
 import { decodeRefreshRuns, decodeRefreshSchedule, decodeRefreshSchedules } from './refresh';
 import type { RefreshScheduleDraft } from './refresh';
+import { decodeMigratedReport, decodeSkippedByTable, decodeSkippedColumns } from './migrated';
+import type { MigratedReport, SkippedColumn } from './migrated';
+import { stepReason, validSample, validStep } from './preparation';
+import type { Preparation, Step } from './preparation';
 
-export interface ManagedSource {
+interface ManagedSource {
   id: string;
   name: string;
   row_count: number;
@@ -24,7 +28,21 @@ export interface CsvPreview { schema: CsvColumn[]; row_count: number }
 
 export interface PostgresProfile { id: string; source_id: string; name: string }
 
+export interface ModelTable {
+  entity: string;
+  columns: { name: string; aliases: string[]; data_type: string; nullable: boolean }[];
+}
+
+function modelTable(value: unknown): value is ModelTable {
+  return record(value) && typeof value.entity === 'string' && !!value.entity
+    && Array.isArray(value.columns) && value.columns.length > 0
+    && value.columns.every((column: unknown) => record(column) && typeof column.name === 'string'
+      && typeof column.data_type === 'string' && typeof column.nullable === 'boolean'
+      && Array.isArray(column.aliases) && column.aliases.every((alias: unknown) => typeof alias === 'string'));
+}
+
 export interface ConnectionState {
+  model_tables?: ModelTable[];
   base_version: number;
   base_checksum: string;
   status: 'ready' | 'requires_snapshot_backfill';
@@ -33,6 +51,8 @@ export interface ConnectionState {
   postgres_status?: 'configured' | 'unconfigured';
   postgres_profiles?: PostgresProfile[];
   dataset_refresh_status?: 'configured' | 'unconfigured';
+  migrated_sources?: number;
+  migration_warnings?: number;
 }
 
 export interface ImportResult {
@@ -70,19 +90,25 @@ function postgresProfile(value: unknown): value is PostgresProfile {
 function connectionState(value: unknown, locale?: ConnectionsLocale): ConnectionState {
   if (!record(value) || !positiveInteger(value.base_version) || !checksum(value.base_checksum)
     || !positiveInteger(value.max_import_bytes)
+    || (value.model_tables !== undefined && (!Array.isArray(value.model_tables) || !value.model_tables.every(modelTable)))
     || (value.status !== 'ready' && value.status !== 'requires_snapshot_backfill')
     || (value.postgres_status !== undefined && value.postgres_status !== 'configured' && value.postgres_status !== 'unconfigured')
     || (value.dataset_refresh_status !== undefined && value.dataset_refresh_status !== 'configured' && value.dataset_refresh_status !== 'unconfigured')
     || (value.postgres_status === 'configured' && !Array.isArray(value.postgres_profiles))
     || (value.postgres_profiles !== undefined && (!Array.isArray(value.postgres_profiles)
       || !value.postgres_profiles.every(postgresProfile)))
+    || (value.migrated_sources !== undefined && !positiveInteger(value.migrated_sources))
+    || (value.migration_warnings !== undefined && !positiveInteger(value.migration_warnings))
     || !Array.isArray(value.sources) || !value.sources.every(managedSource)) {
     throw new Error(connectionCopy(locale).invalidSchema);
   }
   return { base_version: value.base_version, base_checksum: value.base_checksum,
+    ...(value.model_tables === undefined ? {} : { model_tables: value.model_tables }),
     max_import_bytes: value.max_import_bytes, status: value.status, sources: value.sources,
     postgres_status: value.postgres_status ?? 'unconfigured',
-    postgres_profiles: value.postgres_profiles ?? [], dataset_refresh_status: value.dataset_refresh_status ?? 'unconfigured' };
+    postgres_profiles: value.postgres_profiles ?? [], dataset_refresh_status: value.dataset_refresh_status ?? 'unconfigured',
+    ...(value.migrated_sources === undefined ? {} : { migrated_sources: value.migrated_sources }),
+    ...(value.migration_warnings === undefined ? {} : { migration_warnings: value.migration_warnings }) };
 }
 
 function importResult(value: unknown, projectId: string, locale?: ConnectionsLocale): ImportResult {
@@ -112,7 +138,7 @@ export class ConnectionsApi {
   constructor(config: ConnectionsConfig) { this.config = config; }
 
   private async request(path: string, signal: AbortSignal, init?: RequestInit,
-    resource: 'tabular-sources' | 'dataset-refresh-schedules' = 'tabular-sources'): Promise<unknown> {
+    resource: 'tabular-sources' | 'dataset-refresh-schedules' | 'data-sources' = 'tabular-sources'): Promise<unknown> {
     const token = await this.config.getAccessToken();
     if (!token.trim()) { throw new Error(connectionCopy(this.config.locale).signIn); }
     signal.throwIfAborted();
@@ -130,13 +156,100 @@ export class ConnectionsApi {
       if (record(body) && body.error === 'POSTGRES_SCHEMA_DRIFT') {
         throw new Error(connectionCopy(this.config.locale).postgresSchemaDrift);
       }
-      throw new Error(connectionCopy(this.config.locale).http(response.status));
+      if (resource === 'data-sources' && record(body) && typeof body.error === 'string') {
+        const reason = connectionCopy(this.config.locale).migrated.errors[body.error];
+        if (reason) { throw Object.assign(new Error(reason), { code: body.error }); }
+      }
+      if (path.startsWith('/bind?') && record(body) && body.error === 'INVALID_MODEL_CSV' && typeof body.detail === 'string') {
+        const detail = body.detail;
+        if (this.config.locale === 'es') {
+          throw new Error(detail.replace(/^Missing CSV columns: /, 'Faltan columnas en el CSV: ')
+            .replace(/^CSV row (\d+), column (.*): expected (.*)\.$/, 'Fila $1, columna $2 del CSV. Se esperaba $3.')
+            .replace(/^Ambiguous CSV header for (.*)\. Use one distinct header per model column\.$/, 'Encabezado ambiguo para $1. Usa un encabezado distinto por columna.')
+            .replace('Include a header and at least one data row.', 'Incluye encabezados y al menos una fila de datos.'));
+        }
+        throw new Error(detail);
+      }
+      if (response.status === 413 && resource === 'tabular-sources' && path !== '/postgres') {
+        const es = this.config.locale === 'es';
+        if (path === '/prepare') {
+          throw new Error(es ? 'La preparación admite hasta 8 MiB y 100.000 filas. Reduce los datos o los pasos.' : 'Preparation accepts up to 8 MiB and 100,000 rows. Reduce the data or steps.');
+        }
+        throw new Error(es ? 'El CSV supera los límites de importación. Máximo de 64 MiB, 1.000.000 de filas, 128 columnas y 1 MiB por celda. Reduce los datos si se supera el límite de memoria o tiempo.'
+          : 'CSV import limit exceeded. Maximum 64 MiB, 1,000,000 rows, 128 columns and 1 MiB per cell. Reduce the data if memory or time limits are exceeded.');
+      }
+      const message = connectionCopy(this.config.locale).http(response.status);
+      if (path === '/prepare' && record(body) && typeof body.error === 'string' && [400, 422].includes(response.status)) {
+        const index = body.step_index;
+        const prefix = typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < 64
+          ? `${this.config.locale === 'es' ? 'Paso' : 'Step'} ${index + 1}: ` : '';
+        throw new Error(`${prefix}${stepReason(body.error, this.config.locale ?? 'en') || message}`);
+      }
+      throw new Error(message);
     }
     return body;
   }
 
   async discover(signal: AbortSignal): Promise<ConnectionState> {
     return connectionState(await this.request('', signal), this.config.locale);
+  }
+
+  private prepare(body: object, signal: AbortSignal, key?: string) {
+    return this.request('/prepare', signal, { method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) } });
+  }
+
+  async recipe(sourceId: string, signal: AbortSignal): Promise<Step[]> {
+    const body = await this.prepare({ action: 'recipe', source_id: sourceId }, signal);
+    if (!record(body) || body.source_id !== sourceId || !Array.isArray(body.steps) || body.steps.length > 64 || !body.steps.every(validStep)) {
+      throw new Error(connectionCopy(this.config.locale).invalidSchema);
+    }
+    return body.steps;
+  }
+
+  async sample(input: Preparation, offset: number, signal: AbortSignal) {
+    const limit = 50;
+    const body = await this.prepare({ ...input, action: 'preview', offset, limit }, signal);
+    if (!validSample(body, offset, limit)) { throw new Error(connectionCopy(this.config.locale).invalidSchema); }
+    return body;
+  }
+
+  async savePrepared(input: Preparation, action: 'create' | 'reimport', sourceId: string, base: ConnectionState, key: string, signal: AbortSignal) {
+    return importResult(await this.prepare({ ...input, action, source_id: sourceId, base_version: base.base_version,
+      base_checksum: base.base_checksum }, signal, key), this.config.projectId, this.config.locale);
+  }
+
+  private sendSource(path: string, body: object, signal: AbortSignal, key?: string) {
+    return this.request(path, signal, { method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) } }, 'data-sources');
+  }
+
+  async migratedReport(signal: AbortSignal): Promise<MigratedReport> {
+    const report = decodeMigratedReport(await this.request('', signal, undefined, 'data-sources'));
+    if (!report) { throw new Error(connectionCopy(this.config.locale).invalidSchema); }
+    return report;
+  }
+
+  async saveLogin(server: string, username: string, password: string, signal: AbortSignal): Promise<void> {
+    await this.sendSource('/credentials', { server, username, password }, signal);
+  }
+
+  async removeLogin(server: string, signal: AbortSignal): Promise<void> {
+    await this.request(`/credentials?${new URLSearchParams({ server })}`, signal, { method: 'DELETE' }, 'data-sources');
+  }
+
+  async testSource(entity: string, signal: AbortSignal): Promise<SkippedColumn[]> {
+    const body = await this.sendSource('/test', { entity }, signal);
+    const skipped = record(body) && body.connected === true ? decodeSkippedColumns(body.skipped_columns) : null;
+    if (!skipped) { throw new Error(connectionCopy(this.config.locale).invalidSchema); }
+    return skipped;
+  }
+
+  async loadSources(entities: string[], base: Pick<ConnectionState, 'base_version' | 'base_checksum'>, key: string,
+    signal: AbortSignal): Promise<ImportResult & { skipped: Record<string, SkippedColumn[]> }> {
+    const body = await this.sendSource('/load', { entities, base_version: base.base_version, base_checksum: base.base_checksum }, signal, key);
+    return { ...importResult(body, this.config.projectId, this.config.locale),
+      skipped: decodeSkippedByTable(record(body) ? body.skipped_columns : null) };
   }
 
   async schedules(signal: AbortSignal) {
@@ -186,6 +299,14 @@ export class ConnectionsApi {
     const query = new URLSearchParams({ source_id: sourceId, schema: JSON.stringify(schema), base_version: String(base.base_version), base_checksum: base.base_checksum });
     return importResult(await this.request(`/create?${query}`, signal, { method: 'POST', body: file,
       headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': idempotencyKey } }), this.config.projectId, this.config.locale);
+  }
+
+  async bind(entity: string, file: Blob, base: ConnectionState, key: string, signal: AbortSignal): Promise<ImportResult> {
+    const query = new URLSearchParams({ source_id: entity, base_version: String(base.base_version), base_checksum: base.base_checksum });
+    const body = await this.request(`/bind?${query}`, signal, {
+      method: 'POST', body: file, headers: { 'Content-Type': 'text/csv', 'Idempotency-Key': key },
+    });
+    return importResult(body, this.config.projectId, this.config.locale);
   }
 
   async reimport(sourceId: string, file: Blob, base: Pick<ConnectionState, 'base_version' | 'base_checksum'>,

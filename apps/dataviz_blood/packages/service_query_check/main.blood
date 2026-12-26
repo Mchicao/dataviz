@@ -1,0 +1,40 @@
+namespace dv.service_query_check
+
+priv fn work_directory() -> str needs { std.sys.Env, std.sys.Random } {
+    let base = std.sys.Env.var("TMPDIR")
+    let name: Option<std.Uuid> = try std.Uuid.v4()
+    "${base ?? "/tmp"}/dataviz-query-check-${(name ?? std.Uuid.nil()).text()}"
+}
+
+priv fn timed(name: str, group: || -> () from { group }) needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    group()
+    std.sys.Stdio.eprintln("$name: ${(std.perf.now_ns() - start) / 1000000} ms")
+}
+
+priv fn store_group(root: str) needs { Report, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup } {
+    let config = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide { http.Client.Reactor(config) } { store_checks(root) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots } {
+    provide { std.Log.Null, Report.Printed, dv.duckdb.Sys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = work_directory()
+        provide { dv.service_query.ObjectBackend.Memory, dv.service_query.SnapshotCache.Memory } {
+            timed("queries") { query_checks(root) }
+            timed("security") { security_checks(root) }
+            timed("blends") { blend_checks(root) }
+            timed("facts") { fact_checks(root) }
+            timed("blanks") { blank_checks(root) }
+            timed("contexts") { context_checks(root) }
+            timed("calculated") { calculated_checks(root) }
+            timed("engines") { engine_checks(root) }
+            timed("visuals") { visual_checks(root) }
+            timed("storage") { storage_checks(root) }
+        }
+        provide { http.LiteralLookup } { timed("stores") { store_group(root) } }
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sys.Stdio.eprintln("${Report.passed()} passed, ${Report.failed()} failed")
+        if Report.failed() == 0 { 0 } else { 1 }
+    }
+}

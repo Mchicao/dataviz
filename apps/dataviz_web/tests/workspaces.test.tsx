@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AccessPanel } from '../src/workspaces/AccessPanel';
 import { InvitationAccept, takeInviteToken, WorkspaceApi, WorkspaceCatalog } from '../src/workspaces';
 
 type Role = 'viewer' | 'editor' | 'owner';
@@ -211,5 +212,19 @@ describe('invitation acceptance', () => {
     await expect(api.listWorkspaces()).rejects.toMatchObject({ code: 'SIGN_IN_REQUIRED' });
     expect(fetchImpl).not.toHaveBeenCalled();
     await act(async () => {});
+  });
+
+  it('copies a full invitation link that carries the code only in the fragment', async () => {
+    const { api } = fakeService();
+    const writeText = vi.fn(async (_text: string) => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    render(<AccessPanel api={api} locale="en" target={{ workspaceId: 'tenant_a' }} title="Access" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Create invitation link' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy link' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+    const link = new URL(writeText.mock.calls[0][0]);
+    expect(link.search).toBe('');
+    expect(link.hash).toBe(`#invite=${TOKEN}`);
+    vi.unstubAllGlobals();
   });
 });

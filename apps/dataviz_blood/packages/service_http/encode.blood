@@ -1,0 +1,113 @@
+namespace dv.service_http
+
+priv const MAX_RENDER_DEPTH: u64 = 256
+
+priv struct Unrenderable { too_large: bool }
+
+priv struct Output {
+    bytes: std.bytes.Bytes
+    max: u64
+    sorted: bool
+}
+
+priv fn write(mut out: Output, bytes: [u8]) fails { Unrenderable } {
+    if bytes.len() > out.max - out.bytes.len() { fail Unrenderable { too_large: true } }
+    out.bytes.push_bytes(bytes)
+}
+
+priv fn write_text(mut out: Output, text: str) fails { Unrenderable } { write(mut out, std.bytes.of_str(text))? }
+
+priv fn escape(b: u8) -> str {
+    match b {
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        8 => "\\b",
+        9 => "\\t",
+        10 => "\\n",
+        12 => "\\f",
+        13 => "\\r",
+        _ => "\\u${std.text.fmt_hex_u64(b.to_u64(), 4)}",
+    }
+}
+
+priv fn write_string(mut out: Output, text: str) fails { Unrenderable } {
+    let bytes = std.bytes.of_str(text)
+    write_text(mut out, "\"")?
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == '"' || b == '\\' {
+            write(mut out, bytes[start..i])?
+            write_text(mut out, escape(b))?
+            start = i + 1
+        }
+    }
+    write(mut out, bytes[start..bytes.len()])?
+    write_text(mut out, "\"")?
+}
+
+priv fn write_number(mut out: Output, text: str) fails { Unrenderable } {
+    if !dv.pycompat.is_float_text(text) { return write_text(mut out, text)? }
+    let parsed = (try std.num.parse_f64(text)).ok()
+    if parsed is .Some(number) && number.is_finite() {
+        write_text(mut out, dv.pycompat.float_repr(number))?
+    } else {
+        write_text(mut out, "null")?
+    }
+}
+
+priv fn key_order(value: std.json.Value, sorted: bool) -> Vec<u64> {
+    let .Object { keys, .. } = value else { return [] }
+    if !sorted {
+        let plain: Vec<u64> = []
+        for i in 0..keys.len() { plain.push(i) }
+        return plain
+    }
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..keys.len() { positions.insert(keys.get(i).clone(), i) }
+    let out: Vec<u64> = []
+    positions.for_each { _key, position => out.push(position) }
+    out
+}
+
+priv fn write_value(mut out: Output, value: std.json.Value, depth: u64) fails { Unrenderable } {
+    if depth > MAX_RENDER_DEPTH { fail Unrenderable { too_large: false } }
+    match value {
+        .Null => write_text(mut out, "null")?,
+        .Bool { value: held } => write_text(mut out, if held { "true" } else { "false" })?,
+        .Number { value: number } => write_number(mut out, number.text)?,
+        .Str { value: text } => write_string(mut out, text)?,
+        .List { items } => {
+            write_text(mut out, "[")?
+            for i in 0..items.len() {
+                if i > 0 { write_text(mut out, ",")? }
+                write_value(mut out, items.get(i), depth + 1)?
+            }
+            write_text(mut out, "]")?
+        }
+        .Object { keys, values } => {
+            write_text(mut out, "{")?
+            let first = true
+            for i in key_order(value, out.sorted) {
+                if !first { write_text(mut out, ",")? }
+                first = false
+                write_string(mut out, keys.get(i))?
+                write_text(mut out, ":")?
+                write_value(mut out, values.get(i), depth + 1)?
+            }
+            write_text(mut out, "}")?
+        }
+    }
+}
+
+priv fn render_with(value: std.json.Value, max_bytes: u64, sorted: bool) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+    let out = Output { bytes: std.bytes.Bytes.new(), max: max_bytes, sorted }
+    try { write_value(mut out, value, 0)? } catch {
+        Unrenderable { too_large } => fail if too_large { error(413, "QUERY_RESULT_TOO_LARGE") } else { internal("JSON render failure") },
+    }
+    out.bytes
+}
+
+pub fn render_json(value: std.json.Value, max_bytes: Option<u64>) -> std.bytes.Bytes fails { dv.service_core.ServiceError } {
+    render_with(value, max_bytes ?? std.u64.MAX, false)?
+}

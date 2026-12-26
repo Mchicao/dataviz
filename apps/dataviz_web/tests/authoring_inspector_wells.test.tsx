@@ -6,6 +6,8 @@ import {
   getHeadVersion,
   loadDraft,
 } from '../src/authoring';
+import { createSeedModel } from '../src/authoring/seed';
+import { initDocument } from '../src/authoring/versioning';
 
 afterEach(() => {
   cleanup();
@@ -23,12 +25,45 @@ function setupSelectedBar(storageKey: string) {
 }
 
 describe('Galería de visuales y pozos de campos en el inspector', () => {
+  it('shows the caption but saves the internal field name in model filters', () => {
+    const model = createSeedModel();
+    const name = 'Calculation_123456';
+    model.entities[0].fields.push({ name, description: 'Market', data_type: 'string' });
+    const storageKey = 'caption-filter';
+    render(<VisualAuthoringEditor initialDocument={initDocument(model, { doc_id: storageKey })} storageKey={storageKey} />);
+    const panel = within(inspector());
+    fireEvent.click(panel.getByRole('tab', { name: 'Modelo' }));
+    const option = panel.getByRole('option', { name: 'Market' });
+    fireEvent.change(option.closest('select')!, { target: { value: `sales.${name}` } });
+    fireEvent.change(panel.getByPlaceholderText('SoloNorte'), { target: { value: 'North' } });
+    fireEvent.click(panel.getByRole('button', { name: 'Crear filtro' }));
+    expect(getHeadVersion(loadDraft(window.localStorage, storageKey)!).model.filters[0]?.target)
+      .toEqual({ kind: 'field_ref', entity: 'sales', name });
+  });
+
+  it.each(['Título', 'Ancho'])('keeps redo and the current version on unchanged %s blur', async (label) => {
+    const key = `blur-${label}`;
+    setupSelectedBar(key);
+    const title = await within(inspector()).findByLabelText('Título');
+    fireEvent.change(title, { target: { value: '  Revenue  ' } });
+    fireEvent.blur(title);
+    const head = () => getHeadVersion(loadDraft(window.localStorage, key)!);
+    expect(head().presentation.visuals[0].title).toBe('Revenue');
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    fireEvent.click(screen.getByRole('button', { name: /Editar Ventas por región/ }));
+    const version = head().number;
+    fireEvent.blur(await within(inspector()).findByLabelText(label));
+    expect(head().number).toBe(version);
+    fireEvent.keyDown(window, { key: 'y', ctrlKey: true });
+    expect(head().presentation.visuals[0].title).toBe('Revenue');
+  });
+
   it('agrega un visual desde la galería del panel derecho', () => {
     render(<VisualAuthoringEditor initialDocument={createAuthoringDocument()} storageKey="picker-draft" />);
     fireEvent.click(within(inspector()).getByRole('button', { name: 'Torta' }));
 
     expect(screen.getByRole('button', { name: /Editar Participación por región/ })).toBeTruthy();
-    expect(screen.getByText(/Head v2/)).toBeTruthy();
+    expect(screen.getByText(/Versión de trabajo v2/)).toBeTruthy();
   });
 
   it('agrupa los campos del pozo por tabla y permite asignar la serie', async () => {
@@ -51,6 +86,21 @@ describe('Galería de visuales y pozos de campos en el inspector', () => {
     const valueWell = await within(inspector()).findByLabelText('Eje Y · valores');
     const groups = [...valueWell.querySelectorAll('optgroup')].map((group) => group.getAttribute('label'));
     expect(groups).toEqual(['Métricas', 'Campos numéricos']);
+  });
+
+  it('keeps numeric fields with the same name addressable by table', async () => {
+    const model = createSeedModel();
+    model.entities.push({ name: 'actuals', fields: [{ name: 'Sales', data_type: 'decimal' }] });
+    const storageKey = 'qualified-well';
+    render(<VisualAuthoringEditor initialDocument={initDocument(model, { doc_id: storageKey })} storageKey={storageKey} />);
+    fireEvent.click(within(inspector()).getByRole('button', { name: 'Barras' }));
+    const well = await within(inspector()).findByLabelText('Eje Y · valores');
+    const options = [...well.querySelectorAll<HTMLOptionElement>('optgroup[label="Campos numéricos"] option')];
+    expect(options.filter((option) => option.value.endsWith('.Sales')).map((option) => option.value))
+      .toEqual(['field:sales.Sales', 'field:actuals.Sales']);
+    fireEvent.change(well, { target: { value: 'field:actuals.Sales' } });
+    const saved = loadDraft(window.localStorage, storageKey)!;
+    expect(getHeadVersion(saved).presentation.visuals[0].data_roles.value).toBe('field:actuals.Sales');
   });
 
   it('el zoom admite más de 100% y escala el lienzo uniformemente', () => {

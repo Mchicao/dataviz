@@ -1,0 +1,133 @@
+namespace dv.service_migration
+
+priv struct SourceRole {
+    name: str
+    blocked: str
+    filters: std.BTreeMap<str, str>
+}
+
+priv struct RoleTable {
+    owner: str
+    source: str
+    allowed: Vec<Predicate>
+}
+
+priv fn covers(tables: Vec<RoleTable>, wide: u64, narrow: u64) -> bool {
+    for table in tables {
+        if is_literal_bool(table.allowed[wide], true) || is_literal_bool(table.allowed[narrow], false) { continue }
+        if table.allowed[wide] != table.allowed[narrow] { return false }
+    }
+    true
+}
+
+priv fn cannot_combine(tables: Vec<RoleTable>, left: u64, right: u64) -> bool {
+    let different: u64 = 0
+    for table in tables {
+        if table.allowed[left] != table.allowed[right] { different += 1 }
+    }
+    different > 1 && !covers(tables, left, right) && !covers(tables, right, left)
+}
+
+priv fn known_table(entities: Vec<std.json.Value>, table: str) -> Option<str> {
+    for entity in entities {
+        let name = text_of(entity, "name")
+        if same_name(name, table) { return .Some(name) }
+    }
+    .None
+}
+
+priv fn is_blank_filter(filter: str) -> bool {
+    let rest = trimmed(filter)
+    let start: u64 = 0
+    while start < rest.len() && rest.byte(start) == '=' { start += 1 }
+    trimmed(rest[start..].clone()).is_empty()
+}
+
+priv fn read_role(node: SourceNode, entities: Vec<std.json.Value>) -> SourceRole {
+    let role = SourceRole { name: node.name.clone(), blocked: "", filters: std.BTreeMap.new<str, str>() }
+    if std.text.eq_ignore_ascii_case(text_of(node.attributes, "model_permission"), "none") { role.blocked = "the role has no read permission" }
+    if node.has_truthy("object_permissions") { role.blocked = "the role hides tables or columns" }
+    for permission in items_of(node.attributes, "table_permissions") {
+        let filter = text_of(permission, "filter_expression")
+        if is_blank_filter(filter) { continue }
+        if known_table(entities, text_of(permission, "table")) is .Some(table) {
+            role.filters.insert(table.clone(), filter)
+        } else {
+            role.blocked = "the role filters a table that was not migrated"
+        }
+    }
+    role
+}
+
+priv fn collect_roles(node: SourceNode, entities: Vec<std.json.Value>, mut roles: Vec<SourceRole>) {
+    if node.origin_tag == "security_role" { roles.push(read_role(node, entities)) }
+    for child in node.children { collect_roles(child, entities, mut roles) }
+}
+
+priv fn role_rows(role: SourceRole, filter: Option<str>, scope: PolicyScope) -> Predicate fails { Unsupported } {
+    if !role.blocked.is_empty() { fail unsupported(role.blocked) }
+    let .Some(source) = filter else { return .Bool(true) }
+    let hidden = std.BTreeMap.new<str, str>()
+    parse_policy(source, .Dax, scope, mut hidden, 0)?
+}
+
+priv fn is_unlimited(tables: Vec<RoleTable>, role: u64) -> bool {
+    for table in tables {
+        if !is_literal_bool(table.allowed[role], true) { return false }
+    }
+    true
+}
+
+pub fn powerbi_security_plan(source: SourceAst, semantic_model: std.json.Value) -> SecurityPlan {
+    let entities = items_of(semantic_model, "entities")
+    let roles: Vec<SourceRole> = []
+    collect_roles(source.root, entities, mut roles)
+    let plan = SecurityPlan.new()
+    if roles.is_empty() { return plan }
+    let tables: Vec<RoleTable> = []
+    for entity in entities {
+        let owner = text_of(entity, "name")
+        let scope = entity_scope(entities, owner, .None)
+        let table = RoleTable { owner: owner.clone(), source: "", allowed: [] }
+        let lines: Vec<str> = []
+        for role in roles {
+            let filter = role.filters.get_cloned(owner)
+            if filter is .Some(found) { lines.push("${role.name}: ${trimmed(found)}") }
+            match (try role_rows(role, filter, scope)) {
+                .Ok(rows) => table.allowed.push(rows),
+                .Err(refused) => {
+                    plan.review.push(ReviewNote { name: "${role.name}: $owner", reason: refused.reason.clone() })
+                    table.allowed.push(.Bool(false))
+                }
+            }
+        }
+        table.source = std.text.join(lines, "\n")
+        tables.push(table)
+    }
+    let access: Vec<Predicate> = []
+    for role in 0..roles.len() {
+        if is_unlimited(tables, role) { access.push(.Role(roles[role].name.clone())) }
+    }
+    let separate: Vec<Predicate> = []
+    for left in 0..roles.len() {
+        for right in left + 1..roles.len() {
+            if !cannot_combine(tables, left, right) { continue }
+            separate.push(negate(all_of([.Role(roles[left].name.clone()), .Role(roles[right].name.clone())])))
+            plan.conflicts.push(RolePair { left: roles[left].name.clone(), right: roles[right].name.clone() })
+        }
+    }
+    access.push(all_of(separate))
+    let combined = any_of(access)
+    for table in tables {
+        let granted: Vec<Predicate> = []
+        for role in 0..roles.len() { granted.push(all_of([.Role(roles[role].name.clone()), table.allowed[role].clone()])) }
+        plan.policies.push(Policy {
+            name: "${table.owner} roles",
+            entity: table.owner.clone(),
+            source: table.source.clone(),
+            predicate: .Some(all_of([combined.clone(), any_of(granted)])),
+            refused: "",
+        })
+    }
+    plan
+}

@@ -1,0 +1,98 @@
+namespace dv.openssl
+
+priv const TLS12: i64 = 0x0303
+priv const TLS13: i64 = 0x0304
+priv const MIN_VERSION: i32 = 123
+priv const MAX_VERSION: i32 = 124
+priv const SET_GROUPS: i32 = 92
+priv const SET_SIGNATURES: i32 = 98
+priv const SET_SNI: i32 = 55
+priv const NO_COMPRESSION_OR_RENEGOTIATION: u64 = 0x40020000
+priv const LEGACY_RENEGOTIATION: u64 = 0x40004
+priv const SAN_ONLY_WHOLE_WILDCARDS: u32 = 0x24
+priv const SUITES12: str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305"
+priv const SUITES13: str = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"
+priv const SIGNATURES: str = "ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:ecdsa_secp521r1_sha512:ed25519:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256"
+priv const BYPASS_SIGNATURES: str = "rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:ed25519:ed448"
+
+priv fn cstr(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(text) catch { _ => fail Error {} }
+}
+
+priv fn policy(ctx: u64, verify: bool) needs { Sys } fails { Error } {
+    Sys.security(ctx, 2)
+    if Sys.control(ctx, MIN_VERSION, TLS12, 0) != 1 || Sys.control(ctx, MAX_VERSION, TLS13, 0) != 1 { fail Error {} }
+    if (Sys.clear_options(ctx, LEGACY_RENEGOTIATION) & LEGACY_RENEGOTIATION) != 0 { fail Error {} }
+    if (Sys.set_options(ctx, NO_COMPRESSION_OR_RENEGOTIATION) & NO_COMPRESSION_OR_RENEGOTIATION) != NO_COMPRESSION_OR_RENEGOTIATION { fail Error {} }
+    provide { std.mem.Arena } {
+        if Sys.suites12(ctx, cstr(SUITES12)?) != 1 || Sys.suites13(ctx, cstr(SUITES13)?) != 1 { fail Error {} }
+        if Sys.list(ctx, SET_GROUPS, 0, cstr("X25519:P-256:P-384")?) != 1 { fail Error {} }
+        if Sys.list(ctx, SET_SIGNATURES, 0, cstr(if verify { SIGNATURES } else { BYPASS_SIGNATURES })?) != 1 { fail Error {} }
+    }
+}
+
+priv fn valid_dns(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let width: u64 = 0
+    let numeric = true
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == '.' {
+            if width == 0 || host.byte(i - 1) == '-' { return false }
+            if i + 1 == host.len() { return !numeric }
+            width = 0
+            numeric = true
+            continue
+        }
+        if c == '-' && width == 0 { return false }
+        if c < '0' || c > '9' {
+            if c != '-' && c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') { return false }
+            numeric = false
+        }
+        width += 1
+        if width > 63 { return false }
+    }
+    !numeric && host.byte(host.len() - 1) != '-'
+}
+
+priv fn identify(ssl: u64, host: str, verify: bool) needs { Sys } fails { Error } {
+    let ip = (try std.sys.IpAddr.parse(host)).is_ok()
+    let name = host.clone()
+    if !ip {
+        if !valid_dns(host) {
+            if verify { fail Error {} }
+            name = "placeholder.domain.com"
+        } else if host.ends_with(".") { name = host[..host.len() - 1].clone() }
+    }
+    provide { std.mem.Arena } {
+        let value = cstr(name)?
+        if !ip && Sys.server_name(ssl, SET_SNI, 0, value) != 1 { fail Error {} }
+        if verify {
+            let param = Sys.verify_param(ssl)
+            if param == 0 { fail Error {} }
+            Sys.host_flags(param, SAN_ONLY_WHOLE_WILDCARDS)
+            if ip {
+                if Sys.ip(param, value) != 1 { fail Error {} }
+            } else if Sys.host(param, value, name.len()) != 1 { fail Error {} }
+        }
+    }
+}
+
+pub fn client(host: str, verify: bool) -> Session needs { Sys, std.sys.Env, std.sys.Fs } fails { Error } {
+    Sys.clear()
+    defer Sys.clear()
+    let method = Sys.client_method()
+    if method == 0 { fail Error {} }
+    let ctx = Sys.context(method)
+    if ctx == 0 { fail Error {} }
+    defer Sys.free_context(ctx)
+    policy(ctx, verify)?
+    if verify { native_roots(ctx)? }
+    Sys.verify(ctx, if verify { 1 } else { 0 }, 0)
+    let handle = Sys.create(ctx)
+    if handle == 0 { fail Error {} }
+    errdefer Sys.free(handle)
+    identify(handle, host, verify)?
+    Sys.connect(handle)
+    buffers(handle, verify)?
+}

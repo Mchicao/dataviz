@@ -47,7 +47,7 @@ describe('viewer warm event-to-React-commit CPU budgets (no layout or paint)', (
     expect(container.querySelector('[role="status"]')?.textContent).not.toContain('Datos listos');
     expect(filterP95).toBeLessThan(100);
 
-    const mark = container.querySelector('[aria-label^="Select Category "]')!;
+    const mark = container.querySelector('[aria-label^="Seleccionar Category "]')!;
     expect(mark).toBeTruthy();
     const selectionP95 = measure('viewer-category-acknowledgment', { visuals: 48, categories: 40, request: 'unresolved mock' }, () => fireEvent.click(mark));
     expect(container.querySelector('[role="status"]')?.textContent).toContain('Filtros 2');
@@ -61,7 +61,7 @@ describe('viewer warm event-to-React-commit CPU budgets (no layout or paint)', (
     let page = 0;
     const p95 = measure('viewer-page-switch', { pages: 4, visuals: 48, mountedVisuals: 12 }, () => {
       page = page === 0 ? 1 : 0;
-      fireEvent.click([...container.querySelectorAll('.dv-page-nav button')].find((button) => button.textContent === `Page ${page}`)!);
+      fireEvent.click([...container.querySelectorAll('.dv-page-nav button')].find((button) => button.textContent === `Página ${page}`)!);
     });
     expect(container.querySelector<HTMLElement>('.dv-page')?.dataset.page).toBe(`Page ${page}`);
     expect(container.querySelectorAll('.dv-visual')).toHaveLength(12);

@@ -1,0 +1,82 @@
+namespace dv.ast_render_plan
+
+priv struct DrillPath {
+    datasource: str
+    name: str
+    levels: Vec<str>
+}
+
+priv struct Drill {
+    id: str
+    visual: str
+    levels: Vec<str>
+}
+
+priv fn read_levels(c: Compiler, path: Py, datasource: str) -> Vec<str> fails { Fail } {
+    let .Some(raw) = find(path, "levels") else { return [] }
+    let out: Vec<str> = []
+    for item in iterate(raw)? {
+        let level = text_of(item)?
+        if !level.is_empty() { out.push(lookup_field(c.lookups, .Some(datasource.clone()), level)) }
+    }
+    out
+}
+
+priv fn same_texts(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn has_path(paths: Vec<DrillPath>, wanted: DrillPath) -> bool {
+    for path in paths {
+        if path.datasource == wanted.datasource && path.name == wanted.name && same_texts(path.levels, wanted.levels) { return true }
+    }
+    false
+}
+
+priv fn declared_paths(c: Compiler, mut work: u64) -> Vec<DrillPath> fails { Fail } {
+    let paths: Vec<DrillPath> = []
+    for datasource in c.request.datasources {
+        for raw in items_at(datasource.attrs, "drill_paths") {
+            if !is_map(raw) { continue }
+            let levels = read_levels(c, raw, datasource.name)?
+            if levels.len() < 2 { continue }
+            let path = DrillPath { datasource: datasource.name.clone(), name: text_or(raw, "name")?, levels }
+            spend(mut work, paths.len() + 1)?
+            if !has_path(paths, path) { paths.push(path) }
+        }
+    }
+    paths
+}
+
+priv fn is_declared(declared: Vec<DrillPath>, datasource: str, levels: Vec<str>) -> bool {
+    for path in declared {
+        if path.datasource == datasource && belongs(levels, path.levels) { return true }
+    }
+    false
+}
+
+priv fn page_drills(page: str, visuals: Vec<Visual>, declared: Vec<DrillPath>, mut work: u64) -> Vec<Drill> fails { Fail } {
+    let out: Vec<Drill> = []
+    for visual in visuals {
+        if visual.page != page { continue }
+        spend(mut work, declared.len() + 1)?
+        let .Some(query) = visual.query else { continue }
+        let levels = axis_levels(visual)
+        if !levels.is_empty() && is_declared(declared, query.datasource, levels) {
+            out.push(Drill { id: "$page:source-drill:${visual.name}", visual: visual.name.clone(), levels })
+        }
+    }
+    out
+}
+
+priv fn drill_json(drill: Drill) -> std.json.Value {
+    object_json([("drill_id", text_json(drill.id)), ("target_visual_id", text_json(drill.visual)), ("hierarchy_levels", text_list(drill.levels))])
+}
+
+priv fn path_json(path: DrillPath) -> std.json.Value {
+    object_json([("name", text_json(path.name)), ("levels", text_list(path.levels)), ("datasource", text_json(path.datasource))])
+}

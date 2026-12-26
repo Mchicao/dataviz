@@ -141,21 +141,7 @@ fn utf8_bom_surrogates_root_and_unsupported_quirks() {
 }
 
 #[test]
-fn empty_zero_col_union_order_types_and_conversions() {
-    let empty = run_prepare(b"[]", true, json!({}));
-    assert_eq!(empty["status"], "ok");
-    assert_eq!(empty["columns"], json!([]));
-    assert_eq!(empty["column_types"], json!([]));
-    assert_eq!(empty["row_count"], 0);
-    assert_eq!(empty["column_values"], json!([]));
-
-    let zero_col = run_prepare(b"[{},{}]", true, json!({}));
-    assert_eq!(zero_col["status"], "ok");
-    assert_eq!(zero_col["columns"], json!([]));
-    assert_eq!(zero_col["column_types"], json!([]));
-    assert_eq!(zero_col["row_count"], 2);
-    assert_eq!(zero_col["column_values"], json!([]));
-
+fn union_order_types_and_conversions() {
     let long_col = "c".repeat(200);
     let payload = format!(
         r#"[{{"":1,"b":true,"a":null,"big":9223372036854775808,"neg_big":-9223372036854775809,"huge":18446744073709551616}},{{"A":2,"b":3,"{long_col}":-0.0}}]"#

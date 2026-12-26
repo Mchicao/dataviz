@@ -1,0 +1,135 @@
+namespace dv.service_powerquery
+
+pub enum EmbeddedRefusal {
+    Decode { code: str }
+    Output { code: str }
+}
+
+pub service EmbeddedM {
+    fn respond(expression: str, max_output_bytes: u64) -> Vec<u8> fails { EmbeddedRefusal };
+}
+
+pub struct EmbeddedMDecoder {
+    pub sha256: Option<str>
+    pub max_output_bytes: u64
+    pub max_expression_bytes: u64
+}
+
+pub fn EmbeddedMDecoder.default() -> EmbeddedMDecoder {
+    EmbeddedMDecoder { sha256: .None, max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES, max_expression_bytes: DEFAULT_MAX_EXPRESSION_BYTES }
+}
+
+pub struct Decoded {
+    pub table: DecodedTable
+    pub output_bytes: u64
+}
+
+priv fn refused(reason: str) -> DecodeFailure { .Source { reason: reason.clone() } }
+
+priv fn malformed() -> DecodeFailure { .Decoder { reason: "decoder_malformed_output" } }
+
+priv fn broken_protocol() -> DecodeFailure { .Decoder { reason: "decoder_protocol" } }
+
+pub fn EmbeddedMDecoder.decode(decoder: EmbeddedMDecoder, expression: str, max_output_bytes: u64) -> Decoded needs { EmbeddedM } fails { DecodeFailure } {
+    if expression.len() > decoder.max_expression_bytes { fail refused("m_budget") }
+    let cap = std.num.min<u64>(decoder.max_output_bytes, max_output_bytes)
+    let output = EmbeddedM.respond(expression, cap) catch {
+        EmbeddedRefusal.Decode { code } => fail refused("m_$code"),
+        EmbeddedRefusal.Output { code } => fail refused(if code == "budget" { "decoder_output_limit" } else { "m_invalid" }),
+    }
+    if output.len() > cap { fail refused("decoder_output_limit") }
+    let table = parse_decoder_output(output.view_range(0, output.len()))?
+    Decoded { table, output_bytes: output.len() }
+}
+
+priv fn envelope_integer(text: str) -> Option<i64> {
+    if text == "-0" || text.contains(".") || text.contains("e") || text.contains("E") { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed
+}
+
+priv fn check_envelope(value: std.json.Value) fails { DecodeFailure } {
+    match value {
+        .Number { value: number } => { if envelope_integer(number.text).is_none() { fail malformed() } }
+        .List { items } => { for i in 0..items.len() { check_envelope(items.get(i))? } }
+        .Object { keys, values } => {
+            for i in 0..values.len() {
+                if keys.get(i) == NUMBER_FIELD { fail malformed() }
+                check_envelope(values.get(i))?
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn listed(value: std.json.Value, name: str) -> std.json.Value fails { DecodeFailure } {
+    let .Some(found) = value.get_view(name) else { fail broken_protocol() }
+    if !found.is_array() { fail broken_protocol() }
+    found.to_owned()
+}
+
+priv fn envelope_text(value: std.json.Value) -> str fails { DecodeFailure } {
+    let .Str { value: text } = value else { fail broken_protocol() }
+    text.clone()
+}
+
+priv fn envelope_cell(kind: str, cell: std.json.Value) -> Scalar fails { DecodeFailure } {
+    match cell {
+        .Null => .Null,
+        .Number { value: number } => {
+            let .Some(found) = envelope_integer(number.text) else { fail malformed() }
+            if !is_exact(found) || !(kind is "any" | "int64") { fail broken_protocol() }
+            .Int { value: found }
+        }
+        .Str { value: text } => {
+            if !(kind is "any" | "text") { fail broken_protocol() }
+            text_scalar(text)
+        }
+        .Bool { value: flag } => {
+            if !(kind is "any" | "logical") { fail broken_protocol() }
+            .Bool { value: flag }
+        }
+        _ => fail broken_protocol(),
+    }
+}
+
+priv fn envelope_table(table: std.json.Value) -> DecodedTable fails { DecodeFailure } {
+    if !table.is_object() || table.len() != 3 { fail broken_protocol() }
+    let .List { items: names } = listed(table, "columns")? else { fail broken_protocol() }
+    let .List { items: kinds } = listed(table, "types")? else { fail broken_protocol() }
+    let .List { items: records } = listed(table, "rows")? else { fail broken_protocol() }
+    if names.len() != kinds.len() { fail broken_protocol() }
+    let columns: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..names.len() {
+        let name = envelope_text(names.get(i))?
+        if name.is_empty() || !seen.insert(name.clone()) { fail broken_protocol() }
+        columns.push(name)
+    }
+    let types: Vec<str> = []
+    for i in 0..kinds.len() {
+        let kind = envelope_text(kinds.get(i))?
+        if !(kind is "any" | "int64" | "text" | "logical") { fail broken_protocol() }
+        types.push(kind)
+    }
+    let rows: Vec<Vec<Scalar>> = []
+    for i in 0..records.len() {
+        let .List { items: cells } = records.get(i) else { fail broken_protocol() }
+        if cells.len() != columns.len() { fail broken_protocol() }
+        let row: Vec<Scalar> = []
+        for c in 0..cells.len() { row.push(envelope_cell(types[c], cells.get(c))?) }
+        rows.push(row)
+    }
+    DecodedTable { columns, types, rows }
+}
+
+pub fn parse_decoder_output(output: [u8]) -> DecodedTable fails { DecodeFailure } {
+    let .Some(envelope) = strict_json(output) else { fail malformed() }
+    check_envelope(envelope)?
+    if !envelope.is_object() || !attribute_is(envelope, "protocol", PROTOCOL) { fail broken_protocol() }
+    let .Some(status) = attribute_text(envelope, "status") else { fail broken_protocol() }
+    if status is "unsupported" | "invalid" | "budget" && envelope.len() == 2 { fail refused("m_$status") }
+    if status != "ok" || envelope.len() != 3 { fail broken_protocol() }
+    let .Some(table) = envelope.get_view("table") else { fail broken_protocol() }
+    envelope_table(table)?
+}

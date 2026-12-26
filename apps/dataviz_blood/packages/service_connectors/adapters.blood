@@ -1,0 +1,244 @@
+namespace dv.service_connectors
+
+@derive(Copy, Eq)
+pub enum Adapter {
+    Unimplemented
+    Jira
+    Dynatrace
+    Notion
+    Trello
+    Microsoft365
+    GoogleWorkspace
+    Datadog
+}
+
+pub struct RecordPage {
+    pub records: Vec<std.json.Value>
+    pub cursor: Option<str>
+}
+
+pub struct PageQuery {
+    pub base_url: str
+    pub binding: EnterpriseBinding
+    pub cursor: Option<str>
+    pub size: u64
+    pub headers: std.BTreeMap<str, str>
+    pub now: std.time.Timestamp
+}
+
+pub fn supported_adapter_ids() -> Vec<str> {
+    ["jira", "dynatrace", "notion", "trello", "m365", "gworkspace", "datadog"]
+}
+
+pub fn adapter_for(source_id: str) -> Option<Adapter> {
+    match source_id {
+        "jira" => .Some(Adapter.Jira),
+        "dynatrace" => .Some(Adapter.Dynatrace),
+        "notion" => .Some(Adapter.Notion),
+        "trello" => .Some(Adapter.Trello),
+        "m365" => .Some(Adapter.Microsoft365),
+        "gworkspace" => .Some(Adapter.GoogleWorkspace),
+        "datadog" => .Some(Adapter.Datadog),
+        _ => .None,
+    }
+}
+
+pub fn Adapter.connector_id(adapter: Adapter) -> str {
+    match adapter {
+        .Unimplemented => "enterprise",
+        .Jira => "jira",
+        .Dynatrace => "dynatrace",
+        .Notion => "notion",
+        .Trello => "trello",
+        .Microsoft365 => "m365",
+        .GoogleWorkspace => "gworkspace",
+        .Datadog => "datadog",
+    }
+}
+
+priv fn secret(secrets: std.BTreeMap<str, str>, name: str) -> str fails { ConnectorInputError } {
+    let .Some(value) = secrets.get_cloned(name) else { fail missing_key(name) }
+    value
+}
+
+priv fn breaks_header(value: str) -> bool { value.is_empty() || value.contains("\r") || value.contains("\n") }
+
+priv fn bearer_token(secrets: std.BTreeMap<str, str>) -> str fails { ConnectorInputError } {
+    let token = secret(secrets, "token")?
+    if breaks_header(token) { fail invalid_value("invalid credential") }
+    token
+}
+
+pub fn Adapter.auth_headers(adapter: Adapter, secrets: std.BTreeMap<str, str>) -> std.BTreeMap<str, str> fails { ConnectorInputError } {
+    let out = std.BTreeMap.new<str, str>()
+    match adapter {
+        .Trello => out.insert("Authorization", trello_authorization(secrets)?),
+        .Dynatrace => out.insert("Authorization", "Api-Token ${bearer_token(secrets)?}"),
+        .Datadog => {
+            let api_key = secret(secrets, "api_key")?
+            let app_key = secret(secrets, "app_key")?
+            if breaks_header(api_key) || breaks_header(app_key) { fail invalid_value("invalid Datadog credentials") }
+            out.insert("DD-API-KEY", api_key)
+            out.insert("DD-APPLICATION-KEY", app_key)
+        }
+        .Notion => {
+            out.insert("Authorization", "Bearer ${bearer_token(secrets)?}")
+            out.insert("Notion-Version", "2026-03-11")
+        }
+        _ => out.insert("Authorization", "Bearer ${bearer_token(secrets)?}"),
+    }
+    out
+}
+
+priv fn not_implemented() -> ConnectorInputError {
+    ConnectorInputError.Unsupported { message: "enterprise adapter not implemented" }
+}
+
+pub fn Adapter.page_request(adapter: Adapter, query: PageQuery) -> HttpRequest fails { ConnectorInputError } {
+    match adapter {
+        .Unimplemented => fail not_implemented(),
+        .Jira => jira_request(query)?,
+        .Dynatrace => dynatrace_request(query)?,
+        .Notion => notion_request(query)?,
+        .Trello => trello_request(query)?,
+        .Microsoft365 => m365_request(query)?,
+        .GoogleWorkspace => drive_request(query)?,
+        .Datadog => datadog_request(query)?,
+    }
+}
+
+pub fn Adapter.parse_page(adapter: Adapter, payload: Option<std.json.Value>) -> RecordPage fails { ConnectorInputError } {
+    if adapter == Adapter.Unimplemented { fail not_implemented() }
+    let .Some(data) = payload else { fail invalid_value("source payload must be an object") }
+    match adapter {
+        .Unimplemented => fail not_implemented(),
+        .Jira => jira_page(data)?,
+        .Dynatrace => dynatrace_page(data)?,
+        .Notion => notion_page(data)?,
+        .Trello => trello_page(data)?,
+        .Microsoft365 => m365_page(data)?,
+        .GoogleWorkspace => drive_page(data)?,
+        .Datadog => datadog_page(data)?,
+    }
+}
+
+pub fn Adapter.normalize(
+    adapter: Adapter,
+    base_url: str,
+    binding: EnterpriseBinding,
+    item: std.json.Value,
+    observed: std.time.Timestamp,
+) -> EnterpriseEvidence fails { ConnectorInputError } {
+    let input = match adapter {
+        .Unimplemented => fail not_implemented(),
+        .Jira => jira_evidence(base_url, binding.scope, item)?,
+        .Dynatrace => dynatrace_evidence(base_url, binding.scope, item)?,
+        .Notion => notion_evidence(binding.scope, item)?,
+        .Trello => trello_evidence(binding.scope, item)?,
+        .Microsoft365 => m365_evidence(item)?,
+        .GoogleWorkspace => drive_evidence(binding.scope, item)?,
+        .Datadog => datadog_evidence(base_url, binding.scope, item)?,
+    }
+    build_evidence(adapter.connector_id(), binding, input, observed)?
+}
+
+priv fn require_object(value: std.json.Value) fails { ConnectorInputError } {
+    if !value.is_object() { fail invalid_value("source payload must be an object") }
+}
+
+priv fn required_field(object: std.json.Value, key: str) -> view std.json.Value from object fails { ConnectorInputError } {
+    let .Some(value) = object.get_view(key) else { fail missing_key(key) }
+    value
+}
+
+priv fn required_object(object: std.json.Value, key: str) -> view std.json.Value from object fails { ConnectorInputError } {
+    let value = required_field(object, key)?
+    require_object(value)?
+    value
+}
+
+priv fn object_list(value: std.json.Value) -> Vec<std.json.Value> fails { ConnectorInputError } {
+    let .List { items } = value else { fail invalid_value("source collection must be an array") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        require_object(items.get(i))?
+        out.push(items.get(i).clone())
+    }
+    out
+}
+
+priv fn required_text(object: std.json.Value, key: str) -> str fails { ConnectorInputError } {
+    required_field(object, key)?.as_str() ?? ""
+}
+
+priv fn some_text(object: std.json.Value, key: str) -> Option<str> {
+    let found = member_text(object, key)
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+priv fn is_truthy_member(object: std.json.Value, key: str) -> bool {
+    let .Some(value) = object.get_view(key) else { return false }
+    dv.pycompat.truthy(value)
+}
+
+priv fn object_member(object: std.json.Value, key: str) -> std.json.Value fails { ConnectorInputError } {
+    let .Some(value) = object.get_view(key) else { return std.json.object().finish() }
+    require_object(value)?
+    value.to_owned()
+}
+
+priv fn joined(parts: Vec<str>, separator: str) -> str {
+    std.text.join([part.clone() for part in parts if !part.is_empty()], separator)
+}
+
+priv fn next_page(cursor: Option<str>) -> Option<str> {
+    let .Some(found) = cursor else { return .None }
+    if found.is_empty() { .None } else { .Some(found.clone()) }
+}
+
+priv fn get_request(query: PageQuery, path: str, params: Vec<(str, str)>) -> HttpRequest {
+    HttpRequest {
+        method: "GET",
+        url: "${query.base_url}$path?${form_urlencode(params)}",
+        headers: query.headers.clone(),
+        body: .None,
+    }
+}
+
+priv fn post_request(query: PageQuery, path: str, body: std.json.Value) -> HttpRequest {
+    HttpRequest { method: "POST", url: "${query.base_url}$path", headers: query.headers.clone(), body: .Some(body.clone()) }
+}
+
+pub fn resource_id(value: str) -> str fails { ConnectorInputError } {
+    let problem = "invalid scoped resource identifier"
+    if value.is_empty() || value.len() > 256 || value == "." || value == ".." { fail invalid_value(problem) }
+    for i in 0..value.len() {
+        if !is_word(value.byte(i)) && value.byte(i) != ',' { fail invalid_value(problem) }
+    }
+    percent_encode(value)
+}
+
+pub fn rich_text(value: std.json.Value, depth: u64) -> str {
+    if depth > 12 { return "" }
+    match value {
+        .Str { value: text } => text.clone(),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(rich_text(items.get(i), depth + 1)) }
+            joined(parts, " ")
+        }
+        .Object { .. } => {
+            let names: Vec<str> = ["plain_text", "text", "content", "rich_text"]
+            for name in names {
+                if value.get_view(name) is .Some(child) { return rich_text(child, depth + 1) }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+priv fn member_rich_text(object: std.json.Value, key: str) -> str {
+    let .Some(value) = object.get_view(key) else { return "" }
+    rich_text(value, 0)
+}

@@ -1,0 +1,244 @@
+namespace dv.service_pbix
+
+priv const PAGES: str = "Report/definition/pages/pages.json"
+priv const FIRST_PAGE: str = "Report/definition/pages/p1/page.json"
+priv const FIRST_VISUAL: str = "Report/definition/pages/p1/visuals/v1/visual.json"
+priv const VISUAL_BODY: str = r#"{"name":"v1","position":{"x":1,"y":2},"visual":{"visualType":"card"}}"#
+
+priv fn put_number(mut out: Vec<u8>, value: u64, width: u64) {
+    for i in 0..width { out.push(if i < 8 { ((value >> (i * 8)) & 0xff).to_u8() } else { 0 }) }
+}
+
+priv fn put_entry_fields(mut out: Vec<u8>, name: str, content: [u8]) {
+    put_number(mut out, 20, 2)
+    put_number(mut out, 0, 8)
+    put_number(mut out, std.hash.crc32(content).to_u64(), 4)
+    put_number(mut out, content.len, 4)
+    put_number(mut out, content.len, 4)
+    put_number(mut out, name.len(), 2)
+}
+
+priv fn stored_zip(members: Vec<(str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for (name, text) in members {
+        let content = text_bytes(text)
+        let start = out.len()
+        put_number(mut out, 0x04034b50, 4)
+        put_entry_fields(mut out, name, content.view_of())
+        put_number(mut out, 0, 2)
+        out.push_bytes(name)
+        out.push_bytes(text)
+        put_number(mut directory, 0x02014b50, 4)
+        put_number(mut directory, 20, 2)
+        put_entry_fields(mut directory, name, content.view_of())
+        put_number(mut directory, 0, 12)
+        put_number(mut directory, start, 4)
+        directory.push_bytes(name)
+    }
+    let start = out.len()
+    let size = directory.len()
+    out.append_move(move directory)
+    put_number(mut out, 0x06054b50, 4)
+    put_number(mut out, 0, 4)
+    put_number(mut out, members.len(), 2)
+    put_number(mut out, members.len(), 2)
+    put_number(mut out, size, 4)
+    put_number(mut out, start, 4)
+    put_number(mut out, 0, 2)
+    out
+}
+
+priv fn embedded_members() -> Vec<(str, str)> {
+    [
+        ("Report/definition/report.json", r#"{"themeCollection":{}}"#),
+        (PAGES.clone(), r#"{"pageOrder":["p2","p1"]}"#),
+        (FIRST_PAGE.clone(), r#"{"name":"p1","displayName":"First","width":1280,"height":720}"#),
+        ("Report/definition/pages/p2/page.json", r#"{"name":"p2"}"#),
+        (FIRST_VISUAL.clone(), VISUAL_BODY.clone()),
+    ]
+}
+
+priv fn replaced(name: str, content: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (known, text) in embedded_members() { out.push((known.clone(), if known == name { content.clone() } else { text.clone() })) }
+    out
+}
+
+priv fn layout_import(members: Vec<(str, str)>, allow_pending: bool) -> Result<ImportedReport, PbixModelError> {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work") catch { _ => return .Err(invalid("setup")) }
+        std.sys.Fs.write("/work/sample.pbix", stored_zip(members)) catch { _ => return .Err(invalid("setup")) }
+        try import_pbix_report_layout_sync("/work/sample.pbix", PbixImportOptions { workspace_root: .Some("/work") }, allow_pending)
+    }
+}
+
+priv fn assert_refused(members: Vec<(str, str)>, detail: str) fails { PbixModelError } {
+    let .Err(problem) = layout_import(members, false) else { fail PbixModelError.failed("accepted: $detail") }
+    assert problem == invalid(detail)
+}
+
+priv fn tags(nodes: Vec<dv.service_migration.SourceNode>) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in nodes { out.push("${node.origin_tag}:${node.name}") }
+    out
+}
+
+test "an embedded report becomes ordered pages with their visuals" {
+    let done = layout_import(embedded_members(), false)?
+    let report = done.ast.root.children[0].clone()
+    assert tags(done.ast.root.children) == ["report:sample"]
+    assert tags(report.children) == ["report_config:report.json", "pages_metadata:pages.json", "page:p2", "page:First"]
+    assert tags(report.children[3].children) == ["visual:card"]
+    let expected = r#"{"source_name":"sample","format":"pbix","mode":"layout_only","data_model_member_present":false,"layout":{"encoding":"utf-8","pages":2,"visuals":1}}"#
+    assert done.ast.metadata.encode() == expected
+    assert done.scan.scanned_files == 5 && done.scan.skipped_files == 0
+    let .Some(origin) = done.ast.provenance else { fail PbixModelError.failed("no provenance") }
+    assert origin.artifact_path == "sample.pbix" && origin.origin == "power_bi" && origin.artifact_hash.len() == 64
+}
+
+test "a bookmark navigator carries the bookmarks of its group" {
+    let members = embedded_members()
+    members.push(("Report/definition/bookmarks/bookmarks.json", r#"{"items":[{"name":"g","displayName":"G","children":["a","gone"]},{"name":"b"}]}"#))
+    members.push(("Report/definition/bookmarks/a.bookmark.json", r#"{"name":"a","displayName":"Hide card","options":{"applyOnlyToTargetVisuals":true,"targetVisualNames":["card"]},"explorationState":{"activeSection":"p1","sections":{"p1":{"visualContainers":{"card":{"singleVisual":{"visualType":"card","objects":{},"display":{"mode":"hidden"}}}}}}}}"#))
+    members.push(("Report/definition/pages/p1/visuals/nav/visual.json", r#"{"name":"nav","position":{},"visual":{"visualType":"bookmarkNavigator","objects":{"bookmarks":[{"properties":{"bookmarkGroup":{"expr":{"Literal":{"Value":"'g'"}}}}}]}}}"#))
+    let done = layout_import(members, false)?
+    let page = done.ast.root.children[0].children[3].clone()
+    let .Some(raw) = page.children[0].raw_payload else { fail PbixModelError.failed("no payload") }
+    let expected = parse_json_text(r#"[{"kind":"bookmark","target_page":"p1","fields":[],"reason":null,"visibility":{"shown":[],"hidden":["card"]},"label":"Hide card"},{"kind":"bookmark","target_page":null,"fields":[],"reason":"bookmark state is not supported","label":"gone"}]"#)?
+    assert dv.json.same(field_of(raw, "pbix_navigator"), expected)
+}
+
+test "malformed embedded reports are refused with the Rust diagnostics" {
+    let doubled = embedded_members()
+    doubled.push(("report/DEFINITION/report.json", "{}"))
+    assert_refused(doubled, "Duplicate PBIR report member")?
+    let ambiguous = embedded_members()
+    ambiguous.push(("Report/Layout", "{}"))
+    assert_refused(ambiguous, "Ambiguous PBIX report layouts")?
+    assert_refused(replaced(PAGES, r#"{"pageOrder":["p1"]}"#), "Missing or ambiguous PBIR pages")?
+    assert_refused(replaced(PAGES, r#"{"pageOrder":["p1","p1"]}"#), "Missing or ambiguous PBIR pages")?
+    assert_refused(replaced(PAGES, r#"{"pageOrder":["p1",2]}"#), "Missing or ambiguous PBIR pages")?
+    assert_refused(replaced(FIRST_PAGE, r#"{"name":"other"}"#), "Invalid PBIR report member")?
+    assert_refused(replaced(FIRST_PAGE, r#"{"name":"p1","displayName":7}"#), "Invalid PBIR page title")?
+    assert_refused(replaced(FIRST_VISUAL, r#"{"name":"v1","position":{},"visual":{},"config":1}"#), "Reserved PBIR visual property")?
+    assert_refused(replaced(FIRST_VISUAL, r#"{"name":"v1","visual":{}}"#), "Invalid PBIR visual")?
+    assert_refused(replaced(FIRST_VISUAL, "{"), "ValueError")?
+}
+
+test "a report without visuals needs a pending model" {
+    let members: Vec<(str, str)> = [
+        ("Report/definition/report.json", "{}"), (PAGES.clone(), r#"{"pageOrder":["p1"]}"#), (FIRST_PAGE.clone(), r#"{"name":"p1"}"#),
+    ]
+    assert_refused(members, "Empty PBIX report layout requires a verified embedded model")?
+    members.push(("DataModel", "x"))
+    assert_refused(members, "Empty PBIX report layout requires a verified embedded model")?
+    let done = layout_import(members, true)?
+    assert done.ast.metadata.get_view("data_model_member_present") is .Some(.Bool { value: true })
+    assert done.scan.scanned_files == 3 && done.scan.skipped_files == 1
+}
+
+test "the archive limits of the caller are applied" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/sample.pbix", stored_zip(embedded_members()))?
+        for options in [PbixImportOptions { max_archive_files: 4 }, PbixImportOptions { max_expanded_bytes: 10 }] {
+            assert (try import_pbix_report_layout_sync("/work/sample.pbix", options, false)).is_err()
+        }
+        assert (try import_pbix_report_layout_sync("/work/sample.pbix", PbixImportOptions { max_archive_files: 5 }, false)).is_ok()
+        let .Err(problem) = try import_pbix_report_layout_sync("/work/none.pbix", PbixImportOptions {}, false) else { fail PbixModelError.failed("missing file") }
+        assert problem == invalid("invalid_path")
+    }
+}
+
+test "a corrupt model is refused and still imports partially" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        let data = stored_zip([("DataModel", "synthetic_marker")])
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/synthetic_marker.pbix", data.clone())?
+        let .Err(problem) = try decode_pbix_model(data.view_of(), HydrationLimits {}, .None) else { fail PbixModelError.failed("accepted") }
+        assert problem.code == .Invalid && problem.reason() == "pbix_model_invalid"
+        let ast = import_powerbi_pbix_partial_sync("/work/synthetic_marker.pbix", .Some("/work"))?
+        assert text_field(ast.metadata, "mode") == .Some("partial")
+        let found = false
+        for item in list_field(ast.metadata, "unsupported_elements") ?? [] {
+            if text_field(item, "status") == .Some("unsupported_data_model") { found = true }
+        }
+        assert found
+    }
+}
+
+test "a partial import keeps the encoding of an unreadable layout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.write("/work/broken.pbix", stored_zip([("Report/Layout", "[1]")]))?
+        let broken = import_powerbi_pbix_partial_sync("/work/broken.pbix", .None)?.metadata.encode()
+        assert broken.contains("layout_unreadable: ValueError") && broken.contains(r#""member_present":true"#)
+        assert !broken.contains(r#""encoding":null"#)
+        std.sys.Fs.write("/work/text.pbix", text_bytes("not an archive"))?
+        assert import_powerbi_pbix_partial_sync("/work/text.pbix", .None)?.metadata.encode().contains("bad_zip_file: BadZipFile")
+        assert (try import_powerbi_pbix_partial_sync("/work/broken.zip", .None)).is_err()
+    }
+}
+
+test "artifact paths never leave the workspace" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/in")?
+        std.sys.Fs.write("/work/in/a.pbix", text_bytes("x"))?
+        assert sanitize_path("/work/in/a.pbix", .Some("/work")) == "in/a.pbix"
+        assert sanitize_path("/work/in/../in/a.pbix", .Some("/work")) == "in/a.pbix"
+        assert sanitize_path("/work/in/a.pbix", .None) == "a.pbix"
+        assert sanitize_path("/work/in/a.pbix", .Some("/other")) == "a.pbix"
+        assert sanitize_path("..", .None) == "artifact.pbix"
+        for (path, stem) in [("/x/report.pbix", "report"), ("report.", "report"), (".pbix", ".pbix"), ("a.b.c", "a.b"), ("..", "model")] {
+            assert path_stem(path) == stem
+        }
+    }
+}
+
+test "a model node keeps columns, measures and relationships" {
+    let model = parse_document(r#"{"tables":[{"name":"Sales","columns":[{"name":"Amount","dataType":"double"},{"name":"Region","dataType":"string"}],"measures":[{"name":"Total","expression":"SUM(Sales[Amount])"}],"hierarchies":[{"name":"Geo","levels":[{"name":"Area","column":"Region"}]}]}],"relationships":[{"fromTable":"Sales","fromColumn":"Region","toTable":"Regions","toColumn":"Region"}]}"#)?
+    let node = build_tom_model_node("source", model)?
+    assert tags(node.children) == ["table:Sales", "relationship:Sales_Regions_0"]
+    assert tags(node.children[0].children) == ["column:Amount", "column:Region", "measure:Total", "hierarchy:Geo"]
+    let levels = build_hierarchy_column_map(.Some(node))
+    assert resolved_level(levels, ["Sales", "Geo", "Area"]) == .Some("Region")
+}
+
+priv fn bound_payload(state: str, mut names: Vec<str>) -> std.json.Value fails { PbixModelError } {
+    let model = build_tom_model_node("source", parse_document(r#"{"tables":[{"name":"Sales","columns":[{"name":"Region","dataType":"string"}],"measures":[{"name":"Total","expression":"1"}]}]}"#)?)?
+    let body = r#"{"name":"v1","position":{},"visual":{"visualType":"lineChart","query":{"queryState":STATE,"sortDefinition":{"sort":[{"field":{"NativeVisualCalculation":{"Name":"Average"}}}]}}}}"#
+    let done = layout_import(replaced(FIRST_VISUAL, body.replace("STATE", state)), false)?
+    names = bind_embedded_report(mut done.ast.root, .Some(model))
+    done.ast.root.children[0].children[3].children[0].raw_payload.clone() ?? fail value_error()
+}
+
+test "an unreadable field only affects its visual" {
+    let names: Vec<str> = []
+    let raw = bound_payload(r#"{"Y":{"projections":[{"field":{"Measure":{"Expression":{"SourceRef":{"Entity":"Sales"}},"Property":"Total"}}},{"field":{"NativeVisualCalculation":{"Language":"dax","Expression":"MOVINGAVERAGE([Total], 3)","Name":"Average"}}}]}}"#, mut names)?
+    assert names == ["Average"]
+    assert field_of(field_of(field_of(raw, "config"), "singleVisual"), "projections").encode() == r#"{"Y":[{"queryRef":"'Sales'[Total]"}]}"#
+    assert field_of(field_of(field_of(raw, "visual"), "query"), "sortDefinition").is_null()
+    assert raw.get_view("pbix_bindings").is_none()
+    for state in [
+        r#"{"Y":{"projections":[{"field":{"Column":{"Expression":{"SourceRef":{"Entity":"Time"}},"Property":"Calculation"}}}]}}"#,
+        r#"{"Y":{"projections":[{"field":{"Unknown":{}}}]}}"#, r#"{"Y":{}}"#,
+    ] {
+        let blocked = bound_payload(state, mut names)?
+        assert names.is_empty()
+        assert field_of(blocked, "pbix_bindings").encode() == "[]"
+        assert field_of(field_of(blocked, "visual"), "query").is_null()
+        assert field_of(field_of(blocked, "original_query"), "queryState").encode() == state
+        assert blocked.get_view("config").is_none()
+    }
+}
+
+test "a sanitized layout keeps the Python number and text forms" {
+    let config = r#"{"title": "Año — café", "password": "synthetic_marker_secret", "count": 42, "unit": 1.0, "big": 100000.0, "tiny": 1e-05, "huge": 1e+20, "neg_zero": -0.0, "items": [true, false, null, "a\nb\t\"c\\d"]}"#
+    let visuals: Vec<std.json.Value> = [single_member("config", .Str { value: config.clone() })]
+    let sections: Vec<std.json.Value> = [single_member("visualContainers", json_list(visuals, |item| item.clone()))]
+    let safe = sanitize_layout(single_member("sections", json_list(sections, |item| item.clone())))?
+    let section = (list_field(safe, "sections") ?? [])[0].clone()
+    let visual = (list_field(section, "visualContainers") ?? [])[0].clone()
+    assert text_field(visual, "config") == .Some(config.replace("synthetic_marker_secret", "[REDACTED]"))
+}

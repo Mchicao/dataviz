@@ -1,0 +1,118 @@
+namespace dv.data_prep
+
+priv fn code_of(request: str) -> str {
+    let content = answer(request)
+    for code in ["invalid_json", "invalid_request", "step_limit_exceeded", "source_too_large", "request_too_large"] {
+        if content.starts_with("{\"error\":\"$code\"") { return code.clone() }
+    }
+    if content.starts_with("{\"schema\"") { "ok" } else { content }
+}
+
+priv fn code_for(rest: str) -> str { code_of("{\"csv_text\":\"a\\n1\\n\",$rest}") }
+
+test "schemas keep strings and suggest types" {
+    let csv = "id,zip,amount,flag,day,note\\n1,00123,10.50,true,2024-01-02,alpha\\n2,04000,3,FALSE,2024-02-29,\\n"
+    let content = answer("{\"csv_text\":\"$csv\",\"steps\":[],\"limit\":1,\"include_csv\":true}")
+    let head = "{\"schema\":[{\"name\":\"id\",\"physical_type\":\"string\",\"nullable\":true,\"suggested_type\":{\"physical_type\":\"int64\"}},"
+    assert content.starts_with(head)
+    assert content.contains("\"name\":\"zip\",\"physical_type\":\"string\",\"nullable\":true,\"suggested_type\":{\"physical_type\":\"string\"}")
+    assert content.contains("\"suggested_type\":{\"physical_type\":\"decimal\",\"precision\":4,\"scale\":2}")
+    assert content.contains("\"suggested_type\":{\"physical_type\":\"boolean\"}")
+    assert content.contains("\"suggested_type\":{\"physical_type\":\"date\"}")
+    assert content.contains("\"row_count\":2,\"rows\":[{\"id\":\"1\",\"zip\":\"00123\",")
+    assert content.ends_with("\"next_offset\":1,\"csv_text\":\"$csv\"}")
+}
+
+test "samples are paginated" {
+    let csv = "n\\n${std.text.join(["$i" for i in 0..25u64], "\\n")}"
+    let first = answer("{\"csv_text\":\"$csv\",\"steps\":[]}")
+    assert first.contains("{\"n\":\"9\"}],\"next_offset\":10}")
+    let last = answer("{\"csv_text\":\"$csv\",\"steps\":[],\"offset\":20}")
+    assert last.contains("\"rows\":[{\"n\":\"20\"}") && last.ends_with("{\"n\":\"24\"}],\"next_offset\":null}")
+    assert answer("{\"csv_text\":\"$csv\",\"steps\":[],\"offset\":18446744073709551615}").contains("\"row_count\":25,\"rows\":[],\"next_offset\":null")
+    assert code_for("\"steps\":[],\"limit\":0") == "invalid_request"
+    assert code_for("\"steps\":[],\"limit\":101") == "invalid_request"
+}
+
+test "the contract is strict" {
+    assert code_for("\"steps\":[]") == "ok"
+    assert code_for("\"steps\":[],\"extra\":1") == "invalid_request"
+    assert code_for("\"steps\":[],\"steps\":[]") == "invalid_request"
+    assert code_for("\"limit\":1") == "invalid_request"
+    assert code_for("\"steps\":null") == "invalid_request"
+    assert code_for("\"steps\":[],\"tables\":null,\"limit\":null,\"offset\":null,\"include_csv\":null") == "ok"
+    assert code_for("\"steps\":[],\"limit\":1.0") == "invalid_request"
+    assert code_for("\"steps\":[],\"limit\":-1") == "invalid_request"
+    assert code_for("\"steps\":[],\"include_csv\":1") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":\"a\"}]") == "ok"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":\"a\",\"x\":1}]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":\"a\",\"column\":\"a\"}]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"eval\"}]") == "invalid_request"
+    assert code_for("\"steps\":[{\"column\":\"a\"}]") == "invalid_request"
+    assert code_for("\"steps\":[7]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"skip\",\"count\":-1}]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"change_type\",\"column\":\"a\",\"physical_type\":\"decimal\",\"precision\":256,\"scale\":0}]") == "invalid_request"
+    assert code_for("\"steps\":[],\"tables\":{\"t\":\"a\\n\",\"t\":\"b\\n\"}") == "invalid_request"
+    assert code_for("\"steps\":[],\"tables\":{\" \":\"a\\n\"}") == "invalid_request"
+    let tables = std.text.join(["\"t$i\":\"a\\n1\\n\"" for i in 0..17u64], ",")
+    assert code_for("\"steps\":[],\"tables\":{$tables}") == "invalid_request"
+    let steps = std.text.join(["{\"op\":\"skip\",\"count\":0}" for _ in 0..65u64], ",")
+    assert code_for("\"steps\":[$steps]") == "step_limit_exceeded"
+}
+
+test "positional forms are accepted like serde" {
+    assert code_of("[\"a\\n1\\n\",null,[[\"trim\",\"a\"]],null,null,null]") == "ok"
+    assert code_of("[\"a\\n1\\n\",null,[]]") == "invalid_request"
+    assert code_of("[\"a\\n1\\n\",null,[],null,null,null,1]") == "invalid_json"
+    assert code_for("\"steps\":[[\"trim\"]]") == "invalid_request"
+    assert code_for("\"steps\":[[\"trim\",\"a\",\"b\"]]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"filter\",\"column\":\"a\",\"operator\":{\"is_null\":null}}]") == "ok"
+}
+
+test "the first problem in the text decides the error" {
+    assert code_of("{not json") == "invalid_json"
+    assert code_of("") == "invalid_json"
+    assert code_of("7") == "invalid_request"
+    assert code_of("{\"extra\"") == "invalid_request"
+    assert code_of("{\"csv_text\":[") == "invalid_request"
+    assert code_of("{\"csv_text\":nul") == "invalid_json"
+    assert code_of("{\"csv_text\":\"a\"} x") == "invalid_request"
+    assert code_of("{\"csv_text\":\"a\",\"steps\":[]} x") == "invalid_json"
+    assert code_for("\"steps\":[],") == "invalid_json"
+    assert code_for("\"steps\":[1e999]") == "invalid_json"
+    assert code_for("\"steps\":[{\"op\":\"skip\",\"count\":01}]") == "invalid_json"
+    assert code_of("{\"csv_text\":\"\\ud800\",\"steps\":[]}") == "invalid_json"
+    let deep = "[".repeat(126)
+    assert code_for("\"steps\":[$deep") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":$deep") == "invalid_json"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":${"[".repeat(124)}${"]".repeat(124)}}]") == "invalid_request"
+    assert code_for("\"steps\":[{\"op\":\"trim\",\"column\":${"[".repeat(125)}${"]".repeat(125)}}]") == "invalid_json"
+}
+
+test "sources, rows and memory are bounded" {
+    assert failure("n\n${"1\n".repeat(100001)}", "[]", "{}") == "row_limit_exceeded"
+    assert failure("a\n${"x".repeat(8388608)}", "[]", "{}") == "source_too_large"
+    let half = "x".repeat(4194305)
+    assert failure("a\n1\n", "[]", "{\"one\":\"$half\",\"two\":\"$half\"}") == "source_too_large"
+    let wide = "v\n${"x".repeat(1048576)}\n"
+    assert failure(wide, "[{\"op\":\"replace\",\"column\":\"v\",\"from\":\"x\",\"to\":\"${"y".repeat(98)}\"}]", "{}") == "memory_limit_exceeded 0"
+    let same = "same\n".repeat(400)
+    let join = "[{\"op\":\"join\",\"table\":\"r\",\"left_on\":\"k\",\"right_on\":\"k\",\"how\":\"inner\"}]"
+    assert failure("k\n$same", join, "{\"r\":${quoted("k,v\n${"same,1\n".repeat(400)}")}}") == "row_limit_exceeded 0"
+}
+
+test "sparse tables count cell overhead" {
+    let header = std.text.join(["c$i" for i in 0..128u64], ",")
+    assert failure("$header\n${"${",".repeat(127)}\n".repeat(40000)}", "[]", "{}") == "memory_limit_exceeded"
+}
+
+test "the written text is bounded" {
+    let rows_text = "v\n${"${"x".repeat(1000)}\n".repeat(5000)}"
+    let steps = "[{\"op\":\"split\",\"column\":\"v\",\"delimiter\":\"x\",\"into\":[\"a\",\"b\"]},{\"op\":\"combine\",\"columns\":[\"a\",\"b\"],\"delimiter\":\"\",\"to\":\"c\"},{\"op\":\"replace\",\"column\":\"c\",\"from\":\"x\",\"to\":\"xx\"}]"
+    assert failure(rows_text, steps, "{}") == "output_too_large"
+}
+
+test "written fields are quoted when needed" {
+    let content = answer("{\"csv_text\":\"a\\n\\\"x,y\\\"\\n\\\"q\\\"\\\"\\\"\\n\\\"\\\"\\n\",\"steps\":[],\"include_csv\":true}")
+    assert content.ends_with("\"csv_text\":\"a\\n\\\"x,y\\\"\\n\\\"q\\\"\\\"\\\"\\n\\\"\\\"\\n\"}")
+}

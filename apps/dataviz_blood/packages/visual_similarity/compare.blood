@@ -1,0 +1,90 @@
+namespace dv.visual_similarity
+
+@derive(Copy, Eq)
+priv enum Status {
+    Passed
+    Warning
+    Failed
+}
+
+@derive(Copy)
+priv struct Measured {
+    status: Status
+    mean_difference: f64
+    changed_ratio: f64
+    ink_loss: f64
+}
+
+priv fn status_text(status: Status) -> str {
+    match status {
+        .Passed => "passed",
+        .Warning => "warning",
+        .Failed => "failed",
+    }
+}
+
+priv fn abs_diff(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+priv fn channel_sum(pixels: [u8], at: u64) -> f64 {
+    (pixels[at].to_u32() + pixels[at + 1].to_u32() + pixels[at + 2].to_u32()).to_f64()
+}
+
+priv fn measure(request: Request, area: Region) -> Measured {
+    let difference: u64 = 0
+    let changed: u64 = 0
+    let reference_ink: u64 = 0
+    let actual_ink: u64 = 0
+    let left = request.reference.view_of()
+    let right = request.actual.view_of()
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            let offset = (y * request.width + x) * request.channels
+            let largest: u8 = 0
+            for channel in 0..3u64 {
+                let delta = abs_diff(left[offset + channel], right[offset + channel])
+                difference += delta.to_u64()
+                if delta > largest { largest = delta }
+            }
+            if largest > request.changed_channel_delta { changed += 1 }
+            if channel_sum(left, offset) / 3.0 < request.background_floor { reference_ink += 1 }
+            if channel_sum(right, offset) / 3.0 < request.background_floor { actual_ink += 1 }
+        }
+    }
+    let pixels = area.width * area.height
+    let mean_difference = difference.to_f64() / (pixels * 3 * 255).to_f64()
+    let changed_ratio = changed.to_f64() / pixels.to_f64()
+    let ink_loss = if reference_ink > actual_ink {
+        (reference_ink - actual_ink).to_f64() / reference_ink.to_f64()
+    } else {
+        0.0
+    }
+    let failed = mean_difference > area.max_mean_difference
+        || changed_ratio > area.max_changed_ratio
+        || ink_loss > area.max_ink_loss
+    let warning = mean_difference > area.max_mean_difference / 2.0
+        || changed_ratio > area.max_changed_ratio / 2.0
+        || ink_loss > area.max_ink_loss / 2.0
+    let status = if failed { Status.Failed } else if warning { Status.Warning } else { Status.Passed }
+    Measured { status, mean_difference, changed_ratio, ink_loss }
+}
+
+priv fn compare(request: Request) -> std.json.Value {
+    let page = Status.Passed
+    let regions = std.buf.new<std.json.Value>()
+    for area in request.regions {
+        let item = measure(request, area)
+        if item.status == Status.Failed || page == Status.Passed { page = item.status }
+        let entry = std.json.object()
+        entry.push("name", .Str { value: area.name.clone() })
+        entry.push("status", .Str { value: status_text(item.status) })
+        entry.push("mean_difference", std.json.Value.from_f64(item.mean_difference))
+        entry.push("changed_ratio", std.json.Value.from_f64(item.changed_ratio))
+        entry.push("ink_loss", std.json.Value.from_f64(item.ink_loss))
+        regions.push(entry.finish())
+    }
+    let out = std.json.object()
+    out.push("page_id", .Str { value: request.page_id.clone() })
+    out.push("status", .Str { value: status_text(page) })
+    out.push("regions", .List { items: regions })
+    out.finish()
+}

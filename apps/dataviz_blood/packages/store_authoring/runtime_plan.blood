@@ -1,0 +1,93 @@
+namespace dv.store_authoring
+
+priv fn slicer_names(presentation: std.json.Value) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for page in dv.semantic_authoring.entries(presentation, "pages", []) {
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) {
+            if dv.semantic_authoring.text(visual, "intent") != "slicer_filter" { continue }
+            let native = dv.semantic_authoring.text(dv.semantic_authoring.member(visual, "properties"), "pbir_visual_type").to_owned()
+            if native == "slicer" || native == "advancedSlicerVisual" {
+                out.insert(dv.semantic_authoring.text(visual, "visual_id").to_owned(), ())
+            }
+        }
+    }
+    out
+}
+
+priv fn drop_unrelated_slicer_filters(body: std.json.Value, ir: CanonicalIr) -> std.json.Value {
+    let slicers = slicer_names(ir.presentation)
+    if slicers.is_empty() || !dv.semantic_authoring.member(body, "interactions").is_array() { return body.clone() }
+    let sources = std.BTreeMap.new<str, Vec<str>>()
+    for visual in dv.semantic_authoring.entries(body, "visuals", []) {
+        let query = dv.semantic_authoring.member(visual, "query")
+        if query.is_object() {
+            sources.insert(
+                dv.semantic_authoring.text(visual, "name").to_owned(),
+                dv.render_plan.query_sources(query),
+            )
+        }
+    }
+    let reach = model_reach(ir.semantic)
+    let kept: Vec<std.json.Value> = []
+    for rule in dv.semantic_authoring.entries(body, "interactions", []) {
+        if !is_unrelated(rule, slicers, sources, reach) { kept.push(rule.clone()) }
+    }
+    dv.semantic_authoring.with_member(body, "interactions", dv.semantic_authoring.list_value(kept))
+}
+
+priv fn is_unrelated(
+    rule: std.json.Value,
+    slicers: std.BTreeMap<str, ()>,
+    sources: std.BTreeMap<str, Vec<str>>,
+    reach: std.BTreeMap<str, std.BTreeMap<str, ()>>,
+) -> bool {
+    let source = dv.semantic_authoring.text(rule, "source")
+    let .Some(origin) = sources.get_cloned(source) else { return false }
+    let .Some(destination) = sources.get_cloned(dv.semantic_authoring.text(rule, "target")) else { return false }
+    if dv.semantic_authoring.text(rule, "kind") != "filter" || !slicers.contains(source) { return false }
+    !dv.render_plan.filters_sources(reach, origin, destination)
+}
+
+pub fn compile_render_plan(ir: CanonicalIr) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let body = dv.render_plan.compile(render_plan_request(ir)) catch {
+        dv.render_plan.Failure { message } => fail dv.service_core.ServiceError.bad_request(message),
+    }
+    let metrics: Vec<std.json.Value> = []
+    for metric in ir.semantic.section(.Metric) { metrics.push(metric.clone()) }
+    let model = dv.semantic_authoring.Record.new()
+    model.put("metrics", dv.semantic_authoring.list_value(metrics))
+    dv.render_plan.with_role_aggregations(drop_unrelated_slicer_filters(body, ir), model.finish())
+}
+
+priv struct QueryFailure {
+    name: str
+    reason: str
+}
+
+priv fn query_failures(ir: CanonicalIr) -> Vec<QueryFailure> fails { dv.service_core.ServiceError } {
+    let plan = compile_render_plan(ir)?
+    let bound = std.BTreeMap.new<str, ()>()
+    for visual in dv.semantic_authoring.entries(plan, "visuals", []) {
+        let roles = dv.semantic_authoring.member(visual, "data_roles")
+        if roles.is_object() && roles.len() > 0 { bound.insert(dv.semantic_authoring.text(visual, "name").to_owned(), ()) }
+    }
+    let out: Vec<QueryFailure> = []
+    let metadata = dv.semantic_authoring.member(plan, "metadata")
+    for item in dv.semantic_authoring.entries(metadata, "diagnostics", []) {
+        let name = dv.semantic_authoring.text(item, "name").to_owned()
+        if dv.semantic_authoring.text(item, "kind") == "query" && bound.contains(name) {
+            out.push(QueryFailure { name, reason: dv.semantic_authoring.text(item, "reason").to_owned() })
+        }
+    }
+    out
+}
+
+pub fn broken_visuals(base: CanonicalIr, candidate: CanonicalIr) -> Vec<str> fails { dv.service_core.ServiceError } {
+    let known = std.BTreeMap.new<str, ()>()
+    for failure in query_failures(base)? { known.insert(failure.name.clone(), ()) }
+    let out: Vec<str> = []
+    for failure in query_failures(candidate)? {
+        if !known.contains(failure.name) { out.push("visual ${failure.name}: ${failure.reason}") }
+    }
+    out
+}

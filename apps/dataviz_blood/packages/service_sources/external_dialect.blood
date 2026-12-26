@@ -1,0 +1,210 @@
+namespace dv.service_sources
+
+priv const NUMBER_MARKS: str = "0123456789.-+eE"
+
+@derive(Eq)
+pub enum NativeType {
+    Text
+    Named
+    Integer
+    Numeric { scale: Option<u16> }
+    Float
+    Boolean
+    Date
+    Timestamp
+    ZonedTimestamp
+    Unsupported
+}
+
+@derive(Copy, Eq)
+priv enum Cast {
+    Text
+    Integer
+    Float
+    Boolean
+    Date
+    Timestamp
+}
+
+priv fn invalid_source(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, 422, "EXTERNAL_SOURCE_INVALID") }
+
+priv fn wrong_value() -> dv.service_core.ServiceError { invalid_source("The data source filter has an invalid value.") }
+
+priv fn identifier_sql(dialect: Dialect, name: str) -> str fails { dv.service_core.ServiceError } {
+    if name.is_empty() || name.contains("\0") { fail invalid_source("The data source has an invalid name.") }
+    if dialect == .Postgres { "\"${name.replace("\"", "\"\"")}\"" } else { "[${name.replace("]", "]]")}]" }
+}
+
+priv fn quoted_text_sql(dialect: Dialect, value: str) -> str fails { dv.service_core.ServiceError } {
+    let folded = dialect == .SqlServer && (value.contains("\r") || value.contains("\n"))
+    if folded || value.contains("\0") { fail wrong_value() }
+    let quoted = value.replace("'", "''")
+    if dialect == .SqlServer { return "N'$quoted'" }
+    if quoted.contains("\\") { "E'${quoted.replace("\\", "\\\\")}'" } else { "'$quoted'" }
+}
+
+priv fn signed_day_text(day: i64) -> str {
+    let parts = dv.dax_parser.dates.parts(day)
+    if parts.year >= 0 { return dv.dax_parser.dates.day_text(day) }
+    "-${padded((-parts.year).to_u64(), 4)}-${padded(parts.month.to_u64(), 2)}-${padded(parts.day.to_u64(), 2)}"
+}
+
+priv fn fraction_text(nanos: u64) -> str {
+    if nanos == 0 { return "" }
+    if nanos % 1000000 == 0 { return ".${padded(nanos / 1000000, 3)}" }
+    if nanos % 1000 == 0 { ".${padded(nanos / 1000, 6)}" } else { ".${padded(nanos, 9)}" }
+}
+
+priv fn moment_text(value: str, between: str) -> str fails { dv.service_core.ServiceError } {
+    let .Some(found) = dv.dax_parser.timestamps.parse_naive(value.replace("T", " ")) else { fail wrong_value() }
+    let leap = found.nanos >= dv.dax_parser.dates.SECOND
+    let nanos = if leap { found.nanos - dv.dax_parser.dates.SECOND } else { found.nanos }
+    let clock = found.second.to_u64()
+    let second = clock % 60 + if leap { 1 } else { 0 }
+    "${signed_day_text(found.day)}$between${padded(clock / 3600, 2)}:${padded(clock / 60 % 60, 2)}:${padded(second, 2)}${fraction_text(nanos)}"
+}
+
+priv fn date_text(value: str) -> str fails { dv.service_core.ServiceError } {
+    let .Some(day) = dv.dax_parser.timestamps.parse_date(value) else { fail wrong_value() }
+    signed_day_text(day)
+}
+
+priv fn number_text(value: str) -> str fails { dv.service_core.ServiceError } {
+    for i in 0..value.len() { if !dv.dax_parser.tokens.is_symbol(value.byte(i), NUMBER_MARKS) { fail wrong_value() } }
+    let parsed: Option<f64> = try std.num.parse_f64(value)
+    if parsed is .Some(number) && std.f64.is_finite(number) { "($value)" } else { fail wrong_value() }
+}
+
+priv fn literal_sql(dialect: Dialect, value: dv.store_platform.SourceLiteral) -> str fails { dv.service_core.ServiceError } {
+    let postgres = dialect == .Postgres
+    match value {
+        .Null => fail wrong_value(),
+        .Text(text) => quoted_text_sql(dialect, text)?,
+        .Number(text) => number_text(text)?,
+        .Boolean(flag) => if postgres { if flag { "TRUE" } else { "FALSE" } } else { "CAST(${if flag { "1" } else { "0" }} AS bit)" },
+        .Date(text) => if postgres { "DATE '${date_text(text)?}'" } else { "CAST('${date_text(text)?}' AS date)" },
+        .DateTime(text) => if postgres { "TIMESTAMP '${moment_text(text, " ")?}'" } else { "CAST('${moment_text(text, "T")?}' AS datetime2)" },
+    }
+}
+
+priv fn always_sql(dialect: Dialect, value: bool) -> str {
+    if dialect == .Postgres { if value { "TRUE" } else { "FALSE" } } else { if value { "(1 = 1)" } else { "(1 = 0)" } }
+}
+
+priv fn cast_sql(dialect: Dialect, column: str, cast: Cast) -> str {
+    let names: (str, str) = match cast {
+        .Text => ("text", "nvarchar(max)"),
+        .Integer => ("bigint", "bigint"),
+        .Float => ("float8", "float(53)"),
+        .Boolean => ("boolean", "bit"),
+        .Date => ("date", "date"),
+        .Timestamp => ("timestamp", "datetime2(6)"),
+    }
+    if dialect == .Postgres { "$column::${names.0}" } else { "CAST($column AS ${names.1})" }
+}
+
+priv fn in_utc_sql(dialect: Dialect, column: str) -> str {
+    if dialect == .Postgres { "($column AT TIME ZONE 'UTC')" } else { "SWITCHOFFSET($column, 0)" }
+}
+
+@derive(Eq)
+pub struct Converted {
+    pub sql: str
+    pub physical: PhysicalType
+}
+
+pub struct Incompatible {
+    pub reason: str
+}
+
+priv fn expectation(wanted: dv.store_platform.ColumnType) -> str {
+    match wanted {
+        .Text => "text",
+        .Integer => "whole numbers",
+        .Decimal => "numbers",
+        .Currency => "numbers with up to 4 decimals",
+        .Boolean => "true or false",
+        .Date => "dates",
+        .DateTime => "dates with time",
+    }
+}
+
+priv struct Step {
+    native: NativeType
+    cast: Option<Cast>
+}
+
+priv fn same(native: NativeType) -> Option<Step> { .Some(Step { native: native.clone(), cast: .None }) }
+
+priv fn step_to(native: NativeType, wanted: dv.store_platform.ColumnType) -> Option<Step> {
+    match native {
+        .Text => if wanted == .Text { same(native) } else { .None },
+        .Integer => match wanted {
+            .Integer | .Currency => same(native),
+            .Text => .Some(Step { native: .Text, cast: .Some(.Text) }),
+            .Decimal => .Some(Step { native: .Float, cast: .Some(.Float) }),
+            _ => .None,
+        },
+        .Numeric { scale } => match wanted {
+            .Currency => if scale is .Some(places) && places <= 4 { same(native) } else { .None },
+            .Integer => if scale == .Some(0) { .Some(Step { native: .Integer, cast: .Some(.Integer) }) } else { .None },
+            .Decimal => .Some(Step { native: .Float, cast: .Some(.Float) }),
+            _ => .None,
+        },
+        .Float => if wanted == .Decimal { .Some(Step { native: .Float, cast: .Some(.Float) }) } else { .None },
+        .Boolean => if wanted == .Boolean { same(native) } else { .None },
+        .Date => match wanted {
+            .Date => same(native),
+            .DateTime => .Some(Step { native: .Timestamp, cast: .Some(.Timestamp) }),
+            _ => .None,
+        },
+        .Timestamp => match wanted {
+            .DateTime => same(native),
+            .Date => .Some(Step { native: .Date, cast: .Some(.Date) }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn final_cast(native: NativeType) -> Option<(Cast, PhysicalType)> {
+    match native {
+        .Text => .Some((.Text, .String)),
+        .Integer => .Some((.Integer, .Int64)),
+        .Numeric { .. } => .Some((.Float, .Float64)),
+        .Float => .Some((.Float, .Float64)),
+        .Boolean => .Some((.Boolean, .Boolean)),
+        .Date => .Some((.Date, .Date)),
+        .Timestamp => .Some((.Timestamp, .Timestamp)),
+        _ => .None,
+    }
+}
+
+pub fn convert(dialect: Dialect, column: str, native: NativeType, types: Vec<dv.store_platform.ColumnType>) -> Converted fails { Incompatible } {
+    let out = column.clone()
+    let last: Option<Cast> = .None
+    let current = native.clone()
+    if native == .Unsupported { fail Incompatible { reason: "its type is not supported" } }
+    if native == .Named {
+        last = .Some(.Text)
+        out = cast_sql(dialect, column, .Text)
+        current = .Text
+    }
+    if native == .ZonedTimestamp {
+        out = in_utc_sql(dialect, column)
+        current = .Timestamp
+    }
+    for wanted in types {
+        let .Some(step) = step_to(current, wanted) else {
+            fail Incompatible { reason: "the report expects ${expectation(wanted)}, but the database stores something else" }
+        }
+        if step.cast is .Some(cast) && last != .Some(cast) {
+            out = cast_sql(dialect, out, cast)
+            last = .Some(cast)
+        }
+        current = step.native.clone()
+    }
+    let .Some(found) = final_cast(current) else { fail Incompatible { reason: "its type is not supported" } }
+    if last != .Some(found.0) { out = cast_sql(dialect, out, found.0) }
+    Converted { sql: out, physical: found.1 }
+}

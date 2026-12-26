@@ -57,6 +57,11 @@ async function history() {
 }
 
 describe('bounded remote authoring history', () => {
+it.each([502, 503])('reports HTTP %s for a non-JSON history error', async (status) => {
+  const client = new RemoteHistory(async () => new Response('<html>Unavailable</html>', { status }), 'project', () => true);
+  await expect(client.bootstrap()).rejects.toThrow(`HTTP ${status}`);
+});
+
 it('waits for a verified project, retries a failed read and reuses the loaded head for editing', async () => {
   const api = service();
   api.fail('v1000');
@@ -69,7 +74,7 @@ it('waits for a verified project, retries a failed read and reuses the loaded he
   await ready();
   expect(authoringCalls(api)).toHaveLength(4);
   fireEvent.click(screen.getByRole('button', { name: 'KPI' }));
-  await screen.findByText(/Head v1001/);
+  await screen.findByText(/Versión de trabajo v1001/);
   const posts = authoringCalls(api).filter(({ init }) => init?.method === 'POST');
   expect(posts).toHaveLength(1);
   expect(JSON.parse(String(posts[0].init?.body))).toMatchObject({ base_checksum: checksum, base_version: 1000 });
@@ -81,7 +86,7 @@ it('bootstraps 1000 revisions with one metadata page and only the exact head; pu
   await ready();
   expect(authoringCalls(api).map(({ url }) => url.pathname + url.search)).toEqual(['/api/projects/project/authoring/versions?limit=50', '/api/projects/project/authoring/versions/v1000']);
   await waitFor(() => expect(runtimeReads(api)).toEqual(['/api/versions/v1000/runtime']));
-  expect(screen.getByText(/Head v1000/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1000/)).toBeTruthy();
   await history();
   expect(screen.getByText('50 versiones cargadas')).toBeTruthy();
   expect(screen.queryByText(/0 visuales · 0 métricas/)).toBeNull();
@@ -115,7 +120,7 @@ it.each(['v999', 'versions'])('keeps the working head on failed %s reads and sup
   api.fail(failed);
   fireEvent.click(screen.getByRole('button', { name: failed === 'versions' ? 'Cargar más versiones' : 'Ver versión 999' }));
   await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('AUTHORING_VERSION_INVALID'));
-  expect(screen.getByText(/Head v1000/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1000/)).toBeTruthy();
   expect(api.calls.some(({ init }) => init?.method === 'POST')).toBe(false);
   api.fail('');
   fireEvent.click(screen.getByRole('button', { name: 'Reintentar historial' }));
@@ -132,13 +137,13 @@ it('loads a historical canonical preview lazily and restores against the exact c
   await waitFor(() => expect(screen.getByText('Vista previa de v999')).toBeTruthy());
   expect(authoringCalls(api).at(-1)?.url.pathname).toBe('/api/projects/project/authoring/versions/v999');
   await waitFor(() => expect(runtimeReads(api)).toContain('/api/versions/v999/runtime'));
-  expect(screen.getByText(/Head v1000/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1000/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Restaurar versión 999' }));
   await ready();
   const posts = api.calls.filter(({ init }) => init?.method === 'POST');
   expect(posts).toHaveLength(1);
   expect(JSON.parse(String(posts[0].init?.body))).toEqual({ base_checksum: checksum, base_version: 1000, message: 'Restaurar v999', target_version: 999 });
-  expect(screen.getByText(/Head v1001/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1001/)).toBeTruthy();
 });
 
 it('never edits the current head from an empty historical canvas', async () => {
@@ -168,7 +173,7 @@ it('uses only GET recovery after a successful POST with an unreadable body', asy
   expect(screen.queryByRole('button', { name: 'Reintentar sincronización' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Recargar desde el servicio' }));
   await ready();
-  expect(screen.getByText(/Head v1001/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1001/)).toBeTruthy();
   expect(api.calls.filter(({ init }) => init?.method === 'POST')).toHaveLength(1);
 });
 
@@ -248,7 +253,7 @@ it.each(['missing', 'semantic', 'presentation', 'interaction', 'checksum', 'iden
   await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
   expect(screen.queryByRole('button', { name: 'Restaurar versión 999' })).toBeNull();
   expect(screen.queryByText('Vista previa de v999')).toBeNull();
-  expect(screen.getByText(/Head v1000/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1000/)).toBeTruthy();
   api.intercept(undefined);
   fireEvent.click(screen.getByRole('button', { name: 'Reintentar historial' }));
   await waitFor(() => expect(screen.getByText('Vista previa de v999')).toBeTruthy());
@@ -289,7 +294,7 @@ it('refreshes to a fresh anchor and ignores an older continuation still in fligh
   fireEvent.click(screen.getByRole('button', { name: 'Actualizar historial' }));
   await ready();
   await act(async () => { release(response({ error: 'OLD_ANCHOR' }, 409)); });
-  expect(screen.getByText(/Head v1001/)).toBeTruthy();
+  expect(screen.getByText(/Versión de trabajo v1001/)).toBeTruthy();
   expect(screen.getByText('50 versiones cargadas')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByText('v1001 · Revision 1001')).toBeTruthy();

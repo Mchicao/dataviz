@@ -1,0 +1,1578 @@
+use crate::{
+    errors::*,
+    model::*,
+    relationships::Plan,
+    sql::{Sql, ident, selection},
+};
+use dataviz_dataset_snapshot::PhysicalType;
+use dataviz_service_core::ServiceResult;
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Clone, Default)]
+struct Context {
+    terms: Vec<(BTreeSet<String>, String)>,
+}
+impl Context {
+    fn conditions(&self, plan: &Plan, domain: Option<usize>) -> ServiceResult<String> {
+        let mut parts = Vec::new();
+        for (fields, sql) in &self.terms {
+            let count = fields
+                .iter()
+                .filter(|f| {
+                    plan.owner(f)
+                        .is_some_and(|i| domain.map_or(!plan.detached.contains(&i), |d| d == i))
+                })
+                .count();
+            if count > 0 && count != fields.len() {
+                return Err(unsupported());
+            }
+            if count > 0 || fields.is_empty() {
+                parts.push(format!("({sql})"))
+            }
+        }
+        Ok(if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", parts.join(" AND "))
+        })
+    }
+    fn without(&self, target: &BTreeSet<String>) -> ServiceResult<Self> {
+        let mut next = Self::default();
+        for (f, s) in &self.terms {
+            if f.is_disjoint(target) {
+                next.terms.push((f.clone(), s.clone()))
+            } else if !f.is_subset(target) {
+                return Err(unsupported());
+            }
+        }
+        Ok(next)
+    }
+}
+struct Frame {
+    alias: usize,
+    parent: Option<usize>,
+    ctx: Context,
+    keys: Vec<String>,
+}
+struct Rows {
+    sql: String,
+    keys: Vec<String>,
+    given: bool,
+}
+struct Sorted {
+    key: String,
+    other: Option<String>,
+    raw: String,
+    direction: &'static str,
+}
+struct Compiler<'a, 'b, 'c> {
+    plan: &'a Plan,
+    model: &'a SemanticModel,
+    sql: &'b mut Sql<'c>,
+    filtered: Context,
+    current: Context,
+    rendered: HashMap<(String, bool, Vec<String>, String), String>,
+    layers: Vec<Vec<String>>,
+    levels: Vec<usize>,
+    frames: Vec<Frame>,
+    frame: Option<usize>,
+    serial: usize,
+}
+const LONG_VALUE: usize = 256;
+
+fn steady(value: &str) -> String {
+    format!("CAST(format('{{:.14e}}',CAST(({value}) AS DOUBLE)) AS DOUBLE)")
+}
+fn listed(columns: &[String]) -> String {
+    columns.join(",")
+}
+
+fn table_fields(
+    plan: &Plan,
+    model: &SemanticModel,
+    entity: &str,
+) -> ServiceResult<BTreeSet<String>> {
+    let Some(owner) = plan.owners.iter().position(|name| name == entity) else {
+        model.entity(entity).ok_or_else(unsupported)?;
+        return Ok(BTreeSet::new());
+    };
+    if owner != 0 && plan.steps.iter().any(|step| step.parent == owner) {
+        return Err(unsupported());
+    }
+    Ok(plan
+        .aliases
+        .values()
+        .filter(|alias| {
+            plan.owner(alias)
+                .is_some_and(|i| i == owner || (owner == 0 && !plan.detached.contains(&i)))
+        })
+        .cloned()
+        .collect())
+}
+fn row_fields(e: &Expression, found: &mut BTreeSet<String>) {
+    match e.kind.as_str() {
+        "agg" | "modify" => (),
+        "field_ref" => {
+            found.insert(e.name.clone());
+        }
+        _ => {
+            for child in &e.children {
+                row_fields(child, found);
+            }
+        }
+    }
+}
+impl Compiler<'_, '_, '_> {
+    fn lift(&mut self, sql: String) -> String {
+        let correlated = |frame: &Frame| sql.contains(&format!("r{}.", frame.alias));
+        if self.frames.iter().any(correlated) {
+            return sql;
+        }
+        let level = sql
+            .split("g.v")
+            .skip(1)
+            .filter_map(|rest| {
+                let digits =
+                    rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                self.levels.get(rest[..digits].parse::<usize>().ok()?)
+            })
+            .max()
+            .map_or(0, |level| level + 1);
+        if self.layers.len() == level {
+            self.layers.push(Vec::new());
+        }
+        let id = self.levels.len();
+        self.layers[level].push(format!("{sql} AS v{id}"));
+        self.levels.push(level);
+        format!("g.v{id}")
+    }
+    fn once(
+        &mut self,
+        e: &Expression,
+        ctx: &Context,
+        by_row: bool,
+        build: impl FnOnce(&mut Self) -> ServiceResult<String>,
+    ) -> ServiceResult<String> {
+        let text = format!("{e:?}");
+        let framed = ["\"outer_context\"", "\"row_value\""]
+            .iter()
+            .any(|name| text.contains(name));
+        let scope = match self.frame {
+            _ if framed => {
+                let open: Vec<_> = self.frames.iter().map(|frame| frame.alias).collect();
+                format!("{open:?}{:?}", self.frame)
+            }
+            Some(_) => "inner".to_owned(),
+            None => String::new(),
+        };
+        let terms = ctx.terms.iter().map(|(_, sql)| sql.clone()).collect();
+        let key = (text, by_row, terms, scope);
+        if let Some(sql) = self.rendered.get(&key) {
+            return Ok(sql.clone());
+        }
+        let sql = build(self)?;
+        self.rendered.insert(key, sql.clone());
+        Ok(sql)
+    }
+    fn render(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        self.once(e, ctx, false, |this| {
+            let sql = this.compute(e, ctx)?;
+            let long = e.kind != "modify"
+                && sql.len() > LONG_VALUE
+                && sql.contains("g.v")
+                && !sql.contains("error(");
+            Ok(if sql.starts_with("(SELECT ") || long {
+                this.lift(sql)
+            } else {
+                sql
+            })
+        })
+    }
+    fn row(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        self.once(e, ctx, true, |this| this.compute_row(e, ctx))
+    }
+    fn compute_row(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        match e.kind.as_str() {
+            "agg" | "modify" => self.render(e, ctx),
+            "field_ref" => self.sql.expr(e),
+            _ => {
+                if let Some(lists) = self.sql.relabel_lists(e)? {
+                    let x = self.row(&e.children[0], ctx)?;
+                    return Ok(crate::sql::relabeled(&x, &lists));
+                }
+                let args = crate::sql::arguments(e, |child| self.row(child, ctx))?;
+                self.sql.combine(e, &args)
+            }
+        }
+    }
+    fn cleared(&self, ctx: &Context, entity: &str) -> ServiceResult<Context> {
+        if entity.is_empty() {
+            return Ok(Context::default());
+        }
+        ctx.without(&table_fields(self.plan, self.model, entity)?)
+    }
+    fn aside(&self, shape: &str, ctx: &Context, next: Context) -> ServiceResult<Context> {
+        let removed = |sql: &String| {
+            !next.terms.iter().any(|(_, kept)| kept == sql)
+                && !self.current.terms.iter().any(|(_, given)| given == sql)
+        };
+        match shape {
+            "" => Ok(next),
+            "aside" if !ctx.terms.iter().any(|(_, sql)| removed(sql)) => Ok(next),
+            _ => Err(unsupported()),
+        }
+    }
+    fn selected(&self, ctx: &Context, target: &BTreeSet<String>) -> ServiceResult<Context> {
+        if self.frame.is_some() {
+            return Err(unsupported());
+        }
+        self.filtered.without(target)?;
+        let mut next = ctx.without(target)?;
+        next.terms.extend(
+            self.filtered
+                .terms
+                .iter()
+                .filter(|(fields, _)| !fields.is_disjoint(target))
+                .cloned(),
+        );
+        Ok(next)
+    }
+    fn outside<T>(
+        &mut self,
+        build: impl FnOnce(&mut Self, &Context) -> ServiceResult<T>,
+    ) -> ServiceResult<T> {
+        let index = self.frame.ok_or_else(unsupported)?;
+        let ctx = self.frames[index].ctx.clone();
+        self.frame = self.frames[index].parent;
+        let result = build(self, &ctx);
+        self.frame = Some(index);
+        result
+    }
+    fn each<T>(
+        &mut self,
+        rows: &Rows,
+        ctx: &Context,
+        build: impl FnOnce(&mut Self, &Context) -> ServiceResult<T>,
+    ) -> ServiceResult<(usize, T)> {
+        let mut next = match ctx.without(&rows.keys.iter().cloned().collect()) {
+            Err(_) if rows.given => ctx.clone(),
+            cleared => cleared?,
+        };
+        let alias = self.serial;
+        self.serial += 1;
+        for (index, key) in rows.keys.iter().enumerate() {
+            next.terms.push((
+                BTreeSet::from([key.clone()]),
+                format!("{} IS NOT DISTINCT FROM r{alias}.x{index}", ident(key)?),
+            ));
+        }
+        let parent = self.frame;
+        self.frames.push(Frame {
+            alias,
+            parent,
+            ctx: ctx.clone(),
+            keys: rows.keys.clone(),
+        });
+        self.frame = Some(self.frames.len() - 1);
+        let result = build(self, &next);
+        self.frames.pop();
+        self.frame = parent;
+        Ok((alias, result?))
+    }
+    fn rows(&mut self, table: &Expression, ctx: &Context) -> ServiceResult<Rows> {
+        if table.kind == "field_ref" {
+            return self.domain(std::slice::from_ref(table), "", false, ctx);
+        }
+        if table.kind != "modify" {
+            return Err(unsupported());
+        }
+        let plan = self.plan;
+        match (table.name.as_str(), table.children.as_slice()) {
+            ("outer_context", [inner]) => self.outside(|this, ctx| this.rows(inner, ctx)),
+            ("table_values", fields) if !fields.is_empty() => {
+                let base = plan.owners[0].as_str();
+                let shape = match (table.entity.as_str(), table.op.as_str(), table.distinct) {
+                    ("", "", true) => "distinct",
+                    ("", shape @ ("" | "all" | "selected"), false) => shape,
+                    ("", "all", true) => "all_distinct",
+                    (entity, shape @ ("" | "all" | "selected"), _) if entity == base => {
+                        return self.domain(fields, shape, true, ctx);
+                    }
+                    (entity, "", _) if !entity.is_empty() => {
+                        let owned = |field: &Expression| {
+                            let owner = plan.owner(&field.name);
+                            owner.is_some_and(|owner| plan.owners[owner] == entity)
+                        };
+                        if !fields.iter().all(owned) {
+                            return Err(unsupported());
+                        }
+                        "distinct"
+                    }
+                    _ => return Err(unsupported()),
+                };
+                self.domain(fields, shape, false, ctx)
+            }
+            ("filter_values", [inner, test]) => {
+                let rows = self.rows(inner, ctx)?;
+                let (alias, test) = self.each(&rows, ctx, |this, next| this.render(test, next))?;
+                Ok(Rows {
+                    sql: format!(
+                        "SELECT r{alias}.* FROM ({}) r{alias} WHERE {test}",
+                        rows.sql
+                    ),
+                    ..rows
+                })
+            }
+            ("top_values", [inner, count, orders @ ..]) if !orders.is_empty() => {
+                let count = self.render(count, ctx)?;
+                let rows = self.rows(inner, ctx)?;
+                let (alias, orders) = self.each(&rows, ctx, |this, next| {
+                    orders
+                        .iter()
+                        .map(|order| this.sorted(order, next))
+                        .collect::<ServiceResult<Vec<_>>>()
+                })?;
+                if orders.iter().any(|order| order.other.is_some()) {
+                    return Err(unsupported());
+                }
+                let mut columns = vec![format!("r{alias}.*")];
+                let mut sorts = Vec::new();
+                let mut peers = Vec::new();
+                for (index, order) in orders.iter().enumerate() {
+                    columns.push(format!(
+                        "{} AS o{index},{} AS p{index}",
+                        order.key, order.raw
+                    ));
+                    sorts.push(format!("o{index}{}", order.direction));
+                    peers.push(format!("o{index}"));
+                }
+                let rank = format!("rank() OVER (ORDER BY {})", listed(&sorts));
+                let peers = format!("OVER (PARTITION BY {})", listed(&peers));
+                let mixed: Vec<_> = (0..orders.len())
+                    .map(|index| {
+                        format!("count(p{index}) {peers} BETWEEN 1 AND count(*) {peers}-1")
+                    })
+                    .collect();
+                let names: Vec<_> = (0..rows.keys.len())
+                    .map(|index| format!("x{index}"))
+                    .collect();
+                Ok(Rows {
+                    sql: format!(
+                        "SELECT {} FROM (SELECT {} FROM ({}) r{alias}) QUALIFY CASE WHEN {rank}>coalesce({count},0) THEN FALSE WHEN {rank}+count(*) {peers}-1>coalesce({count},0) AND ({}) THEN error('Tied rows mix blanks and zeros') ELSE TRUE END",
+                        listed(&names),
+                        listed(&columns),
+                        rows.sql,
+                        mixed.join(" OR ")
+                    ),
+                    ..rows
+                })
+            }
+            _ => Err(unsupported()),
+        }
+    }
+    fn domain(
+        &mut self,
+        fields: &[Expression],
+        shape: &str,
+        base: bool,
+        ctx: &Context,
+    ) -> ServiceResult<Rows> {
+        let plan = self.plan;
+        if fields.iter().any(|field| field.kind != "field_ref") {
+            return Err(unsupported());
+        }
+        let keys: Vec<_> = fields.iter().map(|field| field.name.clone()).collect();
+        let given = match shape {
+            "all" | "all_distinct" => Context::default(),
+            "selected" if self.frame.is_some() => return Err(unsupported()),
+            "selected" => self.filtered.clone(),
+            _ => ctx.clone(),
+        };
+        let owners = keys
+            .iter()
+            .map(|key| plan.owner(key).ok_or_else(unsupported))
+            .collect::<ServiceResult<BTreeSet<_>>>()?;
+        let joined = |owner: &usize| !plan.detached.contains(owner) && !plan.standalone(*owner);
+        let within = |owner: &usize| !plan.detached.contains(owner);
+        let domain = if owners.iter().all(joined) || (base && owners.iter().all(within)) {
+            None
+        } else if owners.len() == 1 && !base {
+            owners.first().copied()
+        } else {
+            return Err(unsupported());
+        };
+        let mut columns = Vec::new();
+        let mut missing = Vec::new();
+        for (index, key) in keys.iter().enumerate() {
+            let column = ident(key)?;
+            columns.push(format!("{column} AS x{index}"));
+            missing.push(format!("{column} IS NULL"));
+        }
+        let columns = listed(&columns);
+        let conditions = given.conditions(plan, domain)?;
+        let sql = match domain {
+            None => format!("SELECT DISTINCT {columns} FROM __secured{conditions}"),
+            Some(owner)
+                if plan.detached.contains(&owner)
+                    || matches!(shape, "distinct" | "all_distinct") =>
+            {
+                format!("SELECT DISTINCT {columns} FROM dimension_{owner}{conditions}")
+            }
+            Some(owner) => {
+                let link = if conditions.is_empty() {
+                    " WHERE "
+                } else {
+                    " AND "
+                };
+                format!(
+                    "SELECT {columns} FROM dimension_{owner}{conditions} UNION SELECT {columns} FROM __secured{conditions}{link}{}",
+                    missing.join(" AND ")
+                )
+            }
+        };
+        Ok(Rows {
+            sql,
+            keys,
+            given: !matches!(shape, "all" | "all_distinct" | "selected"),
+        })
+    }
+    fn compared(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        let value = self.render(e, ctx)?;
+        Ok(match self.sql.kind(e) {
+            Some(PhysicalType::Float64) => steady(&value),
+            Some(PhysicalType::Int64 | PhysicalType::Decimal) => value,
+            _ => return Err(unsupported()),
+        })
+    }
+    fn score(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        Ok(format!("coalesce({},0)", self.compared(e, ctx)?))
+    }
+    fn sorted(&mut self, order: &Expression, ctx: &Context) -> ServiceResult<Sorted> {
+        let (value, direction) = match (order.name.as_str(), order.children.as_slice()) {
+            ("descending", [value]) if order.kind == "modify" => (value, " DESC"),
+            _ => (order, ""),
+        };
+        let raw = self.render(value, ctx)?;
+        let mut other = None;
+        let key = match self.sql.kind(value).ok_or_else(unsupported)? {
+            PhysicalType::String => {
+                let [key, alternative] = self.sql.collated(&format!("coalesce({raw},'')"))?;
+                other = Some(alternative);
+                key
+            }
+            PhysicalType::Boolean => format!("coalesce({raw},FALSE)"),
+            PhysicalType::Date | PhysicalType::Timestamp => {
+                format!("coalesce({raw},CAST('1899-12-30' AS DATE))")
+            }
+            _ => self.score(value, ctx)?,
+        };
+        Ok(Sorted {
+            key,
+            other,
+            raw,
+            direction,
+        })
+    }
+    fn joined(
+        &mut self,
+        body: &Expression,
+        table: &Expression,
+        separator: &str,
+        orders: &[Expression],
+        ctx: &Context,
+    ) -> ServiceResult<String> {
+        let rows = self.rows(table, ctx)?;
+        let (alias, (text, orders)) = self.each(&rows, ctx, |this, next| {
+            let text = this.render(body, next)?;
+            let orders = orders
+                .iter()
+                .map(|order| this.sorted(order, next))
+                .collect::<ServiceResult<Vec<_>>>()?;
+            Ok((text, orders))
+        })?;
+        let separator = separator.replace('\'', "''");
+        let mut columns = vec![format!("coalesce({text},'') AS t")];
+        let mut keys = Vec::new();
+        let mut sorts = Vec::new();
+        let mut others = Vec::new();
+        let mut undefined = Vec::new();
+        for (index, order) in orders.iter().enumerate() {
+            columns.push(format!("{} AS o{index}", order.key));
+            keys.push(format!("k{index}:=o{index}"));
+            sorts.push(format!("o{index}{}", order.direction));
+            if let Some(other) = &order.other {
+                columns.push(format!("{other} AS u{index}"));
+                others.push(format!("u{index}{}", order.direction));
+                undefined.push(format!("count(o{index})<count(*)"));
+            } else {
+                others.push(format!("o{index}{}", order.direction));
+            }
+        }
+        let combined = |sorts: &[String]| {
+            let order = if sorts.is_empty() {
+                String::new()
+            } else {
+                format!(" ORDER BY {}", listed(sorts))
+            };
+            format!("string_agg(t,'{separator}'{order})")
+        };
+        let whole = combined(&sorts);
+        undefined.push(if keys.is_empty() {
+            "count(*)>1".to_owned()
+        } else {
+            format!("count(*)>count(DISTINCT struct_pack({}))", listed(&keys))
+        });
+        if others != sorts {
+            undefined.push(format!("{whole} IS DISTINCT FROM {}", combined(&others)));
+        }
+        let packed = self.lift(format!(
+            "(SELECT struct_pack(t:={whole},tied:={}) FROM (SELECT {} FROM ({}) r{alias}))",
+            undefined.join(" OR "),
+            listed(&columns),
+            rows.sql
+        ));
+        Ok(format!(
+            "list_extract(list_transform([{packed}],lambda v: CASE WHEN v.tied THEN error('Concatenated values have no defined order') ELSE v.t END),1)"
+        ))
+    }
+    fn decided(&mut self, test: &Expression, ctx: &Context) -> ServiceResult<Option<bool>> {
+        let shown = |name: &str| matches!(name, "in_scope" | "is_filtered" | "is_cross_filtered");
+        Ok(
+            match (test.kind.as_str(), test.name.as_str(), test.op.as_str()) {
+                ("literal", ..) => test.value.as_bool(),
+                ("modify", name, _)
+                    if shown(name)
+                        || (name == "outer_context"
+                            && test.children.iter().all(|inner| shown(&inner.name))) =>
+                {
+                    match self.render(test, ctx)?.as_str() {
+                        "TRUE" => Some(true),
+                        "FALSE" => Some(false),
+                        _ => None,
+                    }
+                }
+                ("unary", _, "not") if test.children.len() == 1 => {
+                    self.decided(&test.children[0], ctx)?.map(|passes| !passes)
+                }
+                ("binary", _, op @ ("and" | "or")) if test.children.len() == 2 => {
+                    let ending = op == "or";
+                    let left = self.decided(&test.children[0], ctx)?;
+                    let right = self.decided(&test.children[1], ctx)?;
+                    if left == Some(ending) || right == Some(ending) {
+                        Some(ending)
+                    } else if left.is_some() && right.is_some() {
+                        Some(!ending)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        )
+    }
+    fn period(
+        &mut self,
+        shape: &str,
+        fields: &BTreeSet<String>,
+        test: String,
+        ctx: &Context,
+    ) -> ServiceResult<String> {
+        let plan = self.plan;
+        let key = fields
+            .first()
+            .filter(|key| fields.len() == 1 && plan.calendar(self.model, key))
+            .ok_or_else(unsupported)?;
+        let whole = match shape {
+            "calendar" => return Ok(test),
+            "contiguous" => "",
+            "shifted" => " AND (a=b OR (a<last_day(a) AND (b<last_day(b) OR day(a)=1)))",
+            _ => return Err(unsupported()),
+        };
+        let owner = plan.owner(key).ok_or_else(unsupported)?;
+        let day = format!("CAST({} AS DATE)", ident(key)?);
+        let valid = self.lift(format!(
+            "(SELECT coalesce(days=b-a+1{whole},TRUE) FROM (SELECT min({day}) AS a,max({day}) AS b,count(DISTINCT {day}) AS days FROM dimension_{owner}{}))",
+            ctx.conditions(plan, Some(owner))?
+        ));
+        Ok(format!(
+            "CASE WHEN {valid} THEN {test} ELSE error('Shifted periods require contiguous dates') END"
+        ))
+    }
+    fn compute(&mut self, e: &Expression, ctx: &Context) -> ServiceResult<String> {
+        let plan = self.plan;
+        let q = &plan.query;
+        if let Some(i) = q.group_by.iter().position(|g| g == e) {
+            return Ok(format!("g.k{i}"));
+        }
+        if e.kind == "agg" {
+            let mut owners = e
+                .fields()
+                .iter()
+                .map(|a| plan.owner(a).ok_or_else(unsupported))
+                .collect::<ServiceResult<BTreeSet<_>>>()?;
+            if owners.is_empty() && self.model.entity(&e.entity).is_some() {
+                let owner = plan
+                    .owners
+                    .iter()
+                    .position(|name| name == &e.entity)
+                    .filter(|i| *i == 0 || plan.detached.contains(i) || plan.standalone(*i))
+                    .ok_or_else(unsupported)?;
+                owners.insert(owner);
+            }
+            let domain = owners
+                .iter()
+                .find(|owner| plan.detached.contains(owner) || plan.standalone(**owner))
+                .copied();
+            if domain.is_some_and(|owner| {
+                owners.len() != 1 || (plan.detached.contains(&owner) && !q.group_by.is_empty())
+            }) {
+                return Err(unsupported());
+            }
+            let source = domain.map_or("__secured".into(), |i| format!("dimension_{i}"));
+            return Ok(format!(
+                "(SELECT {} FROM {source}{})",
+                self.sql.expr(e)?,
+                ctx.conditions(plan, domain)?
+            ));
+        }
+        if e.kind == "field_ref" {
+            return Err(unsupported());
+        }
+        if e.kind != "modify" {
+            if let ("conditional", [test, yes, no]) = (e.kind.as_str(), e.children.as_slice())
+                && let Some(passes) = self.decided(test, ctx)?
+            {
+                return self.render(if passes { yes } else { no }, ctx);
+            }
+            if let Some(lists) = self.sql.relabel_lists(e)? {
+                let x = self.render(&e.children[0], ctx)?;
+                return Ok(crate::sql::relabeled(&x, &lists));
+            }
+            let args = crate::sql::arguments(e, |child| self.render(child, ctx))?;
+            return self.sql.combine(e, &args);
+        }
+        let base = &q.from_datasource;
+        let only_fact = || e.fields().iter().all(|a| plan.owner(a) == Some(0));
+        Ok(match (e.name.as_str(), e.children.as_slice()) {
+            ("all_selected", [body]) => {
+                let next = if e.entity.is_empty() {
+                    if self.frame.is_some() {
+                        return Err(unsupported());
+                    }
+                    self.filtered.clone()
+                } else {
+                    self.selected(ctx, &table_fields(plan, self.model, &e.entity)?)?
+                };
+                let next = self.aside(&e.op, ctx, next)?;
+                self.render(body, &next)?
+            }
+            ("restore_filter", [body, fields @ ..])
+                if !fields.is_empty() && fields.iter().all(|field| field.kind == "field_ref") =>
+            {
+                let target = fields.iter().map(|field| field.name.clone()).collect();
+                let next = self.selected(ctx, &target)?;
+                self.render(body, &next)?
+            }
+            ("add_filter", [body, predicate]) => {
+                let mut target = BTreeSet::new();
+                row_fields(predicate, &mut target);
+                if target.is_empty() {
+                    return Err(unsupported());
+                }
+                let test = self.row(predicate, ctx)?;
+                let mut next = ctx.clone();
+                next.terms.push((target, test));
+                self.render(body, &next)?
+            }
+            ("reset_filter" | "selected_filter", [body, predicate])
+                if e.name == "reset_filter" || !e.entity.is_empty() =>
+            {
+                let mut fields = BTreeSet::new();
+                row_fields(predicate, &mut fields);
+                let mut test = self.row(predicate, ctx)?;
+                if !e.op.is_empty() {
+                    test = self.period(&e.op, &fields, test, ctx)?;
+                }
+                let mut next = if e.name == "reset_filter" {
+                    self.cleared(ctx, &e.entity)?
+                } else {
+                    self.selected(ctx, &table_fields(plan, self.model, &e.entity)?)?
+                };
+                next.terms.push((fields, test));
+                self.render(body, &next)?
+            }
+            ("remove_filter", [body, fields @ ..])
+                if (fields.is_empty() || e.entity.is_empty())
+                    && fields.iter().all(|field| field.kind == "field_ref") =>
+            {
+                let next = if fields.is_empty() {
+                    self.cleared(ctx, &e.entity)?
+                } else {
+                    ctx.without(&fields.iter().map(|field| field.name.clone()).collect())?
+                };
+                let next = self.aside(&e.op, ctx, next)?;
+                self.render(body, &next)?
+            }
+            ("prior_in_partition", [agg, key, order])
+                if &e.entity == base
+                    && agg.kind == "agg"
+                    && only_fact()
+                    && key.kind == "field_ref"
+                    && order.kind == "field_ref" =>
+            {
+                let k = ident(&key.name)?;
+                let rank = ident(&order.name)?;
+                let current = ctx.conditions(plan, None)?;
+                let bounds = format!(
+                    "SELECT CASE WHEN count(distinct {k})=1 AND count({k})=count(*) THEN min({k}) END AS part_key,min({rank}) AS cutoff FROM __secured{current}"
+                );
+                format!(
+                    "(SELECT {} FROM __secured CROSS JOIN ({bounds}) bounds WHERE part_key IS NULL OR ({k}=part_key AND coalesce({rank},0)<coalesce(cutoff,0)))",
+                    self.sql.expr(agg)?
+                )
+            }
+            ("average_rows", [agg])
+                if &e.entity == base
+                    && agg.kind == "agg"
+                    && only_fact()
+                    && matches!(agg.name.as_str(), "sum" | "min" | "max" | "avg") =>
+            {
+                let keys = plan
+                    .aliases
+                    .iter()
+                    .filter(|((owner, _), _)| owner == base)
+                    .map(|(_, a)| ident(a))
+                    .collect::<ServiceResult<Vec<_>>>()?;
+                if keys.is_empty() {
+                    return Err(unsupported());
+                }
+                format!(
+                    "(SELECT avg(row_value) FROM (SELECT {} OVER (PARTITION BY {}) AS row_value FROM __secured{}))",
+                    self.sql.expr(agg)?,
+                    keys.join(","),
+                    ctx.conditions(plan, None)?
+                )
+            }
+            ("avg_values" | "sum_values" | "min_values" | "max_values", [body, table]) => {
+                let rows = self.rows(table, ctx)?;
+                let (alias, value) = self.each(&rows, ctx, |this, next| this.render(body, next))?;
+                let function = &e.name[..3];
+                format!(
+                    "(SELECT {function}(value) FROM (SELECT {value} AS value FROM ({}) r{alias}))",
+                    rows.sql
+                )
+            }
+            ("join_values", [body, table, separator, orders @ ..]) => {
+                let separator = separator
+                    .value
+                    .as_str()
+                    .filter(|text| separator.kind == "literal" && !text.contains('\0'))
+                    .ok_or_else(unsupported)?;
+                self.joined(body, table, separator, orders, ctx)?
+            }
+            ("rank_values", [body, current, table]) => {
+                let (test, count) = match e.op.as_str() {
+                    "desc_skip" => (">", "count(*)"),
+                    "desc_dense" => (">", "count(DISTINCT value)"),
+                    "asc_skip" => ("<", "count(*)"),
+                    "asc_dense" => ("<", "count(DISTINCT value)"),
+                    _ => return Err(unsupported()),
+                };
+                let current = self.score(current, ctx)?;
+                let rows = self.rows(table, ctx)?;
+                let (alias, value) = self.each(&rows, ctx, |this, next| this.score(body, next))?;
+                let ahead = self.lift(format!(
+                    "(SELECT {count} FROM (SELECT {value} AS value FROM ({}) r{alias}) WHERE value{test}{current})",
+                    rows.sql
+                ));
+                format!("(coalesce({ahead},0)+1)")
+            }
+            ("row_value", [field]) if field.kind == "field_ref" => self
+                .frames
+                .iter()
+                .rev()
+                .find_map(|frame| {
+                    let index = frame.keys.iter().position(|key| key == &field.name)?;
+                    Some(format!("r{}.x{index}", frame.alias))
+                })
+                .ok_or_else(unsupported)?,
+            ("outer_context", [value]) => self.outside(|this, ctx| this.render(value, ctx))?,
+            ("fixed_text", [amount, _, _]) => {
+                let amount = self.render(amount, ctx)?;
+                self.sql.fixed_text(e, &amount)?
+            }
+            ("total" | "largest" | "smallest" | "mean", parts) if !parts.is_empty() => {
+                let function = match e.name.as_str() {
+                    "total" => "list_sum",
+                    "largest" => "list_max",
+                    "smallest" => "list_min",
+                    _ => "list_avg",
+                };
+                let parts = parts
+                    .iter()
+                    .map(|part| self.render(part, ctx))
+                    .collect::<ServiceResult<Vec<_>>>()?;
+                format!("{function}([{}])", parts.join(","))
+            }
+            ("rank_listed", [current, parts @ ..]) if !parts.is_empty() => {
+                let test = match e.op.as_str() {
+                    "desc" => ">",
+                    "asc" => "<",
+                    _ => return Err(unsupported()),
+                };
+                let current = self.compared(current, ctx)?;
+                let parts = parts
+                    .iter()
+                    .map(|part| self.compared(part, ctx))
+                    .collect::<ServiceResult<Vec<_>>>()?;
+                format!(
+                    "list_extract(list_transform([struct_pack(n:={current},l:=[{}])],lambda v: CASE WHEN list_contains(v.l,0) AND list_count(v.l)<len(v.l) THEN error('Tied rows mix blanks and zeros') ELSE 1+len(list_filter(v.l,lambda x: coalesce(x,0){test}coalesce(v.n,0))) END),1)",
+                    parts.join(",")
+                )
+            }
+            ("unavailable", [_]) => {
+                "error('This value has no exact result for blank or undefined arguments')".into()
+            }
+            ("in_scope", [field]) if field.kind == "field_ref" => {
+                if q.group_by.contains(field) {
+                    "TRUE".into()
+                } else {
+                    "FALSE".into()
+                }
+            }
+            ("is_filtered" | "is_cross_filtered", [field]) if field.kind == "field_ref" => {
+                let target = if e.name == "is_filtered" {
+                    let derived = q
+                        .filters
+                        .iter()
+                        .map(|filter| &filter.expression)
+                        .chain(&q.group_by)
+                        .any(|given| {
+                            given.kind != "field_ref" && given.fields().contains(&field.name)
+                        });
+                    if derived {
+                        return Err(unsupported());
+                    }
+                    BTreeSet::from([field.name.clone()])
+                } else {
+                    let owner = plan.owner(&field.name).ok_or_else(unsupported)?;
+                    table_fields(plan, self.model, &plan.owners[owner])?
+                };
+                let found = ctx
+                    .terms
+                    .iter()
+                    .any(|(fields, _)| !fields.is_disjoint(&target));
+                String::from(if found { "TRUE" } else { "FALSE" })
+            }
+            ("replace_filter", [body, predicate]) => {
+                let mut target = BTreeSet::new();
+                row_fields(predicate, &mut target);
+                if target.is_empty()
+                    || target
+                        .iter()
+                        .any(|a| plan.owner(a).is_none_or(|i| plan.detached.contains(&i)))
+                {
+                    return Err(unsupported());
+                }
+                let test = self.row(predicate, ctx)?;
+                let mut next = ctx.without(&target)?;
+                next.terms.push((target, test));
+                self.render(body, &next)?
+            }
+            ("year_to_date", [body, key])
+                if key.kind == "field_ref" && plan.calendar(self.model, &key.name) =>
+            {
+                let i = plan.owner(&key.name).ok_or_else(unsupported)?;
+                let columns = plan
+                    .aliases
+                    .values()
+                    .filter(|a| plan.owner(a) == Some(i))
+                    .cloned()
+                    .collect();
+                let mut next = ctx.without(&columns)?;
+                let day = format!("CAST({} AS DATE)", ident(&key.name)?);
+                let anchor = format!(
+                    "(SELECT MAX({day}) FROM dimension_{i}{})",
+                    ctx.conditions(plan, Some(i))?
+                );
+                next.terms.push((
+                    columns,
+                    format!("{day} BETWEEN CAST(date_trunc('year',{anchor}) AS DATE) AND {anchor}"),
+                ));
+                self.render(body, &next)?
+            }
+            ("selected_value", [key, alternate])
+                if key.kind == "field_ref" && alternate.fields().is_empty() =>
+            {
+                if let Some(i) = q.group_by.iter().position(|g| g == key) {
+                    let group = &self.current.terms[self.filtered.terms.len() + i].1;
+                    if ctx.terms.iter().any(|(_, sql)| sql == group) {
+                        return Ok(format!("g.k{i}"));
+                    }
+                }
+                let owner = plan.owner(&key.name).ok_or_else(unsupported)?;
+                let domain = if owner == 0 {
+                    None
+                } else if plan.detached.contains(&owner) || plan.standalone(owner) {
+                    Some(owner)
+                } else {
+                    return Err(unsupported());
+                };
+                let table = domain.map_or("__secured".into(), |i| format!("dimension_{i}"));
+                let x = ident(&key.name)?;
+                format!(
+                    "(SELECT CASE WHEN COUNT(DISTINCT {x})+coalesce(max(({x} IS NULL)::INT),0)=1 THEN min({x}) ELSE {} END FROM {table}{})",
+                    self.sql.expr(alternate)?,
+                    ctx.conditions(plan, domain)?
+                )
+            }
+            ("multiple_round", [a, b]) => {
+                let x = self.render(a, ctx)?;
+                let y = self.render(b, ctx)?;
+                format!(
+                    "list_extract(list_transform([struct_pack(n:={x},s:={y})],lambda v: CASE WHEN v.s=0 THEN 0 WHEN sign(v.n)*sign(v.s)<0 THEN error('MROUND requires the same sign') ELSE round(v.n/v.s)*v.s END),1)"
+                )
+            }
+            _ => return Err(unsupported()),
+        })
+    }
+}
+pub(crate) fn compile(
+    plan: &Plan,
+    model: &SemanticModel,
+    sql: &mut Sql<'_>,
+    ctes: &mut Vec<String>,
+    names: &[String],
+) -> ServiceResult<String> {
+    let q = &plan.query;
+    let mut filtered = Context::default();
+    for p in &q.filters {
+        filtered.terms.push((p.expression.fields(), sql.filter(p)?))
+    }
+    let mut current = filtered.clone();
+    let mut group = Vec::new();
+    for (i, e) in q.group_by.iter().enumerate() {
+        let col = sql.expr(e)?;
+        group.push(format!("{col} AS k{i}"));
+        current
+            .terms
+            .push((e.fields(), format!("({col}) IS NOT DISTINCT FROM g.k{i}")));
+    }
+    let driving = if group.is_empty() {
+        "SELECT 0 AS __snapshot_row".to_owned()
+    } else {
+        let ord = (1..=group.len())
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "SELECT {},min(__snapshot_row) AS __snapshot_row FROM __secured{} GROUP BY {ord}",
+            group.join(","),
+            filtered.conditions(plan, None)?
+        )
+    };
+    ctes.push(format!("__groups AS ({driving})"));
+    let mut compiler = Compiler {
+        plan,
+        model,
+        sql,
+        filtered,
+        current: current.clone(),
+        rendered: HashMap::new(),
+        layers: Vec::new(),
+        levels: Vec::new(),
+        frames: Vec::new(),
+        frame: None,
+        serial: 0,
+    };
+    let mut projection = Vec::new();
+    for (item, name) in q.select.iter().zip(names) {
+        projection.push(format!(
+            "({}) AS {}",
+            compiler.render(&item.expression, &current)?,
+            ident(name)?
+        ))
+    }
+    let mut predicates = Vec::new();
+    let mut rank = String::new();
+    let mut ranking = None;
+    for p in &plan.having {
+        if p.expression.kind == "modify" && p.expression.name == "rank_desc" {
+            let [key, metric] = p.expression.children.as_slice() else {
+                return Err(unsupported());
+            };
+            let [n] = p.values.as_slice() else {
+                return Err(unsupported());
+            };
+            let n = n
+                .as_u64()
+                .filter(|n| (1..=10000).contains(n))
+                .ok_or_else(unsupported)?;
+            if p.op != "lte" || !rank.is_empty() {
+                return Err(unsupported());
+            }
+            let i = q
+                .group_by
+                .iter()
+                .position(|g| g == key)
+                .ok_or_else(unsupported)?;
+            let mut context = compiler.filtered.clone();
+            context
+                .terms
+                .push(current.terms[compiler.filtered.terms.len() + i].clone());
+            let score = compiler.render(metric, &context)?;
+            ranking = Some((i, n, score));
+            rank = format!(" SEMI JOIN winners w ON g.k{i} IS NOT DISTINCT FROM w.k{i}");
+        } else {
+            let measure = compiler.render(&p.expression, &current)?;
+            predicates.push(match (p.op.as_str(), p.values.as_slice()) {
+                ("is_not_null", []) => format!("({measure}) IS NOT NULL"),
+                ("eq" | "ne" | "gt" | "gte" | "lt" | "lte", [v]) if v.is_number() => format!(
+                    "coalesce(({measure}),0) {} {}",
+                    match p.op.as_str() {
+                        "eq" => "=",
+                        "ne" => "<>",
+                        "gt" => ">",
+                        "gte" => ">=",
+                        "lt" => "<",
+                        _ => "<=",
+                    },
+                    compiler.sql.params.bind(&crate::dataset::scalar(v)?)?
+                ),
+                _ => return Err(unsupported()),
+            })
+        }
+    }
+    let mut groups = "__groups".to_owned();
+    for (level, values) in compiler.layers.iter().enumerate() {
+        ctes.push(format!(
+            "__values{level} AS (SELECT g.*,{} FROM {groups} g)",
+            values.join(",")
+        ));
+        groups = format!("__values{level}");
+    }
+    if let Some((i, n, score)) = ranking {
+        ctes.push(format!(
+            "scores AS (SELECT DISTINCT g.k{i},({score}) AS score FROM {groups} g)"
+        ));
+        ctes.push(format!("winners AS (SELECT k{i} FROM scores QUALIFY rank() OVER (ORDER BY score DESC NULLS LAST)<={n})"));
+    }
+    let tests = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", predicates.join(" AND "))
+    };
+    selection(
+        compiler.sql,
+        names,
+        &projection,
+        &format!("{groups} g{rank}{tests}"),
+        Some("g.__snapshot_row"),
+        &q.omitted_when_blank(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::{Reads, engine, principal, query, storage};
+    use crate::{QueryService, decode_dataset};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    fn field(entity: &str, name: &str) -> Value {
+        json!({"kind":"field_ref","entity":entity,"name":name})
+    }
+
+    fn literal(value: Value) -> Value {
+        json!({"kind":"literal","value":value})
+    }
+
+    fn agg(name: &str, inner: Value) -> Value {
+        json!({"kind":"agg","name":name,"children":[inner]})
+    }
+
+    fn compare(op: &str, left: Value, right: Value) -> Value {
+        json!({"kind":"binary","op":op,"children":[left,right]})
+    }
+
+    fn modify(name: &str, entity: &str, op: &str, children: Value) -> Value {
+        json!({"kind":"modify","name":name,"entity":entity,"op":op,"children":children})
+    }
+
+    fn total() -> Value {
+        agg("sum", field("Sales", "Amount"))
+    }
+
+    fn rows_of(entity: &str) -> Value {
+        json!({"kind":"agg","name":"sum","entity":entity,"children":[literal(json!(1)),literal(json!(true))]})
+    }
+
+    async fn run(groups: Value, filters: Value, measures: &[(&str, Value)]) -> Option<Value> {
+        let model = json!({
+            "entities":[
+                {"name":"Sales","fields":[{"name":"Day"},{"name":"Item"},{"name":"Amount"}]},
+                {"name":"Date","fields":[{"name":"Day","data_type":"date"},{"name":"Month"}]},
+                {"name":"Product","fields":[{"name":"Item"},{"name":"Color"}]}],
+            "relationships":[
+                {"from_entity":"Sales","to_entity":"Date","from_fields":["Day"],"to_fields":["Day"]},
+                {"from_entity":"Sales","to_entity":"Product","from_fields":["Item"],"to_fields":["Item"]}]
+        });
+        let first: chrono::NaiveDate = "2023-01-01".parse().unwrap();
+        let days: Vec<_> = first
+            .iter_days()
+            .take(120)
+            .map(|day| json!({"Day":day.to_string(),"Month":day.format("%m").to_string()}))
+            .collect();
+        let dates = |count: usize| -> serde_json::Map<String, Value> {
+            (0..count)
+                .map(|row| (row.to_string(), json!({"Day":"date"})))
+                .collect()
+        };
+        let sales = json!({"columns":["Day","Item","Amount"],"rows":[
+            {"Day":"2023-01-05","Item":1,"Amount":10},{"Day":"2023-01-31","Item":2,"Amount":1},
+            {"Day":"2023-02-05","Item":1,"Amount":20},{"Day":"2023-03-31","Item":2,"Amount":4}],
+            "scalar_encoding_version":1,"scalar_types":dates(4)});
+        let date = json!({"columns":["Day","Month"],"rows":days,
+            "scalar_encoding_version":1,"scalar_types":dates(120)});
+        let product = json!({"columns":["Item","Color"],"rows":[
+            {"Item":1,"Color":"red"},{"Item":2,"Color":"blue"},{"Item":3,"Color":"blue"}]});
+        let root = tempfile::tempdir().unwrap();
+        let store = storage(&root);
+        let mut snapshots = Vec::new();
+        for (name, data) in [("Sales", &sales), ("Date", &date), ("Product", &product)] {
+            let data = decode_dataset(data, name).unwrap();
+            snapshots.push(store.prepare("tenant", name, data, None).await.unwrap());
+        }
+        let reads = Arc::new(Reads::new(snapshots, model, false));
+        let service = QueryService::new(reads, Some(store), engine(&root, 200), 200).unwrap();
+        let mut select: Vec<_> = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| json!({"alias":group["name"],"expression":group}))
+            .collect();
+        select.extend(
+            measures
+                .iter()
+                .map(|(alias, expression)| json!({"alias":alias,"expression":expression})),
+        );
+        let query = query(
+            json!({"from_datasource":"Sales","group_by":groups,"filters":filters,
+            "select":select}),
+        );
+        let result = service
+            .execute_query("tenant", "v1", query, Some(&principal("u")), None)
+            .await
+            .ok()?;
+        Some(result.encode().unwrap()["rows"].clone())
+    }
+
+    #[tokio::test]
+    async fn selected_rows_of_one_table_keep_the_other_groups() {
+        let color = field("Product", "Color");
+        let month = field("Date", "Month");
+        let chosen = json!([{"op":"in","expression":month,"values":["01","02"]}]);
+        let known = compare("ne", month.clone(), literal(json!("02")));
+        let rows = run(
+            json!([color, month]),
+            chosen,
+            &[
+                (
+                    "chosen",
+                    modify("all_selected", "Date", "", json!([total()])),
+                ),
+                (
+                    "every",
+                    modify("remove_filter", "Date", "", json!([total()])),
+                ),
+                (
+                    "others",
+                    modify("selected_filter", "Date", "", json!([total(), known])),
+                ),
+                ("visual", modify("all_selected", "", "", json!([total()]))),
+                ("nothing", modify("remove_filter", "", "", json!([total()]))),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","Month":"01","chosen":30,"every":30,"others":10,"visual":31,"nothing":35},
+                {"Color":"blue","Month":"01","chosen":1,"every":5,"others":1,"visual":31,"nothing":35},
+                {"Color":"red","Month":"02","chosen":30,"every":30,"others":10,"visual":31,"nothing":35}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_every_measure_removes_leaves_the_query_valid() {
+        let rows = run(
+            json!([]),
+            json!([{"op":"in","expression":field("Product","Color"),"values":["blue","red"]}]),
+            &[("every", modify("remove_filter", "", "", json!([total()])))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, json!([{"every":35}]));
+    }
+
+    #[tokio::test]
+    async fn tables_and_unused_dimensions_are_counted_and_cleared_on_their_own() {
+        let either = compare(
+            "or",
+            compare("eq", field("Product", "Color"), literal(json!("red"))),
+            compare("eq", field("Product", "Item"), literal(json!(2))),
+        );
+        let rows = run(
+            json!([]),
+            json!([{"op":"eq","expression":field("Product","Color"),"values":["blue"]}]),
+            &[
+                ("products", rows_of("Product")),
+                ("sales", rows_of("Sales")),
+                (
+                    "dates",
+                    modify("remove_filter", "Date", "", json!([total()])),
+                ),
+                (
+                    "pair",
+                    modify("replace_filter", "", "", json!([total(), either])),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, json!([{"products":2,"sales":2,"dates":5,"pair":35}]));
+    }
+
+    fn previous_month(shape: &str) -> Value {
+        let day = || field("Date", "Day");
+        let func =
+            |name: &str, children: Value| json!({"kind":"func","name":name,"children":children});
+        let start = func(
+            "date_trunc",
+            json!([agg("min", day()), literal(json!("month"))]),
+        );
+        let low = func(
+            "date_add",
+            json!([start, literal(json!("months")), literal(json!(-1))]),
+        );
+        let range = compare(
+            "and",
+            compare("ge", day(), low),
+            compare("lt", day(), start),
+        );
+        modify("reset_filter", "Date", shape, json!([total(), range]))
+    }
+
+    #[tokio::test]
+    async fn shifted_periods_need_a_calendar_and_contiguous_dates() {
+        let month = field("Date", "Month");
+        let rows = run(
+            json!([month]),
+            json!([]),
+            &[("before", previous_month("shifted"))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([{"Month":"01","before":null},{"Month":"02","before":11},{"Month":"03","before":20}])
+        );
+        let gap = json!([{"op":"in","expression":month,"values":["01","03"]}]);
+        assert!(
+            run(json!([]), gap, &[("before", previous_month("shifted"))])
+                .await
+                .is_none()
+        );
+        let mut other = previous_month("calendar");
+        other["children"][1] = compare("eq", field("Date", "Month"), literal(json!("01")));
+        assert!(
+            run(json!([]), json!([]), &[("before", other)])
+                .await
+                .is_none()
+        );
+    }
+    #[tokio::test]
+    async fn cleared_contexts_forget_the_group_and_keep_later_filters() {
+        let item = field("Sales", "Item");
+        let month = field("Date", "Month");
+        let is_item = |id: i64| compare("eq", field("Sales", "Item"), literal(json!(id)));
+        let chosen = modify(
+            "selected_value",
+            "",
+            "",
+            json!([item, literal(json!(null))]),
+        );
+        let rows = run(
+            json!([item]),
+            json!([{"op":"eq","expression":month,"values":["01"]}]),
+            &[
+                (
+                    "second",
+                    modify("replace_filter", "", "", json!([chosen, is_item(2)])),
+                ),
+                (
+                    "first",
+                    modify("reset_filter", "", "", json!([total(), is_item(1)])),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([{"Item":1,"second":2,"first":30},{"Item":2,"second":2,"first":30}])
+        );
+        let january = |entity: &str| {
+            let body = modify("remove_filter", entity, "aside", json!([total()]));
+            let test = compare("eq", field("Date", "Month"), literal(json!("01")));
+            modify("reset_filter", "Date", "", json!([body, test]))
+        };
+        let rows = run(json!([]), json!([]), &[("kept", january("Product"))]).await;
+        assert_eq!(rows, Some(json!([{"kept":11}])));
+        let lost = run(json!([]), json!([]), &[("kept", january("Sales"))]).await;
+        assert!(lost.is_none());
+    }
+
+    fn over(name: &str, body: Value, table: &Value) -> Value {
+        modify(name, "", "", json!([body, table]))
+    }
+
+    #[tokio::test]
+    async fn values_are_joined_and_ranked_in_their_context() {
+        let color = field("Product", "Color");
+        let every = modify("table_values", "", "all", json!([color]));
+        let shown = modify("row_value", "", "", json!([color]));
+        let reversed = modify("descending", "", "", json!([shown]));
+        let separator = literal(json!(", "));
+        let joined = |table: &Value, order: &Value| {
+            modify(
+                "join_values",
+                "",
+                "",
+                json!([shown, table, separator, order]),
+            )
+        };
+        let place =
+            |shape: &str| modify("rank_values", "", shape, json!([total(), total(), every]));
+        let rows = run(
+            json!([color]),
+            json!([]),
+            &[
+                ("every", joined(&every, &shown)),
+                ("own", joined(&color, &shown)),
+                ("reversed", joined(&every, &reversed)),
+                ("place", place("desc_skip")),
+                ("last", place("asc_dense")),
+                ("mean", over("avg_values", total(), &every)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","every":"blue, red","own":"red","reversed":"red, blue","place":1,"last":2,"mean":17.5},
+                {"Color":"blue","every":"blue, red","own":"blue","reversed":"red, blue","place":2,"last":1,"mean":17.5}
+            ])
+        );
+        let unordered = modify("join_values", "", "", json!([shown, every, separator]));
+        assert!(
+            run(json!([]), json!([]), &[("every", unordered)])
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn ties_share_a_rank_and_stay_in_the_top_rows() {
+        let month = field("Date", "Month");
+        let every = modify("table_values", "", "all", json!([month]));
+        let count = agg("count", field("Sales", "Amount"));
+        let falling = modify("descending", "", "", json!([count]));
+        let best = |limit: i64| {
+            let rows = json!([every, literal(json!(limit)), falling]);
+            over("sum_values", total(), &modify("top_values", "", "", rows))
+        };
+        let large = json!([every, compare("gt", total(), literal(json!(10)))]);
+        let large = modify("filter_values", "", "", large);
+        let place = json!([count, count, every]);
+        let rows = run(
+            json!([month]),
+            json!([]),
+            &[
+                ("first", best(1)),
+                ("second", best(2)),
+                ("large", over("sum_values", total(), &large)),
+                ("place", modify("rank_values", "", "desc_skip", place)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Month":"01","first":11,"second":35,"large":31,"place":1},
+                {"Month":"02","first":11,"second":35,"large":31,"place":2},
+                {"Month":"03","first":11,"second":35,"large":31,"place":2}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn iterated_rows_see_their_value_and_the_outer_context() {
+        let color = field("Product", "Color");
+        let month = field("Date", "Month");
+        let outer = modify("outer_context", "", "", json!([total()]));
+        let rest = compare("sub", outer, total());
+        let current = modify("row_value", "", "", json!([month]));
+        let january = compare("eq", current, literal(json!("01")));
+        let january = json!({"kind":"conditional","children":[january,total(),literal(json!(0))]});
+        let named = |name: &str| {
+            let mut test = compare("eq", color.clone(), literal(json!(name)));
+            test["data_type"] = json!("string");
+            let part = modify("replace_filter", "", "", json!([total(), test]));
+            modify("total", "", "", json!([part, literal(json!(null))]))
+        };
+        let rows = run(
+            json!([color]),
+            json!([]),
+            &[
+                ("rest", over("max_values", rest, &month)),
+                ("january", over("sum_values", january, &month)),
+                ("cased", named("RED")),
+                ("missing", named("green")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","rest":20,"january":10,"cased":30,"missing":null},
+                {"Color":"blue","rest":4,"january":1,"cased":30,"missing":null}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn rounded_values_move_away_from_zero_and_undefined_ones_fail() {
+        let color = field("Product", "Color");
+        let share = compare("div", total(), literal(json!(8)));
+        let rounded =
+            json!({"kind":"func","name":"round","op":"away","children":[share,literal(json!(2))]});
+        let fixed = |digits: i64, factor: i64| {
+            let children = json!([share, literal(json!(digits)), literal(json!(factor))]);
+            modify("fixed_text", "", "", children)
+        };
+        let guarded = |op: &str| {
+            let test = compare(op, total(), literal(json!(0)));
+            let undefined = modify("unavailable", "", "", json!([literal(json!(null))]));
+            json!({"kind":"conditional","children":[test,total(),undefined]})
+        };
+        let rows = run(
+            json!([color]),
+            json!([]),
+            &[
+                ("rounded", rounded),
+                ("text", fixed(2, 1)),
+                ("percent", fixed(0, 100)),
+                ("guarded", guarded("gt")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","rounded":3.75,"text":"3.75","percent":"375","guarded":30},
+                {"Color":"blue","rounded":0.63,"text":"0.63","percent":"63","guarded":5}
+            ])
+        );
+        let failed = run(json!([]), json!([]), &[("guarded", guarded("lt"))]).await;
+        assert!(failed.is_none());
+    }
+
+    #[tokio::test]
+    async fn listed_values_are_reduced_ranked_and_cut() {
+        let color = field("Product", "Color");
+        let listed = |name: &str| {
+            let parts = json!([total(), literal(json!(7)), literal(json!(null))]);
+            modify(name, "", "", parts)
+        };
+        let place = json!([total(), total(), literal(json!(7)), literal(json!(20))]);
+        let word = json!({"kind":"func","name":"to_string","children":[literal(json!("abcd"))]});
+        let count = agg("count", field("Sales", "Amount"));
+        let cut = json!({"kind":"func","name":"substring","op":"counted",
+            "children":[word,literal(json!(0)),count]});
+        let last = agg("max", field("Sales", "Day"));
+        let part = |name: &str| json!({"kind":"func","name":name,"children":[last]});
+        let rows = run(
+            json!([color]),
+            json!([]),
+            &[
+                ("largest", listed("largest")),
+                ("smallest", listed("smallest")),
+                ("mean", listed("mean")),
+                ("place", modify("rank_listed", "", "desc", place)),
+                ("cut", cut),
+                ("month", part("month")),
+                ("hour", part("hour")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","largest":30,"smallest":7,"mean":18.5,"place":1,"cut":"ab","month":2,"hour":0},
+                {"Color":"blue","largest":7,"smallest":5,"mean":6.0,"place":3,"cut":"ab","month":3,"hour":0}
+            ])
+        );
+        let mixed = json!([total(), total(), literal(json!(0)), literal(json!(null))]);
+        let mixed = modify("rank_listed", "", "desc", mixed);
+        let failed = run(json!([]), json!([]), &[("place", mixed)]).await;
+        assert!(failed.is_none());
+    }
+
+    #[tokio::test]
+    async fn grouped_rows_of_the_visual_are_ranked_and_searched() {
+        let color = field("Product", "Color");
+        let month = field("Date", "Month");
+        let pairs = modify("table_values", "Sales", "selected", json!([color, month]));
+        let falling = modify("descending", "", "", json!([total()]));
+        let best = modify(
+            "top_values",
+            "",
+            "",
+            json!([pairs, literal(json!(2)), falling]),
+        );
+        let current = modify(
+            "selected_value",
+            "",
+            "",
+            json!([color, literal(json!(null))]),
+        );
+        let current = modify("outer_context", "", "", json!([current]));
+        let same = compare("eq", modify("row_value", "", "", json!([color])), current);
+        let found = modify("filter_values", "", "", json!([best, same]));
+        let rows = run(
+            json!([color]),
+            json!([{"op":"in","expression":month,"values":["01","02"]}]),
+            &[
+                ("found", over("sum_values", literal(json!(1)), &found)),
+                ("best", over("min_values", total(), &best)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            json!([
+                {"Color":"red","found":2,"best":10},
+                {"Color":"blue","found":null,"best":10}
+            ])
+        );
+    }
+}

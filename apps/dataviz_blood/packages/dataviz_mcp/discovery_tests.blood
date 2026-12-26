@@ -1,0 +1,172 @@
+namespace dv.dataviz_mcp
+
+priv const AUTHORING_PAIR: (str, str) = ("preview_operations", "request_authoring_proposal")
+
+priv fn look(all: Vec<Tool>, args: std.json.Value) -> std.json.Value fails { ToolFailure } { search_tools(all, args, .Compact)? }
+
+priv fn ask(query: str) -> std.json.Value { single("query", text(query)) }
+
+priv fn reversed(tools: Vec<Tool>) -> Vec<Tool> { [tools[tools.len() - 1 - i].clone() for i in 0..tools.len()] }
+
+priv fn only(tool: Tool) -> std.json.Value { single("tools", list([tool.to_json()])) }
+
+priv fn same_tool(left: Tool, right: Tool) -> bool { same_json(left.to_json(), right.to_json()) }
+
+test "the compact catalog keeps original tools in fixed order and declares wrapper risks" {
+    let all = reversed(business_tools())
+    let compact = profile_tools(all, .Compact)
+    assert compact.len() == 9
+    let direct: Vec<str> = ["inspect_project", "analysis_context", "analysis_query", "preview_operations", "request_authoring_proposal", "knowledge_search"]
+    for i in 0..direct.len() {
+        let original = named(all, direct[i])
+        let expected = if direct[i] == AUTHORING_PAIR.0 || direct[i] == AUTHORING_PAIR.1 { brief_authoring(original) } else { original }
+        assert same_tool(compact[i], expected)
+    }
+    let search = compact[6].to_json()
+    assert text_at(search, "name") == "tool_search" && at(search, "inputSchema.additionalProperties") == flag(false)
+    assert same(at(search, "inputSchema.required"), r#"["query"]"#)
+    assert same(at(search, "inputSchema.properties.limit"), r#"{"type":"integer","minimum":1,"maximum":3,"default":3}"#)
+    assert compact[6].read_only
+    let call = compact[7].to_json()
+    assert text_at(call, "name") == "tool_call" && at(call, "inputSchema.additionalProperties") == flag(false)
+    assert same(at(call, "inputSchema.required"), r#"["name","arguments"]"#)
+    assert text_at(call, "inputSchema.properties.arguments.type") == "object"
+    assert !compact[7].read_only && compact[7].destructive && !compact[7].idempotent
+}
+
+test "the adaptive catalog is bounded and search restores full definitions" {
+    let all = business_tools()
+    let adaptive = profile_tools(all, .Adaptive)
+    assert list([tool.to_json() for tool in adaptive]).encode().len() < 6000
+    for name in ["analysis_context", "analysis_query"] {
+        let original = named(all, name)
+        let advertised = named(adaptive, name)
+        assert !same_tool(advertised, original)
+        assert same_json(at(advertised.to_json(), "annotations"), at(original.to_json(), "annotations"))
+        assert at(advertised.input_schema, "additionalProperties") == flag(false)
+        assert same_json(at(advertised.input_schema, "required"), at(original.input_schema, "required"))
+        assert keys_of(at(advertised.input_schema, "properties")) == keys_of(at(original.input_schema, "properties"))
+        let found = search_tools(all, with_member(ask(name), "detail", text("full")), .Adaptive)?
+        assert same_json(found, only(original))
+    }
+}
+
+test "compact authoring tools keep the brief and search restores typed operations" {
+    let all = business_tools()
+    let compact = profile_tools(all, .Compact)
+    for name in [AUTHORING_PAIR.0, AUTHORING_PAIR.1] {
+        let original = named(all, name)
+        let advertised = named(compact, name)
+        assert !same_tool(advertised, original)
+        let typed = at(original.input_schema, "properties")
+        let brief = at(advertised.input_schema, "properties")
+        let restored = advertised.clone()
+        restored.input_schema = with_member(restored.input_schema, "properties", typed.clone())
+        assert same_tool(restored, original)
+        assert keys_of(typed) == keys_of(brief)
+        for key in ["semantic_ops", "presentation_ops", "interaction_ops"] {
+            assert same(at(brief, "$key.anyOf"), r#"[{"type":"array","items":{"type":"object"}},{"type":"null"}]"#)
+            assert has(at(brief, key), "default") && at(brief, "$key.default") is .Null
+            let description = text_at(brief, "$key.description")
+            let fields = at(typed, "$key.anyOf.0.items.properties")
+            for field in ["kind", "target"] {
+                let values = items_of(at(fields, "$field.enum"))
+                assert !values.is_empty()
+                for value in values { assert value is .Str { value: held } && description.contains(held) }
+            }
+            if key == "presentation_ops" {
+                assert description.contains("search_visual_capabilities(intent=...)") && description.contains("page_id?")
+                assert same(at(fields, "page_id"), r#"{"type":["string","null"]}"#)
+            }
+        }
+        assert same_json(look(all, with_member(ask(name), "detail", text("full")))?, only(original))
+    }
+}
+
+test "exact lookup round trips every definition and excludes wrappers" {
+    let all = business_tools()
+    assert all.len() == 38
+    for tool in all { assert same_json(look(all, ask(tool.name))?, only(tool)) }
+    let compact = profile_tools(all, .Compact)
+    for i in 6..compact.len() { all.push(compact[i].clone()) }
+    for query in ["tool_search", "tool_call", "tool_chain", "unknown_xyz"] { assert same(look(all, ask(query))?, r#"{"tools":[]}"#) }
+}
+
+test "keyword search is bounded and independent of catalog order" {
+    let all = business_tools()
+    let result = look(all, ask("bookmarks"))?
+    assert items_of(at(result, "tools")).len() == 1 && text_at(result, "tools.0.name") == "manage_bookmarks"
+    assert items_of(at(look(all, ask("analysis"))?, "tools")).len() == 3
+    let turned = reversed(all)
+    assert same_json(look(turned, ask("Marcadores"))?, result)
+    for (query, expected) in [
+        ("compartir marcador", "manage_bookmarks"),
+        ("editar vista guardada", "manage_bookmarks"),
+        ("list saved views", "manage_bookmarks"),
+        ("crear un tablero", "analysis_propose_dashboard"),
+        ("delete bookmark", "manage_bookmarks"),
+        ("espacios de trabajo", "workspace_explorer"),
+        ("actualización programada", "refresh_monitor"),
+        ("métricas", "knowledge_assets"),
+        ("crear proyecto", "manage_projects"),
+        ("importar tableau", "import_dashboard"),
+        ("exportar tablero", "export_dashboard"),
+        ("comparar versiones", "versions"),
+        ("indexar documento", "manage_knowledge"),
+        ("fuentes de datos", "tabular_sources_list"),
+        ("descomposición", "analysis_decomposition"),
+        ("primera página del informe", "runtime_state_get"),
+        ("CSV preview rename column", "manage_data_sources"),
+        ("migrated database", "migrated_connections"),
+        ("conexiones", "inspect_connections"),
+        ("permissions effective role", "inspect_permissions"),
+        ("import job status", "job_status_get"),
+        ("change member role", "manage_members"),
+        ("cambiar rol de usuario", "manage_members"),
+        ("sources dataset rows count", "tabular_sources_list"),
+        ("aprobar publicación", "manage_publication"),
+        ("activate publication", "manage_publication"),
+    ] {
+        let found = look(turned, with_member(ask(query), "limit", number(1)))?
+        assert items_of(at(found, "tools")).len() == 1
+        assert text_at(found, "tools.0.name") == expected
+    }
+}
+
+test "malformed queries and limits fail closed" {
+    let nothing: Vec<Tool> = []
+    assert (try look(nothing, doc(r#"{"query":"version","limit":50}"#))).is_ok()
+    for args in [doc("{}"), doc(r#"{"query":null}"#), ask("   "), ask("a\nb"), ask("x".repeat(129)), doc(r#"{"query":"bookmarks","extra":true}"#)] {
+        assert (try look(nothing, args)) is .Err(problem) && problem.code == "MCP_INVALID_ARGUMENT"
+    }
+    for limit in ["0", "-1", "1.5", "\"2\"", "null"] {
+        let args = with_member(ask("version"), "limit", doc(limit))
+        assert (try look(nothing, args)) is .Err(problem) && problem.code == "MCP_INVALID_ARGUMENT"
+    }
+}
+
+test "operation properties match the authoring parsers" {
+    let message = doc(r#"{"type":"string","default":"","description":"Proposal message."}"#)
+    let properties = operation_properties(single("message", message.clone()))
+    assert text_at(properties, "project_id.type") == "string" && same_json(at(properties, "message"), message)
+    for (key, targets) in [
+        ("semantic_ops", r#"["entity","filter","metric","parameter","relationship","rls_intent"]"#),
+        ("presentation_ops", r#"["page","visual"]"#),
+        ("interaction_ops", r#"["page","global_filter"]"#),
+    ] {
+        let property = at(properties, key)
+        assert has(property, "default") && at(property, "default") is .Null
+        assert same(at(property, "anyOf.1"), r#"{"type":"null"}"#)
+        assert text_at(property, "anyOf.0.type") == "array"
+        let entry = at(property, "anyOf.0.items")
+        assert text_at(entry, "type") == "object" && at(entry, "additionalProperties") == flag(false)
+        assert same(at(entry, "required"), r#"["kind","target","name"]"#)
+        let fields = at(entry, "properties")
+        assert same(at(fields, "kind.enum"), r#"["add","update","remove"]"#)
+        assert same(at(fields, "target.enum"), targets)
+        assert same(at(fields, "name"), r#"{"type":"string","minLength":1}"#)
+        assert same(at(fields, "payload"), r#"{"type":["object","null"]}"#)
+        assert has(fields, "page_id") == (key == "presentation_ops")
+    }
+    assert text_at(properties, "presentation_ops.description").contains("search_visual_capabilities(intent=...)")
+}

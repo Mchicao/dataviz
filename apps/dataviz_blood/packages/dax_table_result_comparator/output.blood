@@ -1,0 +1,89 @@
+namespace dv.dax_table_result_comparator
+
+priv struct Ranked {
+    rank: str
+    value: std.json.Value
+}
+
+priv fn sorted(mut rows: Vec<Ranked>) -> Vec<std.json.Value> {
+    rows.sort_by(|a: Ranked, b: Ranked| a.rank.cmp(b.rank))
+    let out: Vec<std.json.Value> = []
+    for row in rows { out.push(row.value.clone()) }
+    out
+}
+
+priv fn difference(a: Table, b: Table, mut work: dv.dax_result_comparator.Work) -> Vec<std.json.Value> fails { dv.dax_result_comparator.Error } {
+    let out: Vec<Ranked> = []
+    for row in a.rows {
+        dv.dax_result_comparator.tick(mut work)?
+        if !b.index.contains(row.id) {
+            out.push(Ranked { rank: repr_group(row.key), value: list(row.key) })
+        }
+    }
+    sorted(mut out)
+}
+
+priv fn mismatches(req: Request, a: Table, b: Table, first_expected: bool, mut info: Report, mut work: dv.dax_result_comparator.Work) -> Vec<std.json.Value> fails { dv.dax_result_comparator.Error } {
+    let out: Vec<Ranked> = []
+    for row in a.rows {
+        dv.dax_result_comparator.tick(mut work)?
+        let .Some(i) = b.index.get_cloned(row.id) else { continue }
+        info.checked += 1
+        if !same_value(req, row.value, b.rows[i].value)? {
+            let item = std.json.object()
+            item.push("group", list(row.key))
+            item.push("expected", if first_expected { row.value } else { b.rows[i].value })
+            item.push("actual", if first_expected { b.rows[i].value } else { row.value })
+            out.push(Ranked { rank: repr_group(row.key), value: item.finish() })
+        }
+    }
+    sorted(mut out)
+}
+
+priv struct Changes {
+    missing: Vec<std.json.Value>
+    extra: Vec<std.json.Value>
+    mismatches: Vec<std.json.Value>
+}
+
+priv fn response(req: Request, info: Report, changes: Changes, expected: Table, actual: Table, cause: Option<str>) -> std.json.Value {
+    let ok = changes.missing.is_empty() && changes.extra.is_empty() && changes.mismatches.is_empty()
+        && expected.duplicates.is_empty() && actual.duplicates.is_empty() && info.malformed.is_empty()
+    let status = if cause.is_some() { "not_evaluable" } else if ok { "match" } else { "mismatch" }
+    let out = std.json.object()
+    out.push("visual_id", .Str(req.id.clone()))
+    out.push("measure", .Str(req.measure.clone()))
+    out.push("status", .Str(status))
+    out.push("cause", if cause is .Some(s) { std.json.Value.Str(s.clone()) } else { std.json.Value.Null })
+    out.push("expected_rows", std.json.Value.from_u64(info.count))
+    out.push("actual_rows", std.json.Value.from_u64(req.actual_rows))
+    out.push("checked_values", std.json.Value.from_u64(info.checked))
+    out.push("missing_groups", list(changes.missing))
+    out.push("extra_groups", list(changes.extra))
+    out.push("ignored_blank_extra_groups", list([]))
+    out.push("key_type_coercions", list(info.coercions))
+    out.push("case_surrogate_coercions", list(info.surrogates))
+    out.push("value_mismatches", list(changes.mismatches))
+    if cause.is_none() {
+        out.push("duplicate_expected_groups", list(expected.duplicates))
+        out.push("duplicate_actual_groups", list(actual.duplicates))
+        out.push("malformed_rows", list(info.malformed))
+        out.push("ignored_forecast_rows", std.json.Value.from_u64(info.ignored))
+    }
+    out.finish()
+}
+
+priv fn unavailable(req: Request, cause: str) -> std.json.Value {
+    response(req, report(), Changes { missing: [], extra: [], mismatches: [] }, table(), table(), .Some(cause.clone()))
+}
+
+priv fn finish(req: Request, expected: Table, actual: Table, mut info: Report, mut work: dv.dax_result_comparator.Work) -> std.json.Value fails { dv.dax_result_comparator.Error } {
+    let missing = difference(expected, actual, mut work)?
+    let extra = difference(actual, expected, mut work)?
+    let values = if expected.rows.len() < actual.rows.len() {
+        mismatches(req, expected, actual, true, mut info, mut work)?
+    } else {
+        mismatches(req, actual, expected, false, mut info, mut work)?
+    }
+    response(req, info, Changes { missing, extra, mismatches: values }, expected, actual, .None)
+}

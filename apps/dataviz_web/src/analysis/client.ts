@@ -12,7 +12,7 @@ const Evidence = Schema.Struct({
   content_hash: Schema.String,
   query_ref: Schema.NullOr(Schema.String),
 });
-export const AnalysisSnapshotSchema = Schema.Struct({
+const AnalysisSnapshotSchema = Schema.Struct({
   schema_version: Schema.Literal('1.0.0'),
   snapshot_id: Schema.NonEmptyString,
   tenant_id: Schema.NonEmptyString,
@@ -43,7 +43,7 @@ const PresentationOperationSchema = Schema.Struct({
   kind: Schema.Literals(['add', 'update', 'remove']), target: Schema.Literals(['page', 'visual']),
   name: Schema.NonEmptyString, page_id: Schema.NullOr(Schema.String), payload: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)),
 });
-export const DashboardProposalSchema = Schema.Struct({
+const DashboardProposalSchema = Schema.Struct({
   snapshot_id: Schema.NonEmptyString,
   preview: Schema.Struct({ project_id: Schema.NonEmptyString, base_version: Schema.Finite, base_checksum: Schema.String, candidate_checksum: Schema.String, semantic_diff: Schema.Unknown, presentation_operations: Schema.Array(PresentationOperationSchema), interaction_operations: Schema.Array(Schema.Unknown), cost_report: ProposalCostSchema }),
   proposal: Schema.Struct({ proposal_id: Schema.NonEmptyString, project_id: Schema.NonEmptyString, status: Schema.Literals(['pending', 'approved', 'rejected']), proposal_sha256: Schema.String, base_checksum: Schema.String, message: Schema.String, persisted: Schema.Boolean, cost_report: ProposalCostSchema, origin: Schema.optional(Schema.String) }),
@@ -85,7 +85,7 @@ export interface AnalysisConnection {
   readonly versionId?: string;
   readonly fetchImpl?: RuntimeFetch;
 }
-export interface FieldExpression { readonly kind: 'field_ref'; readonly name: string }
+interface FieldExpression { readonly kind: 'field_ref'; readonly name: string }
 export type Aggregation = 'none' | 'sum' | 'avg' | 'count' | 'min' | 'max';
 interface AggregateExpression { readonly kind: 'agg'; readonly name: Exclude<Aggregation, 'none'>; readonly children: readonly [FieldExpression] }
 export interface AnalysisQuery {
@@ -159,6 +159,14 @@ function checkedSnapshot(snapshot: AnalysisSnapshot, connection: AnalysisConnect
     throw new Error('El resultado no cumple el contrato de análisis: hash, vigencia o evidencias inválidas.');
   }
   return snapshot;
+}
+
+export async function openAnalysis(connection: AnalysisConnection, id: string, signal?: AbortSignal): Promise<AnalysisSnapshot> {
+  const ref = id.trim();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(ref)) {throw new Error('Identificador de análisis inválido.');}
+  const result = checkedSnapshot(await requestProjectJson(connection, `/analysis/${ref}`, AnalysisSnapshotSchema, undefined, signal), connection);
+  if (result.snapshot_id !== ref) {throw new Error('El resultado no corresponde al análisis solicitado.');}
+  return result;
 }
 
 export async function runAnalysis(connection: AnalysisConnection, query: AnalysisQuery, signal?: AbortSignal): Promise<AnalysisSnapshot> {

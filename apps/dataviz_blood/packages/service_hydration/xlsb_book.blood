@@ -1,0 +1,277 @@
+namespace dv.service_hydration
+
+priv const MAX_REPEATED_TEXT: u64 = 1073741824
+
+pub struct XlsbBook {
+    priv archive: zip.Archive
+    priv paths: std.BTreeMap<str, u64>
+    priv sheets: Vec<NamedSheet>
+    priv strings: Vec<str>
+    priv formats: Vec<CellFormat>
+    priv from_1904: bool
+}
+
+pub fn XlsbBook.open(data: [u8]) -> XlsbBook fails { SheetFault } {
+    if has_encrypted_package(data) { fail sheet_fault("Workbook is password protected") }
+    let archive = open_archive(data) catch { problem => fail plain_archive_fault(problem) }
+    let paths = std.BTreeMap.new<str, u64>()
+    let entries = archive.entries()
+    for i in 0..entries.len { paths.insert(part_key(entries[i].path), i) }
+    let book = XlsbBook { archive, paths, sheets: [], strings: [], formats: [], from_1904: false }
+    book.read_strings()?
+    book.read_styles()?
+    let relations = book.read_relations()?
+    book.read_workbook(relations)?
+    book
+}
+
+priv fn XlsbBook.records(book: XlsbBook, path: str) -> Option<BinaryRecords> fails { SheetFault } {
+    let .Some(at) = book.paths.get_cloned(part_key(path)) else { return .None }
+    .Some(BinaryRecords.new(read_part(book.archive, at)?))
+}
+
+priv fn part_missing(path: str) -> SheetFault { sheet_fault("File not found: '$path'") }
+
+priv fn XlsbBook.read_strings(mut book: XlsbBook) fails { SheetFault } {
+    let .Some(records) = book.records("xl/sharedStrings.bin")? else { return }
+    let _ = records.find(0x9f, [])?
+    records.need(8, "BrtBeginSst")?
+    let count = records.u32(4).to_u64()
+    for _ in 0..count {
+        let _ = records.find(0x13, [SkippedBlock { start: 0x23, end: 0x24 }])?
+        records.need(1, "BrtSSTItem")?
+        let size = records.buffer.len()
+        let item = records.wide(1, size)?
+        book.strings.push(item.text.clone())
+    }
+}
+
+priv fn XlsbBook.read_styles(mut book: XlsbBook) fails { SheetFault } {
+    let .Some(records) = book.records("xl/styles.bin")? else { return }
+    let formats = std.BTreeMap.new<u16, CellFormat>()
+    while true {
+        match records.kind()? {
+            0x267 => {
+                let _ = records.fill()?
+                records.need(4, "BrtBeginFmts")?
+                let count = records.u32(0).to_u64()
+                for _ in 0..count {
+                    let _ = records.find(0x2c, [])?
+                    records.need(2, "BrtFmt")?
+                    let size = records.buffer.len()
+                    let code = records.u16(0)
+                    formats.insert(code, custom_format(records.wide(2, size)?.text))
+                }
+            }
+            0x269 => {
+                let _ = records.fill()?
+                records.need(4, "BrtBeginCellXFs")?
+                let count = records.u32(0).to_u64()
+                for _ in 0..count {
+                    let _ = records.find(0x2f, [])?
+                    records.need(4, "BrtXF")?
+                    let code = records.u16(2)
+                    let builtin = format_of_code(code.to_u64())
+                    book.formats.push(if builtin is .Other { formats.get_cloned(code) ?? CellFormat.Other } else { builtin })
+                }
+                return
+            }
+            _ => {}
+        }
+        records.buffer.clear()
+    }
+}
+
+priv fn XlsbBook.read_relations(book: XlsbBook) -> std.BTreeMap<str, str> fails { SheetFault } {
+    let out = std.BTreeMap.new<str, str>()
+    let .Some(at) = book.archive.find("xl/_rels/workbook.bin.rels") else { return out }
+    let reader = QuickXml.new(read_part(book.archive, at)?)
+    while true {
+        match reader.next()? {
+            .Start if reader.named("Relationship") => read_relation(reader, mut out)?
+            .Eof => return out
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn read_relation(reader: QuickXml, mut out: std.BTreeMap<str, str>) fails { SheetFault } {
+    let id: Option<str> = .None
+    let target: Option<str> = .None
+    let found: u64 = 0
+    let attributes = reader.attributes()
+    for item in attributes.items {
+        if item.name == "Id" {
+            id = .Some(item.value.clone())
+            found += 1
+        } else if item.name == "Target" {
+            target = .Some(item.value.clone())
+            found += 1
+        }
+        if found == 2 { break }
+    }
+    if found < 2 { attributes.check()? }
+    if id is .Some(key) && target is .Some(raw) { out.insert(key.clone(), decode_attribute(raw)?) }
+}
+
+priv fn XlsbBook.read_sheet_entry(mut book: XlsbBook, mut records: BinaryRecords, size: u64, relations: std.BTreeMap<str, str>) fails { SheetFault } {
+    let name = "BrtBundleSh"
+    check_length(name, size, 12)?
+    if records.u32(8) == 0xffffffff { return }
+    let id_end = 12 + records.u32(8).to_u64() * 2
+    check_length(name, size, id_end)?
+    let id = utf16_text(records.buffer.view_range(12, id_end))
+    let .Some(target) = relations.get_cloned(id) else { fail sheet_fault("Unrecognized sheet relationship id: $id") }
+    let path = "xl/$target"
+    let state = records.u32(0)
+    if state > 2 { fail sheet_fault("Unrecognized BoundSheet8:hsState: $state") }
+    let parts = std.text.split(path, "/")
+    match parts[1] {
+        "worksheets" | "chartsheets" | "dialogsheets" | "macrosheets" => {}
+        _ => fail sheet_fault("Unrecognized BoundSheet8:dt: $path")
+    }
+    let title = records.wide(id_end, size)?
+    book.sheets.push(NamedSheet { name: title.text.clone(), path })
+}
+
+priv fn extern_count(records: BinaryRecords) -> u64 fails { SheetFault } {
+    records.need(4, "BrtExternSheet")?
+    let room = records.buffer.len() - 4
+    let wanted = records.u32(0).to_u64()
+    let whole = room / 12
+    let rest = room % 12
+    if wanted <= whole || rest == 0 { return std.num.min(wanted, whole) }
+    if rest < 8 { fail record_length("BrtExternSheet", records.buffer.len()) }
+    whole + 1
+}
+
+priv fn check_name(mut records: BinaryRecords, size: u64, sheets: u64) fails { SheetFault } {
+    if size < 9 { fail short_name_record(size) }
+    let name = records.wide(9, size)?
+    let from = 13 + name.size
+    if size < from { fail short_name_record(size) }
+    let to = from + records.u32(from - 4).to_u64()
+    if size < to { fail short_name_record(size) }
+    check_formula(records.buffer.view_range(from, to), NameFormula { record: size, sheets }, 0)?
+}
+
+priv fn XlsbBook.read_workbook(mut book: XlsbBook, relations: std.BTreeMap<str, str>) fails { SheetFault } {
+    let path = "xl/workbook.bin"
+    let .Some(records) = book.records(path)? else { fail part_missing(path) }
+    while true {
+        let kind = records.kind()?
+        let size = records.fill()?
+        if kind == 0x90 { break }
+        if kind == 0x99 {
+            check_length("BrtWbProp", size, 1)?
+            book.from_1904 = records.buffer[0] & 1 != 0
+        } else if kind == 0x9c {
+            book.read_sheet_entry(mut records, size, relations)?
+        }
+        records.buffer.clear()
+    }
+    let sheets: u64 = 0
+    while true {
+        match records.kind()? {
+            0x16a => {
+                let _ = records.fill()?
+                sheets = extern_count(records)?
+            }
+            0x27 => {
+                let size = records.fill()?
+                check_name(mut records, size, sheets)?
+            }
+            0x9d | 0x225 | 0x18d | 0x180 | 0x9a | 0x252 | 0x229 | 0x9b | 0x84 => return
+            _ => { let _ = records.fill()? }
+        }
+    }
+}
+
+pub fn XlsbBook.sheet_names(book: XlsbBook) -> Vec<str> {
+    let out: Vec<str> = []
+    for sheet in book.sheets { out.push(sheet.name.clone()) }
+    out
+}
+
+priv fn XlsbBook.format(book: XlsbBook, records: BinaryRecords) -> CellFormat {
+    let index = (records.u32(4) & 0xffffff).to_u64()
+    if index < book.formats.len() { book.formats[index] } else { .Other }
+}
+
+priv fn XlsbBook.packed_number(book: XlsbBook, records: BinaryRecords) -> Cell {
+    let raw = records.u32(8)
+    let format = book.format(records)
+    let is_hundredth = raw & 1 != 0
+    let bits = raw & 0xfffffffc
+    if raw & 2 != 0 {
+        let value = (bits >> 2).to_i64() - (if bits >> 31 != 0 { 0x40000000 } else { 0 })
+        return if is_hundredth { number_cell(value.to_f64() / 100.0, format, book.from_1904) } else { whole_cell(value, format, book.from_1904) }
+    }
+    let value = std.f64.from_bits(bits.to_u64() << 32)
+    number_cell(if is_hundredth { value / 100.0 } else { value }, format, book.from_1904)
+}
+
+priv fn xlsb_error_cell(code: u8) -> Cell fails { SheetFault } {
+    if !is_formula_error(code) { fail sheet_fault("Unsupported Cell Error code ${hex_number(code.to_u64(), true)}") }
+    error_cell(code)?
+}
+
+priv fn least_cell_length(kind: u16) -> u64 {
+    match kind {
+        0x00 => 4
+        0x02 | 0x07 => 12
+        0x03 | 0x04 | 0x0a | 0x0b => 9
+        0x05 | 0x09 => 16
+        0x06 | 0x08 => 8
+        _ => 0
+    }
+}
+
+priv fn XlsbBook.cell_value(book: XlsbBook, mut records: BinaryRecords, kind: u16, size: u64) -> Option<Cell> fails { SheetFault } {
+    match kind {
+        0x02 => .Some(book.packed_number(records))
+        0x03 | 0x0b => .Some(xlsb_error_cell(records.buffer[8])?)
+        0x04 | 0x0a => .Some(.Bool { value: records.buffer[8] != 0 })
+        0x05 | 0x09 => .Some(number_cell(std.f64.from_bits(u64_at(records.buffer.view_of(), 8)), book.format(records), book.from_1904))
+        0x06 | 0x08 => .Some(.Text { value: records.wide(8, size)?.text })
+        0x07 => {
+            let index = records.u32(8).to_u64()
+            if index >= book.strings.len() { fail sheet_fault("Unrecognized shared string index: $index") }
+            .Some(.Text { value: book.strings[index].clone() })
+        }
+        _ => .None
+    }
+}
+
+pub fn XlsbBook.sheet(book: XlsbBook, name: str) -> Sheet fails { SheetFault } {
+    let path: Option<str> = .None
+    for sheet in book.sheets { if path.is_none() && sheet.name == name { path = .Some(sheet.path.clone()) } }
+    let .Some(wanted) = path else { fail sheet_fault("Worksheet '$name' not found") }
+    let .Some(records) = book.records(wanted)? else { fail part_missing(wanted) }
+    let size = records.find(0x94, [])?
+    check_length("BrtWsDim", size, 16)?
+    let blocks = [SkippedBlock { start: 0x85, end: 0x86 }, SkippedBlock { start: 0x25, end: 0x26 }, SkippedBlock { start: 0x186, end: 0x187 }]
+    let _ = records.find(0x91, blocks)?
+    let cells: Vec<PlacedCell> = []
+    let row: u32 = 0
+    let text: u64 = 0
+    while true {
+        let kind = records.kind()?
+        let length = records.fill()?
+        check_length("cell", length, least_cell_length(kind))?
+        if kind == 0x92 { break }
+        if kind == 0 {
+            row = records.u32(0)
+            if row > 0x100000 { break }
+            continue
+        }
+        let .Some(value) = book.cell_value(mut records, kind, length)? else { continue }
+        if value is .Text { value: shown } {
+            text += shown.len()
+            if text > MAX_REPEATED_TEXT { fail sheet_fault("Repeated text is larger than $MAX_REPEATED_TEXT bytes") }
+        }
+        cells.push(PlacedCell { row, column: records.u32(0), value })
+    }
+    place_cells(move cells)?
+}

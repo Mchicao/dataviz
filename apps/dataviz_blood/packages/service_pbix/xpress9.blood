@@ -1,0 +1,202 @@
+namespace dv.service_pbix
+
+priv const X9_MAGIC: u32 = 0x4e86d72a
+priv const X9_HEADER_BYTES: u64 = 32
+priv const X9_HEADER_BITS: u64 = 256
+priv const X9_LOOKAHEAD: u64 = 64
+priv const X9_BUFFER_BYTES: u64 = 6291456
+priv const X9_SYMBOL_ALPHABET: u64 = 704
+priv const X9_LENGTH_ALPHABET: u64 = 256
+priv const X9_LITERALS: u64 = 256
+priv const X9_LONG_LENGTH: u64 = 232
+
+@derive(Copy, Eq)
+priv enum Xpress9Phase {
+    Session
+    Block
+    Tables
+}
+
+@derive(Copy, Eq)
+priv struct Xpress9Shape {
+    window_log: u64
+    recent: u64
+    min_match: u64
+    min_recent: u64
+}
+
+pub struct Xpress9Decoder {
+    priv phase: Xpress9Phase
+    priv failed: bool
+    priv pending: Vec<u8>
+    priv shape: Xpress9Shape
+    priv signature: u32
+    priv block_index: u32
+    priv table_bits: u64
+    priv encoded_bits: u64
+    priv plain_bytes: u64
+    priv history: u64
+}
+
+pub fn Xpress9Decoder.new(history: u64) -> Xpress9Decoder {
+    Xpress9Decoder {
+        phase: .Session, failed: false, pending: [], shape: Xpress9Shape { window_log: 0, recent: 0, min_match: 0, min_recent: 0 },
+        signature: 0, block_index: 0, table_bits: 0, encoded_bits: 0, plain_bytes: 0, history,
+    }
+}
+
+pub fn Xpress9Decoder.decode_chunk(mut decoder: Xpress9Decoder, input: [u8], expected: u64, mut out: Vec<u8>) fails { PbixModelError } {
+    if decoder.failed { fail codec_error() }
+    decoder.failed = true
+    decoder.step(input, expected, mut out)?
+    decoder.failed = false
+}
+
+priv fn Xpress9Decoder.read_header(mut decoder: Xpress9Decoder) fails { PbixModelError } {
+    let header = decoder.pending.view_of()
+    let flags = std.bytes.load_u32_le(header, 12)
+    let signature = std.bytes.load_u32_le(header, 20)
+    let shape = Xpress9Shape {
+        window_log: ((flags >> 13) & 7).to_u64() + 16, recent: ((flags >> 16) & 3).to_u64() * 2,
+        min_match: ((flags >> 18) & 1).to_u64() + 3, min_recent: ((flags >> 19) & 1).to_u64() + 2,
+    }
+    let first = decoder.phase == .Session
+    if std.bytes.load_u32_le(header, 0) != X9_MAGIC || std.bytes.load_u32_le(header, 16) != 0 || flags >> 20 != 0 || shape.recent > 4
+        || std.bytes.load_u32_le(header, 28) != std.hash.crc32c(header[0..28])
+        || std.bytes.load_u32_le(header, 24) != decoder.block_index || (!first && (signature != decoder.signature || shape != decoder.shape)) {
+        fail codec_error()
+    }
+    decoder.plain_bytes = std.bytes.load_u32_le(header, 4).to_u64()
+    decoder.encoded_bits = std.bytes.load_u32_le(header, 8).to_u64()
+    decoder.table_bits = (flags & 0x1fff).to_u64()
+    decoder.signature = signature
+    decoder.shape = shape
+    if decoder.encoded_bits <= decoder.table_bits + X9_HEADER_BITS { fail codec_error() }
+}
+
+priv fn Xpress9Decoder.step(mut decoder: Xpress9Decoder, input: [u8], expected: u64, mut out: Vec<u8>) fails { PbixModelError } {
+    let at: u64 = 0
+    if decoder.phase != .Tables {
+        let missing = X9_HEADER_BYTES - decoder.pending.len()
+        if missing > input.len {
+            decoder.pending.push_bytes(input)
+            if expected != 0 { fail codec_error() }
+            return
+        }
+        decoder.pending.push_bytes(input[0..missing])
+        at = missing
+        decoder.read_header()?
+        let first = decoder.phase == .Session
+        decoder.phase = .Tables
+        if first && expected == 0 {
+            if decoder.plain_bytes != 0 || at != input.len { fail codec_error() }
+            return
+        }
+    }
+    let total = (decoder.encoded_bits + 7) >> 3
+    let needed = std.num.min(X9_HEADER_BYTES + ((decoder.table_bits + 7) >> 3) + X9_LOOKAHEAD, total)
+    if needed > decoder.pending.len() + (input.len - at) {
+        decoder.pending.push_bytes(input[at..])
+        if expected != 0 { fail codec_error() }
+        return
+    }
+    if total - decoder.pending.len() != input.len - at || decoder.plain_bytes != expected { fail codec_error() }
+    let data = std.mem.take(mut decoder.pending)
+    data.push_bytes(input[at..])
+    data.push_bytes(ZERO_BLOCK[0..X9_PADDING])
+    let reader = BitReader { data, at: X9_HEADER_BITS, end: decoder.encoded_bits }
+    decoder.decode_block(mut reader, mut out)?
+    decoder.phase = .Block
+    decoder.block_index = if decoder.block_index == std.u32.MAX { 0 } else { decoder.block_index + 1 }
+}
+
+priv struct RecentOffsets {
+    last_match: bool
+    offsets: [u64; 4]
+}
+
+priv fn read_recent(mut reader: BitReader, shape: Xpress9Shape) -> RecentOffsets fails { PbixModelError } {
+    let recent = RecentOffsets { last_match: false, offsets: [0; 4] }
+    if shape.recent == 0 { return recent }
+    recent.last_match = reader.take(1)? == 1
+    for i in 0..shape.recent {
+        let bits = reader.take(5)?
+        if bits >= shape.window_log { fail codec_error() }
+        recent.offsets[i] = reader.take(bits)? + (1u64 << bits)
+    }
+    recent
+}
+
+priv fn RecentOffsets.promote(mut recent: RecentOffsets, slot: u64) -> u64 {
+    let offset = recent.offsets[slot]
+    let i = slot
+    while i > 0 {
+        recent.offsets[i] = recent.offsets[i - 1]
+        i -= 1
+    }
+    recent.offsets[0] = offset
+    offset
+}
+
+priv fn RecentOffsets.remember(mut recent: RecentOffsets, offset: u64) {
+    recent.offsets[3] = offset
+    let _ = recent.promote(3)
+}
+
+priv fn Xpress9Decoder.slide(mut decoder: Xpress9Decoder) fails { PbixModelError } {
+    let window = 1u64 << decoder.shape.window_log
+    if window > X9_BUFFER_BYTES { fail codec_error() }
+    decoder.history += X9_BUFFER_BYTES - window
+}
+
+priv fn read_length(mut reader: BitReader, lengths: CodeTable, short: u64) -> u64 fails { PbixModelError } {
+    if short < 15 { return short }
+    let length = lengths.decode(mut reader)?
+    if length >= X9_LONG_LENGTH {
+        let bits = length - X9_LONG_LENGTH
+        length = reader.take(bits)? + (1u64 << bits) + X9_LONG_LENGTH - 1
+    }
+    length + 15
+}
+
+priv fn Xpress9Decoder.decode_block(mut decoder: Xpress9Decoder, mut reader: BitReader, mut out: Vec<u8>) fails { PbixModelError } {
+    let shape = decoder.shape
+    let recent = read_recent(mut reader, shape)?
+    let symbols = read_code_table(mut reader, X9_SYMBOL_ALPHABET)?
+    let lengths = read_code_table(mut reader, X9_LENGTH_ALPHABET)?
+    if reader.at != X9_HEADER_BITS + decoder.table_bits { fail codec_error() }
+    let stop = out.len() + decoder.plain_bytes
+    let window = 1u64 << shape.window_log
+    while out.len() < stop {
+        if out.len() - decoder.history >= X9_BUFFER_BYTES { decoder.slide()? }
+        let symbol = symbols.decode(mut reader)?
+        if symbol < X9_LITERALS {
+            out.push(symbol.to_u8())
+            recent.last_match = false
+            continue
+        }
+        let slot = (symbol - X9_LITERALS) >> 4
+        let length = read_length(mut reader, lengths, symbol & 15)?
+        let offset: u64 = 0
+        if slot < shape.recent {
+            length += shape.min_recent
+            let index = if recent.last_match { slot + 1 } else { slot }
+            if index >= shape.recent { fail codec_error() }
+            offset = recent.promote(index)
+        } else {
+            length += shape.min_match
+            let bits = slot - shape.recent
+            offset = reader.take(bits)? + (1u64 << bits)
+            recent.remember(offset)
+        }
+        recent.last_match = true
+        let start = out.len()
+        if offset > start - decoder.history || length > stop - start { fail codec_error() }
+        while start + length > decoder.history + X9_BUFFER_BYTES {
+            if offset > window { fail codec_error() }
+            decoder.slide()?
+        }
+        repeat_from_history(mut out, offset, length)
+    }
+    if reader.at != reader.end { fail codec_error() }
+}

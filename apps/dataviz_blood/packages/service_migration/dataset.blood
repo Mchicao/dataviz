@@ -1,0 +1,56 @@
+namespace dv.service_migration
+
+@derive(Eq)
+pub struct DatasetColumn {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool
+}
+
+pub struct MaterializedDataset {
+    pub name: str
+    pub parquet_path: str
+    pub schema: Vec<DatasetColumn>
+    pub row_count: u64
+    pub aliases: std.BTreeMap<str, str>
+    pub omitted_columns: Vec<str> = []
+}
+
+pub struct FileIdentity {
+    pub sha256: str
+    pub bytes: u64
+}
+
+priv fn io_failure(error: std.sys.IoError) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.internal(std.text.show(error))
+}
+
+pub fn file_identity(path: str) -> FileIdentity needs { std.sys.Fs } fails { dv.service_core.ServiceError } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let digest = std.crypto.Sha256.new()
+        let size: u64 = 0
+        let chunk = std.bytes.Bytes.new()
+        while true {
+            chunk.clear()
+            let read = std.sys.Fs.read_at(file, size, 1048576, mut chunk)?
+            if read == 0 { break }
+            digest.update(chunk)
+            size += read
+        }
+        FileIdentity { sha256: std.enc.hex_32(digest.finish()), bytes: size }
+    } catch { error => fail io_failure(error) }
+}
+
+test "a file identity covers the whole file" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-identity") { dir =>
+            let path = join_path(dir, "data")
+            std.sys.Fs.write(path, std.slice.to_vec<u8>("abc"))?
+            let identity = file_identity(path)?
+            assert identity.sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            assert identity.bytes == 3
+        }?
+    }
+}

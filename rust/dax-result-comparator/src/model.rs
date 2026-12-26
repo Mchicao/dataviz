@@ -77,6 +77,15 @@ impl NumVal {
                 }
                 Ok(Self::Float(*f))
             }
+            JVal::Object(items) => match items.as_slice() {
+                [(key, JVal::Str(tag))] if key == "$nonfinite" => match tag.as_str() {
+                    "nan" => Ok(Self::Float(f64::NAN)),
+                    "inf" => Ok(Self::Float(f64::INFINITY)),
+                    "-inf" => Ok(Self::Float(f64::NEG_INFINITY)),
+                    _ => reject("invalid_numeric_scalar"),
+                },
+                _ => reject("invalid_numeric_scalar"),
+            },
             _ => reject("invalid_numeric_scalar"),
         }
     }

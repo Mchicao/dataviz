@@ -18,6 +18,12 @@ const ROLES: &[&str] = &[
     "filter_target",
     "target_metric",
     "comparison_metric",
+    "detail",
+    "path",
+    "small_multiple",
+    "play",
+    "min",
+    "max",
 ];
 const AGGS: &[&str] = &[
     "sum",
@@ -29,7 +35,7 @@ const AGGS: &[&str] = &[
     "median",
 ];
 
-const MAX_COMPILE_VISITS: usize = 100_000;
+const MAX_COMPILE_VISITS: usize = 10_000_000;
 const MAX_COMPILE_DEPTH: usize = 64;
 
 struct CompileBudget {
@@ -555,7 +561,7 @@ fn query(
     let mut projections = Map::new();
     let mut sort_by = Vec::new();
     let mut sorted_expressions = HashSet::new();
-    let mut sources = BTreeSet::new();
+    let mut read = BTreeSet::new();
     for binding in array(visual, "bindings") {
         let direction = match binding.get("sort_order") {
             None | Some(Value::Null) => None,
@@ -573,7 +579,7 @@ fn query(
             lookup,
             s(binding, "field_name"),
             &BTreeSet::new(),
-            &mut sources,
+            &mut read,
             budget,
             0,
         )?;
@@ -643,6 +649,7 @@ fn query(
             }
         }
     }
+    let mut sources = read.clone();
     let mut filters = Vec::new();
     for filter in array(model, "filters") {
         if !semantic_filter_applies(filter, s(visual, "visual_id"), semantic_scopes)? {
@@ -732,6 +739,8 @@ fn query(
                 "not_equals" => "ne",
                 "greater_than" => "gt",
                 "less_than" => "lt",
+                "greater_than_or_equals" => "gte",
+                "less_than_or_equals" => "lte",
                 op @ ("is_not_null" | "relative_date" | "in" | "not_in" | "between"
                 | "contains" | "not_contains" | "starts_with" | "not_starts_with"
                 | "ends_with" | "not_ends_with") => op,
@@ -773,10 +782,22 @@ fn query(
         .values()
         .map(|v| aggregated(lookup, v, &BTreeSet::new(), budget, 0))
         .collect::<Result<_>>()?;
-    let grouped = aggregate_flags.iter().any(|flag| *flag);
-    let Some(source) = dataviz_render_plan::query_source(&sources, grouped, &model["lookups"])
-    else {
-        return Err("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into());
+    let mut facts = Vec::new();
+    let source = match dataviz_render_plan::query_source(&sources, &model["lookups"]) {
+        Some(source) => source,
+        None if aggregate_flags.contains(&true) => {
+            let mut groups = BTreeSet::new();
+            for (expression, _) in projections
+                .values()
+                .zip(&aggregate_flags)
+                .filter(|(_, aggregated)| !**aggregated)
+            {
+                walk_resolve(lookup, expression, &BTreeSet::new(), &mut groups, budget, 0)?;
+            }
+            facts = dataviz_render_plan::query_facts(&read, &groups, &model["lookups"])?;
+            facts[0].as_str()
+        }
+        None => return Err("visual query requires exactly one unambiguous entity; cross-source joins are not inferred".into()),
     };
     let group_by: Vec<_> = projections
         .values()
@@ -787,12 +808,13 @@ fn query(
         .iter()
         .map(|(alias, e)| json!({"alias":alias,"expression":e}))
         .collect();
+    let mut query = json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_by,"limit":limit,"parameters":{},"selections":[]});
+    if !facts.is_empty() {
+        query["facts"] = json!(facts);
+    }
     Ok((
         roles,
-        dataviz_render_plan::initial_window(
-            json!({"from_datasource":source,"select":select,"group_by":group_by,"filters":filters,"sort_by":sort_by,"limit":limit,"parameters":{},"selections":[]}),
-            visual["properties"].get("data_reduction"),
-        ),
+        dataviz_render_plan::initial_window(query, visual["properties"].get("data_reduction")),
     ))
 }
 fn diagnostic(kind: &str, name: &str, page: &str, reason: &str) -> Value {
@@ -822,6 +844,16 @@ fn intent_kind(intent: &str) -> &str {
         | "percent_stacked_column"
         | "line"
         | "area"
+        | "percent_stacked_area"
+        | "multi_row_card"
+        | "shape"
+        | "circle_view"
+        | "density"
+        | "radar"
+        | "sankey"
+        | "word_cloud"
+        | "sunburst"
+        | "polygon"
         | "stacked_area"
         | "ribbon"
         | "packed_bubbles"
@@ -863,15 +895,35 @@ const SHARED_FORMAT_KINDS: &[&str] = &[
     "pie",
     "ribbon",
     "scatter",
+    "percent_stacked_area",
+    "multi_row_card",
+    "shape",
+    "circle_view",
+    "density",
+    "radar",
+    "sankey",
+    "word_cloud",
+    "sunburst",
+    "polygon",
     "stacked_area",
     "stacked_bar",
     "stacked_column",
     "table",
     "treemap",
     "waterfall",
+    "map",
+    "gauge",
+    "funnel",
 ];
 fn visual_format<'a>(lookup: &ModelLookup<'_>, v: &'a Value, kind: &str) -> Option<&'a str> {
     let bindings = array(v, "bindings");
+    if kind == "key_influencers" {
+        return bindings
+            .iter()
+            .find(|b| s(b, "role") == "value")
+            .map(|b| s(b, "format_string"))
+            .filter(|f| !f.is_empty());
+    }
     if matches!(kind, "card" | "kpi" | "decomposition_tree") {
         return ["value", "y_axis", "label"].into_iter().find_map(|role| {
             bindings.iter().find_map(|binding| {
@@ -1007,10 +1059,26 @@ pub fn compile(
                     g.remove("padding");
                 }
                 let kind = intent_kind(s(v, "intent"));
+                dataviz_render_plan::validate_display(v).map_err(|e| e.to_string())?;
                 let mut compiled_visual =
                     visual(name, kind, roles, page_id, s(v, "title"), geometry, query);
+                for key in ["shape", "map_style"] {
+                    if let Some(value) = v["properties"].get(key) {
+                        compiled_visual[key] = value.clone();
+                    }
+                }
+                dataviz_render_plan::apply_display(&mut compiled_visual, &v["properties"]);
+                if kind == "shape" {
+                    compiled_visual["liveness_policy"] = json!("decorative");
+                }
                 if let Some(format) = visual_format(&lookup, v, kind) {
                     compiled_visual["format_string"] = json!(format);
+                }
+                let formats = dataviz_render_plan::role_formats(v, |name| {
+                    lookup.metrics.contains_key(name).then_some("")
+                });
+                if !formats.is_empty() {
+                    compiled_visual["role_formats"] = formats.into();
                 }
                 visuals.push(compiled_visual);
             }

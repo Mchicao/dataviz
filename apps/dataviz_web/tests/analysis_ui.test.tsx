@@ -6,6 +6,26 @@ import type { RuntimeFetch, RuntimeResponse } from '../src/runtime/http';
 
 afterEach(cleanup);
 describe('Analysis surface', () => {
+  it('opens only the requested saved analysis for video review', async () => {
+    const snapshot = { schema_version: '1.0.0', snapshot_id: 'saved', tenant_id: 'tenant', project_id: 'project-1',
+      query_hash: 'a'.repeat(64), version_ref: 'version', created_at: '2026-12-01T00:00:00Z', expires_at: '2099-01-01T00:00:00Z',
+      source_refs: ['sales'], policy_ref: 'reader', columns: ['Sales'], rows: [{ Sales: 42 }], freshness: 'fresh',
+      evidence: [{ evidence_id: 'ref', source_ref: 'sales', observed_at: '2026-12-01T00:00:00Z', content_hash: 'b'.repeat(64), query_ref: null }],
+      lineage_refs: [], policy_decisions: [] };
+    const fetchImpl: RuntimeFetch = async () => ({ ok: true, status: 200, statusText: '', json: async () => snapshot });
+    render(<AnalysisEntry projectId="project-1" authToken="test-token" fetchImpl={fetchImpl} />);
+    for (const value of ['different', 'saved']) {
+      fireEvent.change(screen.getByLabelText('Identificador del análisis'), { target: { value } });
+      fireEvent.click(screen.getByRole('button', { name: 'Abrir análisis' }));
+      if (value === 'different') {
+        await screen.findByRole('alert');
+        expect(screen.queryByRole('table')).toBeNull();
+      }
+    }
+    await screen.findByRole('button', { name: 'Crear video de este análisis' });
+    expect(screen.getByRole('cell').textContent).toBe('42');
+  });
+
   it('shows connection required and never presents invented server data', () => {
     render(<AnalysisEntry projectId="" />);
     expect(screen.getByRole('status').textContent).toContain('Conexión requerida');

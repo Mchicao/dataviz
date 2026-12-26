@@ -1,0 +1,255 @@
+namespace dv.dataviz_tools
+
+priv const EOCD_SIGNATURE: u32 = 0x06054b50
+priv const EOCD64_SIGNATURE: u32 = 0x06064b50
+priv const LOCATOR64_SIGNATURE: u32 = 0x07064b50
+priv const CENTRAL_SIGNATURE: u32 = 0x02014b50
+priv const EOCD_BYTES: u64 = 22
+priv const EOCD64_BYTES: u64 = 56
+priv const EOCD64_OVERHEAD: u64 = 12
+priv const EOCD64_MIN_RECORD: u64 = 40
+priv const LOCATOR64_BYTES: u64 = 20
+priv const CENTRAL_BYTES: u64 = 46
+priv const EOCD_SEARCH_BYTES: u64 = 65572
+
+pub struct ZipError {
+    pub text: str
+}
+
+priv struct DirectoryEnd {
+    archive_offset: u64
+    start: u64
+    size: u64
+    files: u64
+    split_disks: bool
+    end: u64
+}
+
+priv struct ZipScan {
+    central_known: bool
+    central: Vec<u64>
+    records_known: bool
+    records: std.BTreeMap<u64, Vec<u64>>
+    failed: std.BTreeMap<u64, FailedRun>
+}
+
+priv struct FailedRun {
+    valid: u64
+    error: ZipError
+}
+
+priv fn invalid_zip(text: str) -> ZipError { ZipError { text: "invalid Zip archive: $text" } }
+
+priv fn unsupported_zip(text: str) -> ZipError { ZipError { text: "unsupported Zip archive: $text" } }
+
+priv fn short_block(name: str) -> ZipError { invalid_zip("Unexpected end of zip::format::blocks::$name") }
+
+priv fn has_signature(data: [u8], at: u64, signature: u32) -> bool {
+    at <= data.len && data.len - at >= 4 && std.bytes.load_u32_le(data, at) == signature
+}
+
+priv fn signature_positions(data: [u8], signature: u32) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let last = signature >> 16
+    let at: u64 = 0
+    while at + 4 <= data.len {
+        let next = std.bytes.find(data, at, data.len, "PK")
+        if next + 4 > data.len { break }
+        if data[next + 2].to_u32() == last & 0xff && data[next + 3].to_u32() == last >> 8 { found.push(next) }
+        at = next + 1
+    }
+    found
+}
+
+priv fn first_central_header(data: [u8], mut scan: ZipScan, start: u64, end: u64) -> Option<u64> {
+    if !scan.central_known {
+        scan.central = signature_positions(data, CENTRAL_SIGNATURE)
+        scan.central_known = true
+    }
+    let low: u64 = 0
+    let high = scan.central.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if scan.central[middle] < start { low = middle + 1 } else { high = middle }
+    }
+    if low < scan.central.len() && scan.central[low] < end { .Some(scan.central[low]) } else { .None }
+}
+
+priv fn index_records(data: [u8], mut scan: ZipScan) {
+    if scan.records_known { return }
+    scan.records_known = true
+    for at in signature_positions(data, EOCD64_SIGNATURE) {
+        if data.len - at < EOCD64_OVERHEAD { continue }
+        let size = std.bytes.load_u64_le(data, at + 4)
+        if size > std.u64.MAX - EOCD64_OVERHEAD - at { continue }
+        let end = at + EOCD64_OVERHEAD + size
+        let listed = scan.records.remove(end) ?? []
+        listed.push(at)
+        scan.records.insert(end, listed)
+    }
+}
+
+priv fn single_disk_end(data: [u8], mut scan: ZipScan, at: u64) -> DirectoryEnd fails { ZipError } {
+    let files = std.bytes.load_u16_le(data, at + 10).to_u64()
+    if std.bytes.load_u32_le(data, at + 4) != 0 || std.bytes.load_u16_le(data, at + 8).to_u64() != files {
+        fail invalid_zip("Multi-disk ZIP files are not supported")
+    }
+    let size = std.bytes.load_u32_le(data, at + 12).to_u64()
+    let offset = std.bytes.load_u32_le(data, at + 16).to_u64()
+    if files == 0 {
+        if offset > at { fail invalid_zip("Invalid CDFH offset in EOCD") }
+        return DirectoryEnd { archive_offset: at - offset, start: at, size, files, split_disks: false, end: at }
+    }
+    if offset >= at { fail invalid_zip("Invalid CDFH offset in EOCD") }
+    let start = if size <= at && at - size >= offset && has_signature(data, at - size, CENTRAL_SIGNATURE) {
+        at - size
+    } else {
+        first_central_header(data, mut scan, offset, at) ?? fail invalid_zip("No CDFH found")
+    }
+    DirectoryEnd { archive_offset: start - offset, start, size, files, split_disks: false, end: at }
+}
+
+priv fn record64(data: [u8], at: u64, declared: u64, locator: u64, locator_disk: u32) -> Option<DirectoryEnd> fails { ZipError } {
+    if data.len - at < EOCD64_BYTES { fail short_block("Zip64CDEBlock") }
+    let size = std.bytes.load_u64_le(data, at + 4)
+    if size < EOCD64_MIN_RECORD { fail invalid_zip("Low EOCD64 record size") }
+    if size > std.u64.MAX - EOCD64_OVERHEAD || size + EOCD64_OVERHEAD != locator - at { fail invalid_zip("Invalid EOCD64: inconsistent length") }
+    let disk = std.bytes.load_u32_le(data, at + 16)
+    let central_disk = std.bytes.load_u32_le(data, at + 20)
+    let files = std.bytes.load_u64_le(data, at + 32)
+    let offset = std.bytes.load_u64_le(data, at + 48)
+    if central_disk != locator_disk { fail invalid_zip("Invalid EOCD64: inconsistency with Locator data") }
+    if disk != 0 || std.bytes.load_u64_le(data, at + 24) != files { fail invalid_zip("Multi-disk ZIP files are not supported") }
+    if at < std.u64.saturating_add(std.u64.saturating_mul(files, CENTRAL_BYTES), offset) { return .None }
+    let archive_offset = at - declared
+    if offset > std.u64.MAX - archive_offset { fail invalid_zip("Invalid central directory size or offset") }
+    .Some(DirectoryEnd {
+        archive_offset, start: offset + archive_offset, size: std.bytes.load_u64_le(data, at + 40), files, split_disks: central_disk != 0, end: at,
+    })
+}
+
+priv fn locator64_end(data: [u8], mut scan: ZipScan, locator: u64) -> DirectoryEnd fails { ZipError } {
+    let disk = std.bytes.load_u32_le(data, locator + 4)
+    let declared = std.bytes.load_u64_le(data, locator + 8)
+    if declared >= locator { fail invalid_zip("Invalid EOCD64 Locator CD offset") }
+    if std.bytes.load_u32_le(data, locator + 16) > 1 { fail invalid_zip("Multi-disk ZIP files are not supported") }
+    let problem: Option<ZipError> = .None
+    if locator - declared >= 4 && has_signature(data, declared, EOCD64_SIGNATURE) {
+        let guess = record64(data, declared, declared, locator, disk) catch {
+            found => {
+                problem = .Some(found)
+                Option<DirectoryEnd>.None
+            }
+        }
+        if guess is .Some(end) { return end.clone() }
+    }
+    index_records(data, mut scan)
+    let candidates: Vec<u64> = []
+    for at in scan.records.get_cloned(locator) ?? [] {
+        if at >= declared && at < locator { candidates.push(at) }
+    }
+    if candidates.is_empty() && problem.is_none() { problem = .Some(invalid_zip("Invalid EOCD64: inconsistent length")) }
+    for at in candidates {
+        let found = record64(data, at, declared, locator, disk) catch {
+            refused => {
+                problem = .Some(refused)
+                Option<DirectoryEnd>.None
+            }
+        }
+        if found is .Some(end) { return end.clone() }
+        if problem.is_none() { problem = .Some(invalid_zip("Invalid EOCD64: inconsistent number of files")) }
+    }
+    if problem is .Some(reason) { fail reason.clone() }
+    fail invalid_zip("Could not find EOCD64")
+}
+
+priv fn is_whole_end(data: [u8], at: u64) -> bool {
+    data.len - at >= EOCD_BYTES && data.len - at - EOCD_BYTES >= std.bytes.load_u16_le(data, at + 20).to_u64()
+}
+
+priv fn directory_end(data: [u8], mut scan: ZipScan, at: u64) -> DirectoryEnd fails { ZipError } {
+    if data.len - at < EOCD_BYTES { fail short_block("Zip32CDEBlock") }
+    if data.len - at - EOCD_BYTES < std.bytes.load_u16_le(data, at + 20).to_u64() { fail invalid_zip("EOCD comment exceeds file boundary") }
+    let maybe64 = std.bytes.load_u16_le(data, at + 10) == 0xffff || std.bytes.load_u32_le(data, at + 12) == 0xffffffff
+        || std.bytes.load_u32_le(data, at + 16) == 0xffffffff
+    if maybe64 && at >= LOCATOR64_BYTES && has_signature(data, at - LOCATOR64_BYTES, LOCATOR64_SIGNATURE) {
+        return locator64_end(data, mut scan, at - LOCATOR64_BYTES)?
+    }
+    single_disk_end(data, mut scan, at)?
+}
+
+priv fn mark_failed(mut scan: ZipScan, chain: Vec<u64>, run: FailedRun) {
+    for i in 0..chain.len() { scan.failed.insert(chain[i], FailedRun { valid: chain.len() - i + run.valid, error: run.error.clone() }) }
+}
+
+priv fn read_directory(data: [u8], mut scan: ZipScan, end: DirectoryEnd) -> Vec<ZipEntry> fails { ZipError } {
+    let entries: Vec<ZipEntry> = []
+    let positions = std.BTreeMap.new<Vec<u8>, u64>()
+    let chain: Vec<u64> = []
+    let at = end.start
+    while chain.len() < end.files {
+        if scan.failed.get_cloned(at) is .Some(run) && run.valid < end.files - chain.len() {
+            mark_failed(mut scan, chain, run)
+            fail run.error.clone()
+        }
+        let header = central_header(data, at) catch {
+            problem => {
+                let run = FailedRun { valid: 0, error: problem.clone() }
+                scan.failed.insert(at, run.clone())
+                mark_failed(mut scan, chain, run)
+                fail problem
+            }
+        }
+        chain.push(at)
+        at = header.next
+        if positions.get_cloned(header.entry.raw_name) is .Some(known) {
+            entries[known] = header.entry
+        } else {
+            positions.insert(header.entry.raw_name.clone(), entries.len())
+            entries.push(header.entry)
+        }
+    }
+    for i in 0..entries.len() {
+        if entries[i].header_start > std.u64.MAX - end.archive_offset { fail invalid_zip("Archive header is too large") }
+        entries[i].header_start += end.archive_offset
+    }
+    entries
+}
+
+priv fn abuts_end(end: DirectoryEnd) -> bool { end.size <= std.u64.MAX - end.start && end.start + end.size == end.end }
+
+pub fn read_zip_directory(data: [u8]) -> Vec<ZipEntry> fails { ZipError } {
+    let scan = ZipScan {
+        central_known: false, central: [], records_known: false,
+        records: std.BTreeMap.new<u64, Vec<u64>>(), failed: std.BTreeMap.new<u64, FailedRun>(),
+    }
+    let lowest = std.u64.saturating_sub(data.len, EOCD_SEARCH_BYTES)
+    let rejected: Option<ZipError> = .None
+    let parsing: Option<ZipError> = .None
+    let at = data.len
+    while at > lowest {
+        at -= 1
+        if !has_signature(data, at, EOCD_SIGNATURE) { continue }
+        let found: Result<DirectoryEnd, ZipError> = try directory_end(data, mut scan, at)
+        let end = match found {
+            .Ok(value) => value.clone(),
+            .Err(problem) => {
+                if is_whole_end(data, at) || parsing.is_none() { parsing = .Some(problem.clone()) }
+                continue
+            }
+        }
+        parsing = .None
+        if end.split_disks { fail unsupported_zip("Support for multi-disk files is not implemented") }
+        let read: Result<Vec<ZipEntry>, ZipError> = try read_directory(data, mut scan, end)
+        match move read {
+            .Ok(entries) => return entries,
+            .Err(problem) => {
+                if abuts_end(end) { fail problem }
+                rejected = .Some(problem)
+            }
+        }
+    }
+    if rejected is .Some(problem) { fail problem.clone() }
+    if parsing is .Some(problem) { fail problem.clone() }
+    fail invalid_zip("Could not find EOCD")
+}

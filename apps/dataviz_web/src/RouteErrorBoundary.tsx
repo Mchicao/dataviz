@@ -1,4 +1,5 @@
 import React from 'react';
+import { tr } from './uiText';
 
 interface RouteErrorBoundaryState {
   error: string;
@@ -12,16 +13,16 @@ export class RouteErrorBoundary extends React.Component<RouteErrorBoundaryProps,
   state: RouteErrorBoundaryState = { error: '' };
 
   static getDerivedStateFromError(error: unknown): RouteErrorBoundaryState {
-    return { error: error instanceof Error ? error.message : 'No se pudo cargar la vista.' };
+    return { error: error instanceof Error ? error.message : tr('No se pudo cargar la vista.', 'The view could not be loaded.') };
   }
 
   render(): React.ReactNode {
     if (!this.state.error) {return this.props.children;}
     return (
       <main className="dv-route-error" role="alert">
-        <h1>No se pudo cargar DataVIZ</h1>
+        <h1>{tr('No se pudo cargar DataVIZ', 'DataVIZ could not be loaded')}</h1>
         <p>{this.state.error}</p>
-        <button onClick={() => window.location.reload()} type="button">Reintentar</button>
+        <button onClick={() => window.location.reload()} type="button">{tr('Reintentar', 'Retry')}</button>
       </main>
     );
   }

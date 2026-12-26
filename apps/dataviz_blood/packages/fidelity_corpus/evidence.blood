@@ -1,0 +1,231 @@
+namespace dv.fidelity_corpus
+
+priv struct Source {
+    digest: str
+    rows: Option<std.json.Value>
+}
+
+priv struct CheckContext {
+    demo_id: str
+    visual_id: str
+    source: Source
+    has_root: bool
+}
+
+priv struct CheckResult {
+    status: str
+    observation: Option<std.json.Value>
+}
+
+priv fn decoded_file(value: std.json.Value, is_file: bool) -> Option<Vec<u8>> fails { Failure } {
+    if value.is_null() {
+        if is_file { fail .Internal }
+        return .None
+    }
+    let .Some(encoded) = value.as_str_view() else { fail .Internal }
+    if !is_file { fail .Internal }
+    let bytes = std.enc.base64_decode_vec(encoded, .Standard) catch { std.Malformed { .. } => fail .Internal }
+    if bytes.len() > MAX_FILE_BYTES { fail .Bounds }
+    .Some(bytes)
+}
+
+priv fn parse_files(value: std.json.Value) -> std.BTreeMap<str, Vec<u8>> fails { Failure } {
+    let out = std.BTreeMap.new<str, Vec<u8>>()
+    let .Object { keys, values } = value else { fail .Internal }
+    if keys.len() > MAX_FILES { fail .Bounds }
+    for i in 0..keys.len() {
+        let entry = values.get(i)
+        if !entry.is_object() || entry.len() != 2 || !has(entry, "is_file") || !has(entry, "raw_b64") { fail .Internal }
+        let .Some(is_file) = field(entry, "is_file").as_bool() else { fail .Internal }
+        let .Some(raw) = entry.get_view("raw_b64") else { fail .Internal }
+        if decoded_file(raw, is_file)? is .Some(bytes) { out.insert(keys.get(i).clone(), bytes.clone()) }
+    }
+    out
+}
+
+priv fn hashed_bytes(files: std.BTreeMap<str, Vec<u8>>, path: str, expected: str, label: str) -> view Vec<u8> from files fails { Failure } {
+    let .Some(bytes) = files.get_view(path) else { fail invalid("$label.path does not exist: $path") }
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of())) != expected { fail invalid("$label.sha256 mismatch for $path") }
+    bytes
+}
+
+priv fn read_hashed_json(owner: std.json.Value, files: std.BTreeMap<str, Vec<u8>>, label: str) -> std.json.Value fails { Failure } {
+    let path = relative_path(owner, "$label.path")?
+    let expected = digest(owner, "$label.sha256")?
+    let bytes = hashed_bytes(files, path, expected, label)?
+    let payload = parse_artifact(bytes.view_of(), "$label.path must contain JSON")?
+    if !payload.is_object() { fail invalid("$label.payload must be an object") }
+    payload
+}
+
+priv fn source_rows(payload: std.json.Value, demo_id: str) -> std.json.Value fails { Failure } {
+    let label = "$demo_id.source.payload"
+    if !payload.is_object() { fail invalid("$label must be an object") }
+    if !text_is(payload, "demo_id", demo_id) { fail invalid("$label.demo_id must match the demo") }
+    let rows = field(payload, "rows")
+    let usable = rows.is_array() && rows.len() > 0
+    for i in 0..rows.len() {
+        if !(rows.at_view(i) is .Some(row) && row.is_object()) { usable = false }
+    }
+    if !usable { fail invalid("$label.rows must contain row objects") }
+    if !py_equal(field(payload, "row_count"), std.json.Value.from_u64(rows.len())) {
+        fail invalid("$label.row_count does not match rows")
+    }
+    rows
+}
+
+priv fn validate_source(source: std.json.Value, has_root: bool, files: std.BTreeMap<str, Vec<u8>>, demo_id: str) -> Source fails { Failure } {
+    let kind = required_text(source, "kind", "source.kind")?
+    if kind != "public" && kind != "synthetic" { fail invalid("source.kind must be 'public' or 'synthetic'") }
+    let path = relative_path(source, "source.path")?
+    let expected = digest(source, "source.sha256")?
+    if !has_root { return Source { digest: expected, rows: .None } }
+    let bytes = hashed_bytes(files, path, expected, "source")?
+    if kind != "synthetic" { return Source { digest: expected, rows: .None } }
+    let shown = if std.os.target() is .Windows { path.replace("/", "\\") } else { path }
+    let payload = parse_artifact(bytes.view_of(), "synthetic source must contain JSON: $shown")?
+    Source { digest: expected, rows: .Some(source_rows(payload, demo_id)?) }
+}
+
+priv fn recompute_sum(recipe: std.json.Value, rows: std.json.Value, label: str) -> std.json.Value fails { Failure } {
+    let name = required_text(recipe, "field", "$label.recompute.field")?
+    let total: f64 = 0.0
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let cell = row.get_view(name)
+        if cell.is_none() { fail invalid("$label.recompute.field is absent from synthetic source rows") }
+        total += number_from(cell, "$label.source.$name")?
+    }
+    if !std.f64.is_finite(total) { fail invalid("$label must be finite") }
+    std.json.Value.from_f64(total)
+}
+
+priv fn recompute_fields(recipe: std.json.Value, rows: std.json.Value, label: str) -> std.json.Value fails { Failure } {
+    let fields = field(recipe, "fields")
+    let names: Vec<str> = []
+    for i in 0..(if fields.is_array() { fields.len() } else { 0 }) {
+        if fields.at_view(i) is .Some(item) && item.as_str() is .Some(name) { names.push(name.clone()) }
+    }
+    if names.is_empty() || names.len() != fields.len() { fail invalid("$label.recompute.fields must be a non-empty string list") }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        for name in names {
+            if !has(row, name) { fail invalid("$label.recompute.fields are absent from synthetic source rows") }
+        }
+    }
+    fields
+}
+
+priv fn recompute(check: std.json.Value, rows: std.json.Value, label: str) -> std.json.Value fails { Failure } {
+    let recipe = mapping(check, "recompute", "$label.recompute")?
+    let operation = required_text(recipe, "operation", "$label.recompute.operation")?
+    if operation == "sum" { return recompute_sum(recipe, rows, label)? }
+    if operation == "fields" { return recompute_fields(recipe, rows, label)? }
+    fail invalid("$label.recompute.operation is unsupported: $operation")
+}
+
+priv fn artifact_check(check: std.json.Value, label: str, dimension: str, context: CheckContext, files: std.BTreeMap<str, Vec<u8>>) -> std.json.Value fails { Failure } {
+    let evidence_label = "$label.evidence"
+    let evidence = mapping(check, "evidence", evidence_label)?
+    let artifact = read_hashed_json(evidence, files, evidence_label)?
+    if !text_is(artifact, "demo_id", context.demo_id) || !text_is(artifact, "source_sha256", context.source.digest) {
+        fail invalid("$evidence_label is not bound to the demo source")
+    }
+    let observations = mapping(artifact, "observations", "$evidence_label.observations")?
+    let visual = mapping(observations, context.visual_id, "$evidence_label.visual")?
+    mapping(visual, dimension, "$evidence_label.check")?.to_owned()
+}
+
+priv fn observation(check: std.json.Value, dimension: str, context: CheckContext, evidence: std.json.Value, recomputed: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("demo_id", string(context.demo_id))
+    out.push("visual_id", string(context.visual_id))
+    out.push("dimension", string(dimension))
+    out.push("source_sha256", string(context.source.digest))
+    out.push("observation_path", field(evidence, "path"))
+    out.push("observation_sha256", field(evidence, "sha256"))
+    out.push("recomputed", recomputed)
+    out.push("expected", field(check, "expected"))
+    out.push("observed", field(check, "observed"))
+    out.push("within_tolerance", boolean(true))
+    out.finish()
+}
+
+priv fn observe_runtime(check: std.json.Value, label: str, dimension: str, context: CheckContext, files: std.BTreeMap<str, Vec<u8>>) -> std.json.Value fails { Failure } {
+    if !context.has_root { fail invalid("$label observed runtime checks require rooted evidence") }
+    let found = artifact_check(check, label, dimension, context, files)?
+    if !has(found, "observed") { fail invalid("$label.evidence.check must contain observed") }
+    if !matches_value(field(check, "observed"), field(found, "observed"), field(check, "tolerance"), label)? {
+        fail invalid("$label.observed differs from the hashed observation artifact")
+    }
+    observation(check, dimension, context, field(check, "evidence"), .Null)
+}
+
+priv fn observe_numeric(check: std.json.Value, label: str, dimension: str, context: CheckContext, files: std.BTreeMap<str, Vec<u8>>) -> std.json.Value fails { Failure } {
+    let .Some(rows) = context.source.rows else { fail invalid("$label observed numeric checks require rooted synthetic evidence") }
+    if !context.has_root { fail invalid("$label observed numeric checks require rooted synthetic evidence") }
+    let tolerance = field(check, "tolerance")
+    let recomputed = recompute(check, rows, label)?
+    if !matches_value(recomputed, field(check, "expected"), tolerance, label)? {
+        fail invalid("$label.expected does not match the recomputed synthetic source value")
+    }
+    if !matches_value(recomputed, field(check, "observed"), tolerance, label)? {
+        fail invalid("$label.observed does not match the recomputed synthetic source value")
+    }
+    let evidence = field(check, "evidence")
+    if !evidence.is_null() {
+        let found = artifact_check(check, label, dimension, context, files)?
+        if !py_equal(field(found, "observed"), field(check, "observed")) {
+            fail invalid("$label.observed differs from the hashed observation artifact")
+        }
+    }
+    observation(check, dimension, context, evidence, recomputed)
+}
+
+priv fn validate_check(check: std.json.Value, label: str, dimension: str, context: CheckContext, files: std.BTreeMap<str, Vec<u8>>) -> CheckResult fails { Failure } {
+    let state = status(check, label)?
+    let _ = required_text(check, "cause", "$label.cause")?
+    let tolerance = mapping(check, "tolerance", "$label.tolerance")?
+    if tolerance.len() == 0 { fail invalid("$label.tolerance must not be empty") }
+    if state != "observed" {
+        if has(check, "observed") { fail invalid("$label non-observed checks must not contain observed values") }
+        return CheckResult { status: state, observation: .None }
+    }
+    if !has(check, "expected") || !has(check, "observed") {
+        fail invalid("$label observed checks require expected and observed values")
+    }
+    if dimension == "semantic" {
+        if !matches_fields(check, tolerance, label)? {
+            fail invalid("$label.observed does not match expected semantic bindings")
+        }
+        return CheckResult { status: state, observation: .None }
+    }
+    if dimension == "numeric" {
+        return CheckResult { status: state, observation: .Some(observe_numeric(check, label, dimension, context, files)?) }
+    }
+    if !matches_fields(check, tolerance, label)? { fail invalid("$label.observed does not match expected within tolerance") }
+    CheckResult { status: state, observation: .Some(observe_runtime(check, label, dimension, context, files)?) }
+}
+
+priv fn validate_fidelity_field(value: Option<view std.json.Value>, label: str, name: str) -> CheckResult fails { Failure } {
+    let entry = as_mapping(value, label)?
+    let state = status(entry, label)?
+    let _ = required_text(entry, "oracle", "$label.oracle")?
+    let _ = required_text(entry, "cause", "$label.cause")?
+    let tolerance = mapping(entry, "tolerance", "$label.tolerance")?
+    if tolerance.len() == 0 { fail invalid("$label.tolerance must not be empty") }
+    if state != "observed" {
+        if has(entry, "observed") { fail invalid("$label non-observed fields must not contain observed values") }
+        return CheckResult { status: state, observation: .None }
+    }
+    if !has(entry, "expected") || !has(entry, "observed") {
+        fail invalid("$label observed fields require expected and observed values")
+    }
+    if !matches_fields(entry, tolerance, label)? { fail invalid("$label.observed does not match expected within tolerance") }
+    let out = std.json.object()
+    out.push("field", string(name))
+    out.push("expected", field(entry, "expected"))
+    out.push("observed", field(entry, "observed"))
+    out.push("within_tolerance", boolean(true))
+    CheckResult { status: state, observation: .Some(out.finish()) }
+}

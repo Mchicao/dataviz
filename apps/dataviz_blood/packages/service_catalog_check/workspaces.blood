@@ -1,0 +1,132 @@
+namespace dv.service_catalog_check
+
+priv fn invite(name: str) -> dv.service_catalog.CreateInvitationRequest { dv.service_catalog.CreateInvitationRequest { role: name.clone(), ttl_hours: 24 } }
+
+priv fn an_unknown_workspace_is_absent() needs { dv.service_catalog.WorkspaceRepository } fails { dv.service_core.ServiceError } {
+    expect(dv.service_catalog.WorkspaceRepository.overview("missing-tenant", "owner")?.is_none(), "an unknown workspace is absent")?
+}
+
+priv fn projects_are_idempotent() needs { sql.Db, dv.service_catalog.WorkspaceRepository, dv.service_catalog.WorkspaceAuthorizer, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = seed()?
+    let service = dv.service_catalog.WorkspaceService.new()
+    let owner = person("owner", run.tenant)
+    role(run.tenant, "vera", "organization", run.tenant, "viewer")?
+    let created = service.create_project(owner, run.tenant, "Pipeline", .Some("Ops"), "k1")?
+    expect(!created.replayed && created.project.capabilities.manage && created.project.draft.is_some(), "a project is created with a draft")?
+    let replayed = service.create_project(owner, run.tenant, "Pipeline", .Some("Ops"), "k1")?
+    expect(replayed.replayed && replayed.project.id == created.project.id, "a replay returns the same project")?
+    refused(try service.create_project(owner, run.tenant, "Other", .Some("Ops"), "k1"), 409, "PROJECT_IDEMPOTENCY_CONFLICT", "a reused key")?
+    let total = read_text(run.tenant, "SELECT (count(*))::text FROM versions WHERE tenant_id = $$1 AND project_id = $$2", [sql.text(run.tenant), sql.text(created.project.id)])?
+    expect(total == "1", "a replay stores no second version")?
+    let vera = person("vera", run.tenant)
+    refused(try service.create_project(vera, run.tenant, "Mine", .None, "k2"), 403, "ACCESS_DENIED", "a viewer creates a project")?
+    expect(service.list_projects(vera, run.tenant, 50, .None)?.items.is_empty(), "a viewer sees no draft project")?
+    let _ = service.create_project(owner, run.tenant, "Alpha", .None, "k3")?
+    let first = service.list_projects(owner, run.tenant, 1, .None)?
+    let second = service.list_projects(owner, run.tenant, 1, first.next_cursor)?
+    expect(first.items[0].name == "Alpha" && second.items[0].name == "Pipeline", "project pages follow the cursor")?
+    refused(try service.list_projects(person("owner", run.other), run.tenant, 50, .None), 404, "WORKSPACE_NOT_FOUND", "another tenant lists projects")?
+    expect(service.list_projects(person("owner", run.other), run.other, 50, .None)?.items.is_empty(), "the other tenant sees no project")?
+    let documents = dv.service_catalog.blank_project_triple("prj_x", "X")?
+    documents.checksum = std.text.repeat("0", 64)
+    let forged = dv.service_catalog.CreateProject {
+        project_id: "prj_x", name: "X", description: .None, version_id: "ver_x", documents, now: dv.service_core.Moment.now(),
+    }
+    refused(try dv.service_catalog.WorkspaceRepository.create_project(run.tenant, "owner", forged), 400, "BAD_REQUEST", "a wrong checksum")?
+}
+
+priv fn members_change_with_a_compare_and_set() needs { sql.Db, dv.service_catalog.WorkspaceRepository, dv.service_catalog.WorkspaceAuthorizer, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = seed()?
+    let tenant = run.tenant.clone()
+    let service = dv.service_catalog.WorkspaceService.new()
+    let owner = person("owner", tenant)
+    let vera = person("vera", tenant)
+    role(tenant, "vera", "organization", tenant, "viewer")?
+    dv.store_platform.upsert_permission_assignment(tenant, "zed", "organization", tenant, "read")?
+    let first = service.list_members(owner, tenant, .None, 2, .None)?
+    let second = service.list_members(owner, tenant, .None, 2, first.next_cursor)?
+    expect(first.items.len() == 2 && first.items[0].is_self && second.items.len() == 1, "member pages follow the cursor")?
+    expect(second.items[0].principal_id == "zed" && second.items[0].role.is_none() && second.items[0].permissions.contains("read"), "a direct grant is a member")?
+    refused(try service.set_member_role(owner, tenant, .None, "vera", "editor", .Some("owner")), 409, "MEMBERSHIP_CONFLICT", "a stale role")?
+    refused(try service.set_member_role(owner, tenant, .None, "nobody", "editor", .None), 404, "MEMBER_NOT_FOUND", "an unknown member")?
+    refused(try service.set_member_role(vera, tenant, .None, "vera", "owner", .Some("viewer")), 403, "ACCESS_DENIED", "a viewer promotes itself")?
+    refused(try service.remove_member(vera, tenant, .None, "owner", .Some("owner")), 403, "ACCESS_DENIED", "a viewer removes the owner")?
+    refused(try service.set_member_role(owner, tenant, .Some("missing"), "vera", "editor", .None), 404, "RESOURCE_NOT_FOUND", "a missing project")?
+    let changed = service.set_member_role(owner, tenant, .None, "vera", "editor", .Some("viewer"))?
+    expect(changed.previous_role == Option.Some("viewer"), "the previous role is returned")?
+    refused(try service.set_member_role(owner, tenant, .None, "owner", "editor", .Some("owner")), 409, "LAST_OWNER", "the last owner steps down")?
+    refused(try service.remove_member(owner, tenant, .None, "owner", .Some("owner")), 409, "LAST_OWNER", "the last owner is removed")?
+    refused(try service.remove_member(owner, tenant, .None, "vera", .Some("viewer")), 409, "MEMBERSHIP_CONFLICT", "a stale removal")?
+    refused(try service.remove_member(person("owner", run.other), run.other, .None, "vera", .Some("editor")), 404, "MEMBER_NOT_FOUND", "another tenant removes a member")?
+    expect(!service.remove_member(owner, tenant, .None, "vera", .Some("editor"))?.retains_workspace_access, "a removed member keeps nothing")?
+    expect(service.list_workspaces(vera)?.is_empty(), "a removed member sees no workspace")?
+}
+
+priv fn data_members(tenant: str) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    read_text(tenant, "SELECT COALESCE(string_agg(project_id || ':' || principal_id, ',' ORDER BY project_id, principal_id), '') FROM data_role_members", [])?
+}
+
+priv fn removing_a_member_takes_data_roles() needs { sql.Db, dv.service_catalog.WorkspaceRepository, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let tenant = new_tenant()?
+    project(tenant, "east")?
+    project(tenant, "west")?
+    role(tenant, "ana", "organization", tenant, "viewer")?
+    role(tenant, "ana", "project", "east", "viewer")?
+    change(
+        tenant,
+        "INSERT INTO data_role_members(tenant_id, project_id, role_name, principal_id, created_by) VALUES ($$1::text, 'east', 'Sales', 'ana', 'owner'), ($$1::text, 'west', 'Sales', 'ana', 'owner'), ($$1::text, 'west', 'Sales', 'bo', 'owner')",
+        [sql.text(tenant)],
+    )?
+    let removal = dv.service_catalog.RemoveMember {
+        scope: "project", resource_id: "east", principal_id: "ana", expected_role: .Some("viewer"), actor_id: "owner", now: dv.service_core.Moment.now(),
+    }
+    let left = dv.service_catalog.WorkspaceRepository.remove_member(tenant, removal)?
+    expect(left.retains_workspace_access, "a project removal keeps workspace access")?
+    expect(data_members(tenant)? == "west:ana,west:bo", "a project removal takes that project's data roles")?
+    removal.scope = "organization"
+    removal.resource_id = tenant.clone()
+    let _ = dv.service_catalog.WorkspaceRepository.remove_member(tenant, removal)?
+    expect(data_members(tenant)? == "west:bo", "a workspace removal takes every data role")?
+}
+
+priv fn invitations_are_fenced() needs { sql.Db, dv.service_catalog.WorkspaceRepository, dv.service_catalog.WorkspaceAuthorizer, dv.service_catalog.InvitationDelivery, std.Log, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = seed()?
+    let tenant = run.tenant.clone()
+    project(tenant, "p1")?
+    let service = dv.service_catalog.WorkspaceService.new()
+    let owner = person("owner", tenant)
+    let carol = person("carol", tenant)
+    let target: Option<str> = .Some("p1")
+    let issued = service.create_invitation(owner, tenant, target, invite("editor"))?
+    let stored = read_text(tenant, "SELECT string_agg(token_sha256, ',') FROM workspace_invitations", [])?
+    expect(stored.len() == 64 && !stored.contains(issued.token), "only the token hash is stored")?
+    refused(try service.accept_invitation(person("carol", run.other), issued.token), 404, "INVITATION_INVALID", "another tenant accepts")?
+    expect(service.accept_invitation(carol, issued.token)?.role == "editor", "an invitation is accepted")?
+    refused(try service.accept_invitation(carol, issued.token), 410, "INVITATION_USED", "a replayed token")?
+    let named = invite("viewer")
+    named.invitee_principal_id = .Some("carol")
+    let lower = service.create_invitation(owner, tenant, target, named)?
+    refused(try service.accept_invitation(person("dave", tenant), lower.token), 404, "INVITATION_INVALID", "the wrong invitee")?
+    expect(service.accept_invitation(carol, lower.token)?.role == "editor", "a lower invitation keeps the role")?
+    let expiring = service.create_invitation(owner, tenant, .None, invite("viewer"))?
+    change(
+        tenant,
+        "UPDATE workspace_invitations SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour' WHERE tenant_id = $$1 AND id = $$2",
+        [sql.text(tenant), sql.text(expiring.invitation.id)],
+    )?
+    refused(try service.accept_invitation(carol, expiring.token), 410, "INVITATION_EXPIRED", "an expired token")?
+    let revocable = service.create_invitation(owner, tenant, .None, invite("viewer"))?
+    refused(try service.revoke_invitation(carol, tenant, .None, revocable.invitation.id), 403, "ACCESS_DENIED", "an editor revokes")?
+    refused(try service.revoke_invitation(owner, tenant, target, revocable.invitation.id), 404, "INVITATION_INVALID", "a revoke in another scope")?
+    service.revoke_invitation(owner, tenant, .None, revocable.invitation.id)?
+    refused(try service.accept_invitation(carol, revocable.token), 410, "INVITATION_USED", "a revoked token")?
+    refused(try service.create_invitation(carol, tenant, target, invite("viewer")), 403, "ACCESS_DENIED", "an editor invites")?
+    let strict = service.with_max_pending_invitations(1)
+    let _ = strict.create_invitation(owner, tenant, .None, invite("viewer"))?
+    refused(try strict.create_invitation(owner, tenant, .None, invite("viewer")), 409, "INVITATION_LIMIT", "too many invitations")?
+    expect(service.list_invitations(owner, tenant, .None, 50)?.len() == 1, "only pending invitations are listed")?
+    role(tenant, "second", "organization", tenant, "owner")?
+    let orphan = service.create_invitation(person("second", tenant), tenant, .None, invite("viewer"))?
+    let _ = service.remove_member(owner, tenant, .None, "second", .Some("owner"))?
+    refused(try service.accept_invitation(person("eve", tenant), orphan.token), 410, "INVITATION_USED", "a removed member's invitation")?
+}

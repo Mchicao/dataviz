@@ -1,0 +1,213 @@
+namespace dv.pbir_importer
+
+@derive(Copy)
+pub struct InputLimits {
+    pub max_file_bytes: u64 = 16777216
+    pub max_total_bytes: u64 = 67108864
+    pub max_entries: u64 = 10000
+    pub max_depth: u64 = 32
+}
+
+priv struct Project {
+    root: str
+    limits: InputLimits
+}
+
+priv fn leaf(path: str) -> str { std.path.file_name_in(.Posix, path) ?? "" }
+priv fn parent(path: str) -> str { std.path.parent_in(.Posix, path) ?? "" }
+
+priv fn join(base: str, part: str) -> str {
+    if base.ends_with("/") { "$base$part" } else { "$base/$part" }
+}
+
+priv fn suffix(name: str) -> str {
+    let .Ok(at) = try name.rfind(".") else { return "" }
+    for i in 0..at {
+        if name.byte(i) != '.' { return name[at..].clone() }
+    }
+    ""
+}
+
+priv fn relative(root: str, path: str) -> str fails { Error } {
+    if path == root { return "" }
+    let prefix = join(root, "")
+    if !path.starts_with(prefix) { fail .Refused("PBIP artifact path escapes project root") }
+    path[prefix.len()..].clone()
+}
+
+priv fn metadata(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    let meta = std.sys.Fs.lstat(path) catch { _ => fail .Io }
+    if meta.kind is .Symlink { fail .Refused("Symlinked/reparse artifacts are outside this experimental import scope") }
+    if meta.kind is .Other { fail .Refused("Nonregular artifacts are outside this experimental import scope") }
+    meta
+}
+
+priv fn resolve(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let absolute = std.sys.Fs.resolve(path) catch { _ => fail .Io }
+    let _ = metadata(absolute)?
+    absolute
+}
+
+priv fn contained(p: Project, path: str, allow_root: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let _ = metadata(p.root)?
+    let tail = relative(p.root, path)?
+    let current = p.root.clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { fail .Refused("PBIP artifact path escapes project root") }
+        current = join(current, part)
+        let _ = metadata(current)?
+    }
+    let safe = resolve(current)?
+    if relative(p.root, safe)?.is_empty() && !allow_root { fail .Refused("PBIP artifact path escapes project root") }
+    safe
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return false }
+            fail .Io
+        }
+    }
+    true
+}
+
+priv fn name_of(path: str) -> str fails { Error } {
+    let name = leaf(path)
+    if name.is_empty() { fail .Refused("Artifact name is not UTF-8") }
+    name
+}
+
+priv fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let found = std.sys.Fs.list_lossless(dir) catch { _ => fail .Io }
+    if !found.invalid.is_empty() { fail .Refused("Artifact name is not UTF-8") }
+    let out: Vec<str> = []
+    for entry in found.entries { out.push(entry.name.clone()) }
+    out
+}
+
+priv fn is_dir(p: Project, path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exists(path)? && metadata(contained(p, path, true)?)?.kind is .Dir
+}
+
+priv fn is_dir_inside(p: Project, path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exists(path)? && metadata(contained(p, path, false)?)?.kind is .Dir
+}
+
+priv fn is_file(p: Project, path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    exists(path)? && metadata(contained(p, path, false)?)?.kind is .File
+}
+
+priv fn bytes(p: Project, path: str, available: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let safe = contained(p, path, false)?
+    let m = metadata(safe)?
+    if !(m.kind is .File) || m.len > p.limits.max_file_bytes { fail .Refused("File byte limit exceeded: $path") }
+    if m.len > available { fail .Refused("Project byte limit exceeded") }
+    let limit = std.num.min(available, p.limits.max_file_bytes)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(safe, limit) catch {
+        _ => {
+            let changed = metadata(safe)?
+            if changed.len > p.limits.max_file_bytes { fail .Refused("File byte limit exceeded: $path") }
+            if changed.len > available { fail .Refused("Project byte limit exceeded") }
+            fail .Io
+        }
+    }
+    data
+}
+
+priv fn read_text(p: Project, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let data = bytes(p, path, p.limits.max_file_bytes)?
+    universal_newlines(data.to_str() catch { _ => fail .InvalidInput })
+}
+
+priv fn universal_newlines(raw: str) -> str {
+    let start: u64 = if raw.starts_with("\u{feff}") { 3 } else { 0 }
+    raw[start..].clone().replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn read_json(p: Project, path: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let .Some(value) = parse_json(read_text(p, path)?)? else { fail .Refused("Invalid JSON in $path") }
+    value.clone()
+}
+
+priv fn entries(p: Project, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    if !is_dir(p, dir)? { return out }
+    for name in list_names(contained(p, dir, true)?)? {
+        if out.len() >= p.limits.max_entries { fail .Refused("Directory entry limit exceeded") }
+        out.push(contained(p, join(dir, name), false)?)
+    }
+    out.sort()
+    out
+}
+
+priv struct Walk {
+    count: u64 = 0
+    total: u64 = 0
+    files: Vec<str>
+}
+
+priv fn collect(p: Project, dir: str, depth: u64, mut walk: Walk) needs { std.sys.Fs } fails { Error } {
+    let safe = contained(p, dir, true)?
+    let children: Vec<str> = []
+    for name in list_names(safe)? {
+        if walk.count >= p.limits.max_entries { fail .Refused("Project entry limit exceeded") }
+        walk.count += 1
+        let path = contained(p, join(dir, name), false)?
+        let m = metadata(path)?
+        if m.kind is .Dir {
+            if depth >= p.limits.max_depth { fail .Refused("Directory depth limit exceeded") }
+            children.push(move path)
+        } else {
+            if m.len > p.limits.max_file_bytes { fail .Refused("File byte limit exceeded: $path") }
+            if m.len > p.limits.max_total_bytes - walk.total { fail .Refused("Project byte limit exceeded") }
+            walk.total += m.len
+            walk.files.push(move path)
+        }
+    }
+    for path in children { collect(p, path, depth + 1, mut walk)? }
+}
+
+priv fn sorted_files(p: Project, dir: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let walk = Walk { files: [] }
+    collect(p, dir, 0, mut walk)?
+    walk.files.sort_by(|a: str, b: str| a.replace("/", "\u{0}").cmp(b.replace("/", "\u{0}")))
+    walk.files
+}
+
+priv fn folder_hash(p: Project) -> str needs { std.sys.Fs } fails { Error } {
+    let hash = std.crypto.Sha256.new()
+    let available = p.limits.max_total_bytes
+    for path in sorted_files(p, p.root)? {
+        let data = bytes(p, path, available)?
+        available -= data.len()
+        if leaf(path) == ".platform" { continue }
+        hash.update(relative(p.root, path)?.replace("\\", "/"))
+        hash.update("\u{0}")
+        hash.update(data.view_of())
+        hash.update("\u{0}")
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn part(p: Project, base: str, raw: str, label: str) -> str needs { std.sys.Fs } fails { Error } {
+    let ref = dv.pycompat.strip(raw).replace("\\", "/")
+    let unsafe_path = "PBIP $label reference escapes project root: $raw"
+    if ref.is_empty() { fail .Refused("Unresolved PBIP $label reference: empty path") }
+    if ref.starts_with("/") || (ref.len() >= 2 && ref.byte(1) == ':') { fail .Refused(unsafe_path) }
+    let current = contained(p, base, true)?
+    for piece in ref.split("/") {
+        if piece.is_empty() || piece == "." { continue }
+        if piece == ".." {
+            if current == p.root { fail .Refused(unsafe_path) }
+            current = parent(current)
+        } else {
+            current = join(current, piece)
+            if exists(current)? { let _ = metadata(current)? }
+        }
+    }
+    if current == p.root { fail .Refused(unsafe_path) }
+    if !is_dir_inside(p, current)? { fail .Refused("Unresolved PBIP $label reference: $raw") }
+    contained(p, current, false)?
+}

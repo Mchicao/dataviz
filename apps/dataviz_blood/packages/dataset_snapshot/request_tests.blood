@@ -1,0 +1,111 @@
+namespace dv.dataset_snapshot
+
+priv const LOAD_TEXT: str = r#"{"protocol":1,"op":"load","output_dir":"@OUT@","schema":@SCHEMA@,"logical_content_sha256":"@LOGICAL@","total_rows":2,"files":[{"path":"@PATH@","sha256":"@HASH@","bytes":@BYTES@,"rows":2}]}"#
+
+priv fn verdict(response: str) -> str {
+    let answer = std.json.Value.parse(response) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let status = given_text(answer, "status") ?? "no status"
+    let detail = given_text(answer, "code") ?? given_text(answer, "logical_content_sha256") ?? ""
+    "$status:$detail:${given_text(answer, "message") ?? ""}"
+}
+
+priv fn difference(expected: str, actual: str) -> str {
+    let agrees = expected == actual || (expected == "panic" && !actual.starts_with("ok"))
+    if agrees { "" } else { "expected $expected, got $actual" }
+}
+
+priv fn prepare_text(columns: str, rows: str, extra: str) -> str {
+    let full = rows.replace("@LONG@", "x".repeat(2000))
+    "{\"protocol\":1,\"op\":\"prepare\",\"staging_dir\":\"/work\",\"columns\":$columns,\"rows\":$full$extra}"
+}
+
+priv fn answer_in_empty_dir(request: str) -> str fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/full")?
+        std.sys.Fs.write("/full/f", [120])?
+        verdict(process(std.bytes.of_str(request)))
+    }
+}
+
+priv fn prepared_differences(cases: Vec<(str, str, str, str)>) -> Vec<str> fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for (columns, rows, extra, expected) in cases {
+        let miss = difference(expected, answer_in_empty_dir(prepare_text(columns, rows, extra))?)
+        if !miss.is_empty() { found.push("$columns ${rows} $extra: $miss") }
+    }
+    found
+}
+
+test "prepare answers like the recorded Rust answers, part 1" { assert prepared_differences(prepared_1())? == [] }
+
+test "prepare answers like the recorded Rust answers, part 2" { assert prepared_differences(prepared_2())? == [] }
+
+test "prepare answers like the recorded Rust answers, part 3" { assert prepared_differences(prepared_3())? == [] }
+
+test "prepare answers like the recorded Rust answers, part 4" { assert prepared_differences(prepared_4())? == [] }
+
+test "whole requests answer like the recorded Rust answers" {
+    let found: Vec<str> = []
+    for (body, expected) in bodies_1() {
+        let request = body.replace("@DIR@", "/work").replace("@FILE@", "/full/f").replace("@FULL@", "/full")
+        let miss = difference(expected, answer_in_empty_dir(request)?)
+        if !miss.is_empty() { found.push("$body: $miss") }
+    }
+    assert found == []
+}
+
+priv fn swapped(text: str, from: str, to: str) -> str {
+    let at = text.find(from) catch { std.NotFound { .. } => return "marker not found: $from" }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn loaded(from: str, to: str) -> str fails { std.sys.IoError, std.json.Bad } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/out")?
+        let rows = r#"[[["int64","1"],["string","ab"]],[null,["string","cd"]]]"#
+        let made = std.json.Value.parse(process(std.bytes.of_str(prepare_text(r#"["a","s"]"#, rows, ""))))?
+        let schema = if made.get_view("schema") is .Some(found) { found.encode() } else { "" }
+        let named = from.starts_with("\"name\"") || from.starts_with("\"nullable\"") || from.starts_with("\"physical_type\"")
+        let text = if named { LOAD_TEXT.replace("@SCHEMA@", schema) } else { LOAD_TEXT }
+        let request = swapped(text, from, to).replace("@SCHEMA@", schema).replace("@OUT@", "/out")
+            .replace("@LOGICAL@", given_text(made, "logical_content_sha256") ?? "").replace("@PATH@", "/work/data.parquet")
+            .replace("@HASH@", given_text(made, "file_sha256") ?? "").replace("@BYTES@", "${field_u64(made, "file_bytes") ?? 0}")
+        verdict(process(std.bytes.of_str(request)))
+    }
+}
+
+test "manifests answer like the recorded Rust answers" {
+    let found: Vec<str> = []
+    for (from, to, expected) in changes_1() {
+        let miss = difference(expected, loaded(from, to)?)
+        if !miss.is_empty() { found.push("$from -> $to: $miss") }
+    }
+    assert found == []
+}
+
+test "links and files are refused as folders, and a rejected request leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.Fs.symlink("/real", "/link")?
+        let linked = prepare_text(r#"["a"]"#, "[]", "").replace("/work", "/link")
+        assert verdict(process(std.bytes.of_str(linked))) == "invalid:invalid_staging_dir:Staging directory must be a real non-symlink directory."
+        let small = prepare_text(r#"["a"]"#, r#"[[["string","ab"]]]"#, r#","limits":{"max_snapshot_bytes":1}"#).replace("/work", "/real")
+        assert verdict(process(std.bytes.of_str(small))) == "budget:snapshot_byte_budget:Snapshot exceeds byte budget"
+        assert std.sys.Fs.list_lossless("/real")?.entries.is_empty()
+        std.sys.Fs.write("/data", [1])?
+        std.sys.Fs.symlink("/data", "/alias")?
+        let entry = r#"{"path":"/alias","sha256":"a","bytes":1,"rows":0}"#
+        let load = "{\"protocol\":1,\"op\":\"load\",\"output_dir\":\"/real\",\"schema\":[{\"name\":\"a\",\"nullable\":true,\"physical_type\":\"date\"}],\"logical_content_sha256\":\"\",\"total_rows\":0,\"files\":[$entry]}"
+        assert verdict(process(std.bytes.of_str(load))) == "invalid:invalid_input_path:Snapshot input file must be a real non-symlink file."
+    }
+}
+
+test "the request size limit is checked before the content" {
+    let long = std.bytes.Bytes.with_capacity(MAX_INPUT_BYTES_HARD + 1)
+    long.push_str(" ".repeat(MAX_INPUT_BYTES_HARD + 1))
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert verdict(process(long.view_of())) == "budget:input_budget:Request exceeds input byte budget."
+    }
+}

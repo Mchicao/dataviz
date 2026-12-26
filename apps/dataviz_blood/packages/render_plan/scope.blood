@@ -1,0 +1,176 @@
+namespace dv.render_plan
+
+pub const AGGREGATE_FILTER: str = "aggregate:"
+priv const MAX_RANKING: u64 = 10000
+
+pub struct Ranking {
+    pub count: u64
+    pub owner: str
+    pub name: str
+    pub aggregate: Option<AggregateFilter>
+}
+
+pub struct AggregateFilter {
+    pub function: str
+    pub field: str
+}
+
+pub struct Relationship {
+    pub from_entity: str
+    pub to_entity: str
+    pub cardinality: str
+    pub cross_filter: str
+}
+
+pub struct FilterScope {
+    priv filtered_by: Option<std.BTreeMap<str, ()>>
+}
+
+pub fn ranking_args(scope: str, values: [std.json.Value]) -> Option<Ranking> {
+    if values.len() != 2 || scope != "visual" { return .None }
+    let .Some(count) = values[0].as_u64() else { return .None }
+    let .Some(metric) = values[1].as_str() else { return .None }
+    if count < 1 || count > MAX_RANKING { return .None }
+    if aggregate_filter(metric) is .Some(found) && ranks_by_aggregate(found.function) {
+        return .Some(Ranking { count, owner: "", name: "", aggregate: .Some(found) })
+    }
+    if !metric.starts_with("measure:") { return .None }
+    let .Some(parts) = split_once(metric["measure:".len()..].clone(), ".") else { return .None }
+    .Some(Ranking { count, owner: parts.0.clone(), name: parts.1.clone(), aggregate: .None })
+}
+
+pub fn ranks_by_aggregate(function: str) -> bool {
+    match function {
+        "sum" | "avg" | "count" | "count_distinct" => true,
+        _ => false,
+    }
+}
+
+pub fn aggregate_filter(target: str) -> Option<AggregateFilter> {
+    if !target.starts_with(AGGREGATE_FILTER) { return .None }
+    let .Some(parts) = split_once(target[AGGREGATE_FILTER.len()..].clone(), ":") else { return .None }
+    match parts.0 {
+        "sum" | "avg" | "count_distinct" | "min" | "max" | "count" =>
+            .Some(AggregateFilter { function: parts.0.clone(), field: parts.1.clone() }),
+        _ => .None,
+    }
+}
+
+pub fn compares_measures(operator: str, values: [std.json.Value]) -> bool {
+    if values.len() == 0 { return operator == "is_not_null" }
+    if values.len() != 1 || !values[0].is_number() { return false }
+    match operator {
+        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" => true,
+        _ => false,
+    }
+}
+
+pub fn ranking_predicate(count: u64, column: std.json.Value, measure: std.json.Value) -> std.json.Value {
+    let out = members()
+    put_text(mut out, "op", "lte")
+    put(mut out, "values", list_json([std.json.Value.from_u64(count)]))
+    put(mut out, "expression", expression_node("modify", "rank_desc", "", [column.clone(), measure.clone()]))
+    finish(move out)
+}
+
+priv fn connect(mut graph: std.BTreeMap<str, Vec<str>>, source: str, target: str) {
+    let linked = graph.remove(source) ?? []
+    linked.push(target.clone())
+    graph.insert(source.clone(), move linked)
+}
+
+pub fn filter_reach(entities: Vec<str>, active_relationships: Vec<Relationship>) -> std.BTreeMap<str, std.BTreeMap<str, ()>> {
+    let graph = std.BTreeMap.new<str, Vec<str>>()
+    for link in active_relationships {
+        connect(mut graph, link.from_entity, link.to_entity)
+        if link.cross_filter != "single" || link.cardinality != "many_to_one" {
+            connect(mut graph, link.to_entity, link.from_entity)
+        }
+    }
+    let out = std.BTreeMap.new<str, std.BTreeMap<str, ()>>()
+    for entity in entities {
+        let reached = std.BTreeMap.new<str, ()>()
+        let pending: Vec<str> = [entity.clone()]
+        while (try pending.pop()).ok() is .Some(next) {
+            if graph.get_view(next) is .Some(linked) {
+                for i in 0..linked.len() {
+                    let source = linked[i].clone()
+                    if source != entity && !reached.contains(source) {
+                        reached.insert(source.clone(), ())
+                        pending.push(source.clone())
+                    }
+                }
+            }
+        }
+        out.insert(entity.clone(), move reached)
+    }
+    out
+}
+
+pub fn FilterScope.for_visual(sources: std.BTreeMap<str, ()>, reach: std.json.Value) -> FilterScope {
+    if sources.is_empty() { return FilterScope { filtered_by: .None } }
+    let filtered_by = std.BTreeMap.new<str, ()>()
+    for source in sources.keys_cloned() {
+        filtered_by.insert(source.clone(), ())
+        let .Some(found) = reach.get_view(source) else { return FilterScope { filtered_by: .None } }
+        if !found.is_array() { return FilterScope { filtered_by: .None } }
+        for entity in array(reach, source) {
+            if entity.as_str() is .Some(name) { filtered_by.insert(name.clone(), ()) }
+        }
+    }
+    FilterScope { filtered_by: .Some(filtered_by) }
+}
+
+pub fn FilterScope.excludes_field(scope: FilterScope, entity: str) -> bool {
+    if scope.filtered_by is .Some(tables) { !tables.contains(entity) } else { false }
+}
+
+pub fn visual_source(sources: std.BTreeMap<str, ()>, all_aggregated: bool, native_type: str, lookups: std.json.Value) -> Option<str> {
+    if native_type == "multiRowCard" && all_aggregated {
+        let facts: Vec<str> = []
+        for source in sources.keys_cloned() {
+            if lookups.get_view(source).is_some() { facts.push(source.clone()) }
+        }
+        if facts.len() == 1 { return .Some(facts[0].clone()) }
+    }
+    query_source(sources, lookups)
+}
+
+pub fn query_source(sources: std.BTreeMap<str, ()>, lookups: std.json.Value) -> Option<str> {
+    let names = sources.keys_cloned()
+    if names.len() == 1 { return .Some(names[0].clone()) }
+    let facts: Vec<str> = []
+    for fact in names {
+        let listed = if lookups.get_view(fact) is .Some(found) { found.is_array() } else { false }
+        if listed {
+            let dimensions = std.BTreeMap.new<str, ()>()
+            for entry in array(lookups, fact) {
+                if entry.as_str() is .Some(name) { dimensions.insert(name.clone(), ()) }
+            }
+            let covers = true
+            for source in names {
+                if source != fact && !dimensions.contains(source) { covers = false }
+            }
+            if covers { facts.push(fact.clone()) }
+        }
+    }
+    if facts.len() == 1 { .Some(facts[0].clone()) } else { .None }
+}
+
+pub fn nonnegative_integer(value: std.json.Value) -> bool {
+    let .Number { value: number } = value else { return false }
+    for i in 0..number.text.len() {
+        if !std.text.is_ascii_digit(number.text.byte(i)) { return false }
+    }
+    !number.text.is_empty()
+}
+
+pub fn is_unselected_slicer(condition: std.json.Value) -> bool {
+    let operator = text(condition, "operator")
+    is_true(condition, "is_interactive_slicer") && (operator == "equals" || operator == "in")
+        && array(condition, "values").len() == 0
+}
+
+pub fn custom_spec(value: std.json.Value) -> dv.custom_visual.CustomVisualSpec fails { Failure } {
+    dv.custom_visual.parse_spec(value) catch { error => fail failure(error.message()) }
+}

@@ -1,0 +1,388 @@
+namespace dv.store_authoring
+
+pub struct Materialization {
+    pub render_plan: std.json.Value = .Null
+    pub runtime_results: Option<std.json.Value> = .None
+    pub datasets: Option<std.json.Value> = .None
+    pub semantic_model: Option<std.json.Value> = .None
+    pub presentation_ir: Option<std.json.Value> = .None
+    pub interaction_ir: Option<std.json.Value> = .None
+    pub credential_scan: Option<std.json.Value> = .None
+}
+
+pub struct VersionJobCompletion {
+    pub job_id: str
+    pub lease_token: str
+    pub project_id: str
+    pub version_id: str
+    pub result: std.json.Value
+    pub materialization: Materialization
+    pub sources: Vec<dv.store_platform.EntitySource>
+}
+
+priv struct MaterializedTarget {
+    tenant_id: str
+    project_id: Option<str>
+    version_id: str
+    keep_datasets: bool
+    overwrite_message: str
+}
+
+priv struct CanonicalColumns {
+    semantic: Option<std.json.Value>
+    presentation: Option<std.json.Value>
+    interaction: Option<std.json.Value>
+    checksum: Option<str>
+}
+
+priv fn require_object(value: Option<std.json.Value>, name: str) fails { dv.service_core.ServiceError } {
+    if value is .Some(found) && !found.is_object() { fail dv.service_core.ServiceError.bad_request("$name materialization is invalid") }
+}
+
+priv fn has_any_ir(materialization: Materialization) -> bool {
+    materialization.semantic_model.is_some() || materialization.presentation_ir.is_some() || materialization.interaction_ir.is_some()
+}
+
+priv fn validate_materialization(materialization: Materialization) fails { dv.service_core.ServiceError } {
+    if !materialization.render_plan.is_object() { fail dv.service_core.ServiceError.bad_request("render_plan materialization is required") }
+    require_object(materialization.runtime_results, "runtime_results")?
+    require_object(materialization.datasets, "datasets")?
+    require_object(materialization.semantic_model, "semantic_model")?
+    require_object(materialization.presentation_ir, "presentation_ir")?
+    require_object(materialization.interaction_ir, "interaction_ir")?
+    require_object(materialization.credential_scan, "credential_scan")?
+}
+
+priv fn require_canonical_set(materialization: Materialization) fails { dv.service_core.ServiceError } {
+    let present = materialization.semantic_model.is_some()
+    if present != materialization.presentation_ir.is_some() || present != materialization.interaction_ir.is_some() {
+        fail dv.service_core.ServiceError.bad_request("canonical version materialization requires all three IRs together")
+    }
+}
+
+priv fn canonical_columns(materialization: Materialization) -> CanonicalColumns fails { dv.service_core.ServiceError } {
+    if materialization.semantic_model is .Some(semantic)
+        && materialization.presentation_ir is .Some(presentation)
+        && materialization.interaction_ir is .Some(interaction) {
+        let ir = CanonicalIr.parse(semantic, presentation, interaction) catch {
+            problem => fail dv.service_core.ServiceError.bad_request(problem.message),
+        }
+        validate_cross_ir_consistency(ir)?
+        let snapshot = ir.snapshot()?
+        return CanonicalColumns {
+            semantic: .Some(dv.semantic_authoring.member(snapshot.payload, "semantic")),
+            presentation: .Some(dv.semantic_authoring.member(snapshot.payload, "presentation")),
+            interaction: .Some(dv.semantic_authoring.member(snapshot.payload, "interaction")),
+            checksum: .Some(snapshot.checksum),
+        }
+    }
+    CanonicalColumns {
+        semantic: materialization.semantic_model.clone(),
+        presentation: materialization.presentation_ir.clone(),
+        interaction: materialization.interaction_ir.clone(),
+        checksum: .None,
+    }
+}
+
+priv fn is_legacy_dataset_wire(raw: Option<std.json.Value>) -> bool {
+    let .Some(datasets) = raw else { return true }
+    let .Object { keys, values } = datasets else { return false }
+    for i in 0..keys.len() {
+        for key in ["name", "columns", "rows"] {
+            if values.get(i).get_view(key).is_none() { return false }
+        }
+    }
+    true
+}
+
+priv fn persist(
+    tx: dv.store.Tenant,
+    target: MaterializedTarget,
+    materialization: Materialization,
+    datasets: Option<std.json.Value>,
+) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let columns = dv.store_platform.POPULATED_VERSION_COLUMNS
+    let found = tx.first<dv.store_platform.VersionOccupancy>(
+        "SELECT $columns FROM versions v JOIN projects p ON p.tenant_id = v.tenant_id AND p.id = v.project_id WHERE v.tenant_id = $$1 AND v.id = $$2 AND ($$3::text IS NULL OR v.project_id = $$3::text) FOR UPDATE",
+        [sql.text(target.tenant_id), sql.text(target.version_id), dv.store_platform.optional_text(target.project_id)],
+    )?
+    let .Some(version) = found else { fail dv.service_core.ServiceError.not_found("Version", target.version_id) }
+    let assignment = if target.keep_datasets { "COALESCE($$3::jsonb, datasets)" } else { "$$3::jsonb" }
+    let updated = if version.is_populated() {
+        if has_any_ir(materialization) { fail conflict(target.overwrite_message) }
+        tx.exec(
+            "UPDATE versions SET render_plan=$$1, runtime_results=$$2, datasets=$assignment, credential_scan=$$4 WHERE tenant_id=$$5 AND id=$$6 AND ($$7::text IS NULL OR project_id=$$7::text)",
+            [
+                dv.store_platform.json_param(materialization.render_plan), optional_json(materialization.runtime_results),
+                optional_json(datasets), optional_json(materialization.credential_scan), sql.text(target.tenant_id),
+                sql.text(target.version_id), dv.store_platform.optional_text(target.project_id),
+            ],
+        )?
+    } else {
+        let canonical = canonical_columns(materialization)?
+        tx.exec(
+            "UPDATE versions SET render_plan=$$1, runtime_results=$$2, datasets=$assignment, semantic_model=$$4, presentation_ir=$$5, interaction_ir=$$6, credential_scan=$$7, checksum=COALESCE($$8::text, checksum) WHERE tenant_id=$$9 AND id=$$10 AND ($$11::text IS NULL OR project_id=$$11::text)",
+            [
+                dv.store_platform.json_param(materialization.render_plan), optional_json(materialization.runtime_results),
+                optional_json(datasets), optional_json(canonical.semantic), optional_json(canonical.presentation),
+                optional_json(canonical.interaction), optional_json(materialization.credential_scan),
+                dv.store_platform.optional_text(canonical.checksum), sql.text(target.tenant_id), sql.text(target.version_id), dv.store_platform.optional_text(target.project_id),
+            ],
+        )?
+    }
+    if updated != 1 { fail dv.service_core.ServiceError.not_found("Version", target.version_id) }
+}
+
+priv fn starts_untouched(tx: dv.store.Tenant, tenant_id: str, completion: VersionJobCompletion) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = tx.scalar<str>(
+        "SELECT id FROM projects WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
+        [sql.text(tenant_id), sql.text(completion.project_id)],
+    )?
+    let columns = dv.store_platform.POPULATED_VERSION_COLUMNS
+    let found = tx.first<dv.store_platform.VersionOccupancy>(
+        "SELECT $columns FROM versions v JOIN projects p ON p.tenant_id = v.tenant_id AND p.id = v.project_id WHERE v.tenant_id = $$1 AND v.id = $$2 AND v.project_id = $$3",
+        [sql.text(tenant_id), sql.text(completion.version_id), sql.text(completion.project_id)],
+    )?
+    found is .Some(version) && version.accepts_import()
+}
+
+priv fn insert_imported_version(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    completion: VersionJobCompletion,
+    datasets: Option<std.json.Value>,
+) -> str needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let canonical = canonical_columns(completion.materialization)?
+    let version_id = "import-${completion.job_id}"
+    let _ = tx.exec(
+        "INSERT INTO versions(tenant_id, project_id, id, version_number, checksum, is_active, semantic_model, presentation_ir, interaction_ir, parent_version_id, message, created_at, render_plan, runtime_results, datasets, credential_scan) SELECT $$1,$$2,$$3,2,$$4,true,$$5,$$6,$$7,$$8, left('Imported from ' || COALESCE(input->>'source_name', 'a file'), 200), now(),$$9,$$10,$$11,$$12 FROM jobs WHERE tenant_id=$$1 AND id=$$13",
+        [
+            sql.text(tenant_id), sql.text(completion.project_id), sql.text(version_id),
+            dv.store_platform.optional_text(canonical.checksum), optional_json(canonical.semantic),
+            optional_json(canonical.presentation), optional_json(canonical.interaction), sql.text(completion.version_id),
+            dv.store_platform.json_param(completion.materialization.render_plan),
+            optional_json(completion.materialization.runtime_results), optional_json(datasets),
+            optional_json(completion.materialization.credential_scan), sql.text(completion.job_id),
+        ],
+    )?
+    let _ = tx.exec(
+        "UPDATE jobs SET version_id=$$3 WHERE tenant_id=$$1 AND id=$$2",
+        [sql.text(tenant_id), sql.text(completion.job_id), sql.text(version_id)],
+    )?
+    version_id
+}
+
+priv fn legacy_datasets(datasets: Option<std.json.Value>) -> Option<std.json.Value> needs { dv.store_platform.SnapshotStorage } {
+    if dv.store_platform.SnapshotStorage.available() { return .None }
+    .Some(datasets.clone() ?? dv.semantic_authoring.Record.new().finish())
+}
+
+pub fn materialize_version(
+    settings: dv.store_platform.LifecycleSettings,
+    tenant_id: str,
+    version_id: str,
+    materialization: Materialization,
+) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    validate_materialization(materialization)?
+    let lease = dv.store_platform.publication_lease(settings, tenant_id, version_id)?
+    match (try materialize_held(lease, tenant_id, version_id, materialization)) {
+        .Ok(_) => dv.store_platform.finish_lease(settings, move lease, true)?
+        .Err(problem) => {
+            lease.release()
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn materialize_held(
+    lease: dv.store_platform.LifecycleLease,
+    tenant_id: str,
+    version_id: str,
+    materialization: Materialization,
+) needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let prepared = dv.store_platform.prepare_snapshots(tenant_id, materialization.datasets)?
+    let datasets = legacy_datasets(materialization.datasets)
+    let target = MaterializedTarget {
+        tenant_id: tenant_id.clone(),
+        project_id: .None,
+        version_id: version_id.clone(),
+        keep_datasets: true,
+        overwrite_message: "Canonical content of a durable or published version cannot be overwritten by materialization.",
+    }
+    provide { dv.store_platform.LeaseDb(lease.session_for(tenant_id)) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+            persist(tx, target, materialization, datasets)?
+            if prepared is .Some(snapshots) { dv.store_platform.bind_prepared_snapshots(tx, tenant_id, version_id, snapshots)? }
+        })?
+    }
+}
+
+priv fn holds_version_job(tx: dv.store.Tenant, tenant_id: str, completion: VersionJobCompletion) -> bool needs { sql.Db } fails { dv.service_core.ServiceError } {
+    tx.scalar<str>(
+        "SELECT id FROM jobs WHERE tenant_id=$$1 AND id=$$2 AND status='RUNNING' AND lease_token=$$3 AND lease_expires_at > clock_timestamp() AND project_id=$$4 AND version_id=$$5",
+        [
+            sql.text(tenant_id), sql.text(completion.job_id), sql.text(completion.lease_token),
+            sql.text(completion.project_id), sql.text(completion.version_id),
+        ],
+    )?.is_some()
+}
+
+priv fn complete_version_job_in(
+    tx: dv.store.Tenant,
+    tenant_id: str,
+    completion: VersionJobCompletion,
+    prepared: Option<std.BTreeMap<str, dv.store_platform.PreparedSnapshot>>,
+) -> bool needs { sql.Db, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if !dv.store_platform.lock_running_job(tx, tenant_id, completion.job_id)? { return false }
+    let completed = tx.scalar<str>(
+        "UPDATE jobs SET status='COMPLETED', result=$$1, completed_at=clock_timestamp(), error_code=NULL, error_message=NULL, lease_token=NULL, lease_expires_at=NULL WHERE tenant_id=$$2 AND id=$$3 AND status='RUNNING' AND lease_token=$$4 AND lease_expires_at > clock_timestamp() AND project_id=$$5 AND version_id=$$6 RETURNING id",
+        [
+            dv.store_platform.json_param(completion.result), sql.text(tenant_id), sql.text(completion.job_id),
+            sql.text(completion.lease_token), sql.text(completion.project_id), sql.text(completion.version_id),
+        ],
+    )?
+    if completed.is_none() { return false }
+    let materialization = completion.materialization.clone()
+    validate_materialization(materialization)?
+    require_canonical_set(materialization)?
+    let datasets = legacy_datasets(materialization.datasets)
+    let version_id = completion.version_id.clone()
+    if has_any_ir(materialization) && starts_untouched(tx, tenant_id, completion)? {
+        version_id = insert_imported_version(tx, tenant_id, completion, datasets)?
+    } else {
+        let target = MaterializedTarget {
+            tenant_id: tenant_id.clone(),
+            project_id: .Some(completion.project_id.clone()),
+            version_id: completion.version_id.clone(),
+            keep_datasets: dv.store_platform.SnapshotStorage.available(),
+            overwrite_message: "Canonical content of a durable or published version cannot be overwritten by job completion.",
+        }
+        persist(tx, target, materialization, datasets)?
+    }
+    dv.store_platform.replace_external_sources(tx, tenant_id, completion.project_id, completion.sources)?
+    if prepared is .Some(snapshots) { dv.store_platform.bind_prepared_snapshots(tx, tenant_id, version_id, snapshots)? }
+    true
+}
+
+pub fn complete_version_job(
+    settings: dv.store_platform.LifecycleSettings,
+    tenant_id: str,
+    completion: VersionJobCompletion,
+) -> bool needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    complete_version_job_with_images(settings, tenant_id, completion, [])?
+}
+
+pub fn complete_version_job_with_images(
+    settings: dv.store_platform.LifecycleSettings,
+    tenant_id: str,
+    completion: VersionJobCompletion,
+    images: [dv.store_platform.ImageFile],
+) -> bool needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.publication_lease(settings, tenant_id, completion.version_id)?
+    match (try complete_held(lease, tenant_id, completion, images)) {
+        .Ok(completed) => {
+            dv.store_platform.finish_lease(settings, move lease, true)?
+            completed
+        }
+        .Err(problem) => {
+            lease.release()
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn complete_held(
+    lease: dv.store_platform.LifecycleLease,
+    tenant_id: str,
+    completion: VersionJobCompletion,
+    images: [dv.store_platform.ImageFile],
+) -> bool needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.ImageObjects } fails { dv.service_core.ServiceError } {
+    let prepared: Option<std.BTreeMap<str, dv.store_platform.PreparedSnapshot>> = .None
+    if dv.store_platform.SnapshotStorage.available() {
+        let held = provide { dv.store_platform.LeaseDb(lease.session_for(tenant_id)) } {
+            dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool { holds_version_job(tx, tenant_id, completion)? })?
+        }
+        if !held { return false }
+        let datasets = completion.materialization.datasets.clone() ?? dv.semantic_authoring.Record.new().finish()
+        prepared = dv.store_platform.prepare_snapshots(tenant_id, .Some(datasets))?
+    }
+    dv.store_platform.persist_images(tenant_id, completion.project_id, images)?
+    provide { dv.store_platform.LeaseDb(lease.session_for(tenant_id)) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> bool { complete_version_job_in(tx, tenant_id, completion, prepared)? })?
+    }
+}
+
+@derive(sql.Row)
+priv struct LegacyRow {
+    datasets: Option<str>
+    dataset_binding_sha256: Option<str>
+}
+
+pub fn backfill_dataset_snapshots(
+    settings: dv.store_platform.LifecycleSettings,
+    tenant_id: str,
+    version_id: str,
+) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage, dv.store_platform.LifecycleEvents, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let lease = dv.store_platform.publication_lease(settings, tenant_id, version_id)?
+    match (try backfill_held(lease, tenant_id, version_id)) {
+        .Ok(digest) => {
+            dv.store_platform.finish_lease(settings, move lease, false)?
+            digest.clone()
+        }
+        .Err(problem) => {
+            lease.release()
+            fail problem.clone()
+        }
+    }
+}
+
+priv fn backfill_held(lease: dv.store_platform.LifecycleLease, tenant_id: str, version_id: str) -> str needs { sql.Db, dv.store_platform.Sessions, dv.store_platform.SnapshotStorage } fails { dv.service_core.ServiceError } {
+    if !dv.store_platform.SnapshotStorage.available() { fail dv.service_core.ServiceError.internal("Snapshot storage is not configured") }
+    let session = lease.session_for(tenant_id)
+    let found = provide { dv.store_platform.LeaseDb(session) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<LegacyRow> {
+            tx.first<LegacyRow>("SELECT datasets, dataset_binding_sha256 FROM versions WHERE tenant_id=$$1 AND id=$$2", [sql.text(tenant_id), sql.text(version_id)])?
+        })?
+    }
+    let .Some(row) = found else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+    if row.dataset_binding_sha256 is .Some(bound) { return bound.clone() }
+    let stored = json_column(row.datasets)?
+    if !is_legacy_dataset_wire(stored) {
+        fail dv.store_platform.runtime_materialization("Legacy dataset payload is invalid for snapshot backfill.")
+    }
+    let raw = stored ?? std.json.Value.Null
+    let fingerprint = dv.store_platform.canonical_sha256(raw)?
+    let legacy = dv.semantic_authoring.Record.new()
+    let prepared = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let dataset = dv.store_platform.SnapshotStorage.normalize_dataset(keys.get(i), values.get(i))?
+            prepared.insert(keys.get(i).clone(), dv.store_platform.SnapshotStorage.prepare(tenant_id, keys.get(i), dataset)?)
+            legacy.put(keys.get(i), dataset)
+        }
+    }
+    let restored = dv.semantic_authoring.Record.new()
+    for entry in prepared.entries_cloned() {
+        restored.put(
+            entry.0,
+            dv.store_platform.SnapshotStorage.load(tenant_id, entry.1.manifest, entry.1.dataset_name, entry.1.manifest_sha256)?,
+        )
+    }
+    if !dv.store_platform.same_dataset_wire(legacy.finish(), restored.finish())? {
+        fail dv.store_platform.runtime_materialization("Snapshot backfill requires exact scalar wire equality; version remains on legacy reads.")
+    }
+    provide { dv.store_platform.LeaseDb(session) } {
+        dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| {
+            let locked = tx.first<LegacyRow>(
+                "SELECT datasets, dataset_binding_sha256 FROM versions WHERE tenant_id=$$1 AND id=$$2 FOR UPDATE",
+                [sql.text(tenant_id), sql.text(version_id)],
+            )?
+            let .Some(current) = locked else { fail dv.service_core.ServiceError.not_found("Version", version_id) }
+            if dv.store_platform.canonical_sha256(json_column(current.datasets)? ?? std.json.Value.Null)? != fingerprint {
+                fail conflict("Legacy dataset changed during snapshot backfill.")
+            }
+            dv.store_platform.bind_prepared_snapshots(tx, tenant_id, version_id, prepared)?
+        })?
+    }
+    dv.store_platform.snapshot_binding_digest(prepared)?
+}

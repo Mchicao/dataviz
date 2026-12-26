@@ -1,0 +1,69 @@
+namespace dv.web_numeric_oracle
+
+priv fn digits(s: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for b in s {
+        if !digit(b) { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn bounded(s: [u8], at: u64, max: u64) -> bool {
+    at + 2 <= s.len() && digits(s[at..at + 2]) is .Some(n) && n <= max
+}
+
+priv fn is_time(s: [u8]) -> bool {
+    if !bounded(s, 0, 23) { return false }
+    if s.len() == 2 { return true }
+    if s[2] != ':' || !bounded(s, 3, 59) { return false }
+    if s.len() == 5 { return true }
+    if s[5] != ':' || !bounded(s, 6, 59) { return false }
+    let i: u64 = 8
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && digit(s[i]) { i += 1 }
+        if i < 10 || i > 15 { return false }
+    }
+    if i == s.len() || (i + 1 == s.len() && s[i] == 'Z') { return true }
+    s.len() == i + 6 && (s[i] == '+' || s[i] == '-') && bounded(s, i + 1, 23)
+        && s[i + 3] == ':' && bounded(s, i + 4, 59)
+}
+
+priv fn valid_date(s: [u8]) -> bool fails { Rejected } {
+    if s.len() < 4 { return false }
+    let .Some(year) = digits(s[..4]) else { return false }
+    if s.len() < 10 || s[4] != '-' || s[7] != '-' { fail reject("unsupported_iso_datetime") }
+    let .Some(month) = digits(s[5..7]) else { fail reject("unsupported_iso_datetime") }
+    let .Some(day) = digits(s[8..10]) else { fail reject("unsupported_iso_datetime") }
+    let max: u64 = match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+    if year == 0 || month == 0 || month > 12 || day == 0 || day > max { return false }
+    if s.len() == 10 || ((s[10] == 'T' || s[10] == ' ') && is_time(s[11..])) { return true }
+    fail reject("unsupported_iso_datetime")
+}
+
+priv fn period_start(value: std.json.Value, period: std.json.Value) -> std.json.Value fails { Rejected } {
+    let .Str(text) = value else { return value.clone() }
+    if !(period is .Str("month") | .Str("year")) || !valid_date(text)? { return value.clone() }
+    if period is .Str("month") { return string("${text[..7]}-01") }
+    string("${text[..4]}-01-01")
+}
+
+priv fn prune_future(extra: Vec<Group>, groups: Vec<Group>, at: u64) -> Vec<str> fails { Rejected } {
+    let boundary = std.json.Value.Null
+    for group in groups {
+        let value = group.key[at]
+        if !value.is_null() && (boundary.is_null() || compare(value, boundary, "gt")?) { boundary = value.clone() }
+    }
+    let kept: Vec<str> = []
+    for group in extra {
+        let value = group.key[at]
+        if boundary.is_null() || value.is_null() || compare(value, boundary, "le")? { kept.push(group.label.clone()) }
+    }
+    kept
+}

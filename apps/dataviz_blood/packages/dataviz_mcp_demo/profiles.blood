@@ -1,0 +1,187 @@
+namespace dv.dataviz_mcp_demo
+
+pub struct Profiles {
+    pub source: Option<str>
+    pub metadata: Option<str>
+    pub relationships: Option<str>
+    pub supply: Option<str>
+    pub camadas: Option<str>
+    pub rows: u64
+}
+
+pub fn Profiles.none() -> Profiles {
+    Profiles { source: .None, metadata: .None, relationships: .None, supply: .None, camadas: .None, rows: 5000 }
+}
+
+pub fn Profiles.enabled(profiles: Profiles) -> bool { profiles.source.is_some() || profiles.supply.is_some() || profiles.camadas.is_some() }
+
+pub struct Table {
+    pub name: str
+    pub rows: Vec<Vec<std.json.Value>>
+}
+
+pub struct Section {
+    pub template: std.json.Value
+    pub hashes: Vec<str>
+    pub tables: Vec<Table>
+}
+
+pub struct Generated {
+    pub semantic: std.json.Value
+    pub tables: Vec<Table>
+    pub documents: Vec<std.json.Value>
+}
+
+priv struct Composite {
+    entities: Vec<std.json.Value>
+    metrics: Vec<std.json.Value>
+    rls_intents: Vec<std.json.Value>
+    provenance: Vec<std.json.Value>
+    documents: Vec<std.json.Value>
+    tables: Vec<Table>
+}
+
+priv struct Weighted {
+    at: u64
+    fraction: f64
+}
+
+priv fn sorted_unique(names: Vec<str>) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, bool>()
+    for name in names { seen.insert(name.clone(), true) }
+    seen.keys_cloned()
+}
+
+priv fn hash_text(value: std.json.Value) -> Option<str> {
+    let found = value.as_str()?
+    if found.len() != 64 { return .None }
+    for i in 0..64 {
+        let b = found.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') { return .None }
+    }
+    .Some(dv.pycompat.lower(found))
+}
+
+pub fn allocate(weights: Vec<f64>, total: u64, least: u64) -> Vec<u64> {
+    if weights.is_empty() { return [] }
+    let minimum = std.num.min<u64>(least, total / weights.len())
+    let remaining = total - minimum * weights.len()
+    let denominator = 0.0
+    for weight in weights { denominator += weight }
+    let counts: Vec<u64> = []
+    let order: Vec<Weighted> = []
+    let assigned: u64 = 0
+    for i in 0..weights.len() {
+        let exact = remaining.to_f64() * weights[i] / denominator
+        let floor = exact.to_u64()
+        counts.push(minimum + floor)
+        assigned += minimum + floor
+        order.push(Weighted { at: i, fraction: exact - std.f64.trunc(exact) })
+    }
+    order.sort_by { a, b => if b.fraction < a.fraction { .Less } else if b.fraction > a.fraction { .Greater } else { .Equal } }
+    let missing: u64 = if assigned < total { total - assigned } else { 0 }
+    for i in 0..std.num.min<u64>(missing, order.len()) { counts[order[i].at] += 1 }
+    counts
+}
+
+priv fn read_profile(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_text(path)).ok()?
+    dv.dataviz_mcp.parse_json(std.bytes.of_str(bytes))
+}
+
+pub fn spaced_json(value: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { parts.push(spaced_json(items.get(i))) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Object { keys, values } => {
+            for i in 0..keys.len() { parts.push("${dv.dataviz_mcp.text(keys.get(i)).encode()}: ${spaced_json(values.get(i))}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+        _ => value.encode(),
+    }
+}
+
+priv fn Composite.add_section(mut all: Composite, section: Section, digest: str, seed: u32, requested: u64, financial: bool) -> Option<()> {
+    let template = section.template
+    let sources = std.text.join(section.hashes, ", ")
+    let info = dv.dataviz_mcp.Record.from_value(dv.dataviz_mcp.member(template, "provenance"))
+    info.put("seed", small(seed))
+    info.put("requested_rows", whole(requested))
+    info.put("source_profile_sha256", dv.dataviz_mcp.text(digest))
+    info.put("source_hashes", dv.dataviz_mcp.texts(section.hashes))
+    all.provenance.push(info.finish())
+    for document in dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(template, "documents")) {
+        let body = dv.dataviz_mcp.text_member(document, "text")?
+        let filled = body.replace("{seed}", "$seed").replace("{profile}", digest).replace("{sources}", sources)
+        all.documents.push(dv.dataviz_mcp.with_member(document, "text", dv.dataviz_mcp.text(filled)))
+    }
+    for table in section.tables {
+        add_items(mut all.entities, template, "entities", "name", table.name, financial)?
+        add_items(mut all.metrics, template, "metrics", "entity", table.name, financial)?
+        add_items(mut all.rls_intents, template, "rls_intents", "entity", table.name, financial)?
+        for held in all.tables {
+            if held.name == table.name { return .None }
+        }
+        all.tables.push(table.clone())
+    }
+    .Some(())
+}
+
+priv fn add_items(mut into: Vec<std.json.Value>, template: std.json.Value, key: str, field: str, table: str, financial: bool) -> Option<()> {
+    for item in dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(template, key)) {
+        if financial {
+            into.push(dv.dataviz_mcp.parse_json(std.bytes.of_str(item.encode().replace("view_00", table)))?)
+        } else if (dv.dataviz_mcp.text_member(item, field) ?? "") == table {
+            into.push(item.clone())
+        }
+    }
+    .Some(())
+}
+
+priv fn Profiles.financial_profile(profiles: Profiles, aggregate: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let out = dv.dataviz_mcp.Record.new()
+    out.put("aggregate_profile", aggregate.clone())
+    if profiles.metadata is .Some(path) { out.put("metadata_profile", read_profile(path)?) }
+    if profiles.relationships is .Some(path) { out.put("relationships_profile", read_profile(path)?) }
+    .Some(out.finish())
+}
+
+priv fn Composite.finish(move all: Composite) -> Generated {
+    let semantic = dv.dataviz_mcp.Record.new()
+    semantic.put("schema_version", dv.dataviz_mcp.text("2.0.0"))
+    semantic.put("name", dv.dataviz_mcp.text("Composite fictional demo (synthetic)"))
+    semantic.put("relationships", dv.dataviz_mcp.list([]))
+    semantic.put("parameters", dv.dataviz_mcp.list([]))
+    semantic.put("filters", dv.dataviz_mcp.list([]))
+    semantic.put("entities", dv.dataviz_mcp.list(all.entities))
+    semantic.put("metrics", dv.dataviz_mcp.list(all.metrics))
+    semantic.put("rls_intents", dv.dataviz_mcp.list(all.rls_intents))
+    let described = dv.dataviz_mcp.Record.new()
+    described.put("kind", dv.dataviz_mcp.text("synthetic"))
+    described.put("provenance", dv.dataviz_mcp.list(all.provenance))
+    semantic.put("description", dv.dataviz_mcp.text(spaced_json(described.finish())))
+    Generated { semantic: semantic.finish(), tables: all.tables.clone(), documents: all.documents.clone() }
+}
+
+pub fn Profiles.generate(profiles: Profiles, seed: u32) -> Option<Generated> needs { std.sys.Fs } {
+    if profiles.rows < 1 || profiles.rows > 200000 { return .None }
+    let all = Composite { entities: [], metrics: [], rls_intents: [], provenance: [], documents: [], tables: [] }
+    for (path, fixture) in [(profiles.source.clone(), REVENUE_FIXTURE), (profiles.supply.clone(), SUPPLY_FIXTURE), (profiles.camadas.clone(), CAMADAS_FIXTURE)] {
+        let .Some(file) = path else { continue }
+        let profile = read_profile(file)?
+        let template = dv.dataviz_mcp.literal(fixture)
+        let financial = !dv.dataviz_mcp.has(template, "views")
+        if financial { profile = profiles.financial_profile(profile)? }
+        let section = if financial {
+            generate_revenue(template, profile, seed, profiles.rows)?
+        } else {
+            generate_structure(template, profile, seed, profiles.rows)?
+        }
+        let digest = (try dv.service_insight.canonical_sha256(profile)).ok()?
+        all.add_section(section, digest, seed, profiles.rows, financial)?
+    }
+    .Some(all.finish())
+}

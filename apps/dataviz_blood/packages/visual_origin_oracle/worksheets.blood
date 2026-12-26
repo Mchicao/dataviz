@@ -1,0 +1,281 @@
+namespace dv.visual_origin_oracle
+
+priv struct Role {
+    key: str
+    reference: str
+}
+
+priv struct WorksheetFacts {
+    name: str
+    title: str
+    kind: str
+    kind_cause: str
+    roles: Vec<Role>
+    role_causes: Vec<str>
+}
+
+priv struct RoleSink {
+    roles: Vec<Role>
+    keys: std.BTreeSet<str>
+    next_suffix: std.BTreeMap<str, u64>
+    seen_causes: std.BTreeSet<str>
+    causes: Vec<str>
+}
+
+priv fn add_role(mut sink: RoleSink, role: str, facts: FieldFacts) {
+    let .Some(reference) = facts.reference else {
+        let cause = "rol $role omitido: ${facts.cause}"
+        if !facts.cause.is_empty() && sink.seen_causes.insert(cause.clone()) { sink.causes.push(cause) }
+        return
+    }
+    let key = role.clone()
+    let suffix = sink.next_suffix.get_cloned(role) ?? 2
+    while sink.keys.contains(key) {
+        key = "${role}_$suffix"
+        suffix += 1
+        sink.next_suffix.insert(role.clone(), suffix)
+    }
+    let _ = sink.keys.insert(key.clone())
+    sink.roles.push(Role { key, reference: reference.clone() })
+}
+
+priv fn kind_of_mark(mark: str) -> str {
+    match mark {
+        "area" | "bar" | "column" | "donut" | "heatmap" | "line" | "map" | "pie" | "scatter" => mark.clone(),
+        "multipolygon" => "map",
+        "text" | "textbox" => "text_box",
+        _ => "",
+    }
+}
+
+priv fn encoding_role(channel: str) -> Option<str> {
+    match channel {
+        "color" | "size" => .Some(channel.clone()),
+        "detail" | "lod" => .Some("detail"),
+        "geometry" => .Some("shape"),
+        "label" | "text" => .Some("label"),
+        "path" => .Some("series"),
+        _ => .None,
+    }
+}
+
+priv fn is_parameters_word(text: str, at: u64) -> Option<u64> {
+    let end = at
+    for wanted in "parameters".chars() {
+        if end >= text.len() { return .None }
+        let decoded = std.text.decode_char(text, end)
+        if folded_letter(decoded.c) != wanted { return .None }
+        end += decoded.len
+    }
+    .Some(end)
+}
+
+priv fn skip_space(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && dv.pycompat.is_space(std.text.decode_char(text, at).c) {
+        at += std.text.decode_char(text, at).len
+    }
+    at
+}
+
+priv struct TitleParameter {
+    name: str
+    end: u64
+}
+
+priv fn title_parameter(text: str, start: u64) -> Option<TitleParameter> {
+    let open = skip_space(text, start + 1)
+    if !std.text.matches_at(text, open, "[") { return .None }
+    let .Some(word_end) = is_parameters_word(text, open + 1) else { return .None }
+    if !std.text.matches_at(text, word_end, "].[") { return .None }
+    let .Some(close) = find(text, "]", word_end + 3) else { return .None }
+    let end = skip_space(text, close + 1)
+    if close == word_end + 3 || !std.text.matches_at(text, end, ">") { return .None }
+    .Some(TitleParameter { name: text[word_end + 3..close].clone(), end: end + 1 })
+}
+
+priv fn rendered_title(text: str, display_values: std.BTreeMap<str, str>) -> str {
+    let out = ""
+    let from: u64 = 0
+    let next: u64 = 0
+    while find(text, "<", next) is .Some(start) {
+        next = start + 1
+        let .Some(found) = title_parameter(text, start) else { continue }
+        next = found.end
+        if display_values.get_cloned(dv.pycompat.strip(found.name)) is .Some(value) {
+            out.push(text[from..start])
+            out.push(value)
+            from = found.end
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn worksheet_title(
+    doc: dv.tableau_parser.xml.Document, worksheet: u64, fallback: str, display_values: std.BTreeMap<str, str>,
+) -> str {
+    for layout in children_named(doc, worksheet, "layout-options") {
+        for title in children_named(doc, layout, "title") {
+            let value = dv.pycompat.strip(doc.inner_text(title))
+            if value.is_empty() { continue }
+            let rendered = rendered_title(value.replace("<Sheet Name>", fallback), display_values)
+            return dv.pycompat.strip(collapse_runs(rendered, false))
+        }
+    }
+    fallback.clone()
+}
+
+priv fn has_forecast(doc: dv.tableau_parser.xml.Document, node: u64) -> bool {
+    for candidate in elements_named(doc, node, "forecast-specification") {
+        if is_true(doc, candidate, "enabled") { return true }
+    }
+    false
+}
+
+priv fn forecast_worksheets(doc: dv.tableau_parser.xml.Document, root: u64) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for worksheet in elements_named(doc, root, "worksheet") {
+        if has_forecast(doc, worksheet) { let _ = out.insert(stripped_attr(doc, worksheet, "name")) }
+    }
+    for window in elements_named(doc, root, "window") {
+        if folded_attr(doc, window, "class") == "worksheet" && has_forecast(doc, window) {
+            let _ = out.insert(stripped_attr(doc, window, "name"))
+        }
+    }
+    let _ = out.remove("")
+    out
+}
+
+priv struct Shelf {
+    text: str
+    has_measure: bool = false
+    has_time: bool = false
+}
+
+priv fn shelf_tokens(doc: dv.tableau_parser.xml.Document, table: u64, name: str) -> Vec<str> {
+    let last = ""
+    for node in elements_named(doc, table, name) {
+        let text = doc.leading_text(node)
+        if !dv.pycompat.strip(text).is_empty() { last = text }
+    }
+    field_tokens(last)
+}
+
+priv fn read_shelf(
+    mut sink: RoleSink, role: str, tokens: Vec<str>, workbook: Workbook, local: std.BTreeMap<str, ColumnMetadata>,
+) -> Shelf {
+    let joined = ""
+    let has_measure = false
+    let has_time = false
+    for i in 0..tokens.len() {
+        if i > 0 { joined.push(" ") }
+        joined.push(tokens[i])
+        let facts = field_facts(tokens[i], workbook, local)
+        has_measure = has_measure || facts.is_quantitative
+        has_time = has_time || facts.is_temporal
+        add_role(mut sink, role, facts)
+    }
+    Shelf { text: dv.pycompat.casefold(joined), has_measure, has_time }
+}
+
+priv struct Kind {
+    name: str = ""
+    cause: str = ""
+}
+
+priv fn is_text_only(channels: std.BTreeSet<str>) -> bool {
+    let count: u64 = 0
+    if channels.contains("text") { count += 1 }
+    if channels.contains("label") { count += 1 }
+    count > 0 && count == channels.len()
+}
+
+priv fn implied_kind(rows: Shelf, columns: Shelf, sink: RoleSink, channels: std.BTreeSet<str>, forecast: bool) -> str {
+    let has_map_axes = (rows.text.contains("latitude") && columns.text.contains("longitude")) ||
+        (rows.text.contains("longitude") && columns.text.contains("latitude"))
+    if has_map_axes || channels.contains("geometry") { return "map" }
+    if forecast && ((rows.has_time && columns.has_measure) || (columns.has_time && rows.has_measure)) { return "line" }
+    if rows.has_measure && columns.has_measure { return "scatter" }
+    if channels.contains("size") { return "treemap" }
+    let has_shelf = sink.keys.contains("x_axis") || sink.keys.contains("y_axis")
+    if has_shelf { return if rows.has_measure || columns.has_measure { "bar" } else { "table" } }
+    for role in sink.roles {
+        if role.reference.starts_with("measure:") { return "kpi" }
+    }
+    if is_text_only(channels) { "text_box" } else { "" }
+}
+
+priv fn infer_kind(
+    marks: Vec<str>, rows: Shelf, columns: Shelf, sink: RoleSink, channels: std.BTreeSet<str>, forecast: bool,
+) -> Kind {
+    if marks.len() > 1 {
+        let joined = ""
+        for i in 0..marks.len() {
+            if i > 0 { joined.push(", ") }
+            joined.push(marks[i])
+        }
+        return Kind { cause: "múltiples clases de marca Tableau en panes: $joined" }
+    }
+    let declared = if marks.is_empty() { "" } else { kind_of_mark(marks[0]) }
+    let name = if declared.is_empty() { implied_kind(rows, columns, sink, channels, forecast) } else { declared }
+    if name.is_empty() {
+        return Kind { cause: "tipo de marca Tableau no soportado y sin codificación suficiente para inferirlo" }
+    }
+    Kind { name }
+}
+
+priv fn mark_classes(doc: dv.tableau_parser.xml.Document, table: u64) -> Vec<str> {
+    let found = std.BTreeSet.new<str>()
+    for mark in elements_named(doc, table, "mark") { add_filled(mut found, folded_attr(doc, mark, "class")) }
+    found.to_vec_cloned()
+}
+
+priv fn read_encodings(
+    doc: dv.tableau_parser.xml.Document, table: u64, mut sink: RoleSink, workbook: Workbook,
+    local: std.BTreeMap<str, ColumnMetadata>,
+) -> std.BTreeSet<str> {
+    let channels = std.BTreeSet.new<str>()
+    for node in table..doc.subtree_end(table) {
+        if !doc.is_element(node) { continue }
+        let channel = dv.pycompat.lower(doc.name(node).to_owned())
+        let .Some(role) = encoding_role(channel) else { continue }
+        let tokens = field_tokens(first_filled(doc, node, ["column", "field"]))
+        if !tokens.is_empty() { let _ = channels.insert(channel) }
+        for token in tokens { add_role(mut sink, role, field_facts(token, workbook, local)) }
+    }
+    channels
+}
+
+priv fn worksheet_facts(
+    doc: dv.tableau_parser.xml.Document, worksheet: u64, workbook: Workbook, forecasts: std.BTreeSet<str>,
+) -> WorksheetFacts {
+    let name = stripped_attr(doc, worksheet, "name")
+    let title = worksheet_title(doc, worksheet, name, workbook.display_values)
+    let tables = children_named(doc, worksheet, "table")
+    if tables.is_empty() {
+        let cause = "worksheet sin tabla visual declarada"
+        return WorksheetFacts { name, title, kind: "", kind_cause: cause, roles: [], role_causes: [] }
+    }
+    let table = tables[0]
+    let local = metadata_by_field(doc, worksheet)
+    let sink = RoleSink {
+        roles: [],
+        keys: std.BTreeSet.new<str>(),
+        next_suffix: std.BTreeMap.new<str, u64>(),
+        seen_causes: std.BTreeSet.new<str>(),
+        causes: [],
+    }
+    let columns = read_shelf(mut sink, "x_axis", shelf_tokens(doc, table, "cols"), workbook, local)
+    let rows = read_shelf(mut sink, "y_axis", shelf_tokens(doc, table, "rows"), workbook, local)
+    let channels = read_encodings(doc, table, mut sink, workbook, local)
+    let kind = infer_kind(mark_classes(doc, table), rows, columns, sink, channels, forecasts.contains(name))
+    WorksheetFacts {
+        name,
+        title,
+        kind: kind.name.clone(),
+        kind_cause: kind.cause.clone(),
+        roles: sink.roles.clone(),
+        role_causes: sink.causes.clone(),
+    }
+}

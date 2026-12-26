@@ -1,0 +1,114 @@
+namespace dv.credential_safety
+
+priv fn name(carrier: UnsafeCarrier) -> str {
+    match carrier {
+        .ForbiddenKey => "key",
+        .Userinfo => "userinfo",
+        .SecretAssignment => "secret",
+        .PrivateKey => "private key",
+        .ExecutableSql => "sql",
+        .NotAnObject => "not an object",
+    }
+}
+
+priv fn json(source: str) -> std.json.Value { std.json.Value.parse(source) ?? std.json.Value.Null }
+
+priv fn text_verdict(rules: CarrierRules, content: str) -> str {
+    try {
+        rules.scan_carrier_text(content)?
+        "safe"
+    } catch { Unsafe { carrier } => name(carrier) }
+}
+
+priv fn property_verdict(rules: CarrierRules, source: str) -> str {
+    try {
+        rules.validate_safe_properties(json(source))?
+        "safe"
+    } catch { Unsafe { carrier } => name(carrier) }
+}
+
+priv fn request_verdict(rules: CarrierRules, source: str) -> str {
+    try {
+        rules.scan_request_strings(json(source))?
+        "safe"
+    } catch { Unsafe { carrier } => name(carrier) }
+}
+
+test "carriers with credentials are refused" {
+    let rules = CarrierRules.compile()?
+    let cases: Vec<(str, str)> = [
+        ("plain text", "safe"),
+        ("postgres://user:sample@host/db", "userinfo"),
+        ("http://host/path", "safe"),
+        ("http://a b:c@d", "safe"),
+        ("password=x", "secret"),
+        ("password = ", "safe"),
+        ("mypassword=x", "safe"),
+        ("mypassword=secret=1", "secret"),
+        ("password\u{a0}:\u{2003}x", "secret"),
+        ("API-KEY: v", "secret"),
+        ("apikey=v", "secret"),
+        ("Connection String=v", "safe"),
+        ("connection-string=v", "secret"),
+        ("\u{e9}token=1", "safe"),
+        ("tokenes=1", "safe"),
+        ("to\u{212a}en=1", "secret"),
+        ("\u{17f}ecret=1", "secret"),
+        ("d\u{17f}n:1", "secret"),
+        ("-----BEGIN RSA PRIVATE KEY-----", "private key"),
+        ("-----BEGIN RSA\nX PRIVATE KEY-----", "private key"),
+        ("-----BEGIN PRIVATE KEY-----", "safe"),
+        ("-----BEGIN A-B PRIVATE KEY-----", "safe"),
+        ("", "safe"),
+    ]
+    for (content, expected) in cases { assert text_verdict(rules, content) == expected }
+}
+
+test "carriers with executable sql are refused" {
+    let rules = CarrierRules.compile()?
+    let cases: Vec<(str, str)> = [
+        ("select a from b", "sql"),
+        ("SELECT a FROM b", "sql"),
+        ("selected from b", "safe"),
+        ("select\nfrom x", "safe"),
+        ("select;from x", "safe"),
+        ("select ${std.text.repeat("a", 58)} from x", "sql"),
+        ("select ${std.text.repeat("a", 59)} from x", "safe"),
+        ("select ${std.text.repeat("\u{e9}", 58)} from x", "sql"),
+        ("Update the data set", "sql"),
+        ("\u{17f}elect a from b", "sql"),
+        ("in\u{17f}ert into x", "sql"),
+        ("delete fromage", "safe"),
+        ("select \u{1f600} from x", "sql"),
+        ("merge values", "sql"),
+        ("dropfrom", "safe"),
+        ("select\u{301} a from b", "sql"),
+        ("select a from\u{301} b", "sql"),
+        ("\u{301}select a from b", "sql"),
+        ("alter\u{200b}set", "sql"),
+        ("a\u{663}select x from y", "safe"),
+        ("select ; drop table", "sql"),
+        ("from select", "safe"),
+    ]
+    for (content, expected) in cases { assert text_verdict(rules, content) == expected }
+}
+
+test "forbidden keys are refused at any depth" {
+    let rules = CarrierRules.compile()?
+    for source in [
+        "{\"SQL\":1}", "{\"a\":{\"Query\":null}}", "{\"a\":[{\"dsn\":1}]}", "{\"\u{17f}ql\":1}", "{\"to\u{212a}en\":1}", "{\"Raw_SQL\":1}",
+        "{\"connection_string\":1}", "{\"password\":\"password=x\"}",
+    ] {
+        assert property_verdict(rules, source) == "key"
+    }
+    assert property_verdict(rules, "{\"queries\":1}") == "safe"
+    assert property_verdict(rules, "[]") == "not an object"
+    assert property_verdict(rules, "{\"a\":[1,\"select a from b\"]}") == "sql"
+}
+
+test "request strings include keys but allow contract names" {
+    let rules = CarrierRules.compile()?
+    assert request_verdict(rules, "{\"query\":{\"a\":[null,1,\"b\"]}}") == "safe"
+    assert request_verdict(rules, "{\"update the set\":1}") == "sql"
+    assert request_verdict(rules, "{\"a\":[{\"b\":\"token: x\"}]}") == "secret"
+}

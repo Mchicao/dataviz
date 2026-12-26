@@ -1,0 +1,286 @@
+namespace dv.service_query
+
+priv const TEST_LIMITS: dv.json.Limits = dv.json.Limits { max_depth: 200, max_nodes: 100000, max_string: 100000, max_number_len: 400 }
+
+priv fn j(text: str) -> std.json.Value {
+    dv.json.parse(std.bytes.of_str(text.replace("'", "\"")), TEST_LIMITS) catch { dv.json.ParseError { .. } => std.json.Value.Str { value: "not JSON: $text" } }
+}
+
+priv fn fact() -> Dataset fails { dv.service_core.ServiceError } {
+    decode_dataset(j("{'name':'fact','columns':['k','amount','owner'],'rows':[{'k':'b','amount':2,'owner':'u'},{'k':'a','amount':5,'owner':'u'},{'k':'b','amount':3,'owner':'u'},{'k':'b','amount':600,'owner':'v'},{'k':null,'amount':1,'owner':null}]}"), "fact")?
+}
+
+priv fn security() -> SemanticModel fails { Malformed } {
+    SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'owner'},{'name':'k'},{'name':'amount'}]}],'rls_intents':[{'entity':'fact','roles':['owners'],'expression':{'kind':'binary','op':'eq','children':[{'kind':'field_ref','name':'owner'},{'kind':'principal'}]}}]}"))?
+}
+
+priv fn totals() -> QuerySpec fails { Malformed } {
+    QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':{'kind':'field_ref','name':'k'}},{'expression':{'kind':'agg','name':'sum','children':[{'kind':'field_ref','name':'amount'}]},'alias':'total'}],'group_by':[{'kind':'field_ref','name':'k'}],'sort_by':[{'expression':{'kind':'field_ref','name':'total'},'direction':'desc'}]}"))?
+}
+
+priv fn viewer(name: str) -> dv.service_core.Principal {
+    dv.service_core.Principal {
+        id: name.clone(), tenant_id: "tenant", issuer: "local", audiences: [], scopes: [], roles: ["owners"], email: .None,
+        expires_at: std.time.Timestamp { ns: 9000000000000000000 },
+    }
+}
+
+priv fn later() -> u64 { std.perf.now_ns() + 5000000000 }
+
+test "hashes and scalar JSON match the Python wire format" {
+    assert runtime_materialization_token("tenant", "v1", "1:(0,1)") == "d76efe28369cb566db3ab6b1289ce8ded405bfbee508fced1b7b5f5191643dd7"
+    assert canonical_json(j("{'z':[1.0,0.000001,-0.0],'a':'café'}"))? == "{\"a\":\"café\",\"z\":[1.0,1e-06,-0.0]}"
+    let raw = "{'name':'t','columns':['money','day','instant','when'],'rows':[{'money':'1.2300','day':'2026-01-01','instant':'2026-01-01T00:00:00.123456789+00:00','when':'2026-01-01T00:00:00.000123'}],'scalar_encoding_version':1,'scalar_types':{'0':{'money':'decimal','day':'date','instant':'timestamp','when':'datetime'}}}"
+    assert canonical_json(decode_dataset(j(raw), "t")?.to_value()?)? == canonical_json(j(raw))?
+    for index in ["00", "-1", "1"] {
+        assert (try decode_dataset(j(raw.replace("'scalar_types':{", "'scalar_types':{'$index':{},")), "t")).is_err()
+    }
+}
+
+test "relative dates share one anchor and policy limits reach the plan" {
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'day','data_type':'date'}]}]}"))?
+    let q = QuerySpec.from_value(j("{'from_datasource':'fact','filters':[{'op':'relative_date','expression':{'kind':'field_ref','name':'day'},'values':['last',2,'day',true]}]}"))?
+    q.expand_relative_dates(model, std.time.Date { year: 2024, month: 3, day: 1 })?
+    assert q.filters.len() == 2
+    assert q.filters[0].values[0].as_str() == .Some("2024-02-29") && q.filters[1].values[0].as_str() == .Some("2024-03-02")
+    let policy = QueryPolicy { default_limit: .Some(2), max_limit: .Some(3) }
+    assert plan_query(q.clone(), policy)?.query.limit == .Some(2)
+    let many = totals()?
+    many.limit = .Some(200)
+    assert plan_query(many, policy)?.query.limit == .Some(3)
+}
+
+test "text equality ignores case like the snapshot engine" {
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[{'name':'k','data_type':'string'},{'name':'v','data_type':'integer'}]}]}"))?
+    let access = Access { tenant: "tenant", principal: .None, roles: [] }
+    let q = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':{'kind':'field_ref','name':'k'},'alias':'k'}],'filters':[{'op':'eq','values':[true],'expression':{'kind':'binary','op':'eq','data_type':'string','children':[{'kind':'field_ref','name':'k'},{'kind':'literal','value':'B'}]}}]}"))?
+    assert execute_rows(q, model, fact()?, access, 10, later())?.rows.len() == 3
+}
+
+test "sorting by a name two outputs share needs an alias" {
+    let own = "{'kind':'field_ref','entity':'fact','name':'name'}"
+    let other = "{'kind':'field_ref','entity':'dim','name':'name'}"
+    let sorted = "'sort_by':[{'expression':$other,'direction':'asc'}]"
+    let plain = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':$own},{'expression':$other}],$sorted}"))?
+    plain.sort_by_outputs()
+    assert (try check_sort_names(plain)) is .Err(e) && e.status == 422 && e.code == "UNSUPPORTED_QUERY"
+    let named = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'alias':'own','expression':$own},{'alias':'other','expression':$other}],$sorted}"))?
+    named.sort_by_outputs()
+    check_sort_names(named)?
+    assert named.sort_by[0].expression.name == "other"
+    let twice = QuerySpec.from_value(j("{'from_datasource':'fact','select':[{'expression':{'kind':'field_ref','name':'name'}},{'expression':$own}],'sort_by':[{'expression':$own,'direction':'asc'}]}"))?
+    twice.sort_by_outputs()
+    check_sort_names(twice)?
+}
+
+test "row policies apply before grouping and use only granted roles" {
+    let model = security()?
+    let q = totals()?
+    q.limit = .Some(1)
+    let access = Access { tenant: "tenant", principal: .Some(viewer("u")), roles: ["owners"] }
+    let first = execute_rows(q, model, fact()?, access, 1, later())?
+    assert first.to_value()?.get_view("rows") is .Some(rows) && canonical_json(rows.to_owned())? == "[{\"k\":\"b\",\"total\":5}]"
+    assert first.window is .Some(w) && w.has_more
+    access.roles = []
+    assert execute_rows(q, model, fact()?, access, 1, later())?.rows.is_empty()
+    access.tenant = "elsewhere"
+    assert (try execute_rows(q, model, fact()?, access, 1, later())) is .Err(e) && e.status == 403
+    let late_access = Access { tenant: "tenant", principal: .Some(viewer("u")), roles: ["owners"] }
+    assert (try execute_rows(q, model, fact()?, late_access, 1, 1)) is .Err(e) && e.code == "QUERY_DEADLINE_EXCEEDED"
+}
+
+priv fn role(name: str) -> str { "{'kind':'principal','name':'data_role:$name','data_type':'boolean'}" }
+
+priv fn resolved(model: SemanticModel, roles: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for policy in for_viewer(model, roles).rls_intents {
+        let value = policy.expression.value.as_bool()
+        out.push("${policy.entity} ${policy.expression.kind}${if value is .Some(flag) { " $flag" } else { "" }}")
+    }
+    joined(out, ", ")
+}
+
+test "a viewer without limits needs no related rows" {
+    let own = "{'kind':'binary','op':'eq','children':[{'kind':'field_ref','name':'who'},{'kind':'principal'}]}"
+    let limited = "{'kind':'binary','op':'or','children':[{'kind':'binary','op':'and','children':[${role("Mine")},$own]},${role("All")}]}"
+    let excluded = "{'kind':'binary','op':'and','children':[{'kind':'principal','name':'data_role_assigned:Blocked','data_type':'boolean'},{'kind':'unary','op':'not','children':[${role("Blocked")}]}]}"
+    let model = SemanticModel.from_value(j("{'entities':[{'name':'fact','fields':[]},{'name':'dim','fields':[]},{'name':'alone','fields':[]}],'relationships':[{'from_entity':'fact','to_entity':'dim','from_fields':['k'],'to_fields':['k']}],'rls_intents':[{'entity':'dim','expression':$limited},{'entity':'fact','expression':$excluded}]}"))?
+    assert uses_roles(model)
+    assert resolved(model, ["data_role:All", "data_role_assigned:Blocked"]) == "dim literal true, fact literal true"
+    assert resolved(model, ["data_role:Mine", "data_role_assigned:Blocked"]) == "dim binary, fact literal true"
+    assert resolved(model, ["data_role:All"]) == "dim literal true, fact literal false, dim literal false"
+}
+
+test "omitted expression fields serialize canonically" {
+    let omitted = Expression.from_value(j("{'kind':'field_ref','name':'k'}"))?
+    let explicit = Expression.from_value(j("{'kind':'field_ref','name':'k','data_type':'unknown','entity':'','op':'','value':null,'distinct':false,'children':[]}"))?
+    assert canonical_json(omitted.to_value())? == canonical_json(explicit.to_value())?
+    assert canonical_json(omitted.to_value())?.contains("\"data_type\":\"unknown\"")
+}
+
+priv fn limit_problem(l: DuckDBLimits) -> str {
+    let outcome = try l.validate()
+    match outcome {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+test "engine limits are validated" {
+    let l = DuckDBLimits.for_machine(Machine { cores: 8, memory: 8589934592 })
+    assert limit_problem(l) == ""
+    let crowded = l.clone()
+    crowded.max_concurrent_queries = 4
+    crowded.max_tenant_queries = 4
+    assert limit_problem(crowded) == "DuckDB tenant concurrency must leave capacity for other tenants"
+    for text in ["0MiB", "", "MiB", "-1MB", "1 parsec", "1.5GB"] {
+        let bad = l.clone()
+        bad.memory_limit = text.clone()
+        assert limit_problem(bad) == "DuckDB memory_limit must be a positive byte size"
+    }
+    let still = l.clone()
+    still.deadline_ns = 0
+    assert limit_problem(still) == "DuckDB deadline_seconds must be finite and positive"
+    for seconds in [std.f64.NAN, std.f64.INFINITY, -1.0] { assert (try deadline_of(seconds)).is_err() }
+    let idle = l.clone()
+    idle.threads = 0
+    assert limit_problem(idle).starts_with("DuckDB threads")
+    let alone = l.one_at_a_time(Machine { cores: 8, memory: 8589934592 })
+    assert limit_problem(alone) == "" && alone.max_concurrent_queries == 1 && alone.deadline_ns == 60000000000
+}
+
+test "snapshot budgets must be positive" {
+    let good = SnapshotOptions { staging_directory: "/stage" }
+    good.validate()?
+    let blank = good.clone()
+    blank.staging_directory = " "
+    let empty = good.clone()
+    empty.max_snapshot_bytes = 0
+    let still = good.clone()
+    still.limits.deadline_ms = 0
+    let stuck = good.clone()
+    stuck.limits.batch_rows = 0
+    for bad in [blank, empty, still, stuck] { assert (try bad.validate()) is .Err(e) && e.message == "Snapshot budgets must be positive" }
+}
+
+test "tenants cannot leave their storage prefix" {
+    assert snapshot_prefix("tenant")? == "tenants/tenant/datasets"
+    for name in ["", "..", "a/b", "a\\b"] { assert (try snapshot_prefix(name)).is_err() }
+}
+
+test "artifacts are immutable and stay in their tenant" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        provide { ObjectBackend.Memory } {
+            let p = viewer("u")
+            let r = ArtifactRef { resource: ResourceRef { tenant_id: "tenant", organization_id: "org", project_id: .Some("p"), version_id: .Some("v1") }, name: "data" }
+            assert put_artifact(p, r, std.bytes.of_str("abc"))?.object_key == "tenant/org/p/v1/data"
+            assert (try put_artifact(p, r, std.bytes.of_str("def"))) is .Err(e) && e.code == "ARTIFACT_IMMUTABLE"
+            assert (try delete_artifact(p, r)) is .Err(e) && e.status == 409
+            r.resource.tenant_id = "other"
+            assert (try get_artifact(p, r)) is .Err(e) && e.status == 403
+            r.name = "../escape"
+            assert (try r.object_key()).is_err()
+        }
+    }
+}
+
+test "floats are written like the JSON library of Rust" {
+    let cases: Vec<(f64, str)> = [
+        (1e15, "1000000000000000.0"), (1e16, "1e+16"), (-1e16, "-1e+16"), (1e17, "1e+17"), (1.25e17, "1.25e+17"), (9007199254740993.0, "9007199254740992.0"),
+        (4.462723675572698e258, "4.462723675572698e+258"), (0.0001, "0.0001"), (1e-5, "0.00001"), (-1.25e-5, "-0.0000125"), (4.259319037074238e-5, "0.00004259319037074238"),
+        (1e-6, "1e-6"), (7.744216431044069e-6, "7.744216431044069e-6"), (1e-7, "1e-7"), (-1.25e-7, "-1.25e-7"), (1e-10, "1e-10"),
+        (5e-324, "5e-324"), (1.7976931348623157e308, "1.7976931348623157e+308"), (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"),
+    ]
+    for entry in cases { assert float_text(entry.0) == entry.1 }
+    let data = decode_dataset(j("{'name':'t','columns':['v'],'rows':[{'v':1e16},{'v':1e-5},{'v':-0.0}]}"), "t")?
+    assert data.to_value()?.encode().contains("[{\"v\":1e+16},{\"v\":0.00001},{\"v\":-0.0}]")
+}
+
+test "integers past 64 bits are bound exactly" {
+    let edges = ["170141183460469231731687303715884105727", "-170141183460469231731687303715884105728", "18446744073709551616", "9223372036854775808", "-9223372036854775809", "-18446744073709551616"]
+    for text in edges {
+        let b = Bindings { items: [] }
+        assert bind(mut b, .Int(std.bigint.BigInt.parse(text)?))? == "$$1"
+        assert b.items[0] is .Huge(value) && value.text(0) == text
+        assert big_of(wide_of(std.bigint.BigInt.parse(text)?)) == std.bigint.BigInt.parse(text)?
+    }
+    for text in ["170141183460469231731687303715884105728", "-170141183460469231731687303715884105729"] {
+        let b = Bindings { items: [] }
+        assert (try bind(mut b, .Int(std.bigint.BigInt.parse(text)?))).is_err()
+    }
+}
+
+test "every engine time type keeps its value" {
+    let cases: Vec<(dv.duckdb.ColumnType, i64, str)> = [
+        (.TimestampS, 981173106, "2001-02-03T04:05:06"),
+        (.TimestampMs, 981173106789, "2001-02-03T04:05:06.789000"),
+        (.Timestamp, 981173106123456, "2001-02-03T04:05:06.123456"),
+        (.TimestampTz, 981173106123456, "2001-02-03T04:05:06.123456+00:00"),
+        (.TimestampNs, 981173106123456789, "2001-02-03T04:05:06.123456789"),
+        (.TimestampTzNs, 981173106123456789, "2001-02-03T04:05:06.123456789+00:00"),
+        (.TimestampMs, -1, "1969-12-31T23:59:59.999000"),
+        (.Time, 47655123456, "13:14:15.123456"),
+    ]
+    for entry in cases {
+        let value = cell_from(.Timestamp(entry.1), entry.0)?.value()?
+        assert value.as_str() is .Some(text) && text == entry.2
+    }
+    for kind in [dv.duckdb.ColumnType.Timestamp, .TimestampTz, .TimestampS, .TimestampMs] {
+        for ticks in [std.i64.MAX, -std.i64.MAX] { assert (try cell_from(.Timestamp(ticks), kind)).is_err() }
+    }
+}
+
+test "only the parameters a statement uses are kept" {
+    let b = Bindings { items: [.Text("a"), .Text("b"), .Text("c")] }
+    let kept = keep_used(mut b, "SELECT \"Cost $$1\",'$$2',$$3 WHERE $$1=$$3")
+    assert kept == "SELECT \"Cost $$1\",'$$2',$$1 WHERE $$2=$$1"
+    assert b.items.len() == 2 && b.items[0] is .Text(c) && c == "c" && b.items[1] is .Text(a) && a == "a"
+}
+
+priv fn text_literal(content: str) -> Expression { Expression { kind: "literal", value: std.json.Value.Str { value: content.clone() } } }
+
+priv fn long_relabel(last: str) -> Expression {
+    let out = Expression { kind: "func", name: "relabel", children: [Expression { kind: "field_ref", name: "k" }] }
+    for n in 0..40u64 {
+        out.children.push(text_literal("key $n"))
+        out.children.push(text_literal("label ${n % 7}"))
+    }
+    let late: Vec<(str, str)> = [("key 3", "late"), ("", "empty"), ("ñ, 'x'", ""), ("last", last.clone())]
+    for (key, label) in late {
+        out.children.push(text_literal(key))
+        out.children.push(text_literal(label))
+    }
+    out
+}
+
+test "text becomes an integer by rounding or only when it is whole" {
+    let fields = std.BTreeMap.new<str, PhysicalField>()
+    fields.insert("k", PhysicalField { name: "k", physical_type: .String })
+    fields.insert("n", PhysicalField { name: "n", physical_type: .Float64 })
+    let sql = Sql { fields, parameters: std.BTreeMap.new<str, std.json.Value>(), group_by: [] }
+    let b = Bindings { items: [] }
+    let whole = Expression { kind: "func", name: "to_integer", children: [Expression { kind: "field_ref", name: "k" }] }
+    let rounded = "TRY_CAST(round(TRY_CAST(\"k\" AS DECIMAL(38,12))) AS BIGINT)"
+    assert render(sql, mut b, whole)? == rounded
+    whole.op = "exact"
+    assert render(sql, mut b, whole)? == "CASE WHEN TRY_CAST(\"k\" AS DECIMAL(38,12))<>trunc(TRY_CAST(\"k\" AS DECIMAL(38,12))) THEN error('text has a fractional part') ELSE $rounded END"
+    whole.children = [Expression { kind: "field_ref", name: "n" }]
+    whole.op = ""
+    assert render(sql, mut b, whole)? == "TRY_CAST(trunc(\"n\") AS BIGINT)"
+}
+
+test "long relabels look their labels up in two lists" {
+    let fields = std.BTreeMap.new<str, PhysicalField>()
+    fields.insert("k", PhysicalField { name: "k", physical_type: .String })
+    let sql = Sql { fields, parameters: std.BTreeMap.new<str, std.json.Value>(), group_by: [] }
+    let b = Bindings { items: [] }
+    let listed = render(sql, mut b, long_relabel("end"))?
+    assert listed == "coalesce(list_extract(string_split($$2,chr(31)),list_position(string_split($$1,chr(31)),\"k\")),\"k\")" && b.items.len() == 2
+    assert b.items[0] is .Text(keys) && keys.ends_with("key 39\u{1f}key 3\u{1f}\u{1f}ñ, 'x'\u{1f}last")
+    assert b.items[1] is .Text(labels) && labels.ends_with("label 4\u{1f}late\u{1f}empty\u{1f}\u{1f}end")
+    let chained = Bindings { items: [] }
+    assert render(sql, mut chained, long_relabel("a\u{1f}b"))?.starts_with("CASE \"k\" WHEN $$1 THEN $$2") && chained.items.len() == 88
+    let short = long_relabel("end")
+    short.children.truncate(31)
+    assert render(sql, mut chained, short)?.starts_with("CASE \"k\" WHEN")
+}

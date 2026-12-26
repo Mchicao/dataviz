@@ -1,0 +1,267 @@
+namespace dv.dataviz_tools
+
+priv const FIDELITY_BYTES: u64 = 16777216
+priv const FIDELITY_FILES: u64 = 4096
+priv const GATE_BYTES: u64 = 16777216
+priv const FIDELITY_USAGE: str = "usage: dataviz-tools validate-fidelity [-h] {assess,verify}"
+priv const EVIDENCE_AGE_MICROS: u64 = 86400000000
+
+priv fn fidelity_help() -> str {
+    std.text.join([
+        FIDELITY_USAGE.clone(), "", "Fidelity oracle: assess a migration or verify a report.", "", "commands:",
+        "  assess   Run the oracle and write a report.", "  verify   Re-validate an existing report JSON.", "", "options:",
+        "  -h, --help  show this help message and exit", "",
+    ], "\n")
+}
+
+priv fn load_fidelity(path: str, max_bytes: u64) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(path, max_bytes, "Fidelity input")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "Fidelity input")?
+    parse_json(std.bytes.of_str(content)) catch { problem => fail message("invalid JSON in $path: ${problem.text()}") }
+}
+
+priv fn escape_text(c: u32) -> str {
+    match c {
+        10 => "\\n",
+        13 => "\\r",
+        9 => "\\t",
+        _ => {
+            if c <= 0xff { return "\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}" }
+            if c <= 0xffff { return "\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}" }
+            "\\U${std.text.fmt_hex_u64(c.to_u64(), 8)}"
+        }
+    }
+}
+
+priv fn note_escapes(content: str, mut out: std.BTreeMap<str, str>) {
+    for c in content.chars() {
+        if !dv.pycompat.is_printable(c) {
+            let key = ""
+            key.push_char(std.text.Char(c))
+            out.insert(key, escape_text(c))
+        }
+    }
+}
+
+priv fn collect_escapes(value: std.json.Value, is_table: bool, mut out: std.BTreeMap<str, str>) {
+    match value {
+        .Str { value } => { if !is_table { note_escapes(value, mut out) } }
+        .Object { keys, values } => {
+            let table = is_table || text_or(value, "kind", "") == "tmdl"
+            for i in 0..keys.len() {
+                note_escapes(keys.get(i), mut out)
+                collect_escapes(values.get(i), table && keys.get(i) == "content", mut out)
+            }
+        }
+        .List { items } => { for i in 0..items.len() { collect_escapes(items.get(i), is_table, mut out) } }
+        _ => {}
+    }
+}
+
+priv fn count_of(value: std.json.Value, key: str) -> u64 { u64_of(value, key) ?? 0 }
+
+priv fn print_summary(report: std.json.Value) needs { std.sys.Stdio } fails { Failure } {
+    let profile = member(report, "profile")
+    let summary = member(report, "summary")
+    say("destination : ${text_or(profile, "destination", "")}")?
+    say("origin      : ${text_or(profile, "origin", "")}")?
+    say("total       : ${count_of(summary, "total")}")?
+    say("levels      : native=${count_of(summary, "native")} extended=${count_of(summary, "extended")} approximate=${count_of(summary, "approximate")} unsupported=${count_of(summary, "unsupported")}")?
+    say("manual_review: ${count_of(summary, "manual_review")}")?
+    say("mean_conf   : ${fixed_text(member(summary, "mean_confidence").as_f64() ?? 0.0, 3)}")?
+    say("accepted    : ${if is_accepted(report) { "True" } else { "False" }}")?
+    let counts = member(summary, "reason_code_counts")
+    let keys = keys_of(counts)
+    if keys.is_empty() { return }
+    keys.sort()
+    say("reasons     : ${std.text.join(["$key=${u64_of(counts, key) ?? 0}" for key in keys], ", ")}")?
+}
+
+priv fn is_accepted(value: std.json.Value) -> bool { member(value, "accepted").as_bool() ?? false }
+
+priv fn optional_input(matches: Matches, name: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Failure } {
+    if matches.get(name) is .Some(path) { .Some(load_fidelity(path, FIDELITY_BYTES)?) } else { .None }
+}
+
+priv fn tolerances() -> std.json.Value {
+    let out = std.json.object()
+    out.push("value_abs", real(1e-9))
+    out.push("value_rel", real(1e-6))
+    out.push("geometry_abs", real(1.0))
+    out.push("confidence_native", real(0.99))
+    out.push("confidence_extended", real(0.85))
+    out.push("confidence_approximate", real(0.6))
+    out.finish()
+}
+
+priv fn assess_request(matches: Matches) -> str needs { std.sys.Fs } fails { Failure } {
+    let model = fidelity_model(load_fidelity(matches.text("--model"), FIDELITY_BYTES)?)?
+    let project = fidelity_project(load_fidelity(matches.text("--project"), FIDELITY_BYTES)?, FIDELITY_FILES)?
+    let presentation: std.json.Value = if optional_input(matches, "--presentation")? is .Some(raw) { fidelity_presentation(raw)? } else { .Null }
+    let interaction: std.json.Value = if optional_input(matches, "--interaction")? is .Some(raw) { fidelity_interaction(raw) } else { .Null }
+    let checks = if optional_input(matches, "--values")? is .Some(raw) { fidelity_values(raw)? } else { list([]) }
+    let forecasts = if optional_input(matches, "--forecasts")? is .Some(raw) { fidelity_forecasts(raw)? } else { list([]) }
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.fidelity_oracle.v1"))
+    request.push("destination", text("power_bi_pbip"))
+    request.push("origin", text(matches.or("--origin", "unknown")))
+    request.push("tolerances", tolerances())
+    request.push("model", model)
+    request.push("project", project)
+    request.push("presentation", presentation)
+    request.push("interaction", interaction)
+    request.push("value_checks", checks)
+    request.push("forecasts", forecasts)
+    request.push("accepted", flag(matches.flag("--accept")))
+    request.push("evidence", list([]))
+    request.push("reviewed_by", text(""))
+    request.push("notes", text(""))
+    let built = request.finish()
+    let escapes = std.BTreeMap.new<str, str>()
+    collect_escapes(built, false, mut escapes)
+    let shown = std.json.object()
+    for key in escapes.keys_cloned() { shown.push(key, text(escapes.get_cloned(key) ?? "")) }
+    with_member(built, "repr_escapes", shown.finish()).encode()
+}
+
+priv fn assess(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-fidelity assess",
+        description: "Run the oracle and write a report.",
+        args: [
+            required_arg(["--model"], "SemanticModel JSON path."),
+            required_arg(["--project"], "Serialized PBIPProject JSON path."),
+            value_arg(["--presentation"], "Optional PresentationIR JSON path."),
+            value_arg(["--interaction"], "Optional InteractionIR JSON path."),
+            value_arg(["--values"], "Optional JSON list of value checks."),
+            value_arg(["--forecasts"], "Optional JSON list of forecast contract assessments."),
+            value_arg(["--origin"], "OriginKind value of the source."),
+            value_arg(["--out"], "Output report path (default: fidelity_report.json)."),
+            flag_arg(["--accept"], "Mark the report accepted."),
+            flag_arg(["--strict"], "Exit non-zero when the report is not accepted."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let encoded = assess_request(matches)?
+    if encoded.len() > FIDELITY_BYTES { fail message("Fidelity oracle serialized input budget exceeded.") }
+    let response = answer(dv.fidelity_oracle.run(std.bytes.of_str(encoded)), "Fidelity oracle")?
+    if !accepted(response) { fail message(text_or(response, "message", "fidelity oracle failed")) }
+    if !has(response, "report") { fail message("Fidelity oracle response missing report.") }
+    let report = member(response, "report")
+    print_summary(report)?
+    let target = matches.or("--out", "fidelity_report.json")
+    write_text_file(target, "${json_pretty(report)}\n")?
+    say("report written: $target")?
+    if !matches.flag("--strict") || is_accepted(report) { 0 } else { 1 }
+}
+
+priv fn lowercase_hashes(value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for key in keys_of(value) { out.push(key, text(ascii_lower(text_or(value, key, "")))) }
+    out.finish()
+}
+
+priv fn objects_in(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in items_of(member(value, key)) {
+        if item.is_object() { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn gate_evidence(manifest: std.json.Value) -> std.json.Value {
+    let held = member(manifest, "evidence")
+    if !held.is_object() { return .Null }
+    let out = std.json.object()
+    out.push("hashes", lowercase_hashes(member(held, "hashes")))
+    out.push("expected_hashes", lowercase_hashes(member(manifest, "expected_hashes")))
+    out.push("captured_at", field_text(held, "captured_at"))
+    out.finish()
+}
+
+priv fn gate_liveness(item: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("visual_id", field_text(item, "visual_id"))
+    row.push("policy", text(text_or(item, "policy", "requires_marks")))
+    row.push("row_count", whole(u64_of(item, "row_count") ?? 0))
+    row.push("mark_count", whole(u64_of(item, "mark_count") ?? 0))
+    row.push("error", field_text(item, "error"))
+    row.finish()
+}
+
+priv fn gate_degradation(item: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    for key in ["category", "element_id", "reason", "source_ref"] { row.push(key, field_text(item, key)) }
+    row.push("severity", text(text_or(item, "severity", "warning")))
+    row.push("waiver_id", field_text(item, "waiver_id"))
+    row.finish()
+}
+
+priv fn gate_request(report: std.json.Value, manifest: std.json.Value) -> str {
+    let summary = member(report, "summary")
+    let totals = std.json.object()
+    for key in ["total", "unsupported", "manual_review"] { totals.push(key, whole(u64_of(summary, key) ?? 0)) }
+    totals.push("accepted", flag(is_accepted(report)))
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.fidelity_gate.v1"))
+    request.push("report", totals.finish())
+    request.push("evidence", gate_evidence(manifest))
+    request.push("liveness", list([gate_liveness(item) for item in objects_in(manifest, "liveness")]))
+    request.push("degradations", list([gate_degradation(item) for item in objects_in(manifest, "degradations")]))
+    request.push("comparisons", list([picked(item, ["page_id", "status"]) for item in objects_in(manifest, "comparisons")]))
+    request.push("now", .Null)
+    request.push("max_evidence_age_micros", whole(EVIDENCE_AGE_MICROS))
+    request.push("expected_visual_ids", texts(texts_of(manifest, "expected_visual_ids")))
+    request.push("expected_page_ids", texts(texts_of(manifest, "expected_page_ids")))
+    request.finish().encode()
+}
+
+priv fn gate_decision(report: std.json.Value, path: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let manifest = load_fidelity(path, GATE_BYTES)?
+    if !manifest.is_object() { fail message("--gate-manifest must point to a JSON object") }
+    let now = std.num.max(std.time.wall_ns() / 1000, 0)
+    let response = answer(dv.fidelity_gate.run(std.bytes.of_str(gate_request(report, manifest)), now), "Fidelity gate")?
+    if !accepted(response) { fail message(text_or(response, "message", "fidelity gate rejected the request")) }
+    if !has(response, "decision") { fail message("Fidelity gate response missing decision.") }
+    let decision = member(response, "decision")
+    say("gate_status : ${text_or(decision, "status", "")}")?
+    for item in items_of(member(decision, "blockers")) { say("blocker     : ${item.as_str() ?? ""}")? }
+    for item in items_of(member(decision, "pending")) { say("pending     : ${item.as_str() ?? ""}")? }
+    is_accepted(decision)
+}
+
+priv fn verify(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-fidelity verify",
+        description: "Re-validate an existing report JSON.",
+        args: [
+            required_arg(["--report"], "FidelityReport JSON path."),
+            value_arg(["--gate-manifest"], "Optional evidence/liveness/comparison manifest."),
+            flag_arg(["--require-accepted"], "Exit non-zero when the report is not accepted."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let report = load_fidelity(matches.text("--report"), FIDELITY_BYTES)?
+    if text_or(report, "schema_version", "") != "1.0.0" { fail message("FidelityReport schema_version incompatible (expected '1.0.0').") }
+    print_summary(report)?
+    let settled = if matches.get("--gate-manifest") is .Some(path) { gate_decision(report, path)? } else { is_accepted(report) }
+    if matches.flag("--require-accepted") && !settled {
+        say("FAIL: report is not accepted (golden rule: acceptance is explicit).")?
+        return 1
+    }
+    say("OK: report re-validated; acceptance read verbatim (not inferred from JSON).")?
+    0
+}
+
+pub fn validate_fidelity(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let refused = "$FIDELITY_USAGE\ndataviz-tools validate-fidelity: error:"
+    if args.is_empty() { fail .Usage { text: "$refused the following arguments are required: command" } }
+    let command = args[0].clone()
+    let rest = args.slice(1, args.len())
+    match command {
+        "-h" | "--help" => fail .Help { text: fidelity_help() },
+        "assess" => assess(rest)?,
+        "verify" => verify(rest)?,
+        _ => fail .Usage { text: "$refused argument command: invalid choice: '$command' (choose from assess, verify)" },
+    }
+}

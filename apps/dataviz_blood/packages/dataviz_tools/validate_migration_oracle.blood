@@ -1,0 +1,231 @@
+namespace dv.dataviz_tools
+
+priv const ORACLE_MANIFEST_BYTES: u64 = 33554432
+priv const ORACLE_CSV_BYTES: u64 = 268435456
+priv const ORACLE_SOURCE_BYTES: u64 = 536870912
+priv const TABLE_ORACLE_LABEL: str = "Migration oracle"
+priv const MISSING_CELLS: [str; 18] = [
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan",
+]
+
+priv struct CsvTable {
+    columns: Vec<str>
+    rows: Vec<Vec<str>>
+}
+
+priv fn value_error(text: str) -> Failure { raised("ValueError", text) }
+
+priv fn missing_cell(cell: str) -> bool {
+    if cell == "null" { return true }
+    for marker in MISSING_CELLS {
+        if cell == marker { return true }
+    }
+    false
+}
+
+priv fn close_sums(actual: f64, expected: f64) -> bool {
+    if actual == expected { return true }
+    if !std.f64.is_finite(actual) || !std.f64.is_finite(expected) { return false }
+    let a = 1e-9 * std.f64.abs(actual)
+    let b = 1e-9 * std.f64.abs(expected)
+    let relative = if a > b { a } else { b }
+    std.f64.abs(actual - expected) <= (if relative > 1e-6 { relative } else { 1e-6 })
+}
+
+priv fn semantic_data_directory(root: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let candidates: Vec<str> = []
+    for path in list_paths(root) catch { problem => fail io_failure(root, problem) } {
+        if !path.ends_with(".SemanticModel") || !is_dir(path) { continue }
+        let data = join(path, "Data")
+        if is_dir(data) { candidates.push(data) }
+    }
+    if candidates.len() != 1 {
+        fail value_error("Se esperaba exactamente una carpeta *.SemanticModel/Data; se encontraron ${candidates.len()}")
+    }
+    candidates[0].clone()
+}
+
+priv fn whole_member(value: std.json.Value, label: str) -> i64 fails { Failure } {
+    let found = if value is .Str { value: raw } { rust_int(raw) } else { value.as_i64() }
+    let .Some(number) = found else { fail value_error("$label debe ser entero") }
+    number
+}
+
+priv fn real_member(value: std.json.Value, label: str) -> f64 fails { Failure } {
+    let found = if value is .Str { value: raw } { rust_float(raw) } else { value.as_f64() }
+    let .Some(number) = found else { fail value_error("$label debe ser numerico") }
+    number
+}
+
+priv fn read_csv_table(path: str) -> CsvTable needs { std.sys.Fs } fails { Failure } {
+    let reader = CsvReader { raw: read_bounded_bytes(path, ORACLE_CSV_BYTES, TABLE_ORACLE_LABEL)? }
+    let columns: Option<Vec<str>> = reader.next() catch { problem => fail message("$TABLE_ORACLE_LABEL CSV header error: ${problem.text()}") }
+    let rows: Vec<Vec<str>> = []
+    loop {
+        let row: Option<Vec<str>> = reader.next() catch { problem => fail message("$TABLE_ORACLE_LABEL CSV row error: ${problem.text()}") }
+        let .Some(cells) = row else { break }
+        rows.push(cells)
+    }
+    CsvTable { columns: columns ?? [], rows }
+}
+
+priv fn CsvTable.position(it: CsvTable, column: str) -> Option<u64> {
+    for i in 0..it.columns.len() {
+        if it.columns[i] == column { return .Some(i) }
+    }
+    .None
+}
+
+priv fn CsvTable.sum(it: CsvTable, index: u64) -> f64 {
+    let total = -0.0
+    for row in it.rows {
+        if rust_float(dv.tableau_parser.trim(row[index])) is .Some(value) && std.f64.is_finite(value) { total += value }
+    }
+    total
+}
+
+priv fn CsvTable.present(it: CsvTable, index: u64) -> i64 {
+    let count: i64 = 0
+    for row in it.rows {
+        if !missing_cell(row[index]) { count += 1 }
+    }
+    count
+}
+
+priv fn CsvTable.distinct(it: CsvTable, index: u64) -> i64 {
+    let numbers = std.BTreeMap.new<u64, bool>()
+    let words = std.BTreeMap.new<str, bool>()
+    let numeric = true
+    for row in it.rows {
+        let cell = row[index].clone()
+        if missing_cell(cell) { continue }
+        if numeric {
+            if rust_float(dv.tableau_parser.trim(cell)) is .Some(value) && std.f64.is_finite(value) {
+                numbers.insert((if value == 0.0 { 0.0 } else { value }).to_bits(), true)
+            } else {
+                numeric = false
+            }
+        }
+        words.insert(cell, true)
+    }
+    (if numeric { numbers.len() } else { words.len() }).to_i64()
+}
+
+priv fn CsvTable.check_sums(it: CsvTable, expected: std.json.Value, mut errors: Vec<str>) fails { Failure } {
+    for column in keys_of(expected) {
+        let .Some(index) = it.position(column) else {
+            errors.push("numericSums columna ausente=$column")
+            continue
+        }
+        let wanted = member(expected, column)
+        let sum = it.sum(index)
+        if !close_sums(sum, real_member(wanted, "numericSums")?) {
+            errors.push("numericSums.$column esperado=${wanted.encode()} actual=${float_display(sum)}")
+        }
+    }
+}
+
+priv fn CsvTable.check_counts(it: CsvTable, expected: std.json.Value, label: str, mut errors: Vec<str>) fails { Failure } {
+    for column in keys_of(expected) {
+        let .Some(index) = it.position(column) else {
+            errors.push("$label columna ausente=$column")
+            continue
+        }
+        let wanted = whole_member(member(expected, column), label)?
+        let actual = if label == "nonNull" { it.present(index) } else { it.distinct(index) }
+        if actual != wanted { errors.push("$label.$column esperado=$wanted actual=$actual") }
+    }
+}
+
+priv fn compare_table(path: str, expected: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let out = std.json.object()
+    if !is_file(path) {
+        out.push("errors", texts(["archivo ausente: ${file_name(path) ?? ""}"]))
+        return out.finish()
+    }
+    let table = read_csv_table(path)?
+    let errors: Vec<str> = []
+    let wanted_rows = whole_member(member(expected, "rowCount"), "rowCount")?
+    if table.rows.len().to_i64() != wanted_rows { errors.push("rowCount esperado=$wanted_rows actual=${table.rows.len()}") }
+    let columns = member(expected, "columns")
+    if !columns.is_array() { fail value_error("columns debe ser una lista") }
+    let wanted_columns: Vec<str> = [column.as_str() ?? column.encode() for column in items_of(columns)]
+    if table.columns != wanted_columns {
+        errors.push("columns esperado=${dv.semantic_authoring.py_str_list(wanted_columns)} actual=${dv.semantic_authoring.py_str_list(table.columns)}")
+    }
+    table.check_sums(member(expected, "numericSums"), mut errors)?
+    table.check_counts(member(expected, "nonNull"), "nonNull", mut errors)?
+    table.check_counts(member(expected, "distinct"), "distinct", mut errors)?
+    out.push("path", text(path))
+    out.push("rowCount", whole(table.rows.len()))
+    out.push("columns", texts(table.columns))
+    out.push("errors", texts(errors))
+    out.finish()
+}
+
+priv fn known_hash(meta: std.json.Value, digest: str) -> bool {
+    if ascii_upper(text_or(meta, "sha256", "")) == digest { return true }
+    for workbook in items_of(member(meta, "workbooks")) {
+        if ascii_upper(text_or(workbook, "sha256", "")) == digest { return true }
+    }
+    false
+}
+
+priv fn source_evidence(path: str, manifest: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let resolved = canonicalize(path)?
+    let raw = read_bounded_bytes(resolved, ORACLE_SOURCE_BYTES, TABLE_ORACLE_LABEL)?
+    let digest = sha256_upper(raw.view_of())
+    let out = std.json.object()
+    out.push("path", text(resolved))
+    out.push("sha256", text(digest))
+    out.push("verified", flag(known_hash(member(manifest, "source"), digest)))
+    out.finish()
+}
+
+pub fn check_migration_oracle(manifest_path: str, migration_root: str, source: Option<str>) -> std.json.Value needs { std.sys.Fs } fails { Failure } {
+    let manifest_file = canonicalize(manifest_path)?
+    let root = canonicalize(migration_root)?
+    let raw = read_bounded_bytes(manifest_file, ORACLE_MANIFEST_BYTES, TABLE_ORACLE_LABEL)?
+    let content = decode_utf8_strip_bom(raw.view_of(), TABLE_ORACLE_LABEL)?
+    let manifest = parse_json(std.bytes.of_str(content)) catch { problem => fail message("Invalid JSON in $manifest_file: ${problem.text()}") }
+    if member(manifest, "schemaVersion").as_i64() != .Some(1) { fail value_error("schemaVersion de oracle no soportada") }
+    let data = semantic_data_directory(root)?
+    let tables = std.json.object()
+    let expected = member(manifest, "tables")
+    let names = keys_of(expected)
+    let matched = !names.is_empty()
+    for name in names {
+        let report = compare_table(join(data, name), member(expected, name))?
+        if member(report, "errors").len() > 0 { matched = false }
+        tables.push(name, report)
+    }
+    let evidence: Option<std.json.Value> = if source is .Some(path) { .Some(source_evidence(path, manifest)?) } else { .None }
+    let verified = if evidence is .Some(found) { member(found, "verified").as_bool() ?? false } else { true }
+    let out = std.json.object()
+    out.push("schemaVersion", whole(1))
+    out.push("manifest", text(manifest_file))
+    out.push("migrationRoot", text(root))
+    out.push("success", flag(matched && verified))
+    out.push("tables", tables.finish())
+    if evidence is .Some(found) { out.push("source", found) }
+    out.finish()
+}
+
+pub fn validate_migration_oracle(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let parser = Parser {
+        prog: "dataviz-tools validate-migration-oracle",
+        description: "Valida los datos materializados de una migracion contra un oracle publico.",
+        args: [
+            required_arg(["--manifest"], "Migration oracle manifest JSON path."),
+            required_arg(["--migration-root"], "Migration root directory."),
+            value_arg(["--source"], "Optional source workbook path to verify SHA-256."),
+            value_arg(["--report"], "Optional JSON report output path."),
+        ],
+    }
+    let matches = parser.parse(args)?
+    let report = check_migration_oracle(matches.text("--manifest"), matches.text("--migration-root"), matches.get("--source"))?
+    let rendered = json_pretty(report)
+    if matches.get("--report") is .Some(target) { write_text_file(target, "$rendered\n")? }
+    say(rendered)?
+    if member(report, "success").as_bool() ?? false { 0 } else { 1 }
+}

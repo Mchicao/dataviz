@@ -4,15 +4,6 @@ use serde_json::Value;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Request {
-    pub protocol: i64,
-    pub font_family: String,
-    pub spec: SpecDto,
-    pub snapshot_json: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SpecDto {
     pub schema_version: String,
     pub motion_id: String,
@@ -24,7 +15,8 @@ pub struct SpecDto {
     pub background: String,
     pub foreground: String,
     pub accent: String,
-    pub audio: Option<AudioDto>,
+    #[serde(default)]
+    pub audio: (),
     pub scenes: Vec<SceneDto>,
 }
 
@@ -46,16 +38,6 @@ pub struct BindingDto {
     pub row: serde_json::Number,
     pub column: String,
     pub evidence_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AudioDto {
-    pub asset_id: String,
-    pub sha256: String,
-    pub gain_db: serde_json::Number,
-    pub fade_in_seconds: serde_json::Number,
-    pub fade_out_seconds: serde_json::Number,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,10 +102,33 @@ impl<'de> Deserialize<'de> for RowPairs {
     }
 }
 
-pub fn parse_request(input: &[u8]) -> Option<Request> {
-    serde_json::from_slice(input).ok()
-}
-
 pub fn parse_snapshot(text: &str) -> Option<SnapshotDto> {
     serde_json::from_str(text).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn only_an_absent_or_null_audio_is_accepted() {
+        let spec = |audio: Option<Value>| {
+            let mut value = json!({
+                "schema_version": "1.0.0", "motion_id": "m", "snapshot_id": "s", "snapshot_hash": "h",
+                "title": "T", "format": "landscape", "fps": 30, "background": "#000000",
+                "foreground": "#ffffff", "accent": "#ff0000", "scenes": []
+            });
+            if let Some(audio) = audio {
+                value["audio"] = audio;
+            }
+            serde_json::from_value::<SpecDto>(value)
+        };
+        assert!(spec(None).is_ok());
+        assert!(spec(Some(Value::Null)).is_ok());
+        for audio in [json!({}), json!(false), json!({"asset_id": "a"})] {
+            assert!(spec(Some(audio)).is_err());
+        }
+    }
 }

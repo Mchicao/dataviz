@@ -1,0 +1,260 @@
+namespace dv.advanced_analytics
+
+priv const REQUEST: str = "invalid_analysis_request"
+priv const QUERY: str = "invalid_analysis_query"
+priv const QUERY_KEYS: [str; 11] = [
+    "from_datasource", "select", "group_by", "filters", "selections", "parameters", "sort_by", "limit", "offset",
+    "omit_blank_rows", "blanks_as_zero",
+]
+priv const OBSERVATION_KEYS: [str; 10] = [
+    "operation", "query", "outcome", "factors", "count", "target", "alpha", "min_group", "max_depth", "direction",
+]
+
+priv fn run_plan(input: std.json.Value) -> std.json.Value fails { Failure } {
+    check_fields(input, ["operation", "body", "model"])?
+    let body = required(input, "body")?
+    if !body.is_object() { fail failure(REQUEST) }
+    match text_at(body, "operation") {
+        "key_influencers" => plan_observations(body, input.get_view("model"))?,
+        "decomposition" => plan_branches(body)?,
+        "ask" => plan_catalog(body, optional(input, "model"))?,
+        _ => fail failure(REQUEST),
+    }
+}
+
+priv fn request_string(body: std.json.Value, key: str) -> str fails { Failure } {
+    string(body, key) catch { Failure { .. } => fail failure(REQUEST) }
+}
+
+priv fn request_array(body: std.json.Value, key: str) -> view std.json.Value fails { Failure } {
+    let .Some(found) = body.get_view(key) else { fail failure(REQUEST) }
+    if !found.is_array() { fail failure(REQUEST) }
+    found
+}
+
+priv fn request_fields(body: std.json.Value, allowed: [str]) fails { Failure } {
+    check_fields(body, allowed) catch { Failure { .. } => fail failure(REQUEST) }
+}
+
+priv fn parse_query(body: std.json.Value) -> view std.json.Value fails { Failure } {
+    let .Some(query) = body.get_view("query") else { fail failure(REQUEST) }
+    if !query.is_object() { fail failure(QUERY) }
+    check_fields(query, QUERY_KEYS) catch { Failure { .. } => fail failure(QUERY) }
+    if optional(query, "limit").is_some() || optional(query, "offset").is_some() { fail failure(QUERY) }
+    if text_at(query, "from_datasource").is_empty() { fail failure(QUERY) }
+    for key in ["select", "group_by", "filters", "selections"] {
+        if query.get_view(key) is .Some(found) && found.is_array() { continue }
+        fail failure(QUERY)
+    }
+    query
+}
+
+priv fn members_of(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(items) = value.get_view(key) else { return out }
+    if !items.is_array() { return out }
+    for i in 0..items.len() {
+        if items.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn expression_of(select: Vec<std.json.Value>, alias: str) -> std.json.Value fails { Failure } {
+    for item in select {
+        if !alias.is_empty() && is_text(item, "alias", alias) {
+            let .Some(found) = item.get_view("expression") else { fail failure(QUERY) }
+            return found.to_owned()
+        }
+    }
+    fail failure(QUERY)
+}
+
+priv fn is_row_level(expression: std.json.Value) -> bool {
+    match text_at(expression, "kind") {
+        "agg" | "measure_ref" | "lod" | "window" => return false,
+        _ => {}
+    }
+    let .Some(children) = expression.get_view("children") else { return false }
+    if !children.is_array() { return false }
+    for i in 0..children.len() {
+        if children.at_view(i) is .Some(child) && !is_row_level(child) { return false }
+    }
+    true
+}
+
+priv fn is_local(field: std.json.Value, source: str) -> bool {
+    is_text(field, "entity", "") || is_text(field, "entity", source)
+}
+
+priv fn is_physical(model: std.json.Value, source: str, name: std.json.Value) -> bool fails { Failure } {
+    if !model.is_array() { fail failure("model_unavailable") }
+    for i in 0..model.len() {
+        let .Some(field) = model.at_view(i) else { break }
+        let kind = text_at(field, "data_type")
+        let matches = is_text(field, "entity", source) && same(field_or_null(field, "name"), name)
+        if matches && is_flag(field, "calculated", false) && (kind == "integer" || kind == "decimal") { return true }
+    }
+    false
+}
+
+priv struct Observations {
+    outcome: str
+    count: str
+    factors: Vec<str>
+    request: std.json.ObjectBuilder
+    has_direction: bool
+}
+
+priv fn parse_observations(body: std.json.Value) -> Observations fails { Failure } {
+    let outcome = request_string(body, "outcome")?
+    let count = request_string(body, "count")?
+    let factors = factor_names(body) catch { Failure { .. } => fail failure(REQUEST) }
+    let .Some(target) = body.get_view("target") else { fail failure(REQUEST) }
+    if count == outcome || factors.contains(count) || factors.contains(outcome) || is_container(target) {
+        fail failure(REQUEST)
+    }
+    let request = std.json.object()
+    request.push("operation", text("key_influencers"))
+    request.push("factors", texts(factors))
+    request.push("target", target.to_owned())
+    let direction = body.get_view("direction")
+    let has_direction = direction.is_some()
+    if direction is .Some(found) {
+        let name = found.as_str() ?? ""
+        let known = name == "increase" || name == "decrease"
+        if !known || !target.is_null() || body.get_view("alpha").is_some() || body.get_view("max_depth").is_some() {
+            fail failure(REQUEST)
+        }
+        request.push("direction", found.to_owned())
+    }
+    for key in ["alpha", "min_group", "max_depth"] {
+        let .Some(value) = optional(body, key) else { continue }
+        if !value.is_number() { fail failure(REQUEST) }
+        request.push(key, value.to_owned())
+    }
+    Observations { outcome, count, factors, request, has_direction }
+}
+
+priv struct Numeric {
+    alias: str
+    field: std.json.Value
+}
+
+priv fn numeric_field(expression: std.json.Value, response: std.json.Value, source: str) -> std.json.Value fails { Failure } {
+    let children = members_of(expression, "children")
+    if children.len() != 1 { fail failure(QUERY) }
+    let named = children[0].get_view("name") is .Some(name) && name.is_str()
+    let repeated = same(field_or_null(children[0], "name"), field_or_null(response, "name"))
+    if !is_text(children[0], "kind", "field_ref") || !named || !is_local(children[0], source) || repeated {
+        fail failure(QUERY)
+    }
+    children[0].clone()
+}
+
+priv fn match_groups(move grouped: Vec<std.json.Value>, groups: Vec<std.json.Value>) fails { Failure } {
+    if grouped.len() != groups.len() { fail failure(QUERY) }
+    let used: Vec<bool> = [false for _ in 0..grouped.len()]
+    for field in groups {
+        let found = false
+        for i in 0..grouped.len() {
+            if !found && !used[i] && same(grouped[i], field) {
+                used[i] = true
+                found = true
+            }
+        }
+        if !found { fail failure(QUERY) }
+    }
+}
+
+priv fn counts_response(counter: std.json.Value, response: std.json.Value) -> bool {
+    let children = members_of(counter, "children")
+    is_flag(counter, "distinct", false) && children.len() == 1 && same(children[0], response)
+}
+
+priv fn with_expression(item: std.json.Value, move expression: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let .Object { keys, values } = item else { return item.clone() }
+    for i in 0..keys.len() {
+        if keys.get(i) != "expression" { out.push(keys.get(i), values.get(i).clone()) }
+    }
+    out.push("expression", expression)
+    out.finish()
+}
+
+priv fn plan_observations(body: std.json.Value, model: Option<view std.json.Value>) -> std.json.Value fails { Failure } {
+    request_fields(body, OBSERVATION_KEYS)?
+    let query = parse_query(body)?
+    let source = text_at(query, "from_datasource")
+    let parsed = parse_observations(body)?
+    let select = members_of(query, "select")
+    let groups = members_of(query, "group_by")
+    let response = expression_of(select, parsed.outcome)?
+    let counter = expression_of(select, parsed.count)?
+    let counts = is_text(counter, "kind", "agg") && is_text(counter, "name", "count")
+    if select.len() != parsed.factors.len() + 2 || !is_text(response, "kind", "field_ref") || !counts {
+        fail failure(QUERY)
+    }
+    let grouped: Vec<std.json.Value> = [response.clone()]
+    let numeric: Vec<Numeric> = []
+    for alias in parsed.factors {
+        let expression = expression_of(select, alias)?
+        let name = text_at(expression, "name")
+        if is_text(expression, "kind", "field_ref") {
+            grouped.push(expression)
+        } else if is_text(expression, "kind", "agg") && (name == "avg" || name == "sum") && is_flag(expression, "distinct", false) {
+            numeric.push(Numeric { alias: alias.clone(), field: numeric_field(expression, response, source)? })
+        } else {
+            fail failure(QUERY)
+        }
+    }
+    match_groups(grouped, groups)?
+    if (!numeric.is_empty() || parsed.has_direction) && !counts_response(counter, response) { fail failure(QUERY) }
+    if !numeric.is_empty() {
+        if !is_local(response, source) { fail failure(QUERY) }
+        for key in ["filters", "selections"] {
+            for predicate in members_of(query, key) {
+                if !is_row_level(field_or_null(predicate, "expression")) { fail failure(QUERY) }
+            }
+        }
+        let .Some(fields) = model else {
+            let out = std.json.object()
+            out.push("required_fields", list([field_or_null(item.field, "name") for item in numeric]))
+            return out.finish()
+        }
+        for item in numeric {
+            if !is_physical(fields, source, field_or_null(item.field, "name"))? { fail failure(QUERY) }
+            let at = position_of(select, item.alias)
+            select[at] = with_expression(select[at], item.field.clone())
+            groups.push(item.field.clone())
+        }
+        parsed.request.push("numeric_factors", list([text(item.alias) for item in numeric]))
+    }
+    observation_plan(parsed.request.finish(), source, select, groups)
+}
+
+priv fn position_of(select: Vec<std.json.Value>, alias: str) -> u64 {
+    for i in 0..select.len() {
+        if is_text(select[i], "alias", alias) { return i }
+    }
+    0
+}
+
+priv fn observation_plan(
+    move request: std.json.Value, source: str, move select: Vec<std.json.Value>, move groups: Vec<std.json.Value>,
+) -> std.json.Value {
+    let sort: Vec<std.json.Value> = []
+    for i in 0..groups.len() {
+        let item = std.json.object()
+        item.push("expression", groups[i])
+        sort.push(item.finish())
+    }
+    let query = std.json.object()
+    query.push("from_datasource", text(source))
+    query.push("select", list(select))
+    query.push("group_by", list(groups))
+    query.push("sort_by", list(sort))
+    let out = std.json.object()
+    out.push("request", request)
+    out.push("query", query.finish())
+    out.finish()
+}

@@ -1,4 +1,3 @@
-mod gate0;
 mod model;
 mod oracle;
 mod pyrepr;
@@ -90,14 +89,6 @@ fn handle(input: &[u8]) -> Res<Value> {
     match request.get("op").and_then(Value::as_str) {
         Some("plan") => plan_op(request),
         Some("report") => report_op(request),
-        Some("derive") => {
-            exact_keys(request, &["protocol", "op", "case"])?;
-            Ok(json!({"result": gate0::derive(request.get("case").unwrap_or(&Value::Null))?}))
-        }
-        Some("build") => {
-            exact_keys(request, &["protocol", "op", "matrix"])?;
-            Ok(json!({"result": gate0::build(request.get("matrix").unwrap_or(&Value::Null))?}))
-        }
         _ => reject("unknown_op"),
     }
 }
@@ -110,5 +101,5 @@ pub fn run(input: &[u8]) -> Vec<u8> {
             envelope("oracle_error", json!({"class": class, "message": message}))
         }
     };
-    dataviz_stdio::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
+    dataviz_response::finish_response(PROTOCOL, &response, MAX_OUTPUT_BYTES)
 }

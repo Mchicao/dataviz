@@ -1,0 +1,377 @@
+namespace dv.semantic_authoring
+
+pub const PRESENTATION_SCHEMA_VERSION: str = "1.0.0"
+
+priv const QUERY_GUARD: str = "query_unavailable_reason"
+
+pub fn visual_intents() -> Vec<str> {
+    [
+        "bar", "stacked_bar", "percent_stacked_bar", "column", "stacked_column", "percent_stacked_column", "line", "area",
+        "stacked_area",
+    "percent_stacked_area", "multi_row_card", "shape", "circle_view", "density", "radar", "sankey", "word_cloud", "sunburst", "polygon", "scatter", "pie", "donut", "treemap", "heatmap", "funnel", "histogram", "box_plot", "bullet",
+        "pareto", "lollipop", "combo", "ribbon", "packed_bubbles", "gantt", "map", "kpi_card", "table", "pivot_matrix",
+        "waterfall", "gauge", "slicer_filter", "container", "text_box", "image", "custom_visual",
+    ]
+}
+
+@derive(Copy, Eq)
+pub enum OpKind {
+    Add
+    Update
+    Remove
+}
+
+pub fn OpKind.label(kind: OpKind) -> str {
+    match kind {
+        .Add => "add",
+        .Update => "update",
+        .Remove => "remove",
+    }
+}
+
+priv fn op_kind(name: str) -> Option<OpKind> {
+    match name {
+        "add" => .Some(.Add),
+        "update" => .Some(.Update),
+        "remove" => .Some(.Remove),
+        _ => .None,
+    }
+}
+
+@derive(Eq)
+pub enum PresentationTarget {
+    Page
+    Visual { page_id: str }
+}
+
+pub struct PresentationOperation {
+    pub kind: OpKind
+    pub target: PresentationTarget
+    pub name: str
+    pub payload: Option<std.json.Value>
+}
+
+priv fn bounded(object: std.json.Value, key: str, default: str, positive: bool, label: str) -> std.json.Value fails { Invalid } {
+    let value = number_or(object, key, default, label)?
+    let number = numeric(value)
+    if positive && !(number > 0.0) { fail invalid("$label $key must be positive") }
+    if !positive && !(number >= 0.0) { fail invalid("$label $key must be non-negative") }
+    value
+}
+
+priv fn parse_geometry(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "geometry"
+    check_keys(raw, ["x", "y", "width", "height", "z_index", "layout_mode", "padding"], label)?
+    let zero = std.json.Value.Number { value: std.json.Number { text: "0.0" } }
+    let padding = list_value([zero.clone(), zero.clone(), zero.clone(), zero])
+    if raw.get_view("padding") is .Some(found) {
+        let .List { items } = found else { fail invalid("geometry padding must be a list of numbers") }
+        for i in 0..items.len() {
+            if !items.get(i).is_number() { fail invalid("geometry padding must be a list of numbers") }
+        }
+        padding = found.to_owned()
+    }
+    let out = Record.new()
+    out.put("x", number_or(raw, "x", "0.0", label)?)
+    out.put("y", number_or(raw, "y", "0.0", label)?)
+    out.put("width", bounded(raw, "width", "400.0", false, label)?)
+    out.put("height", bounded(raw, "height", "300.0", false, label)?)
+    out.put("z_index", bounded(raw, "z_index", "0", false, label)?)
+    out.put("layout_mode", enum_or(raw, "layout_mode", ["floating", "tiled", "fixed", "responsive"], .Some("tiled"), label)?)
+    out.put("padding", padding)
+    out.finish()
+}
+
+priv fn parse_accessibility(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "accessibility"
+    check_keys(raw, ["alt_text", "aria_label", "tab_index", "screen_reader_summary", "high_contrast_aware"], label)?
+    let out = Record.new()
+    out.put("alt_text", text_or(raw, "alt_text", "", label)?)
+    out.put("aria_label", text_or(raw, "aria_label", "", label)?)
+    out.put("tab_index", number_or(raw, "tab_index", "0", label)?)
+    out.put("screen_reader_summary", text_or(raw, "screen_reader_summary", "", label)?)
+    out.put("high_contrast_aware", flag_or(raw, "high_contrast_aware", true, label)?)
+    out.finish()
+}
+
+priv fn parse_theme(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "theme"
+    check_keys(raw, [
+        "font_family", "font_size_pt", "primary_color", "background_color", "card_background_color", "text_color",
+        "color_palette", "border_color", "border_width_px", "border_radius_px", "shadow_enabled",
+    ], label)?
+    let palette = if raw.get_view("color_palette").is_none() {
+        string_values(["#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6"])
+    } else {
+        string_items(raw, "color_palette", label)?
+    }
+    let out = Record.new()
+    out.put("font_family", text_or(raw, "font_family", "Segoe UI, sans-serif", label)?)
+    out.put("font_size_pt", number_or(raw, "font_size_pt", "10.0", label)?)
+    out.put("primary_color", text_or(raw, "primary_color", "#111827", label)?)
+    out.put("background_color", text_or(raw, "background_color", "#FFFFFF", label)?)
+    out.put("card_background_color", text_or(raw, "card_background_color", "#FFFFFF", label)?)
+    out.put("text_color", text_or(raw, "text_color", "#1F2937", label)?)
+    out.put("color_palette", palette)
+    out.put("border_color", text_or(raw, "border_color", "#E5E7EB", label)?)
+    out.put("border_width_px", number_or(raw, "border_width_px", "0.0", label)?)
+    out.put("border_radius_px", number_or(raw, "border_radius_px", "0.0", label)?)
+    out.put("shadow_enabled", flag_or(raw, "shadow_enabled", false, label)?)
+    out.finish()
+}
+
+priv fn parse_binding(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "data binding"
+    keyed_object(raw, ["binding_id", "field_name", "role", "aggregation", "format_string", "display_name", "sort_order"], label)?
+    let out = Record.new()
+    out.put("binding_id", identifier(raw, "binding_id", label)?)
+    out.put("field_name", identifier(raw, "field_name", label)?)
+    out.put("role", enum_or(raw, "role", dv.custom_visual.field_roles(), .None, label)?)
+    out.put("aggregation", member(raw, "aggregation"))
+    out.put("format_string", member(raw, "format_string"))
+    out.put("display_name", member(raw, "display_name"))
+    out.put("sort_order", member(raw, "sort_order"))
+    out.finish()
+}
+
+pub fn parse_visual(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "visual"
+    keyed_object(raw, [
+        "visual_id", "intent", "title", "subtitle", "geometry", "bindings", "style", "accessibility", "is_visible",
+        "properties",
+    ], label)?
+    let out = Record.new()
+    out.put("visual_id", identifier(raw, "visual_id", label)?)
+    out.put("intent", enum_or(raw, "intent", visual_intents(), .None, label)?)
+    out.put("title", text_or(raw, "title", "", label)?)
+    out.put("subtitle", text_or(raw, "subtitle", "", label)?)
+    out.put("geometry", nested_or<Invalid>(raw, "geometry", label, parse_geometry)?)
+    out.put("bindings", parsed_items<Invalid>(raw, "bindings", label, parse_binding)?)
+    out.put("style", nested_or<Invalid>(raw, "style", label, parse_theme)?)
+    out.put("accessibility", nested_or<Invalid>(raw, "accessibility", label, parse_accessibility)?)
+    out.put("is_visible", flag_or(raw, "is_visible", true, label)?)
+    out.put("properties", safe_properties(raw, "properties", "visual")?)
+    out.finish()
+}
+
+pub fn parse_page(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "page"
+    keyed_object(raw, [
+        "page_id", "name", "display_name", "is_hidden", "width", "height", "theme", "accessibility", "visuals",
+        "properties",
+    ], label)?
+    let out = Record.new()
+    out.put("page_id", identifier(raw, "page_id", label)?)
+    out.put("name", identifier(raw, "name", label)?)
+    out.put("display_name", text_or(raw, "display_name", "", label)?)
+    out.put("is_hidden", flag_or(raw, "is_hidden", false, label)?)
+    out.put("width", bounded(raw, "width", "1280.0", true, label)?)
+    out.put("height", bounded(raw, "height", "720.0", true, label)?)
+    out.put("theme", nested_or<Invalid>(raw, "theme", label, parse_theme)?)
+    out.put("accessibility", nested_or<Invalid>(raw, "accessibility", label, parse_accessibility)?)
+    out.put("visuals", parsed_items<Invalid>(raw, "visuals", label, parse_visual)?)
+    out.put("properties", safe_properties(raw, "properties", "page")?)
+    out.finish()
+}
+
+priv fn check_document_version(raw: std.json.Value, expected: str) fails { Invalid } {
+    if text(raw, "schema_version") == expected { return }
+    fail invalid("Incompatible schema_version: expected ${py_str(expected)}, got ${py_repr(member(raw, "schema_version"))}")
+}
+
+pub fn parse_presentation(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let label = "presentation IR"
+    keyed_object(raw, ["schema_version", "doc_id", "title", "theme", "pages", "metadata"], label)?
+    check_document_version(raw, PRESENTATION_SCHEMA_VERSION)?
+    let out = Record.new()
+    out.put("schema_version", string(PRESENTATION_SCHEMA_VERSION))
+    out.put("doc_id", text_or(raw, "doc_id", "", label)?)
+    out.put("title", text_or(raw, "title", "", label)?)
+    out.put("theme", nested_or<Invalid>(raw, "theme", label, parse_theme)?)
+    out.put("pages", parsed_items<Invalid>(raw, "pages", label, parse_page)?)
+    out.put("metadata", safe_properties(raw, "metadata", "presentation metadata")?)
+    out.finish()
+}
+
+priv fn duplicate_id(items: [std.json.Value], key: str) -> Option<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    for item in items {
+        let id = text(item, key)
+        if seen.contains(id) { return .Some(id.to_owned()) }
+        seen.insert(id.to_owned(), ())
+    }
+    .None
+}
+
+pub fn validate_presentation(document: std.json.Value) fails { Invalid } {
+    let page_ids = std.BTreeMap.new<str, ()>()
+    for page in entries(document, "pages", []) {
+        let page_id = text(page, "page_id")
+        if page_ids.contains(page_id) { fail invalid("Duplicate page_id detected: ${py_str(page_id)}") }
+        page_ids.insert(page_id.to_owned(), ())
+        if duplicate_id(entries(page, "visuals", []), "visual_id") is .Some(visual_id) {
+            fail invalid("Duplicate visual_id ${py_str(visual_id)} in page ${py_str(page_id)}")
+        }
+    }
+}
+
+priv struct OperationHead {
+    kind: str
+    target: str
+    name: str
+}
+
+priv fn operation_head(raw: std.json.Value, keys: Vec<str>, label: str) -> OperationHead fails { Invalid } {
+    keyed_object(raw, keys, "$label operation")?
+    let kind = member(raw, "kind").as_str()
+    let target = member(raw, "target").as_str()
+    let name = member(raw, "name").as_str()
+    if kind is .Some(kind) {
+        if target is .Some(target) {
+            if name is .Some(name) { return OperationHead { kind: kind.clone(), target: target.clone(), name: name.clone() } }
+        }
+    }
+    fail invalid("$label operation kind, target and name must be strings")
+}
+
+priv fn parse_kind(kind: str, label: str) -> OpKind fails { Invalid } {
+    op_kind(kind) ?? fail invalid("$label op kind not allowed: ${py_str(kind)}")
+}
+
+priv fn check_payload_id(payload: std.json.Value, key: str, label: str, name: str) fails { Invalid } {
+    if text(payload, key) != name {
+        fail invalid("payload id ${py_str(text(payload, key))} must equal $label op name ${py_str(name)}")
+    }
+}
+
+priv fn presentation_target(target: str, page_id: Option<str>) -> PresentationTarget fails { Invalid } {
+    match target {
+        "page" => {
+            if page_id.is_some() { fail invalid("page presentation ops must not carry page_id") }
+            .Page
+        }
+        "visual" => {
+            let .Some(owner) = page_id else { fail invalid("visual presentation ops require page_id") }
+            if owner == "" { fail invalid("visual presentation ops require page_id") }
+            .Visual { page_id: owner.clone() }
+        }
+        _ => fail invalid("presentation op target not allowed: ${py_str(target)}"),
+    }
+}
+
+pub fn PresentationOperation.parse(raw: std.json.Value) -> PresentationOperation fails { Invalid } {
+    let head = operation_head(raw, ["kind", "target", "name", "page_id", "payload"], "presentation")?
+    let page_id: Option<str> = .None
+    if present(raw, "page_id") is .Some(found) {
+        page_id = .Some(found.as_str() ?? fail invalid("presentation operation page_id must be a string or null"))
+    }
+    let kind = parse_kind(head.kind, "presentation")?
+    if head.name == "" { fail invalid("presentation op name must be a non-empty string") }
+    let target = presentation_target(head.target, page_id)?
+    let raw_payload = member(raw, "payload")
+    let payload: Option<std.json.Value> = .None
+    if kind == .Remove {
+        if !raw_payload.is_null() { fail invalid("remove presentation ops must not carry payload") }
+    } else {
+        let is_page = target is .Page
+        let parsed = if is_page { parse_page(raw_payload)? } else { parse_visual(raw_payload)? }
+        check_payload_id(parsed, if is_page { "page_id" } else { "visual_id" }, "presentation", head.name)?
+        payload = .Some(parsed)
+    }
+    PresentationOperation { kind, target, name: head.name, payload }
+}
+
+priv fn apply_identity(
+    mut section: Keyed,
+    kind: OpKind,
+    name: str,
+    move payload: Option<std.json.Value>,
+    described: str,
+) fails { EngineError } {
+    let exists = keyed_get(section, name).is_some()
+    if kind == .Add && exists {
+        fail EngineError.rejected("duplicate_identity", "cannot add $described: already exists")
+    }
+    if kind != .Add && !exists {
+        fail EngineError.rejected("missing_identity", "cannot ${kind.label()} $described: not found")
+    }
+    if kind == .Remove {
+        keyed_remove(mut section, name)
+    } else {
+        keyed_set(mut section, name, payload.unwrap_or(.Null))
+    }
+}
+
+priv fn guarded(previous: std.json.Value, replacement: std.json.Value) -> std.json.Value {
+    let reason = member(member(previous, "properties"), QUERY_GUARD)
+    let guarded_before = member(previous, "properties").get_view(QUERY_GUARD).is_some()
+    let properties = member(replacement, "properties")
+    if !guarded_before || !properties.is_object() || properties.get_view(QUERY_GUARD).is_some() {
+        return replacement.clone()
+    }
+    with_member(replacement, "properties", with_member(properties, QUERY_GUARD, reason))
+}
+
+priv fn guarded_page(previous: std.json.Value, replacement: std.json.Value) -> std.json.Value {
+    let old = keyed(list_items(previous, "visuals"), "visual_id")
+    let visuals: Vec<std.json.Value> = []
+    for visual in entries(replacement, "visuals", []) {
+        visuals.push(match keyed_get(old, text(visual, "visual_id")) {
+            .Some(before) => guarded(before, visual),
+            .None => visual.clone(),
+        })
+    }
+    with_member(replacement, "visuals", list_value(visuals))
+}
+
+priv fn check_operation_count(size: u64, budget: Budget) fails { EngineError } {
+    if size > budget.max_operations {
+        fail EngineError.bounds("operations", "request exceeds the operation budget")
+    }
+}
+
+priv fn apply_visual_operation(mut pages: Keyed, operation: PresentationOperation, page_id: str) fails { EngineError } {
+    let .Some(found) = keyed_get(pages, page_id) else {
+        fail EngineError.rejected("missing_identity", "cannot ${operation.kind.label()} visual: page ${py_str(page_id)} not found")
+    }
+    let page = found.to_owned()
+    let visuals = keyed(list_items(page, "visuals"), "visual_id")
+    let payload = operation.payload.clone()
+    if operation.kind == .Update && keyed_get(visuals, operation.name) is .Some(previous) {
+        if operation.payload is .Some(replacement) { payload = .Some(guarded(previous, replacement)) }
+    }
+    let described = "visual ${py_str(operation.name)} on page ${py_str(page_id)}"
+    apply_identity(mut visuals, operation.kind, operation.name, payload, described)?
+    keyed_set(mut pages, page_id, with_member(page, "visuals", list_value(keyed_items(visuals))))
+}
+
+pub fn materialize_presentation(
+    document: std.json.Value,
+    operations: [PresentationOperation],
+    budget: Budget,
+) -> std.json.Value fails { EngineError } {
+    check_operation_count(operations.len(), budget)?
+    check_presentation_invariant(document)?
+    let pages = keyed(list_items(document, "pages"), "page_id")
+    for operation in operations {
+        match operation.target {
+            .Page => {
+                let payload = operation.payload.clone()
+                if operation.kind == .Update && keyed_get(pages, operation.name) is .Some(previous) {
+                    if operation.payload is .Some(replacement) { payload = .Some(guarded_page(previous, replacement)) }
+                }
+                apply_identity(mut pages, operation.kind, operation.name, payload, "page ${py_str(operation.name)}")?
+            }
+            .Visual { page_id } => apply_visual_operation(mut pages, operation, page_id)?,
+        }
+    }
+    let result = with_member(document, "pages", list_value(keyed_items(pages)))
+    check_presentation_invariant(result)?
+    result
+}
+
+priv fn check_presentation_invariant(document: std.json.Value) fails { EngineError } {
+    validate_presentation(document) catch {
+        Invalid { message } => fail EngineError.rejected("presentation_invariant", message),
+    }
+}

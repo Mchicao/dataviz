@@ -1,0 +1,54 @@
+namespace dv.service_pbix
+
+test "value encoded currency keeps every digit of a negative base" {
+    let cases: Vec<(u64, f64, f64)> = [
+        (0, -493140.0, -49.314), (3, -719467.0, -71.9464), (5, -242596.0, -24.2591), (10, -10.0, 0.0), (10, -11.0, -0.0001), (2, 499998.0, 50.0),
+        (1, -9007199254740993.0, -900719925474.0991), (0, -9223372036854775808.0, -922337203685477.6), (0, -18446744073709551616.0, -1844674407370955.2),
+        (2048, -18446744073709551616.0, -1844674407370955.0), (0, 18446744073709551616.0, 1844674407370955.2),
+    ]
+    for (id, base, expected) in cases {
+        assert shifted_currency(id, base)? == expected
+    }
+}
+
+priv fn decoder_of(move mode: ColumnDecodeMode) -> ColumnDecoder { ColumnDecoder { column_name: "A", data_type: 0, mode, segments: [] } }
+
+test "dictionary ids out of range are refused and blanks stay blank" {
+    let decoder = decoder_of(.Dictionary(.Integers([12345])))
+    let ids: Vec<Option<u64>> = [.Some(XM_FIRST_DATA_ID), .Some(XM_DATA_ID_NULL), .None]
+    assert integer_column(decoder, ids.view_of())? == [.Some(12345), .None, .None]
+    assert decimal_column(decoder, ids.view_of())? == [.Some(1.2345), .None, .None]
+    for id in [0u64, 1, XM_FIRST_DATA_ID + 1, std.u64.MAX] {
+        let outside: Vec<Option<u64>> = [.Some(id)]
+        assert (try integer_column(decoder, outside.view_of())).is_err()
+        assert (try double_column(decoder, outside.view_of())).is_err()
+        assert (try decimal_column(decoder, outside.view_of())).is_err()
+        assert (try boolean_column(decoder, outside.view_of())).is_err()
+        assert (try date_text(decoder, .Some(id))).is_err()
+        assert (try string_column(decoder_of(.Dictionary(.Strings(["a"]))), outside.view_of())).is_err()
+    }
+}
+
+priv fn text_page(declared: u64) -> Vec<u8> {
+    let out = little_endian(2, 4)
+    out.append_move(Vec.filled<u8>(41, 0))
+    out.append_move(little_endian(1, 8))
+    out.append_move(Vec.filled<u8>(17, 0))
+    let fields: Vec<(u64, u64)> = [
+        (declared, 8), (0, 1), (0xaabbccdd, 4), (0, 8), (4, 8), (8, 8), (97, 2), (0, 2), (98, 2), (0, 2), (0xabcdabcd, 4), (0, 8), (8, 4),
+    ]
+    for (value, width) in fields { out.append_move(little_endian(value, width)) }
+    out
+}
+
+test "dictionary pages must hold the strings they declare" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        let .Strings(texts) = parse_dictionary(text_page(2).view_of(), mut budget)? else { fail PbixModelError.failed("not text") }
+        assert texts == ["a", "b"]
+        for declared in [0u64, 1, 3] {
+            let .Err(problem) = try parse_dictionary(text_page(declared).view_of(), mut budget) else { fail PbixModelError.failed("accepted") }
+            assert problem == invalid("vertipaq_page_strings")
+        }
+    }
+}

@@ -1,0 +1,311 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_SCAN_DEPTH: u64 = 127
+priv const TRACKED_DEPTH: u64 = 4
+priv const EOF_VALUE: str = "EOF while parsing a value"
+priv const EOF_STRING: str = "EOF while parsing a string"
+
+@derive(Eq, Show)
+pub struct ScanProblem {
+    pub reason: str
+    pub line: u64
+    pub column: u64
+    pub value_end: Option<u64>
+}
+
+pub fn ScanProblem.text(problem: ScanProblem) -> str {
+    "${problem.reason} at line ${problem.line} column ${problem.column}"
+}
+
+priv enum Opened {
+    Scalar
+    Array
+    Object
+}
+
+priv struct Frame {
+    is_object: bool
+    first: bool
+    path: str
+    seen: std.BTreeMap<str, bool>
+}
+
+priv struct Cursor {
+    at: u64
+    strict: bool
+}
+
+priv fn problem_at(bytes: [u8], index: u64, reason: str) -> ScanProblem {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..index {
+        if bytes[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    ScanProblem { reason: reason.clone(), line, column: index - start, value_end: .None }
+}
+
+priv fn seen_at(bytes: [u8], cursor: Cursor, reason: str) -> ScanProblem { problem_at(bytes, cursor.at, reason) }
+
+priv fn next_at(bytes: [u8], cursor: Cursor, reason: str) -> ScanProblem {
+    problem_at(bytes, std.num.min<u64>(bytes.len(), cursor.at + 1), reason)
+}
+
+priv fn valid_prefix(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let lead = bytes[at]
+        let width: u64 = if lead < 0x80 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+        let end = std.num.min<u64>(at + width, bytes.len())
+        if (try std.text.from_utf8_slice(bytes[at..end])) is .Err(_) { return at }
+        at = end
+    }
+    at
+}
+
+priv fn byte_at(bytes: [u8], at: u64) -> u8 { if at < bytes.len() { bytes[at] } else { 0 } }
+
+priv fn skip_blank(bytes: [u8], mut cursor: Cursor) {
+    while cursor.at < bytes.len() {
+        match bytes[cursor.at] {
+            ' ' | '\n' | '\t' | '\r' => { cursor.at += 1 }
+            _ => return (),
+        }
+    }
+}
+
+priv fn read_ident(bytes: [u8], mut cursor: Cursor, rest: [u8]) fails { ScanProblem } {
+    cursor.at += 1
+    for expected in rest {
+        if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_VALUE) }
+        let found = bytes[cursor.at]
+        cursor.at += 1
+        if found != expected { fail seen_at(bytes, cursor, "expected ident") }
+    }
+}
+
+priv fn read_digits(bytes: [u8], mut cursor: Cursor) -> u64 {
+    let start = cursor.at
+    while std.text.is_ascii_digit(byte_at(bytes, cursor.at)) { cursor.at += 1 }
+    cursor.at - start
+}
+
+priv fn read_exponent(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    cursor.at += 1
+    let sign = byte_at(bytes, cursor.at)
+    if sign == '+' || sign == '-' { cursor.at += 1 }
+    if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_VALUE) }
+    if !std.text.is_ascii_digit(bytes[cursor.at]) {
+        cursor.at += 1
+        fail seen_at(bytes, cursor, "invalid number")
+    }
+    let _ = read_digits(bytes, mut cursor)
+}
+
+priv fn read_number(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    if bytes[cursor.at] == '-' { cursor.at += 1 }
+    if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_VALUE) }
+    let first = bytes[cursor.at]
+    cursor.at += 1
+    if !std.text.is_ascii_digit(first) { fail seen_at(bytes, cursor, "invalid number") }
+    if first == '0' {
+        if std.text.is_ascii_digit(byte_at(bytes, cursor.at)) { fail next_at(bytes, cursor, "invalid number") }
+    } else {
+        let _ = read_digits(bytes, mut cursor)
+    }
+    if byte_at(bytes, cursor.at) == '.' {
+        cursor.at += 1
+        if read_digits(bytes, mut cursor) == 0 {
+            fail next_at(bytes, cursor, if cursor.at < bytes.len() { "invalid number" } else { EOF_VALUE })
+        }
+    }
+    let mark = byte_at(bytes, cursor.at)
+    if mark == 'e' || mark == 'E' { read_exponent(bytes, mut cursor)? }
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if std.text.is_ascii_digit(b) { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+priv fn read_hex(bytes: [u8], mut cursor: Cursor) -> u32 fails { ScanProblem } {
+    if bytes.len() - cursor.at < 4 {
+        cursor.at = bytes.len()
+        fail seen_at(bytes, cursor, EOF_STRING)
+    }
+    let start = cursor.at
+    cursor.at += 4
+    let out: u32 = 0
+    for i in start..start + 4 {
+        let .Some(digit) = hex_value(bytes[i]) else { fail seen_at(bytes, cursor, "invalid escape") }
+        out = out * 16 + digit
+    }
+    out
+}
+
+priv fn expect_low_half(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    let marks: Vec<u8> = ['\\', 'u']
+    for expected in marks {
+        if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_STRING) }
+        let found = bytes[cursor.at]
+        cursor.at += 1
+        if found != expected { fail seen_at(bytes, cursor, "unexpected end of hex escape") }
+    }
+    let low = read_hex(bytes, mut cursor)?
+    if low < 0xDC00 || low > 0xDFFF { fail seen_at(bytes, cursor, "lone leading surrogate in hex escape") }
+}
+
+priv fn read_escape(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    cursor.at += 1
+    if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_STRING) }
+    let kind = bytes[cursor.at]
+    cursor.at += 1
+    match kind {
+        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+        'u' => {
+            let unit = read_hex(bytes, mut cursor)?
+            if !cursor.strict || unit < 0xD800 || unit > 0xDFFF { return () }
+            if unit >= 0xDC00 { fail seen_at(bytes, cursor, "lone leading surrogate in hex escape") }
+            expect_low_half(bytes, mut cursor)?
+        }
+        _ => fail seen_at(bytes, cursor, "invalid escape"),
+    }
+}
+
+priv fn read_string(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    let start = cursor.at + 1
+    cursor.at = start
+    loop {
+        if cursor.at >= bytes.len() { fail seen_at(bytes, cursor, EOF_STRING) }
+        let found = bytes[cursor.at]
+        if found == '"' { break () }
+        if found == '\\' {
+            read_escape(bytes, mut cursor)?
+            continue
+        }
+        cursor.at += 1
+        if found < 0x20 {
+            fail seen_at(bytes, cursor, "control character (\\u0000-\\u001F) found while parsing a string")
+        }
+    }
+    cursor.at += 1
+    if cursor.strict && (try std.text.from_utf8_slice(bytes[start..cursor.at - 1])) is .Err(_) {
+        fail problem_at(bytes, start + valid_prefix(bytes[start..cursor.at - 1]) + 1, "invalid unicode code point")
+    }
+}
+
+priv fn read_value(bytes: [u8], mut cursor: Cursor, depth: u64) -> Opened fails { ScanProblem } {
+    skip_blank(bytes, mut cursor)
+    if cursor.at >= bytes.len() { fail next_at(bytes, cursor, EOF_VALUE) }
+    match bytes[cursor.at] {
+        'n' => read_ident(bytes, mut cursor, b"ull")?,
+        't' => read_ident(bytes, mut cursor, b"rue")?,
+        'f' => read_ident(bytes, mut cursor, b"alse")?,
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => read_number(bytes, mut cursor)?,
+        '"' => read_string(bytes, mut cursor)?,
+        '[' | '{' => {
+            if cursor.strict && depth >= MAX_SCAN_DEPTH { fail next_at(bytes, cursor, "recursion limit exceeded") }
+            let kind: Opened = if bytes[cursor.at] == '[' { .Array } else { .Object }
+            cursor.at += 1
+            return kind
+        }
+        _ => fail next_at(bytes, cursor, "expected value"),
+    }
+    .Scalar
+}
+
+priv fn has_next_item(bytes: [u8], mut cursor: Cursor, first: bool) -> bool fails { ScanProblem } {
+    skip_blank(bytes, mut cursor)
+    if cursor.at >= bytes.len() { fail next_at(bytes, cursor, "EOF while parsing a list") }
+    let found = bytes[cursor.at]
+    if found == ']' {
+        cursor.at += 1
+        return false
+    }
+    if first { return true }
+    if found != ',' { fail next_at(bytes, cursor, "expected `,` or `]`") }
+    cursor.at += 1
+    skip_blank(bytes, mut cursor)
+    if cursor.at >= bytes.len() { fail next_at(bytes, cursor, EOF_VALUE) }
+    if bytes[cursor.at] == ']' { fail next_at(bytes, cursor, "trailing comma") }
+    true
+}
+
+priv fn has_next_key(bytes: [u8], mut cursor: Cursor, first: bool) -> bool fails { ScanProblem } {
+    skip_blank(bytes, mut cursor)
+    if cursor.at >= bytes.len() { fail next_at(bytes, cursor, "EOF while parsing an object") }
+    if bytes[cursor.at] == '}' {
+        cursor.at += 1
+        return false
+    }
+    if !first {
+        if bytes[cursor.at] != ',' { fail next_at(bytes, cursor, "expected `,` or `}`") }
+        cursor.at += 1
+        skip_blank(bytes, mut cursor)
+        if cursor.at >= bytes.len() { fail next_at(bytes, cursor, EOF_VALUE) }
+        if bytes[cursor.at] == '}' { fail next_at(bytes, cursor, "trailing comma") }
+    }
+    if bytes[cursor.at] != '"' { fail next_at(bytes, cursor, "key must be a string") }
+    true
+}
+
+priv fn read_colon(bytes: [u8], mut cursor: Cursor) fails { ScanProblem } {
+    skip_blank(bytes, mut cursor)
+    if cursor.at >= bytes.len() { fail next_at(bytes, cursor, "EOF while parsing an object") }
+    if bytes[cursor.at] != ':' { fail next_at(bytes, cursor, "expected `:`") }
+    cursor.at += 1
+}
+
+priv fn note_key(mut frame: Frame, key: str, mut repeated: Vec<str>) -> str {
+    let path = if frame.path.is_empty() { key.clone() } else { "${frame.path}\n$key" }
+    if frame.seen.contains(key) { repeated.push(path.clone()) }
+    frame.seen.insert(key.clone(), true)
+    path
+}
+
+pub fn scan_json(bytes: [u8], strict: bool) -> Vec<str> fails { ScanProblem } {
+    let cursor = Cursor { at: 0, strict }
+    let frames: Vec<Frame> = []
+    let repeated: Vec<str> = []
+    let path = ""
+    loop {
+        let opened = read_value(bytes, mut cursor, frames.len())?
+        if !(opened is .Scalar) {
+            frames.push(Frame { is_object: opened is .Object, first: true, path: path.clone(), seen: std.BTreeMap.new<str, bool>() })
+        }
+        loop {
+            if frames.is_empty() {
+                let end = cursor.at
+                skip_blank(bytes, mut cursor)
+                if cursor.at >= bytes.len() { return repeated }
+                let problem = next_at(bytes, cursor, "trailing characters")
+                problem.value_end = .Some(end)
+                fail problem
+            }
+            let depth = frames.len()
+            let is_object = frames[depth - 1].is_object
+            let first = frames[depth - 1].first
+            frames[depth - 1].first = false
+            if !is_object {
+                if has_next_item(bytes, mut cursor, first)? {
+                    path = "${frames[depth - 1].path}\n[]"
+                    break ()
+                }
+            } else if has_next_key(bytes, mut cursor, first)? {
+                let start = cursor.at
+                read_string(bytes, mut cursor)?
+                if depth <= TRACKED_DEPTH && strict {
+                    let key = (parse_json(bytes[start..cursor.at]) ?? .Null).as_str() ?? ""
+                    path = note_key(mut frames[depth - 1], key, mut repeated)
+                }
+                read_colon(bytes, mut cursor)?
+                break ()
+            }
+            let _ = try frames.pop()
+        }
+    }
+}

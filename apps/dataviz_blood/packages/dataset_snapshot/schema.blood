@@ -1,0 +1,172 @@
+namespace dv.dataset_snapshot
+
+priv const MANIFEST_REQUIRED: str = "Dataset manifest identity/schema/files required"
+
+priv struct Rule {
+    key: str
+    low: u64
+    high: u64
+    code: str
+}
+
+priv fn rules() -> Vec<Rule> {
+    [
+        Rule { key: "max_input_bytes", low: 1, high: MAX_INPUT_BYTES_HARD, code: "input_budget" },
+        Rule { key: "max_rows", low: 0, high: 1000000, code: "row_budget" },
+        Rule { key: "max_columns", low: 1, high: 2048, code: "column_budget" },
+        Rule { key: "max_cell_bytes", low: 1, high: MAX_INPUT_BYTES_HARD, code: "cell_budget" },
+        Rule { key: "max_nodes", low: 16, high: 100000000, code: "node_budget" },
+        Rule { key: "max_depth", low: 5, high: 64, code: "depth_budget" },
+        Rule { key: "max_memory_bytes", low: 1024, high: 1073741824, code: "memory_budget" },
+        Rule { key: "max_snapshot_bytes", low: 1, high: 2147483648, code: "snapshot_byte_budget" },
+        Rule { key: "max_output_bytes", low: 128, high: 16777216, code: "output_budget" },
+        Rule { key: "batch_rows", low: 1, high: 1000000, code: "protocol_invalid" },
+        Rule { key: "deadline_ms", low: 1, high: 60000, code: "deadline_exceeded" },
+    ]
+}
+
+priv fn set_limit(mut limits: Limits, key: str, value: u64) {
+    match key {
+        "max_input_bytes" => { limits.max_input_bytes = value }
+        "max_rows" => { limits.max_rows = value }
+        "max_columns" => { limits.max_columns = value }
+        "max_cell_bytes" => { limits.max_cell_bytes = value }
+        "max_nodes" => { limits.max_nodes = value }
+        "max_depth" => { limits.max_depth = value }
+        "max_memory_bytes" => { limits.max_memory_bytes = value }
+        "max_snapshot_bytes" => { limits.max_snapshot_bytes = value }
+        "max_output_bytes" => { limits.max_output_bytes = value }
+        "batch_rows" => { limits.batch_rows = value }
+        _ => { limits.deadline_ms = value }
+    }
+}
+
+priv fn only_keys(owner: std.json.Value, allowed: Vec<str>, code: str, message: str) fails { SnapshotError } {
+    let .Object { keys, .. } = owner else { return }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys.get(i)) { fail invalid(code, message) }
+    }
+}
+
+priv fn parse_limits(value: Option<view std.json.Value>) -> Limits fails { SnapshotError } {
+    let limits = Limits {}
+    let .Some(given) = value else { return limits }
+    if !given.is_object() { fail protocol_invalid("Invalid limits object.") }
+    let known = rules()
+    only_keys(given, [rule.key.clone() for rule in known], "protocol_invalid", "Invalid limits field.")?
+    for rule in known {
+        let .Some(found) = given.get_view(rule.key) else { continue }
+        let message = "Invalid ${rule.key}."
+        let number = found.as_u64() ?? fail protocol_invalid(message)
+        if number < rule.low || number > rule.high {
+            fail if rule.code == "protocol_invalid" { protocol_invalid(message) } else { budget(rule.code, message) }
+        }
+        set_limit(mut limits, rule.key, number)
+    }
+    limits
+}
+
+priv fn given_text(owner: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn field_bool(owner: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+priv fn field_i64(owner: std.json.Value, key: str) -> Option<i64> {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    found.as_i64()
+}
+
+priv fn field_u64(owner: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = owner.get_view(key) else { return .None }
+    found.as_u64()
+}
+
+priv fn item_str(owner: std.json.Value, at: u64) -> Option<str> {
+    let .Some(found) = owner.at_view(at) else { return .None }
+    found.as_str()
+}
+
+priv fn item_bool(owner: std.json.Value, at: u64) -> Option<bool> {
+    let .Some(found) = owner.at_view(at) else { return .None }
+    found.as_bool()
+}
+
+priv fn is_set(owner: std.json.Value, key: str) -> bool { owner.get_view(key) is .Some(found) && !found.is_null() }
+
+priv fn schema_invalid(message: str) -> SnapshotError { invalid("schema_invalid", message) }
+
+priv fn small_integer(owner: std.json.Value, key: str, low: i64, high: i64) -> u8 fails { SnapshotError } {
+    let number = field_i64(owner, key)
+    let value = number ?? fail schema_invalid("Invalid decimal precision/scale")
+    if value < low || value > high { fail schema_invalid("Invalid decimal precision/scale") }
+    value.to_u8()
+}
+
+priv fn read_decimal(raw: std.json.Value, mut field: PhysicalField) fails { SnapshotError } {
+    if field.physical_type != .Decimal {
+        if is_set(raw, "precision") || is_set(raw, "scale") {
+            fail schema_invalid("Only decimal fields declare precision/scale")
+        }
+        return
+    }
+    let precision = field_i64(raw, "precision")
+    if precision.is_none() { fail schema_invalid("Invalid decimal precision/scale") }
+    let wide = small_integer(raw, "precision", 1, 38)?
+    field.precision = .Some(wide)
+    field.scale = .Some(small_integer(raw, "scale", 0, wide.to_i64())?)
+}
+
+priv fn read_time(raw: std.json.Value, mut field: PhysicalField) fails { SnapshotError } {
+    if field.physical_type != .Timestamp {
+        if is_set(raw, "time_unit") || is_set(raw, "timezone") {
+            fail schema_invalid("Only timestamps declare time unit/timezone")
+        }
+        return
+    }
+    let unit = given_text(raw, "time_unit") ?? ""
+    if unit != "us" && unit != "ns" { fail schema_invalid("Invalid timestamp semantics") }
+    field.time_unit = .Some(if unit == "ns" { TimestampUnit.Ns } else { TimestampUnit.Us })
+    if !is_set(raw, "timezone") { return }
+    if (given_text(raw, "timezone") ?? "") != "UTC" { fail schema_invalid("Invalid timestamp semantics") }
+    field.timezone = .Some("UTC")
+}
+
+priv fn bad_field() -> SnapshotError { schema_invalid("Invalid physical field") }
+
+priv fn parse_field(raw: std.json.Value) -> PhysicalField fails { SnapshotError } {
+    if !raw.is_object() { fail bad_field() }
+    let allowed: Vec<str> = ["name", "physical_type", "nullable", "precision", "scale", "time_unit", "timezone"]
+    only_keys(raw, allowed, "schema_invalid", "Invalid physical field")?
+    let name = given_text(raw, "name") ?? ""
+    if name.is_empty() { fail bad_field() }
+    let flag = field_bool(raw, "nullable")
+    let nullable = flag ?? fail bad_field()
+    let kind = physical_type(given_text(raw, "physical_type") ?? "") ?? fail bad_field()
+    let field = PhysicalField {
+        name, nullable, physical_type: kind, precision: .None, scale: .None, time_unit: .None, timezone: .None,
+    }
+    read_decimal(raw, mut field)?
+    read_time(raw, mut field)?
+    field
+}
+
+priv fn parse_schema_list(raw: std.json.Value, max_columns: u64) -> Vec<PhysicalField> fails { SnapshotError } {
+    if !raw.is_array() { fail schema_invalid("Invalid physical field") }
+    if raw.len() == 0 { fail schema_invalid(MANIFEST_REQUIRED) }
+    if raw.len() > max_columns { fail budget("column_budget", "Dataset exceeds column budget.") }
+    let fields: Vec<PhysicalField> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    for i in 0..raw.len() {
+        let .Some(item) = raw.at_view(i) else { continue }
+        let field = parse_field(item)?
+        if seen.contains(field.name) { fail schema_invalid("Duplicate physical field") }
+        seen.insert(field.name.clone(), ())
+        fields.push(field)
+    }
+    fields
+}

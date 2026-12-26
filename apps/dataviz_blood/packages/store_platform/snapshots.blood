@@ -1,0 +1,337 @@
+namespace dv.store_platform
+
+pub struct DatasetPhysicalField {
+    pub name: str
+    pub physical_type: str
+    pub nullable: bool
+    pub precision: Option<i64>
+    pub scale: Option<i64>
+    pub time_unit: Option<str>
+    pub timezone: Option<str>
+}
+
+pub struct DatasetFileReference {
+    pub reference: str
+    pub sha256: str
+    pub bytes: i64
+    pub rows: i64
+}
+
+pub struct DatasetManifest {
+    pub tenant_id: str
+    pub datasource: str
+    pub schema: Vec<DatasetPhysicalField>
+    pub logical_content_sha256: str
+    pub files: Vec<DatasetFileReference>
+    pub total_rows: i64
+    pub provenance_references: Vec<str>
+    pub format_version: i64
+    pub encoding_version: i64
+    pub canonicalization_version: i64
+    pub format: str
+    pub codec: str
+}
+
+pub struct PreparedSnapshot {
+    pub manifest: DatasetManifest
+    pub manifest_sha256: str
+    pub manifest_key: str
+    pub dataset_name: str
+}
+
+pub struct SnapshotCandidate {
+    pub key: str
+    pub uploaded: std.time.Timestamp
+}
+
+pub struct ObservedManifest {
+    pub key: str
+    pub uploaded: std.time.Timestamp
+    pub references: Vec<str>
+}
+
+pub struct SnapshotScan {
+    pub candidates: Vec<SnapshotCandidate>
+    pub observed: Vec<ObservedManifest>
+}
+
+priv const FIELD_KEYS: [str; 7] = ["name", "physical_type", "nullable", "precision", "scale", "time_unit", "timezone"]
+priv const FILE_KEYS: [str; 4] = ["reference", "sha256", "bytes", "rows"]
+priv const MANIFEST_KEYS: [str; 12] = [
+    "tenant_id", "datasource", "schema", "logical_content_sha256", "files", "total_rows", "provenance_references",
+    "format_version", "encoding_version", "canonicalization_version", "format", "codec",
+]
+
+@derive(Copy)
+priv struct BadShape {}
+
+priv fn known_keys(value: std.json.Value, allowed: [str]) fails { BadShape } {
+    let .Object { keys, .. } = value else { fail BadShape {} }
+    for i in 0..keys.len() {
+        let known = false
+        for name in allowed {
+            if name == keys.get(i) { known = true }
+        }
+        if !known { fail BadShape {} }
+    }
+}
+
+priv fn need(value: std.json.Value, key: str) -> view std.json.Value from value fails { BadShape } {
+    let .Some(found) = value.get_view(key) else { fail BadShape {} }
+    found
+}
+
+priv fn need_text(value: std.json.Value, key: str) -> str fails { BadShape } {
+    need(value, key)?.as_str() ?? fail BadShape {}
+}
+
+priv fn need_integer(value: std.json.Value, key: str) -> i64 fails { BadShape } {
+    exact_integer(need(value, key)?) ?? fail BadShape {}
+}
+
+priv fn need_flag(value: std.json.Value, key: str) -> bool fails { BadShape } {
+    need(value, key)?.as_bool() ?? fail BadShape {}
+}
+
+priv fn need_list(value: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadShape } {
+    let .List { items } = need(value, key)? else { fail BadShape {} }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    out
+}
+
+priv fn maybe_integer(value: std.json.Value, key: str) -> Option<i64> fails { BadShape } {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(exact_integer(found) ?? fail BadShape {})
+}
+
+priv fn maybe_text(value: std.json.Value, key: str) -> Option<str> fails { BadShape } {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_null() { return .None }
+    .Some(found.as_str() ?? fail BadShape {})
+}
+
+priv fn integer_or_one(value: std.json.Value, key: str) -> i64 fails { BadShape } {
+    if value.get_view(key) is .None { 1 } else { need_integer(value, key)? }
+}
+
+priv fn text_or(value: std.json.Value, key: str, fallback: str) -> str fails { BadShape } {
+    if value.get_view(key) is .None { fallback.clone() } else { need_text(value, key)? }
+}
+
+priv fn read_field(value: std.json.Value) -> DatasetPhysicalField fails { BadShape } {
+    known_keys(value, FIELD_KEYS)?
+    DatasetPhysicalField {
+        name: need_text(value, "name")?,
+        physical_type: need_text(value, "physical_type")?,
+        nullable: need_flag(value, "nullable")?,
+        precision: maybe_integer(value, "precision")?,
+        scale: maybe_integer(value, "scale")?,
+        time_unit: maybe_text(value, "time_unit")?,
+        timezone: maybe_text(value, "timezone")?,
+    }
+}
+
+priv fn read_file(value: std.json.Value) -> DatasetFileReference fails { BadShape } {
+    known_keys(value, FILE_KEYS)?
+    DatasetFileReference {
+        reference: need_text(value, "reference")?,
+        sha256: need_text(value, "sha256")?,
+        bytes: need_integer(value, "bytes")?,
+        rows: need_integer(value, "rows")?,
+    }
+}
+
+priv fn read_manifest(value: std.json.Value) -> DatasetManifest fails { BadShape } {
+    known_keys(value, MANIFEST_KEYS)?
+    let schema: Vec<DatasetPhysicalField> = []
+    for item in need_list(value, "schema")? { schema.push(read_field(item)?) }
+    let files: Vec<DatasetFileReference> = []
+    for item in need_list(value, "files")? { files.push(read_file(item)?) }
+    let provenance: Vec<str> = []
+    for item in need_list(value, "provenance_references")? { provenance.push(item.as_str() ?? fail BadShape {}) }
+    DatasetManifest {
+        tenant_id: need_text(value, "tenant_id")?,
+        datasource: need_text(value, "datasource")?,
+        schema,
+        logical_content_sha256: need_text(value, "logical_content_sha256")?,
+        files,
+        total_rows: need_integer(value, "total_rows")?,
+        provenance_references: provenance,
+        format_version: integer_or_one(value, "format_version")?,
+        encoding_version: integer_or_one(value, "encoding_version")?,
+        canonicalization_version: integer_or_one(value, "canonicalization_version")?,
+        format: text_or(value, "format", "parquet")?,
+        codec: text_or(value, "codec", "zstd")?,
+    }
+}
+
+pub fn DatasetPhysicalField.problem(field: DatasetPhysicalField) -> Option<str> {
+    let known = match field.physical_type {
+        "boolean" => true
+        "int64" => true
+        "float64" => true
+        "decimal" => true
+        "string" => true
+        "date" => true
+        "timestamp" => true
+        _ => false
+    }
+    if field.name.is_empty() || !known { return .Some("Invalid physical field") }
+    if field.physical_type == "decimal" {
+        let valid = field.precision is .Some(precision) && field.scale is .Some(scale)
+            && precision >= 1 && precision <= 38 && scale >= 0 && scale <= precision
+        if !valid { return .Some("Invalid decimal precision/scale") }
+    } else if field.precision.is_some() || field.scale.is_some() {
+        return .Some("Only decimal fields declare precision/scale")
+    }
+    if field.physical_type == "timestamp" {
+        let unit = field.time_unit == .Some("us") || field.time_unit == .Some("ns")
+        let zone = field.timezone is .None || field.timezone == .Some("UTC")
+        if !unit || !zone { return .Some("Invalid timestamp semantics") }
+    } else if field.time_unit.is_some() || field.timezone.is_some() {
+        return .Some("Only timestamps declare time unit/timezone")
+    }
+    .None
+}
+
+priv fn checked_total(values: [i64]) -> Option<i64> {
+    let total: i64 = 0
+    for value in values {
+        let next: Option<i64> = try total.checked_add(value)
+        let .Some(sum) = next else { return .None }
+        total = sum
+    }
+    .Some(total)
+}
+
+pub fn DatasetManifest.problem(manifest: DatasetManifest) -> Option<str> {
+    for field in manifest.schema {
+        if field.problem() is .Some(problem) { return .Some(problem.clone()) }
+    }
+    let rows: Vec<i64> = []
+    for file in manifest.files {
+        if !is_sha256(file.sha256) { return .Some("Expected lowercase SHA-256") }
+        if file.reference.is_empty() || file.bytes <= 0 || file.rows < 0 { return .Some("Invalid dataset file reference") }
+        rows.push(file.rows)
+    }
+    for reference in manifest.provenance_references {
+        if reference.is_empty() { return .Some("Empty provenance reference") }
+    }
+    if !is_sha256(manifest.logical_content_sha256) { return .Some("Expected lowercase SHA-256") }
+    let codec = manifest.codec == "zstd" || manifest.codec == "snappy" || manifest.codec == "uncompressed"
+    if manifest.format_version != 1 || manifest.encoding_version != 1 || manifest.canonicalization_version != 1
+        || manifest.format != "parquet" || !codec {
+        return .Some("Unsupported dataset manifest version/encoding")
+    }
+    if manifest.tenant_id.is_empty() || manifest.datasource.is_empty() || manifest.schema.is_empty() || manifest.files.is_empty() {
+        return .Some("Dataset manifest identity/schema/files required")
+    }
+    let names = std.BTreeMap.new<str, ()>()
+    for field in manifest.schema {
+        if names.contains(field.name) { return .Some("Duplicate physical field") }
+        names.insert(field.name.clone(), ())
+    }
+    if manifest.total_rows < 0 || checked_total(rows) != .Some(manifest.total_rows) {
+        return .Some("Dataset manifest row count mismatch")
+    }
+    .None
+}
+
+pub fn DatasetManifest.parse_shape(raw: std.json.Value) -> Option<DatasetManifest> {
+    let parsed: Result<DatasetManifest, BadShape> = try read_manifest(raw)
+    parsed.ok()
+}
+
+pub fn DatasetManifest.from_value(raw: std.json.Value) -> DatasetManifest fails { dv.service_core.ServiceError } {
+    let manifest = try { read_manifest(raw)? } catch {
+        BadShape { .. } => fail dv.service_core.ServiceError.bad_request("Invalid dataset manifest schema/files")
+    }
+    if manifest.problem() is .Some(problem) { fail dv.service_core.ServiceError.bad_request(problem) }
+    manifest
+}
+
+priv fn maybe_number(value: Option<i64>) -> std.json.Value {
+    match value {
+        .Some(number) => std.json.Value.from_i64(number)
+        .None => .Null
+    }
+}
+
+priv fn maybe_string(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(text) => json_text(text)
+        .None => .Null
+    }
+}
+
+pub fn DatasetManifest.to_value(manifest: DatasetManifest) -> std.json.Value {
+    let schema: Vec<std.json.Value> = []
+    for field in manifest.schema {
+        let out = std.json.object()
+        out.push("name", json_text(field.name))
+        out.push("physical_type", json_text(field.physical_type))
+        out.push("nullable", .Bool { value: field.nullable })
+        out.push("precision", maybe_number(field.precision))
+        out.push("scale", maybe_number(field.scale))
+        out.push("time_unit", maybe_string(field.time_unit))
+        out.push("timezone", maybe_string(field.timezone))
+        schema.push(out.finish())
+    }
+    let files: Vec<std.json.Value> = []
+    for file in manifest.files {
+        let out = std.json.object()
+        out.push("reference", json_text(file.reference))
+        out.push("sha256", json_text(file.sha256))
+        out.push("bytes", std.json.Value.from_i64(file.bytes))
+        out.push("rows", std.json.Value.from_i64(file.rows))
+        files.push(out.finish())
+    }
+    let provenance: Vec<std.json.Value> = []
+    for reference in manifest.provenance_references { provenance.push(json_text(reference)) }
+    let out = std.json.object()
+    out.push("tenant_id", json_text(manifest.tenant_id))
+    out.push("datasource", json_text(manifest.datasource))
+    out.push("schema", json_list(move schema))
+    out.push("logical_content_sha256", json_text(manifest.logical_content_sha256))
+    out.push("files", json_list(move files))
+    out.push("total_rows", std.json.Value.from_i64(manifest.total_rows))
+    out.push("provenance_references", json_list(move provenance))
+    out.push("format_version", std.json.Value.from_i64(manifest.format_version))
+    out.push("encoding_version", std.json.Value.from_i64(manifest.encoding_version))
+    out.push("canonicalization_version", std.json.Value.from_i64(manifest.canonicalization_version))
+    out.push("format", json_text(manifest.format))
+    out.push("codec", json_text(manifest.codec))
+    out.finish()
+}
+
+pub fn DatasetManifest.sha256(manifest: DatasetManifest) -> str fails { dv.service_core.ServiceError } {
+    canonical_sha256(manifest.to_value())?
+}
+
+pub fn snapshot_prefix(tenant_id: str) -> str fails { dv.service_core.ServiceError } {
+    let valid = tenant_id.len() >= 1 && tenant_id.len() <= 128
+    for i in 0..tenant_id.len() {
+        let c = tenant_id.byte(i)
+        if !(is_ascii_alphanumeric(c) || c == '_' || c == '-') { valid = false }
+    }
+    if !valid { fail dv.service_core.ServiceError.bad_request("Invalid dataset tenant") }
+    "tenants/$tenant_id/datasets"
+}
+
+priv fn is_ascii_alphanumeric(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn snapshot_binding_digest(prepared: std.BTreeMap<str, PreparedSnapshot>) -> str fails { dv.service_core.ServiceError } {
+    let identity: Vec<std.json.Value> = []
+    prepared.for_each(|name: str, item: PreparedSnapshot| {
+        identity.push(json_list([json_text(name), json_text(item.manifest_sha256), json_text(item.dataset_name)]))
+    })
+    canonical_sha256(json_list(move identity))?
+}
+
+pub fn same_dataset_wire(left: std.json.Value, right: std.json.Value) -> bool fails { dv.service_core.ServiceError } {
+    canonical_json(left)?.view_of().eq(canonical_json(right)?.view_of())
+}

@@ -1,0 +1,171 @@
+namespace dv.powerbi_ir_compiler
+
+priv const MAX_FORMULA_BYTES: u64 = 16384
+priv const MAX_SCALAR_BYTES: u64 = 4096
+priv const MAX_TREE_DEPTH: u64 = 64
+priv const MAX_VISITS: u64 = 8192
+priv const MAX_MODEL_VISITS: u64 = 65536
+priv const MAX_INT_BYTES: u64 = 256
+
+priv enum ExprVal {
+    Null
+    Bool { value: bool }
+    Int { digits: str }
+    Float { value: f64 }
+    Str { value: str }
+}
+
+priv struct Expr {
+    kind: str = "literal"
+    value: ExprVal = .Null
+    data_type: str = "unknown"
+    name: str = ""
+    entity: str = ""
+    op: str = ""
+    distinct: bool = false
+    children: Vec<Expr> = []
+}
+
+priv fn blank() -> Expr { Expr { kind: "literal" } }
+
+priv fn is_blank(e: Expr) -> bool { e.kind == "literal" && e.value is .Null && e.data_type == "unknown" }
+
+priv fn is_int_literal(e: Expr, digits: str) -> bool {
+    e.kind == "literal" && e.data_type == "integer" && e.value is .Int(value) && value == digits
+}
+
+priv fn field_ref(entity: str, name: str) -> Expr {
+    Expr { kind: "field_ref", name: name.clone(), entity: entity.clone() }
+}
+
+priv fn opaque_dax(move raw: str, data_type: str) -> Expr {
+    Expr {
+        kind: "opaque",
+        value: .Str(raw),
+        data_type: if data_type != "unknown" { data_type.clone() } else { "variant" },
+        name: "dax",
+    }
+}
+
+priv fn same_value(a: ExprVal, b: ExprVal) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Int(x) => b is .Int(y) && x == y,
+        .Float(x) => b is .Float(y) && x.to_bits() == y.to_bits(),
+        .Str(x) => b is .Str(y) && x == y,
+    }
+}
+
+priv fn same_expr(a: Expr, b: Expr) -> bool {
+    if a.kind != b.kind || !same_value(a.value, b.value) || a.data_type != b.data_type || a.name != b.name
+        || a.entity != b.entity || a.op != b.op || a.distinct != b.distinct || a.children.len() != b.children.len() {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !same_expr(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn normalize_int(raw: str) -> str {
+    let negative = raw.starts_with("-")
+    let start: u64 = if negative { 1 } else { 0 }
+    while start < raw.len() && raw.byte(start) == '0' { start += 1 }
+    if start == raw.len() { return "0" }
+    if negative { "-${raw[start..]}" } else { raw[start..].clone() }
+}
+
+priv fn lowered_text(node: std.json.Value, key: str) -> str fails { Fail } {
+    let .Some(value) = node.get_view(key) else { fail rejected("invalid_lowered_expression") }
+    let .Some(text) = value.as_str() else { fail rejected("invalid_lowered_expression") }
+    text
+}
+
+priv fn lowered_value(node: std.json.Value) -> ExprVal fails { Fail } {
+    let .Some(raw) = node.get_view("value") else { fail rejected("invalid_lowered_expression") }
+    match raw {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool(flag),
+        .Str { value: text } => .Str(text.clone()),
+        .Number { value: number } => {
+            if !is_float_text(number.text) { return .Int(normalize_int(number.text)) }
+            let value = std.num.parse_f64(number.text) catch {
+                std.Malformed { .. } => fail rejected("invalid_lowered_expression"),
+            }
+            if !std.f64.is_finite(value) { fail rejected("invalid_lowered_expression") }
+            .Float(value)
+        }
+        .List { .. } | .Object { .. } => fail rejected("invalid_lowered_expression"),
+    }
+}
+
+priv fn read_expr(node: std.json.Value, depth: u64, mut visits: u64, mut work: Work) -> Expr fails { Fail } {
+    tick(mut work)?
+    visits += 1
+    if depth > MAX_TREE_DEPTH || visits > MAX_VISITS { fail rejected("expression_limit") }
+    if !node.is_object() || node.len() != 8 { fail rejected("invalid_lowered_expression") }
+    let kind = lowered_text(node, "kind")?
+    let data_type = lowered_text(node, "data_type")?
+    let name = lowered_text(node, "name")?
+    let entity = lowered_text(node, "entity")?
+    let op = lowered_text(node, "op")?
+    let .Some(flag) = node.get_view("distinct") else { fail rejected("invalid_lowered_expression") }
+    let .Some(distinct) = flag.as_bool() else { fail rejected("invalid_lowered_expression") }
+    let value = lowered_value(node)?
+    let .Some(.List { items }) = node.get_view("children") else { fail rejected("invalid_lowered_expression") }
+    let children: Vec<Expr> = []
+    for i in 0..items.len() { children.push(read_expr(items.get(i), depth + 1, mut visits, mut work)?) }
+    tick(mut work)?
+    Expr { kind, value, data_type, name, entity, op, distinct, children }
+}
+
+priv fn json_to_expr(root: std.json.Value, mut work: Work) -> Expr fails { Fail } {
+    let visits: u64 = 0
+    read_expr(root, 1, mut visits, mut work)?
+}
+
+priv fn expr_to_json(node: Expr) -> std.json.Value {
+    let children = std.buf.new<std.json.Value>()
+    for child in node.children { children.push(expr_to_json(child)) }
+    let out = std.json.object()
+    out.push("kind", text_value(node.kind))
+    out.push("value", match node.value {
+        .Null => std.json.Value.Null,
+        .Bool(flag) => std.json.Value.Bool { value: flag },
+        .Int(digits) => number_value(digits.clone()),
+        .Float(value) => std.json.Value.from_f64(value),
+        .Str(text) => text_value(text),
+    })
+    out.push("data_type", text_value(node.data_type))
+    out.push("name", text_value(node.name))
+    out.push("entity", text_value(node.entity))
+    out.push("op", text_value(node.op))
+    out.push("distinct", .Bool { value: node.distinct })
+    out.push("children", .List { items: children })
+    out.finish()
+}
+
+priv fn visit_valid(node: Expr, depth: u64, mut visits: u64) fails { Fail } {
+    visits += 1
+    if depth > MAX_TREE_DEPTH || visits > MAX_VISITS { fail dax_error("expression_limit") }
+    if node.name.len() > MAX_SCALAR_BYTES || node.entity.len() > MAX_SCALAR_BYTES || node.kind.len() > MAX_SCALAR_BYTES
+        || node.op.len() > MAX_SCALAR_BYTES {
+        fail dax_error("scalar_limit")
+    }
+    let bounded = match node.value {
+        .Str(text) => text.len() <= MAX_SCALAR_BYTES,
+        .Float(value) => std.f64.is_finite(value),
+        .Int(digits) => digits.len() <= MAX_INT_BYTES,
+        .Null | .Bool(_) => true,
+    }
+    if !bounded { fail dax_error("scalar_limit") }
+    let count = node.children.len()
+    for i in 0..count { visit_valid(node.children[count - 1 - i], depth + 1, mut visits)? }
+}
+
+priv fn validate_expression(expr: Expr) -> u64 fails { Fail } {
+    let visits: u64 = 0
+    visit_valid(expr, 1, mut visits)?
+    visits
+}

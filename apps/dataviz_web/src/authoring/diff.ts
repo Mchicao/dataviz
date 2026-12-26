@@ -1,7 +1,7 @@
-import type { Change, Operation, PresentationIR, SemanticDiff, SemanticModel, TargetKind } from './types';
+import type { Change, PresentationIR, SemanticDiff, SemanticModel, TargetKind } from './types';
 import type { InteractionIR } from '../interactions';
 import { jsonEqual } from './jsonEqual';
-import { materialize } from './operations';
+import { tr } from '../uiText';
 
 const TARGET_SECTIONS: Record<TargetKind, keyof SemanticModel> = {
   entity: 'entities',
@@ -76,11 +76,6 @@ export function diff(before: SemanticModel, after: SemanticModel): SemanticDiff 
   };
 }
 
-export function preview(model: SemanticModel, ops: Operation[]): SemanticDiff {
-  const nextModel = materialize(model, ops);
-  return diff(model, nextModel);
-}
-
 interface ChangeItem {
   readonly id: string;
   readonly label: string;
@@ -98,19 +93,19 @@ function canonicalItems(presentation: PresentationIR, interaction: InteractionIR
     const key = JSON.stringify(id);
     items.set(key, { id: key, label, section, value });
   };
-  add(['report'], report.title || 'Reporte', 'Presentation IR', report);
+  add(['report'], report.title || tr('Reporte', 'Report'), tr('Presentación', 'Presentation IR'), report);
   for (const { visuals, ...page } of pages) {
     const label = page.display_name || page.name;
-    add(['page', page.page_id], label, 'Presentation IR · Página', page);
-    for (const visual of visuals) {
-      add(['visual', page.page_id, visual.visual_id], visual.title || visual.visual_id, `Presentation IR · ${label} · ${visual.visual_id}`, visual);
+    add(['page', page.page_id], label, tr('Presentation IR · Página', 'Presentation · Page'), page);
+    for (const visual of visuals ?? []) {
+      add(['visual', page.page_id, visual.visual_id], visual.title || visual.visual_id, tr(`Presentation IR · ${label} · ${visual.visual_id}`, `Presentation · ${label} · ${visual.visual_id}`), visual);
     }
   }
-  add(['interaction'], 'Interacciones del reporte', 'Interaction IR', globalInteraction);
+  add(['interaction'], tr('Interacciones del reporte', 'Report interactions'), tr('Interacciones', 'Interaction IR'), globalInteraction);
   const pagesById = new Map(pages.map((page) => [page.page_id, page]));
   for (const page of interactionPages ?? []) {
     const matchingPage = pagesById.get(page.page_id);
-    add(['interaction', page.page_id], matchingPage?.display_name || matchingPage?.name || page.page_id, 'Interaction IR · Página', page);
+    add(['interaction', page.page_id], matchingPage?.display_name || matchingPage?.name || page.page_id, tr('Interaction IR · Página', 'Interactions · Page'), page);
   }
   return items;
 }
@@ -135,7 +130,7 @@ export function diffCanonicalAuthoring(
   const beforePages = new Set(previousOrder);
   const afterPages = new Set(currentOrder);
   if (!jsonEqual(previousOrder.filter((id) => afterPages.has(id)), currentOrder.filter((id) => beforePages.has(id)))) {
-    changes.push({ id: 'page-order', kind: 'changed', label: 'Orden de páginas', section: 'Presentation IR' });
+    changes.push({ id: 'page-order', kind: 'changed', label: tr('Orden de páginas', 'Page order'), section: tr('Presentación', 'Presentation IR') });
   }
   return changes;
 }

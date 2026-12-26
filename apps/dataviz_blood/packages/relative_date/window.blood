@@ -1,0 +1,147 @@
+namespace dv.relative_date
+
+pub const MAX_COUNT: i64 = 1000
+pub const MAX_BATCH: u64 = 4096
+pub const MAX_CLAUSES: u64 = 4096
+pub const INVALID: str = "invalid relative_date values"
+pub const OUT_OF_RANGE: str = "relative_date window is out of range"
+
+@derive(Copy, Eq)
+pub enum Direction {
+    Last
+    This
+    Next
+}
+
+@derive(Copy, Eq)
+pub enum Unit {
+    Day
+    Week
+    Month
+    Year
+    CalendarWeek
+    CalendarMonth
+    CalendarYear
+}
+
+@derive(Copy, Eq)
+pub struct RelativeDate {
+    priv direction: Direction
+    priv count: i64
+    priv unit: Unit
+    priv include_today: bool
+}
+
+@derive(Copy)
+pub struct Window {
+    pub start: std.time.Date
+    pub end: std.time.Date
+}
+
+pub struct Failure {
+    pub reason: str
+}
+
+priv fn is_calendar(unit: Unit) -> bool { unit is .CalendarWeek | .CalendarMonth | .CalendarYear }
+
+priv fn invalid() -> Failure { Failure { reason: INVALID.clone() } }
+
+priv fn out_of_range() -> Failure { Failure { reason: OUT_OF_RANGE.clone() } }
+
+pub fn parse(direction: str, count: i64, unit: str, include_today: bool) -> RelativeDate fails { Failure } {
+    let towards: Direction = match direction {
+        "last" => .Last,
+        "this" => .This,
+        "next" => .Next,
+        _ => fail invalid(),
+    }
+    let step: Unit = match unit {
+        "day" => .Day,
+        "week" => .Week,
+        "month" => .Month,
+        "year" => .Year,
+        "calendar_week" => .CalendarWeek,
+        "calendar_month" => .CalendarMonth,
+        "calendar_year" => .CalendarYear,
+        _ => fail invalid(),
+    }
+    if count < 1 || count > MAX_COUNT { fail invalid() }
+    let valid = match towards {
+        .This => count == 1 && include_today && (step == Unit.Day || is_calendar(step)),
+        .Last | .Next => !(is_calendar(step) && include_today),
+    }
+    if !valid { fail invalid() }
+    RelativeDate { direction: towards, count, unit: step, include_today }
+}
+
+priv fn in_range(date: std.time.Date) -> bool { date.year >= 1 && date.year <= 9999 }
+
+priv fn bounded(date: Option<std.time.Date>) -> std.time.Date fails { Failure } {
+    let .Some(found) = date else { fail out_of_range() }
+    if !in_range(found) { fail out_of_range() }
+    found
+}
+
+priv fn shift_days(date: std.time.Date, days: i64) -> std.time.Date fails { Failure } {
+    bounded(std.time.add_days_checked(date, days))?
+}
+
+priv fn shift_months(date: std.time.Date, months: i64) -> std.time.Date fails { Failure } {
+    bounded(std.time.add_months_checked(date, months))?
+}
+
+priv fn shift(date: std.time.Date, unit: Unit, amount: i64) -> std.time.Date fails { Failure } {
+    match unit {
+        .Day => shift_days(date, amount)?,
+        .Week | .CalendarWeek => shift_days(date, amount * 7)?,
+        .Month | .CalendarMonth => shift_months(date, amount)?,
+        .Year | .CalendarYear => shift_months(date, amount * 12)?,
+    }
+}
+
+priv fn days_from_sunday(date: std.time.Date) -> i64 {
+    match std.time.weekday(date) {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+priv fn period_start(date: std.time.Date, unit: Unit) -> std.time.Date fails { Failure } {
+    match unit {
+        .CalendarWeek => shift_days(date, 0 - days_from_sunday(date))?,
+        .CalendarMonth => std.time.Date { day: std.time.Day(1), ..date },
+        .CalendarYear => std.time.Date { year: date.year, month: std.time.Month(1), day: std.time.Day(1) },
+        .Day | .Week | .Month | .Year => date,
+    }
+}
+
+pub fn resolve(spec: RelativeDate, anchor: std.time.Date) -> Window fails { Failure } {
+    if !in_range(anchor) { fail out_of_range() }
+    if spec.direction == Direction.This || is_calendar(spec.unit) {
+        let current = period_start(anchor, spec.unit)?
+        return match spec.direction {
+            .Last => Window { start: shift(current, spec.unit, 0 - spec.count)?, end: current },
+            .This => Window { start: current, end: shift(current, spec.unit, 1)? },
+            .Next => {
+                let start = shift(current, spec.unit, 1)?
+                Window { start, end: shift(start, spec.unit, spec.count)? }
+            }
+        }
+    }
+    match spec.direction {
+        .Last => {
+            let end = if spec.include_today { shift_days(anchor, 1)? } else { anchor }
+            Window { start: shift(end, spec.unit, 0 - spec.count)?, end }
+        }
+        .Next => {
+            let start = if spec.include_today { anchor } else { shift_days(anchor, 1)? }
+            Window { start, end: shift(start, spec.unit, spec.count)? }
+        }
+        .This => fail invalid(),
+    }
+}

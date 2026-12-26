@@ -8,7 +8,7 @@ export interface PublicationPrincipal {
   readonly tenantId: string;
   readonly organizationId: string;
 }
-export interface PublicationScope {
+interface PublicationScope {
   readonly tenant_id: string;
   readonly organization_id: string;
 }

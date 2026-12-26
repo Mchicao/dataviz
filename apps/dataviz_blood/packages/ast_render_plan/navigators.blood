@@ -1,0 +1,103 @@
+namespace dv.ast_render_plan
+
+priv fn resolve_parameter(c: Compiler, value: Py) -> str fails { Fail } {
+    let raw = if truthy(value) { text_of(value)? } else { "" }
+    if c.lookups.parameter_names.get_view(raw) is .Some(found) { return found.to_owned() }
+    c.lookups.parameter_names.get_cloned(logical(raw)) ?? raw
+}
+
+priv fn resolve_field(c: Compiler, value: Py, datasource: str) -> str fails { Fail } {
+    let raw = if truthy(value) { text_of(value)? } else { "" }
+    let source = datasource.clone()
+    if qualified_full(raw) is .Some(found) {
+        let resolved = datasource_for_reference(c, found.source)?
+        if !resolved.is_empty() { source = resolved }
+        raw = found.field.clone()
+    }
+    lookup_field(c.lookups, .Some(source), raw)
+}
+
+priv fn attr_or_map(value: Py, key: str) -> Py {
+    let .Some(found) = find(value, key) else { return .Map([]) }
+    found.to_owned()
+}
+
+priv fn selection_json(c: Compiler, parameters: Py) -> std.json.Value fails { Fail } {
+    let path: Vec<str> = []
+    for item in items_at(parameters, "fields") { if !text_of(item)?.is_empty() { path.push(resolve_parameter(c, item)?) } }
+    let out = members()
+    put(mut out, "path", text_list(path))
+    if is_set(parameters, "childIdEnabled") { put_text(mut out, "id", resolve_parameter(c, attr(parameters, "childId"))?) }
+    if is_set(parameters, "childLabelEnabled") { put_text(mut out, "label", resolve_parameter(c, attr(parameters, "childLabel"))?) }
+    let depth = resolve_parameter(c, attr(parameters, "level"))?
+    if !depth.is_empty() { put_text(mut out, "depth", depth) }
+    finish(move out)
+}
+
+priv fn navigator_source(c: Compiler, worksheet: Py) -> str fails { Fail } {
+    let datasource = datasource_for_reference(c, text_or(worksheet, "datasource")?)?
+    if datasource.is_empty() { datasource_for_reference(c, text_or(worksheet, "name")?)? } else { datasource }
+}
+
+priv fn navigator_data(c: Compiler, worksheet: Py, datasource: str, id_field: str) -> std.json.Value fails { Fail } {
+    let path: Vec<str> = []
+    for item in items_at(worksheet, "fields") { if !text_of(item)?.is_empty() { path.push(resolve_field(c, item, datasource)?) } }
+    object_json([
+        ("id_field", text_json(id_field)),
+        ("label_field", text_json(resolve_field(c, attr(worksheet, "childLabel"), datasource)?)),
+        ("parent_field", text_json(resolve_field(c, attr(worksheet, "parentId"), datasource)?)),
+        ("path_fields", text_list(path)),
+    ])
+}
+
+priv fn read_navigator(c: Compiler, dashboard: Dashboard, raw: Py, normalized: Option<PageSize>, instance_id: str) -> Option<std.json.Value> fails { Fail } {
+    let config = attr_or_map(raw, "config")
+    let parameters = attr_or_map(config, "parameters")
+    let worksheet = attr_or_map(config, "worksheet")
+    let options = attr_or_map(config, "options")
+    if !is_map(parameters) || !is_map(worksheet) { return .None }
+    let datasource = navigator_source(c, worksheet)?
+    let mode = text_or(config, "type")?
+    if mode != "recursive" && mode != "flat" { return .None }
+    let id_field = resolve_field(c, attr(worksheet, "childId"), datasource)?
+    let filter_field = resolve_field(c, attr(worksheet, "filter"), datasource)?
+    let source = members()
+    put(mut source, "listen", bool_json(is_set(options, "dashboardListenersEnabled")))
+    if is_set(worksheet, "enableMarkSelection") && !id_field.is_empty() { put_text(mut source, "emit_field", id_field) }
+    let out = members()
+    put_text(mut out, "kind", "hierarchy")
+    put_text(mut out, "navigation_id", instance_id)
+    put_text(mut out, "page_id", dashboard.name)
+    put_text(mut out, "source_visual_id", "${dashboard.name}::${text_or(worksheet, "name")?}")
+    put_text(mut out, "mode", mode)
+    put_text(mut out, "path_separator", if is_set(config, "separator") { text_or(config, "separator")? } else { "|" })
+    if is_map_at(raw, "geometry") {
+        put(mut out, "geometry", finish(presented_geometry(read_geometry(attr(raw, "geometry"), normalized)?)?))
+    } else {
+        put(mut out, "geometry", finish(members()))
+    }
+    put(mut out, "data", navigator_data(c, worksheet, datasource, id_field)?)
+    put(mut out, "selection_parameters", selection_json(c, parameters)?)
+    put(mut out, "source_selection", finish(move source))
+    put(mut out, "searchable", bool_json(is_set(options, "searchEnabled")))
+    if is_set(worksheet, "filterEnabled") && !filter_field.is_empty() {
+        put(mut out, "filter", object_json([("target_field", text_json(filter_field)), ("value_field", text_json(filter_field))]))
+    }
+    .Some(finish(move out))
+}
+
+priv fn navigators(c: Compiler, mut work: u64) -> std.json.Value fails { Fail } {
+    let out: Vec<std.json.Value> = []
+    let seen = std.BTreeSet.new<(str, str)>()
+    for dashboard in c.pages {
+        let normalized = normalized_layout(dashboard)?
+        for raw in items_at(dashboard.attrs, "hierarchy_navigators") {
+            spend(mut work, 1)?
+            if !is_map(raw) { continue }
+            let instance_id = text_or(raw, "instance_id")?
+            if !is_map(attr_or_map(raw, "config")) || !seen.insert((dashboard.name.clone(), instance_id.clone())) { continue }
+            if read_navigator(c, dashboard, raw, normalized, instance_id)? is .Some(contract) { out.push(contract.clone()) }
+        }
+    }
+    list_json(out)
+}

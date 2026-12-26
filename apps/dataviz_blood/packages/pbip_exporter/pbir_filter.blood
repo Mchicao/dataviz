@@ -1,0 +1,131 @@
+namespace dv.pbip_exporter
+
+pub struct FilterTarget {
+    pub kind: str
+    pub entity: str
+    pub property: str
+}
+
+pub struct FilterRequest {
+    pub stable_key: str
+    pub display_name: str
+    pub operator: str
+    pub values: Vec<std.json.Value>
+}
+
+pub struct FilterOutcome {
+    pub container: Option<std.json.Value> = .None
+    pub reason: str = ""
+}
+
+priv fn literal_token(value: std.json.Value) -> str fails { ExportError } {
+    if nonfinite_marker(value).is_some() { fail value_error("PBIR filter literals must be finite") }
+    match value {
+        .Null => "null",
+        .Bool(content) => if content { "true" } else { "false" },
+        .Number(number) => match parsed_number(number.text)? {
+            .Whole(digits) => "${digits}L",
+            .Decimal(decimal) => "${dv.pycompat.float_repr(decimal)}D",
+        },
+        .Str(content) => quote_table(content),
+        _ => fail value_error("unsupported PBIR filter literal value: ${compact_json(value)}"),
+    }
+}
+
+pub fn filter_literal(value: std.json.Value) -> std.json.Value fails { ExportError } {
+    object_value([("Literal", object_value([("Value", string_value(literal_token(value)?))]))])
+}
+
+priv fn target_field(target: FilterTarget, aliased: bool) -> std.json.Value {
+    let source = if aliased { ("Source", string_value("f")) } else { ("Entity", string_value(target.entity)) }
+    object_value([(if target.kind == "measure" { "Measure" } else { "Column" }, object_value([
+        ("Expression", object_value([("SourceRef", object_value([source]))])),
+        ("Property", string_value(target.property)),
+    ]))])
+}
+
+priv fn operator_name(operator: str) -> str {
+    match operator {
+        "equals" => "eq",
+        "not_equals" => "ne",
+        "greater_than" => "gt",
+        "less_than" => "lt",
+        "greater_than_or_equals" => "gte",
+        "less_than_or_equals" => "lte",
+        _ => operator.clone(),
+    }
+}
+
+priv fn negated(expression: std.json.Value, when: bool) -> std.json.Value {
+    if when { object_value([("Not", object_value([("Expression", expression.clone())]))]) } else { expression.clone() }
+}
+
+priv fn comparison(kind: i64, left: std.json.Value, right: std.json.Value) -> std.json.Value {
+    object_value([("Comparison", object_value([
+        ("ComparisonKind", int_value(kind)), ("Left", left.clone()), ("Right", right.clone()),
+    ]))])
+}
+
+priv fn membership(left: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
+    let encoded: Vec<std.json.Value> = []
+    for value in values { encoded.push(list_value([filter_literal(value)?])) }
+    object_value([("In", object_value([("Expressions", list_value([left.clone()])), ("Values", list_value(encoded))]))])
+}
+
+priv fn unsupported_reason(op: str, count: u64) -> str {
+    let single = "operator ${dv.pycompat.repr(op)} requires exactly one value"
+    match op {
+        "eq" | "ne" => if count == 0 { "filter has no selected values" } else if count != 1 { single } else { "" },
+        "in" | "not_in" => if count == 0 { "filter has no selected values" } else { "" },
+        "between" => if count != 2 { "operator 'between' requires exactly two values" } else { "" },
+        "gt" | "gte" | "lt" | "lte" | "contains" | "not_contains" | "starts_with" | "not_starts_with" => if count != 1 { single } else { "" },
+        "is_null" | "is_not_null" => "",
+        "ends_with" | "not_ends_with" => "PBIR SemanticQuery 1.3.0 has no EndsWith expression",
+        "top_n" => "TopN requires an order-by expression not present in the neutral FilterCondition",
+        _ => "operator ${dv.pycompat.repr(op)} has no verified PBIR mapping",
+    }
+}
+
+priv fn condition(op: str, left: std.json.Value, values: Vec<std.json.Value>) -> std.json.Value fails { ExportError } {
+    match op {
+        "eq" | "in" => membership(left, values)?,
+        "ne" | "not_in" => negated(membership(left, values)?, true),
+        "between" => object_value([("Between", object_value([
+            ("Expression", left.clone()),
+            ("LowerBound", filter_literal(values[0])?),
+            ("UpperBound", filter_literal(values[1])?),
+        ]))]),
+        "gt" => comparison(1, left, filter_literal(values[0])?),
+        "gte" => comparison(2, left, filter_literal(values[0])?),
+        "lt" => comparison(3, left, filter_literal(values[0])?),
+        "lte" => comparison(4, left, filter_literal(values[0])?),
+        "is_null" | "is_not_null" => negated(comparison(0, left, filter_literal(.Null)?), op == "is_not_null"),
+        _ => {
+            let key = if op.contains("starts_with") { "StartsWith" } else { "Contains" }
+            let predicate = object_value([(key, object_value([("Left", left.clone()), ("Right", filter_literal(values[0])?)]))])
+            negated(predicate, op.starts_with("not_"))
+        }
+    }
+}
+
+pub fn filter_container(request: FilterRequest, target: FilterTarget) -> FilterOutcome fails { ExportError } {
+    let op = operator_name(request.operator)
+    let reason = unsupported_reason(op, request.values.len())
+    if !reason.is_empty() { return FilterOutcome { reason } }
+    let categorical = op == "eq" || op == "in" || op == "ne" || op == "not_in"
+    let where_clause = object_value([("Condition", condition(op, target_field(target, true), request.values)?)])
+    let source = object_value([("Name", string_value("f")), ("Entity", string_value(target.entity)), ("Type", int_value(0))])
+    let digest = joined_digest([request.stable_key.clone(), target.entity.clone(), target.property.clone(), op])
+    FilterOutcome {
+        container: .Some(object_value([
+            ("name", string_value("Filter${digest[0..24]}")),
+            ("displayName", string_value(if request.display_name.is_empty() { target.property } else { request.display_name })),
+            ("field", target_field(target, false)),
+            ("type", string_value(if categorical { "Categorical" } else { "Advanced" })),
+            ("filter", object_value([
+                ("Version", int_value(2)), ("From", list_value([source])), ("Where", list_value([where_clause])),
+            ])),
+            ("howCreated", string_value("User")),
+        ])),
+    }
+}

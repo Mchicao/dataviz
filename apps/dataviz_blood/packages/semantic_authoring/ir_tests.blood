@@ -1,0 +1,189 @@
+namespace dv.semantic_authoring
+
+priv const BLOCKED: str = "report filter has no exact query translation"
+
+priv fn ir_visual(id: str, properties: str) -> str {
+    let binding = quoted("$id-b")
+    "{\"visual_id\":${quoted(id)},\"intent\":\"bar\",\"geometry\":{\"x\":1,\"y\":2.5,\"width\":400.0,\"z_index\":3},\"bindings\":[{\"binding_id\":$binding,\"field_name\":\"Sales\",\"role\":\"y_axis\",\"aggregation\":7,\"format_string\":null}],\"properties\":$properties}"
+}
+
+priv fn ir_page(id: str, visuals: str) -> str {
+    "{\"page_id\":${quoted(id)},\"name\":${quoted(id)},\"visuals\":[$visuals]}"
+}
+
+priv fn ir_presentation(pages: str) -> str { "{\"schema_version\":\"1.0.0\",\"doc_id\":\"doc\",\"pages\":[$pages]}" }
+
+priv fn base_presentation() -> str {
+    let guarded = ir_visual("v1", "{\"query_unavailable_reason\":${quoted(BLOCKED)}}")
+    ir_presentation("${ir_page("p1", "$guarded,${ir_visual("v2", "{}")}")},${ir_page("p2", "")}")
+}
+
+priv fn presented(document: str, ops: str) -> std.json.Value fails { std.json.Bad } {
+    answer_with(request_text("materialize_presentation", ",\"presentation\":$document,\"ops\":[$ops]"), DEFAULT_BUDGET)?
+}
+
+priv fn page_payload_op(kind: str, id: str, payload: str) -> str {
+    "{\"kind\":${quoted(kind)},\"target\":\"page\",\"name\":${quoted(id)},\"page_id\":null,\"payload\":$payload}"
+}
+
+test "presentation operations preserve order, numbers and blocked queries" {
+    let ops: Vec<str> = [
+        cost_visual_op("p1", "remove", "v2", "null"),
+        cost_visual_op("p1", "add", "v2", ir_visual("v2", r#"{"note":"kept"}"#)),
+        cost_visual_op("p2", "add", "v3", ir_visual("v3", "{}")),
+        page_payload_op("add", "p3", ir_page("p3", "")),
+    ]
+    let response = presented(base_presentation(), std.text.join(ops, ","))?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["presentation", "pages", "0", "visuals", "0", "visual_id"]) == "\"v1\""
+    assert shown(response, ["presentation", "pages", "0", "visuals", "1", "visual_id"]) == "\"v2\""
+    assert shown(response, ["presentation", "pages", "1", "visuals", "0", "visual_id"]) == "\"v3\""
+    let first = ["presentation", "pages", "0", "visuals", "0"]
+    let visual = std.json.Value.parse(shown(response, first))?
+    assert shown(visual, ["properties", "query_unavailable_reason"]) == quoted(BLOCKED)
+    assert shown(visual, ["geometry"]).contains(r#""x":1,"y":2.5,"width":400.0"#)
+    assert shown(visual, ["geometry", "z_index"]) == "3"
+    assert shown(visual, ["bindings", "0", "aggregation"]) == "7"
+    assert shown(response, ["presentation", "pages", "2", "page_id"]) == "\"p3\""
+}
+
+test "presentation identity failures reject before any change" {
+    let twice = ir_page("p2", "${ir_visual("d", "{}")},${ir_visual("d", "{}")}")
+    let cases = [
+        (cost_visual_op("p1", "add", "v1", ir_visual("v1", "{}")), "duplicate_identity/cannot add visual 'v1' on page 'p1': already exists"),
+        (cost_visual_op("p1", "update", "zz", ir_visual("zz", "{}")), "missing_identity/cannot update visual 'zz' on page 'p1': not found"),
+        (cost_visual_op("nope", "remove", "v1", "null"), "missing_identity/cannot remove visual: page 'nope' not found"),
+        (page_payload_op("remove", "p9", "null"), "missing_identity/cannot remove page 'p9': not found"),
+        (page_payload_op("update", "p2", twice), "presentation_invariant/Duplicate visual_id 'd' in page 'p2'"),
+    ]
+    for (op, expected) in cases {
+        assert verdict_text(presented(base_presentation(), op)?) == "rejected/$expected"
+    }
+}
+
+test "replacing a visual or page cannot omit an existing query guard" {
+    let replacement = ir_visual("v1", r#"{"note":"edited"}"#)
+    let operations = [
+        cost_visual_op("p1", "update", "v1", replacement),
+        page_payload_op("update", "p1", ir_page("p1", replacement)),
+    ]
+    for operation in operations {
+        let response = presented(base_presentation(), operation)?
+        assert verdict(response) == "ok/"
+        assert shown(response, ["presentation", "pages", "0", "visuals", "0", "properties", "note"]) == "\"edited\""
+        assert shown(response, ["presentation", "pages", "0", "visuals", "0", "properties", "query_unavailable_reason"]) == quoted(BLOCKED)
+    }
+}
+
+priv fn filter_text(id: str) -> str {
+    "{\"filter_id\":${quoted(id)},\"name\":${quoted(id)},\"target_field\":\"Region\",\"operator\":\"in\",\"values\":[1,1.0,true,\"x\",null]}"
+}
+
+test "interaction operations preserve order and reject missing identities" {
+    let document = "{\"schema_version\":\"1.1.0\",\"doc_id\":\"doc\",\"global_filters\":[${filter_text("a")},${filter_text("b")}],\"pages\":[{\"page_id\":\"p1\"}]}"
+    let ops = "[{\"kind\":\"remove\",\"target\":\"global_filter\",\"name\":\"a\",\"payload\":null},${op_text("add", "global_filter", "a", filter_text("a"))}]"
+    let response = answer_with(request_text("materialize_interactions", ",\"interaction\":$document,\"ops\":$ops"), DEFAULT_BUDGET)?
+    assert shown(response, ["interaction", "global_filters", "0", "filter_id"]) == "\"b\""
+    assert shown(response, ["interaction", "global_filters", "1", "filter_id"]) == "\"a\""
+    assert shown(response, ["interaction", "global_filters", "1", "values"]) == r#"[1,1.0,true,"x",null]"#
+    let update = op_text("update", "page", "p9", r#"{"page_id":"p9"}"#)
+    let missing = answer_with(request_text("materialize_interactions", ",\"interaction\":$document,\"ops\":[$update]"), DEFAULT_BUDGET)?
+    assert verdict_text(missing) == "rejected/missing_identity/cannot update interaction page 'p9': not found"
+}
+
+priv fn orders_model(expression: str) -> str {
+    model_text(
+        r#"[{"name":"orders","fields":[{"name":"Region"},{"name":"Sales"}]},{"name":"returns","fields":[{"name":"Region"}]}]"#,
+        "[${metric_text("Total", expression)}]",
+    )
+}
+
+priv fn coherent(presentation: str, interaction: str) -> std.json.Value fails { std.json.Bad } {
+    let semantic = orders_model("{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[${ref_text("orders", "Sales")}]}")
+    answer_with(request_text("coherence", ",\"semantic\":$semantic,\"presentation\":$presentation,\"interaction\":$interaction"), DEFAULT_BUDGET)?
+}
+
+priv fn interaction_text(page: str) -> str { "{\"schema_version\":\"1.1.0\",\"doc_id\":\"doc\",\"pages\":[$page]}" }
+
+test "coherence reports dangling references with the oracle messages" {
+    let cases = [
+        (r#"{"page_id":"p1","drills":[{"drill_id":"d","target_visual_id":"v1","drill_through_page_id":"gone"}]}"#,
+            "coherence/Drill 'd' references nonexistent drill_through_page_id 'gone'"),
+        (r#"{"page_id":"p1","drills":[{"drill_id":"d","target_visual_id":"v1","drill_through_page_id":5}]}"#,
+            "coherence/Drill 'd' references nonexistent drill_through_page_id 5"),
+        (r#"{"page_id":"p1","tooltips":[{"tooltip_id":"t","source_visual_id":"v1","target_page_id":[1]}]}"#,
+            "coherence_type/cannot use 'list' as a dict key (unhashable type: 'list')"),
+        (r#"{"page_id":"p1","cross_filters":[{"rule_id":"c","source_visual_id":"v1","target_visual_ids":["z","v2","a"]}]}"#,
+            "coherence/Cross filter 'c' references nonexistent target visual(s): ['a', 'z'] on page 'p1'"),
+        (r#"{"page_id":"p1","selections":[{"selection_id":"s","source_visual_id":"v1","target_field":"Nope"}]}"#,
+            "coherence/Selection 's' references nonexistent semantic field 'Nope'"),
+    ]
+    for (page, expected) in cases {
+        assert verdict_text(coherent(base_presentation(), interaction_text(page))?) == "rejected/$expected"
+    }
+}
+
+test "coherence accepts falsy links and ambiguous unqualified fields" {
+    let page = r#"{"page_id":"p1",
+        "drills":[{"drill_id":"d","target_visual_id":"v1","drill_through_page_id":0}],
+        "tooltips":[{"tooltip_id":"t","source_visual_id":"v2","target_page_id":""}],
+        "navigations":[{"action_id":"n","trigger_source_id":"v1","kind":"back","target_page_id":false}],
+        "filters":[{"filter_id":"f","target_field":"Region","operator":"equals"}],
+        "selections":[{"selection_id":"s","source_visual_id":"v1","target_field":"returns.Region"}]}"#
+    let response = coherent(base_presentation(), interaction_text(page))?
+    assert verdict(response) == "ok/"
+    assert shown(response, ["checked"]) == r#"{"pages":2,"visuals":2,"bindings":2,"interaction_pages":1,"global_filters":0}"#
+}
+
+priv fn custom_document(spec: str, roles: [str]) -> str {
+    let bindings: Vec<str> = []
+    for role in roles { bindings.push("{\"binding_id\":${quoted(role)},\"field_name\":\"Total\",\"role\":${quoted(role)}}") }
+    let visual = "{\"visual_id\":\"cv\",\"intent\":\"custom_visual\",\"bindings\":[${std.text.join(bindings, ",")}],\"properties\":{\"custom_visual_spec\":$spec}}"
+    ir_presentation(ir_page("p1", visual))
+}
+
+test "custom visual specs keep their validation and error kinds" {
+    let layer = r#"{"mark":"line","x_role":"x_axis","y_role":"y_axis","color":"\u002300AAFF","show_points":true}"#
+    let ok = coherent(custom_document(cost_spec_text("500", layer), ["x_axis", "y_axis"]), "null")?
+    assert verdict(ok) == "ok/"
+    let partial = coherent(custom_document(cost_spec_text("500", layer), ["x_axis"]), "null")?
+    assert verdict_text(partial) == "rejected/coherence/Custom visual 'cv' on page 'p1' references binding role(s) ['y_axis'] not present in its bindings"
+    let cases = [
+        (cost_spec_text("5.0", layer), "coherence_type/custom_visual_spec.max_data_points must be an int"),
+        (cost_spec_text("true", layer), "coherence_type/custom_visual_spec.max_data_points must be an int"),
+        (cost_spec_text("50001", layer), "coherence/custom_visual_spec.max_data_points must be in [1, 50000], got 50001"),
+        (cost_spec_text("9", r#"{"mark":"svg","x_role":"x_axis","y_role":"y_axis"}"#),
+            "coherence/custom visual layer mark must be one of ['area', 'bar', 'line', 'point'], got 'svg'"),
+        (cost_spec_text("9", r#"{"mark":"bar","x_role":"x_axis","y_role":"y_axis","html":"<b>"}"#),
+            "coherence/custom visual layer contains unknown field(s): ['html']"),
+        (cost_spec_text("9", r#"{"mark":"bar","x_role":"x_axis","y_role":"y_axis","color":"red"}"#),
+            "coherence/custom visual layer color must be '#RRGGBB', got 'red'"),
+        ("\"<script>\"", "coherence_type/custom_visual_spec must be an object"),
+    ]
+    for (spec, expected) in cases {
+        assert verdict_text(coherent(custom_document(spec, []), "null")?) == "rejected/$expected"
+    }
+}
+
+test "unsafe carriers are invalid presentations" {
+    let document = ir_presentation(ir_page("p1", ir_visual("v1", r#"{"note":"https://user:pw@example.invalid"}"#)))
+    assert verdict_text(presented(document, "")?) == "invalid/invalid_presentation/visual property value embeds userinfo credentials"
+}
+
+priv fn nested_properties(depth: u64) -> str {
+    "${std.text.repeat("{\"k\":[", depth)}\"leaf\"${std.text.repeat("]}", depth)}"
+}
+
+test "requests at the maximum depth succeed and deeper ones are refused" {
+    let deep = presented(ir_presentation(ir_page("p1", ir_visual("v1", nested_properties(120)))), "")?
+    assert verdict(deep) == "ok/"
+    let model = orders_model(nested_negations(120, ref_text("orders", "Sales")))
+    assert verdict(materialized(model, "[]")?) == "ok/"
+    let refused = presented(ir_presentation(ir_page("p1", ir_visual("v1", nested_properties(200)))), "")?
+    assert verdict(refused) == "bounds/depth"
+}
+
+test "the operation budget applies to presentation requests" {
+    let ops: Vec<str> = [cost_visual_op("p1", "remove", "v$i", "null") for i in 0..4097]
+    assert verdict(presented(base_presentation(), std.text.join(ops, ","))?) == "bounds/operations"
+}

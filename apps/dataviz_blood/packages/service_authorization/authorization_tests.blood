@@ -1,0 +1,179 @@
+namespace dv.service_authorization
+
+priv const HEAD: str = "{\"protocol\":\"dataviz.service_authorization.v1\",\"op\":"
+
+priv fn summary(raw: std.bytes.Bytes) -> str {
+    let response = std.json.Value.parse(raw.to_str() ?? "") catch { std.json.Bad { .. } => return "bad response" }
+    if response.get_view("result") is .Some(result) { return result.encode() }
+    if response.get_view("reason") is .Some(value) && value.as_str() is .Some(reason) {
+        if response.get_view("status_code").is_some() { return "denied $reason" }
+        return reason
+    }
+    if response.get_view("message") is .Some(value) && value.as_str() is .Some(message) { return "value error $message" }
+    "no answer"
+}
+
+priv fn answer(request: str) -> str { summary(run(request)) }
+
+priv struct Access {
+    op: str = "authorize"
+    principal: str = "\"u1\""
+    tenant: str = "\"t1\""
+    resource_tenant: str = "\"t1\""
+    organization: str = "\"o1\""
+    project: str = "null"
+    version: str = "null"
+    tail: str
+}
+
+priv fn access(a: Access) -> str {
+    let out = "$HEAD\"${a.op}\",\"principal_id\":${a.principal},\"principal_tenant_id\":${a.tenant}"
+    out.push(",\"resource_tenant_id\":${a.resource_tenant},\"organization_id\":${a.organization}")
+    out.push(",\"project_id\":${a.project},\"version_id\":${a.version},${a.tail}}")
+    answer(out)
+}
+
+priv fn permission_tail(permission: str, roles: str, permissions: str) -> str {
+    "\"permission\":\"$permission\",\"role_values\":[$roles],\"permission_values\":[$permissions]"
+}
+
+priv const ALLOWED: str = "{\"authorized\":true}"
+
+test "effective permissions merge roles and known direct permissions in order" {
+    let tail = "\"role_values\":[\"editor\"],\"permission_values\":[\"publish\",\"apply_authoring\",\"unknown_perm\"]"
+    assert access(Access { op: "effective_permissions", project: "\"p1\"", tail }) == "{\"permissions\":[\"read\",\"write\",\"consume\",\"author\",\"request_publish\",\"publish\"],\"scope\":\"project\"}"
+    let owner = "\"role_values\":[\"owner\"],\"permission_values\":[]"
+    assert access(Access { op: "effective_permissions", version: "\"v1\"", tail: owner.clone() }) == "{\"permissions\":[\"read\",\"write\",\"delete\",\"manage\",\"consume\",\"author\",\"request_publish\",\"publish\",\"revert\",\"manage_connections\",\"manage_security\",\"manage_rls\"],\"scope\":\"version\"}"
+    assert access(Access { op: "effective_permissions", tenant: "\"t2\"", tail: owner.clone() }) == "{\"permissions\":[],\"scope\":\"organization\"}"
+    let bad = "\"role_values\":[\"superadmin\"],\"permission_values\":[]"
+    assert access(Access { op: "effective_permissions", tail: bad.clone() }) == "value error 'superadmin' is not a valid Role"
+    assert access(Access { op: "effective_permissions", tenant: "\"t2\"", tail: bad.clone() }) == "{\"permissions\":[],\"scope\":\"organization\"}"
+}
+
+test "another tenant is denied before roles are read" {
+    assert access(Access { resource_tenant: "\"t2\"", tail: permission_tail("read", "\"owner\"", "\"read\"") }) == "denied cross_tenant_denied"
+    assert access(Access { resource_tenant: "\"t2\"", tail: permission_tail("read", "\"nobody\"", "") }) == "denied cross_tenant_denied"
+    assert access(Access { resource_tenant: "\"T1\"", tail: permission_tail("read", "\"owner\"", "") }) == "denied cross_tenant_denied"
+    assert access(Access { tenant: "\" t1 \"", tail: permission_tail("read", "\"viewer\"", "") }) == ALLOWED
+}
+
+test "each role grants only its own permissions" {
+    for permission in all_permissions() {
+        let name = permission_name(permission)
+        let viewer = access(Access { tail: permission_tail(name, "\"viewer\"", "") })
+        let editor = access(Access { tail: permission_tail(name, "\"editor\"", "") })
+        let is_viewer = name == "read" || name == "consume"
+        let is_editor = is_viewer || name == "write" || name == "author" || name == "request_publish"
+        assert viewer == (if is_viewer { ALLOWED } else { "denied insufficient_role" })
+        assert editor == (if is_editor { ALLOWED } else { "denied insufficient_role" })
+        assert access(Access { tail: permission_tail(name, "\"owner\"", "") }) == ALLOWED
+        assert access(Access { tail: permission_tail(name, "", "\"$name\"") }) == ALLOWED
+        assert access(Access { tail: permission_tail(name, "", "") }) == "denied insufficient_role"
+    }
+    assert access(Access { tail: permission_tail("read", "\"Owner\"", "\"read\"") }) == "value error 'Owner' is not a valid Role"
+    assert access(Access { tail: permission_tail("apply_authoring", "\"owner\"", "") }) == "unknown_permission"
+}
+
+test "actions exclude the plain resource permissions" {
+    for name in ["read", "write", "delete", "manage", "apply_authoring", ""] {
+        let tail = "\"action\":\"$name\",\"role_values\":[\"owner\"],\"permission_values\":[]"
+        assert access(Access { op: "authorize_action", tail: tail.clone() }) == "unknown_action"
+    }
+    let tail = "\"action\":\"manage_rls\",\"role_values\":[\"owner\"],\"permission_values\":[]"
+    assert access(Access { op: "authorize_action", tail: tail.clone() }) == ALLOWED
+    assert access(Access { op: "authorize_action", resource_tenant: "\"t2\"", tail: tail.clone() }) == "denied cross_tenant_denied"
+    let editor = "\"action\":\"publish\",\"role_values\":[\"editor\"],\"permission_values\":[]"
+    assert access(Access { op: "authorize_action", tail: editor }) == "denied insufficient_role"
+}
+
+test "direct application needs its explicit permission" {
+    let op = "authorize_apply_authoring"
+    let granted = "\"permission_values\":[\"apply_authoring\"]"
+    assert access(Access { op: op.clone(), tail: granted.clone() }) == ALLOWED
+    assert access(Access { op: op.clone(), resource_tenant: "\"t2\"", tail: granted.clone() }) == "denied cross_tenant_denied"
+    assert access(Access { op: op.clone(), tail: "\"permission_values\":[\"author\",\"publish\"]" }) == "denied missing_apply_authoring"
+    assert access(Access { op: op.clone(), tail: "\"permission_values\":[\" apply_authoring\"]" }) == "denied missing_apply_authoring"
+}
+
+test "blank identifiers and malformed fields are rejected" {
+    let tail = permission_tail("read", "\"owner\"", "")
+    assert access(Access { principal: "\"  \"", tail: tail.clone() }) == "empty_identifier"
+    assert access(Access { tenant: "\"\"", tail: tail.clone() }) == "empty_identifier"
+    assert access(Access { resource_tenant: "\" \"", tail: tail.clone() }) == "empty_identifier"
+    assert access(Access { organization: "\"\\u001f\"", tail: tail.clone() }) == "empty_identifier"
+    assert access(Access { tail: "$tail,\"principal_issuer\":\" \"" }) == "empty_identifier"
+    assert access(Access { tail: "$tail,\"principal_issuer\":null" }) == ALLOWED
+    assert access(Access { tail: "$tail,\"principal_issuer\":1" }) == "bad_string_field"
+    assert access(Access { tail: "$tail,\"other\":1" }) == "bad_request_keys"
+    assert access(Access { principal: "1", tail: tail.clone() }) == "bad_string_field"
+    assert access(Access { project: "1", tail: tail.clone() }) == "bad_string_field"
+    assert access(Access { tail: permission_tail("read", "1", "") }) == "bad_array_item"
+    assert access(Access { tail: "\"permission\":\"read\",\"role_values\":null,\"permission_values\":[]" }) == "bad_array_field"
+    assert access(Access { tail: "\"permission\":\"read\",\"role_values\":[]" }) == "bad_request_keys"
+}
+
+priv fn grant(tenant: str, principal: str, scope: str, resource: str, tail: str) -> str {
+    "{\"tenant_id\":\"$tenant\",\"principal_id\":\"$principal\",\"scope\":\"$scope\",\"resource_id\":\"$resource\",$tail}"
+}
+
+priv fn evaluate(principal: str, project: str, version: str, roles: Vec<str>, permissions: Vec<str>) -> str {
+    let out = "$HEAD\"evaluate_grants\",\"tenant_id\":\"t1\",\"principal_id\":$principal,\"organization_id\":\"org-1\""
+    out.push(",\"project_id\":$project,\"version_id\":$version,\"role_assignments\":[${std.text.join(roles, ",")}]")
+    out.push(",\"permission_assignments\":[${std.text.join(permissions, ",")}]}")
+    answer(out)
+}
+
+test "grants cover only their own tenant, scope and resource" {
+    let roles: Vec<str> = [
+        grant("t1", "u1", "organization", "org-1", "\"role\":\"viewer\""),
+        grant("t1", "u1", "project", "proj-2", "\"role\":\"owner\""),
+        grant("t1", "u1", "version", "ver-1", "\"role\":\"editor\""),
+        grant("t2", "u1", "organization", "org-1", "\"role\":\"owner\""),
+        grant("t1", "u2", "organization", "org-1", "\"role\":\"owner\""),
+        grant("t1", "u1", "workspace", "org-1", "\"role\":\"owner\""),
+    ]
+    let permissions: Vec<str> = [
+        grant("t1", "u1", "project", "proj-1", "\"permission\":\"apply_authoring\""),
+        grant("t1", "u1", "version", "ver-2", "\"permission\":\"publish\""),
+    ]
+    assert evaluate("\"u1\"", "\"proj-1\"", "\"ver-1\"", roles, permissions) == "{\"roles\":[\"editor\",\"viewer\"],\"permissions\":[\"apply_authoring\"],\"scope\":\"version\"}"
+    assert evaluate("\"u1\"", "null", "null", roles, permissions) == "{\"roles\":[\"viewer\"],\"permissions\":[],\"scope\":\"organization\"}"
+    assert evaluate("\"u1\"", "null", "\" \"", [grant("t1", "u1", "version", " ", "\"role\":\"owner\"")], []) == "{\"roles\":[],\"permissions\":[],\"scope\":\"organization\"}"
+}
+
+test "the same subject from another issuer gets nothing" {
+    let owner = "\"issuer\":\"https://idp-a.example\",\"role\":\"owner\""
+    let roles: Vec<str> = [grant("t1", "alice", "project", "p1", owner)]
+    let granted = "{\"roles\":[\"owner\"],\"permissions\":[],\"scope\":\"project\"}"
+    let nothing = "{\"roles\":[],\"permissions\":[],\"scope\":\"project\"}"
+    assert evaluate("\"alice\",\"issuer\":\"https://idp-a.example\"", "\"p1\"", "null", roles, []) == granted
+    assert evaluate("\"alice\",\"issuer\":\"https://idp-b.example\"", "\"p1\"", "null", roles, []) == nothing
+    assert evaluate("\"alice\"", "\"p1\"", "null", roles, []) == nothing
+    assert evaluate("\"https://idp-a.example#alice\"", "\"p1\"", "null", roles, []) == granted
+    assert effective_principal_id("alice", .Some("a%b#c")) == "a%25b%23c#alice"
+}
+
+test "malformed grants reject the whole request" {
+    assert evaluate("\"u1\"", "null", "null", ["1"], []) == "bad_assignment_item"
+    assert evaluate("\"u1\"", "null", "null", ["{}"], []) == "bad_request_keys"
+    assert evaluate("\"u1\"", "null", "null", [grant("t1", "u1", "organization", "org-1", "\"permission\":\"x\"")], []) == "bad_request_keys"
+    assert evaluate("\"u1\"", "null", "null", [grant("t1", "u1", "organization", "org-1", "\"role\":1")], []) == "bad_string_field"
+    assert evaluate("\" \"", "null", "null", [], []) == "empty_identifier"
+}
+
+test "the parser and byte budgets reject before any decision" {
+    let valid = "$HEAD\"authorize_apply_authoring\",\"principal_id\":\"u1\",\"principal_tenant_id\":\"t1\",\"resource_tenant_id\":\"t1\",\"organization_id\":\"o1\",\"project_id\":null,\"version_id\":null,\"permission_values\":[\"apply_authoring\"]}"
+    assert answer(valid) == ALLOWED
+    assert answer("$valid{}") == "json_trailing_data"
+    assert answer(valid.replace("\"project_id\":null", "\"op\":\"x\"")) == "json_duplicate_key"
+    assert answer(valid.replace("\"project_id\":null", "\"project_id\":NaN")) == "json_unexpected_token"
+    assert answer(valid.replace("\"project_id\":null", "\"project_id\":1e500")) == "json_bad_number"
+    let nested = "${std.text.repeat("[", 70)}1${std.text.repeat("]", 70)}"
+    assert answer(valid.replace("\"project_id\":null", "\"project_id\":$nested")) == "json_depth_budget"
+    assert summary(run_with_budgets(valid, 16, 4096)) == "input_budget"
+    assert summary(run_with_budgets(valid, 4096, 32)) == "output_budget"
+    assert answer("[]") == "bad_request"
+    assert answer("{\"op\":\"authorize\"}") == "protocol_mismatch"
+    assert answer("{\"protocol\":\"dataviz.service_authorization.v1\"}") == "missing_op"
+    assert answer("$HEAD\"grant\"}") == "unsupported_op"
+}

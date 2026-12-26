@@ -1,0 +1,115 @@
+namespace dv.calculation_extractor
+
+priv const TYPE_NAMES: [str; 10] = [
+    "simple", "conditional", "aggregation", "date", "string", "lod", "table_calc", "bin", "parameter", "unknown",
+]
+priv const BASE_SCORES: [i64; 10] = [1, 4, 3, 3, 2, 7, 8, 3, 1, 1]
+priv const TABLE_CALC_KEYWORDS: [str; 6] = ["RUNNING_", "WINDOW_", "INDEX()", "FIRST()", "LAST()", "LOOKUP("]
+priv const CONDITIONAL_KEYWORDS: [str; 6] = ["IF ", "IIF(", "CASE ", "WHEN ", "ELSEIF", "THEN "]
+priv const AGGREGATION_KEYWORDS: [str; 7] = ["SUM(", "AVG(", "COUNT(", "MIN(", "MAX(", "MEDIAN(", "COUNTD("]
+priv const DATE_KEYWORDS: [str; 6] = ["DATEDIFF(", "DATEPART(", "DATEADD(", "DATETRUNC(", "TODAY()", "NOW()"]
+priv const STRING_KEYWORDS: [str; 9] = [
+    "CONTAINS(", "LEFT(", "RIGHT(", "MID(", "LEN(", "UPPER(", "LOWER(", "TRIM(", "SPLIT(",
+]
+priv const LOD_KEYWORDS: [str; 3] = ["FIXED", "INCLUDE", "EXCLUDE"]
+priv const PARAMETER_START: str = "[Parameters].["
+
+priv fn is_known_type(name: str) -> bool { base_score(name).is_some() }
+
+priv fn base_score(calc_type: str) -> Option<i64> {
+    for i in 0..TYPE_NAMES.len() {
+        if TYPE_NAMES[i] == calc_type { return .Some(BASE_SCORES[i]) }
+    }
+    .None
+}
+
+priv fn contains_any(text: str, keywords: [str]) -> bool {
+    for i in 0..keywords.len() {
+        if text.contains(keywords[i]) { return true }
+    }
+    false
+}
+
+priv fn is_word_at(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    text.byte(at) == '_' || dv.pycompat.is_alnum(std.text.decode_char(text, at).c)
+}
+
+priv fn has_level_of_detail(upper: str) -> bool {
+    let from: u64 = 0
+    while (try upper.find_from("{", from)).ok() is .Some(brace) {
+        from = brace + 1
+        let at = from
+        while at < upper.len() && dv.pycompat.is_space(std.text.decode_char(upper, at).c) {
+            at += std.text.decode_char(upper, at).len
+        }
+        for i in 0..LOD_KEYWORDS.len() {
+            let keyword = LOD_KEYWORDS[i].clone()
+            if std.text.matches_at(upper, at, keyword) && !is_word_at(upper, at + keyword.len()) { return true }
+        }
+    }
+    false
+}
+
+pub fn classify_calculation(formula: str) -> str {
+    let upper = dv.pycompat.upper(formula)
+    if has_level_of_detail(upper) { return "lod" }
+    if contains_any(upper, TABLE_CALC_KEYWORDS) { return "table_calc" }
+    if contains_any(upper, CONDITIONAL_KEYWORDS) { return "conditional" }
+    if contains_any(upper, AGGREGATION_KEYWORDS) { return "aggregation" }
+    if contains_any(upper, DATE_KEYWORDS) { return "date" }
+    if contains_any(upper, STRING_KEYWORDS) { return "string" }
+    "simple"
+}
+
+priv fn bracketed(text: str, start: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while (try text.find_from(start, from)).ok() is .Some(at) {
+        let content = at + start.len()
+        let .Some(end) = (try text.find_from("]", content)).ok() else { break }
+        if end == content {
+            from = at + 1
+        } else {
+            out.push(text[content..end].clone())
+            from = end + 1
+        }
+    }
+    out
+}
+
+priv fn sorted_unique(values: Vec<str>) -> Vec<str> {
+    let found = std.BTreeSet.new<str>()
+    for value in values { let _ = found.insert(value.clone()) }
+    found.to_vec_cloned()
+}
+
+pub fn extract_referenced_columns(formula: str) -> Vec<str> { sorted_unique(bracketed(formula, "[")) }
+
+pub fn extract_referenced_parameters(text: str) -> Vec<str> { sorted_unique(bracketed(text, PARAMETER_START)) }
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) < 128 || text.byte(i) >= 192 { count += 1 }
+    }
+    count
+}
+
+pub fn calculate_complexity(formula: str, calc_type: str) -> i64 {
+    let score = base_score(calc_type) ?? 1
+    let length = char_count(formula)
+    if length > 500 {
+        score += 2
+    } else if length > 200 {
+        score += 1
+    }
+    let nested = std.text.count(formula, "(")
+    if nested > 10 {
+        score += 2
+    } else if nested > 5 {
+        score += 1
+    }
+    if std.text.count(dv.pycompat.upper(formula), "ELSEIF") > 5 { score += 1 }
+    if score > 10 { 10 } else { score }
+}

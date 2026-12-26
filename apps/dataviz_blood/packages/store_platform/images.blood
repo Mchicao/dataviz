@@ -1,0 +1,62 @@
+namespace dv.store_platform
+
+pub struct ImageFile {
+    pub digest: str
+    pub bytes: Vec<u8>
+}
+
+pub fn safe_segment(value: str, field: str) -> str fails { dv.service_core.ServiceError } {
+    let segment = dv.pycompat.strip(value)
+    let valid = segment.len() >= 1 && segment.len() <= 255 && segment != "." && segment != ".."
+    for i in 0..segment.len() {
+        let c = segment.byte(i)
+        if !(is_ascii_alphanumeric(c) || c == '.' || c == '_' || c == '-') { valid = false }
+    }
+    if !valid {
+        fail dv.service_core.ServiceError.bad_request("Invalid artifact key segment '$field': must be 1-255 characters of [A-Za-z0-9._-].")
+    }
+    segment
+}
+
+pub fn image_prefix(tenant_id: str) -> str fails { dv.service_core.ServiceError } {
+    "${safe_segment(tenant_id, "tenant_id")?}/images/"
+}
+
+pub fn image_key(tenant_id: str, project_id: str, digest: str) -> str fails { dv.service_core.ServiceError } {
+    if !is_sha256(digest) { fail dv.service_core.ServiceError.bad_request("Invalid image digest") }
+    let project = safe_segment(project_id, "project_id")?
+    "${image_prefix(tenant_id)?}$project/$digest"
+}
+
+priv fn integrity_failure() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.internal("Dashboard image integrity failure")
+}
+
+pub fn persist_image(tenant_id: str, project_id: str, digest: str, bytes: [u8]) needs { ImageObjects } fails { dv.service_core.ServiceError } {
+    let key = image_key(tenant_id, project_id, digest)?
+    if dv.store.sha256_hex(bytes) != digest { fail integrity_failure() }
+    if ImageObjects.put_if_absent(key, bytes)? { return }
+    let stored = ImageObjects.get(key)?
+    if !std.slice.eq(stored.view_of(), bytes) { fail integrity_failure() }
+}
+
+pub fn persist_images(tenant_id: str, project_id: str, images: [ImageFile]) needs { ImageObjects } fails { dv.service_core.ServiceError } {
+    for image in images {
+        if !ImageObjects.available() { fail no_images() }
+        persist_image(tenant_id, project_id, image.digest, image.bytes)?
+    }
+}
+
+pub fn version_image(tenant_id: str, version_id: str, digest: str) -> Vec<u8> needs { sql.Db, ImageObjects } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> {
+        tx.scalar<str>(
+            "SELECT project_id FROM versions WHERE tenant_id=$$1 AND id=$$2 AND EXISTS (SELECT 1 FROM jsonb_array_elements(render_plan->'visuals') AS visual WHERE visual->>'kind'='image' AND visual#>>'{image,sha256}'=$$3)",
+            [sql.text(tenant_id), sql.text(version_id), sql.text(digest)],
+        )?
+    })?
+    let .Some(project_id) = found else { fail dv.service_core.ServiceError.not_found("Image", digest) }
+    if !ImageObjects.available() { fail no_images() }
+    let bytes = ImageObjects.get(image_key(tenant_id, project_id, digest)?)?
+    if dv.store.sha256_hex(bytes) != digest { fail integrity_failure() }
+    bytes
+}

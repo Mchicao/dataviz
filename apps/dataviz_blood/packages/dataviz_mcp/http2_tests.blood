@@ -1,0 +1,190 @@
+namespace dv.dataviz_mcp
+
+priv struct Pair {
+    client: http.H2Conn
+    talk: Talk
+    config: HttpServerConfig
+    load: Load
+    room: Room
+    seen: Vec<str>
+}
+
+priv fn pair(requests: u64) -> Pair needs { std.sys.Clock } fails { ConfigError } {
+    let outgoing = std.bytes.Bytes.new()
+    let settings = http2_config()
+    settings.max_header_list = 1048576
+    settings.max_header_fields = 4096
+    let client = http.H2Conn.open(.Client, settings, mut outgoing)
+    let one = Pair {
+        client,
+        talk: Talk.open(std.crypto.SipKey.from_bytes([7u8; 16])),
+        config: http_server_config(values_for("127.0.0.1:0", ["127.0.0.1"], []))?,
+        load: Load.new(),
+        room: Room { connections: 2, requests },
+        seen: [],
+    }
+    one.exchange(outgoing)
+    one
+}
+
+priv fn Pair.exchange(mut one: Pair, first: std.bytes.Bytes) needs { std.sys.Clock } {
+    let outgoing = first.clone()
+    loop {
+        one.talk.feed(outgoing.view_of(), one.config, one.load, one.room)
+        one.talk.settle_closed()
+        if one.talk.out.is_empty() { return () }
+        let incoming = one.talk.out.clone()
+        one.talk.out.clear()
+        outgoing = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < incoming.len() {
+            match (try one.client.receive_stream(incoming.view_of(), mut at, mut outgoing)) {
+                .Ok(.Some(.Headers { stream, headers, .. })) => one.seen.push("$stream:${std.text.from_utf8_lossy(headers[0].value.view_of())}"),
+                .Ok(.Some(.Data { stream, bytes, .. })) => one.seen.push("$stream=${std.text.from_utf8_lossy(bytes.view_of())}"),
+                .Ok(.Some(.Reset { stream, code })) => one.seen.push("$stream!$code"),
+                .Ok(.Some(.GoAway { code, .. })) => one.seen.push("away $code"),
+                .Ok(_) => {}
+                .Err(_) => return (),
+            }
+        }
+        if outgoing.is_empty() { return () }
+    }
+}
+
+priv fn fields(extra: Vec<(str, str)>) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = [http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "http"), http.H2Field.new(":authority", "127.0.0.1"), http.H2Field.new(":path", "/mcp")]
+    for (name, value) in extra { out.push(http.H2Field.new(name, value)) }
+    out
+}
+
+priv fn Pair.open(mut one: Pair, move headers: Vec<http.H2Field>, body: str, ends: bool) -> u32 needs { std.sys.Clock } fails { http.H2Error } {
+    let outgoing = std.bytes.Bytes.new()
+    let id = one.client.open_stream(move headers, ends && body.is_empty(), mut outgoing)?
+    if !body.is_empty() { one.client.send_data(id, std.bytes.of_str(body).view_of(), ends, mut outgoing)? }
+    one.exchange(outgoing)
+    id
+}
+
+priv fn Pair.verdict(mut one: Pair, id: u32, verdict: Verdict) needs { std.sys.Clock } {
+    one.talk.on_verdict(id, verdict, one.config, one.load)
+    one.exchange(std.bytes.Bytes.new())
+}
+
+priv fn Pair.running(one: Pair) -> u64 { one.load.running.load(.SeqCst) }
+
+priv fn token() -> (str, str) { ("authorization", "Bearer tok-a") }
+
+test "an HTTP/2 request is checked before its body and answered once" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(4)?
+        let id = one.open(fields([token()]), "{\"a\":", false)?
+        assert one.talk.jobs.len() == 1 && one.talk.jobs[0].errand is .Verify { .. } && one.running() == 1
+        one.talk.jobs.clear()
+        one.verdict(id, .Admitted)
+        assert one.talk.jobs.is_empty() && one.seen.is_empty()
+        let rest = std.bytes.Bytes.new()
+        one.client.send_data(id, b"1}", true, mut rest)?
+        one.exchange(rest)
+        let held = if one.talk.jobs.len() == 1 && one.talk.jobs[0].errand is .Answer { body, .. } { std.text.from_utf8_lossy(body.view_of()) } else { "" }
+        assert held == "{\"a\":1}"
+        one.verdict(id, .Replied { reply: json_reply(200, "{}") })
+        assert one.seen == ["1:200", "1={}"] && one.running() == 0
+        one.verdict(id, .Replied { reply: json_reply(200, "{}") })
+        assert one.seen.len() == 2 && !one.talk.is_over()
+    }
+}
+
+test "HTTP/2 requests meet the same guards as HTTP/1" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(1)?
+        let _ = one.open(fields([]), "", true)?
+        assert one.seen == ["1:401", "1={\"error\":\"OIDC_TOKEN_INVALID\"}"]
+        let foreign = fields([token()])
+        foreign[2] = http.H2Field.new(":authority", "evil.example")
+        let _ = one.open(move foreign, "", true)?
+        assert one.seen[2] == "3:403" && one.seen[3] == "3={\"error\":\"HOST_NOT_ALLOWED\"}"
+        let wrong = fields([token()])
+        wrong[3] = http.H2Field.new(":path", "/other")
+        let _ = one.open(move wrong, "", true)?
+        assert one.seen[4] == "5:404"
+        let _ = one.open(fields([token(), ("content-length", "4096")]), "", false)?
+        assert one.seen[6] == "7:413" && one.seen[8] == "7!0"
+        assert one.running() == 0 && one.talk.jobs.is_empty()
+        let _ = one.open(fields([token()]), "", true)?
+        let _ = one.open(fields([token()]), "", true)?
+        assert one.seen[9] == "11:429" && one.running() == 1
+    }
+}
+
+test "HTTP/2 header limits follow the Rust server" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(4)?
+        let many = fields([token()])
+        for _ in 0..128 { many.push(http.H2Field.new("a", "b")) }
+        let _ = one.open(move many, "", true)?
+        assert one.seen == ["1:400", "1={\"error\":\"INVALID_REQUEST\"}"]
+        let _ = one.open(fields([token(), ("pad", "x".repeat(17000))]), "", true)?
+        assert one.seen[2] == "3:431" && one.seen.len() == 3 && !one.talk.dead
+    }
+}
+
+test "an oversized HTTP/2 body is refused while it arrives" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(4)?
+        let id = one.open(fields([token()]), "x".repeat(3000), false)?
+        one.verdict(id, .Admitted)
+        assert one.seen == ["1:413", "1={\"error\":\"PAYLOAD_TOO_LARGE\"}", "1!0"] && one.running() == 0
+    }
+}
+
+test "a reset cancels the running HTTP/2 request" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(4)?
+        let id = one.open(fields([token()]), "", true)?
+        let outgoing = std.bytes.Bytes.new()
+        one.client.cancel(id, mut outgoing)
+        one.exchange(outgoing)
+        assert one.talk.cancelled == [id] && one.running() == 0
+    }
+}
+
+test "shutdown finishes running HTTP/2 requests and then closes" {
+    provide { std.sys.Clock.Live } {
+        let one = pair(4)?
+        let id = one.open(fields([token()]), "{}", true)?
+        one.verdict(id, .Admitted)
+        one.load.request_stop()
+        one.talk.expire(one.load)
+        one.exchange(std.bytes.Bytes.new())
+        assert one.seen == ["away 0"] && !one.talk.is_over() && one.running() == 1
+        one.verdict(id, .Replied { reply: plain_reply(200, "done") })
+        assert one.seen[1] == "1:200" && one.talk.cancelled == [id] && one.talk.is_over() && one.running() == 0
+    }
+}
+
+priv fn frame(kind: u8, flags: u8, stream: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for b in [0u8, (body.len() / 256).to_u8(), (body.len() % 256).to_u8(), kind, flags, 0u8, 0u8, 0u8, stream] { out.push_byte(b) }
+    out.push_bytes(body)
+    out
+}
+
+priv fn dies_with(frames: Vec<std.bytes.Bytes>) -> bool needs { std.sys.Clock } fails { ConfigError } {
+    let one = pair(4)?
+    for each in frames { one.talk.feed(each.view_of(), one.config, one.load, one.room) }
+    one.talk.dead && one.talk.out.len() > 0
+}
+
+test "HTTP/2 floods end the connection" {
+    provide { std.sys.Clock.Live } {
+        let endless: Vec<std.bytes.Bytes> = [frame(1, 0, 1, b"")]
+        for _ in 0..8 { endless.push(frame(9, 0, 1, b"")) }
+        assert dies_with(endless)?
+        let settled: Vec<std.bytes.Bytes> = []
+        for _ in 0..8200 { settled.push(frame(4, 0, 0, b"")) }
+        assert dies_with(settled)?
+        assert dies_with([frame(0, 0, 1, b"x")])?
+        assert dies_with([frame(1, 4, 1, b"\xff\xff\xff\xff\xff")])?
+        assert !dies_with([frame(6, 0, 0, b"12345678")])?
+    }
+}

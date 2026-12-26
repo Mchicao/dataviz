@@ -1,0 +1,180 @@
+namespace dv.knowledge_rag
+
+priv const MAX_CANDIDATES: u64 = 512
+priv const EPSILON: f64 = 2.220446049250313e-16
+
+pub struct Candidate {
+    pub source_id: str
+    pub document_id: str
+    pub ordinal: u64
+    pub chunk_id: str
+    pub start_char: u64
+    pub title: str
+    pub heading: str
+    pub body: str
+}
+
+pub struct Hit {
+    pub index: u64
+    pub score: f64
+    pub snippet: str
+    pub char_start: u64
+    pub char_end: u64
+}
+
+pub struct Fused {
+    pub id: str
+    pub score: f64
+}
+
+priv struct Features {
+    counts: Vec<u64>
+    length: u64
+    boost: f64
+    focus: u64
+}
+
+priv fn check_candidate(row: Candidate) fails { Failure } {
+    let length = row.body.char_count()
+    let has_long_text = length > 1600 || row.title.char_count() > 1000 || row.heading.char_count() > 200
+    let is_outside = row.ordinal >= MAX_CHUNKS || row.start_char > 100000 || row.start_char + length > 100000
+    let has_long_id = row.document_id.char_count() > 512 || row.source_id.char_count() > 200 || row.chunk_id.len() > 128
+    if has_long_text || is_outside || has_long_id { fail failure("candidate_budget") }
+}
+
+priv fn phrase_at(list: [str], phrase: [str]) -> Option<u64> {
+    if phrase.len() > list.len() { return .None }
+    for start in 0..list.len() - phrase.len() + 1 {
+        if same_words(list[start..start + phrase.len()], phrase) { return .Some(start) }
+    }
+    .None
+}
+
+priv fn count_word(list: [str], wanted: str) -> u64 {
+    let count: u64 = 0
+    for word in list {
+        if word == wanted { count += 1 }
+    }
+    count
+}
+
+priv fn features(row: Candidate, query: Query, identifier: str) -> Features fails { Failure } {
+    check_candidate(row)?
+    let title = words(row.title)
+    let heading = words(row.heading)
+    let body_tokens = tokens(row.body)
+    let body = [token.term.clone() for token in body_tokens]
+    let boost: f64 = if dv.pycompat.casefold(row.document_id) == identifier { 5.0 } else { 0.0 }
+    let counts: Vec<u64> = []
+    for term in query.terms {
+        let in_title = count_word(title, term)
+        let in_heading = count_word(heading, term)
+        if in_title > 0 { boost += 2.0 }
+        if in_heading > 0 { boost += 1.0 }
+        counts.push(in_title + in_heading + count_word(body, term))
+    }
+    let focus: Option<u64> = .None
+    for phrase in query.phrases {
+        let hit = phrase_at(body, phrase)
+        if hit is .Some(at) && focus.is_none() { focus = .Some(body_tokens[at].position) }
+        if hit.is_some() || phrase_at(title, phrase).is_some() || phrase_at(heading, phrase).is_some() { boost += 3.0 }
+    }
+    if focus.is_none() {
+        for token in body_tokens {
+            if contains_word(query.terms, token.term) {
+                focus = .Some(token.position)
+                break
+            }
+        }
+    }
+    Features { counts, length: title.len() + heading.len() + body.len(), boost, focus: focus ?? 0 }
+}
+
+priv fn term_weights(rows: Vec<Features>, terms: u64) -> Vec<f64> {
+    let total = rows.len().to_f64()
+    let weights: Vec<f64> = []
+    for i in 0..terms {
+        let found: u64 = 0
+        for row in rows {
+            if row.counts[i] > 0 { found += 1 }
+        }
+        let frequency = found.to_f64()
+        weights.push(std.f64.ln(1.0 + (total - frequency + 0.5) / (frequency + 0.5)))
+    }
+    weights
+}
+
+priv fn average_length(rows: Vec<Features>) -> f64 {
+    let total: u64 = 0
+    for row in rows { total += row.length }
+    std.f64.max(total.to_f64() / std.f64.max(rows.len().to_f64(), 1.0), EPSILON)
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn snippet_hit(candidate: Candidate, index: u64, row: Features, score: f64, max_chars: u64) -> Hit {
+    let length = candidate.body.char_count()
+    let start = std.num.min<u64>(less(row.focus, max_chars / 3), less(length, max_chars))
+    Hit {
+        index, score: std.f64.round(score * 1e9) / 1e9, snippet: take_chars(candidate.body, start, max_chars),
+        char_start: candidate.start_char + start,
+        char_end: candidate.start_char + std.num.min<u64>(start + max_chars, length),
+    }
+}
+
+priv fn compare_candidates(a: Candidate, b: Candidate) -> Ordering {
+    let by_source = a.source_id.cmp(b.source_id)
+    if by_source != Ordering.Equal { return by_source }
+    let by_document = a.document_id.cmp(b.document_id)
+    if by_document != Ordering.Equal { return by_document }
+    let by_ordinal = a.ordinal.cmp(b.ordinal)
+    if by_ordinal != Ordering.Equal { return by_ordinal }
+    a.chunk_id.cmp(b.chunk_id)
+}
+
+priv fn compare_scores(a: f64, b: f64) -> Ordering {
+    if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+}
+
+pub fn rank_and_snippet(query: str, candidates: Vec<Candidate>, max_chars: u64) -> Vec<Hit> fails { Failure } {
+    if candidates.len() > MAX_CANDIDATES || max_chars < 1 || max_chars > 800 { fail failure("ranking_budget") }
+    let prepared = prepare_query(query)?
+    let identifier = identifier_of(query)
+    let rows: Vec<Features> = []
+    for candidate in candidates { rows.push(features(candidate, prepared, identifier)?) }
+    let average = average_length(rows)
+    let weights = term_weights(rows, prepared.terms.len())
+    let hits: Vec<Hit> = []
+    for index in 0..rows.len() {
+        let score = rows[index].boost
+        let normalizer = 1.2 * (0.25 + 0.75 * rows[index].length.to_f64() / average)
+        for i in 0..weights.len() {
+            let count = rows[index].counts[i].to_f64()
+            score += weights[i] * (count * 2.2) / (count + normalizer)
+        }
+        hits.push(snippet_hit(candidates[index], index, rows[index], score, max_chars))
+    }
+    hits.sort_by { a, b =>
+        let by_score = compare_scores(a.score, b.score)
+        if by_score != Ordering.Equal { by_score } else { compare_candidates(candidates[a.index], candidates[b.index]) }
+    }
+    hits
+}
+
+pub fn fuse_rrf(lists: Vec<Vec<str>>) -> Vec<Fused> {
+    let scores = std.BTreeMap.new<str, f64>()
+    let ids: Vec<str> = []
+    for list in lists {
+        let seen = std.BTreeMap.new<str, bool>()
+        for i in 0..list.len() {
+            if seen.contains(list[i]) { continue }
+            seen.insert(list[i].clone(), true)
+            if !scores.contains(list[i]) { ids.push(list[i].clone()) }
+            scores.insert(list[i].clone(), (scores.get_cloned(list[i]) ?? 0.0) + 1.0 / (61 + i).to_f64())
+        }
+    }
+    ids.sort_by { a, b => a.cmp(b) }
+    let fused = [Fused { score: scores.get_cloned(id) ?? 0.0, id: id.clone() } for id in ids]
+    fused.sort_by { a, b => compare_scores(a.score, b.score) }
+    fused
+}

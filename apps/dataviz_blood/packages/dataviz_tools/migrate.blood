@@ -1,0 +1,105 @@
+namespace dv.dataviz_tools
+
+priv const WORKBOOK_BYTES: u64 = 134217728
+priv const SERVER_NAME: str = "dataviz-server"
+
+priv fn migrate_parser() -> Parser {
+    Parser {
+        prog: "dataviz-tools migrate",
+        description: "Migrador Universal Tableau -> Power BI",
+        args: [
+            required_arg(["--twb", "-t"], "Ruta al archivo Tableau (.twb o .twbx)."),
+            value_arg(["--output", "-o"], "Directorio base de salida (default: ./output)."),
+            value_arg(["--name", "-n"], "Nombre del proyecto (por defecto: nombre archivo)."),
+            append_arg(["--page"], "Migra solo el dashboard u hoja indicado; repetir para varias paginas."),
+            flag_arg(["--pbir"], "Modo Moderno (PBIR/TMDL) [Default]."),
+            flag_arg(["--pbirs"], "Modo Legacy (Report Server); fuera de alcance del migrador Rust, siempre se rechaza."),
+            flag_arg(["--analyze-only"], "Solo analizar calculos sin migrar."),
+            flag_arg(["--no-validate"], "Saltar validacion post-migracion."),
+            flag_arg(["--open"], "Abrir carpeta al finalizar (si es exitosa)."),
+            flag_arg(["--verbose", "-v"], "Logs detallados."),
+        ],
+        exclusive: ["--pbir", "--pbirs"],
+    }
+}
+
+priv fn analyze_workbook(path: str, xml: str) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    let fields = items_of(member(calculation_analysis(path, xml)?, "calculated_fields"))
+    let lods: u64 = 0
+    let table_calcs: u64 = 0
+    for field in fields {
+        if text_is(field, "calc_type", "lod") { lods += 1 }
+        if text_is(field, "calc_type", "table_calc") { table_calcs += 1 }
+    }
+    say("ANALIZANDO: ${file_name(path) ?? ""}")?
+    say("  Total Calculos: ${fields.len()}")?
+    say("  LODs: $lods")?
+    say("  Table Calcs: $table_calcs")?
+    0
+}
+
+pub fn server_binary() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own: Option<str> = try std.sys.Process.self_path()
+    let .Some(program) = own else { return SERVER_NAME.clone() }
+    let .Some(dir) = parent(program) else { return SERVER_NAME.clone() }
+    let sibling = join(dir, SERVER_NAME)
+    if is_file(sibling) { return sibling }
+    if file_name(dir) is .Some(last) && last == "deps" && parent(dir) is .Some(above) {
+        let outer = join(above, SERVER_NAME)
+        if is_file(outer) { return outer }
+    }
+    SERVER_NAME.clone()
+}
+
+priv fn server_summary(server: str, source: str, matches: Matches) -> std.json.Value needs { std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let command = std.sys.command(server)
+    command.args = ["migrate-workbook", "--source", source.clone(), "--output", matches.or("--output", "./output"), "--json"]
+    if matches.get("--name") is .Some(name) {
+        command.args.push("--name")
+        command.args.push(name.clone())
+    }
+    for page in matches.all("--page") {
+        command.args.push("--page")
+        command.args.push(page.clone())
+    }
+    let result = std.sys.Process.run_status(command) catch {
+        problem => fail message("Failed to launch $server for full migration: ${io_text(problem)}")
+    }
+    std.sys.Stdio.write_err_bytes(result.stderr) catch { problem => fail os_failure(problem) }
+    if !(result.status is .Code { code: 0 }) {
+        std.sys.Stdio.write_out(result.stdout) catch { problem => fail os_failure(problem) }
+        fail message("dataviz-server migrate-workbook failed.")
+    }
+    parse_json(result.stdout) catch { problem => fail message("Invalid migration summary JSON: ${problem.text()}") }
+}
+
+pub fn migrate_with(server: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let matches = migrate_parser().parse(args)?
+    let resolved = canonicalize(matches.text("--twb"))?
+    let workbook = read_twb_xml(resolved, dv.calculation_extractor.MAX_XML_BYTES, WORKBOOK_BYTES)?
+    if matches.flag("--analyze-only") { return analyze_workbook(resolved, workbook.xml)? }
+    if matches.flag("--pbirs") {
+        fail message("Legacy PBIRS (Report Server) output (--pbirs) is out of scope for the pure-Rust migrator; use --pbir (default).")
+    }
+    for page in matches.all("--page") {
+        if dv.pycompat.strip(page).is_empty() { fail message("Page names passed to --page must not be blank.") }
+    }
+    let summary = server_summary(server, resolved, matches)?
+    let .Some(output_dir) = text_of(summary, "output_dir") else { fail message("Migration summary missing output_dir.") }
+    say("Migrated $resolved -> $output_dir (${u64_of(summary, "files_written") ?? 0} files)")?
+    let project = join(output_dir, "pbip")
+    let state = text_or(summary, "export_status", "")
+    if state == "schema_only" { say("Schema-only PBIP: no source data. Configure the external data source to run queries.")? }
+    if state == "not_generated_external_data" || state == "not_generated_row_level_security" || state == "not_generated_large_data" || state == "not_generated_unsupported" {
+        say("Neutral IR only: \"$state\"")?
+        return 0
+    }
+    if !is_dir(project) {
+        fail message("PBIP project not generated: the workbook does not package its data. Only the neutral documents were written.")
+    }
+    if matches.flag("--no-validate") { 0 } else { validate_pbip([project])? }
+}
+
+pub fn migrate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    migrate_with(server_binary(), args)?
+}

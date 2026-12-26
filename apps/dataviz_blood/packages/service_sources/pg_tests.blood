@@ -1,0 +1,198 @@
+namespace dv.service_sources
+
+priv fn sample_profile() -> PostgresSourceProfile fails { dv.service_core.ServiceError } {
+    PostgresSourceProfile {
+        tenant_id: "tenant-a", project_id: "project-a", profile_id: "sales", label: "PostgreSQL sales", allowed_principals: ["user-a"],
+        config: PostgresConfig {
+            host: "synthetic.invalid", port: 5432, database: "synthetic", username: "reader", credential_ref: CredentialRef.new("test/password")?,
+            connect_timeout_seconds: 10.0, sslmode: "verify-full",
+        },
+        schema_name: "public", table_name: "sales",
+        projection: [PhysicalField.decimal("amount", false, 24, 4), PhysicalField.timestamp("at", false, .Us, .Some("UTC"))],
+        max_rows: 100000, max_bytes: 8388608, max_seconds: 10.0,
+    }
+}
+
+priv fn sample_columns() -> Vec<PostgresColumnInfo> {
+    [
+        PostgresColumnInfo { name: "amount", neutral_type: "decimal", source_type: "numeric", nullable: .Some(false), precision: .Some(24), scale: .Some(4) },
+        PostgresColumnInfo { name: "at", neutral_type: "datetime", source_type: "timestamp with time zone", nullable: .Some(false), precision: .None, scale: .None },
+    ]
+}
+
+priv fn sample_query() -> QuerySpec {
+    QuerySpec {
+        from_datasource: "public.sales",
+        select: [SelectItem { expression: Expression.field_ref("amount"), alias: "total%amt", as_text: false }, SelectItem { expression: Expression.field_ref("at"), alias: "", as_text: false }],
+        filters: [
+            Predicate { op: "gte", expression: Expression.field_ref("amount"), values: [.Int64(10)] },
+            Predicate { op: "contains", expression: Expression.field_ref("region"), values: [.String("a_b")] },
+        ],
+        selections: [Predicate { op: "is_not_null", expression: Expression.field_ref("at"), values: [] }],
+        group_by: false, sort_by: [SortKey { expression: Expression.field_ref("at"), direction: .Desc }], limit: .Some(500),
+    }
+}
+
+test "queries are compiled with quoted names and bound values" {
+    let compiled = compile_query(sample_query(), .Some(100))?
+    assert compiled.sql == "SELECT \"amount\" AS \"total%amt\", \"at\" FROM \"public\".\"sales\" WHERE \"amount\" >= $$1 AND \"region\" LIKE $$2 ESCAPE '\\' AND \"at\" IS NOT NULL ORDER BY \"at\" DESC LIMIT $$3"
+    assert compiled.sql_percent == "SELECT \"amount\" AS \"total%%amt\", \"at\" FROM \"public\".\"sales\" WHERE \"amount\" >= %s AND \"region\" LIKE %s ESCAPE '\\' AND \"at\" IS NOT NULL ORDER BY \"at\" DESC LIMIT %s"
+    assert compiled.params.len() == 3 && compiled.params[1] == .String("%a\\_b%") && compiled.params[2] == .Int64(100)
+    assert neutral_type(.Some("numeric"), .None) == "decimal" && neutral_type(.Some(" BIGINT "), .None) == "integer"
+    assert neutral_type(.Some("timestamp with time zone"), .None) == "datetime" && neutral_type(.None, .Some("date")) == "date"
+    assert neutral_type(.Some("unknown_custom"), .None) == "string" && like_value_escape("a_b%c\\d") == "a\\_b\\%c\\\\d"
+}
+
+test "text casts keep the output name" {
+    let spec = sample_query()
+    spec.select[0].as_text = true
+    spec.select[1].as_text = true
+    let compiled = compile_query(spec, .None)?
+    assert compiled.sql.starts_with("SELECT \"amount\"::text AS \"total%amt\", \"at\"::text AS \"at\" FROM ")
+    assert compiled.sql_percent.starts_with("SELECT \"amount\"::text AS \"total%%amt\", \"at\"::text AS \"at\" FROM ")
+    let column = PostgresColumnInfo { name: "value", neutral_type: "string", source_type: "text", nullable: .Some(true), precision: .None, scale: .None }
+    for source in ["text", "character varying", "character", "name"] {
+        column.source_type = source.clone()
+        assert !needs_text_cast(PhysicalField.new("value", .String, true), [column.clone()])
+    }
+    for source in ["uuid", "json", "jsonb", "ARRAY", "USER-DEFINED"] {
+        column.source_type = source.clone()
+        assert needs_text_cast(PhysicalField.new("value", .String, true), [column.clone()])
+    }
+    column.source_type = "bigint"
+    assert !needs_text_cast(PhysicalField.new("value", .Int64, true), [column.clone()])
+}
+
+priv fn is_unsupported(spec: QuerySpec, row_cap: Option<i64>) -> bool {
+    let outcome = try compile_query(spec, row_cap)
+    outcome is .Err(problem) && problem.code == "POSTGRES_UNSUPPORTED_QUERY" && problem.status == 400
+}
+
+priv fn with_predicate(op: str, values: Vec<PredicateValue>) -> QuerySpec {
+    let spec = sample_query()
+    spec.filters = [Predicate { op: op.clone(), expression: Expression.field_ref("a"), values: values.clone() }]
+    spec
+}
+
+test "queries outside the allowlist are refused" {
+    let grouped = sample_query()
+    grouped.group_by = true
+    assert is_unsupported(grouped, .None)
+    for table in ["public.sales; DROP TABLE users", "", "public.", "1a", "a\"b", "é"] {
+        let spec = sample_query()
+        spec.from_datasource = table.clone()
+        assert is_unsupported(spec, .None)
+    }
+    let qualified = sample_query()
+    qualified.select[1].expression.name = "a.b"
+    assert is_unsupported(qualified, .None)
+    let nested = sample_query()
+    nested.select[1].expression.has_children = true
+    assert is_unsupported(nested, .None)
+    let twice = sample_query()
+    twice.select[1].alias = "total%amt"
+    assert is_unsupported(twice, .None)
+    let long = sample_query()
+    long.select[1].alias = "a".repeat(64)
+    assert is_unsupported(long, .None)
+    let empty = sample_query()
+    empty.select = []
+    assert is_unsupported(empty, .None)
+    let negative = sample_query()
+    negative.limit = .Some(-1)
+    assert is_unsupported(negative, .Some(5))
+    for op in ["relative_date", "raw", "EQ"] { assert is_unsupported(with_predicate(op, [.Int64(1)]), .None) }
+    assert is_unsupported(with_predicate("in", []), .None) && is_unsupported(with_predicate("between", [.Int64(1)]), .None)
+    assert is_unsupported(with_predicate("contains", [.Null]), .None) && is_unsupported(with_predicate("ends_with", []), .None)
+    for op in ["eq", "ne", "gt", "gte", "lt", "lte"] {
+        assert is_unsupported(with_predicate(op, []), .None) && is_unsupported(with_predicate(op, [.Int64(1), .Int64(2)]), .None)
+        let bound = compile_query(with_predicate(op, [.Int64(1)]), .Some(5))?.params
+        assert bound.len() == 2 && bound[0] == .Int64(1) && bound[1] == .Int64(5)
+    }
+    assert compile_query(with_predicate("not_in", [.Int64(1), .Null]), .None)?.sql.contains("\"a\" NOT IN ($$1, $$2) AND")
+    assert compile_query(with_predicate("not_ends_with", [.Float64(1.0)]), .None)?.params[0] == .String("%1.0")
+}
+
+test "profiles need verified connections and exact types" {
+    let profile = sample_profile()?
+    assert profile.source_id()? == "pgsrc_a49d444392f727addf290d89bf84bf79d2b68eee89a922b47d42a555787d55bf"
+    profile.validate()?
+    let excessive = profile.clone()
+    excessive.max_bytes += 1
+    assert (try excessive.validate()).is_err()
+    for mode in ["disable", "require", "verify-ca"] {
+        let insecure = profile.clone()
+        insecure.config.sslmode = mode.clone()
+        let outcome = try validate_profile_admission(insecure, 100000, 8388608, 10.0)
+        assert outcome is .Err(problem) && problem.message.contains("verified TLS")
+    }
+    let floating = profile.clone()
+    floating.projection = [PhysicalField.new("x", .Float64, true)]
+    assert (try floating.validate()).is_err()
+    let precise = profile.clone()
+    precise.projection = [PhysicalField.timestamp("at", false, .Ns, .None)]
+    assert (try precise.validate()).is_err()
+    let folded = profile.clone()
+    folded.projection = [PhysicalField.new("A", .Int64, true), PhysicalField.new("a", .Int64, true)]
+    assert (try folded.validate()).is_err()
+    let hasty = profile.clone()
+    hasty.config.connect_timeout_seconds = 0.5
+    assert (try hasty.validate()) is .Err(late) && late.message == "Invalid configured PostgreSQL budgets"
+    for reference in ["", "a b", "a=b", "a:b", "a@b", "/a", "a".repeat(129)] { assert (try CredentialRef.new(reference)).is_err() }
+    assert profile.admits("user-a") && !profile.admits("user-b")
+}
+
+test "schema drift is refused" {
+    let projection = sample_profile()?.projection
+    check_schema_drift(projection, sample_columns())?
+    let narrower = sample_columns()
+    narrower[0].precision = .Some(25)
+    assert (try check_schema_drift(projection, narrower)).is_err()
+    let nullable = sample_columns()
+    nullable[1].nullable = .Some(true)
+    assert (try check_schema_drift(projection, nullable)).is_err()
+    let naive = sample_columns()
+    naive[1].source_type = "timestamp without time zone"
+    assert (try check_schema_drift(projection, naive)).is_err()
+    assert (try check_schema_drift(projection, [sample_columns()[0].clone()])).is_err()
+}
+
+test "database text is decoded exactly" {
+    assert decimal_from_text("-123.4500", 24, 4)? == dv.wide.Wide.from_i64(-1234500) && decimal_from_text("0.000", 1, 0)? == dv.wide.Wide.from_i64(0)
+    assert decimal_from_text("-${"9".repeat(38)}", 38, 0)?.text(0) == "-${"9".repeat(38)}"
+    for bad in ["NaN", "Infinity", "-Infinity", "", "1e5", "."] { assert (try decimal_from_text(bad, 24, 4)) is .Err(problem) && problem.status == 502 }
+    assert (try decimal_from_text("-123.45", 24, 1)) is .Err(loss) && loss.message == "Decimal precision/scale overflow"
+    assert (try decimal_from_text("1000", 3, 0)).is_err()
+    assert date_from_text("2000-01-01")? == 10957 && date_from_text("0001-01-01 BC")? == -719528 && date_from_text("10000-01-01")? == 2932897
+    assert date_from_text("5874897-12-31")? == 2145042905
+    for bad in ["infinity", "-infinity", "2000-13-01", "2000-01-01 "] { assert (try date_from_text(bad)).is_err() }
+    assert timestamp_from_text("2000-01-01 00:00:00", false)? == 946684800000000
+    assert timestamp_from_text("1999-12-31 21:30:00.5-02:30", true)? == 946684800500000
+    assert timestamp_from_text("1969-12-31 23:59:59.999999+00", true)? == -1
+    assert (try timestamp_from_text("infinity", true)).is_err() && (try timestamp_from_text("2000-01-01 00:00:00", true)).is_err()
+    assert float_from_text("-Infinity")? == -std.f64.INFINITY && float_from_text("0.1")? == 0.1
+}
+
+priv fn raw_cell(text: str) -> Option<Vec<u8>> { .Some(std.bytes.of_str(text)) }
+
+priv fn described(name: str, oid: u32) -> pg.FieldDesc { pg.FieldDesc { name: name.clone(), table_oid: 0, col_attr: 0, type_oid: oid, type_size: -1, type_mod: -1, format: 0 } }
+
+test "rows become typed columns or a safe error" {
+    let found = PgRows { fields: [described("id", INT4_OID), described("ok", BOOL_OID)], rows: [[raw_cell("7"), raw_cell("t")], [raw_cell("-1"), .None]] }
+    let schema: Vec<PhysicalField> = [PhysicalField.new("id", .Int64, false), PhysicalField.new("ok", .Boolean, true)]
+    let batch = batch_from_rows(found, schema)?
+    assert batch.rows == 2 && batch.columns[0] is .Int64 { values } && values[1] == .Some(-1)
+    assert batch.columns[1] is .Boolean { values: flags } && flags[0] == .Some(true) && flags[1] is .None
+    schema[1].nullable = false
+    assert (try batch_from_rows(found, schema)) is .Err(gap) && gap.message == "Non-nullable field \"ok\""
+    schema[1].name = "other"
+    assert (try batch_from_rows(found, schema)) is .Err(renamed) && renamed.message == "Source projection changed."
+    let text: Vec<PhysicalField> = [PhysicalField.new("id", .String, false), PhysicalField.new("ok", .Boolean, true)]
+    assert (try batch_from_rows(found, text)) is .Err(wrong) && wrong.code == "SOURCE_READ_ERROR"
+}
+
+test "driver messages never leak" {
+    assert sanitize_postgres_error("connect failed postgresql://user:secret@host/db") == "Configured PostgreSQL source could not be read."
+    assert sanitize_postgres_error(" \n ") == "Configured PostgreSQL source could not be read."
+    assert sanitize_postgres_error("a\n\tb") == "a b" && sanitize_postgres_error("x".repeat(201)).char_count() == 200
+}

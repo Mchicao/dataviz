@@ -1,0 +1,160 @@
+namespace dv.service_domain_core
+
+priv fn require_finite(request: std.json.Value) fails { DomainError } {
+    if request.get_view("payload_error") is .Some(flag) && flag is .Bool { value: true } {
+        fail value_error("Out of range float values are not JSON compliant")
+    }
+}
+
+priv fn candidate_checksum(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    let semantic = field(request, "candidate_semantic")?
+    let presentation = field(request, "candidate_presentation")?
+    let interaction = field(request, "candidate_interaction")?
+    if semantic is .Null || presentation is .Null || interaction is .Null { return .Null }
+    let payload = std.json.object()
+    payload.push("semantic", semantic)
+    payload.push("presentation", presentation)
+    payload.push("interaction", interaction)
+    text(canonical_sha256(payload.finish()))
+}
+
+priv fn proposal_identity_payload(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_finite(request)?
+    require_keys(request, [
+        "protocol", "op", "proposal_id", "proposal_type", "tenant_id", "project_id", "doc_id", "base_version", "base_checksum",
+        "head_checksum", "author", "origin", "message", "semantic_ops", "presentation_ops", "interaction_ops",
+        "candidate_semantic", "candidate_presentation", "candidate_interaction",
+    ])?
+    let checksum = candidate_checksum(request)?
+    let origin = string(request, "origin")?
+    let out = std.json.object()
+    for key in ["proposal_id", "proposal_type", "tenant_id", "project_id", "doc_id", "base_version", "base_checksum", "head_checksum"] {
+        out.push(key, field(request, key)?)
+    }
+    out.push("candidate_checksum", checksum)
+    out.push("author", field(request, "author")?)
+    if origin == "native_agent" { out.push("origin", text(origin)) }
+    for key in ["message", "semantic_ops", "presentation_ops", "interaction_ops"] { out.push(key, field(request, key)?) }
+    out.finish()
+}
+
+priv fn proposal_canonical_sha256(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_finite(request)?
+    require_keys(request, ["protocol", "op", "payload"])?
+    text(canonical_sha256(field(request, "payload")?))
+}
+
+priv fn validate_approval(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, [
+        "protocol", "op", "tenant_id", "proposal_id", "approver_id", "confirm_destructive_is_bool", "confirm_high_cost_is_bool",
+    ])?
+    let out = std.json.object()
+    for key in ["tenant_id", "proposal_id", "approver_id"] {
+        let trimmed = dv.pycompat.strip(field(request, key)?.as_str() ?? "")
+        if trimmed.is_empty() { fail domain("ApprovalError", "$key is required") }
+        out.push(key, text(trimmed))
+    }
+    if !boolean(request, "confirm_destructive_is_bool")? { fail domain("TypeError", "confirm_destructive must be a bool") }
+    if !boolean(request, "confirm_high_cost_is_bool")? { fail domain("TypeError", "confirm_high_cost must be a bool") }
+    out.finish()
+}
+
+priv fn part(node: std.json.Value, key: str, reason: str) -> view std.json.Value from node fails { Rejected } {
+    let .Some(value) = node.get_view(key) else { fail rejected(reason) }
+    value
+}
+
+priv fn canonical_expression(node: std.json.Value) -> std.json.Value fails { Rejected } {
+    let reason = "bad_expression"
+    if !node.is_object() { fail rejected(reason) }
+    let kind = part(node, "kind", reason)?
+    let name = part(node, "name", reason)?
+    let entity = part(node, "entity", reason)?
+    let op = part(node, "op", reason)?
+    let value = part(node, "value", reason)?
+    let children = canonical_expressions(part(node, "children", reason)?, reason)?
+    let out = std.json.object()
+    out.push("kind", kind)
+    out.push("name", name)
+    out.push("entity", entity)
+    out.push("op", op)
+    if (kind.as_str() ?? "") == "literal" { out.push("value", value) } else { out.push("value", .Null) }
+    out.push("children", children)
+    out.finish()
+}
+
+priv fn canonical_expressions(nodes: std.json.Value, reason: str) -> std.json.Value fails { Rejected } {
+    let .List { items } = nodes else { fail rejected(reason) }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(canonical_expression(items.get(i))?) }
+    .List { items: out }
+}
+
+priv fn canonical_filter(filter: std.json.Value) -> std.json.Value fails { Rejected } {
+    let reason = "bad_filter"
+    if !filter.is_object() { fail rejected(reason) }
+    let out = std.json.object()
+    out.push("op", part(filter, "op", reason)?)
+    out.push("expression", canonical_expression(part(filter, "expression", reason)?)?)
+    out.push("values", part(filter, "values", reason)?)
+    out.finish()
+}
+
+priv fn require_list(request: std.json.Value, key: str) fails { Rejected } {
+    let .List { .. } = field(request, key)? else { fail rejected("bad_$key") }
+}
+
+priv fn query_fingerprint(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_finite(request)?
+    require_keys(request, ["protocol", "op", "from_datasource", "select", "group_by", "filters", "limit"])?
+    for key in ["select", "group_by", "filters"] { require_list(request, key)? }
+    let select = canonical_expressions(field(request, "select")?, "bad_select")?
+    let group_by = canonical_expressions(field(request, "group_by")?, "bad_group_by")?
+    let .List { items } = field(request, "filters")? else { fail rejected("bad_filters") }
+    let filters = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { filters.push(canonical_filter(items.get(i))?) }
+    let payload = std.json.object()
+    payload.push("from_datasource", field(request, "from_datasource")?)
+    payload.push("select", select)
+    payload.push("group_by", group_by)
+    payload.push("filters", .List { items: filters })
+    payload.push("limit", field(request, "limit")?)
+    text(canonical_sha256(payload.finish()))
+}
+
+priv fn is_safe_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let punctuation = match c {
+            ' ' | '.' | '&' | '%' | '(' | ')' | '/' | '-' => true,
+            _ => false,
+        }
+        if !std.text.is_ascii_alnum(c) && c != '_' && (i == 0 || !punctuation) { return false }
+    }
+    true
+}
+
+priv fn validate_element_name(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let class = "ToolBadNameError"
+    require_keys(request, ["protocol", "op", "name"])?
+    let .Some(name) = field(request, "name")?.as_str() else { fail domain(class, "name must be a string") }
+    if name.is_empty() { fail domain(class, "name must not be empty") }
+    if name.char_count() > 512 { fail domain(class, "name exceeds maximum length") }
+    if !is_safe_name(name) { fail domain(class, "name contains disallowed characters: ${python_quoted(name)}") }
+    if name.starts_with("__") { fail domain(class, "dunder names are not allowed: ${python_quoted(name)}") }
+    .Null
+}
+
+priv fn validate_target(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "target", "target_repr"])?
+    let target = field(request, "target")?.as_str()
+    let shown = match target {
+        .Some(found) => match found {
+            "entity" | "filter" | "metric" | "parameter" | "relationship" | "rls_intent" => return .Null,
+            _ => python_quoted(found),
+        },
+        .None => string(request, "target_repr")?,
+    }
+    let allowed = "['entity', 'filter', 'metric', 'parameter', 'relationship', 'rls_intent']"
+    fail domain("ToolBadTargetError", "target not allowed: $shown; allowlist=$allowed")
+}

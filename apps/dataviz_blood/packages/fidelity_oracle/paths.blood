@@ -1,0 +1,58 @@
+namespace dv.fidelity_oracle
+
+priv fn invalid(message: str) -> dv.fidelity_corpus.Failure { dv.fidelity_corpus.invalid(message) }
+
+priv fn is_blank(text: str) -> bool { dv.pycompat.strip(text).is_empty() }
+
+priv fn is_user_byte(c: u8) -> bool {
+    std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c == '.' || c == '%' || c == '+' || c == '-'
+}
+
+priv fn has_credentials(path: str) -> bool {
+    for segment in path.split("/") {
+        let pieces = segment.split("@")
+        for i in 0..pieces.len() - 1 {
+            let piece = pieces[i]
+            for at in 0..piece.len() {
+                if at > 0 && piece.byte(at) == ':' && at + 1 < piece.len() && is_user_byte(piece.byte(at - 1)) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn sanitize_path(path: str) -> str fails { dv.fidelity_corpus.Failure } {
+    if is_blank(path) { fail invalid("La ruta no puede estar vacía") }
+    let normalized = path.replace("\\", "/")
+    if normalized.len() >= 2 && std.text.is_ascii_alpha(normalized.byte(0)) && normalized.byte(1) == ':' {
+        fail invalid("Letra de unidad no permitida en la ruta: ${dv.json.debug_quoted(path)}")
+    }
+    if normalized.starts_with("//") { fail invalid("Ruta UNC no permitida: ${dv.json.debug_quoted(path)}") }
+    if normalized.starts_with("/") { fail invalid("Ruta absoluta no permitida: ${dv.json.debug_quoted(path)}") }
+    let parts: Vec<str> = []
+    for segment in normalized.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            let removed: Option<str> = try parts.pop()
+            if removed.is_none() { fail invalid("La ruta escapa de la raíz del proyecto: ${dv.json.debug_quoted(path)}") }
+            continue
+        }
+        parts.push(segment.clone())
+    }
+    if parts.is_empty() { fail invalid("La ruta relativa no puede quedar vacía") }
+    let sanitized = std.text.join(parts, "/")
+    if has_credentials(sanitized) { fail invalid("La ruta contiene credenciales embebidas") }
+    sanitized
+}
+
+priv fn is_path_evidence(kind: str) -> bool {
+    kind == "screenshot" || kind == "structural_audit" || kind == "test_output" || kind == "log" || kind == "calculation_trace"
+}
+
+priv fn validate_evidence(kind: str, locator: str) fails { dv.fidelity_corpus.Failure } {
+    if !is_path_evidence(kind) && kind != "source_node" && kind != "other" {
+        fail invalid("evidence kind not allowed: ${dv.json.debug_quoted(kind)}")
+    }
+    if is_blank(locator) { fail invalid("EvidenceRef.locator is required") }
+    if is_path_evidence(kind) { let _ = sanitize_path(locator)? }
+}

@@ -1,0 +1,90 @@
+namespace dv.service_motion
+
+priv const MAX_INPUT_BYTES: u64 = 8388608
+priv const MAX_OUTPUT_BYTES: u64 = 16777216
+priv const MAX_FONT_CHARACTERS: u64 = 256
+priv const MAX_FONT_BYTES: u64 = 1024
+
+pub struct CompiledMotion {
+    pub cargo_toml: str
+    pub rust_source: str
+    pub captions_vtt: str
+    pub manifest: std.json.Value
+    pub manifest_json: str
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.text.to_hex(std.slice.to_vec(digest[..]))
+}
+
+pub fn snapshot_hash(snapshot: AnalysisSnapshot) -> str { sha256_hex(std.bytes.of_str(snapshot.to_json())) }
+
+pub fn spec_hash(spec: MotionSpec) -> str { sha256_hex(std.bytes.of_str(spec.to_json())) }
+
+priv fn bound_cell(snapshot: AnalysisSnapshot, binding: MotionBinding) -> Option<Scalar> {
+    if !snapshot.columns.contains(binding.column) { return .None }
+    if binding.row < 0 || binding.row.to_u64() >= snapshot.rows.len() { return .None }
+    for cell in snapshot.rows[binding.row.to_u64()] {
+        if cell.column == binding.column { return .Some(cell.value.clone()) }
+    }
+    .None
+}
+
+priv fn check_cells(spec: MotionSpec, snapshot: AnalysisSnapshot) fails { dv.service_core.ServiceError } {
+    let evidence = std.BTreeMap.new<str, ()>()
+    for item in snapshot.evidence { evidence.insert(item.evidence_id.clone(), ()) }
+    for scene in spec.scenes {
+        if !evidence.contains(scene.binding.evidence_id) { fail invalid("la escena referencia evidencia inexistente") }
+        let .Some(cell) = bound_cell(snapshot, scene.binding) else { fail invalid("la escena referencia una celda inexistente") }
+        let .Some(value) = cell.as_f64() else { fail invalid("la composición requiere una celda numérica") }
+        if scene.kind == SceneKind.Bar {
+            let maximum = scene.bar_maximum ?? 0.0
+            if maximum <= 0.0 || value < 0.0 || value > maximum { fail invalid("el valor de la barra queda fuera de su escala") }
+        }
+    }
+}
+
+priv fn compiler_request(spec: MotionSpec, snapshot: AnalysisSnapshot, font_family: str) -> str {
+    let out = std.json.object()
+    out.push("protocol", int_json(1))
+    out.push("font_family", text_json(font_family))
+    out.push("spec", spec.to_value())
+    out.push("snapshot_json", text_json(snapshot.to_json()))
+    render(out.finish(), CANONICAL)
+}
+
+priv fn text_member(value: std.json.Value, key: str) -> str {
+    let .Some(found) = value.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+pub fn compile_motion(spec: MotionSpec, snapshot: AnalysisSnapshot, font_family: str) -> CompiledMotion
+    fails { dv.service_core.ServiceError } {
+    if spec.snapshot_id != snapshot.snapshot_id || spec.snapshot_hash != snapshot_hash(snapshot) {
+        fail invalid("snapshot distinto o modificado")
+    }
+    check_cells(spec, snapshot)?
+    if font_family.is_empty() || font_family.len() > MAX_FONT_BYTES || char_count(font_family) > MAX_FONT_CHARACTERS {
+        fail internal("Motion compiler font family budget exceeded.")
+    }
+    if spec.scenes.len() > MAX_SCENES || snapshot.rows.len() > MAX_ROWS { fail internal("Motion compiler input budget exceeded.") }
+    let request = compiler_request(spec, snapshot, font_family)
+    if request.len() > MAX_INPUT_BYTES { fail internal("Motion compiler input byte budget exceeded.") }
+    let answer = dv.motion_compiler.run(std.bytes.of_str(request))
+    let .Some(response) = parse_document(answer.view_of()) else { fail internal("Motion compiler response is not valid JSON.") }
+    let status = text_member(response, "status")
+    if status == "invalid" { fail invalid("Rust motion compiler rejected the request.") }
+    if status != "ok" { fail internal("Rust motion compiler does not support this motion.") }
+    let cargo_toml = text_member(response, "cargo_toml")
+    let rust_source = text_member(response, "rust_source")
+    let captions_vtt = text_member(response, "captions_vtt")
+    if cargo_toml.len() + rust_source.len() + captions_vtt.len() > MAX_OUTPUT_BYTES {
+        fail internal("Motion compiler output byte budget exceeded.")
+    }
+    let .Some(manifest) = response.get_view("manifest") else { fail internal("Motion compiler manifest is not closed.") }
+    if !is_closed(manifest) { fail internal("Motion compiler manifest is not closed.") }
+    let manifest_json = render(manifest, MANIFEST)
+    if manifest_json.len() > MAX_OUTPUT_BYTES { fail internal("Motion compiler output byte budget exceeded.") }
+    CompiledMotion { cargo_toml, rust_source, captions_vtt, manifest: manifest.to_owned(), manifest_json }
+}

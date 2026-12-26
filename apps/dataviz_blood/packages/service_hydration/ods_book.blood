@@ -1,0 +1,255 @@
+namespace dv.service_hydration
+
+priv const ODS_MIMETYPE: str = "application/vnd.oasis.opendocument.spreadsheet"
+priv const MAX_REPEATED_SPACES: u64 = 268435456
+
+pub struct OdsBook {
+    priv names: Vec<str>
+    priv tables: Vec<OdsTable>
+    priv places: std.BTreeMap<str, u64>
+}
+
+priv struct ReadCell {
+    value: Cell
+    has_formula: bool
+    is_closed: bool
+}
+
+priv struct OdsReader {
+    xml: QuickXml
+    spaces: u64
+}
+
+priv fn ods_part(archive: zip.Archive, name: str) -> PartBytes fails { SheetFault } {
+    let .Some(at) = archive.find(name) else { fail sheet_fault("'$name' file not found in archive") }
+    read_part(archive, at)?
+}
+
+priv fn check_mimetype(archive: zip.Archive) fails { SheetFault } {
+    let part = ods_part(archive, "mimetype")?
+    if part.data.len() < ODS_MIMETYPE.len() { fail sheet_fault("I/O error: ${part.end_reason()}") }
+    let found = part.data.view_range(0, ODS_MIMETYPE.len())
+    if std.bytes.eq(found, ODS_MIMETYPE) { return }
+    let shown: Vec<str> = []
+    for i in 0..found.len { shown.push("${found[i]}") }
+    fail sheet_fault("Invalid MIME type: [${std.text.join(shown, ", ")}]")
+}
+
+priv fn check_encryption(archive: zip.Archive) fails { SheetFault } {
+    let reader = QuickXml.new(ods_part(archive, "META-INF/manifest.xml")?)
+    let has_entry = false
+    while true {
+        match reader.next()? {
+            .Start if has_entry && reader.named("manifest:encryption-data") => fail sheet_fault("Workbook is password protected")
+            .Start if reader.named("manifest:file-entry") => has_entry = true
+            .Eof => return
+            _ => {}
+        }
+    }
+}
+
+pub fn OdsBook.open(data: [u8]) -> OdsBook fails { SheetFault } {
+    let archive = open_archive(data) catch { problem => fail debug_archive_fault(problem) }
+    check_mimetype(archive)?
+    check_encryption(archive)?
+    let reader = OdsReader { xml: QuickXml.new(ods_part(archive, "content.xml")?), spaces: 0 }
+    let book = OdsBook { names: [], tables: [], places: std.BTreeMap.new<str, u64>() }
+    let in_style = false
+    while true {
+        match reader.xml.next()? {
+            .Start if reader.xml.named("style:style") => in_style = reader.decoded("style:name")?.is_some()
+            .Start if in_style && reader.xml.named("style:table-properties") => {
+                if reader.decoded("table:display")? is .Some(flag) && flag != "true" && flag != "false" {
+                    fail sheet_fault("Parse bool error: provided string was not `true` or `false`")
+                }
+            }
+            .Start if reader.xml.named("table:table") => {
+                let _ = reader.decoded("table:style-name")?
+                let .Some(name) = reader.decoded("table:name")? else { continue }
+                let table = reader.table()?
+                book.names.push(name.clone())
+                book.places.insert(name, book.tables.len())
+                book.tables.push(move table)
+            }
+            .Start if reader.xml.named("table:named-expressions") => reader.named_expressions()?
+            .Eof => return book
+            _ => {}
+        }
+    }
+    book
+}
+
+pub fn OdsBook.sheet_names(book: OdsBook) -> Vec<str> { book.names.clone() }
+
+pub fn OdsBook.sheet(book: OdsBook, name: str) -> Sheet fails { SheetFault } {
+    let .Some(at) = book.places.get_cloned(name) else { fail sheet_fault("Worksheet '$name' not found") }
+    book.tables[at].sheet()?
+}
+
+priv fn missing_node(name: str) -> SheetFault { sheet_fault("Expecting '$name' node, found end of xml file") }
+
+priv fn parse_count(text: str) -> u64 fails { SheetFault } {
+    parse_unsigned(text, 10, std.u64.MAX) catch { SheetFault { message } => fail sheet_fault("Parse integer error: $message") }
+}
+
+priv fn parse_ods_float(text: str) -> f64 fails { SheetFault } {
+    if text.is_empty() { fail sheet_fault("Parse float error: cannot parse float from empty string") }
+    let is_plain = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c <= ' ' || c == '_' || c >= 127 { is_plain = false }
+    }
+    let parsed: Option<f64> = if is_plain { dv.pycompat.parse_float(text) } else { .None }
+    let .Some(value) = parsed else { fail sheet_fault("Parse float error: invalid float literal") }
+    value
+}
+
+priv fn OdsReader.decoded(reader: OdsReader, name: str) -> Option<str> fails { SheetFault } {
+    let .Some(raw) = reader.xml.attribute(name)? else { return .None }
+    .Some(decode_attribute(raw)?)
+}
+
+priv fn OdsReader.table(mut reader: OdsReader) -> OdsTable fails { SheetFault } {
+    let table = OdsTable.new()
+    while true {
+        match reader.xml.next()? {
+            .Start if reader.xml.named("table:table-row") => {
+                let raw = reader.decoded("table:number-rows-repeated")?
+                let repeats = table.claim_rows(parse_count(raw ?? "1")?)
+                let from = table.runs.len()
+                reader.row(mut table)?
+                table.rows.push(TableRow { from, to: table.runs.len(), repeats })
+            }
+            .End if reader.xml.named("table:table") => break
+            .Eof => fail missing_node("table:table")
+            _ => {}
+        }
+    }
+    table.check()?
+    table
+}
+
+priv fn is_cell_name(xml: QuickXml) -> bool { xml.named("table:table-cell") || xml.named("table:covered-table-cell") }
+
+priv fn OdsReader.row(mut reader: OdsReader, mut table: OdsTable) fails { SheetFault } {
+    let waiting: u64 = 0
+    let columns: u64 = 0
+    while true {
+        match reader.xml.next()? {
+            .Start if is_cell_name(reader.xml) => {
+                let name = reader.xml.name()
+                let repeats = parse_count(reader.xml.attribute("table:number-columns-repeated")? ?? "1")?
+                let cell = reader.cell()?
+                table.push_run(0, false, waiting)
+                columns += waiting
+                let count = std.num.min(repeats, MAX_ODS_COLUMNS - columns)
+                waiting = 0
+                if cell.value is .Empty && !cell.has_formula {
+                    waiting = count
+                } else if count > 0 {
+                    table.push_run(table.add_cell(cell.value), cell.has_formula, count)
+                    columns += count
+                }
+                if !cell.is_closed { reader.xml.skip_open(name)? }
+            }
+            .Text if reader.xml.is_blank_text() => {}
+            .End if reader.xml.named("table:table-row") => return
+            _ => fail sheet_fault("Expecting 'table-cell', found '${reader.xml.shown()}'")
+        }
+    }
+}
+
+priv fn OdsReader.cell(mut reader: OdsReader) -> ReadCell fails { SheetFault } {
+    let value: Option<Cell> = .None
+    let is_string = false
+    let is_error = false
+    let has_formula = false
+    let attributes = reader.xml.attributes()
+    for item in attributes.items {
+        match item.name {
+            "office:value" if value.is_none() => value = .Some(.Float { value: parse_ods_float(item.value)? })
+            "office:string-value" | "office:time-value" if value.is_none() => value = .Some(.Text { value: decode_attribute(item.value)? })
+            "office:date-value" if value.is_none() => value = .Some(.IsoMoment { value: decode_attribute(item.value)? })
+            "office:boolean-value" if value.is_none() => value = .Some(.Bool { value: item.value == "TRUE" || item.value == "true" })
+            "office:value-type" if value.is_none() => is_string = item.value == "string"
+            "calcext:value-type" => is_error = item.value == "error"
+            "table:formula" => has_formula = !decode_attribute(item.value)?.is_empty()
+            _ => {}
+        }
+    }
+    attributes.check()?
+    let is_blank_error = is_error && has_empty_string(attributes)
+    if (value.is_none() && is_string) || is_blank_error { return ReadCell { value: .Text { value: reader.paragraphs()? }, has_formula, is_closed: true } }
+    ReadCell { value: value ?? Cell.Empty, has_formula, is_closed: false }
+}
+
+priv fn has_empty_string(attributes: RawAttributes) -> bool {
+    for item in attributes.items {
+        match item.name {
+            "office:string-value" => return item.value.is_empty()
+            "office:value" | "office:date-value" | "office:time-value" | "office:boolean-value" => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn OdsReader.paragraphs(mut reader: OdsReader) -> str fails { SheetFault } {
+    let out = ""
+    let is_first = true
+    while true {
+        match reader.xml.next()? {
+            .Text => out.push(reader.xml.content().replace("\r\n", "\n").replace("\r", "\n"))
+            .Reference => push_entity(mut out, reader.xml.content())?
+            .End if is_cell_name(reader.xml) => return out
+            .Start if reader.xml.named("office:annotation") => reader.skip_annotation()?
+            .Start if reader.xml.named("text:p") => {
+                if !is_first { out.push("\n") }
+                is_first = false
+            }
+            .Start if reader.xml.named("text:s") => {
+                let count = parse_count(reader.decoded("text:c")? ?? "1")?
+                if count > MAX_REPEATED_SPACES - reader.spaces { fail sheet_fault("Repeated spaces are more than $MAX_REPEATED_SPACES") }
+                reader.spaces += count
+                for _ in 0..count { out.push(" ") }
+            }
+            .Start if reader.xml.named("text:tab") => out.push("\t")
+            .Start if reader.xml.named("text:line-break") => out.push("\n")
+            .Eof => fail missing_node("table:table-cell")
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn OdsReader.skip_annotation(mut reader: OdsReader) fails { SheetFault } {
+    while true {
+        match reader.xml.next()? {
+            .End if reader.xml.named("office:annotation") => return
+            .Eof => fail missing_node("office:annotation")
+            _ => {}
+        }
+    }
+}
+
+priv fn is_expression(xml: QuickXml) -> bool { xml.named("table:named-range") || xml.named("table:named-expression") }
+
+priv fn OdsReader.named_expressions(mut reader: OdsReader) fails { SheetFault } {
+    while true {
+        match reader.xml.next()? {
+            .Start if is_expression(reader.xml) => {
+                let attributes = reader.xml.attributes()
+                for item in attributes.items {
+                    match item.name {
+                        "table:name" | "table:cell-range-address" | "table:expression" => { let _ = decode_attribute(item.value)? }
+                        _ => {}
+                    }
+                }
+                attributes.check()?
+            }
+            .End if is_expression(reader.xml) => {}
+            .End if reader.xml.named("table:named-expressions") => return
+            _ => fail sheet_fault("Expecting 'table:named-expressions', found '${reader.xml.shown()}'")
+        }
+    }
+}

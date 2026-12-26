@@ -1,0 +1,241 @@
+namespace dv.service_insight_check
+
+priv fn projection(tenant_id: str, version_id: str) -> dv.service_insight.ProjectionRequest {
+    dv.service_insight.ProjectionRequest {
+        tenant_id: tenant_id.clone(), version_id: version_id.clone(), origin_kind: "tableau", created_by: "user:author", default_owner: .Some("user:owner"),
+    }
+}
+
+priv fn registry_scenario() needs {
+    sql.Db, dv.service_insight.Authorization, dv.service_insight.KnowledgeRecords, dv.service_insight.VersionAuthority, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    let first = dv.service_insight.project_canonical_version(projection(seed.tenant, seed.version))?
+    expect(first.ir_checksum == seed.checksum, "the stored checksum is the canonical one")?
+    expect(first.semantic_asset.asset_kind == dv.service_insight.AssetKind.SemanticModel, "the model is registered")?
+    expect(first.tables.len() == 1 && first.columns.len() == 2 && first.metric_entries.len() == 1, "tables, columns and metrics are registered")?
+    let metric_id = first.metric_entries[0].metric_id.clone()
+    expect(outcome(try dv.service_insight.project_published_version(seed.tenant, seed.project, 1)).starts_with("400"), "an unpublished version is refused")?
+    let again = dv.service_insight.project_canonical_version(projection(seed.tenant, seed.version))?
+    expect(again.semantic_asset.asset_id == first.semantic_asset.asset_id && again.metric_entries[0].metric_id == metric_id, "a replay keeps every identity")?
+    expect(outcome(try dv.service_insight.project_canonical_version(projection(other.tenant, seed.version))) != "ok", "another tenant cannot project the version")?
+    let broken = "${seed.version}-broken"
+    add_version(seed, broken, 2, std.text.repeat("0", 64))?
+    expect(outcome(try dv.service_insight.project_canonical_version(projection(seed.tenant, broken))) != "ok", "a version that does not match its checksum is refused")?
+    passed("versions are projected once, in their own tenant and only when intact")
+
+    let reader = person(seed, "reader")
+    let resource = dv.service_http.ResourceRef.project(reader, seed.project)
+    let query = dv.service_insight.AssetQuery { limit: 100 }
+    let listed = dv.service_insight.list_knowledge_assets(reader, resource, query, .Some(seed.project.clone()))?
+    expect(items_of(listed, "items").len() == 5, "a reader lists the five assets, got ${listed.encode()}")?
+    let names = [text_of(item, "display_name") for item in items_of(listed, "items")]
+    for name in ["Secretaría", "Create Date", "Token count"] { expect(names.contains(name), "$name is listed")? }
+    let narrow = dv.service_insight.AssetQuery { asset_kind: .Some(dv.service_insight.AssetKind.Column), limit: 1 }
+    let page = dv.service_insight.list_knowledge_assets(reader, resource, narrow, .Some(seed.project.clone()))?
+    expect(items_of(page, "items").len() == 1 && member(page, "has_more").as_bool() == .Some(true), "lists are filtered and paged, got ${page.encode()}")?
+    let metric = dv.service_insight.get_knowledge_metric(reader, resource, metric_id, .Some(seed.project.clone()))?
+    expect(text_of(member(metric, "metric"), "canonical_version_id") == seed.version, "the metric names its version, got ${metric.encode()}")?
+    let outsider = person(other, "reader")
+    let elsewhere = dv.service_http.ResourceRef.project(outsider, other.project)
+    expect(items_of(dv.service_insight.list_knowledge_assets(outsider, elsewhere, query, .Some(other.project.clone()))?, "items").is_empty(), "another tenant sees none of them")?
+    expect(outcome(try dv.service_insight.get_knowledge_metric(outsider, elsewhere, metric_id, .Some(other.project.clone()))) != "ok", "another tenant cannot read the metric")?
+    expect(outcome(try dv.service_insight.list_knowledge_assets(outsider, resource, query, .Some(seed.project.clone()))).starts_with("403"), "a foreign resource is refused")?
+    expect(outcome(try dv.service_insight.list_knowledge_assets(person(seed, "stranger"), resource, query, .Some(seed.project.clone()))).starts_with("403"), "a missing grant is refused")?
+    passed("the registry is read by its own tenant only")
+}
+
+priv fn report(id: str, text: str, readers: Vec<str>) -> dv.service_insight.EnterpriseDocument needs { std.sys.Clock } {
+    dv.service_insight.EnterpriseDocument {
+        id: id.clone(), source_id: "jira", title: "Report $id", text: text.clone(), source_url: "https://example.test/$id", kind: "issue",
+        observed_at: dv.service_insight.Instant.now(), readers: readers.clone(),
+    }
+}
+
+priv fn found(seed: Seed, reader: str, words: str) -> Vec<str>
+    needs { dv.service_insight.Authorization, dv.service_insight.DocumentRecords, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let principal = person(seed, reader)
+    let search = dv.service_http.Search { query: words.clone(), limit: 8, source_ids: .None, kinds: .None, include_context: false }
+    let result = dv.service_insight.search_passages(principal, dv.service_http.ResourceRef.project(principal, seed.project), search)?
+    let ids: Vec<str> = [text_of(item, "document_id") for item in items_of(result, "items")]
+    ids.sort()
+    ids
+}
+
+priv fn documents_scenario() needs {
+    sql.Db, dv.service_insight.Authorization, dv.service_insight.DocumentRecords, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    let owner = person(seed, "owner")
+    let resource = dv.service_http.ResourceRef.project(owner, seed.project)
+    let expired = report("old", "CPU spike from last year", ["reader"])
+    expired.expires_at = .Some(dv.service_insight.Instant.now().plus_seconds(-5))
+    let documents: Vec<dv.service_insight.EnterpriseDocument> = [report("OPS-1", "CPU spike investigation: Café in Zürich", ["reader"]), report("OPS-2", "CPU spike, private 'quoted' notes", ["owner"]), expired]
+    dv.service_insight.synchronize(owner, resource, "jira", documents, true)?
+    expect(found(seed, "reader", "cpu spike")? == ["OPS-1"], "a reader finds only the current documents shared with them")?
+    expect(found(seed, "owner", "cpu spike")? == ["OPS-2"], "each document keeps its own readers")?
+    expect(found(seed, "reader", "zurich")? == ["OPS-1"], "accents do not matter")?
+    expect(found(other, "reader", "cpu spike")?.is_empty(), "another tenant finds nothing")?
+    expect(outcome(try found(seed, "stranger", "cpu spike")).starts_with("403"), "a missing grant is refused")?
+    expect(outcome(try dv.service_insight.synchronize(person(seed, "reader"), resource, "jira", [], true)).starts_with("403"), "a reader cannot replace a source")?
+    dv.service_insight.synchronize(owner, resource, "jira", [report("OPS-3", "Disk report", ["reader"])], true)?
+    expect(found(seed, "reader", "cpu spike")?.is_empty() && found(seed, "reader", "disk")? == ["OPS-3"], "a new snapshot replaces the old one")?
+    passed("documents are searched by their readers only")
+
+    let input = dv.service_insight.PrivateDocumentInput { document_id: "policy", title: "Policy", text: "Quarterly margin", source_url: "https://example.test/policy" }
+    let stored = dv.service_insight.index_private(owner, resource, input)?
+    expect(found(seed, "owner", "margin")? == ["policy"] && found(seed, "reader", "margin")?.is_empty(), "a private document belongs to its author")?
+    expect(outcome(try dv.service_insight.index_private(owner, resource, input)).starts_with("409"), "a blind overwrite is refused")?
+    input.text = "Annual turnover"
+    input.content_checksum = .Some(text_of(stored, "content_checksum"))
+    let _ = dv.service_insight.index_private(owner, resource, input)?
+    expect(outcome(try dv.service_insight.index_private(owner, resource, input)).starts_with("409"), "a stale revision is refused")?
+    expect(found(seed, "owner", "turnover")? == ["policy"] && found(seed, "owner", "margin")?.is_empty(), "the search index follows the revision")?
+    passed("private documents are revised with their checksum")
+
+    let aged = report("aged", "Aged note", ["reader"])
+    aged.expires_at = .Some(dv.service_insight.Instant.now().plus_seconds(-5))
+    dv.service_insight.synchronize(owner, resource, "jira", [aged, report("fresh", "Fresh note", ["reader"])], true)?
+    expect(dv.service_insight.purge_expired_documents(other.tenant, dv.service_insight.Instant.now())? == 0, "a purge stays in its tenant")?
+    expect(dv.service_insight.purge_expired_documents(seed.tenant, dv.service_insight.Instant.now())? == 1, "only the expired document is purged")?
+    dv.service_insight.revoke_source(owner, resource, "jira")?
+    expect(found(seed, "reader", "fresh")?.is_empty() && found(seed, "owner", "turnover")? == ["policy"], "a revoked source disappears and the others stay")?
+    passed("expired and revoked documents are removed")
+}
+
+priv fn completion(claim: dv.store_platform.Claim, schedule: dv.service_insight.RefreshSchedule, text: str) -> dv.service_insight.RefreshCompletion
+    needs { std.sys.Clock } fails { dv.service_core.ServiceError } {
+    dv.service_insight.RefreshCompletion {
+        job: claim.job.clone(), lease_token: claim.lease_token.clone(), source_id: "jira", documents: [report("OPS-1", text, ["reader"])],
+        result: json("{\"documents\":1}")?, schedule_id: schedule.id.clone(), generation: schedule.generation.clone(), binding_generation: .None,
+    }
+}
+
+priv fn claimed(tenant_id: str) -> dv.store_platform.Claim needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.store_platform.claim_job(tenant_id, 60)? ?? fail dv.service_core.ServiceError.internal("failed: a refresh job is waiting")
+}
+
+priv fn refresh_scenario() needs {
+    sql.Db, dv.service_insight.Authorization, dv.service_insight.BindingCredentials, dv.service_insight.DocumentRecords, dv.service_insight.JobEnqueuer,
+    dv.service_insight.VersionAuthority, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    let owner = person(seed, "owner")
+    let request = dv.service_insight.SaveRefreshSchedule {
+        project_id: seed.project.clone(), version_id: seed.version.clone(), source_id: "jira", interval_seconds: 3600,
+        next_due_at: .Some(dv.service_insight.Instant.now().plus_seconds(-10)),
+    }
+    let schedule = dv.service_insight.save_refresh_schedule(owner, request)?
+    expect(outcome(try dv.service_insight.save_refresh_schedule(person(seed, "reader"), request)).starts_with("403"), "a reader cannot schedule")?
+    let foreign = request.clone()
+    foreign.version_id = other.version.clone()
+    expect(outcome(try dv.service_insight.save_refresh_schedule(owner, foreign)) != "ok", "a version of another tenant cannot be scheduled")?
+    expect(dv.service_insight.list_refresh_schedules(seed.tenant, seed.project)?.len() == 1, "one schedule is stored")?
+    expect(dv.service_insight.get_refresh_schedule(other.tenant, schedule.id)?.is_none(), "another tenant cannot read it")?
+    passed("schedules are saved by curators of the project")
+
+    expect(dv.service_insight.enqueue_due_refreshes(other.tenant, .None, 10)?.is_empty(), "another tenant has nothing due")?
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the due schedule becomes a job")?
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .None, 10)?.is_empty(), "the next run waits for its interval")?
+    let later = dv.service_insight.Instant.now().plus_seconds(4000)
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .Some(later), 10)?.len() == 1, "the interval makes it due again")?
+    let older = claimed(seed.tenant)?
+    let stolen = completion(older, schedule, "Stolen")?
+    stolen.lease_token = "another-worker"
+    expect(!dv.service_insight.complete_refresh_job(stolen)?, "another lease cannot complete the job")?
+    let newer = claimed(seed.tenant)?
+    expect(dv.service_insight.complete_refresh_job(completion(newer, schedule, "Second snapshot")?)?, "the newer job completes")?
+    expect(dv.service_insight.complete_refresh_job(completion(older, schedule, "First snapshot")?)?, "the older job completes too")?
+    expect(found(seed, "reader", "second")? == ["OPS-1"] && found(seed, "reader", "first")?.is_empty(), "an older run does not replace newer documents")?
+    expect(!dv.service_insight.complete_refresh_job(completion(older, schedule, "Again")?)?, "a finished job cannot be completed again")?
+    passed("refresh jobs run once and never go back in time")
+
+    let changed = dv.service_insight.save_refresh_schedule(owner, request)?
+    expect(changed.id == schedule.id && changed.generation != schedule.generation, "saving again starts a new generation")?
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the changed schedule is due")?
+    let claim = claimed(seed.tenant)?
+    expect(outcome(try dv.service_insight.complete_refresh_job(completion(claim, schedule, "Stale")?)) == "409 REFRESH_SCHEDULE_CHANGED", "an old generation cannot write")?
+    dv.service_insight.revoke_source(owner, dv.service_http.ResourceRef.project(owner, seed.project), "jira")?
+    expect(outcome(try dv.service_insight.complete_refresh_job(completion(claim, changed, "Revoked")?)) == "409 REFRESH_SCHEDULE_CHANGED", "a revoked source cannot be written again")?
+    expect(found(seed, "reader", "second")?.is_empty(), "the revoked documents are gone")?
+    passed("changed and revoked schedules stop their running jobs")
+}
+
+priv fn due_schedule(seed: Seed, source_id: str, seconds_ago: i64) -> dv.service_insight.RefreshSchedule
+    needs { sql.Db, dv.service_insight.Authorization, dv.service_insight.VersionAuthority, std.sys.Clock, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let saved = dv.service_insight.save_refresh_schedule(person(seed, "owner"), dv.service_insight.SaveRefreshSchedule {
+        project_id: seed.project.clone(), version_id: seed.version.clone(), source_id: source_id.clone(), interval_seconds: 3600,
+        next_due_at: .Some(dv.service_insight.Instant.now().plus_seconds(-seconds_ago)),
+    })?
+    stored_schedule(seed, saved.id)?
+}
+
+priv fn stored_schedule(seed: Seed, id: str) -> dv.service_insight.RefreshSchedule needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.service_insight.get_refresh_schedule(seed.tenant, id)? ?? fail dv.service_core.ServiceError.internal("failed: the schedule is stored")
+}
+
+priv fn queue_with_key_of(seed: Seed, schedule: dv.service_insight.RefreshSchedule, input: std.json.Value) -> Option<str>
+    needs { dv.service_insight.JobEnqueuer, std.sys.Random } fails { dv.service_core.ServiceError } {
+    dv.service_insight.JobEnqueuer.enqueue_job(seed.tenant, dv.service_insight.RefreshJobRequest {
+        job_id: unique("insight_j_")?, project_id: seed.project.clone(), version_id: seed.version.clone(),
+        job_type: dv.service_insight.JOB_TYPE_ENTERPRISE_REFRESH.clone(), input_payload: input.clone(),
+        idempotency_key: "refresh:${schedule.id}:${schedule.generation}:${schedule.next_due_at.iso()}",
+    })?
+}
+
+priv fn tick_scenario() needs {
+    sql.Db, dv.service_insight.Authorization, dv.service_insight.JobEnqueuer, dv.service_insight.VersionAuthority, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let interrupted = due_schedule(seed, "jira", 10)?
+    let input = json("{\"schedule_id\":\"${interrupted.id}\",\"generation\":\"${interrupted.generation}\"}")?
+    expect(queue_with_key_of(seed, interrupted, input)?.is_some(), "the interrupted tick left its job")?
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .None, 10)?.is_empty(), "the job is not created twice")?
+    let advanced = stored_schedule(seed, interrupted.id)?.next_due_at
+    expect(dv.service_insight.Instant.now().is_before(advanced), "a schedule whose job exists moves to its next run")?
+    expect(dv.service_insight.enqueue_due_refreshes(seed.tenant, .Some(advanced), 10)?.len() == 1, "the next run creates its own job")?
+    passed("an interrupted tick does not stop its schedule")
+
+    let mixed = seed_project()?
+    let failing = due_schedule(mixed, "jira", 20)?
+    let healthy = due_schedule(mixed, "wiki", 10)?
+    expect(queue_with_key_of(mixed, failing, json("{}")?)?.is_some(), "another request holds the key")?
+    expect(dv.service_insight.enqueue_due_refreshes(mixed.tenant, .None, 10)?.len() == 1, "the healthy schedule becomes a job")?
+    expect(stored_schedule(mixed, failing.id)?.next_due_at == failing.next_due_at, "the failing schedule stays due")?
+    expect(dv.service_insight.Instant.now().is_before(stored_schedule(mixed, healthy.id)?.next_due_at), "the healthy schedule moves to its next run")?
+    expect(dv.service_insight.enqueue_due_refreshes(mixed.tenant, .None, 10)?.is_empty(), "the healthy schedule is not queued again")?
+    passed("a failing schedule does not hold back the others")
+}
+
+priv fn check() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    let config = dv.store.pool_config(dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")?, 4)?
+    let migrations = dv.store.load_migrations(dv.service_core.variable("DATAVIZ_MIGRATIONS"))?
+    dv.store.migrate(config.pg, migrations)?
+    let pool = sql.pg.Pool.open(config) catch { problem => fail dv.store.failed(problem) }
+    defer sql.pg.Pool.close(move pool)
+    provide {
+        std.Log.Null, sql.pg.Pooled(pool), ProjectMembers, StoredJobs(pool), dv.service_insight.BindingCredentials.Absent,
+        dv.service_insight.DocumentRecords.Postgres(pool), dv.service_insight.KnowledgeRecords.Postgres(pool)
+    } {
+        registry_scenario()?
+        documents_scenario()?
+        refresh_scenario()?
+        tick_scenario()?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match (try check()) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("service insight checks passed: 10 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.message} ${problem.detail}")
+            1
+        }
+    }
+}

@@ -1,0 +1,111 @@
+namespace dv.knowledge_projection
+
+priv const REQUEST_KEYS: [str; 13] = [
+    "protocol", "source_kind", "tenant_id", "origin_kind", "created_by", "owner", "observed_at",
+    "canonical_version_id", "expected_ir_version", "semantic_asset_id_override", "semantic_model", "presentation_ir",
+    "interaction_ir",
+]
+priv const SEMANTIC_MODEL_KEYS: [str; 9] = [
+    "schema_version", "name", "description", "entities", "relationships", "metrics", "parameters", "filters",
+    "rls_intents",
+]
+
+priv struct Request {
+    scope: Scope
+    version_id: Option<str>
+    expected_ir_version: Option<str>
+    asset_override: Option<str>
+}
+
+priv struct Model {
+    name: str
+    description: Option<str>
+    entities: view std.json.Value
+    relationships: view std.json.Value
+    metrics: view std.json.Value
+}
+
+priv fn check_protocol(root: std.json.Value) fails { ProjectionError } {
+    let problem = invalid("invalid_protocol", "protocol must be integer")
+    let .Some(found) = root.get_view("protocol") else { fail problem }
+    let version = found.as_u64() ?? fail problem
+    if version != PROTOCOL { fail unsupported("unsupported_protocol", "unsupported protocol version") }
+    if required_text(root, "source_kind", "invalid_source_kind")? != "postgres" {
+        fail unsupported("unsupported_source_kind", "source_kind must be postgres")
+    }
+}
+
+priv fn read_request(root: std.json.Value) -> Request fails { ProjectionError } {
+    check_object(root, "invalid_request")?
+    check_keys(root, REQUEST_KEYS, "unknown_request_field")?
+    check_protocol(root)?
+    let tenant_id = required_text(root, "tenant_id", "invalid_tenant")?
+    if !is_valid_tenant(tenant_id) {
+        fail rejected("invalid_tenant", "tenant_id must match ^[A-Za-z0-9_-]{1,128}$")
+    }
+    let origin_kind = required_text(root, "origin_kind", "invalid_origin")?
+    if !contains_name(["tableau", "power_bi", "unknown"], origin_kind) {
+        fail rejected("invalid_origin", "origin_kind is unsupported")
+    }
+    let created_by = required_text(root, "created_by", "invalid_created_by")?
+    check_principal(created_by, "invalid_created_by")?
+    let owner = required_text(root, "owner", "invalid_owner")?
+    check_principal(owner, "invalid_owner")?
+    let observed_at = required_text(root, "observed_at", "invalid_observed_at")?
+    if is_blank(observed_at) || observed_at.len() > 64 {
+        fail invalid("invalid_observed_at", "observed_at must be a bounded non-empty timestamp")
+    }
+    let version_id = optional_text(root, "canonical_version_id", "invalid_version_id")?
+    let expected_ir_version = optional_text(root, "expected_ir_version", "invalid_ir_version")?
+    if expected_ir_version is .Some(expected) && !is_sha256_hex(expected) {
+        fail rejected("invalid_ir_version", "expected_ir_version must be a 64-char lowercase hex SHA-256")
+    }
+    let asset_override = optional_text(root, "semantic_asset_id_override", "invalid_asset_override")?
+    if asset_override is .Some(id) && !is_lowercase_uuid(id) {
+        fail invalid("invalid_asset_override", "semantic_asset_id_override must be a lowercase UUID")
+    }
+    let scope = Scope { tenant_id, origin_kind, observed_at, created_by, owner, ir_checksum: "", semantic_asset_id: "" }
+    Request { scope, version_id, expected_ir_version, asset_override }
+}
+
+priv fn bounded_list(model: std.json.Value, name: str, max: u64) -> view std.json.Value fails { ProjectionError } {
+    let found = required_list(model, name, invalid("invalid_$name", "$name must be an array"))?
+    if found.len() > max { fail bounds("too_many_$name", "$name exceed max_$name budget") }
+    found
+}
+
+priv fn read_model(model: std.json.Value, budget: Budget) -> Model fails { ProjectionError } {
+    check_object(model, "invalid_semantic")?
+    check_keys(model, SEMANTIC_MODEL_KEYS, "unknown_semantic_field")?
+    if required_text(model, "schema_version", "invalid_schema_version")? != MODEL_SCHEMA_VERSION {
+        fail rejected("incompatible_schema_version", "semantic_model schema_version is incompatible")
+    }
+    let name = display_name(model, "invalid_model_name")?
+    let description = description_of(model)?
+    let entities = bounded_list(model, "entities", budget.max_entities)?
+    let relationships = bounded_list(model, "relationships", budget.max_relationships)?
+    let metrics = bounded_list(model, "metrics", budget.max_metrics)?
+    Model { name, description, entities, relationships, metrics }
+}
+
+priv fn read_documents(root: std.json.Value, semantic: view std.json.Value, version_id: Option<str>, mut tracker: Tracker) -> Documents fails { ProjectionError } {
+    let version = version_id ?? fail invalid("missing_version_id", "canonical_version_id is required for postgres source")
+    if is_blank(version) || version.len() > 256 {
+        fail invalid("invalid_version_id", "canonical_version_id must be a bounded non-empty string")
+    }
+    let .Some(presentation) = root.get_view("presentation_ir") else {
+        fail invalid("missing_presentation", "presentation_ir is required")
+    }
+    let .Some(interaction) = root.get_view("interaction_ir") else {
+        fail invalid("missing_interaction", "interaction_ir is required")
+    }
+    check_object(presentation, "invalid_presentation")?
+    check_object(interaction, "invalid_interaction")?
+    check_presentation(presentation, mut tracker)?
+    check_interaction(interaction, mut tracker)?
+    let identity = required_text(presentation, "doc_id", "invalid_doc_id")?
+    if required_text(interaction, "doc_id", "invalid_doc_id")? != identity {
+        fail rejected("doc_id_mismatch", "canonical version presentation/interaction document identity mismatch")
+    }
+    Documents { semantic, presentation, interaction }
+}

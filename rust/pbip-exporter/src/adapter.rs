@@ -15,7 +15,8 @@ use crate::pbir::{
     render_report_json, render_version_json, render_visual_json, visual_id,
 };
 use crate::tmdl::{render_model_tmdl, render_relationships_tmdl, render_table_tmdl};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const CASE_SURROGATE_MARKER: &str = "\u{200b}";
@@ -26,9 +27,21 @@ enum CaseVal {
     Val(Value),
 }
 
+#[derive(Clone, Copy)]
+struct RowView<'a> {
+    column_index: &'a HashMap<&'a str, usize>,
+    cells: &'a [Value],
+}
+
+impl<'a> RowView<'a> {
+    fn get(&self, column: &str) -> Option<&'a Value> {
+        self.cells.get(*self.column_index.get(column)?)
+    }
+}
+
 fn case_expression_value(
     expression: &Expression,
-    row: &Map<String, Value>,
+    row: RowView<'_>,
     parameters: &HashMap<&str, &Value>,
     calculated: &HashMap<&str, &Expression>,
     entity: &str,
@@ -486,13 +499,13 @@ pub fn validate_inputs(
             return Err(ExportError::bounds("total row budget exceeded"));
         }
         for (idx, row) in dataset.rows.iter().enumerate() {
-            if row.len() != col_set.len() || !row.keys().all(|k| col_set.contains(k.as_str())) {
+            if row.len() != dataset.columns.len() {
                 return Err(ExportError::value_error(format!(
                     "fila {idx} no coincide con las columnas de {}",
                     py_repr_str(&dataset.name)
                 )));
             }
-            for val in row.values() {
+            for val in row {
                 let mut cell_visits = 0usize;
                 validate_json_value(val, 0, &mut cell_visits)?;
             }
@@ -643,10 +656,12 @@ pub fn build_project(
         interaction,
     )?;
 
+    let (exported, omitted) = without_blended_metrics(model);
     let (dest_model, dest_datasets, case_surrogates, case_notes) =
-        prepare_case_sensitive_surrogates(model, &datasets_input, presentation);
+        prepare_case_sensitive_surrogates(&exported, datasets_input, presentation);
 
     let mut approximations = case_notes;
+    approximations.extend(omitted);
     let display_name = match display_name_opt {
         Some(name) if !name.is_empty() => name.to_string(),
         _ => dest_model.name.clone(),
@@ -684,6 +699,53 @@ pub fn build_project(
     )
 }
 
+fn reads_blend(expression: &Expression, omitted: &HashSet<&str>) -> bool {
+    (expression.kind == "modify" && expression.name == "blend")
+        || (expression.kind == "measure_ref" && omitted.contains(expression.name.as_str()))
+        || expression
+            .children
+            .iter()
+            .any(|child| reads_blend(child, omitted))
+}
+
+fn without_blended_metrics(
+    model: &SemanticModel,
+) -> (Cow<'_, SemanticModel>, Vec<BTreeMap<String, String>>) {
+    let mut omitted: HashSet<&str> = HashSet::new();
+    loop {
+        let known = omitted.len();
+        for metric in &model.metrics {
+            if !omitted.contains(metric.name.as_str()) && reads_blend(&metric.expression, &omitted)
+            {
+                omitted.insert(&metric.name);
+            }
+        }
+        if omitted.len() == known {
+            break;
+        }
+    }
+    if omitted.is_empty() {
+        return (Cow::Borrowed(model), Vec::new());
+    }
+    let mut exported = model.clone();
+    exported
+        .metrics
+        .retain(|metric| !omitted.contains(metric.name.as_str()));
+    let findings = model
+        .metrics
+        .iter()
+        .filter(|metric| omitted.contains(metric.name.as_str()))
+        .map(|metric| {
+            make_approx(
+                "blended_measure",
+                &metric.name,
+                "measure blends two data sources and has no exact DAX translation; not emitted",
+            )
+        })
+        .collect();
+    (Cow::Owned(exported), findings)
+}
+
 type SurrogateMap = HashMap<(String, String), String>;
 type SurrogateResult = (
     SemanticModel,
@@ -694,16 +756,11 @@ type SurrogateResult = (
 
 fn prepare_case_sensitive_surrogates(
     model: &SemanticModel,
-    input_datasets: &HashMap<String, Dataset>,
+    mut datasets: HashMap<String, Dataset>,
     presentation: Option<&PresentationIR>,
 ) -> SurrogateResult {
     let Some(pres) = presentation else {
-        return (
-            model.clone(),
-            input_datasets.clone(),
-            HashMap::new(),
-            Vec::new(),
-        );
+        return (model.clone(), datasets, HashMap::new(), Vec::new());
     };
     let mut bound_fields: HashSet<&str> = HashSet::new();
     for page in &pres.pages {
@@ -718,18 +775,17 @@ fn prepare_case_sensitive_surrogates(
         parameter_defaults.insert(param.name.as_str(), &param.default_value);
     }
 
-    let mut datasets = input_datasets.clone();
     let mut surrogate_map: HashMap<(String, String), String> = HashMap::new();
     let mut notes: Vec<BTreeMap<String, String>> = Vec::new();
     let mut entities: Vec<Entity> = Vec::with_capacity(model.entities.len());
 
     for entity in &model.entities {
-        let Some(dataset) = datasets.get(&entity.name) else {
+        let Some(dataset) = datasets.get_mut(&entity.name) else {
             entities.push(entity.clone());
             continue;
         };
-        let mut rows = dataset.rows.clone();
-        let mut columns = dataset.columns.clone();
+        let rows = &mut dataset.rows;
+        let columns = &mut dataset.columns;
         let mut fields = entity.fields.clone();
         let mut calculated: HashMap<&str, &Expression> = HashMap::new();
         for f in &entity.fields {
@@ -744,14 +800,22 @@ fn prepare_case_sensitive_surrogates(
             {
                 continue;
             }
+            let column_index: HashMap<&str, usize> = columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| (column.as_str(), index))
+                .collect();
             let values: Vec<Value> = if let Some(ref expr) = model_field.expression {
                 let mut evaluated = Vec::with_capacity(rows.len());
                 let mut ok = true;
-                for row in &rows {
+                for row in rows.iter() {
                     let mut active = HashSet::new();
                     match case_expression_value(
                         expr,
-                        row,
+                        RowView {
+                            column_index: &column_index,
+                            cells: row,
+                        },
                         &parameter_defaults,
                         &calculated,
                         &entity.name,
@@ -770,11 +834,11 @@ fn prepare_case_sensitive_surrogates(
                 }
                 evaluated
             } else {
-                if !columns.iter().any(|c| c == &model_field.name) {
+                let Some(&index) = column_index.get(model_field.name.as_str()) else {
                     continue;
-                }
+                };
                 rows.iter()
-                    .map(|row| row.get(&model_field.name).cloned().unwrap_or(Value::Null))
+                    .map(|row| row.get(index).cloned().unwrap_or(Value::Null))
                     .collect()
             };
 
@@ -786,7 +850,7 @@ fn prepare_case_sensitive_surrogates(
                 continue;
             }
             for (row, val) in rows.iter_mut().zip(surrogate_values) {
-                row.insert(helper.clone(), val);
+                row.push(val);
             }
             columns.push(helper.clone());
             fields.push(Field {
@@ -815,14 +879,7 @@ fn prepare_case_sensitive_surrogates(
             changed = true;
         }
         if changed {
-            datasets.insert(
-                entity.name.clone(),
-                Dataset {
-                    name: entity.name.clone(),
-                    columns,
-                    rows,
-                },
-            );
+            dataset.name.clone_from(&entity.name);
             let mut next_entity = entity.clone();
             next_entity.fields = fields;
             entities.push(next_entity);
@@ -1030,14 +1087,7 @@ fn build_semantic_model(
         } else {
             param.data_type.clone()
         };
-        let rows: Vec<Map<String, Value>> = values
-            .into_iter()
-            .map(|v| {
-                let mut m = Map::new();
-                m.insert("Value".to_string(), v);
-                m
-            })
-            .collect();
+        let rows: Vec<Vec<Value>> = values.into_iter().map(|value| vec![value]).collect();
         let ent = Entity {
             name: table_name.clone(),
             fields: vec![Field {
@@ -1076,11 +1126,7 @@ fn build_semantic_model(
     let anchor_dataset = Dataset {
         name: m_home.clone(),
         columns: vec!["__bridge_anchor".to_string()],
-        rows: vec![{
-            let mut m = Map::new();
-            m.insert("__bridge_anchor".to_string(), Value::Number(1.into()));
-            m
-        }],
+        rows: vec![vec![Value::Number(1.into())]],
     };
 
     for entity in &tables {
@@ -1568,6 +1614,132 @@ fn visual_scope_matches(token: &str, visual_id_value: &str) -> bool {
     }
 }
 
+fn calculated_field_expression<'a>(
+    model: &'a SemanticModel,
+    entity: &str,
+    field_name: &str,
+) -> Option<(String, &'a Expression)> {
+    if !entity.is_empty() {
+        return model
+            .entities
+            .iter()
+            .find(|candidate| candidate.name == entity)
+            .and_then(|found| found.fields.iter().find(|field| field.name == field_name))
+            .and_then(|field| {
+                field
+                    .expression
+                    .as_ref()
+                    .map(|expression| (entity.to_owned(), expression))
+            });
+    }
+    for candidate in &model.entities {
+        if let Some(field) = candidate
+            .fields
+            .iter()
+            .find(|field| field.name == field_name)
+        {
+            return field
+                .expression
+                .as_ref()
+                .map(|expression| (candidate.name.clone(), expression));
+        }
+    }
+    None
+}
+
+fn expression_uses_fixed(
+    expr: &Expression,
+    model: &SemanticModel,
+    seen_metrics: &mut HashSet<String>,
+    seen_fields: &mut HashSet<(String, String)>,
+) -> bool {
+    if expr.kind == "lod" && expr.name == "fixed" {
+        return true;
+    }
+    if expr.kind == "measure_ref"
+        && let Some(metric) = model.metrics.iter().find(|metric| metric.name == expr.name)
+        && seen_metrics.insert(metric.name.clone())
+    {
+        let found = expression_uses_fixed(&metric.expression, model, seen_metrics, seen_fields);
+        seen_metrics.remove(&metric.name);
+        if found {
+            return true;
+        }
+    }
+    if expr.kind == "field_ref"
+        && let Some((owner, expression)) =
+            calculated_field_expression(model, &expr.entity, &expr.name)
+        && seen_fields.insert((owner.clone(), expr.name.clone()))
+    {
+        let found = expression_uses_fixed(expression, model, seen_metrics, seen_fields);
+        seen_fields.remove(&(owner, expr.name.clone()));
+        if found {
+            return true;
+        }
+    }
+    expr.children
+        .iter()
+        .any(|child| expression_uses_fixed(child, model, seen_metrics, seen_fields))
+}
+
+fn visual_uses_fixed(visual: &VisualPresentation, model: &SemanticModel) -> bool {
+    let mut seen_metrics = HashSet::new();
+    let mut seen_fields = HashSet::new();
+    for binding in &visual.bindings {
+        if let Some(metric) = model
+            .metrics
+            .iter()
+            .find(|metric| metric.name == binding.field_name)
+        {
+            seen_metrics.insert(metric.name.clone());
+            let found = expression_uses_fixed(
+                &metric.expression,
+                model,
+                &mut seen_metrics,
+                &mut seen_fields,
+            );
+            seen_metrics.remove(&metric.name);
+            if found {
+                return true;
+            }
+            continue;
+        }
+        let target = binding
+            .field_name
+            .split_once('.')
+            .and_then(|(entity, field)| calculated_field_expression(model, entity, field))
+            .or_else(|| calculated_field_expression(model, "", &binding.field_name));
+        if let Some((owner, expression)) = target {
+            let key = (owner, binding.field_name.clone());
+            seen_fields.insert(key.clone());
+            let found =
+                expression_uses_fixed(expression, model, &mut seen_metrics, &mut seen_fields);
+            seen_fields.remove(&key);
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn visual_has_context_filter(
+    model: &SemanticModel,
+    page: &PagePresentation,
+    page_index: usize,
+    visual: &VisualPresentation,
+) -> bool {
+    model.filters.iter().filter(|flt| flt.context).any(|flt| {
+        semantic_scope_tokens(&flt.applies_to)
+            .into_iter()
+            .any(|scope| {
+                matches!(casefold_str(scope).as_str(), "report" | "workbook")
+                    || page_scope_matches(scope, page, page_index)
+                    || visual_scope_matches(scope, &visual.visual_id)
+            })
+    })
+}
+
 fn report_filters(
     model: &SemanticModel,
     presentation: &PresentationIR,
@@ -1765,7 +1937,7 @@ fn visual_filters(
         } else {
             condition.name.as_str()
         };
-        if let Some(native) = native_filter(
+        if let Some(mut native) = native_filter(
             &format!(
                 "interaction:{}:visual:{}",
                 condition.filter_id, visual.visual_id
@@ -1776,6 +1948,9 @@ fn visual_filters(
             &condition.values,
             approximations,
         ) {
+            if condition.is_interactive_slicer {
+                native["selection"] = Value::Bool(true);
+            }
             items.push(native);
         }
     }
@@ -1991,6 +2166,15 @@ fn build_report(
                 approximations.push(make_approx("binding", &visual.visual_id, note));
             }
             let v_filters = visual_filters(model, visual, page_inter, approximations);
+            if visual_has_context_filter(model, page, page_index, visual)
+                && visual_uses_fixed(visual, model)
+            {
+                approximations.push(make_approx(
+                    "context_filter",
+                    &visual.visual_id,
+                    "context filter exported as a regular PBIR filter; FIXED totals can differ from Tableau",
+                ));
+            }
             let (visual_doc, vis_notes) = render_visual_json(page, visual, &resolved, &v_filters)?;
             for note in vis_notes {
                 approximations.push(make_approx("visual", &visual.visual_id, note));

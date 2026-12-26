@@ -1,0 +1,40 @@
+namespace dv.service_pbix
+
+priv fn stored_groups(rows: u64, step: u64, wide_text: bool) -> str needs { std.tasks.Tasks } fails { PbixModelError, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let columns: Vec<DatasetColumn> = []
+        for data_type in ["int64", "float64", "boolean", "string"] {
+            columns.push(DatasetColumn { name: data_type.clone(), data_type: data_type.clone(), nullable: true })
+        }
+        let writer = ParquetWriter.create("/table.parquet", columns)?
+        let at: u64 = 0
+        while at < rows {
+            let to = std.num.min(rows, at + step)
+            let wholes: Vec<Option<i64>> = []
+            let reals: Vec<Option<f64>> = []
+            let flags: Vec<Option<bool>> = []
+            let texts: Vec<Option<str>> = []
+            for row in at..to {
+                let missing = row % 10 == 0
+                wholes.push(if missing { .None } else { .Some(row.to_i64()) })
+                reals.push(if missing { .None } else { .Some(row.to_f64() / 2.0) })
+                flags.push(if missing { .None } else { .Some(row % 2 == 0) })
+                texts.push(if missing { .None } else if wide_text { .Some("$row".repeat(400)) } else { .Some("${row % 5}") })
+            }
+            writer.add([.Integers(wholes), .Floats(reals), .Booleans(flags), .Texts(texts)], to - at)?
+            at = to
+        }
+        let file = writer.finish()?
+        let bytes = std.sys.Fs.read("/table.parquet")?
+        let agrees = file.bytes == bytes.len() && writer.written() == file.bytes && file.sha256 == std.enc.hex_str(std.crypto.sha256(bytes))
+        if agrees && bytes[0..4] == std.bytes.of_str("PAR1") { "ok" } else { "the reported size or digest is wrong" }
+    }
+}
+
+test "the reported size and digest match the file across row groups" {
+    provide { std.tasks.PoolTasks } {
+        assert stored_groups(0, 1, false)? == "ok"
+        assert stored_groups(130000, 65536, false)? == "ok"
+        assert stored_groups(3000, 1000, true)? == "ok"
+    }
+}

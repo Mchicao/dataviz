@@ -1,0 +1,229 @@
+namespace dv.custom_visual
+
+pub const MAX_VISUAL_SEARCH_LIMIT: u64 = 50
+pub const MAX_VISUAL_QUERY_CHARS: u64 = 100
+pub const MAX_VISUAL_INTENT_CHARS: u64 = 64
+priv const MAX_VISUAL_SUGGESTIONS: u64 = 3
+
+pub struct SearchError {
+    pub message: str
+}
+
+@derive(Copy)
+priv struct Ranked {
+    distance: u64
+    index: u64
+}
+
+pub fn visual_categories() -> Vec<str> {
+    [
+        "comparison", "trend", "part_to_whole", "distribution", "correlation", "geo", "kpi_table", "layout", "analysis",
+        "custom",
+    ]
+}
+
+priv fn refused(message: str) -> SearchError { SearchError { message: message.clone() } }
+
+priv fn embedded(text: str) -> std.json.Value fails { SearchError } {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail refused("visual capability catalog") }
+}
+
+priv fn member_or_null(value: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = value.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+priv fn texts_at(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if value.get_view(key) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items.get(i).as_str() is .Some(text) { out.push(text.clone()) }
+        }
+    }
+    out
+}
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn haystack(visual: std.json.Value) -> str {
+    let parts: Vec<str> = [text_at(visual, "intent") ?? "", text_at(visual, "render_kind") ?? ""]
+    parts.append_move(texts_at(visual, "aliases"))
+    parts.push(text_at(visual, "category") ?? "")
+    parts.push(text_at(visual, "summary") ?? "")
+    parts.append_move(texts_at(visual, "use_cases"))
+    dv.pycompat.lower(std.text.join(parts, "\n"))
+}
+
+priv fn bounded(raw: Option<str>, name: str, max: u64) -> Option<str> fails { SearchError } {
+    let .Some(given) = raw else { return .None }
+    let stripped = dv.pycompat.strip(given)
+    let count: u64 = 0
+    for c in stripped.chars() { count += 1 }
+    if count > max { fail refused("$name must be at most $max characters") }
+    if stripped.is_empty() { .None } else { .Some(stripped) }
+}
+
+priv fn edit_distance(left: str, right: str) -> u64 {
+    let target: Vec<std.text.Char> = []
+    for c in right.chars() { target.push(c) }
+    let previous: Vec<u64> = [i for i in 0..target.len() + 1]
+    let row: u64 = 0
+    for c in left.chars() {
+        row += 1
+        let current: Vec<u64> = [row]
+        for column in 0..target.len() {
+            let replaced = previous[column] + (if c == target[column] { 0 } else { 1 })
+            let gap = std.num.min(previous[column + 1], current[column]) + 1
+            current.push(std.num.min(gap, replaced))
+        }
+        previous = move current
+    }
+    previous[target.len()]
+}
+
+priv fn visual_names(visual: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["intent", "render_kind"] {
+        if text_at(visual, key) is .Some(name) { out.push(name.clone()) }
+    }
+    out.append_move(texts_at(visual, "aliases"))
+    out
+}
+
+priv fn find_visual(visuals: Vec<std.json.Value>, needle: str) -> Option<u64> {
+    for key in ["intent", "render_kind"] {
+        for i in 0..visuals.len() {
+            if text_is(visuals[i], key, needle) { return .Some(i) }
+        }
+    }
+    for i in 0..visuals.len() {
+        if texts_at(visuals[i], "aliases").contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn suggestions(visuals: Vec<std.json.Value>, needle: str) -> std.json.Value {
+    let ranked: Vec<Ranked> = []
+    for index in 0..visuals.len() {
+        let distance = std.u64.MAX
+        for name in visual_names(visuals[index]) { distance = std.num.min(distance, edit_distance(needle, name)) }
+        ranked.push(Ranked { distance, index })
+    }
+    ranked.sort_by { a, b => if a.distance == b.distance { a.index.cmp(b.index) } else { a.distance.cmp(b.distance) } }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..std.num.min(ranked.len(), MAX_VISUAL_SUGGESTIONS) {
+        out.push(member_or_null(visuals[ranked[i].index], "intent"))
+    }
+    .List { items: out }
+}
+
+priv fn example_operation(visual: std.json.Value) -> std.json.Value {
+    let authored = if visual.get_view("authoring_supported") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    if !authored || text_is(visual, "intent", "custom_visual") { return .Null }
+    let bindings = std.buf.new<std.json.Value>()
+    if visual.get_view("roles") is .Some(roles) {
+        for role in texts_at(roles, "required") {
+            let binding = std.json.object()
+            binding.push("binding_id", text("b${bindings.len() + 1}"))
+            binding.push("field_name", text("<field or metric for $role>"))
+            binding.push("role", text(role))
+            bindings.push(binding.finish())
+        }
+    }
+    let geometry = std.json.object()
+    geometry.push("x", std.json.Value.from_u64(0))
+    geometry.push("y", std.json.Value.from_u64(0))
+    geometry.push("width", std.json.Value.from_u64(480))
+    geometry.push("height", std.json.Value.from_u64(320))
+    let payload = std.json.object()
+    payload.push("visual_id", text("new-visual"))
+    payload.push("intent", member_or_null(visual, "intent"))
+    payload.push("title", text("New visual"))
+    payload.push("geometry", geometry.finish())
+    payload.push("bindings", .List { items: bindings })
+    let out = std.json.object()
+    out.push("kind", text("add"))
+    out.push("target", text("visual"))
+    out.push("page_id", text("<page_id>"))
+    out.push("name", text("new-visual"))
+    out.push("payload", payload.finish())
+    out.finish()
+}
+
+priv fn visual_detail(root: std.json.Value, visuals: Vec<std.json.Value>, raw: str) -> std.json.Value fails { SearchError } {
+    let needle = dv.pycompat.lower(raw)
+    let out = std.json.object()
+    out.push("schema_version", member_or_null(root, "schema_version"))
+    let .Some(index) = find_visual(visuals, needle) else {
+        out.push("mode", text("not_found"))
+        out.push("intent", text(raw))
+        out.push("suggestions", suggestions(visuals, needle))
+        return out.finish()
+    }
+    let visual = visuals[index].clone()
+    if text_is(visual, "intent", "custom_visual") {
+        let extended = std.json.object()
+        if visual is .Object { keys, values } {
+            for i in 0..keys.len() { extended.push(keys.get(i), values.get(i)) }
+        }
+        extended.push("custom_visual_capabilities", embedded(CUSTOM_VISUAL_CAPABILITIES_JSON)?)
+        visual = extended.finish()
+    }
+    out.push("mode", text("detail"))
+    out.push("visual", visual)
+    out.push("example_operation", example_operation(visual))
+    out.finish()
+}
+
+priv fn visual_search_item(visual: std.json.Value) -> std.json.Value {
+    let roles = member_or_null(visual, "roles")
+    let out = std.json.object()
+    for key in ["intent", "render_kind", "category", "summary"] { out.push(key, member_or_null(visual, key)) }
+    out.push("required_roles", member_or_null(roles, "required"))
+    out.push("optional_roles", member_or_null(roles, "optional"))
+    for key in ["supports_custom_spec", "authoring_supported"] { out.push(key, member_or_null(visual, key)) }
+    out.finish()
+}
+
+priv fn matches_tokens(haystack: str, tokens: Vec<str>) -> bool {
+    for token in tokens {
+        if !haystack.contains(token) { return false }
+    }
+    true
+}
+
+pub fn search_visual_capabilities(query: Option<str>, category: Option<str>, intent: Option<str>, limit: u64) -> std.json.Value fails { SearchError } {
+    if limit < 1 || limit > MAX_VISUAL_SEARCH_LIMIT {
+        fail refused("limit must be between 1 and $MAX_VISUAL_SEARCH_LIMIT")
+    }
+    let wanted = bounded(query, "query", MAX_VISUAL_QUERY_CHARS)? ?? ""
+    let named = bounded(intent, "intent", MAX_VISUAL_INTENT_CHARS)?
+    let group = bounded(category, "category", MAX_VISUAL_QUERY_CHARS)?
+    if group is .Some(name) {
+        if !visual_categories().contains(name) { fail refused("unknown visual category") }
+    }
+    let root = embedded(VISUAL_CAPABILITIES_JSON)?
+    let visuals: Vec<std.json.Value> = []
+    if root.get_view("visuals") is .Some(.List { items }) {
+        for i in 0..items.len() { visuals.push(items.get(i).clone()) }
+    }
+    if named is .Some(name) { return visual_detail(root, visuals, name)? }
+    let tokens = dv.pycompat.split_whitespace(dv.pycompat.lower(wanted))
+    let total: u64 = 0
+    let found = std.buf.new<std.json.Value>()
+    for visual in visuals {
+        let in_group = if group is .Some(name) { text_is(visual, "category", name) } else { true }
+        if in_group && matches_tokens(haystack(visual), tokens) {
+            total += 1
+            if total <= limit { found.push(visual_search_item(visual)) }
+        }
+    }
+    let out = std.json.object()
+    out.push("schema_version", member_or_null(root, "schema_version"))
+    out.push("mode", text("search"))
+    out.push("total", std.json.Value.from_u64(total))
+    out.push("items", .List { items: found })
+    out.push("has_more", .Bool { value: total > limit })
+    out.push("native_vs_custom_rule", member_or_null(root, "native_vs_custom_rule"))
+    out.finish()
+}

@@ -42,6 +42,10 @@ const baselineExceptions = {
 
 const pendingReadoption = {
   'anti-slop/require-readable-spacing': 'off',
+  'vitest/padding-around-after-each-blocks': 'off',
+  'vitest/padding-around-before-each-blocks': 'off',
+  'vitest/padding-around-describe-blocks': 'off',
+  'vitest/padding-around-expect-groups': 'off',
   'promise/always-return': 'off',
   'unicorn/text-encoding-identifier-case': 'off',
   'vitest/prefer-describe-function-title': 'off',
@@ -108,7 +112,7 @@ const antiSlopRules = Object.keys(antiSlop.rules ?? {}).map((rule) => [rule, 'er
 
 export default defineConfig({
   extends: [core, react, antiSlop],
-  ignorePatterns: [...(core.ignorePatterns ?? []), 'dist-pages/**'],
+  ignorePatterns: [...(core.ignorePatterns ?? [])],
   plugins: [...(core.plugins ?? []), 'vitest'],
   jsPlugins: [...antiSlop.jsPlugins, ...gdpRules.jsPlugins],
   overrides: [
@@ -150,10 +154,6 @@ export default defineConfig({
         'max-classes-per-file': 'off',
         'anti-slop/no-unknown-parameters': 'off',
       },
-    },
-    {
-      files: ['src/runtime/index.ts'],
-      rules: { 'oxc/no-barrel-file': 'off' },
     },
     {
       files: ['src/runtime/interpreter.ts'],

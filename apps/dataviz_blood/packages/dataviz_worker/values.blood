@@ -1,0 +1,193 @@
+namespace dv.dataviz_worker
+
+priv struct Record {
+    keys: buf<str>
+    values: buf<std.json.Value>
+}
+
+priv fn record() -> Record { Record { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+
+priv fn put(mut out: Record, key: str, move value: std.json.Value) {
+    out.keys.push(key.clone())
+    out.values.push(move value)
+}
+
+priv fn finished(move out: Record) -> std.json.Value { .Object { keys: out.keys, values: out.values } }
+
+priv fn object(move entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = record()
+    for entry in move entries { put(mut out, entry.0, entry.1) }
+    finished(move out)
+}
+
+priv fn quoted(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+priv fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn counted(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn decimal(value: f64) -> std.json.Value { .Number { value: std.json.Number { text: dv.pycompat.json_float(value) } } }
+
+priv fn listed(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    items.drain_with { move item => out.push(move item) }
+    .List { items: out }
+}
+
+priv fn texts(items: Vec<str>) -> std.json.Value { listed([quoted(item) for item in items]) }
+
+priv fn empty_object() -> std.json.Value { finished(record()) }
+
+priv fn optional_text(value: Option<str>) -> std.json.Value { if value is .Some(content) { quoted(content) } else { .Null } }
+
+priv fn field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+priv fn field_or(value: std.json.Value, key: str, move fallback: std.json.Value) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { found.to_owned() } else { fallback }
+}
+
+priv fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+priv fn text(value: std.json.Value, key: str) -> str { text_field(value, key) ?? "" }
+
+priv fn is_text(value: std.json.Value, key: str, expected: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    let .Some(content) = found.as_str_view() else { return false }
+    content == expected
+}
+
+priv fn is_null_field(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return true }
+    found.is_null()
+}
+
+priv fn is_flag(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    found.as_bool() == .Some(true)
+}
+
+priv fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+priv fn is_filled(value: std.json.Value, key: str) -> bool {
+    let .Some(found) = value.get_view(key) else { return false }
+    dv.pycompat.truthy(found)
+}
+
+priv fn elements(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    if value.get_view(key) is .Some(found) { elements(found) } else { [] }
+}
+
+priv fn size_of(value: std.json.Value, key: str) -> u64 {
+    if value.get_view(key) is .Some(found) && found.is_array() { found.len() } else { 0 }
+}
+
+priv fn list_field(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    if found.is_array() { .Some(elements(found)) } else { .None }
+}
+
+priv fn each(value: std.json.Value, key: str, body: |std.json.Value| -> () fails E) fails { E } {
+    let .Some(found) = value.get_view(key) else { return }
+    let .List { items } = found else { return }
+    for i in 0..items.len() { body(items.get(i))? }
+}
+
+priv fn with(value: std.json.Value, key: str, move content: std.json.Value) -> std.json.Value {
+    let out = record()
+    let slot: Option<std.json.Value> = .Some(move content)
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                if move slot.take() is .Some(fresh) { put(mut out, key, move fresh) }
+            } else {
+                put(mut out, keys.get(i), values.get(i).clone())
+            }
+        }
+    }
+    if move slot.take() is .Some(fresh) { put(mut out, key, move fresh) }
+    finished(move out)
+}
+
+priv fn mapped(value: std.json.Value, key: str, change: |std.json.Value| -> std.json.Value from {} fails E) -> std.json.Value fails { E } {
+    if size_of(value, key) == 0 { return value.clone() }
+    let changed: Vec<std.json.Value> = []
+    each(value, key, { item => changed.push(change(item)?) })?
+    with(value, key, listed(move changed))
+}
+
+priv fn pick(value: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = record()
+    for key in keys {
+        if value.get_view(key) is .Some(found) { put(mut out, key, found.to_owned()) }
+    }
+    finished(move out)
+}
+
+priv fn names_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, values: _ } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out
+}
+
+priv fn among(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted { return true }
+    }
+    false
+}
+
+priv fn split_last(source: str, separator: str) -> Option<(str, str)> {
+    let at = source.rfind(separator) catch { std.NotFound { .. } => return .None }
+    .Some((source[0..at].clone(), source[at + separator.len()..].clone()))
+}
+
+priv fn split_first(source: str, separator: str) -> Option<(str, str)> {
+    let at = source.find(separator) catch { std.NotFound { .. } => return .None }
+    .Some((source[0..at].clone(), source[at + separator.len()..].clone()))
+}
+
+priv fn without_prefix(source: str, prefix: str) -> Option<str> {
+    if source.starts_with(prefix) { .Some(source[prefix.len()..].clone()) } else { .None }
+}
+
+priv fn trimmed(source: str) -> str {
+    let start = source.len()
+    let end: u64 = 0
+    for (at, c) in source.char_indices() {
+        if dv.pycompat.is_space(c) && !(c >= 28 && c <= 31) { continue }
+        if start == source.len() { start = at }
+        end = at + std.text.scalar_len(source.byte(at))
+    }
+    if start >= end { return "" }
+    source[start..end].clone()
+}
+
+priv fn internal(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(message) }
+
+priv fn required(value: std.json.Value, key: str, message: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Some(found) = value.get_view(key) else { fail internal(message) }
+    found.to_owned()
+}
+
+priv fn required_text(value: std.json.Value, key: str, message: str) -> str fails { dv.service_core.ServiceError } {
+    text_field(value, key) ?? fail internal(message)
+}
+
+priv fn required_list(value: std.json.Value, key: str, message: str) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } {
+    list_field(value, key) ?? fail internal(message)
+}

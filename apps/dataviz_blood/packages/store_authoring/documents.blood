@@ -1,0 +1,198 @@
+namespace dv.store_authoring
+
+pub struct CanonicalIr {
+    pub semantic: dv.semantic_authoring.SemanticModel
+    pub presentation: std.json.Value
+    pub interaction: std.json.Value
+}
+
+pub struct IrSnapshot {
+    pub ir: CanonicalIr
+    pub payload: std.json.Value
+    pub checksum: str
+}
+
+pub fn CanonicalIr.parse(
+    semantic: std.json.Value,
+    presentation: std.json.Value,
+    interaction: std.json.Value,
+) -> CanonicalIr fails { dv.semantic_authoring.Invalid } {
+    CanonicalIr {
+        semantic: dv.semantic_authoring.SemanticModel.parse(semantic)?,
+        presentation: dv.semantic_authoring.parse_presentation(presentation)?,
+        interaction: dv.semantic_authoring.parse_interaction(interaction)?,
+    }
+}
+
+pub fn CanonicalIr.payload(ir: CanonicalIr) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("semantic", ir.semantic.to_value())
+    out.put("presentation", ir.presentation.clone())
+    out.put("interaction", ir.interaction.clone())
+    dv.store_platform.stored_numbers(out.finish())
+}
+
+priv fn stored_items(items: [std.json.Value]) -> Vec<std.json.Value> { [dv.store_platform.stored_numbers(item) for item in items] }
+
+pub fn CanonicalIr.normalized(ir: CanonicalIr) -> CanonicalIr {
+    let out = ir.clone()
+    out.semantic.sections = [stored_items(section) for section in ir.semantic.sections]
+    out.presentation = dv.store_platform.stored_numbers(ir.presentation)
+    out.interaction = dv.store_platform.stored_numbers(ir.interaction)
+    out
+}
+
+pub fn CanonicalIr.snapshot(ir: CanonicalIr) -> IrSnapshot fails { dv.service_core.ServiceError } {
+    let payload = ir.payload()
+    let checksum = dv.store_platform.canonical_sha256(payload)?
+    IrSnapshot { ir: ir.clone(), payload, checksum }
+}
+
+priv fn names_of(items: [std.json.Value], key: str) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for i in 0..items.len() { out.insert(dv.semantic_authoring.text(items[i], key).to_owned(), i) }
+    out
+}
+
+priv fn orphans(value: std.json.Value, key: str, known: std.BTreeMap<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for target in dv.semantic_authoring.entries(value, key, []) {
+        if target.as_str() is .Some(name) && !known.contains(name) { out.push(name) }
+    }
+    dv.store_platform.sorted_unique(out)
+}
+
+pub fn validate_cross_ir_consistency(ir: CanonicalIr) fails { dv.service_core.ServiceError } {
+    if dv.semantic_authoring.text(ir.presentation, "doc_id") != dv.semantic_authoring.text(ir.interaction, "doc_id") {
+        fail dv.store_platform.publication_conflict("PresentationIR and InteractionIR belong to different documents.")
+    }
+    try {
+        validate_interaction_targets(ir)?
+        validate_bindings(ir)?
+    } catch { dv.semantic_authoring.Invalid { message } => fail dv.service_core.ServiceError.bad_request(message) }
+}
+
+priv fn inconsistent(message: str) -> dv.semantic_authoring.Invalid { dv.semantic_authoring.Invalid { message: message.clone() } }
+
+priv fn validate_interaction_targets(ir: CanonicalIr) fails { dv.semantic_authoring.Invalid } {
+    let presented = dv.semantic_authoring.entries(ir.presentation, "pages", [])
+    let pages = names_of(presented, "page_id")
+    let orphan_pages: Vec<str> = []
+    for page in dv.semantic_authoring.entries(ir.interaction, "pages", []) {
+        let id = dv.semantic_authoring.text(page, "page_id").to_owned()
+        if !pages.contains(id) { orphan_pages.push(id) }
+    }
+    if !orphan_pages.is_empty() {
+        let listed = dv.semantic_authoring.py_str_list(dv.store_platform.sorted_unique(orphan_pages))
+        fail inconsistent("InteractionIR references nonexistent presentation page(s): $listed")
+    }
+    for page in dv.semantic_authoring.entries(ir.interaction, "pages", []) {
+        let .Some(position) = pages.get_cloned(dv.semantic_authoring.text(page, "page_id")) else { continue }
+        let visuals = names_of(dv.semantic_authoring.entries(presented[position], "visuals", []), "visual_id")
+        validate_page_targets(page, pages, visuals)?
+    }
+}
+
+priv fn validate_page_targets(
+    page: std.json.Value,
+    pages: std.BTreeMap<str, u64>,
+    visuals: std.BTreeMap<str, u64>,
+) fails { dv.semantic_authoring.Invalid } {
+    for filter in dv.semantic_authoring.entries(page, "filters", []) {
+        let orphan = orphans(filter, "target_visual_ids", visuals)
+        if !orphan.is_empty() {
+            let id = dv.semantic_authoring.py_str(dv.semantic_authoring.text(filter, "filter_id"))
+            fail inconsistent("Filter $id references nonexistent visual(s): ${dv.semantic_authoring.py_str_list(orphan)}")
+        }
+    }
+    for rule in dv.semantic_authoring.entries(page, "cross_filters", []) {
+        let source = dv.semantic_authoring.text(rule, "source_visual_id")
+        if !visuals.contains(source) {
+            fail inconsistent("Cross filter references nonexistent source visual ${dv.semantic_authoring.py_str(source)}")
+        }
+        let orphan = orphans(rule, "target_visual_ids", visuals)
+        if !orphan.is_empty() {
+            fail inconsistent("Cross filter references nonexistent target visual(s): ${dv.semantic_authoring.py_str_list(orphan)}")
+        }
+    }
+    for drill in dv.semantic_authoring.entries(page, "drills", []) {
+        let target = dv.semantic_authoring.text(drill, "target_visual_id")
+        if !visuals.contains(target) {
+            fail inconsistent("Drill references nonexistent target visual ${dv.semantic_authoring.py_str(target)}")
+        }
+        let through = dv.semantic_authoring.text(drill, "drill_through_page_id")
+        if through != "" && !pages.contains(through) {
+            fail inconsistent("Drill references nonexistent drill_through_page_id ${dv.semantic_authoring.py_str(through)}")
+        }
+    }
+    for tooltip in dv.semantic_authoring.entries(page, "tooltips", []) {
+        let source = dv.semantic_authoring.text(tooltip, "source_visual_id")
+        if !visuals.contains(source) {
+            fail inconsistent("Tooltip references nonexistent source visual ${dv.semantic_authoring.py_str(source)}")
+        }
+    }
+}
+
+priv fn add_name(mut counts: std.BTreeMap<str, u64>, name: str) {
+    counts.insert(name.clone(), (counts.get_cloned(name) ?? 0) + 1)
+}
+
+priv fn validate_bindings(ir: CanonicalIr) fails { dv.semantic_authoring.Invalid } {
+    let named = names_of(ir.semantic.section(.Metric), "name")
+    for parameter in ir.semantic.section(.Parameter) { named.insert(dv.semantic_authoring.text(parameter, "name").to_owned(), 0) }
+    let fields = std.BTreeMap.new<str, u64>()
+    for entity in ir.semantic.section(.Entity) {
+        for field in dv.semantic_authoring.entries(entity, "fields", []) {
+            let name = dv.semantic_authoring.text(field, "name").to_owned()
+            add_name(mut fields, "${dv.semantic_authoring.text(entity, "name")}.$name")
+            add_name(mut fields, name)
+        }
+    }
+    if named.is_empty() && fields.is_empty() { return }
+    for page in dv.semantic_authoring.entries(ir.presentation, "pages", []) {
+        for visual in dv.semantic_authoring.entries(page, "visuals", []) {
+            for binding in dv.semantic_authoring.entries(visual, "bindings", []) {
+                let field = dv.semantic_authoring.text(binding, "field_name")
+                if field == "" || named.contains(field) || fields.get_cloned(field) == .Some(1) { continue }
+                let id = dv.semantic_authoring.py_str(dv.semantic_authoring.text(visual, "visual_id"))
+                fail inconsistent("Visual $id references nonexistent semantic field or metric ${dv.semantic_authoring.py_str(field)}")
+            }
+        }
+    }
+}
+
+priv fn object_document(value: Option<std.json.Value>) -> std.json.Value fails { dv.service_core.ServiceError } {
+    if value is .Some(found) && found.is_object() { return found.clone() }
+    fail dv.store_platform.publication_conflict("The target version does not contain a complete canonical three-IR snapshot.")
+}
+
+pub fn canonical_ir_snapshot(
+    semantic: Option<std.json.Value>,
+    presentation: Option<std.json.Value>,
+    interaction: Option<std.json.Value>,
+) -> IrSnapshot fails { dv.service_core.ServiceError } {
+    let documents = [object_document(semantic)?, object_document(presentation)?, object_document(interaction)?]
+    let ir = CanonicalIr.parse(documents[0], documents[1], documents[2]) catch {
+        _ => fail dv.store_platform.publication_conflict("The target version contains an invalid canonical IR snapshot."),
+    }
+    validate_cross_ir_consistency(ir) catch {
+        problem => fail dv.store_platform.publication_conflict("Canonical IR cross-references are inconsistent: ${problem.message}"),
+    }
+    ir.snapshot()?
+}
+
+pub fn materialize_authoring_candidate(
+    base: CanonicalIr,
+    semantic_ops: [dv.semantic_authoring.Operation],
+    presentation_ops: [dv.semantic_authoring.PresentationOperation],
+    interaction_ops: [dv.semantic_authoring.InteractionOperation],
+) -> CanonicalIr fails { dv.service_core.ServiceError } {
+    let budget = dv.semantic_authoring.DEFAULT_BUDGET
+    try {
+        CanonicalIr {
+            semantic: dv.semantic_authoring.materialize(base.semantic, semantic_ops, budget)?,
+            presentation: dv.semantic_authoring.materialize_presentation(base.presentation, presentation_ops, budget)?,
+            interaction: dv.semantic_authoring.materialize_interactions(base.interaction, interaction_ops, budget)?,
+        }
+    } catch { problem => fail dv.service_core.ServiceError.bad_request(problem.message) }
+}

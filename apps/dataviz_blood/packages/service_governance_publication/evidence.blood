@@ -1,0 +1,154 @@
+namespace dv.service_governance_publication
+
+priv fn member(entry: std.json.Value, key: str) -> view std.json.Value from entry fails { DomainError } {
+    let .Some(value) = entry.get_view(key) else { fail domain("KeyError", key) }
+    value
+}
+
+priv fn subscript(value: std.json.Value, key: str) -> view std.json.Value from value fails { Rejected, DomainError } {
+    if !value.is_object() { fail rejected("unsupported_evidence_shape") }
+    member(value, key)?
+}
+
+priv fn is_row_count(value: std.json.Value) -> bool {
+    let .Number { value: number } = value else { return false }
+    !dv.pycompat.is_float_text(number.text) && !number.text.starts_with("-")
+}
+
+priv fn is_filled_text(value: std.json.Value) -> bool { value is .Str { value: content } && !content.is_empty() }
+
+priv fn source_entry(entry: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    if !entry.is_object() { fail rejected("unsupported_source_shape") }
+    let total_rows = member(entry, "total_rows")?
+    if !is_row_count(total_rows) { fail value_error("total_rows must be a non-negative integer") }
+    let datasource = member(entry, "datasource")?
+    let dataset_name = member(entry, "dataset_name")?
+    if !is_filled_text(datasource) || !is_filled_text(dataset_name) {
+        fail value_error("datasource and dataset_name must be non-empty strings")
+    }
+    let manifest = sha256_field(member(entry, "manifest_sha256")?, "manifest_sha256")?
+    let logical = sha256_field(member(entry, "logical_content_sha256")?, "logical_content_sha256")?
+    let schema = sha256_field(member(entry, "schema_sha256")?, "schema_sha256")?
+    let out = std.json.object()
+    out.push("datasource", datasource)
+    out.push("dataset_name", dataset_name)
+    out.push("manifest_sha256", text(manifest))
+    out.push("logical_content_sha256", text(logical))
+    out.push("total_rows", total_rows)
+    out.push("schema_sha256", text(schema))
+    out.finish()
+}
+
+priv fn evidence(status: str, immutable: bool, binding: std.json.Value, sources: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("evidence_version", std.json.Value.from_u64(1))
+    out.push("status", text(status))
+    out.push("immutable", .Bool { value: immutable })
+    out.push("dataset_binding_sha256", binding)
+    out.push("sources", sources)
+    out.finish()
+}
+
+priv fn data_evidence(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "dataset_binding_sha256", "has_legacy_data", "sources_present", "sources"])?
+    let raw = field(request, "dataset_binding_sha256")?
+    if raw is .Null {
+        if boolean(request, "sources_present")? { fail value_error("unbound data evidence cannot list managed sources") }
+        let status = if boolean(request, "has_legacy_data")? { "legacy_unbound" } else { "absent" }
+        return evidence(status, false, .Null, empty_list())
+    }
+    let binding = sha256_field(raw, "dataset_binding_sha256")?
+    let .List { items } = field(request, "sources")? else { fail rejected("bad_sources") }
+    let sources = std.BTreeMap.new<str, std.json.Value>()
+    let duplicated = false
+    for i in 0..items.len() {
+        let entry = source_entry(items.get(i))?
+        let name = string(entry, "datasource")?
+        if sources.contains(name) { duplicated = true }
+        sources.insert(name, entry)
+    }
+    if duplicated { fail value_error("duplicate datasource in data evidence") }
+    let normalized = std.buf.new<std.json.Value>()
+    for (_, entry) in sources.entries_cloned() { normalized.push(entry.clone()) }
+    evidence("managed", true, text(binding), .List { items: normalized })
+}
+
+priv fn sources_by_name(data: std.json.Value) -> std.BTreeMap<str, std.json.Value> fails { Rejected, DomainError } {
+    let .List { items } = subscript(data, "sources")? else { fail rejected("unsupported_evidence_shape") }
+    let out = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..items.len() {
+        let .Some(name) = subscript(items.get(i), "datasource")?.as_str() else { fail rejected("unsupported_datasource_key") }
+        out.insert(name, items.get(i).clone())
+    }
+    out
+}
+
+priv fn changed_fields(before: std.json.Value, after: std.json.Value) -> Vec<str> fails { Rejected, DomainError } {
+    let changed: Vec<str> = []
+    for key in ["dataset_name", "manifest_sha256", "logical_content_sha256", "total_rows", "schema_sha256"] {
+        let left = subscript(before, key)?
+        let right = subscript(after, key)?
+        if !python_equal(left, right) { changed.push(key.clone()) }
+    }
+    changed
+}
+
+priv fn change(name: str, label: str, fields: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("datasource", text(name))
+    out.push("change", text(label))
+    out.push("changed_fields", text_list(fields))
+    out.finish()
+}
+
+priv fn comparison(label: str, sources: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("comparison", text(label))
+    out.push("sources", sources)
+    out.finish()
+}
+
+priv fn is_managed(data: std.json.Value) -> bool fails { Rejected, DomainError } {
+    subscript(data, "status")? is .Str { value: status } && status == "managed"
+}
+
+priv fn data_changes(base: std.json.Value, target: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    let initial = base is .Null
+    if !is_managed(target)? { return comparison("unverifiable", empty_list()) }
+    if !initial && !is_managed(base)? { return comparison("unverifiable", empty_list()) }
+    let before = if initial { std.BTreeMap.new<str, std.json.Value>() } else { sources_by_name(base)? }
+    let after = sources_by_name(target)?
+    let names = std.BTreeSet.new<str>()
+    for (name, _) in before.entries_cloned() { let _ = names.insert(name.clone()) }
+    for (name, _) in after.entries_cloned() { let _ = names.insert(name.clone()) }
+    let changes = std.buf.new<std.json.Value>()
+    for name in names.to_vec_cloned() {
+        let old: Option<std.json.Value> = before.get_cloned(name)
+        let new: Option<std.json.Value> = after.get_cloned(name)
+        let .Some(left) = old else {
+            changes.push(change(name, "added", []))
+            continue
+        }
+        let .Some(right) = new else {
+            changes.push(change(name, "removed", []))
+            continue
+        }
+        let fields = changed_fields(left, right)?
+        changes.push(change(name, if fields.is_empty() { "unchanged" } else { "modified" }, fields))
+    }
+    comparison(if initial { "initial" } else { "verified" }, .List { items: changes })
+}
+
+priv fn version_diff(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "base_ir_present", "base_version_present", "base_data", "target_data"])?
+    let ir_present = boolean(request, "base_ir_present")?
+    let version_present = boolean(request, "base_version_present")?
+    let base = field(request, "base_data")?
+    if ir_present != version_present || version_present == (base is .Null) {
+        fail value_error("base IR, version and data evidence must be all present or all absent")
+    }
+    let out = std.json.object()
+    out.push("review_version", std.json.Value.from_u64(2))
+    out.push("data_changes", data_changes(base, field(request, "target_data")?)?)
+    out.finish()
+}

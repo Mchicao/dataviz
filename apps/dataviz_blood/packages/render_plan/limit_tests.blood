@@ -1,0 +1,125 @@
+namespace dv.render_plan
+
+priv fn refuses(from: str, to: str) -> bool fails { Failure } {
+    let source = snapshot("table", "{}", "region")
+    if !source.contains(from) { fail failure("the text to replace is absent") }
+    refused(source.replace(from, to))?
+}
+
+priv fn failure_of(source: str) -> str fails { Failure } {
+    let value = json(source)?
+    try {
+        compile(value)?
+        "ok"
+    } catch { Failure { message } => message }
+}
+
+test "closed shapes and types are required everywhere" {
+    for (from, to) in [
+        ("\"visual_id\":\"regions\"", "\"visual_id\":\" \""), ("\"visual_id\":\"regions\"", "\"visual_id\":1"), ("\"z_index\":0", "\"z_index\":-1"),
+        ("\"z_index\":0", "\"z_index\":0.5"), ("\"width\":400.0", "\"width\":\"400\""), ("\"layout_mode\":\"tiled\"", "\"layout_mode\":null"),
+        ("\"is_visible\":true", "\"is_visible\":1"), ("\"properties\":{}", "\"properties\":{\"script\":1}"), ("\"role\":\"row\"", "\"role\":null"),
+        ("\"format_string\":null", "\"format_string\":1"), ("\"aggregation\":null,", ""), ("\"schema_version\":\"2.0.0\"", "\"schema_version\":\"2.0.1\""),
+        ("dataviz.render_plan.v1", "dataviz.render_plan.v2"), ("\"casefold\":{}", "\"casefold\":{\"a\":1}"), ("\"casefold\":{}", "\"casefold\":[]"),
+        ("\"repr_escapes\":{}", "\"repr_escapes\":{\"ab\":\"x\"}"), ("\"repr_escapes\":{}", "\"repr_escapes\":{\"a\":1}"), ("\"parameters\":[]", "\"parameters\":[{}]"),
+        ("\"metrics\":[]", "\"metrics\":null"), ("\"pages\":[", "\"pages\":[1,"),
+    ] {
+        assert refuses(from, to)?
+    }
+    assert !refuses("\"repr_escapes\":{}", "\"repr_escapes\":{\"é\":\"x\"}")?
+}
+
+priv fn shape(key: str, entry: str) -> str fails { Failure } {
+    let empty = "{\"page_id\":\"summary\",\"filters\":[],\"cross_filters\":[],\"drills\":[],\"navigations\":[],\"selections\":[],\"tooltips\":[]}"
+    let filled = empty.replace("\"$key\":[]", "\"$key\":[$entry]")
+    failure_of(snapshot("table", "{}", "region").replace("\"interaction\":null", "\"interaction\":{\"global_filters\":[],\"pages\":[$filled]}"))?
+}
+
+test "interactions need a presentation and closed items" {
+    let empty = "{\"global_filters\":[],\"pages\":[]}"
+    assert failure_of(plain().replace("\"interaction\":null", "\"interaction\":$empty"))? == "compile requires presentation when interaction is provided"
+    let rule = "{\"rule_id\":\"r\",\"source_visual_id\":\"regions\",\"target_visual_ids\":[\"regions\"],\"behavior\":\"filter\"}"
+    assert shape("cross_filters", rule)? == "ok"
+    assert shape("cross_filters", rule.replace("\"filter\"", "\"zoom\""))? == "behavior"
+    assert shape("cross_filters", rule.replace("[\"regions\"]", "[1]"))? == "target"
+    let action = "{\"action_id\":\"a\",\"trigger_source_id\":\"regions\",\"target_page_id\":null,\"kind\":\"page_nav\"}"
+    assert shape("navigations", action)? == "ok"
+    assert shape("navigations", action.replace("null", "1"))? == "string required"
+    assert shape("navigations", action.replace("\"kind\":\"page_nav\"", "\"kind\":null"))? == "string required"
+    assert shape("tooltips", "{\"tooltip_id\":\"t\",\"x\":1}")? == "closed shape"
+}
+
+priv fn nested(levels: u64) -> str {
+    let open = node("func", "abs", "", "", "@").split("@")
+    "${open[0].repeat(levels)}${node("literal", "", "", "", "")}${open[1].repeat(levels)}"
+}
+
+priv fn with_metric(expression: str) -> str fails { Failure } {
+    failure_of(plain().replace("\"metrics\":[]", "\"metrics\":[${metric("m", "", expression)}]"))?
+}
+
+test "expression depth and kinds are bounded" {
+    assert with_metric(nested(52))? == "ok"
+    assert with_metric(nested(53))? == "expression depth"
+    assert with_metric(node("script", "", "", "", ""))? == "expression kind"
+}
+
+priv fn crowd(count: u64) -> str fails { Failure } {
+    let one = "{\"name\":\"p\"}"
+    failure_of(plain().replace("\"parameters\":[]", "\"parameters\":[${"$one,".repeat(count - 1)}$one]"))?
+}
+
+priv fn bound(count: u64) -> str fails { Failure } {
+    let binding = bind("region", "row", "", "")
+    failure_of(source_of(formatted("table", "${"$binding,".repeat(count - 1)}$binding")))?
+}
+
+test "collections are bounded" {
+    assert crowd(4096)? == "ok"
+    assert crowd(4097)? == "collection bound"
+    assert bound(1024)? == "ok"
+    assert bound(1025)? == "collection bound"
+}
+
+test "numbers and strings are bounded" {
+    assert failure_of("[1${"0".repeat(1023)}]")? == "object required"
+    assert failure_of("[1${"0".repeat(1024)}]")? == "number budget"
+    assert unparsed("[1${"0".repeat(1024)}]")
+    assert unparsed("[1e999]")
+    assert !unparsed("[1e308,-1e308]")
+    assert !unparsed("[\"${"a".repeat(MAX_STRING)}\"]")
+    assert unparsed("[\"${"a".repeat(MAX_STRING + 1)}\"]")
+    assert unparsed("{\"${"a".repeat(MAX_STRING + 1)}\":1}")
+    for input in ["", " ", "[1,]", "[1]]", "[\"a]", "[\"\\ud800\"]", "{\"a\" 1}", "NaN"] { assert unparsed(input) }
+}
+
+test "the compilation budget is spent and remembered" {
+    let budget = Budget { remaining: 1, exhausted: false }
+    visit(mut budget, MAX_COMPILE_DEPTH)?
+    let failed = false
+    visit(mut budget, 0) catch { Failure { .. } => { failed = true } }
+    assert failed && budget.exhausted
+    let deep = Budget { remaining: 9, exhausted: false }
+    failed = false
+    visit(mut deep, MAX_COMPILE_DEPTH + 1) catch { Failure { .. } => { failed = true } }
+    assert failed && deep.exhausted
+}
+
+test "duplicate and hidden visuals" {
+    let source = snapshot("table", "{}", "region")
+    let hidden = compiled(source.replace("\"is_visible\":true", "\"is_visible\":false"))?
+    assert shows(hidden, "visuals", "[]")?
+    assert reason_of(hidden) == "visual is authored hidden and cannot be represented as a rendered visual"
+    let start = source.find("{\"visual_id\"")?
+    let end = source.find("]}]},\"interaction\"")?
+    let visual = source[start..end].clone()
+    assert failure_of(source.replace(visual, "$visual,$visual"))? == "empty or duplicate visual name"
+}
+
+test "names are quoted like Python" {
+    let escapes = std.BTreeMap.new<str, str>()
+    escapes.insert("\u{200b}", "\\u200b")
+    assert py_repr("it's", escapes) == "\"it's\""
+    assert py_repr("it's \"x\"", escapes) == "'it\\'s \"x\"'"
+    assert py_repr("a\\\n\r\t\u{1}\u{7f}\u{85}\u{200b}é", escapes) == "'a\\\\\\n\\r\\t\\x01\\x7f\\x85\\u200bé'"
+}

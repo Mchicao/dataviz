@@ -1,0 +1,154 @@
+namespace dv.dataviz_worker
+
+priv const MAX_DECIMAL: u64 = 64
+
+priv fn pair(tag: str, move payload: std.json.Value) -> std.json.Value { listed([quoted(tag), move payload]) }
+
+priv fn tagged(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    match value {
+        .Null => pair("null", .Null),
+        .Bool { value: set } => pair("boolean", flag(set)),
+        .Str { value: content } => pair("string", quoted(content)),
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return pair("integer", quoted(if number.text == "-0" { "0" } else { number.text })) }
+            let .Some(parsed) = value.as_f64() else { fail internal("Nonfinite number is unsupported.") }
+            if !parsed.is_finite() { fail internal("Nonfinite number is unsupported.") }
+            let shown = dv.pycompat.float_repr(parsed)
+            if shown.len() > MAX_DECIMAL { fail internal("Decimal value exceeds length limit.") }
+            pair("decimal", quoted(shown))
+        }
+        .List { items: entries } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..entries.len() { out.push(tagged(entries.get(i))?) }
+            pair("sequence", listed(move out))
+        }
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..keys.len() { out.push(listed([pair("string", quoted(keys.get(i))), tagged(values.get(i))?])) }
+            pair("mapping", listed(move out))
+        }
+    }
+}
+
+priv fn tagged_tuple(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for item in elements(value) { out.push(tagged(item)?) }
+    pair("tuple", listed(move out))
+}
+
+priv fn payload_text(payload: std.json.Value, message: str) -> str fails { dv.service_core.ServiceError } { payload.as_str() ?? fail internal(message) }
+
+priv fn number_from(raw: str, message: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    dv.service_migration.parse_json(raw) catch { _ => fail internal(message) }
+}
+
+priv fn is_whole_text(raw: str) -> bool {
+    let digits = without_prefix(raw, "-") ?? raw.clone()
+    if digits.is_empty() || raw == "-0" || (digits.len() > 1 && digits.starts_with("0")) { return false }
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn untagged_list(payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .List { items: entries } = payload else { fail internal("Tagged sequence payload invalid.") }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..entries.len() { out.push(untagged(entries.get(i))?) }
+    .List { items: out }
+}
+
+priv fn untagged_name(value: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let key = untagged(value)?
+    key.as_str() ?? dv.pycompat.scalar_text(key) ?? fail internal("Tagged mapping key must be a scalar.")
+}
+
+priv fn untagged_mapping(payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .List { items: entries } = payload else { fail internal("Tagged mapping payload invalid.") }
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..entries.len() {
+        let entry = entries.get(i)
+        if !entry.is_array() || entry.len() != 2 { fail internal("Tagged mapping entry invalid.") }
+        let .List { items: sides } = entry else { fail internal("Tagged mapping entry invalid.") }
+        let name = untagged_name(sides.get(0))?
+        let value = untagged(sides.get(1))?
+        let place = places.get_cloned(name) ?? values.len()
+        if place < values.len() {
+            values[place] = move value
+        } else {
+            values.push(move value)
+            places.insert(name.clone(), place)
+            names.push(move name)
+        }
+    }
+    let out = record()
+    let at: u64 = 0
+    values.drain_with { move value =>
+        put(mut out, names[at], move value)
+        at += 1
+    }
+    finished(move out)
+}
+
+priv fn untagged(value: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .List { items: sides } = value else { fail internal("Tagged value expected.") }
+    if sides.len() != 2 { fail internal("Tagged value expected.") }
+    let tag = payload_text(sides.get(0), "Tagged value tag must be a string.")?
+    let payload = sides.get(1)
+    match tag {
+        "null" => {
+            if !payload.is_null() { fail internal("Unknown tagged value tag.") }
+            .Null
+        }
+        "boolean" => {
+            if !payload.is_bool() { fail internal("Tagged boolean payload invalid.") }
+            payload.clone()
+        }
+        "string" => quoted(payload_text(payload, "Tagged string payload invalid.")?),
+        "integer" => {
+            let raw = payload_text(payload, "Tagged integer payload invalid.")?
+            if !is_whole_text(raw) { fail internal("Tagged integer encoding invalid.") }
+            number_from(raw, "Tagged integer parse failed.")?
+        }
+        "decimal" => {
+            let raw = payload_text(payload, "Tagged decimal payload invalid.")?
+            let .Ok(parsed) = (try std.num.parse_f64(raw)) else { fail internal("Tagged decimal encoding invalid.") }
+            if !parsed.is_finite() || raw.len() > MAX_DECIMAL { fail internal("Tagged decimal encoding invalid.") }
+            number_from(dv.pycompat.float_repr(parsed), "Tagged decimal parse failed.")?
+        }
+        "sequence" | "tuple" => untagged_list(payload)?,
+        "mapping" => untagged_mapping(payload)?,
+        _ => fail internal("Unknown tagged value tag."),
+    }
+}
+
+priv fn recoded(expression: std.json.Value, is_encoding: bool) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let .Object { keys, values } = expression else { fail internal("Expression must be an object.") }
+    let out = record()
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if key == "value" {
+            put(mut out, key, if is_encoding { tagged(values.get(i))? } else { untagged(values.get(i))? })
+        } else if key == "children" {
+            let .List { items: found } = values.get(i) else { fail internal("Expression children must be an array.") }
+            let children: Vec<std.json.Value> = []
+            for c in 0..found.len() { children.push(recoded(found.get(c), is_encoding)?) }
+            put(mut out, key, listed(move children))
+        } else {
+            put(mut out, key, values.get(i).clone())
+        }
+    }
+    finished(move out)
+}
+
+priv fn tag_expression(expression: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { recoded(expression, true)? }
+
+priv fn decode_expression(expression: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } { recoded(expression, false)? }
+
+priv fn untagged_values(value: std.json.Value, message: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let out: Vec<std.json.Value> = []
+    for item in required_list(value, "values", message)? { out.push(untagged(item)?) }
+    listed(move out)
+}

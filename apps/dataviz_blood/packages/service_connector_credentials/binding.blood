@@ -1,0 +1,185 @@
+namespace dv.service_connector_credentials
+
+priv const NONCE_BYTES: i64 = 12
+priv const KEY_LENGTH_ERROR: str = "DATAVIZ_CONNECTOR_CREDENTIALS_KEY must decode to exactly 32 bytes"
+priv const KEY_ENCODING_ERROR: str = "DATAVIZ_CONNECTOR_CREDENTIALS_KEY must be base64-encoded 32 bytes"
+
+priv fn is_base64_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '+' || c == '/' }
+
+priv fn base64_key_error(raw: str) -> Option<str> {
+    if raw.len() % 4 != 0 { return .Some(KEY_ENCODING_ERROR.clone()) }
+    if raw.is_empty() { return .Some(KEY_LENGTH_ERROR.clone()) }
+    let padding: u64 = if raw.ends_with("==") { 2 } else if raw.ends_with("=") { 1 } else { 0 }
+    for i in 0..raw.len() - padding {
+        if !is_base64_byte(raw.byte(i)) { return .Some(KEY_ENCODING_ERROR.clone()) }
+    }
+    if raw.len() / 4 * 3 - padding != 32 { return .Some(KEY_LENGTH_ERROR.clone()) }
+    .None
+}
+
+priv fn validate_base64_key(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "raw"])?
+    if base64_key_error(string(request, "raw", MAX_STRING)?) is .Some(message) { return value_error(message) }
+    let result = std.json.object()
+    result.push("valid", .Bool { value: true })
+    result.push("decoded_len", std.json.Value.from_u64(32))
+    ok(move result)
+}
+
+priv fn validate_cipher_keys(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "keys", "active_key_id"])?
+    let .List { items } = field(request, "keys")? else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("item_budget") }
+    let active = field(request, "active_key_id")?.as_str()
+    let found_active = false
+    let all_valid = true
+    for i in 0..items.len() {
+        let .Some(id) = items.get(i).at_view(0) else { fail rejected("bad_key_entry") }
+        let .Some(length) = items.get(i).at_view(1) else { fail rejected("bad_key_entry") }
+        if items.get(i).len() != 2 { fail rejected("bad_key_entry") }
+        if !id.is_null() && !id.is_str() { fail rejected("bad_key_id") }
+        let name = id.as_str() ?? ""
+        if name.len() > MAX_STRING { fail rejected("string_budget") }
+        if id.is_str() && active is .Some(wanted) && wanted == name { found_active = true }
+        let .Some(size) = length.as_i64() else { fail rejected("bad_key_len") }
+        if name.is_empty() || size != 32 { all_valid = false }
+    }
+    if !found_active { return value_error("active key id must be present in the key set") }
+    if !all_valid { return value_error("master keys must be exactly 32 bytes with a non-empty id") }
+    let result = std.json.object()
+    result.push("valid", .Bool { value: true })
+    ok(move result)
+}
+
+priv fn scope_id(value: std.json.Value, label: str) -> str fails { InvalidValue } {
+    if value.as_str() is .Some(found) {
+        let count = char_count(found)
+        if count >= 1 && count <= 200 && is_trimmed(found) { return found }
+    }
+    fail InvalidValue { message: "$label must be a non-blank identifier of at most 200 characters" }
+}
+
+priv fn format_aad(tenant_id: str, source_id: str) -> str { "connector-credentials/v1:$tenant_id:$source_id" }
+
+priv fn aad_result(tenant_id: str, source_id: str) -> std.json.ObjectBuilder {
+    let result = std.json.object()
+    result.push("aad", text(format_aad(tenant_id, source_id)))
+    result
+}
+
+priv fn build_aad(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "tenant_id", "source_id"])?
+    let tenant_id = string(request, "tenant_id", MAX_STRING)?
+    ok(aad_result(tenant_id, string(request, "source_id", MAX_STRING)?))
+}
+
+priv fn decrypt_envelope(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    let tenant_id = string(request, "tenant_id", MAX_STRING)?
+    let source_id = string(request, "source_id", MAX_STRING)?
+    let key_id = string(request, "key_id", MAX_STRING)?
+    let known = string_list(request, "known_key_ids")?
+    let is_bytes = boolean(request, "blob_is_bytes")?
+    let length = integer(request, "blob_len")?
+    if !known.contains(key_id) || !is_bytes || length <= NONCE_BYTES {
+        let out = envelope("credential_decryption_error")
+        out.push("error_class", text("CredentialDecryptionError"))
+        return out.finish()
+    }
+    let result = aad_result(tenant_id, source_id)
+    result.push("nonce_bytes", std.json.Value.from_i64(NONCE_BYTES))
+    ok(move result)
+}
+
+priv fn validate_decrypt_envelope(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "tenant_id", "source_id", "key_id", "known_key_ids", "blob_is_bytes", "blob_len",
+    ])?
+    decrypt_envelope(request)?
+}
+
+priv fn prepare_save(request: std.json.Value) -> std.json.Value fails { Rejected, InvalidValue } {
+    require_keys(request, ["protocol", "op", "has_cipher", "tenant_id", "project_id", "source_id"])?
+    if !boolean(request, "has_cipher")? {
+        let message = "Connector credential encryption is not configured."
+        return sanitized_error(503, "CONNECTOR_CREDENTIALS_KEY_MISSING", message)
+    }
+    let tenant_id = string(request, "tenant_id", MAX_STRING)?
+    scope_id(field(request, "project_id")?, "project_id")?
+    let source_id = scope_id(field(request, "source_id")?, "source_id")?
+    if source_id == "trello" || source_id == "datadog" {
+        let message = "The $source_id connector needs more than one secret, and multi-secret connector authentication is not supported yet."
+        return sanitized_error(400, "CONNECTOR_MULTI_SECRET_UNSUPPORTED", message)
+    }
+    ok(aad_result(tenant_id, source_id))
+}
+
+priv fn prepare_resolve(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "has_cipher", "has_record", "tenant_id", "source_id", "key_id", "known_key_ids",
+        "blob_is_bytes", "blob_len",
+    ])?
+    let has_cipher = boolean(request, "has_cipher")?
+    let has_record = boolean(request, "has_record")?
+    if !has_cipher || !has_record {
+        let message = "Enterprise source credentials are not resolvable yet."
+        return sanitized_error(409, "REFRESH_CONNECTOR_UNRESOLVED", message)
+    }
+    decrypt_envelope(request)?
+}
+
+priv fn next_binding_generation(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "current_generation"])?
+    let current = field(request, "current_generation")?.as_i64() ?? -1
+    if current < 0 { return value_error("binding generation must be a non-negative integer") }
+    if current == std.i64.MAX { return value_error("binding generation overflow") }
+    let result = std.json.object()
+    result.push("generation", std.json.Value.from_i64(current + 1))
+    ok(move result)
+}
+
+priv fn read_reader_lists(request: std.json.Value) -> Vec<Vec<str>> fails { Rejected } {
+    let .List { items } = field(request, "document_readers")? else { fail rejected("bad_array_field") }
+    if items.len() > MAX_ITEMS { fail rejected("item_budget") }
+    let out: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        if !items.get(i).is_array() { fail rejected("bad_array_item") }
+        out.push(strings(items.get(i))?)
+    }
+    out
+}
+
+priv fn stale(message: str) -> std.json.Value { sanitized_error(409, "CONNECTOR_BINDING_STALE", message) }
+
+priv fn validate_binding_commit(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, [
+        "protocol", "op", "expected_generation", "current_generation", "credential_present", "allowed_principals",
+        "document_readers",
+    ])?
+    let expected = field(request, "expected_generation")?.as_i64() ?? -1
+    let current = field(request, "current_generation")?.as_i64() ?? -1
+    let is_present = boolean(request, "credential_present")?
+    let is_restricted = !field(request, "allowed_principals")?.is_null()
+    let allowed = std.BTreeSet.new<str>()
+    if is_restricted {
+        for name in string_list(request, "allowed_principals")? { allowed.insert(name.clone()) }
+    }
+    let documents = read_reader_lists(request)?
+    if expected < 1 { return value_error("expected binding generation must be a positive integer") }
+    if current < 0 { return value_error("current binding generation must be a non-negative integer") }
+    if !is_present || expected != current {
+        return stale("Connector credential binding generation is stale or revoked.")
+    }
+    if is_restricted {
+        for readers in documents {
+            for reader in readers {
+                if !allowed.contains(reader) {
+                    return stale("Document readers exceed the current connector reader ACL.")
+                }
+            }
+        }
+    }
+    let result = std.json.object()
+    result.push("valid", .Bool { value: true })
+    result.push("generation", std.json.Value.from_i64(current))
+    ok(move result)
+}

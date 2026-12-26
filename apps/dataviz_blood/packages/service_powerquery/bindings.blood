@@ -1,0 +1,143 @@
+namespace dv.service_powerquery
+
+priv const MAX_LEADING_VALUES: u64 = 16
+
+priv struct Waiting {
+    scope: u64
+    name: str
+    node: u64
+}
+
+priv enum Lead {
+    Ready
+    Pending { scope: u64, name: str }
+    Deeper { node: u64 }
+    Unknown
+}
+
+priv fn Evaluator.begin(mut e: Evaluator, scope: u64, name: str, node: u64) -> Waiting {
+    e.scopes[scope].bindings.insert(name.clone(), Binding { node, progress: .Evaluating, value: .None })
+    Waiting { scope, name: name.clone(), node }
+}
+
+priv fn Evaluator.settle(mut e: Evaluator, waiting: Waiting, value: MValue) {
+    e.scopes[waiting.scope].bindings.insert(waiting.name.clone(), Binding { node: waiting.node, progress: .Evaluated, value: .Some(value.clone()) })
+    e.pins.push(Pin { scope: waiting.scope, scopes: e.scopes.len() })
+}
+
+fn Evaluator.force(mut e: Evaluator, scope: u64, name: str) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    let .Some(binding) = e.scopes[scope].bindings.get_cloned(name) else { fail invalid() }
+    if binding.value is .Some(value) { return value }
+    if binding.progress is .Evaluating { fail invalid() }
+    let stack: Vec<Waiting> = [e.begin(scope, name, binding.node)]
+    loop {
+        let value = e.advance(mut stack)?
+        if stack.is_empty() { return value }
+    }
+}
+
+priv fn Evaluator.advance(mut e: Evaluator, mut stack: Vec<Waiting>) -> MValue needs { std.sys.Clock } fails { PowerQueryError } {
+    e.descend(mut stack)?
+    let at = stack.len() - 1
+    let value = e.eval(stack[at].node, stack[at].scope)?
+    e.settle(stack[at], value)
+    stack.truncate(at)
+    value
+}
+
+priv fn Evaluator.descend(mut e: Evaluator, mut stack: Vec<Waiting>) needs { std.sys.Clock } fails { PowerQueryError } {
+    loop {
+        check_deadline(e.deadline)?
+        let at = stack.len() - 1
+        let .Some((scope, name)) = e.next_pending(stack[at].node, stack[at].scope) else { return }
+        let .Some(binding) = e.scopes[scope].bindings.get_view(name) else { return }
+        let node = binding.node
+        stack.push(e.begin(scope, name, node))
+    }
+}
+
+priv fn Evaluator.next_pending(e: Evaluator, node: u64, scope: u64) -> Option<(u64, str)> {
+    let at = node
+    loop {
+        match e.lead(at, scope) {
+            .Pending { scope: owner, name } => return .Some((owner, name.clone())),
+            .Deeper { node: inner } => { at = inner }
+            .Ready | .Unknown => return .None,
+        }
+    }
+}
+
+priv fn Evaluator.lead(e: Evaluator, node: u64, scope: u64) -> Lead {
+    let count = e.count(node)
+    match e.syntax.nodes[node].kind {
+        .Name => e.name_lead(node, scope),
+        .List => e.first_lead(node, 0, count, scope),
+        .Not | .Field => if count == 1 { .Deeper { node: e.child(node, 0) } } else { .Unknown },
+        .Record => e.record_lead(node, scope),
+        .Select => if count == 2 { e.first_lead(node, 0, count, scope) } else { .Unknown },
+        .Operation => {
+            if count != 2 { return .Unknown }
+            let shortcut = e.syntax.nodes[node].value is "and" | "or"
+            e.first_lead(node, 0, if shortcut { 1 } else { count }, scope)
+        }
+        .Call => if e.evaluates_arguments(node, scope) { e.first_lead(node, 1, count, scope) } else { .Unknown },
+        .Let | .Each | .Type | .Text | .Number | .Binding => .Unknown,
+    }
+}
+
+priv fn Evaluator.first_lead(e: Evaluator, node: u64, from: u64, to: u64, scope: u64) -> Lead {
+    for i in from..std.num.min(to, from + MAX_LEADING_VALUES) {
+        let child = e.child(node, i)
+        let found = e.child_lead(child, scope)
+        if !(found is .Ready) { return found }
+    }
+    .Unknown
+}
+
+priv fn Evaluator.record_lead(e: Evaluator, node: u64, scope: u64) -> Lead {
+    for i in 0..std.num.min(e.count(node), MAX_LEADING_VALUES) {
+        let field = e.child(node, i)
+        if e.count(field) != 1 { return .Unknown }
+        let found = e.child_lead(e.child(field, 0), scope)
+        if !(found is .Ready) { return found }
+    }
+    .Unknown
+}
+
+priv fn Evaluator.child_lead(e: Evaluator, node: u64, scope: u64) -> Lead {
+    match e.syntax.nodes[node].kind {
+        .Name => e.name_lead(node, scope),
+        .Text | .Type => .Ready,
+        .Each => if e.count(node) == 1 { .Ready } else { .Unknown },
+        .Number => {
+            let number = try number_literal(e.syntax.nodes[node].value)
+            if number.is_ok() { .Ready } else { .Unknown }
+        }
+        _ => .Deeper { node },
+    }
+}
+
+priv fn Evaluator.name_lead(e: Evaluator, node: u64, scope: u64) -> Lead {
+    let name = e.label(node)
+    let cursor: Option<u64> = .Some(scope)
+    while cursor is .Some(at) {
+        if e.scopes[at].values.contains(name) { return .Ready }
+        if e.scopes[at].bindings.get_view(name) is .Some(binding) {
+            return match binding.progress {
+                .Evaluated => .Ready,
+                .Pending => .Pending { scope: at, name },
+                .Evaluating => .Unknown,
+            }
+        }
+        cursor = e.scopes[at].parent
+    }
+    if builtin_value(name).is_some() { .Ready } else { .Unknown }
+}
+
+priv fn Evaluator.evaluates_arguments(e: Evaluator, node: u64, scope: u64) -> bool {
+    if e.count(node) == 0 { return false }
+    let function = e.child(node, 0)
+    let name = e.label(function)
+    if e.syntax.nodes[function].kind != .Name || name == "Json.Document" || e.is_bound(scope, name) { return false }
+    takes_arguments(name, e.count(node) - 1)
+}

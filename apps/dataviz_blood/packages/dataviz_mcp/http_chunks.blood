@@ -1,0 +1,140 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_CHUNK_NOTES: u64 = 16384
+priv const MAX_TRAILER_BYTES: u64 = 16384
+priv const MAX_CHUNK_SIZE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv enum ChunkStep { Start, Size, Blank, Note, SizeLf, Data, DataCr, DataLf, Trailer, TrailerLf, EndCr, EndLf, Done }
+
+@derive(Copy, Eq, Show)
+pub enum ChunkProblem { TooLarge, Malformed }
+
+pub struct ChunkReader {
+    step: ChunkStep
+    size: u64
+    notes: u64
+    trailer: std.bytes.Bytes
+    lines: u64
+}
+
+pub fn ChunkReader.new() -> ChunkReader {
+    ChunkReader { step: .Start, size: 0, notes: 0, trailer: std.bytes.Bytes.new(), lines: 0 }
+}
+
+pub fn ChunkReader.is_done(reader: ChunkReader) -> bool { reader.step == .Done }
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn ChunkReader.grow(mut reader: ChunkReader, digit: u64) -> ChunkStep fails { ChunkProblem } {
+    if reader.size > (MAX_CHUNK_SIZE - digit) / 16 { fail ChunkProblem.Malformed }
+    reader.size = reader.size * 16 + digit
+    .Size
+}
+
+priv fn after_size(b: u8) -> ChunkStep fails { ChunkProblem } {
+    match b {
+        ' ' | '\t' => .Blank,
+        ';' => .Note,
+        '\r' => .SizeLf,
+        _ => fail ChunkProblem.Malformed,
+    }
+}
+
+priv fn ChunkReader.keep_trailer(mut reader: ChunkReader, b: u8) fails { ChunkProblem } {
+    let is_first = reader.trailer.is_empty()
+    reader.trailer.push_byte(b)
+    if !is_first && reader.trailer.len() >= MAX_TRAILER_BYTES { fail ChunkProblem.Malformed }
+}
+
+priv fn expect_lf(b: u8, next: ChunkStep) -> ChunkStep fails { ChunkProblem } {
+    if b != '\n' { fail ChunkProblem.Malformed }
+    next
+}
+
+priv fn ChunkReader.next_step(mut reader: ChunkReader, b: u8) -> ChunkStep fails { ChunkProblem } {
+    match reader.step {
+        .Start => {
+            let .Some(digit) = hex_digit(b) else { fail ChunkProblem.Malformed }
+            reader.grow(digit)?
+        }
+        .Size => if hex_digit(b) is .Some(digit) { reader.grow(digit)? } else { after_size(b)? },
+        .Blank => after_size(b)?,
+        .Note => {
+            if b == '\r' { return .SizeLf }
+            if b == '\n' { fail ChunkProblem.Malformed }
+            reader.notes += 1
+            if reader.notes >= MAX_CHUNK_NOTES { fail ChunkProblem.Malformed }
+            .Note
+        }
+        .SizeLf => expect_lf(b, if reader.size == 0 { .EndCr } else { .Data })?,
+        .DataCr => {
+            if b != '\r' { fail ChunkProblem.Malformed }
+            .DataLf
+        }
+        .DataLf => expect_lf(b, .Start)?,
+        .Trailer => {
+            reader.keep_trailer(b)?
+            if b == '\r' { .TrailerLf } else { .Trailer }
+        }
+        .TrailerLf => {
+            if b != '\n' || reader.lines >= MAX_INBOUND_HEADERS { fail ChunkProblem.Malformed }
+            reader.lines += 1
+            reader.keep_trailer(b)?
+            .EndCr
+        }
+        .EndCr => {
+            if b == '\r' && reader.trailer.is_empty() { return .EndLf }
+            reader.keep_trailer(b)?
+            if b == '\r' { .EndLf } else { .Trailer }
+        }
+        .EndLf => {
+            if b != '\n' { fail ChunkProblem.Malformed }
+            if !reader.trailer.is_empty() {
+                reader.keep_trailer(b)?
+                if (try header_block(reader.trailer.view_of(), 0, reader.lines)) is .Err(_) { fail ChunkProblem.Malformed }
+            }
+            .Done
+        }
+        .Data | .Done => reader.step,
+    }
+}
+
+priv fn ChunkReader.take_data(mut reader: ChunkReader, available: u64) -> u64 {
+    let taken = std.num.min<u64>(reader.size, available)
+    reader.size -= taken
+    if reader.size == 0 { reader.step = .DataCr }
+    taken
+}
+
+pub fn ChunkReader.feed(mut reader: ChunkReader, raw: [u8], mut at: u64, mut body: std.bytes.Bytes, limit: u64) fails { ChunkProblem } {
+    while at < raw.len() && reader.step != .Done {
+        if reader.step == .Data {
+            let taken = reader.take_data(raw.len() - at)
+            at += taken
+            if taken > limit - std.num.min<u64>(limit, body.len()) { fail ChunkProblem.TooLarge }
+            body.push_bytes(raw[at - taken..at])
+            continue
+        }
+        reader.step = reader.next_step(raw[at])?
+        at += 1
+    }
+}
+
+pub fn ChunkReader.skip(mut reader: ChunkReader, raw: [u8], mut at: u64, turns: u64) fails { ChunkProblem } {
+    let left = turns
+    while at < raw.len() && reader.step != .Done && left > 0 {
+        if reader.step == .Data {
+            at += reader.take_data(raw.len() - at)
+            left -= 1
+            continue
+        }
+        reader.step = reader.next_step(raw[at])?
+        at += 1
+    }
+}

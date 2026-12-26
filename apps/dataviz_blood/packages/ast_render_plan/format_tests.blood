@@ -1,0 +1,97 @@
+namespace dv.ast_render_plan
+
+test "translates standard numeric currency and percent formats" {
+    for item in [
+        ("c\"$$\"#,##0", "\"$$\"#,##0"),
+        ("c\"$$\"#,##0;(\"$$\"#,##0)", "\"$$\"#,##0;(\"$$\"#,##0)"),
+        ("c$$#,##0.00", "$$#,##0.00"),
+        ("c\"€\"#,##0.00;-\"€\"#,##0.00;\"€\"0", "\"€\"#,##0.00;-\"€\"#,##0.00;\"€\"0"),
+        ("c€ #,##0", "€ #,##0"),
+        ("p0%", "0%"),
+        ("p0.0%", "0.0%"),
+        ("p0.00%;-0.00%", "0.00%;-0.00%"),
+        ("n#,##0", "#,##0"),
+        ("n#,##0.00;-#,##0.00", "#,##0.00;-#,##0.00"),
+        ("n0", "0"),
+        ("n0.###", "0.###"),
+        ("n#,##0.0,,\"M\"", "#,##0.0,,\"M\""),
+        ("n#,##0,\"K\"", "#,##0,\"K\""),
+    ] { assert tableau_format(item.0) == .Some(item.1.clone()) }
+}
+
+test "rejects dates customs standard and ambiguous formats" {
+    for raw in ["", "n", "c", "p", "*00000", "C1033%", "N", "$$#,##0.00", "#,##0", "*yyyy-mm-dd", "*mmmm d, yyyy", "Ddddd", "n0.00E+00", "n0.0e-0", "n# ?/?", "n#,##0.", "n#,##0;;", "n0;0;0;@", "n\"#\"0", "n\"0\"0", "n\"a\"0\"", "n[Red]0", "n0_)", "n\\$$0", "n*0", "n0 kg", "n0%", "c0%", "p0", "p0.0\"%\"", "p0%;-0", "n,##0", "n0.0.0"] {
+        assert tableau_format(raw).is_none()
+    }
+}
+
+priv fn formatted(columns: str, metrics: str, fields: Vec<(str, str)>, extra: str) -> std.json.Value fails { Fail } {
+    let input = sample(merged("{'rows':['[ds].[none:Region:nk]'],'columns':$columns,'datasources':['ds']}", extra)?, "{}", "{}")?
+    change_text(mut input, "model/metrics", metrics)?
+    if !fields.is_empty() { change_text(mut input, "datasources/0/fields", "[]")? }
+    for field in fields {
+        change(mut input, "datasources/0/fields/+", object_json([("name", text_json("[${field.0}]")), ("attributes", tag("{'default-format':${field.1}}")?), ("unnamed", list_json([]))]))
+    }
+    compile(input)?
+}
+
+priv const METRICS: str = "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Cost','aggregation':'sum','entity':'ds'},{'name':'Rows','aggregation':'count','entity':'ds'},{'name':'Foreign','aggregation':'sum','entity':'other'}]"
+
+test "visual format requires one unambiguous translated measure format" {
+    let currency = "'c~$$~#,##0.00'"
+    let sales = "['[ds].[sum:Sales:qk]']"
+    let both = "['[ds].[sum:Sales:qk]','[ds].[sum:Cost:qk]']"
+    assert shown(formatted(sales, METRICS, [("Sales", currency.clone())], "{}")?, "visuals/0/format_string") == "'~$$~#,##0.00'"
+    assert shown(formatted("['[ds].[avg:Sales:qk]']", METRICS, [("Sales", "'p0.0%'")], "{}")?, "visuals/0/format_string") == "'0.0%'"
+    assert shown(formatted(both, METRICS, [("Sales", "'n#,##0'"), ("Cost", "'n#,##0'")], "{}")?, "visuals/0/format_string") == "'#,##0'"
+    assert shown(formatted("['[ds].[sum:Foreign:qk]']", METRICS, [("Foreign", "'n#,##0'")], "{}")?, "visuals/0/format_string") == "'#,##0'"
+    assert look(formatted(both, METRICS, [("Sales", currency.clone()), ("Cost", "'p0%'")], "{}")?, "visuals/0/format_string").is_null()
+    assert look(formatted(both, METRICS, [("Sales", currency.clone()), ("Cost", "null")], "{}")?, "visuals/0/format_string").is_null()
+    assert look(formatted("['[ds].[cnt:Sales:qk]']", METRICS, [("Sales", currency.clone())], "{}")?, "visuals/0/format_string").is_null()
+    assert look(formatted("['[ds].[usr:Rows:qk]']", METRICS, [("Rows", "'n#,##0'")], "{}")?, "visuals/0/format_string").is_null()
+    for pattern in ["'*00000'", "'C1033%'", "'*yyyy-mm-dd'"] {
+        assert look(formatted(sales, METRICS, [("Sales", pattern.clone())], "{}")?, "visuals/0/format_string").is_null()
+    }
+}
+
+test "measures with different formats keep their own" {
+    let both = "['[ds].[sum:Sales:qk]','[ds].[sum:Cost:qk]']"
+    let kept = formatted(both, METRICS, [("Sales", "'c~$$~#,##0'"), ("Cost", "'p0.0%'")], "{}")?
+    assert shown(kept, "visuals/0/role_formats/measure:Sales") == "'~$$~#,##0'"
+    assert shown(kept, "visuals/0/role_formats/measure:Cost") == "'0.0%'"
+    assert shown(formatted(both, METRICS, [("Sales", "null"), ("Cost", "'p0.0%'")], "{}")?, "visuals/0/role_formats") == "{'measure:Cost':'0.0%'}"
+    assert look(formatted(both, METRICS, [("Sales", "null"), ("Cost", "null")], "{}")?, "visuals/0/role_formats").is_null()
+}
+
+test "captions travel with the fields that have one" {
+    let input = sample("{'rows':['[ds].[none:Region:nk]'],'columns':['[ds].[sum:Calculation_1:qk]'],'datasources':['ds']}", "{}", "{}")?
+    change_text(mut input, "model/metrics", "[{'name':'Calculation_1','aggregation':'sum','entity':'ds'}]")?
+    add_field(mut input, "Calculation_1")?
+    change(mut input, "datasources/0/fields/0/attributes", tag("{}")?)
+    change(mut input, "datasources/0/fields/2/attributes", tag("{'caption':'Profit Ratio'}")?)
+    assert shown(compile(input)?, "visuals/0/role_labels") == "{'measure:Calculation_1':'Profit Ratio'}"
+}
+
+test "number formats set on a sheet win over the field default" {
+    let sum = "[ds].[sum:Sales:qk]"
+    let dollars = "c~$$~#,##0;(~$$~#,##0)"
+    let metrics = "[{'name':'Sales','aggregation':'sum','entity':'ds'}]"
+    for item in [
+        (sum.clone(), sum.clone(), dollars.clone(), "'~$$~#,##0;(~$$~#,##0)'"),
+        (sum.clone(), "[ds].[avg:Sales:qk]", dollars.clone(), "'#,##0.00'"),
+        (sum.clone(), "[other].[sum:Sales:qk]", dollars.clone(), "'#,##0.00'"),
+        (sum.clone(), sum.clone(), "*00000", "null"),
+        ("[ds].[cnt:Sales:qk]", "[ds].[cnt:Sales:qk]", "n#,##0", "'#,##0'"),
+    ] {
+        let extra = "{'formats':[{'field':'${item.1}','format':'${item.2}'}]}"
+        assert shown(formatted("['${item.0}']", metrics, [("Sales", "'n#,##0.00'")], extra)?, "visuals/0/format_string") == item.3
+    }
+}
+
+test "a text measure on color does not hide the number format" {
+    let metrics = "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Sign','aggregation':'','entity':'ds'}]"
+    for item in [("[ds].[usr:Sign:nk]", "'#,##0'"), ("[ds].[usr:Sign:qk]", "null")] {
+        let extra = "{'encodings':{'color':['${item.0}']},'formats':[{'field':'[ds].[sum:Sales:qk]','format':'n#,##0'}]}"
+        assert shown(formatted("['[ds].[sum:Sales:qk]']", metrics, [], extra)?, "visuals/0/format_string") == item.1
+    }
+}

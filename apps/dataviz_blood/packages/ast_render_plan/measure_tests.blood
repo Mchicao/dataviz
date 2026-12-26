@@ -1,0 +1,151 @@
+namespace dv.ast_render_plan
+
+priv fn sheet_request(columns: str, sheet: str) -> std.json.Value fails { Fail } {
+    let input = sample(merged("{'rows':['[ds].[none:Region:nk]'],'columns':$columns,'datasources':['ds']}", sheet)?, PLACED, "{}")?
+    change_text(mut input, "worksheets/0/filters", "[]")?
+    change_text(mut input, "model/metrics", "[{'name':'Sales','aggregation':'sum','entity':'ds'},{'name':'Discount','aggregation':'avg','entity':'ds'},{'name':'Spread','aggregation':'include','entity':'ds'},{'name':'By Region','aggregation':'lod','entity':'ds'},{'name':'By Customer','aggregation':'lod','entity':'ds'},{'name':'Without Region','aggregation':'lod','entity':'ds'}]")?
+    for name in ["Discount", "Day", "Customer"] { add_field(mut input, name)? }
+    add_calculation(mut input, "Spread", "{INCLUDE [Customer]: SUM([Sales])}")?
+    add_calculation(mut input, "By Region", "{ FIXED [Region] : SUM([Sales]) }")?
+    add_calculation(mut input, "By Customer", "{FIXED [Region], [Customer]: SUM([Sales])}")?
+    add_calculation(mut input, "Without Region", "{EXCLUDE [Region]: SUM([Sales])}")?
+    input
+}
+
+priv fn listed_sheet(sheet: str, members: str) -> std.json.Value fails { Fail } {
+    let base = merged("{'encodings':{'text':['[ds].[Multiple Values]']},'measure_values':$members}", sheet)?
+    compile(sheet_request("['[ds].[:Measure Names]']", base)?)?
+}
+
+test "measure values without a filter show every listed measure" {
+    let output = listed_sheet("{}", "['[ds].[sum:Sales:qk]','[ds].[none:Sales:qk]','[ds].[max:Discount:qk]']")?
+    assert sheet_notices(output).is_empty()
+    assert shown(output, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales','label_2':'measure:Discount'}"
+    let twice = "['[ds].[sum:Sales:qk]','[ds].[min:Sales:qk]']"
+    let free = listed_sheet("{'unread_pills':['min:Sales:qk']}", twice)?
+    assert sheet_notices(free).is_empty()
+    assert shown(free, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales'}"
+    assert shown(listed_sheet("{'unread_pills':['sum:Sales:qk']}", twice)?, "visuals/0/data_roles/label") == "'measure:Sales'"
+    for item in [("{}", "[]"), ("{}", "['[ds].[sum:Missing:qk]']"), ("{}", "['[other].[sum:Sales:qk]']")] {
+        assert is_only(sheet_notices(listed_sheet(item.0, item.1)?), LISTED_MEASURES)
+    }
+    let placed = listed_sheet("{'columns':['[ds].[Multiple Values]'],'encodings':{}}", "['[ds].[sum:Sales:qk]']")?
+    assert sheet_notices(placed).is_empty()
+    assert shown(placed, "visuals/0/data_roles") == "{'y_axis':'field:Region','x_axis':'measure:Sales'}"
+    assert is_only(sheet_notices(listed_sheet("{}", "['[ds].[std:Sales:qk]']")?), PILL_AGGREGATION)
+}
+
+test "a pill shows its own aggregation" {
+    for item in [("sum:Sales:qk", "null"), ("min:Sales:qk", "'min'"), ("max:Sales:ok:1", "'max'"), ("med:Sales:qk", "'median'"), ("avg:Sales:qk:2", "'avg'"), ("ctd:Sales:qk", "'count_distinct'"), ("sum:Discount:qk", "'sum'"), ("avg:Discount:qk", "'avg'"), ("sum:Spread:qk", "null"), ("max:Spread:qk", "'max'"), ("max:By Region:qk", "null"), ("sum:By Region:qk", "null"), ("min:Without Region:qk", "null"), ("min:Day:qk", "'min'")] {
+        let output = compile(sheet_request("['[ds].[${item.0}]']", "{}")?)?
+        assert shown(output, "visuals/0/query/select/0/aggregation") == item.1
+        assert shown(output, "visuals/0/query/group_by") == "[${field_text("Region")}]"
+        assert shown(output, "presentation_pages/0/visuals/0/bindings/0/aggregation") == item.1
+        assert look(output, "presentation_pages/0/visuals/0/query_unavailable_reason").is_null()
+        assert sheet_notices(output).is_empty()
+    }
+}
+
+test "a sheet whose numbers cannot be calculated is unavailable" {
+    for item in [
+        ("['[ds].[std:Sales:qk]']", "{}", PILL_AGGREGATION),
+        ("['[ds].[p95:Sales:qk]']", "{}", PILL_AGGREGATION),
+        ("['[ds].[attr:Sales:qk]']", "{}", PILL_AGGREGATION),
+        ("['[ds].[cnt:By Region:qk]']", "{}", PILL_AGGREGATION),
+        ("['[ds].[pcto:sum:Sales:qk]']", "{}", PILL_TABLE_CALCULATION),
+        ("['[ds].[sum:Sales:qk]']", "{'encodings':{'text':['[ds].[cum:sum:Sales:qk:1]']}}", PILL_TABLE_CALCULATION),
+        ("['[ds].[sum:By Customer:qk]']", "{}", PILL_LOD),
+        ("['[ds].[max:By Customer:qk]']", "{}", PILL_LOD),
+        ("['[ds].[none:Sales:qk]']", "{'disaggregated':true}", PILL_ROWS),
+        ("['[ds].[none:Sales:ok]','[ds].[sum:Sales:qk]']", "{}", PILL_ROWS),
+    ] {
+        let output = compile(sheet_request(item.0, item.1)?)?
+        assert look(output, "visuals/0/query").is_null()
+        assert shown(output, "presentation_pages/0/visuals/0/query_unavailable_reason") == "'${item.2}'"
+        assert is_only(sheet_notices(output), item.2)
+    }
+}
+
+priv fn blended_request(sheet: str, pill: str, filter: str) -> std.json.Value fails { Fail } {
+    let input = sheet_request("['usr:Goal (Targets):qk']", merged("{'blended_sources':['targets']}", sheet)?)?
+    change_text(mut input, "model/metrics/+", "{'name':'Goal (Targets)','aggregation':'blend','entity':'ds'}")?
+    change_text(mut input, "datasources/+", "{'name':'targets','attributes':null,'fields':[{'name':'[Kind]','attributes':null,'unnamed':[]}]}")?
+    change(mut input, "datasources/1/attributes", tag("{}")?)
+    change(mut input, "datasources/1/fields/0/attributes", tag("{'caption':'Region'}")?)
+    change_text(mut input, "worksheets/0/filters", "[0]")?
+    change(mut input, "filters/0/name", text_json(pill))
+    change(mut input, "filters/0/attributes", tag(filter)?)
+    input
+}
+
+test "filters of a blended source keep their own entity" {
+    let output = compile(blended_request("{}", "[targets].[none:Region:nk]", "{'operator':'in','values':['Base']}")?)?
+    assert shown(output, "visuals/0/query/from_datasource") == "'ds'"
+    assert shown(output, "visuals/0/query/select/0/expression/name") == "'Goal (Targets)'"
+    assert shown(output, "visuals/0/query/filters/0/expression/entity") == "'targets'"
+    assert shown(output, "visuals/0/query/filters/0/expression/name") == "'Kind'"
+    assert shown(output, "filters/0/target/entity") == "'targets'"
+    assert sheet_notices(output).is_empty()
+}
+
+test "blended sheets that cannot be exact say why" {
+    let range = "{'filter_kind':'aggregate','operator':'gte','values':[1]}"
+    let by_region = "[ds].[none:Region:nk]"
+    for item in [
+        ("{'blend_unavailable':'dimension'}", by_region.clone(), "{}", BLENDED_DIMENSION),
+        ("{'blend_unavailable':'measure'}", by_region.clone(), "{}", BLENDED_MEASURE),
+        ("{'blend_unavailable':'link'}", by_region.clone(), "{}", BLENDED_LINK),
+        ("{'blend_unavailable':'unlinked'}", by_region.clone(), "{}", BLENDED_UNLINKED),
+        ("{}", "[ds].[sum:Sales:qk]", range, BLENDED_FILTER),
+        ("{'blended_sources':[]}", "[targets].[none:Kind:nk]", "{'operator':'in','values':['Base']}", BLENDED_FILTER),
+    ] {
+        let output = compile(blended_request(item.0, item.1, item.2)?)?
+        assert look(output, "visuals/0/query").is_null()
+        assert is_only(sheet_notices(output), item.3)
+    }
+}
+
+test "a field never reads the measure of the same name in another source" {
+    let input = sheet_request("['[ds].[none:Discount:ok]']", "{'encodings':{'text':['[ds].[sum:Sales:qk]']}}")?
+    for i in 0..6u64 { change(mut input, "model/metrics/$i/entity", text_json("other")) }
+    let totals = [item.clone() for item in every(compile(input)?, "visuals/0/query/select") if shown(item, "expression/name") == "'Sales'"]
+    assert shown(totals[0], "expression/kind") == "'field_ref'"
+    assert shown(totals[0], "aggregation") == "'sum'"
+}
+
+test "a measure used without aggregation groups the marks" {
+    let output = compile(sheet_request("['[ds].[none:Discount:ok]']", "{'encodings':{'text':['[ds].[sum:Sales:qk]']}}")?)?
+    assert shown(output, "visuals/0/data_roles/x_axis") == "'field:Discount'"
+    assert holds(every(output, "visuals/0/query/group_by"), expression("field_ref", "Discount", ""))
+    assert sheet_notices(output).is_empty()
+}
+
+priv fn member_filter(pill: str) -> std.json.Value fails { Fail } {
+    let input = sheet_request("['[ds].[sum:Sales:qk]']", "{}")?
+    change_text(mut input, "worksheets/0/filters", "[0]")?
+    change(mut input, "filters/0/name", text_json("[ds].[$pill]"))
+    change(mut input, "filters/0/attributes", tag("{'class':'categorical','operator':'eq','values':['Keep']}")?)
+    compile(input)?
+}
+
+test "a member filter on an aggregated value keeps its notice" {
+    let total = member_filter("usr:Keep:nk")?
+    assert notice(total, "filter") == AGGREGATED_FILTER
+    assert shown(total, "visuals/0/query/filters") == "[]"
+    let plain = member_filter("none:Region:nk")?
+    assert notice(plain, "filter") == ""
+    assert shown(plain, "visuals/0/query/filters/0/values") == "[['string','Keep']]"
+}
+
+test "a baseline measure joined by a line becomes a bar" {
+    for item in [("AVG(0)", "'bar'"), ("AVG([Cost])", "'line'")] {
+        let input = sample("{'rows':['none:Region:nk'],'columns':['Multiple Values'],'encodings':{'path':[':Measure Names'],'text':['[ds].[sum:Sales:qk]']},'datasources':['ds']}", PLACED, "{'operator':'in','values':['[ds].[usr:Zero:qk]','[ds].[sum:Sales:qk]']}")?
+        change(mut input, "worksheets/0/mark", text_json("Line"))
+        change(mut input, "filters/0/name", text_json("[ds].[:Measure Names]"))
+        change_text(mut input, "model/metrics/+", "{'name':'Zero','aggregation':'avg','entity':'ds'}")?
+        add_calculation(mut input, "Zero", item.0)?
+        let output = compile(input)?
+        assert shown(output, "visuals/0/kind") == item.1
+        if item.1 == "'bar'" { assert shown(output, "visuals/0/data_roles") == "{'y_axis':'field:Region','label':'measure:Sales','x_axis':'measure:Sales'}" }
+    }
+}

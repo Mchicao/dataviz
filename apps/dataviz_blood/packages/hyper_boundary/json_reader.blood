@@ -1,0 +1,147 @@
+namespace dv.hyper_boundary
+
+priv fn charge_json(mut b: Budget, depth: u64, bytes: u64) fails { DecodeError } {
+    if depth > MAX_DEPTH { fail DecodeError.Budget }
+    charge_work(mut b, 1)?
+    charge_bytes(mut b, bytes + VALUE_BYTES)?
+}
+
+priv fn next_byte(data: [u8], mut at: u64) -> u8 fails { DecodeError } {
+    while at < data.len {
+        if !(data[at] is ' ' | '\n' | '\t' | '\r') { return data[at] }
+        at += 1
+    }
+    fail DecodeError.Invalid
+}
+
+priv fn json_word(data: [u8], mut at: u64, word: str) fails { DecodeError } {
+    if word.len() > data.len - at || !std.slice.eq(data[at..at + word.len()], word) { fail DecodeError.Invalid }
+    at += word.len()
+}
+
+priv fn json_string(data: [u8], mut at: u64) -> str fails { DecodeError } {
+    let start = at
+    at += 1
+    while at < data.len && data[at] != '"' { at += if data[at] == '\\' { 2 } else { 1 } }
+    if at >= data.len { fail DecodeError.Invalid }
+    at += 1
+    let limits = dv.json.Limits { max_depth: 1, max_nodes: 1, max_string: data.len, max_number_len: 1 }
+    match dv.json.parse(data[start..at], limits) catch { dv.json.ParseError { .. } => fail DecodeError.Invalid } {
+        .Str(text) => text.clone()
+        _ => fail DecodeError.Invalid
+    }
+}
+
+priv fn skip_digits(data: [u8], mut at: u64) fails { DecodeError } {
+    let start = at
+    while at < data.len && std.text.is_ascii_digit(data[at]) { at += 1 }
+    if at == start { fail DecodeError.Invalid }
+}
+
+priv fn json_number(data: [u8], mut at: u64, depth: u64, mut b: Budget) -> i64 fails { DecodeError } {
+    let start = at
+    let negative = data[at] == '-'
+    if negative { at += 1 }
+    let first = at
+    skip_digits(data, mut at)?
+    if data[first] == '0' && at > first + 1 { fail DecodeError.Invalid }
+    let whole = true
+    let end = at
+    if at < data.len && data[at] == '.' {
+        whole = false
+        at += 1
+        skip_digits(data, mut at)?
+    }
+    if at < data.len && data[at] is 'e' | 'E' {
+        whole = false
+        at += 1
+        if at < data.len && data[at] is '+' | '-' { at += 1 }
+        skip_digits(data, mut at)?
+    }
+    let digits = std.bytes.to_str(data[first..end]) catch { std.Malformed { .. } => fail DecodeError.Invalid }
+    let magnitude: Option<u64> = if whole { try std.num.parse_u64(digits) } else { .None }
+    if magnitude is .Some(size) && !(negative && (size == 0 || size > 9223372036854775808)) {
+        charge_json(mut b, depth, 0)?
+        if size > MAX_INTEGER.to_u64() { fail DecodeError.Unsupported }
+        return if negative { -size.to_i64() } else { size.to_i64() }
+    }
+    let value = std.num.parse_f64_bytes(data[start..at]) catch { std.Malformed { .. } => fail DecodeError.Invalid }
+    if std.f64.is_finite(value) { fail DecodeError.Unsupported }
+    fail DecodeError.Invalid
+}
+
+priv fn json_list(data: [u8], mut at: u64, depth: u64, mut b: Budget, mut pool: Vec<Value>) -> u64 fails { DecodeError } {
+    at += 1
+    charge_json(mut b, depth, 0)?
+    let items: Vec<u64> = []
+    while next_byte(data, mut at)? != ']' {
+        if !items.is_empty() {
+            if data[at] != ',' { fail DecodeError.Invalid }
+            at += 1
+        }
+        items.push(json_value(data, mut at, depth + 1, mut b, mut pool)?)
+    }
+    at += 1
+    save(mut pool, .List(items))
+}
+
+priv fn json_record(data: [u8], mut at: u64, depth: u64, mut b: Budget, mut pool: Vec<Value>) -> u64 fails { DecodeError } {
+    at += 1
+    charge_json(mut b, depth, 0)?
+    let fields: Vec<(str, u64)> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    while next_byte(data, mut at)? != '}' {
+        if !fields.is_empty() {
+            if data[at] != ',' { fail DecodeError.Invalid }
+            at += 1
+        }
+        if next_byte(data, mut at)? != '"' { fail DecodeError.Invalid }
+        let name = json_string(data, mut at)?
+        charge_json(mut b, depth, name.len())?
+        if seen.contains(name) { fail DecodeError.Unsupported }
+        seen.insert(name.clone(), ())
+        if next_byte(data, mut at)? != ':' { fail DecodeError.Invalid }
+        at += 1
+        let id = json_value(data, mut at, depth + 1, mut b, mut pool)?
+        fields.push((name, id))
+    }
+    at += 1
+    save(mut pool, .Record(fields))
+}
+
+priv fn json_value(data: [u8], mut at: u64, depth: u64, mut b: Budget, mut pool: Vec<Value>) -> u64 fails { DecodeError } {
+    let cell: std.json.Value = match next_byte(data, mut at)? {
+        '[' => return json_list(data, mut at, depth, mut b, mut pool)?
+        '{' => return json_record(data, mut at, depth, mut b, mut pool)?
+        '"' => {
+            let text = json_string(data, mut at)?
+            charge_json(mut b, depth, text.len())?
+            .Str(text)
+        }
+        'n' => {
+            json_word(data, mut at, "null")?
+            charge_json(mut b, depth, 0)?
+            .Null
+        }
+        't' => {
+            json_word(data, mut at, "true")?
+            charge_json(mut b, depth, 0)?
+            .Bool(true)
+        }
+        'f' => {
+            json_word(data, mut at, "false")?
+            charge_json(mut b, depth, 0)?
+            .Bool(false)
+        }
+        '-' | '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' => std.json.Value.from_i64(json_number(data, mut at, depth, mut b)?)
+        _ => fail DecodeError.Invalid
+    }
+    save(mut pool, .Cell(cell))
+}
+
+priv fn json_document(data: [u8], mut b: Budget, mut pool: Vec<Value>) -> u64 fails { DecodeError } {
+    let at: u64 = 0
+    let id = json_value(data, mut at, 0, mut b, mut pool)?
+    if (try next_byte(data, mut at)).is_ok() { fail DecodeError.Invalid }
+    id
+}

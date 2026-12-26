@@ -1,0 +1,167 @@
+namespace dv.credential_safety
+
+priv fn rules() -> Patterns fails { regex.Refused } { compile_patterns()? }
+
+priv fn safe(content: str) -> str fails { regex.Refused } { sanitize(content, "src", rules()?).text }
+
+priv fn redactions(content: str) -> u64 fails { regex.Refused } { sanitize(content, "src", rules()?).report.redactions }
+
+priv fn kinds(report: Report) -> str { std.text.join([entry.kind.clone() for entry in report.findings], " ") }
+
+priv fn lines(report: Report) -> str { std.text.join(["${entry.line ?? 0}" for entry in report.findings], " ") }
+
+test "quoted, unquoted, connection and bearer values are redacted" {
+    let found = sanitize("password=\"hunter2\" token=abc123 Server=db;Pwd=s3cret;User Id=bob\nAuthorization: Bearer abcdefgh12345", "src", rules()?)
+    for value in ["hunter2", "abc123", "s3cret", "bob", "abcdefgh12345"] { assert !found.text.contains(value) }
+    assert found.report.redactions == found.text.split(REDACTED).len() - 1
+    assert kinds(found.report).contains("bearer_token")
+    assert found.report.findings.all({ entry => entry.severity == "high" })
+}
+
+test "urls, headers, private keys and known tokens are redacted" {
+    let lines: Vec<str> = [
+        "postgresql://example-user:sample-password@example.test/db",
+        "secret_access_key: sample-access",
+        "signing_key: sample-signing",
+        "private_key: sample-private",
+        "Authorization: Basic ZXhhbXBsZQ==",
+        "Authorization: Digest username=\"example\", response=\"sample-response\"",
+        "-----BEGIN PRIVATE KEY-----\nsample-body\n-----END PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\nsample-rsa-body\n-----END RSA PRIVATE KEY-----",
+        "AKIAEXAMPLE000000 ghp_example123456 sk_example123456",
+    ]
+    let expected: Vec<str> = [
+        "postgresql://[REDACTED]@example.test/db",
+        "secret_access_key: [REDACTED]",
+        "signing_key: [REDACTED]",
+        "private_key: [REDACTED]",
+        "Authorization: Basic [REDACTED]",
+        "Authorization: Digest [REDACTED]",
+        "[REDACTED]",
+        "[REDACTED]",
+        "[REDACTED] [REDACTED] [REDACTED]",
+    ]
+    assert safe(std.text.join(lines, "\n"))? == std.text.join(expected, "\n")
+    assert redactions(std.text.join(lines, "\n"))? == 11
+}
+
+test "an unfinished private key is redacted to the end of its line" {
+    assert safe("a -----BEGIN EC PRIVATE KEY-----MIIB\nrest")? == "a [REDACTED]\nrest"
+    assert safe("-----BEGIN PRIVATE KEY-----\na\n-----END PRIVATE KEY-----\nb\n-----END PRIVATE KEY-----")? == "[REDACTED]\nb\n-----END PRIVATE KEY-----"
+    assert safe("-----END PRIVATE KEY-----\n-----BEGIN PRIVATE KEY-----x\r\ny")? == "-----END PRIVATE KEY-----\n[REDACTED]\r\ny"
+    assert safe("-----BEGIN PRIVATE KEY----------END PRIVATE KEY-----z")? == "[REDACTED]z"
+    assert safe("-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----z")? == "[REDACTED]"
+    assert safe("-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----END PRIVATE KEY-----z")? == "[REDACTED]z"
+    assert redactions(std.text.repeat("-----BEGIN PRIVATE KEY-----\n", 20000))? == 20000
+    assert safe("-----BEGIN PUBLIC KEY-----")? == "-----BEGIN PUBLIC KEY-----"
+}
+
+test "placeholders and empty values stay" {
+    for content in [
+        "", "password=\"\"", "password=\"change me\"", "pwd=your_password", "pwd=none", "pwd=TRUE", "secret=****", "token=environment.api_token",
+        "token=xxxx", "secret=<vault>", "password=\"credential.current()\"", "pwd=NULL",
+    ] {
+        assert safe(content)? == content
+        assert redactions(content)? == 0
+    }
+    assert safe("password=\"yourname\"")? == "password=[REDACTED]"
+    assert safe("token=\"nonesuch\"")? == "token=\"[REDACTED]\""
+    assert safe("token=environment.a1")? == "token=[REDACTED]"
+}
+
+test "a quoted value must close on its own line" {
+    assert safe("password='abc\ndef'")? == "password=[REDACTED]\ndef'"
+    assert redactions("password='abc\ndef'")? == 1
+    assert safe("pwd='abc'\ntoken=\"def\"")? == "pwd=[REDACTED]\ntoken=\"[REDACTED]\""
+    assert safe("secret='x\ntoken='yyy'")? == "secret='x\ntoken='[REDACTED]'"
+    assert redactions("secret='x\ntoken='yyy'")? == 1
+    assert safe("secret='x token='yyy'")? == "secret=[REDACTED]"
+    assert safe("{\"password\": \"abc\"}")? == "{\"password\": \"[REDACTED]\"}"
+}
+
+test "word boundaries follow python" {
+    assert safe("xBearer abcdefgh1")? == "xBearer abcdefgh1"
+    assert safe("\u{b2}Bearer abcdefgh1")? == "\u{b2}Bearer abcdefgh1"
+    assert safe("\u{4e2d}Bearer abcdefgh1")? == "\u{4e2d}Bearer abcdefgh1"
+    assert safe("\u{301}Bearer abcdefgh1")? == "\u{301}Bearer [REDACTED]"
+    assert safe("xBearer  abc-Bearer   secret1234")? == "xBearer  abc-Bearer   [REDACTED]"
+    assert safe("Bearer abcdefg")? == "Bearer abcdefg"
+    assert safe("xAKIAEXAMPLE000000")? == "xAKIAEXAMPLE000000"
+    assert safe("AKIAEXAMPLE000000x")? == "AKIAEXAMPLE000000x"
+    assert safe("\u{e9}AKIAEXAMPLE000000")? == "\u{e9}[REDACTED]"
+}
+
+test "python spaces and case folding apply to keys" {
+    assert safe("password\u{1c}=\u{1f}abc")? == "password\u{1c}=\u{1f}[REDACTED]"
+    assert safe("password\u{a0}:\u{3000}abc")? == "password\u{a0}:\u{3000}[REDACTED]"
+    assert safe("author\u{131}zat\u{130}on=abc")? == "author\u{131}zat\u{130}on=[REDACTED]"
+    assert safe("PA\u{17f}\u{17f}WORD=abc")? == "PA\u{17f}\u{17f}WORD=[REDACTED]"
+    assert safe("to\u{212a}en=abc")? == "to\u{212a}en=[REDACTED]"
+    assert safe("pwd=\u{130}\u{131}")? == "pwd=[REDACTED]"
+    assert safe("a://u\u{1c}x:p@h")? == "a://[REDACTED]@h"
+    assert safe("a://u\u{2003}x:p@h")? == "a://u\u{2003}x:p@h"
+}
+
+test "overlapping spans merge and findings repeat once per line" {
+    let found = sanitize("pwd=a pwd=b\npwd=c", "src", rules()?)
+    assert found.text == "pwd=[REDACTED]\npwd=[REDACTED]"
+    assert lines(found.report) == "1 2"
+    assert found.report.redactions == 2
+    assert merged([(5, 9), (0, 2), (5, 7), (8, 12), (12, 13)]) == [(0, 2), (5, 12), (12, 13)]
+}
+
+test "identifiers ending in uid are not credentials" {
+    for content in ["<simple-id uuid='{7B44779F-355A-4C93-BB42-F4F9F678B07D}' />", "luid=abc guid = def", "\u{e9}uid=abc", "\u{301}uid=abc"] {
+        assert safe(content)? == content
+    }
+    for content in ["Server=db;Uid=carol", "uid = carol", "db_uid=carol"] { assert !safe(content)?.contains("carol") }
+}
+
+test "authorization schemes are not values" {
+    assert safe("Authorization: Bearer")? == "Authorization: Bearer"
+    assert safe("authorization=digest")? == "authorization=digest"
+    assert safe("token=bearer")? == "token=[REDACTED]"
+}
+
+test "many lines keep exact line numbers" {
+    let content: Vec<str> = ["line_$i password=secret_value_$i" for i in 1..2001u64]
+    let found = sanitize(std.text.join(content, "\n"), "bulk", rules()?)
+    assert found.report.redactions == 2000
+    assert found.report.findings.len() == 2000
+    assert found.report.findings[0].line == .Some(1)
+    assert found.report.findings[1999].line == .Some(2000)
+    assert !found.text.contains("secret_value_")
+}
+
+priv fn file(source: str, content: [u8]) -> SourceFile { SourceFile { source: source.clone(), raw: content.to_vec() } }
+
+test "files skip early nul bytes, drop the bom and decode lossily" {
+    let filler = std.text.repeat("a", 4096)
+    let files: Vec<SourceFile> = [
+        file("bom.json", "\u{feff}pwd=abc"),
+        file("bad.txt", [112u8, 119, 100, 61, 255, 254, 10, 115, 101, 99, 114, 101, 116, 61, 39, 121, 49, 39]),
+        file("late.txt", "$filler\0pwd=late"),
+        file("early.txt", "pwd=early${std.text.repeat(" ", 4086)}\0"),
+        file("empty.txt", ""),
+    ]
+    let report = scan_all(files, rules()?)
+    assert report.scanned_files == 4
+    assert report.skipped_files == 1
+    assert std.text.join([entry.source.clone() for entry in report.findings], " ") == "bom.json bad.txt bad.txt late.txt"
+    assert lines(report) == "1 2 1 1"
+    assert report.redactions == 4
+}
+
+test "a scanner accepts text larger than one protocol request" {
+    let content = std.text.repeat("plain words without anything to hide\n", 130000)
+    content.push("password='hunter2'\n")
+    content.push(std.text.repeat("pwd=\"open ", 20000))
+    assert content.len() > 4 * 1024 * 1024
+    let found = scanner()?.sanitize_text(content, "large")
+    assert !found.text.contains("hunter2")
+    assert found.report.findings[0].line == .Some(130001)
+    let files: Vec<SourceFile> = [file("large.txt", content), file("data.bin", b"\0")]
+    let report = scanner()?.scan_files(files)
+    assert report.scanned_files == 1 && report.skipped_files == 1 && report.redactions == found.report.redactions
+    assert hash_safe_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

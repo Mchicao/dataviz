@@ -1,0 +1,121 @@
+namespace dv.render_plan
+
+priv struct SemanticScopes {
+    folds: std.BTreeMap<str, str>
+    targets: std.BTreeMap<str, std.BTreeMap<str, ()>>
+}
+
+priv fn folded(folds: std.BTreeMap<str, str>, value: str) -> str {
+    folds.get_cloned(value) ?? dv.pycompat.lower(value)
+}
+
+priv fn add_targets(mut scopes: SemanticScopes, scope: str, ids: Vec<str>) {
+    let known = scopes.targets.remove(scope) ?? std.BTreeMap.new<str, ()>()
+    for id in ids { known.insert(id.clone(), ()) }
+    scopes.targets.insert(scope.clone(), move known)
+}
+
+priv fn visual_ids(page: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for visual in array(page, "visuals") { out.push(text(visual, "visual_id").to_owned()) }
+    out
+}
+
+priv fn semantic_scopes(presentation: std.json.Value, move folds: std.BTreeMap<str, str>) -> SemanticScopes {
+    let scopes = SemanticScopes { folds, targets: std.BTreeMap.new<str, std.BTreeMap<str, ()>>() }
+    let all: Vec<str> = []
+    for page in array(presentation, "pages") { all.append_move(visual_ids(page)) }
+    add_targets(mut scopes, "report", all)
+    add_targets(mut scopes, "workbook", all)
+    let number: u64 = 0
+    for page in array(presentation, "pages") {
+        number += 1
+        let ids = visual_ids(page)
+        let names: Vec<str> = [
+            text(page, "page_id").to_owned(), text(page, "name").to_owned(), text(page, "display_name").to_owned(), "$number",
+        ]
+        for name in names {
+            if !name.is_empty() {
+                let alias = folded(scopes.folds, name)
+                if !alias.starts_with("page:") && !alias.starts_with("visual:") { add_targets(mut scopes, alias, ids) }
+                add_targets(mut scopes, "page:$alias", ids)
+            }
+        }
+        for id in ids {
+            let alias = folded(scopes.folds, id)
+            add_targets(mut scopes, "visual:$alias", [id.clone()])
+        }
+    }
+    scopes
+}
+
+priv fn normalized_scope(scope: str) -> str {
+    let .Some(parts) = split_once(scope, ":") else { return scope.clone() }
+    if parts.0 != "page" && parts.0 != "visual" { return scope.clone() }
+    "${parts.0}:${dv.pycompat.strip(parts.1)}"
+}
+
+priv fn is_known_scope(scopes: SemanticScopes, scope: str) -> bool {
+    if scopes.targets.contains(scope) { return true }
+    let .Some(parts) = split_once(scope, ":") else { return false }
+    (parts.0 == "page" || parts.0 == "visual") && !dv.pycompat.strip(parts.1).is_empty()
+}
+
+priv fn semantic_filter_applies(filter: std.json.Value, visual: str, scopes: SemanticScopes, escapes: std.BTreeMap<str, str>) -> bool fails { Failure } {
+    let normalized: Vec<str> = []
+    for token in array(filter, "applies_to") {
+        let scope = folded(scopes.folds, dv.pycompat.strip(token.as_str() ?? ""))
+        if scope.is_empty() { fail failure("filter ${py_repr(text(filter, "name"), escapes)} has an empty scope") }
+        normalized.push(normalized_scope(scope))
+    }
+    if normalized.is_empty() { normalized.push("report") }
+    let unknown = std.BTreeMap.new<str, ()>()
+    let applies = false
+    for scope in normalized {
+        if !is_known_scope(scopes, scope) { unknown.insert(scope.clone(), ()) }
+        if scopes.targets.get_view(scope) is .Some(ids) {
+            if ids.contains(visual) { applies = true }
+        }
+    }
+    if !unknown.is_empty() {
+        let shown = [py_repr(scope, escapes) for scope in unknown.keys_cloned()]
+        fail failure("filter ${py_repr(text(filter, "name"), escapes)} has unknown scope(s): [${std.text.join(shown, ", ")}]")
+    }
+    applies
+}
+
+priv fn predicate_operators() -> Vec<str> {
+    [
+        "between", "contains", "ends_with", "eq", "gt", "gte", "in", "is_not_null", "is_null", "lt", "lte", "ne",
+        "not_contains", "not_ends_with", "not_in", "not_starts_with", "relative_date", "starts_with",
+    ]
+}
+
+priv fn value_count_error(op: str, count: u64) -> str {
+    match op {
+        "is_null" | "is_not_null" => if count == 0 { "" } else { "$op no admite valores" },
+        "in" | "not_in" => if count > 0 { "" } else { "$op requiere al menos un valor" },
+        "between" => if count == 2 { "" } else { "between requiere exactamente dos valores" },
+        "relative_date" => if count == 4 { "" } else { "relative_date requiere cuatro valores" },
+        _ => if count == 1 { "" } else { "$op requiere exactamente un valor" },
+    }
+}
+
+priv fn semantic_predicate(op: str, move expression: std.json.Value, values: [std.json.Value], escapes: std.BTreeMap<str, str>) -> std.json.Value fails { Failure } {
+    if !predicate_operators().contains(op) {
+        let allowed = [py_repr(name, escapes) for name in predicate_operators()]
+        fail failure("op no permitido: ${py_repr(op, escapes)}; allowlist=[${std.text.join(allowed, ", ")}]")
+    }
+    let reason = value_count_error(op, values.len())
+    if !reason.is_empty() { fail failure(reason) }
+    let copied: Vec<std.json.Value> = []
+    for value in values {
+        if value.is_array() || value.is_object() { fail failure("semantic filter values must contain scalars") }
+        copied.push(value.clone())
+    }
+    let out = members()
+    put_text(mut out, "op", op)
+    put(mut out, "expression", move expression)
+    put(mut out, "values", list_json(move copied))
+    finish(move out)
+}

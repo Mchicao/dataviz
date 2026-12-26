@@ -1,0 +1,94 @@
+namespace dv.service_authoring
+
+priv const TOO_LARGE_IDENTITY: str = "A semantic identity exceeds the discovery response budget."
+priv const NO_PERSISTENCE: str = "Analysis persistence is not configured."
+priv const NO_SEARCH: str = "Knowledge search is not configured."
+
+priv fn error(message: str, status: u16, code: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.new(message, status, code) }
+
+priv fn invalid() -> dv.service_core.ServiceError { error("Invalid tool arguments.", 400, "MCP_INVALID_ARGUMENT") }
+
+priv fn rejected(reason: str) -> dv.service_core.ServiceError {
+    if contains_sensitive_text(reason) { return invalid() }
+    error(reason, 400, "MCP_OPERATION_REJECTED")
+}
+
+priv fn missing() -> dv.service_core.ServiceError { error("Resource is not available.", 404, "MCP_RESOURCE_UNAVAILABLE") }
+
+priv fn conflict() -> dv.service_core.ServiceError {
+    error("The request conflicts with the current durable state.", 409, "MCP_STATE_CONFLICT")
+}
+
+priv fn expired() -> dv.service_core.ServiceError { error("Authentication has expired.", 401, "MCP_AUTH_EXPIRED") }
+
+priv fn blocked() -> dv.service_core.ServiceError {
+    error("The tool result was blocked by the output safety policy.", 500, "MCP_OUTPUT_BLOCKED")
+}
+
+priv fn server_derived() -> dv.service_core.ServiceError {
+    error("Server-derived cost or confirmation parameters are not accepted.", 400, "MCP_SERVER_DERIVED_REJECTED")
+}
+
+priv fn document_missing() -> dv.service_core.ServiceError { error("Document is not available.", 404, "MCP_NOT_FOUND") }
+
+priv fn analysis_unavailable() -> dv.service_core.ServiceError { error("Analysis is not configured.", 503, "MCP_ANALYSIS_UNAVAILABLE") }
+
+priv fn persistence_unavailable() -> dv.service_core.ServiceError { error(NO_PERSISTENCE, 503, "MCP_ANALYSIS_UNAVAILABLE") }
+
+priv fn agent_unavailable() -> dv.service_core.ServiceError { error("Analysis agent is not configured.", 503, "MCP_AGENT_UNAVAILABLE") }
+
+priv fn knowledge_unavailable() -> dv.service_core.ServiceError { error("Knowledge is not configured.", 503, "MCP_KNOWLEDGE_UNAVAILABLE") }
+
+priv fn search_unavailable() -> dv.service_core.ServiceError { error(NO_SEARCH, 503, "MCP_KNOWLEDGE_UNAVAILABLE") }
+
+priv fn identity_too_large() -> dv.service_core.ServiceError { error(TOO_LARGE_IDENTITY, 413, "MCP_DISCOVERY_TOO_LARGE") }
+
+priv fn discovery_too_large() -> dv.service_core.ServiceError {
+    error("Semantic discovery exceeds the response budget.", 413, "MCP_DISCOVERY_TOO_LARGE")
+}
+
+priv fn history_too_large() -> dv.service_core.ServiceError {
+    error("A history identity exceeds the response budget.", 413, "MCP_HISTORY_TOO_LARGE")
+}
+
+priv fn version_too_large() -> dv.service_core.ServiceError {
+    error("The complete version exceeds the response budget.", 413, "MCP_VERSION_TOO_LARGE")
+}
+
+priv fn version_invalid() -> dv.service_core.ServiceError {
+    error("The requested version has no valid canonical snapshot.", 409, "AUTHORING_VERSION_INVALID")
+}
+
+pub fn read_unavailable() -> dv.service_core.ServiceError {
+    error("Bounded authoring reads are not supported by this store.", 503, "AUTHORING_READ_UNAVAILABLE")
+}
+
+priv fn sanitize(problem: dv.service_core.ServiceError) -> dv.service_core.ServiceError {
+    match problem.code {
+        "MCP_INVALID_ARGUMENT" | "BAD_REQUEST" => invalid(),
+        "MCP_OPERATION_REJECTED" => problem.clone(),
+        "MCP_STATE_CONFLICT" | "IDEMPOTENCY_CONFLICT" => conflict(),
+        "MCP_RESOURCE_UNAVAILABLE" | "RESOURCE_NOT_FOUND" => missing(),
+        "MCP_ACCESS_DENIED" | "ACCESS_DENIED" => error("Access denied.", 403, "MCP_ACCESS_DENIED"),
+        "MCP_AUTH_EXPIRED" => expired(),
+        "MCP_OUTPUT_BLOCKED" => blocked(),
+        "MCP_SERVER_DERIVED_REJECTED" => server_derived(),
+        "MCP_NOT_FOUND" => document_missing(),
+        "MCP_ANALYSIS_UNAVAILABLE" => if problem.message == NO_PERSISTENCE { persistence_unavailable() } else { analysis_unavailable() },
+        "MCP_AGENT_UNAVAILABLE" => agent_unavailable(),
+        "MCP_KNOWLEDGE_UNAVAILABLE" => if problem.message == NO_SEARCH { search_unavailable() } else { knowledge_unavailable() },
+        "MCP_DISCOVERY_TOO_LARGE" => if problem.message == TOO_LARGE_IDENTITY { identity_too_large() } else { discovery_too_large() },
+        "MCP_HISTORY_TOO_LARGE" => history_too_large(),
+        "MCP_VERSION_TOO_LARGE" => version_too_large(),
+        "AUTHORING_READ_UNAVAILABLE" => read_unavailable(),
+        "AUTHORING_VERSION_INVALID" => version_invalid(),
+        "INTERNAL_ERROR" | "MCP_INTERNAL_ERROR" => error("The MCP tool failed.", 500, "MCP_INTERNAL_ERROR"),
+        _ => if problem.status == 429 {
+            error("Request rate limit exceeded.", 429, "MCP_RATE_LIMITED")
+        } else if problem.status >= 500 {
+            error("The MCP tool failed.", problem.status, "MCP_INTERNAL_ERROR")
+        } else {
+            error("The request was rejected.", 400, "MCP_REQUEST_REJECTED")
+        },
+    }
+}

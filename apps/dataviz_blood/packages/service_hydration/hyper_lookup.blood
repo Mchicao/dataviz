@@ -1,0 +1,181 @@
+namespace dv.service_hydration
+
+@derive(Eq)
+pub struct LookupKeys {
+    pub left: str
+    pub right: str
+}
+
+priv struct Segment {
+    name: str
+    end: u64
+}
+
+priv fn bracket_segment(text: str, start: u64) -> Option<Segment> {
+    if start >= text.len() || text.byte(start) != '[' { return .None }
+    let name = ""
+    let at = start + 1
+    let from = at
+    while at < text.len() {
+        if text.byte(at) != ']' {
+            at += 1
+            continue
+        }
+        name.push(text[from..at])
+        if at + 1 >= text.len() || text.byte(at + 1) != ']' { return .Some(Segment { name, end: at + 1 }) }
+        name.push("]")
+        at += 2
+        from = at
+    }
+    .None
+}
+
+priv fn qualified_reference(text: str) -> Option<ColumnReference> {
+    let table = bracket_segment(text, 0)?
+    if table.end >= text.len() || text.byte(table.end) != '.' { return .None }
+    let field = bracket_segment(text, table.end + 1)?
+    if field.end != text.len() { return .None }
+    .Some(ColumnReference { table: table.name.clone(), field: field.name.clone() })
+}
+
+pub fn parse_hyper_bindings(column_bindings: std.BTreeMap<str, str>) -> std.BTreeMap<str, ColumnReference> fails { PackagedDataError } {
+    let out = std.BTreeMap.new<str, ColumnReference>()
+    for (logical, physical) in column_bindings.entries_cloned() {
+        let .Some(reference) = qualified_reference(physical) else { fail unmapped(logical) }
+        out.insert(logical.clone(), reference)
+    }
+    out
+}
+
+priv fn unmapped(logical: str) -> PackagedDataError { packaged("Extract column mapping is absent or ambiguous: '$logical'") }
+
+priv fn list_at(value: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    let found = value.get_view(key)?
+    let .List { items } = found else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+priv fn attribute(value: std.json.Value, key: str) -> Option<str> {
+    let attributes = value.get_view("attrib")?
+    view_text(attributes, key)
+}
+
+priv fn tagged(parts: Vec<std.json.Value>, tag: str) -> Option<std.json.Value> {
+    let left = parts.len()
+    while left > 0 {
+        left -= 1
+        if (view_text(parts[left], "tag") ?? "") == tag && !tag.is_empty() { return .Some(parts[left].clone()) }
+    }
+    .None
+}
+
+priv struct Relationship {
+    first: str
+    second: str
+    keys: Option<LookupKeys>
+}
+
+priv fn column_key(operand: std.json.Value, table: str, bindings: std.BTreeMap<str, ColumnReference>) -> Option<str> {
+    let key = attribute(operand, "op")?
+    if key.len() < 2 || !key.starts_with("[") || !key.ends_with("]") { return .None }
+    let inner = key[1..key.len() - 1].clone()
+    let binding = bindings.get_cloned(inner)?
+    let nested: Vec<std.json.Value> = list_at(operand, "children") ?? []
+    if view_text(operand, "tag") != .Some("expression") || !nested.is_empty() || binding.table != table { return .None }
+    .Some(inner)
+}
+
+priv fn relationship_keys(parts: Vec<std.json.Value>, first: str, second: str, bindings: std.BTreeMap<str, ColumnReference>) -> Option<LookupKeys> {
+    let expression = tagged(parts, "expression")?
+    let operands: Vec<std.json.Value> = list_at(expression, "children") ?? []
+    if parts.len() != 3 || attribute(expression, "op") != .Some("=") || operands.len() != 2 { return .None }
+    .Some(LookupKeys { left: column_key(operands[0], first, bindings)?, right: column_key(operands[1], second, bindings)? })
+}
+
+priv fn endpoint(parts: Vec<std.json.Value>, tag: str) -> Option<str> { attribute(tagged(parts, tag)?, "object-id") }
+
+priv fn relationships(graph: std.json.Value, bindings: std.BTreeMap<str, ColumnReference>) -> Vec<Relationship> {
+    let out: Vec<Relationship> = []
+    let sections: Vec<std.json.Value> = list_at(graph, "children") ?? []
+    for section in sections {
+        if view_text(section, "tag") != .Some("relationships") { continue }
+        let edges: Vec<std.json.Value> = list_at(section, "children") ?? []
+        for edge in edges {
+            if view_text(edge, "tag") != .Some("relationship") { continue }
+            let parts: Vec<std.json.Value> = list_at(edge, "children") ?? []
+            let .Some(first) = endpoint(parts, "first-end-point") else { continue }
+            let .Some(second) = endpoint(parts, "second-end-point") else { continue }
+            let keys = relationship_keys(parts, first, second, bindings)
+            out.push(Relationship { first, second, keys })
+        }
+    }
+    out
+}
+
+priv fn relationship_root(edges: Vec<Relationship>, current: str) -> str {
+    if edges.is_empty() { return current.clone() }
+    for table in [current.clone(), edges[0].first.clone(), edges[0].second.clone()] {
+        let is_center = true
+        for edge in edges { if edge.first != table && edge.second != table { is_center = false } }
+        if is_center { return table.clone() }
+    }
+    current.clone()
+}
+
+priv fn lookup_keys(edges: Vec<Relationship>, root: str) -> std.BTreeMap<str, LookupKeys> {
+    let out = std.BTreeMap.new<str, LookupKeys>()
+    let seen = std.BTreeSet.new<str>()
+    for edge in edges {
+        let is_first = edge.first == root
+        if is_first == (edge.second == root) { continue }
+        let table = if is_first { edge.second.clone() } else { edge.first.clone() }
+        if seen.contains(table) {
+            let _ = out.remove(table)
+            continue
+        }
+        seen.insert(table.clone())
+        let .Some(keys) = edge.keys.clone() else { continue }
+        out.insert(table, if is_first { keys } else { LookupKeys { left: keys.right.clone(), right: keys.left.clone() } })
+    }
+    out
+}
+
+pub fn parse_hyper_lookup_keys(graph: std.json.Value, root: str, bindings: std.BTreeMap<str, ColumnReference>) -> std.BTreeMap<str, LookupKeys> {
+    lookup_keys(relationships(graph, bindings), root)
+}
+
+priv fn mismatched() -> PackagedDataError { packaged("Federation tables do not match the Hyper extract") }
+
+priv fn alias_for(aliases: std.BTreeMap<str, str>, name: str) -> str fails { PackagedDataError } {
+    let .Some(alias) = aliases.get_cloned(name) else { fail mismatched() }
+    alias_sql(alias)?
+}
+
+pub fn hyper_relation_sql(spec: Option<std.json.Value>, tables: std.BTreeMap<str, HyperTable>, aliases: std.BTreeMap<str, str>) -> str fails { PackagedDataError } {
+    let .Some(map) = spec else { fail packaged("Missing federation") }
+    let kind = view_text(map, "kind") ?? ""
+    if kind == "table" {
+        let name = view_text(map, "name") ?? ""
+        let .Some(table) = tables.get_cloned(dv.pycompat.casefold(name)) else { fail mismatched() }
+        let alias = alias_for(aliases, name)?
+        return "${table.sql()} AS $alias"
+    }
+    if kind != "join" { fail packaged("Unsupported federation node") }
+    let join = view_text(map, "join") ?? "inner"
+    let keyword = match join {
+        "inner" => "INNER"
+        "left" => "LEFT"
+        "right" => "RIGHT"
+        "full" => "FULL"
+        _ => fail packaged("Unsupported federation join: '$join'")
+    }
+    let left = hyper_relation_sql(object_at(map, "left"), tables, aliases)?
+    let right = hyper_relation_sql(object_at(map, "right"), tables, aliases)?
+    let left_alias = alias_for(aliases, view_text(map, "left_table") ?? "")?
+    let right_alias = alias_for(aliases, view_text(map, "right_table") ?? "")?
+    let left_field = column_sql(view_text(map, "left_field") ?? "")?
+    let right_field = column_sql(view_text(map, "right_field") ?? "")?
+    "($left $keyword JOIN $right ON $left_alias.$left_field = $right_alias.$right_field)"
+}

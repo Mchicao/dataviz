@@ -1,0 +1,164 @@
+namespace dv.service_connectors
+
+priv fn read_failure(connector: EnterpriseConnector, script: Vec<Result<HttpResponse, TransportError>>) -> str fails { ContractError } {
+    let context = alice()?
+    provide { Fixture(script, 0.0) } {
+        let found: Result<EnterpriseReadResult, EnterpriseConnectorError> = try connector.read(context)
+        match move found {
+            .Ok(result) => "stopped: ${result.stopped_reason.text()}",
+            .Err(problem) => std.text.show(problem),
+        }
+    }
+}
+
+test "the base URL must be an allowed https origin" {
+    let refused: Vec<str> = [
+        "http://source.example",
+        "https://other.example",
+        "https://user:pass@source.example",
+        "https://source.example?a=1",
+        "https://source.example#frag",
+        "https://source.example:8443",
+    ]
+    for url in refused { assert (try EnterpriseConnector.new(bind("jira", "OPS")?, url, ["source.example"], Adapter.Jira)).is_err() }
+    let connector = EnterpriseConnector.new(bind("jira", "OPS")?, "https://source.example/base//", ["source.example"], Adapter.Jira)?
+    assert connector.base_url == "https://source.example/base"
+}
+
+test "errors and debug text never show secrets" {
+    let limited = EnterpriseConnectorError { category: ErrorCategory.RateLimited, connector_id: "jira", status: .Some(429) }
+    assert "$limited" == "jira: rate_limited (HTTP 429)"
+    let denied = EnterpriseConnectorError { category: ErrorCategory.Authorization, connector_id: "jira", status: .None }
+    assert "$denied" == "jira: authorization"
+    let request = HttpRequest { method: "GET", url: "https://source.example/api", headers: one_header("Authorization", "Bearer top-secret"), body: .None }
+    assert !"$request".contains("top-secret")
+    let response = HttpResponse { status: 200, payload: .Some(json("{\"secret\":\"hidden\"}")?), headers: one_header("Set-Cookie", "session=super-secret") }
+    assert !"$response".contains("super-secret") && !"$response".contains("hidden")
+}
+
+test "a Jira read returns scoped evidence" {
+    let connector = connect(Adapter.Jira, "jira-a", "OPS")?
+    let context = alice()?
+    provide { Fixture([answer("{\"issues\":[${issue("OPS-1")}],\"isLast\":true}")?], 0.0) } {
+        let result = connector.read(context)?
+        assert result.complete && result.stopped_reason == StoppedReason.Complete && result.pages_read == 1
+        assert result.records.len() == 1
+        let record = result.records[0].clone()
+        assert record.record_id == "OPS-1" && record.kind == EvidenceKind.Document
+        assert record.text == "CPU regression\nstatus: Open\nlatency rose 20%\nrelated issues: "
+        assert record.source_url == "https://source.example/browse/OPS-1"
+        assert record.content_hash == "fd7e97adc569d9df9a81eae21d4385c62dd6d5d34830a3d95ba0bcd43a0b9b85"
+        assert record.expires_at.ns == FIXED_NOW.ns + 300000000000
+        let sent = Recorder.requests()
+        assert sent.len() == 1 && sent[0].method == "POST"
+        assert sent[0].url == "https://source.example/rest/api/3/search/jql"
+        assert header(sent[0], "Authorization") == "Bearer synthetic-token"
+        assert Recorder.timeouts() == [30.0]
+    }
+    assert (try connector.normalize(json(issue("OPS-2", "OTHER"))?, FIXED_NOW)).is_err()
+    assert (try connector.normalize(json("{}")?, FIXED_NOW)).is_err()
+}
+
+test "a retry waits for the requested delay and shrinks the timeout" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let context = alice()?
+    provide { Fixture([refusal(503, one_header("Retry-After", "2.5")), answer("{\"issues\":[${issue("OPS-1")}],\"isLast\":true}")?], 0.0) } {
+        assert connector.read(context)?.complete
+        assert Recorder.delays() == [2.5]
+        assert Recorder.timeouts() == [30.0, 27.5]
+    }
+}
+
+test "a retry delay beyond the deadline stops the read" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let context = alice()?
+    provide { Fixture([refusal(429, one_header("Retry-After", "999"))], 0.0) } {
+        let result = connector.read(context)?
+        assert !result.complete && result.stopped_reason == StoppedReason.TimeLimit
+        assert Recorder.delays().is_empty()
+    }
+}
+
+test "exhausted retries report the last status" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let context = alice()?
+    provide { Fixture([refusal(429, no_headers()), refusal(429, no_headers()), refusal(429, no_headers())], 0.0) } {
+        let found: Result<EnterpriseReadResult, EnterpriseConnectorError> = try connector.read(context)
+        assert found is .Err(problem) && problem.category == ErrorCategory.RateLimited && problem.status == .Some(429)
+        assert Recorder.delays() == [1.0, 1.0]
+    }
+}
+
+test "a slow answer stops at the time limit" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let context = alice()?
+    provide { Fixture([answer("{\"issues\":[${issue("OPS-1")}],\"isLast\":true}")?], 30.0) } {
+        let result = connector.read(context)?
+        assert result.stopped_reason == StoppedReason.TimeLimit && result.pages_read == 1 && result.records.is_empty()
+    }
+}
+
+test "authorization and cancellation come before secrets" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let context = alice()?
+    provide { Fixture([], 0.0) } {
+        for other in [EnterpriseReadContext.new("other", "alice")?, EnterpriseReadContext.new("tenant-a", "mallory")?] {
+            let found: Result<EnterpriseReadResult, EnterpriseConnectorError> = try connector.read(other)
+            assert found is .Err(problem) && problem.category == ErrorCategory.Authorization
+        }
+        let result = connector.read_with_cancel(context, || true)?
+        assert !result.complete && result.stopped_reason == StoppedReason.Cancelled && result.pages_read == 0
+        assert Recorder.secret_calls() == 0 && Recorder.requests().is_empty()
+    }
+}
+
+test "a missing secret is an authentication failure" {
+    let binding = bind("jira", "OPS", "refs/missing")?
+    let connector = EnterpriseConnector.new(binding, "https://source.example", ["source.example"], Adapter.Jira)?
+    assert read_failure(connector, [])? == "jira: authentication"
+}
+
+test "a repeated cursor is a source error" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let script = [
+        answer("{\"issues\":[${issue("OPS-1")}],\"nextPageToken\":\"same\"}")?,
+        answer("{\"issues\":[${issue("OPS-2")}],\"nextPageToken\":\"same\"}")?,
+    ]
+    assert read_failure(connector, script.to_vec())? == "jira: source_error"
+}
+
+test "page and record limits stop the read" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    let page = answer("{\"issues\":[${issue("OPS-1")},${issue("OPS-2")}],\"isLast\":false,\"nextPageToken\":\"more\"}")?
+    let one_page = EnterpriseReadContext.new("tenant-a", "alice", 10, 1)?
+    let two_records = EnterpriseReadContext.new("tenant-a", "alice", 2, 5)?
+    let one_record = EnterpriseReadContext.new("tenant-a", "alice", 1, 5)?
+    provide { Fixture([page.clone(), page.clone(), page.clone()], 0.0) } {
+        let paged = connector.read(one_page)?
+        assert !paged.complete && paged.stopped_reason == StoppedReason.PageLimit && paged.records.len() == 2
+        let exact = connector.read(two_records)?
+        assert exact.stopped_reason == StoppedReason.RecordLimit && exact.records.len() == 2
+        let cut = connector.read(one_record)?
+        assert cut.stopped_reason == StoppedReason.RecordLimit && cut.records.len() == 1 && cut.pages_read == 1
+    }
+}
+
+test "transport errors keep only their category" {
+    let connector = connect(Adapter.Jira, "jira", "OPS")?
+    assert read_failure(connector, [.Err(TransportError.Timeout { message: "deadline" })])? == "jira: timeout"
+    assert read_failure(connector, [.Err(TransportError.Unavailable { message: "down" })])? == "jira: unavailable"
+    assert read_failure(connector, [.Err(TransportError.SsrfBlocked { message: "blocked" })])? == "jira: source_error"
+    assert read_failure(connector, [.Err(TransportError.ResponseTooLarge)])? == "jira: source_error"
+    assert read_failure(connector, [.Err(TransportError.InvalidJson)])? == "jira: source_error"
+    assert read_failure(connector, [refusal(302, one_header("location", "https://evil.example/"))])? == "jira: source_error (HTTP 302)"
+}
+
+test "the factory builds known adapters and refuses unknown ones" {
+    for id in supported_adapter_ids() { assert adapter_for(id) is .Some(adapter) && adapter.connector_id() == id }
+    assert adapter_for("unknown").is_none()
+    let built = build_connector(bind("jira", "OPS")?, "https://source.example", ["source.example"], .Some(7))?
+    assert built.connector_id() == "jira" && built.binding_generation == .Some(7)
+    let fallback = build_connector(bind("custom", "scope-1")?, "https://source.example", ["source.example"], .Some(2))?
+    assert fallback.connector_id() == "enterprise" && fallback.binding_generation == .Some(2)
+    assert read_failure(fallback, [])? == "enterprise: unsupported"
+}

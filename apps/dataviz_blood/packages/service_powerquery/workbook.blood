@@ -1,0 +1,284 @@
+namespace dv.service_powerquery
+
+pub const MAX_FILE_BYTES: u64 = 33554432
+pub const MAX_INFLATED_BYTES: u64 = 100663296
+pub const MAX_ZIP_MEMBERS: u64 = 2000
+priv const DATE_FORMATS: [str; 30] = ["14", "15", "16", "17", "18", "19", "20", "21", "22", "45", "47", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "50", "51", "52", "53", "54", "55", "56", "57", "58"]
+priv const SHEET_TYPES: [str; 5] = ["worksheet", "chartsheet", "dialogsheet", "xlMacrosheet", "xlIntlMacrosheet"]
+
+@derive(Copy, Eq, Show)
+priv enum CellFormat { Other, DateTime, TimeDelta }
+
+priv struct SheetPart {
+    name: str
+    path: str
+}
+
+priv struct Relationship {
+    target: str
+    kind: str
+}
+
+struct LoadedWorkbook {
+    archive: zip.Archive
+    parts: std.BTreeMap<str, u64>
+    folder: str
+    file: str
+    strings: Vec<str>
+    formats: Vec<CellFormat>
+    is_1904: bool
+    sheets: Vec<SheetPart>
+    tables: std.BTreeMap<str, TableMeta>
+}
+
+priv fn zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_ZIP_MEMBERS,
+        max_archive_bytes: MAX_FILE_BYTES,
+        max_entry_bytes: std.u64.MAX,
+        max_inflated_bytes: std.u64.MAX,
+        max_inflate_bytes: MAX_INFLATED_BYTES,
+    }
+}
+
+priv fn part_key(path: str) -> str { std.text.ascii_lower_str(path.replace("\\", "/")) }
+
+fn LoadedWorkbook.load(raw: [u8], deadline: u64, mut inflated_bytes: u64) -> LoadedWorkbook needs { std.sys.Clock } fails { PowerQueryError } {
+    check_deadline(deadline)?
+    let archive = zip.Archive.from_bytes_with(raw, zip_options()) catch { _ => fail invalid_input() }
+    let tables = inspect_archive(archive, deadline, mut inflated_bytes)?
+    check_deadline(deadline)?
+    let parts = std.BTreeMap.new<str, u64>()
+    let entries = archive.entries()
+    for i in 0..entries.len { parts.insert(part_key(entries[i].path), i) }
+    let book = LoadedWorkbook { archive, parts, folder: "xl/", file: "workbook.xml", strings: [], formats: [], is_1904: false, sheets: [], tables }
+    book.read_package()?
+    book.read_strings()?
+    book.read_styles()?
+    let relationships = book.read_relationships()?
+    book.read_workbook(relationships)?
+    check_deadline(deadline)?
+    book
+}
+
+fn LoadedWorkbook.reader(book: LoadedWorkbook, path: str) -> Option<XmlReader> fails { PowerQueryError } {
+    let .Some(index) = book.parts.get_cloned(part_key(path)) else { return .None }
+    let bytes = book.archive.bytes_at(index, zip_options()) catch { _ => fail invalid_input() }
+    .Some(XmlReader.new(bytes, false))
+}
+
+fn LoadedWorkbook.has_sheet(book: LoadedWorkbook, name: str) -> bool { book.sheet_path(name).is_some() }
+
+fn LoadedWorkbook.sheet_path(book: LoadedWorkbook, name: str) -> Option<str> {
+    for sheet in book.sheets { if sheet.name == name { return .Some(sheet.path.clone()) } }
+    .None
+}
+
+priv fn XmlReader.open_element(mut r: XmlReader, wanted: str) fails { PowerQueryError } {
+    loop {
+        match r.next()? {
+            .Start { name, .. } => { if local_name(name) == wanted { return } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn LoadedWorkbook.read_package(mut book: LoadedWorkbook) fails { PowerQueryError } {
+    let .Some(r) = book.reader("_rels/.rels")? else { fail invalid_input() }
+    r.open_element("Relationships")?
+    let found: Option<str> = .None
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => {
+                let kind = raw_attribute(attributes, "Type") ?? ""
+                if local_name(name) == "Relationship" && kind.ends_with("/relationships/officeDocument") {
+                    let target = decoded_attribute(attributes, "Target")?
+                    if target.is_some() { found = target }
+                }
+            }
+            .End { name } => { if local_name(name) == "Relationships" { break } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+    let .Some(target) = found else { fail invalid_input() }
+    let start: u64 = 0
+    for i in 0..target.len() { if target.byte(i) == '/' { start = i + 1 } }
+    let skipped: u64 = if target.starts_with("/") { 1 } else { 0 }
+    book.folder = target[skipped..start].clone()
+    if start < target.len() { book.file = target[start..].clone() }
+}
+
+priv fn LoadedWorkbook.read_strings(mut book: LoadedWorkbook) fails { PowerQueryError } {
+    let .Some(r) = book.reader("${book.folder}sharedStrings.xml")? else { return }
+    r.open_element("sst")?
+    loop {
+        match r.next()? {
+            .Start { name, .. } => { if local_name(name) == "si" { book.strings.push(r.rich_text(name)?) } }
+            .End { name } => { if local_name(name) == "sst" { return } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn LoadedWorkbook.read_styles(mut book: LoadedWorkbook) fails { PowerQueryError } {
+    let .Some(r) = book.reader("${book.folder}styles.xml")? else { return }
+    let codes = std.BTreeMap.new<str, str>()
+    let group = ""
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => {
+                let local = local_name(name)
+                if group.is_empty() {
+                    if local is "numFmts" | "fonts" | "fills" | "borders" | "cellXfs" { group = local }
+                } else if group == "numFmts" && local == "numFmt" {
+                    if raw_attribute(attributes, "numFmtId") is .Some(id) {
+                        if decoded_attribute(attributes, "formatCode")? is .Some(code) { codes.insert(id.clone(), code.clone()) }
+                    }
+                } else if group == "cellXfs" && local == "xf" {
+                    book.formats.push(cell_format(codes, raw_attribute(attributes, "numFmtId")))
+                    r.skip_record("xf")?
+                }
+            }
+            .End { name } => {
+                let local = local_name(name)
+                if group.is_empty() && local == "styleSheet" { return }
+                if local == group { group = "" }
+            }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn XmlReader.skip_record(mut r: XmlReader, wanted: str) fails { PowerQueryError } {
+    loop {
+        match r.next()? {
+            .End { name } => { if local_name(name) == wanted { return } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn cell_format(codes: std.BTreeMap<str, str>, id: Option<str>) -> CellFormat {
+    let .Some(found) = id else { return .Other }
+    if codes.get_cloned(found) is .Some(code) { return custom_format(code) }
+    if found == "46" { return .TimeDelta }
+    for known in DATE_FORMATS { if known == found { return .DateTime } }
+    .Other
+}
+
+priv fn is_same_letter(left: u32, right: u32) -> bool {
+    let lowered = if left >= 'A' && left <= 'Z' { left + 32 } else { left }
+    let other = if right >= 'A' && right <= 'Z' { right + 32 } else { right }
+    lowered == other
+}
+
+priv fn custom_format(code: str) -> CellFormat {
+    let escaped = false
+    let quoted = false
+    let brackets: u64 = 0
+    let previous: u32 = ' '
+    let elapsed = false
+    let meridiem = false
+    for c: u32 in code.chars() {
+        if escaped {
+            escaped = false
+        } else if quoted {
+            if c == '"' { quoted = false }
+        } else if c == '_' || c == '\\' || c == '*' {
+            escaped = true
+        } else if c == '"' {
+            quoted = true
+        } else if c == ';' {
+            return .Other
+        } else if c == '[' {
+            brackets += 1
+        } else if c == ']' {
+            if brackets == 1 && elapsed { return .TimeDelta }
+            if brackets > 0 { brackets -= 1 }
+        } else if brackets == 0 && !meridiem && (c == 'a' || c == 'A') {
+            meridiem = true
+        } else if brackets == 0 && meridiem && (c == 'p' || c == 'P' || c == 'm' || c == 'M' || c == '/') {
+            return .DateTime
+        } else if brackets == 0 && !meridiem && is_date_letter(c) {
+            return .DateTime
+        } else if !(elapsed && is_same_letter(c, previous)) {
+            elapsed = previous == '[' && is_clock_letter(c)
+        }
+        previous = c
+    }
+    .Other
+}
+
+priv fn is_clock_letter(c: u32) -> bool { c == 'm' || c == 'h' || c == 's' || c == 'M' || c == 'H' || c == 'S' }
+
+priv fn is_date_letter(c: u32) -> bool { is_clock_letter(c) || c == 'd' || c == 'y' || c == 'D' || c == 'Y' }
+
+priv fn LoadedWorkbook.read_relationships(book: LoadedWorkbook) -> std.BTreeMap<str, Relationship> fails { PowerQueryError } {
+    let .Some(r) = book.reader("${book.folder}_rels/${book.file}.rels")? else { fail invalid_input() }
+    let out = std.BTreeMap.new<str, Relationship>()
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => {
+                if local_name(name) == "Relationship" {
+                    if raw_attribute(attributes, "Id") is .Some(id) {
+                        out.insert(id.clone(), Relationship { target: raw_attribute(attributes, "Target") ?? "", kind: raw_attribute(attributes, "Type") ?? "" })
+                    }
+                }
+            }
+            .End { name } => { if local_name(name) == "Relationships" { return out } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn LoadedWorkbook.read_workbook(mut book: LoadedWorkbook, relationships: std.BTreeMap<str, Relationship>) fails { PowerQueryError } {
+    let .Some(r) = book.reader("${book.folder}${book.file}")? else { return }
+    loop {
+        match r.next()? {
+            .Start { name, attributes } => match local_name(name) {
+                "sheet" => book.add_sheet(attributes, relationships)?,
+                "workbookPr" => {
+                    if raw_attribute(attributes, "date1904") is .Some(flag) { book.is_1904 = flag == "1" || flag == "true" }
+                }
+                "definedName" => {
+                    if decoded_attribute(attributes, "name")?.is_some() { let _ = r.content(name, false)? }
+                }
+                _ => (),
+            },
+            .End { name } => { if local_name(name) == "workbook" { return } }
+            .Eof => fail invalid_input(),
+            _ => (),
+        }
+    }
+}
+
+priv fn LoadedWorkbook.add_sheet(mut book: LoadedWorkbook, attributes: Vec<RawAttribute>, relationships: std.BTreeMap<str, Relationship>) fails { PowerQueryError } {
+    let name = ""
+    let id = ""
+    for attribute in attributes {
+        if attribute.name == "name" {
+            name = decoded(attribute.value)?
+        } else if attribute.name == "state" {
+            if !(attribute.value is "visible" | "hidden" | "veryHidden") { fail invalid_input() }
+        } else if local_name(attribute.name) == "id" {
+            id = attribute.value.clone()
+        }
+    }
+    let .Some(found) = relationships.get_view(id) else { fail invalid_input() }
+    if !is_sheet_type(found.kind) { fail invalid_input() }
+    let path = if found.target.starts_with("/") { found.target[1..].clone() } else { "${book.folder}${found.target}" }
+    book.sheets.push(SheetPart { name, path })
+}
+
+priv fn is_sheet_type(kind: str) -> bool {
+    let start: u64 = 0
+    for i in 0..kind.len() { if kind.byte(i) == '/' { start = i + 1 } }
+    for known in SHEET_TYPES { if known == kind[start..] { return true } }
+    false
+}

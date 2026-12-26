@@ -1,0 +1,344 @@
+namespace dv.service_migration_check
+
+priv const LEASE: dv.service_migration.WorkerIntervals = dv.service_migration.WorkerIntervals { lease_seconds: 30, heartbeat_seconds: 1 }
+
+priv struct Seed {
+    tenant: str
+    project: str
+}
+
+priv fn expect(holds: bool, name: str) fails { dv.service_core.ServiceError } {
+    if !holds { fail dv.service_core.ServiceError.internal("failed: $name") }
+}
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok $name") }
+
+priv fn json(text: str) -> std.json.Value fails { dv.service_core.ServiceError } {
+    try { std.json.Value.parse(text)? } catch { _ => fail dv.service_core.ServiceError.internal("bad fixture") }
+}
+
+priv fn unique(prefix: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let bytes = try { std.sys.Random.bytes(6)? } catch { _ => fail dv.service_core.ServiceError.internal("random") }
+    "$prefix${std.enc.hex_str(bytes)}"
+}
+
+priv fn seed_project() -> Seed needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let now = dv.service_core.Moment.now()
+    let seed = Seed { tenant: "worker_t_$run", project: "worker_p_$run" }
+    dv.store.create_tenant(dv.service_core.Tenant { id: seed.tenant.clone(), name: "Worker tenant", status: "active", quotas: "{}", created_at: now })?
+    dv.store.create_project(dv.service_core.Project {
+        id: seed.project.clone(), tenant_id: seed.tenant.clone(), name: "Worker project", description: .None, created_at: now,
+    })?
+    seed
+}
+
+priv fn enqueue(seed: Seed, job_type: str, version_number: i64) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let version = "${seed.project}-v$version_number"
+    dv.store.create_version(
+        seed.tenant,
+        dv.service_core.Version {
+            id: version.clone(), project_id: seed.project.clone(), version_number, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        },
+        .None,
+        .None,
+    )?
+    let queued = dv.store_platform.enqueue_job(dv.store_platform.JobRequest {
+        tenant_id: seed.tenant.clone(),
+        job_id: unique("job-")?,
+        project_id: seed.project.clone(),
+        version_id: version,
+        job_type: job_type.clone(),
+        input_payload: json("{\"source\":\"artifact-1\"}")?,
+        idempotency_key: "request-$version_number",
+        max_attempts: 3,
+    })?
+    queued.job.id.clone()
+}
+
+priv fn change(tenant_id: str, statement: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> i64 { tx.exec(statement, params)? })?
+}
+
+priv layer VersionPublisher.Refusing: dv.service_migration.VersionPublisher {
+    fn publish(job: dv.store_platform.Job, lease_token: str, completion: dv.service_migration.VersionJobCompletion) -> bool fails { dv.service_core.ServiceError } {
+        let _ = job.id.len() + lease_token.len() + completion.result.len()
+        false
+    }
+}
+
+priv layer JobHandler.ByType: dv.service_migration.JobHandler needs { dv.service_migration.CheckpointWriter, sql.Db } {
+    fn handle(run: dv.service_migration.JobRun) -> dv.service_migration.JobCompletion fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+        expect(run.input.encode() == "{\"source\":\"artifact-1\"}", "the handler receives the stored input")?
+        dv.service_migration.CheckpointWriter.checkpoint(run, json("{\"step\":\"source_ast\"}")?)?
+        let kind = run.job.job_type.clone()
+        if kind == "BREAKS" { fail dv.service_core.ServiceError.internal("secret detail") }
+        if kind == "REJECTS" { fail dv.service_core.ServiceError.bad_request("Wrong file.") }
+        if kind == "STOLEN" {
+            let _ = change(run.job.tenant_id, "UPDATE jobs SET lease_token='another-worker' WHERE tenant_id=$$1 AND id=$$2", [sql.text(run.job.tenant_id), sql.text(run.job.id)])?
+        }
+        dv.service_migration.JobCompletion.Result { value: json("{\"ok\":true}")? }
+    }
+}
+
+priv fn attempt(tenant_id: str) -> str
+    needs {
+        dv.service_migration.ClaimRunner, dv.service_migration.DurableJobStore, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown, std.Log,
+        std.sys.Random, std.tasks.Tasks
+    } {
+    let job = dv.service_migration.run_once(tenant_id, LEASE) catch {
+        dv.service_migration.LeaseLost { message: _ } => return "lease lost"
+        error => return "error ${error.code}: ${error.detail}"
+    }
+    if job is .Some(found) { found.id.clone() } else { "nothing" }
+}
+
+priv fn worker_scenario() needs {
+    sql.Db, dv.service_migration.ClaimRunner, dv.service_migration.DurableJobStore, dv.service_migration.LeaseWatch, dv.service_migration.WorkerShutdown, std.Log,
+    std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks
+} fails { dv.service_core.ServiceError } {
+    let seed = seed_project()?
+    let other = seed_project()?
+    let done = enqueue(seed, "COMPLETES", 1)?
+    expect(attempt(other.tenant) == "nothing", "another tenant has no work")?
+    let outcome = attempt(seed.tenant)
+    expect(outcome == done, "the job is completed, got $outcome")?
+    expect(dv.store_platform.get_job(seed.tenant, done)?.status == dv.service_core.JobStatus.Completed, "the job is stored as completed")?
+    let saved = dv.store_platform.get_job_checkpoint(seed.tenant, done)? ?? json("null")?
+    expect(saved.encode() == "{\"step\":\"source_ast\"}", "the checkpoint is stored")?
+    passed("a job is claimed, checkpointed and completed")
+
+    let broken = enqueue(seed, "BREAKS", 2)?
+    expect(attempt(seed.tenant) == broken, "a broken job is settled")?
+    let retried = dv.store_platform.get_job(seed.tenant, broken)?
+    expect(retried.status == dv.service_core.JobStatus.Pending && retried.error_code == .Some("INTERNAL_JOB_ERROR"), "an unexpected failure is retried")?
+    expect(retried.error_message == .Some("The job failed unexpectedly."), "the internal cause is not stored")?
+    let rejected = enqueue(seed, "REJECTS", 3)?
+    expect(attempt(seed.tenant) == rejected, "a rejected job is settled")?
+    let refused = dv.store_platform.get_job(seed.tenant, rejected)?
+    expect(refused.status == dv.service_core.JobStatus.Failed && refused.error_message == .Some("Wrong file."), "a sanitized failure is final")?
+    passed("failures are settled without their internal cause")
+
+    let stolen = enqueue(seed, "STOLEN", 4)?
+    expect(attempt(seed.tenant) == "lease lost", "a stolen lease is reported")?
+    expect(dv.store_platform.get_job(seed.tenant, stolen)?.status == dv.service_core.JobStatus.Running, "the new holder keeps the job")?
+    passed("a stolen lease cannot complete the job")
+}
+
+priv fn received(tenant: str) -> bool needs { dv.service_migration.JobListener, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let waiting = std.time.Timer.start()
+    while waiting.elapsed_ns() < 10000000000 {
+        let payloads = dv.service_migration.JobListener.wait(5.0) catch { _ => fail dv.service_core.ServiceError.internal("failed: the listener stays connected") }
+        if payloads.contains(tenant) { return true }
+    }
+    false
+}
+
+priv fn disconnected() -> bool needs { dv.service_migration.JobListener, std.sys.Clock } {
+    let waiting = std.time.Timer.start()
+    while waiting.elapsed_ns() < 5000000000 {
+        if (try dv.service_migration.JobListener.wait(0.1)).is_err() { return true }
+    }
+    false
+}
+
+priv fn connect_listener() needs { dv.service_migration.JobListener } fails { dv.service_core.ServiceError } {
+    dv.service_migration.JobListener.connect() catch { _ => fail dv.service_core.ServiceError.internal("failed: the listener connects") }
+}
+
+priv fn listener_scenario() needs { sql.Db, dv.service_migration.JobListener, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { dv.service_core.ServiceError } {
+    connect_listener()?
+    let early = dv.service_migration.JobListener.wait(0.0) catch { _ => fail dv.service_core.ServiceError.internal("failed: an idle listener is connected") }
+    expect(early.is_empty(), "an idle listener has no payloads")?
+    let tenant = unique("tenant-")?
+    let _ = change(tenant, "SELECT pg_notify($$1::text, $$2::text)", [sql.text(dv.service_migration.JOB_NOTIFY_CHANNEL), sql.text(tenant)])?
+    expect(received(tenant)?, "a committed notification is received")?
+    passed("committed notifications reach the listener")
+
+    dv.service_migration.JobListener.close()
+    expect(disconnected(), "a closed listener reports the disconnection")?
+    connect_listener()?
+    let ended = change(tenant, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'dataviz-worker-listener' AND datname = current_database()", [])?
+    expect(ended >= 1, "the listener names its session")?
+    expect(disconnected(), "a session ended by the server reports the disconnection")?
+    connect_listener()?
+    expect(!disconnected_now(), "the listener connects again")?
+    dv.service_migration.JobListener.close()
+    passed("a lost listener reports the disconnection and connects again")
+}
+
+priv fn disconnected_now() -> bool needs { dv.service_migration.JobListener } { (try dv.service_migration.JobListener.wait(0.0)).is_err() }
+
+priv struct StoredUploadObject {
+    key: str
+    uploaded: std.time.Timestamp
+    bytes: Vec<u8>
+}
+
+priv layer MemoryUploadObjects: dv.store_platform.ImageObjects needs { std.sys.Clock } {
+    let objects: std.sync.Mutex<Vec<StoredUploadObject>> = std.sync.Mutex.new<Vec<StoredUploadObject>>([])
+
+    fn available() -> bool { true }
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        let now = dv.service_core.Moment.now().at
+        objects.with(|mut held: Vec<StoredUploadObject>| -> bool {
+            for item in held { if item.key == key { return false } }
+            held.push(StoredUploadObject { key: key.clone(), uploaded: now, bytes: std.slice.to_vec(data) })
+            true
+        })
+    }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found = objects.with(|mut held: Vec<StoredUploadObject>| -> Option<Vec<u8>> {
+            for item in held { if item.key == key { return .Some(item.bytes.clone()) } }
+            .None
+        })
+        found ?? fail dv.service_core.ServiceError.not_found("Object", key)
+    }
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredUploadObject>| { held.retain(|item| item.key != key) })
+    }
+    fn exists(key: str) -> bool fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredUploadObject>| -> bool { held.any(|item| item.key == key) })
+    }
+    fn list_uploaded(prefix: str) -> Vec<dv.store_platform.SnapshotCandidate> fails { dv.service_core.ServiceError } {
+        objects.with(|mut held: Vec<StoredUploadObject>| -> Vec<dv.store_platform.SnapshotCandidate> {
+            let out: Vec<dv.store_platform.SnapshotCandidate> = []
+            for item in held {
+                if item.key.starts_with(prefix) { out.push(dv.store_platform.SnapshotCandidate { key: item.key.clone(), uploaded: item.uploaded }) }
+            }
+            out
+        })
+    }
+}
+
+priv fn uploader(seed: Seed, id: str) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: id.clone(),
+        tenant_id: seed.tenant.clone(),
+        issuer: "https://auth.dataviz.test",
+        audiences: [],
+        scopes: [],
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns: std.time.wall_ns() + 3600000000000 },
+    }
+}
+
+priv fn digest_of(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+priv fn abandoned_uploads_scenario(config: sql.pg.PoolConfig) needs { sql.Db, std.Log, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { dv.service_core.ServiceError } {
+    let seed_a = seed_project()?
+    let seed_b = seed_project()?
+    let person_a = uploader(seed_a, "uploader")
+    let person_b = uploader(seed_b, "uploader")
+    let version_a = "${seed_a.project}-v1"
+    dv.store.create_version(
+        seed_a.tenant,
+        dv.service_core.Version {
+            id: version_a.clone(), project_id: seed_a.project.clone(), version_number: 1, checksum: std.text.repeat("0", 64), is_active: true,
+            created_at: dv.service_core.Moment.now(),
+        },
+        .None,
+        .None,
+    )?
+    let key_abandoned = "${seed_a.tenant}/uploads/${seed_a.project}/owner/abandoned.twbx"
+    let key_job = "${seed_a.tenant}/uploads/${seed_a.project}/owner/job.twbx"
+    let key_link_recent = "${seed_a.tenant}/uploads/${seed_a.project}/owner/link-recent.twbx"
+    let key_link_old = "${seed_a.tenant}/uploads/${seed_a.project}/owner/link-old.twbx"
+    let key_version = "${seed_a.tenant}/uploads/${seed_a.project}/owner/version.twbx"
+    let key_other_tenant = "${seed_b.tenant}/uploads/${seed_b.project}/owner/abandoned.twbx"
+    let _ = dv.store_platform.enqueue_job(dv.store_platform.JobRequest {
+        tenant_id: seed_a.tenant.clone(),
+        job_id: unique("job-")?,
+        project_id: seed_a.project.clone(),
+        version_id: version_a.clone(),
+        job_type: "TABLEAU_IMPORT",
+        input_payload: json("{\"source_key\":\"$key_job\"}")?,
+        idempotency_key: unique("idem-")?,
+        max_attempts: 3,
+    })?
+    let _ = change(
+        seed_a.tenant,
+        "UPDATE versions SET semantic_model='{}'::jsonb, presentation_ir=$$1::jsonb, interaction_ir='{}'::jsonb WHERE tenant_id=$$2 AND id=$$3",
+        [sql.text("{\"metadata\":{\"source_key\":\"$key_version\"}}"), sql.text(seed_a.tenant), sql.text(version_a)],
+    )?
+    let in_progress = dv.store_platform.create_upload_link(person_a, seed_a.project, "Sales.twb", digest_of("live"))?
+    expect(dv.store_platform.claim_upload_link(seed_a.tenant, in_progress.id, "c-live", 3600)?, "claim live link")?
+    let expired_unused = dv.store_platform.create_upload_link(person_a, seed_a.project, "Sales.twb", digest_of("expired"))?
+    let finished_old = dv.store_platform.create_upload_link(person_a, seed_a.project, "Sales.twb", digest_of("old"))?
+    expect(dv.store_platform.claim_upload_link(seed_a.tenant, finished_old.id, "c-old", 60)?, "claim old link")?
+    expect(dv.store_platform.complete_upload_link(seed_a.tenant, finished_old.id, "c-old", key_link_old, 7)?, "complete old link")?
+    let finished_recent = dv.store_platform.create_upload_link(person_a, seed_a.project, "Sales.twb", digest_of("recent"))?
+    expect(dv.store_platform.claim_upload_link(seed_a.tenant, finished_recent.id, "c-new", 60)?, "claim recent link")?
+    expect(dv.store_platform.complete_upload_link(seed_a.tenant, finished_recent.id, "c-new", key_link_recent, 7)?, "complete recent link")?
+    let other_expired = dv.store_platform.create_upload_link(person_b, seed_b.project, "Sales.twb", digest_of("other"))?
+    let _ = change(seed_a.tenant, "UPDATE upload_links SET created_at=now() - interval '4 hours', expires_at=now() - interval '3 hours', claimed_until=now() + interval '4 hours' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed_a.tenant), sql.text(in_progress.id)])?
+    let _ = change(seed_a.tenant, "UPDATE upload_links SET created_at=now() - interval '4 hours', expires_at=now() - interval '3 hours' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed_a.tenant), sql.text(expired_unused.id)])?
+    let _ = change(seed_a.tenant, "UPDATE upload_links SET created_at=now() - interval '4 hours', expires_at=now() - interval '3 hours', used_at=now() - interval '3 hours' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed_a.tenant), sql.text(finished_old.id)])?
+    let _ = change(seed_a.tenant, "UPDATE upload_links SET created_at=now() - interval '4 hours', expires_at=now() - interval '3 hours', used_at=now() + interval '2 hours' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed_a.tenant), sql.text(finished_recent.id)])?
+    let _ = change(seed_b.tenant, "UPDATE upload_links SET created_at=now() - interval '4 hours', expires_at=now() - interval '3 hours' WHERE tenant_id=$$1 AND id=$$2", [sql.text(seed_b.tenant), sql.text(other_expired.id)])?
+
+    let settings = dv.store_platform.LifecycleSettings { enabled: true }
+    provide { dv.store_platform.Sessions.Dedicated(config), dv.store_platform.SnapshotStorage.Absent, MemoryUploadObjects, dv.store_platform.LifecycleEvents.Silent } {
+        for key in [key_abandoned.clone(), key_job.clone(), key_link_recent.clone(), key_link_old.clone(), key_version.clone(), key_other_tenant.clone()] {
+            expect(dv.store_platform.ImageObjects.put_if_absent(key, "payload")?, "put upload object")?
+        }
+        let future = std.time.Timestamp { ns: std.time.wall_ns() + 90000000000000 }
+        let held = dv.store_platform.lifecycle_lease(settings, seed_a.tenant)?
+        let skipped = try dv.store_platform.collect_abandoned_uploads(settings, seed_a.tenant, future)
+        dv.store_platform.finish_lease(settings, move held, true)?
+        expect(skipped? == 0, "busy lease skips upload cleanup")?
+        expect(dv.store_platform.ImageObjects.exists(key_abandoned)?, "abandoned upload stays while lease is held")?
+
+        let removed = dv.store_platform.collect_abandoned_uploads(settings, seed_a.tenant, future)?
+        expect(removed == 4, "abandoned uploads and expired/finished links are removed, got $removed")?
+        expect(!dv.store_platform.ImageObjects.exists(key_abandoned)?, "abandoned upload deleted")?
+        expect(!dv.store_platform.ImageObjects.exists(key_link_old)?, "old finished link upload deleted")?
+        expect(dv.store_platform.ImageObjects.exists(key_job)?, "job-referenced upload kept")?
+        expect(dv.store_platform.ImageObjects.exists(key_link_recent)?, "recent link upload kept")?
+        expect(dv.store_platform.ImageObjects.exists(key_version)?, "version-referenced upload kept")?
+        expect(dv.store_platform.ImageObjects.exists(key_other_tenant)?, "foreign tenant upload untouched")?
+        expect(dv.store_platform.upload_link(person_a, seed_a.project, in_progress.id)?.is_some(), "in-progress link kept")?
+        expect(dv.store_platform.upload_link(person_a, seed_a.project, finished_recent.id)?.is_some(), "recent finished link kept")?
+        expect(dv.store_platform.upload_link(person_a, seed_a.project, expired_unused.id)?.is_none(), "expired link deleted")?
+        expect(dv.store_platform.upload_link(person_a, seed_a.project, finished_old.id)?.is_none(), "old finished link deleted")?
+        expect(dv.store_platform.upload_link(person_b, seed_b.project, other_expired.id)?.is_some(), "foreign tenant link untouched")?
+
+        let recent_key = "${seed_a.tenant}/uploads/${seed_a.project}/owner/recent.twbx"
+        expect(dv.store_platform.ImageObjects.put_if_absent(recent_key, "recent")?, "put recent object")?
+        expect(dv.store_platform.collect_abandoned_uploads(settings, seed_a.tenant, dv.service_core.Moment.now().at)? == 0, "recent unreferenced upload kept")?
+        expect(dv.store_platform.ImageObjects.exists(recent_key)?, "recent unreferenced object still exists")?
+    }
+    passed("abandoned uploads and finished links are collected per tenant")
+}
+
+priv fn check() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let config = dv.store.pool_config(dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")?, 4)?
+    let migrations = dv.store.embedded_migrations()?
+    dv.store.migrate(config.pg, migrations)?
+    let pool = sql.pg.Pool.open(config) catch { problem => fail dv.store.failed(problem) }
+    defer sql.pg.Pool.close(move pool)
+    provide { std.Log.Null, sql.pg.Pooled(pool), dv.service_migration.WorkerShutdown.Never } {
+        provide { dv.service_migration.JobListener.Postgres(config.pg) } { listener_scenario()? }
+        provide {
+            VersionPublisher.Refusing, dv.service_migration.LeaseWatch.Memory, dv.service_migration.EnterpriseRefresh.Absent,
+            dv.service_migration.DurableJobStore.Postgres(pool), dv.service_migration.CheckpointWriter.Leased, JobHandler.ByType, dv.service_migration.ClaimRunner.InProcess
+        } { worker_scenario()? }
+        abandoned_uploads_scenario(config)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), dv.service_core.ServiceError> = provide { std.tasks.PoolTasks } { try check() }
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("service migration checks passed: 6 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.message} ${problem.detail}")
+            1
+        }
+    }
+}

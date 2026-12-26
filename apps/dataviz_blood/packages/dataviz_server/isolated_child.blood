@@ -1,0 +1,145 @@
+namespace dv.dataviz_server
+
+priv const UPLOADS_PREFIX: str = "tenant-a/uploads/project-a/"
+priv const STAGING_PREFIX: str = "tenant-a/projects/project-a/versions/version-a/staging/job-a/"
+
+priv fn staged_position(staged: Vec<str>, key: str) -> Option<u64> {
+    if !key.starts_with(STAGING_PREFIX) { return .None }
+    let relative = key[STAGING_PREFIX.len()..].clone()
+    for i in 0..staged.len() {
+        if staged[i] == relative { return .Some(i) }
+    }
+    .None
+}
+
+priv service StagedPaths {
+    fn all() -> Vec<str>;
+    fn add(relative: str);
+}
+
+priv layer StagedPaths.Memory: StagedPaths {
+    let known: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn all() -> Vec<str> { known.with { mut held => held.clone() } }
+    fn add(relative: str) { known.with { mut held => held.push(relative.clone()) } }
+}
+
+priv layer ObjectStore.JobFiles(source: str, folder: str): dv.service_migration.ObjectStore needs { StagedPaths, std.sys.Fs } {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        if !key.starts_with(STAGING_PREFIX) { fail dv.service_core.ServiceError.access_denied() }
+        let known = StagedPaths.all()
+        if staged_position(known, key).is_some() { return false }
+        create_file("$folder/${known.len()}", std.slice.to_vec(data)) catch { problem => fail exchange_failed(problem) }
+        StagedPaths.add(key[STAGING_PREFIX.len()..].clone())
+        true
+    }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let known = StagedPaths.all()
+        let .Some(index) = staged_position(known, key) else { fail dv.service_core.ServiceError.not_found("object", key) }
+        std.sys.Fs.read("$folder/$index") catch { problem => fail exchange_failed(problem) }
+    }
+    fn download_to(_key: str, destination: str, max_bytes: u64) -> u64 fails { dv.service_core.ServiceError } {
+        let found = std.sys.Fs.lstat(source) catch { problem => fail exchange_failed(problem) }
+        if found.len > max_bytes { fail dv.service_core.ServiceError.bad_request("Object exceeds download budget") }
+        std.sys.Fs.rename(source, destination) catch { problem => fail exchange_failed(problem) }
+        found.len
+    }
+}
+
+priv layer CheckpointWriter.Printed: dv.service_migration.CheckpointWriter needs { std.sys.Stdio } {
+    fn checkpoint(_run: dv.service_migration.JobRun, payload: std.json.Value) fails { dv.service_migration.LeaseLost, dv.service_core.ServiceError } {
+        let step = text(payload, "step")
+        for known in IMPORT_STEPS {
+            if known == step { std.sys.Stdio.write_out(std.bytes.of_str("$step\n")) catch { problem => fail exchange_failed(problem) } }
+        }
+    }
+}
+
+priv fn import_runtime(work: str) -> Runtime needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { Refused } {
+    let runtime = local_runtime(work)?
+    runtime.limits = dv.service_query.DuckDBLimits.from_environment(dv.service_query.Machine.current()) catch { problem => fail refuse(problem.message) }
+    let storage = SnapshotLimits.from_environment(runtime.limits.session_cache_bytes)?
+    runtime.options = dv.service_query.SnapshotOptions {
+        staging_directory: runtime.options.staging_directory.clone(), max_snapshot_bytes: storage.max_snapshot_bytes, max_cache_bytes: storage.max_cache_bytes,
+        max_cache_entries: storage.max_cache_entries, max_disk_cache_bytes: storage.max_disk_cache_bytes, max_disk_cache_entries: storage.max_disk_cache_entries,
+        limits: dv.service_query.SnapshotLimits { batch_rows: storage.batch_rows, row_group_rows: .Some(storage.row_group_rows), row_group_bytes: .Some(storage.row_group_bytes) },
+    }
+    runtime.options.validate() catch { problem => fail refuse(problem.message) }
+    runtime
+}
+
+priv bundle ImportHost = { NativeHost, std.sys.Stdio, std.Log }
+
+priv fn import_source(work: str, request: ImportRequest) needs { ImportHost } fails { dv.service_core.ServiceError } {
+    let folder = "$work/$OUTPUT_FOLDER/$STAGED_FOLDER"
+    let dataset_dir = "$work/datasets"
+    for path in [folder.clone(), dataset_dir.clone()] { std.sys.Fs.create_dir_mode(path, 448) catch { problem => fail exchange_failed(problem) } }
+    let runtime = import_runtime(work) catch { problem => fail dv.service_core.ServiceError.internal(problem.reason) }
+    let run = dv.service_migration.JobRun {
+        job: local_job(request.job_type), lease_token: "", input: replaced(request.input, "source_key", dv.service_http.string("$UPLOADS_PREFIX${request.source}")),
+        resume: if request.is_resumed { .Some(std.json.Value.Null) } else { .None }, dataset_dir,
+    }
+    let (completion, staged) = provide {
+        StagedPaths.Memory, ObjectStore.JobFiles("$work/${request.source}", folder), CheckpointWriter.Printed, dv.service_migration.EnterpriseRefresh.Absent, LocalTables.Memory,
+        dv.service_query.ObjectBackend.Memory, LocalFiles, dv.service_query.SnapshotCache.Memory, dv.service_core.Callers.Present,
+        dv.service_query.QueryEngine.Live(runtime.limits, runtime.work)
+    } {
+        let made = run_native_job(runtime, [], run) catch {
+            dv.service_migration.LeaseLost { message } => fail dv.service_core.ServiceError.internal(message),
+            problem => fail problem,
+        }
+        (made, StagedPaths.all())
+    }
+    let .Version { completion: version } = completion else { fail dv.service_core.ServiceError.internal("unexpected import completion") }
+    write_completion(work, version, staged)?
+}
+
+priv fn confine_import(folder: str, cpu_seconds: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, dv.process_sandbox.Sys } fails { Refused } {
+    let mode = ImportSandbox.parse(std.sys.Env.var(IMPORT_SANDBOX_VARIABLE))?
+    let programs: Vec<str> = []
+    let hyperd = std.sys.Env.var(HYPERD_VARIABLE) ?? ""
+    if !hyperd.is_empty() && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(hyperd))) is .Ok(found) && found.kind == std.sys.FileKind.File { programs.push(hyperd) }
+    dv.process_sandbox.confine(dv.process_sandbox.Confinement { input: "$folder/$INPUT_FOLDER", work: "$folder/$WORK_FOLDER", programs, cpu_seconds }) catch {
+        problem => {
+            if mode != .Development { fail refuse(problem.reason) }
+            std.sys.Stdio.eprintln("The import runs without a complete sandbox: ${problem.reason}")
+        }
+    }
+}
+
+pub fn import_file(folder: str, worker: u32) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys, dv.hyper_bridge.Sys, dv.process_sandbox.Sys } {
+    dv.process_sandbox.end_with_parent(worker) catch {
+        problem => {
+            std.sys.Stdio.eprintln("The import cannot follow its worker: ${problem.reason}")
+            return 1
+        }
+    }
+    let request = read_import_request("$folder/$INPUT_FOLDER") catch {
+        problem => {
+            std.sys.Stdio.eprintln(problem.reason)
+            return 1
+        }
+    }
+    confine_import(folder, request.cpu_seconds) catch {
+        problem => {
+            std.sys.Stdio.eprintln("The import sandbox cannot be applied: ${problem.reason}")
+            return IMPORT_NOT_CONFINED
+        }
+    }
+    let work = "$folder/$WORK_FOLDER"
+    std.sys.Fs.create_dir_mode("$work/$OUTPUT_FOLDER", 448) catch {
+        problem => {
+            std.sys.Stdio.eprintln("The import cannot write its result: ${std.text.show(problem)}")
+            return 1
+        }
+    }
+    provide { ServiceLog.Stderr } {
+        match (try import_source(work, request)) {
+            .Ok(_) => 0,
+            .Err(problem) => {
+                dv.store_platform.log_internal(problem)
+                if (try write_failure(work, problem)).is_ok() { IMPORT_FAILED } else { 1 }
+            }
+        }
+    }
+}

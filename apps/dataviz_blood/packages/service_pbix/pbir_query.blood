@@ -1,0 +1,140 @@
+namespace dv.service_pbix
+
+priv struct ProjectedField {
+    entity: str
+    name: str
+    aggregation: Option<str>
+    level: Option<str>
+}
+
+priv fn has_exactly(value: std.json.Value, names: [str]) -> bool {
+    if !value.is_object() || value.len() != names.len { return false }
+    for name in names {
+        if value.get_view(name).is_none() { return false }
+    }
+    true
+}
+
+priv fn field_of(value: std.json.Value, key: str) -> std.json.Value { if value.get_view(key) is .Some(found) { found.to_owned() } else { .Null } }
+
+priv fn filled_text(value: std.json.Value, key: str) -> Option<str> {
+    let text = text_field(value, key)?
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn pbir_source_entity(value: std.json.Value) -> Option<str> {
+    if !has_exactly(value, ["SourceRef"]) { return .None }
+    let source = field_of(value, "SourceRef")
+    if !has_exactly(source, ["Entity"]) { return .None }
+    filled_text(source, "Entity")
+}
+
+priv fn hierarchy_level_path(value: std.json.Value) -> Option<Vec<str>> {
+    if !has_exactly(value, ["Expression", "Level"]) { return .None }
+    let source = field_of(value, "Expression")
+    if !has_exactly(source, ["Hierarchy"]) { return .None }
+    let hierarchy = field_of(source, "Hierarchy")
+    if !has_exactly(hierarchy, ["Expression", "Hierarchy"]) { return .None }
+    let name = filled_text(hierarchy, "Hierarchy")?
+    let level = filled_text(value, "Level")?
+    let owner = field_of(hierarchy, "Expression")
+    if pbir_source_entity(owner) is .Some(entity) { return .Some([entity, name, level]) }
+    if !has_exactly(owner, ["PropertyVariationSource"]) { return .None }
+    let variation = field_of(owner, "PropertyVariationSource")
+    if !has_exactly(variation, ["Expression", "Name", "Property"]) { return .None }
+    let entity = pbir_source_entity(field_of(variation, "Expression"))?
+    .Some([entity, filled_text(variation, "Property")?, filled_text(variation, "Name")?, name, level])
+}
+
+priv fn pbir_hierarchy_level(value: std.json.Value) -> Vec<str> fails { PbixModelError } { hierarchy_level_path(value) ?? fail value_error() }
+
+priv fn pbir_aggregate_name(code: u64) -> Option<str> {
+    match code {
+        0 => .Some("sum")
+        1 => .Some("avg")
+        2 => .Some("count_distinct")
+        3 => .Some("min")
+        4 => .Some("max")
+        5 => .Some("count")
+        _ => .None
+    }
+}
+
+priv fn property_reference(value: std.json.Value) -> Option<ProjectedField> {
+    if !has_exactly(value, ["Expression", "Property"]) { return .None }
+    let entity = pbir_source_entity(field_of(value, "Expression"))?
+    .Some(ProjectedField { entity, name: filled_text(value, "Property")?, aggregation: .None, level: .None })
+}
+
+priv fn column_reference(value: std.json.Value) -> Option<ProjectedField> {
+    if !has_exactly(value, ["Column"]) { return .None }
+    property_reference(field_of(value, "Column"))
+}
+
+priv fn aggregated_field(value: std.json.Value) -> Option<ProjectedField> {
+    if !has_exactly(value, ["Expression", "Function"]) { return .None }
+    let aggregate = pbir_aggregate_name(field_of(value, "Function").as_u64()?)?
+    let column = column_reference(field_of(value, "Expression"))?
+    column.aggregation = .Some(aggregate)
+    .Some(column)
+}
+
+priv fn grouped_field(value: std.json.Value) -> Option<ProjectedField> {
+    if !has_exactly(value, ["Expression", "Property", "GroupedColumns"]) { return .None }
+    let entity = pbir_source_entity(field_of(value, "Expression"))?
+    let name = filled_text(value, "Property")?
+    let columns = list_field(value, "GroupedColumns")?
+    if columns.is_empty() { return .None }
+    let seen = std.BTreeSet.new<str>()
+    for item in columns {
+        let column = column_reference(item)?
+        if column.entity != entity || column.name == name || !seen.insert(column.name.clone()) { return .None }
+    }
+    .Some(ProjectedField { entity, name, aggregation: .None, level: .None })
+}
+
+priv fn projected_field(item: std.json.Value) -> Option<ProjectedField> {
+    let .Some(field) = item.get_view("field") else { return .None }
+    let .Object { keys, values } = field else { return .None }
+    if keys.len() != 1 { return .None }
+    let expression = values.get(0).clone()
+    match keys.get(0) {
+        "Column" | "Measure" => property_reference(expression)
+        "Aggregation" => aggregated_field(expression)
+        "HierarchyLevel" => {
+            let path = hierarchy_level_path(expression)?
+            .Some(ProjectedField { entity: path[0].clone(), name: path[1].clone(), aggregation: .None, level: path.get_cloned(path.len() - 1) })
+        }
+        "GroupRef" => grouped_field(expression)
+        _ => .None
+    }
+}
+
+priv fn projection_json(item: std.json.Value, known: Option<std.BTreeSet<(str, str)>>) -> std.json.Value fails { PbixModelError } {
+    let field = projected_field(item) ?? fail value_error()
+    if known is .Some(fields) && !fields.contains(name_pair(field.entity, field.name)) { fail value_error() }
+    let entity = field.entity.replace("'", "''")
+    let out = std.json.object()
+    put_text(mut out, "queryRef", "'$entity'[${field.name}]")
+    put_optional(mut out, "hierarchy_level", field.level)
+    put_optional(mut out, "aggregation", field.aggregation)
+    out.finish()
+}
+
+priv fn pbir_projection_config(data: std.json.Value, known: Option<std.BTreeSet<(str, str)>>) -> Option<std.json.Value> fails { PbixModelError } {
+    let visual = field_of(data, "visual")
+    if !visual.is_object() { return .None }
+    let state = field_of(field_of(visual, "query"), "queryState")
+    let .Object { keys, values } = state else { return .None }
+    if keys.len() == 0 { return .None }
+    let projections = std.json.object()
+    for i in 0..keys.len() {
+        let normalized = std.buf.new<std.json.Value>()
+        for item in list_field(values.get(i), "projections") ?? fail value_error() { normalized.push(projection_json(item, known)?) }
+        put(mut projections, keys.get(i), .List { items: normalized })
+    }
+    let single = std.json.object()
+    put_text(mut single, "visualType", text_field(visual, "visualType") ?? "")
+    put(mut single, "projections", projections.finish())
+    .Some(single_member("singleVisual", single.finish()))
+}

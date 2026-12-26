@@ -1,0 +1,159 @@
+namespace dv.dax_parser.refresh_plan
+
+pub const BYTES: u64 = 67108864
+pub const BUDGET: str = "hydration_budget"
+priv const EVENT_FUNCTIONS: [str; 5] = ["PATH", "PATHITEM", "PATHLENGTH", "RANKX", "LOOKUPVALUE"]
+priv const COLUMN_FIELDS: [str; 4] = ["table", "fields", "today", "columns"]
+priv const TABLE_FIELDS: [str; 8] = ["table", "expression", "fields", "today", "datasets", "relationships", "remaining_rows", "remaining_cells"]
+
+pub struct ColumnsRequest {
+    pub table: str
+    pub fields: std.json.Value
+    pub today: Option<str>
+    pub columns: Vec<str>
+}
+
+pub struct TableRequest {
+    pub table: str
+    pub expression: str
+    pub fields: std.json.Value
+    pub today: Option<str>
+    pub datasets: Vec<str>
+    pub relationships: Vec<std.json.Value>
+    pub remaining_rows: u64
+    pub remaining_cells: u64
+}
+
+pub struct Step {
+    pub worker: str
+    pub request: std.json.Value
+    pub bindings: Vec<Binding>
+    pub source: Option<str>
+    pub next: Option<std.Box<Outcome>>
+}
+
+pub enum Outcome {
+    Plan { step: Option<Step> }
+    Error { reason: str }
+}
+
+priv fn optional_json(text: Option<str>) -> std.json.Value {
+    let .Some(found) = text else { return .Null }
+    .Str(found.clone())
+}
+
+priv fn is_listed(names: Vec<str>, wanted: str) -> bool {
+    for name in names { if name == wanted { return true } }
+    false
+}
+
+priv fn uses_events(formulas: Vec<dv.dax_parser.tables.Calculation>) -> bool {
+    for formula in formulas { if calls(formula.expression, EVENT_FUNCTIONS) { return true } }
+    false
+}
+
+priv fn append(table: str, given: std.json.Value, today: Option<str>, existing: Vec<str>) -> Option<Step> fails { Rejected } {
+    let fields = select(given, "calculated")?
+    if fields.is_empty() { return .None }
+    let bindings: Vec<Binding> = []
+    for field in fields { bindings.push(field_binding(field)?) }
+    let names = std.BTreeMap.new<str, ()>()
+    for name in existing { names.insert(fold(name), ()) }
+    for field in fields { if names.contains(fold(field.name)) { fail rejected(CONFLICT) } }
+    let calculated = formulas(fields)?
+    let request = std.json.object()
+    request.push("calculated", formulas_json(calculated))
+    request.push("table", dv.dax_parser.serde.text_value(table))
+    request.push("today", optional_json(today))
+    .Some(Step {
+        worker: if uses_events(calculated) { "event_columns" } else { "calculated_columns" },
+        request: request.finish(),
+        bindings,
+        source: .None,
+        next: .None,
+    })
+}
+
+pub fn plan_columns(request: ColumnsRequest) -> Option<Step> fails { Rejected } {
+    append(request.table, request.fields, request.today, request.columns)?
+}
+
+priv fn read_columns(value: std.json.Value) -> ColumnsRequest fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(value, COLUMN_FIELDS)?
+    ColumnsRequest {
+        table: dv.dax_parser.serde.text(value, COLUMN_FIELDS, 0)?,
+        fields: dv.dax_parser.serde.dynamic(dv.dax_parser.serde.required(value, COLUMN_FIELDS, 1)?),
+        today: dv.dax_parser.serde.optional_text(value, COLUMN_FIELDS, 2)?,
+        columns: dv.dax_parser.serde.text_list(dv.dax_parser.serde.required(value, COLUMN_FIELDS, 3)?)?,
+    }
+}
+
+priv fn read_table(value: std.json.Value) -> TableRequest fails { dv.dax_parser.serde.Invalid } {
+    dv.dax_parser.serde.check_record(value, TABLE_FIELDS)?
+    TableRequest {
+        table: dv.dax_parser.serde.text(value, TABLE_FIELDS, 0)?,
+        expression: dv.dax_parser.serde.text(value, TABLE_FIELDS, 1)?,
+        fields: dv.dax_parser.serde.dynamic(dv.dax_parser.serde.required(value, TABLE_FIELDS, 2)?),
+        today: dv.dax_parser.serde.optional_text(value, TABLE_FIELDS, 3)?,
+        datasets: dv.dax_parser.serde.text_list(dv.dax_parser.serde.required(value, TABLE_FIELDS, 4)?)?,
+        relationships: dv.dax_parser.serde.list(dv.dax_parser.serde.dynamic(dv.dax_parser.serde.required(value, TABLE_FIELDS, 5)?))?,
+        remaining_rows: dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(value, TABLE_FIELDS, 6)?)?,
+        remaining_cells: dv.dax_parser.serde.unsigned(dv.dax_parser.serde.required(value, TABLE_FIELDS, 7)?)?,
+    }
+}
+
+priv fn planned(value: std.json.Value) -> Option<Step> fails { Rejected, dv.dax_parser.serde.Invalid } {
+    let .Object { keys, values } = value else { fail dv.dax_parser.serde.Invalid {} }
+    if keys.len() != 1 { fail dv.dax_parser.serde.Invalid {} }
+    match keys.get(0) {
+        "calculated_columns" => plan_columns(read_columns(values.get(0))?)?,
+        "calculated_table" => .Some(plan_table(read_table(values.get(0))?)?),
+        _ => fail dv.dax_parser.serde.Invalid {},
+    }
+}
+
+priv fn plan(input: [u8]) -> Outcome {
+    if input.len() > BYTES { return .Error(BUDGET.clone()) }
+    let step = try {
+        planned(dv.dax_parser.serde.parse(input)?)?
+    } catch {
+        dv.dax_parser.serde.Invalid { .. } => return .Error(INVALID.clone()),
+        Rejected { reason } => return .Error(reason.clone()),
+    }
+    .Plan(step)
+}
+
+pub fn Step.to_json(step: Step) -> std.json.Value {
+    let bindings = std.buf.new<std.json.Value>()
+    for binding in step.bindings {
+        let item = std.json.object()
+        item.push("key", dv.dax_parser.serde.text_value(binding.key))
+        item.push("name", dv.dax_parser.serde.text_value(binding.name))
+        item.push("kind", dv.dax_parser.serde.text_value(binding.kind))
+        bindings.push(item.finish())
+    }
+    let out = std.json.object()
+    out.push("worker", dv.dax_parser.serde.text_value(step.worker))
+    out.push("request", step.request)
+    out.push("bindings", .List { items: bindings })
+    out.push("source", optional_json(step.source))
+    out.push("next", if step.next is .Some(next) { outcome_json(next.get()) } else { .Null })
+    out.finish()
+}
+
+priv fn outcome_json(outcome: Outcome) -> std.json.Value {
+    let out = std.json.object()
+    match outcome {
+        .Plan { step } => out.push("plan", if step is .Some(found) { found.to_json() } else { .Null }),
+        .Error { reason } => out.push("error", dv.dax_parser.serde.text_value(reason)),
+    }
+    out.finish()
+}
+
+pub fn Outcome.to_json(outcome: Outcome) -> std.json.Value { outcome_json(outcome) }
+
+pub fn respond(input: [u8]) -> std.bytes.Bytes {
+    let text = plan(input).to_json().encode()
+    if text.len() > BYTES { text = Outcome.Error(BUDGET.clone()).to_json().encode() }
+    std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+}

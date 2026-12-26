@@ -1,0 +1,249 @@
+namespace dv.dataviz_server_check
+
+priv const SALES: str = "region,units\nNorth,3\nSouth,7\n"
+priv const PROFILE: str = "warehouse"
+priv const LOADED: str = "[{\"total\":40.9872}]"
+
+priv struct Bench {
+    folder: str
+    seed: Seed
+    reader: str
+    phrase: str
+    table: str
+    port: u16
+    database: str
+}
+
+priv struct Base {
+    version: i64
+    checksum: str
+}
+
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write(path, std.slice.to_vec(std.bytes.of_str(content))) catch { _ => fail Failed { what: "cannot write $path" } }
+}
+
+priv fn source_catalog(bench: Bench) -> str {
+    let config = "{\"host\":\"localhost\",\"port\":${bench.port},\"database\":\"${bench.database}\",\"username\":\"${bench.reader}\",\"credential_ref\":{\"value\":\"warehouse/reader\"},\"connect_timeout_seconds\":10,\"sslmode\":\"verify-full\"}"
+    let projection = "[{\"name\":\"id\",\"physical_type\":\"int64\",\"nullable\":false},{\"name\":\"amount\",\"physical_type\":\"decimal\",\"nullable\":true,\"precision\":24,\"scale\":4}]"
+    "{\"sources\":[{\"tenant_id\":\"${bench.seed.tenant}\",\"project_id\":\"${bench.seed.project}\",\"profile_id\":\"$PROFILE\",\"label\":\"Warehouse\",\"allowed_principals\":[\"one#owner\"],\"config\":$config,\"schema_name\":\"public\",\"table_name\":\"${bench.table}\",\"projection\":$projection,\"max_rows\":100,\"max_bytes\":1048576,\"max_seconds\":10}]}"
+}
+
+priv fn open_bench(admin_url: str) -> Bench needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failed } {
+    let run = unique("")?
+    let server = stored(try dv.store.pool_config(admin_url, 1))?.pg
+    let bench = Bench {
+        folder: "/tmp/dataviz-server-check-$run", seed: seed_canonical()?, reader: "dv_server_reader_$run", phrase: unique("pw")?, table: "dv_server_rows_$run",
+        port: server.port, database: server.database.clone(),
+    }
+    let authority = std.sys.Fs.read_text(dv.service_core.variable("DATAVIZ_TEST_DATABASE_CA")) catch { _ => fail Failed { what: "the test certificate authority cannot be read" } }
+    std.sys.Fs.make_dir_all("${bench.folder}/secrets/warehouse") catch { _ => fail Failed { what: "cannot create the check folder" } }
+    write_file("${bench.folder}/secrets/ca.pem", authority)?
+    write_file("${bench.folder}/secrets/warehouse/reader", "${bench.phrase}\n")?
+    write_file("${bench.folder}/sources.json", source_catalog(bench))?
+    write_file("${bench.folder}/font.ttf", "fixture font")?
+    write_file("${bench.folder}/Cargo.lock", "version = 4\n")?
+    define("CREATE ROLE ${bench.reader} LOGIN PASSWORD '${bench.phrase}'")?
+    define("CREATE TABLE public.${bench.table} (id bigint NOT NULL, amount numeric(24,4))")?
+    define("INSERT INTO public.${bench.table} SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE g + 0.1234 END FROM generate_series(1, 10) g")?
+    define("GRANT SELECT ON public.${bench.table} TO ${bench.reader}")?
+    bench
+}
+
+priv fn close_bench(bench: Bench) needs { sql.Db, std.sys.Fs } {
+    let _ = try define("DROP TABLE IF EXISTS public.${bench.table}")
+    let _ = try define("DROP ROLE IF EXISTS ${bench.reader}")
+    let _ = try std.sys.Fs.remove_tree(bench.folder)
+}
+
+priv fn current_base(client: Client, project: str, who: str) -> Base needs { Calls } fails { Failed } {
+    let state = client.get("$project/tabular-sources", who)?
+    state.is(200, "source state")?
+    let version = dv.store_platform.exact_integer(dv.service_http.member(state.json(), "base_version")) ?? 0
+    Base { version, checksum: said(state, "base_checksum") }
+}
+
+priv fn send_csv(client: Client, path: str, who: str, key: str, body: str) -> Reply needs { Calls } fails { Failed } {
+    client.send("POST", path, who, body, [("idempotency-key", key.clone()), ("content-type", "text/csv")])?
+}
+
+priv fn query_text(content: str) -> str {
+    let out = ""
+    for byte in std.bytes.of_str(content) { out.push("%${std.enc.hex_str([byte])}") }
+    out
+}
+
+priv fn based(base: Base) -> str { "base_version=${base.version}&base_checksum=${base.checksum}" }
+
+priv fn new_version(reply: Reply) -> str { dv.service_http.text_of(dv.service_http.member(reply.json(), "version"), "id") }
+
+priv fn total_of(client: Client, version: str, who: str, source: str, column: str) -> Reply needs { Calls } fails { Failed } {
+    client.post("/api/versions/$version/query", who, "{\"from_datasource\":\"$source\",\"select\":[{\"expression\":{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"name\":\"$column\"}]},\"alias\":\"total\"}]}")?
+}
+
+priv fn imported_files_answer_queries(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    grant_role(seed, "one#owner", "owner")?
+    grant_role(seed, "one#viewer", "viewer")?
+    grant_role(other, "one#owner", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let project = "/api/projects/${seed.project}"
+    let root = "$project/tabular-sources"
+    let shown = send_csv(client, "$root/preview", owner, "preview", SALES)?
+    shown.is(200, "preview")?
+    let base = current_base(client, project, owner)?
+    require(base.version == 1 && base.checksum == seed.checksum, "the base is the active version")?
+    let schema = query_text(dv.service_http.member(shown.json(), "schema").encode())
+    let create = "$root/create?source_id=orders&${based(base)}&schema=$schema"
+    let strangers: Vec<str> = [token(seed.tenant, "viewer", FULL), token(seed.tenant, "mallory", FULL), token(other.tenant, "owner", FULL)]
+    for who in strangers {
+        send_csv(client, create, who, "stranger", SALES)?.error(403, "ACCESS_DENIED")?
+        client.get(root, who)?.error(403, "ACCESS_DENIED")?
+    }
+    send_csv(client, create, token(seed.tenant, "owner", READ), "read", SALES)?.error(403, "ACCESS_DENIED")?
+    keyed(client, create, owner, "json", "{}")?.error(415, "CSV_CONTENT_TYPE_REQUIRED")?
+    let created = send_csv(client, create, owner, "create", SALES)?
+    created.is(201, "create")?
+    let second = new_version(created)
+    let again = send_csv(client, create, owner, "create", SALES)?
+    again.is(200, "replay")?
+    require(new_version(again) == second && !second.is_empty(), "a replay names the same version")?
+    send_csv(client, create, owner, "create", "region,units\nEast,1\n")?.error(409, "TABULAR_CONFLICT")?
+    send_csv(client, "$root/orders/reimport?${based(base)}", owner, "stale", SALES)?.error(409, "TABULAR_CONFLICT")?
+    query_rows(client.post("/api/versions/$second/query", owner, "{\"from_datasource\":\"orders\"}")?, "[{\"region\":\"North\",\"units\":\"3\"},{\"region\":\"South\",\"units\":\"7\"}]")?
+    client.post("/api/versions/$second/query", token(other.tenant, "owner", FULL), "{\"from_datasource\":\"orders\"}")?.error(403, "ACCESS_DENIED")?
+    let next = current_base(client, project, owner)?
+    let retype = "{\"action\":\"reimport\",\"source_id\":\"orders\",\"base_version\":${next.version},\"base_checksum\":\"${next.checksum}\",\"csv_text\":\"region,units\\nNorth,3\\nSouth,8\\n\",\"steps\":[{\"op\":\"change_type\",\"column\":\"units\",\"physical_type\":\"int64\"}]}"
+    let wrong = keyed(client, "$root/prepare", owner, "wrong", retype.replace("\"column\":\"units\"", "\"column\":\"missing\""))?
+    wrong.is(400, "a refused step")?
+    require(dv.service_http.member(wrong.json(), "step_index").encode() == "0", "the refused step is named: ${wrong.text}")?
+    let prepared = keyed(client, "$root/prepare", owner, "retype", retype)?
+    prepared.is(201, "prepared import")?
+    query_rows(total_of(client, new_version(prepared), owner, "orders", "units")?, "[{\"total\":11}]")?
+    query_rows(client.post("/api/versions/$second/query", owner, "{\"from_datasource\":\"orders\"}")?, "[{\"region\":\"North\",\"units\":\"3\"},{\"region\":\"South\",\"units\":\"7\"}]")?
+}
+
+priv fn configured_sources_are_imported(client: Client, bench: Bench) needs { Calls } fails { Failed } {
+    let seed = bench.seed
+    grant_role(seed, "one#owner", "owner")?
+    grant_role(seed, "one#second", "owner")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let second = token(seed.tenant, "second", FULL)
+    let project = "/api/projects/${seed.project}"
+    let state = client.get("$project/tabular-sources", owner)?
+    state.is(200, "source state")?
+    require(said(state, "postgres_status") == "configured" && !state.text.contains(bench.phrase) && !state.text.contains(bench.reader), "a profile hides its login")?
+    let profiles = listed(state, "postgres_profiles")
+    require(profiles.len() == 1, "one profile is offered: ${state.text}")?
+    require(listed(client.get("$project/tabular-sources", second)?, "postgres_profiles").is_empty(), "a profile is offered only to its people")?
+    let base = current_base(client, project, owner)?
+    let body = "{\"profile_id\":\"$PROFILE\",\"mode\":\"import\",\"base_version\":${base.version},\"base_checksum\":\"${base.checksum}\"}"
+    let refused = keyed(client, "$project/tabular-sources/postgres", second, "import", body)?
+    require(refused.status == 403 || refused.status == 404, "another owner cannot use the profile: ${refused.status} ${refused.text}")?
+    let imported = keyed(client, "$project/tabular-sources/postgres", owner, "import", body)?
+    imported.is(201, "import over verified tls")?
+    let source = dv.service_http.text_of(profiles[0], "source_id")
+    query_rows(total_of(client, new_version(imported), owner, source, "amount")?, LOADED)?
+    schedules_follow_their_project(client, project, owner, token(seed.tenant, "mallory", FULL))?
+}
+
+priv fn schedules_follow_their_project(client: Client, project: str, owner: str, stranger: str) needs { Calls } fails { Failed } {
+    let root = "$project/dataset-refresh-schedules"
+    let body = "{\"profile_id\":\"$PROFILE\",\"interval_seconds\":300}"
+    keyed(client, root, stranger, "s", body)?.error(403, "ACCESS_DENIED")?
+    keyed(client, root, owner, "s", body.replace("300", "5"))?.error(400, "INVALID_REFRESH_SCHEDULE_REQUEST")?
+    let saved = keyed(client, root, owner, "s", body)?
+    saved.is(200, "save a schedule")?
+    let id = said(saved, "id")
+    require(listed(client.get(root, owner)?, "items").len() == 1, "the schedule is listed")?
+    client.get(root, stranger)?.error(403, "ACCESS_DENIED")?
+    let runs = client.get("$root/$id/runs", owner)?
+    runs.equals("{\"items\":[]}")?
+    client.get("$root/$id/runs", stranger)?.error(403, "ACCESS_DENIED")?
+    keyed(client, "$root/$id/cancel", stranger, "s", "")?.error(403, "ACCESS_DENIED")?
+    let cancelled = keyed(client, "$root/$id/cancel", owner, "s", "")?
+    cancelled.is(200, "cancel a schedule")?
+    require(dv.service_http.member(cancelled.json(), "enabled").encode() == "false", "a cancelled schedule is off")?
+}
+
+priv fn external(bench: Bench, entity: str, host: str) -> dv.store_platform.EntitySource {
+    dv.store_platform.EntitySource {
+        entity: entity.clone(),
+        outcome: .Ready {
+            source: dv.store_platform.ExternalSource {
+                server: dv.store_platform.SourceServer { connector: .Postgres, host: host.clone(), port: bench.port, database: bench.database.clone(), username: "" },
+                relation: .Table { schema: "public", name: bench.table.clone(), alias: "t" },
+                columns: [dv.store_platform.SourceColumn { name: "Amount", source: dv.store_platform.ColumnRef { relation: "t", column: "amount" }, types: [.Decimal] }],
+                filters: [], missing: [],
+            },
+        },
+    }
+}
+
+priv fn kept_in_the_clear(tenant: str, phrase: str) -> i64 needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let found = dv.store.tenant(tenant, |mut tx: dv.store.Tenant| -> Option<i64> {
+        tx.scalar<i64>("SELECT count(*) FROM external_source_credentials c WHERE c::text LIKE '%' || $$1 || '%' OR position(convert_to($$1,'UTF8') in c.secret) > 0", [sql.text(phrase)])?
+    })?
+    found ?? 0
+}
+
+priv fn name_sources(seed: Seed, sources: Vec<dv.store_platform.EntitySource>) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| { dv.store_platform.replace_external_sources(tx, seed.tenant, seed.project, sources)? })?
+}
+
+priv fn statuses(reply: Reply) -> str { std.text.join([dv.service_http.text_of(entry, "status") for entry in listed(reply, "items")], ",") }
+
+priv fn external_databases_need_a_login(client: Client, bench: Bench) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    let sources: Vec<dv.store_platform.EntitySource> = [external(bench, "Sales", "localhost"), external(bench, "Hidden", "10.0.0.4")]
+    stored(try name_sources(seed, sources))?
+    grant_role(seed, "one#owner", "owner")?
+    grant_role(seed, "one#editor", "editor")?
+    let owner = token(seed.tenant, "owner", FULL)
+    let project = "/api/projects/${seed.project}"
+    let root = "$project/data-sources"
+    client.get(root, token(seed.tenant, "editor", FULL))?.error(403, "ACCESS_DENIED")?
+    require(statuses(client.get(root, owner)?) == "needs_login,needs_login", "both sources wait for a login")?
+    let check = "{\"entity\":\"Sales\"}"
+    keyed(client, "$root/test", owner, "t", check)?.error(422, "EXTERNAL_SOURCE_LOGIN_REQUIRED")?
+    let place = "${bench.port}/${bench.database}"
+    let login = "{\"server\":\"postgres://localhost:$place\",\"username\":\"${bench.reader}\",\"password\":\"${bench.phrase}\"}"
+    keyed(client, "$root/credentials", token(seed.tenant, "editor", FULL), "c", login)?.error(403, "ACCESS_DENIED")?
+    keyed(client, "$root/credentials", owner, "c", login)?.equals("{\"saved\":true}")?
+    keyed(client, "$root/credentials", owner, "c", login.replace("localhost", "10.0.0.4"))?.equals("{\"saved\":true}")?
+    require(stored(try kept_in_the_clear(seed.tenant, bench.phrase))? == 0, "the password is stored encrypted")?
+    let connected = client.get(root, owner)?
+    require(statuses(connected) == "connected,connected" && !connected.text.contains(bench.phrase), "the password is not shown")?
+    keyed(client, "$root/test", owner, "t", check)?.equals("{\"connected\":true,\"skipped_columns\":[]}")?
+    keyed(client, "$root/test", owner, "t", "{\"entity\":\"Hidden\"}")?.error(422, "EXTERNAL_SOURCE_PRIVATE_ADDRESS")?
+    let base = current_base(client, project, owner)?
+    let load = "{\"entities\":[\"Sales\"],\"base_version\":${base.version},\"base_checksum\":\"${base.checksum}\"}"
+    keyed(client, "$root/load", token(seed.tenant, "editor", FULL), "l", load)?.error(403, "ACCESS_DENIED")?
+    let loaded = keyed(client, "$root/load", owner, "l", load)?
+    loaded.is(201, "load an external table")?
+    require(dv.service_http.member(loaded.json(), "rows").encode() == "{\"Sales\":10}", "ten rows are loaded: ${loaded.text}")?
+    query_rows(total_of(client, new_version(loaded), owner, "Sales", "Amount")?, LOADED)?
+    keyed(client, "$root/load", owner, "l", load)?.is(200, "replay a load")?
+    require(statuses(client.get(root, owner)?) == "connected,loaded", "the loaded source says so")?
+    let gone = client.send("DELETE", "$root/credentials?server=${query_text("postgres://localhost:$place")}", owner, "", [])?
+    gone.equals("{\"deleted\":true}")?
+    keyed(client, "$root/test", owner, "t", check)?.error(422, "EXTERNAL_SOURCE_LOGIN_REQUIRED")?
+}
+
+priv fn uploads_are_checked(client: Client) needs { Calls } fails { Failed } {
+    let seed = seed_canonical()?
+    grant_role(seed, "one#editor", "editor")?
+    grant_role(seed, "one#viewer", "viewer")?
+    let editor = token(seed.tenant, "editor", FULL)
+    let root = "/api/projects/${seed.project}/uploads"
+    let kind: Vec<(str, str)> = [("content-type", "application/octet-stream")]
+    let saved = client.send("POST", "$root?name=Sales.twb", editor, "<workbook/>", kind)?
+    saved.is(201, "upload")?
+    let key = said(saved, "source_key")
+    require(key.starts_with("${seed.tenant}/uploads/${seed.project}/") && key.ends_with(".twb") && said(saved, "source_kind") == "tableau", "the key is the server's own: $key")?
+    client.send("POST", "$root?name=Sales.twb", editor, "plain text", kind)?.error(400, "UPLOAD_CONTENT_INVALID")?
+    client.send("POST", "$root?name=Sales.exe", editor, "<workbook/>", kind)?.error(415, "UPLOAD_TYPE_UNSUPPORTED")?
+    client.send("POST", "$root?name=..%2FSales.twb", editor, "<workbook/>", kind)?.error(400, "UPLOAD_NAME_INVALID")?
+    client.send("POST", "$root?name=Sales.twb", token(seed.tenant, "viewer", FULL), "<workbook/>", kind)?.error(403, "ACCESS_DENIED")?
+}

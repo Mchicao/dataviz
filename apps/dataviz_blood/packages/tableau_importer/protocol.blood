@@ -1,0 +1,166 @@
+namespace dv.tableau_importer
+
+priv const PROTOCOL: str = "dataviz.tableau_import.v1"
+priv const MAX_XML_BYTES: u64 = 67108864
+priv const MAX_REQUEST_BYTES: u64 = 402718720
+priv const MAX_NAME: u64 = 4096
+priv const MAX_PATH: u64 = 16384
+priv const PROVENANCE_KEYS: [str; 5] = ["schema_version", "artifact_path", "artifact_hash", "hash_algorithm", "origin"]
+
+priv struct Request {
+    xml: str
+    source_name: str
+    workbook_name: str
+    provenance: Attributes
+}
+
+priv fn invalid_request() -> Rejected { rejected("invalid_request") }
+
+priv fn last_values(value: std.json.Value, limit: u64) -> Attributes fails { Rejected } {
+    let .Object { keys, values } = value else { fail invalid_request() }
+    let latest = std.BTreeMap.new<str, u64>()
+    for i in 0..keys.len() { latest.insert(keys[i].clone(), i) }
+    if latest.len() != limit { fail invalid_request() }
+    let out = attributes()
+    for i in 0..keys.len() {
+        if position(out, keys[i]).is_none() { put(mut out, keys[i], values[latest.get_cloned(keys[i]) ?? i].clone()) }
+    }
+    out
+}
+
+priv fn required(a: Attributes, key: str) -> str fails { Rejected } {
+    let .Some(value) = string_at(a, key) else { fail invalid_request() }
+    value
+}
+
+priv fn short_name(a: Attributes, key: str) -> str fails { Rejected } {
+    let value = required(a, key)?
+    if value.is_empty() || value.len() > MAX_NAME { fail invalid_request() }
+    value
+}
+
+priv fn is_hash(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !is_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn is_safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH || path.starts_with("/") || path.contains("\\") { return false }
+    for part in path.split("/") {
+        if part == ".." || part.is_empty() { return false }
+    }
+    path.len() < 2 || path.byte(1) != ':'
+}
+
+priv fn read_request(input: [u8]) -> Request fails { Rejected } {
+    if input.len() > MAX_REQUEST_BYTES { fail rejected("input_limit") }
+    let text = std.bytes.to_str(input) catch { std.Malformed { .. } => fail invalid_request() }
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail invalid_request() }
+    if dv.tableau_parser.has_lone_surrogate(text) { fail invalid_request() }
+    let request = last_values(value, 5)?
+    if required(request, "protocol")? != PROTOCOL { fail invalid_request() }
+    let xml = required(request, "xml")?
+    let source_name = short_name(request, "source_name")?
+    let workbook_name = short_name(request, "workbook_name")?
+    let .Some(at) = position(request, "provenance") else { fail invalid_request() }
+    let provenance = last_values(request.values[at], PROVENANCE_KEYS.len())?
+    for key in PROVENANCE_KEYS { let _ = required(provenance, key)? }
+    if required(provenance, "schema_version")? != "1.0" || required(provenance, "hash_algorithm")? != "sha256" { fail invalid_request() }
+    if required(provenance, "origin")? != "tableau" || !is_hash(required(provenance, "artifact_hash")?) { fail invalid_request() }
+    if !is_safe_path(required(provenance, "artifact_path")?) { fail invalid_request() }
+    if xml.len() > MAX_XML_BYTES { fail rejected("input_limit") }
+    Request { xml, source_name, workbook_name, provenance }
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) >= 128 { return false }
+    }
+    true
+}
+
+priv fn check_attributes(d: dv.tableau_parser.xml.Document, node: u64) fails { Rejected } {
+    let is_filter = d.has_local_name(node, "filter")
+    for i in 0..d.attribute_count(node) {
+        let name = d.attribute_name(node, i)
+        let is_folded = name == "ui-builder" || name == "ui-enumeration" || (is_filter && name == "class")
+        if is_folded && !is_ascii(d.attribute_value(node, i).to_owned()) { fail rejected("unsupported_structure") }
+    }
+}
+
+priv fn check_sizes(d: dv.tableau_parser.xml.Document, node: u64) fails { Rejected } {
+    if d.is_element(node) && d.leading_text(node).len() > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+    if d.text_or(node, "").len() > MAX_SCALAR_BYTES { fail rejected("scalar_limit") }
+    for i in 0..d.attribute_count(node) {
+        if d.attribute_value(node, i).len() > MAX_SCALAR_BYTES || d.attribute_name(node, i).len() > MAX_SCALAR_BYTES {
+            fail rejected("scalar_limit")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Visit {
+    node: u64
+    depth: u64
+}
+
+priv fn check_tree(d: dv.tableau_parser.xml.Document) fails { Rejected } {
+    let pending: Vec<Visit> = [Visit { node: 0, depth: 1 }]
+    while pending.try_pop() is .Some(visit) {
+        if visit.depth > MAX_DEPTH { fail rejected("depth_limit") }
+        if d.is_element(visit.node) { check_attributes(d, visit.node)? }
+        if visit.node != 0 { check_sizes(d, visit.node)? }
+        let next = d.first_child(visit.node)
+        while next is .Some(at) {
+            pending.push(Visit { node: at, depth: visit.depth + 1 })
+            next = d.next_sibling(at)
+        }
+    }
+}
+
+priv fn check_ids(node: Node, mut seen: std.BTreeMap<str, ()>) fails { Rejected } {
+    if seen.contains(node.id) { fail rejected("duplicate_identity") }
+    seen.insert(node.id.clone(), ())
+    for next in node.children { check_ids(next, mut seen)? }
+}
+
+priv const TABLE_OWNER: str = "[__tableau_internal_object_id__].["
+
+priv fn import_workbook(input: [u8]) -> std.bytes.Bytes fails { Rejected } {
+    let request = read_request(input)?
+    preflight(request.xml)?
+    let options = dv.tableau_parser.xml.Options { allow_dtd: false, max_nodes: MAX_NODES }
+    let xml = request.xml.replace("${TABLE_OWNER}cnt:", "[usr:").replace(TABLE_OWNER, "[")
+    let doc = dv.tableau_parser.xml.parse(xml, options) catch {
+        dv.tableau_parser.xml.XmlError { fault, .. } => {
+            fail rejected(if fault == dv.tableau_parser.xml.Fault.NodesLimit { "node_limit" } else { "invalid_xml" })
+        }
+    }
+    check_tree(doc)?
+    let state = new_state()?
+    state.xml = xml.clone()
+    let root = workbook(doc, mut state, request.workbook_name)?
+    let seen = std.BTreeMap.new<str, ()>()
+    check_ids(root, mut seen)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protocol\":\"$PROTOCOL\",\"status\":\"ok\",\"source_ast\":{\"schema_version\":\"2.0.0\",\"origin_kind\":\"tableau\",\"root\":")
+    push_node(mut out, root)
+    out.push_str(",\"provenance\":")
+    push_attributes(mut out, request.provenance)
+    out.push_str(",\"metadata\":{\"source_name\":${std.json.encode(request.source_name)}}}}")
+    out
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    try { import_workbook(input)? } catch {
+        Rejected { code } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"protocol\":\"$PROTOCOL\",\"status\":\"rejected\",\"code\":\"$code\"}")
+            out
+        }
+    }
+}

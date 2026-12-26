@@ -1,0 +1,88 @@
+namespace dv.service_migration
+
+test "a source key must be led by its tenant" {
+    assert source_key("tenant-a", json_text("tenant-a/uploads/source.twbx"))? == "tenant-a/uploads/source.twbx"
+}
+
+test "a source key refuses other tenants and traversal" {
+    let refused: Vec<std.json.Value> = [.Null, json_count(7)]
+    for key in ["", "/tenant-a/source.twbx", "tenant-b/source.twbx", "tenant-a/../source.twbx", "tenant-a\\source.twbx", "tenant-a/a\nb"] {
+        refused.push(json_text(key))
+    }
+    for value in refused {
+        let error = source_key("tenant-a", value) catch { error => {
+            assert error.status == 422 && error.code == "INVALID_MIGRATION_INPUT"
+            continue
+        } }
+        assert error == "a refused key"
+    }
+}
+
+priv fn accepts_source(key: str, actor: std.json.Value) -> bool {
+    (try validate_migration_source("tenant-a", "project-a", json_text(key), actor)) is .Ok(_)
+}
+
+test "a source belongs to the project and its uploader" {
+    let owner = "2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e90"
+    assert accepts_source("tenant-a/uploads/project-a/source.zip", .Null)
+    assert !accepts_source("tenant-a/uploads/project-b/source.zip", .Null)
+    assert accepts_source("tenant-a/uploads/project-a/$owner/source.zip", json_text("alice"))
+    assert !accepts_source("tenant-a/uploads/project-a/$owner/source.zip", json_text("bob"))
+    assert !accepts_source("tenant-a/uploads/project-a/$owner/source.zip", .Null)
+}
+
+test "artifacts are replayable but never replaced" {
+    provide { std.sys.Host, ObjectStore.Memory } {
+        put_immutable("key", "first")?
+        put_immutable("key", "first")?
+        let code = try { put_immutable("key", "second")?; "" } catch { dv.service_core.ServiceError { code, .. } => code.clone() }
+        assert code == "ARTIFACT_IMMUTABLE"
+        assert ObjectStore.get("key")? == std.slice.to_vec<u8>("first")
+    }
+}
+
+test "oversized sources are refused with a safe message" {
+    provide { std.sys.Host, ObjectStore.Memory } {
+        std.test.with_temp_dir("dv-staging") { dir =>
+            assert ObjectStore.put_if_absent("key", "12345")?
+            let target = join_path(dir, "source")
+            let message = try { download_source("key", target, 4)?; "" } catch { dv.service_core.ServiceError { message, .. } => message.clone() }
+            assert message == "The source exceeds the configured size limit."
+            download_source("key", target, 5)?
+            assert std.sys.Fs.read_text(target)? == "12345"
+        }?
+    }
+}
+
+test "only old service directories are removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-abandoned") { dir =>
+            let old = join_path(dir, "dataviz-old")
+            std.sys.Fs.make_dir_all(join_path(old, "nested"))?
+            std.sys.Fs.make_dir_all(join_path(dir, "dataviz-new"))?
+            std.sys.Fs.make_dir_all(join_path(dir, "other"))?
+            assert remove_abandoned_directories(dir) == 0
+            assert std.sys.Fs.exists(old)?
+        }?
+    }
+}
+
+test "only abandoned upload files are removed" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("dv-upload-files") { dir =>
+            let upload = join_path(dir, "upload-abandoned")
+            let keep = join_path(dir, "other-file")
+            let nested = join_path(dir, "upload-dir")
+            std.sys.Fs.write_atomic(upload, std.slice.to_vec<u8>("partial"))?
+            std.sys.Fs.write_atomic(keep, std.slice.to_vec<u8>("keep"))?
+            std.sys.Fs.make_dir_all(nested)?
+            assert remove_abandoned_uploads(dir) == 0
+            assert std.sys.Fs.exists(upload)?
+            let future_ns = dv.service_core.Moment.now().at.ns + ABANDONED_UPLOAD_AFTER_NS + 1000000000
+            assert remove_abandoned_uploads_at(dir, future_ns) == 1
+            assert !std.sys.Fs.exists(upload)?
+            assert std.sys.Fs.exists(keep)?
+            assert std.sys.Fs.exists(nested)?
+        }?
+    }
+}

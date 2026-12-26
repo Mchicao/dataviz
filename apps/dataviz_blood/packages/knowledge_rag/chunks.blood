@@ -1,0 +1,134 @@
+namespace dv.knowledge_rag
+
+priv const MAX_CHUNKS: u64 = 128
+
+pub struct Document {
+    pub source_id: str
+    pub document_id: str
+    pub title: str
+    pub text: str
+}
+
+pub struct Chunk {
+    pub ordinal: u64
+    pub chunk_id: str
+    pub start_char: u64
+    pub end_char: u64
+    pub heading: str
+    pub body: str
+    pub content_checksum: str
+    pub token_count: u64
+    pub lexemes: Vec<str>
+}
+
+priv fn break_priority(chars: [u32], i: u64) -> u64 {
+    let last = chars[i - 1]
+    if last == 10 {
+        let before = chars[i - 2]
+        let ends_paragraph = chars[i] == 35 || before == 10 || (before == 13 && chars[i - 3] == 10)
+        return if ends_paragraph { 0 } else { 1 }
+    }
+    if last != 13 && dv.pycompat.is_space(last) { 2 } else { 3 }
+}
+
+priv fn boundary(chars: [u32], start: u64) -> u64 {
+    if chars.len() - start <= 1600 { return chars.len() }
+    let middle = start + 1200
+    let best = middle
+    let best_priority: u64 = 4
+    let best_distance: u64 = 0
+    for i in start + 800..start + 1601 {
+        let priority = break_priority(chars, i)
+        let distance = if i > middle { i - middle } else { middle - i }
+        if priority < best_priority || (priority == best_priority && distance < best_distance) {
+            best = i
+            best_priority = priority
+            best_distance = distance
+        }
+    }
+    best
+}
+
+priv fn without_hashes(line: str) -> str {
+    let bytes: [u8] = line
+    let at: u64 = 0
+    while at < bytes.len() && bytes[at] == '#' { at += 1 }
+    line[at..].clone()
+}
+
+priv fn take_chars(content: str, skip: u64, count: u64) -> str {
+    let out = ""
+    let position: u64 = 0
+    for c in content.chars() {
+        if position >= skip + count { break }
+        if position >= skip { out.push_char(c) }
+        position += 1
+    }
+    out
+}
+
+priv fn heading_after(body: str, current: str) -> str {
+    let heading = current.clone()
+    for part in body.split("\n") {
+        let line = dv.pycompat.strip(part)
+        if !line.starts_with("#") { continue }
+        let rest = without_hashes(line)
+        if rest.starts_with(" ") { heading = take_chars(dv.pycompat.strip(rest), 0, 200) }
+    }
+    heading
+}
+
+priv fn check_document(document: Document, length: u64) fails { Failure } {
+    let is_empty = document.source_id.is_empty() || document.document_id.is_empty() || document.title.is_empty()
+    let has_nul = document.source_id.contains("\0") || document.document_id.contains("\0")
+    let is_long = length > 100000 || document.title.char_count() > 1000
+    let has_long_id = document.source_id.char_count() > 200 || document.document_id.char_count() > 512
+    if is_empty || has_nul || is_long || has_long_id { fail failure("document_budget") }
+}
+
+priv fn unique_sorted(move list: Vec<str>) -> Vec<str> {
+    list.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = []
+    for word in move list {
+        if out.is_empty() || out[out.len() - 1] != word { out.push(word) }
+    }
+    out
+}
+
+pub fn chunk_document(document: Document) -> Vec<Chunk> fails { Failure } {
+    let chars: Vec<u32> = []
+    let offsets: Vec<u64> = []
+    let offset: u64 = 0
+    for c in document.text.chars() {
+        let code: u32 = c
+        chars.push(code)
+        offsets.push(offset)
+        offset += if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+    }
+    offsets.push(offset)
+    check_document(document, chars.len())?
+    let title = words(document.title)
+    let chunks: Vec<Chunk> = []
+    let heading = ""
+    let start: u64 = 0
+    loop {
+        let ordinal = chunks.len()
+        if ordinal >= MAX_CHUNKS { fail failure("chunk_budget") }
+        let end = boundary(chars, start)
+        let body = document.text[offsets[start]..offsets[end]].clone()
+        heading = heading_after(body, heading)
+        let lexemes = title.clone()
+        for word in move words(heading) { lexemes.push(word) }
+        for word in move words(body) { lexemes.push(word) }
+        let token_count = lexemes.len()
+        if ordinal == 0 { lexemes.push("@${digest(dv.pycompat.casefold(document.document_id))}") }
+        let content_checksum = digest(body)
+        let identity = "rag-v1\0${document.source_id}\0${document.document_id}\0$ordinal\0$start\0$content_checksum"
+        chunks.push(Chunk {
+            ordinal, chunk_id: digest(identity), start_char: start, end_char: end, heading: heading.clone(), body,
+            content_checksum, token_count, lexemes: unique_sorted(move lexemes),
+        })
+        if end == chars.len() { return chunks }
+        start = end
+    }
+}

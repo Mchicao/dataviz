@@ -1,0 +1,228 @@
+namespace dv.gate0_coverage
+
+priv const UNSUPPORTED: str = "Marcado unsupported"
+priv const MANIFEST: str = "PythonMeasures/measures.manifest.json"
+
+priv struct Comparison {
+    matched_pages: Vec<str>
+    missing_pages: Vec<str>
+    extra_pages: Vec<str>
+    represented: Vec<str>
+    unsupported: Vec<str>
+    unrepresented: Vec<str>
+    traceable: Vec<str>
+}
+
+priv struct Omission {
+    category: str
+    source_item: str
+    reason: str
+    evidence: str
+}
+
+priv fn normalized_names(names: Vec<str>) -> std.BTreeMap<str, str> {
+    let out = std.BTreeMap.new<str, str>()
+    for name in names { out.insert(dv.expected_sheets.normalized(name), name.clone()) }
+    out
+}
+
+priv fn selected(names: std.BTreeMap<str, str>, others: std.BTreeMap<str, str>, wanted: bool) -> Vec<str> {
+    let out: Vec<str> = [entry.1.clone() for entry in names.entries_cloned() if others.contains(entry.0) == wanted]
+    out.sort()
+    out
+}
+
+priv fn status_positions(statuses: Vec<CalculationStatus>) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    for i in 0..statuses.len() { out.insert(statuses[i].name.clone(), i) }
+    out
+}
+
+priv fn name_set(names: Vec<str>) -> std.BTreeMap<str, ()> {
+    let out = std.BTreeMap.new<str, ()>()
+    for name in names { out.insert(name.clone(), ()) }
+    out
+}
+
+priv fn compare(source: Source, target: Target) -> Comparison {
+    let expected = normalized_names(source.expected_page_names)
+    let actual = normalized_names([page.name.clone() for page in target.pages])
+    let positions = status_positions(target.statuses)
+    let objects = name_set(target.semantic_objects)
+    let represented: Vec<str> = []
+    let unsupported: Vec<str> = []
+    let unrepresented: Vec<str> = []
+    for name in name_set(source.calculation_names).keys_cloned() {
+        let status = match positions.get_cloned(name) {
+            .Some(at) => target.statuses[at].status.as_str() ?? "",
+            .None => "",
+        }
+        if status == "unsupported" {
+            unsupported.push(name.clone())
+        } else if objects.contains(name) || status == "supported" {
+            represented.push(name.clone())
+        } else {
+            unrepresented.push(name.clone())
+        }
+    }
+    let traceable: Vec<str> = [name.clone() for name in source.parameter_names if positions.contains(name)]
+    traceable.sort()
+    Comparison {
+        matched_pages: selected(expected, actual, true),
+        missing_pages: selected(expected, actual, false),
+        extra_pages: selected(actual, expected, false),
+        represented,
+        unsupported,
+        unrepresented,
+        traceable,
+    }
+}
+
+priv fn reason_text(value: std.json.Value) -> str {
+    match value {
+        .Null => UNSUPPORTED.clone(),
+        .Str { value: text } => if text.is_empty() { UNSUPPORTED.clone() } else { text.clone() },
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Number { .. } | .List { .. } | .Object { .. } => value.encode(),
+    }
+}
+
+priv fn omission(category: str, source_item: str, reason: str, evidence: str) -> Omission {
+    Omission { category: category.clone(), source_item: source_item.clone(), reason: reason.clone(), evidence: evidence.clone() }
+}
+
+priv fn find_omissions(source: Source, target: Target, comparison: Comparison) -> Vec<Omission> {
+    let positions = status_positions(target.statuses)
+    let out: Vec<Omission> = []
+    for name in comparison.unsupported {
+        let reason = match positions.get_cloned(name) {
+            .Some(at) => reason_text(target.statuses[at].reason),
+            .None => UNSUPPORTED.clone(),
+        }
+        out.push(omission("calculation", name, reason, MANIFEST))
+    }
+    let absent = "No tiene objeto TMDL ni estado en el manifiesto de cálculos"
+    for name in comparison.unrepresented {
+        out.push(omission("calculation", name, absent, "SemanticModel/definition/tables + $MANIFEST"))
+    }
+    let missing = "No existe una página PBIR con el mismo nombre normalizado"
+    for name in comparison.missing_pages {
+        out.push(omission("page", name, missing, "Report/definition/pages"))
+    }
+    let expected = normalized_names(source.expected_page_names)
+    let empty = "La página PBIR existe pero no contiene visuales inventariables"
+    for page in target.pages {
+        if page.visual_types.is_empty() && expected.contains(dv.expected_sheets.normalized(page.name)) {
+            out.push(omission("page_content", page.name, empty, "Report/definition/pages/*/visuals"))
+        }
+    }
+    out
+}
+
+priv fn source_json(source: Source) -> std.json.Value {
+    let filters: Vec<std.json.Value> = []
+    for used in source.filter_occurrences {
+        let item = std.json.object()
+        item.push("worksheet", string(used.worksheet))
+        item.push("field", string(used.field))
+        item.push("class", string(used.kind))
+        filters.push(item.finish())
+    }
+    let out = std.json.object()
+    out.push("sha256", string(source.sha256))
+    out.push("worksheetCount", whole(source.worksheet_count))
+    out.push("worksheetNames", strings(source.worksheet_names))
+    out.push("dashboardCount", whole(source.dashboard_count))
+    out.push("dashboardNames", strings(source.dashboard_names))
+    out.push("expectedPageCount", whole(source.expected_page_count))
+    out.push("expectedPageNames", strings(source.expected_page_names))
+    out.push("calculationCount", whole(source.calculation_count))
+    out.push("calculationNames", strings(source.calculation_names))
+    out.push("calculationKinds", counts_json(source.calculation_kinds))
+    out.push("parameterCount", whole(source.parameter_count))
+    out.push("parameterNames", strings(source.parameter_names))
+    out.push("filterOccurrenceCount", whole(source.filter_occurrence_count))
+    out.push("filterOccurrences", json_list(filters))
+    out.finish()
+}
+
+priv fn target_json(target: Target) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for page in target.pages {
+        let item = std.json.object()
+        item.push("name", string(page.name))
+        item.push("visualCount", whole(page.visual_types.len()))
+        item.push("visualTypes", strings(page.visual_types))
+        pages.push(item.finish())
+    }
+    let statuses: Vec<std.json.Value> = []
+    for status in target.statuses {
+        let item = std.json.object()
+        item.push("name", string(status.name))
+        item.push("status", status.status)
+        item.push("reason", status.reason)
+        statuses.push(item.finish())
+    }
+    let out = std.json.object()
+    out.push("pageCount", whole(target.pages.len()))
+    out.push("pageNames", strings([page.name.clone() for page in target.pages]))
+    out.push("pages", json_list(pages))
+    out.push("pagesWithoutVisuals", strings([page.name.clone() for page in target.pages if page.visual_types.is_empty()]))
+    out.push("visualCount", whole(target.visual_count))
+    out.push("visualTypes", counts_json(target.visual_types))
+    out.push("slicerCount", whole(target.slicer_count))
+    out.push("filterContractEntryCount", whole(target.filter_entries))
+    out.push("semanticObjectNames", strings(target.semantic_objects))
+    out.push("calculationStatuses", json_list(statuses))
+    out.finish()
+}
+
+priv fn comparison_json(comparison: Comparison) -> std.json.Value {
+    let out = std.json.object()
+    out.push("matchedExpectedPages", strings(comparison.matched_pages))
+    out.push("missingExpectedPages", strings(comparison.missing_pages))
+    out.push("extraTargetPages", strings(comparison.extra_pages))
+    out.push("representedCalculations", strings(comparison.represented))
+    out.push("unsupportedCalculations", strings(comparison.unsupported))
+    out.push("unrepresentedCalculations", strings(comparison.unrepresented))
+    out.push("parameterStatusTraceable", strings(comparison.traceable))
+    out.finish()
+}
+
+priv fn omissions_json(omissions: Vec<Omission>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for found in omissions {
+        let item = std.json.object()
+        item.push("category", string(found.category))
+        item.push("sourceItem", string(found.source_item))
+        item.push("reason", string(found.reason))
+        item.push("evidence", string(found.evidence))
+        out.push(item.finish())
+    }
+    json_list(out)
+}
+
+priv fn assurance_json() -> std.json.Value {
+    let out = std.json.object()
+    out.push("structuralCoverage", string("inventoried"))
+    out.push("numericFidelity", string("not_evaluated_by_this_report"))
+    out.push("semanticFidelity", string("not_evaluated_by_this_report"))
+    out.push("visualFidelity", string("not_evaluated"))
+    out.push("interactionFidelity", string("not_evaluated"))
+    out.finish()
+}
+
+priv fn analyze(input: Case) -> std.json.Value fails { Refused } {
+    let target = inventory(input)?
+    let comparison = compare(input.source, target)
+    let omissions = find_omissions(input.source, target, comparison)
+    let out = std.json.object()
+    out.push("sourceFile", string(input.source_file))
+    out.push("migrationRun", string(input.migration_run))
+    out.push("source", source_json(input.source))
+    out.push("target", target_json(target))
+    out.push("comparison", comparison_json(comparison))
+    out.push("omissions", omissions_json(omissions))
+    out.push("assurance", assurance_json())
+    out.finish()
+}

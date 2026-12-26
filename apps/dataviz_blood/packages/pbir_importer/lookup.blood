@@ -1,0 +1,228 @@
+namespace dv.pbir_importer
+
+pub const SCHEMA_VERSION: str = "2.1.0"
+priv const MAX_COMPILE_VISITS: u64 = 10000000
+priv const MAX_COMPILE_DEPTH: u64 = 64
+priv const BUDGET_EXCEEDED: str = "experimental compiler resource limit exceeded (depth 64, visits 100000)"
+
+@derive(Copy)
+priv struct CompileBudget {
+    remaining: u64
+    exhausted: bool = false
+}
+
+priv fn visit(mut budget: CompileBudget, depth: u64) fails { Error } {
+    if depth > MAX_COMPILE_DEPTH || budget.remaining == 0 {
+        budget.exhausted = true
+        fail .Refused(BUDGET_EXCEEDED)
+    }
+    budget.remaining -= 1
+}
+
+priv fn visit_input(mut budget: CompileBudget, v: std.json.Value, depth: u64) fails { Error } {
+    visit(mut budget, depth)?
+    match v {
+        .List { items } => { for item in items.view_of() { visit_input(mut budget, item, depth + 1)? } }
+        .Object { values, .. } => { for item in values.view_of() { visit_input(mut budget, item, depth + 1)? } }
+        _ => {}
+    }
+}
+
+priv fn is_role(role: str) -> bool {
+    match role {
+        "x_axis" | "y_axis" | "color" | "size" | "label" | "tooltip" | "row" | "column" | "value" | "series"
+        | "filter_target" | "target_metric" | "detail" | "path" | "small_multiple" | "play" | "min" | "max" | "comparison_metric" => true,
+        _ => false,
+    }
+}
+
+priv fn is_aggregate(name: str) -> bool {
+    match name {
+        "sum" | "avg" | "count" | "count_distinct" | "min" | "max" | "median" => true,
+        _ => false,
+    }
+}
+
+priv fn expression_of(kind: str, name: str, entity: str, children: Vec<std.json.Value>) -> std.json.Value {
+    obj([
+        ("kind", .Str(kind.clone())), ("name", .Str(name.clone())), ("entity", .Str(entity.clone())), ("value", .Null),
+        ("data_type", .Str("unknown")), ("op", .Str("")), ("distinct", flag_json(false)), ("children", arr(children)),
+    ])
+}
+
+priv fn py_repr(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in text.chars() {
+        let point: u32 = c
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if (c == '\'' && quote == "'") || (c == '"' && quote == "\"") {
+            out.push("\\")
+            out.push(quote)
+        } else if point < 32 || (point >= 127 && point < 160) {
+            out.push("\\x${hex_digit(point / 16)}${hex_digit(point % 16)}")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn hex_digit(value: u32) -> str {
+    let at = value.to_u64()
+    "0123456789abcdef"[at..at + 1].clone()
+}
+
+priv struct ModelLookup {
+    metrics: std.BTreeMap<str, std.json.Value>
+    parameters: std.BTreeSet<str>
+    fields: std.BTreeMap<str, Option<(str, str)>>
+    qualified: std.BTreeMap<(str, str), Option<(str, str)>>
+    entity_lengths: std.BTreeSet<u64>
+    expressions: std.BTreeMap<(str, str), std.json.Value>
+}
+
+priv fn model_lookup(model: std.json.Value) -> ModelLookup {
+    let lookup = ModelLookup {
+        metrics: std.BTreeMap.new<str, std.json.Value>(), parameters: std.BTreeSet.new<str>(),
+        fields: std.BTreeMap.new<str, Option<(str, str)>>(), qualified: std.BTreeMap.new<(str, str), Option<(str, str)>>(),
+        entity_lengths: std.BTreeSet.new<u64>(), expressions: std.BTreeMap.new<(str, str), std.json.Value>(),
+    }
+    for item in array(model, "parameters") { lookup.parameters.insert(s(item, "name")) }
+    for metric in array(model, "metrics") {
+        let name = s(metric, "name")
+        if !lookup.metrics.contains(name) { lookup.metrics.insert(name, get(metric, "expression")) }
+    }
+    let entities = std.BTreeSet.new<str>()
+    for entity in array(model, "entities") {
+        let owner = s(entity, "name")
+        let first = !entities.contains(owner)
+        entities.insert(owner.clone())
+        for field in array(entity, "fields") {
+            let name = s(field, "name")
+            let place = (owner.clone(), name.clone())
+            lookup.entity_lengths.insert(owner.len())
+            lookup.fields.insert(name.clone(), if lookup.fields.contains(name) { .None } else { .Some(place.clone()) })
+            lookup.qualified.insert(place.clone(), if lookup.qualified.contains(place) { .None } else { .Some(place.clone()) })
+            if first && !lookup.expressions.contains(place) { lookup.expressions.insert(place, get(field, "expression")) }
+        }
+    }
+    lookup
+}
+
+priv fn missing_field(name: str) -> Error { .Refused("field ${py_repr(name)} is missing or ambiguous") }
+
+priv fn find_field(lookup: ModelLookup, name: str) -> (str, str) fails { Error } {
+    let candidates: Vec<Option<(str, str)>> = []
+    if lookup.fields.get_cloned(name) is .Some(found) { candidates.push(found.clone()) }
+    for at in 0..name.len() {
+        if name.byte(at) != '.' || !lookup.entity_lengths.contains(at) { continue }
+        if lookup.qualified.get_cloned((name[0..at].clone(), name[at + 1..].clone())) is .Some(found) { candidates.push(found.clone()) }
+    }
+    if candidates.len() != 1 { fail missing_field(name) }
+    let .Some(place) = candidates[0] else { fail missing_field(name) }
+    place.clone()
+}
+
+priv fn reference_of(lookup: ModelLookup, name: str) -> str {
+    let kind = if lookup.metrics.contains(name) { "measure" } else if lookup.parameters.contains(name) { "parameter" } else { "field" }
+    "$kind:$name"
+}
+
+pub fn resolve_entity_field(model: std.json.Value, name: str) -> (str, str) fails { Error } {
+    let matches: Vec<(str, str)> = []
+    for entity in array(model, "entities") {
+        let owner = s(entity, "name")
+        for field in array(entity, "fields") {
+            let own = s(field, "name")
+            if name == own || name == "$owner.$own" { matches.push((owner.clone(), own)) }
+        }
+    }
+    if matches.len() != 1 { fail missing_field(name) }
+    matches[0].clone()
+}
+
+priv fn field_name(v: std.json.Value) -> str {
+    let entity = s(v, "entity")
+    if entity.is_empty() { s(v, "name") } else { "$entity.${s(v, "name")}" }
+}
+
+priv fn with(seen: std.BTreeSet<str>, name: str) -> std.BTreeSet<str> {
+    let out = seen.clone()
+    out.insert(name.clone())
+    out
+}
+
+priv fn walk_resolve(lookup: ModelLookup, v: std.json.Value, seen: std.BTreeSet<str>, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget, depth: u64) fails { Error } {
+    visit(mut budget, depth)?
+    match s(v, "kind") {
+        "field_ref" => {
+            visit(mut budget, depth + 1)?
+            let _ = resolve_field(lookup, field_name(v), seen, mut sources, mut budget, depth + 1)?
+        }
+        "measure_ref" => {
+            let name = s(v, "name")
+            if !lookup.metrics.contains(name) { fail .Refused("unknown metric ${py_repr(name)}") }
+            let _ = resolve_name(lookup, name, seen, mut sources, mut budget, depth + 1)?
+        }
+        "lod" | "window" | "opaque" => fail .Refused("expression kind outside experimental compiler scope"),
+        _ => {}
+    }
+    for item in array(v, "children") { walk_resolve(lookup, item, seen, mut sources, mut budget, depth + 1)? }
+}
+
+priv fn resolve_name(lookup: ModelLookup, name: str, seen: std.BTreeSet<str>, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget, depth: u64) -> std.json.Value fails { Error } {
+    visit(mut budget, depth)?
+    if lookup.metrics.get_view(name) is .Some(metric) {
+        if seen.contains(name) { fail .Refused("cyclic metric dependency") }
+        walk_resolve(lookup, metric, with(seen, name), mut sources, mut budget, depth + 1)?
+        return expression_of("measure_ref", name, "", [])
+    }
+    if lookup.parameters.contains(name) { return expression_of("parameter_ref", name, "", []) }
+    resolve_field(lookup, name, seen, mut sources, mut budget, depth)?
+}
+
+priv fn resolve_field(lookup: ModelLookup, name: str, seen: std.BTreeSet<str>, mut sources: std.BTreeMap<str, ()>, mut budget: CompileBudget, depth: u64) -> std.json.Value fails { Error } {
+    let place = find_field(lookup, name)?
+    if lookup.expressions.get_view(place) is .Some(found) {
+        if !found.is_null() {
+            let identity = "field:${place.0}.${place.1}"
+            if seen.contains(identity) { fail .Refused("cyclic calculated field dependency") }
+            walk_resolve(lookup, found, with(seen, identity), mut sources, mut budget, depth + 1)?
+        }
+    }
+    sources.insert(place.0.clone(), ())
+    expression_of("field_ref", place.1, place.0, [])
+}
+
+priv fn is_aggregated(lookup: ModelLookup, v: std.json.Value, seen: std.BTreeSet<str>, mut budget: CompileBudget, depth: u64) -> bool fails { Error } {
+    visit(mut budget, depth)?
+    let kind = s(v, "kind")
+    if kind == "agg" { return true }
+    let reference = ""
+    let nested = std.json.Value.Null
+    if kind == "measure_ref" {
+        let name = s(v, "name")
+        let .Some(metric) = lookup.metrics.get_cloned(name) else { fail .Refused("unknown metric ${py_repr(name)}") }
+        reference = "measure:$name"
+        nested = metric.clone()
+    } else if kind == "field_ref" {
+        let place = find_field(lookup, field_name(v))?
+        reference = "field:${place.0}.${place.1}"
+        nested = lookup.expressions.get_cloned(place) ?? std.json.Value.Null
+    }
+    if !nested.is_null() {
+        if seen.contains(reference) { fail .Refused("cyclic expression dependency") }
+        if is_aggregated(lookup, nested, with(seen, reference), mut budget, depth + 1)? { return true }
+    }
+    for item in array(v, "children") { if is_aggregated(lookup, item, seen, mut budget, depth + 1)? { return true } }
+    false
+}

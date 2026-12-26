@@ -1,0 +1,129 @@
+namespace dv.store_platform_check
+
+priv fn wall() -> std.time.Timestamp needs { std.sys.Clock } { std.time.Timestamp { ns: std.time.wall_ns() } }
+
+priv fn hours(count: i64) -> std.time.Duration { std.time.Duration { ns: count * 3600000000000 } }
+
+priv fn retention_keeps_what_replays_need() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_untouched()?
+    let other = seed_untouched()?
+    let request = job(seed, "one", seed.version)?
+    let _ = dv.store_platform.enqueue_job(request)?
+    let pending = job(seed, "two", seed.version)?
+    let _ = dv.store_platform.enqueue_job(pending)?
+    let running = claim(seed)?
+    expect(dv.store_platform.complete_job(seed.tenant, running.job.id, running.lease_token, json("{}")?)?, "completed")?
+    let _ = change(seed.tenant, "UPDATE jobs SET completed_at=now() - interval '3 hours' WHERE tenant_id=$$1 AND completed_at IS NOT NULL", [sql.text(seed.tenant)])?
+    expect(dv.store_platform.prune_terminal_jobs(seed.tenant, hours(4), wall())? == 0, "a recent job is kept")?
+    expect(dv.store_platform.prune_terminal_jobs(other.tenant, hours(1), wall())? == 0, "another tenant prunes nothing")?
+    expect(dv.store_platform.prune_terminal_jobs(seed.tenant, hours(1), wall())? == 1, "one old job is pruned")?
+    expect(dv.store_platform.prune_terminal_jobs(seed.tenant, hours(1), wall())? == 0, "a pruned job is not pruned twice")?
+    expect(dv.store_platform.get_job_input(seed.tenant, running.job.id)?.encode() == "{}", "the input is dropped")?
+    let replay = if running.job.idempotency_key == "one" { request } else { pending }
+    expect(!dv.store_platform.enqueue_job(replay)?.created, "a pruned job still replays")?
+    let changed = job(seed, running.job.idempotency_key, seed.version)?
+    changed.input_payload = json("{\"source_artifact\":\"other.twbx\"}")?
+    refused(try dv.store_platform.enqueue_job(changed), 409, "different job request")?
+
+    dv.store_platform.consume_api_request(seed.tenant, "ana", 1)?
+    expect(dv.store_platform.prune_api_usage(seed.tenant, hours(48), wall())? == 0, "current usage is kept")?
+    expect(dv.store_platform.prune_api_usage(other.tenant, hours(0), wall())? == 0, "another tenant deletes no usage")?
+    expect(dv.store_platform.prune_api_usage(seed.tenant, hours(0), wall())? == 2, "old usage is deleted")?
+}
+
+priv fn insert_proposal(seed: Seed, id: str, author: str, status: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let sum = std.text.repeat("a", 64)
+    let identity = "{\"proposal_id\":\"$id\",\"proposal_type\":\"authoring\",\"tenant_id\":\"${seed.tenant}\",\"project_id\":\"${seed.project}\",\"doc_id\":\"doc\",\"base_version\":1,\"base_checksum\":\"$sum\",\"head_checksum\":\"$sum\",\"candidate_checksum\":\"$sum\",\"author\":\"agent\",\"message\":\"\",\"semantic_ops\":[],\"presentation_ops\":[],\"interaction_ops\":[]}"
+    let digest = dv.store_platform.canonical_sha256(json(identity)?)?
+    let _ = change(
+        seed.tenant,
+        "INSERT INTO agent_proposals(tenant_id,proposal_id,proposal_type,project_id,doc_id,base_version,base_checksum,head_checksum,proposal_payload,proposal_sha256,status,author,decided_at) VALUES ($$1,$$2,'authoring',$$3,'doc',1,$$4::text,$$4::text,$$5,$$6,$$7::text,$$8,CASE WHEN $$7::text='pending' THEN NULL ELSE now() - interval '3 hours' END)",
+        [
+            sql.text(seed.tenant), sql.text(id), sql.text(seed.project), sql.text(sum),
+            sql.text("{\"identity\":$identity,\"candidate\":{\"semantic\":{}},\"candidate_checksum\":\"$sum\"}"), sql.text(digest), sql.text(status),
+            sql.text(author),
+        ],
+    )?
+}
+
+priv fn settled_proposals_lose_their_candidate() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    insert_proposal(seed, std.text.repeat("1", 32), "agent", "approved")?
+    insert_proposal(seed, std.text.repeat("2", 32), "agent", "pending")?
+    insert_proposal(seed, std.text.repeat("3", 32), "forged", "rejected")?
+    expect(dv.store_platform.prune_settled_proposals(seed.tenant, hours(4), wall())? == 0, "a recent decision is kept")?
+    expect(dv.store_platform.prune_settled_proposals(other.tenant, hours(1), wall())? == 0, "another tenant compacts nothing")?
+    expect(dv.store_platform.prune_settled_proposals(seed.tenant, hours(1), wall())? == 1, "one verified proposal is compacted")?
+    expect(dv.store_platform.prune_settled_proposals(seed.tenant, hours(1), wall())? == 0, "a compacted proposal is not compacted twice")?
+    let kept = read_text(
+        seed.tenant,
+        "SELECT string_agg((proposal_payload ? 'candidate')::text, ',' ORDER BY proposal_id) FROM agent_proposals WHERE tenant_id=$$1",
+        [sql.text(seed.tenant)],
+    )?
+    expect(kept == "false,true,true", "only the verified settled candidate is dropped, got $kept")?
+}
+
+priv fn source(entity: str, host: str) -> dv.store_platform.EntitySource {
+    dv.store_platform.EntitySource {
+        entity: entity.clone(),
+        outcome: .Ready {
+            source: dv.store_platform.ExternalSource {
+                server: dv.store_platform.SourceServer { connector: .Postgres, host: host.clone(), port: 5432, database: "shop", username: "" },
+                relation: .Table { schema: "public", name: "orders", alias: "o" },
+                columns: [],
+                filters: [],
+                missing: [],
+            },
+        },
+    }
+}
+
+priv fn secret(server_key: str, value: u8) -> dv.store_platform.NewExternalSecret {
+    dv.store_platform.NewExternalSecret { server_key: server_key.clone(), username: "reader", key_id: "k1", secret: [value, 0, 255] }
+}
+
+priv fn external_sources_keep_their_secrets() needs { sql.Db, std.sys.Random, std.sys.Clock } fails { dv.service_core.ServiceError } {
+    let seed = seed_canonical()?
+    let other = seed_canonical()?
+    let sources: Vec<dv.store_platform.EntitySource> = [
+        source("Sales", "db"), dv.store_platform.EntitySource { entity: "Extract", outcome: .Unsupported { reason: "extract only" } },
+        source("", "db"), source(std.text.repeat("ñ", 501), "db"),
+    ]
+    dv.store.tenant(seed.tenant, |mut tx: dv.store.Tenant| {
+        dv.store_platform.replace_external_sources(tx, seed.tenant, seed.project, sources)?
+    })?
+    grant_role(seed, "editor", "viewer")?
+    grant_role(seed, "owner", "owner")?
+    grant_role(other, "owner", "owner")?
+    let key = "postgres://db:5432/shop"
+    refused(try dv.store_platform.external_sources(seed.tenant, "editor", seed.project), 403, "Access denied")?
+    refused(try dv.store_platform.external_secret(seed.tenant, "editor", seed.project, key), 403, "Access denied")?
+    refused(try dv.store_platform.save_external_secret(seed.tenant, "editor", seed.project, secret(key, 1)), 403, "Access denied")?
+    refused(try dv.store_platform.delete_external_secret(seed.tenant, "editor", seed.project, key), 403, "Access denied")?
+    refused(try dv.store_platform.migration_warnings(seed.tenant, "editor", seed.project), 403, "Access denied")?
+    refused(try dv.store_platform.external_sources(other.tenant, "owner", seed.project), 403, "Access denied")?
+    refused(try dv.store_platform.save_external_secret(seed.tenant, "owner", seed.project, secret("postgres://elsewhere", 1)), 404, "")?
+    expect(dv.store_platform.external_secret(seed.tenant, "owner", seed.project, key)? is .None, "no secret yet")?
+    dv.store_platform.save_external_secret(seed.tenant, "owner", seed.project, secret(key, 1))?
+    dv.store_platform.save_external_secret(seed.tenant, "owner", seed.project, secret(key, 2))?
+    let .Some(saved) = dv.store_platform.external_secret(seed.tenant, "owner", seed.project, key)? else {
+        fail dv.service_core.ServiceError.internal("failed: the secret is stored")
+    }
+    expect(saved.secret == [2, 0, 255] && saved.username == "reader" && saved.key_id == "k1", "the last secret wins")?
+    let listed = dv.store_platform.external_sources(seed.tenant, "owner", seed.project)?
+    expect(listed.len() == 2 && listed[0].source.entity == "Extract" && listed[1].source == source("Sales", "db"), "valid entities are listed in order")?
+    expect(listed[0].username is .None && listed[1].username == .Some("reader") && listed[1].credential_updated_at.is_some(), "only the server has a credential")?
+    expect(listed[1].loaded_at is .None && listed[1].loaded_rows is .None, "nothing was loaded")?
+    expect(dv.store_platform.delete_external_secret(seed.tenant, "owner", seed.project, key)?, "the secret is deleted")?
+    expect(!dv.store_platform.delete_external_secret(seed.tenant, "owner", seed.project, key)?, "a deleted secret is gone")?
+    expect(dv.store_platform.migration_warnings(seed.tenant, "owner", seed.project)?.is_empty(), "no import, no warnings")?
+    empty_version(seed, "${seed.project}-v2", 2)?
+    let import_job = job(seed, "import", "${seed.project}-v2")?
+    import_job.job_type = "TABLEAU_IMPORT"
+    let _ = dv.store_platform.enqueue_job(import_job)?
+    let held = claim(seed)?
+    expect(dv.store_platform.complete_job(seed.tenant, held.job.id, held.lease_token, json("{\"warnings\":[{\"code\":\"W1\"},\"two\"]}")?)?, "the import ends")?
+    let warnings = dv.store_platform.migration_warnings(seed.tenant, "owner", seed.project)?
+    expect(warnings.len() == 2 && warnings[0].encode() == "{\"code\":\"W1\"}", "the import warnings are listed")?
+}

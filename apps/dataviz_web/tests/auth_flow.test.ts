@@ -220,7 +220,7 @@ describe('authorization code + PKCE sign-in', () => {
     expect(identity).not.toHaveProperty('roles');
     expect(ctx.events).toEqual([{ type: 'signed-in', epoch: snapshot.epoch }]);
     await expect(ctx.controller.getAccessToken()).resolves.toBe(ctx.provider.issued.access[0]);
-    expect(ctx.storage.data.size).toBe(0);
+    expect([...ctx.storage.data]).toEqual([['dataviz.auth.restore', '1']]);
     expectNoTokenLeak(ctx);
   });
 
@@ -447,6 +447,42 @@ describe('isolated modes', () => {
     await controller.fetch('/api/workspaces', { headers: { Authorization: 'Bearer smuggled' } });
     expect(provider.apiCalls).toEqual([{ url: `${APP}/api/workspaces`, authorization: null }]);
     await expect(controller.fetch(`${API}/x`)).rejects.toBeInstanceOf(AuthorizationOriginError);
+  });
+
+  it('restores a previous session silently after a reload and returns to the same page', async () => {
+    const first = await signedIn();
+    const nav = captureNavigator();
+    const reloaded = createAuthController(oidcConfig(), { stateStorage: first.storage, redirectNavigator: nav.navigator });
+    controllers.push(reloaded);
+    await reloaded.restoreSession('/app/projects/p1?tab=data');
+    expect(new URL(nav.urls[0]).searchParams.get('prompt')).toBe('none');
+    const callback = first.provider.approve(nav.urls[0]);
+    await expect(reloaded.completeSignIn(callback)).resolves.toMatchObject({ ok: true, returnPath: '/app/projects/p1?tab=data' });
+    expect(reloaded.getSnapshot().status).toBe('authenticated');
+    expectNoTokenLeak({ ...first, nav });
+  });
+
+  it('asks for a sign-in once when the provider has no session, keeping the page', async () => {
+    const first = await signedIn();
+    const nav = captureNavigator();
+    const reloaded = createAuthController(oidcConfig(), { stateStorage: first.storage, redirectNavigator: nav.navigator });
+    controllers.push(reloaded);
+    await reloaded.restoreSession('/app/projects/p1');
+    const state = new URL(nav.urls[0]).searchParams.get('state');
+    await expect(reloaded.completeSignIn(`${APP}/auth/callback?error=login_required&state=${state}`)).resolves.toMatchObject({ ok: false, returnPath: '/app/projects/p1' });
+    expect(reloaded.getSnapshot()).toMatchObject({ reason: 'expired', status: 'signed-out' });
+    await reloaded.restoreSession('/app/projects/p1');
+    expect(nav.urls).toHaveLength(1);
+  });
+
+  it('never restores after an explicit sign-out or without a previous session', async () => {
+    const first = await signedIn();
+    await first.controller.signOut();
+    const nav = captureNavigator();
+    const reloaded = createAuthController(oidcConfig(), { stateStorage: first.storage, redirectNavigator: nav.navigator });
+    controllers.push(reloaded);
+    await reloaded.restoreSession('/app');
+    expect(nav.urls).toEqual([]);
   });
 
   it('unconfigured auth performs no network or navigation', async () => {

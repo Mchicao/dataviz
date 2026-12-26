@@ -1,0 +1,136 @@
+namespace dv.service_http
+
+priv const TOKEN_HEADER: str = "x-upload-link"
+priv const MAX_LINK_TOKEN_BYTES: u64 = 1024
+priv const CLAIM_SECONDS: i64 = 60
+priv const STORAGE_SECONDS: i64 = 600
+priv const LINK_PRINCIPAL_NS: i64 = 3600000000000
+priv const LINK_REQUEST: str = "INVALID_UPLOAD_LINK_REQUEST"
+
+priv fn link_refused() -> dv.service_core.ServiceError { error(403, "UPLOAD_LINK_INVALID") }
+
+priv fn link_busy() -> dv.service_core.ServiceError { error(409, "UPLOAD_LINK_BUSY") }
+
+priv fn new_link_token(tenant: str) -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let secret = std.sys.Random.bytes(32) catch { _ => fail internal("random upload link") }
+    "${std.enc.base64_str(std.bytes.of_str(tenant), .UrlNoPad)}.${std.enc.base64_str(secret, .UrlNoPad)}"
+}
+
+priv fn link_digest(token: str) -> str { sha256_hex(std.bytes.of_str(token)) }
+
+priv fn claimed_tenant(token: str) -> Option<str> {
+    if token.len() > MAX_LINK_TOKEN_BYTES { return .None }
+    let dot = std.text.find_byte_in(token, 0, token.len(), '.')
+    if dot >= token.len() { return .None }
+    let .Some(raw) = url_bytes(token[0..dot]) else { return .None }
+    let .Some(tenant) = (try std.text.from_utf8_slice(raw)).ok() else { return .None }
+    if tenant.is_empty() || has_control(tenant) { return .None }
+    .Some(tenant.clone())
+}
+
+priv fn is_link_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' { return false }
+    }
+    true
+}
+
+pub fn Context.create_link(context: Context) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    context.scope([.Write, .Run])?
+    context.authorize(.Write)?
+    context.query_keys([], LINK_REQUEST)?
+    let input = context.json(LINK_REQUEST)?
+    if !fields(input, ["source_name"]) { fail invalid(LINK_REQUEST) }
+    let .Some(name) = member(input, "source_name").as_str() else { fail invalid(LINK_REQUEST) }
+    let format = upload_format(name)?
+    if !UploadStore.wired() { fail unavailable("UPLOADS_UNAVAILABLE") }
+    let token = new_link_token(context.p.tenant_id)?
+    let link = RuntimeStore.create_upload_link(context.p, context.project(), name, link_digest(token))?
+    let out = Record.new()
+    out.put("link_id", string(link.id))
+    out.put("source_name", string(link.source_name))
+    out.put("source_kind", string(format.kind))
+    out.put("upload_url", string("${context.origin}/api/upload-links/file"))
+    out.put("browser_url", string("${context.origin}/upload#$token"))
+    out.put("token", string(token))
+    out.put("expires_at", string(dv.service_core.zuluformat(link.expires_at.at)))
+    out.put("max_bytes", std.json.Value.from_u64(MAX_UPLOAD_BYTES))
+    reply(201, out.finish())?
+}
+
+pub fn Context.link_status(context: Context) -> Response needs { Backend } fails { dv.service_core.ServiceError } {
+    context.scope([.Write, .Run])?
+    context.authorize(.Write)?
+    context.query_keys([], LINK_REQUEST)?
+    let id = context.id("link_id")
+    if !is_link_id(id) { fail error(404, "UPLOAD_LINK_NOT_FOUND") }
+    let .Some(link) = RuntimeStore.upload_link(context.p, context.project(), id)? else { fail error(404, "UPLOAD_LINK_NOT_FOUND") }
+    let format = upload_format(link.source_name)?
+    let out = Record.new()
+    out.put("link_id", string(link.id))
+    out.put("status", string(link.state))
+    out.put("source_name", string(link.source_name))
+    out.put("source_kind", string(format.kind))
+    out.put("expires_at", string(dv.service_core.zuluformat(link.expires_at.at)))
+    if link.state == "completed" {
+        out.put("source_key", string(link.source_key ?? ""))
+        out.put("size_bytes", std.json.Value.from_i64(link.size_bytes ?? 0))
+    }
+    ok(out.finish())?
+}
+
+priv fn link_principal(link: dv.service_core.UploadLink) -> dv.service_core.Principal needs { std.sys.Clock } {
+    dv.service_core.Principal {
+        id: link.principal_id.clone(),
+        tenant_id: link.tenant_id.clone(),
+        issuer: link.issuer.clone(),
+        audiences: [],
+        scopes: [],
+        roles: [],
+        email: .None,
+        expires_at: std.time.Timestamp { ns: std.time.wall_ns() + LINK_PRINCIPAL_NS },
+    }
+}
+
+priv fn receive_link(context: Context, link: dv.service_core.UploadLink, format: UploadFormat, claim: LinkClaim) -> Response
+    needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    let stored = context.receive_upload(format, .Some(claim.clone()))?
+    if !RuntimeStore.complete_upload_link(claim, stored.key, stored.size.cast_signed())? { fail link_busy() }
+    stored_reply(link.source_name, format, stored)?
+}
+
+priv fn upload_link_file(settings: Settings, request: Request) -> Response needs { Backend, RequestBody } fails { dv.service_core.ServiceError } {
+    if !UploadStore.wired() { fail unavailable("UPLOADS_UNAVAILABLE") }
+    let token = header_value(request.headers, TOKEN_HEADER)
+    let .Some(tenant) = claimed_tenant(token) else { fail link_refused() }
+    let .Some(link) = RuntimeStore.usable_upload_link(tenant, link_digest(token))? else { fail link_refused() }
+    let context = Context {
+        p: link_principal(link),
+        endpoint: .UploadLinkFile,
+        method: request.method.clone(),
+        headers: request.headers.clone(),
+        path: [PathValue { name: "project_id", value: link.project_id.clone() }],
+        params: [],
+        authorizer: Authorizer.new(settings.issuer_scoped),
+        origin: public_origin(settings),
+    }
+    context.consume(1)?
+    context.authorize(.Write)?
+    let format = upload_format(link.source_name)?
+    if request.method != "POST" {
+        let out = Record.new()
+        out.put("source_name", string(link.source_name))
+        out.put("expires_at", string(dv.service_core.zuluformat(link.expires_at.at)))
+        out.put("max_bytes", std.json.Value.from_u64(MAX_UPLOAD_BYTES))
+        return ok(out.finish())?
+    }
+    if !Slots.try_upload(context.p.tenant_id) { fail error(429, "UPLOADS_BUSY") }
+    defer Slots.end_upload(context.p.tenant_id)
+    let id = std.Uuid.v4() catch { _ => fail internal("random upload claim") }
+    let claim = LinkClaim { tenant_id: link.tenant_id.clone(), link_id: link.id.clone(), claim_id: id.text() }
+    if !RuntimeStore.claim_upload_link(claim, CLAIM_SECONDS)? { fail link_busy() }
+    let outcome = try receive_link(context, link, format, claim)
+    if outcome.is_err() { let _ = try RuntimeStore.release_upload_link(claim) }
+    outcome?
+}

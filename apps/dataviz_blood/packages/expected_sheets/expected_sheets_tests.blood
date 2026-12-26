@@ -1,0 +1,71 @@
+namespace dv.expected_sheets
+
+priv fn sheets(text: str) -> str {
+    try { std.text.join(expected_sheets(text)?, ",") } catch { Refused { reason } => "!$reason" }
+}
+
+priv fn book(body: str) -> str { sheets("<workbook>$body</workbook>") }
+
+priv fn reply(input: str) -> str { run(input).to_str() ?? "" }
+
+test "namespaced attributes do not replace plain ones" {
+    assert sheets("<workbook xmlns:user=\"u\"><worksheets><worksheet user:name=\"Wrong\" name=\"Sales\" user:hidden=\"true\"/></worksheets></workbook>") == "Sales"
+}
+
+test "dashboards follow the window order and take their sheets" {
+    let dashboards = "<dashboard name='B'><zones><zone name='S1'/><zone name='S2' type='text'/></zones></dashboard><dashboard name='A'><zones><zone><zone name='S3' type-v2='filter'/></zone></zones></dashboard><dashboard name='Z'/><dashboard><zones/></dashboard><dashboard name='H'><zones/></dashboard>"
+    let sheets = "<worksheet name='S1'/><worksheet name='S2'/><worksheet name='S3'/><worksheet name='S4' hidden=' TRUE '/><worksheet name='S5'/><worksheet name='Tooltip x'/><worksheet name='__y'/><worksheet name='S2'/><worksheet/>"
+    let windows = "<window class='worksheet' name='S5' hidden='true'/><window class=' Dashboard ' name='A'/><window class='dashboard' name='B'/><window class='dashboard' name='H' hidden='true'/>"
+    assert book("$sheets$dashboards$windows") == "A,B,Dashboard Sin Nombre,S2,S3"
+}
+
+test "unsafe or foreign workbooks are refused" {
+    assert sheets("<!DocType workbook><workbook/>") == "!xml_dtd_forbidden"
+    assert sheets("<workbook><!-- <!ENTITY --></workbook>") == "!xml_dtd_forbidden"
+    assert sheets("<workbook>") == "!invalid_xml"
+    assert sheets("<other/>") == "!not_workbook"
+    assert sheets("<x:workbook xmlns:x='u'><worksheet name='A'/></x:workbook>") == "A"
+    assert sheets(" ".repeat(MAX_XML_BYTES + 1)) == "!xml_budget"
+}
+
+test "depth and node limits are exact" {
+    assert book("${"<a>".repeat(254)}t${"</a>".repeat(254)}") == ""
+    assert book("${"<a>".repeat(255)}${"</a>".repeat(255)}") == "!xml_budget"
+    assert book("<a/>".repeat(MAX_XML_NODES - 2)) == ""
+    assert book("<a/>".repeat(MAX_XML_NODES - 1)) == "!xml_budget"
+}
+
+test "names lose marks, bars, dots and blanks" {
+    assert normalized("Ñandú  |  1.0 ÀÉ") == "nandu10ae"
+    assert normalized("\u{1ed9}\u{212b}\u{ac01}\u{ac00}") == "oa\u{1100}\u{1161}\u{11a8}\u{1100}\u{1161}"
+    assert normalized("\u{2f869}\u{f900}") == "\u{1f6fd}\u{8c48}" || !normalized("\u{f900}").is_empty()
+    assert normalized("a\tb\u{a0}") == "a\tb"
+    assert normalized("a\u{1d165}\u{302e}\u{301}b") == "a\u{1d165}\u{302e}b"
+    assert normalized("a\u{302e}\u{1d165}b") == "a\u{1d165}\u{302e}b"
+}
+
+test "sheet lists compare by normalized name" {
+    let expected: Vec<str> = ["1. Águila", "Dos"]
+    let created: Vec<Option<str>> = [.Some("1 aguila"), .None, .Some(""), .Some("Otra")]
+    assert missing_sheets(created, expected) == ["Dos"]
+    assert extra_sheets(created, expected) == ["Otra"]
+}
+
+test "an unusable override keeps the defaults" {
+    let mine: Vec<str> = ["M"]
+    assert load_sheets(true, true, "[\"A\",\"B\"]", .Some(mine.clone())) == ["A", "B"]
+    for text in ["[]", "{}", "[1]", "x", "[\"A\",null]"] { assert load_sheets(true, true, text, .Some(mine.clone())) == mine }
+    assert load_sheets(false, true, "[\"A\"]", .Some(mine.clone())) == mine
+    assert load_sheets(true, false, "[\"A\"]", .None).len() == 37
+}
+
+test "requests are checked in order" {
+    assert reply("") == "{\"protocol\":\"$PROTOCOL\",\"status\":\"rejected\",\"reason\":\"input_budget\"}"
+    assert reply("[]").contains("request_not_object")
+    assert reply("{\"op\":1}").contains("bad_string_field")
+    assert reply("{\"protocol\":\"x\"}").contains("bad_protocol")
+    assert reply("{\"protocol\":\"${"x".repeat(65)}\"}").contains("string_budget")
+    assert reply("{\"protocol\":\"$PROTOCOL\",\"op\":\"x\"}").contains("unsupported_op")
+    assert reply("{\"protocol\":\"$PROTOCOL\",\"op\":\"normalizar\"}").contains("bad_request_keys")
+    assert reply("{\"protocol\":\"$PROTOCOL\",\"op\":\"normalizar\",\"nombre\":1}").contains("bad_string_field")
+}

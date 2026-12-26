@@ -1,0 +1,261 @@
+namespace dv.service_pbix
+
+priv const BASE_SCHEMA: str = "CREATE TABLE Role (ID INTEGER, Name TEXT, ModelPermission INTEGER); CREATE TABLE RoleMembership (ID INTEGER); CREATE TABLE TablePermission ( ID INTEGER, RoleID INTEGER, TableID INTEGER, FilterExpression TEXT, MetadataPermission INTEGER ); CREATE TABLE ColumnPermission (ID INTEGER, TablePermissionID INTEGER); CREATE TABLE Model (DefaultMode INTEGER); CREATE TABLE CalculationGroup (ID INTEGER, TableID INTEGER); CREATE TABLE [Table] ( ID INTEGER, Name TEXT, IsHidden INTEGER, IsPrivate INTEGER, ShowAsVariationsOnly INTEGER, SystemFlags INTEGER ); CREATE TABLE [Column] ( ID INTEGER, TableID INTEGER, ExplicitName TEXT, InferredName TEXT, Type INTEGER, State INTEGER, ExplicitDataType INTEGER, InferredDataType INTEGER, SourceColumn TEXT, Expression TEXT, IsHidden INTEGER, IsKey INTEGER, FormatString TEXT, SummarizeBy INTEGER, SortByColumnID INTEGER ); CREATE TABLE Partition ( ID INTEGER, TableID INTEGER, Name TEXT, Type INTEGER, Mode INTEGER, State INTEGER, QueryDefinition TEXT, PartitionStorageID INTEGER ); CREATE TABLE PartitionStorage (ID INTEGER, StoragePosition INTEGER, SegmentMapStorageID INTEGER); CREATE TABLE SegmentMapStorage (ID INTEGER, RecordCount INTEGER); CREATE TABLE Measure ( ID INTEGER, TableID INTEGER, Name TEXT, Expression TEXT, FormatString TEXT, IsHidden INTEGER, State INTEGER ); CREATE TABLE Expression (ID INTEGER, Name TEXT, Kind INTEGER, Expression TEXT); CREATE TABLE Relationship ( ID INTEGER, Name TEXT, Type INTEGER, State INTEGER, IsActive INTEGER, CrossFilteringBehavior INTEGER, FromTableID INTEGER, FromColumnID INTEGER, FromCardinality INTEGER, ToTableID INTEGER, ToColumnID INTEGER, ToCardinality INTEGER, JoinOnDateBehavior INTEGER ); INSERT INTO Model VALUES (0); INSERT INTO [Table] VALUES (1, 'Sales', 0, 0, 0, 0); INSERT INTO [Column] VALUES (10, 1, 'Amount', NULL, 1, 1, 6, 19, 'Amount', NULL, 0, 0, '', 3, NULL); INSERT INTO SegmentMapStorage VALUES (100, 5); INSERT INTO PartitionStorage VALUES (10, 0, 100); INSERT INTO Partition VALUES (10, 1, 'Sales', 4, 0, 1, 'let s = 1 in s', 10);"
+
+priv const MEASURE_ROWS: str = "INSERT INTO [Column] VALUES (11, 1, 'CalcLocal', NULL, 2, 1, 6, 19, NULL, '[Amount] * 2', 0, 0, '', 2, NULL);\nINSERT INTO [Table] VALUES (2, '_Measures', 0, 0, 0, 0);\nINSERT INTO Partition VALUES (20, 2, '_Measures', 4, 0, 1, 'let m = 1 in m', NULL);\nINSERT INTO [Table] VALUES (3, 'O''Brien', 0, 0, 0, 0);\nINSERT INTO Partition VALUES (30, 3, 'O''Brien', 4, 0, 1, 'let m = 1 in m', NULL);\nINSERT INTO Measure VALUES (1, 2, 'Amount', 'SUM(Sales[Amount])', '', 0, 5);\nINSERT INTO Measure VALUES (2, 3, 'Bad]Metric', '1 + 1', '', 0, 10);\nINSERT INTO Measure VALUES (3, 1, 'DirectDep', '[Amount]', '', 0, 1);\nINSERT INTO Measure VALUES (4, 1, 'TransitiveDep', 'IFERROR([DirectDep], 0)', '', 0, 1);\nINSERT INTO Measure VALUES (5, 1, 'QualifiedDep', '''O''''Brien''[Bad]]Metric] + 1', '', 0, 1);\nINSERT INTO Measure VALUES (6, 1, 'VarReturnDep', 'VAR x = 1 RETURN [Bad]]Metric]', '', 0, 1);\nINSERT INTO Measure VALUES (7, 1, 'UnclosedDax', '1 + \"unterminated', '', 0, 1);\nINSERT INTO Measure VALUES (8, 1, 'CycleA', '[CycleB] + [Amount]', '', 0, 1);\nINSERT INTO Measure VALUES (9, 1, 'CycleB', '[CycleA]', '', 0, 1);\nINSERT INTO Measure VALUES (10, 1, 'ValidColumnSum', 'SUM(Sales[Amount])', '', 0, 1);\nINSERT INTO Measure VALUES (11, 1, 'ValidStringAndComment', '-- [Amount]\n/* [Bad]]Metric] */ \"[Amount]\"', '', 0, 1);"
+
+priv const ROLE_ROWS: str = "INSERT INTO Role VALUES (1, 'West', 2); INSERT INTO Role VALUES (2, 'Everyone', 2); INSERT INTO Role VALUES (3, 'NoColumns', 2); INSERT INTO RoleMembership VALUES (1); INSERT INTO TablePermission VALUES (1, 1, 1, '[Amount] > 5', 0); INSERT INTO TablePermission VALUES (2, 3, 1, NULL, 0); INSERT INTO ColumnPermission VALUES (1, 2);"
+
+priv const CASE_LIMITS: MetadataLimits = MetadataLimits { max_tables: 10, max_rows: 1000, max_cells: 5000 }
+
+priv fn seeded(more: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw_with_key(std.crypto.SipKey.random() catch { _ => fail bsqlite.Error.Corrupt })?
+    let first = try db.exec(BASE_SCHEMA)
+    let second = try db.exec(more)
+    if first.is_ok() && second.is_ok() { return db }
+    db.close()
+    let _ = first?
+    let _ = second?
+    fail bsqlite.Error.Corrupt
+}
+
+priv fn extracted_with(more: str, limits: MetadataLimits) -> Result<ExtractedMetadata, PbixModelError> needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = seeded(more)?
+    let out = try extract_metadata(mut db, limits)
+    db.close()
+    out
+}
+
+priv fn assert_rejected(more: str, code: PbixRejectionCode, detail: str) fails { bsqlite.Error, PbixModelError } {
+    let outcome = provide { std.sys.MemFs, std.sys.Random.Fixed } { extracted_with(more, CASE_LIMITS)? }
+    let .Err(problem) = outcome else { fail PbixModelError.failed("accepted: $more") }
+    assert problem == PbixModelError { code, detail: detail.clone() }
+}
+
+test "metadata rejections carry the recorded diagnostics" {
+    assert_rejected("INSERT INTO Role VALUES (1, NULL, 2)", .Security, "security_role")?
+    assert_rejected("INSERT INTO TablePermission VALUES (1, 9, 1, '[Amount] > 5', 0)", .Security, "security_table_permission")?
+    assert_rejected("UPDATE Model SET DefaultMode = 1", .Unsupported, "model_mode_direct_query")?
+    assert_rejected("UPDATE Partition SET Mode = 1", .Unsupported, "partition_mode_direct_query")?
+    assert_rejected("UPDATE Partition SET Mode = 4", .Unsupported, "partition_mode_dual")?
+    assert_rejected("UPDATE Partition SET Type = 1, State = 3", .Unsupported, "partition_state_no_data")?
+    assert_rejected("UPDATE Partition SET Type = 1, PartitionStorageID = NULL", .Invalid, "partition_record_count")?
+    assert_rejected("UPDATE [Column] SET ExplicitDataType = 20", .Unsupported, "column_data_type_variant")?
+    assert_rejected("UPDATE [Column] SET State = 3", .Unsupported, "column_state_no_data")?
+    assert_rejected("INSERT INTO Measure VALUES (1, 999, 'Orphan', 'SUM(Sales[Amount])', '', 0, 1)", .Invalid, "measure_unknown_table")?
+    assert_rejected("INSERT INTO Measure VALUES (1, 1, '   ', 'SUM(Sales[Amount])', '', 0, 1)", .Invalid, "empty_text")?
+    assert_rejected("INSERT INTO Measure VALUES (1, 1, 'Amount', 'SUM(Sales[Amount])', '', 0, 1)", .Invalid, "duplicate_name")?
+    assert_rejected("INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 1, 6, 19, NULL, '[Broken] + 1', 0, 0, '', 2, NULL); INSERT INTO Measure VALUES (1, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5);", .Unsupported, "column_state_error")?
+    assert_rejected("INSERT INTO [Table] VALUES (2, 'Empty', 0, 0, 0, 0); INSERT INTO Partition VALUES (20, 2, 'Empty', 4, 0, 1, 'let x = 1 in x', NULL);", .Unsupported, "table_no_columns")?
+}
+
+test "table and row limits are enforced while reading" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let limits = CASE_LIMITS
+        limits.max_rows = 5
+        limits.max_cells = 5
+        limits.max_tables = 1
+        assert extracted_with("SELECT 1", limits)?.is_ok()
+        limits.max_rows = 4
+        let .Err(rows) = extracted_with("SELECT 1", limits)? else { fail PbixModelError.failed("rows") }
+        assert rows == PbixModelError.budget("max_rows")
+        limits.max_rows = 5
+        limits.max_cells = 4
+        let .Err(cells) = extracted_with("SELECT 1", limits)? else { fail PbixModelError.failed("cells") }
+        assert cells == PbixModelError.budget("max_cells")
+        limits.max_cells = 5
+        let .Err(tables) = extracted_with("INSERT INTO [Table] VALUES (2, 'More', 0, 0, 0, 0)", limits)? else { fail PbixModelError.failed("tables") }
+        assert tables == PbixModelError.budget("max_tables")
+    }
+}
+
+test "model roles are extracted with their filters" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let .Ok(found) = extracted_with(ROLE_ROWS, CASE_LIMITS)? else { fail PbixModelError.failed("roles rejected") }
+        let .Some(roles) = found.model.get_view("roles") else { fail PbixModelError.failed("no roles") }
+        let expected = r#"[{"name":"West","modelPermission":"read","tablePermissions":[{"name":"Sales","filterExpression":"[Amount] > 5"}]},{"name":"Everyone","modelPermission":"read","tablePermissions":[]},{"name":"NoColumns","modelPermission":"read","objectPermissions":true,"tablePermissions":[{"name":"Sales","filterExpression":""}]}]"#
+        assert dv.json.same(roles, parse_document(expected)?)
+        let .Ok(open) = extracted_with("SELECT 1", CASE_LIMITS)? else { fail PbixModelError.failed("base rejected") }
+        assert open.model.get_view("roles").is_none()
+    }
+}
+
+priv fn measure_named(model: std.json.Value, name: str) -> std.json.Value {
+    for table in list_field(model, "tables") ?? [] {
+        for measure in list_field(table, "measures") ?? [] {
+            if text_field(measure, "name") == .Some(name.clone()) { return measure.clone() }
+        }
+    }
+    .Null
+}
+
+test "invalid measures are neutralized transitively" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let .Ok(found) = extracted_with(MEASURE_ROWS, CASE_LIMITS)? else { fail PbixModelError.failed("measures rejected") }
+        assert found.counts == [5, 0, 0]
+        assert verify_measures(found.model)?.len() == 9
+        assert text_field(measure_named(found.model, "Amount"), "invalidReason") == .Some("measure_state_semantic_error")
+        assert text_field(measure_named(found.model, "Bad]Metric"), "invalidReason") == .Some("measure_state_syntax_error")
+        let neutral = invalid_measure_expression("measure_state_dependency_error")?
+        for name in ["DirectDep", "TransitiveDep", "QualifiedDep", "VarReturnDep", "UnclosedDax", "CycleA", "CycleB"] {
+            let measure = measure_named(found.model, name)
+            assert text_field(measure, "invalidReason") == .Some("measure_state_dependency_error")
+            assert text_field(measure, "expression") == .Some(neutral.clone())
+        }
+        for name in ["ValidColumnSum", "ValidStringAndComment"] {
+            let measure = measure_named(found.model, name)
+            assert !measure.is_null() && measure.get_view("invalidReason").is_none()
+        }
+    }
+}
+
+priv const GROUP_ROWS: str = "INSERT INTO [Table] VALUES (2, 'Time Intelligence', 0, 0, 0, 0); INSERT INTO [Column] VALUES (20, 2, 'Calculation', NULL, 1, 1, 2, 19, 'Name', NULL, 0, 0, '', 2, NULL); INSERT INTO Partition VALUES (20, 2, 'Items', 6, 0, 1, NULL, NULL); INSERT INTO CalculationGroup VALUES (1, 2); INSERT INTO [Table] VALUES (3, 'Now', 0, 0, 0, 0); INSERT INTO [Column] VALUES (30, 3, 'Item', NULL, 1, 1, 2, 19, 'Name', NULL, 0, 0, '', 2, NULL); INSERT INTO Partition VALUES (30, 3, 'Items', 6, 0, 1, NULL, NULL); INSERT INTO CalculationGroup VALUES (2, 3); INSERT INTO Measure VALUES (1, 1, 'Total', 'SUM(Sales[Amount])', '', 0, 1); INSERT INTO Measure VALUES (2, 1, 'Last Year', 'CALCULATE([Total], ''time intelligence''[Calculation] = \"LY\")', '', 0, 1); INSERT INTO Measure VALUES (3, 1, 'Growth', '[Total] - [Last Year]', '', 0, 1); INSERT INTO Measure VALUES (4, 1, 'Clock', 'IF(NOW () > 0, [Total], 0) /* Now[Item] */', '', 0, 1); INSERT INTO Measure VALUES (5, 3, 'Picked', 'SELECTEDVALUE(Now[Item])', '', 0, 1);"
+
+test "the model culture is kept when the file declares one" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let cases: Vec<(str, Option<str>)> = [
+            ("SELECT 1", .None),
+            ("ALTER TABLE Model ADD COLUMN Culture TEXT", .None),
+            ("ALTER TABLE Model ADD COLUMN Culture TEXT; UPDATE Model SET Culture = 'en-US'", .Some("en-US")),
+        ]
+        for (more, expected) in cases {
+            let .Ok(found) = extracted_with(more, CASE_LIMITS)? else { fail PbixModelError.failed("culture rejected") }
+            assert text_field(found.model, "culture") == expected
+        }
+    }
+}
+
+test "calculation groups are left out with the measures that use them" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let .Ok(found) = extracted_with(GROUP_ROWS, CASE_LIMITS)? else { fail PbixModelError.failed("groups rejected") }
+        let tables = list_field(found.model, "tables") ?? []
+        assert [text_field(table, "name") ?? "" for table in tables] == ["Sales", "Now"]
+        assert (list_field(tables[1], "columns") ?? []).is_empty()
+        assert found.counts == [5, 0]
+        let .Some(groups) = found.model.get_view("calculationGroups") else { fail PbixModelError.failed("not reported") }
+        assert groups.encode() == r#"["Time Intelligence","Now"]"#
+        for name in ["Last Year", "Picked"] { assert text_field(measure_named(found.model, name), "invalidReason") == .Some("measure_calculation_group") }
+        assert text_field(measure_named(found.model, "Growth"), "invalidReason") == .Some("measure_state_dependency_error")
+        for name in ["Total", "Clock"] { assert measure_named(found.model, name).get_view("invalidReason").is_none() }
+        assert verify_measures(found.model)?.len() == 3
+    }
+}
+
+priv const SHIFT_ROWS: str = "INSERT INTO [Table] VALUES (2, 'Shift', 0, 0, 0, 0); INSERT INTO [Column] VALUES (20, 2, 'Item', NULL, 1, 1, 2, 19, 'Name', NULL, 0, 0, '', 2, NULL); INSERT INTO Partition VALUES (20, 2, 'Items', 6, 0, 1, NULL, NULL); INSERT INTO CalculationGroup VALUES (1, 2); INSERT INTO Measure VALUES (1, 1, 'Shifted', 'CALCULATE(1, Shift[Item] = 1)', '', 0, 1); INSERT INTO Measure VALUES (2, 1, 'Nested', '[Shifted] + 1', '', 0, 1); INSERT INTO Measure VALUES (3, 1, 'Broken', 'SUM(Sales[Amount])', '', 0, 5);"
+
+priv fn column_using(expression: str) -> str {
+    "INSERT INTO [Column] VALUES (11, 1, 'Calc', NULL, 2, 1, 6, 19, NULL, '$expression', 0, 0, '', 2, NULL);"
+}
+
+test "a stored column may use a measure left out with its calculation group" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let accepted = column_using("[Shifted] * 2")
+        let .Ok(found) = extracted_with("$SHIFT_ROWS $accepted", CASE_LIMITS)? else { fail PbixModelError.failed("column rejected") }
+        assert verify_measures(found.model)?.len() == 3
+    }
+    for expression in ["[Broken]", "[Nested]", "[Shifted] + [Broken]", "[Shifted] + \"open"] {
+        let refused = column_using(expression)
+        assert_rejected("$SHIFT_ROWS $refused", .Unsupported, "column_state_error")?
+    }
+}
+
+test "a qualified column is not a measure reference" {
+    let measures = std.BTreeSet.new<str>()
+    measures.insert("amount")
+    let columns = std.BTreeSet.new<(str, str)>()
+    columns.insert(("sales", "amount"))
+    let .Some(none) = scan_dax_measure_references("SUM(Sales[Amount])", measures, columns, .None) else { fail PbixModelError.failed("unclosed") }
+    assert none.is_empty()
+    let .Some(one) = scan_dax_measure_references("Other[Amount]", measures, columns, .None) else { fail PbixModelError.failed("unclosed") }
+    assert one.contains("amount")
+    assert scan_dax_measure_references("[Amount", measures, columns, .None).is_none()
+}
+
+test "tenths magnitude decodes at its limits" {
+    let entry = ColumnSchemaEntry {
+        table_name: "T", column_name: "A", dictionary: .None, dictionary_type: .None, hidx: .Some("x"), idfs: [], data_type: 6, base_id: .Some(9007194959773695.0), magnitude: .Some(0.1),
+    }
+    let offset = scaled_offset(entry)?
+    assert decode_scaled_value(2, offset)? == 90071949597736970
+    assert decode_scaled_value(0xffffffff, offset)? == 90071992547409900
+    assert (try decode_scaled_value(0x100000000, offset)).is_err()
+    assert (try decode_scaled_value(1, ScaledOffset { base_id: std.i64.MAX, scale: 10 })).is_err()
+}
+
+priv fn scaled_offset(entry: ColumnSchemaEntry) -> ScaledOffset fails { PbixModelError } {
+    prepare_scaled_offsets([entry.clone()])?.get_cloned(("T", "A")) ?? fail PbixModelError.failed("no offset")
+}
+
+priv fn encoded_entry(data_type: i64, base_id: f64, magnitude: f64) -> ColumnSchemaEntry {
+    ColumnSchemaEntry {
+        table_name: "T", column_name: "A", dictionary: .None, dictionary_type: .None, hidx: .Some("x"), idfs: [], data_type, base_id: .Some(base_id), magnitude: .Some(magnitude),
+    }
+}
+
+test "power of ten magnitudes decode exactly" {
+    let cases: Vec<(i64, i64, f64, i64)> = [
+        (6, 12, 0.01, 100), (6, 7, 0.001, 1000), (6, 3, 0.000001, 1000000), (10, -2, 0.000001, 1000000), (6, 0, 0.000000000000001, 1000000000000000),
+    ]
+    for (data_type, base, magnitude, scale) in cases {
+        let offset = scaled_offset(encoded_entry(data_type, base.to_f64(), magnitude))?
+        assert offset.scale == scale
+        assert decode_scaled_value(5, offset)? == (5 + base) * scale
+    }
+    assert (try decode_scaled_value(10000, scaled_offset(encoded_entry(6, 0.0, 0.000000000000001))?)).is_err()
+    let refused: Vec<(i64, f64)> = [(6, 0.02), (6, 10.0), (10, 100.0), (6, 0.0000000000000001), (6, -0.1)]
+    for (data_type, magnitude) in refused {
+        let .Err(problem) = try prepare_scaled_offsets([encoded_entry(data_type, 0.0, magnitude)]) else { fail PbixModelError.failed("accepted") }
+        assert problem == PbixModelError.unsupported("value_encoded_magnitude")
+    }
+}
+
+test "value encoded columns need no hierarchy file" {
+    let entry = encoded_entry(6, -5.0, 0.01)
+    entry.hidx = .None
+    let kinds: Vec<Option<i64>> = [.None, .Some(1)]
+    for kind in kinds {
+        entry.dictionary_type = kind.clone()
+        assert !entry.is_value_encoded()
+        assert prepare_scaled_offsets([entry.clone()])?.is_empty()
+    }
+    entry.dictionary_type = .Some(2)
+    assert scaled_offset(entry)? == ScaledOffset { base_id: -5, scale: 100 }
+    entry.dictionary = .Some("x")
+    assert !entry.is_value_encoded()
+}
+
+priv const BINARY_ROWS: str = "INSERT INTO [Column] VALUES (11, 1, 'Photo', NULL, 1, 3, 17, 19, 'Photo', NULL, 0, 0, '', 2, NULL); INSERT INTO [Column] VALUES (12, 1, 'Label', NULL, 1, 1, 2, 19, 'Label', NULL, 0, 0, '', 2, 11); INSERT INTO [Column] VALUES (13, 1, 'Thumb', NULL, 1, 1, 1, 17, 'Thumb', NULL, 1, 0, '', 2, NULL); INSERT INTO Relationship VALUES (1, 'photos', 1, 1, 1, 1, 1, 11, 2, 1, 10, 1, 1); INSERT INTO Measure VALUES (1, 1, 'Photos', 'COUNTA(Sales[Photo])', '', 0, 1);"
+
+test "binary columns are omitted with their references" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let .Ok(found) = extracted_with(BINARY_ROWS, CASE_LIMITS)? else { fail PbixModelError.failed("binary rejected") }
+        let table = (list_field(found.model, "tables") ?? [])[0].clone()
+        let columns = list_field(table, "columns") ?? []
+        let names: Vec<str> = []
+        for column in columns { names.push(text_field(column, "name") ?? "") }
+        assert names == ["Amount", "Label"]
+        assert columns[1].get_view("sortByColumn").is_none()
+        let .Some(omitted) = table.get_view("omittedColumns") else { fail PbixModelError.failed("not reported") }
+        assert dv.json.same(omitted, parse_document(r#"[{"name":"Photo","dataType":"binary"},{"name":"Thumb","dataType":"binary"}]"#)?)
+        assert (list_field(table, "measures") ?? []).len() == 1
+        assert (list_field(found.model, "relationships") ?? []).is_empty()
+        assert without_member(table, "omittedColumns").get_view("omittedColumns").is_none()
+        assert verify_measures(found.model)?.is_empty()
+    }
+}
+
+test "naive temporal text is strict" {
+    for good in ["2024-03-15T00:00:00", "2024-02-29T23:59:59.999999"] { assert is_valid_naive_temporal(good) }
+    for bad in ["2024-03-15T00:00:00+00:00", "2024-03-15T00:00:00Z", "2023-02-29T00:00:00", "2024-03-15 00:00:00", "2024-03-15", "", "é"] {
+        assert !is_valid_naive_temporal(bad)
+    }
+}
+
+test "sanitizing a model redacts secrets and parameters" {
+    let model = parse_document(r#"{"expressions":[{"name":"API Key","expression":"\"synthetic_marker\""}],"tables":[{"partitions":[{"source":{"expression":"let Password=\"synthetic_marker\" in 0"}}]}]}"#)?
+    let clean = sanitize_model(model)?
+    assert !clean.value.encode().contains("synthetic_marker")
+    assert clean.report.status() == "warning" && clean.report.redactions == 2
+    let again = verify_model_scan(clean.value, clean.report)?
+    assert dv.json.same(again.value, clean.value) && again.report.redactions == 2
+}

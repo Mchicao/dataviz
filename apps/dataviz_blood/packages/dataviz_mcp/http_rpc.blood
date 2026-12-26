@@ -1,0 +1,252 @@
+namespace dv.dataviz_mcp
+
+priv const VERSION_HEADER: str = "mcp-protocol-version"
+priv const SHOWN_METHOD_HEADER: str = "Mcp-Method"
+priv const SHOWN_NAME_HEADER: str = "Mcp-Name"
+priv const BASE64_PREFIX: str = "=?base64?"
+priv const BASE64_SUFFIX: str = "?="
+priv const INVALID_REQUEST_CODE: i64 = -32600
+priv const METHOD_NOT_FOUND_CODE: i64 = -32601
+priv const INVALID_PARAMS_CODE: i64 = -32602
+priv const HEADER_MISMATCH_CODE: i64 = -32020
+
+priv struct WebOrigin {
+    scheme: str
+    host: str
+    port: Option<u16>
+}
+
+priv fn web_origin(raw: str) -> Option<WebOrigin> {
+    let (scheme, rest) = cut_first(trimmed(raw), "://")?
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end].clone()
+    if !is_authority(authority) { return .None }
+    .Some(WebOrigin {
+        scheme: std.text.ascii_lower_str(scheme),
+        host: normalized_host(authority_host(authority)),
+        port: authority_port(authority),
+    })
+}
+
+priv fn default_web_port(scheme: str) -> Option<u16> {
+    match scheme {
+        "http" => .Some(80),
+        "https" => .Some(443),
+        _ => .None,
+    }
+}
+
+priv fn accepts_origin(allowed: str, origin: WebOrigin) -> bool {
+    let .Some(entry) = web_origin(allowed) else { return false }
+    let given = if origin.port.is_some() { origin.port } else { default_web_port(origin.scheme) }
+    entry.scheme == origin.scheme && entry.host == origin.host && port_matches(entry.port, given)
+}
+
+priv fn check_web_origin(config: HttpServerConfig, request: HttpRequest) fails { HttpReply } {
+    let .Some(raw) = request.first_text("origin") else { return () }
+    if is_null_origin(trimmed(raw)) { return () }
+    let .Some(origin) = web_origin(raw) else { fail plain_reply(403, "Forbidden: Invalid Origin header") }
+    for allowed in config.allowed_origins {
+        if accepts_origin(allowed, origin) { return () }
+    }
+    fail plain_reply(403, "Forbidden: Origin header is not allowed")
+}
+
+priv fn check_media(request: HttpRequest) fails { HttpReply } {
+    let accepted = request.first_text("accept") ?? ""
+    if !accepted.contains("application/json") || !accepted.contains("text/event-stream") {
+        fail plain_reply(406, "Not Acceptable: Client must accept both application/json and text/event-stream")
+    }
+    if !(request.first_text("content-type") ?? "").starts_with("application/json") {
+        fail plain_reply(415, "Unsupported Media Type: Content-Type must be application/json")
+    }
+}
+
+priv fn fault_reply(id: Option<std.json.Value>, code: i64, message: str) -> HttpReply {
+    json_reply(400, fault_frame(id, rpc_fault(code, message)))
+}
+
+priv fn mismatch(id: Option<std.json.Value>, message: str) -> HttpReply { fault_reply(id, HEADER_MISMATCH_CODE, message) }
+
+priv fn opens_session(message: Incoming) -> bool {
+    if message is .Request { request } { request.method == "initialize" && is_typed_request(request) } else { false }
+}
+
+priv fn is_discover(request: RpcRequest) -> bool { request.method == "server/discover" && is_typed_request(request) }
+
+priv fn check_initialize_version(request: HttpRequest, message: RpcRequest) fails { HttpReply } {
+    if request.values(VERSION_HEADER).is_empty() { return () }
+    let id: Option<std.json.Value> = .Some(message.id.clone())
+    let .Some(shown) = request.first_text(VERSION_HEADER) else {
+        fail fault_reply(id, INVALID_REQUEST_CODE, "Invalid Request: MCP-Protocol-Version header is not valid UTF-8")
+    }
+    let asked = text_member(message.params, "protocolVersion") ?? ""
+    if shown != asked {
+        fail fault_reply(
+            id,
+            INVALID_REQUEST_CODE,
+            "Invalid Request: MCP-Protocol-Version header ($shown) does not match initialize params.protocolVersion ($asked)",
+        )
+    }
+}
+
+priv fn check_version_header(request: HttpRequest, allow_unknown: bool) fails { HttpReply } {
+    if request.values(VERSION_HEADER).is_empty() { return () }
+    let .Some(shown) = request.first_text(VERSION_HEADER) else {
+        fail plain_reply(400, "Bad Request: Invalid MCP-Protocol-Version header encoding")
+    }
+    if !allow_unknown && !is_known_version(shown) {
+        fail plain_reply(400, "Bad Request: Unsupported MCP-Protocol-Version: $shown")
+    }
+}
+
+priv fn sole_header(request: HttpRequest, shown_name: str) -> Option<str> fails { Rejected } {
+    let values = request.values(std.text.ascii_lower_str(shown_name))
+    if values.is_empty() { return .None }
+    if values.len() > 1 { fail reject("duplicate $shown_name header") }
+    visible_text(values[0])
+}
+
+priv fn decoded_header(raw: str) -> Option<str> {
+    if !raw.starts_with(BASE64_PREFIX) { return .Some(raw.clone()) }
+    let inner = raw[BASE64_PREFIX.len()..].clone()
+    if !inner.ends_with(BASE64_SUFFIX) { return .Some(raw.clone()) }
+    let bytes = decode_base64(inner[0..inner.len() - BASE64_SUFFIX.len()].clone())?
+    (try std.text.from_utf8_slice(bytes.view_of())).ok()
+}
+
+priv fn named_target(method: str, params: std.json.Value) -> Option<str> {
+    let key = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return .None,
+    }
+    text_member(params, key)
+}
+
+priv fn match_headers(request: HttpRequest, method: str, params: std.json.Value) fails { Rejected } {
+    let .Some(shown) = sole_header(request, SHOWN_METHOD_HEADER)? else { fail reject("missing required Mcp-Method header") }
+    if shown != method { fail reject("Mcp-Method header `$shown` does not match body method `$method`") }
+    let .Some(expected) = named_target(method, params) else { return () }
+    let .Some(raw) = sole_header(request, SHOWN_NAME_HEADER)? else { fail reject("missing required Mcp-Name header for `$method`") }
+    let .Some(decoded) = decoded_header(raw) else { fail reject("Mcp-Name header is not valid Base64") }
+    if decoded != expected { fail reject("Mcp-Name header `$decoded` does not match body value `$expected`") }
+}
+
+priv fn check_initialize_method(request: HttpRequest, id: std.json.Value) fails { HttpReply } {
+    let values = request.values("mcp-method")
+    if values.is_empty() { return () }
+    if values.len() > 1 {
+        fail mismatch(.Some(id.clone()), "multiple Mcp-Method header values supplied; initialize requires exactly one")
+    }
+    let shown = std.text.from_utf8_lossy(values[0].view_of())
+    if shown != "initialize" {
+        fail mismatch(.Some(id.clone()), "Mcp-Method header `$shown` does not match body method `initialize`")
+    }
+}
+
+priv fn check_standard_headers(request: HttpRequest, message: Incoming) fails { HttpReply } {
+    if (request.first_text(VERSION_HEADER) ?? "") < MODERN_VERSION { return () }
+    match message {
+        .Request { request: asked } => {
+            if opens_session(message) {
+                check_initialize_method(request, asked.id)?
+                return ()
+            }
+            match_headers(request, asked.method, asked.params) catch {
+                problem => fail mismatch(.Some(asked.id.clone()), problem.reason)
+            }
+        }
+        .Notification { method, params } => match_headers(request, method, params) catch {
+            problem => fail mismatch(.None, problem.reason)
+        },
+        _ => {}
+    }
+}
+
+priv fn check_request_version(request: HttpRequest, asked: RpcRequest) fails { HttpReply } {
+    let shown = request.first_text(VERSION_HEADER)
+    let .Some(declared) = meta_version(asked) else {
+        if is_discover(asked) || (shown ?? "") >= MODERN_VERSION {
+            let missing = missing_metadata_fault(missing_metadata(asked)).message
+            fail fault_reply(.Some(asked.id.clone()), INVALID_PARAMS_CODE, "Invalid params: $missing")
+        }
+        return ()
+    }
+    let .Some(header) = shown else {
+        fail mismatch(.Some(asked.id.clone()), "request _meta protocolVersion requires MCP-Protocol-Version header")
+    }
+    if header != declared {
+        fail mismatch(
+            .Some(asked.id.clone()),
+            "MCP-Protocol-Version header ($header) does not match request _meta protocolVersion ($declared)",
+        )
+    }
+}
+
+priv fn fault_status(code: i64, meta_malformed: bool) -> u16 {
+    match code {
+        -32022 | -32021 | -32020 => 400,
+        INVALID_PARAMS_CODE => if meta_malformed { 400 } else { 200 },
+        METHOD_NOT_FOUND_CODE => 404,
+        _ => 200,
+    }
+}
+
+priv fn answer_request(host: McpHost, request: HttpRequest, asked: RpcRequest, token: str) -> HttpReply
+    needs { Backend, std.tasks.Tasks } {
+    let initializes = asked.method == "initialize" && is_typed_request(asked)
+    let version = if initializes {
+        text_member(asked.params, "protocolVersion") ?? ""
+    } else {
+        request.first_text(VERSION_HEADER) ?? DEFAULT_HTTP_VERSION
+    }
+    let session = Session { peer_version: .Some(version), metadata_required: false, token: .Some(token.clone()) }
+    let outcome: Result<std.json.Value, RpcFault> = try host.handle(session, asked)
+    match outcome {
+        .Ok(result) => json_reply(200, result_frame(asked.id, result)),
+        .Err(fault) => {
+            let negotiates = meta_version(asked).is_some() || is_discover(asked)
+            let status = if negotiates { fault_status(fault.code, !missing_metadata(asked).is_empty()) } else { 200 }
+            json_reply(status, fault_frame(.Some(asked.id.clone()), fault))
+        }
+    }
+}
+
+priv fn checked_message(config: HttpServerConfig, request: HttpRequest, body: [u8]) -> Incoming fails { HttpReply } {
+    check_web_origin(config, request)?
+    if request.method != "POST" { fail plain_reply(405, "Method Not Allowed").with_header("allow", "POST") }
+    check_media(request)?
+    let message = decode_body(body) catch { problem => fail plain_reply(415, "fail to deserialize request body ${problem.reason}") }
+    match message {
+        .Request { request: asked } => {
+            if opens_session(message) { check_initialize_version(request, asked)? } else {
+                check_version_header(request, meta_version(asked).is_some())?
+            }
+        }
+        _ => check_version_header(request, false)?,
+    }
+    check_standard_headers(request, message)?
+    if message is .Request { request: asked } {
+        if !opens_session(message) { check_request_version(request, asked)? }
+    }
+    message
+}
+
+pub fn answer_http(host: McpHost, config: HttpServerConfig, request: HttpRequest, body: [u8], token: str) -> HttpReply
+    needs { Backend, std.tasks.Tasks } {
+    let message = checked_message(config, request, body) catch { reply => return reply }
+    match message {
+        .Request { request: asked } => answer_request(host, request, asked, token),
+        .Notification { .. } => plain_reply(202, ""),
+        _ => fault_reply(.None, INVALID_REQUEST_CODE, "stateless server does not accept JSON-RPC responses"),
+    }
+}

@@ -1,0 +1,154 @@
+namespace dv.service_domain_core
+
+priv const PROTOCOL: str = "dataviz.service_domain_core.v1"
+priv const MAX_INPUT_BYTES: u64 = 67108864
+priv const MAX_OUTPUT_BYTES: u64 = 4194304
+
+pub struct Rejected {
+    pub reason: str
+}
+
+pub struct DomainError {
+    pub class: str
+    pub message: str
+}
+
+priv fn rejected(reason: str) -> Rejected { Rejected { reason: reason.clone() } }
+
+priv fn domain(class: str, message: str) -> DomainError { DomainError { class: class.clone(), message: message.clone() } }
+
+priv fn value_error(message: str) -> DomainError { domain("ValueError", message) }
+
+priv fn text(value: str) -> std.json.Value { .Str { value: value.clone() } }
+
+priv fn text_or_null(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(found) => text(found),
+        .None => .Null,
+    }
+}
+
+priv fn envelope(status: str) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    out.push("status", text(status))
+    out
+}
+
+priv fn require_keys(request: std.json.Value, allowed: Vec<str>) fails { Rejected } {
+    if request.len() != allowed.len() { fail rejected("bad_request_keys") }
+    for key in allowed {
+        if request.get_view(key).is_none() { fail rejected("bad_request_keys") }
+    }
+}
+
+priv fn field(request: std.json.Value, key: str) -> view std.json.Value from request fails { Rejected } {
+    let .Some(value) = request.get_view(key) else { fail rejected("missing_field") }
+    value
+}
+
+priv fn string(request: std.json.Value, key: str) -> str fails { Rejected } {
+    let .Some(found) = field(request, key)?.as_str() else { fail rejected("bad_string_field") }
+    found
+}
+
+priv fn boolean(request: std.json.Value, key: str) -> bool fails { Rejected } {
+    let .Some(flag) = field(request, key)?.as_bool() else { fail rejected("bad_bool_field") }
+    flag
+}
+
+priv fn bounded(value: std.json.Value, max: i64, message: str) -> i64 fails { DomainError } {
+    let .Some(number) = value.as_i64() else { fail value_error(message) }
+    if number < 1 || number > max { fail value_error(message) }
+    number
+}
+
+priv fn limits() -> dv.json.Limits {
+    dv.json.Limits { max_depth: 1024, max_nodes: 8000000, max_string: MAX_INPUT_BYTES, max_number_len: MAX_NUMBER_LEN }
+}
+
+priv fn python_quoted(value: str) -> str {
+    let quote = if value.contains("'") && !value.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    for c in value.chars() {
+        let code: u32 = c
+        let special = code < 0x20 || (code >= 0x7f && code <= 0xa0) || code == 0xad || (code > 0xff && dv.pycompat.is_space(code))
+        if code == '\\' {
+            out.push("\\\\")
+        } else if code == quote.byte(0).to_u32() {
+            out.push("\\")
+            out.push(quote)
+        } else if code == 9 {
+            out.push("\\t")
+        } else if code == 10 {
+            out.push("\\n")
+        } else if code == 13 {
+            out.push("\\r")
+        } else if special {
+            if code <= 0xff {
+                out.push("\\x${std.text.fmt_hex_u64(code.to_u64(), 2)}")
+            } else {
+                out.push("\\u${std.text.fmt_hex_u64(code.to_u64(), 4)}")
+            }
+        } else {
+            out.push_char(c)
+        }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn route(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    if !request.is_object() { fail rejected("bad_request_type") }
+    if string(request, "protocol")? != PROTOCOL { fail rejected("bad_protocol") }
+    match string(request, "op")? {
+        "workspace_check_owner_transition" => check_owner_transition(request)?,
+        "workspace_identifier" => workspace_identifier(request)?,
+        "workspace_encode_cursor" => encode_page_cursor(request)?,
+        "workspace_decode_cursor" => decode_page_cursor(request)?,
+        "workspace_page_size" => page_size(request)?,
+        "workspace_validate_membership_change" => validate_membership_change(request)?,
+        "workspace_validate_invitation_create" => validate_invitation_create(request)?,
+        "workspace_validate_invitation_id" => validate_invitation_id(request)?,
+        "workspace_validate_invitation_token" => validate_invitation_token(request)?,
+        "workspace_validate_project_create" => validate_project_create(request)?,
+        "authoring_identifier" => authoring_identifier(request)?,
+        "authoring_validate_history_limit" => validate_history_limit(request)?,
+        "authoring_encode_cursor" => encode_history_cursor(request)?,
+        "authoring_decode_cursor" => decode_history_cursor(request)?,
+        "proposal_identity_payload" => proposal_identity_payload(request)?,
+        "proposal_canonical_sha256" => proposal_canonical_sha256(request)?,
+        "agent_validate_approval" => validate_approval(request)?,
+        "dashboard_query_fingerprint" => query_fingerprint(request)?,
+        "toolkit_validate_element_name" => validate_element_name(request)?,
+        "toolkit_validate_target" => validate_target(request)?,
+        _ => fail rejected("unsupported_op"),
+    }
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Rejected, DomainError } {
+    if input.len() > MAX_INPUT_BYTES { fail rejected("input_budget") }
+    let request = parse_exact(input, limits()) catch { dv.json.ParseError { reason } => fail rejected(reason) }
+    route(request)?
+}
+
+priv fn answer(input: [u8]) -> std.json.Value {
+    let result = try { dispatch(input)? } catch {
+        Rejected { reason } => {
+            let out = envelope("rejected")
+            out.push("reason", text(reason))
+            return out.finish()
+        }
+        DomainError { class, message } => {
+            let out = envelope("error")
+            out.push("class", text(class))
+            out.push("message", text(message))
+            return out.finish()
+        }
+    }
+    let out = envelope("ok")
+    out.push("result", result)
+    out.finish()
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes { dv.json.finish_response(PROTOCOL, answer(input), MAX_OUTPUT_BYTES) }

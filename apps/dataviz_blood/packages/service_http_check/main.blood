@@ -1,0 +1,121 @@
+namespace dv.service_http_check
+
+pub bundle Calls = { World, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+
+priv fn json_text(content: std.json.Value) -> str {
+    if (try dv.service_http.render_json(content, .None)) is .Ok(found) { std.text.from_utf8_lossy(found.view_of()) } else { "" }
+}
+
+priv fn settings() -> dv.service_http.Settings fails { Failed } {
+    dv.service_http.Settings.new([ORIGIN], ["testserver"]) catch { problem => fail Failed { what: problem.message } }
+}
+
+pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks, Stopper, dv.service_http.Shutdown }
+
+priv fn with_server(scenario: (Client) -> Result<(), Failed>) needs { Host, World } fails { Failed } {
+    let rules = settings()?
+    let listener = dv.service_http.listen(0) catch { problem => fail Failed { what: "listen: $problem" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { problem => fail Failed { what: "port: $problem" } }
+    provide {
+        dv.service_core.Callers.Seated, dv.service_http.Journal.Silent, dv.service_http.Metrics.Memory, dv.service_http.Slots.Fixed, dv.service_http.MotionJobs.Queue,
+        dv.service_http.ReadinessChecks.Passing, McpStore.Fake, ProposalRepository.Fake,
+        EnterpriseKnowledgeService.Fake, dv.service_http.NativeAnalysisAgent.Unwired,
+        AdvancedAnalytics.Fake, PostgresSourceDirectory.Fake,
+        TokenVerifier.Fake, AuthorizationRepository.Fake, RuntimeStore.Fake, QueryPlanner.Fake, AuthoringReadStore.Fake,
+        PublicationService.Fake, KnowledgeReadService.Fake, RefreshScheduleDirectory.Fake, UploadStore.Fake, AnalysisService.Fake,
+        MotionWorker.Fake, ConnectorCredentialService.Fake, ExternalSourceService.Fake, TabularStore.Fake, TabularRefreshService.Fake,
+        BookmarkService.Fake, WorkspaceService.Fake
+    } {
+        Stopper.reset()
+        scope {
+            let server = fork { dv.service_http.serve(rules, listener) }
+            let outcome = scenario(Client { port })
+            Stopper.stop()
+            server.join_ok()
+            outcome?
+        }
+    }
+    let violations = World.seen().violations
+    if !violations.is_empty() { fail Failed { what: std.text.join(violations, "; ") } }
+}
+
+priv fn run(name: str, wiring: Wiring, scenario: (Client) -> Result<(), Failed>) -> bool needs { Host, World, std.sys.Stdio } {
+    World.begin(wiring)
+    match (try with_server(scenario)) {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("ok $name")
+            true
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("FAILED $name: ${problem.what}")
+            false
+        }
+    }
+}
+
+priv fn passed_count() -> u64 needs { Host, World, std.sys.Stdio } {
+    let results: Vec<bool> = [
+        run("health and readiness are public and do not charge", Wiring {}, { c => try health_is_public(c) }),
+        run("uploads can be absent", Wiring {}, { c => try uploads_can_be_absent(c) }),
+        run("uploads need write access and belong to the uploader", Wiring { uploads: true }, { c => try uploads_belong_to_the_uploader(c) }),
+        run("a link uploads one file without a session", Wiring { uploads: true }, { c => try a_link_uploads_one_file(c) }),
+        run("links need the same access as an upload", Wiring { uploads: true }, { c => try links_need_the_same_access(c) }),
+        run("unusable tokens all get the same answer", Wiring { uploads: true }, { c => try unusable_tokens_get_the_same_answer(c) }),
+        run("a refused file can be sent again", Wiring { uploads: true }, { c => try a_refused_file_can_be_sent_again(c) }),
+        run("one of two simultaneous uploads wins", Wiring { uploads: true }, { c => try one_of_two_simultaneous_uploads_wins(c) }),
+        run("an abandoned upload frees its link", Wiring { uploads: true }, { c => try an_abandoned_upload_frees_its_link(c) }),
+        run("links recheck permission, quota and slots", Wiring { uploads: true }, { c => try links_recheck_permission_quota_and_slots(c) }),
+        run("trusted host and CORS precede authentication", Wiring {}, { c => try host_and_cors_precede_authentication(c) }),
+        run("metrics use route templates", Wiring {}, { c => try metrics_use_templates(c) }),
+        run("a single query checks access before body and delivery", Wiring {}, { c => try single_query_checks_access_twice(c) }),
+        run("malformed or oversize batches never reach quota or store", Wiring {}, { c => try malformed_batches_never_reach_the_store(c) }),
+        run("batch deduplication keeps positions and charges the full count", Wiring {}, { c => try batches_run_equal_queries_once(c) }),
+        run("a batch isolates visual errors but not version failures", Wiring {}, { c => try batches_isolate_visual_errors(c) }),
+        run("repeated results are bounded", Wiring {}, { c => try repeated_results_are_bounded(c) }),
+        run("images need version access", Wiring {}, { c => try images_need_version_access(c) }),
+        run("a missing runtime page is not reported as denied", Wiring {}, { c => try a_missing_page_is_not_denied(c) }),
+        run("a conditional runtime rechecks access", Wiring {}, { c => try conditional_runtime_rechecks_access(c) }),
+        run("history cursors are scoped", Wiring {}, { c => try history_cursors_are_scoped(c) }),
+        run("authoring needs scope and permission", Wiring {}, { c => try authoring_needs_scope_and_permission(c) }),
+        run("jobs stay in their project", Wiring {}, { c => try jobs_stay_in_their_project(c) }),
+        run("planner rejections are isolated", Wiring { planner: true }, { c => try planner_rejections_are_isolated(c) }),
+        run("publication needs an approval", Wiring {}, { c => try publication_needs_an_approval(c) }),
+        run("knowledge and refresh inputs are checked", Wiring { knowledge: true, refresh: true }, { c => try knowledge_and_refresh_inputs_are_checked(c) }),
+        run("one connection carries many requests", Wiring {}, { c => try one_connection_carries_many_requests(c) }),
+        run("ambiguous requests are refused", Wiring {}, { c => try ambiguous_requests_are_refused(c) }),
+        run("methods and paths are exact", Wiring {}, { c => try methods_and_paths_are_exact(c) }),
+        run("a cut body is never used", Wiring {}, { c => try a_cut_body_is_never_used(c) }),
+        run("idle connections do not block others", Wiring {}, { c => try idle_connections_do_not_block_others(c) }),
+        run("requests share an HTTP/2 connection", Wiring {}, { c => try requests_share_an_http2_connection(c) }),
+        run("heads are as large as in Rust", Wiring {}, { c => try heads_are_as_large_as_in_rust(c) }),
+        run("slow clients do not hold workers", Wiring {}, { c => try slow_clients_do_not_hold_workers(c) }),
+        run("unread answers do not hold workers", Wiring {}, { c => try unread_answers_do_not_hold_workers(c) }),
+        run("clients that leave free their requests", Wiring { patient: true }, { c => try clients_that_leave_free_their_requests(c) }),
+        run("a stop finishes what started", Wiring {}, { c => try a_stop_finishes_what_started(c) }),
+        run("motion renders in the background", Wiring { families: true }, { c => try motion_renders_in_the_background(c) }),
+        run("sources need connection rights", Wiring { families: true }, { c => try sources_need_connection_rights(c) }),
+        run("CSV imports recheck access", Wiring { families: true }, { c => try csv_imports_recheck_access(c) }),
+        run("a slow CSV holds one tenant slot", Wiring { families: true }, { c => try a_slow_csv_holds_one_tenant_slot(c) }),
+        run("dataset schedules stay in their tenant", Wiring { families: true }, { c => try dataset_schedules_stay_in_their_tenant(c) }),
+        run("bookmarks and workspaces check their input", Wiring { families: true }, { c => try bookmarks_and_workspaces_check_their_input(c) }),
+        run("knowledge is searched within bounds", Wiring { insight: true }, { c => try knowledge_is_searched_within_bounds(c) }),
+        run("private documents need connection rights", Wiring { insight: true }, { c => try private_documents_need_connection_rights(c) }),
+        run("authoring tools translate their failures", Wiring { insight: true }, { c => try authoring_tools_translate_their_failures(c) }),
+        run("proposals are reviewed before a decision", Wiring { insight: true }, { c => try proposals_are_reviewed_before_a_decision(c) }),
+        run("advanced analytics run through the store", Wiring { insight: true }, { c => try advanced_analytics_run_through_the_store(c) }),
+        run("postgres tables are imported and prepared", Wiring { families: true, insight: true }, { c => try postgres_tables_are_imported_and_prepared(c) }),
+        run("revoking a source needs connection rights", Wiring { insight: true }, { c => try revoking_a_source_needs_connection_rights(c) }),
+    ]
+    let passed: u64 = 0
+    for held in results {
+        if held { passed += 1 }
+    }
+    passed
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let passed = provide { std.tasks.PoolTasks, World.Memory, Stopper.Memory } { passed_count() }
+    std.sys.Stdio.eprintln("service http checks passed: $passed of 50")
+    if passed == 50 { 0 } else { 1 }
+}

@@ -1,0 +1,154 @@
+namespace dv.service_insight
+
+test "the settings refuse a paid endpoint and hide the key" {
+    assert refusal(try ZaiSettings.from_options(ZaiOptions { base_url: .Some("https://evil.example/v1"), api_key: "sk-secret" })) == "400 BAD_REQUEST"
+    let settings = ZaiSettings.from_options(ZaiOptions { base_url: .Some("$CODING_ENDPOINT//"), api_key: " sk-super-secret " })?
+    assert settings.api_key == "sk-super-secret"
+    assert !"$settings".contains("sk-super-secret")
+    assert !settings.public_config().encode().contains("sk-super-secret")
+    assert is_true_at(settings.public_config(), "configured")
+    assert status_of(try ZaiSettings.from_options(ZaiOptions { model: .Some("gpt") })) == 400
+    assert status_of(try ZaiSettings.from_options(ZaiOptions { thinking: .Some("medium") })) == 400
+}
+
+priv layer FakeModel(content: str, finish_reason: str): ModelProvider {
+    fn complete(settings: ZaiSettings, payload: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+        let choice = with_member(parsed("{\"message\":{}}")?, "finish_reason", text_value(finish_reason))
+        choice = with_member(choice, "message", with_member(empty_object(), "content", text_value(content)))
+        with_member(parsed("{\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}")?, "choices", list_value([choice]))
+    }
+}
+
+priv fn assistant_request() -> AssistantRequest fails { dv.service_core.ServiceError } {
+    AssistantRequest {
+        prompt: "Agrega KPI de ventas", model: "glm-5.3", thinking: "high", base_version: 1, page_id: "p1",
+        semantic_model: parsed("{\"entities\":[{\"name\":\"Orders\",\"fields\":[{\"name\":\"Sales\",\"data_type\":\"decimal\"}]}],\"metrics\":[{\"name\":\"Margin\"}]}")?,
+        presentation: parsed("{\"doc_id\":\"doc-1\",\"pages\":[{\"page_id\":\"p1\",\"width\":1280,\"height\":720,\"visuals\":[{\"visual_id\":\"old\",\"properties\":{\"editor_name\":\"Kept\"}}]}]}")?,
+    }
+}
+
+priv fn addition(change: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let payload = parsed("{\"visual_id\":\"v1\",\"intent\":\"kpi_card\",\"title\":\"Ventas\",\"geometry\":{\"x\":20,\"y\":20,\"width\":200,\"height\":120},\"bindings\":[{\"binding_id\":\"b1\",\"field_name\":\"Sales\",\"role\":\"value\"}],\"properties\":{\"editor_name\":\"spoofed\",\"custom\":true}}")?
+    for key in keys_of(change) { payload = with_member(payload, key, member(change, key)) }
+    with_member(parsed("{\"kind\":\"add\",\"target\":\"visual\",\"name\":\"v1\",\"page_id\":\"p1\"}")?, "payload", payload)
+}
+
+priv fn reply_with(ops: Vec<std.json.Value>) -> str fails { dv.service_core.ServiceError } { with_member(parsed("{\"reply\":\"Propuesta lista\"}")?, "presentation_ops", list_value(ops.clone())).encode() }
+
+priv fn proposed(ops: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    provide { FakeModel(reply_with(ops)?, "stop"), std.Log.Null } { propose_changes(assistant_request()?, ZaiSettings {})? }
+}
+
+priv fn visuals_of(result: std.json.Value) -> Vec<std.json.Value> { items_at(items_at(member(result, "presentation"), "pages")[0], "visuals") }
+
+test "a proposal cleans the editor properties" {
+    provide { std.sys.Random.Live } {
+        let result = proposed([addition(empty_object())?])?
+        let properties = member(visuals_of(result)[1], "properties")
+        assert is_text_at(properties, "editor_name", "v1") && is_true_at(properties, "custom") && is_true_at(properties, "editor_show_title")
+        assert member(properties, "editor_data_roles").encode() == parsed("{\"value\":\"field:Sales\"}")?.encode()
+        assert member(result, "usage").encode() == parsed("{\"source\":\"provider_reported\",\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15,\"cache_read_tokens\":null,\"cache_write_tokens\":null,\"reasoning_tokens\":null}")?.encode()
+        assert text_of(result, "proposal_id").starts_with("zai-")
+    }
+}
+
+test "an update keeps the editor name and a removal drops the visual" {
+    provide { std.sys.Random.Live } {
+        let update = with_member(with_member(addition(parsed("{\"visual_id\":\"old\",\"intent\":\"text_box\",\"bindings\":[{\"field_name\":\"Margin\",\"role\":\"x_axis\"}]}")?)?, "kind", text_value("update")), "name", text_value("old"))
+        let properties = member(visuals_of(proposed([update])?)[0], "properties")
+        assert is_text_at(properties, "editor_name", "Kept") && member(properties, "editor_show_title").as_bool() == Option.Some(false)
+        assert member(properties, "editor_data_roles").encode() == parsed("{\"category\":\"measure:Margin\"}")?.encode()
+        assert visuals_of(proposed([parsed("{\"kind\":\"remove\",\"target\":\"visual\",\"name\":\"old\",\"page_id\":\"p1\"}")?])?).is_empty()
+    }
+}
+
+test "unsafe operations are refused as a whole" {
+    provide { std.sys.Random.Live } {
+        let refused = [
+            addition(parsed("{\"geometry\":{\"x\":1200,\"y\":20,\"width\":200,\"height\":120}}")?)?,
+            addition(parsed("{\"geometry\":{\"x\":-1,\"y\":20,\"width\":200,\"height\":120}}")?)?,
+            addition(parsed("{\"geometry\":{\"x\":0,\"y\":20,\"width\":0,\"height\":120}}")?)?,
+            addition(parsed("{\"visual_id\":\"other\"}")?)?,
+            addition(parsed("{\"intent\":\"iframe\"}")?)?,
+            addition(parsed("{\"bindings\":[{\"field_name\":\"Secret\",\"role\":\"value\"}]}")?)?,
+            addition(parsed("{\"intent\":\"custom_visual\"}")?)?,
+            with_member(addition(empty_object())?, "page_id", text_value("p2")),
+            with_member(addition(empty_object())?, "target", text_value("filter")),
+            with_member(addition(empty_object())?, "kind", text_value("publish")),
+            parsed("{\"kind\":\"remove\",\"target\":\"visual\",\"name\":\"old\",\"page_id\":\"p1\",\"payload\":{}}")?,
+            parsed("\"remove\"")?,
+        ]
+        for op in refused {
+            assert refusal(try proposed([op.clone()])) == "502 ASSISTANT_ERROR"
+            assert refusal(try proposed([addition(empty_object())?, op.clone()])) == "502 ASSISTANT_ERROR"
+        }
+        assert refusal(try proposed([addition(empty_object())?, addition(empty_object())?])) == "502 ASSISTANT_ERROR"
+        let change = with_member(addition(empty_object())?, "kind", text_value("update"))
+        assert refusal(try proposed([change.clone()])) == "502 ASSISTANT_ERROR"
+        assert visuals_of(proposed([addition(empty_object())?, change])?).len() == 2
+    }
+}
+
+priv fn custom(layer: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let spec = with_member(parsed("{\"schema_version\":\"1.0.0\",\"max_data_points\":500}")?, "layers", list_value([layer.clone()]))
+    let change = parsed("{\"intent\":\"custom_visual\",\"bindings\":[{\"field_name\":\"Sales\",\"role\":\"x\"},{\"field_name\":\"Margin\",\"role\":\"value\"}]}")?
+    addition(with_member(change, "properties", with_member(empty_object(), "custom_visual_spec", spec)))?
+}
+
+test "custom visuals report their cost and refuse unknown members" {
+    provide { std.sys.Random.Live } {
+        let result = proposed([custom(parsed("{\"mark\":\"bar\",\"x_role\":\"x\",\"y_role\":\"value\",\"color\":\"#12aBcd\",\"show_points\":false}")?)?])?
+        assert member(result, "cost_report").encode() == parsed("{\"custom_visual_count\":1,\"total_max_data_points\":500}")?.encode()
+        for bad in [parsed("{\"mark\":\"pie\",\"x_role\":\"x\",\"y_role\":\"value\"}")?, parsed("{\"mark\":\"bar\",\"x_role\":\"z\",\"y_role\":\"value\"}")?, parsed("{\"mark\":\"bar\",\"x_role\":\"x\",\"y_role\":\"value\",\"script\":\"x\"}")?, parsed("{\"mark\":\"bar\",\"x_role\":\"x\",\"y_role\":\"value\",\"color\":\"red\"}")?, parsed("{\"mark\":\"bar\",\"x_role\":\"x\",\"y_role\":\"value\",\"color\":\"#12345é\"}")?, parsed("{\"mark\":\"bar\",\"x_role\":\"x\",\"y_role\":\"value\",\"show_points\":1}")?] {
+            assert status_of(try proposed([custom(bad)?])) == 502
+        }
+    }
+}
+
+priv fn answered(content: str, finish_reason: str) -> std.json.Value needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    provide { FakeModel(content, finish_reason), std.Log.Null } { propose_changes(assistant_request()?, ZaiSettings {})? }
+}
+
+test "malformed model replies are refused" {
+    provide { std.sys.Random.Live } {
+        let good = "{\"reply\":\"ok\",\"presentation_ops\":[]}"
+        assert status_of(try answered(good, "stop")) == 200
+        assert status_of(try answered(good, "length")) == 502
+        for bad in ["", "null", "{\"reply\":\"ok\"}", "{\"reply\":\"\",\"presentation_ops\":[]}", "{\"reply\":\"ok\",\"presentation_ops\":[],\"sql\":1}", "{\"reply\":\"ok\",\"reply\":\"ok\",\"presentation_ops\":[]}"] {
+            assert refusal(try answered(bad, "stop")) == "502 ASSISTANT_ERROR"
+        }
+    }
+}
+
+test "assistant requests are bounded" {
+    let request = assistant_request()?
+    request.validate()?
+    let long = request.clone()
+    long.prompt = repeated("é", 2001)
+    assert message_of(try long.validate()) == "prompt must be 1..=2000 chars."
+    long.prompt = repeated("é", 2000)
+    long.validate()?
+    long.model = "gpt"
+    assert message_of(try long.validate()) == "Unsupported model."
+    let unversioned = request.clone()
+    unversioned.base_version = 0
+    assert message_of(try unversioned.validate()) == "base_version must be >= 1."
+    let selected = request.clone()
+    selected.selected_visual_id = .Some(repeated("v", 513))
+    assert message_of(try selected.validate()) == "selected_visual_id exceeds 512 chars."
+    let chatty = request.clone()
+    for _ in 0..21u64 { chatty.history.push(AssistantMessage { role: "user", content: "hola" }) }
+    assert message_of(try chatty.validate()) == "history exceeds 20 messages."
+    let system = request.clone()
+    system.history = [AssistantMessage { role: "system", content: "hola" }]
+    assert message_of(try system.validate()) == "Invalid assistant message role."
+    let elsewhere = request.clone()
+    elsewhere.page_id = "missing"
+    provide { FakeModel("", "stop"), std.Log.Null, std.sys.Random.Live } { assert status_of(try propose_changes(elsewhere, ZaiSettings {})) == 400 }
+}
+
+test "token usage is only what the provider reported" {
+    let odd = reported_token_usage(parsed("{\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":true,\"total_tokens\":1.5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}")?)
+    assert odd.encode() == parsed("{\"source\":\"provider_reported\",\"input_tokens\":null,\"output_tokens\":null,\"total_tokens\":null,\"cache_read_tokens\":4,\"cache_write_tokens\":null,\"reasoning_tokens\":null}")?.encode()
+    assert is_text_at(reported_token_usage(parsed("{\"usage\":[]}")?), "source", "unavailable")
+}

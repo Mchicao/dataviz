@@ -1,0 +1,142 @@
+namespace dv.dataviz_tools
+
+priv const TABLE_LABEL: str = "DAX table comparator"
+
+priv struct TableRules {
+    blank_false: Vec<str>
+    blank_empty: Vec<str>
+    surrogates: std.BTreeMap<str, Surrogate>
+}
+
+priv fn read_trace_rows(path: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { Failure } {
+    let raw = read_bounded_bytes(path, DAX_FILE_BYTES, "DAX table trace")?
+    let content = decode_utf8_strip_bom(raw.view_of(), "DAX table trace")?
+    let out: Vec<std.json.Value> = []
+    for line in content.split("\n") {
+        if dv.tableau_parser.trim(line).is_empty() { continue }
+        out.push(parse_json(std.bytes.of_str(line)) catch { problem => fail message("Invalid JSONL in trace: ${problem.text()}") })
+    }
+    out
+}
+
+priv fn oracle_refusal(evidence: TableEvidence, visual_id: str, measure: str, rows: u64) -> Option<std.json.Value> {
+    if evidence.oracles.is_none() { return .None }
+    let .Some(oracle) = evidence.oracle(visual_id) else {
+        return .Some(blind_table(visual_id, measure, "independent web oracle result missing", rows, .Some("missing")))
+    }
+    let status = text_or(oracle, "status", "unknown")
+    if status == "match" { return .None }
+    let held = text_or(oracle, "cause", "")
+    let cause = if held.is_empty() { "unspecified" } else { held }
+    .Some(blind_table(visual_id, measure, "independent web oracle $status: $cause", rows, .Some(status)))
+}
+
+priv fn compared_table(evidence: TableEvidence, rules: TableRules, trace: std.json.Value) -> std.json.Value fails { Failure } {
+    let visual_id = text_or(trace, "visual_id", "")
+    let measure = text_or(trace, "measure", "")
+    let row_count = u64_of(trace, "row_count") ?? 0
+    if oracle_refusal(evidence, visual_id, measure, row_count) is .Some(refused) { return refused }
+    if !text_is(trace, "status", "executed") {
+        let held = text_or(trace, "cause", "")
+        return blind_table(visual_id, measure, if held.is_empty() { "DAX query not executed" } else { held }, 0, .None)
+    }
+    let rows = member(trace, "rows")
+    if !rows.is_array() { return blind_table(visual_id, measure, "executed DAX query result rows missing", row_count, .None) }
+    let expected = member(evidence.expected, visual_id)
+    let visual = evidence.visuals.get_cloned(visual_id)
+    if visual.is_none() || !expected.is_object() {
+        return blind_table(visual_id, measure, "visual or expected runtime result missing from payload", row_count, .None)
+    }
+    let shown = visual ?? .Null
+    let request = std.json.object()
+    request.push("protocol", text("dataviz.dax_table_result_comparator.v1"))
+    request.push("visual_id", text(visual_id))
+    request.push("measure", text(measure))
+    request.push("visual", shown)
+    request.push("expected_result", expected)
+    request.push("actual_rows", rows)
+    request.push("relative_tolerance", real(1e-9))
+    request.push("absolute_tolerance", real(1e-8))
+    request.push("blank_false_group_fields", texts(rules.blank_false))
+    request.push("blank_empty_string_group_fields", texts(rules.blank_empty))
+    request.push("case_surrogate_group_fields", visual_surrogates(shown, rules.surrogates))
+    required_answer(dv.dax_table_result_comparator.run(std.bytes.of_str(request.finish().encode())), TABLE_LABEL, "result")?
+}
+
+priv fn surrogate_names(surrogates: std.BTreeMap<str, Surrogate>) -> std.json.Value {
+    let sorted = std.BTreeMap.new<str, str>()
+    for key in surrogates.keys_cloned() {
+        if surrogates.get_view(key) is .Some(entry) { sorted.insert("${entry.table}.${entry.field}", entry.column.clone()) }
+    }
+    let out = std.json.object()
+    for name in sorted.keys_cloned() { out.push(name, text(sorted.get_cloned(name) ?? "")) }
+    out.finish()
+}
+
+priv fn table_parser() -> Parser {
+    Parser {
+        prog: "dataviz-tools validate-dax-table",
+        description: "Valida trazas DAX tabulares contra resultados web con oraculo independiente.",
+        args: [
+            required_arg(["--case-id"], "Case identifier."),
+            required_arg(["--payload"], "Runtime payload JSON path."),
+            required_arg(["--trace"], "Tabular DAX execution trace JSONL path."),
+            required_arg(["--report"], "Output tabular validation report JSON path."),
+            value_arg(["--web-oracle"], "Optional independent web oracle JSON path."),
+            value_arg(["--query-context"], "Optional query_context.json path containing semantic_model."),
+            value_arg(["--pbip-root"], "Optional PBIP root directory for case surrogates."),
+        ],
+    }
+}
+
+pub fn validate_dax_table(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let matches = table_parser().parse(args)?
+    let case_id = matches.text("--case-id")
+    let payload = read_json_file(matches.text("--payload"), DAX_FILE_BYTES, "DAX table payload")?
+    let trace = read_trace_rows(matches.text("--trace"))?
+    let oracles: Option<std.BTreeMap<str, std.json.Value>> =
+        if matches.get("--web-oracle") is .Some(path) { .Some(read_oracle_visuals(path, case_id)?) } else { .None }
+    let model: std.json.Value =
+        if matches.get("--query-context") is .Some(path) { member(read_json_file(path, DAX_FILE_BYTES, "query_context")?, "semantic_model") } else { .Null }
+    let surrogates = if matches.get("--pbip-root") is .Some(root) { discover_case_surrogates(root)? } else { std.BTreeMap.new<str, Surrogate>() }
+    let rules = TableRules { blank_false: blank_boolean_fields(model), blank_empty: blank_string_fields(model), surrogates }
+    let evidence = table_evidence(payload, trace, oracles)
+    let comparisons: Vec<std.json.Value> = []
+    for item in evidence.work() {
+        comparisons.push(match item {
+            .Settled { value } => value.clone(),
+            .Compare { trace: row } => compared_table(evidence, rules, row)?,
+        })
+    }
+    let matched: u64 = 0
+    let mismatched: u64 = 0
+    let checked: u64 = 0
+    for item in comparisons {
+        if text_is(item, "status", "match") { matched += 1 }
+        if text_is(item, "status", "mismatch") { mismatched += 1 }
+        checked = checked.wrapping_add(u64_of(item, "checked_values") ?? 0)
+    }
+    let blind = comparisons.len() - matched - mismatched
+    let counts = std.json.object()
+    counts.push("match", whole(matched))
+    counts.push("mismatch", whole(mismatched))
+    counts.push("not_evaluable", whole(blind))
+    let report = std.json.object()
+    report.push("schema_version", text("1.1.0"))
+    report.push("case_id", text(case_id))
+    report.push("generated_at", text(local_now()))
+    report.push("independent_oracle_enforced", flag(oracles.is_some()))
+    report.push("case_surrogates", surrogate_names(rules.surrogates))
+    report.push("counts", counts.finish())
+    report.push("checked_values", whole(checked))
+    report.push("comparisons", list(comparisons))
+    write_text_file(matches.text("--report"), json_pretty(report.finish()))?
+    let summary = std.json.object()
+    summary.push("case_id", text(case_id))
+    summary.push("match", whole(matched))
+    summary.push("mismatch", whole(mismatched))
+    summary.push("not_evaluable", whole(blind))
+    summary.push("checked_values", whole(checked))
+    say(summary.finish().encode())?
+    if matched > 0 && mismatched == 0 && blind == 0 { 0 } else { 1 }
+}

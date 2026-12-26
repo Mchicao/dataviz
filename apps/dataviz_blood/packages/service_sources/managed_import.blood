@@ -1,0 +1,291 @@
+namespace dv.service_sources
+
+pub struct ManagedSources {
+    pub max_query_rows: u64
+    pub has_duckdb_executor: bool
+}
+
+pub fn ManagedSources.standard() -> ManagedSources { ManagedSources { max_query_rows: 10000, has_duckdb_executor: false } }
+
+pub struct ImportTarget {
+    pub tenant_id: str
+    pub project_id: str
+    pub principal_id: str
+    pub base_version: i64
+    pub base_checksum: str
+    pub idempotency_key: str
+}
+
+pub struct CsvCommit {
+    pub datasource: str
+    pub create_schema: Option<Vec<PhysicalField>>
+    pub retyped: Vec<PhysicalField>
+    pub preparation: Option<std.json.Value>
+    pub input_sha256: Option<str>
+}
+
+priv struct VerifiedSnapshot {
+    prepared: dv.store_platform.PreparedSnapshot
+    rows: u64
+    sha256: str
+}
+
+pub fn ImportTarget.request(target: ImportTarget, datasource: str, identity: std.json.Value) -> ImportRequest {
+    ImportRequest {
+        tenant_id: target.tenant_id.clone(), project_id: target.project_id.clone(), datasource: datasource.clone(), principal_id: target.principal_id.clone(),
+        base_version: target.base_version, base_checksum: target.base_checksum.clone(), idempotency_key: target.idempotency_key.clone(),
+        request_identity: identity.clone(), create_schema: .None, retyped: [], preparation: .None,
+    }
+}
+
+priv fn no_finalizer(tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>) -> Result<(), dv.service_core.ServiceError> { .Ok(()) }
+
+priv fn verified_snapshot(tenant_id: str, datasource: str, data: TypedTable, schema: Vec<PhysicalField>) -> VerifiedSnapshot
+    needs { SnapshotStorage } fails { dv.service_core.ServiceError } {
+    let prepared = SnapshotStorage.prepare(tenant_id, datasource, data, schema)?
+    let restored = SnapshotStorage.load(tenant_id, prepared.manifest, data.name, prepared.manifest_sha256)?
+    let source = canonical_frames_digest(schema, data.batches)?
+    let target = canonical_frames_digest(schema, restored.batches)?
+    if data.row_count != restored.row_count || source.sha256 != target.sha256 {
+        fail runtime_materialization_error("Imported snapshot failed source/target integrity verification.")
+    }
+    VerifiedSnapshot { prepared, rows: restored.row_count, sha256: source.sha256 }
+}
+
+priv fn check_state(request: ImportRequest, state: SourceState) fails { dv.service_core.ServiceError } {
+    if state.base_version != request.base_version || state.base_checksum != request.base_checksum { fail stale_base() }
+    if state.status != "ready" { fail refused("Existing project data requires snapshot backfill first.") }
+}
+
+priv fn bounded_key(request: ImportRequest) -> bool {
+    !request.principal_id.is_empty() && !request.idempotency_key.is_empty() && request.idempotency_key.len() <= 255
+}
+
+priv fn source_named(state: SourceState, id: str) -> Option<SourceDescriptor> {
+    for source in state.sources { if source.id == id { return .Some(source.clone()) } }
+    .None
+}
+
+priv struct TargetSchema {
+    fields: Vec<PhysicalField>
+    retyped: bool
+}
+
+priv fn target_schema(request: ImportRequest, existing: Option<SourceDescriptor>) -> TargetSchema fails { dv.service_core.ServiceError } {
+    if request.create_schema is .Some(created) { return TargetSchema { fields: created.clone(), retyped: false } }
+    let .Some(source) = existing else { fail refused("Only existing managed snapshot sources can be reimported.") }
+    let out = TargetSchema { fields: [], retyped: false }
+    for field in source.schema {
+        let chosen = field.clone()
+        for typed in request.retyped {
+            if typed.name != field.name || typed.physical_type == field.physical_type && typed.precision == field.precision && typed.scale == field.scale { continue }
+            chosen = typed.clone()
+            out.retyped = true
+            break
+        }
+        out.fields.push(chosen)
+    }
+    out
+}
+
+pub struct ImportPlan {
+    pub schema: Vec<PhysicalField>
+    pub max_rows: u64
+    priv request_sha: str
+    priv dataset_name: Option<str>
+    priv retyped: bool
+}
+
+pub enum ImportStart {
+    Replayed { result: ImportResult }
+    Ready { plan: ImportPlan }
+}
+
+pub fn ManagedSources.begin_import(
+    service: ManagedSources, request: ImportRequest, authorize: || -> Result<(), dv.service_core.ServiceError>,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> ImportStart needs { sql.Db, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    if !bounded_key(request) { fail refused("Authenticated author and bounded idempotency key required.") }
+    if request.base_version < 1 { fail refused("A valid canonical authoring base is required.") }
+    validate_sha256(request.base_checksum)?
+    if !is_valid_source_name(request.datasource) { fail refused("A bounded source name is required.") }
+    authorize()?
+    let request_sha = request_sha256(request)?
+    if check_replay(request, request_sha, authorize, finalize)? is .Some(replay) { return .Replayed { result: replay.clone() } }
+    let creating: Option<str> = if request.create_schema.is_some() { .Some(request.datasource.clone()) } else { .None }
+    let state = tabular_source_state(request.tenant_id, request.project_id, creating)?
+    check_state(request, state)?
+    for source in state.sources {
+        if request.create_schema.is_some() && same_folded(source.id, request.datasource) { fail conflict("Source already exists.") }
+    }
+    let existing = source_named(state, request.datasource)
+    let schema = target_schema(request, existing)?
+    let max_rows = if service.has_duckdb_executor { MAX_IMPORT_ROWS } else { std.num.min(MAX_IMPORT_ROWS, service.max_query_rows) }
+    let dataset_name: Option<str> = if existing is .Some(source) { .Some(source.name.clone()) } else { .None }
+    .Ready { plan: ImportPlan { schema: schema.fields, max_rows, request_sha, dataset_name, retyped: schema.retyped } }
+}
+
+pub fn ManagedSources.finish_import(
+    service: ManagedSources, request: ImportRequest, plan: ImportPlan, move data: TypedTable, authorize: || -> Result<(), dv.service_core.ServiceError>,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> ImportResult needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter } fails { dv.service_core.ServiceError } {
+    if plan.dataset_name is .Some(name) { data.name = name.clone() }
+    authorize()?
+    let verified = verified_snapshot(request.tenant_id, request.datasource, data, plan.schema)?
+    authorize()?
+    let changed = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
+    changed.insert(request.datasource.clone(), verified.prepared.clone())
+    let entity_schema: Option<Vec<PhysicalField>> = if plan.retyped || request.create_schema.is_some() { .Some(plan.schema.clone()) } else { .None }
+    let done = commit_draft(request, plan.request_sha, changed, data.row_count, entity_schema, authorize, finalize)?
+    if done.replayed { return ImportResult { version: done.version, replayed: true, source_rows: .None, target_rows: .None, logical_content_sha256: .None } }
+    ImportResult {
+        version: done.version, replayed: false, source_rows: .Some(data.row_count), target_rows: .Some(verified.rows), logical_content_sha256: .Some(verified.sha256),
+    }
+}
+
+pub fn ManagedSources.commit_tabular_csv(service: ManagedSources, target: ImportTarget, commit: CsvCommit, body: [u8], authorize: || -> Result<(), dv.service_core.ServiceError>) -> ImportResult
+    needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness } fails { dv.service_core.ServiceError } {
+    if is_pgsrc_id(commit.datasource) { fail refused("Configured source identities cannot be imported as CSV.") }
+    let guard = LifecycleLease.acquire(target.tenant_id, draft_version_id(target.project_id, target.idempotency_key))?
+    let finished = false
+    defer { LifecycleLease.release(guard, finished) }
+    let identity = std.json.object()
+    identity.push("kind", text_value(if commit.create_schema.is_some() { "csv_create_v1" } else { "csv_reimport_v1" }))
+    identity.push("body_sha256", text_value(sha256_hex(body)))
+    if commit.preparation is .Some(preparation) {
+        identity.push("preparation", preparation.clone())
+        identity.push("input_sha256", optional_value(commit.input_sha256))
+    }
+    let request = target.request(commit.datasource, identity.finish())
+    request.create_schema = commit.create_schema.clone()
+    request.retyped = commit.retyped.clone()
+    request.preparation = commit.preparation.clone()
+    let start = service.begin_import(request, authorize, no_finalizer)?
+    let result = match start {
+        .Replayed { result: replay } => replay.clone(),
+        .Ready { plan } => {
+            let data = read_csv_batches(body, commit.datasource, plan.schema, plan.max_rows)?
+            service.finish_import(request, plan, data, authorize, no_finalizer)?
+        }
+    }
+    finished = true
+    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version, [request.datasource.clone()])
+    result
+}
+
+pub fn ManagedSources.reimport_tabular_csv(service: ManagedSources, target: ImportTarget, datasource: str, body: [u8], authorize: || -> Result<(), dv.service_core.ServiceError>) -> ImportResult
+    needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness } fails { dv.service_core.ServiceError } {
+    service.commit_tabular_csv(target, CsvCommit { datasource: datasource.clone(), create_schema: .None, retyped: [], preparation: .None, input_sha256: .None }, body, authorize)?
+}
+
+pub fn ManagedSources.create_tabular_csv(
+    service: ManagedSources, target: ImportTarget, datasource: str, body: [u8], raw_schema: std.json.Value, authorize: || -> Result<(), dv.service_core.ServiceError>,
+) -> ImportResult needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness } fails { dv.service_core.ServiceError } {
+    let schema = validate_schema(raw_schema)?
+    service.commit_tabular_csv(target, CsvCommit { datasource: datasource.clone(), create_schema: .Some(schema), retyped: [], preparation: .None, input_sha256: .None }, body, authorize)?
+}
+
+priv fn check_profile(target: ImportTarget, profile: PostgresSourceProfile, authorize: || -> Result<(), dv.service_core.ServiceError>)
+    needs { SourceDirectory } fails { dv.service_core.ServiceError } {
+    authorize()?
+    if SourceDirectory.resolve(target.tenant_id, target.project_id, target.principal_id, profile.profile_id)? != profile {
+        fail dv.service_core.ServiceError.new("Configured source changed during import; retry with current configuration.", 403, "ACCESS_DENIED")
+    }
+}
+
+priv fn check_running_import(
+    target: ImportTarget, profile: PostgresSourceProfile, authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool,
+) needs { SourceDirectory } fails { dv.service_core.ServiceError } {
+    check_profile(target, profile, authorize)?
+    if cancelled() { fail budget_error("Source extraction cancelled.") }
+}
+
+pub fn ManagedSources.import_tabular_postgres(
+    service: ManagedSources, target: ImportTarget, profile_id: str, mode: str, authorize: || -> Result<(), dv.service_core.ServiceError>, cancelled: || -> bool,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> ImportResult needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness, SourceDirectory } fails { dv.service_core.ServiceError } {
+    if mode != "import" && mode != "refresh" { fail refused("Unsupported configured source operation") }
+    let profile = SourceDirectory.resolve(target.tenant_id, target.project_id, target.principal_id, profile_id)?
+    let source_id = profile.source_id()?
+    let guard = LifecycleLease.acquire(target.tenant_id, draft_version_id(target.project_id, target.idempotency_key))?
+    let finished = false
+    defer { LifecycleLease.release(guard, finished) }
+    let identity = std.json.object()
+    identity.push("kind", text_value(if mode == "import" { "postgres_import_v1" } else { "postgres_refresh_v1" }))
+    identity.push("profile", text_value(profile.profile_id))
+    let request = target.request(source_id, identity.finish())
+    if mode == "import" { request.create_schema = .Some(profile.projection.clone()) }
+    let start = service.begin_import(request, || -> Result<(), dv.service_core.ServiceError> { try check_running_import(target, profile, authorize, cancelled) }, finalize)?
+    let result = match start {
+        .Replayed { result: replay } => replay.clone(),
+        .Ready { plan } => {
+            let data = SourceDirectory.read(
+                profile, plan.schema, plan.max_rows, || -> Result<(), dv.service_core.ServiceError> { try check_profile(target, profile, authorize) }, cancelled,
+            )?
+            service.finish_import(request, plan, data, || -> Result<(), dv.service_core.ServiceError> { try check_running_import(target, profile, authorize, cancelled) }, finalize)?
+        }
+    }
+    finished = true
+    SourceFreshness.materialized(target.tenant_id, target.project_id, result.version, [request.datasource.clone()])
+    result
+}
+
+pub fn ManagedSources.bind_model_csv(service: ManagedSources, target: ImportTarget, entity: str, body: [u8], authorize: || -> Result<(), dv.service_core.ServiceError>) -> ImportResult
+    needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness } fails { dv.service_core.ServiceError } {
+    authorize()?
+    let tenant_id = target.tenant_id.clone()
+    let found = dv.store.tenant(tenant_id, |mut tx: dv.store.Tenant| -> Option<str> {
+        tx.scalar<str>(
+            "SELECT semantic_model FROM versions WHERE tenant_id=$$1 AND project_id=$$2 AND version_number=$$3::bigint AND checksum=$$4",
+            [sql.text(target.tenant_id), sql.text(target.project_id), sql.int(target.base_version), sql.text(target.base_checksum)],
+        )?
+    })?
+    let .Some(model) = found else { fail stale_base() }
+    let chosen: Option<ModelTable> = .None
+    for table in model_tables(stored_json(model)?) { if table.entity == entity && chosen.is_none() { chosen = .Some(table.clone()) } }
+    let .Some(table) = chosen else { fail refused("Unknown model table.") }
+    let loaded = read_model_csv(body, table)?
+    let identity = std.json.object()
+    identity.push("kind", text_value("model_csv_v1"))
+    identity.push("entity", text_value(entity))
+    identity.push("body_sha256", text_value(sha256_hex(body)))
+    service.bind_sources(target.request("", identity.finish()), [loaded], authorize, no_finalizer)?
+}
+
+pub fn ManagedSources.bind_sources(
+    service: ManagedSources, request: ImportRequest, move tables: Vec<TypedTable>, authorize: || -> Result<(), dv.service_core.ServiceError>,
+    finalize: |dv.store.Tenant, dv.service_core.Version, Option<u64>| -> Result<(), dv.service_core.ServiceError>,
+) -> ImportResult needs { sql.Db, SnapshotStorage, VersionRuntimeAdapter, LifecycleLease, SourceFreshness } fails { dv.service_core.ServiceError } {
+    if !bounded_key(request) || request.base_version < 1 || request.create_schema.is_some() || !request.datasource.is_empty() || tables.is_empty() {
+        fail refused("Invalid data source load.")
+    }
+    validate_sha256(request.base_checksum)?
+    authorize()?
+    let request_sha = request_sha256(request)?
+    let datasources = [table.name.clone() for table in tables]
+    if check_replay(request, request_sha, authorize, finalize)? is .Some(replay) {
+        SourceFreshness.materialized(request.tenant_id, request.project_id, replay.version, datasources)
+        return replay.clone()
+    }
+    let state = tabular_source_state(request.tenant_id, request.project_id, .None)?
+    check_state(request, state)?
+    let guard = LifecycleLease.acquire(request.tenant_id, draft_version_id(request.project_id, request.idempotency_key))?
+    let finished = false
+    defer { LifecycleLease.release(guard, finished) }
+    let rows: u64 = 0
+    let changed = std.BTreeMap.new<str, dv.store_platform.PreparedSnapshot>()
+    for table in mut tables {
+        let entity = table.name.clone()
+        if source_named(state, entity) is .Some(source) { table.name = source.name.clone() }
+        let verified = verified_snapshot(request.tenant_id, entity, table, table.schema)?
+        rows += table.row_count
+        if changed.contains(entity) { fail refused("Invalid data source load.") }
+        changed.insert(entity, verified.prepared.clone())
+        authorize()?
+    }
+    let done = commit_draft(request, request_sha, changed, rows, .None, authorize, finalize)?
+    finished = true
+    SourceFreshness.materialized(request.tenant_id, request.project_id, done.version, datasources)
+    let counted: Option<u64> = if done.replayed { .None } else { .Some(rows) }
+    ImportResult { version: done.version, replayed: done.replayed, source_rows: counted, target_rows: counted, logical_content_sha256: .None }
+}

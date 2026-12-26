@@ -1,0 +1,212 @@
+namespace dv.semantic_authoring
+
+priv fn data_types() -> Vec<str> {
+    ["string", "integer", "decimal", "boolean", "date", "datetime", "time", "binary", "variant", "unknown"]
+}
+
+priv fn expression_kinds() -> Vec<str> {
+    [
+        "literal", "field_ref", "parameter_ref", "measure_ref", "principal", "unary", "binary", "func", "agg", "modify",
+        "conditional", "lod", "window", "lookup_map", "set_membership", "opaque",
+    ]
+}
+
+priv fn binary_ops() -> Vec<str> {
+    ["add", "sub", "mul", "div", "concat", "eq", "ne", "lt", "le", "gt", "ge", "and", "or"]
+}
+
+priv fn scalar_functions() -> Vec<str> {
+    [
+        "abs", "round", "floor", "ceil", "coalesce", "is_blank", "lower", "upper", "substring", "length", "trim", "year",
+        "month", "day", "quarter", "hour", "minute", "second", "date_add", "date_diff", "date_trunc", "today", "now",
+        "cast", "contains", "regexp_extract", "regexp_replace", "split", "to_string", "to_integer",
+    ]
+}
+
+priv fn aggregate_functions() -> Vec<str> { ["sum", "avg", "count", "count_distinct", "min", "max", "median"] }
+
+priv fn opaque_forbidden_leads() -> Vec<str> {
+    [
+        "select", "insert", "update", "delete", "create", "alter", "drop", "truncate", "merge", "grant", "revoke",
+        "execute", "exec", "pragma", "attach", "detach", "vacuum", "import", "from", "def", "class", "lambda", "print",
+        "eval",
+    ]
+}
+
+priv fn expression_keys() -> Vec<str> {
+    ["kind", "value", "data_type", "name", "entity", "op", "distinct", "children"]
+}
+
+priv fn refuse_choice(what: str, chosen: str, allowed: Vec<str>) fails { Invalid } {
+    if !allowed.contains(chosen) {
+        fail invalid("$what not allowed: ${py_str(chosen)}; allowlist=${sorted_py_list(allowed)}")
+    }
+}
+
+priv fn data_type(object: std.json.Value, key: str, required: Option<str>) -> std.json.Value fails { Invalid } {
+    let .Some(found) = object.get_view(key) else {
+        if required is .Some(label) { fail invalid("$label $key is required") }
+        return string("unknown")
+    }
+    let .Some(name) = found.as_str() else {
+        fail invalid("data_type must be str or DataType, not ${python_type_name(found)}")
+    }
+    if !data_types().contains(name) {
+        fail invalid("invalid data_type: ${py_str(name)} (expected one of ${py_str_list(data_types())})")
+    }
+    .Str { value: name }
+}
+
+priv fn opaque_folded(c: u32) -> u32 {
+    if c == 0x17f { return 's' }
+    if c == 0x130 || c == 0x131 { return 'i' }
+    if c == 0x212a { return 'k' }
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn opaque_has_forbidden_lead(body: str) -> bool {
+    let lead: Vec<u32> = []
+    for c in body.chars() {
+        if lead.is_empty() && dv.pycompat.is_space(c) { continue }
+        let code: u32 = c
+        lead.push(code)
+        if lead.len() == 10 { break }
+    }
+    for keyword in opaque_forbidden_leads() {
+        let size = keyword.len()
+        if lead.len() < size { continue }
+        let same = true
+        for i in 0..size {
+            if opaque_folded(lead[i]) != keyword.byte(i).to_u32() { same = false }
+        }
+        if !same { continue }
+        if lead.len() == size { return true }
+        if !(dv.pycompat.is_alnum(lead[size]) || lead[size] == '_') { return true }
+    }
+    false
+}
+
+pub fn parse_expression(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    require_object(raw, "expression")?
+    check_keys(raw, expression_keys(), "expression")?
+    if raw.get_view("children") is .Some(listed) {
+        let .List { items } = listed else { fail invalid("expression children must be a list") }
+        for i in 0..items.len() {
+            if !items.get(i).is_object() { fail invalid("expression child must be an object") }
+        }
+    }
+    let out = Record.new()
+    let kind = required_str(raw, "kind", "expression")?
+    out.put("kind", string(kind))
+    let value = member(raw, "value")
+    out.put("value", value.clone())
+    out.put("data_type", data_type(raw, "data_type", .None)?)
+    let name = optional_str(raw, "name", "expression")?
+    out.put("name", string(name))
+    let entity = optional_str(raw, "entity", "expression")?
+    out.put("entity", string(entity))
+    let op = optional_str(raw, "op", "expression")?
+    out.put("op", string(op))
+    out.put("distinct", flag_or(raw, "distinct", false, "expression")?)
+    out.put("children", parse_children(raw)?)
+    let size = list_len(raw, "children")
+    check_expression_value(kind, value, name, entity, size)?
+    check_expression_shape(kind, name, op, size)?
+    out.finish()
+}
+
+priv fn parse_children(raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    let out: Vec<std.json.Value> = []
+    if raw.get_view("children") is .Some(.List { items }) {
+        for i in 0..items.len() { out.push(parse_expression(items.get(i))?) }
+    }
+    list_value(out)
+}
+
+priv fn check_expression_value(kind: str, value: std.json.Value, name: str, entity: str, children: u64) fails { Invalid } {
+    refuse_choice("expression kind", kind, expression_kinds())?
+    match kind {
+        "literal" => {
+            if children > 0 { fail invalid("literal must have no children") }
+            if !is_scalar_or_null(value) {
+                fail invalid("literal value must be a scalar (bool, int, float, str), got ${python_type_name(value)}")
+            }
+        }
+        "lookup_map" => {
+            let .Object { values, .. } = value else {
+                fail invalid("lookup_map requires a source field name and mapping value")
+            }
+            if name == "" || children > 0 { fail invalid("lookup_map requires a source field name and mapping value") }
+            for i in 0..values.len() {
+                if !is_scalar_or_null(values.get(i)) { fail invalid("lookup_map keys and values must be scalars") }
+            }
+        }
+        "set_membership" => {
+            if name == "" || entity == "" || children > 0 {
+                fail invalid("set_membership requires set name and target field")
+            }
+            if !value.is_null() && !value.is_array() {
+                fail invalid("set_membership value must be a list or tuple of scalars, got ${python_type_name(value)}")
+            }
+            if non_scalar(value) is .Some(found) {
+                fail invalid("set_membership value items must be scalars, got $found")
+            }
+        }
+        "window" => if !value.is_null() && !value.is_object() {
+            fail invalid("window value must be a mapping of table-calc metadata or None, got ${python_type_name(value)}")
+        },
+        "opaque" => {
+            if name != "dax" { fail invalid("opaque expression language must be 'dax'") }
+            let body = value.as_str() ?? ""
+            if is_blank(body) { fail invalid("opaque dax expression requires a non-empty string value") }
+            if opaque_has_forbidden_lead(body) {
+                fail invalid("opaque dax expression must not carry SQL/Python source")
+            }
+            if children > 0 { fail invalid("opaque dax expression must have no children") }
+        }
+        _ => if !value.is_null() { fail invalid("$kind expression must not have a value") },
+    }
+}
+
+priv fn non_scalar(value: std.json.Value) -> Option<str> {
+    let .List { items } = value else { return .None }
+    for i in 0..items.len() {
+        if !is_scalar_or_null(items.get(i)) { return .Some(python_type_name(items.get(i))) }
+    }
+    .None
+}
+
+priv fn check_expression_shape(kind: str, name: str, op: str, children: u64) fails { Invalid } {
+    match kind {
+        "field_ref" | "parameter_ref" | "measure_ref" => {
+            if name == "" { fail invalid("$kind requires name") }
+            if children > 0 { fail invalid("$kind must have no children") }
+        }
+        "principal" => if children > 0 { fail invalid("principal must have no children") },
+        "unary" => {
+            refuse_choice("unary op", op, ["neg", "not"])?
+            if children != 1 { fail invalid("unary requires exactly one child") }
+        }
+        "binary" => {
+            refuse_choice("binary op", op, binary_ops())?
+            if children != 2 { fail invalid("binary requires exactly two children") }
+        }
+        "func" => refuse_choice("scalar function", name, scalar_functions())?,
+        "agg" => {
+            refuse_choice("aggregation function", name, aggregate_functions())?
+            if children < 1 || children > 2 {
+                fail invalid("agg requires one or two children (expression [, filter])")
+            }
+        }
+        "modify" => if children < 1 { fail invalid("modify requires a body expression") },
+        "conditional" => if children != 3 {
+            fail invalid("conditional requires condition, true and false expressions")
+        },
+        "lod" => {
+            refuse_choice("lod name", name, ["fixed", "include", "exclude"])?
+            if children == 0 { fail invalid("lod requires a body expression") }
+        }
+        "window" => refuse_choice("window function", name, ["lookup", "min", "max", "sum", "size"])?,
+        _ => {}
+    }
+}

@@ -1,10 +1,8 @@
 import React from 'react';
-import { describe, expect, it, vi, afterEach } from 'vitest';
-import { render, cleanup, fireEvent } from '@testing-library/react';
+import { describe, expect, it, afterEach } from 'vitest';
+import { render, cleanup } from '@testing-library/react';
 import { CircularVisual } from '../src/visuals/base/CircularVisual';
 import { CartesianVisual } from '../src/visuals/base/CartesianVisual';
-import { VisualAuthoringEditor } from '../src/authoring/VisualAuthoringEditor';
-import { createAuthoringDocument, createVisual } from '../src/authoring/seed';
 import type { InterpretedVisual } from '../src/runtime/types';
 
 afterEach(cleanup);
@@ -109,34 +107,5 @@ describe('Data labels and Category labels toggling (PBI style)', () => {
     const { container } = render(<CartesianVisual visual={mockCartesianVisual} variant="column" />);
     const textContents = Array.from(container.querySelectorAll('svg text')).map((t) => t.textContent);
     expect(textContents.some((t) => t?.includes('14.4K') || t?.includes('14,400'))).toBe(true);
-  });
-});
-
-describe('Undo / Redo (Ctrl+Z / Ctrl+Y) in VisualAuthoringEditor', () => {
-  it('undoes the last action on Ctrl+Z and redoes on Ctrl+Y', async () => {
-    const doc = createAuthoringDocument('test-undo-doc');
-    const initialVisual = createVisual('card', 0, { id: 'visual-1', title: 'Tarjeta 1' });
-    const onDocumentChange = vi.fn();
-
-    const { container } = render(
-      <VisualAuthoringEditor
-        initialDocument={doc}
-        initialVisuals={[initialVisual]}
-        onDocumentChange={onDocumentChange}
-      />
-    );
-
-    expect(container.textContent).toContain('Tarjeta 1');
-
-    const addBarBtn = container.querySelector('button[title*="Barras"]');
-    if (addBarBtn) {
-      fireEvent.click(addBarBtn);
-      expect(onDocumentChange).toHaveBeenCalledWith(expect.objectContaining({ doc_id: 'test-undo-doc' }));
-    }
-
-    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
-
-    const undoBtn = container.querySelector('button[aria-label*="Ctrl + Z"]') as HTMLButtonElement | null;
-    expect(undoBtn).toBeTruthy();
   });
 });

@@ -1,0 +1,179 @@
+namespace dv.knowledge_rag
+
+pub const PROTOCOL: str = "dataviz.knowledge_rag.v1"
+pub const MAX_REQUEST_BYTES: u64 = 16777216
+priv const DEFAULT_MAX_CHARS: u64 = 480
+priv const DOCUMENT_FIELDS: [str; 4] = ["source_id", "document_id", "title", "text"]
+priv const CANDIDATE_FIELDS: [str; 8] = [
+    "source_id", "document_id", "ordinal", "chunk_id", "start_char", "title", "heading", "body",
+]
+
+priv fn text(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+priv fn count(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+priv fn check_fields(value: std.json.Value, fields: [str]) fails { Failure } {
+    match value {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if !contains_word(fields, keys.get(i)) { fail failure("invalid_request") }
+            }
+        }
+        .List { items } => if items.len() != fields.len() { fail failure("invalid_request") },
+        _ => fail failure("invalid_request"),
+    }
+}
+
+priv fn field(value: std.json.Value, fields: [str], index: u64) -> view std.json.Value fails { Failure } {
+    let found = if value.is_array() { value.at_view(index) } else { value.get_view(fields[index]) }
+    let .Some(item) = found else { fail failure("invalid_request") }
+    item
+}
+
+priv fn text_of(value: std.json.Value) -> str fails { Failure } {
+    value.as_str() ?? fail failure("invalid_request")
+}
+
+priv fn count_of(value: std.json.Value) -> u64 fails { Failure } {
+    let .Number { value: number } = value else { fail failure("invalid_request") }
+    let bytes: [u8] = number.text
+    for b in bytes {
+        if b < '0' || b > '9' { fail failure("invalid_request") }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(number.text)
+    parsed ?? fail failure("invalid_request")
+}
+
+priv fn read_document(value: std.json.Value) -> Document fails { Failure } {
+    check_fields(value, DOCUMENT_FIELDS)?
+    Document {
+        source_id: text_of(field(value, DOCUMENT_FIELDS, 0)?)?,
+        document_id: text_of(field(value, DOCUMENT_FIELDS, 1)?)?,
+        title: text_of(field(value, DOCUMENT_FIELDS, 2)?)?,
+        text: text_of(field(value, DOCUMENT_FIELDS, 3)?)?,
+    }
+}
+
+priv fn read_candidate(value: std.json.Value) -> Candidate fails { Failure } {
+    check_fields(value, CANDIDATE_FIELDS)?
+    Candidate {
+        source_id: text_of(field(value, CANDIDATE_FIELDS, 0)?)?,
+        document_id: text_of(field(value, CANDIDATE_FIELDS, 1)?)?,
+        ordinal: count_of(field(value, CANDIDATE_FIELDS, 2)?)?,
+        chunk_id: text_of(field(value, CANDIDATE_FIELDS, 3)?)?,
+        start_char: count_of(field(value, CANDIDATE_FIELDS, 4)?)?,
+        title: text_of(field(value, CANDIDATE_FIELDS, 5)?)?,
+        heading: text_of(field(value, CANDIDATE_FIELDS, 6)?)?,
+        body: text_of(field(value, CANDIDATE_FIELDS, 7)?)?,
+    }
+}
+
+priv fn json_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in move items { out.push(move item) }
+    .List { items: out }
+}
+
+priv fn text_list(items: [str]) -> std.json.Value { json_list([text(item) for item in items]) }
+
+priv fn chunk_json(chunk: Chunk) -> std.json.Value {
+    let out = std.json.object()
+    out.push("body", text(chunk.body))
+    out.push("chunk_id", text(chunk.chunk_id))
+    out.push("content_checksum", text(chunk.content_checksum))
+    out.push("end_char", count(chunk.end_char))
+    out.push("heading", text(chunk.heading))
+    out.push("lexemes", text_list(chunk.lexemes))
+    out.push("ordinal", count(chunk.ordinal))
+    out.push("start_char", count(chunk.start_char))
+    out.push("token_count", count(chunk.token_count))
+    out.finish()
+}
+
+priv fn hit_json(hit: Hit) -> std.json.Value {
+    let out = std.json.object()
+    out.push("char_end", count(hit.char_end))
+    out.push("char_start", count(hit.char_start))
+    out.push("index", count(hit.index))
+    out.push("score", std.json.Value.from_f64(hit.score))
+    out.push("snippet", text(hit.snippet))
+    out.finish()
+}
+
+priv fn query_json(query: Query) -> std.json.Value {
+    let out = std.json.object()
+    out.push("identifier", text(query.identifier))
+    out.push("phrases", json_list([text_list(phrase) for phrase in query.phrases]))
+    out.push("terms", text_list(query.terms))
+    out.finish()
+}
+
+priv fn single(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn run_chunks(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let fields = ["protocol", "op", "document"]
+    check_fields(request, fields)?
+    let document = read_document(field(request, fields, 2)?)?
+    single("chunks", json_list([chunk_json(chunk) for chunk in chunk_document(document)?]))
+}
+
+priv fn run_query(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let fields = ["protocol", "op", "query"]
+    check_fields(request, fields)?
+    query_json(prepare_query(text_of(field(request, fields, 2)?)?)?)
+}
+
+priv fn run_ranking(request: std.json.Value) -> std.json.Value fails { Failure } {
+    let fields = ["protocol", "op", "query", "candidates", "max_chars"]
+    check_fields(request, fields)?
+    let query = text_of(field(request, fields, 2)?)?
+    let .List { items } = field(request, fields, 3)? else { fail failure("invalid_request") }
+    let candidates: Vec<Candidate> = []
+    for i in 0..items.len() { candidates.push(read_candidate(items.get(i))?) }
+    let max_chars = if request.get_view("max_chars") is .Some(size) { count_of(size)? } else { DEFAULT_MAX_CHARS }
+    single("hits", json_list([hit_json(hit) for hit in rank_and_snippet(query, candidates, max_chars)?]))
+}
+
+priv fn text_at(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+pub fn execute(input: [u8]) -> std.json.Value fails { Failure } {
+    if input.len() > MAX_REQUEST_BYTES { fail failure("request_budget") }
+    let limits = dv.json.Limits { max_depth: 8, max_nodes: 20000, max_string: 600000, max_number_len: 12 }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .CheckedText,
+    }
+    let request = dv.json.parse_with(input, limits, policy) catch {
+        dv.json.ParseError { reason } => fail failure(reason),
+    }
+    if text_at(request, "protocol") != .Some(PROTOCOL) { fail failure("protocol_mismatch") }
+    match text_at(request, "op") ?? "" {
+        "chunk_document" => run_chunks(request)?,
+        "prepare_query" => run_query(request)?,
+        "rank_and_snippet" => run_ranking(request)?,
+        _ => fail failure("invalid_request"),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = std.json.object()
+    out.push("protocol", text(PROTOCOL))
+    let result = try execute(input)
+    match result {
+        .Ok(value) => {
+            out.push("result", value)
+            out.push("status", text("ok"))
+        }
+        .Err(error) => {
+            out.push("reason", text(error.reason))
+            out.push("status", text("rejected"))
+        }
+    }
+    dv.json.finish_response(PROTOCOL, out.finish(), MAX_REQUEST_BYTES)
+}

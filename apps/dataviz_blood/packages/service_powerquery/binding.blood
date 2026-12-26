@@ -1,0 +1,143 @@
+namespace dv.service_powerquery
+
+pub struct BoundTable {
+    pub name: str
+    pub columns: Vec<str>
+    pub types: Vec<str>
+    pub rows: Vec<Vec<Scalar>>
+    pub aliases: std.BTreeMap<str, str>
+    pub whole_day_columns: std.BTreeSet<str>
+}
+
+priv struct FieldBinding {
+    name: str
+    source: str
+    position: u64
+    original: str
+    is_key: bool
+}
+
+priv fn identity_conflict() -> SourceUnavailable { unavailable("field_identity_conflict") }
+
+priv fn check_identities(table: SourceNode, columns: Vec<str>) fails { SourceUnavailable } {
+    let physical = std.BTreeSet.new<str>()
+    for name in columns { physical.insert(dv.pycompat.casefold(name)) }
+    for node in table.children { if node.origin_tag == "column" { physical.insert(dv.pycompat.casefold(node.name)) } }
+    for node in table.children {
+        if node.origin_tag == "calculated_column" && physical.contains(dv.pycompat.casefold(node.name)) { fail identity_conflict() }
+    }
+}
+
+priv fn expected_type(declared: str, actual: str) -> Option<str> {
+    let is_temporal = actual is "date" | "datetime" | "datetimezone"
+    match declared {
+        "int64" => .Some("int64"),
+        "string" => .Some("text"),
+        "boolean" => .Some("logical"),
+        "double" => if is_temporal || actual == "number" { .Some("number") } else { .None },
+        "date" | "datetime" => if is_temporal || actual == "number" { .Some(declared.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn holds_exact_integers(rows: Vec<Vec<Scalar>>, position: u64) -> bool {
+    for row in rows { if !row[position].is_exact_int64() { return false } }
+    true
+}
+
+priv fn bind_field(node: SourceNode, decoded: DecodedTable, positions: std.BTreeMap<str, u64>) -> FieldBinding fails { SourceUnavailable } {
+    let .Some(source) = attribute_text(node.attributes, "source_column") else { fail unavailable("source_column_missing") }
+    let .Some(position) = positions.get_cloned(source) else { fail unavailable("source_column_missing") }
+    let declared = std.text.ascii_lower_str(attribute_text(node.attributes, "tmdl_data_type") ?? "").clone()
+    let actual = decoded.types[position].clone()
+    let .Some(expected) = expected_type(declared, actual) else { fail unavailable("column_type_unsupported") }
+    let original = ""
+    if actual is "date" | "datetimezone" && expected == "datetime" {
+        original = actual
+    } else if actual != expected {
+        let narrowed = actual == "number" && expected == "int64" && holds_exact_integers(decoded.rows, position)
+        if !narrowed { fail unavailable("column_type_mismatch") }
+    }
+    let is_key = false
+    if node.attributes.get_view("is_key") is .Some(flag) { is_key = flag is .Bool { value: true } }
+    FieldBinding { name: node.name.clone(), source, position, original, is_key }
+}
+
+priv fn check_bindings(bindings: Vec<FieldBinding>) fails { SourceUnavailable } {
+    if bindings.is_empty() { fail unavailable("source_columns_undeclared") }
+    let sources = std.BTreeSet.new<str>()
+    let names = std.BTreeSet.new<str>()
+    for binding in bindings {
+        if !sources.insert(binding.source.clone()) || !names.insert(binding.name.clone()) { fail identity_conflict() }
+    }
+    for binding in bindings { if binding.name != binding.source && sources.contains(binding.name) { fail identity_conflict() } }
+}
+
+priv fn check_key(rows: Vec<Vec<Scalar>>, position: u64) fails { SourceUnavailable } {
+    let seen = std.BTreeSet.new<str>()
+    for row in rows {
+        if row[position] is .Null { fail unavailable("key_violation") }
+        let .Some(key) = row[position].to_key_string() else { fail unavailable("key_violation") }
+        if !seen.insert(key) { fail unavailable("key_violation") }
+    }
+}
+
+priv fn bound_cell(cell: Scalar, original: str) -> Scalar {
+    if original == "date" { if cell is .Date { day } { return .DateTime { at: midnight(day) } } }
+    if original == "datetimezone" { if cell is .DateTimeZone { at } { return .DateTime { at: local_moment(at) } } }
+    cell.clone()
+}
+
+priv fn bind_dataset(table: SourceNode, decoded: DecodedTable) -> BoundTable fails { SourceUnavailable } {
+    let positions = std.BTreeMap.new<str, u64>()
+    for i in 0..decoded.columns.len() { positions.insert(decoded.columns[i].clone(), i) }
+    check_identities(table, decoded.columns)?
+    let bindings: Vec<FieldBinding> = []
+    for node in table.children {
+        if node.origin_tag == "column" && node.kind == .Field { bindings.push(bind_field(node, decoded, positions)?) }
+    }
+    check_bindings(bindings)?
+    for binding in bindings { if binding.is_key { check_key(decoded.rows, binding.position)? } }
+    let columns: Vec<str> = []
+    let chosen: Vec<u64> = []
+    let aliases = std.BTreeMap.new<str, str>()
+    for i in 0..bindings.len() {
+        columns.push(bindings[i].source.clone())
+        chosen.push(i)
+    }
+    for i in 0..bindings.len() {
+        if bindings[i].name == bindings[i].source { continue }
+        aliases.insert(bindings[i].name.clone(), bindings[i].source.clone())
+        columns.push(bindings[i].name.clone())
+        chosen.push(i)
+    }
+    let types: Vec<str> = []
+    let whole_day_columns = std.BTreeSet.new<str>()
+    for i in 0..chosen.len() {
+        let original = bindings[chosen[i]].original.clone()
+        if original == "date" { whole_day_columns.insert(columns[i].clone()) }
+        types.push(if original.is_empty() { decoded.types[bindings[chosen[i]].position].clone() } else { "datetime" })
+    }
+    let rows: Vec<Vec<Scalar>> = []
+    for row in decoded.rows {
+        let cells: Vec<Scalar> = []
+        for index in chosen { cells.push(bound_cell(row[bindings[index].position], bindings[index].original)) }
+        rows.push(cells)
+    }
+    BoundTable { name: table.name.clone(), columns, types, rows, aliases, whole_day_columns }
+}
+
+priv fn concatenate(mut parts: Vec<DecodedTable>) -> DecodedTable fails { SourceUnavailable } {
+    if parts.is_empty() { fail unavailable("partition_schema_mismatch") }
+    for part in parts {
+        if part.columns != parts[0].columns || part.types != parts[0].types { fail unavailable("partition_schema_mismatch") }
+    }
+    let combined = std.mem.replace(mut parts[0], DecodedTable { columns: [], types: [], rows: [] })
+    for i in 1..parts.len() {
+        for r in 0..parts[i].rows.len() {
+            let row: Vec<Scalar> = std.mem.replace(mut parts[i].rows[r], [])
+            combined.rows.push(row)
+        }
+    }
+    combined
+}

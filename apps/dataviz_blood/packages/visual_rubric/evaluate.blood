@@ -1,0 +1,137 @@
+namespace dv.visual_rubric
+
+priv const EQUIVALENCE_THRESHOLD: f64 = 95.0
+priv const BLOCKED_CAUSE: str = "sin payload ejecutable (caso blocked en el corpus)"
+
+priv struct Verdict {
+    verdict: str
+    causes: Vec<str>
+}
+
+priv fn case_report(
+    case_id: str,
+    dimensions: Vec<Score>,
+    intrinsic: Option<f64>,
+    fidelity: Option<f64>,
+    verdict: Verdict,
+    breaches: std.json.Value,
+) -> std.json.Value {
+    let scores = std.json.object()
+    for dimension in dimensions { scores.push(dimension.dimension, score_json(dimension)) }
+    let out = std.json.object()
+    out.push("case_id", string(case_id))
+    out.push("dimensions", scores.finish())
+    out.push("score_intrinseco", optional_float(intrinsic))
+    out.push("score_fidelidad", optional_float(fidelity))
+    out.push("verdict", string(verdict.verdict))
+    out.push("causes", strings(verdict.causes))
+    out.push("p0_breaches", breaches)
+    out.finish()
+}
+
+priv fn blocked_case(case_id: str) -> std.json.Value {
+    let names: Vec<str> = ["layout", "densidad", "color", "titulos", "interaccion", FIDELITY]
+    let dimensions = [unscored(name, "not_evaluable", BLOCKED_CAUSE) for name in names]
+    let verdict = Verdict { verdict: "blocked", causes: [BLOCKED_CAUSE.clone()] }
+    case_report(case_id, dimensions, .None, .None, verdict, json_list([]))
+}
+
+priv fn observed_text(owner: std.json.Value, key: str) -> str {
+    let .Some(value) = owner.get_view(key) else { return "None" }
+    match value {
+        .Null => "None",
+        .Bool { value: flag } => if flag { "True" } else { "False" },
+        .Number { value: number } => number_text(number.text),
+        .Str { value: text } => text.clone(),
+        .List { .. } | .Object { .. } => "",
+    }
+}
+
+priv fn observed_items(observations: std.json.Value, key: str) -> std.json.Value {
+    let .Some(items) = observations.get_view(key) else { return json_list([]) }
+    items.to_owned()
+}
+
+priv fn breach_cause(breaches: std.json.Value) -> str {
+    let types = std.BTreeMap.new<str, ()>()
+    for i in 0..breaches.len() {
+        if breaches.at_view(i) is .Some(breach) { types.insert(observed_text(breach, "type"), ()) }
+    }
+    let names = std.text.join(types.keys_cloned(), ", ")
+    "brechas P0 (${breaches.len()}) que impiden la equivalencia de diseño: $names; sólo el usuario puede aceptarlas por demo (D040)"
+}
+
+priv fn reduction_cause(reductions: std.json.Value, observations: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    for i in 0..reductions.len() {
+        if reductions.at_view(i) is .Some(entry) {
+            parts.push("${observed_text(entry, "visual")}=${observed_text(entry, "ratio")}")
+        }
+    }
+    let median_text = observed_text(observations, "marks_ratio_median")
+    let detail = std.text.join(parts, ", ")
+    "marks_ratio_median=$median_text; reducciones de marcas clasificadas como approximation ($detail) requieren revisión manual o aceptación explícita por demo (D040)"
+}
+
+priv fn weakness_cause(score: f64, observations: std.json.Value) -> str {
+    let weak: Vec<str> = []
+    for key in weight_keys() {
+        let .Some(observed) = observations.get_view(key) else { continue }
+        if observed.as_f64() is .Some(value) && value < 1.0 { weak.push("$key=${float_text(value)}") }
+    }
+    let detail = if weak.is_empty() { "ninguno identificado" } else { std.text.join(weak, ", ") }
+    "fidelidad ${float_text(score)} por debajo del umbral de equivalencia de diseño ${float_text(EQUIVALENCE_THRESHOLD)}; componentes débiles: $detail; sólo el usuario puede aceptar la brecha por demo (D040)"
+}
+
+priv fn fidelity_verdict(score: f64, observations: std.json.Value, breaches: std.json.Value) -> Verdict {
+    if breaches.len() > 0 { return Verdict { verdict: "partial", causes: [breach_cause(breaches)] } }
+    let reductions = observed_items(observations, "mark_density_reductions")
+    if reductions.len() > 0 {
+        return Verdict { verdict: "partial", causes: [reduction_cause(reductions, observations)] }
+    }
+    if score >= EQUIVALENCE_THRESHOLD { return Verdict { verdict: "design_equivalence", causes: [] } }
+    Verdict { verdict: "partial", causes: [weakness_cause(score, observations)] }
+}
+
+priv fn intrinsic_score(dimensions: Vec<Score>) -> Option<f64> fails { dv.visual_similarity.Rejected } {
+    let scores: Vec<f64> = []
+    for dimension in dimensions {
+        if dimension.score is .Some(score) { scores.push(score) }
+    }
+    let .Some(average) = mean(scores) else { return .None }
+    .Some(py_round(average, 2)?)
+}
+
+priv fn evaluate_case(case_id: str, payload: std.json.Value, reference: std.json.Value, mut work: Work) -> std.json.Value fails { dv.visual_similarity.Rejected } {
+    if payload.len() == 0 { return blocked_case(case_id) }
+    let absent = std.json.Value.Null
+    let plan = member(payload, "plan", "invalid_plan")? ?? absent
+    let visuals = listed(plan, "visuals", "invalid_visuals")? ?? absent
+    let interactions = listed(plan, "interactions", "invalid_interactions")? ?? absent
+    let marks = results_visuals(payload)?
+    let layout = score_layout(visuals, mut work)?
+    let density = score_density(visuals, marks, mut work)?
+    let color = score_color(visuals, mut work)?
+    let titles = score_titles(visuals, mut work)?
+    let interaction = score_interaction(visuals, interactions, mut work)?
+    let fidelity = score_fidelity(reference, payload, mut work)?
+
+    let breaches = json_list([])
+    let verdict = Verdict { verdict: "requires_manual_review", causes: [] }
+    if fidelity.score is .Some(score) {
+        breaches = observed_items(fidelity.observations, "p0_breaches")
+        verdict = fidelity_verdict(score, fidelity.observations, breaches)
+    } else {
+        verdict.causes.push(fidelity.cause.clone() ?? "fidelidad no evaluable")
+    }
+    let intrinsic: Vec<Score> = [layout.clone(), density.clone(), titles.clone(), interaction.clone()]
+    for dimension in intrinsic {
+        if dimension.status == "not_evaluable" {
+            let cause = dimension.cause.clone() ?? ""
+            verdict.causes.push("${dimension.dimension}: $cause")
+        }
+    }
+    let average = intrinsic_score(intrinsic)?
+    let fidelity_score = fidelity.score
+    case_report(case_id, [layout, density, color, titles, interaction, fidelity], average, fidelity_score, verdict, breaches)
+}

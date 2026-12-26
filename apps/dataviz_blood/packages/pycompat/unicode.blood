@@ -1,0 +1,177 @@
+namespace dv.pycompat
+
+priv fn find_range(table: [u32], width: u64, code: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = table.len() / width
+    while low < high {
+        let middle = (low + high) / 2
+        if code < table[middle * width] {
+            high = middle
+        } else if code > table[middle * width + 1] {
+            low = middle + 1
+        } else {
+            return .Some(middle * width)
+        }
+    }
+    .None
+}
+
+priv fn in_ranges(code: u32, table: [u32]) -> bool {
+    let .Some(at) = find_range(table, 3, code) else { return false }
+    (code - table[at]) % table[at + 2] == 0
+}
+
+priv fn find_key(keys: [u32], code: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if code < keys[middle] {
+            high = middle
+        } else if code > keys[middle] {
+            low = middle + 1
+        } else {
+            return .Some(middle)
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_lower(c: u32) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_ascii_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_ascii_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+@overflow(wrap)
+priv fn shifted(code: u32, delta: u32) -> u32 { code + delta }
+
+priv fn push_code(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) { out.push_char(c) }
+}
+
+pub fn is_printable(c: u32) -> bool { find_range(NON_PRINTABLE, 2, c).is_none() }
+
+pub fn is_space(c: u32) -> bool {
+    (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x20) || c == 0x85 || c == 0xa0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn is_alnum(c: u32) -> bool {
+    if c < 128 { return is_ascii_lower(c) || is_ascii_upper(c) || is_ascii_digit(c) }
+    find_range(ALNUM, 2, c).is_some()
+}
+
+pub fn is_digit(c: u32) -> bool { find_range(DIGIT, 2, c).is_some() }
+
+pub fn decimal(c: u32) -> Option<u32> {
+    let .Some(at) = find_range(DECIMAL, 3, c) else { return .None }
+    .Some(DECIMAL[at + 2] + c - DECIMAL[at])
+}
+
+pub fn is_alpha(c: u32) -> bool {
+    if c < 128 { return is_ascii_lower(c) || is_ascii_upper(c) }
+    is_alnum(c) && !in_ranges(c, NUMERIC_NON_ALPHA)
+}
+
+pub fn is_numeric(c: u32) -> bool {
+    if c < 128 { return is_ascii_digit(c) }
+    in_ranges(c, NUMERIC)
+}
+
+priv fn is_cased(c: u32) -> bool {
+    if c < 128 { return is_ascii_lower(c) || is_ascii_upper(c) }
+    in_ranges(c, CASED)
+}
+
+pub fn is_lower(text: str) -> bool {
+    let found = false
+    for c in text.chars() {
+        if !is_cased(c) { continue }
+        found = true
+        if !(if c < 128 { is_ascii_lower(c) } else { in_ranges(c, LOWERCASE) }) { return false }
+    }
+    found
+}
+
+pub fn is_upper(text: str) -> bool {
+    let found = false
+    for c in text.chars() {
+        if !is_cased(c) { continue }
+        found = true
+        if !(if c < 128 { is_ascii_upper(c) } else { in_ranges(c, UPPERCASE) }) { return false }
+    }
+    found
+}
+
+priv fn append_mapping(mut out: str, c: u32, deltas: [u32], keys: [u32], texts: [str]) {
+    if find_range(deltas, 4, c) is .Some(at) && (c - deltas[at]) % deltas[at + 2] == 0 {
+        push_code(mut out, shifted(c, deltas[at + 3]))
+    } else if find_key(keys, c) is .Some(at) {
+        out.push(texts[at])
+    } else {
+        push_code(mut out, c)
+    }
+}
+
+pub fn upper(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 128 {
+            push_code(mut out, if is_ascii_lower(c) { c - 32 } else { c })
+        } else {
+            append_mapping(mut out, c, UPPER, UPPER_MANY_KEYS, UPPER_MANY_TEXT)
+        }
+    }
+    out
+}
+
+priv fn cased_before(text: str, end: u64) -> bool {
+    let at = end
+    while at > 0 {
+        at = std.text.char_start_before(text, at)
+        let c = std.text.decode_char(text, at).c
+        if !in_ranges(c, CASE_IGNORABLE) { return is_cased(c) }
+    }
+    false
+}
+
+priv fn cased_after(text: str, start: u64) -> bool {
+    for c in text[start..].chars() {
+        if !in_ranges(c, CASE_IGNORABLE) { return is_cased(c) }
+    }
+    false
+}
+
+pub fn lower(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        let c: u32 = decoded.c
+        if c < 128 {
+            push_code(mut out, if is_ascii_upper(c) { c + 32 } else { c })
+        } else if c == 0x3a3 && cased_before(text, at) && !cased_after(text, next) {
+            push_code(mut out, 0x3c2)
+        } else {
+            append_mapping(mut out, c, LOWER, LOWER_MANY_KEYS, LOWER_MANY_TEXT)
+        }
+        at = next
+    }
+    out
+}
+
+pub fn casefold(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 128 {
+            push_code(mut out, if is_ascii_upper(c) { c + 32 } else { c })
+        } else if find_key(FOLD_MANY_KEYS, c) is .Some(at) {
+            out.push(FOLD_MANY_TEXT[at])
+        } else if find_range(FOLD, 3, c) is .Some(at) {
+            push_code(mut out, shifted(c, FOLD[at + 2]))
+        } else {
+            push_code(mut out, c)
+        }
+    }
+    out
+}

@@ -1,0 +1,177 @@
+namespace dv.service_motion_check
+
+priv const NANOS_PER_SECOND: u64 = 1000000000
+
+priv struct Outcome {
+    prepared: dv.service_motion.PreparedMotion
+    problem: str
+    metadata: std.json.Value
+    elapsed: u64
+}
+
+priv fn problem_of(outcome: Result<std.json.Value, dv.service_core.ServiceError>) -> str {
+    match outcome {
+        .Ok(_) => "",
+        .Err(problem) => problem.message.clone(),
+    }
+}
+
+priv fn attempt(options: dv.service_motion.MotionWorkerOptions, render: bool) -> Outcome
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    provide { dv.service_motion.MotionMemory } {
+        provide { dv.service_motion.ProcessRunner } {
+            let worker = dv.service_motion.MotionWorker.open(options)?
+            let prepared = prepare(worker)?
+            let started = std.sys.Clock.now()
+            let outcome: Result<std.json.Value, dv.service_core.ServiceError> = try worker.execute(prepared.job_id, render)
+            let elapsed = std.sys.Clock.now() - started
+            Outcome { prepared: prepared.clone(), problem: problem_of(outcome), metadata: worker.metadata(prepared.job_id)?, elapsed }
+        }
+    }
+}
+
+priv fn failed_build(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    let outcome = attempt(options(root, "fail"), false)?
+    let expected = "FFrames no pudo compilar offline/locked; revisar dependencias locales"
+    same(outcome.problem, expected, "a failed build")?
+    same(text_field(outcome.metadata, "status"), "failed", "a failed build status")?
+    same(text_field(outcome.metadata, "error"), expected, "a failed build error")?
+    same(read("${outcome.prepared.directory}/build.log")?, "fake compile error\n", "the build log")?
+}
+
+priv fn timed_out(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    let timeouts = dv.service_motion.MotionTimeouts { build_ms: 2000, ..dv.service_motion.MotionTimeouts.standard() }
+    let outcome = attempt(dv.service_motion.MotionWorkerOptions { timeouts, ..options(root, "sleep") }, false)?
+    same(outcome.problem, "FFrames excedió el tiempo de ejecución", "a build timeout")?
+    same(text_field(outcome.metadata, "status"), "failed", "a build timeout status")?
+    ensure(outcome.elapsed >= 2 * NANOS_PER_SECOND && outcome.elapsed < 12 * NANOS_PER_SECOND, "a build timeout took ${outcome.elapsed} ns")?
+    let marker = "$root/sleep.pid"
+    ensure_ended(await_child(marker), "a build timeout")?
+    std.sys.Fs.remove(marker) catch { _ => fail failed("cannot remove the child marker") }
+}
+
+priv fn flooded(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    let outcome = attempt(dv.service_motion.MotionWorkerOptions { max_output_bytes: 1024, ..options(root, "flood") }, false)?
+    same(outcome.problem, "FFrames excedió el límite de salida", "output beyond the budget")?
+    same(text_field(outcome.metadata, "status"), "failed", "output beyond the budget status")?
+}
+
+priv fn environments(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    let _ = attempt(options(root, "env"), false)?
+    let inherited = "\n${read("$root/env.pid")?}"
+    ensure(inherited.contains("\nDATAVIZ_FAKE_MODE=env\n"), "the inherited environment lost the build variables")?
+    ensure(inherited.contains("\nPATH="), "the inherited environment lost PATH")?
+    let exact = dv.service_motion.MotionWorkerOptions { inherit_environment: false, ..options(root, "env") }
+    let _ = attempt(exact, false)?
+    let limited = "\n${read("$root/env.pid")?}"
+    ensure(limited.contains("\nDATAVIZ_FAKE_MODE=env\n"), "the exact environment lost the build variables")?
+    ensure(!limited.contains("\nPATH=") && !limited.contains("\nHOME="), "the exact environment inherited variables")?
+}
+
+priv fn rendered(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    let outcome = attempt(options(root, "work"), true)?
+    same(outcome.problem, "", "a full render")?
+    same(text_field(outcome.metadata, "status"), "completed", "a full render status")?
+    same(read("${outcome.prepared.directory}/out.mp4")?, "fake video", "the rendered video")?
+    same(read("${outcome.prepared.directory}/inspection.json")?, "{}\n", "the inspection report")?
+}
+
+priv fn cancelled(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    provide { dv.service_motion.MotionMemory } {
+        provide { dv.service_motion.ProcessRunner } {
+            let worker = dv.service_motion.MotionWorker.open(options(root, "sleep"))?
+            let prepared = prepare(worker)?
+            let marker = "$root/sleep.pid"
+            scope {
+                let running: std.tasks.Task<std.json.Value, dv.service_core.ServiceError> = fork { worker.execute(prepared.job_id, false)? }
+                let pid = await_child(marker)
+                let started = std.sys.Clock.now()
+                let stopped: Result<std.json.Value, dv.service_core.ServiceError> = try worker.cancel(prepared.job_id)
+                let outcome = std.tasks.Task.join<std.json.Value, dv.service_core.ServiceError>(move running)
+                let elapsed = std.sys.Clock.now() - started
+                same(problem_of(stopped), "", "a cancellation")?
+                same(problem_of(outcome), "job cancelado", "a cancelled execution")?
+                ensure(elapsed < 8 * NANOS_PER_SECOND, "a cancellation took $elapsed ns")?
+                ensure_ended(pid, "a cancellation")?
+            }
+            let metadata = worker.metadata(prepared.job_id)?
+            same(text_field(metadata, "status"), "cancelled", "a cancelled status")?
+            std.sys.Fs.remove(marker) catch { _ => fail failed("cannot remove the child marker") }
+        }
+    }
+}
+
+priv fn aborted(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    provide { dv.service_motion.MotionMemory } {
+        provide { dv.service_motion.ProcessRunner } {
+            let worker = dv.service_motion.MotionWorker.open(options(root, "sleep"))?
+            let prepared = prepare(worker)?
+            let marker = "$root/sleep.pid"
+            let pid = ""
+            let started = std.sys.Clock.now()
+            scope {
+                let running: std.tasks.Task<std.json.Value, dv.service_core.ServiceError> = fork { worker.execute(prepared.job_id, false)? }
+                pid = await_child(marker)
+                std.tasks.Task.cancel<std.json.Value, dv.service_core.ServiceError>(move running)
+            }
+            ensure(std.sys.Clock.now() - started < 20 * NANOS_PER_SECOND, "an aborted execution kept its scope open")?
+            ensure_ended(pid, "an aborted execution")?
+            let again: Result<std.json.Value, dv.service_core.ServiceError> = try worker.execute(prepared.job_id, false)
+            same(problem_of(again), "el job no está preparado; use retry o regenerate", "the slot of an aborted execution")?
+        }
+    }
+}
+
+priv fn check(root: str)
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { CheckFailed, dv.service_core.ServiceError } {
+    install(root)?
+    failed_build(root)?
+    timed_out(root)?
+    flooded(root)?
+    environments(root)?
+    rendered(root)?
+    cancelled(root)?
+    aborted(root)?
+}
+
+priv fn verdict(root: str) -> str
+    needs { dv.service_motion.SnapshotAuthorizer, dv.service_motion.RenderApproval, dv.service_motion.MotionClock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    check(root) catch {
+        CheckFailed { what } => return what.clone(),
+        dv.service_core.ServiceError { message, detail, .. } => return "$message $detail",
+    }
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } {
+    let drawn: Option<std.Uuid> = try std.Uuid.v4()
+    let .Some(id) = drawn else {
+        std.sys.Stdio.eprintln("failed: no random source")
+        return 1
+    }
+    let root = "/tmp/dataviz-motion-${id.text()}"
+    let problem = provide { std.tasks.Tasks = std.tasks.PoolTasks, Gate } { verdict(root) }
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(root)
+    if problem.is_empty() {
+        std.sys.Stdio.eprintln("service_motion checks passed")
+        return 0
+    }
+    std.sys.Stdio.eprintln("failed: $problem")
+    1
+}

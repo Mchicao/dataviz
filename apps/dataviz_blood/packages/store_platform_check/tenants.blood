@@ -1,0 +1,54 @@
+namespace dv.store_platform_check
+
+priv const TENANTS: u64 = 12
+priv const ROUNDS: u64 = 5
+
+priv fn work_as(own: Seed, foreign: Seed) needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    for round in 0..ROUNDS {
+        let queued = dv.store_platform.enqueue_job(job(own, "job-$round", own.version)?)?
+        expect(queued.created && queued.job.tenant_id == own.tenant, "a job stays in its tenant")?
+        dv.store_platform.consume_api_request(own.tenant, "person", 1)?
+        refused(try dv.store_platform.get_job(foreign.tenant, queued.job.id), 404, "")?
+        expect(!dv.store_platform.can_read_version(own.tenant, "human:author", foreign.version)?, "a foreign version is hidden")?
+        let seen = read_text(
+            own.tenant,
+            "SELECT (SELECT count(*) FROM jobs WHERE tenant_id=$$1)::text || '/' || (SELECT max(request_count) FROM api_principal_usage WHERE tenant_id=$$1 AND bucket_kind='day')::text",
+            [sql.text(own.tenant)],
+        )?
+        expect(seen == "${round + 1}/${round + 1}", "a tenant counts only its own rows")?
+    }
+    expect(dv.store_platform.count_jobs_by_status(own.tenant, "PENDING")? == ROUNDS.cast_signed(), "every job waits in its own queue")?
+}
+
+priv fn work_alone(config: sql.pg.PoolConfig, seeds: Vec<Seed>, start: u64) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), dv.service_core.ServiceError> = try {
+        provide { sql.pg.Open(config) } {
+            try {
+                for step in 0..seeds.len() / 4 {
+                    let at = start + step * 4
+                    work_as(seeds[at], seeds[(at + 1) % seeds.len()])?
+                }
+            }
+        }
+    } catch { problem => .Err(dv.store.failed(problem)) }
+    match outcome {
+        .Ok(_) => "ok"
+        .Err(problem) => "${problem.status} ${problem.message} ${problem.detail}"
+    }
+}
+
+priv fn many_tenants_at_once(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let seeds: Vec<Seed> = []
+    for _ in 0..TENANTS { seeds.push(seed_untouched()?) }
+    let outcomes = scope {
+        let a: std.tasks.Task<str, std.tasks.NoError> = fork { work_alone(config, seeds, 0) }
+        let b: std.tasks.Task<str, std.tasks.NoError> = fork { work_alone(config, seeds, 1) }
+        let c: std.tasks.Task<str, std.tasks.NoError> = fork { work_alone(config, seeds, 2) }
+        let d: std.tasks.Task<str, std.tasks.NoError> = fork { work_alone(config, seeds, 3) }
+        [
+            (std.tasks.Task.join<str, std.tasks.NoError>(move a)).ok() ?? "", (std.tasks.Task.join<str, std.tasks.NoError>(move b)).ok() ?? "",
+            (std.tasks.Task.join<str, std.tasks.NoError>(move c)).ok() ?? "", (std.tasks.Task.join<str, std.tasks.NoError>(move d)).ok() ?? "",
+        ]
+    }
+    for outcome in outcomes { expect(outcome == "ok", "many tenants at once: $outcome")? }
+}

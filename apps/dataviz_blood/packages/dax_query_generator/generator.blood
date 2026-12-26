@@ -1,0 +1,113 @@
+namespace dv.dax_query_generator
+
+priv fn add_column(mut columns: Vec<str>, mut seen: std.BTreeMap<str, ()>, entity: str, name: str, mapping: std.BTreeMap<(str, str), str>) {
+    let resolved = mapping.get_cloned((entity.clone(), name.clone())) ?? name.clone()
+    let reference = column(entity, resolved)
+    if !seen.contains(reference) {
+        seen.insert(reference.clone(), ())
+        columns.push(move reference)
+    }
+}
+
+priv fn grouping(v: Visual, mapping: std.BTreeMap<(str, str), str>) -> Vec<str> {
+    let columns: Vec<str> = []
+    let seen = std.BTreeMap.new<str, ()>()
+    if v.query is .Some(q) {
+        for expr in q.groups {
+            if expr.kind != "field_ref" { continue }
+            if expr.entity.is_empty() {
+                add_column(mut columns, mut seen, q.source, expr.name, mapping)
+            } else {
+                add_column(mut columns, mut seen, expr.entity, expr.name, mapping)
+            }
+        }
+    }
+    for role in v.roles {
+        if role.0 == "value" || !role.1.starts_with("entity:") { continue }
+        let path: view str = role.1[7..]
+        let end = path.len()
+        while end > 0 && path.byte(end - 1) != '.' { end -= 1 }
+        if end > 1 && end < path.len() {
+            add_column(mut columns, mut seen, path[..end - 1], path[end..], mapping)
+        }
+    }
+    columns
+}
+
+priv fn period_bounds(col: str, period: str) -> (str, str) fails { Skip } {
+    match period {
+        "day" => (col.clone(), "($col + 1)"),
+        "week" => ("($col - WEEKDAY($col, 2) + 1)", "(__g0_start + 7)"),
+        "month" => ("DATE(YEAR($col), MONTH($col), 1)", "EDATE(__g0_start, 1)"),
+        "quarter" => ("DATE(YEAR($col), 1 + 3 * INT((MONTH($col) - 1) / 3), 1)", "EDATE(__g0_start, 3)"),
+        "year" => ("DATE(YEAR($col), 1, 1)", "DATE(YEAR(__g0_start) + 1, 1, 1)"),
+        _ => fail Skip {},
+    }
+}
+
+priv fn filtered_table(base: str, filters: Vec<str>) -> str {
+    if filters.is_empty() { return base.clone() }
+    "CALCULATETABLE($base, ${std.text.join(filters, ", ")})"
+}
+
+priv fn forecast_dax(v: Visual, measure: str, filters: Vec<str>) -> Option<str> fails { Skip } {
+    let .Some(f) = v.forecast else { return .None }
+    let .Some(q) = v.query else { return .None }
+    if q.groups.len() != 1 { return .None }
+    let expr = q.groups[0]
+    if expr.kind != "field_ref" || expr.name != f.time_field { return .None }
+    let entity = if expr.entity.is_empty() { q.source.clone() } else { expr.entity.clone() }
+    let col = column(entity, expr.name)
+    let bounds = period_bounds(col, f.period)?
+    let periods = filtered_table("DISTINCT(SELECTCOLUMNS(${quote(entity)}, \"__g0_period\", ${bounds.0}))", filters)
+    let vars = if f.ignore_last != 0 {
+        "VAR __g0_all_periods = $periods VAR __g0_periods = TOPN(MAX(0, COUNTROWS(__g0_all_periods) - ${f.ignore_last}), __g0_all_periods, [__g0_period], ASC)"
+    } else { "VAR __g0_periods = $periods" }
+    let conditions = filters.clone()
+    conditions.push("FILTER(ALL($col), $col >= __g0_start && $col < ${bounds.1})")
+    let value = "CALCULATE([$measure], ${std.text.join(conditions, ", ")})"
+    .Some("EVALUATE $vars RETURN SELECTCOLUMNS(ADDCOLUMNS(__g0_periods, \"__g0_value\", VAR __g0_start = [__g0_period] RETURN $value), \"${f.time_field}\", [__g0_period], \"value\", [__g0_value])")
+}
+
+priv fn visual_dax(v: Visual, measure: str, mapping: std.BTreeMap<(str, str), str>, mut work: dv.dax_oracle.Work) -> str fails { Skip, dv.dax_oracle.Rejected } {
+    let filters: Vec<str> = []
+    if v.query is .Some(q) {
+        for pred in q.filters { filters.push(condition(pred, q.source, mut work)?) }
+    }
+    if forecast_dax(v, measure, filters)? is .Some(dax) { return dax.clone() }
+    let value = if filters.is_empty() { "[$measure]" } else { "CALCULATE([$measure], ${std.text.join(filters, ", ")})" }
+    let columns = grouping(v, mapping)
+    if columns.is_empty() { return "EVALUATE ROW(\"value\", $value)" }
+    let end = columns[0].find("[") ?? columns[0].len()
+    let base = filtered_table(columns[0][..end].clone(), filters)
+    "EVALUATE SUMMARIZE($base, ${std.text.join(columns, ", ")}, \"value\", $value)"
+}
+
+priv fn resolve(v: Visual, known: std.BTreeMap<str, ()>) -> Option<str> {
+    for pair in v.roles {
+        if pair.0 == "value" && pair.1.starts_with("measure:") && known.contains(pair.1[8..]) {
+            return .Some(pair.1[8..].clone())
+        }
+    }
+    if v.query is .Some(q) {
+        for expr in q.select {
+            if expr.kind == "measure_ref" && known.contains(expr.name) { return .Some(expr.name.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn generate(visuals: Vec<Visual>, known: std.BTreeMap<str, ()>, mapping: std.BTreeMap<(str, str), str>, mut work: dv.dax_oracle.Work) -> std.json.Value fails { dv.dax_oracle.Rejected } {
+    let items = std.buf.new<std.json.Value>()
+    for v in visuals {
+        work.tick()?
+        let .Some(measure) = resolve(v, known) else { continue }
+        let dax = visual_dax(v, measure, mapping, mut work) catch { Skip { .. } => continue, _ => ? }
+        let out = std.json.object()
+        out.push("visual_id", .Str(v.name.clone()))
+        out.push("measure", .Str(measure.clone()))
+        out.push("dax", .Str(dax.clone()))
+        items.push(out.finish())
+    }
+    .List(items)
+}

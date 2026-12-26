@@ -1,0 +1,273 @@
+namespace dv.fidelity_gate
+
+priv const CLOCK: i64 = 1786320000000000
+priv const LIVE: str = "{\"visual_id\":\"v1\",\"policy\":\"requires_marks\",\"row_count\":1,\"mark_count\":1,\"error\":\"\"}"
+priv const DEGRADED: str = "{\"category\":\"c\",\"element_id\":\"e1\",\"reason\":\"r\",\"source_ref\":\"s\",\"severity\":\"info\",\"waiver_id\":\"\"}"
+priv const COMPARED: str = "{\"page_id\":\"p1\",\"status\":\"passed\"}"
+
+priv fn hashes() -> str {
+    "{\"source\":\"${"a".repeat(64)}\",\"dataset\":\"${"b".repeat(64)}\",\"ir\":\"${"c".repeat(64)}\",\"render_plan\":\"${"d".repeat(64)}\"}"
+}
+
+priv fn good() -> str {
+    "{\"protocol\":\"$PROTOCOL\",\"report\":{\"total\":1,\"unsupported\":0,\"manual_review\":0,\"accepted\":false},\"evidence\":{\"hashes\":${hashes()},\"expected_hashes\":${hashes()},\"captured_at\":\"2026-08-09T20:00:00-04:00\"},\"liveness\":[$LIVE],\"degradations\":[$DEGRADED],\"comparisons\":[$COMPARED],\"now\":\"2026-08-10T00:00:00+00:00\",\"max_evidence_age_micros\":86400000000}"
+}
+
+priv fn swap(text: str, from: str, to: str) -> str {
+    let at = text.find(from) catch { std.NotFound { .. } => return "marker not found: $from" }
+    "${text[..at]}$to${text[at + from.len()..]}"
+}
+
+priv fn changed(from: str, to: str) -> str { swap(good(), from, to) }
+
+priv fn answer(text: str) -> str fails { std.Malformed } { run(text, CLOCK).to_str()? }
+
+priv fn verify_error(text: str, code: str, message: str) fails { std.Malformed } {
+    let actual = answer(text)?
+    assert actual == "{\"protocol\":\"dataviz.fidelity_gate.v1\",\"status\":\"error\",\"code\":\"$code\",\"message\":\"$message\"}"
+}
+
+priv fn verify_internal(text: str) fails { std.Malformed } { verify_error(text, "error", "fidelity gate failed")? }
+
+priv fn verify_bounds(text: str) fails { std.Malformed } { verify_error(text, "bounds", "request exceeded resource budget")? }
+
+priv fn verify_invalid(text: str, message: str) fails { std.Malformed } { verify_error(text, "invalid_input", message)? }
+
+priv fn verify_decision(text: str, status: str, blockers: str, pending: str, warnings: str, count: u64) fails { std.Malformed } {
+    let actual = answer(text)?
+    let expected = "{\"protocol\":\"dataviz.fidelity_gate.v1\",\"status\":\"ok\",\"decision\":{\"status\":\"$status\",\"accepted\":${status == "accepted"},\"blockers\":[$blockers],\"pending\":[$pending],\"warnings\":[$warnings],\"degradation_count\":$count,\"metadata\":{\"source_report_accepted\":false}}}"
+    assert actual == expected
+}
+
+priv fn verify_blocked(from: str, to: str, blockers: str) fails { std.Malformed } {
+    verify_decision(changed(from, to), "blocked", blockers, "", "", 1)?
+}
+
+test "clean evidence is accepted" { verify_decision(good(), "accepted", "", "", "", 1)? }
+
+test "the request and its parts have closed shapes" {
+    verify_internal("[]")?
+    verify_internal(changed("gate.v1", "gate.v2"))?
+    verify_internal(changed("\"now\":", "\"when\":"))?
+    verify_internal(changed("\"now\":", "\"extra\":1,\"now\":"))?
+    verify_internal(changed("\"total\":1", "\"total\":1,\"x\":1"))?
+    verify_internal(changed("\"report\":{", "\"report\":[],\"x\":{"))?
+    verify_internal(changed("\"captured_at\":", "\"captured\":"))?
+    verify_internal(changed("\"captured_at\":", "\"x\":1,\"captured_at\":"))?
+    verify_internal(changed("\"row_count\":1,", ""))?
+    verify_internal(changed("\"category\":\"c\",", ""))?
+    verify_internal(changed("\"page_id\":\"p1\",", ""))?
+    for key in ["liveness", "degradations", "comparisons"] {
+        verify_internal(changed("\"$key\":[", "\"$key\":null,\"$key\":["))?
+        verify_internal(changed("\"$key\":[", "\"$key\":[1,"))?
+    }
+}
+
+test "scalars keep their exact types" {
+    for key in ["total", "unsupported", "manual_review"] {
+        for bad in ["-1", "1.0", "\"1\"", "null", "true", "18446744073709551616", "-0", "1e0"] {
+            let current = if key == "total" { "1" } else { "0" }
+            verify_internal(changed("\"$key\":$current", "\"$key\":$bad"))?
+        }
+    }
+    verify_internal(changed("\"accepted\":false", "\"accepted\":0"))?
+    for key in ["row_count", "mark_count"] {
+        for bad in ["-1", "1.0", "null"] { verify_internal(changed("\"$key\":1", "\"$key\":$bad"))? }
+    }
+    for bad in ["1.0", "null", "\"1\"", "9223372036854775808"] { verify_internal(changed("86400000000", bad))? }
+    for bad in ["1", "false", "[]"] { verify_internal(changed("\"2026-08-10T00:00:00+00:00\"", bad))? }
+    verify_internal(changed("\"error\":\"\"", "\"error\":null"))?
+    verify_internal(changed("\"captured_at\":\"", "\"captured_at\":1,\"y\":\""))?
+}
+
+test "field rules name the broken part" {
+    verify_invalid(changed("\"visual_id\":\"v1\"", "\"visual_id\":\" \\u00a0\""), "visual_id is required")?
+    verify_invalid(changed("requires_marks", "requires"), "policy")?
+    for key in ["category\":\"c", "element_id\":\"e1", "reason\":\"r"] {
+        let name = key.split("\"")[0].clone()
+        verify_invalid(changed("\"$key\"", "\"$name\":\"\\t\""), "category, element_id and reason are required")?
+    }
+    verify_invalid(changed("\"severity\":\"info\"", "\"severity\":\"INFO\""), "severity")?
+    verify_invalid(changed("\"status\":\"passed\"", "\"status\":\"ok\""), "comparison status")?
+}
+
+test "evidence hashes must be present and well formed" {
+    let a = "a".repeat(64)
+    for name in ["source", "dataset", "ir", "render_plan"] {
+        verify_invalid(changed("\"$name\":", "\"$name.x\":"), "missing evidence hashes")?
+    }
+    for bad in ["a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64), ""] {
+        verify_invalid(changed(a, bad), "invalid SHA-256 evidence hash")?
+        verify_invalid(changed("\"source\":", "\"extra\":\"$bad\",\"source\":"), "invalid SHA-256 evidence hash")?
+    }
+    verify_bounds(changed("\"$a\"", "1"))?
+    verify_bounds(changed("\"$a\"", "null"))?
+    verify_internal(changed("\"hashes\":{", "\"hashes\":[],\"z\":{"))?
+    verify_internal(changed("\"hashes\":${hashes()}", "\"hashes\":[]"))?
+    verify_internal(changed("\"expected_hashes\":${hashes()}", "\"expected_hashes\":null"))?
+}
+
+test "expected hashes block when missing or different" {
+    let whole = "\"expected_hashes\":${hashes()}"
+    verify_blocked(whole, "\"expected_hashes\":{}", "\"expected hashes are missing\"")?
+    verify_blocked(whole, "\"expected_hashes\":{\"source\":\"${"A".repeat(64)}\"}", "\"missing expected hash: dataset\",\"missing expected hash: ir\",\"missing expected hash: render_plan\"")?
+    verify_blocked(whole, whole.replace("d".repeat(64), "e".repeat(64)), "\"hash mismatch: render_plan\"")?
+    verify_blocked(whole, whole.replace("}", ",\"more\":\"x\"}"), "\"hash mismatch: more\"")?
+    verify_blocked(whole, "\"expected_hashes\":{\"ir\":\"x\"}", "\"missing expected hash: dataset\",\"missing expected hash: render_plan\",\"missing expected hash: source\",\"hash mismatch: ir\"")?
+}
+
+test "a missing envelope blocks" {
+    let start = "\"evidence\":{\"hashes\":${hashes()},\"expected_hashes\":${hashes()},\"captured_at\":\"2026-08-09T20:00:00-04:00\"}"
+    verify_blocked(start, "\"evidence\":null", "\"evidence envelope is missing\"")?
+}
+
+test "evidence age is inclusive at both ends" {
+    let now = "\"now\":\"2026-08-10T00:00:00+00:00\""
+    verify_decision(changed(now, "\"now\":\"2026-08-11T00:00:00Z\""), "accepted", "", "", "", 1)?
+    verify_blocked(now, "\"now\":\"2026-08-11T00:00:00.000001Z\"", "\"evidence is stale\"")?
+    verify_blocked(now, "\"now\":\"2026-08-09T23:59:59.999999Z\"", "\"evidence timestamp is in the future\"")?
+    verify_blocked("86400000000", "-1", "\"evidence is stale\"")?
+    verify_decision(changed("86400000000", "0"), "accepted", "", "", "", 1)?
+}
+
+test "timestamps need a timezone and a valid form" {
+    let now = "2026-08-10T00:00:00+00:00"
+    let captured = "2026-08-09T20:00:00-04:00"
+    verify_invalid(changed(now, "tomorrow"), "now must be an ISO-8601 timestamp")?
+    verify_invalid(changed(now, "2026-08-10"), "now must include a timezone")?
+    verify_invalid(changed(captured, ""), "captured_at must be an ISO-8601 timestamp")?
+    verify_invalid(changed(captured, "2026-08-09T20:00:00"), "captured_at must include a timezone")?
+    verify_invalid(swap(changed(now, "x"), captured, "y"), "now must be an ISO-8601 timestamp")?
+}
+
+test "a null now uses the given clock" {
+    let text = changed("\"2026-08-10T00:00:00+00:00\"", "null")
+    verify_decision(text, "accepted", "", "", "", 1)?
+    let late = run(text, CLOCK + 86400000001).to_str()?
+    assert late.contains("\"blockers\":[\"evidence is stale\"]")
+    let early = run(text, CLOCK - 1).to_str()?
+    assert early.contains("\"blockers\":[\"evidence timestamp is in the future\"]")
+}
+
+test "capability verdicts block" {
+    verify_blocked("\"unsupported\":0", "\"unsupported\":2", "\"2 unsupported capability verdict(s)\"")?
+    verify_blocked("\"manual_review\":0", "\"manual_review\":18446744073709551615", "\"18446744073709551615 verdict(s) require manual review\"")?
+}
+
+test "nothing assessed is only planned but still validated" {
+    let empty = changed("\"total\":1", "\"total\":0")
+    verify_decision(empty, "planned", "", "\"no assessed capability verdicts\"", "", 0)?
+    verify_decision(swap(empty, "2026-08-10T00:00:00+00:00", "bad"), "planned", "", "\"no assessed capability verdicts\"", "", 0)?
+    verify_invalid(swap(empty, "\"severity\":\"info\"", "\"severity\":\"x\""), "severity")?
+}
+
+test "liveness problems block or wait" {
+    let subject = "visual liveness capture pending"
+    verify_decision(changed("[$LIVE]", "[]"), "ready", "", "\"$subject\"", "", 1)?
+    verify_blocked("\"error\":\"\"", "\"error\":\" crash \"", "\"v1: crash\"")?
+    verify_blocked("\"mark_count\":1", "\"mark_count\":0", "\"v1: displayed visual has no marks\"")?
+    for policy in ["allows_empty_state", "decorative"] {
+        let quiet = swap(changed("\"mark_count\":1", "\"mark_count\":0"), "requires_marks", policy)
+        verify_decision(quiet, "accepted", "", "", "", 1)?
+        verify_decision(swap(quiet, "\"error\":\"\"", "\"error\":\"x\""), "blocked", "\"v1: x\"", "", "", 1)?
+    }
+}
+
+test "expected ids that were not captured are pending" {
+    verify_decision(changed("\"now\":", "\"expected_visual_ids\":[\" v1 \",\"v2\",\"\",\" \",\"v2 \"],\"now\":"), "ready", "", "\"v2: visual liveness capture pending\"", "", 1)?
+    verify_decision(changed("\"now\":", "\"expected_page_ids\":[\"p1\",\"p2\"],\"now\":"), "ready", "", "\"p2: visual comparison pending\"", "", 1)?
+    for key in ["expected_visual_ids", "expected_page_ids"] {
+        verify_decision(changed("\"now\":", "\"$key\":null,\"now\":"), "accepted", "", "", "", 1)?
+        verify_internal(changed("\"now\":", "\"$key\":{},\"now\":"))?
+        verify_internal(changed("\"now\":", "\"$key\":[1],\"now\":"))?
+    }
+    verify_decision(changed("\"visual_id\":\"v1\"", "\"visual_id\":\" v1\"").replace("\"now\":", "\"expected_visual_ids\":[\"v1\"],\"now\":"), "ready", "", "\"v1: visual liveness capture pending\"", "", 1)?
+}
+
+test "the worst degradation of a group decides" {
+    let blocking = DEGRADED.replace("info", "blocking")
+    let waived = blocking.replace("\"waiver_id\":\"\"", "\"waiver_id\":\"w\"")
+    let warning = DEGRADED.replace("info", "warning")
+    let message = "\"e1: r\""
+    verify_decision(changed(DEGRADED, blocking), "blocked", message, "", "", 1)?
+    verify_decision(changed(DEGRADED, waived), "accepted", "", "", message, 1)?
+    verify_decision(changed(DEGRADED, warning), "accepted", "", "", message, 1)?
+    for order in ["$waived,$blocking", "$blocking,$waived", "$DEGRADED,$warning,$blocking", "$blocking,$DEGRADED"] {
+        verify_decision(changed(DEGRADED, order), "blocked", message, "", "", 1)?
+    }
+    let other = blocking.replace("\"source_ref\":\"s\"", "\"source_ref\":\"t\"")
+    verify_decision(changed(DEGRADED, "$waived,$other"), "blocked", message, "", message, 2)?
+    let shifted = blocking.replace("\"category\":\"c\",\"element_id\":\"e1\"", "\"category\":\"ce\",\"element_id\":\"1\"")
+    verify_decision(changed(DEGRADED, "$waived,$shifted"), "blocked", "\"1: r\"", "", message, 2)?
+}
+
+test "comparisons decide by status" {
+    verify_decision(changed("[$COMPARED]", "[]"), "ready", "", "\"visual comparison pending\"", "", 1)?
+    verify_blocked("\"passed\"", "\"failed\"", "\"p1: visual comparison failed\"")?
+    verify_decision(changed("\"passed\"", "\"pending\""), "ready", "", "\"p1: visual comparison pending\"", "", 1)?
+    verify_decision(changed("\"passed\"", "\"warning\""), "accepted", "", "", "\"p1: visual comparison warning\"", 1)?
+    verify_blocked(COMPARED, "{\"page_id\":\"\",\"status\":\"failed\"},{\"page_id\":\"\",\"status\":\"failed\"}", "\"<page>: visual comparison failed\"")?
+}
+
+test "a self reported acceptance is never trusted" {
+    let claimed = changed("\"accepted\":false", "\"accepted\":true")
+    let blocked = answer(swap(claimed, "\"passed\"", "\"failed\""))?
+    assert blocked.contains("\"status\":\"blocked\",\"accepted\":false")
+    assert blocked.contains("\"warnings\":[\"self-reported accepted flag was not trusted\"]")
+    let ready = answer(swap(claimed, "\"passed\"", "\"pending\""))?
+    assert ready.contains("\"status\":\"ready\",\"accepted\":false")
+    assert ready.contains("\"warnings\":[\"self-reported accepted flag was not trusted\"]")
+    let clean = answer(claimed)?
+    assert clean.contains("\"accepted\":true,\"blockers\":[],\"pending\":[],\"warnings\":[]")
+}
+
+test "malformed text and budgets are told apart" {
+    for text in ["{", "\"a", "[1,]", "{\"a\":1,\"a\":2}", "{\"a\":1,\"\\u0061\":2}", "[01]", "[tru]", "[\"\\q\"]", "[\"\\ud800\"]", "{\"\\udc00\":1}", "[1e999]", "[NaN]", "1 2"] { verify_internal(text)? }
+    for text in ["", "]", "{}}", "${"[".repeat(33)}${"]".repeat(33)}", "[\"${"a".repeat(16385)}\"]", "[${"0,".repeat(4096)}0]", "[${"0,".repeat(20000)}0]", " ".repeat(1048577)] { verify_bounds(text)? }
+    verify_internal("{\"${"a".repeat(16385)}\":1}")?
+    verify_internal("[${"0,".repeat(4095)}0]")?
+    verify_bounds("[\"${"a".repeat(16385)}\",\"\\ud800\"]")?
+    verify_internal("[\"\\ud800\",\"${"a".repeat(16385)}\"]")?
+    verify_internal("[\"${"a".repeat(16385)}\",]")?
+    let broken = std.bytes.Bytes.new()
+    broken.push_str("[\"")
+    broken.push_byte(255)
+    broken.push_str("\"]")
+    let refused = run(broken.view_of(), CLOCK).to_str()?
+    assert refused.contains("fidelity gate failed")
+}
+
+priv fn stamp(text: str) -> str {
+    let .Some(value) = parse_timestamp(text) else { return "none" }
+    "${value.utc_micros} ${value.aware}"
+}
+
+test "timestamps follow the ISO forms Rust reads" {
+    let cases = [
+        ("1970-01-01", "0 false"),
+        ("19700101", "0 false"),
+        ("1970-01-01T00:00Z", "0 true"),
+        ("1970-01-01 01z", "3600000000 true"),
+        ("19700101t010203.5", "3723500000 false"),
+        ("1970-01-01T01:02:03,123456789Z", "3723123456 true"),
+        ("1970-01-01T01.5Z", "3600500000 true"),
+        ("1970-01-01T01:02:03+01:02:03", "0 true"),
+        ("1970-01-01T01:02:03+010203.25", "-250000 true"),
+        ("1970-01-01T00-01", "3600000000 true"),
+        ("0001-01-01", "-62135596800000000 false"),
+        ("9999-12-31T23:59:59.999999Z", "253402300799999999 true"),
+        ("2024-02-29", "1709164800000000 false"),
+        ("2000-02-29", "951782400000000 false"),
+        ("1969-12-31T23:59:59Z", "-1000000 true"),
+    ]
+    for case in cases {
+        let actual = stamp(case.0)
+        assert actual == case.1
+    }
+}
+
+test "every malformed timestamp is refused" {
+    for text in ["", "1970-01", "1970-1-01", "0000-01-01", "1970-00-01", "1970-13-01", "1970-01-00", "1970-01-32", "1970-04-31", "2023-02-29", "1900-02-29", "1970-01/01", "1970-0101", "197001-01", "x970-01-01", "+970-01-01", "1970-01-01X00", "1970-01-01T", "1970-01-01T1", "1970-01-01T24", "1970-01-01T00:60", "1970-01-01T00:00:60", "1970-01-01T00:", "1970-01-01T00:00:", "1970-01-01T00:0", "1970-01-01T000", "1970-01-01T00:00.", "1970-01-01T00:00:00,", "1970-01-01T00Zx", "1970-01-01T00Z ", "1970-01-01T00+", "1970-01-01T00+1", "1970-01-01T00+24", "1970-01-01T00+00:60", "1970-01-01T00+00:00:60", "1970-01-01T00+00:00.", "1970-01-01T00+00:00,5", "1970-01-01T00+0000000", "1970-01-01T00 +00", "1970-01-01+00:00", "1970-01-01T00é"] {
+        assert stamp(text) == "none"
+    }
+}

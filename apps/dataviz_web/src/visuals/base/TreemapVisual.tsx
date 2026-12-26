@@ -1,9 +1,10 @@
 import React from 'react';
-import type { Scalar } from '../../runtime/types';
+import type { InterpretedVisual, Scalar } from '../../runtime/types';
 import type { VisualProps } from './types';
-import { columnForRef, formatScalar, getRole } from './data';
+import { columnForRef, formatScalar, getRole, roleFormat } from './data';
 import { displayTitle } from './title';
-import { useMeasuredSize } from './chartPrimitives';
+import { useMeasuredSize, tr } from './chartPrimitives';
+import { withRowTotals } from './RowTotals';
 
 function tileBounds(values: number[], width: number, height: number): React.CSSProperties[] {
   const boxes: React.CSSProperties[] = [];
@@ -32,10 +33,8 @@ function tileBounds(values: number[], width: number, height: number): React.CSSP
   return boxes;
 }
 
-export const TreemapVisual: React.FC<VisualProps> = ({ visual }) => {
-  const frame = useMeasuredSize();
-  const title = displayTitle(visual.title, visual.name);
-  const preferredLabelNames = ['label', 'category', 'x_axis', 'color'];
+function treemapRoles(visual: InterpretedVisual) {
+  const preferredLabelNames = ['label', 'label_2', 'label_3', 'category', 'x_axis', 'color'];
   const labelCandidates = Object.entries(visual.roles)
     .filter(([, role]) => !role.ref.startsWith('measure:'))
     .sort(([left], [right]) => {
@@ -47,14 +46,20 @@ export const TreemapVisual: React.FC<VisualProps> = ({ visual }) => {
   const labelRole = labelCandidates
     .map(([, role]) => role)
     .find((role) => columnForRef(role.ref, role.data).some((value) => value !== null && String(value).trim() !== ''));
-  const sizeRole = getRole(visual, ['size', 'value', 'y_axis', 'x_axis']);
+  return { labelRole, sizeRole: getRole(visual, ['size', 'value', 'y_axis', 'x_axis']) };
+}
+
+const TreemapPlot: React.FC<VisualProps> = ({ visual }) => {
+  const frame = useMeasuredSize();
+  const title = displayTitle(visual.title, visual.name);
+  const { labelRole, sizeRole } = treemapRoles(visual);
   const labels = labelRole ? columnForRef(labelRole.ref, labelRole.data) : [];
   const sizes = sizeRole ? columnForRef(sizeRole.ref, sizeRole.data) : [];
   const grouped = new Map<string, { label: Scalar; value: number }>();
   sizes.forEach((value, index) => {
     const numericValue = typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0;
     if (!numericValue) {return;}
-    const label = labels[index] ?? `Item ${index + 1}`;
+    const label = labels[index] ?? tr(`Elemento ${index + 1}`, `Item ${index + 1}`);
     const key = String(label);
     const current = grouped.get(key);
     grouped.set(key, current
@@ -65,39 +70,44 @@ export const TreemapVisual: React.FC<VisualProps> = ({ visual }) => {
   const total = items.reduce((sum, item) => sum + item.value, 0);
 
   if (!total) {
-    return <section className="dv-treemap dv-treemap--empty">{title}: no data</section>;
+    return <section className="dv-treemap dv-treemap--empty">{title}: {tr('la consulta no devolvió valores', 'the query returned no values')}</section>;
   }
 
   const visibleItems = items.slice(0, 12);
   const hiddenItems = items.slice(12);
   const otherValue = hiddenItems.reduce((sum, item) => sum + item.value, 0);
   const displayItems = otherValue > 0
-    ? [...visibleItems, { label: `Other ${hiddenItems.length} groups`, value: otherValue }]
+    ? [...visibleItems, { label: tr(`Otros ${hiddenItems.length} grupos`, `Other ${hiddenItems.length} groups`), value: otherValue }]
     : visibleItems;
   const bounds = tileBounds(displayItems.map((item) => item.value), frame.width, frame.height);
 
   return (
-    <figure className="dv-treemap" aria-label={`${title}: ${items.length} groups`} style={frameStyle}>
+    <figure className="dv-treemap" aria-label={tr(`${title}: ${items.length} grupos`, `${title}: ${items.length} groups`)} style={frameStyle}>
       <figcaption className="dv-treemap__caption">
         <span>{title}</span>
-        {hiddenItems.length > 0 && <span className="dv-treemap__summary">Top 12 of {items.length} groups</span>}
+        {hiddenItems.length > 0 && <span className="dv-treemap__summary">{tr('12 principales de', 'Top 12 of')} {items.length} {tr('grupos', 'groups')}</span>}
       </figcaption>
       <div className="dv-treemap__grid" ref={frame.ref}>
         {displayItems.map((item, index) => (
           <div
             className="dv-treemap__tile"
             key={`${String(item.label)}-${index}`}
-            title={`${String(item.label)}: ${formatScalar(item.value, undefined, visual.format_string)}`}
+            title={`${String(item.label)}: ${formatScalar(item.value, undefined, roleFormat(visual, sizeRole?.ref))}`}
             style={{ ...bounds[index], background: COLORS[index % COLORS.length] }}
           >
             <strong>{String(item.label as Scalar)}</strong>
-            <span>{formatScalar(item.value, undefined, visual.format_string)}</span>
+            <span>{formatScalar(item.value, undefined, roleFormat(visual, sizeRole?.ref))}</span>
           </div>
         ))}
       </div>
     </figure>
   );
 };
+
+export const TreemapVisual = withRowTotals(TreemapPlot, (visual) => {
+  const { labelRole, sizeRole } = treemapRoles(visual);
+  return { area: true, keys: [labelRole], values: labelRole ? [sizeRole] : [] };
+});
 
 const COLORS = ['#123b63', '#1d5d8f', '#226d9e', '#176383', '#165376', '#214969'];
 const frameStyle: React.CSSProperties = {

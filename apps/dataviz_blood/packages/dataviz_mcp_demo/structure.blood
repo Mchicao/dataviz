@@ -1,0 +1,258 @@
+namespace dv.dataviz_mcp_demo
+
+priv struct Sizes {
+    values: std.json.Value
+}
+
+priv fn sorted_texts(value: std.json.Value) -> Option<Vec<str>> {
+    if !value.is_array() { return .None }
+    let out: Vec<str> = []
+    for item in dv.dataviz_mcp.items_of(value) { out.push(item.as_str()?) }
+    out.sort()
+    .Some(out)
+}
+
+priv fn view_parameters(template: std.json.Value, profile: std.json.Value) -> Option<std.json.Value> {
+    let declared = dv.dataviz_mcp.member(template, "parameters")
+    let out = dv.dataviz_mcp.Record.new()
+    for name in dv.dataviz_mcp.keys_of(declared) {
+        let range = dv.dataviz_mcp.items_of(dv.dataviz_mcp.member(declared, name))
+        let chosen = if dv.dataviz_mcp.has(profile, name) { dv.dataviz_mcp.member(profile, name) } else { range[2].clone() }
+        let amount = dv.dataviz_mcp.whole_u64(chosen)?
+        if amount < dv.dataviz_mcp.whole_u64(range[0])? || amount > dv.dataviz_mcp.whole_u64(range[1])? { return .None }
+        out.put(name, whole(amount))
+    }
+    .Some(out.finish())
+}
+
+priv fn known_views(template: std.json.Value, profile: std.json.Value) -> Option<Vec<str>> {
+    let views = dv.dataviz_mcp.member(profile, "views")
+    if !views.is_object() { return .None }
+    let declared = dv.dataviz_mcp.member(template, "views")
+    let out: Vec<str> = []
+    for name in dv.dataviz_mcp.keys_of(views) {
+        if !dv.dataviz_mcp.has(declared, name) { continue }
+        for key in ["dimensions", "measures"] {
+            let given = sorted_texts(dv.dataviz_mcp.member(dv.dataviz_mcp.member(views, name), key))?
+            if given != sorted_texts(dv.dataviz_mcp.member(dv.dataviz_mcp.member(declared, name), key))? { return .None }
+        }
+        out.push(name.clone())
+    }
+    .Some(out)
+}
+
+pub fn generate_structure(template: std.json.Value, profile: std.json.Value, seed: u32, total: u64) -> Option<Section> {
+    let sources = dv.dataviz_mcp.member(profile, "source_hashes")
+    if !sources.is_array() || (dv.dataviz_mcp.text_member(profile, "kind") ?? "") != "structure_only_profile" { return .None }
+    if sources.len() < 1 || sources.len() > 8 { return .None }
+    let hashes: Vec<str> = []
+    for source in dv.dataviz_mcp.items_of(sources) { hashes.push(hash_text(source)?) }
+    let sizes = Sizes { values: view_parameters(template, profile)? }
+    let views = known_views(template, profile)?
+    if views.is_empty() || total < views.len() { return .None }
+    let rng = Random.new(seed)
+    let weights: Vec<f64> = [1.0 for _ in views]
+    let counts = allocate(weights, total, 20)
+    let tables: Vec<Table> = []
+    for at in 0..views.len() {
+        let rows: Vec<Vec<std.json.Value>> = []
+        for i in 0..counts[at] { rows.push(sizes.row(views[at], i, mut rng)) }
+        tables.push(Table { name: views[at].clone(), rows })
+    }
+    let provenance = dv.dataviz_mcp.with_member(dv.dataviz_mcp.member(template, "provenance"), "view_parameters", sizes.values.clone())
+    .Some(Section { template: dv.dataviz_mcp.with_member(template, "provenance", provenance), hashes: sorted_unique(hashes), tables })
+}
+
+priv fn label(prefix: str, index: u32) -> str { "$prefix-${padded(index.to_u64() + 1, 2)}" }
+
+priv fn Random.weighted(mut rng: Random, prefix: str, count: u32, head: f64) -> str {
+    if count == 1 { return label(prefix, 0) }
+    let rest = (1.0 - head) / (count - 1).to_f64()
+    let total = head
+    for _ in 1..count { total += rest }
+    let draw = rng.random() * total
+    let cumulative = head
+    for index in 0..count - 1 {
+        if draw < cumulative { return label(prefix, index) }
+        cumulative += rest
+    }
+    label(prefix, count - 1)
+}
+
+priv fn Random.bucket(mut rng: Random, count: u32) -> str {
+    let last: f64 = 1.0
+    for _ in 1..count { last /= 2.0 }
+    let draw = rng.random() * (2.0 - last)
+    let share: f64 = 1.0
+    for i in 0..count {
+        if draw < 2.0 - share { return label("AGING-BUCKET", i) }
+        share /= 2.0
+    }
+    label("AGING-BUCKET", count - 1)
+}
+
+priv fn Random.nullable(mut rng: Random, probability: f64, least: u32, most: u32) -> Option<u32> {
+    if rng.random() < probability { return .None }
+    .Some(least + rng.below(1 + most - least))
+}
+
+priv fn Random.month(mut rng: Random, count: u32) -> (u32, u32) {
+    let at = 24313 - count + rng.below(count)
+    (at / 12, 1 + at % 12)
+}
+
+priv fn Random.date(mut rng: Random, count: u32) -> std.json.Value {
+    let (year, month) = rng.month(count)
+    dv.dataviz_mcp.text("$year-${padded(month.to_u64(), 2)}-01")
+}
+
+priv fn Random.portion(mut rng: Random, total: u32, low: f64, high: f64) -> u32 {
+    (total.to_f64() * (low + (high - low) * rng.random())).to_u32() / 100 * 100
+}
+
+priv fn Random.class(mut rng: Random, prefix: str, count: u32, head: f64) -> std.json.Value { dv.dataviz_mcp.text(rng.weighted(prefix, count, head)) }
+
+priv fn scaled(value: Option<u32>, factor: u32) -> std.json.Value { if value is .Some(found) { small(found * factor) } else { .Null } }
+
+priv fn row_id(prefix: str, index: u64) -> std.json.Value { dv.dataviz_mcp.text("$prefix-${padded(index, 6)}") }
+
+priv fn Sizes.of(sizes: Sizes, name: str) -> u32 { (dv.dataviz_mcp.u64_member(sizes.values, name) ?? 1).to_u32() }
+
+priv fn Sizes.company(sizes: Sizes, mut rng: Random) -> std.json.Value { rng.class("COMPANY", sizes.of("companies"), 0.6) }
+
+priv fn Sizes.site(sizes: Sizes, mut rng: Random) -> std.json.Value { dv.dataviz_mcp.text(label("SITE", rng.below(sizes.of("sites")))) }
+
+priv fn Sizes.material(sizes: Sizes, mut rng: Random) -> std.json.Value {
+    dv.dataviz_mcp.text("MAT-${padded(rng.below(sizes.of("materials")).to_u64() + 1, 4)}")
+}
+
+priv fn Sizes.center(sizes: Sizes, mut rng: Random) -> std.json.Value { dv.dataviz_mcp.text(label("CARE-CENTER", rng.below(sizes.of("care_centers")))) }
+
+priv fn Sizes.insurer(sizes: Sizes, mut rng: Random) -> std.json.Value { rng.class("INSURER", sizes.of("insurers"), 0.35) }
+
+priv fn Sizes.row(sizes: Sizes, name: str, index: u64, mut rng: Random) -> Vec<std.json.Value> {
+    match name {
+        "stock_snapshots" => sizes.stock_row(index, mut rng),
+        "availability_checks" => sizes.availability_row(index, mut rng),
+        "purchase_orders" => sizes.purchase_row(index, mut rng),
+        _ => sizes.cohort_row(name, index, mut rng),
+    }
+}
+
+priv fn Sizes.stock_row(sizes: Sizes, index: u64, mut rng: Random) -> Vec<std.json.Value> {
+    let units = rng.nullable(0.05, 1, 5000) ?? 0
+    let out: Vec<std.json.Value> = [row_id("SNAP", index)]
+    out.push(sizes.company(mut rng))
+    out.push(sizes.site(mut rng))
+    out.push(sizes.material(mut rng))
+    out.push(rng.class("MATERIAL-CLASS", 3, 0.5))
+    out.push(rng.class("STOCK-STATUS", 3, 0.5))
+    out.push(rng.date(sizes.of("snapshot_months")))
+    out.push(small(units))
+    out.push(small(if units == 0 { 0 } else { units * (20 + rng.below(881)) }))
+    out.push(scaled(rng.nullable(0.08, 0, 365), 1))
+    out
+}
+
+priv fn Sizes.availability_row(sizes: Sizes, index: u64, mut rng: Random) -> Vec<std.json.Value> {
+    let targets: [u32; 4] = [85, 90, 95, 98]
+    let availability = rng.nullable(0.1, 55, 100)
+    let target = targets[rng.below(4).to_u64()]
+    let out: Vec<std.json.Value> = [row_id("CHECK", index)]
+    out.push(sizes.company(mut rng))
+    out.push(sizes.site(mut rng))
+    out.push(sizes.material(mut rng))
+    out.push(rng.class("MATERIAL-CLASS", 3, 0.5))
+    out.push(rng.class("DAY-CLASS", 2, 0.8))
+    out.push(rng.date(sizes.of("snapshot_months")))
+    out.push(small(rng.below(5001)))
+    out.push(small(rng.below(401)))
+    out.push(small(target))
+    out.push(scaled(availability, 1))
+    out.push(bit(availability.is_some()))
+    out.push(bit((availability ?? 0) >= target))
+    out
+}
+
+priv fn Sizes.purchase_row(sizes: Sizes, index: u64, mut rng: Random) -> Vec<std.json.Value> {
+    let closed = rng.random() >= 0.3
+    let delay: std.json.Value = .Null
+    if closed { delay = dv.dataviz_mcp.text(label("DELAY-STATUS", if rng.random() < 0.25 { 1 } else { 0 })) }
+    let amount = scaled(rng.nullable(0.05, 1, 10000), 1000)
+    let out: Vec<std.json.Value> = [row_id("PO", index)]
+    out.push(sizes.company(mut rng))
+    out.push(sizes.site(mut rng))
+    out.push(sizes.material(mut rng))
+    out.push(rng.class("MATERIAL-CLASS", 3, 0.5))
+    out.push(dv.dataviz_mcp.text("SUP-${padded(rng.below(sizes.of("suppliers")).to_u64() + 1, 4)}"))
+    out.push(rng.class("PURCHASE-CLASS", 3, 0.5))
+    out.push(dv.dataviz_mcp.text(label("ORDER-STATUS", if closed { 1 } else { 0 })))
+    out.push(delay)
+    out.push(rng.date(sizes.of("snapshot_months")))
+    out.push(amount)
+    out.push(small(1 + rng.below(8)))
+    out.push(bit(closed && rng.random() < 0.85))
+    out.push(bit(closed))
+    out
+}
+
+priv fn Sizes.cohort_row(sizes: Sizes, name: str, index: u64, mut rng: Random) -> Vec<std.json.Value> {
+    let (year, month) = rng.month(sizes.of("cohort_months"))
+    match name {
+        "aging_totals" => sizes.aging_total_row(index, year, month, mut rng),
+        "aging_insurer" => {
+            let out: Vec<std.json.Value> = [row_id("INS", index)]
+            out.push(sizes.company(mut rng))
+            out.push(sizes.center(mut rng))
+            out.push(sizes.insurer(mut rng))
+            out.push(small(year))
+            out.push(small(month))
+            out.push(dv.dataviz_mcp.text(rng.bucket(sizes.of("aging_buckets"))))
+            out.push(scaled(rng.nullable(0.08, 10, 50000), 100))
+            out.push(scaled(rng.nullable(0.15, 0, 100), 1))
+            out
+        }
+        "aging_copay" => {
+            let out: Vec<std.json.Value> = [row_id("COPAY", index)]
+            out.push(sizes.company(mut rng))
+            out.push(sizes.center(mut rng))
+            out.push(small(year))
+            out.push(small(month))
+            out.push(dv.dataviz_mcp.text(rng.bucket(sizes.of("aging_buckets"))))
+            out.push(rng.class("PAYMENT-CLASS", 2, 0.6))
+            out.push(scaled(rng.nullable(0.08, 5, 20000), 100))
+            out.push(scaled(rng.nullable(0.15, 0, 100), 1))
+            out
+        }
+        _ => {
+            let cohort = (100 + rng.below(79901)) * 100
+            let insured = rng.portion(cohort, 0.15, 0.65)
+            let patient = rng.portion(cohort, 0.02, 0.25)
+            let out: Vec<std.json.Value> = [row_id("SETTLE", index)]
+            out.push(sizes.company(mut rng))
+            out.push(sizes.center(mut rng))
+            for value in [year, month, cohort, insured + patient, insured, patient] { out.push(small(value)) }
+            out
+        }
+    }
+}
+
+priv fn Sizes.aging_total_row(sizes: Sizes, index: u64, year: u32, month: u32, mut rng: Random) -> Vec<std.json.Value> {
+    let billed = (100 + rng.below(99901)) * 100
+    let settled = rng.portion(billed, 0.0, 0.85)
+    let loss = rng.portion(billed, 0.0, 0.06)
+    let out: Vec<std.json.Value> = [row_id("AGING", index)]
+    out.push(sizes.company(mut rng))
+    out.push(sizes.center(mut rng))
+    out.push(sizes.insurer(mut rng))
+    out.push(rng.class("AGREEMENT-CLASS", 3, 0.5))
+    out.push(rng.class("ACCOUNT-CLASS", 3, 0.5))
+    out.push(rng.class("PAYER-CLASS", 2, 0.55))
+    out.push(rng.class("EPISODE-CLASS", 3, 0.4))
+    out.push(bit(rng.random() < 0.35))
+    out.push(small(year))
+    out.push(small(month))
+    out.push(dv.dataviz_mcp.text(rng.bucket(sizes.of("aging_buckets"))))
+    for value in [billed, settled, loss, billed - settled - loss] { out.push(small(value)) }
+    out
+}

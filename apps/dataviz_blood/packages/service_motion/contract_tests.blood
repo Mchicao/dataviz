@@ -1,0 +1,157 @@
+namespace dv.service_motion
+
+priv struct FixtureError {
+    what: str
+}
+
+priv const SNAPSHOT_TEXT: str = "{\"schema_version\":\"1.0.0\",\"snapshot_id\":\"snapshot-a\",\"tenant_id\":\"tenant-a\",\"project_id\":\"project-a\",\"query_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"version_ref\":\"v1\",\"created_at\":\"2026-10-08T00:00:00Z\",\"expires_at\":\"2026-10-08T00:30:00Z\",\"source_refs\":[\"dataset-a\"],\"policy_ref\":\"policy-1\",\"columns\":[\"revenue\",\"margin\"],\"rows\":[{\"revenue\":42,\"margin\":0.5}],\"evidence\":[{\"evidence_id\":\"evidence-a\",\"source_ref\":\"dataset-a\",\"observed_at\":\"2026-10-08T00:00:00Z\",\"content_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"query_ref\":null}],\"freshness\":\"fresh\",\"source_checked_at\":null,\"source_valid_until\":null,\"lineage_refs\":[],\"policy_decisions\":[]}"
+priv const SCENE_TEXT: str = "{\"scene_id\":\"revenue\",\"title\":\"Ingresos\",\"annotation\":\"Periodo observado\",\"binding\":{\"row\":0,\"column\":\"revenue\",\"evidence_id\":\"evidence-a\"}}"
+
+priv fn json(text: str) -> std.json.Value fails { FixtureError } {
+    parse_document(std.bytes.of_str(text)) ?? fail FixtureError { what: text.clone() }
+}
+
+priv fn with_field(value: std.json.Value, key: str, text: str) -> std.json.Value fails { FixtureError } {
+    let fields = JsonFields.read(value) ?? fail FixtureError { what: "not an object" }
+    fields.set(key, json(text)?)
+    fields.to_json()
+}
+
+priv fn snapshot_with(key: str, text: str) -> AnalysisSnapshot fails { FixtureError, dv.service_core.ServiceError } {
+    AnalysisSnapshot.from_value(with_field(json(SNAPSHOT_TEXT)?, key, text)?)?
+}
+
+priv fn base_snapshot() -> AnalysisSnapshot fails { FixtureError, dv.service_core.ServiceError } {
+    AnalysisSnapshot.from_value(json(SNAPSHOT_TEXT)?)?
+}
+
+priv fn single_snapshot() -> AnalysisSnapshot fails { FixtureError, dv.service_core.ServiceError } {
+    let value = with_field(json(SNAPSHOT_TEXT)?, "columns", "[\"revenue\"]")?
+    AnalysisSnapshot.from_value(with_field(value, "rows", "[{\"revenue\":42}]")?)?
+}
+
+priv fn spec_text(hash: str, scenes: str) -> str {
+    "{\"motion_id\":\"revenue_video\",\"snapshot_id\":\"snapshot-a\",\"snapshot_hash\":\"$hash\",\"title\":\"Resumen\",\"scenes\":[$scenes]}"
+}
+
+priv fn spec_for(snapshot: AnalysisSnapshot) -> MotionSpec fails { FixtureError, dv.service_core.ServiceError } {
+    MotionSpec.from_value(json(spec_text(snapshot_hash(snapshot), SCENE_TEXT))?)?
+}
+
+priv fn digest(text: str) -> str { sha256_hex(std.bytes.of_str(text)) }
+
+priv fn bind_to(column: str, evidence_id: str = "evidence-a") -> MotionBinding {
+    MotionBinding { row: 0, column: column.clone(), evidence_id: evidence_id.clone() }
+}
+
+priv fn compile_problem(spec: MotionSpec, snapshot: AnalysisSnapshot, font: str = "Inter") -> str {
+    let outcome: Result<CompiledMotion, dv.service_core.ServiceError> = try compile_motion(spec, snapshot, font)
+    match move outcome {
+        .Ok(_) => "compiled",
+        .Err(problem) => "${problem.status} ${problem.code} ${problem.message}${problem.detail}",
+    }
+}
+
+test "snapshot text and hash match pydantic model_dump_json" {
+    let snapshot = base_snapshot()?
+    assert snapshot.to_json() == SNAPSHOT_TEXT
+    assert snapshot_hash(snapshot) == "9161ef0754276bb5fb0fee1151a545b3b9081bd79d00a48792cd6ed0cb550941"
+    assert AnalysisSnapshot.from_value(snapshot.to_value())? == snapshot
+}
+
+test "spec text round trips through validation" {
+    let spec = spec_for(base_snapshot()?)?
+    assert MotionSpec.from_value(spec.to_value())? == spec
+    assert spec.to_json_pretty().starts_with("{\n  \"schema_version\": \"1.0.0\",\n  \"motion_id\": \"revenue_video\",\n")
+    assert spec.to_json_pretty().ends_with("    }\n  ]\n}")
+}
+
+test "a compiled bundle matches the Python templates" {
+    let snapshot = single_snapshot()?
+    let spec = spec_for(snapshot)?
+    assert snapshot_hash(snapshot) == "218b3dd0378c9f1035fb07cc3c5c9d6a798979b2a9baa0ecda8e78e26d095b2d"
+    assert spec_hash(spec) == "b70c3d4d6cef43acadc27e0b3a11abd0a6b599ff562fea526cdba579648556fd"
+    assert digest(spec.to_json_pretty()) == "9ba9cc63c3cd445b4f3c5f72583453f3647fb1192616f6299dd54de2954a0919"
+    let compiled = compile_motion(spec, snapshot, "Inter")?
+    assert digest(compiled.cargo_toml) == "d77f48330e2f6b1686e86952e8a067c9f727df6f91e9a9387caadc8d01baff2d"
+    assert digest(compiled.rust_source) == "c1e840de09c4c194fe0287e83713fbb900a02494b95e3736df379b771f20368e"
+    assert digest(compiled.captions_vtt) == "fa08f2951bea72a97e527048a5145c990498807673889ae6bb91b6c73d2b5692"
+    assert digest(compiled.manifest_json) == "29029aa3373cc4544aab0c6e8b800e22431381296733e5346e86e1dfd7136e64"
+    assert compiled.captions_vtt == "WEBVTT\n\nrevenue\n00:00:00.000 --> 00:00:04.000\nIngresos: 42. Periodo observado\n"
+    assert compiled.manifest_json.starts_with("{\n  \"schema_version\": \"1.0.0\",\n  \"engine\": \"fframes\",\n")
+    assert compiled.manifest_json.contains("\n  \"source_refs\": [\n    \"dataset-a\"\n  ],\n")
+}
+
+test "bars and formats match the Python templates" {
+    let snapshot = base_snapshot()?
+    let plain = spec_for(snapshot)?
+    let bar = MotionScene { kind: SceneKind.Bar, annotation: "Periodo", bar_maximum: .Some(100.0), ..plain.scenes[0].clone() }
+    let margin = MotionScene {
+        scene_id: "margin",
+        kind: SceneKind.Metric,
+        title: "Margen",
+        annotation: "",
+        duration_seconds: 2.5,
+        binding: bind_to("margin"),
+        bar_maximum: .None,
+    }
+    let spec = MotionSpec { format: Format.Portrait, fps: 60, scenes: [bar, margin], ..plain }
+    assert spec_hash(spec) == "15769456f4200532a49cce575552bac43789111f94e77361d8fa2aee46b9734b"
+    assert digest(spec.to_json_pretty()) == "b829b7f8ba1af8a74ca77a455727767206558ff3666bf97d05b787f244768a6c"
+    let compiled = compile_motion(spec, snapshot, "Inter")?
+    assert digest(compiled.rust_source) == "63053d6da1a0c8484e61752b446c069407c02bfff7719dc0a176e1148b68e0ef"
+    assert digest(compiled.captions_vtt) == "12724a7f049d34a629ea3c99a0fcbc1c7f16e5298ec5e0b925e943e29c53b196"
+    assert digest(compiled.manifest_json) == "d10f21bdbd6bb81ff154586d173c95e2ad30af134591330077645f2316d63a2d"
+    assert compiled.captions_vtt == "WEBVTT\n\nrevenue\n00:00:00.000 --> 00:00:04.000\nIngresos: 42. Periodo\n\nmargin\n00:00:04.000 --> 00:00:06.500\nMargen: 0.5\n"
+    assert compiled.manifest.get("width")?.as_u64() == .Some(1080)
+    assert compiled.manifest.get("height")?.as_u64() == .Some(1920)
+    assert compiled.manifest.get("duration_seconds")?.as_f64() == .Some(6.5)
+    assert compiled.manifest.get("audio_expected")?.as_bool() == .Some(false)
+    assert compiled.manifest.get("render_verified")?.as_bool() == .Some(false)
+}
+
+test "text edges and font injection stay escaped" {
+    let snapshot = base_snapshot()?
+    let scene = "{\"scene_id\":\"revenue\",\"title\":\"Ingresos \\\"Q4\\\"\\nlínea 2\\t❤ \\\\ backslash\",\"annotation\":\"nota --> con <tags> & \\r cr \\u0000 nul \\u007f\",\"binding\":{\"row\":0,\"column\":\"revenue\",\"evidence_id\":\"evidence-a\"}}"
+    let spec = MotionSpec.from_value(json(spec_text(snapshot_hash(snapshot), scene))?)?
+    assert spec_hash(spec) == "a357073e06215a0a2f704bc0979ca7d684c799b2b399bf22092d35ee6b4b2e46"
+    assert digest(spec.to_json_pretty()) == "850e5bcee7b2bc3e7d32b886c8deec7d4104695f077af9e8ccb495d06f190e61"
+    let compiled = compile_motion(spec, snapshot, "Inter\"; let evil = code(); // café ñ")?
+    assert digest(compiled.rust_source) == "d32e805c38e4f33583644b38f2d4b73e955a61e4b5c087ce159f2316410cc9a5"
+    assert digest(compiled.captions_vtt) == "b14ca0f59feed30fe18dcfca017f1ba149c86a4e452550a12883c6a36dc98266"
+    assert digest(compiled.manifest_json) == "62cf99f286d19f8013a41f7b2057f8c6d34d35e400bd5f8d1431cefbbc97a3bc"
+    assert !compiled.rust_source.replace("\\\"; let evil", "").contains("; let evil")
+    assert compiled.rust_source.contains("\\u{0}")
+}
+
+test "incoherent requests fail closed" {
+    let snapshot = base_snapshot()?
+    let spec = spec_for(snapshot)?
+    let stale = MotionSpec { snapshot_hash: std.text.repeat("0", 64), ..spec.clone() }
+    assert compile_problem(stale, snapshot) == "400 INVALID_MOTION_REQUEST snapshot distinto o modificado"
+    let missing = MotionScene { binding: bind_to("missing"), ..spec.scenes[0].clone() }
+    assert compile_problem(MotionSpec { scenes: [missing], ..spec.clone() }, snapshot) == "400 INVALID_MOTION_REQUEST la escena referencia una celda inexistente"
+    let unproved = MotionScene { binding: bind_to("revenue", "missing"), ..spec.scenes[0].clone() }
+    assert compile_problem(MotionSpec { scenes: [unproved], ..spec.clone() }, snapshot) == "400 INVALID_MOTION_REQUEST la escena referencia evidencia inexistente"
+    let cases: Vec<str> = ["[{\"revenue\":\"42\",\"margin\":0.5}]", "[{\"revenue\":true,\"margin\":0.5}]"]
+    for rows in cases {
+        let other = snapshot_with("rows", rows)?
+        assert compile_problem(spec_for(other)?, other) == "400 INVALID_MOTION_REQUEST la composición requiere una celda numérica"
+    }
+    for maximum in [41.0f64, 0.0f64] {
+        let bar = MotionScene { kind: SceneKind.Bar, bar_maximum: .Some(maximum), ..spec.scenes[0].clone() }
+        assert compile_problem(MotionSpec { scenes: [bar], ..spec.clone() }, snapshot) == "400 INVALID_MOTION_REQUEST el valor de la barra queda fuera de su escala"
+    }
+}
+
+test "compiler budgets are internal failures" {
+    let snapshot = base_snapshot()?
+    let spec = spec_for(snapshot)?
+    let budget = "500 INTERNAL_ERROR Internal service error.Motion compiler font family budget exceeded."
+    assert compile_problem(spec, snapshot, "") == budget
+    assert compile_problem(spec, snapshot, std.text.repeat("x", 257)) == budget
+    assert compile_problem(spec, snapshot, std.text.repeat("x", 256)) == "compiled"
+    let long = std.text.repeat("x", 8388608)
+    let heavy = snapshot_with("rows", "[{\"revenue\":42,\"margin\":\"$long\"}]")?
+    assert compile_problem(spec_for(heavy)?, heavy) == "500 INTERNAL_ERROR Internal service error.Motion compiler input byte budget exceeded."
+}

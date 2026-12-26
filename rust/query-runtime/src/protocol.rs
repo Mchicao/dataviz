@@ -1,7 +1,12 @@
-use crate::scalar::{MAX_SCALAR_BYTES, Scalar, encode_tagged_scalar, parse_tagged_scalar};
+use crate::scalar::{
+    MAX_SCALAR_BYTES, Scalar, ScalarTag, TaggedScalar, parse_tagged_scalar, parse_tagged_scalar_cow,
+};
+use num_bigint::BigInt;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Number, Value, json};
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -584,6 +589,7 @@ const ROW_OVERHEAD_BYTES: usize = std::mem::size_of::<Vec<Scalar>>();
 struct RowSeed<'a> {
     columns: usize,
     limits: &'a RuntimeLimits,
+    compact: bool,
     memory: &'a mut usize,
     failure: &'a Failure,
 }
@@ -599,6 +605,266 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_> {
     }
 }
 
+enum ScalarFieldKey {
+    Type,
+    Value,
+}
+
+struct ScalarKeySeed<'a> {
+    failure: &'a Failure,
+}
+
+impl<'de> DeserializeSeed<'de> for ScalarKeySeed<'_> {
+    type Value = ScalarFieldKey;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for ScalarKeySeed<'_> {
+    type Value = ScalarFieldKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a tagged scalar field name")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        match v {
+            "type" => Ok(ScalarFieldKey::Type),
+            "value" => Ok(ScalarFieldKey::Value),
+            _ => Err(reject(self.failure, cell_error("invalid"))),
+        }
+    }
+}
+
+struct ScalarTagSeed<'a> {
+    failure: &'a Failure,
+}
+
+impl<'de> DeserializeSeed<'de> for ScalarTagSeed<'_> {
+    type Value = ScalarTag;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for ScalarTagSeed<'_> {
+    type Value = ScalarTag;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a scalar type tag")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(ScalarTag::from_tag(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Err(reject(self.failure, cell_error("invalid")))
+    }
+}
+
+enum RawCellValue<'de> {
+    Bool(bool),
+    Str(Cow<'de, str>),
+}
+
+struct RawCellValueSeed<'a> {
+    failure: &'a Failure,
+}
+
+impl<'de> DeserializeSeed<'de> for RawCellValueSeed<'_> {
+    type Value = RawCellValue<'de>;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RawCellValueSeed<'_> {
+    type Value = RawCellValue<'de>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a bool or string scalar value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(RawCellValue::Bool(v))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(RawCellValue::Str(Cow::Borrowed(v)))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(RawCellValue::Str(Cow::Owned(v.to_owned())))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(RawCellValue::Str(Cow::Owned(v)))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Err(reject(self.failure, cell_error("invalid")))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Err(reject(self.failure, cell_error("invalid")))
+    }
+}
+
+struct ScalarCellSeed<'a> {
+    max_cell_bytes: usize,
+    failure: &'a Failure,
+}
+
+impl<'de> DeserializeSeed<'de> for ScalarCellSeed<'_> {
+    type Value = Scalar;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ScalarCellSeed<'_> {
+    type Value = Scalar;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a tagged scalar object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut kind: Option<ScalarTag> = None;
+        let mut raw_value: Option<RawCellValue<'de>> = None;
+        while let Some(key) = access.next_key_seed(ScalarKeySeed {
+            failure: self.failure,
+        })? {
+            match key {
+                ScalarFieldKey::Type => {
+                    if kind.is_some() {
+                        return Err(reject(
+                            self.failure,
+                            RuntimeError::invalid_request("duplicate JSON key"),
+                        ));
+                    }
+                    kind = Some(access.next_value_seed(ScalarTagSeed {
+                        failure: self.failure,
+                    })?);
+                }
+                ScalarFieldKey::Value => {
+                    if raw_value.is_some() {
+                        return Err(reject(
+                            self.failure,
+                            RuntimeError::invalid_request("duplicate JSON key"),
+                        ));
+                    }
+                    raw_value = Some(access.next_value_seed(RawCellValueSeed {
+                        failure: self.failure,
+                    })?);
+                }
+            }
+        }
+        let Some(tag) = kind else {
+            return Err(reject(self.failure, cell_error("invalid")));
+        };
+        match (tag, raw_value) {
+            (ScalarTag::Null, None) => Ok(Scalar::Null),
+            (ScalarTag::Bool, Some(RawCellValue::Bool(b))) => Ok(Scalar::Bool(b)),
+            (ScalarTag::Null | ScalarTag::Bool, _) => {
+                Err(reject(self.failure, cell_error("invalid")))
+            }
+            (other, Some(RawCellValue::Str(raw))) => {
+                parse_tagged_scalar_cow(other, raw, self.max_cell_bytes)
+                    .map_err(|code| reject(self.failure, cell_error(code)))
+            }
+            _ => Err(reject(self.failure, cell_error("invalid"))),
+        }
+    }
+}
+
+struct CompactCellSeed<'a> {
+    max_cell_bytes: usize,
+    failure: &'a Failure,
+}
+
+impl<'de> DeserializeSeed<'de> for CompactCellSeed<'_> {
+    type Value = Scalar;
+
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CompactCellSeed<'_> {
+    type Value = Scalar;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a compact scalar or tagged scalar object")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Scalar::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Scalar::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Scalar::Int(BigInt::from(v)))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Scalar::Int(BigInt::from(v)))
+    }
+
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        if v.len() > self.max_cell_bytes {
+            return Err(reject(self.failure, cell_error("bounds")));
+        }
+        Ok(Scalar::String(v.to_owned()))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.len() > self.max_cell_bytes {
+            return Err(reject(self.failure, cell_error("bounds")));
+        }
+        Ok(Scalar::String(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if v.len() > self.max_cell_bytes {
+            return Err(reject(self.failure, cell_error("bounds")));
+        }
+        Ok(Scalar::String(v))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
+        ScalarCellSeed {
+            max_cell_bytes: self.max_cell_bytes,
+            failure: self.failure,
+        }
+        .visit_map(access)
+    }
+}
+
 impl<'de> Visitor<'de> for RowSeed<'_> {
     type Value = Vec<Scalar>;
 
@@ -608,15 +874,27 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut row = Vec::with_capacity(self.columns);
-        while let Some(cell) = seq.next_element_seed(StrictJsonSeed { depth: 3 })? {
+        loop {
+            let next = if self.compact {
+                seq.next_element_seed(CompactCellSeed {
+                    max_cell_bytes: self.limits.max_cell_bytes,
+                    failure: self.failure,
+                })?
+            } else {
+                seq.next_element_seed(ScalarCellSeed {
+                    max_cell_bytes: self.limits.max_cell_bytes,
+                    failure: self.failure,
+                })?
+            };
+            let Some(scalar) = next else {
+                break;
+            };
             if row.len() == self.columns {
                 return Err(reject(
                     self.failure,
                     RuntimeError::invalid_request("row length does not match column count"),
                 ));
             }
-            let scalar = parse_tagged_scalar(&cell, self.limits.max_cell_bytes, false)
-                .map_err(|code| reject(self.failure, cell_error(code)))?;
             *self.memory = self.memory.saturating_add(scalar.memory_bytes());
             if *self.memory > self.limits.max_memory_bytes {
                 return Err(reject(
@@ -639,6 +917,7 @@ impl<'de> Visitor<'de> for RowSeed<'_> {
 struct RowsSeed<'a> {
     columns: usize,
     limits: &'a RuntimeLimits,
+    compact: bool,
     failure: &'a Failure,
 }
 
@@ -686,6 +965,7 @@ impl<'de> Visitor<'de> for RowsSeed<'_> {
             let seed = RowSeed {
                 columns: self.columns,
                 limits: self.limits,
+                compact: self.compact,
                 memory: &mut memory,
                 failure: self.failure,
             };
@@ -729,10 +1009,12 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     RuntimeError::invalid_request("duplicate JSON key"),
                 ));
             }
-            if rows.is_some() && (key == "limits" || key == "columns") {
+            if rows.is_some() && (key == "limits" || key == "columns" || key == "row_format") {
                 return Err(reject(
                     self.failure,
-                    RuntimeError::invalid_request("columns and limits must precede rows"),
+                    RuntimeError::invalid_request(
+                        "columns, limits and row_format must precede rows",
+                    ),
                 ));
             }
             if key != "rows" {
@@ -757,9 +1039,21 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                     ));
                 }
             };
+            let compact = match map.get("row_format") {
+                None => false,
+                Some(Value::String(s)) if s == "tagged" => false,
+                Some(Value::String(s)) if s == "compact" => true,
+                Some(_) => {
+                    return Err(reject(
+                        self.failure,
+                        RuntimeError::invalid_request("invalid row_format"),
+                    ));
+                }
+            };
             rows = Some(access.next_value_seed(RowsSeed {
                 columns,
                 limits: &limits,
+                compact,
                 failure: self.failure,
             })?);
         }
@@ -798,6 +1092,7 @@ pub fn parse_request(raw: &[u8]) -> Result<ExecuteRequest, RuntimeError> {
             "op",
             "dataset_name",
             "columns",
+            "row_format",
             "rows",
             "query",
             "calculated_fields",
@@ -1103,33 +1398,78 @@ pub fn parse_request(raw: &[u8]) -> Result<ExecuteRequest, RuntimeError> {
     })
 }
 
+struct EncodedRow<'a> {
+    cells: &'a [Scalar],
+    failure: &'a Cell<Option<&'static str>>,
+}
+
+impl Serialize for EncodedRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.cells.len()))?;
+        for cell in self.cells {
+            seq.serialize_element(&TaggedScalar::new(cell, self.failure))?;
+        }
+        seq.end()
+    }
+}
+
+struct EncodedRows<'a> {
+    rows: &'a [Vec<Scalar>],
+    failure: &'a Cell<Option<&'static str>>,
+}
+
+impl Serialize for EncodedRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.rows.len()))?;
+        for row in self.rows {
+            seq.serialize_element(&EncodedRow {
+                cells: row,
+                failure: self.failure,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct SuccessResponse<'a> {
+    columns: &'a [String],
+    rows: &'a [Vec<Scalar>],
+    failure: &'a Cell<Option<&'static str>>,
+}
+
+impl Serialize for SuccessResponse<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("protocol", &PROTOCOL_VERSION)?;
+        map.serialize_entry("status", "ok")?;
+        map.serialize_entry("columns", self.columns)?;
+        map.serialize_entry(
+            "rows",
+            &EncodedRows {
+                rows: self.rows,
+                failure: self.failure,
+            },
+        )?;
+        map.end()
+    }
+}
+
 pub fn encode_success_response(
     columns: &[String],
     rows: &[Vec<Scalar>],
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let mut encoded_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut encoded_row = Vec::with_capacity(row.len());
-        for cell in row {
-            encoded_row.push(encode_tagged_scalar(cell).map_err(|code| {
-                if code == "bounds" {
-                    RuntimeError::resource_limit("output scalar exceeds bounds")
-                } else {
-                    RuntimeError::invalid_request("cannot encode output scalar")
-                }
-            })?);
-        }
-        encoded_rows.push(Value::Array(encoded_row));
-    }
-    let payload = json!({
-        "protocol": PROTOCOL_VERSION,
-        "status": "ok",
-        "columns": columns,
-        "rows": encoded_rows,
-    });
-    let bytes = serde_json::to_vec(&payload)
-        .map_err(|e| RuntimeError::invalid_request(format!("serialization error: {e}")))?;
+    let failure = Cell::new(None);
+    let payload = SuccessResponse {
+        columns,
+        rows,
+        failure: &failure,
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|e| match failure.get() {
+        Some("bounds") => RuntimeError::resource_limit("output scalar exceeds bounds"),
+        Some(_) => RuntimeError::invalid_request("cannot encode output scalar"),
+        None => RuntimeError::invalid_request(format!("serialization error: {e}")),
+    })?;
     if bytes.len() > max_output_bytes {
         return Err(RuntimeError::resource_limit(
             "serialized output exceeds max_output_bytes",

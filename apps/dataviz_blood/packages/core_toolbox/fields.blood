@@ -1,0 +1,93 @@
+namespace dv.core_toolbox
+
+priv struct Fields {
+    rows: Vec<str>
+    cols: Vec<str>
+    measures: Vec<str>
+    table: str
+}
+
+priv fn unique(items: Vec<str>) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, ()>()
+    let out: Vec<str> = []
+    for item in items {
+        if seen.contains(item) { continue }
+        seen.insert(item.clone(), ())
+        out.push(item.clone())
+    }
+    out
+}
+
+priv fn column_label(raw: str) -> str {
+    let parts = dv.pycompat.strip_brackets(raw).split(":")
+    let chosen = parts[0].clone()
+    for part in parts {
+        if part == "none" || part == "nk" || part == "qk" || part == "ok" { continue }
+        chosen = part.clone()
+        break
+    }
+    dv.pycompat.strip(chosen.replace(".", " "))
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..count {
+        if end == text.len() { break }
+        end += std.text.decode_char(text, end).len
+    }
+    text[0..end].clone()
+}
+
+priv fn table_label(doc: dv.tableau_parser.xml.Document, datasource: u64) -> str {
+    let raw = doc.attr_or(datasource, "caption", doc.attr_or(datasource, "name", "")).to_owned()
+    let cleaned = raw.replace("[", "").replace("]", "").replace(".", "")
+    first_chars(dv.pycompat.strip(cleaned), 50)
+}
+
+priv fn shelf_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    for token in dv.pycompat.strip_brackets(text.replace("] [", "][")).split("][") {
+        let parts = token.split("].[")
+        let column = if parts.len() > 1 {
+            dv.tableau_parser.trim_byte(parts[parts.len() - 1], ']')
+        } else {
+            token.clone()
+        }
+        let label = column_label(column)
+        if !label.is_empty() && label != "Measure Names" { out.push(move label) }
+    }
+    out
+}
+
+priv fn shelf(doc: dv.tableau_parser.xml.Document, worksheet: u64, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for node in doc.descendants(worksheet, name) { out.append_cloned(shelf_fields(doc.leading_text(node))) }
+    out
+}
+
+priv fn read_fields(doc: dv.tableau_parser.xml.Document, worksheet: u64) -> Fields {
+    let table = "Data"
+    if doc.first_descendant(worksheet, "datasource") is .Some(datasource)
+        && !doc.attr_or(datasource, "name", "").starts_with("Parameters") {
+        table = table_label(doc, datasource)
+    }
+    let rows = unique(shelf(doc, worksheet, "rows"))
+    let cols = unique(shelf(doc, worksheet, "cols"))
+    let placed = std.BTreeMap.new<str, ()>()
+    for name in rows { placed.insert(name.clone(), ()) }
+    for name in cols { placed.insert(name.clone(), ()) }
+    let measures: Vec<str> = []
+    for encoding in doc.descendants(worksheet, "encoding") {
+        let .Some(column) = doc.first_descendant(encoding, "column") else { continue }
+        let raw = doc.attr_or(column, "name", "").to_owned()
+        let parts = raw.split("].[")
+        let label = column_label(if parts.len() > 1 {
+            dv.tableau_parser.trim_byte(parts[parts.len() - 1], ']')
+        } else {
+            raw
+        })
+        if !label.is_empty() && !placed.contains(label) && label != "Measure Names" { measures.push(move label) }
+    }
+    Fields { rows, cols, measures: unique(measures), table }
+}

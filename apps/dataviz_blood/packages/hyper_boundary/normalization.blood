@@ -1,0 +1,103 @@
+namespace dv.hyper_boundary
+
+pub const NULL_TOKEN: str = "\u{0}"
+pub const FIELD_SEPARATOR: str = "\u{1f}"
+priv const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325
+
+@derive(Eq, Show, Copy)
+pub struct ParityReport { pub row_count: u64, pub fnv1a64: u64 }
+
+pub fn fnv1a64_update(state: u64, bytes: [u8]) -> u64 {
+    let hash = state
+    for b in bytes { hash = (hash ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    hash
+}
+
+pub fn fnv1a64(bytes: [u8]) -> u64 { fnv1a64_update(FNV_OFFSET_BASIS, bytes) }
+
+priv fn iso_date(s: str) -> bool {
+    if s.len() != 10 { return false }
+    for i in 0..10 {
+        let b = s.byte(i)
+        if i == 4 || i == 7 {
+            if b != '-' { return false }
+        } else if b < '0' || b > '9' { return false }
+    }
+    let y = std.num.parse_u64(s[..4]) ?? 0
+    let m = std.num.parse_u64(s[5..7]) ?? 0
+    let d = std.num.parse_u64(s[8..]) ?? 0
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let days: u64 = match m {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+    y > 0 && m > 0 && m <= 12 && d > 0 && d <= days
+}
+
+priv fn normalize_cell(raw: str, kind: MType, column: str) -> str fails { BoundaryError } {
+    if raw.is_empty() && kind != .Text { return NULL_TOKEN.clone() }
+    match kind {
+        .Int64 => {
+            let value: Option<i64> = try std.num.parse_i64(raw)
+            let .Some(n) = value else { fail BoundaryError.BadInt { column: column.clone(), value: raw.clone() } }
+            "$n"
+        }
+        .Number => {
+            let value = std.num.parse_f64(raw) catch {
+                std.Malformed { .. } => fail BoundaryError.BadNumber { column: column.clone(), value: raw.clone() }
+            }
+            let sign = if value.is_nan() && raw.starts_with("-") { 0x8000000000000000u64 } else { 0u64 }
+            std.text.fmt_hex_u64_upper(value.to_bits() | sign, 16)
+        }
+        .Logical => match raw {
+            "True" => "true", "False" => "false",
+            _ => fail BoundaryError.BadBool { column: column.clone(), value: raw.clone() },
+        },
+        .Date | .Datetime => {
+            let end = if kind == .Date { raw.len() } else { let a = raw.find(" ") ?? raw.len()
+                let b = raw.find("T") ?? raw.len()
+                if a < b { a } else { b } }
+            if !iso_date(raw[..end]) { fail BoundaryError.BadDate { column: column.clone(), value: raw.clone() } }
+            raw.clone()
+        }
+        .Text => raw.clone(),
+    }
+}
+
+priv fn check_header(columns: Vec<(str, MType)>, header: Vec<str>) fails { BoundaryError } {
+    let expected: Vec<str> = []
+    for pair in columns { expected.push(pair.0.clone()) }
+    if expected != header { fail BoundaryError.HeaderMismatch { m_columns: expected, csv_header: header.clone() } }
+}
+
+pub fn normalize_csv_typed(data: [u8], schema: Schema, mut out: std.bytes.Bytes, flexible: bool = false) -> ParityReport fails { BoundaryError } {
+    normalize(data, schema, flexible, true, mut out)?
+}
+
+priv fn normalize(data: [u8], schema: Schema, flexible: bool, emit: bool, mut out: std.bytes.Bytes) -> ParityReport fails { BoundaryError } {
+    validate_columns(schema.columns)?
+    let reader = CsvReader.new(data)
+    let header = reader.next(data, .None)?
+    check_header(schema.columns, if header is .Some(row) { row.fields.clone() } else { [] })?
+    let width = schema.columns.len()
+    let expected: Option<u64> = if flexible || header.is_none() { .None } else { .Some(width) }
+    let count: u64 = 0
+    let hash = FNV_OFFSET_BASIS
+    let line = std.bytes.Bytes.new()
+    loop {
+        let .Some(row) = reader.next(data, expected)? else { break }
+        if row.fields.len() != width { fail BoundaryError.InvalidRecordLength { expected: width, actual: row.fields.len() } }
+        line.clear()
+        line.push_u64(count)
+        for i in 0..width {
+            line.push_str(FIELD_SEPARATOR)
+            line.push_str(normalize_cell(row.fields[i], schema.columns[i].1, schema.columns[i].0)?)
+        }
+        line.push_byte('\n')
+        if emit { out.push_bytes(line.view_of()) }
+        hash = fnv1a64_update(hash, line.view_of())
+        count += 1
+    }
+    ParityReport { row_count: count, fnv1a64: hash }
+}

@@ -1,0 +1,202 @@
+namespace dv.service_powerquery
+
+pub const PROTOCOL: str = "dataviz.embedded-m.v1"
+pub const MAX_EXACT_INTEGER: i64 = 9007199254740992
+pub const DEFAULT_MAX_EXPRESSION_BYTES: u64 = 4194304
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 67108864
+pub const REDACTED: str = "[REDACTED]"
+priv const NODE_KINDS: [str; 12] = ["document", "datasource", "field", "calculation", "parameter", "filter", "page", "visual", "layout_zone", "relationship", "forecast", "unknown"]
+
+@derive(Eq, Show)
+pub struct PowerQueryError {
+    pub reason: str
+}
+
+pub fn PowerQueryError.new(reason: str) -> PowerQueryError { PowerQueryError { reason: reason.clone() } }
+
+pub fn PowerQueryError.into_service_error(error: PowerQueryError) -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.new(error.reason, 400, "POWER_QUERY_ERROR")
+}
+
+@derive(Eq, Show)
+pub struct SourceUnavailable {
+    pub reason: str
+}
+
+pub fn SourceUnavailable.new(reason: str) -> SourceUnavailable { SourceUnavailable { reason: reason.clone() } }
+
+@derive(Eq, Show)
+pub enum DecodeFailure {
+    Source { reason: str }
+    Decoder { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct DatasetColumn {
+    pub name: str
+    pub data_type: str
+    pub nullable: bool
+}
+
+pub struct MaterializedDataset {
+    pub name: str
+    pub parquet_path: str
+    pub schema: Vec<DatasetColumn>
+    pub row_count: u64
+    pub aliases: std.BTreeMap<str, str>
+}
+
+pub struct ParquetDatasetMeta {
+    pub file_sha256: str
+    pub file_bytes: u64
+    pub column_types: Vec<str>
+    pub whole_day_columns: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct SourceStatus {
+    pub status: str
+    pub reason: Option<str>
+    pub rows: Option<u64>
+    pub partitions: u64
+}
+
+pub fn SourceStatus.materialized(rows: u64, partitions: u64) -> SourceStatus {
+    SourceStatus { status: "materialized", reason: .None, rows: .Some(rows), partitions }
+}
+
+pub fn SourceStatus.unavailable(reason: str, partitions: u64) -> SourceStatus {
+    SourceStatus { status: "data_unavailable", reason: .Some(reason.clone()), rows: .None, partitions }
+}
+
+pub struct PowerBIHydration {
+    pub datasets: std.BTreeMap<str, MaterializedDataset>
+    pub metadata: std.BTreeMap<str, ParquetDatasetMeta>
+    pub sources: std.BTreeMap<str, SourceStatus>
+    pub decoder_sha256: Option<str>
+}
+
+@derive(Copy)
+pub struct HydrationLimits {
+    pub max_rows: u64
+    pub max_cells: u64
+    pub max_decoder_calls: u64
+    pub max_output_bytes: u64
+    pub max_seconds: f64
+}
+
+pub fn HydrationLimits.default() -> HydrationLimits {
+    HydrationLimits { max_rows: 50000000, max_cells: 2000000000, max_decoder_calls: 256, max_output_bytes: 4294967296, max_seconds: 300.0 }
+}
+
+pub fn HydrationLimits.validate(limits: HydrationLimits) fails { dv.service_core.ServiceError } {
+    let empty = limits.max_rows == 0 || limits.max_cells == 0 || limits.max_decoder_calls == 0 || limits.max_output_bytes == 0
+    if empty || !std.f64.is_finite(limits.max_seconds) || limits.max_seconds <= 0.0 {
+        fail dv.service_core.ServiceError.bad_request("Hydration limits must be positive.")
+    }
+}
+
+pub struct DecodedTable {
+    pub columns: Vec<str>
+    pub types: Vec<str>
+    pub rows: Vec<Vec<Scalar>>
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind { Document, Datasource, Field, Calculation, Parameter, Filter, Page, Visual, LayoutZone, Relationship, Forecast, Unknown }
+
+pub fn NodeKind.parse(text: str) -> Option<NodeKind> {
+    let kinds: [NodeKind; 12] = [.Document, .Datasource, .Field, .Calculation, .Parameter, .Filter, .Page, .Visual, .LayoutZone, .Relationship, .Forecast, .Unknown]
+    for i in 0..12 { if NODE_KINDS[i] == text { return .Some(kinds[i]) } }
+    .None
+}
+
+pub struct SourceNode {
+    pub node_id: str
+    pub kind: NodeKind
+    pub origin_kind: str
+    pub origin_tag: str
+    pub name: str
+    pub attributes: std.json.Value
+    pub raw_payload: Option<std.json.Value>
+    pub children: Vec<SourceNode>
+}
+
+pub struct SourceAst {
+    pub schema_version: str
+    pub origin_kind: str
+    pub root: SourceNode
+    pub metadata: std.json.Value
+}
+
+@derive(Copy)
+pub struct InvalidAst {}
+
+priv fn text_field(value: std.json.Value, name: str) -> str fails { InvalidAst } {
+    let .Some(found) = value.get_view(name) else { return "" }
+    let .Str { value: text } = found else { fail InvalidAst {} }
+    text.clone()
+}
+
+priv fn required_field(value: std.json.Value, name: str) -> str fails { InvalidAst } {
+    if value.get_view(name).is_none() { fail InvalidAst {} }
+    text_field(value, name)?
+}
+
+priv fn object_field(value: std.json.Value, name: str) -> std.json.Value fails { InvalidAst } {
+    let .Some(found) = value.get_view(name) else { return std.json.object().finish() }
+    if !found.is_object() { fail InvalidAst {} }
+    found.to_owned()
+}
+
+pub fn SourceNode.from_json(value: std.json.Value) -> SourceNode fails { InvalidAst } {
+    if !value.is_object() { fail InvalidAst {} }
+    let .Some(kind) = NodeKind.parse(required_field(value, "kind")?) else { fail InvalidAst {} }
+    let raw_payload: Option<std.json.Value> = .None
+    if value.get_view("raw_payload") is .Some(found) {
+        if !found.is_null() { raw_payload = .Some(object_field(value, "raw_payload")?) }
+    }
+    let children: Vec<SourceNode> = []
+    if value.get_view("children") is .Some(found) {
+        let .List { items } = found else { fail InvalidAst {} }
+        for i in 0..items.len() { children.push(SourceNode.from_json(items.get(i))?) }
+    }
+    SourceNode {
+        node_id: required_field(value, "node_id")?,
+        kind,
+        origin_kind: text_field(value, "origin_kind")?,
+        origin_tag: text_field(value, "origin_tag")?,
+        name: text_field(value, "name")?,
+        attributes: object_field(value, "attributes")?,
+        raw_payload,
+        children,
+    }
+}
+
+pub fn SourceAst.from_json(value: std.json.Value) -> SourceAst fails { InvalidAst } {
+    if !value.is_object() { fail InvalidAst {} }
+    let .Some(root) = value.get_view("root") else { fail InvalidAst {} }
+    SourceAst {
+        schema_version: text_field(value, "schema_version")?,
+        origin_kind: text_field(value, "origin_kind")?,
+        root: SourceNode.from_json(root)?,
+        metadata: object_field(value, "metadata")?,
+    }
+}
+
+priv fn attribute_text(value: std.json.Value, name: str) -> Option<str> {
+    let .Some(found) = value.get_view(name) else { return .None }
+    let .Str { value: text } = found else { return .None }
+    .Some(text.clone())
+}
+
+priv fn attribute_is(value: std.json.Value, name: str, expected: str) -> bool {
+    let .Some(found) = value.get_view(name) else { return false }
+    let .Str { value: text } = found else { return false }
+    text == expected
+}
+
+pub fn dataset_parquet_filename(name: str, index: u64) -> str {
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name)))
+    "dataset_${index}_${digest[0..16]}.parquet"
+}

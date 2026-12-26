@@ -1,0 +1,244 @@
+namespace dv.powerbi_source_diagnosis
+
+priv const REDACTED: str = "[REDACTED]"
+priv const KEY_PATTERN: str = "(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|sig)"
+
+priv const SENSITIVE_QUERY_KEYS: [str; 14] = [
+    "password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "access_token", "refresh_token", "client_secret",
+    "authorization", "sig", "sas_token", "signature",
+]
+
+priv struct Patterns {
+    identifier: regex.Matcher
+    placeholder: regex.Matcher
+    assignments: Vec<regex.Matcher>
+}
+
+@derive(Copy)
+priv struct Range {
+    lo: u64
+    hi: u64
+}
+
+priv struct UrlParts {
+    scheme: str
+    hostname: str
+    port: Option<u64>
+    path: str
+    query: str
+    fragment: str
+}
+
+priv enum UrlSplit {
+    NotUrl
+    InvalidIpv6
+    Parts { parts: UrlParts }
+}
+
+priv fn matcher(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?
+}
+
+priv fn compile_patterns() -> Patterns fails { regex.Refused } {
+    let double_quoted = "(?i)$KEY_PATTERN[\"']?\\s*[:=]\\s*\"([^\"\\n]*)\""
+    let single_quoted = "(?i)$KEY_PATTERN[\"']?\\s*[:=]\\s*'([^'\\n]*)'"
+    let connection = "(?i)(?:password|pwd|user\\s+id|uid|secret|access[_ -]?token)\\s*=\\s*([^;\\r\\n]+)"
+    let unquoted = "(?i)$KEY_PATTERN\\s*=\\s*([^;,&\\s\\]\\}\\)]+)"
+    let bearer = "(?i)\\bBearer\\s+([A-Za-z0-9._~+/=-]{8,})"
+    let assignments: Vec<regex.Matcher> = []
+    for pattern in [double_quoted, single_quoted, connection, unquoted, bearer] { assignments.push(matcher(pattern)?) }
+    Patterns {
+        identifier: matcher("^[\\p{Lu}\\p{Ll}\\p{Lt}\\p{Lm}\\p{Lo}\\p{Nl}\\p{Nd}\\p{Pc}\\p{Mn}\\p{Mc}\\p{Cf}]$")?,
+        placeholder: matcher("(?i)^(?:\\*+|x+|<[^>]+>|your[_ -].*|change[_ -].*|none|null|false|true|credential\\.current\\(\\)|environment\\.[a-z_]+)$")?,
+        assignments,
+    }
+}
+
+priv fn trim(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let decoded = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(decoded.c) { break }
+        start += decoded.len
+    }
+    let end = text.len()
+    while end > start {
+        let before = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, before).c) { break }
+        end = before
+    }
+    text[start..end].clone()
+}
+
+priv fn is_secret_literal(value: str, patterns: Patterns) -> bool {
+    let cleaned = trim(value).trim_matches("\"'")
+    !cleaned.is_empty() && !regex.is_match(patterns.placeholder, cleaned)
+}
+
+priv fn secret_ranges(text: str, patterns: Patterns) -> Vec<Range> {
+    let ranges: Vec<Range> = []
+    for assignment in patterns.assignments {
+        for found in assignment.captures_all(text) {
+            let .Some(span) = found.get(1) else { continue }
+            if is_secret_literal(text[span.lo..span.hi].clone(), patterns) { ranges.push(Range { lo: span.lo, hi: span.hi }) }
+        }
+    }
+    ranges.sort_by { a, b => if a.lo == b.lo { b.hi.cmp(a.hi) } else { a.lo.cmp(b.lo) } }
+    ranges
+}
+
+priv fn sanitize_text(text: str, patterns: Patterns) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    let last: Option<Range> = .None
+    for range in secret_ranges(text, patterns) {
+        if last is .Some(accepted) && range.lo < accepted.hi { continue }
+        out.push(text[cursor..range.lo])
+        out.push(REDACTED)
+        cursor = range.hi
+        last = .Some(range)
+    }
+    out.push(text[cursor..])
+    out
+}
+
+priv fn is_valid_scheme(text: str) -> bool {
+    if text.is_empty() || !std.text.is_ascii_alpha(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+priv fn cut(text: str, separator: str) -> (str, Option<str>) {
+    let at = text.find(separator) ?? text.len()
+    if at == text.len() { return (text.clone(), .None) }
+    (text[0..at].clone(), .Some(text[at + separator.len()..].clone()))
+}
+
+priv fn parse_port(raw: str) -> Option<u64> {
+    let from: u64 = if raw.starts_with(":") || raw.starts_with("/") { 1 } else { 0 }
+    if from == raw.len() { return .None }
+    let port: u64 = 0
+    for i in from..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { return .None }
+        port = port * 10 + (raw.byte(i) - '0').to_u64()
+        if port > 65535 { return .None }
+    }
+    if port == 0 { .None } else { .Some(port) }
+}
+
+priv fn split_url(url: str) -> UrlSplit {
+    let cleaned = url.replace("\t", "").replace("\r", "").replace("\n", "")
+    let scheme = ""
+    let rest = cleaned.clone()
+    let head = cut(cleaned, ":")
+    if head.1 is .Some(tail) && is_valid_scheme(head.0) {
+        scheme = std.text.ascii_lower_str(head.0)
+        rest = tail.clone()
+    }
+    if !rest.starts_with("//") { return .NotUrl }
+    let end: u64 = 2
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let netloc = rest[2..end].clone()
+    if netloc.contains("[") != netloc.contains("]") { return .InvalidIpv6 }
+    let tail = cut(rest[end..].clone(), "#")
+    let target = cut(tail.0, "?")
+    let host = netloc.clone()
+    let user_end: Option<u64> = try netloc.rfind("@")
+    if user_end is .Some(at) { host = netloc[at + 1..].clone() }
+    let location = if host.contains("[") { cut(cut(host, "[").1 ?? "", "]") } else { cut(host, ":") }
+    .Parts(UrlParts {
+        scheme,
+        hostname: dv.pycompat.lower(location.0),
+        port: parse_port(location.1 ?? ""),
+        path: target.0.clone(),
+        query: target.1 ?? "",
+        fragment: tail.1 ?? "",
+    })
+}
+
+priv fn hex_value(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 }
+}
+
+priv fn unquote_plus(text: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '%' && at + 2 < text.len() && std.text.is_ascii_hexdigit(text.byte(at + 1))
+            && std.text.is_ascii_hexdigit(text.byte(at + 2)) {
+            bytes.push_byte(hex_value(text.byte(at + 1)) * 16 + hex_value(text.byte(at + 2)))
+            at += 3
+        } else {
+            bytes.push_byte(if c == '+' { ' ' } else { c })
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn quote_plus(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '~' {
+            out.push(text[i..i + 1])
+        } else if c == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            out.push_hex_u64_upper(c.to_u64(), 2)
+        }
+    }
+    out
+}
+
+priv fn is_sensitive_key(key: str) -> bool {
+    let name = dv.pycompat.lower(key)
+    for sensitive in SENSITIVE_QUERY_KEYS {
+        if name == sensitive { return true }
+    }
+    false
+}
+
+priv fn filter_query(query: str) -> str {
+    let kept: Vec<str> = []
+    for term in query.split("&") {
+        if term.is_empty() { continue }
+        let pair = cut(term, "=")
+        let key = unquote_plus(pair.0)
+        if is_sensitive_key(key) { continue }
+        kept.push("${quote_plus(key)}=${quote_plus(unquote_plus(pair.1 ?? ""))}")
+    }
+    std.text.join(kept, "&")
+}
+
+priv fn sanitize_url_identity(url: str) -> str {
+    match split_url(url) {
+        .NotUrl => url.clone(),
+        .InvalidIpv6 => REDACTED.clone(),
+        .Parts(parts) => {
+            let out = parts.scheme.clone()
+            out.push("://")
+            out.push(if parts.hostname.contains(":") { "[${parts.hostname}]" } else { parts.hostname.clone() })
+            if parts.port is .Some(port) {
+                out.push(":")
+                out.push_u64(port)
+            }
+            out.push(parts.path)
+            let query = filter_query(parts.query)
+            if !query.is_empty() {
+                out.push("?")
+                out.push(query)
+            }
+            if !parts.fragment.is_empty() {
+                out.push("#")
+                out.push(parts.fragment)
+            }
+            out
+        }
+    }
+}

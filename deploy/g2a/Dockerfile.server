@@ -1,0 +1,99 @@
+FROM rust:1.100.1-slim-bookworm AS builder
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates curl unzip pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN arch="$(uname -m)"; \
+    if [ "$arch" = "x86_64" ]; then \
+      asset=protoc-37.0-linux-x86_64.zip; \
+      sha=afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88; \
+    else \
+      echo "unsupported arch (pin protoc sha256 first): $arch" >&2; exit 1; \
+    fi; \
+    curl -fsSL --max-time 60 --retry 2 \
+      "https://github.com/protocolbuffers/protobuf/releases/download/v37.0/$asset" \
+      -o "/tmp/$asset"; \
+    echo "$sha  /tmp/$asset" | sha256sum -c -; \
+    unzip -q "/tmp/$asset" -d /usr/local/protoc; \
+    chmod +x /usr/local/protoc/bin/protoc; \
+    rm -f "/tmp/$asset"
+
+ENV PROTOC=/usr/local/protoc/bin/protoc
+
+WORKDIR /src
+COPY rust ./rust
+COPY Demos/migration_showcase ./Demos/migration_showcase
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/rust/target \
+    cd /src/rust \
+ && cargo fetch --locked \
+ && cargo build --release --locked --offline -p dataviz-server --features bundled-duckdb \
+ && cargo build --release --locked --offline -p dataviz-tools \
+ && cargo build --release --locked --offline -p dataviz-mcp --features bundled-duckdb \
+ && mkdir -p /out \
+ && cp -p target/release/dataviz-server target/release/dataviz-tools target/release/dataviz-mcp /out/
+
+FROM debian:bookworm-slim AS server-base
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 appgroup \
+ && useradd --uid 10001 --gid appgroup --no-create-home --shell /usr/sbin/nologin appuser \
+ && install -d -m 0700 -o appuser -g appgroup /var/cache/dataviz
+
+COPY --from=builder /out/dataviz-server /usr/local/bin/dataviz-server
+COPY --from=builder /out/dataviz-tools /usr/local/bin/dataviz-tools
+COPY --from=builder /out/dataviz-mcp /usr/local/bin/dataviz-mcp
+
+ENV PORT=8000 \
+    DATAVIZ_SNAPSHOT_STAGING_DIRECTORY=/var/cache/dataviz/snapshots \
+    DATAVIZ_DUCKDB_WORK_DIR=/var/cache/dataviz/duckdb
+
+USER 10001:10001
+EXPOSE 8000
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD ["curl", "-sf", "http://127.0.0.1:8000/healthz"]
+
+ENTRYPOINT ["dataviz-server"]
+CMD ["serve"]
+
+FROM debian:bookworm-slim AS hyperd-extractor
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN arch="$(uname -m)" \
+ && if [ "$arch" != "x86_64" ]; then \
+      echo "unsupported arch (hyperd is only published for x86_64): $arch" >&2; exit 1; \
+    fi \
+ && wheel=tableauhyperapi-0.0.26963-py3-none-manylinux2014_x86_64.whl \
+ && info=tableauhyperapi-0.0.26963.dist-info \
+ && curl -fsSL --max-time 600 --retry 2 \
+      "https://files.pythonhosted.org/packages/13/0f/a60fdcfbf8f9745333d611c5eacf483ba513d5dccb51bfc1a50420820dfe/$wheel" \
+      -o "/tmp/$wheel" \
+ && echo "35376f598c6fdfa52fe25769778f756e2daec1c124ff8f471b5e098cb9cf7863  /tmp/$wheel" | sha256sum -c - \
+ && unzip -q "/tmp/$wheel" tableauhyperapi/bin/hyper/hyperd \
+      "$info/LICENSE" "$info/NOTICES.txt" "$info/HYPER_API_OSS_disclosure.txt" -d /tmp/hyper-wheel \
+ && install -d -m 0755 /opt/tableau /usr/share/licenses/tableauhyperapi \
+ && install -m 0755 /tmp/hyper-wheel/tableauhyperapi/bin/hyper/hyperd /opt/tableau/hyperd \
+ && install -m 0644 /tmp/hyper-wheel/"$info"/LICENSE /tmp/hyper-wheel/"$info"/NOTICES.txt \
+      /tmp/hyper-wheel/"$info"/HYPER_API_OSS_disclosure.txt /usr/share/licenses/tableauhyperapi/ \
+ && rm -rf "/tmp/$wheel" /tmp/hyper-wheel
+
+FROM server-base AS worker-hyper
+
+COPY --from=hyperd-extractor /opt/tableau/hyperd /opt/tableau/hyperd
+COPY --from=hyperd-extractor /usr/share/licenses/tableauhyperapi/ /usr/share/licenses/tableauhyperapi/
+
+ENV DATAVIZ_HYPERD_PATH=/opt/tableau/hyperd \
+    MALLOC_ARENA_MAX=1
+
+FROM server-base AS server

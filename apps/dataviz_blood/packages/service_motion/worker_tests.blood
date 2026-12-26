@@ -1,0 +1,260 @@
+namespace dv.service_motion
+
+test "prepare writes the controlled bundle and persists its state" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let spec = spec_for(snapshot)?
+            let prepared = worker.prepare(spec, snapshot, .Some("owner"))?
+            let directory = prepared.directory.clone()
+            assert is_job_id(prepared.job_id)
+            for name in ["Cargo.toml", "Cargo.lock", "captions.vtt", "motion.json", "manifest.json", "state.json", "src/main.rs", "media/font.ttf"] {
+                assert is_file(join_path(directory, name))
+            }
+            assert text_of(join_path(directory, "captions.vtt"))? == compile_motion(spec, snapshot, "Inter")?.captions_vtt
+            let metadata = some(JsonFields.read(worker.metadata(prepared.job_id)?))?
+            let keys: Vec<str> = [entry.key.clone() for entry in metadata.entries]
+            let head: Vec<str> = [keys[i].clone() for i in 0..4]
+            let tail: Vec<str> = [keys[i].clone() for i in keys.len() - 5..keys.len()]
+            assert std.text.join(head, " ") == "schema_version engine engine_version motion_id"
+            assert std.text.join(tail, " ") == "job_id principal_id spec_hash status attempts"
+            assert status(worker, prepared.job_id)? == "prepared"
+            assert field(worker, prepared.job_id, "attempts")?.as_u64() == .Some(0)
+            assert field(worker, prepared.job_id, "principal_id")?.as_str() == .Some("owner")
+            assert field(worker, prepared.job_id, "spec_hash")?.as_str() == .Some(spec_hash(spec))
+            assert worker.get_spec(prepared.job_id)? == spec
+            assert worker.get_snapshot(prepared.job_id)? == snapshot
+            assert is_file(worker.get_captions(prepared.job_id)?)
+            let state = some(read_json(join_path(directory, "state.json")))?
+            assert member(member(state, "result"), "status").as_str() == .Some("prepared")
+            let hashes = member(state, "hashes")
+            assert member(hashes, "Cargo.lock").as_str() == .Some(digest("version = 4\n"))
+            assert member(hashes, "media/font.ttf").as_str() == .Some(digest("fixture font"))
+            assert directory_count("/w/jobs")? == 1
+        }
+    }
+}
+
+test "foreign or modified bundle files fail closed" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let first = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            let second = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            let captions = join_path(first.directory, "captions.vtt")
+            let original = text_of(captions)?
+            write_text(captions, "tampered")?
+            assert shown(try worker.metadata(first.job_id)) == "${DENIED_CODE}bundle modificado después de prepararlo"
+            write_text(captions, original)?
+            assert status(worker, first.job_id)? == "prepared"
+            write_text(join_path(first.directory, "intruder.txt"), "x")?
+            assert shown(try worker.get_spec(first.job_id)) == "${DENIED_CODE}archivo ajeno al bundle controlado"
+            let extra = join_path(second.directory, "src/extra.rs")
+            write_text(extra, "x")?
+            assert shown(try worker.get_output(second.job_id)) == "${DENIED_CODE}archivo ajeno a la plantilla controlada"
+            std.sys.Fs.remove(extra)?
+            assert status(worker, second.job_id)? == "prepared"
+        }
+    }
+}
+
+test "links that leave the sandbox are denied" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let first = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            let captions = join_path(first.directory, "captions.vtt")
+            write_text("/w/outside.vtt", text_of(captions)?)?
+            std.sys.Fs.remove(captions)?
+            std.sys.Fs.symlink("/w/outside.vtt", captions)?
+            assert shown(try worker.metadata(first.job_id)) == "${DENIED_CODE}archivo fuera del sandbox"
+            let second = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            std.sys.Fs.symlink("/w/outside.vtt", join_path(second.directory, "out.mp4"))?
+            assert shown(try worker.metadata(second.job_id)) == "${DENIED_CODE}salida fuera del sandbox"
+            let third = worker.prepare(spec_for(snapshot)?, snapshot, .None)?
+            std.sys.Fs.rename(third.directory, "/w/moved")?
+            std.sys.Fs.symlink("/w/moved", third.directory)?
+            assert shown(try worker.metadata(third.job_id)) == "${DENIED_CODE}job fuera del sandbox"
+        }
+    }
+}
+
+test "cancel, retry and approval boundaries follow the Python worker" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, std.sys.Clock.Test, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .Some("owner"))?
+            let cancelled = worker.cancel(job.job_id)?
+            assert member(cancelled, "status").as_str() == .Some("cancelled")
+            assert member(cancelled, "render_verified").as_bool() == .Some(false)
+            assert member(worker.cancel(job.job_id)?, "status").as_str() == .Some("cancelled")
+            assert shown(try worker.get_output(job.job_id)) == "${UNAVAILABLE_CODE}el job no contiene un vídeo aprobado"
+            let retried = worker.retry(job.job_id)?
+            assert retried.job_id != job.job_id
+            assert status(worker, retried.job_id)? == "prepared"
+            assert field(worker, retried.job_id, "principal_id")?.as_str() == .Some("owner")
+            assert shown(try worker.retry(retried.job_id)) == "${INVALID_CODE}retry requiere job fallido, cancelado o interrumpido"
+            worker.claim(retried.job_id)?
+            assert status(worker, retried.job_id)? == "building"
+            assert field(worker, retried.job_id, "attempts")?.as_u64() == .Some(1)
+            worker.release_claim(retried.job_id)?
+            assert status(worker, retried.job_id)? == "prepared"
+            assert field(worker, retried.job_id, "attempts")?.as_u64() == .Some(0)
+            worker.claim(retried.job_id)?
+            assert shown(try worker.execute(retried.job_id, true)) == "${DENIED_CODE}render requiere aprobación humana del job"
+            assert status(worker, retried.job_id)? == "failed"
+            assert field(worker, retried.job_id, "error")?.as_str() == .Some("render requiere aprobación humana del job")
+            assert field(worker, retried.job_id, "attempts")?.as_u64() == .Some(1)
+            assert shown(try worker.cancel(retried.job_id)) == "${INVALID_CODE}el job ya terminó; no se puede cancelar"
+            assert shown(try worker.release_claim(retried.job_id)) == "ok"
+        }
+    }
+}
+
+test "authorization is rechecked before every read" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, std.sys.Clock.Test, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let id = worker.prepare(spec_for(snapshot)?, snapshot, .None)?.job_id.clone()
+            Stage.change { mut held => held.allowed = false }
+            let revoked = "${DENIED_CODE}snapshot revocado o inaccesible"
+            assert shown(try worker.get_snapshot(id)) == revoked
+            assert shown(try worker.get_spec(id)) == revoked
+            assert shown(try worker.get_captions(id)) == revoked
+            assert shown(try worker.get_output(id)) == revoked
+            assert shown(try worker.metadata(id)) == revoked
+            assert shown(try worker.cancel(id)) == revoked
+            assert shown(try worker.claim(id)) == revoked
+            assert shown(try worker.retry(id)) == revoked
+            assert shown(try worker.execute(id, false)) == revoked
+            Stage.change { mut held => held.allowed = true }
+            assert status(worker, id)? == "prepared"
+        }
+    }
+}
+
+test "stale or expired snapshots are refused before any directory is created" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(Script { offset_seconds: 31, ..script() }) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let refused = "${DENIED_CODE}Motion requiere snapshot vigente y frescura demostrada"
+            let stale = timed_snapshot(SOON, "stale")?
+            let fresh = timed_snapshot(SOON, "fresh")?
+            assert shown(try worker.prepare(spec_for(stale)?, stale, .None)) == refused
+            assert shown(try worker.prepare(spec_for(fresh)?, fresh, .None)) == refused
+            assert !std.sys.Fs.exists("/w/jobs")?
+            Stage.change { mut held => held.offset_seconds = 0 }
+            assert shown(try worker.prepare(spec_for(stale)?, stale, .None)) == refused
+            assert !std.sys.Fs.exists("/w/jobs")?
+            let job = worker.prepare(spec_for(fresh)?, fresh, .None)?
+            Stage.change { mut held => held.offset_seconds = 30 }
+            assert shown(try worker.metadata(job.job_id)) == refused
+        }
+    }
+}
+
+test "jobs are recovered and interrupted work is marked after a restart" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let snapshot = single_snapshot()?
+            let ids: Vec<str> = []
+            provide { MotionMemory } {
+                let worker = MotionWorker.open(stage_options())?
+                ids.push(worker.prepare(spec_for(snapshot)?, snapshot, .Some("owner"))?.job_id.clone())
+                ids.push(worker.prepare(spec_for(snapshot)?, snapshot, .None)?.job_id.clone())
+                worker.claim(ids[1])?
+            }
+            std.sys.Fs.make_dir_all("/w/jobs/0123456789abcdef0123456789abcdef")?
+            write_text("/w/jobs/0123456789abcdef0123456789abcdef/state.json", "{not json")?
+            std.sys.Fs.make_dir_all("/w/jobs/not-a-job")?
+            write_text("/w/jobs/not-a-job/state.json", "{}")?
+            provide { MotionMemory } {
+                let worker = MotionWorker.open(stage_options())?
+                assert status(worker, ids[0])? == "prepared"
+                assert status(worker, ids[1])? == "interrupted"
+                assert field(worker, ids[1], "render_verified")?.as_bool() == .Some(false)
+                assert field(worker, ids[1], "attempts")?.as_u64() == .Some(1)
+                assert shown(try worker.claim(ids[1])) == "$INVALID_CODE$NOT_PREPARED"
+                worker.claim(ids[0])?
+                assert status(worker, worker.retry(ids[1])?.job_id)? == "prepared"
+                assert shown(try worker.metadata("0123456789abcdef0123456789abcdef")) == "$INVALID_CODE$MISSING_JOB"
+            }
+        }
+    }
+}
+
+test "pruning removes expired jobs, and terminal jobs only when full" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, std.sys.Clock.Test, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(MotionWorkerOptions { max_jobs: 2, ..stage_options() })?
+            let soon = timed_snapshot(SOON, "fresh")?
+            let late = timed_snapshot(LATE, "fresh")?
+            let first = worker.prepare(spec_for(soon)?, soon, .None)?
+            let _ = worker.prepare(spec_for(late)?, late, .None)?
+            assert shown(try worker.prepare(spec_for(late)?, late, .None)) == "${UNAVAILABLE_CODE}límite de trabajos Motion alcanzado"
+            assert directory_count("/w/jobs")? == 2
+            Stage.change { mut held => held.offset_seconds = 31 }
+            let third = worker.prepare(spec_for(late)?, late, .None)?
+            assert !std.sys.Fs.exists(first.directory)?
+            assert shown(try worker.metadata(first.job_id)) == "$INVALID_CODE$MISSING_JOB"
+            let _ = worker.cancel(third.job_id)?
+            let fourth = worker.prepare(spec_for(late)?, late, .None)?
+            assert fourth.job_id != third.job_id
+            assert !std.sys.Fs.exists(third.directory)?
+            assert directory_count("/w/jobs")? == 2
+        }
+    }
+}
+
+test "a refused preparation leaves no directory and frees its slot" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let snapshot = single_snapshot()?
+            let spec = spec_for(snapshot)?
+            let limited = MotionWorkerOptions { max_jobs: 1, ..stage_options() }
+            let font_problem = "${UNAVAILABLE_CODE}el worker necesita una fuente local TTF/OTF configurada"
+            for font in ["/w/missing.ttf", "/w/Cargo.lock"] {
+                let worker = MotionWorker.open(MotionWorkerOptions { font_file: font.clone(), ..limited.clone() })?
+                assert shown(try worker.prepare(spec, snapshot, .None)) == font_problem
+            }
+            let no_lock = MotionWorker.open(MotionWorkerOptions { cargo_lock: .Some("/w/none.lock"), ..limited.clone() })?
+            assert shown(try no_lock.prepare(spec, snapshot, .None)) == "${UNAVAILABLE_CODE}Cargo.lock configurado no existe"
+            assert directory_count("/w/jobs")? == 0
+            let worker = MotionWorker.open(limited)?
+            assert shown(try worker.prepare(spec, snapshot, .None)) == "ok"
+            assert shown(try MotionWorker.open(MotionWorkerOptions { max_jobs: 0, ..stage_options() })) == "${INVALID_CODE}max_jobs must be positive"
+        }
+    }
+}
+
+test "a job cannot be regenerated for another project" {
+    provide { std.sys.MemFs, DrawnRandom, std.sys.Env.Empty, MotionMemory } {
+        provide { ScriptedStage(script()) } {
+            install()?
+            let worker = MotionWorker.open(stage_options())?
+            let snapshot = single_snapshot()?
+            let job = worker.prepare(spec_for(snapshot)?, snapshot, .Some("owner"))?
+            for key in ["tenant_id", "project_id"] {
+                let other = AnalysisSnapshot.from_value(with_field(snapshot.to_value(), key, "\"other\"")?)?
+                let spec = spec_for(other)?
+                assert shown(try worker.regenerate(job.job_id, spec, other)) == "${DENIED_CODE}no se puede regenerar entre proyectos"
+            }
+            let next = worker.regenerate(job.job_id, spec_for(snapshot)?, snapshot)?
+            assert field(worker, next.job_id, "principal_id")?.as_str() == .Some("owner")
+        }
+    }
+}

@@ -7,6 +7,7 @@ pub mod ir;
 pub mod model;
 pub mod presentation;
 pub mod protocol;
+pub mod review;
 pub mod safety;
 pub mod value;
 
@@ -18,4 +19,5 @@ pub use interaction::{InteractionOperation, materialize_interactions, parse_inte
 pub use model::{MODEL_SCHEMA_VERSION, SemanticModel, Target};
 pub use presentation::{PresentationOperation, materialize_presentation, parse_presentation};
 pub use protocol::{PROTOCOL, error_response, handle_request};
+pub use review::{Advice, review};
 pub use value::{Budget, DEFAULT_BUDGET, EngineError, Status};

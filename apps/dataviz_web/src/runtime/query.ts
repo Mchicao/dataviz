@@ -170,6 +170,8 @@ export const refreshVisualsEffect = Effect.fn('DataViz.refreshVisuals')(
             if (item.dataset.has_more !== undefined) {options.onWindow?.(visual.name, item.dataset.has_more);}
             updates[position] = [visual.name, resultsFromDataset(visual, item.dataset.rows)];
           }
+        } else if (item.status === 403 && item.error === 'DATA_ROLE_REQUIRED') {
+          for (const position of group.indices) {updates[position] = [visuals[position].name, { reason: 'data_role_required', status: 'data_unavailable' }];}
         } else {
           failures.push({ code: item.error, status: item.status, visuals: group.indices.map((position) => visuals[position].name) });
         }

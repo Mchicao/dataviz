@@ -1,0 +1,234 @@
+namespace dv.tabular_ingest
+
+@derive(Copy)
+priv struct Scanner {
+    at: u64
+}
+
+priv struct Tracker {
+    limits: JsonLimits
+    nodes: u64
+    work: u64
+    memory: u64
+    deadline: Deadline
+}
+
+priv enum Scalar {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+priv fn bad_json(message: str) -> IngestError { invalid("json_malformed", "invalid JSON: $message") }
+
+priv fn over(code: str, what: str) -> IngestError { budget(code, "JSON exceeds the import $what budget.") }
+
+priv fn new_tracker(size: u64, limits: JsonLimits) -> Tracker fails { IngestError } {
+    let work = std.num.max((size + 63) / 64, 1)
+    if work > limits.max_work_units { fail over("work_budget", "work") }
+    if size > limits.max_memory_bytes { fail over("memory_budget", "memory") }
+    Tracker { limits: limits.clone(), nodes: 0, work, memory: size, deadline: start_deadline(limits.deadline_ms) }
+}
+
+priv fn charge_work(mut tracker: Tracker) fails { IngestError } {
+    tracker.work += 1
+    if tracker.work > tracker.limits.max_work_units { fail over("work_budget", "work") }
+    if tracker.work % 1024 == 0 { check_deadline(tracker.deadline, "JSON")? }
+}
+
+priv fn admit_memory(mut tracker: Tracker, extra: u64) fails { IngestError } {
+    tracker.memory += extra
+    if tracker.memory > tracker.limits.max_memory_bytes { fail over("memory_budget", "memory") }
+}
+
+priv fn admit_node(mut tracker: Tracker, extra: u64) fails { IngestError } {
+    tracker.nodes += 1
+    if tracker.nodes > tracker.limits.max_nodes { fail over("node_budget", "node") }
+    admit_memory(mut tracker, extra)?
+    charge_work(mut tracker)?
+}
+
+priv fn admit_pending(tracker: Tracker, total: u64) fails { IngestError } {
+    if total + tracker.nodes > tracker.limits.max_nodes { fail over("node_budget", "node") }
+    if tracker.memory + total * 64 > tracker.limits.max_memory_bytes { fail over("memory_budget", "memory") }
+}
+
+priv fn peek(mut scanner: Scanner, data: str) -> Option<u8> {
+    while scanner.at < data.len() {
+        let c = data.byte(scanner.at)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return .Some(c) }
+        scanner.at += 1
+    }
+    .None
+}
+
+priv fn require(mut scanner: Scanner, data: str, wanted: u8, message: str) fails { IngestError } {
+    if peek(mut scanner, data) != .Some(wanted) { fail bad_json(message) }
+    scanner.at += 1
+}
+
+priv fn hex_unit(mut scanner: Scanner, data: str) -> u32 fails { IngestError } {
+    if scanner.at + 4 > data.len() { fail bad_json("incomplete unicode escape") }
+    let value: u32 = 0
+    for i in scanner.at..scanner.at + 4 {
+        let .Some(digit) = std.enc.hex_nibble(data.byte(i)) else { fail bad_json("invalid hex digit in unicode escape") }
+        value = value * 16 + digit.to_u32()
+    }
+    scanner.at += 4
+    value
+}
+
+priv fn unicode_escape(mut scanner: Scanner, data: str) -> str fails { IngestError } {
+    let unpaired = "JSON contains an unpaired UTF-16 surrogate."
+    let code = hex_unit(mut scanner, data)?
+    if code >= 0xdc00 && code < 0xe000 { fail invalid("json_invalid_surrogate", unpaired) }
+    if code >= 0xd800 && code < 0xdc00 {
+        if byte_at(data, scanner.at) != '\\' || byte_at(data, scanner.at + 1) != 'u' {
+            fail invalid("json_invalid_surrogate", unpaired)
+        }
+        scanner.at += 2
+        let low = hex_unit(mut scanner, data)?
+        if low < 0xdc00 || low >= 0xe000 { fail invalid("json_invalid_surrogate", unpaired) }
+        code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00)
+    }
+    let out = ""
+    if std.text.Char.check(code) is .Some(c) { out.push_char(c) }
+    out
+}
+
+priv fn escape(mut scanner: Scanner, data: str) -> str fails { IngestError } {
+    scanner.at += 1
+    if scanner.at >= data.len() { fail bad_json("unterminated escape") }
+    let c = data.byte(scanner.at)
+    scanner.at += 1
+    match c {
+        '"' => "\"",
+        '\\' => "\\",
+        '/' => "/",
+        'b' => "\u{8}",
+        'f' => "\u{c}",
+        'n' => "\n",
+        'r' => "\r",
+        't' => "\t",
+        'u' => unicode_escape(mut scanner, data)?,
+        _ => fail bad_json("invalid escape sequence"),
+    }
+}
+
+priv fn scan_string(mut scanner: Scanner, data: str, max_bytes: u64) -> str fails { IngestError } {
+    if byte_at(data, scanner.at) != '"' { fail bad_json("expected string") }
+    scanner.at += 1
+    let out = ""
+    while scanner.at < data.len() {
+        let c = data.byte(scanner.at)
+        if c == '"' {
+            scanner.at += 1
+            return out
+        }
+        if c < 32 { fail bad_json("unescaped control character") }
+        if c == '\\' {
+            out.push(escape(mut scanner, data)?)
+        } else {
+            let start = scanner.at
+            while scanner.at < data.len() {
+                let next = data.byte(scanner.at)
+                if next < 32 || next == '"' || next == '\\' { break }
+                scanner.at += 1
+            }
+            out.push(data[start..scanner.at])
+        }
+        if out.len() > max_bytes {
+            fail budget("string_budget", "JSON string exceeds the import string byte budget.")
+        }
+    }
+    fail bad_json("unterminated string")
+}
+
+priv fn scan_literal(mut scanner: Scanner, data: str, literal: str) fails { IngestError } {
+    if !data[scanner.at..].starts_with(literal) { fail bad_json("unexpected literal") }
+    scanner.at += literal.len()
+}
+
+priv fn check_non_finite(data: str, at: u64) fails { IngestError } {
+    for word in ["NaN", "Infinity", "-Infinity"] {
+        if !data[at..].starts_with(word) { continue }
+        let end = at + word.len()
+        let c = byte_at(data, end)
+        if end == data.len() || c == ' ' || c == '\t' || is_line_end(c) || c == ',' || c == '}' || c == ']' {
+            fail non_finite()
+        }
+    }
+}
+
+priv fn non_finite() -> IngestError {
+    unsupported("json_nonfinite_number", "non-finite JSON number is unsupported in native ingest")
+}
+
+priv fn scan_digits(mut scanner: Scanner, data: str) -> u64 {
+    let start = scanner.at
+    while std.text.is_ascii_digit(byte_at(data, scanner.at)) { scanner.at += 1 }
+    scanner.at - start
+}
+
+priv fn int_bits(digits: str) -> Option<u64> {
+    if digits.len() > 4300 { return .None }
+    if digits.len() <= 18 {
+        let small: Option<u64> = try std.num.parse_u64(digits)
+        return .Some(64 - (small?).leading_zeros())
+    }
+    let parsed: Option<std.bigint.BigInt> = try std.bigint.BigInt.parse(digits)
+    .Some((parsed?).bit_len())
+}
+
+priv fn scan_number(mut scanner: Scanner, data: str, max_int_bits: u64) -> Scalar fails { IngestError } {
+    check_non_finite(data, scanner.at)?
+    let start = scanner.at
+    if data.byte(start) == '-' { scanner.at += 1 }
+    let first = scanner.at
+    let count = scan_digits(mut scanner, data)
+    if count == 0 { fail bad_json("malformed number") }
+    if count > 1 && data.byte(first) == '0' { fail bad_json("leading zero in number") }
+    let end = scanner.at
+    if byte_at(data, scanner.at) == '.' {
+        scanner.at += 1
+        if scan_digits(mut scanner, data) == 0 { fail bad_json("expected fractional digits") }
+    }
+    let marker = byte_at(data, scanner.at)
+    if marker == 'e' || marker == 'E' {
+        scanner.at += 1
+        let sign = byte_at(data, scanner.at)
+        if sign == '+' || sign == '-' { scanner.at += 1 }
+        if scan_digits(mut scanner, data) == 0 { fail bad_json("expected exponent digits") }
+    }
+    let token = data[start..scanner.at].clone()
+    if scanner.at > end {
+        let value: Option<f64> = try std.num.parse_f64(token)
+        if value is .Some(float) && std.f64.is_finite(float) { return .Float { value: float } }
+        fail non_finite()
+    }
+    let bits = int_bits(data[first..end])
+    if bits.is_none() || (bits ?? 0) > max_int_bits { fail budget("int_bit_budget", "JSON integer exceeds bit budget.") }
+    let value: Option<i64> = try std.num.parse_i64(token)
+    if value is .Some(int) { .Int { value: int } } else { .Text { value: token } }
+}
+
+priv fn scan_scalar(mut scanner: Scanner, data: str, mut tracker: Tracker, c: u8) -> Scalar fails { IngestError } {
+    let out: Scalar = .Null
+    if c == '"' {
+        out = .Text { value: scan_string(mut scanner, data, tracker.limits.max_string_bytes)? }
+    } else if c == 't' {
+        scan_literal(mut scanner, data, "true")?
+        out = .Bool { value: true }
+    } else if c == 'f' {
+        scan_literal(mut scanner, data, "false")?
+        out = .Bool { value: false }
+    } else if c == 'n' {
+        scan_literal(mut scanner, data, "null")?
+    } else {
+        out = scan_number(mut scanner, data, tracker.limits.max_int_bits)?
+    }
+    admit_node(mut tracker, if out is .Text { value } { 24 + value.len() } else { 16 })?
+    out
+}

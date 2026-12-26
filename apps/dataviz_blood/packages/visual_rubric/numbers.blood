@@ -1,0 +1,184 @@
+namespace dv.visual_rubric
+
+priv const EXACT_INTEGERS: f64 = 9007199254740992.0
+
+priv fn rejected(reason: str) -> dv.visual_similarity.Rejected { dv.visual_similarity.rejected(reason) }
+
+priv fn scaled(mantissa: u64, scale: u64) -> (u64, u64) {
+    let low = (mantissa & 0xffffffff) * scale
+    let high = (mantissa >> 32) * scale + (low >> 32)
+    (high >> 32, ((high & 0xffffffff) << 32) | (low & 0xffffffff))
+}
+
+priv fn bit_at(high: u64, low: u64, index: u64) -> bool {
+    if index >= 128 { return false }
+    if index >= 64 { (high >> (index - 64)) & 1 == 1 } else { (low >> index) & 1 == 1 }
+}
+
+priv fn any_below(high: u64, low: u64, index: u64) -> bool {
+    if index >= 128 { return high != 0 || low != 0 }
+    if index >= 64 { return low != 0 || high & ((1u64 << (index - 64)) - 1) != 0 }
+    low & ((1u64 << index) - 1) != 0
+}
+
+priv fn shifted_right(high: u64, low: u64, count: u64) -> (u64, u64) {
+    if count >= 128 { return (0, 0) }
+    if count >= 64 { return (0, high >> (count - 64)) }
+    if count == 0 { return (high, low) }
+    (high >> count, (low >> count) | (high << (64 - count)))
+}
+
+priv fn py_round(value: f64, digits: u8) -> f64 fails { dv.visual_similarity.Rejected } {
+    if !std.f64.is_finite(value) { fail rejected("nonfinite_float") }
+    let magnitude = std.f64.abs(value)
+    if value == 0.0 || magnitude >= EXACT_INTEGERS { return value }
+    let bits = magnitude.to_bits()
+    let raw_exponent = (bits >> 52) & 0x7ff
+    let fraction = bits & 0xfffffffffffff
+    let mantissa = if raw_exponent == 0 { fraction } else { fraction | 0x10000000000000 }
+    let shift = 1075 - std.num.max(raw_exponent, 1)
+    let scale: u64 = 1
+    for i in 0..digits { scale *= 10 }
+    let (high, low) = scaled(mantissa, scale)
+    let (quotient_high, quotient) = shifted_right(high, low, shift)
+    if shift > 0 && bit_at(high, low, shift - 1) && (any_below(high, low, shift - 1) || quotient & 1 == 1) {
+        if quotient == std.u64.MAX {
+            quotient = 0
+            quotient_high += 1
+        } else {
+            quotient += 1
+        }
+    }
+    let text = dv.wide.Wide { low: quotient, high: quotient_high.to_i64() }.text(digits)
+    let rounded = std.num.parse_f64(text) catch { std.Malformed { .. } => fail rejected("round_parse") }
+    if value < 0.0 { -rounded } else { rounded }
+}
+
+priv fn scientific(magnitude: f64) -> (str, i64) {
+    let text = ""
+    text.push_f64_shortest(magnitude)
+    let end = text.find("e") ?? text.len()
+    let exponent: i64 = 0
+    if end < text.len() {
+        let from = if text.byte(end + 1) == '+' { end + 2 } else { end + 1 }
+        exponent = std.num.parse_i64(text[from..]) ?? 0
+    }
+    let point = text.find(".") ?? end
+    let digits = ""
+    let leading: u64 = 0
+    for i in 0..end {
+        if i == point { continue }
+        if text.byte(i) == '0' && digits.is_empty() { leading += 1 } else { digits.push(text[i..i + 1]) }
+    }
+    let used = digits.len()
+    while used > 1 && digits.byte(used - 1) == '0' { used -= 1 }
+    (digits[0..used].clone(), exponent + point.to_i64() - leading.to_i64() - 1)
+}
+
+priv fn zeros(mut out: str, count: i64) {
+    for i in 0..count { out.push("0") }
+}
+
+priv fn float_text(value: f64) -> str {
+    let out = if value.to_bits() >> 63 == 1 { "-" } else { "" }
+    if value == 0.0 {
+        out.push("0.0")
+        return out
+    }
+    let (digits, exponent) = scientific(std.f64.abs(value))
+    let count = digits.len().to_i64()
+    if exponent >= -4 && exponent < 0 {
+        out.push("0.")
+        zeros(mut out, 0 - exponent - 1)
+        out.push(digits)
+    } else if exponent >= 0 && exponent < 16 {
+        if exponent + 1 >= count {
+            out.push(digits)
+            zeros(mut out, exponent + 1 - count)
+            out.push(".0")
+        } else {
+            let cut = (exponent + 1).to_u64()
+            out.push(digits[0..cut])
+            out.push(".")
+            out.push(digits[cut..])
+        }
+    } else {
+        out.push(digits[0..1])
+        if digits.len() > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push(if exponent < 0 { "e-" } else { "e+" })
+        let size = (if exponent < 0 { 0 - exponent } else { exponent }).to_u64()
+        if size < 10 { out.push("0") }
+        out.push_u64(size)
+    }
+    out
+}
+
+priv fn parse_float_text(raw: str) -> Option<f64> {
+    let trimmed = dv.pycompat.strip(raw)
+    let clean = ""
+    let previous_digit = false
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c >= 0x80 { return .None }
+        if c == '_' {
+            let next_digit = i + 1 < trimmed.len() && std.text.is_ascii_digit(trimmed.byte(i + 1))
+            if !previous_digit || !next_digit { return .None }
+        } else {
+            previous_digit = std.text.is_ascii_digit(c)
+            clean.push(trimmed[i..i + 1])
+        }
+    }
+    let lowered = dv.pycompat.lower(clean)
+    if lowered.contains("nan") || lowered.contains("inf") { return .None }
+    dv.pycompat.parse_float(clean)
+}
+
+priv fn float_field(value: std.json.Value) -> Option<f64> fails { dv.visual_similarity.Rejected } {
+    match value {
+        .Bool { value: flag } => .Some(if flag { 1.0 } else { 0.0 }),
+        .Number { value: number } => {
+            let parsed = std.num.parse_f64(number.text) catch { std.Malformed { .. } => fail rejected("float_overflow") }
+            if !std.f64.is_finite(parsed) { fail rejected("float_overflow") }
+            .Some(parsed)
+        }
+        .Str { value: text } => {
+            let .Some(parsed) = parse_float_text(text) else { return .None }
+            if !std.f64.is_finite(parsed) { fail rejected("nonfinite_float") }
+            .Some(parsed)
+        }
+        .Null | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+priv fn truthy(value: std.json.Value) -> bool {
+    match value {
+        .Null => false,
+        .Bool { value: flag } => flag,
+        .Number { value: number } => {
+            if !dv.pycompat.is_float_text(number.text) { return number.text != "0" }
+            (value.as_f64() ?? 0.0) != 0.0
+        }
+        .Str { .. } | .List { .. } | .Object { .. } => value.len() > 0,
+    }
+}
+
+priv fn number_text(text: str) -> str {
+    if !dv.pycompat.is_float_text(text) { return text.clone() }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    float_text(parsed ?? 0.0)
+}
+
+priv fn field_text(owner: std.json.Value, key: str) -> str fails { dv.visual_similarity.Rejected } {
+    let .Some(value) = owner.get_view(key) else { return "" }
+    if !truthy(value) { return "" }
+    match value {
+        .Bool { .. } => "True",
+        .Number { value: number } => number_text(number.text),
+        .Str { value: text } => dv.pycompat.strip(text),
+        .Null => "",
+        .List { .. } | .Object { .. } => fail rejected("non_scalar_text"),
+    }
+}

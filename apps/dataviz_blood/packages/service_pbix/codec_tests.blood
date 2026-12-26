@@ -1,0 +1,160 @@
+namespace dv.service_pbix
+
+priv const ABC_LENGTHS: str = "0000000000000000000000000000000000000000000000000000000000000000102200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push((parse_unsigned(text[i * 2..i * 2 + 2], 16, 255) ?? 0).to_u8()) }
+    out
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(text)
+    out
+}
+
+priv fn mixed_text() -> Vec<u8> {
+    let out = Vec.filled<u8>(100, 'A')
+    for _ in 0..50 { out.push('B') }
+    for _ in 0..20 { out.push_bytes("HELLO WORLD ") }
+    out
+}
+
+test "xpress8 decodes the recorded vectors" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        for (packed, size) in [("ffffff3f414107000ffe", 281u64), ("ffffff3f414107000fff1501", 282), ("ffffff3f414107000fffe303", 1000)] {
+            assert xpress8_decompress(hex(packed).view_of(), size, mut budget)? == Vec.filled<u8>(size, 'A')
+        }
+        let expected = mixed_text()
+        let mixed = hex("ff7f002841410700ff494207001848454c4c4f20574f524c44205f000fcb")
+        assert xpress8_decompress(mixed.view_of(), 390, mut budget)? == expected
+        expected.push_bytes("hello")
+        let chunked = hex("86011e00ff7f002841410700ff494207001848454c4c4f20574f524c44205f000fcb0500050068656c6c6f")
+        assert xpress8_decompress_chunked(chunked.view_of(), 395, mut budget)? == expected
+        assert budget.current_allocated() == 0
+    }
+}
+
+test "xpress8 rejects malformed input" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        for (packed, size) in [("3fffffff414107000fff1401", 281u64), ("000000800700", 10), ("0000", 10), ("", 1)] {
+            assert (try xpress8_decompress(hex(packed).view_of(), size, mut budget)).is_err()
+        }
+        assert (try xpress8_decompress_chunked(hex("0000050068656c6c6f").view_of(), 5, mut budget)).is_err()
+    }
+}
+
+test "every truncation of an xpress8 block is an error" {
+    provide { std.sys.Clock.Test } {
+        let packed = hex("ff7f002841410700ff494207001848454c4c4f20574f524c44205f000fcb")
+        for size in 0..packed.len() {
+            let budget = DecodeBudget.new(HydrationLimits {})?
+            assert (try xpress8_decompress(packed[0..size], 390, mut budget)).is_err()
+        }
+    }
+}
+
+test "a declared size over the memory cap is refused before decoding" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits { max_memory_bytes: 1000 })?
+        let .Err(problem) = try xpress8_decompress(hex("ffffff3f414107000fffe303").view_of(), 1001, mut budget) else { fail PbixModelError.failed("accepted") }
+        assert problem == PbixModelError.budget("MemoryError")
+    }
+}
+
+test "huffman pages decode the recorded vectors" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits {})?
+        let packed = Vec.filled<u8>(128, 0)
+        packed[0] = 0x12
+        packed[1] = 0x34
+        assert huffman_code_lengths(packed.view_of())?[0..4] == [2, 1, 4, 3]
+        assert swap_bytes("ABCDE") == hex("4241444345")
+        let lengths = hex(ABC_LENGTHS)
+        let table = HuffmanTable.build(lengths.view_of())?
+        assert table.max_len == 2 && table.entries == [16641, 16641, 16898, 17154]
+        let two = decode_page_raw([0x00, 0x58], lengths.view_of(), [0, 3], 5, true, .None, mut budget)?
+        assert two == [text_bytes("AB"), text_bytes("C")]
+        let single = decode_page_raw([0x00, 0x58], lengths.view_of(), [0], 5, true, .Some(4), mut budget)?
+        assert single == [hex("410442044304")]
+        assert (try decode_page_raw([0x00, 0x58], lengths.view_of(), [4, 2], 5, true, .None, mut budget)).is_err()
+        assert (try decode_page_raw([0x00, 0x58], lengths.view_of(), [0], 17, true, .None, mut budget)).is_err()
+    }
+}
+
+test "an expired deadline stops the decoders" {
+    provide { std.sys.Clock.Test } {
+        let budget = DecodeBudget.new(HydrationLimits { max_seconds: 1.0 })?
+        std.sys.Clock.Test.advance(std.time.nanos(1000000000))
+        let .Err(problem) = try budget.check_deadline() else { fail PbixModelError.failed("still running") }
+        assert problem == PbixModelError.budget("timeout")
+        assert (try decode_page_raw([0x00, 0x58], hex(ABC_LENGTHS).view_of(), [0, 3], 5, true, .None, mut budget)).is_err()
+    }
+}
+
+test "diagnostics are limited to the known names" {
+    assert is_allowed_diagnostic(.Security, "security_role")
+    assert !is_allowed_diagnostic(.Security, "ClientRole")
+    assert is_allowed_diagnostic(.Invalid, "BadZipFile") && !is_allowed_diagnostic(.Invalid, "a client valueError")
+}
+
+test "a layout with a byte order mark is decoded" {
+    let layout = decode_layout_bytes([0xff, 0xfe, '{', 0, '}', 0])?
+    assert layout.text == "{}" && layout.encoding == "utf-16-bom"
+    assert (try decode_layout_bytes([0xff, 0xfe, '{'])).is_err()
+}
+
+priv fn wide_bytes(text: str, marked: bool) -> Vec<u8> {
+    let out: Vec<u8> = if marked { [0xff, 0xfe] } else { [] }
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+        out.push(0)
+    }
+    out
+}
+
+priv fn abf_container(encoding: str) -> Vec<u8> {
+    let log = wide_bytes("<BackupLog><FileGroups><FileGroup><FileList><BackupFile><Path>C:\\a\\model.bin</Path><StoragePath>1.bin</StoragePath><Size>5</Size></BackupFile></FileList></FileGroup></FileGroups></BackupLog>", false)
+    let entries = ""
+    for i in 0..80 { entries.push("<BackupFile><Path>extra$i</Path><Size>0</Size><m_cbOffsetHeader>0</m_cbOffsetHeader></BackupFile>") }
+    let listed = "<VirtualDirectory>$entries<BackupFile><Path>1.bin</Path><Size>5</Size><m_cbOffsetHeader>4096</m_cbOffsetHeader></BackupFile><BackupFile><Path>log</Path><Size>${log.len()}</Size><m_cbOffsetHeader>4101</m_cbOffsetHeader></BackupFile></VirtualDirectory>"
+    let directory = if encoding == "utf-8" { text_bytes(listed) } else { wide_bytes(listed, encoding == "marked") }
+    let header = wide_bytes("<BackupLogHeader><m_cbOffsetHeader>${4101 + log.len()}</m_cbOffsetHeader><DataSize>${directory.len()}</DataSize><ErrorCode>false</ErrorCode><ApplyCompression>false</ApplyCompression></BackupLogHeader>", false)
+    let out = Vec.filled<u8>(HEADER_PAGE_END, 0)
+    for i in 0..header.len() { out[HEADER_OFFSET + i] = header[i] }
+    for part in [text_bytes("model"), log, directory] {
+        for b in part { out.push(b) }
+    }
+    out
+}
+
+test "a raw model cache is read without an archive" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/work")?
+        let model = abf_container("utf-16")
+        model[0] = 0xff
+        model[1] = 0xfe
+        let signature = wide_bytes(STREAM_STORAGE_SIGNATURE, false)
+        for i in 0..signature.len() { model[2 + i] = signature[i] }
+        std.sys.Fs.write("/work/cache.abf", model)?
+        let .Err(unlisted) = try decode_model_cache("/work/cache.abf", HydrationLimits {}, .None) else { fail PbixModelError.failed("accepted") }
+        assert unlisted == invalid("missing_abf_member")
+        std.sys.Fs.write("/work/broken.abf", text_bytes("model-cache"))?
+        let .Err(damaged) = try decode_model_cache("/work/broken.abf", HydrationLimits {}, .None) else { fail PbixModelError.failed("accepted") }
+        assert damaged == invalid("RuntimeError")
+        let .Err(missing) = try decode_model_cache("/work/none.abf", HydrationLimits {}, .None) else { fail PbixModelError.failed("accepted") }
+        assert missing == invalid("invalid_path")
+    }
+}
+
+test "the virtual directory is read in every encoding" {
+    for encoding in ["utf-16", "marked", "utf-8"] {
+        let model = parse_abf_container(abf_container(encoding))?
+        assert model.file_log.len() == 1
+        assert model.file_log[0].file_name == "model.bin"
+        assert model.file_log[0].offset_header == 4096 && model.file_log[0].size == 5
+    }
+}

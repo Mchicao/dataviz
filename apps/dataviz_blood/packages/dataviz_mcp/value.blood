@@ -1,0 +1,246 @@
+namespace dv.dataviz_mcp
+
+priv const MAX_JSON_DEPTH: u64 = 127
+
+pub struct Record {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn Record.new() -> Record { Record { keys: [], values: [] } }
+
+pub fn Record.from_value(value: std.json.Value) -> Record {
+    let out = Record.new()
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.keys.push(keys.get(i).clone())
+            out.values.push(values.get(i).clone())
+        }
+    }
+    out
+}
+
+pub fn Record.position(record: Record, key: str) -> Option<u64> {
+    for i in 0..record.keys.len() {
+        if record.keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Record.has(record: Record, key: str) -> bool { record.position(key).is_some() }
+
+pub fn Record.get(record: Record, key: str) -> std.json.Value {
+    if record.position(key) is .Some(at) { record.values[at].clone() } else { .Null }
+}
+
+pub fn Record.put(mut record: Record, key: str, move value: std.json.Value) {
+    if record.position(key) is .Some(at) {
+        record.values[at] = value
+    } else {
+        record.keys.push(key.clone())
+        record.values.push(move value)
+    }
+}
+
+pub fn Record.swap_remove(mut record: Record, key: str) -> std.json.Value {
+    let .Some(at) = record.position(key) else { return .Null }
+    let last = record.keys.len() - 1
+    let removed = record.values[at].clone()
+    let moved_key = record.keys[last].clone()
+    let moved_value = record.values[last].clone()
+    record.keys[at] = moved_key
+    record.values[at] = moved_value
+    let _ = try record.keys.pop()
+    let _ = try record.values.pop()
+    removed
+}
+
+pub fn Record.finish(move record: Record) -> std.json.Value {
+    let out = std.json.object()
+    for i in 0..record.keys.len() { out.push(record.keys[i], record.values[i]) }
+    out.finish()
+}
+
+pub fn text(content: str) -> std.json.Value { .Str { value: content.clone() } }
+
+pub fn flag(value: bool) -> std.json.Value { .Bool { value } }
+
+pub fn number(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
+
+pub fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for entry in items { out.push(entry.clone()) }
+    .List { items: out }
+}
+
+pub fn texts(items: Vec<str>) -> std.json.Value { list([text(entry) for entry in items]) }
+
+pub fn single(key: str, move value: std.json.Value) -> std.json.Value {
+    let out = Record.new()
+    out.put(key, move value)
+    out.finish()
+}
+
+pub fn parse_json(bytes: [u8]) -> Option<std.json.Value> {
+    let bound = std.num.max<u64>(bytes.len(), 1)
+    let limits = dv.json.Limits { max_depth: MAX_JSON_DEPTH, max_nodes: bound, max_string: bound, max_number_len: bound }
+    let standard = dv.json.Policy.standard()
+    let policy = dv.json.Policy {
+        big_int: standard.big_int,
+        negative_zero: standard.negative_zero,
+        non_finite: standard.non_finite,
+        numbers: .SignedExponent,
+        duplicates: .LastWins,
+    }
+    (try dv.json.parse_with(bytes, limits, policy)).ok()
+}
+
+pub fn literal(source: str) -> std.json.Value { parse_json(std.bytes.of_str(source)) ?? .Null }
+
+pub fn member(value: std.json.Value, key: str) -> std.json.Value {
+    value.get(key) ?? .Null
+}
+
+pub fn has(value: std.json.Value, key: str) -> bool { value.get_view(key).is_some() }
+
+pub fn text_member(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+pub fn whole_u64(value: std.json.Value) -> Option<u64> {
+    let .Number { value: held } = value else { return .None }
+    if held.text.is_empty() { return .None }
+    for i in 0..held.text.len() {
+        if !std.text.is_ascii_digit(held.text.byte(i)) { return .None }
+    }
+    (try std.text.parse_u64(held.text)).ok()
+}
+
+pub fn whole_i64(value: std.json.Value) -> Option<i64> {
+    let .Number { value: held } = value else { return .None }
+    let start: u64 = if held.text.starts_with("-") { 1 } else { 0 }
+    if held.text.len() == start { return .None }
+    for i in start..held.text.len() {
+        if !std.text.is_ascii_digit(held.text.byte(i)) { return .None }
+    }
+    (try std.text.parse_i64(held.text)).ok()
+}
+
+pub fn u64_member(value: std.json.Value, key: str) -> Option<u64> {
+    if value.get_view(key) is .Some(found) { whole_u64(found) } else { .None }
+}
+
+pub fn items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+pub fn keys_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out
+}
+
+pub fn with_member(value: std.json.Value, key: str, move replacement: std.json.Value) -> std.json.Value {
+    let out = Record.from_value(value)
+    out.put(key, move replacement)
+    out.finish()
+}
+
+pub fn without_member(value: std.json.Value, key: str) -> std.json.Value {
+    let out = Record.from_value(value)
+    let _ = out.swap_remove(key)
+    out.finish()
+}
+
+priv fn is_whitespace(c: u32) -> bool { dv.pycompat.is_space(c) && !(c >= 28 && c <= 31) }
+
+pub fn trimmed(content: str) -> str {
+    let start = content.len()
+    let end: u64 = 0
+    for (at, c) in content.char_indices() {
+        if is_whitespace(c) { continue }
+        if start == content.len() { start = at }
+        end = at + std.text.scalar_len(content.byte(at))
+    }
+    if start >= end { return "" }
+    content[start..end].clone()
+}
+
+pub fn is_blank(content: str) -> bool { trimmed(content).is_empty() }
+
+pub fn has_control(content: str) -> bool {
+    for c in content.chars() {
+        if c < 32 || c >= 127 && c < 160 { return true }
+    }
+    false
+}
+
+pub fn take_chars(content: str, count: u64) -> str {
+    let seen: u64 = 0
+    for (at, _) in content.char_indices() {
+        if seen == count { return content[0..at].clone() }
+        seen += 1
+    }
+    content.clone()
+}
+
+priv fn push_indent(mut out: str, depth: u64) {
+    for _ in 0..depth { out.push("  ") }
+}
+
+priv fn write_pretty(value: std.json.Value, depth: u64, mut out: str) {
+    if value.len() == 0 || !(value.is_array() || value.is_object()) {
+        out.push(value.encode())
+        return ()
+    }
+    match value {
+        .List { items } => {
+            out.push("[\n")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",\n") }
+                push_indent(mut out, depth + 1)
+                write_pretty(items.get(i), depth + 1, mut out)
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{\n")
+            for i in 0..keys.len() {
+                if i > 0 { out.push(",\n") }
+                push_indent(mut out, depth + 1)
+                out.push(text(keys.get(i)).encode())
+                out.push(": ")
+                write_pretty(values.get(i), depth + 1, mut out)
+            }
+            out.push("\n")
+            push_indent(mut out, depth)
+            out.push("}")
+        }
+        _ => {}
+    }
+}
+
+pub fn pretty(value: std.json.Value) -> str {
+    let out = ""
+    write_pretty(value, 0, mut out)
+    out
+}
+
+pub fn cut_first(content: str, separator: str) -> Option<(str, str)> {
+    let .Some(at) = std.text.find_sub_in(content, 0, content.len(), separator) else { return .None }
+    .Some((content[0..at].clone(), content[at + separator.len()..].clone()))
+}
+
+pub fn cut_last(content: str, separator: str) -> Option<(str, str)> {
+    let found: Option<u64> = try std.text.rfind(content, separator)
+    let .Some(at) = found else { return .None }
+    .Some((content[0..at].clone(), content[at + separator.len()..].clone()))
+}

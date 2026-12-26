@@ -1,0 +1,103 @@
+namespace dv.service_catalog
+
+priv const NONCE_BYTES: u64 = 12
+
+@derive(Copy)
+pub struct CredentialDecryptionError {}
+
+pub struct CredentialCipher {
+    priv keys: std.BTreeMap<str, Vec<u8>>
+    priv active_key_id: str
+}
+
+pub struct SealedCredential {
+    pub key_id: str
+    pub blob: Vec<u8>
+}
+
+pub fn CredentialCipher.new(move keys: std.BTreeMap<str, Vec<u8>>, active_key_id: str) -> CredentialCipher fails { dv.service_core.ServiceError } {
+    let sizes: Vec<std.json.Value> = []
+    for entry in keys.entries_cloned() {
+        sizes.push(json_list([json_text(entry.0), std.json.Value.from_u64(entry.1.len())]))
+    }
+    let _ = credentials_result("validate_cipher_keys", [("keys", json_list(move sizes)), ("active_key_id", json_text(active_key_id))])?
+    CredentialCipher { keys, active_key_id: active_key_id.clone() }
+}
+
+pub fn CredentialCipher.active_key_id(cipher: CredentialCipher) -> str { cipher.active_key_id.clone() }
+
+pub fn CredentialCipher.known_key_ids(cipher: CredentialCipher) -> Vec<str> { cipher.keys.keys_cloned() }
+
+pub fn CredentialCipher.decode_key(raw: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+    let _ = credentials_result("validate_base64_key", [("raw", json_text(raw))])?
+    try { std.enc.base64_decode_vec(raw, .Standard)? } catch {
+        _ => fail dv.service_core.ServiceError.bad_request("$MASTER_KEY_VARIABLE must be base64-encoded 32 bytes")
+    }
+}
+
+priv fn trimmed_variable(name: str) -> str needs { std.sys.Env } {
+    dv.pycompat.strip(std.sys.Env.var(name) ?? "")
+}
+
+priv fn bad_keyring() -> dv.service_core.ServiceError {
+    dv.service_core.ServiceError.bad_request("$MASTER_KEYS_VARIABLE must be a JSON object of base64 keys")
+}
+
+pub fn CredentialCipher.from_environment() -> Option<CredentialCipher> needs { std.sys.Env } fails { dv.service_core.ServiceError } {
+    let named = trimmed_variable(KEY_ID_VARIABLE)
+    let key_id = if named.is_empty() { DEFAULT_KEY_ID.clone() } else { named }
+    let keys = std.BTreeMap.new<str, Vec<u8>>()
+    let keyring = trimmed_variable(MASTER_KEYS_VARIABLE)
+    if !keyring.is_empty() {
+        let parsed = read_json(keyring) catch { _ => fail bad_keyring() }
+        let .Object { keys: names, values } = parsed else { fail bad_keyring() }
+        for i in 0..names.len() {
+            let encoded = values.get(i).as_str() ?? fail bad_keyring()
+            keys.insert(names.get(i).clone(), CredentialCipher.decode_key(encoded)?)
+        }
+        return .Some(CredentialCipher.new(move keys, key_id)?)
+    }
+    let single = trimmed_variable(MASTER_KEY_VARIABLE)
+    if single.is_empty() { return .None }
+    keys.insert(key_id.clone(), CredentialCipher.decode_key(single)?)
+    .Some(CredentialCipher.new(move keys, key_id)?)
+}
+
+pub fn CredentialCipher.aad(tenant_id: str, source_id: str) -> str fails { dv.service_core.ServiceError } {
+    let built = credentials_result("build_aad", [("tenant_id", json_text(tenant_id)), ("source_id", json_text(source_id))])?
+    required_text(built, "aad", "missing aad in response")?
+}
+
+pub fn CredentialCipher.encrypt_with_aad(cipher: CredentialCipher, aad: str, plaintext: [u8]) -> SealedCredential needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let nonce = random_bytes(NONCE_BYTES)?
+    let .Some(key) = cipher.keys.get_view(cipher.active_key_id) else { fail internal("active credential cipher key missing") }
+    let out = std.bytes.Bytes.new()
+    for byte in nonce { out.push_byte(byte) }
+    try { std.crypto.aes_gcm_seal(key.view_of(), nonce, aad, plaintext, mut out)? } catch { _ => fail internal("credential encryption failed") }
+    SealedCredential { key_id: cipher.active_key_id.clone(), blob: std.slice.to_vec(out.view_of()) }
+}
+
+pub fn CredentialCipher.encrypt(cipher: CredentialCipher, tenant_id: str, source_id: str, plaintext: [u8]) -> SealedCredential needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    cipher.encrypt_with_aad(CredentialCipher.aad(tenant_id, source_id)?, plaintext)?
+}
+
+pub fn CredentialCipher.decrypt_with_aad(cipher: CredentialCipher, key_id: str, blob: [u8], aad: str) -> Vec<u8> fails { CredentialDecryptionError } {
+    let .Some(key) = cipher.keys.get_view(key_id) else { fail CredentialDecryptionError {} }
+    if blob.len <= NONCE_BYTES { fail CredentialDecryptionError {} }
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key.view_of(), blob[0..NONCE_BYTES], aad, blob[NONCE_BYTES..blob.len], mut out)? } catch {
+        _ => fail CredentialDecryptionError {}
+    }
+    std.slice.to_vec(out.view_of())
+}
+
+pub fn CredentialCipher.decrypt(cipher: CredentialCipher, tenant_id: str, source_id: str, key_id: str, blob: [u8]) -> Vec<u8> fails { dv.service_core.ServiceError, CredentialDecryptionError } {
+    let envelope = call_credentials("validate_decrypt_envelope", [
+        ("tenant_id", json_text(tenant_id)), ("source_id", json_text(source_id)), ("key_id", json_text(key_id)),
+        ("known_key_ids", json_strings(cipher.known_key_ids())), ("blob_is_bytes", json_flag(true)),
+        ("blob_len", std.json.Value.from_u64(blob.len)),
+    ])?
+    let .Some(found) = envelope else { fail CredentialDecryptionError {} }
+    let aad = required_text(found, "aad", "missing aad in validate_decrypt_envelope")?
+    cipher.decrypt_with_aad(key_id, blob, aad)?
+}

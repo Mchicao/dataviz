@@ -1,0 +1,84 @@
+namespace dv.service_assistant
+
+priv const MAX_REPLY_TOKENS: u64 = 8192
+
+priv struct Context {
+    semantic: dv.semantic_authoring.SemanticModel
+    presentation: std.json.Value
+    page: std.json.Value
+    fields: std.BTreeMap<str, ()>
+    measures: std.BTreeMap<str, ()>
+    field_types: std.json.Value
+}
+
+priv fn page_named(presentation: std.json.Value, page_id: str) -> Option<std.json.Value> {
+    for page in dv.semantic_authoring.list_items(presentation, "pages") {
+        if dv.semantic_authoring.text(page, "page_id") == page_id { return .Some(page.clone()) }
+    }
+    .None
+}
+
+priv fn checked_presentation(raw: std.json.Value) -> std.json.Value fails { dv.semantic_authoring.Invalid } {
+    let presentation = dv.semantic_authoring.parse_presentation(raw)?
+    dv.semantic_authoring.validate_presentation(presentation)?
+    presentation
+}
+
+priv fn context_of(request: dv.service_insight.AssistantRequest) -> Option<Context> {
+    let model: Option<dv.semantic_authoring.SemanticModel> = try dv.semantic_authoring.SemanticModel.parse(request.semantic_model)
+    let .Some(semantic) = model else { return .None }
+    let parsed: Option<std.json.Value> = try checked_presentation(request.presentation)
+    let .Some(presentation) = parsed else { return .None }
+    let .Some(page) = page_named(presentation, request.page_id) else { return .None }
+    let types = std.BTreeMap.new<str, std.json.Value>()
+    let fields = std.BTreeMap.new<str, ()>()
+    let order: Vec<str> = []
+    for entity in semantic.section(.Entity) {
+        for field in dv.semantic_authoring.list_items(entity, "fields") {
+            let name = dv.semantic_authoring.text(field, "name").to_owned()
+            if !fields.contains(name) { order.push(name.clone()) }
+            fields.insert(name.clone(), ())
+            types.insert(name, dv.semantic_authoring.member(field, "data_type"))
+        }
+    }
+    let field_types = dv.semantic_authoring.Record.new()
+    for name in order { field_types.put(name, types.get_cloned(name) ?? .Null) }
+    let measures = std.BTreeMap.new<str, ()>()
+    for metric in semantic.section(.Metric) { measures.insert(dv.semantic_authoring.text(metric, "name").to_owned(), ()) }
+    .Some(Context { semantic, presentation, page, fields, measures, field_types: field_types.finish() })
+}
+
+priv fn chat_message(role: str, content: str) -> std.json.Value {
+    let out = dv.semantic_authoring.Record.new()
+    out.put("role", dv.semantic_authoring.string(role))
+    out.put("content", dv.semantic_authoring.string(content))
+    out.finish()
+}
+
+priv fn user_message(request: dv.service_insight.AssistantRequest, context: Context) -> str {
+    let shown = dv.semantic_authoring.Record.new()
+    shown.put("fields", text_list(context.fields.keys_cloned()))
+    shown.put("measures", text_list(context.measures.keys_cloned()))
+    shown.put("field_types", context.field_types.clone())
+    shown.put("page", context.page.clone())
+    shown.put("selected_visual_id", if request.selected_visual_id is .Some(id) { dv.semantic_authoring.string(id) } else { .Null })
+    let out = dv.semantic_authoring.Record.new()
+    out.put("context", shown.finish())
+    out.put("message", dv.semantic_authoring.string(request.prompt))
+    out.finish().encode()
+}
+
+priv fn provider_payload(request: dv.service_insight.AssistantRequest, context: Context) -> std.json.Value {
+    let messages: Vec<std.json.Value> = [chat_message("system", SYSTEM_PROMPT)]
+    for message in request.history { messages.push(chat_message(message.role, message.content)) }
+    messages.push(chat_message("user", user_message(request, context)))
+    let out = dv.semantic_authoring.Record.new()
+    out.put("model", dv.semantic_authoring.string(request.model))
+    out.put("thinking", single("type", dv.semantic_authoring.string("enabled")))
+    out.put("reasoning_effort", dv.semantic_authoring.string(request.thinking))
+    out.put("max_tokens", dv.semantic_authoring.count(MAX_REPLY_TOKENS))
+    out.put("response_format", single("type", dv.semantic_authoring.string("json_object")))
+    out.put("stream", flag(false))
+    out.put("messages", dv.semantic_authoring.list_value(messages))
+    out.finish()
+}

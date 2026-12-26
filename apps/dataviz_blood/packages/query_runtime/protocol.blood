@@ -1,0 +1,375 @@
+namespace dv.query_runtime
+
+
+priv struct Limits {
+    max_rows: u64
+    max_columns: u64
+    max_cells: u64
+    max_cell_bytes: u64
+    max_memory_bytes: u64
+    max_output_bytes: u64
+    max_ast_depth: u64
+    max_ast_nodes: u64
+    max_work_units: u64
+    timeout_ms: u64
+}
+
+priv struct Node {
+    kind: str
+    name: str
+    entity: str
+    op: str
+    distinct: bool
+    value: Option<Scalar>
+    lookup: Option<Vec<(Scalar, Scalar)>>
+    members: Option<Vec<Scalar>>
+    children: Vec<u64>
+}
+
+priv struct Predicate {
+    op: str
+    node: u64
+    values: Vec<Scalar>
+}
+
+priv struct Query {
+    dataset: str
+    source: str
+    columns: Vec<str>
+    index: std.BTreeMap<str, u64>
+    rows: Vec<Vec<Scalar>>
+    nodes: Vec<Node>
+    select: Vec<(u64, str)>
+    filters: Vec<Predicate>
+    groups: Vec<u64>
+    order: Vec<(u64, bool)>
+    limit: Option<u64>
+    calculated: std.BTreeMap<str, u64>
+    metrics: std.BTreeMap<str, u64>
+    parameters: std.BTreeMap<str, Scalar>
+    limits: Limits
+}
+
+priv fn malformed() -> Error { .Invalid("malformed JSON request") }
+
+priv fn quoted(s: str) -> str { dv.json.debug_quoted(s) }
+
+priv fn allowed(value: std.json.Value, keys: Vec<str>, context: str) fails { Error } {
+    let .Object { keys: names, .. } = value else { fail .Invalid("$context must be an object") }
+    for key in names.view_of() {
+        if !keys.contains(key) { fail .Invalid("unexpected field ${quoted(key)} in $context") }
+    }
+}
+
+priv fn required(value: std.json.Value, key: str, label: str) -> view std.json.Value from value fails { Error } {
+    let .Some(v) = value.get_view(key) else { fail .Invalid("$label is required") }
+    v
+}
+
+priv fn string(value: std.json.Value, label: str) -> str fails { Error } {
+    let .Some(s) = value.as_str() else { fail .Invalid("$label must be a string") }
+    s
+}
+
+priv fn optional_string(value: std.json.Value, key: str, label: str, default_value: str) -> str fails { Error } {
+    let .Some(v) = value.get_view(key) else { return default_value.clone() }
+    string(v, label)?
+}
+
+priv fn unsigned(value: std.json.Value, key: str, fallback: u64, ceiling: u64) -> u64 fails { Error } {
+    let .Some(v) = value.get_view(key) else { return fallback }
+    let .Some(n) = v.as_u64() else { fail .Invalid("limit $key must be an integer") }
+    if n == 0 || n > ceiling { fail .Resource("limit $key out of bounds (1..=$ceiling)") }
+    n
+}
+
+priv fn parse_limits(root: std.json.Value) -> Limits fails { Error } {
+    let obj = root.get("limits") ?? std.json.object().finish()
+    allowed(obj, ["max_rows","max_columns","max_cells","max_cell_bytes","max_memory_bytes","max_output_bytes",
+        "max_ast_depth","max_ast_nodes","max_work_units","timeout_ms"], "limits")?
+    Limits {
+        max_rows: unsigned(obj, "max_rows", 100000, 250000)?,
+        max_columns: unsigned(obj, "max_columns", 256, 1024)?,
+        max_cells: unsigned(obj, "max_cells", 2000000, 5000000)?,
+        max_cell_bytes: unsigned(obj, "max_cell_bytes", 262144, 1048576)?,
+        max_memory_bytes: unsigned(obj, "max_memory_bytes", 134217728, 268435456)?,
+        max_output_bytes: unsigned(obj, "max_output_bytes", 33554432, 67108864)?,
+        max_ast_depth: unsigned(obj, "max_ast_depth", 64, 64)?,
+        max_ast_nodes: unsigned(obj, "max_ast_nodes", 4096, 4096)?,
+        max_work_units: unsigned(obj, "max_work_units", 5000000, 20000000)?,
+        timeout_ms: unsigned(obj, "timeout_ms", 5000, 30000)?,
+    }
+}
+
+priv fn read_cell(raw: [u8], compact: bool, maximum: u64) -> Scalar fails { Error } {
+    let limits = dv.json.Limits { max_depth: 124, max_nodes: 67108864, max_string: 67108864, max_number_len: 67108864 }
+    let cell = dv.json.parse(raw, limits) catch {
+        dv.json.ParseError { reason } => {
+            if reason == "json_duplicate_key" { fail .Invalid("duplicate JSON key") }
+            fail malformed()
+        }
+    }
+    if compact {
+        match cell {
+            .Null => return .Null,
+            .Bool(v) => return .Bool(v),
+            .Str(s) => {
+                if s.len() > maximum { fail .Resource("cell scalar exceeds bounds") }
+                return .String(s.clone())
+            }
+            .Number(_) => {
+                if cell.as_u64() is .Some(n) { return .Int(std.bigint.BigInt.from_u64(n)) }
+                if cell.as_i64() is .Some(n) { return integer(n) }
+                fail malformed()
+            }
+            _ => {}
+        }
+    }
+    let .Object { keys, values } = cell else { fail malformed() }
+    for i in 0..keys.len() {
+        let v = values.get(i)
+        if keys.get(i) == "value" {
+            if !v.is_str() && !v.is_bool() && !v.is_null() { fail malformed() }
+        } else if keys.get(i) == "type" {
+            if !v.is_str() { fail malformed() }
+        } else { fail .Invalid("invalid cell scalar") }
+    }
+    parse_tagged(cell, maximum, false) catch {
+        ScalarError.Bounds => fail .Resource("cell scalar exceeds bounds"),
+        _ => fail .Invalid("invalid cell scalar"),
+    }
+}
+
+priv fn read_rows(raw: [u8], root: std.json.Value) -> Vec<Vec<Scalar>> fails { Error, std.json.Bad } {
+    let limits = parse_limits(root)?
+    let .Some(cols) = root.get_view("columns") else { fail .Invalid("columns must precede rows") }
+    if !cols.is_array() { fail .Invalid("columns must precede rows") }
+    if cols.len() > limits.max_columns { fail .Resource("column count exceeds max_columns") }
+    let compact = false
+    if root.get_view("row_format") is .Some(format) {
+        if format.as_str() is .Some("compact") { compact = true }
+        else if !(format.as_str() is .Some("tagged")) { fail .Invalid("invalid row_format") }
+    }
+    let rows: Vec<Vec<Scalar>> = []
+    let memory: u64 = 0
+    let cursor = std.json.Cursor.new(raw)
+    while cursor.next_elem()? is .Some(entry) {
+        if rows.len() >= limits.max_rows { fail .Resource("row count exceeds max_rows") }
+        if (rows.len() + 1) * cols.len() > limits.max_cells { fail .Resource("cell count exceeds max_cells") }
+        memory += 24
+        let row: Vec<Scalar> = []
+        let cells = std.json.Cursor.new(entry.raw()?)
+        while cells.next_elem()? is .Some(item) {
+            let x = read_cell(item.raw()?, compact, limits.max_cell_bytes)?
+            if row.len() == cols.len() { fail .Invalid("row length does not match column count") }
+            memory += 40 + heap_bytes(x)
+            if memory > limits.max_memory_bytes { fail .Resource("input rows exceed memory budget") }
+            row.push(move x)
+        }
+        if row.len() != cols.len() { fail .Invalid("row length does not match column count") }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn read_root(input: [u8]) -> (std.json.Value, Option<Vec<Vec<Scalar>>>) fails { Error, std.json.Bad } {
+    if input.len() > 67108864 { fail .Resource("request exceeds hard input byte limit") }
+    let cursor = std.json.Cursor.new(input)
+    let seen = std.BTreeMap.new<str, ()>()
+    let root = std.json.object()
+    let rows: Option<Vec<Vec<Scalar>>> = .None
+    let limits = dv.json.Limits { max_depth: 126, max_nodes: 67108864, max_string: 67108864, max_number_len: 67108864 }
+    while cursor.next_field()? is .Some(member) {
+        let key = member.key_str()?
+        if seen.contains(key) { fail .Invalid("duplicate JSON key") }
+        seen.insert(key.clone(), ())
+        if rows.is_some() && (key is "columns" | "row_format" | "limits") {
+            fail .Invalid("columns, limits and row_format must precede rows")
+        }
+        if key == "rows" {
+            let header = root.clone()
+            rows = .Some(read_rows(member.value.raw()?, header.finish())?)
+        } else {
+            let raw = member.value.raw()?
+            let value = dv.json.parse(raw, limits) catch { dv.json.ParseError { .. } => fail malformed() }
+            root.keys.push(move key)
+            root.values.push(move value)
+        }
+    }
+    if !cursor.at_end() { fail malformed() }
+    (root.finish(), rows)
+}
+
+priv fn list(value: std.json.Value, label: str) -> view buf<std.json.Value> from value fails { Error } {
+    let .List { items } = value else { fail .Invalid("$label must be an array") }
+    items
+}
+
+priv fn plain_scalar(value: std.json.Value, limits: Limits, message: str) -> Scalar fails { Error } {
+    parse_tagged(value, limits.max_cell_bytes, false) catch { _ => fail .Invalid(message.clone()) }
+}
+
+priv fn parse_node(value: std.json.Value, mut nodes: Vec<Node>, depth: u64, limits: Limits) -> u64 fails { Error } {
+    if depth > limits.max_ast_depth { fail .Resource("AST depth exceeds budget") }
+    let index = nodes.len()
+    if index >= limits.max_ast_nodes { fail .Resource("AST node count exceeds budget") }
+    allowed(value, ["kind","value","lookup_entries","set_values","name","entity","op","distinct","children"], "expression")?
+    let kind = string(required(value, "kind", "expression.kind")?, "expression.kind")?
+    let name = optional_string(value, "name", "expression.name", "")?
+    let entity = optional_string(value, "entity", "expression.entity", "")?
+    let op = optional_string(value, "op", "expression.op", "")?
+    let distinct = false
+    if value.get_view("distinct") is .Some(v) {
+        let .Some(b) = v.as_bool() else { fail .Invalid("expression.distinct must be bool") }
+        distinct = b
+    }
+    let literal: Option<Scalar> = .None
+    if value.get_view("value") is .Some(v) && !v.is_null() {
+        let parsed = parse_tagged(v, limits.max_cell_bytes, false) catch {
+            ScalarError.Bounds => fail .Resource("literal value exceeds bounds"),
+            _ => fail .Invalid("invalid literal value"),
+        }
+        literal = .Some(parsed)
+    }
+    let lookup: Option<Vec<(Scalar, Scalar)>> = .None
+    if value.get_view("lookup_entries") is .Some(v) && !v.is_null() {
+        let entries = list(v, "expression.lookup_entries")?.view_of()
+        if entries.len() > limits.max_ast_nodes { fail .Resource("lookup_entries exceeds budget") }
+        let pairs: Vec<(Scalar, Scalar)> = []
+        for item in entries {
+            let pair = list(item, "lookup_entry")?.view_of()
+            if pair.len() != 2 { fail .Invalid("lookup_entry must be a 2-element array") }
+            pairs.push((plain_scalar(pair[0], limits, "invalid lookup key")?, plain_scalar(pair[1], limits, "invalid lookup value")?))
+        }
+        lookup = .Some(pairs)
+    }
+    let members: Option<Vec<Scalar>> = .None
+    if value.get_view("set_values") is .Some(v) && !v.is_null() {
+        let items = list(v, "expression.set_values")?.view_of()
+        if items.len() > 4096 { fail .Resource("set_values exceeds budget") }
+        let set: Vec<Scalar> = []
+        for item in items { set.push(plain_scalar(item, limits, "invalid set_values item")?) }
+        members = .Some(set)
+    }
+    nodes.push(Node { kind, name, entity, op, distinct, value: literal, lookup, members, children: [] })
+    if value.get_view("children") is .Some(v) {
+        for child in list(v, "expression.children")?.view_of() {
+            let id = parse_node(child, mut nodes, depth + 1, limits)?
+            nodes[index].children.push(id)
+        }
+    }
+    index
+}
+
+priv fn definitions(root: std.json.Value, key: str, mut q: Query) fails { Error } {
+    let .Some(obj) = root.get_view(key) else { return }
+    let .Object { keys, values } = obj else { fail .Invalid("$key must be an object") }
+    if keys.len() > 1024 { fail .Resource("too many $key") }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let v = values.get(i)
+        if key == "metrics" {
+            allowed(v, ["expression","entity"], "metric")?
+            let id = parse_node(required(v, "expression", "metric.expression")?, mut q.nodes, 1, q.limits)?
+            let _ = optional_string(v, "entity", "metric.entity", "")?
+            q.metrics.insert(move name, id)
+        } else if key == "calculated_fields" {
+            let id = parse_node(v, mut q.nodes, 1, q.limits)?
+            q.calculated.insert(move name, id)
+        } else {
+            let x = parse_tagged(v, q.limits.max_cell_bytes, true) catch {
+                ScalarError.Bounds => fail .Resource("parameter exceeds bounds"),
+                _ => fail .Invalid("invalid parameter value"),
+            }
+            q.parameters.insert(move name, move x)
+        }
+    }
+}
+
+priv fn parse_request(input: [u8]) -> Query fails { Error } {
+    let (root, rows) = read_root(input) catch { std.json.Bad { .. } => fail malformed(), _ => ? }
+    let .Some(found) = rows else { return query_of(root, .None)? }
+    query_of(root, .Some(found))?
+}
+
+priv fn query_of(root: std.json.Value, move given: Option<Vec<Vec<Scalar>>>) -> Query fails { Error } {
+    allowed(root, ["protocol","op","dataset_name","columns","row_format","rows","query","calculated_fields","metrics","parameters","limits"], "request")?
+    let protocol = root.get("protocol") ?? std.json.Value.Null
+    let .Some(version) = protocol.as_u64() else { fail .Invalid("protocol version is required") }
+    if version != 1 { fail .Invalid("unsupported protocol version $version") }
+    let op = string(required(root, "op", "op")?, "op")?
+    if op != "execute_query" { fail .Unsupported("unsupported op ${quoted(op)}") }
+    let limits = parse_limits(root)?
+    let dataset = string(required(root, "dataset_name", "dataset_name")?, "dataset_name")?
+    if dataset.is_empty() || dataset.len() > 1024 { fail .Invalid("invalid dataset_name") }
+    let cols = list(required(root, "columns", "columns")?, "columns")?.view_of()
+    if cols.len() > limits.max_columns { fail .Resource("column count exceeds max_columns") }
+    let columns: Vec<str> = []
+    let index = std.BTreeMap.new<str, u64>()
+    for item in cols {
+        let name = string(item, "column name")?
+        if name.len() > 1024 { fail .Resource("column name exceeds max length") }
+        if index.contains(name) { fail .Invalid("duplicate column ${quoted(name)}") }
+        index.insert(name.clone(), columns.len())
+        columns.push(move name)
+    }
+    let .Some(rows) = given else { fail .Invalid("rows is required") }
+    let query = required(root, "query", "query")?
+    allowed(query, ["from_datasource","select","filters","group_by","sort_by","limit"], "query")?
+    let source = string(required(query, "from_datasource", "query.from_datasource")?, "query.from_datasource")?
+    if source.is_empty() || source.len() > 1024 { fail .Invalid("invalid query.from_datasource") }
+    let q = Query { dataset, source, columns, index, rows, nodes: [], select: [], filters: [], groups: [], order: [], limit: .None,
+        calculated: std.BTreeMap.new<str, u64>(), metrics: std.BTreeMap.new<str, u64>(), parameters: std.BTreeMap.new<str, Scalar>(), limits: limits.clone() }
+    if query.get_view("select") is .Some(v) {
+        let items = list(v, "query.select")?.view_of()
+        if items.len() > limits.max_columns { fail .Resource("select count exceeds max_columns") }
+        for item in items {
+            allowed(item, ["expression","alias"], "select_item")?
+            let id = parse_node(required(item, "expression", "select_item.expression")?, mut q.nodes, 1, limits)?
+            q.select.push((id, optional_string(item, "alias", "select_item.alias", "")?))
+        }
+    }
+    if query.get_view("filters") is .Some(v) {
+        let items = list(v, "query.filters")?.view_of()
+        if items.len() > 512 { fail .Resource("too many filters") }
+        for item in items {
+            allowed(item, ["op","expression","values"], "predicate")?
+            let operator = string(required(item, "op", "predicate.op")?, "predicate.op")?
+            let id = parse_node(required(item, "expression", "predicate.expression")?, mut q.nodes, 1, limits)?
+            let values: Vec<Scalar> = []
+            if item.get_view("values") is .Some(seq) {
+                let entries = list(seq, "predicate.values")?.view_of()
+                if entries.len() > 4096 { fail .Resource("predicate.values exceeds budget") }
+                for entry in entries { values.push(plain_scalar(entry, limits, "invalid predicate value")?) }
+            }
+            q.filters.push(Predicate { op: operator, node: id, values })
+        }
+    }
+    if query.get_view("group_by") is .Some(v) {
+        let items = list(v, "query.group_by")?.view_of()
+        if items.len() > limits.max_columns { fail .Resource("group_by exceeds max_columns") }
+        for item in items {
+            let id = parse_node(item, mut q.nodes, 1, limits)?
+            q.groups.push(id)
+        }
+    }
+    if query.get_view("sort_by") is .Some(v) {
+        let items = list(v, "query.sort_by")?.view_of()
+        if items.len() > limits.max_columns { fail .Resource("sort_by exceeds max_columns") }
+        for item in items {
+            allowed(item, ["expression","direction"], "sort_key")?
+            let id = parse_node(required(item, "expression", "sort_key.expression")?, mut q.nodes, 1, limits)?
+            let direction = optional_string(item, "direction", "sort_key.direction", "asc")?
+            if direction != "asc" && direction != "desc" { fail .Invalid("invalid sort direction ${quoted(direction)}") }
+            q.order.push((id, direction == "desc"))
+        }
+    }
+    if query.get_view("limit") is .Some(v) && !v.is_null() {
+        let .Some(n) = v.as_u64() else { fail .Invalid("query.limit must be a non-negative integer") }
+        q.limit = .Some(n)
+    }
+    definitions(root, "calculated_fields", mut q)?
+    definitions(root, "metrics", mut q)?
+    definitions(root, "parameters", mut q)?
+    q
+}

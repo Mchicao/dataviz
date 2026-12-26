@@ -1,0 +1,128 @@
+namespace dv.data_prep
+
+@derive(Copy)
+priv struct Number {
+    negative: bool
+    magnitude: uint.U128
+    scale: u64
+}
+
+priv fn pow10(exponent: u64) -> Option<uint.U128> { try uint.U128.checked_pow(uint.U128.from_u64(10), exponent) }
+
+priv fn times(a: uint.U128, b: uint.U128) -> Option<uint.U128> { try uint.U128.checked_mul(a, b) }
+
+priv fn plus(a: uint.U128, b: uint.U128) -> Option<uint.U128> { try uint.U128.checked_add(a, b) }
+
+priv fn round_div(numerator: uint.U128, denominator: uint.U128) -> Option<uint.U128> {
+    let divided: Option<(uint.U128, uint.U128)> = try uint.U128.div_rem(numerator, denominator)
+    let (quotient, remainder) = divided?
+    let rest = denominator.wrapping_sub(remainder)
+    .Some(if remainder.ge(rest) { quotient.wrapping_add(uint.U128.one()) } else { quotient })
+}
+
+priv fn parse_number(content: str) -> Option<Number> {
+    let parts = parse_parts(content)?
+    let magnitude = uint.U128.zero()
+    let ten = uint.U128.from_u64(10)
+    for digits in [parts.integer.clone(), parts.fraction.clone()] {
+        for i in 0..digits.len() {
+            magnitude = times(magnitude, ten)?
+            magnitude = plus(magnitude, uint.U128.from_u8(digits.byte(i) - '0'))?
+        }
+    }
+    .Some(Number { negative: parts.negative, magnitude, scale: parts.fraction.len() })
+}
+
+priv fn rescaled(number: Number, scale: u64) -> Option<uint.U128> {
+    if scale < number.scale { return .None }
+    times(number.magnitude, pow10(scale - number.scale)?)
+}
+
+priv fn negated(number: Number) -> Number {
+    Number { negative: !number.negative, magnitude: number.magnitude, scale: number.scale }
+}
+
+priv fn add_numbers(left: Number, right: Number) -> Option<Number> {
+    let scale = std.num.max(left.scale, right.scale)
+    let a = rescaled(left, scale)?
+    let b = rescaled(right, scale)?
+    if left.negative == right.negative {
+        return .Some(Number { negative: left.negative, magnitude: plus(a, b)?, scale })
+    }
+    if a.ge(b) {
+        .Some(Number { negative: left.negative, magnitude: a.wrapping_sub(b), scale })
+    } else {
+        .Some(Number { negative: right.negative, magnitude: b.wrapping_sub(a), scale })
+    }
+}
+
+priv fn multiply_numbers(left: Number, right: Number) -> Option<Number> {
+    .Some(Number {
+        negative: left.negative != right.negative,
+        magnitude: times(left.magnitude, right.magnitude)?,
+        scale: left.scale + right.scale,
+    })
+}
+
+priv fn divide_numbers(left: Number, right: Number, scale: u64) -> Option<Number> {
+    let common = std.num.max(left.scale, right.scale)
+    let numerator = times(rescaled(left, common)?, pow10(scale)?)?
+    let denominator = rescaled(right, common)?
+    .Some(Number {
+        negative: left.negative != right.negative, magnitude: round_div(numerator, denominator)?, scale,
+    })
+}
+
+priv fn with_scale(number: Number, scale: u64) -> Option<Number> {
+    let magnitude = if scale >= number.scale {
+        rescaled(number, scale)?
+    } else {
+        round_div(number.magnitude, pow10(number.scale - scale)?)?
+    }
+    .Some(Number { negative: number.negative, magnitude, scale })
+}
+
+priv fn format_number(number: Number) -> Option<str> {
+    let digits = "${number.magnitude}"
+    let scale = number.scale
+    if std.num.max(digits.len(), scale) > MAX_DECIMAL_PRECISION { return .None }
+    let sign = if number.negative && !number.magnitude.is_zero() { "-" } else { "" }
+    if scale == 0 { return .Some("$sign$digits") }
+    if digits.len() > scale {
+        let split = digits.len() - scale
+        return .Some("$sign${digits[..split]}.${digits[split..]}")
+    }
+    .Some("${sign}0.${"0".repeat(scale - digits.len())}$digits")
+}
+
+priv fn integer_operation(left: str, right: str, operator: ArithmeticOperator) -> str fails { PrepError } {
+    let .Some(a) = parse_int64(left) else { fail conversion_failed() }
+    let .Some(b) = parse_int64(right) else { fail conversion_failed() }
+    let result: Option<i64> = match operator {
+        .Add => try std.i64.checked_add(a, b),
+        .Subtract => try std.i64.checked_sub(a, b),
+        .Multiply => try std.i64.checked_mul(a, b),
+        .Divide => .None,
+    }
+    let .Some(total) = result else { fail arithmetic_overflow() }
+    "$total"
+}
+
+priv fn operate(left: Number, right: Number, operator: ArithmeticOperator, scale: u64) -> Option<str> {
+    let result = match operator {
+        .Add => add_numbers(left, right)?,
+        .Subtract => add_numbers(left, negated(right))?,
+        .Multiply => multiply_numbers(left, right)?,
+        .Divide => divide_numbers(left, right, scale)?,
+    }
+    format_number(with_scale(result, scale)?)
+}
+
+priv fn decimal_operation(left: str, right: str, operator: ArithmeticOperator, scale: u64) -> Option<str> fails { PrepError } {
+    let .Some(a) = parse_number(left) else { fail conversion_failed() }
+    let .Some(b) = parse_number(right) else { fail conversion_failed() }
+    if operator == .Divide && b.magnitude.is_zero() { return .None }
+    let result = operate(a, b, operator, scale)
+    if result.is_none() { fail arithmetic_overflow() }
+    result
+}

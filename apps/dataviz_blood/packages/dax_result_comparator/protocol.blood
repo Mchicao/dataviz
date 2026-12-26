@@ -1,0 +1,73 @@
+namespace dv.dax_result_comparator
+
+pub const MAX_BYTES: u64 = 16777216
+priv const PROTOCOL: str = "dataviz.dax_result_comparator.v1"
+
+pub enum Error {
+    Rejected(str)
+}
+
+@derive(Copy)
+pub struct Work {
+    pub remaining: u64
+    pub deadline: u64
+}
+
+pub fn tick(mut work: Work) fails { Error } {
+    if work.remaining == 0 { fail .Rejected("work_budget") }
+    work.remaining -= 1
+    if work.remaining % 256 == 0 && std.perf.now_ns() > work.deadline { fail .Rejected("deadline") }
+}
+
+pub fn parse(input: [u8]) -> std.json.Value fails { Error } {
+    if input.len() > MAX_BYTES { fail .Rejected("input_budget") }
+    let limits = dv.json.Limits { max_depth: 32, max_nodes: 1500000, max_string: 4194304, max_number_len: 4428 }
+    let policy = dv.json.Policy {
+        numbers: .CheckedText, big_int: .AsF64, negative_zero: .Integer,
+        non_finite: "json_bad_number", max_int_digits: 4300, max_items: 262144,
+    }
+    dv.json.parse_with(input, limits, policy) catch { dv.json.ParseError { reason } => fail .Rejected(reason.clone()) }
+}
+
+pub fn envelope(protocol: str, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("protocol", .Str(protocol.clone()))
+    out.push("status", .Str(if key == "reason" { "rejected" } else { "ok" }))
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn required(v: std.json.Value, key: str) -> view std.json.Value from v fails { Error } {
+    let .Some(value) = v.get_view(key) else { fail .Rejected("invalid_request_shape") }
+    value
+}
+
+priv fn dispatch(input: [u8]) -> std.json.Value fails { Error } {
+    let work = Work { remaining: 10000000, deadline: std.perf.now_ns() + 8000000000 }
+    let root = parse(input)?
+    tick(mut work)?
+    let .Object { keys, .. } = root else { fail .Rejected("request_must_be_object") }
+    if !(root.get_view("protocol") is .Some(p) && p is .Str(name) && name == PROTOCOL) { fail .Rejected("protocol_mismatch") }
+    let .Some(op) = root.get_view("op") else { fail .Rejected("invalid_op") }
+    match op.as_str() ?? "" {
+        "compare_visual" => {
+            if keys.len() != 7 { fail .Rejected("invalid_request_shape") }
+            let .Str(id) = required(root, "visual_id")? else { fail .Rejected("invalid_visual_id") }
+            let .Str(measure) = required(root, "measure")? else { fail .Rejected("invalid_measure") }
+            let expected = optional(required(root, "expected_value")?)?
+            let tolerance = number(required(root, "tolerance")?)?
+            let actual = optional(required(root, "dax_value")?)?
+            envelope(PROTOCOL, "result", compare(id, measure, expected, .Some(tolerance), actual)?)
+        }
+        "compare_corpus" => {
+            if keys.len() != 5 { fail .Rejected("invalid_request_shape") }
+            envelope(PROTOCOL, "results", corpus(root, mut work)?)
+        }
+        _ => fail .Rejected("invalid_op"),
+    }
+}
+
+pub fn run(input: [u8]) -> std.bytes.Bytes {
+    let out = dispatch(input) catch { Error.Rejected(code) => envelope(PROTOCOL, "reason", .Str(code.clone())) }
+    dv.json.finish_response(PROTOCOL, out, MAX_BYTES)
+}

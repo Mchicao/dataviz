@@ -1,0 +1,55 @@
+namespace dv.service_sources
+
+priv const NANOS_PER_MILLI: u64 = 1000000
+
+priv fn after_millis(millis: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(millis, NANOS_PER_MILLI))
+}
+
+priv fn millis_left(expires: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= expires { 0 } else { (expires - now) / NANOS_PER_MILLI + 1 }
+}
+
+priv fn timespec(millis: u64) -> std.os.Timespec {
+    std.os.Timespec { sec: (millis / 1000).to_i64(), nsec: (millis % 1000 * NANOS_PER_MILLI).to_i64() }
+}
+
+priv fn dial(addresses: Vec<std.sys.IpAddr>, port: u16, expires: u64) -> pg.TcpTransport needs { std.sys.Net, std.sys.Clock } fails { pg.Error } {
+    let last = "no address"
+    for address in addresses {
+        let left = millis_left(expires)
+        if left == 0 { fail pg.Error.Io("connection timed out") }
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(address, port), .Some(timespec(left)))) {
+            .Ok(fd) => return pg.TcpTransport.new(move fd),
+            .Err(problem) => last = std.text.show(problem),
+        }
+    }
+    fail pg.Error.Io(last)
+}
+
+@inline
+priv fn before<T>(expires: u64, body: || -> Result<T, pg.Error> from { body }) -> Result<T, pg.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { DeadlineNet(expires), DeadlinePoll(expires) } { body() }
+}
+
+priv fn exact_text_settings(conn: pg.Conn) -> str {
+    let out = ""
+    let style = conn.server_param("DateStyle") ?? ""
+    if !style.starts_with("ISO") { out.push("SET LOCAL DateStyle = 'ISO, YMD';") }
+    let version = conn.server_param("server_version") ?? ""
+    let major: u64 = 0
+    for i in 0..version.len() {
+        if version.byte(i) < '0' || version.byte(i) > '9' || i > 5 { break }
+        major = major * 10 + (version.byte(i) - '0').to_u64()
+    }
+    if major < 12 { out.push("SET LOCAL extra_float_digits = 3;") }
+    out
+}
+
+priv fn server_code(problem: pg.Error) -> Option<str> {
+    match problem {
+        .Server(details) => .Some(details.code.clone()),
+        _ => .None,
+    }
+}

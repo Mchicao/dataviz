@@ -1,0 +1,450 @@
+namespace dv.pbip_exporter
+
+priv const NUMBER_TOKEN: str = "$$serde_json::private::Number"
+
+@derive(Copy)
+pub enum Shape {
+    Text
+    Flag
+    Real
+    Whole
+    Any
+    Mode
+    Record { id: u64 }
+    MaybeText
+    MaybeRecord { id: u64 }
+    Texts
+    Anys
+    Rows
+    Records { id: u64 }
+    Datasets
+}
+
+pub struct Member {
+    pub name: str
+    pub shape: Shape
+    pub required: bool = false
+}
+
+pub struct Record {
+    pub name: str
+    pub members: Vec<Member>
+    pub closed: bool = false
+}
+
+priv fn expectation(records: Vec<Record>, shape: Shape) -> str {
+    match shape {
+        .Text | .MaybeText => "a string",
+        .Flag => "a boolean",
+        .Real => "f64",
+        .Whole => "i64",
+        .Texts | .Anys | .Rows | .Records(_) => "a sequence",
+        .Datasets => "a map",
+        .Record(id) | .MaybeRecord(id) => "struct ${records[id].name}",
+        .Any => "any valid JSON value",
+        .Mode => "variant identifier",
+    }
+}
+
+priv fn number_description(text: str, exact: bool) -> str {
+    if exact {
+        let fits = if text.starts_with("-") { text != "-0" && fits_i64(text) } else { fits_u64(text) }
+        return if fits { "integer `$text`" } else { "number" }
+    }
+    if whole_text(text) && text.starts_with("-") == false && fits_u64(text) { return "integer `$text`" }
+    "floating point `${dv.pycompat.json_float(std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 })}`"
+}
+
+priv fn fits_i64(text: str) -> bool {
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed.is_some()
+}
+
+priv fn fits_u64(text: str) -> bool {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed.is_some()
+}
+
+priv fn whole_text(text: str) -> bool { !text.contains(".") && !text.contains("e") }
+
+pub fn Reader.wrong_type(mut it: Reader, s: [u8], expected: str) -> Fault fails { Fault } {
+    let c = it.peek(s)
+    let found = match c {
+        'n' => {
+            it.word(s, "ull")?
+            "null"
+        }
+        't' => {
+            it.word(s, "rue")?
+            "boolean `true`"
+        }
+        'f' => {
+            it.word(s, "alse")?
+            "boolean `false`"
+        }
+        '"' => "string ${dv.json.debug_quoted(it.string(s)?)}",
+        '[' => "sequence",
+        '{' => "map",
+        _ => {
+            if c != '-' && !is_digit_byte(c) { return it.ahead(s, "expected value") }
+            number_description(it.number(s, false)?, true)
+        }
+    }
+    it.fault(s, "invalid type: $found, expected $expected")
+}
+
+priv fn Reader.enter(mut it: Reader, s: [u8]) fails { Fault } {
+    it.depth -= 1
+    if it.depth == 0 { fail it.ahead(s, "recursion limit exceeded") }
+    it.at += 1
+}
+
+priv fn Reader.close_list(mut it: Reader, s: [u8]) fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing a list") }
+    if s[it.at] == ']' {
+        it.at += 1
+        return
+    }
+    if s[it.at] == ',' {
+        it.at += 1
+        it.skip_space(s)
+        if it.peek(s) == ']' { fail it.ahead(s, "trailing comma") }
+    }
+    fail it.ahead(s, "trailing characters")
+}
+
+priv fn Reader.close_map(mut it: Reader, s: [u8]) fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing an object") }
+    if s[it.at] == '}' {
+        it.at += 1
+        return
+    }
+    fail it.ahead(s, if s[it.at] == ',' { "trailing comma" } else { "trailing characters" })
+}
+
+priv fn Reader.more_items(mut it: Reader, s: [u8], mut first: bool) -> bool fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing a list") }
+    if s[it.at] == ']' { return false }
+    if first {
+        first = false
+        return true
+    }
+    if s[it.at] != ',' { fail it.ahead(s, "expected `,` or `]`") }
+    it.at += 1
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing a value") }
+    if s[it.at] == ']' { fail it.ahead(s, "trailing comma") }
+    true
+}
+
+priv fn Reader.next_key(mut it: Reader, s: [u8], mut first: bool) -> Option<str> fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing an object") }
+    if s[it.at] == '}' { return .None }
+    if !first {
+        if s[it.at] != ',' { fail it.ahead(s, "expected `,` or `}`") }
+        it.at += 1
+        it.skip_space(s)
+        if it.ended(s) { fail it.ahead(s, "EOF while parsing a value") }
+        if s[it.at] == '}' { fail it.ahead(s, "trailing comma") }
+    }
+    first = false
+    if s[it.at] != '"' { fail it.ahead(s, "key must be a string") }
+    .Some(it.string(s)?)
+}
+
+pub struct Members {
+    keys: buf<str>
+    values: buf<std.json.Value>
+    index: std.BTreeMap<str, u64>
+}
+
+pub fn Members.new() -> Members {
+    Members { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>(), index: std.BTreeMap.new<str, u64>() }
+}
+
+pub fn Members.put(mut it: Members, key: str, move value: std.json.Value) {
+    if it.index.get_cloned(key) is .Some(slot) {
+        it.values.set(slot, move value)
+        return
+    }
+    it.index.insert(key.clone(), it.keys.len())
+    it.keys.push(key.clone())
+    it.values.push(move value)
+}
+
+pub fn Members.finish(move it: Members) -> std.json.Value { .Object { keys: it.keys, values: it.values } }
+
+priv fn Reader.number_token(mut it: Reader, s: [u8]) -> std.json.Value fails { Fault } {
+    it.colon(s)?
+    if it.start(s)? != '"' { fail it.wrong_type(s, "string containing a number")? }
+    let text = it.string(s)?
+    let inner = Reader {}
+    let bytes: [u8] = text
+    if inner.ended(bytes) { fail inner.ahead(bytes, "EOF while parsing a value") }
+    let c = inner.peek(bytes)
+    if c != '-' && !is_digit_byte(c) { fail inner.ahead(bytes, "invalid number") }
+    let parsed = inner.number(bytes, false) catch {
+        Fault { message, line, column } => {
+            if !inner.ended(bytes) { fail inner.ahead(bytes, "invalid number") }
+            fail Fault { message, line, column }
+        }
+    }
+    if !inner.ended(bytes) { fail inner.ahead(bytes, "invalid number") }
+    .Number { value: std.json.Number { text: parsed } }
+}
+
+priv fn Reader.map_body(mut it: Reader, s: [u8]) -> std.json.Value fails { Fault } {
+    let first = true
+    let members = Members.new()
+    while it.next_key(s, mut first)? is .Some(key) {
+        if members.keys.len() == 0 && key == NUMBER_TOKEN { return it.number_token(s)? }
+        it.colon(s)?
+        members.put(key, it.any(s)?)
+    }
+    (move members).finish()
+}
+
+priv fn Reader.list_body(mut it: Reader, s: [u8]) -> std.json.Value fails { Fault } {
+    let first = true
+    let items = std.buf.new<std.json.Value>()
+    while it.more_items(s, mut first)? { items.push(it.any(s)?) }
+    .List { items }
+}
+
+pub fn Reader.any(mut it: Reader, s: [u8]) -> std.json.Value fails { Fault } {
+    let c = it.start(s)?
+    match c {
+        'n' => {
+            it.word(s, "ull")?
+            .Null
+        }
+        't' => {
+            it.word(s, "rue")?
+            .Bool { value: true }
+        }
+        'f' => {
+            it.word(s, "alse")?
+            .Bool { value: false }
+        }
+        '"' => .Str { value: it.string(s)? },
+        '[' => {
+            it.enter(s)?
+            let body = it.list_body(s)?
+            it.depth += 1
+            it.close_list(s)?
+            body
+        }
+        '{' => {
+            it.enter(s)?
+            let body = it.map_body(s)?
+            it.depth += 1
+            it.close_map(s)?
+            body
+        }
+        _ => {
+            if c != '-' && !is_digit_byte(c) { fail it.ahead(s, "expected value") }
+            .Number { value: std.json.Number { text: it.number(s, false)? } }
+        }
+    }
+}
+
+priv fn Reader.abandon(mut it: Reader, s: [u8], is_list: bool, fault: Fault) -> Fault {
+    if fault.line != 0 { return fault.clone() }
+    if is_list { it.close_list(s) catch { Fault { .. } => {} } } else { it.close_map(s) catch { Fault { .. } => {} } }
+    it.place(s, fault)
+}
+
+priv fn Reader.real(mut it: Reader, s: [u8], whole: bool) -> std.json.Value fails { Fault } {
+    let c = it.start(s)?
+    if c != '-' && !is_digit_byte(c) { fail it.wrong_type(s, if whole { "i64" } else { "f64" })? }
+    let from = it.at
+    let text = it.number(s, false)?
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => 0.0 }
+    if !std.f64.is_finite(value) {
+        if exponent_overflow(s[from..it.at]) is .Some(offset) { it.at = from + offset }
+        fail it.fault(s, "number out of range")
+    }
+    if !whole { return .Number { value: std.json.Number { text } } }
+    if whole_text(text) && text != "-0" {
+        if fits_i64(text) { return .Number { value: std.json.Number { text } } }
+        if fits_u64(text) { fail it.fault(s, "invalid value: integer `$text`, expected i64") }
+    }
+    fail it.fault(s, "invalid type: ${number_description(text, false)}, expected i64")
+}
+
+priv fn exponent_overflow(raw: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < raw.len() && raw[at] != 'e' && raw[at] != 'E' { at += 1 }
+    at += 1
+    let value: u64 = 0
+    while at < raw.len() {
+        if is_digit_byte(raw[at]) {
+            value = value * 10 + (raw[at] - '0').to_u64()
+            if value > 2147483647 { return .Some(at + 1) }
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn Reader.mode_name(mut it: Reader, s: [u8]) -> str fails { Fault } {
+    let name = it.string(s)?
+    if name != "exact" && name != "date_part" {
+        fail it.fault(s, "unknown variant `$name`, expected `exact` or `date_part`")
+    }
+    name
+}
+
+priv fn Reader.mode(mut it: Reader, s: [u8]) -> std.json.Value fails { Fault } {
+    let c = it.start(s)?
+    if c == '"' { return .Str { value: it.mode_name(s)? } }
+    if c != '{' { fail it.ahead(s, "expected value") }
+    it.enter(s)?
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing an object") }
+    if s[it.at] == '}' { fail it.ahead(s, "expected value") }
+    if s[it.at] != '"' { fail it.ahead(s, "key must be a string") }
+    let name = it.mode_name(s)?
+    it.colon(s)?
+    if it.start(s)? != 'n' { fail it.wrong_type(s, "unit")? }
+    it.word(s, "ull")?
+    it.depth += 1
+    it.skip_space(s)
+    if it.ended(s) { fail it.fault(s, "EOF while parsing an object") }
+    if s[it.at] != '}' { fail it.fault(s, "expected value") }
+    it.at += 1
+    .Str { value: name }
+}
+
+priv fn unknown_member(record: Record, key: str) -> Fault {
+    let names = [ "`${member.name}`" for member in record.members]
+    unplaced("unknown field `$key`, expected one of ${std.text.join(names, ", ")}")
+}
+
+priv fn Reader.record_map(mut it: Reader, s: [u8], records: Vec<Record>, id: u64) -> std.json.Value fails { Fault } {
+    let first = true
+    let out = Members.new()
+    while it.next_key(s, mut first)? is .Some(key) {
+        let known: Option<Shape> = .None
+        for member in records[id].members {
+            if member.name == key { known = .Some(member.shape) }
+        }
+        match known {
+            .Some(shape) => {
+                if out.index.contains(key) { fail unplaced("duplicate field `$key`") }
+                it.colon(s)?
+                out.put(key, it.shaped(s, records, shape)?)
+            }
+            .None => {
+                if records[id].closed { fail unknown_member(records[id], key) }
+                it.colon(s)?
+                it.ignore(s)?
+            }
+        }
+    }
+    for member in records[id].members {
+        if member.required && !out.index.contains(member.name) { fail unplaced("missing field `${member.name}`") }
+    }
+    (move out).finish()
+}
+
+priv fn Reader.record_list(mut it: Reader, s: [u8], records: Vec<Record>, id: u64) -> std.json.Value fails { Fault } {
+    let first = true
+    let out = Members.new()
+    let count = records[id].members.len()
+    for i in 0..count {
+        let shape = records[id].members[i].shape
+        if it.more_items(s, mut first)? {
+            let value = it.shaped(s, records, shape)?
+            out.put(records[id].members[i].name, move value)
+        } else if records[id].members[i].required {
+            fail unplaced("invalid length $i, expected struct ${records[id].name} with $count elements")
+        }
+    }
+    (move out).finish()
+}
+
+priv fn Reader.record(mut it: Reader, s: [u8], records: Vec<Record>, id: u64) -> std.json.Value fails { Fault } {
+    let c = it.start(s)?
+    if c != '[' && c != '{' { fail it.wrong_type(s, expectation(records, .Record { id }))? }
+    let is_list = c == '['
+    it.enter(s)?
+    let body = if is_list {
+        it.record_list(s, records, id) catch { Fault { message, line, column } => fail it.abandon(s, true, Fault { message, line, column }) }
+    } else {
+        it.record_map(s, records, id) catch { Fault { message, line, column } => fail it.abandon(s, false, Fault { message, line, column }) }
+    }
+    it.depth += 1
+    if is_list { it.close_list(s)? } else { it.close_map(s)? }
+    body
+}
+
+priv fn Reader.sequence(mut it: Reader, s: [u8], records: Vec<Record>, inner: Shape) -> std.json.Value fails { Fault } {
+    if it.start(s)? != '[' { fail it.wrong_type(s, "a sequence")? }
+    it.enter(s)?
+    let first = true
+    let items = std.buf.new<std.json.Value>()
+    while it.more_items(s, mut first)? { items.push(it.shaped(s, records, inner)?) }
+    it.depth += 1
+    it.close_list(s)?
+    .List { items }
+}
+
+priv fn Reader.datasets(mut it: Reader, s: [u8], records: Vec<Record>) -> std.json.Value fails { Fault } {
+    if it.start(s)? != '{' { fail it.wrong_type(s, "a map")? }
+    it.enter(s)?
+    let first = true
+    let out = Members.new()
+    while it.next_key(s, mut first)? is .Some(key) {
+        it.colon(s)?
+        out.put(key, it.record(s, records, DATASET)?)
+    }
+    it.depth += 1
+    it.close_map(s)?
+    (move out).finish()
+}
+
+pub fn Reader.shaped(mut it: Reader, s: [u8], records: Vec<Record>, shape: Shape) -> std.json.Value fails { Fault } {
+    match shape {
+        .Text => {
+            if it.start(s)? != '"' { fail it.wrong_type(s, "a string")? }
+            .Str { value: it.string(s)? }
+        }
+        .Flag => {
+            let c = it.start(s)?
+            if c != 't' && c != 'f' { fail it.wrong_type(s, "a boolean")? }
+            it.word(s, if c == 't' { "rue" } else { "alse" })?
+            .Bool { value: c == 't' }
+        }
+        .Real => it.real(s, false)?,
+        .Whole => it.real(s, true)?,
+        .Any => it.any(s)?,
+        .Mode => it.mode(s)?,
+        .Record(id) => it.record(s, records, id)?,
+        .MaybeText | .MaybeRecord(_) => {
+            it.skip_space(s)
+            if it.peek(s) == 'n' {
+                it.word(s, "ull")?
+                return .Null
+            }
+            if shape is .MaybeRecord(id) { it.record(s, records, id)? } else { it.shaped(s, records, .Text)? }
+        }
+        .Texts => it.sequence(s, records, .Text)?,
+        .Anys => it.sequence(s, records, .Any)?,
+        .Rows => it.sequence(s, records, .Anys)?,
+        .Records(id) => it.sequence(s, records, .Record { id })?,
+        .Datasets => it.datasets(s, records)?,
+    }
+}
+
+pub fn decode(s: [u8], records: Vec<Record>, id: u64) -> std.json.Value fails { Fault } {
+    let reader = Reader {}
+    let value = reader.record(s, records, id)?
+    reader.skip_space(s)
+    if !reader.ended(s) { fail reader.ahead(s, "trailing characters") }
+    value
+}

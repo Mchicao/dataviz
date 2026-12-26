@@ -1,0 +1,129 @@
+namespace dv.dataviz_mcp
+
+pub const MAX_TABLES: u64 = 50
+
+priv const MAX_UPLOAD_CHARS: u64 = 900000
+priv const MAX_CSV_CHARS: u64 = 60000
+priv const MAX_FIELD_CHARS: u64 = 4096
+
+pub fn upload_allowance(name: str, args: std.json.Value) -> u64 {
+    let inner = member(args, "arguments")
+    let nested = name == "tool_call" && inner.is_object()
+    let tool = if nested { text_member(args, "name") ?? "" } else { name.clone() }
+    let held = if nested { inner } else { args.clone() }
+    if tool != "import_dashboard" || (text_member(held, "action") ?? "") != "upload" { return 0 }
+    std.num.min<u64>((text_member(held, "content_base64") ?? "").len(), MAX_UPLOAD_CHARS)
+}
+
+priv fn joined_lines(value: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    if !value.is_array() { return value.clone() }
+    let lines: Vec<str> = []
+    for entry in items_of(value) {
+        let .Str { value: line } = entry else { fail invalid_argument("Each entry must be one CSV line.") }
+        if line.contains("\r") || line.contains("\n") { fail invalid_argument("Each entry must be one CSV line.") }
+        lines.push(line.clone())
+    }
+    if lines.is_empty() { fail invalid_argument("Include a CSV header.") }
+    text(std.text.join(lines, "\n"))
+}
+
+pub fn normalize_csv(args: std.json.Value) -> std.json.Value fails { ToolFailure } {
+    let out = Record.from_value(args)
+    if out.has("csv_text") {
+        let source = joined_lines(out.get("csv_text"))?
+        if source is .Str { value } {
+            if std.text.char_count(value) > MAX_CSV_CHARS {
+                fail invalid_argument("MCP accepts up to 60,000 CSV characters. Use Connections in the web app for up to 64 MiB and 1,000,000 rows.")
+            }
+        }
+        out.put("csv_text", source)
+    }
+    let tables = out.get("tables")
+    if tables.is_object() {
+        let held = Record.new()
+        for key in keys_of(tables) { held.put(key, joined_lines(member(tables, key))?) }
+        out.put("tables", held.finish())
+    }
+    out.finish()
+}
+
+priv fn is_safe_text(value: std.json.Value, max_chars: u64) -> bool {
+    let .Str { value: content } = value else { return false }
+    !is_blank(content) && !contains_sensitive_text(content) && std.text.char_count(content) <= max_chars
+}
+
+priv fn is_bounded_integer(value: std.json.Value, schema: std.json.Value) -> bool {
+    let .Some(number) = whole_i64(value) else { return false }
+    let low = whole_i64(member(schema, "minimum")) ?? 0
+    let high = whole_i64(member(schema, "maximum")) ?? std.i64.MAX
+    number >= low && number <= high
+}
+
+priv fn holds_only_text(tables: std.json.Value) -> bool {
+    if !tables.is_object() { return false }
+    for key in keys_of(tables) {
+        if !(member(tables, key) is .Str { .. }) { return false }
+    }
+    true
+}
+
+priv fn is_valid_field(key: str, value: std.json.Value, schema: std.json.Value) -> bool {
+    if key == "csv_text" { return is_safe_text(value, MAX_CSV_CHARS) }
+    if key == "content_base64" {
+        let .Str { value: content } = value else { return false }
+        return !content.is_empty() && content.len() <= MAX_UPLOAD_CHARS
+    }
+    let kind = text_member(schema, "type") ?? ""
+    if kind == "integer" { return is_bounded_integer(value, schema) }
+    if kind == "boolean" { return value is .Bool { .. } }
+    if key == "steps" { return valid_steps(value) }
+    if key == "entities" { return valid_tables(value) }
+    if key == "tables" { return holds_only_text(value) }
+    is_safe_text(value, u64_member(schema, "maxLength") ?? MAX_FIELD_CHARS)
+}
+
+priv fn is_listed(value: std.json.Value, schema: std.json.Value) -> bool {
+    let choices = member(schema, "enum")
+    if !choices.is_array() { return true }
+    let .Str { value: content } = value else { return false }
+    for entry in items_of(choices) {
+        if entry is .Str { value: choice } && choice == content { return true }
+    }
+    false
+}
+
+pub fn is_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn check_field(key: str, value: std.json.Value, group: str) fails { ToolFailure } {
+    let schema = task_property(key, group)
+    if !is_valid_field(key, value, schema) || !is_listed(value, schema) { fail invalid_argument("Invalid $key.") }
+    let content = if value is .Str { value: held } { held.clone() } else { "" }
+    if key.ends_with("_id") && validate_path_id(content, key)? != content {
+        fail invalid_argument("Identifiers cannot have surrounding whitespace.")
+    }
+    if key.ends_with("_checksum") && !is_sha256(content) { fail invalid_argument("Expected a lowercase SHA-256 digest.") }
+}
+
+pub fn resolve_task(name: str, args: std.json.Value) -> str fails { ToolFailure } {
+    let .Some(group) = find_group(name) else { fail invalid_argument("Unknown task.") }
+    let .Some(chosen) = text_member(args, "action") else { fail invalid_argument("Choose a listed action.") }
+    let .Some(action) = find_action(group, chosen) else { fail invalid_argument("Choose a listed action.") }
+    for key in action.required {
+        if !has(args, key) { fail invalid_argument("Missing $key.") }
+    }
+    for key in keys_of(args) {
+        if key == "action" { continue }
+        if !action.required.contains(key) && !action.optional.contains(key) {
+            fail invalid_argument("Unexpected field. Use action ${action_signature(action)} (? optional).")
+        }
+        check_field(key, member(args, key), name)?
+    }
+    action.operation.clone()
+}

@@ -1,0 +1,131 @@
+namespace dv.service_authoring
+
+priv const DOMAIN_PROTOCOL: str = "dataviz.service_domain_core.v1"
+
+priv fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+
+priv fn whole(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+
+priv fn optional_text(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(found) => dv.semantic_authoring.string(found),
+        .None => .Null,
+    }
+}
+
+priv fn number_json(text: str) -> std.json.Value { .Number { value: std.json.Number { text: text.clone() } } }
+
+priv fn rows(value: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let .List { items } = value else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items.get(i).clone()) }
+    .Some(out)
+}
+
+priv fn leading(items: [std.json.Value], amount: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..std.num.min(amount, items.len()) { out.push(items[i].clone()) }
+    dv.semantic_authoring.list_value(out)
+}
+
+priv fn row_count(value: std.json.Value, key: str) -> std.json.Value { dv.semantic_authoring.count(dv.semantic_authoring.list_len(value, key)) }
+
+priv fn is_true(value: std.json.Value) -> bool { value.as_bool() == .Some(true) }
+
+priv fn is_text(value: std.json.Value, wanted: str) -> bool {
+    if value.as_str_view() is .Some(found) { found == wanted } else { false }
+}
+
+priv fn as_whole(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    if dv.pycompat.is_float_text(number.text) { return .None }
+    (try std.num.parse_i64(number.text)).ok()
+}
+
+priv fn as_count(value: std.json.Value) -> Option<u64> {
+    let .Number { value: number } = value else { return .None }
+    if dv.pycompat.is_float_text(number.text) || number.text.starts_with("-") { return .None }
+    (try std.num.parse_u64(number.text)).ok()
+}
+
+priv fn finite(text: str) -> Option<f64> {
+    let .Some(value) = (try std.num.parse_f64(text)).ok() else { return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn char_count(content: str) -> u64 {
+    let total = 0u64
+    for _ in content.chars() { total += 1 }
+    total
+}
+
+priv fn first_chars(content: str, amount: u64) -> str {
+    let seen = 0u64
+    let end = 0u64
+    while end < content.len() && seen < amount {
+        end += 1
+        while end < content.len() && content.byte(end) & 0xC0 == 0x80 { end += 1 }
+        seen += 1
+    }
+    content[..end].clone()
+}
+
+priv fn saturating_add(left: u64, right: u64) -> u64 { if left > std.u64.MAX - right { std.u64.MAX } else { left + right } }
+
+priv fn parsed(content: [u8]) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let limits = dv.json.Limits { max_depth: 127, max_nodes: std.u64.MAX, max_string: std.u64.MAX, max_number_len: std.u64.MAX }
+    let policy = dv.json.Policy {
+        big_int: .AsF64, negative_zero: .Float, non_finite: "json_bad_number", numbers: .Text, duplicates: .LastWins,
+    }
+    try { dv.json.parse_with(content, limits, policy)? } catch { _ => fail invalid() }
+}
+
+priv fn domain(op: str, move args: dv.semantic_authoring.Record) -> std.json.Value fails { dv.service_core.ServiceError } {
+    args.put("protocol", dv.semantic_authoring.string(DOMAIN_PROTOCOL))
+    args.put("op", dv.semantic_authoring.string(op))
+    let answer = dv.service_domain_core.run(std.bytes.of_str(args.finish().encode()))
+    let response = parsed(answer.view_of())?
+    if !is_text(dv.semantic_authoring.member(response, "status"), "ok") { fail invalid() }
+    dv.semantic_authoring.member(response, "result")
+}
+
+priv fn canonical_sha256(payload: std.json.Value) -> str fails { dv.service_core.ServiceError } {
+    let args = dv.semantic_authoring.Record.new()
+    args.put("payload", payload.clone())
+    required_text(domain("proposal_canonical_sha256", args)?)?
+}
+
+priv fn required_text(value: std.json.Value) -> str fails { dv.service_core.ServiceError } { value.as_str() ?? fail invalid() }
+
+priv fn text_argument(args: std.json.Value, key: str) -> str fails { dv.service_core.ServiceError } {
+    required_text(dv.semantic_authoring.member(args, key))?
+}
+
+priv fn optional_argument(args: std.json.Value, key: str) -> Option<str> fails { dv.service_core.ServiceError } {
+    let found = dv.semantic_authoring.member(args, key)
+    if found.is_null() { .None } else { .Some(required_text(found)?) }
+}
+
+priv fn present_text(args: std.json.Value, key: str) -> str fails { dv.service_core.ServiceError } {
+    if args.get_view(key).is_none() { "" } else { text_argument(args, key)? }
+}
+
+priv fn bounded_argument(args: std.json.Value, key: str, max: u64) -> str fails { dv.service_core.ServiceError } {
+    let content = text_argument(args, key)?
+    let cleaned = dv.pycompat.strip(content)
+    if cleaned.is_empty() || char_count(content) > max { fail invalid() }
+    cleaned
+}
+
+priv fn optional_bounded(args: std.json.Value, key: str, max: u64) -> Option<str> fails { dv.service_core.ServiceError } {
+    if dv.semantic_authoring.member(args, key).is_null() { .None } else { .Some(bounded_argument(args, key, max)?) }
+}
+
+priv fn number_argument(args: std.json.Value, key: str, default: u64, min: u64, max: u64) -> u64 fails { dv.service_core.ServiceError } {
+    let .Some(found) = args.get_view(key) else { return default }
+    let .Some(amount) = as_count(found) else { fail invalid() }
+    if amount < min || amount > max { fail invalid() }
+    amount
+}
+
+priv fn list_argument(value: std.json.Value) -> Vec<std.json.Value> fails { dv.service_core.ServiceError } { rows(value) ?? fail invalid() }

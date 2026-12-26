@@ -1,0 +1,87 @@
+namespace dv.hyper_boundary
+
+priv const M_TEXT: str = "File.Contents(\"C:\\data\\orders.csv\") Table.TransformColumnTypes(a, {{\"id\", Int64.Type}, {\"name\", type text}})"
+
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, bytes.to_vec())? }
+
+priv fn write_inputs(csv: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/work")?
+    put("/work/orders.csv", csv)?
+    put("/work/orders.m", M_TEXT)?
+}
+
+priv fn message(csv: str, m: str, emit: Option<str>) -> str needs { std.sys.Fs } {
+    match (try consume_export(csv, m, emit)) {
+        .Ok(_) => "ok"
+        .Err(problem) => problem.text()
+    }
+}
+
+priv fn failure_keeps_files() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    write_inputs("id,name\n1,a\nx,b\n")?
+    put("/work/out", "previous")?
+    let bad = message("/work/orders.csv", "/work/orders.m", .Some("/work/out"))
+    if bad != "column \"id\": not an Int64 value: \"x\"" || std.sys.Fs.read_text("/work/out")? != "previous" { return 0 }
+    std.sys.Fs.list("/work")?.len()
+}
+
+test "a failed export keeps the previous output and leaves no staged file" {
+    provide { std.sys.MemFs } { assert failure_keeps_files()? == 3 }
+}
+
+test "an export replaces the output and matches the direct report" {
+    provide { std.sys.MemFs } {
+        write_inputs("id,name\n+07,a\n,\n")?
+        put("/work/.hyper-boundary-0.tmp", "someone else")?
+        put("/work/out", "previous")?
+        let direct = consume_export("/work/orders.csv", "/work/orders.m", .None)?
+        let emitted = consume_export("/work/orders.csv", "/work/orders.m", .Some("/work/out"))?
+        let expected = "0\u{1f}7\u{1f}a\n1\u{1f}\u{0}\u{1f}\n"
+        assert direct == emitted
+        assert direct.1 == ParityReport { row_count: 2, fnv1a64: fnv1a64(expected) }
+        assert std.sys.Fs.read_text("/work/out")? == expected
+        assert std.sys.Fs.read_text("/work/.hyper-boundary-0.tmp")? == "someone else"
+        assert std.sys.Fs.list("/work")?.len() == 4
+    }
+}
+
+test "inputs cannot be the output" {
+    provide { std.sys.MemFs } {
+        write_inputs("id,name\nx,a\n")?
+        assert message("/work/orders.csv", "/work/orders.m", .Some("/work/./orders.csv")) == "normalized output names an input file: /work/./orders.csv"
+        assert message("/work/orders.csv", "/work/orders.m", .Some("/work/orders.m")) == "normalized output names an input file: /work/orders.m"
+        assert message("/work/gone.csv", "/work/orders.m", .Some("/work/orders.m")) == "normalized stream write failed: No such file or directory (os error 2)"
+        assert std.sys.Fs.read_text("/work/orders.m")? == M_TEXT
+    }
+}
+
+test "checks run in the Rust order" {
+    provide { std.sys.MemFs } {
+        write_inputs("id,name\nx,a\n")?
+        assert message("/work/orders.csv", "/work/none.m", .None) == "normalized stream write failed: No such file or directory (os error 2)"
+        assert message("/work/orders.csv", "/work/orders.m", .Some("/none/out")) == "normalized stream write failed: No such file or directory (os error 2)"
+        assert message("/work/other.csv", "/work/orders.m", .None) == "M File.Contents path \"C:\\\\data\\\\orders.csv\" does not name CSV \"/work/other.csv\""
+        put("/work/other.m", M_TEXT.replace("orders.csv", "other.csv"))?
+        assert message("/work/other.csv", "/work/other.m", .None) == "CSV boundary read failed: No such file or directory (os error 2)"
+        put("/work/bad.m", [255])?
+        assert message("/work/orders.csv", "/work/bad.m", .None) == "normalized stream write failed: stream did not contain valid UTF-8"
+        put("/work/plain.m", "File.Contents(\"orders.csv\")")?
+        assert message("/work/orders.csv", "/work/plain.m", .None) == "M expression declares no Table.TransformColumnTypes types"
+    }
+}
+
+test "the command prints the same report" {
+    provide { std.sys.MemFs } {
+        write_inputs("id,name\n")?
+        let done = run_command(["/work/orders.csv", "--emit", "/work/out", "/work/orders.m"])
+        assert done.succeeded
+        assert done.text == "boundary ok: open exports consumed without the proprietary Hyper engine\n  csv: /work/orders.csv\n  m File.Contents: C:\\data\\orders.csv\n  column \"id\" -> Int64.Type\n  column \"name\" -> type text\n  rows: 0\n  fnv1a64(normalized rows): 0xcbf29ce484222325\n  normalized stream: /work/out\n"
+        assert run_command(["/work/orders.csv", "/work/orders.m"]).text.ends_with("  normalized stream: <discarded>\n")
+        let misuse: Vec<Vec<str>> = [["a"], ["a", "b", "c"], ["a", "b", "--emit"]]
+        for args in misuse {
+            let refused = run_command(args)
+            assert !refused.succeeded && refused.text == USAGE
+        }
+        assert run_command(["/work/none.csv", "/work/none.m"]).text.starts_with("boundary violation: normalized stream write failed")
+    }
+}

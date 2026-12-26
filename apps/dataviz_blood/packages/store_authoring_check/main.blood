@@ -1,0 +1,94 @@
+namespace dv.store_authoring_check
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok $name") }
+
+priv fn authoring_scenarios(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.sys.Stdio, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    authoring_is_durable()?
+    passed("authoring is durable, replayable and compare-and-swap")
+    two_writers_cannot_both_advance(config)?
+    passed("two writers cannot both advance the same head")
+    semantic_rls_needs_capability_and_grant()?
+    passed("semantic RLS changes need the capability and the grant")
+    drafts_rederive_the_render_plan()?
+    passed("drafts rederive the render plan and validate cross references")
+    drafts_carry_derived_results()?
+    passed("drafts carry derived results")
+    history_is_traversed_by_anchor()?
+    passed("history is traversed by anchor")
+    proposal_approval_is_atomic()?
+    passed("proposal approval is atomic and replayable")
+    proposals_reject_forged_content()?
+    passed("proposals reject forged and tampered content")
+    unreadable_proposals_are_listed_but_not_approved()?
+    passed("unreadable proposals are listed as high cost and never approved")
+    stale_and_rejected_proposals_are_not_approved()?
+    passed("stale and rejected proposals are not approved")
+    authoring_settles_the_applied_proposal()?
+    passed("authoring settles the applied proposal")
+}
+
+priv fn version_scenarios() needs { sql.Db, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio, dv.store_platform.SnapshotStorage, dv.store_platform.RuntimeResults, dv.store_platform.ImageObjects, dv.store_platform.LifecycleEvents } fails { dv.service_core.ServiceError } {
+    publication_replays_and_rolls_back()?
+    passed("publication replays, rejects stale candidates and rolls back")
+    reviewed_content_cannot_change()?
+    passed("reviewed content cannot change")
+    readers_only_reach_published_history()?
+    passed("readers only reach published history")
+    canonical_versions_are_never_overwritten()?
+    passed("canonical versions are never overwritten")
+    an_untouched_project_accepts_one_import()?
+    passed("an untouched project accepts one import")
+    an_import_never_replaces_an_edited_project()?
+    passed("an import never replaces a project edited meanwhile")
+    job_leases_fence_completion()?
+    passed("job leases fence completion")
+    imports_bind_their_snapshots()?
+    passed("imports bind their snapshots")
+    related_snapshots_are_read_together()?
+    passed("related snapshots are read together")
+    legacy_data_is_backfilled_once()?
+    passed("legacy data is backfilled once")
+    runtime_rows_follow_the_page_and_the_policy()?
+    passed("runtime rows follow the page and the policy")
+    answers_are_checked_before_delivery()?
+    passed("answers are checked before delivery")
+    wide_numbers_survive_an_edit()?
+    passed("wide numbers survive an edit")
+    wide_numbers_survive_an_import()?
+    passed("wide numbers survive an import")
+    wide_numbers_survive_a_proposal_approval()?
+    passed("wide numbers survive a proposal approval")
+}
+
+priv fn scenarios(config: sql.pg.PoolConfig) needs { sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, dv.store_platform.Sessions, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    provide { dv.store_platform.SnapshotStorage.Absent, dv.store_platform.RuntimeResults.Absent, dv.store_platform.ImageObjects.Absent, dv.store_platform.LifecycleEvents.Silent } {
+        authoring_scenarios(config)?
+        version_scenarios()?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let outcome: Result<(), dv.service_core.ServiceError> = provide { std.tasks.PoolTasks } { try check() }
+    match outcome {
+        .Ok(_) => {
+            std.sys.Stdio.eprintln("store authoring checks passed: 26 scenarios")
+            0
+        }
+        .Err(problem) => {
+            std.sys.Stdio.eprintln("${problem.code}: ${problem.message} ${problem.detail}")
+            1
+        }
+    }
+}
+
+priv fn check() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let config = dv.store.pool_config(dv.service_core.read_secret("DATAVIZ_TEST_DATABASE_URL")?, 4)?
+    let migrations = dv.store.load_migrations(dv.service_core.variable("DATAVIZ_MIGRATIONS"))?
+    dv.store.migrate(config.pg, migrations)?
+    let outcome = try {
+        provide { sql.pg.Open(config) } {
+            provide { std.Log.Null, dv.store_platform.Sessions.Dedicated(config) } { try scenarios(config) }
+        }
+    } catch { e => .Err(dv.store.failed(e)) }
+    if outcome is .Err(problem) { fail problem }
+}

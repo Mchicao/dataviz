@@ -1,0 +1,150 @@
+namespace dv.core_toolbox
+
+priv struct Role {
+    name: str
+    items: Vec<std.json.Value>
+}
+
+priv struct Bindings {
+    alias: str
+    table: str
+    roles: Vec<Role>
+    selects: Vec<std.json.Value>
+    names: std.BTreeMap<str, ()>
+}
+
+priv struct Query {
+    projections: std.json.Value
+    prototype: std.json.Value
+}
+
+priv fn json_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for value in values { out.push(value.clone()) }
+    .List { items: out }
+}
+
+priv fn wrapped(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn Bindings.select(mut b: Bindings, field: str, is_measure: bool) {
+    let reference = "${b.table}.$field"
+    if b.names.contains(reference) { return }
+    b.names.insert(reference.clone(), ())
+    let column = std.json.object()
+    column.push("Expression", wrapped("SourceRef", wrapped("Source", json_text(b.alias))))
+    column.push("Property", json_text(field))
+    let entry = std.json.object()
+    if is_measure {
+        let aggregation = std.json.object()
+        aggregation.push("Expression", wrapped("Column", column.finish()))
+        aggregation.push("Function", std.json.Value.from_i64(0))
+        entry.push("Aggregation", aggregation.finish())
+    } else {
+        entry.push("Column", column.finish())
+    }
+    entry.push("Name", json_text(reference))
+    entry.push("NativeReferenceName", json_text(field))
+    b.selects.push(entry.finish())
+}
+
+priv fn Bindings.project(mut b: Bindings, role: str, field: str, is_active: bool) {
+    let entry = std.json.object()
+    entry.push("queryRef", json_text("${b.table}.$field"))
+    if is_active { entry.push("active", .Bool { value: true }) }
+    let item = entry.finish()
+    for i in 0..b.roles.len() {
+        if b.roles[i].name == role {
+            b.roles[i].items.push(move item)
+            return
+        }
+    }
+    b.roles.push(Role { name: role.clone(), items: [move item] })
+}
+
+priv fn Bindings.place(mut b: Bindings, role: str, fields: Vec<str>, is_measure: bool, is_active: bool) {
+    for field in fields {
+        b.select(field, is_measure)
+        b.project(role, field, is_active)
+    }
+}
+
+priv fn all_fields(fields: Fields) -> Vec<str> {
+    let out = fields.rows.clone()
+    out.append_cloned(fields.cols)
+    out.append_cloned(fields.measures)
+    out
+}
+
+priv fn Bindings.place_chart(mut b: Bindings, fields: Fields) {
+    let is_by_row = fields.cols.is_empty()
+    let across = if is_by_row { fields.rows.clone() } else { fields.cols.clone() }
+    let up = if is_by_row { fields.measures.clone() } else { fields.rows.clone() }
+    if !across.is_empty() {
+        b.select(across[0], false)
+        b.project("Category", across[0], true)
+    }
+    if up.is_empty() { return }
+    let metric: Option<str> = .None
+    for field in up {
+        if !across.contains(field) {
+            metric = .Some(field.clone())
+            break
+        }
+    }
+    if metric.is_none() && !fields.measures.is_empty() { metric = .Some(fields.measures[0].clone()) }
+    if metric is .Some(field) {
+        b.select(field, true)
+        b.project("Y", field, false)
+    }
+}
+
+priv fn Bindings.place_card(mut b: Bindings, fields: Fields) {
+    let found = if !fields.measures.is_empty() {
+        fields.measures[0].clone()
+    } else if !fields.rows.is_empty() {
+        fields.rows[0].clone()
+    } else if !fields.cols.is_empty() {
+        fields.cols[0].clone()
+    } else {
+        return
+    }
+    b.select(found, true)
+    b.project("Data", found, false)
+}
+
+priv fn query_of(kind: str, fields: Fields) -> Option<Query> {
+    let table = fields.table.replace("'", "").replace("\"", "")
+    let alias = if table.is_empty() { "t" } else { dv.pycompat.lower(first_chars(table, 1)) }
+    let b = Bindings { alias, table, roles: [], selects: [], names: std.BTreeMap.new<str, ()>() }
+    if kind == "pivotTable" || kind == "tableEx" {
+        b.place("Rows", fields.rows, false, true)
+        b.place("Columns", fields.cols, false, true)
+        if kind == "tableEx" {
+            b.place("Values", all_fields(fields), false, false)
+        } else {
+            b.place("Values", fields.measures, true, false)
+        }
+    } else if kind == "clusteredColumnChart" || kind == "lineChart" || kind == "areaChart" || kind == "scatterChart" {
+        b.place_chart(fields)
+    } else if kind == "card" {
+        b.place_card(fields)
+    } else {
+        b.place("Values", all_fields(fields), false, false)
+    }
+    if b.selects.is_empty() { return .None }
+    let projections = std.json.object()
+    for role in b.roles { projections.push(role.name, json_list(role.items)) }
+    let source = std.json.object()
+    source.push("Name", json_text(b.alias))
+    source.push("Entity", json_text(b.table))
+    source.push("Type", std.json.Value.from_i64(0))
+    let prototype = std.json.object()
+    prototype.push("Version", std.json.Value.from_i64(2))
+    prototype.push("From", json_list([source.finish()]))
+    prototype.push("Select", json_list(b.selects))
+    .Some(Query { projections: projections.finish(), prototype: prototype.finish() })
+}

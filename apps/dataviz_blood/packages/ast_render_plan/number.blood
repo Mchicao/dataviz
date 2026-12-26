@@ -1,0 +1,162 @@
+namespace dv.ast_render_plan
+
+priv const FAR_AWAY: i64 = 10000000
+
+@derive(Copy)
+priv enum Whole {
+    NotNumber
+    Huge
+    Small(i64)
+}
+
+priv fn byte_at(source: str, index: u64) -> u8 { if index < source.len() { source.byte(index) } else { 0 } }
+
+priv fn plain_digits(source: str, mut index: u64) -> u64 {
+    let start = index
+    while std.text.is_ascii_digit(byte_at(source, index)) { index += 1 }
+    index - start
+}
+
+priv fn digit_run(source: str, mut index: u64) -> u64 {
+    let count: u64 = 0
+    loop {
+        let byte = byte_at(source, index)
+        if std.text.is_ascii_digit(byte) {
+            count += 1
+        } else if !(byte == '_' && count > 0 && std.text.is_ascii_digit(byte_at(source, index + 1))) {
+            return count
+        }
+        index += 1
+    }
+}
+
+priv fn is_sign(byte: u8) -> bool { byte == '+' || byte == '-' }
+
+priv fn is_float_word(source: str) -> bool {
+    let word = std.text.ascii_lower_str(if is_sign(byte_at(source, 0)) { source[1..].clone() } else { source.clone() })
+    word == "inf" || word == "infinity" || word == "nan"
+}
+
+priv fn is_float_syntax(source: str) -> bool {
+    let index: u64 = if is_sign(byte_at(source, 0)) { 1 } else { 0 }
+    let count = plain_digits(source, mut index)
+    if byte_at(source, index) == '.' {
+        index += 1
+        count += plain_digits(source, mut index)
+    }
+    if count == 0 { return false }
+    let marker = byte_at(source, index)
+    if marker == 'e' || marker == 'E' {
+        index += 1
+        if is_sign(byte_at(source, index)) { index += 1 }
+        if plain_digits(source, mut index) == 0 { return false }
+    }
+    index == source.len()
+}
+
+priv fn canonical_float(source: str) -> str {
+    let out = if source.starts_with("-") { "-" } else { "" }
+    let body = if is_sign(byte_at(source, 0)) { source[1..].clone() } else { source.clone() }
+    let index: u64 = 0
+    if plain_digits(body, mut index) == 0 { out.push("0") }
+    out.push(body[0..index])
+    if byte_at(body, index) == '.' {
+        let start = index + 1
+        index = start
+        if plain_digits(body, mut index) > 0 {
+            out.push(".")
+            out.push(body[start..index])
+        }
+    }
+    out.push(body[index..])
+    out
+}
+
+priv fn finite_float(source: str) -> Option<f64> {
+    if !is_float_syntax(source) { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(canonical_float(source))
+    let .Some(value) = parsed else { return .None }
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+priv fn python_float(raw: str) -> f64 fails { Fail } {
+    let text = dv.pycompat.strip(raw)
+    if !std.text.is_ascii(text) { fail refused("non-ASCII float text is unsupported") }
+    let index: u64 = if is_sign(byte_at(text, 0)) { 1 } else { 0 }
+    let count = digit_run(text, mut index)
+    if byte_at(text, index) == '.' {
+        index += 1
+        count += digit_run(text, mut index)
+    }
+    if count == 0 { fail refused("float syntax") }
+    let marker = byte_at(text, index)
+    if marker == 'e' || marker == 'E' {
+        index += 1
+        if is_sign(byte_at(text, index)) { index += 1 }
+        if digit_run(text, mut index) == 0 { fail refused("float exponent") }
+    }
+    if index != text.len() { fail refused("float syntax") }
+    let .Some(value) = finite_float(text.replace("_", "")) else { fail refused("nonfinite float is unsupported") }
+    value
+}
+
+priv fn float_of(value: Py) -> f64 fails { Fail } {
+    match value {
+        .Bool(flag) => if flag { 1.0 } else { 0.0 },
+        .Int(raw) => {
+            let .Some(number) = finite_float(raw) else { fail refused("nonfinite float is unsupported") }
+            number
+        }
+        .Float(number, _) => number,
+        .Str(text) => python_float(text)?,
+        _ => fail refused("float conversion"),
+    }
+}
+
+priv fn whole(raw: str) -> Whole {
+    let digits = if is_sign(byte_at(raw, 0)) { raw[1..].clone() } else { raw.clone() }
+    let start: u64 = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return .Small(0) }
+    let signed = if raw.starts_with("-") { "-${digits[start..]}" } else { digits[start..].clone() }
+    let parsed: Option<i64> = try std.num.parse_i64(signed)
+    if parsed is .Some(number) { .Small(number) } else { .Huge }
+}
+
+priv fn whole_of(value: Py) -> Whole fails { Fail } {
+    match value {
+        .Bool(flag) => .Small(if flag { 1 } else { 0 }),
+        .Int(raw) => whole(raw),
+        .Float(number, _) => {
+            if number.abs() >= 9e18 { return .Huge }
+            .Small(number.to_i64())
+        }
+        .Str(raw) => {
+            let text = dv.pycompat.strip(raw)
+            if !std.text.is_ascii(text) { fail refused("non-ASCII integer text is unsupported") }
+            let start: u64 = if is_sign(byte_at(text, 0)) { 1 } else { 0 }
+            let index = start
+            let count = digit_run(text, mut index)
+            if count == 0 || index != text.len() { return .NotNumber }
+            if count > 4000 { fail refused("integer text bound") }
+            whole(text.replace("_", ""))
+        }
+        _ => .NotNumber,
+    }
+}
+
+priv fn float_text(value: f64) -> str {
+    let text = dv.pycompat.float_repr(value)
+    let .Some(parts) = split_once(text, "e") else { return text }
+    let mantissa = parts.0.clone()
+    let negative = parts.1.starts_with("-")
+    let digits = "${std.num.parse_u64(parts.1[1..]) ?? 0}"
+    if !negative || digits != "5" { return "${mantissa}e${if negative { "-" } else { "+" }}$digits" }
+    let sign = if mantissa.starts_with("-") { "-" } else { "" }
+    "${sign}0.0000${mantissa.replace("-", "").replace(".", "")}"
+}
+
+priv fn number_json(value: f64) -> std.json.Value fails { Fail } {
+    if !std.f64.is_finite(value) { fail refused("nonfinite number") }
+    .Number { value: std.json.Number { text: float_text(value) } }
+}

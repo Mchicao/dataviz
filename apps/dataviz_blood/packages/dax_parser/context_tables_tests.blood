@@ -1,0 +1,314 @@
+namespace dv.dax_parser.dax_lowering
+
+priv const PLACE: str = "coalesce(reset_filter(selected_value(Product[Size], blank), eq(Product[Color], selected_value(Product[Color], blank))), 0)"
+priv const LOOKUP: str = "VAR sel = SELECTEDVALUE(Product[Color]) VAR ord = LOOKUPVALUE(Product[Size], Product[Color], sel) "
+
+priv fn table_rows(count: u64) -> str {
+    let rows: Vec<str> = []
+    for row in 1..count + 1 { rows.push("(\"r$row\", $row, DIVIDE(SUM(Sales[Units]), whole, 0))") }
+    "{${std.text.join(rows, ", ")}}"
+}
+
+priv fn chosen_text(field: str) -> str { "if(is_filtered($field), selected_value($field, blank), blank)" }
+
+priv fn listed_part(cell: str) -> str { "if(not(eq($cell, blank)), concat(\"; \", coalesce($cell, \"\")), \"\")" }
+
+priv fn guarded_part(condition: str, text: str) -> str { "if($condition, concat(\", \", $text), \"\")" }
+
+priv fn plain_text(part: str) -> str { "to_string($part(max(Calendar[Day])))" }
+
+priv fn padded_text(part: str) -> str { "if(lt($part(max(Calendar[Day])), 10), concat(\"0\", ${plain_text(part)}), ${plain_text(part)})" }
+
+priv fn joined_texts(parts: Vec<str>) -> str {
+    let text = parts[0].clone()
+    for index in 1..parts.len() { text = "concat($text, ${parts[index]})" }
+    "coalesce($text, \"\")"
+}
+
+priv fn outer_selected(field: str) -> str { "outer_context(selected_value($field, blank))" }
+
+test "tables are counted searched and constructed" {
+    check("ISFILTERED(Sales[Kind])", "is_filtered(Sales[Kind])")?
+    check("ISCROSSFILTERED(Sales[Kind])", "is_cross_filtered(Sales[Kind])")?
+    check("COUNTROWS(ALL(Product))", "remove_filter(sum(1, true))")?
+    check("COUNTROWS(ALLSELECTED(Sales[Kind]))", "all_selected(if(is_blank(sum(1, eq(Sales[Kind], blank))), count_distinct(Sales[Kind]), add(count_distinct(Sales[Kind]), 1)))")?
+    check("SUMX(FILTER(ALL(Sales), Sales[Units] > 1), Sales[Amount])", "remove_filter(sum(Sales[Amount], gt(Sales[Units], 1)))")?
+    check("LOOKUPVALUE(Product[Size], Product[Color], \"red\")", "reset_filter(selected_value(Product[Size], blank), eq(Product[Color], \"red\"))")?
+    check("MAXX({1, SUM(Sales[Units])}, [Value])", "if(or(eq(sum(Sales[Units]), blank), gt(1, sum(Sales[Units]))), 1, sum(Sales[Units]))")?
+    check("VAR rows = {(1, 2), (3, 4)} RETURN SUMX(rows, [Value1] * [Value2])", "add(mul(1, 2), mul(3, 4))")?
+    check("COUNTROWS(FILTER({5}, [Value] > 1))", "if(gt(5, 1), 1, blank)")?
+    opaque("CALCULATE([Total], FILTER(ALLSELECTED(Sales[Kind]), Sales[Kind] = \"a\"))")?
+}
+
+test "iterators read rows and outer contexts" {
+    check("AVERAGEX(VALUES(Sales[Kind]), SUM(Sales[Amount]))", "avg_values(outer_context(sum(Sales[Amount])), Sales[Kind])")?
+    check("VAR whole = [Total] RETURN AVERAGEX(VALUES(Sales[Kind]), DIVIDE([Total], whole))", "avg_values(div([Total], outer_context([Total])), Sales[Kind])")?
+    check("VAR t = [Total] RETURN AVERAGEX(VALUES(Sales[Kind]), CALCULATE([Total], Sales[Units] = t))", "avg_values(replace_filter([Total], eq(coalesce(Sales[Units], 0), coalesce(outer_context([Total]), 0))), Sales[Kind])")?
+    check("VAR start = SUM(Product[Size]) RETURN AVERAGEX(VALUES(Sales[Kind]), VAR y = MAX(Sales[Units]) VAR k = Sales[Kind] RETURN IF(k = \"a\" || y < start, BLANK(), [Total]))", "avg_values(if(or(eq(row_value(Sales[Kind]), \"a\"), lt(coalesce(outer_context(max(Sales[Units])), 0), coalesce(outer_context(sum(Product[Size])), 0))), blank, [Total]), Sales[Kind])")?
+    check("MAXX(SUMMARIZE(Sales, Product[Color]), [Total])", "max_values([Total], table_values@Sales(Product[Color]))")?
+    check("CALCULATE(MINX(VALUES(Sales[Kind]), CALCULATE(SUM(Sales[Amount]))), ALLSELECTED(Sales))", "all_selected@Sales(min_values(sum(Sales[Amount]), Sales[Kind]))")?
+    opaque("SUMX(VALUES(Sales[Kind]), SUMX(VALUES(Sales[Kind]), [Total]))")?
+    opaque("SUMX(VALUES(Sales[Kind]), CALCULATE([Total], FILTER(Sales, Sales[Units] > 1)))")?
+}
+
+test "rankings keep ties and the iterated context" {
+    check("RANKX(ALL(Sales[Kind]), [Total])", "rank_values/desc_skip([Total], [Total], table_values/all(Sales[Kind]))")?
+    check("RANKX(ALLSELECTED(Product[Color], Product[Size]), CALCULATE(SUM(Sales[Amount])), , DESC, Dense) <= 3", "le(rank_values/desc_dense(sum(Sales[Amount]), sum(Sales[Amount]), table_values/selected(Product[Color], Product[Size])), 3)")?
+    check("SUMX(TOPN(3, VALUES(Sales[Kind]), [Total]), [Total])", "sum_values([Total], top_values(Sales[Kind], 3, descending([Total])))")?
+    check("VAR best = TOPN(5, FILTER(ALLSELECTED(Sales[Kind]), NOT ISBLANK([Total])), [Total], ASC) RETURN AVERAGEX(best, [Total])", "avg_values([Total], top_values(filter_values(table_values/selected(Sales[Kind]), not(eq([Total], blank))), 5, [Total]))")?
+    check("COUNTROWS(TOPN(2, VALUES(Sales[Kind]), [Total]))", "sum_values(1, top_values(Sales[Kind], 2, descending([Total])))")?
+    opaque("RANKX(ALL(Product), [Total])")?
+    opaque("RANKX(ALL(Sales[Kind]), SELECTEDVALUE(Sales[Kind]))")?
+    opaque("SUMX(TOPN(3, VALUES(Sales[Kind])), [Total])")?
+}
+
+test "active filter texts are joined in order" {
+    let list = "join_values(coalesce(row_value(Sales[Kind]), \"\"), table_values/selected(Sales[Kind]), \", \", row_value(Sales[Kind]))"
+    let kind = "if(is_filtered(Sales[Kind]), concat(\"Kind: \", coalesce(${list}, \"\")), blank)"
+    let color = "if(is_filtered(Product[Color]), \"Color\", blank)"
+    let whole = "if(or(not(eq(${kind}, blank)), not(eq(${color}, blank))), substring(concat(${listed_part(kind)}, ${listed_part(color)}), 2, 2147483647), blank)"
+    let first = chosen_text("Sales[Kind]")
+    let second = chosen_text("Product[Color]")
+    let chain = "concat(concat(coalesce(${first}, \"\"), \" \"), coalesce(${second}, \"\"))"
+    let bare = "if(eq(coalesce(if(ne(${first}, blank), 1, blank), if(ne(${second}, blank), 1, blank)), blank), unavailable(blank), concat(coalesce(${first}, \"\"), coalesce(${second}, \"\")))"
+    check("CONCATENATEX(VALUES(Sales[Kind]), Sales[Kind], \",\")", "join_values(coalesce(row_value(Sales[Kind]), \"\"), Sales[Kind], \",\")")?
+    check("CONCATENATEX(VALUES(Sales[Units]), \"n\" & Sales[Units], \",\", Sales[Units], DESC)", "join_values(concat(\"n\", coalesce(to_string(to_integer(row_value(Sales[Units]))), \"\")), Sales[Units], \",\", descending(row_value(Sales[Units])))")?
+    check("CONCATENATEX(FILTER({IF(ISFILTERED(Sales[Kind]), \"Kind: \" & CONCATENATEX(ALLSELECTED(Sales[Kind]), Sales[Kind], \", \", Sales[Kind], ASC), BLANK()), IF(ISFILTERED(Product[Color]), \"Color\", BLANK())}, NOT ISBLANK([Value])), [Value], \"; \")", whole)?
+    check("VAR a = IF(ISFILTERED(Sales[Kind]), SELECTEDVALUE(Sales[Kind])) VAR b = IF(ISFILTERED(Product[Color]), SELECTEDVALUE(Product[Color])) RETURN a & \" \" & b", chain)?
+    check("VAR a = IF(ISFILTERED(Sales[Kind]), SELECTEDVALUE(Sales[Kind])) VAR b = IF(ISFILTERED(Product[Color]), SELECTEDVALUE(Product[Color])) RETURN a & b", bare)?
+    check("COUNTROWS(ALLSELECTED(Sales[Kind])) < COUNTROWS(ALL(Sales[Kind]))", "lt(coalesce(all_selected(if(is_blank(sum(1, eq(Sales[Kind], blank))), count_distinct(Sales[Kind]), add(count_distinct(Sales[Kind]), 1))), 0), coalesce(remove_filter(if(is_blank(sum(1, eq(Sales[Kind], blank))), count_distinct(Sales[Kind]), add(count_distinct(Sales[Kind]), 1))), 0))")?
+    opaque("CONCATENATEX(VALUES(Sales[Kind]), Sales[Kind], [Total])")?
+}
+
+test "constructed rows are selected by position" {
+    let running = "total(if(ge($PLACE, 1), sum(Sales[Amount]), blank), if(ge($PLACE, 2), sum(Sales[Units]), blank))"
+    check("VAR sel = SELECTEDVALUE(Product[Color]) VAR ord = LOOKUPVALUE(Product[Size], Product[Color], sel) VAR tbl = {(\"a\", 1, SUM(Sales[Amount])), (\"b\", 2, SUM(Sales[Units]))} RETURN SUMX(FILTER(tbl, [Value2] <= ord), [Value3])", running)?
+    check("VAR sel = SELECTEDVALUE(Product[Color]) RETURN SUMX(FILTER({(\"a\", SUM(Sales[Units])), (\"b\", 2)}, [Value1] = sel), [Value2])", "total(if(eq(selected_value(Product[Color], blank), \"a\"), sum(Sales[Units]), blank), if(eq(selected_value(Product[Color], blank), \"b\"), 2, blank))")?
+    let long = typed("VAR whole = [Total] ${LOOKUP}VAR tbl = ${table_rows(16)} RETURN SUMX(FILTER(tbl, [Value2] <= ord), [Value3])")?
+    assert branch_count(long)? == 16
+}
+
+test "rounded and counted forms are exact" {
+    check("ROUND([Total], 1) = ROUND(SUM(Sales[Amount]), 1)", "eq(coalesce(round([Total], 1), 0), coalesce(round(sum(Sales[Amount]), 1), 0))")?
+    check("INT(ISFILTERED(Sales[Kind]))", "if(is_filtered(Sales[Kind]), 1, 0)")?
+    check("CALCULATE(DISTINCTCOUNT(Sales[Kind]), Sales[Units] = 1, ALL(Sales[Units]), ALL(Product))", "remove_filter@Product(remove_filter(replace_filter(if(is_blank(sum(1, eq(Sales[Kind], blank))), count_distinct(Sales[Kind]), add(count_distinct(Sales[Kind]), 1)), eq(Sales[Units], 1)), Sales[Units]))")?
+    check("CALCULATE(MAX(Sales[Units]), REMOVEFILTERS(Sales), KEEPFILTERS(NOT ISBLANK(Sales[Kind])))", "remove_filter@Sales(max(Sales[Units], not(eq(Sales[Kind], blank))))")?
+    opaque("ROUND([Total], 20)")?
+    opaque("ROUND([Total], [Total])")?
+    assert part_text(typed("ROUND([Total], 1)")?, "op") == "away"
+    assert part_text(typed("VALUE(MID(\"2.7\", 1, 3))")?, "op") == "exact"
+    assert part_text(typed("TRUNC([Total])")?, "op") == ""
+}
+
+test "known measure types and text equality are shared" {
+    let results = compiled(r##"{"protocol":"dataviz.dax_context.v1","expressions":[{"entity":"Sales","name":"Shown","text":"\"x: \" & [Label]"},{"entity":"Sales","name":"Again","text":"[Shown] & \"!\""},{"entity":"Sales","name":"Wrong","text":"[Shown] + 1"}],"measures":["Shown","Again","Wrong",["Label","Sales",{"kind":"agg","name":"max","children":[{"kind":"field_ref","entity":"Sales","name":"Kind","children":[]}]}]],"fields":[["Sales","Kind","string"]]}"##)?
+    assert shown(results.at(0)?)? == "concat(\"x: \", coalesce([Label], \"\"))"
+    assert shown(results.at(1)?)? == "concat(coalesce([Shown], \"\"), \"!\")"
+    assert results.at(2)?.is_null()
+    assert part_text(branch(typed("CALCULATE([Total], Sales[Kind] = \"a\")")?, 1)?, "data_type") == "string"
+    assert part_text(branch(typed("CALCULATE([Total], Sales[Kind] = \"1\")")?, 1)?, "data_type") == "unknown"
+}
+
+test "added columns name constructed cells before measures" {
+    let running = "total(if(ge(${PLACE}, 1), sum(Sales[Amount]), blank), if(ge(${PLACE}, 2), sum(Sales[Units]), blank))"
+    let summed = "${LOOKUP}VAR t = {(\"a\", 1, SUM(Sales[Amount])), (\"b\", 2, SUM(Sales[Units]))} RETURN SUMX(FILTER(ADDCOLUMNS(t, \"Pos\", [Value2], \"Total\", [Value3]), [Pos] <= ord), [Total])"
+    let first = "if(eq(selected_value(Product[Color], blank), \"a\"), sum(Sales[Units]), blank)"
+    let second = "if(eq(selected_value(Product[Color], blank), \"b\"), 2, blank)"
+    let highest = "if(or(eq(${second}, blank), gt(${first}, ${second})), ${first}, ${second})"
+    let table = "ADDCOLUMNS({(\"a\", 1), (\"b\", 2), (\"c\", SUM(Sales[Units]))}, \"Total\", [Value2])"
+    let lowest = "MINX(${table}, [Total])"
+    let mean = "AVERAGEX(${table}, [Total])"
+    let count = "COUNTROWS(FILTER(${table}, [Total] > 1))"
+    check(summed, running)?
+    check("VAR sel = SELECTEDVALUE(Product[Color]) RETURN MAXX(FILTER(ADDCOLUMNS({(\"a\", SUM(Sales[Units])), (\"b\", 2)}, \"Label\", [Value1], \"Total\", [Value2]), [Label] = sel), [Total])", highest)?
+    check(lowest, "smallest(1, 2, sum(Sales[Units]))")?
+    check(mean, "mean(1, 2, sum(Sales[Units]))")?
+    check(count, "total(if(gt(1, 1), 1, blank), if(gt(2, 1), 1, blank), if(gt(coalesce(sum(Sales[Units]), 0), 1), 1, blank))")?
+    check("CONCATENATEX(ADDCOLUMNS({(\"a\", 2), (\"b\", 1)}, \"Pos\", [Value2]), [Value1], \"-\", [Pos], ASC)", "substring(concat(concat(\"-\", \"b\"), concat(\"-\", \"a\")), 1, 2147483647)")?
+    check("SUMX(TOPN(1, ADDCOLUMNS({(\"a\", 1), (\"b\", SUM(Sales[Units]))}, \"Total\", [Value2]), [Total]), [Total])", "total(if(le(rank_listed/desc(1, 1, sum(Sales[Units])), 1), 1, blank), if(le(rank_listed/desc(sum(Sales[Units]), 1, sum(Sales[Units])), 1), sum(Sales[Units]), blank))")?
+    opaque("SUMX(ADDCOLUMNS({(\"a\", 1)}, \"Value1\", [Value2]), [Value1])")?
+    opaque("SUMX(TOPN(1, FILTER({1, 2}, [Value] > SUM(Sales[Units])), [Value]), [Value])")?
+    opaque("SUMX(ADDCOLUMNS({(\"a\", 1)}, \"Pos\", [Value2]), [Other])")?
+}
+
+test "long constructed tables with added columns fit the budget" {
+    let table = "${LOOKUP}VAR whole = SUM(Sales[Amount]) VAR t = ${table_rows(20)} "
+    let running = branch(typed("${table}VAR acc = SUMX(FILTER(ADDCOLUMNS(t, \"Pos\", [Value2], \"Amount\", [Value3]), [Pos] <= ord), [Amount]) RETURN IF(ISBLANK(sel), whole, acc)")?, 2)?
+    assert part_text(running, "name") == "total"
+    assert branch_count(running)? == 20
+    let single = branch(typed("${table}VAR one = MAXX(FILTER(ADDCOLUMNS(t, \"Label\", [Value1], \"Amount\", [Value3]), [Label] = sel), [Amount]) RETURN IF(ISBLANK(sel), whole, one)")?, 2)?
+    assert part_text(single, "name") == "largest"
+    assert branch_count(single)? == 20
+}
+
+test "joined texts are cleaned with computed lengths" {
+    let selected = "selected_value(Sales[Kind], blank)"
+    let kind = "if(is_filtered(Sales[Kind]), concat(\"Kind: \", coalesce(${selected}, \"\")), blank)"
+    let color = "if(is_filtered(Product[Color]), \"Color\", blank)"
+    let text = "substring(concat(concat(\"\\n\", coalesce(${kind}, \"\")), concat(\"\\n\", coalesce(${color}, \"\"))), 1, 2147483647)"
+    let clean = "if(eq(substring(to_string(${text}), 0, 1), \"\\n\"), if(lt(length(to_string(${text})), 1), unavailable(blank), substring(to_string(${text}), 1, 2147483647)), ${text})"
+    let final_text = "if(eq(${clean}, \"\"), \"No filters\", ${clean})"
+    let left = "if(or(eq(sum(Sales[Units]), blank), lt(sum(Sales[Units]), 0)), unavailable(blank), if(eq(to_string(${selected}), blank), unavailable(blank), substring(to_string(${selected}), 0, sum(Sales[Units]))))"
+    check("VAR txt = CONCATENATEX({IF(ISFILTERED(Sales[Kind]), \"Kind: \" & SELECTEDVALUE(Sales[Kind]), BLANK()), IF(ISFILTERED(Product[Color]), \"Color\", BLANK())}, [Value], UNICHAR(10)) VAR clean = IF(LEFT(txt, 1) = UNICHAR(10), RIGHT(txt, LEN(txt) - 1), txt) RETURN IF(clean = \"\", \"No filters\", clean)", final_text)?
+    check("LEFT(SELECTEDVALUE(Sales[Kind]), SUM(Sales[Units]))", left)?
+    check("RIGHT(\"abc\", 2)", "substring(to_string(\"abc\"), if(lt(length(to_string(\"abc\")), 2), 0, sub(length(to_string(\"abc\")), 2)), 2147483647)")?
+    check("MID(\"abc\", LEN(\"ab\"), 1)", "if(lt(length(to_string(\"ab\")), 1), unavailable(blank), substring(to_string(\"abc\"), sub(length(to_string(\"ab\")), 1), 1))")?
+    opaque("LEFT(\"abc\", SUM(Sales[Amount]))")?
+    opaque("LEFT(\"abc\", -1)")?
+}
+
+test "predicates order constructed texts and keep blank items" {
+    let selected = "selected_value(Sales[Kind], blank)"
+    let cell = "if(not(eq(${selected}, blank)), concat(\"X: \", coalesce(${selected}, \"\")), blank)"
+    let filled = "ne(coalesce(${cell}, \"\"), \"\")"
+    let cell_text = "coalesce(${cell}, \"\")"
+    let other = "ne(\"b\", \"\")"
+    let before = "concat(${guarded_part("not($filled)", cell_text)}, ${guarded_part("not($other)", "\"b\"")})"
+    let after = "concat(${guarded_part(filled, cell_text)}, ${guarded_part(other, "\"b\"")})"
+    let expected = "substring(concat($before, $after), 2, 2147483647)"
+    check("VAR v = SELECTEDVALUE(Sales[Kind]) RETURN CONCATENATEX({IF(NOT(ISBLANK(v)), \"X: \" & v, BLANK()), \"b\"}, [Value], \", \", [Value] <> BLANK())", expected)?
+    opaque("CONCATENATEX({\"b\", \"a\"}, [Value], \", \", [Value])")?
+    for condition in ["ISFILTERED(Sales[Kind]) && DISTINCTCOUNT(Sales[Kind]) = 1", "COUNTROWS(ALLSELECTED(Sales[Kind])) < COUNTROWS(ALL(Sales[Kind]))"] {
+        let result = typed("CONCATENATEX({IF($condition, \"X: \" & SELECTEDVALUE(Sales[Kind]), BLANK()), \"b\"}, [Value], \", \", [Value] <> BLANK())")?
+        assert part_text(result, "name") == "substring"
+    }
+}
+
+test "numeric date patterns are spelled out" {
+    let month = joined_texts([plain_text("year"), "\"-\"", padded_text("month")])
+    let short_year = "substring(${plain_text("year")}, 2, 2)"
+    let full = joined_texts([padded_text("day"), "\"/\"", padded_text("month"), "\"/\"", short_year, "\" \"", padded_text("hour"), "\":\"", padded_text("minute"), "\":\"", padded_text("second")])
+    let short = joined_texts([plain_text("day"), "\".\"", plain_text("month")])
+    let clock = joined_texts([padded_text("minute"), "\":\"", padded_text("second")])
+    check("FORMAT(MAX(Calendar[Day]), \"yyyy-MM\")", month)?
+    check("FORMAT(MAX(Calendar[Day]), \"yyyy-mm\")", month)?
+    check("FORMAT(MAX(Calendar[Day]), \"dd/MM/yy HH:mm:ss\")", full)?
+    check("FORMAT(MAX(Calendar[Day]), \"d.M\")", short)?
+    check("FORMAT(MAX(Calendar[Day]), \"mm:ss\")", clock)?
+    opaque("FORMAT(MAX(Calendar[Day]), \"MMM yyyy\")")?
+    opaque("FORMAT(MAX(Calendar[Day]), \"dddd\")")?
+    opaque("FORMAT(MAX(Calendar[Day]), \"hh:mm\")")?
+    opaque("FORMAT(MAX(Calendar[Day]), \"HH:MM\")")?
+    opaque("FORMAT(MAX(Calendar[Day]), \"d\")")?
+}
+
+priv fn shown_in(culture: str, text: str) -> str fails { std.json.Bad, std.NotFound } {
+    let source = quoted(text)
+    let extra = if culture == "missing" { "" } else { ",\"culture\":\"$culture\"" }
+    let result = compiled("{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[{\"entity\":\"Sales\",\"name\":\"Result\",\"text\":$source}],\"measures\":[\"Result\"],\"fields\":[[\"Calendar\",\"Day\",\"date\"]]$extra}")?.at(0)?
+    if result.is_null() { "refused" } else { shown(result)? }
+}
+
+test "month names need a model in English" {
+    let short = "FORMAT(EOMONTH(MAX(Calendar[Day]), -1), \"yyyy-mmm\")"
+    let long = "FORMAT(MAX(Calendar[Day]), \"MMMM\")"
+    for culture in ["en-US", "en", "EN-gb"] {
+        assert shown_in(culture, short)?.contains("substring(\"JanFebMarAprMayJunJulAugSepOctNovDec\", mul(sub(month(")
+    }
+    assert shown_in("en-US", long)? == "coalesce(regexp_replace(substring(\"January  February March    April    May      June     July     August   SeptemberOctober  November December \", mul(sub(month(max(Calendar[Day])), 1), 9), 9), \" +$\", \"\"), \"\")"
+    for culture in ["missing", "es-ES", "enm", ""] {
+        assert shown_in(culture, short)? == "refused" && shown_in(culture, long)? == "refused"
+    }
+    assert shown_in("en-US", "FORMAT(MAX(Calendar[Day]), \"dddd\")")? == "refused"
+}
+
+test "grouped rows with added columns are ranked and searched" {
+    let color = outer_selected("Product[Color]")
+    let kind = outer_selected("Sales[Kind]")
+    let rows = "filter_values(table_values@Sales/selected(Sales[Kind], Product[Color]), or(eq(${color}, blank), eq(coalesce(row_value(Product[Color]), \"\"), coalesce(${color}, \"\"))))"
+    let top = "top_values(${rows}, 5, descending(sum(Sales[Amount])))"
+    let found = "filter_values(${top}, eq(coalesce(row_value(Sales[Kind]), \"\"), coalesce(${kind}, \"\")))"
+    let given = "VAR a = SELECTEDVALUE(Product[Color]) VAR cur = SELECTEDVALUE(Sales[Kind]) VAR r = ADDCOLUMNS(FILTER(SUMMARIZE(ALLSELECTED(Sales), Sales[Kind], Product[Color]), (ISBLANK(a) || [Color] = a)), \"@v\", CALCULATE(SUM(Sales[Amount]))) VAR best = TOPN(5, r, [@v], DESC) RETURN "
+    let empty = "${given}IF(ISEMPTY(FILTER(best, Sales[Kind] = cur)), BLANK(), MAXX(best, [@v]))"
+    let counted = "${given}COUNTROWS(FILTER(best, Sales[Kind] = cur)) > 0"
+    let tested = "if(eq(coalesce(sum_values(1, ${found}), 0), 0), blank, max_values(sum(Sales[Amount]), ${top}))"
+    let positive = "gt(coalesce(sum_values(1, ${found}), 0), 0)"
+    check(empty, tested)?
+    check(counted, positive)?
+    check("MAXX(ADDCOLUMNS(VALUES(Sales[Kind]), \"x\", [Total]), [x])", "max_values([Total], Sales[Kind])")?
+    opaque("MAXX(ADDCOLUMNS(Sales, \"x\", Sales[Units]), [x])")?
+    opaque("MAXX(ADDCOLUMNS(VALUES(Sales[Kind]), \"Kind\", [Total]), [Kind])")?
+}
+
+priv fn counts(data_type: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    compiled("{\"protocol\":\"dataviz.dax_lowering.v2\",\"expressions\":[\"COUNT(T[X])\",\"CountBlank('T'[X])\",\"COUNTA(T[X])\"],\"measures\":{},\"case_folds\":{},\"decimal_digits\":{},\"references\":[[\"t\",\"x\",{\"kind\":\"field_ref\",\"entity\":\"T\",\"name\":\"X\",\"data_type\":\"$data_type\",\"value\":null,\"op\":\"\",\"children\":[],\"distinct\":false}]]}")?
+}
+
+priv fn tested_name(value: std.json.Value) -> str fails { std.NotFound } {
+    let compared = part_text(value, "op") == "eq" && branch(value, 1)?.get("value")?.is_null()
+    if compared { part_text(branch(value, 0)?, "name") } else { "" }
+}
+
+test "count skips nulls and countblank counts only matches" {
+    let results = counts("integer")?
+    assert results.at(0)?.encode() == results.at(2)?.encode()
+    for (index, matched, skipped) in [(0u64, 2u64, 1u64), (1u64, 1u64, 2u64)] {
+        let sum = results.at(index)?.get("expression")?
+        assert part_text(sum, "name") == "sum"
+        let choice = branch(sum, 0)?
+        assert tested_name(branch(choice, 0)?)? == "X"
+        assert branch(choice, matched)?.get("value")?.as_i64() == .Some(1)
+        let skip = branch(choice, skipped)?
+        assert part_text(skip, "kind") == "literal" && part_text(skip, "data_type") == "unknown" && skip.get("value")?.is_null()
+    }
+}
+
+test "only text countblank includes empty strings" {
+    let results = counts("string")?
+    assert results.at(0)?.encode() == results.at(2)?.encode()
+    let condition = branch(branch(results.at(1)?.get("expression")?, 0)?, 0)?
+    assert part_text(condition, "op") == "or"
+    assert tested_name(branch(condition, 0)?)? == "X"
+    let field = branch(branch(condition, 0)?, 0)?
+    let empty = branch(condition, 1)?
+    assert part_text(empty, "op") == "eq"
+    assert branch(empty, 0)?.encode() == field.encode()
+    assert branch(empty, 1)?.get("value")?.as_str() == .Some("")
+    assert part_text(field, "data_type") == "unknown"
+}
+
+test "unproven count types stay unsupported" {
+    for data_type in ["unknown", "binary", "variant", "boolean"] {
+        let results = counts(data_type)?
+        assert part_text(results.at(0)?, "status") == "unsupported"
+        assert (part_text(results.at(1)?, "status") == "ok") == (data_type == "boolean")
+        assert part_text(results.at(2)?, "status") == "ok"
+    }
+}
+
+test "malformed or oversized requests are unavailable" {
+    let unavailable = "{\"error\":\"dax_lowering_unavailable\"}"
+    for request in ["", "[]", "{}", "{\"protocol\":\"other\"}", "{\"protocol\":\"dataviz.dax_context.v1\"}", "{\"protocol\":\"dataviz.dax_lowering.v2\"}"] {
+        assert (respond(request).to_str() ?? "") == unavailable
+    }
+    assert (respond(" ".repeat(INPUT_BYTES + 1)).to_str() ?? "") == unavailable
+}
+
+priv fn results_of(expressions: str, more: str) -> Vec<str> fails { std.json.Bad, std.NotFound } {
+    let request = "{\"protocol\":\"dataviz.dax_context.v1\",\"expressions\":[$expressions],$more}"
+    let answer = try compile_context(std.json.Value.parse(request)?)
+    let .Ok(found) = answer else { return ["refused"] }
+    let out: Vec<str> = []
+    if found.get_view("results") is .Some(results) {
+        for i in 0..results.len() { if results.at_view(i) is .Some(item) { out.push(if item.is_null() { "opaque" } else { shown(item.to_owned())? }) } }
+    }
+    out
+}
+
+priv fn asked(name: str, text: str) -> str { "{\"entity\":\"Sales\",\"name\":\"$name\",\"text\":\"$text\"}" }
+
+test "a measure may be named with its own table" {
+    let total = "[\"Total\",\"Online Sales\",{\"kind\":\"agg\",\"name\":\"sum\",\"children\":[{\"kind\":\"field_ref\",\"entity\":\"Online Sales\",\"name\":\"Amount\",\"children\":[]}]}]"
+    let more = "\"measures\":[\"Short\",\"Other\",\"Column\",\"Plain\",$total],\"fields\":[[\"Online Sales\",\"Amount\",\"decimal\"],[\"Sales\",\"Kind\",\"string\"]]"
+    let formulas = "${asked("Short", "'Online Sales'[total]/10000")},${asked("Other", "Sales[Total]/10000")},${asked("Column", "SUM('Online Sales'[Amount])")},${asked("Plain", "'Online Sales'[Unknown]/10000")}"
+    assert results_of(formulas, more)? == ["div([Total], 10000)", "opaque", "sum(Online Sales[Amount])", "opaque"]
+}
+
+test "a date reads the calendar it is linked to" {
+    let formula = asked("Result", "MAX(Sales[Ordered].[Year])")
+    let more = "\"measures\":[\"Result\"],\"fields\":[[\"Sales\",\"Ordered\",\"date\"],[\"LocalDateTable_a\",\"Year\",\"integer\"],[\"LocalDateTable_b\",\"Year\",\"integer\"]]"
+    assert results_of(formula, "$more,\"calendars\":[[\"Sales\",\"Ordered\",\"LocalDateTable_b\"]]")? == ["max(LocalDateTable_b[Year])"]
+    assert results_of(formula, "$more,\"calendars\":[[\"Sales\",\"Shipped\",\"LocalDateTable_b\"]]")? == ["opaque"]
+    assert results_of(formula, more)? == ["opaque"]
+    assert results_of(formula, "$more,\"calendars\":[[\"Sales\",\"Ordered\"]]")? == ["refused"]
+}

@@ -17,6 +17,7 @@ function stubController(initial: AuthSnapshot, callback: AuthCallbackResult = { 
     subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     onSessionChange: () => () => {},
     signIn: vi.fn(async () => {}),
+    restoreSession: vi.fn(async () => {}),
     completeSignIn: vi.fn(async () => callback),
     signOut: vi.fn(async () => {}),
     getAccessToken: vi.fn(async () => null),

@@ -1,0 +1,123 @@
+namespace dv.service_insight
+
+pub struct VersionRecord {
+    pub id: str
+    pub project_id: str
+    pub version_number: i64
+    pub checksum: str
+    pub semantic_model: Option<std.json.Value> = .None
+    pub presentation_ir: Option<std.json.Value> = .None
+    pub interaction_ir: Option<std.json.Value> = .None
+}
+
+pub struct DatasetResult {
+    pub name: str
+    pub columns: Vec<str>
+    pub rows: Vec<std.json.Value>
+    pub has_more: bool
+}
+
+priv fn dataset_from(value: std.json.Value) -> DatasetResult fails { Shape } {
+    let out = DatasetResult { name: "", columns: [], rows: [], has_more: false }
+    each_member(value, "DatasetResult", ["name", "columns", "rows", "has_more"], false, { index, entry =>
+        match index {
+            0 => out.name = string_from(entry)?,
+            1 => out.columns = strings_from(entry)?,
+            2 => out.rows = objects_from(entry)?,
+            _ => out.has_more = flag_from(entry)?,
+        }
+    })?
+    out
+}
+
+pub shareable service Authorization {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError };
+}
+
+pub layer Authorization.Grants(authorizer: dv.service_http.Authorizer): Authorization needs { dv.service_http.AuthorizationRepository } {
+    fn authorize(principal: dv.service_core.Principal, permission: dv.service_core.Permission, resource: dv.service_http.ResourceRef) fails { dv.service_core.ServiceError } {
+        authorizer.authorize(principal, permission, resource)?
+    }
+}
+
+pub shareable service AuthoringStore {
+    fn get_authoring_state(tenant_id: str, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn get_authoring_head(principal: dv.service_core.Principal, project_id: str) -> std.json.Value fails { dv.service_core.ServiceError };
+    fn get_version(tenant_id: str, version_id: str) -> VersionRecord fails { dv.service_core.ServiceError };
+    fn execute_query(tenant_id: str, version_id: str, query: std.json.Value, principal: dv.service_core.Principal) -> DatasetResult fails { dv.service_core.ServiceError };
+    fn authorization_grants(tenant_id: str, principal_id: str, organization_id: str, project_id: Option<str>, version_id: Option<str>) -> dv.service_http.Grants fails { dv.service_core.ServiceError };
+}
+
+pub fn read_authoring_head(state: std.json.Value) -> std.json.Value fails { dv.service_core.ServiceError } {
+    let head = member(state, "head")
+    if !head.is_object() { fail dv.service_core.ServiceError.bad_request("authoring head is missing") }
+    head
+}
+
+pub shareable service Objects {
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError };
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError };
+    fn delete(key: str) fails { dv.service_core.ServiceError };
+    fn list(prefix: str) -> Vec<str> fails { dv.service_core.ServiceError };
+}
+
+pub layer Objects.Memory: Objects {
+    let state: std.sync.Mutex<std.BTreeMap<str, Vec<u8>>> = std.sync.Mutex.new(std.BTreeMap.new<str, Vec<u8>>())
+
+    fn put_if_absent(key: str, data: [u8]) -> bool fails { dv.service_core.ServiceError } {
+        if key.is_empty() { fail dv.service_core.ServiceError.bad_request("key must be a non-empty string") }
+        let added = false
+        state.with { mut held =>
+            if !held.contains(key) {
+                held.insert(key.clone(), std.slice.to_vec(data))
+                added = true
+            }
+        }
+        added
+    }
+    fn get(key: str) -> Vec<u8> fails { dv.service_core.ServiceError } {
+        let found: Option<Vec<u8>> = .None
+        state.with { mut held => { found = held.get_cloned(key) } }
+        found ?? fail dv.service_core.ServiceError.not_found("object", key)
+    }
+    fn delete(key: str) fails { dv.service_core.ServiceError } {
+        let removed = false
+        state.with { mut held =>
+            removed = held.contains(key)
+            let _ = held.remove(key)
+        }
+        if !removed { fail dv.service_core.ServiceError.not_found("object", key) }
+    }
+    fn list(prefix: str) -> Vec<str> fails { dv.service_core.ServiceError } {
+        let out: Vec<str> = []
+        state.with { mut held =>
+            for key in held.keys_cloned() {
+                if key.starts_with(prefix) { out.push(key.clone()) }
+            }
+        }
+        out
+    }
+}
+
+pub fn version_resource(tenant_id: str, project_id: str, version_id: str) -> dv.service_http.ResourceRef {
+    dv.service_http.ResourceRef {
+        tenant_id: tenant_id.clone(),
+        organization_id: tenant_id.clone(),
+        project_id: .Some(project_id.clone()),
+        version_id: .Some(version_id.clone()),
+    }
+}
+
+pub fn require_active_and_scope(principal: dv.service_core.Principal, required: dv.service_core.Scope, now: Instant) fails { dv.service_core.ServiceError } {
+    if !now.is_before(Instant.of(principal.expires_at)) { fail dv.service_core.ServiceError.access_denied() }
+    if !principal.has_scope(.Admin) && !principal.has_scope(required) { fail dv.service_core.ServiceError.access_denied() }
+}
+
+priv fn bad_request(message: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.bad_request(message) }
+
+priv fn internal(detail: str) -> dv.service_core.ServiceError { dv.service_core.ServiceError.internal(detail) }
+
+priv fn random_uuid() -> str needs { std.sys.Random } fails { dv.service_core.ServiceError } {
+    let id = std.Uuid.v4() catch { _ => fail internal("the system random source failed") }
+    id.text()
+}

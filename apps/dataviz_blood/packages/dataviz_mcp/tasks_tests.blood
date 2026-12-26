@@ -1,0 +1,207 @@
+namespace dv.dataviz_mcp
+
+priv const TELEMETRY: str = r#"{"published_version":"ver-100","head":{"id":"ver-101","version_number":2,"checksum":"<a64>","semantic":{"schema_version":"1.0.0","name":"Telemetry Observability","entities":[{"name":"telemetry_events","description":"Edge spans","hidden":false,"fields":[{"name":"service_tier","data_type":"string","hidden":false,"description":"Edge routing tier"},{"name":"latency_ms","data_type":"decimal","hidden":false,"description":"Observed request latency"}]}],"metrics":[{"name":"avg_latency","entity":"telemetry_events","data_type":"decimal","hidden":false,"description":"Average edge latency"}],"parameters":[{"name":"window_minutes","data_type":"integer"}],"filters":[{"name":"prod_only"}],"relationships":[],"rls_intents":[{"name":"tier_rls"}]},"presentation":{"schema_version":"1.0.0","doc_id":"doc-telemetry","pages":[{"page_id":"pg-1","name":"Service Health","visuals":[{"visual_id":"v1"},{"visual_id":"v2"}]}]},"interaction":{"schema_version":"1.0.0","pages":[{"page_id":"pg-1"}],"global_filters":[]}},"history":[{"id":"ver-101","version_number":2,"checksum":"<a64>","parent_version_id":"ver-100","created_by":"svc","message":"head","created_at":"2026-11-12T00:00:00Z"},{"id":"ver-100","version_number":1,"checksum":"<b64>","parent_version_id":null,"created_by":"svc","message":"init","created_at":"2026-11-11T00:00:00Z"}]}"#
+priv const FIELDS_PATH: str = "head.semantic.entities.0.fields"
+
+priv fn telemetry() -> std.json.Value {
+    let state = doc(TELEMETRY)
+    let fields = items_of(at(state, FIELDS_PATH))
+    for i in 0..12 {
+        let shown = if i < 10 { "0$i" } else { "$i" }
+        fields.push(doc("{\"name\":\"metric_dim_$shown\",\"data_type\":\"string\",\"hidden\":false,\"description\":\"Synthetic telemetry attribute $shown\"}"))
+    }
+    with_at(state, FIELDS_PATH, list(fields))
+}
+
+priv fn wide_fields() -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..31 {
+        let shown = if i < 10 { "0$i" } else { "$i" }
+        out.push(doc("{\"name\":\"field_$shown\",\"data_type\":\"integer\",\"description\":\"${"界".repeat(500)}\",\"hidden\":${i % 2 == 0}}"))
+    }
+    list(out)
+}
+
+priv fn context(args: std.json.Value) -> std.json.Value needs { Backend, std.tasks.Tasks } {
+    call_as(.Adaptive, SECRET_TOKEN, "analysis_context", args)
+}
+
+priv fn context_of(source: str) -> std.json.Value needs { Backend, std.tasks.Tasks } { context(doc(source)) }
+
+priv fn sections_match() needs { Backend, std.tasks.Tasks } {
+    let full = context_of(r#"{"project_id":"wide"}"#)
+    assert failed_with(full, "MCP_RESPONSE_TOO_LARGE") && at(full, "structuredContent.retryable") == flag(false)
+    let headers = at(context_of(r#"{"project_id":"wide","section":"entities"}"#), "structuredContent")
+    assert same(at(headers, "items"), r#"[{"name":"telemetry_events","description":"Edge spans","hidden":false}]"#)
+    assert has(headers, "next_offset") && at(headers, "next_offset") is .Null
+    assert text_at(headers, "version_id") == "ver-101"
+    let metadata = context_of(r#"{"project_id":"wide","section":"metadata","version_id":"ver-101"}"#)
+    assert same(at(metadata, "structuredContent.items"), r#"[{"name":"Telemetry Observability","schema_version":"1.0.0"}]"#)
+    for section in ["metrics", "relationships", "parameters", "filters", "rls_intents"] {
+        let page = at(context_of("{\"project_id\":\"wide\",\"section\":\"$section\",\"version_id\":\"ver-101\"}"), "structuredContent")
+        assert same_json(at(page, "items"), at(telemetry(), "head.semantic.$section")) && at(page, "next_offset") is .Null
+    }
+}
+
+priv fn pages_recover_every_field() needs { Backend, std.tasks.Tasks } {
+    let fields = wide_fields()
+    let limited = at(context_of(r#"{"project_id":"wide","section":"fields","entity":"telemetry_events","limit":1}"#), "structuredContent")
+    assert same_json(at(limited, "items"), list([at(fields, "0")])) && at(limited, "next_offset") == number(1)
+    let recovered: Vec<std.json.Value> = []
+    let offset: u64 = 0
+    loop {
+        let result = context_of("{\"project_id\":\"wide\",\"section\":\"fields\",\"entity\":\"telemetry_events\",\"version_id\":\"ver-101\",\"offset\":$offset,\"limit\":100}")
+        assert at(result, "isError") == flag(false) && result.encode().len() < 65536
+        let page = at(result, "structuredContent")
+        assert at(page, "offset") == number(offset) && text_at(page, "version_id") == "ver-101" && at(page, "total") == number(31)
+        let items = items_of(at(page, "items"))
+        assert !items.is_empty()
+        for entry in items { recovered.push(entry.clone()) }
+        let .Some(next) = u64_member(page, "next_offset") else {
+            assert at(page, "next_offset") is .Null
+            break
+        }
+        assert next == recovered.len() && next < 31
+        offset = next
+    }
+    assert offset > 0 && same_json(list(recovered), fields)
+}
+
+priv fn bad_pages_never_reach_the_backend() needs { Backend, Journal, std.tasks.Tasks } {
+    let before = Journal.all().len()
+    for args in [
+        r#"{"project_id":"wide","limit":1}"#,
+        r#"{"project_id":"wide","section":"unknown"}"#,
+        r#"{"project_id":"wide","section":"fields"}"#,
+        r#"{"project_id":"wide","section":"fields","entity":""}"#,
+        r#"{"project_id":"wide","section":null}"#,
+        r#"{"project_id":"wide","section":"metrics","entity":"telemetry_events"}"#,
+        r#"{"project_id":"wide","section":"entities","limit":101}"#,
+        r#"{"project_id":"wide","section":"entities","limit":1.5}"#,
+        r#"{"project_id":"wide","section":"entities","offset":-1}"#,
+        r#"{"project_id":"wide","section":"entities","offset":4294967296,"version_id":"ver-101"}"#,
+        r#"{"project_id":"wide","section":"fields","entity":"telemetry_events","offset":1}"#,
+    ] {
+        assert failed_with(context_of(args), "MCP_INVALID_ARGUMENT")
+    }
+    assert Journal.all().len() == before
+    assert failed_with(context_of(r#"{"project_id":"wide","section":"fields","entity":"telemetry_events","offset":32,"version_id":"ver-101"}"#), "MCP_INVALID_ARGUMENT")
+    let oversized = context_of(r#"{"project_id":"oversized","section":"fields","entity":"telemetry_events"}"#)
+    assert failed_with(oversized, "MCP_RESPONSE_TOO_LARGE") && at(oversized, "structuredContent.retryable") == flag(false)
+}
+
+priv fn context_pages() needs { Backend, Journal, std.tasks.Tasks } {
+    sections_match()
+    pages_recover_every_field()
+    bad_pages_never_reach_the_backend()
+    for sent in Journal.all() { assert sent.token == SECRET_TOKEN }
+}
+
+test "analysis context pages round trip a wide schema" {
+    let wide = with_at(telemetry(), FIELDS_PATH, wide_fields())
+    let oversized = with_at(wide, "$FIELDS_PATH.0.description", text("x".repeat(70000)))
+    provide { std.tasks.PoolTasks, Journal.Memory } {
+        provide {
+            Scripted([on("GET /api/projects/wide/authoring", wide.encode()), on("GET /api/projects/oversized/authoring", oversized.encode())])
+        } { context_pages() }
+    }
+}
+
+priv fn version_route(id: str) -> Route {
+    on("GET /api/projects/p/authoring/versions/$id", doc("{\"project_id\":\"p\",\"version\":{\"id\":\"$id\",\"checksum\":\"<a64>\",\"semantic\":{\"entities\":[\"$id\"]},\"presentation\":{\"pages\":[],\"title\":\"Región 📈\"},\"interaction\":{}}}").encode())
+}
+
+priv fn grouped_routes() -> Vec<Route> {
+    [
+        version_route("v1"),
+        version_route("v2"),
+        on("GET /api/jobs/ready", r#"{"id":"ready","project_id":"p","version_id":"v1","job_type":"TABLEAU_IMPORT","status":"COMPLETED"}"#),
+        on("GET /api/jobs/running", r#"{"id":"running","project_id":"p","version_id":"v1","job_type":"TABLEAU_IMPORT","status":"RUNNING"}"#),
+        on("GET /api/projects/p/tabular-sources", doc(r#"{"base_version":2,"base_checksum":"<b64>","postgres_profiles":[{"id":"db","source_id":"orders","name":"Orders","schema":[{"name":"id"},{"name":"total"}]},{"id":"other","name":"Hidden in this response","schema":[]}]}"#).encode()),
+        refusing("GET /api/projects/denied/authoring/versions/v1", 403, "ACCESS_DENIED"),
+        on("*", r#"{"ok":true}"#),
+    ]
+}
+
+priv fn grouped_refusals() needs { Backend, Journal, std.tasks.Tasks } {
+    for (name, args) in [
+        ("versions", r#"{"action":"list","project_id":"p","version_id":"v"}"#),
+        ("versions", r#"{"action":"compare","project_id":"p","version_id":"v"}"#),
+        ("manage_projects", r#"{"action":"create","workspace_id":"w","name":"demo","idempotency_key":"bad key"}"#),
+        ("manage_knowledge", r#"{"action":"update","project_id":"p","document_id":"d","title":"title","text":"doc","source_url":"https://example.test"}"#),
+        ("manage_knowledge", r#"{"action":"create","project_id":"p","document_id":"d","title":"title","text":"test-caller","source_url":"https://example.test"}"#),
+        ("manage_refresh", r#"{"action":"cancel","project_id":"p","schedule_id":"../x"}"#),
+        ("manage_refresh", r#"{"action":"schedule","project_id":"p","profile_id":"db","interval_seconds":1}"#),
+        ("import_dashboard", r#"{"action":"validate","project_id":"p","source_kind":"tableau","source_name":"x.twb","source_key":"t/uploads/other/key"}"#),
+        ("inspect_permissions", r#"{"action":"members","workspace_id":"w","tenant_id":"other"}"#),
+    ] {
+        assert at(call(name, doc(args)), "isError") == flag(true)
+    }
+    let checked_file = call("import_dashboard", doc(r#"{"action":"validate","project_id":"p","source_kind":"power_bi","source_name":"x.pbix","source_key":"t/uploads/p/key"}"#))
+    assert at(checked_file, "structuredContent.file_contents_checked") == flag(false)
+    assert Journal.all().is_empty()
+}
+
+priv fn grouped_forwarding() needs { Backend, Journal, std.tasks.Tasks } {
+    for (name, args, line, key, body) in [
+        ("manage_projects", r#"{"action":"create","workspace_id":"w","name":"demo","idempotency_key":"project1"}"#, "POST /api/workspaces/w/projects", "project1", r#"{"name":"demo"}"#),
+        ("import_dashboard", r#"{"action":"submit","project_id":"p","source_kind":"power_bi","source_name":"x.pbix","source_key":"t/uploads/p/key","version_id":"v","idempotency_key":"submit1"}"#, "POST /api/projects/p/versions/v/jobs", "submit1", r#"{"source_kind":"power_bi","source_name":"x.pbix","source_key":"t/uploads/p/key"}"#),
+        ("manage_data_sources", r#"{"action":"import","project_id":"p","profile_id":"db","base_version":1,"base_checksum":"<a64>","idempotency_key":"import1"}"#, "POST /api/projects/p/tabular-sources/postgres", "import1", r#"{"profile_id":"db","base_version":1,"base_checksum":"<a64>","mode":"import"}"#),
+        ("manage_refresh", r#"{"action":"run","project_id":"p","profile_id":"db","base_version":2,"base_checksum":"<b64>","idempotency_key":"refresh1"}"#, "POST /api/projects/p/tabular-sources/postgres", "refresh1", r#"{"profile_id":"db","base_version":2,"base_checksum":"<b64>","mode":"refresh"}"#),
+        ("manage_refresh", r#"{"action":"schedule","project_id":"p","profile_id":"db","interval_seconds":3600}"#, "POST /api/projects/p/dataset-refresh-schedules", "", r#"{"profile_id":"db","interval_seconds":3600}"#),
+        ("manage_refresh", r#"{"action":"cancel","project_id":"p","schedule_id":"s"}"#, "POST /api/projects/p/dataset-refresh-schedules/s/cancel", "", "{}"),
+        ("manage_knowledge", r#"{"action":"create","project_id":"p","document_id":"d","title":"Title","text":"Description","source_url":"https://example.test"}"#, "POST /api/projects/p/knowledge/private-documents", "", r#"{"document_id":"d","title":"Title","text":"Description","source_url":"https://example.test"}"#),
+        ("inspect_permissions", r#"{"action":"members","workspace_id":"w","project_id":"p"}"#, "GET /api/workspaces/w/projects/p/members?limit=10", "", ""),
+    ] {
+        assert at(call(name, doc(args)), "structuredContent.ok") == flag(true)
+        let seen = Journal.all()
+        let last = seen[seen.len() - 1].clone()
+        assert last.line == line && last.token == CALLER && (last.key.clone() ?? "") == key
+        if body.is_empty() { assert last.body.is_empty() } else { assert same(doc(last.body), body) }
+    }
+}
+
+priv fn grouped_reading() needs { Backend, Journal, std.tasks.Tasks } {
+    for (project, job) in [("p", "running"), ("other", "ready")] {
+        let before = Journal.all().len()
+        let result = call("import_dashboard", doc("{\"action\":\"validate_result\",\"project_id\":\"$project\",\"job_id\":\"$job\"}"))
+        assert at(result, "isError") == flag(true) && Journal.all().len() == before + 1
+    }
+    let summary = at(call("import_dashboard", doc(r#"{"action":"validate_result","project_id":"p","job_id":"ready"}"#)), "structuredContent")
+    assert at(summary, "canonical_version_readable") == flag(true) && at(summary, "numerical_fidelity_checked") == flag(false)
+    assert at(summary, "entity_count") == number(1) && text_at(summary, "version_id") == "v1"
+    let page = at(call("manage_data_sources", doc(r#"{"action":"inspect","project_id":"p","profile_id":"db","limit":1}"#)), "structuredContent")
+    assert same(at(page, "schema"), r#"[{"name":"id"}]"#) && at(page, "next_offset") == number(1) && at(page, "base_version") == number(2)
+    assert !page.encode().contains("Hidden in this response")
+    let compared = call("versions", doc(r#"{"action":"compare","project_id":"p","version_id":"v1","other_version_id":"v2"}"#))
+    assert same(at(compared, "structuredContent.changes"), r#"{"semantic":{"count":1,"fields":["entities"]}}"#)
+    let denied = call("export_dashboard", doc(r#"{"action":"json","project_id":"denied","version_id":"v1"}"#))
+    assert at(denied, "isError") == flag(true)
+}
+
+priv fn exported_text() needs { Backend, std.tasks.Tasks } {
+    let assembled = ""
+    let offset: u64 = 0
+    let hash = loop {
+        let page = at(call("export_dashboard", doc("{\"action\":\"json\",\"project_id\":\"p\",\"version_id\":\"v1\",\"section\":\"presentation\",\"limit\":7,\"offset\":$offset}")), "structuredContent")
+        assembled.push(text_at(page, "text"))
+        let .Some(next) = u64_member(page, "next_offset") else { break text_at(page, "sha256") }
+        assert next > offset && next < 100
+        offset = next
+    }
+    assert hash == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(assembled)))
+    assert same(doc(assembled), r#"{"pages":[],"title":"Región 📈"}"#)
+}
+
+priv fn grouped_tasks() needs { Backend, Journal, std.tasks.Tasks } {
+    grouped_refusals()
+    grouped_forwarding()
+    grouped_reading()
+    exported_text()
+}
+
+test "grouped tasks enforce action boundaries and forward only authorized fields" {
+    provide { std.tasks.PoolTasks, Journal.Memory } {
+        provide { Scripted(grouped_routes()) } { grouped_tasks() }
+    }
+}

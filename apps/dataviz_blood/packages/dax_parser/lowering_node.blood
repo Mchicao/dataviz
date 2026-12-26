@@ -1,0 +1,275 @@
+namespace dv.dax_parser.dax_lowering
+
+pub const PROTOCOL: str = "dataviz.dax_lowering.v2"
+pub const INPUT_BYTES: u64 = 4194304
+pub const OUTPUT_BYTES: u64 = 8388608
+priv const TREE_DEPTH: u64 = 64
+priv const VISITS: u64 = 8192
+priv const SHELL_BYTES: u64 = 74
+
+@derive(Copy, Eq)
+priv enum Fail {
+    Unsupported
+    Exhausted
+}
+
+@derive(Copy, Eq)
+priv enum Class {
+    Const
+    Dense
+    Nullable
+    Reference
+    Blank
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum ColumnType {
+    NumericOrDate
+    Text
+    Boolean
+    Unknown
+}
+
+priv struct Node {
+    kind: str
+    value: std.json.Value
+    data_type: str
+    name: str
+    entity: str
+    op: str
+    distinct: bool
+    children: Vec<Node>
+    slot: str
+    height: u64
+    size: u64
+    bytes: u64
+    class: Class
+    column_type: ColumnType
+}
+
+priv struct Measured {
+    size: u64
+    height: u64
+}
+
+priv fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn whole_value(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+
+priv fn all_const(children: Vec<Node>) -> bool {
+    for child in children { if child.class != Class.Const { return false } }
+    true
+}
+
+priv fn class_of(kind: str, value: std.json.Value, name: str, op: str, children: Vec<Node>) -> Class {
+    match kind {
+        "literal" => {
+            if value.is_null() { return .Blank }
+            if value.is_number() { return .Const }
+        }
+        "measure_ref" => return .Reference,
+        "agg" => if (name == "sum" || name == "avg") && children.len() == 1 && children[0].kind == "field_ref" {
+            return .Nullable
+        },
+        "unary" => if op == "neg" && children.len() == 1 && all_const(children) { return .Const },
+        "binary" => {
+            let arithmetic = op == "add" || op == "sub" || op == "mul" || op == "div"
+            if arithmetic && children.len() == 2 && all_const(children) { return .Const }
+            let nullable = true
+            let dense = true
+            for child in children {
+                nullable = nullable && (child.class == Class.Const || child.class == Class.Nullable)
+                dense = dense && (child.class == Class.Const || child.class == Class.Dense)
+            }
+            if op == "mul" && nullable { return .Nullable }
+            if (op == "add" || op == "sub") && dense { return .Dense }
+        }
+        _ => {}
+    }
+    .Other
+}
+
+priv fn shell_len(node: Node) -> u64 {
+    SHELL_BYTES + dv.dax_parser.serde.text_len(node.kind) + dv.dax_parser.serde.text_len(node.slot)
+        + dv.dax_parser.serde.encoded_len(node.value) + dv.dax_parser.serde.text_len(node.data_type)
+        + dv.dax_parser.serde.text_len(node.name) + dv.dax_parser.serde.text_len(node.entity)
+        + dv.dax_parser.serde.text_len(node.op) + (if node.distinct { 4 } else { 5 })
+}
+
+priv fn exact_bytes(node: Node) -> u64 {
+    let total = shell_len(node)
+    for child in node.children { total += exact_bytes(child) }
+    if node.children.len() > 1 { total += node.children.len() - 1 }
+    total
+}
+
+priv fn node(
+    kind: str,
+    move value: std.json.Value,
+    data_type: str,
+    name: str,
+    entity: str,
+    op: str,
+    move children: Vec<Node>,
+) -> Node fails { Fail } {
+    let height: u64 = 0
+    let size: u64 = 1
+    let bytes: u64 = if children.len() > 1 { children.len() - 1 } else { 0 }
+    for child in children {
+        height = std.num.max<u64>(height, child.height)
+        size += child.size
+        bytes += child.bytes
+    }
+    if height + 1 > TREE_DEPTH { fail .Unsupported }
+    let class = class_of(kind, value, name, op, children)
+    let out = Node {
+        kind: kind.clone(),
+        value,
+        data_type: data_type.clone(),
+        name: name.clone(),
+        entity: entity.clone(),
+        op: op.clone(),
+        distinct: false,
+        children,
+        slot: "value",
+        height: height + 1,
+        size,
+        bytes,
+        class,
+        column_type: .Unknown,
+    }
+    out.bytes += shell_len(out)
+    if out.size > VISITS || out.bytes > OUTPUT_BYTES { fail .Unsupported }
+    out
+}
+
+priv fn literal(move value: std.json.Value, data_type: str) -> Node fails { Fail } {
+    node("literal", move value, data_type, "", "", "", [])?
+}
+
+priv fn number_node(value: i64) -> Node fails { Fail } { literal(whole_value(value), "integer")? }
+
+priv fn text_node(text: str) -> Node fails { Fail } { literal(json_text(text), "string")? }
+
+priv fn boolean_node(value: bool) -> Node fails { Fail } { literal(.Bool { value }, "boolean")? }
+
+priv fn blank() -> Node fails { Fail } { literal(.Null, "unknown")? }
+
+priv fn binary(op: str, move left: Node, move right: Node) -> Node fails { Fail } {
+    node("binary", .Null, "unknown", "", "", op, [left, right])?
+}
+
+priv fn named(kind: str, name: str, move args: Vec<Node>) -> Node fails { Fail } {
+    node(kind, .Null, "unknown", name, "", "", move args)?
+}
+
+priv fn when(move guard: Node, move yes: Node, move no: Node) -> Node fails { Fail } {
+    named("conditional", "", [guard, yes, no])?
+}
+
+priv fn same(a: Node, b: Node) -> bool {
+    if a.kind != b.kind || a.name != b.name || a.entity != b.entity || a.op != b.op || a.data_type != b.data_type
+        || a.distinct != b.distinct || a.slot != b.slot || a.children.len() != b.children.len()
+        || !dv.dax_parser.serde.identical(a.value, b.value) {
+        return false
+    }
+    for i in 0..a.children.len() {
+        if !same(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn holds(nodes: Vec<Node>, wanted: Node) -> bool {
+    for node in nodes { if same(node, wanted) { return true } }
+    false
+}
+
+priv fn measure_tree(node: Node, depth: u64, mut visits: u64) -> u64 fails { Fail } {
+    visits += 1
+    if visits > VISITS || depth > TREE_DEPTH { fail .Unsupported }
+    let height: u64 = 0
+    for child in node.children { height = std.num.max<u64>(height, measure_tree(child, depth + 1, mut visits)?) }
+    height + 1
+}
+
+priv fn measured(node: Node) -> Measured fails { Fail } {
+    let visits: u64 = 0
+    let height = measure_tree(node, 1, mut visits)?
+    Measured { size: visits, height }
+}
+
+priv fn fresh(move given: Node) -> Node fails { Fail } {
+    let found = measured(given)?
+    let out = move given
+    out.size = found.size
+    out.height = found.height
+    out.bytes = exact_bytes(out)
+    out.class = .Other
+    out.column_type = .Unknown
+    out
+}
+
+priv fn child(node: Node, index: u64) -> Node fails { Fail } {
+    let .Some(found) = node.children.get_cloned(index) else { fail .Unsupported }
+    fresh(move found)?
+}
+
+priv fn with_children(node: Node, move children: Vec<Node>) -> Node {
+    Node {
+        kind: node.kind.clone(),
+        value: node.value.clone(),
+        data_type: node.data_type.clone(),
+        name: node.name.clone(),
+        entity: node.entity.clone(),
+        op: node.op.clone(),
+        distinct: node.distinct,
+        children,
+        slot: node.slot.clone(),
+        height: node.height,
+        size: node.size,
+        bytes: node.bytes,
+        class: node.class,
+        column_type: node.column_type,
+    }
+}
+
+priv fn to_json(node: Node, untyped: bool) -> std.json.Value {
+    let children = std.buf.new<std.json.Value>()
+    for child in node.children { children.push(to_json(child, untyped)) }
+    let reference = node.kind == "field_ref" || node.kind == "measure_ref"
+    let out = std.json.object()
+    out.push("kind", json_text(node.kind))
+    out.push(node.slot, node.value)
+    out.push("data_type", json_text(if untyped && reference { "unknown" } else { node.data_type }))
+    out.push("name", json_text(node.name))
+    out.push("entity", json_text(node.entity))
+    out.push("op", json_text(node.op))
+    out.push("distinct", .Bool { value: node.distinct })
+    out.push("children", .List { items: children })
+    out.finish()
+}
+
+priv fn is_literal(node: Node) -> bool { node.kind == "literal" }
+
+priv fn is_field(node: Node) -> bool { node.kind == "field_ref" }
+
+priv fn is_true(node: Node) -> bool { is_literal(node) && node.value.as_bool() == .Some(true) }
+
+priv fn is_zero(node: Node) -> bool {
+    is_literal(node) && node.data_type == "integer" && dv.dax_parser.serde.number_i64(node.value) == .Some(0)
+}
+
+priv fn is_blank(node: Node) -> bool { is_literal(node) && node.value.is_null() && node.data_type == "unknown" }
+
+priv fn blank_tested(node: Node) -> Option<view Node> {
+    if node.kind == "binary" && node.op == "eq" && node.children.len() == 2 && is_blank(node.children[1]) {
+        node.children.get_view(0)
+    } else {
+        .None
+    }
+}
+
+priv fn tests_blank(node: Node, operand: Node) -> bool {
+    blank_tested(node) is .Some(found) && same(found, operand)
+}

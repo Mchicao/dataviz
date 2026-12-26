@@ -18,6 +18,8 @@ const FILTER_OPERATORS: &[&str] = &[
     "not_in",
     "greater_than",
     "less_than",
+    "greater_than_or_equals",
+    "less_than_or_equals",
     "between",
     "is_not_null",
     "relative_date",
@@ -256,6 +258,13 @@ fn parse_tooltip(raw: &Value) -> Result<Value, String> {
 fn parse_navigation(raw: &Value) -> Result<Value, String> {
     let label = "navigation action";
     let object = keyed_object(raw, NAVIGATION_KEYS, label)?;
+    if object.get("kind").and_then(Value::as_str) == Some("bookmark")
+        && let Some(Value::Object(parameters)) = object.get("parameters")
+    {
+        for key in ["show", "hide"] {
+            string_items(parameters, key, "bookmark parameters")?;
+        }
+    }
     Ok(record(vec![
         ("action_id", identifier(object, "action_id", label)?),
         (

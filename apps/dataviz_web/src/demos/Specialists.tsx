@@ -62,8 +62,8 @@ async function querySpecialist(request: {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ profile: request.profile, agent_id: request.agentId, prompt: request.message, branch: request.branch, month: request.month, lang: request.lang }) });
     const body: unknown = await response.json();
-    if (!response.ok) {throw new Error(body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : "No se pudo completar la consulta.");}
-    if (!validAnswer(body) || body.agent_id !== request.agentId || body.profile !== request.profile) {throw new Error("La respuesta no corresponde al agente seleccionado.");}
+    if (!response.ok) {throw new Error(body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : request.lang === "en" ? "The request could not be completed." : "No se pudo completar la consulta.");}
+    if (!validAnswer(body) || body.agent_id !== request.agentId || body.profile !== request.profile) {throw new Error(request.lang === "en" ? "The answer does not match the selected agent." : "La respuesta no corresponde al agente seleccionado.");}
     if (controller.signal.aborted) {return { ok: false, reason: timedOut ? "timeout" : "aborted" };}
     return { ok: true, answer: body };
   } catch (error) {
@@ -264,7 +264,7 @@ export default function Specialists() {
         <header className="specialist-thread-heading"><span className="specialist-avatar" style={{ backgroundColor: agent.color }}>{agent.initials}</span>
           <div><h2>{agentDisplayName}</h2></div>
           <div className="specialist-thread-tools">
-            {(branch || month) && <span className="specialist-active-filters">{[branch, month].filter(Boolean).join(" · ")}</span>}
+            {(branch || month) && <span className="specialist-active-filters">{[clinicLabels(lang).branches[(BRANCHES as readonly string[]).indexOf(branch)], month].filter(Boolean).join(" · ")}</span>}
             <button type="button" aria-label={t.filters_btn} title={t.filters_btn} aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}><Icon name="filters" /></button>
             <button type="button" aria-label={t.sources_btn} title={t.sources_btn} aria-expanded={showEvidence} disabled={!evidence} onClick={() => showEvidence ? closeEvidence() : openEvidence()}><Icon name="evidence" /></button>
           </div>
@@ -273,7 +273,7 @@ export default function Specialists() {
           <label>{t.branch_label}<select value={branch} onChange={(event) => setBranch(event.target.value)}><option value="">{t.all_branches}</option>{BRANCHES.map((name, index) => <option key={name} value={name}>{clinicLabels(lang).branches[index]}</option>)}</select></label>
           <label>{t.period_label}<select value={month} onChange={(event) => setMonth(event.target.value)}><option value="">{t.all_period}</option>{MONTHS.map((name, index) => <option key={name} value={name}>{t.months[index]}</option>)}</select></label>
         </div>}
-        <div className="specialist-messages" ref={feed} role="log" aria-label={`Conversación con ${agentDisplayName}`} aria-live="polite">
+        <div className="specialist-messages" ref={feed} role="log" aria-label={`${lang === "en" ? "Conversation with" : "Conversación con"} ${agentDisplayName}`} aria-live="polite">
           {!messages.length && (
             <div className="specialist-welcome">
               <h3>{t.knowledge_heading}</h3>

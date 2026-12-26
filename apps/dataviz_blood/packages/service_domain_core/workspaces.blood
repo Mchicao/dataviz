@@ -1,0 +1,202 @@
+namespace dv.service_domain_core
+
+priv fn check_identifier(value: std.json.Value, max_length: i64) -> str fails { DomainError } {
+    let .Some(found) = value.as_str() else { fail value_error("Invalid identifier") }
+    if found.is_empty() || dv.pycompat.strip(found) != found || found.char_count().to_i64() > max_length {
+        fail value_error("Invalid identifier")
+    }
+    for i in 0..found.len() {
+        if found.byte(i) < 32 || found.byte(i) == 127 { fail value_error("Invalid identifier") }
+    }
+    found
+}
+
+priv fn base64_digit(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u32()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u32() + 26) }
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32() + 52) }
+    match c {
+        '-' | '+' => .Some(62),
+        '_' | '/' => .Some(63),
+        _ => .None,
+    }
+}
+
+priv fn push_group(mut out: Vec<u8>, group: u32, digits: u64) {
+    if digits >= 2 { out.push(((group >> 16) & 255).to_u8()) }
+    if digits >= 3 { out.push(((group >> 8) & 255).to_u8()) }
+    if digits >= 4 { out.push((group & 255).to_u8()) }
+}
+
+priv fn python_base64(cursor: str) -> Vec<u8> fails { DomainError } {
+    if !std.text.is_ascii(cursor) { fail value_error("string argument should contain only ASCII characters") }
+    let padding = (4 - cursor.len() % 4) % 4
+    let out: Vec<u8> = []
+    let group: u32 = 0
+    let digits: u64 = 0
+    let pads: u64 = 0
+    for i in 0..cursor.len() + padding {
+        let c: u8 = if i < cursor.len() { cursor.byte(i) } else { '=' }
+        if c == '=' {
+            pads += 1
+            if digits + pads == 4 {
+                if digits == 1 { fail value_error("Invalid cursor") }
+                push_group(mut out, group << (6 * (4 - digits)).to_u32(), digits)
+                return out
+            }
+            if digits == 0 { return out }
+        } else if base64_digit(c) is .Some(value) {
+            if pads > 0 { fail value_error("Invalid cursor") }
+            group = (group << 6) | value
+            digits += 1
+            if digits == 4 {
+                push_group(mut out, group, 4)
+                group = 0
+                digits = 0
+            }
+        }
+    }
+    if digits != 0 { fail value_error("Invalid cursor") }
+    out
+}
+
+priv fn is_last_owner(count: std.json.Value) -> bool fails { Rejected } {
+    match count {
+        .Bool { .. } => true,
+        .Number { value: number } => {
+            if dv.pycompat.is_float_text(number.text) { fail rejected("bad_owner_count") }
+            number.text.starts_with("-") || number.text == "0" || number.text == "1"
+        }
+        .Null | .Str { .. } | .List { .. } | .Object { .. } => fail rejected("bad_owner_count"),
+    }
+}
+
+priv fn check_owner_transition(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "owner_count", "current", "new"])?
+    let last = is_last_owner(field(request, "owner_count")?)?
+    let was_owner = (field(request, "current")?.as_str() ?? "") == "owner"
+    let stays_owner = (field(request, "new")?.as_str() ?? "") == "owner"
+    if was_owner && !stays_owner && last { fail domain("LastOwnerError", "") }
+    .Null
+}
+
+priv fn workspace_identifier(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "value", "max_length"])?
+    let .Some(max_length) = field(request, "max_length")?.as_i64() else { fail rejected("bad_max_length") }
+    text(check_identifier(field(request, "value")?, max_length)?)
+}
+
+priv fn encode_page_cursor(request: std.json.Value) -> std.json.Value fails { Rejected } {
+    require_keys(request, ["protocol", "op", "value"])?
+    text(std.enc.base64_str(dump(field(request, "value")?, Style { sort_keys: false, ascii: false }), .UrlNoPad))
+}
+
+priv fn decode_page_cursor(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "cursor"])?
+    let cursor = field(request, "cursor")?
+    if cursor is .Null { return .Null }
+    let .Some(found) = cursor.as_str() else { fail value_error("Invalid cursor") }
+    if found.is_empty() || found.char_count() > 600 { fail value_error("Invalid cursor") }
+    let .Some(value) = parse_last_wins(python_base64(found)?) else { fail value_error("Invalid cursor") }
+    value
+}
+
+priv fn page_size(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "limit"])?
+    std.json.Value.from_i64(bounded(field(request, "limit")?, 100, "Invalid limit")?)
+}
+
+priv fn check_role(value: std.json.Value, shown: str) fails { DomainError } {
+    let .Some(role) = value.as_str() else { fail value_error("$shown is not a valid Role") }
+    if role != "viewer" && role != "editor" && role != "owner" {
+        fail value_error("${python_quoted(role)} is not a valid Role")
+    }
+}
+
+priv fn validate_membership_change(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, [
+        "protocol", "op", "member_id", "require_role", "role", "role_repr", "expected_role", "expected_role_repr",
+    ])?
+    let _ = check_identifier(field(request, "member_id")?, 200)?
+    if boolean(request, "require_role")? { check_role(field(request, "role")?, string(request, "role_repr")?)? }
+    let expected = field(request, "expected_role")?
+    if !(expected is .Null) { check_role(expected, string(request, "expected_role_repr")?)? }
+    .Null
+}
+
+priv fn optional_text(value: std.json.Value, reason: str) -> Option<str> fails { Rejected } {
+    if value is .Null { return .None }
+    let .Some(found) = value.as_str() else { fail rejected(reason) }
+    let trimmed = dv.pycompat.strip(found)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn has_low_control(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 { return true }
+    }
+    false
+}
+
+priv fn validate_invitation_create(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "role", "ttl_hours", "invitee_principal_id", "label"])?
+    let role = field(request, "role")?.as_str() ?? ""
+    if role != "viewer" && role != "editor" { fail value_error("Invitations grant viewer or editor only") }
+    let _ = bounded(field(request, "ttl_hours")?, 168, "Invalid invitation lifetime")?
+    let invitee = field(request, "invitee_principal_id")?
+    if !(invitee is .Null) { let _ = check_identifier(invitee, 200)? }
+    let label = optional_text(field(request, "label")?, "bad_label")?
+    if label is .Some(found) && (found.char_count() > 120 || has_low_control(found)) { fail value_error("Invalid label") }
+    let out = std.json.object()
+    out.push("label", text_or_null(label))
+    out.finish()
+}
+
+priv fn is_token(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn is_invitation_id(value: str) -> bool {
+    if value.len() != 36 || !value.starts_with("inv_") { return false }
+    for i in 4..value.len() {
+        let c = value.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn validate_invitation_id(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "invitation_id"])?
+    if !is_invitation_id(field(request, "invitation_id")?.as_str() ?? "") { fail domain("InvitationInvalidError", "") }
+    .Null
+}
+
+priv fn validate_invitation_token(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "token"])?
+    let token = field(request, "token")?.as_str() ?? ""
+    if token.len() < 32 || token.len() > 128 || !is_token(token) { fail domain("InvitationInvalidError", "") }
+    text(sha256_hex(token))
+}
+
+priv fn validate_project_create(request: std.json.Value) -> std.json.Value fails { Rejected, DomainError } {
+    require_keys(request, ["protocol", "op", "tenant_id", "principal_id", "name", "description", "idempotency_key"])?
+    let key = check_identifier(field(request, "idempotency_key")?, 255)?
+    let name = dv.pycompat.strip(string(request, "name")?)
+    if name.is_empty() || name.char_count() > 100 { fail value_error("Project name must be 1-100 characters") }
+    let description = optional_text(field(request, "description")?, "bad_description")?
+    if description is .Some(found) && found.char_count() > 500 {
+        fail value_error("Project description must be at most 500 characters")
+    }
+    let tenant = string(request, "tenant_id")?
+    let principal = string(request, "principal_id")?
+    let digest = sha256_hex("$tenant\0$principal\0$key")
+    let out = std.json.object()
+    out.push("name", text(name))
+    out.push("description", text_or_null(description))
+    out.push("project_id", text("prj_${digest[0..32]}"))
+    out.finish()
+}

@@ -1,0 +1,285 @@
+namespace dv.service_sources_check
+
+priv struct Reader {
+    role: str
+    password: str
+    table: str
+    hidden: str
+}
+
+priv fn run_statement(statement: str) needs { sql.Db } fails { dv.service_core.ServiceError } {
+    let _ = sql.exec(statement, []) catch { problem => fail dv.store.failed(problem) }
+}
+
+priv fn prepare_reader() -> Reader needs { sql.Db, std.sys.Random } fails { dv.service_core.ServiceError } {
+    let run = unique("")?
+    let reader = Reader { role: "dv_reader_$run", password: unique("pw")?, table: "dv_rows_$run", hidden: "dv_hidden_$run" }
+    run_statement("CREATE ROLE ${reader.role} LOGIN PASSWORD '${reader.password}'")?
+    let columns = "(id bigint NOT NULL, amount numeric(24,4), d date, ts timestamptz, label text)"
+    run_statement("CREATE TABLE public.${reader.table} $columns")?
+    run_statement("CREATE TABLE public.${reader.hidden} $columns")?
+    run_statement("INSERT INTO public.${reader.table} SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE g + 0.1234 END, CASE WHEN g % 7 = 0 THEN NULL ELSE DATE '2026-01-01' + ((g % 365)::int) END, CASE WHEN g % 11 = 0 THEN NULL ELSE TIMESTAMPTZ '2026-01-01T00:00:00Z' + make_interval(secs => g) END, CASE WHEN g % 3 = 0 THEN NULL ELSE 'row-' || g::text END FROM generate_series(1, 5000) AS g")?
+    run_statement("GRANT SELECT ON public.${reader.table} TO ${reader.role}")?
+    reader
+}
+
+priv fn remove_reader(reader: Reader) needs { sql.Db } {
+    let _ = try run_statement("DROP TABLE IF EXISTS public.${reader.table}, public.${reader.hidden}")
+    let _ = try run_statement("DROP ROLE IF EXISTS ${reader.role}")
+}
+
+priv fn projection() -> Vec<dv.service_sources.PhysicalField> {
+    [
+        dv.service_sources.PhysicalField.new("id", .Int64, false),
+        dv.service_sources.PhysicalField.decimal("amount", true, 24, 4),
+        dv.service_sources.PhysicalField.new("d", .Date, true),
+        dv.service_sources.PhysicalField.timestamp("ts", true, .Us, .Some("UTC")),
+        dv.service_sources.PhysicalField.new("label", .String, true),
+    ]
+}
+
+priv fn profile(seed: Seed, server: pg.Config, reader: Reader, id: str, table: str) -> dv.service_sources.PostgresSourceProfile fails { dv.service_core.ServiceError } {
+    dv.service_sources.PostgresSourceProfile {
+        tenant_id: seed.tenant.clone(), project_id: seed.project.clone(), profile_id: id.clone(), label: "Live $id", allowed_principals: ["author"],
+        config: dv.service_sources.PostgresConfig {
+            host: "localhost", port: server.port, database: server.database.clone(), username: reader.role.clone(),
+            credential_ref: dv.service_sources.CredentialRef.new("test/live")?, connect_timeout_seconds: 10.0, sslmode: "verify-full",
+        },
+        schema_name: "public", table_name: table.clone(), projection: projection(), max_rows: 10000, max_bytes: 8388608, max_seconds: 10.0,
+    }
+}
+
+priv fn check_rows(table: dv.service_sources.TypedTable) fails { dv.service_core.ServiceError } {
+    expect(table.row_count == 5000 && table.batches.len() == 20, "5000 rows arrive in batches of 256")?
+    let seen: i64 = 0
+    for batch in table.batches {
+        let .Int64 { values: ids } = batch.columns[0] else { fail failed("ids are integers") }
+        let .Decimal { values: amounts } = batch.columns[1] else { fail failed("amounts are decimals") }
+        let .Date { values: days } = batch.columns[2] else { fail failed("days are dates") }
+        let .Timestamp { values: moments } = batch.columns[3] else { fail failed("moments are timestamps") }
+        let .String { values: labels } = batch.columns[4] else { fail failed("labels are text") }
+        for i in 0..batch.rows {
+            seen += 1
+            expect(ids[i] == .Some(seen), "rows keep their order")?
+            expect(amounts[i].is_none() == (seen % 5 == 0) && (amounts[i].is_none() || amounts[i] == .Some(dv.wide.Wide.from_i64(seen * 10000 + 1234))), "amounts are exact at $seen")?
+            expect(days[i].is_none() == (seen % 7 == 0) && (days[i].is_none() || days[i] == .Some((20454 + seen % 365).to_i32())), "days are exact at $seen")?
+            expect(moments[i].is_none() == (seen % 11 == 0) && (moments[i].is_none() || moments[i] == .Some((1767225600 + seen) * 1000000)), "moments are exact at $seen")?
+            expect(labels[i].is_none() == (seen % 3 == 0) && (labels[i].is_none() || labels[i] == .Some("row-$seen")), "labels are exact at $seen")?
+        }
+    }
+}
+
+priv fn read_with(directory: dv.service_sources.PostgresSourceDirectory, wanted: dv.service_sources.PostgresSourceProfile, password: str, authorities: Option<str>) -> dv.service_sources.TypedTable
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { dv.service_core.ServiceError } {
+    provide { std.Log.Null, ReaderPassword(password), dv.service_sources.PostgresSessions.VerifiedTls(authorities) } {
+        directory.read(wanted, wanted.projection, 10000, allowed, never)?
+    }
+}
+
+priv fn read_scenario(seed: Seed, server: pg.Config, reader: Reader, authority: str) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let shown = profile(seed, server, reader, "shown", reader.table)?
+    let hidden = profile(seed, server, reader, "hidden", reader.hidden)?
+    let directory = dv.service_sources.PostgresSourceDirectory.new([shown.clone(), hidden.clone()])?
+    check_rows(read_with(directory, shown, reader.password, .Some(authority.clone()))?)?
+    let refused = outcome(try read_with(directory, hidden, reader.password, .Some(authority.clone())))
+    expect(refused != "ok" && !refused.contains(reader.hidden) && !refused.contains(reader.password), "a table without a grant is refused without details, got $refused")?
+    let wrong = outcome(try read_with(directory, shown, "not-the-password", .Some(authority.clone())))
+    expect(wrong.starts_with("502") && !wrong.contains("not-the-password"), "a wrong password is refused without details, got $wrong")?
+    expect(outcome(try read_with(directory, shown, reader.password, .None)).starts_with("502"), "a server with an unknown certificate is refused")?
+    let renamed = shown.clone()
+    renamed.config.host = "127.0.0.1"
+    expect(outcome(try read_with(directory, renamed, reader.password, .Some(authority.clone()))).starts_with("502"), "a certificate for another name is refused")?
+    passed("a configured source is read over verified tls only")
+}
+
+priv fn remove_types(name: str) needs { sql.Db } {
+    let _ = try run_statement("DROP TABLE IF EXISTS public.$name")
+    let _ = try run_statement("DROP TYPE IF EXISTS public.${name}_mood")
+}
+
+priv fn text_types_scenario(seed: Seed, server: pg.Config, reader: Reader, authority: str) needs {
+    sql.Db, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let name = unique("dv_types_")?
+    defer remove_types(name)
+    run_statement("CREATE EXTENSION IF NOT EXISTS citext")?
+    run_statement("CREATE TYPE public.${name}_mood AS ENUM ('calm', 'busy')")?
+    run_statement("CREATE TABLE public.$name (key uuid, doc json, body jsonb, tags text[], counts integer[], mood public.${name}_mood, email citext, code character(4), label varchar(8), note text)")?
+    run_statement("INSERT INTO public.$name VALUES ('6f9619ff-8b86-d011-b42d-00c04fc964ff', '{\"b\": 1,  \"a\": 2}', '{\"b\": 1,  \"a\": 2}', ARRAY['x', 'y z', NULL], ARRAY[1, 2], 'busy', 'MiXed@Example.test', 'ab', 'short', 'plain'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)")?
+    run_statement("GRANT SELECT ON public.$name TO ${reader.role}")?
+    let expected: Vec<(str, str)> = [
+        ("key", "6f9619ff-8b86-d011-b42d-00c04fc964ff"), ("doc", "{\"b\": 1,  \"a\": 2}"), ("body", "{\"a\": 2, \"b\": 1}"), ("tags", "{x,\"y z\",NULL}"),
+        ("counts", "{1,2}"), ("mood", "busy"), ("email", "MiXed@Example.test"), ("code", "ab  "), ("label", "short"), ("note", "plain"),
+    ]
+    let typed = profile(seed, server, reader, "types", name)?
+    typed.projection = [dv.service_sources.PhysicalField.new(column, .String, true) for (column, _) in expected]
+    let directory = dv.service_sources.PostgresSourceDirectory.new([typed.clone()])?
+    let table = read_with(directory, typed, reader.password, .Some(authority.clone()))?
+    expect(table.row_count == 2, "both typed rows are read")?
+    for i in 0..expected.len() {
+        let (column, value) = expected[i].clone()
+        let .String { values } = table.batches[0].columns[i] else { fail failed("$column is text") }
+        expect(values[0] == .Some(value.clone()) && values[1].is_none(), "$column is read as text")?
+    }
+    passed("identifiers documents lists and custom types are read as text")
+}
+
+priv fn external_scenario(server: pg.Config, reader: Reader) needs {
+    dv.service_sources.SqlServerReader, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let address = std.sys.IpAddr.parse("127.0.0.1") catch { _ => fail failed("address") }
+    let endpoint = dv.service_sources.Endpoint { address, encrypted: false }
+    let login = dv.service_sources.Login { username: reader.role.clone(), password: reader.password.clone() }
+    let source = dv.store_platform.ExternalSource {
+        server: dv.store_platform.SourceServer { connector: .Postgres, host: "localhost", port: server.port, database: server.database.clone(), username: reader.role.clone() },
+        relation: .Table { schema: "public", name: reader.table.clone(), alias: "t" },
+        columns: [
+            dv.store_platform.SourceColumn { name: "Id", source: dv.store_platform.ColumnRef { relation: "t", column: "id" }, types: [.Integer] },
+            dv.store_platform.SourceColumn { name: "Label", source: dv.store_platform.ColumnRef { relation: "t", column: "label" }, types: [.Text] },
+        ],
+        filters: [], missing: [],
+    }
+    let limits = dv.service_sources.LoadLimits.standard()
+    let loaded = dv.service_sources.load_external_source("Rows", source, endpoint, login, limits, never)?
+    expect(loaded.table.row_count == 5000 && loaded.skipped.is_empty() && loaded.table.schema[0].name == "Id", "an external table is loaded")?
+    limits.max_rows = 4999
+    expect(outcome(try dv.service_sources.load_external_source("Rows", source, endpoint, login, limits, never)).starts_with("4"), "a table over the limit is refused")?
+    let hidden = source.clone()
+    hidden.relation = .Table { schema: "public", name: reader.hidden.clone(), alias: "t" }
+    let refused = outcome(try dv.service_sources.load_external_source("Rows", hidden, endpoint, login, dv.service_sources.LoadLimits.standard(), never))
+    expect(refused != "ok" && !refused.contains(reader.hidden), "a table without a grant is refused without details, got $refused")?
+    let encrypted = dv.service_sources.Endpoint { address, encrypted: true }
+    expect(outcome(try dv.service_sources.load_external_source("Rows", source, encrypted, login, dv.service_sources.LoadLimits.standard(), never)) != "ok", "an unknown certificate is refused")?
+    passed("an external table is loaded within its limits")
+}
+
+priv fn no_step(tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>) -> Result<(), dv.service_core.ServiceError> { .Ok(()) }
+
+priv fn lost_lease(tx: dv.store.Tenant, version: dv.service_core.Version, rows: Option<u64>) -> Result<(), dv.service_core.ServiceError> { denied() }
+
+priv fn save_due(seed: Seed, author: str) -> dv.service_sources.TabularRefreshSchedule
+    needs { dv.service_sources.TabularRefreshRepository, dv.service_sources.SourceDirectory, dv.service_sources.Authorizer, std.sys.Clock, std.sys.Random }
+    fails { dv.service_core.ServiceError } {
+    let params = dv.service_sources.SaveScheduleParams {
+        project_id: seed.project.clone(), profile_id: "shown", interval_seconds: 3600, next_due_at: .Some(dv.service_core.Moment.now()), enabled: true,
+        missed_run_policy: .Coalesce, max_attempts: 2,
+    }
+    dv.service_sources.save_refresh_schedule(person(seed, author), params)?
+}
+
+priv fn import_scenario(seed: Seed) needs {
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness, dv.service_sources.SourceDirectory, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let service = dv.service_sources.ManagedSources.standard()
+    let start = target(seed, state_of(seed)?, "pg-1")
+    let imported = service.import_tabular_postgres(start, "shown", "import", allowed, never, no_step)?
+    let base = state_of(seed)?
+    expect(imported.source_rows == .Some(5000) && base.sources.len() == 1 && base.sources[0].refresh_modes.is_empty(), "a configured source is imported")?
+    expect(service.import_tabular_postgres(start, "shown", "import", allowed, never, no_step)?.replayed, "a repeated import is replayed")?
+    expect(outcome(try service.import_tabular_postgres(target(seed, base, "pg-2"), "shown", "refresh", allowed, || -> bool { true }, no_step)).starts_with("413"), "a cancelled import stops")?
+    let stranger = target(seed, base, "pg-3")
+    stranger.principal_id = "stranger"
+    expect(outcome(try service.import_tabular_postgres(stranger, "shown", "refresh", allowed, never, no_step)).starts_with("403"), "a person outside the profile is refused")?
+    expect(outcome(try service.import_tabular_postgres(target(seed, base, "pg-4"), "shown", "refresh", allowed, never, lost_lease)).starts_with("403"), "a failed last step undoes the import")?
+    expect(state_of(seed)?.base_version == base.base_version, "refused imports leave no version")?
+    passed("a configured source becomes a version")
+}
+
+priv fn lagging_clock_scenario(seed: Seed) needs {
+    sql.Db, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository, dv.service_sources.Authorizer, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let _ = save_due(seed, "author")?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the schedule becomes a run for the lagging worker")?
+    let _ = change(seed.tenant, "UPDATE tabular_refresh_runs SET next_attempt_at=next_attempt_at - interval '3 hours' WHERE tenant_id=$$1::text AND status='pending'", [sql.text(seed.tenant)])?
+    let lagging = dv.service_core.Moment { at: std.time.Timestamp { ns: dv.service_core.Moment.now().at.ns - 7200000000000 } }
+    let .Some(claim) = dv.service_sources.TabularRefreshRepository.claim_run(seed.tenant, lagging, 60)? else { fail failed("the lagging worker claims the run") }
+    let lease = dv.service_sources.TabularRefreshRepository.lease_state(seed.tenant, claim.run.id, claim.token, lagging, true)?
+    expect(!lease.inactive, "a lagging worker clock keeps its lease on the database clock")?
+    let failure = dv.service_sources.RunFailure { code: "SOURCE_UNAVAILABLE", message: "stopped", retryable: false, now: dv.service_core.Moment.now() }
+    expect(dv.service_sources.TabularRefreshRepository.fail_run(seed.tenant, claim.run.id, claim.token, failure)?, "the lagging run is closed")?
+    passed("a lagging worker clock keeps its lease")
+}
+
+priv fn refresh_scenario(seed: Seed, other: Seed) needs {
+    sql.Db, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository,
+    dv.service_sources.TabularImportExecutor, dv.service_sources.Authorizer, dv.service_sources.PrincipalResolver, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let runner = dv.service_sources.TabularRefreshRunner.new(true)
+    let before = state_of(seed)?
+    let schedule = save_due(seed, "author")?
+    expect(outcome(try save_due(seed, "stranger")).starts_with("403"), "a missing grant cannot schedule")?
+    expect(dv.service_sources.get_refresh_schedule(other.tenant, schedule.id)?.is_none(), "another tenant cannot read the schedule")?
+    expect(dv.service_sources.enqueue_due_refreshes(other.tenant, .None, 10)?.is_empty(), "another tenant has nothing due")?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the due schedule becomes a run")?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.is_empty(), "the next run waits for its interval")?
+    expect(runner.run_once(other.tenant)?.is_none(), "another tenant has nothing to run")?
+    let .Some(done) = runner.run_once(seed.tenant)? else { fail failed("the run is claimed") }
+    expect(done.status == .Succeeded && done.source_rows == .Some(5000), "the run succeeds, got ${done.error_message ?? done.status.text()}")?
+    let after = state_of(seed)?
+    expect(after.base_version == before.base_version + 1 && done.draft_version_id.is_some(), "a refresh writes one version")?
+    let .Some(updated) = dv.service_sources.get_refresh_schedule(seed.tenant, schedule.id)? else { fail failed("the schedule exists") }
+    expect(updated.last_success_rows == .Some(5000) && updated.last_success_run_id == .Some(done.id.clone()), "the schedule remembers its success")?
+    expect(runner.run_once(seed.tenant)?.is_none(), "a finished run is not claimed again")?
+    passed("a due refresh runs once and writes one version")
+
+    let next = save_due(seed, "author")?
+    expect(next.id == schedule.id && next.generation != schedule.generation, "saving again starts a new generation")?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the changed schedule is due")?
+    let .Some(stopped) = dv.service_sources.cancel_refresh_schedule(seed.tenant, schedule.id, .None)? else { fail failed("the schedule is cancelled") }
+    expect(!stopped.enabled && runner.run_once(seed.tenant)?.is_none(), "a cancelled schedule does not run")?
+    expect(state_of(seed)?.base_version == after.base_version, "a cancelled run writes nothing")?
+    passed("a cancelled schedule stops its waiting run")
+
+    let _ = save_due(seed, "author")?
+    expect(dv.service_sources.enqueue_due_refreshes(seed.tenant, .None, 10)?.len() == 1, "the schedule is due again")?
+}
+
+priv fn drift_scenario(seed: Seed) needs {
+    sql.Db, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.SourceDirectory, dv.service_sources.TabularRefreshRepository,
+    dv.service_sources.TabularImportExecutor, dv.service_sources.Authorizer, dv.service_sources.PrincipalResolver, std.Log, std.sys.Clock, std.sys.Random, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let before = state_of(seed)?
+    let .Some(run) = dv.service_sources.TabularRefreshRunner.new(true).run_once(seed.tenant)? else { fail failed("the run is claimed") }
+    expect(run.status == .Failed && run.error_code == .Some("TABULAR_REFRESH_PROFILE_CHANGED"), "a changed profile stops the refresh, got ${run.error_code ?? run.status.text()}")?
+    expect(state_of(seed)?.base_version == before.base_version, "a stopped refresh writes nothing")?
+    passed("a refresh stops when its source changed")
+}
+
+priv fn managed_scenarios(seed: Seed, other: Seed, server: pg.Config, reader: Reader, authority: str, pool: sql.pg.Pool) needs {
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let shown = profile(seed, server, reader, "shown", reader.table)?
+    let moved = profile(seed, server, reader, "shown", reader.hidden)?
+    let service = dv.service_sources.ManagedSources.standard()
+    provide {
+        ProjectMembers, KnownPrincipals, std.Log.Null, ReaderPassword(reader.password), dv.service_sources.PostgresSessions.VerifiedTls(.Some(authority.clone())),
+        dv.service_sources.TabularRefreshRepository.Postgres(pool)
+    } {
+        provide { dv.service_sources.SourceDirectory.Configured(dv.service_sources.PostgresSourceDirectory.new([shown])?), dv.service_sources.TabularImportExecutor.Managed(service, pool) } {
+            import_scenario(seed)?
+            lagging_clock_scenario(seed)?
+            refresh_scenario(seed, other)?
+        }
+        provide { dv.service_sources.SourceDirectory.Configured(dv.service_sources.PostgresSourceDirectory.new([moved])?), dv.service_sources.TabularImportExecutor.Managed(service, pool) } {
+            drift_scenario(seed)?
+        }
+    }
+}
+
+priv fn extraction_scenarios(server: pg.Config, pool: sql.pg.Pool) needs {
+    sql.Db, dv.service_sources.SnapshotStorage, dv.service_sources.VersionRuntimeAdapter, dv.service_sources.LifecycleLease, dv.service_sources.SourceFreshness,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio
+} fails { dv.service_core.ServiceError } {
+    let authority = try { std.sys.Fs.read_regular_bounded(dv.service_core.variable("DATAVIZ_TEST_DATABASE_CA"), 65536)?.to_str()? } catch { _ => fail failed("the test certificate authority is readable") }
+    let seed = seed_project()?
+    let other = seed_project()?
+    let reader = prepare_reader()?
+    defer remove_reader(reader)
+    read_scenario(seed, server, reader, authority)?
+    text_types_scenario(seed, server, reader, authority)?
+    provide { dv.service_sources.SqlServerReader.Unavailable } { external_scenario(server, reader)? }
+    managed_scenarios(seed, other, server, reader, authority, pool)?
+}

@@ -1,0 +1,204 @@
+namespace dv.query_runtime
+
+
+pub struct Decimal {
+    pub sign: bool
+    pub coeff: std.bigint.BigInt
+    pub exp: i64
+}
+
+@derive(Copy)
+pub enum ScalarError {
+    Invalid
+    Bounds
+    Unsupported
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn sign_length(raw: str) -> u64 {
+    let at: u64 = 0
+    while at < raw.len() && (raw.byte(at) == '+' || raw.byte(at) == '-') { at += 1 }
+    at
+}
+
+priv fn all_digits(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    for i in 0..raw.len() {
+        if !digit(raw.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_decimal(raw: str) -> Decimal fails { ScalarError } {
+    if raw.is_empty() || raw.len() > 512 { fail .Invalid }
+    let start: u64 = if raw.starts_with("+") || raw.starts_with("-") { 1 } else { 0 }
+    let at = start
+    let digits = ""
+    let fraction: i64 = 0
+    let dot = false
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c == 'E' || c == 'e' { break }
+        if c == '.' && !dot {
+            dot = true
+        } else if digit(c) {
+            digits.push(raw[at..at + 1])
+            if dot { fraction += 1 }
+        } else {
+            fail .Invalid
+        }
+        at += 1
+    }
+    if at == start { fail .Invalid }
+    if digits.is_empty() || digits.len() > 128 { fail .Bounds }
+    let exponent: i64 = 0
+    if at < raw.len() {
+        let tail = raw[at + 1..]
+        let skip = sign_length(tail)
+        if !all_digits(tail[skip..]) { fail .Invalid }
+        if skip > 1 { fail .Bounds }
+        let n = std.num.parse_i64(tail[skip..]) ?? 10000
+        if n > 640 { fail .Bounds }
+        exponent = if tail.starts_with("-") { -n } else { n }
+    }
+    exponent -= fraction
+    if exponent < -512 || exponent > 512 { fail .Bounds }
+    let coeff = std.bigint.BigInt.parse(digits) catch { std.Malformed { .. } => fail .Invalid }
+    Decimal { sign: raw.starts_with("-"), coeff, exp: exponent }
+}
+
+priv fn decimal_text(d: Decimal) -> str {
+    let digits = d.coeff.to_str()
+    let point = d.exp + digits.len().to_i64()
+    let adjusted = point - 1
+    let out = if d.sign { "-" } else { "" }
+    if d.exp <= 0 && adjusted >= -6 {
+        if d.exp == 0 {
+            out.push(digits)
+        } else if point <= 0 {
+            out.push("0.")
+            out.push("0".repeat((-point).to_u64()))
+            out.push(digits)
+        } else {
+            out.push(digits[..point.to_u64()])
+            out.push(".")
+            out.push(digits[point.to_u64()..])
+        }
+    } else {
+        out.push(digits[..1])
+        if digits.len() > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push(if adjusted < 0 { "E" } else { "E+" })
+        out.push_i64(adjusted)
+    }
+    out
+}
+
+priv fn ten(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n.to_u32()) }
+
+priv fn signed(coeff: std.bigint.BigInt, sign: bool) -> std.bigint.BigInt {
+    if sign { coeff.neg() } else { coeff.clone() }
+}
+
+priv fn decimal_rational(d: Decimal) -> rational.Rational {
+    if d.coeff.is_zero() { return rational.Rational.zero() }
+    let n = signed(d.coeff, d.sign)
+    if d.exp >= 0 { return rational.Rational.from_bigint(n.mul(ten(d.exp))) }
+    rational.Rational.from_bigint_ratio(n, ten(-d.exp)) ?? rational.Rational.zero()
+}
+
+priv fn round_ratio(n: std.bigint.BigInt, den: std.bigint.BigInt) -> std.bigint.BigInt fails { ScalarError } {
+    let pair = n.div_rem(den) catch { std.DivByZero { .. } => fail .Invalid }
+    let twice = pair.1.add(pair.1)
+    if twice > den || (twice == den && pair.0.to_u64_wrapping() % 2 == 1) {
+        pair.0.add(std.bigint.BigInt.one())
+    } else { pair.0 }
+}
+
+priv fn decimal_context(d: Decimal, precision: i64) -> Decimal fails { ScalarError } {
+    let shift = d.coeff.to_str().len().to_i64() - precision
+    if shift <= 0 { return d.clone() }
+    let coeff = round_ratio(d.coeff, ten(shift))?
+    if coeff.to_str().len().to_i64() > precision {
+        coeff = coeff.div(ten(1)) catch { std.DivByZero { .. } => fail .Invalid }
+        shift += 1
+    }
+    let exp = d.exp + shift
+    if exp > 2147483647 { fail .Bounds }
+    Decimal { sign: d.sign, coeff, exp }
+}
+
+priv fn round_decimal(d: Decimal, places: i64) -> Decimal fails { ScalarError } {
+    if places < -512 || places > 512 { fail .Unsupported }
+    let delta = d.exp + places
+    let coeff = if d.coeff.is_zero() || delta == 0 {
+        d.coeff.clone()
+    } else if delta > 28 {
+        fail .Invalid
+    } else if delta > 0 {
+        d.coeff.mul(ten(delta))
+    } else if delta < -256 {
+        std.bigint.BigInt.zero()
+    } else {
+        round_ratio(d.coeff, ten(-delta))?
+    }
+    if coeff.to_str().len() > 28 { fail .Invalid }
+    Decimal { sign: d.sign, coeff, exp: -places }
+}
+
+priv fn decimal_add(a: Decimal, b: Decimal, sub: bool, precision: i64) -> Decimal fails { ScalarError } {
+    let exp = std.num.min(a.exp, b.exp)
+    if std.num.max(a.exp, b.exp) - exp > 512 { fail .Unsupported }
+    let x = signed(a.coeff.mul(ten(a.exp - exp)), a.sign)
+    let y = signed(b.coeff.mul(ten(b.exp - exp)), b.sign != sub)
+    let sum = x.add(y)
+    let sign = if sum.is_zero() { a.sign && (b.sign != sub) } else { sum.is_neg() }
+    decimal_context(Decimal { sign, coeff: sum.abs(), exp }, precision)?
+}
+
+priv fn decimal_product(a: Decimal, b: Decimal, divide: bool) -> Decimal fails { ScalarError } {
+    let sign = a.sign != b.sign
+    let ideal = if divide { a.exp - b.exp } else { a.exp + b.exp }
+    if ideal < -2147483648 || ideal > 2147483647 { fail .Bounds }
+    if !divide { return decimal_context(Decimal { sign, coeff: a.coeff.mul(b.coeff), exp: ideal }, 28)? }
+    if b.coeff.is_zero() { fail .Invalid }
+    if a.coeff.is_zero() { return Decimal { sign, coeff: std.bigint.BigInt.zero(), exp: ideal } }
+    let shift = 27 + b.coeff.to_str().len().to_i64() - a.coeff.to_str().len().to_i64()
+    loop {
+        let n = a.coeff.mul(ten(std.num.max(shift, 0)))
+        let den = b.coeff.mul(ten(std.num.max(-shift, 0)))
+        let pair = n.div_rem(den) catch { std.DivByZero { .. } => fail .Invalid }
+        if pair.0 < ten(27) {
+            shift += 1
+            continue
+        }
+        let exp = ideal - shift
+        if exp < -2147483648 || exp > 2147483647 { fail .Bounds }
+        if pair.1.is_zero() {
+            let coeff = pair.0
+            while exp < ideal {
+                let next = coeff.div_rem(ten(1)) catch { std.DivByZero { .. } => fail .Invalid }
+                if !next.1.is_zero() { break }
+                coeff = next.0
+                exp += 1
+            }
+            return Decimal { sign, coeff, exp }
+        }
+        return decimal_context(Decimal { sign, coeff: round_ratio(n, den)?, exp }, 28)?
+    }
+}
+
+test "exact large integers and rational rounding" {
+    let huge = std.bigint.BigInt.parse("9".repeat(1024))?
+    assert huge.add(std.bigint.BigInt.one()) == ten(1024)
+    assert rational.Rational.from_bigint_ratio(huge, ten(1024))?.to_f64() == 1.0
+    assert rational.Rational.from_ratio(5, 2)?.round_even_bigint().to_str() == "2"
+    assert rational.Rational.from_ratio(7, 2)?.round_even_bigint().to_str() == "4"
+    assert rational.Rational.from_bigint_ratio(std.bigint.BigInt.one(), std.bigint.BigInt.one().shl(1075))?.to_f64().to_bits() == 0
+    assert decimal_text(parse_decimal("-0.00")?) == "-0.00"
+    assert decimal_text(decimal_product(parse_decimal("2.00")?, parse_decimal("4")?, true)?) == "0.50"
+    assert decimal_text(round_decimal(parse_decimal("2.675")?, 2)?) == "2.68"
+}

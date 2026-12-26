@@ -1,0 +1,190 @@
+namespace dv.service_query_check
+
+priv fn uploaded(prefix: str) -> u64 needs { dv.service_query.ObjectBackend } fails { dv.service_core.ServiceError } { dv.service_query.ObjectBackend.list_uploaded(prefix)?.len() }
+
+priv fn fenced_collection(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys, std.Log } fails { dv.service_core.ServiceError } {
+    let o = options(root)
+    let first = stored(root, "fact", FACT)?
+    let again = stored(root, "fact", FACT)?
+    expect("publishing twice gives one manifest", first.manifest_sha256 == again.manifest_sha256)
+    let loaded = dv.service_query.load_snapshot(o, "tenant", first.manifest, "fact", first.manifest_sha256, true, std.u64.MAX)?
+    expect_text("stored rows come back", canon(loaded.to_value()?), canon(j(FACT)))
+    expect("another tenant cannot load it", (try dv.service_query.load_snapshot(o, "other", first.manifest, "fact", first.manifest_sha256, true, std.u64.MAX)).is_err())
+    let tampered = first.manifest.clone()
+    tampered.files[0].reference = "tenants/other/datasets/f"
+    expect("a foreign file reference is refused", (try tampered.validate()).is_err())
+    let owner = dv.service_query.begin_collection("tenant")?
+    expect_error("a second collector", try dv.service_query.begin_collection("tenant"), 500, "RUNTIME_MATERIALIZATION_ERROR", "collection is fenced")
+    expect("the wrong owner cannot finish", (try dv.service_query.finish_collection("tenant", "wrong")).is_err())
+    expect("publication waits for the fence", (try dv.service_query.assert_publication_unfenced("tenant")).is_err())
+    expect("a fenced tenant cannot publish", (try stored(root, "fact", FACT)).is_err())
+    let nothing = std.BTreeSet.new<str>()
+    let scan = dv.service_query.scan_unreachable(o, "tenant", nothing, std.sys.Clock.wall(), std.time.Duration { ns: 0 })?
+    expect("three unreachable objects", scan.candidates.len() == 3)
+    let stopped = try dv.service_query.collect_unreachable(o, "tenant", nothing, owner, scan) { Result<(), dv.service_core.ServiceError>.Err(dv.service_core.ServiceError.internal("stop")) }
+    expect("a failed last check deletes nothing", stopped.is_err() && uploaded("tenants/tenant/datasets/")? == 3)
+    expect("a foreign scan is refused", (try dv.service_query.collect_unreachable(o, "other", nothing, owner, scan) { Result<(), dv.service_core.ServiceError>.Ok(()) }).is_err())
+    let deleted = dv.service_query.collect_unreachable(o, "tenant", nothing, owner, scan) { Result<(), dv.service_core.ServiceError>.Ok(()) }?
+    expect("three objects collected", deleted == 3)
+    dv.service_query.finish_collection("tenant", owner)?
+    expect("nothing is left", uploaded("tenants/tenant/")? == 0)
+}
+
+priv fn reachable_objects(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let o = options(root)
+    let snap = stored(root, "fact", FACT)?
+    let bound = std.BTreeSet.new<str>()
+    let _ = bound.insert(snap.manifest_key.clone())
+    let _ = bound.insert(snap.manifest.files[0].reference.clone())
+    let old = dv.service_query.scan_unreachable(o, "tenant", bound, std.sys.Clock.wall(), std.time.Duration { ns: 0 })?
+    expect("only the index is unreachable", old.candidates.len() == 1)
+    let nothing = std.BTreeSet.new<str>()
+    let young = dv.service_query.scan_unreachable(o, "tenant", nothing, std.sys.Clock.wall(), std.time.Duration { ns: 3600000000000 })?
+    expect("recent objects are kept", young.candidates.is_empty())
+}
+
+priv fn lease_steps(o: dv.service_query.SnapshotOptions, snap: dv.service_query.PreparedSnapshot, held: Vec<str>) -> str needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let reused = dv.service_query.stage_files(o, "tenant", snap.manifest, snap.manifest_sha256, true, std.u64.MAX)?
+    expect("readers share the cached files", reused.paths == held)
+    dv.service_query.close_files(move reused)
+    dv.service_query.evict_snapshots(o, "tenant")?
+    expect("an open lease survives eviction", (try std.sys.Fs.exists(held[0])).ok() ?? false)
+    let fresh = dv.service_query.stage_files(o, "tenant", snap.manifest, snap.manifest_sha256, true, std.u64.MAX)?
+    expect("a new reader gets new files", fresh.paths != held)
+    let path = fresh.paths[0].clone()
+    dv.service_query.close_files(move fresh)
+    path
+}
+
+priv fn disk_leases(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let o = options(root)
+    let snap = stored(root, "fact", FACT)?
+    let held = dv.service_query.stage_files(o, "tenant", snap.manifest, snap.manifest_sha256, true, std.u64.MAX)?
+    let stepped = try lease_steps(o, snap, held.paths)
+    dv.service_query.close_files(move held)
+    let path = stepped?
+    let bytes = std.sys.Fs.read(path) catch { _ => fail dv.service_core.ServiceError.internal("read") }
+    bytes[0] ^= 1
+    std.sys.Fs.write(path, bytes) catch { _ => fail dv.service_core.ServiceError.internal("write") }
+    let staged = try dv.service_query.stage_files(o, "tenant", snap.manifest, snap.manifest_sha256, true, std.u64.MAX)
+    match move staged {
+        .Ok(files) => {
+            dv.service_query.close_files(move files)
+            expect("changed cache bytes are refused", false)
+        }
+        .Err(_) => expect("changed cache bytes are refused", true),
+    }
+}
+
+priv fn staged_once(o: dv.service_query.SnapshotOptions, snap: dv.service_query.PreparedSnapshot) -> Vec<str> needs { dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let files = dv.service_query.stage_files(o, "tenant", snap.manifest, snap.manifest_sha256, true, std.u64.MAX)?
+    let paths = files.paths.clone()
+    dv.service_query.close_files(move files)
+    paths
+}
+
+priv fn hard_links(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let o = options(root)
+    let snap = stored(root, "fact", FACT)?
+    let part = staged_once(o, snap)?[0].clone()
+    let folder = part[..part.len() - "part-0.parquet".len()].clone()
+    let extra = "$root/second-name"
+    for path in [part, "${folder}verified", "${o.staging_directory}/verified-rust-v1/index.lock"] {
+        std.os.link(path, extra) catch { std.os.Errno { code } => fail dv.service_core.ServiceError.internal("link failed with $code") }
+        expect_error("a second name for $path is refused", try staged_once(o, snap), 500, "RUNTIME_MATERIALIZATION_ERROR", "Invalid snapshot manifest.")
+        std.sys.Fs.remove(extra) catch { _ => fail dv.service_core.ServiceError.internal("remove") }
+        expect("a single name for $path is accepted", (try staged_once(o, snap)).is_ok())
+    }
+}
+
+priv fn number_schema() -> Vec<dv.service_query.PhysicalField> {
+    [dv.service_query.PhysicalField { name: "id", physical_type: .Int64, nullable: false }, dv.service_query.PhysicalField { name: "v", physical_type: .Float64, nullable: true }]
+}
+
+priv fn imported_parquet(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys, std.tasks.Tasks } fails { dv.service_core.ServiceError } {
+    let data = table("{'name':'fact','columns':['id','v'],'rows':[{'id':1,'v':-0.0},{'id':-2,'v':null}]}", "fact")?
+    let snap = dv.service_query.prepare_snapshot(options(root), "tenant", "fact", data, .Some(number_schema()))?
+    let wanted = "418decea0af403e58adf11c4465a170d2e68333d08e189aaf687bd35d118e739"
+    expect_text("logical hash of Rust", snap.manifest.logical_content_sha256, wanted)
+    let path = "$root/input.parquet"
+    let _ = dv.service_query.ObjectBackend.download_to(snap.manifest.files[0].reference, path, snap.manifest.files[0].bytes)?
+    let source = dv.service_query.ParquetDataset { name: "fact", schema: number_schema(), row_count: 2, parquet_path: path }
+    provide { dv.service_query.ObjectBackend.Memory, dv.service_query.SnapshotCache.Memory } {
+        let wrong = source.clone()
+        wrong.row_count = 3
+        expect("a wrong row count is refused", (try dv.service_query.prepare_parquet(options(root), "tenant", "fact", wrong)).is_err())
+        let other = source.clone()
+        other.schema[0].nullable = true
+        expect("a wrong schema is refused", (try dv.service_query.prepare_parquet(options(root), "tenant", "fact", other)).is_err())
+        expect("refused files leave nothing behind", uploaded("tenants/tenant/")? == 0)
+        let again = dv.service_query.prepare_parquet(options(root), "tenant", "fact", source)?
+        expect("imported and written files agree", again.manifest.logical_content_sha256 == wanted && again.manifest_sha256 == snap.manifest_sha256)
+    }
+    provide { dv.service_query.ObjectBackend.Memory, dv.service_query.SnapshotCache.Memory } {
+        let intake = dv.service_query.open_intake(options(root), "tenant", 2)?
+        defer dv.service_query.close_intake(move intake)
+        let wrong = source.clone()
+        wrong.row_count = 3
+        expect("a shared reader refuses a wrong row count", (try intake.prepare(0, options(root), "tenant", "fact", wrong)).is_err())
+        let shared = intake.prepare(1, options(root), "tenant", "fact", source)?
+        expect("a shared reader imports the next file", shared.manifest_sha256 == snap.manifest_sha256)
+        expect("an imported file is marked as verified", dv.service_query.SnapshotCache.is_verified(shared.manifest_sha256))
+    }
+}
+
+priv fn large_parquet(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let path = "$root/large.parquet"
+    let rows: u64 = 1000001
+    let writer = dv.duckdb.Connection.open(":memory:", []) catch { e => fail dv.service_core.ServiceError.internal(e.message) }
+    let written = try writer.query("COPY (SELECT range % 2 AS k, range AS amount FROM range($rows)) TO '$path' (FORMAT parquet)", [], 1)
+    dv.duckdb.Connection.close(move writer)
+    if written is .Err(problem) { fail dv.service_core.ServiceError.internal(problem.message) }
+    let schema: Vec<dv.service_query.PhysicalField> = [dv.service_query.PhysicalField { name: "k", physical_type: .Int64, nullable: true }, dv.service_query.PhysicalField { name: "amount", physical_type: .Int64, nullable: true }]
+    let probe = dv.service_query.ParquetDataset { name: "fact", schema, row_count: rows, parquet_path: path }
+    let published = try dv.service_query.prepare_parquet(options(root), "tenant", "fact", probe)
+    let snap = match move published {
+        .Ok(found) => found,
+        .Err(_) => {
+            for i in 0..2 { probe.schema[i].nullable = false }
+            dv.service_query.prepare_parquet(options(root), "tenant", "fact", probe)?
+        }
+    }
+    expect("every row was published", snap.manifest.total_rows == rows)
+    let q = totals()?
+    q.sort_by = []
+    expect("a large import answers", ask(root, 10, 10, canned("null", [snap]), q)?.rows.len() == 2)
+}
+
+priv fn snapshot_budgets(root: str) needs { Report, dv.service_query.ObjectBackend, dv.service_query.SnapshotCache, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, dv.duckdb.Sys } fails { dv.service_core.ServiceError } {
+    let data = table(FACT, "fact")?
+    let small = options(root)
+    small.max_snapshot_bytes = 64
+    expect_error("snapshot byte budget", try dv.service_query.prepare_snapshot(small, "budget", "fact", data, .None), 413, "QUERY_INPUT_TOO_LARGE", "")
+    let short = options(root)
+    short.limits.max_rows = 4
+    expect_error("snapshot row budget", try dv.service_query.prepare_snapshot(short, "budget", "fact", data, .None), 413, "QUERY_INPUT_TOO_LARGE", "")
+    let narrow = options(root)
+    narrow.limits.max_columns = 2
+    expect_error("snapshot column budget", try dv.service_query.prepare_snapshot(narrow, "budget", "fact", data, .None), 413, "QUERY_INPUT_TOO_LARGE", "")
+    let tight = options(root)
+    tight.limits.max_cell_bytes = 0
+    expect_error("snapshot cell budget", try dv.service_query.prepare_snapshot(tight, "budget", "fact", data, .None), 413, "QUERY_INPUT_TOO_LARGE", "")
+    let lean = options(root)
+    lean.limits.max_memory_bytes = 100
+    expect_error("snapshot memory budget", try dv.service_query.prepare_snapshot(lean, "budget", "fact", data, .None), 413, "QUERY_INPUT_TOO_LARGE", "")
+    expect("nothing was published over budget", uploaded("tenants/budget/")? == 0)
+}
+
+pub fn storage_checks(root: str) needs { Report, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, dv.duckdb.Sys } {
+    provide { std.Log.Null, dv.service_query.ObjectBackend.Memory, dv.service_query.SnapshotCache.Memory } {
+        guard("fenced_collection", try fenced_collection("$root/fenced"))
+    }
+    provide { dv.service_query.ObjectBackend.Memory, dv.service_query.SnapshotCache.Memory } {
+        guard("reachable_objects", try reachable_objects("$root/reachable"))
+        guard("disk_leases", try disk_leases("$root/leases"))
+        guard("hard_links", try hard_links("$root/links"))
+        guard("imported_parquet", try imported_parquet(root))
+        guard("large_parquet", try large_parquet(root))
+        guard("snapshot_budgets", try snapshot_budgets(root))
+    }
+}

@@ -1,0 +1,190 @@
+namespace dv.service_connectors
+
+priv const COVER_CHUNK: u64 = 16384
+priv const COVER_PAUSE_NS: u64 = 2000000
+
+pub struct ProxySession {
+    priv held: dv.openssl.Parked
+}
+
+pub shareable service ProxyTls {
+    fn start(host: str, roots: Vec<(str, str)>) -> ProxySession fails { std.sys.IoError };
+    fn shake(mut session: ProxySession, incoming: [u8], mut tx: std.bytes.Bytes) -> bool fails { std.sys.IoError };
+    fn seal(mut session: ProxySession, plain: [u8], mut tx: std.bytes.Bytes) fails { std.sys.IoError };
+    fn unseal(mut session: ProxySession, incoming: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { std.sys.IoError };
+    fn stop(session: ProxySession);
+}
+
+pub layer ProxyTls.Unavailable: ProxyTls {
+    fn start(_host: str, _roots: Vec<(str, str)>) -> ProxySession fails { std.sys.IoError } { fail proxy_failure("proxy TLS setup") }
+    fn shake(mut _session: ProxySession, _incoming: [u8], mut _tx: std.bytes.Bytes) -> bool fails { std.sys.IoError } { fail proxy_failure("proxy TLS handshake") }
+    fn seal(mut _session: ProxySession, _plain: [u8], mut _tx: std.bytes.Bytes) fails { std.sys.IoError } { fail proxy_failure("proxy TLS record") }
+    fn unseal(mut _session: ProxySession, _incoming: [u8], mut _plain: std.bytes.Bytes, mut _tx: std.bytes.Bytes) -> bool fails { std.sys.IoError } { fail proxy_failure("proxy TLS record") }
+    fn stop(_session: ProxySession) {}
+}
+
+pub layer ProxyTls.OpenSsl: ProxyTls needs { std.sys.Fs, dv.openssl.Sys } {
+    fn start(host: str, roots: Vec<(str, str)>) -> ProxySession fails { std.sys.IoError } {
+        let places = std.sys.EnvMap.from(roots) catch { _ => fail proxy_failure("proxy TLS setup") }
+        let session = provide { std.sys.Env.Fixed(places) } { dv.openssl.client(host, true) catch { _ => fail proxy_failure("proxy TLS setup") } }
+        ProxySession { held: session.park() }
+    }
+
+    fn shake(mut session: ProxySession, incoming: [u8], mut tx: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+        let live = session.held.resume()
+        let step: Result<bool, dv.openssl.Error> = try live.step(incoming, mut tx)
+        session.held = live.park()
+        if step is .Ok(done) { done } else { fail proxy_failure("proxy TLS handshake") }
+    }
+
+    fn seal(mut session: ProxySession, plain: [u8], mut tx: std.bytes.Bytes) fails { std.sys.IoError } {
+        let live = session.held.resume()
+        let sealed: Result<(), dv.openssl.Error> = try live.send(plain, mut tx)
+        session.held = live.park()
+        if sealed is .Err(_) { fail proxy_failure("proxy TLS record") }
+    }
+
+    fn unseal(mut session: ProxySession, incoming: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+        let live = session.held.resume()
+        let step: Result<bool, dv.openssl.Error> = try live.receive(incoming, mut plain, mut tx)
+        while step is .Ok(true) { step = try live.receive("", mut plain, mut tx) }
+        let closed = live.peer_closed()
+        session.held = live.park()
+        if step is .Err(_) && !closed { fail proxy_failure("proxy TLS record") }
+        closed
+    }
+
+    fn stop(session: ProxySession) { session.held.resume().close() }
+}
+
+priv struct Cover {
+    session: ProxySession
+    ready: bool
+    outgoing: std.bytes.Bytes
+    at: u64
+    accepted: u64
+}
+
+priv fn new_cover(host: str, roots: Vec<(str, str)>) -> Cover needs { ProxyTls } fails { std.sys.IoError } {
+    Cover { session: ProxyTls.start(host, roots)?, ready: false, outgoing: std.bytes.Bytes.new(), at: 0, accepted: 0 }
+}
+
+priv fn would_block() -> std.sys.IoError { std.sys.io_of(std.os.EAGAIN, "") }
+
+priv fn is_blocked(problem: std.sys.IoError) -> bool { problem.kind is .WouldBlock || problem.kind is .Other { code: 4 } }
+
+priv fn flush_cover(fd: std.os.Fd, mut cover: Cover) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while cover.at < cover.outgoing.len() {
+        let sent = std.sys.Net.send_from(fd, cover.outgoing, cover.at) catch { problem => if is_blocked(problem) { return false } else { fail problem } }
+        if sent == 0 { fail proxy_failure("proxy stopped reading") }
+        cover.at += sent
+    }
+    cover.outgoing.clear()
+    cover.at = 0
+    true
+}
+
+priv fn received_now(fd: std.os.Fd, max: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut out, max) catch { problem => if is_blocked(problem) { return .None } else { fail problem } }
+    .Some(out)
+}
+
+priv fn pause_for_bytes(fd: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let watched = try std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(COVER_PAUSE_NS))
+    let _ = try std.sys.Poll.close(mut poller)
+    watched?
+    let _ = waited?
+}
+
+priv fn next_bytes(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let found = received_now(fd, COVER_CHUNK)?
+    if found.is_none() {
+        pause_for_bytes(fd)?
+        found = received_now(fd, COVER_CHUNK)?
+    }
+    let .Some(bytes) = found else { fail would_block() }
+    if bytes.is_empty() { fail proxy_failure("proxy closed the connection") }
+    bytes
+}
+
+priv fn shake_cover(fd: std.os.Fd, mut cover: Cover) needs { std.sys.Net, std.sys.Poll, ProxyTls } fails { std.sys.IoError } {
+    let incoming = std.bytes.Bytes.new()
+    while !cover.ready {
+        cover.ready = ProxyTls.shake(mut cover.session, incoming.view_of(), mut cover.outgoing)?
+        if !flush_cover(fd, mut cover)? { fail would_block() }
+        if !cover.ready { incoming = next_bytes(fd)? }
+    }
+}
+
+priv fn deliver(fd: std.os.Fd, mut cover: Cover, plain: [u8], count: u64) -> u64 needs { std.sys.Net, ProxyTls } fails { std.sys.IoError } {
+    ProxyTls.seal(mut cover.session, plain, mut cover.outgoing)?
+    if !flush_cover(fd, mut cover)? {
+        cover.accepted = count
+        fail would_block()
+    }
+    count
+}
+
+priv fn await_tunnel(fd: std.os.Fd, mut line: ProxiedLine, mut cover: Cover) needs { std.sys.Net, std.sys.Poll, ProxyTls } fails { std.sys.IoError } {
+    while line.stage is .Answering {
+        let plain = std.bytes.Bytes.new()
+        let closed = ProxyTls.unseal(mut cover.session, next_bytes(fd)?.view_of(), mut plain, mut cover.outgoing)?
+        if !plain.is_empty() && read_answer(mut line, plain.view_of()) is .Refused { fail proxy_failure("proxy refused the tunnel") }
+        if closed && line.stage is .Answering { fail proxy_failure("proxy closed the connection") }
+    }
+}
+
+priv fn send_through(fd: std.os.Fd, mut line: ProxiedLine, mut cover: Cover, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, ProxyTls } fails { std.sys.IoError } {
+    if data.is_empty() { return 0 }
+    if !flush_cover(fd, mut cover)? { fail would_block() }
+    if cover.accepted > 0 { return std.mem.replace<u64>(mut cover.accepted, 0) }
+    shake_cover(fd, mut cover)?
+    if line.stage is .Fresh {
+        if data[0] == TLS_HANDSHAKE_RECORD {
+            line.tunneled = true
+            line.stage = .Answering
+            ProxyTls.seal(mut cover.session, tunnel_request(line).view_of(), mut cover.outgoing)?
+            if !flush_cover(fd, mut cover)? { fail would_block() }
+        } else {
+            line.stage = .Open
+            if absolute_request(line, data) is .Some(lead) { return deliver(fd, mut cover, lead.0.view_of(), lead.1)? }
+        }
+    }
+    await_tunnel(fd, mut line, mut cover)?
+    let count = std.num.min<u64>(data.len(), COVER_CHUNK)
+    deliver(fd, mut cover, data[..count], count)?
+}
+
+priv fn receive_through(fd: std.os.Fd, mut line: ProxiedLine, mut cover: Cover, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, ProxyTls } fails { std.sys.IoError } {
+    if !cover.ready || line.stage is .Answering { fail would_block() }
+    if !line.tunneled { line.stage = .Fresh }
+    let .Some(incoming) = received_now(fd, max)? else { fail would_block() }
+    let plain = std.bytes.Bytes.new()
+    let closed = ProxyTls.unseal(mut cover.session, incoming.view_of(), mut plain, mut cover.outgoing)?
+    let _ = flush_cover(fd, mut cover)?
+    if !plain.is_empty() {
+        into.push_bytes(plain.view_of())
+        return plain.len()
+    }
+    if closed { return 0 }
+    if incoming.is_empty() { fail std.sys.io_of(std.os.ECONNRESET, "proxy closed the connection") }
+    fail would_block()
+}
+
+priv fn send_covered(fd: std.os.Fd, mut line: ProxiedLine, data: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, ProxyTls } fails { std.sys.IoError } {
+    let .Some(cover) = std.mem.replace<Option<Cover>>(mut line.cover, .None) else { fail proxy_failure("proxy session") }
+    let sent: Result<u64, std.sys.IoError> = try send_through(fd, mut line, mut cover, data)
+    line.cover = .Some(cover)
+    sent?
+}
+
+priv fn receive_covered(fd: std.os.Fd, mut line: ProxiedLine, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, ProxyTls } fails { std.sys.IoError } {
+    let .Some(cover) = std.mem.replace<Option<Cover>>(mut line.cover, .None) else { fail proxy_failure("proxy session") }
+    let count: Result<u64, std.sys.IoError> = try receive_through(fd, mut line, mut cover, mut into, max)
+    line.cover = .Some(cover)
+    count?
+}

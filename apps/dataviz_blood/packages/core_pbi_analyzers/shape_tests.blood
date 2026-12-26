@@ -1,0 +1,130 @@
+namespace dv.core_pbi_analyzers
+
+priv fn level(alias: str, name: str, column: str) -> str {
+    let source = "{\"SourceRef\":{\"Source\":\"$alias\"}}"
+    let owner = if column.is_empty() { source } else { "{\"PropertyVariationSource\":{\"Expression\":$source,\"Name\":\"Variation\",\"Property\":\"$column\"}}" }
+    "{\"Name\":\"$name\",\"HierarchyLevel\":{\"Expression\":{\"Hierarchy\":{\"Expression\":$owner,\"Hierarchy\":\"Dates\"}},\"Level\":\"$name\"}}"
+}
+
+priv fn bound(alias: str, column: str, function: u64) -> str {
+    "{\"Name\":\"$alias$function\",\"Aggregation\":{\"Function\":$function,\"Expression\":{\"Column\":{\"Expression\":{\"SourceRef\":{\"Source\":\"$alias\"}},\"Property\":\"$column\"}}}}"
+}
+
+priv fn omitted_items(single: str, query: str, binding: str) -> bool {
+    let .Some(shape) = bindings(json(single), json(query), .Some(json(binding))) else { return false }
+    shape.omits_empty_items
+}
+
+test "items without data are disclosed when only hidden measures are suppressed" {
+    let query = sales_query("${selected("Column", "s", "Region")},${selected("Measure", "s", "Revenue")},${selected("Measure", "s", "Color")}")
+    let single = "{\"projections\":{\"Rows\":[{\"queryRef\":\"Region\"}],\"Values\":[{\"queryRef\":\"Revenue\"}]}}"
+    assert shape_of(single, query, grouped("[0,1,2]", "[0]", "[2]")) == "2 false false"
+    assert omitted_items(single, query, grouped("[0,1,2]", "[0]", "[2]"))
+    assert !omitted_items(single, query, grouped("[0,1,2]", "null", "[2]"))
+    assert shape_of(single, query, grouped("[0,1,2]", "[0]", "[1]")) == "2 true false"
+}
+
+test "suppressed measures never filter the columns of one table" {
+    let from = "[{\"Name\":\"c\",\"Entity\":\"Customers\"},{\"Name\":\"t\",\"Entity\":\"Territories\"}]"
+    let single = "{\"projections\":{\"Values\":[{\"queryRef\":\"Name\"},{\"queryRef\":\"City\"}]}}"
+    for item in [("c", "[2]", "2 false false"), ("t", "[2]", "2 true false"), ("c", "[]", "2 true false")] {
+        let query = "{\"From\":$from,\"Select\":[${selected("Column", "c", "Name")},${selected("Column", item.0, "City")},${selected("Measure", "c", "Tip")}]}"
+        assert shape_of(single, query, grouped("[0,1,2]", "null", item.1)) == item.2
+    }
+}
+
+test "hidden and visible suppressed measures need another visible measure" {
+    let query = sales_query("${selected("Column", "s", "Region")},${selected("Measure", "s", "X")},${selected("Measure", "s", "Tip")},${selected("Measure", "s", "Color")}")
+    let single = "{\"projections\":{\"Category\":[{\"queryRef\":\"Region\"}],\"X\":[{\"queryRef\":\"X\"}],\"Tooltips\":[{\"queryRef\":\"Tip\"}]}}"
+    assert shape_of(single, query, grouped("[0,1,2,3]", "null", "[2,3]")) == "3 false true"
+    assert shape_of(single, query, grouped("[0,1,2,3]", "null", "[1,2,3]")) == "3 true false"
+}
+
+test "auto date levels name the date table that the query reads" {
+    let from = "[{\"Name\":\"s\",\"Entity\":\"Sales\"},{\"Name\":\"a\",\"Entity\":\"LocalDateTable_a\"},{\"Name\":\"b\",\"Entity\":\"LocalDateTable_b\"}]"
+    let single = "{\"projections\":{\"Category\":[{\"queryRef\":\"Year\"}]}}"
+    for item in [("", "null"), (",${bound("a", "Date", 3)}", "\"LocalDateTable_a\""), (",${bound("a", "Date", 3)},${bound("b", "Date", 3)}", "null")] {
+        let query = "{\"From\":$from,\"Select\":[${level("s", "Year", "Day")}${item.0}]}"
+        let .Some(shape) = bindings(json(single), json(query), .None) else {
+            assert false
+            return
+        }
+        let value = binding_value(shape.bindings[0])
+        assert at(value, "variation").encode() == "[\"Day\",\"Variation\"]"
+        assert at(value, "date_table").encode() == item.1
+    }
+}
+
+test "hierarchy levels keep their owner and sort ascending by default" {
+    let state = level("g", "State", "")
+    let query = "{\"From\":[{\"Name\":\"g\",\"Entity\":\"Geo\"}],\"Select\":[$state],\"OrderBy\":[{\"Direction\":2,\"Expression\":$state}]}"
+    let single = json("{\"projections\":{\"Category\":[{\"queryRef\":\"State\"}]}}")
+    let .Some(shape) = bindings(single, json(query), .None) else {
+        assert false
+        return
+    }
+    let value = binding_value(shape.bindings[0])
+    assert at(value, "hierarchy").as_str() == .Some("Dates") && at(value, "entity").as_str() == .Some("Geo")
+    assert array(level_order(shape.bindings)).encode() == "[{\"index\":0,\"direction\":\"asc\"}]"
+    assert array(order_by(json(query), shape.bindings, "") ?? []).encode() == "[{\"index\":0,\"direction\":\"desc\"}]"
+    assert bindings(single, json(query.replace("\"Level\":\"State\"", "\"Level\":null")), .None).is_none()
+}
+
+test "a trend keeps the measure that sorts it" {
+    let field = "{\"Expression\":{\"SourceRef\":{\"Source\":\"m\"}},\"Property\":"
+    let query = json("{\"From\":[{\"Name\":\"m\",\"Entity\":\"Metrics\"}],\"Select\":[{\"Column\":$field\"Year\"}}],\"OrderBy\":[{\"Direction\":2,\"Expression\":{\"Measure\":$field\"Rank\"}}}]}")
+    assert array(order_by(query, [], "kpi") ?? []).encode() == "[{\"measure\":\"Rank\",\"direction\":\"desc\"}]"
+    assert (order_by(query, [], "lineChart") ?? []).is_empty()
+}
+
+test "forecasts and anomalies leave the source series" {
+    let output = "{\"Expression\":{\"TransformTableRef\":{\"Source\":\"output0\"}},\"Property\":"
+    let total = "{\"Name\":\"Total\",\"Measure\":{\"Expression\":{\"SourceRef\":{\"Source\":\"s\"}},\"Property\":\"Total\"}}"
+    let kept = "{\"Name\":\"Total\",\"Column\":{\"Expression\":{\"TransformTableRef\":{\"Source\":\"input0\"}},\"Property\":\"Total\"}}"
+    let added = "{\"Name\":\"forecastValue\",\"TransformOutputRoleRef\":{\"Role\":\"Forecast\"}}"
+    let transform = "{\"Algorithm\":\"Forecast\",\"Input\":{\"Table\":{\"Name\":\"input0\",\"Columns\":[{\"Expression\":$total}]}},\"Output\":{\"Table\":{\"Name\":\"output0\",\"Columns\":[{\"Expression\":$kept},{\"Expression\":$added}]}}}"
+    let query = "{\"From\":[{\"Name\":\"s\",\"Entity\":\"Sales\"}],\"Select\":[{\"Name\":\"Total\",\"Column\":$output\"Total\"}},{\"Name\":\"f\",\"Column\":$output\"forecastValue\"}}],\"Transform\":[$transform]}"
+    let binding = json("{\"Primary\":{\"Groupings\":[{\"Projections\":[0,1]}]}}")
+    let .Some(source) = without_overlay(json(query), binding) else {
+        assert false
+        return
+    }
+    let .Some(shape) = bindings(json("{\"projections\":{\"Y\":[{\"queryRef\":\"Total\"}]}}"), source.query, .Some(source.binding)) else {
+        assert false
+        return
+    }
+    assert shape.bindings[0].field.kind == "Measure" && !shape.is_unsupported
+    assert without_overlay(json(query.replace("\"Algorithm\":\"Forecast\"", "\"Algorithm\":\"Clustering\"")), binding).is_none()
+}
+
+test "range slicers show the column behind their bounds" {
+    let binding = json("{\"Primary\":{\"Groupings\":[{\"Projections\":[1,2]}]},\"IncludeEmptyGroups\":true}")
+    let price = sales_query("${selected("Column", "s", "Price")},${bound("s", "Price", 3)},${bound("s", "Price", 4)}")
+    let .Some(shown_binding) = range_slicer(json(price), binding) else {
+        assert false
+        return
+    }
+    assert head(along(shown_binding, ["Primary", "Groupings"])).encode() == "{\"Projections\":[0]}"
+    let mixed = sales_query("${selected("Column", "s", "Price")},${bound("s", "Price", 3)},${bound("s", "Cost", 4)}")
+    assert range_slicer(json(mixed), binding).is_none()
+}
+
+priv fn shared(part: str, whole: str, scope: str, operator: u64) -> str {
+    let item = "{\"Name\":\"x\",\"Arithmetic\":{\"Left\":$part,\"Operator\":$operator,\"Right\":{\"ScopedEval\":{\"Expression\":$whole,\"Scope\":$scope}}}}"
+    let aliases = std.BTreeMap.new<str, str>()
+    aliases.insert("s", "Fact")
+    if projection(json(item), aliases) is .Some(found) { "${found.kind} ${found.property} ${found.aggregation ?? "measure"}" } else { "refused" }
+}
+
+test "a share of the grand total keeps the value it divides" {
+    let source = "{\"SourceRef\":{\"Source\":\"s\"}}"
+    let sales = "{\"Measure\":{\"Expression\":$source,\"Property\":\"Sales\"}}"
+    let column = "{\"Column\":{\"Expression\":$source,\"Property\":\"Units\"}}"
+    let units = "{\"Aggregation\":{\"Function\":0,\"Expression\":$column}}"
+    assert shared(sales, sales, "[]", 3) == "Share Sales measure"
+    assert shared(units, units, "[]", 3) == "Share Units sum"
+    assert shared(sales, units, "[]", 3) == "refused"
+    assert shared(sales, sales, "[$column]", 3) == "refused"
+    assert shared(sales, sales, "[]", 2) == "refused"
+    assert shared(column, column, "[]", 3) == "refused"
+}

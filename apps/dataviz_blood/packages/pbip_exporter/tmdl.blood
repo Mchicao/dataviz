@@ -1,0 +1,358 @@
+namespace dv.pbip_exporter
+
+pub struct Rendered {
+    pub content: str
+    pub notes: Vec<str>
+}
+
+priv struct Block {
+    lines: Vec<str> = []
+    notes: Vec<str> = []
+}
+
+priv fn Block.note(mut b: Block, content: str) { b.notes.push(content.clone()) }
+
+priv fn Block.line(mut b: Block, content: str) { b.lines.push(content.clone()) }
+
+priv fn Block.render(b: Block) -> Rendered {
+    Rendered { content: "${trim_end(std.text.join(b.lines, "\n"))}\n", notes: b.notes.clone() }
+}
+
+priv fn column_type(neutral: str) -> str {
+    match neutral {
+        "string" => "string",
+        "integer" => "int64",
+        "decimal" => "double",
+        "boolean" => "boolean",
+        "date" | "datetime" | "time" => "dateTime",
+        "binary" => "binary",
+        _ => "variant",
+    }
+}
+
+priv fn column_type_note(neutral: str) -> str {
+    match neutral {
+        "time" => "tipo fecha/hora neutral mapeado a dateTime de Power BI",
+        "string" | "integer" | "decimal" | "boolean" | "date" | "datetime" | "binary" | "variant" | "unknown" => "",
+        _ => "tipo neutral sin mapeo TMDL directo: ${dv.pycompat.repr(neutral)}",
+    }
+}
+
+priv fn stable_uuid(category: str, name: str) -> str { uuid_text(joined_digest([category.clone(), name.clone()])) }
+
+priv fn is_string_expression(expr: Expression) -> bool {
+    if expr.data_type == "string" { return true }
+    if expr.kind == "literal" && expr.value.as_str().is_some() { return true }
+    if expr.kind != "binary" { return false }
+    if expr.op == "concat" { return true }
+    if expr.op == "add" {
+        for child in expr.children {
+            if is_string_expression(child) { return true }
+        }
+    }
+    false
+}
+
+priv fn add_as_concat(expr: Expression, force_root: bool) -> Expression {
+    let out = expr.clone()
+    out.children = [add_as_concat(child, false) for child in expr.children]
+    if out.kind == "binary" && out.op == "add" && (force_root || is_string_expression(out)) { out.op = "concat" }
+    out
+}
+
+priv fn column_declaration(mut b: Block, field: Field, entity: str) fails { ExportError } {
+    let name = quote_table(field.name)
+    if field.expression.is_empty() {
+        b.line("\tcolumn $name")
+        return
+    }
+    let source = if field.data_type == "string" { add_as_concat(field.expression[0], true) } else { field.expression[0].clone() }
+    let translated = expression_to_dax(source, entity)?
+    for note in translated.notes { b.note(note) }
+    if !translated.dax.contains("\n") {
+        b.line("\tcolumn $name = ${translated.dax}")
+        return
+    }
+    b.line("\tcolumn $name = ```")
+    for line in translated.dax.split("\n") { b.line("\t\t$line") }
+    b.line("\t\t```")
+}
+
+priv fn column_block(mut b: Block, field: Field, entity: str) fails { ExportError } {
+    if field.data_type == "unknown" || field.data_type == "variant" {
+        fail value_error("Power BI columns do not support ${field.data_type} data type: $entity.${field.name}")
+    }
+    let note = column_type_note(field.data_type)
+    if !note.is_empty() { b.note(note) }
+    column_declaration(mut b, field, entity)?
+    b.line("\t\tdataType: ${column_type(field.data_type)}")
+    b.line("\t\tlineageTag: ${stable_uuid("column", field.name)}")
+    b.line("\t\tsummarizeBy: none")
+    if field.expression.is_empty() { b.line("\t\tsourceColumn: ${field.name}") }
+    if field.hidden { b.line("\t\tisHidden: true") }
+    let prefix = "case_sensitive_surrogate_for:"
+    if field.description.starts_with(prefix) {
+        let original = compact_json(string_value(field.description[prefix.len()..].clone()))
+        b.line("\t\tannotation PBI_Bridge_CaseOriginal = $original")
+    }
+    b.line("")
+    if field.is_key {
+        b.line("\t\tisKey: true")
+        b.line("")
+    }
+    if !note.is_empty() {
+        b.line("\t\tannotation PBI_Bridge_Note = $note")
+        b.line("")
+    }
+}
+
+priv fn write_finite(mut out: std.bytes.Bytes, value: std.json.Value) {
+    if value.is_object() || value.is_array() {
+        write_compact(mut out, without_nonfinite(value))
+    } else {
+        write_compact(mut out, value)
+    }
+}
+
+priv const TIME_ONLY_DATE: str = "1899-12-30"
+
+priv fn is_time_of_day(text: str) -> bool {
+    if text.len() < 8 || text.len() == 9 { return false }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let separator: u8 = if i == 2 || i == 5 { ':' } else if i == 8 { '.' } else { 0 }
+        if separator != 0 {
+            if byte != separator { return false }
+        } else if byte < '0' || byte > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_moment(entity: Entity, column: str) -> bool {
+    entity.fields.any(|field| field.name == column && field.expression.is_empty() && field.data_type is "date" | "datetime" | "time")
+}
+
+priv fn records_json(entity: Entity, dataset: Dataset) -> std.bytes.Bytes {
+    let keys: Vec<str> = []
+    for i in 0..dataset.columns.len() {
+        keys.push("${if i == 0 { "" } else { "," }}${compact_json(string_value(dataset.columns[i]))}:")
+    }
+    let moments = [is_moment(entity, column) for column in dataset.columns]
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..dataset.rows.len() {
+        out.push_str(if i == 0 { "{" } else { ",{" })
+        for j in 0..keys.len() {
+            if j >= dataset.rows[i].len() { break }
+            out.push_str(keys[j])
+            if moments[j] && dataset.rows[i][j].as_str() is .Some(text) && is_time_of_day(text) {
+                write_compact(mut out, string_value("${TIME_ONLY_DATE}T$text"))
+            } else {
+                write_finite(mut out, dataset.rows[i][j])
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out
+}
+
+priv fn physical_type(neutral: str) -> str {
+    match neutral {
+        "string" => "type text",
+        "integer" => "Int64.Type",
+        "decimal" => "type number",
+        "boolean" => "type logical",
+        "date" | "datetime" | "time" => "type datetime",
+        "binary" => "type binary",
+        _ => "type any",
+    }
+}
+
+priv fn column_transformations(entity: Entity, dataset: Dataset) -> str {
+    let types = std.BTreeMap.new<str, str>()
+    for field in entity.fields {
+        if field.expression.is_empty() { types.insert(field.name.clone(), physical_type(field.data_type)) }
+    }
+    let parts = [
+        "{\"${column.replace("\"", "\"\"")}\", ${types.get_cloned(column) ?? "type any"}}" for column in dataset.columns
+    ]
+    std.text.join(parts, ", ")
+}
+
+priv fn is_empty_parameter(dataset: Dataset) -> bool {
+    if dataset.columns.len() != 1 || dataset.columns[0] != "Value" || dataset.rows.len() != 1 { return false }
+    if dataset.rows[0].len() != 1 { return false }
+    dataset.rows[0][0].as_str().is_some() && dataset.rows[0][0].as_str() == .Some("")
+}
+
+priv fn partition_block(mut b: Block, entity: Entity, dataset: Dataset, is_parameter: bool) {
+    b.line("\tpartition ${quote_table(entity.name)} = m")
+    b.line("\t\tmode: import")
+    b.line("\t\tsource =")
+    b.line("\t\t\tlet")
+    if is_parameter && is_empty_parameter(dataset) {
+        b.line("\t\t\t\tSource = #table({\"Value\"}, {{\"\"}}),")
+    } else {
+        let payload = std.enc.base64_str(gzip(records_json(entity, dataset).view_of()).view_of(), .Standard)
+        let columns = ["\"${column.replace("\"", "\"\"")}\"" for column in dataset.columns]
+        b.line("\t\t\t\tPayload = Binary.FromText(\"$payload\", BinaryEncoding.Base64),")
+        b.line("\t\t\t\tRows = Json.Document(Binary.Decompress(Payload, Compression.GZip)),")
+        b.line("\t\t\t\tSource = Table.FromRecords(Rows, {${std.text.join(columns, ", ")}}, MissingField.UseNull),")
+    }
+    b.line("\t\t\t\tTyped = Table.TransformColumnTypes(Source, {${column_transformations(entity, dataset)}}, \"en-US\")")
+    b.line("\t\t\tin")
+    b.line("\t\t\t\tTyped")
+    b.line("")
+}
+
+pub fn python_lines(content: str) -> Vec<str> {
+    let out = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if out[out.len() - 1].is_empty() { out.truncate(out.len() - 1) }
+    out
+}
+
+priv fn measure_block(mut b: Block, measure: Metric) fails { ExportError } {
+    let translated = expression_to_dax(measure.expression, measure.entity)?
+    let name = quote_table(measure.name)
+    if translated.dax.contains("\n") || std.text.char_count(translated.dax) > 80 {
+        b.line("\tmeasure $name = ```")
+        for line in python_lines(translated.dax) { b.line("\t\t$line") }
+        b.line("\t\t```")
+    } else {
+        b.line("\tmeasure $name = ${translated.dax}")
+    }
+    b.line("\t\tlineageTag: ${stable_uuid("measure", measure.name)}")
+    if !measure.format_string.is_empty() { b.line("\t\tformatString: ${measure.format_string}") }
+    if measure.hidden { b.line("\t\tisHidden: true") }
+    if !translated.notes.is_empty() {
+        b.line("\t\tannotation PBI_Bridge_DaxNote = \"${std.text.join(translated.notes, "; ").replace("\"", "'")}\"")
+    }
+    b.line("")
+    for note in translated.notes { b.note(note) }
+}
+
+priv fn parameter_measure(mut b: Block, parameter: Parameter) fails { ExportError } {
+    let table = quote_table("_Parameter_${parameter.name}")
+    let fallback: std.json.Value = if parameter.default_value.is_array() { .Null } else { parameter.default_value.clone() }
+    let translated = expression_to_dax(Expression { kind: "literal", value: fallback }, "")?
+    b.line("\tmeasure ${quote_table(parameter.name)} = SELECTEDVALUE($table[Value], ${translated.dax})")
+    b.line("\t\tlineageTag: ${stable_uuid("parameter-measure", parameter.name)}")
+    b.line("\t\tannotation BI_Bridge_ParameterMeasure = true")
+    b.line("")
+}
+
+priv fn parameter_metadata(mut b: Block, parameter: Parameter) {
+    let allowed = [without_nonfinite(value) for value in parameter.allowed_values]
+    let raw = compact_json(object_value([
+        ("name", string_value(parameter.name)),
+        ("data_type", string_value(parameter.data_type)),
+        ("is_set", bool_value(parameter.is_set)),
+        ("default_value", without_nonfinite(parameter.default_value)),
+        ("allowed_values", list_value(allowed)),
+        ("description", string_value(parameter.description)),
+    ]))
+    b.line("\tannotation BI_Bridge_NeutralParameter = \"${std.enc.base64_str(raw, .Standard)}\"")
+    b.line("")
+}
+
+pub fn render_table(
+    entity: Entity, dataset: Dataset, measures: Vec<Metric>, parameters: Vec<Parameter>, definition: Vec<Parameter>,
+) -> Rendered fails { ExportError } {
+    let b = Block {}
+    b.line("table ${quote_table(entity.name)}")
+    b.line("\tlineageTag: ${stable_uuid("table", entity.name)}")
+    b.line("")
+    for parameter in definition { parameter_metadata(mut b, parameter) }
+    if entity.fields.is_empty() && measures.is_empty() {
+        b.note("tabla ${dv.pycompat.repr(entity.name)} sin columnas ni medidas")
+    }
+    let present = std.BTreeMap.new<str, ()>()
+    for column in dataset.columns { present.insert(column.clone(), ()) }
+    for field in entity.fields {
+        if field.expression.is_empty() && !present.contains(field.name) {
+            b.note("physical field ${entity.name}.${field.name} omitted: not present in materialized dataset")
+            continue
+        }
+        column_block(mut b, field, entity.name)?
+    }
+    partition_block(mut b, entity, dataset, !definition.is_empty())
+    for measure in measures { measure_block(mut b, measure)? }
+    for parameter in parameters { parameter_measure(mut b, parameter)? }
+    b.render()
+}
+
+priv fn reference_part(name: str) -> str {
+    let simple = !name.is_empty() && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() {
+        if !is_word_byte(name.byte(i)) { simple = false }
+    }
+    if simple { name.clone() } else { quote_table(name) }
+}
+
+priv fn relationship_block(mut b: Block, rel: Relationship) {
+    let name = dv.pycompat.repr(rel.name)
+    if rel.from_fields.is_empty() || rel.to_fields.is_empty() {
+        b.note("relación $name sin columnas: no emitida")
+        return
+    }
+    if rel.from_fields.len() > 1 || rel.to_fields.len() > 1 {
+        b.note("relación $name con clave compuesta: Power BI TMDL SingleColumnRelationship sólo admite un par; se emitió el primer par")
+    }
+    b.line("relationship ${quote_table(rel.name)}")
+    match rel.cardinality {
+        "one_to_many" => {
+            b.line("\tfromCardinality: one")
+            b.line("\ttoCardinality: many")
+        }
+        "one_to_one" => b.line("\tfromCardinality: one"),
+        "many_to_many" => b.line("\ttoCardinality: many"),
+        "many_to_one" => {}
+        _ => b.note("relación $name cardinalidad ${dv.pycompat.repr(rel.cardinality)} no reconocida; se usó el default many-to-one de TMDL"),
+    }
+    match rel.cross_filter {
+        "both" => b.line("\tcrossFilteringBehavior: bothDirections"),
+        "single" | "oneDirection" => {}
+        _ => b.note("relación $name cross_filter ${dv.pycompat.repr(rel.cross_filter)} no reconocido; se usó oneDirection por default"),
+    }
+    if !rel.active { b.line("\tisActive: false") }
+    if rel.date_part { b.line("\tjoinOnDateBehavior: datePartOnly") }
+    b.line("\tfromColumn: ${reference_part(rel.from_entity)}.${reference_part(rel.from_fields[0])}")
+    b.line("\ttoColumn: ${reference_part(rel.to_entity)}.${reference_part(rel.to_fields[0])}")
+    b.line("")
+}
+
+pub fn render_relationships(relationships: Vec<Relationship>) -> Rendered {
+    let b = Block {}
+    for rel in relationships { relationship_block(mut b, rel) }
+    if b.lines.is_empty() { return Rendered { content: "", notes: b.notes.clone() } }
+    b.render()
+}
+
+pub fn render_model(model: SemanticModel, extra_tables: Vec<str>, strategy: str) -> Rendered fails { ExportError } {
+    if !strategy.is_empty() && strategy != "materialized_federation" {
+        fail value_error("unsupported relationship strategy: ${dv.pycompat.repr(strategy)}")
+    }
+    if !strategy.is_empty() && !model.relationships.is_empty() {
+        fail value_error("relationship strategy cannot coexist with canonical model relationships")
+    }
+    let b = Block {}
+    b.line("model Model")
+    b.line("\tculture: en-US")
+    b.line("\tdefaultPowerBIDataSourceVersion: powerBI_V3")
+    b.line("")
+    for entity in model.entities { b.line("ref table ${quote_table(entity.name)}") }
+    for name in extra_tables { b.line("ref table ${quote_table(name)}") }
+    if !model.entities.is_empty() || !extra_tables.is_empty() { b.line("") }
+    if model.relationships.is_empty() {
+        b.line("\tannotation PBI_Bridge_NoRelationships = true")
+        if !strategy.is_empty() {
+            b.line("\tannotation PBI_Bridge_RelationshipStrategy = \"$strategy\"")
+            b.note("source joins were materialized into destination datasets; no model relationship emitted")
+        }
+        b.line("")
+    }
+    b.render()
+}

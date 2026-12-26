@@ -1,0 +1,290 @@
+namespace dv.pbip_exporter
+
+priv const RECURSION: u64 = 128
+
+pub struct Fault {
+    pub message: str
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+@derive(Copy)
+pub struct Reader {
+    at: u64 = 0
+    depth: u64 = RECURSION
+}
+
+priv fn fault_at(s: [u8], at: u64, message: str) -> Fault {
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at {
+        if s[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    Fault { message: message.clone(), line, column: at - start }
+}
+
+pub fn Reader.fault(it: Reader, s: [u8], message: str) -> Fault { fault_at(s, it.at, message) }
+
+pub fn Reader.ahead(it: Reader, s: [u8], message: str) -> Fault {
+    fault_at(s, if it.at + 1 < s.len() { it.at + 1 } else { s.len() }, message)
+}
+
+pub fn unplaced(message: str) -> Fault { Fault { message: message.clone() } }
+
+pub fn Reader.place(it: Reader, s: [u8], fault: Fault) -> Fault {
+    if fault.line != 0 { fault.clone() } else { it.fault(s, fault.message) }
+}
+
+pub fn Fault.text(it: Fault) -> str {
+    if it.line == 0 { it.message.clone() } else { "${it.message} at line ${it.line} column ${it.column}" }
+}
+
+pub fn Reader.peek(it: Reader, s: [u8]) -> u8 { if it.at < s.len() { s[it.at] } else { 0 } }
+
+pub fn Reader.ended(it: Reader, s: [u8]) -> bool { it.at >= s.len() }
+
+pub fn Reader.skip_space(mut it: Reader, s: [u8]) {
+    while it.at < s.len() && (s[it.at] == ' ' || s[it.at] == '\n' || s[it.at] == '\t' || s[it.at] == '\r') {
+        it.at += 1
+    }
+}
+
+pub fn Reader.start(mut it: Reader, s: [u8]) -> u8 fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing a value") }
+    s[it.at]
+}
+
+pub fn Reader.word(mut it: Reader, s: [u8], rest: str) fails { Fault } {
+    it.at += 1
+    for i in 0..rest.len() {
+        if it.ended(s) { fail it.fault(s, "EOF while parsing a value") }
+        it.at += 1
+        if s[it.at - 1] != rest.byte(i) { fail it.fault(s, "expected ident") }
+    }
+}
+
+priv fn is_digit_byte(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn Reader.skip_digits(mut it: Reader, s: [u8]) -> bool {
+    let from = it.at
+    while is_digit_byte(it.peek(s)) { it.at += 1 }
+    it.at > from
+}
+
+priv fn Reader.next_digit(mut it: Reader, s: [u8], lenient: bool) -> u8 fails { Fault } {
+    if it.ended(s) { fail it.fault(s, if lenient { "invalid number" } else { "EOF while parsing a value" }) }
+    it.at += 1
+    if !is_digit_byte(s[it.at - 1]) { fail it.fault(s, "invalid number") }
+    s[it.at - 1]
+}
+
+pub fn Reader.number(mut it: Reader, s: [u8], lenient: bool) -> str fails { Fault } {
+    let from = it.at
+    if it.peek(s) == '-' { it.at += 1 }
+    if it.next_digit(s, lenient)? == '0' {
+        if is_digit_byte(it.peek(s)) { fail it.ahead(s, "invalid number") }
+    } else {
+        it.skip_digits(s)
+    }
+    if it.peek(s) == '.' {
+        it.at += 1
+        if !it.skip_digits(s) {
+            fail it.ahead(s, if it.ended(s) && !lenient { "EOF while parsing a value" } else { "invalid number" })
+        }
+    }
+    let mantissa = it.at
+    if it.peek(s) != 'e' && it.peek(s) != 'E' { return ascii(s[from..mantissa]) }
+    it.at += 1
+    let sign = "+"
+    if it.peek(s) == '+' || it.peek(s) == '-' {
+        if it.peek(s) == '-' { sign = "-" }
+        it.at += 1
+    }
+    let digits = it.at
+    it.next_digit(s, lenient)?
+    it.skip_digits(s)
+    "${ascii(s[from..mantissa])}e$sign${ascii(s[digits..it.at])}"
+}
+
+priv fn ascii(bytes: [u8]) -> str { std.bytes.to_str(bytes) catch { std.Malformed { .. } => "" } }
+
+priv fn hex_value(c: u8) -> Option<u32> {
+    if is_digit_byte(c) { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn Reader.hex(mut it: Reader, s: [u8]) -> u32 fails { Fault } {
+    if it.at + 4 > s.len() {
+        it.at = s.len()
+        fail it.fault(s, "EOF while parsing a string")
+    }
+    it.at += 4
+    let code: u32 = 0
+    for i in 0..4u64 {
+        let .Some(digit) = hex_value(s[it.at - 4 + i]) else { fail it.fault(s, "invalid escape") }
+        code = code * 16 + digit
+    }
+    code
+}
+
+priv fn Reader.surrogate_mark(mut it: Reader, s: [u8], wanted: u8) fails { Fault } {
+    if it.ended(s) { fail it.fault(s, "EOF while parsing a string") }
+    it.at += 1
+    if s[it.at - 1] != wanted { fail it.fault(s, "unexpected end of hex escape") }
+}
+
+priv fn Reader.unicode(mut it: Reader, s: [u8]) -> u32 fails { Fault } {
+    let first = it.hex(s)?
+    if first >= 0xdc00 && first <= 0xdfff { fail it.fault(s, "lone leading surrogate in hex escape") }
+    if first < 0xd800 || first > 0xdbff { return first }
+    it.surrogate_mark(s, '\\')?
+    it.surrogate_mark(s, 'u')?
+    let second = it.hex(s)?
+    if second < 0xdc00 || second > 0xdfff { fail it.fault(s, "lone leading surrogate in hex escape") }
+    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+}
+
+priv fn Reader.escape(mut it: Reader, s: [u8], mut out: std.bytes.Bytes) fails { Fault } {
+    if it.ended(s) { fail it.fault(s, "EOF while parsing a string") }
+    it.at += 1
+    match s[it.at - 1] {
+        '"' => out.push_byte('"'),
+        '\\' => out.push_byte('\\'),
+        '/' => out.push_byte('/'),
+        'b' => out.push_byte(8),
+        'f' => out.push_byte(12),
+        'n' => out.push_byte('\n'),
+        'r' => out.push_byte('\r'),
+        't' => out.push_byte('\t'),
+        'u' => { let _ = out.push_scalar(it.unicode(s)?) }
+        _ => fail it.fault(s, "invalid escape"),
+    }
+}
+
+priv fn valid_prefix(bytes: [u8]) -> u64 {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let c = bytes[at]
+        let width: u64 = if c < 0x80 { 1 } else if c >= 0xc2 && c < 0xe0 { 2 } else if c >= 0xe0 && c < 0xf0 { 3 } else if c >= 0xf0 && c < 0xf5 { 4 } else { return at }
+        if at + width > bytes.len() { return at }
+        std.bytes.validate_utf8(bytes[at..at + width]) catch { std.Malformed { .. } => return at }
+        at += width
+    }
+    at
+}
+
+pub fn Reader.string(mut it: Reader, s: [u8]) -> str fails { Fault } {
+    it.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = it.at
+        while it.at < s.len() && s[it.at] != '"' && s[it.at] != '\\' && s[it.at] >= 0x20 { it.at += 1 }
+        out.push_bytes(s[from..it.at])
+        if it.ended(s) { fail it.fault(s, "EOF while parsing a string") }
+        it.at += 1
+        match s[it.at - 1] {
+            '"' => break,
+            '\\' => it.escape(s, mut out)?,
+            _ => fail it.fault(s, "control character (\\u0000-\\u001F) found while parsing a string"),
+        }
+    }
+    let text: Option<str> = try out.to_str()
+    if text is .Some(valid) { return valid }
+    let placed = it.fault(s, "invalid unicode code point")
+    let back = out.len() - valid_prefix(out.view_of())
+    fail Fault { message: placed.message.clone(), line: placed.line, column: if placed.column > back { placed.column - back } else { 0 } }
+}
+
+priv fn Reader.ignore_string(mut it: Reader, s: [u8]) fails { Fault } {
+    it.at += 1
+    loop {
+        while it.at < s.len() && s[it.at] != '"' && s[it.at] != '\\' && s[it.at] >= 0x20 { it.at += 1 }
+        if it.ended(s) { fail it.fault(s, "EOF while parsing a string") }
+        if s[it.at] == '"' {
+            it.at += 1
+            return
+        }
+        if s[it.at] != '\\' {
+            fail it.fault(s, "control character (\\u0000-\\u001F) found while parsing a string")
+        }
+        it.at += 1
+        if it.ended(s) { fail it.fault(s, "EOF while parsing a string") }
+        it.at += 1
+        match s[it.at - 1] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+            'u' => { let _ = it.hex(s)? }
+            _ => fail it.fault(s, "invalid escape"),
+        }
+    }
+}
+
+priv fn Reader.ignore_scalar(mut it: Reader, s: [u8]) -> bool fails { Fault } {
+    let c = it.start(s)?
+    match c {
+        'n' => it.word(s, "ull")?,
+        't' => it.word(s, "rue")?,
+        'f' => it.word(s, "alse")?,
+        '"' => it.ignore_string(s)?,
+        '[' | '{' => return false,
+        _ => {
+            if c != '-' && !is_digit_byte(c) { fail it.ahead(s, "expected value") }
+            let _ = it.number(s, true)?
+        }
+    }
+    true
+}
+
+priv fn list_or_object(is_list: bool, list: str, object: str) -> str { if is_list { list.clone() } else { object.clone() } }
+
+priv fn Reader.ignore_key(mut it: Reader, s: [u8]) fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing an object") }
+    if s[it.at] != '"' { fail it.ahead(s, "key must be a string") }
+    it.ignore_string(s)?
+    it.colon(s)?
+}
+
+pub fn Reader.colon(mut it: Reader, s: [u8]) fails { Fault } {
+    it.skip_space(s)
+    if it.ended(s) { fail it.ahead(s, "EOF while parsing an object") }
+    if s[it.at] != ':' { fail it.ahead(s, "expected `:`") }
+    it.at += 1
+}
+
+pub fn Reader.ignore(mut it: Reader, s: [u8]) fails { Fault } {
+    let enclosing: Vec<bool> = []
+    loop {
+        let accept_comma = it.ignore_scalar(s)?
+        if !accept_comma {
+            enclosing.push(s[it.at] == '[')
+            it.at += 1
+        }
+        loop {
+            if enclosing.is_empty() { return }
+            let is_list = enclosing[enclosing.len() - 1]
+            it.skip_space(s)
+            if it.ended(s) {
+                fail it.ahead(s, list_or_object(is_list, "EOF while parsing a list", "EOF while parsing an object"))
+            }
+            let c = s[it.at]
+            if c == ',' && accept_comma {
+                it.at += 1
+                break
+            }
+            if (c == ']') != is_list || (c != ']' && c != '}') {
+                if !accept_comma { break }
+                fail it.ahead(s, list_or_object(is_list, "expected `,` or `]`", "expected `,` or `}`"))
+            }
+            it.at += 1
+            enclosing.truncate(enclosing.len() - 1)
+            accept_comma = true
+        }
+        if !enclosing[enclosing.len() - 1] { it.ignore_key(s)? }
+    }
+}

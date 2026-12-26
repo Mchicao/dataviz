@@ -1,0 +1,164 @@
+namespace dv.service_authoring
+
+priv const SEARCH: str = "search_semantic_elements"
+
+priv fn discovery(oversize: bool) -> std.json.Value {
+    let fields: Vec<std.json.Value> = []
+    let description = "Sales amount ${std.text.repeat("x", 1000)}"
+    for n in 0..if oversize { 1u64 } else { 120u64 } {
+        let digits = "$n"
+        let name = if oversize { std.text.repeat("x", 70000) } else { "Revenue ${std.text.repeat("0", 3 - digits.len())}$digits" }
+        fields.push(json("{\"name\":\"$name\",\"data_type\":\"integer\",\"description\":\"$description\"}"))
+    }
+    let semantic = json(r#"{"schema_version":"2.0.0","name":"Sales model","entities":[{"name":"Orders"}],"metrics":[{"name":"Total revenue","entity":"Orders","data_type":"integer","expression":{"kind":"literal","value":1,"data_type":"integer"}}]}"#)
+    let out = with_path(head(), "semantic", with_path(semantic, "entities.0.fields", dv.semantic_authoring.list_value(fields)))
+    with_path(out, "checksum", dv.semantic_authoring.string(if oversize {
+        "842501f9f46ec49253abca63191837bb329cc6be543daac39150cc87d2e35b45"
+    } else {
+        "f677bb6fcaba70da3efdca0172c0bcdd072534edc2d1720adb09bf5f45748aa7"
+    }))
+}
+
+test "discovery pins the version, returns summaries and keeps the continuation" {
+    provide {
+        Fixture(World { head: discovery(false) }), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent,
+        EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let page = call(SEARCH, r#"{"search":" REVENUE ","target":"field","limit":25}"#)?
+        assert shown(page, "total") == "120" && shown(page, "next_offset") == "25" && shown(page, "items.0.entity") == "\"Orders\""
+        assert char_count(dv.semantic_authoring.text(at_path(page, "items.0"), "description").to_owned()) == 256
+        assert shown(page, "items.0.description_truncated") == "true"
+        let seen = Bench.seen()
+        assert seen.auth == 3 && seen.quota == 1
+        let next = call(SEARCH, r#"{"target":"field","offset":25,"version_id":"project-a-v1"}"#)?
+        assert shown(next, "items.0.name") == "\"Revenue 025\""
+        let large = call(SEARCH, r#"{"target":"field","limit":100}"#)?
+        assert shown(large, "next_offset") == "66" && shown(large, "truncated_by_budget") == "true" && sdk_result_fits(large)
+        let end = call(SEARCH, r#"{"target":"field","offset":999}"#)?
+        assert shown(end, "items") == "[]" && shown(end, "next_offset") == "null"
+        let metric = call(SEARCH, r#"{"target":"metric"}"#)?
+        assert shown(metric, "items.0.name") == "\"Total revenue\"" && at_path(metric, "items.0").get_view("expression").is_none()
+        let detail = call("inspect_semantic_element", r#"{"target":"metric","name":" Total revenue "}"#)?
+        assert shown(detail, "data.expression.kind") == "\"literal\""
+        assert refusal(SEARCH, r#"{"version_id":"old-version"}"#) == "409 MCP_STATE_CONFLICT"
+        for version in ["project-b-v1", "missing"] { assert refusal(SEARCH, "{\"version_id\":\"$version\"}") == "404 MCP_RESOURCE_UNAVAILABLE" }
+    }
+}
+
+test "an identity larger than the response is refused" {
+    provide {
+        Fixture(World { head: discovery(true) }), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent,
+        EnterpriseSearch.Absent, KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } { assert refusal(SEARCH, r#"{"target":"field"}"#) == "413 MCP_DISCOVERY_TOO_LARGE" }
+}
+
+test "discovery errors and expiry are checked before charging" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let late = principal()
+        late.expires_at = FIXED_NOW
+        assert refusal_of(open_session(late, .ExternalAgent), "inspect_project", json("{}")) == "401 MCP_AUTH_EXPIRED"
+        let long = std.text.repeat("x", 201)
+        for args in [
+            "{\"limit\":true}", "{\"limit\":101}", "{\"offset\":-1}", "{\"search\":\"$long\"}", "{\"target\":\"datasource\"}", "{\"version_id\":\" \"}",
+            "{\"search\":null}", "{\"unknown\":1}",
+        ] { assert refusal(SEARCH, args) == "400 MCP_INVALID_ARGUMENT" }
+        assert Bench.seen().quota == 0
+        Bench.edit(|mut held: World| { held.deny_at = 2 })
+        assert refusal(SEARCH, "{}") == "403 MCP_ACCESS_DENIED"
+        assert Bench.seen().quota == 1
+    }
+}
+
+test "cached heads still need a fresh identity and access" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let first = call("inspect_project", "{}")?
+        assert shown(first, "custom_visual_capabilities.approval_policy") == "\"high_cost_always_pending\""
+        Bench.edit(|mut held: World| { held.head = with_path(head(), "semantic", json("{}")) })
+        assert call("inspect_project", "{}")?.encode() == first.encode()
+        assert Bench.seen().reads == 2
+        Bench.edit(|mut held: World| { held.head = with_path(held.head, "id", dv.semantic_authoring.string("new-id")) })
+        assert refusal("inspect_project", "{}") == "400 MCP_INVALID_ARGUMENT"
+        Bench.edit(|mut held: World| { held.head = with_path(head(), "checksum", dv.semantic_authoring.string(std.text.repeat("0", 64))) })
+        assert refusal("inspect_project", "{}") == "409 MCP_STATE_CONFLICT"
+        Bench.edit(|mut held: World| { held.deny_at = 5 })
+        assert refusal("inspect_project", "{}") == "403 MCP_ACCESS_DENIED"
+        let seen = Bench.seen()
+        assert seen.reads == 4 && seen.quota == 5
+    }
+}
+
+test "the cache keeps the eight most recent owners" {
+    let held: Vec<CachedHead> = []
+    let model = dv.semantic_authoring.SemanticModel.parse(json("{\"schema_version\":\"2.0.0\",\"name\":\"m\"}"))?
+    let kept = Head { project_id: "p", version_id: "v", version_number: 1, checksum: "c", semantic: model, presentation: .Null, interaction: .Null }
+    let identity = HeadIdentity { version_id: "v", version_number: 1, checksum: "c" }
+    for i in 0..9u64 { remember(mut held, HeadOwner { tenant_id: "t", actor: "a$i", project_id: "p" }, kept) }
+    assert held.len() == 8
+    assert cached(held, HeadOwner { tenant_id: "t", actor: "a0", project_id: "p" }, identity).is_none()
+    assert cached(held, HeadOwner { tenant_id: "t", actor: "a8", project_id: "p" }, identity).is_some()
+    assert cached(held, HeadOwner { tenant_id: "other", actor: "a8", project_id: "p" }, identity).is_none()
+}
+
+test "connector and visual capabilities keep their status and unsafe output is blocked" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let connectors = call("connector_capabilities", "{}")?
+        assert shown(connectors, "sources.csv.implementation") == "\"supported\"" && shown(connectors, "sources.bigquery.implementation") == "\"unsupported\""
+        Bench.edit(|mut held: World| { held.block_output = true })
+        assert refusal("connector_capabilities", "{}") == "500 MCP_OUTPUT_BLOCKED"
+        let visual = "search_visual_capabilities"
+        let found = call(visual, r#"{"query":"bar","category":"comparison","limit":5}"#)?
+        let bars = 0u64
+        for item in list_argument(at_path(found, "items"))? { if is_text(at_path(item, "intent"), "bar") { bars += 1 } }
+        assert bars == 1
+        for intent in ["bar", "horizontal_bar"] { assert shown(call(visual, "{\"intent\":\"$intent\"}")?, "visual.intent") == "\"bar\"" }
+        assert shown(call(visual, r#"{"intent":"unknown_visual_xyz"}"#)?, "mode") == "\"not_found\""
+        assert refusal(visual, "{\"limit\":51}") == "400 MCP_INVALID_ARGUMENT"
+        assert ((try session().call("project-b", visual, json("{}"))) is .Err(problem) && problem.code == "MCP_ACCESS_DENIED")
+        Bench.edit(|mut held: World| { held.fail_read = true })
+        assert refusal("inspect_project", "{}") == "500 MCP_INTERNAL_ERROR"
+    }
+}
+
+test "history checks delivery again after sizing and keeps the cursor boundary" {
+    let initial = world()
+    initial.history_size = 400
+    provide {
+        Fixture(initial), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        let page = call("list_versions_page", "{}")?
+        let size = list_argument(at_path(page, "versions"))?.len()
+        assert size >= 1 && size < 50
+        let seen = Bench.seen()
+        assert seen.auth == 4 && seen.quota == 1
+        let next = call("list_versions_page", "{\"cursor\":${shown(page, "next_cursor")}}")?
+        assert shown(next, "versions.0.version_number") == "${80 - size}"
+        for args in ["{\"cursor\":\"v1.invalid\"}", "{\"limit\":false}", "{\"limit\":101}"] { assert refusal("list_versions_page", args) == "400 MCP_INVALID_ARGUMENT" }
+        assert Bench.seen().quota == 2
+        Bench.edit(|mut held: World| { held.deny_at = 11 })
+        assert refusal("list_versions_page", "{}") == "403 MCP_ACCESS_DENIED"
+        assert Bench.seen().violations.is_empty()
+    }
+}
+
+test "history detail fails closed on invalid or oversized snapshots" {
+    provide {
+        Fixture(world()), HeadCache.Memory, std.sys.Random.Live, KnowledgeRepository.Absent, KnowledgeRead.Absent, DocumentSearch.Absent, EnterpriseSearch.Absent,
+        KnowledgeSearch.Absent, AnalysisService.Absent, AnalysisAgent.Absent, DashboardBridge.Absent
+    } {
+        assert shown(call("get_authoring_version", r#"{"version_id":"v1"}"#)?, "version.id") == "\"v1\""
+        assert refusal("get_authoring_version", r#"{"version_id":"corrupt"}"#) == "409 AUTHORING_VERSION_INVALID"
+        Bench.edit(|mut held: World| { held.history_size = 20000 })
+        assert refusal("get_authoring_version", r#"{"version_id":"v1"}"#) == "413 MCP_VERSION_TOO_LARGE"
+        assert refusal("list_versions_page", "{\"limit\":1}") == "413 MCP_HISTORY_TOO_LARGE"
+    }
+}
